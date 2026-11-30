@@ -679,39 +679,51 @@ def _finite_dec(val, field: str, *, allow_empty: bool = False) -> Decimal:
     return d
 
 
+_FEE_BPS_MAX = Decimal("1000")
+
+
 def hip3_effective_fee_bps(symbol: str, *, base_taker_bps: Decimal = Decimal("4.5"),
                            base_maker_bps: Decimal = Decimal("1.5"), growth_mode_active: bool = False,
                            is_maker: bool = False) -> Decimal:
-    """Apply the growth-mode discount to the caller's base fee schedule for an xyz market."""
-    if not isinstance(symbol, str) or not symbol.strip():
+    """Fee in bp for one side of a market. Builder (HIP-3, "dex:name") markets pay 2x the core schedule (9 bp taker,
+    3 bp maker); growth mode takes 90 % off that (0.9 / 0.3). GROUND_TRUTH 1.1. Core symbols pay the base schedule."""
+    if not isinstance(symbol, str) or not symbol.strip() or symbol != symbol.strip():
         raise ValueError("invalid fee symbol")
+    if not isinstance(growth_mode_active, bool) or not isinstance(is_maker, bool):
+        raise ValueError("fee mode flags must be booleans")
     taker = hx._to_finite_decimal(base_taker_bps)
     maker = hx._to_finite_decimal(base_maker_bps)
-    if taker is None or maker is None or taker < 0 or maker < 0:
-        raise ValueError("base fees must be finite and nonnegative")
+    if taker is None or maker is None or not 0 <= taker <= _FEE_BPS_MAX or not 0 <= maker <= _FEE_BPS_MAX:
+        raise ValueError("base fees must be finite, nonnegative and within range")
     rate = maker if is_maker else taker
-    if growth_mode_active is True and symbol.startswith("xyz:") and symbol[4:].strip():
-        with localcontext(Context(prec=len(rate.as_tuple().digits) + 2)) as ctx:
-            ctx.traps[Inexact] = True
-            try:
-                return rate * Decimal("0.10")
-            except DecimalException as exc:
-                raise ValueError("growth-mode fee is outside the Decimal range") from exc
-    return rate
+    if ":" not in symbol:
+        return rate
+    dex, _, name = symbol.partition(":")
+    if not dex or dex != dex.strip() or not name or name != name.strip():
+        raise ValueError("invalid builder market symbol")
+    with localcontext(Context(prec=len(rate.as_tuple().digits) + 2)) as ctx:
+        ctx.traps[Inexact] = True
+        try:
+            return rate * (Decimal("0.20") if growth_mode_active else Decimal(2))
+        except DecimalException as exc:
+            raise ValueError("builder fee is outside the Decimal range") from exc
 
 
 def resolve_order_tif_with_alo_guard(requested_tif: str, *, is_reduce_only: bool = False,
                                      halt_active: bool = False, flatten_active: bool = False, rtt_ms=None,
                                      max_alo_rtt_ms: Decimal = Decimal("40"), measured_alo_edge_bps=None) -> dict:
-    """Resolve a passive quote request before submission. Reductions cross immediately."""
+    """Resolve a passive quote request before submission. Protective reductions (reduce-only or flatten) cross
+    immediately as Ioc, whether they asked for Alo or Gtc. Under HALT a new entry is refused (tif None)."""
     tif = {"alo": "Alo", "ioc": "Ioc", "gtc": "Gtc"}.get(requested_tif.lower()) if isinstance(requested_tif, str) else None
     if tif is None:
         raise ValueError("invalid order time in force")
-    urgent = tif == "Alo" and (is_reduce_only or halt_active or flatten_active)
-    reason = None
-    if urgent:
-        reason = "ALO_URGENT_EXIT"
-    elif tif == "Alo":
+    if not all(isinstance(flag, bool) for flag in (is_reduce_only, halt_active, flatten_active)):
+        raise ValueError("order risk flags must be booleans")
+    urgent = tif in ("Alo", "Gtc") and (is_reduce_only or flatten_active)
+    reason = f"{tif.upper()}_URGENT_EXIT" if urgent else None
+    if halt_active and not (is_reduce_only or flatten_active):
+        return {"tif": None, "allow_alo": False, "fallback_reason": "HALT_BLOCKS_NEW_ENTRY", "urgent_exit_alo_override": False}
+    if not urgent and tif == "Alo":
         limit = hx._to_finite_decimal(max_alo_rtt_ms)
         rtt = hx._to_finite_decimal(rtt_ms)
         edge = hx._to_finite_decimal(measured_alo_edge_bps)

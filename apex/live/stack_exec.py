@@ -1014,8 +1014,13 @@ def stack_targets(t: dict, fade: Dict[str, float], extra: Optional[Dict[str, flo
     return {"as_of": t["as_of"], "binance_sleeve_perps": perps, "hype_sleeve": {"spot_HYPE": hedge, "perp_HYPE": -hedge}}
 
 
+def _center_book_key_ok(key) -> bool:
+    """A symbol or sleeve key: a non-empty str with no stray leading or trailing whitespace."""
+    return isinstance(key, str) and bool(key) and key == key.strip()
+
+
 def _center_book_weights(weights: Mapping, field: str) -> Dict[str, Decimal]:
-    if not isinstance(weights, Mapping) or any(not isinstance(key, str) or not key.strip() for key in weights):
+    if not isinstance(weights, Mapping) or not all(_center_book_key_ok(key) for key in weights):
         raise ValueError(f"invalid Center Book {field} mapping")
     out = {}
     for key, value in sorted(weights.items()):
@@ -1037,13 +1042,17 @@ def net_sleeve_deltas_center_book(sleeve_deltas_by_symbol: Mapping[str, Mapping[
     A protected symbol needs a position snapshot before its target can be built.
     All position and delta inputs use the same units.
     """
-    if not isinstance(sleeve_deltas_by_symbol, Mapping) or any(
-        not isinstance(coin, str) or not coin.strip() for coin in sleeve_deltas_by_symbol
-    ):
+    if not isinstance(sleeve_deltas_by_symbol, Mapping) or not all(_center_book_key_ok(coin) for coin in sleeve_deltas_by_symbol):
         raise ValueError("invalid Center Book symbol mapping")
-    if isinstance(reduce_only_symbols, str):
+    if isinstance(reduce_only_symbols, (str, bytes, bytearray, Mapping)) or (
+            reduce_only_symbols is not None and not isinstance(reduce_only_symbols, Iterable)):
         raise ValueError("reduce_only_symbols must be a collection of symbols")
-    reduce_only = set(reduce_only_symbols) if reduce_only_symbols is not None else set()
+    try:
+        reduce_only = set(reduce_only_symbols) if reduce_only_symbols is not None else set()
+    except TypeError:
+        raise ValueError("invalid Center Book reduce-only symbol") from None
+    if not all(_center_book_key_ok(coin) for coin in reduce_only):
+        raise ValueError("invalid Center Book reduce-only symbol")
     positions = {} if current_positions is None else _center_book_weights(current_positions, "positions")
     book = {}
     for coin, raw in sorted(sleeve_deltas_by_symbol.items()):
