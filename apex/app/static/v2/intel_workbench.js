@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.14.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.15.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "21.14.0";
+  const VERSION = "21.15.0";
   const SOLANA_RSS_GUARD_MB = 500;
   const SOLANA_RUST_ENGINES = Object.freeze([
     Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
@@ -28,6 +28,19 @@
     "secrets",
     "pods",
     "exchanges",
+    "zero_cap",
+    "cherry_pick",
+    "perf_ledger",
+    "resurrection",
+  ]);
+  const PERF_LEDGER_CAT_FILTERS = Object.freeze([
+    Object.freeze({ id: "ALL", label: "All" }),
+    Object.freeze({ id: "COMBINED_META", label: "Combined Meta" }),
+    Object.freeze({ id: "OLD_LEGACY", label: "Old Legacy" }),
+    Object.freeze({ id: "NEW_WAVE26_32", label: "New Wave 26–32" }),
+    Object.freeze({ id: "RETIRED_ARCHIVED", label: "Retired" }),
+    Object.freeze({ id: "LIVE_PAPER_BOOK", label: "Live Paper" }),
+    Object.freeze({ id: "SUPPORT_HELPER", label: "Helpers" }),
   ]);
   const PUBLIC_RECORDER_KEYS = Object.freeze([
     "upbit_kimchi",
@@ -97,7 +110,7 @@
       badge: "NEURAL COMMAND",
       text: "Full read-only telemetry deck across all 5 Neural Meshes, 6 Wave 31 Secrets, 15 Cross-Desk Couplings, 11 Disarmed Bots, 15 Venues, and Paper Book Health.",
       liveCapable: false,
-      flow: "16-Stage Read-Only Telemetry Hub",
+      flow: "22-Stage Read-Only Telemetry Hub",
     }),
     trading: Object.freeze({
       badge: "TRADING DESK",
@@ -2386,13 +2399,21 @@
       exchanges: pick("cross_exchange_edge_matrix"),
       strategyRegistry: pick("universal_strategy_registry"),
       paperHealth: pick("paper_book_health_audit"),
+      resurrection: pick("retired_resurrection_lab"),
+      verticals: pick("max_profit_verticals"),
+      perfLedger: pick("strategy_performance_ledger"),
+      cherryPick: pick("max_profit_cherry_pick"),
+      pillarsGap: pick("estate_verticals_gap_audit"),
+      zeroCapGolive: pick("zero_collateral_golive"),
     };
   }
 
   function originPill(origin, fallbackLabel) {
     const o = String(origin || "").trim().toLowerCase();
     if (o === "live_public") return pill("LIVE PUBLIC", "ok");
-    if (o === "local_verified") return pill("LOCAL VERIFIED", "info");
+    if (o === "local_verified" || o === "local_real_parquet" || o === "local_parquet" || o === "verified_snapshot") return pill(o === "local_real_parquet" || o === "local_parquet" ? "REAL PARQUET" : "LOCAL VERIFIED", "ok");
+    if (o === "ci_deterministic_benchmark" || o === "degraded_clean_ci") return pill("CI BENCHMARK", "warn");
+    if (o === "mixed_local_real_and_ci_benchmark") return pill("MIXED REAL/CI", "info");
     if (o === "offline_sample") return pill("OFFLINE SAMPLE", "warn");
     if (o === "desk_snapshot") return pill("DESK SNAPSHOT", "info");
     return pill(fallbackLabel || "OFFLINE STANDBY", "");
@@ -3110,6 +3131,989 @@
     );
   }
 
+  /* =========================================================================
+     Wave 35-D (v21.15.0) — Pure Inline SVG Charts & 5 Executive Dashboards
+     (100% CSP 'self', ZERO xmlns/external URLs, 100% esc(), ZERO data-act=)
+     ========================================================================= */
+
+  function v15SafePctBar(pctVal, tone) {
+    const n = parseFiniteNum(pctVal);
+    const clamped = n === null ? 0 : Math.max(0, Math.min(100, n));
+    const t = tone === "ok" || tone === "warn" || tone === "bad" || tone === "info" ? tone : (clamped >= 70 ? "ok" : clamped >= 35 ? "info" : "warn");
+    return (
+      '<div class="v15-pbar" role="progressbar" aria-valuenow="' + esc(clamped.toFixed(1)) + '" aria-valuemin="0" aria-valuemax="100">' +
+      '<div class="v15-pbar-fill ' + esc(t) + '" style="width:' + esc(clamped.toFixed(1)) + '%"></div>' +
+      "</div>"
+    );
+  }
+
+  function v15VerdictTone(v) {
+    const s = String(v || "").toUpperCase();
+    if (!s) return "";
+    if (s.indexOf("NOT_TRADEABLE") >= 0 || s.indexOf("IN_SAMPLE") >= 0) return "warn";
+    if (s.indexOf("FAIL") >= 0 || s.indexOf("STILL_FAILED") >= 0 || s.indexOf("BLOCK") >= 0 || s.indexOf("DOES_NOT_HELP") >= 0 || s.indexOf("MISSED") >= 0) return "bad";
+    if (s.indexOf("PASS") >= 0 || s.indexOf("RESURRECTED_PASS") >= 0 || s.indexOf("VERIFIED") >= 0 || s.indexOf("LIVE_CAPABLE") >= 0 || s.indexOf("STRONG") >= 0 || s.indexOf("ACTIVE") >= 0) return "ok";
+    if (s.indexOf("BORDERLINE") >= 0 || s.indexOf("PROMISING") >= 0 || s.indexOf("PARTIAL") >= 0 || s.indexOf("UNDER_EXPLOITED") >= 0 || s.indexOf("BENCHMARK") >= 0 || s.indexOf("WARN") >= 0 || s.indexOf("FLAGGED") >= 0 || s.indexOf("SHADOW") >= 0 || s.indexOf("NEEDS_") >= 0) return "warn";
+    return "info";
+  }
+
+  function v15ShortSysName(sysId) {
+    const map = {
+      ZC01_EVM_ATOMIC_FLASH_MEV: "EVM Atomic Flash MEV (18/18 Lock)",
+      ZC02_SOLANA_ATOMIC_JITO_BAM_KAMINO: "Solana Jito BAM + Kamino Flash",
+      ZC03_SUI_ATOMIC_PTB_ENGINE: "Sui Zero-Contract Atomic PTB",
+      ZC04_HYPEREVM_LIQUIDATION_AND_COREWRITER: "HyperEVM Liquidation & CoreWriter",
+      ZC05_CLEAN_OFA_INTENT_SOLVER: "Clean OFA Intent Solver",
+      ZC06_DEFI_FLASH_LIQUIDATION_KEEPERS: "DeFi Flash Liquidation Keepers",
+      ZC07_ZERO_CAP_STANDALONE_BOT_FLEET: "Zero-Cap Standalone Bot Fleet",
+      DN01_COLLATERAL_STACKING_YIELD_RAIL: "Collateral Stacking Yield (+602 bps/yr)",
+      DN02_CROSS_VENUE_FUNDING_DISPERSION_CARRY: "Cross-Venue Funding Dispersion Carry",
+      DN03_SPOT_PERP_BASIS_AND_EUROPEAN_BOX: "Spot-Perp Basis & European Boxes",
+      DN04_STABLECOIN_PEG_AND_UPBIT_KIMCHI: "Stablecoin Peg & Upbit Kimchi",
+      DN05_CENTER_BOOK_INTERNAL_CROSSING_POD: "Center Book Internal Crossing Pod",
+      HA01_HL_MAINNET_CORE_16_FILES: "HL Mainnet Core (16 Lane B Files)",
+      HA02_OOS_CHERRY_PICKED_MULTI_VERTICAL_META: "OOS Cherry-Picked Multi-Vertical Meta",
+      HA03_PREDICTION_MARKETS_WEATHER_AND_EVENT_DESK: "Prediction / Weather / Thermal Desk",
+    };
+    return map[sysId] || String(sysId || "System").replace(/_/g, " ");
+  }
+
+  function buildSvgLineChartHtml(cfg) {
+    const W = isNum(cfg.width) ? cfg.width : 720;
+    const H = isNum(cfg.height) ? cfg.height : 220;
+    const padL = 52;
+    const padR = 18;
+    const padT = 16;
+    const padB = 28;
+    const plotW = Math.max(40, W - padL - padR);
+    const plotH = Math.max(30, H - padT - padB);
+    const rows = Array.isArray(cfg.points) ? cfg.points : [];
+    const series = Array.isArray(cfg.series) ? cfg.series : [];
+    const dataAttr = cfg.dataAttr ? " " + cfg.dataAttr + '="1"' : "";
+    const aria = esc(cfg.ariaLabel || "Performance chart");
+    const isUnderwater = cfg.underwater === true;
+
+    if (rows.length < 2 || !series.length) {
+      return (
+        '<div class="v15-svg-wrap">' +
+        '<svg class="v15-svg-chart v15-svg-standby" viewBox="0 0 ' + esc(String(W)) + " " + esc(String(H)) + '" role="img" aria-label="' + aria + '"' + dataAttr + ">" +
+        '<rect x="12" y="12" width="' + esc(String(W - 24)) + '" height="' + esc(String(H - 24)) + '" rx="8" fill="none" stroke="#2b313e" stroke-dasharray="5 5" stroke-width="1.2"/>' +
+        '<text x="' + esc(String(Math.round(W / 2))) + '" y="' + esc(String(Math.round(H / 2))) + '" text-anchor="middle" fill="#9ca3b0" font-size="13" font-family="monospace">' +
+        esc(cfg.emptyText || "Offline Standby — run 22-stage refresh_live_master_app.py to render chart") +
+        "</text>" +
+        "</svg>" +
+        "</div>"
+      );
+    }
+
+    let minY = Infinity;
+    let maxY = -Infinity;
+    const parsedSeries = series.map(function (s) {
+      const vals = rows.map(function (pt) {
+        const v = pt && typeof pt === "object" ? parseFiniteNum(pt[s.key]) : null;
+        if (v !== null) {
+          const nv = isUnderwater ? (v > 0 ? -v : v) : v;
+          if (nv < minY) minY = nv;
+          if (nv > maxY) maxY = nv;
+          return nv;
+        }
+        return null;
+      });
+      return { def: s, vals: vals };
+    });
+
+    if (!isFinite(minY) || !isFinite(maxY)) {
+      minY = isUnderwater ? -20 : 90;
+      maxY = isUnderwater ? 0 : 110;
+    }
+    if (isUnderwater) {
+      maxY = 0;
+      if (minY >= -0.5) minY = -5;
+    } else if (Math.abs(maxY - minY) < 0.01) {
+      minY -= 5;
+      maxY += 5;
+    } else {
+      const span = maxY - minY;
+      minY -= span * 0.06;
+      maxY += span * 0.08;
+    }
+
+    const xOf = function (idx) {
+      return padL + (rows.length <= 1 ? 0 : (idx / (rows.length - 1)) * plotW);
+    };
+    const yOf = function (val) {
+      const ratio = (val - minY) / Math.max(1e-9, maxY - minY);
+      return padT + (1 - ratio) * plotH;
+    };
+
+    const gridTicks = isUnderwater ? 3 : 4;
+    let gridHtml = "";
+    for (let i = 0; i <= gridTicks; i++) {
+      const frac = i / gridTicks;
+      const val = maxY - frac * (maxY - minY);
+      const y = padT + frac * plotH;
+      const lbl = isUnderwater ? val.toFixed(0) + "%" : val.toFixed(val >= 1000 ? 0 : 1);
+      gridHtml +=
+        '<line x1="' + esc(padL.toFixed(1)) + '" y1="' + esc(y.toFixed(1)) + '" x2="' + esc((W - padR).toFixed(1)) + '" y2="' + esc(y.toFixed(1)) + '" stroke="#222733" stroke-width="1" stroke-dasharray="3 3"/>' +
+        '<text x="' + esc((padL - 6).toFixed(1)) + '" y="' + esc((y + 4).toFixed(1)) + '" text-anchor="end" fill="#8e96a4" font-size="10.5" font-family="monospace">' + esc(lbl) + "</text>";
+    }
+
+    if (!isUnderwater && minY < 100 && maxY > 100) {
+      const y100 = yOf(100);
+      gridHtml += '<line x1="' + esc(padL.toFixed(1)) + '" y1="' + esc(y100.toFixed(1)) + '" x2="' + esc((W - padR).toFixed(1)) + '" y2="' + esc(y100.toFixed(1)) + '" stroke="#3b4354" stroke-width="1.2"/>';
+    }
+
+    const xIdxList = [0, Math.floor((rows.length - 1) / 2), rows.length - 1];
+    let xTicksHtml = "";
+    xIdxList.forEach(function (idx, pos) {
+      const dt = rows[idx] && rows[idx].date ? String(rows[idx].date).slice(0, 10) : "";
+      if (!dt) return;
+      const x = xOf(idx);
+      const anchor = pos === 0 ? "start" : pos === 2 ? "end" : "middle";
+      xTicksHtml += '<text x="' + esc(x.toFixed(1)) + '" y="' + esc((H - 8).toFixed(1)) + '" text-anchor="' + esc(anchor) + '" fill="#8e96a4" font-size="10.5" font-family="monospace">' + esc(dt) + "</text>";
+    });
+
+    let pathsHtml = "";
+    const legendItems = [];
+    parsedSeries.forEach(function (ps) {
+      const pts = [];
+      let lastVal = null;
+      let lastX = null;
+      let lastY = null;
+      for (let i = 0; i < ps.vals.length; i++) {
+        const v = ps.vals[i];
+        if (v === null) continue;
+        const x = xOf(i);
+        const y = yOf(v);
+        pts.push(x.toFixed(1) + "," + y.toFixed(1));
+        lastVal = v;
+        lastX = x;
+        lastY = y;
+      }
+      if (pts.length >= 2) {
+        const stroke = ps.def.color || "#34d399";
+        const sw = ps.def.strokeWidth || 2;
+        const dash = ps.def.dash ? ' stroke-dasharray="' + esc(ps.def.dash) + '"' : "";
+        if (isUnderwater && ps.def.fillArea) {
+          const y0 = yOf(0).toFixed(1);
+          const firstX = pts[0].split(",")[0];
+          const areaPts = firstX + "," + y0 + " " + pts.join(" ") + " " + lastX.toFixed(1) + "," + y0;
+          pathsHtml += '<polygon points="' + esc(areaPts) + '" fill="' + esc(stroke) + '" fill-opacity="0.14"/>';
+        }
+        pathsHtml += '<polyline fill="none" stroke="' + esc(stroke) + '" stroke-width="' + esc(String(sw)) + '" stroke-linejoin="round" stroke-linecap="round"' + dash + ' points="' + esc(pts.join(" ")) + '"/>';
+        pathsHtml += '<circle cx="' + esc(lastX.toFixed(1)) + '" cy="' + esc(lastY.toFixed(1)) + '" r="3.2" fill="' + esc(stroke) + '"/>';
+        const endTxt = isUnderwater ? lastVal.toFixed(1) + "%" : lastVal.toFixed(1);
+        legendItems.push(
+          '<span class="v15-leg-item"><span class="v15-leg-dot" style="background:' + esc(stroke) + '"></span>' +
+          '<span>' + esc(ps.def.label) + '</span> <b class="mono">' + esc(endTxt) + "</b></span>"
+        );
+      }
+    });
+
+    return (
+      '<div class="v15-svg-wrap">' +
+      (cfg.title ? '<div class="v15-svg-head"><b class="small">' + esc(cfg.title) + '</b><div class="v15-leg-row">' + legendItems.join("") + "</div></div>" : "") +
+      '<svg class="v15-svg-chart" viewBox="0 0 ' + esc(String(W)) + " " + esc(String(H)) + '" role="img" aria-label="' + aria + '"' + dataAttr + ">" +
+      gridHtml +
+      pathsHtml +
+      xTicksHtml +
+      "</svg>" +
+      "</div>"
+    );
+  }
+
+  // ------------------------------------------------------------------------- Module 1: Zero-Collateral-First 3-Stage Go-Live Rollout Command
+  function renderZeroCollateralRolloutHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const hideBalance = !!options.hideBalance;
+    const isViewer = !!options.viewer;
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const zc = payload.zeroCapGolive;
+    const avail = !!(zc && zc.available === true);
+
+    const s1 = avail && Array.isArray(zc.stage_1_zero_collateral) ? zc.stage_1_zero_collateral : [];
+    const s2 = avail && Array.isArray(zc.stage_2_delta_neutral) ? zc.stage_2_delta_neutral : [];
+    const s3 = avail && Array.isArray(zc.stage_3_high_alpha_directional) ? zc.stage_3_high_alpha_directional : [];
+    const sab = avail && zc.anti_self_sabotage_audit && typeof zc.anti_self_sabotage_audit === "object" ? zc.anti_self_sabotage_audit : {};
+    const hardLines = Array.isArray(sab.HARD_LINES_NEVER_WEAKEN) ? sab.HARD_LINES_NEVER_WEAKEN : [];
+    const frictions = Array.isArray(sab.SELF_SABOTAGE_FRICTION_IDENTIFIED) ? sab.SELF_SABOTAGE_FRICTION_IDENTIFIED : [];
+    const steps = avail && Array.isArray(zc.ordered_rollout_steps) ? zc.ordered_rollout_steps : [];
+    const inv = avail && zc.estate_inventory && typeof zc.estate_inventory === "object" ? zc.estate_inventory : {};
+
+    if (!avail) {
+      return (
+        '<section class="v15-panel v15-zero-cap" data-v21-15-zero-cap-rollout="1" aria-label="Zero-Collateral-First 3-Stage Go-Live Command">' +
+        '<div class="sm-head"><div>' +
+        '<div class="iw-eyebrow">WAVE 35-F · ZERO-COLLATERAL-FIRST 3-STAGE GO-LIVE COMMAND</div>' +
+        '<h3>Stage 1 Atomic Zero-Collateral FIRST → Stage 2 Delta-Neutral → Stage 3 High-Alpha Directional</h3>' +
+        '</div><div class="iw-badge-row">' + pill("OFFLINE STANDBY", "") + pill("PAPER_SHADOW_ONLY", "info") + "</div></div>" +
+        '<div class="so-empty"><b>Zero-Collateral Go-Live Snapshot Standby</b><span class="small muted">Run 22-stage scripts/refresh_live_master_app.py to generate state/zero_collateral_golive.json covering all 7 Stage-1 atomic systems, 5 Stage-2 delta-neutral compounders, 3 Stage-3 directional engines, Anti-Self-Sabotage audit &amp; 8-step rollout playbook.</span></div>' +
+        "</section>"
+      );
+    }
+
+    const totalGasUsd = s1.reduce(function (acc, r) {
+      const g = parseFiniteNum(r && r.gas_only_usd);
+      return acc + (g !== null ? g : 0);
+    }, 0);
+    const avgReadiness = s1.length
+      ? s1.reduce(function (acc, r) {
+          const p = parseFiniteNum(r && r.readiness_score_pct);
+          return acc + (p !== null ? p : 0);
+        }, 0) / s1.length
+      : 0;
+
+    const s1Cards = s1.map(function (sys) {
+      const score = parseFiniteNum(sys.readiness_score_pct);
+      const blockers = Array.isArray(sys.exact_remaining_blockers) ? sys.exact_remaining_blockers : [];
+      const topBlocker = blockers.length ? String(blockers[0].action || "") : "All evidence checks cleared — ready for explicit owner review";
+      const gasStr = ltUsd(sys.gas_only_usd, hideBalance, false);
+      return (
+        '<article class="v15-stage-card" data-zc-sys="' + esc(sys.system_id || "") + '">' +
+        '<div class="lt-bot-head">' +
+        '<b class="small">' + esc(v15ShortSysName(sys.system_id)) + "</b>" +
+        pill(String(sys.current_live_state || "SHADOW").replace(/_/g, " "), v15VerdictTone(sys.current_live_state)) +
+        "</div>" +
+        '<div class="v15-pbar-row">' +
+        '<span class="mono small">Readiness <b>' + esc(score !== null ? score.toFixed(1) + "%" : "—") + "</b> (" + esc(String(sys.checklist_passed || 0)) + "/" + esc(String(sys.checklist_total || 8)) + ")</span>" +
+        '<span class="mono small muted">$0 Cap · Gas ' + esc(gasStr) + "</span>" +
+        "</div>" +
+        v15SafePctBar(score, score !== null && score >= 75 ? "ok" : score !== null && score >= 40 ? "info" : "warn") +
+        '<div class="iw-mini-chips">' +
+        pill(sys.code_complete ? "CODE OK" : "CODE GAP", sys.code_complete ? "ok" : "bad") +
+        pill(sys.atomic_revert_protected ? "ATOMIC REVERT" : "UNVERIFIED REVERT", sys.atomic_revert_protected ? "ok" : "warn") +
+        pill(sys.rust_or_fast_path_ready ? "FAST PATH OK" : "FAST PATH CHECK", sys.rust_or_fast_path_ready ? "ok" : "info") +
+        pill(String(sys.live_data_or_rpc_connected || "RPC CHECK").replace(/_/g, " "), sys.live_data_or_rpc_connected === "CONNECTED" ? "ok" : "warn") +
+        "</div>" +
+        '<div class="small muted">' + esc(sys.extraction_upside_note || "") + "</div>" +
+        '<div class="v15-blocker small"><b>Owner Blocker:</b> ' + esc(topBlocker) + "</div>" +
+        "</article>"
+      );
+    }).join("");
+
+    const renderCompactStageList = function (rows, stageNum) {
+      return rows.map(function (sys) {
+        const blockers = Array.isArray(sys.exact_remaining_blockers) ? sys.exact_remaining_blockers : [];
+        const bTxt = blockers.length ? String(blockers[0].action || "") : "Owner approval required";
+        const refBps = parseFiniteNum(sys.modeled_bps);
+        return (
+          '<article class="v15-stage-mini" data-zc-stage="' + esc(String(stageNum)) + '" data-zc-sys="' + esc(sys.system_id || "") + '">' +
+          '<div class="lt-bot-head">' +
+          '<b class="small">' + esc(v15ShortSysName(sys.system_id)) + "</b>" +
+          '<div class="iw-badge-row">' +
+          (refBps !== null ? pill("+" + refBps.toFixed(0) + " bps/yr", "ok") : "") +
+          pill(String(sys.current_live_state || "SHADOW").replace(/_/g, " "), v15VerdictTone(sys.current_live_state)) +
+          "</div>" +
+          "</div>" +
+          '<div class="small muted">' + esc(sys.extraction_upside_note || "") + "</div>" +
+          '<div class="small soft"><b>Gate:</b> ' + esc(bTxt) + "</div>" +
+          "</article>"
+        );
+      }).join("");
+    };
+
+    const hardLinesHtml = hardLines.map(function (h) {
+      return '<li class="small"><b>' + esc(String(h.id || "").replace(/_/g, " ")) + ":</b> " + esc(h.rule || "") + "</li>";
+    }).join("");
+
+    const frictionsHtml = frictions.map(function (f) {
+      return (
+        '<li class="small">' +
+        pill(String(f.status || "FLAGGED").replace(/_/g, " "), v15VerdictTone(f.status)) +
+        " <b>" + esc(String(f.id || "").replace(/_/g, " ")) + ":</b> " + esc(f.finding || "") +
+        ' <span class="muted">→ ' + esc(f.action || "") + "</span>" +
+        "</li>"
+      );
+    }).join("");
+
+    const playbookHtml = steps.map(function (st) {
+      const stageLbl = st.stage ? "Stage " + String(st.stage) : "Ongoing";
+      return (
+        '<div class="v15-step-row" data-rollout-step="' + esc(String(st.step || 0)) + '">' +
+        '<span class="sm-step-num mono">#' + esc(String(st.step || 0)) + "</span>" +
+        '<div class="v15-step-body">' +
+        '<div class="lt-bot-head"><b class="small">' + esc(st.name || "") + "</b>" +
+        '<div class="iw-badge-row">' + pill(stageLbl, "info") + pill(String(st.status || "QUEUED").replace(/_/g, " "), v15VerdictTone(st.status)) + "</div></div>" +
+        '<div class="small muted">' + esc(st.prerequisites_and_action || "") + "</div>" +
+        "</div>" +
+        "</div>"
+      );
+    }).join("");
+
+    const ownerCta = isViewer
+      ? pill("VIEW-ONLY · OWNER LOCKED", "")
+      : '<a class="na-link" href="#/treasury/golive">Open Owner Go-Live Gate ›</a>';
+
+    return (
+      '<section class="v15-panel v15-zero-cap" data-v21-15-zero-cap-rollout="1" aria-label="Zero-Collateral-First 3-Stage Go-Live Command">' +
+      '<div class="sm-head">' +
+      '<div>' +
+      '<div class="iw-eyebrow">WAVE 35-F · ZERO-COLLATERAL-FIRST 3-STAGE GO-LIVE ROLLOUT COMMAND</div>' +
+      '<h3>Stage 1 Atomic Zero-Collateral FIRST ($0 Directional Risk) → Stage 2 Delta-Neutral → Stage 3 High-Alpha</h3>' +
+      "</div>" +
+      '<div class="iw-badge-row">' +
+      originPill(zc.evidence_status, "STANDBY") +
+      pill(String(s1.length) + " STAGE-1 ATOMIC", "ok") +
+      pill(String(s2.length) + " STAGE-2 NEUTRAL", "info") +
+      pill(String(s3.length) + " STAGE-3 ALPHA", "warn") +
+      ownerCta +
+      "</div>" +
+      "</div>" +
+      '<div class="md-rate-kpis">' +
+      '<div class="md-kpi-card"><span class="iw-k">Stage 1 Directional Collateral</span><span class="md-kpi-val num up">$0</span><span class="small muted">Atomic flash-loan / PTB revert protection</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">Stage 1 Planning Gas Reserve</span><span class="md-kpi-val num info">' + esc(hideBalance ? "••••" : fmtCompactUsd(totalGasUsd, false)) + '</span><span class="small muted">7 atomic systems · gas only (no principal at risk)</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">Stage 1 Avg Checklist Score</span><span class="md-kpi-val num">' + esc(avgReadiness.toFixed(1) + "%") + '</span><span class="small muted">Code, fast-path, revert, hard-lines, RPC &amp; soak</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">Estate Modules Mapped</span><span class="md-kpi-val num">' + esc(inv.estate_modules_reported != null ? String(inv.estate_modules_reported) : String(inv.registry_modules_present || 0)) + '</span><span class="small muted">' + esc(String(inv.registry_modules_present || 0)) + " registry modules indexed · ALL DISARMED</span></div>" +
+      "</div>" +
+      '<div class="v15-stage-block" data-v21-15-stage="1">' +
+      '<div class="zc-subhead"><b>STAGE 1 (ONLINE FIRST · $0 DIRECTIONAL COLLATERAL · ATOMIC REVERT) — 7 Systems</b><span class="small muted">Deploy &amp; soak first before committing directional capital</span></div>' +
+      '<div class="v15-stage1-grid">' + s1Cards + "</div>" +
+      "</div>" +
+      '<div class="v15-two-col">' +
+      '<div class="v15-stage-block" data-v21-15-stage="2">' +
+      '<div class="zc-subhead"><b>STAGE 2 (SECOND · DELTA-NEUTRAL COMPOUNDERS) — 5 Systems</b></div>' +
+      '<div class="v15-stage-stack">' + renderCompactStageList(s2, 2) + "</div>" +
+      "</div>" +
+      '<div class="v15-stage-block" data-v21-15-stage="3">' +
+      '<div class="zc-subhead"><b>STAGE 3 (THIRD · HIGH-ALPHA CHERRY-PICKED DIRECTIONAL) — 3 Systems</b></div>' +
+      '<div class="v15-stage-stack">' + renderCompactStageList(s3, 3) + "</div>" +
+      "</div>" +
+      "</div>" +
+      '<div class="v15-two-col" data-v21-15-anti-sabotage="1">' +
+      '<div class="v15-audit-box ok">' +
+      '<div class="zc-subhead"><b>5 Non-Negotiable Hard Lines (NEVER WEAKEN)</b>' + pill(String(hardLines.length) + " LOCKED", "ok") + "</div>" +
+      '<ol class="v15-list">' + hardLinesHtml + "</ol>" +
+      "</div>" +
+      '<div class="v15-audit-box warn">' +
+      '<div class="zc-subhead"><b>7 Identified Self-Sabotage Frictions (Fixed / Flagged)</b>' + pill(String(frictions.length) + " AUDITED", "warn") + "</div>" +
+      '<ul class="v15-list">' + frictionsHtml + "</ul>" +
+      "</div>" +
+      "</div>" +
+      '<details class="pb-archive-details" data-v21-15-rollout-playbook="1" open>' +
+      '<summary class="pb-archive-summary"><b>Ordered 1–8 Rollout Playbook</b>' + pill(String(steps.length) + " STEPS", "info") + '<span class="small muted">Strict sequence: Zero-Cap Atomics → Delta-Neutral → Proven OOS Directional</span></summary>' +
+      '<div class="v15-playbook-grid">' + playbookHtml + "</div>" +
+      "</details>" +
+      '<span class="src">Read-only Wave 35-F rollout readiness · state/zero_collateral_golive.json · zero auto-arm · PAPER_SHADOW_ONLY</span>' +
+      "</section>"
+    );
+  }
+
+  // ------------------------------------------------------------------------- Module 2A: Compact Cherry-Pick Headline KPI Card (for #/home/launch & #/home/overview)
+  function renderCherryPickHeadlineKpiHtml(srcObj, opts) {
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const cp = payload.cherryPick;
+    const avail = !!(cp && cp.available === true);
+    const ports = avail && cp.portfolios && typeof cp.portfolios === "object" ? cp.portfolios : {};
+    const p1 = ports.P1_ALL_INDIVIDUALS_EQUAL_1X || {};
+    const p2 = ports.P2_OOS_CHERRY_PICKED_ALPHA_1X || {};
+    const p3 = ports.P3_OOS_CHERRY_PICKED_VOL15_INSTITUTIONAL || {};
+    const p6 = ports.P6_BTC_BUY_AND_HOLD || {};
+    const col = avail && cp.collateral_overlay_comparison && typeof cp.collateral_overlay_comparison === "object" ? cp.collateral_overlay_comparison : {};
+    const oa = avail && cp.overfit_audit && typeof cp.overfit_audit === "object" ? cp.overfit_audit : {};
+    const bkt = avail && cp.current_cherry_picked_basket && typeof cp.current_cherry_picked_basket === "object" ? cp.current_cherry_picked_basket : {};
+
+    return (
+      '<section class="v15-panel v15-cherry-kpi" data-v21-15-cherry-kpi="1" aria-label="Causal OOS Cherry-Picked Max-Profit Headline">' +
+      '<div class="sm-head">' +
+      '<div>' +
+      '<div class="iw-eyebrow">WAVE 35-C · CAUSAL OOS CHERRY-PICKED MAX-PROFIT META-PORTFOLIO HEADLINE</div>' +
+      '<h3>Strictly Causal Walk-Forward Cherry-Picking vs Equal-Weight &amp; BTC Buy-and-Hold</h3>' +
+      "</div>" +
+      '<div class="iw-badge-row">' +
+      (avail ? originPill(cp.data_origin) : pill("OFFLINE STANDBY", "")) +
+      (avail && oa.honest_promotion_verdict ? pill(String(oa.honest_promotion_verdict).replace(/_/g, " "), v15VerdictTone(oa.honest_promotion_verdict)) : "") +
+      '<a class="na-link" href="#/home/neural" data-sysmap-lt-tab="cherry_pick">Open Full SVG Charts &amp; 25-Strategy Leaderboard ›</a>' +
+      "</div>" +
+      "</div>" +
+      '<div class="md-rate-kpis">' +
+      '<div class="md-kpi-card"><span class="iw-k">P2 OOS Cherry-Picked 1x</span><span class="md-kpi-val num ' + (avail ? "up" : "soft") + '">' + esc(avail ? "SR " + ltSignedStr(p2.oos_sharpe, 2, "") + " · " + ltSignedStr(p2.cagr_pct, 1, "%") : "Standby") + '</span><span class="small muted">' + esc(avail ? "Max DD " + ltNumStr(p2.max_dd_pct, 2, "%") + " · 2x Cost SR " + ltSignedStr(p2.cost_stress_2x_sharpe, 2, "") + " · vs P1 SR " + ltSignedStr(p1.oos_sharpe, 2, "") : "Purged expanding WF top-K uncorrelated sleeves") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">P3 Institutional Vol-15 Target</span><span class="md-kpi-val num ' + (avail ? "up" : "soft") + '">' + esc(avail ? ltSignedStr(p3.cagr_pct, 1, "%") + " CAGR" : "Standby") + '</span><span class="small muted">' + esc(avail ? "OOS SR " + ltSignedStr(p3.oos_sharpe, 2, "") + " · Max DD " + ltNumStr(p3.max_dd_pct, 2, "%") + " · vs BTC DD " + ltNumStr(p6.max_dd_pct, 1, "%") : "15% vol target + causal DD brakes + borrow drag") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Separate Collateral Overlay</span><span class="md-kpi-val num info">' + esc(avail ? "+" + ltNumStr(col.overlay_bps_per_year, 2, " bps/yr") : "+602.04 bps/yr") + '</span><span class="small muted">0 directional delta · NEVER mixed into alpha Sharpe</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">Overfit Audit &amp; Active Basket</span><span class="md-kpi-val num">' + esc(avail ? "Retention " + ltNumStr(oa.oos_retention_ratio !== null && oa.oos_retention_ratio !== undefined ? oa.oos_retention_ratio * 100 : null, 1, "%") : "Standby") + '</span><span class="small muted">' + esc(avail ? "CSCV PBO " + ltNumStr(oa.cscv_pbo, 3, "") + " · DSR " + ltNumStr(oa.firm_trial_dsr, 3, "") + " · " + String(bkt.selected_count || 0) + " sleeves chosen" : "P2/P5 OOS retention, CSCV PBO & N=345 firm DSR") + "</span></div>" +
+      "</div>" +
+      "</section>"
+    );
+  }
+
+  // ------------------------------------------------------------------------- Module 2B: Full Causal OOS Cherry-Picked Dashboard + Dual Pure Inline SVG Charts
+  function renderCherryPickDashboardHtml(srcObj, opts) {
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const cp = payload.cherryPick;
+    const avail = !!(cp && cp.available === true);
+    const win = avail && cp.window && typeof cp.window === "object" ? cp.window : {};
+    const ports = avail && cp.portfolios && typeof cp.portfolios === "object" ? cp.portfolios : {};
+    const col = avail && cp.collateral_overlay_comparison && typeof cp.collateral_overlay_comparison === "object" ? cp.collateral_overlay_comparison : {};
+    const indiv = avail && Array.isArray(cp.individual_strategies) ? cp.individual_strategies : [];
+    const bkt = avail && cp.current_cherry_picked_basket && typeof cp.current_cherry_picked_basket === "object" ? cp.current_cherry_picked_basket : {};
+    const curve = avail && Array.isArray(cp.equity_curve) ? cp.equity_curve : [];
+    const oa = avail && cp.overfit_audit && typeof cp.overfit_audit === "object" ? cp.overfit_audit : {};
+
+    const equitySvg = buildSvgLineChartHtml({
+      width: 720,
+      height: 220,
+      points: curve,
+      dataAttr: "data-v21-15-svg-equity",
+      title: "Normalized OOS NAV Equity Curve (Start = 100 · Pure Inline SVG)",
+      ariaLabel: "Normalized OOS NAV Equity Curve comparing P2 Cherry-Picked 1x, P1 Equal Weight, P3 Vol-15 and P6 BTC",
+      emptyText: "Standby — awaiting state/max_profit_cherry_pick.json equity curve",
+      series: [
+        { key: "oos_cherry_1x_nav", label: "P2 Cherry-Picked 1x", color: "#34d399", strokeWidth: 2.5 },
+        { key: "oos_cherry_vol15_nav", label: "P3 Vol-15", color: "#ffc65c", strokeWidth: 2.1 },
+        { key: "all_equal_nav", label: "P1 All Equal 1x", color: "#9ca3b0", strokeWidth: 1.7 },
+        { key: "btc_nav", label: "P6 BTC Buy & Hold", color: "#38e8d6", strokeWidth: 1.7, dash: "5 4" },
+      ],
+    });
+
+    const ddSvg = buildSvgLineChartHtml({
+      width: 720,
+      height: 110,
+      points: curve,
+      underwater: true,
+      dataAttr: "data-v21-15-svg-dd",
+      title: "Underwater Drawdown Comparison (Risk Control vs BTC Drawdowns)",
+      ariaLabel: "Underwater Drawdown comparison between Vol-15, Vol-25 and BTC Buy and Hold",
+      emptyText: "Standby — awaiting underwater drawdown series",
+      series: [
+        { key: "vol15_dd_pct", label: "P3 Vol-15 DD", color: "#ffc65c", strokeWidth: 2.0, fillArea: true },
+        { key: "vol25_dd_pct", label: "P4 Vol-25 DD", color: "#ff6a2b", strokeWidth: 1.6 },
+        { key: "btc_dd_pct", label: "P6 BTC DD", color: "#ff7080", strokeWidth: 1.6, dash: "4 4", fillArea: true },
+      ],
+    });
+
+    const pOrder = [
+      "P1_ALL_INDIVIDUALS_EQUAL_1X",
+      "P2_OOS_CHERRY_PICKED_ALPHA_1X",
+      "P3_OOS_CHERRY_PICKED_VOL15_INSTITUTIONAL",
+      "P4_OOS_CHERRY_PICKED_VOL25_MAX_EXTRACTION",
+      "P5_INSAMPLE_ORACLE_CHERRY_PICK",
+      "P6_BTC_BUY_AND_HOLD",
+    ];
+    const portRows = avail
+      ? pOrder.map(function (pk) {
+          const r = ports[pk];
+          if (!r) return "";
+          const isOracle = pk === "P5_INSAMPLE_ORACLE_CHERRY_PICK" || !!r.in_sample_tag;
+          const badgeHtml = isOracle
+            ? pill(String(r.in_sample_tag || "IN_SAMPLE_UPPER_BOUND_NOT_TRADEABLE"), "warn")
+            : pill(String(r.verdict || "OK").replace(/_/g, " "), v15VerdictTone(r.verdict));
+          return (
+            '<tr data-cp-portfolio="' + esc(pk) + '"' + (isOracle ? ' class="v15-row-oracle"' : "") + ">" +
+            '<td><div class="zc-venue-name"><b>' + esc(r.label || pk) + '</b><span class="zc-venue-role mono">' + esc(pk) + "</span></div></td>" +
+            '<td class="n mono">' + esc(ltSignedStr(r.full_sharpe, 2, "")) + "</td>" +
+            '<td class="n mono"><b>' + esc(ltSignedStr(r.oos_sharpe, 2, "")) + "</b></td>" +
+            '<td class="n mono">' + esc(ltSignedStr(r.cagr_pct, 2, "%")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(r.max_dd_pct, 2, "%")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(r.calmar, 2, "")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(r.win_rate_pct, 1, "%")) + "</td>" +
+            '<td class="n mono">' + esc(ltSignedStr(r.cost_stress_2x_sharpe, 2, "")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(r.dsr, 3, "")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(r.pbo, 3, "")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(r.end_nav, 1, "")) + "</td>" +
+            "<td>" + badgeHtml + "</td>" +
+            "</tr>"
+          );
+        }).join("")
+      : '<tr><td colspan="12" class="small muted">Standby · awaiting state/max_profit_cherry_pick.json</td></tr>';
+
+    const colPorts = col.portfolios && typeof col.portfolios === "object" ? col.portfolios : {};
+    const colRowsHtml = Object.keys(colPorts).map(function (pk) {
+      const c = colPorts[pk] || {};
+      const pa = c.pure_alpha || {};
+      const wo = c.with_collateral_overlay || {};
+      return (
+        "<tr>" +
+        '<td class="mono small"><b>' + esc(pk.replace(/_/g, " ")) + "</b></td>" +
+        '<td class="n mono">' + esc(ltSignedStr(pa.oos_sharpe, 2, "") + " / " + ltSignedStr(pa.cagr_pct, 2, "%")) + "</td>" +
+        '<td class="n mono up">' + esc(ltSignedStr(wo.oos_sharpe, 2, "") + " / " + ltSignedStr(wo.cagr_pct, 2, "%")) + "</td>" +
+        '<td class="n mono info">' + esc(ltSignedStr(c.cagr_boost_pct, 2, "%") + " (" + ltSignedStr(c.sharpe_delta, 2, " SR") + ")") + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    const holdings = Array.isArray(bkt.holdings) ? bkt.holdings : [];
+    const basketBarsHtml = holdings.length
+      ? holdings.map(function (h) {
+          const w = parseFiniteNum(h.weight_pct) || 0;
+          return (
+            '<div class="v15-bkt-row" data-cp-holding="' + esc(h.strategy_id || "") + '">' +
+            '<div class="v15-bkt-meta">' +
+            '<span class="small"><b>' + esc(h.name || h.strategy_id || "") + "</b></span>" +
+            '<span class="mono small muted">' + esc(String(h.vertical || "")) + " · Train SR " + esc(ltSignedStr(h.train_sharpe, 2, "")) + " · OOS SR " + esc(ltSignedStr(h.oos_sharpe, 2, "")) + " · <b>" + esc(w.toFixed(1) + "%") + "</b></span>" +
+            "</div>" +
+            v15SafePctBar(w, "ok") +
+            "</div>"
+          );
+        }).join("")
+      : '<div class="small muted">Standby · no active cherry-picked basket loaded yet</div>';
+
+    const indivRows = indiv.length
+      ? indiv.map(function (r) {
+          return (
+            '<tr data-cp-indiv="' + esc(r.strategy_id || "") + '">' +
+            '<td class="mono small muted">#' + esc(String(r.rank || 0)) + "</td>" +
+            '<td><div class="zc-venue-name"><b>' + esc(r.name || r.strategy_id || "") + '</b><span class="zc-venue-role mono">' + esc(r.strategy_id || "") + (r.currently_selected_latest_fold ? " · ★ SELECTED" : "") + "</span></div></td>" +
+            '<td>' + pill(String(r.vertical || "OTHER"), "info") + "</td>" +
+            '<td class="n mono">' + esc(ltSignedStr(r.full_sharpe, 2, "")) + "</td>" +
+            '<td class="n mono"><b>' + esc(ltSignedStr(r.oos_sharpe, 2, "")) + "</b></td>" +
+            '<td class="n mono">' + esc(ltSignedStr(r.cagr_pct, 1, "%")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(r.max_dd_pct, 1, "%")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(r.win_rate_pct, 1, "%")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(r.profit_factor, 2, "")) + "</td>" +
+            '<td class="n mono">' + esc(ltSignedStr(r.corr_to_btc, 2, "")) + "</td>" +
+            '<td class="n mono">' + esc(ltSignedStr(r.cost_stress_2x_sharpe, 2, "")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(r.cherry_pick_selection_rate_pct, 0, "%")) + "</td>" +
+            "<td>" + pill(String(r.verdict || "UNKNOWN").replace(/_/g, " "), v15VerdictTone(r.verdict)) + "</td>" +
+            "</tr>"
+          );
+        }).join("")
+      : '<tr><td colspan="13" class="small muted">Standby · awaiting 25-strategy individual leaderboard</td></tr>';
+
+    return (
+      '<section class="v15-panel v15-cherry" data-v21-15-cherry-pick-chart="1" aria-label="Causal OOS Cherry-Picked Max-Profit Dashboard">' +
+      '<div class="sm-head">' +
+      '<div>' +
+      '<div class="iw-eyebrow">WAVE 35-C · STRICTLY CAUSAL OOS CHERRY-PICKED MAX-PROFIT META-PORTFOLIO &amp; INLINE SVG CHARTS</div>' +
+      '<h3>P1–P6 Walk-Forward Portfolios, Underwater Drawdowns, Separate Collateral Overlay &amp; 25-Strategy Leaderboard</h3>' +
+      "</div>" +
+      '<div class="iw-badge-row">' +
+      (avail ? originPill(cp.data_origin) : pill("OFFLINE STANDBY", "")) +
+      (avail ? pill(String(win.fold_count || 0) + " PURGED FOLDS · " + String(win.oos_days || 0) + "D OOS", "info") : "") +
+      (avail && oa.honest_promotion_verdict ? pill(String(oa.honest_promotion_verdict).replace(/_/g, " "), v15VerdictTone(oa.honest_promotion_verdict)) : "") +
+      "</div>" +
+      "</div>" +
+      (avail && oa.plain_english_summary ? '<div class="v15-note small soft">' + esc(oa.plain_english_summary) + "</div>" : "") +
+      '<div class="v15-svg-stack">' + equitySvg + ddSvg + "</div>" +
+      '<div class="lt-subblock" data-v21-15-cherry-portfolios="1">' +
+      '<div class="zc-subhead"><b>6-Portfolio Side-by-Side Comparison (P1–P6 · Identical OOS Window)</b><span class="small muted">P5 Oracle is explicitly flagged IN_SAMPLE_UPPER_BOUND_NOT_TRADEABLE</span></div>' +
+      '<div class="tw"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>Portfolio</th><th class="n">Full SR</th><th class="n">OOS SR</th><th class="n">CAGR</th><th class="n">Max DD</th><th class="n">Calmar</th><th class="n">Win%</th><th class="n">2x Cost SR</th><th class="n">DSR</th><th class="n">PBO</th><th class="n">End NAV</th><th>Verdict</th>' +
+      "</tr></thead><tbody>" + portRows + "</tbody></table></div>" +
+      "</div>" +
+      '<div class="v15-two-col">' +
+      '<div class="v15-audit-box info" data-v21-15-collateral-overlay="1">' +
+      '<div class="zc-subhead"><b>Separate Transparent Collateral Stacking Overlay</b>' + pill("+" + ltNumStr(col.overlay_bps_per_year, 2, " bps/yr") + " @ 0 DELTA", "info") + "</div>" +
+      '<div class="small muted">' + esc(col.caveat || "Offline subsystem estimate — NEVER blended silently into pure alpha Sharpe.") + "</div>" +
+      (colRowsHtml
+        ? '<div class="tw"><table class="iw-table zc-table lt-table"><thead><tr><th>Portfolio</th><th class="n">Pure Alpha (SR/CAGR)</th><th class="n">With Overlay</th><th class="n">Delta</th></tr></thead><tbody>' + colRowsHtml + "</tbody></table></div>"
+        : "") +
+      "</div>" +
+      '<div class="v15-audit-box ok" data-v21-15-cherry-basket="1">' +
+      '<div class="zc-subhead"><b>Currently Selected Cherry-Picked Basket (Fold #' + esc(String(bkt.fold_index || 0)) + ')</b>' + pill(String(bkt.selected_count || holdings.length) + " SLEEVES · " + ltNumStr(bkt.invested_weight_pct, 0, "% INVESTED"), "ok") + "</div>" +
+      '<div class="small muted">' + esc(bkt.test_start && bkt.test_end ? "OOS Window " + bkt.test_start + " -> " + bkt.test_end + " · Fallback: " + String(bkt.fallback_used || "NONE") : "Latest walk-forward fold weight allocation") + "</div>" +
+      '<div class="v15-bkt-list">' + basketBarsHtml + "</div>" +
+      "</div>" +
+      "</div>" +
+      '<div class="lt-subblock" data-v21-15-cherry-leaderboard="1">' +
+      '<div class="zc-subhead"><b>' + esc(String(indiv.length || 25)) + '-Strategy Individual Real-Data Leaderboard (7 Orthogonal Verticals)</b><span class="small muted">Ranked by causal OOS Sharpe · ★ = chosen in latest fold</span></div>' +
+      '<div class="tw"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>#</th><th>Strategy</th><th>Vertical</th><th class="n">Full SR</th><th class="n">OOS SR</th><th class="n">CAGR</th><th class="n">Max DD</th><th class="n">Win%</th><th class="n">PF</th><th class="n">Corr BTC</th><th class="n">2x SR</th><th class="n">Sel%</th><th>Verdict</th>' +
+      "</tr></thead><tbody>" + indivRows + "</tbody></table></div>" +
+      "</div>" +
+      '<span class="src">Read-only Wave 35-C causal walk-forward allocator · state/max_profit_cherry_pick.json · zero external scripts · PAPER_SHADOW_ONLY</span>' +
+      "</section>"
+    );
+  }
+
+  // ------------------------------------------------------------------------- Module 3: Unified All-Strategies Performance Ledger + 10-Vertical Backtests
+  function filterPerfLedgerRows(rows, opts) {
+    const list = Array.isArray(rows) ? rows : [];
+    const options = opts && typeof opts === "object" ? opts : {};
+    const q = String(options.search || "").trim().toLowerCase();
+    const cat = String(options.category || "ALL").trim().toUpperCase();
+    const prov = String(options.provenance || "ALL").trim().toUpperCase();
+
+    return list.filter(function (r) {
+      if (!r || typeof r !== "object") return false;
+      if (cat !== "ALL" && String(r.category || "").toUpperCase() !== cat) return false;
+      if (prov !== "ALL" && String(r.data_provenance || "").toUpperCase() !== prov) return false;
+      if (q) {
+        const hay = [
+          r.strategy_id || "",
+          r.human_name || "",
+          r.desk || "",
+          r.desk_name || "",
+          r.category || "",
+          r.data_provenance || "",
+          r.performance_verdict || "",
+          r.plain_english_perf_note || "",
+        ].join(" ").toLowerCase();
+        if (hay.indexOf(q) < 0) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderUnifiedPerfLedgerResultsHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const hideBalance = !!options.hideBalance;
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const pl = payload.perfLedger;
+    const avail = !!(pl && pl.available === true && Array.isArray(pl.strategy_rows));
+    const allRows = avail ? pl.strategy_rows : [];
+    const filtered = filterPerfLedgerRows(allRows, options);
+
+    if (!avail) {
+      return {
+        shownCount: 0,
+        totalCount: 0,
+        html: '<div class="so-empty" data-perf-empty="1"><b>Unified Performance Ledger Offline Standby</b><span class="small muted">Run 22-stage scripts/refresh_live_master_app.py to load all 167+ strategy performance rows.</span></div>',
+      };
+    }
+    if (!filtered.length) {
+      return {
+        shownCount: 0,
+        totalCount: allRows.length,
+        html: '<div class="so-empty" data-perf-empty="1"><b>No strategies match these filters</b><span class="small muted">Clear the search query or switch Category / Provenance filters back to All.</span></div>',
+      };
+    }
+
+    const bodyRows = filtered.map(function (r) {
+      const baseSr = parseFiniteNum(r.baseline_sharpe);
+      const upgSr = parseFiniteNum(r.upgraded_sharpe);
+      const dSr = parseFiniteNum(r.sharpe_delta);
+      const srArrow = baseSr !== null || upgSr !== null
+        ? (baseSr !== null ? ltSignedStr(baseSr, 2, "") : "—") + " → " + (upgSr !== null ? ltSignedStr(upgSr, 2, "") : "—") + (dSr !== null ? " (" + ltSignedStr(dSr, 2, "") + ")" : "")
+        : "—";
+      const dsrPbo = (r.dsr != null || r.pbo != null)
+        ? (r.dsr != null ? ltNumStr(r.dsr, 2, "") : "—") + " / " + (r.pbo != null ? ltNumStr(r.pbo, 2, "") : "—")
+        : "—";
+      const pnlStr = r.live_paper_pnl_usd != null ? ltUsd(r.live_paper_pnl_usd, hideBalance, true) : "—";
+      return (
+        '<tr data-perf-row="' + esc(r.strategy_id || "") + '" data-perf-cat="' + esc(r.category || "") + '">' +
+        '<td><div class="zc-venue-name"><b>' + esc(r.human_name || r.strategy_id || "") + '</b><span class="zc-venue-role mono">' + esc(r.strategy_id || "") + " · " + esc(r.desk_name || r.desk || "") + "</span></div></td>" +
+        '<td>' + pill(String(r.category || "OTHER").replace(/_/g, " "), r.category === "COMBINED_META" ? "ok" : r.category === "RETIRED_ARCHIVED" ? "bad" : "info") + "</td>" +
+        '<td>' + pill(String(r.data_provenance || "NONE").replace(/_/g, " "), r.data_provenance === "REAL_PARQUET_WALKFORWARD" || r.data_provenance === "LIVE_PAPER_TAPE" ? "ok" : "") + "</td>" +
+        '<td class="n mono small">' + esc(srArrow) + "</td>" +
+        '<td class="n mono"><b>' + esc(r.oos_sharpe != null ? ltSignedStr(r.oos_sharpe, 2, "") : "—") + "</b></td>" +
+        '<td class="n mono">' + esc(r.ann_return_pct != null ? ltSignedStr(r.ann_return_pct, 1, "%") : "—") + "</td>" +
+        '<td class="n mono">' + esc(r.max_dd_pct != null ? ltNumStr(r.max_dd_pct, 1, "%") : "—") + "</td>" +
+        '<td class="n mono">' + esc(r.win_rate_pct != null ? ltNumStr(r.win_rate_pct, 1, "%") : "—") + "</td>" +
+        '<td class="n mono">' + esc(r.profit_factor != null ? ltNumStr(r.profit_factor, 2, "") : "—") + "</td>" +
+        '<td class="n mono">' + esc(r.trade_count != null ? String(r.trade_count) : "—") + "</td>" +
+        '<td class="n mono small">' + esc(dsrPbo) + "</td>" +
+        '<td class="n mono">' + esc(pnlStr) + "</td>" +
+        '<td>' + pill(String(r.performance_verdict || "N/A").replace(/_/g, " "), v15VerdictTone(r.performance_verdict)) + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    return {
+      shownCount: filtered.length,
+      totalCount: allRows.length,
+      html:
+        '<div class="tw"><table class="iw-table zc-table lt-table"><thead><tr>' +
+        '<th>Strategy</th><th>Category</th><th>Provenance</th><th class="n">Base → Upg (Δ)</th><th class="n">OOS SR</th><th class="n">CAGR</th><th class="n">Max DD</th><th class="n">Win%</th><th class="n">PF</th><th class="n">Trades</th><th class="n">DSR / PBO</th><th class="n">Paper PnL</th><th>Verdict</th>' +
+        "</tr></thead><tbody>" + bodyRows + "</tbody></table></div>",
+    };
+  }
+
+  function renderUnifiedPerfLedgerHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const hideBalance = !!options.hideBalance;
+    const searchVal = String(options.search || "");
+    const catVal = String(options.category || "ALL").trim().toUpperCase();
+    const provVal = String(options.provenance || "ALL").trim().toUpperCase();
+
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const pl = payload.perfLedger;
+    const vt = payload.verticals;
+    const plAvail = !!(pl && pl.available === true);
+    const vtAvail = !!(vt && vt.available === true);
+
+    const allRows = plAvail && Array.isArray(pl.strategy_rows) ? pl.strategy_rows : [];
+    const sum = plAvail && pl.summary && typeof pl.summary === "object" ? pl.summary : {};
+    const curve = plAvail && Array.isArray(pl.equity_curve) ? pl.equity_curve : [];
+    const meta = plAvail && pl.meta_strategy_combined && typeof pl.meta_strategy_combined === "object" ? pl.meta_strategy_combined : {};
+    const hl = meta.headline_before_vs_after && typeof meta.headline_before_vs_after === "object" ? meta.headline_before_vs_after : {};
+    const lp = plAvail && pl.live_paper_fleet_summary && typeof pl.live_paper_fleet_summary === "object" ? pl.live_paper_fleet_summary : {};
+
+    const metaSvg = buildSvgLineChartHtml({
+      width: 720,
+      height: 180,
+      points: curve,
+      dataAttr: "data-v21-15-meta-svg",
+      title: "Combined Meta-Strategy Equity Curve (Stacked vs Standalone vs Legacy vs BTC · Start = 100)",
+      ariaLabel: "Combined Meta-Strategy Equity Curve comparing Stacked Meta, Standalone Upgraded, Legacy Equal and BTC",
+      emptyText: "Standby — awaiting state/strategy_performance_ledger.json equity curve",
+      series: [
+        { key: "stacked_meta_nav", label: "Stacked Meta", color: "#34d399", strokeWidth: 2.4 },
+        { key: "standalone_nav", label: "Standalone Upgraded", color: "#ffc65c", strokeWidth: 1.9 },
+        { key: "legacy_nav", label: "Legacy Equal", color: "#9ca3b0", strokeWidth: 1.7 },
+        { key: "btc_nav", label: "BTC Buy & Hold", color: "#38e8d6", strokeWidth: 1.6, dash: "5 4" },
+      ],
+    });
+
+    const vList = vtAvail && Array.isArray(vt.verticals) ? vt.verticals : [];
+    const vSum = vtAvail && vt.summary && typeof vt.summary === "object" ? vt.summary : {};
+    const vertRows = vList.length
+      ? vList.map(function (v) {
+          return (
+            '<tr data-v15-vertical="' + esc(v.vertical_id || "") + '">' +
+            '<td><div class="zc-venue-name"><b>' + esc(v.human_name || v.vertical_id || "") + '</b><span class="zc-venue-role mono">' + esc(v.vertical_id || "") + " · " + esc(String(v.category || "")) + "</span></div></td>" +
+            '<td class="n mono small">' + esc(String(v.symbols_count || 0) + " / " + num(v.bar_count || 0, 0)) + "</td>" +
+            '<td class="n mono">' + esc(ltSignedStr(v.full_sharpe, 2, "")) + "</td>" +
+            '<td class="n mono"><b>' + esc(ltSignedStr(v.oos_sharpe, 2, "")) + "</b></td>" +
+            '<td class="n mono">' + esc(ltSignedStr(v.cagr_pct, 1, "%")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(v.max_dd_pct, 1, "%")) + "</td>" +
+            '<td class="n mono">' + esc(String(v.trade_count || 0)) + "</td>" +
+            '<td class="n mono">' + esc(ltSignedStr(v.cost_stress_2x_sharpe, 2, "")) + "</td>" +
+            '<td class="n mono">' + esc(ltSignedStr(v.corr_to_btc, 2, "")) + "</td>" +
+            "<td>" + pill(String(v.verdict || "UNKNOWN").replace(/_/g, " "), v15VerdictTone(v.verdict)) + "</td>" +
+            "</tr>"
+          );
+        }).join("")
+      : '<tr><td colspan="10" class="small muted">Standby · awaiting state/max_profit_verticals.json (V01–V10)</td></tr>';
+
+    const catCounts = Object.create(null);
+    catCounts.ALL = allRows.length;
+    allRows.forEach(function (r) {
+      const c = String((r && r.category) || "OTHER").toUpperCase();
+      catCounts[c] = (catCounts[c] || 0) + 1;
+    });
+    const catBtns = PERF_LEDGER_CAT_FILTERS.map(function (cf) {
+      const on = catVal === cf.id;
+      const cnt = plAvail ? " (" + String(catCounts[cf.id] || 0) + ")" : "";
+      return (
+        '<button type="button" class="iw-chip' + (on ? " on" : "") + '" data-perf-filter-cat="' + esc(cf.id) + '" aria-pressed="' + (on ? "true" : "false") + '">' +
+        esc(cf.label + cnt) +
+        "</button>"
+      );
+    }).join("");
+
+    const provSet = Object.create(null);
+    allRows.forEach(function (r) {
+      const pv = String((r && r.data_provenance) || "").toUpperCase();
+      if (pv) provSet[pv] = (provSet[pv] || 0) + 1;
+    });
+    const provOpts = '<option value="ALL"' + (provVal === "ALL" ? " selected" : "") + '>All Provenance Sources</option>' +
+      Object.keys(provSet).sort().map(function (pv) {
+        return '<option value="' + esc(pv) + '"' + (provVal === pv ? " selected" : "") + ">" + esc(pv.replace(/_/g, " ") + " (" + String(provSet[pv]) + ")") + "</option>";
+      }).join("");
+
+    const res = renderUnifiedPerfLedgerResultsHtml(srcObj, {
+      search: searchVal,
+      category: catVal,
+      provenance: provVal,
+      hideBalance: hideBalance,
+    });
+
+    return (
+      '<section class="v15-panel v15-perf" data-v21-15-perf-ledger="1" aria-label="Unified All-Strategies Performance Ledger and 10 Verticals">' +
+      '<div class="sm-head">' +
+      '<div>' +
+      '<div class="iw-eyebrow">WAVE 34-C + 35-B · UNIFIED ALL-STRATEGIES PERFORMANCE LEDGER &amp; 10-VERTICAL BACKTEST SUITE</div>' +
+      '<h3>All ' + esc(String(plAvail ? (sum.row_count || allRows.length) : 167)) + ' Strategies (Old, New, Retired, Live Paper &amp; Meta) + 10 Real-Data Verticals</h3>' +
+      "</div>" +
+      '<div class="iw-badge-row">' +
+      (plAvail ? originPill(pl.data_origin) : pill("OFFLINE STANDBY", "")) +
+      pill(String(plAvail ? (sum.rows_with_numeric_sharpe || 0) : 0) + " SCORED SHARPE", "info") +
+      pill("PAPER_SHADOW_ONLY", "info") +
+      "</div>" +
+      "</div>" +
+      '<div class="md-rate-kpis">' +
+      '<div class="md-kpi-card"><span class="iw-k">Meta Stacked vs Legacy OOS SR</span><span class="md-kpi-val num">' + esc(plAvail ? ltSignedStr(hl.stacked_oos_sharpe, 2, "") + " vs " + ltSignedStr(hl.legacy_oos_sharpe, 2, "") : "Standby") + '</span><span class="small muted">' + esc(plAvail ? "Max DD " + ltNumStr(hl.stacked_max_dd_pct, 1, "%") + " vs BTC " + ltNumStr(hl.btc_max_dd_pct, 1, "%") : "Combined meta-strategy benchmark") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Live Paper Fleet Active Equity</span><span class="md-kpi-val num up">' + esc(plAvail && lp.active_total_paper_equity_usd != null ? ltUsd(lp.active_total_paper_equity_usd, hideBalance, false) : "Standby") + '</span><span class="small muted">' + esc(plAvail ? String(lp.active_live_ticking_count || 0) + " active ticking · PnL " + ltUsd(lp.active_combined_paper_pnl_usd, hideBalance, true) : "Paper books isolated from real money") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">10-Vertical Bars Processed</span><span class="md-kpi-val num info">' + esc(vtAvail ? num(vSum.total_bars_processed || 0, 0) : "Standby") + '</span><span class="small muted">' + esc(vtAvail ? String(vSum.total_symbols_scanned || 0) + " symbols · Best: " + String(vSum.best_oos_vertical || "—") : "V01–V10 multi-vertical suite") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Catalogued Ledger Rows</span><span class="md-kpi-val num">' + esc(plAvail ? String(allRows.length) : "Standby") + '</span><span class="small muted">Every row carries honest provenance (zero invented Sharpe)</span></div>' +
+      "</div>" +
+      metaSvg +
+      '<div class="lt-subblock" data-v21-15-verticals-table="1">' +
+      '<div class="zc-subhead"><b>Wave 35-B · 10-Vertical Real-Data Backtest Matrix (V01–V10)</b>' + (vtAvail ? originPill(vt.data_origin) : pill("STANDBY", "")) + "</div>" +
+      '<div class="tw"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>Vertical</th><th class="n">Syms / Bars</th><th class="n">Full SR</th><th class="n">OOS SR</th><th class="n">CAGR</th><th class="n">Max DD</th><th class="n">Trades</th><th class="n">2x Cost SR</th><th class="n">Corr BTC</th><th>Verdict</th>' +
+      "</tr></thead><tbody>" + vertRows + "</tbody></table></div>" +
+      "</div>" +
+      '<div class="so-controls" data-perf-controls="1">' +
+      '<div class="v15-perf-inputs">' +
+      '<input type="search" class="field so-search" data-perf-search="1" value="' + esc(searchVal) + '" placeholder="Search all strategies by name, ID, desk, category, provenance, or verdict…" aria-label="Search unified performance ledger">' +
+      '<select class="field so-select" data-perf-filter-prov="1" aria-label="Filter by data provenance">' + provOpts + "</select>" +
+      '<button type="button" class="ghost small so-reset" data-perf-reset="1">Reset</button>' +
+      "</div>" +
+      '<div class="so-status-row" role="group" aria-label="Filter performance ledger by category">' + catBtns + "</div>" +
+      '<div class="so-count-bar small muted"><span data-perf-count="1">' +
+      esc(plAvail ? "Showing " + String(res.shownCount) + " of " + String(res.totalCount) + " strategy ledger rows" : "Offline standby · 0 rows loaded") +
+      "</span><span>Honest blanks for non-backtested / infra modules · zero invented numbers</span></div>" +
+      "</div>" +
+      '<div class="so-results" data-perf-results="1">' + res.html + "</div>" +
+      '<span class="src">Read-only Wave 34-C + 35-B ledger · state/strategy_performance_ledger.json + state/max_profit_verticals.json · PAPER_SHADOW_ONLY</span>' +
+      "</section>"
+    );
+  }
+
+  // ------------------------------------------------------------------------- Module 4: 23-Strategy Retired & Archived Resurrection Before-vs-After Lab
+  function renderResurrectionLabHtml(srcObj, opts) {
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const rr = payload.resurrection;
+    const avail = !!(rr && rr.available === true);
+    const sum = avail && rr.summary && typeof rr.summary === "object" ? rr.summary : {};
+    const coh = avail && rr.cohorts && typeof rr.cohorts === "object" ? rr.cohorts : {};
+    const rows = avail && Array.isArray(rr.results) ? rr.results : [];
+    const cp = avail && rr.causality_proof && typeof rr.causality_proof === "object" ? rr.causality_proof : {};
+
+    const cohHtml = Object.keys(coh).map(function (ck) {
+      const c = coh[ck] || {};
+      return (
+        '<div class="md-kpi-card" data-rrl-cohort="' + esc(ck) + '">' +
+        '<span class="iw-k">' + esc(ck.replace(/_/g, " ")) + "</span>" +
+        '<span class="md-kpi-val num">' + esc(String(c.module_count || 0) + " mods") + "</span>" +
+        '<span class="small muted">' + esc("Pass " + String(c.resurrected_pass || 0) + " · Borderline " + String(c.promising_borderline || 0) + " · Failed " + String(c.still_failed_confirmed || 0)) + "</span>" +
+        "</div>"
+      );
+    }).join("");
+
+    const tblRows = rows.length
+      ? rows.map(function (r) {
+          const isComp = r.evaluation_role !== "CORE_ENGINE";
+          const befTxt = isComp ? "Companion" : ltSignedStr(r.before_oos_sharpe, 2, "") + " / " + ltNumStr(r.before_max_dd_pct, 1, "%");
+          const aftTxt = isComp ? "→ " + String(r.linked_core_engine || "core") : ltSignedStr(r.after_oos_sharpe, 2, "") + " / " + ltNumStr(r.after_max_dd_pct, 1, "%");
+          const dltTxt = isComp ? "—" : ltSignedStr(r.sharpe_delta_oos, 2, "");
+          const savTxt = isComp ? "—" : ltSignedStr(r.cost_savings_bps_yr, 0, " bp");
+          return (
+            '<tr data-rrl-id="' + esc(r.strategy_id || "") + '" data-rrl-verdict="' + esc(r.verdict || "STILL_FAILED_CONFIRMED") + '">' +
+            '<td><div class="zc-venue-name"><b>' + esc(r.display_name || r.strategy_id || "") + '</b><span class="zc-venue-role mono">' + esc(r.strategy_id || "") + "</span></div></td>" +
+            '<td>' + pill(String(r.cohort || "").replace(/_/g, " "), "info") + "</td>" +
+            '<td class="small zc-wrap-cell">' + esc(r.original_failure_reason || "—") + "</td>" +
+            '<td class="n mono small">' + esc(befTxt) + "</td>" +
+            '<td class="n mono small">' + esc(aftTxt) + "</td>" +
+            '<td class="n mono"><b>' + esc(dltTxt) + "</b></td>" +
+            '<td class="n mono small">' + esc(savTxt) + "</td>" +
+            '<td>' + pill(String(r.verdict || "STILL_FAILED_CONFIRMED").replace(/_/g, " "), v15VerdictTone(r.verdict)) + "</td>" +
+            '<td class="small zc-wrap-cell">' + esc(r.plain_english_diagnosis || "") + "</td>" +
+            "</tr>"
+          );
+        }).join("")
+      : '<tr><td colspan="9" class="small muted">Standby · awaiting state/retired_resurrection_lab.json (all 23 archived strategies)</td></tr>';
+
+    return (
+      '<section class="v15-panel v15-rrl" data-v21-15-resurrection-lab="1" aria-label="23-Strategy Retired Resurrection Lab">' +
+      '<div class="sm-head">' +
+      '<div>' +
+      '<div class="iw-eyebrow">WAVE 34-A · 23-STRATEGY RETIRED &amp; ARCHIVED RESURRECTION LAB (BEFORE VS AFTER)</div>' +
+      '<h3>Honest Before-vs-After Evaluation of All 23 Closed Strategies Under Wave 26–34 Institutional Upgrades</h3>' +
+      "</div>" +
+      '<div class="iw-badge-row">' +
+      (avail ? originPill(rr.data_origin) : pill("OFFLINE STANDBY", "")) +
+      (avail ? pill(cp.all_ok ? "CAUSAL PROOF OK" : "CHECK CAUSAL", cp.all_ok ? "ok" : "warn") : "") +
+      pill("SEALED HOLDOUTS UNOPENED", "info") +
+      "</div>" +
+      "</div>" +
+      '<div class="md-rate-kpis">' +
+      '<div class="md-kpi-card"><span class="iw-k">RESURRECTED_PASS</span><span class="md-kpi-val num ' + (avail && (sum.resurrected_pass_count || 0) > 0 ? "up" : "soft") + '">' + esc(avail ? String(sum.resurrected_pass_count || 0) : "—") + '</span><span class="small muted">Strict bar: OOS SR ≥ 0.75, DSR ≥ 0.80, PBO ≤ 0.35</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">PROMISING_BORDERLINE_SHADOW</span><span class="md-kpi-val num warn-t">' + esc(avail ? String(sum.promising_borderline_count || 0) : "—") + '</span><span class="small muted">' + esc(avail && Array.isArray(sum.borderline_ids) && sum.borderline_ids.length ? sum.borderline_ids.join(", ") : "Candidates for fresh registration only") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">STILL_FAILED_CONFIRMED</span><span class="md-kpi-val num down">' + esc(avail ? String(sum.still_failed_confirmed_count || 0) : "—") + '</span><span class="small muted">Confirmed dead · stays archived · ' + esc(avail ? String(sum.companion_harnesses || 4) : "4") + " companion harnesses</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Median Δ OOS SR / Cost Saved</span><span class="md-kpi-val num info">' + esc(avail ? ltSignedStr(sum.median_sharpe_delta_oos, 2, "") + " · " + ltNumStr(sum.median_cost_savings_bps_yr, 0, " bp/yr") : "Standby") + '</span><span class="small muted">N_eff = ' + esc(avail ? String(sum.n_trials_effective || 320) : "320+") + " effective firm trials</span></div>" +
+      "</div>" +
+      (cohHtml ? '<div class="md-rate-kpis">' + cohHtml + "</div>" : "") +
+      (avail && sum.averages_note ? '<div class="v15-note small soft">' + esc(sum.averages_note) + "</div>" : "") +
+      '<div class="tw" data-v21-15-resurrection-table="1"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>Strategy (23 Total)</th><th>Cohort</th><th>Original Failure Reason</th><th class="n">Before OOS SR/DD</th><th class="n">After OOS SR/DD</th><th class="n">Δ OOS SR</th><th class="n">Cost Saved</th><th>Verdict</th><th>Plain-English Diagnosis</th>' +
+      "</tr></thead><tbody>" + tblRows + "</tbody></table></div>" +
+      '<span class="src">Read-only Wave 34-A resurrection audit · state/retired_resurrection_lab.json · zero holdout leakage · PAPER_SHADOW_ONLY</span>' +
+      "</section>"
+    );
+  }
+
+  // ------------------------------------------------------------------------- Module 5: 16-Pillar Estate, Data Lake & Covered-vs-Missed Profit Map
+  function renderPillarsGapMapHtml(srcObj, opts) {
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const pg = payload.pillarsGap;
+    const avail = !!(pg && pg.available === true);
+    const sum = avail && pg.summary && typeof pg.summary === "object" ? pg.summary : {};
+    const pillars = avail && Array.isArray(pg.pillars) ? pg.pillars : [];
+    const dl = avail && pg.data_lake && typeof pg.data_lake === "object" ? pg.data_lake : {};
+    const domains = Array.isArray(dl.domains) ? dl.domains : [];
+    const frontiers = avail && Array.isArray(pg.missed_frontiers) ? pg.missed_frontiers : [];
+
+    const pillarCardsHtml = pillars.length
+      ? pillars.map(function (p) {
+          const mat = parseFiniteNum(p.maturity_score_0_100);
+          const covTone = v15VerdictTone(p.coverage_status);
+          return (
+            '<article class="v15-pillar-card" data-v21-15-pillar-card="' + esc(p.pillar_id || "") + '">' +
+            '<div class="lt-bot-head">' +
+            '<span class="mono small"><b>' + esc(p.pillar_id || "") + "</b> · " + esc(p.name || "") + "</span>" +
+            pill(String(p.coverage_status || "PARTIAL").replace(/_/g, " "), covTone) +
+            "</div>" +
+            '<div class="v15-pbar-row">' +
+            '<span class="mono small">Maturity <b>' + esc(mat !== null ? mat.toFixed(1) + "%" : "—") + "</b></span>" +
+            '<span class="mono small muted">Engines ' + esc(String(p.engines_built_count || 0)) + "/" + esc(String(p.engines_expected_count || 0)) + (p.live_money_capable ? " · LIVE-CAPABLE" : "") + "</span>" +
+            "</div>" +
+            v15SafePctBar(mat, covTone) +
+            '<div class="small soft"><b>Covered:</b> ' + esc(p.what_is_covered || "—") + "</div>" +
+            '<div class="small muted"><b>Missing / Blocking:</b> ' + esc(p.what_is_missed_or_blocking || "—") + "</div>" +
+            (p.highest_impact_next_upgrade ? '<div class="small info"><b>Next Upgrade:</b> ' + esc(p.highest_impact_next_upgrade) + "</div>" : "") +
+            "</article>"
+          );
+        }).join("")
+      : '<div class="so-empty"><b>16-Pillar Gap Map Standby</b><span class="small muted">Run 22-stage scripts/refresh_live_master_app.py to load all 16 institutional pillars, 20 data domains &amp; 8 missed profit frontiers.</span></div>';
+
+    const dlUtilPct = parseFiniteNum(dl.data_lake_utilization_pct != null ? dl.data_lake_utilization_pct : sum.data_lake_utilization_pct);
+    const domainChipsHtml = domains.length
+      ? domains.map(function (d) {
+          const ust = String(d.utilization_status || "MISSING_IN_ENV").toUpperCase();
+          const tone = ust === "ACTIVELY_EXPLOITED" ? "ok" : ust === "UNDER_EXPLOITED_ON_DISK" ? "warn" : ust === "UNCONNECTED_GOLDMINE" ? "bad" : "";
+          return (
+            '<div class="lt-domain-chip" data-v15-domain="' + esc(d.dataset_key || "") + '">' +
+            '<span class="mono small">' + esc(String(d.dataset_key || "").replace(/^data\//, "")) + "</span>" +
+            pill(ust === "ACTIVELY_EXPLOITED" ? "ACTIVE" : ust === "UNDER_EXPLOITED_ON_DISK" ? "UNDER-USED" : ust === "UNCONNECTED_GOLDMINE" ? "GOLDMINE" : "ABSENT", tone) +
+            "</div>"
+          );
+        }).join("")
+      : '<div class="small muted">Standby · 20 local data lake domains awaiting scan</div>';
+
+    const frontierRowsHtml = frontiers.length
+      ? frontiers.map(function (f) {
+          const mp = Array.isArray(f.missing_pieces) ? f.missing_pieces.slice(0, 2).join(" · ") : "";
+          return (
+            '<tr data-v15-frontier="' + esc(f.frontier_id || "") + '">' +
+            '<td class="mono small muted">#' + esc(String(f.priority_rank || 0)) + "</td>" +
+            '<td><div class="zc-venue-name"><b>' + esc(f.title || f.frontier_id || "") + '</b><span class="zc-venue-role mono">' + esc(f.frontier_id || "") + " · " + esc(f.estimated_capital_efficiency || "") + "</span></div></td>" +
+            '<td class="small zc-wrap-cell">' + esc(f.realistic_edge_profile || f.why_profitable || "—") + "</td>" +
+            '<td class="small zc-wrap-cell">' + esc(mp || f.current_status_in_apex || "—") + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(f.build_progress_pct, 0, "%")) + "</td>" +
+            '<td>' + pill(String(f.coverage_status || "MISSED").replace(/_/g, " "), v15VerdictTone(f.coverage_status)) + "</td>" +
+            "</tr>"
+          );
+        }).join("")
+      : '<tr><td colspan="6" class="small muted">Standby · awaiting Top 8 ranked missed legal profit frontiers</td></tr>';
+
+    return (
+      '<section class="v15-panel v15-pillars" data-v21-15-pillars-gap="1" aria-label="16-Pillar Estate Coverage vs Missed Profit Verticals Map">' +
+      '<div class="sm-head">' +
+      '<div>' +
+      '<div class="iw-eyebrow">WAVE 35-A · 16-PILLAR ESTATE, 20-DOMAIN DATA LAKE &amp; COVERED-VS-MISSED PROFIT MAP</div>' +
+      '<h3>Machine-Verified Institutional Coverage Audit &amp; Top 8 Ranked Missed Legal Frontiers</h3>' +
+      "</div>" +
+      '<div class="iw-badge-row">' +
+      (avail ? originPill(pg.data_origin) : pill("OFFLINE STANDBY", "")) +
+      (avail ? pill(pg.hard_lines_1_5_clean ? "HARD LINES 1–5 CLEAN" : "CHECK HARD LINES", pg.hard_lines_1_5_clean ? "ok" : "bad") : "") +
+      pill(String(pillars.length || 16) + " PILLARS · " + String(frontiers.length || 8) + " FRONTIERS", "info") +
+      "</div>" +
+      "</div>" +
+      '<div class="md-rate-kpis">' +
+      '<div class="md-kpi-card"><span class="iw-k">Overall Estate Coverage</span><span class="md-kpi-val num info">' + esc(avail ? ltNumStr(sum.overall_estate_coverage_pct, 1, "%") : "Standby") + '</span><span class="small muted">' + esc(avail ? "Avg Pillar Maturity " + ltNumStr(sum.pillar_average_maturity_pct, 1, "%") : "16 institutional pillars audited") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Verified Engines</span><span class="md-kpi-val num up">' + esc(avail ? String(sum.total_engines_verified || 0) : "Standby") + '</span><span class="small muted">AST-verified across repo · live paths disarmed</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">20-Domain Data Lake Utilization</span><span class="md-kpi-val num">' + esc(dlUtilPct !== null ? dlUtilPct.toFixed(1) + "%" : "Standby") + '</span><span class="small muted">' + esc(avail ? String(dl.domains_present_count || 0) + "/" + String(dl.domain_count || 20) + " domains on disk · " + num(dl.total_files || 0, 0) + " files" : "20 local data lake domains") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Top Missed Legal Frontiers</span><span class="md-kpi-val num warn-t">' + esc(String(frontiers.length || 8)) + '</span><span class="small muted">Ranked by realistic edge &amp; capital efficiency</span></div>' +
+      "</div>" +
+      (avail && sum.plain_english_executive_verdict ? '<div class="v15-note small soft">' + esc(sum.plain_english_executive_verdict) + "</div>" : "") +
+      '<div class="v15-pillar-grid">' + pillarCardsHtml + "</div>" +
+      '<div class="lt-subblock" data-v21-15-datalake="1">' +
+      '<div class="zc-subhead"><b>20-Domain Local Data Lake Utilization (' + esc(dlUtilPct !== null ? dlUtilPct.toFixed(1) + "%" : "Standby") + ')</b><span class="small muted">' + esc(avail && dl.total_size_mb != null ? num(dl.total_size_mb, 1) + " MB scanned read-only" : "Zero symlink traversal · secret filenames skipped") + "</span></div>" +
+      v15SafePctBar(dlUtilPct, dlUtilPct !== null && dlUtilPct >= 50 ? "ok" : "warn") +
+      '<div class="lt-domain-grid">' + domainChipsHtml + "</div>" +
+      "</div>" +
+      '<div class="lt-subblock" data-v21-15-missed-frontiers="1">' +
+      '<div class="zc-subhead"><b>Top 8 Ranked Unbuilt / Missed Legal Profit Frontiers (F01–F08)</b><span class="small muted">100% legal &amp; Hard Line 1–5 compliant</span></div>' +
+      '<div class="tw"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>Rank</th><th>Missed Legal Frontier</th><th>Realistic Edge Profile</th><th>Missing Pieces / Blockers</th><th class="n">Progress</th><th>Status</th>' +
+      "</tr></thead><tbody>" + frontierRowsHtml + "</tbody></table></div>" +
+      "</div>" +
+      '<span class="src">Read-only Wave 35-A estate gap audit · state/estate_verticals_gap_audit.json · zero host paths · PAPER_SHADOW_ONLY</span>' +
+      "</section>"
+    );
+  }
+
   function renderLiveTrackingPanelHtml(srcObj, opts) {
     const options = opts && typeof opts === "object" ? opts : {};
     const rawTab = String(options.ltTab || "all").trim().toLowerCase();
@@ -3186,6 +4190,9 @@
     const secVer = sfAvail && isNum(payload.secrets.engines_verified_count) ? payload.secrets.engines_verified_count : 0;
     const podPresets = pdAvail && Array.isArray(payload.pods.preset_comparisons) ? payload.pods.preset_comparisons.length : 6;
     const exVenues = exAvail && isNum(payload.exchanges.venue_count) ? payload.exchanges.venue_count : 15;
+    const perfRowsN = payload.perfLedger && payload.perfLedger.available && Array.isArray(payload.perfLedger.strategy_rows)
+      ? payload.perfLedger.strategy_rows.length
+      : 167;
 
     const tabDefs = [
       { id: "all", label: "Full Live Tracking" },
@@ -3197,6 +4204,10 @@
       { id: "secrets", label: "Secrets (" + String(secVer) + "/6)" },
       { id: "pods", label: "Pods (" + String(podPresets) + ")" },
       { id: "exchanges", label: "Exchanges (" + String(exVenues) + ")" },
+      { id: "zero_cap", label: "Zero-Cap First" },
+      { id: "cherry_pick", label: "Cherry-Pick & Charts" },
+      { id: "perf_ledger", label: "All Perf " + String(perfRowsN) },
+      { id: "resurrection", label: "Resurrection & Pillars" },
     ];
     const tabBtns = tabDefs.map(function (t) {
       const on = activeTab === t.id;
@@ -3475,13 +4486,36 @@
     const exchangesHtml = (activeTab === "all" || activeTab === "exchanges")
       ? renderExchangesSectionHtml(payload)
       : "";
+    const omitInlineV15 = options.omitInlineV2115InAll === true;
+    const isViewer = !!options.viewer;
+    const zeroCapRolloutHtml = (activeTab === "zero_cap" || (activeTab === "all" && !omitInlineV15))
+      ? '<div class="lt-section" data-lt-zero-cap="1" tabindex="-1">' + renderZeroCollateralRolloutHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer }) + "</div>"
+      : "";
+    const cherryPickHtml = (activeTab === "cherry_pick" || (activeTab === "all" && !omitInlineV15))
+      ? '<div class="lt-section" data-lt-cherry-pick="1" tabindex="-1">' + renderCherryPickDashboardHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer }) + "</div>"
+      : "";
+    const perfLedgerHtml = (activeTab === "perf_ledger" || (activeTab === "all" && !omitInlineV15))
+      ? '<div class="lt-section" data-lt-perf-ledger="1" tabindex="-1">' + renderUnifiedPerfLedgerHtml(srcObj, {
+          hideBalance: hideBalance,
+          viewer: isViewer,
+          search: options.perfSearch,
+          category: options.perfCategory,
+          provenance: options.perfProvenance,
+        }) + "</div>"
+      : "";
+    const resurrectionHtml = (activeTab === "resurrection" || (activeTab === "all" && !omitInlineV15))
+      ? '<div class="lt-section" data-lt-resurrection="1" tabindex="-1">' +
+        renderResurrectionLabHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer }) +
+        renderPillarsGapMapHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer }) +
+        "</div>"
+      : "";
 
     return (
       '<section class="md-board lt-board" data-live-tracking-panel="1" data-lt-active-tab="' + esc(activeTab) + '" tabindex="-1">' +
       '<div class="md-head">' +
       '<div class="zc-head-l">' +
-      '<div class="iw-eyebrow">WAVE 27–32 · LIVE NEURAL MESH, 661+ ESTATE, WAVE 31 SECRETS, WAVE 32 PODS &amp; 15-VENUE EXCHANGE MATRIX</div>' +
-      '<div class="zc-title-row"><h3><span class="iw-mnemonic">COUPLINGS</span> Live All-Desks Tracking, Neural Mesh, Wave 31 Secrets &amp; Wave 32 Pods / Exchanges</h3>' +
+      '<div class="iw-eyebrow">WAVE 27–35 · LIVE NEURAL MESH, ZERO-CAP GO-LIVE, CHERRY-PICK SVG CHARTS, 167-ROW PERF LEDGER, RESURRECTION LAB &amp; 16-PILLAR MAP</div>' +
+      '<div class="zc-title-row"><h3><span class="iw-mnemonic">COUPLINGS</span> Live All-Desks Tracking, Zero-Cap Rollout, Cherry-Pick Charts &amp; Unified Performance</h3>' +
       pill(boardStatusLabel, boardStatusTone) +
       originPill(boardOrigin) +
       pill(String(evalCount) + "/" + String(MASTER_COUPLING_CATALOG.length) + " COUPLINGS", evalCount === MASTER_COUPLING_CATALOG.length ? "ok" : "") +
@@ -3503,7 +4537,11 @@
       secretsHtml +
       podsHtml +
       exchangesHtml +
-      '<span class="src">Read-only viewer-safe live tracking (v21.14.0) · honest data_origin provenance · zero orders, zero keys, zero external URLs · PAPER_SHADOW_ONLY</span>' +
+      zeroCapRolloutHtml +
+      cherryPickHtml +
+      perfLedgerHtml +
+      resurrectionHtml +
+      '<span class="src">Read-only viewer-safe live tracking (v21.15.0) · 22-stage refresh · honest data_origin provenance · zero orders, zero keys, zero external URLs · PAPER_SHADOW_ONLY</span>' +
       "</section>"
     );
   }
@@ -4499,19 +5537,38 @@
       omsEnabledCount: omsOn,
       omsTotalCount: omsTot,
     });
+    const zeroCapRolloutHtml = renderZeroCollateralRolloutHtml(srcObj, {
+      viewer: isViewer,
+      hideBalance: hideBalance,
+    });
+    const cherryHeadlineHtml = renderCherryPickHeadlineKpiHtml(srcObj, {
+      viewer: isViewer,
+      hideBalance: hideBalance,
+    });
+    const neuralExtraHtml = options.isNeuralRoute === true
+      ? renderCherryPickDashboardHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance }) +
+        renderPillarsGapMapHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance })
+      : "";
     const liveTrackingHtml = renderLiveTrackingPanelHtml(srcObj, {
       ltTab: options.ltTab,
       hideBalance: hideBalance,
+      viewer: isViewer,
+      omitInlineV2115InAll: true,
+      perfSearch: options.perfSearch,
+      perfCategory: options.perfCategory,
+      perfProvenance: options.perfProvenance,
     });
 
     return (
       '<div class="hnc-deck" data-v21-13-home-deck="1">' +
       systemMapHtml +
       nextActionsHtml +
-      '<section class="hnc-banner" data-v21-13-home-command="1" aria-label="APEX v21.14.0 Live Platform Command Banner">' +
+      zeroCapRolloutHtml +
+      cherryHeadlineHtml +
+      '<section class="hnc-banner" data-v21-13-home-command="1" aria-label="APEX v21.15.0 Live Platform Command Banner">' +
       '<div class="hnc-banner-top">' +
       '<div class="zc-head-l">' +
-      '<div class="iw-eyebrow">APEX CONTROL CENTER · WAVES 26–32 FRONT-PAGE NEURAL COMMAND</div>' +
+      '<div class="iw-eyebrow">APEX CONTROL CENTER · WAVES 26–35 FRONT-PAGE NEURAL COMMAND</div>' +
       '<div class="zc-title-row">' +
       '<h2>APEX Neural Command &amp; Live Upgrade Suite</h2>' +
       pill("v" + VERSION, "ok") +
@@ -4532,6 +5589,7 @@
       "</div>" +
       "</section>" +
       matrixHtml +
+      neuralExtraHtml +
       liveTrackingHtml +
       "</div>"
     );
@@ -4617,7 +5675,7 @@
     const masterDesksHtml = renderMasterDesksBoardHtml(data, { mdTab: options.mdTab, hideBalance: hideBalance });
     const zeroCapHtml = renderZeroCapWarRoomHtml(data, { zcTab: options.zcTab, hideBalance: hideBalance });
     const solanaSpeedHtml = renderSolanaSpeedStackHtml(data);
-    const liveTrackingHtml = renderLiveTrackingPanelHtml(data, { ltTab: options.ltTab, hideBalance: hideBalance });
+    const liveTrackingHtml = renderLiveTrackingPanelHtml(data, { ltTab: options.ltTab, hideBalance: hideBalance, viewer: isViewer });
 
     const cardsHtml = activeLayout.cards
       .map(function (k) {
@@ -4688,11 +5746,13 @@
     STRATEGY_ORGANIZER_STATUS_FILTERS: STRATEGY_ORGANIZER_STATUS_FILTERS,
     STRATEGY_ORGANIZER_DESKS: STRATEGY_ORGANIZER_DESKS,
     STRATEGY_ORGANIZER_VENUES: STRATEGY_ORGANIZER_VENUES,
+    PERF_LEDGER_CAT_FILTERS: PERF_LEDGER_CAT_FILTERS,
     resolveDeskLayout: resolveDeskLayout,
     esc: esc,
     buildScreenerRows: buildScreenerRows,
     filterScreenerRows: filterScreenerRows,
     filterStrategyOrganizerRows: filterStrategyOrganizerRows,
+    filterPerfLedgerRows: filterPerfLedgerRows,
     renderMasterDesksBoardHtml: renderMasterDesksBoardHtml,
     renderZeroCapWarRoomHtml: renderZeroCapWarRoomHtml,
     renderSolanaSpeedStackHtml: renderSolanaSpeedStackHtml,
@@ -4704,6 +5764,13 @@
     renderStrategyOrganizerHtml: renderStrategyOrganizerHtml,
     renderStrategyOrganizerResultsHtml: renderStrategyOrganizerResultsHtml,
     renderPaperBookHealthHtml: renderPaperBookHealthHtml,
+    renderZeroCollateralRolloutHtml: renderZeroCollateralRolloutHtml,
+    renderCherryPickHeadlineKpiHtml: renderCherryPickHeadlineKpiHtml,
+    renderCherryPickDashboardHtml: renderCherryPickDashboardHtml,
+    renderUnifiedPerfLedgerHtml: renderUnifiedPerfLedgerHtml,
+    renderUnifiedPerfLedgerResultsHtml: renderUnifiedPerfLedgerResultsHtml,
+    renderResurrectionLabHtml: renderResurrectionLabHtml,
+    renderPillarsGapMapHtml: renderPillarsGapMapHtml,
     renderWorkbenchHtml: renderWorkbenchHtml,
   });
 

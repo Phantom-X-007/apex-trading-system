@@ -71,6 +71,10 @@ ALL_LIVE_TRACK_TABS = [
     "secrets",
     "pods",
     "exchanges",
+    "zero_cap",
+    "cherry_pick",
+    "perf_ledger",
+    "resurrection",
 ]
 
 
@@ -145,8 +149,8 @@ def test_e2e_14_stage_offline_refresh_generates_and_verifies_all_snapshots(w30d_
     assert report["paper_shadow_only"] is True
     assert report["live_order_capable"] is False
     assert report["offline_only"] is True
-    assert report["stages_completed"] == 16
-    assert report["stages_total"] == 16
+    assert report["stages_completed"] == 22
+    assert report["stages_total"] == 22
     assert report["isolated_errors"] == {}
     assert report["feeds_total"] == 38
     assert report["feeds_written"] == 38
@@ -420,7 +424,7 @@ console.log(JSON.stringify({
     )
     out = json.loads(proc.stdout)
 
-    assert out["version"] == "21.14.0"
+    assert out["version"] == "21.15.0"
     assert out["tabs"] == ALL_LIVE_TRACK_TABS
     for m, ok in out["mnemonicChecks"].items():
         assert ok is True, f"Mnemonic {m} missing from app.js or index.html"
@@ -475,22 +479,43 @@ console.log(JSON.stringify({
     assert "Standby" in out["offlineHtml"]
     assert "NaN" not in out["offlineHtml"] and "undefined" not in out["offlineHtml"]
 
-    # Strict XSS escaping
+    # Strict XSS escaping (v21.15.0 renders legitimate CSP-'self' inline <svg> charts; verify zero XSS tags or on* event attributes via HTMLParser)
+    from html.parser import HTMLParser
+
+    class _XssTagCheck(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.tags: list[str] = []
+            self.on_attrs: list[tuple[str, str]] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            self.tags.append(t)
+            for k, _ in attrs:
+                if k.lower().startswith("on"):
+                    self.on_attrs.append((t, k.lower()))
+
     xss_html = out["xssHtml"]
+    parser = _XssTagCheck()
+    parser.feed(xss_html)
+    assert "script" not in parser.tags
+    assert "img" not in parser.tags
+    assert parser.on_attrs == [], f"Unexpected inline event handlers: {parser.on_attrs}"
     assert "<script>" not in xss_html
     assert "<img " not in xss_html
-    assert "<svg " not in xss_html
+    assert "<svg onload=" not in xss_html
+    assert "&lt;svg onload=alert(3)&gt;" in xss_html
     assert "&lt;script&gt;alert(&quot;nm&quot;)&lt;/script&gt;" in xss_html
     assert "&lt;script&gt;alert(&quot;pod&quot;)&lt;/script&gt;" in xss_html
 
 
 # ------------------------------------------------------------------ 5. Version, SW, CSP 'self', node --check & Security Audit
 def test_v21_12_version_sw_csp_self_js_syntax_and_security_audit():
-    assert V.VERSION == "21.14.0"
-    assert V.SHELL == "apex-shell-v21-14"
+    assert V.VERSION == "21.15.0"
+    assert V.SHELL == "apex-shell-v21-15"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "21.14.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "21.14.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "21.15.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "21.15.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     # Strict CSP 'self' audit on modified static assets (app.js is checked by security_audit below)
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):

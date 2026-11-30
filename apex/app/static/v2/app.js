@@ -1133,7 +1133,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml() || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v21.14.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`);
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v21.15.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`);
     }
     const A = acc();
     let acctSnap;
@@ -1874,7 +1874,7 @@ function intelWorkbenchHtml(srcObj, metaObj) {
   });
 }
 
-function homeUpgradeDeckHtml() {
+function homeUpgradeDeckHtml(extraOpts) {
   if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderHomeUpgradeDeckHtml !== "function") return "";
   const o = D("/api/overview") || {};
   const svc = !VIEWER ? D("/api/services") : null;
@@ -1888,6 +1888,7 @@ function homeUpgradeDeckHtml() {
   const sw = a2 && a2.oms_switches && typeof a2.oms_switches === "object" ? a2.oms_switches : null;
   const omsEnabledCount = sw && isNum(sw.on_count) ? sw.on_count : null;
   const omsTotalCount = sw && isNum(sw.total_count) ? sw.total_count : null;
+  const pl = UI.perfLedger || { search: "", category: "ALL", provenance: "ALL" };
   return window.ApexIntelWorkbench.renderHomeUpgradeDeckHtml(srcObj, {
     mainnetArmed,
     ltTab: UI.ltTab || "all",
@@ -1895,6 +1896,10 @@ function homeUpgradeDeckHtml() {
     viewer: VIEWER,
     omsEnabledCount,
     omsTotalCount,
+    isNeuralRoute: Boolean(extraOpts && extraOpts.isNeuralRoute),
+    perfSearch: pl.search,
+    perfCategory: pl.category,
+    perfProvenance: pl.provenance,
   });
 }
 
@@ -1961,6 +1966,74 @@ function refreshStrategyOrganizerDom() {
   }
 }
 
+function cherryPickDashboardHtml() {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderCherryPickDashboardHtml !== "function") return "";
+  return window.ApexIntelWorkbench.renderCherryPickDashboardHtml(strategyOrganizerSrcObj(), {
+    viewer: VIEWER,
+    hideBalance: HIDE,
+  });
+}
+
+function unifiedPerfLedgerHtml() {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderUnifiedPerfLedgerHtml !== "function") return "";
+  const pl = UI.perfLedger || { search: "", category: "ALL", provenance: "ALL" };
+  return window.ApexIntelWorkbench.renderUnifiedPerfLedgerHtml(strategyOrganizerSrcObj(), {
+    search: pl.search,
+    category: pl.category,
+    provenance: pl.provenance,
+    viewer: VIEWER,
+    hideBalance: HIDE,
+  });
+}
+
+function refreshPerfLedgerDom() {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderUnifiedPerfLedgerResultsHtml !== "function") return;
+  if (typeof document === "undefined" || !document.querySelectorAll) return;
+  const roots = document.querySelectorAll('[data-v21-15-perf-ledger="1"]');
+  if (!roots || !roots.length) return;
+  const pl = UI.perfLedger || { search: "", category: "ALL", provenance: "ALL" };
+  const res = window.ApexIntelWorkbench.renderUnifiedPerfLedgerResultsHtml(strategyOrganizerSrcObj(), {
+    search: pl.search,
+    category: pl.category,
+    provenance: pl.provenance,
+    viewer: VIEWER,
+    hideBalance: HIDE,
+  });
+  for (const rootEl of roots) {
+    const resEl = rootEl.querySelector('[data-perf-results="1"]');
+    if (resEl) resEl.innerHTML = res.html;
+    const cntEl = rootEl.querySelector('[data-perf-count="1"]');
+    if (cntEl) {
+      cntEl.textContent = res.totalCount > 0
+        ? `Showing ${res.shownCount} of ${res.totalCount} strategy ledger rows`
+        : "Offline standby · 0 rows loaded";
+    }
+    if (rootEl.querySelectorAll) {
+      for (const btn of rootEl.querySelectorAll("[data-perf-filter-cat]")) {
+        const on = String(btn.dataset.perfFilterCat || "ALL").toUpperCase() === String(pl.category || "ALL").toUpperCase();
+        if (btn.classList) btn.classList.toggle("on", on);
+        if (btn.setAttribute) btn.setAttribute("aria-pressed", on ? "true" : "false");
+      }
+    }
+  }
+}
+
+function resurrectionLabHtml() {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderResurrectionLabHtml !== "function") return "";
+  return window.ApexIntelWorkbench.renderResurrectionLabHtml(strategyOrganizerSrcObj(), {
+    viewer: VIEWER,
+    hideBalance: HIDE,
+  });
+}
+
+function pillarsGapMapHtml() {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderPillarsGapMapHtml !== "function") return "";
+  return window.ApexIntelWorkbench.renderPillarsGapMapHtml(strategyOrganizerSrcObj(), {
+    viewer: VIEWER,
+    hideBalance: HIDE,
+  });
+}
+
 function liveTrackingOnlyHtml() {
   if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderLiveTrackingPanelHtml !== "function") return "";
   const o = D("/api/overview") || {};
@@ -1969,6 +2042,7 @@ function liveTrackingOnlyHtml() {
   return `<div class="row">${window.ApexIntelWorkbench.renderLiveTrackingPanelHtml(srcObj, {
     ltTab: UI.ltTab || "all",
     hideBalance: HIDE,
+    viewer: VIEWER,
   })}</div>`;
 }
 
@@ -2689,8 +2763,10 @@ function simStudioHtml() {
 function arsenalHtml() {
   const ar = D("/api/arsenal");
   const organizer = strategyOrganizerHtml();
-  if (!ar) return `${organizer}<div class="card">${failNote("/api/arsenal", null, "the complete strategy arsenal")}</div>`;
-  return `${organizer}<section class="card full arsenal-shell-card"><div id="arsenal-host" class="arsenal-host"></div></section>`;
+  const perfLedger = unifiedPerfLedgerHtml();
+  const resurrection = resurrectionLabHtml();
+  if (!ar) return `${organizer}${perfLedger}${resurrection}<div class="card">${failNote("/api/arsenal", null, "the complete strategy arsenal")}</div>`;
+  return `${organizer}${perfLedger}${resurrection}<section class="card full arsenal-shell-card"><div id="arsenal-host" class="arsenal-host"></div></section>`;
 }
 
 function optionsSurfaceHtml() {
@@ -4227,8 +4303,11 @@ function guideBlock(g, open = false) {
 const paperCurve = (n) => { const b = ((D("/api/papers") || {}).books || []).find((x) => x.name === n); return b && b.curve; };
 function stacksHtml() {
   const organizer = strategyOrganizerHtml();
+  const cherryPick = cherryPickDashboardHtml();
+  const perfLedger = unifiedPerfLedgerHtml();
+  const pillarsMap = pillarsGapMapHtml();
   const s = D("/api/strategies"), sm = M("/api/strategies");
-  if (!s) return `${organizer}<div class="card">${failNote("/api/strategies", null, "the strategies")}</div>`;
+  if (!s) return `${organizer}${cherryPick}${perfLedger}${pillarsMap}<div class="card">${failNote("/api/strategies", null, "the strategies")}</div>`;
   const R = s.rows || {}, Dy = s.dynamic || {}, rev = Object.fromEntries(Object.entries(Dy.alias || {}).map(([k, v]) => [v, k]));
   const switchCell = (n) => {
     const k = rev[n] || n;
@@ -4252,7 +4331,7 @@ function stacksHtml() {
       ${line("<b>Waiting for you</b>", `<span class="small soft">${(s.notices || []).filter((x) => x.kind !== "change").map((x) => esc(x.text)).join("<br>") || "Nothing yet. A strategy reaches this list after 28 days of forward record at Sharpe 1+ with a gain (sleeves), or 4 weeks with a gain and a tested-or-promising label (paper books)."}</span>`)}
       ${line("<b>Changed today</b>", `<span class="small soft">${(Dy.changes || []).map((c) => `${esc(c.sleeve)} ${num(c.from, 3)} → ${num(c.to, 3)}: ${esc(c.why)}`).join("<br>") || "No share changed today: every sleeve is still on its starting share until its record is long enough to count."}</span>`)}
       ${line("<b>ML allocator</b>", `<span class="small soft">${esc((Dy.ml || {}).status || "not run yet")}${(Dy.ml || {}).switch ? ` · ${esc(Dy.ml.switch)}` : ""}. In shadow until its own record earns it.</span>`)}</section>`;
-  return `${organizer}<div class="row">${grandMainHeroHtml()}</div>
+  return `${organizer}${cherryPick}${perfLedger}${pillarsMap}<div class="row">${grandMainHeroHtml()}</div>
     <div class="pro-only">
     <section class="card full"><h2>Every strategy, stack by stack <span class="aside">${src("Strategy records", sm.at, sm.cached)}</span></h2><span class="small soft">Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One to three weeks of forward data says very little: verdicts come at 12 or 26 weeks.</span></section>
     <div class="row"><section class="card wide"><h2>How APEX works <span class="aside small muted">the words used on this page</span></h2>${(s.overview || []).map((r) => line(`<b>${esc(r[0])}</b>`, `<span class="small soft">${esc(r[1])}</span>`)).join("") || '<div class="muted small">No glossary in this read.</div>'}</section>
@@ -4786,12 +4865,17 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27 PR 13 + Wave 30-D + Wave 33-A + Wave 33-E v21.14.0 Live All-Desks Tracking, Neural Mesh, Estate, Organizer, Wave 31 Secrets & Wave 32 Pods / Exchanges
-  out.push({ mnemonic: "ORGANIZER", label: "v21.14 138-Module Strategy Organizer (10 Desks · 15 Venues · 9-Upgrade Coverage)", hint: "ORGANIZER · 138 MODS", go: "#/strategies/stacks", focusSel: '[data-v21-14-strategy-organizer="1"]' });
+  // Wave 27 PR 13 + Wave 30-D + Wave 33-A + Wave 33-E + Wave 35-D v21.15.0 Live All-Desks Tracking, Zero-Cap Go-Live, Cherry-Pick Charts, Perf Ledger, Resurrection Lab & 16-Pillar Gap Map
+  out.push({ mnemonic: "ZEROCAP", label: "v21.15 Zero-Collateral-First 3-Stage Go-Live Command (Stage 1 Atomic -> Stage 2 -> Stage 3 + Anti-Sabotage)", hint: "ZEROCAP · STAGE 1 FIRST", go: "#/home/neural", focusSel: '[data-v21-15-zero-cap-rollout="1"]' });
+  out.push({ mnemonic: "CHERRYPICK", label: "v21.15 Causal OOS Cherry-Picked Max-Profit Meta-Portfolio (P1–P6, Dual SVG Charts, +602bp Overlay & Top 25)", hint: "CHERRYPICK · OOS SVG", go: "#/home/neural", focusSel: '[data-v21-15-cherry-pick-chart="1"]' });
+  out.push({ mnemonic: "PERFLOG", label: "v21.15 Unified All-Strategies Performance Ledger (167+ Rows: Old, New, Retired, Paper & Meta + 10 Verticals)", hint: "PERFLOG · 167 ROWS", go: "#/strategies/stacks", focusSel: '[data-v21-15-perf-ledger="1"]' });
+  out.push({ mnemonic: "RESURRECT", label: "v21.15 23-Strategy Retired & Archived Resurrection Before-vs-After Lab", hint: "RESURRECT · 23 RETIRED", go: "#/strategies/arsenal", focusSel: '[data-v21-15-resurrection-lab="1"]' });
+  out.push({ mnemonic: "PILLARS", label: "v21.15 16-Pillar Estate, 20-Domain Data Lake & Top 8 Missed Legal Profit Frontiers", hint: "PILLARS · 16 / 8", go: "#/home/neural", focusSel: '[data-v21-15-pillars-gap="1"]' });
+  out.push({ mnemonic: "ORGANIZER", label: "v21.15 138-Module Strategy Organizer (10 Desks · 15 Venues · 9-Upgrade Coverage)", hint: "ORGANIZER · 138 MODS", go: "#/strategies/stacks", focusSel: '[data-v21-14-strategy-organizer="1"]' });
   out.push({ mnemonic: "COUPLINGS", label: "All 15 Cross-Desk Couplings (§8/§14), Vetoes & carry_sameday Phase-A Gate", hint: "COUPLINGS · 15 RULES", go: "#/home/neural", focusSel: '[data-lt-couplings="1"]' });
   out.push({ mnemonic: "FLEET11", label: "11-Bot Disarmed Fleet, 18/18 Sealed MEV Lock & 13/13 Rust Hot-Path Audit", hint: "FLEET11 · 18/18 LOCK", go: "#/home/neural", focusSel: '[data-lt-fleet="1"]' });
   out.push({ mnemonic: "KIMCHI", label: "Live Venue Recorders (Upbit KRW Kimchi, HL USDT0/USDC Peg, 2026-12-09 Countdown)", hint: "KIMCHI · VENUES", go: "#/home/neural", focusSel: '[data-lt-venues="1"]' });
-  out.push({ mnemonic: "NEURAL", label: "v21.14 Neural Command: 5 Cross-Domain Meshes, Master Fund A/B & Unified Radar", hint: "NEURAL · 5 MESHES", go: "#/home/neural", focusSel: '[data-lt-neural="1"]' });
+  out.push({ mnemonic: "NEURAL", label: "v21.15 Neural Command: 5 Cross-Domain Meshes, Master Fund A/B & Unified Radar", hint: "NEURAL · 5 MESHES", go: "#/home/neural", focusSel: '[data-lt-neural="1"]' });
   out.push({ mnemonic: "ESTATE", label: "676-Module AST Estate Catalog & Live 24 Paper Books Explorer", hint: "ESTATE · 676 / 24", go: "#/home/neural", focusSel: '[data-lt-estate="1"]' });
   out.push({ mnemonic: "SECRETS", label: "Wave 31 Secrets of the Secret Cockpit (BOCPD, Center Book, VPIN, BAM/OFA, Alpha-Genesis, +602bp Collateral)", hint: "SECRETS · WAVE 31", go: "#/home/neural", focusSel: '[data-lt-secrets="1"]' });
   out.push({ mnemonic: "PODS", label: "Wave 32-A Autonomous STANDALONE vs STACKED_FEDERATED Pod Composer (6 Presets)", hint: "PODS · WAVE 32-A", go: "#/home/neural", focusSel: '[data-lt-pods="1"]' });
@@ -5170,6 +5254,12 @@ document.addEventListener("input", (e) => {
     refreshStrategyOrganizerDom();
     return;
   }
+  if (t && t.hasAttribute && t.hasAttribute("data-perf-search")) {
+    if (!UI.perfLedger) UI.perfLedger = { search: "", category: "ALL", provenance: "ALL" };
+    UI.perfLedger.search = String(t.value || "");
+    refreshPerfLedgerDom();
+    return;
+  }
   if (id === "gear") { UI.gearPick = +t.value; const gv = $("#gear-v"), gs = $("#gear-set"), gg = $("#gear-glide"), tn = D("/api/testnet") || {};
     if (gv) gv.textContent = num(+t.value, 1) + "×"; if (gs) gs.disabled = +t.value === tn.gear && !isNum(tn.gear_target); if (gg) gg.disabled = +t.value === tn.gear; }
   else if (id === "mn-addr" || id === "mn-agent" || id === "mn-cap") UI.mn[{ "mn-addr": "address", "mn-agent": "agent_address", "mn-cap": "cap_usd" }[id]] = t.value;
@@ -5190,6 +5280,12 @@ document.addEventListener("change", (e) => {
     if (!UI.stratOrg) UI.stratOrg = { search: "", status: "ALL", desk: "ALL", venue: "ALL" };
     UI.stratOrg.venue = String(t.value || "ALL").trim().toLowerCase();
     refreshStrategyOrganizerDom();
+    return;
+  }
+  if (t && t.hasAttribute && t.hasAttribute("data-perf-filter-prov")) {
+    if (!UI.perfLedger) UI.perfLedger = { search: "", category: "ALL", provenance: "ALL" };
+    UI.perfLedger.provenance = String(t.value || "ALL").trim().toUpperCase();
+    refreshPerfLedgerDom();
     return;
   }
   if (id === "tn-runner") { UI.tnPick = t.value; const sw = $("#tn-switch"); if (sw) sw.disabled = t.value === (D("/api/testnet") || {}).runner; }
@@ -5243,6 +5339,7 @@ document.addEventListener("click", (e) => {
     const tab = String(ltt.dataset.ltTab || "all").toLowerCase();
     const allowedLt = (typeof window !== "undefined" && window.ApexIntelWorkbench && window.ApexIntelWorkbench.LIVE_TRACK_TABS) || [
       "all", "couplings", "fleet", "venues", "neural", "estate", "secrets", "pods", "exchanges",
+      "zero_cap", "cherry_pick", "perf_ledger", "resurrection",
     ];
     if (allowedLt.includes(tab)) {
       UI.ltTab = tab;
@@ -5255,12 +5352,34 @@ document.addEventListener("click", (e) => {
     const tab = String(smt.dataset.sysmapLtTab || "all").toLowerCase();
     const allowedLt = (typeof window !== "undefined" && window.ApexIntelWorkbench && window.ApexIntelWorkbench.LIVE_TRACK_TABS) || [
       "all", "couplings", "fleet", "venues", "neural", "estate", "secrets", "pods", "exchanges",
+      "zero_cap", "cherry_pick", "perf_ledger", "resurrection",
     ];
     if (allowedLt.includes(tab)) {
       UI.ltTab = tab;
       const href = smt.getAttribute("href");
       if (!href || location.hash === href) render();
     }
+    return;
+  }
+  const pfc = e.target.closest("[data-perf-filter-cat]");
+  if (pfc) {
+    e.preventDefault();
+    const catVal = String(pfc.dataset.perfFilterCat || "ALL").trim().toUpperCase();
+    if (!UI.perfLedger) UI.perfLedger = { search: "", category: "ALL", provenance: "ALL" };
+    UI.perfLedger.category = catVal;
+    refreshPerfLedgerDom();
+    return;
+  }
+  const pReset = e.target.closest("[data-perf-reset]");
+  if (pReset) {
+    e.preventDefault();
+    UI.perfLedger = { search: "", category: "ALL", provenance: "ALL" };
+    const rootEl = pReset.closest('[data-v21-15-perf-ledger="1"]') || document;
+    const qEl = rootEl.querySelector("[data-perf-search]");
+    if (qEl) qEl.value = "";
+    const pvEl = rootEl.querySelector("[data-perf-filter-prov]");
+    if (pvEl) pvEl.value = "ALL";
+    refreshPerfLedgerDom();
     return;
   }
   const sfs = e.target.closest("[data-strat-filter-status]");
