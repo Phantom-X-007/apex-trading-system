@@ -21,6 +21,10 @@ Removing the flag returns to that decision the next day.
 Wave 26-E (opt-in, off by default): decide/allocate(admission_mode="tight") admit a zero-share sleeve on Audit S07's calibrated bar
 (tight_admission); throttle/carry_scale/combo_carry(throttle_mode="regime") use regime_throttle_scale in place of the drawdown throttle.
 Neither is selected by any runner here: switching one on changes live risk limits and is the owner's decision.
+
+Wave 36-LB1 (opt-in, off by default): evaluate_live_bocpd_and_o2_o4_guard is an entry guard for new risk (BOCPD changepoint, conformal
+width, O4 manipulation veto, O2 cascade veto on fade sleeves, telemetry age). It acts only when a caller puts a "guard" mapping in the
+regime throttle's regime. It can only lower a scale, never raise one, and a reduction never reaches it. No runner here passes it.
 """
 from __future__ import annotations
 
@@ -28,7 +32,7 @@ import json
 import math
 import os
 import secrets
-from decimal import Context, Decimal, localcontext
+from decimal import ROUND_FLOOR, Context, Decimal, localcontext
 from fractions import Fraction
 from pathlib import Path
 from typing import Callable, Dict, List, Mapping, Optional, Tuple
@@ -305,14 +309,23 @@ def _scorer_age(last, rec: pd.Series, day: pd.Timestamp) -> Tuple[bool, bool, Op
         return True, True, None
 
 
-def regime_throttle_scale(btc_above_ma200, box_stress_bp, drawdown, *, reduce_only: bool = False, action: str = "") -> Decimal:
+def regime_throttle_scale(btc_above_ma200, box_stress_bp, drawdown, *, reduce_only: bool = False, action: str = "",
+                          guard: Optional[Mapping] = None) -> Decimal:
     """Wave 22-B's regime throttle (stop_throttle_study's REGIME_GATE): a multiplier in [0, 1] on exposure that adds risk. Calm, BTC above
     its MA200 and box-spread stress under 100 bp: 1. One trigger (BTC under its MA200, or stress at 100 bp or more): 0.5. Both, or stress at
     130 bp or more: 0.25. Missing, NaN or Inf BTC or box telemetry: REGIME_FLOOR. A drawdown at TURBO_DD or deeper (where the legacy
     throttle is 0 too), negative, or not a finite number: 0, checked first (Codex review of PR #306). A reduction (reduce_only, HALT,
-    FLATTEN) is never scaled or blocked: 1."""
-    if reduce_only or str(action or "").strip().upper() in ("HALT", "FLATTEN"):
+    FLATTEN) is never scaled or blocked: 1, checked before everything else, the guard included. reduce_only counts only as a bool or the
+    int 1 (Wave 26-E's callers): a truthy string such as "no" or "false" is not a reduction (Gemini review of PR #365).
+    guard (Wave 36-LB1, opt-in): evaluate_live_bocpd_and_o2_o4_guard's keyword arguments. The scale is multiplied by the guard's
+    size_mult, and is 0 when the guard blocks or cannot be read. None (the default) leaves the scale as it was."""
+    if ((isinstance(reduce_only, (bool, np.bool_)) and bool(reduce_only)) or (type(reduce_only) is int and reduce_only == 1)
+            or str(action or "").strip().upper() in ("HALT", "FLATTEN")):
         return Decimal(1)
+    if guard is not None:
+        scale, mult = regime_throttle_scale(btc_above_ma200, box_stress_bp, drawdown), _guard_mult(guard)
+        with localcontext(_GUARD_FLOOR):             # the caller's Decimal context can neither round this up nor trap it
+            return scale * mult
     dd, box = _dec(drawdown), _dec(box_stress_bp)
     if dd is None or dd < 0 or dd >= Decimal(str(TURBO_DD)):
         return Decimal(0)
@@ -322,6 +335,109 @@ def regime_throttle_scale(btc_above_ma200, box_stress_bp, drawdown, *, reduce_on
     if box >= BOX_CRISIS_BP or (bear and stress):
         return REGIME_CRISIS
     return REGIME_STRESS if (bear or stress) else REGIME_CALM
+
+
+# ------------------------------------------------------------------------------------------------ Wave 36-LB1: BOCPD and O2/O4 entry guard
+# Opt-in (see the module's note). The thresholds come from the Wave 27-35 offline studies (the C11 O2-cascade-by-fade coupling, the O4
+# manipulation veto, the BOCPD and conformal overlays). They are copied here, not imported, so no offline module is reachable from the live path.
+GUARD_MAX_AGE_S = Decimal("300")
+BOCPD_STEPS = ((Decimal("0.90"), Decimal("0")), (Decimal("0.75"), Decimal("0.25")), (Decimal("0.50"), Decimal("0.50")))
+CONFORMAL_WIDE = Decimal("1.5")                  # a prediction interval wider than this x its usual width scales size by 1 / the width
+GUARD_PLACES = Decimal("0.0001")                 # 1 / a conformal width is floored to this, never rounded up
+FADE_MARKERS = ("fade", "revers", "revert", "mean_rev", "meanrev")  # in a sleeve's name ("-" read as "_"): it trades against the move
+_GUARD_FLOOR = Context(prec=40, rounding=ROUND_FLOOR)
+# O4's alerts name a bare ticker ("BTC", "NVDA") where a caller may name the venue's market ("BTC-PERP", "BTC/USDC:USDC", "xyz:NVDA-PERP"),
+# or the other way round (Gemini review of PR #365). Both sides are read down to the ticker: the quote and settle after "/", then one
+# trailing market suffix. A dex's own veto ("xyz:TSLA") stays that dex's: it does not veto "flx:TSLA". A bare ticker vetoes it on every dex.
+_O4_SUFFIXES = ("-USDT-SWAP", "-USDC-SWAP", "-USD-SWAP", "-USDT-PERP", "-USDC-PERP", "-USD-PERP", "-PERPETUAL", "-PERP", "_PERP", "-USDT",
+                "-USDC", "-USD")
+
+
+def _o4_norm(raw: str) -> str:
+    """A symbol or O4 token as its ticker, upper case, its dex prefix kept: "btc/usdc:usdc" and "BTC-PERP" are "BTC"."""
+    s = raw.strip().upper()
+    if "/" in s and s.split("/", 1)[0]:
+        s = s.split("/", 1)[0]
+    for suf in _O4_SUFFIXES:
+        if s.endswith(suf) and len(s) > len(suf):
+            return s[:-len(suf)]
+    return s
+
+
+def _guard_num(x, name: str, lo: Optional[Decimal] = None, hi: Optional[Decimal] = None) -> Optional[Decimal]:
+    """None stays None (not given). Anything else must be a finite number inside [lo, hi]: a bool, a string, NaN or Inf is a ValueError."""
+    if x is None:
+        return None
+    d = None if isinstance(x, str) else _dec(x)
+    if d is None or (lo is not None and d < lo) or (hi is not None and d > hi):
+        raise ValueError(f"{name} {x!r} is not a finite number" + (f" in [{lo}, {hi}]" if lo is not None or hi is not None else ""))
+    return d
+
+
+def evaluate_live_bocpd_and_o2_o4_guard(symbol, sleeve_name, *, is_risk_reducing=False, halt_active=False, flatten_active=False,
+                                        bocpd_changepoint_prob=None, conformal_width_mult=None, o4_vetoed_tokens=None,
+                                        o2_cascade_veto_active=False, telemetry_age_s=None,
+                                        max_telemetry_age_s=GUARD_MAX_AGE_S) -> dict:
+    """The share of a new entry that may go ahead, as {"allowed", "size_mult" (a Decimal in [0, 1]), "risk_reduction_bypass", "reasons"}.
+    A risk reduction, a HALT or a FLATTEN (any of the three flags True) returns allowed at 1 first, before anything else is read, whatever
+    the vetoes or the telemetry say. For new risk the guard fails closed: a flag that is not a bool, a symbol or sleeve that is not a
+    non-empty string, a number that is a bool, a string, NaN, Inf or out of range, or o4_vetoed_tokens that is not a list, tuple or set of
+    non-empty strings is a ValueError. A missing, future (negative) or stale (over max_telemetry_age_s) telemetry age blocks. So does the
+    symbol in o4_vetoed_tokens, and an active O2 cascade veto on a fade or mean-reversion sleeve (trend and momentum sleeves are not
+    blocked). A BOCPD changepoint probability at 0.50 or more scales size to 0.50, at 0.75 or more to 0.25, and at 0.90 or more to 0. A
+    conformal width over 1.5 scales size by 1 / the width, floored to 4 places. The two are multiplied, and size is never above 1."""
+    flags = (("is_risk_reducing", is_risk_reducing), ("halt_active", halt_active), ("flatten_active", flatten_active))
+    if any(isinstance(f, (bool, np.bool_)) and f for _, f in flags):
+        return {"allowed": True, "size_mult": Decimal("1"), "risk_reduction_bypass": True, "reasons": []}
+    for name, f in flags + (("o2_cascade_veto_active", o2_cascade_veto_active),):
+        if not isinstance(f, (bool, np.bool_)):
+            raise ValueError(f"{name} {f!r} is not a bool")
+    for name, s in (("symbol", symbol), ("sleeve_name", sleeve_name)):
+        if not isinstance(s, str) or not s.strip():
+            raise ValueError(f"{name} {s!r} is not a non-empty string")
+    p = _guard_num(bocpd_changepoint_prob, "bocpd_changepoint_prob", Decimal(0), Decimal(1))
+    w, age = _guard_num(conformal_width_mult, "conformal_width_mult"), _guard_num(telemetry_age_s, "telemetry_age_s")
+    cap = _guard_num(max_telemetry_age_s, "max_telemetry_age_s")
+    if (w is not None and w <= 0) or cap is None or cap <= 0:
+        raise ValueError("conformal_width_mult and max_telemetry_age_s must be above zero")
+    toks = o4_vetoed_tokens if o4_vetoed_tokens is not None else ()
+    if not isinstance(toks, (list, tuple, set, frozenset)) or not all(isinstance(t, str) and t.strip() for t in toks):
+        raise ValueError(f"o4_vetoed_tokens {o4_vetoed_tokens!r} is not a list, tuple or set of non-empty strings")
+    reasons = []
+    if age is None:
+        reasons.append("MISSING_TELEMETRY_AGE")
+    elif age < 0 or age > cap:
+        reasons.append("STALE_OR_FUTURE_TELEMETRY")
+    key = _o4_norm(symbol)
+    keys = {key} | ({_o4_norm(key.split(":", 1)[1])} if ":" in key else set())   # "xyz:NVDA" is also "NVDA", for a bare-ticker veto
+    if keys & {_o4_norm(t) for t in toks}:
+        reasons.append("O4_MANIPULATION_VETO")
+    if o2_cascade_veto_active and any(m in sleeve_name.strip().lower().replace("-", "_") for m in FADE_MARKERS):
+        reasons.append("O2_CASCADE_VETO_ON_FADE")
+    blocked = bool(reasons)
+    bocpd = next((m for at, m in BOCPD_STEPS if p is not None and p >= at), Decimal(1))
+    if bocpd < 1:
+        reasons.append("BOCPD_CHANGEPOINT_HALT" if bocpd == 0 else "BOCPD_THROTTLE")
+    try:
+        with localcontext(_GUARD_FLOOR):            # floored at every step, so the multiplier is never rounded up
+            conf = Decimal(1) if w is None or w <= CONFORMAL_WIDE else (Decimal(1) / w).quantize(GUARD_PLACES)
+            size = Decimal(0) if blocked else min(Decimal(1), bocpd * conf)
+    except ArithmeticError:
+        raise ValueError(f"conformal_width_mult {conformal_width_mult!r} cannot be read") from None
+    if conf < 1:
+        reasons.append("CONFORMAL_WIDTH_THROTTLE")
+    return {"allowed": size > 0, "size_mult": size, "risk_reduction_bypass": False, "reasons": reasons, "bocpd_mult": bocpd,
+            "conformal_mult": conf}
+
+
+def _guard_mult(guard) -> Decimal:
+    """regime_throttle_scale's guard: its size_mult, or 0 (no new risk) when it blocks or cannot be read (not a mapping, a key it does
+    not take, a missing symbol, a value it refuses)."""
+    try:
+        g = evaluate_live_bocpd_and_o2_o4_guard(**guard) if isinstance(guard, Mapping) else None
+    except (TypeError, ValueError, ArithmeticError):
+        g = None
+    return g["size_mult"] if g is not None and g["allowed"] else Decimal(0)
 
 
 def _readmit(prev: dict) -> dict:
@@ -876,7 +992,7 @@ def _regime_throttle(r: dict, state: Path, equity, regime) -> float:
     except ArithmeticError:
         return 0.0
     g = regime if isinstance(regime, Mapping) else {}
-    return float(regime_throttle_scale(g.get("btc_above_ma200"), g.get("box_stress_bp"), dd))
+    return float(regime_throttle_scale(g.get("btc_above_ma200"), g.get("box_stress_bp"), dd, guard=g.get("guard")))
 
 
 def _same_book(a: Path, b: Optional[Path]) -> bool:
