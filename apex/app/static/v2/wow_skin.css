@@ -6127,3 +6127,54 @@ body::after {
     background: var(--card, #0d0f13) !important;
   }
 }
+
+/* ==========================================================================
+   Wave 40-E: 60fps scrolling. A backdrop blur on a card re-blurs everything behind it on every scrolled frame, and Home
+   draws 78+ cards. Cards and in-page panels keep their glass colour (a touch more opaque, so the grid does not show through)
+   without the blur; only the fixed chrome blurs: the rail, the drawer, the command bar and the phone tab bar.
+   ========================================================================== */
+.card,
+.wow-card,
+.wow-hero,
+.fv-hero,
+.ax-hero,
+.lh-topbar,
+.lh-panel,
+.lh-eng-card,
+.lh-sub-card,
+.lh-steps-card,
+.ic-hero,
+.ic-card,
+.ic-more-drawer,
+.wr-hero,
+.wr-def-item,
+.wr-gfilters,
+.wr-risk-banner,
+.wr-empty-cta,
+.money,
+.banner,
+.wow-ticker-bar,
+.v14-ws-inline {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.card,
+.wow-card,
+.wow-hero,
+.fv-hero,
+.ax-hero,
+.lh-topbar,
+.lh-panel,
+.ic-hero,
+.ic-card,
+.wr-hero,
+.wr-empty-cta {
+  background: linear-gradient(155deg, rgba(22, 26, 38, 0.86) 0%, rgba(9, 11, 17, 0.92) 100%) !important;
+}
+
+.card.arsenal-shell-card,
+.card.admin-shell-card {
+  background: transparent !important;
+}
+

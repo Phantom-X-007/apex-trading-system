@@ -130,7 +130,7 @@ def test_live_js_guards_the_triage_module_for_ticks_and_toasts():
     js = LIVE_JS.read_text(encoding="utf-8")
     assert 'const T = W.ApexAlertTriage;\n    if (!T || typeof T.pushLiveTick !== "function") return;' in js
     assert 'gate = T && typeof T.shouldToastAlert === "function" ? T : null' in js
-    assert "gate.shouldToastAlert(al, money(), L.seenAlerts)" in js
+    assert "gate.shouldToastAlert(al, money(), L.seenAlerts, edition)" in js   # Wave 40-E: the gate is edition-aware
     assert "priceDeltaPct" in js and "activeCount" in js and "atMs" in js
 
 

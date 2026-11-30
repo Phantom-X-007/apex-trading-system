@@ -99,28 +99,41 @@
   --fos-horizon: #f5b54412;
 }
 
-/* ------------------------------------------------------------------ 2. Ground: obsidian void + telemetry grid + edition horizon */
+/* ------------------------------------------------------------------ 2. Ground: obsidian void + telemetry grid + edition horizon
+   Wave 40-E: the ground is one fixed, GPU-composited layer (body::before) instead of a fixed body background. A fixed
+   background-attachment repaints the whole viewport on every scrolled frame; a composited layer is never repainted by a scroll.
+   The edition's 1px accent line moves to body::after. */
 body[data-edition] {
-  background-color: var(--fos-void);
-  background-image:
-    linear-gradient(180deg, var(--fos-horizon) 0, transparent 320px),
-    radial-gradient(circle at 1px 1px, var(--fos-grid-dot) 1px, transparent 1.4px);
-  background-size: 100% 100%, 22px 22px;
-  background-repeat: no-repeat, repeat;
-  background-attachment: fixed, fixed;
+  background: transparent;
   color: var(--fos-text);
 }
 
 body[data-edition]::before {
   content: "";
   position: fixed;
-  left: 0;
-  right: 0;
-  top: 0;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-color: var(--fos-void) !important;
+  background-image:
+    linear-gradient(180deg, var(--fos-horizon) 0, transparent 320px),
+    radial-gradient(circle at 1px 1px, var(--fos-grid-dot) 1px, transparent 1.4px) !important;
+  background-size: 100% 100%, 22px 22px !important;
+  background-position: 0 0, 0 0 !important;
+  background-repeat: no-repeat, repeat !important;
+  opacity: 1 !important;
+  transform: translateZ(0);
+  will-change: transform;
+}
+
+body[data-edition]::after {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto 0;
   height: 1px;
   z-index: 60;
   pointer-events: none;
-  background: linear-gradient(90deg, transparent, var(--fos-accent-line) 18%, var(--fos-accent) 50%, var(--fos-accent-line) 82%, transparent);
+  background: linear-gradient(90deg, transparent, var(--fos-accent-line) 18%, var(--fos-accent) 50%, var(--fos-accent-line) 82%, transparent) !important;
   opacity: 0.85;
 }
 
@@ -1644,10 +1657,6 @@ select.fos-select {
     grid-row: 2;
     justify-content: flex-start;
   }
-
-  body[data-edition] {
-    background-attachment: scroll, scroll;
-  }
 }
 
 /* ------------------------------------------------------------------ 15. Responsive: phone (390px reference) */
@@ -2059,5 +2068,61 @@ body[data-edition="terminal"] #halt-slot {
 @media (prefers-reduced-motion: reduce) {
   .fos-deep-drawer > summary::after {
     transition: none !important;
+  }
+}
+
+/* ------------------------------------------------------------------ 17. Wave 40-E: deep drawers render only near the viewport
+   An opened drawer's long tables (the 167-row ledger, the 138-module organizer, the resurrection and pillar tables) skip
+   rendering while far off screen; the browser keeps their last height, so nothing jumps while scrolling. */
+.fos-deep-drawer[open] > :not(summary) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
+}
+
+/* Hide balance hides account figures: APEX TERMINAL has none, so its switch is not shown (the id rule in wow_skin.css
+   otherwise wins over [hidden]). */
+body[data-edition="terminal"] #btn-hide,
+#btn-hide[hidden] {
+  display: none !important;
+}
+
+/* ------------------------------------------------------------------ 18. Wave 40-E: the phone HUD is one crisp row
+   On a phone the oscilloscope, tick rate, local clock, edition name and link label fold away (the edition switch sits on its own
+   row below and the live node keeps its colour); the alert pills scroll sideways inside the bar, never the page. */
+@media (max-width: 699px) {
+  #fos-hud-slot canvas.fos-scope-canvas,
+  #fos-hud-slot .fos-tick-rate,
+  #fos-hud-slot .fos-clock-loc,
+  #fos-hud-slot .fos-hud-ed,
+  #fos-hud-slot .fos-conn {
+    display: none;
+  }
+
+  #fos-hud-slot .fos-hud {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+  }
+
+  #fos-hud-slot .fos-hud-left,
+  #fos-hud-slot .fos-hud-right {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+  }
+
+  #fos-hud-slot .fos-hud-center {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  #fos-hud-slot .fos-hud-center::-webkit-scrollbar {
+    display: none;
   }
 }

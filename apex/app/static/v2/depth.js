@@ -993,6 +993,10 @@
     return { plotX: plotX, plotY: plotY, plotW: plotW, plotH: plotH };
   }
 
+  // Wave 40-E: one live instance per host. Mounting again on the same host destroys the previous instance and removes every
+  // canvas left inside it first, so depth canvases can never stack.
+  const MOUNTS = typeof WeakMap === "function" ? new WeakMap() : null;
+
   /**
    * Mount an interactive HiDPI L2 depth chart onto a <canvas> or container element.
    */
@@ -1002,9 +1006,21 @@
     let canvas = null;
     let ownsCanvas = false;
 
+    if (target && MOUNTS) {
+      const prev = MOUNTS.get(target);
+      if (prev && typeof prev.destroy === "function") {
+        try { prev.destroy(); } catch (e) { /* a broken previous mount never blocks a fresh one */ }
+      }
+      MOUNTS.delete(target);
+    }
     if (target && typeof target.getContext === "function") {
       canvas = target;
     } else if (target && doc && typeof doc.createElement === "function") {
+      if (typeof target.querySelectorAll === "function") {
+        Array.prototype.slice.call(target.querySelectorAll("canvas")).forEach(function (old) {
+          if (old && old.parentNode && typeof old.parentNode.removeChild === "function") old.parentNode.removeChild(old);
+        });
+      }
       canvas = doc.createElement("canvas");
       canvas.style.width = "100%";
       canvas.style.height = (opts.height || target.clientHeight || 320) + "px";
@@ -1018,15 +1034,23 @@
     let width = opts.width || 640;
     let height = opts.height || 320;
     let destroyed = false;
+    let theme = null;            // resolved once; invalidated only by the theme/edition MutationObserver
+    let rect = null;             // the canvas box, cached between resizes and scrolls
+    let frame = 0;
+    const raf = typeof root.requestAnimationFrame === "function" ? root.requestAnimationFrame.bind(root) : null;
+    const caf = typeof root.cancelAnimationFrame === "function" ? root.cancelAnimationFrame.bind(root) : null;
+
+    function measure() {
+      if (!rect && canvas && typeof canvas.getBoundingClientRect === "function") rect = canvas.getBoundingClientRect() || null;
+      return rect;
+    }
 
     function syncSize() {
       if (!canvas) return;
       const dpr = Math.max(1, Math.min(3, (typeof root.devicePixelRatio === "number" && root.devicePixelRatio) || 1));
-      if (typeof canvas.getBoundingClientRect === "function") {
-        const rect = canvas.getBoundingClientRect();
-        if (rect && rect.width > 0) width = rect.width;
-        if (rect && rect.height > 0) height = rect.height;
-      }
+      const r = measure();
+      if (r && r.width > 0) width = r.width;
+      if (r && r.height > 0) height = r.height;
       const pxW = Math.round(width * dpr);
       const pxH = Math.round(height * dpr);
       if (canvas.width !== pxW) canvas.width = pxW;
@@ -1042,27 +1066,43 @@
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
       syncSize();
-      drawCanvas(ctx, width, height, curve, hover, resolveTheme(canvas));
+      if (!theme) theme = resolveTheme(canvas);
+      drawCanvas(ctx, width, height, curve, hover, theme);
+    }
+
+    // Pointer moves are coalesced: at most one redraw per animation frame, from the newest pointer position.
+    function scheduleRedraw() {
+      if (destroyed) return;
+      if (!raf) { redraw(); return; }
+      if (frame) return;
+      frame = raf(function () { frame = 0; redraw(); });
+    }
+
+    function onPointerEnter() {
+      rect = null;
+      measure();
     }
 
     function onPointerMove(ev) {
       if (!canvas || !ev) return;
-      let rect = { left: 0, top: 0 };
-      if (typeof canvas.getBoundingClientRect === "function") {
-        rect = canvas.getBoundingClientRect() || rect;
-      }
-      hover = { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
-      redraw();
+      const r = measure() || { left: 0, top: 0 };
+      hover = { x: ev.clientX - r.left, y: ev.clientY - r.top };
+      scheduleRedraw();
     }
 
     function onPointerLeave() {
       hover = null;
-      redraw();
+      scheduleRedraw();
+    }
+
+    function onScroll() {
+      rect = null;
     }
 
     let resizeObserver = null;
     let themeObserver = null;
     if (canvas && typeof canvas.addEventListener === "function") {
+      canvas.addEventListener("pointerenter", onPointerEnter);
       canvas.addEventListener("pointermove", onPointerMove);
       if (!root.PointerEvent) canvas.addEventListener("mousemove", onPointerMove);
       canvas.addEventListener("pointerleave", onPointerLeave);
@@ -1075,6 +1115,7 @@
             resizeObserver.disconnect();
             themeObserver?.disconnect();
           } else {
+            rect = null;
             redraw();
           }
         });
@@ -1084,30 +1125,43 @@
       }
     }
     if (canvas && doc?.documentElement && typeof root.MutationObserver === "function") {
-      themeObserver = new root.MutationObserver(redraw);
-      themeObserver.observe(doc.documentElement, { attributes: true, attributeFilter: ["data-theme", "class", "style"] });
+      themeObserver = new root.MutationObserver(function () {
+        if (canvas.isConnected === false) { themeObserver.disconnect(); return; }
+        theme = null;
+        scheduleRedraw();
+      });
+      themeObserver.observe(doc.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-edition", "class", "style"] });
+      if (doc.body) themeObserver.observe(doc.body, { attributes: true, attributeFilter: ["data-edition"] });
     }
+    if (canvas && typeof root.addEventListener === "function") root.addEventListener("scroll", onScroll, { capture: true, passive: true });
 
     if (opts.data) {
       curve = normalizeInput(opts.data, opts);
     }
     redraw();
 
-    return {
+    const instance = {
       update: function (bookData) {
         curve = normalizeInput(bookData, opts);
         redraw();
         return curve;
       },
       resize: function () {
+        rect = null;
         redraw();
       },
       getState: function () {
         return { curve: curve, hover: hover, width: width, height: height };
       },
+      canvas: canvas,
       destroy: function () {
         destroyed = true;
+        if (frame && caf) caf(frame);
+        frame = 0;
+        if (typeof root.removeEventListener === "function") root.removeEventListener("scroll", onScroll, { capture: true });
+        if (MOUNTS && target && MOUNTS.get(target) === instance) MOUNTS.delete(target);
         if (canvas && typeof canvas.removeEventListener === "function") {
+          canvas.removeEventListener("pointerenter", onPointerEnter);
           canvas.removeEventListener("pointermove", onPointerMove);
           canvas.removeEventListener("mousemove", onPointerMove);
           canvas.removeEventListener("pointerleave", onPointerLeave);
@@ -1122,6 +1176,8 @@
         }
       },
     };
+    if (MOUNTS && target && typeof target === "object") MOUNTS.set(target, instance);
+    return instance;
   }
 
   const ApexDepth = {

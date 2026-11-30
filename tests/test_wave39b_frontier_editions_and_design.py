@@ -859,11 +859,13 @@ def test_terminal_kpis_cost_toolkit_and_launchpad(vm_out):
     assert 'data-fos-terminal-kpis="1"' in html
     assert "BTC 97,000" in html and "ETH 3,400.0" in html and "LIVE PUBLIC" in html and "top 24h HYPE +5.2%" in html
     assert "4.05%" in html and "cboe_spx" in html
-    assert "3.40 bp" in html and "-67.3%" in html
-    assert 'data-fos-cost-toolkit="1"' in html and 'data-fos-rates="1"' in html and 'data-fos-funding="1"' in html
+    # Wave 40-E IP firewall: our SOR plan (3.40 bp), pod-stack netting (-67.3%) and funding-carry verdicts never reach the licensed edition.
+    assert "3.40 bp" not in html and "67.3" not in html and "ELIGIBLE" not in html and "Center Book" not in html
+    assert "LIVE PUBLIC MARKET" in html and "COMMERCIAL MODEL" in html
+    assert 'data-fos-cost-toolkit="1"' in html and 'data-fos-rates="1"' in html
     assert 'data-fos-aum-calc="1"' in html
     assert re.findall(r'data-aum-preset="(\d+)"', html) == ["1000000", "10000000", "50000000", "250000000"]
-    assert "MODEL PROJECTION" in html and 'data-fos-tca-venues="1"' in html and "toxic below -5 bp" in html
+    assert "MODEL PROJECTION" in html and 'data-fos-tca-venues="1"' not in html and "toxic below -5 bp" in html
     assert 'data-fos-launchpad="1"' in html
     for href in ("#/terminal", "#/markets/moving", "#/markets/options", "#/markets/outcomes", "#/strategies/research"):
         assert f'href="{href}"' in html, href
@@ -883,10 +885,10 @@ def test_terminal_kpis_cost_toolkit_and_launchpad(vm_out):
 
 def test_terminal_offline_empty_states_are_honest(vm_out):
     html = vm_out["studio"]["terminalEmpty"]
-    for marker in ('data-fos-rates-empty="1"', 'data-fos-tca-empty="1"', "Live public stream not connected", "Awaiting state/usd_rate_map.json",
-                   "Awaiting state/sor_plan.json", "Awaiting state/composable_pod_stack.json"):
+    for marker in ('data-fos-rates-empty="1"', "Live public stream not connected", "Awaiting live market feed"):
         assert marker in html, marker
-    assert "97,000" not in html and "LIVE PUBLIC ·" not in html
+    assert "state/" not in html, "Wave 40-E: no internal file path in a licensed empty state"
+    assert "97,000" not in html and "LIVE PUBLIC MARKET ·" not in html
     _no_bad_tokens(html)
 
 
@@ -973,7 +975,8 @@ def test_alert_drawer_tabs_and_owner_only_refresh(vm_out):
 
     term = to["drawerSimTerminal"]
     assert "Simulated Stress Fixtures" not in term
-    assert "internal desk alerts stay behind the licensed-edition IP firewall" in term
+    # Wave 40-E: the licensed drawer never says how many internal alerts exist.
+    assert "Commercial Terminal · Public Market Feed Status Only" in term and "internal desk alerts" not in term
     assert "stack_omni" not in term and "Mainnet drawdown" not in term
 
     clean = to["drawerClean"]
