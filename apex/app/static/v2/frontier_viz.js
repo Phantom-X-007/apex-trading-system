@@ -386,6 +386,89 @@
     return "";
   }
 
+  /* ------------------------------------------------------------------ 1b. 3-Second Plain-English Explainer, Provenance Lanes & Deep Drawers
+     Every heavy panel opens with ONE scannable line that says what the numbers are (measured on this PC,
+     an offline model, or a sealed zero-capital live-ready kit) and tucks verbose parameter dumps behind
+     a closed <details> drawer. Nothing is removed: the full technical depth is one click away. */
+  const PROVENANCE_LANES = Object.freeze([
+    Object.freeze({ id: "real_pc_local", label: "Real-PC Local Data", tone: "ok", hint: "Measured on this PC's own tapes, fees and funding." }),
+    Object.freeze({ id: "offline_model", label: "Offline Model Projection", tone: "warn", hint: "Calibrated simulation. Never a live result." }),
+    Object.freeze({ id: "zero_cap_atomic", label: "Zero-Cap Atomic Live-Ready", tone: "info", hint: "Sealed zero-collateral kit. Disarmed until the owner arms it." }),
+  ]);
+  const EXPLAINER_COPY = Object.freeze({
+    alpha_frontier: Object.freeze({
+      plain: "How far each target tier sits from what this PC has really measured. Check the Provenance column before trusting any CAGR: only the real-PC row is measured, the higher tiers are projections.",
+      active: Object.freeze(["real_pc_local", "offline_model"]),
+    }),
+    twelve_pillar: Object.freeze({
+      plain: "Five compounding profiles built from 12 independent pillars. Every number here comes from an offline calibrated model. It is not a live result and not a promise.",
+      active: Object.freeze(["offline_model"]),
+    }),
+    flashloan: Object.freeze({
+      plain: "Dry-run plans for atomic flash-loan vectors. Nothing is broadcast. The zero-collateral kit that could run them stays disarmed until the owner arms it.",
+      active: Object.freeze(["offline_model"]),
+    }),
+  });
+
+  function renderProvenanceExplainerHtml(panelKey, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const key = typeof panelKey === "string" ? panelKey.trim().toLowerCase() : "";
+    const known = Object.prototype.hasOwnProperty.call(EXPLAINER_COPY, key);
+    const copy = known
+      ? EXPLAINER_COPY[key]
+      : { plain: "Read the lane badge first: measured on this PC, an offline model, or a sealed zero-capital kit.", active: [] };
+    const requested = Array.isArray(o.activeLanes) ? o.activeLanes : copy.active;
+    const active = PROVENANCE_LANES
+      .map(function (ln) { return ln.id; })
+      .filter(function (id) { return requested.indexOf(id) >= 0; });
+    const chips = PROVENANCE_LANES.map(function (ln, i) {
+      const on = active.indexOf(ln.id) >= 0;
+      return (
+        (i ? '<span class="fv-prov-vs" aria-hidden="true" style="color:var(--muted, #8d9686);font-size:11px;">vs</span>' : "") +
+        '<span class="pill ' + esc(ln.tone) + '" data-fv-prov-lane="' + esc(ln.id) + '" data-active="' + (on ? "1" : "0") + '"' +
+        (on ? ' aria-current="true"' : "") + ' title="' + esc(ln.hint) + '" style="' + (on ? "font-weight:800;" : "opacity:0.55;") + '">' +
+        esc(ln.label) + "</span>"
+      );
+    }).join("");
+    return (
+      '<div class="fos-explainer fv-explainer" data-fv-explainer="' + esc(key || "generic") + '" data-fv-provenance-active="' + esc(active.join(",")) + '" role="note" ' +
+      'style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:8px 10px;margin:0 0 8px;border-radius:10px;border:1px solid var(--line, #1f241d);background:var(--raise, #111410);">' +
+        '<span class="fv-section-kicker">In plain English</span>' +
+        '<span style="font-size:12.5px;line-height:1.45;color:var(--soft, #a3ad9b);flex:1 1 260px;min-width:0;">' + esc(copy.plain) + "</span>" +
+        '<span class="fv-prov-line" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">' + chips + "</span>" +
+      "</div>"
+    );
+  }
+
+  function renderDeepDrawerHtml(drawerKey, summaryText, innerHtml, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    return (
+      '<details class="fos-deep-drawer" data-fv-deep-drawer="' + esc(drawerKey) + '"' + (o.open === true ? " open" : "") + ">" +
+        '<summary data-fv-deep-toggle="' + esc(drawerKey) + '" style="cursor:pointer;padding:8px 10px;margin:6px 0;border-radius:8px;border:1px solid var(--line, #1f241d);background:var(--raise, #111410);font-size:12.5px;font-weight:650;color:var(--text, #e4e9dc);">' +
+          esc(summaryText) +
+        "</summary>" +
+        String(innerHtml || "") +
+      "</details>"
+    );
+  }
+
+  /* Remember which drawers the viewer opened so a live refresh never snaps them shut. */
+  function captureDrawerState(hostEl, store) {
+    if (!hostEl || typeof hostEl.querySelectorAll !== "function" || !store) return;
+    let list = [];
+    try { list = hostEl.querySelectorAll("details[data-fv-deep-drawer]") || []; } catch (_err) { list = []; }
+    for (let i = 0; i < list.length; i++) {
+      const d = list[i];
+      const k = d && typeof d.getAttribute === "function" ? d.getAttribute("data-fv-deep-drawer") : "";
+      if (k) store[k] = d.open === true;
+    }
+  }
+
+  function drawerIsOpen(store, key, opts) {
+    if (store && Object.prototype.hasOwnProperty.call(store, key)) return store[key] === true;
+    return !!(opts && opts.openDrawers === true);
+  }
+
   function roundRectPath(ctx, x, y, w, h, r) {
     const rr = Math.max(0, Math.min(r, w / 2, h / 2));
     ctx.beginPath();
@@ -2106,9 +2189,11 @@
       selectedProfile: pickInitialProfile(suite, o.selectedProfile),
       capitalUsd: clamp(toNum(o.capitalUsd, 200000), CAP_MIN, CAP_MAX),
       destroyed: false,
+      drawers: {},
     };
 
     function render() {
+      captureDrawerState(hostEl, state.drawers);
       const s = state.suite;
       const profiles = s && Array.isArray(s.profiles) ? s.profiles : [];
       const pillars = s && Array.isArray(s.pillars) ? s.pillars : [];
@@ -2117,6 +2202,7 @@
         const stTxt = (s && s.status) ? String(s.status) : "UNAVAILABLE";
         hostEl.innerHTML =
           '<div class="fv-funnel" data-fv="total-system-12pillar">' +
+            renderProvenanceExplainerHtml("twelve_pillar") +
             '<div class="fv-funnel-head">' +
               '<div><span class="fv-section-kicker">Mode 3 · 12-Pillar Total-System Orchestrator</span>' +
               '<h3 class="fv-funnel-title">5 Compounding Profiles &amp; 12 Orthogonal Pillars</h3></div>' +
@@ -2165,8 +2251,17 @@
         );
       }).join("");
 
+      const pillarsDrawerHtml = renderDeepDrawerHtml(
+        "pillars",
+        "Show all " + String(pillars.length) + " pillars: standalone CAGR, Sharpe, drawdown and cost for each",
+        '<div class="fv-sleeve-list-head"><span class="fv-section-kicker">All ' + esc(String(pillars.length)) + ' Orthogonal Alpha &amp; Hedge Pillars (Post-Haircut 1x Standalone)</span><span class="fv-drawer-hint">Provenance: OFFLINE_CALIBRATED_12PILLAR_MODEL · is_live_data=false</span></div>' +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:9px">' + pillarCards + "</div>",
+        { open: drawerIsOpen(state.drawers, "pillars", o) }
+      );
+
       hostEl.innerHTML =
         '<div class="fv-funnel" data-fv="total-system-12pillar">' +
+          renderProvenanceExplainerHtml("twelve_pillar") +
           '<div class="fv-funnel-head">' +
             '<div>' +
               '<span class="fv-section-kicker">Mode 3 · 12-Pillar Total-System Orchestrator (5 Compounding Profiles)</span>' +
@@ -2184,8 +2279,7 @@
             '<div class="fv-proj-tile"><span class="lbl">Yr 1 / Yr 2 / Yr 3 NAV (' + esc(fmtUsd(state.capitalUsd, { compact: true })) + ' Base)</span><strong class="num">' + esc(fmtUsd(yr1, { compact: true })) + " → " + esc(fmtUsd(yr2, { compact: true })) + " → " + esc(fmtUsd(yr3, { compact: true })) + '</strong><span class="fv-proj-sub">Exact Decimal conservation · ' + (active.all_7_crises_survived ? "7/7 crises survived" : "crisis check") + "</span></div>" +
           "</div>" +
           '<div class="fv-canvas-wrap" style="padding:8px 10px"><canvas data-fv-ts-canvas="1" width="640" height="200" style="width:100%;height:200px;display:block" aria-label="5-profile CAGR vs Max Drawdown comparison chart"></canvas></div>' +
-          '<div class="fv-sleeve-list-head"><span class="fv-section-kicker">All ' + esc(String(pillars.length)) + ' Orthogonal Alpha &amp; Hedge Pillars (Post-Haircut 1x Standalone)</span><span class="fv-drawer-hint">Provenance: OFFLINE_CALIBRATED_12PILLAR_MODEL · is_live_data=false</span></div>' +
-          '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:9px">' + pillarCards + "</div>" +
+          pillarsDrawerHtml +
         "</div>";
 
       if (typeof hostEl.querySelector === "function") {
@@ -2260,12 +2354,15 @@
     const prev = FLASH_MOUNTS.get(hostEl);
     if (prev && typeof prev.destroy === "function") prev.destroy();
 
+    const flashOpts = opts && typeof opts === "object" ? opts : {};
     const state = {
       suite: suite && typeof suite === "object" ? suite : null,
       destroyed: false,
+      drawers: {},
     };
 
     function render() {
+      captureDrawerState(hostEl, state.drawers);
       const s = state.suite;
       const vecs = s && Array.isArray(s.vectors) ? s.vectors : [];
       const sv = s && s.safety_verifier && typeof s.safety_verifier === "object" ? s.safety_verifier : {};
@@ -2275,6 +2372,7 @@
       if (!s || !s.available || (!vecs.length && !gates.length)) {
         hostEl.innerHTML =
           '<div class="fv-funnel" data-fv="flashloan-mev-panel">' +
+            renderProvenanceExplainerHtml("flashloan") +
             '<div class="fv-funnel-head">' +
               '<div><span class="fv-section-kicker">Mode 4 · 6-Vector Flashloans &amp; Atomic MEV</span>' +
               '<h3 class="fv-funnel-title">Dry-Run Atomic Planner &amp; 8-Gate Safety Verifier</h3></div>' +
@@ -2325,9 +2423,19 @@
 
       const verdictTone = sv.approved_for_private_sim ? "ok" : "bad";
       const advBlocked = sv.adversarial_control_blocked === true;
+      const gatesPassedN = toNum(sv.gates_passed, NaN);
+      const gatesTotalN = toNum(sv.gates_total, NaN);
+      const gatesDrawerHtml = renderDeepDrawerHtml(
+        "safety-gates",
+        "Show the 8-gate pre-flight safety checklist" + (isFiniteNum(gatesPassedN) && isFiniteNum(gatesTotalN) ? " · " + String(gatesPassedN) + "/" + String(gatesTotalN) + " PASS" : " · " + String(gates.length) + " gates"),
+        '<div class="fv-sleeve-list-head" style="margin-top:4px"><span class="fv-section-kicker">8-Gate Pre-Flight Adversarial Safety Checklist (' + esc(sv.bundle_id || "reference") + ')</span><span class="fv-drawer-hint">DRY_RUN_VERIFIER_ONLY</span></div>' +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px">' + gateRows + "</div>",
+        { open: drawerIsOpen(state.drawers, "safety-gates", flashOpts) }
+      );
 
       hostEl.innerHTML =
         '<div class="fv-funnel" data-fv="flashloan-mev-panel">' +
+          renderProvenanceExplainerHtml("flashloan") +
           '<div class="fv-funnel-head">' +
             '<div>' +
               '<span class="fv-section-kicker">Mode 4 · 6-Vector Flashloans &amp; Atomic MEV + 8-Gate Safety Verifier</span>' +
@@ -2344,8 +2452,7 @@
             '<div class="fv-proj-tile"><span class="lbl">8-Gate Adversarial Safety Proof</span><strong class="num">' + esc(isFiniteNum(toNum(sv.sandwich_extractable_usd, NaN)) ? fmtUsd(sv.sandwich_extractable_usd, { decimals: 2 }) : "$0.00") + ' Sandwich · ' + esc(isFiniteNum(toNum(sv.max_worst_case_loss_usd, NaN)) ? fmtUsd(sv.max_worst_case_loss_usd, { decimals: 2 }) : "$0.00") + ' Max Loss</strong><span class="fv-proj-sub">Zero private keys · Zero RPC broadcasts · live_order_capable=false</span></div>' +
           "</div>" +
           '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:9px">' + vecCards + "</div>" +
-          '<div class="fv-sleeve-list-head" style="margin-top:4px"><span class="fv-section-kicker">8-Gate Pre-Flight Adversarial Safety Checklist (' + esc(sv.bundle_id || "reference") + ')</span><span class="fv-drawer-hint">DRY_RUN_VERIFIER_ONLY</span></div>' +
-          '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px">' + gateRows + "</div>" +
+          gatesDrawerHtml +
         "</div>";
     }
 
@@ -2901,7 +3008,8 @@
     const prev = FRONTIER_MOUNTS.get(hostEl);
     if (prev && typeof prev.destroy === "function") prev.destroy();
 
-    const state = { gm: gmPayload && typeof gmPayload === "object" ? gmPayload : {}, capital: 50000, destroyed: false };
+    const frontierOpts = options && typeof options === "object" ? options : {};
+    const state = { gm: gmPayload && typeof gmPayload === "object" ? gmPayload : {}, capital: 50000, destroyed: false, drawers: {} };
 
     function drawRidge(canvas, capitalUsd, cagrPct) {
       if (!canvas || typeof canvas.getContext !== "function") return;
@@ -2998,6 +3106,7 @@
 
     function render() {
       if (state.destroyed) return;
+      captureDrawerState(hostEl, state.drawers);
       const ims = (state.gm && state.gm.independent_multi_stack) || {};
       const bf = ims.benchmark_frontier || {};
       const tiers = Array.isArray(bf.tiers) ? bf.tiers : [];
@@ -3034,16 +3143,24 @@
         );
       }).join("");
 
+      const gapDrawerHtml = renderDeepDrawerHtml(
+        "gap-diagnosis",
+        "Show the exact quant gap diagnosis (" + String(gaps.length) + " bottleneck" + (gaps.length === 1 ? "" : "s") + " between the real-PC result and the 200–300% frontier)",
+        '<div class="ax-section-head" style="margin-top:6px"><span class="ax-section-title">EXACT QUANT GAP DIAGNOSIS (37% REAL-PC &rarr; 200–300% FRONTIER)</span><span class="mono small muted">N=' + esc(String(bf.registry_trials || 320)) + ' trials · GROUND_TRUTH.md &sect;6</span></div>' +
+        '<div class="tw"><table class="ax-table"><thead><tr><th>Bottleneck</th><th>Engineering Unlock</th><th class="n">Target Edge</th></tr></thead><tbody>' + gapRows + "</tbody></table></div>",
+        { open: drawerIsOpen(state.drawers, "gap-diagnosis", frontierOpts) }
+      );
+
       hostEl.innerHTML =
         '<div class="ax-section" data-v21-benchmark-frontier="1">' +
+          renderProvenanceExplainerHtml("alpha_frontier") +
           '<div class="ax-section-head">' +
             '<span class="ax-section-title">80% BRIEF &rarr; 160% TRACK &rarr; 200–300% PROP FRONTIER</span>' +
             '<div class="ax-sub-toggle" role="group" aria-label="Illustrative capital scale"><span class="mono small muted">CAPITAL:</span>' + presetBtns + "</div>" +
           '</div>' +
           '<div class="ax-motion-stage"><canvas class="ember-ridge-canvas" style="display:block;width:100%;height:216px" width="900" height="216" aria-label="Illustrative quarterly compounding topographic ridge"></canvas></div>' +
           '<div class="tw"><table class="ax-table"><thead><tr><th>Benchmark Tier &amp; Architecture</th><th class="n">CAGR</th><th class="n">Sharpe</th><th class="n">Max DD</th><th class="n">Provenance</th></tr></thead><tbody>' + tierRows + "</tbody></table></div>" +
-          '<div class="ax-section-head" style="margin-top:6px"><span class="ax-section-title">EXACT QUANT GAP DIAGNOSIS (37% REAL-PC &rarr; 200–300% FRONTIER)</span><span class="mono small muted">N=' + esc(String(bf.registry_trials || 320)) + ' trials · GROUND_TRUTH.md &sect;6</span></div>' +
-          '<div class="tw"><table class="ax-table"><thead><tr><th>Bottleneck</th><th>Engineering Unlock</th><th class="n">Target Edge</th></tr></thead><tbody>' + gapRows + "</tbody></table></div>" +
+          gapDrawerHtml +
         "</div>";
 
       const ridge = hostEl.querySelector("canvas.ember-ridge-canvas");
@@ -4449,6 +4566,9 @@
     mountExecutionRoiPanel: mountExecutionRoiPanel,
     mountLiveLaunchHub: mountLiveLaunchHub,
     mountInstitutionalClientSuite: mountInstitutionalClientSuite,
+    renderProvenanceExplainerHtml: renderProvenanceExplainerHtml,
+    renderDeepDrawerHtml: renderDeepDrawerHtml,
+    PROVENANCE_LANES: PROVENANCE_LANES,
   });
 
   if (typeof window !== "undefined" && window) {
