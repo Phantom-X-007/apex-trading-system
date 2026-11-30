@@ -113,7 +113,7 @@ def _seed_fresh_live_dirs(
 
 # ------------------------------------------------------------------------------------------------ 1. Version & SW
 def test_v19_version_sw_and_frontier_asset_wiring(server):
-    assert V.VERSION == "21.12.0"
+    assert V.VERSION == "21.13.0"
     code, body, _ = _req(server, "/api/ping")
     assert code == 200 and json.loads(body)["version"] == S.VERSION     # the server reports its own version
 
