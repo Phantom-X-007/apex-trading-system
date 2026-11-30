@@ -2985,3 +2985,259 @@ def build_options_dashboard_payload(
     # Final strict RFC-8259 round-trip validation (rejects NaN / Infinity)
     json.dumps(clean_payload, allow_nan=False)
     return clean_payload
+
+
+# ===========================================================================
+# Wave 33-C opt-in infrastructure overlay (Lane A: offline, advisory, PAPER_SHADOW_ONLY)
+# ---------------------------------------------------------------------------
+# Nothing below places, signs, routes or cancels an order, and nothing here is imported by the live
+# money path. The helper is opt-in (no existing function in this module changed), self-contained
+# (stdlib only, zero `apex.live.*` import) and fail-closed: a missing (under `strict`), stale,
+# future-dated, non-finite or `bool` telemetry block blocks risk-ADDING requests. `reduce_only`,
+# `HALT`, `FLATTEN` and the other exit actions bypass every gate unconditionally. Rates, fees and bp
+# thresholds are exact `Decimal`; see the helper docstring for the module-specific telemetry blocks.
+# ===========================================================================
+from decimal import Decimal as _W33_N, InvalidOperation as _W33InvalidOp  # noqa: E402
+
+WAVE33_OVERLAY_SCHEMA = "apex.wave33c.vol_surface_tail_hedge.v1"
+WAVE33_OVERLAY_EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+WAVE33_OVERLAY_LIVE_ORDER_CAPABLE = False
+
+_W33_ZERO = _W33_N("0")
+_W33_ONE = _W33_N("1")
+_W33_HUNDRED = _W33_N("100")
+_W33_MAX_AGE_MS = 3_600_000
+_W33_MAX_TS_MS = 253_402_300_799_999  # 9999-12-31T23:59:59.999Z
+_W33_MAX_ABS = _W33_N("1e15")  # bound on any parsed number: keeps later arithmetic from overflowing
+_W33_EXIT_ACTIONS = frozenset({"HALT", "FLATTEN", "REDUCE_ONLY", "REDUCE", "CLOSE", "EXIT"})
+
+
+def _w33_val(value):
+    """Strict finite `Decimal` or None: `bool`, None, NaN, +/-Inf and non-numeric input all fail closed."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, _W33_N):
+            out = value
+        elif isinstance(value, int):
+            out = _W33_N(value)
+        elif isinstance(value, float):
+            out = _W33_N(repr(value))
+        elif isinstance(value, str):
+            text = value.strip()
+            if not text or len(text) > 64:
+                return None
+            out = _W33_N(text)
+        else:
+            return None
+    except (_W33InvalidOp, ValueError):
+        return None
+    return out if out.is_finite() and out.copy_abs() <= _W33_MAX_ABS else None
+
+
+def _w33_get(obj, key, default=None):
+    """Read `key` from a mapping, or the attribute of that name from an object; never raises."""
+    getter = getattr(obj, "get", None)
+    if callable(getter):
+        try:
+            return getter(key, default)
+        except (TypeError, ValueError):
+            return default
+    return getattr(obj, key, default)
+
+
+def _w33_is_map(obj):
+    return callable(getattr(obj, "get", None)) and callable(getattr(obj, "keys", None))
+
+
+def _w33_ts(value):
+    """Strict integer epoch-ms or None (no `bool`, no floats, bounded)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= _W33_MAX_TS_MS else None
+
+
+def _w33_check_age(max_age_ms):
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms <= 0:
+        raise ValueError("max_age_ms must be a positive int (milliseconds)")
+    return max_age_ms
+
+
+def _w33_block(ctx, name, now_ms, max_age_ms, strict, reasons):
+    """The named telemetry block when present and fresh. A stale / future-dated / un-stamped block is a
+    fail-closed reason; a missing one is a reason only under `strict`."""
+    block = _w33_get(ctx, name)
+    tag = name.upper()
+    if block is None:
+        if strict:
+            reasons.append("W33_MISSING_" + tag)
+        return None
+    ts = _w33_ts(_w33_get(block, "ts_ms")) if _w33_is_map(block) else None
+    if ts is None or now_ms is None or ts > now_ms or now_ms - ts > max_age_ms:
+        reasons.append("W33_STALE_OR_INVALID_" + tag)
+        return None
+    return block
+
+
+def _w33_risk_reducing(ctx):
+    """True for `reduce_only=True` (a strict bool) or an exit action: such requests are never gated."""
+    if _w33_get(ctx, "reduce_only") is True:
+        return True
+    action = _w33_get(ctx, "action")
+    return isinstance(action, str) and action.strip().upper() in _W33_EXIT_ACTIONS
+
+
+def _w33_symbol(signal, ctx):
+    for src in (ctx, signal):
+        for key in ("symbol", "pair"):
+            value = _w33_get(src, key)
+            if isinstance(value, str) and value.strip():
+                return value.strip().upper()
+    return None
+
+
+def _w33_safety_vetoes(ctx, symbol, now_ms, max_age_ms, strict):
+    """O4 manipulation-radar self-defence (no hold in an attacked market), Drift hard-block and the
+    Kamino 0 bp flash-fee refusal. Returns fail-closed reasons for a risk-adding request."""
+    reasons = []
+    if strict and symbol is None:
+        reasons.append("W33_MISSING_SYMBOL")
+    o4 = _w33_block(ctx, "o4", now_ms, max_age_ms, strict, reasons)
+    if o4 is not None:
+        symbols = _w33_get(o4, "symbols")
+        if not isinstance(symbols, (list, tuple, set, frozenset)) or not all(isinstance(s, str) for s in symbols):
+            reasons.append("W33_INVALID_O4")
+        elif symbol is not None and symbol in {s.strip().upper() for s in symbols}:
+            reasons.append("W33_O4_APEX_SELF_DEFENCE_NO_HOLD")
+    for key in ("venue", "flash_lender"):
+        name = _w33_get(ctx, key)
+        if isinstance(name, str) and "drift" in name.strip().lower():
+            reasons.append("W33_DRIFT_PROTOCOL_HARD_BLOCKED")
+            break
+    lender = _w33_get(ctx, "flash_lender")
+    if isinstance(lender, str) and "kamino" in lender.strip().lower():
+        fee = _w33_val(_w33_get(ctx, "flash_fee_bp"))
+        if fee is None or fee < _W33_ONE:
+            reasons.append("W33_KAMINO_ZERO_BP_REFUSED")
+    return reasons
+
+
+def _w33_result(module, symbol, risk_reducing, reasons, multiplier, components, **extra):
+    """Uniform decision record. Any reason blocks a risk-adding request (size 0); risk reductions pass at 1."""
+    reasons = () if risk_reducing else tuple(dict.fromkeys(reasons))
+    allowed = not reasons
+    if risk_reducing:
+        size = _W33_ONE
+    elif not allowed:
+        size = _W33_ZERO
+    else:
+        size = min(max(multiplier, _W33_ZERO), _W33_ONE)
+    out = {
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "module": module,
+        "execution_mode": WAVE33_OVERLAY_EXECUTION_MODE,
+        "live_order_capable": WAVE33_OVERLAY_LIVE_ORDER_CAPABLE,
+        "symbol": symbol,
+        "risk_reducing": risk_reducing,
+        "allowed": allowed,
+        "size_multiplier": size,
+        "reasons": reasons,
+        "components": components,
+    }
+    out.update(extra)
+    return out
+
+_W33_BOX_TIERS = (
+    (_W33_N("130"), _W33_N("0.25"), "CRISIS"),
+    (_W33_N("100"), _W33_N("0.50"), "STRESS"),
+    (_W33_N("60"), _W33_N("0.75"), "ELEVATED"),
+)
+_W33_BOX_NO_FINANCE_BP = _W33_N("100")
+
+
+def _w33_box(ctx, now_ms, max_age_ms, strict, reasons, require_european=False):
+    """R2 box-stress throttle (`box_stress` block) -> (multiplier, stress_bp, tier, financing_allowed).
+    stress = (box rate - T-bill rate) in bp: >= 60 -> 0.75x, >= 100 -> 0.50x (no new box financing),
+    >= 130 -> 0.25x. A block that names a non-European exercise style, or omits it when
+    `require_european`, is refused; a malformed one yields a zero multiplier."""
+    block = _w33_block(ctx, "box_stress", now_ms, max_age_ms, strict, reasons)
+    if block is None:
+        return _W33_ONE, None, None, True
+    style = _w33_get(block, "exercise_style")
+    venue = _w33_get(block, "venue")
+    if isinstance(venue, str) and "drift" in venue.strip().lower():
+        reasons.append("W33_DRIFT_PROTOCOL_HARD_BLOCKED")
+        return _W33_ZERO, None, None, False
+    if (style is not None or require_european) and not (
+        isinstance(style, str) and style.strip().upper() == "EUROPEAN"
+    ):
+        reasons.append("W33_BOX_NOT_EUROPEAN")
+        return _W33_ZERO, None, None, False
+    stress = _w33_val(_w33_get(block, "stress_bp"))
+    if stress is None:
+        rate = _w33_val(_w33_get(block, "box_rate_ann_pct"))
+        bill = _w33_val(_w33_get(block, "tbill_rate_ann_pct"))
+        stress = None if rate is None or bill is None else (rate - bill) * _W33_HUNDRED
+    if stress is None:
+        reasons.append("W33_INVALID_BOX_STRESS")
+        return _W33_ZERO, None, None, False
+    for floor, mult, tier in _W33_BOX_TIERS:
+        if stress >= floor:
+            return mult, stress, tier, stress < _W33_BOX_NO_FINANCE_BP
+    return _W33_ONE, stress, "NORMAL", True
+
+_W33_HEDGE_ESCALATION = {"CRISIS": _W33_N("2.0"), "STRESS": _W33_N("1.5"), "ELEVATED": _W33_N("1.25")}
+_W33_ENTROPY_LOCK_BITS = _W33_N("0.90")  # a binary event this close to a coin flip cannot be priced
+_W33_ENTROPY_LOCK_HOURS = _W33_N("24")
+
+
+def _w33_binary_entropy_bits(p_yes):
+    """Shannon entropy (bits) of a binary event with probability `p_yes` in (0, 1)."""
+    p = float(p_yes)
+    return -(p * math.log2(p) + (1.0 - p) * math.log2(1.0 - p))
+
+
+def apply_wave33_infra_overlay(signal, context=None, *, strict=False, max_age_ms=_W33_MAX_AGE_MS):
+    """Opt-in Wave 33 overlay for a `SkewArbSignal` (risk-adding) or `TailHedgePlan` (protective). Pure and
+    advisory: returns a decision record (it never mutates `signal` and places nothing).
+
+    `context` keys (optional; bad blocks fail closed, missing ones only under `strict`):
+      * `box_stress`: R2 box stress, European exercise ONLY (an American / unstated style is refused). Risk-adding
+        size is throttled 0.75x / 0.50x / 0.25x at 60 / 100 / 130 bp, and the tail-hedge budget escalates
+        `hedge_escalation_multiplier` 1.25x / 1.5x / 2.0x (`deleverage_required` from 100 bp);
+      * `event_entropy`: a pending binary macro / weather event (`p_yes` in (0, 1), `hours_to_resolution`). At
+        >= 0.90 bit within 24 h the book cannot price the jump, so NEW risk-adding skew trades are locked; a
+        protective tail hedge (`TailHedgePlan`, or `protective=True`) is not;
+      * `o4`, `venue`, `flash_lender`, `flash_fee_bp`: O4 / Drift / Kamino 0 bp safety vetoes.
+    `reduce_only=True` or an exit `action` (HALT, FLATTEN, ...) is never gated."""
+    max_age_ms = _w33_check_age(max_age_ms)
+    ctx = {} if context is None else context
+    symbol = _w33_symbol(signal, ctx)
+    if _w33_risk_reducing(ctx):
+        return _w33_result("vol_surface_tail_hedge", symbol, True, (), _W33_ONE, {}, hedge_escalation_multiplier=_W33_ONE)
+    now_ms = _w33_ts(_w33_get(ctx, "now_ms"))
+    protective = type(signal).__name__ == "TailHedgePlan" or _w33_get(ctx, "protective") is True
+    reasons = _w33_safety_vetoes(ctx, symbol, now_ms, max_age_ms, strict)
+    box_mult, stress, tier, _financing = _w33_box(ctx, now_ms, max_age_ms, strict, reasons, require_european=True)
+    escalation = _W33_HEDGE_ESCALATION.get(tier, _W33_ONE)
+    comps = {"box_stress": {"stress_bp": stress, "tier": tier, "multiplier": box_mult}}
+    locked = False
+    entropy_bits = None
+    event = _w33_block(ctx, "event_entropy", now_ms, max_age_ms, strict, reasons)
+    if event is not None:
+        p_yes = _w33_val(_w33_get(event, "p_yes"))
+        hours = _w33_val(_w33_get(event, "hours_to_resolution"))
+        if p_yes is None or not (_W33_ZERO < p_yes < _W33_ONE) or hours is None or hours < _W33_ZERO:
+            reasons.append("W33_INVALID_EVENT_ENTROPY")
+        else:
+            entropy_bits = _W33_N(repr(round(_w33_binary_entropy_bits(p_yes), 6)))
+            locked = entropy_bits >= _W33_ENTROPY_LOCK_BITS and hours <= _W33_ENTROPY_LOCK_HOURS
+            comps["event_entropy"] = {"bits": entropy_bits, "hours_to_resolution": hours, "locked": locked}
+            if locked and not protective:
+                reasons.append("W33_EVENT_ENTROPY_LOCK")
+    # a protective hedge is escalated by stress, never throttled by it
+    size = _W33_ONE if protective else box_mult
+    return _w33_result("vol_surface_tail_hedge", symbol, False, reasons, size, comps,
+                       protective=protective, hedge_escalation_multiplier=escalation,
+                       deleverage_required=stress is not None and stress >= _W33_BOX_NO_FINANCE_BP,
+                       event_entropy_bits=entropy_bits, event_locked=locked)

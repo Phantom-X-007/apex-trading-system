@@ -1735,3 +1735,255 @@ def evaluate_contagion_stream_causal(
         prev_fade_ready = post_fade_ready
 
     return states, alerts
+
+
+# ===========================================================================
+# Wave 33-C opt-in infrastructure overlay (Lane A: offline, advisory, PAPER_SHADOW_ONLY)
+# ---------------------------------------------------------------------------
+# Nothing below places, signs, routes or cancels an order, and nothing here is imported by the live
+# money path. The helper is opt-in (no existing function in this module changed), self-contained
+# (stdlib only, zero `apex.live.*` import) and fail-closed: a missing (under `strict`), stale,
+# future-dated, non-finite or `bool` telemetry block blocks risk-ADDING requests. `reduce_only`,
+# `HALT`, `FLATTEN` and the other exit actions bypass every gate unconditionally. This module's purity
+# test forbids `decimal` and it prices no money, so its overlay stays in float; see the helper docstring
+# for the module-specific telemetry blocks.
+# ===========================================================================
+_W33_N = float  # this module's own numeric convention is float; the overlay stays in it
+
+WAVE33_OVERLAY_SCHEMA = "apex.wave33c.hawkes_contagion_engine.v1"
+WAVE33_OVERLAY_EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+WAVE33_OVERLAY_LIVE_ORDER_CAPABLE = False
+
+_W33_ZERO = _W33_N("0")
+_W33_ONE = _W33_N("1")
+_W33_HALF = _W33_N("0.5")
+_W33_MAX_AGE_MS = 3_600_000
+_W33_MAX_TS_MS = 253_402_300_799_999  # 9999-12-31T23:59:59.999Z
+_W33_MAX_ABS = _W33_N("1e15")  # bound on any parsed number: keeps later arithmetic from overflowing
+_W33_MIN_SIZE_MULT = _W33_N("0.15")  # floor of the BOCPD / conformal engines' size multiplier
+_W33_EXIT_ACTIONS = frozenset({"HALT", "FLATTEN", "REDUCE_ONLY", "REDUCE", "CLOSE", "EXIT"})
+
+
+def _w33_val(value):
+    """Strict finite float or None: `bool`, None, NaN, +/-Inf and non-numeric input all fail closed."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except OverflowError:   # an int beyond float range
+        return None
+    return out if math.isfinite(out) and abs(out) <= _W33_MAX_ABS else None
+
+
+def _w33_get(obj, key, default=None):
+    """Read `key` from a mapping, or the attribute of that name from an object; never raises."""
+    getter = getattr(obj, "get", None)
+    if callable(getter):
+        try:
+            return getter(key, default)
+        except (TypeError, ValueError):
+            return default
+    return getattr(obj, key, default)
+
+
+def _w33_is_map(obj):
+    return callable(getattr(obj, "get", None)) and callable(getattr(obj, "keys", None))
+
+
+def _w33_ts(value):
+    """Strict integer epoch-ms or None (no `bool`, no floats, bounded)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= _W33_MAX_TS_MS else None
+
+
+def _w33_check_age(max_age_ms):
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms <= 0:
+        raise ValueError("max_age_ms must be a positive int (milliseconds)")
+    return max_age_ms
+
+
+def _w33_block(ctx, name, now_ms, max_age_ms, strict, reasons):
+    """The named telemetry block when present and fresh. A stale / future-dated / un-stamped block is a
+    fail-closed reason; a missing one is a reason only under `strict`."""
+    block = _w33_get(ctx, name)
+    tag = name.upper()
+    if block is None:
+        if strict:
+            reasons.append("W33_MISSING_" + tag)
+        return None
+    ts = _w33_ts(_w33_get(block, "ts_ms")) if _w33_is_map(block) else None
+    if ts is None or now_ms is None or ts > now_ms or now_ms - ts > max_age_ms:
+        reasons.append("W33_STALE_OR_INVALID_" + tag)
+        return None
+    return block
+
+
+def _w33_risk_reducing(ctx):
+    """True for `reduce_only=True` (a strict bool) or an exit action: such requests are never gated."""
+    if _w33_get(ctx, "reduce_only") is True:
+        return True
+    action = _w33_get(ctx, "action")
+    return isinstance(action, str) and action.strip().upper() in _W33_EXIT_ACTIONS
+
+
+def _w33_symbol(signal, ctx):
+    for src in (ctx, signal):
+        for key in ("symbol", "pair"):
+            value = _w33_get(src, key)
+            if isinstance(value, str) and value.strip():
+                return value.strip().upper()
+    return None
+
+
+def _w33_safety_vetoes(ctx, symbol, now_ms, max_age_ms, strict):
+    """O4 manipulation-radar self-defence (no hold in an attacked market), Drift hard-block and the
+    Kamino 0 bp flash-fee refusal. Returns fail-closed reasons for a risk-adding request."""
+    reasons = []
+    if strict and symbol is None:
+        reasons.append("W33_MISSING_SYMBOL")
+    o4 = _w33_block(ctx, "o4", now_ms, max_age_ms, strict, reasons)
+    if o4 is not None:
+        symbols = _w33_get(o4, "symbols")
+        if not isinstance(symbols, (list, tuple, set, frozenset)) or not all(isinstance(s, str) for s in symbols):
+            reasons.append("W33_INVALID_O4")
+        elif symbol is not None and symbol in {s.strip().upper() for s in symbols}:
+            reasons.append("W33_O4_APEX_SELF_DEFENCE_NO_HOLD")
+    for key in ("venue", "flash_lender"):
+        name = _w33_get(ctx, key)
+        if isinstance(name, str) and "drift" in name.strip().lower():
+            reasons.append("W33_DRIFT_PROTOCOL_HARD_BLOCKED")
+            break
+    lender = _w33_get(ctx, "flash_lender")
+    if isinstance(lender, str) and "kamino" in lender.strip().lower():
+        fee = _w33_val(_w33_get(ctx, "flash_fee_bp"))
+        if fee is None or fee < _W33_ONE:
+            reasons.append("W33_KAMINO_ZERO_BP_REFUSED")
+    return reasons
+
+
+def _w33_opt(src, key, default):
+    """Optional numeric field: a missing key takes `default`, a present-but-invalid one returns None."""
+    raw = _w33_get(src, key)
+    return default if raw is None else _w33_val(raw)
+
+
+def _w33_result(module, symbol, risk_reducing, reasons, multiplier, components, **extra):
+    """Uniform decision record. Any reason blocks a risk-adding request (size 0); risk reductions pass at 1."""
+    reasons = () if risk_reducing else tuple(dict.fromkeys(reasons))
+    allowed = not reasons
+    if risk_reducing:
+        size = _W33_ONE
+    elif not allowed:
+        size = _W33_ZERO
+    else:
+        size = min(max(multiplier, _W33_ZERO), _W33_ONE)
+    out = {
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "module": module,
+        "execution_mode": WAVE33_OVERLAY_EXECUTION_MODE,
+        "live_order_capable": WAVE33_OVERLAY_LIVE_ORDER_CAPABLE,
+        "symbol": symbol,
+        "risk_reducing": risk_reducing,
+        "allowed": allowed,
+        "size_multiplier": size,
+        "reasons": reasons,
+        "components": components,
+    }
+    out.update(extra)
+    return out
+
+_W33_BOCPD_STATE_MULT = {
+    "STABLE": _W33_ONE,
+    "TRANSITION_WATCH": _W33_N("0.75"),
+    "POST_SHOCK_STABILIZING": _W33_HALF,
+    "CHANGEPOINT_TRIGGER": _W33_N("0.25"),
+}
+
+
+def _w33_unc(ctx, name, now_ms, max_age_ms, strict, reasons, veto_on_trigger=False):
+    """BOCPD / adaptive-conformal uncertainty sizing (`name` block) -> (multiplier, state). The engine's own
+    `recommended_size_multiplier` (bounded [0.15, 1.00]) wins; a bare BOCPD `state` falls back to a fixed
+    table. An unknown state or an out-of-range multiplier fails closed; with `veto_on_trigger` a
+    CHANGEPOINT_TRIGGER state blocks risk-adding requests."""
+    block = _w33_block(ctx, name, now_ms, max_age_ms, strict, reasons)
+    if block is None:
+        return _W33_ONE, None
+    state = _w33_get(block, "state")
+    state = state.strip().upper() if isinstance(state, str) else None
+    mult = _w33_val(_w33_get(block, "recommended_size_multiplier"))
+    if mult is None:
+        mult = _W33_BOCPD_STATE_MULT.get(state)
+    if mult is None or not (_W33_MIN_SIZE_MULT <= mult <= _W33_ONE):
+        reasons.append("W33_INVALID_" + name.upper())
+        return _W33_ZERO, state
+    if veto_on_trigger and state == "CHANGEPOINT_TRIGGER":
+        reasons.append("W33_" + name.upper() + "_CHANGEPOINT_TRIGGER")
+        return _W33_ZERO, state
+    return mult, state
+
+_W33_REGIMES = (REGIME_CALM, REGIME_ELEVATED, REGIME_CRITICAL)
+_W33_ACTIONS = (ACTION_NORMAL, ACTION_WIDEN, ACTION_PULL)
+_W33_WATCH_SPREAD_MULT = _W33_N("1.25")
+_W33_TRIGGER_SPREAD_MULT = _W33_N("1.5")
+_W33_O2_MIN_CLUSTER_USD = _W33_N("1000000")  # O2_MIN_CLUSTER_USD: what counts as a dense liquidation cluster
+
+
+def apply_wave33_infra_overlay(signal, context=None, *, strict=False, max_age_ms=_W33_MAX_AGE_MS):
+    """Opt-in Wave 33 overlay for a `HawkesContagionState` / `ContagionRegimeAlert`. Pure and advisory: returns a
+    decision record (it never mutates `signal` and places nothing). Float-only, like the rest of this module; it has no
+    money or rate to price and may only make the house market maker MORE defensive, never less.
+
+    `context` keys (optional; bad blocks fail closed, missing ones only under `strict`):
+      * `poisson_bocpd`: Gamma-Poisson BOCPD on the event counts. CHANGEPOINT_TRIGGER escalates the contagion
+        regime (CALM -> ELEVATED -> CRITICAL) and the quote action (NORMAL -> WIDEN -> PULL) one step and widens
+        spreads x1.5; TRANSITION_WATCH widens spreads x1.25; nothing here de-escalates;
+      * `o2`: O2 liquidation map (`active` strict bool, `cluster_usd`, optional `min_cluster_usd`). A post-cascade
+        fade that would trade into an active dense cluster is withdrawn (`fade_ready` False) and handed to the
+        cascade-follow shadow desk as `cascade_follow_direction` (cascades continue, C244);
+      * `o4`, `venue`, `flash_lender`, `flash_fee_bp`: O4 / Drift / Kamino 0 bp safety vetoes (`allowed` False
+        means: post no NEW risk-adding quote).
+    A final PULL_QUOTES action also sets `allowed` False. `reduce_only=True` or an exit `action` (HALT, FLATTEN,
+    ...) is never gated."""
+    max_age_ms = _w33_check_age(max_age_ms)
+    ctx = {} if context is None else context
+    symbol = _w33_symbol(signal, ctx)
+    if _w33_risk_reducing(ctx):
+        return _w33_result("hawkes_contagion_engine", symbol, True, (), _W33_ONE, {})
+    now_ms = _w33_ts(_w33_get(ctx, "now_ms"))
+    reasons = _w33_safety_vetoes(ctx, symbol, now_ms, max_age_ms, strict)
+    regime = _w33_get(signal, "regime")
+    action = _w33_get(signal, "mm_quote_action")
+    spread = _w33_val(_w33_get(signal, "mm_spread_multiplier"))
+    if regime not in _W33_REGIMES or action not in _W33_ACTIONS or spread is None or spread <= _W33_ZERO:
+        reasons.append("W33_INVALID_HAWKES_STATE")
+        return _w33_result("hawkes_contagion_engine", symbol, False, reasons, _W33_ZERO, {})
+    mult, state = _w33_unc(ctx, "poisson_bocpd", now_ms, max_age_ms, strict, reasons)
+    r_idx = _W33_REGIMES.index(regime)
+    a_idx = _W33_ACTIONS.index(action)
+    if state == "CHANGEPOINT_TRIGGER":
+        r_idx = min(r_idx + 1, len(_W33_REGIMES) - 1)
+        a_idx = min(a_idx + 1, len(_W33_ACTIONS) - 1)
+        spread = spread * _W33_TRIGGER_SPREAD_MULT
+    elif state == "TRANSITION_WATCH":
+        spread = spread * _W33_WATCH_SPREAD_MULT
+    fade_ready = _w33_get(signal, "post_cascade_fade_ready") is True
+    fade_dir = _w33_get(signal, "fade_direction")
+    follow = None
+    comps = {"poisson_bocpd": {"state": state, "multiplier": mult}}
+    o2 = _w33_block(ctx, "o2", now_ms, max_age_ms, strict, reasons)
+    if o2 is not None:
+        active = _w33_get(o2, "active")
+        cluster = _w33_val(_w33_get(o2, "cluster_usd"))
+        floor = _w33_opt(o2, "min_cluster_usd", _W33_O2_MIN_CLUSTER_USD)
+        if not isinstance(active, bool) or cluster is None or cluster < _W33_ZERO or floor is None or floor <= _W33_ZERO:
+            reasons.append("W33_INVALID_O2")
+        elif active and cluster >= floor and fade_ready:
+            fade_ready = False
+            follow = {"long": "short", "short": "long"}.get(fade_dir) if isinstance(fade_dir, str) else None
+            comps["o2"] = {"cluster_usd": cluster, "fade_withdrawn": True}
+    if _W33_ACTIONS[a_idx] == ACTION_PULL:
+        reasons.append("W33_HAWKES_CRITICAL_PULL_QUOTES")
+    return _w33_result("hawkes_contagion_engine", symbol, False, reasons, mult, comps,
+                       escalated_regime=_W33_REGIMES[r_idx], escalated_quote_action=_W33_ACTIONS[a_idx],
+                       spread_multiplier=spread, fade_ready=fade_ready, cascade_follow_direction=follow)

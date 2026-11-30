@@ -3525,6 +3525,7 @@ __all__ = [
     "IntradayCrisisSpec",
     "SubSignalReading",
     "annualize_funding_rate",
+    "apply_wave33_infra_overlay",
     "build_intraday_breadth_summary",
     "combine_intraday_signals_causal",
     "compute_almgren_chriss_capacity_curve",
@@ -3547,3 +3548,273 @@ __all__ = [
     "simulate_intraday_breadth_engine",
     "to_json_safe",
 ]
+
+
+# ===========================================================================
+# Wave 33-C opt-in infrastructure overlay (Lane A: offline, advisory, PAPER_SHADOW_ONLY)
+# ---------------------------------------------------------------------------
+# Nothing below places, signs, routes or cancels an order, and nothing here is imported by the live
+# money path. The helper is opt-in (no existing function in this module changed), self-contained
+# (stdlib only, zero `apex.live.*` import) and fail-closed: a missing (under `strict`), stale,
+# future-dated, non-finite or `bool` telemetry block blocks risk-ADDING requests. `reduce_only`,
+# `HALT`, `FLATTEN` and the other exit actions bypass every gate unconditionally. Rates, fees and bp
+# thresholds are exact `Decimal`; see the helper docstring for the module-specific telemetry blocks.
+# ===========================================================================
+from decimal import Decimal as _W33_N, InvalidOperation as _W33InvalidOp  # noqa: E402
+
+WAVE33_OVERLAY_SCHEMA = "apex.wave33c.intraday_breadth_engine.v1"
+WAVE33_OVERLAY_EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+WAVE33_OVERLAY_LIVE_ORDER_CAPABLE = False
+
+_W33_ZERO = _W33_N("0")
+_W33_ONE = _W33_N("1")
+_W33_HALF = _W33_N("0.5")
+_W33_MAX_AGE_MS = 3_600_000
+_W33_MAX_TS_MS = 253_402_300_799_999  # 9999-12-31T23:59:59.999Z
+_W33_MAX_ABS = _W33_N("1e15")  # bound on any parsed number: keeps later arithmetic from overflowing
+_W33_MIN_SIZE_MULT = _W33_N("0.15")  # floor of the BOCPD / conformal engines' size multiplier
+_W33_EXIT_ACTIONS = frozenset({"HALT", "FLATTEN", "REDUCE_ONLY", "REDUCE", "CLOSE", "EXIT"})
+
+
+def _w33_val(value):
+    """Strict finite `Decimal` or None: `bool`, None, NaN, +/-Inf and non-numeric input all fail closed."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, _W33_N):
+            out = value
+        elif isinstance(value, int):
+            out = _W33_N(value)
+        elif isinstance(value, float):
+            out = _W33_N(repr(value))
+        elif isinstance(value, str):
+            text = value.strip()
+            if not text or len(text) > 64:
+                return None
+            out = _W33_N(text)
+        else:
+            return None
+    except (_W33InvalidOp, ValueError):
+        return None
+    return out if out.is_finite() and out.copy_abs() <= _W33_MAX_ABS else None
+
+
+def _w33_get(obj, key, default=None):
+    """Read `key` from a mapping, or the attribute of that name from an object; never raises."""
+    getter = getattr(obj, "get", None)
+    if callable(getter):
+        try:
+            return getter(key, default)
+        except (TypeError, ValueError):
+            return default
+    return getattr(obj, key, default)
+
+
+def _w33_is_map(obj):
+    return callable(getattr(obj, "get", None)) and callable(getattr(obj, "keys", None))
+
+
+def _w33_ts(value):
+    """Strict integer epoch-ms or None (no `bool`, no floats, bounded)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= _W33_MAX_TS_MS else None
+
+
+def _w33_check_age(max_age_ms):
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms <= 0:
+        raise ValueError("max_age_ms must be a positive int (milliseconds)")
+    return max_age_ms
+
+
+def _w33_block(ctx, name, now_ms, max_age_ms, strict, reasons):
+    """The named telemetry block when present and fresh. A stale / future-dated / un-stamped block is a
+    fail-closed reason; a missing one is a reason only under `strict`."""
+    block = _w33_get(ctx, name)
+    tag = name.upper()
+    if block is None:
+        if strict:
+            reasons.append("W33_MISSING_" + tag)
+        return None
+    ts = _w33_ts(_w33_get(block, "ts_ms")) if _w33_is_map(block) else None
+    if ts is None or now_ms is None or ts > now_ms or now_ms - ts > max_age_ms:
+        reasons.append("W33_STALE_OR_INVALID_" + tag)
+        return None
+    return block
+
+
+def _w33_risk_reducing(ctx):
+    """True for `reduce_only=True` (a strict bool) or an exit action: such requests are never gated."""
+    if _w33_get(ctx, "reduce_only") is True:
+        return True
+    action = _w33_get(ctx, "action")
+    return isinstance(action, str) and action.strip().upper() in _W33_EXIT_ACTIONS
+
+
+def _w33_symbol(signal, ctx):
+    for src in (ctx, signal):
+        for key in ("symbol", "pair"):
+            value = _w33_get(src, key)
+            if isinstance(value, str) and value.strip():
+                return value.strip().upper()
+    return None
+
+
+def _w33_safety_vetoes(ctx, symbol, now_ms, max_age_ms, strict):
+    """O4 manipulation-radar self-defence (no hold in an attacked market), Drift hard-block and the
+    Kamino 0 bp flash-fee refusal. Returns fail-closed reasons for a risk-adding request."""
+    reasons = []
+    if strict and symbol is None:
+        reasons.append("W33_MISSING_SYMBOL")
+    o4 = _w33_block(ctx, "o4", now_ms, max_age_ms, strict, reasons)
+    if o4 is not None:
+        symbols = _w33_get(o4, "symbols")
+        if not isinstance(symbols, (list, tuple, set, frozenset)) or not all(isinstance(s, str) for s in symbols):
+            reasons.append("W33_INVALID_O4")
+        elif symbol is not None and symbol in {s.strip().upper() for s in symbols}:
+            reasons.append("W33_O4_APEX_SELF_DEFENCE_NO_HOLD")
+    for key in ("venue", "flash_lender"):
+        name = _w33_get(ctx, key)
+        if isinstance(name, str) and "drift" in name.strip().lower():
+            reasons.append("W33_DRIFT_PROTOCOL_HARD_BLOCKED")
+            break
+    lender = _w33_get(ctx, "flash_lender")
+    if isinstance(lender, str) and "kamino" in lender.strip().lower():
+        fee = _w33_val(_w33_get(ctx, "flash_fee_bp"))
+        if fee is None or fee < _W33_ONE:
+            reasons.append("W33_KAMINO_ZERO_BP_REFUSED")
+    return reasons
+
+
+def _w33_opt(src, key, default):
+    """Optional numeric field: a missing key takes `default`, a present-but-invalid one returns None."""
+    raw = _w33_get(src, key)
+    return default if raw is None else _w33_val(raw)
+
+
+def _w33_result(module, symbol, risk_reducing, reasons, multiplier, components, **extra):
+    """Uniform decision record. Any reason blocks a risk-adding request (size 0); risk reductions pass at 1."""
+    reasons = () if risk_reducing else tuple(dict.fromkeys(reasons))
+    allowed = not reasons
+    if risk_reducing:
+        size = _W33_ONE
+    elif not allowed:
+        size = _W33_ZERO
+    else:
+        size = min(max(multiplier, _W33_ZERO), _W33_ONE)
+    out = {
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "module": module,
+        "execution_mode": WAVE33_OVERLAY_EXECUTION_MODE,
+        "live_order_capable": WAVE33_OVERLAY_LIVE_ORDER_CAPABLE,
+        "symbol": symbol,
+        "risk_reducing": risk_reducing,
+        "allowed": allowed,
+        "size_multiplier": size,
+        "reasons": reasons,
+        "components": components,
+    }
+    out.update(extra)
+    return out
+
+
+def _w33_scaled_weight(signal, size):
+    """`target_weight` x `size` as a float (the module's own signal field type), or None if unreadable."""
+    weight = _w33_val(_w33_get(signal, "target_weight"))
+    return None if weight is None else float(weight * size)
+
+_W33_BOCPD_STATE_MULT = {
+    "STABLE": _W33_ONE,
+    "TRANSITION_WATCH": _W33_N("0.75"),
+    "POST_SHOCK_STABILIZING": _W33_HALF,
+    "CHANGEPOINT_TRIGGER": _W33_N("0.25"),
+}
+
+
+def _w33_unc(ctx, name, now_ms, max_age_ms, strict, reasons, veto_on_trigger=False):
+    """BOCPD / adaptive-conformal uncertainty sizing (`name` block) -> (multiplier, state). The engine's own
+    `recommended_size_multiplier` (bounded [0.15, 1.00]) wins; a bare BOCPD `state` falls back to a fixed
+    table. An unknown state or an out-of-range multiplier fails closed; with `veto_on_trigger` a
+    CHANGEPOINT_TRIGGER state blocks risk-adding requests."""
+    block = _w33_block(ctx, name, now_ms, max_age_ms, strict, reasons)
+    if block is None:
+        return _W33_ONE, None
+    state = _w33_get(block, "state")
+    state = state.strip().upper() if isinstance(state, str) else None
+    mult = _w33_val(_w33_get(block, "recommended_size_multiplier"))
+    if mult is None:
+        mult = _W33_BOCPD_STATE_MULT.get(state)
+    if mult is None or not (_W33_MIN_SIZE_MULT <= mult <= _W33_ONE):
+        reasons.append("W33_INVALID_" + name.upper())
+        return _W33_ZERO, state
+    if veto_on_trigger and state == "CHANGEPOINT_TRIGGER":
+        reasons.append("W33_" + name.upper() + "_CHANGEPOINT_TRIGGER")
+        return _W33_ZERO, state
+    return mult, state
+
+_W33_S3_MIN_DRIFT_BP = _W33_N("2.0")
+_W33_S3_MIN_T = _W33_N("1.5")
+
+
+def _w33_s3_read(ctx, now_ms, max_age_ms, strict, reasons):
+    """S3 session-drift telemetry (`session_drift` block: `net_drift_bp`, `t_stat`, optional
+    `random_session_control_bp`) -> (drift, t, control) or None."""
+    block = _w33_block(ctx, "session_drift", now_ms, max_age_ms, strict, reasons)
+    if block is None:
+        return None
+    drift = _w33_val(_w33_get(block, "net_drift_bp"))
+    t_stat = _w33_val(_w33_get(block, "t_stat"))
+    control = _w33_opt(block, "random_session_control_bp", _W33_ZERO)
+    if drift is None or t_stat is None or control is None:
+        reasons.append("W33_INVALID_SESSION_DRIFT")
+        return None
+    return drift, t_stat, control
+
+
+def _w33_s3_state(s3, side):
+    """ALIGNED / NEUTRAL / ADVERSE for a trade of `side` (+1 long, -1 short) against the session drift."""
+    drift, t_stat, control = (x * side for x in s3)
+    if drift >= _W33_S3_MIN_DRIFT_BP and t_stat >= _W33_S3_MIN_T and drift > control:
+        return "ALIGNED"
+    if drift <= -_W33_S3_MIN_DRIFT_BP and t_stat <= -_W33_S3_MIN_T:
+        return "ADVERSE"
+    return "NEUTRAL"
+
+
+def apply_wave33_infra_overlay(signal, context=None, *, strict=False, max_age_ms=_W33_MAX_AGE_MS):
+    """Opt-in Wave 33 overlay for a `CombinedIntradaySignal`. Pure and advisory: returns a decision record (it
+    never mutates `signal` and places nothing); the caller applies `size_multiplier` /
+    `adjusted_target_weight`.
+
+    `context` keys (optional; bad blocks fail closed, missing ones only under `strict`):
+      * `bocpd`: BOCPD run on the breadth series. TRANSITION_WATCH is the early warning (0.75x), POST_SHOCK_STABILIZING
+        takes 0.50x, and a CHANGEPOINT_TRIGGER (breadth collapse) vetoes new risk;
+      * `session_drift`: S3 session conditioning for the signal's side (sign of `target_weight`). Aligned keeps
+        size, unconfirmed takes 0.75x, adverse (<= -2.0 bp, t <= -1.5) vetoes;
+      * `o4`, `venue`, `flash_lender`, `flash_fee_bp`: O4 / Drift / Kamino 0 bp safety vetoes.
+    A flat or halted signal, `reduce_only=True` or an exit `action` (HALT, FLATTEN, ...) is never gated."""
+    max_age_ms = _w33_check_age(max_age_ms)
+    ctx = {} if context is None else context
+    symbol = _w33_symbol(signal, ctx)
+    weight = _w33_val(_w33_get(signal, "target_weight"))
+    if _w33_get(signal, "halted") is True or (weight is not None and weight == _W33_ZERO) or _w33_risk_reducing(ctx):
+        return _w33_result("intraday_breadth_engine", symbol, True, (), _W33_ONE, {})
+    now_ms = _w33_ts(_w33_get(ctx, "now_ms"))
+    reasons = _w33_safety_vetoes(ctx, symbol, now_ms, max_age_ms, strict)
+    if weight is None:
+        reasons.append("W33_INVALID_TARGET_WEIGHT")
+    breadth_mult, state = _w33_unc(ctx, "bocpd", now_ms, max_age_ms, strict, reasons, veto_on_trigger=True)
+    comps = {"bocpd": {"state": state, "multiplier": breadth_mult}}
+    session_mult = _W33_ONE
+    s3 = _w33_s3_read(ctx, now_ms, max_age_ms, strict, reasons)
+    if s3 is not None and weight is not None:
+        s3_state = _w33_s3_state(s3, 1 if weight > _W33_ZERO else -1)
+        comps["session_drift"] = {"state": s3_state}
+        if s3_state == "ADVERSE":
+            reasons.append("W33_S3_ADVERSE_SESSION_DRIFT")
+        elif s3_state == "NEUTRAL":
+            session_mult = _W33_N("0.75")
+    res = _w33_result("intraday_breadth_engine", symbol, False, reasons, breadth_mult * session_mult, comps,
+                      breadth_collapse_warning=state in ("TRANSITION_WATCH", "CHANGEPOINT_TRIGGER"))
+    res["adjusted_target_weight"] = _w33_scaled_weight(signal, res["size_multiplier"])
+    return res
