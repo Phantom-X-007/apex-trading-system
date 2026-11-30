@@ -7,8 +7,8 @@ certifier covering APEX's production Hyperliquid sleeves (`asia_breakout`, `tren
 Safety & Lane A invariants
 --------------------------
 - `PAPER_SHADOW_ONLY = True`, `LIVE_ORDER_CAPABLE = False`, `THREE_PLANE_ISOLATED = True`.
-- `REGISTRY_TRIALS_REF = 320` (read-only reference constant; never imports or mutates
-  `apex/trials.py`).
+- `REGISTRY_TRIALS_REF` (read-only reference constant that follows `apex/trials.py:REGISTRY_TRIALS`
+  through stdlib `ast`; never imports or mutates `apex/trials.py`).
 - `MAINNET_ARMED_DEFAULT = False` ("DISARMED until explicit owner capital-deposit confirmation").
 - Pure Python standard library only: ZERO `apex.live.*` imports, ZERO network I/O, ZERO
   protected-file writes, ZERO wall-clock reads in core evaluators (explicit `now_ms: int`).
@@ -40,6 +40,7 @@ from decimal import (
     localcontext,
 )
 from functools import lru_cache
+import ast
 import hashlib
 import hmac
 import json
@@ -50,6 +51,22 @@ import re
 from tempfile import NamedTemporaryFile
 from typing import Any
 
+def _registry_trials_from_source() -> int:
+    """The firm-wide trial count, read from `apex/trials.py` (the one place it is written) with stdlib `ast`: no `apex.trials` import
+    (this module stays pure stdlib, tests hold that) and no hardcoded literal (tests/test_trial_count_lockstep.py holds that). Fails closed:
+    a missing file, a non-literal or a non-positive / bool value raises instead of falling back to a stale number."""
+    path = Path(__file__).resolve().with_name("trials.py")
+    for node in ast.parse(path.read_text(encoding="utf-8"), filename=str(path)).body:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        if any(isinstance(t, ast.Name) and t.id == "REGISTRY_TRIALS" for t in targets) and node.value is not None:
+            value = ast.literal_eval(node.value)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+            break
+    raise RuntimeError("apex/trials.py does not define REGISTRY_TRIALS as a positive int literal")
+
+
+
 # ---------------------------------------------------------------------------
 # Lane A, Schema & Policy Constants
 # ---------------------------------------------------------------------------
@@ -58,7 +75,7 @@ PAPER_SHADOW_ONLY: bool = True
 LIVE_ORDER_CAPABLE: bool = False
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 THREE_PLANE_ISOLATED: bool = True
-REGISTRY_TRIALS_REF: int = 320  # Read-only reference matching AGENTS.md / apex/trials.py
+REGISTRY_TRIALS_REF: int = _registry_trials_from_source()  # follows apex/trials.py REGISTRY_TRIALS (read via ast, zero apex.trials import)
 MAINNET_ARMED_DEFAULT: bool = False
 MAINNET_ARMED_NOTICE: str = "DISARMED until explicit owner capital-deposit confirmation"
 
