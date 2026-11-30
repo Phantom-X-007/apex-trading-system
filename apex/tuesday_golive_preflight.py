@@ -11,6 +11,12 @@ Pure Lane A offline, read-only, deterministic preflight certifier covering:
     `state/mainnet/book/risk.json`, `state/mainnet/run.ps1`, `state/fund/health.json`,
     testnet soak health, and pure-AST inspection of `apex/live/oms_switches.py`).
 
+Pre-account readiness (Wave 38-B): the active testnet copy is the runner named in
+`state/testnet/runner.txt`, not necessarily the config's runner (a retired copy can
+stay there). A dry run that is fresh, clean and held back only because no Hyperliquid
+account address is connected is an OWNER_ACTION_REQUIRED item, not a SYSTEM_BLOCKER.
+Every other defect keeps failing closed.
+
 Safety & Lane A invariants:
   - `PAPER_SHADOW_ONLY = True`, `LIVE_ORDER_CAPABLE = False`, `THREE_PLANE_ISOLATED = True`.
   - Pure Python standard library only; ZERO imports from `apex.live.*`, execution,
@@ -81,6 +87,18 @@ DEFAULT_TESTNET_MAX_AGE_MS: int = 2 * 3_600 * 1000      # 2 hours
 DEFAULT_TESTNET_CLEAN_WINDOW_MS: int = 24 * 3_600 * 1000
 DEFAULT_CLOCK_MAX_AGE_MS: int = 3 * 3_600 * 1000        # 3 hours
 DEFAULT_FUTURE_TOLERANCE_MS: int = 60 * 1000            # 60 seconds
+
+# Statuses a testnet copy's last_run.json may carry for a healthy pass. "flattened" is a pass that closed the demo book.
+ACTIVE_TESTNET_PASS_STATUSES: tuple[str, ...] = ("traded", "resized", "ok", "flattened")
+PILOT_MAX_GROSS: Decimal = Decimal("2.0")                # mirrors the pilot's gross limit in apex/live/mainnet.py (read, never imported)
+READINESS_STATE_BLOCKED: str = "BLOCKED_SYSTEM_FAULTS"
+READINESS_STATE_ACCOUNT: str = "READY_FOR_OWNER_ACCOUNT_CONNECTION"
+READINESS_STATE_GREEN: str = "ALL_GATES_GREEN"
+PRE_ACCOUNT_DRY_RUN_DETAIL: str = (
+    "Pre-account dry run fresh & 0 failed orders; connect real Hyperliquid address "
+    "so dry run reads live per-coin leverage"
+)
+_DRY_RUN_NOT_OK_MSG: str = "dry_run.json ok is not true"
 
 MIN_CAP_USD: Decimal = Decimal("100")
 HARD_CAP_USD: Decimal = Decimal("250000")
@@ -219,6 +237,9 @@ _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _MAX_TIMESTAMP_MS: int = 2**63 - 1
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+_RUNNER_NAME_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+_LOOP_LOG_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:\+00:00|Z)?)\s+(\{.*\})\s*$")
+_LOOP_LOG_TAIL_BYTES: int = 256 * 1024
 _ETH_ADDR_EXACT_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 _ZERO_ETH_ADDR = "0x" + ("0" * 40)
 _ETH_ADDR_ANY_RE = re.compile(r"(?<![0-9a-fA-F])0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")
@@ -1416,6 +1437,143 @@ def evaluate_mev_track(
 # Track 2: Funded Live Account & OMS Readiness Verifier
 # ---------------------------------------------------------------------------
 
+def _resolve_active_testnet_runner(root: Path) -> str | None:
+    """The testnet copy's active runner from state/testnet/runner.txt, or None when absent, oversized or not a safe name."""
+    path = root / "state" / "testnet" / "runner.txt"
+    try:
+        if not path.is_file() or path.stat().st_size > 256:
+            return None
+        name = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return name if _RUNNER_NAME_RE.fullmatch(name) else None
+
+
+def _evaluate_active_runner_last_run(
+    root: Path,
+    runner: str,
+    now_ms: int,
+    testnet_max_age_ms: int,
+    status_present: bool,
+) -> tuple[bool | None, str, dict[str, Any]]:
+    """Judge the active testnet copy's last pass from its last_run.json.
+
+    A healthy pass has a recognised status (flattened on the demo testnet counts) and zero failed orders. Freshness comes
+    from testnet_status.json when that file exists; when it does not, last_run.json must itself be fresh.
+    """
+    path = root / "state" / "hl_core_exec" / runner / "testnet" / "last_run.json"
+    summary: dict[str, Any] = {
+        "present": path.is_file(),
+        "status": None,
+        "failed": None,
+        "age_h": None,
+        "flattened": False,
+    }
+    if not summary["present"]:
+        return None, "no last_run.json for the active testnet runner", summary
+    doc, err = _read_json_strict(path)
+    if err is not None or not isinstance(doc, dict):
+        return False, f"last_run.json {err or 'is not a JSON object'}", summary
+    status = doc.get("status")
+    summary["status"] = status if status in ACTIVE_TESTNET_PASS_STATUSES else "other"
+    summary["flattened"] = status == "flattened"
+    failed = doc.get("failed")
+    summary["failed"] = failed if type(failed) is int and 0 <= failed <= 1_000_000 else None
+    ran_ms = _parse_iso_to_ms(doc.get("ran"))
+    if ran_ms is None or ran_ms > now_ms + DEFAULT_FUTURE_TOLERANCE_MS:
+        return False, "last_run.json missing or future ran timestamp", summary
+    age_ms = max(0, now_ms - ran_ms)
+    summary["age_h"] = _dec_str(Decimal(age_ms) / Decimal("3600000"), 2)
+    if summary["status"] == "other":
+        return False, "active testnet runner's last pass has an unrecognised status", summary
+    if summary["failed"] is None or summary["failed"] > 0:
+        return False, "active testnet runner's last pass recorded failed or uncounted orders", summary
+    if not status_present and age_ms > testnet_max_age_ms:
+        return (
+            False,
+            f"last_run.json stale ({summary['age_h']}h > {_dec_str(Decimal(testnet_max_age_ms) / Decimal('3600000'), 2)}h)",
+            summary,
+        )
+    note = (
+        "last pass flattened the demo testnet book (a healthy pass, not a dead runner)"
+        if summary["flattened"]
+        else f"last pass {summary['status']}"
+    )
+    return True, f"active testnet runner {runner!r}: {note}, 0 failed orders ({summary['age_h']}h old)", summary
+
+
+def _read_loop_log_tail(path: Path, now_ms: int) -> dict[str, Any]:
+    """Informational only: the age, status and failed count of the newest dated line of state/testnet/loop.log."""
+    out: dict[str, Any] = {"present": path.is_file(), "age_h": None, "status": None, "failed": None}
+    if not out["present"]:
+        return out
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            handle.seek(max(0, size - _LOOP_LOG_TAIL_BYTES))
+            tail = handle.read(_LOOP_LOG_TAIL_BYTES)
+    except OSError:
+        return out
+    for line in reversed(tail.decode("utf-8", errors="replace").splitlines()):
+        match = _LOOP_LOG_LINE_RE.match(line)
+        if match is None:
+            continue
+        at_ms = _parse_iso_to_ms(match.group(1))
+        if at_ms is None or at_ms > now_ms + DEFAULT_FUTURE_TOLERANCE_MS:
+            continue
+        out["age_h"] = _dec_str(Decimal(max(0, now_ms - at_ms)) / Decimal("3600000"), 2)
+        try:
+            row = json.loads(match.group(2), parse_constant=_reject_json_constant)
+        except (ValueError, TypeError):
+            row = None
+        if isinstance(row, dict):
+            out["status"] = row.get("status") if row.get("status") in ACTIVE_TESTNET_PASS_STATUSES else "other"
+            failed = row.get("failed")
+            out["failed"] = failed if type(failed) is int and 0 <= failed <= 1_000_000 else None
+        return out
+    return out
+
+
+def _is_awaiting_account_address(
+    dry: Mapping[str, Any],
+    cfg: Mapping[str, Any] | None,
+    summary: Mapping[str, Any],
+) -> bool:
+    """True only when a held-back dry run has one cause: no Hyperliquid account address is connected yet.
+
+    With no address, `_Dry.leverage()` cannot read a coin's cross leverage, every read is skipped and leverage falls back to
+    1x. Margin use then runs high and the venue model holds openings back that the real account would send. This requires a
+    traded or resized, non-preview run with orders, zero failed orders and gross inside the pilot limit; every leverage read
+    skipped and none read or failed; and no address in the config. Any other held-back run stays a hard failure.
+    """
+    reads = dry.get("leverage_reads")
+    if not isinstance(reads, Mapping) or cfg is None:
+        return False
+    address = cfg.get("address")
+    if not (address is None or (isinstance(address, str) and not address.strip())):
+        return False
+
+    def _n(value: object) -> int | None:
+        return value if type(value) is int and 0 <= value <= 1_000_000 else None
+
+    orders, failed = summary.get("orders"), summary.get("failed")
+    held = dry.get("held_back")
+    gross = _to_finite_decimal(dry.get("gross"))
+    skipped = _n(reads.get("skipped"))
+    return bool(
+        dry.get("ok") is False
+        and dry.get("status") in ("traded", "resized")
+        and dry.get("preview") is False
+        and orders is not None and orders >= 1
+        and failed == 0
+        and isinstance(held, list) and len(held) > 0
+        and gross is not None and Decimal("0") <= gross <= PILOT_MAX_GROSS
+        and skipped is not None and skipped >= orders
+        and _n(reads.get("read")) == 0
+        and _n(reads.get("failed")) == 0
+    )
+
+
 def _evaluate_testnet_soak_files(
     root: Path,
     runner: str,
@@ -1426,6 +1584,11 @@ def _evaluate_testnet_soak_files(
 
     Returns (ok_or_none_if_absent, detail, summary_dict).
     """
+    if not _RUNNER_NAME_RE.fullmatch(runner):
+        return None, "testnet runner name is not a safe path component", {
+            "source": "none", "runner": None, "status_present": False, "refused_present": False,
+            "status": None, "age_h": None, "failed_orders_24h": 0,
+        }
     tdir = root / "state" / "hl_core_exec" / runner / "testnet"
     status_path = tdir / "testnet_status.json"
     refused_path = tdir / "REFUSED"
@@ -1963,8 +2126,12 @@ def evaluate_live_account_track(
         "failed": None,
         "cap_usd": None,
         "cap_matches_config": None,
+        "held_back_count": None,
+        "leverage_reads": None,
+        "awaiting_account_address": False,
     }
     dry_errors: list[str] = []
+    held_back_msg: str | None = None
     if dry_err is not None or not isinstance(dry_data, dict):
         dry_errors.append(f"state/mainnet/dry_run.json {dry_err or 'is not a JSON object'}")
     else:
@@ -1972,6 +2139,13 @@ def evaluate_live_account_track(
         dry_summary["preview"] = bool(dry_data.get("preview"))
         dry_summary["orders"] = dry_data["orders"] if type(dry_data.get("orders")) is int else None
         dry_summary["failed"] = dry_data["failed"] if type(dry_data.get("failed")) is int else None
+        lev_reads = dry_data.get("leverage_reads")
+        dry_summary["leverage_reads"] = (
+            {k: (lev_reads[k] if type(lev_reads.get(k)) is int and 0 <= lev_reads[k] <= 1_000_000 else None)
+             for k in ("cached", "read", "failed", "skipped")}
+            if isinstance(lev_reads, dict)
+            else None
+        )
 
         ran_ms = _parse_iso_to_ms(dry_data.get("ran"))
         if ran_ms is None or ran_ms > now_ms + DEFAULT_FUTURE_TOLERANCE_MS:
@@ -1986,7 +2160,7 @@ def evaluate_live_account_track(
                 )
 
         if dry_data.get("ok") is not True:
-            dry_errors.append("dry_run.json ok is not true")
+            dry_errors.append(_DRY_RUN_NOT_OK_MSG)
         if dry_data.get("preview") is True:
             dry_errors.append("dry_run.json is preview-only (shares not approved)")
         if dry_summary["orders"] is None or dry_summary["orders"] < 1:
@@ -1994,8 +2168,10 @@ def evaluate_live_account_track(
         if dry_summary["failed"] is not None and dry_summary["failed"] > 0:
             dry_errors.append(f"dry_run.json recorded {dry_summary['failed']} failed order(s)")
         held_back = dry_data.get("held_back")
+        dry_summary["held_back_count"] = len(held_back) if isinstance(held_back, list) else None
         if isinstance(held_back, list) and held_back:
-            dry_errors.append(f"dry_run.json has {len(held_back)} held-back order(s)")
+            held_back_msg = f"dry_run.json has {len(held_back)} held-back order(s)"
+            dry_errors.append(held_back_msg)
 
         raw_dcap = dry_data.get("cap_usd") if dry_data.get("cap_usd") is not None else dry_data.get("equity")
         dcap_dec = _to_finite_decimal(raw_dcap)
@@ -2008,45 +2184,104 @@ def evaluate_live_account_track(
                     f"dry_run cap (${dry_summary['cap_usd']}) does not match config cap (${_dec_str(cfg_cap_dec, 2)})"
                 )
 
+    # A held-back dry run whose only defects are "not ok" and "held back" is pre-account when no address is connected.
+    awaiting_account = bool(
+        held_back_msg is not None
+        and cfg_valid
+        and dry_errors
+        and all(err in (_DRY_RUN_NOT_OK_MSG, held_back_msg) for err in dry_errors)
+        and _is_awaiting_account_address(dry_data, cfg_data, dry_summary)  # type: ignore[arg-type]
+    )
+    dry_summary["awaiting_account_address"] = awaiting_account
     dry_ok = len(dry_errors) == 0
     dry_summary["ok"] = dry_ok
-    gates.append(
-        _make_gate(
-            gate_id="mainnet_dry_run",
-            track="track2_funded_mainnet",
-            title="Mainnet dry_run.json fresh (<=24h) & passed",
-            category=CATEGORY_SYSTEM_OK if dry_ok else CATEGORY_SYSTEM_BLOCKER,
-            severity=SEVERITY_OK if dry_ok else SEVERITY_CRIT,
-            ok=dry_ok,
-            detail=(
-                f"Dry run passed {dry_summary['age_h']}h ago ({dry_summary['orders']} orders at ${dry_summary['cap_usd']} cap)"
-                if dry_ok
-                else f"Dry run check failed: {'; '.join(dry_errors)}"
-            ),
-            remediation="" if dry_ok else "Run `python -m apex.live.mainnet --dry-run` with approved shares at current cap_usd.",
+    if awaiting_account:
+        gates.append(
+            _make_gate(
+                gate_id="mainnet_dry_run",
+                track="track2_funded_mainnet",
+                title="Mainnet dry_run.json fresh (<=24h) & passed",
+                category=CATEGORY_OWNER_ACTION,
+                severity=SEVERITY_WARN,
+                ok=False,
+                detail=PRE_ACCOUNT_DRY_RUN_DETAIL,
+                remediation=(
+                    "Connect the real Hyperliquid account address in the Control Center (state/mainnet/config.json), then re-run "
+                    "`python -m apex.live.mainnet --dry-run`; it sends nothing and clears the held-back openings."
+                ),
+            )
         )
-    )
+    else:
+        gates.append(
+            _make_gate(
+                gate_id="mainnet_dry_run",
+                track="track2_funded_mainnet",
+                title="Mainnet dry_run.json fresh (<=24h) & passed",
+                category=CATEGORY_SYSTEM_OK if dry_ok else CATEGORY_SYSTEM_BLOCKER,
+                severity=SEVERITY_OK if dry_ok else SEVERITY_CRIT,
+                ok=dry_ok,
+                detail=(
+                    f"Dry run passed {dry_summary['age_h']}h ago ({dry_summary['orders']} orders at ${dry_summary['cap_usd']} cap)"
+                    if dry_ok
+                    else f"Dry run check failed: {'; '.join(dry_errors)}"
+                ),
+                remediation="" if dry_ok else "Run `python -m apex.live.mainnet --dry-run` with approved shares at current cap_usd.",
+            )
+        )
 
-    # 6. Testnet soak health (direct testnet_status.json + readiness testnet item, fail-closed)
-    tn_file_ok, tn_file_detail, tn_summary = _evaluate_testnet_soak_files(root, runner_name, now_ms, testnet_max_age_ms)
+    # 6. Testnet soak health. The active copy is the runner state/testnet/runner.txt names. The config's runner can be a
+    #    retired copy that handed over, and readiness.json's testnet item judges that config runner, so it only counts as
+    #    evidence when the config runner is the active one.
+    active_runner = _resolve_active_testnet_runner(root)
+    soak_runner = active_runner if active_runner is not None else runner_name
+    tn_file_ok, tn_file_detail, tn_summary = _evaluate_testnet_soak_files(root, soak_runner, now_ms, testnet_max_age_ms)
+    if active_runner is not None:
+        lr_ok, lr_detail, lr_summary = _evaluate_active_runner_last_run(
+            root, active_runner, now_ms, testnet_max_age_ms, bool(tn_summary["status_present"]),
+        )
+    else:
+        lr_ok, lr_detail, lr_summary = None, "", None
+    file_parts = [(ok, detail) for ok, detail in ((tn_file_ok, tn_file_detail), (lr_ok, lr_detail)) if ok is not None]
+    if not file_parts:
+        file_ok: bool | None = None
+        file_detail = tn_file_detail
+    elif all(ok for ok, _ in file_parts):
+        file_ok = True
+        file_detail = "; ".join(detail for _, detail in file_parts)
+    else:
+        file_ok = False
+        file_detail = next(detail for ok, detail in file_parts if not ok)
+    config_matches_active: bool | None = (
+        None if active_runner is None or not cfg_valid else (runner_name == active_runner)
+    )
     tn_ready_item = ready_items_by_key.get("testnet") if ready_fresh else None
+    tn_summary["active_runner_source"] = "runner_txt" if active_runner is not None else "config"
+    tn_summary["config_runner_matches_active"] = config_matches_active
+    tn_summary["last_run"] = lr_summary
+    tn_summary["loop_log"] = _read_loop_log_tail(root / "state" / "testnet" / "loop.log", now_ms)
+    tn_summary["readiness_item_ignored"] = False
+    if config_matches_active is False:
+        tn_summary["readiness_item_ignored"] = tn_ready_item is not None
+        tn_ready_item = None
     tn_ready_ok = (tn_ready_item.get("ok") is True) if isinstance(tn_ready_item, dict) else None
 
-    if tn_file_ok is not None and tn_ready_ok is not None:
-        testnet_ok = tn_file_ok and tn_ready_ok
+    if file_ok is not None and tn_ready_ok is not None:
+        testnet_ok = file_ok and tn_ready_ok
         testnet_detail = (
-            tn_file_detail
+            file_detail
             if testnet_ok
             else (
-                tn_file_detail
-                if not tn_file_ok
+                file_detail
+                if not file_ok
                 else f"readiness.json testnet item failed: {sanitize_text(str(tn_ready_item.get('detail') or ''))}"
             )
         )
-        tn_summary["source"] = "testnet_files+readiness"
-    elif tn_file_ok is not None:
-        testnet_ok = tn_file_ok
-        testnet_detail = tn_file_detail
+        tn_summary["source"] = "testnet_files+readiness" + ("+last_run" if lr_ok is not None else "")
+    elif file_ok is not None:
+        testnet_ok = file_ok
+        testnet_detail = file_detail
+        if lr_ok is not None:
+            tn_summary["source"] = "last_run" if tn_file_ok is None else "testnet_files+last_run"
     elif tn_ready_ok is not None:
         testnet_ok = tn_ready_ok
         tn_summary["source"] = "readiness_json"
@@ -2072,6 +2307,26 @@ def evaluate_live_account_track(
             remediation="" if testnet_ok else "Ensure testnet runner completes clean hourly passes with 0 non-thin failed orders in 24h.",
         )
     )
+    if cfg_valid and config_matches_active is False:
+        safe_cfg_runner = runner_name if _RUNNER_NAME_RE.fullmatch(runner_name) else "the configured runner"
+        gates.append(
+            _make_gate(
+                gate_id="mainnet_runner_alignment",
+                track="track2_funded_mainnet",
+                title="Mainnet config runner is the active testnet runner",
+                category=CATEGORY_OWNER_ACTION,
+                severity=SEVERITY_WARN,
+                ok=False,
+                detail=(
+                    f"state/mainnet/config.json runner {safe_cfg_runner!r} is not the active testnet runner "
+                    f"{active_runner!r} (state/testnet/runner.txt)"
+                ),
+                remediation=(
+                    "Owner sets runner in state/mainnet/config.json to the active testnet runner before arming: mainnet's own "
+                    "readiness check reads the config's runner and rejects a copy that handed over."
+                ),
+            )
+        )
 
     # 7. Clock health freshness & skew (direct state/fund/health.json + readiness clock item, fail-closed)
     clk_file_ok, clk_file_detail, clk_summary = _evaluate_clock_file(health_path, now_ms, clock_max_age_ms)
@@ -2329,6 +2584,15 @@ def build_tuesday_golive_snapshot(
             "owner_action_count": len(owner_checklist),
             "warn_count": warn_count,
             "readiness_pct": _dec_str(readiness_pct, 2),
+            "system_blockers_count": len(system_blockers),
+            "pre_account_engineering_ready": not system_blockers,
+            "readiness_state": (
+                READINESS_STATE_BLOCKED
+                if system_blockers
+                else READINESS_STATE_ACCOUNT
+                if owner_checklist
+                else READINESS_STATE_GREEN
+            ),
         },
         "track1_flashloan_mev": track1,
         "track2_funded_mainnet": track2,
@@ -2400,6 +2664,17 @@ def verify_tuesday_golive_snapshot(snapshot: Mapping[str, Any]) -> bool:
         )
         if verdict != expected_verdict:
             return False
+
+        summary = payload["summary"]
+        if type(summary) is not dict:
+            return False
+        if "pre_account_engineering_ready" in summary:
+            if (
+                summary["pre_account_engineering_ready"] is not (len(blockers) == 0)
+                or summary.get("system_blockers_count") != len(blockers)
+                or type(summary.get("system_blockers_count")) is not int
+            ):
+                return False
 
         tracks = payload["tracks"]
         if type(tracks) is not dict:
@@ -2634,6 +2909,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"track1={s['track1_verdict']} track2={s['track2_verdict']} "
             f"ok={s['system_ok_count']}/{s['total_gates']} "
             f"blockers={s['system_blocker_count']} owner_gates={s['owner_action_count']} "
+            f"pre_account_ready={s['pre_account_engineering_ready']} "
             f"sha256={snapshot['content_sha256'][:16]}..."
         )
     return 0
