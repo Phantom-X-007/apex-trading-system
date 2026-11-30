@@ -2786,6 +2786,14 @@ def run_live_master_refresh(
     # Wave 38-A Sealed Pre-Account Verification Receipt -> state/pre_account_verification_receipt.json
     # When callers inject mock recorder/venue transports (isolated fault tests), skip real RPC/API network
     # probes and recursive verification subprocesses so unit tests remain deterministic and fast.
+    # For live wall-clock runs (now_ms is None), advance the stage clock monotonically after Stages 17–21
+    # (real-data backtests) and Stage 23 (verification subprocesses) so active background testnet daemons
+    # (quiet_alert, twin_exec, fast_watch) that ticked in the meantime never appear in the future.
+    def _readiness_now_ms() -> int:
+        if now_ms is not None:
+            return final_now_ms
+        return max(final_now_ms, _wall_ms())
+
     mocked_transports = (recorder_transport is not None) or (venue_transport is not None)
     eff_offline_probes = bool(offline_only or mocked_transports)
     eff_skip_subprocesses = bool(skip_subprocesses or eff_offline_probes)
@@ -2793,7 +2801,7 @@ def run_live_master_refresh(
         pre_account_receipt_doc = build_pre_account_verification_receipt_live(
             repo_root=root_path,
             state_dir=out_dir,
-            now_ms=final_now_ms,
+            now_ms=_readiness_now_ms(),
             offline_only=eff_offline_probes,
             skip_subprocesses=eff_skip_subprocesses,
         )
@@ -2810,7 +2818,7 @@ def run_live_master_refresh(
         zero_cap_golive_doc = build_zero_collateral_golive_live(
             repo_root=root_path,
             state_dir=out_dir,
-            now_ms=final_now_ms,
+            now_ms=_readiness_now_ms(),
         )
         write_atomic(out_dir / "zero_collateral_golive.json", canonical_json(zero_cap_golive_doc) + "\n")
         stages_completed += 1
@@ -2836,7 +2844,7 @@ def run_live_master_refresh(
         live_funding_readiness_doc = build_live_funding_readiness_live(
             repo_root=root_path,
             state_dir=out_dir,
-            now_ms=final_now_ms,
+            now_ms=_readiness_now_ms(),
         )
         write_atomic(
             out_dir / "live_funding_readiness.json",
@@ -2850,7 +2858,7 @@ def run_live_master_refresh(
     try:
         multi_venue_connector_doc = build_multi_venue_golive_connector_live(
             repo_root=root_path,
-            now_ms=final_now_ms,
+            now_ms=_readiness_now_ms(),
             offline_only=eff_offline_probes,
         )
         write_atomic(
@@ -2865,7 +2873,7 @@ def run_live_master_refresh(
     try:
         tuesday_doc = build_tuesday_golive_live(
             repo_root=root_path,
-            now_ms=final_now_ms,
+            now_ms=_readiness_now_ms(),
             offline_only=offline_only,
         )
         if tuesday_doc is not None:
