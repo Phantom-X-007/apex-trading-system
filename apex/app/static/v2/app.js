@@ -510,6 +510,7 @@ function stopsFor(m) { const a2 = D("/api/apex2"), k = STOPS_OF[m]; return a2 &&
 /* ------------------------------------------------------------------------------------------ sections */
 const ICON = {
   home: '<path d="M3 11 12 4l9 7v9H3Z"/>',
+  neural: '<circle cx="12" cy="5" r="2.2"/><circle cx="5" cy="18" r="2.2"/><circle cx="19" cy="18" r="2.2"/><path d="M10.8 6.9 6.2 16.1M13.2 6.9l4.6 9.2M7.2 18h9.6"/>',
   terminal: '<rect x="2" y="3" width="20" height="18" rx="2"/><path d="M6 15l4-4 3 3 5-6"/><path d="M2 8h20"/>',
   trade: '<path d="M3 20h18"/><path d="M6 16v-5M10 16V6M14 16v-4M18 16V8"/>', markets: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>',
   strategies: '<path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/>', risk: '<path d="M12 2 4 5v6c0 5 3.4 9.3 8 11 4.6-1.7 8-6 8-11V5Z"/>',
@@ -518,7 +519,7 @@ const ICON = {
 };
 // Each section's tabs, most used first, in plain words. Every classic page lives in one of them (OLD_PAGES below).
 const SECTIONS = [
-  { id: "home", label: "Home", title: "Fund", q: "How is the fund", group: "COMMAND", tabs: [["launch", "Launch live"], ["overview", "Research lab"], ["cockpit", "Cockpit"], ["accounts", "All accounts"]] },
+  { id: "home", label: "Home", title: "Fund", q: "How is the fund", group: "COMMAND", tabs: [["launch", "Launch live"], ["overview", "Research lab"], ["neural", "Neural Command"], ["cockpit", "Cockpit"], ["accounts", "All accounts"]] },
   { id: "terminal", label: "Terminal", title: "Pro Terminal", q: "What is live on the terminal", group: "COMMAND" },
   { id: "trade", label: "Trade", title: "Trade", q: "What do we hold", group: "EXECUTION", tabs: [["positions", "Positions"], ["performance", "Performance"], ["closed", "Closed trades"], ["testnet", "Testnet account"], ["models", "Model books"]] },
   { id: "markets", label: "Markets", title: "Markets", q: "What is moving", group: "EXECUTION", tabs: [["moving", "What is moving"], ["arb", "Venue arbitrage"], ["memes", "Memes"], ["options", "Options"], ["outcomes", "Outcome markets"]] },
@@ -587,10 +588,11 @@ const VIEWER_HIDDEN_TABS = {
 };
 const WORKSPACES = [
   { ws: "home", label: "Home", href: "#/home", icon: "home", q: "Capital & alpha command", group: "FUND PLATFORM", sections: ["home"] },
+  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v21.13 Neural Command, 13/13 Rust, 676 Estate & 15-Venue Matrix", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
   { ws: "trading", label: "Trading", href: "#/trade/positions", icon: "trade", q: "Live positions & performance", group: "FUND PLATFORM", sections: ["trade", "terminal", "markets", "coin"],
     primary: [["#/trade/positions", "Positions", "trade", "positions"], ["#/trade/performance", "Performance", "trade", "performance"], ["#/terminal", "Pro terminal", "terminal", null, true], ["#/markets/moving", "Markets", "markets", "moving", true]],
     lab: [["#/trade/closed", "Closed trades", "trade", "closed"], ["#/trade/models", "Model books", "trade", "models"], ["#/markets/arb", "Venue arbitrage", "markets", "arb"], ["#/markets/options", "Options", "markets", "options"], ["#/markets/outcomes", "Outcome markets", "markets", "outcomes"], ["#/markets/memes", "Memes", "markets", "memes"]] },
-  { ws: "strategies", label: "Strategies", href: "#/strategies/stacks", icon: "strategies", q: "6 independent alpha engines & live signals", group: "FUND PLATFORM", sections: ["strategies"] },
+  { ws: "strategies", label: "Strategies", href: "#/strategies/stacks", icon: "strategies", q: "676-module estate, 10 desks, Neural Meshes & live signals", group: "FUND PLATFORM", sections: ["strategies"] },
   { ws: "risk", label: "Risk", href: "#/risk/limits", icon: "risk", q: "Kill switches, limits & crisis proof", group: "FUND PLATFORM", sections: ["risk"] },
   { ws: "money", label: "Capital", href: "#/treasury/venues", viewerHref: "#/treasury/licensing", icon: "treasury", q: "Venues, go-live & investor room", group: "FUND PLATFORM", sections: ["treasury"] },
   { ws: "admin", label: "Admin", href: "#/admin", icon: "admin", q: "Internal operator console: licensees, MRR & audit", group: "INTERNAL OPS", ownerOnly: true, sections: ["admin"] },
@@ -600,7 +602,9 @@ const MOBILE_WS_OWNER = ["home", "trading", "strategies", "risk", "money", "admi
 const MOBILE_WS_VIEWER = ["home", "strategies", "risk", "money", "system"];
 function drawChrome(R) {
   const visWorkspaces = WORKSPACES.filter((w) => !(VIEWER && w.ownerOnly));
-  const curWs = visWorkspaces.find((w) => w.sections.includes(R.sec)) || visWorkspaces[0];
+  const curWs = visWorkspaces.find((w) => w.activeTab
+    ? (w.sections.includes(R.sec) && R.tab === w.activeTab)
+    : (w.sections.includes(R.sec) && !visWorkspaces.some((o) => o.activeTab && o.sections.includes(R.sec) && R.tab === o.activeTab))) || visWorkspaces[0];
   let lastGroup = "";
   $("#rail-links").innerHTML = visWorkspaces.map((w) => {
     const proCls = w.proOnly ? " pro-only" : "";
@@ -630,7 +634,7 @@ function drawChrome(R) {
   const mobWs = mobIds.map((id) => visWorkspaces.find((w) => w.ws === id)).filter(Boolean);
   $("#tabbar").innerHTML = mobWs.map((w) => {
     const href = (VIEWER && w.viewerHref) ? w.viewerHref : w.href;
-    const on = curWs && curWs.ws === w.ws;
+    const on = curWs && (curWs.ws === w.ws || (w.ws === "home" && curWs.ws === "neural"));
     return `<a class="${on ? "on" : ""}" href="${href}" ${on ? 'aria-current="page"' : ""}>${icon(w.icon)}<span>${w.label}</span></a>`;
   }).join("");
   const onMob = $("#tabbar a.on");
@@ -649,7 +653,7 @@ function drawChrome(R) {
     $("#tabs").innerHTML = curWs.primary.map(linkWs).join("") + moreHtml;
   } else if (s && s.tabs) {
     const allTabs = tabsOf(s).filter(([k]) => !(VIEWER && (VIEWER_HIDDEN_TABS[s.id] || []).includes(k)));
-    const secList = SECONDARY_TABS[s.id] || [];
+    const secList = (VIEWER && s.id === "home") ? ["cockpit", "accounts"] : (SECONDARY_TABS[s.id] || []);
     const primary = allTabs.filter(([k]) => !secList.includes(k));
     const extra = allTabs.filter(([k]) => secList.includes(k));
     const activeExtra = extra.find(([k]) => k === R.tab);
@@ -1126,6 +1130,9 @@ PAGES.home = {
   render(R) {
     if (R && R.tab === "cockpit") return cockpitHtml();
     if (R && R.tab === "accounts") return accountsHtml();
+    if (R && R.tab === "neural") {
+      return homeUpgradeDeckHtml() || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v21.13.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`;
+    }
     const A = acc();
     let acctSnap;
     if (!A.ok) acctSnap = accNote(A);
@@ -1156,10 +1163,12 @@ PAGES.home = {
     const alertBlock = needList.length
       ? `<section class="card full" aria-labelledby="needs"><h2 id="needs">What needs you <span class="aside">${pill(needList.length + " open", "warn")}</span></h2>${needsHtml()}</section>`
       : "";
+    const upgradeDeck = homeUpgradeDeckHtml();
     if (!VIEWER && R && R.tab === "launch") {
-      return `<div id="fv-home-launch-hub" class="fv-panel-host" data-v29-launch-hub="1"></div>`;
+      return upgradeDeck + `<div id="fv-home-launch-hub" class="fv-panel-host" data-v29-launch-hub="1"></div>`;
     }
     return acctSnap
+      + upgradeDeck
       + frontierHomeHeroHtml()
       + `<div class="pro-only">${venuesBar}</div>`
       + alertBlock
@@ -1858,6 +1867,41 @@ function intelWorkbenchHtml(srcObj, metaObj) {
   });
 }
 
+function homeUpgradeDeckHtml() {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderHomeUpgradeDeckHtml !== "function") return "";
+  const o = D("/api/overview") || {};
+  const svc = !VIEWER ? D("/api/services") : null;
+  const srcObj = (svc && svc.intel_workbench) ? { ...o, intel_workbench: svc.intel_workbench } : o;
+  const mn = D("/api/mainnet") || {};
+  const dk = D("/api/desk") || {};
+  const a2 = D("/api/apex2") || {};
+  const mainnetArmed = Object.prototype.hasOwnProperty.call(mn, "armed")
+    ? Boolean(mn.armed)
+    : Boolean(dk && dk.mainnet_armed);
+  const sw = a2 && a2.oms_switches && typeof a2.oms_switches === "object" ? a2.oms_switches : null;
+  const omsEnabledCount = sw && isNum(sw.on_count) ? sw.on_count : null;
+  const omsTotalCount = sw && isNum(sw.total_count) ? sw.total_count : null;
+  return window.ApexIntelWorkbench.renderHomeUpgradeDeckHtml(srcObj, {
+    mainnetArmed,
+    ltTab: UI.ltTab || "all",
+    hideBalance: HIDE,
+    viewer: VIEWER,
+    omsEnabledCount,
+    omsTotalCount,
+  });
+}
+
+function liveTrackingOnlyHtml() {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderLiveTrackingPanelHtml !== "function") return "";
+  const o = D("/api/overview") || {};
+  const svc = !VIEWER ? D("/api/services") : null;
+  const srcObj = (svc && svc.intel_workbench) ? { ...o, intel_workbench: svc.intel_workbench } : o;
+  return `<div class="row">${window.ApexIntelWorkbench.renderLiveTrackingPanelHtml(srcObj, {
+    ltTab: UI.ltTab || "all",
+    hideBalance: HIDE,
+  })}</div>`;
+}
+
 function evidenceSizingHtml(a2, a2m) {
   if (!a2) return failNote("/api/apex2", null, "the evidence-to-size governor");
   const ev = a2.evidence_sizing;
@@ -2219,7 +2263,7 @@ function depthHtml(c, h = 210) {
 PAGES.terminal = {
   needs() {
     const c = UI.termCoin || "BTC";
-    const n = [["/api/desk"], ["/api/runners"], ["/api/apex2"], ["/api/candles", { coin: c, interval: UI.interval }], ["/api/depth", { coin: c }], ["/api/shocks"]];
+    const n = [["/api/overview"], ["/api/desk"], ["/api/runners"], ["/api/apex2"], ["/api/candles", { coin: c, interval: UI.interval }], ["/api/depth", { coin: c }], ["/api/shocks"]];
     if (UI.money === "testnet") n.push(["/api/testnet/markets"]);
     return n;
   },
@@ -2295,7 +2339,7 @@ PAGES.terminal = {
         ${brand.organization ? `<div class="small muted" style="margin-top:4px">${esc(brand.organization)} · ${esc(brand.edition || "")}</div>` : ""}
       </aside>
     </div>
-    <section class="card full"><h2>Institutional Blotter <span class="aside">${src("Unified Terminal", a2m.at, a2m.cached)}</span></h2>${btBar}${btBody}</section>`;
+    <section class="card full"><h2>Institutional Blotter <span class="aside">${src("Unified Terminal", a2m.at, a2m.cached)}</span></h2>${btBar}${btBody}</section>${liveTrackingOnlyHtml()}`;
   },
 };
 
@@ -4669,15 +4713,15 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27 PR 13 + Wave 30-D v21.12.0 Live All-Desks Tracking, Neural Mesh, Estate, Wave 31 Secrets & Wave 32 Pods / Exchanges
-  out.push({ mnemonic: "COUPLINGS", label: "All 15 Cross-Desk Couplings (§8/§14), Vetoes & carry_sameday Phase-A Gate", hint: "COUPLINGS · 15 RULES", go: "#/risk/limits", focusSel: '[data-lt-couplings="1"]' });
-  out.push({ mnemonic: "FLEET11", label: "11-Bot Disarmed Fleet, 18/18 Sealed MEV Lock & Rust Hot-Path Audit", hint: "FLEET11 · 18/18 LOCK", go: "#/risk/limits", focusSel: '[data-lt-fleet="1"]' });
-  out.push({ mnemonic: "KIMCHI", label: "Live Venue Recorders (Upbit KRW Kimchi, HL USDT0/USDC Peg, 2026-12-09 Countdown)", hint: "KIMCHI · VENUES", go: "#/risk/limits", focusSel: '[data-lt-venues="1"]' });
-  out.push({ mnemonic: "NEURAL", label: "5 Cross-Domain Neural Meshes, Master Fund A/B Comparator & Unified Opportunity Radar", hint: "NEURAL · 5 MESHES", go: "#/risk/limits", focusSel: '[data-lt-neural="1"]' });
-  out.push({ mnemonic: "ESTATE", label: "661+ Module AST Estate Catalog & Live 22 state/paper/* Paper Books Explorer", hint: "ESTATE · 661+ / 22", go: "#/risk/limits", focusSel: '[data-lt-estate="1"]' });
-  out.push({ mnemonic: "SECRETS", label: "Wave 31 Secrets of the Secret Cockpit (BOCPD, Center Book, VPIN, BAM/OFA, Alpha-Genesis, +602bp Collateral)", hint: "SECRETS · WAVE 31", go: "#/risk/limits", focusSel: '[data-lt-secrets="1"]' });
-  out.push({ mnemonic: "PODS", label: "Wave 32-A Autonomous STANDALONE vs STACKED_FEDERATED Pod Composer (6 Presets)", hint: "PODS · WAVE 32-A", go: "#/risk/limits", focusSel: '[data-lt-pods="1"]' });
-  out.push({ mnemonic: "EXCHANGES", label: "Wave 32-B 15-Venue Global Matrix, 12 Legal Loopholes & 3-Phase Co-Location Blueprint", hint: "EXCHANGES · 15 VENUES", go: "#/risk/limits", focusSel: '[data-lt-exchanges="1"]' });
+  // Wave 27 PR 13 + Wave 30-D + Wave 33-A v21.13.0 Live All-Desks Tracking, Neural Mesh, Estate, Wave 31 Secrets & Wave 32 Pods / Exchanges
+  out.push({ mnemonic: "COUPLINGS", label: "All 15 Cross-Desk Couplings (§8/§14), Vetoes & carry_sameday Phase-A Gate", hint: "COUPLINGS · 15 RULES", go: "#/home/neural", focusSel: '[data-lt-couplings="1"]' });
+  out.push({ mnemonic: "FLEET11", label: "11-Bot Disarmed Fleet, 18/18 Sealed MEV Lock & 13/13 Rust Hot-Path Audit", hint: "FLEET11 · 18/18 LOCK", go: "#/home/neural", focusSel: '[data-lt-fleet="1"]' });
+  out.push({ mnemonic: "KIMCHI", label: "Live Venue Recorders (Upbit KRW Kimchi, HL USDT0/USDC Peg, 2026-12-09 Countdown)", hint: "KIMCHI · VENUES", go: "#/home/neural", focusSel: '[data-lt-venues="1"]' });
+  out.push({ mnemonic: "NEURAL", label: "v21.13 Neural Command: 5 Cross-Domain Meshes, Master Fund A/B & Unified Radar", hint: "NEURAL · 5 MESHES", go: "#/home/neural", focusSel: '[data-lt-neural="1"]' });
+  out.push({ mnemonic: "ESTATE", label: "676-Module AST Estate Catalog & Live 24 Paper Books Explorer", hint: "ESTATE · 676 / 24", go: "#/home/neural", focusSel: '[data-lt-estate="1"]' });
+  out.push({ mnemonic: "SECRETS", label: "Wave 31 Secrets of the Secret Cockpit (BOCPD, Center Book, VPIN, BAM/OFA, Alpha-Genesis, +602bp Collateral)", hint: "SECRETS · WAVE 31", go: "#/home/neural", focusSel: '[data-lt-secrets="1"]' });
+  out.push({ mnemonic: "PODS", label: "Wave 32-A Autonomous STANDALONE vs STACKED_FEDERATED Pod Composer (6 Presets)", hint: "PODS · WAVE 32-A", go: "#/home/neural", focusSel: '[data-lt-pods="1"]' });
+  out.push({ mnemonic: "EXCHANGES", label: "Wave 32-B 15-Venue Global Matrix, 12 Legal Loopholes & 3-Phase Co-Location Blueprint", hint: "EXCHANGES · 15 VENUES", go: "#/home/neural", focusSel: '[data-lt-exchanges="1"]' });
   out.push({ mnemonic: "FUND HIP3 ARB", label: "Multi-Venue Funding & HIP-3 Spreads", hint: "FUND · HIP3 · ARB", go: "#/risk/limits", focusSel: '[data-telemetry-spine-tile="1"]' });
   out.push({ mnemonic: "LIC AUDIT", label: "Institutional Licensing & Audit Suite (LP · DDQ)", hint: "LIC · AUDIT", go: "#/treasury/licensing" });
   out.push({ mnemonic: "WAR", label: "Executive War Room DEFCON Bunker (10-Gate)", hint: "WAR", go: "#/risk/warroom" });

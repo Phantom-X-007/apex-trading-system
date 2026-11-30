@@ -674,8 +674,30 @@ pre.block { font-size: 12px; }
   .ops-hud-grid { grid-template-columns: 1fr; }
 }
 
-/* Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.12.0) */
+/* Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.13.0) */
 .iw-shell { gap: 14px; }
+/* Wave 33-A v21.13.0 Front-Page Home Neural Command Dashboard & Real Live-Money Readiness Matrix */
+.hnc-deck { display: flex; flex-direction: column; gap: 14px; min-width: 0; max-width: 100%; width: 100%; box-sizing: border-box; }
+.hnc-deck *, .hnc-deck *::before, .hnc-deck *::after { box-sizing: border-box; }
+.hnc-deck .tw { max-width: 100%; min-width: 0; }
+.hnc-banner, .hnc-matrix { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; border-radius: 12px; background: var(--raise); border: 1px solid var(--line); border-left: 3px solid var(--acid); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.hnc-matrix { border-left-color: var(--info); }
+.hnc-banner-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; min-width: 0; }
+.hnc-banner-top h2 { font-size: 16px; font-weight: 700; color: var(--text); margin: 0; line-height: 1.25; }
+.hnc-live-strip { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.hnc-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.hnc-kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; min-width: 0; max-width: 100%; }
+.hnc-kpi-card { display: flex; flex-direction: column; gap: 5px; padding: 11px 13px; border-radius: 10px; background: rgba(255,255,255,.025); box-shadow: inset 0 0 0 1px rgba(255,255,255,.06); min-width: 0; overflow-wrap: anywhere; }
+.hnc-kpi-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.hnc-kpi-title { font-size: 13px; font-weight: 650; color: var(--text); line-height: 1.25; }
+.hnc-tier-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-width: 0; max-width: 100%; }
+.hnc-tier-card { display: flex; flex-direction: column; gap: 6px; padding: 11px 13px; border-radius: 10px; background: rgba(255,255,255,.025); box-shadow: inset 0 0 0 1px rgba(255,255,255,.06); min-width: 0; overflow-wrap: anywhere; }
+.hnc-tier-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.hnc-tier-title { font-size: 13.5px; font-weight: 650; color: var(--text); line-height: 1.25; }
+.hnc-tier-foot { margin-top: auto; padding-top: 6px; border-top: 1px solid rgba(255,255,255,.05); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.hnc-tier-link { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--edge); background: var(--ok-bg); color: var(--acid); font: 600 12px var(--sans); text-decoration: none; white-space: nowrap; }
+.hnc-tier-link:hover { background: var(--acid); color: var(--bg); }
+[data-theme="bloomberg-amber"] .hnc-kpi-card, [data-theme="bloomberg-amber"] .hnc-tier-card { background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
 /* Wave 27–32 Live Cross-Desk Tracking, Neural Mesh, Estate, Wave 31 Secrets, Wave 32 Pods & 15-Venue Exchanges */
 .lt-board:focus, .lt-section:focus, [data-lt-couplings-table="1"]:focus { outline: none; }
 .lt-board.iw-focus-pulse, .lt-section.iw-focus-pulse, [data-lt-couplings-table="1"].iw-focus-pulse { box-shadow: inset 0 0 0 1px var(--acid), 0 0 0 2px var(--acid); }
@@ -802,14 +824,15 @@ pre.block { font-size: 12px; }
 [data-theme="bloomberg-amber"] .iw-card { background: var(--raise); box-shadow: inset 0 0 0 1px var(--line); }
 [data-theme="bloomberg-amber"] .iw-mnemonic { background: var(--warn-bg); color: var(--acid); border-color: var(--edge); }
 @media (max-width: 1200px) {
-  .iw-grid, .lt-mesh-grid, .lt-secrets-grid, .lt-phase-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .iw-grid, .lt-mesh-grid, .lt-secrets-grid, .lt-phase-grid, .hnc-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .zc-sleeves-grid, .md-rate-kpis, .sol-kpis, .lt-fleet-grid, .lt-domain-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 699px) {
-  .iw-grid, .lt-mesh-grid, .lt-secrets-grid, .lt-phase-grid { grid-template-columns: 1fr; }
+  .iw-grid, .lt-mesh-grid, .lt-secrets-grid, .lt-phase-grid, .hnc-kpi-grid, .hnc-tier-grid { grid-template-columns: 1fr; }
   .zc-dual-track, .zc-sleeves-grid, .md-rate-kpis, .md-desks-grid, .sol-kpis, .lt-fleet-grid { grid-template-columns: 1fr; }
   .lt-domain-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .zc-warroom, .md-board { padding: 11px; }
+  .zc-warroom, .md-board, .hnc-banner, .hnc-matrix { padding: 11px; }
+  .hnc-tier-link { min-height: 44px; padding: 0 12px; width: 100%; justify-content: center; }
   .zc-tabs, .md-tabs { width: 100%; }
   .zc-tab-btn, .md-tab-btn { flex: 1 1 0; min-height: 44px; text-align: center; padding: 0 6px; font-size: 11.5px; }
   .lt-tabs .md-tab-btn { flex: 1 1 calc(33.33% - 6px); white-space: normal; line-height: 1.2; padding: 6px; }
