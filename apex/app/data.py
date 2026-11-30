@@ -9560,6 +9560,7 @@ def _build_intel_screener(
     options_hedger: Optional[dict] = None,
     venue_sla: Optional[dict] = None,
     funding_basis: Optional[dict] = None,
+    max_rows: int = 64,
 ) -> List[dict]:
     """Unified viewer-safe cross-vertical alert & dislocation rows sorted by severity & bps."""
     rows: List[dict] = []
@@ -9988,11 +9989,498 @@ def _build_intel_screener(
 
     sev_ord = {"CRIT": 3, "WARN": 2, "INFO": 1, "OK": 0}
     rows.sort(key=lambda r: (-sev_ord.get(r["severity"], 0), -(abs(r["metric_bp"]) if r["metric_bp"] is not None else -1.0), r["subject"]))
-    return rows[:64]
+    return rows[:max_rows]
 
 
-def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_owner_billing: bool = False) -> dict:
-    """Combined viewer-safe fail-closed loader for all 23 institutional competitor verticals (+ optional intel_summary & tuesday_golive)."""
+# ------------------------------------------------------------------------------------------------ Wave 39-A: zero-stale-alerts triage
+# Offline stress fixtures (the sample drills behind the 23 verticals) and feeds older than their TTL must never reach the owner as
+# live emergencies. Provenance comes from `state/intel_snapshot_provenance.json` (the refresh scripts bind each fixture mark to the
+# exact bytes written, so a file a live producer rewrote later is live evidence again) plus any explicit marker inside the snapshot.
+# Nothing here hides a real alert: unknown provenance counts as live, and every real item stays in `actionable_live`.
+ALERT_TRIAGE_SCHEMA = "apex.alert_triage.v1"
+_INTEL_PROVENANCE_FILE = "intel_snapshot_provenance.json"
+_INTEL_PROVENANCE_SCHEMA = "apex.intel_snapshot_provenance.v1"
+ORIGIN_LIVE_PUBLIC = "live_public"
+ORIGIN_LOCAL_VERIFIED = "local_verified"
+ORIGIN_OFFLINE_SAMPLE = "offline_sample"
+ORIGIN_UNKNOWN = "unknown"
+_ORIGIN_SAMPLE_WORDS = frozenset({"offline_sample", "offline_fixture", "sample", "fixture", "simulated", "synthetic"})
+_ORIGIN_LIVE_WORDS = frozenset({"live_public", "live"})
+_ORIGIN_LOCAL_WORDS = frozenset({"local_verified", "local"})
+_ORIGIN_SAVED_WORDS = frozenset({"saved_producer", "saved", "producer"})
+# A saved-producer file for one of these feeds was written by a live public recorder: it is live evidence while it is fresh.
+_LIVE_PRODUCER_FEEDS = frozenset({
+    "ops_sentinel", "telemetry_spine", "oev", "oev_oracle", "usd_rate_map", "weather_markets", "ground_truth_desk", "venue_measurements",
+    "intel_summary",
+})
+# Extra live public files the fast refresher rewrites; the triage reads their age from the file when the overview does not carry them.
+_EXTRA_LIVE_FEED_FILES = (
+    ("usd_rate_map", "usd_rate_map.json", "USD rate map"),
+    ("weather_markets", "weather_markets.json", "Weather markets"),
+    ("ground_truth_desk", "ground_truth_desk.json", "Ground-truth desk"),
+    ("venue_measurements", "venue_measurements.json", "Venue measurements"),
+)
+LIVE_FEED_TTL_S = 900.0
+_FEED_TTL_OVERRIDES_S = {"intel_summary": 1800.0, "tuesday_golive": 21600.0}   # the roll-up and the go-live audit refresh less often
+_TRIAGE_MAX_ACTIONABLE = 40
+_TRIAGE_MAX_STALE = 30
+_TRIAGE_MAX_SIMULATED = 30
+_PROV_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+_PROV_FILE_RE = re.compile(r"^[A-Za-z0-9_\-]{1,80}\.json$")
+# (vertical key, provenance feed name, state file, label): the 23 institutional verticals in the order institutional_intel_snapshots() reads them.
+_INTEL_VERTICAL_FEEDS: Tuple[Tuple[str, str, str, str], ...] = (
+    ("oev", "oev_oracle", "oev_oracle.json", "OEV oracle"),
+    ("multi_exec", "multi_exec", "portfolio_multi_exec.json", "Multi-exec router"),
+    ("vol", "vol_surface", "vol_surface.json", "Vol surface"),
+    ("tca", "tca_report", "tca_report.json", "TCA report"),
+    ("risk", "portfolio_risk", "portfolio_risk.json", "Portfolio risk"),
+    ("onchain", "onchain_flow", "onchain_flow.json", "On-chain flow"),
+    ("licensing", "tenant_entitlements", "tenant_entitlements_snapshot.json", "Licensing"),
+    ("sor", "sor_plan", "sor_plan.json", "Smart order router"),
+    ("liq_squeeze", "liq_squeeze_radar", "liq_squeeze_radar.json", "Liquidation squeeze radar"),
+    ("sql_lake", "sql_workbench", "sql_workbench.json", "SQL workbench"),
+    ("predictions", "prediction_arb", "prediction_arb.json", "Prediction arb"),
+    ("prime_admin", "prime_admin", "prime_admin.json", "Prime admin"),
+    ("alpha_combiner", "alpha_combiner", "alpha_combiner.json", "Alpha combiner"),
+    ("regime", "regime_detector", "regime_detector.json", "Regime detector"),
+    ("compliance", "compliance_surveillance", "compliance_surveillance.json", "Compliance surveillance"),
+    ("treasury", "treasury_yield", "treasury_yield.json", "Treasury yield"),
+    ("funding_basis", "funding_basis", "funding_basis.json", "Funding basis"),
+    ("mm_quoting", "mm_quoting", "mm_quoting.json", "MM quoting"),
+    ("margin_tier", "margin_tier", "margin_tier.json", "Margin tier"),
+    ("factor_hedge", "factor_hedge", "factor_hedge.json", "Factor hedge"),
+    ("venue_sla", "venue_sla", "venue_sla.json", "Venue SLA"),
+    ("counterparty_credit", "counterparty_credit", "counterparty_credit.json", "Counterparty credit"),
+    ("options_hedger", "options_hedger", "options_hedger.json", "Options hedger"),
+)
+_FILE_FACTS_CACHE: Dict[str, Tuple[int, int, dict]] = {}
+_FILE_FACTS_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _normalize_origin(val: Any, *, feed: str = "") -> Optional[str]:
+    """Map any recorded origin word onto live_public | local_verified | offline_sample, or None when it names none of them."""
+    if not isinstance(val, str):
+        return None
+    s = val.strip().lower().replace("-", "_")
+    if s in _ORIGIN_SAMPLE_WORDS:
+        return ORIGIN_OFFLINE_SAMPLE
+    if s in _ORIGIN_LIVE_WORDS:
+        return ORIGIN_LIVE_PUBLIC
+    if s in _ORIGIN_LOCAL_WORDS:
+        return ORIGIN_LOCAL_VERIFIED
+    if s in _ORIGIN_SAVED_WORDS:
+        return ORIGIN_LIVE_PUBLIC if feed in _LIVE_PRODUCER_FEEDS else ORIGIN_LOCAL_VERIFIED
+    return None
+
+
+def _explicit_origin(raw: dict) -> Optional[str]:
+    """An origin the snapshot declares about itself: sample flags, an offline-sample roll-up, or a recognised `data_origin`."""
+    if raw.get("is_sample") is True or raw.get("sample_fixture") is True or raw.get("simulated_stress_fixture") is True:
+        return ORIGIN_OFFLINE_SAMPLE
+    if str(raw.get("input_mode") or "").strip().lower().replace("_", "-") == "offline-sample":
+        return ORIGIN_OFFLINE_SAMPLE
+    return _normalize_origin(raw.get("data_origin"))
+
+
+def _file_facts(path: Path) -> Optional[dict]:
+    """{"sha256", "explicit"} for one state file, cached on (mtime_ns, size); None when it is missing, huge or unreadable."""
+    try:
+        st = path.stat()
+        if not path.is_file() or st.st_size > _FILE_FACTS_MAX_BYTES:
+            return None
+    except OSError:
+        return None
+    key = str(path)
+    hit = _FILE_FACTS_CACHE.get(key)
+    if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        return hit[2]
+    try:
+        body = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    facts: dict = {"sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(), "explicit": None}
+    try:
+        raw = json.loads(body)
+    except (ValueError, RecursionError):
+        raw = None
+    if isinstance(raw, dict):
+        facts["explicit"] = _explicit_origin(raw)
+    if len(_FILE_FACTS_CACHE) >= 512:
+        _FILE_FACTS_CACHE.clear()
+    _FILE_FACTS_CACHE[key] = (st.st_mtime_ns, st.st_size, facts)
+    return facts
+
+
+def _load_snapshot_provenance(state_dir: Optional[Path] = None) -> Dict[str, str]:
+    """Feed name -> live_public | local_verified | offline_sample from `state/intel_snapshot_provenance.json`.
+
+    Fail-safe: a missing, corrupt or foreign-schema sidecar returns {} (every feed then counts as live: nothing is hidden).
+    A fixture mark is bound to the exact bytes written (`wire_sha256`): a file a producer rewrote afterwards is live evidence again.
+    """
+    base = Path(state_dir) if state_dir is not None else STATE
+    try:
+        kind, raw = _read_json_strict(base / _INTEL_PROVENANCE_FILE)
+        if kind != "ok" or not isinstance(raw, dict):
+            return {}
+        schema = raw.get("schema")
+        if schema is not None and schema != _INTEL_PROVENANCE_SCHEMA:
+            return {}
+        feeds = raw.get("feeds")
+        if not isinstance(feeds, dict):
+            return {}
+        out: Dict[str, str] = {}
+        for name, row in list(feeds.items())[:256]:
+            if not isinstance(name, str) or not _PROV_NAME_RE.fullmatch(name):
+                continue
+            wire: Any = None
+            fname: Any = None
+            if isinstance(row, dict):
+                origin_raw = row.get("data_origin") if row.get("data_origin") is not None else row.get("origin")
+                wire, fname = row.get("wire_sha256"), row.get("file")
+            elif isinstance(row, str):
+                origin_raw = row
+            else:
+                continue
+            origin = _normalize_origin(origin_raw, feed=name)
+            if origin is None:
+                continue
+            if (origin == ORIGIN_OFFLINE_SAMPLE and isinstance(wire, str) and _HEX64_RE.fullmatch(wire.strip())
+                    and isinstance(fname, str) and _PROV_FILE_RE.fullmatch(fname)):
+                facts = _file_facts(base / fname)
+                if facts is not None and facts["sha256"] != wire.strip().lower():
+                    origin = ORIGIN_LIVE_PUBLIC if name in _LIVE_PRODUCER_FEEDS else ORIGIN_LOCAL_VERIFIED
+            out[name] = origin
+        return out
+    except Exception:
+        return {}
+
+
+def _resolve_feed_origin(base: Path, provenance: Dict[str, str], *names: str, filename: Optional[str] = None) -> str:
+    """live_public | local_verified | offline_sample | unknown for one feed: the snapshot's own marker first, then the sidecar."""
+    facts = _file_facts(base / filename) if filename else None
+    explicit = facts.get("explicit") if facts else None
+    if explicit is not None:
+        return explicit
+    for n in names:
+        if n in provenance:
+            return provenance[n]
+    return ORIGIN_UNKNOWN
+
+
+def _feed_ttl_s(name: str) -> float:
+    return _FEED_TTL_OVERRIDES_S.get(name, LIVE_FEED_TTL_S)
+
+
+def _feed_tags(snap: dict, origin: str, ttl_s: float) -> dict:
+    """data_origin / is_simulated / is_stale for one loaded snapshot dict (stale = real, present, and older than its TTL)."""
+    simulated = origin == ORIGIN_OFFLINE_SAMPLE
+    present = bool(snap.get("present") if "present" in snap else snap.get("available"))
+    age = _safe_num(snap.get("age_s"))
+    return {"data_origin": origin, "is_simulated": simulated, "is_stale": bool((not simulated) and present and age is not None and age > ttl_s)}
+
+
+def _flag_scope(runner: Any) -> str:
+    """testnet | mainnet | paper for a runner or book name from the overview's flag rows."""
+    r = str(runner or "").strip().lower()
+    if r == "testnet" or r.endswith("/testnet"):
+        return "testnet"
+    if r == "mainnet" or r.endswith("/mainnet") or r.startswith("mainnet"):
+        return "mainnet"
+    return "paper"
+
+
+def _as_list(v: Any) -> list:
+    return list(v) if isinstance(v, (list, tuple)) else []
+
+
+def _triage_id(kind: str, *parts: Any) -> str:
+    return kind + ":" + hashlib.sha256("|".join(str(p) for p in parts).encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _feed_label(name: str) -> str:
+    for _k, feed, _f, label in _INTEL_VERTICAL_FEEDS:
+        if name in (_k, feed):
+            return label
+    for feed, _f, label in _EXTRA_LIVE_FEED_FILES:
+        if name == feed:
+            return label
+    return {"ops_sentinel": "Ops sentinel", "telemetry_spine": "Telemetry spine", "intel_summary": "Intel summary",
+            "tuesday_golive": "Go-live audit"}.get(name, name.replace("_", " ").capitalize())
+
+
+_TRIAGE_ORIGIN_SYSTEM = ORIGIN_LOCAL_VERIFIED
+
+
+def _triage_failed() -> dict:
+    return {
+        "schema": ALERT_TRIAGE_SCHEMA, "status": "UNKNOWN", "actionable_live_count": 0, "stale_feed_count": 0, "simulated_fixture_count": 0,
+        "live_crit_count": 0, "live_warn_count": 0, "actionable_live": [], "stale_feeds": [], "simulated_fixtures": [],
+        "auto_refresh_supported": False, "last_public_refresh_age_s": None, "error": "TRIAGE_FAILED",
+    }
+
+
+def build_alert_triage(overview_dict: Optional[dict] = None, *, state_dir: Optional[Path] = None) -> dict:
+    """Viewer-safe split of everything that looks like an alert into three honest buckets (`apex.alert_triage.v1`).
+
+    actionable_live    real, fresh, non-simulated problems: bad health checks, stopped loops, HALT/FLATTEN/CIRCUIT/PAUSED flags (with the
+                       scope they apply to), a refused testnet copy, fresh ops-sentinel / telemetry-spine / screener CRIT+WARN rows and
+                       system go-live blockers. Never hidden, never downgraded.
+    stale_feeds        live public feeds older than their TTL (900 s; 1800 s for the intel roll-up): refresh them, do not act on them.
+    simulated_fixtures offline stress fixtures that carry CRIT/WARN content: quarantined, never counted as a live emergency.
+    `live_crit_count` / `live_warn_count` count the actionable_live rows by severity.
+    """
+    try:
+        return _build_alert_triage(overview_dict if isinstance(overview_dict, dict) else {}, Path(state_dir) if state_dir is not None else STATE)
+    except Exception:
+        return _triage_failed()
+
+
+def _build_alert_triage(o: dict, base: Path) -> dict:
+    provenance = _load_snapshot_provenance(base)
+    actionable: List[dict] = []
+    stale_rows: List[dict] = []
+    simulated_rows: List[dict] = []
+    sev_rank = {"CRIT": 0, "WARN": 1}
+
+    def live(source: str, scope: str, severity: str, label: Any, summary: Any, route: str, key: Any, origin: str = _TRIAGE_ORIGIN_SYSTEM) -> None:
+        actionable.append({
+            "id": _triage_id(source, scope, key), "source": source, "scope": scope, "severity": severity,
+            "label": _safe_telemetry_str(label, 80), "summary": _safe_telemetry_str(summary, 200), "route": route,
+            "data_origin": origin, "stale": False,
+        })
+
+    def stale_row(name: str, snap_age: Optional[float], ttl_s: float, origin: str) -> None:
+        stale_rows.append({
+            "feed": name, "label": _feed_label(name), "age_s": round(snap_age, 1) if snap_age is not None else None,
+            "ttl_s": ttl_s, "data_origin": origin, "route": "#/system/status",
+        })
+
+    # 1. The daemons' own state: health checks, loops, runner flags, the testnet copy.
+    health = o.get("health") if isinstance(o.get("health"), dict) else {}
+    for b in _as_list(health.get("bad")):
+        live("health", "system", "CRIT", "Status check", b, "#/system/status", str(b))
+    for lp in _as_list(o.get("loops")):
+        if isinstance(lp, dict) and lp.get("running") is False:
+            nm = lp.get("label") or lp.get("name")
+            live("loop", "system", "WARN", f"{nm} stopped", f"{nm} has stopped ({lp.get('note')})", "#/system/status", lp.get("name"))
+    for f in _as_list(o.get("flags")):
+        if not isinstance(f, dict):
+            continue
+        flag, runner = str(f.get("flag") or ""), str(f.get("runner") or "")
+        sev = "CRIT" if ("FLATTEN" in flag or "CIRCUIT" in flag) else "WARN"
+        live("runner_flag", _flag_scope(runner), sev, f"{flag} · {runner}", f"{flag} is in force on {runner}", "#/risk/limits", runner + flag)
+    tn = o.get("testnet") if isinstance(o.get("testnet"), dict) else {}
+    if tn.get("refused"):
+        live("testnet_refused", "testnet", "CRIT", "Testnet copy refused", "The testnet copy is holding after a refusal", "#/trade/testnet",
+             json.dumps(tn.get("refused"), sort_keys=True, default=str))
+
+    # 2. The market feeds: ops sentinel and telemetry spine (top-level of the overview).
+    def feed_state(name: str, snap: dict, filename: str) -> Tuple[str, bool, bool, Optional[float]]:
+        origin = snap.get("data_origin") if snap.get("data_origin") in (ORIGIN_LIVE_PUBLIC, ORIGIN_LOCAL_VERIFIED, ORIGIN_OFFLINE_SAMPLE, ORIGIN_UNKNOWN) \
+            else _resolve_feed_origin(base, provenance, name, filename=filename)
+        tags = _feed_tags(snap, origin, _feed_ttl_s(name))
+        return origin, tags["is_simulated"], tags["is_stale"], _safe_num(snap.get("age_s"))
+
+    ops = o.get("ops_sentinel") if isinstance(o.get("ops_sentinel"), dict) else None
+    if ops is not None and (ops.get("available") or ops.get("status") == "CRIT") and ops.get("status") != "MISSING":
+        origin, sim, is_stale, age = feed_state("ops_sentinel", ops, "ops_sentinel.json")
+        alerts_o = [a for a in _as_list(ops.get("alerts")) if isinstance(a, dict) and a.get("severity") in ("CRIT", "WARN")]
+        if sim:
+            if alerts_o or ops.get("status") in ("CRIT", "WARN"):
+                sev = "CRIT" if (ops.get("status") == "CRIT" or any(a["severity"] == "CRIT" for a in alerts_o)) else "WARN"
+                simulated_rows.append({"feed": "ops_sentinel", "label": _feed_label("ops_sentinel"), "severity": sev,
+                                       "summary": _safe_telemetry_str(f"{len(alerts_o)} sentinel alert(s) in an offline sample fixture", 160),
+                                       "data_origin": ORIGIN_OFFLINE_SAMPLE})
+        elif not ops.get("available"):
+            live("ops_sentinel", "system", "CRIT", "Ops sentinel unreadable", "; ".join(str(e) for e in _as_list(ops.get("errors"))[:2]) or "state/ops_sentinel.json is unreadable",
+                 "#/system/status", "unreadable", origin)
+        elif is_stale:
+            stale_row("ops_sentinel", age, _feed_ttl_s("ops_sentinel"), origin)
+        else:
+            for a in alerts_o:
+                live("ops_sentinel", "market", a["severity"], f"{a.get('check') or 'sentinel'} · {a.get('subject') or ''}".strip(" ·"),
+                     a.get("message") or a.get("check") or "ops sentinel alert", "#/home/neural", f"{a.get('check')}|{a.get('subject')}", origin)
+
+    spine = o.get("telemetry_spine") if isinstance(o.get("telemetry_spine"), dict) else None
+    if spine is not None and spine.get("available"):
+        origin, sim, is_stale, age = feed_state("telemetry_spine", spine, "telemetry_spine.json")
+        pins = _safe_int(spine.get("cap_pin_count"), 0)
+        dead = [str(d) for d in _as_list(spine.get("dead_dexes"))]
+        errs = [str(e) for e in _as_list(spine.get("errors"))]
+        real = bool(pins or dead or errs or spine.get("status") == "CRIT")
+        if sim:
+            if real or spine.get("status") in ("CRIT", "WARN"):
+                simulated_rows.append({"feed": "telemetry_spine", "label": _feed_label("telemetry_spine"),
+                                       "severity": "CRIT" if spine.get("status") == "CRIT" else "WARN",
+                                       "summary": _safe_telemetry_str("telemetry spine alerts in an offline sample fixture", 160), "data_origin": ORIGIN_OFFLINE_SAMPLE})
+        elif is_stale or spine.get("stale"):
+            stale_row("telemetry_spine", age, _feed_ttl_s("telemetry_spine"), origin)
+        elif real:
+            if spine.get("status") == "CRIT":
+                top = spine.get("top_hip3") if isinstance(spine.get("top_hip3"), dict) else {}
+                live("telemetry_spine", "market", "CRIT", "HIP-3 dislocation", f"{top.get('coin') or top.get('symbol') or 'HIP-3'} {top.get('dislocation_bp')} bp",
+                     "#/home/neural", "hip3", origin)
+            if pins:
+                live("telemetry_spine", "market", "WARN", "Funding cap-pins", f"{pins} Hyperliquid funding cap-pin(s)", "#/home/neural", "pins", origin)
+            if dead:
+                live("telemetry_spine", "market", "WARN", "Dead HIP-3 dexes", ", ".join(dead[:6]), "#/home/neural", "dead", origin)
+            if errs:
+                live("telemetry_spine", "market", "WARN", "Spine feed errors", errs[0], "#/home/neural", "errors", origin)
+
+    # 3. The institutional verticals, the screener rows built from them, the roll-up and the go-live audit.
+    intel = o.get("intel_workbench") if isinstance(o.get("intel_workbench"), dict) else None
+    if intel is None and o.get("schema") == "apex.intel_workbench.v1":
+        intel = o
+    if intel is not None:
+        tagged: Dict[str, Tuple[str, bool, bool]] = {}
+        sim_by_feed: Dict[str, dict] = {}
+        for key, feed, filename, label in _INTEL_VERTICAL_FEEDS:
+            v = intel.get(key)
+            if not isinstance(v, dict) or not v.get("present"):
+                continue
+            if "data_origin" in v and "is_simulated" in v and "is_stale" in v:
+                origin, sim, is_stale = str(v["data_origin"]), bool(v["is_simulated"]), bool(v["is_stale"])
+            else:
+                origin = _resolve_feed_origin(base, provenance, key, feed, filename=filename)
+                tg = _feed_tags(v, origin, _feed_ttl_s(key))
+                sim, is_stale = tg["is_simulated"], tg["is_stale"]
+            tagged[key] = (origin, sim, is_stale)
+            st = str(v.get("status") or "")
+            if sim:
+                if st in ("CRIT", "WARN"):
+                    sim_by_feed[key] = {"feed": key, "label": label, "severity": st,
+                                        "summary": _safe_telemetry_str(f"offline sample fixture reports {st}", 160), "data_origin": ORIGIN_OFFLINE_SAMPLE}
+            elif is_stale:
+                if origin == ORIGIN_LIVE_PUBLIC:
+                    stale_row(key, _safe_num(v.get("age_s")), _feed_ttl_s(key), origin)
+            elif st == "CRIT" and not v.get("available") and v.get("error"):
+                live("intel_vertical", "system", "CRIT", f"{label} unreadable", v.get("error"), "#/system/status", key, origin)
+        for row in _as_list(intel.get("screener")):
+            if not isinstance(row, dict) or row.get("severity") not in ("CRIT", "WARN"):
+                continue
+            card = str(row.get("card") or "")
+            if "is_simulated" in row:
+                sim, is_stale, origin = bool(row["is_simulated"]), bool(row.get("is_stale")), str(row.get("data_origin") or ORIGIN_UNKNOWN)
+            elif card in tagged:
+                origin, sim, is_stale = tagged[card]
+            else:
+                origin, sim, is_stale = ORIGIN_UNKNOWN, False, False
+            text = f"{row.get('metric_label') or ''} · {row.get('detail') or ''}".strip(" ·")
+            if sim:
+                cur = sim_by_feed.get(card)
+                if cur is None:
+                    sim_by_feed[card] = {"feed": card, "label": _feed_label(card), "severity": row["severity"],
+                                         "summary": _safe_telemetry_str(f"{row.get('category')} · {row.get('subject')} · {text}", 160), "data_origin": ORIGIN_OFFLINE_SAMPLE}
+                elif row["severity"] == "CRIT" and cur["severity"] != "CRIT":
+                    cur["severity"] = "CRIT"
+                    cur["summary"] = _safe_telemetry_str(f"{row.get('category')} · {row.get('subject')} · {text}", 160)
+            elif not is_stale:
+                live("screener", "market", row["severity"], f"{row.get('category')} · {row.get('subject')}", text, "#/home/neural", f"{card}|{row.get('category')}|{row.get('subject')}", origin)
+        simulated_rows.extend(sim_by_feed.values())
+
+        summ = intel.get("intel_summary") if isinstance(intel.get("intel_summary"), dict) else None
+        if summ is not None and summ.get("present"):
+            origin = summ.get("data_origin") or _resolve_feed_origin(base, provenance, "intel_summary", filename="intel_summary.json")
+            tg = _feed_tags(summ, origin, _feed_ttl_s("intel_summary")) if "is_stale" not in summ else {"is_simulated": bool(summ.get("is_simulated")), "is_stale": bool(summ["is_stale"])}
+            if not tg["is_simulated"] and tg["is_stale"]:
+                stale_row("intel_summary", _safe_num(summ.get("age_s")), _feed_ttl_s("intel_summary"), origin)
+
+        gl = intel.get("tuesday_golive") if isinstance(intel.get("tuesday_golive"), dict) else None
+        if gl is not None and gl.get("present"):
+            origin = gl.get("data_origin") or _resolve_feed_origin(base, provenance, "tuesday_golive", filename="tuesday_golive.json")
+            tg = _feed_tags(gl, origin, _feed_ttl_s("tuesday_golive")) if "is_stale" not in gl else {"is_simulated": bool(gl.get("is_simulated")), "is_stale": bool(gl["is_stale"])}
+            blockers = _safe_int(gl.get("system_blocker_count"), 0)
+            if blockers > 0 and not tg["is_simulated"] and not tg["is_stale"]:
+                first = (_as_list(gl.get("blockers")) or [None])[0]
+                live("tuesday_golive", "system", "CRIT", "Go-live system blockers", f"{blockers} system blocker(s)" + (f": {first}" if first else ""),
+                     "#/treasury/golive", "blockers", origin)
+
+    # 4. Live public feeds the overview does not carry: age straight from the file the fast refresher rewrites.
+    for name, filename, _label in _EXTRA_LIVE_FEED_FILES:
+        fa = age_s(base / filename)
+        if fa is None:
+            continue
+        origin = _resolve_feed_origin(base, provenance, name, filename=filename)
+        if origin != ORIGIN_OFFLINE_SAMPLE and fa > _feed_ttl_s(name):
+            stale_row(name, fa, _feed_ttl_s(name), origin)
+
+    actionable.sort(key=lambda r: sev_rank.get(r["severity"], 2))
+    simulated_rows.sort(key=lambda r: sev_rank.get(r["severity"], 2))
+    refresh_ages = [a for a in (age_s(base / "ops_sentinel.json"), age_s(base / "telemetry_spine.json")) if a is not None]
+    live_crit = sum(1 for r in actionable if r["severity"] == "CRIT")
+    live_warn = sum(1 for r in actionable if r["severity"] == "WARN")
+    status = "ACTION_NEEDED" if actionable else ("STALE_ONLY" if stale_rows else "CLEAN")
+    return {
+        "schema": ALERT_TRIAGE_SCHEMA,
+        "status": status,
+        "actionable_live_count": len(actionable),
+        "stale_feed_count": len(stale_rows),
+        "simulated_fixture_count": len(simulated_rows),
+        "live_crit_count": live_crit,
+        "live_warn_count": live_warn,
+        "actionable_live": actionable[:_TRIAGE_MAX_ACTIONABLE],
+        "stale_feeds": stale_rows[:_TRIAGE_MAX_STALE],
+        "simulated_fixtures": simulated_rows[:_TRIAGE_MAX_SIMULATED],
+        "auto_refresh_supported": bool((ROOT / "scripts" / "refresh_live_master_app.py").is_file() and os.environ.get("APEX_DISABLE_AUTO_PUBLIC_REFRESH") != "1"),
+        "last_public_refresh_age_s": round(min(refresh_ages), 1) if refresh_ages else None,
+    }
+
+
+# Throttled, non-blocking refresh of the fast live public feeds: ops_telemetry() starts at most one daemon thread, at most once in
+# PUBLIC_REFRESH_MIN_GAP_S, and only for the production state directory outside pytest. The thread swallows every failure.
+PUBLIC_REFRESH_STALE_S = 600.0
+PUBLIC_REFRESH_MIN_GAP_S = 300.0
+_PUBLIC_REFRESH_LOCK = threading.Lock()
+_PUBLIC_REFRESH_STATE: Dict[str, Any] = {"last_attempt": None, "thread": None, "last_error": None, "last_finished": None}
+
+
+def _public_refresh_worker() -> None:
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from scripts import refresh_live_master_app as _rlm
+        _rlm.run_fast_public_refresh(state_dir=STATE, repo_root=ROOT)
+        _PUBLIC_REFRESH_STATE["last_error"] = None
+    except Exception as e:                      # a network failure or an import problem must never reach the web server
+        _PUBLIC_REFRESH_STATE["last_error"] = type(e).__name__
+    finally:
+        _PUBLIC_REFRESH_STATE["last_finished"] = time.monotonic()
+
+
+def _maybe_trigger_public_refresh(state_dir: Optional[Path] = None) -> bool:
+    """Start the background public refresh when every guard passes; True only when a thread was started by this call."""
+    if state_dir is not None:                                                    # custom state directories (tests, tools) never refresh
+        return False
+    if "PYTEST_CURRENT_TEST" in os.environ or os.environ.get("APEX_DISABLE_AUTO_PUBLIC_REFRESH") == "1":
+        return False
+    if not STATE.is_dir():
+        return False
+    ages = [age_s(STATE / "ops_sentinel.json"), age_s(STATE / "telemetry_spine.json")]
+    if not any(a is None or a > PUBLIC_REFRESH_STALE_S for a in ages):           # both fresh enough: nothing to do
+        return False
+    with _PUBLIC_REFRESH_LOCK:
+        th = _PUBLIC_REFRESH_STATE.get("thread")
+        if th is not None and th.is_alive():
+            return False
+        now = time.monotonic()
+        last = _PUBLIC_REFRESH_STATE.get("last_attempt")
+        if last is not None and now - last < PUBLIC_REFRESH_MIN_GAP_S:
+            return False
+        _PUBLIC_REFRESH_STATE["last_attempt"] = now
+        th = threading.Thread(target=_public_refresh_worker, name="apex-public-refresh", daemon=True)
+        _PUBLIC_REFRESH_STATE["thread"] = th
+        th.start()
+    return True
+
+
+def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_owner_billing: bool = False,
+                                  _market_feeds: Optional[dict] = None) -> dict:
+    """Combined viewer-safe fail-closed loader for all 23 institutional competitor verticals (+ optional intel_summary & tuesday_golive).
+
+    Wave 39-A additive: every vertical carries data_origin / is_simulated / is_stale, every screener row inherits them, the
+    live_* counts are taken over non-simulated, non-stale verticals only, and `alert_triage` splits live alerts from stale feeds and
+    offline stress fixtures. `_market_feeds` lets ops_telemetry() hand over the ops sentinel and telemetry spine it already loaded.
+    """
     base = Path(state_dir) if state_dir is not None else STATE
     oev = oev_oracle_snapshot(base / "oev_oracle.json")
     multi_exec = portfolio_multi_exec_snapshot(base / "portfolio_multi_exec.json")
@@ -10039,13 +10527,74 @@ def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_o
     else:
         overall = "MISSING"
 
-    return {
+    # Wave 39-A: provenance and freshness. crit_count / warn_count / overall_status above keep their old meaning (every vertical);
+    # the live_* figures below count only real (non-simulated) verticals that are inside their TTL.
+    provenance = _load_snapshot_provenance(base)
+    named = dict(zip((k for k, _f, _n, _l in _INTEL_VERTICAL_FEEDS), verticals))
+    for key, feed, filename, _label in _INTEL_VERTICAL_FEEDS:
+        v = named[key]
+        v.update(_feed_tags(v, _resolve_feed_origin(base, provenance, key, feed, filename=filename), _feed_ttl_s(key)))
+    for key, snap, filename in (("intel_summary", intel_sum, "intel_summary.json"), ("tuesday_golive", tuesday_golive, "tuesday_golive.json")):
+        snap.update(_feed_tags(snap, _resolve_feed_origin(base, provenance, key, filename=filename), _feed_ttl_s(key)))
+    live_vs = [v for v in verticals if v.get("present") and not v["is_simulated"]]
+    fresh_vs = [v for v in live_vs if not v["is_stale"]]
+    sim_vs = [v for v in verticals if v.get("present") and v["is_simulated"]]
+    live_crit = sum(1 for v in fresh_vs if v.get("status") == "CRIT")
+    live_warn = sum(1 for v in fresh_vs if v.get("status") == "WARN")
+    stale_count = sum(1 for v in live_vs if v["is_stale"])
+    if live_crit > 0:
+        live_overall = "CRIT"
+    elif live_warn > 0:
+        live_overall = "WARN"
+    elif stale_count > 0:
+        live_overall = "STALE"
+    elif live_vs:
+        live_overall = "OK"
+    else:
+        live_overall = "MISSING"
+
+    screener = _build_intel_screener(
+        oev,
+        vol,
+        risk,
+        tca,
+        onchain,
+        sor=sor,
+        liq_squeeze=liq_squeeze,
+        predictions=predictions,
+        prime_admin=prime_admin,
+        regime=regime,
+        compliance=compliance,
+        margin_tier=margin_tier,
+        counterparty_credit=counterparty_credit,
+        options_hedger=options_hedger,
+        venue_sla=venue_sla,
+        funding_basis=funding_basis,
+        max_rows=512,
+    )
+    for row in screener:
+        src = named.get(str(row.get("card") or ""))
+        if isinstance(src, dict):
+            row.update({"data_origin": src["data_origin"], "is_simulated": src["is_simulated"], "is_stale": src["is_stale"], "age_s": src.get("age_s")})
+        else:
+            row.update({"data_origin": ORIGIN_UNKNOWN, "is_simulated": False, "is_stale": False, "age_s": None})
+    # Real, fresh rows first: a flood of simulated stress rows must never push a live row past the 64-row cap (stable sort keeps severity order).
+    screener.sort(key=lambda r: 2 if r["is_simulated"] else (1 if r["is_stale"] else 0))
+    screener = screener[:64]
+
+    result = {
         "schema": "apex.intel_workbench.v1",
         "overall_status": overall,
         "present_count": present_count,
         "total_verticals": 23,
         "crit_count": crit_count,
         "warn_count": warn_count,
+        "live_overall_status": live_overall,
+        "live_crit_count": live_crit,
+        "live_warn_count": live_warn,
+        "simulated_fixture_count": len(sim_vs),
+        "simulated_crit_count": sum(1 for v in sim_vs if v.get("status") == "CRIT"),
+        "stale_feed_count": stale_count,
         "oev": oev,
         "multi_exec": multi_exec,
         "vol": vol,
@@ -10071,35 +10620,31 @@ def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_o
         "options_hedger": options_hedger,
         "intel_summary": intel_sum,
         "tuesday_golive": tuesday_golive,
-        "screener": _build_intel_screener(
-            oev,
-            vol,
-            risk,
-            tca,
-            onchain,
-            sor=sor,
-            liq_squeeze=liq_squeeze,
-            predictions=predictions,
-            prime_admin=prime_admin,
-            regime=regime,
-            compliance=compliance,
-            margin_tier=margin_tier,
-            counterparty_credit=counterparty_credit,
-            options_hedger=options_hedger,
-            venue_sla=venue_sla,
-            funding_basis=funding_basis,
-        ),
+        "screener": screener,
     }
+    feeds = _market_feeds if isinstance(_market_feeds, dict) else {
+        "ops_sentinel": ops_sentinel_snapshot(base / "ops_sentinel.json"),
+        "telemetry_spine": telemetry_spine_snapshot(base / "telemetry_spine.json"),
+    }
+    result["alert_triage"] = build_alert_triage({"intel_workbench": result, **feeds}, state_dir=base)
+    return result
 
 
 def ops_telemetry(*, include_owner_billing: bool = False) -> dict:
     """Combined viewer-safe operational telemetry bundle (sentinel, carry margin defense, data lake, multi-venue telemetry spine, institutional intel workbench)."""
+    try:
+        _maybe_trigger_public_refresh(None)          # non-blocking, throttled, production state directory only (Wave 39-A)
+    except Exception:
+        pass
+    ops = ops_sentinel_snapshot()
+    spine = telemetry_spine_snapshot()
     return {
-        "ops_sentinel": ops_sentinel_snapshot(),
+        "ops_sentinel": ops,
         "margin_defense": carry_margin_defense_snapshot(),
         "data_lake": catalog_manifest_snapshot(),
-        "telemetry_spine": telemetry_spine_snapshot(),
-        "intel_workbench": institutional_intel_snapshots(include_owner_billing=include_owner_billing),
+        "telemetry_spine": spine,
+        "intel_workbench": institutional_intel_snapshots(include_owner_billing=include_owner_billing,
+                                                         _market_feeds={"ops_sentinel": ops, "telemetry_spine": spine}),
     }
 
 
@@ -10200,10 +10745,12 @@ def overview() -> dict:
             flags.append({"runner": b, "flag": "PAUSED"})
         if c.get("level"):
             flags.append({"runner": b, "flag": f"CIRCUIT L{c.get('level')}"})
-    return {"now": iso_now(), "health": {"bad": h.get("bad"), "at": h.get("at"), "took_s": h.get("took_s"), "running": h.get("running"), "n_lines": len(h.get("lines") or [])},
-            "runners": rn, "books": books, "testnet": tn, "loops": loops(), "tape": tape(), "ticks": {k: {kk: vv for kk, vv in v.items() if kk != "log"} if isinstance(v, dict) else v for k, v in ticks().items()},
-            "flags": flags, "machine": machine(), "mainnet": _mainnet_brief(), "notices": _notices_brief(),
-            **ops_telemetry()}
+    out = {"now": iso_now(), "health": {"bad": h.get("bad"), "at": h.get("at"), "took_s": h.get("took_s"), "running": h.get("running"), "n_lines": len(h.get("lines") or [])},
+           "runners": rn, "books": books, "testnet": tn, "loops": loops(), "tape": tape(), "ticks": {k: {kk: vv for kk, vv in v.items() if kk != "log"} if isinstance(v, dict) else v for k, v in ticks().items()},
+           "flags": flags, "machine": machine(), "mainnet": _mainnet_brief(), "notices": _notices_brief(),
+           **ops_telemetry()}
+    out["alert_triage"] = build_alert_triage(out)      # Wave 39-A: live alerts vs stale feeds vs offline stress fixtures
+    return out
 
 
 def _notices_brief() -> List[dict]:

@@ -541,6 +541,7 @@ class Poller:
             "top": top,
             "accounts": {net: account_view(self.accounts.get(net), self.mids[net], net) for net in ("testnet", "mainnet")},
             "alerts": alerts(o),
+            "alert_triage_counts": triage_counts((o or {}).get("alert_triage")),
             "loops": [{"name": l.get("name"), "label": l.get("label"), "running": l.get("running"), "note": l.get("note")} for l in o.get("loops") or []],
             "heart": {"overview_at": self.overview_at, "health_at": (o.get("health") or {}).get("at"),
                       "fund": {"last_ok": ticks.get("last_ok"), "age_s": ticks.get("age_s"), "errors": ticks.get("errors"), "running": ticks.get("running")},
@@ -640,27 +641,55 @@ def _aid(kind: str, text: str) -> str:
     return kind + ":" + hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:12]
 
 
+def alert_scope(runner: Any) -> str:
+    """Which book an alert is about: testnet, mainnet or paper (a runner or book name from the overview's flag rows)."""
+    r = str(runner or "").strip().lower()
+    if r == "testnet" or r.endswith("/testnet"):
+        return "testnet"
+    if r == "mainnet" or r.endswith("/mainnet") or r.startswith("mainnet"):
+        return "mainnet"
+    return "paper"
+
+
 def alerts(o: dict) -> List[dict]:
-    """What needs looking at now, each with an id that stays the same while the thing stays true (the page toasts new ids only)."""
+    """What needs looking at now, each with an id that stays the same while the thing stays true (the page toasts new ids only).
+
+    Every alert also says what it is about (`scope`: testnet | mainnet | paper | system), whether it comes from an aged snapshot
+    (`stale`) and where it was raised (`source`), so a page showing the live or the paper book can leave testnet-only flags alone."""
     out = []
     for b in ((o or {}).get("health") or {}).get("bad") or []:
-        out.append({"id": _aid("health", str(b)), "kind": "health", "level": "bad", "text": str(b)})
+        out.append({"id": _aid("health", str(b)), "kind": "health", "level": "bad", "text": str(b),
+                    "scope": "system", "stale": False, "source": "health"})
     for f in (o or {}).get("flags") or []:
         flag, runner = str(f.get("flag")), str(f.get("runner"))
         lvl = "bad" if ("FLATTEN" in flag or "CIRCUIT" in flag) else "warn"
-        out.append({"id": _aid("flag", runner + flag), "kind": "limit", "level": lvl, "runner": runner, "text": f"{flag} is in force on {runner}"})
+        out.append({"id": _aid("flag", runner + flag), "kind": "limit", "level": lvl, "runner": runner, "text": f"{flag} is in force on {runner}",
+                    "scope": alert_scope(runner), "stale": bool(f.get("stale")), "source": "runner_flag"})
     tn = (o or {}).get("testnet") or {}
     if tn.get("refused"):
         out.append({"id": _aid("refused", json.dumps(tn.get("refused"), sort_keys=True, default=str)), "kind": "limit", "level": "bad",
-                    "text": "The testnet copy is holding after a refusal"})
+                    "text": "The testnet copy is holding after a refusal", "scope": "testnet", "stale": False, "source": "testnet_refused"})
     for l in (o or {}).get("loops") or []:
         if l.get("running") is False:
-            out.append({"id": _aid("loop", str(l.get("name"))), "kind": "loop", "level": "warn", "text": f"{l.get('label') or l.get('name')} has stopped ({l.get('note')})"})
+            out.append({"id": _aid("loop", str(l.get("name"))), "kind": "loop", "level": "warn", "text": f"{l.get('label') or l.get('name')} has stopped ({l.get('note')})",
+                        "scope": "system", "stale": False, "source": "loop_watch"})
     for n in (o or {}).get("notices") or []:
         t = str(n.get("text") or "")
         if t:
-            out.append({"id": _aid("notice", t), "kind": "notice", "level": "info", "text": t})
+            out.append({"id": _aid("notice", t), "kind": "notice", "level": "info", "text": t, "scope": "system", "stale": False, "source": "strategy_notice"})
     return out
+
+
+def triage_counts(tri: Any) -> dict:
+    """The compact alert-triage figures the live HUD needs (the full lists stay on /api/overview). UNKNOWN when the overview carries none."""
+    t = tri if isinstance(tri, dict) else {}
+
+    def n(k: str) -> int:
+        v = t.get(k)
+        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0 else 0
+    status = t.get("status")
+    return {"status": status if isinstance(status, str) and status else "UNKNOWN", "actionable_live_count": n("actionable_live_count"),
+            "stale_feed_count": n("stale_feed_count"), "simulated_fixture_count": n("simulated_fixture_count")}
 
 
 # ------------------------------------------------------------------------------------------------ the wire

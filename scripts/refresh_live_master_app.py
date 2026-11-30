@@ -74,8 +74,13 @@ Outputs written atomically to ``STATE_DIR`` (26 stages):
     26. ``multi_venue_golive_connector.json`` (`apex.multi_venue_golive_connector.v1`):
         Wave 38-D 14 active global venues + 2 hard guards (Drift blocked, MT5 demo-only) + 16 probes.
 
+Fast path (Wave 39-A): ``--fast-public-only`` / :func:`run_fast_public_refresh` re-reads only the live public feeds (a few seconds, no
+backtests, no child-process test suites), rewrites ``master_couplings.json`` / ``intel_summary.json`` / ``venue_measurements.json`` and merges
+``intel_snapshot_provenance.json``; every other state file (backtests, receipts, offline fixtures) is left untouched.
+
 Usage:
     python -m scripts.refresh_live_master_app [--state-dir state] [--data-dir data] [--offline-only] [--skip-subprocesses] [--json]
+    python -m scripts.refresh_live_master_app --fast-public-only [--state-dir state] [--timeout-s 8] [--json]
 """
 from __future__ import annotations
 
@@ -3204,6 +3209,213 @@ def run_live_master_refresh(
     return report
 
 
+# --------------------------------------------------------------------------- Wave 39-A: fast public-only refresh
+FAST_PUBLIC_REFRESH_REPORT_SCHEMA: str = "apex.fast_public_refresh_report.v1"
+# The only outputs the fast path (re)writes; every other state file is left exactly as it is.
+FAST_PUBLIC_FEEDS: tuple[str, ...] = (
+    "ops_sentinel", "telemetry_spine", "oev_oracle", "usd_rate_map", "weather_markets", "ground_truth_desk",
+    "venue_measurements", "master_couplings", "intel_summary",
+)
+
+
+def _merge_provenance_sidecar(out_dir: Path, updates: Mapping[str, Mapping[str, str]]) -> None:
+    """Atomically rewrite ``intel_snapshot_provenance.json`` with ``updates`` merged over the verified existing entries.
+
+    Entries for files this call did not write are carried over untouched, so an offline fixture mark (bound to its
+    exact bytes) is never lost. A missing, tampered or foreign sidecar starts again from the updates alone.
+    """
+    path = out_dir / base_refresh.PROVENANCE_FILE
+    feeds: dict[str, Any] = {}
+    try:
+        doc = base_refresh._strict_snapshot(base_refresh.PROVENANCE_FILE, path.read_text(encoding="utf-8"))
+        body = {key: value for key, value in doc.items() if key != "snapshot_sha256"}
+        if (
+            doc.get("schema") == base_refresh.PROVENANCE_SCHEMA
+            and doc.get("snapshot_sha256") == base_refresh._text_sha256(canonical_json(body))
+            and isinstance(doc.get("feeds"), dict)
+        ):
+            feeds = {name: dict(row) for name, row in doc["feeds"].items() if isinstance(row, dict)}
+    except (OSError, ValueError, RecursionError, AttributeError, TypeError):
+        feeds = {}
+    for name, row in updates.items():
+        feeds[name] = dict(row)
+    body = {
+        "schema": base_refresh.PROVENANCE_SCHEMA,
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "feeds": dict(sorted(feeds.items())),
+    }
+    write_atomic(path, canonical_json({**body, "snapshot_sha256": base_refresh._text_sha256(canonical_json(body))}) + "\n")
+
+
+def run_fast_public_refresh(
+    *,
+    state_dir: Path | str = Path("state"),
+    repo_root: Path | str = ROOT,
+    now_ms: int | None = None,
+    timeout_s: float = 8.0,
+    recorder_transport: Any | None = None,
+    venue_transport: Any | None = None,
+) -> dict[str, Any]:
+    """Refresh only the fast live public feeds (a few seconds; no backtests, no child-process test suites) and keep everything else.
+
+    Network (each fault-isolated): ``ops_sentinel``, ``telemetry_spine``, ``oev_oracle``, ``usd_rate_map``, ``weather_markets``,
+    ``ground_truth_desk`` and the public venue measurements. Derived from them: ``master_couplings.json`` and ``intel_summary.json``.
+    Existing non-public snapshots are never rewritten (a missing one gets an offline baseline, marked as a fixture), and the
+    provenance sidecar is merged atomically so every other fixture mark survives. When no live feed could be fetched nothing is
+    re-stamped: the existing files keep their real age and the report lists the isolated errors.
+
+    ``repo_root`` is accepted for symmetry with :func:`run_live_master_refresh`; the fast path reads no repository files.
+    """
+    if now_ms is not None and (type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS):
+        raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
+    out_dir = Path(state_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    errors: dict[str, str] = {}
+    live_overlays: dict[str, Any] = {}
+    live_origins: dict[str, str] = {}
+    probe_now_ms = _wall_ms() if now_ms is None else now_ms
+    _refresh_public_institutional_feeds(live_overlays, live_origins, errors)
+    rec_origins = _refresh_live_master_recorders(
+        live_overlays,
+        live_origins,
+        errors,
+        now_ms=probe_now_ms,
+        timeout_s=timeout_s,
+        recorder_transport=recorder_transport,
+    )
+    final_now_ms = _wall_ms() if now_ms is None else now_ms
+    final_now_ms = max(final_now_ms, _max_live_snapshot_ts_ms(live_overlays))
+
+    saved = base_refresh.load_snapshots(out_dir)
+    saved_fixtures = saved.offline_fixture_feeds
+    live_names = [name for name in base_refresh.SNAPSHOT_FILES if isinstance(live_overlays.get(name), dict)]
+    missing = [name for name in base_refresh.SNAPSHOT_FILES if name not in saved]
+    # Where every feed comes from, before anything is written: live now, a real saved file, or an offline fixture.
+    feed_origins: dict[str, str] = {}
+    for name in base_refresh.SNAPSHOT_FILES:
+        if name in live_names:
+            feed_origins[name] = live_origins.get(name, ORIGIN_LIVE_PUBLIC)
+        elif name in saved and saved[name] is not None and name not in saved_fixtures:
+            feed_origins[name] = ORIGIN_LOCAL_VERIFIED
+        else:
+            feed_origins[name] = ORIGIN_OFFLINE_SAMPLE
+
+    report: dict[str, Any] = {
+        "schema": FAST_PUBLIC_REFRESH_REPORT_SCHEMA,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "mode": "fast_public_only",
+        "now_ms": int(final_now_ms),
+        "feeds_refreshed": [],
+        "baselines_created": [],
+        "preserved_feed_count": sum(1 for name in saved if name not in live_names and saved[name] is not None),
+        "provenance_updated": False,
+        "input_mode": None,
+        "intel_summary_sha12": None,
+        "isolated_errors": errors,
+    }
+
+    baseline_box: dict[str, Any] = {}
+
+    def baseline() -> Mapping[str, Any]:      # the ~1.5 s offline sample build, only when something needs it
+        if "doc" not in baseline_box:
+            baseline_box["doc"] = base_refresh.offline_snapshots(final_now_ms)
+        return baseline_box["doc"]
+
+    # Persist: the live public feeds, plus an offline baseline for any snapshot file that does not exist yet.
+    sidecar_updates: dict[str, dict[str, str]] = {}
+    for name in [*live_names, *[m for m in missing if m not in live_names]]:
+        doc = live_overlays[name] if name in live_names else baseline()[name]
+        text = base_refresh._snapshot_wire(name, doc) + "\n"
+        filename = base_refresh.SNAPSHOT_FILES[name]
+        write_atomic(out_dir / filename, text)
+        sidecar_updates[name] = {
+            "file": filename,
+            "wire_sha256": base_refresh._text_sha256(text),
+            "origin": base_refresh.ORIGIN_SAVED if name in live_names else base_refresh.OFFLINE_FIXTURE_ORIGIN,
+        }
+        if name not in live_names:
+            report["baselines_created"].append(name)
+    if sidecar_updates:
+        _merge_provenance_sidecar(out_dir, sidecar_updates)
+        report["provenance_updated"] = True
+    refreshed = set(live_names)
+
+    # Public venue measurements (Upbit kimchi premium, HL USDT0/USDC peg). A sample answer never replaces a live one.
+    venue_live: dict[str, Any] | None = None
+    try:
+        sol_origin = (
+            ORIGIN_LOCAL_VERIFIED
+            if feed_origins.get("solana_speed_stack") == ORIGIN_LOCAL_VERIFIED
+            else ORIGIN_OFFLINE_SAMPLE
+        )
+        hl_public_origin = (
+            ORIGIN_LIVE_PUBLIC
+            if any(feed_origins.get(k) == ORIGIN_LIVE_PUBLIC for k in ("ops_sentinel", "telemetry_spine", "oev_oracle"))
+            else ORIGIN_OFFLINE_SAMPLE
+        )
+        venue_live = build_venue_measurements_live(
+            state_dir=out_dir,
+            now_ms=final_now_ms,
+            offline_only=False,
+            venue_transport=venue_transport,
+            recorders_provenance={**rec_origins, "hl_public_feeds": hl_public_origin, "solana_speed_stack": sol_origin},
+            errors=errors,
+        )
+        try:
+            existing = json.loads((out_dir / "venue_measurements.json").read_text(encoding="utf-8"))
+            existing_live = isinstance(existing, dict) and existing.get("data_origin") == ORIGIN_LIVE_PUBLIC
+        except (OSError, ValueError):
+            existing_live = False
+        if venue_live["data_origin"] == ORIGIN_LIVE_PUBLIC or not existing_live:
+            write_atomic(out_dir / "venue_measurements.json", canonical_json(venue_live) + "\n")
+            refreshed.add("venue_measurements")
+    except Exception as exc:
+        errors["venue_measurements"] = _safe_err_code(exc)
+
+    # Derived roll-ups, only when something live arrived: fixtures are rebuilt fresh in memory (never written) so they stay SIMULATED
+    # exactly as in a full refresh, while a saved real producer file keeps its real age and fails closed in the aggregator if stale.
+    any_live = bool(live_names) or (venue_live is not None and venue_live["data_origin"] == ORIGIN_LIVE_PUBLIC)
+    if any_live:
+        report["input_mode"] = "live-public"
+        snapshots = base_refresh.SnapshotSet()
+        for name in base_refresh.SNAPSHOT_FILES:
+            if name in live_names:
+                snapshots[name] = live_overlays[name]
+            elif name in saved and saved[name] is None:
+                snapshots[name] = None
+            elif name in saved and name not in saved_fixtures:
+                snapshots[name] = saved[name]
+            else:
+                snapshots[name] = baseline()[name]
+                snapshots.mark_offline_fixture(name)
+        try:
+            couplings_live = build_master_couplings_live(
+                snapshots,
+                now_ms=final_now_ms,
+                feed_origins=feed_origins,
+                offline_only=False,
+            )
+            write_atomic(out_dir / "master_couplings.json", canonical_json(couplings_live) + "\n")
+            refreshed.add("master_couplings")
+        except Exception as exc:
+            errors["master_couplings"] = _safe_err_code(exc)
+        try:
+            summary = aggregate_institutional_intel(snapshots, now_ms=final_now_ms, input_mode="live-public")
+            if not verify_intel_summary(summary):
+                raise RuntimeError("Generated intel_summary.json failed canonical SHA-256 self-verification")
+            write_atomic(out_dir / "intel_summary.json", canonical_json(summary) + "\n")
+            refreshed.add("intel_summary")
+            report["intel_summary_sha12"] = summary["snapshot_sha256"][:12]
+        except Exception as exc:
+            errors["intel_summary"] = _safe_err_code(exc)
+
+    report["feeds_refreshed"] = [name for name in FAST_PUBLIC_FEEDS if name in refreshed]
+    return report
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, default=Path("state"), help="Target state directory (default: state)")
@@ -3216,10 +3428,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout-s", type=float, default=8.0, help="Per-endpoint public HTTPS timeout in seconds")
     parser.add_argument("--no-solana-bench", action="store_true", help="Skip Node Solana relay bench subprocess")
     parser.add_argument("--run-master-ab-full", action="store_true", help="Run full real local data/ Master Fund A/B study")
+    parser.add_argument("--fast-public-only", action="store_true",
+                        help="Refresh only the fast live public feeds (sentinel, spine, OEV, rate map, weather, ground truth, venues) "
+                             "plus couplings and the intel roll-up; every other state file is left as it is")
     args = parser.parse_args(argv)
 
     if args.now_ms is not None and not 0 <= args.now_ms <= MAX_NOW_MS:
         parser.error("--now-ms must be a supported nonnegative epoch millisecond")
+
+    if args.fast_public_only:
+        if args.offline_only:
+            parser.error("--fast-public-only reads the public network; it cannot be combined with --offline-only")
+        fast = run_fast_public_refresh(
+            state_dir=args.state_dir,
+            repo_root=args.root,
+            now_ms=args.now_ms,
+            timeout_s=args.timeout_s,
+        )
+        if args.as_json:
+            print(canonical_json(fast))
+        else:
+            print(
+                f"APEX Fast Public Refresh | refreshed {len(fast['feeds_refreshed'])}/{len(FAST_PUBLIC_FEEDS)} "
+                f"({', '.join(fast['feeds_refreshed']) or 'none'}) | errors={len(fast['isolated_errors'])} | "
+                f"summary #{fast['intel_summary_sha12'] or '-'}"
+            )
+        return 0
 
     report = run_live_master_refresh(
         state_dir=args.state_dir,
