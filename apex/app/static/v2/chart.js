@@ -231,6 +231,19 @@
     const PAD_L = 10, PAD_R = 76, PAD_B = 26;
     let profileStart = -1, profileEnd = -1, profile;
     let hudIndex = -1;
+    // Wave 40-E: nothing on the hover path reads layout. The theme tokens are resolved once and again only when the theme or edition
+    // changes (the MutationObserver below); the HUD's height and the canvas box are measured at mount and on resize; the pointer's
+    // bounding rect is cached from pointerenter until the next resize or scroll.
+    let theme = null, hudH = null, box = null, rect = null;
+    const measureHud = () => { hudH = Math.max(0, Number(hud.offsetHeight) || 0); };
+    const measureBox = () => {
+      const r = wrap.getBoundingClientRect ? wrap.getBoundingClientRect() : null;
+      box = {
+        w: Math.max(PAD_L + PAD_R + 1, canvas.clientWidth || Math.floor((r && r.width) || 640)),
+        h: Math.max(220, canvas.clientHeight || Math.floor((r && r.height) || height)),
+      };
+    };
+    const pointerRect = () => rect || (rect = canvas.getBoundingClientRect());
 
     function setView(start, span) {
       const size = clamp(span, Math.min(12, rows.length), rows.length);
@@ -266,9 +279,8 @@
 
     function draw() {
       setView(state.start, state.end - state.start);
-      const rect = wrap.getBoundingClientRect();
-      const w = Math.max(PAD_L + PAD_R + 1, canvas.clientWidth || Math.floor(rect.width || 640));
-      const h = Math.max(220, canvas.clientHeight || Math.floor(rect.height || height));
+      if (!box) measureBox();                    // layout is read before the HUD is written, never after it
+      const w = box.w, h = box.h;
       const dpr = Math.min(2, W.devicePixelRatio || 1);
       if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
         canvas.width = Math.floor(w * dpr);
@@ -276,19 +288,21 @@
       }
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
-      const theme = resolveTheme();
+      if (!theme) theme = resolveTheme();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
       ctx.fillStyle = theme.bg;
       ctx.fillRect(0, 0, w, h);
 
       const s0 = Math.floor(state.start), s1 = Math.min(rows.length, Math.ceil(state.end));
-      const vis = rows.slice(s0, s1);
-      if (!vis.length) return;
+      const n = s1 - s0;
+      if (n <= 0) return;
+      const bar = (i) => rows[s0 + i];          // the visible window, by index: no copy of the rows on a hover frame
       updateHud(state.hoverIdx ?? s1 - 1);
+      if (hudH === null) measureHud();
 
       const plotW = w - PAD_L - PAD_R;
-      const PAD_T = Math.max(28, (hud.offsetHeight || 0) + 12);
+      const PAD_T = Math.max(28, hudH + 12);
       const plotH = h - PAD_T - PAD_B;
       const rsiH = overlays.rsi ? Math.floor(h * 0.18) : 0;
       const tradeH = plotH - rsiH;
@@ -325,7 +339,6 @@
       const pad = (hi - lo) * 0.06;
       lo -= pad; hi += pad;
 
-      const n = vis.length;
       const stepX = plotW / (state.end - state.start);
       const X = (localIdx) => PAD_L + (s0 + localIdx - state.start + 0.5) * stepX;
       const Y = (pxVal) => PAD_T + (1 - (pxVal - lo) / (hi - lo)) * priceH;
@@ -358,7 +371,7 @@
       line(PAD_L, timeY + 0.5, axisX, timeY + 0.5);
 
       // Time axis ticks
-      const spanMs = vis[vis.length - 1][0] - vis[0][0];
+      const spanMs = bar(n - 1)[0] - bar(0)[0];
       const tickStep = Math.max(1, Math.ceil(n / Math.max(1, Math.floor(plotW / 112))));
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
@@ -366,13 +379,13 @@
         const x = clamp(Math.round(X(i)) + 0.5, PAD_L, axisX);
         line(x, PAD_T, x, timeY);
         const labelW = Math.min(plotW, 110);
-        ctx.fillText(fmtTime(vis[i][0], spanMs), clamp(x, PAD_L + labelW / 2, axisX - labelW / 2), timeY + 6, labelW);
+        ctx.fillText(fmtTime(bar(i)[0], spanMs), clamp(x, PAD_L + labelW / 2, axisX - labelW / 2), timeY + 6, labelW);
       }
 
       // Cache visible-range volume buckets across pointer redraws.
       if (overlays.vp !== false) {
         if (s0 !== profileStart || s1 !== profileEnd) {
-          profile = calcVolumeProfile(vis);
+          profile = calcVolumeProfile(rows.slice(s0, s1));
           profileStart = s0; profileEnd = s1;
         }
         if (profile.pocPx !== null) {
@@ -439,7 +452,7 @@
       // Volume bars + Candlesticks
       const bw = Math.max(1.5, Math.min(18, stepX * 0.68));
       for (let i = 0; i < n; i++) {
-        const r = vis[i];
+        const r = bar(i);
         const x = X(i);
         const up = r[4] >= r[1];
         const col = up ? theme.up : theme.down;
@@ -534,14 +547,14 @@
 
       // Execution Fill Markers
       if (overlays.fills && fills.length) {
-        const t0 = vis[0][0], tStep = vis.length > 1 ? vis[1][0] - vis[0][0] : 3600e3;
-        const t1 = vis[vis.length - 1][0] + tStep;
+        const t0 = bar(0)[0], tStep = n > 1 ? bar(1)[0] - bar(0)[0] : 3600e3;
+        const t1 = bar(n - 1)[0] + tStep;
         for (const f of fills) {
           if (f.t < t0 || f.t > t1 || f.px < lo || f.px > hi) continue;
           // Find nearest visible bar
           let best = 0, bestD = Infinity;
           for (let i = 0; i < n; i++) {
-            const d = Math.abs(vis[i][0] - f.t);
+            const d = Math.abs(bar(i)[0] - f.t);
             if (d < bestD) { bestD = d; best = i; }
           }
           const x = X(best), y = Y(f.px);
@@ -657,8 +670,9 @@
       state.hoverIdx = state.hoverY = null;
       redraw();
     });
+    canvas.addEventListener("pointerenter", () => { rect = null; pointerRect(); });
     canvas.addEventListener("pointermove", (e) => {
-      const rect = canvas.getBoundingClientRect();
+      const rect = pointerRect();
       if (pointers.has(e.pointerId)) {
         const before = gesture();
         pointers.set(e.pointerId, e);
@@ -684,7 +698,7 @@
     });
     canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
-      const rect = canvas.getBoundingClientRect();
+      const rect = pointerRect();
       const anchor = fraction(e.clientX, rect);
       const units = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rect.height : 1;
       zoom(anchor, anchor, Math.exp(clamp(e.deltaY * units * 0.002, -0.4, 0.4)));
@@ -697,20 +711,27 @@
       redraw();
     });
 
-    const onLayout = () => wrap.isConnected === false ? state.dispose() : redraw();
-    const ro = typeof W.ResizeObserver === "function" ? new W.ResizeObserver(onLayout) : null;
-    const mo = typeof W.MutationObserver === "function" ? new W.MutationObserver(onLayout) : null;
+    // A resize re-measures the box and the HUD; a theme, edition or inline-style change re-resolves the colours.
+    const onResize = () => { if (wrap.isConnected === false) { state.dispose(); return; } box = null; hudH = null; rect = null; redraw(); };
+    const onTheme = () => { if (wrap.isConnected === false) { state.dispose(); return; } theme = null; box = null; hudH = null; redraw(); };
+    const onScroll = () => { rect = null; };
+    const ro = typeof W.ResizeObserver === "function" ? new W.ResizeObserver(onResize) : null;
+    const mo = typeof W.MutationObserver === "function" ? new W.MutationObserver(onTheme) : null;
     ro?.observe(wrap);
     if (mo && typeof document !== "undefined") {
-      mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "class", "style"] });
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-edition", "class", "style"] });
+      if (document.body) mo.observe(document.body, { attributes: true, attributeFilter: ["data-edition"] });
     }
+    if (typeof W.addEventListener === "function") W.addEventListener("scroll", onScroll, { capture: true, passive: true });
     state.dispose = () => {
       ro?.disconnect();
       mo?.disconnect();
+      if (typeof W.removeEventListener === "function") W.removeEventListener("scroll", onScroll, { capture: true });
       if (frame !== null) W.cancelAnimationFrame?.(frame);
     };
     draw();
-    return { draw };
+    // An explicit redraw from the caller re-reads the theme tokens and the layout (as a theme switch would).
+    return { draw: () => { theme = null; box = null; hudH = null; rect = null; draw(); } };
   }
 
   W.ApexChart = { mount, calcEMA, calcVWAP, calcBB, calcATR, calcRSI, calcVolumeProfile };

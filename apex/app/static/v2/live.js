@@ -104,6 +104,10 @@
     return !!(b && b.getAttribute && b.getAttribute("aria-pressed") === "true");
   }
   const netOf = (m) => (m === "live" ? "mainnet" : m === "testnet" ? "testnet" : null);
+  // Wave 40-E IP firewall: the licensed APEX TERMINAL edition sees public market data only. No held coin, no fill or limit toast, no
+  // internal loop, pass or fund-tick status, and every coin link opens the licensed Pro chart (#/terminal), never the blocked coin page.
+  const isLicensed = () => { try { return (typeof UI === "object" && UI && UI.edition === "terminal") || (doc.body && doc.body.dataset && doc.body.dataset.edition === "terminal"); } catch (e) { return false; } };
+  const coinHref = (c) => (isLicensed() ? "#/terminal" : "#/coin/" + encodeURIComponent(c));
   function page() {
     const p = String((W.location && W.location.hash) || "#/home").replace(/^#\/?/, "").split("/");
     return { sec: p[0] || "home", tab: p[1] || "", coin: p[0] === "coin" ? decodeURIComponent(p[1] || "") : null };
@@ -151,7 +155,8 @@
     doc.body.appendChild(tipEl);
   }
   function tapeCoins(s, m) {
-    const net = netOf(m), held = net ? ((s.accounts[net] || {}).positions || []).map((p) => p.coin).filter((c) => !isSpot(c)) : paperHeld();
+    const net = isLicensed() ? null : netOf(m);
+    const held = isLicensed() ? [] : net ? (((s.accounts || {})[net] || {}).positions || []).map((p) => p.coin).filter((c) => !isSpot(c)) : paperHeld();
     const out = [];
     for (const c of held) if (!out.some((x) => x.coin === c)) out.push({ coin: c, net: net || "mainnet", held: true });
     for (const c of s.top || []) if (!out.some((x) => x.coin === c)) out.push({ coin: c, net: "mainnet", held: false });
@@ -159,7 +164,8 @@
   }
   function drawTapeTrack(force) {
     if (!track || !L.snap) return;
-    const items = tapeCoins(L.snap, money()), key = items.map((x) => x.net + x.coin).join(",") + (REDUCED ? "r" : "");
+    const lic = isLicensed();
+    const items = tapeCoins(L.snap, money()), key = items.map((x) => x.net + x.coin).join(",") + (REDUCED ? "r" : "") + (lic ? "|lic" : "");
     if (!force && key === L.tapeKey) return false;
     L.tapeKey = key;
     L.tape = new Map();
@@ -167,9 +173,10 @@
     const copies = REDUCED ? 1 : 2;                    // the strip scrolls as one endless loop: two copies, moved by half its width
     for (let k = 0; k < copies; k++) {
       for (const x of items) {
-        const a = mk("a", "lv-item" + (x.held ? " held" : ""));
-        a.setAttribute("href", "#/coin/" + encodeURIComponent(x.coin));
+        const a = mk("a", "lv-item" + (x.held && !lic ? " held" : ""));
+        a.setAttribute("href", lic ? "#/terminal" : "#/coin/" + encodeURIComponent(x.coin));
         a.setAttribute("data-coin", x.coin);
+        if (lic) a.setAttribute("data-term-coin", x.coin);       // app.js switches the licensed Pro chart to this coin
         if (k) a.setAttribute("aria-hidden", "true"), a.setAttribute("tabindex", "-1");
         const b = mk("b", "", esc(x.coin)), p = mk("span", "lv-px num"), c = mk("span", "lv-ch num");
         a.appendChild(b); a.appendChild(p); a.appendChild(c);
@@ -195,7 +202,7 @@
         // a price that loses a trailing digit would pull the rest of the moving strip left: its box keeps the widest it has shown
         if (pt.length > (e.pw || 0)) { e.pw = pt.length; if (e.p.style) e.p.style.minWidth = (pt.length * 0.86).toFixed(1) + "ch"; }
         e.c.innerHTML = isNum(ch) ? fpct(ch) : '<span class="faint">24h –</span>';
-        setSrc(e.a, `${coin}: Hyperliquid ${net} mid, 24 h against prevDayPx${r.x.held ? " · held" : ""}`, at);
+        setSrc(e.a, `${coin}: Hyperliquid ${net} mid, 24 h against prevDayPx${r.x.held && !isLicensed() ? " · held" : ""}`, at);
         if (fresh && !rebuilt && isNum(last) && isNum(mid) && mid !== last) flash(e.p, mid - last);
       }
       r.last = mid;
@@ -224,9 +231,22 @@
     dotEl.className = "lv-dot " + k + (k === "ok" && !REDUCED ? " pulse" : "");
     stateEl.className = "lv-state " + k;
     stateEl.textContent = text;
-    setSrc(stateEl, s ? `Live stream /api/stream: ${L.mode === "poll" ? "polled every 5 s" : "pushed every " + (s.poll_s || 3) + " s"} · ${s.streams || 0} stream(s) open on the PC`
-      + (Object.keys(s.errors || {}).length ? " · not read: " + Object.entries(s.errors).map(([n, e]) => `${n} (${e.error}, retry in ${e.retry_in_s} s)`).join("; ") : "") : "Live stream /api/stream", L.gotAt);
+    const lic = isLicensed();
+    setSrc(stateEl, s ? (lic ? `Public market stream: ${L.mode === "poll" ? "polled every 5 s" : "pushed every " + (s.poll_s || 3) + " s"}`
+      : `Live stream /api/stream: ${L.mode === "poll" ? "polled every 5 s" : "pushed every " + (s.poll_s || 3) + " s"} · ${s.streams || 0} stream(s) open on the PC`
+      + (Object.keys(s.errors || {}).length ? " · not read: " + Object.entries(s.errors).map(([n, e]) => `${n} (${e.error}, retry in ${e.retry_in_s} s)`).join("; ") : "")) : (lic ? "Public market stream" : "Live stream /api/stream"), L.gotAt);
     if (!s) return;
+    if (lic) {                                          // the licensed edition: funding clock only; no internal pass, loop or fund-tick status
+      const c0 = s.clock || {};
+      fundEl.textContent = "Funding " + clockOf(c0.funding_next_ms);
+      setSrc(fundEl, `Hyperliquid funding · next at ${utc(c0.funding_next_ms)}`);
+      for (const el of [passEl, loopsEl, hourEl]) {
+        if (el.textContent) el.textContent = "";
+        el.className = el === passEl ? "lv-cd" : "lv-cd lv-wide";
+        if (el.removeAttribute) { el.removeAttribute("data-lv-src"); el.removeAttribute("data-lv-at"); }
+      }
+      return;
+    }
     const c = s.clock || {}, pass = (c.passes || [])[0];
     fundEl.textContent = "Funding " + clockOf(c.funding_next_ms);
     setSrc(fundEl, `${c.funding_rule || "Hyperliquid funding"} · next at ${utc(c.funding_next_ms)}`);
@@ -246,7 +266,7 @@
   function decorate() {
     const view = doc.getElementById("view");
     if (!view) return;
-    const R = page(), m = money(), net = netOf(m);
+    const R = page(), m = money(), net = isLicensed() ? null : netOf(m);
     L.rows = new Map();
     for (const card of all(view, ".card")) {                                       // every number of a card carries the card's source
       const s = card.querySelector(".src");
@@ -416,7 +436,7 @@
   }
   function apply(s, fresh) {
     if (fresh) { record(s); L.snap = s; toasts(s); }
-    const m = money(), net = netOf(m), a = net ? (s.accounts || {})[net] : null, R = page();
+    const m = money(), net = isLicensed() ? null : netOf(m), a = net ? (s.accounts || {})[net] : null, R = page();
     drawTape(s, fresh);
     drawStatus();
     const view = doc.getElementById("view");
@@ -562,7 +582,7 @@
   }
 
   /* -------------------------------------------------------------------------------- market movers */
-  function chip(c, ch, pxv, title) { return `<a class="lv-chip" href="#/coin/${encodeURIComponent(c)}" data-lv-src="${esc(title)}"><b>${esc(c)}</b><span class="num">${fpx(pxv)}</span>${fpct(ch)}</a>`; }
+  function chip(c, ch, pxv, title) { return `<a class="lv-chip" href="${esc(coinHref(c))}"${isLicensed() ? ` data-term-coin="${esc(c)}"` : ""} data-lv-src="${esc(title)}"><b>${esc(c)}</b><span class="num">${fpx(pxv)}</span>${fpct(ch)}</a>`; }
   function drawMovers(s) {
     const box = doc.getElementById("lv-movers-box");
     if (!box) return;
@@ -611,6 +631,13 @@
       L.seenFills.add(f.id);
       if (!first && n === net) fresh.push(f);
     }
+    // The licensed edition: every fill and alert is still marked seen (so nothing replays when the owner switches back), and none
+    // is toasted: no internal fill, tripped limit or desk alert ever shows in APEX TERMINAL.
+    const edition = isLicensed() ? "terminal" : "prime";
+    if (edition === "terminal") {
+      for (const al of s.alerts || []) if (al && al.id !== undefined) L.seenAlerts.add(al.id);
+      return;
+    }
     fresh.slice(0, 3).forEach((f) => toast(`Fill · Hyperliquid ${net}`, `${f.side === "buy" ? "Bought" : "Sold"} ${isNum(f.qty) ? f.qty.toLocaleString("en-US", { maximumFractionDigits: 6 }) : "?"} ${f.coin} at ${fpx(f.px)}${isNum(f.usd) ? " (" + fk(f.usd) + ")" : ""}${isNum(f.pnl) ? ", realised " + fsusd(f.pnl, 2).replace(/<[^>]+>/g, "") : ""}`));
     if (fresh.length > 3) toast("More fills", `and ${fresh.length - 3} more on Trade`);
     // Wave 39-C anti-spam gate (alert_triage.js): a testnet-scoped flag never toasts while Live or Paper is watched, and a stale or
@@ -620,7 +647,7 @@
     for (const al of s.alerts || []) {
       if (!al || L.seenAlerts.has(al.id)) continue;
       let ok = true;
-      if (gate) { try { ok = gate.shouldToastAlert(al, money(), L.seenAlerts) === true; } catch (e) { ok = true; } }
+      if (gate) { try { ok = gate.shouldToastAlert(al, money(), L.seenAlerts, edition) === true; } catch (e) { ok = true; } }
       L.seenAlerts.add(al.id);
       if (first || !ok || n++ >= 3) continue;
       toast({ limit: "Limit tripped", health: "Status check", loop: "Loop stopped", notice: "Notice" }[al.kind] || "Alert", al.text, al.level === "bad");

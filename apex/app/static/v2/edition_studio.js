@@ -14,7 +14,11 @@
      - This module renders NO data-act controls at all, so no edition and no viewer can reach a
        money action from here. Planners and calculators are client-side models; they say so on screen.
      - Honest provenance: live figures carry LIVE labels, model inputs carry MODEL labels, missing
-       snapshots render an empty state, never a made-up number. */
+       snapshots render an empty state, never a made-up number.
+     - Wave 40-E licensed IP firewall: the APEX TERMINAL workspace reads a public-market view of the payload
+       only (R1 USD rate map, public mids, 24h movers, public funding and mark context). Our own fills,
+       implementation shortfall, maker ratio, funding-carry verdicts, pod-stack netting and SOR plan never
+       reach it, and no internal file path appears in its empty states. */
 (function (root) {
   "use strict";
 
@@ -1310,20 +1314,23 @@
     };
   }
 
-  function computeAumSavings(raw, payload) {
+  /* opts.commercial (the licensed edition): a client-side model only. Our SOR plan and pod-stack netting are never read and the
+     internal crossing row is left out; every row is a MODEL input. */
+  function computeAumSavings(raw, payload, opts) {
+    const commercial = !!(opts && opts.commercial);
     const st = normalizeAumState(raw);
     const traded = st.aum_usd * st.turnover_x;
-    const sor = pickSnap(payload, "sor");
+    const sor = commercial ? null : pickSnap(payload, "sor");
     const liveSor = sor && sor.available ? toNum(sor.avg_sor_savings_bp, null) : null;
     const sorBps = liveSor !== null && liveSor > 0 ? liveSor : AUM_MODEL.sor_bps_model;
     const makerBps = (HL_BASE.taker_bp - HL_BASE.maker_bp) * AUM_MODEL.maker_shift;
-    const net = nettingPct(payload);
+    const net = commercial ? { pct: null } : nettingPct(payload);
     const netBps = net.pct !== null ? AUM_MODEL.baseline_bps * AUM_MODEL.netted_share * (Math.abs(net.pct) / 100) : 0;
     const rows = [
       { id: "sor", label: "Multi-venue SOR", bps: round(sorBps, 4), provenance: liveSor !== null && liveSor > 0 ? "LIVE" : "MODEL" },
       { id: "maker", label: "Maker discipline", bps: round(makerBps, 4), provenance: "MODEL" },
-      { id: "netting", label: "Center Book crossing", bps: round(netBps, 4), provenance: net.pct !== null ? "SNAPSHOT" : "STANDBY" },
     ];
+    if (!commercial) rows.push({ id: "netting", label: "Center Book crossing", bps: round(netBps, 4), provenance: net.pct !== null ? "SNAPSHOT" : "STANDBY" });
     rows.forEach(function (r) { r.usd = round((traded * r.bps) / 1e4, 2); });
     const totalBps = rows.reduce(function (acc, r) { return acc + r.bps; }, 0);
     return {
@@ -1334,6 +1341,7 @@
       total_bps: round(totalBps, 4),
       total_usd: round((traded * totalBps) / 1e4, 2),
       cost_reduction_pct: round((totalBps / AUM_MODEL.baseline_bps) * 100, 2),
+      commercial: commercial,
     };
   }
 
@@ -1357,16 +1365,19 @@
         );
       }).join("") +
       "</div>" +
-      '<p class="fos-prov">MODEL PROJECTION · not a guarantee · baseline, maker shift and netted share are model inputs; LIVE/SNAPSHOT rows read the latest SOR and pod-stack files.</p>'
+      (calc.commercial
+        ? '<p class="fos-prov">COMMERCIAL MODEL PROJECTION · not a guarantee · the all-taker baseline, SOR saving and maker shift are model inputs computed on this device; no internal execution data is used.</p>'
+        : '<p class="fos-prov">MODEL PROJECTION · not a guarantee · baseline, maker shift and netted share are model inputs; LIVE/SNAPSHOT rows read the latest SOR and pod-stack files.</p>')
     );
   }
 
-  function renderAumCalcHtml(payload, aumRaw) {
-    const calc = computeAumSavings(aumRaw, payload);
+  function renderAumCalcHtml(payload, aumRaw, opts) {
+    const commercial = !!(opts && opts.commercial);
+    const calc = computeAumSavings(aumRaw, payload, { commercial: commercial });
     const st = calc.state;
     return (
-      '<div class="fos-plate" data-fos-aum-calc="1" aria-label="AUM fee-compression calculator">' +
-      '<div class="fos-head"><h4 class="fos-title">AUM Fee-Compression &amp; Netting</h4></div>' +
+      '<div class="fos-plate" data-fos-aum-calc="1"' + (commercial ? ' data-fos-commercial="1"' : "") + ' aria-label="AUM fee-compression calculator">' +
+      '<div class="fos-head"><h4 class="fos-title">' + (commercial ? "AUM Fee-Compression Calculator" : "AUM Fee-Compression &amp; Netting") + "</h4>" + (commercial ? pill("COMMERCIAL MODEL", "info") : "") + "</div>" +
       '<div class="fos-seg" role="group" aria-label="AUM preset" data-fos-group="aum:aum_usd">' +
       AUM_PRESETS.map(function (v) {
         const on = v === st.aum_usd;
@@ -1381,38 +1392,91 @@
   }
 
   /* ------------------------------------------------------------------ 11. Edition 3 workspace: APEX TERMINAL */
-  function renderTerminalKpis(payload) {
-    const mids = liveMids(payload);
-    const coins = ["BTC", "ETH", "SOL"].filter(function (c) { return toNum(mids[c], null) !== null; });
+  /* The licensed edition's whole input: a public-market view of whatever the shell hands over. Only the R1 USD rate map and the
+     public stream (mids, 24h movers, funding and mark context) survive; internal snapshots (TCA, SOR plan, funding-carry verdicts,
+     pod-stack netting, MM quoting) and the stream's account, fill and alert parts are dropped before anything is drawn. */
+  function publicMarketPayload(payload) {
+    const rm = pickSnap(payload, "usd_rate_map");
     const s = streamOf(payload);
+    const pickNet = function (obj) {
+      if (!isObj(obj)) return {};
+      if (isObj(obj.mainnet)) return obj.mainnet;
+      return isObj(obj.testnet) ? {} : obj;
+    };
+    const midsAt = isObj(s.mids_at) ? toNum(s.mids_at.mainnet, null) : null;
+    const ctxAt = isObj(s.ctx_at) ? toNum(s.ctx_at.mainnet, null) : null;
+    return {
+      usd_rate_map: rm,
+      stream: {
+        mids: { mainnet: pickNet(s.mids) },
+        mids_at: { mainnet: midsAt },
+        ctx: { mainnet: pickNet(s.ctx) },
+        ctx_at: { mainnet: ctxAt },
+        movers24: isObj(s.movers24) ? { up: arr(s.movers24.up), down: arr(s.movers24.down) } : null,
+      },
+    };
+  }
+
+  /* Public funding and basis rows from the stream's mainnet context: hourly funding, annualised (x 8,760), and the mark's
+     basis against the live mid. Nothing is shown for a coin without a public funding print. */
+  function publicFundingRows(pub, limit) {
+    const s = streamOf(pub);
+    const ctx = isObj(s.ctx) && isObj(s.ctx.mainnet) ? s.ctx.mainnet : {};
+    const mids = liveMids(pub);
+    const rows = [];
+    Object.keys(ctx).forEach(function (coin) {
+      const c = ctx[coin];
+      if (!isObj(c)) return;
+      const fr = toNum(c.fr, null);
+      if (fr === null) return;
+      const mid = toNum(mids[coin], null);
+      const mark = toNum(c.mark, null);
+      const prev = toNum(c.prev, null);
+      rows.push({
+        coin: cleanText(coin, 24),
+        funding_1h_pct: fr * 100,
+        funding_apr_pct: fr * 24 * 365 * 100,
+        basis_bp: mid !== null && mid > 0 && mark !== null ? ((mark - mid) / mid) * 1e4 : null,
+        ch24_pct: mid !== null && prev !== null && prev > 0 ? (mid / prev - 1) * 100 : null,
+      });
+    });
+    rows.sort(function (a, b) { return Math.abs(b.funding_apr_pct) - Math.abs(a.funding_apr_pct); });
+    return rows.slice(0, limit || 8);
+  }
+
+  function renderTerminalKpis(payload, opts) {
+    const o = isObj(opts) ? opts : {};
+    const pub = publicMarketPayload(payload);
+    const mids = liveMids(pub);
+    const coins = ["BTC", "ETH", "SOL"].filter(function (c) { return toNum(mids[c], null) !== null; });
+    const s = streamOf(pub);
     const mv = isObj(s.movers24) ? s.movers24 : null;
     const top = mv && arr(mv.up).length && isObj(mv.up[0]) ? mv.up[0] : null;
     const pulseVal = coins.length ? coins.map(function (c) { return c + " " + fmtPx(mids[c]); }).slice(0, 1).join("") : "Awaiting";
     const pulseSub = coins.length
       ? coins.slice(1).map(function (c) { return c + " " + fmtPx(mids[c]); }).join(" · ") + (top ? (coins.length > 1 ? " · " : "") + "top 24h " + cleanText(top.coin, 16) + " " + fmtSigned(toNum(top.ch, 0) * 100, 1) + "%" : "")
       : "Live public stream not connected";
-    const rm = pickSnap(payload, "usd_rate_map");
+    const rm = pub.usd_rate_map;
     const rateOk = !!(rm && rm.feed_backed && toNum(rm.cheapest_borrow_apr_pct, null) !== null);
-    const sor = pickSnap(payload, "sor");
-    const sorOk = !!(sor && sor.available && toNum(sor.avg_sor_savings_bp, null) !== null);
-    const net = nettingPct(payload);
+    const fund = publicFundingRows(pub, 1)[0] || null;
+    const plan = computeAlgoPlan(o.algo);
     return (
       '<div class="fos-kpis" data-fos-terminal-kpis="1">' +
-      kpi("01", "Live market pulse", pulseVal, coins.length ? "ok" : "muted", pulseSub, coins.length ? "LIVE PUBLIC · Hyperliquid mainnet mids" : "") +
-      kpi("02", "Best USD borrow", rateOk ? fmtPct(rm.cheapest_borrow_apr_pct, 2) : "Standby", rateOk ? "ok" : "muted", rateOk ? cleanText(rm.cheapest_borrow_venue || "venue", 32) + " · " + cleanText(rm.cheapest_borrow_instrument || "", 32) : "Awaiting state/usd_rate_map.json", rateOk ? "LIVE SNAPSHOT · R1 USD rate map" : "") +
-      kpi("03", "Multi-venue SOR savings", sorOk ? fmtBp(sor.avg_sor_savings_bp, 2) : "Standby", sorOk ? "ok" : "muted", sorOk ? "vs best single venue" : "Awaiting state/sor_plan.json", sorOk ? "SNAPSHOT · SOR planner" : "") +
-      kpi("04", "Center Book netting", net.pct !== null ? "-" + fmtFixed(Math.abs(net.pct), 1) + "%" : "Standby", net.pct !== null ? "ok" : "muted", net.pct !== null ? "fee & spread drag reduction" : "Awaiting state/composable_pod_stack.json", net.pct !== null ? "SNAPSHOT · pod stack" : "") +
+      kpi("01", "Live market pulse", pulseVal, coins.length ? "ok" : "muted", pulseSub, coins.length ? "LIVE PUBLIC MARKET · Hyperliquid mainnet mids" : "") +
+      kpi("02", "Best USD borrow", rateOk ? fmtPct(rm.cheapest_borrow_apr_pct, 2) : "Standby", rateOk ? "ok" : "muted", rateOk ? cleanText(rm.cheapest_borrow_venue || "venue", 32) + " · " + cleanText(rm.cheapest_borrow_instrument || "", 32) : "Awaiting live market feed", rateOk ? "LIVE PUBLIC MARKET · R1 USD rate map" : "") +
+      kpi("03", "Public funding leader", fund ? fund.coin + " " + fmtSigned(fund.funding_apr_pct, 1) + "%" : "Standby", fund ? "ok" : "muted", fund ? "annualised · " + fmtSigned(fund.funding_1h_pct, 4) + "% per hour" : "Awaiting live market feed", fund ? "LIVE PUBLIC MARKET · Hyperliquid funding" : "") +
+      kpi("04", "Execution cost model", fmtSigned(-Math.abs(plan.savings_bps), 2) + " bp", "info", plan.algo.code + " " + fmtUsdCompact(plan.state.notional_usd) + " " + plan.state.asset + " · " + plan.state.horizon + " vs a market sweep", "COMMERCIAL MODEL · computed on this device") +
       "</div>"
     );
   }
 
   function renderRatesTableHtml(payload) {
-    const rm = pickSnap(payload, "usd_rate_map");
-    const fb = pickSnap(payload, "funding_basis");
+    const pub = publicMarketPayload(payload);
+    const rm = pub.usd_rate_map;
     const rateRows = rm && rm.feed_backed ? arr(rm.rows).filter(isObj).filter(function (r) { return isNum(r.borrow_apr_pct) || isNum(r.lend_carry_apr_pct); }).slice(0, 8) : [];
-    const opps = fb && fb.available ? arr(fb.top_opps).filter(isObj).slice(0, 4) : [];
-    if (!rateRows.length && !opps.length) {
-      return '<div class="fos-empty" data-fos-rates-empty="1">No live rates yet. The table fills from state/usd_rate_map.json and state/funding_basis.json; nothing is shown until a snapshot lands.</div>';
+    const fundRows = publicFundingRows(pub, 6);
+    if (!rateRows.length && !fundRows.length) {
+      return '<div class="fos-empty" data-fos-rates-empty="1">No live rates yet. Awaiting live market feed: USD borrow and lend rates and public funding appear here as they are read; nothing is estimated in their place.</div>';
     }
     let html = "";
     if (rateRows.length) {
@@ -1423,50 +1487,40 @@
         }).join("") +
         "</tbody></table></div>";
     }
-    if (opps.length) {
+    if (fundRows.length) {
       html +=
-        '<div class="fos-scroll"><table class="fos-table" data-fos-funding="1"><thead><tr><th>Funding carry</th><th>Net APR</th><th>Status</th></tr></thead><tbody>' +
-        opps.map(function (o) {
-          return '<tr><td class="fos-mono">' + esc(cleanText(o.symbol, 24)) + '</td><td class="n">' + esc(fmtPct(o.net_apr_pct, 1)) + "</td><td>" + pill(o.eligible ? "ELIGIBLE" : "WATCH", o.eligible ? "ok" : "warn") + "</td></tr>";
+        '<div class="fos-scroll"><table class="fos-table" data-fos-funding="1" data-fos-public-funding="1"><thead><tr><th>Public funding</th><th>Per hour</th><th>Annualised</th><th>Mark basis</th><th>24h</th></tr></thead><tbody>' +
+        fundRows.map(function (r) {
+          return '<tr><td class="fos-mono">' + esc(r.coin) + '</td><td class="n">' + esc(fmtSigned(r.funding_1h_pct, 4) + "%") + '</td><td class="n">' + esc(fmtSigned(r.funding_apr_pct, 1) + "%") + '</td><td class="n">' + esc(r.basis_bp === null ? "–" : fmtSigned(r.basis_bp, 1) + " bp") + '</td><td class="n">' + esc(r.ch24_pct === null ? "–" : fmtSigned(r.ch24_pct, 2) + "%") + "</td></tr>";
         }).join("") +
         "</tbody></table></div>";
     }
-    return html + '<p class="fos-prov">LIVE SNAPSHOT · R1 USD rate map + funding/basis engine · read-only</p>';
+    return html + '<p class="fos-prov">LIVE PUBLIC MARKET · R1 USD rate map + Hyperliquid public funding and mark context · read-only</p>';
   }
 
-  function renderTcaSummaryHtml(payload) {
-    const tca = pickSnap(payload, "tca");
-    if (!tca || !tca.available) {
-      return '<div class="fos-empty" data-fos-tca-empty="1">No TCA report yet. Slippage breakdown, venue grades and the 30-second markout guard appear when state/tca_report.json lands.</div>';
-    }
+  /* Pre-trade cost model (licensed): the execution-cost breakdown of the planned order and the client toxicity rule. A model on this
+     device; no fill, venue grade or shortfall of ours is read. */
+  function renderCostModelHtml(algoRaw) {
+    const plan = computeAlgoPlan(algoRaw);
     const parts = [
-      ["Delay", toNum(tca.delay_bp, null)],
-      ["Spread & impact", toNum(tca.spread_impact_bp, null)],
-      ["Fees", toNum(tca.fee_bp, null)],
+      ["Market impact", plan.impact_bps],
+      ["Fees", plan.fee_bps],
+      ["Spread", plan.spread_cost_bps],
     ];
     const maxV = parts.reduce(function (acc, p) { return Math.max(acc, Math.abs(p[1] || 0)); }, 0) || 1;
-    const mk = toNum(tca.avg_markout_30s_bp, null);
-    const venues = arr(tca.venues).filter(isObj).slice(0, 5);
     return (
       '<div class="fos-stats">' +
-      stat("Implementation shortfall", fmtBp(tca.total_is_bp, 2), "", String(toNum(tca.fill_count, 0)) + " fills") +
-      stat("Maker fill ratio", fmtPct(tca.maker_fill_ratio_pct, 1), "", "share of fills resting") +
-      stat("30s markout", mk !== null ? fmtSigned(mk, 2) + " bp" : "–", mk !== null && mk < -5 ? "crit" : "ok", "toxic below -5 bp") +
+      stat("Modelled all-in cost", fmtFixed(plan.total_cost_bps, 2) + " bp", "", plan.algo.code + " · " + fmtUsdCompact(plan.state.notional_usd) + " " + plan.state.asset) +
+      stat("Naive market sweep", fmtFixed(plan.sweep_cost_bps, 2) + " bp", "", "all-taker 5-min sweep") +
+      stat("Markout guard", "-5 bp", "ok", "client rule: pull or widen when toxic below -5 bp over 30 s") +
       "</div>" +
       '<div class="fos-bars">' +
       parts.map(function (p) {
-        const w = p[1] === null ? 0 : Math.min(100, (Math.abs(p[1]) / maxV) * 100);
-        return '<div class="fos-bar-row"><span>' + esc(p[0]) + '</span><span class="fos-bar-track"><span class="fos-bar-fill" style="width:' + esc(fmtSvg(w)) + '%"></span></span><span class="fos-mono">' + esc(fmtBp(p[1], 2)) + "</span></div>";
+        const w = Math.min(100, (Math.abs(p[1] || 0) / maxV) * 100);
+        return '<div class="fos-bar-row"><span>' + esc(p[0]) + '</span><span class="fos-bar-track"><span class="fos-bar-fill" style="width:' + esc(fmtSvg(w)) + '%"></span></span><span class="fos-mono">' + esc(fmtFixed(p[1], 2) + " bp") + "</span></div>";
       }).join("") +
       "</div>" +
-      (venues.length
-        ? '<div class="fos-scroll"><table class="fos-table" data-fos-tca-venues="1"><thead><tr><th>Venue</th><th>Fills</th><th>IS</th><th>Grade</th></tr></thead><tbody>' +
-          venues.map(function (v) {
-            return "<tr><td>" + esc(cleanText(v.venue, 32)) + '</td><td class="n">' + esc(String(toNum(v.fill_count, 0))) + '</td><td class="n">' + esc(fmtBp(v.total_is_bp, 2)) + "</td><td>" + pill(cleanText(v.best_exec_grade || "–", 8), "") + "</td></tr>";
-          }).join("") +
-          "</tbody></table></div>"
-        : "") +
-      '<p class="fos-prov">SNAPSHOT · state/tca_report.json · read-only</p>'
+      '<p class="fos-prov">COMMERCIAL MODEL · square-root impact on reference volume, public base-tier fees, half-spread model · computed on this device, no order sent</p>'
     );
   }
 
@@ -1510,14 +1564,15 @@
     const o = isObj(opts) ? opts : {};
     const fw = EDITIONS.terminal.firewallHides;
     const tab = normalizeLicensedTab(o.tab);
-    const ratesPanel = '<div class="fos-plate" data-fos-rates-panel="1"><div class="fos-head"><h4 class="fos-title">USD Borrow / Lend &amp; Funding</h4></div>' + renderRatesTableHtml(payload) + "</div>";
-    const tcaPanel = '<div class="fos-plate" data-fos-tca-panel="1"><div class="fos-head"><h4 class="fos-title">Execution TCA &amp; Toxicity Guard</h4></div>' + renderTcaSummaryHtml(payload) + "</div>";
+    const pub = publicMarketPayload(payload);           // the IP firewall: nothing internal is read below this line
+    const ratesPanel = '<div class="fos-plate" data-fos-rates-panel="1"><div class="fos-head"><h4 class="fos-title">USD Borrow / Lend &amp; Public Funding</h4>' + pill("LIVE PUBLIC MARKET", "ok") + "</div>" + renderRatesTableHtml(pub) + "</div>";
+    const tcaPanel = '<div class="fos-plate" data-fos-cost-model-panel="1"><div class="fos-head"><h4 class="fos-title">Pre-Trade Cost Model &amp; Toxicity Guard</h4>' + pill("COMMERCIAL MODEL", "info") + '</div><div data-fos-cost-model-body="1">' + renderCostModelHtml(o.algo) + "</div></div>";
     const costToolkit =
       '<section class="fos-plate" data-fos-cost-toolkit="1" aria-label="Cost-saving and capital-efficiency toolkit">' +
       '<div class="fos-head"><h3 class="fos-title"><span class="fos-idx">03 //</span> Cost-Saving &amp; Capital-Efficiency Toolkit</h3></div>' +
       '<div class="fos-grid-2">' +
       ratesPanel +
-      renderAumCalcHtml(payload, o.aum) +
+      renderAumCalcHtml(pub, o.aum, { commercial: true }) +
       "</div>" +
       tcaPanel +
       "</section>";
@@ -1539,7 +1594,7 @@
       "</div>" +
       '<div class="fos-console">' +
       '<div class="fos-head"><h2 class="fos-h1"><span class="fos-idx">03 //</span> ' + LICENSED_TAB_TITLES[tab] + "</h2>" + pill("Licensed", "accent") + "</div>" +
-      renderTerminalKpis(payload) +
+      renderTerminalKpis(pub, { algo: o.algo }) +
       "</div>" +
       body +
       '<details class="fos-deep-drawer" data-fos-firewall-scope="1"><summary>What the licensed edition never exposes</summary><div class="fos-deep-body"><ul class="fos-split-legend">' +
@@ -1612,50 +1667,72 @@
       try { notify(kind, st, detail || {}); } catch (e) { /* a consumer error never breaks the controls */ }
     }
 
-    function refreshMm() {
+    // A flash marks a settled change (a click, or a slider's "change"), never every pixel of a drag.
+    function refreshMm(quiet) {
       const m = computeMmQuote(st.mm, st.payload);
-      qsa(rootEl, "[data-fos-mm-output]").forEach(function (out) { out.innerHTML = renderMmOutputHtml(m); flash(out); });
+      qsa(rootEl, "[data-fos-mm-output]").forEach(function (out) { out.innerHTML = renderMmOutputHtml(m); if (!quiet) flash(out); });
       Object.keys(MM_LIMITS).forEach(function (k) { setReadout(rootEl, "mm:" + k, mmReadout(k, m.state[k])); });
     }
 
-    function refreshAlgo() {
+    function refreshAlgo(quiet) {
       const plan = computeAlgoPlan(st.algo);
-      qsa(rootEl, "[data-fos-algo-output]").forEach(function (out) { out.innerHTML = renderAlgoOutputHtml(plan); flash(out); });
+      qsa(rootEl, "[data-fos-algo-output]").forEach(function (out) { out.innerHTML = renderAlgoOutputHtml(plan); if (!quiet) flash(out); });
+      qsa(rootEl, "[data-fos-cost-model-body]").forEach(function (n) { n.innerHTML = renderCostModelHtml(st.algo); });
       qsa(rootEl, "[data-fos-algo-desc]").forEach(function (n) { n.textContent = plan.algo.code + ": " + plan.algo.desc; });
       setReadout(rootEl, "algo:notional_usd", fmtUsdCompact(plan.state.notional_usd));
     }
 
-    function refreshAum() {
-      const calc = computeAumSavings(st.aum, st.payload);
-      qsa(rootEl, "[data-fos-aum-output]").forEach(function (out) { out.innerHTML = renderAumOutputHtml(calc); flash(out); });
+    function refreshAum(quiet) {
+      const commercial = qsa(rootEl, '[data-fos-aum-calc][data-fos-commercial="1"]').length > 0;
+      const calc = computeAumSavings(st.aum, st.payload, { commercial: commercial });
+      qsa(rootEl, "[data-fos-aum-output]").forEach(function (out) { out.innerHTML = renderAumOutputHtml(calc); if (!quiet) flash(out); });
       setReadout(rootEl, "aum:aum_usd", fmtUsdCompact(calc.state.aum_usd));
       setReadout(rootEl, "aum:turnover_x", calc.state.turnover_x + "×");
       qsa(rootEl, 'input[data-aum-control="aum_usd"]').forEach(function (inp) { inp.value = String(calc.state.aum_usd); });
       syncPressed(rootEl, "data-aum-preset", calc.state.aum_usd);
     }
 
-    function applyControl(group, key, value) {
+    function applyControl(group, key, value, quiet) {
       if (group === "mm") {
         const next = Object.assign({}, st.mm);
         next[key] = value;
         st.mm = normalizeMmState(next);
         if (key === "symbol") syncPressed(rootEl, "data-value", st.mm.symbol, '[data-fos-group="mm:symbol"]');
-        refreshMm();
-        emit("mm", { key: key });
+        refreshMm(quiet);
+        emit("mm", { key: key, live: !!quiet });
       } else if (group === "algo") {
         const next = Object.assign({}, st.algo);
         next[key] = value;
         st.algo = normalizeAlgoState(next);
         if (key !== "notional_usd") syncPressed(rootEl, "data-value", st.algo[key], '[data-fos-group="algo:' + key + '"]');
-        refreshAlgo();
-        emit("algo", { key: key });
+        refreshAlgo(quiet);
+        emit("algo", { key: key, live: !!quiet });
       } else if (group === "aum") {
         const next = Object.assign({}, st.aum);
         next[key] = value;
         st.aum = normalizeAumState(next);
-        refreshAum();
-        emit("aum", { key: key });
+        refreshAum(quiet);
+        emit("aum", { key: key, live: !!quiet });
       }
+    }
+
+    /* Range drags fire "input" on every pixel: the newest value per control is applied once per animation frame (synchronously
+       where there is no requestAnimationFrame, as in a Node VM); the "change" at release applies at once and flashes. */
+    const rafFn = typeof root.requestAnimationFrame === "function" ? root.requestAnimationFrame.bind(root) : null;
+    const cafFn = typeof root.cancelAnimationFrame === "function" ? root.cancelAnimationFrame.bind(root) : null;
+    let pending = null;
+    let pendingFrame = 0;
+    function flushPending() {
+      pendingFrame = 0;
+      const p = pending;
+      pending = null;
+      if (p) Object.keys(p).forEach(function (k) { applyControl(p[k][0], p[k][1], p[k][2], true); });
+    }
+    function queueControl(group, key, value) {
+      if (!rafFn) { applyControl(group, key, value, true); return; }
+      pending = pending || {};
+      pending[group + ":" + key] = [group, key, value];
+      if (!pendingFrame) pendingFrame = rafFn(flushPending);
     }
 
     function onClick(ev) {
@@ -1684,27 +1761,41 @@
       }
     }
 
-    function onInput(ev) {
-      const t = ev && ev.target;
-      if (!t || typeof t.getAttribute !== "function") return;
-      if (t.getAttribute("data-value") !== null) return;
+    function controlOf(t) {
+      if (!t || typeof t.getAttribute !== "function") return null;
+      if (t.getAttribute("data-value") !== null) return null;
       const groups = ["mm", "algo", "aum"];
       for (let i = 0; i < groups.length; i++) {
         const key = t.getAttribute("data-" + groups[i] + "-control");
-        if (key) {
-          applyControl(groups[i], key, t.value);
-          return;
-        }
+        if (key) return [groups[i], key];
       }
+      return null;
+    }
+
+    function onInput(ev) {
+      const t = ev && ev.target;
+      const c = controlOf(t);
+      if (c) queueControl(c[0], c[1], t.value);
+    }
+
+    function onSettle(ev) {
+      const t = ev && ev.target;
+      const c = controlOf(t);
+      if (!c) return;
+      if (pending) { delete pending[c[0] + ":" + c[1]]; }
+      applyControl(c[0], c[1], t.value, false);
     }
 
     rootEl.addEventListener("click", onClick);
     rootEl.addEventListener("input", onInput);
-    rootEl.addEventListener("change", onInput);
+    rootEl.addEventListener("change", onSettle);
     function unbind() {
       rootEl.removeEventListener("click", onClick);
       rootEl.removeEventListener("input", onInput);
-      rootEl.removeEventListener("change", onInput);
+      rootEl.removeEventListener("change", onSettle);
+      if (pendingFrame && cafFn) cafFn(pendingFrame);
+      pendingFrame = 0;
+      pending = null;
       if (MOUNT_REGISTRY) MOUNT_REGISTRY.delete(rootEl);
     }
     if (MOUNT_REGISTRY) MOUNT_REGISTRY.set(rootEl, unbind);
@@ -1741,6 +1832,7 @@
     computeMmQuote: computeMmQuote,
     computeAlgoPlan: computeAlgoPlan,
     computeAumSavings: computeAumSavings,
+    publicMarketPayload: publicMarketPayload,
     scheduleWeights: scheduleWeights,
     bindInteractiveControls: bindInteractiveControls,
   });

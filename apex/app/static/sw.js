@@ -35,6 +35,19 @@ async function forget(req) {                                       // the PC ref
   try { const cache = await caches.open(SHELL); await cache.delete(req, { ignoreSearch: true, ignoreVary: true }); } catch (e) { }
 }
 
+// Wave 40-E: a newer ?v=<mtime> copy of a file replaces the older copies of the same file, so Cache Storage holds one copy per file
+// instead of growing by one with every release. Only versioned addresses are pruned; a cache without keys() is left as it is.
+async function pruneOlderVersions(cache, req) {
+  try {
+    const url = new URL(req.url);
+    if (!url.searchParams.has("v") || typeof cache.keys !== "function") return;
+    for (const k of await cache.keys()) {
+      const ku = new URL(typeof k === "string" ? k : k.url);
+      if (ku.origin === url.origin && ku.pathname === url.pathname && ku.search !== url.search && ku.searchParams.has("v")) await cache.delete(k);
+    }
+  } catch (e) { }
+}
+
 async function tellPages(id) {
   try { for (const c of await self.clients.matchAll({ type: "window" })) c.postMessage({ type: "apex-page-updated", id }); } catch (e) { }
 }
@@ -98,7 +111,7 @@ self.addEventListener("fetch", (e) => {
       const kept = await cache.match(req);                         // versioned scripts, styles, fonts, icons: kept copy first
       if (kept) return kept;
       const res = await fetch(req);
-      if (res.ok) cache.put(req, res.clone());
+      if (res.ok) Promise.resolve(cache.put(req, res.clone())).then(() => pruneOlderVersions(cache, req)).catch(() => {});
       else if (res.status === 401 || res.status === 403) await forget(req);
       return res;
     })());

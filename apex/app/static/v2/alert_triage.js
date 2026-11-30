@@ -15,7 +15,11 @@
        (health.refresh, a SAFE read-only action). It is never rendered for a viewer or in the
        licensed APEX TERMINAL edition, which also hides internal desk alerts behind its IP firewall.
      - The oscilloscope moves only on real ticks; with none it settles to a flat baseline. It draws one
-       static frame under prefers-reduced-motion and pauses while the page is hidden. */
+       static frame under prefers-reduced-motion and pauses while the page is hidden.
+     - Wave 40-E: once the energy decays the scope draws one resting frame and stops its animation loop
+       (zero idle GPU/CPU) until the next real tick; its stroke colour is read once and refreshed only when
+       the theme or edition changes; its backing store follows the canvas's real CSS box (never squashed).
+       The licensed edition's drawer never says how many internal alerts exist. */
 (function (root) {
   "use strict";
 
@@ -32,6 +36,7 @@
 
   const memSeen = new Set();
   const SCOPE = { samples: [], cap: 120, ticks: [], energy: 0, controllers: [] };
+  const SCOPE_IDLE_ENERGY = 0.02;            // below this the loop draws one resting frame and sleeps until the next tick
   const SCOPE_REGISTRY = typeof WeakMap === "function" ? new WeakMap() : null;
 
   /* ------------------------------------------------------------------ pure helpers */
@@ -498,7 +503,9 @@
       }).join("") +
       "</div>" +
       '<div role="tabpanel" data-fos-alert-panel="' + esc(tab) + '">' + panel + "</div>" +
-      (hidden > 0 ? '<p class="fos-prov" data-fos-firewall-hidden="1">' + esc(hidden + " internal desk alerts stay behind the licensed-edition IP firewall.") + "</p>" : "") +
+      (ed === "terminal"
+        ? '<p class="fos-prov" data-fos-firewall-scope-note="1">Commercial Terminal · Public Market Feed Status Only</p>'
+        : (hidden > 0 ? '<p class="fos-prov" data-fos-firewall-hidden="1">' + esc(hidden + " internal desk alerts stay behind the licensed-edition IP firewall.") + "</p>" : "")) +
       '<p class="fos-prov">' + esc("Source " + (t.source || "none") + " · money view " + mode.toUpperCase() + " · toasts fire only for fresh, relevant, non-simulated alerts") + "</p>" +
       "</section>"
     );
@@ -548,9 +555,11 @@
     try { s.removeItem(SEEN_KEY); } catch (e) { /* ignore */ }
   }
 
-  function shouldToastAlert(alertObj, moneyMode, seenSet) {
+  function shouldToastAlert(alertObj, moneyMode, seenSet, editionId) {
     const a = normalizeAlert(alertObj, null);
     if (!a) return false;
+    // The licensed edition toasts public market alerts at most: an internal desk, runner, account or system alert never does.
+    if (normEdition(editionId) === "terminal" && a.scope !== "market") return false;
     const set = seenSet && typeof seenSet.has === "function" ? seenSet : null;
     if ((set && set.has(a.id)) || storedSeenHas(a.id)) return false;
     if (a.stale || a.simulated) return false;
@@ -638,14 +647,11 @@
     try { ctx = canvasEl.getContext("2d"); } catch (e) { ctx = null; }
     if (!ctx) return inert;
     const doc = root.document || null;
-    const w = num(canvasEl.getAttribute ? canvasEl.getAttribute("width") : null) || 140;
-    const h = num(canvasEl.getAttribute ? canvasEl.getAttribute("height") : null) || 28;
-    const dpr = clamp(num(root.devicePixelRatio) || 1, 1, 2);
-    if (dpr !== 1) {
-      canvasEl.width = Math.round(w * dpr);
-      canvasEl.height = Math.round(h * dpr);
-      if (typeof ctx.setTransform === "function") ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
+    const attrW = num(canvasEl.getAttribute ? canvasEl.getAttribute("width") : null) || 140;
+    const attrH = num(canvasEl.getAttribute ? canvasEl.getAttribute("height") : null) || 28;
+    let w = attrW;
+    let h = attrH;
+    let laidOut = true;
     const raf = typeof root.requestAnimationFrame === "function" ? root.requestAnimationFrame.bind(root) : null;
     const caf = typeof root.cancelAnimationFrame === "function" ? root.cancelAnimationFrame.bind(root) : null;
     let reduced = prefersReducedMotion();
@@ -653,15 +659,37 @@
     let phase = 0;
     let lastReadout = 0;
     let alive = true;
+    let strokeColor = null;
 
+    /* The backing store follows the canvas's real CSS box (a phone or a narrow HUD may draw it narrower than its
+       140x28 attributes), so the trace is never squashed; a canvas with no layout box (hidden) is not drawn at all. */
+    function sizeToBox() {
+      const cw = num(canvasEl.clientWidth);
+      const ch = num(canvasEl.clientHeight);
+      const known = cw !== null || ch !== null;
+      laidOut = !known || (cw || 0) > 0 || (ch || 0) > 0;
+      w = cw !== null && cw > 0 ? cw : attrW;
+      h = ch !== null && ch > 0 ? ch : attrH;
+      const dpr = clamp(num(root.devicePixelRatio) || 1, 1, 2);
+      const pw = Math.round(w * dpr);
+      const ph = Math.round(h * dpr);
+      if (canvasEl.width !== pw) canvasEl.width = pw;
+      if (canvasEl.height !== ph) canvasEl.height = ph;
+      if (typeof ctx.setTransform === "function") ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    /* The stroke colour is resolved once, then again only when the theme, the edition or an inline style changes
+       (a MutationObserver), never once per frame. */
     function color() {
+      if (strokeColor) return strokeColor;
       try {
         const cs = root.getComputedStyle ? root.getComputedStyle(canvasEl) : null;
         const c = cs && cs.color ? cs.color : "";
-        return c || "#ff6a2b";
+        strokeColor = c || "#ff6a2b";
       } catch (e) {
-        return "#ff6a2b";
+        strokeColor = "#ff6a2b";
       }
+      return strokeColor;
     }
 
     function readout(force) {
@@ -675,12 +703,17 @@
 
     function drawOnce() {
       if (!alive) return;
-      drawScope(ctx, w, h, color(), phase);
+      if (laidOut) drawScope(ctx, w, h, color(), phase);
       readout(true);
     }
 
     function connected() {
       return canvasEl.isConnected !== false;
+    }
+
+    function sleep() {
+      controller.running = false;
+      frameId = 0;
     }
 
     function frame() {
@@ -690,6 +723,13 @@
       if (doc && doc.hidden) { controller.running = false; return; }
       phase += 0.16;
       SCOPE.energy *= 0.985;
+      if (SCOPE.energy < SCOPE_IDLE_ENERGY || !laidOut) {
+        // At rest (or with no box to draw into): one crisp resting frame, then the loop stops until the next tick.
+        SCOPE.energy = 0;
+        drawOnce();
+        sleep();
+        return;
+      }
       drawScope(ctx, w, h, color(), phase);
       readout(false);
       frameId = raf(frame);
@@ -699,6 +739,7 @@
       if (!alive) return;
       if (reduced || !raf) { controller.running = false; drawOnce(); return; }
       if (controller.running && frameId) return;
+      if (SCOPE.energy < SCOPE_IDLE_ENERGY || !laidOut) { drawOnce(); sleep(); return; }
       controller.running = true;
       frameId = raf(frame);
     }
@@ -714,6 +755,19 @@
       start();
     }
 
+    let ro = null;
+    let themeMo = null;
+    function onBox() {
+      if (!alive) return;
+      if (!connected()) { destroy(); return; }
+      sizeToBox();
+      if (!controller.running) drawOnce();
+    }
+    function onTheme() {
+      strokeColor = null;
+      if (alive && !controller.running) drawOnce();
+    }
+
     function destroy() {
       alive = false;
       controller.running = false;
@@ -721,6 +775,8 @@
       frameId = 0;
       if (doc && typeof doc.removeEventListener === "function") doc.removeEventListener("visibilitychange", onVisibility);
       if (mq && typeof mq.removeEventListener === "function") mq.removeEventListener("change", onMotionPref);
+      if (ro && typeof ro.disconnect === "function") ro.disconnect();
+      if (themeMo && typeof themeMo.disconnect === "function") themeMo.disconnect();
       SCOPE.controllers = SCOPE.controllers.filter(function (c) { return c !== controller; });
       if (SCOPE_REGISTRY) SCOPE_REGISTRY.delete(canvasEl);
     }
@@ -731,24 +787,39 @@
       onTick: function () {
         if (!alive) return;
         if (!connected()) { destroy(); return; }
-        if (!controller.running) drawOnce();
+        if (reduced || !raf) { drawOnce(); return; }
+        if (!controller.running) start();       // a real tick wakes the sleeping loop
         else readout(false);
       },
       redraw: drawOnce,
       destroy: destroy,
       isRunning: function () { return controller.running; },
       isReducedMotion: function () { return reduced; },
+      isIdle: function () { return !controller.running && !frameId; },
     };
 
+    sizeToBox();
     if (doc && typeof doc.addEventListener === "function") doc.addEventListener("visibilitychange", onVisibility);
     try {
       mq = root.matchMedia ? root.matchMedia("(prefers-reduced-motion: reduce)") : null;
       if (mq && typeof mq.addEventListener === "function") mq.addEventListener("change", onMotionPref);
     } catch (e) { mq = null; }
+    try {
+      if (typeof root.ResizeObserver === "function") { ro = new root.ResizeObserver(onBox); ro.observe(canvasEl); }
+    } catch (e) { ro = null; }
+    try {
+      if (typeof root.MutationObserver === "function" && doc) {
+        themeMo = new root.MutationObserver(onTheme);
+        if (doc.documentElement) themeMo.observe(doc.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-edition", "style"] });
+        if (doc.body) themeMo.observe(doc.body, { attributes: true, attributeFilter: ["data-edition", "data-theme"] });
+      }
+    } catch (e) { themeMo = null; }
     SCOPE.controllers.push(controller);
     if (SCOPE_REGISTRY) SCOPE_REGISTRY.set(canvasEl, controller);
     drawOnce();
-    start();
+    // The loop runs while ticks keep the energy up; the very first mount runs one settle pass so the trace eases in.
+    if (reduced || !raf) controller.running = false;
+    else if (SCOPE.energy >= SCOPE_IDLE_ENERGY || SCOPE.samples.length === 0) { controller.running = true; frameId = raf(frame); }
     return controller;
   }
 
