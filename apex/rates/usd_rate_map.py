@@ -40,6 +40,7 @@ PAPER_SHADOW_ONLY: bool = True
 LIVE_ORDER_CAPABLE: bool = False
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 SCHEMA: str = "apex.usd_rate_map.v1"
+WAVE33_DESK_FUSED: bool = True  # Wave 33-G opt-in cross-fusion (apply_wave33_desk_fusion); legacy paths unchanged
 
 # --------------------------------------------------------------------------- constants
 _CALC_CTX = Context(prec=50)
@@ -1511,6 +1512,328 @@ def allocate_sleeve_financing(
         margin_buffer_breached=margin_breached,
         stress_regime=regime,
     )
+
+
+# --------------------------------------------------------------------------- Wave 33-G desk fusion
+# Opt-in cross-wiring of the Rate Desk with the Wave 31-F Collateral Stacking engine
+# (jump-rate kink convexity + 5-sigma depeg buffer, Drift hard-blocked) and the R2
+# box-stress gate broadcast to every master sub-desk. Pure, offline, exact Decimal.
+WAVE33_FUSION_SCHEMA: str = "apex.usd_rate_map.wave33g_fusion.v1"
+WAVE33_BROADCAST_DESKS: tuple[str, ...] = ("rates", "sessions", "liq_desk", "meme_desk", "ground_truth")
+W33_DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_W33_DRIFT_TOKENS: frozenset[str] = frozenset({"drift", "driftv2", "driftprotocol"})
+_W33_RISK_REDUCTION_ACTIONS: frozenset[str] = frozenset({
+    "HALT", "FLATTEN", "REDUCE", "REDUCE_ONLY", "CLOSE", "EMERGENCY_CLOSE", "DELEVER", "CUT",
+})
+# Collateral-stacking gates mirrored from apex/collateral_stacking_engine.py (Wave 31-F)
+CS_TAIL_HAZARD_WEIGHT = Decimal("0.10")         # 1-in-10yr amortization of the 5-sigma depeg shock
+CS_MIN_SAFETY_CUSHION = Decimal("0.01")         # >= 100 bp liquidation buffer left AFTER a 5-sigma depeg
+CS_MAX_5SIGMA_DEPEG = Decimal("0.20")           # 5-sigma depeg shock above 20% is refused outright
+CS_MAX_UTILIZATION = Decimal("0.95")            # >= 95% pool utilization is a liquidity crunch
+CS_DEFAULT_KINK_PENALTY_WEIGHT = Decimal("0.05")
+_FIVE = Decimal("5")
+_BPS_PER_PCT = Decimal("100")
+
+
+def w33_is_drift_reference(value: Any) -> bool:
+    """True when an identifier names Drift / Drift V2 or carries the Drift program id."""
+    if not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if W33_DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    return any(tok in _W33_DRIFT_TOKENS for tok in re.split(r"[^a-z0-9]+", norm))
+
+
+def _w33_risk_reduction(action: Any, reduce_only: Any) -> str | None:
+    """Normalized risk-reduction intent, or None for risk-increasing requests."""
+    if type(reduce_only) is not bool:
+        raise RateDeskValidationError("INVALID_REDUCE_ONLY", "reduce_only must be a strict bool")
+    if action is not None and not isinstance(action, str):
+        raise RateDeskValidationError("INVALID_ACTION", "action must be a str or None")
+    act = (action or "").strip().upper()
+    if act in _W33_RISK_REDUCTION_ACTIONS:
+        return act
+    return "REDUCE_ONLY" if reduce_only else None
+
+
+def _w33_unit(value: Any, *, name: str) -> Decimal:
+    return _require_decimal(value, name=name, allow_zero=True, allow_negative=False, max_abs=_ONE)
+
+
+@dataclass(frozen=True)
+class Wave33CollateralLeg:
+    """One yield-bearing collateral leg (APRs in %/yr; utilization, LTVs and sigma as fractions)."""
+
+    leg_id: str
+    protocol: str
+    base_yield_apr_pct: Decimal | int | str
+    weight: Decimal | int | str
+    utilization: Decimal | int | str
+    kink_utilization: Decimal | int | str
+    base_rate_apr_pct: Decimal | int | str
+    slope1_apr_pct: Decimal | int | str
+    slope2_apr_pct: Decimal | int | str
+    depeg_sigma: Decimal | int | str
+    effective_ltv: Decimal | int | str
+    liquidation_ltv: Decimal | int | str
+    ts_ms: int
+    convexity_gamma: Decimal | int | str = Decimal("0")
+    borrow_exposure_ratio: Decimal | int | str = Decimal("0")
+    kink_penalty_weight: Decimal | int | str = CS_DEFAULT_KINK_PENALTY_WEIGHT
+    is_delta_neutral: bool = True
+
+
+def w33_jump_rate_borrow_apr_pct(
+    utilization: Decimal,
+    *,
+    kink_utilization: Decimal,
+    base_rate_apr_pct: Decimal,
+    slope1_apr_pct: Decimal,
+    slope2_apr_pct: Decimal,
+    convexity_gamma: Decimal,
+) -> Decimal:
+    """Exact Aave/Kamino/Morpho jump-rate curve with convex excess above the utilization kink."""
+    with localcontext(_CALC_CTX):
+        if utilization <= kink_utilization:
+            return base_rate_apr_pct + slope1_apr_pct * (utilization / kink_utilization)
+        excess = (utilization - kink_utilization) / (_ONE - kink_utilization)
+        return (
+            base_rate_apr_pct
+            + slope1_apr_pct
+            + slope2_apr_pct * excess
+            + convexity_gamma * slope2_apr_pct * excess * excess
+        )
+
+
+def evaluate_wave33_collateral_leg(
+    leg: Wave33CollateralLeg | Mapping[str, Any],
+    *,
+    now_ms: int,
+    allow_new_borrowing: bool,
+    max_age_ms: int = DEFAULT_MAX_QUOTE_AGE_MS,
+) -> dict[str, Any]:
+    """Collateral Stacking effective net yield for one leg, gated by the 5-sigma depeg buffer.
+
+    ``effective_net_yield = base_yield - (exposure * r(u) + penalty * kink_surcharge)
+    - hazard_weight * 5 * depeg_sigma``; Drift is refused before any other check.
+    """
+    if isinstance(leg, Mapping):
+        try:
+            leg = Wave33CollateralLeg(**leg)
+        except TypeError as exc:
+            raise RateDeskValidationError("INVALID_COLLATERAL_LEG", f"invalid collateral leg: {exc}") from None
+    if not isinstance(leg, Wave33CollateralLeg):
+        raise RateDeskValidationError("INVALID_COLLATERAL_LEG", "leg must be Wave33CollateralLeg or mapping")
+    if w33_is_drift_reference(leg.leg_id) or w33_is_drift_reference(leg.protocol):
+        raise RateDeskValidationError("DRIFT_PROTOCOL_HARD_BLOCKED", "Drift collateral legs are hard-blocked")
+    leg_id = _require_ident(leg.leg_id, name="leg_id")
+    protocol = _require_ident(leg.protocol, name="protocol")
+    if type(leg.is_delta_neutral) is not bool:
+        raise RateDeskValidationError("BOOL_REQUIRED", "is_delta_neutral must be a strict bool")
+    _validate_timestamp(leg.ts_ms, now_ms=now_ms, max_age_ms=max_age_ms, name=f"{leg_id}.ts_ms")
+    base_yield = _require_decimal(leg.base_yield_apr_pct, name="base_yield_apr_pct", allow_negative=True)
+    weight = _w33_unit(leg.weight, name="weight")
+    u = _w33_unit(leg.utilization, name="utilization")
+    kink = _w33_unit(leg.kink_utilization, name="kink_utilization")
+    if not (Decimal("0.01") <= kink <= Decimal("0.99")):
+        raise RateDeskValidationError("INVALID_KINK", "kink_utilization must lie in [0.01, 0.99]")
+    base_rate = _require_decimal(leg.base_rate_apr_pct, name="base_rate_apr_pct")
+    slope1 = _require_decimal(leg.slope1_apr_pct, name="slope1_apr_pct")
+    slope2 = _require_decimal(leg.slope2_apr_pct, name="slope2_apr_pct")
+    gamma = _require_decimal(leg.convexity_gamma, name="convexity_gamma")
+    exposure = _w33_unit(leg.borrow_exposure_ratio, name="borrow_exposure_ratio")
+    penalty_w = _w33_unit(leg.kink_penalty_weight, name="kink_penalty_weight")
+    sigma = _require_decimal(leg.depeg_sigma, name="depeg_sigma", max_abs=_HALF)
+    eff_ltv = _w33_unit(leg.effective_ltv, name="effective_ltv")
+    liq_ltv = _require_decimal(leg.liquidation_ltv, name="liquidation_ltv", allow_zero=False, max_abs=_ONE)
+
+    with localcontext(_CALC_CTX):
+        r_u = w33_jump_rate_borrow_apr_pct(
+            u, kink_utilization=kink, base_rate_apr_pct=base_rate,
+            slope1_apr_pct=slope1, slope2_apr_pct=slope2, convexity_gamma=gamma,
+        )
+        r_kink = base_rate + slope1
+        surcharge = r_u - r_kink if r_u > r_kink else _ZERO
+        borrow_cost = exposure * r_u + penalty_w * surcharge
+        five_sigma = _FIVE * sigma
+        tail_reserve = CS_TAIL_HAZARD_WEIGHT * five_sigma * _HUNDRED
+        net_yield = base_yield - borrow_cost - tail_reserve
+        if eff_ltv == _ZERO:
+            liq_buffer = _ONE
+        elif eff_ltv >= liq_ltv:
+            liq_buffer = _ZERO
+        else:
+            liq_buffer = _ONE - eff_ltv / liq_ltv
+        surplus = liq_buffer - five_sigma
+
+    reasons: list[str] = []
+    if not leg.is_delta_neutral:
+        reasons.append("UNHEDGED_DIRECTIONAL_RISK")
+    if five_sigma > CS_MAX_5SIGMA_DEPEG:
+        reasons.append("EXCESSIVE_5SIGMA_DEPEG_RISK")
+    if surplus < CS_MIN_SAFETY_CUSHION:
+        reasons.append("INSUFFICIENT_5SIGMA_DEPEG_BUFFER")
+    if u >= CS_MAX_UTILIZATION:
+        reasons.append("UTILIZATION_LIQUIDITY_CRUNCH")
+    if exposure > _ZERO and not allow_new_borrowing:
+        reasons.append("R2_BOX_STRESS_BORROW_LOCK")
+    if net_yield <= _ZERO:
+        reasons.append("NON_POSITIVE_EFFECTIVE_NET_YIELD")
+    return {
+        "leg_id": leg_id,
+        "protocol": protocol,
+        "weight": weight,
+        "jump_rate_borrow_apr_pct": r_u,
+        "kink_surcharge_apr_pct": surcharge,
+        "above_kink": u > kink,
+        "borrow_cost_apr_pct": borrow_cost,
+        "five_sigma_depeg_shock": five_sigma,
+        "tail_depeg_reserve_apr_pct": tail_reserve,
+        "liquidation_buffer": liq_buffer,
+        "buffer_surplus_after_5sigma": surplus,
+        "effective_net_yield_apr_pct": net_yield,
+        "eligible": not reasons,
+        "reject_reasons": tuple(reasons),
+    }
+
+
+def _w33_leg_to_dict(row: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in row.items():
+        if isinstance(val, Decimal):
+            out[key] = str(_q6(val))
+        elif isinstance(val, tuple):
+            out[key] = list(val)
+        else:
+            out[key] = val
+    return out
+
+
+def apply_wave33_desk_fusion(
+    *,
+    now_ms: int,
+    tbill_apr_pct: Decimal | int | str | None,
+    box_mid_apr_pct: Decimal | int | str | None = None,
+    box_quotes: Sequence[BoxSpreadQuote] = (),
+    collateral_legs: Sequence[Wave33CollateralLeg | Mapping[str, Any]] = (),
+    max_age_ms: int = DEFAULT_MAX_QUOTE_AGE_MS,
+    action: str | None = None,
+    reduce_only: bool = False,
+) -> dict[str, Any]:
+    """Wave 33-G Rate Desk fusion: Collateral Stacking yield boost x R2 box-stress broadcast.
+
+    1. Every box quote is priced through ``price_european_box_spread`` (European-only;
+       American legs raise ``AmericanOptionRejectedError``). The stress gate uses the
+       HIGHEST box rate seen (most conservative), so one stressed venue de-levers all desks.
+    2. The R2 regime (``>= 100 bp`` STRESS, ``>= 130 bp`` CRISIS, missing benchmark
+       ``UNKNOWN_FAIL_CLOSED``) is broadcast as one leverage multiplier to all five master
+       sub-desks plus the legacy APEX sleeves; borrow-financed collateral legs are locked
+       whenever the gate forbids new borrowing.
+    3. Collateral legs add ``weight * effective_net_yield`` (bp/yr) only when they pass the
+       5-sigma depeg buffer, utilization crunch, delta-neutral, and positive-yield gates.
+    Risk reductions (``reduce_only`` / ``HALT`` / ``FLATTEN`` ...) return before any other
+    validation and are never blocked or scaled.
+    """
+    reduction = _w33_risk_reduction(action, reduce_only)
+    base = {
+        "schema": WAVE33_FUSION_SCHEMA,
+        "wave": "33-G",
+        "desk": "rates",
+        "wave33_desk_fused": WAVE33_DESK_FUSED,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+    }
+    if reduction is not None:
+        out = {
+            **base,
+            "action": reduction,
+            "risk_reduction_immune": True,
+            "blocked": False,
+            "size_multiplier": "1",
+            "reason": "RISK_REDUCTION_NEVER_BLOCKED",
+        }
+        out["fusion_sha256"] = _sha256_canonical(out)
+        return out
+
+    now = _require_int(now_ms, name="now_ms", min_val=1)
+    max_age = _require_int(max_age_ms, name="max_age_ms", min_val=0)
+    if isinstance(box_quotes, (str, bytes)) or isinstance(collateral_legs, (str, bytes)):
+        raise RateDeskValidationError("INVALID_SEQUENCE", "box_quotes / collateral_legs must be sequences")
+
+    priced = [price_european_box_spread(q, now_ms=now, max_age_ms=max_age) for q in box_quotes]
+    box_rates = [r.mid_apr_simple_pct for r in priced]
+    if box_mid_apr_pct is not None:
+        box_rates.append(_require_decimal(box_mid_apr_pct, name="box_mid_apr_pct", allow_negative=True))
+    stress_box = max(box_rates) if box_rates else None
+    stress = evaluate_box_stress_gate(
+        box_mid_apr_pct=stress_box,
+        tbill_apr_pct=tbill_apr_pct,
+        active_sleeves=DEFAULT_APEX_SLEEVES + WAVE33_BROADCAST_DESKS,
+    )
+
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    total_weight = _ZERO
+    boost_bps = _ZERO
+    for raw in collateral_legs:
+        row = evaluate_wave33_collateral_leg(
+            raw, now_ms=now, allow_new_borrowing=stress.allow_new_borrowing, max_age_ms=max_age,
+        )
+        if row["leg_id"] in seen:
+            raise RateDeskValidationError("DUPLICATE_LEG_ID", f"duplicate collateral leg {row['leg_id']!r}")
+        seen.add(row["leg_id"])
+        with localcontext(_CALC_CTX):
+            total_weight += row["weight"]
+            if row["eligible"]:
+                boost_bps += row["weight"] * row["effective_net_yield_apr_pct"] * _BPS_PER_PCT
+        rows.append(row)
+    if total_weight > _ONE:
+        raise RateDeskValidationError("WEIGHT_CONSERVATION_VIOLATED", f"collateral weights sum to {total_weight} > 1")
+
+    if stress.regime == "CRISIS":
+        decision = "CRISIS_DELEVER_LEND_INTO_SPIKE"
+    elif stress.regime == "STRESS":
+        decision = "STRESS_DELEVER_BLOCK_NEW_BORROW"
+    elif stress.regime == "UNKNOWN_FAIL_CLOSED":
+        decision = "FAIL_CLOSED_NO_BENCHMARK"
+    elif boost_bps > _ZERO:
+        decision = "STACK_COLLATERAL"
+    else:
+        decision = "HOLD_IDLE_NO_ELIGIBLE_COLLATERAL"
+
+    out = {
+        **base,
+        "action": decision,
+        "risk_reduction_immune": False,
+        "blocked": False,
+        "now_ms": now,
+        "european_only_enforced": True,
+        "box_quotes_priced": len(priced),
+        "stress_box_apr_pct": str(_q6(stress_box)) if stress_box is not None else None,
+        "r2_box_stress": stress.to_dict(),
+        "multi_desk_broadcast": {
+            "regime": stress.regime,
+            "allow_new_borrowing": stress.allow_new_borrowing,
+            "lend_into_spike": stress.lend_into_spike,
+            "desk_multipliers": {d: str(stress.per_sleeve_multipliers[d]) for d in WAVE33_BROADCAST_DESKS},
+            "sleeve_multipliers": {s: str(stress.per_sleeve_multipliers[s]) for s in DEFAULT_APEX_SLEEVES},
+        },
+        "collateral_stacking": {
+            "legs": [_w33_leg_to_dict(r) for r in rows],
+            "eligible_leg_count": sum(1 for r in rows if r["eligible"]),
+            "total_weight": str(_q6(total_weight)),
+            "idle_weight": str(_q6(_ONE - total_weight)),
+            "yield_boost_bps_per_yr": str(_q4(boost_bps)),
+            "drift_hard_blocked": True,
+        },
+        "size_multiplier": str(stress.sleeve_leverage_multiplier),
+    }
+    out["fusion_sha256"] = _sha256_canonical(out)
+    return out
 
 
 # --------------------------------------------------------------------------- offline sample & CLI

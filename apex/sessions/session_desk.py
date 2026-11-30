@@ -52,6 +52,7 @@ PAPER_SHADOW_ONLY: bool = True
 LIVE_ORDER_CAPABLE: bool = False
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 SCHEMA: str = "apex.session_desk.v1"
+WAVE33_DESK_FUSED: bool = True  # Wave 33-G opt-in cross-fusion (apply_wave33_desk_fusion); legacy paths unchanged
 
 # --------------------------------------------------------------------------- constants
 _CALC_CTX = Context(prec=50)
@@ -1669,6 +1670,254 @@ def run_s2_tug_of_war(
         },
         "causality_proof": causality,
     }
+
+
+# --------------------------------------------------------------------------- Wave 33-G desk fusion
+# Opt-in cross-wiring of S1/S2/S3 with the Wave 31-A BOCPD regime alerts and the
+# Wave 32-B Hyperliquid Cancel-Priority + HIP-3 Growth Mode fee edges. Pure, offline,
+# exact Decimal; MT5 is demo-only and every risk reduction passes through untouched.
+WAVE33_FUSION_SCHEMA: str = "apex.session_desk.wave33g_fusion.v1"
+HIP3_GROWTH_MODE_DISCOUNT = Decimal("0.90")         # Growth Mode cuts HIP-3 builder fees by 90%
+HL_CANCEL_PRIORITY_MAX_RTT_MS: int = 40             # cancels land ahead of takers only within this RTT
+W33_DEFAULT_REGIME_MAX_AGE_MS: int = 3_600_000
+W33_SESSION_LEGS: Mapping[str, int] = {"S1_OVERNIGHT": 1, "S2_TUG_OF_WAR": 2, "S3_CRYPTO_SESSION": 1}
+W33_SESSION_VENUES: Mapping[str, frozenset[str]] = {
+    "S1_OVERNIGHT": frozenset({"hl_xyz", "mt5_demo"}),
+    "S2_TUG_OF_WAR": frozenset({"hl_xyz", "mt5_demo"}),
+    "S3_CRYPTO_SESSION": frozenset({"hyperliquid", "hl_xyz"}),
+}
+W33_BOCPD_STATES: frozenset[str] = frozenset({
+    "STABLE", "TRANSITION_WATCH", "CHANGEPOINT_TRIGGER", "POST_SHOCK_STABILIZING", "UNDETERMINED",
+})
+W33_BOCPD_FIXED_MULTIPLIERS: Mapping[str, Decimal] = {
+    "STABLE": Decimal("1.00"),
+    "POST_SHOCK_STABILIZING": Decimal("0.50"),
+    "CHANGEPOINT_TRIGGER": Decimal("0.15"),    # apex/bocpd_conformal_engine.py MIN_SIZE_MULTIPLIER
+    "UNDETERMINED": Decimal("0"),              # fail closed: no new session risk without a regime read
+}
+W33_TRANSITION_WATCH_FLOOR = Decimal("0.50")
+_W33_RISK_REDUCTION_ACTIONS: frozenset[str] = frozenset({
+    "HALT", "FLATTEN", "REDUCE", "REDUCE_ONLY", "CLOSE", "EMERGENCY_CLOSE", "DELEVER", "CUT",
+})
+_W33_LIQUIDITY = frozenset({"MAKER", "TAKER"})
+
+
+def _w33_verify_growth_mode_table() -> None:
+    """The Growth Mode tier must equal the standard HIP-3 tier cut by exactly 90%."""
+    keep = _ONE - HIP3_GROWTH_MODE_DISCOUNT
+    if (XYZ_STANDARD_MAKER_BP * keep != XYZ_GROWTH_MAKER_BP
+            or XYZ_STANDARD_TAKER_BP * keep != XYZ_GROWTH_TAKER_BP):
+        raise SessionDeskValidationError("GROWTH_MODE_TABLE_DRIFT", "HIP-3 Growth Mode fees no longer equal standard x 10%")
+
+
+_w33_verify_growth_mode_table()
+
+
+def _q4(value: Decimal) -> Decimal:
+    return value.quantize(_Q4, rounding=ROUND_HALF_EVEN)
+
+
+def _w33_risk_reduction(action: Any, reduce_only: Any) -> Optional[str]:
+    if type(reduce_only) is not bool:
+        raise SessionDeskValidationError("INVALID_REDUCE_ONLY", "reduce_only must be a strict bool")
+    if action is not None and not isinstance(action, str):
+        raise SessionDeskValidationError("INVALID_ACTION", "action must be a str or None")
+    act = (action or "").strip().upper()
+    if act in _W33_RISK_REDUCTION_ACTIONS:
+        return act
+    return "REDUCE_ONLY" if reduce_only else None
+
+
+def _w33_int(value: Any, *, name: str, min_val: int = 0, max_val: int = 253_402_300_799_999) -> int:
+    if type(value) is not int:
+        raise SessionDeskValidationError("INVALID_INT", f"{name} must be an exact int")
+    if value < min_val or value > max_val:
+        raise SessionDeskValidationError("INT_OUT_OF_RANGE", f"{name}={value} outside [{min_val}, {max_val}]")
+    return value
+
+
+def _w33_label(value: Any, *, name: str, allowed: Iterable[str]) -> str:
+    if not isinstance(value, str):
+        raise SessionDeskValidationError("INVALID_LABEL", f"{name} must be a str")
+    norm = value.strip()
+    if norm not in allowed:
+        raise SessionDeskValidationError("INVALID_LABEL", f"{name}={value!r} not in {sorted(allowed)}")
+    return norm
+
+
+def assert_wave33_mt5_demo_only(account_mode: Any, *, server_name: Optional[str] = None) -> None:
+    """MT5 is tester/demo only: any non-DEMO account or non-demo server fails closed."""
+    if not isinstance(account_mode, str) or account_mode.strip().upper() != "DEMO":
+        raise SessionDeskValidationError("MT5_LIVE_BLOCKED", f"MT5 account_mode={account_mode!r}; DEMO only")
+    if server_name is not None and (not isinstance(server_name, str) or "demo" not in server_name.lower()):
+        raise SessionDeskValidationError("MT5_LIVE_BLOCKED", "MT5 server must be a demo server")
+
+
+def w33_bocpd_session_multiplier(state: str, changepoint_prob: Decimal) -> Decimal:
+    """Session-regime break scaling from a BOCPD read (multiplier in [0, 1])."""
+    if state == "TRANSITION_WATCH":
+        with localcontext(_CALC_CTX):
+            return max(W33_TRANSITION_WATCH_FLOOR, _ONE - changepoint_prob)
+    return W33_BOCPD_FIXED_MULTIPLIERS[state]
+
+
+def w33_session_fee_bp(venue: str, fee_tier: str, liquidity: str) -> Decimal:
+    """Exact per-leg exchange fee (bp) for a session-desk venue, tier and liquidity side."""
+    maker = liquidity == "MAKER"
+    if venue == "hl_xyz":
+        standard = XYZ_STANDARD_MAKER_BP if maker else XYZ_STANDARD_TAKER_BP
+        if fee_tier == "GROWTH":
+            with localcontext(_CALC_CTX):
+                return standard * (_ONE - HIP3_GROWTH_MODE_DISCOUNT)
+        return standard
+    if venue == "hyperliquid":
+        if fee_tier == "GROWTH":
+            raise SessionDeskValidationError("GROWTH_MODE_NOT_ON_CORE_PERPS", "Growth Mode applies to HIP-3 markets only")
+        return HL_MAKER_SIDE_BP if maker else HL_TAKER_SIDE_BP
+    return _ZERO  # mt5_demo: no exchange fee; the CFD spread arrives through slippage_bp
+
+
+def _w33_cycle_cost_bp(
+    *, venue: str, fee_tier: str, entry_liquidity: str, exit_liquidity: str, legs: int,
+    slippage_bp: Decimal, funding_drag_bp: Decimal, cancel_priority: bool,
+) -> Tuple[Decimal, Decimal, Decimal]:
+    """(cycle cost, exchange fees, maker adverse-selection stress) for one session cycle."""
+    with localcontext(_CALC_CTX):
+        fees = w33_session_fee_bp(venue, fee_tier, entry_liquidity) + w33_session_fee_bp(venue, fee_tier, exit_liquidity)
+        maker_legs = (entry_liquidity == "MAKER") + (exit_liquidity == "MAKER")
+        adverse = _ZERO if cancel_priority else MAKER_VIP_ADVERSE_STRESS_BP * maker_legs
+        per_leg = fees + 2 * slippage_bp + adverse
+        return legs * per_leg + funding_drag_bp, legs * fees, legs * adverse
+
+
+def apply_wave33_desk_fusion(
+    *,
+    session: str,
+    venue: str,
+    gross_edge_bp: Decimal | int | str,
+    now_ms: int,
+    regime_state: str,
+    changepoint_prob: Decimal | int | str,
+    regime_ts_ms: int,
+    fee_tier: str = "GROWTH",
+    entry_liquidity: str = "MAKER",
+    exit_liquidity: str = "MAKER",
+    slippage_bp: Decimal | int | str = Decimal("0"),
+    funding_drag_bp: Decimal | int | str = Decimal("0"),
+    cancel_rtt_ms: Optional[int] = None,
+    r2_desk_multiplier: Decimal | int | str = Decimal("1"),
+    regime_max_age_ms: int = W33_DEFAULT_REGIME_MAX_AGE_MS,
+    mt5_account_mode: Optional[str] = None,
+    mt5_server: Optional[str] = None,
+    action: Optional[str] = None,
+    reduce_only: bool = False,
+) -> Dict[str, Any]:
+    """Wave 33-G Session Desk fusion: exact net-of-fee breakeven x BOCPD session-regime scaling.
+
+    Cycle cost (bp) = legs x (entry fee + exit fee + 2 x slippage + maker adverse stress)
+    + funding drag, with ``legs = 2`` for the S2 tug of war (long overnight + short
+    intraday) and 1 for S1/S3. HIP-3 (``hl_xyz``) fees are the standard tier cut by the
+    90% Growth Mode discount; a maker leg carries the 1 bp adverse-selection stress unless
+    the HL Cancel-Priority RTT is within 40 ms. Entry needs a positive net edge at BOTH 1x
+    and 2x cost (the registered pass bar); the size multiplier is the BOCPD multiplier times
+    the R2 box-stress desk multiplier. MT5 is demo-only; risk reductions are never blocked.
+    """
+    reduction = _w33_risk_reduction(action, reduce_only)
+    base = {
+        "schema": WAVE33_FUSION_SCHEMA,
+        "wave": "33-G",
+        "desk": "sessions",
+        "wave33_desk_fused": WAVE33_DESK_FUSED,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+    }
+    if reduction is not None:
+        out = {**base, "action": reduction, "risk_reduction_immune": True, "blocked": False,
+               "size_multiplier": "1", "reason": "RISK_REDUCTION_NEVER_BLOCKED"}
+        out["fusion_sha256"] = _canonical_sha256(out)
+        return out
+
+    sess = _w33_label(session, name="session", allowed=W33_SESSION_LEGS)
+    if isinstance(venue, str) and venue.strip().lower().startswith("mt5") and venue.strip() != "mt5_demo":
+        raise SessionDeskValidationError("MT5_LIVE_BLOCKED", f"venue={venue!r}; MT5 is demo-only (mt5_demo)")
+    ven = _w33_label(venue, name="venue", allowed=W33_SESSION_VENUES[sess])
+    if ven == "mt5_demo":
+        assert_wave33_mt5_demo_only(mt5_account_mode, server_name=mt5_server)
+    tier = _w33_label(fee_tier, name="fee_tier", allowed=("GROWTH", "STANDARD"))
+    entry_liq = _w33_label(entry_liquidity, name="entry_liquidity", allowed=_W33_LIQUIDITY)
+    exit_liq = _w33_label(exit_liquidity, name="exit_liquidity", allowed=_W33_LIQUIDITY)
+    gross = _require_decimal(gross_edge_bp, name="gross_edge_bp", allow_negative=True)
+    slip = _require_decimal(slippage_bp, name="slippage_bp")
+    funding = _require_decimal(funding_drag_bp, name="funding_drag_bp", allow_negative=True)
+    r2_mult = _require_decimal(r2_desk_multiplier, name="r2_desk_multiplier")
+    if r2_mult > _ONE:
+        raise SessionDeskValidationError("MULTIPLIER_OUT_OF_RANGE", "r2_desk_multiplier must lie in [0, 1]")
+    now = _w33_int(now_ms, name="now_ms", min_val=1)
+    max_age = _w33_int(regime_max_age_ms, name="regime_max_age_ms")
+    state = _w33_label(regime_state, name="regime_state", allowed=W33_BOCPD_STATES)
+    cp = _require_decimal(changepoint_prob, name="changepoint_prob")
+    if cp > _ONE:
+        raise SessionDeskValidationError("PROBABILITY_OUT_OF_RANGE", "changepoint_prob must lie in [0, 1]")
+    regime_ts = _w33_int(regime_ts_ms, name="regime_ts_ms", min_val=1)
+    if regime_ts > now:
+        raise SessionDeskValidationError("FUTURE_TIMESTAMP", f"regime_ts_ms={regime_ts} is after now_ms={now}")
+    if now - regime_ts > max_age:
+        raise SessionDeskValidationError("STALE_REGIME_ALERT", f"BOCPD read is {now - regime_ts}ms old (> {max_age}ms)")
+    rtt = None if cancel_rtt_ms is None else _w33_int(cancel_rtt_ms, name="cancel_rtt_ms")
+    cancel_priority = ven in ("hl_xyz", "hyperliquid") and rtt is not None and rtt <= HL_CANCEL_PRIORITY_MAX_RTT_MS
+
+    legs = W33_SESSION_LEGS[sess]
+    common = dict(venue=ven, entry_liquidity=entry_liq, exit_liquidity=exit_liq, legs=legs,
+                  slippage_bp=slip, funding_drag_bp=funding, cancel_priority=cancel_priority)
+    cost, fees, adverse = _w33_cycle_cost_bp(fee_tier=tier, **common)
+    standard_cost = cost
+    if ven == "hl_xyz" and tier == "GROWTH":
+        standard_cost = _w33_cycle_cost_bp(fee_tier="STANDARD", **common)[0]
+    regime_mult = w33_bocpd_session_multiplier(state, cp)
+    with localcontext(_CALC_CTX):
+        net = gross - cost
+        net_2x = gross - 2 * cost
+        size_mult = regime_mult * r2_mult
+        growth_savings = standard_cost - cost
+
+    if regime_mult == _ZERO:
+        decision = "BLOCKED_REGIME_UNDETERMINED"
+    elif net <= _ZERO:
+        decision = "NO_TRADE_BELOW_NET_BREAKEVEN"
+    elif net_2x <= _ZERO:
+        decision = "LOG_ONLY_FAILS_DOUBLE_COST"
+    elif size_mult == _ZERO:
+        decision = "BLOCKED_R2_BOX_STRESS"
+    else:
+        decision = "ENTER_SCALED"
+    entering = decision == "ENTER_SCALED"
+    out = {
+        **base,
+        "action": decision,
+        "risk_reduction_immune": False,
+        "blocked": not entering,
+        "session": sess,
+        "venue": ven,
+        "fee_tier": tier,
+        "legs_per_cycle": legs,
+        "cancel_priority_protected": cancel_priority,
+        "mt5_demo_only_enforced": ven == "mt5_demo",
+        "gross_edge_bp": str(_q4(gross)),
+        "exchange_fees_bp": str(_q4(fees)),
+        "maker_adverse_stress_bp": str(_q4(adverse)),
+        "funding_drag_bp": str(_q4(funding)),
+        "breakeven_gross_bp": str(_q4(cost)),
+        "net_edge_bp": str(_q4(net)),
+        "net_edge_at_2x_cost_bp": str(_q4(net_2x)),
+        "growth_mode_savings_bp": str(_q4(growth_savings)),
+        "bocpd": {"regime_state": state, "changepoint_prob": str(_q4(cp)),
+                  "regime_multiplier": str(_q4(regime_mult)), "regime_age_ms": now - regime_ts},
+        "r2_desk_multiplier": str(_q4(r2_mult)),
+        "size_multiplier": str(_q4(size_mult)) if entering else "0",
+    }
+    out["fusion_sha256"] = _canonical_sha256(out)
+    return out
 
 
 # --------------------------------------------------------------------------- local data loaders (separate from pure signals)

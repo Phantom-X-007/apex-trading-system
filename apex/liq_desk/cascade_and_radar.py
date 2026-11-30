@@ -24,6 +24,7 @@ import random
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import (
+    ROUND_CEILING,
     ROUND_FLOOR,
     ROUND_HALF_EVEN,
     Context,
@@ -44,6 +45,7 @@ LIVE_ORDER_CAPABLE = False
 EXECUTION_MODE = "PAPER_SHADOW_ONLY"
 PROHIBITS_PRICE_PUSHING = True
 SCHEMA = "apex.liq_desk.cascade_and_radar.v1"
+WAVE33_DESK_FUSED = True  # Wave 33-G opt-in cross-fusion (apply_wave33_desk_fusion); legacy paths unchanged
 
 APEX_SELF_DEFENCE_NO_HOLD = "APEX_SELF_DEFENCE_NO_HOLD"
 
@@ -1461,6 +1463,338 @@ def verify_liq_desk_snapshot(report: Mapping[str, Any]) -> bool:
     except LiqDeskValidationError:
         return False
     return hmac.compare_digest(expected, actual)
+
+
+# ---------------------------------------------------------------------------
+# Wave 33-G desk fusion: Gamma-Poisson BOCPD liquidation intensity x Jito BAM
+# 20 ms adaptive tip EV hurdle x Coupling #11 weekend-fade veto export
+# ---------------------------------------------------------------------------
+
+WAVE33_FUSION_SCHEMA = "apex.liq_desk.wave33g_fusion.v1"
+W33_DRIFT_PROGRAM_ID = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_W33_DRIFT_TOKENS = frozenset({"drift", "driftv2", "driftprotocol"})
+_W33_RISK_REDUCTION_ACTIONS = frozenset({
+    "HALT", "FLATTEN", "REDUCE", "REDUCE_ONLY", "CLOSE", "EMERGENCY_CLOSE", "DELEVER", "CUT",
+})
+W33_INTENSITY_Z_WATCH = _D("2")
+W33_INTENSITY_Z_TRIGGER = _D("3")
+W33_INTENSITY_ACCEL_TRIGGER = _D("2")
+W33_DEFAULT_INTENSITY_MAX_AGE_MS = 60_000
+W33_MAX_BUCKET_COUNT = 1_000_000_000
+JITO_BAM_AUCTION_WINDOW_MS = 20                # BAM runs a sealed auction every 20 ms inside a 200 ms slot
+JITO_BAM_TIP_STEP_PCT = 25                     # adaptive tip: +25% of the base tip per competing bundle
+JITO_BAM_MAX_TIP_SHARE_PCT = 50                # never tip away more than half of the gross edge
+W33_KAMINO_PROVIDERS = frozenset({"kamino", "klend", "kamino_lend"})
+W33_KAMINO_ASSUMED_FLASH_FEE_BP = _D("1.0")    # an undecoded Kamino reserve is charged 1 bp, never 0
+_W33_I128_MIN, _W33_I128_MAX = -(1 << 127), (1 << 127) - 1
+
+
+def w33_is_drift_reference(value: Any) -> bool:
+    """True when an identifier names Drift / Drift V2 or carries the Drift program id."""
+    if not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if W33_DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    tokens: list[str] = []
+    buf: list[str] = []
+    for ch in norm:
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return any(tok in _W33_DRIFT_TOKENS for tok in tokens)
+
+
+def _w33_assert_not_drift(*values: Any) -> None:
+    for val in values:
+        if w33_is_drift_reference(val):
+            raise LiqDeskValidationError(f"DRIFT_PROTOCOL_HARD_BLOCKED: refused Drift reference {val!r}")
+
+
+def _w33_risk_reduction(action: Any, reduce_only: Any) -> str | None:
+    if type(reduce_only) is not bool:
+        raise LiqDeskValidationError("reduce_only must be a strict bool")
+    if action is not None and not isinstance(action, str):
+        raise LiqDeskValidationError("action must be a str or None")
+    act = (action or "").strip().upper()
+    if act in _W33_RISK_REDUCTION_ACTIONS:
+        return act
+    return "REDUCE_ONLY" if reduce_only else None
+
+
+def w33_gamma_poisson_liq_intensity(
+    counts: Sequence[int],
+    *,
+    recent_window: int = 3,
+    prior_shape: Decimal | int | str = 1,
+    prior_rate: Decimal | int | str = 1,
+) -> dict[str, Any]:
+    """Conjugate Gamma-Poisson read of liquidation-count acceleration (oldest bucket first).
+
+    Baseline buckets ``counts[:-w]`` update a Gamma(a0, b0) prior to Gamma(a, b) with
+    ``a = a0 + sum(k)`` and ``b = b0 + n``. The sum of the last ``w`` buckets is scored
+    against its exact Negative-Binomial predictive moments
+    ``mean = w*a/b`` and ``var = w*a/b + w^2*a/b^2``; acceleration is the recent per-bucket
+    rate over the posterior mean rate ``a/b``.
+    """
+    if isinstance(counts, (str, bytes)) or not isinstance(counts, Sequence):
+        raise LiqDeskValidationError("counts must be a sequence of exact ints")
+    w = _strict_int(recent_window, "recent_window", min_val=1, max_val=10_000)
+    ks = [_strict_int(k, f"counts[{i}]", min_val=0, max_val=W33_MAX_BUCKET_COUNT) for i, k in enumerate(counts)]
+    if len(ks) < w + 2:
+        raise LiqDeskValidationError(f"need at least {w + 2} buckets (recent_window + 2 baseline), got {len(ks)}")
+    a0 = _strict_positive(prior_shape, "prior_shape")
+    b0 = _strict_positive(prior_rate, "prior_rate")
+    baseline, recent = ks[:-w], ks[-w:]
+    with localcontext(_CTX):
+        a_post = a0 + _D(sum(baseline))
+        b_post = b0 + _D(len(baseline))
+        base_rate = a_post / b_post
+        recent_sum = _D(sum(recent))
+        wd = _D(w)
+        recent_rate = recent_sum / wd
+        pred_mean = wd * a_post / b_post
+        pred_var = pred_mean + wd * wd * a_post / (b_post * b_post)
+        z = (recent_sum - pred_mean) / pred_var.sqrt()
+        accel = (recent_sum * b_post) / (wd * a_post)
+    if z >= W33_INTENSITY_Z_TRIGGER and accel >= W33_INTENSITY_ACCEL_TRIGGER:
+        state = "CHANGEPOINT_TRIGGER"
+    elif z >= W33_INTENSITY_Z_WATCH:
+        state = "TRANSITION_WATCH"
+    else:
+        state = "STABLE"
+    return {
+        "stream": "liq_intensity_o2",
+        "model": "GAMMA_POISSON_NEGBIN_PREDICTIVE",
+        "posterior_shape": a_post,
+        "posterior_rate": b_post,
+        "baseline_rate_per_bucket": base_rate,
+        "recent_rate_per_bucket": recent_rate,
+        "predictive_mean_recent_sum": pred_mean,
+        "predictive_var_recent_sum": pred_var,
+        "z_score": z,
+        "acceleration_ratio": accel,
+        "regime_state": state,
+        "cascade_accelerating": state == "CHANGEPOINT_TRIGGER",
+    }
+
+
+def _w33_lamports(value: Any, field: str, *, min_val: int = 0) -> int:
+    return _strict_int(value, field, min_val=min_val, max_val=_W33_I128_MAX)
+
+
+def w33_jito_bam_tip_ev(
+    *,
+    gross_edge_lamports: int,
+    base_tip_lamports: int,
+    priority_fee_lamports: int,
+    base_fee_lamports: int,
+    min_net_lamports: int,
+    competing_bundles: int,
+    submit_latency_ms: int,
+    leader_is_jito: bool,
+    flash_provider: str | None = None,
+    flash_principal_lamports: int = 0,
+    flash_fee_bps: Decimal | int | str | None = None,
+    kamino_reserve_decoded: bool = False,
+) -> dict[str, Any]:
+    """Jito BAM 20 ms adaptive-tip EV hurdle for a flash-financed liquidation/backrun bundle.
+
+    tip = ceil(base_tip * (100 + 25 * competitors) / 100), refused above 50% of the gross
+    edge; flash fee = ceil(principal * fee_bps / 10^4) with Kamino ``0 bp`` refused unless
+    the on-chain reserve was decoded (an omitted Kamino fee is charged 1 bp); net = gross -
+    tip - priority - base - flash fee must clear ``min_net`` strictly, inside the 20 ms
+    auction window, to a Jito leader. Exact integer lamports throughout.
+    """
+    gross = _strict_int(gross_edge_lamports, "gross_edge_lamports", min_val=_W33_I128_MIN, max_val=_W33_I128_MAX)
+    base_tip = _w33_lamports(base_tip_lamports, "base_tip_lamports")
+    prio = _w33_lamports(priority_fee_lamports, "priority_fee_lamports")
+    base_fee = _w33_lamports(base_fee_lamports, "base_fee_lamports")
+    floor = _w33_lamports(min_net_lamports, "min_net_lamports")
+    competitors = _strict_int(competing_bundles, "competing_bundles", min_val=0, max_val=10_000)
+    latency = _strict_int(submit_latency_ms, "submit_latency_ms", min_val=0, max_val=3_600_000)
+    jito_leader = _strict_bool(leader_is_jito, "leader_is_jito")
+    decoded = _strict_bool(kamino_reserve_decoded, "kamino_reserve_decoded")
+    principal = _w33_lamports(flash_principal_lamports, "flash_principal_lamports")
+
+    provider = None if flash_provider is None else _strict_str(flash_provider, "flash_provider").lower()
+    _w33_assert_not_drift(provider)
+    if provider in (None, "none"):
+        if principal:
+            raise LiqDeskValidationError("flash_principal_lamports requires a flash_provider")
+        fee_bp = _ZERO
+    elif provider in W33_KAMINO_PROVIDERS:
+        if flash_fee_bps is None:
+            fee_bp = W33_KAMINO_ASSUMED_FLASH_FEE_BP
+        else:
+            fee_bp = _strict_nonneg(flash_fee_bps, "flash_fee_bps")
+            if fee_bp == _ZERO and not decoded:
+                raise LiqDeskValidationError(
+                    "KAMINO_ZERO_FLASH_FEE_UNVERIFIED: explicit 0 bp Kamino flash fee refused without a decoded reserve"
+                )
+    else:
+        if flash_fee_bps is None:
+            raise LiqDeskValidationError(f"flash_fee_bps is required for flash provider {provider!r}")
+        fee_bp = _strict_nonneg(flash_fee_bps, "flash_fee_bps")
+
+    with localcontext(_CTX):
+        tip = int((_D(base_tip) * _D(100 + JITO_BAM_TIP_STEP_PCT * competitors) / _D(100)).to_integral_value(ROUND_CEILING))
+        flash_fee = int((_D(principal) * fee_bp / _BPS).to_integral_value(ROUND_CEILING))
+    tip_cap = (gross * JITO_BAM_MAX_TIP_SHARE_PCT) // 100 if gross > 0 else 0
+    net = gross - tip - prio - base_fee - flash_fee
+    reasons: list[str] = []
+    if not jito_leader:
+        reasons.append("NON_JITO_LEADER_REFUSED")
+    if latency > JITO_BAM_AUCTION_WINDOW_MS:
+        reasons.append("MISSED_BAM_20MS_AUCTION_WINDOW")
+    if tip > tip_cap:
+        reasons.append("ADAPTIVE_TIP_EXCEEDS_EDGE_SHARE")
+    if net <= floor:
+        reasons.append("NET_EV_BELOW_HURDLE")
+    return {
+        "kernel": "JITO_BAM_ADAPTIVE_TIP_EV",
+        "auction_window_ms": JITO_BAM_AUCTION_WINDOW_MS,
+        "submit_latency_ms": latency,
+        "leader_is_jito": jito_leader,
+        "competing_bundles": competitors,
+        "adaptive_tip_lamports": tip,
+        "tip_cap_lamports": tip_cap,
+        "flash_provider": provider,
+        "flash_fee_bps": fee_bp,
+        "flash_fee_lamports": flash_fee,
+        "net_lamports": net,
+        "min_net_lamports": floor,
+        "passed": not reasons,
+        "reject_reasons": reasons,
+    }
+
+
+def apply_wave33_desk_fusion(
+    *,
+    now_ms: int,
+    coin: str,
+    liq_counts: Sequence[int],
+    counts_ts_ms: int,
+    venue: str = "hyperliquid",
+    recent_window: int = 3,
+    intensity_max_age_ms: int = W33_DEFAULT_INTENSITY_MAX_AGE_MS,
+    o4_self_defence_veto: bool = False,
+    fade_side: str | None = None,
+    liq_map: Mapping[str, Any] | None = None,
+    market: MarketMomentumSnapshot | Mapping[str, Any] | None = None,
+    cfg: O2CascadeConfig | None = None,
+    jito_bundle: Mapping[str, Any] | None = None,
+    action: str | None = None,
+    reduce_only: bool = False,
+) -> dict[str, Any]:
+    """Wave 33-G Liquidation Desk fusion (O1/O2/O4) with the Coupling #11 veto export.
+
+    * Gamma-Poisson BOCPD liquidation intensity: an accelerating cascade
+      (``CHANGEPOINT_TRIGGER``) vetoes every weekend fade (C244: cascades continue) while
+      the O2 ride-chain keeps full size.
+    * Jito BAM 20 ms adaptive tip EV hurdle for flash-financed liquidation bundles
+      (``jito_bundle`` keyword arguments of ``w33_jito_bam_tip_ev``).
+    * O4 ``APEX_SELF_DEFENCE_NO_HOLD`` zeroes every new-risk multiplier.
+    * Drift is hard-blocked on coin, venue and flash provider.
+    Risk reductions (``reduce_only`` / ``HALT`` / ``FLATTEN`` ...) return first, unblocked.
+    """
+    reduction = _w33_risk_reduction(action, reduce_only)
+    base = {
+        "schema": WAVE33_FUSION_SCHEMA,
+        "wave": "33-G",
+        "desk": "liq_desk",
+        "wave33_desk_fused": WAVE33_DESK_FUSED,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+        "prohibits_price_pushing": PROHIBITS_PRICE_PUSHING,
+    }
+    if reduction is not None:
+        out = {**base, "action": reduction, "risk_reduction_immune": True, "blocked": False,
+               "size_multiplier": _ONE, "reason": "RISK_REDUCTION_NEVER_BLOCKED"}
+        out["fusion_sha256"] = _sha256_canonical(out)
+        return out
+
+    now = _strict_int(now_ms, "now_ms", min_val=1)
+    _w33_assert_not_drift(coin, venue)
+    sym = _strict_str(coin, "coin")
+    ven = _strict_str(venue, "venue").lower()
+    o4_veto = _strict_bool(o4_self_defence_veto, "o4_self_defence_veto")
+    max_age = _strict_int(intensity_max_age_ms, "intensity_max_age_ms")
+    counts_ts = _validate_fresh_ts(counts_ts_ms, now, max_age, "counts_ts_ms")
+    intensity = w33_gamma_poisson_liq_intensity(liq_counts, recent_window=recent_window)
+
+    if (liq_map is None) != (market is None):
+        raise LiqDeskValidationError("liq_map and market must be supplied together for the dense-cluster veto")
+
+    reasons: list[str] = []
+    if o4_veto:
+        reasons.append(f"O4_{APEX_SELF_DEFENCE_NO_HOLD}")
+    if intensity["cascade_accelerating"]:
+        reasons.append("GAMMA_POISSON_LIQ_INTENSITY_ACCELERATING")
+    side = None
+    if fade_side is not None:
+        side = _strict_str(fade_side, "fade_side").upper()
+        if side not in _VALID_SIDES:
+            raise LiqDeskValidationError("fade_side must be LONG or SHORT")
+        if liq_map is not None and market is not None:
+            base_veto = weekend_fade_cascade_veto(side, liq_map, market, now, cfg, o4_self_defence_veto=o4_veto)
+            if base_veto["veto"] and base_veto["reason"] not in reasons:
+                reasons.append(base_veto["reason"])
+    fade_export = {
+        "coupling": "COUPLING_11_O2_WEEKEND_FADE_VETO",
+        "consumer_sleeve": "weekend_fade",
+        "coin": sym,
+        "fade_side": side,
+        "veto": bool(reasons),
+        "reasons": reasons,
+    }
+
+    jito = None
+    if jito_bundle is not None:
+        if not isinstance(jito_bundle, Mapping):
+            raise LiqDeskValidationError("jito_bundle must be a mapping of w33_jito_bam_tip_ev arguments")
+        try:
+            jito = w33_jito_bam_tip_ev(**jito_bundle)
+        except TypeError as exc:
+            raise LiqDeskValidationError(f"invalid jito_bundle: {exc}") from exc
+
+    sleeves = {
+        "o2_ride_chain": _ZERO if o4_veto else _ONE,
+        "weekend_fade": _ZERO if fade_export["veto"] else _ONE,
+        "o1_flash_liquidation": None if jito is None else (_ONE if jito["passed"] and not o4_veto else _ZERO),
+    }
+    if o4_veto:
+        decision = "O4_SELF_DEFENCE_NO_HOLD"
+    elif intensity["cascade_accelerating"]:
+        decision = "RIDE_ACCELERATING_CASCADE_VETO_FADE"
+    else:
+        decision = "MONITOR_CASCADE_INTENSITY"
+    out = {
+        **base,
+        "action": decision,
+        "risk_reduction_immune": False,
+        "blocked": o4_veto,
+        "now_ms": now,
+        "coin": sym,
+        "venue": ven,
+        "counts_ts_ms": counts_ts,
+        "drift_hard_blocked": True,
+        "liq_intensity_bocpd": intensity,
+        "jito_bam_tip_ev": jito,
+        "coupling_11_weekend_fade_veto_export": fade_export,
+        "o4_self_defence_veto": o4_veto,
+        "sleeve_multipliers": sleeves,
+        "size_multiplier": _ZERO if o4_veto else _ONE,
+    }
+    out["fusion_sha256"] = _sha256_canonical(out)
+    return out
 
 
 # ---------------------------------------------------------------------------
