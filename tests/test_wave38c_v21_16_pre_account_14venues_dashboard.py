@@ -784,3 +784,69 @@ def test_v21_16_version_sw_mnemonics_csp_and_security_audit():
     assert len(audit["findings"]) == 0
     assert len(audit["checks"]) == 7
     assert all(v["passed"] is True for v in audit["checks"].values())
+
+
+def test_refresh_advances_readiness_wall_clock_when_now_ms_is_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Live wall-clock runs must refresh now_ms for readiness stages so active testnet daemons never appear in the future."""
+    from scripts import refresh_live_master_app as rlm
+
+    base_ms = 1_796_021_000_000
+    calls = {"n": 0}
+
+    def _advancing_wall_ms() -> int:
+        calls["n"] += 1
+        # Simulate wall clock advancing 3 minutes after initial snapshot capture
+        return base_ms if calls["n"] <= 2 else base_ms + 180_000 + calls["n"] * 1_000
+
+    observed: dict[str, int] = {}
+    orig_lfr = rlm.build_live_funding_readiness_live
+    orig_tue = rlm.build_tuesday_golive_live
+    orig_rec = rlm.build_pre_account_verification_receipt_live
+
+    def _spy_rec(**kwargs: Any) -> dict[str, Any]:
+        observed["receipt"] = kwargs["now_ms"]
+        return orig_rec(**kwargs)
+
+    def _spy_lfr(**kwargs: Any) -> dict[str, Any]:
+        observed["live_funding"] = kwargs["now_ms"]
+        return orig_lfr(**kwargs)
+
+    def _spy_tue(**kwargs: Any) -> dict[str, Any] | None:
+        observed["tuesday"] = kwargs["now_ms"]
+        return orig_tue(**kwargs)
+
+    monkeypatch.setattr(rlm, "_wall_ms", _advancing_wall_ms)
+    monkeypatch.setattr(rlm, "build_pre_account_verification_receipt_live", _spy_rec)
+    monkeypatch.setattr(rlm, "build_live_funding_readiness_live", _spy_lfr)
+    monkeypatch.setattr(rlm, "build_tuesday_golive_live", _spy_tue)
+
+    state_live = tmp_path / "state_live"
+    report_live = rlm.run_live_master_refresh(
+        state_dir=state_live,
+        repo_root=ROOT,
+        offline_only=True,
+        now_ms=None,
+        run_solana_bench=False,
+        skip_subprocesses=True,
+    )
+    assert report_live["now_ms"] == base_ms
+    assert observed["receipt"] >= base_ms + 180_000
+    assert observed["live_funding"] >= observed["receipt"]
+    assert observed["tuesday"] >= observed["live_funding"]
+
+    # Explicit now_ms must remain pinned deterministically across all readiness stages.
+    observed.clear()
+    pinned_ms = 1_796_025_000_000
+    state_pinned = tmp_path / "state_pinned"
+    report_pinned = rlm.run_live_master_refresh(
+        state_dir=state_pinned,
+        repo_root=ROOT,
+        offline_only=True,
+        now_ms=pinned_ms,
+        run_solana_bench=False,
+        skip_subprocesses=True,
+    )
+    assert report_pinned["now_ms"] == pinned_ms
+    assert observed["receipt"] == pinned_ms
+    assert observed["live_funding"] == pinned_ms
+    assert observed["tuesday"] == pinned_ms
