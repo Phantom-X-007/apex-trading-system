@@ -61,6 +61,21 @@ Kyle's Lambda (``kyle_lambda_bp_per_100k``):
     than two distinct executed points exist across benchmark sizes, falls back to
     the cumulative level-by-level walk points of the book.
 
+Server-side ``microstructure`` block (Wave 41-D; mirrors ``static/v2/depth.js`` so SDK/API clients
+see the same numbers the Canvas draws). Defined only on an UNCROSSED, UNLOCKED two-sided book
+(``b_0.px < a_0.px``); an empty, one-sided, locked, or crossed book yields ``available = False`` and
+every numeric field ``None`` (fail-closed, never a fabricated 0.0):
+    microprice         = (a_0.px * b_0.sz + b_0.px * a_0.sz) / (b_0.sz + a_0.sz)   in [b_0.px, a_0.px]
+    microprice_skew_bp = (microprice - mid) / mid * 10_000
+    imbalance_top      = (b_0.sz - a_0.sz) / (b_0.sz + a_0.sz)                     in [-1, +1]
+    Band of ±25 bp around mid:  bid levels with px >= mid * (1 - 25/10_000),
+                                ask levels with px <= mid * (1 + 25/10_000).
+    bid_usd_25bp / ask_usd_25bp = sum(px * sz) over the in-band levels of each side
+    imbalance_25bp     = (bid_usd_25bp - ask_usd_25bp) / (bid_usd_25bp + ask_usd_25bp)
+                         (None when both sides are empty in the band: undefined is not "balanced")
+    largest_{bid,ask}_wall = the in-band level with the largest USD notional (ties: nearest the touch)
+                         as ``{px, usd, distance_bp = |px - mid| / mid * 10_000}``.
+
 Multi-Venue Consolidation & Cross-Venue Arbitrage:
     Given ``venue_books = {venue: {"bids": [...], "asks": [...], "fee_bp": f_v}}``:
       - Raw NBBO: ``best_bid = max_v(bid_v)``, ``best_ask = min_v(ask_v)``.
@@ -83,6 +98,19 @@ KYLE_NOTIONAL_UNIT_USD = 100_000.0
 DEFAULT_SIZES_USD: Tuple[float, ...] = (1000.0, 10000.0, 50000.0, 250000.0)
 DEFAULT_MAX_QUOTE_SKEW_MS = 2_000.0
 DEFAULT_MAX_QUOTE_AGE_MS = 10_000.0
+MICROSTRUCTURE_BAND_BP = 25.0
+
+_MICROSTRUCTURE_NUMERIC_KEYS: Tuple[str, ...] = (
+    "mid",
+    "microprice",
+    "microprice_skew_bp",
+    "imbalance_top",
+    "imbalance_25bp",
+    "bid_usd_25bp",
+    "ask_usd_25bp",
+    "largest_bid_wall",
+    "largest_ask_wall",
+)
 
 
 def _finite_float(val: Any) -> Optional[float]:
@@ -438,6 +466,136 @@ def _build_depth_curve_side(
     return out
 
 
+def _unavailable_microstructure(reason: str, band_bp: float) -> Dict[str, Any]:
+    """The fail-closed ``microstructure`` block: ``available = False`` and every figure ``None``."""
+    out: Dict[str, Any] = {"available": False, "reason": reason, "band_bp": band_bp}
+    for key in _MICROSTRUCTURE_NUMERIC_KEYS:
+        out[key] = None
+    return out
+
+
+def _band_summary(
+    levels: Sequence[Tuple[float, float]],
+    mid: float,
+    limit_px: float,
+    is_bid: bool,
+) -> Tuple[Optional[float], Optional[Dict[str, float]]]:
+    """Sum USD notional of the levels inside the band and find the largest (nearest-the-touch wins ties).
+
+    ``levels`` run from the touch outward. Returns ``(None, None)`` if the sum is not finite.
+    """
+    total = 0.0
+    wall: Optional[Dict[str, float]] = None
+    for px, sz in levels:
+        if (is_bid and px < limit_px) or (not is_bid and px > limit_px):
+            break
+        usd = px * sz
+        if not math.isfinite(usd) or usd <= 0.0:
+            continue
+        total += usd
+        if wall is None or usd > wall["usd"]:
+            wall = {"px": px, "usd": usd, "distance_bp": (abs(px - mid) / mid) * BPS_SCALE}
+    if not math.isfinite(total):
+        return None, None
+    return total, wall
+
+
+def _microstructure_from_clean(
+    bids: Sequence[Tuple[float, float]],
+    asks: Sequence[Tuple[float, float]],
+    band_bp: float = MICROSTRUCTURE_BAND_BP,
+) -> Dict[str, Any]:
+    """Build the ``microstructure`` block from already-sanitized sides (touch first). Pure; never raises."""
+    band = _finite_float(band_bp)
+    if band is None or band < 0.0:
+        band = MICROSTRUCTURE_BAND_BP
+    if not bids and not asks:
+        return _unavailable_microstructure("empty_book", band)
+    if not bids or not asks:
+        return _unavailable_microstructure("one_sided_book", band)
+
+    bid_px, bid_sz = bids[0]
+    ask_px, ask_sz = asks[0]
+    if bid_px > ask_px:
+        return _unavailable_microstructure("crossed_book", band)
+    if bid_px == ask_px:
+        return _unavailable_microstructure("locked_book", band)
+
+    mid = bid_px + (ask_px - bid_px) / 2.0
+    if not math.isfinite(mid) or mid <= 0.0:
+        return _unavailable_microstructure("invalid_mid", band)
+
+    # Size-weighted touch. Weights are scaled by the larger size so neither the sum nor the products can overflow.
+    scale = max(bid_sz, ask_sz)
+    w_bid = bid_sz / scale
+    w_ask = ask_sz / scale
+    w_tot = w_bid + w_ask
+    if not (math.isfinite(w_tot) and w_tot > 0.0):
+        return _unavailable_microstructure("invalid_top_size", band)
+    microprice = (ask_px * w_bid + bid_px * w_ask) / w_tot
+    microprice = min(ask_px, max(bid_px, microprice))
+    skew_bp = ((microprice - mid) / mid) * BPS_SCALE
+    imbalance_top = max(-1.0, min(1.0, (w_bid - w_ask) / w_tot))
+
+    reach = mid * (band / BPS_SCALE)
+    bid_total, bid_wall = _band_summary(bids, mid, mid - reach, True)
+    ask_total, ask_wall = _band_summary(asks, mid, mid + reach, False)
+
+    imbalance_band: Optional[float] = None
+    if bid_total is not None and ask_total is not None:
+        denom = bid_total + ask_total
+        if math.isfinite(denom) and denom > 0.0:
+            imbalance_band = max(-1.0, min(1.0, (bid_total - ask_total) / denom))
+
+    out: Dict[str, Any] = {
+        "available": True,
+        "reason": None,
+        "band_bp": band,
+        "mid": mid,
+        "microprice": microprice,
+        "microprice_skew_bp": skew_bp if math.isfinite(skew_bp) else None,
+        "imbalance_top": imbalance_top,
+        "imbalance_25bp": imbalance_band,
+        "bid_usd_25bp": bid_total,
+        "ask_usd_25bp": ask_total,
+        "largest_bid_wall": bid_wall,
+        "largest_ask_wall": ask_wall,
+    }
+    return out
+
+
+def microstructure_block(
+    bids: Iterable[Any],
+    asks: Iterable[Any],
+    band_bp: float = MICROSTRUCTURE_BAND_BP,
+) -> Dict[str, Any]:
+    """Server-side L2 microstructure for raw ``[[px, sz], ...]`` sides (see the module docstring for the maths).
+
+    Fail-closed: a book that is empty, one-sided, locked, crossed, or made only of NaN/Inf/non-positive levels
+    answers ``available = False`` with every figure ``None``. Never raises, never divides by zero.
+    """
+    clean_bids = _sanitize_side(bids, descending=True)
+    clean_asks = _sanitize_side(asks, descending=False)
+    return _microstructure_from_clean(clean_bids, clean_asks, band_bp)
+
+
+def depth_payload_microstructure(payload: Any) -> Dict[str, Any]:
+    """The ``microstructure`` block of an ``/api/depth`` payload.
+
+    Uses the block the server already computed (``payload["analytics"]["microstructure"]``) when present and
+    well-formed, otherwise computes it from the payload's own ``bids`` / ``asks``. A failed depth read
+    (``ok`` not ``True``) or anything that is not a mapping answers the unavailable block.
+    """
+    if not isinstance(payload, Mapping) or payload.get("ok") is not True:
+        return _unavailable_microstructure("depth_unavailable", MICROSTRUCTURE_BAND_BP)
+    analytics = payload.get("analytics")
+    if isinstance(analytics, Mapping):
+        block = analytics.get("microstructure")
+        if isinstance(block, Mapping) and isinstance(block.get("available"), bool):
+            return dict(block)
+    return microstructure_block(payload.get("bids"), payload.get("asks"))
+
+
 def book_analytics(
     bids: Iterable[Any],
     asks: Iterable[Any],
@@ -456,8 +614,9 @@ def book_analytics(
     -------
     dict
         JSON-safe dictionary containing BBO, spread, micro-price, OBI (1/5/20),
-        bid/ask USD depth, Kyle's lambda (bp per $100k), ``impact_table``, and
-        cumulative ``depth_curve`` arrays.
+        bid/ask USD depth, Kyle's lambda (bp per $100k), ``impact_table``,
+        cumulative ``depth_curve`` arrays, and the fail-closed ``microstructure``
+        block (microprice, skew bp, top/±25 bp imbalance, ±25 bp USD depth, walls).
     """
     clean_bids = _sanitize_side(bids, descending=True)
     clean_asks = _sanitize_side(asks, descending=False)
@@ -546,6 +705,7 @@ def book_analytics(
             "asks": ask_curve,
             "max_cum_usd": max(bid_depth_usd, ask_depth_usd),
         },
+        "microstructure": _microstructure_from_clean(clean_bids, clean_asks),
     }
 
 

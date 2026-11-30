@@ -72,13 +72,30 @@ JSON-safety contract:
 """
 from __future__ import annotations
 
+import functools
 import math
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
 _EPS = 1e-15
+
+
+def _quiet_numpy(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Run ``fn`` with NumPy floating-point warnings off (Wave 41-D).
+
+    Extreme magnitudes (1e308 returns, huge risk-free rates) overflow intermediate sums. Every public result already
+    passes through ``_finite_or_none`` so an overflow becomes ``None``, never ``Inf``/``NaN``; this only stops the
+    ``RuntimeWarning`` noise (and ``-W error`` crashes) that an overflow would otherwise raise on the way there.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        with np.errstate(all="ignore"):
+            return fn(*args, **kwargs)
+
+    return wrapper
 
 METRIC_KEYS: Tuple[str, ...] = (
     "cagr",
@@ -168,7 +185,16 @@ def _to_return_series(returns: Any) -> pd.Series:
         if not returns:
             return pd.Series(dtype="float64")
         s = pd.Series(list(returns.values()), index=list(returns.keys()))
-    elif isinstance(returns, (np.ndarray, Sequence, Iterable)) and not isinstance(returns, (str, bytes)):
+    elif isinstance(returns, np.ndarray):
+        # 0-d is a scalar, not a series; a 2-D array is only a series if it is a single row or column (else ambiguous).
+        if returns.ndim == 0 or returns.size == 0:
+            return pd.Series(dtype="float64")
+        if returns.ndim > 1:
+            if sum(1 for d in returns.shape if d > 1) > 1:
+                return pd.Series(dtype="float64")
+            returns = returns.reshape(-1)
+        s = pd.Series(returns)
+    elif isinstance(returns, (Sequence, Iterable)) and not isinstance(returns, (str, bytes)):
         vals = list(returns)
         if not vals:
             return pd.Series(dtype="float64")
@@ -184,11 +210,18 @@ def _to_return_series(returns: Any) -> pd.Series:
 
     dt_idx = _try_parse_datetime_index(vals_num.index)
     if dt_idx is not None:
+        keep = ~dt_idx.isna()  # a NaT label cannot be placed on a calendar: drop the observation, never crash on it
+        if not keep.all():
+            vals_num = vals_num[np.asarray(keep)]
+            dt_idx = dt_idx[keep]
+        if vals_num.empty:
+            return pd.Series(dtype="float64")
         vals_num.index = dt_idx
         vals_num = vals_num.sort_index(kind="mergesort")
     return vals_num
 
 
+@_quiet_numpy
 def equity_to_returns(equity: Any) -> pd.Series:
     """Pure helper: convert an equity curve into simple period returns without hiding wipeouts.
 
@@ -349,6 +382,7 @@ def _align_pair(a: pd.Series, b: pd.Series) -> Tuple[np.ndarray, np.ndarray]:
     return joined["a"].to_numpy(dtype="float64"), joined["b"].to_numpy(dtype="float64")
 
 
+@_quiet_numpy
 def portfolio_metrics(
     returns: Any,
     benchmark_returns: Any = None,
@@ -506,6 +540,7 @@ def portfolio_metrics(
     return out
 
 
+@_quiet_numpy
 def monthly_return_matrix(returns: Any) -> List[Dict[str, Any]]:
     """Aggregate daily returns into a Bloomberg-style monthly return heatmap matrix.
 
@@ -534,6 +569,7 @@ def monthly_return_matrix(returns: Any) -> List[Dict[str, Any]]:
     return rows
 
 
+@_quiet_numpy
 def underwater_series(returns: Any) -> List[List[Any]]:
     """Compute the underwater drawdown curve ``[[iso_date, drawdown_frac], ...]``.
 
@@ -555,6 +591,7 @@ def underwater_series(returns: Any) -> List[List[Any]]:
     return result
 
 
+@_quiet_numpy
 def correlation_matrix(series_map: Mapping[str, Any]) -> Dict[str, Any]:
     """Compute pairwise Pearson correlation matrix across sleeves/books.
 

@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import calendar
 import json
+import math
 import os
 import re
 import secrets
@@ -36,6 +37,13 @@ RAW: Dict[tuple, tuple] = {}   # (address, testnet) -> (fills, funding), for the
 TESTNET_SINCE = "2026-11-14T16:00:00Z"
 
 
+_MS_MAX = 32_503_680_000_000          # 3000-01-01T00:00:00Z: a later time is not one this system wrote, and gmtime/strftime cannot render it everywhere
+
+
+def _cap_ms(ms: int) -> Optional[int]:
+    return ms if ms < _MS_MAX else None
+
+
 def parse_ms(v) -> Optional[int]:
     """Epoch milliseconds from a time as people and programs write it: "2026-11-18T02:11:00Z", "+00:00" or any other offset, with or
     without milliseconds, a space for the T, or a number of seconds or milliseconds. None when it cannot be read. A stamp without a
@@ -43,13 +51,17 @@ def parse_ms(v) -> Optional[int]:
     if v is None or isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
-        return int(v if v > 1e11 else v * 1000) if v > 0 else None
+        if isinstance(v, float) and not math.isfinite(v):         # inf (a hand-written 1e999 parses to it) used to raise OverflowError
+            return None
+        return _cap_ms(int(v if v > 1e11 else v * 1000)) if v > 0 else None
     t = str(v).strip()
     if not t:
         return None
     try:
         x = float(t)
-        return int(x if x > 1e11 else x * 1000) if x > 0 else None
+        if not math.isfinite(x):
+            return None
+        return _cap_ms(int(x if x > 1e11 else x * 1000)) if x > 0 else None
     except ValueError:
         pass
     from datetime import datetime, timezone
@@ -66,7 +78,10 @@ def parse_ms(v) -> Optional[int]:
             continue
         if d.tzinfo is None:
             d = d.replace(tzinfo=timezone.utc)
-        return int(round(d.timestamp() * 1000))
+        try:
+            return _cap_ms(int(round(d.timestamp() * 1000)))
+        except (OverflowError, OSError, ValueError):
+            return None
     return None
 
 
@@ -80,7 +95,7 @@ def track_reset(testnet: bool) -> dict:
     on in one form, to the whole second, so every reader compares the same instant."""
     if not testnet:
         return {"since": None, "ms": 0, "explicit": False, "error": None}
-    v = D.jload(D.APP / "desk.json").get("testnet_since")
+    v = _jload_cached(D.APP / "desk.json").get("testnet_since")
     ms = parse_ms(v) if v else None
     if ms is None:
         return {"since": TESTNET_SINCE, "ms": parse_ms(TESTNET_SINCE), "explicit": False, "error": str(v)[:60] if v else None}
@@ -99,10 +114,10 @@ def track_marks(testnet: bool) -> Dict[str, tuple]:
     if not testnet or not track_reset(testnet)["explicit"]:
         return {}
     out = {}
-    for c, v in (D.jload(D.APP / "desk.json").get("testnet_baseline_positions") or {}).items():
+    for c, v in (_jload_cached(D.APP / "desk.json").get("testnet_baseline_positions") or {}).items():
         try:
             q, m = float(v[0]), float(v[1])
-            if q and m > 0:
+            if math.isfinite(q) and math.isfinite(m) and q and m > 0:       # a 1e999 in a hand-edited file is inf: not a baseline
                 out[c] = (q, m)
         except (TypeError, ValueError, IndexError):
             continue
@@ -116,7 +131,7 @@ def track_base(testnet: bool) -> Optional[float]:
     owner's reset less the money moved since the built-in date counted a deposit twice. No figure is better than a wrong one."""
     if not testnet or not track_reset(testnet)["explicit"]:
         return None
-    return D.fnum(D.jload(D.APP / "desk.json").get("testnet_baseline_equity"))
+    return D.fnum(_jload_cached(D.APP / "desk.json").get("testnet_baseline_equity"))
 
 
 def is_spot(coin) -> bool:
@@ -141,6 +156,61 @@ def _read_state(p: Path) -> tuple:
     except ValueError:
         return None, "could not be read (cut short or not JSON)"
     return (d, None) if isinstance(d, dict) else (None, "could not be read (not an object)")
+
+
+# Read-side caches keyed on a file's (mtime_ns, size, inode) (Wave 41-D). Read only: nothing here writes, sends or arms anything.
+# desk.json is read by every part of a desk build (the reset time, the baseline marks, the baseline equity, the gear, each
+# separately), and testnet_slippage() globbed, stat-ed, merged and sorted every runner's journal on each /api/desk. A cached entry
+# is trusted only once the file has been quiet for _STATE_SETTLE_NS: a rewrite of the same size inside the file system's timestamp
+# granularity (the "racy timestamp" case) would otherwise read as unchanged, so a file touched in the last two seconds is always
+# read again. A different path (the tests move D.APP / D.EXEC) is a different key.
+_STATE_SETTLE_NS = 2_000_000_000
+_STATE_CACHE_MAX = 64
+_STATE_TEXT: Dict[str, tuple] = {}        # path -> ((mtime_ns, size, inode), text)
+_STATE_LOCK = threading.Lock()
+_SLIP_MEMO: Dict[tuple, dict] = {}        # (since_ms, ((journal path, signature), ...)) -> testnet_slippage's answer
+
+
+def _file_sig(st) -> tuple:
+    return (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+
+
+def _settled(st) -> bool:
+    return time.time_ns() - st.st_mtime_ns >= _STATE_SETTLE_NS
+
+
+def _jload_cached(p: Path):
+    """data.jload's answer (the dict or list in the file, {} when it is missing or not JSON), without opening the file again while
+    it is unchanged. The text is what is kept, so every call parses its own object and nothing is shared between callers."""
+    p = Path(p)
+    try:
+        st = p.stat()
+    except OSError:
+        return {}
+    sig = _file_sig(st)
+    with _STATE_LOCK:
+        hit = _STATE_TEXT.get(str(p))
+    if hit is not None and hit[0] == sig:
+        text = hit[1]
+    else:
+        try:
+            text = p.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            return {}
+        try:
+            st2 = p.stat()
+        except OSError:
+            st2 = None
+        if st2 is not None and _file_sig(st2) == sig and _settled(st2):
+            with _STATE_LOCK:
+                if len(_STATE_TEXT) >= _STATE_CACHE_MAX and str(p) not in _STATE_TEXT:
+                    _STATE_TEXT.pop(next(iter(_STATE_TEXT)))
+                _STATE_TEXT[str(p)] = (sig, text)
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return {}
+    return d if isinstance(d, (dict, list)) else {}
 
 
 def _tmp_beside(p: Path) -> Path:
@@ -2508,7 +2578,7 @@ def gear_since(since_ms: int, use_saved: bool = True) -> dict:
             before = g
         else:
             after.append(g)
-    saved = D.fnum(D.jload(D.APP / "desk.json").get("testnet_baseline_gear")) if use_saved else None
+    saved = D.fnum(_jload_cached(D.APP / "desk.json").get("testnet_baseline_gear")) if use_saved else None
     g0 = before if before is not None else saved if saved is not None else (after[0] if after else _gear_file())
     vals = [g0] + after
     return {"gear": vals[-1], "at_reset": g0, "changed": len(set(vals)) > 1, "values": sorted(set(vals))}
@@ -2643,7 +2713,7 @@ def shadow_view(mids_fn=None) -> dict:
         marked_at = _iso(int(vm * 1000)) if vm else None
         priced = ("mainnet prices read just now" if not stale else "the shadow's last marks" if len(stale) == len(held)
                   else f"mainnet prices read just now; {len(stale)} leg{'s' if len(stale) != 1 else ''} at the shadow's last marks")
-        desk = D.jload(D.APP / "desk.json")
+        desk = _jload_cached(D.APP / "desk.json")
         lineage = _lineage(tn, since_ms)
         base, bnote = _shadow_baseline(desk, tn, lineage) if reset["explicit"] else (None, None)     # the reset's own record, only at the reset's own time
         fpaid = D.fnum(v.get("funding_paid"), 0.0) or 0.0
@@ -3128,14 +3198,35 @@ def benchmark(since: Optional[str]) -> dict:
 
 def testnet_slippage(since: Optional[str]) -> dict:
     """Slippage the testnet copy recorded against the mid at each order, from its journals, since tracking began."""
-    vals = []
     since_ms = parse_ms(since) or 0
-    for f in (D.EXEC).glob("*/testnet/journal.jsonl"):           # every pass since the tracking start, not a 2 MB tail
+    files = sorted((D.EXEC).glob("*/testnet/journal.jsonl"))
+    sigs, quiet = [], True
+    for f in files:
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        sigs.append((str(f), _file_sig(st)))
+        quiet = quiet and _settled(st)
+    memo_key = (since_ms, tuple(sigs))
+    if quiet:                                                     # no journal changed since the last answer: that answer, not a re-merge
+        with _STATE_LOCK:
+            hit = _SLIP_MEMO.get(memo_key)
+        if hit is not None:
+            return dict(hit)
+    vals = []
+    for f in files:                                               # every pass since the tracking start, not a 2 MB tail
         for j in _read_since(f, since_ms, lambda j: parse_ms(j.get("ran")), fields=("ran", "slippage_bp")):
             vals += [float(v) for v in (j.get("slippage_bp") or {}).values() if isinstance(v, (int, float))]
     vals.sort()
-    return {"n": len(vals), "mean_bp": (sum(vals) / len(vals)) if vals else None, "median_bp": vals[len(vals) // 2] if vals else None,
-            "worst_bp": max(vals, key=abs) if vals else None}
+    out = {"n": len(vals), "mean_bp": (sum(vals) / len(vals)) if vals else None, "median_bp": vals[len(vals) // 2] if vals else None,
+           "worst_bp": max(vals, key=abs) if vals else None}
+    if quiet:
+        with _STATE_LOCK:
+            if len(_SLIP_MEMO) >= 8:
+                _SLIP_MEMO.pop(next(iter(_SLIP_MEMO)))
+            _SLIP_MEMO[memo_key] = dict(out)
+    return out
 
 
 def export_rows(kind: str, account: str = "testnet") -> List[dict]:
