@@ -1638,6 +1638,534 @@ def generate_multi_horizon_market(
     }
 
 
+# ======================================================================================================
+# WAVE 33-H (Pure Lane A) - native Wave 28-32 interoperability overlay for `dynamic_rebalance_qp`.
+#
+# Everything above this banner is unchanged legacy code. The overlay below is opt-in, additive and strictly
+# PAPER_SHADOW_ONLY: it reads caller snapshots and returns a sealed plain-dict decision record. It never
+# imports `apex.live.*`, never sends or signs an order, never touches a ledger, never mutates its inputs.
+#
+# This module's AST audit whitelists ONLY {__future__, dataclasses, math, typing, numpy, scipy} and forbids
+# `hashlib`, `json`, `decimal`. The overlay therefore does its money/weight arithmetic in EXACT scaled-integer
+# fixed point (10^-12 resolution, round-half-even, zero float rounding), accepts and emits `Decimal`-style
+# decimal strings, and seals its output with a small pure-Python SHA-256 over canonical RFC-8259 JSON that is
+# byte-identical to `json.dumps(sort_keys=True, separators=(",", ":"))` + `hashlib.sha256` (asserted by the
+# Wave 33-H test suite). Only the minimal-L2 factor-hedge solve uses numpy float64 (a research statistic);
+# its tickets are quantised to cents.
+#
+# Shared Wave 33-H contract: bool / None / NaN / Inf / stale / malformed inputs raise `Wave33FundOverlayError`;
+# policy vetoes are returned (never raised); `reduce_only` / HALT / FLATTEN are never shrunk, delayed or
+# blocked; O4 global self-defence freeze (or a stale/malformed O4 alert, fail closed) blocks OPENINGS only.
+# ======================================================================================================
+from typing import Any as _W33Any
+from typing import Mapping as _W33Mapping
+from typing import Optional as _W33Optional
+from typing import Sequence as _W33Sequence
+
+import numpy as _w33_np
+
+WAVE33_FUND_UPGRADED: bool = True
+WAVE33_OVERLAY_MODULE: str = "dynamic_rebalance_qp"
+WAVE33_OVERLAY_SCHEMA: str = "apex.wave33h.dynamic_rebalance_qp.v1"
+WAVE33_OVERLAY_EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+WAVE33_UNCERTAINTY_CAP: str = "5"
+WAVE33_FIXED_POINT_DIGITS: int = 12
+
+_W33_S = 10 ** WAVE33_FIXED_POINT_DIGITS
+_W33_MAX_ABS_FX = 10 ** 18 * _W33_S
+_W33_MAX_EPOCH_MS = 253_402_300_799_999
+_W33_DEFAULT_MAX_AGE_MS = 300_000
+_W33_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_W33_IDENT_REST = _W33_ALNUM | frozenset("_.:/-")
+_W33_HEX = frozenset("0123456789abcdef")
+_W33_O4_MAX_ALERT_AGE_MS = 30_000
+_W33_O4_MAX_FUTURE_SKEW_MS = 60_000
+
+
+class Wave33FundOverlayError(ValueError):
+    """Fail-closed rejection of unsafe overlay input (bool / None / NaN / Inf / stale / malformed)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+def _w33_fail(code: str, message: str):
+    raise Wave33FundOverlayError(code, message)
+
+
+def _w33_rdiv(n: int, d: int) -> int:
+    """Integer division rounding half to even (d > 0)."""
+    q, r = divmod(n, d)
+    twice = 2 * r
+    if twice > d or (twice == d and q % 2 == 1):
+        q += 1
+    return q
+
+
+def _w33_parse_fx(value: _W33Any, name: str, *, lo: _W33Any = None, hi: _W33Any = None) -> int:
+    """Strict finite decimal -> scaled int (10^-12). Rejects bool, None, NaN, Inf, garbage, absurd magnitudes."""
+    if isinstance(value, bool) or value is None:
+        _w33_fail("NUMERIC_BOOL_OR_NONE", f"{name} must be a finite number, got {type(value).__name__}")
+    if isinstance(value, int):
+        out = value * _W33_S
+    else:
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                _w33_fail("NUMERIC_NON_FINITE", f"{name} must be finite, got {value!r}")
+            text = repr(value)
+        elif isinstance(value, str) or type(value).__name__ == "Decimal":
+            text = str(value).strip()
+        else:
+            _w33_fail("NUMERIC_TYPE", f"{name} has unsupported numeric type {type(value).__name__}")
+        if not text or len(text) > 80:
+            _w33_fail("NUMERIC_MALFORMED", f"{name} must be a non-empty numeric string (<= 80 chars)")
+        low = text.lower()
+        if "nan" in low or "inf" in low:
+            _w33_fail("NUMERIC_NON_FINITE", f"{name} must be finite, got {text!r}")
+        sign = 1
+        if low[0] in "+-":
+            sign = -1 if low[0] == "-" else 1
+            low = low[1:]
+        mant, _, exp_txt = low.partition("e")
+        whole, _, frac = mant.partition(".")
+        if not (whole + frac) or not (whole + frac).isdigit() or (exp_txt and not exp_txt.lstrip("+-").isdigit()):
+            _w33_fail("NUMERIC_MALFORMED", f"{name} is not a valid decimal: {text!r}")
+        exp10 = int(exp_txt) if exp_txt else 0
+        if abs(exp10) > 60:
+            _w33_fail("NUMERIC_OUT_OF_RANGE", f"{name} exponent out of range")
+        digits = int(whole + frac)
+        shift = WAVE33_FIXED_POINT_DIGITS + exp10 - len(frac)
+        out = digits * 10 ** shift if shift >= 0 else _w33_rdiv(digits, 10 ** (-shift))
+        out *= sign
+    if abs(out) > _W33_MAX_ABS_FX:
+        _w33_fail("NUMERIC_OUT_OF_RANGE", f"{name} magnitude exceeds 1e18")
+    if lo is not None and out < _w33_parse_fx(lo, "lo"):
+        _w33_fail("NUMERIC_OUT_OF_RANGE", f"{name} must be >= {lo}")
+    if hi is not None and out > _w33_parse_fx(hi, "hi"):
+        _w33_fail("NUMERIC_OUT_OF_RANGE", f"{name} must be <= {hi}")
+    return out
+
+
+def _w33_mul(a: int, b: int) -> int:
+    return _w33_rdiv(a * b, _W33_S)
+
+
+def _w33_div(a: int, b: int) -> int:
+    if b == 0:
+        _w33_fail("DIVISION_BY_ZERO", "fixed-point division by zero")
+    return _w33_rdiv(a * _W33_S, b) if b > 0 else _w33_rdiv(-a * _W33_S, -b)
+
+
+def _w33_fx_s(n: int, places: int = 8) -> str:
+    """Plain decimal string of a scaled int, rounded half-even to ``places`` (never '-0')."""
+    q = _w33_rdiv(n, 10 ** (WAVE33_FIXED_POINT_DIGITS - places))
+    sign = "-" if q < 0 else ""
+    q = abs(q)
+    if places == 0:
+        return f"{sign}{q}" if q else "0"
+    return sign + f"{q // 10 ** places}.{str(q % 10 ** places).zfill(places)}"
+
+
+def _w33_fx_from_float(x: float) -> int:
+    if not math.isfinite(x):
+        _w33_fail("NUMERIC_NON_FINITE", "solver produced a non-finite value")
+    return _w33_parse_fx(repr(float(x)), "solver_value")
+
+
+def _w33_int(value: _W33Any, name: str, *, lo: int, hi: int) -> int:
+    if type(value) is not int:
+        _w33_fail("INTEGER_TYPE", f"{name} must be an int, got {type(value).__name__}")
+    if value < lo or value > hi:
+        _w33_fail("INTEGER_OUT_OF_RANGE", f"{name} must be within [{lo}, {hi}], got {value}")
+    return value
+
+
+def _w33_bool(value: _W33Any, name: str) -> bool:
+    if type(value) is not bool:
+        _w33_fail("BOOL_REQUIRED", f"{name} must be a real bool, got {type(value).__name__}")
+    return value
+
+
+def _w33_is_ident(value: _W33Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= 96
+        and value[0] in _W33_ALNUM
+        and all(ch in _W33_IDENT_REST for ch in value)
+    )
+
+
+def _w33_ident(value: _W33Any, name: str) -> str:
+    if not _w33_is_ident(value):
+        _w33_fail("IDENTIFIER_MALFORMED", f"{name} must be 1-96 chars of [A-Za-z0-9_.:/-] starting alphanumeric, got {value!r}")
+    return value
+
+
+def _w33_mapping(value: _W33Any, name: str) -> _W33Mapping:
+    if not isinstance(value, _W33Mapping):
+        _w33_fail("MAPPING_REQUIRED", f"{name} must be a Mapping, got {type(value).__name__}")
+    return value
+
+
+def _w33_ts(value: _W33Any, name: str, *, now_ms: int, max_age_ms: int) -> int:
+    ts = _w33_int(value, name, lo=0, hi=_W33_MAX_EPOCH_MS)
+    if ts > now_ms:
+        _w33_fail("FUTURE_TIMESTAMP", f"{name}={ts} is after now_ms={now_ms}")
+    if now_ms - ts > max_age_ms:
+        _w33_fail("STALE_TELEMETRY", f"{name} age {now_ms - ts}ms exceeds {max_age_ms}ms")
+    return ts
+
+
+def _w33_o4_gate(o4_alert: _W33Any, now_ms: int) -> dict:
+    """Optional O4 alert. Absent = none; stale / malformed = fail-closed freeze of OPENINGS (reductions immune)."""
+    if o4_alert is None:
+        return {"status": "ABSENT", "freeze_openings": False, "vetoed_tokens": frozenset()}
+    try:
+        if not isinstance(o4_alert, _W33Mapping):
+            raise ValueError("alert must be a mapping")
+        stamp = o4_alert.get("now_ms")
+        if type(stamp) is not int or stamp <= 0:
+            raise ValueError("invalid alert timestamp")
+        if not -_W33_O4_MAX_FUTURE_SKEW_MS <= now_ms - stamp <= _W33_O4_MAX_ALERT_AGE_MS:
+            raise ValueError("stale or future alert")
+        frozen = o4_alert.get("o4_global_freeze", False)
+        if type(frozen) is not bool:
+            raise ValueError("o4_global_freeze must be a bool")
+        tokens = o4_alert.get("o4_vetoed_tokens", [])
+        if not isinstance(tokens, (list, tuple)) or any(not isinstance(t, str) or not t or t != t.strip() for t in tokens):
+            raise ValueError("invalid o4_vetoed_tokens")
+        defence = o4_alert.get("self_defence")
+        if defence is not None:
+            if not isinstance(defence, _W33Mapping) or defence.get("verdict") not in ("APEX_SELF_DEFENCE_NO_HOLD", "CLEAR"):
+                raise ValueError("invalid self_defence verdict")
+            frozen = frozen or defence.get("verdict") == "APEX_SELF_DEFENCE_NO_HOLD"
+        vetoed = frozenset(t.upper() for t in tokens)
+    except (ValueError, TypeError, AttributeError):
+        return {"status": "INVALID_FAIL_CLOSED", "freeze_openings": True, "vetoed_tokens": frozenset()}
+    return {"status": "ACTIVE" if (frozen or vetoed) else "CLEAR", "freeze_openings": frozen, "vetoed_tokens": vetoed}
+
+
+def _w33_veto(code: str, subject: str) -> dict:
+    return {"code": code, "subject": subject}
+
+
+# ---- canonical RFC-8259 JSON + pure-Python SHA-256 (no `json` / `hashlib`; parity-tested against both) ----
+def _w33_jstr(text: str) -> str:
+    out = ['"']
+    for ch in text:
+        o = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif o < 0x20 or o > 0x7E:
+            if o > 0xFFFF:
+                o -= 0x10000
+                out.append("\\u%04x\\u%04x" % (0xD800 + (o >> 10), 0xDC00 + (o & 0x3FF)))
+            else:
+                out.append("\\u%04x" % o)
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _w33_canon(obj: _W33Any) -> str:
+    if obj is None:
+        return "null"
+    if obj is True:
+        return "true"
+    if obj is False:
+        return "false"
+    if isinstance(obj, int):
+        return str(obj)
+    if isinstance(obj, str):
+        return _w33_jstr(obj)
+    if isinstance(obj, (list, tuple)):
+        return "[" + ",".join(_w33_canon(x) for x in obj) + "]"
+    if isinstance(obj, dict):
+        return "{" + ",".join(_w33_jstr(k) + ":" + _w33_canon(obj[k]) for k in sorted(obj)) + "}"
+    raise TypeError(f"non-canonical overlay value of type {type(obj).__name__}")
+
+
+_W33_K = (
+    0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+    0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+    0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+    0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+    0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+    0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+    0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+    0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
+)
+
+
+def _w33_sha256_hex(data: bytes) -> str:
+    def rotr(x: int, n: int) -> int:
+        return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
+
+    h = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19]
+    msg = bytearray(data)
+    bit_len = len(msg) * 8
+    msg.append(0x80)
+    while len(msg) % 64 != 56:
+        msg.append(0)
+    msg += bit_len.to_bytes(8, "big")
+    for off in range(0, len(msg), 64):
+        w = [int.from_bytes(msg[off + 4 * i: off + 4 * i + 4], "big") for i in range(16)]
+        for i in range(16, 64):
+            s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)
+            s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10)
+            w.append((w[i - 16] + s0 + w[i - 7] + s1) & 0xFFFFFFFF)
+        a, b, c, d, e, f, g, hh = h
+        for i in range(64):
+            s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+            ch = (e & f) ^ (~e & 0xFFFFFFFF & g)
+            t1 = (hh + s1 + ch + _W33_K[i] + w[i]) & 0xFFFFFFFF
+            s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+            t2 = (s0 + ((a & b) ^ (a & c) ^ (b & c))) & 0xFFFFFFFF
+            hh, g, f, e, d, c, b, a = g, f, e, (d + t1) & 0xFFFFFFFF, c, b, a, (t1 + t2) & 0xFFFFFFFF
+        h = [(x + y) & 0xFFFFFFFF for x, y in zip(h, (a, b, c, d, e, f, g, hh))]
+    return "".join(f"{x:08x}" for x in h)
+
+
+def _w33_seal(payload: dict) -> dict:
+    body = {k: v for k, v in payload.items() if k != "overlay_sha256"}
+    body["overlay_sha256"] = _w33_sha256_hex(_w33_canon({k: v for k, v in body.items() if k != "overlay_sha256"}).encode("utf-8"))
+    return body
+
+
+def verify_wave33_overlay_seal(overlay: _W33Any) -> bool:
+    """True iff ``overlay`` is a sealed Wave 33-H overlay record whose ``overlay_sha256`` matches its body."""
+    if not isinstance(overlay, _W33Mapping):
+        return False
+    digest = overlay.get("overlay_sha256")
+    if not (isinstance(digest, str) and len(digest) == 64 and all(ch in _W33_HEX for ch in digest)):
+        return False
+    try:
+        return _w33_sha256_hex(_w33_canon({k: v for k, v in overlay.items() if k != "overlay_sha256"}).encode("utf-8")) == digest
+    except (TypeError, ValueError):
+        return False
+
+
+def _w33_envelope(*, now_ms: int, vetoes: list, accepted: int, total: int, body: dict) -> dict:
+    if total > 0 and accepted == 0:
+        status = "VETOED"
+    elif vetoes:
+        status = "PARTIAL" if accepted > 0 else "VETOED"
+    else:
+        status = "OK"
+    out = {
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "module": WAVE33_OVERLAY_MODULE,
+        "wave33_fund_upgraded": True,
+        "execution_mode": WAVE33_OVERLAY_EXECUTION_MODE,
+        "live_order_capable": False,
+        "as_of_ms": now_ms,
+        "status": status,
+        "vetoes": sorted(vetoes, key=lambda v: (v["code"], v["subject"])),
+    }
+    out.update(body)
+    return _w33_seal(out)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Module 5: Dynamic Rebalance QP - Adaptive-Conformal uncertainty turnover penalty and the Center Book
+# orthogonal factor neutralizer (Wave 31-A / 31-B).
+# ---------------------------------------------------------------------------------------------------
+def _w33_weight_map(raw: _W33Any, name: str) -> dict:
+    out: dict = {}
+    for key, val in _w33_mapping(raw, name).items():
+        out[_w33_ident(key, f"{name} key").upper()] = _w33_parse_fx(val, f"{name}[{key}]", lo=-10, hi=10)
+    return out
+
+
+def _w33_split_trade(current: int, target: int) -> tuple:
+    """Split a weight change into (risk-reducing part, risk-adding part); the parts sum to ``target - current``."""
+    delta = target - current
+    if delta == 0:
+        return 0, 0
+    if current == 0 or (delta > 0) == (current > 0):
+        return 0, delta
+    if abs(delta) <= abs(current):
+        return delta, 0
+    return -current, delta + current  # flatten first; the remainder is a fresh opening on the other side
+
+
+def _w33_min_l2_hedge(net_usd: dict, loadings: _W33Any, instruments: _W33Any, cap_usd: _W33Any) -> dict:
+    """Minimal-L2 orthogonal hedge h = -pinv(B_H) @ (B e) with the engine's cap + exact line-search guard."""
+    lmap = _w33_mapping(loadings, "factor_loadings")
+    clean: dict = {}
+    factors: set = set()
+    for asset, fmap in lmap.items():
+        row = {}
+        for fname, beta in _w33_mapping(fmap, f"factor_loadings[{asset}]").items():
+            row[_w33_ident(fname, "factor name")] = _w33_parse_fx(beta, f"factor_loadings[{asset}][{fname}]", lo=-1000, hi=1000)
+            factors.add(fname)
+        clean[_w33_ident(asset, "factor_loadings asset").upper()] = row
+    fnames = sorted(factors)
+    if instruments is None:
+        hedges = sorted(clean)
+    else:
+        if isinstance(instruments, (str, bytes)) or not isinstance(instruments, _W33Sequence):
+            _w33_fail("HEDGE_INSTRUMENTS_SEQUENCE_REQUIRED", "hedge_instruments must be a sequence of asset ids")
+        hedges = sorted({_w33_ident(h, "hedge instrument").upper() for h in instruments})
+    if not fnames or not hedges:
+        return {"factor_names": fnames, "hedge_instruments": hedges, "hedge_tickets": [], "drift_l2_before_usd": "0.00", "drift_l2_after_usd": "0.00"}
+
+    def beta(asset: str, f: str) -> float:
+        return clean.get(asset, {}).get(f, 0) / _W33_S
+
+    e = _w33_np.array([net_usd.get(a, 0) / _W33_S for a in sorted(set(net_usd) | set(clean))], dtype=float)
+    e_assets = sorted(set(net_usd) | set(clean))
+    drift = _w33_np.array([sum(beta(a, f) * x for a, x in zip(e_assets, e)) for f in fnames], dtype=float)
+    b_h = _w33_np.array([[beta(h, f) for h in hedges] for f in fnames], dtype=float)
+    h_vec = -(_w33_np.linalg.pinv(b_h) @ drift)
+    if cap_usd is not None:
+        cap = _w33_parse_fx(cap_usd, "max_hedge_notional_usd", lo=0) / _W33_S
+        h_clip = _w33_np.clip(h_vec, -cap, cap)
+        bh = b_h @ h_clip
+        denom = float(bh @ bh)
+        theta = 0.0 if denom <= 0 else min(1.0, max(0.0, float(-(drift @ bh)) / denom))
+        h_vec = h_clip * theta
+    after = drift + b_h @ h_vec
+    tickets = []
+    for asset, val in zip(hedges, h_vec):
+        cents = _w33_fx_from_float(round(float(val), 2))
+        if abs(cents) >= _w33_parse_fx("0.01", "min_ticket"):
+            tickets.append({"asset": asset, "side": "BUY" if cents > 0 else "SELL", "signed_notional_usd": _w33_fx_s(cents, 2), "reduce_only": True})
+    return {
+        "factor_names": fnames,
+        "hedge_instruments": hedges,
+        "drift_l2_before_usd": _w33_fx_s(_w33_fx_from_float(float(_w33_np.linalg.norm(drift))), 2),
+        "drift_l2_after_usd": _w33_fx_s(_w33_fx_from_float(float(_w33_np.linalg.norm(after))), 2),
+        "hedge_tickets": tickets,
+    }
+
+
+def apply_wave33_fund_overlay(
+    *,
+    current_weights: _W33Mapping,
+    target_weights: _W33Mapping,
+    conformal_halfwidths: _W33Mapping,
+    snapshot_ts_ms: int,
+    now_ms: int,
+    max_age_ms: int = _W33_DEFAULT_MAX_AGE_MS,
+    base_turnover_penalty: _W33Any = "1",
+    uncertainty_gain: _W33Any = "4",
+    equity_usd: _W33Any = None,
+    factor_neutral: bool = True,
+    factor_loadings: _W33Optional[_W33Mapping] = None,
+    hedge_instruments: _W33Optional[_W33Sequence] = None,
+    max_hedge_notional_usd: _W33Any = None,
+    reduce_only_assets: _W33Sequence = (),
+    o4_alert: _W33Optional[_W33Mapping] = None,
+) -> dict:
+    """Opt-in Wave 33-H overlay on a proposed rebalance (current -> target weights).
+
+    Every risk-ADDING weight change is shrunk by ``1 / (1 + lambda_i)`` where
+    ``lambda_i = base * (1 + gain * min(halfwidth_i, 5))`` and ``halfwidth_i`` is the Adaptive Conformal
+    relative interval half-width of that asset's alpha forecast: the more uncertain the forecast, the more the
+    optimiser is held back toward the current book. Risk-REDUCING parts (including the flatten leg of a sign
+    flip) are never shrunk and are never blocked by O4 / reduce-only asset locks. The optional Center Book
+    neutralizer then solves the minimal-L2 orthogonal hedge for the net factor drift of the post-trade book.
+    """
+    now = _w33_int(now_ms, "now_ms", lo=1, hi=_W33_MAX_EPOCH_MS)
+    age = _w33_int(max_age_ms, "max_age_ms", lo=1, hi=86_400_000)
+    _w33_ts(snapshot_ts_ms, "snapshot_ts_ms", now_ms=now, max_age_ms=age)
+    cur = _w33_weight_map(current_weights, "current_weights")
+    tgt = _w33_weight_map(target_weights, "target_weights")
+    widths: dict = {}
+    for key, val in _w33_mapping(conformal_halfwidths, "conformal_halfwidths").items():
+        widths[_w33_ident(key, "conformal_halfwidths key").upper()] = _w33_parse_fx(val, f"conformal_halfwidths[{key}]", lo=0)
+    base = _w33_parse_fx(base_turnover_penalty, "base_turnover_penalty", lo=0, hi=1000)
+    gain = _w33_parse_fx(uncertainty_gain, "uncertainty_gain", lo=0, hi=1000)
+    cap_u = _w33_parse_fx(WAVE33_UNCERTAINTY_CAP, "uncertainty_cap")
+    _w33_bool(factor_neutral, "factor_neutral")
+    if isinstance(reduce_only_assets, (str, bytes)) or not isinstance(reduce_only_assets, _W33Sequence):
+        _w33_fail("REDUCE_ONLY_ASSETS_SEQUENCE_REQUIRED", "reduce_only_assets must be a sequence of asset ids")
+    locked = frozenset(_w33_ident(a, "reduce_only_assets item").upper() for a in reduce_only_assets)
+    gate = _w33_o4_gate(o4_alert, now)
+    one = _W33_S
+    rows: list = []
+    vetoes: list = []
+    w_out: dict = {}
+    requested = 0
+    executed = 0
+    missing_width: list = []
+    for a in sorted(set(cur) | set(tgt)):
+        c = cur.get(a, 0)
+        t = tgt.get(a, 0)
+        red, add = _w33_split_trade(c, t)
+        if a in widths:
+            u = min(widths[a], cap_u)
+        else:
+            u = cap_u
+            if red != 0 or add != 0:
+                missing_width.append(a)
+        lam = _w33_mul(base, one + _w33_mul(gain, u))
+        blocked = add != 0 and (a in locked or gate["freeze_openings"] or a in gate["vetoed_tokens"])
+        shrink = 0 if blocked else _w33_div(one, one + lam)
+        if blocked:
+            vetoes.append(_w33_veto("REDUCE_ONLY_ASSET_OPENING_BLOCKED" if a in locked else "O4_SELF_DEFENCE_OPENING_BLOCKED", a))
+        ex = red + _w33_mul(shrink, add)
+        w_out[a] = c + ex
+        requested += abs(t - c)
+        executed += abs(ex)
+        rows.append(
+            {
+                "asset": a,
+                "current_weight": _w33_fx_s(c),
+                "target_weight": _w33_fx_s(t),
+                "reducing_part": _w33_fx_s(red),
+                "adding_part": _w33_fx_s(add),
+                "uncertainty_halfwidth": _w33_fx_s(u, 6),
+                "turnover_penalty_lambda": _w33_fx_s(lam, 6),
+                "adding_shrink": _w33_fx_s(shrink, 6),
+                "executed_trade": _w33_fx_s(ex),
+                "weight_out": _w33_fx_s(c + ex),
+            }
+        )
+    hedge = None
+    skipped = None
+    if factor_neutral:
+        if equity_usd is None:
+            skipped = "EQUITY_USD_NOT_SUPPLIED"
+        elif factor_loadings is None:
+            skipped = "FACTOR_LOADINGS_NOT_SUPPLIED"
+        else:
+            eq = _w33_parse_fx(equity_usd, "equity_usd", lo=0)
+            if eq <= 0:
+                _w33_fail("NUMERIC_OUT_OF_RANGE", "equity_usd must be > 0")
+            hedge = _w33_min_l2_hedge({a: _w33_mul(w, eq) for a, w in w_out.items()}, factor_loadings, hedge_instruments, max_hedge_notional_usd)
+    body = {
+        "o4": {"status": gate["status"], "freeze_openings": gate["freeze_openings"]},
+        "snapshot_ts_ms": snapshot_ts_ms,
+        "base_turnover_penalty": _w33_fx_s(base, 6),
+        "uncertainty_gain": _w33_fx_s(gain, 6),
+        "turnover_requested": _w33_fx_s(requested),
+        "turnover_executed": _w33_fx_s(executed),
+        "turnover_saved": _w33_fx_s(requested - executed),
+        "conformal_width_missing_assets": sorted(missing_width),
+        "assets": rows,
+        "factor_neutralizer": hedge,
+        "factor_neutralizer_skipped_reason": skipped,
+    }
+    return _w33_envelope(now_ms=now, vetoes=vetoes, accepted=len(rows), total=len(rows), body=body)
+
+
 __all__ = [
     "HYPERLIQUID_TAKER_BP",
     "HYPERLIQUID_MAKER_BP",
@@ -1661,4 +2189,8 @@ __all__ = [
     "step_dynamic_rebalance",
     "simulate_gp_vs_naive_causal",
     "generate_multi_horizon_market",
+    "WAVE33_FUND_UPGRADED",
+    "Wave33FundOverlayError",
+    "apply_wave33_fund_overlay",
+    "verify_wave33_overlay_seal",
 ]
