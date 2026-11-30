@@ -1751,3 +1751,92 @@ def generate_vol_surface_signals_causal(
                 iv30_buf.pop(0)
 
     return outputs
+
+
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY = True
+LIVE_ORDER_CAPABLE = False
+WAVE33_INFRA_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Qualify H12 gamma-pin research near a Deribit Friday 08:00 UTC expiry.
+
+    Use matched-expiry wing quantities and cash-neutralized VRP in bps.
+    The caller supplies exact Decimal spot, strike, open interest and costs.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        # The legacy import allowlist excludes decimal. Use the supplied Decimal.
+        cls = type(value)
+        if (cls.__module__, cls.__name__) != ("decimal", "Decimal") or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def integer(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not int:
+            raise ValueError(key)
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    try:
+        expiry = integer("expiry_ms", 0)
+        window = integer("pin_window_ms", 1)
+        spot = number("spot_px", 0)
+        strike = number("pin_strike", 0)
+        max_distance = number("max_pin_distance_bp", 0)
+        oi = number("pin_open_interest", 0)
+        min_oi = number("min_open_interest", 0)
+        stress = number("box_stress_bp")
+        short_qty = number("short_qty", 0)
+        put_wings = number("put_wing_qty", 0)
+        call_wings = number("call_wing_qty", 0)
+        gross = number("gross_vrp_bp")
+        cost = number("wing_cost_bp", 0)
+        if min(spot, strike, short_qty, min_oi) <= 0:
+            raise ValueError("spot, strike, short quantity and minimum open interest must be positive")
+        # Unix day zero was Thursday. The remainder identifies Friday in UTC.
+        day, time_of_day = divmod(expiry, 86_400_000)
+        if day % 7 != 1 or time_of_day != 28_800_000 or not 0 < expiry - now_ms <= window:
+            return {"allowed": False, "reason": "H12_EXPIRY"}
+        if min(put_wings, call_wings) < short_qty:
+            return {"allowed": False, "reason": "UNCOVERED_WINGS"}
+        if stress >= 100:
+            return {"allowed": False, "reason": "R2_BOX_STRESS"}
+        distance = abs(strike - spot) * 10_000 / spot
+        if distance > max_distance or oi < min_oi:
+            return {"allowed": False, "reason": "H12_GAMMA_PIN", "gamma_pin": False}
+        net = gross - cost
+        return {
+            "allowed": net > 0, "reason": "PASS" if net > 0 else "NONPOSITIVE_VRP",
+            "gamma_pin": True, "pin_distance_bp": distance, "net_vrp_bp": net,
+            "size_multiplier": type(stress)("0.75" if stress >= 60 else "1"),
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

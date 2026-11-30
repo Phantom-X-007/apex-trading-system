@@ -2300,3 +2300,94 @@ def simulate_smart_passive_execution(
         protected_vs_taker_bp=imm_result.is_bp - protected_result.is_bp,
         naive_vs_taker_bp=imm_result.is_bp - naive_result.is_bp,
     )
+
+
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY = True
+LIVE_ORDER_CAPABLE = False
+WAVE33_INFRA_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Gate a dollar, volume or tick-imbalance bar and price cancel-priority ALO.
+
+    Use the accumulators for the current information bar and measured VPIN.
+    The caller supplies exact Decimal thresholds, fee and markout inputs.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        # The legacy import allowlist excludes decimal. Use the supplied Decimal.
+        cls = type(value)
+        if (cls.__module__, cls.__name__) != ("decimal", "Decimal") or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def integer(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not int:
+            raise ValueError(key)
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def flag(key):
+        value = snapshot[key]
+        if type(value) is not bool:
+            raise ValueError(key)
+        return value
+
+    try:
+        clock = snapshot["clock"]
+        dollar = number("dollar_volume", 0)
+        volume = number("base_volume", 0)
+        ticks = integer("signed_tick_count")
+        threshold = number("bar_threshold", 0)
+        vpin = number("vpin", 0, 1)
+        vpin_limit = number("vpin_limit", 0, 1)
+        post_only = flag("post_only")
+        cancel_priority = flag("cancel_priority")
+        save = number("cancel_save_probability", 0, 1)
+        fee = number("fee_bp")
+        markout = number("adverse_markout_bp", 0)
+        gross = number("gross_edge_bp")
+        if type(clock) is not str or threshold == 0:
+            raise ValueError("clock or bar_threshold")
+        bar_ready = {"DOLLAR": dollar, "VOLUME": volume, "TIB": abs(ticks)}[clock] >= threshold
+        if not (post_only and cancel_priority):
+            return {"allowed": False, "reason": "CANCEL_PRIORITY_REQUIRED"}
+        if vpin >= vpin_limit:
+            return {"allowed": False, "reason": "VPIN_TOXICITY"}
+        if not bar_ready:
+            return {"allowed": False, "reason": "BAR_NOT_READY", "bar_ready": False}
+        cost = fee + markout * (1 - save)
+        net = gross - cost
+        return {
+            "allowed": net > 0, "reason": "PASS" if net > 0 else "ALO_COST_GATE",
+            "bar_ready": True, "alo_cost_bp": cost, "net_edge_bp": net,
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

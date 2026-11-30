@@ -39,6 +39,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Dict, Mapping, Optional, Sequence
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -148,3 +149,90 @@ def backtest_index_rebal(
         "net_exposure": held.sum(axis=1),
         "turnover": turnover.sum(axis=1),
     }, index=closes.index)
+
+
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY = True
+LIVE_ORDER_CAPABLE = False
+WAVE33_INFRA_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Price a published H11 rebalance in an S1 overnight entry window.
+
+    The flow estimate is already signed in the direction of the trade.
+    Apply the signed S1 drift and two HIP-3 taker fees in bps.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def integer(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not int:
+            raise ValueError(key)
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def flag(key):
+        value = snapshot[key]
+        if type(value) is not bool:
+            raise ValueError(key)
+        return value
+
+    try:
+        announced = integer("announced_ms", 0)
+        effective = integer("effective_ms", 0)
+        window = integer("entry_window_ms", 1)
+        direction = integer("direction", -1, 1)
+        if direction == 0:
+            raise ValueError("direction")
+        overnight = flag("overnight")
+        growth = flag("growth_mode")
+        cascade = flag("cascade_veto")
+        flow = number("flow_edge_bp")
+        drift = number("overnight_drift_bp")
+        other = number("other_round_trip_bp", 0)
+        if cascade:
+            return {"allowed": False, "reason": "O2_CASCADE"}
+        if not (announced <= observed and 0 < effective - now_ms <= window):
+            return {"allowed": False, "reason": "H11_CALENDAR"}
+        if not overnight:
+            return {"allowed": False, "reason": "S1_SESSION"}
+        breakeven = 2 * Decimal("0.9" if growth else "9") + other
+        net = flow + direction * drift - breakeven
+        return {
+            "allowed": net > 0,
+            "reason": "PASS" if net > 0 else "BELOW_BREAKEVEN",
+            "breakeven_bp": breakeven,
+            "net_edge_bp": net,
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

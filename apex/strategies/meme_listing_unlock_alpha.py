@@ -3946,6 +3946,8 @@ def build_meme_event_summary(
 
 
 __all__ = [
+    "WAVE33_INFRA_UPGRADED",
+    "apply_wave33_infra_overlay",
     "EXECUTION_MODE",
     "PAPER_SHADOW_ONLY",
     "LIVE_ORDER_CAPABLE",
@@ -3997,3 +3999,87 @@ __all__ = [
     "load_meme_event_panel_from_disk",
     "build_meme_event_summary",
 ]
+
+
+WAVE33_INFRA_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Gate M8 listing longs and M10 unlock shorts on a public event snapshot.
+
+    M8 uses time since announcement and runs through the listing open.
+    M10 uses the lead into the unlock and requires positive G2 team-to-
+    exchange inflow. Bubblemap concentration is a fraction.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def integer(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not int:
+            raise ValueError(key)
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def flag(key):
+        value = snapshot[key]
+        if type(value) is not bool:
+            raise ValueError(key)
+        return value
+
+    try:
+        mechanism = snapshot["mechanism"]
+        if type(mechanism) is not str or mechanism not in ("M8", "M10"):
+            raise ValueError("mechanism")
+        shield_pass = flag("shield_pass")
+        share = number("bubblemap_share", 0, 1)
+        announced = integer("announced_ms", 0)
+        effective = integer("effective_ms", 0)
+        window = integer("timing_window_ms", 1)
+        if not shield_pass:
+            return {"allowed": False, "reason": "MEME_SHIELD"}
+        if share > Decimal("0.30"):
+            return {"allowed": False, "reason": "BUBBLEMAP_CONCENTRATION"}
+        offset = effective - now_ms
+        if announced > observed or effective < announced:
+            return {"allowed": False, "reason": f"{mechanism}_TIMING"}
+        if mechanism == "M8":
+            if now_ms - announced > window or offset < 0:
+                return {"allowed": False, "reason": "M8_TIMING"}
+            return {"allowed": True, "reason": "PASS", "signal_side": 1, "event_offset_ms": offset}
+        inflow = number("team_exchange_inflow", 0)
+        if not 0 < offset <= window:
+            return {"allowed": False, "reason": "M10_TIMING"}
+        if inflow == 0:
+            return {"allowed": False, "reason": "G2_INFLOW_REQUIRED"}
+        return {"allowed": True, "reason": "PASS", "signal_side": -1, "event_offset_ms": offset}
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

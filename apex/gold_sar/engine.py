@@ -21,7 +21,8 @@ Trades come back as a DataFrame (one row a closed position) and, when asked, an 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from decimal import Decimal
+from typing import Mapping, Optional
 
 import numpy as np
 import pandas as pd
@@ -684,3 +685,96 @@ def run_days(t: np.ndarray, bid: np.ndarray, ask: np.ndarray, n1s: np.ndarray, p
                np.ascontiguousarray(n1s, dtype=np.float64), np.ascontiguousarray(pvec, dtype=np.float64), np.zeros((0, N_TCOLS)),
                np.zeros((1, N_ECOLS)), False, dagg, day0)
     return pd.DataFrame(dagg[days - day0], index=pd.Index(days, name="day"), columns=["net", "gross_mid", "fees", "trades"])
+
+
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY = True
+LIVE_ORDER_CAPABLE = False
+WAVE33_INFRA_UPGRADED = True
+
+
+def _wave33_box_multiplier(stress_bp: Decimal) -> Decimal:
+    """R2 thresholds use the box spread over the Treasury bill rate."""
+    if stress_bp >= 130:
+        return Decimal("0.25")
+    if stress_bp >= 100:
+        return Decimal("0.50")
+    if stress_bp >= 60:
+        return Decimal("0.75")
+    return Decimal(1)
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Apply the demo-only guard, S1/S2 alignment and an R2-throttled 4x ATR stop.
+
+    Entry, mark and ATR are in the same price units. The terminal must
+    report demo mode explicitly, and both session signals must align.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def integer(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not int:
+            raise ValueError(key)
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def flag(key):
+        value = snapshot[key]
+        if type(value) is not bool:
+            raise ValueError(key)
+        return value
+
+    try:
+        account_mode = snapshot["account_mode"]
+        if type(account_mode) is not str or account_mode != "demo":
+            return {"allowed": False, "reason": "MT5_DEMO_REQUIRED"}
+        entry = number("entry_px", 0)
+        mark = number("mark_px", 0)
+        atr = number("atr", 0)
+        side = integer("side", -1, 1)
+        s1 = flag("s1_aligned")
+        s2 = flag("s2_aligned")
+        stress = number("box_stress_bp")
+        if min(entry, mark, atr) <= 0 or side == 0:
+            raise ValueError("prices, ATR and direction")
+        stop = entry - side * 4 * atr
+        if side * (mark - stop) <= 0:
+            return {"allowed": False, "reason": "ATR_STOP", "stop_px": stop}
+        if not (s1 and s2):
+            return {"allowed": False, "reason": "SESSION_ALIGNMENT"}
+        return {
+            "allowed": True, "reason": "PASS", "stop_px": stop,
+            "size_multiplier": _wave33_box_multiplier(stress),
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

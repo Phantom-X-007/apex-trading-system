@@ -3851,3 +3851,92 @@ def build_onchain_vrp_events_summary(
     summary["summary_sha256"] = _sha256_hex(summary)
     summary["summary_sha256_16"] = summary["summary_sha256"][:16]
     return _to_json_safe(summary)
+
+
+WAVE33_INFRA_UPGRADED = True
+
+
+def _wave33_box_multiplier(stress_bp: Decimal) -> Decimal:
+    """R2 thresholds use the box spread over the Treasury bill rate."""
+    if stress_bp >= 130:
+        return Decimal("0.25")
+    if stress_bp >= 100:
+        return Decimal("0.50")
+    if stress_bp >= 60:
+        return Decimal("0.75")
+    return Decimal(1)
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Screen European box-financed VRP with fully covered long wings.
+
+    Quantities refer to the same expiry and multiplier. The snapshot supplies
+    both normalized event entropy scores, R2 box stress and the Drift veto.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def flag(key):
+        value = snapshot[key]
+        if type(value) is not bool:
+            raise ValueError(key)
+        return value
+
+    try:
+        style = snapshot["exercise_style"]
+        if type(style) is not str or style != "european":
+            return {"allowed": False, "reason": "EUROPEAN_ONLY"}
+        short_qty = number("short_qty", 0)
+        put_wings = number("put_wing_qty", 0)
+        call_wings = number("call_wing_qty", 0)
+        stress = number("box_stress_bp")
+        macro = number("macro_entropy", 0, 1)
+        weather = number("weather_entropy", 0, 1)
+        limit = number("entropy_limit", 0, 1)
+        drift_veto = flag("drift_veto")
+        gross = number("gross_vrp_bp")
+        cost = number("hedge_cost_bp", 0)
+        if short_qty == 0:
+            raise ValueError("short_qty")
+        if drift_veto:
+            return {"allowed": False, "reason": "DRIFT_BLOCKED"}
+        if min(put_wings, call_wings) < short_qty:
+            return {"allowed": False, "reason": "UNCOVERED_WINGS"}
+        if max(macro, weather) >= limit:
+            return {"allowed": False, "reason": "ENTROPY_HALT"}
+        if stress >= 100:
+            return {"allowed": False, "reason": "R2_BOX_STRESS"}
+        net = gross - cost
+        return {
+            "allowed": net > 0, "reason": "PASS" if net > 0 else "NONPOSITIVE_VRP",
+            "net_vrp_bp": net, "size_multiplier": _wave33_box_multiplier(stress),
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

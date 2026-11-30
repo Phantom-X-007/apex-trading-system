@@ -2431,3 +2431,88 @@ def simulate_parity_stream_causal(
         "rejection_counts": rejection_counts,
         "decisions": decisions,
     }
+
+
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY = True
+LIVE_ORDER_CAPABLE = False
+WAVE33_INFRA_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Price a same-expiry European box using executable four-leg cash flows.
+
+    Premium, fees and financing/collateral cost are exact Decimal USD
+    per box, with strikes already normalized for the contract multiplier.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        # The legacy import allowlist excludes decimal. Use the supplied Decimal.
+        cls = type(value)
+        if (cls.__module__, cls.__name__) != ("decimal", "Decimal") or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def flag(key):
+        value = snapshot[key]
+        if type(value) is not bool:
+            raise ValueError(key)
+        return value
+
+    try:
+        styles = snapshot["option_styles"]
+        if not isinstance(styles, (tuple, list)) or len(styles) != 4 or any(
+            type(style) is not str or style != "european" for style in styles
+        ):
+            return {"allowed": False, "reason": "EUROPEAN_ONLY"}
+        side = snapshot["box_side"]
+        low = number("strike_low", 0)
+        high = number("strike_high", 0)
+        premium = number("premium_usd", 0)
+        fees = number("fees_usd", 0)
+        carry_cost = number("financing_cost_usd", 0)
+        stress = number("box_stress_bp")
+        o4_veto = flag("o4_veto")
+        drift_veto = flag("drift_veto")
+        if type(side) is not str or side not in ("BUY", "SELL") or not 0 < low < high:
+            raise ValueError("box side or strikes")
+        if drift_veto:
+            return {"allowed": False, "reason": "DRIFT_BLOCKED"}
+        if o4_veto:
+            return {"allowed": False, "reason": "O4_VETO"}
+        if stress >= 100:
+            return {"allowed": False, "reason": "R2_BOX_STRESS"}
+        payoff = high - low
+        gross = payoff - premium if side == "BUY" else premium - payoff
+        net = gross - fees - carry_cost
+        return {
+            "allowed": net > 0, "reason": "PASS" if net > 0 else "NONPOSITIVE_PARITY",
+            "box_payoff_usd": payoff, "net_parity_usd": net,
+            "size_multiplier": type(stress)("0.75" if stress >= 60 else "1"),
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

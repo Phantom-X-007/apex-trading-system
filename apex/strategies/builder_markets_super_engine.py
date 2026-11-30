@@ -4220,3 +4220,91 @@ def build_builder_markets_summary(
 
     payload_no_hash["report_sha256"] = sha256_canonical(payload_no_hash)
     return payload_no_hash
+
+
+WAVE33_INFRA_UPGRADED = True
+
+
+def _wave33_box_multiplier(stress_bp: Decimal) -> Decimal:
+    """R2 thresholds use the box spread over the Treasury bill rate."""
+    if stress_bp >= 130:
+        return Decimal("0.25")
+    if stress_bp >= 100:
+        return Decimal("0.50")
+    if stress_bp >= 60:
+        return Decimal("0.75")
+    return Decimal(1)
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Price one HIP-3 entry and apply the O2 and R2 gates.
+
+    The snapshot carries venue mode, cancel-save probability and measured adverse
+    markout. Fees are the research base schedule in bps per fill.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def flag(key):
+        value = snapshot[key]
+        if type(value) is not bool:
+            raise ValueError(key)
+        return value
+
+    try:
+        growth_mode = flag("growth_mode")
+        post_only = flag("post_only")
+        cancel_priority = flag("cancel_priority")
+        save_probability = number("cancel_save_probability", 0, 1)
+        adverse = number("adverse_markout_bp", 0)
+        other_cost = number("other_cost_bp", 0)
+        gross_edge = number("gross_edge_bp")
+        cascade_veto = flag("cascade_veto")
+        box_stress = number("box_stress_bp")
+        if cascade_veto:
+            return {"allowed": False, "reason": "O2_CASCADE"}
+        if post_only and not cancel_priority:
+            return {"allowed": False, "reason": "CANCEL_PRIORITY_REQUIRED"}
+        fee_bp = Decimal(3 if post_only else 9)
+        if growth_mode:
+            fee_bp /= 10
+        cancel_value = adverse * save_probability if post_only else Decimal(0)
+        cost_bp = fee_bp + other_cost + adverse - cancel_value
+        net_edge = gross_edge - cost_bp
+        return {
+            "allowed": net_edge > 0,
+            "reason": "PASS" if net_edge > 0 else "BELOW_BREAKEVEN",
+            "fee_bp": fee_bp,
+            "cancel_option_bp": cancel_value,
+            "net_edge_bp": net_edge,
+            "size_multiplier": _wave33_box_multiplier(box_stress),
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

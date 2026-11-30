@@ -2208,6 +2208,8 @@ def simulate_prediction_arb_stream_causal(
 
 
 __all__ = [
+    "WAVE33_INFRA_UPGRADED",
+    "apply_wave33_infra_overlay",
     "BP_DENOM",
     "DAYS_PER_YEAR",
     "DEFAULT_MAX_SIZE_USD",
@@ -2227,3 +2229,88 @@ __all__ = [
     "price_crypto_binary_and_onetouch",
     "simulate_prediction_arb_stream_causal",
 ]
+
+
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY = True
+LIVE_ORDER_CAPABLE = False
+WAVE33_INFRA_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Reprice a weather contract from the NOAA/ECMWF public-feed ensemble.
+
+    Model probabilities must target the same contract and forecast horizon.
+    The snapshot timestamp is the local receipt of the public release. The
+    H16 limit bounds release-to-decision latency. Entropy is in bits.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def integer(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not int:
+            raise ValueError(key)
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def flag(key):
+        value = snapshot[key]
+        if type(value) is not bool:
+            raise ValueError(key)
+        return value
+
+    try:
+        noaa = number("noaa_probability", 0, 1)
+        ecmwf = number("ecmwf_probability", 0, 1)
+        weight = number("noaa_weight", 0, 1)
+        outcome = snapshot["outcome"]
+        ask = number("ask_price", 0, 1)
+        fee = number("fee_per_contract", 0)
+        public = flag("public_feed")
+        published = integer("published_ms", 0)
+        delay = integer("max_feed_delay_ms", 1)
+        if type(outcome) is not str or outcome not in ("YES", "NO") or ask in (0, 1) or weight in (0, 1):
+            raise ValueError("outcome, price or ensemble weight")
+        if not public:
+            return {"allowed": False, "reason": "H16_PUBLIC_FEED_REQUIRED"}
+        if not published <= observed or now_ms - published > delay:
+            return {"allowed": False, "reason": "H16_FEED_DELAY"}
+        yes = noaa * weight + ecmwf * (1 - weight)
+        no = 1 - yes
+        entropy = Decimal(0) if yes in (0, 1) else -(yes * yes.ln() + no * no.ln()) / Decimal(2).ln()
+        net = (yes if outcome == "YES" else no) - ask - fee
+        return {
+            "allowed": net > 0, "reason": "PASS" if net > 0 else "NONPOSITIVE_EDGE",
+            "ensemble_probability": yes, "net_edge_per_contract": net, "event_entropy": entropy,
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

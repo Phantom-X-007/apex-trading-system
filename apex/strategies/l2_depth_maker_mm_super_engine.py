@@ -4001,6 +4001,8 @@ def build_l2_depth_mm_summary(
 
 
 __all__ = [
+    "WAVE33_INFRA_UPGRADED",
+    "apply_wave33_infra_overlay",
     "EXECUTION_MODE",
     "PAPER_SHADOW_ONLY",
     "LIVE_ORDER_CAPABLE",
@@ -4058,3 +4060,87 @@ __all__ = [
     "load_l2_depth_mm_panel_from_disk",
     "build_l2_depth_mm_summary",
 ]
+
+
+WAVE33_INFRA_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Gate maker quoting with seven realized markouts, VPIN and signed Kyle skew.
+
+    Markouts are signed bps from the maker's perspective for the seven
+    information-clock horizons. Negative values are adverse. The cancel
+    option uses a measured probability of avoiding that adverse fill.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def decimal_value(value):
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        return value
+
+    def number(key, minimum=None, maximum=None):
+        value = decimal_value(snapshot[key])
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def flag(key):
+        value = snapshot[key]
+        if type(value) is not bool:
+            raise ValueError(key)
+        return value
+
+    try:
+        markout = snapshot["markout_bp"]
+        horizons_ms = (10, 100, 1_000, 10_000, 60_000, 300_000, 3_600_000)
+        if (
+            not isinstance(markout, Mapping)
+            or any(type(horizon) is not int for horizon in markout)
+            or set(markout) != set(horizons_ms)
+        ):
+            raise ValueError("markout_bp")
+        worst_markout = min(decimal_value(markout[h]) for h in horizons_ms)
+        toxicity_limit = number("toxicity_limit_bp", 0)
+        vpin = number("vpin", 0, 1)
+        vpin_limit = number("vpin_limit", 0, 1)
+        impact = number("kyle_lambda_bp_per_usd", 0)
+        flow = number("signed_flow_usd")
+        post_only = flag("post_only")
+        cancel_priority = flag("cancel_priority")
+        save = number("cancel_save_probability", 0, 1)
+        if not (post_only and cancel_priority):
+            return {"allowed": False, "reason": "CANCEL_PRIORITY_REQUIRED"}
+        if worst_markout < -toxicity_limit:
+            return {"allowed": False, "reason": "MARKOUT_TOXICITY"}
+        if vpin >= vpin_limit:
+            return {"allowed": False, "reason": "VPIN_TOXICITY"}
+        return {
+            "allowed": True,
+            "reason": "PASS",
+            "worst_markout_bp": worst_markout,
+            "free_cancel_option_bp": max(Decimal(0), -worst_markout) * save,
+            "skew_bp": impact * flow * vpin,
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

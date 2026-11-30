@@ -1058,3 +1058,102 @@ def summarize_stream_pnl(
         "mean_top_profit_usd": float(np.mean(arr)),
         "median_top_profit_usd": float(np.median(arr)),
     }
+
+
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY = True
+LIVE_ORDER_CAPABLE = False
+WAVE33_INFRA_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Evaluate a simulated Kamino borrow and Jito BAM tip in token raw units.
+
+    The snapshot supplies the reserve Q60 fee, pre-fee profit, failure-only
+    cost, tip and a calibrated Decimal success probability. The tip and
+    flash fee are modeled as paid only on a successful bundle.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        # The legacy import allowlist excludes decimal. Use the supplied Decimal.
+        cls = type(value)
+        if (cls.__module__, cls.__name__) != ("decimal", "Decimal") or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def integer(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not int:
+            raise ValueError(key)
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    try:
+        provider = snapshot["provider"]
+        if type(provider) is not str:
+            raise ValueError("provider")
+        if provider in ("drift", "solana_drift"):
+            return {"allowed": False, "reason": "DRIFT_BLOCKED"}
+        if provider not in ("kamino", "solana_kamino"):
+            return {"allowed": False, "reason": "UNSUPPORTED_PROVIDER"}
+        u64_max = 2**64 - 1
+        borrow = integer("borrow_raw", 1, u64_max)
+        fee_sf = integer("flash_fee_sf", 0, u64_max)
+        if fee_sf == u64_max:
+            return {"allowed": False, "reason": "RESERVE_DISABLED"}
+        q60 = 2**60
+        if not 0 < fee_sf <= q60:
+            return {"allowed": False, "reason": "INVALID_RESERVE_FEE"}
+        gross_profit = integer("profit_before_fees_raw", -u64_max, u64_max)
+        failure_cost = integer("failure_cost_raw", 0, u64_max)
+        tip = integer("bam_tip_raw", 0, u64_max)
+        probability = number("success_probability", 0, 1)
+        fee = max((borrow + 9_999) // 10_000, (borrow * fee_sf + q60 - 1) // q60)
+        if borrow + fee > u64_max:
+            return {"allowed": False, "reason": "REPAYMENT_OVERFLOW"}
+        value = probability * (gross_profit - fee - tip) - (1 - probability) * failure_cost
+        tip_ceiling = -1
+        if probability and gross_profit > fee:
+            if failure_cost == 0:
+                tip_ceiling = gross_profit - fee - 1
+            elif probability >= type(probability)("1e-20"):
+                # With u64 profit, a smaller chance cannot offset one raw unit of failure cost.
+                # Integer ratios keep the EV boundary strict regardless of Decimal precision.
+                success, total = probability.as_integer_ratio()
+                numerator = success * (gross_profit - fee) - (total - success) * failure_cost
+                tip_ceiling = (numerator - 1) // success
+        allowed = tip <= tip_ceiling
+        return {
+            "allowed": allowed,
+            "reason": "PASS" if allowed else "NONPOSITIVE_BAM_EV",
+            "flash_fee_raw": fee,
+            "expected_value_raw": value,
+            "max_profitable_tip_raw": tip_ceiling if tip_ceiling >= 0 else None,
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

@@ -28,7 +28,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence
+from decimal import Decimal
+from typing import Mapping, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -164,3 +165,81 @@ def backtest_twap(
         "gross": held.abs().sum(axis=1),
         "turnover": turnover.sum(axis=1),
     }, index=closes.index)
+
+
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY = True
+LIVE_ORDER_CAPABLE = False
+WAVE33_INFRA_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Export the C04 opposing-fade veto and allocate the TWAP residual.
+
+    TWAP start and end are from a public declaration available in the
+    snapshot. Optional completion_received_ms is the receipt of a public
+    early completion. Center Book capacity is for the same instrument.
+    Urgency is the fraction of alpha decaying in the remaining horizon.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def integer(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not int:
+            raise ValueError(key)
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    try:
+        start = integer("twap_start_ms", 0)
+        end = integer("twap_end_ms", 0)
+        half_life = integer("alpha_half_life_ms", 1)
+        twap_direction = integer("twap_direction", -1, 1)
+        fade_direction = integer("fade_direction", -1, 1)
+        desired = number("desired_qty")
+        opposing = number("opposing_qty", 0)
+        completion = snapshot.get("completion_received_ms")
+        if twap_direction == 0 or (desired != 0 and twap_direction * desired < 0):
+            raise ValueError("TWAP trade must follow declared direction")
+        if completion is not None and not start <= integer("completion_received_ms") <= observed:
+            raise ValueError("completion receipt must be visible in the snapshot")
+        if completion is not None or not start <= now_ms < end:
+            return {"allowed": False, "reason": "TWAP_INACTIVE", "fade_veto": False}
+        remaining = Decimal(end - now_ms)
+        urgency = 1 - Decimal(2) ** (-remaining / half_life)
+        cross = min(abs(desired), opposing)
+        return {
+            "allowed": True, "reason": "PASS", "fade_veto": fade_direction == -twap_direction,
+            "urgency": urgency, "cross_qty": cross, "external_qty": desired - cross.copy_sign(desired),
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}
