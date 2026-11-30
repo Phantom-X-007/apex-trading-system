@@ -1,13 +1,14 @@
-"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
+"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
 
 Strictly read-only public HTTPS + local disk lake/state orchestrator that refreshes
-all 38 institutional/Master Strategy/Solana feeds plus all 16 live cross-desk,
+all 38 institutional/Master Strategy/Solana feeds plus all 20 live cross-desk,
 neural-mesh, Wave 31 "Secrets of the Secret", Wave 32 Pod/Exchange, Wave 33 Clarity/Organizer,
-and Wave 34–35 Max-Profit/Resurrection/Performance/Gap/Zero-Collateral Go-Live artifacts
-into ``STATE_DIR`` without ever placing orders, reading keys, importing
-``apex.live.*``, or touching ``state/mainnet/ARMED``.
+Wave 34–35 Max-Profit/Resurrection/Performance/Gap/Zero-Collateral Go-Live, and
+Wave 38 Pre-Account Verification / 4-Chain Preflight / Live Funding Readiness / 14-Venue
+Global Execution Connector artifacts into ``STATE_DIR`` without ever placing orders,
+reading keys, importing ``apex.live.*``, or touching ``state/mainnet/ARMED``.
 
-Outputs written atomically to ``STATE_DIR`` (22 stages):
+Outputs written atomically to ``STATE_DIR`` (26 stages):
   Stages 1–7 (v21.11.0, preserved intact):
     1–2. All 38 institutional + zero-cap + Master Strategy + Solana feed JSONs
          (including live public R1 ``usd_rate_map.json``, I2 ``weather_markets.json``,
@@ -60,11 +61,21 @@ Outputs written atomically to ``STATE_DIR`` (22 stages):
     21. ``estate_verticals_gap_audit.json`` (`apex.estate_verticals_gap_audit.v1`):
         Wave 35-A 16-pillar coverage-vs-gap audit, 20-domain data lake & 8 missed frontiers.
     22. ``zero_collateral_golive.json`` (`apex.zero_collateral_golive.v1`):
-        Wave 35-F Stage 1 Zero-Collateral Atomic FIRST -> Stage 2 Delta-Neutral ->
-        Stage 3 High-Alpha Directional rollout readiness + Anti-Self-Sabotage audit.
+        Wave 35-F / 38-B Stage 1 Zero-Collateral Atomic FIRST -> Stage 2 Delta-Neutral ->
+        Stage 3 High-Alpha Directional rollout readiness + Pre-Account split (runs after Stage 23).
+  Stages 23–26 (Wave 38-C v21.16.0 Pre-Account Engineering Complete & 14-Venue Global Connector):
+    23. ``pre_account_verification_receipt.json`` (`apex.pre_account_verification_receipt.v1`):
+        Wave 38-A sealed pre-account receipt (10 verification suites, 35 Stage 1 engineering checks).
+        Executed BEFORE Stages 22, 25, and ``tuesday_golive`` so all three read the fresh receipt.
+    24. ``zero_cap_4chain_preflight.json`` (`apex.zero_cap_4chain_preflight.v1`):
+        Wave 36-B / 38-A 4-chain (EVM, Solana, Sui, HyperEVM) engineering & 7/7 public RPC preflight.
+    25. ``live_funding_readiness.json`` (`apex.live_funding_readiness.v1`):
+        Wave 36-C / 38-B pre-funding verification gate (8/8 engineering checks + owner-only steps).
+    26. ``multi_venue_golive_connector.json`` (`apex.multi_venue_golive_connector.v1`):
+        Wave 38-D 14 active global venues + 2 hard guards (Drift blocked, MT5 demo-only) + 16 probes.
 
 Usage:
-    python -m scripts.refresh_live_master_app [--state-dir state] [--data-dir data] [--offline-only] [--json]
+    python -m scripts.refresh_live_master_app [--state-dir state] [--data-dir data] [--offline-only] [--skip-subprocesses] [--json]
 """
 from __future__ import annotations
 
@@ -98,6 +109,7 @@ from apex import cross_exchange_edge_loophole_matrix as ceelm  # noqa: E402
 from apex import estate_full_telemetry_harvester as eth  # noqa: E402
 from apex import estate_verticals_gap_auditor as evga  # noqa: E402
 from apex import institutional_exec_fusion as ief  # noqa: E402
+from apex import live_funding_readiness_verifier as lfrv  # noqa: E402
 from apex import live_recorders_suite as recorders  # noqa: E402
 from apex import macro_event_vol_treasury_mesh as mevtm  # noqa: E402
 from apex import master_couplings_engine as mce  # noqa: E402
@@ -105,14 +117,17 @@ from apex import master_fund_compound_study as mfcs  # noqa: E402
 from apex import max_profit_cherry_pick_allocator as mpcp  # noqa: E402
 from apex import max_profit_verticals_engine as mpv  # noqa: E402
 from apex import microstructure_clock_markout_engine as mcme  # noqa: E402
+from apex import multi_venue_golive_connector as mvgc  # noqa: E402
 from apex import orthogonal_alpha_exec_mesh as oaem  # noqa: E402
 from apex import paper_book_health_auditor as pbha  # noqa: E402
+from apex import pre_account_readiness_verifier as parv  # noqa: E402
 from apex import retired_strategy_resurrection_lab as rrl  # noqa: E402
 from apex import strategy_performance_ledger as spl  # noqa: E402
 from apex import unified_opportunity_radar as uor  # noqa: E402
 from apex import unified_risk_credit_mesh as urcm  # noqa: E402
 from apex import universal_strategy_infra_adapter as usia  # noqa: E402
 from apex import venue_measurement_recorders as vmr  # noqa: E402
+from apex import zero_cap_4chain_deployment_harness as zc4c  # noqa: E402
 from apex import zero_cap_fleet_ops as fleet_ops  # noqa: E402
 from apex import zero_collateral_golive_readiness as zcgr  # noqa: E402
 try:
@@ -153,6 +168,10 @@ STRATEGY_PERFORMANCE_LEDGER_SCHEMA: str = "apex.strategy_performance_ledger.v1"
 MAX_PROFIT_CHERRY_PICK_SCHEMA: str = "apex.max_profit_cherry_pick.v1"
 ESTATE_VERTICALS_GAP_AUDIT_SCHEMA: str = "apex.estate_verticals_gap_audit.v1"
 ZERO_COLLATERAL_GOLIVE_SCHEMA: str = "apex.zero_collateral_golive.v1"
+PRE_ACCOUNT_VERIFICATION_RECEIPT_SCHEMA: str = "apex.pre_account_verification_receipt.v1"
+ZERO_CAP_4CHAIN_PREFLIGHT_SCHEMA: str = "apex.zero_cap_4chain_preflight.v1"
+LIVE_FUNDING_READINESS_SCHEMA: str = "apex.live_funding_readiness.v1"
+MULTI_VENUE_GOLIVE_CONNECTOR_SCHEMA: str = "apex.multi_venue_golive_connector.v1"
 REFRESH_REPORT_SCHEMA: str = "apex.live_master_refresh_report.v1"
 
 ORIGIN_LIVE_PUBLIC: str = "live_public"
@@ -2342,6 +2361,98 @@ def build_zero_collateral_golive_live(
     return body
 
 
+# --------------------------------------------------------------------------- Step 23: Wave 38-A Pre-Account Verification Receipt
+def build_pre_account_verification_receipt_live(
+    *,
+    repo_root: Path,
+    state_dir: Path,
+    now_ms: int,
+    offline_only: bool,
+    skip_subprocesses: bool = False,
+) -> dict[str, Any]:
+    """Build sealed, viewer-safe apex.pre_account_verification_receipt.v1 (10 suites, 35 engineering checks)."""
+    root_resolved = Path(repo_root).resolve()
+    existing_path = Path(state_dir) / "pre_account_verification_receipt.json"
+    if not offline_only and skip_subprocesses and existing_path.is_file() and not existing_path.is_symlink():
+        try:
+            existing = json.loads(existing_path.read_text(encoding="utf-8"))
+            obs = existing.get("observed_at_ms")
+            if (
+                parv.verify_receipt(existing)
+                and (existing.get("summary") or {}).get("all_engineering_checks_passed") is True
+                and type(obs) is int
+                and 0 <= int(now_ms) - obs <= 3_600_000
+            ):
+                return existing
+        except (OSError, ValueError, TypeError):
+            pass
+
+    receipt = parv.build_pre_account_receipt(
+        root=root_resolved,
+        now_ms=int(now_ms),
+        probe_public_rpcs=not offline_only,
+        run_subprocesses=(not offline_only and not skip_subprocesses),
+    )
+    if not parv.verify_receipt(receipt):
+        raise RuntimeError("Generated pre_account_verification_receipt.json failed verifier")
+    return receipt
+
+
+# --------------------------------------------------------------------------- Step 24: Wave 36-B / 38-A 4-Chain Preflight
+def build_zero_cap_4chain_preflight_live(
+    *,
+    repo_root: Path,
+    offline_only: bool,
+) -> dict[str, Any]:
+    """Build sealed apex.zero_cap_4chain_preflight.v1 (EVM, Solana, Sui, HyperEVM + 7/7 public RPCs)."""
+    snap = zc4c.run_4chain_preflight_snapshot(
+        root=Path(repo_root).resolve(),
+        probe_public_rpcs=not offline_only,
+    )
+    if not zc4c.verify_snapshot(snap):
+        raise RuntimeError("Generated zero_cap_4chain_preflight.json failed verifier")
+    return snap
+
+
+# --------------------------------------------------------------------------- Step 25: Wave 36-C / 38-B Live Funding Readiness
+def build_live_funding_readiness_live(
+    *,
+    repo_root: Path,
+    state_dir: Path,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Build verified zero-float apex.live_funding_readiness.v1 (8/8 engineering checks + owner-only steps)."""
+    snap = lfrv.build_live_funding_readiness_snapshot(
+        repo_root=Path(repo_root).resolve(),
+        state_dir=Path(state_dir),
+        now_ms=int(now_ms),
+    )
+    doc = json.loads(lfrv._wire(snap).decode("ascii"))
+    body = {k: v for k, v in doc.items() if k != "snapshot_sha256"}
+    if _sha256_canonical(body) != doc.get("snapshot_sha256"):
+        body = _normalize_no_floats(body)
+        doc = body | {"snapshot_sha256": _sha256_canonical(body)}
+    return doc
+
+
+# --------------------------------------------------------------------------- Step 26: Wave 38-D Multi-Venue Go-Live Connector
+def build_multi_venue_golive_connector_live(
+    *,
+    repo_root: Path,
+    now_ms: int,
+    offline_only: bool,
+) -> dict[str, Any]:
+    """Build sealed apex.multi_venue_golive_connector.v1 (14 active venues + 2 hard guards + 16 probes)."""
+    snap = mvgc.build_multi_venue_golive_snapshot(
+        probe_public_apis=not offline_only,
+        now_ms=int(now_ms),
+        root=Path(repo_root).resolve(),
+    )
+    if not mvgc.verify_snapshot(snap):
+        raise RuntimeError("Generated multi_venue_golive_connector.json failed verifier")
+    return snap
+
+
 # --------------------------------------------------------------------------- Optional Read-Only Tuesday Go-Live Preflight Refresh
 def build_tuesday_golive_live(
     *,
@@ -2374,8 +2485,9 @@ def run_live_master_refresh(
     venue_transport: Any | None = None,
     run_solana_bench: bool = True,
     run_full_ab_study: bool = False,
+    skip_subprocesses: bool = False,
 ) -> dict[str, Any]:
-    """Run all 22 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
+    """Run all 26 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
     if now_ms is not None and (type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS):
         raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
 
@@ -2597,26 +2709,18 @@ def run_live_master_refresh(
     except Exception as exc:
         errors["paper_book_health_audit"] = _safe_err_code(exc)
 
-    # Optional read-only Tuesday go-live preflight refresh -> state/tuesday_golive.json
-    tuesday_doc: dict[str, Any] | None = None
-    try:
-        tuesday_doc = build_tuesday_golive_live(
-            repo_root=root_path,
-            now_ms=final_now_ms,
-            offline_only=offline_only,
-        )
-        if tuesday_doc is not None:
-            write_atomic(out_dir / "tuesday_golive.json", canonical_json(tuesday_doc) + "\n")
-    except Exception as exc:
-        errors["tuesday_golive"] = _safe_err_code(exc)
-
-    # Stages 17–22 (Wave 35-D — exact dependency order, fault-isolated, atomic, zero-float, SHA-256 verified)
+    # Stages 17–26 (Wave 35-D + Wave 38-C — exact dependency order, fault-isolated, atomic, zero-float, SHA-256 verified)
     resurrection_doc: dict[str, Any] | None = None
     verticals_doc: dict[str, Any] | None = None
     perf_ledger_doc: dict[str, Any] | None = None
     cherry_pick_doc: dict[str, Any] | None = None
     gap_audit_doc: dict[str, Any] | None = None
+    pre_account_receipt_doc: dict[str, Any] | None = None
     zero_cap_golive_doc: dict[str, Any] | None = None
+    four_chain_preflight_doc: dict[str, Any] | None = None
+    live_funding_readiness_doc: dict[str, Any] | None = None
+    multi_venue_connector_doc: dict[str, Any] | None = None
+    tuesday_doc: dict[str, Any] | None = None
 
     # Stage 17: Wave 34-A Retired & Archived Resurrection Lab -> state/retired_resurrection_lab.json
     try:
@@ -2678,7 +2782,30 @@ def run_live_master_refresh(
     except Exception as exc:
         errors["estate_verticals_gap_audit"] = _safe_err_code(exc)
 
-    # Stage 22: Wave 35-F Zero-Collateral-First 3-Stage Go-Live Readiness -> state/zero_collateral_golive.json
+    # Stage 23 (ordered BEFORE Stages 22, 25, and tuesday_golive so all 3 read the freshly generated receipt on disk):
+    # Wave 38-A Sealed Pre-Account Verification Receipt -> state/pre_account_verification_receipt.json
+    # When callers inject mock recorder/venue transports (isolated fault tests), skip real RPC/API network
+    # probes and recursive verification subprocesses so unit tests remain deterministic and fast.
+    mocked_transports = (recorder_transport is not None) or (venue_transport is not None)
+    eff_offline_probes = bool(offline_only or mocked_transports)
+    eff_skip_subprocesses = bool(skip_subprocesses or eff_offline_probes)
+    try:
+        pre_account_receipt_doc = build_pre_account_verification_receipt_live(
+            repo_root=root_path,
+            state_dir=out_dir,
+            now_ms=final_now_ms,
+            offline_only=eff_offline_probes,
+            skip_subprocesses=eff_skip_subprocesses,
+        )
+        write_atomic(
+            out_dir / "pre_account_verification_receipt.json",
+            canonical_json(pre_account_receipt_doc) + "\n",
+        )
+        stages_completed += 1
+    except Exception as exc:
+        errors["pre_account_verification_receipt"] = _safe_err_code(exc)
+
+    # Stage 22: Wave 35-F / 38-B Zero-Collateral-First 3-Stage Go-Live Readiness -> state/zero_collateral_golive.json
     try:
         zero_cap_golive_doc = build_zero_collateral_golive_live(
             repo_root=root_path,
@@ -2689,6 +2816,62 @@ def run_live_master_refresh(
         stages_completed += 1
     except Exception as exc:
         errors["zero_collateral_golive"] = _safe_err_code(exc)
+
+    # Stage 24: Wave 36-B / 38-A Zero-Cap 4-Chain Preflight -> state/zero_cap_4chain_preflight.json
+    try:
+        four_chain_preflight_doc = build_zero_cap_4chain_preflight_live(
+            repo_root=root_path,
+            offline_only=eff_offline_probes,
+        )
+        write_atomic(
+            out_dir / "zero_cap_4chain_preflight.json",
+            canonical_json(four_chain_preflight_doc) + "\n",
+        )
+        stages_completed += 1
+    except Exception as exc:
+        errors["zero_cap_4chain_preflight"] = _safe_err_code(exc)
+
+    # Stage 25: Wave 36-C / 38-B Live Funding Readiness Gate -> state/live_funding_readiness.json
+    try:
+        live_funding_readiness_doc = build_live_funding_readiness_live(
+            repo_root=root_path,
+            state_dir=out_dir,
+            now_ms=final_now_ms,
+        )
+        write_atomic(
+            out_dir / "live_funding_readiness.json",
+            canonical_json(live_funding_readiness_doc) + "\n",
+        )
+        stages_completed += 1
+    except Exception as exc:
+        errors["live_funding_readiness"] = _safe_err_code(exc)
+
+    # Stage 26: Wave 38-D Multi-Venue 14-Active + 2-Guard Global Execution Connector -> state/multi_venue_golive_connector.json
+    try:
+        multi_venue_connector_doc = build_multi_venue_golive_connector_live(
+            repo_root=root_path,
+            now_ms=final_now_ms,
+            offline_only=eff_offline_probes,
+        )
+        write_atomic(
+            out_dir / "multi_venue_golive_connector.json",
+            canonical_json(multi_venue_connector_doc) + "\n",
+        )
+        stages_completed += 1
+    except Exception as exc:
+        errors["multi_venue_golive_connector"] = _safe_err_code(exc)
+
+    # Optional read-only Tuesday go-live preflight refresh -> state/tuesday_golive.json (after Stage 23 receipt)
+    try:
+        tuesday_doc = build_tuesday_golive_live(
+            repo_root=root_path,
+            now_ms=final_now_ms,
+            offline_only=offline_only,
+        )
+        if tuesday_doc is not None:
+            write_atomic(out_dir / "tuesday_golive.json", canonical_json(tuesday_doc) + "\n")
+    except Exception as exc:
+        errors["tuesday_golive"] = _safe_err_code(exc)
 
     status_counts = {st: 0 for st in ("OK", "WARN", "CRIT", "MISSING", "INVALID")}
     for row in summary["upstreams"].values():
@@ -2703,7 +2886,7 @@ def run_live_master_refresh(
         "offline_only": bool(offline_only),
         "input_mode": input_mode,
         "stages_completed": stages_completed,
-        "stages_total": 22,
+        "stages_total": 26,
         "overall_data_origin": (
             ORIGIN_OFFLINE_SAMPLE
             if offline_only
@@ -2862,6 +3045,8 @@ def run_live_master_refresh(
         "tuesday_golive": (
             {
                 "overall_verdict": tuesday_doc.get("overall_verdict"),
+                "readiness_state": (tuesday_doc.get("summary") or {}).get("readiness_state"),
+                "pre_account_engineering_ready": (tuesday_doc.get("summary") or {}).get("pre_account_engineering_ready"),
                 "system_blockers_count": len(tuesday_doc.get("system_blockers") or []),
                 "owner_checklist_count": len(tuesday_doc.get("owner_checklist") or []),
                 "sha12": str(tuesday_doc.get("content_sha256") or "")[:12],
@@ -2936,12 +3121,72 @@ def run_live_master_refresh(
             {
                 "evidence_status": zero_cap_golive_doc.get("evidence_status"),
                 "stage_1_count": len(zero_cap_golive_doc.get("stage_1_zero_collateral") or []),
+                "stage_1_engineering_avg_pct": (zero_cap_golive_doc.get("pre_account_readiness_summary") or {}).get("stage_1_engineering_avg_pct"),
+                "stage_1_100pct_engineering_count": (zero_cap_golive_doc.get("pre_account_readiness_summary") or {}).get("stage_1_100pct_engineering_count"),
                 "stage_2_count": len(zero_cap_golive_doc.get("stage_2_delta_neutral") or []),
                 "stage_3_count": len(zero_cap_golive_doc.get("stage_3_high_alpha_directional") or []),
                 "rollout_steps_count": len(zero_cap_golive_doc.get("ordered_rollout_steps") or []),
                 "sha12": zero_cap_golive_doc["snapshot_sha256"][:12],
             }
             if zero_cap_golive_doc
+            else None
+        ),
+        "pre_account_verification_receipt": (
+            {
+                "all_engineering_checks_passed": pre_account_receipt_doc["summary"]["all_engineering_checks_passed"],
+                "engineering_readiness_pct": pre_account_receipt_doc["summary"]["engineering_readiness_pct"],
+                "engineering_checks_passed": pre_account_receipt_doc["summary"]["engineering_checks_passed"],
+                "engineering_checks_total": pre_account_receipt_doc["summary"]["engineering_checks_total"],
+                "verification_suites_passed": pre_account_receipt_doc["summary"]["verification_suites_passed"],
+                "verification_suites_total": pre_account_receipt_doc["summary"]["verification_suites_total"],
+                "stage_1_systems_100pct_pre_account": pre_account_receipt_doc["summary"]["stage_1_systems_100pct_pre_account"],
+                "only_real_account_connection_remaining": pre_account_receipt_doc["summary"]["only_real_account_connection_remaining"],
+                "sha12": pre_account_receipt_doc["snapshot_sha256"][:12],
+            }
+            if pre_account_receipt_doc
+            else None
+        ),
+        "zero_cap_4chain_preflight": (
+            {
+                "engineering_readiness_pct": four_chain_preflight_doc["pre_account_summary"]["engineering_readiness_pct"],
+                "engineering_checks_passed": four_chain_preflight_doc["pre_account_summary"]["engineering_checks_passed"],
+                "engineering_checks_total": four_chain_preflight_doc["pre_account_summary"]["engineering_checks_total"],
+                "all_engineering_checks_passed": four_chain_preflight_doc["pre_account_summary"]["all_engineering_checks_passed"],
+                "public_rpc_passed": four_chain_preflight_doc["pre_account_summary"]["public_rpc_passed"],
+                "public_rpc_total": four_chain_preflight_doc["pre_account_summary"]["public_rpc_total"],
+                "only_account_connection_remaining": four_chain_preflight_doc["pre_account_summary"]["only_account_connection_remaining"],
+                "sha12": four_chain_preflight_doc["snapshot_sha256"][:12],
+            }
+            if four_chain_preflight_doc
+            else None
+        ),
+        "live_funding_readiness": (
+            {
+                "pre_account_engineering_readiness_pct": live_funding_readiness_doc["overall"]["pre_account_engineering_readiness_pct"],
+                "pre_account_engineering_checks_passed": live_funding_readiness_doc["overall"]["pre_account_engineering_checks_passed"],
+                "pre_account_engineering_checks_total": live_funding_readiness_doc["overall"]["pre_account_engineering_checks_total"],
+                "gas_only_stage_1_verdict": live_funding_readiness_doc["overall"]["gas_only_stage_1_verdict"],
+                "funded_stage_3_first_dollar_verdict": live_funding_readiness_doc["overall"]["funded_stage_3_first_dollar_verdict"],
+                "remaining_owner_steps_count": len(live_funding_readiness_doc["overall"].get("remaining_owner_account_steps") or []),
+                "receipt_status": (live_funding_readiness_doc.get("pre_account_receipt") or {}).get("status"),
+                "sha12": live_funding_readiness_doc["snapshot_sha256"][:12],
+            }
+            if live_funding_readiness_doc
+            else None
+        ),
+        "multi_venue_golive_connector": (
+            {
+                "active_venues_count": multi_venue_connector_doc["summary"]["active_venues_count"],
+                "total_venue_rows": multi_venue_connector_doc["summary"]["total_venue_rows"],
+                "venues_100pct_engineering_ready": multi_venue_connector_doc["summary"]["venues_100pct_engineering_ready"],
+                "avg_engineering_readiness_pct": multi_venue_connector_doc["summary"]["avg_engineering_readiness_pct"],
+                "venues_account_connected": multi_venue_connector_doc["summary"]["venues_account_connected"],
+                "public_api_endpoints_passed": multi_venue_connector_doc["summary"]["public_api_endpoints_passed"],
+                "public_api_endpoints_total": multi_venue_connector_doc["summary"]["public_api_endpoints_total"],
+                "only_real_account_connection_remaining": multi_venue_connector_doc["summary"]["only_real_account_connection_remaining"],
+                "sha12": multi_venue_connector_doc["snapshot_sha256"][:12],
+            }
+            if multi_venue_connector_doc
             else None
         ),
         "recorders_provenance": venue_live["recorders_provenance"],
@@ -2956,6 +3201,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-dir", type=Path, default=Path("state"), help="Target state directory (default: state)")
     parser.add_argument("--data-dir", type=Path, default=None, help="Optional local data lake directory (defaults to <root>/data when live; empty offline)")
     parser.add_argument("--offline-only", action="store_true", help="Skip all public HTTPS calls; use offline samples + local repo audits")
+    parser.add_argument("--skip-subprocesses", action="store_true", help="Reuse fresh verified pre-account receipt (<=1h) or skip Node test subprocesses")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit canonical JSON report to stdout")
     parser.add_argument("--now-ms", type=int, default=None, help="Explicit UTC epoch ms watermark")
     parser.add_argument("--root", type=Path, default=ROOT, help="Repository root for local fleet/lock audit")
@@ -2976,6 +3222,7 @@ def main(argv: list[str] | None = None) -> int:
         timeout_s=args.timeout_s,
         run_solana_bench=not args.no_solana_bench,
         run_full_ab_study=bool(args.run_master_ab_full),
+        skip_subprocesses=bool(args.skip_subprocesses),
     )
 
     if args.as_json:
@@ -2986,7 +3233,7 @@ def main(argv: list[str] | None = None) -> int:
         v = report["venue_measurements"]
         s = report["solana_speed_stack"]
         print(
-            f"APEX Live Master Refresh (v21.15.0 · {report['stages_completed']}/{report['stages_total']} stages) | "
+            f"APEX Live Master Refresh (v21.16.0 · {report['stages_completed']}/{report['stages_total']} stages) | "
             f"origin={report['overall_data_origin']} | {report['defcon']} (risk {report['risk_score']}/100) | feeds={report['feeds_total']}"
         )
         print(
@@ -3028,6 +3275,19 @@ def main(argv: list[str] | None = None) -> int:
                 f"Wave 35-D Max-Profit & Go-Live | Cherry-Pick P2 OOS SR={cp_r.get('p2_oos_sharpe')} ({cp_r.get('p2_cagr_pct')}% CAGR) · "
                 f"Ledger {lg_r.get('row_count', 0)} rows · Pillars {gp_r.get('pillar_count', 0)} ({gp_r.get('overall_estate_coverage_pct')}% cov) · "
                 f"Zero-Cap Stage 1={zc_r.get('stage_1_count')} ({zc_r.get('evidence_status')})"
+            )
+        if report.get("pre_account_verification_receipt") and report.get("multi_venue_golive_connector"):
+            pa_r = report["pre_account_verification_receipt"]
+            mv_r = report["multi_venue_golive_connector"]
+            lf_r = report.get("live_funding_readiness") or {}
+            fc_r = report.get("zero_cap_4chain_preflight") or {}
+            print(
+                f"Wave 38-C Pre-Account & 14-Venue | Receipt Eng={pa_r.get('engineering_readiness_pct')}% "
+                f"({pa_r.get('engineering_checks_passed')}/{pa_r.get('engineering_checks_total')}) · "
+                f"4-Chain Eng={fc_r.get('engineering_readiness_pct')}% · "
+                f"Funding Eng={lf_r.get('pre_account_engineering_readiness_pct')}% · "
+                f"Venues={mv_r.get('venues_100pct_engineering_ready')}/{mv_r.get('active_venues_count')} "
+                f"({mv_r.get('venues_account_connected')} connected)"
             )
     return 0
 

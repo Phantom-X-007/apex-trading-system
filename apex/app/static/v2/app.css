@@ -674,8 +674,24 @@ pre.block { font-size: 12px; }
   .ops-hud-grid { grid-template-columns: 1fr; }
 }
 
-/* Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.15.0) */
+/* Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.16.0) */
 .iw-shell { gap: 14px; }
+/* Wave 38-C v21.16.0 Dual-Meter Pre-Account Readiness Banner & 14-Venue Global Execution Connector */
+.v15-panel.v16-dual-meter { border-left-color: var(--up); }
+.v15-panel.v16-venues { border-left-color: var(--info); }
+.v16-meter-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; max-width: 100%; }
+.v16-meter-card { display: flex; flex-direction: column; gap: 9px; padding: 13px 15px; border-radius: 11px; background: rgba(255,255,255,.028); border: 1px solid var(--line); border-left: 3px solid var(--info); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.v16-meter-card.eng { border-left-color: var(--up); background: rgba(52,211,153,.055); }
+.v16-meter-card.acct { border-left-color: var(--warn); background: rgba(255,198,92,.055); }
+.v16-meter-head { display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap; min-width: 0; }
+.v16-meter-title { font-size: 13.5px; font-weight: 700; color: var(--text); line-height: 1.3; overflow-wrap: anywhere; }
+.v16-owner-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; max-width: 100%; }
+.v16-owner-box { display: flex; flex-direction: column; gap: 5px; padding: 9px 11px; border-radius: 9px; background: rgba(0,0,0,.22); border: 1px solid rgba(255,255,255,.06); min-width: 0; overflow-wrap: anywhere; }
+.v16-s1-split { display: flex; flex-direction: column; gap: 5px; min-width: 0; max-width: 100%; }
+.v16-env-chip { display: inline-flex; align-items: center; padding: 2px 6px; border-radius: 5px; font-size: 10.5px; background: rgba(255,255,255,.04); color: var(--text2); border: 1px solid var(--line); max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+.v16-row-blocked { background: rgba(255,97,112,.07); }
+.v16-row-demo { background: rgba(255,198,92,.06); }
+[data-theme="bloomberg-amber"] .v16-meter-card, [data-theme="bloomberg-amber"] .v16-owner-box { background: var(--bg); border-color: var(--line); }
 /* Wave 35-D v21.15.0 Max-Profit Cherry-Pick SVG Charts, Zero-Cap 3-Stage Rollout, 167-Row Perf Ledger, Resurrection Lab & 16-Pillar Map */
 .v15-panel { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; border-radius: 12px; background: var(--raise); border: 1px solid var(--line); border-left: 3px solid var(--up); min-width: 0; max-width: 100%; width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
 .v15-panel *, .v15-panel *::before, .v15-panel *::after { box-sizing: border-box; }
@@ -959,10 +975,10 @@ pre.block { font-size: 12px; }
   .so-search { grid-column: 1 / -1; }
 }
 @media (max-width: 900px) {
-  .na-grid, .so-grid, .pb-grid, .v15-two-col, .v15-pillar-grid, .v15-playbook-grid { grid-template-columns: 1fr; }
+  .na-grid, .so-grid, .pb-grid, .v15-two-col, .v15-pillar-grid, .v15-playbook-grid, .v16-meter-grid, .v16-owner-split { grid-template-columns: 1fr; }
 }
 @media (max-width: 699px) {
-  .iw-grid, .lt-mesh-grid, .lt-secrets-grid, .lt-phase-grid, .hnc-kpi-grid, .hnc-tier-grid, .sm-grid, .na-grid, .so-coverage, .so-inputs, .so-grid, .pb-grid, .v15-stage1-grid, .v15-two-col, .v15-pillar-grid, .v15-playbook-grid, .v15-perf-inputs { grid-template-columns: 1fr; }
+  .iw-grid, .lt-mesh-grid, .lt-secrets-grid, .lt-phase-grid, .hnc-kpi-grid, .hnc-tier-grid, .sm-grid, .na-grid, .so-coverage, .so-inputs, .so-grid, .pb-grid, .v15-stage1-grid, .v15-two-col, .v15-pillar-grid, .v15-playbook-grid, .v15-perf-inputs, .v16-meter-grid, .v16-owner-split { grid-template-columns: 1fr; }
   .zc-dual-track, .zc-sleeves-grid, .md-rate-kpis, .md-desks-grid, .sol-kpis, .lt-fleet-grid { grid-template-columns: 1fr; }
   .lt-domain-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .zc-warroom, .md-board, .hnc-banner, .hnc-matrix, .sm-wrap, .na-bar, .so-panel, .pe-bar, .v15-panel { padding: 11px; }

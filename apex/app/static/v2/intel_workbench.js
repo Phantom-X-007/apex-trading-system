@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.15.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.16.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "21.15.0";
+  const VERSION = "21.16.0";
   const SOLANA_RSS_GUARD_MB = 500;
   const SOLANA_RUST_ENGINES = Object.freeze([
     Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
@@ -32,6 +32,14 @@
     "cherry_pick",
     "perf_ledger",
     "resurrection",
+    "venues_14",
+  ]);
+  const MULTI_VENUE_TIER_FILTERS = Object.freeze([
+    Object.freeze({ id: "ALL", label: "All 16" }),
+    Object.freeze({ id: "TIER_1", label: "Tier 1 Zero-Cap (4)" }),
+    Object.freeze({ id: "TIER_2", label: "Tier 2 CEX & PM (5)" }),
+    Object.freeze({ id: "TIER_3", label: "Tier 3 Options/Macro/Yield (5)" }),
+    Object.freeze({ id: "GUARDS", label: "Hard-Blocked / Demo Guards (2)" }),
   ]);
   const PERF_LEDGER_CAT_FILTERS = Object.freeze([
     Object.freeze({ id: "ALL", label: "All" }),
@@ -2405,6 +2413,11 @@
       cherryPick: pick("max_profit_cherry_pick"),
       pillarsGap: pick("estate_verticals_gap_audit"),
       zeroCapGolive: pick("zero_collateral_golive"),
+      preAccountReceipt: pick("pre_account_verification_receipt"),
+      fourChainPreflight: pick("zero_cap_4chain_preflight"),
+      liveFunding: pick("live_funding_readiness"),
+      multiVenueConnector: pick("multi_venue_golive_connector"),
+      tuesdayGolive: pick("tuesday_golive"),
     };
   }
 
@@ -3322,6 +3335,426 @@
     );
   }
 
+  // ------------------------------------------------------------------------- Wave 38-C (v21.16.0): Dual-Meter Pre-Account Readiness Banner
+  function renderPreAccountDualMeterHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const hideBalance = !!options.hideBalance;
+    const isViewer = !!options.viewer;
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const rc = payload.preAccountReceipt;
+    const fc = payload.fourChainPreflight;
+    const lf = payload.liveFunding;
+    const mv = payload.multiVenueConnector;
+    const zc = payload.zeroCapGolive;
+    const tg = payload.tuesdayGolive;
+
+    const rcAvail = !!(rc && rc.available === true);
+    const fcAvail = !!(fc && fc.available === true);
+    const lfAvail = !!(lf && lf.available === true);
+    const mvAvail = !!(mv && mv.available === true);
+    const zcAvail = !!(zc && zc.available === true);
+    const tgAvail = !!(tg && tg.available === true);
+    const anyAvail = rcAvail || fcAvail || lfAvail || mvAvail || zcAvail;
+
+    const rcSum = rcAvail && rc.summary && typeof rc.summary === "object" ? rc.summary : {};
+    const rcChk = rcAvail && rc.checks && typeof rc.checks === "object" ? rc.checks : {};
+    const rcFlags = rcAvail && rc.run_flags && typeof rc.run_flags === "object" ? rc.run_flags : {};
+    const fcSum = fcAvail && fc.pre_account_summary && typeof fc.pre_account_summary === "object" ? fc.pre_account_summary : {};
+    const lfOv = lfAvail && lf.overall && typeof lf.overall === "object" ? lf.overall : {};
+    const mvSum = mvAvail && mv.summary && typeof mv.summary === "object" ? mv.summary : {};
+    const zcPas = zcAvail && zc.pre_account_readiness_summary && typeof zc.pre_account_readiness_summary === "object" ? zc.pre_account_readiness_summary : {};
+    const fcGas = fcAvail && fc.gas_plan && typeof fc.gas_plan === "object" ? fc.gas_plan : {};
+
+    // Stage 1 Zero-Cap Systems
+    const s1Ready = zcAvail && isNum(zcPas.stage_1_100pct_engineering_count)
+      ? zcPas.stage_1_100pct_engineering_count
+      : (rcAvail && isNum(rcSum.stage_1_systems_100pct_pre_account) ? rcSum.stage_1_systems_100pct_pre_account : 0);
+    const s1Total = zcAvail && isNum(zcPas.stage_1_total) && zcPas.stage_1_total > 0
+      ? zcPas.stage_1_total
+      : (rcAvail && isNum(rcSum.stage_1_systems_total) && rcSum.stage_1_systems_total > 0 ? rcSum.stage_1_systems_total : 7);
+
+    // 14 Active Global Venues
+    const mvReady = mvAvail && isNum(mvSum.venues_100pct_engineering_ready) ? mvSum.venues_100pct_engineering_ready : 0;
+    const mvTotal = mvAvail && isNum(mvSum.active_venues_count) && mvSum.active_venues_count > 0 ? mvSum.active_venues_count : 14;
+    const mvConnected = mvAvail && isNum(mvSum.venues_account_connected) ? mvSum.venues_account_connected : 0;
+
+    // Live Funding Pre-Account Engineering Checks (8/8)
+    const lfPassed = lfAvail && isNum(lfOv.pre_account_engineering_checks_passed) ? lfOv.pre_account_engineering_checks_passed : 0;
+    const lfTotal = lfAvail && isNum(lfOv.pre_account_engineering_checks_total) && lfOv.pre_account_engineering_checks_total > 0 ? lfOv.pre_account_engineering_checks_total : 8;
+
+    // System Blockers from Tuesday Go-Live
+    const sysBlockers = tgAvail
+      ? (isNum(tg.system_blocker_count) ? tg.system_blocker_count : (isNum(tg.checks_fail) ? tg.checks_fail : 0))
+      : null;
+
+    // Receipt check details
+    const sec = rcChk.security_audit || {};
+    const rst = rcChk.rust_hot_path || {};
+    const lck = rcChk.mev_launch_lock || {};
+    const mevT = rcChk.mev_bot_tests || {};
+    const soak = rcChk.standalone_bot_soak || {};
+    const ofa = rcChk.ofa_intent_solver_tests || {};
+    const rpc = rcChk.public_rpc_probes || {};
+    const flEng = rcChk.atomic_flash_loan_engine || {};
+    const ngInf = rcChk.nextgen_zero_cap_infra || {};
+    const tpIso = rcChk.three_plane_operational_isolation || {};
+
+    const rustActive = rcAvail && isNum(rst.active_kernels)
+      ? rst.active_kernels
+      : (fcAvail && fc.rust && isNum(fc.rust.native_kernels) ? fc.rust.native_kernels : 0);
+    const rustTotal = rcAvail && isNum(rst.total_kernels) && rst.total_kernels > 0
+      ? rst.total_kernels
+      : (fcAvail && fc.rust && isNum(fc.rust.expected_kernels) && fc.rust.expected_kernels > 0 ? fc.rust.expected_kernels : 13);
+    const lockChecked = rcAvail && isNum(lck.checked_files)
+      ? lck.checked_files
+      : (fcAvail && fc.launch_lock && isNum(fc.launch_lock.checked_files) ? fc.launch_lock.checked_files : 0);
+    const lockTotal = rcAvail && isNum(lck.expected_files) && lck.expected_files > 0 ? lck.expected_files : 18;
+
+    const mvEpPass = mvAvail && isNum(mvSum.public_api_endpoints_passed) ? mvSum.public_api_endpoints_passed : 0;
+    const mvEpTotal = mvAvail && isNum(mvSum.public_api_endpoints_total) && mvSum.public_api_endpoints_total > 0 ? mvSum.public_api_endpoints_total : 16;
+    const mvProbed = !!(mvAvail && mvSum.public_api_probes_requested === true);
+
+    const rcPct = rcAvail ? parseFiniteNum(rcSum.engineering_readiness_pct) : null;
+    const fcPct = fcAvail ? parseFiniteNum(fcSum.engineering_readiness_pct) : null;
+    const mvPct = mvAvail ? parseFiniteNum(mvSum.avg_engineering_readiness_pct) : null;
+    const lfPct = lfAvail ? parseFiniteNum(lfOv.pre_account_engineering_readiness_pct) : null;
+
+    const allReceiptOk = !!(rcAvail && rcSum.all_engineering_checks_passed === true);
+    const allVenuesOk = !!(mvAvail && mvReady === mvTotal && mvTotal > 0);
+    const all4ChainOk = !!(fcAvail && fcSum.all_engineering_checks_passed === true);
+    const allEngComplete = allReceiptOk && (!mvAvail || allVenuesOk) && (!fcAvail || all4ChainOk);
+
+    let engHeadlinePct = null;
+    if (allEngComplete) {
+      engHeadlinePct = 100.0;
+    } else if (rcPct !== null) {
+      engHeadlinePct = rcPct;
+    } else {
+      const vals = [mvPct, fcPct, lfPct].filter(function (v) { return v !== null; });
+      if (vals.length) {
+        engHeadlinePct = vals.reduce(function (a, b) { return a + b; }, 0) / vals.length;
+      }
+    }
+
+    const engStatusLabel = !anyAvail
+      ? "STANDBY · RUN 26-STAGE REFRESH"
+      : allEngComplete
+        ? "100.00% COMPLETE"
+        : (engHeadlinePct !== null ? engHeadlinePct.toFixed(2) + "%" : "PARTIAL") +
+          (rcAvail && rcFlags.run_subprocesses === false ? " · OFFLINE MODE" : "");
+
+    const acctPct = mvTotal > 0 ? (mvConnected * 100) / mvTotal : 0;
+    const acctHeading = (allEngComplete || (mvAvail && mvSum.only_real_account_connection_remaining === true))
+      ? "ONLY REAL ACCOUNT CONNECTION LEFT (OWNER ONLY): " + String(mvConnected) + "/" + String(mvTotal) + " CONNECTED"
+      : "REAL ACCOUNT CONNECTION (OWNER ONLY): " + String(mvConnected) + "/" + String(mvTotal) + " CONNECTED";
+
+    const proofPills = [];
+    proofPills.push(pill(String(s1Ready) + "/" + String(s1Total) + " Stage 1 Zero-Cap", s1Ready === s1Total && s1Total > 0 ? "ok" : (zcAvail || rcAvail ? "info" : "")));
+    proofPills.push(pill(String(mvReady) + "/" + String(mvTotal) + " Global Venues", allVenuesOk ? "ok" : (mvAvail ? "warn" : "")));
+    if (lfAvail) {
+      proofPills.push(pill(String(lfPassed) + "/" + String(lfTotal) + " Pre-Funding Checks", lfPassed === lfTotal ? "ok" : "info"));
+    } else {
+      proofPills.push(pill("Pre-Funding Standby", ""));
+    }
+    if (sysBlockers !== null) {
+      proofPills.push(pill(String(sysBlockers) + " System Blockers", sysBlockers === 0 ? "ok" : "bad"));
+    }
+    if (rcAvail || fcAvail) {
+      const rustUnder1ms = rcAvail ? rst.all_under_1ms === true : true;
+      proofPills.push(pill(String(rustActive) + "/" + String(rustTotal) + " Rust < 1ms", rustActive === rustTotal && rustUnder1ms ? "ok" : "warn"));
+      proofPills.push(pill(String(lockChecked) + "/" + String(lockTotal) + " MEV Lock", lockChecked === lockTotal ? "ok" : "bad"));
+    }
+    if (rcAvail) {
+      proofPills.push(pill(String(sec.passed || 0) + "/" + String(sec.total || 7) + " Security", sec.ok === true ? "ok" : "bad"));
+      if (mevT.executed === true) {
+        proofPills.push(pill(String(mevT.passed || 0) + "/" + String(mevT.total || 0) + " MEV Tests", mevT.ok === true ? "ok" : "bad"));
+      } else {
+        proofPills.push(pill("MEV Tests Offline", "info"));
+      }
+      if (soak.executed === true) {
+        proofPills.push(pill(String(soak.tests_passed || 0) + "/" + String(soak.tests_total || 0) + " Bot Soak", soak.ok === true ? "ok" : "bad"));
+      } else {
+        proofPills.push(pill("Bot Soak Offline", "info"));
+      }
+      if (ofa.executed === true) {
+        proofPills.push(pill(String(ofa.passed || 0) + "/" + String(ofa.total || 0) + " OFA Solver", ofa.ok === true ? "ok" : "bad"));
+      }
+      proofPills.push(pill(String(flEng.patterns_verified || 0) + "/5 Flash Engine", flEng.ok === true ? "ok" : "warn"));
+      proofPills.push(pill(ngInf.ok === true ? "4/4 Next-Gen Infra" : "Infra Check", ngInf.ok === true ? "ok" : "warn"));
+      proofPills.push(pill(tpIso.ok === true ? "3-Plane Isolated" : "3-Plane Check", tpIso.ok === true ? "ok" : "bad"));
+    }
+    if (mvProbed) {
+      proofPills.push(pill(String(mvEpPass) + "/" + String(mvEpTotal) + " Public Probes", mvEpPass === mvEpTotal ? "ok" : "warn"));
+    } else if (rcAvail && rpc.executed === true) {
+      proofPills.push(pill(String(rpc.passed_count || 0) + "/" + String(rpc.total_count || 7) + " Public RPCs", rpc.ok === true ? "ok" : "warn"));
+    } else if (mvAvail || fcAvail) {
+      proofPills.push(pill("Public Probes Offline", "info"));
+    }
+
+    const starterGasUsd = parseFiniteNum(fcGas.starter_total_usd);
+    const fullGasUsd = parseFiniteNum(fcGas.full_total_usd);
+    const starterGasTxt = hideBalance ? "••••" : ("$" + String(starterGasUsd !== null ? Math.round(starterGasUsd) : 150));
+    const fullGasTxt = hideBalance ? "••••" : ("$" + String(fullGasUsd !== null ? Math.round(fullGasUsd) : 450));
+    const capZeroTxt = hideBalance ? "••••" : "$0";
+
+    const ownerCtaHtml = isViewer
+      ? pill("VIEW-ONLY · OWNER LOCKED", "")
+      : '<a class="na-link" href="#/treasury/golive">Open Owner Go-Live Gate ›</a>';
+
+    return (
+      '<section class="v15-panel v16-dual-meter" data-v21-16-pre-account-banner="1" aria-label="Pre-Account Engineering Readiness vs Real Account Connection">' +
+      '<div class="sm-head">' +
+      '<div>' +
+      '<div class="iw-eyebrow">WAVE 38-C · CONTROL CENTER v' + esc(VERSION) + ' · DUAL-METER LAUNCH READINESS SPLIT</div>' +
+      '<h3>Software Engineering Verified vs Owner Real Account Connection</h3>' +
+      "</div>" +
+      '<div class="iw-badge-row">' +
+      pill(allEngComplete ? "PRE-ACCOUNT 100% COMPLETE" : (anyAvail ? "ENGINEERING VERIFYING" : "STANDBY"), allEngComplete ? "ok" : (anyAvail ? "info" : "")) +
+      pill(String(mvConnected) + "/" + String(mvTotal) + " ACCOUNTS CONNECTED", mvConnected > 0 ? "info" : "warn") +
+      pill("ALL DISARMED · ZERO AUTO-ARM", "ok") +
+      ownerCtaHtml +
+      "</div>" +
+      "</div>" +
+      '<div class="v16-meter-grid">' +
+      '<article class="v16-meter-card eng" data-v21-16-meter-eng="1">' +
+      '<div class="v16-meter-head">' +
+      '<span class="iw-k">METER 1 · SOFTWARE, SECURITY &amp; VENUE ENGINEERING</span>' +
+      pill(engStatusLabel, allEngComplete ? "ok" : (anyAvail ? "info" : "")) +
+      "</div>" +
+      '<div class="v16-meter-title">PRE-ACCOUNT ENGINEERING READINESS: <span class="num up">' + esc(engStatusLabel) + "</span></div>" +
+      v15SafePctBar(engHeadlinePct !== null ? engHeadlinePct : 0, allEngComplete || (engHeadlinePct !== null && engHeadlinePct >= 100) ? "ok" : "info") +
+      '<div class="iw-mini-chips" data-v21-16-proof-pills="1">' + proofPills.join("") + "</div>" +
+      '<div class="small muted">Every code invariant, Rust &lt; 1ms kernel, sealed MEV bytecode, flash-loan revert gate, security check, and 14-venue adapter is independently verified before any owner key or capital touches the host.</div>' +
+      "</article>" +
+      '<article class="v16-meter-card acct" data-v21-16-meter-acct="1">' +
+      '<div class="v16-meter-head">' +
+      '<span class="iw-k">METER 2 · OWNER CREDENTIALS, WALLETS &amp; EXPLICIT ARMING</span>' +
+      pill(String(mvConnected) + "/" + String(mvTotal) + " CONNECTED", mvConnected >= mvTotal && mvTotal > 0 ? "ok" : "warn") +
+      "</div>" +
+      '<div class="v16-meter-title"><span class="warn-t">' + esc(acctHeading) + "</span></div>" +
+      v15SafePctBar(acctPct, acctPct >= 100 ? "ok" : "warn") +
+      '<div class="v16-owner-split">' +
+      '<div class="v16-owner-box">' +
+      '<div class="lt-bot-head"><b class="small">Stage 1 · Zero-Cap Atomic (' + esc(capZeroTxt) + ' Directional Cap)</b>' + pill("GAS " + starterGasTxt + " / " + fullGasTxt, "warn") + "</div>" +
+      '<div class="small muted">Fund isolated gas-only wallets (' + esc(starterGasTxt) + ' starter / ' + esc(fullGasTxt) + ' full across Arbitrum, Base, Optimism, Ethereum, Solana, Sui, HyperEVM), provision private RPCs + Jito BAM, deploy/verify sealed executor &amp; record fork dry-run soak.</div>' +
+      "</div>" +
+      '<div class="v16-owner-box">' +
+      '<div class="lt-bot-head"><b class="small">Stage 2/3 · Multi-Venue CEX / Options / Macro / HL</b>' + pill("TRADE-ONLY KEYS", "warn") + "</div>" +
+      '<div class="small muted">Create trade-only API keys (withdrawals DISABLED, IP allow-list ON) for Bybit, OKX, Hyperliquid agent wallet, Binance, Coinbase, Deribit, IBKR gateway, Upbit, Polymarket/Kalshi &amp; DeFi Yield + owner OMS switch sign-off (0/21 OFF) &amp; explicit arming.</div>' +
+      "</div>" +
+      "</div>" +
+      "</article>" +
+      "</div>" +
+      '<span class="src">Read-only Wave 38-C pre-account split · state/pre_account_verification_receipt.json + state/zero_cap_4chain_preflight.json + state/live_funding_readiness.json + state/multi_venue_golive_connector.json · zero orders · zero keys · PAPER_SHADOW_ONLY</span>' +
+      "</section>"
+    );
+  }
+
+  // ------------------------------------------------------------------------- Wave 38-C / 38-D (v21.16.0): Interactive 14-Venue Global Execution Connector
+  function filterMultiVenueRows(venues, tierFilter) {
+    const list = Array.isArray(venues) ? venues : [];
+    const tier = String(tierFilter || "ALL").trim().toUpperCase();
+    return list.filter(function (v) {
+      if (!v || typeof v !== "object") return false;
+      const st = String(v.status || "ACTIVE").toUpperCase();
+      if (tier === "ALL") return true;
+      if (tier === "TIER_1") return st === "ACTIVE" && Number(v.tier) === 1;
+      if (tier === "TIER_2") return st === "ACTIVE" && Number(v.tier) === 2;
+      if (tier === "TIER_3") return st === "ACTIVE" && Number(v.tier) === 3;
+      if (tier === "GUARDS") return st === "HARD_BLOCKED" || st === "DEMO_ONLY";
+      return true;
+    });
+  }
+
+  function mvTierBadge(v) {
+    const st = String(v && v.status || "ACTIVE").toUpperCase();
+    if (st === "HARD_BLOCKED") return pill("HARD BLOCKED", "bad");
+    if (st === "DEMO_ONLY") return pill("DEMO ONLY", "warn");
+    const t = Number(v && v.tier);
+    if (t === 1) return pill("TIER 1 · ZERO-CAP", "ok");
+    if (t === 2) return pill("TIER 2 · CEX & PM", "info");
+    if (t === 3) return pill("TIER 3 · OPT/MACRO/YIELD", "warn");
+    return pill("VENUE", "");
+  }
+
+  function mvProbeTone(probe) {
+    const p = String(probe || "NOT_REQUESTED").toUpperCase();
+    if (p === "PASS" || p === "GATEWAY_LISTENING") return "ok";
+    if (p === "REFUSED_HARD_BLOCKED" || p === "INVALID_RESPONSE") return "bad";
+    if (p === "NOT_APPLICABLE_DEMO_ONLY" || p === "UNAVAILABLE" || p === "TIMEOUT" || p === "PARTIAL" || p === "HTTP_403") return "warn";
+    return "info";
+  }
+
+  function renderMultiVenueConnectorResultsHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const tierFilter = String(options.mvTier || options.tier || "ALL").trim().toUpperCase();
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const mv = payload.multiVenueConnector;
+    const avail = !!(mv && mv.available === true);
+    const allVenues = avail && Array.isArray(mv.venues) ? mv.venues : [];
+    const activeCount = allVenues.filter(function (r) { return r && String(r.status || "").toUpperCase() === "ACTIVE"; }).length;
+    const filtered = filterMultiVenueRows(allVenues, tierFilter);
+
+    if (!avail) {
+      return {
+        html: '<div class="so-empty"><b>14-Venue Global Connector Snapshot Standby</b><span class="small muted">Run 26-stage scripts/refresh_live_master_app.py to generate state/multi_venue_golive_connector.json (14 active venues + Drift hard-block + MT5 demo-only guard).</span></div>',
+        shownCount: 0,
+        totalCount: 0,
+        activeCount: 0,
+      };
+    }
+
+    if (!filtered.length) {
+      return {
+        html: '<div class="so-empty"><b>No venues match this tier filter</b><span class="small muted">Select "All 16" to view all 14 active venues and 2 hard guard rows.</span></div>',
+        shownCount: 0,
+        totalCount: allVenues.length,
+        activeCount: activeCount,
+      };
+    }
+
+    const rowsHtml = filtered.map(function (v) {
+      const st = String(v.status || "ACTIVE").toUpperCase();
+      const isBlocked = st === "HARD_BLOCKED";
+      const isDemo = st === "DEMO_ONLY";
+      const isGuard = isBlocked || isDemo;
+      const engPct = parseFiniteNum(v.engineering_readiness_pct);
+      const engPass = isNum(v.engineering_checks_passed) ? v.engineering_checks_passed : 0;
+      const engTot = isNum(v.engineering_checks_total) ? v.engineering_checks_total : 6;
+      const engCell = isBlocked
+        ? pill("HARD BLOCKED", "bad") + '<div class="small muted">' + esc(v.guard_verified ? "Guard Verified" : "Blocked") + "</div>"
+        : isDemo
+          ? pill("DEMO ONLY", "warn") + '<div class="small muted">' + esc(v.guard_verified ? "Live Refused" : "Demo Guard") + "</div>"
+          : pill("Eng " + (engPct !== null ? engPct.toFixed(0) : "0") + "%", engPct !== null && engPct >= 100 ? "ok" : "warn") +
+            '<div class="small mono muted">' + esc(String(engPass) + "/" + String(engTot) + " checks") + "</div>";
+
+      const probeStr = String(v.public_api_probe || "NOT_REQUESTED").toUpperCase();
+      const probeCell = pill(probeStr.replace(/_/g, " "), mvProbeTone(probeStr));
+
+      const acctCell = isBlocked
+        ? pill("PERMANENTLY BLOCKED", "bad")
+        : isDemo
+          ? pill("DEMO / TESTER ONLY", "warn")
+          : (v.account_connected === true ? pill("CONNECTED", "ok") : pill("AWAITING CONNECTION", "warn"));
+
+      const capNum = parseFiniteNum(v.margin_cap);
+      const capCell = isBlocked
+        ? '<span class="mono small down">BLOCKED</span>'
+        : '<span class="mono small">' + esc(capNum !== null ? "≤ " + Math.round(capNum * 100) + "%" : "≤ 80%") + "</span>" +
+          (Number(v.tier) === 1 ? '<div class="small muted">$0 col · atomic</div>' : "");
+
+      const envList = Array.isArray(v.required_env_vars) ? v.required_env_vars : [];
+      const envCell = envList.length
+        ? '<div class="iw-mini-chips">' + envList.slice(0, 6).map(function (name) {
+            return '<span class="v16-env-chip mono">' + esc(name) + "</span>";
+          }).join("") + "</div>"
+        : '<span class="small muted">' + esc(isBlocked ? "None (Blocked)" : isDemo ? "Demo account only" : "None") + "</span>";
+
+      const strats = Array.isArray(v.enabled_strategies) ? v.enabled_strategies : [];
+      const stratCell = strats.length
+        ? '<div class="iw-mini-chips">' + strats.slice(0, 4).map(function (s) {
+            return '<span class="ops-hud-chip info">' + esc(String(s).replace(/_/g, " ")) + "</span>";
+          }).join("") + "</div>"
+        : '<span class="small muted">' + esc(isBlocked ? "Zero routes permitted" : isDemo ? "MT5 strategy tester only" : "—") + "</span>";
+
+      const instrList = Array.isArray(v.connection_instructions) && v.connection_instructions.length
+        ? v.connection_instructions
+        : (Array.isArray(v.notes) ? v.notes : []);
+      const guideTxt = instrList.length ? String(instrList[0]) : (isBlocked ? "Permanently hard-blocked on all routes." : "Follow venue runbook.");
+      const rowCls = isBlocked ? "v16-row-blocked" : isDemo ? "v16-row-demo" : "";
+
+      return (
+        '<tr class="' + esc(rowCls) + '" data-mv-venue="' + esc(v.venue_id || "") + '" data-mv-tier="' + esc(isGuard ? "GUARDS" : ("TIER_" + String(v.tier || ""))) + '" data-mv-status="' + esc(st) + '">' +
+        '<td><div class="zc-venue-name"><b>' + esc(v.display_name || v.venue_id || "") + '</b><span class="zc-venue-role mono">' + esc(v.venue_id || "") + " · " + esc(String(v.venue_kind || "").replace(/_/g, " ")) + "</span></div></td>" +
+        "<td>" + mvTierBadge(v) + "</td>" +
+        "<td>" + engCell + "</td>" +
+        "<td>" + probeCell + "</td>" +
+        "<td>" + acctCell + "</td>" +
+        "<td>" + capCell + "</td>" +
+        '<td class="zc-wrap-cell">' + envCell + "</td>" +
+        '<td class="zc-wrap-cell">' + stratCell + "</td>" +
+        '<td class="small zc-wrap-cell">' + esc(guideTxt) + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    return {
+      html:
+        '<div class="tw"><table class="iw-table zc-table lt-table"><thead><tr>' +
+        "<th>Venue</th><th>Tier</th><th>Engineering</th><th>Public Probe</th><th>Account</th><th>Margin Cap</th><th>Required Env Vars (Names Only)</th><th>Enabled Strategies</th><th>1-Line Connection Guide</th>" +
+        "</tr></thead><tbody>" +
+        rowsHtml +
+        "</tbody></table></div>",
+      shownCount: filtered.length,
+      totalCount: allVenues.length,
+      activeCount: activeCount,
+    };
+  }
+
+  function renderMultiVenueConnectorHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const tierFilter = String(options.mvTier || options.tier || "ALL").trim().toUpperCase();
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const mv = payload.multiVenueConnector;
+    const avail = !!(mv && mv.available === true);
+    const mvSum = avail && mv.summary && typeof mv.summary === "object" ? mv.summary : {};
+
+    const activeTotal = avail && isNum(mvSum.active_venues_count) ? mvSum.active_venues_count : 14;
+    const engReady = avail && isNum(mvSum.venues_100pct_engineering_ready) ? mvSum.venues_100pct_engineering_ready : 0;
+    const avgEng = avail ? parseFiniteNum(mvSum.avg_engineering_readiness_pct) : null;
+    const connected = avail && isNum(mvSum.venues_account_connected) ? mvSum.venues_account_connected : 0;
+    const epPass = avail && isNum(mvSum.public_api_endpoints_passed) ? mvSum.public_api_endpoints_passed : 0;
+    const epTot = avail && isNum(mvSum.public_api_endpoints_total) && mvSum.public_api_endpoints_total > 0 ? mvSum.public_api_endpoints_total : 16;
+    const probesReq = !!(avail && mvSum.public_api_probes_requested === true);
+    const guardsVer = avail && isNum(mvSum.guards_verified) ? mvSum.guards_verified : 0;
+    const guardsTot = avail && isNum(mvSum.guards_total) && mvSum.guards_total > 0 ? mvSum.guards_total : 2;
+
+    const filterBtns = MULTI_VENUE_TIER_FILTERS.map(function (f) {
+      const on = tierFilter === f.id;
+      return (
+        '<button type="button" class="iw-chip' + (on ? " on" : "") + '" data-mv-filter-tier="' + esc(f.id) + '" aria-pressed="' + (on ? "true" : "false") + '">' +
+        esc(f.label) +
+        "</button>"
+      );
+    }).join("");
+
+    const results = renderMultiVenueConnectorResultsHtml(srcObj, { mvTier: tierFilter });
+    const countTxt = results.totalCount > 0
+      ? "Showing " + String(results.shownCount) + " of " + String(results.totalCount) + " venues (" + String(results.activeCount) + " active + 2 hard guards)"
+      : "Offline standby · 0 venues loaded";
+
+    return (
+      '<section class="v15-panel v16-venues" data-v21-16-multi-venue-connector="1" aria-label="Universal 14-Venue Global Execution Connector">' +
+      '<div class="sm-head">' +
+      '<div>' +
+      '<div class="iw-eyebrow">WAVE 38-D · UNIVERSAL 14-VENUE GLOBAL EXECUTION CONNECTOR + 2 HARD GUARDS</div>' +
+      '<h3>All 14 Active Global Venues (Tier 1 Zero-Cap · Tier 2 CEX &amp; PM · Tier 3 Options/Macro/Yield) + Drift &amp; MT5 Guards</h3>' +
+      "</div>" +
+      '<div class="iw-badge-row">' +
+      pill(avail ? String(engReady) + "/" + String(activeTotal) + " ENG 100%" : "STANDBY", avail && engReady === activeTotal ? "ok" : (avail ? "warn" : "")) +
+      pill(probesReq ? String(epPass) + "/" + String(epTot) + " PROBES PASS" : "PROBES OFFLINE", probesReq ? (epPass === epTot ? "ok" : "warn") : "info") +
+      pill(String(connected) + "/" + String(activeTotal) + " CONNECTED", connected > 0 ? "info" : "warn") +
+      pill("DRIFT HARD BLOCKED", "bad") +
+      pill("MT5 DEMO ONLY", "warn") +
+      pill("≤80% MARGIN CAP", "info") +
+      "</div>" +
+      "</div>" +
+      '<div class="md-rate-kpis">' +
+      '<div class="md-kpi-card"><span class="iw-k">Active Venues Engineering Ready</span><span class="md-kpi-val num up">' + esc(avail ? String(engReady) + "/" + String(activeTotal) : "Standby") + '</span><span class="small muted">' + esc(avgEng !== null ? avgEng.toFixed(2) + "% avg across 6 contract/fee/signing checks" : "Run 26-stage refresh") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Live Public API &amp; RPC Probes</span><span class="md-kpi-val num ' + (probesReq ? (epPass === epTot ? "up" : "warn-t") : "info") + '">' + esc(probesReq ? String(epPass) + "/" + String(epTot) + " PASS" : "Offline") + '</span><span class="small muted">9 venue HTTP endpoints + 7 chain RPCs (read-only)</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">Real Accounts Connected</span><span class="md-kpi-val num warn-t">' + esc(String(connected) + "/" + String(activeTotal)) + '</span><span class="small muted">Owner secret store only · zero keys in repo</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">Hard Guards &amp; Margin Isolation</span><span class="md-kpi-val num up">' + esc(String(guardsVer) + "/" + String(guardsTot) + " VERIFIED") + '</span><span class="small muted">Per-venue ≤80% cap · 0 cross-venue margin · 3-plane isolated</span></div>' +
+      "</div>" +
+      '<div class="so-controls">' +
+      '<div class="so-status-row" role="group" aria-label="Filter venues by rollout tier">' + filterBtns + "</div>" +
+      '<div class="so-count-bar"><span class="small muted" data-mv-count="1">' + esc(countTxt) + '</span><span class="small muted">Env var names only · zero secret values · zero raw URLs</span></div>' +
+      "</div>" +
+      '<div class="so-results" data-mv-results="1">' + results.html + "</div>" +
+      '<span class="src">Read-only Wave 38-D multi-venue connector · state/multi_venue_golive_connector.json · Drift permanently hard-blocked · MT5 demo-only · zero auto-arm · PAPER_SHADOW_ONLY</span>' +
+      "</section>"
+    );
+  }
+
   // ------------------------------------------------------------------------- Module 1: Zero-Collateral-First 3-Stage Go-Live Rollout Command
   function renderZeroCollateralRolloutHtml(srcObj, opts) {
     const options = opts && typeof opts === "object" ? opts : {};
@@ -3339,15 +3772,16 @@
     const frictions = Array.isArray(sab.SELF_SABOTAGE_FRICTION_IDENTIFIED) ? sab.SELF_SABOTAGE_FRICTION_IDENTIFIED : [];
     const steps = avail && Array.isArray(zc.ordered_rollout_steps) ? zc.ordered_rollout_steps : [];
     const inv = avail && zc.estate_inventory && typeof zc.estate_inventory === "object" ? zc.estate_inventory : {};
+    const pas = avail && zc.pre_account_readiness_summary && typeof zc.pre_account_readiness_summary === "object" ? zc.pre_account_readiness_summary : {};
 
     if (!avail) {
       return (
         '<section class="v15-panel v15-zero-cap" data-v21-15-zero-cap-rollout="1" aria-label="Zero-Collateral-First 3-Stage Go-Live Command">' +
         '<div class="sm-head"><div>' +
-        '<div class="iw-eyebrow">WAVE 35-F · ZERO-COLLATERAL-FIRST 3-STAGE GO-LIVE COMMAND</div>' +
+        '<div class="iw-eyebrow">WAVE 35-F / 38-B · ZERO-COLLATERAL-FIRST 3-STAGE GO-LIVE COMMAND</div>' +
         '<h3>Stage 1 Atomic Zero-Collateral FIRST → Stage 2 Delta-Neutral → Stage 3 High-Alpha Directional</h3>' +
         '</div><div class="iw-badge-row">' + pill("OFFLINE STANDBY", "") + pill("PAPER_SHADOW_ONLY", "info") + "</div></div>" +
-        '<div class="so-empty"><b>Zero-Collateral Go-Live Snapshot Standby</b><span class="small muted">Run 22-stage scripts/refresh_live_master_app.py to generate state/zero_collateral_golive.json covering all 7 Stage-1 atomic systems, 5 Stage-2 delta-neutral compounders, 3 Stage-3 directional engines, Anti-Self-Sabotage audit &amp; 8-step rollout playbook.</span></div>' +
+        '<div class="so-empty"><b>Zero-Collateral Go-Live Snapshot Standby</b><span class="small muted">Run 26-stage scripts/refresh_live_master_app.py to generate state/zero_collateral_golive.json covering all 7 Stage-1 atomic systems, 5 Stage-2 delta-neutral compounders, 3 Stage-3 directional engines, Anti-Self-Sabotage audit &amp; 8-step rollout playbook.</span></div>' +
         "</section>"
       );
     }
@@ -3362,9 +3796,31 @@
           return acc + (p !== null ? p : 0);
         }, 0) / s1.length
       : 0;
+    const avgEngPct = parseFiniteNum(pas.stage_1_engineering_avg_pct);
+    const s1EngReadyCount = isNum(pas.stage_1_100pct_engineering_count)
+      ? pas.stage_1_100pct_engineering_count
+      : s1.filter(function (r) { return r && r.only_account_connection_remaining === true; }).length;
 
     const s1Cards = s1.map(function (sys) {
       const score = parseFiniteNum(sys.readiness_score_pct);
+      const engCl = sys.engineering_checklist && typeof sys.engineering_checklist === "object" ? sys.engineering_checklist : {};
+      const acctCl = sys.account_connection_checklist && typeof sys.account_connection_checklist === "object" ? sys.account_connection_checklist : {};
+      const engKeys = Object.keys(engCl);
+      const acctKeys = Object.keys(acctCl);
+      const engPassed = engKeys.filter(function (k) { return engCl[k] === true; }).length;
+      const engTot = engKeys.length || 5;
+      const acctPassed = acctKeys.filter(function (k) { return acctCl[k] === true; }).length;
+      const acctTot = acctKeys.length || 3;
+      const engPct = parseFiniteNum(sys.engineering_readiness_pct) !== null
+        ? parseFiniteNum(sys.engineering_readiness_pct)
+        : (engKeys.length ? (engPassed * 100) / engTot : (score !== null ? score : 0));
+      const acctPct = parseFiniteNum(sys.account_connection_readiness_pct) !== null
+        ? parseFiniteNum(sys.account_connection_readiness_pct)
+        : (acctKeys.length ? (acctPassed * 100) / acctTot : 0);
+      const engLbl = "Eng " + String(Math.round(engPct)) + "%";
+      const acctLbl = acctPct >= 100
+        ? "Account 100% (Connected)"
+        : "Account " + String(Math.round(acctPct)) + "% (Connect Wallet/RPC)";
       const blockers = Array.isArray(sys.exact_remaining_blockers) ? sys.exact_remaining_blockers : [];
       const topBlocker = blockers.length ? String(blockers[0].action || "") : "All evidence checks cleared — ready for explicit owner review";
       const gasStr = ltUsd(sys.gas_only_usd, hideBalance, false);
@@ -3374,16 +3830,23 @@
         '<b class="small">' + esc(v15ShortSysName(sys.system_id)) + "</b>" +
         pill(String(sys.current_live_state || "SHADOW").replace(/_/g, " "), v15VerdictTone(sys.current_live_state)) +
         "</div>" +
-        '<div class="v15-pbar-row">' +
-        '<span class="mono small">Readiness <b>' + esc(score !== null ? score.toFixed(1) + "%" : "—") + "</b> (" + esc(String(sys.checklist_passed || 0)) + "/" + esc(String(sys.checklist_total || 8)) + ")</span>" +
-        '<span class="mono small muted">$0 Cap · Gas ' + esc(gasStr) + "</span>" +
+        '<div class="v16-s1-split">' +
+        '<div class="v15-pbar-row" data-v21-16-s1-eng="1">' +
+        pill(engLbl, engPct >= 100 ? "ok" : engPct >= 60 ? "info" : "warn") +
+        '<span class="mono small muted">' + esc(String(engPassed) + "/" + String(engTot) + " eng · $0 Cap · Gas " + gasStr) + "</span>" +
         "</div>" +
-        v15SafePctBar(score, score !== null && score >= 75 ? "ok" : score !== null && score >= 40 ? "info" : "warn") +
+        v15SafePctBar(engPct, engPct >= 100 ? "ok" : engPct >= 60 ? "info" : "warn") +
+        '<div class="v15-pbar-row" data-v21-16-s1-acct="1">' +
+        pill(acctLbl, acctPct >= 100 ? "ok" : "warn") +
+        '<span class="mono small muted">' + esc(String(acctPassed) + "/" + String(acctTot) + " acct · Total " + (score !== null ? score.toFixed(1) + "%" : "—")) + "</span>" +
+        "</div>" +
+        v15SafePctBar(acctPct, acctPct >= 100 ? "ok" : "warn") +
+        "</div>" +
         '<div class="iw-mini-chips">' +
         pill(sys.code_complete ? "CODE OK" : "CODE GAP", sys.code_complete ? "ok" : "bad") +
         pill(sys.atomic_revert_protected ? "ATOMIC REVERT" : "UNVERIFIED REVERT", sys.atomic_revert_protected ? "ok" : "warn") +
         pill(sys.rust_or_fast_path_ready ? "FAST PATH OK" : "FAST PATH CHECK", sys.rust_or_fast_path_ready ? "ok" : "info") +
-        pill(String(sys.live_data_or_rpc_connected || "RPC CHECK").replace(/_/g, " "), sys.live_data_or_rpc_connected === "CONNECTED" ? "ok" : "warn") +
+        pill(String(sys.live_data_or_rpc_connected || "RPC CHECK").replace(/_/g, " "), sys.live_data_or_rpc_connected === "CONNECTED" || sys.live_data_or_rpc_connected === "VERIFIED_LIVE" ? "ok" : "warn") +
         "</div>" +
         '<div class="small muted">' + esc(sys.extraction_upside_note || "") + "</div>" +
         '<div class="v15-blocker small"><b>Owner Blocker:</b> ' + esc(topBlocker) + "</div>" +
@@ -3462,7 +3925,7 @@
       '<div class="md-rate-kpis">' +
       '<div class="md-kpi-card"><span class="iw-k">Stage 1 Directional Collateral</span><span class="md-kpi-val num up">$0</span><span class="small muted">Atomic flash-loan / PTB revert protection</span></div>' +
       '<div class="md-kpi-card"><span class="iw-k">Stage 1 Planning Gas Reserve</span><span class="md-kpi-val num info">' + esc(hideBalance ? "••••" : fmtCompactUsd(totalGasUsd, false)) + '</span><span class="small muted">7 atomic systems · gas only (no principal at risk)</span></div>' +
-      '<div class="md-kpi-card"><span class="iw-k">Stage 1 Avg Checklist Score</span><span class="md-kpi-val num">' + esc(avgReadiness.toFixed(1) + "%") + '</span><span class="small muted">Code, fast-path, revert, hard-lines, RPC &amp; soak</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">Stage 1 Engineering vs Combined</span><span class="md-kpi-val num ' + (avgEngPct !== null && avgEngPct >= 100 ? "up" : "info") + '">' + esc(avgEngPct !== null ? "Eng " + avgEngPct.toFixed(1) + "%" : avgReadiness.toFixed(1) + "%") + '</span><span class="small muted">' + esc(String(s1EngReadyCount) + "/" + String(s1.length || 7) + " Eng 100% · Combined " + avgReadiness.toFixed(1) + "% (awaiting wallet/RPC)") + "</span></div>" +
       '<div class="md-kpi-card"><span class="iw-k">Estate Modules Mapped</span><span class="md-kpi-val num">' + esc(inv.estate_modules_reported != null ? String(inv.estate_modules_reported) : String(inv.registry_modules_present || 0)) + '</span><span class="small muted">' + esc(String(inv.registry_modules_present || 0)) + " registry modules indexed · ALL DISARMED</span></div>" +
       "</div>" +
       '<div class="v15-stage-block" data-v21-15-stage="1">' +
@@ -4208,6 +4671,7 @@
       { id: "cherry_pick", label: "Cherry-Pick & Charts" },
       { id: "perf_ledger", label: "All Perf " + String(perfRowsN) },
       { id: "resurrection", label: "Resurrection & Pillars" },
+      { id: "venues_14", label: "14 Venues Live" },
     ];
     const tabBtns = tabDefs.map(function (t) {
       const on = activeTab === t.id;
@@ -4489,7 +4953,10 @@
     const omitInlineV15 = options.omitInlineV2115InAll === true;
     const isViewer = !!options.viewer;
     const zeroCapRolloutHtml = (activeTab === "zero_cap" || (activeTab === "all" && !omitInlineV15))
-      ? '<div class="lt-section" data-lt-zero-cap="1" tabindex="-1">' + renderZeroCollateralRolloutHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer }) + "</div>"
+      ? '<div class="lt-section" data-lt-zero-cap="1" tabindex="-1">' +
+        (activeTab === "zero_cap" ? renderPreAccountDualMeterHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer }) : "") +
+        renderZeroCollateralRolloutHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer }) +
+        "</div>"
       : "";
     const cherryPickHtml = (activeTab === "cherry_pick" || (activeTab === "all" && !omitInlineV15))
       ? '<div class="lt-section" data-lt-cherry-pick="1" tabindex="-1">' + renderCherryPickDashboardHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer }) + "</div>"
@@ -4509,13 +4976,18 @@
         renderPillarsGapMapHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer }) +
         "</div>"
       : "";
+    const venues14Html = (activeTab === "venues_14" || (activeTab === "all" && !omitInlineV15))
+      ? '<div class="lt-section" data-lt-venues-14="1" tabindex="-1">' +
+        renderMultiVenueConnectorHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer, mvTier: options.mvTier }) +
+        "</div>"
+      : "";
 
     return (
       '<section class="md-board lt-board" data-live-tracking-panel="1" data-lt-active-tab="' + esc(activeTab) + '" tabindex="-1">' +
       '<div class="md-head">' +
       '<div class="zc-head-l">' +
-      '<div class="iw-eyebrow">WAVE 27–35 · LIVE NEURAL MESH, ZERO-CAP GO-LIVE, CHERRY-PICK SVG CHARTS, 167-ROW PERF LEDGER, RESURRECTION LAB &amp; 16-PILLAR MAP</div>' +
-      '<div class="zc-title-row"><h3><span class="iw-mnemonic">COUPLINGS</span> Live All-Desks Tracking, Zero-Cap Rollout, Cherry-Pick Charts &amp; Unified Performance</h3>' +
+      '<div class="iw-eyebrow">WAVE 27–38 · LIVE NEURAL MESH, PRE-ACCOUNT DUAL-METER, 14-VENUE CONNECTOR, ZERO-CAP GO-LIVE, CHERRY-PICK SVG CHARTS &amp; 167-ROW PERF LEDGER</div>' +
+      '<div class="zc-title-row"><h3><span class="iw-mnemonic">COUPLINGS</span> Live All-Desks Tracking, 14-Venue Connector, Zero-Cap Rollout &amp; Unified Performance</h3>' +
       pill(boardStatusLabel, boardStatusTone) +
       originPill(boardOrigin) +
       pill(String(evalCount) + "/" + String(MASTER_COUPLING_CATALOG.length) + " COUPLINGS", evalCount === MASTER_COUPLING_CATALOG.length ? "ok" : "") +
@@ -4541,7 +5013,8 @@
       cherryPickHtml +
       perfLedgerHtml +
       resurrectionHtml +
-      '<span class="src">Read-only viewer-safe live tracking (v21.15.0) · 22-stage refresh · honest data_origin provenance · zero orders, zero keys, zero external URLs · PAPER_SHADOW_ONLY</span>' +
+      venues14Html +
+      '<span class="src">Read-only viewer-safe live tracking (v21.16.0) · 26-stage refresh · honest data_origin provenance · zero orders, zero keys, zero external URLs · PAPER_SHADOW_ONLY</span>' +
       "</section>"
     );
   }
@@ -5523,6 +5996,10 @@
       "</div>" +
       "</section>";
 
+    const preAccountBannerHtml = renderPreAccountDualMeterHtml(srcObj, {
+      viewer: isViewer,
+      hideBalance: hideBalance,
+    });
     const systemMapHtml = renderSystemMapHtml(srcObj, {
       viewer: isViewer,
       mainnetArmed: mainnetArmed,
@@ -5546,7 +6023,8 @@
       hideBalance: hideBalance,
     });
     const neuralExtraHtml = options.isNeuralRoute === true
-      ? renderCherryPickDashboardHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance }) +
+      ? renderMultiVenueConnectorHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance, mvTier: options.mvTier }) +
+        renderCherryPickDashboardHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance }) +
         renderPillarsGapMapHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance })
       : "";
     const liveTrackingHtml = renderLiveTrackingPanelHtml(srcObj, {
@@ -5554,6 +6032,7 @@
       hideBalance: hideBalance,
       viewer: isViewer,
       omitInlineV2115InAll: true,
+      mvTier: options.mvTier,
       perfSearch: options.perfSearch,
       perfCategory: options.perfCategory,
       perfProvenance: options.perfProvenance,
@@ -5561,14 +6040,15 @@
 
     return (
       '<div class="hnc-deck" data-v21-13-home-deck="1">' +
+      preAccountBannerHtml +
       systemMapHtml +
       nextActionsHtml +
       zeroCapRolloutHtml +
       cherryHeadlineHtml +
-      '<section class="hnc-banner" data-v21-13-home-command="1" aria-label="APEX v21.15.0 Live Platform Command Banner">' +
+      '<section class="hnc-banner" data-v21-13-home-command="1" aria-label="APEX v21.16.0 Live Platform Command Banner">' +
       '<div class="hnc-banner-top">' +
       '<div class="zc-head-l">' +
-      '<div class="iw-eyebrow">APEX CONTROL CENTER · WAVES 26–35 FRONT-PAGE NEURAL COMMAND</div>' +
+      '<div class="iw-eyebrow">APEX CONTROL CENTER · WAVES 26–38 FRONT-PAGE NEURAL COMMAND</div>' +
       '<div class="zc-title-row">' +
       '<h2>APEX Neural Command &amp; Live Upgrade Suite</h2>' +
       pill("v" + VERSION, "ok") +
@@ -5675,7 +6155,7 @@
     const masterDesksHtml = renderMasterDesksBoardHtml(data, { mdTab: options.mdTab, hideBalance: hideBalance });
     const zeroCapHtml = renderZeroCapWarRoomHtml(data, { zcTab: options.zcTab, hideBalance: hideBalance });
     const solanaSpeedHtml = renderSolanaSpeedStackHtml(data);
-    const liveTrackingHtml = renderLiveTrackingPanelHtml(data, { ltTab: options.ltTab, hideBalance: hideBalance, viewer: isViewer });
+    const liveTrackingHtml = renderLiveTrackingPanelHtml(data, { ltTab: options.ltTab, hideBalance: hideBalance, viewer: isViewer, mvTier: options.mvTier });
 
     const cardsHtml = activeLayout.cards
       .map(function (k) {
@@ -5747,12 +6227,14 @@
     STRATEGY_ORGANIZER_DESKS: STRATEGY_ORGANIZER_DESKS,
     STRATEGY_ORGANIZER_VENUES: STRATEGY_ORGANIZER_VENUES,
     PERF_LEDGER_CAT_FILTERS: PERF_LEDGER_CAT_FILTERS,
+    MULTI_VENUE_TIER_FILTERS: MULTI_VENUE_TIER_FILTERS,
     resolveDeskLayout: resolveDeskLayout,
     esc: esc,
     buildScreenerRows: buildScreenerRows,
     filterScreenerRows: filterScreenerRows,
     filterStrategyOrganizerRows: filterStrategyOrganizerRows,
     filterPerfLedgerRows: filterPerfLedgerRows,
+    filterMultiVenueRows: filterMultiVenueRows,
     renderMasterDesksBoardHtml: renderMasterDesksBoardHtml,
     renderZeroCapWarRoomHtml: renderZeroCapWarRoomHtml,
     renderSolanaSpeedStackHtml: renderSolanaSpeedStackHtml,
@@ -5764,6 +6246,9 @@
     renderStrategyOrganizerHtml: renderStrategyOrganizerHtml,
     renderStrategyOrganizerResultsHtml: renderStrategyOrganizerResultsHtml,
     renderPaperBookHealthHtml: renderPaperBookHealthHtml,
+    renderPreAccountDualMeterHtml: renderPreAccountDualMeterHtml,
+    renderMultiVenueConnectorHtml: renderMultiVenueConnectorHtml,
+    renderMultiVenueConnectorResultsHtml: renderMultiVenueConnectorResultsHtml,
     renderZeroCollateralRolloutHtml: renderZeroCollateralRolloutHtml,
     renderCherryPickHeadlineKpiHtml: renderCherryPickHeadlineKpiHtml,
     renderCherryPickDashboardHtml: renderCherryPickDashboardHtml,

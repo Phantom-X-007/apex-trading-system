@@ -5140,7 +5140,7 @@ _HTML_EVENT_STRIP_RE = re.compile(r"(?i)\bon[a-z]{2,20}\s*=")
 _JS_SCHEME_STRIP_RE = re.compile(r"(?i)\b(?:javascript|vbscript|data)\s*:")
 _PROSE_URL_STRIP_RE = re.compile(
     r"(?i)(?:https?|wss?|grpc|ftp)://\S+|\bwww\.\S+|"
-    r"\b[a-z0-9-]+\.(?:com|io|net|org|xyz|dev|app|cloud|so|network|rpcpool|pro)(?:/\S*)?"
+    r"\b(?:[a-z0-9-]+\.)+(?:com|io|net|org|xyz|dev|app|cloud|so|network|rpcpool|pro)(?:/\S*)?"
 )
 _PROSE_SECRET_STRIP_RE = re.compile(
     r"(?i)(?:(?:sk|pk|rk)[-_](?:proj[-_]|ant[-_]|live[-_]|test[-_])?[A-Za-z0-9_-]{8,}|"
@@ -6714,6 +6714,32 @@ def estate_verticals_gap_audit_snapshot(path: Optional[Path] = None) -> dict:
 _load_estate_verticals_gap_audit = estate_verticals_gap_audit_snapshot
 
 
+_W38_ENG_GATES = (
+    "source_present",
+    "production_fast_path_verified",
+    "atomic_revert_evidence",
+    "hard_lines_evidence",
+    "disarmed_dry_run_passed",
+)
+_W38_ACCT_GATES = (
+    "runner_rpc_verified",
+    "launch_prerequisites_verified",
+    "gas_reserve_verified",
+)
+_W38_PUBLIC_NETWORKS = (
+    "arbitrum",
+    "base",
+    "optimism",
+    "ethereum",
+    "solana",
+    "sui",
+    "hyperevm",
+)
+_W38_CHAINS = ("evm", "solana", "sui", "hyperevm")
+_W38_RUST_GROUPS = ("speed_stack", "solana_amm", "multichain_amm")
+_W38_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+
+
 def zero_collateral_golive_snapshot(path: Optional[Path] = None) -> dict:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/zero_collateral_golive.json` (`apex.zero_collateral_golive.v1`)."""
     p = Path(path) if path is not None else (STATE / "zero_collateral_golive.json")
@@ -6732,6 +6758,7 @@ def zero_collateral_golive_snapshot(path: Optional[Path] = None) -> dict:
             "hashed": False,
             "sha12": None,
             "estate_inventory": {},
+            "pre_account_readiness_summary": {},
             "stage_1_zero_collateral": [],
             "stage_2_delta_neutral": [],
             "stage_3_high_alpha_directional": [],
@@ -6793,6 +6820,21 @@ def zero_collateral_golive_snapshot(path: Optional[Path] = None) -> dict:
         if not sid:
             continue
         cl = row.get("launch_checklist") if isinstance(row.get("launch_checklist"), dict) else {}
+        raw_eng = row.get("engineering_checklist") if isinstance(row.get("engineering_checklist"), dict) else {}
+        raw_acct = row.get("account_connection_checklist") if isinstance(row.get("account_connection_checklist"), dict) else {}
+        eng_cl = {g: (raw_eng.get(g) is True if g in raw_eng else cl.get(g) is True) for g in _W38_ENG_GATES}
+        acct_cl = {g: (raw_acct.get(g) is True if g in raw_acct else cl.get(g) is True) for g in _W38_ACCT_GATES}
+        eng_pct = _lt_snum(row.get("engineering_readiness_pct"), 2)
+        if eng_pct is None and (raw_eng or cl):
+            eng_pct = round(sum(1 for v in eng_cl.values() if v) * 100.0 / len(_W38_ENG_GATES), 2)
+        acct_pct = _lt_snum(row.get("account_connection_readiness_pct"), 2)
+        if acct_pct is None and (raw_acct or cl):
+            acct_pct = round(sum(1 for v in acct_cl.values() if v) * 100.0 / len(_W38_ACCT_GATES), 2)
+        only_acct = (
+            row.get("only_account_connection_remaining") is True
+            if "only_account_connection_remaining" in row
+            else all(eng_cl.values())
+        )
         stage_1.append({
             "system_id": sid,
             "code_complete": row.get("code_complete") is True,
@@ -6805,11 +6847,36 @@ def zero_collateral_golive_snapshot(path: Optional[Path] = None) -> dict:
             "gas_only_usd": _lt_snum(row.get("gas_only_usd"), 2),
             "current_live_state": _lt_clean_code(row.get("current_live_state"), max_len=56, upper=True, default="PAPER_SHADOW_ONLY"),
             "readiness_score_pct": _lt_snum(row.get("readiness_score_pct"), 1),
+            "engineering_checklist": eng_cl,
+            "engineering_readiness_pct": eng_pct,
+            "account_connection_checklist": acct_cl,
+            "account_connection_readiness_pct": acct_pct,
+            "only_account_connection_remaining": only_acct,
             "extraction_upside_note": _lt_clean_prose(row.get("extraction_upside_note"), max_len=240, default=""),
             "exact_remaining_blockers": _clean_blockers(row.get("exact_remaining_blockers")),
             "checklist_passed": sum(1 for v in cl.values() if v is True),
             "checklist_total": len(cl) if cl else 8,
         })
+
+    raw_pas = raw.get("pre_account_readiness_summary") if isinstance(raw.get("pre_account_readiness_summary"), dict) else {}
+    s1_eng_vals = [r["engineering_readiness_pct"] for r in stage_1 if r.get("engineering_readiness_pct") is not None]
+    s1_avg_fallback = round(sum(s1_eng_vals) / len(s1_eng_vals), 2) if s1_eng_vals else None
+    pre_account_readiness_summary = {
+        "stage_1_engineering_avg_pct": _lt_snum(raw_pas.get("stage_1_engineering_avg_pct"), 2)
+        if raw_pas.get("stage_1_engineering_avg_pct") is not None
+        else s1_avg_fallback,
+        "stage_1_100pct_engineering_count": _safe_int(
+            raw_pas.get("stage_1_100pct_engineering_count"),
+            sum(1 for r in stage_1 if r.get("only_account_connection_remaining") is True),
+        ),
+        "stage_1_total": _safe_int(raw_pas.get("stage_1_total"), len(stage_1) if stage_1 else 7),
+        "only_real_account_connection_remaining": (
+            raw_pas.get("only_real_account_connection_remaining") is True
+            if "only_real_account_connection_remaining" in raw_pas
+            else (bool(stage_1) and all(r.get("only_account_connection_remaining") is True for r in stage_1))
+        ),
+        "headline": _lt_clean_prose(raw_pas.get("headline"), max_len=260, default=""),
+    }
 
     stage_2: List[dict] = []
     for row in (raw.get("stage_2_delta_neutral") if isinstance(raw.get("stage_2_delta_neutral"), list) else [])[:10]:
@@ -6891,6 +6958,7 @@ def zero_collateral_golive_snapshot(path: Optional[Path] = None) -> dict:
         "hashed": hashed,
         "sha12": sha12,
         "estate_inventory": estate_inventory,
+        "pre_account_readiness_summary": pre_account_readiness_summary,
         "stage_1_zero_collateral": stage_1,
         "stage_2_delta_neutral": stage_2,
         "stage_3_high_alpha_directional": stage_3,
@@ -6904,6 +6972,646 @@ def zero_collateral_golive_snapshot(path: Optional[Path] = None) -> dict:
 
 
 _load_zero_collateral_golive = zero_collateral_golive_snapshot
+
+
+def pre_account_verification_receipt_snapshot(path: Optional[Path] = None) -> dict:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/pre_account_verification_receipt.json`."""
+    p = Path(path) if path is not None else (STATE / "pre_account_verification_receipt.json")
+    source = "state/pre_account_verification_receipt.json"
+
+    def _fallback(status: str, *, file_age: Optional[float] = None) -> dict:
+        return {
+            "schema": "apex.pre_account_verification_receipt.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": status,
+            "available": False,
+            "disarmed": True,
+            "observed_at_ms": None,
+            "age_s": file_age,
+            "hashed": False,
+            "sha12": None,
+            "run_flags": {"probe_public_rpcs": False, "run_subprocesses": False},
+            "summary": {},
+            "checks": {},
+            "source": source,
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _fallback("OFFLINE_NO_SNAPSHOT")
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.pre_account_verification_receipt.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _fallback("INVALID", file_age=_intel_age(None, p))
+
+    ts_num = _safe_num(raw.get("observed_at_ms") or raw.get("now_ms"))
+    obs_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    rf = raw.get("run_flags") if isinstance(raw.get("run_flags"), dict) else {}
+    raw_sum = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    raw_chk = raw.get("checks") if isinstance(raw.get("checks"), dict) else {}
+
+    def _blk(name: str) -> dict:
+        v = raw_chk.get(name)
+        return v if isinstance(v, dict) else {}
+
+    sec = _blk("security_audit")
+    rst = _blk("rust_hot_path")
+    lck = _blk("mev_launch_lock")
+    mev_t = _blk("mev_bot_tests")
+    soak = _blk("standalone_bot_soak")
+    ofa = _blk("ofa_intent_solver_tests")
+    rpc = _blk("public_rpc_probes")
+    fl = _blk("atomic_flash_loan_engine")
+    ng = _blk("nextgen_zero_cap_infra")
+    tp = _blk("three_plane_operational_isolation")
+    raw_nets = rpc.get("networks") if isinstance(rpc.get("networks"), dict) else {}
+
+    checks = {
+        "security_audit": {
+            "ok": sec.get("ok") is True,
+            "passed": _safe_int(sec.get("passed"), 0),
+            "total": _safe_int(sec.get("total"), 7),
+            "violations": _safe_int(sec.get("violations"), 0),
+            "executed": sec.get("executed") is True,
+        },
+        "rust_hot_path": {
+            "ok": rst.get("ok") is True,
+            "active_kernels": _safe_int(rst.get("active_kernels"), 0),
+            "total_kernels": _safe_int(rst.get("total_kernels"), 13),
+            "all_under_1ms": rst.get("all_under_1ms") is True,
+            "solana_p99_us": _lt_snum(rst.get("solana_p99_us"), 2),
+            "multichain_p99_us": _lt_snum(rst.get("multichain_p99_us"), 2),
+            "speed_stack_p99_us": _lt_snum(rst.get("speed_stack_p99_us"), 2),
+        },
+        "mev_launch_lock": {
+            "ok": lck.get("ok") is True,
+            "checked_files": _safe_int(lck.get("checked_files"), 0),
+            "expected_files": _safe_int(lck.get("expected_files"), 18),
+            "artifact_verified": lck.get("artifact_verified") is True,
+            "bytecode_sha12": _lt_clean_code(lck.get("bytecode_sha12"), max_len=16, default="NONE"),
+        },
+        "mev_bot_tests": {
+            "ok": mev_t.get("ok") is True,
+            "passed": _safe_int(mev_t.get("passed"), 0),
+            "failed": _safe_int(mev_t.get("failed"), 0),
+            "total": _safe_int(mev_t.get("total"), 0),
+            "executed": mev_t.get("executed") is True,
+        },
+        "standalone_bot_soak": {
+            "ok": soak.get("ok") is True,
+            "bots_passed": _safe_int(soak.get("bots_passed"), 0),
+            "bots_total": _safe_int(soak.get("bots_total"), 10),
+            "tests_passed": _safe_int(soak.get("tests_passed"), 0),
+            "tests_failed": _safe_int(soak.get("tests_failed"), 0),
+            "tests_total": _safe_int(soak.get("tests_total"), 0),
+            "arb_ath_parity_verified": soak.get("arb_ath_parity_verified") is True,
+            "executed": soak.get("executed") is True,
+        },
+        "ofa_intent_solver_tests": {
+            "ok": ofa.get("ok") is True,
+            "passed": _safe_int(ofa.get("passed"), 0),
+            "failed": _safe_int(ofa.get("failed"), 0),
+            "total": _safe_int(ofa.get("total"), 0),
+            "executed": ofa.get("executed") is True,
+        },
+        "public_rpc_probes": {
+            "ok": rpc.get("ok") is True,
+            "passed_count": _safe_int(rpc.get("passed_count"), 0),
+            "total_count": _safe_int(rpc.get("total_count"), 7),
+            "executed": rpc.get("executed") is True,
+            "networks": {
+                net: _lt_clean_code(raw_nets.get(net), max_len=24, upper=True, default="MISSING")
+                for net in _W38_PUBLIC_NETWORKS
+            },
+        },
+        "atomic_flash_loan_engine": {
+            "ok": fl.get("ok") is True,
+            "patterns_verified": _safe_int(fl.get("patterns_verified"), 0),
+            "rust_python_parity": fl.get("rust_python_parity") is True,
+            "drift_hard_blocked": fl.get("drift_hard_blocked") is True,
+            "kamino_zero_bp_refused": fl.get("kamino_zero_bp_refused") is True,
+            "atomic_revert_gate_observed": fl.get("atomic_revert_gate_observed") is True,
+            "illegitimate_edges_refused": fl.get("illegitimate_edges_refused") is True,
+        },
+        "nextgen_zero_cap_infra": {
+            "ok": ng.get("ok") is True,
+            "all_primitives_verified": ng.get("all_primitives_verified") is True,
+            "solana_alt_under_mtu": ng.get("solana_alt_under_mtu") is True,
+            "sui_gas_pool_verified": ng.get("sui_gas_pool_verified") is True,
+            "evm_revm_gate_verified": ng.get("evm_revm_gate_verified") is True,
+            "hyperliquid_nonce_pool_verified": ng.get("hyperliquid_nonce_pool_verified") is True,
+            "hard_lines_enforced": ng.get("hard_lines_enforced") is True,
+            "three_plane_isolated": ng.get("three_plane_isolated") is True,
+        },
+        "three_plane_operational_isolation": {
+            "ok": tp.get("ok") is True,
+            "apex_unified_isolated_from_intafaced": tp.get("apex_unified_isolated_from_intafaced") is True,
+            "no_customer_order_reads": tp.get("no_customer_order_reads") is True,
+            "apex_pays_no_builder_fee": tp.get("apex_pays_no_builder_fee") is True,
+            "python_files_scanned": _safe_int(tp.get("python_files_scanned"), 0),
+        },
+    }
+
+    summary = {
+        "all_engineering_checks_passed": raw_sum.get("all_engineering_checks_passed") is True,
+        "engineering_readiness_pct": _lt_snum(raw_sum.get("engineering_readiness_pct"), 2),
+        "engineering_checks_passed": _safe_int(raw_sum.get("engineering_checks_passed"), 0),
+        "engineering_checks_total": _safe_int(raw_sum.get("engineering_checks_total"), 35),
+        "verification_suites_passed": _safe_int(raw_sum.get("verification_suites_passed"), 0),
+        "verification_suites_total": _safe_int(raw_sum.get("verification_suites_total"), 10),
+        "failed_suites": [
+            c for c in (
+                _lt_clean_code(x, max_len=48, default="")
+                for x in (raw_sum.get("failed_suites") if isinstance(raw_sum.get("failed_suites"), list) else [])[:12]
+            )
+            if c
+        ],
+        "stage_1_systems_100pct_pre_account": _safe_int(raw_sum.get("stage_1_systems_100pct_pre_account"), 0),
+        "stage_1_systems_total": _safe_int(raw_sum.get("stage_1_systems_total"), 7),
+        "only_real_account_connection_remaining": raw_sum.get("only_real_account_connection_remaining") is True,
+        "owner_account_steps_remaining": [
+            c for c in (
+                _lt_clean_code(x, max_len=64, upper=True, default="")
+                for x in (raw_sum.get("owner_account_steps_remaining") if isinstance(raw_sum.get("owner_account_steps_remaining"), list) else [])[:16]
+            )
+            if c
+        ],
+    }
+
+    status = "OK" if summary["all_engineering_checks_passed"] else "WARN"
+    return {
+        "schema": "apex.pre_account_verification_receipt.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "disarmed": raw.get("disarmed") is True,
+        "observed_at_ms": obs_ms,
+        "age_s": _intel_age(obs_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "run_flags": {
+            "probe_public_rpcs": rf.get("probe_public_rpcs") is True,
+            "run_subprocesses": rf.get("run_subprocesses") is True,
+        },
+        "summary": summary,
+        "checks": checks,
+        "source": source,
+    }
+
+
+def zero_cap_4chain_preflight_snapshot(path: Optional[Path] = None) -> dict:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/zero_cap_4chain_preflight.json`."""
+    p = Path(path) if path is not None else (STATE / "zero_cap_4chain_preflight.json")
+    source = "state/zero_cap_4chain_preflight.json"
+
+    def _fallback(status: str, *, file_age: Optional[float] = None) -> dict:
+        return {
+            "schema": "apex.zero_cap_4chain_preflight.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": status,
+            "available": False,
+            "age_s": file_age,
+            "hashed": False,
+            "sha12": None,
+            "pre_account_summary": {},
+            "chains": {},
+            "public_rpc": {},
+            "gas_plan": {},
+            "rust": {},
+            "launch_lock": {},
+            "source": source,
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _fallback("OFFLINE_NO_SNAPSHOT")
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.zero_cap_4chain_preflight.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _fallback("INVALID", file_age=_intel_age(None, p))
+
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    raw_pas = raw.get("pre_account_summary") if isinstance(raw.get("pre_account_summary"), dict) else {}
+    pre_account_summary = {
+        "engineering_checks_passed": _safe_int(raw_pas.get("engineering_checks_passed"), 0),
+        "engineering_checks_total": _safe_int(raw_pas.get("engineering_checks_total"), 0),
+        "engineering_readiness_pct": _lt_snum(raw_pas.get("engineering_readiness_pct"), 2),
+        "all_engineering_checks_passed": raw_pas.get("all_engineering_checks_passed") is True,
+        "public_rpc_probed": raw_pas.get("public_rpc_probed") is True,
+        "public_rpc_passed": _safe_int(raw_pas.get("public_rpc_passed"), 0),
+        "public_rpc_total": _safe_int(raw_pas.get("public_rpc_total"), 7),
+        "public_rpc_verified": raw_pas.get("public_rpc_verified") is True,
+        "account_connection_remaining": raw_pas.get("account_connection_remaining") is True,
+        "only_account_connection_remaining": raw_pas.get("only_account_connection_remaining") is True,
+    }
+
+    raw_chains = raw.get("chains") if isinstance(raw.get("chains"), dict) else {}
+    chains: Dict[str, dict] = {}
+    for ch in _W38_CHAINS:
+        c = raw_chains.get(ch)
+        if not isinstance(c, dict):
+            continue
+        c_chk = c.get("checks") if isinstance(c.get("checks"), dict) else {}
+        chains[ch] = {
+            "status": _lt_clean_code(c.get("status"), max_len=40, upper=True, default="BLOCKED"),
+            "readiness_pct": _lt_snum(c.get("readiness_pct"), 2),
+            "engineering_checks_passed": _safe_int(c.get("engineering_checks_passed"), 0),
+            "engineering_checks_total": _safe_int(c.get("engineering_checks_total"), 0),
+            "engineering_readiness_pct": _lt_snum(c.get("engineering_readiness_pct"), 2),
+            "engineering_blockers": [
+                b for b in (
+                    _lt_clean_code(x, max_len=48, default="")
+                    for x in (c.get("engineering_blockers") if isinstance(c.get("engineering_blockers"), list) else [])[:8]
+                )
+                if b
+            ],
+            "account_connection_blockers": [
+                b for b in (
+                    _lt_clean_code(x, max_len=48, default="")
+                    for x in (c.get("account_connection_blockers") if isinstance(c.get("account_connection_blockers"), list) else [])[:8]
+                )
+                if b
+            ],
+            "minimum_net_profit_usd": _lt_snum(c.get("minimum_net_profit_usd"), 2),
+            "disarmed": c_chk.get("disarmed") is True,
+        }
+
+    raw_rpc = raw.get("public_rpc") if isinstance(raw.get("public_rpc"), dict) else {}
+    public_rpc = {
+        net: _lt_clean_code(raw_rpc.get(net), max_len=24, upper=True, default="NOT_REQUESTED")
+        for net in _W38_PUBLIC_NETWORKS
+    }
+
+    raw_gas = raw.get("gas_plan") if isinstance(raw.get("gas_plan"), dict) else {}
+    starter = raw_gas.get("starter") if isinstance(raw_gas.get("starter"), dict) else {}
+    full = raw_gas.get("full") if isinstance(raw_gas.get("full"), dict) else {}
+    gas_plan = {
+        "stage_minimum_usd": _lt_snum(raw_gas.get("stage_minimum_usd"), 2),
+        "stage_maximum_usd": _lt_snum(raw_gas.get("stage_maximum_usd"), 2),
+        "starter_total_usd": _lt_snum(starter.get("total_usd"), 2),
+        "full_total_usd": _lt_snum(full.get("total_usd"), 2),
+    }
+
+    raw_rust = raw.get("rust") if isinstance(raw.get("rust"), dict) else {}
+    raw_rg = raw_rust.get("groups") if isinstance(raw_rust.get("groups"), dict) else {}
+    rust_groups: Dict[str, dict] = {}
+    for gname in _W38_RUST_GROUPS:
+        g = raw_rg.get(gname)
+        if isinstance(g, dict):
+            rust_groups[gname] = {
+                "native_kernels": _safe_int(g.get("native_kernels"), 0),
+                "expected_kernels": _safe_int(g.get("expected_kernels"), 0),
+                "under_1ms": g.get("under_1ms") is True,
+                "p99_us": _lt_snum(g.get("p99_us"), 2),
+            }
+    rust = {
+        "native_kernels": _safe_int(raw_rust.get("native_kernels"), 0),
+        "expected_kernels": _safe_int(raw_rust.get("expected_kernels"), 13),
+        "groups": rust_groups,
+    }
+
+    raw_lock = raw.get("launch_lock") if isinstance(raw.get("launch_lock"), dict) else {}
+    launch_lock = {
+        "status": _lt_clean_code(raw_lock.get("status"), max_len=24, upper=True, default="INVALID"),
+        "checked_files": _safe_int(raw_lock.get("checked_files"), 0),
+        "expected_files": _safe_int(raw_lock.get("expected_files"), 18),
+        "artifact": _lt_clean_code(raw_lock.get("artifact"), max_len=24, upper=True, default="NOT_CHECKED"),
+    }
+
+    status = "OK" if pre_account_summary["all_engineering_checks_passed"] else "WARN"
+    return {
+        "schema": "apex.zero_cap_4chain_preflight.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "age_s": _intel_age(None, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "pre_account_summary": pre_account_summary,
+        "chains": chains,
+        "public_rpc": public_rpc,
+        "gas_plan": gas_plan,
+        "rust": rust,
+        "launch_lock": launch_lock,
+        "source": source,
+    }
+
+
+def live_funding_readiness_snapshot(path: Optional[Path] = None) -> dict:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/live_funding_readiness.json`."""
+    p = Path(path) if path is not None else (STATE / "live_funding_readiness.json")
+    source = "state/live_funding_readiness.json"
+
+    def _fallback(status: str, *, file_age: Optional[float] = None) -> dict:
+        return {
+            "schema": "apex.live_funding_readiness.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "authorizes_capital": False,
+            "status": status,
+            "available": False,
+            "as_of_ms": None,
+            "age_s": file_age,
+            "hashed": False,
+            "sha12": None,
+            "overall": {},
+            "pre_account_receipt": {},
+            "remaining_owner_account_steps": [],
+            "checks": [],
+            "oms_switch_summary": {},
+            "source": source,
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _fallback("OFFLINE_NO_SNAPSHOT")
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.live_funding_readiness.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+        or raw.get("authorizes_capital", False) is not False
+    ):
+        return _fallback("INVALID", file_age=_intel_age(None, p))
+
+    ts_num = _safe_num(raw.get("as_of_ms"))
+    as_of_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    raw_ov = raw.get("overall") if isinstance(raw.get("overall"), dict) else {}
+
+    def _code_list(val: object, limit: int = 16) -> List[str]:
+        if not isinstance(val, list):
+            return []
+        out_l: List[str] = []
+        for item in val[:limit]:
+            c = _lt_clean_code(item, max_len=48, upper=True, default="")
+            if c:
+                out_l.append(c)
+        return out_l
+
+    raw_steps = raw_ov.get("remaining_owner_account_steps") if isinstance(raw_ov.get("remaining_owner_account_steps"), list) else []
+    remaining_steps: List[dict] = []
+    for st in raw_steps[:16]:
+        if not isinstance(st, dict):
+            continue
+        sid = _lt_clean_code(st.get("step_id"), max_len=48, upper=True, default="")
+        if not sid:
+            continue
+        remaining_steps.append({
+            "step_id": sid,
+            "status": _lt_clean_code(st.get("status"), max_len=24, upper=True, default="OWNER_ACTION"),
+            "action": _lt_clean_prose(st.get("action"), max_len=240, default=""),
+        })
+
+    eng_passed = _safe_int(raw_ov.get("pre_account_engineering_checks_passed"), 0)
+    eng_total = _safe_int(raw_ov.get("pre_account_engineering_checks_total"), 8)
+    overall = {
+        "gas_only_stage_1_verdict": _lt_clean_code(raw_ov.get("gas_only_stage_1_verdict"), max_len=40, upper=True, default="UNVERIFIED"),
+        "delta_neutral_stage_2_verdict": _lt_clean_code(raw_ov.get("delta_neutral_stage_2_verdict"), max_len=40, upper=True, default="RESEARCH_ONLY_NOT_LAUNCHABLE"),
+        "funded_stage_3_first_dollar_verdict": _lt_clean_code(raw_ov.get("funded_stage_3_first_dollar_verdict"), max_len=40, upper=True, default="UNVERIFIED"),
+        "funded_stage_3_10k_30k_verdict": _lt_clean_code(raw_ov.get("funded_stage_3_10k_30k_verdict"), max_len=40, upper=True, default="UNVERIFIED"),
+        "headline": _lt_clean_prose(raw_ov.get("headline"), max_len=240, default=""),
+        "pre_account_engineering_checks_passed": eng_passed,
+        "pre_account_engineering_checks_total": eng_total,
+        "pre_account_engineering_readiness_pct": _lt_snum(raw_ov.get("pre_account_engineering_readiness_pct"), 2),
+        "pre_account_headline": _lt_clean_prose(raw_ov.get("pre_account_headline"), max_len=240, default=""),
+        "failed_check_ids": _code_list(raw_ov.get("failed_check_ids")),
+        "unverified_check_ids": _code_list(raw_ov.get("unverified_check_ids")),
+        "owner_action_check_ids": _code_list(raw_ov.get("owner_action_check_ids")),
+        "remaining_owner_account_steps": remaining_steps,
+    }
+
+    raw_rec = raw.get("pre_account_receipt") if isinstance(raw.get("pre_account_receipt"), dict) else {}
+    rec_obs = _safe_num(raw_rec.get("observed_at_ms"))
+    pre_account_receipt = {
+        "status": _lt_clean_code(raw_rec.get("status"), max_len=24, upper=True, default="ABSENT"),
+        "observed_at_ms": int(rec_obs) if (rec_obs is not None and rec_obs > 0) else None,
+        "age_hours": _lt_snum(raw_rec.get("age_hours"), 2),
+        "used_for_check_ids": _code_list(raw_rec.get("used_for_check_ids")),
+    }
+
+    checks: List[dict] = []
+    for chk in (raw.get("checks") if isinstance(raw.get("checks"), list) else [])[:16]:
+        if not isinstance(chk, dict):
+            continue
+        cid = _lt_clean_code(chk.get("check_id"), max_len=48, upper=True, default="")
+        if not cid:
+            continue
+        checks.append({
+            "check_id": cid,
+            "title": _lt_clean_prose(chk.get("title"), max_len=140, default=cid),
+            "status": _lt_clean_code(chk.get("status"), max_len=24, upper=True, default="UNVERIFIED"),
+            "required_for": [
+                r for r in (
+                    _lt_clean_code(x, max_len=16, default="")
+                    for x in (chk.get("required_for") if isinstance(chk.get("required_for"), list) else [])[:4]
+                )
+                if r
+            ],
+            "reason_codes": _code_list(chk.get("reason_codes"), limit=6),
+            "remediation": _lt_clean_prose(chk.get("remediation"), max_len=240, default=""),
+        })
+
+    raw_oms = raw.get("oms_switch_audit") if isinstance(raw.get("oms_switch_audit"), dict) else {}
+    t1 = raw_oms.get("tier_1") if isinstance(raw_oms.get("tier_1"), dict) else {}
+    t2 = raw_oms.get("tier_2") if isinstance(raw_oms.get("tier_2"), dict) else {}
+    oms_switch_summary = {
+        "total_expected": _safe_int(raw_oms.get("total_expected"), 21),
+        "total_found": _safe_int(raw_oms.get("total_found"), 0),
+        "enabled_count": _safe_int(raw_oms.get("enabled_count"), 0),
+        "disabled_count": _safe_int(raw_oms.get("disabled_count"), 0),
+        "tier_1_enabled": _safe_int(t1.get("enabled"), 0),
+        "tier_1_total": _safe_int(t1.get("total"), 0),
+        "tier_2_enabled": _safe_int(t2.get("enabled"), 0),
+        "tier_2_total": _safe_int(t2.get("total"), 0),
+    }
+
+    status = "OK" if (eng_total > 0 and eng_passed == eng_total) else "WARN"
+    return {
+        "schema": "apex.live_funding_readiness.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "authorizes_capital": False,
+        "status": status,
+        "available": True,
+        "as_of_ms": as_of_ms,
+        "age_s": _intel_age(as_of_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "overall": overall,
+        "pre_account_receipt": pre_account_receipt,
+        "remaining_owner_account_steps": remaining_steps,
+        "checks": checks,
+        "oms_switch_summary": oms_switch_summary,
+        "source": source,
+    }
+
+
+def multi_venue_golive_connector_snapshot(path: Optional[Path] = None) -> dict:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/multi_venue_golive_connector.json` (14 active + 2 guards)."""
+    p = Path(path) if path is not None else (STATE / "multi_venue_golive_connector.json")
+    source = "state/multi_venue_golive_connector.json"
+
+    def _fallback(status: str, *, file_age: Optional[float] = None) -> dict:
+        return {
+            "schema": "apex.multi_venue_golive_connector.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": status,
+            "available": False,
+            "generated_at_ms": None,
+            "age_s": file_age,
+            "hashed": False,
+            "sha12": None,
+            "margin_cap_per_venue": 0.8,
+            "summary": {},
+            "venues": [],
+            "source": source,
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _fallback("OFFLINE_NO_SNAPSHOT")
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.multi_venue_golive_connector.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _fallback("INVALID", file_age=_intel_age(None, p))
+
+    ts_num = _safe_num(raw.get("generated_at_ms"))
+    gen_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    default_cap = _lt_snum(raw.get("margin_cap_per_venue"), 2)
+    if default_cap is None:
+        default_cap = 0.8
+
+    def _clean_env_names(val: object) -> List[str]:
+        if not isinstance(val, list):
+            return []
+        out_e: List[str] = []
+        for item in val[:12]:
+            if isinstance(item, str) and _W38_ENV_VAR_RE.fullmatch(item.strip()):
+                out_e.append(item.strip())
+        return out_e
+
+    def _clean_strat_list(val: object) -> List[str]:
+        if not isinstance(val, list):
+            return []
+        out_s: List[str] = []
+        for item in val[:12]:
+            c = _lt_clean_code(item, max_len=64, upper=True, default="")
+            if c:
+                out_s.append(c)
+        return out_s
+
+    def _clean_prose_list(val: object, limit: int = 6) -> List[str]:
+        if not isinstance(val, list):
+            return []
+        out_p: List[str] = []
+        for item in val[:limit]:
+            txt = _lt_clean_prose(item, max_len=220, default="")
+            if txt:
+                out_p.append(txt)
+        return out_p
+
+    raw_venues = raw.get("venues") if isinstance(raw.get("venues"), list) else []
+    raw_guards = raw.get("guards") if isinstance(raw.get("guards"), list) else []
+    combined: List[dict] = []
+    for row in (raw_venues[:20] + raw_guards[:6]):
+        if not isinstance(row, dict):
+            continue
+        vid = _lt_clean_code(row.get("venue_id"), max_len=40, upper=False, default="")
+        if not vid:
+            continue
+        st = _lt_clean_code(row.get("status"), max_len=24, upper=True, default="ACTIVE")
+        tier_raw = row.get("tier")
+        tier = _safe_int(tier_raw, 0) if (type(tier_raw) is int and tier_raw in (1, 2, 3)) else None
+        ro_raw = row.get("rollout_order")
+        rollout_order = _safe_int(ro_raw, 0) if (type(ro_raw) is int and ro_raw > 0) else None
+        is_guard = st in ("HARD_BLOCKED", "DEMO_ONLY")
+        instructions = _clean_prose_list(row.get("connection_instructions"), limit=6)
+        notes = _clean_prose_list(row.get("notes"), limit=4)
+        if not instructions and notes:
+            instructions = notes[:2]
+        combined.append({
+            "venue_id": vid,
+            "display_name": _lt_clean_prose(row.get("display_name"), max_len=120, default=vid),
+            "tier": tier,
+            "status": st,
+            "rollout_order": rollout_order,
+            "venue_kind": _lt_clean_code(row.get("venue_kind"), max_len=32, upper=False, default="other"),
+            "engineering_readiness_pct": None if is_guard else _lt_snum(row.get("engineering_readiness_pct"), 2),
+            "engineering_checks_passed": None if is_guard else _safe_int(row.get("engineering_checks_passed"), 0),
+            "engineering_checks_total": None if is_guard else _safe_int(row.get("engineering_checks_total"), 6),
+            "guard_verified": (row.get("guard_verified") is True) if is_guard else None,
+            "account_connected": False if is_guard else (row.get("account_connected") is True),
+            "public_api_probe": _lt_clean_code(row.get("public_api_probe"), max_len=32, upper=True, default="NOT_REQUESTED"),
+            "margin_cap": None if st == "HARD_BLOCKED" else (_lt_snum(row.get("margin_cap"), 2) or default_cap),
+            "required_env_vars": [] if is_guard else _clean_env_names(row.get("required_env_vars")),
+            "enabled_strategies": [] if is_guard else _clean_strat_list(row.get("enabled_strategies")),
+            "connection_instructions": instructions,
+            "notes": notes,
+        })
+
+    raw_sum = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    active_count = _safe_int(raw_sum.get("active_venues_count"), sum(1 for v in combined if v["status"] == "ACTIVE"))
+    ready_count = _safe_int(
+        raw_sum.get("venues_100pct_engineering_ready"),
+        sum(1 for v in combined if v["status"] == "ACTIVE" and v["engineering_readiness_pct"] == 100.0),
+    )
+    summary = {
+        "active_venues_count": active_count,
+        "blocked_venues_count": _safe_int(raw_sum.get("blocked_venues_count"), sum(1 for v in combined if v["status"] == "HARD_BLOCKED")),
+        "demo_only_venues_count": _safe_int(raw_sum.get("demo_only_venues_count"), sum(1 for v in combined if v["status"] == "DEMO_ONLY")),
+        "total_venue_rows": _safe_int(raw_sum.get("total_venue_rows"), len(combined)),
+        "avg_engineering_readiness_pct": _lt_snum(raw_sum.get("avg_engineering_readiness_pct"), 2),
+        "venues_100pct_engineering_ready": ready_count,
+        "venues_account_connected": _safe_int(raw_sum.get("venues_account_connected"), sum(1 for v in combined if v["account_connected"])),
+        "guards_verified": _safe_int(raw_sum.get("guards_verified"), sum(1 for v in combined if v["guard_verified"] is True)),
+        "guards_total": _safe_int(raw_sum.get("guards_total"), sum(1 for v in combined if v["status"] in ("HARD_BLOCKED", "DEMO_ONLY"))),
+        "three_plane_isolation_verified": raw_sum.get("three_plane_isolation_verified") is True,
+        "only_real_account_connection_remaining": raw_sum.get("only_real_account_connection_remaining") is True,
+        "public_api_probes_requested": raw_sum.get("public_api_probes_requested") is True,
+        "public_api_probes_passed": _safe_int(raw_sum.get("public_api_probes_passed"), 0),
+        "public_api_probes_total": _safe_int(raw_sum.get("public_api_probes_total"), 0),
+        "public_api_endpoints_passed": _safe_int(raw_sum.get("public_api_endpoints_passed"), 0),
+        "public_api_endpoints_total": _safe_int(raw_sum.get("public_api_endpoints_total"), 16),
+        "local_gateway_listening": raw_sum.get("local_gateway_listening") is True,
+    }
+
+    status = "OK" if (active_count > 0 and ready_count == active_count and summary["three_plane_isolation_verified"]) else "WARN"
+    return {
+        "schema": "apex.multi_venue_golive_connector.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "generated_at_ms": gen_ms,
+        "age_s": _intel_age(gen_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "margin_cap_per_venue": default_cap,
+        "summary": summary,
+        "venues": combined,
+        "source": source,
+    }
 
 
 def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
@@ -6957,6 +7665,10 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     cherry_pick = max_profit_cherry_pick_snapshot(base_dir / "max_profit_cherry_pick.json")
     gap_audit = estate_verticals_gap_audit_snapshot(base_dir / "estate_verticals_gap_audit.json")
     zero_cap_golive = zero_collateral_golive_snapshot(base_dir / "zero_collateral_golive.json")
+    pre_account_receipt = pre_account_verification_receipt_snapshot(base_dir / "pre_account_verification_receipt.json")
+    four_chain_preflight = zero_cap_4chain_preflight_snapshot(base_dir / "zero_cap_4chain_preflight.json")
+    live_funding_readiness = live_funding_readiness_snapshot(base_dir / "live_funding_readiness.json")
+    multi_venue_connector = multi_venue_golive_connector_snapshot(base_dir / "multi_venue_golive_connector.json")
     out = {
         "status": status,
         "present": True,
@@ -6978,6 +7690,10 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
         "max_profit_cherry_pick": cherry_pick,
         "estate_verticals_gap_audit": gap_audit,
         "zero_collateral_golive": zero_cap_golive,
+        "pre_account_verification_receipt": pre_account_receipt,
+        "zero_cap_4chain_preflight": four_chain_preflight,
+        "live_funding_readiness": live_funding_readiness,
+        "multi_venue_golive_connector": multi_venue_connector,
     }
     if zero_cap is not None:
         out["zero_capital_warroom"] = zero_cap
@@ -8781,6 +9497,22 @@ def tuesday_golive_snapshot(path: Optional[Path] = None) -> dict:
     headline = _safe_telemetry_str(raw.get("headline") or summary.get("headline") or raw.get("message") or "", 180)
     target_date = _safe_telemetry_str(raw.get("target_date") or summary.get("target_date") or "", 32) or None
     mainnet_armed = bool(raw.get("mainnet_armed") if "mainnet_armed" in raw else summary.get("mainnet_armed"))
+    readiness_state = _lt_clean_code(summary.get("readiness_state"), max_len=48, upper=True, default="") or None
+    pre_acct_eng_ready = (
+        summary.get("pre_account_engineering_ready") is True
+        if "pre_account_engineering_ready" in summary
+        else None
+    )
+    sys_blocker_cnt = _safe_int(
+        summary.get("system_blocker_count")
+        if summary.get("system_blocker_count") is not None
+        else summary.get("system_blockers_count"),
+        len(raw.get("system_blockers") or []) if isinstance(raw.get("system_blockers"), list) else checks_fail,
+    )
+    owner_act_cnt = _safe_int(
+        summary.get("owner_action_count"),
+        len(raw.get("owner_checklist") or []) if isinstance(raw.get("owner_checklist"), list) else checks_warn,
+    )
 
     return {
         "status": status,
@@ -8792,6 +9524,10 @@ def tuesday_golive_snapshot(path: Optional[Path] = None) -> dict:
         "hashed": hashed,
         "sha12": sha12,
         "verdict": verdict_raw,
+        "readiness_state": readiness_state,
+        "pre_account_engineering_ready": pre_acct_eng_ready,
+        "system_blocker_count": sys_blocker_cnt,
+        "owner_action_count": owner_act_cnt,
         "headline": headline,
         "target_date": target_date,
         "mainnet_armed": mainnet_armed,

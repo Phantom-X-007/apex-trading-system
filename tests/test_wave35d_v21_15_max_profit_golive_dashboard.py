@@ -57,6 +57,7 @@ EXPECTED_LIVE_TRACK_TABS = [
     "cherry_pick",
     "perf_ledger",
     "resurrection",
+    "venues_14",
 ]
 
 
@@ -109,8 +110,8 @@ def test_22_stage_offline_refresh_outputs_zero_float_sha_verified(w35d_refresh_b
     assert report["paper_shadow_only"] is True
     assert report["live_order_capable"] is False
     assert report["offline_only"] is True
-    assert report["stages_completed"] == 22
-    assert report["stages_total"] == 22
+    assert report["stages_completed"] == 26
+    assert report["stages_total"] == 26
     # Only BENCH_SKIPPED is allowed when run_solana_bench=False
     non_bench_errors = {k: v for k, v in report["isolated_errors"].items() if v != "BENCH_SKIPPED"}
     assert non_bench_errors == {}, f"Unexpected isolated errors: {non_bench_errors}"
@@ -308,7 +309,7 @@ process.stdout.write(JSON.stringify(out));
         check=True,
     )
     out = json.loads(res.stdout)
-    assert out["version"] == "21.15.0"
+    assert out["version"] == "21.16.0"
     assert out["tabs"] == EXPECTED_LIVE_TRACK_TABS
 
     # 1. Zero-Collateral Rollout
@@ -557,7 +558,7 @@ def test_playwright_v21_15_desktop_mobile_svg_tabs_filters_and_viewer_isolation(
                     # Interactive check 1: All 12+1 [data-lt-tab] buttons switch cleanly on #/home/neural
                     page.goto(f"{base_url}/#/home/neural", wait_until="domcontentloaded", timeout=20000)
                     page.wait_for_selector('[data-lt-tab="zero_cap"]', state="visible", timeout=15000)
-                    assert page.locator("[data-lt-tab]").count() == 13
+                    assert page.locator("[data-lt-tab]").count() == 14
                     for tab_id in ("zero_cap", "cherry_pick", "perf_ledger", "resurrection", "couplings", "all"):
                         page.click(f'[data-lt-tab="{tab_id}"]')
                         page.wait_for_selector(f'[data-lt-active-tab="{tab_id}"]', state="visible", timeout=15000)
@@ -626,11 +627,11 @@ def test_playwright_v21_15_desktop_mobile_svg_tabs_filters_and_viewer_isolation(
 
 # ------------------------------------------------------------------ 5. Version, SW Shell, Strict CSP 'self', JS Syntax & Security Audit
 def test_v21_15_version_sw_csp_js_syntax_and_security_audit():
-    assert V.VERSION == "21.15.0"
-    assert V.SHELL == "apex-shell-v21-15"
+    assert V.VERSION == "21.16.0"
+    assert V.SHELL == "apex-shell-v21-16"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "21.15.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "21.15.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "21.16.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "21.16.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):
         text = path.read_text(encoding="utf-8")

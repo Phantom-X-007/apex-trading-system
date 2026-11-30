@@ -1133,7 +1133,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v21.15.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`);
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v21.16.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`);
     }
     const A = acc();
     let acctSnap;
@@ -1869,6 +1869,7 @@ function intelWorkbenchHtml(srcObj, metaObj) {
     zcTab: UI.zcTab || "all",
     mdTab: UI.mdTab || "all",
     ltTab: UI.ltTab || "all",
+    mvTier: UI.mvTier || "ALL",
     isViewer: VIEWER,
     hideBalance: HIDE,
   });
@@ -1897,6 +1898,7 @@ function homeUpgradeDeckHtml(extraOpts) {
     omsEnabledCount,
     omsTotalCount,
     isNeuralRoute: Boolean(extraOpts && extraOpts.isNeuralRoute),
+    mvTier: UI.mvTier || "ALL",
     perfSearch: pl.search,
     perfCategory: pl.category,
     perfProvenance: pl.provenance,
@@ -2034,6 +2036,44 @@ function pillarsGapMapHtml() {
   });
 }
 
+function preAccountDualMeterHtml() {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderPreAccountDualMeterHtml !== "function") return "";
+  return window.ApexIntelWorkbench.renderPreAccountDualMeterHtml(strategyOrganizerSrcObj(), {
+    viewer: VIEWER,
+    hideBalance: HIDE,
+  });
+}
+
+function refreshMultiVenueConnectorDom() {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderMultiVenueConnectorResultsHtml !== "function") return;
+  if (typeof document === "undefined" || !document.querySelectorAll) return;
+  const roots = document.querySelectorAll('[data-v21-16-multi-venue-connector="1"]');
+  if (!roots || !roots.length) return;
+  const tierVal = String(UI.mvTier || "ALL").trim().toUpperCase();
+  const res = window.ApexIntelWorkbench.renderMultiVenueConnectorResultsHtml(strategyOrganizerSrcObj(), {
+    mvTier: tierVal,
+    viewer: VIEWER,
+    hideBalance: HIDE,
+  });
+  for (const rootEl of roots) {
+    const resEl = rootEl.querySelector('[data-mv-results="1"]');
+    if (resEl) resEl.innerHTML = res.html;
+    const cntEl = rootEl.querySelector('[data-mv-count="1"]');
+    if (cntEl) {
+      cntEl.textContent = res.totalCount > 0
+        ? `Showing ${res.shownCount} of ${res.totalCount} venues (${res.activeCount} active + 2 hard guards)`
+        : "Offline standby · 0 venues loaded";
+    }
+    if (rootEl.querySelectorAll) {
+      for (const btn of rootEl.querySelectorAll("[data-mv-filter-tier]")) {
+        const on = String(btn.dataset.mvFilterTier || "ALL").toUpperCase() === tierVal;
+        if (btn.classList) btn.classList.toggle("on", on);
+        if (btn.setAttribute) btn.setAttribute("aria-pressed", on ? "true" : "false");
+      }
+    }
+  }
+}
+
 function liveTrackingOnlyHtml() {
   if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderLiveTrackingPanelHtml !== "function") return "";
   const o = D("/api/overview") || {};
@@ -2041,6 +2081,7 @@ function liveTrackingOnlyHtml() {
   const srcObj = (svc && svc.intel_workbench) ? { ...o, intel_workbench: svc.intel_workbench } : o;
   return `<div class="row">${window.ApexIntelWorkbench.renderLiveTrackingPanelHtml(srcObj, {
     ltTab: UI.ltTab || "all",
+    mvTier: UI.mvTier || "ALL",
     hideBalance: HIDE,
     viewer: VIEWER,
   })}</div>`;
@@ -2145,7 +2186,7 @@ PAGES.treasury = {
     : [["/api/overview"], ["/api/portfolio"], ["/api/mainnet"], ["/api/runners"], ["/api/apex2"], ["/api/desk"]]),
   render(R) {
     const exp = pageExplainerHtml("capital");
-    if (R.tab === "golive") return exp + goliveHtml();
+    if (R.tab === "golive") return exp + preAccountDualMeterHtml() + goliveHtml();
     if (R.tab === "portfolio") return exp + portfolioHtml();
     if (R.tab === "desk") return exp + intafacedDeskHtml();
     if (R.tab === "licensing") return exp + licensingHtml();
@@ -4865,17 +4906,19 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27 PR 13 + Wave 30-D + Wave 33-A + Wave 33-E + Wave 35-D v21.15.0 Live All-Desks Tracking, Zero-Cap Go-Live, Cherry-Pick Charts, Perf Ledger, Resurrection Lab & 16-Pillar Gap Map
-  out.push({ mnemonic: "ZEROCAP", label: "v21.15 Zero-Collateral-First 3-Stage Go-Live Command (Stage 1 Atomic -> Stage 2 -> Stage 3 + Anti-Sabotage)", hint: "ZEROCAP · STAGE 1 FIRST", go: "#/home/neural", focusSel: '[data-v21-15-zero-cap-rollout="1"]' });
-  out.push({ mnemonic: "CHERRYPICK", label: "v21.15 Causal OOS Cherry-Picked Max-Profit Meta-Portfolio (P1–P6, Dual SVG Charts, +602bp Overlay & Top 25)", hint: "CHERRYPICK · OOS SVG", go: "#/home/neural", focusSel: '[data-v21-15-cherry-pick-chart="1"]' });
-  out.push({ mnemonic: "PERFLOG", label: "v21.15 Unified All-Strategies Performance Ledger (167+ Rows: Old, New, Retired, Paper & Meta + 10 Verticals)", hint: "PERFLOG · 167 ROWS", go: "#/strategies/stacks", focusSel: '[data-v21-15-perf-ledger="1"]' });
-  out.push({ mnemonic: "RESURRECT", label: "v21.15 23-Strategy Retired & Archived Resurrection Before-vs-After Lab", hint: "RESURRECT · 23 RETIRED", go: "#/strategies/arsenal", focusSel: '[data-v21-15-resurrection-lab="1"]' });
-  out.push({ mnemonic: "PILLARS", label: "v21.15 16-Pillar Estate, 20-Domain Data Lake & Top 8 Missed Legal Profit Frontiers", hint: "PILLARS · 16 / 8", go: "#/home/neural", focusSel: '[data-v21-15-pillars-gap="1"]' });
-  out.push({ mnemonic: "ORGANIZER", label: "v21.15 138-Module Strategy Organizer (10 Desks · 15 Venues · 9-Upgrade Coverage)", hint: "ORGANIZER · 138 MODS", go: "#/strategies/stacks", focusSel: '[data-v21-14-strategy-organizer="1"]' });
+  // Wave 27 PR 13 + Wave 30-D + Wave 33-A + Wave 33-E + Wave 35-D + Wave 38-C v21.16.0 Live All-Desks Tracking, Pre-Account Dual-Meter, 14-Venue Connector, Zero-Cap Go-Live, Cherry-Pick Charts, Perf Ledger, Resurrection Lab & 16-Pillar Gap Map
+  out.push({ mnemonic: "VENUES14", label: "v21.16 Universal 14-Venue Global Execution Connector + Drift/MT5 Hard Guards (Tier 1–3)", hint: "VENUES14 · 14 ACTIVE", go: "#/home/neural", focusSel: '[data-v21-16-multi-venue-connector="1"]' });
+  out.push({ mnemonic: "PREACCT", label: "v21.16 Dual-Meter Pre-Account Engineering Readiness vs Real Account Connection", hint: "PREACCT · 100% ENG", go: "#/home/neural", focusSel: '[data-v21-16-pre-account-banner="1"]' });
+  out.push({ mnemonic: "ZEROCAP", label: "v21.16 Zero-Collateral-First 3-Stage Go-Live Command (Stage 1 Atomic -> Stage 2 -> Stage 3 + Anti-Sabotage)", hint: "ZEROCAP · STAGE 1 FIRST", go: "#/home/neural", focusSel: '[data-v21-15-zero-cap-rollout="1"]' });
+  out.push({ mnemonic: "CHERRYPICK", label: "v21.16 Causal OOS Cherry-Picked Max-Profit Meta-Portfolio (P1–P6, Dual SVG Charts, +602bp Overlay & Top 25)", hint: "CHERRYPICK · OOS SVG", go: "#/home/neural", focusSel: '[data-v21-15-cherry-pick-chart="1"]' });
+  out.push({ mnemonic: "PERFLOG", label: "v21.16 Unified All-Strategies Performance Ledger (167+ Rows: Old, New, Retired, Paper & Meta + 10 Verticals)", hint: "PERFLOG · 167 ROWS", go: "#/strategies/stacks", focusSel: '[data-v21-15-perf-ledger="1"]' });
+  out.push({ mnemonic: "RESURRECT", label: "v21.16 23-Strategy Retired & Archived Resurrection Before-vs-After Lab", hint: "RESURRECT · 23 RETIRED", go: "#/strategies/arsenal", focusSel: '[data-v21-15-resurrection-lab="1"]' });
+  out.push({ mnemonic: "PILLARS", label: "v21.16 16-Pillar Estate, 20-Domain Data Lake & Top 8 Missed Legal Profit Frontiers", hint: "PILLARS · 16 / 8", go: "#/home/neural", focusSel: '[data-v21-15-pillars-gap="1"]' });
+  out.push({ mnemonic: "ORGANIZER", label: "v21.16 138-Module Strategy Organizer (10 Desks · 15 Venues · 9-Upgrade Coverage)", hint: "ORGANIZER · 138 MODS", go: "#/strategies/stacks", focusSel: '[data-v21-14-strategy-organizer="1"]' });
   out.push({ mnemonic: "COUPLINGS", label: "All 15 Cross-Desk Couplings (§8/§14), Vetoes & carry_sameday Phase-A Gate", hint: "COUPLINGS · 15 RULES", go: "#/home/neural", focusSel: '[data-lt-couplings="1"]' });
   out.push({ mnemonic: "FLEET11", label: "11-Bot Disarmed Fleet, 18/18 Sealed MEV Lock & 13/13 Rust Hot-Path Audit", hint: "FLEET11 · 18/18 LOCK", go: "#/home/neural", focusSel: '[data-lt-fleet="1"]' });
   out.push({ mnemonic: "KIMCHI", label: "Live Venue Recorders (Upbit KRW Kimchi, HL USDT0/USDC Peg, 2026-12-09 Countdown)", hint: "KIMCHI · VENUES", go: "#/home/neural", focusSel: '[data-lt-venues="1"]' });
-  out.push({ mnemonic: "NEURAL", label: "v21.15 Neural Command: 5 Cross-Domain Meshes, Master Fund A/B & Unified Radar", hint: "NEURAL · 5 MESHES", go: "#/home/neural", focusSel: '[data-lt-neural="1"]' });
+  out.push({ mnemonic: "NEURAL", label: "v21.16 Neural Command: 5 Cross-Domain Meshes, Master Fund A/B & Unified Radar", hint: "NEURAL · 5 MESHES", go: "#/home/neural", focusSel: '[data-lt-neural="1"]' });
   out.push({ mnemonic: "ESTATE", label: "676-Module AST Estate Catalog & Live 24 Paper Books Explorer", hint: "ESTATE · 676 / 24", go: "#/home/neural", focusSel: '[data-lt-estate="1"]' });
   out.push({ mnemonic: "SECRETS", label: "Wave 31 Secrets of the Secret Cockpit (BOCPD, Center Book, VPIN, BAM/OFA, Alpha-Genesis, +602bp Collateral)", hint: "SECRETS · WAVE 31", go: "#/home/neural", focusSel: '[data-lt-secrets="1"]' });
   out.push({ mnemonic: "PODS", label: "Wave 32-A Autonomous STANDALONE vs STACKED_FEDERATED Pod Composer (6 Presets)", hint: "PODS · WAVE 32-A", go: "#/home/neural", focusSel: '[data-lt-pods="1"]' });
@@ -5339,7 +5382,7 @@ document.addEventListener("click", (e) => {
     const tab = String(ltt.dataset.ltTab || "all").toLowerCase();
     const allowedLt = (typeof window !== "undefined" && window.ApexIntelWorkbench && window.ApexIntelWorkbench.LIVE_TRACK_TABS) || [
       "all", "couplings", "fleet", "venues", "neural", "estate", "secrets", "pods", "exchanges",
-      "zero_cap", "cherry_pick", "perf_ledger", "resurrection",
+      "zero_cap", "cherry_pick", "perf_ledger", "resurrection", "venues_14",
     ];
     if (allowedLt.includes(tab)) {
       UI.ltTab = tab;
@@ -5352,12 +5395,22 @@ document.addEventListener("click", (e) => {
     const tab = String(smt.dataset.sysmapLtTab || "all").toLowerCase();
     const allowedLt = (typeof window !== "undefined" && window.ApexIntelWorkbench && window.ApexIntelWorkbench.LIVE_TRACK_TABS) || [
       "all", "couplings", "fleet", "venues", "neural", "estate", "secrets", "pods", "exchanges",
-      "zero_cap", "cherry_pick", "perf_ledger", "resurrection",
+      "zero_cap", "cherry_pick", "perf_ledger", "resurrection", "venues_14",
     ];
     if (allowedLt.includes(tab)) {
       UI.ltTab = tab;
       const href = smt.getAttribute("href");
       if (!href || location.hash === href) render();
+    }
+    return;
+  }
+  const mvf = e.target.closest("[data-mv-filter-tier]");
+  if (mvf) {
+    e.preventDefault();
+    const tierVal = String(mvf.dataset.mvFilterTier || "ALL").trim().toUpperCase();
+    if (["ALL", "TIER_1", "TIER_2", "TIER_3", "GUARDS"].includes(tierVal)) {
+      UI.mvTier = tierVal;
+      refreshMultiVenueConnectorDom();
     }
     return;
   }
