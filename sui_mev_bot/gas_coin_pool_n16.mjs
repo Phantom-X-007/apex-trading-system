@@ -1,0 +1,761 @@
+#!/usr/bin/env node
+/**
+ * APEX Wave 41-C — Sui N=16 Parallel Owned Gas-Coin Pool Manager & Equivocation Guard (Pure Lane A).
+ *
+ * Mirrors Wave 37 Primitive 3 (`apex/nextgen_zero_cap_infra_kit.py`) as an executable, zero-dependency,
+ * exact-BigInt Node.js hot-path module inside `sui_mev_bot/`:
+ *   - Manages `N=16` isolated owned SUI gas-coin objects with strict lease/release mutex semantics
+ *     (ZERO double-spend / ZERO ~24h epoch FastPath equivocation locks!).
+ *   - Enforces the mandatory `>= 1.00 SUI` (`1_000_000_000n` MIST) minimum pool gas reserve floor guard!
+ *   - Supports `40 PTBs/s` concurrent dry-run PTB scheduling at `400 ms` finality latency (`16 / 0.4s`).
+ *   - Strictly disarmed (`SUI_MEV_LIVE_ARMED=0`), `LIVE_BROADCAST_CAPABLE = false`, zero private keys.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { exactUint } from "./ptb_builder.mjs";
+import { redactUrl } from "./sui_rpc.mjs";
+
+export const SCHEMA = "apex.sui_mev_bot.gas_coin_pool_n16.v1";
+export const LIVE_BROADCAST_CAPABLE = false;
+export const ENV_LIVE_ARMED_KEY = "SUI_MEV_LIVE_ARMED";
+
+export const MIST_PER_SUI = 1_000_000_000n;
+export const SUI_DEFAULT_POOL_SIZE = 16;
+export const SUI_MIN_POOL_GAS_RESERVE_MIST = 1_000_000_000n; // 1.00 SUI hard floor per pool
+export const SUI_DEFAULT_COIN_BALANCE_MIST = 500_000_000n; // 0.50 SUI per coin (8.00 SUI total for N=16)
+export const SUI_DEFAULT_MIN_COIN_BALANCE_MIST = 100_000_000n; // 0.10 SUI per coin floor
+export const SUI_MAX_GAS_BUDGET_MIST = 50_000_000_000n; // 50 SUI protocol cap
+export const SUI_DEFAULT_FINALITY_MS = 400; // ~400 ms Mysticeti finality -> 40.00 PTBs/s for N=16
+
+const U64_MAX = (1n << 64n) - 1n;
+
+// -----------------------------------------------------------------------------
+// Fail-Closed Errors & Disarmed Guard
+// -----------------------------------------------------------------------------
+
+export class SuiGasPoolError extends Error {
+  constructor(code, message) {
+    super(`[${code}] ${redactUrl(message)}`);
+    this.name = "SuiGasPoolError";
+    this.code = code;
+  }
+}
+
+export class SuiLiveArmViolationError extends SuiGasPoolError {
+  constructor(message) {
+    super("LIVE_ARM_FORBIDDEN", message);
+    this.name = "SuiLiveArmViolationError";
+  }
+}
+
+/** Fail-closed disarmed guard: SUI_MEV_LIVE_ARMED must be unset or exactly "0". */
+export function assertSuiDisarmed(env = process.env) {
+  if (env == null || typeof env !== "object") {
+    throw new SuiLiveArmViolationError("Environment missing; cannot verify SUI_MEV_LIVE_ARMED=0");
+  }
+  const raw = env[ENV_LIVE_ARMED_KEY];
+  if (raw === undefined || raw === "0") {
+    return { armed: false, value: "0", liveBroadcastCapable: LIVE_BROADCAST_CAPABLE };
+  }
+  throw new SuiLiveArmViolationError(
+    `${ENV_LIVE_ARMED_KEY} must be "0" in Pure Lane A dry-run mode (refused before any state mutation)`,
+  );
+}
+
+function strictSafeInt(value, name, min = 0, max = Number.MAX_SAFE_INTEGER) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new SuiGasPoolError("INVALID_INT", `${name} must be a safe integer`);
+  }
+  if (value < min || value > max) {
+    throw new SuiGasPoolError("INT_OUT_OF_RANGE", `${name}=${value} outside [${min}, ${max}]`);
+  }
+  return value;
+}
+
+function strictBool(value, name) {
+  if (typeof value !== "boolean") {
+    throw new SuiGasPoolError("INVALID_BOOL", `${name} must be boolean`);
+  }
+  return value;
+}
+
+function strictStr(value, name) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new SuiGasPoolError("INVALID_STR", `${name} must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+function strictMist(value, name, min = 0n, max = U64_MAX) {
+  try {
+    return exactUint(value, name, min, max);
+  } catch (err) {
+    throw new SuiGasPoolError("INVALID_MIST", err instanceof Error ? err.message : `Invalid ${name}`);
+  }
+}
+
+function formatScaled2(scaledInt2) {
+  const whole = scaledInt2 / 100n;
+  const frac = (scaledInt2 % 100n).toString().padStart(2, "0");
+  return `${whole}.${frac}`;
+}
+
+function parseOwnedObjects(rawObjects = []) {
+  if (!Array.isArray(rawObjects)) {
+    throw new SuiGasPoolError("INVALID_OWNED_OBJECTS", "ownedObjects must be an array");
+  }
+  const out = new Map();
+  for (let i = 0; i < rawObjects.length; i++) {
+    const item = rawObjects[i];
+    let oid;
+    let ver;
+    if (Array.isArray(item) && item.length === 2) {
+      oid = strictStr(item[0], `ownedObjects[${i}][0]`);
+      ver = strictMist(typeof item[1] === "number" && Number.isSafeInteger(item[1]) ? BigInt(item[1]) : item[1], `ownedObjects[${i}][1]`, 1n);
+    } else if (item && typeof item === "object") {
+      oid = strictStr(item.objectId ?? item.object_id, `ownedObjects[${i}].objectId`);
+      const rawVer = item.version;
+      ver = strictMist(typeof rawVer === "number" && Number.isSafeInteger(rawVer) ? BigInt(rawVer) : rawVer, `ownedObjects[${i}].version`, 1n);
+    } else {
+      throw new SuiGasPoolError("INVALID_OWNED_OBJECT", `ownedObjects[${i}] must be [objectId, version] or object`);
+    }
+    if (out.has(oid) && out.get(oid) !== ver) {
+      throw new SuiGasPoolError("CONFLICTING_OWNED_OBJECT_VERSION", `duplicate owned object ${oid} with conflicting versions`);
+    }
+    out.set(oid, ver);
+  }
+  return out;
+}
+
+function parseSharedObjects(rawObjects = []) {
+  if (!Array.isArray(rawObjects)) {
+    throw new SuiGasPoolError("INVALID_SHARED_OBJECTS", "sharedObjects must be an array");
+  }
+  const seen = new Map();
+  for (let i = 0; i < rawObjects.length; i++) {
+    const item = rawObjects[i];
+    let oid;
+    let ver;
+    let mut;
+    if (Array.isArray(item) && item.length === 3) {
+      oid = strictStr(item[0], `sharedObjects[${i}][0]`);
+      ver = strictMist(typeof item[1] === "number" && Number.isSafeInteger(item[1]) ? BigInt(item[1]) : item[1], `sharedObjects[${i}][1]`, 1n);
+      mut = strictBool(item[2], `sharedObjects[${i}][2]`);
+    } else if (item && typeof item === "object") {
+      oid = strictStr(item.objectId ?? item.object_id, `sharedObjects[${i}].objectId`);
+      const rawVer = item.version ?? 1n;
+      ver = strictMist(typeof rawVer === "number" && Number.isSafeInteger(rawVer) ? BigInt(rawVer) : rawVer, `sharedObjects[${i}].version`, 1n);
+      mut = strictBool(item.mutable ?? true, `sharedObjects[${i}].mutable`);
+    } else {
+      throw new SuiGasPoolError("INVALID_SHARED_OBJECT", `sharedObjects[${i}] must be [objectId, version, mutable] or object`);
+    }
+    if (seen.has(oid)) {
+      const prev = seen.get(oid);
+      seen.set(oid, { version: ver > prev.version ? ver : prev.version, mutable: prev.mutable || mut });
+    } else {
+      seen.set(oid, { version: ver, mutable: mut });
+    }
+  }
+  return [...seen.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([objectId, info]) => ({ objectId, version: info.version, mutable: info.mutable }));
+}
+
+// -----------------------------------------------------------------------------
+// Concurrent PTB Throughput Calculator (Exact Integer Math)
+// -----------------------------------------------------------------------------
+
+/**
+ * Computes exact theoretical max concurrent PTB throughput (`PTBs/s`) for `poolSizeN`
+ * disjoint gas coins at `finalityLatencyMs` checkpoint finality (default `N=16`, `400 ms` -> `40.00 PTBs/s`).
+ */
+export function computeConcurrentPtbThroughput({
+  poolSizeN = SUI_DEFAULT_POOL_SIZE,
+  finalityLatencyMs = SUI_DEFAULT_FINALITY_MS,
+} = {}) {
+  const n = strictSafeInt(poolSizeN, "poolSizeN", 1, 256);
+  const finalityMs = strictSafeInt(finalityLatencyMs, "finalityLatencyMs", 1, 60_000);
+  const singleScaled100 = 100_000n / BigInt(finalityMs);
+  const pooledScaled100 = (BigInt(n) * 100_000n) / BigInt(finalityMs);
+  const pooledFloor = (BigInt(n) * 1_000n) / BigInt(finalityMs);
+  return {
+    poolSizeN: n,
+    finalityLatencyMs: finalityMs,
+    concurrencyMultiplier: n,
+    singleCoinMaxPtbsPerSec: formatScaled2(singleScaled100),
+    pooledMaxPtbsPerSec: formatScaled2(pooledScaled100),
+    pooledMaxPtbsPerSecFloor: Number(pooledFloor),
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Sui N=16 Owned Gas-Coin Pool Manager
+// -----------------------------------------------------------------------------
+
+export class SuiGasCoinPoolN16 {
+  constructor({
+    coinCount = SUI_DEFAULT_POOL_SIZE,
+    balancePerCoinMist = SUI_DEFAULT_COIN_BALANCE_MIST,
+    minCoinBalanceMist = SUI_DEFAULT_MIN_COIN_BALANCE_MIST,
+    minPoolReserveMist = SUI_MIN_POOL_GAS_RESERVE_MIST,
+    finalityLatencyMs = SUI_DEFAULT_FINALITY_MS,
+    coins = null,
+    env = process.env,
+  } = {}) {
+    assertSuiDisarmed(env);
+
+    this.minCoinBalanceMist = strictMist(minCoinBalanceMist, "minCoinBalanceMist", 1n, SUI_MAX_GAS_BUDGET_MIST);
+    this.minPoolReserveMist = strictMist(minPoolReserveMist, "minPoolReserveMist", SUI_MIN_POOL_GAS_RESERVE_MIST);
+    this.finalityLatencyMs = strictSafeInt(finalityLatencyMs, "finalityLatencyMs", 50, 10_000);
+
+    this._coins = new Map();
+    if (coins !== null && coins !== undefined) {
+      if (!Array.isArray(coins) || coins.length === 0) {
+        throw new SuiGasPoolError("EMPTY_COIN_POOL", "coins must be a non-empty array");
+      }
+      for (let i = 0; i < coins.length; i++) {
+        const c = coins[i];
+        if (!c || typeof c !== "object") throw new SuiGasPoolError("INVALID_COIN_SPEC", `coins[${i}] must be object`);
+        const coinId = strictStr(c.coinId ?? c.coin_id, `coins[${i}].coinId`);
+        if (this._coins.has(coinId)) throw new SuiGasPoolError("DUPLICATE_COIN_ID", `duplicate coinId ${coinId}`);
+        const balanceMist = strictMist(c.balanceMist ?? c.balance_mist, `coins[${i}].balanceMist`, 0n);
+        const rawVer = c.version ?? 1n;
+        const version = strictMist(typeof rawVer === "number" && Number.isSafeInteger(rawVer) ? BigInt(rawVer) : rawVer, `coins[${i}].version`, 1n);
+        this._coins.set(coinId, { coinId, balanceMist, version, leasedByPtb: null });
+      }
+    } else {
+      const count = strictSafeInt(coinCount, "coinCount", 1, 256);
+      const bal = strictMist(balancePerCoinMist, "balancePerCoinMist", 0n);
+      for (let i = 0; i < count; i++) {
+        const coinId = `sui_gas_coin_${String(i).padStart(2, "0")}`;
+        this._coins.set(coinId, { coinId, balanceMist: bal, version: 1n, leasedByPtb: null });
+      }
+    }
+
+    this._coinOrder = Object.freeze([...this._coins.keys()].sort());
+    this._rrCursor = 0;
+    this._activeLeases = new Map();
+    this._ownedLocks = new Map(); // objectId -> { ptbId, version }
+    this._committedOwnedVersions = new Map();
+    for (const [cid, state] of this._coins.entries()) {
+      this._committedOwnedVersions.set(cid, state.version);
+    }
+    this._sharedMutableLocks = new Map(); // objectId -> Set<ptbId>
+    this._sharedReadonlyLocks = new Map(); // objectId -> Set<ptbId>
+    this._equivocationBlocksPrevented = 0;
+    this._sharedContentionBlocksPrevented = 0;
+    this._reserveFloorBlocksPrevented = 0;
+    this._totalReservations = 0;
+    this._totalGasSpentMist = 0n;
+  }
+
+  totalPoolBalanceMist() {
+    let total = 0n;
+    for (const c of this._coins.values()) total += c.balanceMist;
+    return total;
+  }
+
+  activeReservedBudgetMist() {
+    let total = 0n;
+    for (const lease of this._activeLeases.values()) total += lease.requiredGasBudgetMist;
+    return total;
+  }
+
+  availableCoinCount() {
+    let count = 0;
+    for (const c of this._coins.values()) {
+      if (c.leasedByPtb === null && c.balanceMist >= this.minCoinBalanceMist) count++;
+    }
+    return count;
+  }
+
+  activeLeaseCount() {
+    return this._activeLeases.size;
+  }
+
+  _peekGasCoin(requiredBudgetMist) {
+    const needed = requiredBudgetMist > this.minCoinBalanceMist ? requiredBudgetMist : this.minCoinBalanceMist;
+    const n = this._coinOrder.length;
+    for (let offset = 0; offset < n; offset++) {
+      const idx = (this._rrCursor + offset) % n;
+      const coin = this._coins.get(this._coinOrder[idx]);
+      if (coin.leasedByPtb === null && coin.balanceMist >= needed) {
+        return { coin, nextCursor: (idx + 1) % n };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Atomically leases one disjoint owned gas coin and locks owned/shared object versions.
+   * Fails closed with ZERO state mutation on equivocation, stale version, shared contention,
+   * stale checkpoint, pool exhaustion, or `< 1.00 SUI` (`1_000_000_000n` MIST) gas reserve floor breach.
+   */
+  reservePtb({
+    ptbId,
+    requiredGasBudgetMist,
+    ownedObjects = [],
+    sharedObjects = [],
+    nowMs = 1_795_996_800_000,
+    checkpointTsMs = null,
+    maxCheckpointAgeMs = 2_000,
+    allowSharedMutableOverlap = false,
+    env = process.env,
+  } = {}) {
+    assertSuiDisarmed(env);
+
+    const pid = strictStr(ptbId, "ptbId");
+    const budget = strictMist(requiredGasBudgetMist, "requiredGasBudgetMist", 1n, SUI_MAX_GAS_BUDGET_MIST);
+    const clockMs = strictSafeInt(nowMs, "nowMs", 1);
+    const maxAge = strictSafeInt(maxCheckpointAgeMs, "maxCheckpointAgeMs", 0, 60_000);
+    const allowOverlap = strictBool(allowSharedMutableOverlap, "allowSharedMutableOverlap");
+    const parsedOwned = parseOwnedObjects(ownedObjects);
+    const parsedShared = parseSharedObjects(sharedObjects);
+
+    const reasons = [];
+    const conflictingObjects = [];
+    let equivocationConflict = false;
+    let sharedContention = false;
+    let reserveFloorBreached = false;
+
+    if (this._activeLeases.has(pid)) {
+      reasons.push("DUPLICATE_ACTIVE_PTB_ID");
+    }
+
+    if (checkpointTsMs !== null && checkpointTsMs !== undefined) {
+      const cpTs = strictSafeInt(checkpointTsMs, "checkpointTsMs", 1);
+      if (cpTs > clockMs) reasons.push("SUI_FUTURE_CHECKPOINT_TIMESTAMP");
+      else if (clockMs - cpTs > maxAge) reasons.push("SUI_STALE_CHECKPOINT_STATE");
+    }
+
+    // Hard 1.00 SUI (1_000_000_000n MIST) minimum pool gas reserve floor guard
+    const totalPool = this.totalPoolBalanceMist();
+    const committedReserved = this.activeReservedBudgetMist();
+    if (totalPool < this.minPoolReserveMist || totalPool - committedReserved - budget < this.minPoolReserveMist) {
+      reserveFloorBreached = true;
+      reasons.push("SUI_POOL_GAS_RESERVE_BELOW_1_SUI_FLOOR");
+    }
+
+    // Owned-object FastPath equivocation & stale version checks
+    for (const [oid, ver] of [...parsedOwned.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      if (this._coins.has(oid)) {
+        equivocationConflict = true;
+        conflictingObjects.push(oid);
+        reasons.push("SUI_GAS_COIN_MANUAL_OWNED_CONFLICT");
+        continue;
+      }
+      if (this._ownedLocks.has(oid)) {
+        equivocationConflict = true;
+        conflictingObjects.push(oid);
+        reasons.push("SUI_OWNED_OBJECT_EQUIVOCATION_CONFLICT");
+        continue;
+      }
+      const committedVer = this._committedOwnedVersions.get(oid);
+      if (committedVer !== undefined && ver < committedVer) {
+        equivocationConflict = true;
+        conflictingObjects.push(oid);
+        reasons.push("SUI_OWNED_OBJECT_STALE_VERSION");
+      }
+    }
+
+    // Shared-object mutable contention check
+    for (const { objectId: oid, mutable: isMut } of parsedShared) {
+      const activeMut = this._sharedMutableLocks.get(oid);
+      const activeRo = this._sharedReadonlyLocks.get(oid);
+      if (!allowOverlap) {
+        if (isMut && ((activeMut && activeMut.size > 0) || (activeRo && activeRo.size > 0))) {
+          sharedContention = true;
+          conflictingObjects.push(oid);
+          reasons.push("SUI_SHARED_OBJECT_MUTABLE_CONTENTION");
+        } else if (!isMut && activeMut && activeMut.size > 0) {
+          sharedContention = true;
+          conflictingObjects.push(oid);
+          reasons.push("SUI_SHARED_OBJECT_MUTABLE_CONTENTION");
+        }
+      }
+    }
+
+    // Preview available gas coin without mutating cursor or leases yet
+    let selection = null;
+    if (reasons.length === 0) {
+      selection = this._peekGasCoin(budget);
+      if (!selection) {
+        reasons.push("SUI_GAS_COIN_POOL_EXHAUSTED_OR_UNDERFUNDED");
+      }
+    }
+
+    if (reasons.length > 0) {
+      if (equivocationConflict) this._equivocationBlocksPrevented++;
+      if (sharedContention) this._sharedContentionBlocksPrevented++;
+      if (reserveFloorBreached) this._reserveFloorBlocksPrevented++;
+      const uniqueReasons = [...new Set(reasons)];
+      return {
+        schema: SCHEMA,
+        reserved: false,
+        failClosed: true,
+        equivocationConflict,
+        sharedContention,
+        reserveFloorBreached,
+        liveArmed: false,
+        liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+        status: `REJECTED_${uniqueReasons[0]}`,
+        reasons: uniqueReasons,
+        ptbId: pid,
+        leasedGasCoinId: null,
+        leasedGasCoinVersion: null,
+        leasedGasCoinBalanceMist: 0n,
+        conflictingObjects: [...new Set(conflictingObjects)].sort(),
+        activeLeases: this._activeLeases.size,
+        availableGasCoins: this.availableCoinCount(),
+        totalPoolBalanceMist: totalPool,
+        minPoolReserveMist: this.minPoolReserveMist,
+      };
+    }
+
+    // Commit atomic lease
+    const { coin, nextCursor } = selection;
+    this._rrCursor = nextCursor;
+    coin.leasedByPtb = pid;
+
+    for (const [oid, ver] of parsedOwned.entries()) {
+      this._ownedLocks.set(oid, { ptbId: pid, version: ver });
+    }
+    const mutSet = new Set();
+    const roSet = new Set();
+    for (const { objectId: oid, mutable: isMut } of parsedShared) {
+      if (isMut) {
+        mutSet.add(oid);
+        if (!this._sharedMutableLocks.has(oid)) this._sharedMutableLocks.set(oid, new Set());
+        this._sharedMutableLocks.get(oid).add(pid);
+      } else {
+        roSet.add(oid);
+        if (!this._sharedReadonlyLocks.has(oid)) this._sharedReadonlyLocks.set(oid, new Set());
+        this._sharedReadonlyLocks.get(oid).add(pid);
+      }
+    }
+
+    this._activeLeases.set(pid, {
+      ptbId: pid,
+      gasCoinId: coin.coinId,
+      gasCoinVersion: coin.version,
+      requiredGasBudgetMist: budget,
+      ownedObjects: parsedOwned,
+      sharedMutable: mutSet,
+      sharedReadonly: roSet,
+      reservedAtMs: clockMs,
+    });
+    this._totalReservations++;
+
+    return {
+      schema: SCHEMA,
+      reserved: true,
+      failClosed: false,
+      equivocationConflict: false,
+      sharedContention: false,
+      reserveFloorBreached: false,
+      liveArmed: false,
+      liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+      status: "RESERVED_DISJOINT_PTB",
+      reasons: [],
+      ptbId: pid,
+      leasedGasCoinId: coin.coinId,
+      leasedGasCoinVersion: coin.version,
+      leasedGasCoinBalanceMist: coin.balanceMist,
+      requiredGasBudgetMist: budget,
+      lockedOwnedCount: parsedOwned.size,
+      lockedSharedMutableCount: mutSet.size,
+      lockedSharedReadonlyCount: roSet.size,
+      conflictingObjects: [],
+      activeLeases: this._activeLeases.size,
+      availableGasCoins: this.availableCoinCount(),
+      totalPoolBalanceMist: totalPool,
+      minPoolReserveMist: this.minPoolReserveMist,
+    };
+  }
+
+  /**
+   * Releases a PTB lease, deducts exact BigInt MIST gas spent, and bumps coin & owned object versions.
+   */
+  releasePtb({
+    ptbId,
+    gasSpentMist = 0n,
+    settled = true,
+    bumpedOwnedVersions = null,
+    env = process.env,
+  } = {}) {
+    assertSuiDisarmed(env);
+
+    const pid = strictStr(ptbId, "ptbId");
+    const spent = strictMist(gasSpentMist, "gasSpentMist", 0n, SUI_MAX_GAS_BUDGET_MIST);
+    const didSettle = strictBool(settled, "settled");
+    const lease = this._activeLeases.get(pid);
+    if (!lease) {
+      throw new SuiGasPoolError("UNKNOWN_PTB_LEASE", `ptbId ${pid} has no active lease`);
+    }
+    const coin = this._coins.get(lease.gasCoinId);
+    if (spent > coin.balanceMist) {
+      throw new SuiGasPoolError("GAS_SPENT_EXCEEDS_COIN_BALANCE", `gasSpentMist=${spent} > coin.balanceMist=${coin.balanceMist}`);
+    }
+
+    this._activeLeases.delete(pid);
+    coin.leasedByPtb = null;
+
+    if (didSettle) {
+      coin.balanceMist -= spent;
+      coin.version += 1n;
+      this._committedOwnedVersions.set(coin.coinId, coin.version);
+      this._totalGasSpentMist += spent;
+      for (const [oid, ver] of lease.ownedObjects.entries()) {
+        let nextVer = ver + 1n;
+        if (bumpedOwnedVersions && Object.hasOwn(bumpedOwnedVersions, oid)) {
+          const rawB = bumpedOwnedVersions[oid];
+          nextVer = strictMist(typeof rawB === "number" && Number.isSafeInteger(rawB) ? BigInt(rawB) : rawB, `bumpedOwnedVersions[${oid}]`, ver + 1n);
+        }
+        const prevCommitted = this._committedOwnedVersions.get(oid) ?? 1n;
+        this._committedOwnedVersions.set(oid, nextVer > prevCommitted ? nextVer : prevCommitted);
+      }
+    }
+
+    for (const oid of lease.ownedObjects.keys()) this._ownedLocks.delete(oid);
+    for (const oid of lease.sharedMutable) {
+      const holders = this._sharedMutableLocks.get(oid);
+      if (holders) {
+        holders.delete(pid);
+        if (holders.size === 0) this._sharedMutableLocks.delete(oid);
+      }
+    }
+    for (const oid of lease.sharedReadonly) {
+      const holders = this._sharedReadonlyLocks.get(oid);
+      if (holders) {
+        holders.delete(pid);
+        if (holders.size === 0) this._sharedReadonlyLocks.delete(oid);
+      }
+    }
+
+    return {
+      schema: SCHEMA,
+      released: true,
+      settled: didSettle,
+      ptbId: pid,
+      gasCoinId: coin.coinId,
+      gasSpentMist: didSettle ? spent : 0n,
+      newCoinBalanceMist: coin.balanceMist,
+      newCoinVersion: coin.version,
+      activeLeases: this._activeLeases.size,
+      availableGasCoins: this.availableCoinCount(),
+      totalPoolBalanceMist: this.totalPoolBalanceMist(),
+    };
+  }
+
+  refillCoin({ coinId, addedMist, env = process.env } = {}) {
+    assertSuiDisarmed(env);
+    const cid = strictStr(coinId, "coinId");
+    const add = strictMist(addedMist, "addedMist", 1n);
+    const coin = this._coins.get(cid);
+    if (!coin) throw new SuiGasPoolError("UNKNOWN_GAS_COIN", `unknown gas coinId ${cid}`);
+    if (coin.leasedByPtb !== null) throw new SuiGasPoolError("COIN_CURRENTLY_LEASED", `cannot refill leased coin ${cid}`);
+    coin.balanceMist += add;
+    coin.version += 1n;
+    this._committedOwnedVersions.set(cid, coin.version);
+    return {
+      coinId: cid,
+      balanceMist: coin.balanceMist,
+      version: coin.version,
+      totalPoolBalanceMist: this.totalPoolBalanceMist(),
+    };
+  }
+
+  /** Dry-run concurrent batch scheduler across N=16 isolated gas coins. */
+  scheduleConcurrentBatch(ptbs, { nowMs = 1_795_996_800_000, checkpointTsMs = null, maxCheckpointAgeMs = 2_000, env = process.env } = {}) {
+    assertSuiDisarmed(env);
+    if (!Array.isArray(ptbs)) throw new SuiGasPoolError("INVALID_BATCH", "ptbs must be an array");
+    const results = ptbs.map((spec) =>
+      this.reservePtb({
+        ...spec,
+        nowMs: spec.nowMs ?? nowMs,
+        checkpointTsMs: spec.checkpointTsMs ?? checkpointTsMs,
+        maxCheckpointAgeMs: spec.maxCheckpointAgeMs ?? maxCheckpointAgeMs,
+        env,
+      }),
+    );
+    const reservedCount = results.filter((r) => r.reserved).length;
+    const distinctCoins = new Set(results.filter((r) => r.reserved).map((r) => r.leasedGasCoinId));
+    return {
+      schema: SCHEMA,
+      liveArmed: false,
+      liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+      requestedCount: ptbs.length,
+      reservedCount,
+      rejectedCount: ptbs.length - reservedCount,
+      distinctGasCoinsLeased: distinctCoins.size,
+      zeroDoubleSpendVerified: distinctCoins.size === reservedCount,
+      throughput: computeConcurrentPtbThroughput({ poolSizeN: this._coins.size, finalityLatencyMs: this.finalityLatencyMs }),
+      results,
+    };
+  }
+
+  poolStatus() {
+    const totalCoins = this._coins.size;
+    const totalMist = this.totalPoolBalanceMist();
+    let lowest = null;
+    for (const c of this._coins.values()) {
+      if (lowest === null || c.balanceMist < lowest) lowest = c.balanceMist;
+    }
+    const throughput = computeConcurrentPtbThroughput({
+      poolSizeN: totalCoins,
+      finalityLatencyMs: this.finalityLatencyMs,
+    });
+    return {
+      schema: SCHEMA,
+      liveArmed: false,
+      liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+      poolSizeN: totalCoins,
+      availableGasCoins: this.availableCoinCount(),
+      activeLeases: this._activeLeases.size,
+      finalityLatencyMs: this.finalityLatencyMs,
+      singleCoinMaxPtbsPerSec: throughput.singleCoinMaxPtbsPerSec,
+      pooledMaxPtbsPerSec: throughput.pooledMaxPtbsPerSec,
+      concurrencyMultiplier: totalCoins,
+      minCoinBalanceFloorMist: this.minCoinBalanceMist,
+      minPoolReserveMist: this.minPoolReserveMist,
+      reserveFloorHealthy: totalMist >= this.minPoolReserveMist,
+      lowestCoinBalanceMist: lowest ?? 0n,
+      totalPoolBalanceMist: totalMist,
+      totalGasSpentMist: this._totalGasSpentMist,
+      totalReservations: this._totalReservations,
+      equivocationBlocksPrevented: this._equivocationBlocksPrevented,
+      sharedContentionBlocksPrevented: this._sharedContentionBlocksPrevented,
+      reserveFloorBlocksPrevented: this._reserveFloorBlocksPrevented,
+    };
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic Self-Check Suite (called by deploy/soak_all_bots.mjs)
+// -----------------------------------------------------------------------------
+
+export function runSelfCheck(env = { SUI_MEV_LIVE_ARMED: "0" }) {
+  const checks = [];
+  const add = (id, ok, detail) => checks.push({ id, ok: ok === true, detail });
+
+  // 1. N=16 concurrent dry-run PTB scheduling (40.00 PTBs/s @ 400 ms, zero double-spend)
+  const pool = new SuiGasCoinPoolN16({ env });
+  const batchSpecs = Array.from({ length: 16 }, (_, i) => ({
+    ptbId: `ptb_concurrent_${String(i).padStart(2, "0")}`,
+    requiredGasBudgetMist: 25_000_000n,
+    ownedObjects: [[`sui_owned_vault_${i}`, 10n]],
+    sharedObjects: [[`sui_shared_pool_${i}`, 100n, true]],
+  }));
+  const batch = pool.scheduleConcurrentBatch(batchSpecs, {
+    nowMs: 1_795_996_800_000,
+    checkpointTsMs: 1_795_996_799_850,
+    env,
+  });
+  add(
+    "n16_concurrent_40ptbs_zero_double_spend",
+    batch.reservedCount === 16 && batch.distinctGasCoinsLeased === 16 && batch.zeroDoubleSpendVerified && batch.throughput.pooledMaxPtbsPerSec === "40.00",
+    `reserved=${batch.reservedCount}/16 distinct=${batch.distinctGasCoinsLeased} rate=${batch.throughput.pooledMaxPtbsPerSec}/s`,
+  );
+
+  // 2. 17th concurrent PTB fails closed when all 16 gas coins are leased
+  const seventeenth = pool.reservePtb({
+    ptbId: "ptb_overflow_17",
+    requiredGasBudgetMist: 25_000_000n,
+    env,
+  });
+  add(
+    "pool_exhaustion_fails_closed",
+    !seventeenth.reserved && seventeenth.reasons.includes("SUI_GAS_COIN_POOL_EXHAUSTED_OR_UNDERFUNDED"),
+    `status=${seventeenth.status}`,
+  );
+
+  // 3. Release one coin, then verify owned-object equivocation collision is blocked
+  const rel0 = pool.releasePtb({ ptbId: "ptb_concurrent_00", gasSpentMist: 4_200_000n, settled: true, env });
+  const equiv = pool.reservePtb({
+    ptbId: "ptb_equivocation_probe",
+    requiredGasBudgetMist: 25_000_000n,
+    ownedObjects: [["sui_owned_vault_1", 10n]], // still locked by ptb_concurrent_01!
+    env,
+  });
+  add(
+    "owned_object_equivocation_blocked",
+    rel0.released && !equiv.reserved && equiv.equivocationConflict && equiv.reasons.includes("SUI_OWNED_OBJECT_EQUIVOCATION_CONFLICT"),
+    `status=${equiv.status}`,
+  );
+
+  // 4. Stale version reuse after release is blocked
+  const staleVer = pool.reservePtb({
+    ptbId: "ptb_stale_version_probe",
+    requiredGasBudgetMist: 25_000_000n,
+    ownedObjects: [["sui_owned_vault_0", 10n]], // committed version is now 11n!
+    env,
+  });
+  add(
+    "stale_owned_version_blocked",
+    !staleVer.reserved && staleVer.equivocationConflict && staleVer.reasons.includes("SUI_OWNED_OBJECT_STALE_VERSION"),
+    `status=${staleVer.status}`,
+  );
+
+  // 5. 1.00 SUI (1_000_000_000n MIST) minimum pool gas reserve floor guard
+  const lowPool = new SuiGasCoinPoolN16({
+    coinCount: 4,
+    balancePerCoinMist: 200_000_000n, // 0.80 SUI total < 1.00 SUI floor
+    minCoinBalanceMist: 50_000_000n,
+    env,
+  });
+  const lowRes = lowPool.reservePtb({ ptbId: "ptb_below_1sui_floor", requiredGasBudgetMist: 50_000_000n, env });
+  add(
+    "one_sui_pool_reserve_floor_enforced",
+    !lowRes.reserved && lowRes.reserveFloorBreached && lowRes.reasons.includes("SUI_POOL_GAS_RESERVE_BELOW_1_SUI_FLOOR"),
+    `totalMist=${lowRes.totalPoolBalanceMist} status=${lowRes.status}`,
+  );
+
+  // 6. Disarmed guard enforced
+  let armedRejected = false;
+  try {
+    new SuiGasCoinPoolN16({ env: { SUI_MEV_LIVE_ARMED: "1" } });
+  } catch (err) {
+    armedRejected = err instanceof SuiLiveArmViolationError;
+  }
+  add("disarmed_guard_enforced", armedRejected, armedRejected ? "refused SUI_MEV_LIVE_ARMED=1" : "did not refuse");
+
+  const passed = checks.filter((c) => c.ok).length;
+  const failed = checks.length - passed;
+  const status = pool.poolStatus();
+  return {
+    schema: SCHEMA,
+    ok: failed === 0,
+    live_armed: false,
+    live_broadcast_capable: LIVE_BROADCAST_CAPABLE,
+    checks_total: checks.length,
+    checks_passed: passed,
+    checks_failed: failed,
+    pool_size_n: status.poolSizeN,
+    pooled_max_ptbs_per_sec: status.pooledMaxPtbsPerSec,
+    min_pool_reserve_mist: status.minPoolReserveMist.toString(),
+    checks,
+  };
+}
+
+function isDirectRun() {
+  try {
+    return Boolean(process.argv[1]) && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
+  const args = new Set(process.argv.slice(2));
+  if (args.has("--self-check")) {
+    const res = runSelfCheck(process.env);
+    process.stdout.write(`${JSON.stringify(res, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2)}\n`);
+    process.exitCode = res.ok ? 0 : 1;
+  } else {
+    process.stderr.write(`usage: node ${path.basename(fileURLToPath(import.meta.url))} --self-check [--json]\n`);
+    process.exitCode = 2;
+  }
+}
