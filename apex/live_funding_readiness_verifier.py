@@ -13,6 +13,11 @@ Stages
     3. Funded Hyperliquid core. Needs every check below. "First dollar" requires the Tier 1 switches ON; the $10k-$30k step also
        requires Tier 2.
 
+Wave 38-B adds a pre-account split. Checks the repository can prove alone are engineering checks; the account facts, the
+dry run's per-coin leverage read and the OMS sign-offs wait on the owner's real Hyperliquid account. A sealed
+``state/pre_account_verification_receipt.json`` may supply the security audit and operational isolation facts when the caller
+supplies none. The receipt is verified (schema, posture, provenance, disarmed, age, SHA-256) and is never trusted otherwise.
+
 Verdicts are ordered FAIL > UNVERIFIED > OWNER_ACTION > PASS per check. A stage is READY_FOR_OWNER_REVIEW at best. This module never
 authorizes capital, never arms mainnet and never edits a switch: ``authorizes_capital`` is always False.
 
@@ -90,6 +95,11 @@ RUNNER_MAX_AGE_MS = {
     "quiet_alert": 15 * 60 * _SECOND_MS,
     "twin_exec": 2 * _HOUR_MS,
 }
+
+RECEIPT_SCHEMA = "apex.pre_account_verification_receipt.v1"
+RECEIPT_PROVENANCE = "OPERATOR_DRY_RUN"
+RECEIPT_MAX_AGE_MS = 24 * _HOUR_MS
+ACTIVE_RUNNER_PASS_STATUSES = ("traded", "resized", "ok", "flattened")
 
 _MAX_JSON_BYTES = 4 * 1024 * 1024
 _MAX_SOURCE_BYTES = 4 * 1024 * 1024
@@ -250,6 +260,7 @@ REASON_TEXT: dict[str, str] = {
     "RUNNER_UNHEALTHY": "A testnet-side loop reports an unhealthy, refused, halted or disconnected state.",
     "RUNNER_TWIN_MISMATCH": "The twin execution loop reports that its book does not match the venue.",
     "RUNNER_NAME_INVALID": "The configured runner name is not usable for a status path.",
+    "RUNNER_LAST_RUN_FAILED": "The active testnet runner's last pass recorded failed orders or an unrecognised status.",
     "DRY_RUN_ABSENT": "No dry run record is present.",
     "DRY_RUN_UNREADABLE": "The dry run record is unreadable or malformed.",
     "DRY_RUN_TIMESTAMP_INVALID": "The dry run has no valid timestamp, or it is in the future.",
@@ -259,6 +270,10 @@ REASON_TEXT: dict[str, str] = {
     "DRY_RUN_ZERO_ORDERS": "The dry run recorded no orders.",
     "DRY_RUN_FAILED_ORDERS": "The dry run recorded failed orders.",
     "DRY_RUN_HELD_BACK": "The dry run held back orders.",
+    "DRY_RUN_AWAITING_ACCOUNT_ADDRESS_LEVERAGE": "The dry run is fresh with zero failed orders; orders were held back only because no Hyperliquid account address is connected, so per-coin leverage fell back to 1x.",
+    "PRE_ACCOUNT_RECEIPT_STALE": "The pre-account verification receipt is older than 24 hours.",
+    "PRE_ACCOUNT_RECEIPT_INVALID": "The pre-account verification receipt failed verification and was not used.",
+    "PRE_ACCOUNT_RECEIPT_CHECK_FAILED": "The verified pre-account receipt reports this check as not passing.",
     "DRY_RUN_CAP_MISMATCH": "The dry run cap differs from the configured cap.",
     "CONFIG_ABSENT": "No mainnet config is present, so cap and limits are unverified here.",
     "CAP_INVALID": "cap_usd is missing, non-finite or not positive.",
@@ -298,6 +313,11 @@ REMEDIATION: dict[str, str] = {
     "C09_OMS_SWITCH_STRUCTURE_21": "Repair apex/live/oms_switches.py through a Lane B PR: all 21 switches as boolean literals, no runtime imports, DAY_STOP_ACROSS_GAP only with TRANSFER_ADJUST. If a switch was added on purpose, update this verifier's catalog first.",
     "C10_OMS_TIER_1_SIGNOFF": "Owner signs off the Tier 1 list; a dedicated Lane B PR (lane-b label, under 300 lines) then turns those switches ON. Agents never edit oms_switches.py.",
     "C11_OMS_TIER_2_SCALE_SIGNOFF": "Before cap_usd reaches 10,000 to 30,000: prove no duplicate cloid for CYCLE_ID_SUFFIX across a testnet soak, compare CARRY_NET_CAPS, STEPPED_REENTRY and CANONICAL_SPOT_ONLY on the twin, then enable Tier 2 in a Lane B PR.",
+}
+
+# Remediation text for a check that is OWNER_ACTION only because the real account is not connected yet.
+ACCOUNT_CONNECTION_REMEDIATION: dict[str, str] = {
+    "C07_DRY_RUN_FRESH_PASSING": "Connect the real Hyperliquid account address in the Control Center (state/mainnet/config.json). Then re-run python -m apex.live.mainnet --dry-run so it reads live per-coin leverage; the held-back openings should clear. Nothing is sent.",
 }
 
 _TITLES = {
@@ -524,6 +544,61 @@ def _literal_decimals(entry: tuple[ast.expr, str] | None, text: str) -> tuple[De
     return tuple(_literal_decimal((el, ast.get_source_segment(text, el) or "")) for el in entry[0].elts)
 
 
+# ------------------------------------------------------------------------------------------ pre-account receipt, active runner
+
+
+def _active_runner(state: Path) -> str | None:
+    """The active testnet runner named by state/testnet/runner.txt, or None when it is absent, unreadable or not a safe name."""
+    data, _ = _read_bytes(state, state / "testnet" / "runner.txt", 256)
+    if data is None:
+        return None
+    try:
+        name = data.decode("utf-8-sig").strip()
+    except UnicodeDecodeError:
+        return None
+    return name if _RUNNER_NAME.fullmatch(name) else None
+
+
+def _load_pre_account_receipt(state: Path, now_ms: int) -> tuple[dict[str, Any] | None, str]:
+    """(receipt, status) with status VERIFIED, ABSENT, STALE or INVALID. Only a VERIFIED receipt is ever returned.
+
+    Verified means: a regular unaliased file, strict JSON, the pinned schema, paper-shadow posture, operator dry-run provenance,
+    disarmed, an observation time that is neither in the future nor older than 24 hours, and a matching canonical SHA-256 seal."""
+    data, reason = _read_bytes(state, state / "pre_account_verification_receipt.json", _MAX_JSON_BYTES)
+    if data is None:
+        return None, "ABSENT" if reason == "FILE_ABSENT" else "INVALID"
+    try:
+        doc = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_object, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return None, "INVALID"
+    if not isinstance(doc, dict):
+        return None, "INVALID"
+    claimed = doc.pop("snapshot_sha256", None)
+    try:
+        sealed = _seal(doc)
+    except (TypeError, ValueError, RecursionError):
+        return None, "INVALID"
+    if not isinstance(claimed, str) or not _SHA256.fullmatch(claimed) or not hmac.compare_digest(claimed, sealed):
+        return None, "INVALID"
+    if (doc.get("schema") != RECEIPT_SCHEMA or doc.get("paper_shadow_only") is not True or doc.get("live_order_capable") is not False
+            or doc.get("provenance") != RECEIPT_PROVENANCE or doc.get("disarmed") is not True):
+        return None, "INVALID"
+    at = doc.get("observed_at_ms")
+    if type(at) is not int or not 0 < at <= now_ms:
+        return None, "INVALID"
+    if now_ms - at > RECEIPT_MAX_AGE_MS:
+        return None, "STALE"
+    return doc, "VERIFIED"
+
+
+def _receipt_block(receipt: Mapping[str, Any] | None, name: str) -> Mapping[str, Any] | None:
+    checks = receipt.get("checks") if receipt is not None else None
+    block = checks.get(name) if isinstance(checks, Mapping) else None
+    return block if isinstance(block, Mapping) else None
+
+
+_RECEIPT_CODE = {"STALE": ["PRE_ACCOUNT_RECEIPT_STALE"], "INVALID": ["PRE_ACCOUNT_RECEIPT_INVALID"]}
+
 # --------------------------------------------------------------------------------------------------------------- results
 
 
@@ -532,7 +607,8 @@ def _required_for(check_id: str) -> list[str]:
                                      ("stage_3", STAGE_3_SCALE_CHECKS)) if check_id in ids]
 
 
-def _result(check_id: str, status: str, codes: Sequence[str], evidence: Mapping[str, Any]) -> dict[str, Any]:
+def _result(check_id: str, status: str, codes: Sequence[str], evidence: Mapping[str, Any],
+            remediation: str | None = None) -> dict[str, Any]:
     codes = list(dict.fromkeys(codes))
     for code in codes:
         if code not in REASON_TEXT:
@@ -540,7 +616,8 @@ def _result(check_id: str, status: str, codes: Sequence[str], evidence: Mapping[
     return {
         "check_id": check_id, "title": _TITLES[check_id], "status": status,
         "required_for": _required_for(check_id), "reason_codes": codes, "reasons": [REASON_TEXT[c] for c in codes],
-        "remediation": "" if status == PASS else REMEDIATION[check_id], "evidence": dict(evidence),
+        "remediation": "" if status == PASS else (REMEDIATION[check_id] if remediation is None else remediation),
+        "evidence": dict(evidence),
     }
 
 
@@ -602,6 +679,21 @@ def _check_security_audit(report: Any) -> dict[str, Any]:
     clean = passed == 7 and violations == 0 and report.get("ok") is True
     return _result("C02_SECURITY_AUDIT_7_OF_7", PASS if clean else FAIL, [] if clean else ["SECURITY_AUDIT_FAILED"],
                    {"checks_reported": 7, "checks_passed": passed, "violations": violations})
+
+
+def _check_security_audit_from_receipt(receipt: Mapping[str, Any] | None, status: str) -> dict[str, Any]:
+    """C02 when the caller supplied no audit: a verified pre-account receipt's own 7 of 7 audit block, else UNVERIFIED."""
+    blank = {"checks_reported": None, "checks_passed": None, "violations": None}
+    audit = _receipt_block(receipt, "security_audit") if status == "VERIFIED" else None
+    if audit is None:
+        return _result("C02_SECURITY_AUDIT_7_OF_7", UNVERIFIED, ["SECURITY_AUDIT_NOT_SUPPLIED", *_RECEIPT_CODE.get(status, [])], blank)
+    total, passed, violations = _count(audit.get("total"), 100), _count(audit.get("passed"), 100), _count(audit.get("violations"))
+    if total != 7 or passed is None or violations is None:
+        return _result("C02_SECURITY_AUDIT_7_OF_7", FAIL, ["SECURITY_AUDIT_SHAPE"],
+                       {"checks_reported": total, "checks_passed": None, "violations": None, "evidence_source": "pre_account_receipt"})
+    clean = audit.get("ok") is True and passed == 7 and violations == 0
+    return _result("C02_SECURITY_AUDIT_7_OF_7", PASS if clean else FAIL, [] if clean else ["SECURITY_AUDIT_FAILED"],
+                   {"checks_reported": 7, "checks_passed": passed, "violations": violations, "evidence_source": "pre_account_receipt"})
 
 
 # ------------------------------------------------------------------------------------------------------------------ C03
@@ -681,9 +773,11 @@ def _check_account_isolation(config: Mapping[str, Any] | None, evidence: Mapping
     return _result("C04_THREE_PLANE_ACCOUNT_ISOLATION", status, codes, facts)
 
 
-def _check_operational_isolation(root: Path, evidence: Mapping[str, Any]) -> dict[str, Any]:
+def _check_operational_isolation(root: Path, evidence: Mapping[str, Any], receipt: Mapping[str, Any] | None = None,
+                                 receipt_status: str = "ABSENT") -> dict[str, Any]:
     plane = evidence.get("three_plane")
-    plane = plane if isinstance(plane, Mapping) else {}
+    supplied = isinstance(plane, Mapping)
+    plane = plane if supplied else {}
 
     def negative(key: str) -> bool | None:       # a fact stated as "this bad thing is False"
         value = _bool(plane.get(key))
@@ -696,6 +790,22 @@ def _check_operational_isolation(root: Path, evidence: Mapping[str, Any]) -> dic
         "no_shared_keys_hosts_state": negative("shared_keys_hosts_state"),
     }
     codes: list[str] = []
+    from_receipt = False
+    # A verified receipt fills only the operational facts the caller left out. A supplied fact always stands, and the
+    # builder fee stays a static source fact either way. A receipt that is not ok states both facts as violated.
+    block = _receipt_block(receipt, "three_plane_operational_isolation") if receipt_status == "VERIFIED" else None
+    if block is not None:
+        trusted = block.get("ok") is True
+        stated = {
+            "no_customer_order_reads": _bool(block.get("no_customer_order_reads")) if trusted else False,
+            "no_shared_keys_hosts_state": _bool(block.get("apex_unified_isolated_from_intafaced")) if trusted else False,
+        }
+        for key, value in stated.items():
+            if facts[key] is None and value is not None:
+                facts[key] = value
+                from_receipt = True
+    elif receipt_status in _RECEIPT_CODE and (facts["no_customer_order_reads"] is None or facts["no_shared_keys_hosts_state"] is None):
+        codes.extend(_RECEIPT_CODE[receipt_status])
     if fee is None:
         codes.append("BUILDER_FEE_STATIC_UNVERIFIED")
     if any(v is False for v in facts.values()):
@@ -703,7 +813,7 @@ def _check_operational_isolation(root: Path, evidence: Mapping[str, Any]) -> dic
     if facts["no_customer_order_reads"] is None or facts["no_shared_keys_hosts_state"] is None:
         codes.append("ISOLATION_FACT_MISSING")
     status = FAIL if "ISOLATION_VIOLATED" in codes else (UNVERIFIED if codes else PASS)
-    return _result("C05_THREE_PLANE_OPERATIONAL_ISOLATION", status, codes, facts)
+    return _result("C05_THREE_PLANE_OPERATIONAL_ISOLATION", status, codes, {**facts, "facts_from_receipt": from_receipt})
 
 
 # ------------------------------------------------------------------------------------------------------------------ C06
@@ -711,9 +821,14 @@ def _check_operational_isolation(root: Path, evidence: Mapping[str, Any]) -> dic
 _RUNNER_IDS = ("stack_testnet", "fast_watch", "quiet_alert", "twin_exec")
 
 
-def _runner_from_files(root: Path, state: Path, runner_name: str | None) -> dict[str, dict[str, Any]]:
-    """Normalized readings {id: {"at_ms", "healthy", "twin_mismatch"}} from the loops' own status files; a missing file reads None."""
-    out: dict[str, dict[str, Any]] = {rid: {"at_ms": None, "healthy": None, "twin_mismatch": None, "path_error": None} for rid in _RUNNER_IDS}
+def _runner_from_files(root: Path, state: Path, runner_name: str | None, active: bool = False) -> dict[str, dict[str, Any]]:
+    """Normalized readings {id: {"at_ms", "healthy", "twin_mismatch"}} from the loops' own status files; a missing file reads None.
+
+    ``active`` is True when the name came from state/testnet/runner.txt. That runner's last_run.json is read too: a last pass
+    that failed orders, or ended in a status outside traded, resized, ok and flattened, makes the runner unhealthy. A pass that
+    flattened the demo book is a healthy pass on the testnet, not a dead runner."""
+    out: dict[str, dict[str, Any]] = {
+        rid: {"at_ms": None, "healthy": None, "twin_mismatch": None, "path_error": None, "last_run_failed": False} for rid in _RUNNER_IDS}
     if runner_name is None:
         out["stack_testnet"]["path_error"] = "RUNNER_NAME_INVALID"
     else:
@@ -724,6 +839,14 @@ def _runner_from_files(root: Path, state: Path, runner_name: str | None) -> dict
             out["stack_testnet"].update(at_ms=_iso_ms(doc.get("ran")), healthy=doc.get("status") == "ok" and not refused)
         elif refused:
             out["stack_testnet"]["healthy"] = False
+        last, _ = _read_json(state, folder / "last_run.json") if active else (None, "")
+        if last is not None:
+            clean = last.get("status") in ACTIVE_RUNNER_PASS_STATUSES and _count(last.get("failed")) == 0
+            if doc is None:
+                out["stack_testnet"].update(at_ms=_iso_ms(last.get("ran")), healthy=clean and not refused)
+            elif not clean:
+                out["stack_testnet"]["healthy"] = False
+            out["stack_testnet"]["last_run_failed"] = not clean
     doc, _ = _read_json(state, state / "hl_core_exec" / "fast_watch.json")
     if doc is not None:
         out["fast_watch"].update(at_ms=_iso_ms(doc.get("ran")), healthy=doc.get("status") == "ok")
@@ -746,18 +869,23 @@ def _runner_from_evidence(raw: Any) -> dict[str, dict[str, Any]]:
         row = row if isinstance(row, Mapping) else {}
         at = row.get("at_ms")
         out[rid] = {"at_ms": at if type(at) is int else None, "healthy": _bool(row.get("healthy")),
-                    "twin_mismatch": _bool(row.get("twin_mismatch")), "path_error": None}
+                    "twin_mismatch": _bool(row.get("twin_mismatch")), "path_error": None, "last_run_failed": False}
     return out
 
 
 def _check_testnet_runners(root: Path, state: Path, config: Mapping[str, Any] | None, evidence: Mapping[str, Any],
                            now_ms: int, switches: Mapping[str, bool]) -> dict[str, Any]:
+    config_name = (config or {}).get("runner", "stack_combo")
+    config_name = config_name if isinstance(config_name, str) and _RUNNER_NAME.fullmatch(config_name) else None
+    active_name = None
     if isinstance(evidence.get("testnet_runners"), Mapping):
         readings = _runner_from_evidence(evidence["testnet_runners"])
+        source = "supplied"
     else:
-        name = (config or {}).get("runner", "stack_combo")
-        name = name if isinstance(name, str) and _RUNNER_NAME.fullmatch(name) else None
-        readings = _runner_from_files(root, state, name)
+        # The active copy is the one state/testnet/runner.txt names. The config's runner can be a retired copy that handed over.
+        active_name = _active_runner(state)
+        readings = _runner_from_files(root, state, active_name if active_name is not None else config_name, active_name is not None)
+        source = "runner_txt" if active_name is not None else "config"
     codes: list[str] = []
     rows = []
     statuses = []
@@ -767,6 +895,8 @@ def _check_testnet_runners(root: Path, state: Path, config: Mapping[str, Any] | 
         at = r["at_ms"]
         if r["path_error"]:
             row_codes.append(r["path_error"])
+        if r["last_run_failed"]:
+            row_codes.append("RUNNER_LAST_RUN_FAILED")
         if at is None and r["healthy"] is None:
             row_codes.append("RUNNER_MISSING")
         elif at is None or not 0 < at <= now_ms + FUTURE_TOLERANCE_MS:
@@ -796,16 +926,42 @@ def _check_testnet_runners(root: Path, state: Path, config: Mapping[str, Any] | 
         "testnet_checks_halt_per_order": halt_parity,
         "halt_parity_gap_vs_mainnet": None if halt_parity is None else not halt_parity,
     }
+    matches = None if active_name is None or config is None or config_name is None else config_name == active_name
     return _result("C06_TESTNET_RUNNERS_HEALTH_PARITY", _worst(statuses), codes,
-                   {"runners": rows, "parity": parity})
+                   {"runners": rows, "parity": parity,
+                    "active_runner": {"source": source, "config_runner_matches_active": matches}})
 
 
 # ------------------------------------------------------------------------------------------------------------------ C07
 
 
-def _check_dry_run(dry: Mapping[str, Any] | None, load_reason: str, config_cap: Decimal | None, now_ms: int) -> dict[str, Any]:
+def _awaiting_account_address(dry: Mapping[str, Any], config: Mapping[str, Any] | None, ev: Mapping[str, Any]) -> bool:
+    """True only when the dry run's one defect is the missing Hyperliquid account address.
+
+    With no address the dry run cannot read a coin's cross leverage, so every read is skipped and leverage falls back to 1x. That
+    overstates margin use, and the venue model then holds back openings it would send on the real account. It qualifies only when
+    the run was a traded or resized, non-preview run with orders, zero failed orders and gross within the pilot limit; every leverage
+    read was skipped and none was read or failed; and the config holds no address. Any other held-back run is a real failure."""
+    reads = dry.get("leverage_reads")
+    if not isinstance(reads, Mapping) or config is None:
+        return False
+    address = config.get("address")
+    if not (address is None or (isinstance(address, str) and not address.strip())):
+        return False
+    orders, skipped = ev["orders"], _count(reads.get("skipped"))
+    gross = _decimal(dry.get("gross"))
+    return (dry.get("ok") is False and dry.get("status") in ("traded", "resized") and dry.get("preview") is False
+            and orders is not None and orders >= 1 and ev["failed"] == 0
+            and ev["held_back_count"] is not None and ev["held_back_count"] > 0
+            and gross is not None and 0 <= gross <= MAX_GROSS_LIMIT
+            and skipped is not None and skipped >= orders and _count(reads.get("read")) == 0 and _count(reads.get("failed")) == 0)
+
+
+def _check_dry_run(dry: Mapping[str, Any] | None, load_reason: str, config_cap: Decimal | None, now_ms: int,
+                   config: Mapping[str, Any] | None = None) -> dict[str, Any]:
     blank = {"age_hours": None, "max_age_hours": Decimal(24), "ok": None, "preview": None, "orders": None,
-             "failed": None, "held_back_count": None, "cap_usd": None, "cap_matches_config": None, "stale": None}
+             "failed": None, "held_back_count": None, "cap_usd": None, "cap_matches_config": None, "stale": None,
+             "awaiting_account_address_leverage": None, "leverage_reads": None}
     if dry is None:
         if load_reason == "FILE_ABSENT":
             return _result("C07_DRY_RUN_FRESH_PASSING", UNVERIFIED, ["DRY_RUN_ABSENT"], blank)
@@ -843,6 +999,16 @@ def _check_dry_run(dry: Mapping[str, Any] | None, load_reason: str, config_cap: 
         ev["cap_matches_config"] = cap is not None and abs(cap - config_cap) <= CAP_TOLERANCE
         if not ev["cap_matches_config"]:
             codes.append("DRY_RUN_CAP_MISMATCH")
+    reads = dry.get("leverage_reads")
+    ev["leverage_reads"] = None if not isinstance(reads, Mapping) else {k: _count(reads.get(k)) for k in ("cached", "read", "failed", "skipped")}
+    # ok is False and orders are held back for no other reason than the missing address: the engineering is done, the owner
+    # connects the account. Any other defect in the run keeps this a FAIL.
+    awaiting = (bool(codes) and set(codes) <= {"DRY_RUN_NOT_OK", "DRY_RUN_HELD_BACK"} and "DRY_RUN_HELD_BACK" in codes
+                and _awaiting_account_address(dry, config, ev))
+    ev["awaiting_account_address_leverage"] = awaiting
+    if awaiting:
+        return _result("C07_DRY_RUN_FRESH_PASSING", OWNER_ACTION, ["DRY_RUN_AWAITING_ACCOUNT_ADDRESS_LEVERAGE"], ev,
+                       remediation=ACCOUNT_CONNECTION_REMEDIATION["C07_DRY_RUN_FRESH_PASSING"])
     return _result("C07_DRY_RUN_FRESH_PASSING", FAIL if codes else PASS, codes, ev)
 
 
@@ -1102,6 +1268,43 @@ def _stages(checks: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
     return {"stage_1_zero_collateral_atomic": one, "stage_2_delta_neutral_yield": two, "stage_3_funded_hyperliquid_core": three}
 
 
+# ------------------------------------------------------------------------------------------------- pre-account readiness
+
+# Checks this repository can prove on its own. An OWNER_ACTION here means the engineering passed and only an owner setting is left.
+ENGINEERING_CHECK_IDS = ("C01_CORE_FILES_16", "C02_SECURITY_AUDIT_7_OF_7", "C03_MAINNET_DISARMED",
+                         "C05_THREE_PLANE_OPERATIONAL_ISOLATION", "C06_TESTNET_RUNNERS_HEALTH_PARITY", "C07_DRY_RUN_FRESH_PASSING",
+                         "C08_RISK_LIMITS_AND_STEP_RAMP", "C09_OMS_SWITCH_STRUCTURE_21")
+# Checks that wait on the owner's real account facts or on owner sign-off of Lane B switches.
+OWNER_ACCOUNT_CHECK_IDS = ("C04_THREE_PLANE_ACCOUNT_ISOLATION", "C10_OMS_TIER_1_SIGNOFF", "C11_OMS_TIER_2_SCALE_SIGNOFF")
+CONFIG_RUNNER_STEP = "CONFIG_RUNNER_ALIGNMENT"
+CONFIG_RUNNER_ACTION = ("state/mainnet/config.json names a testnet runner that is no longer the active copy in state/testnet/runner.txt. "
+                        "Mainnet's own readiness check reads the config's runner, so the owner sets runner to the active copy before arming.")
+_PRE_ACCOUNT_HEADLINES = {
+    True: "All engineering checks pass. Only the real Hyperliquid account connection and owner approvals remain.",
+    False: "Engineering checks are still open. Close them before the real account is connected.",
+}
+
+
+def _pre_account_metrics(ordered: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    by_id = {c["check_id"]: c for c in ordered}
+    done = sum(by_id[cid]["status"] in (PASS, OWNER_ACTION) for cid in ENGINEERING_CHECK_IDS)
+    total = len(ENGINEERING_CHECK_IDS)
+    pct = (Decimal(done) * Decimal(100) / Decimal(total)).quantize(Decimal("0.01"))
+    steps = [{"step_id": cid, "status": by_id[cid]["status"], "action": by_id[cid]["remediation"]}
+             for cid in (*ENGINEERING_CHECK_IDS, *OWNER_ACCOUNT_CHECK_IDS)
+             if by_id[cid]["status"] == OWNER_ACTION or (cid in OWNER_ACCOUNT_CHECK_IDS and by_id[cid]["status"] != PASS)]
+    active = by_id["C06_TESTNET_RUNNERS_HEALTH_PARITY"]["evidence"].get("active_runner")
+    if isinstance(active, Mapping) and active.get("config_runner_matches_active") is False:
+        steps.append({"step_id": CONFIG_RUNNER_STEP, "status": OWNER_ACTION, "action": CONFIG_RUNNER_ACTION})
+    return {
+        "pre_account_engineering_checks_passed": done,
+        "pre_account_engineering_checks_total": total,
+        "pre_account_engineering_readiness_pct": str(pct),
+        "pre_account_headline": _PRE_ACCOUNT_HEADLINES[done == total],
+        "remaining_owner_account_steps": steps,
+    }
+
+
 # ------------------------------------------------------------------------------------------------------------ public API
 
 
@@ -1145,6 +1348,8 @@ def build_live_funding_readiness_snapshot(
     if dry is None:
         dry, dry_reason = _read_json(state, state / "mainnet" / "dry_run.json")
 
+    receipt, receipt_status = _load_pre_account_receipt(state, clock)
+
     oms_text, _ = _read_source(root, OMS_SWITCHES_PATH)
     oms = audit_oms_switches_source(oms_text)
     if oms_text is None:
@@ -1152,20 +1357,24 @@ def build_live_funding_readiness_snapshot(
 
     risk, cap = _check_risk_limits(root, config, config_reason)
     config_cap = _decimal(config.get("cap_usd")) if config is not None else None
+    audit_supplied = isinstance(ev.get("security_audit"), Mapping)
     ordered = [
         _check_core_files(root, ev),
-        _check_security_audit(ev.get("security_audit")),
+        _check_security_audit(ev.get("security_audit")) if audit_supplied else _check_security_audit_from_receipt(receipt, receipt_status),
         _check_disarmed(state, ev),
         _check_account_isolation(config, ev),
-        _check_operational_isolation(root, ev),
+        _check_operational_isolation(root, ev, receipt, receipt_status),
         _check_testnet_runners(root, state, config, ev, clock, oms["switches"]),
-        _check_dry_run(dry, dry_reason, config_cap, clock),
+        _check_dry_run(dry, dry_reason, config_cap, clock, config),
         risk,
         *_check_oms(oms, cap),
     ]
     checks = {c["check_id"]: c for c in ordered}
     stages = _stages(checks)
     three = stages["stage_3_funded_hyperliquid_core"]
+    receipt_used = [c["check_id"] for c in ordered if receipt_status == "VERIFIED" and (
+        (c["check_id"].startswith("C02") and not audit_supplied and c["evidence"].get("evidence_source") == "pre_account_receipt")
+        or (c["check_id"].startswith("C05") and c["evidence"].get("facts_from_receipt") is True))]
     snapshot = {
         "schema": SCHEMA, "execution_mode": EXECUTION_MODE, "paper_shadow_only": PAPER_SHADOW_ONLY,
         "live_order_capable": LIVE_ORDER_CAPABLE, "viewer_safe": True, "as_of_ms": clock,
@@ -1179,6 +1388,13 @@ def build_live_funding_readiness_snapshot(
             "failed_check_ids": [c["check_id"] for c in ordered if c["status"] == FAIL],
             "unverified_check_ids": [c["check_id"] for c in ordered if c["status"] == UNVERIFIED],
             "owner_action_check_ids": [c["check_id"] for c in ordered if c["status"] == OWNER_ACTION],
+            **_pre_account_metrics(ordered),
+        },
+        "pre_account_receipt": {
+            "schema": RECEIPT_SCHEMA, "status": receipt_status,
+            "observed_at_ms": receipt["observed_at_ms"] if receipt is not None else None,
+            "age_hours": _age_hours(clock - receipt["observed_at_ms"]) if receipt is not None else None,
+            "used_for_check_ids": receipt_used,
         },
         "checks": ordered,
         "stages": stages,

@@ -5,6 +5,13 @@ verified check. Capital is directional collateral in USD. Gas amounts are
 planning reserves in USD and do not include solver bonds or infrastructure.
 Atomic settlement limits principal exposure. Failed transactions can burn gas.
 
+Wave 38-B splits each Stage 1 checklist in two. Five engineering gates (source,
+fast path, atomic revert, hard lines, disarmed dry run) are evidence the repository
+can produce alone, and a sealed ``pre_account_verification_receipt`` may supply
+them. Three account-connection gates (private RPC, launch prerequisites, gas
+reserve) need the owner's real credentials. No receipt can supply those three:
+they are read only from the fleet audit's fresh operator evidence.
+
 Use a fixed ``now_ms`` to reproduce a snapshot. Its SHA-256 covers sorted,
 compact ASCII JSON with Decimal values encoded as strings and the seal omitted.
 Upstream seals detect corruption and provide no authorization. All output text
@@ -22,7 +29,7 @@ import stat
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +50,11 @@ _MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 _BYTECODE_SHA256 = "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642"
 _CONTRACT = "contracts/ApexAtomicFlashExecutor.sol"
 _RUST = "rust/apex-core/src/"
+_RECEIPT = "pre_account_verification_receipt"
+_OPERATOR_DRY_RUN = "OPERATOR_DRY_RUN"
+_ENGINEERING_GATES = ("source_present", "production_fast_path_verified", "atomic_revert_evidence",
+                      "hard_lines_evidence", "disarmed_dry_run_passed")
+_ACCOUNT_GATES = ("runner_rpc_verified", "launch_prerequisites_verified", "gas_reserve_verified")
 
 # filename stem -> schema, digest field, timestamp field
 _SOURCES = {
@@ -58,6 +70,7 @@ _SOURCES = {
     "strategy_performance_ledger": ("apex.strategy_performance_ledger.v1", "snapshot_sha256", "as_of_ms"),
     "total_estate_catalog": ("apex.total_estate_catalog.v1", "snapshot_sha256", "now_ms"),
     "universal_strategy_registry": ("apex.universal_strategy_registry.v1", "snapshot_sha256", "as_of_ms"),
+    _RECEIPT: ("apex.pre_account_verification_receipt.v1", "snapshot_sha256", "observed_at_ms"),
 }
 
 _CORE_FILES = (
@@ -272,6 +285,10 @@ def _read_snapshot(root: Path, name: str, now_ms: int) -> tuple[dict[str, Any], 
         del wire_doc[seal_field]
         if not hmac.compare_digest(claimed, _seal(wire_doc)):
             return {}, "INTEGRITY_MISMATCH"
+        # The pre-account receipt describes an operator dry run on a disarmed host.
+        # Anything else under its schema is rejected rather than trusted.
+        if name == _RECEIPT and (doc.get("provenance") != _OPERATOR_DRY_RUN or doc.get("disarmed") is not True):
+            return {}, "POSTURE_MISMATCH"
         at_ms = doc.get(clock)
         if type(at_ms) is not int or not 0 < at_ms <= now_ms:
             return {}, "INVALID_TIMESTAMP"
@@ -438,9 +455,46 @@ def _blockers(*actions: str) -> list[dict[str, Any]]:
     return [{"step": step, "action": action} for step, action in enumerate(filter(None, actions), start=1)]
 
 
+def _pct(done: int, total: int) -> Decimal:
+    """Exact percentage of ``done`` in ``total``, to two places."""
+    return (Decimal(done) * Decimal(100) / Decimal(total)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _receipt_audit_clean(receipt: dict[str, Any]) -> bool:
+    audit = _field(receipt, "checks", "security_audit")
+    return (_field(audit, "ok") is True and _field(audit, "passed") == 7 and _field(audit, "total") == 7
+            and _field(audit, "violations") == 0)
+
+
+def _attestation(receipt: dict[str, Any], system_id: str, now_ms: int) -> dict[str, Any]:
+    """The receipt's per-system engineering attestation, or {} when it is absent, unattributed, armed or older than a day.
+
+    Only the engineering fields are ever read from it. A receipt cannot carry the RPC, launch-prerequisite
+    or gas-reserve gates, whatever it claims, because those need the owner's real credentials."""
+    row = _field(receipt, "stage_1_attestations", system_id)
+    if (_field(row, "provenance") != _OPERATOR_DRY_RUN or _field(row, "disarmed") is not True
+            or not _fresh(_field(row, "observed_at_ms"), now_ms)):
+        return {}
+    return row
+
+
+def _receipt_soak(receipt: dict[str, Any]) -> tuple[bool, bool, int | None]:
+    """(arb-ath parity verified, soak tests verified, tests passed) from the receipt's standalone bot soak."""
+    soak = _field(receipt, "checks", "standalone_bot_soak")
+    ran = _field(soak, "executed") is True and _field(soak, "ok") is True
+    parity = (ran and _field(soak, "arb_ath_parity_verified") is True
+              and _count(_field(soak, "bots_total"), 100) == 10 and _count(_field(soak, "bots_passed"), 100) == 10)
+    passed = _count(_field(soak, "tests_passed"))
+    tests = ran and passed is not None and passed > 0
+    return parity, tests, passed if tests else None
+
+
 def _stage_one(root: Path, docs: dict[str, dict[str, Any]], source_status: dict[str, Any],
                now_ms: int) -> list[dict[str, Any]]:
     fleet = docs["fleet_live_audit"]
+    pre = docs[_RECEIPT]
+    pre_audit = _receipt_audit_clean(pre)
+    pre_parity, pre_tests, pre_tests_passed = _receipt_soak(pre)
     stance = _field(fleet, "operating_stance_summary", "hard_lines_all_enforced") is True
     evidence_rows = _atomic_evidence(root, docs)
     output = []
@@ -455,13 +509,20 @@ def _stage_one(root: Path, docs: dict[str, dict[str, Any]], source_status: dict[
                 or not _fresh(_field(receipt, "observed_at_ms"), now_ms, _RPC_MAX_AGE_MS)
                 or _field(receipt, "disarmed") is not True):
             receipt = {}
+        # The sealed pre-account receipt can add engineering evidence only. Its
+        # attestation is separate from the fleet receipt and never touches the
+        # three account-connection gates below.
+        attested = _attestation(pre, system.system_id, now_ms)
         local_lock = evidence.get("launch_lock_status") == _VERIFIED
         local_ptb = evidence.get("local_ptb_invariants_pass") is True
-        fast = complete and _field(receipt, "production_fast_path_verified") is True
-        atomic = complete and (local_lock or local_ptb or _field(receipt, "atomic_revert_verified") is True)
+        fast = complete and (_field(receipt, "production_fast_path_verified") is True
+                             or _field(attested, "production_fast_path_verified") is True)
+        atomic = complete and (local_lock or local_ptb or _field(receipt, "atomic_revert_verified") is True
+                               or _field(attested, "atomic_revert_verified") is True)
         clean = complete and stance and (
             local_lock or evidence.get("local_benchmark_verified") is True
             or _field(receipt, "hard_lines_verified") is True
+            or (pre_audit and _field(attested, "hard_lines_verified") is True)
         )
         rpc = _field(receipt, "runner_rpc_verified") is True
         gate = _field(receipt, "launch_prerequisites_verified") is True
@@ -469,14 +530,18 @@ def _stage_one(root: Path, docs: dict[str, dict[str, Any]], source_status: dict[
             gate = gate and local_lock
         elif i == 1:
             gate = gate and evidence["local_benchmark_verified"]
-        dry_run = _field(receipt, "dry_run_passed") is True
+        dry_run = (_field(receipt, "dry_run_passed") is True
+                   or _field(attested, "disarmed_dry_run_passed") is True)
         gas = _field(receipt, "gas_reserve_verified") is True
-        if i == 6 and receipt:
-            parity = _count(receipt.get("arb_ath_parity_bots")) == 10
+        if i == 6 and (receipt or pre):
+            parity = _count(receipt.get("arb_ath_parity_bots")) == 10 or pre_parity
             total = _count(receipt.get("soak_tests_total"))
-            tests = total is not None and total > 0 and _count(receipt.get("soak_tests_passed")) == total
+            fleet_tests = total is not None and total > 0 and _count(receipt.get("soak_tests_passed")) == total
+            tests = fleet_tests or pre_tests
             evidence["arb_ath_parity"]["status"] = _VERIFIED if parity else _UNVERIFIED
             evidence["soak_test_receipt"]["status"] = _VERIFIED if tests else _UNVERIFIED
+            if pre_tests and not fleet_tests:
+                evidence["soak_test_receipt"]["tests_passed"] = pre_tests_passed
             dry_run = dry_run and parity and tests
         checklist = {
             "source_present": complete,
@@ -489,14 +554,25 @@ def _stage_one(root: Path, docs: dict[str, dict[str, Any]], source_status: dict[
             "gas_reserve_verified": gas,
         }
         score = sum(checklist.values())
+        engineering = {name: checklist[name] for name in _ENGINEERING_GATES}
+        account = {name: checklist[name] for name in _ACCOUNT_GATES}
         output.append({
             "system_id": system.system_id, "source_checks": code, "code_complete": complete,
             "evidence_status": _VERIFIED if score == 8 else (
                 _UNVERIFIED if any(source_status[name]["status"] != _OFFLINE for name in system.evidence_sources)
-                or receipt else _OFFLINE
+                or receipt or attested else _OFFLINE
             ),
             "evidence": evidence,
             "launch_checklist": checklist,
+            # Two readings of the same eight gates. Engineering is what the repository proves alone.
+            # Account connection is what only the owner's real RPC, gas wallet and deployment can prove.
+            # only_account_connection_remaining is True exactly when no engineering gate is outstanding;
+            # it does not say the account gates are open, account_connection_checklist does.
+            "engineering_checklist": engineering,
+            "engineering_readiness_pct": _pct(sum(engineering.values()), len(engineering)),
+            "account_connection_checklist": account,
+            "account_connection_readiness_pct": _pct(sum(account.values()), len(account)),
+            "only_account_connection_remaining": all(engineering.values()),
             "rust_or_fast_path_ready": fast, "atomic_revert_protected": atomic,
             "security_and_hard_lines_clean": clean,
             "live_data_or_rpc_connected": "VERIFIED_LIVE" if rpc else (
@@ -521,6 +597,30 @@ def _stage_one(root: Path, docs: dict[str, dict[str, Any]], source_status: dict[
             "readiness_score_pct": Decimal(f"{score * 125 // 10}.{score * 125 % 10}"),
         })
     return output
+
+
+def _pre_account_summary(stage_one: list[dict[str, Any]]) -> dict[str, Any]:
+    """Stage 1 headline across the seven systems. Every string comes from this catalog."""
+    total = len(stage_one)
+    pcts = [row["engineering_readiness_pct"] for row in stage_one]
+    complete = sum(pct == Decimal("100") for pct in pcts)
+    all_eight = all(row["current_live_state"] == "DISARMED_READY_FOR_OWNER_APPROVAL" for row in stage_one)
+    if all_eight:
+        headline = ("Every Stage 1 engineering and account-connection gate is evidenced. "
+                    "Explicit owner approval to arm each module still remains.")
+    elif complete == total:
+        headline = (f"All {total} Stage 1 systems pass every engineering gate. Only the real account connection remains: "
+                    "private RPCs, a funded gas wallet, deployed executors and owner arming.")
+    else:
+        headline = (f"{complete} of {total} Stage 1 systems pass every engineering gate. "
+                    "The rest still need engineering evidence before the account connection can start.")
+    return {
+        "stage_1_engineering_avg_pct": str((sum(pcts, Decimal(0)) / Decimal(total)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        "stage_1_100pct_engineering_count": complete,
+        "stage_1_total": total,
+        "only_real_account_connection_remaining": all(row["only_account_connection_remaining"] for row in stage_one),
+        "headline": headline,
+    }
 
 
 def _hour_close_ms(value: Any) -> int | None:
@@ -776,6 +876,7 @@ def build_zero_collateral_golive_snapshot(
         ),
         "source_evidence": source_evidence, "estate_inventory": _inventory(root, docs),
         "stage_1_zero_collateral": stage_one,
+        "pre_account_readiness_summary": _pre_account_summary(stage_one),
         "stage_2_delta_neutral": stage_two,
         "stage_3_high_alpha_directional": stage_three,
         "anti_self_sabotage_audit": _friction_audit(),
