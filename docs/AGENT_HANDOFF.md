@@ -77,7 +77,7 @@ All PRs `#270`–`#344` merged cleanly into `origin/feat/agent-desk` (`1 task = 
 - Viewer health errors carry fixed codes. Alerts share current-flag, scope, freshness and integrity rules. Institutional reads use bounded parse and digest caching with live ages. Flashloan warmup runs on one daemon.
 - Public refreshes admit non-empty verified observations, preserve saved timestamps during outages, merge venue subfeeds, and publish digest-bound provenance under a shared file lock.
 - Warm overview median on the populated offline fixture fell from 469.430 ms to 15.094 ms over 15 calls each. Alert-config opens fell from 5,294 per call to zero after warmup.
-- The requested 14-file pytest run returned 239 passed and four Wave 39-A failures. Two assertions expect unsigned provenance, and the two-feed freshness fixture leaves a daemon running into the next test. The security audit returned 7/7 PASS with zero violations.
+- Updated Wave 39-A fixtures to exercise digest-bound provenance, exact-byte invalidation, all eight public feeds, and deterministic daemon cleanup. The full 14-file pytest run passed all 244 tests. The security audit returned 7/7 PASS with zero violations.
 
 ## Open Owner Decisions & Approvals
 1. **Monday `2026-11-30` Zero-Capital MEV Launch (`mev_bot/` v2.5) & Phase 1 Co-Location:** Approve `$171–$211` budget for Tokyo VPS (HL + HyperEVM + Binance/Bybit/OKX, `+8,292 bp/yr` Phase 1 unlock; **keep `APEX_HYPEREVM_INDEX_RPC_URL` separate from `APEX_HYPEREVM_RPC_URLS`**) -> 24h dry-run soak -> owner runs `deploy:live` -> arm `APEX_MEV_LIVE_ARMED=1` (`docs/MONDAY_ZERO_CAPITAL_LAUNCH.md`).
