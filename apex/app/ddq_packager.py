@@ -43,6 +43,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import brand as BR
 from . import licensing as LIC
+from . import war_room_data as WRD
 
 SCHEMA_VERSION = 1
 DDQ_STANDARD = "AIMA-Aligned Institutional DDQ v1.0"
@@ -426,7 +427,8 @@ def _collect_security_audit(root: Path) -> Dict[str, Any]:
             "error": err or "apex.security_audit.run_audit unavailable",
         }
     try:
-        rep = mod.run_audit(root)
+        # Wave 40-K: memoized on the audited source tree (shared with the War-Room go-live gate); never cached on error.
+        rep = WRD.cached_security_audit(root, mod.run_audit)
     except Exception as exc:
         return {
             "available": True,
@@ -488,7 +490,8 @@ def _collect_go_live_report(root: Path, now: datetime) -> Dict[str, Any]:
             "error": err or "apex.ops_go_live.run_go_live_readiness unavailable",
         }
     try:
-        rep = mod.run_go_live_readiness(root, now_utc=now)
+        # Wave 40-K: identical ten-gate report; only the static-audit gate is memoized on the audited source tree.
+        rep = WRD.go_live_readiness_cached(mod, root, now_utc=now, cold_budget_s=WRD.ALWAYS_BLOCK)
     except Exception as exc:
         return {
             "available": True,
@@ -530,14 +533,46 @@ def _collect_mission_control_slices(root: Path, now: datetime) -> Dict[str, Dict
             "strategies": {},
             "terminal": {},
         }
-    out: Dict[str, Dict[str, Any]] = {"available": {"ok": True}}
-    for mode in ("venues", "strategies", "terminal"):
-        try:
-            snap = mod.build_mission_control_snapshot(root=root, mode=mode, now_utc=now)
-            out[mode] = dict(snap.get(mode) or {})
-        except Exception as exc:
-            out[mode] = {"collected": False, "error": f"{type(exc).__name__}: {scrub_sensitive_text(str(exc))[:140]}"}
-    return out
+    def _collect() -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {"available": {"ok": True}}
+        for mode in ("venues", "strategies", "terminal"):
+            try:
+                snap = mod.build_mission_control_snapshot(root=root, mode=mode, now_utc=now)
+                out[mode] = dict(snap.get(mode) or {})
+            except Exception as exc:
+                out[mode] = {"collected": False, "error": f"{type(exc).__name__}: {scrub_sensitive_text(str(exc))[:140]}"}
+        return out
+
+    # Wave 40-K: the venues / strategies / terminal slices are pure functions of the source tree under ``apex/`` (the
+    # 110-exchange CCXT discovery and the strategy docstring AST pass cost ~0.5 s per rebuild), so an unchanged tree is
+    # served from the same fingerprint-keyed memo as the static audit; an errored slice is never cached.
+    return WRD.memoized_on_source_tree(
+        "ddq_mission_control_slices",
+        root,
+        mod.build_mission_control_snapshot,
+        _collect,
+        cacheable=lambda res: not any(
+            isinstance(res.get(m), Mapping) and res[m].get("collected") is False for m in ("venues", "strategies", "terminal")
+        ),
+    )
+
+
+def prewarm_ddq(root: Union[Path, str] = Path(".")) -> bool:
+    """Heat the DDQ's expensive memos (static audit, go-live gate 1, mission-control slices) off the request thread.
+
+    Meant for the app's boot-time warm-up thread. Returns ``True`` once the daemon warm-up is running (a second call joins
+    it); failures only leave the memos cold, so the next real request simply pays the original cost.
+    """
+    base = Path(root).resolve()
+
+    def _warm() -> None:
+        now = _utc_now(None)
+        _collect_security_audit(base)
+        _collect_go_live_report(base, now)
+        _collect_mission_control_slices(base, now)
+
+    WRD.start_background("ddq_prewarm", base, _warm)
+    return True
 
 
 # --------------------------------------------------------------------------- 8 AIMA section builders

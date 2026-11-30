@@ -26,6 +26,10 @@ Security & safety guarantees (read-only, offline, zero external assets)
    ``[REDACTED]``, strips external URLs (``http://``, ``https://``, ``ftp://``,
    protocol-relative ``//``, ``javascript:``, ``data:``), and embeds zero external
    CDNs, fonts, links, images, or scripts.
+4. Three canonical editions (Wave 40-K): ``APEX_EDITIONS`` mirrors the Terminal's edition registry (APEX PRIME internal
+   full-fund OS, APEX INTAFACED in-house MM / native exchange desk with 3-plane isolation, APEX TERMINAL commercial
+   licensed terminal behind a strict IP firewall: zero proprietary alpha or live-execution models). Editions only
+   narrow what ``resolve_workspace`` grants; they never widen it and never grant control to a viewer/LP role.
 """
 from __future__ import annotations
 
@@ -518,6 +522,281 @@ def resolve_workspace(
         "brand_name": brand_name,
         "reasons": reasons,
     }
+
+
+# --------------------------------------------------------------------------- Wave 40-K: the 3 canonical APEX editions
+# Mirrors the registry the Terminal ships in ``static/v2/edition_studio.js`` (EDITIONS) so the backend, the licensing
+# resolver and the UI agree on one definition. Editions are a presentation + commercial-scope layer ON TOP of the five
+# license tiers above: they never widen what ``resolve_workspace`` allows, and they never grant control.
+EDITION_IDS: Tuple[str, ...] = ("prime", "intafaced", "terminal")
+DEFAULT_EDITION = "prime"
+
+# Code surfaces that must never ship inside, or be named by, the commercial APEX TERMINAL edition.
+_TERMINAL_EXCLUDED_CODE_PREFIXES: Tuple[str, ...] = (
+    "apex/strategies/",
+    "apex/alpha/",
+    "apex/live/",
+    "apex/fund/",
+    "apex/options/",
+    "apex/risk_guardrails",
+    "mev_bot/",
+    "contracts/",
+    "state/mainnet",
+    "state/testnet",
+    "state/paper",
+)
+_TERMINAL_HIDDEN_SURFACES: Tuple[str, ...] = (
+    "Proprietary alpha engines and the strategy library",
+    "Private paper, testnet and mainnet execution books",
+    "Live trading controls (HALT, FLATTEN, ARM)",
+    "Go-Live admin and arming",
+    "System logs, phones and jobs",
+    "Super-Admin console",
+)
+
+APEX_EDITIONS: Dict[str, Dict[str, Any]] = {
+    "prime": {
+        "id": "prime",
+        "name": "APEX PRIME",
+        "short_name": "PRIME",
+        "index": "01",
+        "kind": "internal_full_fund_os",
+        "tagline": "Internal Full Fund OS",
+        "audience": "Owner, founders and the internal fund desk (read-only investor view for LPs)",
+        "purpose": "Everything we run in-house to manage assets: every desk, engine, book and control.",
+        "accent": "#ff6a2b",
+        "accent_name": "Ember",
+        "default_theme": "apex-ember",
+        "commercial": False,
+        "owner_only": False,
+        "viewer_allowed": True,
+        "viewer_read_only": True,
+        "control_allowed": True,
+        "execution_authority": "OWNER_ARMED_ONLY",
+        "license_tiers": ("proprietary_desk",),
+        "default_route": "#/home",
+        "viewer_default_route": "#/home",
+        "includes": (
+            "All internal desks", "Full module estate", "Strategy library", "Neural Command", "War Room", "Risk",
+            "Capital & Go-Live", "System & Super-Admin",
+        ),
+        "ip_firewall": {
+            "enforced": False,
+            "proprietary_alpha_models_included": True,
+            "live_execution_models_included": True,
+            "strategy_source_exposed": True,
+            "execution_authority": "OWNER_ARMED_ONLY",
+            "hidden_surfaces": (),
+            "excluded_code_prefixes": (),
+        },
+        "three_plane_isolation": {"enforced": False},
+    },
+    "intafaced": {
+        "id": "intafaced",
+        "name": "APEX INTAFACED",
+        "short_name": "INTAFACED",
+        "index": "02",
+        "kind": "in_house_mm_native_exchange_desk",
+        "tagline": "In-House MM & Native Exchange Desk",
+        "audience": "Owner only: in-house market-making next to the 14 execution venues and the native Intafaced desk",
+        "purpose": "Quote, hedge and guard our own market-making book on Intafaced, alongside the 14 execution venues.",
+        "accent": "#22e6d6",
+        "accent_name": "Electric Cyan",
+        "default_theme": "midnight-cyan",
+        "commercial": False,
+        "owner_only": True,
+        "viewer_allowed": False,
+        "viewer_read_only": True,
+        "control_allowed": True,
+        "execution_authority": "OWNER_ARMED_ONLY",
+        "license_tiers": ("proprietary_desk",),
+        "default_route": "#/intafaced",
+        "viewer_default_route": "#/licensed",
+        "includes": ("MM quote planner", "Inventory skew", "14-venue hedge network", "Toxic-flow guards", "Launch rules"),
+        "ip_firewall": {
+            "enforced": False,
+            "proprietary_alpha_models_included": True,
+            "live_execution_models_included": True,
+            "strategy_source_exposed": False,
+            "execution_authority": "OWNER_ARMED_ONLY",
+            "hidden_surfaces": (),
+            "excluded_code_prefixes": (),
+        },
+        "three_plane_isolation": {
+            "enforced": True,
+            "planes": ("apex_proprietary_account", "intafaced_builder_fee_address", "customer_plane"),
+            "apex_account_mode": "unified",
+            "intafaced_builder_mode": "standard",
+            "apex_reads_customer_orders": False,
+            "apex_holds_customer_funds": False,
+            "shares_builder_fee_address": False,
+            "apex_pays_builder_fee": False,
+        },
+    },
+    "terminal": {
+        "id": "terminal",
+        "name": "APEX TERMINAL",
+        "short_name": "TERMINAL",
+        "index": "03",
+        "kind": "commercial_licensed_terminal",
+        "tagline": "Commercial Licensed Bloomberg-Better Terminal",
+        "audience": "Licensed hedge funds, family offices, pro traders and read-only LPs",
+        "purpose": "Execution algos, cost-saving tooling and pro charting for clients, with zero proprietary alpha.",
+        "accent": "#f5b544",
+        "accent_name": "Sovereign Gold",
+        "default_theme": "bloomberg-amber",
+        "commercial": True,
+        "owner_only": False,
+        "viewer_allowed": True,
+        "viewer_read_only": True,
+        "control_allowed": False,
+        "execution_authority": "NONE",
+        "license_tiers": ("hedge_fund", "family_office", "individual_pro", "lp_viewer"),
+        "default_route": "#/licensed",
+        "viewer_default_route": "#/licensed",
+        "includes": (
+            "6 execution algos", "TCA & toxicity guard", "Cost & netting toolkit", "Pro charts & L2 depth", "Markets & rates",
+        ),
+        "ip_firewall": {
+            "enforced": True,
+            "proprietary_alpha_models_included": False,
+            "live_execution_models_included": False,
+            "strategy_source_exposed": False,
+            "execution_authority": "NONE",
+            "hidden_surfaces": _TERMINAL_HIDDEN_SURFACES,
+            "excluded_code_prefixes": _TERMINAL_EXCLUDED_CODE_PREFIXES,
+        },
+        "three_plane_isolation": {"enforced": False},
+    },
+}
+
+EDITION_TIER_MAP: Dict[str, str] = {
+    "proprietary_desk": "prime",
+    "hedge_fund": "terminal",
+    "family_office": "terminal",
+    "individual_pro": "terminal",
+    "lp_viewer": "terminal",
+}
+
+
+def _jsonable_edition(spec: Mapping[str, Any]) -> Dict[str, Any]:
+    """Deep copy with tuples as lists so every edition payload is plain-JSON safe and mutation-proof."""
+
+    def _conv(obj: Any) -> Any:
+        if isinstance(obj, Mapping):
+            return {str(k): _conv(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_conv(v) for v in obj]
+        return obj
+
+    return _conv(spec)
+
+
+def get_edition(edition_id: Optional[str]) -> Dict[str, Any]:
+    """Return a defensive copy of one canonical edition (``prime`` | ``intafaced`` | ``terminal``)."""
+    key = str(edition_id or "").strip().lower()
+    if key not in APEX_EDITIONS:
+        raise ValueError(f"unknown APEX edition: {edition_id!r}; expected one of {list(EDITION_IDS)}")
+    return _jsonable_edition(APEX_EDITIONS[key])
+
+
+def list_editions(role: Optional[str] = None) -> List[Dict[str, Any]]:
+    """The editions visible to ``role``: viewer/LP roles never see the owner-only INTAFACED desk and are read-only."""
+    viewer = role is not None and _is_viewer_or_lp_role(str(role).strip().lower())
+    out: List[Dict[str, Any]] = []
+    for eid in EDITION_IDS:
+        spec = APEX_EDITIONS[eid]
+        if viewer and not spec["viewer_allowed"]:
+            continue
+        item = _jsonable_edition(spec)
+        if role is not None:
+            item["read_only"] = bool(viewer or not spec["control_allowed"])
+        out.append(item)
+    return out
+
+
+def edition_for_tier(tier: Optional[str]) -> str:
+    """Canonical edition for a license tier (unknown tiers fail closed to the IP-firewalled TERMINAL edition)."""
+    return EDITION_TIER_MAP.get(str(tier or "").strip().lower(), "terminal")
+
+
+def resolve_edition_access(
+    license_cfg: Optional[Mapping[str, Any]],
+    role: Optional[str],
+    edition_id: Optional[str] = None,
+    *,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Resolve whether ``(license, role)`` may open ``edition_id`` and what it may do there (fail-closed).
+
+    Layered on ``resolve_workspace``: an edition can only narrow ``can_control`` (TERMINAL has no execution authority,
+    INTAFACED is owner-only, LP/viewer roles are always read-only) and never widen it.
+    """
+    ws = resolve_workspace(license_cfg, role, now=now)
+    requested = str(edition_id or "").strip().lower()
+    fallback = edition_for_tier(ws["tier"])
+    eid = requested if requested in APEX_EDITIONS else fallback
+    reasons: List[str] = list(ws["reasons"])
+    if requested and requested not in APEX_EDITIONS:
+        reasons.append(f"unknown edition {requested!r}; falling back to {fallback}")
+    is_internal = ws["tier"] == "proprietary_desk"
+    if eid == "terminal":
+        allowed = bool(ws["valid"])
+    elif eid == "prime":
+        allowed = bool(ws["valid"] and is_internal)
+    else:  # intafaced: owner-only desk on the proprietary tier, never for viewer/LP roles
+        allowed = bool(ws["valid"] and is_internal and ws["can_control"])
+    if not allowed:
+        if eid != "terminal":
+            reasons.append(f"{APEX_EDITIONS[eid]['name']} is not available to this license/role; IP-firewalled TERMINAL served")
+        eid = "terminal"
+    spec = APEX_EDITIONS[eid]
+    can_control = bool(allowed and ws["can_control"] and spec["control_allowed"])
+    return {
+        "edition": eid,
+        "name": spec["name"],
+        "allowed": allowed,
+        "requested": requested or None,
+        "tier": ws["tier"],
+        "role": ws["role"],
+        "can_control": can_control,
+        "read_only": not can_control,
+        "ip_firewall_enforced": bool(spec["ip_firewall"]["enforced"]),
+        "execution_authority": spec["execution_authority"] if can_control else "NONE",
+        "default_theme": spec["default_theme"],
+        "default_route": spec["default_route"] if can_control else spec["viewer_default_route"],
+        "reasons": reasons,
+    }
+
+
+def ip_firewall_violations(payload: Any, edition_id: str = "terminal") -> List[str]:
+    """Every proprietary code/state path or hidden-surface label found inside ``payload`` (empty when it is clean).
+
+    Intended as a release gate for anything served under the commercial TERMINAL edition: it scans all keys and string
+    values for the edition's excluded code prefixes and firewalled surface names.
+    """
+    spec = APEX_EDITIONS.get(str(edition_id or "").strip().lower())
+    if spec is None or not spec["ip_firewall"]["enforced"]:
+        return []
+    needles = tuple(spec["ip_firewall"]["excluded_code_prefixes"]) + tuple(spec["ip_firewall"]["hidden_surfaces"])
+    found: List[str] = []
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, Mapping):
+            for k, v in obj.items():
+                _walk(str(k))
+                _walk(v)
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            for v in obj:
+                _walk(v)
+        elif isinstance(obj, str):
+            low = obj.lower().replace("\\", "/")
+            for needle in needles:
+                if needle.lower() in low and needle not in found:
+                    found.append(needle)
+
+    _walk(payload)
+    return found
 
 
 # --------------------------------------------------------------------------- Sensitive data & URL scrubbing

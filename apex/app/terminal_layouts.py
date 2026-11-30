@@ -1240,6 +1240,161 @@ def list_panel_modes(role: Optional[str] = None) -> List[Dict[str, Any]]:
     return out
 
 
+# --------------------------------------------------------------------------- 5. Canonical Edition Workspaces (Wave 40-K)
+# One default workspace per canonical APEX edition. These are presentation presets: they mirror the edition registry in
+# ``static/v2/edition_studio.js`` and ``apex.app.licensing.APEX_EDITIONS`` (parity is asserted in tests), never grant
+# control, and are kept separate from ``WORKSPACE_PRESETS`` so that 5-preset contract is unchanged.
+EDITION_WORKSPACE_IDS: Tuple[str, ...] = ("prime", "intafaced", "terminal")
+DEFAULT_EDITION_WORKSPACE = "prime"
+VIEWER_EDITION_WORKSPACE = "terminal"
+
+# Licensed edition: only these route roots exist; everything else is behind the IP firewall (mirrors the JS allow-list).
+TERMINAL_ALLOWED_ROUTE_ROOTS: Tuple[str, ...] = (
+    "#/licensed", "#/terminal", "#/markets/moving", "#/markets/options", "#/markets/outcomes",
+    "#/strategies/research", "#/system/guide",
+)
+# Read-only viewers never reach owner pages, in any edition.
+VIEWER_DENIED_ROUTE_ROOTS: Tuple[str, ...] = (
+    "#/admin", "#/intafaced", "#/treasury/golive", "#/treasury/desk", "#/home/launch", "#/system/status",
+    "#/system/jobs", "#/system/phones", "#/system/logs", "#/system/control", "#/system/docs",
+)
+
+EDITION_WORKSPACES: Dict[str, Dict[str, Any]] = {
+    "prime": {
+        "id": "prime",
+        "edition_id": "prime",
+        "label": "APEX PRIME · Fund Command",
+        "short_label": "PRIME",
+        "audience": "Owner, founders and the internal fund desk",
+        "summary": "Full internal fund OS: pulse, strategies, risk, War Room and capital in one place.",
+        "default_route": "#/home",
+        "viewer_default_route": "#/home",
+        "base_workspace": "executive",
+        "viewer_base_workspace": "family_office_lp",
+        "default_panel_mode": "founder",
+        "owner_only": False,
+        "viewer_allowed": True,
+        "ip_firewall": False,
+        "allowed_route_roots": [],
+        "panes": [
+            {"id": "fund_pulse", "title": "Fund Pulse & Go-Live", "widget": "health_strip", "route": "#/home", "span": "full",
+             "plain_help": "One-glance health of feeds, runners, risk limits and the go-live gates."},
+            {"id": "strategy_library", "title": "Strategy Library & Live Signals", "widget": "strategy_grid",
+             "route": "#/strategies/stacks", "span": "wide",
+             "plain_help": "Every desk and engine with its honest provenance tier."},
+            {"id": "war_room", "title": "War Room", "widget": "war_room", "route": "#/risk/warroom", "span": "side",
+             "plain_help": "PnL waterfall, liquidation magnets, AI council and the 10-gate board."},
+            {"id": "capital", "title": "Capital, Venues & Custody", "widget": "venue_matrix", "route": "#/treasury/venues",
+             "span": "full", "plain_help": "14-venue connectivity matrix and custody posture."},
+        ],
+        "shortcuts": ["#/home", "#/risk/warroom", "#/treasury/venues", "#/terminal"],
+    },
+    "intafaced": {
+        "id": "intafaced",
+        "edition_id": "intafaced",
+        "label": "APEX INTAFACED · MM Command",
+        "short_label": "INTAFACED",
+        "audience": "Owner only: in-house market-making and the native Intafaced exchange desk",
+        "summary": "Quote planner, inventory skew, 14-venue hedge network and toxic-flow guards with 3-plane isolation.",
+        "default_route": "#/intafaced",
+        "viewer_default_route": "#/licensed",
+        "base_workspace": "mm_arb_desk",
+        "viewer_base_workspace": "family_office_lp",
+        "default_panel_mode": "operator",
+        "owner_only": True,
+        "viewer_allowed": False,
+        "ip_firewall": False,
+        "allowed_route_roots": [],
+        "panes": [
+            {"id": "mm_quote_planner", "title": "MM Quote Planner & Skew", "widget": "mm_quote_planner",
+             "route": "#/intafaced", "span": "full",
+             "plain_help": "Quotes, inventory skew and toxic-flow guards for the in-house market-making book."},
+            {"id": "hedge_network", "title": "14-Venue Hedge Network", "widget": "venue_matrix", "route": "#/markets/arb",
+             "span": "wide", "plain_help": "Cross-venue spreads and the hedge routes used to flatten MM inventory."},
+            {"id": "guards", "title": "Risk & Guardrails", "widget": "risk_guards", "route": "#/risk/limits", "span": "side",
+             "plain_help": "Limits, exchange-side stops and the owner-only kill switches."},
+            {"id": "desk_capital", "title": "Intafaced Desk Capital", "widget": "treasury_desk", "route": "#/treasury/desk",
+             "span": "full", "plain_help": "Capital rails for the market-making book; APEX never holds customer funds."},
+        ],
+        "shortcuts": ["#/intafaced", "#/markets/arb", "#/risk/limits", "#/treasury/desk"],
+    },
+    "terminal": {
+        "id": "terminal",
+        "edition_id": "terminal",
+        "label": "APEX TERMINAL · Licensed Workspace",
+        "short_label": "TERMINAL",
+        "audience": "Licensed funds, family offices, pro traders and read-only LPs",
+        "summary": "Pro charts and L2 depth, execution-algo cost planning, rates and market intelligence; zero proprietary alpha.",
+        "default_route": "#/licensed",
+        "viewer_default_route": "#/licensed",
+        "base_workspace": "pro_trader",
+        "viewer_base_workspace": "family_office_lp",
+        "default_panel_mode": "investor",
+        "owner_only": False,
+        "viewer_allowed": True,
+        "ip_firewall": True,
+        "allowed_route_roots": list(TERMINAL_ALLOWED_ROUTE_ROOTS),
+        "panes": [
+            {"id": "terminal_hub", "title": "Terminal Hub", "widget": "market_pulse", "route": "#/licensed", "span": "full",
+             "plain_help": "Market pulse, savings summary and launchpad for the licensed tools."},
+            {"id": "pro_charts", "title": "Pro Charts & L2 Depth", "widget": "multi_chart", "route": "#/terminal", "span": "wide",
+             "plain_help": "Multi-timeframe candles, EMA/VWAP/Bollinger overlays and order-book depth."},
+            {"id": "execution_algos", "title": "Execution Algos & TCA", "widget": "algo_planner", "route": "#/licensed/algos",
+             "span": "side", "plain_help": "Plan a parent order with TWAP, VWAP, IS, POV, Iceberg or SOR and see its cost first."},
+            {"id": "markets_rates", "title": "Markets, Options & Outcomes", "widget": "markets_grid", "route": "#/markets/moving",
+             "span": "full", "plain_help": "Movers, volatility, the options surface and prediction/weather markets."},
+        ],
+        "shortcuts": ["#/licensed", "#/terminal", "#/markets/options", "#/markets/outcomes"],
+    },
+}
+
+
+def get_edition_workspace(edition_id: str) -> Dict[str, Any]:
+    """Return a defensive deep copy of one canonical edition workspace."""
+    key = str(edition_id or "").strip().lower()
+    if key not in EDITION_WORKSPACES:
+        raise ValueError(f"unknown edition workspace: {edition_id!r}; expected one of {list(EDITION_WORKSPACE_IDS)}")
+    return copy.deepcopy(EDITION_WORKSPACES[key])
+
+
+def list_edition_workspaces(role: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Edition workspaces visible to ``role``: read-only roles never see the owner-only INTAFACED desk and never control."""
+    ro = _is_read_only_role(role)
+    out: List[Dict[str, Any]] = []
+    for eid in EDITION_WORKSPACE_IDS:
+        item = copy.deepcopy(EDITION_WORKSPACES[eid])
+        if ro and not item["viewer_allowed"]:
+            continue
+        if role is not None:
+            item["can_control"] = (not ro) and eid != "terminal"
+            item["read_only"] = not item["can_control"]
+            item["recommended"] = (eid == VIEWER_EDITION_WORKSPACE) if ro else (eid == DEFAULT_EDITION_WORKSPACE)
+        out.append(item)
+    return out
+
+
+def is_route_allowed_in_edition(edition_id: str, route: str, role: Optional[str] = None) -> bool:
+    """Whether ``route`` exists in ``edition_id`` for ``role`` (the licensed edition is a strict allow-list)."""
+    key = str(edition_id or "").strip().lower()
+    spec = EDITION_WORKSPACES.get(key)
+    if spec is None:
+        return False
+    path = str(route or "").strip()
+    if not path.startswith("#/"):
+        return False
+    path = path.split("?", 1)[0].rstrip("/")
+
+    def _under(root: str) -> bool:
+        return path == root or path.startswith(root + "/")
+
+    if _is_read_only_role(role):
+        if not spec["viewer_allowed"] or any(_under(root) for root in VIEWER_DENIED_ROUTE_ROOTS):
+            return False
+    if key == "terminal":
+        return any(_under(root) for root in TERMINAL_ALLOWED_ROUTE_ROOTS)
+    return True
+
+
 def build_terminal_ux_payload(role: Optional[str] = "owner") -> Dict[str, Any]:
     """Return a unified JSON-safe UX bundle (workspaces, panel modes, glossary, alert types) for APEX Terminal."""
     ro = _is_read_only_role(role)
@@ -1251,24 +1406,35 @@ def build_terminal_ux_payload(role: Optional[str] = "owner") -> Dict[str, Any]:
         "default_mode": VIEWER_PANEL_MODE if ro else DEFAULT_PANEL_MODE,
         "glossary": list_glossary(),
         "alert_types": list(SUPPORTED_ALERT_TYPES),
+        "edition_workspaces": list_edition_workspaces(role=role),
+        "default_edition": VIEWER_EDITION_WORKSPACE if ro else DEFAULT_EDITION_WORKSPACE,
     }
 
 
 __all__ = [
+    "DEFAULT_EDITION_WORKSPACE",
     "DEFAULT_PANEL_MODE",
     "DEFAULT_WORKSPACE",
+    "EDITION_WORKSPACES",
+    "EDITION_WORKSPACE_IDS",
     "GLOSSARY",
     "PANEL_MODES",
     "PANEL_MODE_IDS",
     "REQUIRED_GLOSSARY_IDS",
     "SUPPORTED_ALERT_TYPES",
+    "TERMINAL_ALLOWED_ROUTE_ROOTS",
+    "VIEWER_DENIED_ROUTE_ROOTS",
+    "VIEWER_EDITION_WORKSPACE",
     "VIEWER_PANEL_MODE",
     "WORKSPACE_PRESETS",
     "WORKSPACE_PRESET_IDS",
     "build_terminal_ux_payload",
     "evaluate_alert_rules",
+    "get_edition_workspace",
     "get_glossary_entry",
     "get_workspace_preset",
+    "is_route_allowed_in_edition",
+    "list_edition_workspaces",
     "list_glossary",
     "list_panel_modes",
     "list_workspace_presets",

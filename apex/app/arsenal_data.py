@@ -21,11 +21,13 @@ Architecture & Contracts (AGENTS.md / docs/GROUND_TRUTH.md):
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import importlib
 import json
 import math
 import re
+import stat as _stat
 import threading
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -3153,18 +3155,32 @@ def _sanitize_json(obj: Any, *, key_hint: str = "") -> Any:
     return _scrub_string(str(obj))
 
 
-def _canonical_sha256(obj: Any) -> str:
-    raw = json.dumps(_sanitize_json(obj), sort_keys=True, separators=(",", ":"), allow_nan=False)
+def _canonical_sha256(obj: Any, *, presanitized: bool = False) -> str:
+    raw = json.dumps(obj if presanitized else _sanitize_json(obj), sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+_LINE_COUNT_CACHE: Dict[str, Tuple[Tuple[int, int, int], int]] = {}
+
+
 def _count_file_lines(path: Path) -> Tuple[bool, int]:
-    """Check whether ``path`` is a regular file on disk and count its lines safely."""
+    """Check whether ``path`` is a regular file on disk and count its lines safely.
+
+    Wave 40-K: the ~120 catalog files are re-counted only when their ``(size, mtime_ns, ctime_ns)`` changed, so a warm
+    rebuild stats instead of re-reading every engine source file.
+    """
     try:
-        if not path.is_file():
+        st = path.stat()
+        if not _stat.S_ISREG(st.st_mode):
             return False, 0
+        sig = (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        key = str(path)
+        hit = _LINE_COUNT_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            return True, hit[1]
         with path.open("rb") as fh:
             count = sum(1 for _ in fh)
+        _LINE_COUNT_CACHE[key] = (sig, int(count))
         return True, int(count)
     except OSError:
         return False, 0
@@ -3353,6 +3369,23 @@ _BRIDGE_LOCK = threading.Lock()
 _BRIDGE_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
 
 
+def _single_flight(fn: Any) -> Any:
+    """Serialize a loader whose first call is a multi-second deterministic simulation.
+
+    The app's boot-time warm-up thread and the first web request used to compute the same bridge twice in parallel
+    (each slowed ~2x by the GIL); a second caller now waits for the first and is served from ``_BRIDGE_CACHE``.
+    """
+    lock = threading.Lock()
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        with lock:
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+@_single_flight
 def _load_prime_stack_payload() -> Dict[str, Any]:
     try:
         mod = importlib.import_module("apex.fund.apex_prime_superstack")
@@ -3386,6 +3419,7 @@ def _load_prime_stack_payload() -> Dict[str, Any]:
         }
 
 
+@_single_flight
 def _load_benchmark_cert_payload() -> Dict[str, Any]:
     try:
         mod = importlib.import_module("apex.fund.benchmark_certifier")
@@ -3421,6 +3455,7 @@ def _load_benchmark_cert_payload() -> Dict[str, Any]:
         }
 
 
+@_single_flight
 def _load_total_system_payload() -> Dict[str, Any]:
     """Read-only bridge to Wave 15 12-Pillar Total-System Orchestrator (fast 730d 5-profile summary)."""
     try:
@@ -3537,6 +3572,7 @@ def _load_total_system_payload() -> Dict[str, Any]:
         }
 
 
+@_single_flight
 def _load_wave16_guardrails_payload() -> Dict[str, Any]:
     """Read-only bridge to all 8 Wave 16A/16B Systemic Scale & Archaeology Guardrail summaries."""
     specs = (
@@ -4102,7 +4138,8 @@ def build_arsenal_payload(
     }
 
     clean = _sanitize_json(payload)
-    clean["payload_sha256"] = _canonical_sha256(clean)
+    # ``clean`` already went through ``_sanitize_json`` (idempotent), so hashing it again would only repeat the pass.
+    clean["payload_sha256"] = _canonical_sha256(clean, presanitized=True)
     # Enforce strict RFC-8259 compliance (rejects NaN / Infinity)
     json.dumps(clean, allow_nan=False)
     return clean
