@@ -7,27 +7,30 @@
   const BPS_SCALE = 10000;
   const DEFAULT_BENCHMARKS = [10000, 50000, 250000];
 
-  /* Exact APEX Terminal v2 palette defaults (matching apex/app/static/v2/app.css). */
+  /* Obsidian fallbacks for headless rendering and shells without theme tokens. */
   const THEME = {
-    bg: "#060706",
-    card: "#0d0f0d",
-    raise: "#111410",
-    line: "#1f241d",
-    edge: "#272d24",
-    text: "#e4e9dc",
-    text2: "#c9d1c0",
-    soft: "#a3ad9b",
-    muted: "#8d9686",
-    acid: "#d6fb3e",
-    askLine: "#ff5b6b",
-    down: "#ff8a94",
+    bg: "#07080a",
+    card: "#0d0f13",
+    raise: "#13161c",
+    line: "#1f242e",
+    edge: "#2b313e",
+    text: "#f4f5f7",
+    text2: "#cfd4dc",
+    soft: "#9ca3b0",
+    muted: "#8e96a4",
+    acid: "#34d399",
+    up: "#34d399",
+    accent: "#ff6a2b",
+    cyan: "#38e8d6",
+    askLine: "#ff7080",
+    down: "#ff7080",
     danger: "#ff4f5e",
     warn: "#ffcf70",
     info: "#9cc3ff",
-    bidGradTop: "rgba(214, 251, 62, 0.28)",
-    bidGradBottom: "rgba(214, 251, 62, 0.02)",
-    askGradTop: "rgba(255, 91, 107, 0.28)",
-    askGradBottom: "rgba(255, 91, 107, 0.02)",
+    bidGradTop: "rgba(52, 211, 153, 0.28)",
+    bidGradBottom: "rgba(52, 211, 153, 0.02)",
+    askGradTop: "rgba(255, 112, 128, 0.28)",
+    askGradBottom: "rgba(255, 112, 128, 0.02)",
     fontSans: '"Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
     fontMono: '"JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
     fontNum: '"Archivo", "Bahnschrift", "DIN Alternate", "Inter", system-ui, sans-serif',
@@ -96,6 +99,63 @@
     if (!(total > 0) || !Number.isFinite(total)) return 0;
     const raw = (bSum - aSum) / total;
     return Math.max(-1, Math.min(1, raw));
+  }
+
+  function uncrossedMid(bids, asks) {
+    if (!bids.length || !asks.length || bids[0][0] >= asks[0][0]) return null;
+    return bids[0][0] + (asks[0][0] - bids[0][0]) / 2;
+  }
+
+  function microprice(bids, asks, mid) {
+    if (mid === null) return { mid: null, microPrice: null, skewBps: null };
+    const [bid, bidSize] = bids[0];
+    const [ask, askSize] = asks[0];
+    const scale = Math.max(bidSize, askSize);
+    const bidWeight = bidSize / scale;
+    const askWeight = askSize / scale;
+    const px = mid + ((ask - bid) / 2) * ((bidWeight - askWeight) / (bidWeight + askWeight));
+    return { mid, microPrice: px, skewBps: ((px - mid) / mid) * BPS_SCALE };
+  }
+
+  /** Size-weighted price inside the spread. Missing, locked and crossed books are unavailable. */
+  function computeMicroprice(bids, asks) {
+    const bidLevels = sanitizeSide(bids, true);
+    const askLevels = sanitizeSide(asks, false);
+    return microprice(bidLevels, askLevels, uncrossedMid(bidLevels, askLevels));
+  }
+
+  function rangeImbalance(bids, asks, mid, depthBps) {
+    const topImbalance = mid === null ? null : computeObi(bids, asks, 1);
+    const summarize = (levels, limit, side) => {
+      let total = 0, wall = null;
+      for (const [px, sz] of levels) {
+        if (side * (px - limit) > 0) break;
+        const usd = px * sz;
+        total += usd;
+        if (!wall || usd > wall.usd) wall = { px, usd, distanceBps: (Math.abs(px - mid) / mid) * BPS_SCALE };
+      }
+      return Number.isFinite(total) ? { total, wall } : { total: null, wall: null };
+    };
+    if (mid === null || !Number.isFinite(depthBps) || depthBps < 0) {
+      return { topImbalance, depthImbalance: null, bidDepthUsd: 0, askDepthUsd: 0, largestBidWall: null, largestAskWall: null };
+    }
+    const range = mid * (depthBps / BPS_SCALE);
+    const bid = summarize(bids, mid - range, -1);
+    const ask = summarize(asks, mid + range, 1);
+    const scale = Math.max(bid.total, ask.total);
+    const b = bid.total / scale, a = ask.total / scale;
+    const depthImbalance = bid.total === null || ask.total === null ? null : scale > 0 ? (b - a) / (b + a) : 0;
+    return {
+      topImbalance, depthImbalance, bidDepthUsd: bid.total, askDepthUsd: ask.total,
+      largestBidWall: bid.wall, largestAskWall: ask.wall,
+    };
+  }
+
+  /** Top-of-book size imbalance and notional imbalance within a symmetric band around mid. */
+  function computeOrderbookImbalance(bids, asks, depthBps = 25) {
+    const bidLevels = sanitizeSide(bids, true);
+    const askLevels = sanitizeSide(asks, false);
+    return rangeImbalance(bidLevels, askLevels, uncrossedMid(bidLevels, askLevels), depthBps);
   }
 
   function walkSide(levels, sizeUsd, side, mid) {
@@ -210,6 +270,7 @@
     const obi1 = computeObi(bids, asks, 1);
     const obi5 = computeObi(bids, asks, 5);
     const obi20 = computeObi(bids, asks, 20);
+    const validMid = uncrossedMid(bids, asks);
 
     const bidPoints = [];
     let cumBidSz = 0;
@@ -344,6 +405,8 @@
       spreadBp: spreadBp,
       crossed: crossed,
       microPrice: microPrice,
+      microstructure: microprice(bids, asks, validMid),
+      rangeImbalance: rangeImbalance(bids, asks, validMid, 25),
       obi1: obi1,
       obi5: obi5,
       obi20: obi20,
@@ -455,10 +518,12 @@
     return sign + "$" + a.toFixed(0);
   }
 
-  function fmtBp(v, signed) {
+  const USD_EXACT = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+
+  function fmtBp(v, signed, digits = 1) {
     if (typeof v !== "number" || !Number.isFinite(v)) return "--";
     const prefix = signed && v > 0 ? "+" : "";
-    return prefix + v.toFixed(1) + " bp";
+    return prefix + v.toFixed(digits) + " bp";
   }
 
   function fmtObi(v) {
@@ -469,9 +534,10 @@
 
   function resolveTheme(el) {
     const t = Object.assign({}, THEME);
-    if (typeof root.getComputedStyle === "function" && el && el.nodeType === 1) {
+    const themeRoot = typeof document === "undefined" ? null : document.documentElement;
+    if (typeof root.getComputedStyle === "function" && (themeRoot || el?.nodeType === 1)) {
       try {
-        const cs = root.getComputedStyle(el);
+        const cs = root.getComputedStyle(themeRoot || el);
         const pick = function (prop, fallback) {
           const v = cs.getPropertyValue(prop);
           return v && v.trim() ? v.trim() : fallback;
@@ -485,11 +551,21 @@
         t.text2 = pick("--text2", t.text2);
         t.soft = pick("--soft", t.soft);
         t.muted = pick("--muted", t.muted);
-        t.acid = pick("--acid", t.acid);
+        t.accent = pick("--accent", pick("--acid", t.accent));
+        t.up = pick("--up", t.up);
+        t.acid = t.up;
         t.down = pick("--down", t.down);
+        t.askLine = t.down;
+        t.cyan = pick("--cyan", t.cyan);
         t.danger = pick("--danger", t.danger);
         t.warn = pick("--warn", t.warn);
         t.info = pick("--info", t.info);
+        // Style tokens are passed directly to Canvas, including non-hex CSS colors.
+        t.bidGradTop = t.up;
+        t.bidGradBottom = "transparent";
+        t.askGradTop = t.down;
+        t.askGradBottom = "transparent";
+        t.gradientAlpha = 0.34;
       } catch (e) {
         /* ignore style lookup errors in synthetic environments */
       }
@@ -536,9 +612,9 @@
    * Core HiDPI Canvas draw routine. Works in browser 2D contexts and mock Node contexts.
    */
   function drawCanvas(ctx, width, height, curve, hover, theme) {
-    const W = Math.max(240, width || 640);
-    const H = Math.max(200, height || 320);
-    const T = theme || THEME;
+    const W = Math.max(140, width || 640);
+    const H = Math.max(140, height || 320);
+    const T = theme ? { ...THEME, ...theme } : THEME;
 
     ctx.save();
     ctx.clearRect(0, 0, W, H);
@@ -547,16 +623,17 @@
     ctx.fillStyle = T.bg;
     ctx.fillRect(0, 0, W, H);
 
-    const padL = 56;
-    const padR = 16;
-    const headerH = 38;
-    const obiH = 28;
-    const stripH = 30;
+    const compact = W < 500;
+    const padL = compact ? 48 : 56;
+    const padR = compact ? 8 : 16;
+    const headerH = 24;
+    const obiH = 24;
+    const stripH = 32;
     const axisH = 24;
     const plotX = padL;
     const plotY = headerH + 6;
     const plotW = Math.max(80, W - padL - padR);
-    const plotH = Math.max(60, H - plotY - axisH - obiH - stripH - 12);
+    const plotH = Math.max(24, H - plotY - axisH - obiH - stripH - 12);
     const plotBottom = plotY + plotH;
 
     /* Empty state */
@@ -583,45 +660,36 @@
       return plotBottom - ratio * plotH;
     };
 
-    /* 1. Top Header Strip: bid depth, center mid/spread badge, ask depth */
-    ctx.font = "600 11.5px " + T.fontMono;
-    ctx.textBaseline = "middle";
-    ctx.textAlign = "left";
-    ctx.fillStyle = T.acid;
-    ctx.fillText("BIDS " + fmtUsdCompact(curve.bidDepthUsd), plotX, 18);
-
-    if (isFinitePos(curve.microPrice) && W >= 480) {
-      ctx.fillStyle = T.info;
-      ctx.font = "500 11px " + T.fontMono;
-      ctx.fillText("MICRO " + fmtPrice(curve.microPrice), plotX + 124, 18);
-    }
-
-    ctx.textAlign = "right";
-    ctx.font = "600 11.5px " + T.fontMono;
-    ctx.fillStyle = T.down;
-    ctx.fillText("ASKS " + fmtUsdCompact(curve.askDepthUsd), plotX + plotW, 18);
-
-    /* Center Mid / Spread Badge */
+    /* 1. Spread pill sits above the microprice and mid guides. */
     const badgeLabel = curve.crossed
       ? "CROSSED  " + fmtPrice(curve.mid) + "  " + fmtBp(curve.spreadBp, true)
       : "MID " + fmtPrice(curve.mid) + "  ·  SPR " + fmtBp(curve.spreadBp, false);
-    ctx.font = "600 11.5px " + T.fontMono;
+    ctx.font = "600 10.5px " + T.fontMono;
     const badgeTextW = ctx.measureText ? ctx.measureText(badgeLabel).width : badgeLabel.length * 7;
-    const badgeW = Math.min(plotW - 24, badgeTextW + 22);
-    const badgeH = 22;
+    const badgeW = Math.min(plotW, badgeTextW + 16);
+    const badgeH = 20;
     const badgeX = plotX + plotW / 2 - badgeW / 2;
-    const badgeY = 7;
-    roundRectPath(ctx, badgeX, badgeY, badgeW, badgeH, 11);
-    ctx.fillStyle = T.raise;
+    const badgeY = 4;
+    roundRectPath(ctx, badgeX, badgeY, badgeW, badgeH, 5);
+    ctx.fillStyle = T.card;
     ctx.fill();
-    ctx.strokeStyle = curve.crossed ? T.warn : T.edge;
+    ctx.strokeStyle = curve.crossed ? T.warn : T.accent;
     ctx.lineWidth = 1;
     ctx.stroke();
 
     ctx.fillStyle = curve.crossed ? T.warn : T.text;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(badgeLabel, plotX + plotW / 2, badgeY + badgeH / 2 + 0.5);
+    ctx.fillText(badgeLabel, plotX + plotW / 2, badgeY + badgeH / 2 + 0.5, badgeW - 10);
+    const sideLabelW = (plotW - badgeW) / 2 - 6;
+    if (sideLabelW >= 32) {
+      ctx.textAlign = "left";
+      ctx.fillStyle = T.acid;
+      ctx.fillText("BIDS " + fmtUsdCompact(curve.bidDepthUsd), plotX, 14, sideLabelW);
+      ctx.textAlign = "right";
+      ctx.fillStyle = T.down;
+      ctx.fillText("ASKS " + fmtUsdCompact(curve.askDepthUsd), plotX + plotW, 14, sideLabelW);
+    }
 
     /* 2. Horizontal Gridlines & Y-Axis Labels */
     const yTicks = 4;
@@ -644,7 +712,8 @@
     /* Center vertical Mid guide */
     const midX = xOf(curve.mid);
     ctx.save();
-    ctx.strokeStyle = "rgba(156, 195, 255, 0.28)";
+    ctx.strokeStyle = T.muted;
+    ctx.globalAlpha = 0.5;
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
     ctx.moveTo(midX, plotY);
@@ -658,7 +727,7 @@
     ctx.rect(plotX, plotY, plotW, plotH);
     ctx.clip();
 
-    /* 3. Stepped Bid Curve (Acid Lime #d6fb3e) */
+    /* 3. Stepped bid curve */
     if (curve.bidSteps.length >= 2) {
       const bidGrad = ctx.createLinearGradient(0, plotY, 0, plotBottom);
       bidGrad.addColorStop(0, T.bidGradTop);
@@ -672,7 +741,9 @@
       ctx.lineTo(xOf(curve.bidSteps[curve.bidSteps.length - 1].px), plotBottom);
       ctx.closePath();
       ctx.fillStyle = bidGrad;
+      ctx.globalAlpha = T.gradientAlpha ?? 1;
       ctx.fill();
+      ctx.globalAlpha = 1;
 
       ctx.beginPath();
       for (let i = 0; i < curve.bidSteps.length; i++) {
@@ -686,7 +757,7 @@
       ctx.stroke();
     }
 
-    /* 4. Stepped Ask Curve (Crimson #ff5b6b) */
+    /* 4. Stepped ask curve */
     if (curve.askSteps.length >= 2) {
       const askGrad = ctx.createLinearGradient(0, plotY, 0, plotBottom);
       askGrad.addColorStop(0, T.askGradTop);
@@ -700,7 +771,9 @@
       ctx.lineTo(xOf(curve.askSteps[curve.askSteps.length - 1].px), plotBottom);
       ctx.closePath();
       ctx.fillStyle = askGrad;
+      ctx.globalAlpha = T.gradientAlpha ?? 1;
       ctx.fill();
+      ctx.globalAlpha = 1;
 
       ctx.beginPath();
       for (let i = 0; i < curve.askSteps.length; i++) {
@@ -714,17 +787,66 @@
       ctx.stroke();
     }
 
-    /* 5. Interactive Crosshair & Hover Readout */
-    if (hover && typeof hover.x === "number" && hover.x >= plotX && hover.x <= plotX + plotW) {
-      const cursorPx = xMin + ((hover.x - plotX) / plotW) * xSpan;
+    /* 5. Microprice beacon, liquidity walls, and sweep readout. */
+    const micro = curve.microstructure;
+    const microPx = micro ? micro.microPrice : !curve.crossed && curve.bestBid && curve.bestAsk ? curve.microPrice : null;
+    if (isFinitePos(microPx) && microPx >= xMin && microPx <= xMax) {
+      const mx = Math.round(xOf(microPx)) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = T.cyan;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath();
+      ctx.moveTo(mx, plotY);
+      ctx.lineTo(mx, plotBottom);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = T.cyan;
+      ctx.fillRect(mx - 2, plotY, 4, 6);
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.font = "600 10px " + T.fontMono;
+      ctx.fillText("MICRO " + fmtPrice(microPx) + "  " + fmtBp(micro?.skewBps, true), mx + 6, plotY + 3, plotX + plotW - mx - 6);
+      ctx.restore();
+    }
+
+    const range = curve.rangeImbalance;
+    const walls = [];
+    for (const [wall, points, color] of [
+      [range?.largestBidWall, curve.bids, T.acid],
+      [range?.largestAskWall, curve.asks, T.askLine],
+    ]) {
+      if (!wall || wall.px < xMin || wall.px > xMax) continue;
+      const point = points.find((p) => p.px === wall.px);
+      if (!point) continue;
+      const x = xOf(wall.px), y = yOf(point.cumUsd);
+      walls.push({ ...wall, x, y });
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(x, y, 4, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    if (hover && hover.x >= plotX && hover.x <= plotX + plotW && (hover.y == null || (hover.y >= plotY && hover.y <= plotBottom))) {
+      const nearWall = walls.filter((wall) => Math.abs(hover.x - wall.x) <= 7)
+        .sort((a, b) => Math.abs(hover.x - a.x) - Math.abs(hover.x - b.x))[0];
+      const cursorPx = nearWall ? nearWall.px : xMin + ((hover.x - plotX) / plotW) * xSpan;
       const hit = lookupAtPrice(curve, cursorPx);
       if (hit) {
-        const snapX = hover.x;
+        const snapX = nearWall ? nearWall.x : hover.x;
         const snapY = yOf(hit.cumUsd);
-        const accent = hit.side === "bid" ? T.acid : hit.side === "ask" ? T.askLine : T.info;
+        const accent = hit.side === "bid" ? T.acid : hit.side === "ask" ? T.askLine : T.cyan;
+        const isBid = hit.side === "bid";
+        const level = hit.levelPx !== null && (isBid ? curve.bids : curve.asks).find((p) => p.px === hit.levelPx);
+        const wall = isBid ? range?.largestBidWall : range?.largestAskWall;
+        const isWall = level && wall?.px === level.px;
+        const slip = level?.cumSz > 0 ? (level.cumUsd / level.cumSz - curve.mid) / curve.mid
+          * (isBid ? -BPS_SCALE : BPS_SCALE) : null;
 
         ctx.save();
-        ctx.strokeStyle = "rgba(156, 195, 255, 0.45)";
+        ctx.strokeStyle = T.cyan;
+        ctx.globalAlpha = 0.55;
         ctx.lineWidth = 1;
         ctx.setLineDash([3, 3]);
         ctx.beginPath();
@@ -737,7 +859,7 @@
 
         /* Active point marker */
         ctx.beginPath();
-        ctx.arc(snapX, snapY, 4.5, 0, Math.PI * 2);
+        ctx.arc(snapX, snapY, isWall ? 6 : 4.5, 0, Math.PI * 2);
         ctx.fillStyle = T.bg;
         ctx.fill();
         ctx.strokeStyle = accent;
@@ -745,15 +867,15 @@
         ctx.stroke();
 
         /* Tooltip card inside plot bounds */
-        const tipW = 166;
-        const tipH = 62;
+        const tipW = Math.min(185, plotW - 8);
+        const tipH = 59;
         let tipX = snapX + 12;
         if (tipX + tipW > plotX + plotW - 4) tipX = snapX - tipW - 12;
         tipX = Math.max(plotX + 4, Math.min(plotX + plotW - tipW - 4, tipX));
         const tipY = Math.max(plotY + 6, Math.min(plotBottom - tipH - 6, snapY - tipH / 2));
 
-        roundRectPath(ctx, tipX, tipY, tipW, tipH, 8);
-        ctx.fillStyle = "rgba(13, 15, 13, 0.94)";
+        roundRectPath(ctx, tipX, tipY, tipW, tipH, 3);
+        ctx.fillStyle = T.card;
         ctx.fill();
         ctx.strokeStyle = accent;
         ctx.lineWidth = 1;
@@ -763,14 +885,17 @@
         ctx.textBaseline = "top";
         ctx.font = "700 10.5px " + T.fontMono;
         ctx.fillStyle = accent;
-        const sideLabel = hit.side === "bid" ? "BID DEPTH" : hit.side === "ask" ? "ASK DEPTH" : "INSIDE SPREAD";
-        ctx.fillText(sideLabel, tipX + 10, tipY + 8);
+        const sideLabel = level ? (isBid ? "BID" : "ASK") + (isWall ? " LIQUIDITY WALL" : " DEPTH") : "INSIDE SPREAD";
+        const textW = tipW - 20;
+        ctx.fillText(sideLabel, tipX + 10, tipY + 6, textW);
 
         ctx.font = "500 11px " + T.fontMono;
         ctx.fillStyle = T.text;
-        ctx.fillText("PX   " + fmtPrice(hit.px), tipX + 10, tipY + 24);
+        const priceLabel = "PX   " + fmtPrice(level ? level.px : hit.px);
+        ctx.fillText(priceLabel + (isWall ? "  " + fmtBp(wall.distanceBps, false) : ""), tipX + 10, tipY + 19, textW);
         ctx.fillStyle = T.text2;
-        ctx.fillText("CUM  " + fmtUsdCompact(hit.cumUsd) + " (" + fmtBp(hit.distBp, true) + ")", tipX + 10, tipY + 41);
+        ctx.fillText("CUM  " + USD_EXACT.format(hit.cumUsd), tipX + 10, tipY + 32, textW);
+        ctx.fillText("SLIP " + fmtBp(slip, true, 2), tipX + 10, tipY + 45, textW);
       }
     }
 
@@ -781,37 +906,38 @@
     ctx.font = "500 10.5px " + T.fontMono;
     ctx.fillStyle = T.muted;
     ctx.textBaseline = "middle";
-    const xFracs = [0.08, 0.28, 0.5, 0.72, 0.92];
+    const xFracs = compact ? [0.12, 0.5, 0.88] : [0.08, 0.28, 0.5, 0.72, 0.92];
     for (let i = 0; i < xFracs.length; i++) {
       const f = xFracs[i];
       const tx = plotX + f * plotW;
       const tpx = xMin + f * xSpan;
       ctx.textAlign = "center";
-      ctx.fillStyle = i === 2 ? T.info : T.muted;
-      ctx.fillText(fmtPrice(tpx), tx, xTickY);
+      ctx.fillStyle = f === 0.5 ? T.cyan : T.muted;
+      ctx.fillText(fmtPrice(tpx), tx, xTickY, plotW * (compact ? 0.25 : 0.16));
     }
 
     /* 7. Order-Book Imbalance (OBI) Bar */
     const obiY = plotBottom + axisH + 4;
     const obiBarH = 8;
     const obiBarY = obiY + 9;
-    const obiLabelW = 74;
-    const obiValW = 68;
+    const useRange = Number.isFinite(range?.depthImbalance);
+    const obiLabelW = compact ? 68 : 92;
+    const obiValW = compact ? 48 : 64;
     const trackX = plotX + obiLabelW;
-    const trackW = Math.max(60, plotW - obiLabelW - obiValW);
+    const trackW = Math.max(0, plotW - obiLabelW - obiValW);
     const centerX = trackX + trackW / 2;
 
     ctx.font = "600 10.5px " + T.fontMono;
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     ctx.fillStyle = T.soft;
-    ctx.fillText("OBI (L5)", plotX, obiBarY + obiBarH / 2);
+    ctx.fillText(useRange ? "OBI ±25 bp" : "OBI (L5)", plotX, obiBarY + obiBarH / 2, obiLabelW - 4);
 
     roundRectPath(ctx, trackX, obiBarY, trackW, obiBarH, 4);
     ctx.fillStyle = T.line;
     ctx.fill();
 
-    const obiVal = Math.max(-1, Math.min(1, curve.obi5 || 0));
+    const obiVal = useRange ? range.depthImbalance : Math.max(-1, Math.min(1, curve.obi5 || 0));
     const fillW = Math.abs(obiVal) * (trackW / 2);
     if (fillW >= 1) {
       const fx = obiVal >= 0 ? centerX : centerX - fillW;
@@ -832,12 +958,12 @@
     const stripY = obiY + obiH + 4;
     const items = curve.impact || [];
     if (items.length) {
-      const gap = 8;
-      const cellW = Math.max(60, (plotW - gap * (items.length - 1)) / items.length);
+      const gap = Math.min(8, plotW / (items.length * 2));
+      const cellW = (plotW - gap * (items.length - 1)) / items.length;
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
         const cx = plotX + i * (cellW + gap);
-        roundRectPath(ctx, cx, stripY, cellW, stripH - 4, 6);
+        roundRectPath(ctx, cx, stripY, cellW, stripH - 4, 2);
         ctx.fillStyle = T.raise;
         ctx.fill();
         ctx.strokeStyle = T.line;
@@ -849,16 +975,17 @@
         const isPartial = (it.buy && it.buy.partial) || (it.sell && it.sell.partial);
 
         ctx.textBaseline = "middle";
-        ctx.textAlign = "left";
+        ctx.textAlign = cellW < 158 ? "center" : "left";
         ctx.font = "700 10.5px " + T.fontMono;
         ctx.fillStyle = isPartial ? T.warn : T.text;
-        ctx.fillText(fmtUsdCompact(it.sizeUsd), cx + 8, stripY + (stripH - 4) / 2);
-
-        ctx.textAlign = "right";
+        const stacked = cellW < 158;
+        const labelX = cx + (stacked ? cellW / 2 : 8);
+        ctx.fillText(fmtUsdCompact(it.sizeUsd), labelX, stripY + (stacked ? 7 : 14), stacked ? cellW - 4 : 47);
+        ctx.textAlign = stacked ? "center" : "right";
         ctx.font = "500 10px " + T.fontMono;
         ctx.fillStyle = T.text2;
         const summary = "B " + bSlip + " / S " + sSlip;
-        ctx.fillText(summary, cx + cellW - 8, stripY + (stripH - 4) / 2);
+        ctx.fillText(summary, cx + (stacked ? cellW / 2 : cellW - 8), stripY + (stacked ? 20 : 14), cellW - (stacked ? 4 : 60));
       }
     }
 
@@ -880,7 +1007,7 @@
     } else if (target && doc && typeof doc.createElement === "function") {
       canvas = doc.createElement("canvas");
       canvas.style.width = "100%";
-      canvas.style.height = (opts.height || 320) + "px";
+      canvas.style.height = (opts.height || target.clientHeight || 320) + "px";
       canvas.style.display = "block";
       target.appendChild(canvas);
       ownsCanvas = true;
@@ -934,21 +1061,31 @@
     }
 
     let resizeObserver = null;
+    let themeObserver = null;
     if (canvas && typeof canvas.addEventListener === "function") {
       canvas.addEventListener("pointermove", onPointerMove);
-      canvas.addEventListener("mousemove", onPointerMove);
+      if (!root.PointerEvent) canvas.addEventListener("mousemove", onPointerMove);
       canvas.addEventListener("pointerleave", onPointerLeave);
-      canvas.addEventListener("mouseleave", onPointerLeave);
+      if (!root.PointerEvent) canvas.addEventListener("mouseleave", onPointerLeave);
     }
     if (canvas && typeof root.ResizeObserver === "function") {
       try {
         resizeObserver = new root.ResizeObserver(function () {
-          redraw();
+          if (canvas.isConnected === false) {
+            resizeObserver.disconnect();
+            themeObserver?.disconnect();
+          } else {
+            redraw();
+          }
         });
         resizeObserver.observe(canvas);
       } catch (e) {
         resizeObserver = null;
       }
+    }
+    if (canvas && doc?.documentElement && typeof root.MutationObserver === "function") {
+      themeObserver = new root.MutationObserver(redraw);
+      themeObserver.observe(doc.documentElement, { attributes: true, attributeFilter: ["data-theme", "class", "style"] });
     }
 
     if (opts.data) {
@@ -979,6 +1116,7 @@
         if (resizeObserver && typeof resizeObserver.disconnect === "function") {
           resizeObserver.disconnect();
         }
+        themeObserver?.disconnect();
         if (ownsCanvas && canvas && canvas.parentNode && typeof canvas.parentNode.removeChild === "function") {
           canvas.parentNode.removeChild(canvas);
         }
@@ -990,6 +1128,8 @@
     version: "1.0.0",
     THEME: THEME,
     computeCurve: computeCurve,
+    computeMicroprice: computeMicroprice,
+    computeOrderbookImbalance: computeOrderbookImbalance,
     lookupAtPrice: lookupAtPrice,
     drawCanvas: drawCanvas,
     mount: mount,
