@@ -308,7 +308,7 @@ def test_weather_fallback_and_unified_dry_run(tmp_path):
 
 @pytest.mark.parametrize(("fail", "expected"), [
     (suite.RecorderError("HTTP_402", "payment required"), "UNAVAILABLE_HTTP_402"),
-    (HTTPError("https://api.llama.fi/emissions", 500, "server error", {}, None), "UNAVAILABLE_HTTP_500"),
+    (HTTPError("https://api.llama.fi/emissions", 402, "payment required", {}, None), "UNAVAILABLE_HTTP_402"),
     (suite.RecorderError("TIMEOUT", "socket timed out"), "UNAVAILABLE_TIMEOUT"),
     (TimeoutError("shared budget expired"), "UNAVAILABLE_TIMEOUT"),
 ])

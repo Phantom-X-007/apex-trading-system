@@ -896,6 +896,8 @@ def default_public_transport(
     except TimeoutError:
         raise RecorderError("TIMEOUT", f"Request timed out for {redact_url(target_url)}") from None
     except (urllib.error.URLError, OSError) as exc:
+        if isinstance(getattr(exc, "reason", None), TimeoutError):
+            raise RecorderError("TIMEOUT", f"Request timed out for {redact_url(target_url)}") from None
         raise RecorderError("NETWORK_ERROR", f"Network failure: {type(exc).__name__}") from None
     with resp:
         raw = _read_http_body_bounded(resp)
@@ -3972,7 +3974,7 @@ def record_ground_truth_and_flows(
             required_ok["defillama_emissions"] = True
             emissions_source_status = "OK"
     except RecorderError as exc:
-        unavailable = exc.code in {"TIMEOUT", "NETWORK_ERROR"} or exc.code.startswith("HTTP_")
+        unavailable = exc.code in {"HTTP_402", "TIMEOUT"}
         if unavailable and not isinstance(exc, (RecorderSecurityError, RecorderDataError)):
             emissions_unavailable = True
             emissions_source_status = f"UNAVAILABLE_{exc.code}"
