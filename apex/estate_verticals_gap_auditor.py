@@ -1,7 +1,12 @@
 """APEX Wave 35-A (Pure Lane A): Complete Estate Pillar, Engine, Data & Profit-Vertical Coverage-vs-Gap Master Auditor.
 
 One brutally honest, machine-verified answer to: "which pillars, engines, local datasets and profit
-verticals have we covered, and which did we miss or under-exploit?" - ready for Control Center ``21.15.0``.
+verticals have we covered, and which did we miss or under-exploit?" - ready for Control Center ``22.1.0``.
+
+Wave 41-F capstone: every Wave 40-41 engine is cited on the pillar it serves, and the 13 sealed Wave 40-41 snapshots
+(refresh Stages 27-39) count as state evidence only when their own SHA-256 seal verifies. A missed frontier (F01-F08) is
+credited as built only when the sealed Wave 40-B snapshot proves its engine ran and its causal prefix proof passed; its
+real-data evidence, edge status and the external prerequisites that remain are reported beside the credit.
 
 What is verified mechanically (never asserted from prose alone):
   * Engines: every engine module a pillar cites is looked up inside the repository and parsed with
@@ -58,7 +63,8 @@ LIVE_ORDER_CAPABLE: bool = False
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 SCHEMA: str = "apex.estate_verticals_gap_audit.v1"
 WAVE: str = "35-A"
-TARGET_CONTROL_CENTER_VERSION: str = "21.15.0"
+TARGET_CONTROL_CENTER_VERSION: str = "22.1.0"
+CAPSTONE_WAVE: str = "41-F"
 
 STATUS_LIVE_CAPABLE_DISARMED: str = "LIVE_CAPABLE_DISARMED"
 STATUS_COVERED_REAL_DATA_VERIFIED: str = "COVERED_REAL_DATA_VERIFIED"
@@ -610,6 +616,161 @@ _STATE_ARTIFACTS: Tuple[Tuple[str, str], ...] = (
 )
 
 
+# Wave 41-F: the 13 sealed Wave 40-41 engine snapshots (refresh Stages 27-39): (key, file, schema, engine, pillars served).
+_FRONTIER_ENGINE_SNAPSHOTS: Tuple[Tuple[str, str, str, str, Tuple[str, ...]], ...] = (
+    ("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1",
+     "apex/atomic_flash_loan_engine.py", ("P08", "P09")),
+    ("shizu_plus_alpha_lab", "shizu_plus_alpha_lab.json", "apex.shizu_plus_alpha_lab.v1", "apex/shizu_plus_alpha_lab.py", ("P02",)),
+    ("nextgen_zero_cap_infra_kit", "nextgen_zero_cap_infra_kit.json", "apex.nextgen_zero_cap_infra_kit.v1",
+     "apex/nextgen_zero_cap_infra_kit.py", ("P08", "P09")),
+    ("detective_file_h1_h16", "detective_file_h1_h16.json", "apex.detective_file_h1_h16.v1",
+     "apex/detective_file_h1_h16_engine.py", ("P03", "P12", "P15")),
+    ("missed_frontiers_f01_f08", "missed_frontiers_f01_f08.json", "apex.missed_frontiers_f01_f08.v1",
+     "apex/missed_frontiers_f01_f08_engine.py", ()),
+    ("sweep_14c_closure", "sweep_14c_closure.json", "apex.sweep_14c_closure.v1", "apex/sweep_14c_closure_engine.py", ("P01", "P16")),
+    ("meme_m7_m10_expansion", "meme_m7_m10_expansion.json", "apex.meme_m7_m10_expansion.v1",
+     "apex/meme_desk/m7_m10_expansion_engine.py", ("P12",)),
+    ("hl_kalman_statarb", "hl_kalman_statarb.json", "apex.hl_tradable_kalman_statarb.v1", "apex/hl_tradable_kalman_statarb.py", ("P14",)),
+    ("prediction_weather_live_edge", "prediction_weather_live_edge.json", "apex.prediction_weather_live_edge.v1",
+     "apex/prediction_weather_live_edge.py", ("P11",)),
+    ("frontier_ml_ensemble", "frontier_ml_ensemble.json", "apex.frontier_ml_ensemble.v1", "apex/ensemble/frontier_meta_ensemble.py", ("P13",)),
+    ("mt5_demo_desk", "mt5_demo_desk.json", "apex.mt5_demo_desk.v1", "apex/mt5_demo_desk.py", ("P06",)),
+    ("intafaced_mm_desk", "intafaced_mm_desk.json", "apex.intafaced_mm_desk.v1", "apex/desk/intafaced_mm_engine.py", ("P07", "P10")),
+    ("cross_desk_alpha_bridge", "cross_desk_alpha_bridge.json", "apex.cross_desk_alpha_bridge.v1", "apex/cross_desk_alpha_bridge.py", ("P13",)),
+)
+_SEALED_EVIDENCE_FILES: Dict[str, str] = {fname: key for key, fname, _schema, _engine, _p in _FRONTIER_ENGINE_SNAPSHOTS}
+_FRONTIER_SNAPSHOT_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+_SUMMARY_TOP_BOOLS: Tuple[str, ...] = ("all_primitives_verified", "three_plane_isolated", "mt5_demo_only", "mt5_live_execution_blocked",
+                                       "meme_desk_live_armed", "is_live_data", "terminal_edition_visible")
+
+
+def _seal_verified(obj: Mapping[str, Any]) -> bool:
+    """SHA-256 over the sorted compact JSON body equals ``snapshot_sha256`` (the Stage 27-39 seal). Never raises."""
+    claimed = obj.get("snapshot_sha256")
+    if not isinstance(claimed, str) or len(claimed) != 64:
+        return False
+    body = {k: v for k, v in obj.items() if k != "snapshot_sha256"}
+    for ascii_only in (True, False):
+        try:
+            digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=ascii_only,
+                                               allow_nan=False).encode("utf-8")).hexdigest()
+        except (TypeError, ValueError):
+            continue
+        if hmac.compare_digest(digest, claimed):
+            return True
+    return False
+
+
+def _frontier_records(obj: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for rec in obj.get("frontiers") or []:
+        if not isinstance(rec, Mapping) or not _safe_token(rec.get("frontier_id")):
+            continue
+        verdict = rec.get("verdict") if isinstance(rec.get("verdict"), Mapping) else {}
+        sharpe = _dec(verdict.get("oos_net_sharpe"))
+        out[str(rec["frontier_id"])] = {
+            "built": rec.get("built") is True,
+            "causal_proof_passed": rec.get("causal_proof_passed") is True,
+            "real_data_backtested": rec.get("real_data_backtested") is True,
+            "real_data_premise_tested": rec.get("real_data_premise_tested") is True,
+            "evidence_class": _safe_token(rec.get("evidence_class")),
+            "edge_status": _safe_token(verdict.get("edge_status")),
+            "oos_net_sharpe": _q2(sharpe) if sharpe is not None else None,
+        }
+    return out
+
+
+def _summarize_frontier_snapshot(key: str, obj: Mapping[str, Any]) -> Dict[str, Any]:
+    """Whitelisted ints, booleans and safe tokens only (never free text)."""
+    s: Dict[str, Any] = {}
+    origin = _safe_token(obj.get("data_origin"))
+    if origin:
+        s["data_origin"] = origin
+    summ = obj.get("summary") if isinstance(obj.get("summary"), Mapping) else {}
+    for name, value in sorted(summ.items()):
+        if len(s) >= 18 or not _safe_token(str(name)):
+            continue
+        if isinstance(value, bool) or (isinstance(value, int) and not isinstance(value, bool)):
+            s[str(name)[:48]] = value
+        elif name in ("edge_status", "weather_status") and _safe_token(value):
+            s[str(name)] = _safe_token(value)
+    for name in _SUMMARY_TOP_BOOLS:
+        if isinstance(obj.get(name), bool):
+            s[name] = obj[name]
+    if key == "missed_frontiers_f01_f08":
+        s["frontiers"] = _frontier_records(obj)
+    return s
+
+
+def load_frontier_engine_snapshots(state_dir: Optional[Path]) -> Dict[str, Dict[str, Any]]:
+    """Read the 13 Wave 40-41 snapshots. Each -> {status: absent|sealed|unsealed|corrupt|too_large, summary, ...}."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, fname, schema, engine, pillars in _FRONTIER_ENGINE_SNAPSHOTS:
+        entry: Dict[str, Any] = {"key": key, "artifact": f"state/{fname}", "engine": _logical_name(engine), "pillars": list(pillars),
+                                 "status": "absent", "seal_verified": False, "summary": {}}
+        path = _safe_state_path(state_dir, fname) if state_dir is not None else None
+        try:
+            st = path.stat() if path is not None and path.is_file() else None
+        except OSError:
+            st = None
+        if st is not None and st.st_size > MAX_STATE_JSON_BYTES:
+            entry["status"] = "too_large"
+        elif st is not None and path is not None:
+            cache_key = (str(path), st.st_mtime_ns, st.st_size)
+            cached = _FRONTIER_SNAPSHOT_CACHE.get(cache_key)
+            if cached is None:
+                text = _read_text_bounded(path, MAX_STATE_JSON_BYTES)
+                try:
+                    obj = _strict_json_loads(text) if text is not None else None
+                except (ValueError, RecursionError):
+                    obj = None
+                cached = {"status": "corrupt", "seal_verified": False, "summary": {}}
+                if isinstance(obj, Mapping):
+                    posture_ok = (obj.get("schema") == schema and obj.get("paper_shadow_only") is True
+                                  and obj.get("live_order_capable") is False)
+                    sealed = posture_ok and _seal_verified(obj)
+                    cached = {"status": "sealed" if sealed else "unsealed", "seal_verified": sealed,
+                              "summary": _summarize_frontier_snapshot(key, obj) if sealed else {}}
+                if len(_FRONTIER_SNAPSHOT_CACHE) > 256:
+                    _FRONTIER_SNAPSHOT_CACHE.clear()
+                _FRONTIER_SNAPSHOT_CACHE[cache_key] = cached
+            entry.update(status=cached["status"], seal_verified=cached["seal_verified"], summary=dict(cached["summary"]))
+        out[key] = entry
+    return out
+
+
+def _evidence_present(state_dir: Optional[Path], rel: str, sealed: Mapping[str, Mapping[str, Any]]) -> bool:
+    """Existence for the classic evidence names; a verified seal for the 13 Wave 40-41 snapshots."""
+    key = _SEALED_EVIDENCE_FILES.get(rel)
+    if key is not None:
+        return bool((sealed.get(key) or {}).get("seal_verified"))
+    return _state_exists(state_dir, rel)
+
+
+def _ml_feature_store_domain_map(root: Path) -> Dict[str, str]:
+    """dataset key -> feature family, read from the feature store's ``DATA_LAKE_DOMAIN_SPECS`` literal by AST (never imported)."""
+    text = _read_text_bounded(root / "apex" / "features" / "frontier_feature_store.py")
+    if text is None:
+        return {}
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return {}
+    for node in tree.body:
+        target = node.target if isinstance(node, ast.AnnAssign) else (node.targets[0] if isinstance(node, ast.Assign) and node.targets else None)
+        if isinstance(target, ast.Name) and target.id == "DATA_LAKE_DOMAIN_SPECS" and node.value is not None:
+            try:
+                specs = ast.literal_eval(node.value)
+            except (ValueError, SyntaxError):
+                return {}
+            out: Dict[str, str] = {}
+            for row in specs if isinstance(specs, tuple) else ():
+                if isinstance(row, tuple) and len(row) == 3 and all(isinstance(x, str) for x in row) and _safe_token(row[2]):
+                    out[row[0]] = row[2]
+            return out
+    return {}
+
+
 def _get(obj: Any, *path: str) -> Any:
     cur = obj
     for key in path:
@@ -875,9 +1036,9 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_LIVE_CAPABLE_DISARMED, "1.80",
         ("apex/strategies/funding_mechanics.py", "apex/strategies/funding_persistence.py", "apex/carry.py", "apex/carry_timing.py",
          "apex/carry_sameday_and_glide_study.py", "apex/fade_forward.py", "apex/fade_cross_only.py", "apex/vol_band.py",
-         "apex/band_sizing.py", "apex/hl_edge.py", "apex/fund/ma_trend.py"),
+         "apex/band_sizing.py", "apex/hl_edge.py", "apex/fund/ma_trend.py", "apex/sweep_14c_closure_engine.py"),
         _LIVE_CORE, ("live_hl", "funding", "funding_raw", "archive/futures_um"),
-        ("fleet_live_audit.json", "master_fund_ab.json", "universal_strategy_registry.json", "paper"),
+        ("fleet_live_audit.json", "master_fund_ab.json", "universal_strategy_registry.json", "paper", "sweep_14c_closure.json"),
         "The only pillar with a complete live path in code: order gate, idempotent client ids, exchange-side stops, reconciliation and in-flight "
         "tracking, plus registered carry, band-trend and weekend-fade books running forward on paper. Costs, funding and rounding are modelled.",
         "Mainnet ships disarmed (arming is the owner's act) and every order-management switch ships OFF, so nothing here has earned live money. "
@@ -888,9 +1049,10 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_BUILT_BUT_UNDER_EXPLOITED, "1.60",
         ("apex/alpha/intraday_breadth_engine.py", "apex/alpha/asia_breakout.py", "apex/alpha/fast_hull.py", "apex/alpha/frama_regime.py",
          "apex/alpha/trend_vt.py", "apex/scalp1m.py", "apex/deep1m.py", "apex/m1search.py", "apex/vwap_ema.py", "apex/lvn_reject.py",
-         "apex/smc.py", "apex/strategies/microstructure_alpha.py", "apex/strategies/lead_lag_micro_alpha.py"),
+         "apex/smc.py", "apex/strategies/microstructure_alpha.py", "apex/strategies/lead_lag_micro_alpha.py",
+         "apex/shizu_plus_alpha_lab.py"),
         (), ("archive/futures_um", "live_hl", "h1_fresh", "m1", "universe_ohlcv"),
-        ("paper", "paper_book_health_audit.json"),
+        ("paper", "paper_book_health_audit.json", "shizu_plus_alpha_lab.json"),
         "A wide engine family (breakouts, hull and FRAMA regimes, session and 1-minute searches) with four early paper-book sleeves ticking "
         "forward on real data, backed by the huge 30-coin, up-to-57-month 1h lake.",
         "The 30-coin, up-to-57-month 1h lake is the largest unmined asset on the PC: no single registered, fee-aware, purged walk-forward verdict "
@@ -901,9 +1063,9 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_COVERED_REAL_DATA_VERIFIED, "1.70",
         ("apex/strategies/funding_dispersion_carry.py", "apex/strategies/spot_perp_basis.py", "apex/strategies/basis_term_structure.py",
          "apex/cross_venue.py", "apex/fund/cross_venue_funding_arb_engine.py", "apex/funding_basis_engine.py", "apex/cross_exchange_edge_loophole_matrix.py",
-         "apex/cap_switch.py", "apex/detective_funding_loops.py"),
+         "apex/cap_switch.py", "apex/detective_funding_loops.py", "apex/detective_file_h1_h16_engine.py"),
         (), ("funding_raw", "binance_spot", "funding", "live_hl"),
-        ("funding_basis.json", "cross_exchange_edge_matrix.json", "paper"),
+        ("funding_basis.json", "cross_exchange_edge_matrix.json", "paper", "detective_file_h1_h16.json"),
         "Built on 888 raw funding parquets and 775 spot parquets with real measured data, a funding-basis engine and a cross-exchange edge matrix "
         "that prices every leg after fees, funding and rounding.",
         "Coverage is evidence of research, not of income: only Hyperliquid and Binance spot legs are reachable from this PC, so other venue legs "
@@ -940,9 +1102,10 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_COVERED_REAL_DATA_VERIFIED, "1.60",
         ("apex/hl_xyz.py", "apex/xyz_mm.py", "apex/xyz_mom.py", "apex/xyz_orb.py", "apex/strategies/hip3_weekend_gap_arb.py",
          "apex/strategies/index_rebalance_xyz.py", "apex/strategies/macro_cross_asset_alpha.py", "apex/strategies/xyz_clientele_tug.py",
-         "apex/strategies/hip3_corporate_action_guard.py", "apex/fund/xyz_shadow.py", "apex/fund/macro_shadow.py", "apex/tv_gold.py"),
+         "apex/strategies/hip3_corporate_action_guard.py", "apex/fund/xyz_shadow.py", "apex/fund/macro_shadow.py", "apex/tv_gold.py",
+         "apex/mt5_demo_desk.py"),
         (), ("xyz", "binance_tradfi", "etf", "etf_live", "live_paxg"),
-        ("xyz_orb", "paper", "universal_strategy_registry.json"),
+        ("xyz_orb", "paper", "universal_strategy_registry.json", "mt5_demo_desk.json"),
         "Real xyz, Binance TradFi and ETF history with a weekend-gap, opening-range, momentum and market-making family and a corporate-action "
         "guard; xyz opening-range and ETF macro shadows tick forward on live public feeds.",
         "Capacity is thin and weekend fades are crowded; the PAXG series is one file and the daily ETF history has no registered forward book. "
@@ -953,9 +1116,10 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_BUILT_BUT_UNDER_EXPLOITED, "1.50",
         ("apex/liq_squeeze_radar.py", "apex/liq_desk/cascade_and_radar.py", "apex/cascade_fade.py", "apex/strategies/liquidation_cascade.py",
          "apex/strategies/liq_map.py", "apex/alpha/liquidation_cascade_rebound.py", "apex/strategies/hlp_liquidation_oi_flow_alpha.py",
-         "apex/hl_depth.py", "apex/strategies/l2_depth_maker_mm_super_engine.py", "apex/adl.py", "apex/firepit_preliq_evc_engine.py"),
+         "apex/hl_depth.py", "apex/strategies/l2_depth_maker_mm_super_engine.py", "apex/adl.py", "apex/firepit_preliq_evc_engine.py",
+         "apex/desk/intafaced_mm_engine.py"),
         (), ("depth", "live_hl"),
-        ("liq_squeeze_radar.json", "liq_map", "firepit_preliq_evc.json"),
+        ("liq_squeeze_radar.json", "liq_map", "firepit_preliq_evc.json", "intafaced_mm_desk.json"),
         "A squeeze radar, cascade-fade and liquidation-map stack, an L2 depth maker engine and a pre-liquidation scanner, all running on real "
         "public liquidation and book data.",
         "The 555-coin depth lake is sampled about every fifth day, so it is a regime filter rather than a microstructure tape; a tick-level L2 "
@@ -964,9 +1128,10 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
     _pillar(
         "P08", "Solana Atomic MEV, Jito BAM 20ms & Kamino Flash (5 Native Rust Kernels)", "Solana MEV",
         STATUS_LIVE_CAPABLE_DISARMED, "1.40",
-        ("apex/strategies/solana_atomic_arb.py", "apex/fund/solana_jito_bubloo_extractor.py", "apex/fund/onchain_mev_scanner.py"),
+        ("apex/strategies/solana_atomic_arb.py", "apex/fund/solana_jito_bubloo_extractor.py", "apex/fund/onchain_mev_scanner.py",
+         "apex/atomic_flash_loan_engine.py", "apex/nextgen_zero_cap_infra_kit.py", "sol_jito_bot/alt_shredstream_adapter.mjs"),
         ("sol_jito_bot/", "meme_jito_bot/"), (),
-        ("solana_speed_stack.json", "fleet_live_audit.json"),
+        ("solana_speed_stack.json", "fleet_live_audit.json", "atomic_flash_loan_engine.json", "nextgen_zero_cap_infra_kit.json"),
         "Disarmed Solana bots with Jito tip and leader controllers, route-graph and pool-discovery engines, lending-liquidation and LST scanners, "
         "a quote-parity canary and five native Rust AMM quote kernels.",
         "Realised on-chain profit is not claimed anywhere in this audit, the Rust hot path is registered but not wired into the live loop, and "
@@ -977,9 +1142,11 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_LIVE_CAPABLE_DISARMED, "1.40",
         ("apex/strategies/flashloan_arb.py", "apex/strategies/flashloan_master_engine.py", "apex/strategies/flashloan_safety_verifier.py",
          "apex/strategies/hyperevm_arb.py", "apex/strategies/intent_rfq_solver.py", "apex/mev_profit_optimizer.py",
-         "apex/multichain_mev_venue_scorer.py", "apex/sui_ptb_zero_contract_engine.py", "apex/univ4_and_fluid_flash_engine.py"),
+         "apex/multichain_mev_venue_scorer.py", "apex/sui_ptb_zero_contract_engine.py", "apex/univ4_and_fluid_flash_engine.py",
+         "apex/atomic_flash_loan_engine.py", "apex/nextgen_zero_cap_infra_kit.py", "sui_mev_bot/gas_coin_pool_n16.mjs",
+         "hypercore_evm_arb/corewriter_async_buffer.mjs", "keepers_evm/flashblocks_timeboost_router.mjs"),
         ("mev_bot/", "hypercore_evm_arb/", "sui_mev_bot/", "keepers_evm/", "evm_hidden_edges_bot/"), (),
-        ("multichain_mev_venues.json", "fleet_live_audit.json"),
+        ("multichain_mev_venues.json", "fleet_live_audit.json", "atomic_flash_loan_engine.json", "nextgen_zero_cap_infra_kit.json"),
         "A sealed, launch-locked EVM executor and keeper set, HyperEVM and Sui bots, a flash-loan family with a safety verifier, an intent solver "
         "and five multichain Rust AMM kernels; every bot ships disarmed.",
         "No realised on-chain profit is claimed here; the extraction research found these edges small and lumpy, and each bot needs an "
@@ -990,9 +1157,9 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_PARTIAL_OFFLINE_ONLY, "1.40",
         ("apex/collateral_stacking_engine.py", "apex/treasury_yield_engine.py", "apex/desk/treasury_router.py", "apex/desk/margin_yield_optimizer.py",
          "apex/fund/portfolio_margin_recycler.py", "apex/desk/cross_venue_margin_rebalancer.py", "apex/strategies/peg_and_yield_arb.py",
-         "apex/alpha/lst_peg_yield_arb.py"),
+         "apex/alpha/lst_peg_yield_arb.py", "apex/desk/intafaced_mm_engine.py"),
         (), ("llama",),
-        ("treasury_yield.json", "composable_pod_stack.json"),
+        ("treasury_yield.json", "composable_pod_stack.json", "intafaced_mm_desk.json"),
         "A haircut-aware collateral-stacking model and a treasury yield router that rank idle margin against T-bill, staking, vault and lending "
         "yields on real public yield series.",
         "It is a model: no wallet, vault or lending account exists, Pendle fixed-rate legs have no recorder, and every yield figure is gross of "
@@ -1002,9 +1169,9 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         "P11", "Prediction Markets & Ensemble Weather Arbitrage (I2 Polymarket / Kalshi / Open-Meteo)", "Prediction markets",
         STATUS_PARTIAL_OFFLINE_ONLY, "1.20",
         ("apex/prediction_arb_engine.py", "apex/weather_markets.py", "apex/strategies/prediction_market_arb.py",
-         "apex/strategies/prediction_outcome_super_engine.py"),
+         "apex/strategies/prediction_outcome_super_engine.py", "apex/prediction_weather_live_edge.py"),
         (), (),
-        ("prediction_arb.json", "weather_markets.json"),
+        ("prediction_arb.json", "weather_markets.json", "prediction_weather_live_edge.json"),
         "Prediction-market arbitrage and an ensemble-weather model that compares forecast probabilities with market prices, with a recorder "
         "skeleton ready for live public feeds.",
         "The weather recorder runs on offline sample data rather than a live feed, no market-resolution history has been stored, and neither "
@@ -1015,9 +1182,10 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_BUILT_BUT_UNDER_EXPLOITED, "1.30",
         ("apex/meme_shield.py", "apex/meme_perps.py", "apex/meme_desk/sniper_engine.py", "apex/meme_desk/copy_grad_rot.py",
          "apex/fund/bubblemap_cluster_alpha.py", "apex/onchain_flow_engine.py", "apex/wallet_vetting_unified.py", "apex/wallet_book.py",
-         "apex/hl_wallets.py", "apex/whale_exit.py", "apex/declared_flow.py"),
+         "apex/hl_wallets.py", "apex/whale_exit.py", "apex/declared_flow.py", "apex/meme_desk/m7_m10_expansion_engine.py",
+         "apex/detective_file_h1_h16_engine.py", "meme_jito_bot/h1_h2_wash_bundler_shield.mjs"),
         (), (),
-        ("meme_shield_desk.json", "onchain_flow.json", "wallet_book"),
+        ("meme_shield_desk.json", "onchain_flow.json", "wallet_book", "meme_m7_m10_expansion.json", "detective_file_h1_h16.json"),
         "A causal Meme Shield that gates launches, a paper meme desk, bubblemap cluster scoring, smart-wallet vetting and an on-chain flow "
         "engine; the G2 on-chain thermal recorder reads live public data.",
         "Meme edges decay fast and are adversarial; the sniper and copy modules are paper or disarmed, wallet signals have no forward verdict, "
@@ -1028,9 +1196,11 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_BUILT_BUT_UNDER_EXPLOITED, "1.40",
         ("apex/center_book_netter_engine.py", "apex/composable_pod_stack_runtime.py", "apex/bocpd_conformal_engine.py", "apex/fund/pod_governance.py",
          "apex/fund/independent_multi_stack_netter.py", "apex/unified_risk_credit_mesh.py", "apex/risk/governor.py", "apex/risk/stress_engine.py",
-         "apex/risk_guardrails.py", "apex/portfolio.py"),
+         "apex/risk_guardrails.py", "apex/portfolio.py", "apex/cross_desk_alpha_bridge.py", "apex/features/frontier_feature_store.py",
+         "apex/ml/causal_meta_labeler.py", "apex/ensemble/frontier_meta_ensemble.py"),
         ("apex/risk_guardrails.py",), (),
-        ("composable_pod_stack.json", "secrets_frontier_live.json", "portfolio_risk.json"),
+        ("composable_pod_stack.json", "secrets_frontier_live.json", "portfolio_risk.json", "cross_desk_alpha_bridge.json",
+         "frontier_ml_ensemble.json"),
         "Internal crossing, composable pods and change-point and conformal risk sizing are built and verified on shadow pods; risk reductions "
         "(halt and flatten) are never blocked on the live side.",
         "The pod and crossing layers run on paper pods only and are not wired to the live order manager, and the master-fund A/B has not "
@@ -1041,9 +1211,9 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_BUILT_BUT_UNDER_EXPLOITED, "1.20",
         ("apex/statarb.py", "apex/statarb_band.py", "apex/pairs_arb.py", "apex/strategies/stat_arb_pca.py", "apex/strategies/kalman_ecosystem_pairs_alpha.py",
          "apex/strategies/crypto_factor_model.py", "apex/strategies/orthogonal_factors.py", "apex/factor_zoo.py", "apex/fade_residual.py",
-         "apex/factor_hedge_engine.py", "apex/dispersion_rev.py", "apex/fund/statarb_shadow.py"),
+         "apex/factor_hedge_engine.py", "apex/dispersion_rev.py", "apex/fund/statarb_shadow.py", "apex/hl_tradable_kalman_statarb.py"),
         (), ("universe_ohlcv", "archive/futures_um", "live_hl"),
-        ("factor_hedge.json", "paper"),
+        ("factor_hedge.json", "paper", "hl_kalman_statarb.json"),
         "PCA stat-arb, Kalman pairs, a factor zoo and residual hedging are all built, with a shadow book; 900 wide-universe files provide the "
         "cross-section.",
         "Residual and pairs edges are the first to be eaten by Hyperliquid taker fees and borrow-like funding; the wide universe is not tradable "
@@ -1053,9 +1223,9 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         "P15", "Stablecoin Depeg Ladders & Regional Premia (Upbit Kimchi, HL Peg)", "Stablecoin and regional premia",
         STATUS_PARTIAL_OFFLINE_ONLY, "1.30",
         ("apex/venue_measurement_recorders.py", "apex/strategies/peg_and_yield_arb.py", "apex/alpha/lst_peg_yield_arb.py",
-         "apex/oracle_lag_and_rebase_arb_engine.py"),
+         "apex/oracle_lag_and_rebase_arb_engine.py", "apex/detective_file_h1_h16_engine.py"),
         ("stablecoin_depeg_bot/",), (),
-        ("venue_measurements.json", "usd_rate_map.json"),
+        ("venue_measurements.json", "usd_rate_map.json", "detective_file_h1_h16.json"),
         "A live public recorder measures the Hyperliquid stable peg and the Upbit kimchi premium, and a disarmed depeg bot and peg-yield arb "
         "engines exist for the executable on-chain leg.",
         "Measuring a premium is not harvesting it: the kimchi premium needs a compliant onshore KRW and FX rail that does not exist, depeg "
@@ -1065,9 +1235,10 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         "P16", "Real Execution, Security, Ledger, Rust Speed-Stack & Live-Money Separation Pillar", "Platform and safety",
         STATUS_LIVE_CAPABLE_DISARMED, "1.90",
         ("apex/fsutil.py", "apex/ratelimit.py", "apex/risk_guardrails.py", "apex/security_audit.py", "apex/fund/ledger.py", "apex/fund/ledger_verify.py",
-         "apex/live/oms_switches.py", "apex/live/restart_on_boot.py", "apex/live/dynamic.py", "apex/live/fast_watch.py", "rust/apex-core/src/lib.rs"),
+         "apex/live/oms_switches.py", "apex/live/restart_on_boot.py", "apex/live/dynamic.py", "apex/live/fast_watch.py", "rust/apex-core/src/lib.rs",
+         "apex/sweep_14c_closure_engine.py", "deploy/multiregion_vps_orchestrator.mjs"),
         _LIVE_CORE, (),
-        ("fleet_live_audit.json", "paper_book_health_audit.json", "ledger"),
+        ("fleet_live_audit.json", "paper_book_health_audit.json", "ledger", "sweep_14c_closure.json"),
         "Idempotent orders, exchange-side stops, durable fsync writes, a hash-chained tamper-evident ledger, a 7-check security audit, rate "
         "limits and a mechanical Lane A / Lane B guard that keeps research out of the live path.",
         "Everything ships disarmed by design, the Rust hot path is registered but not wired in, and the testnet-to-mainnet gap is unproven; "
@@ -1104,7 +1275,8 @@ _FRONTIERS: Tuple[Dict[str, Any], ...] = (
         (("file", "apex/fund/portfolio_margin_recycler.py"), ("file", "apex/desk/cross_venue_margin_rebalancer.py"),
          ("file", "apex/collateral_stacking_engine.py"), ("file", "apex/margin_tier_engine.py"), ("file", "apex/risk/venue_local_liquidation_stress.py"),
          ("need_data", "data/margin_tables"), ("external", "owner-funded portfolio-margin accounts"),
-         ("external", "reconciled cross-venue collateral transfer rail"))),
+         ("external", "reconciled cross-venue collateral transfer rail"),
+         ("file", "apex/missed_frontiers_f01_f08_engine.py"))),
     _frontier(
         "F02", 2, "Intraday 1m/5m Orderbook L2 Microstructure & Funding-Reset-Hour Micro-Edge (data/depth and data/m1 already on disk)",
         "Funding resets hourly on Hyperliquid and flow clusters around the reset and session opens, which is a structural timing effect "
@@ -1122,7 +1294,8 @@ _FRONTIERS: Tuple[Dict[str, Any], ...] = (
          "Cross-check against the live L2 recorder as it accumulates", "Promote only if it clears DSR and purged walk-forward"),
         (("data", "data/m1"), ("data", "data/depth"), ("file", "apex/scalp1m.py"), ("file", "apex/deep1m.py"),
          ("file", "apex/micro/orderbook_microprice_alpha.py"), ("file", "apex/micro/recorder.py"),
-         ("need_data", "data/l2_ticks"), ("external", "maker-only order path validated on testnet"))),
+         ("need_data", "data/l2_ticks"), ("external", "maker-only order path validated on testnet"),
+         ("file", "apex/missed_frontiers_f01_f08_engine.py"))),
     _frontier(
         "F03", 3, "KRW/USD Regulated Institutional Rail for Upbit Kimchi Premium Harvesting",
         "Korean exchanges often quote crypto at a persistent premium to global prices because KRW capital flows are restricted; the spread is a "
@@ -1141,7 +1314,8 @@ _FRONTIERS: Tuple[Dict[str, Any], ...] = (
          "Only then register a small pilot with a hard capacity cap"),
         (("file", "apex/venue_measurement_recorders.py"), ("file", "apex/cross_exchange_edge_loophole_matrix.py"),
          ("file", "apex/rates/usd_rate_map.py"), ("need_data", "data/kimchi_history"),
-         ("external", "compliant onshore KRW exchange account"), ("external", "lawful KRW/USD funding and withdrawal rail"))),
+         ("external", "compliant onshore KRW exchange account"), ("external", "lawful KRW/USD funding and withdrawal rail"),
+         ("file", "apex/missed_frontiers_f01_f08_engine.py"))),
     _frontier(
         "F04", 4, "CME-to-Crypto Perp Weekend Gap & Monday Basis Convergence",
         "Regulated crypto futures pause for the weekend (roughly Friday 21:00 UTC to Sunday 22:00 UTC, shifting with US daylight saving) while "
@@ -1158,7 +1332,8 @@ _FRONTIERS: Tuple[Dict[str, Any], ...] = (
         ("Fetch and store public settlement history for the regulated contract", "Register the conditional gap rule and test against HL perps",
          "Add it to the weekend-fade family only if it beats the existing xyz sleeve"),
         (("file", "apex/strategies/hip3_weekend_gap_arb.py"), ("file", "apex/holiday_calendars_global.py"), ("file", "apex/venue_calendar.py"),
-         ("data", "data/xyz"), ("data", "data/binance_tradfi"), ("need_data", "data/cme_weekend_history"))),
+         ("data", "data/xyz"), ("data", "data/binance_tradfi"), ("need_data", "data/cme_weekend_history"),
+         ("file", "apex/missed_frontiers_f01_f08_engine.py"))),
     _frontier(
         "F05", 5, "Pendle PT/YT Fixed-Rate & Implied-Yield Mean-Reversion / Basis Auto-Rotator",
         "Pendle splits a yield asset into a principal token (fixed rate to maturity) and a yield token; the implied yield can drift from the "
@@ -1176,7 +1351,8 @@ _FRONTIERS: Tuple[Dict[str, Any], ...] = (
          "Owner reviews smart-contract risk before any funded wallet"),
         (("file", "oracle_rebase_bot/pendle_arb_scanner.mjs"), ("file", "apex/treasury_yield_engine.py"),
          ("file", "apex/strategies/peg_and_yield_arb.py"), ("file", "apex/alpha/lst_peg_yield_arb.py"), ("data", "data/llama"),
-         ("need_data", "data/pendle_implied_yield"), ("external", "owner-funded EVM wallet and router integration"))),
+         ("need_data", "data/pendle_implied_yield"), ("external", "owner-funded EVM wallet and router integration"),
+         ("file", "apex/missed_frontiers_f01_f08_engine.py"))),
     _frontier(
         "F06", 6, "CEX Launchpool / Pre-Market Perp-to-Spot Convergence & Listing Decay",
         "Public exchange schedules (launchpool snapshots, pre-market perps, spot listings) create predictable supply and attention events, and "
@@ -1193,7 +1369,8 @@ _FRONTIERS: Tuple[Dict[str, Any], ...] = (
         ("Start a pre-market-versus-first-print recorder", "Extend listing_long to a post-listing decay study", "Register one combined event book"),
         (("data", "data/listing_long"), ("data", "data/notices"), ("data", "data/futures_delist"),
          ("file", "apex/listing_long.py"), ("file", "apex/hl_notice.py"), ("file", "apex/strategies/spot_basis_notices_delist_alpha.py"),
-         ("need_data", "data/premarket_perp_quotes"), ("external", "venue access to pre-market products"))),
+         ("need_data", "data/premarket_perp_quotes"), ("external", "venue access to pre-market products"),
+         ("file", "apex/missed_frontiers_f01_f08_engine.py"))),
     _frontier(
         "F07", 7, "Deribit & IBIT Options Skew, Calendar Spread & Gamma-Scalping Dispersion (beyond European financing boxes)",
         "Option skew and term structure embed a persistent insurance premium, and a delta-hedged long-gamma book earns when realised "
@@ -1210,7 +1387,8 @@ _FRONTIERS: Tuple[Dict[str, Any], ...] = (
         ("Record real skew and term structure daily", "Backtest defined-risk structures with real spreads", "Register trials before any account"),
         (("file", "apex/vol_surface_engine.py"), ("file", "apex/options_hedger_engine.py"), ("file", "apex/strategies/gamma_scalp_funding_arb.py"),
          ("file", "apex/strategies/rough_vol_variance_arb.py"), ("data", "data/binance_bvol"),
-         ("need_data", "data/options_chains"), ("external", "Deribit and listed-options brokerage accounts"))),
+         ("need_data", "data/options_chains"), ("external", "Deribit and listed-options brokerage accounts"),
+         ("file", "apex/missed_frontiers_f01_f08_engine.py"))),
     _frontier(
         "F08", 8, "L2 / Cross-Chain Bridge Liquidity-Imbalance & Intent-Solver Fill Capture (Across / Stargate / CoW / UniswapX)",
         "Intent protocols pay solvers a fee to fill user orders across chains; a solver with fast inventory turnover earns the fee without "
@@ -1230,7 +1408,8 @@ _FRONTIERS: Tuple[Dict[str, Any], ...] = (
         (("file", "apex/strategies/intent_rfq_solver.py"), ("file", "apex/strategies/cross_chain_bridge_arb.py"),
          ("file", "apex/multichain_mev_venue_scorer.py"), ("file", "apex/multichain_dropin_pack.py"), ("file", "pga_gas_optimizer/"),
          ("need_data", "data/intent_auction_history"), ("external", "solver whitelisting or bonding"),
-         ("external", "pre-funded multichain inventory"))),
+         ("external", "pre-funded multichain inventory"),
+         ("file", "apex/missed_frontiers_f01_f08_engine.py"))),
 )
 
 
@@ -1240,6 +1419,9 @@ _FRONTIERS: Tuple[Dict[str, Any], ...] = (
 # A frontier with only offline building blocks is unbuilt by definition: its progress is banded into 0..25 percent
 # (25 would mean every checkable block present; external prerequisites are never verifiable here and always count as absent).
 _FRONTIER_PROGRESS_BAND: Decimal = Decimal("25")
+# Wave 41-F: a frontier whose engine is built and causally proofed (sealed Wave 40-B evidence) moves into 25..50 percent; the
+# rest of the scale is reserved for real-data verdicts, live wiring and the external prerequisites that are never verifiable here.
+_FRONTIER_BUILT_BAND: Decimal = Decimal("50")
 # Maturity penalties (points) applied only when a state artifact proves the shortfall.
 _PENALTY_AB_FAIL: Decimal = Decimal("2.50")
 _PENALTY_HOT_PATH: Decimal = Decimal("10.00")
@@ -1339,6 +1521,9 @@ def _audit_lake(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             "status_reason": reason,
             "plain_english_edge_note": spec["note"],
         })
+    ml_map = _ml_feature_store_domain_map(root)
+    for d in domains:
+        d["ml_feature_family"] = ml_map.get(d["dataset_key"])
     present = [d for d in domains if d["exists"]]
     counts = {s: sum(1 for d in domains if d["utilization_status"] == s) for s in ALL_UTILIZATION_STATUSES}
     if present:
@@ -1359,6 +1544,14 @@ def _audit_lake(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         "state_dir_supplied": bool(ctx["state_supplied"]),
         "state_dir_refused": bool(ctx["state_refused"]),
         "data_lake_verified": bool(present),
+        "ml_feature_store": {
+            "engine": "apex.features.frontier_feature_store",
+            "domains_mapped": sum(1 for d in domains if d["ml_feature_family"]),
+            "domains_total": len(domains),
+            "feature_families": sorted({d["ml_feature_family"] for d in domains if d["ml_feature_family"]}),
+            "note": "Feature-family mapping read from the feature store's own domain table (AST, never imported); a mapped domain "
+                    "is catalogued for the causal ML stack, not proof that a registered book trades it.",
+        },
     }
 
 
@@ -1494,6 +1687,7 @@ def _audit_pillars(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mappin
     root: Path = ctx["root"]
     state_path: Optional[Path] = ctx["state_path"]
     consumers = _scan_dataset_consumers(root)
+    sealed = load_frontier_engine_snapshots(state_path)
     lake_by_key = {d["dataset_key"]: d for d in lake["domains"]}
     out: List[Dict[str, Any]] = []
     for spec in _PILLARS:
@@ -1509,13 +1703,18 @@ def _audit_pillars(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mappin
         available = [k for k in spec["datasets"] if lake_by_key.get(k, {}).get("exists")]
         used = [k for k in available if any(_engine_references_dataset(root, e, k, consumers) for e in verified)]
         data_ratio: Optional[Decimal] = _ratio(len(used), len(spec["datasets"])) if spec["datasets"] else None
-        ev_present = [f"state/{e}" for e in spec["evidence"] if _state_exists(state_path, e)]
-        ev_missing = [f"state/{e}" for e in spec["evidence"] if not _state_exists(state_path, e)]
+        ev_present = [f"state/{e}" for e in spec["evidence"] if _evidence_present(state_path, e, sealed)]
+        ev_missing = [f"state/{e}" for e in spec["evidence"] if not _evidence_present(state_path, e, sealed)]
         evidence_ratio = _ratio(len(ev_present), len(spec["evidence"]))
         data_ok = (not spec["datasets"]) or bool(available)
         status, downgrade = _resolve_status(spec["target"], engine_ratio, len(verified), live_ok, data_ok, bool(ev_present),
                                             bool(ctx["state_supplied"]))
         cov_extra, mis_extra, adjustments = _dynamic_notes(spec["pillar_id"], arts)
+        served = [e for e in sealed.values() if spec["pillar_id"] in e["pillars"]]
+        verified_keys = [e["key"] for e in served if e["seal_verified"]]
+        if verified_keys:
+            cov_extra.append("Sealed Wave 40-41 snapshot(s) verified for this pillar: " + ", ".join(verified_keys)
+                             + " (research or simulated evidence; nothing here is armed for live money).")
         penalty = sum((pts for pts, _why in adjustments), _ZERO)
         maturity = _q2(max(_ZERO, _maturity(status, engine_ratio, data_ratio, evidence_ratio, live_ok) - penalty))
         covered = " ".join([spec["covered"]] + cov_extra)
@@ -1554,6 +1753,7 @@ def _audit_pillars(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mappin
             "legal_hard_line_1_5_clean": True,
             "edge_weight": spec["weight"],
             "gap_score": _q2((_HUNDRED - maturity) * spec["weight"]),
+            "wave_40_41_snapshots_verified": verified_keys,
         })
     return out
 
@@ -1572,6 +1772,8 @@ def _audit_frontiers(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mapp
     data_path: Optional[Path] = ctx["data_path"]
     lake_present = {d["dataset_key"] for d in lake["domains"] if d["exists"]}
     ven_sum = _art_summary(arts, "venue_measurements")
+    wave40b = load_frontier_engine_snapshots(ctx["state_path"]).get("missed_frontiers_f01_f08") or {}
+    records = (wave40b.get("summary") or {}).get("frontiers") or {} if wave40b.get("seal_verified") else {}
     out: List[Dict[str, Any]] = []
     for spec in sorted(_FRONTIERS, key=lambda f: f["priority_rank"]):
         present: List[str] = []
@@ -1591,8 +1793,20 @@ def _audit_frontiers(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mapp
                 label = "external: " + ref
             (present if ok else absent).append(label)
         blocks_pct = _q2(_ratio(len(present), len(spec["blocks"])) * _HUNDRED)
-        progress = _q2(blocks_pct * _FRONTIER_PROGRESS_BAND / _HUNDRED)
+        rec = records.get(spec["frontier_id"]) or {}
+        credited = rec.get("built") is True and rec.get("causal_proof_passed") is True
+        if credited:
+            progress = _q2(_FRONTIER_PROGRESS_BAND + blocks_pct * (_FRONTIER_BUILT_BAND - _FRONTIER_PROGRESS_BAND) / _HUNDRED)
+        else:
+            progress = _q2(blocks_pct * _FRONTIER_PROGRESS_BAND / _HUNDRED)
         status = spec["current_status_in_apex"]
+        if credited:
+            real = ("backtested on real local data" if rec.get("real_data_backtested")
+                    else ("premise-tested on real local data" if rec.get("real_data_premise_tested")
+                          else "not backtested on real data in this environment"))
+            status += (f" Wave 40-B: engine BUILT with a passing causal prefix proof (sealed); {real}; edge status "
+                       f"{rec.get('edge_status') or 'UNKNOWN'}; evidence class {rec.get('evidence_class') or 'UNKNOWN'}. "
+                       "Built is not live: the external prerequisites above still apply.")
         live_measure: Dict[str, Any] = {}
         if spec["frontier_id"] == "F03":
             kp = ven_sum.get("upbit_kimchi_premium_bp")
@@ -1614,7 +1828,9 @@ def _audit_frontiers(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mapp
             "legal_compliance_check": spec["legal_compliance_check"],
             "actionable_build_plan": list(spec["actionable_build_plan"]),
             "legal_hard_line_1_5_clean": True,
-            "coverage_status": STATUS_MISSED_UNBUILT_OPPORTUNITY,
+            "coverage_status": STATUS_BUILT_BUT_UNDER_EXPLOITED if credited else STATUS_MISSED_UNBUILT_OPPORTUNITY,
+            "engine_built_and_causal_proofed": bool(credited),
+            "wave_40b_evidence": ({"seal_verified": True, **rec} if rec else {"seal_verified": bool(wave40b.get("seal_verified"))}),
             "building_blocks_present": present,
             "building_blocks_absent": absent,
             "building_blocks_pct": blocks_pct,
@@ -1635,8 +1851,11 @@ def audit_missed_frontiers(data_dir: Any = None, state_dir: Any = None, *, repo_
 # 4. Completeness summary
 # ---------------------------------------------------------------------------
 def _summarize(lake: Mapping[str, Any], pillars: Sequence[Mapping[str, Any]], frontiers: Sequence[Mapping[str, Any]],
-               arts: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
+               arts: Mapping[str, Mapping[str, Any]], sealed: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
     counts = {s: sum(1 for p in pillars if p["coverage_status"] == s) for s in ALL_COVERAGE_STATUSES}
+    sealed = sealed or {}
+    credited = [f for f in frontiers if f.get("engine_built_and_causal_proofed")]
+    real_bt = sum(1 for f in credited if (f.get("wave_40b_evidence") or {}).get("real_data_backtested"))
     pillar_avg = _q2(sum((p["maturity_score_0_100"] for p in pillars), _ZERO) / Decimal(len(pillars)))
     contributions = [p["maturity_score_0_100"] for p in pillars] + [f["build_progress_pct"] for f in frontiers]
     overall = _q2(sum(contributions, _ZERO) / Decimal(len(contributions)))
@@ -1674,7 +1893,10 @@ def _summarize(lake: Mapping[str, Any], pillars: Sequence[Mapping[str, Any]], fr
         f"Of {len(pillars)} profit pillars, {counts[STATUS_LIVE_CAPABLE_DISARMED]} have a live path that ships disarmed, "
         f"{counts[STATUS_COVERED_REAL_DATA_VERIFIED]} are covered on real data, {counts[STATUS_BUILT_BUT_UNDER_EXPLOITED]} are built but "
         f"under-exploited, {counts[STATUS_PARTIAL_OFFLINE_ONLY]} are partial or offline-only and {counts[STATUS_MISSED_UNBUILT_OPPORTUNITY]} "
-        f"are missed; {len(frontiers)} further legal frontiers are not built. {lake_line} "
+        + (f"are missed; of {len(frontiers)} further legal frontiers, {len(credited)} have a built engine with a passing causal proof "
+           f"(engine and proof only: {real_bt} backtested on real data here, none live) and {len(frontiers) - len(credited)} are not built. "
+           if credited else f"are missed; {len(frontiers)} further legal frontiers are not built. ")
+        + f"{lake_line} "
         f"Overall estate coverage is {_decimal_str(overall)}% by this audit's strict scoring. "
         "No profit is claimed by this audit: real performance must be read from the registered ledgers, and nothing is armed for live money."
     )
@@ -1693,6 +1915,10 @@ def _summarize(lake: Mapping[str, Any], pillars: Sequence[Mapping[str, Any]], fr
         "live_paths_all_disarmed": disarmed,
         "strategy_performance_ledger_status": ledger_status,
         "state_artifacts_readable": sum(1 for a in arts.values() if a["status"] == "ok"),
+        "frontiers_built_causal_proofed": len(credited),
+        "frontiers_real_data_backtested": real_bt,
+        "frontier_engine_snapshots_sealed": sum(1 for e in sealed.values() if e.get("seal_verified")),
+        "frontier_engine_snapshots_total": len(_FRONTIER_ENGINE_SNAPSHOTS),
         "plain_english_executive_verdict": redact_viewer_text(verdict),
     }
 
@@ -1709,11 +1935,13 @@ def build_estate_verticals_gap_audit_snapshot(data_dir: Any = None, state_dir: A
     lake = _audit_lake(ctx)
     pillars = _audit_pillars(ctx, lake, arts)
     frontiers = _audit_frontiers(ctx, lake, arts)
-    summary = _summarize(lake, pillars, frontiers, arts)
+    sealed = load_frontier_engine_snapshots(ctx["state_path"])
+    summary = _summarize(lake, pillars, frontiers, arts, sealed)
     degraded = not (lake["data_lake_verified"] or summary["state_artifacts_readable"] > 0)
     payload: Dict[str, Any] = {
         "schema": SCHEMA,
         "wave": WAVE,
+        "capstone_wave": CAPSTONE_WAVE,
         "target_control_center_version": TARGET_CONTROL_CENTER_VERSION,
         "execution_mode": EXECUTION_MODE,
         "paper_shadow_only": PAPER_SHADOW_ONLY,
@@ -1728,6 +1956,7 @@ def build_estate_verticals_gap_audit_snapshot(data_dir: Any = None, state_dir: A
         "missed_frontiers": frontiers,
         "state_artifacts": [{"key": k, "artifact": a["artifact"], "status": a["status"], "summary": a["summary"]}
                             for k, a in sorted(arts.items())],
+        "frontier_engine_snapshots": [sealed[key] for key, *_rest in _FRONTIER_ENGINE_SNAPSHOTS],
         "summary": summary,
     }
     _assert_viewer_safe(payload)
@@ -1764,7 +1993,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 __all__ = [
     "ALL_COVERAGE_STATUSES", "ALL_UTILIZATION_STATUSES", "EXECUTION_MODE", "LIVE_ORDER_CAPABLE", "PAPER_SHADOW_ONLY", "SCHEMA",
     "TARGET_CONTROL_CENTER_VERSION", "WAVE", "audit_data_lake_utilization", "audit_missed_frontiers", "audit_pillars",
-    "build_estate_verticals_gap_audit_snapshot", "canonical_json", "compute_snapshot_sha256", "load_state_artifacts", "main",
+    "build_estate_verticals_gap_audit_snapshot", "canonical_json", "compute_snapshot_sha256", "load_frontier_engine_snapshots",
+    "load_state_artifacts", "main",
     "redact_viewer_text", "verify_snapshot_integrity",
 ]
 

@@ -200,8 +200,8 @@ def test_26_stage_offline_refresh_outputs_zero_float_sha_verified(w38c_refresh_b
     assert report["paper_shadow_only"] is True
     assert report["live_order_capable"] is False
     assert report["offline_only"] is True
-    assert report["stages_completed"] == 26
-    assert report["stages_total"] == 26
+    assert report["stages_completed"] == 39  # Wave 41-F: 26 core + 13 frontier-engine stages
+    assert report["stages_total"] == 39
     non_bench_errors = {k: v for k, v in report["isolated_errors"].items() if v != "BENCH_SKIPPED"}
     assert non_bench_errors == {}, f"Unexpected isolated errors: {non_bench_errors}"
     assert not (state_dir / "mainnet" / "ARMED").exists()
@@ -445,7 +445,7 @@ process.stdout.write(JSON.stringify(out));
         check=True,
     )
     out = json.loads(res.stdout)
-    assert out["version"] == "22.0.0"
+    assert out["version"] == "22.1.0"
     assert out["tabs"] == EXPECTED_14_LIVE_TRACK_TABS
 
     # 1. Dual-Meter Banner
@@ -756,11 +756,11 @@ def test_playwright_v21_16_desktop_mobile_dual_meter_14venues_and_viewer_isolati
 
 # ------------------------------------------------------------------ 5. Version, SW, Mnemonics, CSP 'self' & Security Audit
 def test_v21_16_version_sw_mnemonics_csp_and_security_audit():
-    assert V.VERSION == "22.0.0"
-    assert V.SHELL == "apex-shell-v22-0"
+    assert V.VERSION == "22.1.0"
+    assert V.SHELL == "apex-shell-v22-1"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "22.0.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "22.0.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "22.1.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "22.1.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     app_js = (V2 / "app.js").read_text(encoding="utf-8")
     assert 'mnemonic: "VENUES14"' in app_js

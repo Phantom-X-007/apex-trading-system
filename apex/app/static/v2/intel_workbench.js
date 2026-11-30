@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v22.0.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v22.1.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "22.0.0";
+  const VERSION = "22.1.0";
   const SOLANA_RSS_GUARD_MB = 500;
   const SOLANA_RUST_ENGINES = Object.freeze([
     Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
@@ -5883,6 +5883,210 @@
     }).length;
   }
 
+  /* ---- Wave 41-F v22.1.0: Frontier Command Floor (Waves 40-41, 13 sealed engines) ----
+     Reads ONLY options-supplied `frontier_engines_v22_1` (app.js hands it over for APEX PRIME / APEX INTAFACED, never for the licensed
+     APEX TERMINAL edition). A 3-second executive strip first, then four closed drawers. Every number comes from a sealed, verified
+     snapshot; a missing one reads "not built", a tampered one is hidden. Paper shadow only: nothing here can place an order. */
+  const FLOOR_LABEL = "PAPER SHADOW · ZERO LIVE ORDERS";
+  const FLOOR_STATUS_TONE = { verified: "ok", not_built: "", tampered: "bad" };
+
+  function floorObj(v) {
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  }
+
+  function floorTxt(v, dflt) {
+    if (v === null || v === undefined || v === "") return dflt === undefined ? "–" : dflt;
+    return String(v);
+  }
+
+  function floorBool(v, yes, no) {
+    return v === true ? yes : no;
+  }
+
+  function floorStatusPill(part) {
+    const st = String(floorObj(part).status || "not_built");
+    const label = st === "verified" ? "SEALED · VERIFIED" : st === "tampered" ? "TAMPERED · HIDDEN" : "NOT BUILT · RUN FULL REFRESH";
+    return pill(label, FLOOR_STATUS_TONE[st] || "");
+  }
+
+  function floorOriginPill(origin) {
+    const o = String(origin || "").toUpperCase();
+    if (!o) return "";
+    const sim = /FIXTURE|SYNTHETIC|SAMPLE|BENCHMARK|SIMULATED|OFFLINE/.test(o);
+    return pill(sim ? "OFFLINE MODEL" : "REAL-PC DATA", sim ? "" : "info");
+  }
+
+  function floorKpi(label, value, sub, tone, id) {
+    return (
+      '<div class="fos-kpi' + (tone ? " is-" + esc(tone) : "") + '" data-fos-floor-kpi="' + esc(id) + '">' +
+      '<span class="fos-k">' + esc(label) + "</span>" +
+      '<span class="fos-num fos-num-md fos-kpi-v">' + esc(value) + "</span>" +
+      (sub ? '<span class="fos-sub">' + esc(sub) + "</span>" : "") +
+      "</div>"
+    );
+  }
+
+  function floorTable(head, rows) {
+    if (!rows.length) return '<div class="small muted">No rows in the sealed snapshot.</div>';
+    return (
+      '<div class="fos-scroll"><table class="fos-table"><thead><tr>' +
+      head.map(function (h) { return "<th>" + esc(h) + "</th>"; }).join("") +
+      "</tr></thead><tbody>" +
+      rows.map(function (r) { return "<tr>" + r.map(function (c) { return "<td>" + c + "</td>"; }).join("") + "</tr>"; }).join("") +
+      "</tbody></table></div>"
+    );
+  }
+
+  function floorDrawer(key, summary, inner, options) {
+    return renderDeepDrawerHtml(key, summary, '<div class="fos-floor-body">' + inner + "</div>", { open: drawerOpen(options, key, false) });
+  }
+
+  function renderFrontierCommandFloorHtml(fe, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const f = floorObj(fe);
+    const viewer = options.viewer === true;
+    const total = isNum(f.engines_total) ? f.engines_total : 13;
+    const verified = isNum(f.engines_verified) ? f.engines_verified : 0;
+    const tampered = isNum(f.engines_tampered) ? f.engines_tampered : 0;
+    const strip = Array.isArray(f.executive_strip) ? f.executive_strip.slice(0, 4) : [];
+    const stripHtml = strip.length
+      ? strip.map(function (t) {
+          const tt = floorObj(t);
+          return floorKpi(floorTxt(tt.label), floorTxt(tt.value), "", ["ok", "warn", "crit"].indexOf(tt.tone) >= 0 ? tt.tone : "muted", floorTxt(tt.id, "kpi"));
+        }).join("")
+      : floorKpi("Engines sealed", "0/" + String(total), "Run the full refresh to seal Stages 27-39", "muted", "engines") +
+        floorKpi("Live orders", "0", "Paper shadow only", "ok", "orders");
+
+    // 1. Cross-desk alpha fusion queue (40-J)
+    const br = floorObj(f.cross_desk_alpha_bridge);
+    const brOk = br.status === "verified";
+    const tiers = floorObj(br.tiers);
+    const tierRows = Object.keys(tiers).sort().map(function (k) {
+      const t = floorObj(tiers[k]);
+      return [esc(k.replace(/_/g, " ")), '<span class="num">' + esc(floorTxt(t.live_actionable, "0")) + "</span>",
+              '<span class="num">' + esc(floorTxt(t.shadow, "0")) + "</span>", '<span class="num">' + esc(floorTxt(t.rejected, "0")) + "</span>",
+              '<span class="num">$' + esc(floorTxt(t.shadow_contribution_usd, "0")) + "</span>"];
+    });
+    const actions = Array.isArray(br.top_actions) ? br.top_actions.slice(0, 6) : [];
+    const actionRows = actions.map(function (a) {
+      const x = floorObj(a);
+      return [esc(floorTxt(x.queue)), esc("T" + floorTxt(x.tier)), "<b>" + esc(floorTxt(x.symbol)) + "</b>", esc(floorTxt(x.venue)),
+              esc(floorTxt(x.direction)), '<span class="num">' + esc(floorTxt(x.net_edge_bp)) + " bp</span>", pill(floorTxt(x.evidence_class), "")];
+    });
+    const fusionInner = brOk
+      ? '<div class="iw-badge-row">' + pill("GLOBAL VETO · " + floorTxt(br.global_veto), br.global_veto === "CLEAR" ? "ok" : "warn") +
+        pill(String(floorTxt(br.veto_stages, "0")) + " veto stages", "") + pill(FLOOR_LABEL, "ok") + "</div>" +
+        '<div class="fos-kpis">' +
+        floorKpi("Live-actionable", floorTxt(br.live_actionable_count, "0"), "after every veto · owner approval still required", "ok", "fusion-live") +
+        floorKpi("Shadow model", floorTxt(br.shadow_model_count, "0"), "quarantined: fixtures and unverified inputs", "muted", "fusion-shadow") +
+        floorKpi("Center Book crossing", "$" + floorTxt(br.center_book_crossed_notional_usd, "0"), "avoided cost $" + floorTxt(br.center_book_avoided_cost_usd, "0"), "muted", "fusion-center") +
+        floorKpi("Sources verified", floorTxt(br.sources_verified, "0") + "/" + floorTxt(br.sources_total, "0"), "sealed desk snapshots fused", "ok", "fusion-sources") +
+        "</div>" +
+        floorTable(["Tier", "Live", "Shadow", "Rejected", "Shadow $ contribution"], tierRows) +
+        (viewer ? '<p class="small muted">Ranked actions are an owner view.</p>'
+                : '<div class="zc-subhead"><b>Ranked actions</b><span class="small muted">' + esc(FLOOR_LABEL) + " · every row needs owner approval and an armed account</span></div>" +
+                  floorTable(["Queue", "Tier", "Symbol", "Venue", "Direction", "Net edge", "Evidence"], actionRows))
+      : '<div class="small muted">The sealed cross-desk alpha bridge snapshot is not available yet (refresh Stage 39).</div>';
+
+    // 2. Structural edges: H1-H16, F01-F08, Section 14C
+    const se = floorObj(f.structural_edges);
+    const det = floorObj(se.detective_file), mf = floorObj(se.missed_frontiers), sw = floorObj(se.sweep_14c);
+    const fRows = (Array.isArray(mf.frontiers) ? mf.frontiers : []).map(function (r) {
+      const x = floorObj(r);
+      return ["<b>" + esc(floorTxt(x.id)) + "</b>", pill(floorBool(x.built, "BUILT", "NOT BUILT"), x.built ? "ok" : ""),
+              pill(floorBool(x.causal_proof_passed, "CAUSAL PASS", "NO PROOF"), x.causal_proof_passed ? "ok" : "bad"),
+              pill(floorBool(x.real_data_backtested, "REAL-DATA OOS", "NO REAL-DATA OOS"), x.real_data_backtested ? "info" : ""),
+              esc(floorTxt(x.edge_status).replace(/_/g, " ")), '<span class="num">' + esc(floorTxt(x.oos_net_sharpe)) + "</span>"];
+    });
+    const edgesInner =
+      '<div class="fos-kpis">' +
+      floorKpi("Detective File H1-H16", floorTxt(det.holes_implemented, "0") + "/" + floorTxt(det.holes_total, "16"),
+               floorTxt(det.causal_prefix_proofs, "0") + " causal prefix proofs · " + floorTxt(det.real_data_backtested_count, "0") + " real-data backtests",
+               det.status === "verified" ? "ok" : "muted", "edges-h") +
+      floorKpi("Missed frontiers F01-F08", floorTxt(mf.causal_proofs_passed, "0") + "/" + floorTxt(mf.frontiers_total, "8") + " causal",
+               floorTxt(mf.real_data_backtested_count, "0") + " real-data OOS · " + floorTxt(mf.positive_oos_edges, "0") + " positive edges",
+               mf.status === "verified" ? "ok" : "muted", "edges-f") +
+      floorKpi("Section 14C closure", floorTxt(sw.items, "0") + " items", floorTxt(sw.closed_measured_fail, "0") + " measured fail · " +
+               floorTxt(sw.owner_blocked, "0") + " owner-blocked · " + floorTxt(sw.promotions_claimed, "0") + " promotions", sw.status === "verified" ? "ok" : "muted", "edges-14c") +
+      "</div>" +
+      '<div class="iw-badge-row">' + floorStatusPill(det) + floorStatusPill(mf) + floorStatusPill(sw) + "</div>" +
+      floorTable(["Frontier", "Engine", "Causal proof", "Real data", "Edge status", "OOS Sharpe"], fRows) +
+      (mf.honest_headline ? '<p class="small muted">' + esc(mf.honest_headline) + "</p>" : "") +
+      '<p class="small muted">Built and causally proofed is not live: Deribit, Pendle, Upbit KRW and other venue prerequisites stay owner acts.</p>';
+
+    // 3. Zero-cap flash loans, Shizu-Plus and the 10-bot hot path (41-C)
+    const zc = floorObj(f.zero_cap_hot_path);
+    const fl = floorObj(zc.flash_loan), sp = floorObj(zc.shizu_plus), ik = floorObj(zc.infra_kit);
+    const spCounts = floorObj(sp.counts_by_verdict);
+    const zeroInner =
+      '<div class="fos-kpis">' +
+      floorKpi("Flash-loan FL01-FL05", floorTxt(Array.isArray(fl.patterns) ? fl.patterns.length : null, "0") + " patterns",
+               floorTxt(fl.decision_count, "0") + " simulated decisions · Drift blocked " + floorTxt(fl.drift_hard_blocked, "0") + " · Kamino refusals " + floorTxt(fl.kamino_refusals, "0"),
+               fl.status === "verified" ? "ok" : "muted", "zc-flash") +
+      floorKpi("Shizu-Plus SP01-SP06", floorTxt(sp.sleeves, "0") + " sleeves",
+               Object.keys(spCounts).map(function (k) { return k.replace(/_/g, " ") + " " + spCounts[k]; }).join(" · ") || "no verdicts yet",
+               sp.status === "verified" ? "ok" : "muted", "zc-shizu") +
+      floorKpi("Solana ALT packing", (ik.solana_alt_legacy_tx_bytes ? floorTxt(ik.solana_alt_legacy_tx_bytes) + "→" + floorTxt(ik.solana_alt_v0_tx_bytes) + " B" : "–"),
+               floorBool(ik.solana_alt_fits_mtu, "fits the 1,232 B MTU", "MTU fit unproven"), ik.status === "verified" ? "ok" : "muted", "zc-alt") +
+      floorKpi("Sui gas-coin pool", ik.sui_gas_pool_n ? "N=" + floorTxt(ik.sui_gas_pool_n) : "–",
+               "equivocation guard · HL nonce slots " + floorTxt(ik.hl_nonce_slots), ik.status === "verified" ? "ok" : "muted", "zc-sui") +
+      "</div>" +
+      '<div class="iw-badge-row">' + floorStatusPill(fl) + floorStatusPill(sp) + floorStatusPill(ik) + floorOriginPill(sp.data_origin) +
+      pill("Shizu combined · " + floorTxt(sp.combined_verdict).replace(/_/g, " "), "") + "</div>" +
+      '<ul class="fos-floor-list small">' +
+      "<li><b>Meme H1/H2 shield</b> · &lt; 1 ms p99 target (Node module benchmark; not measured in this snapshot)</li>" +
+      "<li><b>HyperEVM CoreWriter</b> · async action buffer (41-C) · settlement stays a separate, verified step</li>" +
+      "<li><b>Base Flashblocks / Arbitrum Timeboost</b> · inclusion and express-lane EV scoring (41-C), disarmed</li>" +
+      "<li><b>Multi-region VPS orchestrator</b> · fleet ships disarmed; arming is an owner act</li>" +
+      "</ul>";
+
+    // 4. Pillars P11 / P12 / P14, Quant ML / HRP (41-A), MT5 demo TradFi (41-B)
+    const pq = floorObj(f.pillars_quant);
+    const w = floorObj(pq.p11_weather), m = floorObj(pq.p12_meme), k = floorObj(pq.p14_kalman), ml = floorObj(pq.quant_ml), mt = floorObj(pq.mt5_demo);
+    const hrp = floorObj(ml.hrp_weights);
+    const hrpRows = Object.keys(hrp).sort().map(function (key) {
+      return [esc(key.replace(/_/g, " ")), '<span class="num">' + esc(floorTxt(hrp[key])) + "</span>"];
+    });
+    const pillarsInner =
+      '<div class="fos-kpis">' +
+      floorKpi("P11 weather & prediction", floorTxt(w.weather_status).replace(/_/g, " "), "H16 causal " + floorBool(w.h16_causal_proof_passed, "PASS", "–") +
+               " · " + floorTxt(w.weather_markets_scored, "0") + " markets scored · real-data edge " + floorBool(w.real_data_edge_claimed, "claimed", "not claimed"),
+               w.status === "verified" ? "ok" : "muted", "p11") +
+      floorKpi("P12 Meme Desk M7-M10", floorTxt(m.modules_built, "0") + "/4 modules", floorTxt(m.causal_proofs_passed, "0") + " causal proofs · " +
+               floorTxt(m.negative_leaky_controls_caught, "0") + " leaky controls caught · desk " + floorBool(m.meme_desk_live_armed, "ARMED", "disarmed"),
+               m.status === "verified" ? "ok" : "muted", "p12") +
+      floorKpi("P14 HL Kalman stat-arb", floorTxt(k.pairs_accepted, "0") + "/" + floorTxt(k.candidates_total, "0") + " pairs",
+               floorTxt(k.edge_status).replace(/_/g, " "), k.status === "verified" ? "ok" : "muted", "p14") +
+      floorKpi("Quant ML feature store", floorTxt(ml.feature_families, "0") + " families · " + floorTxt(ml.total_features, "0") + " features",
+               floorTxt(ml.lake_domains_present, "0") + "/" + floorTxt(ml.lake_domains_cataloged, "20") + " lake domains · purged k-fold " +
+               floorBool(ml.meta_labeler_purged_kfold_passed, "PASS", "–") + " · meta-labeler OOS SR " + floorTxt(ml.meta_oos_sharpe),
+               ml.status === "verified" ? "ok" : "muted", "quant-ml") +
+      floorKpi("MT5 TradFi desk", floorBool(mt.mt5_demo_only, "DEMO_ONLY", "–"), "live execution " + floorBool(mt.mt5_live_execution_blocked, "BLOCKED", "–") +
+               " · promotion " + floorTxt(mt.promotion_claim) + " · account " + floorTxt(mt.account_gate).replace(/_/g, " "),
+               mt.status === "verified" ? "ok" : "muted", "mt5") +
+      "</div>" +
+      '<div class="iw-badge-row">' + floorStatusPill(w) + floorStatusPill(m) + floorStatusPill(k) + floorStatusPill(ml) + floorStatusPill(mt) +
+      floorOriginPill(ml.data_origin) + "</div>" +
+      '<div class="zc-subhead"><b>HRP / Hedge allocator weights</b><span class="small muted">causal ' +
+      esc(floorBool(ml.ensemble_causal_passed, "PASS", "–")) + " · research weights, not an allocation instruction</span></div>" +
+      floorTable(["Sleeve", "Weight"], hrpRows);
+
+    const head =
+      '<div class="zc-subhead fos-floor-head"><b>Frontier Command Floor · v' + esc(VERSION) + "</b>" +
+      '<span class="small muted">Waves 40-41 · ' + esc(String(verified)) + "/" + esc(String(total)) + " engines sealed" +
+      (tampered ? " · " + esc(String(tampered)) + " tampered (hidden)" : "") + " · " + esc(FLOOR_LABEL) + "</span></div>";
+    return (
+      '<section class="fos-floor" data-fos-frontier-floor="1" data-fos-floor-version="' + esc(VERSION) + '" aria-label="Frontier Command Floor v' + esc(VERSION) + '">' +
+      head +
+      '<div class="fos-kpis fos-floor-strip" data-fos-floor-strip="1">' + stripHtml + "</div>" +
+      floorDrawer("floor-fusion", "Cross-Desk Alpha Fusion Queue (40-J) · " + (brOk ? floorTxt(br.live_actionable_count, "0") + " live · " + floorTxt(br.shadow_model_count, "0") + " shadow · veto " + floorTxt(br.global_veto) : "not built"), fusionInner, options) +
+      floorDrawer("floor-edges", "Structural Edges · H1-H16 · F01-F08 · Section 14C", edgesInner, options) +
+      floorDrawer("floor-zerocap", "Zero-Cap Flash-Loan · Shizu-Plus · 10-Bot Hot-Path (41-C)", zeroInner, options) +
+      floorDrawer("floor-pillars", "Pillars P11 / P12 / P14 · Quant ML / HRP (41-A) · MT5 Demo (41-B)", pillarsInner, options) +
+      "</section>"
+    );
+  }
+
   function renderHomeUpgradeDeckHtml(srcObj, opts) {
     const options = opts && typeof opts === "object" ? opts : {};
     const hideBalance = !!options.hideBalance;
@@ -6221,6 +6425,10 @@
     // ---- Wave 39-E: executive progressive-disclosure lenses (omitted/unknown lens = full legacy "all" deck) ----
     const lens = resolveHomeLens(options.homeLens != null ? options.homeLens : options.lens);
     const compactOn = lens === "all" ? options.compact === true : options.compact !== false;
+    // Wave 41-F: drawn only from the options-supplied payload (APEX PRIME / INTAFACED); never read from srcObj, never in APEX TERMINAL.
+    const floorHtml = options.frontierEngines && typeof options.frontierEngines === "object" && options.edition !== "terminal"
+      ? renderFrontierCommandFloorHtml(options.frontierEngines, { viewer: isViewer, openDrawers: options.openDrawers })
+      : "";
     if (lens !== "all") {
       const lensBanner = renderPreAccountDualMeterHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance });
       let lensBody = "";
@@ -6261,6 +6469,7 @@
           renderMultiVenueConnectorHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance, mvTier: options.mvTier });
       } else if (lens === "alpha") {
         lensBody =
+          floorHtml +
           renderCherryPickHeadlineKpiHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance }) +
           renderCherryPickDashboardHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance }) +
           renderUnifiedPerfLedgerHtml(srcObj, {
@@ -6283,6 +6492,7 @@
           });
       } else {
         lensBody =
+          floorHtml +
           renderMasterDesksBoardHtml(srcObj, { mdTab: options.mdTab, hideBalance: hideBalance }) +
           renderLiveTrackingPanelHtml(srcObj, {
             ltTab: options.ltTab || "couplings",
@@ -6359,6 +6569,7 @@
       nextActionsHtml +
       zeroCapRolloutHtml +
       cherryHeadlineHtml +
+      floorHtml +
       '<section class="hnc-banner" data-v21-13-home-command="1" aria-label="APEX v' + esc(VERSION) + ' Live Platform Command Banner">' +
       '<div class="hnc-banner-top">' +
       '<div class="zc-head-l">' +
@@ -6574,6 +6785,7 @@
     renderSolanaSpeedStackHtml: renderSolanaSpeedStackHtml,
     renderLiveTrackingPanelHtml: renderLiveTrackingPanelHtml,
     renderHomeUpgradeDeckHtml: renderHomeUpgradeDeckHtml,
+    renderFrontierCommandFloorHtml: renderFrontierCommandFloorHtml,
     renderSystemMapHtml: renderSystemMapHtml,
     renderNextActionsBarHtml: renderNextActionsBarHtml,
     renderPageExplainerHtml: renderPageExplainerHtml,

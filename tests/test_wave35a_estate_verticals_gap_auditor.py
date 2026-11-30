@@ -184,7 +184,7 @@ def test_constitutional_flags_schema_and_version() -> None:
     assert aud.LIVE_ORDER_CAPABLE is False
     assert aud.EXECUTION_MODE == "PAPER_SHADOW_ONLY"
     assert aud.SCHEMA == "apex.estate_verticals_gap_audit.v1"
-    assert aud.TARGET_CONTROL_CENTER_VERSION == "21.15.0"
+    assert aud.TARGET_CONTROL_CENTER_VERSION == "22.1.0"
     assert aud.ALL_COVERAGE_STATUSES == (
         "LIVE_CAPABLE_DISARMED", "COVERED_REAL_DATA_VERIFIED", "BUILT_BUT_UNDER_EXPLOITED",
         "PARTIAL_OFFLINE_ONLY", "MISSED_UNBUILT_OPPORTUNITY")
@@ -682,8 +682,12 @@ def test_strictly_read_only_and_never_opens_forbidden_or_data_files(tmp_path: Pa
     data_prefix, state_prefix = str(data).replace("\\", "/"), str(state).replace("\\", "/")
     assert not [o for o in norm if o.startswith(data_prefix)], "a data-lake file was opened"
     state_opened = sorted({o[len(state_prefix) + 1:] for o in norm if o.startswith(state_prefix)})
-    whitelisted_present = sorted(f for _k, f in aud._STATE_ARTIFACTS if (state / f).is_file())
-    assert len(whitelisted_present) == 8      # the synthetic state has no performance ledger, so it must not be "opened"
+    # Wave 41-F: the 13 sealed Wave 40-41 snapshots are a second, explicit whitelist (read only to verify their seals).
+    whitelist = [f for _k, f in aud._STATE_ARTIFACTS] + [f for _k, f, *_rest in aud._FRONTIER_ENGINE_SNAPSHOTS]
+    whitelisted_present = sorted(f for f in whitelist if (state / f).is_file())
+    # The synthetic state has no performance ledger and no Wave 40-B frontier snapshot (that one is frontier, not pillar,
+    # evidence), so neither may be "opened".
+    assert len(whitelisted_present) == 8 + 12
     assert state_opened == whitelisted_present, state_opened     # nothing but the whitelisted artifacts that exist
     repo_opened = [o for o in norm if not o.startswith((data_prefix, state_prefix))]
     assert repo_opened and all(o.endswith((".py", ".rs", ".mjs")) for o in repo_opened), "only source files may be read from the repo"
@@ -877,7 +881,7 @@ def test_cli_text_and_json(capsys: pytest.CaptureFixture[str], full_env: Dict[st
     assert aud.SCHEMA in out and "gap #1:" in out and "snapshot_sha256=" in out
     assert aud.main(["--json", "--now-ms", str(NOW_MS), "--data-dir", str(full_env["data"]), "--state-dir", str(full_env["state"])]) == 0
     snap = json.loads(capsys.readouterr().out)
-    assert snap["schema"] == aud.SCHEMA and snap["target_control_center_version"] == "21.15.0"
+    assert snap["schema"] == aud.SCHEMA and snap["target_control_center_version"] == "22.1.0"
     assert aud.verify_snapshot_integrity(snap) is True
     assert snap["data_lake"]["domains_present_count"] == 20
 

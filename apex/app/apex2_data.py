@@ -939,6 +939,7 @@ def depth(coin: str, post: Optional[Callable[[dict], object]] = None, role: str 
         if not bids or not asks:
             raise ValueError(f"Hyperliquid mainnet returned an empty orderbook for {coin}")
         res.update(ok=True, bids=bids, asks=asks, analytics=OD.book_analytics(bids, asks))
+        res["microstructure"] = res["analytics"].get("microstructure")   # Wave 41-F: top-level lift; analytics.microstructure stays
     except Exception as e:
         res.update(ok=False, error=f"{type(e).__name__}: {str(e)[:160]}")
     for old in [x for x, v in list(_cache.items()) if x.startswith("depth:") and time.time() - v[0] >= DEPTH_TTL_S]:

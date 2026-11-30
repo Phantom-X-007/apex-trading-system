@@ -1,4 +1,4 @@
-/* APEX Frontier Command OS: 3-Edition Studio (window.ApexEditionStudio), Wave 39-B, v22.0.0.
+/* APEX Frontier Command OS: 3-Edition Studio (window.ApexEditionStudio), Wave 39-B, v22.1.0.
 
    Three editions of one OS:
      prime      APEX PRIME      full internal fund & asset-management OS (every desk, engine, control)
@@ -22,7 +22,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "22.0.0";
+  const VERSION = "22.1.0";
   const SAFE_HASH_ROUTE_RE = /^#\/[a-z0-9/_-]*$/i;
   const SLUG_RE = /^[a-z0-9_-]{1,32}$/;
   const EDITION_IDS = Object.freeze(["prime", "intafaced", "terminal"]);
@@ -1003,6 +1003,73 @@
     );
   }
 
+  /* Wave 41-F: Edition 2 live binding to the sealed Wave 41-E desk snapshot (payload.frontier_engines_v22_1.intafaced_mm_desk). app.js
+     hands this roll-up over only for APEX PRIME / APEX INTAFACED; the licensed edition never receives it. Absent, the desk says so. */
+  function mmDeskOf(payload) {
+    const fe = isObj(payload) && isObj(payload.frontier_engines_v22_1) ? payload.frontier_engines_v22_1 : null;
+    const mm = fe && isObj(fe.intafaced_mm_desk) ? fe.intafaced_mm_desk : null;
+    return mm && mm.status === "verified" ? mm : null;
+  }
+
+  function renderIntafacedLiveTelemetryHtml(payload) {
+    const fe = isObj(payload) && isObj(payload.frontier_engines_v22_1) ? payload.frontier_engines_v22_1 : null;
+    const raw = fe && isObj(fe.intafaced_mm_desk) ? fe.intafaced_mm_desk : null;
+    const mm = mmDeskOf(payload);
+    if (!mm) {
+      const st = raw && raw.status === "tampered" ? "SNAPSHOT FAILED ITS SEAL · HIDDEN" : "AWAITING SEALED DESK SNAPSHOT";
+      return (
+        '<section class="fos-plate" data-fos-mm-live="0" aria-label="Intafaced MM desk telemetry">' +
+        '<div class="fos-head"><h3 class="fos-title"><span class="fos-idx">03 //</span> MM Desk Telemetry · Wave 41-E</h3>' +
+        pill(st, raw && raw.status === "tampered" ? "crit" : "") + "</div>" +
+        '<div class="fos-empty">Run the full refresh (Stage 38 writes the sealed Intafaced MM desk snapshot). Until then the planner below is a model on this device.</div>' +
+        "</section>"
+      );
+    }
+    const route = isObj(mm.hedge_router) ? mm.hedge_router : {};
+    const yld = isObj(mm.r1_margin_yield) ? mm.r1_margin_yield : {};
+    const fees = isObj(mm.fees) ? mm.fees : {};
+    const quotes = arr(mm.quotes).filter(isObj).slice(0, 6);
+    const isolated = mm.three_plane_isolated === true && mm.apex_holds_customer_funds !== true && toNum(mm.customer_order_inputs, 0) === 0;
+    const drift = String(route.drift_status || "").toUpperCase();
+    const mt5 = String(route.mt5_status || "").toUpperCase();
+    const actions = quotes.filter(function (q) { return String(q.action || "NONE").toUpperCase() !== "NONE"; }).length;
+    const carry = toNum(yld.net_carry_bps_on_idle, null);
+    const rows = quotes.map(function (q) {
+      return (
+        "<tr><td><b>" + esc(cleanText(q.symbol, 16)) + "</b></td>" +
+        "<td>" + pill(cleanText(q.scenario || "CALM", 32).replace(/_/g, " "), String(q.scenario || "CALM").toUpperCase() === "CALM" ? "ok" : "warn") + "</td>" +
+        "<td>" + pill(cleanText(q.action || "NONE", 24).replace(/_/g, " "), String(q.action || "NONE").toUpperCase() === "NONE" ? "" : "warn") + "</td>" +
+        '<td class="n">' + esc(q.bid_distance_bp === null || q.bid_distance_bp === undefined ? "pulled" : String(q.bid_distance_bp) + " bp") + "</td>" +
+        '<td class="n">' + esc(q.ask_distance_bp === null || q.ask_distance_bp === undefined ? "pulled" : String(q.ask_distance_bp) + " bp") + "</td></tr>"
+      );
+    }).join("");
+    return (
+      '<section class="fos-plate" data-fos-mm-live="1" aria-label="Intafaced MM desk telemetry">' +
+      '<div class="fos-head"><h3 class="fos-title"><span class="fos-idx">03 //</span> MM Desk Telemetry · Wave 41-E</h3>' +
+      pill("SEALED SNAPSHOT · " + (mm.is_live_data === true ? "LIVE DATA" : "OFFLINE FIXTURE"), mm.is_live_data === true ? "ok" : "") + "</div>" +
+      '<div class="fos-badges" data-fos-mm-badges="1">' +
+      pill(isolated ? "THREE-PLANE ISOLATED · VERIFIED" : "ISOLATION CHECK FAILED", isolated ? "ok" : "crit") +
+      pill(drift === "PERMANENTLY_BLOCKED" ? "DRIFT HARD-BLOCKED" : "DRIFT STATUS UNKNOWN", drift === "PERMANENTLY_BLOCKED" ? "ok" : "crit") +
+      pill(mt5 === "DEMO_ONLY" ? "MT5 DEMO_ONLY" : "MT5 STATUS UNKNOWN", mt5 === "DEMO_ONLY" ? "ok" : "warn") +
+      pill("PAPER SHADOW · ZERO LIVE ORDERS", "accent") +
+      "</div>" +
+      '<div class="fos-kpis" data-fos-mm-live-kpis="1">' +
+      kpi("A", "Adaptive toxic-flow quotes", String(quotes.length) + " books", quotes.length ? "ok" : "muted",
+          String(actions) + " defensive actions (widen / pull)", "SEALED · Wave 41-E") +
+      kpi("B", "14-venue hedge router", String(toNum(route.active_venue_count, 0)) + " active · " + String(toNum(route.guard_count, 0)) + " guards",
+          toNum(route.active_venue_count, 0) >= 14 ? "ok" : "warn", String(toNum(route.hedge_candidates, 0)) + " hedge candidates · dry-run plan only", "SEALED · routing") +
+      kpi("C", "R1 idle margin yield", carry === null ? "–" : fmtFixed(carry, 2) + " bp", carry !== null && carry > 0 ? "ok" : "muted",
+          yld.rate_map_supplied === true ? "net carry on idle margin (plan only)" : "no R1 rate map supplied: no yield claimed", "SEALED · R1") +
+      kpi("D", "Locked fee spec", (fees.perp_builder_fee_bp ? String(fees.perp_builder_fee_bp) + " bp perp" : INTAFACED_SPEC.perp_builder_fee + " perp"), "",
+          (fees.all_in_taker_bp ? String(fees.all_in_taker_bp) + " bp all-in taker" : INTAFACED_SPEC.perp_taker_all_in + " all-in taker"), "LOCKED 2026-11-23") +
+      "</div>" +
+      '<div class="fos-scroll"><table class="fos-table" data-fos-mm-quotes="1"><thead><tr><th>Book</th><th>Scenario</th><th>Action</th><th>Bid distance</th><th>Ask distance</th></tr></thead><tbody>' +
+      rows + "</tbody></table></div>" +
+      '<p class="fos-prov">Quotes are scenario fixtures run through the toxic-flow engine; nothing is sent. APEX (unified mode) and the builder-fee address (standard mode) stay separate planes.</p>' +
+      "</section>"
+    );
+  }
+
   function renderIntafacedDeskHtml(payload, opts) {
     const o = isObj(opts) ? opts : {};
     if (o.viewer) {
@@ -1015,7 +1082,8 @@
       );
     }
     const mm = pickSnap(payload, "mm_quoting");
-    const breach = !!(mm && mm.available && mm.three_plane_isolated === false);
+    const desk = mmDeskOf(payload);
+    const breach = !!(mm && mm.available && mm.three_plane_isolated === false) || !!(desk && desk.three_plane_isolated !== true);
     return (
       '<section class="fos-root" data-fos-intafaced-desk="1" data-edition="intafaced" aria-label="APEX INTAFACED market-making desk">' +
       '<div class="fos-isolation' + (breach ? " is-breach" : "") + '" data-fos-isolation="1" role="note">' +
@@ -1027,6 +1095,7 @@
       '<div class="fos-head"><h2 class="fos-h1"><span class="fos-idx">02 //</span> APEX INTAFACED · MM Command</h2>' + pill("In-house MM + 14 venues", "accent") + "</div>" +
       renderIntafacedKpis(payload) +
       "</div>" +
+      renderIntafacedLiveTelemetryHtml(payload) +
       renderMmPlannerHtml(payload, o.mm) +
       '<div class="fos-grid-2">' + renderIntafacedRulesHtml() + renderToxicStripHtml(payload) + "</div>" +
       renderHedgeMatrixHtml(payload) +
@@ -1828,6 +1897,7 @@
     renderPageGuideBannerHtml: renderPageGuideBannerHtml,
     renderPrimeLensBarHtml: renderPrimeLensBarHtml,
     renderIntafacedDeskHtml: renderIntafacedDeskHtml,
+    renderIntafacedLiveTelemetryHtml: renderIntafacedLiveTelemetryHtml,
     renderLicensedTerminalHtml: renderLicensedTerminalHtml,
     computeMmQuote: computeMmQuote,
     computeAlgoPlan: computeAlgoPlan,
