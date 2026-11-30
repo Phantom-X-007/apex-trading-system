@@ -1,20 +1,34 @@
-/* APEX Terminal — Pro Multi-Pane Workspace, TradingView Canvas Chart & Institutional Styling.
-   Pure local CSS, zero external imports, dark obsidian palette with acid-lime & cyan telemetry accents. */
+/* APEX Terminal workspace and shared chart/depth surface. */
 .term-shell {
   display: grid;
-  grid-template-columns: 230px minmax(0, 1fr) 310px;
-  gap: 14px;
+  grid-template-columns: minmax(0, 230px) minmax(0, 1fr) minmax(0, 310px);
+  gap: 10px;
   align-items: start;
+  min-width: 0;
 }
 .term-pane {
-  background: linear-gradient(180deg, rgba(16, 20, 17, 0.96) 0%, rgba(11, 14, 12, 0.98) 100%);
+  position: relative;
+  background: var(--fos-plate, var(--card));
   border: 1px solid var(--line);
-  border-radius: var(--r);
+  border-radius: 2px;
   padding: 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+}
+.term-pane::before,
+.tv-wrap::before,
+.depth-host::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 9px;
+  height: 9px;
+  border-top: 1px solid var(--accent, var(--acid, #ff6a2b));
+  border-left: 1px solid var(--accent, var(--acid, #ff6a2b));
+  pointer-events: none;
+  z-index: 1;
 }
 .term-pane h2 {
   font-size: 13px;
@@ -32,6 +46,7 @@
   flex-direction: column;
   gap: 4px;
   max-height: 540px;
+  min-width: 0;
   overflow-y: auto;
 }
 .term-wl-row {
@@ -40,23 +55,36 @@
   justify-content: space-between;
   gap: 8px;
   padding: 8px 10px;
-  border-radius: 9px;
-  background: transparent;
-  border: 1px solid transparent;
-  color: var(--text);
+  border-radius: 2px !important;
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  color: var(--text) !important;
+  box-shadow: none !important;
   cursor: pointer;
   min-height: 38px;
   width: 100%;
   text-align: left;
   font-size: 13px;
 }
-.term-wl-row:hover { background: var(--hover); border-color: var(--line); }
-.term-wl-row.on { background: rgba(255, 106, 43, 0.10); border-color: rgba(255, 106, 43, 0.36); }
-.term-wl-sym { display: flex; align-items: center; gap: 6px; font-weight: 600; min-width: 0; }
-.term-wl-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--acid); flex: none; }
+/* Keep terminal buttons above the global skin's important button rules. */
+.term-wl .term-wl-row:hover:not(.on),
+.tv-toolbar .tv-btn:hover:not(.on) {
+  background: var(--hover) !important;
+  border-color: var(--line) !important;
+}
+.term-wl .term-wl-row.on,
+.tv-toolbar .tv-btn.on {
+  --term-active: var(--accent, var(--acid, #ff6a2b));
+  background: var(--raise) !important;
+  background: color-mix(in srgb, var(--term-active) 12%, var(--card)) !important;
+  border-color: var(--term-active) !important;
+  box-shadow: inset 2px 0 var(--term-active) !important;
+}
+.term-wl-sym { display: flex; align-items: center; gap: 6px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.term-wl-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent, var(--acid, #ff6a2b)); flex: none; }
 .term-wl-px { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.2; font-variant-numeric: tabular-nums; }
 
-/* Interactive TradingView Canvas Container */
+/* Chart controls and readouts */
 .tv-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -66,55 +94,65 @@
   padding-bottom: 6px;
   border-bottom: 1px solid var(--line2);
 }
-.tv-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.tv-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .tv-btn {
   min-height: 30px;
   padding: 0 10px;
-  border-radius: 7px;
+  border-radius: 2px !important;
   font-size: 12px;
   font-weight: 600;
-  background: var(--raise);
-  border: 1px solid var(--edge);
-  color: var(--soft);
+  background: var(--fos-plate, var(--card)) !important;
+  border: 1px solid var(--line) !important;
+  color: var(--soft) !important;
+  box-shadow: none !important;
   cursor: pointer;
 }
-.tv-btn.on { background: rgba(255, 106, 43, 0.16); border-color: rgba(255, 106, 43, 0.48); color: #ffffff; }
-.tv-btn.ov-cyan.on { background: rgba(56, 232, 214, 0.14); border-color: #38e8d6; color: #38e8d6; }
-.tv-btn.ov-amber.on { background: rgba(255, 178, 36, 0.14); border-color: #ffb224; color: #ffb224; }
-.tv-btn.ov-violet.on { background: rgba(192, 140, 255, 0.14); border-color: #c08cff; color: #c08cff; }
-.tv-btn.ov-blue.on { background: rgba(156, 195, 255, 0.14); border-color: #9cc3ff; color: #9cc3ff; }
+.tv-toolbar .tv-btn.on { color: var(--text) !important; }
+.tv-toolbar .tv-btn.ov-cyan.on { color: var(--cyan, #38e8d6) !important; }
+.tv-toolbar .tv-btn.ov-amber.on { color: var(--warn) !important; }
+.tv-toolbar .tv-btn.ov-violet.on { color: var(--halt, #c08cff) !important; }
+.tv-toolbar .tv-btn.ov-blue.on { color: var(--info) !important; }
+.tv-btn:focus-visible,
+.term-wl-row:focus-visible { outline: 2px solid var(--accent, var(--acid, #ff6a2b)); outline-offset: -2px; }
 
-.tv-wrap {
+.tv-host,
+.depth-host { min-width: 0; max-width: 100%; }
+.tv-wrap,
+.depth-host {
   position: relative;
   width: 100%;
-  background: #070907;
-  border: 1px solid var(--line2);
-  border-radius: 10px;
+  box-sizing: border-box;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 2px;
   overflow: hidden;
-  user-select: none;
 }
-.tv-canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+.tv-wrap { user-select: none; }
+.tv-empty { padding: 18px; }
+.tv-canvas { display: block; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
 .tv-hud {
   position: absolute;
-  top: 6px;
+  top: 5px;
   left: 10px;
   right: 84px;
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 2px 8px;
   align-items: center;
-  font-size: 11.5px;
+  font-size: 11px;
+  line-height: 1.25;
   pointer-events: none;
   z-index: 2;
-  background: rgba(7, 9, 7, 0.72);
-  padding: 2px 6px;
-  border-radius: 6px;
+  padding: 2px 0;
+  max-height: 104px;
+  overflow: hidden;
 }
+.tv-hud > span { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tv-sym { font-weight: 700; color: var(--text); letter-spacing: .04em; }
 .tv-tag { font-family: var(--mono); font-size: 11px; }
-.tv-tag.ema20 { color: #38e8d6; }
-.tv-tag.ema50 { color: #ffb224; }
-.tv-tag.vwap { color: #c08cff; }
+.tv-tag.ema20 { color: var(--cyan, #38e8d6); }
+.tv-tag.ema50 { color: var(--warn); }
+.tv-tag.vwap { color: var(--halt, #c08cff); }
 
 /* Institutional Tier & Badge Cards */
 .tier-grid {
@@ -136,23 +174,15 @@
 
 .arb-pos { color: var(--acid); font-weight: 600; }
 .depth-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 8px 12px;
-  background: var(--raise);
-  border: 1px solid var(--line2);
-  border-radius: 9px;
-  font-size: 12.5px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
+  gap: 1px;
+  background: var(--line);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  font-size: 12px;
 }
-.depth-host {
-  position: relative;
-  width: 100%;
-  background: #070907;
-  border: 1px solid var(--line2);
-  border-radius: 10px;
-  overflow: hidden;
-}
+.depth-strip > span { min-width: 0; padding: 6px 8px; background: var(--fos-plate, var(--card)); overflow-wrap: anywhere; }
 .port-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -176,16 +206,30 @@
 }
 
 @media (max-width: 1220px) {
-  .term-shell { grid-template-columns: 200px minmax(0, 1fr); }
+  .term-shell { grid-template-columns: minmax(0, 200px) minmax(0, 1fr); }
   .term-pane.term-right { grid-column: 1 / -1; }
 }
 @media (max-width: 820px) {
   .term-shell { grid-template-columns: minmax(0, 1fr); }
   .term-wl { flex-direction: row; flex-wrap: nowrap; overflow-x: auto; max-height: none; padding-bottom: 4px; }
-  .term-wl-row { width: auto; flex: none; min-width: 128px; border: 1px solid var(--line); }
+  .term-wl-row { width: auto; flex: none; min-width: 128px; border-color: var(--line) !important; }
   .tier-grid { grid-template-columns: minmax(0, 1fr); }
   .port-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 }
+@media (max-width: 699px) {
+  .term-wl-row,
+  .tv-btn { min-height: 44px; }
+  .tv-btn { min-width: 44px; }
+  .term-pane { padding: 9px; }
+  .tv-toolbar { gap: 5px; }
+  .tv-hud { column-gap: 6px; }
+}
 @media (max-width: 400px) {
   .port-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .term-wl-row,
+  .tv-btn { transition: none !important; animation: none; }
+  button.term-wl-row:active:not(:disabled),
+  button.tv-btn:active:not(:disabled) { transform: none !important; }
 }
