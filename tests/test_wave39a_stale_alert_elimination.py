@@ -76,6 +76,15 @@ def _sidecar(state: Path) -> dict:
     return json.loads((state / B.PROVENANCE_FILE).read_text(encoding="utf-8"))
 
 
+def _with_digest(body: dict) -> dict:
+    return {**body, "snapshot_sha256": hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()}
+
+
+def _write_sidecar(state: Path, feeds: dict) -> None:
+    body = {"schema": B.PROVENANCE_SCHEMA, "paper_shadow_only": True, "live_order_capable": False, "feeds": feeds}
+    (state / B.PROVENANCE_FILE).write_bytes(canonical_json(_with_digest(body)).encode("utf-8") + b"\n")
+
+
 # ------------------------------------------------------------------------------------------------ 1a. provenance loader
 def test_provenance_missing_corrupt_or_foreign_schema_is_empty_not_an_error(tmp_path):
     assert D._load_snapshot_provenance(tmp_path) == {}
@@ -88,17 +97,25 @@ def test_provenance_missing_corrupt_or_foreign_schema_is_empty_not_an_error(tmp_
 
 
 def test_provenance_maps_every_recorded_origin_onto_the_three_words(tmp_path):
-    feeds = {
+    origins = {
         "portfolio_risk": {"origin": "offline_fixture"},
         "onchain_flow": {"data_origin": "offline_sample"},
         "ops_sentinel": {"origin": "saved_producer"},                 # a live public recorder's file
         "tenant_entitlements": {"origin": "saved_producer"},          # any other producer's file
         "usd_rate_map": {"origin": "live_public"},
-        "sor_plan": "offline_fixture",                                # bare strings are accepted too
+        "sor_plan": {"origin": "offline_fixture"},
         "mm_quoting": {"origin": "local_verified"},
-        "weird": {"origin": "CI_DETERMINISTIC_BENCHMARK"},            # not one of the three: ignored, never guessed
+        "vol_surface": {"origin": "CI_DETERMINISTIC_BENCHMARK"},      # a bound row with an unknown origin
     }
-    (tmp_path / B.PROVENANCE_FILE).write_text(json.dumps({"schema": B.PROVENANCE_SCHEMA, "feeds": feeds}), encoding="utf-8")
+    feeds = {}
+    for name, origin in origins.items():
+        filename = B.SNAPSHOT_FILES[name]
+        wire = canonical_json({"fixture": name}).encode("utf-8") + b"\n"
+        (tmp_path / filename).write_bytes(wire)
+        feeds[name] = {"file": filename, "wire_sha256": hashlib.sha256(wire).hexdigest(), **origin}
+    feeds["funding_basis"] = "offline_fixture"                       # unsigned per-file marks are ignored
+    feeds["foreign"] = feeds["portfolio_risk"]                       # a foreign feed cannot vouch for a canonical file
+    _write_sidecar(tmp_path, feeds)
     got = D._load_snapshot_provenance(tmp_path)
     assert got == {
         "portfolio_risk": "offline_sample", "onchain_flow": "offline_sample", "ops_sentinel": "live_public",
@@ -108,14 +125,17 @@ def test_provenance_maps_every_recorded_origin_onto_the_three_words(tmp_path):
 
 
 def test_a_fixture_mark_is_bound_to_the_exact_bytes_written(tmp_path):
-    body = json.dumps({"schema": "apex.portfolio_risk.v1"}) + "\n"
-    (tmp_path / "portfolio_risk.json").write_text(body, encoding="utf-8")
-    row = {"file": "portfolio_risk.json", "origin": "offline_fixture", "wire_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()}
-    (tmp_path / B.PROVENANCE_FILE).write_text(json.dumps({"schema": B.PROVENANCE_SCHEMA, "feeds": {"portfolio_risk": row}}), encoding="utf-8")
+    body = b'{"schema":"apex.portfolio_risk.v1"}\n'
+    path = tmp_path / "portfolio_risk.json"
+    path.write_bytes(body)
+    row = {"file": path.name, "origin": "offline_fixture", "wire_sha256": hashlib.sha256(body).hexdigest()}
+    _write_sidecar(tmp_path, {"portfolio_risk": row})
     assert D._load_snapshot_provenance(tmp_path)["portfolio_risk"] == "offline_sample"
-    # A producer rewrites the file: it is live evidence again (the same rule refresh_all_intel.load_snapshots applies).
-    (tmp_path / "portfolio_risk.json").write_text(json.dumps({"schema": "apex.portfolio_risk.v1", "rewritten": True}) + "\n", encoding="utf-8")
-    assert D._load_snapshot_provenance(tmp_path)["portfolio_risk"] == "local_verified"
+    # A producer rewrite invalidates the old fixture binding, even if the decoded object is identical.
+    path.write_bytes(body.replace(b"\n", b"\r\n"))
+    provenance = D._load_snapshot_provenance(tmp_path)
+    assert "portfolio_risk" not in provenance
+    assert D._resolve_feed_origin(tmp_path, provenance, "portfolio_risk", filename=path.name) == "unknown"
 
 
 def test_explicit_markers_inside_a_snapshot_win(tmp_path, sample_fresh):
@@ -684,42 +704,68 @@ def test_ops_telemetry_asks_once_for_the_production_state_and_survives_a_failure
     assert threading.active_count() < 50 and not any(t.name == "apex-public-refresh" for t in threading.enumerate())
 
 
-def test_auto_refresh_needs_a_missing_or_old_public_feed(monkeypatch, tmp_path):
+@pytest.mark.parametrize("due", ["telemetry_spine", "weather_markets"])
+def test_auto_refresh_needs_a_missing_or_old_public_feed(monkeypatch, tmp_path, sample_fresh, now_ms, due):
     state = _production_process(monkeypatch, tmp_path)
-    started: list[int] = []
-    release = threading.Event()
-    monkeypatch.setattr(D, "_public_refresh_worker", lambda: started.append(1) or release.wait(5))
-    for name in ("ops_sentinel.json", "telemetry_spine.json"):
-        (state / name).write_text("{}", encoding="utf-8")                            # both fresh: nothing to do
+    monkeypatch.setattr(D, "now_utc", lambda: now_ms / 1000)
+    started: list[set[str]] = []
+    monkeypatch.setattr(D, "_public_refresh_worker", lambda: started.append(D._PUBLIC_REFRESH_STATE["selected"]))
+    fresh = {name: sample_fresh[name] for name in PUBLIC_FEEDS}
+    fresh["venue_measurements"] = RLM.build_venue_measurements_live(
+        state_dir=state, now_ms=now_ms, offline_only=False, venue_transport=RLM._build_offline_venue_transport(now_ms),
+    )
+    fresh["intel_summary"] = _with_digest({"schema": "apex.intel_summary.v1", "now_ms": now_ms, "input_mode": "live-public"})
+    for name, doc in fresh.items():
+        (state / f"{name}.json").write_text(canonical_json(doc), encoding="utf-8")
     assert D._maybe_trigger_public_refresh(None) is False and started == []
-    old = time.time() - D.PUBLIC_REFRESH_STALE_S - 60                                # one of the two older than 600 s
-    os.utime(state / "telemetry_spine.json", (old, old))
+
+    if due == "telemetry_spine":
+        old_ms = now_ms - int((D.PUBLIC_REFRESH_STALE_S + 60) * 1000)
+        aged = {k: v for k, v in fresh[due].items() if k != "snapshot_sha256"}
+        aged["generated_ms"] = old_ms
+        (state / f"{due}.json").write_text(canonical_json(_with_digest(aged)), encoding="utf-8")
+    else:
+        (state / f"{due}.json").unlink()
     assert D._maybe_trigger_public_refresh(None) is True
-    release.set()
     D._PUBLIC_REFRESH_STATE["thread"].join(5)
-    assert started == [1]
+    assert started == [{due}]
 
 
 def test_auto_refresh_starts_one_daemon_thread_and_throttles_to_one_per_five_minutes(monkeypatch, tmp_path):
     _production_process(monkeypatch, tmp_path)
     started: list[int] = []
     release = threading.Event()
-    monkeypatch.setattr(D, "_public_refresh_worker", lambda: started.append(1) or release.wait(5))
-    assert D._maybe_trigger_public_refresh(None) is True                             # the state dir has no feeds at all: missing counts as old
-    th = D._PUBLIC_REFRESH_STATE["thread"]
-    assert th.daemon is True and th.name == "apex-public-refresh" and th.is_alive()
-    for _ in range(5):
-        assert D._maybe_trigger_public_refresh(None) is False                        # one active thread, however often it is asked
-    assert [t.name for t in threading.enumerate()].count("apex-public-refresh") == 1
-    release.set()
-    th.join(5)
-    assert not th.is_alive()
-    assert D._maybe_trigger_public_refresh(None) is False                            # inside the 300 s gap
-    D._PUBLIC_REFRESH_STATE["last_attempt"] -= D.PUBLIC_REFRESH_MIN_GAP_S + 1
-    release.clear()
-    assert D._maybe_trigger_public_refresh(None) is True and started == [1, 1]
-    release.set()
-    D._PUBLIC_REFRESH_STATE["thread"].join(5)
+    entered = threading.Event()
+
+    def worker():
+        started.append(1)
+        entered.set()
+        release.wait(10)
+
+    monkeypatch.setattr(D, "_public_refresh_worker", worker)
+    try:
+        assert D._maybe_trigger_public_refresh(None) is True
+        assert entered.wait(5)
+        th = D._PUBLIC_REFRESH_STATE["thread"]
+        assert th.daemon is True and th.name == "apex-public-refresh" and th.is_alive()
+        assert D._PUBLIC_REFRESH_STATE["selected"] == {*PUBLIC_FEEDS, "venue_measurements", "intel_summary"}
+        for _ in range(5):
+            assert D._maybe_trigger_public_refresh(None) is False
+        assert [t.name for t in threading.enumerate()].count("apex-public-refresh") == 1
+        release.set()
+        th.join(5)
+        assert not th.is_alive()
+        assert D._maybe_trigger_public_refresh(None) is False                        # inside the 300 s gap
+        D._PUBLIC_REFRESH_STATE["last_attempt"] -= D.PUBLIC_REFRESH_MIN_GAP_S + 1
+        release.clear()
+        entered.clear()
+        assert D._maybe_trigger_public_refresh(None) is True
+        assert entered.wait(5) and started == [1, 1]
+    finally:
+        release.set()
+        thread = D._PUBLIC_REFRESH_STATE["thread"]
+        if thread is not None:
+            thread.join(5)
 
 
 def test_auto_refresh_without_a_state_directory_does_nothing(monkeypatch, tmp_path):

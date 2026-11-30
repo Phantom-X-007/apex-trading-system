@@ -80,8 +80,12 @@ def _seed_minimal_passing_repo(
             "import hmac\n"
             'BIND = "127.0.0.1"\n'
             'OWNER_ONLY = ("/api/log", "/api/audit")\n'
-            'HEADERS = ("Content-Security-Policy", "X-Frame-Options", "X-Content-Type-Options", "Referrer-Policy")\n'
-            'COOKIE_ATTR = "HttpOnly; SameSite=Strict"\n'
+            "def send_headers(self):\n"
+            '    self.send_header("Content-Security-Policy", "default-src \'self\'; script-src \'self\'")\n'
+            '    self.send_header("X-Frame-Options", "DENY")\n'
+            '    self.send_header("X-Content-Type-Options", "nosniff")\n'
+            '    self.send_header("Referrer-Policy", "no-referrer")\n'
+            '    self.send_header("Set-Cookie", "session=fixture; HttpOnly; SameSite=Strict; Secure")\n'
             "def for_viewer(path, obj): return obj\n"
             "def view_response(path, obj): return for_viewer(path, obj)\n"
             "def ok(a, b): return hmac.compare_digest(a, b)\n"
@@ -304,12 +308,14 @@ def test_repo_root_passes_code_gates_and_never_auto_passes_owner_signoff():
     for code_gate in (
         "oms_safety_defaults",
         "risk_envelope",
-        "kill_switch_infrastructure",
         "multi_venue_readiness",
         "terminal_and_ops_ui",
         "disaster_recovery",
     ):
         assert by_id[code_gate]["status"] == "PASS", f"{code_gate} unexpectedly {by_id[code_gate]}"
+    kill_gate = by_id["kill_switch_infrastructure"]
+    active_flags = kill_gate["evidence"]["active_halt_flags"] + kill_gate["evidence"]["active_flatten_flags"]
+    assert kill_gate["status"] == ("WARN" if active_flags else "PASS")
 
     assert by_id["owner_signoff_gate"]["status"] in ("WARN", "BLOCK")
     assert report["owner_signoff_required"] is True
@@ -428,12 +434,16 @@ def test_kill_switch_active_halt_flag_surfaced_never_bypassed(tmp_path):
     halt_file = tmp_path / "state" / "mainnet" / "HALT"
     halt_file.parent.mkdir(parents=True, exist_ok=True)
     halt_file.write_text("operator halt\n", encoding="utf-8")
+    flatten = tmp_path / "state/hl_core_exec/fixture/testnet/FLATTEN"
+    flatten.parent.mkdir(parents=True)
+    flatten.touch()
 
     rep = GL.run_go_live_readiness(tmp_path)
     ks = next(g for g in rep["gates"] if g["id"] == "kill_switch_infrastructure")
     assert ks["status"] == "WARN"
     assert "state/mainnet/HALT" in ks["evidence"]["active_halt_flags"]
-    assert halt_file.exists()  # strictly read-only; never deleted or bypassed
+    assert "state/hl_core_exec/fixture/testnet/FLATTEN" in ks["evidence"]["active_flatten_flags"]
+    assert halt_file.exists() and flatten.exists()
     assert rep["verdict"] == GL.VERDICT_ATTENTION
 
 
