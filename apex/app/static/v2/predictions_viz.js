@@ -335,6 +335,12 @@
     const visibleStacks = stacks.filter(function (stk) {
       return stk && stk.stack_id && !hidden[stk.stack_id];
     });
+    const openDrawers = {};
+    if (s.openDrawers && typeof s.openDrawers === "object") {
+      Object.keys(s.openDrawers).forEach(function (k) {
+        openDrawers[k] = s.openDrawers[k] === true;
+      });
+    }
     return {
       theme: String(s.theme || "obsidian-acid"),
       categoryFilter: String(s.categoryFilter || "ALL").toUpperCase(),
@@ -342,6 +348,10 @@
       hiddenStacks: hidden,
       expandedEngines: expanded,
       visibleStacks: visibleStacks,
+      edition: s.edition === undefined || s.edition === null ? "" : String(s.edition),
+      viewer: s.viewer === true,
+      openDrawers: openDrawers,
+      nowMs: typeof s.nowMs === "number" ? s.nowMs : undefined,
     };
   }
 
@@ -367,6 +377,241 @@
         return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
       })
       .join(" ");
+  }
+
+
+  /* ------------------------------------------------------------------ Wave 40-C Frontier executive strip kit
+     Local + CSP-safe (zero inline handlers, zero URLs). Uses the Frontier OS design classes (.fos-console,
+     .fos-kpis, .fos-pill, .fos-deep-drawer) so every strip inherits the obsidian grid, corner reticles and
+     edition accent resonance (Ember / Cyan / Gold). */
+  const FOS_SIM_ORIGINS = Object.freeze([
+    "offline_sample",
+    "simulated",
+    "sample_institutional_model",
+    "stress_fixture",
+    "historical_replay",
+    "demo_preview_sample",
+    "ci_deterministic_benchmark",
+    "degraded_clean_ci",
+  ]);
+
+  function fosEdition(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    let ed = String(o.edition === null || o.edition === undefined ? "" : o.edition).trim().toLowerCase();
+    if (!ed) {
+      try {
+        if (typeof document !== "undefined" && document && document.body && document.body.dataset) {
+          ed = String(document.body.dataset.edition || "").trim().toLowerCase();
+        }
+      } catch (_err) {
+        ed = "";
+      }
+    }
+    return ed === "prime" || ed === "intafaced" || ed === "terminal" ? ed : "";
+  }
+
+  function fosFirewalled(opts) {
+    return fosEdition(opts) === "terminal" || Boolean(opts && typeof opts === "object" && opts.viewer === true);
+  }
+
+  /* Simulated beats stale beats live: an offline sample is never a live alarm, an old snapshot never a live fault. */
+  function fosClassify(src) {
+    const c = src && typeof src === "object" ? src : {};
+    const origin = String(c.data_origin === null || c.data_origin === undefined ? "" : c.data_origin).trim().toLowerCase();
+    const mode = String(c.mode === null || c.mode === undefined ? "" : c.mode).trim().toUpperCase();
+    const simulated =
+      c.is_simulated === true ||
+      c.simulated === true ||
+      c.is_demo_sample === true ||
+      mode === "DEMO_PREVIEW_SAMPLE" ||
+      FOS_SIM_ORIGINS.indexOf(origin) !== -1;
+    const stale = c.is_stale === true || c.stale === true;
+    return { simulated: simulated, stale: stale, state: simulated ? "simulated" : stale ? "stale" : "live" };
+  }
+
+  function fosToneCls(tone) {
+    return tone === "ok" || tone === "warn" || tone === "crit" || tone === "info" || tone === "sim" || tone === "accent"
+      ? " is-" + tone
+      : "";
+  }
+
+  function fosPill(label, tone) {
+    return '<span class="fos-pill' + fosToneCls(tone) + '">' + esc(label) + "</span>";
+  }
+
+  /* Unflagged data is CURRENT (not simulated, not stale); an empty payload is STANDBY, never a verdict. */
+  function fosStatePill(cls, hasData) {
+    if (cls && cls.simulated) return fosPill("SIMULATED", "sim");
+    if (cls && cls.stale) return fosPill("STALE", "warn");
+    if (hasData === false) return fosPill("STANDBY", "");
+    return fosPill("CURRENT", "ok");
+  }
+
+  function fosKpi(label, value, sub, tone, key) {
+    const t = tone === "ok" || tone === "warn" || tone === "crit" ? " is-" + tone : tone === "muted" ? " is-muted" : "";
+    return (
+      '<div class="fos-kpi' + t + '"' + (key ? ' data-fos-kpi="' + esc(key) + '"' : "") + ">" +
+      '<span class="fos-k">' + esc(label) + "</span>" +
+      '<span class="fos-num fos-num-md fos-kpi-v">' + esc(value) + "</span>" +
+      (sub ? '<span class="fos-sub">' + esc(sub) + "</span>" : "") +
+      "</div>"
+    );
+  }
+
+  function fosStrip(id, title, pillsHtml, kpisHtml, noteText) {
+    return (
+      '<section class="fos-console fos-strip" data-fos-strip="' + esc(id) + '" aria-label="' + esc(title) + '">' +
+      '<div class="fos-head"><h2 class="fos-title"><span class="fos-idx">3-SEC</span> ' + esc(title) + "</h2>" +
+      pillsHtml + "</div>" +
+      '<div class="fos-kpis fos-kpi-grid">' + kpisHtml + "</div>" +
+      (noteText ? '<div class="fos-prov">' + esc(noteText) + "</div>" : "") +
+      "</section>"
+    );
+  }
+
+  function fosDrawer(id, title, countLabel, bodyHtml, isOpen) {
+    return (
+      '<details class="fos-deep-drawer" data-fos-drawer="' + esc(id) + '"' + (isOpen ? " open" : "") + ">" +
+      '<summary class="fos-deep-summary" data-fos-drawer-summary="' + esc(id) + '">' + esc(title) +
+      (countLabel ? ' <span class="fos-pill is-info" data-fos-drawer-count="1">' + esc(countLabel) + "</span>" : "") +
+      "</summary>" +
+      '<div class="fos-deep-body">' + bodyHtml + "</div></details>"
+    );
+  }
+
+  /* ------------------------------------------------------------------ 3-Second Executive Edge Strip (Wave 40-C)
+     Simulated fixtures and model-only forecasts are never counted as live edges and never raise a CRIT. */
+  const MARKET_FEED_RE = /weather|polymarket|kalshi|outcome|prediction/i;
+
+  function itemClass(item) {
+    return fosClassify(item);
+  }
+
+  function isLiveEdge(item) {
+    if (!item || typeof item !== "object") return false;
+    if (String(item.provenance || "") !== "LIVE FORWARD ON-DISK") return false;
+    const dir = String(item.direction || "").toUpperCase();
+    if (dir !== "LONG" && dir !== "SHORT" && dir !== "HEDGE") return false;
+    const c = itemClass(item);
+    return !c.simulated && !c.stale;
+  }
+
+  function divergenceFlag(item) {
+    if (!item || typeof item !== "object") return null;
+    const keys = ["resolution_divergence", "divergence_risk", "resolution_risk"];
+    for (let i = 0; i < keys.length; i++) {
+      const v = item[keys[i]];
+      if (v === true) return true;
+      if (v === false) return false;
+      if (typeof v === "string" && v.trim() !== "") {
+        const u = v.trim().toUpperCase();
+        return u === "HIGH" || u === "ELEVATED" || u === "YES" || u === "TRUE" || u === "WARN";
+      }
+    }
+    return null;
+  }
+
+  function ageText(p, nowMs) {
+    const direct = toNum(p.age_s, NaN);
+    let sec = direct;
+    if (!Number.isFinite(sec) && p.as_of_utc) {
+      const t = Date.parse(String(p.as_of_utc));
+      if (Number.isFinite(t)) sec = Math.max(0, (nowMs - t) / 1000);
+    }
+    if (!Number.isFinite(sec) || sec < 0) return "age not reported";
+    if (sec < 90) return "updated " + Math.round(sec) + "s ago";
+    if (sec < 5400) return "updated " + Math.round(sec / 60) + "m ago";
+    if (sec < 172800) return "updated " + (sec / 3600).toFixed(1) + "h ago";
+    return "updated " + Math.round(sec / 86400) + "d ago";
+  }
+
+  function renderPredictionsStrip(payload, st) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    const sum = p.summary && typeof p.summary === "object" ? p.summary : {};
+    const preds = Array.isArray(p.alpha_predictions) ? p.alpha_predictions : [];
+    const engines = Array.isArray(p.live_forward_engines) ? p.live_forward_engines : [];
+    const cls = fosClassify(Object.assign({}, sum, p));
+
+    let liveEdges = 0;
+    let modelOnly = 0;
+    let simulatedItems = 0;
+    let divergent = 0;
+    let divergenceReported = false;
+    for (let i = 0; i < preds.length; i++) {
+      const it = preds[i];
+      if (!it || typeof it !== "object") continue;
+      if (isLiveEdge(it)) liveEdges += 1;
+      else modelOnly += 1;
+      if (itemClass(it).simulated) simulatedItems += 1;
+      const dv = divergenceFlag(it);
+      if (dv !== null) divergenceReported = true;
+      if (dv === true) divergent += 1;
+    }
+
+    let feedTotal = 0;
+    let feedPresent = 0;
+    let feedStale = 0;
+    let feedSimulated = 0;
+    for (let j = 0; j < engines.length; j++) {
+      const e = engines[j];
+      if (!e || typeof e !== "object") continue;
+      const dv = divergenceFlag(e);
+      if (dv !== null) divergenceReported = true;
+      if (dv === true) divergent += 1;
+      const label = String(e.id || "") + " " + String(e.label || "");
+      if (!MARKET_FEED_RE.test(label)) continue;
+      feedTotal += 1;
+      const ecl = itemClass(e);
+      if (ecl.simulated) feedSimulated += 1;
+      else if (ecl.stale) feedStale += 1;
+      else if (e.present) feedPresent += 1;
+    }
+
+    const hasPayload = preds.length > 0 || engines.length > 0;
+    const edgeSub = hasPayload
+      ? modelOnly + " model-only forecast" + (modelOnly === 1 ? "" : "s") + " not counted" + (simulatedItems ? " · " + simulatedItems + " simulated" : "")
+      : "No predictions in this snapshot yet";
+    const feedValue = feedTotal > 0 ? feedPresent + " / " + feedTotal : "None";
+    const feedSub = feedTotal > 0
+      ? "Weather / Polymarket / Kalshi feeds" + (feedSimulated ? " · " + feedSimulated + " simulated" : "") + (feedStale ? " · " + feedStale + " stale" : "")
+      : "Weather / Polymarket / Kalshi recorders not in this payload";
+    /* Simulated and stale feeds are calm warnings (never CRIT) and never count as healthy live feeds. */
+    const feedTone = feedTotal === 0 ? "muted" : feedPresent < feedTotal ? "warn" : "ok";
+    const divValue = divergenceReported ? String(divergent) : "n/a";
+    const divTone = !divergenceReported ? "muted" : divergent > 0 ? "warn" : "ok";
+    const divSub = !divergenceReported
+      ? "No resolution-divergence flags reported"
+      : "Contracts whose resolution source may differ from the quoted market";
+    const nowMs = typeof st.nowMs === "number" && Number.isFinite(st.nowMs) ? st.nowMs : Date.now();
+    const fresh = ageText(p, nowMs);
+
+    const hasData = preds.length > 0 || engines.length > 0 || Object.keys(sum).length > 0;
+    const ageKnown = fresh !== "age not reported";
+    const kpis =
+      fosKpi(
+        "Live actionable edges",
+        String(liveEdges),
+        edgeSub,
+        cls.simulated ? "muted" : liveEdges > 0 ? "ok" : "muted",
+        "live-edges"
+      ) +
+      fosKpi("Market feed health", feedValue, feedSub, feedTone, "feed-health") +
+      fosKpi("Resolution-divergence risk", divValue, divSub, divTone, "divergence") +
+      fosKpi(
+        "Freshness",
+        cls.stale ? "STALE" : cls.simulated ? "SAMPLE" : ageKnown ? "CURRENT" : "UNKNOWN",
+        fresh,
+        cls.stale ? "warn" : cls.simulated || !ageKnown ? "muted" : "ok",
+        "freshness"
+      );
+    const pills = fosStatePill(cls, hasData) + fosPill("ADVISORY · ZERO ORDERS", "info");
+    return fosStrip(
+      "predictions",
+      "Signal desk at a glance",
+      pills,
+      kpis,
+      "Only live-forward, non-simulated, non-stale forecasts count as actionable. Model forecasts stay advisory."
+    );
   }
 
   /* ------------------------------------------------------------------ 1. Executive KPI & Provenance Header */
@@ -1218,7 +1463,13 @@
       const e = eng && typeof eng === "object" ? eng : {};
       const eid = String(e.id || ("engine_" + idx));
       const present = Boolean(e.present);
-      const tone = statusTone(e.status, present, T);
+      const baseTone = statusTone(e.status, present, T);
+      const eCls = fosClassify(e);
+      const tone = eCls.simulated
+        ? { fg: T.halt, bg: T.mutedBg, border: T.line, cls: "pill" }
+        : (eCls.stale && baseTone.cls === "pill bad"
+            ? { fg: T.warn, bg: T.warnBg, border: T.warn, cls: "pill warn" }
+            : baseTone);
       const metrics = e.metrics && typeof e.metrics === "object" ? e.metrics : {};
       const metricKeys = Object.keys(metrics).filter(function (k) {
         return metrics[k] !== null && metrics[k] !== undefined && metrics[k] !== "";
@@ -1295,6 +1546,7 @@
             '<span class="' + tone.cls + '" style="padding:3px 9px;border-radius:999px;font-size:10.5px;font-weight:700;' +
             'color:' + tone.fg + ';background:' + tone.bg + ';border:1px solid ' + hexToRgba(tone.fg, 0.35) + ';white-space:nowrap;">' +
               esc(e.status || (present ? "ACTIVE" : "NOT YET WRITTEN")) +
+              (eCls.simulated ? " · SIMULATED" : eCls.stale ? " · STALE" : "") +
             "</span>" +
           "</div>" +
           '<p style="margin:0;font-size:12px;line-height:1.42;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
@@ -1394,6 +1646,10 @@
 
               '<div style="margin-top:auto;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding-top:4px;border-top:1px solid var(--line,' + T.line + ');">' +
                 provenancePillHtml(item.provenance || "OFFLINE CAUSAL FORECAST", T) +
+                (function () {
+                  const ic = fosClassify(item);
+                  return ic.simulated || ic.stale ? fosStatePill(ic) : "";
+                })() +
                 '<span class="mono" style="font-size:10.5px;color:var(--muted,' + T.muted + ');">' + esc(fmtShortTs(item.as_of_utc)) + "</span>" +
               "</div>" +
             "</article>"
@@ -1578,16 +1834,31 @@
     const p = payload && typeof payload === "object" ? payload : {};
     const st = normalizeState(p, state);
     const T = resolveTheme(st);
+    const spf = p.stack_performance && typeof p.stack_performance === "object" ? p.stack_performance : {};
+    const stackCount = Array.isArray(spf.stacks) ? spf.stacks.length : 0;
+    const engineList = Array.isArray(p.live_forward_engines) ? p.live_forward_engines : [];
+    const engineCount = engineList.length;
+    const cmx = spf.correlation_matrix && typeof spf.correlation_matrix === "object" ? spf.correlation_matrix : {};
+    const sleeveCount = Array.isArray(cmx.labels) ? cmx.labels.length : (Array.isArray(cmx.sleeve_ids) ? cmx.sleeve_ids.length : 0);
+    const needle = st.search.trim().toLowerCase();
+    const searchHitsEngine = needle !== "" && engineList.some(function (e) {
+      if (!e || typeof e !== "object") return false;
+      return (String(e.id || "") + " " + String(e.label || "") + " " + String(e.summary_line || "")).toLowerCase().indexOf(needle) !== -1;
+    });
+    const stackOpen = st.openDrawers["stack-performance"] === true || (st.openDrawers["stack-performance"] !== false && Object.keys(st.hiddenStacks).length > 0);
+    const enginesOpen = st.openDrawers["live-engines"] === true || (st.openDrawers["live-engines"] !== false && (searchHitsEngine || Object.keys(st.expandedEngines).length > 0));
+    const corrOpen = st.openDrawers.correlation === true;
 
     return (
       '<div class="pr-root" data-pr="root" data-pr-theme="' + esc(T.id) + '" ' +
       'style="display:flex;flex-direction:column;gap:16px;width:100%;max-width:100%;box-sizing:border-box;' +
       'color:var(--text,' + T.text + ');font-family:var(--sans,sans-serif);">' +
+        renderPredictionsStrip(p, st) +
         renderHeaderAndKpis(p, T) +
-        renderStackPerformanceSection(p, st, T) +
-        renderLiveForwardEnginesSection(p, st, T) +
         renderPredictionsBoardSection(p, st, T) +
-        renderCorrelationSection(p, T) +
+        fosDrawer("stack-performance", "Stack performance, equity and drawdown", stackCount + " stacks", renderStackPerformanceSection(p, st, T), stackOpen) +
+        fosDrawer("live-engines", "Live on-disk forward engines", engineCount + " engines", renderLiveForwardEnginesSection(p, st, T), enginesOpen) +
+        fosDrawer("correlation", "Sleeve correlation matrix", sleeveCount + " sleeves", renderCorrelationSection(p, T), corrOpen) +
       "</div>"
     );
   }
@@ -1627,6 +1898,9 @@
       search: String(o.search || ""),
       hiddenStacks: Object.assign({}, o.hiddenStacks || {}),
       expandedEngines: Object.assign({}, o.expandedEngines || {}),
+      edition: o.edition === undefined || o.edition === null ? "" : String(o.edition),
+      viewer: o.viewer === true,
+      openDrawers: {},
     };
 
     function rerender(preserveSearchFocus) {
@@ -1662,6 +1936,14 @@
     function onClick(ev) {
       const target = ev && ev.target ? ev.target : null;
       if (!target) return;
+
+      /* Progressive-disclosure drawers: remember the operator's choice so a re-render never snaps them shut. */
+      const drawerId = _readAttr(target, "data-fos-drawer-summary");
+      if (drawerId) {
+        const det = typeof target.closest === "function" ? target.closest("details") : null;
+        state.openDrawers[String(drawerId)] = det && typeof det.open === "boolean" ? !det.open : state.openDrawers[String(drawerId)] !== true;
+        return;
+      }
 
       const filterVal = _readAttr(target, "data-pr-filter");
       if (filterVal) {
@@ -1763,6 +2045,7 @@
     renderDrawdownChartSvg: renderDrawdownChartSvg,
     renderCorrelationMatrixSvg: renderCorrelationMatrixSvg,
     renderPredictionsView: renderPredictionsView,
+    renderPredictionsStrip: renderPredictionsStrip,
     mountPredictionsView: mountPredictionsView,
   });
 

@@ -346,6 +346,196 @@
     });
   }
 
+
+  /* ------------------------------------------------------------------ Wave 40-C Frontier executive strip kit
+     Local + CSP-safe (zero inline handlers, zero URLs). Uses the Frontier OS design classes (.fos-console,
+     .fos-kpis, .fos-pill, .fos-deep-drawer) so every strip inherits the obsidian grid, corner reticles and
+     edition accent resonance (Ember / Cyan / Gold). */
+  const FOS_SIM_ORIGINS = Object.freeze([
+    "offline_sample",
+    "simulated",
+    "sample_institutional_model",
+    "stress_fixture",
+    "historical_replay",
+    "demo_preview_sample",
+    "ci_deterministic_benchmark",
+    "degraded_clean_ci",
+  ]);
+
+  const OWNER_ONLY_ROUTES = Object.freeze([
+    "#/admin",
+    "#/intafaced",
+    "#/treasury/golive",
+    "#/treasury/desk",
+    "#/home/launch",
+    "#/system/phones",
+    "#/system/logs",
+    "#/system/jobs",
+    "#/system/control",
+    "#/system/status",
+    "#/system/docs",
+  ]);
+
+  function fosEdition(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    let ed = String(o.edition === null || o.edition === undefined ? "" : o.edition).trim().toLowerCase();
+    if (!ed) {
+      try {
+        if (typeof document !== "undefined" && document && document.body && document.body.dataset) {
+          ed = String(document.body.dataset.edition || "").trim().toLowerCase();
+        }
+      } catch (_err) {
+        ed = "";
+      }
+    }
+    return ed === "prime" || ed === "intafaced" || ed === "terminal" ? ed : "";
+  }
+
+  function fosFirewalled(opts) {
+    return fosEdition(opts) === "terminal" || Boolean(opts && typeof opts === "object" && opts.viewer === true);
+  }
+
+  function fosOwnerRoute(route) {
+    const r = String(route || "");
+    for (let i = 0; i < OWNER_ONLY_ROUTES.length; i++) {
+      if (r === OWNER_ONLY_ROUTES[i] || r.indexOf(OWNER_ONLY_ROUTES[i] + "/") === 0) return true;
+    }
+    return false;
+  }
+
+  /* Simulated beats stale beats live: an offline sample is never a live alarm, an old snapshot never a live fault. */
+  function fosClassify(src) {
+    const c = src && typeof src === "object" ? src : {};
+    const origin = String(c.data_origin === null || c.data_origin === undefined ? "" : c.data_origin).trim().toLowerCase();
+    const mode = String(c.mode === null || c.mode === undefined ? "" : c.mode).trim().toUpperCase();
+    const simulated =
+      c.is_simulated === true ||
+      c.simulated === true ||
+      c.is_demo_sample === true ||
+      mode === "DEMO_PREVIEW_SAMPLE" ||
+      FOS_SIM_ORIGINS.indexOf(origin) !== -1;
+    const stale = c.is_stale === true || c.stale === true;
+    return { simulated: simulated, stale: stale, state: simulated ? "simulated" : stale ? "stale" : "live" };
+  }
+
+  function fosToneCls(tone) {
+    return tone === "ok" || tone === "warn" || tone === "crit" || tone === "info" || tone === "sim" || tone === "accent"
+      ? " is-" + tone
+      : "";
+  }
+
+  function fosPill(label, tone) {
+    return '<span class="fos-pill' + fosToneCls(tone) + '">' + esc(label) + "</span>";
+  }
+
+  /* Unflagged data is CURRENT (not simulated, not stale); an empty payload is STANDBY, never a verdict. */
+  function fosStatePill(cls, hasData) {
+    if (cls && cls.simulated) return fosPill("SIMULATED", "sim");
+    if (cls && cls.stale) return fosPill("STALE", "warn");
+    if (hasData === false) return fosPill("STANDBY", "");
+    return fosPill("CURRENT", "ok");
+  }
+
+  function fosKpi(label, value, sub, tone, key) {
+    const t = tone === "ok" || tone === "warn" || tone === "crit" ? " is-" + tone : tone === "muted" ? " is-muted" : "";
+    return (
+      '<div class="fos-kpi' + t + '"' + (key ? ' data-fos-kpi="' + esc(key) + '"' : "") + ">" +
+      '<span class="fos-k">' + esc(label) + "</span>" +
+      '<span class="fos-num fos-num-md fos-kpi-v">' + esc(value) + "</span>" +
+      (sub ? '<span class="fos-sub">' + esc(sub) + "</span>" : "") +
+      "</div>"
+    );
+  }
+
+  function fosStrip(id, title, pillsHtml, kpisHtml, noteText) {
+    return (
+      '<section class="fos-console fos-strip" data-fos-strip="' + esc(id) + '" aria-label="' + esc(title) + '">' +
+      '<div class="fos-head"><h2 class="fos-title"><span class="fos-idx">3-SEC</span> ' + esc(title) + "</h2>" +
+      pillsHtml + "</div>" +
+      '<div class="fos-kpis fos-kpi-grid">' + kpisHtml + "</div>" +
+      (noteText ? '<div class="fos-prov">' + esc(noteText) + "</div>" : "") +
+      "</section>"
+    );
+  }
+
+  function fosDrawer(id, title, countLabel, bodyHtml, isOpen) {
+    return (
+      '<details class="fos-deep-drawer" data-fos-drawer="' + esc(id) + '"' + (isOpen ? " open" : "") + ">" +
+      '<summary class="fos-deep-summary" data-fos-drawer-summary="' + esc(id) + '">' + esc(title) +
+      (countLabel ? ' <span class="fos-pill is-info" data-fos-drawer-count="1">' + esc(countLabel) + "</span>" : "") +
+      "</summary>" +
+      '<div class="fos-deep-body">' + bodyHtml + "</div></details>"
+    );
+  }
+
+  /* ------------------------------------------------------------------ 3-Second Executive Control-Plane Strip (Wave 40-C)
+     Owner-only: rendered only after the owner_only gate passes. Shows counts and a 12-char chain head, never secrets. */
+  function renderAdminStrip(p, T) {
+    const k = p.kpis && typeof p.kpis === "object" ? p.kpis : p;
+    const cls = fosClassify(p);
+    const active = Math.max(0, Math.round(toFinite(k.active_tenants, 0)));
+    const trial = Math.max(0, Math.round(toFinite(k.trial_tenants, 0)));
+    const prop = Math.max(0, Math.round(toFinite(k.proprietary_desks, 0)));
+    const suspended = Math.max(0, Math.round(toFinite(k.suspended_tenants, 0)));
+    const seatsUsed = Math.max(0, Math.round(toFinite(k.active_seats_used, 0)));
+    const seatsCap = Math.max(0, Math.round(toFinite(k.active_seats_capacity, 0)));
+    const mrr = fmtUsdCompact(k.total_mrr_usd, k.total_mrr_usd_exact);
+    const arr = fmtUsdCompact(k.total_arr_usd, k.total_arr_usd_exact);
+    const anomalyReported = Number.isFinite(toFinite(k.security_anomaly_count, NaN)) || Array.isArray(p.security_anomalies);
+    const anomalies = Math.max(0, Math.round(toFinite(k.security_anomaly_count, Array.isArray(p.security_anomalies) ? p.security_anomalies.length : 0)));
+    const chainOk = p.audit_chain_verified === true;
+    const chainFailed = p.audit_chain_verified === false;
+    const auditLen = Array.isArray(p.audit_chain) ? p.audit_chain.length : 0;
+    const head = String(p.audit_chain_head_hash || "").slice(0, 12) || "000000000000";
+    const hasData = Object.keys(k === p ? {} : k).length > 0 || (Array.isArray(p.tenants) && p.tenants.length > 0);
+
+    /* A demo sample never reads as a live alarm, and missing telemetry is "not reported", never a verdict. */
+    const postureTone = !anomalyReported ? "muted" : anomalies === 0 ? "ok" : cls.simulated ? "warn" : anomalies >= 3 ? "crit" : "warn";
+    const chainTone = chainOk ? "ok" : chainFailed ? (cls.simulated ? "warn" : "crit") : "muted";
+    const chainValue = chainOk ? "VERIFIED" : chainFailed ? (cls.simulated ? "UNVERIFIED SAMPLE" : "TAMPER ALERT") : "NOT REPORTED";
+
+    const kpis =
+      fosKpi(
+        "Active licensees",
+        String(active),
+        trial + " trial · " + prop + " prop desks · " + suspended + " suspended",
+        active > 0 ? "ok" : "muted",
+        "licensees"
+      ) +
+      fosKpi(
+        "Commercial MRR / seats",
+        mrr,
+        "ARR " + arr + " · seats " + seatsUsed + " / " + seatsCap,
+        mrr === "--" ? "muted" : "ok",
+        "mrr-seats"
+      ) +
+      fosKpi(
+        "Control-plane posture",
+        !anomalyReported ? "NOT REPORTED" : anomalies === 0 ? "HARDENED" : anomalies + (anomalies === 1 ? " ANOMALY" : " ANOMALIES"),
+        "403-locked to licensees · zero raw secrets · salted fingerprints",
+        postureTone,
+        "posture"
+      ) +
+      fosKpi(
+        "Audit chain integrity",
+        chainValue,
+        "SHA-256 head " + head + " · " + auditLen + " entries",
+        chainTone,
+        "audit-chain"
+      );
+    const pills =
+      fosStatePill(cls, hasData) +
+      fosPill("OWNER ONLY", "accent") +
+      (anomalyReported ? fosPill(anomalies === 0 ? "NO ANOMALIES" : anomalies + " TO REVIEW", anomalies === 0 ? "ok" : "warn") : "");
+    return fosStrip(
+      "admin",
+      "Control plane at a glance",
+      pills,
+      kpis,
+      "Owner-only multi-tenant registry. Read-only inspector: no secrets, no silent mutations."
+    );
+  }
+
   /* ------------------------------------------------------------------ Section Renderers */
   function renderLockedAccessPanel(T) {
     return (
@@ -1024,6 +1214,10 @@
     if (!payload || typeof payload !== "object" || payload.owner_only !== true) {
       return renderLockedAccessPanel(T);
     }
+    /* Fail closed for read-only viewers and the licensed APEX TERMINAL edition: the Super-Admin console is owner-only. */
+    if (fosFirewalled(o)) {
+      return renderLockedAccessPanel(T);
+    }
 
     const state = {
       search: String(o.search || ""),
@@ -1031,17 +1225,32 @@
       statusFilter: String(o.statusFilter || "ALL").toUpperCase(),
       selectedTenantId: o.selectedTenantId ? String(o.selectedTenantId) : "",
     };
+    const openMap = o.openDrawers && typeof o.openDrawers === "object" ? o.openDrawers : {};
+    const filtersActive = state.search.trim() !== "" || state.tierFilter !== "ALL" || state.statusFilter !== "ALL";
+    const sessionCount = Array.isArray(payload.live_sessions) ? payload.live_sessions.length : 0;
+    const anomalyCount = Array.isArray(payload.security_anomalies) ? payload.security_anomalies.length : 0;
+    const auditCount = Array.isArray(payload.audit_chain) ? payload.audit_chain.length : 0;
+    const needsAttention = anomalyCount > 0 || !payload.audit_chain_verified;
+    const sessionsOpen = openMap.sessions === true || (openMap.sessions !== false && filtersActive);
+    const securityOpen = openMap.security === true || (openMap.security !== false && needsAttention);
 
     return (
       '<div class="acp-root" data-acp="console-root" data-acp-theme="' + esc(T.id) + '" ' +
       'data-acp-mode="' + esc(payload.mode || "LIVE_REGISTRY") + '" ' +
       'style="display:flex;flex-direction:column;gap:16px;color:var(--text,' + T.text + ');font-family:var(--sans,sans-serif);">' +
+        renderAdminStrip(payload, T) +
         renderHeaderBanner(payload, T) +
         renderKpiHeroStrip(payload, T) +
         renderTierBreakdownStrip(payload, T) +
         renderTenantManagementSection(payload, state, T) +
-        renderLiveSessionsFeed(payload, T) +
-        renderSecurityAndAuditSection(payload, T) +
+        fosDrawer("sessions", "Live licensed-user sessions", sessionCount + " sessions", renderLiveSessionsFeed(payload, T), sessionsOpen) +
+        fosDrawer(
+          "security",
+          "Security anomalies and tamper-evident audit trail",
+          anomalyCount + " alerts · " + auditCount + " entries",
+          renderSecurityAndAuditSection(payload, T),
+          securityOpen
+        ) +
       '</div>'
     );
   }
@@ -1082,6 +1291,9 @@
       tierFilter: String(o.tierFilter || "ALL").toUpperCase(),
       statusFilter: String(o.statusFilter || "ALL").toUpperCase(),
       selectedTenantId: o.selectedTenantId ? String(o.selectedTenantId) : "",
+      edition: o.edition === undefined || o.edition === null ? "" : String(o.edition),
+      viewer: o.viewer === true,
+      openDrawers: {},
     };
 
     function rerender(preserveSearchFocus) {
@@ -1117,6 +1329,14 @@
     function onClick(ev) {
       const target = ev && ev.target ? ev.target : null;
       if (!target) return;
+
+      /* Progressive-disclosure drawers: remember the operator's choice so a re-render never snaps them shut. */
+      const drawerId = _readAttr(target, "data-fos-drawer-summary");
+      if (drawerId) {
+        const det = typeof target.closest === "function" ? target.closest("details") : null;
+        state.openDrawers[String(drawerId)] = det && typeof det.open === "boolean" ? !det.open : state.openDrawers[String(drawerId)] !== true;
+        return;
+      }
 
       const tierVal = _readAttr(target, "data-acp-tier");
       if (tierVal) {
@@ -1167,6 +1387,8 @@
           if (patch.tierFilter !== undefined) state.tierFilter = String(patch.tierFilter).toUpperCase();
           if (patch.statusFilter !== undefined) state.statusFilter = String(patch.statusFilter).toUpperCase();
           if (patch.selectedTenantId !== undefined) state.selectedTenantId = String(patch.selectedTenantId);
+          if (patch.edition !== undefined) state.edition = String(patch.edition);
+          if (patch.viewer !== undefined) state.viewer = patch.viewer === true;
         }
         rerender(false);
       },
@@ -1200,6 +1422,7 @@
     escapeHtml: esc,
     filterTenants: filterTenants,
     renderAdminConsole: renderAdminConsole,
+    renderAdminStrip: renderAdminStrip,
     mountAdminConsole: mountAdminConsole,
   });
 

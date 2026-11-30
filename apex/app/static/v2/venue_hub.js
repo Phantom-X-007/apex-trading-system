@@ -140,6 +140,222 @@
     return list.filter(function (v) { return matchesFilter(v, filterId); });
   }
 
+
+  /* ------------------------------------------------------------------ Wave 40-C Frontier executive strip kit
+     Local + CSP-safe (zero inline handlers, zero URLs). Uses the Frontier OS design classes (.fos-console,
+     .fos-kpis, .fos-pill, .fos-deep-drawer) so every strip inherits the obsidian grid, corner reticles and
+     edition accent resonance (Ember / Cyan / Gold). */
+  const FOS_SIM_ORIGINS = Object.freeze([
+    "offline_sample",
+    "simulated",
+    "sample_institutional_model",
+    "stress_fixture",
+    "historical_replay",
+    "demo_preview_sample",
+    "ci_deterministic_benchmark",
+    "degraded_clean_ci",
+  ]);
+  const OWNER_ONLY_ROUTES = Object.freeze([
+    "#/admin",
+    "#/intafaced",
+    "#/treasury/golive",
+    "#/treasury/desk",
+    "#/home/launch",
+    "#/system/phones",
+    "#/system/logs",
+    "#/system/jobs",
+    "#/system/control",
+    "#/system/status",
+    "#/system/docs",
+  ]);
+
+  function fosEdition(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    let ed = String(o.edition === null || o.edition === undefined ? "" : o.edition).trim().toLowerCase();
+    if (!ed) {
+      try {
+        if (typeof document !== "undefined" && document && document.body && document.body.dataset) {
+          ed = String(document.body.dataset.edition || "").trim().toLowerCase();
+        }
+      } catch (_err) {
+        ed = "";
+      }
+    }
+    return ed === "prime" || ed === "intafaced" || ed === "terminal" ? ed : "";
+  }
+
+  function fosFirewalled(opts) {
+    return fosEdition(opts) === "terminal" || Boolean(opts && typeof opts === "object" && opts.viewer === true);
+  }
+
+  function fosOwnerRoute(route) {
+    const r = String(route || "");
+    for (let i = 0; i < OWNER_ONLY_ROUTES.length; i++) {
+      if (r === OWNER_ONLY_ROUTES[i] || r.indexOf(OWNER_ONLY_ROUTES[i] + "/") === 0) return true;
+    }
+    return false;
+  }
+
+  /* Simulated beats stale beats live: an offline sample is never a live alarm, an old snapshot never a live fault. */
+  function fosClassify(src) {
+    const c = src && typeof src === "object" ? src : {};
+    const origin = String(c.data_origin === null || c.data_origin === undefined ? "" : c.data_origin).trim().toLowerCase();
+    const mode = String(c.mode === null || c.mode === undefined ? "" : c.mode).trim().toUpperCase();
+    const simulated =
+      c.is_simulated === true ||
+      c.simulated === true ||
+      c.is_demo_sample === true ||
+      mode === "DEMO_PREVIEW_SAMPLE" ||
+      FOS_SIM_ORIGINS.indexOf(origin) !== -1;
+    const stale = c.is_stale === true || c.stale === true;
+    return { simulated: simulated, stale: stale, state: simulated ? "simulated" : stale ? "stale" : "live" };
+  }
+
+  function fosToneCls(tone) {
+    return tone === "ok" || tone === "warn" || tone === "crit" || tone === "info" || tone === "sim" || tone === "accent"
+      ? " is-" + tone
+      : "";
+  }
+
+  function fosPill(label, tone) {
+    return '<span class="fos-pill' + fosToneCls(tone) + '">' + esc(label) + "</span>";
+  }
+
+  /* Unflagged data is CURRENT (not simulated, not stale); an empty payload is STANDBY, never a verdict. */
+  function fosStatePill(cls, hasData) {
+    if (cls && cls.simulated) return fosPill("SIMULATED", "sim");
+    if (cls && cls.stale) return fosPill("STALE", "warn");
+    if (hasData === false) return fosPill("STANDBY", "");
+    return fosPill("CURRENT", "ok");
+  }
+
+  function fosKpi(label, value, sub, tone, key) {
+    const t = tone === "ok" || tone === "warn" || tone === "crit" ? " is-" + tone : tone === "muted" ? " is-muted" : "";
+    return (
+      '<div class="fos-kpi' + t + '"' + (key ? ' data-fos-kpi="' + esc(key) + '"' : "") + ">" +
+      '<span class="fos-k">' + esc(label) + "</span>" +
+      '<span class="fos-num fos-num-md fos-kpi-v">' + esc(value) + "</span>" +
+      (sub ? '<span class="fos-sub">' + esc(sub) + "</span>" : "") +
+      "</div>"
+    );
+  }
+
+  function fosStrip(id, title, pillsHtml, kpisHtml, noteText) {
+    return (
+      '<section class="fos-console fos-strip" data-fos-strip="' + esc(id) + '" aria-label="' + esc(title) + '">' +
+      '<div class="fos-head"><h2 class="fos-title"><span class="fos-idx">3-SEC</span> ' + esc(title) + "</h2>" +
+      pillsHtml + "</div>" +
+      '<div class="fos-kpis fos-kpi-grid">' + kpisHtml + "</div>" +
+      (noteText ? '<div class="fos-prov">' + esc(noteText) + "</div>" : "") +
+      "</section>"
+    );
+  }
+
+  function fosDrawer(id, title, countLabel, bodyHtml, isOpen) {
+    return (
+      '<details class="fos-deep-drawer" data-fos-drawer="' + esc(id) + '"' + (isOpen ? " open" : "") + ">" +
+      '<summary class="fos-deep-summary">' + esc(title) +
+      (countLabel ? ' <span class="fos-pill is-info" data-fos-drawer-count="1">' + esc(countLabel) + "</span>" : "") +
+      "</summary>" +
+      '<div class="fos-deep-body">' + bodyHtml + "</div></details>"
+    );
+  }
+
+
+  /* ------------------------------------------------------------------ 0. 3-Second Executive Venue Strip (Wave 40-C) */
+  function venueGuardState(venues) {
+    const out = { driftPresent: 0, driftBreach: 0, mt5Present: 0, mt5Breach: 0 };
+    for (let i = 0; i < venues.length; i++) {
+      const v = venues[i];
+      const key = (String(v.id || "") + " " + String(v.label || "") + " " + String(v.short_label || "")).toLowerCase();
+      if (key.indexOf("drift") !== -1) {
+        out.driftPresent += 1;
+        if (v.live_order_capable === true) out.driftBreach += 1;
+      }
+      if (/mt5|metatrader|metaquotes/.test(key)) {
+        out.mt5Present += 1;
+        if (v.live_order_capable === true) out.mt5Breach += 1;
+      }
+    }
+    return out;
+  }
+
+  function renderVenueStrip(payload, allVenues) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    const s = p.summary && typeof p.summary === "object" ? p.summary : {};
+    const cls = fosClassify(Object.assign({}, s, p));
+    const total = Math.max(0, Math.round(toNum(s.total_venues, allVenues.length)));
+    let ready = 0;
+    let fresh = 0;
+    let stale = 0;
+    let unmeasured = 0;
+    for (let i = 0; i < allVenues.length; i++) {
+      const v = allVenues[i];
+      const dfState = normLayerState(v.pipeline && v.pipeline.data_feed);
+      if (dfState === "LIVE" || dfState === "READY") ready += 1;
+      const tel = v.telemetry && typeof v.telemetry === "object" ? v.telemetry : null;
+      if (tel && tel.feed_fresh === true) fresh += 1;
+      else if (tel && tel.feed_fresh === false && toNum(tel.coins, 0) > 0) stale += 1;
+      else unmeasured += 1;
+    }
+    if (!allVenues.length) ready = Math.max(0, Math.round(toNum(s.live_data_feeds, 0)));
+    const liveExec = Math.max(0, Math.round(toNum(s.live_execution_venues, 0)));
+    const armed = s.mainnet_armed === true;
+    const guards = venueGuardState(allVenues);
+    const guardBreach = guards.driftBreach + guards.mt5Breach > 0;
+    const planeFlag = s.three_plane_isolated === true || p.three_plane_isolated === true
+      ? true
+      : (s.three_plane_isolated === false || p.three_plane_isolated === false ? false : null);
+
+    const empty = allVenues.length === 0 && total === 0;
+    const healthTone = cls.simulated || empty ? "muted" : stale > 0 ? "warn" : fresh > 0 ? "ok" : "muted";
+    const kpis =
+      fosKpi(
+        "Venue readiness",
+        fmtInt(ready) + " / " + fmtInt(total),
+        empty ? "No venue snapshot loaded yet" : fmtInt(liveExec) + " execution-capable · testnet and paper first",
+        empty ? "muted" : ready > 0 ? "ok" : "warn",
+        "venues-ready"
+      ) +
+      fosKpi(
+        "Live endpoint health",
+        fmtInt(fresh) + " fresh",
+        cls.simulated
+          ? "Offline sample - not a live feed"
+          : fmtInt(stale) + " stale · " + fmtInt(unmeasured) + " unmeasured",
+        healthTone,
+        "endpoint-health"
+      ) +
+      fosKpi(
+        "Drift + MT5 guards",
+        guardBreach ? "BREACH" : guards.driftPresent + guards.mt5Present > 0 ? "HELD" : "POLICY",
+        "Drift hard-blocked · MT5 demo-only (" + fmtInt(guards.driftPresent + guards.mt5Present) + " in payload)",
+        guardBreach ? "crit" : guards.driftPresent + guards.mt5Present > 0 ? "ok" : "muted",
+        "venue-guards"
+      ) +
+      fosKpi(
+        "Three-plane isolation",
+        planeFlag === true ? "VERIFIED" : planeFlag === false ? "BREACH" : "POLICY",
+        planeFlag === null
+          ? "APEX unified account stays separate from the Intafaced builder-fee address; payload carries no attestation"
+          : "APEX unified account separate from the Intafaced builder-fee address",
+        planeFlag === true ? "ok" : planeFlag === false ? "crit" : "muted",
+        "three-plane"
+      );
+
+    const pills =
+      fosStatePill(cls, allVenues.length > 0) +
+      fosPill(armed ? "MAINNET ARMED" : "MAINNET DISARMED", armed ? "warn" : "ok") +
+      fosPill("READ-ONLY", "info");
+    return fosStrip(
+      "venues",
+      "Venue readiness at a glance",
+      pills,
+      kpis,
+      "Read-only diagnostics across data feeds, adapters, custody and order-path gates. Zero orders, zero keys."
+    );
+  }
+
   /* ------------------------------------------------------------------ 1. Pipeline Architecture Banner */
   function renderArchitectureBanner(summary, venues) {
     const s = summary && typeof summary === "object" ? summary : {};
@@ -274,7 +490,7 @@
   }
 
   /* ------------------------------------------------------------------ 4. Deep Venue Inspector Panel */
-  function renderInspector(venue) {
+  function renderInspector(venue, fwOpts) {
     if (!venue) {
       return (
         '<aside class="card vh-inspector" data-vh="inspector" style="background:var(--card,#0d0f0d);border:1px solid var(--line,#1f241d);border-radius:14px;padding:18px;min-width:0;max-width:100%;box-sizing:border-box;">' +
@@ -293,6 +509,7 @@
     const tone = normTone(venue.status_tone);
     const beacon = TONE_BEACON[tone];
     const deepHref = safeRoute(venue.deep_link, "#/treasury/venues");
+    const showDeepLink = !(fosEdition(fwOpts) === "terminal" || (fosFirewalled(fwOpts) && fosOwnerRoute(deepHref)));
 
     const layersHtml = PIPELINE_LAYERS.map(function (L) {
       const layer = pipe[L.key] || {};
@@ -363,9 +580,11 @@
               }).join("") +
             '</div>' +
           '</div>' +
-          '<a href="' + esc(deepHref) + '" style="display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 14px;border-radius:10px;border:1px solid var(--edge,#272d24);background:var(--raise,#111410);color:var(--acid,#d6fb3e);font-size:13px;font-weight:600;white-space:nowrap;text-decoration:none;">' +
-            'Open View &rarr;' +
-          '</a>' +
+          (showDeepLink
+            ? '<a href="' + esc(deepHref) + '" style="display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 14px;border-radius:10px;border:1px solid var(--edge,#272d24);background:var(--raise,#111410);color:var(--acid,#d6fb3e);font-size:13px;font-weight:600;white-space:nowrap;text-decoration:none;">' +
+              'Open View &rarr;' +
+            '</a>'
+            : '') +
         '</div>' +
 
         '<div style="display:flex;flex-direction:column;gap:8px;">' +
@@ -454,6 +673,7 @@
 
     return (
       '<div class="vh-root" data-vh="root" style="display:flex;flex-direction:column;gap:16px;width:100%;max-width:100%;min-width:0;box-sizing:border-box;">' +
+        renderVenueStrip(p, allVenues) +
         renderArchitectureBanner(p.summary, allVenues) +
         '<div class="vh-filters chips" role="group" aria-label="Filter venues by tier" style="display:flex;flex-wrap:wrap;gap:8px;width:100%;">' +
           chipsHtml +
@@ -463,7 +683,7 @@
             cardsHtml +
           '</section>' +
           '<div style="flex:1 1 320px;min-width:0;max-width:100%;box-sizing:border-box;">' +
-            renderInspector(selectedVenue) +
+            renderInspector(selectedVenue, st) +
           '</div>' +
         '</div>' +
       '</div>'
@@ -495,6 +715,8 @@
         ? String(o.selectedId)
         : (initVenues.length && initVenues[0] && initVenues[0].id ? String(initVenues[0].id) : ""),
       theme: String(o.theme || "obsidian-acid"),
+      edition: o.edition === undefined || o.edition === null ? "" : String(o.edition),
+      viewer: o.viewer === true,
     };
 
     function rerender() {
@@ -568,6 +790,8 @@
           if (patch.filter !== undefined) state.filter = String(patch.filter).toUpperCase();
           if (patch.selectedId !== undefined) state.selectedId = String(patch.selectedId);
           if (patch.theme !== undefined) state.theme = String(patch.theme);
+          if (patch.edition !== undefined) state.edition = String(patch.edition);
+          if (patch.viewer !== undefined) state.viewer = patch.viewer === true;
         }
         rerender();
       },
@@ -588,8 +812,11 @@
   }
 
   /* ------------------------------------------------------------------ 7. Compact Overview Grid */
-  function renderCompactVenueGrid(payload, liveDeskStatus) {
+  function renderCompactVenueGrid(payload, liveDeskStatus, fwOpts) {
     const p = payload && typeof payload === "object" ? payload : {};
+    const noLinks = fosEdition(fwOpts) === "terminal";
+    const cardTag = noLinks ? "div" : "a";
+    const hrefAttr = noLinks ? "" : ' href="#/treasury/venues"';
     const desk = liveDeskStatus && typeof liveDeskStatus === "object" ? liveDeskStatus : {};
     const venues = Array.isArray(p.venues)
       ? p.venues.filter(function (v) { return v && typeof v === "object" && v.id; })
@@ -599,7 +826,7 @@
       return (
         '<div class="vh-compact-empty" style="padding:14px;border-radius:10px;background:var(--raise,#111410);border:1px dashed var(--edge,#272d24);display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
           '<span style="font-size:13px;color:var(--soft,#a3ad9b);">Venue connectivity snapshot not loaded yet.</span>' +
-          '<a href="#/treasury/venues" style="color:var(--acid,#d6fb3e);font-size:13px;font-weight:600;min-height:44px;display:inline-flex;align-items:center;">Open Venue Hub &rarr;</a>' +
+          (noLinks ? '' : '<a href="#/treasury/venues" style="color:var(--acid,#d6fb3e);font-size:13px;font-weight:600;min-height:44px;display:inline-flex;align-items:center;">Open Venue Hub &rarr;</a>') +
         '</div>'
       );
     }
@@ -638,7 +865,7 @@
         : (toNum(tel.coins, 0) > 0 ? fmtInt(tel.coins) + " stale" : "no feed");
 
       return (
-        '<a href="#/treasury/venues" class="vh-compact-card" data-inspect-venue="' + esc(v.id) + '" ' +
+        '<' + cardTag + hrefAttr + ' class="vh-compact-card" data-inspect-venue="' + esc(v.id) + '" ' +
         'style="background:var(--raise,#111410);border:1px solid var(--line,#1f241d);border-left:3px solid ' + beacon + ';border-radius:10px;padding:11px 12px;display:flex;flex-direction:column;gap:6px;text-decoration:none;color:var(--text,#e4e9dc);min-width:0;max-width:100%;box-sizing:border-box;min-height:44px;">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;min-width:0;">' +
             '<span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">' +
@@ -651,7 +878,7 @@
             '<span aria-label="Data Adapter Custody Execution layers" style="display:inline-flex;align-items:center;gap:4px;">' + dotsHtml + '</span>' +
             '<span style="font-size:11.5px;color:var(--soft,#a3ad9b);">' + esc(feedLabel) + ' · ' + esc(sessionLabel) + '</span>' +
           '</div>' +
-        '</a>'
+        '</' + cardTag + '>'
       );
     }).join("");
 
@@ -662,7 +889,7 @@
         '</div>' +
         '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--muted,#8d9686);">' +
           '<span>D·A·K·E = Data · Adapter · Keys/Custody · Execution</span>' +
-          '<a href="#/treasury/venues" style="color:var(--acid,#d6fb3e);font-weight:600;min-height:44px;display:inline-flex;align-items:center;">Inspect all ' + esc(fmtInt(venues.length)) + ' venues &rarr;</a>' +
+          (noLinks ? '' : '<a href="#/treasury/venues" style="color:var(--acid,#d6fb3e);font-weight:600;min-height:44px;display:inline-flex;align-items:center;">Inspect all ' + esc(fmtInt(venues.length)) + ' venues &rarr;</a>') +
         '</div>' +
       '</div>'
     );
@@ -670,7 +897,7 @@
 
   /* ------------------------------------------------------------------ UMD / Global Export */
   const ApexVenueHub = Object.freeze({
-    version: "1.0.0",
+    version: "1.1.0",
     FILTER_CHIPS: FILTER_CHIPS,
     PIPELINE_LAYERS: PIPELINE_LAYERS,
     esc: esc,

@@ -1154,6 +1154,191 @@
     });
   }
 
+
+  /* ------------------------------------------------------------------ Wave 40-C Frontier executive strip kit
+     Local + CSP-safe (zero inline handlers, zero URLs). Uses the Frontier OS design classes (.fos-console,
+     .fos-kpis, .fos-pill, .fos-deep-drawer) so every strip inherits the obsidian grid, corner reticles and
+     edition accent resonance (Ember / Cyan / Gold). */
+  const FOS_SIM_ORIGINS = Object.freeze([
+    "offline_sample",
+    "simulated",
+    "sample_institutional_model",
+    "stress_fixture",
+    "historical_replay",
+    "demo_preview_sample",
+    "ci_deterministic_benchmark",
+    "degraded_clean_ci",
+  ]);
+
+  function fosEdition(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    let ed = String(o.edition === null || o.edition === undefined ? "" : o.edition).trim().toLowerCase();
+    if (!ed) {
+      try {
+        if (typeof document !== "undefined" && document && document.body && document.body.dataset) {
+          ed = String(document.body.dataset.edition || "").trim().toLowerCase();
+        }
+      } catch (_err) {
+        ed = "";
+      }
+    }
+    return ed === "prime" || ed === "intafaced" || ed === "terminal" ? ed : "";
+  }
+
+  function fosFirewalled(opts) {
+    return fosEdition(opts) === "terminal" || Boolean(opts && typeof opts === "object" && opts.viewer === true);
+  }
+
+  /* Simulated beats stale beats live: an offline sample is never a live alarm, an old snapshot never a live fault. */
+  function fosClassify(src) {
+    const c = src && typeof src === "object" ? src : {};
+    const origin = String(c.data_origin === null || c.data_origin === undefined ? "" : c.data_origin).trim().toLowerCase();
+    const mode = String(c.mode === null || c.mode === undefined ? "" : c.mode).trim().toUpperCase();
+    const simulated =
+      c.is_simulated === true ||
+      c.simulated === true ||
+      c.is_demo_sample === true ||
+      mode === "DEMO_PREVIEW_SAMPLE" ||
+      FOS_SIM_ORIGINS.indexOf(origin) !== -1;
+    const stale = c.is_stale === true || c.stale === true;
+    return { simulated: simulated, stale: stale, state: simulated ? "simulated" : stale ? "stale" : "live" };
+  }
+
+  function fosToneCls(tone) {
+    return tone === "ok" || tone === "warn" || tone === "crit" || tone === "info" || tone === "sim" || tone === "accent"
+      ? " is-" + tone
+      : "";
+  }
+
+  function fosPill(label, tone) {
+    return '<span class="fos-pill' + fosToneCls(tone) + '">' + esc(label) + "</span>";
+  }
+
+  /* Unflagged data is CURRENT (not simulated, not stale); an empty payload is STANDBY, never a verdict. */
+  function fosStatePill(cls, hasData) {
+    if (cls && cls.simulated) return fosPill("SIMULATED", "sim");
+    if (cls && cls.stale) return fosPill("STALE", "warn");
+    if (hasData === false) return fosPill("STANDBY", "");
+    return fosPill("CURRENT", "ok");
+  }
+
+  function fosKpi(label, value, sub, tone, key) {
+    const t = tone === "ok" || tone === "warn" || tone === "crit" ? " is-" + tone : tone === "muted" ? " is-muted" : "";
+    return (
+      '<div class="fos-kpi' + t + '"' + (key ? ' data-fos-kpi="' + esc(key) + '"' : "") + ">" +
+      '<span class="fos-k">' + esc(label) + "</span>" +
+      '<span class="fos-num fos-num-md fos-kpi-v">' + esc(value) + "</span>" +
+      (sub ? '<span class="fos-sub">' + esc(sub) + "</span>" : "") +
+      "</div>"
+    );
+  }
+
+  function fosStrip(id, title, pillsHtml, kpisHtml, noteText) {
+    return (
+      '<section class="fos-console fos-strip" data-fos-strip="' + esc(id) + '" aria-label="' + esc(title) + '">' +
+      '<div class="fos-head"><h2 class="fos-title"><span class="fos-idx">3-SEC</span> ' + esc(title) + "</h2>" +
+      pillsHtml + "</div>" +
+      '<div class="fos-kpis fos-kpi-grid">' + kpisHtml + "</div>" +
+      (noteText ? '<div class="fos-prov">' + esc(noteText) + "</div>" : "") +
+      "</section>"
+    );
+  }
+
+  function fosDrawer(id, title, countLabel, bodyHtml, isOpen) {
+    return (
+      '<details class="fos-deep-drawer" data-fos-drawer="' + esc(id) + '"' + (isOpen ? " open" : "") + ">" +
+      '<summary class="fos-deep-summary" data-fos-drawer-summary="' + esc(id) + '">' + esc(title) +
+      (countLabel ? ' <span class="fos-pill is-info" data-fos-drawer-count="1">' + esc(countLabel) + "</span>" : "") +
+      "</summary>" +
+      '<div class="fos-deep-body">' + bodyHtml + "</div></details>"
+    );
+  }
+
+  /* ------------------------------------------------------------------ 3-Second Executive Arsenal Strip (Wave 40-C) */
+  function arsenalLeader(payload, rows) {
+    let best = null;
+    const prime = payload.prime_stack && typeof payload.prime_stack === "object" ? payload.prime_stack : {};
+    const matrix = Array.isArray(prime.stack_comparison_matrix) ? prime.stack_comparison_matrix : [];
+    for (let i = 0; i < matrix.length; i++) {
+      const row = matrix[i];
+      if (!row || typeof row !== "object") continue;
+      const sr = toFinite(row.net_sharpe, NaN);
+      if (!Number.isFinite(sr)) continue;
+      const name = String(row.stack_name || "");
+      if (!best || sr > best.sr) best = { sr: sr, name: STACK_LABELS[name] || name || "Stack", src: "Net Sharpe · certified comparison matrix" };
+    }
+    for (let j = 0; j < rows.length; j++) {
+      const rp = rows[j].realPcPerf;
+      if (!rp || typeof rp !== "object") continue;
+      const sr2 = toFinite(rp.best_sharpe, NaN);
+      if (!Number.isFinite(sr2)) continue;
+      if (!best || sr2 > best.sr) best = { sr: sr2, name: rows[j].displayName, src: "Best sleeve Sharpe · real PC" };
+    }
+    return best;
+  }
+
+  function renderArsenalStrip(payload, st, rows, filteredCount) {
+    const cls = fosClassify(payload);
+    const total = rows.length;
+    let verified = 0;
+    let provenCore = 0;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].verifiedOnDisk) verified += 1;
+      if (rows[i].isProvenCore) provenCore += 1;
+    }
+    const research = Math.max(0, total - provenCore);
+    const leader = arsenalLeader(payload, rows);
+    const q = String(st.search || "").trim();
+    const cat = String(st.category || "ALL").toUpperCase();
+    const filterOn = q !== "" || cat !== "ALL" || st.activeOnly === true;
+    const filterParts = [];
+    if (q) filterParts.push("search");
+    if (cat !== "ALL") filterParts.push("category");
+    if (st.activeOnly === true) filterParts.push("active real-PC");
+    const kpis =
+      fosKpi(
+        "Total engines",
+        fmtInt(total),
+        total === 0 ? "No arsenal snapshot loaded yet" : fmtInt(verified) + " verified on disk",
+        total === 0 ? "muted" : "ok",
+        "engines"
+      ) +
+      fosKpi(
+        "Proven core vs research-only",
+        fmtInt(provenCore) + " / " + fmtInt(research),
+        "Paper and testnet books vs offline research · zero live orders from this view",
+        provenCore > 0 ? "ok" : "muted",
+        "split"
+      ) +
+      fosKpi(
+        "Top Sharpe leader",
+        leader ? "SR " + fmtNum(leader.sr, 2) : "n/a",
+        leader ? leader.name + " · " + leader.src : "No measured Sharpe in this snapshot",
+        leader ? "ok" : "muted",
+        "leader"
+      ) +
+      fosKpi(
+        "Search and filter",
+        filterOn ? fmtInt(filteredCount) + " shown" : "All shown",
+        filterOn ? "Active: " + filterParts.join(" + ") + " · " + fmtInt(total) + " total" : "Type or pick a category to narrow " + fmtInt(total) + " engines",
+        filterOn ? "warn" : "muted",
+        "filter"
+      );
+    const pills = fosStatePill(cls, total > 0) + fosPill("PAPER_SHADOW_ONLY", "info") + fosPill("ZERO LIVE ORDERS", "ok");
+    return fosStrip(
+      "arsenal",
+      "Strategy arsenal at a glance",
+      pills,
+      kpis,
+      "High Sharpe is a bug until proven: certification, deflation and forward evidence gate every promotion."
+    );
+  }
+
+  function arsenalCount(x) {
+    if (Array.isArray(x)) return x.length;
+    return 0;
+  }
+
   /* ------------------------------------------------------------------ 3. Arsenal View Sections */
   function renderArsenalHeroAndKpis(payload, T) {
     const s = payload.summary && typeof payload.summary === "object" ? payload.summary : {};
@@ -1812,6 +1997,14 @@
     }
 
     const activeOnlyOn = state.activeOnly === true;
+    const openMap = state.openDrawers && typeof state.openDrawers === "object" ? state.openDrawers : {};
+    const tableAuto =
+      String(state.search || "").trim() !== "" ||
+      String(state.category || "ALL").toUpperCase() !== "ALL" ||
+      activeOnlyOn ||
+      inspectedRow !== null ||
+      allRows.length <= 12;
+    const tableOpen = openMap["arsenal-table"] === true || (openMap["arsenal-table"] !== false && tableAuto);
     const activeOnlyChipHtml =
       '<button type="button" data-ar-active-only="1" aria-pressed="' + (activeOnlyOn ? "true" : "false") + '" ' +
       'style="min-height:34px;padding:4px 12px;border-radius:999px;cursor:pointer;font-size:12px;font-weight:700;' +
@@ -1922,7 +2115,11 @@
 
         dossierHtml +
 
-        '<div class="tw ar-tw" style="width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;">' +
+        fosDrawer(
+          "arsenal-table",
+          "Engine table",
+          fmtInt(filtered.length) + " of " + fmtInt(allRows.length) + " rows",
+          '<div class="tw ar-tw" style="width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;">' +
           '<table style="width:100%;border-collapse:collapse;font-size:13px;">' +
             "<thead><tr>" +
               '<th style="text-align:left;padding:8px 10px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');font-size:11.5px;">Strategy / Engine</th>' +
@@ -1932,7 +2129,9 @@
             "</tr></thead>" +
             "<tbody>" + rowsHtml + "</tbody>" +
           "</table>" +
-        "</div>" +
+        "</div>",
+          tableOpen
+        ) +
       "</section>"
     );
   }
@@ -2427,6 +2626,12 @@
     const p = payload && typeof payload === "object" ? payload : {};
     const st = state && typeof state === "object" ? state : {};
     const T = resolveTheme(st);
+    const openDrawers = {};
+    if (st.openDrawers && typeof st.openDrawers === "object") {
+      Object.keys(st.openDrawers).forEach(function (k) {
+        openDrawers[k] = st.openDrawers[k] === true;
+      });
+    }
     const normState = {
       theme: T.id,
       category: String(st.category || "ALL").toUpperCase(),
@@ -2434,19 +2639,35 @@
       activeOnly: st.activeOnly === true,
       selectedStackId: st.selectedStackId ? String(st.selectedStackId) : "",
       inspectedEngineId: st.inspectedEngineId ? String(st.inspectedEngineId) : "",
+      openDrawers: openDrawers,
+    };
+    const allRows = buildUnifiedArsenalRows(p);
+    const shownCount = filterArsenalRows(allRows, normState.category, normState.search, normState.activeOnly).length;
+    const gmHtml = renderWave20GrandMainSection(p, T);
+    const primeHtml = renderPrimeStackSection(p, T);
+    const certHtml = renderBenchmarkCertSection(p, normState, T);
+    const totalHtml = renderWave1516TotalSystemSection(p, T);
+    const omniHtml = renderWave17OmniMarketSection(p, T);
+    const prime = p.prime_stack && typeof p.prime_stack === "object" ? p.prime_stack : {};
+    const cert = p.benchmark_cert && typeof p.benchmark_cert === "object" ? p.benchmark_cert : {};
+    const ts = p.total_system && typeof p.total_system === "object" ? p.total_system : {};
+    const drawerFor = function (id, title, countLabel, html) {
+      if (!html) return "";
+      return fosDrawer(id, title, countLabel, html, openDrawers[id] === true);
     };
 
     return (
       '<div class="ar-root" data-ar="arsenal-root" data-ar-theme="' + esc(T.id) + '" ' +
       'style="width:100%;max-width:100%;min-width:0;box-sizing:border-box;display:flex;flex-direction:column;gap:16px;' +
       'color:var(--text,' + T.text + ');font-family:var(--sans,sans-serif);">' +
+        renderArsenalStrip(p, normState, allRows, shownCount) +
         renderArsenalHeroAndKpis(p, T) +
-        renderWave20GrandMainSection(p, T) +
-        renderPrimeStackSection(p, T) +
-        renderBenchmarkCertSection(p, normState, T) +
-        renderWave1516TotalSystemSection(p, T) +
-        renderWave17OmniMarketSection(p, T) +
         renderFullArsenalSection(p, normState, T) +
+        drawerFor("wave20-grand-main", "Grand main flagship stack", "flagship", gmHtml) +
+        drawerFor("prime-stack", "APEX Prime stack", arsenalCount(prime.sleeves) + " sleeves", primeHtml) +
+        drawerFor("benchmark-cert", "10-pillar benchmark certification", arsenalCount(cert.stacks) + " stacks", certHtml) +
+        drawerFor("total-system", "Total-system profiles and guardrails", arsenalCount(ts.profiles) + " profiles", totalHtml) +
+        drawerFor("omni-market", "Omni-market all-venues stack", "all venues", omniHtml) +
       "</div>"
     );
   }
@@ -2470,6 +2691,9 @@
       activeOnly: o.activeOnly === true,
       selectedStackId: o.selectedStackId ? String(o.selectedStackId) : "",
       inspectedEngineId: o.inspectedEngineId ? String(o.inspectedEngineId) : "",
+      edition: o.edition === undefined || o.edition === null ? "" : String(o.edition),
+      viewer: o.viewer === true,
+      openDrawers: {},
     };
 
     function rerender(preserveSearchFocus) {
@@ -2501,6 +2725,14 @@
     function onClick(ev) {
       const target = ev && ev.target ? ev.target : null;
       if (!target) return;
+
+      /* Progressive-disclosure drawers: remember the operator's choice so a re-render never snaps them shut. */
+      const drawerId = readAttr(target, "data-fos-drawer-summary");
+      if (drawerId) {
+        const det = typeof target.closest === "function" ? target.closest("details") : null;
+        state.openDrawers[String(drawerId)] = det && typeof det.open === "boolean" ? !det.open : state.openDrawers[String(drawerId)] !== true;
+        return;
+      }
 
       const closeDossier = readAttr(target, "data-ar-inspect-close");
       if (closeDossier) {
@@ -2574,6 +2806,8 @@
           if (patch.activeOnly !== undefined) state.activeOnly = patch.activeOnly === true;
           if (patch.selectedStackId !== undefined) state.selectedStackId = String(patch.selectedStackId);
           if (patch.inspectedEngineId !== undefined) state.inspectedEngineId = String(patch.inspectedEngineId);
+          if (patch.edition !== undefined) state.edition = String(patch.edition);
+          if (patch.viewer !== undefined) state.viewer = patch.viewer === true;
         }
         rerender(false);
       },
@@ -3007,6 +3241,7 @@
     renderCrashPayoffSvg: renderCrashPayoffSvg,
     renderEngineDossierPanel: renderEngineDossierPanel,
     renderArsenalView: renderArsenalView,
+    renderArsenalStrip: renderArsenalStrip,
     mountArsenalView: mountArsenalView,
     renderOptionsView: renderOptionsView,
     mountOptionsView: mountOptionsView,
