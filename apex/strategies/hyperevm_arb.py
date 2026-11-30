@@ -24,6 +24,19 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+PAPER_SHADOW_ONLY: bool = True
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+WAVE33_INFRA_UPGRADED: bool = True
+
+HYPEREVM_CHAIN_ID: int = 999
+HYPEREVM_READ_PRECOMPILE_ADDR: str = "0x0000000000000000000000000000000000000800"
+HYPEREVM_COREWRITER_ADDR: str = "0x3333333333333333333333333333333333333333"
+HYPEREVM_SMALL_BLOCK_SAFE_GAS: int = 2_700_000
+MAX_COREWRITER_DELAY_MS: int = 10_000
+MIN_COREWRITER_DELAY_MS: int = 100
+
 # ---------------------------------------------------------------------------
 # Hyperliquid venue constants (docs/GROUND_TRUTH.md section 1.1)
 # ---------------------------------------------------------------------------
@@ -2080,3 +2093,353 @@ def simulate_cross_domain_stream(
         profit_factor=pf,
         rejection_counts=rejection_counts,
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave 33-D: Native Institutional Infrastructure Overlay
+#   HyperEVM Read-Precompile 0x...0800 + CoreWriter 0x3333...3333
+#   Delayed-Execution Volatility-Buffer Pricing + Drift Hard-Block
+# ---------------------------------------------------------------------------
+
+_W33_PRECOMPILE_ALLOWLIST = frozenset(
+    f"0x000000000000000000000000000000000000080{h}" for h in "0123456789abcde"
+)
+_W33_SECONDS_PER_YEAR_MS: int = 365 * 86_400 * 1_000
+_W33_DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_W33_BLOCKED_DRIFT_TOKENS = frozenset({
+    "drift",
+    "drift_v2",
+    "driftv2",
+    "drift-v2",
+    "drift_protocol",
+    "driftprotocol",
+    _W33_DRIFT_PROGRAM_ID.lower(),
+})
+_W33_RISK_REDUCTION_INTENTS = frozenset({
+    "REDUCE_ONLY",
+    "HALT",
+    "FLATTEN",
+    "EMERGENCY_CLOSE",
+    "STOP_EXIT",
+    "CLOSE",
+    "DELEVER",
+    "RISK_REDUCTION",
+})
+
+
+def _w33_is_drift_blocked(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if norm in _W33_BLOCKED_DRIFT_TOKENS or _W33_DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    tokens: List[str] = []
+    buf: List[str] = []
+    for ch in norm:
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return any(tok in ("drift", "driftv2", "driftprotocol") for tok in tokens)
+
+
+def _w33_rat_norm(num: int, den: int) -> Tuple[int, int]:
+    if den == 0:
+        raise ValueError("Zero denominator in exact rational arithmetic")
+    if den < 0:
+        num, den = -num, -den
+    if num == 0:
+        return 0, 1
+    g = math.gcd(abs(num), den)
+    return num // g, den // g
+
+
+def _w33_parse_dec_str(raw: str, name: str) -> Tuple[int, int]:
+    s = raw.strip()
+    if not s:
+        raise ValueError(f"{name} cannot be empty")
+    if s.lower() in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    sign = -1 if s[0] == "-" else 1
+    if s[0] in "+-":
+        s = s[1:]
+    if not s:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    exp = 0
+    if "e" in s or "E" in s:
+        idx = s.lower().find("e")
+        mant, exp_s = s[:idx], s[idx + 1 :]
+        try:
+            exp = int(exp_s)
+        except ValueError as exc:
+            raise ValueError(f"{name} has invalid exponent: {raw!r}") from exc
+    else:
+        mant = s
+    if mant.count(".") > 1:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    int_p, frac_p = mant.split(".", 1) if "." in mant else (mant, "")
+    digits = int_p + frac_p
+    if not digits or not digits.isdigit():
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    scale_exp = exp - len(frac_p)
+    num = sign * int(digits)
+    if scale_exp >= 0:
+        return _w33_rat_norm(num * (10**scale_exp), 1)
+    return _w33_rat_norm(num, 10 ** (-scale_exp))
+
+
+def _w33_parse_rat(
+    value: Any,
+    name: str,
+    *,
+    allow_negative: bool = False,
+    allow_zero: bool = True,
+) -> Tuple[int, int]:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        num, den = int(value), 1
+    elif hasattr(value, "is_finite") and hasattr(value, "as_integer_ratio"):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = value.as_integer_ratio()
+    elif isinstance(value, str):
+        num, den = _w33_parse_dec_str(value, name)
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = _w33_parse_dec_str(repr(fv), name)
+    else:
+        raise ValueError(f"{name} has unsupported numeric type {type(value).__name__}")
+    num, den = _w33_rat_norm(num, den)
+    if not allow_negative and num < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    if not allow_zero and num == 0:
+        raise ValueError(f"{name} must be non-zero, got {value!r}")
+    return num, den
+
+
+def _w33_rat_add(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[1] + b[0] * a[1], a[1] * b[1])
+
+
+def _w33_rat_sub(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[1] - b[0] * a[1], a[1] * b[1])
+
+
+def _w33_rat_mul(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[0], a[1] * b[1])
+
+
+def _w33_rat_cmp(a: Tuple[int, int], b: Tuple[int, int]) -> int:
+    lhs = a[0] * b[1]
+    rhs = b[0] * a[1]
+    return -1 if lhs < rhs else (1 if lhs > rhs else 0)
+
+
+def _w33_rat_sqrt_ceil(num: int, den: int, scale_exp: int = 12) -> Tuple[int, int]:
+    """Exact conservative ceiling square root of non-negative num/den at 10^-scale_exp precision."""
+    if num < 0 or den <= 0:
+        raise ValueError("sqrt_ceil requires num >= 0 and den > 0")
+    if num == 0:
+        return 0, 1
+    scale = 10**scale_exp
+    rad = -(-(num * scale * scale) // den)
+    root = math.isqrt(rad)
+    if root * root < rad:
+        root += 1
+    return _w33_rat_norm(root, scale)
+
+
+def _w33_rat_str(r: Tuple[int, int], places: int = 4, *, round_ceil: bool = False) -> str:
+    num, den = r
+    neg = num < 0
+    abs_n = abs(num)
+    scale = 10**places
+    scaled = abs_n * scale
+    if round_ceil and not neg:
+        q = 0 if scaled == 0 else -((-scaled) // den)
+    else:
+        q, rem = divmod(scaled, den)
+        if 2 * rem > den or (2 * rem == den and (q % 2 == 1)):
+            q += 1
+    if q == 0:
+        return "0"
+    whole, frac = divmod(q, scale)
+    prefix = "-" if neg else ""
+    if places == 0 or frac == 0:
+        return f"{prefix}{whole}"
+    return f"{prefix}{whole}.{str(frac).rjust(places, '0').rstrip('0')}"
+
+
+def _w33_check_clock(
+    telemetry_ts_ms: Optional[int],
+    now_ms: Optional[int],
+    max_age_ms: int,
+) -> Tuple[bool, Optional[int], str]:
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    if telemetry_ts_ms is None and now_ms is None:
+        return True, None, "CLOCK_NOT_SUPPLIED"
+    if telemetry_ts_ms is None or now_ms is None:
+        return False, None, "INCOMPLETE_TELEMETRY_CLOCK"
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+        raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+    age_ms = now_ms - telemetry_ts_ms
+    if age_ms < 0:
+        return False, age_ms, "FUTURE_TELEMETRY_FAIL_CLOSED"
+    if age_ms > max_age_ms:
+        return False, age_ms, "STALE_TELEMETRY_FAIL_CLOSED"
+    return True, age_ms, "FRESH"
+
+
+def apply_wave33_infra_overlay(
+    *,
+    gross_spread_bps: Any,
+    notional_usd: Any = "10000",
+    read_precompile_addr: str = HYPEREVM_READ_PRECOMPILE_ADDR,
+    corewriter_addr: str = HYPEREVM_COREWRITER_ADDR,
+    corewriter_delay_ms: int = 2_000,
+    ann_vol_frac: Any = "0.85",
+    z_adverse: Any = "1.645",
+    evm_amm_fee_bps: Any = "5.0",
+    hl_core_fee_bps: Any = "4.5",
+    l2_walk_slippage_bps: Any = "2.0",
+    flash_fee_bps: Any = "0.0",
+    gas_cost_bps: Any = "0.5",
+    tx_gas_units: int = 420_000,
+    flash_provider: str = "morpho_blue",
+    counterparty_venue: str = "hyperliquid",
+    dex_venue: str = "hyperswap",
+    min_net_bps: Any = "3.0",
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 33-D native infrastructure overlay for `hyperevm_arb`.
+
+    Enforces:
+      - Verified HyperEVM L1 Read-Precompile (`0x...0800..080e`) & CoreWriter (`0x3333...3333`) addresses
+      - Exact conservative ceiling volatility-buffer pricing across CoreWriter async delay
+      - HyperEVM 2.7M small-block safe gas limit & 100ms..10s CoreWriter delay bounds
+      - Drift Protocol permanent hard-block & unconditional risk-reduction immunity
+    """
+    if live is not False:
+        raise PermissionError("PAPER_SHADOW_ONLY: hyperevm_arb refuses live=True")
+    if not isinstance(reduce_only, bool):
+        raise ValueError(f"reduce_only must be bool, got {reduce_only!r}")
+    if isinstance(corewriter_delay_ms, bool) or not isinstance(corewriter_delay_ms, int) or corewriter_delay_ms < 0:
+        raise ValueError(f"corewriter_delay_ms must be non-negative int, got {corewriter_delay_ms!r}")
+    if isinstance(tx_gas_units, bool) or not isinstance(tx_gas_units, int) or tx_gas_units < 21_000:
+        raise ValueError(f"tx_gas_units must be int >= 21000, got {tx_gas_units!r}")
+
+    gross_r = _w33_parse_rat(gross_spread_bps, "gross_spread_bps", allow_negative=False)
+    notional_r = _w33_parse_rat(notional_usd, "notional_usd", allow_negative=False)
+    vol_r = _w33_parse_rat(ann_vol_frac, "ann_vol_frac", allow_negative=False)
+    z_r = _w33_parse_rat(z_adverse, "z_adverse", allow_negative=False)
+    amm_r = _w33_parse_rat(evm_amm_fee_bps, "evm_amm_fee_bps", allow_negative=False)
+    core_r = _w33_parse_rat(hl_core_fee_bps, "hl_core_fee_bps", allow_negative=False)
+    slip_r = _w33_parse_rat(l2_walk_slippage_bps, "l2_walk_slippage_bps", allow_negative=False)
+    fl_r = _w33_parse_rat(flash_fee_bps, "flash_fee_bps", allow_negative=False)
+    gas_r = _w33_parse_rat(gas_cost_bps, "gas_cost_bps", allow_negative=False)
+    hurdle_r = _w33_parse_rat(min_net_bps, "min_net_bps", allow_negative=False)
+
+    is_fresh, age_ms, clock_status = _w33_check_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in _W33_RISK_REDUCTION_INTENTS)
+
+    pre_norm = str(read_precompile_addr or "").strip().lower()
+    cw_norm = str(corewriter_addr or "").strip().lower()
+    drift_blocked = any(_w33_is_drift_blocked(x) for x in (flash_provider, counterparty_venue, dex_venue))
+
+    raw_vetoes: List[str] = []
+    if not is_fresh:
+        raw_vetoes.append(clock_status)
+    if drift_blocked:
+        raw_vetoes.append("DRIFT_PROTOCOL_BLOCKED")
+    if pre_norm not in _W33_PRECOMPILE_ALLOWLIST:
+        raw_vetoes.append("INVALID_HYPEREVM_READ_PRECOMPILE")
+    if cw_norm != HYPEREVM_COREWRITER_ADDR.lower():
+        raw_vetoes.append("INVALID_HYPEREVM_COREWRITER_ADDR")
+    if corewriter_delay_ms < MIN_COREWRITER_DELAY_MS:
+        raw_vetoes.append("COREWRITER_ZERO_DELAY_UNREALISTIC")
+    if corewriter_delay_ms > MAX_COREWRITER_DELAY_MS:
+        raw_vetoes.append("COREWRITER_DELAY_EXCEEDS_CAP")
+    if tx_gas_units > HYPEREVM_SMALL_BLOCK_SAFE_GAS:
+        raw_vetoes.append("HYPEREVM_SMALL_BLOCK_GAS_EXCEEDED")
+
+    # Exact ceiling volatility buffer: z * sigma * sqrt_ceil(delay_ms / (365 * 86400 * 1000)) * 10000
+    sqrt_t_r = _w33_rat_sqrt_ceil(corewriter_delay_ms, _W33_SECONDS_PER_YEAR_MS, scale_exp=12)
+    delay_buf_r = _w33_rat_mul(_w33_rat_mul(_w33_rat_mul(z_r, vol_r), sqrt_t_r), (10_000, 1))
+
+    pre_delay_cost_r = amm_r
+    for c in (core_r, slip_r, fl_r, gas_r):
+        pre_delay_cost_r = _w33_rat_add(pre_delay_cost_r, c)
+    pre_delay_net_r = _w33_rat_sub(gross_r, pre_delay_cost_r)
+    all_in_cost_r = _w33_rat_add(pre_delay_cost_r, delay_buf_r)
+    net_edge_r = _w33_rat_sub(gross_r, all_in_cost_r)
+
+    if _w33_rat_cmp(gross_r, delay_buf_r) <= 0:
+        raw_vetoes.append("COREWRITER_DELAY_BUFFER_EXCEEDS_GROSS_SPREAD")
+    if pre_delay_net_r[0] > 0 and net_edge_r[0] <= 0:
+        raw_vetoes.append("THIN_ARB_ABSORBED_BY_COREWRITER_DELAY")
+    if _w33_rat_cmp(net_edge_r, hurdle_r) < 0:
+        raw_vetoes.append("NET_EDGE_BELOW_HURDLE")
+
+    if risk_red:
+        allowed = True
+        eff_mult_r = (1, 1)
+        veto_reasons: List[str] = []
+        bypassed_vetoes = list(raw_vetoes)
+        action = f"ALLOW_{intent}"
+    else:
+        allowed = len(raw_vetoes) == 0
+        eff_mult_r = (1, 1) if allowed else (0, 1)
+        veto_reasons = list(raw_vetoes)
+        bypassed_vetoes = []
+        action = "ALLOW_COREWRITER_DELAY_BUFFERED_ARB" if allowed else "BLOCKED_ENTRY"
+
+    eff_notional_r = _w33_rat_mul(notional_r, eff_mult_r)
+
+    return {
+        "strategy": "hyperevm_arb",
+        "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "chain_id": HYPEREVM_CHAIN_ID,
+        "order_intent": intent,
+        "reduce_only": risk_red,
+        "risk_reduction_bypass": risk_red,
+        "allowed": allowed,
+        "action": action,
+        "read_precompile_verified": pre_norm in _W33_PRECOMPILE_ALLOWLIST,
+        "corewriter_verified": cw_norm == HYPEREVM_COREWRITER_ADDR.lower(),
+        "corewriter_delay_ms": int(corewriter_delay_ms),
+        "tx_gas_units": int(tx_gas_units),
+        "gross_spread_bps": _w33_rat_str(gross_r, 4),
+        "pre_delay_net_bps": _w33_rat_str(pre_delay_net_r, 4),
+        "corewriter_delay_buffer_bps": _w33_rat_str(delay_buf_r, 4, round_ceil=True),
+        "all_in_cost_bps": _w33_rat_str(all_in_cost_r, 4, round_ceil=True),
+        "net_edge_bps": _w33_rat_str(net_edge_r, 4),
+        "drift_blocked": drift_blocked,
+        "effective_size_mult": _w33_rat_str(eff_mult_r, 4),
+        "base_notional_usd": _w33_rat_str(notional_r, 4),
+        "effective_notional_usd": _w33_rat_str(eff_notional_r, 4),
+        "telemetry_fresh": is_fresh,
+        "telemetry_age_ms": age_ms,
+        "clock_status": clock_status,
+        "veto_reasons": veto_reasons,
+        "bypassed_vetoes": bypassed_vetoes,
+    }

@@ -23,12 +23,17 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import hashlib
 import math
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy import optimize
 
 
+PAPER_SHADOW_ONLY: bool = True
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+WAVE33_INFRA_UPGRADED: bool = True
 EXECUTION_MODE_DRY_RUN = "DRY_RUN_PLAN_ONLY"
 BP_DIVISOR = 10_000.0
 SECONDS_PER_YEAR = 365.0 * 86_400.0
@@ -2984,7 +2989,401 @@ def simulate_cross_chain_arb_causal(
     )
 
 
+# ---------------------------------------------------------------------------
+# Wave 33-D: Native Institutional Infrastructure Overlay
+#   H15 Dual-Inventory Bridge-Congestion Gap + Drift Hard-Block +
+#   Kamino 0-bp Refusal / u64::MAX Guard + Latency-Decay Check
+# ---------------------------------------------------------------------------
+
+_W33_KAMINO_SF_SCALE: int = 1 << 60
+_W33_KAMINO_U64_MAX: int = (1 << 64) - 1
+_W33_MINUTES_PER_YEAR: int = 525_600
+_W33_DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_W33_BLOCKED_DRIFT_TOKENS = frozenset({
+    "drift",
+    "drift_v2",
+    "driftv2",
+    "drift-v2",
+    "drift_protocol",
+    "driftprotocol",
+    _W33_DRIFT_PROGRAM_ID.lower(),
+})
+_W33_KAMINO_ALIASES = frozenset({"kamino", "klend", "kamino_lend", "solana_kamino"})
+_W33_MARGINFI_ALIASES = frozenset({"marginfi", "marginfi_v2", "solana_marginfi"})
+_W33_RISK_REDUCTION_INTENTS = frozenset({
+    "REDUCE_ONLY",
+    "HALT",
+    "FLATTEN",
+    "EMERGENCY_CLOSE",
+    "STOP_EXIT",
+    "CLOSE",
+    "DELEVER",
+    "RISK_REDUCTION",
+})
+
+
+def _w33_is_drift_blocked(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if norm in _W33_BLOCKED_DRIFT_TOKENS or _W33_DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    tokens: List[str] = []
+    buf: List[str] = []
+    for ch in norm:
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return any(tok in ("drift", "driftv2", "driftprotocol") for tok in tokens)
+
+
+def _w33_rat_norm(num: int, den: int) -> Tuple[int, int]:
+    if den == 0:
+        raise ValueError("Zero denominator in exact rational arithmetic")
+    if den < 0:
+        num, den = -num, -den
+    if num == 0:
+        return 0, 1
+    g = math.gcd(abs(num), den)
+    return num // g, den // g
+
+
+def _w33_parse_dec_str(raw: str, name: str) -> Tuple[int, int]:
+    s = raw.strip()
+    if not s:
+        raise ValueError(f"{name} cannot be empty")
+    low = s.lower()
+    if low in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    sign = 1
+    if s[0] in "+-":
+        if s[0] == "-":
+            sign = -1
+        s = s[1:]
+    if not s:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    exp = 0
+    if "e" in s or "E" in s:
+        idx = s.lower().find("e")
+        mant, exp_s = s[:idx], s[idx + 1 :]
+        try:
+            exp = int(exp_s)
+        except ValueError as exc:
+            raise ValueError(f"{name} has invalid exponent: {raw!r}") from exc
+    else:
+        mant = s
+    if mant.count(".") > 1:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    if "." in mant:
+        int_p, frac_p = mant.split(".", 1)
+    else:
+        int_p, frac_p = mant, ""
+    digits = int_p + frac_p
+    if not digits or not digits.isdigit():
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    scale_exp = exp - len(frac_p)
+    num = sign * int(digits)
+    if scale_exp >= 0:
+        return _w33_rat_norm(num * (10**scale_exp), 1)
+    return _w33_rat_norm(num, 10 ** (-scale_exp))
+
+
+def _w33_parse_rat(
+    value: Any,
+    name: str,
+    *,
+    allow_negative: bool = False,
+    allow_zero: bool = True,
+) -> Tuple[int, int]:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        num, den = int(value), 1
+    elif hasattr(value, "is_finite") and hasattr(value, "as_integer_ratio"):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = value.as_integer_ratio()
+    elif isinstance(value, str):
+        num, den = _w33_parse_dec_str(value, name)
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = _w33_parse_dec_str(repr(fv), name)
+    else:
+        raise ValueError(f"{name} has unsupported numeric type {type(value).__name__}")
+    num, den = _w33_rat_norm(num, den)
+    if not allow_negative and num < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    if not allow_zero and num == 0:
+        raise ValueError(f"{name} must be non-zero, got {value!r}")
+    return num, den
+
+
+def _w33_rat_add(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[1] + b[0] * a[1], a[1] * b[1])
+
+
+def _w33_rat_sub(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[1] - b[0] * a[1], a[1] * b[1])
+
+
+def _w33_rat_mul(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[0], a[1] * b[1])
+
+
+def _w33_rat_cmp(a: Tuple[int, int], b: Tuple[int, int]) -> int:
+    lhs = a[0] * b[1]
+    rhs = b[0] * a[1]
+    return -1 if lhs < rhs else (1 if lhs > rhs else 0)
+
+
+def _w33_rat_str(r: Tuple[int, int], places: int = 4, *, round_ceil: bool = False) -> str:
+    num, den = r
+    neg = num < 0
+    abs_n = abs(num)
+    scale = 10**places
+    scaled = abs_n * scale
+    if round_ceil and not neg:
+        q = 0 if scaled == 0 else -((-scaled) // den)
+    else:
+        q, rem = divmod(scaled, den)
+        if 2 * rem > den or (2 * rem == den and (q % 2 == 1)):
+            q += 1
+    if q == 0:
+        return "0"
+    whole, frac = divmod(q, scale)
+    prefix = "-" if neg else ""
+    if places == 0 or frac == 0:
+        return f"{prefix}{whole}"
+    return f"{prefix}{whole}.{str(frac).rjust(places, '0').rstrip('0')}"
+
+
+def _w33_check_clock(
+    telemetry_ts_ms: Optional[int],
+    now_ms: Optional[int],
+    max_age_ms: int,
+) -> Tuple[bool, Optional[int], str]:
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    if telemetry_ts_ms is None and now_ms is None:
+        return True, None, "CLOCK_NOT_SUPPLIED"
+    if telemetry_ts_ms is None or now_ms is None:
+        return False, None, "INCOMPLETE_TELEMETRY_CLOCK"
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+        raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+    age_ms = now_ms - telemetry_ts_ms
+    if age_ms < 0:
+        return False, age_ms, "FUTURE_TELEMETRY_FAIL_CLOSED"
+    if age_ms > max_age_ms:
+        return False, age_ms, "STALE_TELEMETRY_FAIL_CLOSED"
+    return True, age_ms, "FRESH"
+
+
+def apply_wave33_infra_overlay(
+    *,
+    gross_gap_bps: Any,
+    chain_a_venue: str = "solana_defi_jito",
+    chain_b_venue: str = "hyperevm",
+    bridge_protocol: str = "cctp",
+    chain_a_fee_bps: Any = "5.0",
+    chain_b_fee_bps: Any = "5.0",
+    slippage_bps: Any = "6.0",
+    bridge_rebalance_fee_bps: Any = "4.0",
+    gas_and_tip_bps: Any = "2.0",
+    bridge_delay_minutes: int = 15,
+    annual_capital_cost_bps: Any = "500.0",
+    bridge_paused: bool = False,
+    dual_inventory_available: bool = True,
+    alpha_half_life_s: Any = "180.0",
+    execution_latency_s: Any = "10.0",
+    max_decay_ratio: Any = "0.50",
+    flash_provider: str = "kamino",
+    flash_fee_bps: Optional[Any] = None,
+    kamino_reserve_decoded: bool = False,
+    kamino_flash_loan_fee_sf: Optional[int] = None,
+    verified_marginfi_v2: bool = False,
+    min_net_bps: Any = "5.0",
+    base_notional_usd: Any = "10000",
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 3_600_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 33-D native infrastructure overlay for `cross_chain_bridge_arb`.
+
+    Enforces:
+      - H15 dual-inventory bridge-congestion gap carry & pause gate
+      - Drift Protocol permanent hard-block across venues, bridge, and flash lender
+      - Kamino 0-bp unverified refusal, conservative 1-bp ceiling floor, and u64::MAX disabled-reserve guard
+      - Exponential alpha latency-decay check & unconditional risk-reduction immunity
+    """
+    if live is not False:
+        raise PermissionError("PAPER_SHADOW_ONLY: cross_chain_bridge_arb refuses live=True")
+    for bval, bname in (
+        (reduce_only, "reduce_only"),
+        (bridge_paused, "bridge_paused"),
+        (dual_inventory_available, "dual_inventory_available"),
+        (kamino_reserve_decoded, "kamino_reserve_decoded"),
+        (verified_marginfi_v2, "verified_marginfi_v2"),
+    ):
+        if not isinstance(bval, bool):
+            raise ValueError(f"{bname} must be bool, got {bval!r}")
+    if isinstance(bridge_delay_minutes, bool) or not isinstance(bridge_delay_minutes, int) or bridge_delay_minutes < 0:
+        raise ValueError(f"bridge_delay_minutes must be non-negative int, got {bridge_delay_minutes!r}")
+    if kamino_flash_loan_fee_sf is not None:
+        if isinstance(kamino_flash_loan_fee_sf, bool) or not isinstance(kamino_flash_loan_fee_sf, int) or kamino_flash_loan_fee_sf < 0:
+            raise ValueError(f"kamino_flash_loan_fee_sf must be non-negative int, got {kamino_flash_loan_fee_sf!r}")
+
+    gap_r = _w33_parse_rat(gross_gap_bps, "gross_gap_bps", allow_negative=False)
+    fee_a_r = _w33_parse_rat(chain_a_fee_bps, "chain_a_fee_bps", allow_negative=False)
+    fee_b_r = _w33_parse_rat(chain_b_fee_bps, "chain_b_fee_bps", allow_negative=False)
+    slip_r = _w33_parse_rat(slippage_bps, "slippage_bps", allow_negative=False)
+    br_fee_r = _w33_parse_rat(bridge_rebalance_fee_bps, "bridge_rebalance_fee_bps", allow_negative=False)
+    gas_r = _w33_parse_rat(gas_and_tip_bps, "gas_and_tip_bps", allow_negative=False)
+    cap_cost_r = _w33_parse_rat(annual_capital_cost_bps, "annual_capital_cost_bps", allow_negative=False)
+    hl_s_r = _w33_parse_rat(alpha_half_life_s, "alpha_half_life_s", allow_negative=False, allow_zero=False)
+    lat_s_r = _w33_parse_rat(execution_latency_s, "execution_latency_s", allow_negative=False)
+    max_dec_r = _w33_parse_rat(max_decay_ratio, "max_decay_ratio", allow_negative=False)
+    if _w33_rat_cmp(max_dec_r, (1, 1)) > 0:
+        raise ValueError("max_decay_ratio must lie in [0, 1]")
+    min_net_r = _w33_parse_rat(min_net_bps, "min_net_bps", allow_negative=False)
+    notional_r = _w33_parse_rat(base_notional_usd, "base_notional_usd", allow_negative=False)
+    supplied_fl_r = None if flash_fee_bps is None else _w33_parse_rat(flash_fee_bps, "flash_fee_bps", allow_negative=False)
+
+    is_fresh, age_ms, clock_status = _w33_check_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in _W33_RISK_REDUCTION_INTENTS)
+
+    raw_vetoes: List[str] = []
+    if not is_fresh:
+        raw_vetoes.append(clock_status)
+
+    drift_blocked = any(
+        _w33_is_drift_blocked(x) for x in (chain_a_venue, chain_b_venue, bridge_protocol, flash_provider)
+    )
+    if drift_blocked:
+        raw_vetoes.append("DRIFT_PROTOCOL_BLOCKED")
+    if bridge_paused:
+        raw_vetoes.append("BRIDGE_PAUSED_FAIL_CLOSED")
+    if not dual_inventory_available:
+        raw_vetoes.append("H15_DUAL_INVENTORY_REQUIRED")
+
+    prov_norm = str(flash_provider or "").strip().lower()
+    resolved_fl_r: Tuple[int, int] = (0, 1)
+    if prov_norm in _W33_KAMINO_ALIASES:
+        if kamino_flash_loan_fee_sf is not None:
+            if kamino_flash_loan_fee_sf == _W33_KAMINO_U64_MAX:
+                raw_vetoes.append("KAMINO_FLASH_LOAN_DISABLED_U64_MAX")
+                resolved_fl_r = (1, 1)
+            elif kamino_flash_loan_fee_sf > _W33_KAMINO_SF_SCALE:
+                raw_vetoes.append("KAMINO_INVALID_SF")
+                resolved_fl_r = (1, 1)
+            else:
+                decoded_r = _w33_rat_norm(kamino_flash_loan_fee_sf * 10_000, _W33_KAMINO_SF_SCALE)
+                if supplied_fl_r is not None and _w33_rat_cmp(supplied_fl_r, decoded_r) < 0:
+                    raw_vetoes.append("KAMINO_FLASH_FEE_UNDERSTATED")
+                    resolved_fl_r = decoded_r
+                else:
+                    resolved_fl_r = decoded_r if supplied_fl_r is None else supplied_fl_r
+        elif supplied_fl_r is None:
+            resolved_fl_r = (1, 1)
+        elif supplied_fl_r[0] == 0 and not kamino_reserve_decoded:
+            raw_vetoes.append("KAMINO_ZERO_BP_UNVERIFIED")
+            resolved_fl_r = (1, 1)
+        else:
+            resolved_fl_r = supplied_fl_r
+    elif prov_norm in _W33_MARGINFI_ALIASES:
+        if not verified_marginfi_v2 and (supplied_fl_r is None or supplied_fl_r[0] == 0):
+            raw_vetoes.append("MARGINFI_V2_UNVERIFIED")
+            resolved_fl_r = (1, 1)
+        else:
+            resolved_fl_r = (0, 1) if supplied_fl_r is None else supplied_fl_r
+    elif supplied_fl_r is not None:
+        resolved_fl_r = supplied_fl_r
+
+    # Latency-decay factor exp(-ln(2) * latency_s / half_life_s), quantized conservatively
+    lat_ratio_f = (lat_s_r[0] * hl_s_r[1]) / (lat_s_r[1] * hl_s_r[0])
+    decay_f = math.exp(-math.log(2.0) * lat_ratio_f)
+    decay_r = _w33_parse_rat(round(decay_f, 8), "decay_factor", allow_negative=False)
+    decay_loss_r = _w33_rat_sub((1, 1), decay_r)
+    if _w33_rat_cmp(decay_loss_r, max_dec_r) > 0:
+        raw_vetoes.append("LATENCY_DECAY_EXCEEDS_CAP")
+
+    effective_gap_r = _w33_rat_mul(gap_r, decay_r)
+    rebalance_carry_r = _w33_rat_mul(cap_cost_r, _w33_rat_norm(bridge_delay_minutes, _W33_MINUTES_PER_YEAR))
+    all_in_r = fee_a_r
+    for c in (fee_b_r, slip_r, resolved_fl_r, br_fee_r, gas_r, rebalance_carry_r):
+        all_in_r = _w33_rat_add(all_in_r, c)
+    net_edge_r = _w33_rat_sub(effective_gap_r, all_in_r)
+    if _w33_rat_cmp(net_edge_r, min_net_r) < 0:
+        raw_vetoes.append("H15_NET_EDGE_BELOW_HURDLE")
+
+    if risk_red:
+        allowed = True
+        eff_mult_r = (1, 1)
+        veto_reasons: List[str] = []
+        bypassed_vetoes = list(raw_vetoes)
+        action = f"ALLOW_{intent}"
+    else:
+        allowed = len(raw_vetoes) == 0
+        eff_mult_r = (1, 1) if allowed else (0, 1)
+        veto_reasons = list(raw_vetoes)
+        bypassed_vetoes = []
+        action = "ALLOW_H15_DUAL_INVENTORY_ARB" if allowed else "BLOCKED_ENTRY"
+
+    eff_notional_r = _w33_rat_mul(notional_r, eff_mult_r)
+
+    return {
+        "strategy": "cross_chain_bridge_arb",
+        "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "order_intent": intent,
+        "reduce_only": risk_red,
+        "risk_reduction_bypass": risk_red,
+        "allowed": allowed,
+        "action": action,
+        "chain_a_venue": str(chain_a_venue).strip().lower(),
+        "chain_b_venue": str(chain_b_venue).strip().lower(),
+        "flash_provider": prov_norm,
+        "resolved_flash_fee_bps": _w33_rat_str(resolved_fl_r, 4, round_ceil=True),
+        "gross_gap_bps": _w33_rat_str(gap_r, 4),
+        "latency_decay_factor": _w33_rat_str(decay_r, 6),
+        "effective_gap_bps": _w33_rat_str(effective_gap_r, 4),
+        "dual_inventory_carry_bps": _w33_rat_str(rebalance_carry_r, 4, round_ceil=True),
+        "all_in_cost_bps": _w33_rat_str(all_in_r, 4, round_ceil=True),
+        "net_edge_bps": _w33_rat_str(net_edge_r, 4),
+        "drift_blocked": drift_blocked,
+        "effective_size_mult": _w33_rat_str(eff_mult_r, 4),
+        "base_notional_usd": _w33_rat_str(notional_r, 4),
+        "effective_notional_usd": _w33_rat_str(eff_notional_r, 4),
+        "telemetry_fresh": is_fresh,
+        "telemetry_age_ms": age_ms,
+        "clock_status": clock_status,
+        "veto_reasons": veto_reasons,
+        "bypassed_vetoes": bypassed_vetoes,
+    }
+
+
 __all__ = [
+    "PAPER_SHADOW_ONLY",
+    "EXECUTION_MODE",
+    "LIVE_ORDER_CAPABLE",
+    "live_order_capable",
+    "WAVE33_INFRA_UPGRADED",
+    "apply_wave33_infra_overlay",
     "EXECUTION_MODE_DRY_RUN",
     "BP_DIVISOR",
     "SECONDS_PER_YEAR",

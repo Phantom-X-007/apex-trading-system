@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -29,6 +30,12 @@ import pandas as pd
 
 from apex import adl
 from apex import venue_profiles as vp
+
+PAPER_SHADOW_ONLY: bool = True
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+WAVE33_INFRA_UPGRADED: bool = True
 
 DEFAULT_SLIPPAGE_BP = 2.0
 DEFAULT_ADL_WATCH_PENALTY_APR = 0.05
@@ -1572,3 +1579,321 @@ def simulate_funding_arb_pnl(
         },
         index=idx,
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave 33-D: Native Institutional Infrastructure Overlay
+#   15-Venue Fee-Tier + HL Cancel-Priority + H5/H6/H7 Maker-Only Cap Snapback
+#   + O4 Manipulation Veto & Drift Hard-Block
+# ---------------------------------------------------------------------------
+
+_W33_CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
+_W33_D0 = Decimal("0")
+_W33_D1 = Decimal("1")
+_W33_D2 = Decimal("2")
+_W33_Q4 = Decimal("0.0001")
+_W33_Q6 = Decimal("0.000001")
+
+_W33_MAX_CANCEL_PRIORITY_RTT_MS = Decimal("40")
+_W33_HL_CAP_PIN_BPS = Decimal("45")
+_W33_H7_MIN_RESIDUAL_PREMIUM_BPS = Decimal("25")
+_W33_H7_CAPTURE_FRAC = Decimal("0.60")
+_W33_O4_VETO_SCORE = Decimal("0.70")
+
+_W33_RISK_REDUCTION_INTENTS = frozenset({
+    "REDUCE_ONLY",
+    "HALT",
+    "FLATTEN",
+    "EMERGENCY_CLOSE",
+    "STOP_EXIT",
+    "CLOSE",
+    "DELEVER",
+    "RISK_REDUCTION",
+})
+_W33_DRIFT_PROGRAM_ID = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_W33_BLOCKED_DRIFT_TOKENS = frozenset({
+    "drift",
+    "drift_v2",
+    "driftv2",
+    "drift-v2",
+    "drift_protocol",
+    "driftprotocol",
+    _W33_DRIFT_PROGRAM_ID.lower(),
+})
+
+# Ground-truth 15-venue fee-tier schedule (maker_bp, taker_bp, clock_hours)
+WAVE33_15_VENUE_FEE_TIERS_BP: Dict[str, Tuple[Decimal, Decimal, int]] = {
+    "hyperliquid": (Decimal("1.5"), Decimal("4.5"), 1),
+    "binance": (Decimal("2.0"), Decimal("5.0"), 8),
+    "okx": (Decimal("2.0"), Decimal("5.0"), 8),
+    "bybit": (Decimal("2.0"), Decimal("5.5"), 8),
+    "deribit": (Decimal("0.0"), Decimal("5.0"), 8),
+    "coinbase_adv": (Decimal("4.0"), Decimal("6.0"), 1),
+    "kraken_pro": (Decimal("2.0"), Decimal("5.0"), 1),
+    "bitget": (Decimal("2.0"), Decimal("6.0"), 8),
+    "gate": (Decimal("2.0"), Decimal("5.0"), 8),
+    "kucoin": (Decimal("2.0"), Decimal("6.0"), 8),
+    "upbit": (Decimal("5.0"), Decimal("5.0"), 0),
+    "ibkr_pro": (Decimal("1.0"), Decimal("1.5"), 0),
+    "ic_markets_mt5_demo": (Decimal("0.0"), Decimal("1.2"), 0),
+    "solana_defi_jito": (Decimal("5.0"), Decimal("5.0"), 0),
+    "hyperevm": (Decimal("5.0"), Decimal("5.0"), 0),
+}
+
+
+def _w33_is_drift_blocked(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if norm in _W33_BLOCKED_DRIFT_TOKENS or _W33_DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    tokens: List[str] = []
+    buf: List[str] = []
+    for ch in norm:
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return any(tok in ("drift", "driftv2", "driftprotocol") for tok in tokens)
+
+
+def _w33_dec(
+    value: Any,
+    name: str,
+    *,
+    allow_negative: bool = False,
+    allow_zero: bool = True,
+) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (int, np.integer)):
+        dec = Decimal(int(value))
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty")
+        try:
+            dec = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid Decimal: {value!r}") from exc
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        dec = Decimal(repr(fv))
+    else:
+        raise ValueError(f"{name} has unsupported numeric type {type(value).__name__}")
+    if not dec.is_finite():
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if not allow_negative and dec < _W33_D0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    if not allow_zero and dec == _W33_D0:
+        raise ValueError(f"{name} must be non-zero, got {value!r}")
+    return _W33_D0 if dec == _W33_D0 else dec
+
+
+def _w33_dec_str(val: Decimal, q: Decimal = _W33_Q6) -> str:
+    with localcontext(_W33_CTX):
+        qv = val.quantize(q, rounding=ROUND_HALF_EVEN)
+    if qv == _W33_D0:
+        return "0"
+    s = format(qv, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
+
+
+def _w33_check_clock(
+    telemetry_ts_ms: Optional[int],
+    now_ms: Optional[int],
+    max_age_ms: int,
+) -> Tuple[bool, Optional[int], str]:
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    if telemetry_ts_ms is None and now_ms is None:
+        return True, None, "CLOCK_NOT_SUPPLIED"
+    if telemetry_ts_ms is None or now_ms is None:
+        return False, None, "INCOMPLETE_TELEMETRY_CLOCK"
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+        raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+    age_ms = now_ms - telemetry_ts_ms
+    if age_ms < 0:
+        return False, age_ms, "FUTURE_TELEMETRY_FAIL_CLOSED"
+    if age_ms > max_age_ms:
+        return False, age_ms, "STALE_TELEMETRY_FAIL_CLOSED"
+    return True, age_ms, "FRESH"
+
+
+def apply_wave33_infra_overlay(
+    *,
+    long_venue: str = "hyperliquid",
+    short_venue: str = "binance",
+    gross_spread_bps: Any = Decimal("20.0"),
+    mode: str = "H5_H6_CARRY",
+    execution_tif: str = "Alo",
+    post_only: bool = True,
+    tokyo_rtt_ms: Any = Decimal("10.0"),
+    raw_toxic_adverse_bps: Any = Decimal("4.0"),
+    cancel_priority_shield_frac: Any = Decimal("0.75"),
+    funding_hourly_abs_bps: Any = Decimal("50.0"),
+    residual_premium_bps: Any = Decimal("35.0"),
+    min_net_bps: Any = Decimal("1.0"),
+    base_notional_usd: Any = Decimal("10000"),
+    o4_manipulation_veto: bool = False,
+    o4_manipulation_score: Any = Decimal("0"),
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 3_600_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 33-D native infrastructure overlay for `cross_venue_arb`.
+
+    Enforces:
+      - 15-venue ground-truth maker/taker fee-tier routing
+      - HL same-block Cancel-Priority RTT <= 40 ms adverse-selection shield
+      - H5/H6 venue clock alignment & H7 strict ALO Maker-Only Cap Snapback (W28-C lock)
+      - O4 manipulation radar veto & Drift Protocol permanent hard-block
+      - Unconditional risk-reduction immunity (`reduce_only`, `HALT`, `FLATTEN`)
+    """
+    if live is not False:
+        raise PermissionError("PAPER_SHADOW_ONLY: cross_venue_arb refuses live=True")
+    if not isinstance(reduce_only, bool) or not isinstance(post_only, bool) or not isinstance(o4_manipulation_veto, bool):
+        raise ValueError("reduce_only, post_only, and o4_manipulation_veto must be bool")
+
+    v_long = str(long_venue or "").strip().lower()
+    v_short = str(short_venue or "").strip().lower()
+    if not v_long or not v_short:
+        raise ValueError("long_venue and short_venue must be non-empty strings")
+    mode_norm = str(mode or "H5_H6_CARRY").strip().upper()
+    if mode_norm not in ("H5_H6_CARRY", "H7_CAP_SNAPBACK"):
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'H5_H6_CARRY' or 'H7_CAP_SNAPBACK'")
+    tif_norm = str(execution_tif or "Alo").strip().upper()
+
+    gross_bp = _w33_dec(gross_spread_bps, "gross_spread_bps", allow_negative=False)
+    rtt = _w33_dec(tokyo_rtt_ms, "tokyo_rtt_ms", allow_negative=False, allow_zero=False)
+    toxic_bp = _w33_dec(raw_toxic_adverse_bps, "raw_toxic_adverse_bps", allow_negative=False)
+    shield = _w33_dec(cancel_priority_shield_frac, "cancel_priority_shield_frac", allow_negative=False)
+    if shield > Decimal("0.90"):
+        raise ValueError(f"cancel_priority_shield_frac must be <= 0.90, got {shield!r}")
+    fund_cap_bp = _w33_dec(funding_hourly_abs_bps, "funding_hourly_abs_bps", allow_negative=False)
+    res_prem_bp = _w33_dec(residual_premium_bps, "residual_premium_bps", allow_negative=False)
+    hurdle_bp = _w33_dec(min_net_bps, "min_net_bps", allow_negative=False)
+    notional = _w33_dec(base_notional_usd, "base_notional_usd", allow_negative=False)
+    o4_score = _w33_dec(o4_manipulation_score, "o4_manipulation_score", allow_negative=False)
+    if o4_score > _W33_D1:
+        raise ValueError(f"o4_manipulation_score must be in [0, 1], got {o4_score!r}")
+
+    is_fresh, age_ms, clock_status = _w33_check_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in _W33_RISK_REDUCTION_INTENTS)
+
+    drift_blocked = _w33_is_drift_blocked(v_long) or _w33_is_drift_blocked(v_short)
+    o4_triggered = bool(o4_manipulation_veto or o4_score >= _W33_O4_VETO_SCORE)
+    is_alo_maker = bool(post_only and tif_norm == "ALO")
+
+    raw_vetoes: List[str] = []
+    if not is_fresh:
+        raw_vetoes.append(clock_status)
+    if drift_blocked:
+        raw_vetoes.append("DRIFT_PROTOCOL_BLOCKED")
+    if o4_triggered:
+        raw_vetoes.append("O4_MANIPULATION_SELF_DEFENCE")
+
+    unknown_venues = [v for v in (v_long, v_short) if v not in WAVE33_15_VENUE_FEE_TIERS_BP and not _w33_is_drift_blocked(v)]
+    if unknown_venues:
+        raw_vetoes.append("VENUE_NOT_IN_15_VENUE_MATRIX")
+
+    l_maker, l_taker, l_clk = WAVE33_15_VENUE_FEE_TIERS_BP.get(v_long, (Decimal("5.0"), Decimal("10.0"), 0))
+    s_maker, s_taker, s_clk = WAVE33_15_VENUE_FEE_TIERS_BP.get(v_short, (Decimal("5.0"), Decimal("10.0"), 0))
+
+    hl_involved = "hyperliquid" in (v_long, v_short)
+    cancel_priority_active = bool(hl_involved and is_alo_maker and rtt <= _W33_MAX_CANCEL_PRIORITY_RTT_MS)
+    if hl_involved and is_alo_maker and rtt > _W33_MAX_CANCEL_PRIORITY_RTT_MS:
+        raw_vetoes.append("CANCEL_PRIORITY_RTT_EXCEEDED")
+
+    with localcontext(_W33_CTX):
+        eff_shield = shield if cancel_priority_active else _W33_D0
+        residual_adverse = toxic_bp * (_W33_D1 - eff_shield)
+        leg_a_rt = _W33_D2 * (l_maker if is_alo_maker else l_taker)
+        leg_b_rt = _W33_D2 * (s_maker if is_alo_maker else s_taker)
+        all_in_cost_bps = leg_a_rt + leg_b_rt + residual_adverse
+        if mode_norm == "H7_CAP_SNAPBACK":
+            effective_gross_bps = res_prem_bp * _W33_H7_CAPTURE_FRAC
+            if not is_alo_maker:
+                raw_vetoes.append("H7_TAKER_EXECUTION_PERMANENTLY_VETOED")
+            if fund_cap_bp < _W33_HL_CAP_PIN_BPS:
+                raw_vetoes.append("H7_FUNDING_BELOW_CAP_PIN_THRESHOLD")
+            if res_prem_bp < _W33_H7_MIN_RESIDUAL_PREMIUM_BPS:
+                raw_vetoes.append("H7_RESIDUAL_PREMIUM_BELOW_25BP")
+        else:
+            effective_gross_bps = gross_bp
+        net_edge_bps = effective_gross_bps - all_in_cost_bps
+
+    if net_edge_bps < hurdle_bp:
+        raw_vetoes.append("NET_EDGE_BELOW_HURDLE")
+
+    h6_schedule_mismatch = bool(l_clk > 0 and s_clk > 0 and l_clk != s_clk)
+
+    if risk_red:
+        allowed = True
+        eff_mult = _W33_D1
+        veto_reasons: List[str] = []
+        bypassed_vetoes = list(raw_vetoes)
+        action = f"ALLOW_{intent}"
+    else:
+        allowed = len(raw_vetoes) == 0
+        eff_mult = _W33_D1 if allowed else _W33_D0
+        veto_reasons = list(raw_vetoes)
+        bypassed_vetoes = []
+        action = f"ALLOW_{mode_norm}" if allowed else "BLOCKED_ENTRY"
+
+    with localcontext(_W33_CTX):
+        eff_notional = notional * eff_mult
+
+    return {
+        "strategy": "cross_venue_arb",
+        "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "mode": mode_norm,
+        "long_venue": v_long,
+        "short_venue": v_short,
+        "venue_matrix_size": len(WAVE33_15_VENUE_FEE_TIERS_BP),
+        "order_intent": intent,
+        "reduce_only": risk_red,
+        "risk_reduction_bypass": risk_red,
+        "allowed": allowed,
+        "action": action,
+        "is_alo_maker": is_alo_maker,
+        "cancel_priority_active": cancel_priority_active,
+        "tokyo_rtt_ms": _w33_dec_str(rtt, _W33_Q4),
+        "h6_schedule_mismatch": h6_schedule_mismatch,
+        "long_venue_rt_fee_bp": _w33_dec_str(leg_a_rt, _W33_Q4),
+        "short_venue_rt_fee_bp": _w33_dec_str(leg_b_rt, _W33_Q4),
+        "residual_adverse_bps": _w33_dec_str(residual_adverse, _W33_Q4),
+        "effective_gross_bps": _w33_dec_str(effective_gross_bps, _W33_Q4),
+        "all_in_cost_bps": _w33_dec_str(all_in_cost_bps, _W33_Q4),
+        "net_edge_bps": _w33_dec_str(net_edge_bps, _W33_Q4),
+        "o4_veto_active": o4_triggered,
+        "drift_blocked": drift_blocked,
+        "effective_size_mult": _w33_dec_str(eff_mult, _W33_Q4),
+        "base_notional_usd": _w33_dec_str(notional, _W33_Q4),
+        "effective_notional_usd": _w33_dec_str(eff_notional, _W33_Q4),
+        "telemetry_fresh": is_fresh,
+        "telemetry_age_ms": age_ms,
+        "clock_status": clock_status,
+        "veto_reasons": veto_reasons,
+        "bypassed_vetoes": bypassed_vetoes,
+    }

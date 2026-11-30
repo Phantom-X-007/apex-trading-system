@@ -18,12 +18,25 @@ import math
 from collections import deque
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import date, datetime
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 from typing import Any, Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
+PAPER_SHADOW_ONLY: bool = True
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+WAVE33_INFRA_UPGRADED: bool = True
+
 __all__ = [
+    "PAPER_SHADOW_ONLY",
+    "EXECUTION_MODE",
+    "LIVE_ORDER_CAPABLE",
+    "live_order_capable",
+    "WAVE33_INFRA_UPGRADED",
+    "apply_wave33_infra_overlay",
     "DAYS_PER_YEAR",
     "VALID_FUNDING_INTERVALS",
     "VENUE_SPECS",
@@ -2337,5 +2350,306 @@ def simulate_basis_portfolio(
             "margin_events": [ev.to_dict() for ev in margin_events],
             "cap_audit": cap_audit,
             "config": cfg.to_dict(),
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Wave 33-D: Native Institutional Infrastructure Overlay
+#   R1/R2 Box Financing (> 200 bp) + H5/H6 Settlement-Clock + O4/Drift Veto
+# ---------------------------------------------------------------------------
+
+_W33_CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
+_W33_D0 = Decimal("0")
+_W33_D1 = Decimal("1")
+_W33_Q4 = Decimal("0.0001")
+_W33_Q6 = Decimal("0.000001")
+
+_W33_R2_MIN_NET_SPREAD_BPS = Decimal("200")
+_W33_R3_MAX_BORROW_TO_EQUITY = Decimal("0.50")
+_W33_BOX_ELEVATED_BP = Decimal("60")
+_W33_BOX_STRESS_BP = Decimal("100")
+_W33_BOX_CRISIS_BP = Decimal("130")
+_W33_O4_VETO_SCORE = Decimal("0.70")
+_W33_H5_WINDOW_MIN = 45
+
+_W33_RISK_REDUCTION_INTENTS = frozenset({
+    "REDUCE_ONLY",
+    "HALT",
+    "FLATTEN",
+    "EMERGENCY_CLOSE",
+    "STOP_EXIT",
+    "CLOSE",
+    "DELEVER",
+    "RISK_REDUCTION",
+})
+_W33_DRIFT_PROGRAM_ID = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_W33_BLOCKED_DRIFT_TOKENS = frozenset({
+    "drift",
+    "drift_v2",
+    "driftv2",
+    "drift-v2",
+    "drift_protocol",
+    "driftprotocol",
+    _W33_DRIFT_PROGRAM_ID.lower(),
+})
+
+
+def _w33_is_drift_blocked(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if norm in _W33_BLOCKED_DRIFT_TOKENS or _W33_DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    tokens: List[str] = []
+    buf: List[str] = []
+    for ch in norm:
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return any(tok in ("drift", "driftv2", "driftprotocol") for tok in tokens)
+
+
+def _w33_dec(
+    value: Any,
+    name: str,
+    *,
+    allow_negative: bool = False,
+    allow_zero: bool = True,
+) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (int, np.integer)):
+        dec = Decimal(int(value))
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty")
+        try:
+            dec = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid Decimal: {value!r}") from exc
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        dec = Decimal(repr(fv))
+    else:
+        raise ValueError(f"{name} has unsupported numeric type {type(value).__name__}")
+    if not dec.is_finite():
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if not allow_negative and dec < _W33_D0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    if not allow_zero and dec == _W33_D0:
+        raise ValueError(f"{name} must be non-zero, got {value!r}")
+    return _W33_D0 if dec == _W33_D0 else dec
+
+
+def _w33_dec_str(val: Decimal, q: Decimal = _W33_Q6) -> str:
+    with localcontext(_W33_CTX):
+        qv = val.quantize(q, rounding=ROUND_HALF_EVEN)
+    if qv == _W33_D0:
+        return "0"
+    s = format(qv, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
+
+
+def _w33_check_clock(
+    telemetry_ts_ms: Optional[int],
+    now_ms: Optional[int],
+    max_age_ms: int,
+) -> Tuple[bool, Optional[int], str]:
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    if telemetry_ts_ms is None and now_ms is None:
+        return True, None, "CLOCK_NOT_SUPPLIED"
+    if telemetry_ts_ms is None or now_ms is None:
+        return False, None, "INCOMPLETE_TELEMETRY_CLOCK"
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+        raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+    age_ms = now_ms - telemetry_ts_ms
+    if age_ms < 0:
+        return False, age_ms, "FUTURE_TELEMETRY_FAIL_CLOSED"
+    if age_ms > max_age_ms:
+        return False, age_ms, "STALE_TELEMETRY_FAIL_CLOSED"
+    return True, age_ms, "FRESH"
+
+
+def apply_wave33_infra_overlay(
+    *,
+    gross_carry_apr_bps: Any,
+    box_financing_apr_bps: Any = Decimal("450"),
+    box_spread_over_tbill_bp: Optional[Any] = Decimal("30"),
+    four_leg_cross_bps: Any = Decimal("25"),
+    commission_bps: Any = Decimal("10"),
+    haircut_drag_bps: Any = Decimal("15"),
+    borrow_to_equity_ratio: Any = Decimal("0.25"),
+    exercise_style: str = "EUROPEAN",
+    long_venue: str = "hyperliquid",
+    short_venue: str = "binance",
+    financing_venue: str = "deribit",
+    long_clock_hours: int = 1,
+    short_clock_hours: int = 8,
+    minutes_to_cex_settlement: Optional[int] = 120,
+    base_notional_usd: Any = Decimal("10000"),
+    o4_manipulation_veto: bool = False,
+    o4_manipulation_score: Any = Decimal("0"),
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 3_600_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 33-D native infrastructure overlay for `basis_term_structure`.
+
+    Enforces:
+      - R1/R2 European box financing net carry spread strictly > 200 bp/yr + R3 borrow cap <= 50%
+      - R2 box-stress over T-bill regime throttle (>=60/100/130 bp)
+      - H5/H6 venue settlement-clock alignment (1h HL vs 4h/8h CEX)
+      - O4 manipulation radar self-defence veto & Drift Protocol permanent hard-block
+      - Unconditional risk-reduction immunity (`reduce_only`, `HALT`, `FLATTEN`)
+    """
+    if live is not False:
+        raise PermissionError("PAPER_SHADOW_ONLY: basis_term_structure refuses live=True")
+    if not isinstance(reduce_only, bool) or not isinstance(o4_manipulation_veto, bool):
+        raise ValueError("reduce_only and o4_manipulation_veto must be bool")
+    if isinstance(long_clock_hours, bool) or long_clock_hours not in VALID_FUNDING_INTERVALS:
+        raise ValueError(f"long_clock_hours must be in {VALID_FUNDING_INTERVALS}, got {long_clock_hours!r}")
+    if isinstance(short_clock_hours, bool) or short_clock_hours not in VALID_FUNDING_INTERVALS:
+        raise ValueError(f"short_clock_hours must be in {VALID_FUNDING_INTERVALS}, got {short_clock_hours!r}")
+    if minutes_to_cex_settlement is not None:
+        if isinstance(minutes_to_cex_settlement, bool) or not isinstance(minutes_to_cex_settlement, int) or minutes_to_cex_settlement < 0:
+            raise ValueError(f"minutes_to_cex_settlement must be non-negative int, got {minutes_to_cex_settlement!r}")
+
+    gross_apr = _w33_dec(gross_carry_apr_bps, "gross_carry_apr_bps", allow_negative=True)
+    box_apr = _w33_dec(box_financing_apr_bps, "box_financing_apr_bps", allow_negative=False)
+    cross_bp = _w33_dec(four_leg_cross_bps, "four_leg_cross_bps", allow_negative=False)
+    comm_bp = _w33_dec(commission_bps, "commission_bps", allow_negative=False)
+    haircut_bp = _w33_dec(haircut_drag_bps, "haircut_drag_bps", allow_negative=False)
+    borrow_ratio = _w33_dec(borrow_to_equity_ratio, "borrow_to_equity_ratio", allow_negative=False)
+    notional = _w33_dec(base_notional_usd, "base_notional_usd", allow_negative=False)
+    o4_score = _w33_dec(o4_manipulation_score, "o4_manipulation_score", allow_negative=False)
+    if o4_score > _W33_D1:
+        raise ValueError(f"o4_manipulation_score must be in [0, 1], got {o4_score!r}")
+    box_stress = (
+        None
+        if box_spread_over_tbill_bp is None
+        else _w33_dec(box_spread_over_tbill_bp, "box_spread_over_tbill_bp", allow_negative=True)
+    )
+
+    is_fresh, age_ms, clock_status = _w33_check_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in _W33_RISK_REDUCTION_INTENTS)
+    style_norm = str(exercise_style or "").strip().upper()
+
+    with localcontext(_W33_CTX):
+        friction_bps = cross_bp + comm_bp + haircut_bp
+        net_box_carry_bps = gross_apr - box_apr - friction_bps
+        clock_ratio = Decimal(max(long_clock_hours, short_clock_hours)) / Decimal(min(long_clock_hours, short_clock_hours))
+
+        if box_stress is None:
+            stress_regime = "MISSING_BOX_STRESS_FAIL_CLOSED"
+            stress_mult = Decimal("0.50")
+        elif box_stress >= _W33_BOX_CRISIS_BP:
+            stress_regime = "CRISIS"
+            stress_mult = Decimal("0.25")
+        elif box_stress >= _W33_BOX_STRESS_BP:
+            stress_regime = "STRESS"
+            stress_mult = Decimal("0.50")
+        elif box_stress >= _W33_BOX_ELEVATED_BP:
+            stress_regime = "ELEVATED"
+            stress_mult = Decimal("0.75")
+        else:
+            stress_regime = "NORMAL"
+            stress_mult = _W33_D1
+
+    h6_mismatch = long_clock_hours != short_clock_hours
+    h5_window_active = bool(minutes_to_cex_settlement is not None and minutes_to_cex_settlement <= _W33_H5_WINDOW_MIN)
+    drift_blocked = any(_w33_is_drift_blocked(v) for v in (long_venue, short_venue, financing_venue))
+    o4_triggered = bool(o4_manipulation_veto or o4_score >= _W33_O4_VETO_SCORE)
+
+    raw_vetoes: List[str] = []
+    if not is_fresh:
+        raw_vetoes.append(clock_status)
+    if drift_blocked:
+        raw_vetoes.append("DRIFT_PROTOCOL_BLOCKED")
+    if o4_triggered:
+        raw_vetoes.append("O4_MANIPULATION_SELF_DEFENCE")
+    if style_norm != "EUROPEAN":
+        raw_vetoes.append("AMERICAN_OPTION_ASSIGNMENT_RISK")
+    if borrow_ratio > _W33_R3_MAX_BORROW_TO_EQUITY:
+        raw_vetoes.append("R3_BORROW_TO_EQUITY_CAP_EXCEEDED")
+    if net_box_carry_bps <= _W33_R2_MIN_NET_SPREAD_BPS:
+        raw_vetoes.append("R2_NET_SPREAD_AT_OR_BELOW_200BP_GATE")
+
+    if risk_red:
+        allowed = True
+        eff_mult = _W33_D1
+        veto_reasons: List[str] = []
+        bypassed_vetoes = list(raw_vetoes)
+        action = f"ALLOW_{intent}"
+    else:
+        allowed = len(raw_vetoes) == 0
+        eff_mult = stress_mult if allowed else _W33_D0
+        veto_reasons = list(raw_vetoes)
+        bypassed_vetoes = []
+        action = "ALLOW_BOX_CARRY_ENTRY" if allowed else "BLOCKED_ENTRY"
+
+    with localcontext(_W33_CTX):
+        eff_notional = notional * eff_mult
+
+    return to_json_safe(
+        {
+            "strategy": "basis_term_structure",
+            "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+            "execution_mode": EXECUTION_MODE,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "order_intent": intent,
+            "reduce_only": risk_red,
+            "risk_reduction_bypass": risk_red,
+            "allowed": allowed,
+            "action": action,
+            "exercise_style": style_norm,
+            "long_venue": str(long_venue).strip().lower(),
+            "short_venue": str(short_venue).strip().lower(),
+            "financing_venue": str(financing_venue).strip().lower(),
+            "gross_carry_apr_bps": _w33_dec_str(gross_apr, _W33_Q4),
+            "box_financing_apr_bps": _w33_dec_str(box_apr, _W33_Q4),
+            "friction_bps": _w33_dec_str(friction_bps, _W33_Q4),
+            "net_box_carry_spread_bps": _w33_dec_str(net_box_carry_bps, _W33_Q4),
+            "r2_min_net_spread_bps": _w33_dec_str(_W33_R2_MIN_NET_SPREAD_BPS, _W33_Q4),
+            "r2_gate_passed": bool(net_box_carry_bps > _W33_R2_MIN_NET_SPREAD_BPS),
+            "borrow_to_equity_ratio": _w33_dec_str(borrow_ratio, _W33_Q4),
+            "box_stress_regime": stress_regime,
+            "box_spread_over_tbill_bp": None if box_stress is None else _w33_dec_str(box_stress, _W33_Q4),
+            "long_clock_hours": int(long_clock_hours),
+            "short_clock_hours": int(short_clock_hours),
+            "settlement_clock_ratio": _w33_dec_str(clock_ratio, _W33_Q4),
+            "h5_settlement_window_active": h5_window_active,
+            "h6_schedule_mismatch_active": h6_mismatch,
+            "o4_veto_active": o4_triggered,
+            "drift_blocked": drift_blocked,
+            "effective_size_mult": _w33_dec_str(eff_mult, _W33_Q4),
+            "base_notional_usd": _w33_dec_str(notional, _W33_Q4),
+            "effective_notional_usd": _w33_dec_str(eff_notional, _W33_Q4),
+            "telemetry_fresh": is_fresh,
+            "telemetry_age_ms": age_ms,
+            "clock_status": clock_status,
+            "veto_reasons": veto_reasons,
+            "bypassed_vetoes": bypassed_vetoes,
         }
     )
