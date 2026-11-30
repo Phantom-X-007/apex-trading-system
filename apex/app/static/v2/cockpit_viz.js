@@ -2284,6 +2284,106 @@
     };
   }
 
+
+  /* ------------------------------------------------------------------ Wave 40-C Frontier executive strip kit
+     Local + CSP-safe (zero inline handlers, zero URLs). Uses the Frontier OS design classes (.fos-console,
+     .fos-kpis, .fos-pill, .fos-deep-drawer) so every strip inherits the obsidian grid, corner reticles and
+     edition accent resonance (Ember / Cyan / Gold). */
+  const FOS_SIM_ORIGINS = Object.freeze([
+    "offline_sample",
+    "simulated",
+    "sample_institutional_model",
+    "stress_fixture",
+    "historical_replay",
+    "demo_preview_sample",
+    "ci_deterministic_benchmark",
+    "degraded_clean_ci",
+  ]);
+
+  function fosEdition(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    let ed = String(o.edition === null || o.edition === undefined ? "" : o.edition).trim().toLowerCase();
+    if (!ed) {
+      try {
+        if (typeof document !== "undefined" && document && document.body && document.body.dataset) {
+          ed = String(document.body.dataset.edition || "").trim().toLowerCase();
+        }
+      } catch (_err) {
+        ed = "";
+      }
+    }
+    return ed === "prime" || ed === "intafaced" || ed === "terminal" ? ed : "";
+  }
+
+  function fosFirewalled(opts) {
+    return fosEdition(opts) === "terminal" || Boolean(opts && typeof opts === "object" && opts.viewer === true);
+  }
+
+  /* Simulated beats stale beats live: an offline sample is never a live alarm, an old snapshot never a live fault. */
+  function fosClassify(src) {
+    const c = src && typeof src === "object" ? src : {};
+    const origin = String(c.data_origin === null || c.data_origin === undefined ? "" : c.data_origin).trim().toLowerCase();
+    const mode = String(c.mode === null || c.mode === undefined ? "" : c.mode).trim().toUpperCase();
+    const simulated =
+      c.is_simulated === true ||
+      c.simulated === true ||
+      c.is_demo_sample === true ||
+      mode === "DEMO_PREVIEW_SAMPLE" ||
+      FOS_SIM_ORIGINS.indexOf(origin) !== -1;
+    const stale = c.is_stale === true || c.stale === true;
+    return { simulated: simulated, stale: stale, state: simulated ? "simulated" : stale ? "stale" : "live" };
+  }
+
+  function fosToneCls(tone) {
+    return tone === "ok" || tone === "warn" || tone === "crit" || tone === "info" || tone === "sim" || tone === "accent"
+      ? " is-" + tone
+      : "";
+  }
+
+  function fosPill(label, tone) {
+    return '<span class="fos-pill' + fosToneCls(tone) + '">' + escapeHtml(label) + "</span>";
+  }
+
+  /* Unflagged data is CURRENT (not simulated, not stale); an empty payload is STANDBY, never a verdict. */
+  function fosStatePill(cls, hasData) {
+    if (cls && cls.simulated) return fosPill("SIMULATED", "sim");
+    if (cls && cls.stale) return fosPill("STALE", "warn");
+    if (hasData === false) return fosPill("STANDBY", "");
+    return fosPill("CURRENT", "ok");
+  }
+
+  function fosKpi(label, value, sub, tone, key) {
+    const t = tone === "ok" || tone === "warn" || tone === "crit" ? " is-" + tone : tone === "muted" ? " is-muted" : "";
+    return (
+      '<div class="fos-kpi' + t + '"' + (key ? ' data-fos-kpi="' + escapeHtml(key) + '"' : "") + ">" +
+      '<span class="fos-k">' + escapeHtml(label) + "</span>" +
+      '<span class="fos-num fos-num-md fos-kpi-v">' + escapeHtml(value) + "</span>" +
+      (sub ? '<span class="fos-sub">' + escapeHtml(sub) + "</span>" : "") +
+      "</div>"
+    );
+  }
+
+  function fosStrip(id, title, pillsHtml, kpisHtml, noteText) {
+    return (
+      '<section class="fos-console fos-strip" data-fos-strip="' + escapeHtml(id) + '" aria-label="' + escapeHtml(title) + '">' +
+      '<div class="fos-head"><h2 class="fos-title"><span class="fos-idx">3-SEC</span> ' + escapeHtml(title) + "</h2>" +
+      pillsHtml + "</div>" +
+      '<div class="fos-kpis fos-kpi-grid">' + kpisHtml + "</div>" +
+      (noteText ? '<div class="fos-prov">' + escapeHtml(noteText) + "</div>" : "") +
+      "</section>"
+    );
+  }
+
+  function fosDrawer(id, title, countLabel, bodyHtml, isOpen) {
+    return (
+      '<details class="fos-deep-drawer" data-fos-drawer="' + escapeHtml(id) + '"' + (isOpen ? " open" : "") + ">" +
+      '<summary class="fos-deep-summary" data-fos-drawer-summary="' + escapeHtml(id) + '">' + escapeHtml(title) +
+      (countLabel ? ' <span class="fos-pill is-info" data-fos-drawer-count="1">' + escapeHtml(countLabel) + "</span>" : "") +
+      "</summary>" +
+      '<div class="fos-deep-body">' + bodyHtml + "</div></details>"
+    );
+  }
+
   /* ================================================================== 5. PLAIN-ENGLISH 5-SECOND BRIEF */
   function sanitizeGrade(raw) {
     const g = String(raw || "").trim().toUpperCase();
@@ -2301,12 +2401,76 @@
     return "grade-d bad";
   }
 
+
+  /* 3-Second Executive Telemetry Strip (Wave 40-C): workspace, stack readiness, engines and provenance tier. */
+  function stripEnabled(o) {
+    if (o.strip === true) return true;
+    if (o.strip === false || o.compact === true) return false;
+    return !/^5-second/i.test(String(o.title || ""));
+  }
+
+  function renderCockpitStrip(narrative, opts) {
+    const n = narrative && typeof narrative === "object" ? narrative : {};
+    const o = opts && typeof opts === "object" ? opts : {};
+    const m = n.metrics && typeof n.metrics === "object" ? n.metrics : {};
+    const cls = fosClassify(Object.assign({}, n, { is_simulated: n.is_simulated === true || o.isSimulated === true, is_stale: n.is_stale === true || o.isStale === true }));
+    const book = String(n.book_status || m.book_status || o.bookStatus || "").trim().toUpperCase();
+    const origin = String(n.data_origin || o.dataOrigin || "").trim().toLowerCase();
+    const hasNarrative = Object.keys(n).length > 0;
+
+    let readyValue = "UNMEASURED";
+    let readySub = "No active book loaded";
+    let readyTone = "muted";
+    if (book === "PAPER_SHADOW_FORWARD") {
+      readyValue = "FORWARD ACTIVE";
+      readySub = "Paper-shadow forward tick is running";
+      readyTone = "ok";
+    } else if (book === "OFFLINE_SUMMARY_PREVIEW") {
+      readyValue = "OFFLINE PREVIEW";
+      readySub = "Verified-study telemetry, no forward tick yet";
+      readyTone = "muted";
+    } else if (hasNarrative && !book && n.health_grade) {
+      readyValue = "GRADE " + sanitizeGrade(n.health_grade);
+      readySub = "Book status not reported with this brief";
+      readyTone = "muted";
+    }
+
+    const realPc = book === "PAPER_SHADOW_FORWARD" || origin === "live_public" || origin === "local_verified" || origin === "live_forward";
+    const offline = cls.simulated || book === "OFFLINE_SUMMARY_PREVIEW" || origin === "offline_sample";
+    const tierValue = realPc && !cls.simulated ? "REAL-PC FORWARD" : offline ? "OFFLINE MODEL" : "UNMEASURED";
+    const tierSub = realPc && !cls.simulated
+      ? "Measured on this PC, paper-shadow only"
+      : offline ? "Modeled or sampled, not a live measurement" : "No provenance reported";
+
+    const engines = toNum(o.activeEngines !== undefined ? o.activeEngines : (n.active_engines !== undefined ? n.active_engines : n.engines_active), NaN);
+    const score = toNum(n.health_score, NaN);
+    const workspace = String(o.workspace || n.workspace || "Grand Main Cockpit").slice(0, 60);
+
+    const kpis =
+      fosKpi("Workspace mode", workspace, isFiniteNum(score) ? "Health " + Math.round(score) + " / 100" : "Plain-English desk brief", "ok", "workspace") +
+      fosKpi("Grand Main stack readiness", readyValue, readySub, readyTone, "stack-readiness") +
+      fosKpi(
+        "Active paper / shadow engines",
+        isFiniteNum(engines) ? String(Math.max(0, Math.round(engines))) : "n/a",
+        "Paper and shadow only · zero live orders",
+        isFiniteNum(engines) && engines > 0 ? "ok" : "muted",
+        "engines"
+      ) +
+      fosKpi("Provenance tier", tierValue, tierSub, realPc && !cls.simulated ? "ok" : "muted", "provenance");
+    const pills =
+      fosStatePill(offline ? { simulated: true, stale: false } : cls, hasNarrative) +
+      fosPill(tierValue === "REAL-PC FORWARD" ? "REAL-PC" : tierValue === "OFFLINE MODEL" ? "OFFLINE MODEL" : "UNMEASURED", tierValue === "REAL-PC FORWARD" ? "ok" : "info");
+    return fosStrip("cockpit", "Desk at a glance", pills, kpis, "Read-only brief. Nothing here arms, sizes or sends an order.");
+  }
+
   function renderPlainEnglishBrief(narrative, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     const title = escapeHtml(o.title || "5-Second Desk Brief");
+    const stripHtml = stripEnabled(o) ? renderCockpitStrip(narrative, o) : "";
 
     if (!narrative || typeof narrative !== "object") {
       return (
+        stripHtml +
         '<section class="card cockpit-brief cockpit-empty" aria-label="' + title + '">' +
         '<header class="cockpit-brief-head">' +
         '<span class="cockpit-grade pill">--</span>' +
@@ -2320,7 +2484,8 @@
     }
 
     const grade = sanitizeGrade(narrative.health_grade);
-    const gCls = gradeClass(grade);
+    const briefCls = fosClassify(narrative);
+    const gCls = briefCls.simulated || briefCls.stale ? gradeClass(grade).replace(/\bbad\b/, "warn") : gradeClass(grade);
     const scoreVal = toNum(narrative.health_score, NaN);
     const scoreBadge = isFiniteNum(scoreVal)
       ? '<span class="pill num cockpit-score">' + Math.round(scoreVal) + '/100</span>'
@@ -2329,8 +2494,8 @@
     const nextAction = escapeHtml(narrative.next_action || "No immediate action required.");
 
     const bullets = Array.isArray(narrative.bullets) ? narrative.bullets : [];
-    const bulletItems = bullets
-      .filter(function (b) { return b !== null && b !== undefined && String(b).trim() !== ""; })
+    const bulletList = bullets.filter(function (b) { return b !== null && b !== undefined && String(b).trim() !== ""; });
+    const bulletItems = bulletList
       .map(function (b) { return '<li class="cockpit-bullet">' + escapeHtml(b) + '</li>'; })
       .join("");
 
@@ -2383,6 +2548,7 @@
     const openAttr = o.glossaryOpen ? " open" : "";
 
     return (
+      stripHtml +
       '<section class="card cockpit-brief" aria-label="' + title + '">' +
       '<header class="cockpit-brief-head">' +
       '<div class="cockpit-grade-emblem pill ' + escapeHtml(gCls) + '" aria-label="Health Grade ' + escapeHtml(grade) + '">' +
@@ -2397,9 +2563,11 @@
       '</div>' +
       '</header>' +
       kpiHtml +
-      (bulletItems ? '<ul class="cockpit-bullets">' + bulletItems + '</ul>' : "") +
+      (bulletItems
+        ? fosDrawer("brief-bullets", "Why this grade", bulletList.length + " reasons", '<ul class="cockpit-bullets">' + bulletItems + '</ul>', o.detailOpen === true)
+        : "") +
       '<div class="banner cockpit-next-action"><strong>Next action:</strong> ' + nextAction + '</div>' +
-      '<details class="cockpit-glossary"' + openAttr + '>' +
+      '<details class="cockpit-glossary fos-deep-drawer" data-fos-drawer="glossary"' + openAttr + '>' +
       '<summary>Explain every metric</summary>' +
       '<dl class="cockpit-glossary-list">' + glossaryItems + '</dl>' +
       '</details>' +
@@ -2408,7 +2576,7 @@
   }
 
   const ApexCockpit = {
-    version: "1.0.0",
+    version: "1.1.0",
     THEME: THEME,
     escapeHtml: escapeHtml,
     resolveTheme: resolveTheme,
@@ -2417,6 +2585,7 @@
     renderRegimeRibbon: renderRegimeRibbon,
     renderLiquidityHeatmap: renderLiquidityHeatmap,
     renderPlainEnglishBrief: renderPlainEnglishBrief,
+    renderCockpitStrip: renderCockpitStrip,
   };
 
   if (typeof window !== "undefined" && window) {

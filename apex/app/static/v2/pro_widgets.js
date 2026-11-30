@@ -338,6 +338,7 @@
 
   function renderMonthlyHeatmap(matrix, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
+    if (fosEdition(o) === "terminal") return fosHiddenWidget("monthly-heatmap");
     const caption = escapeHtml(o.caption || "Monthly Return Heatmap (Compounded Calendar Returns & YTD)");
     const rows = Array.isArray(matrix)
       ? matrix.filter(function (r) { return r && typeof r === "object"; })
@@ -406,6 +407,211 @@
       "</table>" +
       "</div>"
     );
+  }
+
+
+  /* ------------------------------------------------------------------ Wave 40-C Frontier executive strip kit
+     Local + CSP-safe (zero inline handlers, zero URLs). Uses the Frontier OS design classes (.fos-console,
+     .fos-kpis, .fos-pill, .fos-deep-drawer) so every strip inherits the obsidian grid, corner reticles and
+     edition accent resonance (Ember / Cyan / Gold). */
+  const FOS_SIM_ORIGINS = Object.freeze([
+    "offline_sample",
+    "simulated",
+    "sample_institutional_model",
+    "stress_fixture",
+    "historical_replay",
+    "demo_preview_sample",
+    "ci_deterministic_benchmark",
+    "degraded_clean_ci",
+  ]);
+
+  const OWNER_ONLY_ROUTES = Object.freeze([
+    "#/admin",
+    "#/intafaced",
+    "#/treasury/golive",
+    "#/treasury/desk",
+    "#/home/launch",
+    "#/system/phones",
+    "#/system/logs",
+    "#/system/jobs",
+    "#/system/control",
+    "#/system/status",
+    "#/system/docs",
+  ]);
+
+  function fosEdition(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    let ed = String(o.edition === null || o.edition === undefined ? "" : o.edition).trim().toLowerCase();
+    if (!ed) {
+      try {
+        if (typeof document !== "undefined" && document && document.body && document.body.dataset) {
+          ed = String(document.body.dataset.edition || "").trim().toLowerCase();
+        }
+      } catch (_err) {
+        ed = "";
+      }
+    }
+    return ed === "prime" || ed === "intafaced" || ed === "terminal" ? ed : "";
+  }
+
+  function fosFirewalled(opts) {
+    return fosEdition(opts) === "terminal" || Boolean(opts && typeof opts === "object" && opts.viewer === true);
+  }
+
+  function fosOwnerRoute(route) {
+    const r = String(route || "");
+    for (let i = 0; i < OWNER_ONLY_ROUTES.length; i++) {
+      if (r === OWNER_ONLY_ROUTES[i] || r.indexOf(OWNER_ONLY_ROUTES[i] + "/") === 0) return true;
+    }
+    return false;
+  }
+
+  /* Simulated beats stale beats live: an offline sample is never a live alarm, an old snapshot never a live fault. */
+  function fosClassify(src) {
+    const c = src && typeof src === "object" ? src : {};
+    const origin = String(c.data_origin === null || c.data_origin === undefined ? "" : c.data_origin).trim().toLowerCase();
+    const mode = String(c.mode === null || c.mode === undefined ? "" : c.mode).trim().toUpperCase();
+    const simulated =
+      c.is_simulated === true ||
+      c.simulated === true ||
+      c.is_demo_sample === true ||
+      mode === "DEMO_PREVIEW_SAMPLE" ||
+      FOS_SIM_ORIGINS.indexOf(origin) !== -1;
+    const stale = c.is_stale === true || c.stale === true;
+    return { simulated: simulated, stale: stale, state: simulated ? "simulated" : stale ? "stale" : "live" };
+  }
+
+  function fosToneCls(tone) {
+    return tone === "ok" || tone === "warn" || tone === "crit" || tone === "info" || tone === "sim" || tone === "accent"
+      ? " is-" + tone
+      : "";
+  }
+
+  function fosPill(label, tone) {
+    return '<span class="fos-pill' + fosToneCls(tone) + '">' + escapeHtml(label) + "</span>";
+  }
+
+  /* Unflagged data is CURRENT (not simulated, not stale); an empty payload is STANDBY, never a verdict. */
+  function fosStatePill(cls, hasData) {
+    if (cls && cls.simulated) return fosPill("SIMULATED", "sim");
+    if (cls && cls.stale) return fosPill("STALE", "warn");
+    if (hasData === false) return fosPill("STANDBY", "");
+    return fosPill("CURRENT", "ok");
+  }
+
+  function fosKpi(label, value, sub, tone, key) {
+    const t = tone === "ok" || tone === "warn" || tone === "crit" ? " is-" + tone : tone === "muted" ? " is-muted" : "";
+    return (
+      '<div class="fos-kpi' + t + '"' + (key ? ' data-fos-kpi="' + escapeHtml(key) + '"' : "") + ">" +
+      '<span class="fos-k">' + escapeHtml(label) + "</span>" +
+      '<span class="fos-num fos-num-md fos-kpi-v">' + escapeHtml(value) + "</span>" +
+      (sub ? '<span class="fos-sub">' + escapeHtml(sub) + "</span>" : "") +
+      "</div>"
+    );
+  }
+
+  function fosStrip(id, title, pillsHtml, kpisHtml, noteText) {
+    return (
+      '<section class="fos-console fos-strip" data-fos-strip="' + escapeHtml(id) + '" aria-label="' + escapeHtml(title) + '">' +
+      '<div class="fos-head"><h2 class="fos-title"><span class="fos-idx">3-SEC</span> ' + escapeHtml(title) + "</h2>" +
+      pillsHtml + "</div>" +
+      '<div class="fos-kpis fos-kpi-grid">' + kpisHtml + "</div>" +
+      (noteText ? '<div class="fos-prov">' + escapeHtml(noteText) + "</div>" : "") +
+      "</section>"
+    );
+  }
+
+  function fosDrawer(id, title, countLabel, bodyHtml, isOpen) {
+    return (
+      '<details class="fos-deep-drawer" data-fos-drawer="' + escapeHtml(id) + '"' + (isOpen ? " open" : "") + ">" +
+      '<summary class="fos-deep-summary">' + escapeHtml(title) +
+      (countLabel ? ' <span class="fos-pill is-info" data-fos-drawer-count="1">' + escapeHtml(countLabel) + "</span>" : "") +
+      "</summary>" +
+      '<div class="fos-deep-body">' + bodyHtml + "</div></details>"
+    );
+  }
+
+  /* The licensed APEX TERMINAL edition only serves these route roots; its workspace bar and widgets follow suit. */
+  const TERMINAL_ROUTE_ROOTS = Object.freeze([
+    "#/licensed",
+    "#/terminal",
+    "#/markets/moving",
+    "#/markets/options",
+    "#/markets/outcomes",
+    "#/strategies/research",
+    "#/system/guide",
+  ]);
+
+  function fosRouteAllowed(route, opts) {
+    if (!fosFirewalled(opts)) return true;
+    const r = sanitizeRoute(route);
+    if (fosOwnerRoute(r)) return false;
+    if (fosEdition(opts) !== "terminal") return true;
+    for (let i = 0; i < TERMINAL_ROUTE_ROOTS.length; i++) {
+      if (r === TERMINAL_ROUTE_ROOTS[i] || r.indexOf(TERMINAL_ROUTE_ROOTS[i] + "/") === 0) return true;
+    }
+    return false;
+  }
+
+  /* Edition-aware workspace filter: TERMINAL (and read-only viewers) never get owner or fund-book workspaces. */
+  function filterWorkspacesForEdition(list, opts) {
+    const items = Array.isArray(list) ? list : [];
+    if (!fosFirewalled(opts)) return items;
+    return items.filter(function (ws) {
+      return ws && typeof ws === "object" && fosRouteAllowed(ws.default_route, opts);
+    });
+  }
+
+  /* Fund-book widgets (PORT metrics, monthly return heatmap) render a hidden marker inside the licensed terminal. */
+  function fosHiddenWidget(kind) {
+    return '<div class="pw-fw-hidden" data-fos-firewall-hidden="' + escapeHtml(kind) + '" hidden></div>';
+  }
+
+  function fosFmtPrice(v) {
+    const n = toFiniteNum(v);
+    if (n === null) return "–";
+    const abs = Math.abs(n);
+    if (abs >= 1000) return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+    if (abs >= 1) return n.toFixed(2);
+    return n.toPrecision(4);
+  }
+
+  /* Clean Frontier instrument header: symbol, last, 24h change, venue and efficiency in one 3-second strip. */
+  function renderInstrumentHeader(spec, opts) {
+    const sp = spec && typeof spec === "object" ? spec : {};
+    const o = opts && typeof opts === "object" ? opts : {};
+    const symbol = String(sp.symbol || sp.coin || "").trim().slice(0, 24);
+    if (!symbol) {
+      return (
+        '<section class="fos-console fos-strip" data-fos-strip="instrument" aria-label="Instrument header">' +
+        '<div class="fos-empty" data-fos-empty="instrument">No instrument selected yet. Pick a market and its live header appears here.</div>' +
+        "</section>"
+      );
+    }
+    const cls = fosClassify(Object.assign({}, sp, o));
+    const name = String(sp.name || sp.label || "").trim().slice(0, 60);
+    const venue = String(sp.venue || o.venue || "").trim().slice(0, 40);
+    const last = toFiniteNum(sp.last !== undefined ? sp.last : (sp.price !== undefined ? sp.price : sp.mid));
+    const chg = toFiniteNum(sp.change_pct !== undefined ? sp.change_pct : sp.chg_pct);
+    const spread = toFiniteNum(sp.spread_bp);
+    const vol = toFiniteNum(sp.volume_24h_usd !== undefined ? sp.volume_24h_usd : sp.vol_24h_usd);
+    const chgTxt = chg === null ? "–" : (chg > 0 ? "+" : chg < 0 ? "−" : "") + Math.abs(chg).toFixed(2) + "%";
+    const chgTone = cls.simulated || chg === null ? "muted" : chg > 0 ? "ok" : chg < 0 ? "warn" : "muted";
+    const volTxt = vol === null
+      ? "–"
+      : Math.abs(vol) >= 1e9 ? "$" + (vol / 1e9).toFixed(2) + "B"
+      : Math.abs(vol) >= 1e6 ? "$" + (vol / 1e6).toFixed(2) + "M"
+      : "$" + Math.round(vol).toLocaleString("en-US");
+    const kpis =
+      fosKpi("Last", fosFmtPrice(last), cls.simulated ? "Offline sample - not a live quote" : (venue || "Venue not reported"), last === null ? "muted" : "ok", "last") +
+      fosKpi("24h change", chgTxt, name || "Rolling 24h window", chgTone, "change") +
+      fosKpi("Spread", spread === null ? "–" : spread.toFixed(2) + " bp", "Executable top-of-book cost", spread === null ? "muted" : "ok", "spread") +
+      fosKpi("24h volume", volTxt, "Liquidity check before sizing", vol === null ? "muted" : "ok", "volume");
+    const pills =
+      fosStatePill(cls, last !== null) +
+      (fosEdition(o) === "terminal" ? fosPill("LICENSED", "accent") : "") +
+      (venue ? fosPill(venue, "info") : "");
+    return fosStrip("instrument", symbol + " instrument", pills, kpis, "Read-only market data. Zero orders from this header.");
   }
 
   /* ---- 2. Institutional PORT Metrics Grid ---- */
@@ -477,8 +683,26 @@
     const m = metrics && typeof metrics === "object" ? metrics : {};
     const o = opts && typeof opts === "object" ? opts : {};
     const tipOverrides = o.tooltips && typeof o.tooltips === "object" ? o.tooltips : {};
+    if (fosEdition(o) === "terminal") return fosHiddenWidget("port-metrics");
     const regionLabel = escapeHtml(o.label || "Institutional PORT Portfolio Metrics");
     const days = toFiniteNum(o.days !== undefined ? o.days : m.days);
+    const stateCls = fosClassify(Object.assign({}, m, o));
+    let measured = 0;
+    for (let k = 0; k < PORT_METRIC_DEFS.length; k++) {
+      if (readMetricValue(m, PORT_METRIC_DEFS[k]) !== null) measured += 1;
+    }
+    const headKeys = ["cagr", "sharpe", "max_dd"];
+    const headKpis = headKeys.map(function (hk) {
+      let def = null;
+      for (let k = 0; k < PORT_METRIC_DEFS.length; k++) {
+        if (PORT_METRIC_DEFS[k].key === hk) def = PORT_METRIC_DEFS[k];
+      }
+      const hv = def ? readMetricValue(m, def) : null;
+      const ht = def ? metricToneStyle(hv, def.tone) : { cls: "muted" };
+      const tone = stateCls.simulated || hv === null ? "muted" : ht.cls === "up" ? "ok" : ht.cls === "down" ? "crit" : ht.cls === "warn-t" ? "warn" : "muted";
+      return fosKpi(def ? def.label : hk, def ? formatMetricDisplay(hv, def.kind) : "–", hv === null ? "Not measured yet" : (stateCls.simulated ? "Simulated sample" : "Measured"), tone, "port-" + hk);
+    }).join("") + fosKpi("Metrics measured", measured + " / " + PORT_METRIC_DEFS.length, days !== null && days > 0 ? Math.round(days) + " observations" : "Sample size not reported", measured > 0 ? "ok" : "muted", "port-measured");
+    const stripHtml = fosStrip("port-metrics", "Portfolio metrics at a glance", fosStatePill(stateCls, measured > 0), headKpis, "Read-only analytics. Zero orders.");
 
     const cards = [];
     for (let i = 0; i < PORT_METRIC_DEFS.length; i++) {
@@ -519,6 +743,7 @@
 
     return (
       '<section class="pw-port-section" aria-label="' + regionLabel + '">' +
+      stripHtml +
       headerHtml +
       '<div class="pw-port-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:12px">' +
       cards.join("") +
@@ -1021,10 +1246,15 @@
 
   /* ---- 5. Role-Friendly Workspace Switcher Bar ---- */
   function renderWorkspaceBar(presets, activeId, opts) {
-    const list = normalizePresetList(presets, DEFAULT_WORKSPACES);
     const o = opts && typeof opts === "object" ? opts : {};
+    const fullList = normalizePresetList(presets, DEFAULT_WORKSPACES);
+    const list = filterWorkspacesForEdition(fullList, o);
     const navLabel = escapeHtml(o.ariaLabel || "Institutional workspace modes");
-    const activeNorm = String(activeId || (list[0] && list[0].id) || "executive").trim().toLowerCase();
+    const edAttr = fosEdition(o) ? ' data-fos-edition="' + escapeHtml(fosEdition(o)) + '"' : "";
+    let activeNorm = String(activeId || (list[0] && list[0].id) || "executive").trim().toLowerCase();
+    if (fosFirewalled(o) && list.length && !list.some(function (w) { return String(w.id || "").trim().toLowerCase() === activeNorm; })) {
+      activeNorm = String(list[0].id || "").trim().toLowerCase();
+    }
 
     const tabs = [];
     let activeSummary = "";
@@ -1075,7 +1305,7 @@
       : "";
 
     return (
-      '<nav class="pw-ws-bar" aria-label="' + navLabel + '">' +
+      '<nav class="pw-ws-bar" aria-label="' + navLabel + '"' + edAttr + ">" +
       '<div class="pw-ws-pills" role="tablist" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">' +
       tabs.join("") +
       "</div>" +
@@ -1115,7 +1345,7 @@
   }
 
   const ApexWidgets = {
-    version: "1.0.0",
+    version: "1.1.0",
     TOKENS: TOKENS,
     DEFAULT_THEMES: DEFAULT_THEMES,
     DEFAULT_WORKSPACES: DEFAULT_WORKSPACES,
@@ -1127,6 +1357,9 @@
     renderMultiChartCompare: renderMultiChartCompare,
     renderThemePicker: renderThemePicker,
     renderWorkspaceBar: renderWorkspaceBar,
+    renderInstrumentHeader: renderInstrumentHeader,
+    filterWorkspacesForEdition: filterWorkspacesForEdition,
+    TERMINAL_ROUTE_ROOTS: TERMINAL_ROUTE_ROOTS,
     bindThemePicker: bindThemePicker,
     bindWorkspaceBar: bindWorkspaceBar,
   };

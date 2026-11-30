@@ -1160,6 +1160,106 @@
     }
   }
 
+
+  /* ------------------------------------------------------------------ Wave 40-C Frontier executive strip kit
+     Local + CSP-safe (zero inline handlers, zero URLs). Uses the Frontier OS design classes (.fos-console,
+     .fos-kpis, .fos-pill, .fos-deep-drawer) so every strip inherits the obsidian grid, corner reticles and
+     edition accent resonance (Ember / Cyan / Gold). */
+  const FOS_SIM_ORIGINS = Object.freeze([
+    "offline_sample",
+    "simulated",
+    "sample_institutional_model",
+    "stress_fixture",
+    "historical_replay",
+    "demo_preview_sample",
+    "ci_deterministic_benchmark",
+    "degraded_clean_ci",
+  ]);
+
+  function fosEdition(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    let ed = String(o.edition === null || o.edition === undefined ? "" : o.edition).trim().toLowerCase();
+    if (!ed) {
+      try {
+        if (typeof document !== "undefined" && document && document.body && document.body.dataset) {
+          ed = String(document.body.dataset.edition || "").trim().toLowerCase();
+        }
+      } catch (_err) {
+        ed = "";
+      }
+    }
+    return ed === "prime" || ed === "intafaced" || ed === "terminal" ? ed : "";
+  }
+
+  function fosFirewalled(opts) {
+    return fosEdition(opts) === "terminal" || Boolean(opts && typeof opts === "object" && opts.viewer === true);
+  }
+
+  /* Simulated beats stale beats live: an offline sample is never a live alarm, an old snapshot never a live fault. */
+  function fosClassify(src) {
+    const c = src && typeof src === "object" ? src : {};
+    const origin = String(c.data_origin === null || c.data_origin === undefined ? "" : c.data_origin).trim().toLowerCase();
+    const mode = String(c.mode === null || c.mode === undefined ? "" : c.mode).trim().toUpperCase();
+    const simulated =
+      c.is_simulated === true ||
+      c.simulated === true ||
+      c.is_demo_sample === true ||
+      mode === "DEMO_PREVIEW_SAMPLE" ||
+      FOS_SIM_ORIGINS.indexOf(origin) !== -1;
+    const stale = c.is_stale === true || c.stale === true;
+    return { simulated: simulated, stale: stale, state: simulated ? "simulated" : stale ? "stale" : "live" };
+  }
+
+  function fosToneCls(tone) {
+    return tone === "ok" || tone === "warn" || tone === "crit" || tone === "info" || tone === "sim" || tone === "accent"
+      ? " is-" + tone
+      : "";
+  }
+
+  function fosPill(label, tone) {
+    return '<span class="fos-pill' + fosToneCls(tone) + '">' + escapeHtml(label) + "</span>";
+  }
+
+  /* Unflagged data is CURRENT (not simulated, not stale); an empty payload is STANDBY, never a verdict. */
+  function fosStatePill(cls, hasData) {
+    if (cls && cls.simulated) return fosPill("SIMULATED", "sim");
+    if (cls && cls.stale) return fosPill("STALE", "warn");
+    if (hasData === false) return fosPill("STANDBY", "");
+    return fosPill("CURRENT", "ok");
+  }
+
+  function fosKpi(label, value, sub, tone, key) {
+    const t = tone === "ok" || tone === "warn" || tone === "crit" ? " is-" + tone : tone === "muted" ? " is-muted" : "";
+    return (
+      '<div class="fos-kpi' + t + '"' + (key ? ' data-fos-kpi="' + escapeHtml(key) + '"' : "") + ">" +
+      '<span class="fos-k">' + escapeHtml(label) + "</span>" +
+      '<span class="fos-num fos-num-md fos-kpi-v">' + escapeHtml(value) + "</span>" +
+      (sub ? '<span class="fos-sub">' + escapeHtml(sub) + "</span>" : "") +
+      "</div>"
+    );
+  }
+
+  function fosStrip(id, title, pillsHtml, kpisHtml, noteText) {
+    return (
+      '<section class="fos-console fos-strip" data-fos-strip="' + escapeHtml(id) + '" aria-label="' + escapeHtml(title) + '">' +
+      '<div class="fos-head"><h2 class="fos-title"><span class="fos-idx">3-SEC</span> ' + escapeHtml(title) + "</h2>" +
+      pillsHtml + "</div>" +
+      '<div class="fos-kpis fos-kpi-grid">' + kpisHtml + "</div>" +
+      (noteText ? '<div class="fos-prov">' + escapeHtml(noteText) + "</div>" : "") +
+      "</section>"
+    );
+  }
+
+  function fosDrawer(id, title, countLabel, bodyHtml, isOpen) {
+    return (
+      '<details class="fos-deep-drawer" data-fos-drawer="' + escapeHtml(id) + '"' + (isOpen ? " open" : "") + ">" +
+      '<summary class="fos-deep-summary" data-fos-drawer-summary="' + escapeHtml(id) + '">' + escapeHtml(title) +
+      (countLabel ? ' <span class="fos-pill is-info" data-fos-drawer-count="1">' + escapeHtml(countLabel) + "</span>" : "") +
+      "</summary>" +
+      '<div class="fos-deep-body">' + bodyHtml + "</div></details>"
+    );
+  }
+
   /* ------------------------------------------------------------------ 4. Interactive Studio Mount */
   function statusPillClass(status) {
     if (status === "FORWARD_LEDGER") return "ok";
@@ -1266,6 +1366,7 @@
         statusFilter: "ALL",
         query: "",
       },
+      drawers: {},
     };
 
     const TABS = [
@@ -1274,6 +1375,110 @@
       { id: "sor", label: "Multi-Venue SOR Calculator" },
       { id: "strategies", label: "Strategy Lab Scorecards" },
     ];
+
+
+    /* ---- Wave 40-C: 3-second executive strip + progressive-disclosure drawers ---- */
+    function drawerOpen(id, autoRule) {
+      return state.drawers[id] === true || (state.drawers[id] !== false && Boolean(autoRule));
+    }
+
+    /* Reads the live <details> open flags before a re-render so an operator's choice survives slider ticks. */
+    function harvestDrawers(scope) {
+      try {
+        const host = scope && typeof scope.querySelectorAll === "function" ? scope : container;
+        if (!host || typeof host.querySelectorAll !== "function") return;
+        const nodes = host.querySelectorAll("[data-fos-drawer]");
+        for (let i = 0; i < nodes.length; i++) {
+          const node = nodes[i];
+          const id = node && typeof node.getAttribute === "function" ? node.getAttribute("data-fos-drawer") : null;
+          if (!id) continue;
+          if (typeof node.open === "boolean") state.drawers[id] = node.open;
+          else if (typeof node.hasAttribute === "function") state.drawers[id] = node.hasAttribute("open");
+        }
+      } catch (_err) {
+        /* synthetic DOM hosts may not model details elements */
+      }
+    }
+
+    function activeScenarioLabel() {
+      if (state.tab === "capital") {
+        const hit = capitalPresets.find(function (pr) {
+          return (
+            Math.abs(state.capital.equity_usd - toNum(pr.equity_usd, NaN)) < 1 &&
+            Math.abs(state.capital.carry_mult - toNum(pr.carry_mult, NaN)) < 0.01 &&
+            Math.abs(state.capital.gross_cap - toNum(pr.gross_cap, NaN)) < 0.01 &&
+            Math.abs(state.capital.coin_cap_pct - toNum(pr.coin_cap_pct, NaN)) < 0.01
+          );
+        });
+        return { value: "Capital & Risk Lab", sub: hit && hit.label ? String(hit.label) : "Custom capital envelope" };
+      }
+      if (state.tab === "stress") {
+        const shock = state.stress.customShock || {};
+        return { value: "Crisis Stress Test", sub: String(shock.name || "Custom shock") };
+      }
+      if (state.tab === "sor") {
+        return {
+          value: "Smart-Order-Routing Preview",
+          sub: String(state.sor.side).toUpperCase() + " " + fmtCompactUsd(state.sor.trade_usd) + " parent order",
+        };
+      }
+      return { value: "Strategy Lab Scorecards", sub: strategies.length + " engines in the catalog" };
+    }
+
+    function renderSimStrip() {
+      let res = null;
+      try {
+        res = currentCapitalScenario();
+      } catch (_err) {
+        res = null;
+      }
+      const scen = activeScenarioLabel();
+      const baseApr = res && res.modeled_net_carry && res.modeled_net_carry.base ? toNum(res.modeled_net_carry.base.net_apr_pct, NaN) : NaN;
+      const consApr = res && res.modeled_net_carry && res.modeled_net_carry.conservative ? toNum(res.modeled_net_carry.conservative.net_apr_pct, NaN) : NaN;
+      const bullApr = res && res.modeled_net_carry && res.modeled_net_carry.bull ? toNum(res.modeled_net_carry.bull.net_apr_pct, NaN) : NaN;
+      const hit = res && res.crash_flatten && res.crash_flatten.severe_reopen_5x ? toNum(res.crash_flatten.severe_reopen_5x.cost_equity_pct, NaN) : NaN;
+      const liq = res ? toNum(res.liquidation_shock_distance_pct, NaN) : NaN;
+      const verdict = res ? String(res.safety_verdict || "") : "";
+      /* A simulated cap breach is a calm warning, never a crimson live alarm. */
+      const verdictTone2 = verdict === "WITHIN_PILOT_GUARDRAILS" ? "ok" : verdict ? "warn" : "muted";
+      const kpis =
+        fosKpi("Active scenario", scen.value, scen.sub, "ok", "scenario") +
+        fosKpi(
+          "Capital base",
+          fmtCompactUsd(state.capital.equity_usd),
+          toNum(state.capital.carry_mult, 0).toFixed(2) + "x carry · " + toNum(state.capital.gross_cap, 0).toFixed(1) + "x gross cap",
+          "ok",
+          "capital"
+        ) +
+        fosKpi(
+          "Projected net carry (CAGR proxy)",
+          isFiniteNum(baseApr) ? fmtPct(baseApr, 1, true) : "--",
+          isFiniteNum(consApr) && isFiniteNum(bullApr) ? "Range " + fmtPct(consApr, 1, true) + " to " + fmtPct(bullApr, 1, true) + " · simulated assumption" : "Simulated assumption, not a forecast",
+          isFiniteNum(baseApr) && baseApr >= 0 ? "ok" : "warn",
+          "net-carry"
+        ) +
+        fosKpi(
+          "Worst modeled exit hit (max-DD proxy)",
+          isFiniteNum(hit) ? "-" + hit.toFixed(2) + "%" : "--",
+          (isFiniteNum(liq) ? "Liquidation shock distance " + liq.toFixed(1) + "% · " : "") + "Sharpe is not modeled here",
+          verdictTone2,
+          "max-dd"
+        );
+      const pills = fosPill("SIMULATED", "sim") + (verdict ? fosPill(verdict.replace(/_/g, " "), verdictTone2) : "");
+      return (
+        '<div class="fos-ip-shield" data-sim-shield="1" role="note">' +
+        '<span class="fos-shield-glyph" aria-hidden="true">◆</span>' +
+        "<span>SIMULATION STUDIO · ZERO LIVE ORDERS</span>" +
+        "</div>" +
+        fosStrip("sim-studio", "Scenario at a glance", pills, kpis, "Deterministic what-if engine. Nothing here sends, signs or routes an order.")
+      );
+    }
+
+    function refreshStrip() {
+      if (typeof container.querySelector !== "function") return;
+      const el = container.querySelector("[data-sim-strip]");
+      if (el) el.innerHTML = renderSimStrip();
+    }
 
     function renderCapitalOutput(res) {
       const tone = verdictTone(res.safety_verdict);
@@ -1530,10 +1735,16 @@
         "</div>" +
         '<div class="sim-card"><h3>Loss Attribution Breakdown</h3><div class="sim-bars">' + barItems + "</div></div>" +
         (matrixRows
-          ? '<div class="sim-card"><h3>All-7 Crisis Survival Matrix <span class="small muted">Current Capital Lab portfolio across every shock</span></h3>' +
-            '<div class="sim-table-wrap"><table class="sim-table"><thead><tr><th>Crisis Event</th><th class="n">Shock PnL</th><th class="n">Exit Slippage</th><th class="n">Venue Haircut</th><th class="n">Post Margin</th><th>Verdict</th></tr></thead><tbody>' +
-            matrixRows +
-            "</tbody></table></div></div>"
+          ? fosDrawer(
+              "stress-matrix",
+              "All-7 crisis survival matrix",
+              crisisPresets.length + " crises",
+              '<div class="sim-card"><h3>All-7 Crisis Survival Matrix <span class="small muted">Current Capital Lab portfolio across every shock</span></h3>' +
+                '<div class="sim-table-wrap"><table class="sim-table"><thead><tr><th>Crisis Event</th><th class="n">Shock PnL</th><th class="n">Exit Slippage</th><th class="n">Venue Haircut</th><th class="n">Post Margin</th><th>Verdict</th></tr></thead><tbody>' +
+                matrixRows +
+                "</tbody></table></div></div>",
+              drawerOpen("stress-matrix", false)
+            )
           : "") +
         '<div class="sim-explain"><b>Crisis Replay Diagnosis:</b> ' + escapeHtml(replay.plain_english) +
         (sh.lesson ? " " + escapeHtml(sh.lesson) : "") + "</div>"
@@ -1664,10 +1875,21 @@
         '<div class="sim-card"><h3>Optimal Venue Split Allocation</h3>' +
         (allocBars ? '<div class="sim-bars">' + allocBars + "</div>" : '<div class="small muted">No fillable venues selected.</div>') +
         "</div>" +
-        '<div class="sim-card"><h3>Single Venue vs SOR Execution Comparison</h3>' +
-        '<div class="sim-table-wrap"><table class="sim-table"><thead><tr><th>Venue</th><th class="n">Taker Fee</th><th class="n">Solo Slip</th><th class="n">Solo All-In</th><th class="n">Solo Fill</th><th class="n">SOR Slice</th><th class="n">Extra Cost vs SOR</th></tr></thead><tbody>' +
-        venueTableRows +
-        "</tbody></table></div></div>" +
+        fosDrawer(
+          "sor-compare",
+          "Single venue vs SOR comparison",
+          (res.single_venue_results || []).length + " venues",
+          '<div class="sim-card"><h3>Single Venue vs SOR Execution Comparison</h3>' +
+            '<div class="sim-table-wrap"><table class="sim-table"><thead><tr><th>Venue</th><th class="n">Taker Fee</th><th class="n">Solo Slip</th><th class="n">Solo All-In</th><th class="n">Solo Fill</th><th class="n">SOR Slice</th><th class="n">Extra Cost vs SOR</th></tr></thead><tbody>' +
+            venueTableRows +
+            "</tbody></table></div></div>",
+          drawerOpen(
+            "sor-compare",
+            sorVenues.some(function (v) {
+              return state.sor.enabledVenues[String(v.id || v.name)] === false;
+            })
+          )
+        ) +
         '<div class="sim-explain"><b>Routing Insight:</b> ' + escapeHtml(res.plain_english) + "</div>"
       );
     }
@@ -1823,6 +2045,7 @@
     }
 
     function render() {
+      harvestDrawers(container);
       const tabsHtml = TABS.map(function (t) {
         const selected = state.tab === t.id;
         return (
@@ -1844,6 +2067,7 @@
 
       const title = (data.meta && data.meta.title) || "APEX Simulation & Strategy Studio";
       const disclaimer = (data.meta && data.meta.disclaimer) || SIMULATION_LABEL;
+      const stripHtml = '<div data-sim-strip="1">' + renderSimStrip() + "</div>";
 
       container.innerHTML =
         '<section class="sim-studio" aria-label="APEX Simulation and Strategy Studio">' +
@@ -1854,6 +2078,7 @@
         "</div>" +
         '<span class="sim-badge-sim">Simulation Only · Offline</span>' +
         "</header>" +
+        stripHtml +
         '<nav class="sim-tabs" role="tablist" aria-label="Simulation Studio views">' + tabsHtml + "</nav>" +
         '<div role="tabpanel" aria-live="polite">' + bodyHtml + "</div>" +
         "</section>";
@@ -1911,6 +2136,7 @@
             const outEl = container.querySelector("[data-cap-output]");
             if (outEl) {
               outEl.innerHTML = renderCapitalOutput(currentCapitalScenario());
+              refreshStrip();
             } else {
               render();
             }
@@ -1948,7 +2174,9 @@
             if (ro) ro.textContent = stressReadoutText(key, val);
             const outEl = container.querySelector("[data-stress-output]");
             if (outEl) {
+              harvestDrawers(outEl);
               outEl.innerHTML = renderStressOutput(currentCapitalScenario());
+              refreshStrip();
             } else {
               render();
             }
@@ -1992,7 +2220,9 @@
             if (ro) ro.textContent = fmtCompactUsd(v);
             const outEl = container.querySelector("[data-sor-output]");
             if (outEl) {
+              harvestDrawers(outEl);
               outEl.innerHTML = renderSorOutput();
+              refreshStrip();
             } else {
               render();
             }

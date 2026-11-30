@@ -99,6 +99,41 @@
   const ROUTE_SECTION_RE = /^#\/(home|terminal|trade|markets|strategies|risk|treasury|system)(?:\/[a-z0-9_-]{1,24})?$/;
   const ROUTE_COIN_RE = /^#\/coin\/[A-Z0-9._-]{1,20}$/;
 
+  /* Wave 40-C: Edition-3 (APEX TERMINAL) IP firewall.
+     Owner-only routes never become ticker jump targets inside the commercial licensed terminal (or for
+     read-only viewers). The licensed edition also keeps only the route roots its shell actually serves, and
+     drops fund-book items (desk mode, NAV / PnL / leverage, Intafaced MM readiness, ledger posture). */
+  const OWNER_ONLY_ROUTES = Object.freeze([
+    "#/admin",
+    "#/intafaced",
+    "#/treasury/golive",
+    "#/treasury/desk",
+    "#/home/launch",
+    "#/system/phones",
+    "#/system/logs",
+    "#/system/jobs",
+    "#/system/control",
+    "#/system/status",
+    "#/system/docs",
+  ]);
+  const TERMINAL_ROUTE_ROOTS = Object.freeze([
+    "#/licensed",
+    "#/terminal",
+    "#/markets/moving",
+    "#/markets/options",
+    "#/markets/outcomes",
+    "#/strategies/research",
+    "#/system/guide",
+  ]);
+  const TERMINAL_HIDDEN_ITEM_IDS = Object.freeze([
+    "desk-mode",
+    "port-nav",
+    "port-pnl",
+    "port-lev",
+    "intafaced-mm",
+    "security-ledger",
+  ]);
+
   /* ------------------------------------------------------------------ 2. Pure Security & Formatting Helpers */
   function escapeHtml(val) {
     if (val === null || val === undefined) return "";
@@ -123,6 +158,62 @@
     if (ROUTE_SECTION_RE.test(trimmed)) return trimmed;
     if (ROUTE_COIN_RE.test(trimmed)) return trimmed;
     return null;
+  }
+
+  function routeMatchesRoot(path, prefix) {
+    return path === prefix || path.indexOf(prefix + "/") === 0;
+  }
+
+  /* Resolves the active edition: explicit opts.edition first, then the shell's body[data-edition]. */
+  function resolveEdition(opts) {
+    let ed = "";
+    if (opts && typeof opts === "object" && opts.edition !== undefined && opts.edition !== null) {
+      ed = String(opts.edition).trim().toLowerCase();
+    }
+    if (!ed) {
+      try {
+        if (typeof document !== "undefined" && document && document.body && document.body.dataset) {
+          ed = String(document.body.dataset.edition || "").trim().toLowerCase();
+        }
+      } catch (_err) {
+        ed = "";
+      }
+    }
+    return ed === "prime" || ed === "intafaced" || ed === "terminal" ? ed : "";
+  }
+
+  function isFirewalled(opts) {
+    return resolveEdition(opts) === "terminal" || Boolean(opts && typeof opts === "object" && opts.viewer === true);
+  }
+
+  function isOwnerRoute(route) {
+    for (let i = 0; i < OWNER_ONLY_ROUTES.length; i++) {
+      if (routeMatchesRoot(route, OWNER_ONLY_ROUTES[i])) return true;
+    }
+    return false;
+  }
+
+  /* Sanitizes a route and applies the licensed-edition / viewer firewall. Returns null when the target is not allowed. */
+  function firewallRoute(raw, opts) {
+    const safe = sanitizeRoute(raw);
+    if (!safe) return null;
+    if (!isFirewalled(opts)) return safe;
+    if (isOwnerRoute(safe)) return null;
+    if (resolveEdition(opts) !== "terminal") return safe;
+    const target = safe === "#/markets" ? "#/markets/moving" : safe;
+    for (let i = 0; i < TERMINAL_ROUTE_ROOTS.length; i++) {
+      if (routeMatchesRoot(target, TERMINAL_ROUTE_ROOTS[i])) return target;
+    }
+    return null;
+  }
+
+  function applyEditionItemFilter(items, opts) {
+    const list = Array.isArray(items) ? items : [];
+    if (resolveEdition(opts) !== "terminal") return list;
+    return list.filter(function (item) {
+      const id = item && typeof item === "object" ? String(item.id || "") : "";
+      return TERMINAL_HIDDEN_ITEM_IDS.indexOf(id) === -1;
+    });
   }
 
   function sanitizeId(raw, fallback) {
@@ -638,7 +729,7 @@
     };
   }
 
-  function buildTickerItems(pageData) {
+  function buildTickerItems(pageData, opts) {
     const data = (pageData && typeof pageData === "object") ? pageData : {};
     const items = [];
 
@@ -661,7 +752,7 @@
     const secItem = extractSecurityLedgerItem(data);
     if (secItem) items.push(secItem);
 
-    return items;
+    return applyEditionItemFilter(items, opts);
   }
 
   /* ------------------------------------------------------------------ 4. HTML Renderer */
@@ -674,7 +765,7 @@
     const tone = safeTone(item && item.tone);
     const beacon = safeBeacon(item && item.beacon);
     const iconSvg = safeIcon(item && item.icon);
-    const safeHref = sanitizeRoute(item && item.route);
+    const safeHref = o.firewall ? firewallRoute(item && item.route, o.firewall) : sanitizeRoute(item && item.route);
     const flash = (o.flashes && typeof o.flashes === "object" && ALLOWED_FLASHES.has(o.flashes[id]))
       ? o.flashes[id]
       : null;
@@ -710,8 +801,13 @@
   }
 
   function renderTickerHtml(items, opts) {
-    const list = Array.isArray(items) ? items.filter(function (x) { return x && typeof x === "object"; }) : [];
     const o = (opts && typeof opts === "object") ? opts : {};
+    const edition = resolveEdition(o);
+    const fw = { edition: edition, viewer: o.viewer === true };
+    const list = applyEditionItemFilter(
+      Array.isArray(items) ? items.filter(function (x) { return x && typeof x === "object"; }) : [],
+      fw
+    );
     const reduced = Boolean(o.reducedMotion || o.static === true || o.marquee === false);
     const useMarquee = !reduced && list.length > 0;
     const paused = Boolean(o.paused);
@@ -719,13 +815,13 @@
     const flashes = (o.flashes && typeof o.flashes === "object") ? o.flashes : null;
 
     const primaryHtml = list.map(function (item) {
-      return renderItemHtml(item, { flashes: flashes, duplicate: false });
+      return renderItemHtml(item, { flashes: flashes, duplicate: false, firewall: fw });
     }).join("");
 
     const dupHtml = useMarquee
       ? '<div class="wow-ticker-group wow-ticker-dup" aria-hidden="true">' +
         list.map(function (item) {
-          return renderItemHtml(item, { flashes: flashes, duplicate: true });
+          return renderItemHtml(item, { flashes: flashes, duplicate: true, firewall: fw });
         }).join("") +
         "</div>"
       : "";
@@ -733,8 +829,9 @@
     const barCls = "wow-ticker-bar" + (paused ? " is-paused" : "");
     const trackCls = "wow-ticker-track " + (useMarquee ? "is-marquee" : "is-static");
 
+    const edAttr = edition ? ' data-wow-edition="' + escapeHtml(edition) + '"' : "";
     return (
-      '<div class="' + barCls + '" role="region" aria-label="' + ariaLabel + '" data-wow-ticker="1">' +
+      '<div class="' + barCls + '" role="region" aria-label="' + ariaLabel + '" data-wow-ticker="1"' + edAttr + '>' +
         '<div class="wow-ticker-viewport">' +
           '<div class="' + trackCls + '">' +
             '<div class="wow-ticker-group">' + primaryHtml + "</div>" +
@@ -855,12 +952,17 @@
       const mergedOpts = Object.assign({}, state.opts, (nextOpts && typeof nextOpts === "object") ? nextOpts : {});
       state.opts = mergedOpts;
 
-      const items = Array.isArray(nextData) ? nextData : buildTickerItems(nextData);
+      const items = applyEditionItemFilter(
+        Array.isArray(nextData) ? nextData : buildTickerItems(nextData, mergedOpts),
+        mergedOpts
+      );
       const flashes = computeFlashes(state.prevMap, items);
       const reduced = detectReducedMotion(mergedOpts);
       const html = renderTickerHtml(items, {
         marquee: mergedOpts.marquee,
         static: mergedOpts.static,
+        edition: mergedOpts.edition,
+        viewer: mergedOpts.viewer,
         reducedMotion: reduced,
         paused: state.paused,
         ariaLabel: mergedOpts.ariaLabel,
@@ -902,7 +1004,7 @@
         if (!node || typeof node.getAttribute !== "function") return;
         const rawRoute = node.getAttribute("data-wow-route") || node.getAttribute("href");
         if (!rawRoute) return;
-        const safe = sanitizeRoute(rawRoute);
+        const safe = firewallRoute(rawRoute, state.opts);
         if (typeof evt.preventDefault === "function") {
           evt.preventDefault();
         }
@@ -968,12 +1070,16 @@
   }
 
   const ApexTicker = Object.freeze({
-    version: "1.0.0",
+    version: "1.1.0",
     ICONS: ICONS,
     ALLOWED_ROUTES: ALLOWED_ROUTES,
     ALLOWED_SECTIONS: ALLOWED_SECTIONS,
+    OWNER_ONLY_ROUTES: OWNER_ONLY_ROUTES,
+    TERMINAL_ROUTE_ROOTS: TERMINAL_ROUTE_ROOTS,
     escapeHtml: escapeHtml,
     sanitizeRoute: sanitizeRoute,
+    resolveEdition: resolveEdition,
+    firewallRoute: firewallRoute,
     buildTickerItems: buildTickerItems,
     renderTickerHtml: renderTickerHtml,
     mountTicker: mountTicker,
