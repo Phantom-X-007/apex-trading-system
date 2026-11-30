@@ -920,6 +920,12 @@ def _fetch_public_json(
         raw = transport(url, params, timeout)
     except RecorderError:
         raise
+    except urllib.error.HTTPError as exc:
+        status_code = exc.code
+        exc.close()
+        raise RecorderError(f"HTTP_{status_code}", f"{source} returned HTTP {status_code}") from None
+    except TimeoutError:
+        raise RecorderError("TIMEOUT", f"{source} request timed out") from None
     except Exception as exc:
         raise RecorderError(
             "TRANSPORT_ERROR",
@@ -3790,6 +3796,8 @@ def record_ground_truth_and_flows(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """G2 On-Chain Thermal (DeFi fees/revenue + USDT/USDC mints) & H9–H13 Flow Calendar Recorder."""
+    timeout_s = _validate_timeout(timeout_s)
+    deadline = time.monotonic() + timeout_s
     cfg = g2_cfg or thermal_and_onchain.G2OnChainConfig()
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -3815,7 +3823,7 @@ def record_ground_truth_and_flows(
         "defillama_emissions": False,
     }
     emissions_source_status: str = "UNAVAILABLE"
-    emissions_http_402: bool = False
+    emissions_unavailable = False
 
     # 1. DeFiLlama Protocol Fees & Revenue (G2 Stream d: "cold roof of DeFi")
     try:
@@ -3896,46 +3904,7 @@ def record_ground_truth_and_flows(
     except RecorderError as exc:
         errors.append(_make_error("defillama_stablecoins", exc.code, exc.message, url=DEFILLAMA_STABLECOINS_URL))
 
-    # 3. Public Unlock / Exchange / Rebalance / Expiry Flow Calendar (H9–H12)
-    try:
-        em_doc, rcpt = _fetch_public_json(
-            transport, DEFILLAMA_EMISSIONS_URL, None, timeout_s, clock, source="defillama_emissions"
-        )
-        receipts.append(rcpt)
-        cal, inflows, src_ts = normalize_flow_calendar_events(
-            em_doc, receipt_ts_ms=rcpt, max_unlock_age_ms=cfg.unlock_max_age_ms
-        )
-        source_clocks["defillama_emissions"] = _clock_entry(
-            src_ts, rcpt, clock_domain="source_event" if src_ts is not None else "receipt_only_untimestamped"
-        )
-        total_events = sum(len(v) for v in cal.values()) + len(inflows)
-        if total_events == 0:
-            emissions_source_status = "EMPTY"
-            errors.append(
-                _make_error(
-                    "defillama_emissions",
-                    "PARTIAL_EMPTY_CALENDAR",
-                    "Public emissions/calendar endpoint returned zero events",
-                    url=DEFILLAMA_EMISSIONS_URL,
-                )
-            )
-        else:
-            for k, v in cal.items():
-                calendar[k] = v
-            unlock_inflows.extend(inflows)
-            required_ok["defillama_emissions"] = True
-            emissions_source_status = "OK"
-    except RecorderError as exc:
-        if exc.code == "HTTP_402" and not isinstance(exc, (RecorderSecurityError, RecorderDataError)):
-            emissions_http_402 = True
-            emissions_source_status = "UNAVAILABLE_HTTP_402"
-            warnings.append(_make_error("defillama_emissions", exc.code, exc.message, url=DEFILLAMA_EMISSIONS_URL))
-            notes.append("defillama_emissions_unavailable_http_402")
-        else:
-            emissions_source_status = f"ERROR_{exc.code}"
-            errors.append(_make_error("defillama_emissions", exc.code, exc.message, url=DEFILLAMA_EMISSIONS_URL))
-
-    # 4. H13 Korea / Upbit KRW Premium (corrupt payload degrades; unavailable notes gracefully)
+    # 3. H13 Korea / Upbit KRW Premium (corrupt payload degrades; unavailable notes gracefully)
     h13_corrupt = False
     try:
         upbit_doc, up_rcpt = _fetch_public_json(
@@ -3969,6 +3938,50 @@ def record_ground_truth_and_flows(
     except RecorderError:
         notes.append("upbit_h13_korea_premium_unavailable")
 
+    # 4. Optional public unlock / exchange / rebalance / expiry calendar (H9–H12)
+    try:
+        # Put this optional request behind the core feeds and reserve time to seal their result.
+        emissions_timeout = min(2.0, timeout_s, deadline - time.monotonic() - 0.25)
+        if emissions_timeout <= 0:
+            raise RecorderError("TIMEOUT", "No budget left for the optional calendar")
+        em_doc, rcpt = _fetch_public_json(
+            transport, DEFILLAMA_EMISSIONS_URL, None, emissions_timeout, clock, source="defillama_emissions"
+        )
+        receipts.append(rcpt)
+        cal, inflows, src_ts = normalize_flow_calendar_events(
+            em_doc, receipt_ts_ms=rcpt, max_unlock_age_ms=cfg.unlock_max_age_ms
+        )
+        source_clocks["defillama_emissions"] = _clock_entry(
+            src_ts, rcpt, clock_domain="source_event" if src_ts is not None else "receipt_only_untimestamped"
+        )
+        total_events = sum(len(v) for v in cal.values()) + len(inflows)
+        if total_events == 0:
+            emissions_source_status = "EMPTY"
+            errors.append(
+                _make_error(
+                    "defillama_emissions",
+                    "PARTIAL_EMPTY_CALENDAR",
+                    "Public emissions/calendar endpoint returned zero events",
+                    url=DEFILLAMA_EMISSIONS_URL,
+                )
+            )
+        else:
+            for k, v in cal.items():
+                calendar[k] = v
+            unlock_inflows.extend(inflows)
+            required_ok["defillama_emissions"] = True
+            emissions_source_status = "OK"
+    except RecorderError as exc:
+        unavailable = exc.code in {"TIMEOUT", "NETWORK_ERROR"} or exc.code.startswith("HTTP_")
+        if unavailable and not isinstance(exc, (RecorderSecurityError, RecorderDataError)):
+            emissions_unavailable = True
+            emissions_source_status = f"UNAVAILABLE_{exc.code}"
+            warnings.append(_make_error("defillama_emissions", exc.code, exc.message, url=DEFILLAMA_EMISSIONS_URL))
+            notes.append(f"defillama_emissions_unavailable_{exc.code.lower()}")
+        else:
+            emissions_source_status = f"ERROR_{exc.code}"
+            errors.append(_make_error("defillama_emissions", exc.code, exc.message, url=DEFILLAMA_EMISSIONS_URL))
+
     recorded_at_ms = _validate_clock_ms(clock(), "g2.recorded_at_ms")
     receipt_ts_ms = max(receipts) if receipts else recorded_at_ms
     observed_src_clocks = [
@@ -3982,7 +3995,7 @@ def record_ground_truth_and_flows(
     all_required_ok = (
         required_ok["defillama_fees"]
         and required_ok["defillama_stablecoins"]
-        and (required_ok["defillama_emissions"] or emissions_http_402)
+        and (required_ok["defillama_emissions"] or emissions_unavailable)
         and not h13_corrupt
     )
     if all_required_ok:
