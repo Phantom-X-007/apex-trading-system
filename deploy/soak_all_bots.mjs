@@ -124,6 +124,16 @@ export const BOTS = Object.freeze([
   }),
 ]);
 
+/** Wave 41-C next-gen zero-cap Node.js hot-path modules soak-verified alongside the ten Lane A bots. */
+export const NEXTGEN_HOTPATH_MODULES = Object.freeze([
+  Object.freeze({ id: "sol_alt_shredstream_adapter", bot: "sol_jito_bot", file: "sol_jito_bot/alt_shredstream_adapter.mjs" }),
+  Object.freeze({ id: "sui_gas_coin_pool_n16", bot: "sui_mev_bot", file: "sui_mev_bot/gas_coin_pool_n16.mjs" }),
+  Object.freeze({ id: "meme_h1_h2_wash_bundler_shield", bot: "meme_jito_bot", file: "meme_jito_bot/h1_h2_wash_bundler_shield.mjs" }),
+  Object.freeze({ id: "hypercore_corewriter_async_buffer", bot: "hypercore_evm_arb", file: "hypercore_evm_arb/corewriter_async_buffer.mjs" }),
+  Object.freeze({ id: "keepers_flashblocks_router", bot: "keepers_evm", file: "keepers_evm/flashblocks_timeboost_router.mjs" }),
+  Object.freeze({ id: "deploy_multiregion_vps_orchestrator", bot: "deploy", file: "deploy/multiregion_vps_orchestrator.mjs" }),
+]);
+
 /** The harness keeps its own list so a new fleet bot is a loud failure, not a silent gap. */
 export function checkCatalogSync(catalog = BOTS, fleet = FLEET) {
   const problems = [];
@@ -648,7 +658,121 @@ export class ReportLeakError extends Error {
   }
 }
 
-/** Build the soak report. `deps`: root, env, fetchImpl, runTests, catalog. */
+// ------------------------------------------------------------------------------------------------------------------
+// Wave 41-C next-gen hot-path module soak checks (syntax, zero external deps, zero secrets, hermetic self-check)
+// ------------------------------------------------------------------------------------------------------------------
+const STATIC_IMPORT_FROM_RE = /^\s*import\s[^;]*?from\s+["']([^"']+)["']/gm;
+
+/** Soak-verifies one Wave 41-C next-gen module in a hermetic disarmed child process. Never writes to disk. */
+export function checkNextgenModule(mod, root, { env = process.env, timeoutMs = 30_000 } = {}) {
+  const abs = path.join(root, ...mod.file.split("/"));
+  const src = readText(abs);
+  if (!src.ok) {
+    return {
+      id: mod.id,
+      bot: mod.bot,
+      file: mod.file,
+      ok: false,
+      syntax_ok: false,
+      no_secrets: false,
+      zero_external_deps: false,
+      disarmed_verified: false,
+      self_check_ok: false,
+      checks_total: 0,
+      checks_pass: 0,
+      checks_fail: 0,
+      failure: `FILE_${src.code}`,
+    };
+  }
+
+  const secrets = findSecretMaterial(src.text);
+  const noSecrets = secrets.length === 0;
+  const specifiers = [...src.text.matchAll(STATIC_IMPORT_FROM_RE)].map((m) => m[1]);
+  const externalDeps = specifiers.filter((s) => !s.startsWith("node:") && !s.startsWith("./") && !s.startsWith("../"));
+  const zeroExternalDeps = externalDeps.length === 0;
+
+  const childEnv = hermeticTestEnv(env);
+  const syntaxProc = spawnSync(process.execPath, ["--check", abs], {
+    cwd: root, env: childEnv, encoding: "utf8", windowsHide: true, shell: false, timeout: timeoutMs,
+  });
+  const syntaxOk = !syntaxProc.error && syntaxProc.status === 0;
+
+  let selfCheckOk = false;
+  let disarmedVerified = false;
+  let checksTotal = 0;
+  let checksPass = 0;
+  let checksFail = 0;
+  let failure = null;
+
+  if (!noSecrets) failure = "SECRET_MATERIAL_DETECTED";
+  else if (!zeroExternalDeps) failure = "EXTERNAL_DEPENDENCY_DETECTED";
+  else if (!syntaxOk) failure = "SYNTAX_CHECK_FAILED";
+  else {
+    const runProc = spawnSync(process.execPath, [abs, "--self-check", "--json"], {
+      cwd: root, env: childEnv, encoding: "utf8", windowsHide: true, shell: false, timeout: timeoutMs, maxBuffer: MAX_CAPTURE,
+    });
+    if (runProc.error || runProc.status !== 0) {
+      failure = runProc.error ? "SELF_CHECK_SPAWN_ERROR" : "SELF_CHECK_NONZERO_EXIT";
+    } else {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(runProc.stdout || "");
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        failure = "SELF_CHECK_INVALID_JSON";
+      } else {
+        checksTotal = Number.isInteger(parsed.checks_total) && parsed.checks_total >= 0 ? parsed.checks_total : 0;
+        checksPass = Number.isInteger(parsed.checks_passed) && parsed.checks_passed >= 0 ? parsed.checks_passed : 0;
+        checksFail = Number.isInteger(parsed.checks_failed) && parsed.checks_failed >= 0 ? parsed.checks_failed : 0;
+        disarmedVerified = parsed.live_armed === false && parsed.live_broadcast_capable === false;
+        selfCheckOk = parsed.ok === true && checksTotal > 0 && checksPass === checksTotal && checksFail === 0 && disarmedVerified;
+        if (!selfCheckOk) failure = disarmedVerified ? "SELF_CHECK_ASSERTIONS_FAILED" : "SELF_CHECK_NOT_DISARMED";
+      }
+    }
+  }
+
+  const ok = syntaxOk && noSecrets && zeroExternalDeps && disarmedVerified && selfCheckOk;
+  return {
+    id: mod.id,
+    bot: mod.bot,
+    file: mod.file,
+    ok,
+    syntax_ok: syntaxOk,
+    no_secrets: noSecrets,
+    zero_external_deps: zeroExternalDeps,
+    disarmed_verified: disarmedVerified,
+    self_check_ok: selfCheckOk,
+    checks_total: checksTotal,
+    checks_pass: checksPass,
+    checks_fail: checksFail,
+    failure: ok ? null : failure,
+  };
+}
+
+/** Soak-verifies all selected Wave 41-C next-gen hot-path modules under `root`. */
+export function checkNextgenHotpath(root, { only = null, modules = NEXTGEN_HOTPATH_MODULES, env = process.env, timeoutMs = 30_000 } = {}) {
+  const selected = only ? modules.filter((m) => only.has(m.bot)) : [...modules];
+  const results = selected.map((mod) => checkNextgenModule(mod, root, { env, timeoutMs }));
+  const modulesPass = results.filter((r) => r.ok).length;
+  const modulesFail = results.length - modulesPass;
+  const checksTotal = results.reduce((n, r) => n + r.checks_total, 0);
+  const checksPass = results.reduce((n, r) => n + r.checks_pass, 0);
+  const checksFail = results.reduce((n, r) => n + r.checks_fail, 0);
+  return {
+    ok: modulesFail === 0,
+    modules_total: results.length,
+    modules_pass: modulesPass,
+    modules_fail: modulesFail,
+    checks_total: checksTotal,
+    checks_pass: checksPass,
+    checks_fail: checksFail,
+    modules: results,
+  };
+}
+
+/** Build the soak report. `deps`: root, env, fetchImpl, runTests, catalog, nextgenModules. */
 export async function buildReport(opts = {}, deps = {}) {
   const root = path.resolve(deps.root ?? opts.root ?? DEFAULT_ROOT);
   const env = deps.env ?? process.env;
@@ -661,6 +785,10 @@ export async function buildReport(opts = {}, deps = {}) {
   const rpcTimeoutMs = opts.rpcTimeoutMs ?? 8000;
   const runTests = deps.runTests ?? ((bot) => runBotTests(bot, root, { timeoutMs: testTimeoutMs, env }));
   const catalogCheck = deps.catalog ? null : checkCatalogSync();
+  const nextgenHotpath =
+    !deps.catalog || deps.nextgenModules
+      ? checkNextgenHotpath(root, { only, modules: deps.nextgenModules ?? NEXTGEN_HOTPATH_MODULES, env, timeoutMs: Math.min(testTimeoutMs, 30_000) })
+      : null;
 
   const staticResults = selected.map((bot) => checkBotStatic(bot, root));
   const testResults = opts.runTests ? await mapLimit(selected, jobs, (bot) => runTests(bot)) : selected.map(() => null);
@@ -686,6 +814,9 @@ export async function buildReport(opts = {}, deps = {}) {
   const rpcBots = bots.filter((b) => b.rpc);
   if (opts.liveRpc && rpcBots.length > 0 && rpcBots.every((b) => b.rpc.status === "NO_RPC_CONFIGURED" || b.rpc.status === "PLACEHOLDERS_ONLY")) warnings.push("LIVE_RPC_NO_ENDPOINTS_CONFIGURED");
   if (catalogCheck && !catalogCheck.ok) warnings.push(...catalogCheck.problems);
+  if (nextgenHotpath && !nextgenHotpath.ok) {
+    for (const m of nextgenHotpath.modules) if (!m.ok) warnings.push(`NEXTGEN_MODULE_FAILED:${m.id}:${m.failure}`);
+  }
   const summary = {
     bots: bots.length,
     static_pass: bots.filter((b) => b.static.ok).length,
@@ -702,13 +833,20 @@ export async function buildReport(opts = {}, deps = {}) {
     rpc_endpoints_skipped: sum((b) => b.rpc?.endpoints.filter((e) => e.status === "PLACEHOLDER_SKIPPED").length ?? 0),
     rpc_bots_unconfigured: rpcBots.filter((b) => b.rpc.status === "NO_RPC_CONFIGURED" || b.rpc.status === "PLACEHOLDERS_ONLY").length,
   };
-  const verdict = bots.length > 0 && bots.every((b) => b.ok) && (catalogCheck === null || catalogCheck.ok) ? "PASS" : "FAIL";
+  const verdict =
+    bots.length > 0 &&
+    bots.every((b) => b.ok) &&
+    (catalogCheck === null || catalogCheck.ok) &&
+    (nextgenHotpath === null || nextgenHotpath.ok)
+      ? "PASS"
+      : "FAIL";
   const report = scrubDeep({
     schema: SCHEMA,
     harness_version: HARNESS_VERSION,
     node: process.version,
     modes: { static: true, run_tests: opts.runTests === true, live_rpc: opts.liveRpc === true },
     catalog: catalogCheck ?? { ok: true, problems: [], harness_bots: catalog.length, fleet_bots: null, excluded: [] },
+    ...(nextgenHotpath ? { nextgen_hotpath: nextgenHotpath } : {}),
     summary,
     verdict,
     warnings,
@@ -734,6 +872,11 @@ export function renderText(report) {
     for (const c of b.static.checks) if (!c.ok) out.push(`  ${b.id}: static ${c.id}: ${c.detail}`);
     if (b.tests && !b.tests.ok) for (const l of b.tests.failure_tail) out.push(`  ${b.id}: tests: ${l}`);
     if (b.rpc) for (const e of b.rpc.endpoints) if (!e.ok) out.push(`  ${b.id}: rpc ${e.var} ${e.endpoint}: ${e.failure}`);
+  }
+  const ng = report.nextgen_hotpath;
+  if (ng && ng.modules_total > 0) {
+    for (const m of ng.modules) if (!m.ok) out.push(`  nextgen ${m.id}: ${m.failure}`);
+    out.push(`nextgen hot-path ${ng.modules_pass}/${ng.modules_total} modules (${ng.checks_pass}/${ng.checks_total} checks, ${ng.checks_fail} failed)`);
   }
   out.push(
     `static ${s.static_pass}/${s.bots}`
