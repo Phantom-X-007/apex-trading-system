@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -95,7 +96,8 @@ def trades_in(w: pd.DataFrame, a: str, b: str) -> int:
 def judge(s, P, Q, F, a: str, b: str, controls: int = CONTROL_RUNS) -> dict:
     """Every number is read on a..b. `controls` random-side draws are run for ANY period this is called for, development or holdout, and the
     result says how many ran (`controls_run`) so a report whose controls never ran (audit S20: the holdout was once judged with 0) cannot pass
-    for one whose controls did."""
+    for one whose controls did. A control that never ran is NaN, not 0.0: 0.0 satisfies the neutral bar's `control_mean <= 0`, so the zero-run
+    default read as a clean control (the second half of S20, closed in Wave 40-G); NaN fails every bar that reads it."""
     if controls < 0:
         raise ValueError(f"controls must be >= 0, got {controls}")
     r, n_all, w = book(s, P, Q, F)
@@ -110,22 +112,49 @@ def judge(s, P, Q, F, a: str, b: str, controls: int = CONTROL_RUNS) -> dict:
     rep = report(r[a:b].dropna(), n) if len(r[a:b].dropna()) > 2 else {}
     return {"sharpe": base, "late": late, "double_cost": double, "before_cost": free, "trades": n, "trades_whole_sample": int(n_all),
             "controls_run": len(sims), "control_seed": CONTROL_SEED,
-            "control_mean": float(np.mean(sims)) if sims else 0.0, "control_sd": float(np.std(sims)) if sims else 0.0,
-            "control_best": float(np.max(sims)) if sims else 0.0, "glide_no_band_sharpe": _sr(glide[0], a, b),
+            "control_mean": float(np.mean(sims)) if sims else float("nan"), "control_sd": float(np.std(sims)) if sims else float("nan"),
+            "control_best": float(np.max(sims)) if sims else float("nan"), "glide_no_band_sharpe": _sr(glide[0], a, b),
             "recorded_87_sharpe": _sr(recorded_87(s, P, Q, F), a, b), "traded_x_a_year": float(traded), "traded_glide_x_a_year": float(traded_glide),
             "max_dd": float(rep.get("max_dd", np.nan)), "mc95_dd": float(rep.get("mc95_dd", np.nan))}
 
 
+def controls_read(m: dict) -> bool:
+    """A period's random-side control produced a number: `control_mean` is finite. A zero-run period carries NaN (judge), a legacy report
+    carries its 0.0 default, which is told apart by `legacy_controls_never_ran`; a bar never reads a control that did not run."""
+    v = m.get("control_mean")
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def passes_dev(m: dict) -> bool:
     """87's neutral bar (above 0.75, late and double cost positive, random-side control mean at or below zero), above 87's recorded 0.75, and
-    above 87 recomputed on the same accounting (glide, no band) and as recorded, on the same dates."""
-    return (passes_neutral(m["sharpe"], m["late"], m["double_cost"], m["control_mean"]) and m["sharpe"] > STATARB_SLOW_DEV
+    above 87 recomputed on the same accounting (glide, no band) and as recorded, on the same dates. Fails closed when no control was read."""
+    return (controls_read(m) and passes_neutral(m["sharpe"], m["late"], m["double_cost"], m["control_mean"]) and m["sharpe"] > STATARB_SLOW_DEV
             and m["sharpe"] > m["glide_no_band_sharpe"] and m["sharpe"] > m["recorded_87_sharpe"])
 
 
 def passes_hold(m: dict) -> bool:
-    """87's holdout bar (above 0.5, late and double cost positive) and above the glide without the band on the same dates."""
-    return survives(m["sharpe"], m["late"], m["double_cost"]) and m["sharpe"] > m["glide_no_band_sharpe"]
+    """87's holdout bar (above 0.5, late and double cost positive) and above the glide without the band on the same dates. The holdout's bar
+    does not use the control's value, but a holdout judged with no control read is the S20 report that cannot be trusted: fails closed."""
+    return controls_read(m) and survives(m["sharpe"], m["late"], m["double_cost"]) and m["sharpe"] > m["glide_no_band_sharpe"]
+
+
+def legacy_controls_never_ran(period: object) -> bool:
+    """True for a judged period of a report written before S20 was closed, whose controls never ran: it has a Sharpe but no `controls_run`
+    (or 0). The 2026-11-21 holdout reading (Sharpe -2.33) is one: `controls_run` absent and `control_mean` 0.0 by default. Pure, read-only."""
+    if not isinstance(period, dict) or "sharpe" not in period:
+        return False
+    run = period.get("controls_run")
+    return run is None or (isinstance(run, int) and not isinstance(run, bool) and run < 1)
+
+
+def audit_control_symmetry(out: dict) -> dict:
+    """Pure. Whether every judged period of a report ran the same random-side controls: same count (at least one) and the same seed, on the
+    development window and on the holdout alike. A period that was not judged (None, or a dict holding only `refused`) is not counted."""
+    judged = {k: out[k] for k in ("development", "holdout") if isinstance(out.get(k), dict) and "sharpe" in out[k]}
+    runs = {k: (0 if legacy_controls_never_ran(v) else int(v["controls_run"])) for k, v in judged.items()}
+    seeds = {k: v.get("control_seed") for k, v in judged.items()}
+    ok = bool(judged) and all(r >= 1 for r in runs.values()) and len(set(runs.values())) == 1 and len(set(seeds.values())) == 1
+    return {"judged": sorted(judged), "controls_run": runs, "control_seeds": seeds, "symmetric": ok}
 
 
 def _note_opened(name: str = NAME, path: Optional[Path] = None) -> None:
@@ -162,6 +191,7 @@ def run(open_holdout: bool = False, loader: Optional[Callable] = None, scores_fn
         print("SURVIVES the holdout: a forward paper book beside the others may be registered" if hok else "fails its holdout", flush=True)
     hold = out["holdout"] if isinstance(out["holdout"], dict) else {}
     out["controls_run"] = {"development": dev.get("controls_run"), "holdout": hold.get("controls_run")}     # None: that period was not judged
+    out["controls_symmetry"] = audit_control_symmetry(out)
     out["verdict"] = final_verdict(ok, out["holdout"])
     return out
 

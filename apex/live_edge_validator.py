@@ -24,8 +24,8 @@ All arithmetic runs inside an explicit 60-significant-digit `decimal.localcontex
    - Crypto 24/7 daily bars (`PERIODS_PER_YEAR = 365`).
    - Annualized Sharpe ``SR_ann`` converts to per-period (daily) Sharpe
      ``SR_d = SR_ann / sqrt(365)``.
-   - Firm trial registry default: ``DEFAULT_REGISTRY_TRIALS = 320`` (local read-only
-     constant matching `AGENTS.md`; zero import of `apex.trials`). Cross-trial annualized
+   - Firm trial registry default: ``DEFAULT_REGISTRY_TRIALS`` (read-only, follows
+     `apex/trials.py:REGISTRY_TRIALS` via stdlib ``ast``; zero import of `apex.trials`). Cross-trial annualized
      Sharpe dispersion defaults to ``DEFAULT_TRIAL_SHARPE_STD_ANN = Decimal("0.91")``
      (matching `docs/GROUND_TRUTH.md` §5).
    - Expected Maximum Sharpe under ``M`` independent trials:
@@ -80,6 +80,7 @@ All arithmetic runs inside an explicit 60-significant-digit `decimal.localcontex
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import hmac
 import json
@@ -101,6 +102,22 @@ from decimal import (
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+def _registry_trials_from_source() -> int:
+    """The firm-wide trial count, read from `apex/trials.py` (the one place it is written) with stdlib `ast`: no `apex.trials` import
+    (this module stays pure stdlib, tests hold that) and no hardcoded literal (tests/test_trial_count_lockstep.py holds that). Fails closed:
+    a missing file, a non-literal or a non-positive / bool value raises instead of falling back to a stale number."""
+    path = Path(__file__).resolve().with_name("trials.py")
+    for node in ast.parse(path.read_text(encoding="utf-8"), filename=str(path)).body:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        if any(isinstance(t, ast.Name) and t.id == "REGISTRY_TRIALS" for t in targets) and node.value is not None:
+            value = ast.literal_eval(node.value)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+            break
+    raise RuntimeError("apex/trials.py does not define REGISTRY_TRIALS as a positive int literal")
+
+
+
 # --------------------------------------------------------------------------- Lane A & schema constants
 
 PAPER_SHADOW_ONLY = True
@@ -109,7 +126,7 @@ THREE_PLANE_ISOLATED = True
 EXECUTION_MODE = "PAPER_SHADOW_ONLY"
 SCHEMA = "apex.live_edge_validator.v1"
 
-DEFAULT_REGISTRY_TRIALS: int = 320  # Read-only constant matching AGENTS.md (zero apex.trials import)
+DEFAULT_REGISTRY_TRIALS: int = _registry_trials_from_source()  # follows apex/trials.py REGISTRY_TRIALS (read via ast, zero apex.trials import)
 DEFAULT_TRIAL_SHARPE_STD_ANN: Decimal = Decimal("0.91")  # Matches docs/GROUND_TRUTH.md §5
 PERIODS_PER_YEAR: int = 365
 DEFAULT_MAX_AGE_MS: int = 86_400_000  # 24 hours in UTC ms
