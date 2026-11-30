@@ -18,7 +18,7 @@ import re
 import socket
 import time
 from contextlib import contextmanager
-from decimal import Decimal, localcontext
+from decimal import Context, Decimal, localcontext
 from numbers import Real
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
@@ -1012,6 +1012,105 @@ def stack_targets(t: dict, fade: Dict[str, float], extra: Optional[Dict[str, flo
         perps[c] = perps.get(c, 0.0) + w
     hedge = HYPE_UNITS if float(t["hype_sleeve"]["spot_HYPE"]) > 0 else 0.0
     return {"as_of": t["as_of"], "binance_sleeve_perps": perps, "hype_sleeve": {"spot_HYPE": hedge, "perp_HYPE": -hedge}}
+
+
+def _center_book_key_ok(key) -> bool:
+    """A symbol or sleeve key: a non-empty str with no stray leading or trailing whitespace."""
+    return isinstance(key, str) and bool(key) and key == key.strip()
+
+
+def _center_book_weights(weights: Mapping, field: str) -> Dict[str, Decimal]:
+    if not isinstance(weights, Mapping) or not all(_center_book_key_ok(key) for key in weights):
+        raise ValueError(f"invalid Center Book {field} mapping")
+    out = {}
+    for key, value in sorted(weights.items()):
+        weight = hx._to_finite_decimal(value)
+        if weight is None:
+            raise ValueError(f"invalid Center Book {field} for {key}")
+        out[key] = weight if weight else Decimal(0)
+    return out
+
+
+def net_sleeve_deltas_center_book(sleeve_deltas_by_symbol: Mapping[str, Mapping[str, Decimal]], *,
+                                 halt_active: bool = False, flatten_active: bool = False,
+                                 reduce_only_symbols: Optional[Iterable[str]] = None,
+                                 current_positions: Optional[Mapping[str, Decimal]] = None) -> dict:
+    """Compute the conserved sleeve net and the routable delta separately.
+
+    Gross, crossed, and fee savings describe the proposed cross. On a protected
+    symbol, only deltas against the held position can route, capped at flat.
+    A protected symbol needs a position snapshot before its target can be built.
+    All position and delta inputs use the same units.
+    """
+    if not isinstance(sleeve_deltas_by_symbol, Mapping) or not all(_center_book_key_ok(coin) for coin in sleeve_deltas_by_symbol):
+        raise ValueError("invalid Center Book symbol mapping")
+    if isinstance(reduce_only_symbols, (str, bytes, bytearray, Mapping)) or (
+            reduce_only_symbols is not None and not isinstance(reduce_only_symbols, Iterable)):
+        raise ValueError("reduce_only_symbols must be a collection of symbols")
+    try:
+        reduce_only = set(reduce_only_symbols) if reduce_only_symbols is not None else set()
+    except TypeError:
+        raise ValueError("invalid Center Book reduce-only symbol") from None
+    if not all(_center_book_key_ok(coin) for coin in reduce_only):
+        raise ValueError("invalid Center Book reduce-only symbol")
+    positions = {} if current_positions is None else _center_book_weights(current_positions, "positions")
+    book = {}
+    for coin, raw in sorted(sleeve_deltas_by_symbol.items()):
+        sleeves = _center_book_weights(raw, f"{coin} sleeve deltas")
+        position = positions.get(coin, Decimal(0))
+        values = [position, *sleeves.values()]
+        # Cover the entire exponent span, summation carry, and the division by two.
+        low = min(0, *(value.as_tuple().exponent for value in values))
+        high = max(0, *(value.adjusted() for value in values))
+        precision = max(28, high - low + len(str(len(values))) + 4)
+        if precision > 1024:
+            raise ValueError(f"out-of-range Center Book precision for {coin}")
+
+        priority = halt_active or flatten_active or coin in reduce_only
+        with localcontext(Context(prec=precision)):
+            gross = sum((value.copy_abs() for value in sleeves.values()), Decimal(0))
+            net = sum(sleeves.values(), Decimal(0))
+            saved = gross - net.copy_abs()
+            crossed = saved / 2
+            fee_reduction = saved * 100 / gross if gross else Decimal(0)
+            routed = net
+            if priority:
+                if current_positions is None:
+                    routed = None
+                elif position > 0:
+                    routed = max(-position, sum((d for d in sleeves.values() if d < 0), Decimal(0)))
+                elif position < 0:
+                    routed = min(-position, sum((d for d in sleeves.values() if d > 0), Decimal(0)))
+                else:
+                    routed = Decimal(0)
+            book[coin] = {
+                "sleeve_deltas": sleeves,
+                "gross_abs_delta": gross,
+                "net_external_delta": net,
+                "internal_crossed_abs": crossed,
+                "external_fee_reduction_pct": fee_reduction,
+                "risk_reduction_priority": priority,
+                "netting_refused": priority and (routed != net or crossed != 0),
+                "external_order_delta": routed,
+                "external_target": position + routed if current_positions is not None else None,
+            }
+    return book
+
+
+def center_book_targets(sleeve_deltas_by_symbol: Mapping[str, Mapping[str, Decimal]],
+                        current_positions: Mapping[str, Decimal], *,
+                        halt_active: bool = False, flatten_active: bool = False,
+                        reduce_only_symbols: Optional[Iterable[str]] = None) -> dict:
+    """Opt-in target builder for already risk-sized sleeve weight deltas.
+
+    Positions absent from the deltas retain their current weight. The returned
+    targets can be passed through the stack's normal execution limits.
+    """
+    positions = _center_book_weights(current_positions, "positions")
+    book = net_sleeve_deltas_center_book(sleeve_deltas_by_symbol, halt_active=halt_active, flatten_active=flatten_active,
+                                        reduce_only_symbols=reduce_only_symbols, current_positions=positions)
+    targets = {**positions, **{coin: row["external_target"] for coin, row in book.items()}}
+    return {"external_targets": dict(sorted(targets.items())), "center_book": book}
 
 
 def margin_modes(path: Path = MODES, now: Optional[pd.Timestamp] = None, post: Callable = requests.post) -> Dict[str, dict]:
