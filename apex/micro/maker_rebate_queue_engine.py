@@ -3973,3 +3973,268 @@ def build_maker_rebate_summary(
     clean["summary_sha256"] = _canonical_sha256(clean)
     json.dumps(clean, allow_nan=False)
     return clean
+
+
+# ===========================================================================
+# Wave 33-C opt-in infrastructure overlay (Lane A: offline, advisory, PAPER_SHADOW_ONLY)
+# ---------------------------------------------------------------------------
+# Nothing below places, signs, routes or cancels an order, and nothing here is imported by the live
+# money path. The helper is opt-in (no existing function in this module changed), self-contained
+# (stdlib only, zero `apex.live.*` import) and fail-closed: a missing (under `strict`), stale,
+# future-dated, non-finite or `bool` telemetry block blocks risk-ADDING requests. `reduce_only`,
+# `HALT`, `FLATTEN` and the other exit actions bypass every gate unconditionally. Rates, fees and bp
+# thresholds are exact `Decimal`; see the helper docstring for the module-specific telemetry blocks.
+# ===========================================================================
+from decimal import Decimal as _W33_N, InvalidOperation as _W33InvalidOp  # noqa: E402
+
+WAVE33_OVERLAY_SCHEMA = "apex.wave33c.maker_rebate_queue_engine.v1"
+WAVE33_OVERLAY_EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+WAVE33_OVERLAY_LIVE_ORDER_CAPABLE = False
+
+_W33_ZERO = _W33_N("0")
+_W33_ONE = _W33_N("1")
+_W33_MAX_AGE_MS = 3_600_000
+_W33_MAX_TS_MS = 253_402_300_799_999  # 9999-12-31T23:59:59.999Z
+_W33_MAX_ABS = _W33_N("1e15")  # bound on any parsed number: keeps later arithmetic from overflowing
+_W33_EXIT_ACTIONS = frozenset({"HALT", "FLATTEN", "REDUCE_ONLY", "REDUCE", "CLOSE", "EXIT"})
+
+
+def _w33_val(value):
+    """Strict finite `Decimal` or None: `bool`, None, NaN, +/-Inf and non-numeric input all fail closed."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, _W33_N):
+            out = value
+        elif isinstance(value, int):
+            out = _W33_N(value)
+        elif isinstance(value, float):
+            out = _W33_N(repr(value))
+        elif isinstance(value, str):
+            text = value.strip()
+            if not text or len(text) > 64:
+                return None
+            out = _W33_N(text)
+        else:
+            return None
+    except (_W33InvalidOp, ValueError):
+        return None
+    return out if out.is_finite() and out.copy_abs() <= _W33_MAX_ABS else None
+
+
+def _w33_get(obj, key, default=None):
+    """Read `key` from a mapping, or the attribute of that name from an object; never raises."""
+    getter = getattr(obj, "get", None)
+    if callable(getter):
+        try:
+            return getter(key, default)
+        except (TypeError, ValueError):
+            return default
+    return getattr(obj, key, default)
+
+
+def _w33_is_map(obj):
+    return callable(getattr(obj, "get", None)) and callable(getattr(obj, "keys", None))
+
+
+def _w33_ts(value):
+    """Strict integer epoch-ms or None (no `bool`, no floats, bounded)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= _W33_MAX_TS_MS else None
+
+
+def _w33_check_age(max_age_ms):
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms <= 0:
+        raise ValueError("max_age_ms must be a positive int (milliseconds)")
+    return max_age_ms
+
+
+def _w33_block(ctx, name, now_ms, max_age_ms, strict, reasons):
+    """The named telemetry block when present and fresh. A stale / future-dated / un-stamped block is a
+    fail-closed reason; a missing one is a reason only under `strict`."""
+    block = _w33_get(ctx, name)
+    tag = name.upper()
+    if block is None:
+        if strict:
+            reasons.append("W33_MISSING_" + tag)
+        return None
+    ts = _w33_ts(_w33_get(block, "ts_ms")) if _w33_is_map(block) else None
+    if ts is None or now_ms is None or ts > now_ms or now_ms - ts > max_age_ms:
+        reasons.append("W33_STALE_OR_INVALID_" + tag)
+        return None
+    return block
+
+
+def _w33_risk_reducing(ctx):
+    """True for `reduce_only=True` (a strict bool) or an exit action: such requests are never gated."""
+    if _w33_get(ctx, "reduce_only") is True:
+        return True
+    action = _w33_get(ctx, "action")
+    return isinstance(action, str) and action.strip().upper() in _W33_EXIT_ACTIONS
+
+
+def _w33_symbol(signal, ctx):
+    for src in (ctx, signal):
+        for key in ("symbol", "pair"):
+            value = _w33_get(src, key)
+            if isinstance(value, str) and value.strip():
+                return value.strip().upper()
+    return None
+
+
+def _w33_safety_vetoes(ctx, symbol, now_ms, max_age_ms, strict):
+    """O4 manipulation-radar self-defence (no hold in an attacked market), Drift hard-block and the
+    Kamino 0 bp flash-fee refusal. Returns fail-closed reasons for a risk-adding request."""
+    reasons = []
+    if strict and symbol is None:
+        reasons.append("W33_MISSING_SYMBOL")
+    o4 = _w33_block(ctx, "o4", now_ms, max_age_ms, strict, reasons)
+    if o4 is not None:
+        symbols = _w33_get(o4, "symbols")
+        if not isinstance(symbols, (list, tuple, set, frozenset)) or not all(isinstance(s, str) for s in symbols):
+            reasons.append("W33_INVALID_O4")
+        elif symbol is not None and symbol in {s.strip().upper() for s in symbols}:
+            reasons.append("W33_O4_APEX_SELF_DEFENCE_NO_HOLD")
+    for key in ("venue", "flash_lender"):
+        name = _w33_get(ctx, key)
+        if isinstance(name, str) and "drift" in name.strip().lower():
+            reasons.append("W33_DRIFT_PROTOCOL_HARD_BLOCKED")
+            break
+    lender = _w33_get(ctx, "flash_lender")
+    if isinstance(lender, str) and "kamino" in lender.strip().lower():
+        fee = _w33_val(_w33_get(ctx, "flash_fee_bp"))
+        if fee is None or fee < _W33_ONE:
+            reasons.append("W33_KAMINO_ZERO_BP_REFUSED")
+    return reasons
+
+
+def _w33_opt(src, key, default):
+    """Optional numeric field: a missing key takes `default`, a present-but-invalid one returns None."""
+    raw = _w33_get(src, key)
+    return default if raw is None else _w33_val(raw)
+
+
+def _w33_result(module, symbol, risk_reducing, reasons, multiplier, components, **extra):
+    """Uniform decision record. Any reason blocks a risk-adding request (size 0); risk reductions pass at 1."""
+    reasons = () if risk_reducing else tuple(dict.fromkeys(reasons))
+    allowed = not reasons
+    if risk_reducing:
+        size = _W33_ONE
+    elif not allowed:
+        size = _W33_ZERO
+    else:
+        size = min(max(multiplier, _W33_ZERO), _W33_ONE)
+    out = {
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "module": module,
+        "execution_mode": WAVE33_OVERLAY_EXECUTION_MODE,
+        "live_order_capable": WAVE33_OVERLAY_LIVE_ORDER_CAPABLE,
+        "symbol": symbol,
+        "risk_reducing": risk_reducing,
+        "allowed": allowed,
+        "size_multiplier": size,
+        "reasons": reasons,
+        "components": components,
+    }
+    out.update(extra)
+    return out
+
+
+# HL base fee tiers by 14-day weighted volume: (min volume USD, maker bp, taker bp). Weighted volume = perp
+# volume + 2 x spot volume (HL counts spot at 2x towards the fee tier). Tier 0 is verified in repo code, the
+# rest are flagged unverified in the microstructure clock engine.
+_W33_HL_CORE_TIERS = (
+    (_W33_N("0"), _W33_N("1.5"), _W33_N("4.5")),
+    (_W33_N("5000000"), _W33_N("1.2"), _W33_N("4.0")),
+    (_W33_N("25000000"), _W33_N("0.8"), _W33_N("3.5")),
+    (_W33_N("100000000"), _W33_N("0.4"), _W33_N("3.0")),
+    (_W33_N("500000000"), _W33_N("0"), _W33_N("2.8")),
+    (_W33_N("2000000000"), _W33_N("0"), _W33_N("2.6")),
+    (_W33_N("7000000000"), _W33_N("0"), _W33_N("2.4")),
+)
+_W33_HL_SPOT_TIERS = (
+    (_W33_N("0"), _W33_N("4.0"), _W33_N("7.0")),
+    (_W33_N("5000000"), _W33_N("3.0"), _W33_N("6.0")),
+    (_W33_N("25000000"), _W33_N("2.0"), _W33_N("5.0")),
+    (_W33_N("100000000"), _W33_N("1.0"), _W33_N("4.0")),
+    (_W33_N("500000000"), _W33_N("0"), _W33_N("3.5")),
+    (_W33_N("2000000000"), _W33_N("0"), _W33_N("3.0")),
+    (_W33_N("7000000000"), _W33_N("0"), _W33_N("2.5")),
+)
+_W33_GROWTH_SCALE = _W33_N("0.1")  # HIP-3 growth mode removes 90 % of the fee
+_W33_SPOT_VOLUME_WEIGHT = _W33_N("2")
+_W33_MARKET_CLASSES = ("CORE_PERP", "HIP3_STANDARD", "HIP3_GROWTH", "SPOT")
+
+
+def _w33_fee_schedule(profile, reasons):
+    """Exact HL fee schedule (`fee_profile`: `market_class`, `perp_14d_vol_usd`, `spot_14d_vol_usd`) ->
+    dict with maker / taker bp, the weighted volume, and how much SPOT-only volume reaches the next tier
+    (spot counts 2x). HIP-3 standard is 2x the core tier, growth mode takes 90 % off that."""
+    market = _w33_get(profile, "market_class")
+    market = market.strip().upper() if isinstance(market, str) else None
+    perp = _w33_opt(profile, "perp_14d_vol_usd", _W33_ZERO)
+    spot = _w33_opt(profile, "spot_14d_vol_usd", _W33_ZERO)
+    if market not in _W33_MARKET_CLASSES or perp is None or spot is None or perp < _W33_ZERO or spot < _W33_ZERO:
+        reasons.append("W33_INVALID_FEE_PROFILE")
+        return None
+    weighted = perp + _W33_SPOT_VOLUME_WEIGHT * spot
+    table = _W33_HL_SPOT_TIERS if market == "SPOT" else _W33_HL_CORE_TIERS
+    index = max(i for i, row in enumerate(table) if weighted >= row[0])
+    _floor, maker, taker = table[index]
+    if market in ("HIP3_STANDARD", "HIP3_GROWTH"):
+        maker, taker = (maker * 2 if maker > _W33_ZERO else maker), taker * 2
+        if market == "HIP3_GROWTH":
+            maker, taker = (maker * _W33_GROWTH_SCALE if maker > _W33_ZERO else maker), taker * _W33_GROWTH_SCALE
+    next_floor = table[index + 1][0] if index + 1 < len(table) else None
+    return {
+        "market_class": market,
+        "tier_index": index,
+        "weighted_14d_vol_usd": weighted,
+        "maker_fee_bp": maker,
+        "taker_fee_bp": taker,
+        "spot_only_volume_to_next_tier_usd": None if next_floor is None else (next_floor - weighted) / _W33_SPOT_VOLUME_WEIGHT,
+    }
+
+
+def apply_wave33_infra_overlay(signal, context=None, *, strict=False, max_age_ms=_W33_MAX_AGE_MS):
+    """Opt-in Wave 33 overlay for a `PostOnlyQuoteDecision`. Pure and advisory: returns a decision record (it
+    never mutates `signal` and places nothing).
+
+    `context` keys (optional; bad blocks fail closed, missing ones only under `strict`):
+      * `fee_profile`: exact HL fee schedule. HIP-3 growth mode applies the 90 % discount, spot volume counts 2x
+        towards the 14-day tier and the record reports the spot-only volume that reaches the next tier;
+      * `cancel_priority`: HL cancel-priority free-cancel option (`capture` in [0, 1], `adverse_bp` >= 0). The quote
+        keeps the toxic fills the cancel does not dodge: net edge = half spread - maker fee - adverse x (1 - capture);
+        a non-positive net edge vetoes the quote;
+      * `o4`, `venue`, `flash_lender`, `flash_fee_bp`: O4 / Drift / Kamino 0 bp safety vetoes.
+    A decision with no active side, `reduce_only=True` or an exit `action` (HALT, FLATTEN, ...) is never gated."""
+    max_age_ms = _w33_check_age(max_age_ms)
+    ctx = {} if context is None else context
+    symbol = _w33_symbol(signal, ctx)
+    idle = _w33_get(signal, "bid_active") is False and _w33_get(signal, "ask_active") is False
+    if idle or _w33_risk_reducing(ctx):
+        return _w33_result("maker_rebate_queue_engine", symbol, True, (), _W33_ONE, {})
+    now_ms = _w33_ts(_w33_get(ctx, "now_ms"))
+    reasons = _w33_safety_vetoes(ctx, symbol, now_ms, max_age_ms, strict)
+    comps = {}
+    profile = _w33_get(ctx, "fee_profile")
+    schedule = None
+    if profile is not None:
+        schedule = _w33_fee_schedule(profile, reasons)
+    elif strict:
+        reasons.append("W33_MISSING_FEE_PROFILE")
+    comps["fee_schedule"] = schedule
+    cancel = _w33_block(ctx, "cancel_priority", now_ms, max_age_ms, strict, reasons)
+    if cancel is not None and schedule is not None:
+        capture = _w33_val(_w33_get(cancel, "capture"))
+        adverse = _w33_val(_w33_get(cancel, "adverse_bp"))
+        half = _w33_val(_w33_get(signal, "optimal_half_spread_bp"))
+        if capture is None or adverse is None or half is None or not (_W33_ZERO <= capture <= _W33_ONE) or adverse < _W33_ZERO:
+            reasons.append("W33_INVALID_CANCEL_PRIORITY")
+        else:
+            net = half - schedule["maker_fee_bp"] - adverse * (_W33_ONE - capture)
+            comps["cancel_priority"] = {"capture": capture, "free_cancel_value_bp": adverse * capture, "net_edge_bp": net}
+            if net <= _W33_ZERO:
+                reasons.append("W33_MAKER_NET_EDGE_NOT_POSITIVE")
+    return _w33_result("maker_rebate_queue_engine", symbol, False, reasons, _W33_ONE, comps)

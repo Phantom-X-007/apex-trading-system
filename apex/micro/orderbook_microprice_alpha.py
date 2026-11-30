@@ -2247,3 +2247,280 @@ def simulate_microprice_maker_causal(
         naive_trace=tuple(naive_trace),
         microstructure_states=tuple(states),
     )
+
+
+# ===========================================================================
+# Wave 33-C opt-in infrastructure overlay (Lane A: offline, advisory, PAPER_SHADOW_ONLY)
+# ---------------------------------------------------------------------------
+# Nothing below places, signs, routes or cancels an order, and nothing here is imported by the live
+# money path. The helper is opt-in (no existing function in this module changed), self-contained
+# (stdlib only, zero `apex.live.*` import) and fail-closed: a missing (under `strict`), stale,
+# future-dated, non-finite or `bool` telemetry block blocks risk-ADDING requests. `reduce_only`,
+# `HALT`, `FLATTEN` and the other exit actions bypass every gate unconditionally. This module's purity
+# test forbids `decimal` and it prices no money, so its overlay stays in float; see the helper docstring
+# for the module-specific telemetry blocks.
+# ===========================================================================
+_W33_N = float  # this module's own numeric convention is float; the overlay stays in it
+
+WAVE33_OVERLAY_SCHEMA = "apex.wave33c.orderbook_microprice_alpha.v1"
+WAVE33_OVERLAY_EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+WAVE33_OVERLAY_LIVE_ORDER_CAPABLE = False
+
+_W33_ZERO = _W33_N("0")
+_W33_ONE = _W33_N("1")
+_W33_HALF = _W33_N("0.5")
+_W33_MAX_AGE_MS = 3_600_000
+_W33_MAX_TS_MS = 253_402_300_799_999  # 9999-12-31T23:59:59.999Z
+_W33_MAX_ABS = _W33_N("1e15")  # bound on any parsed number: keeps later arithmetic from overflowing
+_W33_EXIT_ACTIONS = frozenset({"HALT", "FLATTEN", "REDUCE_ONLY", "REDUCE", "CLOSE", "EXIT"})
+
+
+def _w33_val(value):
+    """Strict finite float or None: `bool`, None, NaN, +/-Inf and non-numeric input all fail closed."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except OverflowError:   # an int beyond float range
+        return None
+    return out if math.isfinite(out) and abs(out) <= _W33_MAX_ABS else None
+
+
+def _w33_get(obj, key, default=None):
+    """Read `key` from a mapping, or the attribute of that name from an object; never raises."""
+    getter = getattr(obj, "get", None)
+    if callable(getter):
+        try:
+            return getter(key, default)
+        except (TypeError, ValueError):
+            return default
+    return getattr(obj, key, default)
+
+
+def _w33_is_map(obj):
+    return callable(getattr(obj, "get", None)) and callable(getattr(obj, "keys", None))
+
+
+def _w33_ts(value):
+    """Strict integer epoch-ms or None (no `bool`, no floats, bounded)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= _W33_MAX_TS_MS else None
+
+
+def _w33_check_age(max_age_ms):
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms <= 0:
+        raise ValueError("max_age_ms must be a positive int (milliseconds)")
+    return max_age_ms
+
+
+def _w33_block(ctx, name, now_ms, max_age_ms, strict, reasons):
+    """The named telemetry block when present and fresh. A stale / future-dated / un-stamped block is a
+    fail-closed reason; a missing one is a reason only under `strict`."""
+    block = _w33_get(ctx, name)
+    tag = name.upper()
+    if block is None:
+        if strict:
+            reasons.append("W33_MISSING_" + tag)
+        return None
+    ts = _w33_ts(_w33_get(block, "ts_ms")) if _w33_is_map(block) else None
+    if ts is None or now_ms is None or ts > now_ms or now_ms - ts > max_age_ms:
+        reasons.append("W33_STALE_OR_INVALID_" + tag)
+        return None
+    return block
+
+
+def _w33_risk_reducing(ctx):
+    """True for `reduce_only=True` (a strict bool) or an exit action: such requests are never gated."""
+    if _w33_get(ctx, "reduce_only") is True:
+        return True
+    action = _w33_get(ctx, "action")
+    return isinstance(action, str) and action.strip().upper() in _W33_EXIT_ACTIONS
+
+
+def _w33_symbol(signal, ctx):
+    for src in (ctx, signal):
+        for key in ("symbol", "pair"):
+            value = _w33_get(src, key)
+            if isinstance(value, str) and value.strip():
+                return value.strip().upper()
+    return None
+
+
+def _w33_safety_vetoes(ctx, symbol, now_ms, max_age_ms, strict):
+    """O4 manipulation-radar self-defence (no hold in an attacked market), Drift hard-block and the
+    Kamino 0 bp flash-fee refusal. Returns fail-closed reasons for a risk-adding request."""
+    reasons = []
+    if strict and symbol is None:
+        reasons.append("W33_MISSING_SYMBOL")
+    o4 = _w33_block(ctx, "o4", now_ms, max_age_ms, strict, reasons)
+    if o4 is not None:
+        symbols = _w33_get(o4, "symbols")
+        if not isinstance(symbols, (list, tuple, set, frozenset)) or not all(isinstance(s, str) for s in symbols):
+            reasons.append("W33_INVALID_O4")
+        elif symbol is not None and symbol in {s.strip().upper() for s in symbols}:
+            reasons.append("W33_O4_APEX_SELF_DEFENCE_NO_HOLD")
+    for key in ("venue", "flash_lender"):
+        name = _w33_get(ctx, key)
+        if isinstance(name, str) and "drift" in name.strip().lower():
+            reasons.append("W33_DRIFT_PROTOCOL_HARD_BLOCKED")
+            break
+    lender = _w33_get(ctx, "flash_lender")
+    if isinstance(lender, str) and "kamino" in lender.strip().lower():
+        fee = _w33_val(_w33_get(ctx, "flash_fee_bp"))
+        if fee is None or fee < _W33_ONE:
+            reasons.append("W33_KAMINO_ZERO_BP_REFUSED")
+    return reasons
+
+
+def _w33_opt(src, key, default):
+    """Optional numeric field: a missing key takes `default`, a present-but-invalid one returns None."""
+    raw = _w33_get(src, key)
+    return default if raw is None else _w33_val(raw)
+
+
+def _w33_result(module, symbol, risk_reducing, reasons, multiplier, components, **extra):
+    """Uniform decision record. Any reason blocks a risk-adding request (size 0); risk reductions pass at 1."""
+    reasons = () if risk_reducing else tuple(dict.fromkeys(reasons))
+    allowed = not reasons
+    if risk_reducing:
+        size = _W33_ONE
+    elif not allowed:
+        size = _W33_ZERO
+    else:
+        size = min(max(multiplier, _W33_ZERO), _W33_ONE)
+    out = {
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "module": module,
+        "execution_mode": WAVE33_OVERLAY_EXECUTION_MODE,
+        "live_order_capable": WAVE33_OVERLAY_LIVE_ORDER_CAPABLE,
+        "symbol": symbol,
+        "risk_reducing": risk_reducing,
+        "allowed": allowed,
+        "size_multiplier": size,
+        "reasons": reasons,
+        "components": components,
+    }
+    out.update(extra)
+    return out
+
+_W33_VPIN_ATTENUATE = _W33_N("0.60")
+_W33_VPIN_VETO = _W33_N("0.80")
+
+
+def _w33_vpin(ctx, now_ms, max_age_ms, strict, reasons):
+    """Information-clock VPIN toxicity gate (`vpin` block, value in [0, 1]) -> (multiplier, vpin):
+    >= 0.60 halves risk, >= 0.80 vetoes."""
+    block = _w33_block(ctx, "vpin", now_ms, max_age_ms, strict, reasons)
+    if block is None:
+        return _W33_ONE, None
+    vpin = _w33_val(_w33_get(block, "vpin"))
+    if vpin is None or not (_W33_ZERO <= vpin <= _W33_ONE):
+        reasons.append("W33_INVALID_VPIN")
+        return _W33_ZERO, None
+    if vpin >= _W33_VPIN_VETO:
+        reasons.append("W33_VPIN_TOXIC_VETO")
+        return _W33_ZERO, vpin
+    return (_W33_HALF if vpin >= _W33_VPIN_ATTENUATE else _W33_ONE), vpin
+
+
+# Base-tier Hyperliquid (maker, taker) fees in bp (docs/GROUND_TRUTH.md section 1.1). HIP-3 standard is
+# 2x core, growth mode removes 90%; spot is 4 / 7 bp.
+_W33_HL_FEE_BP = {
+    "HL_PERP": (_W33_N("1.5"), _W33_N("4.5")),
+    "HL_HIP3_STANDARD": (_W33_N("3"), _W33_N("9")),
+    "HL_HIP3_GROWTH": (_W33_N("0.3"), _W33_N("0.9")),
+    "HL_SPOT": (_W33_N("4"), _W33_N("7")),
+}
+_W33_EDGE_TO_COST = _W33_N("1.65")  # edge must beat 1.65 x round-trip cost (intraday breadth engine's ratio)
+
+
+def _w33_cost_gate(ctx, reasons):
+    """HL cancel-priority ALO cost gate (`cost_gate` config: `market_class`, `route` ALO | TAKER,
+    `slippage_bp`, `adverse_bp`, `cancel_priority_capture` in [0, 1], `edge_to_cost_ratio`). ALO pays maker
+    fees plus the adverse selection the free cancel does not dodge; TAKER pays taker fees and slippage.
+    Returns the cost record or None (absent config, or invalid -> fail-closed reason)."""
+    cfg = _w33_get(ctx, "cost_gate")
+    if cfg is None:
+        return None
+    market = _w33_get(cfg, "market_class")
+    route = _w33_get(cfg, "route", "ALO")
+    market = market.strip().upper() if isinstance(market, str) else None
+    route = route.strip().upper() if isinstance(route, str) else None
+    fees = _W33_HL_FEE_BP.get(market)
+    slip = _w33_opt(cfg, "slippage_bp", _W33_ZERO)
+    adverse = _w33_opt(cfg, "adverse_bp", _W33_ZERO)
+    capture = _w33_opt(cfg, "cancel_priority_capture", _W33_ZERO)
+    ratio = _w33_opt(cfg, "edge_to_cost_ratio", _W33_EDGE_TO_COST)
+    if (
+        fees is None or route not in ("ALO", "TAKER") or slip is None or adverse is None or capture is None
+        or ratio is None or slip < _W33_ZERO or adverse < _W33_ZERO or not (_W33_ZERO <= capture <= _W33_ONE)
+        or ratio <= _W33_ZERO
+    ):
+        reasons.append("W33_INVALID_COST_GATE")
+        return None
+    alo_cost = 2 * fees[0] + adverse * (_W33_ONE - capture)
+    taker_cost = 2 * fees[1] + 2 * slip
+    cost = alo_cost if route == "ALO" else taker_cost
+    return {
+        "market_class": market,
+        "route": route,
+        "alo_round_trip_cost_bp": alo_cost,
+        "taker_round_trip_cost_bp": taker_cost,
+        "round_trip_cost_bp": cost,
+        "edge_to_cost_ratio": ratio,
+        "required_edge_bp": ratio * cost,
+    }
+
+_W33_KYLE_TSTAT_TOXIC = _W33_N("3")  # |t| of Kyle's lambda above which price impact is statistically informed flow
+
+
+def apply_wave33_infra_overlay(signal, context=None, *, strict=False, max_age_ms=_W33_MAX_AGE_MS):
+    """Opt-in Wave 33 overlay for a `MicrostructureState`. Pure and advisory: returns a decision record (it never
+    mutates `signal` and places nothing). Float-only, like the rest of this module.
+
+    `context` keys (optional; bad blocks fail closed, missing ones only under `strict`):
+      * `vpin`: information-clock VPIN (>= 0.60 halves risk, >= 0.80 vetoes). Kyle's lambda from the state itself
+        (t-stat >= 3) halves risk too, and a toxic lambda together with VPIN >= 0.60 vetoes;
+      * `cost_gate`: HL cancel-priority ALO routing. `|microprice_edge_bp|` must beat `edge_to_cost_ratio` x the
+        ALO round-trip cost for `route` to be `"ALO"`; otherwise the route is `"NONE"` and the quote is vetoed.
+        The taker alternative is reported for comparison, never chosen;
+      * `o4`, `venue`, `flash_lender`, `flash_fee_bp`: O4 / Drift / Kamino 0 bp safety vetoes.
+    An invalid or stale state fails closed. `reduce_only=True` or an exit `action` (HALT, FLATTEN, ...) is never
+    gated."""
+    max_age_ms = _w33_check_age(max_age_ms)
+    ctx = {} if context is None else context
+    symbol = _w33_symbol(signal, ctx)
+    if _w33_risk_reducing(ctx):
+        return _w33_result("orderbook_microprice_alpha", symbol, True, (), _W33_ONE, {})
+    now_ms = _w33_ts(_w33_get(ctx, "now_ms"))
+    reasons = _w33_safety_vetoes(ctx, symbol, now_ms, max_age_ms, strict)
+    if _w33_get(signal, "valid") is not True or _w33_get(signal, "is_stale") is not False:
+        reasons.append("W33_STALE_OR_INVALID_MICROSTRUCTURE_STATE")
+    vpin_mult, vpin = _w33_vpin(ctx, now_ms, max_age_ms, strict, reasons)
+    tstat = _w33_val(_w33_get(signal, "kyles_lambda_tstat"))
+    lam = _w33_val(_w33_get(signal, "kyles_lambda"))
+    if tstat is None or lam is None:
+        reasons.append("W33_INVALID_KYLE_LAMBDA")
+        toxic = True
+    else:
+        toxic = lam > _W33_ZERO and tstat >= _W33_KYLE_TSTAT_TOXIC
+    kyle_mult = _W33_HALF if toxic else _W33_ONE
+    if toxic and vpin is not None and vpin >= _W33_VPIN_ATTENUATE:
+        reasons.append("W33_INFORMED_FLOW_VETO")
+    comps = {"vpin": vpin, "kyle_lambda_toxic": toxic}
+    route = "UNGATED"
+    gate = _w33_cost_gate(ctx, reasons)
+    if gate is not None:
+        edge = _w33_val(_w33_get(signal, "microprice_edge_bp"))
+        if edge is None:
+            reasons.append("W33_INVALID_MICROPRICE_EDGE")
+            route = "NONE"
+        else:
+            alo_required = gate["edge_to_cost_ratio"] * gate["alo_round_trip_cost_bp"]
+            route = "ALO" if abs(edge) > alo_required else "NONE"
+            comps["cost_gate"] = {"edge_bp": abs(edge), "alo_required_edge_bp": alo_required,
+                                  "taker_required_edge_bp": gate["edge_to_cost_ratio"] * gate["taker_round_trip_cost_bp"]}
+            if route == "NONE":
+                reasons.append("W33_EDGE_BELOW_ALO_COST")
+    return _w33_result("orderbook_microprice_alpha", symbol, False, reasons, vpin_mult * kyle_mult, comps, route=route)
