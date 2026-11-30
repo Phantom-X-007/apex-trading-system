@@ -8,6 +8,18 @@ Generates:
    rows for `GET /export/monthly_lp_pack.csv` (strictly owner-only, CSV-injection safe).
 
 Strictly read-only, zero secrets, zero raw wallet addresses, zero host paths, RFC-8259 safe.
+
+Wave 41-D additions:
+* Every dynamic string passes ``scrub_text``: ``0x`` addresses/keys are masked (first six + last four, as the portfolio
+  page shows them), and ``state/`` paths, drive-letter paths, home-directory paths and ``<apex>`` roots become
+  ``[path withheld]``. HTML text and CSV cells share the one scrubber.
+* Honest provenance: ``REAL_PC_DATA`` (computed from market data stored on this PC), ``OFFLINE_MODEL`` (deterministic CI
+  benchmark / sample figures, not market data), ``MIXED_REAL_AND_OFFLINE``, ``INSUFFICIENT_DATA`` or ``NOT_ON_DISK``.
+  Neither real-PC nor offline-model figures are live funded trading.
+* A "Causal Out-of-Sample Evidence" card (and ``OOS_EVIDENCE`` CSV rows) built from ``state/max_profit_cherry_pick.json``
+  and ``state/strategy_performance_ledger.json`` through the viewer-safe allowlist loaders in ``apex.app.data``, ONLY when
+  those files are on disk and valid. Nothing is estimated for a missing file; the on-disk NAV curve is sampled (about every
+  ten days), so no monthly return table is printed: months are never interpolated or invented.
 """
 from __future__ import annotations
 
@@ -16,14 +28,33 @@ import hashlib
 import html
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import brand as BR
 
 
+_ADDR_KEY_RE = re.compile(r"0[xX][0-9a-fA-F]{40,}")
+_PATH_TAIL = r"[^\s<>\"']*"
+_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]" + _PATH_TAIL)
+_STATE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])(?:\.{0,2}[\\/])?(?i:state)[\\/]" + _PATH_TAIL)
+_UNIX_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home|root|var|etc|tmp|opt|srv|mnt)/" + _PATH_TAIL)
+_APEX_ROOT_RE = re.compile(r"<apex>" + _PATH_TAIL)
+PATH_WITHHELD = "[path withheld]"
+
+
+def scrub_text(val: Any) -> str:
+    """Text safe for an LP document: 0x addresses/keys masked, internal file paths withheld. Never raises."""
+    text = "" if val is None else str(val)
+    text = _ADDR_KEY_RE.sub(lambda m: m.group(0)[:6] + "…" + m.group(0)[-4:], text)
+    for rx in (_APEX_ROOT_RE, _WIN_PATH_RE, _STATE_PATH_RE, _UNIX_PATH_RE):
+        text = rx.sub(PATH_WITHHELD, text)
+    return text
+
+
 def _esc(val: Any) -> str:
-    return html.escape("" if val is None else str(val), quote=True)
+    return html.escape(scrub_text(val), quote=True)
 
 
 def _fmt_usd(val: Any) -> str:
@@ -57,7 +88,7 @@ def _num(val: Any) -> Optional[float]:
 
 def _txt(val: Any) -> str:
     """CSV cell text for a value that may be absent: absent stays empty, never a placeholder number."""
-    return "" if val is None else str(val)
+    return "" if val is None else scrub_text(val)
 
 
 def _row(section: str, item: str, metric: str, value: Any, provenance: str, audit_hash: Any = "") -> Dict[str, Any]:
@@ -65,11 +96,11 @@ def _row(section: str, item: str, metric: str, value: Any, provenance: str, audi
     v = _txt(value)
     present = v != ""
     return {
-        "section": section,
-        "item": item,
-        "metric": metric,
+        "section": scrub_text(section),
+        "item": scrub_text(item),                      # every text cell goes through the one scrubber, not just the value
+        "metric": scrub_text(metric),
         "value": v,
-        "provenance": provenance if present else "",
+        "provenance": scrub_text(provenance) if present else "",
         "audit_hash": _txt(audit_hash) if present else "",
     }
 
@@ -77,6 +108,117 @@ def _row(section: str, item: str, metric: str, value: Any, provenance: str, audi
 def _forward_book(gm: Dict[str, Any]) -> Dict[str, Any]:
     fpb = gm.get("forward_paper_book")
     return fpb if isinstance(fpb, dict) and fpb.get("available") is True else {}
+
+
+# ------------------------------------------------------------------------------------------------ provenance & OOS evidence
+PROV_REAL_PC = "REAL_PC_DATA"
+PROV_OFFLINE_MODEL = "OFFLINE_MODEL"
+PROV_MIXED = "MIXED_REAL_AND_OFFLINE"
+PROV_INSUFFICIENT = "INSUFFICIENT_DATA"
+PROV_NOT_ON_DISK = "NOT_ON_DISK"
+PROV_UNCLASSIFIED = "UNCLASSIFIED"
+
+_REAL_ORIGINS = frozenset({"LOCAL_REAL_PARQUET", "LOCAL_PARQUET", "local_verified", "live_public"})
+_OFFLINE_ORIGINS = frozenset({"CI_DETERMINISTIC_BENCHMARK", "degraded_clean_ci", "offline_sample"})
+_PROV_TEXT = {
+    PROV_REAL_PC: "computed from market data stored on this PC (paper/shadow, not live funded trading)",
+    PROV_OFFLINE_MODEL: "deterministic offline model or CI benchmark, not market data",
+    PROV_MIXED: "part real-PC data, part offline model",
+    PROV_INSUFFICIENT: "local data was insufficient; figures fail closed",
+    PROV_NOT_ON_DISK: "evidence files are not on disk; nothing is shown or estimated",
+    PROV_UNCLASSIFIED: "data origin could not be classified",
+}
+_OOS_PORTFOLIO_FIELDS = ("portfolio_id", "label", "oos_sharpe", "cagr_pct", "max_dd_pct", "cost_stress_2x_sharpe",
+                         "tradeable_oos_verified", "in_sample_tag", "verdict")
+
+
+def classify_origin(origin: Any) -> str:
+    """Honest provenance class of a snapshot's ``data_origin`` (unknown origins are never promoted to real data)."""
+    o = origin if isinstance(origin, str) else ""
+    if o in _REAL_ORIGINS:
+        return PROV_REAL_PC
+    if o in _OFFLINE_ORIGINS:
+        return PROV_OFFLINE_MODEL
+    if o == "MIXED_LOCAL_REAL_AND_CI_BENCHMARK":
+        return PROV_MIXED
+    if o == "LOCAL_DATA_INSUFFICIENT_FAIL_CLOSED":
+        return PROV_INSUFFICIENT
+    return PROV_UNCLASSIFIED
+
+
+def _combine_provenance(classes: List[str]) -> str:
+    if not classes:
+        return PROV_NOT_ON_DISK
+    uniq = set(classes)
+    if len(uniq) == 1:
+        return classes[0]
+    if uniq <= {PROV_REAL_PC, PROV_OFFLINE_MODEL, PROV_MIXED}:
+        return PROV_MIXED
+    return PROV_UNCLASSIFIED
+
+
+def _iso_from_ms(ms: Any) -> Optional[str]:
+    n = _num(ms)
+    if n is None or n <= 0:
+        return None
+    try:
+        return dt.datetime.fromtimestamp(n / 1000.0, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _collect_oos_evidence(root: Path) -> Dict[str, Any]:
+    """Causal OOS metrics from the two real-data snapshots, via the viewer-safe allowlist loaders; fail-closed.
+
+    Missing, invalid, or live-capable files yield ``available = False`` for that source. Nothing is estimated.
+    """
+    empty_src: Dict[str, Any] = {"available": False, "status": PROV_NOT_ON_DISK}
+    out: Dict[str, Any] = {"available": False, "provenance": PROV_NOT_ON_DISK, "cherry_pick": dict(empty_src), "ledger": dict(empty_src)}
+    try:
+        from . import data as D
+
+        cp = D.max_profit_cherry_pick_snapshot(Path(root) / "state" / "max_profit_cherry_pick.json")
+        sl = D.strategy_performance_ledger_snapshot(Path(root) / "state" / "strategy_performance_ledger.json")
+    except Exception:
+        return out
+
+    classes: List[str] = []
+    if isinstance(cp, dict) and cp.get("available") is True and cp.get("live_order_capable") is False:
+        ports = cp.get("portfolios") if isinstance(cp.get("portfolios"), dict) else {}
+        audit = cp.get("overfit_audit") if isinstance(cp.get("overfit_audit"), dict) else {}
+        win = cp.get("window") if isinstance(cp.get("window"), dict) else {}
+        cls = classify_origin(cp.get("data_origin"))
+        classes.append(cls)
+        out["cherry_pick"] = {
+            "available": True,
+            "status": str(cp.get("status") or ""),
+            "provenance": cls,
+            "data_origin": str(cp.get("data_origin") or ""),
+            "as_of_utc": _iso_from_ms(cp.get("as_of_ms")),
+            "sha12": cp.get("sha12") if cp.get("hashed") is True else None,
+            "window": {k: win.get(k) for k in ("oos_start_utc", "oos_end_utc", "oos_days", "fold_count", "purge_days")},
+            "portfolios": [{k: pf.get(k) for k in _OOS_PORTFOLIO_FIELDS} for pf in ports.values() if isinstance(pf, dict)],
+            "overfit_audit": {k: audit.get(k) for k in ("honest_promotion_verdict", "firm_trial_dsr", "cscv_pbo",
+                                                        "oos_retention_ratio", "effective_trials_total")},
+        }
+    if isinstance(sl, dict) and sl.get("available") is True and sl.get("live_order_capable") is False:
+        summ = sl.get("summary") if isinstance(sl.get("summary"), dict) else {}
+        cls = classify_origin(sl.get("data_origin"))
+        classes.append(cls)
+        out["ledger"] = {
+            "available": True,
+            "status": str(sl.get("status") or ""),
+            "provenance": cls,
+            "data_origin": str(sl.get("data_origin") or ""),
+            "as_of_utc": _iso_from_ms(sl.get("as_of_ms")),
+            "sha12": sl.get("sha12") if sl.get("hashed") is True else None,
+            "row_count": summ.get("row_count"),
+            "rows_with_numeric_sharpe": summ.get("rows_with_numeric_sharpe"),
+            "by_data_provenance": dict(summ.get("by_data_provenance") or {}),
+        }
+    out["available"] = bool(classes)
+    out["provenance"] = _combine_provenance(classes)
+    return out
 
 
 def _collect_lp_snapshot(root: Path) -> Dict[str, Any]:
@@ -92,12 +234,37 @@ def _collect_lp_snapshot(root: Path) -> Dict[str, Any]:
         "statement_period": month_label,
         "brand": br,
         "grand_main": gm,
+        "oos_evidence": _collect_oos_evidence(root),
     }
     digest = hashlib.sha256(
         json.dumps(snap, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     ).hexdigest()
     snap["statement_sha256"] = digest
     return snap
+
+
+def _oos_csv_rows(ev: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """OOS_EVIDENCE accounting rows: one status row, plus metric rows ONLY for data actually on disk."""
+    prov = str(ev.get("provenance") or PROV_NOT_ON_DISK)
+    cp = ev.get("cherry_pick") if isinstance(ev.get("cherry_pick"), dict) else {}
+    rows: List[Dict[str, Any]] = [
+        _row("OOS_EVIDENCE", "Causal OOS evidence files", "Provenance", prov, prov, cp.get("sha12") or ""),
+    ]
+    if cp.get("available") is not True:
+        return rows
+    tag = f"{cp.get('provenance') or PROV_UNCLASSIFIED}:{cp.get('data_origin') or ''}"
+    sha = cp.get("sha12") or ""
+    for pf in cp.get("portfolios") or []:
+        label = str(pf.get("label") or pf.get("portfolio_id") or "")
+        for metric, key in (("OOS Sharpe", "oos_sharpe"), ("CAGR (%)", "cagr_pct"), ("Max DD (%)", "max_dd_pct"),
+                            ("2x-Cost Sharpe", "cost_stress_2x_sharpe")):
+            rows.append(_row("OOS_EVIDENCE", label, metric, pf.get(key), tag, sha))
+        rows.append(_row("OOS_EVIDENCE", label, "Tradeable OOS", "YES" if pf.get("tradeable_oos_verified") is True else "NO", tag, sha))
+    aud = cp.get("overfit_audit") or {}
+    for metric, key in (("Honest promotion verdict", "honest_promotion_verdict"), ("Firm-trial DSR", "firm_trial_dsr"),
+                        ("CSCV PBO", "cscv_pbo"), ("OOS retention vs in-sample oracle", "oos_retention_ratio")):
+        rows.append(_row("OOS_EVIDENCE", "Overfit audit", metric, aud.get(key), tag, sha))
+    return rows
 
 
 def build_monthly_lp_csv_rows(root: Optional[Path] = None) -> List[Dict[str, Any]]:
@@ -161,7 +328,87 @@ def build_monthly_lp_csv_rows(root: Optional[Path] = None) -> List[Dict[str, Any
             str(mvr.get("plan_sha256") or "")[:16],
         ))
 
+    rows.extend(_oos_csv_rows(snap.get("oos_evidence") or {}))
     return rows
+
+
+_DASH = "—"
+
+
+def _fmt_num(val: Any, nd: int = 2) -> str:
+    n = _num(val)
+    return f"{n:.{nd}f}" if n is not None else _DASH
+
+
+def _or_dash(val: Any) -> str:
+    return _esc(val if val is not None and val != "" else _DASH)
+
+
+def _oos_card_html(ev: Dict[str, Any]) -> str:
+    """Card 4: causal OOS evidence from real on-disk snapshots, or an explicit statement that none is on disk."""
+    cp = ev.get("cherry_pick") if isinstance(ev.get("cherry_pick"), dict) else {}
+    sl = ev.get("ledger") if isinstance(ev.get("ledger"), dict) else {}
+    prov = str(ev.get("provenance") or PROV_NOT_ON_DISK)
+    head = f"<h2>4. Causal Out-of-Sample Evidence &middot; Provenance: <span class='mono accent'>{_esc(prov)}</span></h2>"
+    if cp.get("available") is not True and sl.get("available") is not True:
+        return ("<section class='card' data-lp-oos='1'>" + head +
+                "<div class='sub'>Causal out-of-sample evidence files are not on disk for this statement. "
+                "No out-of-sample figures are shown and none are estimated.</div></section>")
+    body = f"<div class='sub'>{_esc(_PROV_TEXT.get(prov, ''))}.</div>"
+    if cp.get("available") is True:
+        win = cp.get("window") or {}
+        body += (
+            "<div class='sub'>Window: "
+            f"{_or_dash(win.get('oos_start_utc'))} to {_or_dash(win.get('oos_end_utc'))} &middot; "
+            f"{_or_dash(win.get('oos_days'))} OOS days &middot; "
+            f"{_or_dash(win.get('fold_count'))} purged walk-forward folds ({_or_dash(win.get('purge_days'))}d embargo) &middot; "
+            f"source {_or_dash(cp.get('data_origin'))} &middot; as of {_or_dash(cp.get('as_of_utc'))} &middot; "
+            f"hash {_or_dash(cp.get('sha12') or 'unhashed')}</div>"
+        )
+        rows = ""
+        for pf in cp.get("portfolios") or []:
+            if pf.get("in_sample_tag"):
+                tradeable = "NO: in-sample upper bound"
+            else:
+                tradeable = "YES" if pf.get("tradeable_oos_verified") is True else "NO"
+            dd = _num(pf.get("max_dd_pct"))
+            dd_disp = ("-" + _fmt_pct(dd, signed=False)) if dd is not None else _DASH
+            rows += (
+                f"<tr><td><b>{_esc(pf.get('label') or pf.get('portfolio_id'))}</b></td>"
+                f"<td class='n'>{_fmt_num(pf.get('oos_sharpe'), 2)}</td>"
+                f"<td class='n'>{_fmt_pct(pf.get('cagr_pct'))}</td>"
+                f"<td class='n'>{_esc(dd_disp)}</td>"
+                f"<td class='n'>{_fmt_num(pf.get('cost_stress_2x_sharpe'), 2)}</td>"
+                f"<td class='n mono'>{_esc(tradeable)}</td>"
+                f"<td class='n mono'>{_or_dash(pf.get('verdict'))}</td></tr>"
+            )
+        body += (
+            "<table><thead><tr><th>Portfolio</th><th class='n'>OOS Sharpe</th><th class='n'>CAGR</th><th class='n'>Max DD</th>"
+            "<th class='n'>2x-Cost Sharpe</th><th class='n'>Tradeable OOS</th><th class='n'>Verdict</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table>"
+        )
+        aud = cp.get("overfit_audit") or {}
+        body += (
+            "<div class='sub'>Overfit audit: "
+            f"{_or_dash(aud.get('honest_promotion_verdict'))} &middot; firm-trial DSR {_fmt_num(aud.get('firm_trial_dsr'), 4)} "
+            f"&middot; CSCV PBO {_fmt_num(aud.get('cscv_pbo'), 4)} &middot; OOS retention vs in-sample oracle "
+            f"{_fmt_num(aud.get('oos_retention_ratio'), 4)} &middot; {_or_dash(aud.get('effective_trials_total'))} effective trials</div>"
+        )
+    if sl.get("available") is True:
+        prov_mix = ", ".join(f"{k} {v}" for k, v in sorted((sl.get("by_data_provenance") or {}).items()))
+        body += (
+            "<div class='sub'>Strategy performance ledger: "
+            f"{_or_dash(sl.get('row_count'))} rows, {_or_dash(sl.get('rows_with_numeric_sharpe'))} with a numeric Sharpe &middot; "
+            f"source {_or_dash(sl.get('data_origin'))} &middot; as of {_or_dash(sl.get('as_of_utc'))} &middot; "
+            f"hash {_or_dash(sl.get('sha12') or 'unhashed')}"
+            + (f" &middot; rows by provenance: {_esc(prov_mix)}" if prov_mix else "")
+            + "</div>"
+        )
+    body += (
+        "<div class='sub'>No monthly return table is printed: the on-disk NAV curves are sampled (about every ten days), "
+        "so month boundaries would have to be interpolated. Months without data are left blank, never filled in.</div>"
+    )
+    return "<section class='card' data-lp-oos='1'>" + head + body + "</section>"
 
 
 def render_monthly_lp_html(root: Optional[Path] = None) -> str:
@@ -182,6 +429,10 @@ def render_monthly_lp_html(root: Optional[Path] = None) -> str:
     period = _esc(snap["statement_period"])
     gen_utc = _esc(snap["generated_utc"])
     stmt_hash = _esc(snap["statement_sha256"])
+    ev = snap.get("oos_evidence") if isinstance(snap.get("oos_evidence"), dict) else {}
+    ev_prov = str(ev.get("provenance") or PROV_NOT_ON_DISK)
+    study_real = vs.get("real_historical_market_data") is True
+    study_origin_note = "no-mid-fill simulation on real-PC data" if study_real else "no-mid-fill simulation, data origin not confirmed as real-PC"
 
     stacks_rows = ""
     for st in (ims.get("stacks") or []):
@@ -312,13 +563,14 @@ def render_monthly_lp_html(root: Optional[Path] = None) -> str:
       <div>Generated: {gen_utc}</div>
       <div>Provenance: {_esc(gm.get('provenance_tier', 'PAPER_SHADOW_ONLY'))}</div>
       <div>Mainnet: {_esc(mainnet_disp)}</div>
+      <div>Data provenance: {_esc(ev_prov)} (OOS files) · study: {_esc(PROV_REAL_PC if study_real else PROV_UNCLASSIFIED)}</div>
       <div style="margin-top:8px"><button class="print-btn" onclick="window.print()">Print / Save PDF</button></div>
     </div>
   </header>
 
   <section class="kpis">
     <div class="kpi"><div class="lbl">Forward Paper NAV</div><div class="val accent">{_esc(nav_disp)}</div><div class="note">{_esc(nav_note)}</div></div>
-    <div class="kpi"><div class="lbl">Simulated Study CAGR (Paper)</div><div class="val">{_esc(cagr_disp)}</div><div class="note">{_esc(vs.get('days') if vs.get('days') is not None else '—')}d no-mid-fill simulation on real-PC data</div></div>
+    <div class="kpi"><div class="lbl">Simulated Study CAGR (Paper)</div><div class="val">{_esc(cagr_disp)}</div><div class="note">{_esc(vs.get('days') if vs.get('days') is not None else '—')}d {_esc(study_origin_note)}</div></div>
     <div class="kpi"><div class="lbl">Sharpe / OOS / Max DD (Simulated)</div><div class="val">{_esc(sr_disp)}</div><div class="note">Max DD {_esc(dd_disp)} · simulated study</div></div>
     <div class="kpi"><div class="lbl">Same-Account Netting</div><div class="val up">{_esc(net_disp)}</div><div class="note">{_esc(net.get('gross_leverage_unnetted', '—'))}x &rarr; {_esc(net.get('net_leverage_market', '—'))}x net</div></div>
   </section>
@@ -347,9 +599,11 @@ def render_monthly_lp_html(root: Optional[Path] = None) -> str:
     </table>
   </section>
 
+  {_oos_card_html(ev)}
+
   <footer class="disc">
     <b>Cryptographic Attestation &amp; Provenance Notice:</b> Statement SHA-256: <span class="mono">{stmt_hash}</span> · Forward Ledger Head: <span class="mono">{_esc(ft.get('ledger_head_sha16') or 'uninitialized')}</span>.<br>
-    All figures above strictly distinguish simulated (paper) studies on real-PC data and on-disk forward paper books (`PAPER_SHADOW_ONLY`, `live_order_capable = false`) from live funded trading. Past simulated or paper performance is not indicative of future results. Zero private keys, account addresses, or sensitive operational secrets are embedded in this document.
+    All figures above strictly distinguish simulated (paper) studies and on-disk forward paper books (`PAPER_SHADOW_ONLY`, `live_order_capable = false`) from live funded trading. REAL_PC_DATA means computed from market data stored on this PC; OFFLINE_MODEL means a deterministic offline benchmark that is not market data; neither is live funded trading. Past simulated or paper performance is not indicative of future results. Zero private keys, account addresses, or sensitive operational secrets are embedded in this document.
   </footer>
 </div>
 </body>

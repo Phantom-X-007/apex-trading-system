@@ -27,7 +27,14 @@ Security & safety guarantees (pure stdlib, strictly read-only, zero secret leaka
    Transient ``502`` / ``503`` / ``504`` responses are retried deterministically using
    exponential backoff (injectable ``sleep`` and ``opener`` for 100% offline testing).
    Every JSON and HTML payload is schema-validated before being returned.
-5. Injection-proof white-label tenant packaging:
+5. Edition 3 ``APEX TERMINAL`` licensee firewall (Wave 41-D):
+   ``TerminalEditionClient`` checks every request path BEFORE a socket is opened. Owner routes
+   (``/api/admin/*``, ``/api/controls``, ``/api/phone``, ``/api/logs``, ``/api/audit``, ``/api/services`` ...)
+   and everything outside ``LICENSED_TERMINAL_ENDPOINTS`` raise ``PermissionError`` (default deny, escapes and
+   traversal normalised first). Its licensed reads are live candles, L2 depth + server-side microstructure,
+   24 h movers, the options vol surface and the public USD rate map; ``estimate_execution_algo`` is an offline
+   6-algo cost MODEL (TWAP/VWAP/IS/POV/ICEBERG/SOR) that sends nothing.
+6. Injection-proof white-label tenant packaging:
    ``generate_tenant_bundle`` validates themes and hex-only CSS custom properties via
    ``apex.app.licensing``, validates commercial tiers against ``apex.app.licensing.TIERS``,
    rejects XSS/HTML/URLs/``0x`` wallet addresses in brand strings, and emits a JSON-safe
@@ -51,7 +58,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from . import brand as BR
 from . import licensing as LIC
 
-SDK_VERSION = "1.0.0"
+SDK_VERSION = "1.1.0"
 RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
 ALLOWED_INTERVALS: Tuple[str, ...] = ("15m", "1h", "4h", "1d")
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB hard ceiling on any response body
@@ -809,6 +816,440 @@ class ApexTerminalClient:
         }
 
 
+# --------------------------------------------------------------------------- Edition 3 "APEX TERMINAL" licensee client
+# Owner-only (or write) routes a licensed Terminal client must never reach. Matched on whole path segments after
+# normalisation, so "/api/logs" also refuses "/api/logs/x" and "/API/%4Cogs" but not "/api/logsx".
+OWNER_ONLY_PATH_PREFIXES: Tuple[str, ...] = (
+    "/api/admin",
+    "/api/controls",
+    "/api/control",
+    "/api/pods",
+    "/api/phone",
+    "/api/logs",
+    "/api/log",
+    "/api/audit",
+    "/api/services",
+    "/api/docs",
+    "/api/doc",
+    "/api/latency",
+    "/api/account",
+    "/api/testnet",
+    "/api/mainnet",
+    "/api/desk",
+    "/api/runner",
+    "/api/runners",
+    "/api/portfolio",
+    "/api/liquidity",
+    "/api/builder",
+)
+
+# The only routes a Terminal licensee's client may call. Anything else is refused before a socket is opened.
+LICENSED_TERMINAL_ENDPOINTS: Tuple[str, ...] = (
+    "/api/ping",       # public health
+    "/api/candles",    # live OHLCV candles
+    "/api/depth",      # L2 depth + server-side microstructure
+    "/api/stream",     # one public snapshot (?once=1): only its 24 h movers are returned
+    "/api/options",    # options vol surface
+    "/api/apex2",      # carries the public USD rate map: only that subtree is returned
+)
+
+_MAX_PATH_DECODE_ROUNDS = 3
+_SAFE_PATH_RE = re.compile(r"^/[a-z0-9_./-]*$")
+
+
+class LicensedEndpointError(PermissionError):
+    """Raised before any network I/O when a Terminal licensee's client is pointed at a route it may not use."""
+
+    def __init__(self, path: str, reason: str) -> None:
+        self.path = path
+        self.reason = reason
+        super().__init__(f"endpoint {path!r} refused for APEX TERMINAL licensee: {reason}")
+
+
+def _normalise_request_path(path: Any) -> str:
+    """Canonical lower-case path of a request target for firewall matching (query/fragment dropped, escapes decoded)."""
+    if not isinstance(path, str) or not path:
+        raise LicensedEndpointError(str(path)[:80], "endpoint path must be a non-empty string")
+    raw = path.split("#", 1)[0].split("?", 1)[0]
+    decoded = raw
+    for _ in range(_MAX_PATH_DECODE_ROUNDS):
+        nxt = urllib.parse.unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if _CONTROL_CHAR_RE.search(decoded) or "\\" in decoded or ";" in decoded:
+        raise LicensedEndpointError(raw[:80], "endpoint path contains control, backslash or parameter characters")
+    segments = decoded.lower().split("/")
+    if ".." in segments or "." in segments:
+        raise LicensedEndpointError(raw[:80], "endpoint path must not contain traversal segments")
+    canon = "/" + "/".join(s for s in segments if s)
+    if not _SAFE_PATH_RE.fullmatch(canon):
+        raise LicensedEndpointError(raw[:80], "endpoint path contains characters outside the licensed alphabet")
+    return canon
+
+
+def _path_matches(canon: str, prefix: str) -> bool:
+    return canon == prefix or canon.startswith(prefix + "/")
+
+
+def check_licensed_endpoint(path: Any) -> str:
+    """Return the canonical path if a Terminal licensee may call it; raise ``PermissionError`` otherwise.
+
+    Owner routes (``/api/admin/*``, ``/api/controls``, ``/api/phone``, ``/api/logs``, ``/api/audit``,
+    ``/api/services`` ...) get an explicit owner-only refusal; every other route outside
+    ``LICENSED_TERMINAL_ENDPOINTS`` is refused as unlicensed (default deny).
+    """
+    canon = _normalise_request_path(path)
+    for prefix in OWNER_ONLY_PATH_PREFIXES:
+        if _path_matches(canon, prefix):
+            raise LicensedEndpointError(canon, "owner-only route: never available to licensee clients")
+    if canon not in LICENSED_TERMINAL_ENDPOINTS:
+        raise LicensedEndpointError(canon, "not in the APEX TERMINAL licensed endpoint allowlist")
+    return canon
+
+
+# --- Client-side execution-cost model (mirrors static/v2/edition_studio.js computeAlgoPlan; a MODEL, never a quote).
+_ALGO_MODEL: Dict[str, Dict[str, Any]] = {
+    "twap": {"code": "TWAP", "impact": 1.0, "maker": 0.55},
+    "vwap": {"code": "VWAP", "impact": 0.92, "maker": 0.55},
+    "is": {"code": "IS", "impact": 0.88, "maker": 0.35},
+    "pov": {"code": "POV", "impact": 0.95, "maker": 0.45},
+    "iceberg": {"code": "ICEBERG", "impact": 0.85, "maker": 0.8},
+    "sor": {"code": "SOR", "impact": 0.78, "maker": 0.6},
+}
+ALGO_IDS: Tuple[str, ...] = tuple(_ALGO_MODEL)
+_ASSET_MODEL: Dict[str, Dict[str, float]] = {
+    "BTC": {"adv_usd": 20e9, "sigma_daily_bps": 250.0, "half_spread_bps": 0.5},
+    "ETH": {"adv_usd": 10e9, "sigma_daily_bps": 330.0, "half_spread_bps": 0.7},
+    "SOL": {"adv_usd": 3e9, "sigma_daily_bps": 450.0, "half_spread_bps": 1.2},
+    "HYPE": {"adv_usd": 0.6e9, "sigma_daily_bps": 600.0, "half_spread_bps": 2.0},
+}
+_URGENCY_MODEL: Dict[str, Dict[str, float]] = {
+    "passive": {"impact": 0.8, "maker_adj": 0.2, "kappa": 1.0},
+    "balanced": {"impact": 1.0, "maker_adj": 0.0, "kappa": 2.0},
+    "aggressive": {"impact": 1.35, "maker_adj": -0.25, "kappa": 3.5},
+}
+_SOR_VENUES: Tuple[Tuple[str, str, float, float], ...] = (
+    ("hyperliquid", "Hyperliquid", 4.5, 1.5),
+    ("bybit", "Bybit", 5.5, 2.0),
+    ("okx", "OKX", 5.0, 2.0),
+    ("binance", "Binance", 5.0, 2.0),
+    ("coinbase", "Coinbase Intl", 4.0, 0.0),
+)
+_SOR_DEPTH: Dict[str, Dict[str, float]] = {
+    "BTC": {"hyperliquid": 0.24, "bybit": 0.2, "okx": 0.16, "binance": 0.3, "coinbase": 0.1},
+    "ETH": {"hyperliquid": 0.22, "bybit": 0.2, "okx": 0.17, "binance": 0.31, "coinbase": 0.1},
+    "SOL": {"hyperliquid": 0.26, "bybit": 0.2, "okx": 0.15, "binance": 0.3, "coinbase": 0.09},
+    "HYPE": {"hyperliquid": 0.62, "bybit": 0.14, "okx": 0.1, "binance": 0.14, "coinbase": 0.0},
+}
+_HL_BASE_TAKER_BP = 4.5
+_HL_BASE_MAKER_BP = 1.5
+_ALGO_ETA = 0.1
+_ALGO_NOTIONAL_MIN_USD = 10_000.0
+_ALGO_NOTIONAL_MAX_USD = 25_000_000.0
+_ALGO_HORIZON_MAX_MIN = 7 * 1440.0
+# (minutes, slices): the browser's 15m / 1h / 4h / 1d horizons; other horizons interpolate on log-minutes.
+_HORIZON_SLICE_ANCHORS: Tuple[Tuple[float, int], ...] = ((15.0, 6), (60.0, 12), (240.0, 16), (1440.0, 24))
+MODEL_PROVENANCE = "MODEL_ESTIMATE_NOT_A_QUOTE"
+
+
+def _js_round(value: float, digits: int) -> float:
+    """``Math.round(n * 10**d) / 10**d`` as the browser computes it (halves round toward +infinity)."""
+    f = 10.0 ** digits
+    return math.floor(value * f + 0.5) / f
+
+
+def _slices_for_horizon(horizon_min: float) -> int:
+    pts = _HORIZON_SLICE_ANCHORS
+    if horizon_min <= pts[0][0]:
+        return pts[0][1]
+    if horizon_min >= pts[-1][0]:
+        return pts[-1][1]
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if x0 <= horizon_min <= x1:
+            frac = (math.log(horizon_min) - math.log(x0)) / (math.log(x1) - math.log(x0))
+            return int(math.floor(y0 + frac * (y1 - y0) + 0.5))
+    return pts[-1][1]  # pragma: no cover - unreachable: the anchors cover the range
+
+
+def _algo_schedule_weights(algo: str, kappa: float, n: int) -> List[float]:
+    weights: List[float] = []
+    for i in range(n):
+        x = (i + 0.5) / n
+        u = (2.0 * x - 1.0) ** 2
+        if algo == "vwap":
+            v = 0.62 + 1.25 * u
+        elif algo == "is":
+            v = math.exp(-kappa * x)
+        elif algo == "pov":
+            v = 0.7 + 0.9 * u + 0.12 * math.sin(6.0 * math.pi * x)
+        elif algo == "iceberg":
+            v = 1.0 if i % 2 == 0 else 0.82
+        elif algo == "sor":
+            v = 1.12 - 0.24 * x
+        else:
+            v = 1.0
+        weights.append(v)
+    total = sum(weights)
+    return [v / total for v in weights]
+
+
+def _sor_split(asset: str) -> List[Dict[str, Any]]:
+    depth = _SOR_DEPTH.get(asset, _SOR_DEPTH["BTC"])
+    rows = [
+        {"id": vid, "name": name, "weight": depth.get(vid, 0.0), "taker_bp": taker, "maker_bp": maker}
+        for vid, name, taker, maker in _SOR_VENUES
+    ]
+    total = sum(r["weight"] for r in rows) or 1.0
+    for r in rows:
+        r["weight"] = r["weight"] / total
+    return rows
+
+
+def estimate_execution_algo(
+    algo: str,
+    notional_usd: float,
+    urgency: str = "balanced",
+    horizon_min: float = 60.0,
+    asset: str = "BTC",
+) -> Dict[str, Any]:
+    """Deterministic client-side cost estimate for one parent order: TWAP, VWAP, IS, POV, ICEBERG or SOR.
+
+    A pure MODEL (square-root temporary impact + linear permanent impact + maker/taker fee mix + half-spread),
+    identical to the browser's execution-algo workbench for its 15m/1h/4h/1d horizons. It reads no network, no
+    book and no account, sends no order, and every result is labelled ``MODEL_ESTIMATE_NOT_A_QUOTE``.
+
+    Raises ``ValueError`` for an unknown algo/urgency/asset, a non-finite or out-of-range notional
+    (10,000 - 25,000,000 USD) or horizon (0 - 7 days): it refuses rather than silently clamping.
+    """
+    if not isinstance(algo, str) or algo.strip().lower() not in _ALGO_MODEL:
+        raise ValueError(f"unknown algo {algo!r}; expected one of {', '.join(c['code'] for c in _ALGO_MODEL.values())}")
+    algo_id = algo.strip().lower()
+    if not isinstance(urgency, str) or urgency.strip().lower() not in _URGENCY_MODEL:
+        raise ValueError(f"unknown urgency {urgency!r}; expected one of {', '.join(_URGENCY_MODEL)}")
+    urgency_id = urgency.strip().lower()
+    if not isinstance(asset, str) or asset.strip().upper() not in _ASSET_MODEL:
+        raise ValueError(f"unknown asset {asset!r}; the model covers {', '.join(_ASSET_MODEL)}")
+    asset_id = asset.strip().upper()
+    if not _is_finite_number(notional_usd) or not (_ALGO_NOTIONAL_MIN_USD <= float(notional_usd) <= _ALGO_NOTIONAL_MAX_USD):
+        raise ValueError(
+            f"notional_usd must be a finite number between {_ALGO_NOTIONAL_MIN_USD:,.0f} and {_ALGO_NOTIONAL_MAX_USD:,.0f}"
+        )
+    if not _is_finite_number(horizon_min) or not (0.0 < float(horizon_min) <= _ALGO_HORIZON_MAX_MIN):
+        raise ValueError(f"horizon_min must be a finite number of minutes in (0, {_ALGO_HORIZON_MAX_MIN:.0f}]")
+
+    q = float(notional_usd)
+    h_min = float(horizon_min)
+    a = _ALGO_MODEL[algo_id]
+    m = _ASSET_MODEL[asset_id]
+    u = _URGENCY_MODEL[urgency_id]
+    days = h_min / 1440.0
+    n_slices = _slices_for_horizon(h_min)
+
+    part_raw = q / (m["adv_usd"] * days)
+    part = min(1.0, part_raw)
+    perm = 0.3 * m["sigma_daily_bps"] * (q / m["adv_usd"])
+    temp = _ALGO_ETA * m["sigma_daily_bps"] * math.sqrt(part) * a["impact"] * u["impact"]
+    impact = temp + perm
+    maker_share = min(0.95, max(0.05, a["maker"] + u["maker_adj"]))
+    split = _sor_split(asset_id)
+    taker_bp, maker_bp = _HL_BASE_TAKER_BP, _HL_BASE_MAKER_BP
+    if algo_id == "sor":
+        taker_bp = sum(r["weight"] * r["taker_bp"] for r in split)
+        maker_bp = sum(r["weight"] * r["maker_bp"] for r in split)
+    fee = maker_share * maker_bp + (1.0 - maker_share) * taker_bp
+    spread_cost = m["half_spread_bps"] * (1.0 - maker_share)
+    total = impact + fee + spread_cost
+    sweep_part = min(1.0, q / (m["adv_usd"] * (5.0 / 1440.0)))
+    sweep_impact = _ALGO_ETA * m["sigma_daily_bps"] * math.sqrt(sweep_part) * _URGENCY_MODEL["aggressive"]["impact"] + perm
+    sweep = sweep_impact + _HL_BASE_TAKER_BP + m["half_spread_bps"]
+    savings = sweep - total
+    timing = m["sigma_daily_bps"] * math.sqrt(days / 3.0) * (0.7 if algo_id == "is" else 1.0)
+
+    weights = _algo_schedule_weights(algo_id, u["kappa"], n_slices)
+    cum = 0.0
+    slices: List[Dict[str, Any]] = []
+    for i, w in enumerate(weights):
+        cum += w
+        slices.append(
+            {
+                "index": i + 1,
+                "weight": _js_round(w, 6),
+                "cumulative": _js_round(min(1.0, cum), 6),
+                "notional_usd": _js_round(q * w, 2),
+            }
+        )
+
+    return {
+        "provenance": MODEL_PROVENANCE,
+        "order_capable": False,
+        "inputs": {
+            "algo": a["code"],
+            "notional_usd": q,
+            "urgency": urgency_id,
+            "horizon_min": h_min,
+            "asset": asset_id,
+        },
+        "participation_pct": _js_round(part * 100.0, 4),
+        "participation_capped": part_raw > 1.0,
+        "maker_share_pct": _js_round(maker_share * 100.0, 2),
+        "impact_bps": _js_round(impact, 4),
+        "fee_bps": _js_round(fee, 4),
+        "spread_cost_bps": _js_round(spread_cost, 4),
+        "total_cost_bps": _js_round(total, 4),
+        "total_cost_usd": _js_round(q * total / 1e4, 2),
+        "sweep_cost_bps": _js_round(sweep, 4),
+        "savings_bps": _js_round(savings, 4),
+        "savings_usd": _js_round(q * savings / 1e4, 2),
+        "timing_risk_bps": _js_round(timing, 4),
+        "slices": slices,
+        "sor_split": [{"id": r["id"], "name": r["name"], "weight_pct": _js_round(r["weight"] * 100.0, 2)} for r in split],
+    }
+
+
+def _validate_mover_rows(rows: Any, side: str, endpoint: str) -> List[Dict[str, Any]]:
+    if not isinstance(rows, list):
+        raise ApexClientError(f"invalid {endpoint} schema: movers24.{side} must be a list", status_code=200, endpoint=endpoint)
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("coin"), str)
+            or not all(_is_finite_number(row.get(k)) for k in ("ch", "px", "vol"))
+        ):
+            raise ApexClientError(
+                f"invalid {endpoint} schema: malformed mover row in movers24.{side}", status_code=200, endpoint=endpoint
+            )
+        out.append({"coin": row["coin"], "ch": float(row["ch"]), "px": float(row["px"]), "vol": float(row["vol"])})
+    return out
+
+
+def _resolve_rate_map(page: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """The public USD rate map inside an ``/api/apex2`` page (same lookup order as the browser's pickSnap), or None."""
+    def _obj(v: Any) -> Dict[str, Any]:
+        return v if isinstance(v, dict) else {}
+
+    iw = _obj(page.get("intel_workbench"))
+    pools: List[Dict[str, Any]] = [
+        page,
+        iw,
+        _obj(iw.get("intel_summary")),
+        _obj(page.get("intel_summary")),
+        _obj(page.get("overview")),
+    ]
+    for holder in (page.get("master_desks_board"), _obj(iw.get("intel_summary")).get("master_desks_board"), iw.get("master_desks_board")):
+        if isinstance(holder, dict):
+            pools.append(holder)
+            break
+    for pool in pools:
+        rm = pool.get("usd_rate_map")
+        if isinstance(rm, dict):
+            return rm
+    return None
+
+
+class TerminalEditionClient(ApexTerminalClient):
+    """Read-only client for Edition 3 ``APEX TERMINAL`` licensees (commercial-safe endpoints only).
+
+    Everything ``ApexTerminalClient`` guarantees still holds (GET only, loopback-or-HTTPS, no redirects, token
+    redaction, bounded responses). On top of that every request path goes through an IP firewall BEFORE any socket
+    is opened: owner routes (``/api/admin/*``, ``/api/controls``, ``/api/phone``, ``/api/logs``, ``/api/audit``,
+    ``/api/services`` ...) and anything outside ``LICENSED_TERMINAL_ENDPOINTS`` raise ``PermissionError``.
+
+    Licensed surface: live candles, L2 depth with server-side microstructure, 24 h market movers, the options vol
+    surface, the public USD rate map, and the offline ``estimate_execution_algo`` cost model. The LP tear sheet,
+    ledger snapshot and full terminal page are LP/owner surfaces and are refused here.
+    """
+
+    EDITION: str = "terminal"
+    EDITION_NAME: str = "APEX TERMINAL"
+
+    # ------------------------------------------------------------------ firewall
+    @classmethod
+    def licensed_endpoints(cls) -> Tuple[str, ...]:
+        return LICENSED_TERMINAL_ENDPOINTS
+
+    @staticmethod
+    def check_endpoint(path: Any) -> str:
+        """Canonical path if licensed, else ``PermissionError`` (see ``check_licensed_endpoint``)."""
+        return check_licensed_endpoint(path)
+
+    def _get_bytes(self, path: str, **kwargs: Any) -> Tuple[int, Dict[str, str], bytes]:  # type: ignore[override]
+        check_licensed_endpoint(path)
+        return super()._get_bytes(path, **kwargs)
+
+    # LP / owner surfaces that the inherited base class exposes: closed for licensee clients.
+    def get_page(self) -> Dict[str, Any]:
+        raise LicensedEndpointError("/api/apex2", "the full terminal page is not a licensee surface; use the typed helpers")
+
+    def get_tearsheet_html(self) -> str:
+        raise LicensedEndpointError("/tearsheet.html", "the LP tear sheet is an LP/owner surface")
+
+    def get_ledger_snapshot(self) -> Dict[str, Any]:
+        raise LicensedEndpointError("/api/apex2", "the forward ledger snapshot is an LP/owner surface")
+
+    # ------------------------------------------------------------------ licensed reads
+    def get_depth(self, coin: str) -> Dict[str, Any]:
+        """``/api/depth`` payload (schema-validated by the base class) plus a top-level ``microstructure`` block."""
+        from . import orderbook_depth as OD
+
+        data = super().get_depth(coin)
+        return {**data, "microstructure": OD.depth_payload_microstructure(data)}
+
+    def get_microstructure(self, coin: str) -> Dict[str, Any]:
+        """Server-side L2 microstructure (microprice, skew bp, imbalance, +-25 bp USD depth, walls) for one coin."""
+        return self.get_depth(coin)["microstructure"]
+
+    def get_market_movers(self) -> Dict[str, Any]:
+        """The public 24 h top movers from ``/api/stream?once=1``; nothing else in that snapshot is returned."""
+        endpoint = "/api/stream"
+        snap = self._get_json(endpoint, query={"once": "1"}, require_auth=True)
+        mv = snap.get("movers24")
+        if not isinstance(mv, dict):
+            raise self._error("invalid /api/stream schema: missing object 'movers24'", status_code=200, endpoint=endpoint)
+        of = mv.get("of")
+        if isinstance(of, bool) or not isinstance(of, int) or of < 0:
+            raise self._error("invalid /api/stream schema: movers24.of must be a non-negative integer", status_code=200, endpoint=endpoint)
+        try:
+            up = _validate_mover_rows(mv.get("up"), "up", endpoint)
+            down = _validate_mover_rows(mv.get("down"), "down", endpoint)
+        except ApexClientError as exc:
+            raise self._error(exc.message, status_code=200, endpoint=endpoint) from None
+        return {"up": up, "down": down, "of": of}
+
+    def get_options_surface(self) -> Dict[str, Any]:
+        """The options vol-surface payload from ``/api/options`` (a paper/shadow research surface, never order-capable)."""
+        data = self._get_json("/api/options", require_auth=True)
+        if data.get("live_order_capable") is True:
+            raise self._error("refusing /api/options payload that claims live order capability", status_code=200, endpoint="/api/options")
+        return data
+
+    def get_usd_rate_map(self) -> Dict[str, Any]:
+        """The public USD rate map (cheapest borrow, best yield, per-venue rows) out of ``/api/apex2``.
+
+        ``available`` is False when the feed is not in the payload (offline feed); the rest of the page is discarded.
+        """
+        page = self._get_json("/api/apex2", require_auth=True)
+        rm = _resolve_rate_map(page)
+        if rm is None:
+            return {"available": False, "status": "MISSING", "rows": []}
+        rows = rm.get("rows", [])
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise self._error("invalid usd_rate_map schema: 'rows' must be a list of objects", status_code=200, endpoint="/api/apex2")
+        return {**rm, "available": True, "rows": rows}
+
+    @staticmethod
+    def estimate_execution_algo(
+        algo: str,
+        notional_usd: float,
+        urgency: str = "balanced",
+        horizon_min: float = 60.0,
+        asset: str = "BTC",
+    ) -> Dict[str, Any]:
+        """Offline 6-algo cost model (TWAP/VWAP/IS/POV/ICEBERG/SOR); see module-level ``estimate_execution_algo``."""
+        return estimate_execution_algo(algo, notional_usd, urgency, horizon_min, asset)
+
+
 # --------------------------------------------------------------------------- Commercial white-label tenant generator
 def _validate_brand_string(field_name: str, value: Any, *, max_len: int) -> str:
     """Strictly validate a white-label brand string, rejecting XSS, URLs, and 0x addresses."""
@@ -1039,13 +1480,21 @@ def generate_tenant_bundle(
 
 
 __all__ = [
+    "ALGO_IDS",
     "ALLOWED_INTERVALS",
     "ApexClientConfig",
     "ApexClientError",
     "ApexTerminalClient",
+    "LICENSED_TERMINAL_ENDPOINTS",
+    "LicensedEndpointError",
     "MAX_RESPONSE_BYTES",
+    "MODEL_PROVENANCE",
+    "OWNER_ONLY_PATH_PREFIXES",
     "RETRYABLE_STATUS_CODES",
     "SDK_VERSION",
+    "TerminalEditionClient",
+    "check_licensed_endpoint",
+    "estimate_execution_algo",
     "generate_tenant_bundle",
     "redact_token",
     "validate_base_url",
