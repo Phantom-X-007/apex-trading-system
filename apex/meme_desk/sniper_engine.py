@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
+from typing import Mapping, Sequence
 
+import apex.meme_desk as _desk
 from apex.meme_shield import (
     D, ZERO, Authority, Buy, Holders, Instrument, Observation, Sell, ShieldSnapshot, Stamp,
-    evaluate_exit_triggers, evaluate_fast_gate, factory_identities, number, require_causal,
+    digest, evaluate_exit_triggers, evaluate_fast_gate, factory_identities, number, require_causal,
 )
+
+WAVE33_DESK_FUSED = True  # Wave 33-G opt-in cross-fusion (apply_wave33_desk_fusion); legacy paths unchanged
 
 LAUNCHPADS = frozenset({
     ("solana", "pump.fun"), ("solana", "letsbonk"),
@@ -211,3 +215,208 @@ def exit_ladder(
     if signal.strategy == "M4" and mark <= peak * D(".65"):
         return ExitAction(D(1), "trailing_stop", peak)
     return ExitAction(ZERO, "hold", peak)
+
+
+# Wave 33-G desk fusion: core_bridge Rust speed stack (Meme Shield + Jito EV) with an exact
+# local twin, Jito-leader-only bundles, Drift hard-block and a strict disarmed assertion.
+WAVE33_FUSION_SCHEMA = "apex.meme_desk.sniper_engine.wave33g_fusion.v1"
+LAMPORTS_PER_SOL = 1_000_000_000
+W33_DRIFT_PROGRAM_ID = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_W33_DRIFT_TOKENS = frozenset({"drift", "driftv2", "driftprotocol"})
+_W33_RISK_REDUCTION_ACTIONS = frozenset({
+    "HALT", "FLATTEN", "REDUCE", "REDUCE_ONLY", "CLOSE", "EMERGENCY_CLOSE", "DELEVER", "CUT",
+})
+# Exact twin of the apex/core_bridge.py speed-stack contract (speed_stack.rs CONTRACT_VERSION 2).
+W33_MAX_TOP10_BPS = 3_000
+W33_MAX_DEV_HOLD_BPS = 2_000
+W33_MAX_BUNDLER_BPS = 1_000
+W33_MIN_LIQUIDITY_USD_CENTS = 100_000
+W33_MAX_TAX_BPS = 500
+W33_BPS_DENOM = 10_000
+W33_SHIELD_FAIL_BITS = (
+    (1 << 0, "mint_authority_live"), (1 << 1, "freeze_authority_live"), (1 << 2, "lp_unsecured"),
+    (1 << 3, "top10_concentration"), (1 << 4, "dev_hold"), (1 << 5, "bundler_share"),
+    (1 << 6, "liquidity_low"), (1 << 7, "tax_high"), (1 << 8, "honeypot"), (1 << 9, "wash"),
+    (1 << 31, "invalid_input"),
+)
+W33_FAIL_INVALID_INPUT = 1 << 31
+W33_JITO_EV_INVALID = -(1 << 127)
+_W33_U32, _W33_U64, _W33_I128 = (1 << 32) - 1, (1 << 64) - 1, (1 << 127) - 1
+W33_SHIELD_FIELDS = (
+    "mint_auth_revoked", "freeze_auth_revoked", "lp_burned_or_locked", "top10_bps", "dev_hold_bps",
+    "bundler_bps", "liquidity_usd_cents", "tax_bps", "honeypot_flag", "wash_flag",
+)
+W33_JITO_FIELDS = (
+    "gross_edge_lamports", "jito_tip_lamports", "priority_fee_lamports", "base_fee_lamports", "min_net_lamports",
+)
+
+
+def w33_is_drift_reference(value) -> bool:
+    """True when an identifier names Drift / Drift V2 or carries the Drift program id."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    norm = value.strip().lower()
+    if W33_DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    tokens = "".join(ch if ch.isalnum() else " " for ch in norm).split()
+    return any(tok in _W33_DRIFT_TOKENS for tok in tokens)
+
+
+def _w33_int(value, lo: int, hi: int) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if lo <= value <= hi else None
+
+
+def w33_meme_shield_twin(mint_auth_revoked, freeze_auth_revoked, lp_burned_or_locked, top10_bps, dev_hold_bps,
+                         bundler_bps, liquidity_usd_cents, tax_bps, honeypot_flag, wash_flag) -> tuple[bool, int]:
+    """Exact local twin of ``core_bridge.fast_meme_shield_eval`` (same bits, same refusals, never raises)."""
+    flags = (mint_auth_revoked, freeze_auth_revoked, lp_burned_or_locked, honeypot_flag, wash_flag)
+    amounts = (_w33_int(top10_bps, 0, _W33_U32), _w33_int(dev_hold_bps, 0, _W33_U32), _w33_int(bundler_bps, 0, _W33_U32),
+               _w33_int(liquidity_usd_cents, 0, _W33_U64), _w33_int(tax_bps, 0, _W33_U32))
+    if not all(isinstance(flag, bool) for flag in flags) or None in amounts:
+        return False, W33_FAIL_INVALID_INPUT
+    mint_ok, freeze_ok, lp_ok, honeypot, wash = flags
+    top10, dev, bundler, liquidity, tax = amounts
+    mask = ((0 if mint_ok else 1 << 0) | (0 if freeze_ok else 1 << 1) | (0 if lp_ok else 1 << 2)
+            | (1 << 3 if top10 > W33_MAX_TOP10_BPS else 0) | (1 << 4 if dev > W33_MAX_DEV_HOLD_BPS else 0)
+            | (1 << 5 if bundler > W33_MAX_BUNDLER_BPS else 0)
+            | (1 << 6 if liquidity < W33_MIN_LIQUIDITY_USD_CENTS else 0) | (1 << 7 if tax > W33_MAX_TAX_BPS else 0)
+            | (1 << 8 if honeypot else 0) | (1 << 9 if wash else 0)
+            | (W33_FAIL_INVALID_INPUT if max(top10, dev, bundler, tax) > W33_BPS_DENOM else 0))
+    return mask == 0, mask
+
+
+def w33_jito_ev_twin(gross_edge_lamports, jito_tip_lamports, priority_fee_lamports, base_fee_lamports,
+                     min_net_lamports) -> tuple[bool, int]:
+    """Exact local twin of ``core_bridge.fast_jito_ev_lamports``: (net > floor, net) in integer lamports."""
+    values = tuple(_w33_int(x, -(1 << 127), _W33_I128) for x in (
+        gross_edge_lamports, jito_tip_lamports, priority_fee_lamports, base_fee_lamports, min_net_lamports))
+    if None in values or min(values[1:]) < 0:
+        return False, W33_JITO_EV_INVALID
+    gross, tip, prio, base, floor = values
+    net = gross - tip - prio - base
+    if net <= W33_JITO_EV_INVALID:
+        return False, W33_JITO_EV_INVALID
+    return net > floor, net
+
+
+def _w33_speed_stack():
+    """(core_bridge module or None, engine label per kernel). A broken or absent bridge never blocks the exact twin."""
+    try:
+        from apex import core_bridge
+        kernels = core_bridge.hot_path_status()["kernels"]
+        return core_bridge, {k: f"core_bridge_{kernels.get(k, 'python')}" for k in ("meme_shield", "jito_ev")}
+    except Exception:
+        return None, {"meme_shield": "local_exact_twin", "jito_ev": "local_exact_twin"}
+
+
+def _w33_fields(raw, names: tuple[str, ...], label: str) -> dict:
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{label} must be a mapping")
+    missing, extra = set(names) - set(raw), set(raw) - set(names)
+    if missing or extra:
+        raise ValueError(f"{label} fields mismatch: missing={sorted(missing)} extra={sorted(extra)}")
+    return {name: raw[name] for name in names}
+
+
+@dataclass(frozen=True)
+class SniperFusion:
+    allowed: bool
+    action: str
+    signal: TradeSignal | None
+    reasons: tuple[str, ...] = ()
+    shield_mask: int | None = None
+    shield_failed_checks: tuple[str, ...] = ()
+    shield_engine: str | None = None
+    jito_net_lamports: int | None = None
+    jito_engine: str | None = None
+    tip_budget_lamports: int | None = None
+    risk_reduction_immune: bool = False
+    schema: str = WAVE33_FUSION_SCHEMA
+    wave33_desk_fused: bool = WAVE33_DESK_FUSED
+    paper_shadow_only: bool = True
+    live_order_capable: bool = False
+
+    @property
+    def fusion_sha256(self) -> str:
+        return digest(self)
+
+
+def _w33_assert_disarmed() -> None:
+    if _desk.MEME_DESK_LIVE_ARMED is not False or _desk.PAPER_SHADOW_ONLY is not True or _desk.LIVE_ORDER_CAPABLE is not False:
+        raise RuntimeError("MEME_DESK_ARMED_REFUSED: the Meme Desk sniper fusion runs disarmed paper-shadow only")
+
+
+def apply_wave33_desk_fusion(
+    signal: TradeSignal | None, *, shield: Mapping, jito: Mapping | None = None,
+    leader_is_jito: bool | None = None, leader_slot: int | None = None, venue_refs: Sequence[str] = (),
+    action: str | None = None, reduce_only: bool = False,
+) -> SniperFusion:
+    """Wave 33-G Meme Desk sniper fusion over an M1/M2/M7 ``TradeSignal``.
+
+    * Meme Shield hard rejections and the Jito bundle EV run through the ``apex.core_bridge``
+      speed stack (Rust when built, its Python twin otherwise) and fall back to the exact local
+      twins here when the bridge cannot load; every engine answers identically.
+    * Solana entries go only to a Jito leader inside the signal's entry slot window (a
+      non-Jito leader is refused, never routed to the public mempool), with the tip inside the
+      signal's ``tip_budget_sol`` and net EV strictly above ``min_net_lamports``.
+    * Drift references anywhere in the market, copied wallet or ``venue_refs`` are refused.
+    * Risk reductions (``reduce_only`` / ``HALT`` / ``FLATTEN`` ...) return first, unblocked;
+      every risk-increasing path asserts the desk is disarmed paper-shadow first.
+    """
+    if type(reduce_only) is not bool:
+        raise ValueError("reduce_only must be a strict bool")
+    if action is not None and not isinstance(action, str):
+        raise ValueError("action must be a str or None")
+    act = (action or "").strip().upper()
+    if act in _W33_RISK_REDUCTION_ACTIONS or reduce_only:
+        return SniperFusion(True, act if act in _W33_RISK_REDUCTION_ACTIONS else "REDUCE_ONLY", signal,
+                            ("RISK_REDUCTION_NEVER_BLOCKED",), risk_reduction_immune=True)
+    _w33_assert_disarmed()
+    if signal is None:
+        return SniperFusion(False, "NO_SIGNAL", None, ("NO_ENTRY_SIGNAL",))
+    if not isinstance(signal, TradeSignal):
+        raise ValueError("signal must be a TradeSignal or None")
+    if isinstance(venue_refs, (str, bytes)):
+        raise ValueError("venue_refs must be a sequence of identifiers")
+    refs = (signal.market.chain, signal.market.venue, signal.market.asset, signal.wallet, *venue_refs)
+    if any(w33_is_drift_reference(ref) for ref in refs):
+        raise ValueError("DRIFT_PROTOCOL_HARD_BLOCKED: refused Drift reference in sniper fusion")
+
+    bridge, engines = _w33_speed_stack()
+    shield_args = _w33_fields(shield, W33_SHIELD_FIELDS, "shield")
+    shield_fn = bridge.fast_meme_shield_eval if bridge is not None else w33_meme_shield_twin
+    passed, mask = shield_fn(*shield_args.values())
+    failed = tuple(name for bit, name in W33_SHIELD_FAIL_BITS if mask & bit)
+    if not passed:
+        return SniperFusion(False, "REFUSED", None, ("MEME_SHIELD_FAST_REJECT",), mask, failed, engines["meme_shield"])
+
+    if signal.market.chain != "solana":
+        if jito is not None:
+            raise ValueError("Jito bundles apply to Solana entries only")
+        return SniperFusion(True, "ENTER_SHADOW", signal, (), mask, failed, engines["meme_shield"])
+
+    if type(leader_is_jito) is not bool:
+        raise ValueError("leader_is_jito must be a strict bool for Solana entries")
+    if type(leader_slot) is not int or leader_slot < 0:
+        raise ValueError("leader_slot must be a non-negative int for Solana entries")
+    jito_args = _w33_fields(jito, W33_JITO_FIELDS, "jito")
+    jito_fn = bridge.fast_jito_ev_lamports if bridge is not None else w33_jito_ev_twin
+    ev_passed, net = jito_fn(*jito_args.values())
+    budget = None
+    if signal.tip_budget_sol is not None:
+        budget = int((signal.tip_budget_sol * LAMPORTS_PER_SOL).to_integral_value(ROUND_FLOOR))
+    reasons = []
+    if not leader_is_jito:
+        reasons.append("NON_JITO_LEADER_REFUSED")
+    if leader_slot < signal.decision.slot or (signal.last_entry_slot is not None and leader_slot > signal.last_entry_slot):
+        reasons.append("LEADER_SLOT_OUTSIDE_ENTRY_WINDOW")
+    if not ev_passed:
+        reasons.append("JITO_EV_BELOW_HURDLE")
+    tip = jito_args["jito_tip_lamports"]
+    if budget is not None and _w33_int(tip, 0, _W33_I128) is not None and tip > budget:
+        reasons.append("TIP_ABOVE_SIGNAL_BUDGET")
+    allowed = not reasons
+    return SniperFusion(allowed, "ENTER_SHADOW" if allowed else "REFUSED", signal if allowed else None,
+                        tuple(reasons), mask, failed, engines["meme_shield"], net, engines["jito_ev"], budget)

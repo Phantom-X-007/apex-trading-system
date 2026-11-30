@@ -34,6 +34,7 @@ import json
 import random
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import (
     ROUND_HALF_EVEN,
     Context,
@@ -53,6 +54,7 @@ PAPER_SHADOW_ONLY = True
 LIVE_ORDER_CAPABLE = False
 EXECUTION_MODE = "PAPER_SHADOW_ONLY"
 SCHEMA = "apex.ground_truth.thermal_and_onchain.v1"
+WAVE33_DESK_FUSED = True  # Wave 33-G opt-in cross-fusion (apply_wave33_desk_fusion); legacy paths unchanged
 
 _D = Decimal
 _ZERO = _D("0")
@@ -1243,6 +1245,263 @@ def verify_ground_truth_snapshot(report: Mapping[str, Any]) -> bool:
     except GroundTruthValidationError:
         return False
     return hmac.compare_digest(expected, actual)
+
+
+# ---------------------------------------------------------------------------
+# Wave 33-G desk fusion: Alpha-Genesis G2 x M5/M10 confluence, H16 public-feed
+# latency edge vs slow prediction markets, Coupling #15 G1 x S1 overnight alignment
+# ---------------------------------------------------------------------------
+
+WAVE33_FUSION_SCHEMA = "apex.ground_truth.wave33g_fusion.v1"
+W33_REPORT_MAX_AGE_MS = 3_600_000
+W33_H16_VENUES = frozenset({"polymarket", "kalshi"})
+W33_H16_MAX_REACTION_MS = 60_000
+W33_H16_MIN_EDGE_PROB = _D("0.02")
+W33_HIGH_CONVICTION_MIN_SCORE = _D("0.50")
+_W33_BPS = _D("10000")
+_W33_RISK_REDUCTION_ACTIONS = frozenset({
+    "HALT", "FLATTEN", "REDUCE", "REDUCE_ONLY", "CLOSE", "EMERGENCY_CLOSE", "DELEVER", "CUT",
+})
+
+
+def _w33_risk_reduction(action: Any, reduce_only: Any) -> str | None:
+    if type(reduce_only) is not bool:
+        raise GroundTruthValidationError("reduce_only must be a strict bool")
+    if action is not None and not isinstance(action, str):
+        raise GroundTruthValidationError("action must be a str or None")
+    act = (action or "").strip().upper()
+    if act in _W33_RISK_REDUCTION_ACTIONS:
+        return act
+    return "REDUCE_ONLY" if reduce_only else None
+
+
+def assert_wave33_mt5_demo_only(account_mode: Any) -> None:
+    """MT5 CFDs are demo-only: anything but an explicit DEMO account fails closed."""
+    if not isinstance(account_mode, str) or account_mode.strip().upper() != "DEMO":
+        raise GroundTruthValidationError(f"MT5_LIVE_BLOCKED: mt5 account_mode={account_mode!r}; DEMO only")
+
+
+def _w33_verified_report(report: Mapping[str, Any], decision_ts: int, max_age_ms: int) -> Mapping[str, Any]:
+    if not isinstance(report, Mapping) or not verify_ground_truth_snapshot(report):
+        raise GroundTruthValidationError("ground-truth snapshot_sha256 verification failed")
+    _validate_causal_fresh_ts(report.get("decision_ts_ms"), decision_ts, max_age_ms, "report.decision_ts_ms")
+    return report
+
+
+def w33_g2_m5_m10_confluence(report: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Alpha-Genesis G2 x M5/M10 confluence score per token from a verified snapshot.
+
+    ``m10 = unlock severity`` (team/VC CEX inflows) and ``m5 = clamp(divergence, 0, 1)``
+    (DeFi cold roof), each only when its stream triggered; ``score = (m10 + m5) / 2``.
+    Both streams on one token is the Coupling #12 high-conviction short.
+    """
+    g2 = report["g2_onchain_thermal"]
+    unlocks = g2["unlock_cex_inflows"]["signals"]
+    defi = g2["protocol_reality"]["signals"]
+    out: dict[str, dict[str, Any]] = {}
+    for token in sorted(set(unlocks) | set(defi)):
+        u, d = unlocks.get(token), defi.get(token)
+        m10_on = bool(u) and _strict_bool(u["triggered"], f"{token}.unlock.triggered")
+        m5_on = bool(d) and _strict_bool(d["triggered"], f"{token}.defi.triggered")
+        with localcontext(_CTX):
+            m10 = _strict_unit(u["severity_score"], f"{token}.severity_score") if m10_on else _ZERO
+            m5 = _clamp_unit(_strict_decimal(d["divergence_score"], f"{token}.divergence_score")) if m5_on else _ZERO
+            score = (m10 + m5) / _TWO
+        both = m10_on and m5_on
+        out[token] = {
+            "token": token,
+            "m10_unlock_component": m10,
+            "m5_cold_roof_component": m5,
+            "confluence_score": score,
+            "tier": "HIGH_CONVICTION" if both and score >= W33_HIGH_CONVICTION_MIN_SCORE
+            else ("SINGLE_STREAM" if (m10_on or m5_on) else "NONE"),
+            "coupling_12": both,
+            "direction": "SHORT" if (m10_on or m5_on) else "FLAT",
+        }
+    return out
+
+
+def w33_h16_public_feed_edge(
+    *,
+    decision_ts_ms: int,
+    venue: str,
+    market_id: str,
+    source_is_public: bool,
+    feed_receipt_ts_ms: int,
+    pm_book_receipt_ts_ms: int,
+    pm_last_change_receipt_ts_ms: int,
+    fair_prob: Decimal | int | str,
+    pm_best_bid: Decimal | int | str,
+    pm_best_ask: Decimal | int | str,
+    pm_fee_bps: Decimal | int | str = 0,
+    min_edge_prob: Decimal | int | str = W33_H16_MIN_EDGE_PROB,
+    max_reaction_ms: int = W33_H16_MAX_REACTION_MS,
+) -> dict[str, Any]:
+    """H16: trade a prediction market that has not repriced since a PUBLIC datum arrived.
+
+    All four timestamps are on our receipt clock (never mixed with venue clocks). The book
+    is stale when its last change precedes our receipt of the datum; the latency advantage
+    is how long it has stayed stale. Edges are net of the venue fee on the price paid;
+    a non-public source is refused outright (no leaked information, ever).
+    """
+    decision = _strict_int(decision_ts_ms, "decision_ts_ms", min_val=1)
+    ven = _strict_str(venue, "venue").lower()
+    if ven not in W33_H16_VENUES:
+        raise GroundTruthValidationError(f"H16 venue must be one of {sorted(W33_H16_VENUES)}")
+    market = _strict_str(market_id, "market_id")
+    if not _strict_bool(source_is_public, "source_is_public"):
+        raise GroundTruthValidationError("H16_NON_PUBLIC_SOURCE_REFUSED: only public sources may feed H16")
+    reaction = _strict_int(max_reaction_ms, "max_reaction_ms", min_val=1)
+    feed = _validate_causal_fresh_ts(feed_receipt_ts_ms, decision, reaction, "feed_receipt_ts_ms")
+    book = _validate_causal_fresh_ts(pm_book_receipt_ts_ms, decision, reaction, "pm_book_receipt_ts_ms")
+    changed = _strict_int(pm_last_change_receipt_ts_ms, "pm_last_change_receipt_ts_ms")
+    if changed > book:
+        raise PointInTimeViolationError("pm_last_change_receipt_ts_ms is after the book receipt")
+    if book < feed:
+        raise GroundTruthValidationError("the book must be read after the public datum arrived")
+    fair = _strict_unit(fair_prob, "fair_prob")
+    bid = _strict_unit(pm_best_bid, "pm_best_bid")
+    ask = _strict_unit(pm_best_ask, "pm_best_ask")
+    if bid > ask:
+        raise GroundTruthValidationError("crossed prediction-market book (bid > ask)")
+    fee = _strict_nonneg(pm_fee_bps, "pm_fee_bps") / _W33_BPS
+    min_edge = _strict_unit(min_edge_prob, "min_edge_prob")
+    stale = changed <= feed
+    with localcontext(_CTX):
+        yes_edge = fair - ask - ask * fee
+        no_edge = bid - fair - (_ONE - bid) * fee
+    if stale and yes_edge >= min_edge and yes_edge >= no_edge:
+        side = "BUY_YES"
+    elif stale and no_edge >= min_edge:
+        side = "BUY_NO"
+    else:
+        side = "NO_EDGE"
+    return {
+        "module": "H16_SLOW_PREDICTION_MARKET",
+        "venue": ven,
+        "market_id": market,
+        "source_is_public": True,
+        "clock": "RECEIPT",
+        "book_stale_vs_public_feed": stale,
+        "latency_advantage_ms": book - feed if stale else 0,
+        "yes_edge_prob": yes_edge,
+        "no_edge_prob": no_edge,
+        "side": side,
+    }
+
+
+def _w33_us_cash_open(ts_ms: int) -> bool:
+    from apex.venue_calendar import us_equity_open  # lazy: keeps the desk import light
+
+    at = datetime.fromtimestamp(ts_ms // 1000, tz=timezone.utc).replace(microsecond=(ts_ms % 1000) * 1000)
+    try:
+        return us_equity_open(at)
+    except ValueError as exc:
+        raise GroundTruthValidationError(f"NO_NYSE_CALENDAR: {exc}") from exc
+
+
+def w33_g1_s1_overnight_alignment(
+    report: Mapping[str, Any], decision_ts_ms: int, *, mt5_account_mode: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Coupling #15 (G1 x S1): enter G1 thermal signals only in the S1 overnight window.
+
+    The S1 window is everything outside the NYSE core session (16:00-09:30 ET, weekends and
+    holidays). MT5 demo CFD signals additionally require an explicit DEMO account.
+    """
+    decision = _strict_int(decision_ts_ms, "decision_ts_ms", min_val=1)
+    window_open = not _w33_us_cash_open(decision)
+    out: dict[str, dict[str, Any]] = {}
+    for issuer, sig in sorted(report["g1_g3_datacenter_thermal"]["issuer_signals"].items()):
+        recommended = _strict_bool(sig["overnight_entry_recommended"], f"{issuer}.overnight_entry_recommended")
+        venue = _strict_str(sig["venue"], f"{issuer}.venue")
+        if recommended and venue == "mt5_demo":
+            assert_wave33_mt5_demo_only(mt5_account_mode)
+        if not recommended:
+            act = "NO_G1_SIGNAL"
+        elif window_open:
+            act = "ENTER_OVERNIGHT_S1_ALIGNED"
+        else:
+            act = "WAIT_FOR_S1_OVERNIGHT_WINDOW"
+        out[issuer] = {
+            "issuer": issuer,
+            "trade_symbol": sig["trade_symbol"],
+            "venue": venue,
+            "g1_signal": sig["signal"],
+            "direction": sig["direction"],
+            "s1_overnight_window_open": window_open,
+            "entry_now": act == "ENTER_OVERNIGHT_S1_ALIGNED",
+            "action": act,
+        }
+    return out
+
+
+def apply_wave33_desk_fusion(
+    decision_ts_ms: int,
+    *,
+    report: Mapping[str, Any],
+    h16_quotes: Sequence[Mapping[str, Any]] = (),
+    mt5_account_mode: str | None = None,
+    r2_desk_multiplier: Decimal | int | str = 1,
+    report_max_age_ms: int = W33_REPORT_MAX_AGE_MS,
+    action: str | None = None,
+    reduce_only: bool = False,
+) -> dict[str, Any]:
+    """Wave 33-G Ground-Truth Desk fusion over a verified ``evaluate_ground_truth_snapshot`` report.
+
+    Emits the Alpha-Genesis G2 x M5/M10 confluence per token, H16 public-feed edges for each
+    prediction-market quote (keyword arguments of ``w33_h16_public_feed_edge`` without the
+    decision time), and the Coupling #15 G1 x S1 overnight entry plan. The report must verify
+    and be fresh at the decision; the R2 box-stress desk multiplier caps the size. Risk
+    reductions (``reduce_only`` / ``HALT`` / ``FLATTEN`` ...) return first, unblocked.
+    """
+    reduction = _w33_risk_reduction(action, reduce_only)
+    base = {
+        "schema": WAVE33_FUSION_SCHEMA,
+        "wave": "33-G",
+        "desk": "ground_truth",
+        "wave33_desk_fused": WAVE33_DESK_FUSED,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+    }
+    if reduction is not None:
+        out = {**base, "action": reduction, "risk_reduction_immune": True, "blocked": False,
+               "size_multiplier": _ONE, "reason": "RISK_REDUCTION_NEVER_BLOCKED"}
+        out["fusion_sha256"] = _sha256_canonical(out)
+        return out
+
+    decision = _strict_int(decision_ts_ms, "decision_ts_ms", min_val=1)
+    max_age = _strict_int(report_max_age_ms, "report_max_age_ms")
+    rep = _w33_verified_report(report, decision, max_age)
+    r2_mult = _strict_unit(r2_desk_multiplier, "r2_desk_multiplier")
+    if isinstance(h16_quotes, (str, bytes)) or not isinstance(h16_quotes, Sequence):
+        raise GroundTruthValidationError("h16_quotes must be a sequence of mappings")
+    h16 = []
+    for idx, quote in enumerate(h16_quotes):
+        if not isinstance(quote, Mapping) or "decision_ts_ms" in quote:
+            raise GroundTruthValidationError(f"h16_quotes[{idx}] must be a mapping without decision_ts_ms")
+        try:
+            h16.append(w33_h16_public_feed_edge(decision_ts_ms=decision, **quote))
+        except TypeError as exc:
+            raise GroundTruthValidationError(f"invalid h16_quotes[{idx}]: {exc}") from exc
+    confluence = w33_g2_m5_m10_confluence(rep)
+    alignment = w33_g1_s1_overnight_alignment(rep, decision, mt5_account_mode=mt5_account_mode)
+    out = {
+        **base,
+        "action": "FUSED_SHADOW_SIGNALS",
+        "risk_reduction_immune": False,
+        "blocked": r2_mult == _ZERO,
+        "decision_ts_ms": decision,
+        "source_snapshot_sha256": rep["snapshot_sha256"],
+        "g2_m5_m10_confluence": confluence,
+        "high_conviction_shorts": sorted(t for t, row in confluence.items() if row["tier"] == "HIGH_CONVICTION"),
+        "h16_public_feed_edges": h16,
+        "coupling_15_g1_x_s1": alignment,
+        "r2_desk_multiplier": r2_mult,
+        "size_multiplier": r2_mult,
+    }
+    out["fusion_sha256"] = _sha256_canonical(out)
+    return out
 
 
 # ---------------------------------------------------------------------------
