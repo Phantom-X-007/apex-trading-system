@@ -17,8 +17,31 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from apex.intel_aggregator import MAX_NOW_MS, aggregate_institutional_intel, canonical_json  # noqa: E402
+from apex.intel_aggregator import (  # noqa: E402
+    MAX_NOW_MS,
+    OFFLINE_FIXTURE_ORIGIN,
+    SnapshotSet,
+    aggregate_institutional_intel,
+    canonical_json,
+)
 from scripts.run_portfolio_multi_exec import write_atomic  # noqa: E402
+
+# W35-E provenance sidecar: which saved engine files are offline fixtures, bound to the exact bytes written.
+PROVENANCE_FILE = "intel_snapshot_provenance.json"
+PROVENANCE_SCHEMA = "apex.intel_snapshot_provenance.v1"
+LIVE_REFRESH_STATUS_FILE = "intel_live_refresh_status.json"
+LIVE_REFRESH_STATUS_SCHEMA = "apex.intel_live_refresh_status.v1"
+TUESDAY_GOLIVE_FILE = "tuesday_golive.json"
+ORIGIN_LIVE_PUBLIC = "live_public"
+ORIGIN_SAVED = "saved_producer"
+# Live-public adapters in apex.live_public_feeds -> intel feed names. `venue_sla` is deliberately absent:
+# its REST-only probes carry no websocket/order-path evidence, so the engine opens every circuit by
+# design; scoring it would turn "order path unmeasured" into a guaranteed EXECUTION_SLA freeze.
+LIVE_FEED_ADAPTERS = (
+    ("vol", "vol_surface"), ("onchain", "onchain_flow"), ("tca", "tca_report"),
+    ("funding_basis", "funding_basis"), ("liq_squeeze", "liq_squeeze_radar"),
+    ("mm_quoting", "mm_quoting"), ("sor", "sor_plan"),
+)
 
 SNAPSHOT_FILES = {
     "ops_sentinel": "ops_sentinel.json",
@@ -80,22 +103,56 @@ def _unique_keys(pairs):
     return doc
 
 
-def load_snapshots(state_dir: Path) -> dict:
-    """Read known files only. Keep unreadable files distinct from absent ones."""
-    snapshots = {}
+def _strict_snapshot(name: str, text: str):
+    return json.loads(
+        text,
+        parse_float=float if name in _FLOAT_ALLOWED_SNAPSHOTS else _invalid_number,
+        parse_constant=_invalid_number,
+        object_pairs_hook=_unique_keys,
+    )
+
+
+def _text_sha256(text: str) -> str:
+    return sha256(text.encode("utf-8")).hexdigest()
+
+
+def _load_provenance(state_dir: Path) -> dict:
+    """Fixture wire digests from the sidecar; any unreadable or tampered sidecar means no fixtures."""
+    try:
+        doc = _strict_snapshot(PROVENANCE_FILE, (state_dir / PROVENANCE_FILE).read_text(encoding="utf-8"))
+        body = {key: value for key, value in doc.items() if key != "snapshot_sha256"}
+        if (doc.get("schema") != PROVENANCE_SCHEMA or doc.get("snapshot_sha256") != _text_sha256(canonical_json(body))
+                or not isinstance(doc.get("feeds"), dict)):
+            return {}
+        return {
+            name: row["wire_sha256"] for name, row in doc["feeds"].items()
+            if name in SNAPSHOT_FILES and isinstance(row, dict) and row.get("origin") == OFFLINE_FIXTURE_ORIGIN
+            and isinstance(row.get("wire_sha256"), str)
+        }
+    except (OSError, ValueError, RecursionError, AttributeError, TypeError):
+        return {}
+
+
+def load_snapshots(state_dir: Path) -> SnapshotSet:
+    """Read known files only. Keep unreadable files distinct from absent ones.
+
+    A file is an offline fixture only while its exact text still matches the provenance sidecar;
+    a producer that later rewrites the file makes it live evidence again.
+    """
+    fixture_digests = _load_provenance(state_dir)
+    snapshots, fixtures = {}, []
     for name, filename in SNAPSHOT_FILES.items():
         try:
-            snapshots[name] = json.loads(
-                (state_dir / filename).read_text(encoding="utf-8"),
-                parse_float=float if name in _FLOAT_ALLOWED_SNAPSHOTS else _invalid_number,
-                parse_constant=_invalid_number,
-                object_pairs_hook=_unique_keys,
-            )
+            text = (state_dir / filename).read_text(encoding="utf-8")
+            snapshots[name] = _strict_snapshot(name, text)
         except FileNotFoundError:
             continue
         except (OSError, ValueError, RecursionError):
             snapshots[name] = None
-    return snapshots
+            continue
+        if fixture_digests.get(name) == _text_sha256(text):
+            fixtures.append(name)
+    return SnapshotSet(snapshots, offline_fixture_feeds=fixtures)
 
 
 def _wall_ms() -> int:
@@ -650,24 +707,39 @@ def offline_snapshots(now_ms: int) -> dict:
     snapshots.update(_sample_wave12_16_zero_cap_snapshots(now_ms))
     snapshots.update(_sample_master_strategy_snapshots(now_ms))
     snapshots["solana_speed_stack"] = _sample_solana_speed_stack(now_ms)
-    return snapshots
+    # Every entry is synthetic: mark it, so a live-public roll-up never scores a sample drill as live.
+    return SnapshotSet(snapshots, offline_fixture_feeds=snapshots.keys())
+
+
+def _snapshot_wire(name: str, doc) -> str:
+    from apex.vol_surface_engine import snapshot_json as vol_snapshot_json
+
+    if name == "vol_surface":
+        return vol_snapshot_json(doc)
+    return canonical_json(doc, ensure_ascii=name != "tenant_entitlements")
 
 
 def write_snapshots_atomic(state_dir: Path, snapshots: dict) -> list[str]:
-    """Atomically persist all generated engine snapshots into state_dir."""
-    from apex.vol_surface_engine import snapshot_json as vol_snapshot_json
+    """Atomically persist all generated engine snapshots into state_dir.
 
-    written = []
+    Also writes the provenance sidecar (not counted in the returned list) recording which files are
+    offline fixtures, each bound to the sha256 of the exact text written.
+    """
+    fixtures = snapshots.offline_fixture_feeds if isinstance(snapshots, SnapshotSet) else frozenset()
+    written, provenance = [], {}
     for name, filename in SNAPSHOT_FILES.items():
         if name not in snapshots or snapshots[name] is None:
             continue
-        doc = snapshots[name]
-        if name == "vol_surface":
-            wire = vol_snapshot_json(doc)
-        else:
-            wire = canonical_json(doc, ensure_ascii=name != "tenant_entitlements")
-        write_atomic(state_dir / filename, wire + "\n")
+        text = _snapshot_wire(name, snapshots[name]) + "\n"
+        write_atomic(state_dir / filename, text)
         written.append(filename)
+        provenance[name] = {"file": filename, "wire_sha256": _text_sha256(text),
+                            "origin": OFFLINE_FIXTURE_ORIGIN if name in fixtures else ORIGIN_SAVED}
+    if written:
+        body = {"schema": PROVENANCE_SCHEMA, "paper_shadow_only": True, "live_order_capable": False,
+                "feeds": provenance}
+        write_atomic(state_dir / PROVENANCE_FILE,
+                     canonical_json({**body, "snapshot_sha256": _text_sha256(canonical_json(body))}) + "\n")
     return written
 
 
@@ -709,26 +781,201 @@ def refresh_public(snapshots: dict) -> None:
             snapshots[name] = None
 
 
+def _safe_reason(exc: BaseException) -> str:
+    # Exception text can carry paths, URLs or request metadata; only the type name leaves this process.
+    return type(exc).__name__[:64]
+
+
+def _public_feed_snapshots(*, transport, clock, timeout_s: float, status: dict) -> dict:
+    """Verified live snapshots from the apex.live_public_feeds adapters, in their saved wire form."""
+    from apex import live_public_feeds as lpf
+
+    out = {}
+    for feed, name in LIVE_FEED_ADAPTERS:
+        try:
+            result = lpf.ADAPTERS[feed](transport=transport, clock=clock, timeout_s=timeout_s)
+            # Same gate as run_live_feeds() applies before it writes a file.
+            if not result.valid or not lpf._snapshot_verified(feed, result.snapshot):
+                status[name] = {"origin": "unavailable", "reason": "invalid_live_snapshot",
+                                "error_count": len(result.errors)}
+                continue
+            out[name] = _strict_snapshot(name, lpf.snapshot_text(feed, result.snapshot))
+            status[name] = {"origin": ORIGIN_LIVE_PUBLIC, "error_count": len(result.errors),
+                            "unmeasured": list(result.unmeasured)}
+        except Exception as exc:  # one adapter never stops the others
+            status[name] = {"origin": "unavailable", "reason": _safe_reason(exc)}
+    return out
+
+
+def _public_recorder_snapshots(*, transport, clock, timeout_s: float, status: dict) -> dict:
+    """R1 rate map, I2 weather and G2 ground truth through apex.live_recorders_suite (dry run, no writes)."""
+    from apex import live_recorders_suite as recorders
+
+    out = {}
+    for name, record in (("usd_rate_map", recorders.record_usd_rate_map),
+                         ("weather_markets", recorders.record_weather_markets),
+                         ("ground_truth_desk", recorders.record_ground_truth_and_flows)):
+        try:
+            kwargs = {"clock": clock, "out_dir": None, "data_dir": None, "timeout_s": timeout_s, "dry_run": True}
+            if transport is not None:
+                kwargs["transport"] = transport
+            result = record(**kwargs)
+            doc = result.get("snapshot") if result.get("valid") else None
+            if name == "ground_truth_desk" and isinstance(doc, dict):
+                doc = doc.get("ground_truth_snapshot")
+            if not isinstance(doc, dict) or not doc.get("schema"):
+                codes = [str(row.get("code") or "")[:48] for row in (result.get("errors") or [])[:3]
+                         if isinstance(row, dict)]
+                status[name] = {"origin": "unavailable", "reason": "recorder_degraded", "codes": codes}
+                continue
+            out[name] = doc
+            row = {"origin": ORIGIN_LIVE_PUBLIC, "error_count": len(result.get("errors") or [])}
+            for key in ("skipped_counts", "skipped_unmatched_cities"):
+                if result.get(key):
+                    row[key] = result[key]
+            status[name] = row
+        except Exception as exc:
+            status[name] = {"origin": "unavailable", "reason": _safe_reason(exc)}
+    return out
+
+
+def _venue_rest_probes(*, transport, clock, timeout_s: float) -> dict:
+    """Measured public REST health per venue (diagnostic only; never scored, see LIVE_FEED_ADAPTERS)."""
+    from apex import live_public_feeds as lpf
+
+    try:
+        result = lpf.fetch_venue_sla_snapshot(transport=transport, clock=clock, timeout_s=timeout_s)
+        return {"status": "MEASURED", "rest_probes": result.extra.get("rest_probes", {}),
+                "unmeasured": list(result.unmeasured)}
+    except Exception as exc:
+        return {"status": "UNAVAILABLE", "reason": _safe_reason(exc)}
+
+
+def refresh_tuesday_golive(state_dir: Path, now_ms: int, *, repo_root: Path = ROOT) -> dict:
+    """Read-only Tuesday go-live preflight (repo + state file audit; no network, arms nothing)."""
+    from apex import tuesday_golive_preflight as golive
+
+    snapshot = golive.build_tuesday_golive_snapshot(repo_root, now_ms=now_ms)
+    if not golive.verify_tuesday_golive_snapshot(snapshot):
+        raise ValueError("tuesday_golive snapshot failed self-verification")
+    golive._write_snapshot_atomic(Path(state_dir) / TUESDAY_GOLIVE_FILE, snapshot)
+    return {"status": "REFRESHED", "now_ms": now_ms, "verdict": snapshot["summary"]["overall_verdict"],
+            "content_sha256": snapshot["content_sha256"]}
+
+
+def _newest_live_ms(docs: dict) -> int:
+    from apex.intel_aggregator import _FEEDS
+
+    newest = 0
+    for name, doc in docs.items():
+        if isinstance(doc, dict) and name in _FEEDS and not _FEEDS[name].clock_in_summary:
+            value = doc.get(_FEEDS[name].clock)
+            if type(value) is int and value > newest:
+                newest = value
+    return newest
+
+
+def refresh_live_public_parity(state_dir: Path, *, now_ms: int | None = None, timeout_s: float = 8.0,
+                               transport=None, clock=None, recorder_transport=None,
+                               repo_root: Path = ROOT, golive: bool = True) -> tuple[SnapshotSet, int, dict]:
+    """Full live-public refresh with the same coverage as the master app.
+
+    Order of precedence per feed: verified live public data > a saved producer file (still fails closed
+    when stale or corrupt) > a fresh offline fixture marked as such (scored SIMULATED, never as live).
+    The three core public producers keep their fail-closed rule: a failed refresh is INVALID evidence.
+    """
+    from apex import live_public_feeds as lpf
+
+    transport = lpf.urllib_transport if transport is None else transport
+    clock = _wall_ms if clock is None else clock
+    status: dict = {}
+    saved = load_snapshots(state_dir)
+    live: dict = {}
+    for name, generator in (("ops_sentinel", _public_ops), ("telemetry_spine", _public_telemetry),
+                            ("oev_oracle", _public_oracle)):
+        try:
+            live[name] = generator()
+            status[name] = {"origin": ORIGIN_LIVE_PUBLIC}
+        except Exception as exc:
+            live[name] = None
+            status[name] = {"origin": "unavailable", "reason": _safe_reason(exc)}
+    live.update(_public_feed_snapshots(transport=transport, clock=clock, timeout_s=timeout_s, status=status))
+    live.update(_public_recorder_snapshots(transport=recorder_transport, clock=clock, timeout_s=timeout_s,
+                                           status=status))
+    venue_probes = _venue_rest_probes(transport=transport, clock=clock, timeout_s=timeout_s)
+
+    # Like the master app: the watermark is never behind any live source, so live docs are never "future".
+    final_ms = now_ms if now_ms is not None else max(_wall_ms(), _newest_live_ms(live))
+    merged = offline_snapshots(final_ms)
+    for name, doc in saved.items():
+        if name not in saved.offline_fixture_feeds and name not in live:
+            merged[name] = doc
+            status.setdefault(name, {"origin": ORIGIN_SAVED})
+    for name, doc in live.items():
+        merged[name] = doc
+    for name in merged.offline_fixture_feeds:
+        status.setdefault(name, {"origin": OFFLINE_FIXTURE_ORIGIN})
+
+    report = {"feeds": dict(sorted(status.items())), "venue_rest_probes": venue_probes}
+    if golive:
+        try:
+            report["tuesday_golive"] = refresh_tuesday_golive(state_dir, final_ms, repo_root=repo_root)
+        except Exception as exc:
+            report["tuesday_golive"] = {"status": "FAILED", "reason": _safe_reason(exc)}
+    return merged, final_ms, report
+
+
+def _write_live_refresh_status(state_dir: Path, now_ms: int, report: dict, summary: dict) -> None:
+    body = {
+        "schema": LIVE_REFRESH_STATUS_SCHEMA, "paper_shadow_only": True, "live_order_capable": False,
+        "now_ms": now_ms, "defcon": summary["defcon"], "risk_score": summary["risk_score"],
+        "intel_summary_sha256": summary["snapshot_sha256"], **report,
+    }
+    write_atomic(state_dir / LIVE_REFRESH_STATUS_FILE, json.dumps(body, sort_keys=True, separators=(",", ":"),
+                                                                  ensure_ascii=True, allow_nan=False,
+                                                                  default=str) + "\n")
+
+
+_MODES = {"saved": "saved", "live-public": "live-public", "sample": "offline-sample",
+          "offline-sample": "offline-sample", "demo": "offline-sample"}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, default=Path("state"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--offline-only", "--sample", dest="offline_only", action="store_true",
                       help="run synthetic generators without network")
-    mode.add_argument("--live-public", action="store_true", help="refresh public feeds and read other saved snapshots")
+    mode.add_argument("--live-public", action="store_true",
+                      help="refresh the three core public producers and read other saved snapshots")
+    mode.add_argument("--mode", choices=sorted(_MODES),
+                      help="saved | sample/demo (= --offline-only) | live-public: full live-public parity "
+                           "(core producers + live_public_feeds adapters + R1/I2/G2 recorders + read-only "
+                           "tuesday_golive preflight; offline fixtures shown as SIMULATED, never scored)")
     parser.add_argument("--out", type=Path, help="summary path (default: STATE_DIR/intel_summary.json)")
     parser.add_argument("--now-ms", type=int, help="evaluation watermark, defaulting to this machine's clock")
+    parser.add_argument("--timeout-s", type=float, default=8.0, help="per-request timeout for --mode live-public")
     parser.add_argument("--write-snapshots", action="store_true",
-                        help="in --offline-only mode, also atomically write each engine snapshot to STATE_DIR")
+                        help="in --offline-only or --mode live-public, also atomically write each engine "
+                             "snapshot (and its provenance sidecar) to STATE_DIR")
     args = parser.parse_args(argv)
     now_ms = args.now_ms
     if now_ms is not None and not 0 <= now_ms <= MAX_NOW_MS:
         parser.error("--now-ms must be a supported nonnegative epoch millisecond")
+    selected = _MODES[args.mode] if args.mode else None
+    parity_report = None
 
-    if args.offline_only:
+    if args.offline_only or selected == "offline-sample":
         input_mode = "offline-sample"
         now_ms = _wall_ms() if now_ms is None else now_ms
         snapshots = offline_snapshots(now_ms)
+        if args.write_snapshots:
+            write_snapshots_atomic(args.state_dir, snapshots)
+    elif selected == "live-public":
+        input_mode = "live-public"
+        snapshots, now_ms, parity_report = refresh_live_public_parity(
+            args.state_dir, now_ms=now_ms, timeout_s=args.timeout_s,
+        )
         if args.write_snapshots:
             write_snapshots_atomic(args.state_dir, snapshots)
     else:
@@ -741,8 +988,10 @@ def main(argv=None) -> int:
     summary = aggregate_institutional_intel(snapshots, now_ms=now_ms, input_mode=input_mode)
     out = args.out if args.out is not None else args.state_dir / "intel_summary.json"
     write_atomic(out, canonical_json(summary) + "\n")
+    if parity_report is not None:
+        _write_live_refresh_status(args.state_dir, now_ms, parity_report, summary)
 
-    counts = {status: 0 for status in ("OK", "WARN", "CRIT", "MISSING", "INVALID")}
+    counts = {status: 0 for status in ("OK", "WARN", "CRIT", "MISSING", "INVALID", "SIMULATED")}
     for row in summary["upstreams"].values():
         counts[row["status"]] += 1
     print(f"APEX institutional intel | {input_mode} | {summary['defcon']} | risk {summary['risk_score']}/100")

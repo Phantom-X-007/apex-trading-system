@@ -3117,13 +3117,23 @@ def record_weather_markets(
     ]
     source_clock_ms = max(observed_src_clocks) if observed_src_clocks else None
 
-    # Pair markets with matching point-in-time ensemble runs
+    # Pair markets with matching point-in-time ensemble runs. W35-E: a listed market whose
+    # station/metric/target date has no ensemble run (e.g. a city or a settling past date outside the
+    # forecast horizon) is skipped into diagnostics instead of failing every matched market. The run still
+    # fails closed when zero markets pair, and any corrupt ensemble payload (NaN/Inf/future run) has already
+    # set ensemble_failed above.
     paired: list[tuple[weather_markets.WeatherMarketSpec, tuple[weather_markets.EnsembleModelForecast, ...]]] = []
-    missing_forecast_market = False
+    unmatched: list[weather_markets.WeatherMarketSpec] = []
     for mkt in markets:
         fcs = forecasts_by_key.get((mkt.station_id, mkt.metric, mkt.target_date_utc), [])
         if not fcs:
-            missing_forecast_market = True
+            unmatched.append(mkt)
+            continue
+        paired.append((mkt, tuple(fcs)))
+    skipped_unmatched_markets, skipped_unmatched_cities = _weather_unmatched_diagnostics(unmatched, stations)
+    missing_forecast_market = bool(unmatched) and not paired
+    if missing_forecast_market:
+        for mkt in unmatched:
             errors.append(
                 _make_error(
                     "weather_pairing",
@@ -3131,8 +3141,9 @@ def record_weather_markets(
                     f"No ensemble forecast matched {mkt.market_id} ({mkt.station_id}/{mkt.metric}/{mkt.target_date_utc})",
                 )
             )
-            continue
-        paired.append((mkt, tuple(fcs)))
+    elif unmatched:
+        skipped_counts["weather_unmatched_markets"] = len(unmatched)
+        notes.append(f"weather_unmatched_markets_skipped:{len(unmatched)}")
 
     snapshot: dict[str, Any] | None = None
     all_ok = all(venue_ok.values()) and not ensemble_failed and not missing_forecast_market and bool(paired)
@@ -3198,8 +3209,36 @@ def record_weather_markets(
         "manifest": manifest,
         "errors": errors,
         "skipped_counts": skipped_counts,
+        "skipped_unmatched_markets": skipped_unmatched_markets,
+        "skipped_unmatched_cities": skipped_unmatched_cities,
         "notes": notes,
     }
+
+
+def _weather_unmatched_diagnostics(
+    unmatched: Sequence[weather_markets.WeatherMarketSpec],
+    stations: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, str]], list[str]]:
+    """Viewer-safe diagnostics for listed weather markets without a matching ensemble run."""
+    city_by_station: dict[str, str] = {}
+    for st in stations:
+        if isinstance(st, Mapping) and st.get("station_id") is not None:
+            city = str(st.get("city") or st.get("polymarket_slug_city") or st["station_id"]).strip()
+            city_by_station.setdefault(str(st["station_id"]).strip().upper(), city[:64])
+    rows: list[dict[str, str]] = []
+    for mkt in unmatched:
+        rows.append({
+            "venue": str(mkt.venue)[:32],
+            "market_id": str(mkt.market_id)[:128],
+            "station_id": str(mkt.station_id)[:16],
+            "city": city_by_station.get(str(mkt.station_id).upper(), str(mkt.station_id))[:64],
+            "metric": str(mkt.metric)[:16],
+            "target_date_utc": str(mkt.target_date_utc)[:10],
+            "reason": "NO_MATCHING_ENSEMBLE_RUN",
+        })
+    rows.sort(key=lambda row: (row["venue"], row["market_id"]))
+    cities = sorted({row["city"] for row in rows})
+    return rows, cities
 
 
 # --------------------------------------------------------------------------- G2 + H9-H13 Ground-Truth & Flow Recorder
