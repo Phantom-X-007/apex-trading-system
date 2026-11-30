@@ -19,11 +19,27 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, time as session_time, timedelta, timezone
+from decimal import Decimal, localcontext
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Unpack
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+
+from apex.sessions.session_desk import SessionDeskValidationError, is_us_cash_session
+from apex.strategies.hl_mm.study import Wave34StudyInputs, _wave34_study_cost_and_evidence
+from apex.throne.strategies.breakout_strategy import (
+    Wave34Number,
+    _WAVE34_CONTEXT,
+    _wave34_clock,
+    _wave34_decimal,
+    _wave34_direction,
+    _wave34_intent,
+    _wave34_regime,
+    _wave34_result,
+)
 
 from . import controls, costs, engine, params, stats, ticks
 from .fills import FillModel
@@ -38,6 +54,97 @@ HL_COINS = ["xyz:GOLD", "PAXG", "xyz:SILVER", "xyz:PLATINUM", "xyz:CL", "xyz:NAT
 HOLDOUT_END = "2026-11-25"          # last full UTC day in the archives when downloaded: 2026-11-24
 NOTIONAL = 40_000.0
 MAX_TRADES = 4_000_000
+
+WAVE33_INFRA_UPGRADED = True
+WAVE34_RESURRECTION_UPGRADED = True
+PAPER_SHADOW_ONLY = True
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE = False
+live_order_capable = False
+
+
+def _wave34_gold_sessions(at: datetime) -> list[str]:
+    active = []
+    for name, zone, open_hour in (("ASIA", "Asia/Tokyo", 9), ("LONDON", "Europe/London", 8)):
+        local = at.astimezone(ZoneInfo(zone))
+        if local.weekday() < 5 and session_time(open_hour) <= local.time() < session_time(17):
+            active.append(name)
+    if is_us_cash_session(at):
+        active.append("NYSE")
+    return active
+
+
+def apply_wave33_infra_overlay(
+    *, live: bool = False, reduce_only: bool = False, order_intent: str = "ENTRY",
+    telemetry_ts_ms: int | None = None, now_ms: int | None = None, max_age_ms: int = 300_000,
+    atr: Wave34Number | None = None, trail_anchor_price: Wave34Number | None = None,
+    previous_stop_price: Wave34Number | None = None, side: int | None = None,
+    btc_price: Wave34Number | None = None, btc_ma200: Wave34Number | None = None,
+    r2_box_stress_bp: Wave34Number | None = None, local_funding_interval_hours: int | None = None,
+    peer_funding_interval_hours: int | None = None,
+    **inputs: Unpack[Wave34StudyInputs],
+) -> dict[str, object]:
+    """Evaluate a Gold/PAXG paper trial using price-unit ATR and bp maker costs.
+
+    The trailing anchor is the most favorable observed price. A four-ATR
+    stop can tighten the previous stop. Require one modeled cash session:
+    Tokyo and London weekday windows or the holiday-aware NYSE calendar.
+    H5 pauses within five minutes of settlement; H6 includes the peer clock
+    when it differs. Supply observed funding intervals on a UTC midnight
+    anchor. An unfunded leg uses zero hours.
+    """
+    strategy = "gold_sar.study"
+    intent = _wave34_intent(live, reduce_only, order_intent)
+    if intent not in {"ENTRY", "NORMAL"}:
+        return _wave34_result(strategy, intent, promotion_eligible=False)
+    vetoes = _wave34_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    regime = _wave34_regime(btc_price, btc_ma200, r2_box_stress_bp)
+    atr_value = _wave34_decimal(atr, "atr", positive=True)
+    anchor = _wave34_decimal(trail_anchor_price, "trail_anchor_price", positive=True)
+    previous = _wave34_decimal(previous_stop_price, "previous_stop_price", positive=True)
+    side = _wave34_direction(side, "side")
+    cost, evidence = _wave34_study_cost_and_evidence(vetoes, vpin_limit=Decimal("0.80"), **inputs)
+    intervals = (local_funding_interval_hours, peer_funding_interval_hours)
+    for interval in intervals:
+        if interval is not None and (type(interval) is not int or interval not in (0, 1, 2, 3, 4, 6, 8, 12, 24)):
+            raise ValueError("funding_interval_hours must be zero or a positive integer divisor of 24")
+    if None in (regime, atr_value, anchor, side, *intervals):
+        vetoes.append("MISSING_GOLD_STUDY_TELEMETRY")
+
+    active = []
+    h5_window = False
+    h6_mismatch = None not in intervals and intervals[0] != intervals[1]
+    if now_ms is not None:
+        at = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=now_ms)
+        try:
+            active = _wave34_gold_sessions(at)
+        except (SessionDeskValidationError, OverflowError):
+            vetoes.append("GOLD_SESSION_CALENDAR_UNAVAILABLE")
+        for hours in intervals:
+            if hours:
+                period = hours * 3_600_000
+                since = now_ms % period
+                h5_window |= min(since, period - since) <= 5 * 60_000
+    if not active:
+        vetoes.append("GOLD_SESSION_CLOSED")
+    if h5_window:
+        vetoes.append("H5_H6_SETTLEMENT_WINDOW")
+
+    stop = None
+    if None not in (anchor, atr_value, side):
+        with localcontext(_WAVE34_CONTEXT):
+            stop = anchor - side * 4 * atr_value
+            if previous is not None:
+                stop = max(stop, previous) if side > 0 else min(stop, previous)
+        if stop <= 0:
+            vetoes.append("NONPOSITIVE_ATR_STOP")
+    return _wave34_result(
+        strategy, intent, vetoes, regime, **cost, **evidence,
+        trailing_stop_price=str(stop) if stop is not None else None,
+        regime_size_mult=str(regime) if regime is not None else None,
+        active_sessions=active, h5_settlement_window=h5_window, h6_schedule_mismatch=h6_mismatch,
+        promotion_eligible=not vetoes and not evidence["promotion_veto_reasons"],
+    )
 
 
 @dataclass(frozen=True)

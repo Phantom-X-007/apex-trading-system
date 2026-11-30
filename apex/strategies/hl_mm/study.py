@@ -18,18 +18,136 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, replace
+from decimal import Decimal, localcontext
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, TypedDict, Unpack
 
 import numpy as np
 import pandas as pd
 
+from apex.throne.strategies.breakout_strategy import (
+    Wave34MarketInputs,
+    Wave34Number,
+    _WAVE34_CONTEXT,
+    _wave34_alo,
+    _wave34_clock,
+    _wave34_cost_gate,
+    _wave34_decimal,
+    _wave34_intent,
+    _wave34_result,
+)
+from apex.trials import REGISTRY_TRIALS
+
 from . import data, fees, lead, sim
-from .policy import INF, QuoteParams, grid
+from .policy import INF, WAVE34_PASSIVE_VPIN_LIMIT, QuoteParams, grid
+
+WAVE33_INFRA_UPGRADED = True
+WAVE34_RESURRECTION_UPGRADED = True
+PAPER_SHADOW_ONLY = True
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE = False
+live_order_capable = False
+
+
+class Wave34EvidenceInputs(TypedDict, total=False):
+    prefix_sha256: str
+    shuffled_prefix_sha256: str
+    dsr: Wave34Number
+    pbo: Wave34Number
+    dsr_trial_count: int
+    purged_walk_forward_passed: bool
+
+
+class Wave34StudyInputs(Wave34EvidenceInputs, Wave34MarketInputs):
+    pass
+
+
+def _wave34_study_evidence(
+    *, prefix_sha256: str | None = None, shuffled_prefix_sha256: str | None = None,
+    dsr: Wave34Number | None = None, pbo: Wave34Number | None = None, dsr_trial_count: int | None = None,
+    purged_walk_forward_passed: bool = False,
+) -> dict[str, object]:
+    """Check archived research evidence supplied by the caller's validation run."""
+    sharpe = _wave34_decimal(dsr, "dsr", maximum=1)
+    overfit = _wave34_decimal(pbo, "pbo", maximum=1)
+    if dsr_trial_count is not None and (type(dsr_trial_count) is not int or dsr_trial_count < 0):
+        raise ValueError("dsr_trial_count must be a nonnegative integer")
+    if not isinstance(purged_walk_forward_passed, bool):
+        raise ValueError("purged_walk_forward_passed must be bool")
+    causal = (
+        isinstance(prefix_sha256, str)
+        and isinstance(shuffled_prefix_sha256, str)
+        and re.fullmatch(r"[0-9a-f]{64}", prefix_sha256) is not None
+        and prefix_sha256 == shuffled_prefix_sha256
+    )
+    failures = []
+    if not causal:
+        failures.append("PREFIX_SHA256_PROOF_REQUIRED")
+    if (sharpe is None or sharpe <= Decimal("0.90") or dsr_trial_count is None
+            or dsr_trial_count < REGISTRY_TRIALS):
+        failures.append("FIRM_TRIAL_DSR_BAR_NOT_MET")
+    if overfit is None or overfit > Decimal("0.50"):
+        failures.append("PBO_BAR_NOT_MET")
+    if not purged_walk_forward_passed:
+        failures.append("PURGED_WALK_FORWARD_REQUIRED")
+    return {
+        "causal_prefix_verified": causal,
+        "minimum_dsr_trial_count": REGISTRY_TRIALS,
+        "promotion_veto_reasons": failures,
+    }
+
+
+def _wave34_study_cost_and_evidence(
+    vetoes: list[str], *, vpin_limit: Decimal, **inputs: Unpack[Wave34StudyInputs],
+) -> tuple[dict, dict]:
+    market = {key: value for key, value in inputs.items() if key in Wave34MarketInputs.__annotations__}
+    evidence = {key: value for key, value in inputs.items() if key not in market}
+    _, cost = _wave34_cost_gate(vetoes, vpin_limit=vpin_limit, **market)
+    return cost, _wave34_study_evidence(**evidence)
+
+
+def apply_wave33_infra_overlay(
+    *, live: bool = False, reduce_only: bool = False, order_intent: str = "ENTRY",
+    telemetry_ts_ms: int | None = None, now_ms: int | None = None, max_age_ms: int = 2_000,
+    atr: Wave34Number | None = None, vpin: Wave34Number | None = None,
+    hl_cancel_priority_rtt_ms: Wave34Number | None = None,
+    **evidence: Unpack[Wave34EvidenceInputs],
+) -> dict[str, object]:
+    """Configure a paper MM trial with a 4 ATR inventory stop in quote currency.
+
+    Passive quotes require VPIN below 0.70 and an observed cancel RTT of at
+    most 40 ms. Promotion additionally requires future-shuffled prefix
+    invariance, firm-trial DSR > 0.90, CSCV PBO <= 0.50 and purged OOS results.
+    """
+    strategy = "hl_mm.study"
+    intent = _wave34_intent(live, reduce_only, order_intent)
+    if intent not in {"ENTRY", "NORMAL"}:
+        return _wave34_result(strategy, intent, promotion_eligible=False)
+    vetoes = _wave34_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    atr_value = _wave34_decimal(atr, "atr", positive=True)
+    toxicity = _wave34_decimal(vpin, "vpin", maximum=1)
+    priority = _wave34_alo(hl_cancel_priority_rtt_ms)
+    report = _wave34_study_evidence(**evidence)
+    if atr_value is None or toxicity is None:
+        vetoes.append("MISSING_MM_STUDY_TELEMETRY")
+    if toxicity is not None and toxicity >= WAVE34_PASSIVE_VPIN_LIMIT:
+        vetoes.append("VPIN_TOXICITY_PAUSE")
+    if not priority:
+        vetoes.append("CANCEL_PRIORITY_ALO_REQUIRED")
+    with localcontext(_WAVE34_CONTEXT):
+        stop = 4 * atr_value if atr_value is not None else None
+    return _wave34_result(
+        strategy, intent, vetoes, **report,
+        inventory_stop_distance=str(stop) if stop is not None else None,
+        vpin_pause_threshold=str(WAVE34_PASSIVE_VPIN_LIMIT),
+        cancel_priority_eligible=priority,
+        promotion_eligible=not vetoes and not report["promotion_veto_reasons"],
+    )
 
 # ------------------------------------------------------------------------------------------------ the registration, as code
 DAYS = lambda a, b: [d.strftime("%Y-%m-%d") for d in pd.date_range(a, b)]
@@ -242,7 +360,6 @@ def pbo(matrix: np.ndarray) -> Dict[str, float]:
 
 
 def n_trials() -> int:
-    from apex.trials import REGISTRY_TRIALS
     return int(REGISTRY_TRIALS) + 4 * GRID_SIZE
 
 

@@ -18,9 +18,89 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+from decimal import Decimal, localcontext
 from typing import Optional, Tuple
 
+from apex.throne.strategies.breakout_strategy import (
+    Wave34Number,
+    _WAVE34_CONTEXT,
+    _wave34_alo,
+    _wave34_clock,
+    _wave34_decimal,
+    _wave34_intent,
+    _wave34_maker_fee,
+    _wave34_result,
+)
+
 INF = math.inf
+WAVE33_INFRA_UPGRADED = True
+WAVE34_RESURRECTION_UPGRADED = True
+PAPER_SHADOW_ONLY = True
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE = False
+live_order_capable = False
+
+WAVE34_PASSIVE_VPIN_LIMIT = Decimal("0.70")
+
+
+def apply_wave33_infra_overlay(
+    *, live: bool = False, reduce_only: bool = False, order_intent: str = "ENTRY",
+    telemetry_ts_ms: int | None = None, now_ms: int | None = None, max_age_ms: int = 2_000,
+    hl_cancel_priority_rtt_ms: Wave34Number | None = None, vpin: Wave34Number | None = None,
+    markout_bps: Wave34Number | None = None, inventory_fraction: Wave34Number | None = None,
+    signed_flow_imbalance: Wave34Number | None = None, venue: str = "hyperliquid",
+    o4_manipulation_veto: bool | None = None, symbol: str | None = None, hip3_growth_mode: bool = False,
+) -> dict[str, object]:
+    """Return bp offsets to add to the existing bid/ask widths.
+
+    Past own-fill markout is signed from the maker's perspective. Symmetric
+    widening is 4×VPIN plus any adverse markout. Signed buy flow shifts the
+    ask away from mid and sell flow shifts the bid, at up to 4 bp. Inventory
+    adds up to 2 bp on the side that would increase exposure.
+    """
+    strategy = "hl_mm.policy"
+    intent = _wave34_intent(live, reduce_only, order_intent)
+    if intent not in {"ENTRY", "NORMAL"}:
+        return _wave34_result(strategy, intent, passive_quotes_paused=True, cancel_priority_eligible=False)
+
+    vetoes = _wave34_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    maker = _wave34_maker_fee(symbol, hip3_growth_mode)
+    toxicity = _wave34_decimal(vpin, "vpin", maximum=1)
+    markout = _wave34_decimal(markout_bps, "markout_bps", minimum=-(10**18))
+    inventory = _wave34_decimal(inventory_fraction, "inventory_fraction", minimum=-1, maximum=1)
+    flow = _wave34_decimal(signed_flow_imbalance, "signed_flow_imbalance", minimum=-1, maximum=1)
+    priority = _wave34_alo(hl_cancel_priority_rtt_ms)
+    if o4_manipulation_veto is not None and not isinstance(o4_manipulation_veto, bool):
+        raise ValueError("o4_manipulation_veto must be bool")
+    if not isinstance(venue, str):
+        raise ValueError("venue must be a string")
+    venue = venue.strip().lower().replace("-", "_").replace(" ", "_")
+    if venue in {"drift", "drift_protocol", "driftprotocol", "drift_v2", "driftv2"}:
+        vetoes.append("DRIFT_PROTOCOL_BLOCKED")
+    elif venue not in {"hyperliquid", "hl"}:
+        vetoes.append("HYPERLIQUID_REQUIRED")
+    if o4_manipulation_veto:
+        vetoes.append("O4_MANIPULATION_VETO")
+    if not priority:
+        vetoes.append("CANCEL_PRIORITY_ALO_REQUIRED")
+    if toxicity is not None and toxicity >= WAVE34_PASSIVE_VPIN_LIMIT:
+        vetoes.append("VPIN_TOXICITY_PAUSE")
+    if None in (maker, toxicity, markout, inventory, flow, o4_manipulation_veto):
+        vetoes.append("MISSING_QUOTE_TELEMETRY")
+
+    bid = ask = None
+    if not vetoes:
+        with localcontext(_WAVE34_CONTEXT):
+            widen = 4 * toxicity + max(0, -markout)
+            bid = widen + 4 * max(0, -flow) + 2 * max(0, inventory)
+            ask = widen + 4 * max(0, flow) + 2 * max(0, -inventory)
+    return _wave34_result(
+        strategy, intent, vetoes, passive_quotes_paused=bool(vetoes),
+        cancel_priority_eligible=not vetoes,
+        maker_fee_bps=str(maker) if maker is not None else None,
+        bid_extra_width_bps=str(bid) if bid is not None else None,
+        ask_extra_width_bps=str(ask) if ask is not None else None,
+    )
 
 
 @dataclass(frozen=True)

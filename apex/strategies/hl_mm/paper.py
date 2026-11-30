@@ -18,12 +18,24 @@ from __future__ import annotations
 import json
 import math
 import os
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass, field
+from decimal import Decimal, localcontext
 from pathlib import Path
-from typing import Callable, Deque, Dict, List, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from apex.throne.strategies.breakout_strategy import (
+    Wave34Number,
+    _WAVE34_CONTEXT,
+    _wave34_clock,
+    _wave34_decimal,
+    _wave34_intent,
+    _wave34_ms,
+    _wave34_result,
+)
 
 from . import fees
 from .lead import gap_bp
@@ -33,8 +45,89 @@ from .sim import MARKOUTS_S, Engine, SimConfig
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 PAPER_SHADOW_ONLY: bool = True
 LIVE_ORDER_CAPABLE: bool = False
+live_order_capable = False
+WAVE33_INFRA_UPGRADED = True
+WAVE34_RESURRECTION_UPGRADED = True
 
 KEEP_MS = 120_000           # mid history kept for the lead gap and the markouts
+
+
+def apply_wave33_infra_overlay(
+    *, live: bool = False, reduce_only: bool = False, order_intent: str = "ENTRY",
+    telemetry_ts_ms: int | None = None, now_ms: int | None = None, max_age_ms: int = 2_000,
+    inventory_qty: Wave34Number | None = None, fill_qty: Wave34Number = 0,
+    fill_price: Wave34Number | None = None, fill_ts_ms: int | None = None,
+    mid_observations: Sequence[tuple[int, Wave34Number]] = (),
+    desired_delta_qty: Wave34Number = 0, peer_delta_qty: Wave34Number = 0,
+) -> dict[str, object]:
+    """Account for one simulated fill and propose crossing against a same-market peer.
+
+    Quantities are signed coin units; positive is buy. Pass inventory before
+    the fill and availability times in UTC ms. Markout is the signed return
+    from fill price to the first observed mid at or after each horizon, in
+    bp. Missing, late or future samples produce no markout. Crossing allocates
+    the smaller opposing quantity without treating a proposed match as a fill.
+    """
+    strategy = "hl_mm.paper"
+    intent = _wave34_intent(live, reduce_only, order_intent)
+    if intent not in {"ENTRY", "NORMAL"}:
+        return _wave34_result(strategy, intent, passive_quotes_paused=True, nettable_flow_tag=None)
+
+    vetoes = _wave34_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    minimum = -(10**18)
+    inventory = _wave34_decimal(inventory_qty, "inventory_qty", minimum=minimum)
+    fill = _wave34_decimal(fill_qty, "fill_qty", minimum=minimum)
+    desired = _wave34_decimal(desired_delta_qty, "desired_delta_qty", minimum=minimum)
+    peer = _wave34_decimal(peer_delta_qty, "peer_delta_qty", minimum=minimum)
+    fill_px = _wave34_decimal(fill_price, "fill_price", positive=True)
+    fill_at = _wave34_ms(fill_ts_ms, "fill_ts_ms")
+    if None in (inventory, fill, desired, peer):
+        vetoes.append("MISSING_INVENTORY_OR_CROSSING_INPUT")
+    if fill and None in (fill_px, fill_at, now_ms):
+        vetoes.append("MISSING_FILL_TELEMETRY")
+    if fill_at is not None and now_ms is not None and fill_at > now_ms:
+        vetoes.append("FUTURE_FILL_TELEMETRY")
+
+    times: list[int] = []
+    mids: list[Decimal] = []
+    previous = None
+    for observed_ms, mid in mid_observations:
+        observed = _wave34_ms(observed_ms, "mid observation timestamp")
+        if observed is None or (previous is not None and observed <= previous):
+            raise ValueError("mid observation timestamps must be strictly increasing")
+        previous = observed
+        if now_ms is None or observed > now_ms:
+            continue
+        price = _wave34_decimal(mid, "observed mid", positive=True)
+        if price is None:
+            raise ValueError("observed mid is required")
+        times.append(observed)
+        mids.append(price)
+
+    markouts: dict[str, str | None] = dict.fromkeys(("1s", "5s", "30s"))
+    crossed = Decimal(0)
+    residual = desired
+    with localcontext(_WAVE34_CONTEXT):
+        if fill and None not in (fill_px, fill_at, now_ms) and fill_at <= now_ms:
+            if inventory is not None:
+                inventory += fill
+            side = 1 if fill > 0 else -1
+            for seconds in (1, 5, 30):
+                target = fill_at + seconds * 1000
+                index = bisect_left(times, target)
+                if index < len(times) and times[index] - target <= max_age_ms:
+                    markouts[f"{seconds}s"] = str(side * (mids[index] - fill_px) * 10_000 / fill_px)
+        if not vetoes and desired and peer and (desired > 0) != (peer > 0):
+            crossed = min(abs(desired), abs(peer)).copy_sign(desired)
+            residual = desired - crossed
+    return _wave34_result(
+        strategy, intent, vetoes, passive_quotes_paused=bool(vetoes),
+        nettable_flow_tag="CENTER_BOOK_NETTABLE" if not vetoes and desired else None,
+        inventory_qty=str(inventory) if inventory is not None else None,
+        internal_crossed_qty=str(crossed),
+        external_residual_qty=str(residual) if residual is not None else None,
+        markouts_bps=markouts,
+    )
 
 
 @dataclass
