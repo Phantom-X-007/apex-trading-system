@@ -4,6 +4,18 @@ Readiness = 100 * passed checks / listed checks, rounded down to 2 decimals.
 For an atomic route, gross USD surplus (after returning principal) minus the
 flash fee, gas and tip must be strictly positive and meet the net USD floor.
 The same calculation cannot establish atomicity across HyperEVM and HyperCore.
+
+Engineering readiness uses the same formula over the checks that need no owner
+account: the sealed source, native kernels, local invariants and the disarmed
+state. The remaining checks are owner account blockers: the private RPC, the
+gas wallet, the executor address and the owner-recorded fork evidence.
+
+Public RPC probes (Wave 38-A) send ``User-Agent: apex-preflight/1.0``. The
+default Python agent receives HTTP 403 from the Arbitrum and Base endpoints.
+Each network lists a fixed public mirror that is tried only after the primary
+fails or returns an invalid response. The public Sui fullnode no longer serves
+JSON-RPC, so the probe reads the official GraphQL service. It passes only when
+the reported genesis digest is Sui mainnet's.
 """
 
 from __future__ import annotations
@@ -40,6 +52,9 @@ _EXECUTOR_SOURCE = "contracts/ApexAtomicFlashExecutor.sol"
 _EXECUTOR_ARTIFACT = Path("mev_bot/artifacts/ApexAtomicFlashExecutor.json")
 _JSON_LIMIT = 64 * 1024
 _RPC_TIMEOUT_S = 4.0
+# One attempt per listed endpoint plus a margin. Each probe thread gets one deadline.
+_RPC_DEADLINE_S = 2 * _RPC_TIMEOUT_S + 2.0
+_USER_AGENT = "apex-preflight/1.0"
 _DECIMAL_CONTEXT = Context(prec=48, rounding=ROUND_DOWN)
 _USD = re.compile(r"(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,12})?")
 _EVM_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
@@ -52,9 +67,35 @@ _PUBLIC_RPC = {
     "optimism": ("https://mainnet.optimism.io", "eth_chainId", 10),
     "ethereum": ("https://ethereum-rpc.publicnode.com", "eth_chainId", 1),
     "solana": ("https://api.mainnet-beta.solana.com", "getSlot", None),
-    "sui": ("https://fullnode.mainnet.sui.io", "suix_getLatestSuiSystemState", None),
+    "sui": ("https://graphql.mainnet.sui.io/graphql", "suix_getLatestSuiSystemState", None),
     "hyperevm": ("https://rpc.hyperliquid.xyz/evm", "eth_chainId", 999),
 }
+# Primary first, then the public mirror. "jsonrpc" posts the probe message
+# unchanged. "sui_graphql" sends one fixed read-only query and returns the
+# result as the JSON-RPC system-state fields that _valid_rpc_result checks.
+_PUBLIC_RPC_ENDPOINTS = {
+    "arbitrum": (("https://arb1.arbitrum.io/rpc", "jsonrpc"),
+                 ("https://arbitrum-one-rpc.publicnode.com", "jsonrpc")),
+    "base": (("https://mainnet.base.org", "jsonrpc"), ("https://base-rpc.publicnode.com", "jsonrpc")),
+    "optimism": (("https://mainnet.optimism.io", "jsonrpc"), ("https://optimism-rpc.publicnode.com", "jsonrpc")),
+    "ethereum": (("https://ethereum-rpc.publicnode.com", "jsonrpc"), ("https://cloudflare-eth.com", "jsonrpc")),
+    "solana": (("https://api.mainnet-beta.solana.com", "jsonrpc"), ("https://solana-rpc.publicnode.com", "jsonrpc")),
+    "sui": (("https://graphql.mainnet.sui.io/graphql", "sui_graphql"), ("https://mainnet.suiet.app", "jsonrpc")),
+    "hyperevm": (("https://rpc.hyperliquid.xyz/evm", "jsonrpc"), ("https://hyperliquid.drpc.org", "jsonrpc")),
+}
+# A full Sui system state (the mirror's reply) is about 240 KB.
+_RESPONSE_LIMITS = {"sui": 1024 * 1024}
+# Sui mainnet's chain identifier is the first 4 bytes of its genesis checkpoint digest.
+_SUI_MAINNET_CHAIN = "35834a8a"
+_SUI_MAINNET_GENESIS_DIGEST_HEX = "35834a8ac17ca48fb14ac8f99c17c98747e95dd07294ae41a46b382246a4499b"
+_SUI_GRAPHQL_QUERY = "{chainIdentifier epoch{epochId protocolConfigs{protocolVersion}}}"
+_BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+# Checks that need an owner account or owner-recorded evidence. Every other
+# check is engineering work this checkout can verify by itself.
+ACCOUNT_CONNECTION_CHECKS = (
+    "private_rpc_configured", "gas_wallet_configured", "executor_address_configured",
+    "fork_gas_runway", "fork_atomic_simulation",
+)
 _NETWORKS = {
     "evm": ("arbitrum", "base", "optimism", "ethereum"),
     "solana": ("solana",),
@@ -343,17 +384,65 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _rpc_http(network, message, timeout):
-    url, method, _ = _PUBLIC_RPC[network]
-    if message["method"] != method or message["params"] != []:
-        raise ValueError("RPC method refused")
-    request = Request(url, json.dumps(message).encode(), {"Content-Type": "application/json"})
+def _post_json(url, payload, timeout, limit=_JSON_LIMIT):
+    """POST one JSON body to a fixed public URL: no proxy, no redirects, bounded read."""
+    headers = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": _USER_AGENT}
+    request = Request(url, json.dumps(payload).encode(), headers)
     opener = build_opener(ProxyHandler({}), _NoRedirect())
     with opener.open(request, timeout=timeout) as response:
-        raw = response.read(_JSON_LIMIT + 1)
-    if len(raw) > _JSON_LIMIT:
+        raw = response.read(limit + 1)
+    if len(raw) > limit:
         raise ValueError("RPC response too large")
     return _decode_json(raw)
+
+
+def _base58_hex(text):
+    if not isinstance(text, str) or not 32 <= len(text) <= 44 or any(c not in _BASE58_ALPHABET for c in text):
+        return None
+    value = 0
+    for char in text:
+        value = value * 58 + _BASE58_ALPHABET.index(char)
+    return value.to_bytes(32, "big").hex() if value < 1 << 256 else None
+
+
+def _sui_graphql(url, timeout):
+    """Read the epoch and protocol version from Sui GraphQL as a JSON-RPC style reply."""
+    reply = _post_json(url, {"query": _SUI_GRAPHQL_QUERY}, timeout)
+    data = reply.get("data") if isinstance(reply, dict) and "errors" not in reply else None
+    epoch = data.get("epoch") if isinstance(data, dict) else None
+    configs = epoch.get("protocolConfigs") if isinstance(epoch, dict) else None
+    epoch_id = epoch.get("epochId") if isinstance(epoch, dict) else None
+    version = configs.get("protocolVersion") if isinstance(configs, dict) else None
+    if (not isinstance(data, dict) or _base58_hex(data.get("chainIdentifier")) != _SUI_MAINNET_GENESIS_DIGEST_HEX
+            or type(epoch_id) is not int or type(version) is not int or not 0 <= epoch_id < 2**64
+            or not 0 < version < 2**64):
+        return {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "SUI_GRAPHQL_REPLY_REFUSED"}}
+    return {"jsonrpc": "2.0", "id": 1, "result": {
+        "epoch": str(epoch_id), "protocolVersion": str(version), "chainIdentifier": _SUI_MAINNET_CHAIN,
+    }}
+
+
+def _rpc_http(network, message, timeout):
+    """Probe the primary public endpoint, then its fixed mirror; return the first valid reply."""
+    _, method, expected = _PUBLIC_RPC[network]
+    if message != {"jsonrpc": "2.0", "id": 1, "method": method, "params": []}:
+        raise ValueError("RPC method refused")
+    last_reply, last_error = None, None
+    for url, protocol in _PUBLIC_RPC_ENDPOINTS[network]:
+        try:
+            if protocol == "sui_graphql":
+                reply = _sui_graphql(url, timeout)
+            else:
+                reply = _post_json(url, message, timeout, _RESPONSE_LIMITS.get(network, _JSON_LIMIT))
+        except Exception as error:  # an unreachable or refusing endpoint moves on to the mirror
+            last_error = error
+            continue
+        if _rpc_reply_passes(method, expected, reply):
+            return reply
+        last_reply = reply
+    if last_reply is not None:
+        return last_reply
+    raise RuntimeError("Every public endpoint failed") from last_error
 
 
 def _valid_rpc_result(method, expected, result):
@@ -364,7 +453,13 @@ def _valid_rpc_result(method, expected, result):
     return isinstance(result, dict) and all(
         isinstance(result.get(key), str) and re.fullmatch(r"[0-9]{1,20}", result[key])
         for key in ("epoch", "protocolVersion")
-    ) and int(result["protocolVersion"]) > 0
+    ) and int(result["protocolVersion"]) > 0 and result.get("chainIdentifier", _SUI_MAINNET_CHAIN) == _SUI_MAINNET_CHAIN
+
+
+def _rpc_reply_passes(method, expected, response):
+    return (isinstance(response, dict) and response.get("jsonrpc") == "2.0"
+            and type(response.get("id")) is int and response["id"] == 1
+            and "error" not in response and _valid_rpc_result(method, expected, response.get("result")))
 
 
 def _probe_public_rpcs(transport):
@@ -374,16 +469,13 @@ def _probe_public_rpcs(transport):
         request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": []}
         try:
             response = transport(network, request, _RPC_TIMEOUT_S)
-            passed = (isinstance(response, dict) and response.get("jsonrpc") == "2.0"
-                      and type(response.get("id")) is int and response["id"] == 1
-                      and "error" not in response and _valid_rpc_result(method, expected, response.get("result")))
-            result = "PASS" if passed else "INVALID_RESPONSE"
+            result = "PASS" if _rpc_reply_passes(method, expected, response) else "INVALID_RESPONSE"
         except Exception:
             result = "UNAVAILABLE"
         responses.put((network, result))
 
     results = dict.fromkeys(_PUBLIC_RPC, "TIMEOUT")
-    deadline = time.monotonic() + _RPC_TIMEOUT_S
+    deadline = time.monotonic() + _RPC_DEADLINE_S
     for network, (_, method, expected) in _PUBLIC_RPC.items():
         Thread(target=probe, args=(network, method, expected), daemon=True).start()
     for _ in _PUBLIC_RPC:
@@ -460,10 +552,17 @@ def _gas_plan():
                    "sui_reference_sui": ["15", "40"], "hyperevm_reference_usd": ["30", "100"]}
 
 
-def _track(checks, environment, networks, floor, **details):
+def _percent(passed, total):
+    if total <= 0:
+        return Decimal("0.00")
     with localcontext(_DECIMAL_CONTEXT):
-        percent = (100 * Decimal(sum(checks.values())) / len(checks)).quantize(Decimal("0.01"))
+        return (100 * Decimal(passed) / total).quantize(Decimal("0.01"))
+
+
+def _track(checks, environment, networks, floor, **details):
+    percent = _percent(sum(checks.values()), len(checks))
     blockers = [name for name, passed in checks.items() if not passed]
+    engineering = {name: passed for name, passed in checks.items() if name not in ACCOUNT_CONNECTION_CHECKS}
     return {
         "status": "BLOCKED" if blockers else "DRY_RUN_EVIDENCE_COMPLETE",
         "readiness_pct": format(percent, "f"),
@@ -473,6 +572,36 @@ def _track(checks, environment, networks, floor, **details):
         "networks": networks,
         "minimum_net_profit_usd": format(floor, "f"),
         **details,
+        "engineering_checks_passed": sum(engineering.values()),
+        "engineering_checks_total": len(engineering),
+        "engineering_readiness_pct": format(_percent(sum(engineering.values()), len(engineering)), "f"),
+        "engineering_blockers": [name for name, passed in engineering.items() if not passed],
+        "account_connection_blockers": [name for name in ACCOUNT_CONNECTION_CHECKS
+                                        if name in checks and not checks[name]],
+    }
+
+
+def _pre_account_summary(tracks, public_rpc, probed):
+    passed = sum(track["engineering_checks_passed"] for track in tracks.values())
+    total = sum(track["engineering_checks_total"] for track in tracks.values())
+    rpc_passed = sum(status == "PASS" for status in public_rpc.values())
+    engineering_done = total > 0 and passed == total
+    rpc_verified = probed and rpc_passed == len(_PUBLIC_RPC)
+    remaining = {name: list(track["account_connection_blockers"]) for name, track in tracks.items()}
+    account_remaining = any(remaining.values())
+    return {
+        "engineering_checks_passed": passed,
+        "engineering_checks_total": total,
+        "engineering_readiness_pct": format(_percent(passed, total), "f"),
+        "all_engineering_checks_passed": engineering_done,
+        "engineering_blockers": {name: list(track["engineering_blockers"]) for name, track in tracks.items()},
+        "public_rpc_probed": probed,
+        "public_rpc_passed": rpc_passed,
+        "public_rpc_total": len(_PUBLIC_RPC),
+        "public_rpc_verified": rpc_verified,
+        "account_connection_blockers": remaining,
+        "account_connection_remaining": account_remaining,
+        "only_account_connection_remaining": engineering_done and rpc_verified and account_remaining,
     }
 
 
@@ -544,6 +673,8 @@ def run_4chain_preflight_snapshot(
         }
         tracks[track] = _track(checks, env_report, fork, floor, **details[track])
 
+    public_rpc = (_probe_public_rpcs(_rpc_http if rpc_transport is None else rpc_transport)
+                  if probe_public_rpcs else dict.fromkeys(_PUBLIC_RPC, "NOT_REQUESTED"))
     body = {
         "schema": SCHEMA,
         "execution_mode": EXECUTION_MODE,
@@ -554,8 +685,8 @@ def run_4chain_preflight_snapshot(
         "gas_plan": _gas_plan(),
         "fork_evidence_status": fork_status,
         "chains": tracks,
-        "public_rpc": (_probe_public_rpcs(_rpc_http if rpc_transport is None else rpc_transport)
-                       if probe_public_rpcs else dict.fromkeys(_PUBLIC_RPC, "NOT_REQUESTED")),
+        "public_rpc": public_rpc,
+        "pre_account_summary": _pre_account_summary(tracks, public_rpc, bool(probe_public_rpcs)),
     }
     return body | {"snapshot_sha256": hashlib.sha256(canonical_json(body).encode()).hexdigest()}
 
