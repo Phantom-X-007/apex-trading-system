@@ -169,6 +169,8 @@ PROVIDER_OF_SOURCE = {
 CLOSED, OPEN, HALF_OPEN = "CLOSED", "OPEN", "HALF_OPEN"
 
 _CTX = Context(prec=50)
+# Engine-facing volatility inputs: well inside the 32-significant-digit exact-decimal bound.
+_VOL_CTX = Context(prec=16)
 _ZERO = Decimal(0)
 _HUNDRED = Decimal(100)
 _BP = Decimal(10_000)
@@ -1449,7 +1451,10 @@ def _public_trade_bars(doc, coin, received_ms):
         if not bars:
             raise FeedError("missing_closed_public_trades")
         mean = sum(prices) / len(prices)
-        volatility = (sum((price - mean) ** 2 for price in prices) / len(prices)).sqrt()
+        variance = sum((price - mean) ** 2 for price in prices) / len(prices)
+    # W35-E: the 50-digit working context gives a 50-digit irrational sqrt, but the MM engine only
+    # accepts exact decimals of <= 32 digits; every live market used to fail as INVALID_BOOK.
+    volatility = _VOL_CTX.sqrt(variance)
     return [mm.PublicTradeBar(coin, "hyperliquid", close, buy, sell, received_ms)
             for close, (buy, sell) in sorted(bars.items())], volatility
 

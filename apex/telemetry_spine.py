@@ -3,6 +3,12 @@
 Funding spreads are Hyperliquid minus CEX. Annualized rates are simple 365-day
 fractions. Price spreads are Binance mark over Hyperliquid mark, less the
 concurrent USDCUSDT spot basis. None of these spreads models an executable fill.
+
+When Binance futures (fapi.binance.com) is unreachable from this host at the transport
+layer (DNS/TLS hostname mismatch, geo block, timeout), the allowlisted public Bybit v5
+linear and OKX v5 funding feeds serve as the CEX comparison instead. The snapshot then
+carries a `cex_fallback` record and Bybit-mark `fallback_basis_adjusted_spreads`; Bybit
+or OKX values are never written into Binance-labelled fields.
 """
 
 from __future__ import annotations
@@ -15,7 +21,7 @@ import tempfile
 import time
 from decimal import Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 PAPER_SHADOW_ONLY = True
@@ -26,6 +32,13 @@ HL_INFO = "https://api.hyperliquid.xyz/info"
 BINANCE_FUTURES = "https://fapi.binance.com/fapi/v1"
 BINANCE_SPOT_BOOK = "https://api.binance.com/api/v3/ticker/bookTicker"
 BYBIT_TICKERS = "https://api.bybit.com/v5/market/tickers"
+OKX_FUNDING = "https://www.okx.com/api/v5/public/funding-rate"
+# Public, read-only market-data hosts this module may contact (SSRF allowlist).
+PUBLIC_HOSTS = frozenset({
+    "api.hyperliquid.xyz", "fapi.binance.com", "api.binance.com", "api.bybit.com", "www.okx.com",
+})
+_HOUR_MS = 3_600_000
+USER_AGENT = "apex-public-feeds/1"
 HIP3_DEXES = ("xyz", "io", "para")
 TIMEOUT_SECONDS = 6
 BP = Decimal("10000")
@@ -192,16 +205,26 @@ def scan_hip3_dislocations(dex_contexts: dict, *, min_oi_usd=MIN_HIP3_OI_USD) ->
     return {"markets": markets, "dead_dexes": dead_dexes, "errors": errors}
 
 
+def _check_public_url(url: str) -> None:
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.hostname not in PUBLIC_HOSTS or parts.username or parts.password:
+        raise ValueError("refused non-allowlisted telemetry host")
+
+
 def _get(url: str, *, params: dict, timeout: int):
+    _check_public_url(url)
     if params:
         url = f"{url}?{urlencode(params)}"
-    with urlopen(url, timeout=timeout) as response:
+    # Generic client name (no person, account or machine); OKX refuses urllib's default agent.
+    request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urlopen(request, timeout=timeout) as response:
         return _load_response(response)
 
 
 def _post(url: str, *, json: dict, timeout: int):
+    _check_public_url(url)
     request = Request(url, data=_canonical_json(json).encode("utf-8"),
-                      headers={"Content-Type": "application/json"}, method="POST")
+                      headers={"Content-Type": "application/json", "User-Agent": USER_AGENT}, method="POST")
     with urlopen(request, timeout=timeout) as response:
         return _load_response(response)
 
@@ -228,7 +251,45 @@ def _bybit_rows(get) -> dict:
     return _index_rows(reply["result"]["list"], "symbol")
 
 
-def _funding_row(coin, context, binance_row, intervals, bybit_row, errors) -> dict | None:
+def _okx_epoch_ms(value, field: str) -> int:
+    if not isinstance(value, str) or not value.isdigit() or len(value) > 16:
+        raise ValueError(f"OKX {field} must be an epoch millisecond string")
+    return int(value)
+
+
+def _okx_rows(get) -> dict:
+    """OKX v5 public funding for every USDT swap, keyed like Binance/Bybit (`BTCUSDT`)."""
+    reply = get(OKX_FUNDING, params={"instId": "ANY"}, timeout=TIMEOUT_SECONDS)
+    if not isinstance(reply, dict) or reply.get("code") != "0" or not isinstance(reply.get("data"), list):
+        raise ValueError("OKX rejected funding request")
+    rows = {}
+    for row in reply["data"]:
+        inst = row.get("instId") if isinstance(row, dict) else None
+        if not isinstance(inst, str) or not inst.endswith("-USDT-SWAP") or row.get("instType") != "SWAP":
+            continue
+        symbol = inst.removesuffix("-USDT-SWAP") + "USDT"
+        if symbol == "USDT" or symbol in rows:
+            raise ValueError("missing or duplicate OKX instrument")
+        rows[symbol] = row
+    if not rows:
+        raise ValueError("OKX returned no USDT swaps")
+    return rows
+
+
+def _okx_interval_hours(row) -> Decimal:
+    this = _okx_epoch_ms(row.get("fundingTime"), "fundingTime")
+    following = _okx_epoch_ms(row.get("nextFundingTime"), "nextFundingTime")
+    if following <= this or (following - this) % _HOUR_MS or following - this > 24 * _HOUR_MS:
+        raise ValueError("OKX funding interval must be whole hours within one day")
+    return Decimal((following - this) // _HOUR_MS)
+
+
+def _transport_failure(exc: Exception) -> bool:
+    """DNS, TLS (hostname mismatch), HTTP refusal and timeouts: the venue is unreachable, not corrupt."""
+    return isinstance(exc, OSError)
+
+
+def _funding_row(coin, context, binance_row, intervals, bybit_row, errors, okx_row=None) -> dict | None:
     result = _capture(errors, "hyperliquid_funding",
                       lambda: compute_funding_spreads(context["funding"]), coin=coin)
     if result is None:
@@ -249,9 +310,30 @@ def _funding_row(coin, context, binance_row, intervals, bybit_row, errors) -> di
         )
         if comparison is not None:
             result["bybit"] = comparison
-    if result["hl_cap_pin"] or "binance" in result or "bybit" in result:
+    if okx_row is not None:
+        comparison = _capture(
+            errors, "okx_funding",
+            lambda: _cex_funding(hl_rate, okx_row["fundingRate"], _okx_interval_hours(okx_row)),
+            coin=coin,
+        )
+        if comparison is not None:
+            result["okx"] = comparison
+    if result["hl_cap_pin"] or any(venue in result for venue in ("binance", "bybit", "okx")):
         return {"coin": coin, **result}
     return None
+
+
+def compute_cex_basis_adjusted_spread(venue: str, hl_price, cex_mark_usdt, usdc_usdt_mid) -> dict:
+    """Venue-labelled form of `compute_basis_adjusted_spread` for a fallback CEX mark."""
+    spread = compute_basis_adjusted_spread(hl_price, cex_mark_usdt, usdc_usdt_mid)
+    return {
+        "cex_venue": venue,
+        "hl_mark_usdc": spread["hl_mark_usdc"],
+        "cex_mark_usdt": spread["binance_mark_usdt"],
+        "raw_bp": spread["raw_bp"],
+        "usdc_usdt_basis_bp": spread["usdc_usdt_basis_bp"],
+        "adjusted_bp": spread["adjusted_bp"],
+    }
 
 
 def _canonical_json(value, *, default=None) -> str:
@@ -280,21 +362,30 @@ def build_snapshot(*, get=_get, post=_post, now_ms: int | None = None, include_b
             raise ValueError("expected Hyperliquid meta and asset contexts")
         return payload
 
-    def binance_rows(endpoint):
-        return _index_rows(get(f"{BINANCE_FUTURES}/{endpoint}", params={}, timeout=TIMEOUT_SECONDS), "symbol")
+    binance_failures = []
 
-    errors, funding, basis_adjusted = [], [], []
+    def binance_rows(endpoint):
+        try:
+            return _index_rows(get(f"{BINANCE_FUTURES}/{endpoint}", params={}, timeout=TIMEOUT_SECONDS), "symbol")
+        except Exception as exc:
+            binance_failures.append((endpoint, _transport_failure(exc)))
+            raise
+
+    errors, funding, basis_adjusted, fallback_basis = [], [], [], []
     with localcontext(CALCULATION_CONTEXT):
         hl = _capture(errors, "hyperliquid", lambda: _hl_contexts(hl_info())) or {}
         binance = _capture(errors, "binance", lambda: binance_rows("premiumIndex")) or {}
         mid = _capture(errors, "binance_spot", lambda: _spot_mid(get))
         intervals = _capture(errors, "binance_funding_info", lambda: binance_rows("fundingInfo"))
         bybit = (_capture(errors, "bybit", lambda: _bybit_rows(get)) or {}) if include_bybit else {}
+        # Binance futures unreachable at the transport layer -> allowlisted Bybit/OKX public fallback.
+        fallback_active = ("premiumIndex", True) in binance_failures
+        okx = (_capture(errors, "okx", lambda: _okx_rows(get)) or {}) if fallback_active else {}
 
         for coin, context in sorted(hl.items()):
             symbol = f"{coin}USDT"
             binance_row = binance.get(symbol)
-            row = _funding_row(coin, context, binance_row, intervals, bybit.get(symbol), errors)
+            row = _funding_row(coin, context, binance_row, intervals, bybit.get(symbol), errors, okx.get(symbol))
             if row is not None:
                 funding.append(row)
             if binance_row is not None and mid is not None:
@@ -305,6 +396,32 @@ def build_snapshot(*, get=_get, post=_post, now_ms: int | None = None, include_b
                 )
                 if spread is not None:
                     basis_adjusted.append({"coin": coin, **spread})
+            bybit_row = bybit.get(symbol)
+            if fallback_active and bybit_row is not None and mid is not None:
+                spread = _capture(
+                    errors, "fallback_price_spread",
+                    lambda: compute_cex_basis_adjusted_spread("bybit", context["markPx"], bybit_row["markPrice"], mid),
+                    coin=coin,
+                )
+                if spread is not None:
+                    fallback_basis.append({"coin": coin, **spread})
+
+        cex_fallback = None
+        if fallback_active:
+            venues = [venue for venue, rows in (("bybit", bybit), ("okx", okx)) if rows]
+            covered = sum(1 for row in funding if "bybit" in row or "okx" in row)
+            unreachable = [row for row in errors if row["source"] in ("binance", "binance_funding_info")]
+            if venues and covered:
+                # The venue is unreachable from this host, not corrupt: the fallback covers it, so the
+                # Binance transport failures are kept here as resolved diagnostics, not open errors.
+                errors = [row for row in errors if row not in unreachable]
+            cex_fallback = {
+                "primary": "binance_futures",
+                "status": "ACTIVE" if venues and covered else "FAILED",
+                "primary_errors": sorted(unreachable, key=lambda item: (item["source"], item["error"])),
+                "fallback_venues": venues,
+                "funding_rows_covered": covered,
+            }
 
         dex_payloads = {}
         for dex in HIP3_DEXES:
@@ -324,6 +441,9 @@ def build_snapshot(*, get=_get, post=_post, now_ms: int | None = None, include_b
             "hip3_dislocations": hip3,
             "errors": errors,
         }
+        if cex_fallback is not None:
+            snapshot["cex_fallback"] = cex_fallback
+            snapshot["fallback_basis_adjusted_spreads"] = fallback_basis
     body = _canonical_json(snapshot, default=_decimal_string)
     result = json.loads(body)
     result["snapshot_sha256"] = hashlib.sha256(body.encode("utf-8")).hexdigest()

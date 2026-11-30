@@ -182,6 +182,83 @@ class _Rejected(ValueError):
     """Input rejection with a fixed, publishable reason."""
 
 
+# --- input provenance (W35-E) ------------------------------------------------------------------------
+# A row with this status came from a verified, fresh *offline fixture* (synthetic sample / red-team stress
+# drill) while the caller declared `input_mode="live-public"`. It is shown, never scored: it adds nothing to
+# the risk score, flags, compound alerts or the opportunity board, and it is not counted as blind coverage.
+# Corrupt, stale, future or unsafe fixtures still fail closed as INVALID.
+SIMULATED = "SIMULATED"
+OFFLINE_FIXTURE_ORIGIN = "offline_fixture"
+# Live-public mode is defined by these producers. A fixture standing in for one means its live refresh
+# failed, so it is never quarantined: it fails closed as INVALID (blind coverage), never reads as calm.
+LIVE_CORE_FEEDS: tuple[str, ...] = ("ops_sentinel", "telemetry_spine", "oev_oracle")
+
+
+class SnapshotSet(dict):
+    """Engine snapshots keyed by feed name that remember which entries are offline fixtures.
+
+    Replacing an entry (`[]=`, `update`, `setdefault`, `|=`) drops its fixture mark, so a live overlay
+    written over a sample baseline is scored as live evidence while untouched baselines stay fixtures.
+    """
+
+    def __init__(self, items=(), *, offline_fixture_feeds: Iterable[str] = ()):
+        super().__init__(items)
+        self._offline_fixture_feeds = {name for name in offline_fixture_feeds if isinstance(name, str)}
+
+    @property
+    def offline_fixture_feeds(self) -> frozenset[str]:
+        return frozenset(name for name in self._offline_fixture_feeds if name in self)
+
+    def mark_offline_fixture(self, name: str) -> None:
+        if isinstance(name, str) and name in self:
+            self._offline_fixture_feeds.add(name)
+
+    def __setitem__(self, key, value) -> None:
+        super().__setitem__(key, value)
+        self._offline_fixture_feeds.discard(key)
+
+    def update(self, *args, **kwargs) -> None:
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def copy(self) -> "SnapshotSet":
+        return SnapshotSet(self, offline_fixture_feeds=self._offline_fixture_feeds)
+
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+
+        return SnapshotSet({key: deepcopy(value, memo) for key, value in self.items()},
+                           offline_fixture_feeds=self._offline_fixture_feeds)
+
+    def __reduce__(self):
+        return (_rebuild_snapshot_set, (dict(self), sorted(self._offline_fixture_feeds)))
+
+
+def _rebuild_snapshot_set(items, fixtures):
+    return SnapshotSet(items, offline_fixture_feeds=fixtures)
+
+
+def _fixture_feeds(snapshots: Mapping, explicit) -> frozenset[str]:
+    names = set(snapshots.offline_fixture_feeds) if isinstance(snapshots, SnapshotSet) else set()
+    if explicit is not None:
+        if isinstance(explicit, (str, bytes)) or not isinstance(explicit, Iterable):
+            raise ValueError("offline_fixture_feeds must be an iterable of feed names")
+        explicit = list(explicit)
+        if any(not isinstance(name, str) for name in explicit):
+            raise ValueError("offline_fixture_feeds must be an iterable of feed names")
+        names.update(explicit)
+    return frozenset(name for name in names if name in _FEEDS and name in snapshots)
+
+
 def _number(value) -> Decimal:
     if type(value) not in (int, str, Decimal):
         raise _Rejected("payload")
@@ -2443,6 +2520,23 @@ def _build_solana_speed_board(upstreams: dict, extra: dict) -> dict:
     }
 
 
+def _read_fixture(name, feed, value, now_ms, fixture_flags, fixture_metrics, extra) -> dict:
+    """Verify an offline fixture exactly like live input, then quarantine it as SIMULATED.
+
+    Its flags and metrics are kept apart from live evidence; its opportunities are dropped.
+    """
+    local_flags, local_metrics = set(), {}
+    row = _read(name, feed, value, now_ms, local_flags, [], local_metrics, {} if name in LIVE_CORE_FEEDS else extra)
+    if row["status"] not in _RANK:
+        return row  # corrupt / stale / future / unsafe fixtures still fail closed
+    if name in LIVE_CORE_FEEDS:
+        return {**row, "status": "INVALID", "origin": OFFLINE_FIXTURE_ORIGIN, "reason": "offline_fixture_in_live_mode"}
+    fixture_flags.update(local_flags)
+    fixture_metrics.update(local_metrics)
+    return {**row, "status": SIMULATED, "fixture_status": row["status"], "origin": OFFLINE_FIXTURE_ORIGIN,
+            "simulated_stress_fixture": True, "reason": "offline_fixture_not_live_evidence"}
+
+
 def _read(name, feed, value, now_ms, flags, board, metrics, extra=None) -> dict:
     row = {"status": "INVALID", "sha12": None, "integrity": None, "age_ms": None}
     try:
@@ -2570,7 +2664,8 @@ _DEFCON = (
 )
 
 
-def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode: str = "saved") -> dict:
+def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode: str = "saved",
+                                  offline_fixture_feeds: Iterable[str] | None = None) -> dict:
     """Classify all institutional snapshots at an explicit, inclusive watermark.
 
     Omit absent feeds. Missing newer Wave 7-11 feeds degrade cleanly without
@@ -2578,18 +2673,31 @@ def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode
     feeds as an invalid value (for example None) to fail closed. Only valid and
     fresh evidence contributes to cascade signals, aggregate metrics and the
     opportunity board.
+
+    Provenance: feeds named in `offline_fixture_feeds`, or marked as fixtures on a
+    `SnapshotSet`, are synthetic samples. In `input_mode="live-public"` a verified, fresh
+    fixture is reported as `SIMULATED` and never moves DEFCON (a sample stress drill is not a
+    live emergency); a corrupt or stale one still fails closed. Other modes are unchanged,
+    so offline drills keep their full red-team escalation.
     """
     if type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS:
         raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
     if not isinstance(snapshots, Mapping) or input_mode not in ("saved", "offline-sample", "live-public"):
         raise ValueError("invalid aggregation input")
+    fixtures = _fixture_feeds(snapshots, offline_fixture_feeds) if input_mode == "live-public" else frozenset()
     flags, board, metrics, extra = set(), [], {}, {}
+    fixture_flags, fixture_metrics = set(), {}
     with localcontext(_CONTEXT):
-        upstreams = {
-            name: _read(name, feed, snapshots[name], now_ms, flags, board, metrics, extra) if name in snapshots else
-            {"status": "MISSING", "sha12": None, "integrity": None, "age_ms": None, "reason": "absent"}
-            for name, feed in _FEEDS.items()
-        }
+        upstreams = {}
+        for name, feed in _FEEDS.items():
+            if name not in snapshots:
+                upstreams[name] = {"status": "MISSING", "sha12": None, "integrity": None, "age_ms": None,
+                                   "reason": "absent"}
+            elif name in fixtures:
+                upstreams[name] = _read_fixture(name, feed, snapshots[name], now_ms, fixture_flags,
+                                                fixture_metrics, extra)
+            else:
+                upstreams[name] = _read(name, feed, snapshots[name], now_ms, flags, board, metrics, extra)
         score, alerts = _risk(upstreams, flags)
         _, defcon, posture = next(level for level in _DEFCON if score >= level[0])
         evacuation_required = "COUNTERPARTY_SOLVENCY_EVACUATION" in alerts
@@ -2607,9 +2715,13 @@ def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode
         metrics["risk_reductions_allowed"] = True
         metrics["evacuation_review_required"] = evacuation_required
         _crossing_opportunity(upstreams, metrics, board)
-        zero_cap_warroom = _build_zero_capital_warroom(upstreams, extra)
-        master_desks_board = _build_master_desks_board(upstreams, metrics, extra)
-        solana_speed_stack = _build_solana_speed_board(upstreams, extra)
+        # Paper display boards keep rendering simulated desks from their fixture status; only the risk
+        # roll-up above (score, DEFCON, posture, alerts, signals, metrics, opportunities) is live-only.
+        board_view = {name: ({**row, "status": row["fixture_status"]} if row["status"] == SIMULATED else row)
+                      for name, row in upstreams.items()}
+        zero_cap_warroom = _build_zero_capital_warroom(board_view, extra)
+        master_desks_board = _build_master_desks_board(board_view, {**fixture_metrics, **metrics}, extra)
+        solana_speed_stack = _build_solana_speed_board(board_view, extra)
         summary = {
             "schema": SCHEMA, "paper_shadow_only": PAPER_SHADOW_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE,
             "now_ms": now_ms, "input_mode": input_mode, "defcon": defcon, "risk_score": _text(score),
@@ -2619,6 +2731,16 @@ def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode
             "master_desks_board": master_desks_board,
             "solana_speed_stack": solana_speed_stack,
         }
+        if input_mode == "live-public":
+            simulated = sorted(name for name, row in upstreams.items() if row["status"] == SIMULATED)
+            summary["live_provenance"] = {
+                "simulated_fixture_feeds": simulated,
+                "simulated_fixture_signals": sorted(fixture_flags),
+                "live_evidence_feed_count": sum(1 for row in upstreams.values() if row["status"] in _RANK),
+                "simulated_feed_count": len(simulated),
+                "note": "SIMULATED rows are verified offline fixtures shown for coverage only; "
+                        "they never move DEFCON, risk_score, alerts or the opportunity board.",
+            }
     return {**summary, "snapshot_sha256": _digest(summary)}
 
 
