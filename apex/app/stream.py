@@ -90,8 +90,8 @@ _GM_LOCK = threading.Lock()
 _GM_CACHE: Dict[str, Any] = {"sig": None, "val": None}
 
 
-def _grand_main() -> Optional[dict]:
-    """Lightweight, read-only, mtime-cached Wave 20/21 Grand Main + v20 Unified Suites summary (fail-closed None if unreadable)."""
+def _grand_main(*, direct: bool = True) -> Optional[dict]:
+    """Read the cached summary. SSE disables synchronous suite computation."""
     try:
         from . import apex2_data as A2
         from . import data as D
@@ -112,14 +112,10 @@ def _grand_main() -> Optional[dict]:
         sum_sig = (st_sum.st_mtime_ns, st_sum.st_size)
     except OSError:
         sum_sig = None
-    ts_warm_sig = None
-    try:
-        with A2._SUITE_LOCK:
-            ts_p = A2._TOTAL_SYSTEM_CACHE.get("payload")
-            ts_warm_sig = (A2._TOTAL_SYSTEM_CACHE.get("fn_id"), bool(isinstance(ts_p, dict) and ts_p.get("available")))
-    except Exception:
-        ts_warm_sig = None
-    sig = (str(fwd_p), st.st_mtime_ns, st.st_size, sum_sig, ts_warm_sig)
+    with A2._SUITE_LOCK:
+        suite_sig = (id(A2._TOTAL_SYSTEM_CACHE.get("payload")), id(A2._FLASHLOAN_MEV_CACHE.get("payload")),
+                     time.monotonic() < A2._FLASHLOAN_RETRY_AT)
+    sig = (str(fwd_p), st.st_mtime_ns, st.st_size, sum_sig, suite_sig, direct)
     with _GM_LOCK:
         if _GM_CACHE["sig"] == sig:
             cached = _GM_CACHE["val"]
@@ -134,10 +130,9 @@ def _grand_main() -> Optional[dict]:
                 and raw.get("execution_mode") == "PAPER_SHADOW_ONLY"
                 and raw.get("live_order_capable") is False
             ):
-                try:
-                    gm_c = A2._load_grand_main_live_cockpit(D.ROOT, role="viewer", total_system_wait_s=0.0, fwd_preloaded=raw)
-                except TypeError:
-                    gm_c = A2._load_grand_main_live_cockpit(D.ROOT, role="viewer")
+                gm_c = A2._load_grand_main_live_cockpit(
+                    D.ROOT, role="viewer", total_system_wait_s=None if direct else 0.0, fwd_preloaded=raw,
+                )
                 cap_keys = [k for k in gm_c if k.startswith("live_") and k.endswith("_capable")]
                 cap_k = cap_keys[0] if cap_keys else None
                 if cap_k and raw.get(cap_k) is False:
@@ -291,7 +286,7 @@ class Sources:
         self.account = account or _account
         self.overview = overview or _overview
         self.engine = engine or _engine
-        self.grand_main = grand_main or _grand_main
+        self.grand_main = grand_main or (lambda: _grand_main(direct=False))
 
 
 def _tn_mids(dex: str = "") -> Dict[str, float]:
@@ -643,12 +638,9 @@ def _aid(kind: str, text: str) -> str:
 
 def alert_scope(runner: Any) -> str:
     """Which book an alert is about: testnet, mainnet or paper (a runner or book name from the overview's flag rows)."""
-    r = str(runner or "").strip().lower()
-    if r == "testnet" or r.endswith("/testnet"):
-        return "testnet"
-    if r == "mainnet" or r.endswith("/mainnet") or r.startswith("mainnet"):
-        return "mainnet"
-    return "paper"
+    from . import data as D
+
+    return D._flag_scope(runner)
 
 
 def alerts(o: dict) -> List[dict]:
@@ -656,27 +648,25 @@ def alerts(o: dict) -> List[dict]:
 
     Every alert also says what it is about (`scope`: testnet | mainnet | paper | system), whether it comes from an aged snapshot
     (`stale`) and where it was raised (`source`), so a page showing the live or the paper book can leave testnet-only flags alone."""
+    from . import data as D
+
+    kinds = {"health": ("health", "health"), "runner_flag": ("limit", "flag"),
+             "testnet_refused": ("limit", "refused"), "loop": ("loop", "loop")}
     out = []
-    for b in ((o or {}).get("health") or {}).get("bad") or []:
-        out.append({"id": _aid("health", str(b)), "kind": "health", "level": "bad", "text": str(b),
-                    "scope": "system", "stale": False, "source": "health"})
-    for f in (o or {}).get("flags") or []:
-        flag, runner = str(f.get("flag")), str(f.get("runner"))
-        lvl = "bad" if ("FLATTEN" in flag or "CIRCUIT" in flag) else "warn"
-        out.append({"id": _aid("flag", runner + flag), "kind": "limit", "level": lvl, "runner": runner, "text": f"{flag} is in force on {runner}",
-                    "scope": alert_scope(runner), "stale": bool(f.get("stale")), "source": "runner_flag"})
-    tn = (o or {}).get("testnet") or {}
-    if tn.get("refused"):
-        out.append({"id": _aid("refused", json.dumps(tn.get("refused"), sort_keys=True, default=str)), "kind": "limit", "level": "bad",
-                    "text": "The testnet copy is holding after a refusal", "scope": "testnet", "stale": False, "source": "testnet_refused"})
-    for l in (o or {}).get("loops") or []:
-        if l.get("running") is False:
-            out.append({"id": _aid("loop", str(l.get("name"))), "kind": "loop", "level": "warn", "text": f"{l.get('label') or l.get('name')} has stopped ({l.get('note')})",
-                        "scope": "system", "stale": False, "source": "loop_watch"})
-    for n in (o or {}).get("notices") or []:
-        t = str(n.get("text") or "")
-        if t:
-            out.append({"id": _aid("notice", t), "kind": "notice", "level": "info", "text": t, "scope": "system", "stale": False, "source": "strategy_notice"})
+    with D._redaction_topics():
+        for source, scope, severity, _, message, _, key, runner in D._operational_alerts(o or {}):
+            kind, prefix = kinds[source]
+            row = {"id": _aid(prefix, key), "kind": kind, "level": "bad" if severity == "CRIT" else "warn",
+                   "text": D._safe_telemetry_str(message), "scope": scope, "stale": False,
+                   "source": "loop_watch" if source == "loop" else source}
+            if runner is not None:
+                row["runner"] = runner
+            out.append(row)
+        for n in (o or {}).get("notices") or []:
+            t = D._safe_telemetry_str(n.get("text"))
+            if t:
+                out.append({"id": _aid("notice", t), "kind": "notice", "level": "info", "text": t,
+                            "scope": "system", "stale": False, "source": "strategy_notice"})
     return out
 
 

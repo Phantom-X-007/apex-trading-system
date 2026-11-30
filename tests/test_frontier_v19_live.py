@@ -15,6 +15,7 @@ import pytest
 from apex.app import apex2_data as A2
 from apex.app import controls as C
 from apex.app import data as D
+from apex.app import remote as R
 from apex.app import server as S
 from apex.app import stream as ST
 from apex.app import trading as T
@@ -129,6 +130,7 @@ def test_v19_version_sw_and_frontier_asset_wiring(server):
 def test_x_apex_view_as_viewer_downgrades_owner_get_and_html(server, root, monkeypatch):
     _seed_grand_main_state(root)
     A2._cache.clear()
+    monkeypatch.setattr(R, "self_check", lambda: {"ok": True})
     monkeypatch.setattr(
         T,
         "desk",
@@ -315,14 +317,17 @@ def test_stream_includes_grand_main_rfc8259_fail_closed_and_view_as_viewer(serve
     assert gm_s["execution_mode"] == "PAPER_SHADOW_ONLY"
     assert gm_s["live_order_capable"] is False
 
-    # 2. Owner SSE with ?view_as=viewer receives masked stream (no full address, stays open for frames)
+    # 2. Shared alert text is masked for both the owner stream and the viewer projection.
     req_own = urllib.request.Request(
         f"http://127.0.0.1:{server.port}/api/stream",
         headers={"Host": f"127.0.0.1:{server.port}", "X-APEX-Token": TOKEN},
     )
     with urllib.request.urlopen(req_own, timeout=5) as r:
         own_sse = r.read().decode("utf-8")
-    assert ADDR in own_sse
+    assert ADDR not in own_sse
+    own_frames = [f for f in own_sse.split("\n\n") if "event: tick" in f]
+    owner_alerts = json.loads(own_frames[-1].split("data: ", 1)[1])["alerts"]
+    assert any(ADDR[:6] + "…" + ADDR[-4:] in a["text"] for a in owner_alerts)
 
     req_pv = urllib.request.Request(
         f"http://127.0.0.1:{server.port}/api/stream?view_as=viewer",

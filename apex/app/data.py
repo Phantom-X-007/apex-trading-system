@@ -11,10 +11,16 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import dataclass, field
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -56,29 +62,69 @@ _SECRET_RE = [
 _BARE_HEX64 = re.compile(r"(?<![0-9a-fA-Fx])[0-9a-fA-F]{64}(?![0-9a-fA-F])")       # a private key without its 0x (lane E1)
 
 
-def _topics() -> list:
-    """The configured ntfy topic and the path of APEX_ALERT_URL: whoever has either can read and send the owner's alerts."""
-    out = []
+_TOPICS_LOCK = threading.Lock()
+_TOPICS_CACHE: dict = {}
+_TOPICS_CONTEXT: ContextVar[Optional[tuple[str, ...]]] = ContextVar("telemetry_redaction_topics", default=None)
+
+
+def _file_signature(path: Path) -> Optional[tuple[int, int]]:
     try:
-        from urllib.parse import urlsplit
-        from apex import alert_config as AC
-        t = str(AC.load().get("topic") or "").strip()
-        if t:
-            out.append(t)
-        env = os.environ.get("APEX_ALERT_URL", "").strip()
-        tail = urlsplit(env).path.strip("/") if env else ""
-        if tail:
-            out.append(tail)
-    except Exception:
-        pass
-    return [t for t in out if len(t) >= 6]
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size) if stat.S_ISREG(st.st_mode) else None
+    except OSError:
+        return None
+
+
+def _topics() -> tuple[str, ...]:
+    """Read each version of the alert configuration once, including its recovery backup."""
+    from urllib.parse import urlsplit
+    from apex import alert_config as AC
+
+    path = AC.FILE
+    env = os.environ.get("APEX_ALERT_URL", "").strip()
+    with _TOPICS_LOCK:
+        now = time.monotonic()
+        cached = _TOPICS_CACHE
+        if cached.get("path") == path and cached["env"] == env and now < cached["missing_until"]:
+            return cached["topics"]
+        signature = (_file_signature(path), _file_signature(path.with_suffix(path.suffix + ".bak")))
+        if cached.get("path") == path and cached["env"] == env and cached["signature"] == signature:
+            if signature == (None, None):
+                cached["missing_until"] = now + 0.25
+            return cached["topics"]
+        topic = str(AC.load().get("topic") or "").strip() if any(signature) else ""
+        try:
+            tail = urlsplit(env).path.strip("/") if env else ""
+        except ValueError:
+            tail = ""
+        topics = tuple(t for t in (topic, tail) if len(t) >= 6)
+        cached.update(path=path, env=env, signature=signature, topics=topics,
+                      missing_until=now + 0.25 if signature == (None, None) else now)
+        return topics
+
+
+@contextmanager
+def _redaction_topics():
+    if _TOPICS_CONTEXT.get() is not None:
+        yield
+        return
+    token = _TOPICS_CONTEXT.set(_topics())
+    try:
+        yield
+    finally:
+        _TOPICS_CONTEXT.reset(token)
 
 
 def redact(text: str) -> str:
+    topics = _TOPICS_CONTEXT.get()
+    return _redact(text, topics if topics is not None else _topics())
+
+
+def _redact(text: str, topics: tuple[str, ...]) -> str:
     for rx, rep in _SECRET_RE:
         text = rx.sub(rep, text)
     text = _BARE_HEX64.sub("[redacted-64-hex]", text)
-    for t in _topics():
+    for t in topics:
         text = text.replace(t, "[alert-topic]")
     return text
 
@@ -357,6 +403,7 @@ class Health:
             self._kick.wait(self.every_s)
             self._kick.clear()
 
+    @_redaction_topics()
     def run_once(self):
         with self._lock:
             self.result["running"] = True
@@ -364,9 +411,11 @@ class Health:
         try:
             from apex import hl_status
             lines, bad = hl_status.check()
-            res = {"lines": [redact(x) for x in lines], "bad": [redact(x) for x in bad], "error": None}
-        except Exception as e:                    # a broken check is itself the news
-            res = {"lines": [], "bad": [f"hl_status.check failed: {type(e).__name__}: {e}"], "error": f"{type(e).__name__}: {e}"}
+            res = {"lines": [_safe_telemetry_str(x, 2000) for x in lines],
+                   "bad": [_safe_telemetry_str(x, 2000) for x in bad], "error": None}
+        except Exception as exc:
+            code = _safe_telemetry_str(f"HEALTH_CHECK_ERROR:{type(exc).__name__}")
+            res = {"lines": [], "bad": [code], "error": code}
         res.update(at=iso_now(), took_s=round(time.monotonic() - t0, 2), running=False)
         with self._lock:
             self.result = res
@@ -1526,7 +1575,10 @@ def loops() -> List[dict]:
             note_error(f"loops:{n}", e)
             running, pid, info, note = None, None, None, f"unknown: {type(e).__name__}"
         label = LOOP_LABEL.get(n, n)
-        out.append({"name": n, "label": f"{label} ({note})" if note.startswith("not started") else label, "running": running, "pid": pid, "proc": info, "note": note})
+        row = {"name": n, "label": f"{label} ({note})" if note.startswith("not started") else label,
+               "running": running, "pid": pid, "proc": info, "note": note}
+        row["scope"] = _loop_scope(row)
+        out.append(row)
     return out
 
 
@@ -1755,10 +1807,25 @@ def _safe_sha12(val: Any) -> Tuple[bool, Optional[str]]:
 
 def _safe_telemetry_str(val: Any, limit: int = 240) -> str:
     """Redact secrets, mask any 0x wallet address/email, and scrub local host paths for viewer-safe telemetry."""
-    s = redact(str(val or ""))
+    raw = str(val or "")
+    topics = _TOPICS_CONTEXT.get()
+    active = topics if topics is not None else _topics()
+    if len(raw) > 2048:
+        return _scrub_telemetry_str(raw, active, ROOT)[:limit]
+    return _cached_telemetry_str(raw, active, ROOT)[:limit]
+
+
+@lru_cache(maxsize=8192)
+def _cached_telemetry_str(raw: str, topics: tuple[str, ...], root: Path) -> str:
+    return _scrub_telemetry_str(raw, topics, root)
+
+
+def _scrub_telemetry_str(raw: str, topics: tuple[str, ...], root: Path) -> str:
+    s = _redact(raw, topics)
     s = _ADDR_MASK_RE.sub(lambda m: m.group(0)[:6] + "…" + m.group(0)[-4:], s)
     s = _EMAIL_MASK_RE.sub("[redacted-email]", s)
-    for root_variant in dict.fromkeys((str(ROOT), str(ROOT).replace("\\", "/"), str(ROOT).replace("/", "\\"))):
+    root_text = str(root)
+    for root_variant in dict.fromkeys((root_text, root_text.replace("\\", "/"), root_text.replace("/", "\\"))):
         if root_variant and root_variant in s:
             s = s.replace(root_variant, "<apex>")
     # Preserve repo-relative state/... tails while stripping any host prefix before /state/.
@@ -1772,19 +1839,66 @@ def _safe_telemetry_str(val: Any, limit: int = 240) -> str:
         "<path>",
         s,
     )
-    s = re.sub(r"\s+", " ", s).strip()
-    return s[:limit]
+    return re.sub(r"\s+", " ", s).strip()
+
+
+@dataclass(frozen=True)
+class _ParsedSnapshot:
+    # The cache owns this object and its decoded tree. Callers get independent copies.
+    raw: dict
+    wire_sha256: str
+    hash_verified: Optional[bool]
+    view_lock: Any = field(default_factory=threading.Lock, compare=False)
+    views: dict = field(default_factory=dict, compare=False)
+
+
+_SNAPSHOT_MAX_BYTES = 16 * 1024 * 1024
+
+
+@lru_cache(maxsize=128)
+def _parse_snapshot(path: Path, signature: tuple[int, int]) -> _ParsedSnapshot:
+    with path.open("rb") as handle:
+        actual = os.fstat(handle.fileno())
+        if (actual.st_mtime_ns, actual.st_size) != signature:
+            raise OSError("snapshot changed during read")
+        body = handle.read(_SNAPSHOT_MAX_BYTES + 1)
+        final = os.fstat(handle.fileno())
+        if len(body) != actual.st_size or (final.st_mtime_ns, final.st_size) != signature:
+            raise OSError("snapshot changed during read")
+    raw = json.loads(body.decode("utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("expected a JSON snapshot object")
+    claimed = raw.get("snapshot_sha256")
+    verified = None
+    schema = raw.get("schema")
+    if claimed is not None and isinstance(schema, str) and (
+        schema.startswith("apex.telemetry_spine.") or schema in ("apex.intel_summary.v1", _INTEL_PROVENANCE_SCHEMA)
+    ):
+        try:
+            data = {k: v for k, v in raw.items() if k != "snapshot_sha256"}
+            canon = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            verified = isinstance(claimed, str) and hashlib.sha256(canon.encode("utf-8")).hexdigest() == claimed.strip().lower()
+        except (TypeError, ValueError):
+            verified = False
+    return _ParsedSnapshot(raw, hashlib.sha256(body).hexdigest(), verified)
+
+
+def _snapshot(path: Path) -> Tuple[str, Optional[_ParsedSnapshot]]:
+    """Read a stable file version and share its parse and verification across readers."""
+    sig = _file_signature(path)
+    if sig is None:
+        return "missing", None
+    if sig[1] > _SNAPSHOT_MAX_BYTES:
+        return "corrupt", None
+    try:
+        return "ok", _parse_snapshot(path.absolute(), sig)
+    except (OSError, ValueError, RecursionError):
+        return "corrupt", None
 
 
 def _read_json_strict(path: Path) -> Tuple[str, Any]:
-    """Return ('missing', None), ('corrupt', None), or ('ok', parsed_obj) without raising."""
-    if not path.is_file():
-        return "missing", None
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "corrupt", None
-    return ("ok", raw) if isinstance(raw, dict) else ("corrupt", None)
+    kind, snapshot = _snapshot(path)
+    return kind, deepcopy(snapshot.raw) if snapshot is not None else None
 
 
 def ops_sentinel_snapshot(path: Optional[Path] = None) -> dict:
@@ -1826,7 +1940,7 @@ def ops_sentinel_snapshot(path: Optional[Path] = None) -> dict:
 
     checked_raw = _safe_num(raw.get("checked_at_ms"))
     checked_at_ms = int(checked_raw) if (checked_raw is not None and checked_raw > 0) else None
-    snap_age = max(0.0, now_utc() - checked_at_ms / 1000.0) if checked_at_ms is not None else age_s(p)
+    snap_age = max(0.0, now_utc() - checked_at_ms / 1000.0) if checked_at_ms is not None else None
     if snap_age is not None:
         snap_age = round(snap_age, 1)
 
@@ -2126,11 +2240,12 @@ def telemetry_spine_snapshot(path: Optional[Path] = None) -> dict:
             "source": "state/telemetry_spine.json",
         }
 
-    kind, raw = _read_json_strict(p)
+    kind, parsed = _snapshot(p)
     if kind == "missing":
         return _empty("MISSING")
     if kind == "corrupt":
         return _empty("CRIT", err="state/telemetry_spine.json is unreadable or corrupt", file_age=age_s(p))
+    raw = parsed.raw
 
     schema_raw = raw.get("schema")
     if schema_raw is not None:
@@ -2155,12 +2270,7 @@ def telemetry_spine_snapshot(path: Optional[Path] = None) -> dict:
             sha_clean = sha_raw.strip()
             hashed = True
             sha12 = sha_clean[:12]
-            payload_no_sha = {k: v for k, v in raw.items() if k != "snapshot_sha256"}
-            try:
-                canon = json.dumps(payload_no_sha, sort_keys=True, separators=(",", ":"), allow_nan=False)
-                hash_verified = hashlib.sha256(canon.encode("utf-8")).hexdigest() == sha_clean.lower()
-            except (TypeError, ValueError):
-                hash_verified = False
+            hash_verified = parsed.hash_verified is True
             if not hash_verified:
                 integrity_err = "snapshot_sha256 mismatch"
         else:
@@ -2350,6 +2460,43 @@ def _intel_empty(source: str, status: str, *, present: bool, error: Optional[str
 def _intel_age(ts_ms: Optional[int], path: Path) -> Optional[float]:
     val = max(0.0, now_utc() - ts_ms / 1000.0) if (ts_ms is not None and ts_ms > 0) else age_s(path)
     return round(val, 1) if val is not None else None
+
+
+def _cached_snapshot_view(clock_field: Optional[str]):
+    """Cache the large public projections alongside the parsed file version."""
+    def decorate(load):
+        @wraps(load)
+        @_redaction_topics()
+        def wrapped(path: Optional[Path] = None):
+            if path is None:
+                return load()
+            p = Path(path)
+            _, parsed = _snapshot(p)
+            if parsed is None:
+                return load(p)
+            key = (ROOT, _TOPICS_CONTEXT.get())
+            with parsed.view_lock:
+                cached = parsed.views.get(load)
+                if cached is None or cached[0] != key:
+                    output = load(p)
+                    if not isinstance(output, dict) or not output.get("available"):
+                        return output
+                    try:
+                        wire = json.dumps(output, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+                    except (TypeError, ValueError):
+                        return output
+                    # A writer may have replaced the file while its view was being prepared.
+                    if _snapshot(p)[1] is not parsed:
+                        return output
+                    parsed.views[load] = (key, wire)
+                else:
+                    wire = cached[1]
+            view = json.loads(wire)
+            stamp = _safe_num(view.get(clock_field)) if clock_field is not None else None
+            view["age_s"] = _intel_age(int(stamp) if stamp is not None else None, p)
+            return view
+        return wrapped
+    return decorate
 
 
 def _load_intel_json(path: Path, expected_schema: str, source: str) -> Tuple[Optional[dict], Optional[dict]]:
@@ -3525,6 +3672,7 @@ def _lt_snum(val: object, dec: int = 4) -> Optional[float]:
     return round(n, dec) if n is not None else None
 
 
+@_cached_snapshot_view('decision_ts_ms')
 def _load_master_couplings_live(path: Optional[Path] = None) -> Optional[dict]:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/master_couplings.json` (`apex.master_couplings_live.v1`)."""
     p = Path(path) if path is not None else (STATE / "master_couplings.json")
@@ -3685,6 +3833,7 @@ def _load_master_couplings_live(path: Optional[Path] = None) -> Optional[dict]:
     }
 
 
+@_cached_snapshot_view('now_ms')
 def _load_fleet_live_audit(path: Optional[Path] = None) -> Optional[dict]:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/fleet_live_audit.json` (`apex.fleet_live_audit.v1`)."""
     p = Path(path) if path is not None else (STATE / "fleet_live_audit.json")
@@ -3949,6 +4098,7 @@ def _load_fleet_live_audit(path: Optional[Path] = None) -> Optional[dict]:
     }
 
 
+@_cached_snapshot_view('now_ms')
 def _load_venue_measurements_live(path: Optional[Path] = None) -> Optional[dict]:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/venue_measurements.json` (`apex.venue_measurements_live.v1`)."""
     p = Path(path) if path is not None else (STATE / "venue_measurements.json")
@@ -4119,6 +4269,7 @@ _EXCHANGE_VERDICTS = frozenset({"ACTIONABLE_SHADOW", "WAIT_FOR_SETUP", "BELOW_CO
 _EXCHANGE_CAP_TIERS = frozenset({"ZERO_CAP_FLASH", "STACKED_COLLATERAL", "CROSS_MARGIN", "DIRECTIONAL", "UNKNOWN"})
 
 
+@_cached_snapshot_view('now_ms')
 def _load_total_estate_catalog(path: Optional[Path] = None) -> Optional[dict]:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/total_estate_catalog.json` (`apex.total_estate_catalog.v1`)."""
     p = Path(path) if path is not None else (STATE / "total_estate_catalog.json")
@@ -4248,6 +4399,7 @@ def _load_total_estate_catalog(path: Optional[Path] = None) -> Optional[dict]:
     }
 
 
+@_cached_snapshot_view('as_of_ms')
 def _load_unified_opportunity_radar(path: Optional[Path] = None) -> Optional[dict]:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/unified_opportunity_radar.json` (`apex.unified_opportunity_radar.v1`)."""
     p = Path(path) if path is not None else (STATE / "unified_opportunity_radar.json")
@@ -4347,6 +4499,7 @@ def _load_unified_opportunity_radar(path: Optional[Path] = None) -> Optional[dic
     }
 
 
+@_cached_snapshot_view('now_ms')
 def _load_master_fund_ab(path: Optional[Path] = None) -> Optional[dict]:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/master_fund_ab.json` (`apex.master_fund_ab.v1`)."""
     p = Path(path) if path is not None else (STATE / "master_fund_ab.json")
@@ -4471,6 +4624,7 @@ def _load_master_fund_ab(path: Optional[Path] = None) -> Optional[dict]:
     }
 
 
+@_cached_snapshot_view('now_ms')
 def _load_neural_meshes_live(path: Optional[Path] = None) -> Optional[dict]:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/neural_meshes_live.json` (`apex.neural_meshes_live.v1`)."""
     p = Path(path) if path is not None else (STATE / "neural_meshes_live.json")
@@ -4630,6 +4784,7 @@ def _load_neural_meshes_live(path: Optional[Path] = None) -> Optional[dict]:
     }
 
 
+@_cached_snapshot_view('now_ms')
 def _load_secrets_frontier_live(path: Optional[Path] = None) -> Optional[dict]:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/secrets_frontier_live.json` (`apex.secrets_frontier_live.v1`)."""
     p = Path(path) if path is not None else (STATE / "secrets_frontier_live.json")
@@ -4843,6 +4998,7 @@ def _load_secrets_frontier_live(path: Optional[Path] = None) -> Optional[dict]:
     }
 
 
+@_cached_snapshot_view('now_ms')
 def _load_composable_pod_stack(path: Optional[Path] = None) -> Optional[dict]:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/composable_pod_stack.json` (`apex.composable_pod_stack.v1`)."""
     p = Path(path) if path is not None else (STATE / "composable_pod_stack.json")
@@ -4969,6 +5125,7 @@ def _load_composable_pod_stack(path: Optional[Path] = None) -> Optional[dict]:
     }
 
 
+@_cached_snapshot_view('now_ms')
 def _load_cross_exchange_edge_matrix(path: Optional[Path] = None) -> Optional[dict]:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/cross_exchange_edge_matrix.json` (`apex.cross_exchange_edge_matrix.v1`)."""
     p = Path(path) if path is not None else (STATE / "cross_exchange_edge_matrix.json")
@@ -5234,6 +5391,7 @@ _PBHA_FLEET_HEALTH = frozenset({
 })
 
 
+@_cached_snapshot_view('as_of_ms')
 def universal_strategy_registry_snapshot(path: Optional[Path] = None) -> dict:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/universal_strategy_registry.json` (`apex.universal_strategy_registry.v1`)."""
     p = Path(path) if path is not None else (STATE / "universal_strategy_registry.json")
@@ -5463,6 +5621,7 @@ def universal_strategy_registry_snapshot(path: Optional[Path] = None) -> dict:
 _load_universal_strategy_registry = universal_strategy_registry_snapshot
 
 
+@_cached_snapshot_view('now_ms')
 def paper_book_health_audit_snapshot(path: Optional[Path] = None) -> dict:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/paper_book_health_audit.json` (`apex.paper_book_health_audit.v1`)."""
     p = Path(path) if path is not None else (STATE / "paper_book_health_audit.json")
@@ -5709,6 +5868,7 @@ def _w35_clean_date(val: object) -> Optional[str]:
     return s if _LIVE_TRACK_DATE_RE.fullmatch(s) else None
 
 
+@_cached_snapshot_view('as_of_ms')
 def retired_resurrection_lab_snapshot(path: Optional[Path] = None) -> dict:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/retired_resurrection_lab.json` (`apex.retired_resurrection_lab.v1`)."""
     p = Path(path) if path is not None else (STATE / "retired_resurrection_lab.json")
@@ -5877,6 +6037,7 @@ def retired_resurrection_lab_snapshot(path: Optional[Path] = None) -> dict:
 _load_retired_resurrection_lab = retired_resurrection_lab_snapshot
 
 
+@_cached_snapshot_view(None)
 def max_profit_verticals_snapshot(path: Optional[Path] = None) -> dict:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/max_profit_verticals.json` (`apex.max_profit_verticals.v1`)."""
     p = Path(path) if path is not None else (STATE / "max_profit_verticals.json")
@@ -5997,6 +6158,7 @@ def max_profit_verticals_snapshot(path: Optional[Path] = None) -> dict:
 _load_max_profit_verticals = max_profit_verticals_snapshot
 
 
+@_cached_snapshot_view('as_of_ms')
 def strategy_performance_ledger_snapshot(path: Optional[Path] = None) -> dict:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/strategy_performance_ledger.json` (`apex.strategy_performance_ledger.v1`)."""
     p = Path(path) if path is not None else (STATE / "strategy_performance_ledger.json")
@@ -6267,6 +6429,7 @@ def strategy_performance_ledger_snapshot(path: Optional[Path] = None) -> dict:
 _load_strategy_performance_ledger = strategy_performance_ledger_snapshot
 
 
+@_cached_snapshot_view('as_of_ms')
 def max_profit_cherry_pick_snapshot(path: Optional[Path] = None) -> dict:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/max_profit_cherry_pick.json` (`apex.max_profit_cherry_pick.v1`)."""
     p = Path(path) if path is not None else (STATE / "max_profit_cherry_pick.json")
@@ -6529,6 +6692,7 @@ def max_profit_cherry_pick_snapshot(path: Optional[Path] = None) -> dict:
 _load_max_profit_cherry_pick = max_profit_cherry_pick_snapshot
 
 
+@_cached_snapshot_view('now_ms')
 def estate_verticals_gap_audit_snapshot(path: Optional[Path] = None) -> dict:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/estate_verticals_gap_audit.json` (`apex.estate_verticals_gap_audit.v1`)."""
     p = Path(path) if path is not None else (STATE / "estate_verticals_gap_audit.json")
@@ -6740,6 +6904,7 @@ _W38_RUST_GROUPS = ("speed_stack", "solana_amm", "multichain_amm")
 _W38_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 
 
+@_cached_snapshot_view('as_of_ms')
 def zero_collateral_golive_snapshot(path: Optional[Path] = None) -> dict:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/zero_collateral_golive.json` (`apex.zero_collateral_golive.v1`)."""
     p = Path(path) if path is not None else (STATE / "zero_collateral_golive.json")
@@ -7310,6 +7475,7 @@ def zero_cap_4chain_preflight_snapshot(path: Optional[Path] = None) -> dict:
     }
 
 
+@_cached_snapshot_view('as_of_ms')
 def live_funding_readiness_snapshot(path: Optional[Path] = None) -> dict:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/live_funding_readiness.json`."""
     p = Path(path) if path is not None else (STATE / "live_funding_readiness.json")
@@ -7461,6 +7627,7 @@ def live_funding_readiness_snapshot(path: Optional[Path] = None) -> dict:
     }
 
 
+@_cached_snapshot_view('generated_at_ms')
 def multi_venue_golive_connector_snapshot(path: Optional[Path] = None) -> dict:
     """Viewer-safe, fail-closed, allowlist-only loader for `state/multi_venue_golive_connector.json` (14 active + 2 guards)."""
     p = Path(path) if path is not None else (STATE / "multi_venue_golive_connector.json")
@@ -10008,6 +10175,8 @@ _ORIGIN_SAMPLE_WORDS = frozenset({"offline_sample", "offline_fixture", "sample",
 _ORIGIN_LIVE_WORDS = frozenset({"live_public", "live"})
 _ORIGIN_LOCAL_WORDS = frozenset({"local_verified", "local"})
 _ORIGIN_SAVED_WORDS = frozenset({"saved_producer", "saved", "producer"})
+_SUMMARY_MODE_ORIGINS = {"live-public": ORIGIN_LIVE_PUBLIC, "offline-sample": ORIGIN_OFFLINE_SAMPLE,
+                         "saved": ORIGIN_LOCAL_VERIFIED}
 # A saved-producer file for one of these feeds was written by a live public recorder: it is live evidence while it is fresh.
 _LIVE_PRODUCER_FEEDS = frozenset({
     "ops_sentinel", "telemetry_spine", "oev", "oev_oracle", "usd_rate_map", "weather_markets", "ground_truth_desk", "venue_measurements",
@@ -10025,8 +10194,6 @@ _FEED_TTL_OVERRIDES_S = {"intel_summary": 1800.0, "tuesday_golive": 21600.0}   #
 _TRIAGE_MAX_ACTIONABLE = 40
 _TRIAGE_MAX_STALE = 30
 _TRIAGE_MAX_SIMULATED = 30
-_PROV_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
-_PROV_FILE_RE = re.compile(r"^[A-Za-z0-9_\-]{1,80}\.json$")
 # (vertical key, provenance feed name, state file, label): the 23 institutional verticals in the order institutional_intel_snapshots() reads them.
 _INTEL_VERTICAL_FEEDS: Tuple[Tuple[str, str, str, str], ...] = (
     ("oev", "oev_oracle", "oev_oracle.json", "OEV oracle"),
@@ -10053,8 +10220,20 @@ _INTEL_VERTICAL_FEEDS: Tuple[Tuple[str, str, str, str], ...] = (
     ("counterparty_credit", "counterparty_credit", "counterparty_credit.json", "Counterparty credit"),
     ("options_hedger", "options_hedger", "options_hedger.json", "Options hedger"),
 )
-_FILE_FACTS_CACHE: Dict[str, Tuple[int, int, dict]] = {}
-_FILE_FACTS_MAX_BYTES = 16 * 1024 * 1024
+_PROVENANCE_FILES = {
+    **{feed: filename for _, feed, filename, _ in _INTEL_VERTICAL_FEEDS},
+    **{feed: filename for feed, filename, _ in _EXTRA_LIVE_FEED_FILES},
+    **{feed: f"{feed}.json" for feed in (
+        "ops_sentinel", "telemetry_spine", "intel_summary", "tuesday_golive",
+        "felix_cdp_watcher", "liq_oracle_desk", "meme_shield_desk", "solana_speed_stack",
+    )},
+    "zero_cap_orchestrator": "zero_cap_meta_orchestrator.json",
+    "catalog_manifest": "catalog_manifest.json",
+    "multichain_venue_scorer": "multichain_mev_venues.json",
+    "quiet_day_yield": "quiet_day_yield_extractors.json",
+    "sui_ptb_engine": "sui_ptb_engine.json",
+    "firepit_preliq_evc": "firepit_preliq_evc.json",
+}
 
 
 def _normalize_origin(val: Any, *, feed: str = "") -> Optional[str]:
@@ -10077,38 +10256,7 @@ def _explicit_origin(raw: dict) -> Optional[str]:
     """An origin the snapshot declares about itself: sample flags, an offline-sample roll-up, or a recognised `data_origin`."""
     if raw.get("is_sample") is True or raw.get("sample_fixture") is True or raw.get("simulated_stress_fixture") is True:
         return ORIGIN_OFFLINE_SAMPLE
-    if str(raw.get("input_mode") or "").strip().lower().replace("_", "-") == "offline-sample":
-        return ORIGIN_OFFLINE_SAMPLE
     return _normalize_origin(raw.get("data_origin"))
-
-
-def _file_facts(path: Path) -> Optional[dict]:
-    """{"sha256", "explicit"} for one state file, cached on (mtime_ns, size); None when it is missing, huge or unreadable."""
-    try:
-        st = path.stat()
-        if not path.is_file() or st.st_size > _FILE_FACTS_MAX_BYTES:
-            return None
-    except OSError:
-        return None
-    key = str(path)
-    hit = _FILE_FACTS_CACHE.get(key)
-    if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
-        return hit[2]
-    try:
-        body = path.read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        return None
-    facts: dict = {"sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(), "explicit": None}
-    try:
-        raw = json.loads(body)
-    except (ValueError, RecursionError):
-        raw = None
-    if isinstance(raw, dict):
-        facts["explicit"] = _explicit_origin(raw)
-    if len(_FILE_FACTS_CACHE) >= 512:
-        _FILE_FACTS_CACHE.clear()
-    _FILE_FACTS_CACHE[key] = (st.st_mtime_ns, st.st_size, facts)
-    return facts
 
 
 def _load_snapshot_provenance(state_dir: Optional[Path] = None) -> Dict[str, str]:
@@ -10118,51 +10266,43 @@ def _load_snapshot_provenance(state_dir: Optional[Path] = None) -> Dict[str, str
     A fixture mark is bound to the exact bytes written (`wire_sha256`): a file a producer rewrote afterwards is live evidence again.
     """
     base = Path(state_dir) if state_dir is not None else STATE
-    try:
-        kind, raw = _read_json_strict(base / _INTEL_PROVENANCE_FILE)
-        if kind != "ok" or not isinstance(raw, dict):
-            return {}
-        schema = raw.get("schema")
-        if schema is not None and schema != _INTEL_PROVENANCE_SCHEMA:
-            return {}
-        feeds = raw.get("feeds")
-        if not isinstance(feeds, dict):
-            return {}
-        out: Dict[str, str] = {}
-        for name, row in list(feeds.items())[:256]:
-            if not isinstance(name, str) or not _PROV_NAME_RE.fullmatch(name):
-                continue
-            wire: Any = None
-            fname: Any = None
-            if isinstance(row, dict):
-                origin_raw = row.get("data_origin") if row.get("data_origin") is not None else row.get("origin")
-                wire, fname = row.get("wire_sha256"), row.get("file")
-            elif isinstance(row, str):
-                origin_raw = row
-            else:
-                continue
-            origin = _normalize_origin(origin_raw, feed=name)
-            if origin is None:
-                continue
-            if (origin == ORIGIN_OFFLINE_SAMPLE and isinstance(wire, str) and _HEX64_RE.fullmatch(wire.strip())
-                    and isinstance(fname, str) and _PROV_FILE_RE.fullmatch(fname)):
-                facts = _file_facts(base / fname)
-                if facts is not None and facts["sha256"] != wire.strip().lower():
-                    origin = ORIGIN_LIVE_PUBLIC if name in _LIVE_PRODUCER_FEEDS else ORIGIN_LOCAL_VERIFIED
-            out[name] = origin
-        return out
-    except Exception:
+    _, sidecar = _snapshot(base / _INTEL_PROVENANCE_FILE)
+    if sidecar is None or sidecar.hash_verified is not True or sidecar.raw.get("schema") != _INTEL_PROVENANCE_SCHEMA:
         return {}
+    feeds = sidecar.raw.get("feeds")
+    if not isinstance(feeds, dict):
+        return {}
+    out = {}
+    for name, filename in _PROVENANCE_FILES.items():
+        row = feeds.get(name)
+        if not isinstance(row, dict) or row.get("file") != filename:
+            continue
+        wire = row.get("wire_sha256")
+        origin = _normalize_origin(row.get("data_origin") or row.get("origin"), feed=name)
+        path = base / filename
+        if origin and isinstance(wire, str) and _HEX64_RE.fullmatch(wire) and not path.is_symlink():
+            _, snapshot = _snapshot(path)
+            if snapshot is not None and snapshot.wire_sha256 == wire.lower():
+                out[name] = origin
+    return out
 
 
 def _resolve_feed_origin(base: Path, provenance: Dict[str, str], *names: str, filename: Optional[str] = None) -> str:
     """live_public | local_verified | offline_sample | unknown for one feed: the snapshot's own marker first, then the sidecar."""
-    facts = _file_facts(base / filename) if filename else None
-    explicit = facts.get("explicit") if facts else None
+    if not filename or not any(_PROVENANCE_FILES.get(name) == filename for name in names):
+        return ORIGIN_UNKNOWN
+    _, snapshot = _snapshot(base / filename)
+    if filename == "intel_summary.json":
+        if snapshot is not None and snapshot.raw.get("schema") == "apex.intel_summary.v1" and snapshot.hash_verified is True:
+            mode = snapshot.raw.get("input_mode")
+            if isinstance(mode, str):
+                return _SUMMARY_MODE_ORIGINS.get(mode, ORIGIN_UNKNOWN)
+        return ORIGIN_UNKNOWN
+    explicit = _explicit_origin(snapshot.raw) if snapshot else None
     if explicit is not None:
         return explicit
     for n in names:
-        if n in provenance:
+        if _PROVENANCE_FILES.get(n) == filename and n in provenance:
             return provenance[n]
     return ORIGIN_UNKNOWN
 
@@ -10173,20 +10313,71 @@ def _feed_ttl_s(name: str) -> float:
 
 def _feed_tags(snap: dict, origin: str, ttl_s: float) -> dict:
     """data_origin / is_simulated / is_stale for one loaded snapshot dict (stale = real, present, and older than its TTL)."""
-    simulated = origin == ORIGIN_OFFLINE_SAMPLE
+    simulated = _is_simulated_alert(snap) or origin == ORIGIN_OFFLINE_SAMPLE
     present = bool(snap.get("present") if "present" in snap else snap.get("available"))
     age = _safe_num(snap.get("age_s"))
-    return {"data_origin": origin, "is_simulated": simulated, "is_stale": bool((not simulated) and present and age is not None and age > ttl_s)}
+    stale = _is_stale_alert(snap, ttl_s) or (present and age is None)
+    return {"data_origin": ORIGIN_OFFLINE_SAMPLE if simulated else origin,
+            "is_simulated": simulated, "is_stale": bool(not simulated and stale)}
 
 
 def _flag_scope(runner: Any) -> str:
     """testnet | mainnet | paper for a runner or book name from the overview's flag rows."""
     r = str(runner or "").strip().lower()
-    if r == "testnet" or r.endswith("/testnet"):
+    if r == "testnet" or r.startswith("testnet/") or r.endswith("/testnet"):
         return "testnet"
     if r == "mainnet" or r.endswith("/mainnet") or r.startswith("mainnet"):
         return "mainnet"
     return "paper"
+
+
+def _loop_scope(row: dict) -> str:
+    name = row.get("name")
+    if name in ("stack_testnet", "fast_watch", "twin_exec"):
+        return "testnet"
+    if name == "quiet_alert":
+        if row.get("network") == "testnet" or (
+            (TESTNET / "runner.txt").is_file() and not (STATE / "mainnet" / "ARMED").exists()
+        ):
+            return "testnet"
+    if name in ("quiet_alert", "mainnet"):
+        return "mainnet"
+    return "system"
+
+
+def _is_simulated_alert(row: dict) -> bool:
+    return bool(row.get("is_simulated") or _explicit_origin(row) == ORIGIN_OFFLINE_SAMPLE)
+
+
+def _is_stale_alert(row: dict, ttl_s: float = LIVE_FEED_TTL_S) -> bool:
+    age = _safe_num(row.get("age_s"))
+    return bool(row.get("is_stale") or row.get("stale") or (age is not None and age > ttl_s))
+
+
+def _operational_alerts(o: dict):
+    """Current health, flag and watchdog state shared by overview triage and stream toasts."""
+    health = o.get("health") or {}
+    for item in _as_list(health.get("bad")):
+        message = _safe_telemetry_str(item)
+        yield "health", "system", "CRIT", "Status check", message, "#/system/status", message, None
+    for row in _as_list(o.get("flags")):
+        if not isinstance(row, dict) or _is_simulated_alert(row) or _is_stale_alert(row):
+            continue
+        flag = _safe_telemetry_str(row.get("flag"), 80)
+        runner = _safe_telemetry_str(row.get("runner"), 80)
+        sev = "CRIT" if flag in ("FLATTEN", "REFUSED") or "CIRCUIT" in flag else "WARN"
+        yield "runner_flag", _flag_scope(runner), sev, f"{flag} · {runner}", f"{flag} is in force on {runner}", "#/risk/limits", runner + flag, runner
+    tn = o.get("testnet") or {}
+    if tn.get("refused"):
+        key = json.dumps(tn["refused"], sort_keys=True, default=str)
+        yield "testnet_refused", "testnet", "CRIT", "Testnet copy refused", "The testnet copy is holding after a refusal", "#/trade/testnet", key, None
+    for row in _as_list(o.get("loops")):
+        if not isinstance(row, dict) or row.get("running") is not False or _is_simulated_alert(row) or _is_stale_alert(row):
+            continue
+        name = _safe_telemetry_str(row.get("label") or row.get("name"), 80)
+        note = _safe_telemetry_str(row.get("note"), 120) if row.get("note") is not None else "None"
+        scope = row.get("scope") if row.get("scope") in ("testnet", "mainnet", "paper") else "system"
+        yield "loop", scope, "WARN", f"{name} stopped", f"{name} has stopped ({note})", "#/system/status", str(row.get("name")), None
 
 
 def _as_list(v: Any) -> list:
@@ -10219,7 +10410,9 @@ def _triage_failed() -> dict:
     }
 
 
-def build_alert_triage(overview_dict: Optional[dict] = None, *, state_dir: Optional[Path] = None) -> dict:
+@_redaction_topics()
+def build_alert_triage(overview_dict: Optional[dict] = None, *, state_dir: Optional[Path] = None,
+                       _provenance: Optional[Dict[str, str]] = None) -> dict:
     """Viewer-safe split of everything that looks like an alert into three honest buckets (`apex.alert_triage.v1`).
 
     actionable_live    real, fresh, non-simulated problems: bad health checks, stopped loops, HALT/FLATTEN/CIRCUIT/PAUSED flags (with the
@@ -10230,13 +10423,14 @@ def build_alert_triage(overview_dict: Optional[dict] = None, *, state_dir: Optio
     `live_crit_count` / `live_warn_count` count the actionable_live rows by severity.
     """
     try:
-        return _build_alert_triage(overview_dict if isinstance(overview_dict, dict) else {}, Path(state_dir) if state_dir is not None else STATE)
+        base = Path(state_dir) if state_dir is not None else STATE
+        provenance = _load_snapshot_provenance(base) if _provenance is None else _provenance
+        return _build_alert_triage(overview_dict if isinstance(overview_dict, dict) else {}, base, provenance)
     except Exception:
         return _triage_failed()
 
 
-def _build_alert_triage(o: dict, base: Path) -> dict:
-    provenance = _load_snapshot_provenance(base)
+def _build_alert_triage(o: dict, base: Path, provenance: Dict[str, str]) -> dict:
     actionable: List[dict] = []
     stale_rows: List[dict] = []
     simulated_rows: List[dict] = []
@@ -10256,23 +10450,8 @@ def _build_alert_triage(o: dict, base: Path) -> dict:
         })
 
     # 1. The daemons' own state: health checks, loops, runner flags, the testnet copy.
-    health = o.get("health") if isinstance(o.get("health"), dict) else {}
-    for b in _as_list(health.get("bad")):
-        live("health", "system", "CRIT", "Status check", b, "#/system/status", str(b))
-    for lp in _as_list(o.get("loops")):
-        if isinstance(lp, dict) and lp.get("running") is False:
-            nm = lp.get("label") or lp.get("name")
-            live("loop", "system", "WARN", f"{nm} stopped", f"{nm} has stopped ({lp.get('note')})", "#/system/status", lp.get("name"))
-    for f in _as_list(o.get("flags")):
-        if not isinstance(f, dict):
-            continue
-        flag, runner = str(f.get("flag") or ""), str(f.get("runner") or "")
-        sev = "CRIT" if ("FLATTEN" in flag or "CIRCUIT" in flag) else "WARN"
-        live("runner_flag", _flag_scope(runner), sev, f"{flag} · {runner}", f"{flag} is in force on {runner}", "#/risk/limits", runner + flag)
-    tn = o.get("testnet") if isinstance(o.get("testnet"), dict) else {}
-    if tn.get("refused"):
-        live("testnet_refused", "testnet", "CRIT", "Testnet copy refused", "The testnet copy is holding after a refusal", "#/trade/testnet",
-             json.dumps(tn.get("refused"), sort_keys=True, default=str))
+    for source, scope, severity, label, summary, route, key, _ in _operational_alerts(o):
+        live(source, scope, severity, label, summary, route, key)
 
     # 2. The market feeds: ops sentinel and telemetry spine (top-level of the overview).
     def feed_state(name: str, snap: dict, filename: str) -> Tuple[str, bool, bool, Optional[float]]:
@@ -10302,18 +10481,21 @@ def _build_alert_triage(o: dict, base: Path) -> dict:
                      a.get("message") or a.get("check") or "ops sentinel alert", "#/home/neural", f"{a.get('check')}|{a.get('subject')}", origin)
 
     spine = o.get("telemetry_spine") if isinstance(o.get("telemetry_spine"), dict) else None
-    if spine is not None and spine.get("available"):
+    if spine is not None and (spine.get("available") or spine.get("hash_verified") is False):
         origin, sim, is_stale, age = feed_state("telemetry_spine", spine, "telemetry_spine.json")
         pins = _safe_int(spine.get("cap_pin_count"), 0)
         dead = [str(d) for d in _as_list(spine.get("dead_dexes"))]
         errs = [str(e) for e in _as_list(spine.get("errors"))]
         real = bool(pins or dead or errs or spine.get("status") == "CRIT")
-        if sim:
+        if spine.get("hash_verified") is False and not sim:
+            live("telemetry_spine", "system", "CRIT", "Telemetry spine integrity fault",
+                 "Telemetry spine snapshot digest failed verification", "#/system/status", "integrity", origin)
+        elif sim:
             if real or spine.get("status") in ("CRIT", "WARN"):
                 simulated_rows.append({"feed": "telemetry_spine", "label": _feed_label("telemetry_spine"),
                                        "severity": "CRIT" if spine.get("status") == "CRIT" else "WARN",
                                        "summary": _safe_telemetry_str("telemetry spine alerts in an offline sample fixture", 160), "data_origin": ORIGIN_OFFLINE_SAMPLE})
-        elif is_stale or spine.get("stale"):
+        elif is_stale:
             stale_row("telemetry_spine", age, _feed_ttl_s("telemetry_spine"), origin)
         elif real:
             if spine.get("status") == "CRIT":
@@ -10338,12 +10520,9 @@ def _build_alert_triage(o: dict, base: Path) -> dict:
             v = intel.get(key)
             if not isinstance(v, dict) or not v.get("present"):
                 continue
-            if "data_origin" in v and "is_simulated" in v and "is_stale" in v:
-                origin, sim, is_stale = str(v["data_origin"]), bool(v["is_simulated"]), bool(v["is_stale"])
-            else:
-                origin = _resolve_feed_origin(base, provenance, key, feed, filename=filename)
-                tg = _feed_tags(v, origin, _feed_ttl_s(key))
-                sim, is_stale = tg["is_simulated"], tg["is_stale"]
+            origin = v.get("data_origin") or _resolve_feed_origin(base, provenance, key, feed, filename=filename)
+            tg = _feed_tags(v, origin, _feed_ttl_s(key))
+            sim, is_stale = tg["is_simulated"], tg["is_stale"]
             tagged[key] = (origin, sim, is_stale)
             st = str(v.get("status") or "")
             if sim:
@@ -10359,12 +10538,10 @@ def _build_alert_triage(o: dict, base: Path) -> dict:
             if not isinstance(row, dict) or row.get("severity") not in ("CRIT", "WARN"):
                 continue
             card = str(row.get("card") or "")
-            if "is_simulated" in row:
-                sim, is_stale, origin = bool(row["is_simulated"]), bool(row.get("is_stale")), str(row.get("data_origin") or ORIGIN_UNKNOWN)
-            elif card in tagged:
-                origin, sim, is_stale = tagged[card]
-            else:
-                origin, sim, is_stale = ORIGIN_UNKNOWN, False, False
+            origin, sim, is_stale = tagged.get(card, (ORIGIN_UNKNOWN, False, False))
+            origin = origin if origin != ORIGIN_UNKNOWN else row.get("data_origin") or ORIGIN_UNKNOWN
+            sim = sim or _is_simulated_alert(row)
+            is_stale = is_stale or _is_stale_alert(row, _feed_ttl_s(card))
             text = f"{row.get('metric_label') or ''} · {row.get('detail') or ''}".strip(" ·")
             if sim:
                 cur = sim_by_feed.get(card)
@@ -10426,25 +10603,73 @@ def _build_alert_triage(o: dict, base: Path) -> dict:
     }
 
 
-# Throttled, non-blocking refresh of the fast live public feeds: ops_telemetry() starts at most one daemon thread, at most once in
-# PUBLIC_REFRESH_MIN_GAP_S, and only for the production state directory outside pytest. The thread swallows every failure.
 PUBLIC_REFRESH_STALE_S = 600.0
 PUBLIC_REFRESH_MIN_GAP_S = 300.0
+_PUBLIC_REFRESH_MAX_BACKOFF_S = 3600.0
+_PUBLIC_REFRESH_CLOCKS = {
+    "ops_sentinel": "checked_at_ms", "telemetry_spine": "generated_ms", "oev_oracle": "generated_ms",
+    "usd_rate_map": "as_of_ms", "weather_markets": "decision_ts_ms", "ground_truth_desk": "decision_ts_ms",
+    "venue_measurements": "now_ms", "intel_summary": "now_ms",
+}
 _PUBLIC_REFRESH_LOCK = threading.Lock()
 _PUBLIC_REFRESH_STATE: Dict[str, Any] = {"last_attempt": None, "thread": None, "last_error": None, "last_finished": None}
+_REFRESH_PROVENANCE: ContextVar[Optional[Dict[str, str]]] = ContextVar("public_refresh_provenance", default=None)
 
 
 def _public_refresh_worker() -> None:
+    selected = _PUBLIC_REFRESH_STATE.get("selected", set())
+    failures = {}
+    last_error = None
     try:
         if str(ROOT) not in sys.path:
             sys.path.insert(0, str(ROOT))
         from scripts import refresh_live_master_app as _rlm
-        _rlm.run_fast_public_refresh(state_dir=STATE, repo_root=ROOT)
-        _PUBLIC_REFRESH_STATE["last_error"] = None
-    except Exception as e:                      # a network failure or an import problem must never reach the web server
-        _PUBLIC_REFRESH_STATE["last_error"] = type(e).__name__
+        options = {"feeds": selected} if selected else {}
+        report = _rlm.run_fast_public_refresh(state_dir=STATE, repo_root=ROOT, **options)
+        failures = {name: _safe_telemetry_str(detail, 480)
+                    for name, detail in report.get("isolated_errors", {}).items()}
+        refreshed = set(report.get("feeds_refreshed", []))
+    except Exception as exc:
+        last_error = type(exc).__name__
+        refreshed = set()
     finally:
-        _PUBLIC_REFRESH_STATE["last_finished"] = time.monotonic()
+        finished = time.monotonic()
+        with _PUBLIC_REFRESH_LOCK:
+            backoff = _PUBLIC_REFRESH_STATE.setdefault("backoff", {})
+            for feed in selected | (refreshed & _PUBLIC_REFRESH_CLOCKS.keys()):
+                venue_partial = feed == "venue_measurements" and any(k in failures for k in ("upbit_kimchi", "hl_stable_peg"))
+                if feed in refreshed and not venue_partial:
+                    backoff.pop(feed, None)
+                elif feed in selected:
+                    count = min(backoff.get(feed, (0, 0))[0] + 1, 8)
+                    delay = min(PUBLIC_REFRESH_MIN_GAP_S * 2 ** (count - 1), _PUBLIC_REFRESH_MAX_BACKOFF_S)
+                    backoff[feed] = (count, finished + delay)
+            _PUBLIC_REFRESH_STATE.update(last_finished=finished, last_error=last_error, partial_errors=failures)
+
+
+def _public_feed_needs_refresh(name: str, clock: str) -> bool:
+    _, snapshot = _snapshot(STATE / _PROVENANCE_FILES[name])
+    if snapshot is None or snapshot.hash_verified is False:
+        return True
+    raw = snapshot.raw
+    stamp = raw.get(clock)
+    if type(stamp) is not int or stamp <= 0 or _explicit_origin(raw) == ORIGIN_OFFLINE_SAMPLE:
+        return True
+    if name == "intel_summary" and (snapshot.hash_verified is not True or raw.get("input_mode") != "live-public"):
+        return True
+    if name == "venue_measurements":
+        kimchi, peg = raw.get("upbit_kimchi"), raw.get("hl_stable_peg")
+        if not all(isinstance(row, dict) and row.get("data_origin") == ORIGIN_LIVE_PUBLIC for row in (kimchi, peg)):
+            return True
+        last_hour = parse_ts(kimchi.get("hour_utc"))
+        if last_hour is None or last_hour < (int(now_utc()) // 3600 - 1) * 3600:
+            return True
+        stamp = peg.get("book_time_ms")
+        if type(stamp) is not int:
+            return True
+    elapsed = now_utc() - stamp / 1000.0
+    ttl = _feed_ttl_s(name) if name == "intel_summary" else PUBLIC_REFRESH_STALE_S
+    return elapsed < -60 or elapsed > ttl
 
 
 def _maybe_trigger_public_refresh(state_dir: Optional[Path] = None) -> bool:
@@ -10455,9 +10680,11 @@ def _maybe_trigger_public_refresh(state_dir: Optional[Path] = None) -> bool:
         return False
     if not STATE.is_dir():
         return False
-    ages = [age_s(STATE / "ops_sentinel.json"), age_s(STATE / "telemetry_spine.json")]
-    if not any(a is None or a > PUBLIC_REFRESH_STALE_S for a in ages):           # both fresh enough: nothing to do
-        return False
+    provenance = _REFRESH_PROVENANCE.get()
+    if provenance is None:
+        provenance = _load_snapshot_provenance(STATE)
+    due = {feed for feed, clock in _PUBLIC_REFRESH_CLOCKS.items()
+           if provenance.get(feed) == ORIGIN_OFFLINE_SAMPLE or _public_feed_needs_refresh(feed, clock)}
     with _PUBLIC_REFRESH_LOCK:
         th = _PUBLIC_REFRESH_STATE.get("thread")
         if th is not None and th.is_alive():
@@ -10466,15 +10693,22 @@ def _maybe_trigger_public_refresh(state_dir: Optional[Path] = None) -> bool:
         last = _PUBLIC_REFRESH_STATE.get("last_attempt")
         if last is not None and now - last < PUBLIC_REFRESH_MIN_GAP_S:
             return False
+        backoff = _PUBLIC_REFRESH_STATE.get("backoff", {})
+        selected = {feed for feed in due if now >= backoff.get(feed, (0, 0))[1]}
+        if not selected:
+            return False
         _PUBLIC_REFRESH_STATE["last_attempt"] = now
+        _PUBLIC_REFRESH_STATE["selected"] = selected
         th = threading.Thread(target=_public_refresh_worker, name="apex-public-refresh", daemon=True)
         _PUBLIC_REFRESH_STATE["thread"] = th
         th.start()
     return True
 
 
+@_redaction_topics()
 def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_owner_billing: bool = False,
-                                  _market_feeds: Optional[dict] = None) -> dict:
+                                  _market_feeds: Optional[dict] = None, _overview: Optional[dict] = None,
+                                  _provenance: Optional[Dict[str, str]] = None) -> dict:
     """Combined viewer-safe fail-closed loader for all 23 institutional competitor verticals (+ optional intel_summary & tuesday_golive).
 
     Wave 39-A additive: every vertical carries data_origin / is_simulated / is_stale, every screener row inherits them, the
@@ -10529,7 +10763,7 @@ def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_o
 
     # Wave 39-A: provenance and freshness. crit_count / warn_count / overall_status above keep their old meaning (every vertical);
     # the live_* figures below count only real (non-simulated) verticals that are inside their TTL.
-    provenance = _load_snapshot_provenance(base)
+    provenance = _load_snapshot_provenance(base) if _provenance is None else _provenance
     named = dict(zip((k for k, _f, _n, _l in _INTEL_VERTICAL_FEEDS), verticals))
     for key, feed, filename, _label in _INTEL_VERTICAL_FEEDS:
         v = named[key]
@@ -10626,16 +10860,23 @@ def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_o
         "ops_sentinel": ops_sentinel_snapshot(base / "ops_sentinel.json"),
         "telemetry_spine": telemetry_spine_snapshot(base / "telemetry_spine.json"),
     }
-    result["alert_triage"] = build_alert_triage({"intel_workbench": result, **feeds}, state_dir=base)
+    result["alert_triage"] = build_alert_triage(
+        {**(_overview or {}), **feeds, "intel_workbench": result}, state_dir=base, _provenance=provenance,
+    )
     return result
 
 
-def ops_telemetry(*, include_owner_billing: bool = False) -> dict:
+@_redaction_topics()
+def ops_telemetry(*, include_owner_billing: bool = False, _overview: Optional[dict] = None) -> dict:
     """Combined viewer-safe operational telemetry bundle (sentinel, carry margin defense, data lake, multi-venue telemetry spine, institutional intel workbench)."""
+    provenance = _load_snapshot_provenance(STATE)
+    token = _REFRESH_PROVENANCE.set(provenance)
     try:
-        _maybe_trigger_public_refresh(None)          # non-blocking, throttled, production state directory only (Wave 39-A)
+        _maybe_trigger_public_refresh(None)
     except Exception:
         pass
+    finally:
+        _REFRESH_PROVENANCE.reset(token)
     ops = ops_sentinel_snapshot()
     spine = telemetry_spine_snapshot()
     return {
@@ -10644,7 +10885,8 @@ def ops_telemetry(*, include_owner_billing: bool = False) -> dict:
         "data_lake": catalog_manifest_snapshot(),
         "telemetry_spine": spine,
         "intel_workbench": institutional_intel_snapshots(include_owner_billing=include_owner_billing,
-                                                         _market_feeds={"ops_sentinel": ops, "telemetry_spine": spine}),
+                                                         _market_feeds={"ops_sentinel": ops, "telemetry_spine": spine},
+                                                         _overview=_overview, _provenance=provenance),
     }
 
 
@@ -10696,10 +10938,12 @@ def doc(name: str) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ the front page
+@_redaction_topics()
 def overview() -> dict:
     h = HEALTH.get()
     rn = []
-    for n in runner_names():
+    runners = runner_names()
+    for n in runners:
         try:
             s = runner_summary(n)
             s["curve"] = s["curve"][-200:]
@@ -10709,7 +10953,7 @@ def overview() -> dict:
                 t["curve"] = t["curve"][-200:]
                 rn.append(t)
         except Exception as e:
-            rn.append({"name": n, "error": f"{type(e).__name__}: {e}"})
+            rn.append({"name": n, "error": _safe_telemetry_str(type(e).__name__)})
     books = {}
     for b in BOOKS:
         try:
@@ -10718,11 +10962,13 @@ def overview() -> dict:
             books[b]["curve"] = x["curve"][-300:]
             books[b]["health"] = x["health"]
         except Exception as e:
-            books[b] = {"name": b, "error": f"{type(e).__name__}: {e}"}
+            books[b] = {"name": b, "error": _safe_telemetry_str(type(e).__name__)}
     tn = {}
     try:
         t = testnet()
         tn = {k: t.get(k) for k in ("runner", "gear", "flags", "configured", "refused", "fill_stats")}
+        if isinstance(tn["refused"], str):
+            tn["refused"] = _safe_telemetry_str(tn["refused"], 2000)
         tn["status"] = (t.get("status") or {}).get("status")
         tn["ran"] = (t.get("status") or {}).get("ran")
         tn["gap"] = {k: (t.get("gap") or {}).get(k) for k in ("testnet_return", "paper_return_modelled", "gap_to_paper", "hours", "to")}
@@ -10730,32 +10976,41 @@ def overview() -> dict:
         tn.update({"equity": s.get("equity"), "drawdown": s.get("drawdown"), "margin_use": s.get("margin_use"), "margin_trigger": s.get("margin_trigger"), "day_pnl": s.get("day_pnl"),
                    "flags_runner": s.get("flags"), "fast": s.get("fast")})
     except Exception as e:
-        tn = {"error": f"{type(e).__name__}: {e}"}
+        tn = {"error": _safe_telemetry_str(type(e).__name__)}
     flags = []
-    for r in rn:
-        for k, v in (r.get("flags") or {}).items():
-            if v:
-                flags.append({"runner": r["name"], "flag": k})
+    for name in runners:
+        runner_dir = EXEC / name
+        for runner, path in ((name, runner_dir), (f"{name}/{TESTNET_SUB}", runner_dir / TESTNET_SUB)):
+            for flag in ("HALT", "FLATTEN", "REFUSED"):
+                if (path / flag).is_file():
+                    flags.append({"runner": runner, "flag": flag})
     for k, v in (tn.get("flags") or {}).items():
         if v:
             flags.append({"runner": "testnet", "flag": k})
+    mainnet = STATE / "mainnet"
+    for flag in ("HALT", "FLATTEN", "REFUSED"):
+        if (mainnet / flag).is_file() or (mainnet / "book" / flag).is_file():
+            flags.append({"runner": "mainnet", "flag": flag})
     for b, x in books.items():
         c = x.get("control") or {}
         if c.get("paused"):
             flags.append({"runner": b, "flag": "PAUSED"})
         if c.get("level"):
             flags.append({"runner": b, "flag": f"CIRCUIT L{c.get('level')}"})
-    out = {"now": iso_now(), "health": {"bad": h.get("bad"), "at": h.get("at"), "took_s": h.get("took_s"), "running": h.get("running"), "n_lines": len(h.get("lines") or [])},
+    out = {"now": iso_now(), "health": {"bad": [_safe_telemetry_str(b, 2000) for b in _as_list(h.get("bad"))],
+                                        "at": _safe_telemetry_str(h["at"]) if h.get("at") else None,
+                                        "took_s": h.get("took_s"), "running": h.get("running"), "n_lines": len(h.get("lines") or [])},
            "runners": rn, "books": books, "testnet": tn, "loops": loops(), "tape": tape(), "ticks": {k: {kk: vv for kk, vv in v.items() if kk != "log"} if isinstance(v, dict) else v for k, v in ticks().items()},
-           "flags": flags, "machine": machine(), "mainnet": _mainnet_brief(), "notices": _notices_brief(),
-           **ops_telemetry()}
-    out["alert_triage"] = build_alert_triage(out)      # Wave 39-A: live alerts vs stale feeds vs offline stress fixtures
+           "flags": flags, "machine": machine(), "mainnet": _mainnet_brief(), "notices": _notices_brief()}
+    out.update(ops_telemetry(_overview=out))
+    out["alert_triage"] = out["intel_workbench"]["alert_triage"]
     return out
 
 
 def _notices_brief() -> List[dict]:
     try:
-        return [n for n in strategies().get("notices") or [] if n.get("kind") != "change" or n.get("major")]   # the overview: admissions, cuts and reviews only
+        return [{**n, "text": _safe_telemetry_str(n.get("text"), 1000)}
+                for n in strategies().get("notices") or [] if n.get("kind") != "change" or n.get("major")]
     except Exception:
         return []
 

@@ -2,7 +2,9 @@
 failures, a cap on open streams, the SSE wire format and the once=1 snapshot. Every read is a fake: nothing touches the network."""
 from __future__ import annotations
 
+import ast
 import json
+from pathlib import Path
 import threading
 import time
 import urllib.request
@@ -271,7 +273,18 @@ def test_a_client_that_goes_away_frees_its_slot(server, fake_poller):
 
 
 def test_the_stream_reads_only_through_the_desks_helpers():
-    src = open(ST.__file__, encoding="utf-8").read()
-    assert "urllib" not in src and "http.client" not in src and "requests" not in src
-    for word in ("/exchange", "order", "withdraw", "post(\""):
-        assert word not in src.lower().replace("orders", ""), word
+    tree = ast.parse(Path(ST.__file__).read_text(encoding="utf-8"))
+    blocked_imports = {"urllib", "http", "requests", "httpx", "aiohttp", "live", "execution",
+                       "stack_exec", "hl_core_exec", "order_gate", "inflight", "exchange", "hyperliquid"}
+    blocked_calls = {"order", "orders", "bulk_orders", "place_order", "submit_order", "send_order",
+                     "market_open", "market_close", "cancel_order", "withdraw", "post", "order_send"}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [alias.name for alias in node.names]
+            if isinstance(node, ast.ImportFrom) and node.module:
+                names.append(node.module)
+            assert not (blocked_imports & {part for name in names for part in name.split(".")}), names
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+            assert name not in blocked_calls, name

@@ -91,8 +91,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 from pathlib import Path
@@ -107,6 +111,7 @@ from apex import app_stance_auditor  # noqa: E402
 from apex import bocpd_conformal_engine as bocpd  # noqa: E402
 from apex import center_book_netter_engine as cbn  # noqa: E402
 from apex import collateral_stacking_engine as cse  # noqa: E402
+from apex.compact import _try_lock, _unlock  # noqa: E402
 from apex import composable_pod_stack_runtime as cpsr  # noqa: E402
 from apex import core_bridge  # noqa: E402
 from apex import cross_engine_signal_fusion as cesf  # noqa: E402
@@ -233,8 +238,8 @@ def _sha256_canonical(doc: Mapping[str, Any]) -> str:
 
 def _safe_err_code(exc: BaseException) -> str:
     code = getattr(exc, "code", None)
-    if isinstance(code, str) and code.strip():
-        return code.strip()[:48]
+    if isinstance(code, str) and code.isascii() and code.replace("_", "").isalnum():
+        return code[:48]
     return type(exc).__name__[:48]
 
 
@@ -243,124 +248,240 @@ def _utc_from_ms(ts_ms: int) -> datetime:
 
 
 # --------------------------------------------------------------------------- Step 1 & 2: Public feeds + R1/I2/G2
-def _refresh_public_institutional_feeds(
-    snapshots: dict[str, Any],
-    feed_origins: dict[str, str],
-    errors: dict[str, str],
-) -> None:
-    """Fault-isolated live public refresh of ops_sentinel, telemetry_spine, and oev_oracle."""
-    for name, fn in (
-        ("ops_sentinel", base_refresh._public_ops),
-        ("telemetry_spine", base_refresh._public_telemetry),
-        ("oev_oracle", base_refresh._public_oracle),
+_PUBLIC_CLOCKS = {
+    "ops_sentinel": "checked_at_ms",
+    "telemetry_spine": "generated_ms",
+    "oev_oracle": "generated_ms",
+    "usd_rate_map": "as_of_ms",
+    "weather_markets": "decision_ts_ms",
+    "ground_truth_desk": "decision_ts_ms",
+}
+_RECORDER_FEEDS = {
+    "usd_rate_map": "r1_usd_rate_map",
+    "weather_markets": "i2_weather_markets",
+    "ground_truth_desk": "g2_ground_truth",
+}
+_PUBLIC_FETCH_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="apex-public-feed")
+_PUBLIC_FETCH_BATCH = ContextVar("public_fetch_batch", default=None)
+_FAST_NETWORK_BUDGET_S = 5.0
+
+
+class _PublicFetchBatch:
+    """Collect completed results up to one deadline. Workers never publish files."""
+
+    def __init__(self, selected, timeout_s):
+        self.selected = selected
+        self.deadline = time.monotonic() + recorders._validate_timeout(timeout_s)
+        self.pending = {}
+
+    def remaining(self, timeout_s):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("public refresh budget exhausted")
+        return min(timeout_s, left)
+
+    def submit(self, name, fetch, accept, errors):
+        if name in self.selected:
+            future = _PUBLIC_FETCH_POOL.submit(fetch, self.remaining)
+            self.pending[future] = (name, accept, errors)
+
+    def collect(self):
+        done, pending = wait(self.pending, timeout=max(0.0, self.deadline - time.monotonic()))
+        for future in pending:
+            future.cancel()
+            name, _, errors = self.pending[future]
+            errors[name] = "PUBLIC_REFRESH_TIMEOUT"
+        for future in done:
+            name, accept, errors = self.pending[future]
+            try:
+                accept(future.result())
+            except Exception as exc:
+                errors[name] = _safe_err_code(exc)
+
+
+def _fetch_sentinel(budget) -> dict:
+    from apex import ops_sentinel
+
+    observed = 0
+
+    def post(url, *, json, timeout):
+        nonlocal observed
+        response = ops_sentinel.requests.post(url, json=json, timeout=budget(timeout))
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, list) or len(data) != 2 or not isinstance(data[0], dict) or not isinstance(data[1], list):
+            raise ValueError("invalid public sentinel response")
+        universe = data[0].get("universe")
+        if not isinstance(universe, list):
+            raise ValueError("missing public sentinel universe")
+        rows = sum(
+            1 for meta, ctx in zip(universe, data[1])
+            if isinstance(meta, dict) and meta.get("name") and isinstance(ctx, dict)
+            and _to_dec(ctx.get("markPx"), _ZERO) > 0
+            and ops_sentinel._dec(ctx.get("openInterest")) is not None
+            and ops_sentinel._dec(ctx.get("oraclePx" if json.get("dex") else "funding")) is not None
+        )
+        if rows == 0:
+            raise ValueError("empty public sentinel response")
+        observed += rows
+        return response
+
+    doc = ops_sentinel.run_sentinel(post=post, ledger_dir=None, recon_path=None)
+    return {**doc, "observation_count": observed}
+
+
+def _fetch_spine(budget) -> dict:
+    from apex import telemetry_spine as spine
+
+    def get(url, *, params, timeout):
+        return spine._get(url, params=params, timeout=budget(timeout))
+
+    def post(url, *, json, timeout):
+        return spine._post(url, json=json, timeout=budget(timeout))
+
+    return spine.build_snapshot(get=get, post=post)
+
+
+def _fetch_oracle(budget) -> dict:
+    from apex import oev_oracle_engine as oev
+
+    def post(url, *, payload, timeout):
+        return oev._post(url, payload=payload, timeout=budget(timeout))
+
+    quotes, errors = oev.fetch_hyperliquid_quotes(post=post, clock=_wall_ms)
+    return oev.build_oev_snapshot(quotes, [], _wall_ms(), errors=errors)
+
+
+def _has_rows(rows) -> bool:
+    return isinstance(rows, list) and any(isinstance(row, dict) and row for row in rows)
+
+
+def _public_overlay_valid(name: str, doc: Any) -> bool:
+    from apex.intel_aggregator import _FEEDS, _read
+
+    feed = _FEEDS[name]
+    if not isinstance(doc, dict) or doc.get("schema") != feed.schema:
+        return False
+    stamp = doc.get(_PUBLIC_CLOCKS[name])
+    if type(stamp) is not int or not 0 < stamp <= MAX_NOW_MS:
+        return False
+    if _read(name, feed, doc, stamp, set(), [], {})["status"] == "INVALID":
+        return False
+
+    if name == "ops_sentinel":
+        return type(doc.get("observation_count")) is int and doc["observation_count"] > 0
+    if name == "telemetry_spine":
+        hip3 = doc.get("hip3_dislocations")
+        return (
+            any(_has_rows(doc.get(key)) for key in ("funding_spreads", "basis_adjusted_spreads", "fallback_basis_adjusted_spreads"))
+            or (isinstance(hip3, dict) and _has_rows(hip3.get("markets")))
+            or Decimal("0.90") <= _to_dec(doc.get("usdc_usdt_mid"), _ZERO) <= Decimal("1.10")
+        )
+    if name == "oev_oracle":
+        rows = doc.get("oracle_quorum")
+        return isinstance(rows, (dict, list)) and any(
+            isinstance(row, dict) and type(row.get("fresh_quotes")) is int and row["fresh_quotes"] > 0
+            for row in (rows.values() if isinstance(rows, dict) else rows)
+        )
+    if name == "usd_rate_map":
+        return _has_rows(doc.get("rate_quotes")) or _has_rows(doc.get("box_spreads"))
+    if name == "weather_markets":
+        return _has_rows(doc.get("markets"))
+    g2 = doc.get("g2_onchain_thermal")
+    return isinstance(g2, dict) and any(
+        isinstance(stream, dict) and (_has_rows(stream.get("signals")) or _has_rows(stream.get("events")))
+        for stream in g2.values()
+    )
+
+
+def _capture_public(name, fetch, accept, errors):
+    batch = _PUBLIC_FETCH_BATCH.get()
+    if batch is not None:
+        batch.submit(name, fetch, accept, errors)
+        return
+    try:
+        accept(fetch(lambda timeout: timeout))
+    except Exception as exc:
+        errors[name] = _safe_err_code(exc)
+
+
+def _public_issue_codes(rows) -> list[str]:
+    if not isinstance(rows, list):
+        return []
+    codes = []
+    for row in rows[:5]:
+        if isinstance(row, dict):
+            label = row.get("source") or row.get("feed") or ""
+            code = row.get("code") or row.get("reason") or row.get("error") or "PUBLIC_FEED_ERROR"
+        elif isinstance(row, str):
+            label, _, detail = row.partition(":")
+            code = detail.partition(":")[0].strip() or "PUBLIC_FEED_ERROR"
+        else:
+            continue
+        codes.append("".join(c for c in f"{label}:{code}" if c.isascii() and (c.isalnum() or c in "_:-"))[:96])
+    return codes
+
+
+def _admit_overlay(name, doc, snapshots, origins, errors, *, issues=()):
+    if _public_overlay_valid(name, doc):
+        snapshots[name] = doc
+        origins[name] = ORIGIN_LIVE_PUBLIC
+        if issues:
+            errors[name] = "PARTIAL:" + ",".join(issues)
+    else:
+        errors[name] = "EMPTY_OR_INVALID_PUBLIC_RESPONSE" + (":" + ",".join(issues) if issues else "")
+
+
+def _refresh_public_institutional_feeds(snapshots, feed_origins, errors):
+    for name, fetch in (
+        ("ops_sentinel", _fetch_sentinel), ("telemetry_spine", _fetch_spine), ("oev_oracle", _fetch_oracle),
     ):
-        try:
-            live_doc = fn()
-            if isinstance(live_doc, dict) and live_doc.get("schema"):
-                snapshots[name] = live_doc
-                feed_origins[name] = ORIGIN_LIVE_PUBLIC
-            else:
-                errors[name] = "EMPTY_OR_INVALID_PUBLIC_RESPONSE"
-        except Exception as exc:
-            errors[name] = _safe_err_code(exc)
+        def accept(doc, feed=name):
+            issues = _public_issue_codes(doc.get("errors")) if isinstance(doc, dict) else []
+            _admit_overlay(feed, doc, snapshots, feed_origins, errors, issues=issues)
+
+        _capture_public(name, fetch, accept, errors)
 
 
 def _refresh_live_master_recorders(
-    snapshots: dict[str, Any],
-    feed_origins: dict[str, str],
-    errors: dict[str, str],
-    *,
-    now_ms: int,
-    timeout_s: float,
-    recorder_transport: Any | None = None,
-) -> dict[str, str]:
-    """Fault-isolated live public HTTPS refresh for R1 Rate Map, I2 Weather, and G2 On-Chain Thermal."""
+    snapshots, feed_origins, errors, *, now_ms, timeout_s, recorder_transport=None,
+):
+    """Schedule R1, I2 and G2 on the same bounded pool as the public market feeds."""
     transport = recorder_transport if recorder_transport is not None else recorders.default_public_transport
+    origins = dict.fromkeys(_RECORDER_FEEDS.values(), ORIGIN_OFFLINE_SAMPLE)
 
-    def clock() -> int:
+    def clock():
         return max(now_ms, _wall_ms()) if recorder_transport is None else now_ms
-    rec_origins: dict[str, str] = {
-        "r1_usd_rate_map": ORIGIN_OFFLINE_SAMPLE,
-        "i2_weather_markets": ORIGIN_OFFLINE_SAMPLE,
-        "g2_ground_truth": ORIGIN_OFFLINE_SAMPLE,
-    }
 
-    # R1 USD Rate Map (Aave/Morpho/Kamino/Deribit/HL/Binance -> state/usd_rate_map.json)
-    try:
-        r1 = recorders.record_usd_rate_map(
-            transport=transport,
-            clock=clock,
-            out_dir=None,
-            data_dir=None,
-            timeout_s=timeout_s,
-            dry_run=True,
-        )
-        if r1.get("valid") and isinstance(r1.get("snapshot"), dict):
-            snapshots["usd_rate_map"] = r1["snapshot"]
-            feed_origins["usd_rate_map"] = ORIGIN_LIVE_PUBLIC
-            rec_origins["r1_usd_rate_map"] = ORIGIN_LIVE_PUBLIC
-        else:
-            first_err = (r1.get("errors") or [{}])[0]
-            errors["r1_usd_rate_map"] = str(first_err.get("code") or "R1_DEGRADED")[:48]
-    except Exception as exc:
-        errors["r1_usd_rate_map"] = _safe_err_code(exc)
+    for name, recorder in (
+        ("usd_rate_map", recorders.record_usd_rate_map),
+        ("weather_markets", recorders.record_weather_markets),
+        ("ground_truth_desk", recorders.record_ground_truth_and_flows),
+    ):
+        def fetch(budget, record=recorder):
+            def bounded_transport(url, params=None, timeout_s=timeout_s):
+                return transport(url, params, budget(timeout_s))
 
-    # I2 Weather Markets (NOAA/Open-Meteo GFS & ECMWF + Polymarket/Kalshi -> state/weather_markets.json)
-    try:
-        i2 = recorders.record_weather_markets(
-            transport=transport,
-            clock=clock,
-            out_dir=None,
-            data_dir=None,
-            timeout_s=timeout_s,
-            dry_run=True,
-        )
-        if i2.get("valid") and isinstance(i2.get("snapshot"), dict):
-            snapshots["weather_markets"] = i2["snapshot"]
-            feed_origins["weather_markets"] = ORIGIN_LIVE_PUBLIC
-            rec_origins["i2_weather_markets"] = ORIGIN_LIVE_PUBLIC
-        else:
-            first_err = (i2.get("errors") or [{}])[0]
-            errors["i2_weather_markets"] = str(first_err.get("code") or "I2_DEGRADED")[:48]
-    except Exception as exc:
-        errors["i2_weather_markets"] = _safe_err_code(exc)
+            return record(transport=bounded_transport, clock=clock, out_dir=None, data_dir=None,
+                          timeout_s=timeout_s, dry_run=True)
 
-    # G2 Ground-Truth On-Chain Thermal (DeFiLlama fees/stablecoins/emissions -> state/ground_truth_desk.json)
-    try:
-        g2 = recorders.record_ground_truth_and_flows(
-            transport=transport,
-            clock=clock,
-            out_dir=None,
-            data_dir=None,
-            timeout_s=timeout_s,
-            dry_run=True,
-        )
-        outer = g2.get("snapshot") if g2.get("valid") else None
-        inner = outer.get("ground_truth_snapshot") if isinstance(outer, dict) else None
-        if isinstance(inner, dict) and inner.get("schema") == "apex.ground_truth.thermal_and_onchain.v1":
-            snapshots["ground_truth_desk"] = inner
-            feed_origins["ground_truth_desk"] = ORIGIN_LIVE_PUBLIC
-            rec_origins["g2_ground_truth"] = ORIGIN_LIVE_PUBLIC
-        else:
-            first_err = (g2.get("errors") or [{}])[0]
-            errors["g2_ground_truth"] = str(first_err.get("code") or "G2_DEGRADED")[:48]
-    except Exception as exc:
-        errors["g2_ground_truth"] = _safe_err_code(exc)
+        def accept(result, feed=name):
+            doc = result.get("snapshot") if result.get("valid") else None
+            if feed == "ground_truth_desk" and isinstance(doc, dict):
+                doc = doc.get("ground_truth_snapshot")
+            _admit_overlay(feed, doc, snapshots, feed_origins, errors,
+                           issues=_public_issue_codes(result.get("errors")))
+            if feed in snapshots:
+                origins[_RECORDER_FEEDS[feed]] = ORIGIN_LIVE_PUBLIC
 
-    return rec_origins
+        _capture_public(name, fetch, accept, errors)
+    return origins
 
 
 def _max_live_snapshot_ts_ms(snapshots: Mapping[str, Any]) -> int:
     """Return the newest observed timestamp across live snapshots so aggregation now_ms is never behind."""
     newest = 0
-    for key, clock_field in (
-        ("ops_sentinel", "checked_at_ms"),
-        ("telemetry_spine", "generated_ms"),
-        ("oev_oracle", "generated_ms"),
-        ("usd_rate_map", "as_of_ms"),
-        ("weather_markets", "decision_ts_ms"),
-        ("ground_truth_desk", "decision_ts_ms"),
-    ):
+    for key, clock_field in _PUBLIC_CLOCKS.items():
         doc = snapshots.get(key)
         if isinstance(doc, Mapping):
             val = doc.get(clock_field)
@@ -862,6 +983,95 @@ def _compute_deposit_gate_countdown(now_ms: int) -> dict[str, Any]:
     }
 
 
+_VENUE_RECORDERS = {
+    "upbit_kimchi": vmr.KimchiPremiumRecorder,
+    "hl_stable_peg": vmr.HlStablePegRecorder,
+}
+_PUBLIC_STATE_FILES = {**{name: base_refresh.SNAPSHOT_FILES[name] for name in _PUBLIC_CLOCKS},
+                       "venue_measurements": "venue_measurements.json", "intel_summary": "intel_summary.json"}
+
+
+def _schedule_venue_measurements(state_dir, now_ms, transport, observed, errors):
+    active_transport = transport if transport is not None else vmr.public_https
+    for name, recorder in _VENUE_RECORDERS.items():
+        def fetch(budget, record=recorder):
+            def bounded_transport(url, body):
+                budget(10.0)  # stop issuing requests once the batch has expired
+                return active_transport(url, body)
+
+            return record(state_dir / "venue_measurements", transport=bounded_transport).record(
+                now=_utc_from_ms(now_ms) if transport is not None else None,
+                dry_run=True,
+            )
+
+        _capture_public(name, fetch, lambda doc, feed=name: observed.update({feed: doc}), errors)
+
+
+def _saved_venue_measurements(state_dir: Path) -> dict:
+    try:
+        doc = base_refresh._strict_snapshot("venue_measurements", (state_dir / "venue_measurements.json").read_text(encoding="utf-8"))
+        body = {k: v for k, v in doc.items() if k != "snapshot_sha256"}
+        if doc.get("schema") == VENUE_MEASUREMENTS_LIVE_SCHEMA and doc.get("snapshot_sha256") == _sha256_canonical(body):
+            return doc
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return {}
+
+
+def _merge_venue_subfeeds(venue: dict, observed: Mapping, saved: dict) -> bool:
+    """Retain each signed saved live measurement when its producer failed or regressed."""
+    accepted = False
+    for name, clock in (("upbit_kimchi", "hour_utc"), ("hl_stable_peg", "book_time_ms")):
+        old = saved.get(name)
+        preserved = isinstance(old, dict) and old.get("available") is True and old.get("data_origin") == ORIGIN_LIVE_PUBLIC
+        new = venue[name]
+        old_clock = old.get(clock) if preserved else None
+        unchanged_or_older = type(old_clock) is type(new[clock]) and old_clock >= new[clock]
+        if preserved and (name not in observed or unchanged_or_older):
+            venue[name] = old
+            venue["recorders_provenance"][name] = ORIGIN_LIVE_PUBLIC
+        elif name in observed:
+            accepted = True
+    if any(venue[name]["data_origin"] == ORIGIN_LIVE_PUBLIC for name in _VENUE_RECORDERS):
+        venue["data_origin"] = ORIGIN_LIVE_PUBLIC
+    venue["snapshot_sha256"] = _sha256_canonical({k: v for k, v in venue.items() if k != "snapshot_sha256"})
+    return accepted
+
+
+def _publish_venue_history(state_dir: Path, observations: Mapping, errors: dict) -> None:
+    """Publish the full refresh's verified tape rows after the concurrent reads have finished."""
+    folder = state_dir / "venue_measurements"
+    for name, payload in observations.items():
+        recorder = _VENUE_RECORDERS[name]
+        clock = "hour_utc" if name == "upbit_kimchi" else "book_time_ms"
+        try:
+            latest = vmr._latest(folder, recorder.name)
+            if latest is None or payload[clock] > latest[clock]:
+                row = {k: v for k, v in payload.items() if k != "episodes"}
+                vmr._publish(folder, recorder.name, payload, [row], tuple(row))
+        except Exception as exc:
+            errors[f"{name}_history"] = _safe_err_code(exc)
+
+
+def _collect_public_feeds(out_dir, now_ms, timeout_s, recorder_transport, venue_transport, *, feeds=None, fast=False):
+    selected = set(_PUBLIC_STATE_FILES) if feeds is None else set(feeds)
+    if "venue_measurements" in selected:
+        selected.update(_VENUE_RECORDERS)
+    batch = _PublicFetchBatch(selected, min(timeout_s, _FAST_NETWORK_BUDGET_S) if fast else timeout_s)
+    overlays, origins, observed, errors = {}, {}, {}, {}
+    token = _PUBLIC_FETCH_BATCH.set(batch)
+    try:
+        _refresh_public_institutional_feeds(overlays, origins, errors)
+        rec_origins = _refresh_live_master_recorders(
+            overlays, origins, errors, now_ms=now_ms, timeout_s=timeout_s, recorder_transport=recorder_transport,
+        )
+        _schedule_venue_measurements(out_dir, now_ms, venue_transport, observed, errors)
+        batch.collect()
+    finally:
+        _PUBLIC_FETCH_BATCH.reset(token)
+    return overlays, origins, rec_origins, observed, errors
+
+
 def build_venue_measurements_live(
     *,
     state_dir: Path,
@@ -870,47 +1080,26 @@ def build_venue_measurements_live(
     venue_transport: Any | None = None,
     recorders_provenance: Mapping[str, str] | None = None,
     errors: dict[str, str] | None = None,
+    _observed: Mapping | None = None,
 ) -> dict[str, Any]:
     """Capture Upbit KRW kimchi premium + HL spot USDT0/USDC peg + 2026-12-09 countdown."""
     now_dt = _utc_from_ms(now_ms)
-    meas_dir = state_dir / "venue_measurements"
     sample_transport = _build_offline_venue_transport(now_ms)
-    err_sink = errors if errors is not None else {}
+    observed = dict(_observed or {})
+    if not offline_only and _observed is None:
+        err_sink = errors if errors is not None else {}
+        _schedule_venue_measurements(state_dir, now_ms, venue_transport, observed, err_sink)
+        if venue_transport is None:
+            _publish_venue_history(state_dir, observed, err_sink)
 
-    # 1. Upbit KRW Kimchi Premium
-    kimchi_doc: dict[str, Any] | None = None
-    kimchi_origin = ORIGIN_OFFLINE_SAMPLE
-    if not offline_only:
-        try:
-            active_tx = venue_transport if venue_transport is not None else vmr.public_https
-            kimchi_doc = vmr.KimchiPremiumRecorder(meas_dir, transport=active_tx).record(
-                now=(None if venue_transport is None else now_dt),
-                dry_run=(venue_transport is not None),
-            )
-            kimchi_origin = ORIGIN_LIVE_PUBLIC
-        except Exception as exc:
-            err_sink["upbit_kimchi"] = _safe_err_code(exc)
-    if kimchi_doc is None:
-        kimchi_doc = vmr.KimchiPremiumRecorder(meas_dir, transport=sample_transport).record(now=now_dt, dry_run=True)
-        kimchi_origin = ORIGIN_OFFLINE_SAMPLE
+    def observation(name):
+        if name in observed:
+            return observed[name], ORIGIN_LIVE_PUBLIC
+        recorder = _VENUE_RECORDERS[name](state_dir / "__offline_sample__", transport=sample_transport)
+        return recorder.record(now=now_dt, dry_run=True), ORIGIN_OFFLINE_SAMPLE
 
-    # 2. Hyperliquid Spot USDT0/USDC Stable Peg
-    peg_doc: dict[str, Any] | None = None
-    peg_origin = ORIGIN_OFFLINE_SAMPLE
-    if not offline_only:
-        try:
-            active_tx = venue_transport if venue_transport is not None else vmr.public_https
-            peg_doc = vmr.HlStablePegRecorder(meas_dir, transport=active_tx).record(
-                now=(None if venue_transport is None else now_dt),
-                dry_run=(venue_transport is not None),
-            )
-            peg_origin = ORIGIN_LIVE_PUBLIC
-        except Exception as exc:
-            err_sink["hl_stable_peg"] = _safe_err_code(exc)
-    if peg_doc is None:
-        peg_doc = vmr.HlStablePegRecorder(meas_dir, transport=sample_transport).record(now=now_dt, dry_run=True)
-        peg_origin = ORIGIN_OFFLINE_SAMPLE
-
+    kimchi_doc, kimchi_origin = observation("upbit_kimchi")
+    peg_doc, peg_origin = observation("hl_stable_peg")
     mid_dec = _to_dec(peg_doc.get("mid"), Decimal("1"))
     peg_dev_bp = (mid_dec - Decimal("1")) * Decimal("10000")
     episodes = peg_doc.get("episodes") if isinstance(peg_doc.get("episodes"), list) else []
@@ -2507,6 +2696,7 @@ def run_live_master_refresh(
         eff_data_dir = root_path / "data"
 
     errors: dict[str, str] = {}
+    venue_observed: dict[str, Any] = {}
     live_overlays: dict[str, Any] = {}
     live_origins: dict[str, str] = {}
     rec_origins: dict[str, str] = {
@@ -2515,90 +2705,83 @@ def run_live_master_refresh(
         "g2_ground_truth": ORIGIN_OFFLINE_SAMPLE,
     }
 
-    # In live mode, execute network fetches first so final now_ms >= every live source timestamp.
     probe_now_ms = _wall_ms() if now_ms is None else now_ms
     if not offline_only:
-        _refresh_public_institutional_feeds(live_overlays, live_origins, errors)
-        rec_origins = _refresh_live_master_recorders(
-            live_overlays,
-            live_origins,
-            errors,
-            now_ms=probe_now_ms,
-            timeout_s=timeout_s,
-            recorder_transport=recorder_transport,
+        live_overlays, live_origins, rec_origins, venue_observed, errors = _collect_public_feeds(
+            out_dir, probe_now_ms, timeout_s, recorder_transport, venue_transport,
         )
 
-    final_now_ms = _wall_ms() if now_ms is None else now_ms
-    if not offline_only:
-        final_now_ms = max(final_now_ms, _max_live_snapshot_ts_ms(live_overlays))
-
-    # Step 1: 38-feed baseline + overlay any verified live public feeds
+    final_now_ms = max(_wall_ms() if now_ms is None else now_ms, _max_live_snapshot_ts_ms(live_overlays))
     snapshots = base_refresh.offline_snapshots(final_now_ms)
-    feed_origins: dict[str, str] = {name: ORIGIN_OFFLINE_SAMPLE for name in base_refresh.SNAPSHOT_FILES}
-    for name, doc in live_overlays.items():
-        if name in snapshots and isinstance(doc, dict):
-            snapshots[name] = doc
-            feed_origins[name] = live_origins.get(name, ORIGIN_LIVE_PUBLIC)
+    feed_origins = dict.fromkeys(base_refresh.SNAPSHOT_FILES, ORIGIN_OFFLINE_SAMPLE)
 
-    # Step 6: Real Solana Speed-Stack telemetry (benchmark_solana_relay.mjs + core_bridge.hot_path_status())
     sol_doc, sol_origin, sol_err = build_solana_speed_stack_live(
-        repo_root=root_path,
-        now_ms=final_now_ms,
-        run_bench=run_solana_bench,
+        repo_root=root_path, now_ms=final_now_ms, run_bench=run_solana_bench,
     )
     snapshots["solana_speed_stack"] = sol_doc
-    feed_origins["solana_speed_stack"] = sol_origin
+    if sol_origin != ORIGIN_OFFLINE_SAMPLE:
+        feed_origins["solana_speed_stack"] = sol_origin
     if sol_err:
         errors["solana_speed_stack"] = sol_err
 
-    # Persist all 38 feeds atomically (strict decimal-string JSON)
-    written_feeds = base_refresh.write_snapshots_atomic(out_dir, snapshots)
-
-    # Step 3: Real Local Repo Fleet & Rust Hot-Path Audit -> state/fleet_live_audit.json
     fleet_audit = build_fleet_live_audit(repo_root=root_path, now_ms=final_now_ms)
     write_atomic(out_dir / "fleet_live_audit.json", canonical_json(fleet_audit) + "\n")
 
-    # Step 4: Real 15-Coupling Cross-Desk Evaluation -> state/master_couplings.json
-    couplings_live = build_master_couplings_live(
-        snapshots,
-        now_ms=final_now_ms,
-        feed_origins=feed_origins,
-        offline_only=offline_only,
-    )
-    write_atomic(out_dir / "master_couplings.json", canonical_json(couplings_live) + "\n")
+    with _publication_lock(out_dir):
+        saved = base_refresh.load_snapshots(out_dir) if not offline_only else base_refresh.SnapshotSet()
+        live_names = _current_live_names(live_overlays, saved)
+        for name in _PUBLIC_CLOCKS:
+            if name in live_names:
+                snapshots[name] = live_overlays[name]
+                feed_origins[name] = live_origins[name]
+            elif name in saved:
+                snapshots[name] = saved[name]
+                if name in saved.offline_fixture_feeds:
+                    snapshots.mark_offline_fixture(name)
+                elif saved[name] is not None:
+                    feed_origins[name] = ORIGIN_LOCAL_VERIFIED
 
-    # Step 5: Real Public Venue Measurements + 2026-12-09 Countdown -> state/venue_measurements.json
-    hl_public_origin = (
-        ORIGIN_LIVE_PUBLIC
-        if any(
-            feed_origins.get(k) == ORIGIN_LIVE_PUBLIC
-            for k in ("ops_sentinel", "telemetry_spine", "oev_oracle")
+        sidecar_updates = {}
+        written_feeds = []
+        for name in base_refresh.SNAPSHOT_FILES:
+            if name not in _PUBLIC_CLOCKS or name in live_names or name not in saved:
+                written_feeds.append(_publish_snapshot(out_dir, name, snapshots[name], feed_origins[name], sidecar_updates))
+
+        couplings_live = build_master_couplings_live(
+            snapshots, now_ms=final_now_ms, feed_origins=feed_origins, offline_only=offline_only,
         )
-        else ORIGIN_OFFLINE_SAMPLE
-    )
-    venue_live = build_venue_measurements_live(
-        state_dir=out_dir,
-        now_ms=final_now_ms,
-        offline_only=offline_only,
-        venue_transport=venue_transport,
-        recorders_provenance={
-            **rec_origins,
-            "hl_public_feeds": hl_public_origin,
-            "solana_speed_stack": sol_origin,
-        },
-        errors=errors,
-    )
-    write_atomic(out_dir / "venue_measurements.json", canonical_json(venue_live) + "\n")
+        write_atomic(out_dir / "master_couplings.json", canonical_json(couplings_live) + "\n")
 
-    # Step 7: Atomic Master Roll-Up -> state/intel_summary.json
-    any_live_public = any(v == ORIGIN_LIVE_PUBLIC for v in feed_origins.values()) or (
-        venue_live["data_origin"] == ORIGIN_LIVE_PUBLIC
-    )
-    input_mode = "offline-sample" if offline_only else ("live-public" if any_live_public else "saved")
-    summary = aggregate_institutional_intel(snapshots, now_ms=final_now_ms, input_mode=input_mode)
-    if not verify_intel_summary(summary):
-        raise RuntimeError("Generated intel_summary.json failed canonical SHA-256 self-verification")
-    write_atomic(out_dir / "intel_summary.json", canonical_json(summary) + "\n")
+        venue_live = build_venue_measurements_live(
+            state_dir=out_dir, now_ms=final_now_ms, offline_only=offline_only, _observed=venue_observed,
+            recorders_provenance={**rec_origins, "hl_public_feeds": _hl_feed_origin(feed_origins),
+                                  "solana_speed_stack": sol_origin},
+        )
+        venue_path = out_dir / "venue_measurements.json"
+        saved_venue = _saved_venue_measurements(out_dir) if not offline_only else {}
+        venue_advanced = _merge_venue_subfeeds(venue_live, venue_observed, saved_venue)
+        if offline_only or venue_advanced or not venue_path.exists():
+            _publish_snapshot(out_dir, "venue_measurements", venue_live, venue_live["data_origin"], sidecar_updates)
+            if venue_advanced and venue_transport is None:
+                _publish_venue_history(out_dir, venue_observed, errors)
+        elif saved_venue:
+            venue_live = saved_venue
+
+        new_public = bool(live_names) or venue_advanced
+        any_live_public = new_public or venue_live["data_origin"] == ORIGIN_LIVE_PUBLIC or any(
+            name in saved and name not in saved.offline_fixture_feeds and saved[name] is not None
+            for name in _PUBLIC_CLOCKS
+        )
+        input_mode = "offline-sample" if offline_only else ("live-public" if any_live_public else "saved")
+        summary_path = out_dir / "intel_summary.json"
+        summary = _saved_summary(summary_path)
+        if not summary or offline_only or (new_public and summary["now_ms"] <= final_now_ms):
+            summary = aggregate_institutional_intel(snapshots, now_ms=final_now_ms, input_mode=input_mode)
+            if not verify_intel_summary(summary):
+                raise RuntimeError("Generated intel_summary.json failed canonical SHA-256 self-verification")
+            if offline_only or new_public or not summary_path.exists():
+                _publish_snapshot(out_dir, "intel_summary", summary, summary["data_origin"], sidecar_updates)
+        _merge_provenance_sidecar(out_dir, sidecar_updates)
 
     # Stages 8–16 (Wave 30-D + Wave 33-E — fault-isolated, atomic, viewer-safe, zero-float)
     stages_completed = 7
@@ -3218,12 +3401,82 @@ FAST_PUBLIC_FEEDS: tuple[str, ...] = (
 )
 
 
+_PUBLISH_LOCK = threading.Lock()
+
+
+@contextmanager
+def _publication_lock(out_dir: Path):
+    """Serialize snapshot and provenance publication across threads and processes."""
+    with _PUBLISH_LOCK:
+        lock_path = out_dir / ".live-public-refresh.lock"
+        with lock_path.open("a+b") as handle:
+            stop = time.monotonic() + 30.0
+            while True:
+                try:
+                    _try_lock(handle.fileno())
+                    break
+                except OSError:
+                    if time.monotonic() >= stop:
+                        raise TimeoutError("could not lock snapshot publication")
+                    time.sleep(0.025)
+            try:
+                yield
+            finally:
+                with suppress(OSError):
+                    _unlock(handle.fileno())
+
+
+def _publish_snapshot(out_dir, name, doc, origin, updates):
+    filename = _PUBLIC_STATE_FILES[name] if name in _PUBLIC_STATE_FILES else base_refresh.SNAPSHOT_FILES[name]
+    wire = base_refresh._snapshot_wire(name, doc) + "\n"
+    write_atomic(out_dir / filename, wire)
+    if name in base_refresh.SNAPSHOT_FILES:
+        origin = base_refresh.OFFLINE_FIXTURE_ORIGIN if origin == ORIGIN_OFFLINE_SAMPLE else base_refresh.ORIGIN_SAVED
+    updates[name] = {"file": filename, "wire_sha256": base_refresh._text_sha256(wire), "origin": origin}
+    return filename
+
+
+def _saved_summary(path: Path) -> dict:
+    try:
+        doc = base_refresh._strict_snapshot("intel_summary", path.read_text(encoding="utf-8"))
+        if verify_intel_summary(doc) and type(doc.get("now_ms")) is int:
+            return doc
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return {}
+
+
+def _current_live_names(overlays, saved) -> set[str]:
+    """A delayed concurrent writer cannot replace a newer saved live observation."""
+    current = set()
+    for name, clock in _PUBLIC_CLOCKS.items():
+        incoming = overlays.get(name)
+        if not isinstance(incoming, dict):
+            continue
+        prior = saved.get(name)
+        old_time = prior.get(clock) if isinstance(prior, dict) else None
+        new_time = incoming.get(clock)
+        if (name not in saved.offline_fixture_feeds and type(old_time) is int and type(new_time) is int
+                and old_time >= new_time):
+            continue
+        current.add(name)
+    return current
+
+
+def _hl_feed_origin(origins):
+    if any(origins.get(name) == ORIGIN_LIVE_PUBLIC for name in ("ops_sentinel", "telemetry_spine", "oev_oracle")):
+        return ORIGIN_LIVE_PUBLIC
+    return ORIGIN_OFFLINE_SAMPLE
+
+
 def _merge_provenance_sidecar(out_dir: Path, updates: Mapping[str, Mapping[str, str]]) -> None:
     """Atomically rewrite ``intel_snapshot_provenance.json`` with ``updates`` merged over the verified existing entries.
 
     Entries for files this call did not write are carried over untouched, so an offline fixture mark (bound to its
     exact bytes) is never lost. A missing, tampered or foreign sidecar starts again from the updates alone.
     """
+    if not updates:
+        return
     path = out_dir / base_refresh.PROVENANCE_FILE
     feeds: dict[str, Any] = {}
     try:
@@ -3234,7 +3487,9 @@ def _merge_provenance_sidecar(out_dir: Path, updates: Mapping[str, Mapping[str, 
             and doc.get("snapshot_sha256") == base_refresh._text_sha256(canonical_json(body))
             and isinstance(doc.get("feeds"), dict)
         ):
-            feeds = {name: dict(row) for name, row in doc["feeds"].items() if isinstance(row, dict)}
+            canonical_files = {**base_refresh.SNAPSHOT_FILES, **_PUBLIC_STATE_FILES, "tuesday_golive": "tuesday_golive.json"}
+            feeds = {name: row for name, row in doc["feeds"].items()
+                     if name in canonical_files and isinstance(row, dict) and row.get("file") == canonical_files[name]}
     except (OSError, ValueError, RecursionError, AttributeError, TypeError):
         feeds = {}
     for name, row in updates.items():
@@ -3256,162 +3511,118 @@ def run_fast_public_refresh(
     timeout_s: float = 8.0,
     recorder_transport: Any | None = None,
     venue_transport: Any | None = None,
+    feeds: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Refresh only the fast live public feeds (a few seconds; no backtests, no child-process test suites) and keep everything else.
-
-    Network (each fault-isolated): ``ops_sentinel``, ``telemetry_spine``, ``oev_oracle``, ``usd_rate_map``, ``weather_markets``,
-    ``ground_truth_desk`` and the public venue measurements. Derived from them: ``master_couplings.json`` and ``intel_summary.json``.
-    Existing non-public snapshots are never rewritten (a missing one gets an offline baseline, marked as a fixture), and the
-    provenance sidecar is merged atomically so every other fixture mark survives. When no live feed could be fetched nothing is
-    re-stamped: the existing files keep their real age and the report lists the isolated errors.
-
-    ``repo_root`` is accepted for symmetry with :func:`run_live_master_refresh`; the fast path reads no repository files.
-    """
+    """Refresh selected public feeds and publish only admitted observations and derived snapshots."""
     if now_ms is not None and (type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS):
         raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
+    if feeds is not None and not set(feeds) <= _PUBLIC_STATE_FILES.keys():
+        raise ValueError("unknown public refresh feed")
     out_dir = Path(state_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    errors: dict[str, str] = {}
-    live_overlays: dict[str, Any] = {}
-    live_origins: dict[str, str] = {}
     probe_now_ms = _wall_ms() if now_ms is None else now_ms
-    _refresh_public_institutional_feeds(live_overlays, live_origins, errors)
-    rec_origins = _refresh_live_master_recorders(
-        live_overlays,
-        live_origins,
-        errors,
-        now_ms=probe_now_ms,
-        timeout_s=timeout_s,
-        recorder_transport=recorder_transport,
+    live_overlays, live_origins, rec_origins, venue_observed, errors = _collect_public_feeds(
+        out_dir, probe_now_ms, timeout_s, recorder_transport, venue_transport, feeds=feeds, fast=True,
     )
-    final_now_ms = _wall_ms() if now_ms is None else now_ms
-    final_now_ms = max(final_now_ms, _max_live_snapshot_ts_ms(live_overlays))
+    final_now_ms = max(_wall_ms() if now_ms is None else now_ms, _max_live_snapshot_ts_ms(live_overlays))
+    with _publication_lock(out_dir):
+        return _publish_fast_refresh(out_dir, final_now_ms, live_overlays, live_origins, rec_origins,
+                                     venue_observed, errors, feeds=feeds)
 
+
+def _publish_fast_refresh(out_dir, now_ms, overlays, live_origins, rec_origins, venue_observed, errors, *, feeds):
     saved = base_refresh.load_snapshots(out_dir)
-    saved_fixtures = saved.offline_fixture_feeds
-    live_names = [name for name in base_refresh.SNAPSHOT_FILES if isinstance(live_overlays.get(name), dict)]
-    missing = [name for name in base_refresh.SNAPSHOT_FILES if name not in saved]
-    # Where every feed comes from, before anything is written: live now, a real saved file, or an offline fixture.
-    feed_origins: dict[str, str] = {}
-    for name in base_refresh.SNAPSHOT_FILES:
-        if name in live_names:
-            feed_origins[name] = live_origins.get(name, ORIGIN_LIVE_PUBLIC)
-        elif name in saved and saved[name] is not None and name not in saved_fixtures:
-            feed_origins[name] = ORIGIN_LOCAL_VERIFIED
-        else:
-            feed_origins[name] = ORIGIN_OFFLINE_SAMPLE
-
-    report: dict[str, Any] = {
+    live_names = _current_live_names(overlays, saved)
+    report = {
         "schema": FAST_PUBLIC_REFRESH_REPORT_SCHEMA,
         "paper_shadow_only": PAPER_SHADOW_ONLY,
         "live_order_capable": LIVE_ORDER_CAPABLE,
         "mode": "fast_public_only",
-        "now_ms": int(final_now_ms),
+        "now_ms": now_ms,
         "feeds_refreshed": [],
         "baselines_created": [],
-        "preserved_feed_count": sum(1 for name in saved if name not in live_names and saved[name] is not None),
+        "preserved_feed_count": sum(name not in live_names and doc is not None for name, doc in saved.items()),
         "provenance_updated": False,
         "input_mode": None,
         "intel_summary_sha12": None,
         "isolated_errors": errors,
     }
+    baseline = None
+    def sample(name):
+        nonlocal baseline
+        if baseline is None:
+            baseline = base_refresh.offline_snapshots(now_ms)
+        return baseline[name]
 
-    baseline_box: dict[str, Any] = {}
-
-    def baseline() -> Mapping[str, Any]:      # the ~1.5 s offline sample build, only when something needs it
-        if "doc" not in baseline_box:
-            baseline_box["doc"] = base_refresh.offline_snapshots(final_now_ms)
-        return baseline_box["doc"]
-
-    # Persist: the live public feeds, plus an offline baseline for any snapshot file that does not exist yet.
-    sidecar_updates: dict[str, dict[str, str]] = {}
-    for name in [*live_names, *[m for m in missing if m not in live_names]]:
-        doc = live_overlays[name] if name in live_names else baseline()[name]
-        text = base_refresh._snapshot_wire(name, doc) + "\n"
-        filename = base_refresh.SNAPSHOT_FILES[name]
-        write_atomic(out_dir / filename, text)
-        sidecar_updates[name] = {
-            "file": filename,
-            "wire_sha256": base_refresh._text_sha256(text),
-            "origin": base_refresh.ORIGIN_SAVED if name in live_names else base_refresh.OFFLINE_FIXTURE_ORIGIN,
-        }
-        if name not in live_names:
-            report["baselines_created"].append(name)
-    if sidecar_updates:
-        _merge_provenance_sidecar(out_dir, sidecar_updates)
-        report["provenance_updated"] = True
+    updates, origins = {}, {}
     refreshed = set(live_names)
+    snapshots = base_refresh.SnapshotSet()
+    for name in base_refresh.SNAPSHOT_FILES:
+        if name in live_names:
+            snapshots[name] = overlays[name]
+            origins[name] = live_origins[name]
+            _publish_snapshot(out_dir, name, snapshots[name], origins[name], updates)
+        elif name in saved and name not in saved.offline_fixture_feeds:
+            snapshots[name] = saved[name]
+            origins[name] = ORIGIN_LOCAL_VERIFIED if saved[name] is not None else ORIGIN_OFFLINE_SAMPLE
+        else:
+            snapshots[name] = sample(name)
+            snapshots.mark_offline_fixture(name)
+            origins[name] = ORIGIN_OFFLINE_SAMPLE
+            if name not in saved and feeds is None:
+                _publish_snapshot(out_dir, name, snapshots[name], origins[name], updates)
+                report["baselines_created"].append(name)
 
-    # Public venue measurements (Upbit kimchi premium, HL USDT0/USDC peg). A sample answer never replaces a live one.
-    venue_live: dict[str, Any] | None = None
-    try:
-        sol_origin = (
-            ORIGIN_LOCAL_VERIFIED
-            if feed_origins.get("solana_speed_stack") == ORIGIN_LOCAL_VERIFIED
-            else ORIGIN_OFFLINE_SAMPLE
-        )
-        hl_public_origin = (
-            ORIGIN_LIVE_PUBLIC
-            if any(feed_origins.get(k) == ORIGIN_LIVE_PUBLIC for k in ("ops_sentinel", "telemetry_spine", "oev_oracle"))
-            else ORIGIN_OFFLINE_SAMPLE
-        )
-        venue_live = build_venue_measurements_live(
-            state_dir=out_dir,
-            now_ms=final_now_ms,
-            offline_only=False,
-            venue_transport=venue_transport,
-            recorders_provenance={**rec_origins, "hl_public_feeds": hl_public_origin, "solana_speed_stack": sol_origin},
-            errors=errors,
-        )
+    if feeds is None or "venue_measurements" in feeds:
         try:
-            existing = json.loads((out_dir / "venue_measurements.json").read_text(encoding="utf-8"))
-            existing_live = isinstance(existing, dict) and existing.get("data_origin") == ORIGIN_LIVE_PUBLIC
-        except (OSError, ValueError):
-            existing_live = False
-        if venue_live["data_origin"] == ORIGIN_LIVE_PUBLIC or not existing_live:
-            write_atomic(out_dir / "venue_measurements.json", canonical_json(venue_live) + "\n")
-            refreshed.add("venue_measurements")
-    except Exception as exc:
-        errors["venue_measurements"] = _safe_err_code(exc)
+            venue_path = out_dir / "venue_measurements.json"
+            venue = build_venue_measurements_live(
+                state_dir=out_dir, now_ms=now_ms, offline_only=False, _observed=venue_observed,
+                recorders_provenance={**rec_origins, "hl_public_feeds": _hl_feed_origin(origins),
+                                      "solana_speed_stack": origins["solana_speed_stack"]},
+            )
+            if _merge_venue_subfeeds(venue, venue_observed, _saved_venue_measurements(out_dir)):
+                _publish_snapshot(out_dir, "venue_measurements", venue, ORIGIN_LIVE_PUBLIC, updates)
+                refreshed.add("venue_measurements")
+            elif not venue_path.exists() and feeds is None:
+                _publish_snapshot(out_dir, "venue_measurements", venue, ORIGIN_OFFLINE_SAMPLE, updates)
+        except Exception as exc:
+            errors["venue_measurements"] = _safe_err_code(exc)
 
-    # Derived roll-ups, only when something live arrived: fixtures are rebuilt fresh in memory (never written) so they stay SIMULATED
-    # exactly as in a full refresh, while a saved real producer file keeps its real age and fails closed in the aggregator if stale.
-    any_live = bool(live_names) or (venue_live is not None and venue_live["data_origin"] == ORIGIN_LIVE_PUBLIC)
+    summary_path = out_dir / "intel_summary.json"
+    previous_summary = _saved_summary(summary_path)
+    any_live = bool(refreshed)
+    summary_clock = now_ms
+    if not any_live and feeds is not None and "intel_summary" in feeds:
+        # A missing roll-up can be recovered from validated live inputs using their actual watermark.
+        verified = {name: doc for name, doc in saved.items() if name in _PUBLIC_CLOCKS
+                    and name not in saved.offline_fixture_feeds and _public_overlay_valid(name, doc)}
+        summary_clock = _max_live_snapshot_ts_ms(verified)
+        any_live = summary_clock > previous_summary.get("now_ms", 0)
+        if not any_live:
+            errors["intel_summary"] = "NO_NEW_VERIFIED_PUBLIC_INPUTS"
     if any_live:
         report["input_mode"] = "live-public"
-        snapshots = base_refresh.SnapshotSet()
-        for name in base_refresh.SNAPSHOT_FILES:
-            if name in live_names:
-                snapshots[name] = live_overlays[name]
-            elif name in saved and saved[name] is None:
-                snapshots[name] = None
-            elif name in saved and name not in saved_fixtures:
-                snapshots[name] = saved[name]
-            else:
-                snapshots[name] = baseline()[name]
-                snapshots.mark_offline_fixture(name)
-        try:
-            couplings_live = build_master_couplings_live(
-                snapshots,
-                now_ms=final_now_ms,
-                feed_origins=feed_origins,
-                offline_only=False,
-            )
-            write_atomic(out_dir / "master_couplings.json", canonical_json(couplings_live) + "\n")
-            refreshed.add("master_couplings")
-        except Exception as exc:
-            errors["master_couplings"] = _safe_err_code(exc)
-        try:
-            summary = aggregate_institutional_intel(snapshots, now_ms=final_now_ms, input_mode="live-public")
-            if not verify_intel_summary(summary):
-                raise RuntimeError("Generated intel_summary.json failed canonical SHA-256 self-verification")
-            write_atomic(out_dir / "intel_summary.json", canonical_json(summary) + "\n")
-            refreshed.add("intel_summary")
-            report["intel_summary_sha12"] = summary["snapshot_sha256"][:12]
-        except Exception as exc:
-            errors["intel_summary"] = _safe_err_code(exc)
+        if summary_clock >= previous_summary.get("now_ms", 0):
+            try:
+                couplings = build_master_couplings_live(snapshots, now_ms=summary_clock, feed_origins=origins,
+                                                       offline_only=False)
+                write_atomic(out_dir / "master_couplings.json", canonical_json(couplings) + "\n")
+                refreshed.add("master_couplings")
+            except Exception as exc:
+                errors["master_couplings"] = _safe_err_code(exc)
+            try:
+                summary = aggregate_institutional_intel(snapshots, now_ms=summary_clock, input_mode="live-public")
+                if not verify_intel_summary(summary):
+                    raise RuntimeError("Generated intel_summary.json failed canonical SHA-256 self-verification")
+                _publish_snapshot(out_dir, "intel_summary", summary, ORIGIN_LIVE_PUBLIC, updates)
+                refreshed.add("intel_summary")
+                report["intel_summary_sha12"] = summary["snapshot_sha256"][:12]
+            except Exception as exc:
+                errors["intel_summary"] = _safe_err_code(exc)
 
+    _merge_provenance_sidecar(out_dir, updates)
+    report["provenance_updated"] = bool(updates)
     report["feeds_refreshed"] = [name for name in FAST_PUBLIC_FEEDS if name in refreshed]
     return report
 

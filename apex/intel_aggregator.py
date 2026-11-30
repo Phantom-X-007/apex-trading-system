@@ -2664,6 +2664,9 @@ _DEFCON = (
 )
 
 
+INTEL_SUMMARY_ORIGINS = {"live-public": "live_public", "offline-sample": "offline_sample", "saved": "local_verified"}
+
+
 def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode: str = "saved",
                                   offline_fixture_feeds: Iterable[str] | None = None) -> dict:
     """Classify all institutional snapshots at an explicit, inclusive watermark.
@@ -2682,7 +2685,7 @@ def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode
     """
     if type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS:
         raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
-    if not isinstance(snapshots, Mapping) or input_mode not in ("saved", "offline-sample", "live-public"):
+    if not isinstance(snapshots, Mapping) or input_mode not in INTEL_SUMMARY_ORIGINS:
         raise ValueError("invalid aggregation input")
     fixtures = _fixture_feeds(snapshots, offline_fixture_feeds) if input_mode == "live-public" else frozenset()
     flags, board, metrics, extra = set(), [], {}, {}
@@ -2724,7 +2727,8 @@ def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode
         solana_speed_stack = _build_solana_speed_board(board_view, extra)
         summary = {
             "schema": SCHEMA, "paper_shadow_only": PAPER_SHADOW_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE,
-            "now_ms": now_ms, "input_mode": input_mode, "defcon": defcon, "risk_score": _text(score),
+            "now_ms": now_ms, "input_mode": input_mode, "data_origin": INTEL_SUMMARY_ORIGINS[input_mode],
+            "defcon": defcon, "risk_score": _text(score),
             "recommended_posture": posture, "compound_alerts": alerts, "risk_signals": sorted(flags),
             "upstreams": upstreams, "metrics": metrics, "opportunities": _rank_board(board),
             "zero_capital_warroom": zero_cap_warroom,

@@ -1034,6 +1034,9 @@ _TOTAL_SYSTEM_CACHE: Dict[str, Any] = {"fn_id": None, "payload": None}
 _TOTAL_SYSTEM_WARM_EVENT: Optional[threading.Event] = None
 _TOTAL_SYSTEM_WARM_FN_ID: Optional[int] = None
 _FLASHLOAN_MEV_CACHE: Dict[str, Any] = {"fn_key": None, "payload": None}
+_FLASHLOAN_COMPUTE_LOCK = threading.Lock()
+_FLASHLOAN_WARM_THREAD: Optional[threading.Thread] = None
+_FLASHLOAN_RETRY_AT = 0.0
 
 _FLASH_VECTOR_LABELS: Dict[str, str] = {
     "V1_ATOMIC_DEX_ARB": "V1 · Atomic Multi-Hop DEX Arb",
@@ -1560,14 +1563,44 @@ def _normalize_flashloan_mev_suite(raw: Any, *, source: str) -> Dict[str, Any]:
     return out
 
 
-def _build_flashloan_mev_suite(sum_d: Dict[str, Any]) -> Dict[str, Any]:
-    """Read flashloan_mev_suite from grand_main_summary.json or compute & cache via flashloan engines (<2ms)."""
+def _build_flashloan_mev_suite(sum_d: Dict[str, Any], *, direct: bool = True) -> Dict[str, Any]:
+    """Serve a validated saved suite, or warm the offline model without importing it on a request thread."""
+    global _FLASHLOAN_WARM_THREAD
     disk_raw = sum_d.get("flashloan_mev_suite")
     if isinstance(disk_raw, dict):
         norm = _normalize_flashloan_mev_suite(disk_raw, source="grand_main_summary.json")
         if norm.get("available") or norm.get("status", "").startswith("FAIL_CLOSED"):
             return norm
+    if direct:
+        with _FLASHLOAN_COMPUTE_LOCK:
+            return _compute_flashloan_mev_suite()
+    with _SUITE_LOCK:
+        cached = _FLASHLOAN_MEV_CACHE.get("payload")
+        if isinstance(cached, dict):
+            return json.loads(json.dumps(cached, allow_nan=False))
+        if time.monotonic() < _FLASHLOAN_RETRY_AT:
+            return _unavailable_flashloan_suite("COMPUTE_ERROR")
+        if _FLASHLOAN_WARM_THREAD is None or not _FLASHLOAN_WARM_THREAD.is_alive():
+            _FLASHLOAN_WARM_THREAD = threading.Thread(
+                target=_warm_flashloan_mev_suite, daemon=True, name="apex-flashloan-warm",
+            )
+            _FLASHLOAN_WARM_THREAD.start()
+    return _unavailable_flashloan_suite("COMPUTING_CACHE")
 
+
+def _warm_flashloan_mev_suite() -> None:
+    global _FLASHLOAN_RETRY_AT
+    with _FLASHLOAN_COMPUTE_LOCK:
+        try:
+            result = _compute_flashloan_mev_suite()
+        except Exception:
+            result = {}
+        if not result.get("available"):
+            with _SUITE_LOCK:
+                _FLASHLOAN_RETRY_AT = time.monotonic() + 15.0
+
+
+def _compute_flashloan_mev_suite() -> Dict[str, Any]:
     try:
         from ..strategies import flashloan_master_engine as flm
         from ..strategies import flashloan_safety_verifier as fls
@@ -2795,7 +2828,7 @@ def _load_grand_main_live_cockpit(
     # ---------------------------------------------------------------- v20.0.0 4-Mode Unified Provenance-Separated Suites
     full_omnibus = _parse_full_system_omnibus(sum_d)
     total_system_suite = _load_total_system_12pillar_suite(sum_d, wait_s=total_system_wait_s)
-    flashloan_suite = _build_flashloan_mev_suite(sum_d)
+    flashloan_suite = _build_flashloan_mev_suite(sum_d, direct=total_system_wait_s is None)
     forward_paper_book = _parse_forward_paper_book(base, fwd_d, sum_d)
     venue_freshness = _parse_venue_freshness(fwd_d, sum_d)
     unified_engines_status = _build_unified_engines_status(
@@ -3518,7 +3551,9 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
 
     ux = TL.build_terminal_ux_payload(role=norm_role)
     try:
-        gm_cockpit = _load_grand_main_live_cockpit(base, role=norm_role, total_system_wait_s=total_system_wait_s)
+        gm_cockpit = _load_grand_main_live_cockpit(
+            base, role=norm_role, total_system_wait_s=0.0 if total_system_wait_s is None else total_system_wait_s,
+        )
     except Exception:
         gm_cockpit = {
             "execution_mode": "PAPER_SHADOW_ONLY",
@@ -3585,7 +3620,8 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
         isinstance(gm_cockpit.get("total_system_12pillar_suite"), dict)
         and gm_cockpit["total_system_12pillar_suite"].get("status") == "COMPUTING_CACHE"
     )
-    if ttl_s > 0 and not ts_warming:
+    fl_warming = (gm_cockpit.get("flashloan_mev_suite") or {}).get("status") in ("COMPUTING_CACHE", "COMPUTE_ERROR")
+    if ttl_s > 0 and not (ts_warming or fl_warming):
         _cache[key] = (now_t, res)
     return res
 
