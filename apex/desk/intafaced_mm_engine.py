@@ -10,13 +10,20 @@ Why this module exists:
   `FakeIntafacedExchange`) without modifying any existing files.
 - Formal math, invariants, and accounting specification:
   `docs/pending/INTAFACED_HOUSE_MM_ENGINE_SPEC.md`.
+- Wave 41-E (pure Lane A, `PAPER_SHADOW_ONLY`, `LIVE_ORDER_CAPABLE = False`) adds, at the end of this file: exact-`Decimal`
+  toxic-flow / cascade-aware two-sided quoting (`compute_adaptive_mm_quotes`), the locked Intafaced fee economics per
+  million traded (`model_intafaced_fee_economics`), the fail-closed three-plane isolation check
+  (`verify_three_plane_isolation`), and the sealed `apex.intafaced_mm_desk.v1` snapshot builder/verifier.
 """
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import Context, Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, localcontext
 from enum import Enum
+import hashlib
+import hmac
+import json
 import math
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -2511,4 +2518,762 @@ __all__ = [
     "InMemorySentJournal",
     "SimulatedIntafacedAdapter",
     "run_house_mm_simulation",
+]
+
+
+# ================================================================================================
+# Wave 41-E (pure Lane A): toxic-flow adaptive quoting, three-plane isolation, canonical desk snapshot
+# ================================================================================================
+# Everything below is offline / PAPER_SHADOW_ONLY: exact `Decimal` arithmetic, no float on the wire, no disk or network
+# access in THIS module (the optional R1 state file is read by the adapter's strict read-only loader), no wall clock.
+# Three-plane isolation (AGENTS.md): APEX's unified-mode MM account is a different plane from Intafaced's standard-mode
+# builder-fee address; APEX never reads individual customer orders and never holds customer funds.
+MM_DESK_SCHEMA = "apex.intafaced_mm_desk.v1"
+PAPER_SHADOW_ONLY = True
+LIVE_ORDER_CAPABLE = False
+THREE_PLANE_ISOLATED = True
+EXECUTION_MODE_PAPER_SHADOW = "PAPER_SHADOW_ONLY"
+DEFAULT_SNAPSHOT_AS_OF_MS = 1_795_996_800_000  # 2026-11-30T00:00:00Z, fixture clock used when no clock is supplied
+
+_WCTX = Context(prec=50)
+_ZERO = Decimal("0")
+_ONE = Decimal("1")
+_TWO = Decimal("2")
+_BPS = Decimal("10000")
+
+#: Toxic-flow thresholds. Every value is a named constant so the snapshot and the tests pin the same numbers.
+O2_WIDEN_THRESHOLD = Decimal("0.50")      # liquidation-cascade pressure at which spreads start widening
+O2_PULL_THRESHOLD = Decimal("0.80")       # ...and at which the run-over side is pulled
+O2_WIDEN_SLOPE = Decimal("2")             # multiplier = 1 + slope * pressure
+H1_WIDEN_THRESHOLD = Decimal("0.40")      # wash-volume score at which spreads start widening
+H1_PULL_THRESHOLD = Decimal("0.80")       # ...and at which both sides are pulled (never quote into fake volume)
+H1_WIDEN_SLOPE = Decimal("3")
+MARKOUT_TOXIC_BP = Decimal("-5")          # 30 s markout below this is adverse selection
+MARKOUT_SEVERE_BP = Decimal("-15")        # at or below this the side is pulled
+MARKOUT_WIDEN_STEP_BP = Decimal("5")      # each further 5 bp of adverse markout adds 1.0x to the multiplier
+O4_WATCH_MULT = Decimal("1.5")
+O4_ALERT_MULT = Decimal("2.5")
+MAX_WIDEN_MULTIPLIER = Decimal("8")
+REDUCE_ONLY_SKEW_BP = Decimal("3")        # extra reservation shift toward flat while reduce-only
+DEFAULT_MAKER_FEE_BP = Decimal("1.5")     # base-tier maker fee, UNVERIFIED (venue_profiles / GROUND_TRUTH 1.1)
+_MAX_SKEW_FRAC = Decimal("0.05")
+
+_CUSTOMER_ORDER_KEY_TOKENS: Tuple[str, ...] = (
+    "customer", "enduser", "userorder", "traderorder", "retailorder", "builderuser",
+)
+_CUSTOMER_ORDER_VALUE_TOKENS: Tuple[str, ...] = ("customerorder", "customerfill", "customerfund", "customerposition")
+
+
+def _xd(value: Any, name: str) -> Decimal:
+    """Strict exact decimal: Decimal / int / str only. Floats, bools, None, NaN and Inf are refused."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"{name} must be an exact decimal (Decimal/int/str), got {value!r}")
+    if isinstance(value, Decimal):
+        out = value
+    elif isinstance(value, int):
+        out = Decimal(value)
+    elif isinstance(value, str):
+        try:
+            out = Decimal(value.strip())
+        except InvalidOperation:
+            raise ValueError(f"{name} is not a decimal number: {value!r}") from None
+    else:
+        raise ValueError(f"{name} must be an exact decimal (Decimal/int/str; floats are refused), got {type(value).__name__}")
+    if not out.is_finite():
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return out
+
+
+def _xd_range(value: Any, name: str, *, lo: Optional[Decimal] = None, hi: Optional[Decimal] = None,
+              lo_excl: bool = False) -> Decimal:
+    d = _xd(value, name)
+    if lo is not None and (d <= lo if lo_excl else d < lo):
+        raise ValueError(f"{name} must be {'>' if lo_excl else '>='} {lo}, got {d}")
+    if hi is not None and d > hi:
+        raise ValueError(f"{name} must be <= {hi}, got {d}")
+    return d
+
+
+def _w(value: Decimal) -> str:
+    """Exact float-free wire string for a Decimal (no exponent, no trailing zeros)."""
+    if value == 0:
+        return "0"
+    return format(value.normalize(), "f")
+
+
+def _w_opt(value: Optional[Decimal]) -> Optional[str]:
+    return None if value is None else _w(value)
+
+
+def _canon_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _ct_equal(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("ascii", "replace"), b.encode("ascii", "replace"))
+
+
+# ------------------------------------------------------------------------------------------------ three-plane isolation
+class ThreePlaneIsolationError(ValueError):
+    """Raised (fail closed) when the APEX MM plane and Intafaced's builder-fee plane are not provably separate."""
+
+
+def _norm_plane_address(value: Any, name: str) -> str:
+    if not isinstance(value, str):
+        raise ThreePlaneIsolationError(f"{name} must be a non-empty identifier string")
+    text = value.strip()
+    if not text or len(text) > 128 or any(not (ch.isalnum() or ch in "_.:-") for ch in text):
+        raise ThreePlaneIsolationError(f"{name} must be 1-128 chars of letters, digits, '_', '.', ':' or '-'")
+    low = text.lower()
+    return low[2:] if low.startswith("0x") else low
+
+
+def _find_customer_order_input(payload: Any, path: str = "$") -> Optional[str]:
+    """Return the path of the first customer-order-looking key or value in `payload`, else None."""
+    if isinstance(payload, Mapping):
+        for k, v in payload.items():
+            child = f"{path}.{k}"
+            compact = "".join(ch for ch in str(k).lower() if ch.isalnum())
+            if any(tok in compact for tok in _CUSTOMER_ORDER_KEY_TOKENS):
+                return child
+            hit = _find_customer_order_input(v, child)
+            if hit is not None:
+                return hit
+    elif isinstance(payload, (list, tuple, set, frozenset)):
+        for i, item in enumerate(payload):
+            hit = _find_customer_order_input(item, f"{path}[{i}]")
+            if hit is not None:
+                return hit
+    elif isinstance(payload, str):
+        compact = "".join(ch for ch in payload.lower() if ch.isalnum())
+        if any(tok in compact for tok in _CUSTOMER_ORDER_VALUE_TOKENS):
+            return path
+    return None
+
+
+def verify_three_plane_isolation(
+    apex_mm_addr: Any,
+    intafaced_builder_addr: Any,
+    apex_mode: Any = "unified",
+    builder_mode: Any = "standard",
+    *,
+    payload: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Fail-closed three-plane isolation check; returns an evidence dict or raises `ThreePlaneIsolationError`.
+
+    Passes only when ALL hold: the APEX MM address and the Intafaced builder-fee address are both well-formed and
+    DIFFERENT (case-insensitive, `0x` prefix ignored); the APEX account mode is `unified`; the builder address mode is
+    `standard`; and `payload` (any extra inputs the caller is about to use) carries no customer-order field or value.
+    The identifiers are never echoed back, only compared.
+    """
+    apex_id = _norm_plane_address(apex_mm_addr, "apex_mm_addr")
+    builder_id = _norm_plane_address(intafaced_builder_addr, "intafaced_builder_addr")
+    if apex_id == builder_id:
+        raise ThreePlaneIsolationError("APEX MM account and Intafaced builder-fee address are identical")
+    if not isinstance(apex_mode, str) or apex_mode.strip().lower() != ia.APEX_PLANE_MODE:
+        raise ThreePlaneIsolationError(f"APEX MM account must be in {ia.APEX_PLANE_MODE!r} mode")
+    if not isinstance(builder_mode, str) or builder_mode.strip().lower() != ia.BUILDER_PLANE_MODE:
+        raise ThreePlaneIsolationError(f"Intafaced builder address must be in {ia.BUILDER_PLANE_MODE!r} mode")
+    if payload is not None:
+        hit = _find_customer_order_input(payload)
+        if hit is not None:
+            raise ThreePlaneIsolationError(f"customer-order input rejected at {hit}: APEX never reads customer orders")
+    return {
+        "isolated": True,
+        "distinct_planes": True,
+        "apex_mode": ia.APEX_PLANE_MODE,
+        "builder_mode": ia.BUILDER_PLANE_MODE,
+        "customer_order_inputs": 0,
+        "apex_receives_builder_fee": False,
+        "apex_holds_customer_funds": False,
+    }
+
+
+# ------------------------------------------------------------------------------------------------ adaptive quoting
+class AdaptiveAction(str, Enum):
+    NONE = "NONE"
+    WIDEN = "WIDEN"
+    REDUCE_ONLY_SKEW = "REDUCE_ONLY_SKEW"
+    PULL_BID = "PULL_BID"
+    PULL_ASK = "PULL_ASK"
+    PULL_BOTH = "PULL_BOTH"
+
+
+_ACTION_RANK: Dict[AdaptiveAction, int] = {
+    AdaptiveAction.NONE: 0,
+    AdaptiveAction.WIDEN: 1,
+    AdaptiveAction.REDUCE_ONLY_SKEW: 2,
+    AdaptiveAction.PULL_BID: 3,
+    AdaptiveAction.PULL_ASK: 3,
+    AdaptiveAction.PULL_BOTH: 4,
+}
+
+_O2_DOWN = frozenset({"DOWN", "LONG_LIQ", "LONG_LIQUIDATIONS"})
+_O2_UP = frozenset({"UP", "SHORT_LIQ", "SHORT_LIQUIDATIONS"})
+
+
+@dataclass(frozen=True)
+class AdaptiveMMQuote:
+    """Two-sided quote decision. A pulled side has `None` price and quantity."""
+
+    symbol: str
+    mid: Decimal
+    reservation: Decimal
+    as_half_spread: Decimal
+    bid: Optional[Decimal]
+    ask: Optional[Decimal]
+    bid_qty: Optional[Decimal]
+    ask_qty: Optional[Decimal]
+    bid_distance_bp: Optional[Decimal]
+    ask_distance_bp: Optional[Decimal]
+    bid_widen_multiplier: Decimal
+    ask_widen_multiplier: Decimal
+    action: AdaptiveAction
+    actions: Tuple[str, ...]
+    triggers: Tuple[str, ...]
+    pulled_sides: Tuple[str, ...]
+    reduce_only: bool
+
+    def to_wire(self) -> Dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "mid": _w(self.mid),
+            "reservation": _w(self.reservation),
+            "as_half_spread": _w(self.as_half_spread),
+            "bid": _w_opt(self.bid),
+            "ask": _w_opt(self.ask),
+            "bid_qty": _w_opt(self.bid_qty),
+            "ask_qty": _w_opt(self.ask_qty),
+            "bid_distance_bp": _w_opt(self.bid_distance_bp),
+            "ask_distance_bp": _w_opt(self.ask_distance_bp),
+            "bid_widen_multiplier": _w(self.bid_widen_multiplier),
+            "ask_widen_multiplier": _w(self.ask_widen_multiplier),
+            "action": self.action.value,
+            "actions": list(self.actions),
+            "triggers": list(self.triggers),
+            "pulled_sides": list(self.pulled_sides),
+            "reduce_only": self.reduce_only,
+            "order_path": "paper",
+            "live_order_capable": False,
+        }
+
+
+def _o4_level(value: Any) -> str:
+    if value is None or value is False:
+        return "NONE"
+    if value is True:
+        return "ALERT"
+    if isinstance(value, str) and value.strip().upper() in ("NONE", "WATCH", "ALERT", "CRITICAL"):
+        return value.strip().upper()
+    raise ValueError(f"o4_manipulation_alert must be a bool or one of NONE/WATCH/ALERT/CRITICAL, got {value!r}")
+
+
+def _markout_multiplier(markout_bp: Decimal) -> Decimal:
+    if markout_bp >= MARKOUT_TOXIC_BP:
+        return _ONE
+    return min(MAX_WIDEN_MULTIPLIER, _ONE + (MARKOUT_TOXIC_BP - markout_bp) / MARKOUT_WIDEN_STEP_BP)
+
+
+def compute_adaptive_mm_quotes(
+    *,
+    symbol: str,
+    mid: Any,
+    sigma: Any,
+    inventory_units: Any,
+    max_inventory_units: Any,
+    gamma: Any,
+    tick_size: Any,
+    kappa: Any = "1.5",
+    tau: Any = "1",
+    best_bid: Any = None,
+    best_ask: Any = None,
+    o2_cascade_pressure: Any = "0",
+    o2_cascade_direction: Optional[str] = None,
+    o4_manipulation_alert: Any = "NONE",
+    h1_wash_volume_score: Any = "0",
+    markout_30s_bp: Any = "0",
+    bid_markout_30s_bp: Any = None,
+    ask_markout_30s_bp: Any = None,
+    maker_fee_bp: Any = DEFAULT_MAKER_FEE_BP,
+    min_half_spread_bp: Any = "2",
+    lot_size: Any = None,
+    quote_notional_usd: Any = None,
+) -> AdaptiveMMQuote:
+    """Exact-`Decimal` Avellaneda-Stoikov two-sided quote with toxic-flow and cascade-aware overlays.
+
+    Base model (price units, same convention as `compute_as_quotes`): reservation `r = mid - q*gamma*sigma^2*tau`
+    (skew clamped to 5 % of mid) and half-spread `0.5*gamma*sigma^2*tau + (1/gamma)*ln(1 + gamma/kappa)`; each side is
+    floored at `max(min_half_spread_bp, tick)` and carries the maker fee. Overlays, each recorded in `triggers`:
+
+      * `O2` liquidation-cascade pressure `p`: `p >= 0.50` widens by `1 + 2p`; `p >= 0.80` also pulls the run-over side
+        (`PULL_BID` for a down-cascade, `PULL_ASK` for an up-cascade; direction unknown -> the inventory-increasing
+        side, both sides when flat).
+      * `O4` oracle-manipulation alert: `WATCH` x1.5; `ALERT`/True x2.5 and `REDUCE_ONLY_SKEW` (only the inventory
+        reducing side is quoted, skewed 3 bp toward flat; flat -> both pulled); `CRITICAL` -> `PULL_BOTH`.
+      * `H1` wash-volume score `s`: `s >= 0.40` widens by `1 + 3s`; `s >= 0.80` -> `PULL_BOTH`.
+      * 30 s markout (bp, negative = adverse): below -5 bp widens by `1 + (-5 - m)/5` (-6 bp -> x1.2); at or below -15 bp
+        the side is pulled. Per-side markouts override the aggregate for that side only.
+      * Inventory at or past `max_inventory_units` pulls the inventory-increasing side.
+    The combined multiplier is capped at 8x. Prices are tick-rounded away from mid (bid floored, ask ceiled), never
+    cross the supplied book, and an invalid or crossed book pulls both sides (fail closed).
+    """
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError("symbol must be a non-empty string")
+    with localcontext(_WCTX):
+        mid_d = _xd_range(mid, "mid", lo=_ZERO, lo_excl=True)
+        sigma_d = _xd_range(sigma, "sigma", lo=_ZERO)
+        inv = _xd(inventory_units, "inventory_units")
+        max_inv = _xd_range(max_inventory_units, "max_inventory_units", lo=_ZERO, lo_excl=True)
+        gamma_d = _xd_range(gamma, "gamma", lo=_ZERO, lo_excl=True)
+        kappa_d = _xd_range(kappa, "kappa", lo=_ZERO, lo_excl=True)
+        tau_d = _xd_range(tau, "tau", lo=_ZERO, lo_excl=True)
+        tick = _xd_range(tick_size, "tick_size", lo=_ZERO, lo_excl=True)
+        p_o2 = _xd_range(o2_cascade_pressure, "o2_cascade_pressure", lo=_ZERO, hi=_ONE)
+        s_h1 = _xd_range(h1_wash_volume_score, "h1_wash_volume_score", lo=_ZERO, hi=_ONE)
+        m_all = _xd(markout_30s_bp, "markout_30s_bp")
+        m_bid = m_all if bid_markout_30s_bp is None else _xd(bid_markout_30s_bp, "bid_markout_30s_bp")
+        m_ask = m_all if ask_markout_30s_bp is None else _xd(ask_markout_30s_bp, "ask_markout_30s_bp")
+        fee_bp = _xd(maker_fee_bp, "maker_fee_bp")
+        floor_bp = _xd_range(min_half_spread_bp, "min_half_spread_bp", lo=_ZERO)
+        o4 = _o4_level(o4_manipulation_alert)
+        bb = None if best_bid is None else _xd(best_bid, "best_bid")
+        ba = None if best_ask is None else _xd(best_ask, "best_ask")
+        lot = None if lot_size is None else _xd_range(lot_size, "lot_size", lo=_ZERO, lo_excl=True)
+        notional = None if quote_notional_usd is None else _xd_range(quote_notional_usd, "quote_notional_usd", lo=_ZERO)
+        direction = None
+        if o2_cascade_direction is not None:
+            tag = str(o2_cascade_direction).strip().upper()
+            if tag in _O2_DOWN:
+                direction = "DOWN"
+            elif tag in _O2_UP:
+                direction = "UP"
+            else:
+                raise ValueError(f"o2_cascade_direction must be one of {sorted(_O2_DOWN | _O2_UP)} or None")
+
+        triggers: List[str] = []
+        hard_bid = False  # side pulled by a toxicity / book trigger
+        hard_ask = False
+        ro_bid = False  # side pulled only because the quoter is reduce-only (inventory-increasing side)
+        ro_ask = False
+        reduce_only = False
+        widen = False
+        mult = _ONE
+        inv_sign = 1 if inv > 0 else (-1 if inv < 0 else 0)
+
+        book_bad = (
+            (bb is not None and bb <= 0) or (ba is not None and ba <= 0) or (bb is not None and ba is not None and bb >= ba)
+        )
+        if book_bad:
+            hard_bid = hard_ask = True
+            triggers.append("INVALID_OR_CROSSED_BOOK")
+
+        if inv >= max_inv:
+            ro_bid = True
+            reduce_only = True
+            triggers.append("INVENTORY_CAP_LONG")
+        if inv <= -max_inv:
+            ro_ask = True
+            reduce_only = True
+            triggers.append("INVENTORY_CAP_SHORT")
+
+        if p_o2 >= O2_WIDEN_THRESHOLD:
+            widen = True
+            mult *= _ONE + O2_WIDEN_SLOPE * p_o2
+            if p_o2 >= O2_PULL_THRESHOLD:
+                triggers.append("O2_CASCADE_PULL")
+                if direction == "DOWN":
+                    hard_bid = True
+                elif direction == "UP":
+                    hard_ask = True
+                elif inv_sign > 0:
+                    hard_bid = True
+                elif inv_sign < 0:
+                    hard_ask = True
+                else:
+                    hard_bid = hard_ask = True
+            else:
+                triggers.append("O2_CASCADE_WIDEN")
+
+        if o4 == "WATCH":
+            widen = True
+            mult *= O4_WATCH_MULT
+            triggers.append("O4_MANIPULATION_WATCH")
+        elif o4 == "ALERT":
+            widen = True
+            mult *= O4_ALERT_MULT
+            triggers.append("O4_MANIPULATION_ALERT")
+            reduce_only = True
+            if inv_sign > 0:
+                ro_bid = True
+            elif inv_sign < 0:
+                ro_ask = True
+            else:  # flat: there is no reducing side to quote, so nothing is quoted
+                hard_bid = hard_ask = True
+        elif o4 == "CRITICAL":
+            triggers.append("O4_MANIPULATION_CRITICAL")
+            hard_bid = hard_ask = True
+
+        if s_h1 >= H1_PULL_THRESHOLD:
+            triggers.append("H1_WASH_PULL")
+            hard_bid = hard_ask = True
+        elif s_h1 >= H1_WIDEN_THRESHOLD:
+            widen = True
+            mult *= _ONE + H1_WIDEN_SLOPE * s_h1
+            triggers.append("H1_WASH_WIDEN")
+
+        if m_bid < MARKOUT_TOXIC_BP or m_ask < MARKOUT_TOXIC_BP:
+            widen = True
+            triggers.append("MARKOUT_30S_TOXIC")
+        if m_bid <= MARKOUT_SEVERE_BP:
+            hard_bid = True
+            triggers.append("MARKOUT_30S_SEVERE_PULL_BID")
+        if m_ask <= MARKOUT_SEVERE_BP:
+            hard_ask = True
+            triggers.append("MARKOUT_30S_SEVERE_PULL_ASK")
+
+        pull_bid = hard_bid or ro_bid
+        pull_ask = hard_ask or ro_ask
+
+        bid_mult = min(MAX_WIDEN_MULTIPLIER, mult * _markout_multiplier(m_bid))
+        ask_mult = min(MAX_WIDEN_MULTIPLIER, mult * _markout_multiplier(m_ask))
+
+        q_clamped = max(-max_inv, min(max_inv, inv))
+        raw_skew = q_clamped * gamma_d * sigma_d * sigma_d * tau_d
+        max_skew = max(tick, _MAX_SKEW_FRAC * mid_d)
+        skew = max(-max_skew, min(max_skew, raw_skew))
+        reservation = mid_d - skew
+        if reduce_only and inv_sign != 0:
+            reservation -= Decimal(inv_sign) * REDUCE_ONLY_SKEW_BP / _BPS * mid_d
+
+        as_half = gamma_d * sigma_d * sigma_d * tau_d / _TWO + (_ONE / gamma_d) * (_ONE + gamma_d / kappa_d).ln()
+        fee_px = max(_ZERO, fee_bp) / _BPS * mid_d
+        min_half_px = max(tick, floor_bp / _BPS * mid_d)
+        bid_half = max(min_half_px, as_half * bid_mult + fee_px)
+        ask_half = max(min_half_px, as_half * ask_mult + fee_px)
+
+        def _floor_ticks(x: Decimal) -> int:
+            return int((x / tick).to_integral_value(rounding=ROUND_FLOOR))
+
+        def _ceil_ticks(x: Decimal) -> int:
+            return int((x / tick).to_integral_value(rounding=ROUND_CEILING))
+
+        bid_ticks = _floor_ticks(reservation - bid_half)
+        ask_ticks = _ceil_ticks(reservation + ask_half)
+        max_bid_ticks = (_floor_ticks(ba) - 1) if ba is not None else _floor_ticks(mid_d - tick / _TWO)
+        min_ask_ticks = (_ceil_ticks(bb) + 1) if bb is not None else _ceil_ticks(mid_d + tick / _TWO)
+        bid_ticks = max(1, min(bid_ticks, max(1, max_bid_ticks)))
+        ask_ticks = max(2, ask_ticks, min_ask_ticks)
+        if not (pull_bid or pull_ask) and bid_ticks >= ask_ticks:
+            hard_bid = hard_ask = pull_bid = pull_ask = True
+            triggers.append("CROSSED_AFTER_ROUNDING")
+
+        bid_px: Optional[Decimal] = None if pull_bid else Decimal(bid_ticks) * tick
+        ask_px: Optional[Decimal] = None if pull_ask else Decimal(ask_ticks) * tick
+
+        def _qty(px: Optional[Decimal], cap_units: Optional[Decimal]) -> Optional[Decimal]:
+            if px is None or lot is None or notional is None:
+                return None
+            units = notional / px
+            if cap_units is not None:
+                units = min(units, cap_units)
+            return Decimal(int((units / lot).to_integral_value(rounding=ROUND_FLOOR))) * lot
+
+        reducing_cap = abs(inv) if reduce_only else None
+        bid_qty = _qty(bid_px, reducing_cap if (reduce_only and inv_sign < 0) else None)
+        ask_qty = _qty(ask_px, reducing_cap if (reduce_only and inv_sign > 0) else None)
+
+        if pull_bid and pull_ask:
+            action = AdaptiveAction.PULL_BOTH
+        elif hard_bid:
+            action = AdaptiveAction.PULL_BID
+        elif hard_ask:
+            action = AdaptiveAction.PULL_ASK
+        elif reduce_only:
+            action = AdaptiveAction.REDUCE_ONLY_SKEW
+        elif widen:
+            action = AdaptiveAction.WIDEN
+        else:
+            action = AdaptiveAction.NONE
+        actions: List[str] = []
+        if widen:
+            actions.append(AdaptiveAction.WIDEN.value)
+        if reduce_only:
+            actions.append(AdaptiveAction.REDUCE_ONLY_SKEW.value)
+        if pull_bid and pull_ask:
+            actions.append(AdaptiveAction.PULL_BOTH.value)
+        elif hard_bid:
+            actions.append(AdaptiveAction.PULL_BID.value)
+        elif hard_ask:
+            actions.append(AdaptiveAction.PULL_ASK.value)
+        if not actions:
+            actions.append(AdaptiveAction.NONE.value)
+        pulled = tuple(s for s, flag in (("BID", pull_bid), ("ASK", pull_ask)) if flag)
+
+        return AdaptiveMMQuote(
+            symbol=symbol.strip(),
+            mid=mid_d,
+            reservation=reservation,
+            as_half_spread=as_half,
+            bid=bid_px,
+            ask=ask_px,
+            bid_qty=bid_qty,
+            ask_qty=ask_qty,
+            bid_distance_bp=None if bid_px is None else ((mid_d - bid_px) / mid_d * _BPS).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP),
+            ask_distance_bp=None if ask_px is None else ((ask_px - mid_d) / mid_d * _BPS).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP),
+            bid_widen_multiplier=bid_mult,
+            ask_widen_multiplier=ask_mult,
+            action=action,
+            actions=tuple(actions),
+            triggers=tuple(triggers),
+            pulled_sides=pulled,
+            reduce_only=reduce_only,
+        )
+
+
+# ------------------------------------------------------------------------------------------------ fee economics
+def model_intafaced_fee_economics(
+    *,
+    half_spread_bp: Any,
+    markout_30s_bp: Any,
+    maker_fee_bp: Any = DEFAULT_MAKER_FEE_BP,
+    market_type: str = "perp",
+    traded_notional_usd: Any = "1000000",
+) -> Dict[str, Any]:
+    """Maker P&L per `traded_notional_usd` (default one million) under the locked 2026-11-23 Intafaced fee schedule.
+
+    `gross_spread_capture = N * half_spread_bp`, `maker_fee = N * maker_fee_bp` (negative = rebate) and
+    `adverse_selection_pnl = N * markout_30s_bp` (negative = loss), so
+    `net_pnl = spread_capture - maker_fee + adverse_selection_pnl` and the break-even half-spread is
+    `maker_fee_bp - markout_30s_bp`. The Intafaced builder fee (0.025 % perp / 0.10 % spot) and the 0.070 % all-in perp
+    taker fee are charged to customer flow and accrue to the standard-mode builder address: they are reported as
+    `builder_fee_excluded_from_apex_pnl_usd` and are NEVER part of APEX's P&L (three-plane isolation). APEX's own
+    taker flatten cost is the venue component only (`apex_taker_flatten_cost_bp`), because APEX never pays a builder fee.
+    """
+    if market_type not in ("perp", "spot"):
+        raise ValueError("market_type must be 'perp' or 'spot'")
+    spec = ia.INTAFACED_LOCKED_SPEC
+    with localcontext(_WCTX):
+        half = _xd_range(half_spread_bp, "half_spread_bp", lo=_ZERO)
+        mk = _xd(markout_30s_bp, "markout_30s_bp")
+        fee = _xd(maker_fee_bp, "maker_fee_bp")
+        n = _xd_range(traded_notional_usd, "traded_notional_usd", lo=_ZERO)
+        builder_bp = spec["perp_builder_fee_bp"] if market_type == "perp" else spec["spot_builder_fee_bp"]
+        gross = n * half / _BPS
+        fee_usd = n * fee / _BPS
+        adverse = n * mk / _BPS
+        net = gross - fee_usd + adverse
+        net_edge_bp = (net / n * _BPS) if n > 0 else _ZERO
+        return {
+            "market_type": market_type,
+            "traded_notional_usd": _w(n),
+            "locked_fee_schedule": {
+                "builder_fee_bp": _w(builder_bp),
+                "all_in_taker_bp": _w(spec["all_in_taker_bp"]) if market_type == "perp" else None,
+                "venue_taker_component_bp": _w(spec["venue_taker_component_bp"]) if market_type == "perp" else None,
+                "builder_fee_accrues_to_apex": False,
+            },
+            "maker_fee_bp": _w(fee),
+            "half_spread_bp": _w(half),
+            "markout_30s_bp": _w(mk),
+            "gross_spread_capture_usd": _w(gross),
+            "maker_fee_usd": _w(fee_usd),
+            "maker_rebate_usd": _w(max(_ZERO, -fee_usd)),
+            "adverse_selection_pnl_usd": _w(adverse),
+            "rebate_net_of_adverse_selection_usd": _w(-fee_usd + adverse),
+            "net_pnl_usd": _w(net),
+            "net_edge_bp": _w(net_edge_bp),
+            "breakeven_half_spread_bp": _w(fee - mk),
+            "profitable": bool(net > 0),
+            "apex_taker_flatten_cost_bp": _w(spec["venue_taker_component_bp"]) if market_type == "perp" else None,
+            "builder_fee_excluded_from_apex_pnl_usd": _w(n * builder_bp / _BPS),
+            "fee_schedule_verified": False,
+        }
+
+
+# ------------------------------------------------------------------------------------------------ canonical desk snapshot
+_SNAPSHOT_APEX_PLANE_ID = "apex-unified-mm-plane"
+_SNAPSHOT_BUILDER_PLANE_ID = "intafaced-standard-builder-plane"
+_FIXTURE_IDLE_MARGIN_USD = "250000"
+_FIXTURE_MM_BOOK: Tuple[Tuple[str, str, str, str, str, str, str, str, str], ...] = (
+    # symbol, mid, sigma, inventory, max_inventory, gamma, kappa, tick, lot  (offline fixtures, NOT live data;
+    # sigma and kappa are in price units, chosen so the calm half-spread is a few bp)
+    ("BTC", "91500", "55", "1.2", "5", "0.01", "0.065", "0.1", "0.001"),
+    ("ETH", "3450", "3.5", "-12", "80", "0.01", "1", "0.01", "0.01"),
+    ("SOL", "165", "0.2", "300", "1500", "0.01", "20", "0.01", "0.1"),
+    ("HYPE", "28.5", "0.03", "700", "3000", "0.01", "100", "0.001", "0.1"),
+)
+_FIXTURE_SCENARIOS: Dict[str, Dict[str, Any]] = {
+    "BTC": {"scenario": "CALM"},
+    "ETH": {"scenario": "O2_CASCADE_DOWN", "o2_cascade_pressure": "0.90", "o2_cascade_direction": "DOWN"},
+    "SOL": {"scenario": "H1_WASH_WIDEN", "h1_wash_volume_score": "0.55"},
+    "HYPE": {"scenario": "MARKOUT_TOXIC", "markout_30s_bp": "-6"},
+}
+
+
+def _assert_no_float(obj: Any, path: str = "$") -> None:
+    if isinstance(obj, float):
+        raise TypeError(f"float on the wire at {path}")
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            _assert_no_float(v, f"{path}.{k}")
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj):
+            _assert_no_float(v, f"{path}[{i}]")
+
+
+def _contains_float(obj: Any) -> bool:
+    try:
+        _assert_no_float(obj)
+    except TypeError:
+        return True
+    return False
+
+
+def build_intafaced_mm_desk_snapshot(*, state_dir: Optional[Any] = None, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    """Build the canonical, sealed `apex.intafaced_mm_desk.v1` snapshot (offline, paper-shadow, float-free).
+
+    Contents: the locked 2026-11-23 spec, the three-plane isolation evidence, the 14-venue + 2-guard hedge routing
+    descriptor, per-asset toxic-flow quote scenarios built from offline FIXTURE inventory (not live data), the fee
+    economics per million traded, a dry-run cross-venue hedge plan for the fixture inventory, and the R1-driven idle
+    margin yield plan. `state_dir` (or `APEX_STATE_DIR`, or the main checkout's `state/` via the `.git` pointer)
+    supplies `usd_rate_map.json` through the adapter's strict read-only loader; without it the yield section reports
+    `NO_R1_RATE_MAP` and claims nothing. `now_ms=None` uses the R1 map's `as_of_ms`, else a fixed fixture clock; the
+    snapshot records which (`clock_source`) and that R1 row freshness is only evaluated against a caller-supplied clock.
+    """
+    if now_ms is not None and (isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0):
+        raise ValueError("now_ms must be a non-negative int or None")
+    from . import cross_venue_margin_rebalancer as cvmr  # local: keeps module import light for existing consumers
+    from . import margin_yield_optimizer as myo  # local: pulls in numpy/scipy only when a snapshot is built
+
+    isolation = verify_three_plane_isolation(_SNAPSHOT_APEX_PLANE_ID, _SNAPSHOT_BUILDER_PLANE_ID, "unified", "standard")
+    isolation["basis"] = "SYMBOLIC_PLANE_IDENTIFIERS"
+    isolation["real_addresses_verified"] = False
+
+    r1_doc, r1_status = ia.load_r1_usd_rate_map(state_dir)
+    r1_as_of: Optional[int] = None
+    if r1_doc is not None and "as_of_ms" in r1_doc and isinstance(r1_doc["as_of_ms"], int)             and not isinstance(r1_doc["as_of_ms"], bool):
+        r1_as_of = r1_doc["as_of_ms"]
+    if now_ms is not None:
+        as_of, clock = now_ms, "CALLER"
+    elif r1_as_of is not None:
+        as_of, clock = r1_as_of, "R1_AS_OF"
+    else:
+        as_of, clock = DEFAULT_SNAPSHOT_AS_OF_MS, "FIXTURE_CONSTANT"
+
+    quotes: List[Dict[str, Any]] = []
+    inventory_delta: Dict[str, str] = {}
+    for symbol, mid_s, sigma_s, inv_s, max_inv_s, gamma_s, kappa_s, tick_s, lot_s in _FIXTURE_MM_BOOK:
+        scenario = dict(_FIXTURE_SCENARIOS[symbol])
+        label = scenario.pop("scenario")
+        q = compute_adaptive_mm_quotes(
+            symbol=symbol, mid=mid_s, sigma=sigma_s, inventory_units=inv_s, max_inventory_units=max_inv_s,
+            gamma=gamma_s, kappa=kappa_s, tick_size=tick_s, lot_size=lot_s, quote_notional_usd="10000", **scenario,
+        )
+        wire = q.to_wire()
+        wire["scenario"] = label
+        wire["inventory_units"] = _w(Decimal(inv_s))
+        quotes.append(wire)
+        inventory_delta[symbol] = _w(Decimal(inv_s) * Decimal(mid_s))
+
+    economics = {
+        "perp_calm": model_intafaced_fee_economics(half_spread_bp="3.5", markout_30s_bp="-1"),
+        "perp_toxic": model_intafaced_fee_economics(half_spread_bp="3.5", markout_30s_bp="-6"),
+        "spot_calm": model_intafaced_fee_economics(half_spread_bp="6", markout_30s_bp="-1", market_type="spot"),
+    }
+
+    venue_books = {a: {"depth_usd": "400000"} for a in ("BTC", "ETH", "SOL", "HYPE")}
+    hedge_states = [
+        {"venue": v, "equity_usd": "500000", "used_margin_usd": used, "event_ts_ms": as_of - 1000,
+         "arrival_ts_ms": as_of - 900, "books": venue_books}
+        for v, used in (("hyperliquid", "150000"), ("bybit", "100000"), ("okx", "120000"),
+                        ("binance", "395000"), ("coinbase", "50000"))
+    ]
+    hedge_states.append({"venue": "drift", "equity_usd": "999999999", "used_margin_usd": "0", "event_ts_ms": as_of - 1000,
+                         "arrival_ts_ms": as_of - 900, "books": venue_books})
+    hedge_states.append({"venue": "icmarkets_mt5", "equity_usd": "999999999", "used_margin_usd": "0",
+                         "event_ts_ms": as_of - 1000, "arrival_ts_ms": as_of - 900, "books": venue_books})
+    hedge_plan = cvmr.plan_cross_venue_inventory_hedge(
+        inventory_delta, hedge_states, decision_ts_ms=as_of,
+        center_book_opposite_delta_usd={"BTC": "40000.00"},
+    )
+
+    yield_plan = myo.optimize_idle_margin_yield_r1(
+        idle_margin_usd=_FIXTURE_IDLE_MARGIN_USD, usd_rate_map=r1_doc, now_ms=now_ms,
+    )
+
+    body: Dict[str, Any] = {
+        "schema": MM_DESK_SCHEMA,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "three_plane_isolated": THREE_PLANE_ISOLATED,
+        "execution_mode": EXECUTION_MODE_PAPER_SHADOW,
+        "is_live_data": False,
+        "data_origin": "OFFLINE_DETERMINISTIC_FIXTURE_PLUS_READ_ONLY_R1_STATE",
+        "as_of_ms": as_of,
+        "clock_source": clock,
+        "locked_spec": ia.intafaced_locked_spec_wire(),
+        "locked_spec_sha256": ia.INTAFACED_LOCKED_SPEC_SHA256,
+        "isolation": isolation,
+        "hedge_routing": ia.build_hedge_routing_descriptor(),
+        "hedge_routing_sha256": ia.HEDGE_ROUTING_SHA256,
+        "adaptive_quotes": quotes,
+        "fee_economics_per_million": economics,
+        "hedge_plan": hedge_plan,
+        "r1_rate_map": {
+            "status": r1_status,
+            "as_of_ms": r1_as_of,
+            "snapshot_sha256": r1_doc["snapshot_sha256"] if r1_doc is not None else None,
+        },
+        "margin_yield": yield_plan,
+    }
+    _assert_no_float(body)
+    body["snapshot_sha256"] = _canon_sha256(body)
+    return body
+
+
+def verify_intafaced_mm_desk_snapshot(doc: Any) -> bool:
+    """True only for an untampered `apex.intafaced_mm_desk.v1` snapshot; never raises.
+
+    Checks the schema, the four constitutional flags, absence of any float, the embedded locked spec and routing
+    descriptor against the canonical constants (so a re-sealed forgery of Drift or the fee schedule still fails), and
+    the `snapshot_sha256` over the body in constant time.
+    """
+    try:
+        if not isinstance(doc, Mapping) or doc["schema"] != MM_DESK_SCHEMA:
+            return False
+        if (doc["paper_shadow_only"] is not True or doc["live_order_capable"] is not False
+                or doc["three_plane_isolated"] is not True or doc["execution_mode"] != EXECUTION_MODE_PAPER_SHADOW):
+            return False
+        if _contains_float(doc):
+            return False
+        if doc["locked_spec"] != ia.intafaced_locked_spec_wire() or doc["locked_spec_sha256"] != ia.INTAFACED_LOCKED_SPEC_SHA256:
+            return False
+        routing = doc["hedge_routing"]
+        if (not isinstance(routing, Mapping) or routing["routing_sha256"] != ia.HEDGE_ROUTING_SHA256
+                or doc["hedge_routing_sha256"] != ia.HEDGE_ROUTING_SHA256
+                or routing != ia.build_hedge_routing_descriptor()):
+            return False
+        stored = doc["snapshot_sha256"]
+        if not isinstance(stored, str) or len(stored) != 64:
+            return False
+        body = {k: v for k, v in doc.items() if k != "snapshot_sha256"}
+        return _ct_equal(stored, _canon_sha256(body))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+__all__ += [
+    "MM_DESK_SCHEMA",
+    "PAPER_SHADOW_ONLY",
+    "LIVE_ORDER_CAPABLE",
+    "THREE_PLANE_ISOLATED",
+    "ThreePlaneIsolationError",
+    "verify_three_plane_isolation",
+    "AdaptiveAction",
+    "AdaptiveMMQuote",
+    "compute_adaptive_mm_quotes",
+    "model_intafaced_fee_economics",
+    "build_intafaced_mm_desk_snapshot",
+    "verify_intafaced_mm_desk_snapshot",
 ]

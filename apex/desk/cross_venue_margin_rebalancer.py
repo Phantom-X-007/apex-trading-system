@@ -165,7 +165,7 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §4, §6)
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, is_dataclass
-from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_DOWN, ROUND_HALF_UP
 import hashlib
 import json
 import math
@@ -4178,3 +4178,545 @@ def build_margin_rebalancer_summary(
     }
     summary_core["certificate_sha256"] = _sha256_hex(summary_core)
     return _sanitize_json(summary_core)
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave 41-E — Cross-Venue Inventory Delta-Hedge Router (dry-run planning only)
+# ---------------------------------------------------------------------------
+# When the Intafaced house market maker accumulates net delta on BTC / ETH / SOL / HYPE, this router splits the
+# offsetting hedge across Hyperliquid / Bybit / OKX / Binance / Coinbase at the lowest all-in cost, subject to each
+# venue's own margin ceiling (<= 80 % utilization, no cross-venue netting), its liquidity depth, and Center Book
+# internal crossing (delta that other APEX sleeves already hold the other way costs nothing to cross).
+#
+# Hard boundaries: pure function, zero I/O, zero wall clock, zero orders. Drift is PERMANENTLY_BLOCKED and MT5 is
+# DEMO_ONLY on every spelling; any customer-order field in the inputs is rejected (three-plane isolation); the
+# output is float-free (every number is an exact decimal string) and sealed with `plan_sha256`.
+
+HEDGE_PLAN_SCHEMA: str = "apex.cross_venue_hedge_plan.v1"
+HEDGE_ASSETS: Tuple[str, ...] = ("BTC", "ETH", "SOL", "HYPE")
+HEDGE_CANDIDATE_VENUES: Tuple[str, ...] = ("hyperliquid", "bybit", "okx", "binance", "coinbase")
+HEDGE_MARGIN_CEILING: Decimal = Decimal("0.80")  # GROUND_TRUTH §1 / MARGIN_MAX 0.80: per-venue, never cross-netted
+
+HEDGE_STATUS_ELIGIBLE: str = "ELIGIBLE"
+HEDGE_STATUS_PERMANENTLY_BLOCKED: str = "PERMANENTLY_BLOCKED"
+HEDGE_STATUS_DEMO_ONLY: str = "DEMO_ONLY"
+HEDGE_STATUS_SELF_VENUE: str = "SELF_VENUE"
+HEDGE_STATUS_NOT_CANDIDATE: str = "NOT_A_HEDGE_CANDIDATE"
+HEDGE_STATUS_UNKNOWN: str = "UNKNOWN_VENUE"
+HEDGE_STATUS_FOREIGN_PLANE: str = "FOREIGN_ACCOUNT_PLANE"
+HEDGE_STATUS_HALTED: str = "TRADING_HALTED"
+HEDGE_STATUS_MARGIN_CEILING: str = "MARGIN_CEILING_80PCT"
+
+ASSET_STATUS_NO_HEDGE: str = "NO_HEDGE_REQUIRED"
+ASSET_STATUS_FULL: str = "FULLY_HEDGED"
+ASSET_STATUS_PARTIAL: str = "PARTIAL_HEDGE"
+ASSET_STATUS_NO_CAPACITY: str = "NO_CAPACITY"
+
+APEX_PROPRIETARY_PLANE: str = "APEX_PROPRIETARY"
+_BP_QUANT: Decimal = Decimal("0.0001")
+_KNOWN_NON_CANDIDATE_VENUES = frozenset({
+    "deribit", "ibkr", "upbit", "polymarket", "kalshi", "polymarket_kalshi", "defi_yield_rails",
+    "evm_flash_mev", "solana_jito_kamino", "sui_atomic_ptb", "hyperevm_atomic",
+})
+_HEDGE_VENUE_ALIASES: Dict[str, str] = {
+    "hyperliquid": "hyperliquid", "hl": "hyperliquid",
+    "bybit": "bybit", "bybit_v5": "bybit",
+    "okx": "okx", "okx_v5": "okx", "okex": "okx",
+    "binance": "binance", "binance_usdm": "binance", "binance_futures": "binance",
+    "coinbase": "coinbase", "coinbase_adv": "coinbase", "coinbase_intl": "coinbase",
+    "coinbase_international": "coinbase", "coinbase_advanced": "coinbase",
+}
+_DRIFT_TOKENS: Tuple[str, ...] = ("drift",)
+_MT5_TOKENS: Tuple[str, ...] = ("mt5", "metatrader", "icmarkets", "ic_markets", "icmarket")
+_CUSTOMER_ORDER_COMPACT_TOKENS: Tuple[str, ...] = (
+    "customer", "enduser", "userorder", "traderorder", "retailorder", "builderuser",
+)
+
+#: Base-tier fee / spread / slippage / margin defaults for hedge candidates. Hyperliquid, Binance, OKX and Bybit reuse
+#: `VENUE_EXECUTION_PROFILES`; Coinbase International perp is added here (maker 0 / taker 4 bp per the 14-venue runbook).
+#: All of it is UNVERIFIED base tier (`fee_schedule_verified = False`): pass `taker_bp` to model a real fee tier.
+_HEDGE_EXTRA_PROFILES: Dict[str, Dict[str, Decimal]] = {
+    "coinbase": {
+        "taker_bp": Decimal("4.0"),
+        "maker_bp": Decimal("0.0"),
+        "slippage_bp": Decimal("3.0"),
+        "half_spread_bp": Decimal("2.0"),
+    },
+}
+
+
+def _norm_hedge_token(venue: Any) -> str:
+    if not isinstance(venue, str) or not venue.strip():
+        raise ValueError(f"venue must be a non-empty string, got {venue!r}")
+    tok = re.sub(r"[^a-z0-9]+", "_", venue.strip().lower()).strip("_")
+    if not tok:
+        raise ValueError(f"venue must contain letters or digits, got {venue!r}")
+    return tok
+
+
+def classify_hedge_venue(venue: Any) -> Tuple[str, str]:
+    """Return `(canonical_venue_id, status)` for a hedge-route venue name. Fails closed on anything unrecognised.
+
+    Drift (any spelling, including Drift-routed legs) is `PERMANENTLY_BLOCKED`; MetaTrader / IC Markets spellings are
+    `DEMO_ONLY`; the house venue itself is `SELF_VENUE`; known non-perp venues are `NOT_A_HEDGE_CANDIDATE`.
+    """
+    tok = _norm_hedge_token(venue)
+    if any(t in tok for t in _DRIFT_TOKENS):
+        return "drift", HEDGE_STATUS_PERMANENTLY_BLOCKED
+    if any(t in tok for t in _MT5_TOKENS):
+        return "icmarkets_mt5", HEDGE_STATUS_DEMO_ONLY
+    if tok == "intafaced":
+        return "intafaced", HEDGE_STATUS_SELF_VENUE
+    if tok in _HEDGE_VENUE_ALIASES:
+        return _HEDGE_VENUE_ALIASES[tok], HEDGE_STATUS_ELIGIBLE
+    if tok in _KNOWN_NON_CANDIDATE_VENUES:
+        return tok, HEDGE_STATUS_NOT_CANDIDATE
+    return tok, HEDGE_STATUS_UNKNOWN
+
+
+def _assert_no_customer_order_fields(payload: Any, *, _what: str = "hedge router input") -> None:
+    """Three-plane isolation: APEX never reads individual Intafaced customer orders. Names only the offending path."""
+    active_ids: Set[int] = set()
+
+    def _bad_key(key: Any) -> bool:
+        compact = re.sub(r"[^a-z0-9]+", "", str(key).lower())
+        return any(tok in compact for tok in _CUSTOMER_ORDER_COMPACT_TOKENS)
+
+    def _walk(obj: Any, path: str) -> None:
+        if obj is None or isinstance(obj, (str, bytes, bytearray, int, float, bool, Decimal)):
+            return
+        oid = id(obj)
+        if oid in active_ids:
+            return
+        active_ids.add(oid)
+        try:
+            if isinstance(obj, Mapping):
+                for k, v in obj.items():
+                    child = f"{path}.{k}"
+                    if _bad_key(k):
+                        raise ValueError(f"customer-order field rejected in {_what} at {child} (three-plane isolation)")
+                    _walk(v, child)
+            elif is_dataclass(obj) and not isinstance(obj, type):
+                for f in fields(obj):
+                    child = f"{path}.{f.name}"
+                    if _bad_key(f.name):
+                        raise ValueError(f"customer-order field rejected in {_what} at {child} (three-plane isolation)")
+                    _walk(getattr(obj, f.name), child)
+            elif isinstance(obj, (list, tuple, set, frozenset)):
+                for idx, item in enumerate(obj):
+                    _walk(item, f"{path}[{idx}]")
+        finally:
+            active_ids.discard(oid)
+
+    _walk(payload, "$")
+
+
+@dataclass(frozen=True)
+class HedgeAssetBook:
+    """One venue's hedge-side book for one asset: USD depth inside the slippage budget, plus optional cost overrides."""
+
+    depth_usd: Decimal
+    half_spread_bp: Optional[Decimal] = None
+    slippage_bp: Optional[Decimal] = None
+
+
+@dataclass(frozen=True)
+class HedgeVenueState:
+    """Per-venue hedge telemetry. Margin is per venue (no cross-venue netting); `taker_bp` models the fee tier."""
+
+    venue: str
+    equity_usd: Decimal
+    used_margin_usd: Decimal
+    event_ts_ms: int
+    arrival_ts_ms: int
+    books: Mapping[str, HedgeAssetBook]
+    taker_bp: Optional[Decimal] = None
+    fee_tier: str = "base"
+    initial_margin_rate: Decimal = DEFAULT_MAJOR_IMR
+    trading_halted: bool = False
+    account_plane: str = APEX_PROPRIETARY_PLANE
+
+
+@dataclass(frozen=True)
+class HedgeRouterConfig:
+    """Router limits. The margin ceiling can be tightened but never raised above the 80 % hard cap."""
+
+    margin_ceiling: Decimal = HEDGE_MARGIN_CEILING
+    min_order_usd: Decimal = DEFAULT_MIN_ORDER_USD
+    max_staleness_ms: int = DEFAULT_MAX_STALENESS_MS
+    center_book_cross_cost_bp: Decimal = Decimal("0")
+    hedge_band_usd: Decimal = Decimal("0.00")
+    max_venue_share: Decimal = Decimal("1")
+
+    def __post_init__(self) -> None:
+        for name in ("margin_ceiling", "min_order_usd", "center_book_cross_cost_bp", "hedge_band_usd", "max_venue_share"):
+            d = _parse_decimal_strict(getattr(self, name))
+            if d is None:
+                raise ValueError(f"{name} must be a finite number, got {getattr(self, name)!r}")
+            object.__setattr__(self, name, d)
+        if not (_ZERO < self.margin_ceiling <= HEDGE_MARGIN_CEILING):
+            raise ValueError(f"margin_ceiling must be in (0, {HEDGE_MARGIN_CEILING}], got {self.margin_ceiling}")
+        if self.min_order_usd < _ZERO or self.hedge_band_usd < _ZERO or self.center_book_cross_cost_bp < _ZERO:
+            raise ValueError("min_order_usd, hedge_band_usd and center_book_cross_cost_bp must be >= 0")
+        if not (_ZERO < self.max_venue_share <= _ONE):
+            raise ValueError("max_venue_share must be in (0, 1]")
+        if isinstance(self.max_staleness_ms, bool) or not isinstance(self.max_staleness_ms, int) or self.max_staleness_ms < 0:
+            raise ValueError("max_staleness_ms must be a non-negative int")
+
+
+def _hedge_profile(venue: str) -> Dict[str, Decimal]:
+    if venue in _HEDGE_EXTRA_PROFILES:
+        return _HEDGE_EXTRA_PROFILES[venue]
+    prof = VENUE_EXECUTION_PROFILES[venue]
+    return {k: prof[k] for k in ("taker_bp", "maker_bp", "slippage_bp", "half_spread_bp")}
+
+
+def _bp_str(value: Decimal) -> str:
+    return format(value.quantize(_BP_QUANT, rounding=ROUND_HALF_UP), "f")
+
+
+def _floor_cent(value: Decimal) -> Decimal:
+    q = value.quantize(_CENT, rounding=ROUND_DOWN)
+    return _ZERO if q <= 0 else q
+
+
+def _coerce_hedge_book(raw: Any, where: str) -> HedgeAssetBook:
+    if isinstance(raw, HedgeAssetBook):
+        depth, hs, sl = raw.depth_usd, raw.half_spread_bp, raw.slippage_bp
+    elif isinstance(raw, Mapping):
+        depth = raw["depth_usd"] if "depth_usd" in raw else None
+        hs = raw["half_spread_bp"] if "half_spread_bp" in raw else None
+        sl = raw["slippage_bp"] if "slippage_bp" in raw else None
+    else:
+        raise ValueError(f"{where} must be a HedgeAssetBook or mapping")
+    d = _parse_decimal_strict(depth)
+    if d is None or d < 0:
+        raise ValueError(f"{where}.depth_usd must be a finite number >= 0")
+    h = None if hs is None else _parse_decimal_strict(hs)
+    s = None if sl is None else _parse_decimal_strict(sl)
+    if (hs is not None and (h is None or h < 0)) or (sl is not None and (s is None or s < 0)):
+        raise ValueError(f"{where} half_spread_bp / slippage_bp must be finite numbers >= 0")
+    return HedgeAssetBook(depth_usd=d, half_spread_bp=h, slippage_bp=s)
+
+
+def _coerce_hedge_venue_state(raw: Union[HedgeVenueState, Mapping[str, Any]]) -> Dict[str, Any]:
+    """Normalize a venue state to a plain dict; telemetry problems become a `telemetry_ok = False` row, never a raise."""
+    if isinstance(raw, HedgeVenueState):
+        src: Dict[str, Any] = {f.name: getattr(raw, f.name) for f in fields(raw)}
+    elif isinstance(raw, Mapping):
+        src = {str(k): v for k, v in raw.items()}
+    else:
+        raise ValueError("each venue state must be a HedgeVenueState or mapping")
+    venue_raw = src["venue"] if "venue" in src else None
+    canonical, status = classify_hedge_venue(venue_raw)
+    row: Dict[str, Any] = {
+        "input_venue": str(venue_raw), "venue": canonical, "status": status, "telemetry_ok": True,
+        "books": {}, "equity": _ZERO, "used": _ZERO, "imr": DEFAULT_MAJOR_IMR, "taker_bp": None,
+        "fee_tier": str(src["fee_tier"]) if "fee_tier" in src else "base",
+        "halted": bool(src["trading_halted"]) if "trading_halted" in src else False,
+        "plane": str(src["account_plane"]) if "account_plane" in src else APEX_PROPRIETARY_PLANE,
+        "event_ts_ms": None, "arrival_ts_ms": None,
+    }
+    equity = _parse_decimal_strict(src["equity_usd"] if "equity_usd" in src else None)
+    used = _parse_decimal_strict(src["used_margin_usd"] if "used_margin_usd" in src else None)
+    imr = _parse_decimal_strict(src["initial_margin_rate"] if "initial_margin_rate" in src else DEFAULT_MAJOR_IMR)
+    ev = _require_int_ts(src["event_ts_ms"] if "event_ts_ms" in src else None)
+    ar = _require_int_ts(src["arrival_ts_ms"] if "arrival_ts_ms" in src else None)
+    tk_raw = src["taker_bp"] if "taker_bp" in src else None
+    taker = None if tk_raw is None else _parse_decimal_strict(tk_raw)
+    if (equity is None or equity <= 0 or used is None or used < 0 or imr is None or not (_ZERO < imr <= _ONE)
+            or ev is None or ar is None or (tk_raw is not None and (taker is None or taker < 0))):
+        row["telemetry_ok"] = False
+        return row
+    row.update({"equity": equity, "used": used, "imr": imr, "taker_bp": taker, "event_ts_ms": ev, "arrival_ts_ms": ar})
+    books_raw = src["books"] if "books" in src else {}
+    if not isinstance(books_raw, Mapping):
+        row["telemetry_ok"] = False
+        return row
+    try:
+        for asset, book in books_raw.items():
+            row["books"][_canonical_instrument(str(asset))] = _coerce_hedge_book(book, f"{canonical}.books[{asset}]")
+    except ValueError:
+        row["telemetry_ok"] = False
+    return row
+
+
+def plan_cross_venue_inventory_hedge(
+    inventory_delta_usd: Mapping[str, Union[Decimal, int, str]],
+    venue_states: Sequence[Union[HedgeVenueState, Mapping[str, Any]]],
+    *,
+    decision_ts_ms: int,
+    center_book_opposite_delta_usd: Optional[Mapping[str, Union[Decimal, int, str]]] = None,
+    config: Optional[HedgeRouterConfig] = None,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Plan the lowest all-in-cost split of the house-MM inventory hedge across the 5 candidate venues (dry run).
+
+    `inventory_delta_usd[asset]` is the MM's signed net delta in USD (positive = long -> hedge by SELLING). For each
+    asset (largest absolute delta first, so scarce margin goes to the biggest risk):
+
+      1. Center Book crossing: `min(|delta|, center_book_opposite_delta_usd[asset])` is netted internally at
+         `center_book_cross_cost_bp` (default 0) and consumes no external depth or margin.
+      2. The residual is allocated greedily by all-in cost `taker_bp + half_spread_bp + slippage_bp` (no mid fills;
+         flat per-venue costs make the greedy fill optimal), each venue capped by its book depth, by its remaining
+         margin room `(ceiling * equity - used) / initial_margin_rate` (utilization stays <= 80 %), and by
+         `max_venue_share`. Margin used by one asset's hedge is carried into the next asset.
+      3. Legs below `min_order_usd`, and anything the capacity cannot absorb, stay in `unhedged_usd` and the plan asks
+         the MM quoter for `REDUCE_ONLY_SKEW`.
+
+    Drift is `PERMANENTLY_BLOCKED` and MT5 `DEMO_ONLY` on every spelling (listed under `blocked_venues`, never
+    allocated). Customer-order fields in any input raise `ValueError`. Nothing is sent: every leg is advisory with
+    `executed = False`, and `live=True` raises `PermissionError`.
+    """
+    assert_paper_shadow_only(live=live)
+    cfg = config if config is not None else HedgeRouterConfig()
+    decision = _require_int_ts(decision_ts_ms)
+    if decision is None:
+        raise ValueError(f"decision_ts_ms must be a non-negative integer, got {decision_ts_ms!r}")
+    if not isinstance(inventory_delta_usd, Mapping):
+        raise ValueError("inventory_delta_usd must be a mapping of asset -> signed USD delta")
+    _assert_no_customer_order_fields(inventory_delta_usd, _what="inventory_delta_usd")
+    _assert_no_customer_order_fields(venue_states, _what="venue_states")
+    if center_book_opposite_delta_usd is not None:
+        _assert_no_customer_order_fields(center_book_opposite_delta_usd, _what="center_book_opposite_delta_usd")
+
+    deltas: Dict[str, Decimal] = {}
+    rejected_assets: List[Dict[str, str]] = []
+    for raw_asset, raw_delta in inventory_delta_usd.items():
+        asset = _canonical_instrument(str(raw_asset))
+        d = _require_decimal(raw_delta, f"inventory_delta_usd[{raw_asset}]")
+        if asset not in HEDGE_ASSETS:
+            rejected_assets.append({"asset": str(raw_asset), "reason": "UNSUPPORTED_ASSET"})
+            continue
+        deltas[asset] = deltas[asset] + d if asset in deltas else d
+    opposite: Dict[str, Decimal] = {}
+    if center_book_opposite_delta_usd is not None:
+        for raw_asset, raw_opp in center_book_opposite_delta_usd.items():
+            opp = _require_decimal(raw_opp, f"center_book_opposite_delta_usd[{raw_asset}]")
+            if opp < 0:
+                raise ValueError("center_book_opposite_delta_usd values are magnitudes and must be >= 0")
+            asset = _canonical_instrument(str(raw_asset))
+            opposite[asset] = opposite[asset] + opp if asset in opposite else opp
+
+    # ---- venue admission (never raises on telemetry; blocked / invalid venues are recorded, not routed)
+    runtime: Dict[str, Dict[str, Any]] = {}
+    blocked: List[Dict[str, str]] = []
+    venue_notes: Dict[str, str] = {}
+    for raw_state in venue_states:
+        row = _coerce_hedge_venue_state(raw_state)
+        v, status = row["venue"], row["status"]
+        if status in (HEDGE_STATUS_PERMANENTLY_BLOCKED, HEDGE_STATUS_DEMO_ONLY, HEDGE_STATUS_SELF_VENUE,
+                      HEDGE_STATUS_NOT_CANDIDATE, HEDGE_STATUS_UNKNOWN):
+            blocked.append({"venue": v, "status": status})
+            continue
+        if v in runtime:
+            venue_notes[v] = "DUPLICATE_VENUE_STATE_IGNORED"
+            continue
+        if not row["telemetry_ok"]:
+            venue_notes[v] = FLAG_VENUE_TELEMETRY_STALE
+            continue
+        ev, ar = row["event_ts_ms"], row["arrival_ts_ms"]
+        if ar < ev or ar > decision or decision - ev > cfg.max_staleness_ms:
+            venue_notes[v] = FLAG_VENUE_TELEMETRY_STALE
+            continue
+        if row["plane"] != APEX_PROPRIETARY_PLANE:
+            venue_notes[v] = HEDGE_STATUS_FOREIGN_PLANE
+            continue
+        if row["halted"]:
+            venue_notes[v] = HEDGE_STATUS_HALTED
+            continue
+        row["used_now"] = row["used"]
+        runtime[v] = row
+    blocked.sort(key=lambda b: (b["venue"], b["status"]))
+
+    order = sorted(deltas, key=lambda a: (-abs(deltas[a]), a))
+    asset_reports: Dict[str, Dict[str, Any]] = {}
+    total_external = _ZERO
+    total_crossed = _ZERO
+    total_unhedged = _ZERO
+    total_cost = _ZERO
+    total_savings = _ZERO
+    all_legs: List[Dict[str, Any]] = []
+
+    for asset in order:
+        net = deltas[asset]
+        gross = quantize_usd(abs(net))
+        side = "SELL" if net > 0 else "BUY"
+        report: Dict[str, Any] = {
+            "net_delta_usd": _usd_str(net),
+            "hedge_side": side if gross > 0 else "NONE",
+            "legs": [],
+        }
+        if gross <= cfg.hedge_band_usd or gross < _CENT:
+            report.update({
+                "status": ASSET_STATUS_NO_HEDGE, "internal_cross_usd": "0.00", "external_hedged_usd": "0.00",
+                "unhedged_usd": "0.00", "total_cost_usd": "0.00", "blended_all_in_bp": "0.0000",
+                "center_book_savings_usd": "0.00", "conservation_ok": True,
+            })
+            asset_reports[asset] = report
+            continue
+
+        crossed = _floor_cent(min(gross, opposite[asset] if asset in opposite else _ZERO))
+        residual = gross - crossed
+
+        offers: List[Tuple[Decimal, str, Decimal, Decimal, Decimal, Decimal]] = []
+        for v in sorted(runtime):
+            st = runtime[v]
+            if asset not in st["books"]:
+                continue
+            prof = _hedge_profile(v)
+            book = st["books"][asset]
+            taker = st["taker_bp"] if st["taker_bp"] is not None else prof["taker_bp"]
+            half = book.half_spread_bp if book.half_spread_bp is not None else prof["half_spread_bp"]
+            slip = book.slippage_bp if book.slippage_bp is not None else prof["slippage_bp"]
+            room = cfg.margin_ceiling * st["equity"] - st["used_now"]
+            margin_cap = _floor_cent(room / st["imr"]) if room > 0 else _ZERO
+            share_cap = _floor_cent(residual * cfg.max_venue_share)
+            cap = min(_floor_cent(book.depth_usd), margin_cap, share_cap)
+            offers.append((taker + half + slip, v, taker, half, slip, cap))
+        offers.sort(key=lambda o: (o[0], o[1]))
+
+        remaining = residual
+        legs: List[Dict[str, Any]] = []
+        external = _ZERO
+        cost_total = _ZERO
+        for all_in, v, taker, half, slip, cap in offers:
+            if remaining <= 0:
+                break
+            take = _floor_cent(min(remaining, cap))
+            if take <= 0 or take < cfg.min_order_usd:
+                continue
+            st = runtime[v]
+            st["used_now"] = st["used_now"] + take * st["imr"]
+            remaining -= take
+            external += take
+            leg_cost = quantize_usd(take * all_in / _BP_DIVISOR)
+            cost_total += leg_cost
+            leg = {
+                "venue": v, "asset": asset, "side": side, "notional_usd": _usd_str(take),
+                "fee_bp": _bp_str(taker), "half_spread_bp": _bp_str(half), "slippage_bp": _bp_str(slip),
+                "all_in_bp": _bp_str(all_in), "fee_tier": st["fee_tier"], "cost_usd": _usd_str(leg_cost),
+                "post_leg_margin_utilization": format(quantize_ratio(st["used_now"] / st["equity"]), "f"),
+                "advisory_only": True, "executed": False, "approval_required": True, "risk_reducing": True,
+            }
+            leg["planned_client_id"] = _deterministic_cloid({
+                "plan": HEDGE_PLAN_SCHEMA, "decision_ts_ms": decision, "venue": v, "asset": asset,
+                "side": side, "notional": leg["notional_usd"],
+            })
+            legs.append(leg)
+
+        cross_cost = quantize_usd(crossed * cfg.center_book_cross_cost_bp / _BP_DIVISOR)
+        cost_total += cross_cost
+        usable = [o for o in offers if o[5] >= cfg.min_order_usd and o[5] > 0]
+        if crossed > 0 and usable:
+            best_bp = usable[0][0]
+            savings = quantize_usd(crossed * (best_bp - cfg.center_book_cross_cost_bp) / _BP_DIVISOR)
+            savings = savings if savings > 0 else _ZERO
+        else:
+            savings = _ZERO
+        unhedged = quantize_usd(residual - external)
+        blended = (cost_total - cross_cost) / external * _BP_DIVISOR if external > 0 else _ZERO
+        if unhedged == 0:
+            status = ASSET_STATUS_FULL
+        elif external == 0 and crossed == 0:
+            status = ASSET_STATUS_NO_CAPACITY
+        else:
+            status = ASSET_STATUS_PARTIAL
+        conservation = (crossed + external + unhedged) == gross
+        report.update({
+            "status": status,
+            "internal_cross_usd": _usd_str(crossed),
+            "external_hedged_usd": _usd_str(external),
+            "unhedged_usd": _usd_str(unhedged),
+            "total_cost_usd": _usd_str(cost_total),
+            "blended_all_in_bp": _bp_str(blended),
+            "center_book_savings_usd": _usd_str(savings),
+            "conservation_ok": bool(conservation),
+            "legs": legs,
+        })
+        asset_reports[asset] = report
+        all_legs.extend(legs)
+        total_external += external
+        total_crossed += crossed
+        total_unhedged += unhedged
+        total_cost += cost_total
+        total_savings += savings
+
+    venue_reports: Dict[str, Dict[str, Any]] = {}
+    for v in sorted(runtime):
+        st = runtime[v]
+        start_util = st["used"] / st["equity"]
+        end_util = st["used_now"] / st["equity"]
+        room_left = cfg.margin_ceiling * st["equity"] - st["used"]
+        added = st["used_now"] > st["used"]
+        venue_reports[v] = {
+            "status": HEDGE_STATUS_MARGIN_CEILING if room_left <= 0 else HEDGE_STATUS_ELIGIBLE,
+            "fee_tier": st["fee_tier"],
+            "start_margin_utilization": format(quantize_ratio(start_util), "f"),
+            "post_hedge_margin_utilization": format(quantize_ratio(end_util), "f"),
+            "within_margin_ceiling": bool((not added) or end_util <= cfg.margin_ceiling),
+            "fee_schedule_verified": False,
+        }
+    for v, note in sorted(venue_notes.items()):
+        if v not in venue_reports:
+            venue_reports[v] = {"status": note, "fee_schedule_verified": False}
+
+    all_hedged = all(r["status"] in (ASSET_STATUS_NO_HEDGE, ASSET_STATUS_FULL) for r in asset_reports.values())
+    core: Dict[str, Any] = {
+        "schema": HEDGE_PLAN_SCHEMA,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "dry_run": True,
+        "advisory_only": True,
+        "orders_submitted": 0,
+        "three_plane_isolated": True,
+        "decision_ts_ms": decision,
+        "margin_ceiling_frac": format(cfg.margin_ceiling.normalize(), "f"),
+        "candidate_venues": list(HEDGE_CANDIDATE_VENUES),
+        "assets": {a: asset_reports[a] for a in sorted(asset_reports)},
+        "rejected_assets": sorted(rejected_assets, key=lambda r: r["asset"]),
+        "venues": venue_reports,
+        "blocked_venues": blocked,
+        "totals": {
+            "internal_cross_usd": _usd_str(total_crossed),
+            "external_hedged_usd": _usd_str(total_external),
+            "unhedged_usd": _usd_str(total_unhedged),
+            "total_cost_usd": _usd_str(total_cost),
+            "center_book_savings_usd": _usd_str(total_savings),
+            "leg_count": len(all_legs),
+            "all_conserved": all(r["conservation_ok"] for r in asset_reports.values()),
+        },
+        "recommended_mm_action": "NONE" if all_hedged else "REDUCE_ONLY_SKEW",
+    }
+    core["plan_sha256"] = _sha256_hex(core)
+    return _sanitize_json(core)
+
+
+def _ct_equal_text(a: str, b: str) -> bool:
+    """Constant-time text equality (hmac/secrets are outside this module's pinned import allow-list)."""
+    if len(a) != len(b):
+        return False
+    acc = 0
+    for x, y in zip(a, b):
+        acc |= ord(x) ^ ord(y)
+    return acc == 0
+
+
+def verify_cross_venue_hedge_plan(plan: Mapping[str, Any]) -> bool:
+    """Tamper check: schema, constitutional flags and `plan_sha256` over the body (constant-time compare)."""
+    if not isinstance(plan, Mapping) or plan.get("schema") != HEDGE_PLAN_SCHEMA:
+        return False
+    if (plan.get("paper_shadow_only") is not True or plan.get("live_order_capable") is not False
+            or plan.get("dry_run") is not True or plan.get("orders_submitted") != 0):
+        return False
+    stored = plan.get("plan_sha256")
+    if not isinstance(stored, str) or len(stored) != 64:
+        return False
+    body = {k: v for k, v in plan.items() if k != "plan_sha256"}
+    try:
+        expected = _sha256_hex(body)
+    except (TypeError, ValueError):
+        return False
+    return _ct_equal_text(stored, expected)

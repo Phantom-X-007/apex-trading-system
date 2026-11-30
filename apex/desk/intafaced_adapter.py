@@ -6,18 +6,26 @@ Why this module exists:
   (`order_path = "paper"`) by default, with zero live URLs, zero wallets, zero private keys, and zero network I/O.
 - Full state-transition, crash/disconnect, concurrency, hedging, and insurance-fund specifications live in
   `docs/pending/INTAFACED_ADAPTER_SPEC.md` (per `docs/GROUND_TRUTH.md` §0.3 and §6).
+- Wave 41-E (pure Lane A, `PAPER_SHADOW_ONLY = True`, `LIVE_ORDER_CAPABLE = False`) adds, at the end of this file: the
+  canonical 2026-11-23 locked commercial/risk spec (`INTAFACED_LOCKED_SPEC`), the 14-venue + 2-guard parallel hedge
+  routing descriptor (Drift `PERMANENTLY_BLOCKED`, MT5 `DEMO_ONLY`), and a strictly READ-ONLY loader for the R1 USD
+  rate map (`state/usd_rate_map.json`). The loader never writes, never touches `state/mainnet|testnet`, and never
+  opens a network connection.
 """
 from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import math
+import os
 import random
 import re
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN
 from pathlib import Path
+from types import MappingProxyType
 from typing import (
     Any,
     Callable,
@@ -33,6 +41,7 @@ from typing import (
 )
 
 from .. import venue_profiles as vp
+from ..rates.usd_rate_map import verify_usd_rate_map_snapshot as _verify_r1_snapshot
 from . import venue_spine as vs
 
 INTAFACED_VENUE_NAME = "intafaced"
@@ -2024,3 +2033,358 @@ class IntafacedHouseMM:
             "read_only": True,
         }
         return copy.deepcopy(snap)
+
+
+# ================================================================================================
+# Wave 41-E (pure Lane A): locked 2026-11-23 spec, 14-venue hedge routing descriptor, R1 state loader
+# ================================================================================================
+# Everything below is OFFLINE / PAPER_SHADOW_ONLY. Nothing here places, cancels or signs an order, and nothing here
+# reads a secret. Three-plane isolation (AGENTS.md): APEX's unified-mode MM account is a different plane from
+# Intafaced's standard-mode builder-fee address; APEX never reads customer orders and never holds customer funds.
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
+EXECUTION_MODE_PAPER_SHADOW: str = "PAPER_SHADOW_ONLY"
+
+LOCKED_SPEC_SCHEMA: str = "apex.intafaced_locked_spec.v1"
+HEDGE_ROUTING_SCHEMA: str = "apex.intafaced_14venue_hedge_routing.v1"
+
+APEX_PLANE_MODE: str = "unified"
+BUILDER_PLANE_MODE: str = "standard"
+
+_D = Decimal
+
+
+def _wire_decimal(value: Decimal) -> str:
+    """Exact, float-free wire form of a Decimal (no exponent, no trailing zeros)."""
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise ValueError(f"cannot wire non-finite or non-Decimal value {value!r}")
+    if value == 0:
+        return "0"
+    return format(value.normalize(), "f")
+
+
+def _canonical_json_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+# ------------------------------------------------------------------------------------------------ locked spec
+#: Canonical, immutable 2026-11-23 Intafaced commercial + risk constants (AGENTS.md "Locked 2026-11-23 split & launch
+#: facts"). Exact `Decimal` fractions; use `intafaced_locked_spec_wire()` for the float-free JSON form.
+INTAFACED_LOCKED_SPEC: Mapping[str, Any] = MappingProxyType({
+    "locked_on": "2026-11-23",
+    "perp_builder_fee_frac": _D("0.00025"),            # 0.025 % on perps
+    "perp_builder_fee_bp": _D("2.5"),
+    "all_in_taker_frac": _D("0.00070"),                # 0.070 % all-in perp taker
+    "all_in_taker_bp": _D("7.0"),
+    "venue_taker_component_bp": _D("4.5"),             # all-in minus builder fee (Hyperliquid base-tier taker)
+    "spot_builder_fee_frac": _D("0.0010"),             # 0.10 % on spot
+    "spot_builder_fee_bp": _D("10"),
+    "default_slippage_frac": _D("0.02"),               # 2 % default slippage
+    "stop_loss_slippage_frac": _D("0.10"),             # 10 % slippage for SL / reduce-only
+    "stop_loss_reduce_only": True,
+    "one_click_cap_usd": _D("10000"),                  # $10,000 default one-click cap
+    "margin_warning_frac": _D("0.80"),                 # 80 % margin warning
+    "transfer_card_fx_markup_frac": _D("0"),           # 0 % transfer / card FX markup
+    "referral_share_frac": MappingProxyType({"tier_1": _D("0.20"), "tier_2": _D("0.10")}),
+    "referral_lifetime_volume_capped": True,
+    "copy_trading_v1_scope": "TRADING_FEE_SHARE_ONLY",
+    "apex_account_mode": APEX_PLANE_MODE,              # APEX MM account: unified
+    "builder_address_mode": BUILDER_PLANE_MODE,        # Intafaced builder-fee address: standard
+    "builder_fee_accrues_to_apex": False,
+    "apex_reads_customer_orders": False,
+    "apex_holds_customer_funds": False,
+})
+
+
+def _validate_locked_spec(spec: Mapping[str, Any]) -> None:
+    """Import-time self-consistency check so the constants cannot silently drift apart."""
+    bp = _D("10000")
+    if spec["perp_builder_fee_frac"] * bp != spec["perp_builder_fee_bp"]:
+        raise RuntimeError("locked spec drift: perp builder fee frac/bp mismatch")
+    if spec["all_in_taker_frac"] * bp != spec["all_in_taker_bp"]:
+        raise RuntimeError("locked spec drift: all-in taker frac/bp mismatch")
+    if spec["spot_builder_fee_frac"] * bp != spec["spot_builder_fee_bp"]:
+        raise RuntimeError("locked spec drift: spot builder fee frac/bp mismatch")
+    if spec["perp_builder_fee_bp"] + spec["venue_taker_component_bp"] != spec["all_in_taker_bp"]:
+        raise RuntimeError("locked spec drift: builder + venue taker component != all-in taker")
+    if spec["builder_fee_accrues_to_apex"] or spec["apex_reads_customer_orders"] or spec["apex_holds_customer_funds"]:
+        raise RuntimeError("locked spec drift: three-plane isolation flags must all be False")
+
+
+_validate_locked_spec(INTAFACED_LOCKED_SPEC)
+
+
+def _wire_any(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return _wire_decimal(value)
+    if isinstance(value, Mapping):
+        return {str(k): _wire_any(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_wire_any(v) for v in value]
+    if isinstance(value, float):
+        raise TypeError("floats are not allowed on the locked-spec wire")
+    return value
+
+
+def intafaced_locked_spec_wire() -> Dict[str, Any]:
+    """Float-free JSON form of `INTAFACED_LOCKED_SPEC` (every number is an exact decimal string)."""
+    out = _wire_any(INTAFACED_LOCKED_SPEC)
+    out["schema"] = LOCKED_SPEC_SCHEMA
+    return out
+
+
+INTAFACED_LOCKED_SPEC_SHA256: str = _canonical_json_sha256(intafaced_locked_spec_wire())
+
+
+# ------------------------------------------------------------------------------------------------ 14-venue hedge routing
+ROUTE_STATUS_ACTIVE = "ACTIVE"
+ROUTE_STATUS_PERMANENTLY_BLOCKED = "PERMANENTLY_BLOCKED"
+ROUTE_STATUS_DEMO_ONLY = "DEMO_ONLY"
+ROUTE_STATUS_UNKNOWN = "UNKNOWN_VENUE"
+ROUTE_STATUS_SELF = "SELF_VENUE"
+
+ROLE_PRIMARY_PERP_HEDGE = "PRIMARY_PERP_HEDGE"
+ROLE_SECONDARY_PERP_HEDGE = "SECONDARY_PERP_HEDGE"
+ROLE_NOT_A_DELTA_HEDGE = "NOT_A_DELTA_HEDGE_VENUE"
+ROLE_BLOCKED_GUARD = "BLOCKED_GUARD"
+
+#: The five venues the cross-venue delta-hedge router may split a house-MM hedge across (dry-run planning only).
+HEDGE_CANDIDATE_VENUE_IDS: Tuple[str, ...] = (
+    "hyperliquid",
+    "bybit_v5",
+    "okx_v5",
+    "binance_usdm",
+    "coinbase_adv",
+)
+
+# (venue_id, display, tier, route_status, hedge_role, note)
+_ROUTE_ROWS: Tuple[Tuple[str, str, Optional[int], str, str, str], ...] = (
+    ("evm_flash_mev", "EVM atomic flash MEV", 1, ROUTE_STATUS_ACTIVE, ROLE_NOT_A_DELTA_HEDGE,
+     "atomic zero-collateral route; holds no standing delta to hedge against"),
+    ("solana_jito_kamino", "Solana atomic (Jito, Kamino)", 1, ROUTE_STATUS_ACTIVE, ROLE_NOT_A_DELTA_HEDGE,
+     "atomic zero-collateral route; holds no standing delta to hedge against"),
+    ("sui_atomic_ptb", "Sui atomic PTB", 1, ROUTE_STATUS_ACTIVE, ROLE_NOT_A_DELTA_HEDGE,
+     "atomic zero-collateral route; holds no standing delta to hedge against"),
+    ("hyperevm_atomic", "HyperEVM atomic", 1, ROUTE_STATUS_ACTIVE, ROLE_NOT_A_DELTA_HEDGE,
+     "atomic zero-collateral route; holds no standing delta to hedge against"),
+    ("hyperliquid", "Hyperliquid", 2, ROUTE_STATUS_ACTIVE, ROLE_PRIMARY_PERP_HEDGE,
+     "unified-mode perps; the only venue on the Lane B live path"),
+    ("bybit_v5", "Bybit V5", 2, ROUTE_STATUS_ACTIVE, ROLE_PRIMARY_PERP_HEDGE, "USDT perps, own margin pool"),
+    ("okx_v5", "OKX V5", 2, ROUTE_STATUS_ACTIVE, ROLE_PRIMARY_PERP_HEDGE, "USDT swaps, own margin pool"),
+    ("binance_usdm", "Binance USD-M", 2, ROUTE_STATUS_ACTIVE, ROLE_PRIMARY_PERP_HEDGE, "USDT perps, own margin pool"),
+    ("coinbase_adv", "Coinbase Advanced / International", 2, ROUTE_STATUS_ACTIVE, ROLE_PRIMARY_PERP_HEDGE,
+     "International perps; spot leg is a higher-fee fallback"),
+    ("deribit", "Deribit", 3, ROUTE_STATUS_ACTIVE, ROLE_SECONDARY_PERP_HEDGE,
+     "BTC/ETH perps only; offshore counterparty cap applies"),
+    ("ibkr", "Interactive Brokers", 3, ROUTE_STATUS_ACTIVE, ROLE_NOT_A_DELTA_HEDGE, "macro ETFs and CME micro futures"),
+    ("upbit", "Upbit", 3, ROUTE_STATUS_ACTIVE, ROLE_NOT_A_DELTA_HEDGE, "KRW spot, regional premium only"),
+    ("polymarket_kalshi", "Polymarket / Kalshi", 3, ROUTE_STATUS_ACTIVE, ROLE_NOT_A_DELTA_HEDGE, "prediction markets"),
+    ("defi_yield_rails", "DeFi yield rails", 3, ROUTE_STATUS_ACTIVE, ROLE_NOT_A_DELTA_HEDGE, "yield, not a delta hedge"),
+    ("drift", "Drift Protocol", None, ROUTE_STATUS_PERMANENTLY_BLOCKED, ROLE_BLOCKED_GUARD,
+     "owner hard line: refused on every route, lender, protocol, instrument and allocation"),
+    ("icmarkets_mt5", "IC Markets (MT5)", None, ROUTE_STATUS_DEMO_ONLY, ROLE_BLOCKED_GUARD,
+     "tester/demo only; a live MT5 ticket or allocation is refused"),
+)
+
+_VENUE_ALIASES: Mapping[str, str] = MappingProxyType({
+    "hyperliquid": "hyperliquid", "hl": "hyperliquid", "hyperliquid_perp": "hyperliquid",
+    "bybit": "bybit_v5", "bybit_v5": "bybit_v5",
+    "okx": "okx_v5", "okx_v5": "okx_v5", "okex": "okx_v5",
+    "binance": "binance_usdm", "binance_usdm": "binance_usdm", "binance_futures": "binance_usdm",
+    "coinbase": "coinbase_adv", "coinbase_adv": "coinbase_adv", "coinbase_intl": "coinbase_adv",
+    "coinbase_international": "coinbase_adv", "coinbase_advanced": "coinbase_adv",
+    "deribit": "deribit", "ibkr": "ibkr", "upbit": "upbit",
+    "polymarket": "polymarket_kalshi", "kalshi": "polymarket_kalshi", "polymarket_kalshi": "polymarket_kalshi",
+    "defi_yield_rails": "defi_yield_rails",
+    "evm_flash_mev": "evm_flash_mev", "solana_jito_kamino": "solana_jito_kamino",
+    "sui_atomic_ptb": "sui_atomic_ptb", "hyperevm_atomic": "hyperevm_atomic",
+})
+
+_DRIFT_TOKENS: Tuple[str, ...] = ("drift",)
+_MT5_TOKENS: Tuple[str, ...] = ("mt5", "metatrader", "icmarkets", "ic_markets", "icmarket")
+
+
+class HedgeRouteRefused(ValueError):
+    """Raised when a hedge route names a venue that is blocked, demo-only, unknown or the house venue itself."""
+
+
+def _norm_venue_token(venue: Any) -> str:
+    if not isinstance(venue, str) or not venue.strip():
+        raise HedgeRouteRefused(f"venue must be a non-empty string, got {venue!r}")
+    out = re.sub(r"[^a-z0-9]+", "_", venue.strip().lower()).strip("_")
+    if not out:
+        raise HedgeRouteRefused(f"venue must contain letters or digits, got {venue!r}")
+    return out
+
+
+def resolve_hedge_route(venue: Any) -> Dict[str, Any]:
+    """Classify one venue name for hedge routing. Never raises for a well-formed string; unknown venues fail closed.
+
+    Drift is `PERMANENTLY_BLOCKED` however it is spelled (`drift`, `Drift Protocol`, `DRIFT-PERP`, a Drift-routed leg);
+    MetaTrader / IC Markets spellings are `DEMO_ONLY`. Unknown venues and the house venue are not hedge routes.
+    """
+    tok = _norm_venue_token(venue)
+    if any(t in tok for t in _DRIFT_TOKENS):
+        return {"venue_id": "drift", "input": tok, "status": ROUTE_STATUS_PERMANENTLY_BLOCKED, "hedge_allowed": False,
+                "reason": "DRIFT_PERMANENTLY_BLOCKED_OWNER_HARD_LINE"}
+    if any(t in tok for t in _MT5_TOKENS):
+        return {"venue_id": "icmarkets_mt5", "input": tok, "status": ROUTE_STATUS_DEMO_ONLY, "hedge_allowed": False,
+                "reason": "MT5_DEMO_ONLY_NO_LIVE_HEDGE"}
+    if tok == INTAFACED_VENUE_NAME:
+        return {"venue_id": INTAFACED_VENUE_NAME, "input": tok, "status": ROUTE_STATUS_SELF, "hedge_allowed": False,
+                "reason": "SELF_VENUE_NOT_A_HEDGE_ROUTE"}
+    vid = _VENUE_ALIASES[tok] if tok in _VENUE_ALIASES else None
+    if vid is None:
+        return {"venue_id": tok, "input": tok, "status": ROUTE_STATUS_UNKNOWN, "hedge_allowed": False,
+                "reason": "UNKNOWN_VENUE_FAIL_CLOSED"}
+    role = next(r[4] for r in _ROUTE_ROWS if r[0] == vid)
+    allowed = vid in HEDGE_CANDIDATE_VENUE_IDS
+    return {"venue_id": vid, "input": tok, "status": ROUTE_STATUS_ACTIVE, "hedge_allowed": allowed,
+            "reason": "HEDGE_CANDIDATE" if allowed else f"ROLE_{role}"}
+
+
+def assert_hedge_route_allowed(venue: Any) -> str:
+    """Return the canonical venue id of an allowed hedge candidate, else raise `HedgeRouteRefused`."""
+    res = resolve_hedge_route(venue)
+    if not res["hedge_allowed"]:
+        raise HedgeRouteRefused(f"hedge route refused: {res['venue_id']} ({res['status']}: {res['reason']})")
+    return str(res["venue_id"])
+
+
+def build_hedge_routing_descriptor() -> Dict[str, Any]:
+    """14 active venues + 2 guards, as a float-free, sealed descriptor of where a house-MM hedge may go."""
+    rows: List[Dict[str, Any]] = []
+    for vid, label, tier, status, role, note in _ROUTE_ROWS:
+        rows.append({
+            "venue_id": vid,
+            "display_name": label,
+            "tier": tier,
+            "route_status": status,
+            "hedge_role": role,
+            "hedge_candidate": vid in HEDGE_CANDIDATE_VENUE_IDS,
+            "live_order_capable": False,
+            "account_plane": "APEX_PROPRIETARY" if status == ROUTE_STATUS_ACTIVE else "NONE",
+            "margin_ceiling_frac": _wire_decimal(INTAFACED_LOCKED_SPEC["margin_warning_frac"])
+            if vid in HEDGE_CANDIDATE_VENUE_IDS else None,
+            "note": note,
+        })
+    active = [r for r in rows if r["route_status"] == ROUTE_STATUS_ACTIVE]
+    doc: Dict[str, Any] = {
+        "schema": HEDGE_ROUTING_SCHEMA,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE_PAPER_SHADOW,
+        "active_venue_count": len(active),
+        "guard_count": len(rows) - len(active),
+        "hedge_candidate_venue_ids": list(HEDGE_CANDIDATE_VENUE_IDS),
+        "drift_status": ROUTE_STATUS_PERMANENTLY_BLOCKED,
+        "mt5_status": ROUTE_STATUS_DEMO_ONLY,
+        "venues": rows,
+    }
+    doc["routing_sha256"] = _canonical_json_sha256(doc)
+    return doc
+
+
+HEDGE_ROUTING_SHA256: str = build_hedge_routing_descriptor()["routing_sha256"]
+
+
+# ------------------------------------------------------------------------------------------------ R1 state loader
+STATE_DIR_ENV = "APEX_STATE_DIR"
+R1_RATE_MAP_FILENAME = "usd_rate_map.json"
+R1_RATE_MAP_SCHEMA = "apex.usd_rate_map.v1"
+_FORBIDDEN_STATE_PARTS = frozenset({"mainnet", "testnet", ".git"})
+_MAX_STATE_JSON_BYTES = 8 * 1024 * 1024
+
+R1_STATUS_LOADED = "LOADED"
+R1_STATUS_ABSENT = "ABSENT"
+R1_STATUS_NO_STATE_DIR = "STATE_DIR_NOT_FOUND"
+R1_STATUS_INVALID_JSON = "INVALID_JSON"
+R1_STATUS_INVALID_SCHEMA = "INVALID_SCHEMA"
+R1_STATUS_SHA_MISMATCH = "SNAPSHOT_SHA256_MISMATCH"
+
+
+def _main_checkout_of(root: Path) -> Optional[Path]:
+    """When `root` is a git worktree, `.git` is a file naming `<main>/.git/worktrees/<name>`; return `<main>`."""
+    marker = root / ".git"
+    try:
+        if marker.is_file():
+            text = marker.read_text(encoding="utf-8", errors="replace").strip()
+            if text.lower().startswith("gitdir:"):
+                gitdir = Path(text.split(":", 1)[1].strip())
+                if gitdir.parent.name == "worktrees":
+                    return gitdir.parent.parent.parent
+    except OSError:
+        return None
+    return None
+
+
+def discover_state_dir(explicit: Optional[Union[str, Path]] = None) -> Optional[Path]:
+    """Find the read-only state directory.
+
+    Order: explicit argument (no fallback if it is not a directory) -> `APEX_STATE_DIR` -> `<repo>/state` ->
+    `<main checkout>/state` (resolved through the worktree's `.git` pointer file). Returns None when nothing exists.
+    """
+    if explicit is not None:
+        p = Path(explicit)
+        return p if p.is_dir() else None
+    candidates: List[Path] = []
+    env = os.environ[STATE_DIR_ENV] if STATE_DIR_ENV in os.environ else ""
+    if env.strip():
+        candidates.append(Path(env.strip()))
+    root = Path(__file__).resolve().parent.parent.parent
+    candidates.append(root / "state")
+    main = _main_checkout_of(root)
+    if main is not None:
+        candidates.append(main / "state")
+    for cand in candidates:
+        try:
+            if cand.is_dir():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _strict_json_loads(text: str) -> Any:
+    def _no_dupes(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for key, val in pairs:
+            if key in out:
+                raise ValueError(f"duplicate key {key!r}")
+            out[key] = val
+        return out
+
+    def _no_constants(name: str) -> Any:
+        raise ValueError(f"non-finite JSON constant {name}")
+
+    return json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_constants)
+
+
+def load_r1_usd_rate_map(state_dir: Optional[Union[str, Path]] = None) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Read `state/usd_rate_map.json` strictly and read-only; return `(document_or_None, status)`.
+
+    Fail-closed: NaN/Infinity, duplicate keys, symlinks, files over 8 MiB, anything under `mainnet`/`testnet`/`.git`,
+    a wrong schema, or a `snapshot_sha256` that does not match the body all return `(None, <reason>)`.
+    """
+    base = discover_state_dir(state_dir)
+    if base is None:
+        return None, R1_STATUS_NO_STATE_DIR
+    path = base / R1_RATE_MAP_FILENAME
+    try:
+        if any(part in _FORBIDDEN_STATE_PARTS for part in path.parts):
+            return None, R1_STATUS_NO_STATE_DIR
+        if path.is_symlink() or not path.is_file():
+            return None, R1_STATUS_ABSENT
+        if path.stat().st_size > _MAX_STATE_JSON_BYTES:
+            return None, R1_STATUS_INVALID_JSON
+        doc = _strict_json_loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None, R1_STATUS_INVALID_JSON
+    if not isinstance(doc, dict) or doc.get("schema") != R1_RATE_MAP_SCHEMA:
+        return None, R1_STATUS_INVALID_SCHEMA
+    if not isinstance(doc.get("borrow_ladder"), list) or not isinstance(doc.get("lend_carry_ladder"), list):
+        return None, R1_STATUS_INVALID_SCHEMA
+    if not _verify_r1_snapshot(doc):
+        return None, R1_STATUS_SHA_MISMATCH
+    return doc, R1_STATUS_LOADED

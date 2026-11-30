@@ -1342,3 +1342,417 @@ def optimize_multi_venue_treasury(
         "aggregate_stressed_margin_coverage_ratio": _json_float(agg_stress_cov, 6),
         "venue_plans": venue_plans,
     }
+
+
+# ================================================================================================
+# Wave 41-E (pure Lane A): R1 USD rate map -> idle-margin yield vs borrowing cost
+# ================================================================================================
+# Exact arithmetic WITHOUT importing `decimal`: this module's import allow-list is pinned by an existing AST audit
+# (`tests/test_margin_yield_optimizer.py`), so the R1 optimizer uses scaled-integer fixed point (1e-9 resolution,
+# Python ints, ROUND_HALF_UP on magnitude). Inputs are exact decimal strings / ints (floats are refused), outputs are
+# exact decimal strings, and no float is ever produced on this path. Reading `state/usd_rate_map.json` is NOT done
+# here (this module performs zero disk I/O); the caller passes the already integrity-verified R1 snapshot dict, e.g.
+# from `apex.desk.intafaced_adapter.load_r1_usd_rate_map()`.
+MARGIN_YIELD_R1_SCHEMA = "apex.margin_yield_r1.v1"
+R1_USD_RATE_MAP_SCHEMA = "apex.usd_rate_map.v1"
+LIQUIDITY_FLOOR_MIN_FRAC = "0.20"  # instant-exit reserve can never be configured below 20 % of idle margin
+DEFAULT_R1_ELIGIBLE_CATEGORIES: Tuple[str, ...] = ("DEFI_LENDING", "YIELD_STABLE")
+#: Conservative stress-haircut placeholders (fraction of principal lost on a depeg), NOT measured venue data.
+DEFAULT_DEPEG_HAIRCUT_FRAC_BY_INSTRUMENT: Dict[str, str] = {
+    "USDC": "0.0050",
+    "USDT": "0.0100",
+    "USDE": "0.0300",
+    "SUSDE": "0.0300",
+}
+
+R1_STATUS_OK = "OK"
+R1_STATUS_NO_RATE_MAP = "NO_R1_RATE_MAP"
+R1_STATUS_INVALID_RATE_MAP = "INVALID_R1_RATE_MAP"
+R1_STATUS_NO_ELIGIBLE_YIELD = "NO_ELIGIBLE_YIELD"
+R1_STATUS_NO_BORROW_RATE = "NO_BORROW_RATE_FOR_HURDLE"
+
+_FX_DIGITS = 9
+_FX_ONE = 10 ** _FX_DIGITS
+_FX_MAX_ABS = 10 ** (_FX_DIGITS + 18)  # |value| <= 1e18
+_BPS_PER_UNIT = 10_000
+_DIGITS = "0123456789"
+
+
+def _fx_round_div(numer: int, denom: int) -> int:
+    """Integer division rounding half away from zero (exact)."""
+    if denom <= 0:
+        raise ValueError("denominator must be positive")
+    sign = -1 if numer < 0 else 1
+    return sign * ((abs(numer) * 2 + denom) // (denom * 2))
+
+
+def _fx_parse(value: Any, name: str) -> int:
+    """Parse an exact decimal (str / int / Decimal-like) into a 1e-9 fixed-point int. Floats and bools are refused."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"{name} must be an exact decimal string or int, got {value!r}")
+    if isinstance(value, int):
+        out = value * _FX_ONE
+        if abs(out) > _FX_MAX_ABS:
+            raise ValueError(f"{name} magnitude out of range")
+        return out
+    if isinstance(value, str) or type(value).__name__ == "Decimal":
+        text = str(value).strip()
+    else:
+        raise ValueError(f"{name} must be an exact decimal string or int, got {type(value).__name__}")
+    if not text:
+        raise ValueError(f"{name} must not be empty")
+    sign = 1
+    if text[0] in "+-":
+        sign = -1 if text[0] == "-" else 1
+        text = text[1:]
+    exp10 = 0
+    low = text.lower()
+    if "e" in low:
+        mant, _, exp_text = low.partition("e")
+        try:
+            exp10 = int(exp_text)
+        except ValueError:
+            raise ValueError(f"{name} is not a finite exact decimal: {value!r}") from None
+        text = mant
+    whole, dot, frac = text.partition(".")
+    if "." in frac or not (whole or frac) or any(ch not in _DIGITS for ch in whole + frac):
+        raise ValueError(f"{name} is not a finite exact decimal: {value!r}")
+    digits = int(whole + frac) if (whole + frac) else 0
+    shift = exp10 - len(frac) + _FX_DIGITS
+    if shift > 60 or shift < -400:
+        raise ValueError(f"{name} exponent out of range")
+    out = digits * (10 ** shift) if shift >= 0 else _fx_round_div(digits, 10 ** (-shift))
+    out *= sign
+    if abs(out) > _FX_MAX_ABS:
+        raise ValueError(f"{name} magnitude out of range")
+    return out
+
+
+def _fx_str(value: int, places: int) -> str:
+    """Exact decimal string with `places` fractional digits, ROUND_HALF_UP on magnitude (-0 normalised to 0)."""
+    unit = 10 ** (_FX_DIGITS - places)
+    mag = (abs(value) + unit // 2) // unit
+    whole, frac = divmod(mag, 10 ** places)
+    text = f"{whole}.{frac:0{places}d}" if places > 0 else str(whole)
+    return ("-" + text) if (value < 0 and mag != 0) else text
+
+
+def _fx_mul(a: int, b: int) -> int:
+    return _fx_round_div(a * b, _FX_ONE)
+
+
+def _fx_floor_cent(value: int) -> int:
+    unit = _FX_ONE // 100
+    return (value // unit) * unit
+
+
+def _fx_ceil_cent(value: int) -> int:
+    unit = _FX_ONE // 100
+    return -((-value) // unit) * unit
+
+
+def _fx_pct_to_bps(pct: int) -> int:
+    return pct * 100  # percent -> basis points (1 % == 100 bp); both are 1e-9 fixed point
+
+
+def _r1_optional_str(row: Mapping[str, Any], key: str) -> Optional[str]:
+    if key not in row:
+        return None
+    raw = row[key]
+    if raw is None:
+        return None
+    if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+        return str(raw)
+    return None
+
+
+def _r1_ladder_rows(rate_map: Mapping[str, Any], key: str) -> List[Mapping[str, Any]]:
+    rows = rate_map[key] if key in rate_map else None
+    if not isinstance(rows, list):
+        raise ValueError(f"R1 rate map ladder {key!r} must be a list")
+    return [r for r in rows if isinstance(r, Mapping)]
+
+
+def _r1_row_ts_ok(row: Mapping[str, Any], now_ms: Optional[int], max_age_ms: int) -> Optional[str]:
+    """None when the row is fresh; otherwise the exclusion reason. Without a caller clock, age is not evaluated."""
+    if now_ms is None:
+        return None
+    ts = row["ts_ms"] if "ts_ms" in row else None
+    if isinstance(ts, bool) or not isinstance(ts, int) or ts < 0:
+        return "INVALID_TS"
+    if ts > now_ms:
+        return "FUTURE_TIMESTAMP"
+    if now_ms - ts > max_age_ms:
+        return "STALE_QUOTE"
+    return None
+
+
+def _r1_empty_result(status: str, idle_fx: int, floor_fx: int, reserve_fx: int, notes: Sequence[str]) -> Dict[str, Any]:
+    return {
+        "schema": MARGIN_YIELD_R1_SCHEMA,
+        "execution_mode": EXECUTION_MODE_DRY_RUN,
+        "status": status,
+        "idle_margin_usd": _fx_str(idle_fx, 2),
+        "liquidity_floor_frac": _fx_str(floor_fx, 4),
+        "instant_exit_reserve_usd": _fx_str(reserve_fx, 2),
+        "deployable_usd": _fx_str(idle_fx - reserve_fx, 2),
+        "allocated_usd": "0.00",
+        "unallocated_instant_usd": _fx_str(idle_fx - reserve_fx, 2),
+        "instant_liquid_usd": _fx_str(idle_fx, 2),
+        "instant_liquid_frac": "1.0000" if idle_fx > 0 else "0.0000",
+        "liquidity_floor_ok": True,
+        "cheapest_borrow": None,
+        "borrow_hurdle_bps": "0.0000",
+        "allocations": [],
+        "excluded": [],
+        "blended_net_carry_bps_on_idle": "0.0000",
+        "blended_net_carry_bps_on_deployed": "0.0000",
+        "annual_net_carry_usd": "0.00",
+        "notes": list(notes),
+        "live_order_capable": False,
+        "orders_submitted": 0,
+    }
+
+
+def optimize_idle_margin_yield_r1(
+    *,
+    idle_margin_usd: Any,
+    usd_rate_map: Optional[Mapping[str, Any]],
+    now_ms: Optional[int] = None,
+    liquidity_floor_frac: Any = LIQUIDITY_FLOOR_MIN_FRAC,
+    max_depeg_haircut_frac: Any = "0.025",
+    depeg_haircut_frac_by_instrument: Optional[Mapping[str, Any]] = None,
+    default_depeg_haircut_frac: Any = "0.020",
+    depeg_amortization_years: Any = "1",
+    outstanding_borrow_usd: Any = "0",
+    desk_borrow_apr_pct: Any = None,
+    min_edge_over_borrow_bps: Any = "0",
+    max_single_venue_frac: Any = "0.50",
+    eligible_categories: Sequence[str] = DEFAULT_R1_ELIGIBLE_CATEGORIES,
+    max_row_age_ms: int = 3_600_000,
+) -> Dict[str, Any]:
+    """Allocate idle MM margin across R1 lend rows by exact net annualised bps carry (dry-run plan only).
+
+    Model (all arithmetic exact fixed point, no floats):
+      * Instant-exit floor: `reserve = ceil_cent(idle * floor)` stays instantly withdrawable; `floor >= 0.20` or ValueError.
+      * Per row: `net_yield_bps = lend_apr_bps - (depeg_haircut_frac * 10000) / depeg_amortization_years`.
+        A row whose haircut exceeds `max_depeg_haircut_frac` is gated out (`DEPEG_HAIRCUT_GATE`).
+      * Borrow hurdle: when `outstanding_borrow_usd > 0`, a row must beat the desk borrow rate (explicit
+        `desk_borrow_apr_pct`, else the cheapest FRESH R1 borrow) by `min_edge_over_borrow_bps`; with no borrow the
+        hurdle is zero and rows only need a positive net yield.
+      * Greedy fill by net yield (deterministic ties: venue, instrument), capped per row by its R1 available liquidity
+        and per venue by `max_single_venue_frac * deployable`, never beyond the deployable amount.
+    The result never claims a yield it did not compute: no rate map -> `NO_R1_RATE_MAP` with zero allocations.
+    """
+    idle_fx = _fx_parse(idle_margin_usd, "idle_margin_usd")
+    if idle_fx < 0:
+        raise ValueError("idle_margin_usd must be >= 0")
+    floor_fx = _fx_parse(liquidity_floor_frac, "liquidity_floor_frac")
+    if floor_fx < _fx_parse(LIQUIDITY_FLOOR_MIN_FRAC, "floor_min"):
+        raise ValueError("liquidity_floor_frac must be >= 0.20: the instant-exit floor cannot be lowered below 20%")
+    if floor_fx > _FX_ONE:
+        raise ValueError("liquidity_floor_frac must be <= 1")
+    if isinstance(max_row_age_ms, bool) or not isinstance(max_row_age_ms, int) or max_row_age_ms < 0:
+        raise ValueError("max_row_age_ms must be a non-negative int")
+    if now_ms is not None and (isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0):
+        raise ValueError("now_ms must be a non-negative int or None")
+    max_depeg_fx = _fx_parse(max_depeg_haircut_frac, "max_depeg_haircut_frac")
+    default_haircut_fx = _fx_parse(default_depeg_haircut_frac, "default_depeg_haircut_frac")
+    years_fx = _fx_parse(depeg_amortization_years, "depeg_amortization_years")
+    if years_fx <= 0:
+        raise ValueError("depeg_amortization_years must be > 0")
+    borrow_usd_fx = _fx_parse(outstanding_borrow_usd, "outstanding_borrow_usd")
+    if borrow_usd_fx < 0:
+        raise ValueError("outstanding_borrow_usd must be >= 0")
+    min_edge_fx = _fx_parse(min_edge_over_borrow_bps, "min_edge_over_borrow_bps")
+    venue_cap_frac_fx = _fx_parse(max_single_venue_frac, "max_single_venue_frac")
+    if venue_cap_frac_fx <= 0 or venue_cap_frac_fx > _FX_ONE:
+        raise ValueError("max_single_venue_frac must be in (0, 1]")
+    haircut_table: Dict[str, int] = {
+        k: _fx_parse(v, f"depeg_haircut[{k}]") for k, v in DEFAULT_DEPEG_HAIRCUT_FRAC_BY_INSTRUMENT.items()
+    }
+    if depeg_haircut_frac_by_instrument is not None:
+        for k, v in depeg_haircut_frac_by_instrument.items():
+            haircut_table[str(k).strip().upper()] = _fx_parse(v, f"depeg_haircut[{k}]")
+    for k, v in haircut_table.items():
+        if v < 0 or v >= _FX_ONE:
+            raise ValueError(f"depeg haircut for {k} must be in [0, 1)")
+    if default_haircut_fx < 0 or default_haircut_fx >= _FX_ONE:
+        raise ValueError("default_depeg_haircut_frac must be in [0, 1)")
+    categories = tuple(str(c) for c in eligible_categories)
+
+    reserve_fx = min(idle_fx, _fx_ceil_cent(_fx_mul(idle_fx, floor_fx)))
+    deployable_fx = idle_fx - reserve_fx
+
+    if usd_rate_map is None:
+        return _r1_empty_result(R1_STATUS_NO_RATE_MAP, idle_fx, floor_fx, reserve_fx,
+                                ["no R1 USD rate map supplied: no yield is claimed"])
+    try:
+        if not isinstance(usd_rate_map, Mapping) or "schema" not in usd_rate_map \
+                or usd_rate_map["schema"] != R1_USD_RATE_MAP_SCHEMA:
+            raise ValueError("R1 rate map schema mismatch")
+        lend_rows = _r1_ladder_rows(usd_rate_map, "lend_carry_ladder")
+        borrow_rows = _r1_ladder_rows(usd_rate_map, "borrow_ladder")
+    except ValueError as exc:
+        return _r1_empty_result(R1_STATUS_INVALID_RATE_MAP, idle_fx, floor_fx, reserve_fx, [str(exc)])
+
+    excluded: List[Dict[str, str]] = []
+
+    # Cheapest FRESH borrow in the R1 map (do not trust ladder ordering).
+    borrow_cands: List[Tuple[int, str, str, str]] = []  # (apr_bps, venue, instrument, category)
+    for row in borrow_rows:
+        apr_text = _r1_optional_str(row, "effective_borrow_apr_pct")
+        if apr_text is None or _r1_row_ts_ok(row, now_ms, max_row_age_ms) is not None:
+            continue
+        try:
+            apr_bps = _fx_pct_to_bps(_fx_parse(apr_text, "effective_borrow_apr_pct"))
+        except ValueError:
+            continue
+        borrow_cands.append((
+            apr_bps,
+            str(row["venue"]) if "venue" in row else "",
+            str(row["instrument"]) if "instrument" in row else "",
+            str(row["category"]) if "category" in row else "",
+        ))
+    cheapest: Optional[Tuple[int, str, str, str]] = min(borrow_cands) if borrow_cands else None
+    cheapest_block: Optional[Dict[str, Any]] = None
+    if cheapest is not None:
+        cheapest_block = {
+            "venue": cheapest[1],
+            "instrument": cheapest[2],
+            "category": cheapest[3],
+            "effective_borrow_apr_bps": _fx_str(cheapest[0], 4),
+        }
+
+    hurdle_bps = 0
+    if borrow_usd_fx > 0:
+        if desk_borrow_apr_pct is not None:
+            hurdle_bps = _fx_pct_to_bps(_fx_parse(desk_borrow_apr_pct, "desk_borrow_apr_pct"))
+        elif cheapest is not None:
+            hurdle_bps = cheapest[0]
+        else:
+            out = _r1_empty_result(R1_STATUS_NO_BORROW_RATE, idle_fx, floor_fx, reserve_fx,
+                                   ["outstanding borrow exists but no fresh borrow rate: fail closed, nothing deployed"])
+            out["unallocated_instant_usd"] = _fx_str(deployable_fx, 2)
+            return out
+
+    candidates: List[Dict[str, Any]] = []
+    for row in lend_rows:
+        venue = str(row["venue"]) if "venue" in row else ""
+        instrument = str(row["instrument"]) if "instrument" in row else ""
+        category = str(row["category"]) if "category" in row else ""
+        label = {"venue": venue, "instrument": instrument, "category": category}
+        if category not in categories:
+            excluded.append({**label, "reason": "CATEGORY_NOT_IDLE_MARGIN_ELIGIBLE"})
+            continue
+        stale = _r1_row_ts_ok(row, now_ms, max_row_age_ms)
+        if stale is not None:
+            excluded.append({**label, "reason": stale})
+            continue
+        lend_text = _r1_optional_str(row, "effective_lend_carry_apr_pct")
+        avail_text = _r1_optional_str(row, "available_liquidity_usd")
+        if lend_text is None or avail_text is None:
+            excluded.append({**label, "reason": "MISSING_LEND_RATE_OR_LIQUIDITY"})
+            continue
+        try:
+            lend_bps = _fx_pct_to_bps(_fx_parse(lend_text, "effective_lend_carry_apr_pct"))
+            avail_fx = _fx_parse(avail_text, "available_liquidity_usd")
+        except ValueError:
+            excluded.append({**label, "reason": "UNPARSEABLE_RATE_OR_LIQUIDITY"})
+            continue
+        hkey = instrument.strip().upper()
+        haircut_fx = haircut_table[hkey] if hkey in haircut_table else default_haircut_fx
+        if haircut_fx > max_depeg_fx:
+            excluded.append({**label, "reason": "DEPEG_HAIRCUT_GATE", "depeg_haircut_frac": _fx_str(haircut_fx, 4)})
+            continue
+        haircut_charge_bps = _fx_round_div(haircut_fx * _BPS_PER_UNIT * _FX_ONE, years_fx)
+        net_bps = lend_bps - haircut_charge_bps
+        if net_bps <= 0:
+            excluded.append({**label, "reason": "NET_CARRY_NON_POSITIVE", "net_carry_bps": _fx_str(net_bps, 4)})
+            continue
+        if borrow_usd_fx > 0 and net_bps - hurdle_bps < min_edge_fx:
+            excluded.append({**label, "reason": "BELOW_BORROW_HURDLE", "net_carry_bps": _fx_str(net_bps, 4)})
+            continue
+        if avail_fx <= 0:
+            excluded.append({**label, "reason": "NO_AVAILABLE_LIQUIDITY"})
+            continue
+        candidates.append({
+            **label, "net_bps": net_bps, "lend_bps": lend_bps, "haircut_fx": haircut_fx,
+            "haircut_charge_bps": haircut_charge_bps, "avail_fx": avail_fx,
+            "exit_class": "REDEEMABLE_SAME_DAY" if category == "DEFI_LENDING" else "REDEMPTION_LAG",
+            "tenor_label": str(row["tenor_label"]) if "tenor_label" in row else "",
+        })
+
+    candidates.sort(key=lambda c: (-c["net_bps"], c["venue"], c["instrument"]))
+    venue_cap_fx = _fx_floor_cent(_fx_mul(deployable_fx, venue_cap_frac_fx))
+    remaining_fx = deployable_fx
+    venue_used: Dict[str, int] = {}
+    allocations: List[Dict[str, Any]] = []
+    total_alloc_fx = 0
+    annual_fx = 0
+    for cand in candidates:
+        if remaining_fx <= 0:
+            break
+        used = venue_used[cand["venue"]] if cand["venue"] in venue_used else 0
+        take = min(remaining_fx, _fx_floor_cent(cand["avail_fx"]), venue_cap_fx - used)
+        take = _fx_floor_cent(take)
+        if take <= 0:
+            continue
+        venue_used[cand["venue"]] = used + take
+        remaining_fx -= take
+        total_alloc_fx += take
+        annual = _fx_round_div(take * cand["net_bps"], _BPS_PER_UNIT * _FX_ONE)
+        annual_fx += annual
+        row_out: Dict[str, Any] = {
+            "venue": cand["venue"],
+            "instrument": cand["instrument"],
+            "category": cand["category"],
+            "tenor_label": cand["tenor_label"],
+            "allocation_usd": _fx_str(take, 2),
+            "gross_lend_apr_bps": _fx_str(cand["lend_bps"], 4),
+            "depeg_haircut_frac": _fx_str(cand["haircut_fx"], 4),
+            "depeg_haircut_charge_bps": _fx_str(cand["haircut_charge_bps"], 4),
+            "net_annualized_carry_bps": _fx_str(cand["net_bps"], 4),
+            "annual_net_carry_usd": _fx_str(annual, 2),
+            "exit_class": cand["exit_class"],
+            "dry_run_only": True,
+        }
+        if cheapest is not None:
+            row_out["carry_over_cheapest_borrow_bps"] = _fx_str(cand["net_bps"] - cheapest[0], 4)
+        allocations.append(row_out)
+
+    instant_fx = idle_fx - total_alloc_fx
+    instant_frac_fx = _fx_round_div(instant_fx * _FX_ONE, idle_fx) if idle_fx > 0 else 0
+    blended_idle = _fx_round_div(annual_fx * _BPS_PER_UNIT * _FX_ONE, idle_fx) if idle_fx > 0 else 0
+    blended_deployed = _fx_round_div(annual_fx * _BPS_PER_UNIT * _FX_ONE, total_alloc_fx) if total_alloc_fx > 0 else 0
+
+    status = R1_STATUS_OK if allocations else R1_STATUS_NO_ELIGIBLE_YIELD
+    notes: List[str] = []
+    if now_ms is None:
+        notes.append("no caller clock: R1 row freshness was NOT evaluated")
+    if not allocations:
+        notes.append("no row passed the depeg, net-carry, borrow-hurdle and liquidity gates")
+    return {
+        "schema": MARGIN_YIELD_R1_SCHEMA,
+        "execution_mode": EXECUTION_MODE_DRY_RUN,
+        "status": status,
+        "idle_margin_usd": _fx_str(idle_fx, 2),
+        "liquidity_floor_frac": _fx_str(floor_fx, 4),
+        "instant_exit_reserve_usd": _fx_str(reserve_fx, 2),
+        "deployable_usd": _fx_str(deployable_fx, 2),
+        "allocated_usd": _fx_str(total_alloc_fx, 2),
+        "unallocated_instant_usd": _fx_str(remaining_fx, 2),
+        "instant_liquid_usd": _fx_str(instant_fx, 2),
+        "instant_liquid_frac": _fx_str(instant_frac_fx, 4),
+        "liquidity_floor_ok": instant_fx >= reserve_fx and (idle_fx == 0 or instant_frac_fx >= floor_fx),
+        "cheapest_borrow": cheapest_block,
+        "borrow_hurdle_bps": _fx_str(hurdle_bps, 4),
+        "allocations": allocations,
+        "excluded": excluded,
+        "blended_net_carry_bps_on_idle": _fx_str(blended_idle, 4),
+        "blended_net_carry_bps_on_deployed": _fx_str(blended_deployed, 4),
+        "annual_net_carry_usd": _fx_str(annual_fx, 2),
+        "notes": notes,
+        "live_order_capable": False,
+        "orders_submitted": 0,
+    }
