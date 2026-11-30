@@ -47,10 +47,17 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+
+PAPER_SHADOW_ONLY: bool = True
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+WAVE33_INFRA_UPGRADED: bool = True
 
 from apex.risk_guardrails import enforce_carry_net_caps
 
@@ -238,4 +245,254 @@ def summarize(bt: pd.DataFrame) -> dict:
         "ann_turnover": round(float(bt["turnover"].mean()) * 365.0, 2),
         "total_funding": round(float(bt["funding_pnl"].sum()), 5),
         "total_cost": round(float(bt["cost"].sum()), 5),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wave 33-D: Native Institutional Infrastructure Overlay
+#   BOCPD Persistence-Break Detection + H5/H6 Venue Clock Alignment + O4 Veto
+# ---------------------------------------------------------------------------
+
+_W33_CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
+_W33_D0 = Decimal("0")
+_W33_D1 = Decimal("1")
+_W33_HOURS_PER_YEAR = Decimal("8760")
+_W33_Q4 = Decimal("0.0001")
+_W33_Q6 = Decimal("0.000001")
+
+_W33_BOCPD_WATCH_PROB = Decimal("0.20")
+_W33_BOCPD_BREAK_PROB = Decimal("0.45")
+_W33_H5_SETTLEMENT_WINDOW_MIN = 45
+_W33_O4_VETO_SCORE = Decimal("0.70")
+_W33_VALID_CLOCK_HOURS = (1, 4, 8)
+_W33_RISK_REDUCTION_INTENTS = frozenset({
+    "REDUCE_ONLY",
+    "HALT",
+    "FLATTEN",
+    "EMERGENCY_CLOSE",
+    "STOP_EXIT",
+    "CLOSE",
+    "DELEVER",
+    "RISK_REDUCTION",
+})
+
+
+def _w33_dec(
+    value: Any,
+    name: str,
+    *,
+    allow_negative: bool = False,
+    allow_zero: bool = True,
+) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (int, np.integer)):
+        dec = Decimal(int(value))
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty")
+        try:
+            dec = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid Decimal: {value!r}") from exc
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        dec = Decimal(repr(fv))
+    else:
+        raise ValueError(f"{name} has unsupported numeric type {type(value).__name__}")
+    if not dec.is_finite():
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if not allow_negative and dec < _W33_D0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    if not allow_zero and dec == _W33_D0:
+        raise ValueError(f"{name} must be non-zero, got {value!r}")
+    return _W33_D0 if dec == _W33_D0 else dec
+
+
+def _w33_dec_str(val: Decimal, q: Decimal = _W33_Q6) -> str:
+    with localcontext(_W33_CTX):
+        qv = val.quantize(q, rounding=ROUND_HALF_EVEN)
+    if qv == _W33_D0:
+        return "0"
+    s = format(qv, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
+
+
+def _w33_check_clock(
+    telemetry_ts_ms: Optional[int],
+    now_ms: Optional[int],
+    max_age_ms: int,
+) -> Tuple[bool, Optional[int], str]:
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    if telemetry_ts_ms is None and now_ms is None:
+        return True, None, "CLOCK_NOT_SUPPLIED"
+    if telemetry_ts_ms is None or now_ms is None:
+        return False, None, "INCOMPLETE_TELEMETRY_CLOCK"
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+        raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+    age_ms = now_ms - telemetry_ts_ms
+    if age_ms < 0:
+        return False, age_ms, "FUTURE_TELEMETRY_FAIL_CLOSED"
+    if age_ms > max_age_ms:
+        return False, age_ms, "STALE_TELEMETRY_FAIL_CLOSED"
+    return True, age_ms, "FRESH"
+
+
+def apply_wave33_infra_overlay(
+    *,
+    coin: str,
+    side: int,
+    base_notional_usd: Any = Decimal("10000"),
+    fir_score: Any = Decimal("1.5"),
+    funding_consistency: Any = Decimal("0.85"),
+    bocpd_changepoint_prob: Any = Decimal("0.05"),
+    bocpd_run_length_bars: Any = Decimal("48"),
+    persistence_break_threshold: Any = _W33_BOCPD_BREAK_PROB,
+    hl_funding_1h_bps: Any = Decimal("1.5"),
+    cex_funding_interval_bps: Any = Decimal("10.0"),
+    cex_clock_hours: int = 8,
+    minutes_to_cex_settlement: int = 120,
+    o4_manipulation_veto: bool = False,
+    o4_manipulation_score: Any = Decimal("0"),
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 3_600_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 33-D native infrastructure overlay for `funding_persistence`.
+
+    Enforces:
+      - Online BOCPD funding-persistence break detection & transition throttling
+      - H5/H6 exact venue settlement-clock annualization alignment (1h HL vs 4h/8h CEX)
+      - O4 manipulation radar veto & unconditional risk-reduction immunity
+    """
+    if live is not False:
+        raise PermissionError("PAPER_SHADOW_ONLY: funding_persistence refuses live=True")
+    if not isinstance(reduce_only, bool) or not isinstance(o4_manipulation_veto, bool):
+        raise ValueError("reduce_only and o4_manipulation_veto must be bool")
+    sym = str(coin or "").strip().upper()
+    if not sym:
+        raise ValueError("coin must be a non-empty string")
+    if isinstance(side, bool) or side not in (1, -1):
+        raise ValueError(f"side must be +1 or -1, got {side!r}")
+    if isinstance(cex_clock_hours, bool) or cex_clock_hours not in _W33_VALID_CLOCK_HOURS:
+        raise ValueError(f"cex_clock_hours must be in {_W33_VALID_CLOCK_HOURS}, got {cex_clock_hours!r}")
+    if isinstance(minutes_to_cex_settlement, bool) or not isinstance(minutes_to_cex_settlement, int) or minutes_to_cex_settlement < 0:
+        raise ValueError(f"minutes_to_cex_settlement must be non-negative int, got {minutes_to_cex_settlement!r}")
+
+    notional = _w33_dec(base_notional_usd, "base_notional_usd", allow_negative=False)
+    fir_d = _w33_dec(fir_score, "fir_score", allow_negative=True)
+    cons_d = _w33_dec(funding_consistency, "funding_consistency", allow_negative=False)
+    if cons_d > _W33_D1:
+        raise ValueError(f"funding_consistency must be in [0, 1], got {cons_d!r}")
+    cp_prob = _w33_dec(bocpd_changepoint_prob, "bocpd_changepoint_prob", allow_negative=False)
+    if cp_prob > _W33_D1:
+        raise ValueError(f"bocpd_changepoint_prob must be in [0, 1], got {cp_prob!r}")
+    run_len = _w33_dec(bocpd_run_length_bars, "bocpd_run_length_bars", allow_negative=False)
+    break_th = _w33_dec(persistence_break_threshold, "persistence_break_threshold", allow_negative=False, allow_zero=False)
+    if break_th > _W33_D1:
+        raise ValueError(f"persistence_break_threshold must be in (0, 1], got {break_th!r}")
+    hl_1h = _w33_dec(hl_funding_1h_bps, "hl_funding_1h_bps", allow_negative=True)
+    cex_int = _w33_dec(cex_funding_interval_bps, "cex_funding_interval_bps", allow_negative=True)
+    o4_score = _w33_dec(o4_manipulation_score, "o4_manipulation_score", allow_negative=False)
+    if o4_score > _W33_D1:
+        raise ValueError(f"o4_manipulation_score must be in [0, 1], got {o4_score!r}")
+
+    is_fresh, age_ms, clock_status = _w33_check_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in _W33_RISK_REDUCTION_INTENTS)
+
+    with localcontext(_W33_CTX):
+        hl_ann_bps = hl_1h * _W33_HOURS_PER_YEAR
+        cex_ann_bps = cex_int * (_W33_HOURS_PER_YEAR / Decimal(cex_clock_hours))
+        clock_aligned_spread_ann_bps = hl_ann_bps - cex_ann_bps
+        # Signed carry earned by `side` on HL (positive funding => short receives => -side * hl_ann_bps)
+        expected_hl_carry_ann_bps = (-Decimal(side)) * hl_ann_bps
+
+        if cp_prob >= break_th:
+            bocpd_state = "PERSISTENCE_BREAK"
+            bocpd_mult = _W33_D0
+        elif cp_prob >= _W33_BOCPD_WATCH_PROB:
+            bocpd_state = "TRANSITION_WATCH"
+            bocpd_mult = Decimal("0.50")
+        else:
+            bocpd_state = "STABLE_PERSISTENT"
+            bocpd_mult = _W33_D1
+
+    h5_window = bool(minutes_to_cex_settlement <= _W33_H5_SETTLEMENT_WINDOW_MIN)
+    h6_mismatch = bool(cex_clock_hours != 1)
+    o4_triggered = bool(o4_manipulation_veto or o4_score >= _W33_O4_VETO_SCORE)
+
+    raw_vetoes: List[str] = []
+    if not is_fresh:
+        raw_vetoes.append(clock_status)
+    if o4_triggered:
+        raw_vetoes.append("O4_MANIPULATION_SELF_DEFENCE")
+    if bocpd_state == "PERSISTENCE_BREAK":
+        raw_vetoes.append("BOCPD_FUNDING_PERSISTENCE_BREAK")
+    if expected_hl_carry_ann_bps <= _W33_D0 and not h5_window:
+        raw_vetoes.append("FUNDING_DIRECTION_MISALIGNED")
+
+    if risk_red:
+        allowed = True
+        eff_mult = _W33_D1
+        veto_reasons: List[str] = []
+        bypassed_vetoes = list(raw_vetoes)
+        action = f"ALLOW_{intent}"
+    else:
+        allowed = len(raw_vetoes) == 0
+        eff_mult = bocpd_mult if allowed else _W33_D0
+        veto_reasons = list(raw_vetoes)
+        bypassed_vetoes = []
+        action = "ALLOW_PERSISTENT_CARRY_ENTRY" if allowed else "BLOCKED_ENTRY"
+
+    with localcontext(_W33_CTX):
+        eff_notional = notional * eff_mult
+
+    return {
+        "strategy": "funding_persistence",
+        "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "coin": sym,
+        "side": int(side),
+        "order_intent": intent,
+        "reduce_only": risk_red,
+        "risk_reduction_bypass": risk_red,
+        "allowed": allowed,
+        "action": action,
+        "fir_score": _w33_dec_str(fir_d, _W33_Q4),
+        "funding_consistency": _w33_dec_str(cons_d, _W33_Q4),
+        "bocpd_state": bocpd_state,
+        "bocpd_changepoint_prob": _w33_dec_str(cp_prob, _W33_Q4),
+        "bocpd_run_length_bars": _w33_dec_str(run_len, _W33_Q4),
+        "hl_funding_ann_bps": _w33_dec_str(hl_ann_bps, _W33_Q4),
+        "cex_funding_ann_bps": _w33_dec_str(cex_ann_bps, _W33_Q4),
+        "clock_aligned_spread_ann_bps": _w33_dec_str(clock_aligned_spread_ann_bps, _W33_Q4),
+        "expected_hl_carry_ann_bps": _w33_dec_str(expected_hl_carry_ann_bps, _W33_Q4),
+        "cex_clock_hours": int(cex_clock_hours),
+        "h5_settlement_window_active": h5_window,
+        "h6_schedule_mismatch_active": h6_mismatch,
+        "o4_veto_active": o4_triggered,
+        "effective_size_mult": _w33_dec_str(eff_mult, _W33_Q4),
+        "base_notional_usd": _w33_dec_str(notional, _W33_Q4),
+        "effective_notional_usd": _w33_dec_str(eff_notional, _W33_Q4),
+        "telemetry_fresh": is_fresh,
+        "telemetry_age_ms": age_ms,
+        "clock_status": clock_status,
+        "veto_reasons": veto_reasons,
+        "bypassed_vetoes": bypassed_vetoes,
     }

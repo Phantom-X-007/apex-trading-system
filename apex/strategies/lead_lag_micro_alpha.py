@@ -35,6 +35,12 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Uni
 
 import numpy as np
 
+PAPER_SHADOW_ONLY: bool = True
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+WAVE33_INFRA_UPGRADED: bool = True
+
 # ---------------------------------------------------------------------------
 # Venue microstructure constants (docs/GROUND_TRUTH.md §1.1, §1.2)
 # ---------------------------------------------------------------------------
@@ -1620,7 +1626,332 @@ def simulate_latency_frontier(
     }
 
 
+# ---------------------------------------------------------------------------
+# Wave 33-D: Native Institutional Infrastructure Overlay
+#   HL Cancel-Priority ALO Free-Cancel Option + HIP-3 Growth Mode 90% Fee-Cut
+#   Net Breakeven Flip + VPIN Toxicity Guard
+# ---------------------------------------------------------------------------
+
+_W33_RISK_REDUCTION_INTENTS = frozenset({
+    "REDUCE_ONLY",
+    "HALT",
+    "FLATTEN",
+    "EMERGENCY_CLOSE",
+    "STOP_EXIT",
+    "CLOSE",
+    "DELEVER",
+    "RISK_REDUCTION",
+})
+
+
+def _w33_rat_norm(num: int, den: int) -> Tuple[int, int]:
+    if den == 0:
+        raise ValueError("Zero denominator in exact rational arithmetic")
+    if den < 0:
+        num, den = -num, -den
+    if num == 0:
+        return 0, 1
+    g = math.gcd(abs(num), den)
+    return num // g, den // g
+
+
+def _w33_parse_dec_str(raw: str, name: str) -> Tuple[int, int]:
+    s = raw.strip()
+    if not s:
+        raise ValueError(f"{name} cannot be empty")
+    if s.lower() in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    sign = -1 if s[0] == "-" else 1
+    if s[0] in "+-":
+        s = s[1:]
+    if not s:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    exp = 0
+    if "e" in s or "E" in s:
+        idx = s.lower().find("e")
+        mant, exp_s = s[:idx], s[idx + 1 :]
+        try:
+            exp = int(exp_s)
+        except ValueError as exc:
+            raise ValueError(f"{name} has invalid exponent: {raw!r}") from exc
+    else:
+        mant = s
+    if mant.count(".") > 1:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    int_p, frac_p = mant.split(".", 1) if "." in mant else (mant, "")
+    digits = int_p + frac_p
+    if not digits or not digits.isdigit():
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    scale_exp = exp - len(frac_p)
+    num = sign * int(digits)
+    if scale_exp >= 0:
+        return _w33_rat_norm(num * (10**scale_exp), 1)
+    return _w33_rat_norm(num, 10 ** (-scale_exp))
+
+
+def _w33_parse_rat(
+    value: Any,
+    name: str,
+    *,
+    allow_negative: bool = False,
+    allow_zero: bool = True,
+) -> Tuple[int, int]:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        num, den = int(value), 1
+    elif hasattr(value, "is_finite") and hasattr(value, "as_integer_ratio"):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = value.as_integer_ratio()
+    elif isinstance(value, str):
+        num, den = _w33_parse_dec_str(value, name)
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = _w33_parse_dec_str(repr(fv), name)
+    else:
+        raise ValueError(f"{name} has unsupported numeric type {type(value).__name__}")
+    num, den = _w33_rat_norm(num, den)
+    if not allow_negative and num < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    if not allow_zero and num == 0:
+        raise ValueError(f"{name} must be non-zero, got {value!r}")
+    return num, den
+
+
+def _w33_rat_add(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[1] + b[0] * a[1], a[1] * b[1])
+
+
+def _w33_rat_sub(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[1] - b[0] * a[1], a[1] * b[1])
+
+
+def _w33_rat_mul(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[0], a[1] * b[1])
+
+
+def _w33_rat_cmp(a: Tuple[int, int], b: Tuple[int, int]) -> int:
+    lhs = a[0] * b[1]
+    rhs = b[0] * a[1]
+    return -1 if lhs < rhs else (1 if lhs > rhs else 0)
+
+
+def _w33_rat_str(r: Tuple[int, int], places: int = 4) -> str:
+    num, den = r
+    neg = num < 0
+    abs_n = abs(num)
+    scale = 10**places
+    q, rem = divmod(abs_n * scale, den)
+    if 2 * rem > den or (2 * rem == den and (q % 2 == 1)):
+        q += 1
+    if q == 0:
+        return "0"
+    whole, frac = divmod(q, scale)
+    prefix = "-" if neg else ""
+    if places == 0 or frac == 0:
+        return f"{prefix}{whole}"
+    return f"{prefix}{whole}.{str(frac).rjust(places, '0').rstrip('0')}"
+
+
+def _w33_check_clock(
+    telemetry_ts_ms: Optional[int],
+    now_ms: Optional[int],
+    max_age_ms: int,
+) -> Tuple[bool, Optional[int], str]:
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    if telemetry_ts_ms is None and now_ms is None:
+        return True, None, "CLOCK_NOT_SUPPLIED"
+    if telemetry_ts_ms is None or now_ms is None:
+        return False, None, "INCOMPLETE_TELEMETRY_CLOCK"
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+        raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+    age_ms = now_ms - telemetry_ts_ms
+    if age_ms < 0:
+        return False, age_ms, "FUTURE_TELEMETRY_FAIL_CLOSED"
+    if age_ms > max_age_ms:
+        return False, age_ms, "STALE_TELEMETRY_FAIL_CLOSED"
+    return True, age_ms, "FRESH"
+
+
+def apply_wave33_infra_overlay(
+    *,
+    gross_dislocation_bps: Any,
+    quoted_half_spread_bps: Any = "1.5",
+    base_notional_usd: Any = "10000",
+    tokyo_rtt_ms: Any = "8.0",
+    post_only_alo: bool = True,
+    cancel_priority_shield_frac: Any = "0.75",
+    raw_toxic_adverse_bps: Any = "5.5",
+    inventory_hedge_cost_bps: Any = "1.0",
+    is_hip3_market: bool = True,
+    hip3_growth_mode_enabled: bool = True,
+    use_maker: bool = True,
+    vpin_score: Any = "0.35",
+    vpin_warn_threshold: Any = "0.65",
+    vpin_halt_threshold: Any = "0.80",
+    min_net_bps: Any = "0.5",
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 33-D native infrastructure overlay for `lead_lag_micro_alpha`.
+
+    Enforces:
+      - HL same-block Cancel-Priority ALO free-cancel option (RTT <= 40 ms)
+      - HIP-3 Growth Mode 90% fee-cut (0.3/0.9 bp vs 3.0/9.0 bp) net breakeven flip tracking
+      - VPIN order-flow toxicity guard (throttle at >= 0.65, hard quote-pull veto at >= 0.80)
+      - Unconditional risk-reduction immunity (`reduce_only`, `HALT`, `FLATTEN`)
+    """
+    if live is not False:
+        raise PermissionError("PAPER_SHADOW_ONLY: lead_lag_micro_alpha refuses live=True")
+    for bval, bname in (
+        (reduce_only, "reduce_only"),
+        (post_only_alo, "post_only_alo"),
+        (is_hip3_market, "is_hip3_market"),
+        (hip3_growth_mode_enabled, "hip3_growth_mode_enabled"),
+        (use_maker, "use_maker"),
+    ):
+        if not isinstance(bval, bool):
+            raise ValueError(f"{bname} must be bool, got {bval!r}")
+
+    disloc_r = _w33_parse_rat(gross_dislocation_bps, "gross_dislocation_bps", allow_negative=False)
+    half_spd_r = _w33_parse_rat(quoted_half_spread_bps, "quoted_half_spread_bps", allow_negative=False)
+    notional_r = _w33_parse_rat(base_notional_usd, "base_notional_usd", allow_negative=False)
+    rtt_r = _w33_parse_rat(tokyo_rtt_ms, "tokyo_rtt_ms", allow_negative=False, allow_zero=False)
+    shield_r = _w33_parse_rat(cancel_priority_shield_frac, "cancel_priority_shield_frac", allow_negative=False)
+    if _w33_rat_cmp(shield_r, (9, 10)) > 0:
+        raise ValueError("cancel_priority_shield_frac must be <= 0.90")
+    toxic_r = _w33_parse_rat(raw_toxic_adverse_bps, "raw_toxic_adverse_bps", allow_negative=False)
+    inv_r = _w33_parse_rat(inventory_hedge_cost_bps, "inventory_hedge_cost_bps", allow_negative=False)
+    vpin_r = _w33_parse_rat(vpin_score, "vpin_score", allow_negative=False)
+    vpin_warn_r = _w33_parse_rat(vpin_warn_threshold, "vpin_warn_threshold", allow_negative=False)
+    vpin_halt_r = _w33_parse_rat(vpin_halt_threshold, "vpin_halt_threshold", allow_negative=False)
+    if _w33_rat_cmp(vpin_r, (1, 1)) > 0 or _w33_rat_cmp(vpin_halt_r, (1, 1)) > 0:
+        raise ValueError("VPIN score and thresholds must lie in [0, 1]")
+    if _w33_rat_cmp(vpin_warn_r, vpin_halt_r) > 0:
+        raise ValueError("vpin_warn_threshold cannot exceed vpin_halt_threshold")
+    hurdle_r = _w33_parse_rat(min_net_bps, "min_net_bps", allow_negative=False)
+
+    is_fresh, age_ms, clock_status = _w33_check_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in _W33_RISK_REDUCTION_INTENTS)
+
+    rtt_within_window = _w33_rat_cmp(rtt_r, (40, 1)) <= 0
+    cancel_priority_active = bool(post_only_alo and rtt_within_window)
+    eff_shield_r = shield_r if cancel_priority_active else (0, 1)
+    residual_adverse_r = _w33_rat_mul(toxic_r, _w33_rat_sub((1, 1), eff_shield_r))
+
+    # Fee schedules: exact rational bps (per side -> x2 round-trip)
+    if is_hip3_market:
+        std_side_r = (3, 1) if use_maker else (9, 1)
+        eff_side_r = ((3, 10) if use_maker else (9, 10)) if hip3_growth_mode_enabled else std_side_r
+    else:
+        std_side_r = (3, 2) if use_maker else (9, 2)
+        eff_side_r = std_side_r
+
+    std_rt_fee_r = _w33_rat_mul((2, 1), std_side_r)
+    eff_rt_fee_r = _w33_rat_mul((2, 1), eff_side_r)
+    fee_cut_savings_rt_r = _w33_rat_sub(std_rt_fee_r, eff_rt_fee_r)
+
+    gross_total_r = _w33_rat_add(disloc_r, half_spd_r if use_maker else (0, 1))
+    std_cost_r = _w33_rat_add(_w33_rat_add(std_rt_fee_r, residual_adverse_r), inv_r)
+    eff_cost_r = _w33_rat_add(_w33_rat_add(eff_rt_fee_r, residual_adverse_r), inv_r)
+    std_net_r = _w33_rat_sub(gross_total_r, std_cost_r)
+    eff_net_r = _w33_rat_sub(gross_total_r, eff_cost_r)
+    breakeven_flipped = bool(
+        is_hip3_market and hip3_growth_mode_enabled and std_net_r[0] <= 0 and eff_net_r[0] > 0
+    )
+
+    if _w33_rat_cmp(vpin_r, vpin_halt_r) >= 0:
+        vpin_regime = "TOXIC_HALT"
+        vpin_mult_r = (0, 1)
+        quote_pull = True
+    elif _w33_rat_cmp(vpin_r, vpin_warn_r) >= 0:
+        vpin_regime = "ELEVATED_TOXICITY"
+        vpin_mult_r = (2, 5)
+        quote_pull = False
+    else:
+        vpin_regime = "BENIGN"
+        vpin_mult_r = (1, 1)
+        quote_pull = False
+
+    raw_vetoes: List[str] = []
+    if not is_fresh:
+        raw_vetoes.append(clock_status)
+    if post_only_alo and not rtt_within_window:
+        raw_vetoes.append("CANCEL_PRIORITY_RTT_EXCEEDED")
+    if vpin_regime == "TOXIC_HALT":
+        raw_vetoes.append("VPIN_TOXICITY_HARD_VETO")
+    if _w33_rat_cmp(eff_net_r, hurdle_r) < 0:
+        raw_vetoes.append("LEAD_LAG_NET_EDGE_BELOW_HURDLE")
+
+    if risk_red:
+        allowed = True
+        eff_mult_r = (1, 1)
+        veto_reasons: List[str] = []
+        bypassed_vetoes = list(raw_vetoes)
+        action = f"ALLOW_{intent}"
+    else:
+        allowed = len(raw_vetoes) == 0
+        eff_mult_r = vpin_mult_r if allowed else (0, 1)
+        veto_reasons = list(raw_vetoes)
+        bypassed_vetoes = []
+        action = "ALLOW_CANCEL_PRIORITY_MICRO_ALPHA" if allowed else "BLOCKED_ENTRY"
+
+    eff_notional_r = _w33_rat_mul(notional_r, eff_mult_r)
+
+    return {
+        "strategy": "lead_lag_micro_alpha",
+        "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "order_intent": intent,
+        "reduce_only": risk_red,
+        "risk_reduction_bypass": risk_red,
+        "allowed": allowed,
+        "action": action,
+        "cancel_priority_active": cancel_priority_active,
+        "tokyo_rtt_ms": _w33_rat_str(rtt_r, 4),
+        "is_hip3_market": is_hip3_market,
+        "hip3_growth_mode_enabled": hip3_growth_mode_enabled,
+        "standard_rt_fee_bps": _w33_rat_str(std_rt_fee_r, 4),
+        "effective_rt_fee_bps": _w33_rat_str(eff_rt_fee_r, 4),
+        "fee_cut_savings_rt_bps": _w33_rat_str(fee_cut_savings_rt_r, 4),
+        "residual_adverse_bps": _w33_rat_str(residual_adverse_r, 4),
+        "standard_net_edge_bps": _w33_rat_str(std_net_r, 4),
+        "effective_net_edge_bps": _w33_rat_str(eff_net_r, 4),
+        "growth_mode_breakeven_flipped": breakeven_flipped,
+        "vpin_score": _w33_rat_str(vpin_r, 4),
+        "vpin_regime": vpin_regime,
+        "quote_pull_recommended": quote_pull and not risk_red,
+        "effective_size_mult": _w33_rat_str(eff_mult_r, 4),
+        "base_notional_usd": _w33_rat_str(notional_r, 4),
+        "effective_notional_usd": _w33_rat_str(eff_notional_r, 4),
+        "telemetry_fresh": is_fresh,
+        "telemetry_age_ms": age_ms,
+        "clock_status": clock_status,
+        "veto_reasons": veto_reasons,
+        "bypassed_vetoes": bypassed_vetoes,
+    }
+
+
 __all__ = [
+    "PAPER_SHADOW_ONLY",
+    "EXECUTION_MODE",
+    "LIVE_ORDER_CAPABLE",
+    "live_order_capable",
+    "WAVE33_INFRA_UPGRADED",
+    "apply_wave33_infra_overlay",
     "BP_DIVISOR",
     "DEFAULT_HL_MAKER_FEE_BP",
     "DEFAULT_HL_TAKER_FEE_BP",

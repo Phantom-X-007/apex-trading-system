@@ -35,10 +35,16 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
-from typing import Any, Mapping, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.special import gamma as scipy_gamma
+
+PAPER_SHADOW_ONLY: bool = True
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+WAVE33_INFRA_UPGRADED: bool = True
 
 DAYS_PER_YEAR: float = 365.0
 BP_PER_UNIT: float = 10_000.0
@@ -1904,5 +1910,317 @@ def simulate_variance_arb_stream_causal(
                 "n_stale_steps": n_stale_steps,
                 "n_wing_warnings": n_wing_warnings,
             },
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Wave 33-D: Native Institutional Infrastructure Overlay
+#   Long-Wing Tail Hedge + R2 Box-Stress De-Leveraging +
+#   Macro/Weather Event Entropy Pause
+# ---------------------------------------------------------------------------
+
+_W33_RISK_REDUCTION_INTENTS = frozenset({
+    "REDUCE_ONLY",
+    "HALT",
+    "FLATTEN",
+    "EMERGENCY_CLOSE",
+    "STOP_EXIT",
+    "CLOSE",
+    "DELEVER",
+    "RISK_REDUCTION",
+})
+
+
+def _w33_rat_norm(num: int, den: int) -> Tuple[int, int]:
+    if den == 0:
+        raise ValueError("Zero denominator in exact rational arithmetic")
+    if den < 0:
+        num, den = -num, -den
+    if num == 0:
+        return 0, 1
+    g = math.gcd(abs(num), den)
+    return num // g, den // g
+
+
+def _w33_parse_dec_str(raw: str, name: str) -> Tuple[int, int]:
+    s = raw.strip()
+    if not s:
+        raise ValueError(f"{name} cannot be empty")
+    if s.lower() in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    sign = -1 if s[0] == "-" else 1
+    if s[0] in "+-":
+        s = s[1:]
+    if not s:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    exp = 0
+    if "e" in s or "E" in s:
+        idx = s.lower().find("e")
+        mant, exp_s = s[:idx], s[idx + 1 :]
+        try:
+            exp = int(exp_s)
+        except ValueError as exc:
+            raise ValueError(f"{name} has invalid exponent: {raw!r}") from exc
+    else:
+        mant = s
+    if mant.count(".") > 1:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    int_p, frac_p = mant.split(".", 1) if "." in mant else (mant, "")
+    digits = int_p + frac_p
+    if not digits or not digits.isdigit():
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    scale_exp = exp - len(frac_p)
+    num = sign * int(digits)
+    if scale_exp >= 0:
+        return _w33_rat_norm(num * (10**scale_exp), 1)
+    return _w33_rat_norm(num, 10 ** (-scale_exp))
+
+
+def _w33_parse_rat(
+    value: Any,
+    name: str,
+    *,
+    allow_negative: bool = False,
+    allow_zero: bool = True,
+) -> Tuple[int, int]:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        num, den = int(value), 1
+    elif hasattr(value, "is_finite") and hasattr(value, "as_integer_ratio"):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = value.as_integer_ratio()
+    elif isinstance(value, str):
+        num, den = _w33_parse_dec_str(value, name)
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = _w33_parse_dec_str(repr(fv), name)
+    else:
+        raise ValueError(f"{name} has unsupported numeric type {type(value).__name__}")
+    num, den = _w33_rat_norm(num, den)
+    if not allow_negative and num < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    if not allow_zero and num == 0:
+        raise ValueError(f"{name} must be non-zero, got {value!r}")
+    return num, den
+
+
+def _w33_rat_mul(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[0], a[1] * b[1])
+
+
+def _w33_rat_cmp(a: Tuple[int, int], b: Tuple[int, int]) -> int:
+    lhs = a[0] * b[1]
+    rhs = b[0] * a[1]
+    return -1 if lhs < rhs else (1 if lhs > rhs else 0)
+
+
+def _w33_rat_max(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return a if _w33_rat_cmp(a, b) >= 0 else b
+
+
+def _w33_rat_str(r: Tuple[int, int], places: int = 4) -> str:
+    num, den = r
+    neg = num < 0
+    abs_n = abs(num)
+    scale = 10**places
+    q, rem = divmod(abs_n * scale, den)
+    if 2 * rem > den or (2 * rem == den and (q % 2 == 1)):
+        q += 1
+    if q == 0:
+        return "0"
+    whole, frac = divmod(q, scale)
+    prefix = "-" if neg else ""
+    if places == 0 or frac == 0:
+        return f"{prefix}{whole}"
+    return f"{prefix}{whole}.{str(frac).rjust(places, '0').rstrip('0')}"
+
+
+def _w33_check_clock(
+    telemetry_ts_ms: Optional[int],
+    now_ms: Optional[int],
+    max_age_ms: int,
+) -> Tuple[bool, Optional[int], str]:
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    if telemetry_ts_ms is None and now_ms is None:
+        return True, None, "CLOCK_NOT_SUPPLIED"
+    if telemetry_ts_ms is None or now_ms is None:
+        return False, None, "INCOMPLETE_TELEMETRY_CLOCK"
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+        raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+    age_ms = now_ms - telemetry_ts_ms
+    if age_ms < 0:
+        return False, age_ms, "FUTURE_TELEMETRY_FAIL_CLOSED"
+    if age_ms > max_age_ms:
+        return False, age_ms, "STALE_TELEMETRY_FAIL_CLOSED"
+    return True, age_ms, "FRESH"
+
+
+def apply_wave33_infra_overlay(
+    *,
+    exposure_mode: str = "SHORT_VARIANCE",
+    base_notional_usd: Any = "10000",
+    has_long_wing_hedge: bool = True,
+    wing_put_ratio: Any = "1.25",
+    wing_call_ratio: Any = "1.00",
+    exercise_style: str = "EUROPEAN",
+    box_spread_over_tbill_bp: Optional[Any] = "30",
+    macro_event_entropy: Any = "0.20",
+    weather_ensemble_entropy: Any = "0.15",
+    weather_tail_prob: Any = "0.05",
+    entropy_pause_threshold: Any = "0.65",
+    o4_manipulation_veto: bool = False,
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 3_600_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 33-D native infrastructure overlay for `rough_vol_variance_arb`.
+
+    Enforces:
+      - Mandatory long-wing tail hedge on all short-variance / short-skew structures (no naked short gamma)
+      - European-only exercise style guard
+      - R2 box-stress de-leveraging (>=60/100/130 bp) blocking short-variance under stress/crisis
+      - Macro & weather ensemble event entropy pause (>= 0.65 threshold)
+      - Unconditional risk-reduction immunity (`reduce_only`, `HALT`, `FLATTEN`)
+    """
+    if live is not False:
+        raise PermissionError("PAPER_SHADOW_ONLY: rough_vol_variance_arb refuses live=True")
+    for bval, bname in (
+        (reduce_only, "reduce_only"),
+        (has_long_wing_hedge, "has_long_wing_hedge"),
+        (o4_manipulation_veto, "o4_manipulation_veto"),
+    ):
+        if not isinstance(bval, bool):
+            raise ValueError(f"{bname} must be bool, got {bval!r}")
+
+    exp_norm = str(exposure_mode or "SHORT_VARIANCE").strip().upper()
+    if exp_norm not in ("SHORT_VARIANCE", "LONG_VARIANCE", "SKEW_CALENDAR"):
+        raise ValueError(f"Unsupported exposure_mode {exposure_mode!r}")
+    style_norm = str(exercise_style or "").strip().upper()
+
+    notional_r = _w33_parse_rat(base_notional_usd, "base_notional_usd", allow_negative=False)
+    wp_r = _w33_parse_rat(wing_put_ratio, "wing_put_ratio", allow_negative=False)
+    wc_r = _w33_parse_rat(wing_call_ratio, "wing_call_ratio", allow_negative=False)
+    box_r = None if box_spread_over_tbill_bp is None else _w33_parse_rat(box_spread_over_tbill_bp, "box_spread_over_tbill_bp", allow_negative=True)
+    m_ent_r = _w33_parse_rat(macro_event_entropy, "macro_event_entropy", allow_negative=False)
+    w_ent_r = _w33_parse_rat(weather_ensemble_entropy, "weather_ensemble_entropy", allow_negative=False)
+    w_tail_r = _w33_parse_rat(weather_tail_prob, "weather_tail_prob", allow_negative=False)
+    ent_th_r = _w33_parse_rat(entropy_pause_threshold, "entropy_pause_threshold", allow_negative=False, allow_zero=False)
+    for rv, rname in (
+        (m_ent_r, "macro_event_entropy"),
+        (w_ent_r, "weather_ensemble_entropy"),
+        (w_tail_r, "weather_tail_prob"),
+        (ent_th_r, "entropy_pause_threshold"),
+    ):
+        if _w33_rat_cmp(rv, (1, 1)) > 0:
+            raise ValueError(f"{rname} must lie in [0, 1]")
+
+    is_fresh, age_ms, clock_status = _w33_check_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in _W33_RISK_REDUCTION_INTENTS)
+
+    if box_r is None:
+        stress_regime = "MISSING_BOX_STRESS_FAIL_CLOSED"
+        stress_mult_r = (1, 2)
+        allow_short_vol = False
+    elif _w33_rat_cmp(box_r, (130, 1)) >= 0:
+        stress_regime = "CRISIS"
+        stress_mult_r = (1, 4)
+        allow_short_vol = False
+    elif _w33_rat_cmp(box_r, (100, 1)) >= 0:
+        stress_regime = "STRESS"
+        stress_mult_r = (1, 2)
+        allow_short_vol = False
+    elif _w33_rat_cmp(box_r, (60, 1)) >= 0:
+        stress_regime = "ELEVATED"
+        stress_mult_r = (3, 4)
+        allow_short_vol = True
+    else:
+        stress_regime = "NORMAL"
+        stress_mult_r = (1, 1)
+        allow_short_vol = True
+
+    joint_entropy_r = _w33_rat_max(m_ent_r, _w33_rat_max(w_ent_r, w_tail_r))
+    entropy_pause = _w33_rat_cmp(joint_entropy_r, ent_th_r) >= 0
+
+    raw_vetoes: List[str] = []
+    if not is_fresh:
+        raw_vetoes.append(clock_status)
+    if o4_manipulation_veto:
+        raw_vetoes.append("O4_MANIPULATION_SELF_DEFENCE")
+    if style_norm != "EUROPEAN":
+        raw_vetoes.append("AMERICAN_OPTION_ASSIGNMENT_RISK")
+    if exp_norm in ("SHORT_VARIANCE", "SKEW_CALENDAR") and (not has_long_wing_hedge or _w33_rat_cmp(wp_r, (1, 1)) < 0):
+        raw_vetoes.append("NAKED_SHORT_VARIANCE_PROHIBITED")
+    if exp_norm == "SHORT_VARIANCE" and not allow_short_vol:
+        raw_vetoes.append(
+            "R2_CRISIS_SHORT_VOL_BLOCKED"
+            if stress_regime == "CRISIS"
+            else (
+                "R2_STRESS_SHORT_VOL_BLOCKED"
+                if stress_regime == "STRESS"
+                else "MISSING_R2_BOX_STRESS_SHORT_VOL_BLOCKED"
+            )
+        )
+    if entropy_pause and exp_norm != "LONG_VARIANCE":
+        raw_vetoes.append("MACRO_WEATHER_EVENT_ENTROPY_PAUSE")
+
+    if risk_red:
+        allowed = True
+        eff_mult_r = (1, 1)
+        eff_exposure = f"ALLOW_{intent}"
+        veto_reasons: List[str] = []
+        bypassed_vetoes = list(raw_vetoes)
+        action = f"ALLOW_{intent}"
+    else:
+        allowed = len(raw_vetoes) == 0
+        eff_mult_r = stress_mult_r if allowed else (0, 1)
+        eff_exposure = exp_norm if allowed else "DEFENSIVE_LONG_WINGS_ONLY"
+        veto_reasons = list(raw_vetoes)
+        bypassed_vetoes = []
+        action = "ALLOW_WING_HEDGED_VARIANCE_ARB" if allowed else "BLOCKED_ENTRY"
+
+    eff_notional_r = _w33_rat_mul(notional_r, eff_mult_r)
+
+    return _to_json_safe(
+        {
+            "strategy": "rough_vol_variance_arb",
+            "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+            "execution_mode": EXECUTION_MODE,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "exposure_mode": exp_norm,
+            "effective_exposure": eff_exposure,
+            "exercise_style": style_norm,
+            "order_intent": intent,
+            "reduce_only": risk_red,
+            "risk_reduction_bypass": risk_red,
+            "allowed": allowed,
+            "action": action,
+            "has_long_wing_hedge": has_long_wing_hedge,
+            "wing_put_ratio": _w33_rat_str(wp_r, 4),
+            "wing_call_ratio": _w33_rat_str(wc_r, 4),
+            "box_stress_regime": stress_regime,
+            "box_spread_over_tbill_bp": None if box_r is None else _w33_rat_str(box_r, 4),
+            "joint_event_entropy": _w33_rat_str(joint_entropy_r, 4),
+            "entropy_pause_active": entropy_pause,
+            "effective_size_mult": _w33_rat_str(eff_mult_r, 4),
+            "base_notional_usd": _w33_rat_str(notional_r, 4),
+            "effective_notional_usd": _w33_rat_str(eff_notional_r, 4),
+            "telemetry_fresh": is_fresh,
+            "telemetry_age_ms": age_ms,
+            "clock_status": clock_status,
+            "veto_reasons": veto_reasons,
+            "bypassed_vetoes": bypassed_vetoes,
         }
     )

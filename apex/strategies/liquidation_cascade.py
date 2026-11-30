@@ -52,10 +52,18 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from typing import Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
+
+PAPER_SHADOW_ONLY: bool = True
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+WAVE33_INFRA_UPGRADED: bool = True
+PROHIBITS_PRICE_PUSHING: bool = True
+NEVER_FADES_CASCADE: bool = True
 
 # Venue & friction constants (docs/GROUND_TRUTH.md §1.1 & §4)
 PERP_TAKER_BP: float = 4.5
@@ -1009,4 +1017,337 @@ def shuffled_return_null_control(
         "std_sharpe": round(float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0, 4),
         "max_sharpe": round(float(np.max(arr)), 4),
         "sharpes": [round(float(x), 4) for x in arr],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wave 33-D: Native Institutional Infrastructure Overlay
+#   O2 "Cascades Continue" Inverse C244 Confirmation +
+#   Weekend-Fade Cascade Veto Export + O4 Manipulation Veto
+# ---------------------------------------------------------------------------
+
+_W33_RISK_REDUCTION_INTENTS = frozenset({
+    "REDUCE_ONLY",
+    "HALT",
+    "FLATTEN",
+    "EMERGENCY_CLOSE",
+    "STOP_EXIT",
+    "CLOSE",
+    "DELEVER",
+    "RISK_REDUCTION",
+})
+
+
+def _w33_rat_norm(num: int, den: int) -> Tuple[int, int]:
+    if den == 0:
+        raise ValueError("Zero denominator in exact rational arithmetic")
+    if den < 0:
+        num, den = -num, -den
+    if num == 0:
+        return 0, 1
+    g = math.gcd(abs(num), den)
+    return num // g, den // g
+
+
+def _w33_parse_dec_str(raw: str, name: str) -> Tuple[int, int]:
+    s = raw.strip()
+    if not s:
+        raise ValueError(f"{name} cannot be empty")
+    if s.lower() in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    sign = -1 if s[0] == "-" else 1
+    if s[0] in "+-":
+        s = s[1:]
+    if not s:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    exp = 0
+    if "e" in s or "E" in s:
+        idx = s.lower().find("e")
+        mant, exp_s = s[:idx], s[idx + 1 :]
+        try:
+            exp = int(exp_s)
+        except ValueError as exc:
+            raise ValueError(f"{name} has invalid exponent: {raw!r}") from exc
+    else:
+        mant = s
+    if mant.count(".") > 1:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    int_p, frac_p = mant.split(".", 1) if "." in mant else (mant, "")
+    digits = int_p + frac_p
+    if not digits or not digits.isdigit():
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    scale_exp = exp - len(frac_p)
+    num = sign * int(digits)
+    if scale_exp >= 0:
+        return _w33_rat_norm(num * (10**scale_exp), 1)
+    return _w33_rat_norm(num, 10 ** (-scale_exp))
+
+
+def _w33_parse_rat(
+    value: Any,
+    name: str,
+    *,
+    allow_negative: bool = False,
+    allow_zero: bool = True,
+) -> Tuple[int, int]:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        num, den = int(value), 1
+    elif hasattr(value, "is_finite") and hasattr(value, "as_integer_ratio"):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = value.as_integer_ratio()
+    elif isinstance(value, str):
+        num, den = _w33_parse_dec_str(value, name)
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = _w33_parse_dec_str(repr(fv), name)
+    else:
+        raise ValueError(f"{name} has unsupported numeric type {type(value).__name__}")
+    num, den = _w33_rat_norm(num, den)
+    if not allow_negative and num < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    if not allow_zero and num == 0:
+        raise ValueError(f"{name} must be non-zero, got {value!r}")
+    return num, den
+
+
+def _w33_rat_sub(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[1] - b[0] * a[1], a[1] * b[1])
+
+
+def _w33_rat_mul(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[0], a[1] * b[1])
+
+
+def _w33_rat_div(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[1], a[1] * b[0])
+
+
+def _w33_rat_cmp(a: Tuple[int, int], b: Tuple[int, int]) -> int:
+    lhs = a[0] * b[1]
+    rhs = b[0] * a[1]
+    return -1 if lhs < rhs else (1 if lhs > rhs else 0)
+
+
+def _w33_rat_str(r: Tuple[int, int], places: int = 6) -> str:
+    num, den = r
+    neg = num < 0
+    abs_n = abs(num)
+    scale = 10**places
+    q, rem = divmod(abs_n * scale, den)
+    if 2 * rem > den or (2 * rem == den and (q % 2 == 1)):
+        q += 1
+    if q == 0:
+        return "0"
+    whole, frac = divmod(q, scale)
+    prefix = "-" if neg else ""
+    if places == 0 or frac == 0:
+        return f"{prefix}{whole}"
+    return f"{prefix}{whole}.{str(frac).rjust(places, '0').rstrip('0')}"
+
+
+def _w33_check_clock(
+    telemetry_ts_ms: Optional[int],
+    now_ms: Optional[int],
+    max_age_ms: int,
+) -> Tuple[bool, Optional[int], str]:
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    if telemetry_ts_ms is None and now_ms is None:
+        return True, None, "CLOCK_NOT_SUPPLIED"
+    if telemetry_ts_ms is None or now_ms is None:
+        return False, None, "INCOMPLETE_TELEMETRY_CLOCK"
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+        raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+    age_ms = now_ms - telemetry_ts_ms
+    if age_ms < 0:
+        return False, age_ms, "FUTURE_TELEMETRY_FAIL_CLOSED"
+    if age_ms > max_age_ms:
+        return False, age_ms, "STALE_TELEMETRY_FAIL_CLOSED"
+    return True, age_ms, "FRESH"
+
+
+def export_weekend_fade_cascade_veto(
+    *,
+    coin: str,
+    cascade_direction: int,
+    cluster_notional_usd: str,
+    momentum_pct: str,
+    o2_active: bool,
+) -> Dict[str, Any]:
+    """Export machine-readable O2 cascade veto contract for the Weekend-Fade desk."""
+    return {
+        "coin": str(coin).strip().upper(),
+        "veto_weekend_fade": bool(o2_active and cascade_direction != 0),
+        "cascade_direction": int(cascade_direction),
+        "blocked_fade_direction": int(-cascade_direction) if (o2_active and cascade_direction != 0) else 0,
+        "cluster_notional_usd": str(cluster_notional_usd),
+        "momentum_pct": str(momentum_pct),
+        "rule": "O2_VETO_ON_WEEKEND_FADE_INVERSE_C244",
+    }
+
+
+def apply_wave33_infra_overlay(
+    *,
+    coin: str = "BTC",
+    proposed_direction: int = -1,
+    mark_px: Any = "60000",
+    prev_mark_px: Any = "60300",
+    dense_cluster_side: Optional[str] = "LONG",
+    cluster_distance_pct: Optional[Any] = "0.015",
+    cluster_notional_usd: Any = "2500000",
+    cluster_oi_share: Any = "0.015",
+    cluster_depth_ratio: Any = "2.5",
+    min_cluster_notional_usd: Any = "1000000",
+    min_cluster_oi_share: Any = "0.005",
+    min_cluster_depth_ratio: Any = "1.5",
+    min_momentum_pct: Any = "0.002",
+    base_notional_usd: Any = "10000",
+    o4_manipulation_veto: bool = False,
+    o4_manipulation_score: Any = "0",
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 60_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 33-D native infrastructure overlay for `liquidation_cascade`.
+
+    Enforces:
+      - O2 "cascades continue" (inverse C244): refuses any contrarian fade opposing an
+        active dense liquidation cluster cascade (`C244_CASCADE_FADE_PROHIBITED`)
+      - Exports structured `weekend_fade_veto` contract blocking Weekend-Fade against O2 flows
+      - Hard Line 1 compliance (`PROHIBITS_PRICE_PUSHING=True`, `NEVER_FADES_CASCADE=True`)
+      - O4 manipulation radar veto & unconditional risk-reduction immunity
+    """
+    if live is not False:
+        raise PermissionError("PAPER_SHADOW_ONLY: liquidation_cascade refuses live=True")
+    if not isinstance(reduce_only, bool) or not isinstance(o4_manipulation_veto, bool):
+        raise ValueError("reduce_only and o4_manipulation_veto must be bool")
+    sym = str(coin or "").strip().upper()
+    if not sym:
+        raise ValueError("coin must be a non-empty string")
+    if isinstance(proposed_direction, bool) or proposed_direction not in (-1, 0, 1):
+        raise ValueError(f"proposed_direction must be -1, 0, or 1, got {proposed_direction!r}")
+
+    mark_r = _w33_parse_rat(mark_px, "mark_px", allow_negative=False, allow_zero=False)
+    prev_r = _w33_parse_rat(prev_mark_px, "prev_mark_px", allow_negative=False, allow_zero=False)
+    cl_ntl_r = _w33_parse_rat(cluster_notional_usd, "cluster_notional_usd", allow_negative=False)
+    cl_oi_r = _w33_parse_rat(cluster_oi_share, "cluster_oi_share", allow_negative=False)
+    cl_dep_r = _w33_parse_rat(cluster_depth_ratio, "cluster_depth_ratio", allow_negative=False)
+    min_ntl_r = _w33_parse_rat(min_cluster_notional_usd, "min_cluster_notional_usd", allow_negative=False)
+    min_oi_r = _w33_parse_rat(min_cluster_oi_share, "min_cluster_oi_share", allow_negative=False)
+    min_dep_r = _w33_parse_rat(min_cluster_depth_ratio, "min_cluster_depth_ratio", allow_negative=False)
+    min_mom_r = _w33_parse_rat(min_momentum_pct, "min_momentum_pct", allow_negative=False)
+    dist_r = None if cluster_distance_pct is None else _w33_parse_rat(cluster_distance_pct, "cluster_distance_pct", allow_negative=False)
+    notional_r = _w33_parse_rat(base_notional_usd, "base_notional_usd", allow_negative=False)
+    o4_r = _w33_parse_rat(o4_manipulation_score, "o4_manipulation_score", allow_negative=False)
+    if _w33_rat_cmp(o4_r, (1, 1)) > 0:
+        raise ValueError("o4_manipulation_score must lie in [0, 1]")
+
+    cl_side = None if dense_cluster_side is None else str(dense_cluster_side).strip().upper()
+    if cl_side is not None and cl_side not in ("LONG", "SHORT"):
+        raise ValueError(f"dense_cluster_side must be 'LONG', 'SHORT', or None, got {dense_cluster_side!r}")
+
+    is_fresh, age_ms, clock_status = _w33_check_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in _W33_RISK_REDUCTION_INTENTS)
+
+    mom_r = _w33_rat_div(_w33_rat_sub(mark_r, prev_r), prev_r)
+    in_magnet_band = bool(
+        dist_r is not None
+        and _w33_rat_cmp(dist_r, (1, 1_000)) >= 0
+        and _w33_rat_cmp(dist_r, (5, 100)) <= 0
+    )
+    is_dense = bool(
+        cl_side is not None
+        and in_magnet_band
+        and _w33_rat_cmp(cl_ntl_r, min_ntl_r) >= 0
+        and _w33_rat_cmp(cl_oi_r, min_oi_r) >= 0
+        and _w33_rat_cmp(cl_dep_r, min_dep_r) >= 0
+    )
+
+    cascade_dir = 0
+    if is_dense:
+        neg_min_mom = (-min_mom_r[0], min_mom_r[1])
+        if cl_side == "LONG" and _w33_rat_cmp(mom_r, neg_min_mom) <= 0:
+            cascade_dir = -1
+        elif cl_side == "SHORT" and _w33_rat_cmp(mom_r, min_mom_r) >= 0:
+            cascade_dir = 1
+
+    o2_active = cascade_dir != 0
+    o2_confirmed = bool(o2_active and proposed_direction == cascade_dir)
+    is_c244_fade = bool(o2_active and proposed_direction == -cascade_dir)
+    o4_triggered = bool(o4_manipulation_veto or _w33_rat_cmp(o4_r, (70, 100)) >= 0)
+
+    raw_vetoes: List[str] = []
+    if not is_fresh:
+        raw_vetoes.append(clock_status)
+    if o4_triggered:
+        raw_vetoes.append("O4_MANIPULATION_SELF_DEFENCE")
+    if is_c244_fade:
+        raw_vetoes.append("C244_CASCADE_FADE_PROHIBITED")
+
+    if risk_red:
+        allowed = True
+        eff_mult_r = (1, 1)
+        veto_reasons: List[str] = []
+        bypassed_vetoes = list(raw_vetoes)
+        action = f"ALLOW_{intent}"
+    else:
+        allowed = len(raw_vetoes) == 0
+        eff_mult_r = (1, 1) if allowed else (0, 1)
+        veto_reasons = list(raw_vetoes)
+        bypassed_vetoes = []
+        action = "ALLOW_O2_CASCADE_FOLLOW" if (allowed and o2_confirmed) else ("ALLOW_NEUTRAL" if allowed else "BLOCKED_ENTRY")
+
+    eff_notional_r = _w33_rat_mul(notional_r, eff_mult_r)
+    mom_str = _w33_rat_str(mom_r, 6)
+    cl_ntl_str = _w33_rat_str(cl_ntl_r, 2)
+    wf_veto = export_weekend_fade_cascade_veto(
+        coin=sym,
+        cascade_direction=cascade_dir,
+        cluster_notional_usd=cl_ntl_str,
+        momentum_pct=mom_str,
+        o2_active=o2_active,
+    )
+
+    return {
+        "strategy": "liquidation_cascade",
+        "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "prohibits_price_pushing": PROHIBITS_PRICE_PUSHING,
+        "never_fades_cascade": NEVER_FADES_CASCADE,
+        "coin": sym,
+        "proposed_direction": int(proposed_direction),
+        "order_intent": intent,
+        "reduce_only": risk_red,
+        "risk_reduction_bypass": risk_red,
+        "allowed": allowed,
+        "action": action,
+        "momentum_pct": mom_str,
+        "cluster_is_dense": is_dense,
+        "o2_cascade_active": o2_active,
+        "o2_cascade_direction": int(cascade_dir),
+        "o2_cascade_follow_confirmed": o2_confirmed,
+        "c244_fade_blocked": is_c244_fade and not risk_red,
+        "weekend_fade_veto": wf_veto,
+        "o4_veto_active": o4_triggered,
+        "effective_size_mult": _w33_rat_str(eff_mult_r, 4),
+        "base_notional_usd": _w33_rat_str(notional_r, 4),
+        "effective_notional_usd": _w33_rat_str(eff_notional_r, 4),
+        "telemetry_fresh": is_fresh,
+        "telemetry_age_ms": age_ms,
+        "clock_status": clock_status,
+        "veto_reasons": veto_reasons,
+        "bypassed_vetoes": bypassed_vetoes,
     }

@@ -41,6 +41,12 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
+PAPER_SHADOW_ONLY: bool = True
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+WAVE33_INFRA_UPGRADED: bool = True
+
 # ---------------------------------------------------------------------------
 # Ground-truth venue & risk constants (docs/GROUND_TRUTH.md §1.1, §1.2, §4)
 # ---------------------------------------------------------------------------
@@ -1132,3 +1138,306 @@ def _serialize_portfolio_config(cfg: EventPortfolioConfig) -> Dict[str, Any]:
     if d.get("unlock_config") is None:
         d["unlock_config"] = asdict(UnlockFlowConfig())
     return d
+
+
+# ---------------------------------------------------------------------------
+# Wave 33-D: Native Institutional Infrastructure Overlay
+#   G2 On-Chain Thermal Unlock Timing + M8/H10 Listing/Delist Public-Feed Gate
+#   + O4 Manipulation Veto
+# ---------------------------------------------------------------------------
+
+_W33_FORBIDDEN_FEED_SOURCES = frozenset({
+    "private",
+    "insider",
+    "non_public",
+    "nonpublic",
+    "leaked",
+    "mnpi",
+    "rumor",
+})
+_W33_RISK_REDUCTION_INTENTS = frozenset({
+    "REDUCE_ONLY",
+    "HALT",
+    "FLATTEN",
+    "EMERGENCY_CLOSE",
+    "STOP_EXIT",
+    "CLOSE",
+    "DELEVER",
+    "RISK_REDUCTION",
+})
+
+
+def _w33_rat_norm(num: int, den: int) -> Tuple[int, int]:
+    if den == 0:
+        raise ValueError("Zero denominator in exact rational arithmetic")
+    if den < 0:
+        num, den = -num, -den
+    if num == 0:
+        return 0, 1
+    g = math.gcd(abs(num), den)
+    return num // g, den // g
+
+
+def _w33_parse_dec_str(raw: str, name: str) -> Tuple[int, int]:
+    s = raw.strip()
+    if not s:
+        raise ValueError(f"{name} cannot be empty")
+    if s.lower() in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    sign = -1 if s[0] == "-" else 1
+    if s[0] in "+-":
+        s = s[1:]
+    if not s:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    exp = 0
+    if "e" in s or "E" in s:
+        idx = s.lower().find("e")
+        mant, exp_s = s[:idx], s[idx + 1 :]
+        try:
+            exp = int(exp_s)
+        except ValueError as exc:
+            raise ValueError(f"{name} has invalid exponent: {raw!r}") from exc
+    else:
+        mant = s
+    if mant.count(".") > 1:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    int_p, frac_p = mant.split(".", 1) if "." in mant else (mant, "")
+    digits = int_p + frac_p
+    if not digits or not digits.isdigit():
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    scale_exp = exp - len(frac_p)
+    num = sign * int(digits)
+    if scale_exp >= 0:
+        return _w33_rat_norm(num * (10**scale_exp), 1)
+    return _w33_rat_norm(num, 10 ** (-scale_exp))
+
+
+def _w33_parse_rat(
+    value: Any,
+    name: str,
+    *,
+    allow_negative: bool = False,
+    allow_zero: bool = True,
+) -> Tuple[int, int]:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        num, den = int(value), 1
+    elif hasattr(value, "is_finite") and hasattr(value, "as_integer_ratio"):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = value.as_integer_ratio()
+    elif isinstance(value, str):
+        num, den = _w33_parse_dec_str(value, name)
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = _w33_parse_dec_str(repr(fv), name)
+    else:
+        raise ValueError(f"{name} has unsupported numeric type {type(value).__name__}")
+    num, den = _w33_rat_norm(num, den)
+    if not allow_negative and num < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    if not allow_zero and num == 0:
+        raise ValueError(f"{name} must be non-zero, got {value!r}")
+    return num, den
+
+
+def _w33_rat_sub(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[1] - b[0] * a[1], a[1] * b[1])
+
+
+def _w33_rat_mul(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[0], a[1] * b[1])
+
+
+def _w33_rat_cmp(a: Tuple[int, int], b: Tuple[int, int]) -> int:
+    lhs = a[0] * b[1]
+    rhs = b[0] * a[1]
+    return -1 if lhs < rhs else (1 if lhs > rhs else 0)
+
+
+def _w33_rat_str(r: Tuple[int, int], places: int = 4) -> str:
+    num, den = r
+    neg = num < 0
+    abs_n = abs(num)
+    scale = 10**places
+    q, rem = divmod(abs_n * scale, den)
+    if 2 * rem > den or (2 * rem == den and (q % 2 == 1)):
+        q += 1
+    if q == 0:
+        return "0"
+    whole, frac = divmod(q, scale)
+    prefix = "-" if neg else ""
+    if places == 0 or frac == 0:
+        return f"{prefix}{whole}"
+    return f"{prefix}{whole}.{str(frac).rjust(places, '0').rstrip('0')}"
+
+
+def _w33_check_clock(
+    telemetry_ts_ms: Optional[int],
+    now_ms: Optional[int],
+    max_age_ms: int,
+) -> Tuple[bool, Optional[int], str]:
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    if telemetry_ts_ms is None and now_ms is None:
+        return True, None, "CLOCK_NOT_SUPPLIED"
+    if telemetry_ts_ms is None or now_ms is None:
+        return False, None, "INCOMPLETE_TELEMETRY_CLOCK"
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+        raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+    age_ms = now_ms - telemetry_ts_ms
+    if age_ms < 0:
+        return False, age_ms, "FUTURE_TELEMETRY_FAIL_CLOSED"
+    if age_ms > max_age_ms:
+        return False, age_ms, "STALE_TELEMETRY_FAIL_CLOSED"
+    return True, age_ms, "FRESH"
+
+
+def apply_wave33_infra_overlay(
+    *,
+    event_type: str = "G2_UNLOCK",
+    base_notional_usd: Any = "10000",
+    expected_edge_bps: Any = "40.0",
+    round_trip_cost_bps: Any = "15.0",
+    public_feed_verified: bool = True,
+    feed_source: str = "public_exchange_announcement",
+    announced_publicly: bool = True,
+    g2_thermal_velocity_z: Any = "2.0",
+    unlock_pct_float: Any = "3.0",
+    hours_to_unlock: Any = "48.0",
+    spread_bps: Any = "15.0",
+    max_spread_bps: Any = "50.0",
+    book_depth_usd: Any = "100000",
+    min_depth_usd: Any = "50000",
+    hl_funding_hourly_bps: Any = "0.0",
+    o4_manipulation_veto: bool = False,
+    o4_manipulation_score: Any = "0",
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 3_600_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 33-D native infrastructure overlay for `event_structural_alpha`.
+
+    Enforces:
+      - G2 on-chain thermal unlock velocity & materiality timing window (T-14d..T0)
+      - M8 CEX listing & H10 spot-delist strictly public-feed Hard Line 1 gate
+      - H10 crowded short-squeeze guard (HL funding < -25 bp/h)
+      - O4 manipulation radar veto & unconditional risk-reduction immunity
+    """
+    if live is not False:
+        raise PermissionError("PAPER_SHADOW_ONLY: event_structural_alpha refuses live=True")
+    for bval, bname in (
+        (reduce_only, "reduce_only"),
+        (public_feed_verified, "public_feed_verified"),
+        (announced_publicly, "announced_publicly"),
+        (o4_manipulation_veto, "o4_manipulation_veto"),
+    ):
+        if not isinstance(bval, bool):
+            raise ValueError(f"{bname} must be bool, got {bval!r}")
+
+    ev_norm = str(event_type or "").strip().upper()
+    if ev_norm not in ("G2_UNLOCK", "M8_LISTING", "H10_DELIST"):
+        raise ValueError(f"Unsupported event_type {event_type!r}; expected G2_UNLOCK, M8_LISTING, or H10_DELIST")
+
+    notional_r = _w33_parse_rat(base_notional_usd, "base_notional_usd", allow_negative=False)
+    exp_edge_r = _w33_parse_rat(expected_edge_bps, "expected_edge_bps", allow_negative=True)
+    rt_cost_r = _w33_parse_rat(round_trip_cost_bps, "round_trip_cost_bps", allow_negative=False)
+    therm_z_r = _w33_parse_rat(g2_thermal_velocity_z, "g2_thermal_velocity_z", allow_negative=True)
+    unlock_pct_r = _w33_parse_rat(unlock_pct_float, "unlock_pct_float", allow_negative=False)
+    hrs_unlock_r = _w33_parse_rat(hours_to_unlock, "hours_to_unlock", allow_negative=True)
+    spd_r = _w33_parse_rat(spread_bps, "spread_bps", allow_negative=False)
+    max_spd_r = _w33_parse_rat(max_spread_bps, "max_spread_bps", allow_negative=False, allow_zero=False)
+    depth_r = _w33_parse_rat(book_depth_usd, "book_depth_usd", allow_negative=False)
+    min_depth_r = _w33_parse_rat(min_depth_usd, "min_depth_usd", allow_negative=False)
+    hl_fund_r = _w33_parse_rat(hl_funding_hourly_bps, "hl_funding_hourly_bps", allow_negative=True)
+    o4_r = _w33_parse_rat(o4_manipulation_score, "o4_manipulation_score", allow_negative=False)
+    if _w33_rat_cmp(o4_r, (1, 1)) > 0:
+        raise ValueError("o4_manipulation_score must lie in [0, 1]")
+
+    is_fresh, age_ms, clock_status = _w33_check_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in _W33_RISK_REDUCTION_INTENTS)
+
+    src_norm = str(feed_source or "").strip().lower()
+    src_forbidden = (not src_norm) or any(tok in src_norm for tok in _W33_FORBIDDEN_FEED_SOURCES)
+    o4_triggered = bool(o4_manipulation_veto or _w33_rat_cmp(o4_r, (70, 100)) >= 0)
+    net_edge_r = _w33_rat_sub(exp_edge_r, rt_cost_r)
+
+    raw_vetoes: List[str] = []
+    if not is_fresh:
+        raw_vetoes.append(clock_status)
+    if o4_triggered:
+        raw_vetoes.append("O4_MANIPULATION_SELF_DEFENCE")
+    if (not public_feed_verified) or (not announced_publicly) or src_forbidden:
+        raw_vetoes.append("PUBLIC_FEED_GATE_REQUIRED")
+    if net_edge_r[0] <= 0:
+        raw_vetoes.append("EVENT_NET_EDGE_NON_POSITIVE")
+
+    if ev_norm == "G2_UNLOCK":
+        if _w33_rat_cmp(unlock_pct_r, (2, 1)) < 0:
+            raw_vetoes.append("G2_UNLOCK_BELOW_MATERIALITY")
+        if _w33_rat_cmp(therm_z_r, (3, 2)) < 0:
+            raw_vetoes.append("G2_THERMAL_CONFIRMATION_MISSING")
+        if hrs_unlock_r[0] <= 0 or _w33_rat_cmp(hrs_unlock_r, (336, 1)) > 0:
+            raw_vetoes.append("G2_UNLOCK_TIMING_OUT_OF_WINDOW")
+    elif ev_norm == "M8_LISTING":
+        if _w33_rat_cmp(spd_r, max_spd_r) > 0:
+            raw_vetoes.append("M8_LISTING_SPREAD_TOO_WIDE")
+        if _w33_rat_cmp(depth_r, min_depth_r) < 0:
+            raw_vetoes.append("M8_LISTING_DEPTH_INSUFFICIENT")
+    elif ev_norm == "H10_DELIST":
+        if _w33_rat_cmp(hl_fund_r, (-25, 1)) < 0:
+            raw_vetoes.append("H10_CROWDED_SHORT_SQUEEZE_VETO")
+
+    if risk_red:
+        allowed = True
+        eff_mult_r = (1, 1)
+        veto_reasons: List[str] = []
+        bypassed_vetoes = list(raw_vetoes)
+        action = f"ALLOW_{intent}"
+    else:
+        allowed = len(raw_vetoes) == 0
+        eff_mult_r = (1, 1) if allowed else (0, 1)
+        veto_reasons = list(raw_vetoes)
+        bypassed_vetoes = []
+        action = f"ALLOW_{ev_norm}_ENTRY" if allowed else "BLOCKED_ENTRY"
+
+    eff_notional_r = _w33_rat_mul(notional_r, eff_mult_r)
+
+    return {
+        "strategy": "event_structural_alpha",
+        "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "event_type": ev_norm,
+        "order_intent": intent,
+        "reduce_only": risk_red,
+        "risk_reduction_bypass": risk_red,
+        "allowed": allowed,
+        "action": action,
+        "public_feed_verified": bool(public_feed_verified and announced_publicly and not src_forbidden),
+        "feed_source": src_norm,
+        "g2_thermal_velocity_z": _w33_rat_str(therm_z_r, 4),
+        "unlock_pct_float": _w33_rat_str(unlock_pct_r, 4),
+        "hours_to_unlock": _w33_rat_str(hrs_unlock_r, 4),
+        "hl_funding_hourly_bps": _w33_rat_str(hl_fund_r, 4),
+        "net_edge_bps": _w33_rat_str(net_edge_r, 4),
+        "o4_veto_active": o4_triggered,
+        "effective_size_mult": _w33_rat_str(eff_mult_r, 4),
+        "base_notional_usd": _w33_rat_str(notional_r, 4),
+        "effective_notional_usd": _w33_rat_str(eff_notional_r, 4),
+        "telemetry_fresh": is_fresh,
+        "telemetry_age_ms": age_ms,
+        "clock_status": clock_status,
+        "veto_reasons": veto_reasons,
+        "bypassed_vetoes": bypassed_vetoes,
+    }

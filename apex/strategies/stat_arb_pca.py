@@ -59,10 +59,17 @@ Pure Python stdlib + numpy/pandas ONLY. Zero I/O, zero network, zero order routi
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
+
+PAPER_SHADOW_ONLY: bool = True
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+WAVE33_INFRA_UPGRADED: bool = True
 import pandas as pd
 from apex.trials import REGISTRY_TRIALS
 
@@ -1799,3 +1806,296 @@ def simulate_stat_arb(
         walk_forward=_json_safe(wf_diag),
         summary=summary,
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave 33-D: Native Institutional Infrastructure Overlay
+#   BOCPD Cointegration-Break Detection + Conformal Band Sizing +
+#   Center Book Internal-Crossing Compatibility + O4 Veto
+# ---------------------------------------------------------------------------
+
+_W33_CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
+_W33_D0 = Decimal("0")
+_W33_D1 = Decimal("1")
+_W33_Q4 = Decimal("0.0001")
+_W33_Q6 = Decimal("0.000001")
+_W33_Q8 = Decimal("0.00000001")
+
+_W33_BOCPD_WATCH_PROB = Decimal("0.20")
+_W33_BOCPD_BREAK_PROB = Decimal("0.45")
+_W33_MIN_CONFORMAL_MULT = Decimal("0.15")
+_W33_O4_VETO_SCORE = Decimal("0.70")
+_W33_ERANK_FRAGILITY = Decimal("1.5")
+_W33_ERANK_CROWDING = Decimal("2.5")
+_W33_RISK_REDUCTION_INTENTS = frozenset({
+    "REDUCE_ONLY",
+    "HALT",
+    "FLATTEN",
+    "EMERGENCY_CLOSE",
+    "STOP_EXIT",
+    "CLOSE",
+    "DELEVER",
+    "RISK_REDUCTION",
+})
+
+
+def _w33_dec(
+    value: Any,
+    name: str,
+    *,
+    allow_negative: bool = False,
+    allow_zero: bool = True,
+) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (int, np.integer)):
+        dec = Decimal(int(value))
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty")
+        try:
+            dec = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid Decimal: {value!r}") from exc
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        dec = Decimal(repr(fv))
+    else:
+        raise ValueError(f"{name} has unsupported numeric type {type(value).__name__}")
+    if not dec.is_finite():
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if not allow_negative and dec < _W33_D0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    if not allow_zero and dec == _W33_D0:
+        raise ValueError(f"{name} must be non-zero, got {value!r}")
+    return _W33_D0 if dec == _W33_D0 else dec
+
+
+def _w33_dec_str(val: Decimal, q: Decimal = _W33_Q6) -> str:
+    with localcontext(_W33_CTX):
+        qv = val.quantize(q, rounding=ROUND_HALF_EVEN)
+    if qv == _W33_D0:
+        return "0"
+    s = format(qv, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
+
+
+def _w33_check_clock(
+    telemetry_ts_ms: Optional[int],
+    now_ms: Optional[int],
+    max_age_ms: int,
+) -> Tuple[bool, Optional[int], str]:
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    if telemetry_ts_ms is None and now_ms is None:
+        return True, None, "CLOCK_NOT_SUPPLIED"
+    if telemetry_ts_ms is None or now_ms is None:
+        return False, None, "INCOMPLETE_TELEMETRY_CLOCK"
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+        raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+    age_ms = now_ms - telemetry_ts_ms
+    if age_ms < 0:
+        return False, age_ms, "FUTURE_TELEMETRY_FAIL_CLOSED"
+    if age_ms > max_age_ms:
+        return False, age_ms, "STALE_TELEMETRY_FAIL_CLOSED"
+    return True, age_ms, "FRESH"
+
+
+def apply_wave33_infra_overlay(
+    *,
+    pair_id: str = "ETH-BTC",
+    side: int = 1,
+    z_score: Any = Decimal("2.2"),
+    base_entry_band: Any = Decimal("2.0"),
+    base_notional_usd: Any = Decimal("10000"),
+    desired_qty: Any = Decimal("10"),
+    internal_cross_offset_qty: Any = Decimal("0"),
+    bocpd_changepoint_prob: Any = Decimal("0.05"),
+    coint_p_value: Any = Decimal("0.01"),
+    max_coint_p_value: Any = Decimal("0.05"),
+    break_threshold: Any = _W33_BOCPD_BREAK_PROB,
+    conformal_interval_width: Any = Decimal("1.0"),
+    baseline_interval_width: Any = Decimal("1.0"),
+    conformal_miscoverage_alpha: Any = Decimal("0.10"),
+    conformal_target_alpha: Any = Decimal("0.10"),
+    alpha_half_life_s: Any = Decimal("21600"),
+    center_book_effective_rank: Optional[Any] = Decimal("4.0"),
+    o4_manipulation_veto: bool = False,
+    o4_manipulation_score: Any = Decimal("0"),
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 3_600_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 33-D native infrastructure overlay for `stat_arb_pca`.
+
+    Enforces:
+      - Online BOCPD cointegration-break detection + Engle-Granger p-value gate
+      - Adaptive Conformal uncertainty band & size multiplier in [0.15, 1.00]
+      - Center Book internal-crossing exact conservation split (`internal + external == desired`)
+        plus urgency routing and effective-rank crowding shield
+      - O4 manipulation radar veto & unconditional risk-reduction immunity
+    """
+    if live is not False:
+        raise PermissionError("PAPER_SHADOW_ONLY: stat_arb_pca refuses live=True")
+    if not isinstance(reduce_only, bool) or not isinstance(o4_manipulation_veto, bool):
+        raise ValueError("reduce_only and o4_manipulation_veto must be bool")
+    if isinstance(side, bool) or side not in (1, -1):
+        raise ValueError(f"side must be +1 or -1, got {side!r}")
+    pid = str(pair_id or "").strip().upper()
+    if not pid:
+        raise ValueError("pair_id must be a non-empty string")
+
+    z_d = _w33_dec(z_score, "z_score", allow_negative=True)
+    entry_band = _w33_dec(base_entry_band, "base_entry_band", allow_negative=False, allow_zero=False)
+    notional = _w33_dec(base_notional_usd, "base_notional_usd", allow_negative=False)
+    req_qty = _w33_dec(desired_qty, "desired_qty", allow_negative=False)
+    cross_off = _w33_dec(internal_cross_offset_qty, "internal_cross_offset_qty", allow_negative=False)
+    cp_prob = _w33_dec(bocpd_changepoint_prob, "bocpd_changepoint_prob", allow_negative=False)
+    if cp_prob > _W33_D1:
+        raise ValueError(f"bocpd_changepoint_prob must be in [0, 1], got {cp_prob!r}")
+    coint_p = _w33_dec(coint_p_value, "coint_p_value", allow_negative=False)
+    if coint_p > _W33_D1:
+        raise ValueError(f"coint_p_value must be in [0, 1], got {coint_p!r}")
+    max_p = _w33_dec(max_coint_p_value, "max_coint_p_value", allow_negative=False, allow_zero=False)
+    brk_th = _w33_dec(break_threshold, "break_threshold", allow_negative=False, allow_zero=False)
+    conf_w = _w33_dec(conformal_interval_width, "conformal_interval_width", allow_negative=False, allow_zero=False)
+    base_w = _w33_dec(baseline_interval_width, "baseline_interval_width", allow_negative=False, allow_zero=False)
+    alpha_t = _w33_dec(conformal_miscoverage_alpha, "conformal_miscoverage_alpha", allow_negative=False, allow_zero=False)
+    alpha_tgt = _w33_dec(conformal_target_alpha, "conformal_target_alpha", allow_negative=False, allow_zero=False)
+    if alpha_t >= _W33_D1 or alpha_tgt >= _W33_D1:
+        raise ValueError("conformal alpha values must lie in (0, 1)")
+    hl_s = _w33_dec(alpha_half_life_s, "alpha_half_life_s", allow_negative=False, allow_zero=False)
+    erank = None if center_book_effective_rank is None else _w33_dec(center_book_effective_rank, "center_book_effective_rank", allow_negative=False, allow_zero=False)
+    o4_score = _w33_dec(o4_manipulation_score, "o4_manipulation_score", allow_negative=False)
+    if o4_score > _W33_D1:
+        raise ValueError(f"o4_manipulation_score must be in [0, 1], got {o4_score!r}")
+
+    is_fresh, age_ms, clock_status = _w33_check_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in _W33_RISK_REDUCTION_INTENTS)
+
+    with localcontext(_W33_CTX):
+        if cp_prob >= brk_th:
+            bocpd_state = "CHANGEPOINT_BREAK"
+            bocpd_mult = _W33_D0
+        elif cp_prob >= _W33_BOCPD_WATCH_PROB:
+            bocpd_state = "TRANSITION_WATCH"
+            bocpd_mult = Decimal("0.50")
+        else:
+            bocpd_state = "STABLE"
+            bocpd_mult = _W33_D1
+
+        uncert_ratio = conf_w / base_w
+        alpha_ratio = min(_W33_D1, alpha_t / alpha_tgt)
+        raw_conf_mult = (_W33_D1 / max(_W33_D1, uncert_ratio)) * alpha_ratio
+        conformal_mult = max(_W33_MIN_CONFORMAL_MULT, min(_W33_D1, raw_conf_mult))
+        conformal_entry_band = entry_band * max(_W33_D1, uncert_ratio)
+
+        if erank is None:
+            netting_alert = "UNKNOWN_FAIL_SAFE"
+            crowding_mult = Decimal("0.70")
+        elif erank <= _W33_ERANK_FRAGILITY:
+            netting_alert = "NETTING_FRAGILITY_ALERT"
+            crowding_mult = Decimal("0.35")
+        elif erank <= _W33_ERANK_CROWDING:
+            netting_alert = "ELEVATED_CROWDING"
+            crowding_mult = Decimal("0.70")
+        else:
+            netting_alert = "GREEN"
+            crowding_mult = _W33_D1
+
+        combined_mult = min(bocpd_mult, conformal_mult) * crowding_mult
+        if bocpd_mult > _W33_D0:
+            combined_mult = max(_W33_MIN_CONFORMAL_MULT, min(_W33_D1, combined_mult))
+
+    o4_triggered = bool(o4_manipulation_veto or o4_score >= _W33_O4_VETO_SCORE)
+    raw_vetoes: List[str] = []
+    if not is_fresh:
+        raw_vetoes.append(clock_status)
+    if o4_triggered:
+        raw_vetoes.append("O4_MANIPULATION_SELF_DEFENCE")
+    if bocpd_state == "CHANGEPOINT_BREAK":
+        raw_vetoes.append("BOCPD_COINTEGRATION_BREAK_DETECTED")
+    if coint_p > max_p:
+        raw_vetoes.append("ENGLE_GRANGER_COINTEGRATION_LOST")
+    if abs(z_d) < conformal_entry_band:
+        raw_vetoes.append("Z_SCORE_INSIDE_CONFORMAL_BAND")
+
+    if risk_red:
+        allowed = True
+        eff_mult = _W33_D1
+        urgency_route = "IMMEDIATE_IOC"
+        priority_rank = 0
+        veto_reasons: List[str] = []
+        bypassed_vetoes = list(raw_vetoes)
+        action = f"ALLOW_{intent}"
+    else:
+        allowed = len(raw_vetoes) == 0
+        eff_mult = combined_mult if allowed else _W33_D0
+        urgency_route = "DEFER_TO_CROSS_WINDOW" if hl_s >= Decimal("3600") else "PASSIVE_ALO_POST_ONLY"
+        priority_rank = 2
+        veto_reasons = list(raw_vetoes)
+        bypassed_vetoes = []
+        action = "ALLOW_STAT_ARB_CENTER_BOOK" if allowed else "BLOCKED_ENTRY"
+
+    with localcontext(_W33_CTX):
+        scaled_qty = (req_qty * eff_mult).quantize(_W33_Q8, rounding=ROUND_HALF_EVEN)
+        internal_qty = min(scaled_qty, cross_off).quantize(_W33_Q8, rounding=ROUND_HALF_EVEN)
+        external_qty = (scaled_qty - internal_qty).quantize(_W33_Q8, rounding=ROUND_HALF_EVEN)
+        conservation_ok = (internal_qty + external_qty) == scaled_qty
+        eff_notional = notional * eff_mult
+
+    return {
+        "strategy": "stat_arb_pca",
+        "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "pair_id": pid,
+        "side": int(side),
+        "order_intent": intent,
+        "reduce_only": risk_red,
+        "risk_reduction_bypass": risk_red,
+        "allowed": allowed,
+        "action": action,
+        "bocpd_state": bocpd_state,
+        "bocpd_changepoint_prob": _w33_dec_str(cp_prob, _W33_Q4),
+        "coint_p_value": _w33_dec_str(coint_p, _W33_Q6),
+        "conformal_uncertainty_ratio": _w33_dec_str(uncert_ratio, _W33_Q4),
+        "conformal_size_mult": _w33_dec_str(conformal_mult, _W33_Q4),
+        "conformal_entry_band": _w33_dec_str(conformal_entry_band, _W33_Q4),
+        "z_score": _w33_dec_str(z_d, _W33_Q4),
+        "center_book_pod_contract": {
+            "pod_id": "stat_arb_pca",
+            "pair_id": pid,
+            "internal_crossing_eligible": True,
+            "priority_rank": priority_rank,
+            "urgency_route": urgency_route,
+            "netting_alert_level": netting_alert,
+            "desired_qty": _w33_dec_str(scaled_qty, _W33_Q8),
+            "internal_qty": _w33_dec_str(internal_qty, _W33_Q8),
+            "external_qty": _w33_dec_str(external_qty, _W33_Q8),
+            "exact_conservation_ok": conservation_ok,
+        },
+        "o4_veto_active": o4_triggered,
+        "effective_size_mult": _w33_dec_str(eff_mult, _W33_Q4),
+        "base_notional_usd": _w33_dec_str(notional, _W33_Q4),
+        "effective_notional_usd": _w33_dec_str(eff_notional, _W33_Q4),
+        "telemetry_fresh": is_fresh,
+        "telemetry_age_ms": age_ms,
+        "clock_status": clock_status,
+        "veto_reasons": veto_reasons,
+        "bypassed_vetoes": bypassed_vetoes,
+    }

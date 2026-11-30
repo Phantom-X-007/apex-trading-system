@@ -65,6 +65,12 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+PAPER_SHADOW_ONLY: bool = True
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+WAVE33_INFRA_UPGRADED: bool = True
+
 BP_DIVISOR = 10_000.0
 _GOLDEN_INV = (math.sqrt(5.0) - 1.0) / 2.0
 
@@ -1513,4 +1519,401 @@ def simulate_liquidation_cascade_tape(
         },
         "win_rate_sensitivity": sensitivity,
         "final_positions": [live_positions[pid].to_dict() for pid in sorted(live_positions.keys())],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wave 33-D: Native Institutional Infrastructure Overlay
+#   Kamino Ceiling 1-bp Floor & u64::MAX Disabled-Reserve Guard +
+#   Drift Hard-Block + Jito BAM 20ms-Auction EV Tip Guard
+# ---------------------------------------------------------------------------
+
+_W33_KAMINO_SF_SCALE: int = 1 << 60
+_W33_KAMINO_U64_MAX: int = (1 << 64) - 1
+_W33_SOL_SLOT_MS: int = 400
+_W33_SOL_MAX_CU: int = 1_400_000
+_W33_DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_W33_BLOCKED_DRIFT_TOKENS = frozenset({
+    "drift",
+    "drift_v2",
+    "driftv2",
+    "drift-v2",
+    "drift_protocol",
+    "driftprotocol",
+    _W33_DRIFT_PROGRAM_ID.lower(),
+})
+_W33_KAMINO_ALIASES = frozenset({"kamino", "klend", "kamino_lend", "solana_kamino"})
+_W33_MARGINFI_ALIASES = frozenset({"marginfi", "marginfi_v2", "solana_marginfi"})
+_W33_RISK_REDUCTION_INTENTS = frozenset({
+    "REDUCE_ONLY",
+    "HALT",
+    "FLATTEN",
+    "EMERGENCY_CLOSE",
+    "STOP_EXIT",
+    "CLOSE",
+    "DELEVER",
+    "RISK_REDUCTION",
+})
+
+
+def _w33_is_drift_blocked(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if norm in _W33_BLOCKED_DRIFT_TOKENS or _W33_DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    tokens: List[str] = []
+    buf: List[str] = []
+    for ch in norm:
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return any(tok in ("drift", "driftv2", "driftprotocol") for tok in tokens)
+
+
+def _w33_rat_norm(num: int, den: int) -> Tuple[int, int]:
+    if den == 0:
+        raise ValueError("Zero denominator in exact rational arithmetic")
+    if den < 0:
+        num, den = -num, -den
+    if num == 0:
+        return 0, 1
+    g = math.gcd(abs(num), den)
+    return num // g, den // g
+
+
+def _w33_parse_dec_str(raw: str, name: str) -> Tuple[int, int]:
+    s = raw.strip()
+    if not s:
+        raise ValueError(f"{name} cannot be empty")
+    if s.lower() in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    sign = -1 if s[0] == "-" else 1
+    if s[0] in "+-":
+        s = s[1:]
+    if not s:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    exp = 0
+    if "e" in s or "E" in s:
+        idx = s.lower().find("e")
+        mant, exp_s = s[:idx], s[idx + 1 :]
+        try:
+            exp = int(exp_s)
+        except ValueError as exc:
+            raise ValueError(f"{name} has invalid exponent: {raw!r}") from exc
+    else:
+        mant = s
+    if mant.count(".") > 1:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    int_p, frac_p = mant.split(".", 1) if "." in mant else (mant, "")
+    digits = int_p + frac_p
+    if not digits or not digits.isdigit():
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    scale_exp = exp - len(frac_p)
+    num = sign * int(digits)
+    if scale_exp >= 0:
+        return _w33_rat_norm(num * (10**scale_exp), 1)
+    return _w33_rat_norm(num, 10 ** (-scale_exp))
+
+
+def _w33_parse_rat(
+    value: Any,
+    name: str,
+    *,
+    allow_negative: bool = False,
+    allow_zero: bool = True,
+) -> Tuple[int, int]:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        num, den = int(value), 1
+    elif hasattr(value, "is_finite") and hasattr(value, "as_integer_ratio"):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = value.as_integer_ratio()
+    elif isinstance(value, str):
+        num, den = _w33_parse_dec_str(value, name)
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = _w33_parse_dec_str(repr(fv), name)
+    else:
+        raise ValueError(f"{name} has unsupported numeric type {type(value).__name__}")
+    num, den = _w33_rat_norm(num, den)
+    if not allow_negative and num < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    if not allow_zero and num == 0:
+        raise ValueError(f"{name} must be non-zero, got {value!r}")
+    return num, den
+
+
+def _w33_rat_add(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[1] + b[0] * a[1], a[1] * b[1])
+
+
+def _w33_rat_sub(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[1] - b[0] * a[1], a[1] * b[1])
+
+
+def _w33_rat_mul(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    return _w33_rat_norm(a[0] * b[0], a[1] * b[1])
+
+
+def _w33_rat_cmp(a: Tuple[int, int], b: Tuple[int, int]) -> int:
+    lhs = a[0] * b[1]
+    rhs = b[0] * a[1]
+    return -1 if lhs < rhs else (1 if lhs > rhs else 0)
+
+
+def _w33_rat_str(r: Tuple[int, int], places: int = 6, *, round_ceil: bool = False) -> str:
+    num, den = r
+    neg = num < 0
+    abs_n = abs(num)
+    scale = 10**places
+    scaled = abs_n * scale
+    if round_ceil and not neg:
+        q = 0 if scaled == 0 else -((-scaled) // den)
+    else:
+        q, rem = divmod(scaled, den)
+        if 2 * rem > den or (2 * rem == den and (q % 2 == 1)):
+            q += 1
+    if q == 0:
+        return "0"
+    whole, frac = divmod(q, scale)
+    prefix = "-" if neg else ""
+    if places == 0 or frac == 0:
+        return f"{prefix}{whole}"
+    return f"{prefix}{whole}.{str(frac).rjust(places, '0').rstrip('0')}"
+
+
+def _w33_check_clock(
+    telemetry_ts_ms: Optional[int],
+    now_ms: Optional[int],
+    max_age_ms: int,
+) -> Tuple[bool, Optional[int], str]:
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    if telemetry_ts_ms is None and now_ms is None:
+        return True, None, "CLOCK_NOT_SUPPLIED"
+    if telemetry_ts_ms is None or now_ms is None:
+        return False, None, "INCOMPLETE_TELEMETRY_CLOCK"
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+        raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+    age_ms = now_ms - telemetry_ts_ms
+    if age_ms < 0:
+        return False, age_ms, "FUTURE_TELEMETRY_FAIL_CLOSED"
+    if age_ms > max_age_ms:
+        return False, age_ms, "STALE_TELEMETRY_FAIL_CLOSED"
+    return True, age_ms, "FRESH"
+
+
+def apply_wave33_infra_overlay(
+    *,
+    repay_notional_usd: Any,
+    gross_liq_profit_usd: Any,
+    protocol: str = "kamino",
+    flash_provider: str = "kamino",
+    slot_leader: str = "jito_validator",
+    collateral_venue: str = "jupiter",
+    flash_fee_bps: Optional[Any] = None,
+    kamino_reserve_decoded: bool = False,
+    kamino_flash_loan_fee_sf: Optional[int] = None,
+    verified_marginfi_v2: bool = False,
+    route_kind: str = "jito_bam",
+    jito_bam_enabled: bool = True,
+    slot_elapsed_ms: int = 80,
+    cu_units: int = 350_000,
+    cu_fee_usd: Any = "0.02",
+    base_fee_usd: Any = "0.001",
+    jito_tip_usd: Any = "0.50",
+    max_tip_share_bps: int = 5_000,
+    p_land_bps: int = 7_500,
+    failed_bundle_cost_usd: Any = "0",
+    min_net_profit_usd: Any = "1.0",
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 3_600_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 33-D native infrastructure overlay for `defi_liquidation_keeper`.
+
+    Enforces:
+      - Kamino ceiling 1-bp floor, 0-bp unverified refusal, and u64::MAX disabled-reserve guard
+      - Drift Protocol permanent hard-block across protocol, lender, leader, and venue
+      - Jito BAM 20ms-auction intra-slot EV tip guard (CU cap, non-Jito gate, max tip share, EV > 0)
+      - Unconditional risk-reduction immunity (`reduce_only`, `HALT`, `FLATTEN`)
+    """
+    if live is not False:
+        raise PermissionError("PAPER_SHADOW_ONLY: defi_liquidation_keeper refuses live=True")
+    for bval, bname in (
+        (reduce_only, "reduce_only"),
+        (kamino_reserve_decoded, "kamino_reserve_decoded"),
+        (verified_marginfi_v2, "verified_marginfi_v2"),
+        (jito_bam_enabled, "jito_bam_enabled"),
+    ):
+        if not isinstance(bval, bool):
+            raise ValueError(f"{bname} must be bool, got {bval!r}")
+    for ival, iname, lo, hi in (
+        (slot_elapsed_ms, "slot_elapsed_ms", 0, 10_000),
+        (cu_units, "cu_units", 1, 10_000_000),
+        (max_tip_share_bps, "max_tip_share_bps", 0, 10_000),
+        (p_land_bps, "p_land_bps", 0, 10_000),
+    ):
+        if isinstance(ival, bool) or not isinstance(ival, int) or ival < lo or ival > hi:
+            raise ValueError(f"{iname} must be int in [{lo}, {hi}], got {ival!r}")
+    if kamino_flash_loan_fee_sf is not None:
+        if isinstance(kamino_flash_loan_fee_sf, bool) or not isinstance(kamino_flash_loan_fee_sf, int) or kamino_flash_loan_fee_sf < 0:
+            raise ValueError(f"kamino_flash_loan_fee_sf must be non-negative int, got {kamino_flash_loan_fee_sf!r}")
+
+    repay_r = _w33_parse_rat(repay_notional_usd, "repay_notional_usd", allow_negative=False, allow_zero=False)
+    gross_r = _w33_parse_rat(gross_liq_profit_usd, "gross_liq_profit_usd", allow_negative=True)
+    cu_fee_r = _w33_parse_rat(cu_fee_usd, "cu_fee_usd", allow_negative=False)
+    base_fee_r = _w33_parse_rat(base_fee_usd, "base_fee_usd", allow_negative=False)
+    tip_r = _w33_parse_rat(jito_tip_usd, "jito_tip_usd", allow_negative=False)
+    fail_cost_r = _w33_parse_rat(failed_bundle_cost_usd, "failed_bundle_cost_usd", allow_negative=False)
+    min_net_r = _w33_parse_rat(min_net_profit_usd, "min_net_profit_usd", allow_negative=False)
+    supplied_fl_r = None if flash_fee_bps is None else _w33_parse_rat(flash_fee_bps, "flash_fee_bps", allow_negative=False)
+
+    is_fresh, age_ms, clock_status = _w33_check_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in _W33_RISK_REDUCTION_INTENTS)
+    route_norm = str(route_kind or "jito_bam").strip().lower()
+    if route_norm not in ("jito_bam", "jito_bundle", "tpu_direct"):
+        raise ValueError(f"Unsupported route_kind {route_kind!r}")
+
+    raw_vetoes: List[str] = []
+    if not is_fresh:
+        raw_vetoes.append(clock_status)
+
+    drift_blocked = any(_w33_is_drift_blocked(x) for x in (protocol, flash_provider, slot_leader, collateral_venue))
+    if drift_blocked:
+        raw_vetoes.append("DRIFT_PROTOCOL_BLOCKED")
+
+    # Kamino ceiling 1-bp floor & u64::MAX disabled-reserve guard
+    prov_norm = str(flash_provider or "").strip().lower()
+    resolved_fl_bp_r: Tuple[int, int] = (0, 1)
+    if prov_norm in _W33_KAMINO_ALIASES:
+        if kamino_flash_loan_fee_sf is not None:
+            if kamino_flash_loan_fee_sf == _W33_KAMINO_U64_MAX:
+                raw_vetoes.append("KAMINO_FLASH_LOAN_DISABLED_U64_MAX")
+                resolved_fl_bp_r = (1, 1)
+            elif kamino_flash_loan_fee_sf > _W33_KAMINO_SF_SCALE:
+                raw_vetoes.append("KAMINO_INVALID_SF")
+                resolved_fl_bp_r = (1, 1)
+            else:
+                decoded_r = _w33_rat_norm(kamino_flash_loan_fee_sf * 10_000, _W33_KAMINO_SF_SCALE)
+                if supplied_fl_r is not None and _w33_rat_cmp(supplied_fl_r, decoded_r) < 0:
+                    raw_vetoes.append("KAMINO_FLASH_FEE_UNDERSTATED")
+                    resolved_fl_bp_r = decoded_r
+                else:
+                    resolved_fl_bp_r = decoded_r if supplied_fl_r is None else supplied_fl_r
+        elif supplied_fl_r is None:
+            resolved_fl_bp_r = (1, 1)
+        elif supplied_fl_r[0] == 0 and not kamino_reserve_decoded:
+            raw_vetoes.append("KAMINO_ZERO_BP_UNVERIFIED")
+            resolved_fl_bp_r = (1, 1)
+        elif _w33_rat_cmp(supplied_fl_r, (1, 1)) < 0 and not kamino_reserve_decoded:
+            raw_vetoes.append("KAMINO_BELOW_1BP_CEILING_FLOOR")
+            resolved_fl_bp_r = (1, 1)
+        else:
+            resolved_fl_bp_r = supplied_fl_r
+    elif prov_norm in _W33_MARGINFI_ALIASES:
+        if not verified_marginfi_v2 and (supplied_fl_r is None or supplied_fl_r[0] == 0):
+            raw_vetoes.append("MARGINFI_V2_UNVERIFIED")
+            resolved_fl_bp_r = (1, 1)
+        else:
+            resolved_fl_bp_r = (0, 1) if supplied_fl_r is None else supplied_fl_r
+    elif supplied_fl_r is not None:
+        resolved_fl_bp_r = supplied_fl_r
+
+    # Jito BAM 20ms-auction EV tip guard (Wave 31-D)
+    if route_norm in ("jito_bam", "jito_bundle") and not jito_bam_enabled:
+        raw_vetoes.append("NON_JITO_LEADER")
+    if slot_elapsed_ms > _W33_SOL_SLOT_MS:
+        raw_vetoes.append("SLOT_PHASE_EXPIRED")
+    if cu_units > _W33_SOL_MAX_CU:
+        raw_vetoes.append("SOLANA_CU_LIMIT_EXCEEDED")
+
+    bam_offset = slot_elapsed_ms % 20
+    bam_haircut_bps = min(350, 50 * (bam_offset - 13)) if (route_norm == "jito_bam" and bam_offset > 13) else 0
+    eff_p_land_bps = max(0, p_land_bps - bam_haircut_bps)
+
+    flash_fee_usd_r = _w33_rat_mul(repay_r, _w33_rat_mul(resolved_fl_bp_r, (1, 10_000)))
+    pre_tip_surplus_r = _w33_rat_sub(gross_r, _w33_rat_add(flash_fee_usd_r, _w33_rat_add(cu_fee_r, base_fee_r)))
+    max_tip_r = (
+        _w33_rat_mul(pre_tip_surplus_r, (max_tip_share_bps, 10_000))
+        if pre_tip_surplus_r[0] > 0
+        else (0, 1)
+    )
+    if _w33_rat_cmp(tip_r, max_tip_r) > 0 and tip_r[0] > 0:
+        raw_vetoes.append("JITO_BAM_TIP_SHARE_EXCEEDED")
+
+    net_if_landed_r = _w33_rat_sub(pre_tip_surplus_r, tip_r)
+    eff_fail_cost_r = (
+        _w33_rat_add(fail_cost_r, _w33_rat_add(base_fee_r, cu_fee_r))
+        if route_norm == "tpu_direct"
+        else fail_cost_r
+    )
+    ev_win_r = _w33_rat_mul((eff_p_land_bps, 10_000), net_if_landed_r)
+    ev_loss_r = _w33_rat_mul((10_000 - eff_p_land_bps, 10_000), eff_fail_cost_r)
+    ev_usd_r = _w33_rat_sub(ev_win_r, ev_loss_r)
+
+    if _w33_rat_cmp(net_if_landed_r, min_net_r) < 0:
+        raw_vetoes.append("JITO_BAM_NET_PROFIT_BELOW_MIN")
+    if ev_usd_r[0] <= 0:
+        raw_vetoes.append("JITO_BAM_EV_NON_POSITIVE")
+
+    if risk_red:
+        allowed = True
+        eff_mult_r = (1, 1)
+        veto_reasons: List[str] = []
+        bypassed_vetoes = list(raw_vetoes)
+        action = f"ALLOW_{intent}"
+    else:
+        allowed = len(raw_vetoes) == 0
+        eff_mult_r = (1, 1) if allowed else (0, 1)
+        veto_reasons = list(raw_vetoes)
+        bypassed_vetoes = []
+        action = "ALLOW_ATOMIC_LIQUIDATION_BUNDLE" if allowed else "BLOCKED_ENTRY"
+
+    return {
+        "strategy": "defi_liquidation_keeper",
+        "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "order_intent": intent,
+        "reduce_only": risk_red,
+        "risk_reduction_bypass": risk_red,
+        "allowed": allowed,
+        "action": action,
+        "protocol": str(protocol).strip().lower(),
+        "flash_provider": prov_norm,
+        "route_kind": route_norm,
+        "drift_blocked": drift_blocked,
+        "resolved_flash_fee_bps": _w33_rat_str(resolved_fl_bp_r, 4, round_ceil=True),
+        "flash_fee_usd_ceil": _w33_rat_str(flash_fee_usd_r, 6, round_ceil=True),
+        "bam_20ms_haircut_bps": int(bam_haircut_bps),
+        "effective_p_land_bps": int(eff_p_land_bps),
+        "max_allowed_tip_usd": _w33_rat_str(max_tip_r, 6),
+        "jito_tip_usd": _w33_rat_str(tip_r, 6),
+        "net_if_landed_usd": _w33_rat_str(net_if_landed_r, 6),
+        "bam_expected_ev_usd": _w33_rat_str(ev_usd_r, 6),
+        "effective_size_mult": _w33_rat_str(eff_mult_r, 4),
+        "telemetry_fresh": is_fresh,
+        "telemetry_age_ms": age_ms,
+        "clock_status": clock_status,
+        "veto_reasons": veto_reasons,
+        "bypassed_vetoes": bypassed_vetoes,
     }
