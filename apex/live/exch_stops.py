@@ -44,10 +44,11 @@ import os
 import secrets
 import socket
 from dataclasses import asdict, dataclass
-from decimal import Decimal
+from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow, localcontext
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
 from ..fsutil import replace_retry
@@ -207,6 +208,76 @@ def compute_atr_stop_pct(atr_pct, mult: Decimal = ATR_MULT, min_pct: Decimal = D
         return max(min_pct, min(max_pct, mult * a))
     except ArithmeticError:                          # never raises, never drops a stop
         return min_pct
+
+
+# Never tighten a winner (Wave 36-LB1, opt-in: sync does not call it, since it sets stops from the mid and knows no entry price). Wave
+# 34-A's pilot found that a pure 4x ATR stop TIGHTENED momentum's swing stops and choked its winners, so the rule became max(4x ATR, the
+# rule's own stop) (docs/pending/WAVE34A_RETIRED_RESURRECTION_CANDIDATES.md). apply_never_tighten_atr_stop_floor applies that rule to one
+# position, exact in Decimal. It never moves a stop nearer the entry than the caller's own (proposed or resting) stop. It widens a stop only
+# as far as entry -/+ min_atr_mult x ATR, and never by more than PCT_MAX of the entry, so the floor is always a price above zero. A stop
+# at or past breakeven (a profit lock) is accepted only with allow_profit_trail, and then it can only move nearer the price. A risk
+# reduction (is_reduce_only) passes through unchanged, and nothing else is read for it.
+LONG_SIDES, SHORT_SIDES = ("long", "buy", "b"), ("short", "sell", "s")
+MAX_STOP_SHARE = Decimal(str(PCT_MAX))
+_STOP_EXACT = Context(prec=120, Emax=MAX_EMAX, Emin=MIN_EMIN, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])
+
+
+def _price(x, name: str) -> Decimal:
+    """x as an exact finite Decimal above zero. ValueError for a bool, None, NaN, Inf, zero, a negative, or anything that is not a number."""
+    try:
+        d = ((x if isinstance(x, Decimal) else Decimal(str(x)))
+             if isinstance(x, (Decimal, int, float, str)) and not isinstance(x, bool) else None)
+    except ArithmeticError:
+        d = None
+    if d is None or not d.is_finite() or d <= 0:
+        raise ValueError(f"{name} {x!r} is not a finite number above zero")
+    return d
+
+
+def position_side(side) -> int:
+    """+1 for a long position, -1 for a short. This is the POSITION's side, never the stop order's (Stop.side is SELL for a long)."""
+    s = side.strip().lower() if isinstance(side, str) else None
+    if s in LONG_SIDES or s in SHORT_SIDES:
+        return 1 if s in LONG_SIDES else -1
+    if type(side) is int and side in (1, -1):
+        return side
+    raise ValueError(f"side {side!r} is not long or short")
+
+
+def apply_never_tighten_atr_stop_floor(entry_price, proposed_stop_price, current_stop_price, side, atr, *,
+                                       min_atr_mult: Decimal = ATR_MULT, is_reduce_only: bool = False,
+                                       allow_profit_trail: bool = False) -> dict:
+    """The stop for one position that never chokes a winner (see above). current_stop_price is the stop resting now, or None.
+    Returns stop_price (the stop to set), atr_floor_stop, side ("long" or "short"), action, changed (whether stop_price differs from
+    the proposed stop) and risk_reduction_bypass. Fails closed with ValueError on anything it cannot read exactly: a price, ATR or
+    multiple that is not a finite number above zero (a bool, NaN, Inf, 0, -1), a side that is neither long nor short, a flag that is not
+    a bool, a stop on the profit side of the entry without allow_profit_trail, or arithmetic that would need rounding."""
+    proposed = _price(proposed_stop_price, "proposed_stop_price")
+    if isinstance(is_reduce_only, (bool, np.bool_)) and is_reduce_only:       # first: a reduction is never widened or refused
+        return {"stop_price": proposed, "atr_floor_stop": None, "side": None, "action": "RISK_REDUCTION_BYPASS", "changed": False,
+                "risk_reduction_bypass": True}
+    if not isinstance(is_reduce_only, (bool, np.bool_)) or not isinstance(allow_profit_trail, (bool, np.bool_)):
+        raise ValueError("is_reduce_only and allow_profit_trail must be bools")
+    sgn = position_side(side)
+    entry, a, mult = _price(entry_price, "entry_price"), _price(atr, "atr"), _price(min_atr_mult, "min_atr_mult")
+    current = None if current_stop_price is None else _price(current_stop_price, "current_stop_price")
+    given = [s for s in (proposed, current) if s is not None]
+    locked = [s for s in given if (s >= entry if sgn > 0 else s <= entry)]   # at or past breakeven: a long's stop at or above its entry
+    if locked and not allow_profit_trail:
+        raise ValueError(f"a stop at {locked[0]} is on the profit side of the entry {entry} and allow_profit_trail is off")
+    try:
+        with localcontext(_STOP_EXACT):              # exact or refused: Inexact is trapped, and the exponent range never overflows
+            floor = entry - sgn * min(mult * a, entry * MAX_STOP_SHARE)
+    except ArithmeticError:
+        raise ValueError(f"the ATR floor for entry {entry} and ATR {a} cannot be computed exactly") from None
+    if locked:                                       # allow_profit_trail: a locked profit only ever moves nearer the price
+        stop = max(given) if sgn > 0 else min(given)
+        action = "PROFIT_TRAIL" if stop == proposed else "KEPT_CURRENT"
+    else:                                            # never nearer the entry than the caller's own stop or the ATR floor
+        stop = min(given + [floor]) if sgn > 0 else max(given + [floor])
+        action = "KEPT_PROPOSED" if stop == proposed else "KEPT_CURRENT" if stop == current else "WIDENED_TO_ATR_FLOOR"
+    return {"stop_price": stop, "atr_floor_stop": floor, "side": "long" if sgn > 0 else "short", "action": action,
+            "changed": stop != proposed, "risk_reduction_bypass": False}
 
 
 def weighted_pcts(positions: Mapping[str, float], mids: Mapping[str, float], equity: float, pct: float,
