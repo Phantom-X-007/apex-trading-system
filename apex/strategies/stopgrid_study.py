@@ -19,20 +19,70 @@ import os
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
+from decimal import Decimal, localcontext
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Unpack
 
 import numpy as np
 import pandas as pd
 from numba import njit
 
+from apex.strategies.hl_mm.study import Wave34StudyInputs, _wave34_study_cost_and_evidence
 from apex.strategies.stopgrid import (OPP_CANCEL, OPP_HEDGE, OPP_SAR, TP_BASKET, TP_POS, TP_TRAIL, CostModel,
                                       GridConfig, Stream, adverse_fill_window, bars_to_adverse_path, simulate,
                                       step_from_vol, summarize)
+from apex.throne.strategies.breakout_strategy import (
+    Wave34Number,
+    _WAVE34_CONTEXT,
+    _wave34_clock,
+    _wave34_decimal,
+    _wave34_intent,
+    _wave34_result,
+)
 
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 PAPER_SHADOW_ONLY: bool = True
 LIVE_ORDER_CAPABLE: bool = False
+live_order_capable = False
+WAVE33_INFRA_UPGRADED = True
+WAVE34_RESURRECTION_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    *, live: bool = False, reduce_only: bool = False, order_intent: str = "ENTRY",
+    telemetry_ts_ms: int | None = None, now_ms: int | None = None, max_age_ms: int = 300_000,
+    atr: Wave34Number | None = None, base_grid_spacing: Wave34Number | None = None,
+    bocpd_changepoint_prob: Wave34Number | None = None,
+    **inputs: Unpack[Wave34StudyInputs],
+) -> dict[str, object]:
+    """Evaluate a paper grid using quote-currency spacing max(base, 1.5 ATR).
+
+    Pause new rungs at a BOCPD changepoint probability of 0.50 or higher.
+    The gate requires gross maker edge to clear twice modeled round-trip cost.
+    """
+    strategy = "stopgrid.study"
+    intent = _wave34_intent(live, reduce_only, order_intent)
+    if intent not in {"ENTRY", "NORMAL"}:
+        return _wave34_result(strategy, intent, promotion_eligible=False, nettable_flow_tag=None)
+    vetoes = _wave34_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    atr_value = _wave34_decimal(atr, "atr", positive=True)
+    base = _wave34_decimal(base_grid_spacing, "base_grid_spacing", positive=True)
+    probability = _wave34_decimal(bocpd_changepoint_prob, "bocpd_changepoint_prob", maximum=1)
+    cost, evidence = _wave34_study_cost_and_evidence(vetoes, vpin_limit=Decimal("0.80"), **inputs)
+    if None in (atr_value, base, probability):
+        vetoes.append("MISSING_STOPGRID_TELEMETRY")
+    if probability is not None and probability >= Decimal("0.50"):
+        vetoes.append("BOCPD_TREND_BREAK_PAUSE")
+    spacing = None
+    if atr_value is not None and base is not None:
+        with localcontext(_WAVE34_CONTEXT):
+            spacing = max(base, Decimal("1.5") * atr_value)
+    return _wave34_result(
+        strategy, intent, vetoes, **cost, **evidence,
+        grid_spacing=str(spacing) if spacing is not None else None,
+        nettable_flow_tag=None if vetoes else "CENTER_BOOK_NETTABLE",
+        promotion_eligible=not vetoes and not evidence["promotion_veto_reasons"],
+    )
 
 # ------------------------------------------------------------------ venues (base costs; stress = x2 slippage)
 # HL core perps base tier (GROUND_TRUTH 1.1); HIP-3 xyz growth mode with deployerFeeScale 1.0: 4.5 x 2 x 0.1 =

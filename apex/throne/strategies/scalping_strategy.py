@@ -32,9 +32,11 @@ from __future__ import annotations
 import logging
 import math
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Tuple, Unpack
 
 from apex.throne.base_strategy import BaseStrategy
+from apex.throne.strategies.breakout_strategy import ThroneOverlayInputs, _apply_throne_overlay
 from apex.throne import indicators as ind
 from apex.throne.types import (
     Direction,
@@ -46,6 +48,16 @@ from apex.throne.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+WAVE33_INFRA_UPGRADED = True
+WAVE34_RESURRECTION_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(**inputs: Unpack[ThroneOverlayInputs]) -> dict[str, Any]:
+    """Admit only ALO scalps within 20 ms, with stricter toxicity and cascade guards."""
+    return _apply_throne_overlay(
+        "scalping", cascade_confirmation=False, vpin_limit=Decimal("0.65"), max_rtt_ms=20, **inputs,
+    )
 
 NaN = float("nan")
 

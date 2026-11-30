@@ -36,7 +36,8 @@ from __future__ import annotations
 import logging
 import math
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
+from typing import Any, Dict, List, Optional, Tuple, TypedDict, Unpack
 
 from apex.throne.base_strategy import BaseStrategy
 from apex.throne import indicators as ind
@@ -52,6 +53,275 @@ from apex.throne.types import (
 logger = logging.getLogger(__name__)
 
 NaN = float("nan")
+
+WAVE33_INFRA_UPGRADED = True
+WAVE34_RESURRECTION_UPGRADED = True
+
+# These helpers are shared by the archived overlays. Keep their dependencies
+# limited to the standard library: Throne's backtest registry is live-reachable.
+_WAVE34_CONTEXT = Context(prec=60, rounding=ROUND_HALF_EVEN)
+_WAVE34_MAX_EPOCH_MS = 253_402_300_799_999
+Wave34Number = Decimal | str | int | float
+
+
+class Wave34MarketInputs(TypedDict, total=False):
+    symbol: str
+    hip3_growth_mode: bool
+    execution_style: str
+    hl_cancel_priority_rtt_ms: Wave34Number
+    expected_edge_bps: Wave34Number
+    vpin: Wave34Number
+    round_trip_spread_bps: Wave34Number
+    round_trip_slippage_bps: Wave34Number
+    funding_drag_bps: Wave34Number
+
+
+class ThroneOverlayInputs(Wave34MarketInputs, total=False):
+    live: bool
+    reduce_only: bool
+    order_intent: str
+    telemetry_ts_ms: int
+    now_ms: int
+    max_age_ms: int
+    price: Wave34Number
+    atr: Wave34Number
+    side: int
+    btc_price: Wave34Number
+    btc_ma200: Wave34Number
+    r2_box_stress_bp: Wave34Number
+    bocpd_changepoint_prob: Wave34Number
+    conformal_halfwidth_bps: Wave34Number
+    o2_cascade_side: int
+    o4_manipulation_veto: bool
+
+
+def _wave34_decimal(value: Wave34Number | None, name: str, *, minimum: int | None = 0,
+                    maximum: int = 10**18, positive: bool = False) -> Decimal | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (Decimal, str, int, float)):
+        raise ValueError(f"{name} must be a finite decimal")
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        raise ValueError(f"{name} must be a finite decimal") from None
+    if not number.is_finite():
+        raise ValueError(f"{name} must be a finite decimal")
+    if (number.copy_abs() > maximum or (minimum is not None and number < minimum)
+            or (positive and number <= 0) or number.as_tuple().exponent < -24):
+        raise ValueError(f"{name} is outside the supported range or decimal precision")
+    return number
+
+
+def _wave34_ms(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or not 0 <= value <= _WAVE34_MAX_EPOCH_MS:
+        raise ValueError(f"{name} must be a nonnegative integer number of milliseconds")
+    return value
+
+
+def _wave34_clock(telemetry_ts_ms: int | None, now_ms: int | None, max_age_ms: int) -> list[str]:
+    """Freshness of the oldest availability timestamp in the supplied snapshot."""
+    observed = _wave34_ms(telemetry_ts_ms, "telemetry_ts_ms")
+    now = _wave34_ms(now_ms, "now_ms")
+    limit = _wave34_ms(max_age_ms, "max_age_ms")
+    if limit is None:
+        raise ValueError("max_age_ms is required")
+    if observed is None or now is None:
+        return ["MISSING_TELEMETRY_TIMESTAMP"]
+    if observed > now:
+        return ["FUTURE_TELEMETRY"]
+    if now - observed > limit:
+        return ["STALE_TELEMETRY"]
+    return []
+
+
+def _wave34_intent(live: bool, reduce_only: bool, order_intent: str) -> str:
+    if live is not False:
+        raise PermissionError("PAPER_SHADOW_ONLY: archived strategy overlays refuse live execution")
+    if not isinstance(reduce_only, bool):
+        raise ValueError("reduce_only must be bool")
+    intent = order_intent.strip().upper() if isinstance(order_intent, str) else None
+    if intent in {"REDUCE_ONLY", "HALT", "FLATTEN"}:
+        return intent
+    if reduce_only:
+        return "REDUCE_ONLY"
+    if intent not in {"ENTRY", "NORMAL"}:
+        raise ValueError(f"unsupported order_intent: {order_intent!r}")
+    return intent
+
+
+def _wave34_result(strategy: str, intent: str, vetoes: list[str] | None = None,
+                   size: Decimal = Decimal(1), **details: Any) -> dict[str, Any]:
+    reduction = intent in {"REDUCE_ONLY", "HALT", "FLATTEN"}
+    reasons = [] if reduction or vetoes is None else vetoes
+    return {
+        "strategy": strategy,
+        "execution_mode": "PAPER_SHADOW_ONLY",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+        "wave34_resurrection_upgraded": WAVE34_RESURRECTION_UPGRADED,
+        "order_intent": intent,
+        "allowed": not reasons,
+        "risk_reduction_bypass": reduction,
+        "effective_size_mult": "1" if reduction else "0" if reasons else str(size),
+        "veto_reasons": reasons,
+        **details,
+    }
+
+
+def _wave34_direction(side: int | None, name: str, *, allow_flat: bool = False) -> int | None:
+    valid = (-1, 0, 1) if allow_flat else (-1, 1)
+    if side is not None and (type(side) is not int or side not in valid):
+        raise ValueError(f"{name} must be one of {valid}")
+    return side
+
+
+def _wave34_regime(btc_price: Wave34Number | None, btc_ma200: Wave34Number | None,
+                   r2_box_stress_bp: Wave34Number | None) -> Decimal | None:
+    btc = _wave34_decimal(btc_price, "btc_price", positive=True)
+    ma200 = _wave34_decimal(btc_ma200, "btc_ma200", positive=True)
+    box = _wave34_decimal(r2_box_stress_bp, "r2_box_stress_bp", minimum=-500, maximum=10_000)
+    if btc is None or ma200 is None or box is None:
+        return None
+    if box >= 130 or (box >= 100 and btc < ma200):
+        return Decimal("0.25")
+    if box >= 100 or btc < ma200:
+        return Decimal("0.5")
+    return Decimal(1)
+
+
+def _wave34_maker_fee(symbol: str | None, hip3_growth_mode: bool) -> Decimal | None:
+    if not isinstance(hip3_growth_mode, bool):
+        raise ValueError("hip3_growth_mode must be bool")
+    if symbol is None:
+        return None
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError("symbol must be a nonempty string")
+    if ":" in symbol:
+        return Decimal("0.3") if hip3_growth_mode else Decimal("3")
+    if hip3_growth_mode:
+        raise ValueError("hip3_growth_mode requires a builder-prefixed symbol")
+    return Decimal("1.5")
+
+
+def _wave34_alo(rtt_ms: Wave34Number | None, max_rtt_ms: int = 40) -> bool:
+    rtt = _wave34_decimal(rtt_ms, "hl_cancel_priority_rtt_ms")
+    return rtt is not None and rtt <= max_rtt_ms
+
+
+def _wave34_cost_gate(
+    vetoes: list[str], *, vpin_limit: Decimal, max_rtt_ms: int = 40,
+    symbol: str | None = None, hip3_growth_mode: bool = False, execution_style: str = "ALO_MAKER",
+    hl_cancel_priority_rtt_ms: Wave34Number | None = None, expected_edge_bps: Wave34Number | None = None,
+    vpin: Wave34Number | None = None, round_trip_spread_bps: Wave34Number | None = None,
+    round_trip_slippage_bps: Wave34Number | None = None, funding_drag_bps: Wave34Number | None = None,
+) -> tuple[Decimal | None, dict[str, Any]]:
+    """Gross edge must exceed twice modeled round-trip cost, all in bp.
+
+    Model two maker fees, two VPIN-scaled adverse selection charges (4 bp at
+    VPIN=1 per leg), spread, slippage and funding drag over the round trip.
+    """
+    maker = _wave34_maker_fee(symbol, hip3_growth_mode)
+    edge = _wave34_decimal(expected_edge_bps, "expected_edge_bps", minimum=-(10**18))
+    toxicity = _wave34_decimal(vpin, "vpin", maximum=1)
+    spread = _wave34_decimal(round_trip_spread_bps, "round_trip_spread_bps")
+    slippage = _wave34_decimal(round_trip_slippage_bps, "round_trip_slippage_bps")
+    funding = _wave34_decimal(funding_drag_bps, "funding_drag_bps")
+    cancel_priority = _wave34_alo(hl_cancel_priority_rtt_ms, max_rtt_ms)
+    if not isinstance(execution_style, str):
+        raise ValueError("execution_style must be a string")
+    if execution_style.strip().upper() != "ALO_MAKER" or not cancel_priority:
+        vetoes.append("CANCEL_PRIORITY_ALO_REQUIRED")
+    if toxicity is not None and toxicity >= vpin_limit:
+        vetoes.append("VPIN_TOXICITY_PAUSE")
+
+    net = cost = hurdle = None
+    if None in (maker, edge, toxicity, spread, slippage, funding):
+        vetoes.append("MISSING_EXECUTION_COST_TELEMETRY")
+    else:
+        with localcontext(_WAVE34_CONTEXT):
+            cost = 2 * maker + 8 * toxicity + spread + slippage + funding
+            hurdle = 2 * cost
+            net = edge - cost
+        if edge <= hurdle:
+            vetoes.append("EDGE_AT_OR_BELOW_DOUBLE_ROUND_TRIP_COST")
+    return net, {
+        "cancel_priority_eligible": cancel_priority and execution_style.strip().upper() == "ALO_MAKER",
+        "maker_fee_bps": str(maker) if maker is not None else None,
+        "round_trip_cost_bps": str(cost) if cost is not None else None,
+        "minimum_edge_bps": str(hurdle) if hurdle is not None else None,
+        "net_edge_bps": str(net) if net is not None else None,
+        "taker_fallback_allowed": False,
+    }
+
+
+def _apply_throne_overlay(
+    strategy: str, *, cascade_confirmation: bool, vpin_limit: Decimal, max_rtt_ms: int = 40,
+    live: bool = False, reduce_only: bool = False, order_intent: str = "ENTRY",
+    telemetry_ts_ms: int | None = None, now_ms: int | None = None, max_age_ms: int = 300_000,
+    price: Wave34Number | None = None, atr: Wave34Number | None = None, side: int | None = None,
+    btc_price: Wave34Number | None = None, btc_ma200: Wave34Number | None = None,
+    r2_box_stress_bp: Wave34Number | None = None,
+    bocpd_changepoint_prob: Wave34Number | None = None, conformal_halfwidth_bps: Wave34Number | None = None,
+    o2_cascade_side: int | None = None, o4_manipulation_veto: bool | None = None,
+    **execution: Unpack[Wave34MarketInputs],
+) -> dict[str, Any]:
+    """Use only telemetry available as of now_ms.
+
+    ATR and prices are in quote currency. The stop is price minus side times
+    4 ATR. Size = regime times (1 - 0.85 × BOCPD changepoint probability)
+    times net edge / (net edge + adaptive conformal half-width), floored at
+    0.15 before the regime multiplier. O2 sides are signed, zero means clear.
+    """
+    intent = _wave34_intent(live, reduce_only, order_intent)
+    if intent not in {"ENTRY", "NORMAL"}:
+        return _wave34_result(strategy, intent, nettable_flow_tag=None)
+
+    vetoes = _wave34_clock(telemetry_ts_ms, now_ms, max_age_ms)
+    px = _wave34_decimal(price, "price", positive=True)
+    atr_value = _wave34_decimal(atr, "atr", positive=True)
+    side = _wave34_direction(side, "side")
+    cascade = _wave34_direction(o2_cascade_side, "o2_cascade_side", allow_flat=True)
+    regime = _wave34_regime(btc_price, btc_ma200, r2_box_stress_bp)
+    probability = _wave34_decimal(bocpd_changepoint_prob, "bocpd_changepoint_prob", maximum=1)
+    width = _wave34_decimal(conformal_halfwidth_bps, "conformal_halfwidth_bps")
+    net, cost = _wave34_cost_gate(vetoes, vpin_limit=vpin_limit, max_rtt_ms=max_rtt_ms, **execution)
+    if o4_manipulation_veto is not None and not isinstance(o4_manipulation_veto, bool):
+        raise ValueError("o4_manipulation_veto must be bool")
+    if None in (px, atr_value, side, cascade, regime, probability, width, o4_manipulation_veto):
+        vetoes.append("MISSING_STRATEGY_TELEMETRY")
+    if o4_manipulation_veto:
+        vetoes.append("O4_MANIPULATION_VETO")
+    if cascade_confirmation and cascade != side:
+        vetoes.append("O2_CONTINUATION_NOT_CONFIRMED")
+    if not cascade_confirmation and cascade not in (0, None):
+        vetoes.append("O2_ACTIVE_CASCADE_VETO")
+
+    stop = distance = None
+    size = Decimal(0)
+    with localcontext(_WAVE34_CONTEXT):
+        if None not in (px, atr_value, side):
+            distance = 4 * atr_value
+            stop = px - side * distance
+            if stop <= 0:
+                vetoes.append("NONPOSITIVE_ATR_STOP")
+        if not vetoes:
+            size = regime * max(Decimal("0.15"), (1 - Decimal("0.85") * probability) * (net / (net + width)))
+    return _wave34_result(
+        strategy, intent, vetoes, size, **cost, side=side,
+        stop_price=str(stop) if stop is not None else None,
+        stop_distance=str(distance) if distance is not None else None,
+        regime_size_mult=str(regime) if regime is not None else None,
+        nettable_flow_tag=None if vetoes else "CENTER_BOOK_NETTABLE",
+    )
+
+
+def apply_wave33_infra_overlay(**inputs: Unpack[ThroneOverlayInputs]) -> dict[str, Any]:
+    """Require an O2 cascade in the direction of the candidate range breakout."""
+    return _apply_throne_overlay("breakout", cascade_confirmation=True, vpin_limit=Decimal("0.80"), **inputs)
 
 
 class BreakoutStrategy(BaseStrategy):
