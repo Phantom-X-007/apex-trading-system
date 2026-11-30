@@ -1,0 +1,1822 @@
+/* APEX Frontier Command OS: design system layer (frontier_os.css, Wave 39-B, v22.0.0).
+   Sits on top of app.css + wow_skin.css. Every selector is namespaced .fos-* or keyed by
+   [data-edition], so loading this file changes nothing until the shell opts in.
+
+   Editions (set data-edition on <body> for the whole shell, or on any component locally):
+     prime      APEX PRIME       Ember           #ff6a2b
+     intafaced  APEX INTAFACED   Electric Cyan   #22e6d6
+     terminal   APEX TERMINAL    Sovereign Gold  #f5b544
+
+   Invariants: pure local CSS (no remote hosts, no stylesheet imports, no image loads);
+   text tokens hold WCAG >= 4.5:1 on all four surface tiers; >= 44px tap targets under
+   700px; zero horizontal page overflow (min-width: 0 + min(100%, n) grid tracks);
+   every animation stops under prefers-reduced-motion: reduce. */
+
+/* ------------------------------------------------------------------ 1. Tokens */
+:root {
+  /* surface tiers, darkest to lightest */
+  --fos-void: #050608;
+  --fos-well: #07080b;
+  --fos-plate: #0a0c10;
+  --fos-elevated: #11141a;
+  --fos-hover: #161a22;
+
+  /* hairlines (decorative only, never text) */
+  --fos-line: #1b2028;
+  --fos-hair: #262d38;
+  --fos-hair-hi: #3a4352;
+  --fos-grid-dot: #1a1f28;
+
+  /* text tiers (contrast-checked against every surface tier) */
+  --fos-text: #f3f5f8;
+  --fos-text2: #c8ced8;
+  --fos-muted: #9099a8;
+
+  /* semantic tones */
+  --fos-ok: #3ddc97;
+  --fos-warn: #ffc65c;
+  --fos-crit: #ff7383;
+  --fos-info: #8fc0ff;
+  --fos-sim: #b9a4ff;
+  --fos-ok-soft: #3ddc971a;
+  --fos-warn-soft: #ffc65c1a;
+  --fos-crit-soft: #ff73831f;
+  --fos-info-soft: #8fc0ff1a;
+  --fos-sim-soft: #b9a4ff1a;
+
+  /* edition accent (defaults to PRIME Ember until data-edition is set) */
+  --fos-accent: #ff6a2b;
+  --fos-accent-2: #ff925c;
+  --fos-accent-ink: #050608;
+  --fos-accent-soft: #ff6a2b1a;
+  --fos-accent-line: #ff6a2b59;
+  --fos-horizon: #ff6a2b14;
+
+  /* geometry: crisp structural radii instead of 14px blobs */
+  --fos-r-xs: 2px;
+  --fos-r-sm: 4px;
+  --fos-r-md: 6px;
+  --fos-r-lg: 8px;
+  --fos-gap: 12px;
+  --fos-pad: 16px;
+  --fos-tap: 34px;
+
+  /* type */
+  --fos-font-num: "Archivo", var(--num, var(--sans, system-ui, sans-serif));
+  --fos-font-mono: "JetBrains Mono", var(--mono, ui-monospace, monospace);
+  --fos-font-sans: "Inter", var(--sans, system-ui, sans-serif);
+
+  /* motion */
+  --fos-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --fos-fast: 140ms;
+  --fos-med: 260ms;
+}
+
+[data-edition="prime"] {
+  --fos-accent: #ff6a2b;
+  --fos-accent-2: #ff925c;
+  --fos-accent-ink: #050608;
+  --fos-accent-soft: #ff6a2b1a;
+  --fos-accent-line: #ff6a2b59;
+  --fos-horizon: #ff6a2b14;
+}
+
+[data-edition="intafaced"] {
+  --fos-accent: #22e6d6;
+  --fos-accent-2: #7ff3e8;
+  --fos-accent-ink: #050608;
+  --fos-accent-soft: #22e6d61a;
+  --fos-accent-line: #22e6d659;
+  --fos-horizon: #22e6d612;
+}
+
+[data-edition="terminal"] {
+  --fos-accent: #f5b544;
+  --fos-accent-2: #ffd27f;
+  --fos-accent-ink: #050608;
+  --fos-accent-soft: #f5b5441a;
+  --fos-accent-line: #f5b54459;
+  --fos-horizon: #f5b54412;
+}
+
+/* ------------------------------------------------------------------ 2. Ground: obsidian void + telemetry grid + edition horizon */
+body[data-edition] {
+  background-color: var(--fos-void);
+  background-image:
+    linear-gradient(180deg, var(--fos-horizon) 0, transparent 320px),
+    radial-gradient(circle at 1px 1px, var(--fos-grid-dot) 1px, transparent 1.4px);
+  background-size: 100% 100%, 22px 22px;
+  background-repeat: no-repeat, repeat;
+  background-attachment: fixed, fixed;
+  color: var(--fos-text);
+}
+
+body[data-edition]::before {
+  content: "";
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 1px;
+  z-index: 60;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--fos-accent-line) 18%, var(--fos-accent) 50%, var(--fos-accent-line) 82%, transparent);
+  opacity: 0.85;
+}
+
+.fos-root,
+.fos-root *,
+[data-fos-command-hud],
+[data-fos-command-hud] *,
+[data-fos-alert-drawer],
+[data-fos-alert-drawer] * {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.fos-root {
+  font-family: var(--fos-font-sans);
+  color: var(--fos-text);
+  display: grid;
+  gap: var(--fos-gap);
+  max-width: 100%;
+}
+
+/* ------------------------------------------------------------------ 3. Primitives: index, numerals, labels, pills, buttons */
+.fos-idx {
+  font-family: var(--fos-font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  color: var(--fos-accent);
+  white-space: nowrap;
+}
+
+.fos-k {
+  font-family: var(--fos-font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--fos-muted);
+}
+
+.fos-num {
+  font-family: var(--fos-font-num);
+  font-stretch: 78%;
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--fos-text);
+  transition: color var(--fos-med) var(--fos-ease), background-color var(--fos-med) var(--fos-ease);
+}
+
+.fos-num-hero {
+  font-size: clamp(22px, 2.3vw, 34px);
+  line-height: 1.05;
+}
+
+.fos-num-md {
+  font-size: clamp(17px, 1.5vw, 21px);
+  line-height: 1.15;
+}
+
+.fos-mono {
+  font-family: var(--fos-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.fos-sub {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fos-text2);
+}
+
+.fos-muted {
+  color: var(--fos-muted);
+}
+
+.is-ok { color: var(--fos-ok); }
+.is-warn { color: var(--fos-warn); }
+.is-crit { color: var(--fos-crit); }
+.is-info { color: var(--fos-info); }
+.is-sim { color: var(--fos-sim); }
+.is-accent { color: var(--fos-accent); }
+
+.fos-flash {
+  animation: fos-num-flash 900ms var(--fos-ease) 1;
+}
+
+.fos-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+  padding: 2px 8px;
+  border: 1px solid var(--fos-hair);
+  border-radius: var(--fos-r-xs);
+  background: var(--fos-well);
+  color: var(--fos-text2);
+  font-family: var(--fos-font-mono);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  line-height: 1.2;
+}
+
+.fos-pill.is-ok { color: var(--fos-ok); border-color: var(--fos-ok-soft); background: var(--fos-ok-soft); }
+.fos-pill.is-warn { color: var(--fos-warn); border-color: var(--fos-warn-soft); background: var(--fos-warn-soft); }
+.fos-pill.is-crit { color: var(--fos-crit); border-color: var(--fos-crit-soft); background: var(--fos-crit-soft); }
+.fos-pill.is-info { color: var(--fos-info); border-color: var(--fos-info-soft); background: var(--fos-info-soft); }
+.fos-pill.is-sim { color: var(--fos-sim); border-color: var(--fos-sim-soft); background: var(--fos-sim-soft); }
+.fos-pill.is-accent { color: var(--fos-accent); border-color: var(--fos-accent-line); background: var(--fos-accent-soft); }
+
+/* Button hardening. wow_skin.css skins every <button> with !important (background, border, radius,
+   font, colour, shadow) plus a button:hover:not(:disabled) rule at specificity 0,2,1. Frontier
+   controls restate their look with !important at a higher specificity so edition accents and
+   tone states survive. Every button state below therefore pairs with a :hover:not(:disabled)
+   variant. Load this file after wow_skin.css. */
+.fos-btn,
+.fos-ed-opt,
+.fos-ed-badge,
+.fos-lens,
+.fos-hud-pill,
+.fos-tab,
+.fos-seg > button,
+.fos-algo-opt {
+  box-shadow: none !important;
+  line-height: 1.2 !important;
+  transition: border-color var(--fos-fast) var(--fos-ease), box-shadow var(--fos-fast) var(--fos-ease), background-color var(--fos-fast) var(--fos-ease), color var(--fos-fast) var(--fos-ease) !important;
+}
+
+.fos-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: var(--fos-tap);
+  padding: 6px 12px;
+  border: 1px solid var(--fos-hair) !important;
+  border-radius: var(--fos-r-sm) !important;
+  background: var(--fos-elevated) !important;
+  color: var(--fos-text) !important;
+  font-family: var(--fos-font-sans) !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.01em !important;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.fos-btn:hover:not(:disabled) {
+  border-color: var(--fos-accent-line) !important;
+  box-shadow: inset 0 0 0 1px var(--fos-accent-soft), 0 0 0 1px var(--fos-accent-soft) !important;
+  background: var(--fos-hover) !important;
+  color: var(--fos-text) !important;
+}
+
+.fos-btn.is-primary {
+  background: var(--fos-accent) !important;
+  border-color: var(--fos-accent) !important;
+  color: var(--fos-accent-ink) !important;
+}
+
+.fos-btn.is-primary:hover:not(:disabled) {
+  background: var(--fos-accent-2) !important;
+  border-color: var(--fos-accent-2) !important;
+  color: var(--fos-accent-ink) !important;
+  box-shadow: none !important;
+}
+
+.fos-btn.is-quiet {
+  background: transparent !important;
+  color: var(--fos-text2) !important;
+}
+
+.fos-root :focus-visible,
+[data-fos-command-hud] :focus-visible,
+[data-fos-alert-drawer] :focus-visible,
+.fos-ed-switch :focus-visible,
+.fos-ed-compact :focus-visible,
+.fos-lens-bar :focus-visible,
+.fos-ribbon :focus-visible {
+  outline: 2px solid var(--fos-accent);
+  outline-offset: 2px;
+}
+
+/* Hairline cell grids: each cell draws its own 1px outline into the 1px gap, so a part-filled last
+   row shows plain surface instead of a grey block. Zero specificity, so focus rings still win. */
+:where(.fos-kpis, .fos-lens-bar, .fos-alert-list, .fos-stats, .fos-rules, .fos-toxic, .fos-seg) > * {
+  outline: 1px solid var(--fos-line);
+}
+
+/* Focus rings inside clipped grids sit inset so overflow: hidden never cuts them. */
+.fos-lens-bar > :focus-visible,
+.fos-seg > :focus-visible,
+.fos-alert-list :focus-visible {
+  outline-offset: -3px;
+}
+
+.fos-link {
+  color: var(--fos-accent);
+  text-decoration: none;
+  border-bottom: 1px solid var(--fos-accent-line);
+  font-weight: 600;
+}
+
+.fos-link:hover {
+  border-bottom-color: var(--fos-accent);
+}
+
+/* ------------------------------------------------------------------ 4. Architectural panels: console, plate, well, reticles, scan beam */
+.fos-console {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--fos-hair);
+  border-radius: var(--fos-r-lg);
+  background: linear-gradient(180deg, var(--fos-elevated) 0, var(--fos-plate) 120px);
+  padding: var(--fos-pad);
+  display: grid;
+  gap: var(--fos-gap);
+}
+
+/* four L-bracket registration reticles from one pseudo-element */
+.fos-console::before {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  pointer-events: none;
+  background:
+    linear-gradient(var(--fos-accent-line), var(--fos-accent-line)) left top / 12px 1px no-repeat,
+    linear-gradient(var(--fos-accent-line), var(--fos-accent-line)) left top / 1px 12px no-repeat,
+    linear-gradient(var(--fos-accent-line), var(--fos-accent-line)) right top / 12px 1px no-repeat,
+    linear-gradient(var(--fos-accent-line), var(--fos-accent-line)) right top / 1px 12px no-repeat,
+    linear-gradient(var(--fos-accent-line), var(--fos-accent-line)) left bottom / 12px 1px no-repeat,
+    linear-gradient(var(--fos-accent-line), var(--fos-accent-line)) left bottom / 1px 12px no-repeat,
+    linear-gradient(var(--fos-accent-line), var(--fos-accent-line)) right bottom / 12px 1px no-repeat,
+    linear-gradient(var(--fos-accent-line), var(--fos-accent-line)) right bottom / 1px 12px no-repeat;
+}
+
+/* telemetry beacon travelling the top hairline */
+.fos-console::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 38%;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--fos-accent) 50%, transparent);
+  animation: fos-scan-beam 7s var(--fos-ease) infinite;
+}
+
+.fos-plate {
+  position: relative;
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-md);
+  background: var(--fos-plate);
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+
+.fos-well {
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-sm);
+  background: var(--fos-well);
+  box-shadow: inset 0 1px 0 #00000066, inset 0 0 0 1px #00000033;
+  padding: 10px 12px;
+}
+
+.fos-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.fos-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin: 0;
+  font-family: var(--fos-font-num);
+  font-stretch: 85%;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--fos-text);
+}
+
+.fos-h1 {
+  margin: 0;
+  font-family: var(--fos-font-num);
+  font-stretch: 80%;
+  font-size: clamp(18px, 2vw, 24px);
+  font-weight: 750;
+  letter-spacing: 0.01em;
+  text-transform: uppercase;
+  color: var(--fos-text);
+}
+
+.fos-prov {
+  font-family: var(--fos-font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  color: var(--fos-muted);
+  overflow-wrap: anywhere;
+}
+
+.fos-empty {
+  border: 1px dashed var(--fos-hair);
+  border-radius: var(--fos-r-sm);
+  padding: 12px;
+  color: var(--fos-text2);
+  font-size: 12.5px;
+  line-height: 1.5;
+  background: var(--fos-well);
+}
+
+.fos-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: var(--fos-gap);
+  align-items: start;
+}
+
+.fos-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: var(--fos-gap);
+}
+
+/* ------------------------------------------------------------------ 5. KPI telemetry row: hairline-separated instrument cells */
+.fos-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 1px;
+  background: var(--fos-plate);
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-md);
+  overflow: hidden;
+}
+
+.fos-kpi {
+  background: var(--fos-plate);
+  padding: 14px 16px 13px;
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  position: relative;
+}
+
+.fos-kpi::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 14px;
+  width: 2px;
+  height: 18px;
+  background: var(--fos-accent);
+  opacity: 0.9;
+}
+
+.fos-kpi.is-ok::before { background: var(--fos-ok); }
+.fos-kpi.is-warn::before { background: var(--fos-warn); }
+.fos-kpi.is-crit::before { background: var(--fos-crit); }
+.fos-kpi.is-muted::before { background: var(--fos-hair-hi); }
+
+.fos-kpi .fos-kpi-v {
+  color: var(--fos-text);
+}
+
+.fos-kpi .fos-sub {
+  font-size: 11.5px;
+}
+
+/* ------------------------------------------------------------------ 6. 3-Edition switcher (left rail) + compact topbar badge */
+.fos-ed-switch {
+  display: grid;
+  gap: 4px;
+  padding: 8px;
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-md);
+  background: var(--fos-well);
+}
+
+.fos-ed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 4px;
+}
+
+.fos-ed-opt {
+  appearance: none;
+  position: relative;
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 9px;
+  row-gap: 2px;
+  width: 100%;
+  min-height: 44px;
+  padding: 7px 9px;
+  border: 1px solid transparent !important;
+  border-radius: var(--fos-r-sm) !important;
+  background: transparent !important;
+  color: var(--fos-text2) !important;
+  font-family: var(--fos-font-sans) !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  letter-spacing: 0 !important;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fos-ed-opt:hover:not(:disabled) {
+  background: var(--fos-elevated) !important;
+  border-color: var(--fos-hair) !important;
+  color: var(--fos-text) !important;
+  box-shadow: none !important;
+}
+
+.fos-ed-opt.is-on,
+.fos-ed-opt.is-on:hover:not(:disabled) {
+  background: var(--fos-elevated) !important;
+  border-color: var(--fos-accent-line) !important;
+  box-shadow: inset 2px 0 0 var(--fos-accent) !important;
+  color: var(--fos-text) !important;
+}
+
+.fos-ed-aura {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fos-accent);
+  box-shadow: 0 0 0 3px var(--fos-accent-soft);
+}
+
+.fos-ed-opt.is-on .fos-ed-aura {
+  box-shadow: 0 0 0 3px var(--fos-accent-soft), 0 0 10px var(--fos-accent-line);
+}
+
+.fos-ed-name {
+  grid-column: 2 / span 2;
+  grid-row: 1;
+  font-family: var(--fos-font-num);
+  font-stretch: 85%;
+  font-size: 12.5px;
+  font-weight: 750;
+  letter-spacing: 0.05em;
+  color: var(--fos-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fos-ed-sub {
+  grid-column: 2;
+  grid-row: 2;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--fos-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fos-ed-shield {
+  grid-column: 3;
+  grid-row: 2;
+  justify-self: end;
+  font-family: var(--fos-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  padding: 1px 5px;
+  border: 1px solid var(--fos-accent-line);
+  border-radius: var(--fos-r-xs);
+  color: var(--fos-accent);
+  background: var(--fos-accent-soft);
+  white-space: nowrap;
+}
+
+.fos-ed-badge {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--fos-accent-line) !important;
+  border-radius: var(--fos-r-sm) !important;
+  background: var(--fos-accent-soft) !important;
+  color: var(--fos-accent) !important;
+  font-family: var(--fos-font-num) !important;
+  font-stretch: 85%;
+  font-size: 12px !important;
+  font-weight: 750 !important;
+  letter-spacing: 0.06em !important;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.fos-ed-badge:hover:not(:disabled) {
+  background: var(--fos-accent-soft) !important;
+  border-color: var(--fos-accent) !important;
+  color: var(--fos-accent) !important;
+  box-shadow: none !important;
+}
+
+.fos-ed-badge .fos-ed-aura {
+  grid-row: auto;
+}
+
+.fos-ed-compact {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fos-ed-compact .fos-ed-opt {
+  width: auto;
+  min-height: 30px;
+  grid-template-columns: 8px auto;
+  padding: 4px 9px;
+}
+
+.fos-ed-compact .fos-ed-aura {
+  grid-row: 1;
+}
+
+.fos-ed-compact .fos-ed-name {
+  grid-column: 2;
+}
+
+.fos-ed-compact .fos-ed-sub,
+.fos-ed-compact .fos-ed-shield {
+  display: none;
+}
+
+/* ------------------------------------------------------------------ 7. Page context ribbon */
+.fos-ribbon {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 9px 12px 9px 14px;
+  border: 1px solid var(--fos-line);
+  border-left: 2px solid var(--fos-accent);
+  border-radius: var(--fos-r-sm);
+  background: linear-gradient(90deg, var(--fos-accent-soft), var(--fos-plate) 46%);
+}
+
+.fos-ribbon-what {
+  flex: 1 1 320px;
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 550;
+  color: var(--fos-text);
+}
+
+.fos-ribbon-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fos-ribbon-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--fos-accent-line);
+  border-radius: var(--fos-r-sm);
+  color: var(--fos-accent);
+  font-size: 12px;
+  font-weight: 650;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.fos-ribbon-cta:hover {
+  background: var(--fos-accent-soft);
+}
+
+/* ------------------------------------------------------------------ 8. Executive lens bar + deep-tech drawers */
+.fos-lens-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr));
+  gap: 1px;
+  background: var(--fos-plate);
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-md);
+  overflow: hidden;
+}
+
+.fos-lens {
+  appearance: none;
+  display: grid;
+  gap: 2px;
+  align-content: start;
+  min-height: 52px;
+  padding: 9px 12px;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: var(--fos-plate) !important;
+  color: var(--fos-text2) !important;
+  font-family: var(--fos-font-sans) !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  letter-spacing: 0 !important;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fos-lens:hover:not(:disabled) {
+  background: var(--fos-elevated) !important;
+  color: var(--fos-text) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+.fos-lens.is-on,
+.fos-lens.is-on:hover:not(:disabled) {
+  background: var(--fos-elevated) !important;
+  box-shadow: inset 0 -2px 0 var(--fos-accent) !important;
+  color: var(--fos-text) !important;
+}
+
+.fos-lens-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--fos-font-num);
+  font-stretch: 85%;
+  font-size: 13px;
+  font-weight: 750;
+  letter-spacing: 0.03em;
+  color: var(--fos-text);
+}
+
+.fos-lens-sub {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--fos-muted);
+}
+
+.fos-lens-count {
+  font-family: var(--fos-font-mono);
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--fos-accent);
+}
+
+.fos-deep-drawer {
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-md);
+  background: var(--fos-plate);
+}
+
+.fos-deep-drawer > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 8px 14px;
+  cursor: pointer;
+  font-family: var(--fos-font-num);
+  font-stretch: 85%;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fos-text2);
+}
+
+.fos-deep-drawer > summary::-webkit-details-marker {
+  display: none;
+}
+
+.fos-deep-drawer > summary::after {
+  content: "";
+  margin-left: auto;
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid var(--fos-muted);
+  border-bottom: 1.5px solid var(--fos-muted);
+  transform: rotate(45deg);
+  transition: transform var(--fos-fast) var(--fos-ease);
+}
+
+.fos-deep-drawer[open] > summary::after {
+  transform: rotate(-135deg);
+}
+
+.fos-deep-drawer[open] > summary {
+  color: var(--fos-text);
+  border-bottom: 1px solid var(--fos-line);
+}
+
+.fos-deep-body {
+  padding: 12px 14px 14px;
+}
+
+/* ------------------------------------------------------------------ 9. Command HUD bar + live oscilloscope */
+.fos-hud {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr) minmax(0, auto);
+  align-items: center;
+  gap: 10px 16px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--fos-line);
+  background: #050608e6;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  font-family: var(--fos-font-sans);
+  color: var(--fos-text);
+  max-width: 100%;
+}
+
+.fos-hud-left,
+.fos-hud-center,
+.fos-hud-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.fos-hud-center {
+  justify-content: center;
+}
+
+.fos-hud-right {
+  justify-content: flex-end;
+}
+
+.fos-hud-ed {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--fos-font-num);
+  font-stretch: 85%;
+  font-size: 12px;
+  font-weight: 750;
+  letter-spacing: 0.07em;
+  color: var(--fos-accent);
+  white-space: nowrap;
+}
+
+.fos-live-node {
+  position: relative;
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fos-ok);
+  flex: 0 0 auto;
+}
+
+.fos-live-node::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  border: 1px solid var(--fos-ok);
+  opacity: 0;
+  animation: fos-pulse-ring 2.4s var(--fos-ease) infinite;
+}
+
+.fos-live-node.is-warn { background: var(--fos-warn); }
+.fos-live-node.is-warn::after { border-color: var(--fos-warn); }
+.fos-live-node.is-crit { background: var(--fos-crit); }
+.fos-live-node.is-crit::after { border-color: var(--fos-crit); }
+.fos-live-node.is-off { background: var(--fos-muted); }
+.fos-live-node.is-off::after { animation: none; }
+
+.fos-conn {
+  font-family: var(--fos-font-mono);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  color: var(--fos-text2);
+  white-space: nowrap;
+}
+
+canvas.fos-scope-canvas {
+  display: block;
+  width: 140px;
+  height: 28px;
+  flex: 0 0 auto;
+  color: var(--fos-accent);
+  background:
+    linear-gradient(var(--fos-line), var(--fos-line)) center / 100% 1px no-repeat,
+    var(--fos-well);
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-xs);
+}
+
+.fos-tick-rate {
+  font-family: var(--fos-font-mono);
+  font-size: 10.5px;
+  color: var(--fos-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.fos-tick-rate b {
+  color: var(--fos-text);
+  font-weight: 650;
+}
+
+.fos-hud-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 28px;
+  padding: 3px 10px;
+  border: 1px solid var(--fos-hair) !important;
+  border-radius: var(--fos-r-sm) !important;
+  background: var(--fos-well) !important;
+  color: var(--fos-text2) !important;
+  font-family: var(--fos-font-mono) !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.07em !important;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.fos-hud-pill:hover:not(:disabled) {
+  border-color: var(--fos-hair-hi) !important;
+  background: var(--fos-elevated) !important;
+  color: var(--fos-text) !important;
+  box-shadow: none !important;
+}
+
+.fos-hud-pill.is-clean,
+.fos-hud-pill.is-clean:hover:not(:disabled) { color: var(--fos-ok) !important; border-color: var(--fos-ok-soft) !important; background: var(--fos-well) !important; }
+.fos-hud-pill.is-warn,
+.fos-hud-pill.is-warn:hover:not(:disabled) { color: var(--fos-warn) !important; border-color: var(--fos-warn) !important; background: var(--fos-warn-soft) !important; }
+.fos-hud-pill.is-crit,
+.fos-hud-pill.is-crit:hover:not(:disabled) { color: var(--fos-crit) !important; border-color: var(--fos-crit) !important; background: var(--fos-crit-soft) !important; }
+.fos-hud-pill.is-stale,
+.fos-hud-pill.is-stale:hover:not(:disabled) { color: var(--fos-text2) !important; border-style: dashed !important; background: var(--fos-well) !important; }
+.fos-hud-pill.is-sim,
+.fos-hud-pill.is-sim:hover:not(:disabled) { color: var(--fos-sim) !important; border-color: var(--fos-sim-soft) !important; background: var(--fos-well) !important; }
+
+.fos-hud-pill .fos-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: 0 0 auto;
+}
+
+.fos-clock {
+  display: inline-grid;
+  justify-items: end;
+  gap: 0;
+  font-family: var(--fos-font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+  white-space: nowrap;
+}
+
+.fos-clock-utc {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--fos-text);
+}
+
+.fos-clock-loc {
+  font-size: 10.5px;
+  color: var(--fos-muted);
+}
+
+/* ------------------------------------------------------------------ 10. Alert triage drawer */
+.fos-drawer {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--fos-hair);
+  border-radius: var(--fos-r-lg);
+  background: var(--fos-plate);
+  color: var(--fos-text);
+  font-family: var(--fos-font-sans);
+  max-width: 100%;
+}
+
+.fos-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-bottom: 1px solid var(--fos-line);
+  padding-bottom: 6px;
+}
+
+.fos-tab {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 11px;
+  border: 1px solid transparent !important;
+  border-radius: var(--fos-r-sm) !important;
+  background: transparent !important;
+  color: var(--fos-text2) !important;
+  font-family: var(--fos-font-sans) !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0 !important;
+  cursor: pointer;
+}
+
+.fos-tab:hover:not(:disabled) {
+  background: var(--fos-elevated) !important;
+  border-color: var(--fos-hair) !important;
+  color: var(--fos-text) !important;
+  box-shadow: none !important;
+}
+
+.fos-tab.is-on,
+.fos-tab.is-on:hover:not(:disabled) {
+  background: var(--fos-elevated) !important;
+  border-color: var(--fos-accent-line) !important;
+  color: var(--fos-text) !important;
+  box-shadow: inset 0 -2px 0 var(--fos-accent) !important;
+}
+
+.fos-alert-list {
+  display: grid;
+  gap: 1px;
+  background: var(--fos-plate);
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-md);
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fos-alert-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 10px 12px;
+  background: var(--fos-plate);
+}
+
+.fos-alert-main {
+  display: grid;
+  gap: 3px;
+}
+
+.fos-alert-text {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--fos-text);
+  overflow-wrap: anywhere;
+}
+
+.fos-alert-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.fos-alert-sev {
+  width: 3px;
+  align-self: stretch;
+  min-height: 28px;
+  border-radius: 1px;
+  background: var(--fos-info);
+}
+
+.fos-alert-row.is-crit .fos-alert-sev { background: var(--fos-crit); }
+.fos-alert-row.is-warn .fos-alert-sev { background: var(--fos-warn); }
+.fos-alert-row.is-sim .fos-alert-sev { background: var(--fos-sim); }
+.fos-alert-row.is-stale .fos-alert-sev { background: var(--fos-hair-hi); }
+
+.fos-drawer-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* ------------------------------------------------------------------ 11. Edition 2: APEX INTAFACED MM desk */
+.fos-isolation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--fos-accent-line);
+  border-radius: var(--fos-r-sm);
+  background: linear-gradient(90deg, var(--fos-accent-soft), var(--fos-well) 70%);
+  font-family: var(--fos-font-mono);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  line-height: 1.5;
+  color: var(--fos-text);
+}
+
+.fos-isolation.is-breach {
+  border-color: var(--fos-crit);
+  background: var(--fos-crit-soft);
+}
+
+.fos-shield-glyph {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--fos-accent);
+  border-radius: var(--fos-r-xs);
+  color: var(--fos-accent);
+  font-size: 11px;
+  flex: 0 0 auto;
+}
+
+.fos-mm,
+.fos-algo {
+  display: grid;
+  grid-template-columns: minmax(0, 300px) minmax(0, 1fr);
+  gap: var(--fos-gap);
+  align-items: start;
+}
+
+.fos-ctrls {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+
+.fos-ctrl {
+  display: grid;
+  gap: 5px;
+}
+
+.fos-ctrl-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fos-readout {
+  font-family: var(--fos-font-mono);
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--fos-text);
+  font-variant-numeric: tabular-nums;
+}
+
+input.fos-range {
+  width: 100%;
+  min-height: 24px;
+  margin: 0;
+  accent-color: var(--fos-accent);
+  background: transparent;
+  cursor: pointer;
+}
+
+select.fos-select {
+  appearance: none;
+  width: 100%;
+  min-height: var(--fos-tap);
+  padding: 5px 10px;
+  border: 1px solid var(--fos-hair);
+  border-radius: var(--fos-r-sm);
+  background:
+    linear-gradient(45deg, transparent 50%, var(--fos-muted) 50%) right 14px center / 5px 5px no-repeat,
+    linear-gradient(135deg, var(--fos-muted) 50%, transparent 50%) right 9px center / 5px 5px no-repeat,
+    var(--fos-elevated);
+  color: var(--fos-text);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.fos-seg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1px;
+  background: var(--fos-plate);
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-sm);
+  overflow: hidden;
+}
+
+.fos-seg > button {
+  appearance: none;
+  flex: 1 1 0;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: var(--fos-plate) !important;
+  color: var(--fos-text2) !important;
+  font-family: var(--fos-font-sans) !important;
+  font-size: 12px !important;
+  font-weight: 650 !important;
+  letter-spacing: 0 !important;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.fos-seg > button:hover:not(:disabled) {
+  background: var(--fos-elevated) !important;
+  color: var(--fos-text) !important;
+  box-shadow: none !important;
+}
+
+.fos-seg > button.is-on,
+.fos-seg > button.is-on:hover:not(:disabled) {
+  background: var(--fos-accent) !important;
+  color: var(--fos-accent-ink) !important;
+}
+
+.fos-out {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+
+.fos-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr));
+  gap: 1px;
+  background: var(--fos-well);
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-sm);
+  overflow: hidden;
+}
+
+.fos-stat {
+  display: grid;
+  gap: 3px;
+  padding: 9px 11px;
+  background: var(--fos-well);
+}
+
+.fos-stat .fos-num {
+  font-size: 17px;
+}
+
+.fos-sim-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 9px;
+  border: 1px dashed var(--fos-accent-line);
+  border-radius: var(--fos-r-xs);
+  color: var(--fos-accent);
+  font-family: var(--fos-font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  justify-self: start;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.fos-viz {
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-sm);
+  background: var(--fos-well);
+  padding: 6px;
+}
+
+.fos-viz svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 100%;
+  overflow: visible;
+}
+
+.fos-viz .fos-svg-grid { stroke: var(--fos-line); stroke-width: 1; }
+.fos-viz .fos-svg-mid { stroke: var(--fos-muted); stroke-width: 1; stroke-dasharray: 2 3; }
+.fos-viz .fos-svg-res { stroke: var(--fos-accent); stroke-width: 1.5; stroke-dasharray: 5 3; }
+.fos-viz .fos-svg-bid { fill: var(--fos-ok); fill-opacity: 0.78; }
+.fos-viz .fos-svg-ask { fill: var(--fos-crit); fill-opacity: 0.78; }
+.fos-viz .fos-svg-bar { fill: var(--fos-accent); fill-opacity: 0.55; }
+.fos-viz .fos-svg-cum { fill: none; stroke: var(--fos-text); stroke-width: 1.6; }
+.fos-viz .fos-svg-area { fill: var(--fos-accent-soft); }
+.fos-viz text { fill: var(--fos-text2); font-family: var(--fos-font-mono); font-size: 10px; }
+.fos-viz text.fos-svg-k { fill: var(--fos-muted); }
+.fos-viz text.is-accent { fill: var(--fos-accent); }
+
+.fos-rules {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 1px;
+  background: var(--fos-plate);
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-sm);
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fos-rules > li {
+  display: grid;
+  gap: 3px;
+  padding: 10px 12px;
+  background: var(--fos-plate);
+}
+
+.fos-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-sm);
+}
+
+.fos-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+/* wow_skin.css forces table th / td fonts, colours and borders with !important; restate ours. */
+.fos-table th {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--fos-hair) !important;
+  background: var(--fos-well);
+  font-family: var(--fos-font-mono) !important;
+  font-size: 10.5px !important;
+  font-weight: 650 !important;
+  letter-spacing: 0.08em !important;
+  text-transform: uppercase;
+  color: var(--fos-muted) !important;
+  white-space: nowrap;
+}
+
+.fos-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--fos-line) !important;
+  color: var(--fos-text2);
+  font-size: 12.5px;
+  vertical-align: middle;
+}
+
+.fos-table tr:last-child td {
+  border-bottom: 0 !important;
+}
+
+.fos-table td.n {
+  text-align: right;
+  font-family: var(--fos-font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--fos-text);
+  white-space: nowrap;
+}
+
+.fos-table tr.is-native td {
+  background: var(--fos-accent-soft);
+  color: var(--fos-text);
+}
+
+.fos-jump {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fos-toxic {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 1px;
+  background: var(--fos-well);
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-sm);
+  overflow: hidden;
+}
+
+.fos-toxic > div {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  background: var(--fos-well);
+}
+
+/* ------------------------------------------------------------------ 12. Edition 3: APEX TERMINAL licensed workbench */
+.fos-ip-shield {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 11px 14px;
+  border: 1px solid var(--fos-accent-line);
+  border-radius: var(--fos-r-sm);
+  background: linear-gradient(90deg, var(--fos-accent-soft), var(--fos-well) 75%);
+  font-family: var(--fos-font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  line-height: 1.5;
+  color: var(--fos-text);
+}
+
+.fos-algo-pick {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr));
+  gap: 6px;
+}
+
+.fos-algo-opt {
+  appearance: none;
+  display: grid;
+  gap: 2px;
+  min-height: 48px;
+  padding: 7px 9px;
+  border: 1px solid var(--fos-hair) !important;
+  border-radius: var(--fos-r-sm) !important;
+  background: var(--fos-plate) !important;
+  color: var(--fos-text2) !important;
+  font-family: var(--fos-font-sans) !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  letter-spacing: 0 !important;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fos-algo-opt:hover:not(:disabled) {
+  border-color: var(--fos-accent-line) !important;
+  background: var(--fos-elevated) !important;
+  color: var(--fos-text) !important;
+  box-shadow: none !important;
+}
+
+.fos-algo-opt.is-on,
+.fos-algo-opt.is-on:hover:not(:disabled) {
+  border-color: var(--fos-accent) !important;
+  background: var(--fos-accent-soft) !important;
+  color: var(--fos-text) !important;
+  box-shadow: inset 0 0 0 1px var(--fos-accent-line) !important;
+}
+
+.fos-algo-code {
+  font-family: var(--fos-font-mono);
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.08em;
+  color: var(--fos-accent);
+}
+
+.fos-algo-name {
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--fos-text);
+}
+
+.fos-split {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  border-radius: var(--fos-r-xs);
+  overflow: hidden;
+  background: var(--fos-line);
+  gap: 1px;
+}
+
+.fos-split > i {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  background: var(--fos-accent);
+}
+
+.fos-split > i:nth-child(2) { background: var(--fos-accent-2); }
+.fos-split > i:nth-child(3) { background: var(--fos-info); }
+.fos-split > i:nth-child(4) { background: var(--fos-ok); }
+.fos-split > i:nth-child(5) { background: var(--fos-sim); }
+
+.fos-split-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 11.5px;
+  color: var(--fos-text2);
+}
+
+.fos-split-legend b {
+  font-family: var(--fos-font-mono);
+  color: var(--fos-text);
+  font-weight: 650;
+}
+
+.fos-bars {
+  display: grid;
+  gap: 6px;
+}
+
+.fos-bar-row {
+  display: grid;
+  grid-template-columns: minmax(0, 120px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--fos-text2);
+}
+
+.fos-bar-track {
+  height: 6px;
+  border-radius: 1px;
+  background: var(--fos-line);
+  overflow: hidden;
+}
+
+.fos-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--fos-accent);
+}
+
+.fos-launch {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 8px;
+}
+
+.fos-launch-tile {
+  position: relative;
+  display: grid;
+  gap: 4px;
+  min-height: 84px;
+  padding: 12px;
+  border: 1px solid var(--fos-hair);
+  border-radius: var(--fos-r-md);
+  background: var(--fos-plate);
+  color: var(--fos-text);
+  text-decoration: none;
+  transition: border-color var(--fos-fast) var(--fos-ease), background-color var(--fos-fast) var(--fos-ease), transform var(--fos-fast) var(--fos-ease);
+}
+
+.fos-launch-tile:hover {
+  border-color: var(--fos-accent);
+  background: var(--fos-elevated);
+  transform: translateY(-1px);
+}
+
+.fos-launch-tile b {
+  font-family: var(--fos-font-num);
+  font-stretch: 85%;
+  font-size: 14px;
+  font-weight: 750;
+  letter-spacing: 0.02em;
+}
+
+/* ------------------------------------------------------------------ 13. Keyframes */
+@keyframes fos-scan-beam {
+  0% { transform: translateX(-100%); opacity: 0; }
+  12% { opacity: 1; }
+  88% { opacity: 1; }
+  100% { transform: translateX(265%); opacity: 0; }
+}
+
+@keyframes fos-pulse-ring {
+  0% { transform: scale(0.6); opacity: 0.75; }
+  70% { transform: scale(1.6); opacity: 0; }
+  100% { transform: scale(1.6); opacity: 0; }
+}
+
+@keyframes fos-num-flash {
+  0% { background-color: var(--fos-accent-soft); }
+  100% { background-color: transparent; }
+}
+
+@keyframes fos-rise {
+  0% { opacity: 0; transform: translateY(4px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+.fos-rise {
+  animation: fos-rise var(--fos-med) var(--fos-ease) both;
+}
+
+/* ------------------------------------------------------------------ 14. Responsive: tablet */
+@media (max-width: 960px) {
+  .fos-mm,
+  .fos-algo {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fos-hud {
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  }
+
+  .fos-hud-center {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-content: flex-start;
+  }
+
+  body[data-edition] {
+    background-attachment: scroll, scroll;
+  }
+}
+
+/* ------------------------------------------------------------------ 15. Responsive: phone (390px reference) */
+@media (max-width: 699px) {
+  :root {
+    --fos-pad: 12px;
+    --fos-gap: 10px;
+    --fos-tap: 44px;
+  }
+
+  .fos-btn,
+  .fos-tab,
+  .fos-lens,
+  .fos-ed-opt,
+  .fos-ed-badge,
+  .fos-ed-compact .fos-ed-opt,
+  .fos-hud-pill,
+  .fos-ribbon-cta,
+  .fos-seg > button,
+  .fos-algo-opt,
+  .fos-launch-tile,
+  .fos-link,
+  .fos-deep-drawer > summary,
+  select.fos-select,
+  input.fos-range,
+  [data-fos-open-alerts],
+  [data-set-edition],
+  [data-fos-lens],
+  [data-fos-alert-tab],
+  [data-aum-preset],
+  [data-algo-pick] {
+    min-height: 44px;
+  }
+
+  .fos-link {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .fos-hud {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 8px 12px;
+  }
+
+  .fos-hud-right {
+    justify-content: flex-start;
+  }
+
+  .fos-clock {
+    justify-items: start;
+  }
+
+  canvas.fos-scope-canvas {
+    width: 112px;
+  }
+
+  .fos-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .fos-kpi {
+    padding: 12px;
+  }
+
+  .fos-num-hero {
+    font-size: 22px;
+  }
+
+  .fos-lens-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .fos-lens-sub {
+    display: none;
+  }
+
+  .fos-alert-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .fos-alert-row > .fos-alert-act {
+    grid-column: 2;
+    justify-self: start;
+  }
+
+  .fos-bar-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .fos-bar-row > .fos-bar-track {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .fos-ribbon-what {
+    flex-basis: 100%;
+  }
+
+  .fos-sub,
+  .fos-alert-text {
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 380px) {
+  .fos-kpis {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ------------------------------------------------------------------ 16. Reduced motion: every keyframe and transition off */
+@media (prefers-reduced-motion: reduce) {
+  .fos-console::after,
+  .fos-live-node::after,
+  .fos-flash,
+  .fos-rise {
+    animation: none !important;
+  }
+
+  .fos-console::after {
+    opacity: 0;
+  }
+
+  .fos-root *,
+  .fos-root *::before,
+  .fos-root *::after,
+  [data-fos-command-hud] *,
+  [data-fos-alert-drawer] *,
+  .fos-ed-switch * {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  /* The hardened button rules declare their transition with !important; switch it off at equal
+     specificity, later in the file. */
+  .fos-btn,
+  .fos-ed-opt,
+  .fos-ed-badge,
+  .fos-lens,
+  .fos-hud-pill,
+  .fos-tab,
+  .fos-seg > button,
+  .fos-algo-opt,
+  .fos-launch-tile,
+  .fos-num {
+    transition: none !important;
+  }
+
+  .fos-btn:active:not(:disabled),
+  .fos-seg > button:active:not(:disabled),
+  .fos-algo-opt:active:not(:disabled),
+  .fos-lens:active:not(:disabled),
+  .fos-launch-tile:hover {
+    transform: none !important;
+  }
+}
+
+/* ------------------------------------------------------------------ 17. Forced colors (Windows high contrast) */
+@media (forced-colors: active) {
+  .fos-pill,
+  .fos-hud-pill,
+  .fos-btn,
+  .fos-ed-opt.is-on,
+  .fos-lens.is-on,
+  .fos-tab.is-on,
+  .fos-seg > button.is-on,
+  .fos-algo-opt.is-on {
+    border: 1px solid CanvasText !important;
+  }
+}
