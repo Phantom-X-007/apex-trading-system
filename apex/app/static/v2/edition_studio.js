@@ -1491,29 +1491,57 @@
     );
   }
 
+  /* Licensed workspace tabs (Wave 39-C). "overview" (or no tab) is the full hub; the others are focused slices of the
+     same blocks, so every tab keeps the IP-firewall shield and the firewall scope drawer. */
+  const LICENSED_TABS = deepFreeze(["overview", "algos", "costs", "research"]);
+  const LICENSED_TAB_TITLES = deepFreeze({
+    overview: "APEX TERMINAL · Hub",
+    algos: "APEX TERMINAL · Execution Algos &amp; TCA",
+    costs: "APEX TERMINAL · Cost &amp; Netting Toolkit",
+    research: "APEX TERMINAL · Market Intelligence",
+  });
+
+  function normalizeLicensedTab(v) {
+    const s = String(v === null || v === undefined ? "" : v).trim().toLowerCase();
+    return LICENSED_TABS.indexOf(s) >= 0 ? s : "overview";
+  }
+
   function renderLicensedTerminalHtml(payload, opts) {
     const o = isObj(opts) ? opts : {};
     const fw = EDITIONS.terminal.firewallHides;
+    const tab = normalizeLicensedTab(o.tab);
+    const ratesPanel = '<div class="fos-plate" data-fos-rates-panel="1"><div class="fos-head"><h4 class="fos-title">USD Borrow / Lend &amp; Funding</h4></div>' + renderRatesTableHtml(payload) + "</div>";
+    const tcaPanel = '<div class="fos-plate" data-fos-tca-panel="1"><div class="fos-head"><h4 class="fos-title">Execution TCA &amp; Toxicity Guard</h4></div>' + renderTcaSummaryHtml(payload) + "</div>";
+    const costToolkit =
+      '<section class="fos-plate" data-fos-cost-toolkit="1" aria-label="Cost-saving and capital-efficiency toolkit">' +
+      '<div class="fos-head"><h3 class="fos-title"><span class="fos-idx">03 //</span> Cost-Saving &amp; Capital-Efficiency Toolkit</h3></div>' +
+      '<div class="fos-grid-2">' +
+      ratesPanel +
+      renderAumCalcHtml(payload, o.aum) +
+      "</div>" +
+      tcaPanel +
+      "</section>";
+    let body;
+    if (tab === "algos") {
+      body = renderAlgoWorkbenchHtml(o.algo) + tcaPanel;
+    } else if (tab === "costs") {
+      body = costToolkit;
+    } else if (tab === "research") {
+      body = '<div class="fos-grid-2">' + ratesPanel + tcaPanel + "</div>" + renderLaunchpadHtml();
+    } else {
+      body = renderAlgoWorkbenchHtml(o.algo) + costToolkit + renderLaunchpadHtml();
+    }
     return (
-      '<section class="fos-root" data-fos-licensed-terminal="1" data-edition="terminal" aria-label="APEX TERMINAL licensed workspace">' +
+      '<section class="fos-root" data-fos-licensed-terminal="1" data-edition="terminal"' + (tab === "overview" ? "" : ' data-fos-licensed-tab="' + esc(tab) + '"') + ' aria-label="APEX TERMINAL licensed workspace">' +
       '<div class="fos-ip-shield" data-fos-ip-firewall="1" role="note">' +
       '<span class="fos-shield-glyph" aria-hidden="true">◆</span>' +
       "<span>APEX TERMINAL · COMMERCIAL LICENSED EDITION · ZERO PROPRIETARY ALPHA OR LIVE EXECUTION MODELS EXPOSED</span>" +
       "</div>" +
       '<div class="fos-console">' +
-      '<div class="fos-head"><h2 class="fos-h1"><span class="fos-idx">03 //</span> APEX TERMINAL · Hub</h2>' + pill("Licensed", "accent") + "</div>" +
+      '<div class="fos-head"><h2 class="fos-h1"><span class="fos-idx">03 //</span> ' + LICENSED_TAB_TITLES[tab] + "</h2>" + pill("Licensed", "accent") + "</div>" +
       renderTerminalKpis(payload) +
       "</div>" +
-      renderAlgoWorkbenchHtml(o.algo) +
-      '<section class="fos-plate" data-fos-cost-toolkit="1" aria-label="Cost-saving and capital-efficiency toolkit">' +
-      '<div class="fos-head"><h3 class="fos-title"><span class="fos-idx">03 //</span> Cost-Saving &amp; Capital-Efficiency Toolkit</h3></div>' +
-      '<div class="fos-grid-2">' +
-      '<div class="fos-plate" data-fos-rates-panel="1"><div class="fos-head"><h4 class="fos-title">USD Borrow / Lend &amp; Funding</h4></div>' + renderRatesTableHtml(payload) + "</div>" +
-      renderAumCalcHtml(payload, o.aum) +
-      "</div>" +
-      '<div class="fos-plate" data-fos-tca-panel="1"><div class="fos-head"><h4 class="fos-title">Execution TCA &amp; Toxicity Guard</h4></div>' + renderTcaSummaryHtml(payload) + "</div>" +
-      "</section>" +
-      renderLaunchpadHtml() +
+      body +
       '<details class="fos-deep-drawer" data-fos-firewall-scope="1"><summary>What the licensed edition never exposes</summary><div class="fos-deep-body"><ul class="fos-split-legend">' +
       fw.map(function (f) { return "<li>" + esc(f) + "</li>"; }).join("") +
       "</ul></div></details>" +
@@ -1695,6 +1723,8 @@
     AUM_PRESETS: AUM_PRESETS,
     TERMINAL_ALLOWED_ROUTES: TERMINAL_ALLOWED_ROUTES,
     VIEWER_DENIED_ROUTES: VIEWER_DENIED_ROUTES,
+    LICENSED_TABS: LICENSED_TABS,
+    normalizeLicensedTab: normalizeLicensedTab,
     esc: esc,
     normalizeEdition: normalizeEdition,
     getEdition: getEdition,

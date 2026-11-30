@@ -331,7 +331,8 @@ async function control(action, params) {
   refreshNow();
   return res;
 }
-const act = (action, params, label, cls = "ghost", extra = "") => VIEWER || !V2_ACTIONS.includes(action) ? "" : `<button class="${cls}" data-act="${action}" data-params='${esc(JSON.stringify(params))}' ${extra}>${label}</button>`;
+// A control button, or nothing: never for a view-only link, never in the licensed APEX TERMINAL edition (Wave 39-C IP firewall).
+const act = (action, params, label, cls = "ghost", extra = "") => VIEWER || UI.edition === "terminal" || !V2_ACTIONS.includes(action) ? "" : `<button class="${cls}" data-act="${action}" data-params='${esc(JSON.stringify(params))}' ${extra}>${label}</button>`;
 // Toasts of one kind fold into one (2026-11-21: three "Status check" toasts stacked over Markets on the PC): the newest message and a
 // count, and its time to go starts again; a tap dismisses it. At most three kinds show at once. live.js sends its toasts through this one.
 function toast(title, msg, bad) {
@@ -433,6 +434,39 @@ const UI = { money: MONEY[store.get("money")] ? store.get("money") : (VIEWER ? "
   pendingFocusSel: null,
   overlays: store.get("overlays", { ema20: true, ema50: true, vwap: false, bb: false, fills: true, levels: true }) };
 if (typeof document !== "undefined" && document.body && document.body.dataset) document.body.dataset.density = UI.density;
+// Wave 39-D chart overlays: Volume Profile + POC on by default, the RSI(14) pane off, whatever an older saved set left out.
+UI.overlays = Object.assign({ vp: true, rsi: false }, UI.overlays && typeof UI.overlays === "object" ? UI.overlays : {});
+
+/* ------------------------------------------------------------------------------------------ Wave 39-C: APEX Frontier OS, three editions of one shell
+   prime      APEX PRIME      the full internal fund OS (default for the owner and for a view-only link)
+   intafaced  APEX INTAFACED  the in-house market-making desk (owner only; a view-only link is sent to the licensed edition)
+   terminal   APEX TERMINAL   the commercial licensed terminal behind an IP firewall: no controls, no private books, no internal alpha
+   edition_studio.js and alert_triage.js draw the pieces; this shell only mounts them. Without them (an older shell, the Node tests) every
+   page draws exactly as before. */
+const EDITION_IDS = ["prime", "intafaced", "terminal"];
+const EDITION_LABEL = { prime: "APEX PRIME", intafaced: "APEX INTAFACED", terminal: "APEX TERMINAL" };
+const EDITION_TAG = { prime: "FULL INTERNAL FUND OS", intafaced: "IN-HOUSE MM DESK", terminal: "LICENSED TERMINAL" };
+const HOME_LENS_IDS = ["pulse", "golive", "alpha", "desks", "all"];
+const LICENSED_PAGES = [["overview", "Hub"], ["algos", "Execution algos"], ["costs", "Cost and netting"]];
+const fosStudio = () => (typeof window !== "undefined" && window.ApexEditionStudio && typeof window.ApexEditionStudio.getEdition === "function" ? window.ApexEditionStudio : null);
+const fosTriage = () => (typeof window !== "undefined" && window.ApexAlertTriage && typeof window.ApexAlertTriage.buildTriageFromPayload === "function" ? window.ApexAlertTriage : null);
+function normEdition(raw) {
+  const S = fosStudio();
+  if (S) return S.normalizeEdition(raw, { viewer: VIEWER });
+  const id = String(raw == null ? "" : raw).trim().toLowerCase();
+  if (VIEWER) return id === "terminal" ? "terminal" : "prime";
+  return EDITION_IDS.includes(id) ? id : "prime";
+}
+UI.edition = normEdition(store.get("edition", "prime"));
+// The Home deck opens on the full stack ("all") until a lens is picked: the full deck is what every earlier Home contract draws.
+UI.fosHomeLens = HOME_LENS_IDS.includes(store.get("fosHomeLens", "all")) ? store.get("fosHomeLens", "all") : "all";
+UI.hideSimulated = store.get("hideSimulated", true) !== false;
+UI.alertTab = "live";
+UI.mmState = store.get("fosMm", null);
+UI.algoState = store.get("fosAlgo", null);
+UI.aumPreset = store.get("fosAum", null);
+// The one state object the edition studio's delegated controls read and write (planners update in place, without a redraw).
+UI.fosState = { edition: UI.edition, viewer: VIEWER, lens: UI.fosHomeLens, mm: UI.mmState, algo: UI.algoState, aum: UI.aumPreset, payload: null };
 const tnName = () => { const d = D("/api/desk"), o = D("/api/overview"); return (d && d.testnet_runner) || (o && o.testnet && o.testnet.runner) || null; };
 function runnerRows() { const r = D("/api/runners"); return r && Array.isArray(r.runners) ? r.runners : []; }
 const runnerRow = (name) => runnerRows().find((x) => x.name === name);
@@ -578,6 +612,9 @@ const keyOfSection = (id) => Object.keys(GO_KEYS).find((k) => GO_KEYS[k] === id)
 function route() {
   const parts = (location.hash || "#/home").replace(/^#\/?/, "").split("/").map((x) => decodeURIComponent(x));
   if (parts[0] === "coin" && parts[1]) return { sec: "coin", tab: null, coin: parts[1] };
+  // The two edition workspaces (Wave 39-C) are pages of their own, outside SECTIONS: the classic help and parity contracts stay as they were.
+  if (parts[0] === "intafaced") return { sec: "intafaced", tab: null, rest: [] };
+  if (parts[0] === "licensed") return { sec: "licensed", tab: LICENSED_PAGES.some((t) => t[0] === parts[1]) ? parts[1] : "overview", rest: [] };
   const secKey = { trading: "trade", capital: "treasury" }[parts[0]] || parts[0];
   const s = SECTIONS.find((x) => x.id === secKey) || SECTIONS[0], tabs = tabsOf(s);
   const tab = tabs.length ? (tabs.find((t) => t[0] === parts[1]) || tabs[0])[0] : null;
@@ -607,8 +644,10 @@ function drawChrome(R) {
   const curWs = visWorkspaces.find((w) => w.activeTab
     ? (w.sections.includes(R.sec) && R.tab === w.activeTab)
     : (w.sections.includes(R.sec) && !visWorkspaces.some((o) => o.activeTab && o.sections.includes(R.sec) && R.tab === o.activeTab))) || visWorkspaces[0];
+  const S = fosStudio();
+  if (S) drawEditionNav(S, R);                              // Wave 39-C: the edition's own focused rail, switcher and phone tab bar
   let lastGroup = "";
-  $("#rail-links").innerHTML = visWorkspaces.map((w) => {
+  if (!S) $("#rail-links").innerHTML = visWorkspaces.map((w) => {
     const proCls = w.proOnly ? " pro-only" : "";
     const isOpsHeader = w.group === "INTERNAL OPS";
     const grp = w.group && w.group !== lastGroup
@@ -634,7 +673,7 @@ function drawChrome(R) {
   }
   const mobIds = VIEWER ? MOBILE_WS_VIEWER : MOBILE_WS_OWNER;
   const mobWs = mobIds.map((id) => visWorkspaces.find((w) => w.ws === id)).filter(Boolean);
-  $("#tabbar").innerHTML = mobWs.map((w) => {
+  if (!S) $("#tabbar").innerHTML = mobWs.map((w) => {
     const href = (VIEWER && w.viewerHref) ? w.viewerHref : w.href;
     const on = curWs && (curWs.ws === w.ws || (w.ws === "home" && curWs.ws === "neural"));
     return `<a class="${on ? "on" : ""}" href="${href}" ${on ? 'aria-current="page"' : ""}>${icon(w.icon)}<span>${w.label}</span></a>`;
@@ -642,19 +681,23 @@ function drawChrome(R) {
   const onMob = $("#tabbar a.on");
   if (onMob && typeof onMob.scrollIntoView === "function") { try { onMob.scrollIntoView({ inline: "center", block: "nearest" }); } catch (_) {} }
   const s = SECTIONS.find((x) => x.id === R.sec);
-  if (curWs && Array.isArray(curWs.primary)) {
+  if (R.sec === "licensed") {
+    $("#tabs").innerHTML = LICENSED_PAGES.map(([k, t]) => `<a href="#/licensed${k === "overview" ? "" : "/" + k}" class="${R.tab === k ? "on" : ""}" ${R.tab === k ? 'aria-current="page"' : ""}>${esc(t)}</a>`).join("");
+  } else if (R.sec === "intafaced") {
+    $("#tabs").innerHTML = "";
+  } else if (curWs && Array.isArray(curWs.primary)) {
     const linkWs = ([href, label, secId, tabId, proOnly]) => {
       const on = R.sec === secId && (tabId === null || R.tab === tabId);
       return `<a href="${href}" class="${on ? "on" : ""}${proOnly ? " pro-only" : ""}" ${on ? 'aria-current="page"' : ""}>${esc(label)}</a>`;
     };
-    const extra = (curWs.lab || []).filter(([, , secId, tabId]) => !(VIEWER && (VIEWER_HIDDEN_TABS[secId] || []).includes(tabId)));
+    const extra = (curWs.lab || []).filter(([href, , secId, tabId]) => !(VIEWER && (VIEWER_HIDDEN_TABS[secId] || []).includes(tabId)) && tabInEdition(href));
     const activeExtra = extra.find(([, , secId, tabId]) => R.sec === secId && R.tab === tabId);
     const moreHtml = extra.length
       ? `<details class="tab-more pro-only${activeExtra ? " on" : ""}"><summary aria-label="More pages">${activeExtra ? `Lab · ${esc(activeExtra[1])}` : `Lab (${extra.length})`} ▾</summary><div class="tab-more-menu" role="menu">${extra.map(linkWs).join("")}</div></details>`
       : "";
-    $("#tabs").innerHTML = curWs.primary.map(linkWs).join("") + moreHtml;
+    $("#tabs").innerHTML = curWs.primary.filter(([href]) => tabInEdition(href)).map(linkWs).join("") + moreHtml;
   } else if (s && s.tabs) {
-    const allTabs = tabsOf(s).filter(([k]) => !(VIEWER && (VIEWER_HIDDEN_TABS[s.id] || []).includes(k)));
+    const allTabs = tabsOf(s).filter(([k]) => !(VIEWER && (VIEWER_HIDDEN_TABS[s.id] || []).includes(k)) && tabInEdition(`#/${s.id}/${k}`));
     const secList = (VIEWER && s.id === "home") ? ["cockpit", "accounts"] : (SECONDARY_TABS[s.id] || []);
     const primary = allTabs.filter(([k]) => !secList.includes(k));
     const extra = allTabs.filter(([k]) => secList.includes(k));
@@ -668,17 +711,21 @@ function drawChrome(R) {
   } else {
     $("#tabs").innerHTML = "";
   }
-  $("#money").innerHTML = Object.entries(MONEY).filter(([k]) => k !== "testnet").map(([k, t]) => `<button data-money="${k}" aria-pressed="${UI.money === k}" title="${esc(MONEY_TIP[k])}">${t}</button>`).join("");
+  // APEX TERMINAL (licensed): no money switch, no paper-book picker, no Go-Live pill and no HALT at the top: nothing private, no control.
+  const licensed = UI.edition === "terminal";
+  const moneyEl = $("#money");
+  moneyEl.hidden = licensed;
+  moneyEl.innerHTML = licensed ? "" : Object.entries(MONEY).filter(([k]) => k !== "testnet").map(([k, t]) => `<button data-money="${k}" aria-pressed="${UI.money === k}" title="${esc(MONEY_TIP[k])}">${t}</button>`).join("");
   const pick = $("#book-pick"), sel = $("#book-select");
-  pick.hidden = UI.money !== "paper";
-  if (UI.money === "paper") {
+  pick.hidden = licensed || UI.money !== "paper";
+  if (!licensed && UI.money === "paper") {
     const books = paperBooks(), cur = paperSel();
     const html = (books.length ? books : cur ? [cur] : []).map((b) => `<option value="${esc(b)}" ${b === cur ? "selected" : ""}>${esc(b)}</option>`).join("") || "<option>reading…</option>";
     if (sel.innerHTML !== html) sel.innerHTML = html;
   }
   const gls = $("#golive-slot");
-  if (gls) gls.innerHTML = goLivePill();
-  $("#halt-slot").innerHTML = haltButton("top-halt");
+  if (gls) gls.innerHTML = licensed ? "" : goLivePill();
+  $("#halt-slot").innerHTML = licensed ? "" : haltButton("top-halt");
   const hb = $("#btn-hide");
   if (hb && hb.setAttribute) { hb.setAttribute("aria-pressed", String(HIDE)); hb.title = HIDE ? "Show balance" : "Hide balance"; hb.innerHTML = EYE(HIDE); }
   const whoEl = $("#who");
@@ -724,10 +771,197 @@ function haltButton(cls) {
   return act(h.action, setParams, `HALT${stale}`, cls, `title="HALT: ${what}, from the next pass. Asks you first."`);
 }
 
+/* ------------------------------------------------------------------------------------------ Wave 39-C: edition shell, firewall, Command HUD */
+// The page a route names, as "#/section/tab" (the coin page is "#/coin"): what the edition firewall is asked about.
+function canonicalHash(R) { return R.sec === "coin" ? "#/coin" : `#/${R.sec}${R.tab ? "/" + R.tab : ""}`; }
+// A tab link is shown only when the active edition lets that page open (the licensed edition hides everything behind its IP firewall).
+function tabInEdition(href) {
+  const S = fosStudio();
+  return !S || UI.edition !== "terminal" || S.isRouteAllowed("terminal", href, { viewer: VIEWER });
+}
+// Where to go instead of this route, or null. A view-only link never opens the MM desk (it is sent to the licensed edition), and never an
+// owner page; the licensed edition opens only its own pages. Asked before anything is drawn, so nothing behind the firewall flashes.
+function editionGuard() {
+  const S = fosStudio();
+  if (!S) return null;
+  const R = route();
+  if (VIEWER && R.sec === "intafaced") {
+    UI.edition = UI.fosState.edition = "terminal";
+    store.set("edition", "terminal");
+    return "#/licensed";
+  }
+  if (UI.edition === "terminal" && R.sec === "coin") return editionHome(S);
+  if (!S.isRouteAllowed(UI.edition, canonicalHash(R), { viewer: VIEWER })) return editionHome(S);
+  return null;
+}
+function editionHome(S) {
+  const ed = S.getEdition(UI.edition, { viewer: VIEWER });
+  return VIEWER ? ed.viewerDefaultRoute : ed.defaultRoute;
+}
+function applyEditionChrome() {
+  if (typeof document === "undefined") return;
+  if (document.body && document.body.dataset) document.body.dataset.edition = UI.edition;
+  const ver = meta("apex-version"), be = $("#brand-edition"), bt = $("#brand-tagline");
+  if (be) be.textContent = `${EDITION_LABEL[UI.edition] || "APEX"}${ver && !/[{}]/.test(ver) ? " · v" + ver : ""}`;
+  if (bt) bt.textContent = EDITION_TAG[UI.edition] || "SYSTEMATIC TRADING";
+}
+const NAV_SHORT = { "Pro Charts & Depth": "Charts", "Execution Algos & TCA": "Algos", "Markets & Rates": "Markets", "Data & Research": "Research", "Terminal Hub": "Hub",
+  "MM Command": "MM desk", "14-Venue & Arb": "Venues", "Risk & Guardrails": "Risk", "Capital & Desk": "Capital", "Investor Room": "Investor", "Pro Terminal": "Terminal" };
+const NAV_GROUP = { terminal: "trade", markets: "trade", coin: "trade" };
+function navActive(items, R) {
+  const cur = canonicalHash(R);
+  const secOf = (href) => String(href).replace(/^#\/?/, "").split("/")[0];
+  const grp = (sec) => (UI.edition === "prime" ? NAV_GROUP[sec] || sec : sec);
+  return items.find((i) => i.href === cur) || items.find((i) => cur.indexOf(i.href + "/") === 0) || items.find((i) => grp(secOf(i.href)) === grp(R.sec)) || null;
+}
+function drawEditionNav(S, R) {
+  const nav = S.getEditionNav(UI.edition, { viewer: VIEWER });
+  const slot = $("#fos-edition-slot");
+  if (slot) {
+    const sw = S.renderEditionSwitcherHtml(UI.edition, { viewer: VIEWER });
+    if (slot.innerHTML !== sw) slot.innerHTML = sw;
+  }
+  const on = navActive(nav.primary, R);
+  const quick = nav.quickJump.filter((q) => !nav.primary.some((p) => p.href === q.href));
+  $("#rail-links").innerHTML = nav.primary.map((i) => `<a class="nav ${on === i ? "on" : ""}" href="${esc(i.href)}" ${on === i ? 'aria-current="page"' : ""} title="${esc(i.q)}">${icon(i.icon)}<span>${esc(i.label)}</span></a>`).join("")
+    + (quick.length ? `<div class="rail-group fos-rail-quick-h">Quick jump</div>${quick.map((q) => `<a class="nav fos-rail-quick${canonicalHash(R) === q.href ? " on" : ""}" href="${esc(q.href)}">${esc(q.label)}</a>`).join("")}` : "")
+    + `<button type="button" class="nav fos-rail-allpages" data-fos-all-pages="1" title="Every page and command (Ctrl+K)">All pages · Ctrl+K</button>`;
+  const mob = navActive(nav.mobile, R);
+  $("#tabbar").innerHTML = nav.mobile.map((i) => `<a class="${mob === i ? "on" : ""}" href="${esc(i.href)}" ${mob === i ? 'aria-current="page"' : ""} title="${esc(i.label)}">${icon(i.icon)}<span>${esc(NAV_SHORT[i.label] || i.label)}</span></a>`).join("");
+}
+// Switch edition: remembered on this device, the shell re-themed at once, then the edition's own home page opens (or `target`, if given).
+function setEdition(id, target) {
+  const S = fosStudio(), next = normEdition(id);
+  UI.edition = UI.fosState.edition = next;
+  store.set("edition", next);
+  applyEditionChrome();
+  const ed = S ? S.getEdition(next, { viewer: VIEWER }) : null;
+  const dest = target && (!S || S.isRouteAllowed(next, target, { viewer: VIEWER })) ? target : ed ? (VIEWER ? ed.viewerDefaultRoute : ed.defaultRoute) : "#/home";
+  if (location.hash !== dest) location.hash = dest;
+  else render();
+}
+// What the edition studio's renderers read: the overview, the intelligence workbench (owner: the services read carries the full one), the
+// roll-up and the last live stream frame. Market snapshots only: no account, book or desk figure is handed to it.
+function fosPayload() {
+  const o = D("/api/overview") || {};
+  const svc = !VIEWER ? D("/api/services") : null;
+  const iw = (svc && svc.intel_workbench) || o.intel_workbench || {};
+  return { overview: o, intel_workbench: iw, intel_summary: o.intel_summary || iw.intel_summary || null, stream: liveSnap() || {}, venues: D("/api/venues/connectivity") || null };
+}
+function liveSnap() {
+  const st = typeof window !== "undefined" && window.ApexLive && window.ApexLive.state;
+  return st && st.snap && typeof st.snap === "object" ? st.snap : null;
+}
+function liveConn() {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return "offline";
+  const st = typeof window !== "undefined" && window.ApexLive && window.ApexLive.state;
+  if (!st) return "connecting";
+  const fresh = isNum(st.gotAt) && st.gotAt > 0 && Date.now() - st.gotAt < 25000;
+  if (st.mode === "poll") return fresh ? "poll" : "reconnecting";
+  return fresh ? "live" : "connecting";
+}
+// The three alert buckets for the money being watched. On a view-only link or in the licensed edition an alert's "Open" link never points
+// at a page that edition cannot open: it points at the edition's own home instead.
+function shellTriage() {
+  const T = fosTriage();
+  if (!T) return null;
+  let t;
+  try { t = T.buildTriageFromPayload(D("/api/overview") || null, liveSnap(), UI.money); } catch (e) { return null; }
+  const S = fosStudio();
+  if (t && S && (VIEWER || UI.edition === "terminal")) {
+    const home = editionHome(S);
+    const fix = (a) => (a && !S.isRouteAllowed(UI.edition, a.route, { viewer: VIEWER }) ? { ...a, route: home } : a);
+    t = { ...t, actionable_live: (t.actionable_live || []).map(fix), relevant_live: (t.relevant_live || []).map(fix), stale_feeds: (t.stale_feeds || []).map(fix) };
+  }
+  return t;
+}
+// The Command HUD above the health line. Drawn once per edition; afterwards only its pills, counts, link state and clock are patched in
+// place, so the oscilloscope canvas (and its animation loop) survives every data refresh and every live tick.
+function drawHud() {
+  const slot = typeof document !== "undefined" ? $("#fos-hud-slot") : null, T = fosTriage(), S = fosStudio();
+  const on = !!(slot && typeof slot.querySelector === "function" && T && S);
+  if (document.body && document.body.classList && typeof document.body.classList.toggle === "function") document.body.classList.toggle("fos-hud-on", on);
+  if (!on) return false;
+  const t = shellTriage();
+  if (!t) return false;
+  const ed = S.getEdition(UI.edition, { viewer: VIEWER });
+  const html = T.renderCommandHudBarHtml(t, ed, { viewer: VIEWER, connection: liveConn() });
+  const hud = slot.querySelector("[data-fos-command-hud]");
+  if (!hud || hud.getAttribute("data-edition") !== ed.id) {
+    slot.innerHTML = `<div class="fos-hud-mount" data-fos-hud-mount="1">${html}</div><div class="fos-hud-ed-mobile">${S.renderEditionSwitcherHtml(UI.edition, { viewer: VIEWER, compact: true })}</div>`;
+    const cv = slot.querySelector("canvas[data-fos-scope]");
+    if (cv) UI.fosScope = T.mountKineticScope(cv);
+    return true;
+  }
+  const tmp = document.createElement("div");
+  tmp.innerHTML = html;
+  const fresh = tmp.querySelector("[data-fos-command-hud]");
+  if (!fresh) return true;
+  for (const sel of [".fos-hud-center", ".fos-hud-right", "[data-fos-conn]"]) {
+    const a = hud.querySelector(sel), b = fresh.querySelector(sel);
+    if (a && b && a.innerHTML !== b.innerHTML) a.innerHTML = b.innerHTML;
+  }
+  const node = hud.querySelector(".fos-live-node"), nodeB = fresh.querySelector(".fos-live-node");
+  if (node && nodeB && node.className !== nodeB.className) node.className = nodeB.className;
+  return true;
+}
+function openAlerts(tab) {
+  UI.alertTab = ["live", "stale", "sim"].includes(tab) ? tab : UI.alertTab || "live";
+  openDrawer("alerts", "Alert triage");
+}
+function alertsDrawerHtml() {
+  const T = fosTriage(), t = shellTriage();
+  if (!T || !t) return '<div class="muted small">The alert triage is not loaded on this page.</div>';
+  return T.renderAlertTriageDrawerHtml(t, { activeTab: UI.alertTab, viewer: VIEWER, edition: UI.edition });
+}
+// The context ribbon (what this page answers, the edition's scope, the one next step) and, on Home, the executive lenses.
+function pageGuideHtml(R) {
+  const S = fosStudio();
+  return S ? S.renderPageGuideBannerHtml(R.sec, R.tab || "", UI.edition, { viewer: VIEWER }) : "";
+}
+function homeLensHtml(R) {
+  const S = fosStudio();
+  if (!S) return "";
+  const t = shellTriage();
+  const counts = { pulse: t ? `${t.relevant_live_count} live` : "" };
+  return `<div class="fos-home-lenses" data-fos-home-lens-wrap="1">${pageGuideHtml(R)}${S.renderPrimeLensBarHtml(UI.fosHomeLens, counts)}
+    <div class="fos-home-lenses-foot"><span>Pick a lens to focus the deck; Full Stack shows every panel. Your choice is kept on this device.</span>
+    <button type="button" class="fos-btn is-quiet" data-fos-hide-sim="1" aria-pressed="${UI.hideSimulated}" title="Offline stress fixtures are quarantined: never counted as live alerts">${UI.hideSimulated ? "Simulated fixtures hidden" : "Simulated fixtures shown"}</button></div></div>`;
+}
+// The edition studio's delegated controls (bound once on #view): a lens redraws the Home deck; planner inputs update in place and are kept.
+function onFosChange(kind, st) {
+  if (kind === "lens") { UI.fosHomeLens = HOME_LENS_IDS.includes(st.lens) ? st.lens : "all"; store.set("fosHomeLens", UI.fosHomeLens); render(); }
+  else if (kind === "mm") { UI.mmState = st.mm; store.set("fosMm", st.mm); }
+  else if (kind === "algo") { UI.algoState = st.algo; store.set("fosAlgo", st.algo); }
+  else if (kind === "aum") { UI.aumPreset = st.aum; store.set("fosAum", st.aum); }
+}
+// Plain-English help for the two edition workspaces (they live outside SECTIONS, so /api/guide has no entry for them).
+const EDITION_HELP = {
+  intafaced: {
+    answers: "How our own market-making book on Intafaced should quote, skew and hedge, with the three-plane isolation from customer funds stated up front.",
+    panels: [["Three-plane isolation banner", "APEX's unified-mode trading account is separate from Intafaced's builder-fee address; APEX never reads a customer order or holds customer funds."],
+      ["Quote planner", "An Avellaneda-Stoikov model on this device: move the half-spread, skew, size and risk aversion and the bid, ask and ladder redraw. It sends no order."],
+      ["Hedge matrix and toxic-flow guards", "Which of the 14 venues can hedge each leg, and the guards (cascade veto, vol regime, 30 s markout) that pull quotes when flow turns toxic."]],
+    red: [["Isolation check failed", "The desk snapshot says the planes are not isolated: quoting must stay off until the separation is restored and verified."],
+      ["Toxic flow", "Markouts or the cascade veto say informed flow is hitting the quotes: widen or pull the quotes before anything else."]],
+  },
+  licensed: {
+    answers: "The commercial licensed terminal: market pulse, execution-algo planning, cost and netting tools and pro charts, with no proprietary alpha, private book or live control.",
+    panels: [["IP firewall shield", "States what this edition never shows: alpha engines, private paper, testnet and mainnet books, HALT/FLATTEN/ARM controls, Go-Live, System and Super-Admin."],
+      ["Execution algo workbench", "Plan a parent order with TWAP, VWAP, IS, POV, Iceberg or SOR: the fill schedule and the estimated saving against a single market order. A model on this device; no order is sent."],
+      ["Cost and netting toolkit", "USD borrow and lend rates, funding carry, the AUM fee-compression calculator and the execution TCA summary, each with its source and time."]],
+    red: [["Standby or awaiting a snapshot", "The figure's source file has not landed yet: nothing is estimated in its place, the panel says what it waits for."],
+      ["Behind the IP firewall", "A page outside the licensed edition was asked for: the terminal opens its hub instead. Switch to APEX PRIME (owner) to see internal pages."]],
+  },
+};
+const EDITION_PAGE_LABEL = { intafaced: "Intafaced MM desk", licensed: "Licensed terminal" };
+
 /* ------------------------------------------------------------------------------------------ health in one line until something is wrong */
+function codeChangedBanner() {
+  return (!VIEWER && UI.codeChanged) ? `<div class="banner warn" style="flex-basis:100%">A newer version of the Control Center is on this PC but not running yet. Stop it (System › Status, Stop app), then start <b>APEX Control Center.bat</b> again.</div>` : "";
+}
 function healthLine() {
-  const nb = (!VIEWER && UI.codeChanged) ? `<div class="banner warn" style="flex-basis:100%">A newer version of the Control Center is on this PC but not running yet. Stop it (System › Status, Stop app), then start <b>APEX Control Center.bat</b> again.</div>` : "";
-  return nb + healthLine0();
+  return codeChangedBanner() + healthLine0();
 }
 function healthLine0() {
   const o = D("/api/overview"), om = M("/api/overview");
@@ -1165,13 +1399,16 @@ PAGES.home = {
     const alertBlock = needList.length
       ? `<section class="card full" aria-labelledby="needs"><h2 id="needs">What needs you <span class="aside">${pill(needList.length + " open", "warn")}</span></h2>${needsHtml()}</section>`
       : "";
-    const upgradeDeck = homeUpgradeDeckHtml();
+    // Wave 39-C executive lenses: the deck shows the lens picked (Full Stack until one is), the ribbon says what the page answers.
+    const upgradeDeck = homeUpgradeDeckHtml({ homeLens: UI.fosHomeLens });
+    const lensBar = homeLensHtml(R && R.tab ? R : { sec: "home", tab: VIEWER ? "overview" : "launch" });
     const homeExplainer = pageExplainerHtml("home");
     if (!VIEWER && R && R.tab === "launch") {
-      return homeExplainer + upgradeDeck + `<div id="fv-home-launch-hub" class="fv-panel-host" data-v29-launch-hub="1"></div>`;
+      return homeExplainer + lensBar + upgradeDeck + `<div id="fv-home-launch-hub" class="fv-panel-host" data-v29-launch-hub="1"></div>`;
     }
     return homeExplainer
       + acctSnap
+      + lensBar
       + upgradeDeck
       + frontierHomeHeroHtml()
       + `<div class="pro-only">${venuesBar}</div>`
@@ -1351,8 +1588,13 @@ function attributionHtml(dk) {
 
 // ---------------------------------------------------------------- Markets: what is moving
 PAGES.markets = {
-  needs(R) { const n = [["/api/desk"], ["/api/overview"], ["/api/strategies"], ["/api/shocks"], ["/api/apex2"]]; if (UI.money === "testnet") n.push(["/api/testnet/markets"]); if (R && R.tab === "options") n.push(["/api/options"]); return n; },
+  needs(R) {
+    if (UI.edition === "terminal") return R && R.tab === "options" ? [["/api/overview"], ["/api/options"]] : [["/api/overview"]];
+    const n = [["/api/desk"], ["/api/overview"], ["/api/strategies"], ["/api/shocks"], ["/api/apex2"]]; if (UI.money === "testnet") n.push(["/api/testnet/markets"]); if (R && R.tab === "options") n.push(["/api/options"]); return n;
+  },
   render(R) {
+    if (UI.edition === "terminal" && R.tab !== "options") return licensedMarketsHtml(R);
+    if (UI.edition === "terminal") return pageGuideHtml(R) + optionsSurfaceHtml();
     if (R.tab === "arb") return arbMatrixHtml();
     if (R.tab === "memes") return `<div class="card"><h2>Meme book</h2>${nc("meme scanner and burner wallet", "Turns on when a Solana wallet and a token data feed are set up and the meme book is registered. Until then nothing is scanned, bought or shown here.")}
       <h2>Safety filters every buy will need</h2><div class="muted small">Mint and freeze authority revoked, pool liquidity locked, holder concentration under your limit, a test sell, a liquidity floor, no bundled launch wallets. These are the plan; no filter runs yet.</div></div>`;
@@ -1459,9 +1701,11 @@ PAGES.strategies = {
     if (R.tab === "statarb") n.push(["/api/statarb"]);
     if (R.tab === "fund") { const pk = (R.rest || [])[0]; n.push(["/api/book", { name: pk === "fund" || pk === "crypto_book" ? pk : UI.bookTab }]); }
     if (R.tab === "forward" && growthNeeded()) n.push(["/api/attention"]);
+    if (UI.edition === "terminal") return [["/api/overview"]];              // licensed: market snapshots only, no registry, ideas or jobs
     return n;
   },
   render(R) {
+    if (UI.edition === "terminal") return licensedPageHtml(R, "research");   // Wave 39-C IP firewall: read-only market intelligence only
     const exp = pageExplainerHtml("strategies");
     if (!R.tab || R.tab === "stacks") return exp + stacksHtml();
     if (R.tab === "arsenal") return exp + arsenalHtml();
@@ -1851,12 +2095,18 @@ function setDeskLayout(layoutId) {
 function ensureCardVisibleInLayout(cardKey) {
   if (!cardKey) return false;
   const wb = typeof window !== "undefined" ? window.ApexIntelWorkbench : null;
+  // A jump to a quarantined stress-fixture card shows the simulated cards again (for this visit), so the jump always lands.
+  let changed = false;
+  if (UI.hideSimulated && wb && typeof wb.classifyCardAlertState === "function") {
+    const iw = (strategyOrganizerSrcObj() || {}).intel_workbench || {};
+    try { if (iw[cardKey] && wb.classifyCardAlertState(iw[cardKey]).state === "simulated") { UI.hideSimulated = false; changed = true; } } catch (_) { }
+  }
   const def = wb && wb.DESK_LAYOUTS ? wb.DESK_LAYOUTS[validDeskLayout(UI.deskLayout)] : null;
   if (def && Array.isArray(def.cards) && !def.cards.includes(cardKey)) {
     setDeskLayout("ALL");
     return true;
   }
-  return false;
+  return changed;
 }
 
 function intelWorkbenchHtml(srcObj, metaObj) {
@@ -1872,6 +2122,7 @@ function intelWorkbenchHtml(srcObj, metaObj) {
     mvTier: UI.mvTier || "ALL",
     isViewer: VIEWER,
     hideBalance: HIDE,
+    hideSimulated: UI.hideSimulated,
   });
 }
 
@@ -1890,9 +2141,14 @@ function homeUpgradeDeckHtml(extraOpts) {
   const omsEnabledCount = sw && isNum(sw.on_count) ? sw.on_count : null;
   const omsTotalCount = sw && isNum(sw.total_count) ? sw.total_count : null;
   const pl = UI.perfLedger || { search: "", category: "ALL", provenance: "ALL" };
+  // The Neural Command route always draws the full deck; Launch and Research draw the lens picked (Wave 39-E lenses, Wave 39-C shell).
+  const lens = extraOpts && extraOpts.isNeuralRoute ? "all" : (extraOpts && extraOpts.homeLens) || "all";
   return window.ApexIntelWorkbench.renderHomeUpgradeDeckHtml(srcObj, {
+    homeLens: lens,
+    compact: lens !== "all",
+    hideSimulated: UI.hideSimulated,
     mainnetArmed,
-    ltTab: UI.ltTab || "all",
+    ltTab: UI.ltTab || (lens === "desks" ? "couplings" : "all"),
     hideBalance: HIDE,
     viewer: VIEWER,
     omsEnabledCount,
@@ -2370,14 +2626,19 @@ function priceHtml(c, fills, levels) {
   const q = { coin: c, interval: UI.interval }, cm = M("/api/candles", q), cd = cm.body;
   const ov = UI.overlays || {};
   const tfBtns = ["15m", "1h", "4h", "1d"].map((i) => `<button class="tv-btn${UI.interval === i ? " on" : ""}" data-interval="${i}" aria-pressed="${UI.interval === i}">${i}</button>`).join("");
+  // Wave 39-D overlays wired here (Wave 39-C): Volume Profile + POC and the RSI(14) pane, in every edition. Our fills and entry/stop
+  // levels are private: the licensed edition has no toggle for them.
   const ovBtns = [
     ["ema20", "EMA 20", "ov-cyan"],
     ["ema50", "EMA 50", "ov-amber"],
     ["vwap", "VWAP", "ov-violet"],
     ["bb", "BB", "ov-blue"],
+    ["vp", "Vol Profile", "ov-amber"],
+    ["rsi", "RSI 14", "ov-cyan"],
     ["fills", "Fills", ""],
     ["levels", "Levels", ""],
-  ].map(([k, lbl, cls]) => `<button class="tv-btn ${cls}${ov[k] ? " on" : ""}" data-ov="${k}" aria-pressed="${!!ov[k]}">${lbl}</button>`).join("");
+  ].filter(([k]) => !(UI.edition === "terminal" && (k === "fills" || k === "levels")))
+    .map(([k, lbl, cls]) => `<button class="tv-btn ${cls}${ov[k] ? " on" : ""}" data-ov="${k}" aria-pressed="${!!ov[k]}">${lbl}</button>`).join("");
   const bar = `<div class="tv-toolbar"><div class="tv-group" role="group" aria-label="Candle interval">${tfBtns}</div><div class="tv-group" role="group" aria-label="Chart overlays">${ovBtns}</div></div>`;
   if (cd === undefined) return bar + (cm.err ? `<div class="nc"><b>Price history unavailable</b><span class="how">${esc(cm.err)}</span></div>` : '<div class="muted small">Reading the price history…</div>');
   if (!cd.ok) return bar + `<div class="nc"><b>Price history unavailable</b><span class="how">${esc(cd.error || "no reason given")}</span></div>${src("Hyperliquid mainnet public candles", cm.at, cm.cached)}`;
@@ -2449,11 +2710,13 @@ function depthHtml(c, h = 210) {
 PAGES.terminal = {
   needs() {
     const c = UI.termCoin || "BTC";
+    if (UI.edition === "terminal") return [["/api/overview"], ["/api/candles", { coin: c, interval: UI.interval }], ["/api/depth", { coin: c }]];
     const n = [["/api/overview"], ["/api/desk"], ["/api/runners"], ["/api/apex2"], ["/api/candles", { coin: c, interval: UI.interval }], ["/api/depth", { coin: c }], ["/api/shocks"]];
     if (UI.money === "testnet") n.push(["/api/testnet/markets"]);
     return n;
   },
   render() {
+    if (UI.edition === "terminal") return licensedChartPageHtml();
     const c = UI.termCoin || "BTC", A = acc(), Rk = riskOf(A), dk = D("/api/desk"), a2 = D("/api/apex2"), a2m = M("/api/apex2");
     const wl = _termWatchlist(A, dk, a2);
     const fills = A.ok ? (A.fills || []).filter((f) => f.coin === c) : [];
@@ -2528,6 +2791,62 @@ PAGES.terminal = {
     <section class="card full"><h2>Institutional Blotter <span class="aside">${src("Unified Terminal", a2m.at, a2m.cached)}</span></h2>${btBar}${btBody}</section>${liveTrackingOnlyHtml()}`;
   },
 };
+
+/* ---- Wave 39-C edition workspaces: APEX INTAFACED (#/intafaced) and APEX TERMINAL (#/licensed, /algos, /costs). Both are drawn by
+   edition_studio.js from market snapshots; their planners are models on this device and send nothing. */
+const STUDIO_MISSING = '<div class="card"><div class="small muted">The edition studio (edition_studio.js) is not loaded on this page.</div></div>';
+PAGES.intafaced = {
+  needs() { return VIEWER ? [["/api/overview"]] : [["/api/overview"], ["/api/services"], ["/api/venues/connectivity"]]; },
+  render(R) {
+    const S = fosStudio();
+    if (!S) return STUDIO_MISSING;
+    const p = fosPayload();
+    UI.fosState.payload = p;
+    return pageGuideHtml(R) + S.renderIntafacedDeskHtml(p, { viewer: VIEWER, mm: UI.fosState.mm });
+  },
+};
+function licensedPageHtml(R, tab) {
+  const S = fosStudio();
+  if (!S) return STUDIO_MISSING;
+  const p = fosPayload();
+  UI.fosState.payload = p;
+  return pageGuideHtml(R) + S.renderLicensedTerminalHtml(p, { tab, algo: UI.fosState.algo, aum: UI.fosState.aum });
+}
+PAGES.licensed = {
+  needs() { return VIEWER ? [["/api/overview"]] : [["/api/overview"], ["/api/services"]]; },
+  render(R) { return licensedPageHtml(R, R.tab || "overview"); },
+};
+// The licensed Pro chart: public candles and L2 depth for a fixed watchlist. No account figure, fill, entry or stop level, blotter or
+// internal tracking panel is drawn (the IP firewall), and the chart gets no fills or levels either (mountCharts).
+function licensedChartPageHtml() {
+  const c = UI.termCoin || "BTC";
+  const lv = Object.assign([], { _h: 390 });
+  const wl = TERM_DEFAULT_COINS.map((coin) => `<button class="term-wl-row${coin === c ? " on" : ""}" data-term-coin="${esc(coin)}"><span class="term-wl-sym">${esc(coin)}</span><span class="term-wl-px"><span class="small muted">watch</span></span></button>`).join("");
+  return pageGuideHtml({ sec: "terminal", tab: null }) + `<div class="term-shell">
+      <aside class="term-pane"><h2>Watchlist <span class="small muted">${TERM_DEFAULT_COINS.length}</span></h2><div class="term-wl">${wl}</div></aside>
+      <section class="term-pane">
+        <h2><span>${esc(c)} · Pro Chart</span><span class="aside small muted">Licensed · public market data</span></h2>
+        ${priceHtml(c, [], lv)}
+        <h2 style="margin-top:6px"><span>${esc(c)} · Live L2 Depth & Impact</span><span class="small muted">Public order book</span></h2>
+        ${depthHtml(c, 190)}
+      </section>
+      <aside class="term-pane term-right">
+        <h2>Plan the execution</h2>
+        <p class="fos-licensed-note">Size a parent order for ${esc(c)} in the execution-algo workbench (TWAP, VWAP, IS, POV, Iceberg, SOR) and see its schedule and estimated saving before you trade.</p>
+        <div class="toolbar"><a class="button ghost small" href="#/licensed/algos">Execution algos ›</a><a class="button ghost small" href="#/licensed/costs">Cost &amp; netting ›</a></div>
+        <p class="small muted">Read-only: the licensed terminal never places, cancels or routes an order.</p>
+      </aside>
+    </div>`;
+}
+// Licensed Markets: the live 24h movers (live.js adds them at the top of this page) and public market context; nothing about our book.
+function licensedMarketsHtml(R) {
+  const body = R.tab === "outcomes"
+    ? `<div class="row"><section class="card">${nc("Polymarket and Kalshi", "Prediction and weather market prices appear here once a public feed is connected; nothing is estimated in their place.")}</section>
+        <section class="card"><h2>Settlement and spreads</h2><div class="small muted">Contract prices, bid/ask spreads and settlement dates, read from public market data only.</div></section></div>`
+    : `<div class="row"><section class="card full"><h2>Market context</h2><div class="small muted">Live 24h movers and realised volatility from the public Hyperliquid mainnet tape (live stream, updated every few seconds). Open a coin on the Pro chart for candles, overlays and L2 depth.</div>
+        <div class="toolbar" style="margin-top:8px"><a class="button ghost small" href="#/terminal">Pro chart &amp; depth ›</a><a class="button ghost small" href="#/markets/options">Vol surface ›</a></div></section></div>`;
+  return pageGuideHtml(R) + body;
+}
 
 function arbMatrixTable(a2) {
   const xm = a2 && a2.cross_venue_matrix;
@@ -2636,14 +2955,15 @@ function licensingHtml() {
 
 function mountCharts() {
   if (typeof window === "undefined") return;
-  const A = acc();
+  const licensed = UI.edition === "terminal";                 // the licensed edition's chart never carries our fills or levels
+  const A = licensed ? { ok: false } : acc();
   if (window.ApexChart) {
     for (const host of $$(".tv-host", view)) {
       const coin = host.dataset.chartCoin, iv = host.dataset.chartIv || UI.interval, h = Number(host.dataset.chartH) || 340;
       const cd = D("/api/candles", { coin, interval: iv });
       if (!cd || !cd.ok || !Array.isArray(cd.candles)) continue;
       const fills = (A.ok && Array.isArray(A.fills) ? A.fills : []).filter((f) => f.coin === coin).map((f) => ({ t: tms(f.t), px: f.px, side: f.side, qty: f.qty }));
-      const levels = _coinLevels(coin, A);
+      const levels = licensed ? [] : _coinLevels(coin, A);
       window.ApexChart.mount(host, { coin, interval: iv, candles: cd.candles, fills, levels, overlays: UI.overlays || {}, height: h });
     }
   }
@@ -4942,6 +5262,12 @@ function cmdItems() {
   out.push({ mnemonic: "AMBER", label: "Switch Theme → Bloomberg Amber", hint: "AMBER · THEME", theme: "bloomberg-amber" });
   out.push({ mnemonic: "EMBER", label: "Switch Theme → APEX Ember (Default)", hint: "EMBER · THEME", theme: "apex-ember" });
   out.push({ mnemonic: "OBSIDIAN", label: "Switch Theme → Obsidian Acid", hint: "OBSIDIAN · THEME", theme: "obsidian-acid" });
+  // Wave 39-C editions and the 3-bucket alert triage (after the card mnemonics: on a tie "PRIME" still lands on PRIME NAV first)
+  out.push({ mnemonic: "PRIME", label: "Switch to APEX PRIME · Full Internal OS", hint: "PRIME · EDITION 01", edition: "prime" });
+  if (!VIEWER) out.push({ mnemonic: "INTAFACED", label: "Switch to APEX INTAFACED · In-House MM Desk", hint: "INTAFACED · EDITION 02", edition: "intafaced" });
+  out.push({ mnemonic: "TERMINAL", label: "Switch to APEX TERMINAL · Licensed Bloomberg-Better Edition", hint: "TERMINAL · EDITION 03", edition: "terminal" });
+  out.push({ mnemonic: "ALERTS", label: "Open 3-Bucket Alert Triage Drawer (Actionable Live · Stale Feeds · Simulated)", hint: "ALERTS · TRIAGE", alerts: true });
+  out.push({ mnemonic: "ALGOS", label: "Open Licensed 6-Algo Execution Workbench (TWAP · VWAP · IS · POV · Iceberg · SOR)", hint: "ALGOS · LICENSED", edition: "terminal", go: "#/licensed/algos" });
   for (const s of SECTIONS) {
     if (VIEWER && s.ownerOnly) continue;
     out.push({ label: s.label, hint: `${s.q} · g ${keyOfSection(s.id)}`, go: `#/${s.id}` });
@@ -5003,7 +5329,14 @@ function cmdItems() {
   const S = D("/api/strategies");
   for (const n of Object.keys((S && S.rows) || {}).sort()) out.push({ label: n, hint: "strategy", go: "#/strategies/pipeline", strategy: n });
   for (const j of ((D("/api/controls") || {}).jobs) || []) out.push({ label: j.title, hint: "job", go: "#/system/jobs", job: j });
-  return out;
+  return editionCmdItems(out);
+}
+// The licensed edition's command bar lists its own pages and the edition switches only: no strategy, job, desk layout, money or internal page.
+function editionCmdItems(items) {
+  const S = fosStudio();
+  if (!S || UI.edition !== "terminal") return items;
+  return items.filter((x) => x.edition || x.alerts || x.theme || x.help || x.keys
+    || (x.go && !x.strategy && !x.job && !x.deskLayout && !x.money && !x.focusSel && S.isRouteAllowed("terminal", x.go, { viewer: VIEWER })));
 }
 let CMD = { items: [], sel: 0 };
 function cmdOpen() {
@@ -5050,6 +5383,8 @@ function cmdFilter() {
 function cmdRun(x) {
   $("#cmdk").close();
   if (!x) return;
+  if (x.edition) { setEdition(x.edition, x.go); return; }
+  if (x.alerts) { openAlerts("live"); return; }
   if (x.theme) { applyTheme(x.theme); render(); toast("Theme switched", x.label); return; }
   if (x.deskLayout) {
     setDeskLayout(x.deskLayout);
@@ -5087,7 +5422,7 @@ function cmdRun(x) {
     }
   }
   if (x.strategy) openDrawer("strategy", x.strategy);
-  if (x.job && !VIEWER && x.job.available && !x.job.running) control("job.run", { target: x.job.id, _title: x.job.title, _desc: x.job.desc, _level: x.job.level });
+  if (x.job && !VIEWER && UI.edition !== "terminal" && x.job.available && !x.job.running) control("job.run", { target: x.job.id, _title: x.job.title, _desc: x.job.desc, _level: x.job.level });
 }
 
 /* ------------------------------------------------------------------------------------------ drawer */
@@ -5095,20 +5430,20 @@ function openDrawer(kind, name) { UI.drawer = { kind, name }; renderDrawer(); }
 function closeDrawer() { UI.drawer = null; renderDrawer(); }
 // The "?" help: plain-English text served by /api/guide (apex/app/guide.py), one section for each page. The coin page uses Trade's.
 const helpSection = () => { const r = route().sec; return r === "coin" ? "trade" : r; };
-function openHelp() { ensure("/api/guide"); const s = SECTIONS.find((x) => x.id === helpSection()); openDrawer("help", `Help: ${s ? s.label : "this page"}`); $("#drawer-close").focus(); }
+function openHelp() { ensure("/api/guide"); const id = helpSection(), s = SECTIONS.find((x) => x.id === id); openDrawer("help", `Help: ${s ? s.label : EDITION_PAGE_LABEL[id] || "this page"}`); $("#drawer-close").focus(); }
 function keysHtml(g) {
   const keys = (g && g.keys) || [["g then h", "Home"], ["g then t", "Trade"], ["g then m", "Markets"], ["g then s", "Strategies"], ["g then r", "Risk"], ["g then y", "Treasury"], ["g then x", "System"], ["?", "Open help for this page"], ["Esc", "Close help, a drawer or a dialog"], ["Ctrl+K", "Search and jump"]];
   return `<div class="help"><h3>Keyboard shortcuts</h3>${keys.map((k) => line(`<span class="kbd">${esc(k[0])}</span>`, esc(k[1]))).join("")}<p class="small muted">Shortcuts work when you are not typing in a box. After g, press the second key within two seconds.</p></div>`;
 }
 function helpHtml() {
-  const g = D("/api/guide"), id = helpSection(), h = g && g.sections && g.sections[id];
-  if (!g) return failNote("/api/guide", null, "the help text");
+  const g = D("/api/guide"), id = helpSection(), local = EDITION_HELP[id] || null, h = local || (g && g.sections && g.sections[id]);
+  if (!g && !local) return failNote("/api/guide", null, "the help text");
   if (!h) return `<div class="muted">No help is written for this page yet.</div>`;
   return `<div class="help"><h3>What this page answers</h3><p>${esc(h.answers)}</p>
     ${h.money ? `<p class="soft">${esc(h.money)}</p>` : ""}
     <h3>What each panel means</h3><dl>${(h.panels || []).map((p) => `<dt>${esc(p[0])}</dt><dd>${esc(p[1])}</dd>`).join("")}</dl>
     <h3>When something is red</h3><dl class="red">${(h.red || []).map((p) => `<dt>${esc(p[0])}</dt><dd>${esc(p[1])}</dd>`).join("")}</dl>
-    ${g.reading ? `<p class="small muted">${esc(g.reading)}</p>` : ""}<p class="small muted">Shortcuts: press ? for this help, g then h t m s r y x to jump, Esc to close.</p></div>`;
+    ${g && g.reading ? `<p class="small muted">${esc(g.reading)}</p>` : ""}<p class="small muted">Shortcuts: press ? for this help, g then h t m s r y x to jump, Esc to close.</p></div>`;
 }
 function sleeveDrawerHtml(sleeveId) {
   const ck = D("/api/cockpit"), gm = (ck && ck.grand_main_stack) || {};
@@ -5154,6 +5489,7 @@ function renderDrawer() {
     : UI.drawer.kind === "venue" ? venueDrawerHtml(UI.drawer.name)
     : UI.drawer.kind === "help" ? helpHtml()
     : UI.drawer.kind === "keys" ? keysHtml(D("/api/guide"))
+    : UI.drawer.kind === "alerts" ? alertsDrawerHtml()
     : "";
 }
 
@@ -5168,27 +5504,39 @@ function render() {
   if (busy()) { scheduleRender(); return; }
   const nh = oldHash(location.hash);
   if (nh) { if (location.replace) location.replace(nh); else location.hash = nh; return; }
+  // Wave 39-C edition firewall: a page the edition (or a view-only link) may not open is never drawn; its home opens instead.
+  const eg = editionGuard();
+  if (eg) { if (location.replace) location.replace(eg); else location.hash = eg; return; }
   const R = route(), P = PAGES[R.sec];
-  ensure("/api/overview"); ensure("/api/runners");
-  if (UI.money === "live") ensure("/api/mainnet");
-  if (UI.money !== "paper") ensure("/api/desk");
+  if (UI.edition !== "terminal") {                         // the licensed edition reads market snapshots only: no account, runner or desk
+    ensure("/api/overview"); ensure("/api/runners");
+    if (UI.money === "live") ensure("/api/mainnet");
+    if (UI.money !== "paper") ensure("/api/desk");
+  }
   for (const [p, q] of P.needs(R)) ensure(p, q);
   drawChrome(R);
   // the classic page's backdrop per section: the crosshair for the money, the spiral for research, the wave for the machine
-  document.body.dataset.section = { home: "trading", terminal: "trading", trade: "trading", markets: "trading", coin: "trading", strategies: "research" }[R.sec] || "system";
+  document.body.dataset.section = { home: "trading", terminal: "trading", trade: "trading", markets: "trading", coin: "trading", strategies: "research", intafaced: "trading", licensed: "trading" }[R.sec] || "system";
   applyBrand();
+  applyEditionChrome();
   const s = SECTIONS.find((x) => x.id === R.sec);
-  $("#page-title").textContent = R.sec === "coin" ? R.coin : s.title;
-  $("#page-sub").textContent = R.sec === "coin" ? `${moneyWord()} · every venue` : `${s.q}? · ${moneyWord()}${UI.money === "paper" && paperSel() ? " · " + paperSel() : ""}`;
-  document.title = `${R.sec === "coin" ? R.coin : s.label} · APEX`;
-  $("#health-line").innerHTML = healthLine();
+  const edPage = { intafaced: ["MM Command", "Quote, skew and hedge our own book · 3-plane isolated", "Intafaced MM desk"], licensed: ["Licensed Terminal", "Markets, execution algos and costs · IP firewall", "Licensed terminal"] }[R.sec];
+  const licensed = UI.edition === "terminal";
+  $("#page-title").textContent = R.sec === "coin" ? R.coin : edPage ? edPage[0] : s.title;
+  $("#page-sub").textContent = R.sec === "coin" ? `${moneyWord()} · every venue` : edPage ? `${edPage[1]} · ${EDITION_LABEL[UI.edition]}`
+    : licensed ? `${s.q}? · ${EDITION_LABEL.terminal} · public market data` : `${s.q}? · ${moneyWord()}${UI.money === "paper" && paperSel() ? " · " + paperSel() : ""}`;
+  document.title = `${R.sec === "coin" ? R.coin : edPage ? edPage[2] : s.label} · APEX`;
+  // With the Command HUD mounted, the health line keeps quiet: the HUD carries the alert counts; a code-update banner still shows here.
+  const hl = $("#health-line");
+  if (drawHud()) { const nb = codeChangedBanner(); hl.innerHTML = nb; if (hl.classList && typeof hl.classList.toggle === "function") hl.classList.toggle("fos-quiet", !nb); }
+  else hl.innerHTML = healthLine();
   let html;
   try { html = P.render(R); } catch (e) { html = `<div class="card"><div class="err">This page could not be drawn: ${esc(e.message)}</div></div>`; console.error(e); }
   // Compared with the last page drawn, not with view.innerHTML: live.js moves numbers in place, so the DOM differs from it between draws
   // and comparing with the DOM would redraw the whole page on every refresh (2026-11-20).
   // Another page or money is always redrawn, even to the same HTML: Live's Performance and Closed tabs draw the same "not connected" note
   // as Positions, so the Positions heatmap live.js had added stayed under them (2026-11-20 QA).
-  const pageKey = R.sec + R.tab + UI.money + (R.sec === "terminal" ? UI.termCoin + UI.termTab : "");
+  const pageKey = R.sec + R.tab + UI.money + UI.edition + (R.sec === "terminal" ? UI.termCoin + UI.termTab : "") + (R.sec === "home" ? UI.fosHomeLens : "");
   if (LAST_HTML !== html || !view.firstChild || UI.lastKey !== pageKey) { view.innerHTML = html; LAST_HTML = html; view.classList[R.sec + R.tab !== UI.lastPage ? "add" : "remove"]("enter"); UI.lastPage = R.sec + R.tab; UI.lastKey = pageKey; }
   mountCharts();
   mountWowWidgets(R);
@@ -5340,6 +5688,16 @@ document.addEventListener("change", (e) => {
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-act]");
   if (b && !b.disabled) { e.preventDefault(); let params = {}; try { params = JSON.parse(b.dataset.params || "{}"); } catch (_) { } control(b.dataset.act, params); return; }
+  // Wave 39-C: edition switch, the 3-bucket alert drawer (HUD pills open it on their bucket), simulated-fixture toggle, every page
+  const se = e.target.closest("[data-set-edition]");
+  if (se) { e.preventDefault(); setEdition(se.dataset.setEdition); return; }
+  if (e.target.closest("[data-fos-close-alerts]")) { closeDrawer(); return; }
+  const oa = e.target.closest("[data-fos-open-alerts]");
+  if (oa) { openAlerts(oa.dataset.fosAlertTab || "live"); return; }
+  const atab = e.target.closest("[data-fos-alert-tab]");
+  if (atab) { UI.alertTab = ["live", "stale", "sim"].includes(atab.dataset.fosAlertTab) ? atab.dataset.fosAlertTab : "live"; renderDrawer(); return; }
+  if (e.target.closest("[data-fos-hide-sim]")) { UI.hideSimulated = !UI.hideSimulated; store.set("hideSimulated", UI.hideSimulated); render(); return; }
+  if (e.target.closest("[data-fos-all-pages]")) { cmdOpen(); return; }
   const mo = e.target.closest("[data-money]");
   if (mo) { setMoney(mo.dataset.money); return; }
   const iv = e.target.closest("[data-interval]");
@@ -5639,6 +5997,7 @@ document.addEventListener("apex:pods-updated", () => {
 document.addEventListener("apex:stream", (ev) => {
   const det = (ev && ev.detail) || {};
   UI.streamLive = { mode: det.mode || "push", at: det.at || Date.now(), grand_main: det.grand_main || null };
+  try { drawHud(); } catch (_) { }                         // the HUD's counts and link state follow each live frame, in place
   const badge = $("#fv-sse-badge");
   if (badge) {
     const lbl = det.mode === "push" ? "Live stream" : det.mode === "poll" ? "Live poll" : "Syncing";
@@ -5661,6 +6020,7 @@ document.addEventListener("apex:stream", (ev) => {
   }
 });
 setInterval(() => { $$("time[data-at]").forEach((t) => { t.textContent = agoText(+t.dataset.at); }); }, 5000);
+setInterval(() => { const T = fosTriage(), slot = $("#fos-hud-slot"); if (T && slot && !document.hidden && typeof slot.querySelector === "function") T.updateHudClock(slot); }, 1000);
 setInterval(() => { if (!document.hidden) scheduleRender(); }, 20000);
 setInterval(() => { const R = route(); if (!document.hidden && R.sec === "system" && R.tab === "logs" && UI.logFollow && UI.logName && !VIEWER && !busy()) load("/api/log", logQ()); }, 5000);   // follow, as the classic Logs
 checkBuild();
@@ -5694,6 +6054,9 @@ if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
 }
 
 loadCache();
+// Wave 39-C: one delegated binding on #view for the edition studio (Home lenses, MM quote planner, execution algos, AUM calculator).
+if (fosStudio() && view && typeof view.addEventListener === "function") fosStudio().bindInteractiveControls(view, UI.fosState, onFosChange);
+applyEditionChrome();
 try {
   render();
 } catch (err) {

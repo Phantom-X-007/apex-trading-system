@@ -1820,3 +1820,244 @@ select.fos-select {
     border: 1px solid CanvasText !important;
   }
 }
+
+/* ------------------------------------------------------------------ 18. Wave 39-C shell mounts: rail edition slot, command HUD slot, lenses, deep drawers
+   #fos-edition-slot sits in the left rail under the brand mark; #fos-hud-slot sits above the health line.
+   Both stay empty (and take no space) until app.js mounts them, so an older shell still lays out as before. */
+.fos-edition-slot {
+  display: block;
+  margin: -10px 0 14px;
+  min-width: 0;
+}
+
+.fos-edition-slot:empty,
+.fos-hud-slot:empty {
+  display: none;
+}
+
+.fos-edition-slot .fos-ed-switch {
+  padding: 6px;
+}
+
+.fos-edition-slot .fos-ed-opt:focus-visible,
+.fos-hud-slot [data-set-edition]:focus-visible,
+.fos-hud-slot .fos-hud-pill:focus-visible,
+.fos-hud-slot .fos-btn:focus-visible,
+.fos-lens:focus-visible,
+.fos-deep-drawer > summary:focus-visible {
+  outline: 2px solid var(--fos-accent) !important;
+  outline-offset: 2px;
+}
+
+.fos-hud-slot {
+  display: grid;
+  gap: 8px;
+  position: sticky;
+  top: 0;
+  z-index: 25;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.fos-hud-slot .fos-hud {
+  border: 1px solid var(--fos-line);
+  border-radius: var(--fos-r-md);
+}
+
+.fos-hud-ed-mobile {
+  display: none;
+  min-width: 0;
+}
+
+/* The HUD carries the alert count, so the old health line stays quiet unless it has something new to say
+   (a code-update banner or an open detail list). */
+body.fos-hud-on #health-line.fos-quiet {
+  display: none;
+}
+
+/* APEX TERMINAL (licensed): the money switch, paper-book picker, Go-Live pill and HALT slot are never shown. */
+.top-actions [hidden],
+body[data-edition="terminal"] #money,
+body[data-edition="terminal"] #book-pick,
+body[data-edition="terminal"] #golive-slot,
+body[data-edition="terminal"] #halt-slot {
+  display: none !important;
+}
+
+/* Rail quick-jump links and the "All pages" command-bar button under the edition's five workspaces. */
+.fos-rail-quick-h {
+  margin-top: 10px;
+}
+
+.rail a.nav.fos-rail-quick {
+  min-height: 32px !important;
+  padding-left: 14px;
+  font-size: 12.5px !important;
+  font-weight: 500;
+  color: var(--fos-text2);
+}
+
+/* The #drawer frame already has its own title and Close: the triage section's duplicate Close is hidden there. */
+#drawer-body [data-fos-alert-drawer] > .fos-head > [data-fos-close-alerts] {
+  display: none;
+}
+
+.rail button.nav.fos-rail-allpages {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 36px;
+  margin-top: 8px;
+  padding: 0 12px;
+  border: 1px dashed var(--fos-hair) !important;
+  border-radius: var(--fos-r-sm) !important;
+  background: transparent !important;
+  color: var(--fos-text2) !important;
+  font-family: var(--fos-font-mono) !important;
+  font-size: 11px !important;
+  letter-spacing: 0.06em;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rail button.nav.fos-rail-allpages:hover:not(:disabled) {
+  border-color: var(--fos-accent-line) !important;
+  background: var(--fos-elevated) !important;
+  color: var(--fos-text) !important;
+}
+
+.tabbar a span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fos-home-lenses {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 14px;
+  min-width: 0;
+}
+
+.fos-home-lenses-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  font-size: 11.5px;
+  color: var(--fos-muted);
+}
+
+.fos-lens-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--fos-line);
+  border-left: 2px solid var(--fos-accent);
+  border-radius: var(--fos-r-sm);
+  background: var(--fos-well);
+  color: var(--fos-text2);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.fos-lens-caption .iw-eyebrow {
+  font-family: var(--fos-font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--fos-accent);
+}
+
+.fos-lens-caption .small,
+.fos-lens-caption .muted {
+  color: var(--fos-text2);
+}
+
+.fos-deep-drawer {
+  margin: 10px 0;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.fos-deep-drawer[open] {
+  padding: 0 12px 12px;
+}
+
+.fos-deep-drawer[open] > summary {
+  margin: 0 -12px 12px;
+}
+
+.fos-deep-drawer > summary.fos-deep-summary {
+  text-transform: none;
+  letter-spacing: 0.01em;
+  font-family: var(--fos-font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.fos-deep-drawer > summary:hover {
+  background: var(--fos-elevated);
+  color: var(--fos-text);
+}
+
+.fos-licensed-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fos-licensed-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fos-text2);
+}
+
+@media (max-width: 699px) {
+  .fos-edition-slot {
+    display: none;
+  }
+
+  .fos-hud-slot {
+    position: static;
+  }
+
+  .fos-hud-ed-mobile {
+    display: flex;
+  }
+
+  .fos-hud-ed-mobile .fos-ed-compact {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr));
+    width: 100%;
+  }
+
+  .fos-hud-ed-mobile .fos-ed-compact .fos-ed-opt {
+    width: 100%;
+    min-height: 44px;
+    justify-content: center;
+  }
+
+  .fos-hud-ed-mobile [data-fos-edition-badge] {
+    display: none;
+  }
+
+  .fos-lens-caption {
+    font-size: 13px;
+  }
+
+  [data-fos-hide-sim] {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fos-deep-drawer > summary::after {
+    transition: none !important;
+  }
+}

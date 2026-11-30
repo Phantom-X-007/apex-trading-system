@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.16.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v22.0.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "21.16.0";
+  const VERSION = "22.0.0";
   const SOLANA_RSS_GUARD_MB = 500;
   const SOLANA_RUST_ENGINES = Object.freeze([
     Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
@@ -6359,7 +6359,7 @@
       nextActionsHtml +
       zeroCapRolloutHtml +
       cherryHeadlineHtml +
-      '<section class="hnc-banner" data-v21-13-home-command="1" aria-label="APEX v21.16.0 Live Platform Command Banner">' +
+      '<section class="hnc-banner" data-v21-13-home-command="1" aria-label="APEX v' + esc(VERSION) + ' Live Platform Command Banner">' +
       '<div class="hnc-banner-top">' +
       '<div class="zc-head-l">' +
       '<div class="iw-eyebrow">APEX CONTROL CENTER · WAVES 26–38 FRONT-PAGE NEURAL COMMAND</div>' +
