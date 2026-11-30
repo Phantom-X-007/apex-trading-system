@@ -860,15 +860,18 @@ function fosPayload() {
   const iw = (svc && svc.intel_workbench) || o.intel_workbench || {};
   return { overview: o, intel_workbench: iw, intel_summary: o.intel_summary || iw.intel_summary || null, stream: liveSnap() || {}, venues: D("/api/venues/connectivity") || null };
 }
+// The public market network: the stream's public mids and 24 h context are read from it (never an account; acc() alone picks those).
+const PUBLIC_NET = "mainnet";
+const publicOf = (x) => (x && typeof x === "object" && x[PUBLIC_NET] && typeof x[PUBLIC_NET] === "object" ? x[PUBLIC_NET] : {});
 // The licensed edition's whole input (Wave 40-E IP firewall): the R1 USD rate map and the public market parts of the live stream.
 // No services read, no intelligence workbench, no account, fill or alert from the stream.
 function licensedPayload(o) {
   const iw = (o && o.intel_workbench) || {}, sum = (o && o.intel_summary) || iw.intel_summary || {};
   const md = sum.master_desks_board || iw.master_desks_board || (o && o.master_desks_board) || {};
   const rm = md.usd_rate_map || (o && o.usd_rate_map) || null;
-  const st = liveSnap() || {}, pick = (x) => (x && typeof x === "object" && x.mainnet && typeof x.mainnet === "object" ? x.mainnet : {});
-  const stream = { mids: { mainnet: pick(st.mids) }, mids_at: { mainnet: st.mids_at ? st.mids_at.mainnet : null }, ctx: { mainnet: pick(st.ctx) },
-    ctx_at: { mainnet: st.ctx_at ? st.ctx_at.mainnet : null }, movers24: st.movers24 || null };
+  const st = liveSnap() || {}, at = (x) => (x && typeof x === "object" ? x[PUBLIC_NET] : null);
+  const stream = { mids: { [PUBLIC_NET]: publicOf(st.mids) }, mids_at: { [PUBLIC_NET]: at(st.mids_at) }, ctx: { [PUBLIC_NET]: publicOf(st.ctx) },
+    ctx_at: { [PUBLIC_NET]: at(st.ctx_at) }, movers24: st.movers24 || null };
   return { usd_rate_map: rm, stream };
 }
 function liveSnap() {
@@ -2917,13 +2920,13 @@ function licensedChartPageHtml() {
       </aside>
     </div>`;
 }
-// The licensed watchlist's live public mid and 24 h change (mids.mainnet against ctx.mainnet prevDayPx), written in place after every draw
-// and every live frame. A coin with no public print keeps its dash.
+// The licensed watchlist's live public mid and 24 h change (the public mid against the public prevDayPx), written in place after every
+// draw and every live frame. A coin with no public print keeps its dash.
 function refreshTermWatchlist() {
   if (typeof document === "undefined" || !view || typeof view.querySelectorAll !== "function") return;
   const cells = $$("[data-term-px]", view);
   if (!cells.length) return;
-  const st = liveSnap() || {}, mids = (st.mids && st.mids.mainnet) || {}, ctx = (st.ctx && st.ctx.mainnet) || {};
+  const st = liveSnap() || {}, mids = publicOf(st.mids), ctx = publicOf(st.ctx);
   for (const cell of cells) {
     const coin = cell.getAttribute("data-term-px"), mid = mids[coin], prev = ctx[coin] && ctx[coin].prev;
     const midEl = cell.querySelector("[data-term-mid]"), chEl = cell.querySelector("[data-term-ch]");
