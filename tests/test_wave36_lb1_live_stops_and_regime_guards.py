@@ -226,12 +226,32 @@ def test_o4_manipulation_veto_blocks_the_vetoed_symbol_only_case_and_space_blind
     assert fresh(o4_vetoed_tokens=frozenset())["allowed"] is True and fresh(o4_vetoed_tokens=[])["allowed"] is True
 
 
+@pytest.mark.parametrize("symbol,tokens", [
+    ("BTC-PERP", ["BTC"]), ("BTC", ["BTC-PERP"]), ("BTC/USDC:USDC", ["BTC"]), ("xyz:NVDA-PERP", ["xyz:NVDA"]), ("xyz:NVDA", ["NVDA"]),
+    ("btc-usdt-swap", ["BTC"]), ("ETH-PERPETUAL", ["eth"]), ("SOL_PERP", ["SOL-USD"]), ("xyz:NVDA/USDC:USDC", ("NVDA-PERP",)),
+])
+def test_gemini_365_1_an_o4_veto_on_a_ticker_catches_every_market_format_of_it(symbol, tokens):
+    out = G(symbol, "trend", telemetry_age_s=1, o4_vetoed_tokens=tokens)
+    assert out["allowed"] is False and out["reasons"] == ["O4_MANIPULATION_VETO"], (symbol, tokens)
+
+
+def test_gemini_365_1_a_dex_scoped_veto_stays_on_its_dex_and_the_normaliser_never_widens_to_the_quote():
+    for symbol, tokens in (("flx:TSLA", ["xyz:TSLA"]), ("TSLA", ["xyz:TSLA"]), ("BTC/USDC:USDC", ["USDC"]), ("ETH-PERP", ["BTC"]),
+                           ("BTCX", ["BTC"]), ("USD", ["-USD"]), ("BTC", ["-PERP"])):
+        assert G(symbol, "trend", telemetry_age_s=1, o4_vetoed_tokens=tokens)["allowed"] is True, (symbol, tokens)
+    assert D._o4_norm(" btc/usdc:usdc ") == "BTC" and D._o4_norm("xyz:NVDA-PERP") == "XYZ:NVDA" and D._o4_norm("-PERP") == "-PERP"
+    for bad in ("BTC", {"BTC": 1}, [["BTC"]], [""], [None]):                                     # the shape checks stand
+        with pytest.raises(ValueError):
+            fresh(o4_vetoed_tokens=bad)
+
+
 def test_o2_cascade_veto_blocks_fade_and_mean_reversion_sleeves_and_not_trend_or_momentum():
-    for sleeve in ("weekend_fade", "fade", "mean_reversion", "BTC_Mean_Revert", "mean_rev_eth", "shock_reversal"):
+    for sleeve in ("weekend_fade", "fade", "mean_reversion", "BTC_Mean_Revert", "mean_rev_eth", "shock_reversal", "mean-rev",
+                   "MeanRev", "btc-meanrev-1h", "Mean-Reversion", "weekend-fade"):
         out = G("BTC", sleeve, telemetry_age_s=1, o2_cascade_veto_active=True)
         assert out["allowed"] is False and out["reasons"] == ["O2_CASCADE_VETO_ON_FADE"], sleeve
         assert G("BTC", sleeve, telemetry_age_s=1, o2_cascade_veto_active=False)["allowed"] is True
-    for sleeve in ("trend", "momentum", "macro", "bayes_band", "superatr_breadth", "carry"):
+    for sleeve in ("trend", "momentum", "macro", "bayes_band", "superatr_breadth", "carry", "ts-trend", "xs-momentum", "hl-core-carry"):
         assert G("BTC", sleeve, telemetry_age_s=1, o2_cascade_veto_active=np.True_)["allowed"] is True, sleeve
 
 
@@ -292,9 +312,26 @@ def test_a_guard_only_ever_lowers_the_scale_and_fails_closed_when_it_cannot_be_r
 
 
 def test_a_reduction_never_reaches_the_guard():
-    for kw in ({"reduce_only": True}, {"action": "HALT"}, {"action": " flatten "}):
+    for kw in ({"reduce_only": True}, {"reduce_only": np.True_}, {"reduce_only": 1}, {"action": "HALT"}, {"action": " flatten "}):
         for g in ({**GOOD, "o4_vetoed_tokens": ["BTC"]}, "broken", {"bocpd_changepoint_prob": float("nan")}):
             assert D.regime_throttle_scale(None, float("nan"), 0.9, guard=g, **kw) == Decimal("1"), (kw, g)
+
+
+def test_gemini_365_2_a_truthy_non_bool_reduce_only_is_not_a_reduction():
+    S = D.regime_throttle_scale
+    for bad in ("no", "false", "yes", "1", 1.0, 2, -1, [1], {"x": 1}):
+        assert S(True, 35, 0.9, reduce_only=bad) == Decimal("0"), bad                            # the drawdown's zero stands
+        assert S(True, 35, 0, reduce_only=bad, guard={**GOOD, "o4_vetoed_tokens": ["BTC"]}) == Decimal("0"), bad
+    assert S(True, 35, 0.9, reduce_only=False) == Decimal("0") == S(True, 35, 0.9, reduce_only=0)
+
+
+def test_gemini_365_2_the_callers_decimal_context_can_neither_trap_nor_round_up_the_guarded_scale():
+    from decimal import ROUND_CEILING, Context, Inexact, Rounded, localcontext
+    g = {**GOOD, "bocpd_changepoint_prob": Decimal("0.5"), "conformal_width_mult": 3}
+    for ctx in (Context(prec=2, traps=[Inexact, Rounded]), Context(prec=3, rounding=ROUND_CEILING)):
+        with localcontext(ctx):
+            assert D.regime_throttle_scale(False, 35, 0, guard=g) == Decimal("0.083325")           # 0.5 x 0.5 x 0.3333, exact
+            assert fresh(bocpd_changepoint_prob=Decimal("0.5"), conformal_width_mult=3)["size_mult"] == Decimal("0.16665")
 
 
 def test_the_throttle_reads_the_guard_only_in_regime_mode_and_only_when_given(tmp_path):

@@ -315,13 +315,17 @@ def regime_throttle_scale(btc_above_ma200, box_stress_bp, drawdown, *, reduce_on
     its MA200 and box-spread stress under 100 bp: 1. One trigger (BTC under its MA200, or stress at 100 bp or more): 0.5. Both, or stress at
     130 bp or more: 0.25. Missing, NaN or Inf BTC or box telemetry: REGIME_FLOOR. A drawdown at TURBO_DD or deeper (where the legacy
     throttle is 0 too), negative, or not a finite number: 0, checked first (Codex review of PR #306). A reduction (reduce_only, HALT,
-    FLATTEN) is never scaled or blocked: 1, checked before everything else, the guard included.
+    FLATTEN) is never scaled or blocked: 1, checked before everything else, the guard included. reduce_only counts only as a bool or the
+    int 1 (Wave 26-E's callers): a truthy string such as "no" or "false" is not a reduction (Gemini review of PR #365).
     guard (Wave 36-LB1, opt-in): evaluate_live_bocpd_and_o2_o4_guard's keyword arguments. The scale is multiplied by the guard's
     size_mult, and is 0 when the guard blocks or cannot be read. None (the default) leaves the scale as it was."""
-    if reduce_only or str(action or "").strip().upper() in ("HALT", "FLATTEN"):
+    if ((isinstance(reduce_only, (bool, np.bool_)) and bool(reduce_only)) or (type(reduce_only) is int and reduce_only == 1)
+            or str(action or "").strip().upper() in ("HALT", "FLATTEN")):
         return Decimal(1)
     if guard is not None:
-        return regime_throttle_scale(btc_above_ma200, box_stress_bp, drawdown) * _guard_mult(guard)
+        scale, mult = regime_throttle_scale(btc_above_ma200, box_stress_bp, drawdown), _guard_mult(guard)
+        with localcontext(_GUARD_FLOOR):             # the caller's Decimal context can neither round this up nor trap it
+            return scale * mult
     dd, box = _dec(drawdown), _dec(box_stress_bp)
     if dd is None or dd < 0 or dd >= Decimal(str(TURBO_DD)):
         return Decimal(0)
@@ -340,8 +344,24 @@ GUARD_MAX_AGE_S = Decimal("300")
 BOCPD_STEPS = ((Decimal("0.90"), Decimal("0")), (Decimal("0.75"), Decimal("0.25")), (Decimal("0.50"), Decimal("0.50")))
 CONFORMAL_WIDE = Decimal("1.5")                  # a prediction interval wider than this x its usual width scales size by 1 / the width
 GUARD_PLACES = Decimal("0.0001")                 # 1 / a conformal width is floored to this, never rounded up
-FADE_MARKERS = ("fade", "revers", "revert", "mean_rev")    # a sleeve with one of these in its name trades against the move
+FADE_MARKERS = ("fade", "revers", "revert", "mean_rev", "meanrev")  # in a sleeve's name ("-" read as "_"): it trades against the move
 _GUARD_FLOOR = Context(prec=40, rounding=ROUND_FLOOR)
+# O4's alerts name a bare ticker ("BTC", "NVDA") where a caller may name the venue's market ("BTC-PERP", "BTC/USDC:USDC", "xyz:NVDA-PERP"),
+# or the other way round (Gemini review of PR #365). Both sides are read down to the ticker: the quote and settle after "/", then one
+# trailing market suffix. A dex's own veto ("xyz:TSLA") stays that dex's: it does not veto "flx:TSLA". A bare ticker vetoes it on every dex.
+_O4_SUFFIXES = ("-USDT-SWAP", "-USDC-SWAP", "-USD-SWAP", "-USDT-PERP", "-USDC-PERP", "-USD-PERP", "-PERPETUAL", "-PERP", "_PERP", "-USDT",
+                "-USDC", "-USD")
+
+
+def _o4_norm(raw: str) -> str:
+    """A symbol or O4 token as its ticker, upper case, its dex prefix kept: "btc/usdc:usdc" and "BTC-PERP" are "BTC"."""
+    s = raw.strip().upper()
+    if "/" in s and s.split("/", 1)[0]:
+        s = s.split("/", 1)[0]
+    for suf in _O4_SUFFIXES:
+        if s.endswith(suf) and len(s) > len(suf):
+            return s[:-len(suf)]
+    return s
 
 
 def _guard_num(x, name: str, lo: Optional[Decimal] = None, hi: Optional[Decimal] = None) -> Optional[Decimal]:
@@ -388,9 +408,11 @@ def evaluate_live_bocpd_and_o2_o4_guard(symbol, sleeve_name, *, is_risk_reducing
         reasons.append("MISSING_TELEMETRY_AGE")
     elif age < 0 or age > cap:
         reasons.append("STALE_OR_FUTURE_TELEMETRY")
-    if symbol.strip().upper() in {t.strip().upper() for t in toks}:
+    key = _o4_norm(symbol)
+    keys = {key} | ({_o4_norm(key.split(":", 1)[1])} if ":" in key else set())   # "xyz:NVDA" is also "NVDA", for a bare-ticker veto
+    if keys & {_o4_norm(t) for t in toks}:
         reasons.append("O4_MANIPULATION_VETO")
-    if o2_cascade_veto_active and any(m in sleeve_name.strip().lower() for m in FADE_MARKERS):
+    if o2_cascade_veto_active and any(m in sleeve_name.strip().lower().replace("-", "_") for m in FADE_MARKERS):
         reasons.append("O2_CASCADE_VETO_ON_FADE")
     blocked = bool(reasons)
     bocpd = next((m for at, m in BOCPD_STEPS if p is not None and p >= at), Decimal(1))
