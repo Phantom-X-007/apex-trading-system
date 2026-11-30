@@ -259,9 +259,11 @@ def test_fault_isolation_and_honest_live_public_provenance(tmp_path: Path, monke
         raise TimeoutError(f"simulated venue timeout on {url}")
 
     dir_fail = tmp_path / "timeout_case"
+    empty_data = tmp_path / "empty_data"
     rep_fail = RLM.run_live_master_refresh(
         state_dir=dir_fail,
         repo_root=ROOT,
+        data_dir=empty_data,
         offline_only=False,
         now_ms=1_764_500_000_000,
         recorder_transport=_always_timeout,
@@ -293,6 +295,7 @@ def test_fault_isolation_and_honest_live_public_provenance(tmp_path: Path, monke
     rep_live = RLM.run_live_master_refresh(
         state_dir=dir_live,
         repo_root=ROOT,
+        data_dir=empty_data,
         offline_only=False,
         now_ms=now_ms,
         recorder_transport=_always_timeout,
@@ -571,7 +574,7 @@ console.log(JSON.stringify({
     )
     out = json.loads(proc.stdout)
 
-    assert out["version"] == "21.14.0"
+    assert out["version"] == "21.15.0"
     assert out["tabs"][:4] == ["all", "couplings", "fleet", "venues"]
     assert out["couplingCatalogLen"] == 15
     assert out["botCatalogLen"] == 11
@@ -621,22 +624,24 @@ console.log(JSON.stringify({
     assert "Standby" in off_html
     assert "NaN" not in off_html and "undefined" not in off_html
 
-    # Strict XSS escaping & zero inline event handlers
+    # Strict XSS escaping & zero inline event handlers (v21.15.0 renders legitimate CSP-'self' inline <svg> charts)
     xss_html: str = out["xssHtml"]
     assert "<script>" not in xss_html
     assert "<img " not in xss_html
-    assert "<svg " not in xss_html
+    assert "<svg onload=" not in xss_html
+    assert not re.search(r"<[^>]*\bon[a-z]+\s*=", xss_html, re.IGNORECASE)
+    assert "&lt;svg onload=alert(1)&gt;" in xss_html
     assert "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;" in xss_html
     assert "&lt;img src=x onerror=alert(1)&gt;" in xss_html
 
 
 # ------------------------------------------------------------------ 6. Version, SW, CSP 'self', node --check & Security Audit
 def test_version_sw_csp_self_js_syntax_and_security_audit():
-    assert V.VERSION == "21.14.0"
-    assert V.SHELL == "apex-shell-v21-14"
+    assert V.VERSION == "21.15.0"
+    assert V.SHELL == "apex-shell-v21-15"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "21.14.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "21.14.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "21.15.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "21.15.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     # Strict CSP 'self' audit on modified static assets
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):

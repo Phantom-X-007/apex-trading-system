@@ -1,12 +1,13 @@
-"""Wave 27 PR 13 + Wave 30-D Grand Finale — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
+"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
 
 Strictly read-only public HTTPS + local disk lake/state orchestrator that refreshes
-all 38 institutional/Master Strategy/Solana feeds plus all 10 live cross-desk,
-neural-mesh, Wave 31 "Secrets of the Secret", and Wave 32 Pod/Exchange artifacts
+all 38 institutional/Master Strategy/Solana feeds plus all 16 live cross-desk,
+neural-mesh, Wave 31 "Secrets of the Secret", Wave 32 Pod/Exchange, Wave 33 Clarity/Organizer,
+and Wave 34–35 Max-Profit/Resurrection/Performance/Gap/Zero-Collateral Go-Live artifacts
 into ``STATE_DIR`` without ever placing orders, reading keys, importing
 ``apex.live.*``, or touching ``state/mainnet/ARMED``.
 
-Outputs written atomically to ``STATE_DIR`` (16 stages):
+Outputs written atomically to ``STATE_DIR`` (22 stages):
   Stages 1–7 (v21.11.0, preserved intact):
     1–2. All 38 institutional + zero-cap + Master Strategy + Solana feed JSONs
          (including live public R1 ``usd_rate_map.json``, I2 ``weather_markets.json``,
@@ -46,9 +47,24 @@ Outputs written atomically to ``STATE_DIR`` (16 stages):
     16. ``paper_book_health_audit.json`` (`apex.paper_book_health_audit.v1`):
         Wave 33-I read-only plain-English 4-bucket paper-book health auditor separating
         Active Live Ticking, Paused/Scheduled, Historical Archive, and Uninitialized/Corrupt.
+  Stages 17–22 (Wave 35-D v21.15.0 Max-Profit, Performance, Resurrection, Pillars & Zero-Cap Go-Live):
+    17. ``retired_resurrection_lab.json`` (`apex.retired_resurrection_lab.v1`):
+        Wave 34-A 23-strategy retired/archived before-vs-after resurrection lab.
+    18. ``max_profit_verticals.json`` (`apex.max_profit_verticals.v1`):
+        Wave 35-B 10 real-data multi-vertical backtests across 2.28M bars.
+    19. ``strategy_performance_ledger.json`` (`apex.strategy_performance_ledger.v1`):
+        Wave 34-C unified 167-row Old/New/Retired/Paper/Meta ledger + SVG equity curve.
+    20. ``max_profit_cherry_pick.json`` (`apex.max_profit_cherry_pick.v1`):
+        Wave 35-C strictly causal OOS cherry-picked max-profit meta-portfolio (`P1..P6`),
+        25-strategy leaderboard, separate `+602 bps/yr` collateral overlay & SVG curves.
+    21. ``estate_verticals_gap_audit.json`` (`apex.estate_verticals_gap_audit.v1`):
+        Wave 35-A 16-pillar coverage-vs-gap audit, 20-domain data lake & 8 missed frontiers.
+    22. ``zero_collateral_golive.json`` (`apex.zero_collateral_golive.v1`):
+        Wave 35-F Stage 1 Zero-Collateral Atomic FIRST -> Stage 2 Delta-Neutral ->
+        Stage 3 High-Alpha Directional rollout readiness + Anti-Self-Sabotage audit.
 
 Usage:
-    python -m scripts.refresh_live_master_app [--state-dir state] [--offline-only] [--json]
+    python -m scripts.refresh_live_master_app [--state-dir state] [--data-dir data] [--offline-only] [--json]
 """
 from __future__ import annotations
 
@@ -80,19 +96,29 @@ from apex import core_bridge  # noqa: E402
 from apex import cross_engine_signal_fusion as cesf  # noqa: E402
 from apex import cross_exchange_edge_loophole_matrix as ceelm  # noqa: E402
 from apex import estate_full_telemetry_harvester as eth  # noqa: E402
+from apex import estate_verticals_gap_auditor as evga  # noqa: E402
 from apex import institutional_exec_fusion as ief  # noqa: E402
 from apex import live_recorders_suite as recorders  # noqa: E402
 from apex import macro_event_vol_treasury_mesh as mevtm  # noqa: E402
 from apex import master_couplings_engine as mce  # noqa: E402
 from apex import master_fund_compound_study as mfcs  # noqa: E402
+from apex import max_profit_cherry_pick_allocator as mpcp  # noqa: E402
+from apex import max_profit_verticals_engine as mpv  # noqa: E402
 from apex import microstructure_clock_markout_engine as mcme  # noqa: E402
 from apex import orthogonal_alpha_exec_mesh as oaem  # noqa: E402
 from apex import paper_book_health_auditor as pbha  # noqa: E402
+from apex import retired_strategy_resurrection_lab as rrl  # noqa: E402
+from apex import strategy_performance_ledger as spl  # noqa: E402
 from apex import unified_opportunity_radar as uor  # noqa: E402
 from apex import unified_risk_credit_mesh as urcm  # noqa: E402
 from apex import universal_strategy_infra_adapter as usia  # noqa: E402
 from apex import venue_measurement_recorders as vmr  # noqa: E402
 from apex import zero_cap_fleet_ops as fleet_ops  # noqa: E402
+from apex import zero_collateral_golive_readiness as zcgr  # noqa: E402
+try:
+    from apex import tuesday_golive_preflight as tgp  # noqa: E402
+except Exception:  # pragma: no cover - optional fault-isolated preflight refresh
+    tgp = None  # type: ignore[assignment]
 from apex.fund import apex_total_system_orchestrator as atso  # noqa: E402
 from apex.intel_aggregator import (  # noqa: E402
     MAX_NOW_MS,
@@ -121,6 +147,12 @@ COMPOSABLE_POD_STACK_SCHEMA: str = "apex.composable_pod_stack.v1"
 CROSS_EXCHANGE_EDGE_MATRIX_SCHEMA: str = "apex.cross_exchange_edge_matrix.v1"
 UNIVERSAL_STRATEGY_REGISTRY_SCHEMA: str = "apex.universal_strategy_registry.v1"
 PAPER_BOOK_HEALTH_AUDIT_SCHEMA: str = "apex.paper_book_health_audit.v1"
+RETIRED_RESURRECTION_LAB_SCHEMA: str = "apex.retired_resurrection_lab.v1"
+MAX_PROFIT_VERTICALS_SCHEMA: str = "apex.max_profit_verticals.v1"
+STRATEGY_PERFORMANCE_LEDGER_SCHEMA: str = "apex.strategy_performance_ledger.v1"
+MAX_PROFIT_CHERRY_PICK_SCHEMA: str = "apex.max_profit_cherry_pick.v1"
+ESTATE_VERTICALS_GAP_AUDIT_SCHEMA: str = "apex.estate_verticals_gap_audit.v1"
+ZERO_COLLATERAL_GOLIVE_SCHEMA: str = "apex.zero_collateral_golive.v1"
 REFRESH_REPORT_SCHEMA: str = "apex.live_master_refresh_report.v1"
 
 ORIGIN_LIVE_PUBLIC: str = "live_public"
@@ -2196,11 +2228,145 @@ def build_paper_book_health_audit_live(*, state_dir: Path, now_ms: int) -> dict[
     return body
 
 
+# --------------------------------------------------------------------------- Step 17: Wave 34-A Retired Resurrection Lab
+def build_retired_resurrection_lab_live(*, data_dir: Path, now_ms: int) -> dict[str, Any]:
+    """Build verified apex.retired_resurrection_lab.v1 (all 23 archived strategies Before vs After)."""
+    snap = rrl.build_retired_resurrection_snapshot(
+        data_dir=Path(data_dir),
+        now_ms=int(now_ms),
+    )
+    body = {k: v for k, v in snap.items() if k != "snapshot_sha256"}
+    body = _normalize_no_floats(body)
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    if not rrl.verify_resurrection_snapshot(body):
+        raise RuntimeError("Generated retired_resurrection_lab.json failed verifier")
+    return body
+
+
+# --------------------------------------------------------------------------- Step 18: Wave 35-B Max-Profit 10 Verticals
+def build_max_profit_verticals_live(*, data_dir: Path, now_ms: int) -> dict[str, Any]:
+    """Build verified zero-float apex.max_profit_verticals.v1 (10 multi-vertical backtests)."""
+    snap = mpv.build_max_profit_verticals_snapshot(
+        data_dir=Path(data_dir),
+        now_ms=int(now_ms),
+    )
+    body = {k: v for k, v in snap.items() if k != "snapshot_sha256"}
+    body = _normalize_no_floats(body)
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    return body
+
+
+# --------------------------------------------------------------------------- Step 19: Wave 34-C Unified Strategy Performance Ledger
+def build_strategy_performance_ledger_live(
+    *,
+    data_dir: Path,
+    state_dir: Path,
+    repo_root: Path,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Build verified apex.strategy_performance_ledger.v1 (167 unified rows + SVG equity curve)."""
+    snap = spl.build_strategy_performance_ledger_snapshot(
+        data_dir=Path(data_dir),
+        state_dir=Path(state_dir),
+        now_ms=int(now_ms),
+        repo_root=Path(repo_root).resolve(),
+    )
+    body = {k: v for k, v in snap.items() if k != "snapshot_sha256"}
+    body = _normalize_no_floats(body)
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    if not spl.verify_ledger_snapshot(body):
+        raise RuntimeError("Generated strategy_performance_ledger.json failed verifier")
+    return body
+
+
+# --------------------------------------------------------------------------- Step 20: Wave 35-C Causal OOS Cherry-Pick Allocator
+def build_max_profit_cherry_pick_live(
+    *,
+    data_dir: Path,
+    state_dir: Path,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Build verified apex.max_profit_cherry_pick.v1 (P1..P6 + 25 strategies + +602bp overlay + SVG curves)."""
+    snap = mpcp.build_max_profit_cherry_pick_snapshot(
+        data_dir=Path(data_dir),
+        state_dir=Path(state_dir),
+        now_ms=int(now_ms),
+    )
+    body = {k: v for k, v in snap.items() if k != "snapshot_sha256"}
+    body = _normalize_no_floats(body)
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    if not mpcp.verify_snapshot_sha256(body):
+        raise RuntimeError("Generated max_profit_cherry_pick.json failed verifier")
+    return body
+
+
+# --------------------------------------------------------------------------- Step 21: Wave 35-A Estate Pillars & Missed Verticals Gap Audit
+def build_estate_verticals_gap_audit_live(
+    *,
+    data_dir: Path,
+    state_dir: Path,
+    repo_root: Path,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Build verified apex.estate_verticals_gap_audit.v1 (16 pillars, 20 data domains, 8 missed frontiers)."""
+    snap = evga.build_estate_verticals_gap_audit_snapshot(
+        data_dir=Path(data_dir),
+        state_dir=Path(state_dir),
+        now_ms=int(now_ms),
+        repo_root=Path(repo_root).resolve(),
+    )
+    body = {k: v for k, v in snap.items() if k != "snapshot_sha256"}
+    body = _normalize_no_floats(body)
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    if not evga.verify_snapshot_integrity(body):
+        raise RuntimeError("Generated estate_verticals_gap_audit.json failed verifier")
+    return body
+
+
+# --------------------------------------------------------------------------- Step 22: Wave 35-F Zero-Collateral-First Go-Live Readiness
+def build_zero_collateral_golive_live(
+    *,
+    repo_root: Path,
+    state_dir: Path,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Build verified zero-float apex.zero_collateral_golive.v1 (Stage 1 Zero-Cap -> Stage 2 -> Stage 3)."""
+    snap = zcgr.build_zero_collateral_golive_snapshot(
+        repo_root=Path(repo_root).resolve(),
+        state_dir=Path(state_dir),
+        now_ms=int(now_ms),
+    )
+    body = {k: v for k, v in snap.items() if k != "snapshot_sha256"}
+    body = _normalize_no_floats(body)
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    return body
+
+
+# --------------------------------------------------------------------------- Optional Read-Only Tuesday Go-Live Preflight Refresh
+def build_tuesday_golive_live(
+    *,
+    repo_root: Path,
+    now_ms: int,
+    offline_only: bool,
+) -> dict[str, Any] | None:
+    """Fault-isolated read-only refresh for state/tuesday_golive.json when preflight module is available."""
+    if tgp is None:
+        return None
+    if offline_only:
+        snap = tgp.build_offline_sample_snapshot(now_ms=int(now_ms))
+    else:
+        snap = tgp.build_tuesday_golive_snapshot(repo_root=Path(repo_root).resolve(), now_ms=int(now_ms))
+    if not tgp.verify_tuesday_golive_snapshot(snap):
+        raise RuntimeError("Generated tuesday_golive.json failed verifier")
+    return snap
+
+
 # --------------------------------------------------------------------------- Main Orchestrator
 def run_live_master_refresh(
     *,
     state_dir: Path | str = Path("state"),
     repo_root: Path | str = ROOT,
+    data_dir: Path | str | None = None,
     offline_only: bool = False,
     now_ms: int | None = None,
     timeout_s: float = 8.0,
@@ -2209,13 +2375,19 @@ def run_live_master_refresh(
     run_solana_bench: bool = True,
     run_full_ab_study: bool = False,
 ) -> dict[str, Any]:
-    """Run all 16 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
+    """Run all 22 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
     if now_ms is not None and (type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS):
         raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
 
     out_dir = Path(state_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     root_path = Path(repo_root).resolve()
+    if data_dir is not None:
+        eff_data_dir = Path(data_dir)
+    elif offline_only:
+        eff_data_dir = out_dir / "__offline_no_data__"
+    else:
+        eff_data_dir = root_path / "data"
 
     errors: dict[str, str] = {}
     live_overlays: dict[str, Any] = {}
@@ -2425,6 +2597,99 @@ def run_live_master_refresh(
     except Exception as exc:
         errors["paper_book_health_audit"] = _safe_err_code(exc)
 
+    # Optional read-only Tuesday go-live preflight refresh -> state/tuesday_golive.json
+    tuesday_doc: dict[str, Any] | None = None
+    try:
+        tuesday_doc = build_tuesday_golive_live(
+            repo_root=root_path,
+            now_ms=final_now_ms,
+            offline_only=offline_only,
+        )
+        if tuesday_doc is not None:
+            write_atomic(out_dir / "tuesday_golive.json", canonical_json(tuesday_doc) + "\n")
+    except Exception as exc:
+        errors["tuesday_golive"] = _safe_err_code(exc)
+
+    # Stages 17–22 (Wave 35-D — exact dependency order, fault-isolated, atomic, zero-float, SHA-256 verified)
+    resurrection_doc: dict[str, Any] | None = None
+    verticals_doc: dict[str, Any] | None = None
+    perf_ledger_doc: dict[str, Any] | None = None
+    cherry_pick_doc: dict[str, Any] | None = None
+    gap_audit_doc: dict[str, Any] | None = None
+    zero_cap_golive_doc: dict[str, Any] | None = None
+
+    # Stage 17: Wave 34-A Retired & Archived Resurrection Lab -> state/retired_resurrection_lab.json
+    try:
+        resurrection_doc = build_retired_resurrection_lab_live(
+            data_dir=eff_data_dir,
+            now_ms=final_now_ms,
+        )
+        write_atomic(out_dir / "retired_resurrection_lab.json", canonical_json(resurrection_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["retired_resurrection_lab"] = _safe_err_code(exc)
+
+    # Stage 18: Wave 35-B 10-Vertical Real-Data Backtests -> state/max_profit_verticals.json
+    try:
+        verticals_doc = build_max_profit_verticals_live(
+            data_dir=eff_data_dir,
+            now_ms=final_now_ms,
+        )
+        write_atomic(out_dir / "max_profit_verticals.json", canonical_json(verticals_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["max_profit_verticals"] = _safe_err_code(exc)
+
+    # Stage 19: Wave 34-C Unified All-Strategies Performance Ledger -> state/strategy_performance_ledger.json
+    try:
+        perf_ledger_doc = build_strategy_performance_ledger_live(
+            data_dir=eff_data_dir,
+            state_dir=out_dir,
+            repo_root=root_path,
+            now_ms=final_now_ms,
+        )
+        write_atomic(out_dir / "strategy_performance_ledger.json", canonical_json(perf_ledger_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["strategy_performance_ledger"] = _safe_err_code(exc)
+
+    # Stage 20: Wave 35-C Causal OOS Cherry-Picked Max-Profit Meta-Portfolio -> state/max_profit_cherry_pick.json
+    try:
+        cherry_pick_doc = build_max_profit_cherry_pick_live(
+            data_dir=eff_data_dir,
+            state_dir=out_dir,
+            now_ms=final_now_ms,
+        )
+        write_atomic(out_dir / "max_profit_cherry_pick.json", canonical_json(cherry_pick_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["max_profit_cherry_pick"] = _safe_err_code(exc)
+
+    # Stage 21: Wave 35-A 16-Pillar Estate, Data Lake & Missed Verticals Auditor -> state/estate_verticals_gap_audit.json
+    try:
+        gap_audit_doc = build_estate_verticals_gap_audit_live(
+            data_dir=eff_data_dir,
+            state_dir=out_dir,
+            repo_root=root_path,
+            now_ms=final_now_ms,
+        )
+        write_atomic(out_dir / "estate_verticals_gap_audit.json", canonical_json(gap_audit_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["estate_verticals_gap_audit"] = _safe_err_code(exc)
+
+    # Stage 22: Wave 35-F Zero-Collateral-First 3-Stage Go-Live Readiness -> state/zero_collateral_golive.json
+    try:
+        zero_cap_golive_doc = build_zero_collateral_golive_live(
+            repo_root=root_path,
+            state_dir=out_dir,
+            now_ms=final_now_ms,
+        )
+        write_atomic(out_dir / "zero_collateral_golive.json", canonical_json(zero_cap_golive_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["zero_collateral_golive"] = _safe_err_code(exc)
+
     status_counts = {st: 0 for st in ("OK", "WARN", "CRIT", "MISSING", "INVALID")}
     for row in summary["upstreams"].values():
         status_counts[row["status"]] = status_counts.get(row["status"], 0) + 1
@@ -2438,7 +2703,7 @@ def run_live_master_refresh(
         "offline_only": bool(offline_only),
         "input_mode": input_mode,
         "stages_completed": stages_completed,
-        "stages_total": 16,
+        "stages_total": 22,
         "overall_data_origin": (
             ORIGIN_OFFLINE_SAMPLE
             if offline_only
@@ -2594,6 +2859,91 @@ def run_live_master_refresh(
             if paper_health_doc
             else None
         ),
+        "tuesday_golive": (
+            {
+                "overall_verdict": tuesday_doc.get("overall_verdict"),
+                "system_blockers_count": len(tuesday_doc.get("system_blockers") or []),
+                "owner_checklist_count": len(tuesday_doc.get("owner_checklist") or []),
+                "sha12": str(tuesday_doc.get("content_sha256") or "")[:12],
+            }
+            if tuesday_doc
+            else None
+        ),
+        "retired_resurrection_lab": (
+            {
+                "total_archived_catalogued": resurrection_doc["summary"]["total_archived_catalogued"],
+                "core_engines_evaluated": resurrection_doc["summary"]["core_engines_evaluated"],
+                "companion_harnesses": resurrection_doc["summary"]["companion_harnesses"],
+                "resurrected_pass_count": resurrection_doc["summary"]["resurrected_pass_count"],
+                "promising_borderline_count": resurrection_doc["summary"]["promising_borderline_count"],
+                "still_failed_confirmed_count": resurrection_doc["summary"]["still_failed_confirmed_count"],
+                "data_origin": resurrection_doc["summary"]["data_origin"],
+                "sha12": resurrection_doc["snapshot_sha256"][:12],
+            }
+            if resurrection_doc
+            else None
+        ),
+        "max_profit_verticals": (
+            {
+                "verticals_count": len(verticals_doc.get("verticals") or []),
+                "best_oos_vertical": verticals_doc["summary"].get("best_oos_vertical"),
+                "total_symbols_scanned": verticals_doc["summary"].get("total_symbols_scanned"),
+                "total_bars_processed": verticals_doc["summary"].get("total_bars_processed"),
+                "data_origin": verticals_doc.get("data_origin"),
+                "sha12": verticals_doc["snapshot_sha256"][:12],
+            }
+            if verticals_doc
+            else None
+        ),
+        "strategy_performance_ledger": (
+            {
+                "row_count": perf_ledger_doc["summary"]["row_count"],
+                "rows_with_numeric_sharpe": perf_ledger_doc["summary"]["rows_with_numeric_sharpe"],
+                "equity_curve_points": len(perf_ledger_doc.get("equity_curve") or []),
+                "data_origin": perf_ledger_doc.get("data_origin"),
+                "sha12": perf_ledger_doc["snapshot_sha256"][:12],
+            }
+            if perf_ledger_doc
+            else None
+        ),
+        "max_profit_cherry_pick": (
+            {
+                "individual_count": len(cherry_pick_doc.get("individual_strategies") or []),
+                "portfolios_count": len(cherry_pick_doc.get("portfolios") or {}),
+                "fold_count": (cherry_pick_doc.get("window") or {}).get("fold_count"),
+                "p2_oos_sharpe": ((cherry_pick_doc.get("portfolios") or {}).get("P2_OOS_CHERRY_PICKED_ALPHA_1X") or {}).get("oos_sharpe"),
+                "p2_cagr_pct": ((cherry_pick_doc.get("portfolios") or {}).get("P2_OOS_CHERRY_PICKED_ALPHA_1X") or {}).get("cagr_pct"),
+                "collateral_overlay_bps_yr": (cherry_pick_doc.get("collateral_overlay_comparison") or {}).get("overlay_bps_per_year"),
+                "data_origin": cherry_pick_doc.get("data_origin"),
+                "sha12": cherry_pick_doc["snapshot_sha256"][:12],
+            }
+            if cherry_pick_doc
+            else None
+        ),
+        "estate_verticals_gap_audit": (
+            {
+                "pillar_count": gap_audit_doc["summary"]["pillar_count"],
+                "missed_frontier_count": gap_audit_doc["summary"]["missed_frontier_count"],
+                "overall_estate_coverage_pct": gap_audit_doc["summary"]["overall_estate_coverage_pct"],
+                "data_lake_utilization_pct": gap_audit_doc["summary"]["data_lake_utilization_pct"],
+                "data_origin": gap_audit_doc.get("data_origin"),
+                "sha12": gap_audit_doc["snapshot_sha256"][:12],
+            }
+            if gap_audit_doc
+            else None
+        ),
+        "zero_collateral_golive": (
+            {
+                "evidence_status": zero_cap_golive_doc.get("evidence_status"),
+                "stage_1_count": len(zero_cap_golive_doc.get("stage_1_zero_collateral") or []),
+                "stage_2_count": len(zero_cap_golive_doc.get("stage_2_delta_neutral") or []),
+                "stage_3_count": len(zero_cap_golive_doc.get("stage_3_high_alpha_directional") or []),
+                "rollout_steps_count": len(zero_cap_golive_doc.get("ordered_rollout_steps") or []),
+                "sha12": zero_cap_golive_doc["snapshot_sha256"][:12],
+            }
+            if zero_cap_golive_doc
+            else None
+        ),
         "recorders_provenance": venue_live["recorders_provenance"],
         "intel_summary_sha12": summary["snapshot_sha256"][:12],
         "isolated_errors": errors,
@@ -2604,6 +2954,7 @@ def run_live_master_refresh(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, default=Path("state"), help="Target state directory (default: state)")
+    parser.add_argument("--data-dir", type=Path, default=None, help="Optional local data lake directory (defaults to <root>/data when live; empty offline)")
     parser.add_argument("--offline-only", action="store_true", help="Skip all public HTTPS calls; use offline samples + local repo audits")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit canonical JSON report to stdout")
     parser.add_argument("--now-ms", type=int, default=None, help="Explicit UTC epoch ms watermark")
@@ -2619,6 +2970,7 @@ def main(argv: list[str] | None = None) -> int:
     report = run_live_master_refresh(
         state_dir=args.state_dir,
         repo_root=args.root,
+        data_dir=args.data_dir,
         offline_only=args.offline_only,
         now_ms=args.now_ms,
         timeout_s=args.timeout_s,
@@ -2634,7 +2986,7 @@ def main(argv: list[str] | None = None) -> int:
         v = report["venue_measurements"]
         s = report["solana_speed_stack"]
         print(
-            f"APEX Live Master Refresh (v21.14.0 · {report['stages_completed']}/{report['stages_total']} stages) | "
+            f"APEX Live Master Refresh (v21.15.0 · {report['stages_completed']}/{report['stages_total']} stages) | "
             f"origin={report['overall_data_origin']} | {report['defcon']} (risk {report['risk_score']}/100) | feeds={report['feeds_total']}"
         )
         print(
@@ -2643,7 +2995,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(
             f"Fleet & Lock | MEV lock {f['mev_lock_ratio']} {f['mev_lock_status']} (#{f['bytecode_sha12']}) · "
-            f"bots {f['bots_disarmed']}/{f['bots_total']} disarmed · rust kernels={f['rust_active_kernels']}/3 ({f['data_origin']})"
+            f"bots {f['bots_disarmed']}/{f['bots_total']} disarmed · rust kernels={f['rust_active_kernels']}/{f['rust_total_kernels']} ({f['data_origin']})"
         )
         print(
             f"Venues | Upbit kimchi {v['upbit_kimchi_bp']}bp ({v['upbit_origin']}) · "
@@ -2666,6 +3018,16 @@ def main(argv: list[str] | None = None) -> int:
                 f"Secrets {sf['engines_verified_count']}/{sf['engines_total']} (+{sf['collateral_boost_bps']}bp) · "
                 f"Pods {pd.get('presets_count', 0)} presets · "
                 f"Exchanges {ex.get('venue_count', 0)} venues / {ex.get('edge_count', 0)} loopholes"
+            )
+        if report.get("max_profit_cherry_pick") and report.get("zero_collateral_golive"):
+            cp_r = report["max_profit_cherry_pick"]
+            zc_r = report["zero_collateral_golive"]
+            lg_r = report.get("strategy_performance_ledger") or {}
+            gp_r = report.get("estate_verticals_gap_audit") or {}
+            print(
+                f"Wave 35-D Max-Profit & Go-Live | Cherry-Pick P2 OOS SR={cp_r.get('p2_oos_sharpe')} ({cp_r.get('p2_cagr_pct')}% CAGR) · "
+                f"Ledger {lg_r.get('row_count', 0)} rows · Pillars {gp_r.get('pillar_count', 0)} ({gp_r.get('overall_estate_coverage_pct')}% cov) · "
+                f"Zero-Cap Stage 1={zc_r.get('stage_1_count')} ({zc_r.get('evidence_status')})"
             )
     return 0
 

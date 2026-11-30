@@ -5616,6 +5616,1296 @@ def paper_book_health_audit_snapshot(path: Optional[Path] = None) -> dict:
 _load_paper_book_health_audit = paper_book_health_audit_snapshot
 
 
+_W35_DATA_ORIGINS = frozenset({
+    "LOCAL_REAL_PARQUET",
+    "LOCAL_PARQUET",
+    "CI_DETERMINISTIC_BENCHMARK",
+    "MIXED_LOCAL_REAL_AND_CI_BENCHMARK",
+    "LOCAL_DATA_INSUFFICIENT_FAIL_CLOSED",
+    "degraded_clean_ci",
+    "local_verified",
+    "offline_sample",
+    "live_public",
+})
+_W35_DATA_ORIGIN_MAP = {v.lower(): v for v in _W35_DATA_ORIGINS}
+
+_W35_RRL_VERDICTS = frozenset({
+    "RESURRECTED_PASS",
+    "PROMISING_BORDERLINE_SHADOW",
+    "STILL_FAILED_CONFIRMED",
+    "COMPANION_HARNESS_LINKED",
+})
+_W35_RRL_ROLES = frozenset({"CORE_ENGINE", "STUDY_HARNESS", "PAPER_ADAPTER"})
+_W35_RRL_COHORTS = ("HL_EDGE_142_151", "THRONE_7", "HL_MM_3", "GOLD_SAR_STOPGRID_4")
+_W35_RRL_COHORT_SET = frozenset(_W35_RRL_COHORTS)
+
+_W35_MPV_VERDICTS = frozenset({
+    "PASS_STRONG_ALPHA",
+    "PROMISING_POSITIVE_OOS",
+    "BORDERLINE_SHADOW",
+    "FAIL_NEGATIVE_OR_COST_DRAG",
+    "INSUFFICIENT_DATA",
+})
+
+_W35_SPL_CATEGORIES = frozenset({
+    "COMBINED_META",
+    "OLD_LEGACY",
+    "NEW_WAVE26_32",
+    "RETIRED_ARCHIVED",
+    "LIVE_PAPER_BOOK",
+    "SUPPORT_HELPER",
+})
+_W35_SPL_PROVENANCES = frozenset({
+    "REAL_PARQUET_WALKFORWARD",
+    "MASTER_FUND_AB_VERIFIED",
+    "LIVE_PAPER_TAPE",
+    "RETIRED_RESURRECTION_AB",
+    "SUBSYSTEM_MEASURED",
+    "PERSISTED_ENGINE_RUN_REAL_DATA",
+    "CI_DETERMINISTIC_BENCHMARK",
+    "INFRA_OR_SUPPORT_MODULE",
+    "NOT_YET_BACKTESTED",
+})
+
+_W35_CHERRY_PORTFOLIO_KEYS = (
+    "P1_ALL_INDIVIDUALS_EQUAL_1X",
+    "P2_OOS_CHERRY_PICKED_ALPHA_1X",
+    "P3_OOS_CHERRY_PICKED_VOL15_INSTITUTIONAL",
+    "P4_OOS_CHERRY_PICKED_VOL25_MAX_EXTRACTION",
+    "P5_INSAMPLE_ORACLE_CHERRY_PICK",
+    "P6_BTC_BUY_AND_HOLD",
+)
+
+_W35_GAP_COVERAGES = frozenset({
+    "LIVE_CAPABLE_DISARMED",
+    "COVERED_REAL_DATA_VERIFIED",
+    "BUILT_BUT_UNDER_EXPLOITED",
+    "PARTIAL_OFFLINE_ONLY",
+    "MISSED_UNBUILT_OPPORTUNITY",
+})
+_W35_GAP_UTILS = frozenset({
+    "ACTIVELY_EXPLOITED",
+    "UNDER_EXPLOITED_ON_DISK",
+    "UNCONNECTED_GOLDMINE",
+    "MISSING_IN_ENV",
+})
+
+_W35_ZCGR_EVIDENCE = frozenset({"VERIFIED_SNAPSHOT", "OFFLINE_NO_SNAPSHOT", "UNVERIFIED"})
+
+
+def _w35_clean_origin(val: object, default: str = "unknown") -> str:
+    if not isinstance(val, str):
+        return default
+    s = val.strip()
+    if s in _W35_DATA_ORIGINS:
+        return s
+    return _W35_DATA_ORIGIN_MAP.get(s.lower(), default)
+
+
+def _w35_clean_date(val: object) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()[:10]
+    return s if _LIVE_TRACK_DATE_RE.fullmatch(s) else None
+
+
+def retired_resurrection_lab_snapshot(path: Optional[Path] = None) -> dict:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/retired_resurrection_lab.json` (`apex.retired_resurrection_lab.v1`)."""
+    p = Path(path) if path is not None else (STATE / "retired_resurrection_lab.json")
+    source = "state/retired_resurrection_lab.json"
+
+    def _fallback(status: str, *, file_age: Optional[float] = None) -> dict:
+        return {
+            "schema": "apex.retired_resurrection_lab.v1",
+            "wave": "34-A",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": status,
+            "available": False,
+            "data_origin": "unknown",
+            "as_of_ms": None,
+            "age_s": file_age,
+            "hashed": False,
+            "sha12": None,
+            "summary": {},
+            "cohorts": {},
+            "results": [],
+            "causality_proof": {"all_ok": False, "method": "", "engines_checked": 0},
+            "source": source,
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _fallback("OFFLINE_NO_SNAPSHOT")
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.retired_resurrection_lab.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _fallback("INVALID", file_age=_intel_age(None, p))
+
+    ts_num = _safe_num(raw.get("as_of_ms"))
+    as_of_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    raw_sum = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    origin = _w35_clean_origin(raw_sum.get("data_origin") or raw.get("data_origin"), "CI_DETERMINISTIC_BENCHMARK")
+
+    summary = {
+        "total_archived_catalogued": _safe_int(raw_sum.get("total_archived_catalogued"), 0),
+        "core_engines_evaluated": _safe_int(raw_sum.get("core_engines_evaluated"), 0),
+        "companion_harnesses": _safe_int(raw_sum.get("companion_harnesses"), 0),
+        "resurrected_pass_count": _safe_int(raw_sum.get("resurrected_pass_count"), 0),
+        "promising_borderline_count": _safe_int(raw_sum.get("promising_borderline_count"), 0),
+        "still_failed_confirmed_count": _safe_int(raw_sum.get("still_failed_confirmed_count"), 0),
+        "avg_sharpe_delta_oos": _lt_snum(raw_sum.get("avg_sharpe_delta_oos"), 4),
+        "median_sharpe_delta_oos": _lt_snum(raw_sum.get("median_sharpe_delta_oos"), 4),
+        "avg_cost_savings_bps_yr": _lt_snum(raw_sum.get("avg_cost_savings_bps_yr"), 2),
+        "median_cost_savings_bps_yr": _lt_snum(raw_sum.get("median_cost_savings_bps_yr"), 2),
+        "averages_note": _lt_clean_prose(raw_sum.get("averages_note"), max_len=280, default=""),
+        "n_trials_effective": _safe_int(raw_sum.get("n_trials_effective"), 320),
+        "holdouts_respected": raw_sum.get("holdouts_respected") is True,
+        "all_causal_proofs_ok": raw_sum.get("all_causal_proofs_ok") is True,
+        "resurrected_ids": [
+            _lt_clean_code(x, max_len=72, default="")
+            for x in (raw_sum.get("resurrected_ids") if isinstance(raw_sum.get("resurrected_ids"), list) else [])[:23]
+            if isinstance(x, str) and _lt_clean_code(x, max_len=72, default="")
+        ],
+        "borderline_ids": [
+            _lt_clean_code(x, max_len=72, default="")
+            for x in (raw_sum.get("borderline_ids") if isinstance(raw_sum.get("borderline_ids"), list) else [])[:23]
+            if isinstance(x, str) and _lt_clean_code(x, max_len=72, default="")
+        ],
+    }
+
+    raw_coh = raw.get("cohorts") if isinstance(raw.get("cohorts"), dict) else {}
+    cohorts: Dict[str, dict] = {}
+    for cid in _W35_RRL_COHORTS:
+        c = raw_coh.get(cid)
+        if not isinstance(c, dict):
+            continue
+        cohorts[cid] = {
+            "module_count": _safe_int(c.get("module_count"), 0),
+            "core_engines": _safe_int(c.get("core_engines"), 0),
+            "companion_harnesses": _safe_int(c.get("companion_harnesses"), 0),
+            "resurrected_pass": _safe_int(c.get("resurrected_pass"), 0),
+            "promising_borderline": _safe_int(c.get("promising_borderline"), 0),
+            "still_failed_confirmed": _safe_int(c.get("still_failed_confirmed"), 0),
+            "avg_sharpe_delta_oos": _lt_snum(c.get("avg_sharpe_delta_oos"), 4),
+        }
+
+    results: List[dict] = []
+    seen_ids: set = set()
+    for row in (raw.get("results") if isinstance(raw.get("results"), list) else [])[:40]:
+        if not isinstance(row, dict):
+            continue
+        sid = _lt_clean_code(row.get("strategy_id"), max_len=80, default="")
+        if not sid or sid in seen_ids:
+            continue
+        seen_ids.add(sid)
+        coh = str(row.get("cohort") or "").strip().upper()
+        if coh not in _W35_RRL_COHORT_SET:
+            coh = "HL_EDGE_142_151"
+        role = str(row.get("evaluation_role") or "CORE_ENGINE").strip().upper()
+        if role not in _W35_RRL_ROLES:
+            role = "CORE_ENGINE"
+        verd = str(row.get("verdict") or "STILL_FAILED_CONFIRMED").strip().upper()
+        if verd not in _W35_RRL_VERDICTS:
+            verd = "STILL_FAILED_CONFIRMED"
+        lcv_raw = str(row.get("linked_core_verdict") or "").strip().upper()
+        lcv = lcv_raw if lcv_raw in _W35_RRL_VERDICTS else None
+        bef = row.get("before") if isinstance(row.get("before"), dict) else {}
+        aft = row.get("after") if isinstance(row.get("after"), dict) else {}
+        dlt = row.get("deltas") if isinstance(row.get("deltas"), dict) else {}
+        dsr_obj = row.get("dsr") if isinstance(row.get("dsr"), dict) else {}
+        dsr_aft = dsr_obj.get("after") if isinstance(dsr_obj.get("after"), dict) else {}
+        pbo_obj = row.get("pbo") if isinstance(row.get("pbo"), dict) else {}
+        results.append({
+            "strategy_id": sid,
+            "display_name": _lt_clean_prose(row.get("display_name"), max_len=96, default=sid),
+            "cohort": coh,
+            "evaluation_role": role,
+            "engine_kind": _lt_clean_code(row.get("engine_kind"), max_len=40, upper=True, default="STRATEGY"),
+            "linked_core_engine": _lt_clean_code(row.get("linked_core_engine"), max_len=80, default="") or None,
+            "linked_core_verdict": lcv,
+            "original_failure_reason": _lt_clean_prose(row.get("original_failure_reason"), max_len=240, default=""),
+            "before_oos_sharpe": _lt_snum(bef.get("sharpe_oos"), 4),
+            "before_full_sharpe": _lt_snum(bef.get("sharpe_full"), 4),
+            "before_max_dd_pct": _lt_snum(bef.get("max_dd_pct"), 2),
+            "after_oos_sharpe": _lt_snum(aft.get("sharpe_oos"), 4),
+            "after_full_sharpe": _lt_snum(aft.get("sharpe_full"), 4),
+            "after_max_dd_pct": _lt_snum(aft.get("max_dd_pct"), 2),
+            "sharpe_delta_oos": _lt_snum(dlt.get("sharpe_delta_oos"), 4),
+            "cost_savings_bps_yr": _lt_snum(dlt.get("cost_savings_bps_yr"), 2),
+            "dsr_after": _lt_snum(dsr_aft.get("dsr"), 4),
+            "pbo": _lt_snum(pbo_obj.get("pbo"), 4),
+            "causal_proof_ok": row.get("causal_proof_ok") is True,
+            "verdict": verd,
+            "plain_english_diagnosis": _lt_clean_prose(row.get("plain_english_diagnosis"), max_len=280, default=""),
+        })
+
+    raw_cp = raw.get("causality_proof") if isinstance(raw.get("causality_proof"), dict) else {}
+    cp_engines = raw_cp.get("engines") if isinstance(raw_cp.get("engines"), list) else []
+    causality_proof = {
+        "all_ok": raw_cp.get("all_ok") is True,
+        "method": _lt_clean_prose(raw_cp.get("method"), max_len=160, default=""),
+        "engines_checked": len(cp_engines),
+    }
+
+    status = "OK" if (causality_proof["all_ok"] and len(results) >= 19) else "WARN"
+    return {
+        "schema": "apex.retired_resurrection_lab.v1",
+        "wave": _lt_clean_code(raw.get("wave"), max_len=16, default="34-A"),
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "as_of_ms": as_of_ms,
+        "age_s": _intel_age(as_of_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "summary": summary,
+        "cohorts": cohorts,
+        "results": results,
+        "causality_proof": causality_proof,
+        "source": source,
+    }
+
+
+_load_retired_resurrection_lab = retired_resurrection_lab_snapshot
+
+
+def max_profit_verticals_snapshot(path: Optional[Path] = None) -> dict:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/max_profit_verticals.json` (`apex.max_profit_verticals.v1`)."""
+    p = Path(path) if path is not None else (STATE / "max_profit_verticals.json")
+    source = "state/max_profit_verticals.json"
+
+    def _fallback(status: str, *, file_age: Optional[float] = None) -> dict:
+        return {
+            "schema": "apex.max_profit_verticals.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": status,
+            "available": False,
+            "data_origin": "unknown",
+            "age_s": file_age,
+            "hashed": False,
+            "sha12": None,
+            "summary": {},
+            "verticals": [],
+            "causality_proof": {"passed": False, "negative_control_detected": False},
+            "source": source,
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _fallback("OFFLINE_NO_SNAPSHOT")
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.max_profit_verticals.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _fallback("INVALID", file_age=_intel_age(None, p))
+
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _w35_clean_origin(raw.get("data_origin"), "CI_DETERMINISTIC_BENCHMARK")
+    raw_sum = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    raw_cbv = raw_sum.get("counts_by_verdict") if isinstance(raw_sum.get("counts_by_verdict"), dict) else {}
+    counts_by_verdict = {
+        _lt_clean_code(k, max_len=40, upper=True, default="OTHER"): _safe_int(v, 0)
+        for k, v in list(raw_cbv.items())[:10]
+    }
+    raw_pbo = raw_sum.get("pbo_cscv") if isinstance(raw_sum.get("pbo_cscv"), dict) else {}
+    raw_comb = raw_sum.get("combined_equal_all_verticals") if isinstance(raw_sum.get("combined_equal_all_verticals"), dict) else {}
+
+    summary = {
+        "counts_by_verdict": counts_by_verdict,
+        "best_oos_vertical": _lt_clean_code(raw_sum.get("best_oos_vertical"), max_len=64, upper=True, default=""),
+        "most_uncorrelated_vertical": _lt_clean_code(raw_sum.get("most_uncorrelated_vertical"), max_len=64, upper=True, default=""),
+        "total_symbols_scanned": _safe_int(raw_sum.get("total_symbols_scanned"), 0),
+        "total_bars_processed": _safe_int(raw_sum.get("total_bars_processed"), 0),
+        "dsr_trials": _safe_int(raw_sum.get("dsr_trials"), 330),
+        "pbo_cscv_prob": _lt_snum(raw_pbo.get("probability"), 4),
+        "combined_oos_sharpe": _lt_snum(raw_comb.get("oos_sharpe"), 4),
+        "combined_cagr_pct": _lt_snum(raw_comb.get("cagr_pct"), 2),
+        "combined_max_dd_pct": _lt_snum(raw_comb.get("max_dd_pct"), 2),
+    }
+
+    verticals: List[dict] = []
+    seen_vids: set = set()
+    for row in (raw.get("verticals") if isinstance(raw.get("verticals"), list) else [])[:16]:
+        if not isinstance(row, dict):
+            continue
+        vid = _lt_clean_code(row.get("vertical_id"), max_len=64, upper=True, default="")
+        if not vid or vid in seen_vids:
+            continue
+        seen_vids.add(vid)
+        verd_raw = str(row.get("verdict") or "INSUFFICIENT_DATA").strip().upper()
+        verd = verd_raw if verd_raw in _W35_MPV_VERDICTS else _lt_clean_code(verd_raw, max_len=40, upper=True, default="INSUFFICIENT_DATA")
+        verticals.append({
+            "vertical_id": vid,
+            "human_name": _lt_clean_prose(row.get("human_name"), max_len=80, default=vid),
+            "category": _lt_clean_code(row.get("category"), max_len=32, default="other"),
+            "data_provenance": _w35_clean_origin(row.get("data_provenance"), origin),
+            "symbols_count": _safe_int(row.get("symbols_count"), 0),
+            "bar_count": _safe_int(row.get("bar_count"), 0),
+            "full_sharpe": _lt_snum(row.get("full_sharpe"), 4),
+            "is_sharpe": _lt_snum(row.get("is_sharpe"), 4),
+            "oos_sharpe": _lt_snum(row.get("oos_sharpe"), 4),
+            "sortino": _lt_snum(row.get("sortino"), 4),
+            "cagr_pct": _lt_snum(row.get("cagr_pct"), 2),
+            "max_dd_pct": _lt_snum(row.get("max_dd_pct"), 2),
+            "calmar": _lt_snum(row.get("calmar"), 4),
+            "win_rate_pct": _lt_snum(row.get("win_rate_pct"), 2),
+            "profit_factor": _lt_snum(row.get("profit_factor"), 4),
+            "cost_stress_2x_sharpe": _lt_snum(row.get("cost_stress_2x_sharpe"), 4),
+            "corr_to_btc": _lt_snum(row.get("corr_to_btc"), 4),
+            "dsr": _lt_snum(row.get("dsr"), 4),
+            "pbo": _lt_snum(row.get("pbo"), 4),
+            "trade_count": _safe_int(row.get("trade_count"), 0),
+            "verdict": verd,
+            "plain_english_summary": _lt_clean_prose(row.get("plain_english_summary"), max_len=240, default=""),
+        })
+
+    raw_cp = raw.get("causality_proof") if isinstance(raw.get("causality_proof"), dict) else {}
+    causality_proof = {
+        "passed": raw_cp.get("passed") is True,
+        "negative_control_detected": raw_cp.get("negative_control_detected") is True,
+    }
+    status = "OK" if (causality_proof["passed"] and len(verticals) >= 10) else "WARN"
+    return {
+        "schema": "apex.max_profit_verticals.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "age_s": _intel_age(None, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "summary": summary,
+        "verticals": verticals,
+        "causality_proof": causality_proof,
+        "source": source,
+    }
+
+
+_load_max_profit_verticals = max_profit_verticals_snapshot
+
+
+def strategy_performance_ledger_snapshot(path: Optional[Path] = None) -> dict:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/strategy_performance_ledger.json` (`apex.strategy_performance_ledger.v1`)."""
+    p = Path(path) if path is not None else (STATE / "strategy_performance_ledger.json")
+    source = "state/strategy_performance_ledger.json"
+
+    def _fallback(status: str, *, file_age: Optional[float] = None) -> dict:
+        return {
+            "schema": "apex.strategy_performance_ledger.v1",
+            "wave": "34-C",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": status,
+            "available": False,
+            "data_origin": "unknown",
+            "as_of_ms": None,
+            "age_s": file_age,
+            "hashed": False,
+            "sha12": None,
+            "summary": {},
+            "meta_strategy_combined": {},
+            "equity_curve": [],
+            "sleeve_attribution": [],
+            "master_fund_ab_anchor": None,
+            "live_paper_fleet_summary": {},
+            "strategy_rows": [],
+            "source": source,
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _fallback("OFFLINE_NO_SNAPSHOT")
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.strategy_performance_ledger.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _fallback("INVALID", file_age=_intel_age(None, p))
+
+    ts_num = _safe_num(raw.get("as_of_ms"))
+    as_of_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _w35_clean_origin(raw.get("data_origin"), "CI_DETERMINISTIC_BENCHMARK")
+
+    raw_sum = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    by_cat = {
+        k: _safe_int(v, 0)
+        for k, v in (raw_sum.get("by_category") if isinstance(raw_sum.get("by_category"), dict) else {}).items()
+        if str(k) in _W35_SPL_CATEGORIES
+    }
+    by_prov = {
+        k: _safe_int(v, 0)
+        for k, v in (raw_sum.get("by_data_provenance") if isinstance(raw_sum.get("by_data_provenance"), dict) else {}).items()
+        if str(k) in _W35_SPL_PROVENANCES
+    }
+    by_verd = {
+        _lt_clean_code(k, max_len=48, upper=True, default="OTHER"): _safe_int(v, 0)
+        for k, v in list((raw_sum.get("by_performance_verdict") if isinstance(raw_sum.get("by_performance_verdict"), dict) else {}).items())[:16]
+    }
+    summary = {
+        "row_count": _safe_int(raw_sum.get("row_count"), 0),
+        "by_category": by_cat,
+        "by_data_provenance": by_prov,
+        "by_performance_verdict": by_verd,
+        "rows_with_numeric_sharpe": _safe_int(raw_sum.get("rows_with_numeric_sharpe"), 0),
+    }
+
+    raw_meta = raw.get("meta_strategy_combined") if isinstance(raw.get("meta_strategy_combined"), dict) else {}
+    raw_hl = raw_meta.get("headline_before_vs_after") if isinstance(raw_meta.get("headline_before_vs_after"), dict) else {}
+    raw_win = raw_meta.get("window") if isinstance(raw_meta.get("window"), dict) else {}
+    raw_col = raw_meta.get("collateral_overlay") if isinstance(raw_meta.get("collateral_overlay"), dict) else {}
+    raw_stk = raw_meta.get("stacking_effects") if isinstance(raw_meta.get("stacking_effects"), dict) else {}
+    raw_mports = raw_meta.get("portfolios") if isinstance(raw_meta.get("portfolios"), dict) else {}
+
+    def _clean_spl_stats(blk: object) -> dict:
+        d = blk if isinstance(blk, dict) else {}
+        return {
+            "days": _safe_int(d.get("days"), 0),
+            "sharpe": _lt_snum(d.get("sharpe"), 4),
+            "cagr_pct": _lt_snum(d.get("cagr_pct"), 2),
+            "max_dd_pct": _lt_snum(d.get("max_dd_pct"), 2),
+            "calmar": _lt_snum(d.get("calmar"), 4),
+            "total_return_pct": _lt_snum(d.get("total_return_pct"), 2),
+            "win_rate_pct": _lt_snum(d.get("win_rate_pct"), 2),
+            "profit_factor": _lt_snum(d.get("profit_factor"), 4),
+            "dsr": _lt_snum(d.get("dsr"), 4),
+        }
+
+    meta_ports: Dict[str, dict] = {}
+    for pk in ("LEGACY_EQUAL_UNUPGRADED", "UPGRADED_STANDALONE_META", "UPGRADED_STACKED_META_COMBINED", "BTC_BUY_AND_HOLD"):
+        pobj = raw_mports.get(pk)
+        if not isinstance(pobj, dict):
+            continue
+        st = pobj.get("stats") if isinstance(pobj.get("stats"), dict) else {}
+        meta_ports[pk] = {
+            "portfolio_id": pk,
+            "definition": _lt_clean_prose(pobj.get("definition"), max_len=200, default=""),
+            "full": _clean_spl_stats(st.get("full")),
+            "oos": _clean_spl_stats(st.get("out_of_sample") or st.get("oos")),
+        }
+
+    meta_strategy_combined = {
+        "status": _lt_clean_code(raw_meta.get("status"), max_len=32, upper=True, default="OK"),
+        "data_provenance": _lt_clean_code(raw_meta.get("data_provenance"), max_len=40, upper=True, default="CI_DETERMINISTIC_BENCHMARK"),
+        "scope_note": _lt_clean_prose(raw_meta.get("scope_note"), max_len=240, default=""),
+        "sleeves_included": [
+            _lt_clean_code(x, max_len=32, upper=True, default="")
+            for x in (raw_meta.get("sleeves_included") if isinstance(raw_meta.get("sleeves_included"), list) else [])[:12]
+            if isinstance(x, str) and _lt_clean_code(x, max_len=32, upper=True, default="")
+        ],
+        "window": {
+            "start_date": _w35_clean_date(raw_win.get("start_date") or raw_win.get("start_utc")),
+            "end_date": _w35_clean_date(raw_win.get("end_date") or raw_win.get("end_utc")),
+            "days": _safe_int(raw_win.get("days"), 0),
+        },
+        "headline_before_vs_after": {
+            "legacy_sharpe": _lt_snum(raw_hl.get("legacy_sharpe"), 4),
+            "standalone_sharpe": _lt_snum(raw_hl.get("standalone_sharpe"), 4),
+            "stacked_alpha_sharpe": _lt_snum(raw_hl.get("stacked_alpha_sharpe"), 4),
+            "stacked_total_with_collateral_sharpe": _lt_snum(raw_hl.get("stacked_total_with_collateral_sharpe"), 4),
+            "btc_buy_and_hold_sharpe": _lt_snum(raw_hl.get("btc_buy_and_hold_sharpe"), 4),
+            "legacy_max_dd_pct": _lt_snum(raw_hl.get("legacy_max_dd_pct"), 2),
+            "stacked_max_dd_pct": _lt_snum(raw_hl.get("stacked_max_dd_pct"), 2),
+            "btc_max_dd_pct": _lt_snum(raw_hl.get("btc_max_dd_pct"), 2),
+            "legacy_oos_sharpe": _lt_snum(raw_hl.get("legacy_oos_sharpe"), 4),
+            "stacked_oos_sharpe": _lt_snum(raw_hl.get("stacked_oos_sharpe"), 4),
+        },
+        "portfolios": meta_ports,
+        "collateral_overlay": {
+            "applied_to": _lt_clean_code(raw_col.get("applied_to"), max_len=48, default="nothing"),
+            "alpha_sharpe": _lt_snum(raw_col.get("alpha_sharpe"), 4),
+            "total_with_collateral_sharpe": _lt_snum(raw_col.get("total_with_collateral_sharpe"), 4),
+            "overlay_bps_per_year": _lt_snum(raw_col.get("overlay_bps_per_year"), 2),
+        },
+        "stacking_effects": {
+            "crossing_credit_bps_per_year": _lt_snum(raw_stk.get("crossing_credit_bps_per_year"), 2),
+            "rescale_cost_bps_per_year": _lt_snum(raw_stk.get("rescale_cost_bps_per_year"), 2),
+            "avg_bocpd_multiplier": _lt_snum(raw_stk.get("avg_bocpd_multiplier"), 4),
+            "reconciles": raw_stk.get("reconciles") is True,
+        },
+        "performance_verdict": _lt_clean_code(raw_meta.get("performance_verdict"), max_len=56, upper=True, default="UNKNOWN"),
+    }
+
+    equity_curve: List[dict] = []
+    for pt in (raw.get("equity_curve") if isinstance(raw.get("equity_curve"), list) else [])[:120]:
+        if not isinstance(pt, dict):
+            continue
+        dt = _w35_clean_date(pt.get("date"))
+        if not dt:
+            continue
+        equity_curve.append({
+            "date": dt,
+            "legacy_nav": _lt_snum(pt.get("legacy_nav"), 2),
+            "standalone_nav": _lt_snum(pt.get("standalone_nav"), 2),
+            "stacked_meta_nav": _lt_snum(pt.get("stacked_meta_nav"), 2),
+            "stacked_meta_total_nav": _lt_snum(pt.get("stacked_meta_total_nav"), 2),
+            "btc_nav": _lt_snum(pt.get("btc_nav"), 2),
+            "stacked_dd_pct": _lt_snum(pt.get("stacked_dd_pct"), 2),
+            "legacy_dd_pct": _lt_snum(pt.get("legacy_dd_pct"), 2),
+        })
+
+    sleeve_attribution: List[dict] = []
+    for sl in (raw.get("sleeve_attribution") if isinstance(raw.get("sleeve_attribution"), list) else [])[:16]:
+        if not isinstance(sl, dict):
+            continue
+        sleeve_attribution.append({
+            "sleeve_key": _lt_clean_code(sl.get("sleeve_key"), max_len=32, upper=True, default="SLEEVE"),
+            "label": _lt_clean_prose(sl.get("label"), max_len=80, default="Sleeve"),
+            "avg_weight_pct": _lt_snum(sl.get("avg_weight_pct"), 2),
+            "standalone_upgraded_sharpe": _lt_snum(sl.get("standalone_upgraded_sharpe"), 4),
+            "standalone_legacy_sharpe": _lt_snum(sl.get("standalone_legacy_sharpe"), 4),
+            "return_contribution_pct": _lt_snum(sl.get("return_contribution_pct"), 2),
+            "crossing_fee_savings_bps_per_year": _lt_snum(sl.get("crossing_fee_savings_bps_per_year"), 2),
+            "corr_to_btc": _lt_snum(sl.get("corr_to_btc"), 4),
+            "days_active": _safe_int(sl.get("days_active"), 0),
+        })
+
+    raw_ab = raw.get("master_fund_ab_anchor")
+    master_fund_ab_anchor: Optional[dict] = None
+    if isinstance(raw_ab, dict):
+        master_fund_ab_anchor = {
+            "overall_verdict": _lt_clean_code(raw_ab.get("overall_verdict"), max_len=32, upper=True, default="UNKNOWN"),
+            "ab_superiority_confirmed": raw_ab.get("ab_superiority_confirmed") is True,
+            "upgraded_full_sharpe": _lt_snum(raw_ab.get("upgraded_full_sharpe"), 4),
+            "legacy_full_sharpe": _lt_snum(raw_ab.get("legacy_full_sharpe"), 4),
+            "sharpe_delta": _lt_snum(raw_ab.get("sharpe_delta"), 4),
+            "cscv_pbo": _lt_snum(raw_ab.get("cscv_pbo"), 4),
+        }
+
+    raw_lp = raw.get("live_paper_fleet_summary") if isinstance(raw.get("live_paper_fleet_summary"), dict) else {}
+    live_paper_fleet_summary = {
+        "status": _lt_clean_code(raw_lp.get("status"), max_len=32, upper=True, default="OFFLINE"),
+        "active_fleet_health": _lt_clean_code(raw_lp.get("active_fleet_health"), max_len=32, upper=True, default="OFFLINE_NO_BOOKS"),
+        "active_live_ticking_count": _safe_int(raw_lp.get("active_live_ticking_count"), 0),
+        "books_discovered": _safe_int(raw_lp.get("books_discovered"), 0),
+        "historical_archive_count": _safe_int(raw_lp.get("historical_archive_count"), 0),
+        "active_total_paper_equity_usd": _lt_snum(raw_lp.get("active_total_paper_equity_usd"), 2),
+        "active_combined_paper_pnl_usd": _lt_snum(raw_lp.get("active_combined_paper_pnl_usd"), 2),
+        "note": _lt_clean_prose(raw_lp.get("note"), max_len=200, default=""),
+    }
+
+    strategy_rows: List[dict] = []
+    seen_rows: set = set()
+    for row in (raw.get("strategy_rows") if isinstance(raw.get("strategy_rows"), list) else [])[:250]:
+        if not isinstance(row, dict):
+            continue
+        sid = _lt_clean_code(row.get("strategy_id"), max_len=96, default="")
+        if not sid or sid in seen_rows:
+            continue
+        seen_rows.add(sid)
+        cat = str(row.get("category") or "OLD_LEGACY").strip().upper()
+        if cat not in _W35_SPL_CATEGORIES:
+            cat = "OLD_LEGACY"
+        prov = str(row.get("data_provenance") or "NOT_YET_BACKTESTED").strip().upper()
+        if prov not in _W35_SPL_PROVENANCES:
+            prov = "NOT_YET_BACKTESTED"
+        strategy_rows.append({
+            "strategy_id": sid,
+            "human_name": _lt_clean_prose(row.get("human_name"), max_len=96, default=sid),
+            "desk": _lt_clean_code(row.get("desk"), max_len=32, upper=True, default="TREND"),
+            "desk_name": _lt_clean_label(row.get("desk_name"), max_len=48, default="Desk"),
+            "category": cat,
+            "lifecycle_status": _lt_clean_code(row.get("lifecycle_status"), max_len=40, upper=True, default="SUPPORT_HELPER"),
+            "data_provenance": prov,
+            "baseline_sharpe": _lt_snum(row.get("baseline_sharpe"), 4),
+            "upgraded_sharpe": _lt_snum(row.get("upgraded_sharpe"), 4),
+            "sharpe_delta": _lt_snum(row.get("sharpe_delta"), 4),
+            "oos_sharpe": _lt_snum(row.get("oos_sharpe"), 4),
+            "ann_return_pct": _lt_snum(row.get("ann_return_pct"), 2),
+            "max_dd_pct": _lt_snum(row.get("max_dd_pct"), 2),
+            "win_rate_pct": _lt_snum(row.get("win_rate_pct"), 2),
+            "profit_factor": _lt_snum(row.get("profit_factor"), 4),
+            "trade_count": _safe_int(row.get("trade_count"), 0) if row.get("trade_count") is not None else None,
+            "dsr": _lt_snum(row.get("dsr"), 4),
+            "pbo": _lt_snum(row.get("pbo"), 4),
+            "live_paper_pnl_usd": _lt_snum(row.get("live_paper_pnl_usd"), 2),
+            "live_paper_return_pct": _lt_snum(row.get("live_paper_return_pct"), 2),
+            "performance_verdict": _lt_clean_code(row.get("performance_verdict"), max_len=56, upper=True, default="NOT_YET_BACKTESTED"),
+            "plain_english_perf_note": _lt_clean_prose(row.get("plain_english_perf_note"), max_len=240, default=""),
+            "evaluation_fidelity": _lt_clean_code(row.get("evaluation_fidelity"), max_len=40, upper=True, default=""),
+        })
+
+    status = "OK" if len(strategy_rows) > 0 else "WARN"
+    return {
+        "schema": "apex.strategy_performance_ledger.v1",
+        "wave": _lt_clean_code(raw.get("wave"), max_len=16, default="34-C"),
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "as_of_ms": as_of_ms,
+        "age_s": _intel_age(as_of_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "summary": summary,
+        "meta_strategy_combined": meta_strategy_combined,
+        "equity_curve": equity_curve,
+        "sleeve_attribution": sleeve_attribution,
+        "master_fund_ab_anchor": master_fund_ab_anchor,
+        "live_paper_fleet_summary": live_paper_fleet_summary,
+        "strategy_rows": strategy_rows,
+        "source": source,
+    }
+
+
+_load_strategy_performance_ledger = strategy_performance_ledger_snapshot
+
+
+def max_profit_cherry_pick_snapshot(path: Optional[Path] = None) -> dict:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/max_profit_cherry_pick.json` (`apex.max_profit_cherry_pick.v1`)."""
+    p = Path(path) if path is not None else (STATE / "max_profit_cherry_pick.json")
+    source = "state/max_profit_cherry_pick.json"
+
+    def _fallback(status: str, *, file_age: Optional[float] = None) -> dict:
+        return {
+            "schema": "apex.max_profit_cherry_pick.v1",
+            "wave": "35-C",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": status,
+            "available": False,
+            "data_origin": "unknown",
+            "as_of_ms": None,
+            "age_s": file_age,
+            "hashed": False,
+            "sha12": None,
+            "window": {},
+            "portfolios": {},
+            "collateral_overlay_comparison": {},
+            "individual_strategies": [],
+            "current_cherry_picked_basket": {},
+            "equity_curve": [],
+            "vertical_attribution": {},
+            "overfit_audit": {},
+            "source": source,
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _fallback("OFFLINE_NO_SNAPSHOT")
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.max_profit_cherry_pick.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _fallback("INVALID", file_age=_intel_age(None, p))
+
+    ts_num = _safe_num(raw.get("as_of_ms"))
+    as_of_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _w35_clean_origin(raw.get("data_origin"), "CI_DETERMINISTIC_BENCHMARK")
+
+    raw_win = raw.get("window") if isinstance(raw.get("window"), dict) else {}
+    window = {
+        "start_utc": _w35_clean_date(raw_win.get("start_utc")),
+        "end_utc": _w35_clean_date(raw_win.get("end_utc")),
+        "days": _safe_int(raw_win.get("days"), 0),
+        "oos_start_utc": _w35_clean_date(raw_win.get("oos_start_utc")),
+        "oos_end_utc": _w35_clean_date(raw_win.get("oos_end_utc")),
+        "oos_days": _safe_int(raw_win.get("oos_days"), 0),
+        "warmup_days": _safe_int(raw_win.get("warmup_days"), 180),
+        "rebalance_step_days": _safe_int(raw_win.get("rebalance_step_days"), 60),
+        "purge_days": _safe_int(raw_win.get("purge_days"), 5),
+        "fold_count": _safe_int(raw_win.get("fold_count"), 0),
+    }
+
+    raw_ports = raw.get("portfolios") if isinstance(raw.get("portfolios"), dict) else {}
+    portfolios: Dict[str, dict] = {}
+    for pk in _W35_CHERRY_PORTFOLIO_KEYS:
+        pf = raw_ports.get(pk)
+        if not isinstance(pf, dict):
+            continue
+        is_tag = _lt_clean_code(pf.get("in_sample_tag"), max_len=56, upper=True, default="") if pf.get("in_sample_tag") else None
+        portfolios[pk] = {
+            "portfolio_id": pk,
+            "label": _lt_clean_prose(pf.get("label"), max_len=96, default=pk),
+            "description": _lt_clean_prose(pf.get("description"), max_len=240, default=""),
+            "full_sharpe": _lt_snum(pf.get("full_sharpe"), 4),
+            "oos_sharpe": _lt_snum(pf.get("oos_sharpe"), 4),
+            "sortino": _lt_snum(pf.get("sortino"), 4),
+            "cagr_pct": _lt_snum(pf.get("cagr_pct"), 2),
+            "total_return_pct": _lt_snum(pf.get("total_return_pct"), 2),
+            "max_dd_pct": _lt_snum(pf.get("max_dd_pct"), 2),
+            "calmar": _lt_snum(pf.get("calmar"), 4),
+            "ann_vol_pct": _lt_snum(pf.get("ann_vol_pct"), 2),
+            "win_rate_pct": _lt_snum(pf.get("win_rate_pct"), 2),
+            "profit_factor": _lt_snum(pf.get("profit_factor"), 4),
+            "avg_leverage": _lt_snum(pf.get("avg_leverage"), 2),
+            "max_leverage": _lt_snum(pf.get("max_leverage"), 2),
+            "cost_stress_2x_sharpe": _lt_snum(pf.get("cost_stress_2x_sharpe"), 4),
+            "dsr": _lt_snum(pf.get("dsr"), 4),
+            "pbo": _lt_snum(pf.get("pbo"), 4),
+            "end_nav": _lt_snum(pf.get("end_nav"), 2),
+            "tradeable_oos_verified": pf.get("tradeable_oos_verified") is True,
+            "in_sample_tag": is_tag or None,
+            "verdict": _lt_clean_code(pf.get("verdict"), max_len=56, upper=True, default="UNKNOWN"),
+        }
+
+    raw_col = raw.get("collateral_overlay_comparison") if isinstance(raw.get("collateral_overlay_comparison"), dict) else {}
+    raw_cports = raw_col.get("portfolios") if isinstance(raw_col.get("portfolios"), dict) else {}
+    col_ports: Dict[str, dict] = {}
+    for pk, cpv in list(raw_cports.items())[:8]:
+        if pk not in _W35_CHERRY_PORTFOLIO_KEYS or not isinstance(cpv, dict):
+            continue
+        pa = cpv.get("pure_alpha") if isinstance(cpv.get("pure_alpha"), dict) else {}
+        wo = cpv.get("with_collateral_overlay") if isinstance(cpv.get("with_collateral_overlay"), dict) else {}
+        col_ports[pk] = {
+            "pure_alpha": {
+                "oos_sharpe": _lt_snum(pa.get("oos_sharpe"), 4),
+                "cagr_pct": _lt_snum(pa.get("cagr_pct"), 2),
+                "max_dd_pct": _lt_snum(pa.get("max_dd_pct"), 2),
+                "end_nav": _lt_snum(pa.get("end_nav"), 2),
+            },
+            "with_collateral_overlay": {
+                "oos_sharpe": _lt_snum(wo.get("oos_sharpe"), 4),
+                "cagr_pct": _lt_snum(wo.get("cagr_pct"), 2),
+                "max_dd_pct": _lt_snum(wo.get("max_dd_pct"), 2),
+                "end_nav": _lt_snum(wo.get("end_nav"), 2),
+            },
+            "cagr_boost_pct": _lt_snum(cpv.get("cagr_boost_pct"), 2),
+            "sharpe_delta": _lt_snum(cpv.get("sharpe_delta"), 4),
+        }
+    collateral_overlay_comparison = {
+        "overlay_source": _lt_clean_code(raw_col.get("overlay_source"), max_len=64, default="apex.collateral_stacking_engine"),
+        "overlay_bps_per_year": _lt_snum(raw_col.get("overlay_bps_per_year"), 2),
+        "directional_delta_added": _lt_snum(raw_col.get("directional_delta_added"), 4),
+        "drift_hard_blocked": raw_col.get("drift_hard_blocked") is True,
+        "is_offline_subsystem_estimate": raw_col.get("is_offline_subsystem_estimate") is True,
+        "is_realized_pnl": raw_col.get("is_realized_pnl") is True,
+        "blended_into_alpha": raw_col.get("blended_into_alpha") is True,
+        "caveat": _lt_clean_prose(raw_col.get("caveat"), max_len=240, default=""),
+        "portfolios": col_ports,
+    }
+
+    individual_strategies: List[dict] = []
+    seen_sids: set = set()
+    for row in (raw.get("individual_strategies") if isinstance(raw.get("individual_strategies"), list) else [])[:60]:
+        if not isinstance(row, dict):
+            continue
+        sid = _lt_clean_code(row.get("strategy_id"), max_len=64, default="")
+        if not sid or sid in seen_sids:
+            continue
+        seen_sids.add(sid)
+        individual_strategies.append({
+            "rank": _safe_int(row.get("rank"), 0),
+            "strategy_id": sid,
+            "name": _lt_clean_prose(row.get("name"), max_len=96, default=sid),
+            "vertical": _lt_clean_code(row.get("vertical"), max_len=32, upper=True, default="OTHER"),
+            "days_active": _safe_int(row.get("days_active"), 0),
+            "full_sharpe": _lt_snum(row.get("full_sharpe"), 4),
+            "is_sharpe": _lt_snum(row.get("is_sharpe"), 4),
+            "oos_sharpe": _lt_snum(row.get("oos_sharpe"), 4),
+            "cagr_pct": _lt_snum(row.get("cagr_pct"), 2),
+            "max_dd_pct": _lt_snum(row.get("max_dd_pct"), 2),
+            "win_rate_pct": _lt_snum(row.get("win_rate_pct"), 2),
+            "profit_factor": _lt_snum(row.get("profit_factor"), 4),
+            "trade_count": _safe_int(row.get("trade_count"), 0),
+            "corr_to_btc": _lt_snum(row.get("corr_to_btc"), 4),
+            "cost_stress_2x_sharpe": _lt_snum(row.get("cost_stress_2x_sharpe"), 4),
+            "dsr": _lt_snum(row.get("dsr"), 4),
+            "pbo": _lt_snum(row.get("pbo"), 4),
+            "folds_selected": _safe_int(row.get("folds_selected"), 0),
+            "cherry_pick_selection_rate_pct": _lt_snum(row.get("cherry_pick_selection_rate_pct"), 1),
+            "avg_weight_when_selected_pct": _lt_snum(row.get("avg_weight_when_selected_pct"), 2),
+            "currently_selected_latest_fold": row.get("currently_selected_latest_fold") is True,
+            "verdict": _lt_clean_code(row.get("verdict"), max_len=48, upper=True, default="UNKNOWN"),
+        })
+
+    raw_bkt = raw.get("current_cherry_picked_basket") if isinstance(raw.get("current_cherry_picked_basket"), dict) else {}
+    holdings: List[dict] = []
+    for h in (raw_bkt.get("holdings") if isinstance(raw_bkt.get("holdings"), list) else [])[:16]:
+        if not isinstance(h, dict):
+            continue
+        holdings.append({
+            "strategy_id": _lt_clean_code(h.get("strategy_id"), max_len=64, default="strategy"),
+            "name": _lt_clean_prose(h.get("name"), max_len=96, default="Strategy"),
+            "vertical": _lt_clean_code(h.get("vertical"), max_len=32, upper=True, default="OTHER"),
+            "weight_pct": _lt_snum(h.get("weight_pct"), 2),
+            "train_sharpe": _lt_snum(h.get("train_sharpe"), 4),
+            "oos_sharpe": _lt_snum(h.get("oos_sharpe"), 4),
+        })
+    current_cherry_picked_basket = {
+        "fold_index": _safe_int(raw_bkt.get("fold_index"), 0),
+        "train_start": _w35_clean_date(raw_bkt.get("train_start")),
+        "train_end": _w35_clean_date(raw_bkt.get("train_end")),
+        "test_start": _w35_clean_date(raw_bkt.get("test_start")),
+        "test_end": _w35_clean_date(raw_bkt.get("test_end")),
+        "selected_count": _safe_int(raw_bkt.get("selected_count"), len(holdings)),
+        "fallback_used": _lt_clean_code(raw_bkt.get("fallback_used"), max_len=32, upper=True, default="NONE"),
+        "invested_weight_pct": _lt_snum(raw_bkt.get("invested_weight_pct"), 2),
+        "cash_weight_pct": _lt_snum(raw_bkt.get("cash_weight_pct"), 2),
+        "holdings": holdings,
+    }
+
+    equity_curve: List[dict] = []
+    for pt in (raw.get("equity_curve") if isinstance(raw.get("equity_curve"), list) else [])[:140]:
+        if not isinstance(pt, dict):
+            continue
+        dt = _w35_clean_date(pt.get("date"))
+        if not dt:
+            continue
+        equity_curve.append({
+            "date": dt,
+            "all_equal_nav": _lt_snum(pt.get("all_equal_nav"), 2),
+            "oos_cherry_1x_nav": _lt_snum(pt.get("oos_cherry_1x_nav"), 2),
+            "oos_cherry_vol15_nav": _lt_snum(pt.get("oos_cherry_vol15_nav"), 2),
+            "oos_cherry_vol25_nav": _lt_snum(pt.get("oos_cherry_vol25_nav"), 2),
+            "btc_nav": _lt_snum(pt.get("btc_nav"), 2),
+            "vol15_dd_pct": _lt_snum(pt.get("vol15_dd_pct"), 2),
+            "vol25_dd_pct": _lt_snum(pt.get("vol25_dd_pct"), 2),
+            "btc_dd_pct": _lt_snum(pt.get("btc_dd_pct"), 2),
+        })
+
+    raw_va = raw.get("vertical_attribution") if isinstance(raw.get("vertical_attribution"), dict) else {}
+    vertical_attribution: Dict[str, dict] = {}
+    for vk, vv in list(raw_va.items())[:12]:
+        vkey = _lt_clean_code(vk, max_len=32, upper=True, default="")
+        if not vkey or not isinstance(vv, dict):
+            continue
+        vertical_attribution[vkey] = {
+            "strategy_count": _safe_int(vv.get("strategy_count"), 0),
+            "avg_oos_sharpe": _lt_snum(vv.get("avg_oos_sharpe"), 4),
+            "avg_weight_pct": _lt_snum(vv.get("avg_weight_pct"), 2),
+            "return_contribution_pct": _lt_snum(vv.get("return_contribution_pct"), 2),
+        }
+
+    raw_oa = raw.get("overfit_audit") if isinstance(raw.get("overfit_audit"), dict) else {}
+    overfit_audit = {
+        "oos_retention_ratio": _lt_snum(raw_oa.get("oos_retention_ratio"), 4),
+        "cscv_pbo": _lt_snum(raw_oa.get("cscv_pbo"), 4),
+        "firm_trial_dsr": _lt_snum(raw_oa.get("firm_trial_dsr"), 4),
+        "registry_trials_base": _safe_int(raw_oa.get("registry_trials_base"), 320),
+        "candidate_strategies_evaluated": _safe_int(raw_oa.get("candidate_strategies_evaluated"), len(individual_strategies)),
+        "effective_trials_total": _safe_int(raw_oa.get("effective_trials_total"), 345),
+        "cost_stress_2x_survives": raw_oa.get("cost_stress_2x_survives") is True,
+        "cherry_pick_beats_equal_weight_oos": raw_oa.get("cherry_pick_beats_equal_weight_oos") is True,
+        "honest_promotion_verdict": _lt_clean_code(raw_oa.get("honest_promotion_verdict"), max_len=56, upper=True, default="UNKNOWN"),
+        "plain_english_summary": _lt_clean_prose(raw_oa.get("plain_english_summary"), max_len=320, default=""),
+    }
+
+    status = "OK" if (len(portfolios) >= 6 and len(equity_curve) > 0) else "WARN"
+    return {
+        "schema": "apex.max_profit_cherry_pick.v1",
+        "wave": _lt_clean_code(raw.get("wave"), max_len=16, default="35-C"),
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "as_of_ms": as_of_ms,
+        "age_s": _intel_age(as_of_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "window": window,
+        "portfolios": portfolios,
+        "collateral_overlay_comparison": collateral_overlay_comparison,
+        "individual_strategies": individual_strategies,
+        "current_cherry_picked_basket": current_cherry_picked_basket,
+        "equity_curve": equity_curve,
+        "vertical_attribution": vertical_attribution,
+        "overfit_audit": overfit_audit,
+        "source": source,
+    }
+
+
+_load_max_profit_cherry_pick = max_profit_cherry_pick_snapshot
+
+
+def estate_verticals_gap_audit_snapshot(path: Optional[Path] = None) -> dict:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/estate_verticals_gap_audit.json` (`apex.estate_verticals_gap_audit.v1`)."""
+    p = Path(path) if path is not None else (STATE / "estate_verticals_gap_audit.json")
+    source = "state/estate_verticals_gap_audit.json"
+
+    def _fallback(status: str, *, file_age: Optional[float] = None) -> dict:
+        return {
+            "schema": "apex.estate_verticals_gap_audit.v1",
+            "wave": "35-A",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": status,
+            "available": False,
+            "data_origin": "unknown",
+            "degraded_clean_ci": True,
+            "now_ms": None,
+            "age_s": file_age,
+            "hashed": False,
+            "sha12": None,
+            "hard_lines_1_5_clean": False,
+            "summary": {},
+            "pillars": [],
+            "data_lake": {"domain_count": 0, "domains": []},
+            "missed_frontiers": [],
+            "source": source,
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _fallback("OFFLINE_NO_SNAPSHOT")
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.estate_verticals_gap_audit.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _fallback("INVALID", file_age=_intel_age(None, p))
+
+    ts_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _w35_clean_origin(raw.get("data_origin"), "degraded_clean_ci")
+
+    raw_sum = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    sc_raw = raw_sum.get("status_counts") if isinstance(raw_sum.get("status_counts"), dict) else {}
+    uc_raw = raw_sum.get("data_lake_utilization_counts") if isinstance(raw_sum.get("data_lake_utilization_counts"), dict) else {}
+    summary = {
+        "pillar_count": _safe_int(raw_sum.get("pillar_count"), 16),
+        "missed_frontier_count": _safe_int(raw_sum.get("missed_frontier_count"), 8),
+        "status_counts": {k: _safe_int(sc_raw.get(k), 0) for k in sorted(_W35_GAP_COVERAGES)},
+        "pillar_average_maturity_pct": _lt_snum(raw_sum.get("pillar_average_maturity_pct"), 2),
+        "overall_estate_coverage_pct": _lt_snum(raw_sum.get("overall_estate_coverage_pct"), 2),
+        "data_lake_utilization_pct": _lt_snum(raw_sum.get("data_lake_utilization_pct"), 2),
+        "data_lake_utilization_counts": {k: _safe_int(uc_raw.get(k), 0) for k in sorted(_W35_GAP_UTILS)},
+        "data_lake_verified": raw_sum.get("data_lake_verified") is True,
+        "total_engines_verified": _safe_int(raw_sum.get("total_engines_verified"), 0),
+        "live_paths_all_disarmed": raw_sum.get("live_paths_all_disarmed") is True,
+        "plain_english_executive_verdict": _lt_clean_prose(raw_sum.get("plain_english_executive_verdict"), max_len=320, default=""),
+    }
+
+    pillars: List[dict] = []
+    seen_pids: set = set()
+    for row in (raw.get("pillars") if isinstance(raw.get("pillars"), list) else [])[:24]:
+        if not isinstance(row, dict):
+            continue
+        pid = _lt_clean_code(row.get("pillar_id"), max_len=16, upper=True, default="")
+        if not pid or pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        cov = str(row.get("coverage_status") or "PARTIAL_OFFLINE_ONLY").strip().upper()
+        if cov not in _W35_GAP_COVERAGES:
+            cov = "PARTIAL_OFFLINE_ONLY"
+        tgt = str(row.get("curated_target_status") or cov).strip().upper()
+        if tgt not in _W35_GAP_COVERAGES:
+            tgt = cov
+        pillars.append({
+            "pillar_id": pid,
+            "name": _lt_clean_prose(row.get("name"), max_len=110, default=pid),
+            "domain": _lt_clean_prose(row.get("domain"), max_len=64, default=""),
+            "coverage_status": cov,
+            "curated_target_status": tgt,
+            "maturity_score_0_100": _lt_snum(row.get("maturity_score_0_100"), 2),
+            "engines_built_count": _safe_int(row.get("engines_built_count"), 0),
+            "engines_expected_count": _safe_int(row.get("engines_expected_count"), 0),
+            "live_money_capable": row.get("live_money_capable") is True,
+            "what_is_covered": _lt_clean_prose(row.get("what_is_covered"), max_len=240, default=""),
+            "what_is_missed_or_blocking": _lt_clean_prose(row.get("what_is_missed_or_blocking"), max_len=240, default=""),
+            "highest_impact_next_upgrade": _lt_clean_prose(row.get("highest_impact_next_upgrade"), max_len=200, default=""),
+            "legal_hard_line_1_5_clean": row.get("legal_hard_line_1_5_clean") is True,
+            "gap_score": _lt_snum(row.get("gap_score"), 2),
+        })
+
+    raw_dl = raw.get("data_lake") if isinstance(raw.get("data_lake"), dict) else {}
+    domains: List[dict] = []
+    for drow in (raw_dl.get("domains") if isinstance(raw_dl.get("domains"), list) else [])[:30]:
+        if not isinstance(drow, dict):
+            continue
+        dk = _lt_clean_code(drow.get("dataset_key"), max_len=64, default="")
+        if not dk:
+            continue
+        ust = str(drow.get("utilization_status") or "MISSING_IN_ENV").strip().upper()
+        if ust not in _W35_GAP_UTILS:
+            ust = "MISSING_IN_ENV"
+        domains.append({
+            "dataset_key": dk,
+            "exists": drow.get("exists") is True,
+            "file_count": _safe_int(drow.get("file_count"), 0),
+            "size_mb": _lt_snum(drow.get("size_mb"), 2),
+            "wired_consumer_count": _safe_int(drow.get("wired_consumer_count"), 0),
+            "utilization_status": ust,
+            "feeds_pillars": [
+                _lt_clean_code(x, max_len=16, upper=True, default="")
+                for x in (drow.get("feeds_pillars") if isinstance(drow.get("feeds_pillars"), list) else [])[:8]
+                if isinstance(x, str) and _lt_clean_code(x, max_len=16, upper=True, default="")
+            ],
+        })
+    data_lake = {
+        "domain_count": _safe_int(raw_dl.get("domain_count"), len(domains)),
+        "domains_present_count": _safe_int(raw_dl.get("domains_present_count"), 0),
+        "total_files": _safe_int(raw_dl.get("total_files"), 0),
+        "total_size_mb": _lt_snum(raw_dl.get("total_size_mb"), 2),
+        "data_lake_utilization_pct": _lt_snum(raw_dl.get("data_lake_utilization_pct"), 2),
+        "data_lake_verified": raw_dl.get("data_lake_verified") is True,
+        "domains": domains,
+    }
+
+    missed_frontiers: List[dict] = []
+    for frow in (raw.get("missed_frontiers") if isinstance(raw.get("missed_frontiers"), list) else [])[:16]:
+        if not isinstance(frow, dict):
+            continue
+        fid = _lt_clean_code(frow.get("frontier_id"), max_len=16, upper=True, default="")
+        if not fid:
+            continue
+        fcov = str(frow.get("coverage_status") or "MISSED_UNBUILT_OPPORTUNITY").strip().upper()
+        if fcov not in _W35_GAP_COVERAGES:
+            fcov = "MISSED_UNBUILT_OPPORTUNITY"
+        mpieces = [
+            _lt_clean_prose(x, max_len=180, default="")
+            for x in (frow.get("missing_pieces") if isinstance(frow.get("missing_pieces"), list) else [])[:6]
+            if isinstance(x, str) and _lt_clean_prose(x, max_len=180, default="")
+        ]
+        missed_frontiers.append({
+            "frontier_id": fid,
+            "priority_rank": _safe_int(frow.get("priority_rank"), 0),
+            "title": _lt_clean_prose(frow.get("title"), max_len=120, default=fid),
+            "why_profitable": _lt_clean_prose(frow.get("why_profitable"), max_len=240, default=""),
+            "current_status_in_apex": _lt_clean_prose(frow.get("current_status_in_apex"), max_len=200, default=""),
+            "missing_pieces": mpieces,
+            "estimated_capital_efficiency": _lt_clean_prose(frow.get("estimated_capital_efficiency"), max_len=96, default=""),
+            "realistic_edge_profile": _lt_clean_prose(frow.get("realistic_edge_profile"), max_len=180, default=""),
+            "legal_compliance_check": _lt_clean_prose(frow.get("legal_compliance_check"), max_len=160, default=""),
+            "actionable_build_plan": _lt_clean_prose(frow.get("actionable_build_plan"), max_len=220, default=""),
+            "coverage_status": fcov,
+            "build_progress_pct": _lt_snum(frow.get("build_progress_pct"), 2),
+            "gap_score": _lt_snum(frow.get("gap_score"), 2),
+        })
+
+    hl_ok = raw.get("hard_lines_1_5_clean") is True
+    status = "OK" if (hl_ok and len(pillars) >= 16 and len(missed_frontiers) >= 8) else "WARN"
+    return {
+        "schema": "apex.estate_verticals_gap_audit.v1",
+        "wave": _lt_clean_code(raw.get("wave"), max_len=16, default="35-A"),
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "degraded_clean_ci": raw.get("degraded_clean_ci") is True,
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "hard_lines_1_5_clean": hl_ok,
+        "summary": summary,
+        "pillars": pillars,
+        "data_lake": data_lake,
+        "missed_frontiers": missed_frontiers,
+        "source": source,
+    }
+
+
+_load_estate_verticals_gap_audit = estate_verticals_gap_audit_snapshot
+
+
+def zero_collateral_golive_snapshot(path: Optional[Path] = None) -> dict:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/zero_collateral_golive.json` (`apex.zero_collateral_golive.v1`)."""
+    p = Path(path) if path is not None else (STATE / "zero_collateral_golive.json")
+    source = "state/zero_collateral_golive.json"
+
+    def _fallback(status: str, *, file_age: Optional[float] = None) -> dict:
+        return {
+            "schema": "apex.zero_collateral_golive.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": status,
+            "available": False,
+            "evidence_status": "OFFLINE_NO_SNAPSHOT",
+            "as_of_ms": None,
+            "age_s": file_age,
+            "hashed": False,
+            "sha12": None,
+            "estate_inventory": {},
+            "stage_1_zero_collateral": [],
+            "stage_2_delta_neutral": [],
+            "stage_3_high_alpha_directional": [],
+            "anti_self_sabotage_audit": {
+                "HARD_LINES_NEVER_WEAKEN": [],
+                "SELF_SABOTAGE_FRICTION_IDENTIFIED": [],
+            },
+            "ordered_rollout_steps": [],
+            "source": source,
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _fallback("OFFLINE_NO_SNAPSHOT")
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.zero_collateral_golive.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _fallback("INVALID", file_age=_intel_age(None, p))
+
+    ts_num = _safe_num(raw.get("as_of_ms"))
+    as_of_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    ev_raw = str(raw.get("evidence_status") or "OFFLINE_NO_SNAPSHOT").strip().upper()
+    evidence_status = ev_raw if ev_raw in _W35_ZCGR_EVIDENCE else "UNVERIFIED"
+
+    raw_inv = raw.get("estate_inventory") if isinstance(raw.get("estate_inventory"), dict) else {}
+    estate_inventory = {
+        "estate_modules_reported": _safe_int(raw_inv.get("estate_modules_reported"), 0) if raw_inv.get("estate_modules_reported") is not None else None,
+        "registry_modules_reported": _safe_int(raw_inv.get("registry_modules_reported"), 0) if raw_inv.get("registry_modules_reported") is not None else None,
+        "registry_modules_present": _safe_int(raw_inv.get("registry_modules_present"), 0),
+        "registry_research_queue_count": _safe_int(raw_inv.get("registry_research_queue_count"), 0),
+        "registry_modules_without_rollout_mapping": _safe_int(raw_inv.get("registry_modules_without_rollout_mapping"), 0),
+    }
+
+    def _clean_blockers(raw_bl: object) -> List[dict]:
+        out_b: List[dict] = []
+        if not isinstance(raw_bl, list):
+            return out_b
+        for b in raw_bl[:8]:
+            if isinstance(b, dict):
+                act = _lt_clean_prose(b.get("action"), max_len=240, default="")
+                if act:
+                    out_b.append({"step": _safe_int(b.get("step"), len(out_b) + 1), "action": act})
+            elif isinstance(b, str):
+                act = _lt_clean_prose(b, max_len=240, default="")
+                if act:
+                    out_b.append({"step": len(out_b) + 1, "action": act})
+        return out_b
+
+    stage_1: List[dict] = []
+    for row in (raw.get("stage_1_zero_collateral") if isinstance(raw.get("stage_1_zero_collateral"), list) else [])[:12]:
+        if not isinstance(row, dict):
+            continue
+        sid = _lt_clean_code(row.get("system_id"), max_len=64, upper=True, default="")
+        if not sid:
+            continue
+        cl = row.get("launch_checklist") if isinstance(row.get("launch_checklist"), dict) else {}
+        stage_1.append({
+            "system_id": sid,
+            "code_complete": row.get("code_complete") is True,
+            "evidence_status": _lt_clean_code(row.get("evidence_status"), max_len=32, upper=True, default="OFFLINE_NO_SNAPSHOT"),
+            "rust_or_fast_path_ready": row.get("rust_or_fast_path_ready") is True,
+            "atomic_revert_protected": row.get("atomic_revert_protected") is True,
+            "security_and_hard_lines_clean": row.get("security_and_hard_lines_clean") is True,
+            "live_data_or_rpc_connected": _lt_clean_code(row.get("live_data_or_rpc_connected"), max_len=48, upper=True, default="UNVERIFIED"),
+            "capital_required_usd": _lt_snum(row.get("capital_required_usd"), 2),
+            "gas_only_usd": _lt_snum(row.get("gas_only_usd"), 2),
+            "current_live_state": _lt_clean_code(row.get("current_live_state"), max_len=56, upper=True, default="PAPER_SHADOW_ONLY"),
+            "readiness_score_pct": _lt_snum(row.get("readiness_score_pct"), 1),
+            "extraction_upside_note": _lt_clean_prose(row.get("extraction_upside_note"), max_len=240, default=""),
+            "exact_remaining_blockers": _clean_blockers(row.get("exact_remaining_blockers")),
+            "checklist_passed": sum(1 for v in cl.values() if v is True),
+            "checklist_total": len(cl) if cl else 8,
+        })
+
+    stage_2: List[dict] = []
+    for row in (raw.get("stage_2_delta_neutral") if isinstance(raw.get("stage_2_delta_neutral"), list) else [])[:10]:
+        if not isinstance(row, dict):
+            continue
+        sid = _lt_clean_code(row.get("system_id"), max_len=64, upper=True, default="")
+        if not sid:
+            continue
+        mr = row.get("modeled_reference") if isinstance(row.get("modeled_reference"), dict) else None
+        stage_2.append({
+            "system_id": sid,
+            "code_complete": row.get("code_complete") is True,
+            "current_live_state": _lt_clean_code(row.get("current_live_state"), max_len=56, upper=True, default="PAPER_SHADOW_ONLY"),
+            "promotion_status": _lt_clean_code(row.get("promotion_status"), max_len=40, upper=True, default="UNVERIFIED"),
+            "extraction_upside_note": _lt_clean_prose(row.get("extraction_upside_note"), max_len=240, default=""),
+            "exact_remaining_blockers": _clean_blockers(row.get("exact_remaining_blockers")),
+            "modeled_bps": _lt_snum(mr.get("annualized_incremental_bps"), 2) if mr else None,
+        })
+
+    stage_3: List[dict] = []
+    for row in (raw.get("stage_3_high_alpha_directional") if isinstance(raw.get("stage_3_high_alpha_directional"), list) else [])[:10]:
+        if not isinstance(row, dict):
+            continue
+        sid = _lt_clean_code(row.get("system_id"), max_len=64, upper=True, default="")
+        if not sid:
+            continue
+        stage_3.append({
+            "system_id": sid,
+            "code_complete": row.get("code_complete") is True,
+            "current_live_state": _lt_clean_code(row.get("current_live_state"), max_len=56, upper=True, default="DISARMED"),
+            "promotion_status": _lt_clean_code(row.get("promotion_status"), max_len=40, upper=True, default="UNVERIFIED"),
+            "extraction_upside_note": _lt_clean_prose(row.get("extraction_upside_note"), max_len=240, default=""),
+            "exact_remaining_blockers": _clean_blockers(row.get("exact_remaining_blockers")),
+        })
+
+    raw_sab = raw.get("anti_self_sabotage_audit") if isinstance(raw.get("anti_self_sabotage_audit"), dict) else {}
+    hard_lines = [
+        {
+            "id": _lt_clean_code(h.get("id"), max_len=40, upper=True, default="HARD_LINE"),
+            "rule": _lt_clean_prose(h.get("rule"), max_len=240, default=""),
+        }
+        for h in (raw_sab.get("HARD_LINES_NEVER_WEAKEN") if isinstance(raw_sab.get("HARD_LINES_NEVER_WEAKEN"), list) else [])[:10]
+        if isinstance(h, dict)
+    ]
+    frictions = [
+        {
+            "id": _lt_clean_code(f.get("id"), max_len=48, upper=True, default="FRICTION"),
+            "wave": _lt_clean_code(f.get("wave"), max_len=20, default="") or None,
+            "status": _lt_clean_code(f.get("status"), max_len=40, upper=True, default="FLAGGED"),
+            "finding": _lt_clean_prose(f.get("finding"), max_len=240, default=""),
+            "action": _lt_clean_prose(f.get("action"), max_len=240, default=""),
+        }
+        for f in (raw_sab.get("SELF_SABOTAGE_FRICTION_IDENTIFIED") if isinstance(raw_sab.get("SELF_SABOTAGE_FRICTION_IDENTIFIED"), list) else [])[:12]
+        if isinstance(f, dict)
+    ]
+
+    ordered_rollout_steps: List[dict] = []
+    for st in (raw.get("ordered_rollout_steps") if isinstance(raw.get("ordered_rollout_steps"), list) else [])[:12]:
+        if not isinstance(st, dict):
+            continue
+        ordered_rollout_steps.append({
+            "step": _safe_int(st.get("step"), len(ordered_rollout_steps) + 1),
+            "stage": _safe_int(st.get("stage"), 0) if st.get("stage") is not None else None,
+            "name": _lt_clean_prose(st.get("name"), max_len=96, default="Step"),
+            "status": _lt_clean_code(st.get("status"), max_len=40, upper=True, default="QUEUED"),
+            "prerequisites_and_action": _lt_clean_prose(st.get("prerequisites_and_action"), max_len=260, default=""),
+        })
+
+    status = "OK" if (len(stage_1) >= 7 and len(stage_2) >= 5 and len(stage_3) >= 3) else "WARN"
+    return {
+        "schema": "apex.zero_collateral_golive.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "evidence_status": evidence_status,
+        "as_of_ms": as_of_ms,
+        "age_s": _intel_age(as_of_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "estate_inventory": estate_inventory,
+        "stage_1_zero_collateral": stage_1,
+        "stage_2_delta_neutral": stage_2,
+        "stage_3_high_alpha_directional": stage_3,
+        "anti_self_sabotage_audit": {
+            "HARD_LINES_NEVER_WEAKEN": hard_lines,
+            "SELF_SABOTAGE_FRICTION_IDENTIFIED": frictions,
+        },
+        "ordered_rollout_steps": ordered_rollout_steps,
+        "source": source,
+    }
+
+
+_load_zero_collateral_golive = zero_collateral_golive_snapshot
+
+
 def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     """Optional viewer-safe loader for `state/intel_summary.json` (`apex.intel_summary.v1`)."""
     source = "state/intel_summary.json"
@@ -5661,6 +6951,12 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     exchange_matrix = _load_cross_exchange_edge_matrix(base_dir / "cross_exchange_edge_matrix.json")
     strategy_registry = universal_strategy_registry_snapshot(base_dir / "universal_strategy_registry.json")
     paper_health = paper_book_health_audit_snapshot(base_dir / "paper_book_health_audit.json")
+    retired_lab = retired_resurrection_lab_snapshot(base_dir / "retired_resurrection_lab.json")
+    profit_verticals = max_profit_verticals_snapshot(base_dir / "max_profit_verticals.json")
+    perf_ledger = strategy_performance_ledger_snapshot(base_dir / "strategy_performance_ledger.json")
+    cherry_pick = max_profit_cherry_pick_snapshot(base_dir / "max_profit_cherry_pick.json")
+    gap_audit = estate_verticals_gap_audit_snapshot(base_dir / "estate_verticals_gap_audit.json")
+    zero_cap_golive = zero_collateral_golive_snapshot(base_dir / "zero_collateral_golive.json")
     out = {
         "status": status,
         "present": True,
@@ -5676,6 +6972,12 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
         "source": source,
         "universal_strategy_registry": strategy_registry,
         "paper_book_health_audit": paper_health,
+        "retired_resurrection_lab": retired_lab,
+        "max_profit_verticals": profit_verticals,
+        "strategy_performance_ledger": perf_ledger,
+        "max_profit_cherry_pick": cherry_pick,
+        "estate_verticals_gap_audit": gap_audit,
+        "zero_collateral_golive": zero_cap_golive,
     }
     if zero_cap is not None:
         out["zero_capital_warroom"] = zero_cap
