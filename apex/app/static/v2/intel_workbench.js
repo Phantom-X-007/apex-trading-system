@@ -253,6 +253,18 @@
     "CARRY",
   ]);
   const SEV_RANK = Object.freeze({ CRIT: 3, WARN: 2, INFO: 1, OK: 0 });
+  /* Wave 39-E: a live feed older than this is a STALE snapshot, never a live fault. */
+  const STALE_AFTER_S = 900;
+  const ALERT_STATE_RANK = Object.freeze({ live: 0, stale: 1, simulated: 2 });
+  /* Wave 39-E executive progressive-disclosure lenses for the home deck (default "all" = full legacy output). */
+  const HOME_LENSES = Object.freeze(["pulse", "golive", "alpha", "desks", "all"]);
+  const HOME_LENS_META = Object.freeze({
+    pulse: Object.freeze({ id: "pulse", label: "Executive Pulse", plain: "Is everything healthy right now? Pre-account readiness, the 4 system layers, paper books and live couplings in one screen." }),
+    golive: Object.freeze({ id: "golive", label: "Go-Live & 14 Venues", plain: "What is left before real money? The Stage 1 zero-cap rollout and the 14-venue execution connector." }),
+    alpha: Object.freeze({ id: "alpha", label: "Alpha & Performance", plain: "Which strategies earn their keep? Causal out-of-sample cherry-pick, the performance ledger, the resurrection lab and the strategy organizer." }),
+    desks: Object.freeze({ id: "desks", label: "Neural & 10 Desks", plain: "How do the desks connect? The 10-desk board, 15 cross-desk couplings, 14-tab live tracking and the 16-pillar coverage audit." }),
+    all: Object.freeze({ id: "all", label: "Everything", plain: "The full stacked command deck with every panel." }),
+  });
   const THEME_OPTIONS = Object.freeze([
     { id: "apex-ember", label: "Ember", short: "EMBER" },
     { id: "bloomberg-amber", label: "Bloomberg Amber", short: "AMBER" },
@@ -477,6 +489,124 @@
     return '<div class="iw-foot">' + parts.join(" · ") + "</div>";
   }
 
+  /* ---- Wave 39-E: honest stale / simulated alert hygiene ---- */
+  function compactAge(sec) {
+    if (!isNum(sec)) return "";
+    const v = Math.max(0, sec);
+    if (v < 60) return Math.round(v) + "s";
+    if (v < 3600) return Math.round(v / 60) + "m";
+    if (v < 172800) return (v / 3600).toFixed(1) + "h";
+    return (v / 86400).toFixed(1) + "d";
+  }
+
+  /* Simulated beats stale beats live: an offline stress fixture is never a live alarm, and an old snapshot is never a live fault. */
+  function classifyCardAlertState(card, opts) {
+    const c = card && typeof card === "object" ? card : {};
+    const o = opts && typeof opts === "object" ? opts : {};
+    const limit = isNum(o.staleAfterS) && o.staleAfterS > 0 ? o.staleAfterS : STALE_AFTER_S;
+    const origin = String(c.data_origin == null ? "" : c.data_origin).trim().toLowerCase();
+    const simulated = c.is_simulated === true || origin === "offline_sample";
+    const ageS = isNum(c.age_s) ? Math.max(0, c.age_s) : null;
+    /* An explicit boolean verdict from the server (which knows each feed's own TTL) wins; the age rule is the fallback. */
+    const stale = typeof c.is_stale === "boolean" ? c.is_stale : (ageS !== null && ageS > limit);
+    const state = simulated ? "simulated" : (stale ? "stale" : "live");
+    const ageTxt = compactAge(ageS);
+    return {
+      state: state,
+      simulated: simulated,
+      stale: stale,
+      ageS: ageS,
+      ageLabel: ageTxt,
+      label: simulated ? "SIMULATED STRESS" : (stale ? (ageTxt ? "STALE · " + ageTxt : "STALE") : "LIVE"),
+    };
+  }
+
+  function alertStatePill(cls, lastStatus) {
+    if (!cls || cls.state === "live") return "";
+    const tone = cls.state === "simulated" ? " info" : "";
+    const title = lastStatus ? ' title="Last reported status: ' + esc(lastStatus) + '"' : "";
+    return '<span class="pill' + tone + '" data-iw-alert-state="' + esc(cls.state) + '"' + title + ">" + esc(cls.label) + "</span>";
+  }
+
+  /* Demote a card's status pill when its feed is simulated or stale; live cards pass through byte-for-byte. */
+  function applyCardAlertState(html, key, card, opts) {
+    if (!card || typeof card !== "object") return html;
+    const cls = classifyCardAlertState(card, opts);
+    if (cls.state === "live") return html;
+    const st = String(card.status || "MISSING").toUpperCase();
+    const origPill = pill(st, statusTone(st));
+    const repl = alertStatePill(cls, st);
+    let out = String(html);
+    const idx = out.indexOf(origPill);
+    if (idx >= 0) out = out.slice(0, idx) + repl + out.slice(idx + origPill.length);
+    const marker = 'data-intel-card="' + key + '"';
+    const mIdx = out.indexOf(marker);
+    if (mIdx >= 0) out = out.slice(0, mIdx + marker.length) + ' data-iw-alert-state="' + cls.state + '"' + out.slice(mIdx + marker.length);
+    return out;
+  }
+
+  function resolveHomeLens(raw) {
+    const v = String(raw == null ? "" : raw).trim().toLowerCase();
+    return HOME_LENSES.indexOf(v) >= 0 ? v : "all";
+  }
+
+  function drawerOpen(options, key, autoOpen) {
+    const od = options && options.openDrawers;
+    if (od === true) return true;
+    if (Array.isArray(od) && od.indexOf(key) >= 0) return true;
+    return !!autoOpen;
+  }
+
+  /* Progressive disclosure: crisp count summary first, full technical depth one click away. */
+  function renderDeepDrawerHtml(key, summaryText, innerHtml, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    return (
+      '<details class="fos-deep-drawer" data-fos-drawer="' + esc(key) + '"' + (o.open === true ? " open" : "") + ">" +
+      '<summary class="fos-deep-summary">' + esc(summaryText) + "</summary>" +
+      String(innerHtml || "") +
+      "</details>"
+    );
+  }
+
+  function renderLiveSignalSummaryStripHtml(src, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const data = src && typeof src === "object" ? src : {};
+    const iwObj = data.intel_workbench && typeof data.intel_workbench === "object" ? data.intel_workbench : data;
+    const spine = data.telemetry_spine && typeof data.telemetry_spine === "object"
+      ? data.telemetry_spine
+      : (iwObj.telemetry_spine && typeof iwObj.telemetry_spine === "object" ? iwObj.telemetry_spine : null);
+    const rows = buildScreenerRows(iwObj, spine);
+    let liveActionable = 0;
+    const simKeys = Object.create(null);
+    const staleKeys = Object.create(null);
+    rows.forEach(function (r) {
+      if (r.alert_state === "live" && (r.severity === "CRIT" || r.severity === "WARN")) liveActionable += 1;
+      else if (r.alert_state === "simulated") {
+        simKeys[r.alert_via === "parent" && r.card ? "card:" + r.card : "row:" + r.category + "|" + r.subject + "|" + r.metric_label] = 1;
+      } else if (r.alert_state === "stale" && r.card) staleKeys["card:" + r.card] = 1;
+    });
+    ALL_CARDS.forEach(function (k) {
+      const card = iwObj[k];
+      if (!card || typeof card !== "object") return;
+      const cls = classifyCardAlertState(card, options);
+      if (cls.state === "simulated") simKeys["card:" + k] = 1;
+      else if (cls.state === "stale") staleKeys["card:" + k] = 1;
+    });
+    const staleN = Object.keys(staleKeys).length;
+    const simN = Object.keys(simKeys).length;
+    return (
+      '<div class="fos-signal-strip" data-fos-signal-strip="1" role="status" aria-label="Live signal summary">' +
+      '<span class="fos-signal-chip" data-fos-signal-chip="live" data-count="' + String(liveActionable) + '">' +
+      pill(String(liveActionable) + " Live Actionable", liveActionable > 0 ? "warn" : "ok") + "</span>" +
+      '<span class="fos-signal-chip" data-fos-signal-chip="stale" data-count="' + String(staleN) + '">' +
+      pill(String(staleN) + " Stale Feeds", staleN > 0 ? "" : "ok") + "</span>" +
+      '<span class="fos-signal-chip" data-fos-signal-chip="simulated" data-count="' + String(simN) + '">' +
+      pill(String(simN) + " Simulated Stress Fixtures", "info") + "</span>" +
+      '<span class="small muted">Stale feeds and simulated stress fixtures are listed apart and never count as live faults.</span>' +
+      "</div>"
+    );
+  }
+
   function emptyState(snap, hintCmd) {
     if (snap && snap.present && snap.error) {
       return '<div class="iw-empty err">' + esc(snap.error) + "</div>";
@@ -491,7 +621,10 @@
   function buildScreenerRows(intel, spine) {
     const out = [];
     const seen = new Set();
-    function pushRow(row) {
+    const spineCls = spine && typeof spine === "object"
+      ? classifyCardAlertState({ is_stale: spine.stale === true, age_s: spine.age_s })
+      : null;
+    function pushRow(row, parentOverride) {
       if (!row || typeof row !== "object") return;
       const cat = String(row.category || "OEV").toUpperCase();
       if (CATEGORIES.indexOf(cat) < 0 || cat === "ALL") return;
@@ -501,6 +634,12 @@
       const key = cat + "|" + normSev + "|" + subj + "|" + String(row.metric_label || "");
       if (seen.has(key)) return;
       seen.add(key);
+      const parentObj = intel && typeof intel === "object" && row.card && intel[row.card] && typeof intel[row.card] === "object" ? intel[row.card] : null;
+      const own = classifyCardAlertState(row);
+      const par = parentOverride || (parentObj ? classifyCardAlertState(parentObj) : null);
+      const simulated = own.simulated || !!(par && par.simulated);
+      const stale = own.stale || !!(par && par.stale);
+      const ageS = own.ageS !== null ? own.ageS : (par ? par.ageS : null);
       out.push({
         category: cat,
         severity: normSev,
@@ -509,6 +648,9 @@
         metric_label: String(row.metric_label || (isNum(row.metric_bp) ? fmtBp(row.metric_bp, 1) : "–")),
         detail: String(row.detail || ""),
         card: String(row.card || ""),
+        alert_state: simulated ? "simulated" : (stale ? "stale" : "live"),
+        alert_age_s: ageS,
+        alert_via: par && par.simulated ? "parent" : (own.simulated ? "self" : ""),
       });
     }
 
@@ -537,7 +679,7 @@
           metric_label: fmtBp(h.dislocation_bp, 1),
           detail: "HIP-3 mark/oracle dislocation" + (h.dex ? " (" + h.dex + ")" : "") + oi,
           card: "hip3",
-        });
+        }, spineCls);
       }
       const fund = Array.isArray(spine.funding_highlights) && spine.funding_highlights.length
         ? spine.funding_highlights
@@ -554,11 +696,13 @@
           metric_label: bp !== null ? fmtBp(bp, 2) + "/h" : "CAP PIN",
           detail: "Hyperliquid 4%/h funding cap pin" + (f.cex_venue ? " vs " + f.cex_venue : ""),
           card: "hip3",
-        });
+        }, spineCls);
       }
     }
 
     out.sort(function (a, b) {
+      const ar = (ALERT_STATE_RANK[a.alert_state] || 0) - (ALERT_STATE_RANK[b.alert_state] || 0);
+      if (ar !== 0) return ar;
       const sr = (SEV_RANK[b.severity] || 0) - (SEV_RANK[a.severity] || 0);
       if (sr !== 0) return sr;
       const am = isNum(a.metric_bp) ? Math.abs(a.metric_bp) : -1;
@@ -569,8 +713,10 @@
     return out;
   }
 
-  function filterScreenerRows(rows, category) {
-    const list = Array.isArray(rows) ? rows : [];
+  function filterScreenerRows(rows, category, opts) {
+    const base = Array.isArray(rows) ? rows : [];
+    const hideSim = !!(opts && typeof opts === "object" && opts.hideSimulated === true);
+    const list = hideSim ? base.filter(function (r) { return !(r && r.alert_state === "simulated"); }) : base;
     const cat = String(category || "ALL").toUpperCase();
     if (cat === "ALL") return list;
     return list.filter(function (r) {
@@ -1667,7 +1813,11 @@
     );
   }
 
-  function renderCardByKey(key, iw, isViewer, hideBalance) {
+  function renderCardByKey(key, iw, isViewer, hideBalance, opts) {
+    return applyCardAlertState(renderCardByKeyBase(key, iw, isViewer, hideBalance), key, iw && iw[key], opts);
+  }
+
+  function renderCardByKeyBase(key, iw, isViewer, hideBalance) {
     if (key === "oev") return renderOevCard(iw.oev);
     if (key === "multi_exec") return renderMultiExecCard(iw.multi_exec);
     if (key === "sor") return renderSorCard(iw.sor);
@@ -1694,7 +1844,11 @@
     return "";
   }
 
-  function renderScreenerHtml(allRows, activeFilter) {
+  function renderScreenerHtml(allRowsIn, activeFilter, opts) {
+    const hideSimulated = !!(opts && typeof opts === "object" && opts.hideSimulated === true);
+    const fullRows = Array.isArray(allRowsIn) ? allRowsIn : [];
+    const hiddenSim = hideSimulated ? fullRows.filter(function (r) { return r && r.alert_state === "simulated"; }).length : 0;
+    const allRows = hideSimulated ? fullRows.filter(function (r) { return !(r && r.alert_state === "simulated"); }) : fullRows;
     const cat = CATEGORIES.indexOf(String(activeFilter || "ALL").toUpperCase()) >= 0
       ? String(activeFilter || "ALL").toUpperCase()
       : "ALL";
@@ -1732,17 +1886,24 @@
       tableBody = filtered
         .slice(0, 32)
         .map(function (r) {
-          const tone = statusTone(r.severity);
+          const rState = r.alert_state === "simulated" || r.alert_state === "stale" ? r.alert_state : "live";
+          const demoted = rState !== "live";
+          const tone = demoted ? "" : statusTone(r.severity);
           const jumpAttr = r.card ? ' data-intel-jump-card="' + esc(r.card) + '" class="click"' : "";
+          const stateAttr = demoted ? ' data-iw-alert-state="' + esc(rState) + '"' : "";
+          const sevCell = demoted
+            ? alertStatePill(classifyCardAlertState({ is_simulated: rState === "simulated", is_stale: rState === "stale", age_s: r.alert_age_s }), r.severity)
+            : pill(r.severity, tone);
           return (
             "<tr" +
             jumpAttr +
+            stateAttr +
             ">" +
             '<td><span class="iw-mnemonic">' +
             esc(r.category) +
             "</span></td>" +
             "<td>" +
-            pill(r.severity, tone) +
+            sevCell +
             "</td>" +
             '<td><b class="mono small">' +
             esc(r.subject) +
@@ -1767,7 +1928,8 @@
       '">' +
       '<div class="iw-screener-head">' +
       '<div class="iw-screener-title"><b>Cross-Vertical Alert &amp; Dislocation Screener</b> ' +
-      pill(String(filtered.length) + " SHOWN", filtered.some(function (r) { return r.severity === "CRIT"; }) ? "bad" : filtered.length ? "warn" : "ok") +
+      pill(String(filtered.length) + " SHOWN", filtered.some(function (r) { return r.severity === "CRIT" && (r.alert_state || "live") === "live"; }) ? "bad" : filtered.some(function (r) { return (r.alert_state || "live") === "live"; }) ? "warn" : filtered.length ? "info" : "ok") +
+      (hiddenSim > 0 ? ' <span class="small muted" data-iw-hidden-simulated="' + String(hiddenSim) + '">' + esc(String(hiddenSim) + " simulated stress row" + (hiddenSim === 1 ? "" : "s") + " hidden") + "</span>" : "") +
       "</div>" +
       '<div class="iw-filters" role="group" aria-label="Screener vertical filter">' +
       chipsHtml +
@@ -4359,6 +4521,8 @@
       provenance: provVal,
       hideBalance: hideBalance,
     });
+    const plCompact = options.compact === true;
+    const plFiltersActive = searchVal !== "" || catVal !== "ALL" || provVal !== "ALL";
 
     return (
       '<section class="v15-panel v15-perf" data-v21-15-perf-ledger="1" aria-label="Unified All-Strategies Performance Ledger and 10 Verticals">' +
@@ -4380,12 +4544,15 @@
       '<div class="md-kpi-card"><span class="iw-k">Catalogued Ledger Rows</span><span class="md-kpi-val num">' + esc(plAvail ? String(allRows.length) : "Standby") + '</span><span class="small muted">Every row carries honest provenance (zero invented Sharpe)</span></div>' +
       "</div>" +
       metaSvg +
+      (plCompact ? '<details class="fos-deep-drawer" data-fos-drawer="perf-verticals"' + (drawerOpen(options, "perf-verticals", false) ? " open" : "") + '><summary class="fos-deep-summary">' + esc("Show the 10-vertical real-data backtest matrix (V01–V10)" + (vtAvail ? " · best OOS " + String(vSum.best_oos_vertical || "—") : "")) + "</summary>" : "") +
       '<div class="lt-subblock" data-v21-15-verticals-table="1">' +
       '<div class="zc-subhead"><b>Wave 35-B · 10-Vertical Real-Data Backtest Matrix (V01–V10)</b>' + (vtAvail ? originPill(vt.data_origin) : pill("STANDBY", "")) + "</div>" +
       '<div class="tw"><table class="iw-table zc-table lt-table"><thead><tr>' +
       '<th>Vertical</th><th class="n">Syms / Bars</th><th class="n">Full SR</th><th class="n">OOS SR</th><th class="n">CAGR</th><th class="n">Max DD</th><th class="n">Trades</th><th class="n">2x Cost SR</th><th class="n">Corr BTC</th><th>Verdict</th>' +
       "</tr></thead><tbody>" + vertRows + "</tbody></table></div>" +
       "</div>" +
+      (plCompact ? "</details>" : "") +
+      (plCompact ? '<details class="fos-deep-drawer" data-fos-drawer="perf-ledger"' + (drawerOpen(options, "perf-ledger", plFiltersActive) ? " open" : "") + '><summary class="fos-deep-summary">' + esc("Search all " + String(plAvail ? (sum.row_count || allRows.length) : 167) + " ledger rows · filter by category and provenance") + "</summary>" : "") +
       '<div class="so-controls" data-perf-controls="1">' +
       '<div class="v15-perf-inputs">' +
       '<input type="search" class="field so-search" data-perf-search="1" value="' + esc(searchVal) + '" placeholder="Search all strategies by name, ID, desk, category, provenance, or verdict…" aria-label="Search unified performance ledger">' +
@@ -4398,6 +4565,7 @@
       "</span><span>Honest blanks for non-backtested / infra modules · zero invented numbers</span></div>" +
       "</div>" +
       '<div class="so-results" data-perf-results="1">' + res.html + "</div>" +
+      (plCompact ? "</details>" : "") +
       '<span class="src">Read-only Wave 34-C + 35-B ledger · state/strategy_performance_ledger.json + state/max_profit_verticals.json · PAPER_SHADOW_ONLY</span>' +
       "</section>"
     );
@@ -4405,6 +4573,7 @@
 
   // ------------------------------------------------------------------------- Module 4: 23-Strategy Retired & Archived Resurrection Before-vs-After Lab
   function renderResurrectionLabHtml(srcObj, opts) {
+    const rrOpts = opts && typeof opts === "object" ? opts : {};
     const payload = resolveLiveTrackingPayload(srcObj);
     const rr = payload.resurrection;
     const avail = !!(rr && rr.available === true);
@@ -4447,6 +4616,21 @@
         }).join("")
       : '<tr><td colspan="9" class="small muted">Standby · awaiting state/retired_resurrection_lab.json (all 23 archived strategies)</td></tr>';
 
+    let rrTableOut =
+      '<div class="tw" data-v21-15-resurrection-table="1"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>Strategy (23 Total)</th><th>Cohort</th><th>Original Failure Reason</th><th class="n">Before OOS SR/DD</th><th class="n">After OOS SR/DD</th><th class="n">Δ OOS SR</th><th class="n">Cost Saved</th><th>Verdict</th><th>Plain-English Diagnosis</th>' +
+      "</tr></thead><tbody>" + tblRows + "</tbody></table></div>";
+    if (rrOpts.compact === true) {
+      rrTableOut = renderDeepDrawerHtml(
+        "resurrection-table",
+        "Show all " + String(rows.length || 23) + " strategies" + (avail
+          ? " · " + String(sum.resurrected_pass_count || 0) + " pass · " + String(sum.promising_borderline_count || 0) + " borderline · " + String(sum.still_failed_confirmed_count || 0) + " still failed"
+          : " · awaiting snapshot"),
+        rrTableOut,
+        { open: drawerOpen(rrOpts, "resurrection-table", false) }
+      );
+    }
+
     return (
       '<section class="v15-panel v15-rrl" data-v21-15-resurrection-lab="1" aria-label="23-Strategy Retired Resurrection Lab">' +
       '<div class="sm-head">' +
@@ -4468,9 +4652,7 @@
       "</div>" +
       (cohHtml ? '<div class="md-rate-kpis">' + cohHtml + "</div>" : "") +
       (avail && sum.averages_note ? '<div class="v15-note small soft">' + esc(sum.averages_note) + "</div>" : "") +
-      '<div class="tw" data-v21-15-resurrection-table="1"><table class="iw-table zc-table lt-table"><thead><tr>' +
-      '<th>Strategy (23 Total)</th><th>Cohort</th><th>Original Failure Reason</th><th class="n">Before OOS SR/DD</th><th class="n">After OOS SR/DD</th><th class="n">Δ OOS SR</th><th class="n">Cost Saved</th><th>Verdict</th><th>Plain-English Diagnosis</th>' +
-      "</tr></thead><tbody>" + tblRows + "</tbody></table></div>" +
+      rrTableOut +
       '<span class="src">Read-only Wave 34-A resurrection audit · state/retired_resurrection_lab.json · zero holdout leakage · PAPER_SHADOW_ONLY</span>' +
       "</section>"
     );
@@ -4478,6 +4660,8 @@
 
   // ------------------------------------------------------------------------- Module 5: 16-Pillar Estate, Data Lake & Covered-vs-Missed Profit Map
   function renderPillarsGapMapHtml(srcObj, opts) {
+    const gapOpts = opts && typeof opts === "object" ? opts : {};
+    const compact = gapOpts.compact === true;
     const payload = resolveLiveTrackingPayload(srcObj);
     const pg = payload.pillarsGap;
     const avail = !!(pg && pg.available === true);
@@ -4540,6 +4724,39 @@
         }).join("")
       : '<tr><td colspan="6" class="small muted">Standby · awaiting Top 8 ranked missed legal profit frontiers</td></tr>';
 
+    let pillarGridOut = '<div class="v15-pillar-grid">' + pillarCardsHtml + "</div>";
+    let domainGridOut = '<div class="lt-domain-grid">' + domainChipsHtml + "</div>";
+    let frontierTableOut =
+      '<div class="tw"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>Rank</th><th>Missed Legal Frontier</th><th>Realistic Edge Profile</th><th>Missing Pieces / Blockers</th><th class="n">Progress</th><th>Status</th>' +
+      "</tr></thead><tbody>" + frontierRowsHtml + "</tbody></table></div>";
+    if (compact) {
+      const covCounts = Object.create(null);
+      pillars.forEach(function (p) {
+        const k = String((p && p.coverage_status) || "PARTIAL").replace(/_/g, " ").toLowerCase();
+        covCounts[k] = (covCounts[k] || 0) + 1;
+      });
+      const covSummary = Object.keys(covCounts).map(function (k) { return String(covCounts[k]) + " " + k; }).join(" · ");
+      pillarGridOut = renderDeepDrawerHtml(
+        "pillars",
+        "Show all " + String(pillars.length || 16) + " pillars" + (covSummary ? " · " + covSummary : ""),
+        pillarGridOut,
+        { open: drawerOpen(gapOpts, "pillars", false) }
+      );
+      domainGridOut = renderDeepDrawerHtml(
+        "datalake-domains",
+        "Show the " + String(domains.length || 20) + " data-lake domains",
+        domainGridOut,
+        { open: drawerOpen(gapOpts, "datalake-domains", false) }
+      );
+      frontierTableOut = renderDeepDrawerHtml(
+        "missed-frontiers",
+        "Show the " + String(frontiers.length || 8) + " ranked missed legal frontiers",
+        frontierTableOut,
+        { open: drawerOpen(gapOpts, "missed-frontiers", false) }
+      );
+    }
+
     return (
       '<section class="v15-panel v15-pillars" data-v21-15-pillars-gap="1" aria-label="16-Pillar Estate Coverage vs Missed Profit Verticals Map">' +
       '<div class="sm-head">' +
@@ -4560,17 +4777,15 @@
       '<div class="md-kpi-card"><span class="iw-k">Top Missed Legal Frontiers</span><span class="md-kpi-val num warn-t">' + esc(String(frontiers.length || 8)) + '</span><span class="small muted">Ranked by realistic edge &amp; capital efficiency</span></div>' +
       "</div>" +
       (avail && sum.plain_english_executive_verdict ? '<div class="v15-note small soft">' + esc(sum.plain_english_executive_verdict) + "</div>" : "") +
-      '<div class="v15-pillar-grid">' + pillarCardsHtml + "</div>" +
+      pillarGridOut +
       '<div class="lt-subblock" data-v21-15-datalake="1">' +
       '<div class="zc-subhead"><b>20-Domain Local Data Lake Utilization (' + esc(dlUtilPct !== null ? dlUtilPct.toFixed(1) + "%" : "Standby") + ')</b><span class="small muted">' + esc(avail && dl.total_size_mb != null ? num(dl.total_size_mb, 1) + " MB scanned read-only" : "Zero symlink traversal · secret filenames skipped") + "</span></div>" +
       v15SafePctBar(dlUtilPct, dlUtilPct !== null && dlUtilPct >= 50 ? "ok" : "warn") +
-      '<div class="lt-domain-grid">' + domainChipsHtml + "</div>" +
+      domainGridOut +
       "</div>" +
       '<div class="lt-subblock" data-v21-15-missed-frontiers="1">' +
       '<div class="zc-subhead"><b>Top 8 Ranked Unbuilt / Missed Legal Profit Frontiers (F01–F08)</b><span class="small muted">100% legal &amp; Hard Line 1–5 compliant</span></div>' +
-      '<div class="tw"><table class="iw-table zc-table lt-table"><thead><tr>' +
-      '<th>Rank</th><th>Missed Legal Frontier</th><th>Realistic Edge Profile</th><th>Missing Pieces / Blockers</th><th class="n">Progress</th><th>Status</th>' +
-      "</tr></thead><tbody>" + frontierRowsHtml + "</tbody></table></div>" +
+      frontierTableOut +
       "</div>" +
       '<span class="src">Read-only Wave 35-A estate gap audit · state/estate_verticals_gap_audit.json · zero host paths · PAPER_SHADOW_ONLY</span>' +
       "</section>"
@@ -4968,12 +5183,14 @@
           search: options.perfSearch,
           category: options.perfCategory,
           provenance: options.perfProvenance,
+          compact: options.compact === true,
+          openDrawers: options.openDrawers,
         }) + "</div>"
       : "";
     const resurrectionHtml = (activeTab === "resurrection" || (activeTab === "all" && !omitInlineV15))
       ? '<div class="lt-section" data-lt-resurrection="1" tabindex="-1">' +
-        renderResurrectionLabHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer }) +
-        renderPillarsGapMapHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer }) +
+        renderResurrectionLabHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer, compact: options.compact === true, openDrawers: options.openDrawers }) +
+        renderPillarsGapMapHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer, compact: options.compact === true, openDrawers: options.openDrawers }) +
         "</div>"
       : "";
     const venues14Html = (activeTab === "venues_14" || (activeTab === "all" && !omitInlineV15))
@@ -5622,6 +5839,9 @@
       '<div class="so-cov-item"><span class="iw-k">Badge Legend</span><span class="so-legend"><span class="so-upg native">Native</span> <span class="so-upg wrapper">Wrapper</span></span></div>' +
       "</div>";
 
+    const soCompact = options.compact === true;
+    const soFiltersActive = searchVal !== "" || statusVal !== "ALL" || deskVal !== "ALL" || venueVal !== "all";
+
     return (
       '<section class="so-panel" data-v21-14-strategy-organizer="1" aria-label="138-Module Strategy Organizer">' +
       '<div class="so-head">' +
@@ -5636,6 +5856,7 @@
       "</div>" +
       "</div>" +
       covStrip +
+      (soCompact ? '<details class="fos-deep-drawer" data-fos-drawer="organizer"' + (drawerOpen(options, "organizer", soFiltersActive) ? " open" : "") + '><summary class="fos-deep-summary">' + esc("Search all " + String(avail ? totalMods : 138) + " modules · filter by status, desk and venue") + "</summary>" : "") +
       '<div class="so-controls" data-so-controls="1">' +
       '<div class="so-inputs">' +
       '<input type="search" class="field so-search" data-strat-search="1" value="' + esc(searchVal) + '" placeholder="Search modules by name, ID, plain-English summary, desk, venue, or asset class…" aria-label="Search strategy modules">' +
@@ -5649,6 +5870,7 @@
       '</span><span>All active sleeves run STANDALONE or STACKED_FEDERATED · Drift permanently hard-blocked</span></div>' +
       "</div>" +
       '<div class="so-results" data-strat-results="1">' + res.html + "</div>" +
+      (soCompact ? "</details>" : "") +
       "</section>"
     );
   }
@@ -5996,6 +6218,96 @@
       "</div>" +
       "</section>";
 
+    // ---- Wave 39-E: executive progressive-disclosure lenses (omitted/unknown lens = full legacy "all" deck) ----
+    const lens = resolveHomeLens(options.homeLens != null ? options.homeLens : options.lens);
+    const compactOn = lens === "all" ? options.compact === true : options.compact !== false;
+    if (lens !== "all") {
+      const lensBanner = renderPreAccountDualMeterHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance });
+      let lensBody = "";
+      if (lens === "pulse") {
+        const cpActiveN = cpAvail && isNum(cp.active_count) ? cp.active_count : 0;
+        const cpVetoN = cpAvail && Array.isArray(cp.active_vetoes) ? cp.active_vetoes.length : 0;
+        const pulseSnapshotHtml =
+          '<section class="fos-pulse-snapshot" data-fos-pulse-snapshot="1" aria-label="Live couplings and fleet snapshot">' +
+          '<div class="zc-subhead"><b>Live Couplings &amp; Fleet Snapshot</b>' +
+          '<span class="small muted">One line each for the cross-desk couplings, bot fleet, MEV lock and public recorders</span></div>' +
+          '<div class="hnc-badges" data-fos-pulse-badges="1">' +
+          pill(cpBadgeTxt, cpAvail && evalCount === MASTER_COUPLING_CATALOG.length ? "ok" : "") +
+          pill(cpAvail ? String(cpActiveN) + " Active · " + String(cpVetoN) + " Vetoes" : "— Active · — Vetoes", cpAvail ? (cpVetoN > 0 ? "warn" : "ok") : "") +
+          pill(botBadgeTxt, flAvail && fleetObj.all_disarmed_ready ? "ok" : (flAvail ? "bad" : "")) +
+          pill(mevBadgeTxt, flAvail ? (lockVerified ? "ok" : "bad") : "") +
+          pill(rustBadgeTxt, rustBadgeTone) +
+          pill(recBadgeTxt, recBadgeTone) +
+          pill(estBadgeTxt, estAvail ? "info" : "") +
+          "</div>" +
+          liveStripHtml +
+          "</section>";
+        lensBody =
+          lensBanner +
+          renderSystemMapHtml(srcObj, {
+            viewer: isViewer,
+            mainnetArmed: mainnetArmed,
+            hideBalance: hideBalance,
+            omsEnabledCount: omsOn,
+            omsTotalCount: omsTot,
+          }) +
+          renderLiveSignalSummaryStripHtml(srcObj, {}) +
+          renderPaperBookHealthHtml(srcObj, { hideBalance: hideBalance }) +
+          pulseSnapshotHtml;
+      } else if (lens === "golive") {
+        lensBody =
+          lensBanner +
+          renderZeroCollateralRolloutHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance }) +
+          renderMultiVenueConnectorHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance, mvTier: options.mvTier });
+      } else if (lens === "alpha") {
+        lensBody =
+          renderCherryPickHeadlineKpiHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance }) +
+          renderCherryPickDashboardHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance }) +
+          renderUnifiedPerfLedgerHtml(srcObj, {
+            hideBalance: hideBalance,
+            viewer: isViewer,
+            search: options.perfSearch,
+            category: options.perfCategory,
+            provenance: options.perfProvenance,
+            compact: compactOn,
+            openDrawers: options.openDrawers,
+          }) +
+          renderResurrectionLabHtml(srcObj, { hideBalance: hideBalance, viewer: isViewer, compact: compactOn, openDrawers: options.openDrawers }) +
+          renderStrategyOrganizerHtml(srcObj, {
+            search: options.stratSearch,
+            status: options.stratStatus,
+            desk: options.stratDesk,
+            venue: options.stratVenue,
+            compact: compactOn,
+            openDrawers: options.openDrawers,
+          });
+      } else {
+        lensBody =
+          renderMasterDesksBoardHtml(srcObj, { mdTab: options.mdTab, hideBalance: hideBalance }) +
+          renderLiveTrackingPanelHtml(srcObj, {
+            ltTab: options.ltTab || "couplings",
+            hideBalance: hideBalance,
+            viewer: isViewer,
+            omitInlineV2115InAll: true,
+            mvTier: options.mvTier,
+            perfSearch: options.perfSearch,
+            perfCategory: options.perfCategory,
+            perfProvenance: options.perfProvenance,
+            compact: compactOn,
+            openDrawers: options.openDrawers,
+          }) +
+          renderPillarsGapMapHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance, compact: compactOn, openDrawers: options.openDrawers });
+      }
+      return (
+        '<div class="hnc-deck" data-v21-13-home-deck="1" data-fos-active-lens="' + esc(lens) + '">' +
+        '<div class="fos-lens-caption" data-fos-lens-caption="' + esc(lens) + '">' +
+        '<span class="iw-eyebrow">' + esc(HOME_LENS_META[lens].label.toUpperCase()) + " LENS</span> " +
+        '<span class="small muted">' + esc(HOME_LENS_META[lens].plain) + "</span></div>" +
+        lensBody +
+        "</div>"
+      );
+    }
+
     const preAccountBannerHtml = renderPreAccountDualMeterHtml(srcObj, {
       viewer: isViewer,
       hideBalance: hideBalance,
@@ -6025,7 +6337,7 @@
     const neuralExtraHtml = options.isNeuralRoute === true
       ? renderMultiVenueConnectorHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance, mvTier: options.mvTier }) +
         renderCherryPickDashboardHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance }) +
-        renderPillarsGapMapHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance })
+        renderPillarsGapMapHtml(srcObj, { viewer: isViewer, hideBalance: hideBalance, compact: compactOn, openDrawers: options.openDrawers })
       : "";
     const liveTrackingHtml = renderLiveTrackingPanelHtml(srcObj, {
       ltTab: options.ltTab,
@@ -6036,10 +6348,12 @@
       perfSearch: options.perfSearch,
       perfCategory: options.perfCategory,
       perfProvenance: options.perfProvenance,
+      compact: compactOn,
+      openDrawers: options.openDrawers,
     });
 
     return (
-      '<div class="hnc-deck" data-v21-13-home-deck="1">' +
+      '<div class="hnc-deck" data-v21-13-home-deck="1" data-fos-active-lens="all">' +
       preAccountBannerHtml +
       systemMapHtml +
       nextActionsHtml +
@@ -6140,11 +6454,18 @@
       "</div>";
 
     const tuesdayBanner = renderTuesdayGoliveBanner(iw.tuesday_golive);
+    const hideSimulated = options.hideSimulated === true;
+    const summaryCls = classifyCardAlertState(iw.intel_summary);
+    const summaryPillHtml = iw.intel_summary && iw.intel_summary.available
+      ? (summaryCls.state !== "live"
+          ? alertStatePill(summaryCls, "INTEL " + String(iw.intel_summary.status || "OK").toUpperCase())
+          : pill("INTEL " + String(iw.intel_summary.status || "OK").toUpperCase(), statusTone(iw.intel_summary.status)))
+      : "";
 
     const summaryBar =
       iw.intel_summary && iw.intel_summary.available
         ? '<div class="iw-summary-bar">' +
-          pill("INTEL " + String(iw.intel_summary.status || "OK").toUpperCase(), statusTone(iw.intel_summary.status)) +
+          summaryPillHtml +
           '<span class="small soft">' +
           esc(iw.intel_summary.headline || "Cross-engine intelligence summary active") +
           "</span>" +
@@ -6158,13 +6479,17 @@
     const liveTrackingHtml = renderLiveTrackingPanelHtml(data, { ltTab: options.ltTab, hideBalance: hideBalance, viewer: isViewer, mvTier: options.mvTier });
 
     const cardsHtml = activeLayout.cards
+      .filter(function (k) {
+        return !(hideSimulated && classifyCardAlertState(iw[k]).state === "simulated");
+      })
       .map(function (k) {
         return renderCardByKey(k, iw, isViewer, hideBalance);
       })
       .join("");
 
     const allRows = buildScreenerRows(iw, spine);
-    const screenerHtml = renderScreenerHtml(allRows, activeFilter);
+    const screenerHtml = renderScreenerHtml(allRows, activeFilter, { hideSimulated: hideSimulated });
+    const signalStripHtml = renderLiveSignalSummaryStripHtml(data, {});
 
     return (
       '<div class="row"><section class="card full iw-shell" data-intel-workbench="1" data-iw-theme="' +
@@ -6191,6 +6516,7 @@
       tuesdayBanner +
       layoutBar +
       summaryBar +
+      signalStripHtml +
       masterDesksHtml +
       zeroCapHtml +
       solanaSpeedHtml +
@@ -6232,6 +6558,14 @@
     esc: esc,
     buildScreenerRows: buildScreenerRows,
     filterScreenerRows: filterScreenerRows,
+    HOME_LENSES: HOME_LENSES,
+    HOME_LENS_META: HOME_LENS_META,
+    STALE_AFTER_S: STALE_AFTER_S,
+    resolveHomeLens: resolveHomeLens,
+    classifyCardAlertState: classifyCardAlertState,
+    renderLiveSignalSummaryStripHtml: renderLiveSignalSummaryStripHtml,
+    renderDeepDrawerHtml: renderDeepDrawerHtml,
+    renderScreenerHtml: renderScreenerHtml,
     filterStrategyOrganizerRows: filterStrategyOrganizerRows,
     filterPerfLedgerRows: filterPerfLedgerRows,
     filterMultiVenueRows: filterMultiVenueRows,

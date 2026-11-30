@@ -1447,11 +1447,217 @@
     return ctrl;
   }
 
+  /* ------------------------------------------------------------------ 5b. 3-Second Risk Executive Glance Strip
+     Answers "Are we safe right now?" in plain English BEFORE the deep crisis matrices, and keeps
+     Historical / Simulated stress-test proofs (FTX, Luna, COVID replays) visibly separate from
+     Live Active Risk Alerts so a survival proof never reads like a live emergency. Read-only. */
+  const SIMULATED_ORIGINS = Object.freeze([
+    "offline_sample",
+    "ci_deterministic_benchmark",
+    "degraded_clean_ci",
+    "historical_replay",
+    "simulated",
+    "stress_fixture",
+    "sample_institutional_model",
+  ]);
+  const STALE_AGE_S = 900;
+  const OWNER_SIGNOFF_GATE_ID = "owner_signoff_gate";
+  const KILL_SWITCH_GATE_ID = "kill_switch_infrastructure";
+
+  /* Classify one alert/proof row: simulated beats stale beats live (a simulated stress fixture is never "live"). */
+  function classifyRiskSignal(item) {
+    const it = item && typeof item === "object" ? item : {};
+    const origin = typeof it.data_origin === "string" ? it.data_origin.trim().toLowerCase() : "";
+    const kind = typeof it.kind === "string" ? it.kind.trim().toLowerCase() : "";
+    const simulated =
+      it.is_simulated === true ||
+      it.simulated === true ||
+      it.demo_simulation === true ||
+      SIMULATED_ORIGINS.indexOf(origin) >= 0 ||
+      kind === "stress_test" ||
+      kind === "historical" ||
+      kind === "simulated_stress";
+    const ageS = toFinite(it.age_s, NaN);
+    /* An explicit boolean staleness verdict from the server (per-feed TTL) wins; the 900 s age rule is the fallback. */
+    const staleFlag = typeof it.is_stale === "boolean" ? it.is_stale : (typeof it.stale === "boolean" ? it.stale : null);
+    const stale = staleFlag !== null ? staleFlag : (Number.isFinite(ageS) && ageS > STALE_AGE_S);
+    return {
+      state: simulated ? "simulated" : (stale ? "stale" : "live"),
+      simulated: simulated,
+      stale: stale,
+      ageS: Number.isFinite(ageS) ? ageS : null,
+    };
+  }
+
+  function summarizeGateStatuses(rawGates) {
+    const list = Array.isArray(rawGates) ? rawGates : [];
+    const out = { total: list.length, pass: 0, warn: 0, block: 0, attentionNonSignoff: 0, killSwitch: "" };
+    for (let i = 0; i < list.length; i++) {
+      const g = list[i] && typeof list[i] === "object" ? list[i] : {};
+      const gid = String(g.id || ("gate_" + (i + 1)));
+      let st = String(g.status || "BLOCK").toUpperCase();
+      if (st !== "PASS" && st !== "WARN" && st !== "BLOCK") st = "BLOCK";
+      if (gid === OWNER_SIGNOFF_GATE_ID && st === "PASS") st = "WARN";   /* sign-off can never auto-PASS */
+      if (st === "PASS") out.pass += 1;
+      else if (st === "WARN") out.warn += 1;
+      else out.block += 1;
+      if (gid !== OWNER_SIGNOFF_GATE_ID && st !== "PASS") out.attentionNonSignoff += 1;
+      if (gid === KILL_SWITCH_GATE_ID) out.killSwitch = st;
+    }
+    return out;
+  }
+
+  function glanceCell(T, key, label, valueText, tone, subHtml) {
+    const col = tone === "bad" ? ("var(--danger," + T.danger + ")")
+      : tone === "warn" ? ("var(--warn," + T.warn + ")")
+      : tone === "ok" ? ("var(--up," + T.up + ")")
+      : tone === "info" ? ("var(--info," + T.info + ")")
+      : ("var(--muted," + T.muted + ")");
+    return (
+      '<div class="wr-glance-cell" data-war-room="glance-cell" data-glance-cell="' + escapeHtml(key) + '" data-glance-tone="' + escapeHtml(tone) + '" ' +
+      'style="flex:1 1 200px;min-width:0;padding:10px 12px;border-radius:10px;background:var(--raise,' + T.raise + ');' +
+      'border:1px solid var(--line,' + T.line + ');border-left:3px solid ' + col + ';display:flex;flex-direction:column;gap:4px;">' +
+        '<span style="font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' + escapeHtml(label) + '</span>' +
+        '<strong class="wow-num" style="font-size:15px;line-height:1.25;color:' + col + ';">' + escapeHtml(valueText) + '</strong>' +
+        '<span style="font-size:12px;line-height:1.45;color:var(--soft,' + T.soft + ');">' + subHtml + '</span>' +
+      '</div>'
+    );
+  }
+
+  function renderRiskExecutiveGlanceStrip(model, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const T = resolveTheme(null, o);
+    const m = model && typeof model === "object" ? model : {};
+    const goLive = m.goLive && typeof m.goLive === "object" ? m.goLive : null;
+    const council = m.aiCouncil && typeof m.aiCouncil === "object" ? m.aiCouncil : null;
+    const mn = m.mainnet && typeof m.mainnet === "object" ? m.mainnet : {};
+
+    /* Mainnet / kill-switch state: only claim what was reported. */
+    const armedRaw = typeof mn.armed === "boolean" ? mn.armed : (typeof m.mainnetArmed === "boolean" ? m.mainnetArmed : null);
+    const isFlatten = mn.flatten === true;
+    const isHalt = mn.halt === true;
+
+    const gates = summarizeGateStatuses(goLive ? goLive.gates : null);
+
+    /* AI council vetoes (advisory: a veto blocks launch approval, never an order path). */
+    const vetoReported = Boolean(council) && (
+      (Array.isArray(council.providers) && council.providers.length > 0) ||
+      council.outcome !== undefined || council.veto_count !== undefined || council.veto_triggered !== undefined
+    );
+    const vetoCount = council ? Math.max(0, Math.round(toFinite(council.veto_count, 0))) : 0;
+    const vetoActive = council ? (Boolean(council.veto_triggered) || vetoCount > 0) : false;
+
+    /* Live alerts vs simulated / stale rows are counted separately, never merged. */
+    const liveAlertsIn = Array.isArray(m.liveAlerts) ? m.liveAlerts : [];
+    let liveCount = 0;
+    let staleCount = 0;
+    let simAlertCount = 0;
+    for (let i = 0; i < liveAlertsIn.length; i++) {
+      const cls = classifyRiskSignal(liveAlertsIn[i]);
+      if (cls.state === "simulated") simAlertCount += 1;
+      else if (cls.state === "stale") staleCount += 1;
+      else liveCount += 1;
+    }
+    const proofsIn = Array.isArray(m.crisisProofs) ? m.crisisProofs : [];
+    const proofRows = proofsIn.map(function (p) {
+      const it = p && typeof p === "object" ? p : {};
+      const nm = String(it.scenario || it.name || it.id || "Scenario").slice(0, 28);
+      const survived = it.survived !== false;
+      return { name: nm, survived: survived };
+    });
+    const proofsSurvived = proofRows.filter(function (r) { return r.survived; }).length;
+    const simTotal = proofRows.length + simAlertCount;
+
+    /* Cell 1 · Risk posture (live exposure axis; launch-gate axis is explained, never conflated). */
+    let postureKey = "UNKNOWN";
+    let postureTone = "";
+    let postureText = "NOT REPORTED";
+    if (isFlatten) { postureKey = "FLATTEN"; postureTone = "bad"; postureText = "FLATTENING POSITIONS"; }
+    else if (isHalt) { postureKey = "HALT"; postureTone = "warn"; postureText = "HALTED"; }
+    else if (armedRaw === true) {
+      postureKey = liveCount > 0 ? "ACTION" : "WATCH";
+      postureTone = liveCount > 0 ? "bad" : "warn";
+      postureText = liveCount > 0 ? "ACTION NEEDED" : "LIVE ARMED · WATCH";
+    } else if (armedRaw === false) { postureKey = "SAFE_LOCK"; postureTone = "ok"; postureText = "SAFE LOCK"; }
+    else if (gates.total > 0) { postureKey = "GATES_ONLY"; postureTone = "info"; postureText = "GATES READ · ARM STATE UNKNOWN"; }
+
+    const gateLine = gates.total > 0
+      ? gates.pass + " pass · " + gates.warn + " attention · " + gates.block + " blocked launch gate" + (gates.block === 1 ? "" : "s") +
+        (gates.block > 0 ? " (a blocked gate means not ready to arm, not an emergency)" : "")
+      : "Launch-gate results not reported to this view";
+    const postureSub =
+      (armedRaw === false && !isHalt && !isFlatten ? "Mainnet is disarmed, so no live orders can be placed. " : "") +
+      (armedRaw === true && !isHalt && !isFlatten ? "Live orders are possible; stops and HALT/FLATTEN are enforced. " : "") +
+      (isHalt ? "New entries are blocked; exits and HALT/FLATTEN stay open. " : "") +
+      (isFlatten ? "Reduce-only close-out in progress. " : "") +
+      gateLine + ".";
+
+    /* Cell 2 · Live alerts vs simulated stress proofs. */
+    const liveTone = liveCount > 0 ? (armedRaw === true ? "bad" : "warn") : (liveAlertsIn.length || proofsIn.length ? "ok" : "");
+    const liveText = liveAlertsIn.length || proofsIn.length
+      ? liveCount + " LIVE ALERT" + (liveCount === 1 ? "" : "S")
+      : "NO ALERT FEED REPORTED";
+    const simLine = simTotal > 0
+      ? "Stress proofs: " + (proofRows.length ? proofsSurvived + "/" + proofRows.length + " scenarios survived" : simAlertCount + " simulated row" + (simAlertCount === 1 ? "" : "s")) +
+        " (simulated or historical replays such as FTX, Luna and COVID, not happening now)."
+      : "No stress-test proofs reported to this view.";
+    const staleLine = staleCount > 0 ? " " + staleCount + " stale feed" + (staleCount === 1 ? "" : "s") + " shown separately, not as faults." : "";
+
+    /* Cell 3 · Active vetoes. */
+    const vetoText = !vetoReported ? "NOT REPORTED" : (vetoActive ? (vetoCount > 0 ? vetoCount + " VETO" + (vetoCount === 1 ? "" : "ES") : "VETO ACTIVE") : "0 ACTIVE VETOES");
+    const vetoTone = !vetoReported ? "" : (vetoActive ? "bad" : "ok");
+    const vetoSub = !vetoReported
+      ? "Council result not reported to this view."
+      : (vetoActive ? "The 3-model AI council blocked launch approval. It is advisory only and has no order authority." : "The 3-model AI council has not blocked anything. It is advisory only and has no order authority.");
+
+    /* Cell 4 · Kill-switch / mainnet arm status. */
+    const ksText = isFlatten ? "FLATTEN ACTIVE" : isHalt ? "HALT ACTIVE" : armedRaw === true ? "MAINNET ARMED" : armedRaw === false ? "MAINNET DISARMED" : "ARM STATE NOT REPORTED";
+    const ksTone = isFlatten ? "bad" : (isHalt || armedRaw === true) ? "warn" : armedRaw === false ? "ok" : "";
+    const ksGate = gates.killSwitch ? " Kill-switch gate: " + gates.killSwitch + "." : "";
+    const ksSub = "HALT and FLATTEN are never blocked." + ksGate;
+
+    const chips = proofRows.slice(0, 6).map(function (r) {
+      return '<span class="pill ' + (r.survived ? "info" : "warn") + '" data-war-room="stress-proof-chip">' +
+        escapeHtml(r.name + " · " + (r.survived ? "SURVIVED" : "LIQUIDATED IN REPLAY") + " · SIMULATED") + '</span>';
+    }).join("");
+    const chipMore = proofRows.length > 6 ? '<span class="pill" data-war-room="stress-proof-more">+' + (proofRows.length - 6) + ' more</span>' : "";
+
+    return (
+      '<div class="wr-glance fos-glance" data-war-room="risk-glance-strip" data-wr-glance-posture="' + escapeHtml(postureKey) + '" ' +
+      'data-wr-live-alerts="' + liveCount + '" data-wr-stale-feeds="' + staleCount + '" data-wr-sim-proofs="' + simTotal + '" data-wr-active-vetoes="' + vetoCount + '" ' +
+      'role="status" aria-label="3-second risk executive glance" ' +
+      'style="display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:12px;background:var(--card,' + T.card + ');border:1px solid var(--edge,' + T.edge + ');">' +
+        '<div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:8px 12px;">' +
+          '<span style="font-size:11px;font-weight:800;letter-spacing:0.07em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">3-second risk glance · are we safe right now?</span>' +
+          '<span class="pill ' + (postureTone || "") + '" data-war-room="glance-posture">' + escapeHtml(postureText) + '</span>' +
+        '</div>' +
+        '<div style="display:flex;flex-wrap:wrap;gap:8px;">' +
+          glanceCell(T, "posture", "Risk posture", postureText, postureTone, escapeHtml(postureSub)) +
+          glanceCell(T, "alerts", "Live alerts vs simulated stress", liveText, liveTone, escapeHtml(simLine + staleLine)) +
+          glanceCell(T, "vetoes", "Active vetoes", vetoText, vetoTone, escapeHtml(vetoSub)) +
+          glanceCell(T, "killswitch", "Kill-switch and mainnet", ksText, ksTone, escapeHtml(ksSub)) +
+        '</div>' +
+        (chips
+          ? '<div data-war-room="stress-proof-row" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
+              '<span style="font-size:11px;font-weight:700;color:var(--muted,' + T.muted + ');">Historical / simulated stress proofs:</span>' +
+              chips + chipMore +
+            '</div>'
+          : "") +
+      '</div>'
+    );
+  }
+
   /* ------------------------------------------------------------------ 6. Multi-Model AI Council War-Room HTML */
   function renderAiCouncilRoom(council, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     const T = resolveTheme(null, o);
     const c = council && typeof council === "object" ? council : {};
+    const glanceHtml = o.glance === false
+      ? ""
+      : renderRiskExecutiveGlanceStrip({
+          goLive: o.goLive, aiCouncil: c, mainnet: o.mainnet, mainnetArmed: o.mainnetArmed,
+          crisisProofs: o.crisisProofs, liveAlerts: o.liveAlerts,
+        }, o);
 
     const providers = Array.isArray(c.providers) ? c.providers : [];
     const round1 = String(c.round1_status || "COMPLETE").toUpperCase();
@@ -1534,6 +1740,7 @@
       '<section class="wow-hero wr-council-room" data-war-room="ai-council" data-advisory-lock="true" ' +
       'aria-label="AI Multi-Model Council War-Room" ' +
       'style="border-color:var(--edge,' + T.edge + ');background-color:var(--card,' + T.card + ');color:var(--text,' + T.text + ');">' +
+        glanceHtml +
         '<header class="wow-card-head">' +
           '<div style="display:flex;flex-direction:column;gap:4px;">' +
             '<div class="wow-card-title">' +
@@ -1631,6 +1838,13 @@
       };
     });
 
+    const glanceHtml = o.glance === false
+      ? ""
+      : renderRiskExecutiveGlanceStrip({
+          goLive: r, aiCouncil: o.aiCouncil, mainnet: o.mainnet, mainnetArmed: o.mainnetArmed,
+          crisisProofs: o.crisisProofs, liveAlerts: o.liveAlerts,
+        }, o);
+
     const totalGates = normalizedGates.length;
     const computedScore = normalizedGates.length
       ? (100 * (passCount + warnCount * 0.5)) / normalizedGates.length
@@ -1711,6 +1925,7 @@
       '<section class="wow-hero wr-go-live-board" data-war-room="go-live-mission-control" data-owner-signoff-lock="true" ' +
       'aria-label="Go-Live 10-Gate Launch Readiness Board" ' +
       'style="border-color:var(--edge,' + T.edge + ');background-color:var(--card,' + T.card + ');color:var(--text,' + T.text + ');">' +
+        glanceHtml +
         '<header style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px;">' +
           '<div style="display:flex;align-items:center;gap:14px;min-width:0;flex:1 1 280px;">' +
             ringSvg +
@@ -1771,6 +1986,8 @@
     renderLiquidationMagnetBar: renderLiquidationMagnetBar,
     renderAiCouncilRoom: renderAiCouncilRoom,
     renderGoLiveMissionControl: renderGoLiveMissionControl,
+    renderRiskExecutiveGlanceStrip: renderRiskExecutiveGlanceStrip,
+    classifyRiskSignal: classifyRiskSignal,
   };
 
   if (typeof window !== "undefined" && window) {
