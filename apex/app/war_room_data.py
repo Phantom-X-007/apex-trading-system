@@ -16,19 +16,32 @@ Provides four institutional war-room datasets combined by ``build_war_room_snaps
   4. ``liquidation_clusters``: Leveraged Liquidation-Cluster Magnet Ladder around mark
      price (long clusters below mark, short clusters above mark, imbalance ratio, and
      nearest sweep-magnet distance in basis points).
+
+Wave 40-K (additive, schemas unchanged):
+  * ``alert_triage_summary``: live gate alerts, pending checks and governance locks are kept apart from the
+    simulated historical crisis proofs (COVID / Luna / FTX replays), which carry ``is_simulated=True`` and are never
+    counted as live outages; sample blocks (waterfall, liquidation ladder) are tagged ``is_simulated`` / ``data_origin``.
+  * The multi-second ``apex.security_audit`` gate is memoized on a stat-only fingerprint of the audited source tree
+    (``source_tree_fingerprint``), so TTL-expiry rebuilds stop re-running it; ``prewarm_go_live`` and the opt-in
+    ``cold_budget_s`` / ``APEX_APP_COLD_BUDGET_S`` let a request thread avoid the one unavoidable cold computation.
 """
 from __future__ import annotations
 
+import copy
+import hashlib
 import importlib
 import json
 import math
+import os
 import re
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 SCHEMA_VERSION = 1
+ALERT_TRIAGE_SCHEMA = "apex.war_room_alert_triage.v1"
 
 ADVISORY_LOCK_BADGE = "Advisory-Only · Zero Order Authority"
 OWNER_SIGNOFF_LOCK_LABEL = "OWNER SIGN-OFF LOCK ACTIVE"
@@ -772,8 +785,355 @@ def _finalize_go_live_report(raw: Mapping[str, Any], *, source: str) -> Dict[str
     )
 
 
-def load_go_live_mission_control(root: Optional[Union[Path, str]] = None, *, now_utc: Optional[datetime] = None) -> Dict[str, Any]:
-    """Load Go-Live 10-Gate Mission Control via ``apex.ops_go_live.run_go_live_readiness`` if importable."""
+# --------------------------------------------------------------------------- Wave 40-K: fingerprint-keyed audit memo
+# Profiling (2026-11-30, real repo root) showed 6.5 s of a 7.8 s cold war-room build and ~12 s of a 16.5 s DDQ build are
+# ``apex.security_audit.run_audit`` — a pure function of the repository source text — re-run on the request thread on
+# EVERY TTL expiry (and twice per DDQ build). The result below is memoized per (kind, root) and invalidated by a cheap
+# stat-only fingerprint of exactly the source tree the audit scans, so an unchanged tree never re-pays the AST scan,
+# while any edit/add/delete/replace of a scanned file forces a fresh audit. Nothing is persisted to disk.
+_AUDIT_SOURCE_DIRS_DEFAULT: Tuple[str, ...] = ("apex", "scripts", "deploy", "mev_bot", "contracts")
+_AUDIT_EXCLUDED_DIRS_DEFAULT = frozenset({
+    ".git", ".hg", ".svn", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    "node_modules", "state", "data", "logs", "reports", "dist", "build", "tests",
+})
+COLD_BUDGET_ENV = "APEX_APP_COLD_BUDGET_S"
+ALWAYS_BLOCK = -1.0  # explicit ``cold_budget_s`` meaning "wait for the audit, ignore the env var" (authoritative documents)
+_GATE_FN_NAMES: Tuple[str, ...] = (
+    "_gate_1_security_posture",
+    "_gate_2_oms_safety_defaults",
+    "_gate_3_ledger_integrity",
+    "_gate_4_risk_envelope",
+    "_gate_5_kill_switch_infrastructure",
+    "_gate_6_multi_venue_readiness",
+    "_gate_7_terminal_and_ops_ui",
+    "_gate_8_disaster_recovery",
+    "_gate_9_recorder_and_data_freshness",
+    "_gate_10_owner_signoff",
+)
+_GATE_FN_RE = re.compile(r"^_gate_(\d+)_")
+
+
+class _MemoEntry:
+    __slots__ = ("fp", "fn", "value")
+
+    def __init__(self, fp: str, fn: Any, value: Any) -> None:
+        self.fp = fp
+        self.fn = fn
+        self.value = value
+
+
+_MEMO_LOCK = threading.Lock()
+_MEMO: Dict[Tuple[str, str], _MemoEntry] = {}
+_KEY_LOCKS: Dict[Tuple[str, str], threading.Lock] = {}
+_BG_THREADS: Dict[Tuple[str, str], threading.Thread] = {}
+
+
+def clear_audit_memo() -> None:
+    """Drop every memoized audit / go-live gate (tests and explicit operator refresh)."""
+    with _MEMO_LOCK:
+        _MEMO.clear()
+
+
+def _audit_scan_config() -> Tuple[Tuple[str, ...], frozenset]:
+    """Source dirs / excluded dir names exactly as ``apex.security_audit`` scans them (over-inclusive defaults if absent)."""
+    sec = sys.modules.get("apex.security_audit")
+    dirs = getattr(sec, "SOURCE_DIRS", None)
+    excl = getattr(sec, "EXCLUDED_DIR_NAMES", None)
+    src = tuple(str(d) for d in dirs) if isinstance(dirs, (tuple, list)) and dirs else _AUDIT_SOURCE_DIRS_DEFAULT
+    ex = frozenset(str(d).lower() for d in excl) if isinstance(excl, (frozenset, set, tuple, list)) and excl else _AUDIT_EXCLUDED_DIRS_DEFAULT
+    return src, ex
+
+
+def source_tree_fingerprint(root: Union[Path, str]) -> str:
+    """Stat-only (never opens a file) digest of every file the static audit can read: path, size, mtime_ns, ctime_ns."""
+    src_dirs, excluded = _audit_scan_config()
+    base = os.fspath(root)
+    entries: List[Tuple[str, int, int, int]] = []
+    stack: List[str] = [os.path.join(base, d) for d in src_dirs]
+    while stack:
+        cur = stack.pop()
+        try:
+            it = os.scandir(cur)
+        except OSError:
+            continue
+        with it:
+            for ent in it:
+                try:
+                    if ent.is_dir(follow_symlinks=False):
+                        if ent.name.lower() not in excluded:
+                            stack.append(ent.path)
+                    else:
+                        st = ent.stat(follow_symlinks=False)
+                        entries.append((ent.path, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+                except OSError:
+                    continue
+    try:  # gate 1's no-audit fallback also reads the root .gitignore secret guards
+        gi = os.stat(os.path.join(base, ".gitignore"))
+        entries.append((".gitignore", gi.st_size, gi.st_mtime_ns, gi.st_ctime_ns))
+    except OSError:
+        pass
+    entries.sort()
+    h = hashlib.blake2b(digest_size=20)
+    for path, size, mtime_ns, ctime_ns in entries:
+        h.update(f"{path}\0{size}\0{mtime_ns}\0{ctime_ns}\n".encode("utf-8", "surrogatepass"))
+    h.update(f"n={len(entries)}".encode("ascii"))
+    return h.hexdigest()
+
+
+def _memo_key(kind: str, root: Union[Path, str]) -> Tuple[str, str]:
+    try:
+        return kind, str(Path(root).resolve())
+    except OSError:
+        return kind, str(Path(root).absolute())
+
+
+def _memo_lookup(key: Tuple[str, str], fn: Any, fp: str) -> Tuple[bool, Any]:
+    with _MEMO_LOCK:
+        entry = _MEMO.get(key)
+        if entry is not None and entry.fp == fp and entry.fn == fn:
+            return True, copy.deepcopy(entry.value)
+    return False, None
+
+
+def _memoized(
+    kind: str,
+    root: Union[Path, str],
+    fn: Any,
+    compute: Callable[[], Any],
+    *,
+    cacheable: Callable[[Any], bool] = lambda _v: True,
+) -> Any:
+    """Single-flight, fingerprint-keyed memo: concurrent callers share one computation; failures are never cached."""
+    key = _memo_key(kind, root)
+    fp = source_tree_fingerprint(root)
+    hit, value = _memo_lookup(key, fn, fp)
+    if hit:
+        return value
+    with _MEMO_LOCK:
+        lock = _KEY_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        hit, value = _memo_lookup(key, fn, fp)
+        if hit:
+            return value
+        result = compute()
+        if cacheable(result):
+            with _MEMO_LOCK:
+                _MEMO[key] = _MemoEntry(fp, fn, copy.deepcopy(result))
+        return result
+
+
+def memoized_on_source_tree(
+    kind: str,
+    root: Union[Path, str],
+    fn: Any,
+    compute: Callable[[], Any],
+    *,
+    cacheable: Callable[[Any], bool] = lambda _v: True,
+) -> Any:
+    """Public single-flight memo for any pure function of the audited source tree (DDQ reuses it for its slices)."""
+    return _memoized(kind, root, fn, compute, cacheable=cacheable)
+
+
+def start_background(kind: str, root: Union[Path, str], target: Callable[[], Any]) -> threading.Thread:
+    """Run ``target`` once on a daemon thread per (kind, root); a second call joins the running thread."""
+    return _start_background(_memo_key(kind, root), target)
+
+
+def cached_security_audit(root: Union[Path, str], run_audit: Callable[[Path], Any]) -> Any:
+    """``run_audit(root)`` memoized on the audited source tree (shared by the War-Room go-live gate and the DDQ)."""
+    base = Path(root)
+    return _memoized("security_audit", base, run_audit, lambda: run_audit(base))
+
+
+def _resolve_cold_budget(cold_budget_s: Optional[float]) -> Optional[float]:
+    """Explicit argument first, then ``APEX_APP_COLD_BUDGET_S``; ``None`` means block until the audit finishes."""
+    if cold_budget_s is None:
+        raw = os.environ.get(COLD_BUDGET_ENV)
+        if raw is None or not str(raw).strip():
+            return None
+        try:
+            cold_budget_s = float(raw)
+        except (TypeError, ValueError):
+            return None
+    val = _finite_float(cold_budget_s, -1.0)
+    return val if val >= 0.0 else None
+
+
+def _is_genuine_go_live_module(mod: Any) -> bool:
+    """True only for the real ``apex.ops_go_live`` (all ten gates present, nothing added) — never for an injected fake."""
+    if mod is None:
+        return False
+    runner = getattr(mod, "run_go_live_readiness", None)
+    if not callable(runner) or getattr(runner, "__module__", None) != getattr(mod, "__name__", None):
+        return False
+    if not callable(getattr(mod, "summarize_gates", None)) or getattr(mod, "GateCheck", None) is None:
+        return False
+    if not all(callable(getattr(mod, name, None)) for name in _GATE_FN_NAMES):
+        return False
+    numbered = {int(m.group(1)) for name in dir(mod) for m in [_GATE_FN_RE.match(name)] if m}
+    return numbered == set(range(1, len(_GATE_FN_NAMES) + 1))
+
+
+def _start_background(key: Tuple[str, str], target: Callable[[], Any]) -> threading.Thread:
+    """Start (or join the already-running) daemon thread for ``key``; its failures only leave the memo cold."""
+    with _MEMO_LOCK:
+        thread = _BG_THREADS.get(key)
+        if thread is not None and thread.is_alive():
+            return thread
+
+        def _run() -> None:
+            try:
+                target()
+            except BaseException:
+                pass
+
+        thread = threading.Thread(target=_run, daemon=True, name=f"apex-war-room-{key[0]}")
+        _BG_THREADS[key] = thread
+        thread.start()
+        return thread
+
+
+def _pending_security_gate(mod: Any, retry_after_s: float) -> Any:
+    """Honest placeholder while the first static audit of this process is still running in the background."""
+    return mod.GateCheck(
+        id="security_posture",
+        category="Security & Hardening",
+        title="Static Security Posture & Secret Hygiene",
+        status="WARN",
+        plain_english=(
+            "Static security audit is still computing in the background after a cold start; "
+            "this gate is not yet verified and refreshes automatically on the next poll."
+        ),
+        evidence={"mode": "computing_in_background", "audit_complete": False, "retry_after_s": retry_after_s},
+        remediation="No action needed: refresh in a few seconds; run `python -m apex.security_audit --root .` for an immediate result.",
+        blocking=False,
+    )
+
+
+def _gate1_memo_fn(mod: Any, base: Path) -> Tuple[Any, Any]:
+    """Memo identity of gate 1: the gate function AND the ``run_audit`` it resolves through ``sys.modules`` at call time.
+
+    Gate 1 imports ``apex.security_audit`` lazily on its first call (only when the audited root ships that file). That
+    import is done here under the identical condition BEFORE the key is built, otherwise the first result would be stored
+    under ``run_audit=None`` and the very next call (now resolving the real function) would miss and pay the audit again.
+    """
+    if sys.modules.get("apex.security_audit") is None and (base / "apex" / "security_audit.py").is_file():
+        try:
+            importlib.import_module("apex.security_audit")
+        except Exception:
+            pass  # gate 1 reports the import failure itself (uncached BLOCK)
+    return mod._gate_1_security_posture, getattr(sys.modules.get("apex.security_audit"), "run_audit", None)
+
+
+def _security_gate(mod: Any, base: Path, budget: Optional[float]) -> Tuple[Any, bool]:
+    """Gate 1 (the only expensive one) memoized on the source-tree fingerprint; returns ``(gate, pending)``."""
+    gate_fn = mod._gate_1_security_posture
+    memo_fn = _gate1_memo_fn(mod, base)
+
+    def _compute() -> Any:
+        return _memoized(
+            "go_live_gate1", base, memo_fn, lambda: gate_fn(base),
+            cacheable=lambda g: not (getattr(g, "evidence", None) or {}).get("error"),
+        )
+
+    if budget is None:
+        return _compute(), False
+    key = _memo_key("go_live_gate1", base)
+    hit, value = _memo_lookup(key, memo_fn, source_tree_fingerprint(base))
+    if hit:
+        return value, False
+    thread = _start_background(key, _compute)
+    thread.join(timeout=budget)
+    hit, value = _memo_lookup(key, memo_fn, source_tree_fingerprint(base))
+    if hit:
+        return value, False
+    return _pending_security_gate(mod, max(1.0, round(budget * 2.0, 1))), True
+
+
+def _assemble_go_live(mod: Any, base: Path, now: datetime, budget: Optional[float]) -> Tuple[Dict[str, Any], bool]:
+    """Exactly ``ops_go_live.run_go_live_readiness`` (same ten gates, same summary) with gate 1 memoized."""
+    gate1, pending = _security_gate(mod, base, budget)
+    gates = [
+        gate1,
+        mod._gate_2_oms_safety_defaults(base),
+        mod._gate_3_ledger_integrity(base),
+        mod._gate_4_risk_envelope(base),
+        mod._gate_5_kill_switch_infrastructure(base),
+        mod._gate_6_multi_venue_readiness(base),
+        mod._gate_7_terminal_and_ops_ui(base),
+        mod._gate_8_disaster_recovery(base),
+        mod._gate_9_recorder_and_data_freshness(base, now),
+        mod._gate_10_owner_signoff(base, now),
+    ]
+    return mod.summarize_gates(gates, root=base, now_utc=now), pending
+
+
+def go_live_readiness_cached(
+    mod: Any,
+    root: Union[Path, str],
+    *,
+    now_utc: Optional[datetime] = None,
+    cold_budget_s: Optional[float] = None,
+) -> Dict[str, Any]:
+    """``mod.run_go_live_readiness(root, now_utc=...)`` with the static-audit gate memoized (identical report).
+
+    Injected / foreign modules (tests, alternate implementations) are always called as-is. The report gains a
+    ``refresh_pending`` marker only when a cold-start budget elapsed before the first audit finished.
+    """
+    base = Path(root)
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+    if _is_genuine_go_live_module(mod):
+        try:
+            report, pending = _assemble_go_live(mod, base, now, _resolve_cold_budget(cold_budget_s))
+            if pending and isinstance(report, dict):
+                report["refresh_pending"] = True
+            return report
+        except Exception:
+            pass
+    # Foreign / injected runners keep the exact call shape they were written for.
+    if now_utc is None:
+        return mod.run_go_live_readiness(base)
+    return mod.run_go_live_readiness(base, now_utc=now)
+
+
+def prewarm_go_live(root: Optional[Union[Path, str]] = None) -> bool:
+    """Start a daemon thread that runs the static audit once so the first web request never pays for it.
+
+    Intended for the app's existing boot-time ``warm_research`` thread. Returns ``True`` when a warm-up is running
+    (or already finished), ``False`` when ``apex.ops_go_live`` is unavailable or not the genuine module.
+    """
+    base = Path(root) if root is not None else Path(".")
+    mod = sys.modules.get("apex.ops_go_live")
+    if mod is None:
+        try:
+            mod = importlib.import_module("apex.ops_go_live")
+        except Exception:
+            return False
+    if not _is_genuine_go_live_module(mod):
+        return False
+    key = _memo_key("go_live_gate1", base)
+    hit, _ = _memo_lookup(key, _gate1_memo_fn(mod, base), source_tree_fingerprint(base))
+    if hit:
+        return True
+    _start_background(key, lambda: _security_gate(mod, base, None))
+    return True
+
+
+def load_go_live_mission_control(
+    root: Optional[Union[Path, str]] = None,
+    *,
+    now_utc: Optional[datetime] = None,
+    cold_budget_s: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Load Go-Live 10-Gate Mission Control via ``apex.ops_go_live.run_go_live_readiness`` if importable.
+
+    The report content is identical to calling the runner directly; only the expensive static-audit gate is memoized
+    on the audited source tree. ``cold_budget_s`` (or env ``APEX_APP_COLD_BUDGET_S``) opts a request thread into a
+    bounded wait on a never-yet-computed audit, returning an honest WARN placeholder instead of blocking.
+    """
     base = Path(root) if root is not None else Path(".")
     now = now_utc or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -790,9 +1150,13 @@ def load_go_live_mission_control(root: Optional[Union[Path, str]] = None, *, now
     runner = getattr(mod, "run_go_live_readiness", None) if mod is not None else None
     if callable(runner):
         try:
-            res = runner(base)
+            # The runner has always stamped its own "now" (it ignores the snapshot's now_utc); keep that behaviour.
+            res = go_live_readiness_cached(mod, base, cold_budget_s=cold_budget_s)
             if isinstance(res, Mapping) and isinstance(res.get("gates"), Sequence):
-                return _finalize_go_live_report(res, source="apex.ops_go_live")
+                final = _finalize_go_live_report(res, source="apex.ops_go_live")
+                if res.get("refresh_pending") is True:
+                    final["refresh_pending"] = True
+                return final
         except Exception:
             pass
 
@@ -950,15 +1314,116 @@ def build_liquidation_clusters(
     )
 
 
+# --------------------------------------------------------------------------- 5. Live-alert vs simulated-proof triage (Wave 40-K)
+# Historical crisis replays are deterministic offline stress PROOFS (apex.app.sim_studio_data presets). They are evidence
+# that the book survives a repeat of the event, never an outage that is happening now, so they are carried in their own
+# bucket with ``is_simulated=True`` and are never counted among the live active alerts.
+HISTORICAL_STRESS_PROOFS: Tuple[Tuple[str, str, str], ...] = (
+    ("black_thursday_2020", "COVID Black Thursday liquidation (Mar 2020)", "COVID"),
+    ("luna_2022", "LUNA / UST collapse (May 2022)", "Luna"),
+    ("ftx_2022", "FTX haircut & contagion (Nov 2022)", "FTX"),
+)
+_GOVERNANCE_GATE_IDS = frozenset({"owner_signoff_gate"})
+
+
+def build_alert_triage_summary(
+    go_live: Mapping[str, Any],
+    *,
+    pnl_waterfall: Optional[Mapping[str, Any]] = None,
+    liquidation_clusters: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Split everything alert-shaped in the war room into live-active, pending, governance and simulated-proof buckets."""
+    gates = go_live.get("gates") if isinstance(go_live.get("gates"), Sequence) else []
+    pending_gate_ids: List[str] = []
+    live_active: List[Dict[str, Any]] = []
+    governance: List[Dict[str, Any]] = []
+    for gate in gates:
+        if not isinstance(gate, Mapping) or gate.get("status") == "PASS":
+            continue
+        evidence = gate.get("evidence") if isinstance(gate.get("evidence"), Mapping) else {}
+        row = {
+            "id": str(gate.get("id") or ""),
+            "title": _scrub_addresses(str(gate.get("title") or "")),
+            "status": str(gate.get("status") or "BLOCK"),
+            "blocking": bool(gate.get("blocking", False)),
+            "plain_english": _scrub_addresses(str(gate.get("plain_english") or "")),
+            "source": "go_live_gate",
+            "scope": "system",
+            "is_simulated": False,
+        }
+        if evidence.get("mode") == "computing_in_background":
+            pending_gate_ids.append(row["id"])
+        elif row["id"] in _GOVERNANCE_GATE_IDS:
+            governance.append(row)
+        else:
+            live_active.append(row)
+
+    proofs = [
+        {
+            "id": pid,
+            "name": name,
+            "label": label,
+            "kind": "historical_crisis_replay",
+            "data_origin": "offline_sample",
+            "source": "apex.app.sim_studio_data",
+            "is_simulated": True,
+            "is_stale": False,
+            "live_outage": False,
+            "counts_as_live_alert": False,
+            "plain_english": f"Deterministic {label} stress replay used as survival proof; not a live outage.",
+        }
+        for pid, name, label in HISTORICAL_STRESS_PROOFS
+    ]
+
+    def _src(block: Optional[Mapping[str, Any]], simulated_words: Tuple[str, ...]) -> Dict[str, Any]:
+        src = str((block or {}).get("source") or "unknown")
+        sim = any(w in src for w in simulated_words)
+        return {"source": src, "data_origin": "offline_sample" if sim else "local_verified", "is_simulated": sim}
+
+    provenance = {
+        "pnl_waterfall": _src(pnl_waterfall, ("sample", "default")),
+        "liquidation_clusters": _src(liquidation_clusters, ("sample", "model")),
+        "go_live": {
+            "source": str(go_live.get("source") or "unknown"),
+            "data_origin": "local_verified" if go_live.get("source") == "apex.ops_go_live" else "offline_sample",
+            "is_simulated": go_live.get("source") != "apex.ops_go_live",
+        },
+    }
+    blocking = sum(1 for r in live_active if r["blocking"] or r["status"] == "BLOCK")
+    return _json_safe(
+        {
+            "schema": ALERT_TRIAGE_SCHEMA,
+            "live_active": live_active,
+            "live_active_count": len(live_active),
+            "live_blocking_count": blocking,
+            "pending_checks": pending_gate_ids,
+            "pending_background_audit": bool(pending_gate_ids),
+            "governance_locks": governance,
+            "governance_lock_count": len(governance),
+            "simulated_stress_proofs": proofs,
+            "simulated_stress_proof_count": len(proofs),
+            "simulated_counted_as_live": False,
+            "data_provenance": provenance,
+            "plain_english": (
+                f"{len(live_active)} live gate alert(s) ({blocking} blocking); {len(proofs)} historical crisis replays "
+                "(COVID, Luna, FTX) are simulated survival proofs and never count as live outages."
+                + (" Static audit still computing in the background." if pending_gate_ids else "")
+            ),
+        }
+    )
+
+
 # --------------------------------------------------------------------------- unified snapshot builder
 def build_war_room_snapshot(
     root: Optional[Union[Path, str]] = None,
     *,
     now_utc: Optional[datetime] = None,
+    cold_budget_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Build the complete JSON-safe War-Room snapshot for APEX Terminal Frontier UI #4.
 
-    Strictly read-only, offline, pure stdlib, zero network calls, zero secret reads.
+    Strictly read-only, offline, pure stdlib, zero network calls, zero secret reads. ``cold_budget_s`` is optional:
+    see :func:`load_go_live_mission_control` (default is to block until the static audit has been computed once).
     """
     base = Path(root) if root is not None else Path(".")
     now = now_utc or datetime.now(timezone.utc)
@@ -968,8 +1433,14 @@ def build_war_room_snapshot(
 
     pnl_waterfall = _load_pnl_waterfall(base)
     ai_council = build_ai_council_status()
-    go_live = load_go_live_mission_control(base, now_utc=now)
+    go_live = load_go_live_mission_control(base, now_utc=now, cold_budget_s=cold_budget_s)
     liquidation_clusters = build_liquidation_clusters()
+    triage = build_alert_triage_summary(go_live, pnl_waterfall=pnl_waterfall, liquidation_clusters=liquidation_clusters)
+    prov = triage["data_provenance"]
+    pnl_waterfall = {**pnl_waterfall, "is_simulated": prov["pnl_waterfall"]["is_simulated"],
+                     "data_origin": prov["pnl_waterfall"]["data_origin"]}
+    liquidation_clusters = {**liquidation_clusters, "is_simulated": prov["liquidation_clusters"]["is_simulated"],
+                            "data_origin": prov["liquidation_clusters"]["data_origin"]}
 
     return _json_safe(
         {
@@ -983,5 +1454,6 @@ def build_war_room_snapshot(
             "ai_council": ai_council,
             "go_live": go_live,
             "liquidation_clusters": liquidation_clusters,
+            "alert_triage_summary": triage,
         }
     )

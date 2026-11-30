@@ -28,13 +28,23 @@ ARCHITECTURAL & SAFETY SPECIFICATION (docs/GROUND_TRUTH.md §0, §2, §5, §6)
    - ``_BRIDGE_CACHE`` (guarded by ``_BRIDGE_LOCK``) caches deterministic offline
      model bridges keyed by ``(name, id(mod), id(fn))`` and ALWAYS returns
      ``copy.deepcopy`` so repeat calls return in <30ms while monkeypatching in
-     unit tests invalidates cache entries automatically.
+     unit tests invalidates cache entries automatically. Wave 40-K: concurrent first
+     callers share one computation (single-flight) instead of racing the same simulation.
+
+4. Live Weather / Polymarket / Kalshi Feeds (Wave 40-K, additive)
+   - ``weather_markets_feed`` and ``prediction_venues_feed`` summarize ``state/weather_markets.json`` and
+     ``state/prediction_arb.json`` (+ optional ``prediction_weather_live_edge.json``): canonical-hash verified, parsed once
+     per ``(mtime_ns, size)``, origin taken from the snapshot itself or the hash-verified provenance sidecar bound to the
+     exact bytes written, with ``data_origin`` / ``is_simulated`` / ``is_stale`` / ``age_s``. Absent files read
+     ``NOT YET WRITTEN``; nothing is fabricated and only ids, venue names and Decimal strings are exposed.
 ================================================================================
 """
 from __future__ import annotations
 
 import copy
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+import hashlib
 import importlib
 import json
 import math
@@ -92,15 +102,27 @@ def clear_bridge_cache() -> None:
         _BRIDGE_CACHE.clear()
 
 
+_BRIDGE_KEY_LOCKS: Dict[Tuple[str, int, int], threading.Lock] = {}
+
+
 def _bridge_memo(name: str, mod: Any, fn: Any, compute: Callable[[], Any]) -> Any:
-    """Thread-safe memoization keyed by ``(name, id(mod), id(fn))`` returning deep copies."""
+    """Thread-safe, single-flight memoization keyed by ``(name, id(mod), id(fn))`` returning deep copies.
+
+    Wave 40-K: the boot-time warm-up thread and the first web request used to run the same deterministic bridge twice in
+    parallel; concurrent callers now share one computation (``_BRIDGE_CACHE`` keys are unchanged).
+    """
     key = (str(name), id(mod), id(fn))
     with _BRIDGE_LOCK:
         if key in _BRIDGE_CACHE:
             return copy.deepcopy(_BRIDGE_CACHE[key])
-    result = _sanitize_json(compute())
-    with _BRIDGE_LOCK:
-        _BRIDGE_CACHE[key] = copy.deepcopy(result)
+        key_lock = _BRIDGE_KEY_LOCKS.setdefault(key, threading.Lock())
+    with key_lock:
+        with _BRIDGE_LOCK:
+            if key in _BRIDGE_CACHE:
+                return copy.deepcopy(_BRIDGE_CACHE[key])
+        result = _sanitize_json(compute())
+        with _BRIDGE_LOCK:
+            _BRIDGE_CACHE[key] = copy.deepcopy(result)
     return copy.deepcopy(result)
 
 
@@ -2743,6 +2765,403 @@ def _build_risk_regime_predictions(prime_bundle: Mapping[str, Any], as_of_utc: s
 # ---------------------------------------------------------------------------
 # Public Entry Point
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Wave 40-K: Live Weather, Polymarket & Kalshi Feeds (verified, provenance-tagged, viewer-safe)
+# ---------------------------------------------------------------------------
+WEATHER_FEED_SCHEMA: str = "apex.predictions.weather_feed.v1"
+VENUES_FEED_SCHEMA: str = "apex.predictions.venues_feed.v1"
+PROVENANCE_SIDECAR_FILE: str = "intel_snapshot_provenance.json"
+PROVENANCE_SIDECAR_SCHEMA: str = "apex.intel_snapshot_provenance.v1"
+FEED_STALE_AFTER_S: float = 900.0
+FEED_CLOCK_SKEW_TOLERANCE_S: float = 5.0
+ORIGIN_LIVE_PUBLIC: str = "live_public"
+ORIGIN_LOCAL_VERIFIED: str = "local_verified"
+ORIGIN_OFFLINE_SAMPLE: str = "offline_sample"
+ORIGIN_UNKNOWN: str = "unknown"
+_ORIGIN_SAMPLE_WORDS = frozenset({"offline_sample", "offline_fixture", "sample", "fixture", "simulated", "synthetic"})
+_ORIGIN_LIVE_WORDS = frozenset({"live_public", "live"})
+_ORIGIN_LOCAL_WORDS = frozenset({"local_verified", "local"})
+_ORIGIN_SAVED_WORDS = frozenset({"saved_producer", "saved", "producer"})
+# A saved-producer file for one of these feeds was written by a live public recorder (same rule as apex.app.data).
+_LIVE_PRODUCER_FEEDS = frozenset({"weather_markets"})
+_HEX64_FULL_RE = re.compile(r"^[0-9a-f]{64}$")
+_WEATHER_FILE_CANDIDATES: Tuple[str, ...] = ("weather_markets.json", "paper/weather_markets.json")
+_VENUE_IDS: Tuple[str, ...] = ("polymarket", "kalshi")
+_JSON_CACHE_MAX = 32
+_JSON_CACHE_LOCK = threading.Lock()
+_JSON_CACHE: Dict[str, Tuple[Tuple[int, int], Optional[Dict[str, Any]], str, Optional[bool]]] = {}
+
+
+def clear_feed_cache() -> None:
+    """Drop every cached snapshot parse (tests / explicit operator refresh)."""
+    with _JSON_CACHE_LOCK:
+        _JSON_CACHE.clear()
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def _read_verified_snapshot(path: Path, root: Path) -> Optional[Tuple[Dict[str, Any], str, Optional[bool], float]]:
+    """Parse one non-secret state snapshot, cached on ``(mtime_ns, size)``.
+
+    Returns ``(obj, wire_sha256, hash_verified, mtime_s)`` or ``None`` when absent/unreadable/secret/outside root.
+    ``hash_verified`` is ``True``/``False`` against the snapshot's own canonical ``snapshot_sha256``, ``None`` if it has none.
+    """
+    resolved = _safe_resolve_inside(path, root)
+    if resolved is None:
+        return None
+    try:
+        st = resolved.stat()
+    except OSError:
+        return None
+    if st.st_size > MAX_FILE_BYTES:
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    key = str(resolved)
+    with _JSON_CACHE_LOCK:
+        hit = _JSON_CACHE.get(key)
+    if hit is not None and hit[0] == sig:
+        return (hit[1], hit[2], hit[3], st.st_mtime_ns / 1e9) if hit[1] is not None else None
+    obj: Optional[Dict[str, Any]] = None
+    wire = ""
+    verified: Optional[bool] = None
+    try:
+        raw = resolved.read_bytes()
+        wire = hashlib.sha256(raw).hexdigest()
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        if isinstance(parsed, dict):
+            obj = parsed
+            claimed = parsed.get("snapshot_sha256")
+            if isinstance(claimed, str):
+                body = {k: v for k, v in parsed.items() if k != "snapshot_sha256"}
+                try:
+                    verified = hashlib.sha256(_canonical_json(body).encode("utf-8")).hexdigest() == claimed.lower()
+                except (TypeError, ValueError, RecursionError):
+                    verified = False
+    except (OSError, ValueError, RecursionError):
+        obj = None
+    with _JSON_CACHE_LOCK:
+        if len(_JSON_CACHE) >= _JSON_CACHE_MAX:
+            _JSON_CACHE.pop(next(iter(_JSON_CACHE)))
+        _JSON_CACHE[key] = (sig, obj, wire, verified)
+    return (obj, wire, verified, st.st_mtime_ns / 1e9) if obj is not None else None
+
+
+def _normalize_origin(val: Any, feed: str = "") -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    word = val.strip().lower().replace("-", "_")
+    if word in _ORIGIN_SAMPLE_WORDS:
+        return ORIGIN_OFFLINE_SAMPLE
+    if word in _ORIGIN_LIVE_WORDS:
+        return ORIGIN_LIVE_PUBLIC
+    if word in _ORIGIN_LOCAL_WORDS:
+        return ORIGIN_LOCAL_VERIFIED
+    if word in _ORIGIN_SAVED_WORDS:
+        return ORIGIN_LIVE_PUBLIC if feed in _LIVE_PRODUCER_FEEDS else ORIGIN_LOCAL_VERIFIED
+    return None
+
+
+def _load_feed_provenance(state_dir: Path, root: Path) -> Dict[str, Tuple[str, str, str]]:
+    """``feed -> (origin, wire_sha256, file)`` from the hash-verified provenance sidecar; ``{}`` on anything unverifiable.
+
+    Fail-safe: a missing/corrupt/foreign-schema/tampered sidecar yields ``{}`` so no feed is ever *hidden*, and a row is only
+    honoured while the named file still has the exact bytes that were recorded (a file a live producer rewrote later is
+    live evidence again).
+    """
+    side = _read_verified_snapshot(state_dir / PROVENANCE_SIDECAR_FILE, root)
+    if side is None or side[2] is not True or side[0].get("schema") != PROVENANCE_SIDECAR_SCHEMA:
+        return {}
+    feeds = side[0].get("feeds")
+    if not isinstance(feeds, dict):
+        return {}
+    out: Dict[str, Tuple[str, str, str]] = {}
+    for name, row in feeds.items():
+        if not isinstance(row, dict) or not isinstance(row.get("file"), str):
+            continue
+        wire = row.get("wire_sha256")
+        origin = _normalize_origin(row.get("data_origin") or row.get("origin"), str(name))
+        if origin and isinstance(wire, str) and _HEX64_FULL_RE.fullmatch(wire.lower()):
+            out[str(name)] = (origin, wire.lower(), row["file"])
+    return out
+
+
+def _resolve_feed_origin(
+    snap: Mapping[str, Any], provenance: Mapping[str, Tuple[str, str, str]], feed: str, filename: str, wire: str
+) -> str:
+    """live_public | local_verified | offline_sample | unknown: the snapshot's own marker first, then the verified sidecar."""
+    if snap.get("is_sample") is True or snap.get("sample_fixture") is True or snap.get("simulated_stress_fixture") is True:
+        return ORIGIN_OFFLINE_SAMPLE
+    if snap.get("is_simulated") is True:
+        return ORIGIN_OFFLINE_SAMPLE
+    own = _normalize_origin(snap.get("data_origin"), feed)
+    if own is not None:
+        return own
+    row = provenance.get(feed)
+    if row is not None and row[1] == wire and row[2] == filename:
+        return row[0]
+    return ORIGIN_UNKNOWN
+
+
+def _snapshot_epoch_s(snap: Mapping[str, Any], keys: Sequence[str]) -> Optional[float]:
+    for k in keys:
+        v = _finite_float(snap.get(k))
+        if v is not None and 1.0e12 < v < 4.0e12:
+            return v / 1000.0
+    return None
+
+
+def _feed_tags(
+    snap: Mapping[str, Any], origin: str, mtime_s: float, ts_keys: Sequence[str], now_dt: Optional[datetime]
+) -> Dict[str, Any]:
+    """data_origin / is_simulated / is_stale / age_s for one snapshot (stale = real, present and older than its TTL)."""
+    simulated = origin == ORIGIN_OFFLINE_SAMPLE
+    ref_s = _snapshot_epoch_s(snap, ts_keys) or mtime_s
+    age_s: Optional[float] = None
+    skewed = False
+    if now_dt is not None:
+        delta = now_dt.timestamp() - ref_s
+        if delta < -FEED_CLOCK_SKEW_TOLERANCE_S:
+            skewed = True
+        else:
+            age_s = round(max(0.0, delta), 1)
+    stale = skewed or age_s is None or age_s > FEED_STALE_AFTER_S
+    return {
+        "data_origin": origin,
+        "is_simulated": simulated,
+        "is_stale": bool((not simulated) and stale),
+        "age_s": age_s,
+        "stale_after_s": FEED_STALE_AFTER_S,
+        "clock_skew_detected": skewed,
+    }
+
+
+def _dec(val: Any) -> Optional[Decimal]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        d = Decimal(str(val))
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() else None
+
+
+def _dec_str(val: Optional[Decimal], places: int = 2) -> str:
+    if val is None:
+        return "0." + "0" * places if places else "0"
+    return f"{val:.{places}f}"
+
+
+def _feed_status(present: bool, tags: Optional[Mapping[str, Any]], hash_ok: Optional[bool]) -> str:
+    if not present:
+        return "NOT YET WRITTEN"
+    if hash_ok is False:
+        return "UNVERIFIED_SNAPSHOT"
+    if tags is not None and tags.get("is_simulated"):
+        return "SIMULATED_SAMPLE"
+    if tags is not None and tags.get("is_stale"):
+        return "STALE_SNAPSHOT"
+    return "LIVE_SNAPSHOT"
+
+
+def _absent_feed(schema: str, source: str, extra: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "schema": schema,
+        "source": source,
+        "present": False,
+        "status": "NOT YET WRITTEN",
+        "hash_verified": None,
+        "data_origin": ORIGIN_UNKNOWN,
+        "is_simulated": False,
+        "is_stale": False,
+        "age_s": None,
+        "stale_after_s": FEED_STALE_AFTER_S,
+        "clock_skew_detected": False,
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def _venue_of(row: Mapping[str, Any]) -> str:
+    return scrub_text(row.get("venue") or "", max_len=24).strip().lower()
+
+
+def build_weather_markets_feed(root: Path, now_dt: Optional[datetime] = None) -> Dict[str, Any]:
+    """Viewer-safe summary of ``state/weather_markets.json`` (+ optional ``prediction_weather_live_edge.json``)."""
+    state = root / "state"
+    found: Optional[Tuple[str, Tuple[Dict[str, Any], str, Optional[bool], float]]] = None
+    for rel in _WEATHER_FILE_CANDIDATES:
+        res = _read_verified_snapshot(state / rel, root)
+        if res is not None:
+            found = (rel, res)
+            break
+    empty_edge = {"present": False, "status": "NOT YET WRITTEN"}
+    if found is None:
+        return _absent_feed(
+            WEATHER_FEED_SCHEMA, "state/weather_markets.json",
+            {"market_count": 0, "actionable_trade_count": 0, "stations": [], "venue_counts": {v: 0 for v in _VENUE_IDS},
+             "top_trades": [], "live_edge": empty_edge,
+             "plain_english": "Weather-market snapshot not yet written; nothing is fabricated."},
+        )
+    rel, (snap, wire, hash_ok, mtime_s) = found
+    provenance = _load_feed_provenance(state, root)
+    origin = _resolve_feed_origin(snap, provenance, "weather_markets", Path(rel).name, wire)
+    tags = _feed_tags(snap, origin, mtime_s, ("decision_ts_ms", "generated_at_ms", "now_ms"), now_dt)
+    status = _feed_status(True, tags, hash_ok)
+
+    trades = [t for t in (snap.get("actionable_trades") or []) if isinstance(t, dict)]
+    markets = [m for m in (snap.get("markets") or []) if isinstance(m, dict)]
+    venue_counts = {v: 0 for v in _VENUE_IDS}
+    for t in trades:
+        v = _venue_of(t)
+        if v in venue_counts:
+            venue_counts[v] += 1
+    stations = sorted({scrub_text(t.get("station_id") or "", max_len=16) for t in trades if t.get("station_id")})[:16]
+    ranked = sorted(trades, key=lambda t: _dec(t.get("expected_profit_usd")) or Decimal(0), reverse=True)[:5]
+    top_trades = [
+        {
+            "market_id": scrub_text(t.get("market_id") or "", max_len=64),
+            "venue": _venue_of(t),
+            "station_id": scrub_text(t.get("station_id") or "", max_len=16),
+            "side": scrub_text(t.get("side") or "", max_len=16),
+            "net_edge": _dec_str(_dec(t.get("net_edge")), 4),
+            "stake_usd": _dec_str(_dec(t.get("stake_usd")), 2),
+            "expected_profit_usd": _dec_str(_dec(t.get("expected_profit_usd")), 2),
+        }
+        for t in ranked
+    ]
+
+    edge: Dict[str, Any] = dict(empty_edge)
+    edge_res = _read_verified_snapshot(state / "prediction_weather_live_edge.json", root)
+    if edge_res is not None:
+        e_snap, e_wire, e_hash, e_mtime = edge_res
+        e_origin = _resolve_feed_origin(e_snap, provenance, "prediction_weather_live_edge", "prediction_weather_live_edge.json", e_wire)
+        e_tags = _feed_tags(e_snap, e_origin, e_mtime, ("decision_ts_ms", "generated_at_ms", "now_ms"), now_dt)
+        edges = [x for x in (e_snap.get("edges") or e_snap.get("opportunities") or e_snap.get("actionable_trades") or []) if isinstance(x, dict)]
+        edge = {
+            "present": True,
+            "status": _feed_status(True, e_tags, e_hash),
+            "hash_verified": e_hash,
+            "edge_count": len(edges),
+            "data_origin": e_tags["data_origin"],
+            "is_simulated": e_tags["is_simulated"],
+            "is_stale": e_tags["is_stale"],
+            "age_s": e_tags["age_s"],
+        }
+
+    total_stake = _dec(snap.get("total_daily_stake_usd"))
+    cap = _dec(snap.get("per_day_cap_usd"))
+    n_trades = len(trades)
+    return {
+        "schema": WEATHER_FEED_SCHEMA,
+        "source": f"state/{rel}",
+        "present": True,
+        "status": status,
+        "hash_verified": hash_ok,
+        "snapshot_schema": scrub_text(snap.get("schema") or "", max_len=48),
+        **tags,
+        "market_count": max(len(markets), int(_finite_float(snap.get("market_count"), 0.0) or 0)),
+        "actionable_trade_count": n_trades,
+        "stations": stations,
+        "venue_counts": venue_counts,
+        "total_daily_stake_usd": _dec_str(total_stake, 2),
+        "per_day_cap_usd": _dec_str(cap, 2),
+        "top_trades": top_trades,
+        "live_edge": edge,
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "plain_english": (
+            f"{n_trades} paper-shadow weather-market trade(s) across {len(stations)} station(s) "
+            f"({venue_counts['polymarket']} Polymarket, {venue_counts['kalshi']} Kalshi); status {status}."
+        ),
+    }
+
+
+def build_prediction_venues_feed(root: Path, now_dt: Optional[datetime] = None) -> Dict[str, Any]:
+    """Viewer-safe Polymarket / Kalshi arbitrage summary of ``state/prediction_arb.json``."""
+    state = root / "state"
+    res = _read_verified_snapshot(state / "prediction_arb.json", root)
+    zero_venues = {
+        v: {"opportunity_count": 0, "cross_venue_count": 0, "dutch_book_count": 0, "divergence_risk_count": 0,
+            "max_deployable_usd": "0.00", "best_net_edge_bp": "0.00"}
+        for v in _VENUE_IDS
+    }
+    if res is None:
+        return _absent_feed(
+            VENUES_FEED_SCHEMA, "state/prediction_arb.json",
+            {"venues": zero_venues, "opportunity_count_total": 0, "cross_venue_opps": 0, "dutch_book_opps": 0,
+             "event_hedges": 0, "divergence_risk_count": 0, "resolution_divergence_warnings": 0,
+             "best_net_edge_bp": "0.00",
+             "plain_english": "Prediction-market arbitrage snapshot not yet written; nothing is fabricated."},
+        )
+    snap, wire, hash_ok, mtime_s = res
+    provenance = _load_feed_provenance(state, root)
+    origin = _resolve_feed_origin(snap, provenance, "prediction_arb", "prediction_arb.json", wire)
+    tags = _feed_tags(snap, origin, mtime_s, ("now_ms", "decision_ts_ms", "generated_at_ms"), now_dt)
+    status = _feed_status(True, tags, hash_ok)
+
+    cross = [o for o in (snap.get("cross_venue_opps") or []) if isinstance(o, dict)]
+    dutch = [o for o in (snap.get("dutch_book_opps") or []) if isinstance(o, dict)]
+    hedges = [o for o in (snap.get("event_hedges") or []) if isinstance(o, dict)]
+    venues = {v: dict(zero_venues[v]) for v in _VENUE_IDS}
+    best_by_venue: Dict[str, Optional[Decimal]] = {v: None for v in _VENUE_IDS}
+    deploy_by_venue: Dict[str, Decimal] = {v: Decimal(0) for v in _VENUE_IDS}
+    best_all: Optional[Decimal] = None
+    divergence_total = 0
+    for kind_key, opps in (("cross_venue_count", cross), ("dutch_book_count", dutch)):
+        for opp in opps:
+            touched = {_venue_of(leg) for leg in (opp.get("legs") or []) if isinstance(leg, dict)} & set(_VENUE_IDS)
+            edge_bp = _dec(opp.get("net_edge_bp"))
+            deploy = _dec(opp.get("max_deployable_usd")) or Decimal(0)
+            risky = opp.get("resolution_divergence_risk") is True
+            divergence_total += 1 if risky else 0
+            if edge_bp is not None and (best_all is None or edge_bp > best_all):
+                best_all = edge_bp
+            for v in touched:
+                venues[v]["opportunity_count"] += 1
+                venues[v][kind_key] += 1
+                if risky:
+                    venues[v]["divergence_risk_count"] += 1
+                deploy_by_venue[v] += deploy
+                if edge_bp is not None and (best_by_venue[v] is None or edge_bp > best_by_venue[v]):
+                    best_by_venue[v] = edge_bp
+    for v in _VENUE_IDS:
+        venues[v]["max_deployable_usd"] = _dec_str(deploy_by_venue[v], 2)
+        venues[v]["best_net_edge_bp"] = _dec_str(best_by_venue[v], 2)
+    summary = snap.get("summary") if isinstance(snap.get("summary"), dict) else {}
+    warnings = int(_finite_float(summary.get("resolution_divergence_warnings"), 0.0) or 0)
+    total = len(cross) + len(dutch)
+    return {
+        "schema": VENUES_FEED_SCHEMA,
+        "source": "state/prediction_arb.json",
+        "present": True,
+        "status": status,
+        "hash_verified": hash_ok,
+        "snapshot_schema": scrub_text(snap.get("schema") or "", max_len=48),
+        **tags,
+        "venues": venues,
+        "opportunity_count_total": total,
+        "cross_venue_opps": len(cross),
+        "dutch_book_opps": len(dutch),
+        "event_hedges": len(hedges),
+        "divergence_risk_count": max(divergence_total, warnings),
+        "resolution_divergence_warnings": warnings,
+        "best_net_edge_bp": _dec_str(best_all, 2),
+        "summary_status": scrub_text(summary.get("status") or "", max_len=24),
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "plain_english": (
+            f"{total} Polymarket/Kalshi arbitrage opportunit{'y' if total == 1 else 'ies'} "
+            f"({venues['polymarket']['opportunity_count']} Polymarket, {venues['kalshi']['opportunity_count']} Kalshi, "
+            f"{max(divergence_total, warnings)} with resolution-divergence risk); status {status}."
+        ),
+    }
+
+
 def build_predictions_and_performance_payload(
     root: Optional[Path] = None,
     *,
@@ -2929,6 +3348,9 @@ def build_predictions_and_performance_payload(
         "specialist_matrix": specialist_snap,
         "live_forward_engines": live_forward_engines,
         "alpha_predictions": normalized_preds,
+        # Wave 40-K additive, viewer-safe live feed blocks (verified snapshots, provenance-tagged, never fabricated).
+        "weather_markets_feed": build_weather_markets_feed(base_root, now_dt),
+        "prediction_venues_feed": build_prediction_venues_feed(base_root, now_dt),
     }
 
     clean_payload = _sanitize_json(payload)
@@ -2950,7 +3372,10 @@ __all__ = [
     "VALID_PROVENANCES",
     "_BRIDGE_CACHE",
     "build_predictions_and_performance_payload",
+    "build_prediction_venues_feed",
+    "build_weather_markets_feed",
     "clear_bridge_cache",
+    "clear_feed_cache",
     "is_secret_path",
     "scrub_text",
 ]

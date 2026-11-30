@@ -11,15 +11,22 @@ Design & Safety Invariants
 - Strict RFC-8259 JSON safety (``allow_nan=False``): all non-finite floats (NaN/Inf) are rejected.
 - Zero-trust scrubbing: raw 40-hex 0x EVM addresses are shortened to ``0x1234…abcd`` and any
   secret-like tokens/keys passed through external mappings are redacted before return.
+- Wave 40-K (additive): ``global_14_venue_connector`` summarizes the hash-verified
+  ``state/multi_venue_golive_connector.json`` (+ ``zero_cap_4chain_preflight.json``) snapshot and each matrix venue gains a
+  ``live_probe`` block. Both fail closed (tampered / missing / stale snapshots never report venues ready) and expose
+  counts, ids and probe verdicts only: no addresses, env-var names or operator instructions.
 """
 from __future__ import annotations
 
 from datetime import datetime, time as dtime, timezone
+from decimal import Decimal, InvalidOperation
+import hashlib
 import importlib
 import json
 import math
 from pathlib import Path
 import re
+import threading
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
@@ -498,7 +505,14 @@ def _verify_modules(base: Path, rel_paths: Sequence[str]) -> Tuple[List[Dict[str
         try:
             if p.is_file():
                 exists = True
-                line_count = len(p.read_text(encoding="utf-8", errors="replace").splitlines())
+                st = p.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+                cached = _MODULE_LOC_CACHE.get(str(p))
+                if cached is not None and cached[0] == sig:
+                    line_count = cached[1]
+                else:
+                    line_count = len(p.read_text(encoding="utf-8", errors="replace").splitlines())
+                    _MODULE_LOC_CACHE[str(p)] = (sig, line_count)
         except OSError:
             exists = False
             line_count = 0
@@ -656,6 +670,379 @@ def _layer_rank(state: str) -> int:
     return order.get(state, 0)
 
 
+# --------------------------------------------------------------------------- Wave 40-K: live 14-venue global connector
+CONNECTOR_SCHEMA = "apex.venue_connectivity.global_connector.v1"
+CONNECTOR_FILE = "multi_venue_golive_connector.json"
+PREFLIGHT_FILE = "zero_cap_4chain_preflight.json"
+CONNECTOR_STALE_AFTER_S = 21_600.0  # the connector is a slow, probe-driven snapshot (6 h), like the go-live audit feed
+_CLOCK_SKEW_TOLERANCE_S = 5.0
+_ALLOWED_PROBE_TOKENS = frozenset({
+    "PASS", "FAIL", "SKIPPED", "NOT_REQUESTED", "REFUSED_HARD_BLOCKED", "NOT_APPLICABLE_DEMO_ONLY", "NOT_APPLICABLE",
+    "TIMEOUT", "ERROR",
+})
+_GUARD_STATUSES = frozenset({"HARD_BLOCKED", "DEMO_ONLY"})
+# connector venue id -> matrix venue ids that inherit its probe evidence (additive ``live_probe``; no rows are added).
+_CONNECTOR_TO_MATRIX: Dict[str, Tuple[str, ...]] = {
+    "hyperliquid": ("hyperliquid_testnet", "hyperliquid_mainnet"),
+    "binance_usdm": ("binance",),
+    "bybit_v5": ("bybit",),
+    "okx_v5": ("okx",),
+    "deribit": ("deribit",),
+    "hyperevm_atomic": ("hyperevm",),
+    "solana_jito_kamino": ("solana_jito",),
+    "icmarkets_mt5": ("icmarkets",),
+}
+_HTTP_PROBES_BY_CONNECTOR: Dict[str, Tuple[str, ...]] = {
+    "hyperliquid": ("hyperliquid_all_mids",),
+    "binance_usdm": ("binance_spot_ticker",),
+    "bybit_v5": ("bybit_linear_ticker",),
+    "okx_v5": ("okx_swap_ticker",),
+    "deribit": ("deribit_btc_index",),
+    "coinbase_adv": ("coinbase_btc_usd_ticker",),
+    "upbit": ("upbit_krw_btc_ticker",),
+    "polymarket_kalshi": ("polymarket_gamma_markets", "kalshi_markets"),
+}
+_RPC_PROBES_BY_CONNECTOR: Dict[str, Tuple[str, ...]] = {
+    "hyperevm_atomic": ("hyperevm",),
+    "solana_jito_kamino": ("solana",),
+    "sui_atomic_ptb": ("sui",),
+    "evm_flash_mev": ("ethereum", "arbitrum", "base", "optimism"),
+}
+_ISOLATION_MUST_BE_TRUE: Tuple[str, ...] = (
+    "no_apex_live_imports", "no_intafaced_imports_or_hosts", "foreign_planes_refused", "builder_fee_refused",
+)
+_ISOLATION_MUST_BE_FALSE: Tuple[str, ...] = (
+    "holds_customer_funds", "reads_customer_orders", "shares_intafaced_builder_fee_address", "apex_pays_builder_fee",
+)
+
+_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_SNAPSHOT_CACHE: Dict[str, Tuple[Tuple[int, int], Optional[Dict[str, Any]], Optional[bool]]] = {}
+_MODULE_LOC_CACHE: Dict[str, Tuple[Tuple[int, int], int]] = {}
+
+
+def clear_connector_cache() -> None:
+    """Drop cached snapshot parses and module line counts (tests / explicit operator refresh)."""
+    with _SNAPSHOT_CACHE_LOCK:
+        _SNAPSHOT_CACHE.clear()
+        _MODULE_LOC_CACHE.clear()
+
+
+def _is_secret_state_path(path: Path) -> bool:
+    name = path.name.lower()
+    return (
+        name in {"viewers.json", "remote.json", "alerts.json", "run.ps1", "server_key.json"}
+        or name.startswith((".env", "token", "secrets", "credentials"))
+        or name.endswith((".key", ".pem", ".env", ".p12", ".pfx"))
+    )
+
+
+def _read_snapshot(path: Path, root: Path) -> Optional[Tuple[Dict[str, Any], Optional[bool], float]]:
+    """Cached ``(obj, hash_verified, mtime_s)`` for one non-secret state snapshot inside ``root``, else ``None``.
+
+    The cache key is ``(mtime_ns, size)``; ``hash_verified`` checks the snapshot's own canonical ``snapshot_sha256``.
+    """
+    if _is_secret_state_path(path):
+        return None
+    try:
+        if path.is_symlink():
+            return None
+        resolved = path.resolve()
+        resolved.relative_to(root.resolve())
+        st = resolved.stat()
+    except (OSError, ValueError):
+        return None
+    if not resolved.is_file() or st.st_size > 4_000_000:
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    key = str(resolved)
+    with _SNAPSHOT_CACHE_LOCK:
+        hit = _SNAPSHOT_CACHE.get(key)
+    if hit is not None and hit[0] == sig:
+        return (hit[1], hit[2], st.st_mtime_ns / 1e9) if hit[1] is not None else None
+    obj: Optional[Dict[str, Any]] = None
+    verified: Optional[bool] = None
+    try:
+        parsed = json.loads(resolved.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(parsed, dict):
+            obj = parsed
+            claimed = parsed.get("snapshot_sha256")
+            if isinstance(claimed, str):
+                body = {k: v for k, v in parsed.items() if k != "snapshot_sha256"}
+                canon = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+                verified = hashlib.sha256(canon.encode("utf-8")).hexdigest() == claimed.lower()
+    except (OSError, ValueError, RecursionError):
+        obj, verified = None, None
+    with _SNAPSHOT_CACHE_LOCK:
+        if len(_SNAPSHOT_CACHE) >= 16:
+            _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
+        _SNAPSHOT_CACHE[key] = (sig, obj, verified)
+    return (obj, verified, st.st_mtime_ns / 1e9) if obj is not None else None
+
+
+def _probe_token(val: Any) -> str:
+    tok = str(val or "").strip().upper()[:40]
+    return tok if tok in _ALLOWED_PROBE_TOKENS else ("UNKNOWN" if tok else "NOT_REQUESTED")
+
+
+def _dec_or_none(val: Any) -> Optional[Decimal]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        d = Decimal(str(val))
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() else None
+
+
+def _snapshot_age_s(snap: Mapping[str, Any], mtime_s: float, now_dt: datetime, ts_key: str) -> Tuple[Optional[float], bool]:
+    ts = _finite_float(snap.get(ts_key))
+    ref = ts / 1000.0 if ts is not None and 1.0e12 < ts < 4.0e12 else mtime_s
+    delta = now_dt.timestamp() - ref
+    if delta < -_CLOCK_SKEW_TOLERANCE_S:
+        return None, True
+    return round(max(0.0, delta), 1), False
+
+
+def _empty_connector(reason: str, *, present: bool = False, hash_verified: Optional[bool] = None) -> Dict[str, Any]:
+    return {
+        "schema": CONNECTOR_SCHEMA,
+        "source": f"state/{CONNECTOR_FILE}",
+        "present": present,
+        "status": reason,
+        "hash_verified": hash_verified,
+        "data_origin": "unknown",
+        "is_simulated": False,
+        "is_stale": False,
+        "age_s": None,
+        "stale_after_s": CONNECTOR_STALE_AFTER_S,
+        "active_venues_count": 0,
+        "venues_100pct_engineering_ready": 0,
+        "avg_engineering_readiness_pct": "0.00",
+        "public_api_endpoints_passed": 0,
+        "public_api_endpoints_total": 0,
+        "rpc_networks_passed": 0,
+        "rpc_networks_total": 0,
+        "guards_verified": 0,
+        "guards_total": 0,
+        "guards": [],
+        "drift_hard_blocked": False,
+        "mt5_demo_only": False,
+        "three_plane_isolation_verified": False,
+        "only_real_account_connection_remaining": False,
+        "venues_account_connected": 0,
+        "tiers": {},
+        "rollout_order": [],
+        "venues": [],
+        "preflight_4chain": {"present": False, "status": "NOT YET WRITTEN"},
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "plain_english": (
+            "Global 14-venue connector snapshot is not available or not verified; "
+            "no venue is reported connected or ready from it."
+        ),
+    }
+
+
+def _build_preflight_summary(root: Path, now_dt: datetime) -> Dict[str, Any]:
+    res = _read_snapshot(root / "state" / PREFLIGHT_FILE, root)
+    if res is None:
+        return {"present": False, "status": "NOT YET WRITTEN"}
+    snap, hash_ok, mtime_s = res
+    if hash_ok is not True:
+        return {"present": True, "status": "UNVERIFIED_SNAPSHOT", "hash_verified": hash_ok}
+    pre = snap.get("pre_account_summary") if isinstance(snap.get("pre_account_summary"), dict) else {}
+    lock = snap.get("launch_lock") if isinstance(snap.get("launch_lock"), dict) else {}
+    chains = snap.get("chains") if isinstance(snap.get("chains"), dict) else {}
+    age_s, skewed = _snapshot_age_s(snap, mtime_s, now_dt, "generated_at_ms")
+    return {
+        "present": True,
+        "status": "VERIFIED",
+        "hash_verified": True,
+        "age_s": age_s,
+        "is_stale": bool(skewed or age_s is None or age_s > CONNECTOR_STALE_AFTER_S),
+        "chains": sorted(str(k)[:16] for k in chains)[:8],
+        "engineering_checks_passed": _safe_int(pre.get("engineering_checks_passed"), 0),
+        "engineering_checks_total": _safe_int(pre.get("engineering_checks_total"), 0),
+        "engineering_readiness_pct": str(pre.get("engineering_readiness_pct") or "0.00")[:12],
+        "public_rpc_passed": _safe_int(pre.get("public_rpc_passed"), 0),
+        "public_rpc_total": _safe_int(pre.get("public_rpc_total"), 0),
+        "only_account_connection_remaining": pre.get("only_account_connection_remaining") is True,
+        "launch_lock_status": str(lock.get("status") or "UNKNOWN")[:24],
+        "fork_evidence_status": str(snap.get("fork_evidence_status") or "UNKNOWN")[:32],
+    }
+
+
+def build_global_connector(root: Path, now_dt: datetime) -> Dict[str, Any]:
+    """Viewer-safe summary of the hash-verified 14-venue go-live connector snapshot (no addresses, env names or secrets)."""
+    res = _read_snapshot(root / "state" / CONNECTOR_FILE, root)
+    if res is None:
+        return _empty_connector("NOT YET WRITTEN")
+    snap, hash_ok, mtime_s = res
+    if hash_ok is not True:
+        return _empty_connector("UNVERIFIED_SNAPSHOT", present=True, hash_verified=hash_ok)
+
+    rows = [r for r in (snap.get("venues") or []) if isinstance(r, dict)]
+    guards = [g for g in (snap.get("guards") or []) if isinstance(g, dict)]
+    probe = snap.get("probe") if isinstance(snap.get("probe"), dict) else {}
+    http = probe.get("http_endpoints") if isinstance(probe.get("http_endpoints"), dict) else {}
+    rpc = probe.get("rpc_networks") if isinstance(probe.get("rpc_networks"), dict) else {}
+    summary = snap.get("summary") if isinstance(snap.get("summary"), dict) else {}
+    isolation = snap.get("three_plane_isolation") if isinstance(snap.get("three_plane_isolation"), dict) else {}
+
+    venue_rows: List[Dict[str, Any]] = []
+    ready = 0
+    readiness_vals: List[Decimal] = []
+    for r in rows:
+        pct = _dec_or_none(r.get("engineering_readiness_pct"))
+        if pct is not None:
+            readiness_vals.append(pct)
+        if pct is not None and pct >= Decimal(100):
+            ready += 1
+        vid = str(r.get("venue_id") or "")[:40]
+        venue_rows.append({
+            "venue_id": vid,
+            "display_name": str(r.get("display_name") or vid)[:80],
+            "tier": _safe_int(r.get("tier"), 0) or None,
+            "status": str(r.get("status") or "UNKNOWN")[:24],
+            "engineering_readiness_pct": f"{pct:.2f}" if pct is not None else None,
+            "public_api_probe": _probe_token(r.get("public_api_probe")),
+            "account_connected": r.get("account_connected") is True,
+        })
+    active = [v for v in venue_rows if v["status"] == "ACTIVE"]
+    avg = (sum(readiness_vals) / Decimal(len(readiness_vals))) if readiness_vals else Decimal(0)
+
+    guard_rows: List[Dict[str, Any]] = []
+    for g in guards:
+        status = str(g.get("status") or "UNKNOWN")[:24]
+        guard_rows.append({
+            "venue_id": str(g.get("venue_id") or "")[:40],
+            "display_name": str(g.get("display_name") or "")[:80],
+            "status": status,
+            "venue_kind": str(g.get("venue_kind") or "")[:24],
+            "guard_verified": g.get("guard_verified") is True and status in _GUARD_STATUSES,
+            "public_api_probe": _probe_token(g.get("public_api_probe")),
+            "account_connected": g.get("account_connected") is True,
+        })
+    drift_ok = any(g["venue_id"] == "drift" and g["status"] == "HARD_BLOCKED" and g["guard_verified"] for g in guard_rows)
+    mt5_ok = any(g["venue_id"] == "icmarkets_mt5" and g["status"] == "DEMO_ONLY" and g["guard_verified"] for g in guard_rows)
+    drift_breach = any(g["venue_id"] == "drift" and g["status"] != "HARD_BLOCKED" for g in guard_rows) or any(
+        v["venue_id"] == "drift" for v in venue_rows
+    )
+
+    isolation_ok = (
+        isolation.get("verified") is True
+        and all(isolation.get(k) is True for k in _ISOLATION_MUST_BE_TRUE)
+        and all(isolation.get(k) is False for k in _ISOLATION_MUST_BE_FALSE)
+    )
+    http_pass = sum(1 for v in http.values() if _probe_token(v) == "PASS")
+    rpc_pass = sum(1 for v in rpc.values() if _probe_token(v) == "PASS")
+    connected = sum(1 for v in venue_rows if v["account_connected"])
+    age_s, skewed = _snapshot_age_s(snap, mtime_s, now_dt, "generated_at_ms")
+    stale = bool(skewed or age_s is None or age_s > CONNECTOR_STALE_AFTER_S)
+    origin = "offline_sample" if (snap.get("is_sample") is True or snap.get("sample_fixture") is True) else "local_verified"
+    only_account_left = (
+        summary.get("only_real_account_connection_remaining") is True
+        and bool(active)
+        and ready == len(active)
+        and connected == 0
+    )
+    tiers: Dict[str, List[str]] = {}
+    raw_tiers = summary.get("tiers") if isinstance(summary.get("tiers"), dict) else {}
+    for tier_key, ids in raw_tiers.items():
+        if isinstance(ids, list):
+            tiers[str(tier_key)[:4]] = [str(i)[:40] for i in ids][:16]
+    rollout = [str(i)[:40] for i in (summary.get("rollout_order") or []) if isinstance(i, str)][:24]
+    status = "GUARD_BREACH" if drift_breach else ("VERIFIED_STALE" if stale else "VERIFIED")
+
+    for r in venue_rows:  # matrix-facing evidence per connector venue
+        vid = r["venue_id"]
+        r["endpoint_probes"] = {k: _probe_token(http.get(k)) for k in _HTTP_PROBES_BY_CONNECTOR.get(vid, ()) if k in http}
+        r["rpc_probes"] = {k: _probe_token(rpc.get(k)) for k in _RPC_PROBES_BY_CONNECTOR.get(vid, ()) if k in rpc}
+
+    return {
+        "schema": CONNECTOR_SCHEMA,
+        "source": f"state/{CONNECTOR_FILE}",
+        "present": True,
+        "status": status,
+        "hash_verified": True,
+        "data_origin": origin,
+        "is_simulated": origin == "offline_sample",
+        "is_stale": stale and origin != "offline_sample",
+        "age_s": age_s,
+        "stale_after_s": CONNECTOR_STALE_AFTER_S,
+        "active_venues_count": len(active),
+        "venues_100pct_engineering_ready": ready,
+        "avg_engineering_readiness_pct": f"{avg:.2f}",
+        "public_api_endpoints_passed": http_pass + rpc_pass,
+        "public_api_endpoints_total": len(http) + len(rpc),
+        "http_endpoints_passed": http_pass,
+        "http_endpoints_total": len(http),
+        "rpc_networks_passed": rpc_pass,
+        "rpc_networks_total": len(rpc),
+        "guards_verified": sum(1 for g in guard_rows if g["guard_verified"]),
+        "guards_total": len(guard_rows),
+        "guards": guard_rows,
+        "drift_hard_blocked": bool(drift_ok and not drift_breach),
+        "mt5_demo_only": mt5_ok,
+        "three_plane_isolation_verified": isolation_ok,
+        "only_real_account_connection_remaining": only_account_left,
+        "venues_account_connected": connected,
+        "tiers": tiers,
+        "rollout_order": rollout,
+        "venues": venue_rows,
+        "preflight_4chain": _build_preflight_summary(root, now_dt),
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "plain_english": (
+            f"{len(active)} active venues, {ready} at 100% engineering readiness; "
+            f"{http_pass + rpc_pass}/{len(http) + len(rpc)} public API endpoints PASS; "
+            f"guards {sum(1 for g in guard_rows if g['guard_verified'])}/{len(guard_rows)} verified "
+            f"(Drift hard-blocked: {'yes' if drift_ok and not drift_breach else 'NO'}, MT5 demo-only: {'yes' if mt5_ok else 'NO'}); "
+            f"{'only the real-account connection remains' if only_account_left else 'engineering items remain open'}."
+        ),
+    }
+
+
+def _live_probe_for(connector: Mapping[str, Any], matrix_id: str) -> Dict[str, Any]:
+    """Additive per-venue ``live_probe`` block merged onto the existing matrix row (never changes existing keys)."""
+    if not connector.get("present") or connector.get("hash_verified") is not True:
+        return {"present": False, "status": str(connector.get("status") or "NOT YET WRITTEN")}
+    for row in connector.get("venues") or []:
+        if matrix_id in _CONNECTOR_TO_MATRIX.get(row["venue_id"], ()):
+            return {
+                "present": True,
+                "status": str(row["status"]),
+                "snapshot_state": "STALE_SNAPSHOT" if connector.get("is_stale") else "VERIFIED",
+                "connector_venue_id": row["venue_id"],
+                "tier": row["tier"],
+                "engineering_readiness_pct": row["engineering_readiness_pct"],
+                "public_api_probe": row["public_api_probe"],
+                "endpoint_probes": dict(row.get("endpoint_probes") or {}),
+                "rpc_probes": dict(row.get("rpc_probes") or {}),
+                "account_connected": row["account_connected"],
+                "is_stale": bool(connector.get("is_stale")),
+                "age_s": connector.get("age_s"),
+            }
+    for g in connector.get("guards") or []:
+        if matrix_id in _CONNECTOR_TO_MATRIX.get(g["venue_id"], ()):
+            return {
+                "present": True,
+                "status": g["status"],
+                "snapshot_state": "STALE_SNAPSHOT" if connector.get("is_stale") else "VERIFIED",
+                "connector_venue_id": g["venue_id"],
+                "tier": None,
+                "engineering_readiness_pct": None,
+                "public_api_probe": g["public_api_probe"],
+                "endpoint_probes": {},
+                "rpc_probes": {},
+                "account_connected": g["account_connected"],
+                "guard_verified": g["guard_verified"],
+                "is_stale": bool(connector.get("is_stale")),
+                "age_s": connector.get("age_s"),
+            }
+    return {"present": False, "status": "NO_CONNECTOR_ROW"}
+
+
 def build_venue_connectivity_payload(
     root: Optional[Path] = None,
     cross_venue_matrix: Optional[Mapping[str, Any]] = None,
@@ -744,6 +1131,9 @@ def build_venue_connectivity_payload(
 
     tn_stops = _extract_resting_stops(stops_data, "testnet")
     mn_stops = _extract_resting_stops(stops_data, "mainnet")
+
+    # Wave 40-K: hash-verified live 14-venue connector snapshot (additive; the 11-venue matrix below is unchanged).
+    global_connector = build_global_connector(base, now_dt)
 
     venues_out: List[Dict[str, Any]] = []
     unique_module_loc: Dict[str, int] = {}
@@ -1112,6 +1502,7 @@ def build_venue_connectivity_payload(
             "next_promotion_step": spec["next_promotion_step"],
             "deep_link": spec["deep_link"],
             "live_order_capable": live_order_capable,
+            "live_probe": _live_probe_for(global_connector, vid),
         }
         venues_out.append(venue_entry)
 
@@ -1190,5 +1581,6 @@ def build_venue_connectivity_payload(
         "venues": venues_out,
         "summary": summary,
         "constellation_overlay": constellation_overlay,
+        "global_14_venue_connector": global_connector,
     }
     return _scrub_value(payload)
