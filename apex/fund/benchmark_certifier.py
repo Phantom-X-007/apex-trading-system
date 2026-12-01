@@ -106,6 +106,8 @@ PILLAR_ORDER: Tuple[str, ...] = (
     "cryptographic_auditability",
 )
 
+PILLAR_STATUSES: Tuple[str, ...] = ("PASS", "CONDITIONAL", "FAIL")
+
 PILLAR_NAMES: Dict[str, str] = {
     "causal_integrity": "Causal Integrity",
     "execution_cost_resilience": "Execution Cost Resilience (1x/2x/3x)",
@@ -1827,7 +1829,7 @@ def certify_strategy_or_stack(
     p5_cond_cap = False
 
     covered_canonical = [cid for cid in CANONICAL_CRISIS_SCENARIOS if cid in inp.crisis_drawdowns]
-    missing_canonical = [cid for cid in CANONICAL_CRISIS_SCENARIOS if cid not in inp.crisis_drawdowns]
+    uncovered_canonical = [cid for cid in CANONICAL_CRISIS_SCENARIOS if cid not in inp.crisis_drawdowns]
     total_canonical = len(CANONICAL_CRISIS_SCENARIOS)
 
     survived_count = 0
@@ -1845,9 +1847,9 @@ def certify_strategy_or_stack(
         else:
             p5_findings.append(f"Severe crisis drawdown in {cid}: loss={loss:.2%} (35%-50%)")
 
-    if missing_canonical:
+    if uncovered_canonical:
         p5_cond_cap = True
-        msg = f"Incomplete 7-crisis stress coverage ({len(covered_canonical)}/{total_canonical} covered; missing {len(missing_canonical)})"
+        msg = f"Incomplete 7-crisis stress coverage ({len(covered_canonical)}/{total_canonical} covered; uncovered {len(uncovered_canonical)})"
         p5_findings.append(msg)
         conditional_cap_reasons.append(msg)
 
@@ -1880,7 +1882,10 @@ def certify_strategy_or_stack(
             "survived_scenarios": survived_count,
             "insolvency_scenarios": insolvency_count,
             "worst_crisis_drawdown": _clean_round(worst_crisis_dd, 6),
-            "missing_scenarios": missing_canonical,
+            # Wave 46-B: named for what it is (an empty list means full 7/7 coverage), so a dashboard never
+            # mistakes complete coverage for a "MISSING" field; the coverage status states it in one token.
+            "uncovered_crisis_scenarios": uncovered_canonical,
+            "crisis_coverage_status": "COMPLETE" if not uncovered_canonical else "INCOMPLETE",
         },
         findings=p5_findings,
     )
@@ -2492,6 +2497,40 @@ def _flagship_preview_inputs(as_of_utc: str) -> Tuple[StrategyBenchmarkInput, ..
     return (hl_core_inp, stack_core_inp, stack_combo_inp, all_weather_inp, prime_v3_inp)
 
 
+def audit_pillar_completeness(pillar_scores: Sequence[Any]) -> Dict[str, Any]:
+    """Wave 46-B: prove every one of the 10 pillars is present and scored with a known status.
+
+    Read-only. It never changes a score, a status, a grade or a threshold: a failing pillar stays ``FAIL``.
+    ``all_pillars_scored`` is False when a pillar is absent, duplicated or carries an unknown status.
+    """
+    counts: Dict[str, int] = {st: 0 for st in PILLAR_STATUSES}
+    seen: List[str] = []
+    unknown: List[str] = []
+    for item in pillar_scores or ():
+        data = item.to_dict() if isinstance(item, PillarScore) else item
+        if not isinstance(data, Mapping):
+            unknown.append("UNPARSEABLE_PILLAR")
+            continue
+        pid = str(data.get("pillar_id") or "")
+        status = str(data.get("status") or "")
+        seen.append(pid)
+        if status in counts:
+            counts[status] += 1
+        else:
+            unknown.append(pid or "UNNAMED_PILLAR")
+    absent = [pid for pid in PILLAR_ORDER if pid not in seen]
+    duplicated = sorted({pid for pid in seen if seen.count(pid) > 1})
+    return {
+        "pillars_expected": len(PILLAR_ORDER),
+        "pillars_present": len([pid for pid in seen if pid in PILLAR_ORDER]),
+        "status_counts": counts,
+        "absent_pillars": absent,
+        "duplicated_pillars": duplicated,
+        "unknown_status_pillars": unknown,
+        "all_pillars_scored": not absent and not duplicated and not unknown,
+    }
+
+
 def build_benchmark_dashboard_payload(as_of_utc: str = "2026-11-22T00:00:00Z") -> Dict[str, Any]:
     """Return a clean UI-ready RFC-8259 summary of APEX's 5 flagship stacks.
 
@@ -2547,6 +2586,7 @@ def build_benchmark_dashboard_payload(as_of_utc: str = "2026-11-22T00:00:00Z") -
             "certificate_sha256": report.certificate_sha256,
             "certificate_report": report.to_dict(),
         }
+        stack_card["pillar_audit"] = audit_pillar_completeness(stack_card["pillar_scores"])
         stacks_payload.append(stack_card)
         summary_table.append(
             {
@@ -3122,6 +3162,7 @@ __all__ = [
     "FLAGSHIP_STACK_IDS",
     "PILLAR_NAMES",
     "PILLAR_ORDER",
+    "PILLAR_STATUSES",
     "PILLAR_WEIGHTS",
     "PREVIEW_MODE_TAG",
     "CapacityPoint",
@@ -3132,6 +3173,7 @@ __all__ = [
     "PillarScore",
     "StrategyBenchmarkInput",
     "TailMetrics",
+    "audit_pillar_completeness",
     "build_benchmark_dashboard_payload",
     "certify_strategy_or_stack",
     "check_causal_invariance",

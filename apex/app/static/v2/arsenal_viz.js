@@ -1045,6 +1045,7 @@
         causalAudit: retStr,
         honestStatus: String(st.honest_status || (st.testnet ? "PROVEN CORE / TESTNET" : "PAPER SHADOW")),
         isProvenCore: true,
+        isArchived: ARCHIVED_STATUS_RE.test(String(st.honest_status || "")),
       });
     }
 
@@ -1080,6 +1081,9 @@
         causalAudit: fwdText,
         honestStatus: String(s.honest_status || "PAPER SHADOW"),
         isProvenCore: true,
+        testedStatus: String(s.tested || "none").toLowerCase(),
+        /* a registered study that failed stays visible under "All engines incl. archived", never deleted */
+        isArchived: String(s.tested || "").toLowerCase() === "failed" || ARCHIVED_STATUS_RE.test(String(s.honest_status || "")),
       });
     }
 
@@ -1117,17 +1121,38 @@
         honestStatus: String(f.honest_status || f.deployment_posture || "PAPER_SHADOW_ONLY"),
         realPcPerf: f.real_pc_perf && typeof f.real_pc_perf === "object" ? f.real_pc_perf : null,
         isProvenCore: false,
+        isArchived: ARCHIVED_STATUS_RE.test(String(f.honest_status || "") + " " + String(f.deployment_posture || "")),
       });
     }
 
     return rows;
   }
 
-  function filterArsenalRows(rows, category, search, activeOnly) {
+  /* Wave 46-B engine scope: "launch" (Active & Launch-Ready, the default view) hides archived rows (recorded
+     failed studies, retired or closed modules); "all" shows every engine incl. archived. An omitted scope keeps
+     the pre-46-B behaviour (everything) for external callers of filterArsenalRows. */
+  const ARCHIVED_STATUS_RE = /ARCHIV|RETIRED|CLOSED_FAILED|DEPRECATED|DECOMMISSION/i;
+  const ENGINE_SCOPES = Object.freeze(["launch", "all"]);
+
+  function normEngineScope(v) {
+    return String(v === undefined || v === null ? "" : v).trim().toLowerCase() === "all" ? "all" : "launch";
+  }
+
+  function countArchivedRows(rows) {
+    let n = 0;
+    for (let i = 0; i < (rows || []).length; i++) {
+      if (rows[i] && rows[i].isArchived === true) n += 1;
+    }
+    return n;
+  }
+
+  function filterArsenalRows(rows, category, search, activeOnly, scope) {
     const cat = String(category || "ALL").toUpperCase();
     const q = String(search || "").trim().toLowerCase();
     const onlyActive = activeOnly === true;
+    const launchOnly = scope !== undefined && scope !== null && normEngineScope(scope) === "launch";
     return rows.filter(function (row) {
+      if (launchOnly && row.isArchived === true) return false;
       if (cat !== "ALL" && row.category !== cat) return false;
       if (onlyActive) {
         const hasRealPc = !!(row.realPcPerf && toFinite(row.realPcPerf.active_bars, 0) > 0);
@@ -1290,11 +1315,13 @@
     const leader = arsenalLeader(payload, rows);
     const q = String(st.search || "").trim();
     const cat = String(st.category || "ALL").toUpperCase();
-    const filterOn = q !== "" || cat !== "ALL" || st.activeOnly === true;
+    const scopeHides = normEngineScope(st.engineScope) === "launch" && countArchivedRows(rows) > 0;
+    const filterOn = q !== "" || cat !== "ALL" || st.activeOnly === true || scopeHides;
     const filterParts = [];
     if (q) filterParts.push("search");
     if (cat !== "ALL") filterParts.push("category");
     if (st.activeOnly === true) filterParts.push("active real-PC");
+    if (scopeHides) filterParts.push("launch-ready scope");
     const kpis =
       fosKpi(
         "Total engines",
@@ -1635,6 +1662,68 @@
     );
   }
 
+  /* Wave 46-B: every pillar shows PASS / CONDITIONAL / FAIL from the certifier; an absent status is "UNSCORED",
+     never a silent "OK" and never a broken placeholder. */
+  const PILLAR_STATUS_SET = Object.freeze(["PASS", "CONDITIONAL", "FAIL"]);
+
+  function pillarStatusLabel(status) {
+    const s = String(status === undefined || status === null ? "" : status).trim().toUpperCase();
+    return PILLAR_STATUS_SET.indexOf(s) !== -1 ? s : "UNSCORED";
+  }
+
+  function pillarStatusColor(label, T) {
+    if (label === "PASS") return "var(--up," + T.up + ")";
+    if (label === "CONDITIONAL") return "var(--warn," + T.warn + ")";
+    if (label === "FAIL") return "var(--down," + T.down + ")";
+    return "var(--muted," + T.muted + ")";
+  }
+
+  function certPillarAudit(selected) {
+    const sel = selected && typeof selected === "object" ? selected : {};
+    const pillars = Array.isArray(sel.pillar_scores) ? sel.pillar_scores.filter(function (x) { return x && typeof x === "object"; }) : [];
+    const audit = sel.pillar_audit && typeof sel.pillar_audit === "object" ? sel.pillar_audit : null;
+    const expected = audit && Number.isFinite(toFinite(audit.pillars_expected, NaN)) ? toFinite(audit.pillars_expected, 10) : 10;
+    const counts = { PASS: 0, CONDITIONAL: 0, FAIL: 0, UNSCORED: 0 };
+    let crisis = null;
+    for (let i = 0; i < pillars.length; i++) {
+      counts[pillarStatusLabel(pillars[i].status)] += 1;
+      if (String(pillars[i].pillar_id || "") === "crisis_shock_survival") crisis = pillars[i];
+    }
+    const scored = counts.PASS + counts.CONDITIONAL + counts.FAIL;
+    const notScored = Math.max(0, expected - scored - counts.UNSCORED);
+    const cm = crisis && crisis.metrics && typeof crisis.metrics === "object" ? crisis.metrics : null;
+    /* pre-46-B certificates named the uncovered-crisis list "missing_scenarios"; both spellings are read */
+    const uncovered = cm ? (Array.isArray(cm.uncovered_crisis_scenarios) ? cm.uncovered_crisis_scenarios : (Array.isArray(cm.missing_scenarios) ? cm.missing_scenarios : [])) : [];
+    return {
+      expected: expected,
+      scored: scored,
+      notScored: notScored,
+      counts: counts,
+      crisisCovered: cm && Number.isFinite(toFinite(cm.covered_scenarios, NaN)) ? toFinite(cm.covered_scenarios, 0) : null,
+      crisisTotal: cm && Number.isFinite(toFinite(cm.total_canonical_scenarios, NaN)) ? toFinite(cm.total_canonical_scenarios, 0) : null,
+      crisisUncovered: uncovered.length,
+      allScored: scored >= expected && counts.UNSCORED === 0 && (!audit || audit.all_pillars_scored !== false),
+    };
+  }
+
+  function renderPillarAuditHtml(selected, T) {
+    const a = certPillarAudit(selected);
+    const crisisTxt = a.crisisCovered !== null && a.crisisTotal !== null
+      ? "CRISES " + fmtInt(a.crisisCovered) + "/" + fmtInt(a.crisisTotal) + " COVERED"
+      : "CRISIS COVERAGE NOT REPORTED";
+    const unscored = a.notScored + a.counts.UNSCORED;
+    return (
+      '<div data-ar-pillar-audit="' + (a.allScored ? "complete" : "incomplete") + '" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;width:100%;">' +
+        pill(fmtInt(a.scored) + "/" + fmtInt(a.expected) + " PILLARS SCORED", a.allScored ? "ok" : "warn", T) +
+        pill(fmtInt(a.counts.PASS) + " PASS", "ok", T) +
+        pill(fmtInt(a.counts.CONDITIONAL) + " CONDITIONAL", a.counts.CONDITIONAL ? "warn" : "muted", T) +
+        pill(fmtInt(a.counts.FAIL) + " FAIL", a.counts.FAIL ? "bad" : "muted", T) +
+        (unscored > 0 ? pill(fmtInt(unscored) + " NOT SCORED", "warn", T) : "") +
+        pill(crisisTxt, a.crisisUncovered === 0 && a.crisisCovered !== null ? "ok" : "warn", T) +
+      "</div>"
+    );
+  }
+
   function renderBenchmarkCertSection(payload, state, T) {
     const cert = payload.benchmark_cert && typeof payload.benchmark_cert === "object" ? payload.benchmark_cert : {};
     const stacks = Array.isArray(cert.stacks) ? cert.stacks : [];
@@ -1707,7 +1796,8 @@
             "</div>" +
             '<div class="mono" style="font-size:10px;color:var(--muted,' + T.muted + ');display:flex;justify-content:space-between;">' +
               "<span>Wt " + fmtPct(pl.weight, 0, false) + "</span>" +
-              "<span>" + esc(pl.status || "OK") + "</span>" +
+              '<span data-ar-pillar-status="' + esc(pillarStatusLabel(pl.status)) + '" style="font-weight:700;color:' +
+                pillarStatusColor(pillarStatusLabel(pl.status), T) + ';">' + esc(pillarStatusLabel(pl.status)) + "</span>" +
             "</div>" +
           "</div>"
         );
@@ -1772,6 +1862,7 @@
         "</div>" +
 
         '<div class="ar-stack-chips" style="display:flex;flex-wrap:wrap;gap:8px;width:100%;">' + selectorHtml + "</div>" +
+        renderPillarAuditHtml(selected, T) +
 
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:10px;padding:14px;border-radius:12px;' +
         'background:var(--raise,' + T.raise + ');border:1px solid var(--edge,' + T.edge + ');">' +
@@ -1976,18 +2067,23 @@
 
   function renderFullArsenalSection(payload, state, T) {
     const allRows = buildUnifiedArsenalRows(payload);
-    const counts = { ALL: allRows.length };
+    const scope = normEngineScope(state.engineScope);
+    const archivedCount = countArchivedRows(allRows);
+    const scopedRows = scope === "launch" ? allRows.filter(function (r) { return r.isArchived !== true; }) : allRows;
+    const counts = { ALL: scopedRows.length };
     let inspectedRow = null;
     const inspectTarget = state.inspectedEngineId ? String(state.inspectedEngineId) : "";
-    for (let i = 0; i < allRows.length; i++) {
-      const c = allRows[i].category;
+    for (let i = 0; i < scopedRows.length; i++) {
+      const c = scopedRows[i].category;
       counts[c] = (counts[c] || 0) + 1;
+    }
+    for (let i = 0; i < allRows.length; i++) {
       if (inspectTarget && allRows[i].id === inspectTarget) {
         inspectedRow = allRows[i];
       }
     }
 
-    const filtered = filterArsenalRows(allRows, state.category, state.search, state.activeOnly === true);
+    const filtered = filterArsenalRows(allRows, state.category, state.search, state.activeOnly === true, scope);
     let activeRealPcCount = 0;
     for (let i = 0; i < allRows.length; i++) {
       const r = allRows[i];
@@ -2033,6 +2129,33 @@
     }).join("") + activeOnlyChipHtml;
 
     const dossierHtml = inspectedRow ? renderEngineDossierPanel(inspectedRow, T) : "";
+    const scopeBtn = function (id, label, n) {
+      const on = scope === id;
+      return (
+        '<button type="button" data-ar-scope="' + esc(id) + '" aria-pressed="' + (on ? "true" : "false") + '" ' +
+        'style="min-height:34px;padding:4px 12px;border-radius:999px;cursor:pointer;font-size:12px;font-weight:700;' +
+        'display:inline-flex;align-items:center;gap:6px;white-space:nowrap;' +
+        'border:1px solid ' + (on ? ("var(--accent," + T.accent + ")") : ("var(--edge," + T.edge + ")")) + ";" +
+        'background:' + (on ? ("var(--ok-bg," + T.okBg + ")") : "transparent") + ";" +
+        'color:' + (on ? ("var(--accent," + T.accent + ")") : ("var(--soft," + T.soft + ")")) + ';">' +
+          "<span>" + esc(label) + "</span>" +
+          '<span class="mono" style="font-size:11px;opacity:0.9;">' + fmtInt(n) + "</span>" +
+        "</button>"
+      );
+    };
+    const scopeHtml =
+      '<div class="ar-scope-toggle" data-ar-scope-toggle="' + esc(scope) + '" role="group" aria-label="Engine scope" ' +
+      'style="display:flex;flex-wrap:wrap;gap:7px;align-items:center;width:100%;">' +
+        scopeBtn("launch", "Active & Launch-Ready", allRows.length - archivedCount) +
+        scopeBtn("all", "All Engines incl. Archived", allRows.length) +
+        (archivedCount > 0
+          ? '<span style="font-size:11.5px;color:var(--muted,' + T.muted + ');">' +
+              (scope === "launch"
+                ? fmtInt(archivedCount) + " archived (recorded failed studies) hidden, never deleted"
+                : fmtInt(archivedCount) + " archived rows shown with their recorded verdicts") +
+            "</span>"
+          : "") +
+      "</div>";
 
     const rowsHtml = filtered.length
       ? filtered
@@ -2102,7 +2225,9 @@
               "Section C — Complete Old + New Strategy &amp; Institutional Engine Arsenal" +
             "</h2>" +
             '<div style="font-size:12.5px;color:var(--muted,' + T.muted + ');">' +
-              "Showing " + fmtInt(filtered.length) + " of " + fmtInt(allRows.length) + " total strategies, stacks, and Wave 1-17 institutional engines · Click any row to open its Mathematical Dossier." +
+              "Showing " + fmtInt(filtered.length) + " of " + fmtInt(allRows.length) + " total strategies, stacks, and Wave 1-17 institutional engines" +
+              (scope === "launch" && archivedCount > 0 ? " (active & launch-ready scope)" : "") +
+              " · Click any row to open its Mathematical Dossier." +
             "</div>" +
           "</div>" +
           '<input type="search" data-ar-search="1" value="' + esc(state.search || "") + '" ' +
@@ -2111,6 +2236,7 @@
           'border:1px solid var(--edge,' + T.edge + ');background:var(--raise,' + T.raise + ');color:var(--text,' + T.text + ');font-size:13px;" />' +
         "</div>" +
 
+        scopeHtml +
         '<div class="ar-cat-chips" style="display:flex;flex-wrap:wrap;gap:7px;width:100%;">' + chipsHtml + "</div>" +
 
         dossierHtml +
@@ -2637,12 +2763,13 @@
       category: String(st.category || "ALL").toUpperCase(),
       search: String(st.search || ""),
       activeOnly: st.activeOnly === true,
+      engineScope: normEngineScope(st.engineScope),
       selectedStackId: st.selectedStackId ? String(st.selectedStackId) : "",
       inspectedEngineId: st.inspectedEngineId ? String(st.inspectedEngineId) : "",
       openDrawers: openDrawers,
     };
     const allRows = buildUnifiedArsenalRows(p);
-    const shownCount = filterArsenalRows(allRows, normState.category, normState.search, normState.activeOnly).length;
+    const shownCount = filterArsenalRows(allRows, normState.category, normState.search, normState.activeOnly, normState.engineScope).length;
     const gmHtml = renderWave20GrandMainSection(p, T);
     const primeHtml = renderPrimeStackSection(p, T);
     const certHtml = renderBenchmarkCertSection(p, normState, T);
@@ -2689,6 +2816,7 @@
       category: String(o.category || "ALL").toUpperCase(),
       search: String(o.search || ""),
       activeOnly: o.activeOnly === true,
+      engineScope: normEngineScope(o.engineScope),
       selectedStackId: o.selectedStackId ? String(o.selectedStackId) : "",
       inspectedEngineId: o.inspectedEngineId ? String(o.inspectedEngineId) : "",
       edition: o.edition === undefined || o.edition === null ? "" : String(o.edition),
@@ -2755,6 +2883,13 @@
         return;
       }
 
+      const scopeId = readAttr(target, "data-ar-scope");
+      if (scopeId) {
+        state.engineScope = normEngineScope(scopeId);
+        rerender(false);
+        return;
+      }
+
       const toggleActiveOnly = readAttr(target, "data-ar-active-only");
       if (toggleActiveOnly) {
         state.activeOnly = !state.activeOnly;
@@ -2804,6 +2939,7 @@
           if (patch.category !== undefined) state.category = String(patch.category).toUpperCase();
           if (patch.search !== undefined) state.search = String(patch.search);
           if (patch.activeOnly !== undefined) state.activeOnly = patch.activeOnly === true;
+          if (patch.engineScope !== undefined) state.engineScope = normEngineScope(patch.engineScope);
           if (patch.selectedStackId !== undefined) state.selectedStackId = String(patch.selectedStackId);
           if (patch.inspectedEngineId !== undefined) state.inspectedEngineId = String(patch.inspectedEngineId);
           if (patch.edition !== undefined) state.edition = String(patch.edition);
@@ -3246,6 +3382,8 @@
     escapeHtml: esc,
     buildUnifiedArsenalRows: buildUnifiedArsenalRows,
     filterArsenalRows: filterArsenalRows,
+    ENGINE_SCOPES: ENGINE_SCOPES,
+    certPillarAudit: certPillarAudit,
     renderPillarRadarSvg: renderPillarRadarSvg,
     renderCapacityCurveSvg: renderCapacityCurveSvg,
     renderSviSmileSvg: renderSviSmileSvg,
