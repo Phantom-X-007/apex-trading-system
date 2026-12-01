@@ -1,0 +1,1081 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "APEX TERMINAL Commercial API",
+    "version": "1.2.0",
+    "summary": "Strictly read-only commercial market telemetry, L2 microstructure, options volatility surface, USD funding rates, and real-time SSE streaming API for APEX TERMINAL licensees.",
+    "description": "Commercial API surface for Edition 3 APEX TERMINAL licensees. Every operation is strictly read-only HTTP GET with zero order-submission or account-mutation authority. Authenticated endpoints require the X-APEX-Token request header and honor the X-APEX-Edition: terminal wire-projection header to enforce commercial public-market payload projection."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8765",
+      "description": "Local loopback APEX TERMINAL server"
+    },
+    {
+      "url": "https://{host}",
+      "description": "Private HTTPS APEX TERMINAL deployment",
+      "variables": {
+        "host": {
+          "default": "terminal.example.internal",
+          "description": "Authorized HTTPS hostname"
+        }
+      }
+    }
+  ],
+  "tags": [
+    {
+      "name": "Health",
+      "description": "Unauthenticated service health and build metadata."
+    },
+    {
+      "name": "Market Data",
+      "description": "Public mainnet OHLCV candles, L2 order-book depth, server-side microstructure, and options volatility surface."
+    },
+    {
+      "name": "Streaming",
+      "description": "Real-time Server-Sent Events (SSE) market ticks and single-shot public market snapshots."
+    },
+    {
+      "name": "Rates & Overview",
+      "description": "Public cross-venue USD borrow/yield rate map, venue metadata, and commercial terminal overview."
+    }
+  ],
+  "paths": {
+    "/api/ping": {
+      "get": {
+        "operationId": "getPing",
+        "tags": ["Health"],
+        "summary": "Service health check",
+        "description": "Public unauthenticated health check returning application identifier, semantic version, server timestamp, and build metadata. Bearer tokens are not required and should not be transmitted to this route.",
+        "security": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ApexEditionHeader" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Service health metadata.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PingResponse" }
+              }
+            }
+          },
+          "421": { "$ref": "#/components/responses/MisdirectedHost421" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable503" }
+        }
+      }
+    },
+    "/api/candles": {
+      "get": {
+        "operationId": "getCandles",
+        "tags": ["Market Data"],
+        "summary": "Public mainnet OHLCV candles",
+        "description": "Returns cached public Hyperliquid mainnet OHLCV candles for a single coin and interval (15m, 1h, 4h, or 1d).",
+        "security": [{ "ApexTokenAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/CoinQuery" },
+          { "$ref": "#/components/parameters/IntervalQuery" },
+          { "$ref": "#/components/parameters/ApexEditionHeader" }
+        ],
+        "responses": {
+          "200": {
+            "description": "OHLCV candle response or fail-closed error object.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CandlesResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized401" },
+          "403": { "$ref": "#/components/responses/Forbidden403" }
+        }
+      }
+    },
+    "/api/depth": {
+      "get": {
+        "operationId": "getDepth",
+        "tags": ["Market Data"],
+        "summary": "Public L2 order-book depth & microstructure analytics",
+        "description": "Returns public mainnet L2 order-book bids/asks, exact L2 walk impact analytics, cumulative depth curves, and the top-level fail-closed microstructure block (microprice, skew bps, top/25 bp imbalance, 25 bp USD depth, and liquidity walls).",
+        "security": [{ "ApexTokenAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/CoinQuery" },
+          { "$ref": "#/components/parameters/ApexEditionHeader" }
+        ],
+        "responses": {
+          "200": {
+            "description": "L2 order-book depth, analytics, and top-level microstructure payload.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DepthResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized401" },
+          "403": { "$ref": "#/components/responses/Forbidden403" }
+        }
+      }
+    },
+    "/api/options": {
+      "get": {
+        "operationId": "getOptionsSurface",
+        "tags": ["Market Data"],
+        "summary": "Arbitrage-free SVI options volatility surface",
+        "description": "Returns the public Gatheral SVI options volatility surface grid, term structure, static butterfly/calendar arbitrage checks, and read-only safety invariants. Strictly non-order-capable (live_order_capable is always false).",
+        "security": [{ "ApexTokenAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/ApexEditionHeader" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Commercial public options volatility surface payload.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OptionsSurfaceResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized401" },
+          "403": { "$ref": "#/components/responses/Forbidden403" }
+        }
+      }
+    },
+    "/api/stream": {
+      "get": {
+        "operationId": "getMarketStream",
+        "tags": ["Streaming"],
+        "summary": "Real-time SSE market tick stream or single snapshot",
+        "description": "Without query parameters, streams real-time Server-Sent Events (text/event-stream) emitting 'event: tick' JSON frames and ': keep-alive' heartbeats. With '?once=1', returns a single JSON snapshot. Commercial wire projection restricts payloads strictly to public mainnet top-volume mids, mids_at, ctx, ctx_at, movers24, top, and clock.funding_next_ms.",
+        "security": [{ "ApexTokenAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/OnceQuery" },
+          { "$ref": "#/components/parameters/ApexEditionHeader" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Real-time Server-Sent Events tick stream (default) or single JSON market snapshot (?once=1).",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "SSE stream formatted as 'id: <seq>\\nevent: tick\\ndata: <StreamSnapshot JSON>\\n\\n' interleaved with ': keep-alive\\n\\n' comments and initial 'retry: 3000\\n\\n'."
+                },
+                "itemSchema": {
+                  "type": "object",
+                  "properties": {
+                    "id": { "type": "string" },
+                    "event": { "type": "string", "const": "tick" },
+                    "data": { "$ref": "#/components/schemas/StreamSnapshot" }
+                  },
+                  "required": ["event", "data"]
+                }
+              },
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/StreamSnapshot" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized401" },
+          "403": { "$ref": "#/components/responses/Forbidden403" },
+          "503": { "$ref": "#/components/responses/StreamCapacity503" }
+        }
+      }
+    },
+    "/api/apex2": {
+      "get": {
+        "operationId": "getTerminalBootstrap",
+        "tags": ["Rates & Overview"],
+        "summary": "Commercial terminal metadata, venue matrix, themes, and public USD rate map",
+        "description": "Under APEX TERMINAL wire projection, returns only the public timestamp, cross-venue funding matrix metadata, UI theme presets, edition marker, and the public USD borrow/yield rate map.",
+        "security": [{ "ApexTokenAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/ApexEditionHeader" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Commercial projected terminal bootstrap payload.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TerminalApex2Response" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized401" },
+          "403": { "$ref": "#/components/responses/Forbidden403" }
+        }
+      }
+    },
+    "/api/overview": {
+      "get": {
+        "operationId": "getMarketOverview",
+        "tags": ["Rates & Overview"],
+        "summary": "Commercial public market overview & USD rate map",
+        "description": "Under APEX TERMINAL wire projection, returns strictly version, now, edition ('terminal'), and the public usd_rate_map (omitted when the rate feed is offline).",
+        "security": [{ "ApexTokenAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/ApexEditionHeader" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Commercial projected market overview payload.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MarketOverviewResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized401" },
+          "403": { "$ref": "#/components/responses/Forbidden403" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ApexTokenAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-APEX-Token",
+        "description": "Licensed APEX TERMINAL bearer token transmitted exclusively in the X-APEX-Token HTTP header."
+      }
+    },
+    "parameters": {
+      "ApexEditionHeader": {
+        "name": "X-APEX-Edition",
+        "in": "header",
+        "required": false,
+        "description": "Requests server-enforced APEX TERMINAL commercial wire projection (strictly downgrade-only).",
+        "schema": {
+          "type": "string",
+          "const": "terminal",
+          "default": "terminal"
+        }
+      },
+      "CoinQuery": {
+        "name": "coin",
+        "in": "query",
+        "required": true,
+        "description": "Public market coin symbol (alphanumeric, optional dex prefix such as BTC or ETH).",
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9]{1,20}(:[A-Za-z0-9]{1,20})?$",
+          "examples": ["BTC", "ETH", "SOL", "HYPE"]
+        }
+      },
+      "IntervalQuery": {
+        "name": "interval",
+        "in": "query",
+        "required": false,
+        "description": "Candle timeframe interval.",
+        "schema": {
+          "type": "string",
+          "enum": ["15m", "1h", "4h", "1d"],
+          "default": "1h"
+        }
+      },
+      "OnceQuery": {
+        "name": "once",
+        "in": "query",
+        "required": false,
+        "description": "Set to '1' to return a single JSON snapshot instead of opening a Server-Sent Events stream.",
+        "schema": {
+          "type": "string",
+          "enum": ["1"]
+        }
+      }
+    },
+    "responses": {
+      "Unauthorized401": {
+        "description": "Missing, invalid, or revoked X-APEX-Token credential.",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/UnauthorizedError" }
+          }
+        }
+      },
+      "Forbidden403": {
+        "description": "Endpoint or HTTP method restricted under the APEX TERMINAL commercial license.",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ForbiddenError" }
+          }
+        }
+      },
+      "MisdirectedHost421": {
+        "description": "Request Host header is not in the server's allowlisted local or HTTPS hostnames.",
+        "content": {
+          "text/plain": {
+            "schema": { "type": "string", "examples": ["wrong host"] }
+          }
+        }
+      },
+      "ServiceUnavailable503": {
+        "description": "Server concurrency slots are saturated; retry after the Retry-After interval.",
+        "content": {
+          "text/plain": {
+            "schema": { "type": "string", "examples": ["server busy"] }
+          }
+        }
+      },
+      "StreamCapacity503": {
+        "description": "Maximum concurrent SSE streams reached; clients should fall back to GET /api/stream?once=1.",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorMessage" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "ErrorMessage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string" }
+        }
+      },
+      "UnauthorizedError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "string",
+            "examples": ["unauthorized"]
+          }
+        }
+      },
+      "ForbiddenError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ok", "error"],
+        "properties": {
+          "ok": { "type": "boolean", "const": false },
+          "error": {
+            "type": "string",
+            "examples": [
+              "endpoint restricted in APEX TERMINAL licensed edition",
+              "licensed edition is read-only"
+            ]
+          }
+        }
+      },
+      "PingResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["app", "version", "now"],
+        "properties": {
+          "app": { "type": "string", "const": "apex-control-center" },
+          "version": { "type": "string", "examples": ["22.1.0"] },
+          "now": { "type": "string", "description": "Server UTC ISO-8601 timestamp." },
+          "started": { "type": ["string", "null"] },
+          "app_build": { "type": "integer", "description": "Unix epoch seconds of the latest loaded application build." },
+          "code_changed_since_start": { "type": "boolean" },
+          "warm_last_ok": { "type": ["string", "null"] },
+          "last_error": { "type": ["string", "null"], "description": "Exception type name only, never stack traces or details." }
+        }
+      },
+      "CandleBar": {
+        "type": "array",
+        "description": "Single OHLCV candle tuple: [timestamp_ms, open, high, low, close, volume].",
+        "prefixItems": [
+          { "type": "integer", "description": "Bar open timestamp in epoch milliseconds (UTC)." },
+          { "type": "number", "description": "Open price." },
+          { "type": "number", "description": "High price." },
+          { "type": "number", "description": "Low price." },
+          { "type": "number", "description": "Close price." },
+          { "type": "number", "description": "Base asset volume." }
+        ],
+        "minItems": 6,
+        "maxItems": 6
+      },
+      "CandlesOkResponse": {
+        "type": "object",
+        "required": ["ok", "coin", "interval", "candles"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "coin": { "type": "string" },
+          "interval": { "type": "string", "enum": ["15m", "1h", "4h", "1d"] },
+          "source": { "type": "string" },
+          "at": { "type": "string" },
+          "candles": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/CandleBar" }
+          },
+          "edition": { "type": "string", "const": "terminal" }
+        }
+      },
+      "CandlesErrorResponse": {
+        "type": "object",
+        "required": ["ok", "coin", "interval", "error"],
+        "properties": {
+          "ok": { "type": "boolean", "const": false },
+          "coin": { "type": "string" },
+          "interval": { "type": "string" },
+          "source": { "type": "string" },
+          "at": { "type": "string" },
+          "error": { "type": "string" },
+          "edition": { "type": "string", "const": "terminal" }
+        }
+      },
+      "CandlesResponse": {
+        "oneOf": [
+          { "$ref": "#/components/schemas/CandlesOkResponse" },
+          { "$ref": "#/components/schemas/CandlesErrorResponse" }
+        ]
+      },
+      "OrderBookLevel": {
+        "type": "array",
+        "description": "Single resting L2 price level: [price_usd, size_base].",
+        "prefixItems": [
+          { "type": "number", "description": "Price in USD." },
+          { "type": "number", "description": "Resting size in base asset units." }
+        ],
+        "minItems": 2,
+        "maxItems": 2
+      },
+      "MicrostructureWall": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["px", "usd", "distance_bp"],
+        "properties": {
+          "px": { "type": "number" },
+          "usd": { "type": "number" },
+          "distance_bp": { "type": "number" }
+        }
+      },
+      "MicrostructureBlock": {
+        "type": "object",
+        "description": "Fail-closed server-side L2 order-book microstructure block (Wave 41-D). All numeric fields are null when available is false.",
+        "additionalProperties": false,
+        "required": [
+          "available",
+          "reason",
+          "band_bp",
+          "mid",
+          "microprice",
+          "microprice_skew_bp",
+          "imbalance_top",
+          "imbalance_25bp",
+          "bid_usd_25bp",
+          "ask_usd_25bp",
+          "largest_bid_wall",
+          "largest_ask_wall"
+        ],
+        "properties": {
+          "available": { "type": "boolean" },
+          "reason": { "type": ["string", "null"] },
+          "band_bp": { "type": "number", "examples": [25.0] },
+          "mid": { "type": ["number", "null"] },
+          "microprice": { "type": ["number", "null"] },
+          "microprice_skew_bp": { "type": ["number", "null"] },
+          "imbalance_top": { "type": ["number", "null"], "minimum": -1.0, "maximum": 1.0 },
+          "imbalance_25bp": { "type": ["number", "null"], "minimum": -1.0, "maximum": 1.0 },
+          "bid_usd_25bp": { "type": ["number", "null"] },
+          "ask_usd_25bp": { "type": ["number", "null"] },
+          "largest_bid_wall": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/MicrostructureWall" },
+              { "type": "null" }
+            ]
+          },
+          "largest_ask_wall": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/MicrostructureWall" },
+              { "type": "null" }
+            ]
+          }
+        }
+      },
+      "ImpactLeg": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "vwap",
+          "slippage_bp",
+          "impact_vs_touch_bp",
+          "fill_pct",
+          "filled_usd",
+          "filled_qty",
+          "levels_consumed",
+          "worst_px",
+          "partial"
+        ],
+        "properties": {
+          "vwap": { "type": ["number", "null"] },
+          "slippage_bp": { "type": ["number", "null"] },
+          "impact_vs_touch_bp": { "type": ["number", "null"] },
+          "fill_pct": { "type": "number" },
+          "filled_usd": { "type": "number" },
+          "filled_qty": { "type": "number" },
+          "levels_consumed": { "type": "integer" },
+          "worst_px": { "type": ["number", "null"] },
+          "partial": { "type": "boolean" }
+        }
+      },
+      "ImpactRow": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "size_usd",
+          "buy",
+          "sell",
+          "buy_vwap",
+          "buy_slippage_bp",
+          "buy_fill_pct",
+          "sell_vwap",
+          "sell_slippage_bp",
+          "sell_fill_pct",
+          "avg_slippage_bp"
+        ],
+        "properties": {
+          "size_usd": { "type": "number" },
+          "buy": { "$ref": "#/components/schemas/ImpactLeg" },
+          "sell": { "$ref": "#/components/schemas/ImpactLeg" },
+          "buy_vwap": { "type": ["number", "null"] },
+          "buy_slippage_bp": { "type": ["number", "null"] },
+          "buy_fill_pct": { "type": "number" },
+          "sell_vwap": { "type": ["number", "null"] },
+          "sell_slippage_bp": { "type": ["number", "null"] },
+          "sell_fill_pct": { "type": "number" },
+          "avg_slippage_bp": { "type": ["number", "null"] }
+        }
+      },
+      "DepthCurvePoint": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["px", "sz", "usd", "cum_sz", "cum_usd", "dist_bp"],
+        "properties": {
+          "px": { "type": "number" },
+          "sz": { "type": "number" },
+          "usd": { "type": "number" },
+          "cum_sz": { "type": "number" },
+          "cum_usd": { "type": "number" },
+          "dist_bp": { "type": ["number", "null"] }
+        }
+      },
+      "DepthCurve": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mid", "bids", "asks", "max_cum_usd"],
+        "properties": {
+          "mid": { "type": ["number", "null"] },
+          "bids": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DepthCurvePoint" }
+          },
+          "asks": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DepthCurvePoint" }
+          },
+          "max_cum_usd": { "type": "number" }
+        }
+      },
+      "BookAnalytics": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "best_bid",
+          "best_ask",
+          "best_bid_sz",
+          "best_ask_sz",
+          "mid",
+          "spread_usd",
+          "spread_bp",
+          "crossed",
+          "micro_price",
+          "obi_1",
+          "obi_5",
+          "obi_20",
+          "bid_depth_usd",
+          "ask_depth_usd",
+          "bid_levels",
+          "ask_levels",
+          "kyle_lambda_bp_per_100k",
+          "impact_table",
+          "depth_curve",
+          "microstructure"
+        ],
+        "properties": {
+          "best_bid": { "type": ["number", "null"] },
+          "best_ask": { "type": ["number", "null"] },
+          "best_bid_sz": { "type": ["number", "null"] },
+          "best_ask_sz": { "type": ["number", "null"] },
+          "mid": { "type": ["number", "null"] },
+          "spread_usd": { "type": ["number", "null"] },
+          "spread_bp": { "type": ["number", "null"] },
+          "crossed": { "type": "boolean" },
+          "micro_price": { "type": ["number", "null"] },
+          "obi_1": { "type": "number" },
+          "obi_5": { "type": "number" },
+          "obi_20": { "type": "number" },
+          "bid_depth_usd": { "type": "number" },
+          "ask_depth_usd": { "type": "number" },
+          "bid_levels": { "type": "integer" },
+          "ask_levels": { "type": "integer" },
+          "kyle_lambda_bp_per_100k": { "type": ["number", "null"] },
+          "impact_table": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ImpactRow" }
+          },
+          "depth_curve": { "$ref": "#/components/schemas/DepthCurve" },
+          "microstructure": { "$ref": "#/components/schemas/MicrostructureBlock" }
+        }
+      },
+      "DepthOkResponse": {
+        "type": "object",
+        "required": ["ok", "coin", "bids", "asks", "analytics", "microstructure"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "coin": { "type": "string" },
+          "source": { "type": "string" },
+          "at": { "type": "string" },
+          "bids": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrderBookLevel" }
+          },
+          "asks": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrderBookLevel" }
+          },
+          "analytics": { "$ref": "#/components/schemas/BookAnalytics" },
+          "microstructure": { "$ref": "#/components/schemas/MicrostructureBlock" },
+          "edition": { "type": "string", "const": "terminal" }
+        }
+      },
+      "DepthErrorResponse": {
+        "type": "object",
+        "required": ["ok", "coin", "error"],
+        "properties": {
+          "ok": { "type": "boolean", "const": false },
+          "coin": { "type": "string" },
+          "source": { "type": "string" },
+          "at": { "type": "string" },
+          "error": { "type": "string" },
+          "edition": { "type": "string", "const": "terminal" }
+        }
+      },
+      "DepthResponse": {
+        "oneOf": [
+          { "$ref": "#/components/schemas/DepthOkResponse" },
+          { "$ref": "#/components/schemas/DepthErrorResponse" }
+        ]
+      },
+      "SviParams": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["a", "b", "rho", "m", "sigma"],
+        "properties": {
+          "a": { "type": "number" },
+          "b": { "type": "number" },
+          "rho": { "type": "number" },
+          "m": { "type": "number" },
+          "sigma": { "type": "number" }
+        }
+      },
+      "OptionsTermMetrics": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "atm_iv",
+          "iv_25c",
+          "iv_25p",
+          "iv_15p",
+          "rr25",
+          "bf25",
+          "strike_25c",
+          "strike_25p",
+          "strike_15p",
+          "k_25c",
+          "k_25p",
+          "k_15p",
+          "atm_skew_slope",
+          "atm_curvature"
+        ],
+        "properties": {
+          "atm_iv": { "type": "number" },
+          "iv_25c": { "type": "number" },
+          "iv_25p": { "type": "number" },
+          "iv_15p": { "type": "number" },
+          "rr25": { "type": "number" },
+          "bf25": { "type": "number" },
+          "strike_25c": { "type": "number" },
+          "strike_25p": { "type": "number" },
+          "strike_15p": { "type": "number" },
+          "k_25c": { "type": "number" },
+          "k_25p": { "type": "number" },
+          "k_15p": { "type": "number" },
+          "atm_skew_slope": { "type": "number" },
+          "atm_curvature": { "type": "number" }
+        }
+      },
+      "OptionsTermSlice": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["tte_days", "tte_years", "forward", "butterfly_arb_free", "fit_rmse_iv", "svi_params", "metrics"],
+        "properties": {
+          "tte_days": { "type": "number" },
+          "tte_years": { "type": "number" },
+          "forward": { "type": "number" },
+          "butterfly_arb_free": { "type": "boolean" },
+          "fit_rmse_iv": { "type": "number" },
+          "svi_params": { "$ref": "#/components/schemas/SviParams" },
+          "metrics": { "$ref": "#/components/schemas/OptionsTermMetrics" }
+        }
+      },
+      "OptionsSurfacePoint": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["k", "strike", "total_variance", "iv", "butterfly_g", "option_type", "delta", "gamma", "vega", "theta_daily"],
+        "properties": {
+          "k": { "type": "number" },
+          "strike": { "type": "number" },
+          "total_variance": { "type": "number" },
+          "iv": { "type": "number" },
+          "butterfly_g": { "type": "number" },
+          "option_type": { "type": "string", "enum": ["call", "put"] },
+          "delta": { "type": "number" },
+          "gamma": { "type": "number" },
+          "vega": { "type": "number" },
+          "theta_daily": { "type": "number" }
+        }
+      },
+      "OptionsSurfaceSlice": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["tte_days", "forward", "points"],
+        "properties": {
+          "tte_days": { "type": "number" },
+          "forward": { "type": "number" },
+          "points": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OptionsSurfacePoint" }
+          }
+        }
+      },
+      "StaticArbitrageCheck": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "is_arbitrage_free",
+          "butterfly_ok",
+          "calendar_ok",
+          "min_g_value",
+          "min_g_k",
+          "min_calendar_dw",
+          "min_calendar_k",
+          "max_lee_wing_slope",
+          "violations"
+        ],
+        "properties": {
+          "is_arbitrage_free": { "type": "boolean" },
+          "butterfly_ok": { "type": "boolean" },
+          "calendar_ok": { "type": "boolean" },
+          "min_g_value": { "type": "number" },
+          "min_g_k": { "type": "number" },
+          "min_calendar_dw": { "type": "number" },
+          "min_calendar_k": { "type": "number" },
+          "max_lee_wing_slope": { "type": "number" },
+          "violations": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "OptionsSafetyInvariants": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["paper_shadow_only", "live_order_capable", "no_mid_fills", "zero_network_io"],
+        "properties": {
+          "paper_shadow_only": { "type": "boolean", "const": true },
+          "live_order_capable": { "type": "boolean", "const": false },
+          "no_mid_fills": { "type": "boolean" },
+          "zero_network_io": { "type": "boolean" }
+        }
+      },
+      "OptionsSurfaceResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema_version",
+          "tab",
+          "execution_mode",
+          "paper_shadow_only",
+          "live_order_capable",
+          "venue",
+          "underlying",
+          "spot",
+          "as_of_ms",
+          "as_of_utc",
+          "surface_grid",
+          "term_structure",
+          "static_arbitrage",
+          "safety_invariants",
+          "edition"
+        ],
+        "properties": {
+          "available": { "type": "boolean" },
+          "schema_version": { "type": "string", "examples": ["apex.options.v1"] },
+          "tab": { "type": "string", "examples": ["markets.options"] },
+          "mode": { "type": "string" },
+          "execution_mode": { "type": "string", "const": "PAPER_SHADOW_ONLY" },
+          "paper_shadow_only": { "type": "boolean", "const": true },
+          "live_order_capable": { "type": "boolean", "const": false },
+          "venue": { "type": "string" },
+          "venue_fee_verified": { "type": "boolean" },
+          "honest_banner": { "type": "string" },
+          "underlying": { "type": "string", "examples": ["BTC"] },
+          "spot": { "type": "number" },
+          "as_of_ms": { "type": "integer" },
+          "as_of_utc": { "type": "string" },
+          "surface_grid": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OptionsSurfaceSlice" }
+          },
+          "term_structure": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OptionsTermSlice" }
+          },
+          "static_arbitrage": { "$ref": "#/components/schemas/StaticArbitrageCheck" },
+          "safety_invariants": { "$ref": "#/components/schemas/OptionsSafetyInvariants" },
+          "edition": { "type": "string", "const": "terminal" }
+        }
+      },
+      "MoverRow": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["coin", "ch", "px", "vol"],
+        "properties": {
+          "coin": { "type": "string" },
+          "ch": { "type": "number", "description": "24h fractional return (mark / prevDayPx - 1)." },
+          "px": { "type": "number", "description": "Current mark price." },
+          "vol": { "type": "number", "description": "24h notional trading volume in USD." }
+        }
+      },
+      "Movers24h": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["up", "down", "of"],
+        "properties": {
+          "up": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/MoverRow" }
+          },
+          "down": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/MoverRow" }
+          },
+          "of": { "type": "integer", "minimum": 0, "description": "Number of qualifying liquid mainnet markets ranked." }
+        }
+      },
+      "AssetContext": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["prev", "mark", "vol", "fr", "oi"],
+        "properties": {
+          "prev": { "type": ["number", "null"], "description": "Previous day reference price." },
+          "mark": { "type": ["number", "null"], "description": "Current mark price." },
+          "vol": { "type": ["number", "null"], "description": "24h USD volume." },
+          "fr": { "type": ["number", "null"], "description": "Hourly public funding rate." },
+          "oi": { "type": ["number", "null"], "description": "Public open interest in base units." }
+        }
+      },
+      "StreamClock": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["funding_next_ms"],
+        "properties": {
+          "funding_next_ms": {
+            "type": ["integer", "null"],
+            "description": "Next UTC top-of-hour Hyperliquid funding settlement timestamp in epoch milliseconds."
+          }
+        }
+      },
+      "StreamSnapshot": {
+        "type": "object",
+        "description": "Commercial APEX TERMINAL projected stream tick payload (Wave 42-A). Contains strictly public mainnet top-volume quotes, timestamps, 24h movers, and the public funding settlement clock.",
+        "additionalProperties": false,
+        "required": [
+          "v",
+          "ok",
+          "at",
+          "seq",
+          "poll_s",
+          "app_version",
+          "top",
+          "mids",
+          "mids_at",
+          "ctx",
+          "ctx_at",
+          "movers24",
+          "clock",
+          "edition"
+        ],
+        "properties": {
+          "v": { "type": "integer", "const": 1 },
+          "ok": { "type": "boolean" },
+          "at": { "type": "integer", "description": "Snapshot assembly timestamp in epoch milliseconds." },
+          "seq": { "type": "integer", "minimum": 0, "description": "Monotonic stream sequence number." },
+          "poll_s": { "type": "number", "description": "Poller cadence in seconds." },
+          "app_version": { "type": "string" },
+          "top": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Public top-volume mainnet coins included in mids and ctx."
+          },
+          "mids": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mainnet"],
+            "properties": {
+              "mainnet": {
+                "type": "object",
+                "additionalProperties": { "type": "number" }
+              }
+            }
+          },
+          "mids_at": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mainnet"],
+            "properties": {
+              "mainnet": { "type": ["integer", "null"], "description": "Epoch milliseconds of the latest mainnet mids read." }
+            }
+          },
+          "ctx": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mainnet"],
+            "properties": {
+              "mainnet": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/components/schemas/AssetContext" }
+              }
+            }
+          },
+          "ctx_at": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mainnet"],
+            "properties": {
+              "mainnet": { "type": ["integer", "null"], "description": "Epoch milliseconds of the latest mainnet asset context read." }
+            }
+          },
+          "movers24": { "$ref": "#/components/schemas/Movers24h" },
+          "clock": { "$ref": "#/components/schemas/StreamClock" },
+          "edition": { "type": "string", "const": "terminal" }
+        }
+      },
+      "UsdRateRow": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "rank": { "type": "integer" },
+          "category": { "type": "string" },
+          "venue": { "type": "string" },
+          "instrument": { "type": "string" },
+          "tenor": { "type": "string" },
+          "mid_apr_pct": { "type": ["number", "null"] },
+          "borrow_apr_pct": { "type": ["number", "null"] },
+          "lend_carry_apr_pct": { "type": ["number", "null"] },
+          "available_liquidity_usd": { "type": ["number", "null"] },
+          "is_offshore": { "type": "boolean" }
+        }
+      },
+      "UsdRateMap": {
+        "type": "object",
+        "description": "Public cross-venue USD borrow/yield rate map (Wave 42-A commercial projection).",
+        "additionalProperties": false,
+        "required": ["rows"],
+        "properties": {
+          "status": { "type": "string" },
+          "feed_backed": { "type": "boolean" },
+          "cheapest_borrow_venue": { "type": ["string", "null"] },
+          "cheapest_borrow_instrument": { "type": ["string", "null"] },
+          "cheapest_borrow_apr_pct": { "type": ["number", "null"] },
+          "highest_yield_venue": { "type": ["string", "null"] },
+          "highest_yield_instrument": { "type": ["string", "null"] },
+          "highest_yield_apr_pct": { "type": ["number", "null"] },
+          "as_of_ms": { "type": ["integer", "null"] },
+          "rows": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/UsdRateRow" }
+          }
+        }
+      },
+      "CrossVenueEntry": {
+        "type": "object",
+        "properties": {
+          "venue": { "type": "string" },
+          "label": { "type": "string" },
+          "taker_bp": { "type": ["number", "null"] },
+          "maker_bp": { "type": ["number", "null"] },
+          "default_interval_h": { "type": ["integer", "null"] },
+          "files": { "type": "integer" },
+          "newest_file": { "type": ["string", "null"] },
+          "coins": { "type": "integer" },
+          "has_data": { "type": "boolean" },
+          "last_ts": { "type": ["string", "null"] },
+          "age_s": { "type": ["number", "null"] },
+          "stale": { "type": "boolean" },
+          "fresh": { "type": "boolean" },
+          "connected": { "type": "boolean" }
+        }
+      },
+      "CrossVenueMatrix": {
+        "type": "object",
+        "properties": {
+          "at": { "type": "string" },
+          "max_age_s": { "type": "number" },
+          "source": { "type": "string" },
+          "venues": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/CrossVenueEntry" }
+          },
+          "spreads": {
+            "type": "array",
+            "items": { "type": "object" }
+          }
+        }
+      },
+      "ThemePreset": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "css_vars": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          }
+        }
+      },
+      "TerminalApex2Response": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["at", "cross_venue_matrix", "themes", "edition"],
+        "properties": {
+          "at": { "type": "string" },
+          "cross_venue_matrix": { "$ref": "#/components/schemas/CrossVenueMatrix" },
+          "themes": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ThemePreset" }
+          },
+          "usd_rate_map": { "$ref": "#/components/schemas/UsdRateMap" },
+          "edition": { "type": "string", "const": "terminal" }
+        }
+      },
+      "MarketOverviewResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "now", "edition"],
+        "properties": {
+          "version": { "type": "string", "examples": ["22.1.0"] },
+          "now": { "type": "string" },
+          "edition": { "type": "string", "const": "terminal" },
+          "usd_rate_map": { "$ref": "#/components/schemas/UsdRateMap" }
+        }
+      }
+    }
+  }
+}

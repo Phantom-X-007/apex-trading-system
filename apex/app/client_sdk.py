@@ -27,13 +27,17 @@ Security & safety guarantees (pure stdlib, strictly read-only, zero secret leaka
    Transient ``502`` / ``503`` / ``504`` responses are retried deterministically using
    exponential backoff (injectable ``sleep`` and ``opener`` for 100% offline testing).
    Every JSON and HTML payload is schema-validated before being returned.
-5. Edition 3 ``APEX TERMINAL`` licensee firewall (Wave 41-D):
-   ``TerminalEditionClient`` checks every request path BEFORE a socket is opened. Owner routes
-   (``/api/admin/*``, ``/api/controls``, ``/api/phone``, ``/api/logs``, ``/api/audit``, ``/api/services`` ...)
-   and everything outside ``LICENSED_TERMINAL_ENDPOINTS`` raise ``PermissionError`` (default deny, escapes and
-   traversal normalised first). Its licensed reads are live candles, L2 depth + server-side microstructure,
-   24 h movers, the options vol surface and the public USD rate map; ``estimate_execution_algo`` is an offline
-   6-algo cost MODEL (TWAP/VWAP/IS/POV/ICEBERG/SOR) that sends nothing.
+5. Edition 3 ``APEX TERMINAL`` licensee firewall (Waves 41-D / 42-A / 44-C):
+   ``TerminalEditionClient`` checks every request path BEFORE a socket is opened and sends
+   ``X-APEX-Edition: terminal`` on every request (alongside ``X-APEX-Token`` on authenticated routes).
+   Owner routes (``/api/admin/*``, ``/api/controls``, ``/api/phone``, ``/api/logs``, ``/api/audit``,
+   ``/api/services`` ...) and everything outside the 7-route ``LICENSED_TERMINAL_ENDPOINTS`` allowlist
+   (``/api/ping``, ``/api/candles``, ``/api/depth``, ``/api/options``, ``/api/stream``, ``/api/apex2``,
+   ``/api/overview``) raise ``PermissionError`` (default deny, escapes and traversal normalised first).
+   Its licensed reads are live candles, L2 depth + server-side microstructure, 24 h movers, real-time
+   SSE market ticks (``stream_market_ticks``), the options vol surface, the public market overview, and
+   the public USD rate map; ``estimate_execution_algo`` is an offline 6-algo cost MODEL
+   (TWAP/VWAP/IS/POV/ICEBERG/SOR) that sends nothing.
 6. Injection-proof white-label tenant packaging:
    ``generate_tenant_bundle`` validates themes and hex-only CSS custom properties via
    ``apex.app.licensing``, validates commercial tiers against ``apex.app.licensing.TIERS``,
@@ -53,15 +57,16 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from . import brand as BR
 from . import licensing as LIC
 
-SDK_VERSION = "1.1.0"
+SDK_VERSION = "1.2.0"
 RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
 ALLOWED_INTERVALS: Tuple[str, ...] = ("15m", "1h", "4h", "1d")
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB hard ceiling on any response body
+MAX_SSE_LINE_BYTES = 2 * 1024 * 1024   # 2 MiB hard ceiling on any single SSE frame line
 
 _COIN_RE = re.compile(r"^[A-Za-z0-9]{1,20}(?::[A-Za-z0-9]{1,20})?$")
 _HOSTNAME_RE = re.compile(
@@ -383,16 +388,17 @@ class ApexTerminalClient:
             retryable=retryable,
         )
 
-    def _invoke_opener(self, req: urllib.request.Request) -> Any:
+    def _invoke_opener(self, req: urllib.request.Request, *, timeout: Optional[float] = None) -> Any:
+        eff_timeout = self._config.timeout_s if timeout is None else timeout
         if self._opener is not None:
             open_fn = getattr(self._opener, "open", None)
             if callable(open_fn):
-                return open_fn(req, timeout=self._config.timeout_s)
+                return open_fn(req, timeout=eff_timeout)
             if callable(self._opener):
-                return self._opener(req, timeout=self._config.timeout_s)
+                return self._opener(req, timeout=eff_timeout)
             raise TypeError("opener must be callable or expose an .open(request, timeout=...) method")
         assert self._default_opener is not None
-        return self._default_opener.open(req, timeout=self._config.timeout_s)
+        return self._default_opener.open(req, timeout=eff_timeout)
 
     def _read_bounded(self, stream: Any, endpoint: str, attempts: int) -> bytes:
         try:
@@ -419,6 +425,16 @@ class ApexTerminalClient:
             return {str(k).lower(): str(v) for k, v in headers_obj.items()}
         return {}
 
+    def _default_headers(self, *, require_auth: bool, accept: str) -> Dict[str, str]:
+        headers: Dict[str, str] = {
+            "Accept": accept,
+            "Accept-Encoding": "identity",
+            "User-Agent": self._config.user_agent,
+        }
+        if require_auth:
+            headers["X-APEX-Token"] = self._config.token
+        return headers
+
     def _get_bytes(
         self,
         path: str,
@@ -443,13 +459,7 @@ class ApexTerminalClient:
             endpoint = f"{path}?{qs}"
         url = f"{self._config.base_url}{endpoint}"
 
-        headers: Dict[str, str] = {
-            "Accept": accept,
-            "Accept-Encoding": "identity",
-            "User-Agent": self._config.user_agent,
-        }
-        if require_auth:
-            headers["X-APEX-Token"] = self._config.token
+        headers = self._default_headers(require_auth=require_auth, accept=accept)
 
         max_attempts = 1 + self._config.max_retries
         for attempt in range(1, max_attempts + 1):
@@ -843,14 +853,16 @@ OWNER_ONLY_PATH_PREFIXES: Tuple[str, ...] = (
     "/api/builder",
 )
 
-# The only routes a Terminal licensee's client may call. Anything else is refused before a socket is opened.
+# The only routes a Terminal licensee's client may call (aligned with Wave 42-A server LICENSED_ALLOWED_GET_PATHS).
+# Anything else is refused before a socket is opened.
 LICENSED_TERMINAL_ENDPOINTS: Tuple[str, ...] = (
     "/api/ping",       # public health
     "/api/candles",    # live OHLCV candles
     "/api/depth",      # L2 depth + server-side microstructure
-    "/api/stream",     # one public snapshot (?once=1): only its 24 h movers are returned
     "/api/options",    # options vol surface
+    "/api/stream",     # real-time SSE ticks & ?once=1 public market snapshot
     "/api/apex2",      # carries the public USD rate map: only that subtree is returned
+    "/api/overview",   # public terminal overview (version, now, edition, usd_rate_map)
 )
 
 _MAX_PATH_DECODE_ROUNDS = 3
@@ -990,7 +1002,9 @@ def _algo_schedule_weights(algo: str, kappa: float, n: int) -> List[float]:
         else:
             v = 1.0
         weights.append(v)
-    total = sum(weights)
+    total = 0.0
+    for v in weights:
+        total += v
     return [v / total for v in weights]
 
 
@@ -1000,7 +1014,10 @@ def _sor_split(asset: str) -> List[Dict[str, Any]]:
         {"id": vid, "name": name, "weight": depth.get(vid, 0.0), "taker_bp": taker, "maker_bp": maker}
         for vid, name, taker, maker in _SOR_VENUES
     ]
-    total = sum(r["weight"] for r in rows) or 1.0
+    total = 0.0
+    for r in rows:
+        total += r["weight"]
+    total = total or 1.0
     for r in rows:
         r["weight"] = r["weight"] / total
     return rows
@@ -1148,23 +1165,168 @@ def _resolve_rate_map(page: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
+_PUBLIC_RATE_MAP_KEYS: Tuple[str, ...] = (
+    "status",
+    "feed_backed",
+    "cheapest_borrow_venue",
+    "cheapest_borrow_instrument",
+    "cheapest_borrow_apr_pct",
+    "highest_yield_venue",
+    "highest_yield_instrument",
+    "highest_yield_apr_pct",
+    "as_of_ms",
+)
+_PUBLIC_RATE_ROW_KEYS: Tuple[str, ...] = (
+    "rank",
+    "category",
+    "venue",
+    "instrument",
+    "tenor",
+    "mid_apr_pct",
+    "borrow_apr_pct",
+    "lend_carry_apr_pct",
+    "available_liquidity_usd",
+    "is_offshore",
+)
+_PUBLIC_CTX_KEYS: Tuple[str, ...] = ("prev", "mark", "vol", "fr", "oi")
+
+
+def _reject_nonfinite_json(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _scrub_public_rate_map(rm: Any, endpoint: str) -> Dict[str, Any]:
+    if not isinstance(rm, dict):
+        raise ApexClientError(
+            f"invalid {endpoint} schema: 'usd_rate_map' must be an object",
+            status_code=200,
+            endpoint=endpoint,
+        )
+    raw_rows = rm.get("rows", [])
+    if not isinstance(raw_rows, list) or not all(isinstance(r, dict) for r in raw_rows):
+        raise ApexClientError(
+            f"invalid {endpoint} schema: usd_rate_map.rows must be a list of objects",
+            status_code=200,
+            endpoint=endpoint,
+        )
+    clean_rows = [{k: r[k] for k in _PUBLIC_RATE_ROW_KEYS if k in r} for r in raw_rows]
+    out: Dict[str, Any] = {k: rm[k] for k in _PUBLIC_RATE_MAP_KEYS if k in rm}
+    out["rows"] = clean_rows
+    return out
+
+
+def _scrub_stream_tick(raw: Any, endpoint: str = "/api/stream") -> Dict[str, Any]:
+    """Scrub a decoded SSE tick frame down to strictly public mainnet market telemetry."""
+    if not isinstance(raw, dict):
+        raise ApexClientError(
+            f"invalid {endpoint} SSE schema: expected JSON object",
+            status_code=200,
+            endpoint=endpoint,
+        )
+    if "top" in raw and raw["top"] is not None:
+        if not isinstance(raw["top"], list):
+            raise ApexClientError(
+                f"invalid {endpoint} SSE schema: 'top' must be a list",
+                status_code=200,
+                endpoint=endpoint,
+            )
+        top = [c for c in raw["top"] if isinstance(c, str) and c]
+    else:
+        top = []
+    allowed_coins = set(top) if top else None
+
+    raw_mids = raw.get("mids")
+    raw_mn_mids = raw_mids.get("mainnet") if isinstance(raw_mids, dict) else None
+    mn_mids: Dict[str, float] = {}
+    if isinstance(raw_mn_mids, dict):
+        for coin, px in raw_mn_mids.items():
+            if isinstance(coin, str) and _is_finite_number(px) and (allowed_coins is None or coin in allowed_coins):
+                mn_mids[coin] = float(px)
+
+    raw_mids_at = raw.get("mids_at")
+    mn_mids_at_val = raw_mids_at.get("mainnet") if isinstance(raw_mids_at, dict) else None
+    mn_mids_at = mn_mids_at_val if _is_finite_number(mn_mids_at_val) else None
+
+    raw_ctx = raw.get("ctx")
+    raw_mn_ctx = raw_ctx.get("mainnet") if isinstance(raw_ctx, dict) else None
+    mn_ctx: Dict[str, Dict[str, Optional[float]]] = {}
+    if isinstance(raw_mn_ctx, dict):
+        for coin, row in raw_mn_ctx.items():
+            if isinstance(coin, str) and isinstance(row, dict) and (allowed_coins is None or coin in allowed_coins):
+                mn_ctx[coin] = {
+                    k: (float(row[k]) if _is_finite_number(row.get(k)) else None)
+                    for k in _PUBLIC_CTX_KEYS
+                }
+
+    raw_ctx_at = raw.get("ctx_at")
+    mn_ctx_at_val = raw_ctx_at.get("mainnet") if isinstance(raw_ctx_at, dict) else None
+    mn_ctx_at = mn_ctx_at_val if _is_finite_number(mn_ctx_at_val) else None
+
+    raw_mv = raw.get("movers24")
+    if raw_mv is None:
+        clean_mv: Dict[str, Any] = {"up": [], "down": [], "of": 0}
+    else:
+        if not isinstance(raw_mv, dict):
+            raise ApexClientError(
+                f"invalid {endpoint} SSE schema: 'movers24' must be an object",
+                status_code=200,
+                endpoint=endpoint,
+            )
+        of_val = raw_mv.get("of", 0)
+        if isinstance(of_val, bool) or not isinstance(of_val, int) or of_val < 0:
+            raise ApexClientError(
+                f"invalid {endpoint} SSE schema: movers24.of must be a non-negative integer",
+                status_code=200,
+                endpoint=endpoint,
+            )
+        up = _validate_mover_rows(raw_mv.get("up", []), "up", endpoint)
+        down = _validate_mover_rows(raw_mv.get("down", []), "down", endpoint)
+        clean_mv = {"up": up, "down": down, "of": of_val}
+
+    raw_clock = raw.get("clock")
+    funding_next = raw_clock.get("funding_next_ms") if isinstance(raw_clock, dict) else None
+    funding_next_clean = funding_next if _is_finite_number(funding_next) else None
+
+    out: Dict[str, Any] = {
+        "mids": {"mainnet": mn_mids},
+        "mids_at": {"mainnet": mn_mids_at},
+        "ctx": {"mainnet": mn_ctx},
+        "ctx_at": {"mainnet": mn_ctx_at},
+        "movers24": clean_mv,
+        "top": top,
+        "clock": {"funding_next_ms": funding_next_clean},
+        "edition": "terminal",
+    }
+    seq = raw.get("seq")
+    if isinstance(seq, int) and not isinstance(seq, bool):
+        out["seq"] = seq
+    at = raw.get("at")
+    if _is_finite_number(at):
+        out["at"] = at
+    return out
+
+
 class TerminalEditionClient(ApexTerminalClient):
     """Read-only client for Edition 3 ``APEX TERMINAL`` licensees (commercial-safe endpoints only).
 
     Everything ``ApexTerminalClient`` guarantees still holds (GET only, loopback-or-HTTPS, no redirects, token
     redaction, bounded responses). On top of that every request path goes through an IP firewall BEFORE any socket
-    is opened: owner routes (``/api/admin/*``, ``/api/controls``, ``/api/phone``, ``/api/logs``, ``/api/audit``,
-    ``/api/services`` ...) and anything outside ``LICENSED_TERMINAL_ENDPOINTS`` raise ``PermissionError``.
+    is opened and every request carries ``X-APEX-Edition: terminal`` so the server enforces wire-level commercial
+    projection even if an owner or viewer token is supplied. Owner routes (``/api/admin/*``, ``/api/controls``,
+    ``/api/phone``, ``/api/logs``, ``/api/audit``, ``/api/services`` ...) and anything outside the 7-route
+    ``LICENSED_TERMINAL_ENDPOINTS`` allowlist raise ``PermissionError``.
 
-    Licensed surface: live candles, L2 depth with server-side microstructure, 24 h market movers, the options vol
-    surface, the public USD rate map, and the offline ``estimate_execution_algo`` cost model. The LP tear sheet,
-    ledger snapshot and full terminal page are LP/owner surfaces and are refused here.
+    Licensed surface: health ping, live candles, L2 depth with server-side microstructure, 24 h market movers,
+    real-time SSE market ticks (``stream_market_ticks``), the options vol surface, the public market overview,
+    the public USD rate map, and the offline ``estimate_execution_algo`` cost model. The LP tear sheet, ledger
+    snapshot and full terminal page are LP/owner surfaces and are refused here.
     """
 
     EDITION: str = "terminal"
     EDITION_NAME: str = "APEX TERMINAL"
+    _ALLOWED_ROUTES: Tuple[str, ...] = LICENSED_TERMINAL_ENDPOINTS
 
-    # ------------------------------------------------------------------ firewall
+    # ------------------------------------------------------------------ firewall & headers
     @classmethod
     def licensed_endpoints(cls) -> Tuple[str, ...]:
         return LICENSED_TERMINAL_ENDPOINTS
@@ -1173,6 +1335,11 @@ class TerminalEditionClient(ApexTerminalClient):
     def check_endpoint(path: Any) -> str:
         """Canonical path if licensed, else ``PermissionError`` (see ``check_licensed_endpoint``)."""
         return check_licensed_endpoint(path)
+
+    def _default_headers(self, *, require_auth: bool, accept: str) -> Dict[str, str]:
+        headers = super()._default_headers(require_auth=require_auth, accept=accept)
+        headers["X-APEX-Edition"] = self.EDITION
+        return headers
 
     def _get_bytes(self, path: str, **kwargs: Any) -> Tuple[int, Dict[str, str], bytes]:  # type: ignore[override]
         check_licensed_endpoint(path)
@@ -1237,6 +1404,298 @@ class TerminalEditionClient(ApexTerminalClient):
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise self._error("invalid usd_rate_map schema: 'rows' must be a list of objects", status_code=200, endpoint="/api/apex2")
         return {**rm, "available": True, "rows": rows}
+
+    def get_market_overview(self) -> Dict[str, Any]:
+        """Read ``GET /api/overview`` returning ONLY public ``version``, ``now``, ``edition``, and ``usd_rate_map``."""
+        endpoint = "/api/overview"
+        raw = self._get_json(endpoint, require_auth=True)
+        version = raw.get("version")
+        now = raw.get("now")
+        if not isinstance(version, str) or not version.strip():
+            raise self._error("invalid /api/overview schema: missing string 'version'", status_code=200, endpoint=endpoint)
+        if not isinstance(now, str) or not now.strip():
+            raise self._error("invalid /api/overview schema: missing string 'now'", status_code=200, endpoint=endpoint)
+        raw_edition = raw.get("edition")
+        if raw_edition is not None:
+            if not isinstance(raw_edition, str) or raw_edition.strip().lower() != self.EDITION:
+                raise self._error(
+                    f"invalid /api/overview schema: expected edition={self.EDITION!r}",
+                    status_code=200,
+                    endpoint=endpoint,
+                )
+        clean_rm: Optional[Dict[str, Any]] = None
+        if "usd_rate_map" in raw:
+            if raw["usd_rate_map"] is not None:
+                try:
+                    clean_rm = _scrub_public_rate_map(raw["usd_rate_map"], endpoint)
+                except ApexClientError as exc:
+                    raise self._error(exc.message, status_code=200, endpoint=endpoint) from None
+        else:
+            nested_rm = _resolve_rate_map(raw)
+            if nested_rm is not None:
+                try:
+                    clean_rm = _scrub_public_rate_map(nested_rm, endpoint)
+                except ApexClientError as exc:
+                    raise self._error(exc.message, status_code=200, endpoint=endpoint) from None
+        return {
+            "version": version.strip(),
+            "now": now.strip(),
+            "edition": self.EDITION,
+            "usd_rate_map": clean_rm,
+        }
+
+    def stream_market_ticks(
+        self,
+        *,
+        max_events: Optional[int] = None,
+        timeout_s: float = 30.0,
+    ) -> Iterator[Dict[str, Any]]:
+        """Stream real-time Server-Sent Event market ticks from ``GET /api/stream``.
+
+        Parses ``text/event-stream`` frames, skips keepalive comments (``: ...``) and ``retry:``
+        directives, fails closed on malformed or non-finite JSON, and scrubs every event strictly to
+        public mainnet market fields (``mids``, ``mids_at``, ``ctx``, ``ctx_at``, ``movers24``,
+        ``top``, ``clock.funding_next_ms``).
+        """
+        endpoint = check_licensed_endpoint("/api/stream")
+        if max_events is not None:
+            if isinstance(max_events, bool) or not isinstance(max_events, int) or max_events < 0:
+                raise ValueError("max_events must be None or a non-negative integer")
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+            raise ValueError("timeout_s must be a finite positive number")
+        timeout_f = float(timeout_s)
+        if not math.isfinite(timeout_f) or timeout_f <= 0.0:
+            raise ValueError("timeout_s must be a finite positive number")
+        if not self._config.token:
+            raise self._error(
+                "authentication token is required for this endpoint",
+                status_code=401,
+                endpoint=endpoint,
+                attempts=0,
+            )
+        return self._iter_market_ticks(endpoint=endpoint, max_events=max_events, timeout_s=timeout_f)
+
+    def _read_sse_lines(self, resp: Any, endpoint: str) -> Iterator[str]:
+        """Yield decoded text lines from an SSE response stream with strict per-line size caps."""
+        readline_fn = getattr(resp, "readline", None)
+        if callable(readline_fn):
+            while True:
+                try:
+                    raw = readline_fn(MAX_SSE_LINE_BYTES + 1)
+                except TypeError:
+                    raw = readline_fn()
+                if not raw:
+                    break
+                if isinstance(raw, str):
+                    raw_b = raw.encode("utf-8")
+                elif isinstance(raw, (bytes, bytearray)):
+                    raw_b = bytes(raw)
+                else:
+                    raise self._error("unexpected non-bytes SSE stream chunk", endpoint=endpoint)
+                if len(raw_b) > MAX_SSE_LINE_BYTES:
+                    raise self._error(
+                        f"SSE line exceeded maximum allowed size ({MAX_SSE_LINE_BYTES} bytes)",
+                        endpoint=endpoint,
+                    )
+                try:
+                    yield raw_b.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise self._error(f"invalid UTF-8 in SSE stream: {exc}", endpoint=endpoint) from None
+            return
+
+        buf = b""
+        while True:
+            try:
+                chunk = resp.read(4096)
+            except TypeError:
+                chunk = resp.read()
+            if not chunk:
+                break
+            if isinstance(chunk, str):
+                chunk_b = chunk.encode("utf-8")
+            elif isinstance(chunk, (bytes, bytearray)):
+                chunk_b = bytes(chunk)
+            else:
+                raise self._error("unexpected non-bytes SSE stream chunk", endpoint=endpoint)
+            buf += chunk_b
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    if len(buf) > MAX_SSE_LINE_BYTES:
+                        raise self._error(
+                            f"SSE line exceeded maximum allowed size ({MAX_SSE_LINE_BYTES} bytes)",
+                            endpoint=endpoint,
+                        )
+                    break
+                line_b = buf[: nl + 1]
+                buf = buf[nl + 1 :]
+                if len(line_b) > MAX_SSE_LINE_BYTES:
+                    raise self._error(
+                        f"SSE line exceeded maximum allowed size ({MAX_SSE_LINE_BYTES} bytes)",
+                        endpoint=endpoint,
+                    )
+                try:
+                    yield line_b.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise self._error(f"invalid UTF-8 in SSE stream: {exc}", endpoint=endpoint) from None
+        if buf:
+            if len(buf) > MAX_SSE_LINE_BYTES:
+                raise self._error(
+                    f"SSE line exceeded maximum allowed size ({MAX_SSE_LINE_BYTES} bytes)",
+                    endpoint=endpoint,
+                )
+            try:
+                yield buf.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise self._error(f"invalid UTF-8 in SSE stream: {exc}", endpoint=endpoint) from None
+
+    def _decode_sse_tick(self, data_lines: List[str], event_name: Optional[str], endpoint: str) -> Optional[Dict[str, Any]]:
+        if not data_lines:
+            return None
+        if event_name not in (None, "", "tick"):
+            return None
+        payload_text = "\n".join(data_lines)
+        try:
+            decoded = json.loads(payload_text, parse_constant=_reject_nonfinite_json)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise self._error(f"invalid SSE JSON payload: {exc}", status_code=200, endpoint=endpoint) from None
+        try:
+            return _scrub_stream_tick(decoded, endpoint=endpoint)
+        except ApexClientError as exc:
+            raise self._error(exc.message, status_code=200, endpoint=endpoint) from None
+
+    def _iter_market_ticks(
+        self,
+        *,
+        endpoint: str,
+        max_events: Optional[int],
+        timeout_s: float,
+    ) -> Iterator[Dict[str, Any]]:
+        if max_events == 0:
+            return
+        url = f"{self._config.base_url}{endpoint}"
+        headers = self._default_headers(require_auth=True, accept="text/event-stream")
+        headers["Cache-Control"] = "no-cache"
+        req = urllib.request.Request(url, data=None, headers=headers, method="GET")
+        try:
+            resp = self._invoke_opener(req, timeout=timeout_s)
+        except urllib.error.HTTPError as exc:
+            status = int(getattr(exc, "code", 0) or 0)
+            detail = ""
+            try:
+                raw_err = exc.read(4096)
+                if isinstance(raw_err, bytes):
+                    detail = raw_err.decode("utf-8", errors="replace").strip()
+                elif isinstance(raw_err, str):
+                    detail = raw_err.strip()
+            except Exception:
+                detail = ""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            reason = str(getattr(exc, "reason", "") or detail or "HTTP error")
+            msg = f"HTTP {status} error: {reason}"
+            if detail and detail != reason:
+                msg = f"{msg} ({detail[:240]})"
+            raise self._error(msg, status_code=status, endpoint=endpoint, attempts=1, retryable=status in RETRYABLE_STATUS_CODES) from None
+        except urllib.error.URLError as exc:
+            raise self._error(f"connection error: {exc.reason}", status_code=None, endpoint=endpoint, attempts=1, retryable=False) from None
+        except ApexClientError:
+            raise
+        except (TimeoutError, OSError) as exc:
+            raise self._error(f"transport error ({type(exc).__name__}): {exc}", status_code=None, endpoint=endpoint, attempts=1, retryable=False) from None
+
+        try:
+            status = int(getattr(resp, "status", None) or resp.getcode())
+            resp_headers = self._extract_headers(getattr(resp, "headers", None))
+            if status != 200:
+                snippet = ""
+                try:
+                    raw_err = resp.read(240)
+                    if isinstance(raw_err, bytes):
+                        snippet = raw_err.decode("utf-8", errors="replace").strip()
+                    elif isinstance(raw_err, str):
+                        snippet = raw_err.strip()
+                except Exception:
+                    snippet = ""
+                msg = f"HTTP {status} error"
+                if snippet:
+                    msg = f"{msg}: {snippet}"
+                raise self._error(msg, status_code=status, endpoint=endpoint, retryable=status in RETRYABLE_STATUS_CODES)
+
+            ctype = resp_headers.get("content-type", "")
+            if ctype and "text/event-stream" not in ctype.lower():
+                raise self._error(
+                    f"expected text/event-stream response content-type, got {ctype!r}",
+                    status_code=status,
+                    endpoint=endpoint,
+                )
+
+            emitted = 0
+            event_name: Optional[str] = None
+            data_lines: List[str] = []
+            data_bytes = 0
+            deadline = time.monotonic() + timeout_s
+
+            try:
+                for raw_line in self._read_sse_lines(resp, endpoint):
+                    if time.monotonic() > deadline:
+                        raise self._error(
+                            f"SSE stream timed out after {timeout_s:.1f}s without a market tick",
+                            status_code=None,
+                            endpoint=endpoint,
+                        )
+                    line = raw_line.rstrip("\r\n")
+                    if not line:
+                        tick = self._decode_sse_tick(data_lines, event_name, endpoint)
+                        event_name = None
+                        data_lines = []
+                        data_bytes = 0
+                        if tick is not None:
+                            yield tick
+                            emitted += 1
+                            deadline = time.monotonic() + timeout_s
+                            if max_events is not None and emitted >= max_events:
+                                return
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    field_name, sep, value = line.partition(":")
+                    if not sep:
+                        field_name, value = line, ""
+                    elif value.startswith(" "):
+                        value = value[1:]
+                    if field_name == "data":
+                        data_bytes += len(value.encode("utf-8")) + 1
+                        if data_bytes > MAX_RESPONSE_BYTES:
+                            raise self._error(
+                                f"SSE event exceeded maximum allowed size ({MAX_RESPONSE_BYTES} bytes)",
+                                status_code=200,
+                                endpoint=endpoint,
+                            )
+                        data_lines.append(value)
+                    elif field_name == "event":
+                        event_name = value.strip()
+                    # id / retry / unknown SSE fields are safely ignored
+                # Fail closed if stream ends mid-frame with unparsed data lines (e.g. malformed or truncated JSON).
+                if data_lines:
+                    tick = self._decode_sse_tick(data_lines, event_name, endpoint)
+                    if tick is not None and (max_events is None or emitted < max_events):
+                        yield tick
+            except ApexClientError:
+                raise
+            except (TimeoutError, OSError) as exc:
+                raise self._error(
+                    f"SSE transport error ({type(exc).__name__}): {exc}",
+                    status_code=None,
+                    endpoint=endpoint,
+                ) from None
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     @staticmethod
     def estimate_execution_algo(
