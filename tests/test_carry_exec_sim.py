@@ -801,17 +801,27 @@ def test_stale_ws_falls_back_to_parallel_rest_and_one_venue_down_to_one_read(tmp
 
 
 def test_a_failed_refresh_keeps_the_old_book_and_never_prices_off_it_once_stale(tmp_path):
+    import threading
     clock, m, bn, hl = world()
     ex = make(tmp_path, clock, bn, hl, {"ZRO": "400"}, cfg=E.Config(first_leg=E.BN))
     ex.start()
-    orig = hl.book
+    orig_hl, orig_bn = hl.book, bn.book
+    hl_timed_out = threading.Event()
 
     def failing(coin, symbol=""):
         if ex.pairs.get("ZRO") and ex.pairs["ZRO"].pending == {} and ex.pairs["ZRO"].clip is not None:
             clock.advance(3001)                                            # a slow read that fails: the old book is now stale too
+            hl_timed_out.set()
             raise S.B.TransportError("refresh lost")
-        return orig(coin, symbol)
+        return orig_hl(coin, symbol)
+
+    def bn_after_hl(coin, symbol=""):
+        if ex.pairs.get("ZRO") and ex.pairs["ZRO"].pending == {} and ex.pairs["ZRO"].clip is not None:
+            hl_timed_out.wait(timeout=2.0)                                 # deterministic: Binance fresh read finishes at/after the clock advance
+        return orig_bn(coin, symbol)
+
     hl.book = failing
+    bn.book = bn_after_hl
     rep = ex.run_pass()
     assert rep["refresh"][0][E.HL] == "error" and rep["refresh"][0][E.BN] == "rest" and rep["refresh"][0]["parallel"] is True
     assert any("hyperliquid refresh: TransportError" in e for e in ex.mk.coins["ZRO"].errors)
