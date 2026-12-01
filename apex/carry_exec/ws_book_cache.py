@@ -91,10 +91,12 @@ class BookCache:
             return True
 
     def lookup(self, venue: str, symbol: str, now_ms: int, max_age_ms: Optional[int] = None,
-               need_depth: bool = True) -> Tuple[Optional[E.Book], str]:
+               need_depth: bool = True, min_ts_ms: Optional[int] = None) -> Tuple[Optional[E.Book], str]:
         """(book, "hit") or (None, why: down | absent | stale). need_depth=False also takes a bookTicker (top of book): enough to price a
-        hedge or an unwind, which size from the imbalance, not from depth. Depth is preferred whenever it is fresh."""
+        hedge or an unwind, which size from the imbalance, not from depth. Depth is preferred whenever it is fresh. When min_ts_ms is set,
+        only books received at or after min_ts_ms (local monotonic clock) qualify; earlier pre-fill snapshots miss as stale."""
         lim = self.max_age_ms if max_age_ms is None else min(self.max_age_ms, int(max_age_ms))
+        floor = None if min_ts_ms is None else int(min_ts_ms)
         with self._lock:
             if not self._up.get(venue, False):
                 self.counts["miss_down"] += 1
@@ -105,15 +107,16 @@ class BookCache:
                 if e is None:
                     continue
                 seen = True
-                if 0 <= now_ms - e.book.recv_ms <= lim:
+                if 0 <= now_ms - e.book.recv_ms <= lim and (floor is None or e.book.recv_ms >= floor):
                     self.counts["hit"] += 1
                     return e.book, "hit"
             why = "stale" if seen else "absent"
             self.counts["miss_" + why] += 1
             return None, why
 
-    def get(self, venue: str, symbol: str, now_ms: int, max_age_ms: Optional[int] = None, need_depth: bool = True) -> Optional[E.Book]:
-        return self.lookup(venue, symbol, now_ms, max_age_ms, need_depth)[0]
+    def get(self, venue: str, symbol: str, now_ms: int, max_age_ms: Optional[int] = None, need_depth: bool = True,
+            min_ts_ms: Optional[int] = None) -> Optional[E.Book]:
+        return self.lookup(venue, symbol, now_ms, max_age_ms, need_depth, min_ts_ms=min_ts_ms)[0]
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:

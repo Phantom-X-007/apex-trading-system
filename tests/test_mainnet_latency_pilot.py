@@ -998,3 +998,160 @@ def test_batching_keeps_margin_ceiling_even_when_ttl_expires_inside_prepare(monk
     assert [f.ok for f in fills] == [True, True, False, False, False]
     assert all(f.error.startswith(MARGIN_SKIP) for f in fills[2:])
     assert after <= M.MARGIN_MAX + 1e-9 and v._group_margin_usd == 0
+
+
+# ================================================================================================ 7. Wave 48-A Opus 5.5 hardening
+def test_shared_exchange_dropped_on_market_metadata_refusals_but_kept_on_normal_refusals(monkeypatch, offline):
+    """Opus 5.5 hardening: any size/price/tick/precision/unknown-asset refusal in submit() or submit_many() drops the
+    cached shared_exchange so the next pass reloads fresh market tables; non-metadata refusals keep it cached."""
+    assert M._is_market_metadata_refusal(ccxt.BadSymbol("does not have market symbol XYZ/USDC:USDC")) is True
+    assert M._is_market_metadata_refusal(ccxt.InvalidOrder("Order has invalid size")) is True
+    assert M._is_market_metadata_refusal(ccxt.InvalidOrder("Price must be divisible by tick size")) is True
+    assert M._is_market_metadata_refusal(ccxt.ExchangeError("Unknown asset")) is True
+    assert M._is_market_metadata_refusal(KeyError("BTC/USDC:USDC")) is True
+    assert M._is_market_metadata_refusal("Order has invalid price") is True
+    assert M._is_market_metadata_refusal("Order could not immediately match against any resting orders.") is False
+    assert M._is_market_metadata_refusal("Insufficient margin") is False
+    assert M._is_market_metadata_refusal(ccxt.NetworkError("429 too many requests invalid price")) is False
+
+    # 1. Single-order submit(): non-metadata refusal keeps shared_exchange; metadata refusal drops it
+    ex, _ = mainnet_exchange()
+    M._EX.update(ex=ex, address=ADDR.lower(), key="k", built=time.time())
+    v = batch_venue(monkeypatch, ex, batch=False)
+    orig_create = ex.create_order
+    ex.create_order = lambda *a, **k: (_ for _ in ()).throw(ccxt.InvalidOrder("Order could not immediately match against any resting orders."))
+    f_nometa = v.submit(o("BTC", "0xaa01"))
+    assert not f_nometa.ok and M._EX.get("ex") is ex
+
+    ex.create_order = lambda *a, **k: (_ for _ in ()).throw(ccxt.InvalidOrder("Order has invalid size"))
+    f_size = v.submit(o("BTC", "0xaa02", -1, True))
+    assert not f_size.ok and M._EX == {}
+
+    # Dry-run never disturbs live shared_exchange cache
+    M._EX.update(ex=ex, address=ADDR.lower(), key="k", built=time.time())
+    v.dry = True
+    v.submit(o("BTC", "0xaa03", -1, True))
+    assert M._EX.get("ex") is ex
+    v.dry = False
+    ex.create_order = orig_create
+
+    # 2. Batch submit_many() LEG_REFUSED: non-metadata refusal keeps cache; size/asset refusal drops cache
+    def refuse_msg(msg):
+        return lambda req: ok_answer([{"error": msg} for _ in req["action"]["orders"]])
+
+    ex_b, _ = mainnet_exchange([refuse_msg("Order could not immediately match against any resting orders."),
+                                refuse_msg("Price must be divisible by tick size")])
+    M._EX.update(ex=ex_b, address=ADDR.lower(), key="k", built=time.time())
+    vb = batch_venue(monkeypatch, ex_b, batch=True)
+    fills1 = vb.submit_many([o("BTC", "0xaa11", -1, True), o("ETH", "0xaa12", -1, True)])
+    assert all(not f.ok for f in fills1) and M._EX.get("ex") is ex_b
+
+    fills2 = vb.submit_many([o("BTC", "0xaa13", -1, True), o("ETH", "0xaa14", -1, True)])
+    assert all(not f.ok for f in fills2) and M._EX == {}
+
+
+def test_one_pass_reloads_fresh_markets_immediately_after_flatten_metadata_refusal(monkeypatch, tmp_path):
+    """Opus 5.5 hardening: if a FLATTEN close hits a stale-metadata refusal on a cached shared_exchange, drop_exchange()
+    forces the very next pass (well inside EX_MAX_AGE_H) to build a fresh exchange and reload markets so FLATTEN completes."""
+    from tests import test_mainnet_e2e as e2e
+    w = e2e.World()
+    Path("state/fund/hl_shadow").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("APEX_HOST_ID", e2e.HOST)
+    for name, val in (("mainnet_shares", lambda *a, **k: {"sleeves": {}, "carry": 1.0, "proposals": []}), ("throttle", lambda *a, **k: 1.0)):
+        monkeypatch.setattr(dynamic, name, val)
+    monkeypatch.setattr(M, "mainnet_extras", lambda now: ({}, []))
+    for name, val in (("margin_modes", lambda *a, **k: {}), ("usdc_rates", lambda *a, **k: {}), ("weekend_of", lambda now: (now.floor("D"), False, False))):
+        monkeypatch.setattr(se, name, val)
+    monkeypatch.setattr(hx, "CONFIRM_S", 0)
+    monkeypatch.setattr(M, "_alert", lambda *a, **k: None)
+    M._save(M.ARMED, {"at": "now", "host": e2e.HOST})
+    M.BOOK.mkdir(parents=True, exist_ok=True)
+    e2e.ready(w, monkeypatch)
+
+    objs, real = [], M.make_exchange
+
+    def build(a, k):
+        idx = len(objs)
+        inner = CcxtLike(w)
+        if idx == 0:
+            orig_create = w.create_order
+
+            def stale_on_close(sym, typ, side, amt, px, params=None):
+                if (params or {}).get("reduceOnly"):
+                    raise ccxt.InvalidOrder("Order has invalid size")
+                return orig_create(sym, typ, side, amt, px, params)
+            inner.create_order = stale_on_close
+        ex = real(a, k, factory=lambda cfg: inner)
+        objs.append(ex)
+        return ex
+
+    monkeypatch.setattr(M, "make_exchange", build)
+    env = {"HL_MAINNET_ADDRESS": e2e.ADDR, "HL_MAINNET_AGENT_KEY": e2e.AGENT_KEY, "APEX_HOST_ID": e2e.HOST}
+    # Pass 1: build exchange #1, open positions normally
+    out1 = M.one_pass(env=env, post=w.post, reuse_exchange=True)
+    assert out1["status"] == "traded" and len(objs) == 1 and M._EX.get("ex") is objs[0]
+    # Trigger FLATTEN: Pass 2 reuses exchange #1, hits stale "Order has invalid size" on reduceOnly close -> drops cache!
+    M.FLATTEN.write_text("operator flatten\n", encoding="utf-8")
+    out2 = M.one_pass(env=env, post=w.post, reuse_exchange=True)
+    assert out2["status"] == "flatten_incomplete" and len(objs) == 1 and M._EX == {}
+    # Pass 3 (immediately after, well inside EX_MAX_AGE_H=1h): builds fresh exchange #2 with reloaded markets -> FLATTEN succeeds!
+    out3 = M.one_pass(env=env, post=w.post, reuse_exchange=True)
+    assert out3["status"] == "flattened" and len(objs) == 2 and objs[1].fetches == 1
+
+
+@pytest.mark.parametrize("hype_payload,why", [
+    ({}, "missing perp_HYPE"),
+    ({"spot_HYPE": 0.0}, "missing perp_HYPE"),
+    ({"spot_HYPE": 0.0, "perp_HYPE": "NaN"}, "non-finite"),
+    ({"spot_HYPE": 0.0, "perp_HYPE": "inf"}, "non-finite"),
+    ({"spot_HYPE": 0.0, "perp_HYPE": None}, "missing hype_sleeve.perp_HYPE"),
+    ({"spot_HYPE": 0.0, "perp_HYPE": True}, "boolean"),
+    ({"spot_HYPE": "NaN", "perp_HYPE": 0.0}, "non-finite"),
+])
+def test_carry_sameday_validates_hype_sleeve_perp_hype_is_finite(hype_payload, why):
+    M.set_config({"carry_sameday": True})
+    M.CARRY_SAMEDAY_TARGETS.parent.mkdir(parents=True, exist_ok=True)
+    doc = {"as_of": "2026-11-18", "binance_sleeve_perps": {"BTC": 0.01}, "hype_sleeve": hype_payload}
+    M.CARRY_SAMEDAY_TARGETS.write_text(json.dumps(doc), encoding="utf-8")
+    path, detail = M.carry_targets({**M.config(), "runner": "stack_core"}, NOW)
+    assert path == hx.TARGETS and why in detail and "day-late carry in use" in detail
+
+
+def test_carry_sameday_accepts_iso_utc_timestamps_and_today_intraday_without_accepting_72h_stale():
+    """Opus 5.5 hardening: explicit ISO-8601 UTC timestamps (`as_of_utc` or ISO in `as_of`) enforce exact
+    0h <= age <= 48h, while daily YYYY-MM-DD labels accept today's intraday targets (no false negative age)
+    and reject >=48h-stale targets (never accepting 72h-stale files)."""
+    M.set_config({"carry_sameday": True})
+    cfg = {**M.config(), "runner": "stack_core"}
+
+    def write_doc(doc):
+        M.CARRY_SAMEDAY_TARGETS.parent.mkdir(parents=True, exist_ok=True)
+        M.CARRY_SAMEDAY_TARGETS.write_text(json.dumps(doc), encoding="utf-8")
+
+    base = {"binance_sleeve_perps": {"BTC": 0.01}, "hype_sleeve": {"spot_HYPE": 0.0, "perp_HYPE": -0.05}}
+
+    # Today's intraday YYYY-MM-DD bar label (NOW = 2026-11-18 13:30 UTC -> 13.5h old): accepted!
+    write_doc({**base, "as_of": "2026-11-18"})
+    assert M.carry_targets(cfg, NOW)[0] == M.CARRY_SAMEDAY_TARGETS
+
+    # 2-days-old YYYY-MM-DD (61.5h at 13:30, 71.5h at 23:30): rejected (never accepts ~72h-stale targets!)
+    write_doc({**base, "as_of": "2026-11-16"})
+    assert M.carry_targets(cfg, NOW)[0] == hx.TARGETS
+    assert M.carry_targets(cfg, pd.Timestamp("2026-11-18 23:30"))[0] == hx.TARGETS
+
+    # Explicit as_of_utc ISO-8601 UTC timestamp: exact 0h <= age <= 48h
+    for ts_ok in ("2026-11-18T13:30:00Z", "2026-11-18T12:00:00+00:00", "2026-11-16T13:30:00Z"):
+        write_doc({**base, "as_of": "2026-11-18", "as_of_utc": ts_ok})
+        assert M.carry_targets(cfg, NOW)[0] == M.CARRY_SAMEDAY_TARGETS, ts_ok
+    for ts_bad in ("2026-11-18T13:31:00Z", "2026-11-16T13:29:00Z", "2026-11-18", "not-a-timestamp", ""):
+        write_doc({**base, "as_of": "2026-11-18", "as_of_utc": ts_bad})
+        assert M.carry_targets(cfg, NOW)[0] == hx.TARGETS, ts_bad
+
+    # Explicit ISO-8601 UTC timestamp directly inside `as_of`: exact 0h <= age <= 48h
+    for ts_ok in ("2026-11-18T12:00:00Z", "2026-11-16T13:30:00+00:00"):
+        write_doc({**base, "as_of": ts_ok})
+        p, detail = M.carry_targets(cfg, NOW)
+        assert p == M.CARRY_SAMEDAY_TARGETS and ts_ok in detail
+    for ts_bad in ("2026-11-18T14:00:00Z", "2026-11-16T13:29:00Z"):
+        write_doc({**base, "as_of": ts_bad})
+        assert M.carry_targets(cfg, NOW)[0] == hx.TARGETS, ts_bad

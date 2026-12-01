@@ -142,6 +142,26 @@ def test_napi_contracts_match_python_core_bridge_verbatim():
 
 
 @has_node
+def test_candidate_binary_paths_never_include_debug_builds():
+    script = """
+import assert from "node:assert/strict";
+import { candidateBinaryPaths } from "./rust/apex-napi/index.mjs";
+
+const paths = candidateBinaryPaths();
+assert.ok(paths.length >= 2, "expected release candidate binary paths");
+for (const p of paths) {
+  const norm = p.replace(/\\\\/g, "/").toLowerCase();
+  assert.ok(!norm.includes("/debug/"), `debug binary fallback must not be present: ${p}`);
+}
+assert.ok(paths.some((p) => p.replace(/\\\\/g, "/").includes("/target/release/")));
+console.log("NO_DEBUG_FALLBACK_OK");
+"""
+    proc = _run_node(["--input-type=module", "-e", script], env={"APEX_NAPI_DISABLE": "1"})
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert "NO_DEBUG_FALLBACK_OK" in proc.stdout
+
+
+@has_node
 def test_node_wrapper_fails_closed_when_native_binary_absent():
     script = """
 import assert from "node:assert/strict";

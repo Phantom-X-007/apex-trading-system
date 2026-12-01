@@ -12,9 +12,10 @@
  * cross the range is still verified on chain (and the verification batch also probes smaller sizes), so a model error
  * can only cost a missed opportunity, never a wrong send.
  *
- * Optional Rust N-API: rust/apex-napi/index.mjs may export v3SwapExactIn / v3SwapExactOut (string in, string|null out).
- * It is used only when it reproduces the exact JS results on every PARITY_VECTORS case; otherwise (or when it is
- * absent, as it is today) the exact JS BigInt implementation runs.
+ * Optional Rust N-API: rust/apex-napi/index.mjs exposes `mc_evm_v3_v4_quote` (along with `nativeLoaded`, refusing JS
+ * floats) or legacy `v3SwapExactIn` / `v3SwapExactOut` exports. It is used only when `nativeLoaded === true` (and
+ * `APEX_NAPI_DISABLE !== "1"`) AND it reproduces the exact JS results bit for bit on every PARITY_VECTORS case;
+ * otherwise (including CI without a compiled `.node` binary) the exact JS BigInt implementation runs fail closed.
  */
 
 import fs from "node:fs";
@@ -269,6 +270,10 @@ export const PARITY_VECTORS = Object.freeze([
   { sqrtPriceX96: 3_543_191_142_285_914_205_922_034n, liquidity: 123_456_789_012_345_678n, feePpm: 2_900, zeroForOne: false, amount: 1_000_000n },
 ]);
 
+const MC_MIN_SQRT_PRICE_X96 = 4_295_128_739n;
+const MC_MAX_SQRT_PRICE_X96 = 170_141_183_460_469_231_731_687_303_715_884_105_727n;
+const U128_MAX = (1n << 128n) - 1n;
+
 function napiWrap(mod) {
   const asIn = (r) => (r == null ? { ok: false, amountOut: 0n } : { ok: true, amountOut: BigInt(r) });
   const asOut = (r) => (r == null ? { ok: false, amountIn: 0n } : { ok: true, amountIn: BigInt(r) });
@@ -285,13 +290,49 @@ function napiWrap(mod) {
   });
 }
 
+function napiWrapMcEvm(mod) {
+  return Object.freeze({
+    source: "napi",
+    swapExactIn: ({ sqrtPriceX96, liquidity, feePpm, zeroForOne, amountIn }) => {
+      if (!poolOk({ sqrtPriceX96, liquidity, feePpm }) || typeof amountIn !== "bigint" || amountIn <= 0n) {
+        return { ok: false, amountOut: 0n };
+      }
+      const zfo = Boolean(zeroForOne);
+      const inDomain =
+        amountIn <= U128_MAX &&
+        liquidity <= U128_MAX &&
+        (zfo
+          ? sqrtPriceX96 > MC_MIN_SQRT_PRICE_X96 && sqrtPriceX96 <= MC_MAX_SQRT_PRICE_X96
+          : sqrtPriceX96 >= MC_MIN_SQRT_PRICE_X96 && sqrtPriceX96 < MC_MAX_SQRT_PRICE_X96);
+      if (!inDomain) {
+        return swapExactIn({ sqrtPriceX96, liquidity, feePpm, zeroForOne: zfo, amountIn });
+      }
+      const q = mod.mc_evm_v3_v4_quote(amountIn, {
+        sqrt_price_x96: sqrtPriceX96,
+        liquidity,
+        ticks: [],
+        zero_for_one: zfo,
+        fee_ppm: BigInt(feePpm),
+        hook_fee_ppm: 0n,
+        sqrt_price_limit_x96: zfo ? MC_MIN_SQRT_PRICE_X96 : MC_MAX_SQRT_PRICE_X96,
+      });
+      if (!q || typeof q.amount_out !== "bigint" || typeof q.sqrt_price_end_x96 !== "bigint" || typeof q.exhausted !== "boolean") {
+        throw new TypeError("mc_evm_v3_v4_quote returned malformed quote");
+      }
+      if (q.exhausted) return { ok: false, amountOut: 0n };
+      return { ok: true, amountOut: q.amount_out, sqrtAfter: q.sqrt_price_end_x96 };
+    },
+    swapExactOut,
+  });
+}
+
 /** Whether `impl` reproduces JS_IMPL exactly on every parity vector (both functions). */
 export function napiParity(impl) {
   for (const v of PARITY_VECTORS) {
     const base = { sqrtPriceX96: v.sqrtPriceX96, liquidity: v.liquidity, feePpm: v.feePpm, zeroForOne: v.zeroForOne };
     const a = JS_IMPL.swapExactIn({ ...base, amountIn: v.amount });
     const b = impl.swapExactIn({ ...base, amountIn: v.amount });
-    if (a.ok !== b.ok || a.amountOut !== b.amountOut) return false;
+    if (a.ok !== b.ok || a.amountOut !== b.amountOut || (b.sqrtAfter !== undefined && a.sqrtAfter !== b.sqrtAfter)) return false;
     const c = JS_IMPL.swapExactOut({ ...base, amountOut: v.amount });
     const d = impl.swapExactOut({ ...base, amountOut: v.amount });
     if (c.ok !== d.ok || c.amountIn !== d.amountIn) return false;
@@ -300,11 +341,15 @@ export function napiParity(impl) {
 }
 
 /**
- * Load the optional N-API sizer: { ok: true, impl } only when the module exists, exports both functions and passes
- * napiParity(); otherwise { ok: false, reason, impl: JS_IMPL } (NAPI_ABSENT / NAPI_LOAD_FAILED / NAPI_API_MISSING /
- * NAPI_PARITY_MISMATCH). Never throws.
+ * Load the optional N-API sizer: { ok: true, impl } only when the module exists, is enabled (`APEX_NAPI_DISABLE !== "1"`),
+ * exports either `mc_evm_v3_v4_quote` (with `nativeLoaded === true`) or legacy `v3SwapExactIn`/`v3SwapExactOut`, and passes
+ * napiParity(); otherwise { ok: false, reason, impl: JS_IMPL } (NAPI_DISABLED / NAPI_ABSENT / NAPI_LOAD_FAILED /
+ * NAPI_NATIVE_UNLOADED / NAPI_API_MISSING / NAPI_PARITY_MISMATCH). Never throws.
  */
-export async function loadNapiSizer({ modulePath = NAPI_PATH, exists = fs.existsSync, importer = (p) => import(pathToFileURL(p).href) } = {}) {
+export async function loadNapiSizer(options = {}) {
+  const { modulePath = NAPI_PATH, exists = fs.existsSync, importer } = options;
+  const useDefaultImporter = importer === undefined;
+  const env = options.env !== undefined ? options.env : process.env;
   let present = false;
   try {
     present = Boolean(exists(modulePath));
@@ -312,15 +357,28 @@ export async function loadNapiSizer({ modulePath = NAPI_PATH, exists = fs.exists
     present = false;
   }
   if (!present) return { ok: false, reason: "NAPI_ABSENT", impl: JS_IMPL };
+  if ((useDefaultImporter || options.env !== undefined) && env?.APEX_NAPI_DISABLE === "1") {
+    return { ok: false, reason: "NAPI_DISABLED", impl: JS_IMPL };
+  }
   let mod;
   try {
-    mod = await importer(modulePath);
+    const load = useDefaultImporter ? (p) => import(pathToFileURL(p).href) : importer;
+    mod = await load(modulePath);
   } catch {
     return { ok: false, reason: "NAPI_LOAD_FAILED", impl: JS_IMPL };
   }
   const fns = mod?.default && typeof mod.default === "object" ? mod.default : mod;
-  if (typeof fns?.v3SwapExactIn !== "function" || typeof fns?.v3SwapExactOut !== "function") return { ok: false, reason: "NAPI_API_MISSING", impl: JS_IMPL };
-  const impl = napiWrap(fns);
+  let impl = null;
+  if (typeof fns?.v3SwapExactIn === "function" && typeof fns?.v3SwapExactOut === "function") {
+    impl = napiWrap(fns);
+  } else if (typeof fns?.mc_evm_v3_v4_quote === "function") {
+    if (fns.nativeLoaded !== true) {
+      return { ok: false, reason: "NAPI_NATIVE_UNLOADED", impl: JS_IMPL };
+    }
+    impl = napiWrapMcEvm(fns);
+  } else {
+    return { ok: false, reason: "NAPI_API_MISSING", impl: JS_IMPL };
+  }
   let same = false;
   try {
     same = napiParity(impl);

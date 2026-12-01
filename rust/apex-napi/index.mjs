@@ -159,8 +159,6 @@ export function candidateBinaryPaths() {
     path.join(__dirname, "apex_napi.node"),
     path.join(__dirname, "target", "release", "apex_napi.node"),
     path.join(__dirname, "target", "release", lib),
-    path.join(__dirname, "target", "debug", "apex_napi.node"),
-    path.join(__dirname, "target", "debug", lib),
   ];
 }
 

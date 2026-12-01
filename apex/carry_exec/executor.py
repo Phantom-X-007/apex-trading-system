@@ -37,7 +37,7 @@ from . import gate
 from . import ws_book_cache as W
 
 JOURNAL, STATUS, CONFIG = "journal.jsonl", "status.json", "config.json"
-HALT, FLATTEN, REBASELINE = "HALT", "FLATTEN", "REBASELINE"
+HALT, FLATTEN, REBASELINE, ARMED = "HALT", "FLATTEN", "REBASELINE", "ARMED"
 CARRY_STATE = Path("state/paper/carry_book/book_state.json")
 
 _POOL: Dict[str, Any] = {"pool": None}
@@ -300,6 +300,7 @@ class PairExecutor:
         self.started = False
         self.books = books                               # injected (tests) or built at start when rc.ws_books
         self.feeds: List[Any] = []
+        self._min_book_ts: Dict[Tuple[str, str], int] = {}    # (venue, symbol) -> min mono_ms after a fill on that venue
 
     # -- start
     def start(self) -> None:
@@ -385,7 +386,56 @@ class PairExecutor:
         self.log(f"[pair-exec] EVENT {E.dumps(ev)}")
 
     # -- reads
-    def flags(self) -> E.Flags:
+    def _demote_reduce_only(self, reason: str, rep: Optional[Dict[str, Any]] = None) -> None:
+        prev = self.grant
+        if prev is None:
+            self.grant = gate.Grant(gate.PRODUCTION, "", Decimal(0), Decimal(0), "", True, f"{reason}: reductions only")
+        elif not prev.reduce_only:
+            self.grant = replace(prev, reduce_only=True, why=f"{reason}: reductions only")
+        else:
+            return
+        if gate._RUNTIME.get("grant") is prev:
+            gate._RUNTIME["grant"] = self.grant
+        ev = {"event": "ARMED_DEMOTED", "reason": reason}
+        if rep is not None and self.started:
+            self._event(ev, rep)
+        else:
+            if self.started:
+                rec = dict(ev)
+                rec.update(k="event", wall=self.wall_ms())
+                self._journal(rec)
+            self.log(f"[pair-exec] EVENT {E.dumps(ev)}")
+
+    def _reverify_armed(self, rep: Optional[Dict[str, Any]] = None) -> None:
+        """Production defense in depth: re-verify ARMED (existence, Ed25519 signature, host, 7-day expiry, and cap
+        coverage) on every pass. Any failure immediately demotes the running process to reduce-only (openings blocked;
+        reductions, unwinds, and FLATTEN remain allowed)."""
+        if self.cfg.env != gate.PRODUCTION:
+            return
+        if self.grant is None:
+            self._demote_reduce_only("production grant missing", rep)
+            return
+        if self.grant.reduce_only:
+            return
+        if not gate.build_promoted():
+            self._demote_reduce_only("build not promoted", rep)
+            return
+        armed_p = self.dir / ARMED
+        if not armed_p.is_file():
+            self._demote_reduce_only("ARMED file missing", rep)
+            return
+        try:
+            raw = armed_p.read_bytes()
+            armed = gate.parse_armed(raw, self.grant.host, self.wall_ms())
+        except (OSError, gate.GateRefused) as e:
+            why = str(e) if isinstance(e, gate.GateRefused) else f"ARMED unreadable: {type(e).__name__}"
+            self._demote_reduce_only(why, rep)
+            return
+        if self.cfg.total_cap_usdc > armed["cap_usdc"] or self.cfg.pair_cap_usdc > armed["pair_cap_usdc"]:
+            self._demote_reduce_only("config caps above current ARMED caps", rep)
+
+    def flags(self, rep: Optional[Dict[str, Any]] = None) -> E.Flags:
+        self._reverify_armed(rep)
         return E.Flags(halt=(self.dir / HALT).exists(), flatten=(self.dir / FLATTEN).exists(),
                        reduce_only=bool(self.grant is not None and self.grant.reduce_only))
 
@@ -408,10 +458,14 @@ class PairExecutor:
             self.rules[key] = leg.rules(coin, self.specs[coin].bn_symbol if venue == E.BN else coin)
         return self.rules[key]
 
-    def _cached(self, venue: str, symbol: str, need_depth: bool) -> Optional[E.Book]:
+    def _cached(self, venue: str, symbol: str, need_depth: bool, min_ts_ms: Optional[int] = None) -> Optional[E.Book]:
         if self.books is None:
             return None
-        return self.books.get(venue, symbol, self.mono_ms(), self.cfg.max_book_age_ms, need_depth=need_depth)
+        floor = self._min_book_ts.get((venue, symbol))
+        if floor is not None:
+            min_ts_ms = floor if min_ts_ms is None else max(min_ts_ms, floor)
+        return self.books.get(venue, symbol, self.mono_ms(), self.cfg.max_book_age_ms, need_depth=need_depth,
+                              min_ts_ms=min_ts_ms)
 
     def _read_book(self, venue: str, coin: str, symbol: str, need_depth: bool = True) -> E.Book:
         """The cache's book when it is fresh and in order, else the venue's REST read."""
@@ -650,8 +704,9 @@ class PairExecutor:
                  f"filled {cfb.S(out.filled)} {out.reason[:80]}")
         return out
 
-    def _refresh_books(self, coin: str, symbols: Mapping[str, str], order: Sequence[str]) -> Tuple[Dict[str, E.Book], Dict[str, str],
-                                                                                                    List[str], bool]:
+    def _refresh_books(self, coin: str, symbols: Mapping[str, str], order: Sequence[str],
+                       min_ts_by_venue: Optional[Mapping[str, int]] = None) -> Tuple[Dict[str, E.Book], Dict[str, str],
+                                                                                     List[str], bool]:
         """Books for the venues in `order` (the hedge venue first): the cache's at zero round trips; the misses over REST, both in
         parallel when both missed. (books, source per venue: ws | rest | error, errors, parallel?)."""
         got: Dict[str, E.Book] = {}
@@ -659,7 +714,8 @@ class PairExecutor:
         errs: List[str] = []
         miss = []
         for v in order:
-            b = self._cached(v, symbols[v], need_depth=False)
+            min_ts = None if min_ts_by_venue is None else min_ts_by_venue.get(v)
+            b = self._cached(v, symbols[v], need_depth=False, min_ts_ms=min_ts)
             if b is not None:
                 got[v], src[v] = b, "ws"
             else:
@@ -688,14 +744,22 @@ class PairExecutor:
 
     def _refresh_after(self, mk: E.Market, it: E.Intent, out: E.Outcome, rep: Optional[Dict[str, Any]] = None) -> E.Market:
         """New books for the coin just traded (we consumed liquidity; the hedge prices off the other venue) and the balances moved by
-        the fill, without an account read. Zero round trips when the WS cache is warm; at most one REST round trip otherwise."""
+        the fill, without an account read. Zero round trips when the WS cache is warm; at most one REST round trip otherwise. After a fill
+        (or ambiguous outcome) on a venue, min_ts_ms = fill_done_ms ensures a stale pre-fill WS book is never served for that venue."""
         cv = mk.coins.get(it.coin)
         if cv is None:
             return mk
         s = self.specs.get(it.coin) or CoinSpec(it.coin, f"{it.coin}USDT", it.coin)
         t0 = self.mono_ms()
+        min_ts_by_venue: Optional[Dict[str, int]] = None
+        if (out.state == E.DONE and out.filled > 0) or out.state == E.UNKNOWN:
+            filled_sym = s.bn_symbol if it.venue == E.BN else it.coin
+            floor = max(self._min_book_ts.get((it.venue, filled_sym), 0), t0)
+            self._min_book_ts[(it.venue, filled_sym)] = floor
+            min_ts_by_venue = {it.venue: floor}
         hedge = E.HL if it.venue == E.BN else E.BN
-        got, src, new_errs, parallel = self._refresh_books(it.coin, {E.BN: s.bn_symbol, E.HL: it.coin}, (hedge, it.venue))
+        got, src, new_errs, parallel = self._refresh_books(it.coin, {E.BN: s.bn_symbol, E.HL: it.coin}, (hedge, it.venue),
+                                                           min_ts_by_venue=min_ts_by_venue)
         bn_b, hl_b = got.get(E.BN, cv.bn), got.get(E.HL, cv.hl)  # a failed read keeps the old book: it ages out of freshness
         errs = list(cv.errors) + new_errs
         if rep is not None:
@@ -711,8 +775,9 @@ class PairExecutor:
                 free["USDT"] = free.get("USDT", Decimal(0)) + (-quote - fee_q if it.side == E.BUY else quote - fee_q)
             elif it.venue == E.HL and ntl is not None:
                 d_ntl = out.filled * it.ref_px if it.side == E.SELL else -out.filled * it.ref_px
-                if used is not None:                       # margin moves with notional; 1 per notional (1x) bounds it when unknown
-                    used = max(Decimal(0), used + d_ntl * E.margin_per_notional(used, ntl))
+                if used is not None:                       # production openings reserve conservative 1x margin bound
+                    per = E.margin_per_notional(used, ntl, env=self.cfg.env) if d_ntl > 0 else E.margin_per_notional(used, ntl)
+                    used = max(Decimal(0), used + d_ntl * per)
                 ntl = ntl + d_ntl
         coins = dict(mk.coins)
         coins[it.coin] = replace(cv, bn=bn_b, hl=hl_b, errors=tuple(errs))
@@ -725,7 +790,7 @@ class PairExecutor:
             self.start()
         self.lock.beat()
         rep: Dict[str, Any] = {"wall_ms": self.wall_ms(), "orders": [], "events": [], "lookups": [], "decisions": []}
-        fl = self.flags()
+        fl = self.flags(rep)
         rep["flags"] = asdict(fl)
         targets = self.targets_fn(self.wall_ms())
         rep["targets"] = None if targets is None else {c: cfb.S(v) for c, v in sorted(targets.items())}
@@ -736,6 +801,8 @@ class PairExecutor:
         # max_orders_per_pass caps the clips a pass STARTS; a started clip's hedges and unwinds follow at once (a pass must never end
         # between a lead and its hedge), up to a hard backstop of three times the cap for a venue that keeps answering with nothing.
         for _ in range(3 * self.cfg.max_orders_per_pass):
+            fl = self.flags(rep)
+            rep["flags"] = asdict(fl)
             mk = replace(mk, now_ms=self.mono_ms())
             d = E.decide(self.pairs, mk, fl, self.cfg, targets, self.wall_ms())
             if d.kind == E.SEND and d.intent.role == E.LEAD and leads >= self.cfg.max_orders_per_pass:
