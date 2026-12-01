@@ -1,4 +1,4 @@
-//! `apex_napi`: Native Node-API v8 cdylib exposing all 13 `apex_core` hot-path kernels to Node.js.
+//! `apex_napi`: Native Node-API v8 cdylib exposing all 16 `apex_core` hot-path kernels to Node.js.
 //!
 //! Exports:
 //!   Metadata & contracts:
@@ -6,6 +6,7 @@
 //!     - `speed_stack_contract`
 //!     - `solana_amm_contract`
 //!     - `multichain_amm_contract`
+//!     - `fleet_kernels_contract`
 //!   Speed stack (3):
 //!     - `eval_meme_shield_bitmask`
 //!     - `eval_jito_ev_lamports`
@@ -22,6 +23,10 @@
 //!     - `mc_woofi_pmm_quote`
 //!     - `mc_sui_deepbook_clob_quote`
 //!     - `mc_optimal_multichain_cycle_borrow`
+//!   Fleet kernels (3):
+//!     - `mc_erc4626_pendle_quote`
+//!     - `mc_pga_nash_tip_wei`
+//!     - `mc_hypercore_evm_arb_quote`
 
 mod kernels;
 pub mod napi_sys;
@@ -40,6 +45,7 @@ napi_fn!(cb_version, kernels::version);
 napi_fn!(cb_speed_stack_contract, kernels::speed_stack_contract);
 napi_fn!(cb_solana_amm_contract, kernels::solana_amm_contract);
 napi_fn!(cb_multichain_amm_contract, kernels::multichain_amm_contract);
+napi_fn!(cb_fleet_kernels_contract, kernels::fleet_kernels_contract);
 
 napi_fn!(cb_eval_meme_shield_bitmask, kernels::eval_meme_shield_bitmask);
 napi_fn!(cb_eval_jito_ev_lamports, kernels::eval_jito_ev_lamports);
@@ -56,6 +62,10 @@ napi_fn!(cb_mc_curve_stableswap_quote, kernels::mc_curve_stableswap_quote);
 napi_fn!(cb_mc_woofi_pmm_quote, kernels::mc_woofi_pmm_quote);
 napi_fn!(cb_mc_sui_deepbook_clob_quote, kernels::mc_sui_deepbook_clob_quote);
 napi_fn!(cb_mc_optimal_multichain_cycle_borrow, kernels::mc_optimal_multichain_cycle_borrow);
+
+napi_fn!(cb_mc_erc4626_pendle_quote, kernels::mc_erc4626_pendle_quote);
+napi_fn!(cb_mc_pga_nash_tip_wei, kernels::mc_pga_nash_tip_wei);
+napi_fn!(cb_mc_hypercore_evm_arb_quote, kernels::mc_hypercore_evm_arb_quote);
 
 /// Node-API self-contained module API version declaration (N-API v8).
 #[no_mangle]
@@ -74,6 +84,7 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
         e.export_fn(exp, c"speed_stack_contract", cb_speed_stack_contract)?;
         e.export_fn(exp, c"solana_amm_contract", cb_solana_amm_contract)?;
         e.export_fn(exp, c"multichain_amm_contract", cb_multichain_amm_contract)?;
+        e.export_fn(exp, c"fleet_kernels_contract", cb_fleet_kernels_contract)?;
 
         e.export_fn(exp, c"eval_meme_shield_bitmask", cb_eval_meme_shield_bitmask)?;
         e.export_fn(exp, c"eval_jito_ev_lamports", cb_eval_jito_ev_lamports)?;
@@ -94,6 +105,10 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
             c"mc_optimal_multichain_cycle_borrow",
             cb_mc_optimal_multichain_cycle_borrow,
         )?;
+
+        e.export_fn(exp, c"mc_erc4626_pendle_quote", cb_mc_erc4626_pendle_quote)?;
+        e.export_fn(exp, c"mc_pga_nash_tip_wei", cb_mc_pga_nash_tip_wei)?;
+        e.export_fn(exp, c"mc_hypercore_evm_arb_quote", cb_mc_hypercore_evm_arb_quote)?;
         Ok(())
     })
 }

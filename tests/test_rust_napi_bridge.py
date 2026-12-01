@@ -1,18 +1,20 @@
-"""Tests for the native Node.js N-API bridge (`rust/apex-napi/`) exposing all 13 `apex-core` hot-path kernels.
+"""Tests for the native Node.js N-API bridge (`rust/apex-napi/`) exposing all 16 `apex-core` hot-path kernels.
 
 What runs everywhere (including Linux CI without a prebuilt `.node`/`.so` binary):
-  * Static & contract invariants: all 3 contract strings in `rust/apex-napi/index.mjs` match `apex.core_bridge`
-    verbatim; all 13 kernels are exported; `rust/apex-napi/src/kernels.rs` has `#![forbid(unsafe_code)]` and zero
+  * Static & contract invariants: all 4 contract strings in `rust/apex-napi/index.mjs` match `apex.core_bridge`
+    verbatim; all 16 kernels (13 AMM/speed-stack + 3 Wave 49 fleet kernels) are exported; `rust/apex-napi/src/kernels.rs` has `#![forbid(unsafe_code)]` and zero
     floating-point types/clock/IO; `rust/apex-core/Cargo.toml` MSRV matches `proptest 1.12.0` (`>= 1.88`);
     `rust/.gitignore` ignores `target/`, `*.node`, `*.dll`, `*.so`, `*.dylib`.
   * `node --check` syntax validation on `index.mjs` and `test_napi_parity.mjs`.
   * Fail-closed absent-binary & `APEX_NAPI_DISABLE=1` tests via Node.js (`nativeLoaded === false`, fail-closed
-    outputs on `eval_meme_shield_bitmask`/`eval_jito_ev_lamports`, `ApexNapiUnavailableError` on the other 11 kernels).
+    outputs on `eval_meme_shield_bitmask`/`eval_jito_ev_lamports`, `ApexNapiUnavailableError` on the other 14 kernels),
+    while the exact JS BigInt fleet twins (`rust/apex-napi/fleet_twins.mjs`) still match the Python twins bit for bit.
 
 What runs when the local native binary is built (`cargo build --release --manifest-path rust/apex-napi/Cargo.toml`):
-  * Full 13-kernel parity & `hrtime.bigint()` microsecond latency suite (`node rust/apex-napi/test_napi_parity.mjs --json`).
-  * Python-driven seeded randomized cross-check (130 vectors across all 13 kernels) verifying 100% bit-for-bit
-    parity between the pure Python twin (`APEX_RUST_CORE=0`) and Node.js N-API native Rust.
+  * Full 16-kernel parity & `hrtime.bigint()` microsecond latency suite (`node rust/apex-napi/test_napi_parity.mjs --json`).
+  * Python-driven seeded randomized cross-check (160 vectors across all 16 kernels) verifying 100% bit-for-bit
+    parity between the pure Python twin (`APEX_RUST_CORE=0`) and Node.js N-API native Rust (fleet kernels also
+    against the JS BigInt twin).
   * Context-aware `worker_threads` verification proving `napi_register_module_v1` works safely on Node worker threads.
 """
 from __future__ import annotations
@@ -53,6 +55,12 @@ ALL_13_KERNELS = (
     "mc_sui_deepbook_clob_quote",
     "mc_optimal_multichain_cycle_borrow",
 )
+FLEET_KERNELS = (
+    "mc_erc4626_pendle_quote",
+    "mc_pga_nash_tip_wei",
+    "mc_hypercore_evm_arb_quote",
+)
+ALL_16_KERNELS = ALL_13_KERNELS + FLEET_KERNELS
 
 NODE = shutil.which("node")
 has_node = pytest.mark.skipif(NODE is None, reason="node binary is not installed")
@@ -93,7 +101,7 @@ def _strip_rust_comments_and_strings(text: str) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ static & CI-safe tests
-def test_napi_source_invariants_and_all_13_kernels_registered():
+def test_napi_source_invariants_and_all_16_kernels_registered():
     kernels_src = KERNELS_RS.read_text(encoding="utf-8")
     lib_src = LIB_RS.read_text(encoding="utf-8")
     index_src = INDEX_MJS.read_text(encoding="utf-8")
@@ -104,7 +112,7 @@ def test_napi_source_invariants_and_all_13_kernels_registered():
     for forbidden in ("std::net", "std::fs", "SystemTime", "Instant"):
         assert forbidden not in kernels_src, f"kernels.rs must not use {forbidden}"
 
-    for name in ALL_13_KERNELS:
+    for name in ALL_16_KERNELS:
         assert f"pub fn {name}(" in kernels_src, f"missing kernel fn {name} in kernels.rs"
         assert f'c"{name}"' in lib_src, f"missing N-API export {name} in lib.rs"
         assert f'"{name}"' in index_src, f"missing wrapper entry {name} in index.mjs"
@@ -138,6 +146,7 @@ def test_napi_contracts_match_python_core_bridge_verbatim():
         "speed_stack": CB.speed_stack_contract(),
         "solana_amm": CB.solana_amm_contract(),
         "multichain_amm": CB.multichain_amm_contract(),
+        "fleet_kernels": CB.fleet_kernels_contract(),
     }
 
 
@@ -185,6 +194,8 @@ assert.equal(missing.version(), null);
 assert.equal(missing.speed_stack_contract(), null);
 assert.equal(missing.solana_amm_contract(), null);
 assert.equal(missing.multichain_amm_contract(), null);
+assert.equal(missing.fleet_kernels_contract(), null);
+assert.equal(KERNELS.length, 16);
 
 const ms = missing.eval_meme_shield_bitmask(true, true, true, 0n, 0n, 0n, 9_999_999n, 0n, false, false);
 assert.deepEqual(ms, { passed: false, fail_bitmask: FAIL_INVALID_INPUT });
@@ -204,7 +215,7 @@ console.log("FAIL_CLOSED_OK");
 
 # ------------------------------------------------------------------------------------------------ native-binary parity tests
 @has_node
-def test_napi_full_13_kernel_parity_and_latency_script():
+def test_napi_full_16_kernel_parity_and_latency_script():
     st = _native_status()
     if not st or not st.get("nativeLoaded"):
         pytest.skip("rust/apex-napi native binary is not built in this environment")
@@ -214,10 +225,10 @@ def test_napi_full_13_kernel_parity_and_latency_script():
     summary = json.loads(proc.stdout)
     assert summary["ok"] is True
     assert summary["nativeLoaded"] is True
-    assert summary["kernelsVerified"] == 13
-    assert summary["vectorsValueParity"] >= 35
-    assert summary["vectorsRefusalParity"] >= 8
-    assert set(summary["latency"].keys()) == set(ALL_13_KERNELS)
+    assert summary["kernelsVerified"] == 16
+    assert summary["vectorsValueParity"] >= 45
+    assert summary["vectorsRefusalParity"] >= 15
+    assert set(summary["latency"].keys()) == set(ALL_16_KERNELS)
     for kernel, stats in summary["latency"].items():
         assert stats["p50_us"] < 100.0, f"{kernel} p50 latency too high: {stats}"
 
@@ -488,12 +499,85 @@ def test_python_driven_randomized_parity_against_node_napi(monkeypatch):
             "expected": _norm(CB.fast_optimal_multichain_cycle_borrow([mh1, mh2], 5, 10_000, mb_max, borrow_min=0)),
         })
 
-    assert len(cases) == 130
+        # 14. mc_erc4626_pendle_quote (Wave 49 fleet kernel)
+        now = 1_700_000_000 + rng.randint(0, 10**6)
+        fk_vault = dict(
+            total_assets=rng.randint(0, 10**30),
+            total_supply=rng.randint(0, 10**30),
+            decimals_offset=rng.choice((0, 3, 6, 12, 18)),
+            assets_in=rng.randint(0, 10**24),
+            shares_in=rng.randint(0, 10**24),
+        )
+        fk_pendle = dict(
+            pt_to_sy_rate_e18=rng.randint(8 * 10**17, 1_050_000_000_000_000_000),
+            sy_exchange_rate_e18=rng.randint(10**18, 13 * 10**17),
+            expiry_ts=now + rng.randint(1, 2 * 31_536_000),
+            now_ts=now,
+            reference_apr_bps=rng.randint(-2_000, 3_000),
+        )
+        fk_oracle = dict(
+            fast_price_e18=rng.randint(10**18, 10**22),
+            fast_conf_e18=rng.randint(0, 10**16),
+            fast_publish_ts=now - rng.randint(0, 5),
+            slow_price_e18=rng.randint(10**18, 10**22),
+            slow_updated_ts=now - rng.randint(0, 3_600),
+            now_ts=now,
+            max_fast_age_secs=10,
+            max_slow_age_secs=3_600,
+            cost_bps=rng.randint(0, 50),
+            min_edge_bps=rng.randint(0, 100),
+        )
+        fk_in = {**fk_vault, "pendle": fk_pendle if i % 3 else None, "oracle": fk_oracle if i % 2 == 0 else None}
+        cases.append({
+            "kernel": "mc_erc4626_pendle_quote",
+            "as_str": (i % 2 == 1),
+            "args": [_norm(fk_in)],
+            "expected": _norm(CB.fast_erc4626_pendle_quote(**fk_in)),
+        })
+
+        # 15. mc_pga_nash_tip_wei
+        pga_args = [rng.randint(0, 10**21), rng.randint(0, 10**19), rng.randint(0, 50), rng.randint(0, 10_000), rng.randint(0, 10_000)]
+        cases.append({
+            "kernel": "mc_pga_nash_tip_wei",
+            "as_str": (i % 2 == 1),
+            "args": _norm(pga_args),
+            "expected": _norm(CB.fast_pga_nash_tip_wei(*pga_args)),
+        })
+
+        # 16. mc_hypercore_evm_arb_quote
+        now_ms = 1_700_000_000_000 + rng.randint(0, 10**9)
+        px = rng.randint(10**18, 10**23)
+        arb_in = dict(
+            size_e18=rng.randint(10**15, 10**24),
+            core_px_e18=px + rng.randint(-(px // 100), px // 100),
+            evm_px_e18=px,
+            buy_on_evm=rng.choice((True, False)),
+            core_fee_ppm=rng.choice((150, 405, 450)),
+            evm_fee_ppm=rng.choice((0, 500, 3_000)),
+            slippage_bps=rng.randint(0, 30),
+            gas_cost_wei=rng.randint(0, 10**16),
+            hype_px_e18=rng.randint(10**18, 10**20),
+            min_profit_usd_e6=rng.randint(0, 10**7),
+            now_ms=now_ms,
+            core_quote_ms=now_ms - rng.randint(0, 500),
+            evm_quote_ms=now_ms - rng.randint(0, 500),
+            hype_px_ms=now_ms - rng.randint(0, 500),
+            max_quote_age_ms=1_000,
+        )
+        cases.append({
+            "kernel": "mc_hypercore_evm_arb_quote",
+            "as_str": (i % 2 == 1),
+            "args": [_norm(arb_in)],
+            "expected": _norm(CB.fast_hypercore_evm_arb_quote(**arb_in)),
+        })
+
+    assert len(cases) == 160
 
     node_runner = """
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import bridge from "./rust/apex-napi/index.mjs";
+import * as fleetTwins from "./rust/apex-napi/fleet_twins.mjs";
 
 function toBig(v, asStr) {
   if (typeof v === "string" && /^-?[0-9]+$/.test(v)) return asStr ? v : BigInt(v);
@@ -527,13 +611,16 @@ for (let i = 0; i < cases.length; i++) {
     : toBig(c.args, c.as_str);
   const got = ser(bridge[c.kernel](...args));
   assert.deepEqual(got, c.expected, `case ${i} (${c.kernel}) mismatch`);
+  if (fleetTwins.FLEET_KERNELS.includes(c.kernel)) {
+    assert.deepEqual(ser(fleetTwins[c.kernel](...args)), c.expected, `case ${i} (${c.kernel}) JS BigInt twin mismatch`);
+  }
 }
 console.log(JSON.stringify({ ok: true, checked: cases.length }));
 """
     proc = _run_node(["--input-type=module", "-e", node_runner], env={"APEX_NAPI_DISABLE": "0"}, stdin_text=json.dumps(cases))
     assert proc.returncode == 0, f"Randomized parity failed:\n{proc.stderr}\n{proc.stdout}"
     out = json.loads(proc.stdout)
-    assert out == {"ok": True, "checked": 130}
+    assert out == {"ok": True, "checked": 160}
 
 
 @has_node

@@ -11,6 +11,7 @@
 //!   speed_stack integer hot-path kernels: Meme Shield bitmask, Jito bundle EV, Hyperliquid ALO maker price
 //!   solana_amm exact integer Solana AMM quotes (CLMM ticks, DLMM bins, CPMM), cycle prescreen and optimal flash borrow
 //!   multichain_amm exact integer multi-chain AMM quotes (EVM V3/V4 Q96, Curve StableSwap-NG, WOOFi sPMM, Sui DeepBook CLOB) and mixed cycle borrow
+//!   fleet_kernels exact integer fleet decision kernels: OZ ERC-4626 previews + Pendle PT implied APR + Pyth/Chainlink lag edge, PGA Nash tip, HyperCore vs HyperEVM arb
 //!   py         the Python module (feature "python", built by maturin)
 //!
 //! Nothing here sends an order, holds a key or opens a connection.
@@ -18,6 +19,7 @@
 pub mod book;
 pub mod engine;
 pub mod fixed;
+pub mod fleet_kernels;
 pub mod flow_mm;
 pub mod hl;
 pub mod maker_exec;
