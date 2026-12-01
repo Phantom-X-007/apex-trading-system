@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
+import hmac
 import html
 import importlib
 import json
@@ -1612,7 +1614,79 @@ def build_ddq_payload(
         },
         "sections": sections,
     }
-    return _to_json_safe(payload)
+    clean_payload = _to_json_safe(payload)
+    clean_payload["pack_sha256"] = compute_ddq_pack_sha256(clean_payload)
+    return clean_payload
+
+
+_DDQ_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def compute_ddq_pack_sha256(payload: Mapping[str, Any]) -> str:
+    """Compute a deterministic canonical SHA-256 digest over a DDQ payload (excluding ``pack_sha256``)."""
+    body = {k: v for k, v in payload.items() if k != "pack_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def verify_ddq_pack_sha256(payload: Mapping[str, Any]) -> Tuple[bool, str]:
+    """Fail-closed integrity & zero-leakage verification of a SHA-256 sealed DDQ payload."""
+    if not isinstance(payload, Mapping) or payload.get("schema_version") != SCHEMA_VERSION:
+        return False, "invalid_schema"
+    digest = payload.get("pack_sha256")
+    if not isinstance(digest, str) or not _DDQ_SHA256_RE.fullmatch(digest):
+        return False, "invalid_pack_sha256"
+    try:
+        expected = compute_ddq_pack_sha256(payload)
+    except (TypeError, ValueError):
+        return False, "non_canonical_payload"
+    if not hmac.compare_digest(expected, digest):
+        return False, "digest_mismatch"
+    serialized = json.dumps(payload, sort_keys=True, allow_nan=False)
+    if re.search(r"0[xX][0-9a-fA-F]{40}(?![0-9a-fA-F])|0[xX][0-9a-fA-F]{64}(?![0-9a-fA-F])|https?://", serialized, re.IGNORECASE):
+        return False, "leakage_detected"
+    return True, "ok"
+
+
+def build_ddq_audit_pack_bundle(
+    root: Union[str, Path] = ".",
+    *,
+    tenant_license: Any,
+    now_ms: int,
+    brand_cfg: Optional[Mapping[str, Any]] = None,
+    now_utc: Optional[datetime] = None,
+    ledger_entries: int = 0,
+    ledger_chain_ok: bool = True,
+    three_plane_isolated: bool = True,
+    data_catalog_sha12: str = "",
+    causality_proofs: Sequence[Mapping[str, Any]] = (),
+) -> Dict[str, Any]:
+    """Build a unified, deterministically sealed DDQ + ``apex.audit_pack.v1`` institutional data-room bundle."""
+    from . import tenant_entitlements as TE
+
+    ddq = build_ddq_payload(root=root, brand_cfg=brand_cfg, now_utc=now_utc)
+    sec_ok = bool(ddq["sections"]["custody_and_key_security"]["facts"].get("static_security_audit_ok"))
+    audit_pack = TE.build_audit_certificate_pack(
+        tenant_license,
+        now_ms=now_ms,
+        security_audit_passed=sec_ok,
+        ledger_entries=ledger_entries,
+        ledger_chain_ok=ledger_chain_ok,
+        three_plane_isolated=three_plane_isolated,
+        data_catalog_sha12=data_catalog_sha12,
+        causality_proofs=causality_proofs,
+    )
+    bundle = {
+        "schema": "apex.ddq_audit_bundle.v1",
+        "ddq_pack_sha256": ddq["pack_sha256"],
+        "audit_pack_sha256": audit_pack["pack_sha256"],
+        "ddq": ddq,
+        "audit_certificate_pack": audit_pack,
+    }
+    bundle["bundle_sha256"] = hashlib.sha256(
+        json.dumps(bundle, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    return bundle
 
 
 # --------------------------------------------------------------------------- Markdown renderer

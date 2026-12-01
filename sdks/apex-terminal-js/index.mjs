@@ -1660,3 +1660,109 @@ export class TerminalEditionClient {
     }
   }
 }
+
+const MUTATING_HTTP_METHODS = Object.freeze(["post", "put", "patch", "delete", "options", "trace"]);
+
+/**
+ * Verify an OpenAPI 3.1 document against the strictly read-only APEX TERMINAL licensed surface.
+ * Zero network calls; fail-closed on missing/unauthorized routes, mutating methods, or auth/SSE drift.
+ */
+export function verifyOpenApiContract(spec) {
+  const violations = [];
+  if (!isPlainObject(spec)) {
+    return {
+      ok: false,
+      openapi_version: null,
+      spec_version: null,
+      sdk_version: SDK_VERSION,
+      endpoint_count: 0,
+      endpoints: [],
+      violations: ["SPEC_NOT_OBJECT"],
+    };
+  }
+
+  const oaVersion = typeof spec.openapi === "string" ? spec.openapi : "";
+  if (!oaVersion.startsWith("3.1.")) {
+    violations.push(`OPENAPI_VERSION_UNSUPPORTED:${oaVersion || "missing"}`);
+  }
+
+  const info = isPlainObject(spec.info) ? spec.info : {};
+  const specVersion = typeof info.version === "string" ? info.version : "";
+  if (specVersion !== SDK_VERSION) {
+    violations.push(`SDK_VERSION_MISMATCH:${specVersion || "missing"}!=${SDK_VERSION}`);
+  }
+
+  const paths = isPlainObject(spec.paths) ? spec.paths : {};
+  const expected = new Set(LICENSED_ALLOWED_PATHS);
+  const actual = new Set(Object.keys(paths));
+
+  for (const ep of [...expected].sort()) {
+    if (!actual.has(ep)) violations.push(`MISSING_ENDPOINT:${ep}`);
+  }
+  for (const ep of [...actual].sort()) {
+    if (!expected.has(ep)) violations.push(`UNAUTHORIZED_ENDPOINT:${ep}`);
+  }
+
+  const matched = [...actual].filter((ep) => expected.has(ep)).sort();
+  for (const ep of matched) {
+    const item = paths[ep];
+    if (!isPlainObject(item)) {
+      violations.push(`INVALID_PATH_ITEM:${ep}`);
+      continue;
+    }
+    const keysLower = new Set(Object.keys(item).map((k) => k.toLowerCase()));
+    if (!keysLower.has("get")) {
+      violations.push(`MISSING_GET_OPERATION:${ep}`);
+    }
+    for (const badMethod of MUTATING_HTTP_METHODS) {
+      if (keysLower.has(badMethod)) {
+        violations.push(`MUTATING_METHOD_FORBIDDEN:${ep}:${badMethod}`);
+      }
+    }
+    const op = isPlainObject(item.get) ? item.get : {};
+    const sec = op.security;
+    if (ep === "/api/ping") {
+      if (!Array.isArray(sec) || sec.length !== 0) {
+        violations.push("PING_MUST_ALLOW_UNAUTHENTICATED");
+      }
+    } else {
+      const hasAuth = Array.isArray(sec) && sec.some((s) => isPlainObject(s) && Object.hasOwn(s, "ApexTokenAuth"));
+      if (!hasAuth) {
+        violations.push(`ENDPOINT_MISSING_TOKEN_AUTH:${ep}`);
+      }
+    }
+    if (ep === "/api/stream") {
+      const responses = isPlainObject(op.responses) ? op.responses : {};
+      const r200 = isPlainObject(responses["200"]) ? responses["200"] : {};
+      const content = isPlainObject(r200.content) ? r200.content : {};
+      if (!Object.hasOwn(content, "text/event-stream")) {
+        violations.push("STREAM_MISSING_SSE_CONTENT_TYPE");
+      }
+      if (!Object.hasOwn(content, "application/json")) {
+        violations.push("STREAM_MISSING_JSON_SNAPSHOT_CONTENT_TYPE");
+      }
+    }
+  }
+
+  const comps = isPlainObject(spec.components) ? spec.components : {};
+  const schemes = isPlainObject(comps.securitySchemes) ? comps.securitySchemes : {};
+  const auth = isPlainObject(schemes.ApexTokenAuth) ? schemes.ApexTokenAuth : {};
+  if (auth.type !== "apiKey" || auth.in !== "header" || auth.name !== "X-APEX-Token") {
+    violations.push("INVALID_APEX_TOKEN_SECURITY_SCHEME");
+  }
+  const params = isPlainObject(comps.parameters) ? comps.parameters : {};
+  const edHdr = isPlainObject(params.ApexEditionHeader) ? params.ApexEditionHeader : {};
+  if (edHdr.in !== "header" || edHdr.name !== "X-APEX-Edition") {
+    violations.push("INVALID_APEX_EDITION_HEADER_PARAM");
+  }
+
+  return {
+    ok: violations.length === 0,
+    openapi_version: oaVersion || null,
+    spec_version: specVersion || null,
+    sdk_version: SDK_VERSION,
+    endpoint_count: matched.length,
+    endpoints: matched,
+    violations,
+  };
+}

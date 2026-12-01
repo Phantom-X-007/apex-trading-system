@@ -456,6 +456,17 @@ export interface ExecutionAlgoEstimate {
   sor_split: SorVenueSplit[];
 }
 
+export interface OpenApiContractVerification {
+  ok: boolean;
+  openapi_version: string | null;
+  spec_version: string | null;
+  sdk_version: "1.2.0";
+  endpoint_count: number;
+  endpoints: LicensedEndpointPath[];
+  violations: string[];
+}
+
+export declare function verifyOpenApiContract(spec: Record<string, unknown>): OpenApiContractVerification;
 export declare function redactToken(text: unknown, token?: string): string;
 export declare function validateBaseUrl(baseUrl: string): string;
 export declare function checkLicensedEndpoint(path: string): LicensedEndpointPath;

@@ -49,6 +49,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -353,11 +354,191 @@ class JsonlLog {
 // the mtime-based deadman would kill and eventually quarantine a healthy bot. It is still stopped by GLOBAL_HALT and by
 // its own HALT file, and it refuses any non-"0" MEME_JITO_LIVE_ARMED itself (exit 2).
 // ------------------------------------------------------------------------------------------------------------------
+export const GAS_FLOOR_SPECS = Object.freeze({
+  HYPE: Object.freeze({ asset: "HYPE", decimals: 18, minBalance: "0.5", minBaseUnits: 500_000_000_000_000_000n }),
+  SUI: Object.freeze({ asset: "SUI", decimals: 9, minBalance: "2.0", minBaseUnits: 2_000_000_000n }),
+  ETH: Object.freeze({ asset: "ETH", decimals: 18, minBalance: "0.05", minBaseUnits: 50_000_000_000_000_000n }),
+  SOL: Object.freeze({ asset: "SOL", decimals: 9, minBalance: "0.5", minBaseUnits: 500_000_000n }),
+});
+
+export const VPS_PROFILES = Object.freeze({
+  "tokyo-mev": Object.freeze([
+    "mev_bot",
+    "keepers_evm",
+    "evm_hidden_edges_bot",
+    "univ4_fluid_bot",
+    "oracle_rebase_bot",
+    "pga_gas_optimizer",
+    "stablecoin_depeg_bot",
+    "hypercore_evm_arb",
+  ]),
+  "tokyo-sui": Object.freeze(["sui_mev_bot"]),
+  "eu-solana-meme": Object.freeze(["sol_jito_bot", "meme_jito_bot"]),
+  tokyo: Object.freeze([
+    "mev_bot",
+    "sui_mev_bot",
+    "keepers_evm",
+    "evm_hidden_edges_bot",
+    "univ4_fluid_bot",
+    "oracle_rebase_bot",
+    "pga_gas_optimizer",
+    "stablecoin_depeg_bot",
+    "hypercore_evm_arb",
+  ]),
+  solana: Object.freeze(["sol_jito_bot", "meme_jito_bot"]),
+  all: Object.freeze([
+    "mev_bot",
+    "sui_mev_bot",
+    "keepers_evm",
+    "evm_hidden_edges_bot",
+    "univ4_fluid_bot",
+    "oracle_rebase_bot",
+    "pga_gas_optimizer",
+    "sol_jito_bot",
+    "stablecoin_depeg_bot",
+    "hypercore_evm_arb",
+    "meme_jito_bot",
+  ]),
+});
+
+/** Parse a non-negative decimal balance string/bigint/integer into exact BigInt base units. Fail-closed -> null. */
+export function parseDecimalToBaseUnits(value, decimals) {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) return null;
+  if (typeof value === "boolean" || value === null || value === undefined) return null;
+  if (typeof value === "bigint") {
+    if (value < 0n) return null;
+    return value * 10n ** BigInt(decimals);
+  }
+  let raw;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0) return null;
+    raw = value.toFixed(decimals);
+  } else if (typeof value === "string") {
+    raw = value.trim();
+  } else {
+    return null;
+  }
+  if (!/^\d+(?:\.\d+)?$/.test(raw)) return null;
+  const [whole, frac = ""] = raw.split(".");
+  if (frac.length > decimals) return null;
+  const padded = frac.padEnd(decimals, "0");
+  try {
+    return BigInt(whole) * 10n ** BigInt(decimals) + (padded ? BigInt(padded) : 0n);
+  } catch {
+    return null;
+  }
+}
+
+function resolveGasFloorSpec(asset, overrides = null) {
+  const key = String(asset || "ETH").toUpperCase();
+  const base = GAS_FLOOR_SPECS[key] ?? GAS_FLOOR_SPECS.ETH;
+  if (overrides && Object.hasOwn(overrides, key)) {
+    const ov = overrides[key];
+    const units = typeof ov === "bigint" ? ov : parseDecimalToBaseUnits(ov, base.decimals);
+    if (units !== null) {
+      return {
+        asset: base.asset,
+        decimals: base.decimals,
+        minBalance: typeof ov === "bigint" ? `${ov.toString()} base_units` : String(ov),
+        minBaseUnits: units,
+      };
+    }
+  }
+  return base;
+}
+
+/**
+ * Evaluate a bot's native gas balance against its minimum floor using exact BigInt base units.
+ * Fail-closed when live-armed and telemetry is missing, or whenever telemetry is malformed/NaN/negative.
+ */
+export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = null } = {}) {
+  const asset = String((spec && spec.gasAsset) || "ETH").toUpperCase();
+  const floorSpec = resolveGasFloorSpec(asset, floors);
+  const base = {
+    asset: floorSpec.asset,
+    floor: floorSpec.minBalance,
+    floor_base_units: floorSpec.minBaseUnits.toString(),
+  };
+
+  let rawVal;
+  let isBaseUnits = false;
+  if (telemetry && typeof telemetry === "object") {
+    if (telemetry.gas_balance_base_units !== undefined && telemetry.gas_balance_base_units !== null) {
+      rawVal = telemetry.gas_balance_base_units;
+      isBaseUnits = true;
+    } else if (telemetry.gas_balance !== undefined && telemetry.gas_balance !== null) {
+      rawVal = telemetry.gas_balance;
+    } else if (telemetry.native_balance !== undefined && telemetry.native_balance !== null) {
+      rawVal = telemetry.native_balance;
+    } else if (telemetry.wallet_gas_balance !== undefined && telemetry.wallet_gas_balance !== null) {
+      rawVal = telemetry.wallet_gas_balance;
+    } else if (telemetry.gas && typeof telemetry.gas === "object" && telemetry.gas.balance !== undefined && telemetry.gas.balance !== null) {
+      rawVal = telemetry.gas.balance;
+    } else if (telemetry.gas_balances && typeof telemetry.gas_balances === "object" && Object.hasOwn(telemetry.gas_balances, asset)) {
+      rawVal = telemetry.gas_balances[asset];
+    } else if (Object.hasOwn(telemetry, asset)) {
+      rawVal = telemetry[asset];
+    }
+  }
+
+  if (rawVal === undefined) {
+    if (liveArmed) {
+      return {
+        ...base,
+        observed: null,
+        observed_base_units: null,
+        status: "MISSING_TELEMETRY_FAIL_CLOSED",
+        ok: false,
+        breached: true,
+      };
+    }
+    return {
+      ...base,
+      observed: null,
+      observed_base_units: null,
+      status: "UNREPORTED_PAPER",
+      ok: true,
+      breached: false,
+    };
+  }
+
+  let observedUnits = null;
+  if (isBaseUnits) {
+    if (typeof rawVal === "bigint" && rawVal >= 0n) observedUnits = rawVal;
+    else if (typeof rawVal === "string" && /^\d+$/.test(rawVal.trim())) observedUnits = BigInt(rawVal.trim());
+    else if (typeof rawVal === "number" && Number.isSafeInteger(rawVal) && rawVal >= 0) observedUnits = BigInt(rawVal);
+  } else {
+    observedUnits = parseDecimalToBaseUnits(rawVal, floorSpec.decimals);
+  }
+
+  if (observedUnits === null) {
+    return {
+      ...base,
+      observed: scrubSecrets(String(rawVal)).slice(0, 64),
+      observed_base_units: null,
+      status: "INVALID_TELEMETRY_FAIL_CLOSED",
+      ok: false,
+      breached: true,
+    };
+  }
+
+  const breached = observedUnits < floorSpec.minBaseUnits;
+  return {
+    ...base,
+    observed: typeof rawVal === "bigint" ? rawVal.toString() : String(rawVal),
+    observed_base_units: observedUnits.toString(),
+    status: breached ? "GAS_FLOOR_BREACHED" : "OK",
+    ok: !breached,
+    breached,
+  };
+}
+
 function botSpec(o) {
   return Object.freeze({
     onceArgs: Object.freeze(["--once"]),
     statusFile: "keeper_status.json",
     hostProfile: "tokyo",
+    gasAsset: "ETH",
     ...o,
     stateDir: o.stateDir ?? o.id,
     runArgs: Object.freeze([...(o.runArgs ?? [])]),
@@ -365,17 +546,17 @@ function botSpec(o) {
 }
 
 export const FLEET = Object.freeze([
-  botSpec({ id: "mev_bot", label: "HyperEVM MEV keeper (sealed kit)", entry: "mev_bot/hyperevm_ws_keeper.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "APEX_MEV_LIVE_ARMED" }),
-  botSpec({ id: "sui_mev_bot", label: "Sui PTB keeper", entry: "sui_mev_bot/sui_keeper.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "SUI_MEV_LIVE_ARMED" }),
-  botSpec({ id: "keepers_evm", label: "EVM protocol keepers (PegKeeper, Sky, Avantis)", entry: "keepers_evm/keeper_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "KEEPER_LIVE_ARMED" }),
-  botSpec({ id: "evm_hidden_edges_bot", label: "EVM hidden edges (Firepit, Morpho PreLiq, Euler EVC)", entry: "evm_hidden_edges_bot/hidden_edges_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "HIDDEN_EDGES_LIVE_ARMED" }),
-  botSpec({ id: "univ4_fluid_bot", label: "Uniswap v4 / Fluid / OEV bot", entry: "univ4_fluid_bot/univ4_fluid_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "UNIV4_FLUID_LIVE_ARMED" }),
-  botSpec({ id: "oracle_rebase_bot", label: "Oracle-lag, rebase and Pendle bot", entry: "oracle_rebase_bot/oracle_rebase_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "ORACLE_REBASE_LIVE_ARMED" }),
-  botSpec({ id: "pga_gas_optimizer", label: "PGA gas-auction calibrator", entry: "pga_gas_optimizer/pga_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "PGA_LIVE_ARMED", statusFile: "fee_advisory.json" }),
-  botSpec({ id: "sol_jito_bot", label: "Solana Jito flash-liq and LST scanner", entry: "sol_jito_bot/sol_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "SOL_JITO_LIVE_ARMED", hostProfile: "solana" }),
-  botSpec({ id: "stablecoin_depeg_bot", label: "Stablecoin depeg, StableSwap-NG and PSM scanner", entry: "stablecoin_depeg_bot/depeg_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "STABLE_DEPEG_LIVE_ARMED" }),
-  botSpec({ id: "hypercore_evm_arb", label: "HyperEVM <-> HyperCore precompile and cross-pool lag arb radar", entry: "hypercore_evm_arb/hypercore_arb_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "HYPERCORE_ARB_LIVE_ARMED" }),
-  botSpec({ id: "meme_jito_bot", label: "Solana meme-launch Jito shadow bot (shadow only)", entry: "meme_jito_bot/meme_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "MEME_JITO_LIVE_ARMED", hostProfile: "solana", statusFile: null }),
+  botSpec({ id: "mev_bot", label: "HyperEVM MEV keeper (sealed kit)", entry: "mev_bot/hyperevm_ws_keeper.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "APEX_MEV_LIVE_ARMED", gasAsset: "HYPE" }),
+  botSpec({ id: "sui_mev_bot", label: "Sui PTB keeper", entry: "sui_mev_bot/sui_keeper.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "SUI_MEV_LIVE_ARMED", gasAsset: "SUI" }),
+  botSpec({ id: "keepers_evm", label: "EVM protocol keepers (PegKeeper, Sky, Avantis)", entry: "keepers_evm/keeper_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "KEEPER_LIVE_ARMED", gasAsset: "ETH" }),
+  botSpec({ id: "evm_hidden_edges_bot", label: "EVM hidden edges (Firepit, Morpho PreLiq, Euler EVC)", entry: "evm_hidden_edges_bot/hidden_edges_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "HIDDEN_EDGES_LIVE_ARMED", gasAsset: "ETH" }),
+  botSpec({ id: "univ4_fluid_bot", label: "Uniswap v4 / Fluid / OEV bot", entry: "univ4_fluid_bot/univ4_fluid_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "UNIV4_FLUID_LIVE_ARMED", gasAsset: "ETH" }),
+  botSpec({ id: "oracle_rebase_bot", label: "Oracle-lag, rebase and Pendle bot", entry: "oracle_rebase_bot/oracle_rebase_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "ORACLE_REBASE_LIVE_ARMED", gasAsset: "ETH" }),
+  botSpec({ id: "pga_gas_optimizer", label: "PGA gas-auction calibrator", entry: "pga_gas_optimizer/pga_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "PGA_LIVE_ARMED", statusFile: "fee_advisory.json", gasAsset: "HYPE" }),
+  botSpec({ id: "sol_jito_bot", label: "Solana Jito flash-liq and LST scanner", entry: "sol_jito_bot/sol_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "SOL_JITO_LIVE_ARMED", hostProfile: "solana", gasAsset: "SOL" }),
+  botSpec({ id: "stablecoin_depeg_bot", label: "Stablecoin depeg, StableSwap-NG and PSM scanner", entry: "stablecoin_depeg_bot/depeg_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "STABLE_DEPEG_LIVE_ARMED", gasAsset: "ETH" }),
+  botSpec({ id: "hypercore_evm_arb", label: "HyperEVM <-> HyperCore precompile and cross-pool lag arb radar", entry: "hypercore_evm_arb/hypercore_arb_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "HYPERCORE_ARB_LIVE_ARMED", gasAsset: "HYPE" }),
+  botSpec({ id: "meme_jito_bot", label: "Solana meme-launch Jito shadow bot (shadow only)", entry: "meme_jito_bot/meme_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "MEME_JITO_LIVE_ARMED", hostProfile: "solana", statusFile: null, gasAsset: "SOL" }),
 ]);
 
 const ARMED_KEY_RE = /(?:^|_)ARMED$/i;
@@ -541,6 +722,7 @@ function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
     id: spec.id,
     label: String(spec.label ?? spec.id),
     hostProfile: String(spec.hostProfile ?? "tokyo"),
+    gasAsset: String(spec.gasAsset ?? "ETH").toUpperCase(),
     enabled,
     deployed,
     reason,
@@ -560,7 +742,7 @@ function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
 }
 
 /**
- * Validate and resolve a configuration. `input`: { root, stateRoot, paths, tunables, bots: {id: override}, only, fleet }.
+ * Validate and resolve a configuration. `input`: { root, stateRoot, paths, tunables, bots: {id: override}, only, profile, gasFloors, fleet }.
  * `fleet` (a replacement bot table with explicit `command` / `args`) is for programmatic use and tests; the --config
  * file can only set `tunables` and per-bot `enabled` / `allowLive` / `runArgs` / `onceArgs` / `heartbeatStaleMs`,
  * never a command, so a config file cannot make the supervisor run anything but the repository's own entry points.
@@ -574,8 +756,21 @@ export function resolveConfig(input = {}) {
   if (ids.size !== table.length) throw new ConfigError("duplicate bot id in fleet table");
   const overrides = input.bots ?? {};
   for (const id of Object.keys(overrides)) if (!ids.has(id)) throw new ConfigError(`config names an unknown bot: ${scrubSecrets(id)}`);
-  const only = input.only ? new Set(input.only) : null;
-  if (only) for (const id of only) if (!ids.has(id)) throw new ConfigError(`--only names an unknown bot: ${scrubSecrets(String(id))}`);
+  let profile = null;
+  let profileOnly = null;
+  if (input.profile) {
+    const key = String(input.profile).trim().toLowerCase();
+    if (!Object.hasOwn(VPS_PROFILES, key)) {
+      throw new ConfigError(`unknown profile: ${scrubSecrets(key)} (expected one of: ${Object.keys(VPS_PROFILES).join(", ")})`);
+    }
+    profile = key;
+    profileOnly = new Set(VPS_PROFILES[key].filter((id) => ids.has(id)));
+  }
+  const explicitOnly = input.only ? new Set(input.only) : null;
+  if (explicitOnly) for (const id of explicitOnly) if (!ids.has(id)) throw new ConfigError(`--only names an unknown bot: ${scrubSecrets(String(id))}`);
+  let only = explicitOnly;
+  if (profileOnly && explicitOnly) only = new Set([...explicitOnly].filter((id) => profileOnly.has(id)));
+  else if (profileOnly) only = profileOnly;
   const bots = table.map((spec) => resolveBot(spec, Object.hasOwn(overrides, spec.id) ? overrides[spec.id] : undefined, { root, stateRoot, only, tunables }));
   const paths = {
     status: path.join(stateRoot, "fleet_supervisor_status.json"),
@@ -583,9 +778,18 @@ export function resolveConfig(input = {}) {
     globalHalt: path.join(stateRoot, "GLOBAL_HALT"),
     releaseDir: path.join(stateRoot, "fleet_release"),
     lock: path.join(stateRoot, "fleet_supervisor.lock"),
+    gasBalances: path.join(stateRoot, "gas_balances.json"),
     ...(input.paths ?? {}),
   };
-  return Object.freeze({ root, stateRoot, tunables, bots: Object.freeze(bots), paths: Object.freeze(paths) });
+  return Object.freeze({
+    root,
+    stateRoot,
+    profile,
+    gasFloors: input.gasFloors ? Object.freeze({ ...input.gasFloors }) : null,
+    tunables,
+    bots: Object.freeze(bots),
+    paths: Object.freeze(paths),
+  });
 }
 
 /** Read and validate a --config JSON file (tunables + per-bot overrides only). */
@@ -688,6 +892,7 @@ class BotRuntime {
     this.heartbeat = null;
     this.lastHbCheckMs = 0;
     this.liveEffective = "0";
+    this.gasWatchdog = evaluateGasFloor(spec, null, { liveArmed: false });
   }
 
   alive() {
@@ -727,7 +932,18 @@ export class FleetSupervisor {
    * @param {boolean} [o.lock]   single-instance lock (default true)
    * @param {Function} [o.probe] existence probe, fail-closed (injectable for tests)
    */
-  constructor({ cfg, env = process.env, clock = Date.now, echo = null, lock = true, probe = probeFile } = {}) {
+  constructor({
+    cfg,
+    env = process.env,
+    clock = Date.now,
+    echo = null,
+    lock = true,
+    probe = probeFile,
+    gasFloors = null,
+    gasBalances = null,
+    gasFloorHaltOnBreach = false,
+    metricsFile = null,
+  } = {}) {
     this.cfg = cfg;
     this.t = cfg.tunables;
     this.paths = cfg.paths;
@@ -737,6 +953,10 @@ export class FleetSupervisor {
     this.useLock = lock;
     this.lockHeld = false;
     this.probe = probe;
+    this.gasFloors = gasFloors ?? cfg.gasFloors ?? null;
+    this.gasBalances = gasBalances;
+    this.gasFloorHaltOnBreach = Boolean(gasFloorHaltOnBreach);
+    this.metricsFile = metricsFile ? path.resolve(metricsFile) : null;
     const arm = fleetArmedFromEnv(env);
     this.fleetLiveArmed = arm.armed;
     this.fleetArmNote = arm.note;
@@ -761,6 +981,7 @@ export class FleetSupervisor {
     for (const spec of cfg.bots) {
       const bot = new BotRuntime(spec);
       bot.liveEffective = buildChildEnv(env, spec, { fleetLiveArmed: this.fleetLiveArmed })[spec.liveArmedKey] ?? "0";
+      bot.gasWatchdog = evaluateGasFloor(spec, null, { liveArmed: false, floors: this.gasFloors });
       this.bots.set(spec.id, bot);
     }
   }
@@ -793,15 +1014,19 @@ export class FleetSupervisor {
   snapshot(now = this.clock()) {
     const counts = {};
     const bots = {};
+    const breachedBots = [];
     for (const [id, b] of this.bots) {
       counts[b.state] = (counts[b.state] ?? 0) + 1;
       const crashes = b.crashTimes.filter((ts) => now - ts <= this.t.crashWindowMs).length;
+      if (b.gasWatchdog && b.gasWatchdog.breached) breachedBots.push(id);
       bots[id] = {
         state: b.state,
         enabled: b.spec.enabled,
         deployed: b.spec.deployed,
         not_deployed_reason: b.spec.reason,
         host_profile: b.spec.hostProfile,
+        gas_asset: b.spec.gasAsset,
+        gas_watchdog: b.gasWatchdog,
         pid: b.pid,
         started_ms: b.startedMs,
         uptime_ms: b.startedMs !== null && b.alive() ? now - b.startedMs : null,
@@ -821,6 +1046,11 @@ export class FleetSupervisor {
         output_tail: b.tail.slice(-3),
       };
     }
+    const floors = {};
+    for (const asset of Object.keys(GAS_FLOOR_SPECS)) {
+      const f = resolveGasFloorSpec(asset, this.gasFloors);
+      floors[asset] = { min_balance: f.minBalance, min_base_units: f.minBaseUnits.toString(), decimals: f.decimals };
+    }
     return scrubDeep({
       schema: STATUS_SCHEMA,
       version: SUPERVISOR_VERSION,
@@ -829,6 +1059,7 @@ export class FleetSupervisor {
         pid: process.pid,
         mode: this.mode,
         state: this.state,
+        profile: this.cfg.profile ?? null,
         started_ms: this.startedMs,
         heartbeat_ms: now,
         fleet_live_armed: this.fleetLiveArmed,
@@ -842,6 +1073,11 @@ export class FleetSupervisor {
         note: this.haltNote,
         error: this.haltError,
       },
+      gas_watchdog: {
+        ok: breachedBots.length === 0,
+        breached_bots: breachedBots.sort(),
+        floors,
+      },
       summary: counts,
       bots,
       recent_events: this.recent,
@@ -852,7 +1088,15 @@ export class FleetSupervisor {
 
   writeStatus(now = this.clock()) {
     try {
-      atomicWriteFileSync(this.paths.status, `${JSON.stringify(this.snapshot(now), null, 2)}\n`);
+      const snap = this.snapshot(now);
+      atomicWriteFileSync(this.paths.status, `${JSON.stringify(snap, null, 2)}\n`);
+      if (this.metricsFile) {
+        try {
+          atomicWriteFileSync(this.metricsFile, formatPrometheusMetrics(snap));
+        } catch {
+          this.statusWriteErrors++;
+        }
+      }
       this.lastStatusMs = now;
       this.dirty = false;
     } catch {
@@ -1142,6 +1386,112 @@ export class FleetSupervisor {
     }
   }
 
+  /** Trigger a unified kill switch across all managed bots (writes GLOBAL_HALT + per-bot HALT markers + SIGTERM). */
+  triggerGlobalHalt(reason = "SIGNAL_KILLSWITCH") {
+    const now = this.clock();
+    const safeReason = scrubSecrets(String(reason || "SIGNAL_KILLSWITCH")).slice(0, 160);
+    try {
+      writeFileExclusiveSync(this.paths.globalHalt, this.haltText(now, safeReason));
+    } catch (e) {
+      this.emit("GLOBAL_HALT_WRITE_FAILED", { error: scrubSecrets((e && e.code) || "EIO") });
+    }
+    this.enterGlobalHalt(now, { present: true, error: null });
+    this.writeStatus(now);
+  }
+
+  /** Read optional per-bot gas balance telemetry (bot status file, shared gas_balances.json, or injected map). */
+  readGasTelemetry(bot) {
+    if (this.gasBalances && typeof this.gasBalances === "object") {
+      if (Object.hasOwn(this.gasBalances, bot.spec.id)) {
+        const entry = this.gasBalances[bot.spec.id];
+        return entry && typeof entry === "object" ? entry : { gas_balance: entry };
+      }
+      if (Object.hasOwn(this.gasBalances, bot.spec.gasAsset)) {
+        return { gas_balance: this.gasBalances[bot.spec.gasAsset] };
+      }
+    }
+    if (bot.spec.statusPath) {
+      try {
+        const st = fs.statSync(bot.spec.statusPath);
+        if (st.isFile() && st.size <= MAX_STATUS_BYTES) {
+          const parsed = JSON.parse(fs.readFileSync(bot.spec.statusPath, "utf8"));
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            (parsed.gas_balance !== undefined ||
+              parsed.native_balance !== undefined ||
+              parsed.wallet_gas_balance !== undefined ||
+              parsed.gas_balance_base_units !== undefined ||
+              parsed.gas !== undefined ||
+              parsed.gas_balances !== undefined)
+          ) {
+            return parsed;
+          }
+        }
+      } catch {
+        /* ignore unreadable/unparsable status for gas extraction */
+      }
+    }
+    if (this.paths.gasBalances) {
+      try {
+        const st = fs.statSync(this.paths.gasBalances);
+        if (st.isFile() && st.size <= MAX_STATUS_BYTES) {
+          const parsed = JSON.parse(fs.readFileSync(this.paths.gasBalances, "utf8"));
+          if (parsed && typeof parsed === "object") {
+            if (Object.hasOwn(parsed, bot.spec.id)) {
+              const entry = parsed[bot.spec.id];
+              return entry && typeof entry === "object" ? entry : { gas_balance: entry };
+            }
+            if (Object.hasOwn(parsed, bot.spec.gasAsset)) {
+              return { gas_balance: parsed[bot.spec.gasAsset] };
+            }
+          }
+        }
+      } catch {
+        /* optional gas_balances.json absent or unreadable */
+      }
+    }
+    return null;
+  }
+
+  /** Evaluate native gas floor for one bot; emit alerts and fail closed on breach when armed or halt-on-breach is enabled. */
+  checkGasFloor(bot, now) {
+    const prevBreached = Boolean(bot.gasWatchdog && bot.gasWatchdog.breached);
+    const telemetry = this.readGasTelemetry(bot);
+    const result = evaluateGasFloor(bot.spec, telemetry, {
+      liveArmed: bot.liveEffective === "1",
+      floors: this.gasFloors,
+    });
+    bot.gasWatchdog = result;
+    if (result.breached && !prevBreached) {
+      this.emit("GAS_FLOOR_BREACHED", {
+        bot: bot.spec.id,
+        asset: result.asset,
+        floor: result.floor,
+        observed: result.observed,
+        status: result.status,
+      });
+    } else if (!result.breached && prevBreached) {
+      this.emit("GAS_FLOOR_RECOVERED", {
+        bot: bot.spec.id,
+        asset: result.asset,
+        floor: result.floor,
+        observed: result.observed,
+      });
+    }
+    const shouldHalt =
+      result.breached &&
+      (this.gasFloorHaltOnBreach ||
+        (bot.liveEffective === "1" && result.status !== "MISSING_TELEMETRY_FAIL_CLOSED"));
+    if (shouldHalt) {
+      this.writeBotHalt(bot, now, `GAS_FLOOR_BREACHED:${result.asset}:${result.status}`);
+      if (bot.alive()) this.requestStop(bot, "GAS_FLOOR_BREACHED", now);
+      else if (["PENDING", "BACKOFF"].includes(bot.state)) bot.state = "BOT_HALTED";
+      return false;
+    }
+    return true;
+  }
+
   // ---- per-bot supervision ---------------------------------------------------------------------------------------
   tickBot(bot, now) {
     if (this.state === "GLOBAL_HALTED") return;
@@ -1209,6 +1559,7 @@ export class FleetSupervisor {
       }
       return;
     }
+    if (!this.checkGasFloor(bot, now)) return;
     if (!bot.spec.statusPath) return;
     const interval = Math.max(this.t.tickMs, Math.min(5_000, Math.floor(bot.spec.heartbeatStaleMs / 4)));
     if (now - bot.startedMs < this.t.heartbeatGraceMs || now - bot.lastHbCheckMs < interval) return;
@@ -1235,6 +1586,7 @@ export class FleetSupervisor {
       }
       return;
     }
+    if (this.mode !== "once" && !this.checkGasFloor(bot, now)) return;
     const argv = this.mode === "once" ? bot.spec.onceArgv : bot.spec.runArgv;
     const env = buildChildEnv(this.env, bot.spec, { fleetLiveArmed: this.fleetLiveArmed });
     const gen = ++bot.gen;
@@ -1366,6 +1718,10 @@ export class FleetSupervisor {
       bot.state = "STOPPED";
       return;
     }
+    if (stopReason === "GAS_FLOOR_BREACHED") {
+      bot.state = "BOT_HALTED";
+      return;
+    }
     if (stopReason === "GLOBAL_HALT") {
       bot.state = "PENDING"; // the halt was lifted while this child was dying: restart it fresh
       bot.nextStartMs = now;
@@ -1424,10 +1780,13 @@ export function buildPlan(cfg, env = process.env) {
     const childEnv = buildChildEnv(env, b, { fleetLiveArmed: arm.armed });
     const armedKeys = Object.keys(childEnv).filter((k) => ARMED_KEY_RE.test(k)).sort();
     const display = (argv) => [path.basename(b.command).replace(/\.exe$/i, ""), ...argv.map((a) => (path.isAbsolute(a) ? rel(a) : a))];
+    const gasFloor = resolveGasFloorSpec(b.gasAsset, cfg.gasFloors);
     return {
       id: b.id,
       label: b.label,
       host_profile: b.hostProfile,
+      gas_asset: gasFloor.asset,
+      gas_floor: gasFloor.minBalance,
       enabled: b.enabled,
       deployed: b.deployed,
       plan: !b.enabled ? "DISABLED" : !b.deployed ? `NOT_DEPLOYED (${b.reason ?? "NO_RUNNER"})` : "SUPERVISE",
@@ -1448,6 +1807,7 @@ export function buildPlan(cfg, env = process.env) {
     schema: "apex.fleet_supervisor.plan.v1",
     version: SUPERVISOR_VERSION,
     mode: "DRY_RUN_PLAN",
+    profile: cfg.profile ?? null,
     node: process.version,
     root: cfg.root,
     fleet_live_armed: arm.armed,
@@ -1463,6 +1823,193 @@ export function buildPlan(cfg, env = process.env) {
       live_armed_effective: bots.filter((b) => b.live_armed_effective === "1").length,
     },
     bots,
+  });
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Prometheus /metrics text + JSON /health snapshot emitter (Wave 49 / S7-A, strictly loopback-only)
+// ------------------------------------------------------------------------------------------------------------------
+function promEscape(value) {
+  return scrubSecrets(String(value ?? ""))
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n");
+}
+
+function promNum(value, fallback = 0) {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+/** Render a FleetSupervisor status snapshot in Prometheus text exposition format (version 0.0.4). Zero secrets. */
+export function formatPrometheusMetrics(snapshot) {
+  const snap = snapshot && typeof snapshot === "object" ? snapshot : {};
+  const sup = snap.supervisor ?? {};
+  const gh = snap.global_halt ?? {};
+  const gw = snap.gas_watchdog ?? {};
+  const bots = snap.bots && typeof snap.bots === "object" ? snap.bots : {};
+  const summary = snap.summary && typeof snap.summary === "object" ? snap.summary : {};
+
+  const lines = [
+    "# HELP apex_fleet_supervisor_up 1 when the fleet supervisor is running, 0 when stopped or globally halted.",
+    "# TYPE apex_fleet_supervisor_up gauge",
+    `apex_fleet_supervisor_up{state="${promEscape(sup.state ?? "UNKNOWN")}",mode="${promEscape(sup.mode ?? "run")}"} ${sup.state === "RUNNING" ? 1 : 0}`,
+    "# HELP apex_fleet_supervisor_global_halt 1 when GLOBAL_HALT is active across the fleet.",
+    "# TYPE apex_fleet_supervisor_global_halt gauge",
+    `apex_fleet_supervisor_global_halt ${gh.present ? 1 : 0}`,
+    "# HELP apex_fleet_supervisor_live_armed 1 when APEX_FLEET_LIVE_ARMED=1 on the supervisor.",
+    "# TYPE apex_fleet_supervisor_live_armed gauge",
+    `apex_fleet_supervisor_live_armed ${sup.fleet_live_armed ? 1 : 0}`,
+    "# HELP apex_fleet_supervisor_write_errors_total Telemetry write error counters.",
+    "# TYPE apex_fleet_supervisor_write_errors_total counter",
+    `apex_fleet_supervisor_write_errors_total{stream="events"} ${promNum(snap.event_write_errors)}`,
+    `apex_fleet_supervisor_write_errors_total{stream="status"} ${promNum(snap.status_write_errors)}`,
+    "# HELP apex_fleet_gas_watchdog_breached_bots Number of bots currently breaching their native gas floor.",
+    "# TYPE apex_fleet_gas_watchdog_breached_bots gauge",
+    `apex_fleet_gas_watchdog_breached_bots ${Array.isArray(gw.breached_bots) ? gw.breached_bots.length : 0}`,
+    "# HELP apex_fleet_bots_by_state Count of managed bots per lifecycle state.",
+    "# TYPE apex_fleet_bots_by_state gauge",
+  ];
+  for (const state of Object.keys(summary).sort()) {
+    lines.push(`apex_fleet_bots_by_state{state="${promEscape(state)}"} ${promNum(summary[state])}`);
+  }
+  lines.push("# HELP apex_fleet_bot_up 1 when the bot process is in RUNNING state.");
+  lines.push("# TYPE apex_fleet_bot_up gauge");
+  lines.push("# HELP apex_fleet_bot_starts_total Cumulative process starts for each bot.");
+  lines.push("# TYPE apex_fleet_bot_starts_total counter");
+  lines.push("# HELP apex_fleet_bot_failures_total Cumulative failures for each bot.");
+  lines.push("# TYPE apex_fleet_bot_failures_total counter");
+  lines.push("# HELP apex_fleet_bot_quarantined 1 when the bot is quarantined by the crash-loop breaker.");
+  lines.push("# TYPE apex_fleet_bot_quarantined gauge");
+  lines.push("# HELP apex_fleet_bot_live_armed 1 when live execution env passthrough is active for the bot.");
+  lines.push("# TYPE apex_fleet_bot_live_armed gauge");
+  lines.push("# HELP apex_fleet_bot_gas_floor_ok 1 when native gas balance meets floor (or paper unreported), 0 on breach.");
+  lines.push("# TYPE apex_fleet_bot_gas_floor_ok gauge");
+  lines.push("# HELP apex_fleet_bot_heartbeat_age_ms Observed heartbeat age in milliseconds (-1 when unavailable).");
+  lines.push("# TYPE apex_fleet_bot_heartbeat_age_ms gauge");
+
+  for (const id of Object.keys(bots).sort()) {
+    const b = bots[id] ?? {};
+    const labels = `bot="${promEscape(id)}",profile="${promEscape(b.host_profile ?? "tokyo")}",gas_asset="${promEscape(b.gas_asset ?? "ETH")}"`;
+    const gasOk = b.gas_watchdog ? (b.gas_watchdog.ok ? 1 : 0) : 1;
+    const hbAge = b.heartbeat && Number.isFinite(b.heartbeat.age_ms) ? b.heartbeat.age_ms : -1;
+    lines.push(`apex_fleet_bot_up{${labels}} ${b.state === "RUNNING" ? 1 : 0}`);
+    lines.push(`apex_fleet_bot_starts_total{${labels}} ${promNum(b.total_starts)}`);
+    lines.push(`apex_fleet_bot_failures_total{${labels}} ${promNum(b.total_failures)}`);
+    lines.push(`apex_fleet_bot_quarantined{${labels}} ${b.state === "QUARANTINED" ? 1 : 0}`);
+    lines.push(`apex_fleet_bot_live_armed{${labels}} ${b.live_armed_effective === "1" ? 1 : 0}`);
+    lines.push(`apex_fleet_bot_gas_floor_ok{${labels}} ${gasOk}`);
+    lines.push(`apex_fleet_bot_heartbeat_age_ms{${labels}} ${hbAge}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/** Build a clean, zero-secret JSON health snapshot from a FleetSupervisor status snapshot. */
+export function buildHealthSnapshot(snapshot) {
+  const snap = snapshot && typeof snapshot === "object" ? snapshot : {};
+  const sup = snap.supervisor ?? {};
+  const gh = snap.global_halt ?? {};
+  const gw = snap.gas_watchdog ?? {};
+  const bots = snap.bots && typeof snap.bots === "object" ? snap.bots : {};
+  const summary = snap.summary && typeof snap.summary === "object" ? snap.summary : {};
+  const breached = Array.isArray(gw.breached_bots) ? gw.breached_bots : [];
+  const quarantined = promNum(summary.QUARANTINED);
+  const running = promNum(summary.RUNNING);
+  const botHalted = promNum(summary.BOT_HALTED);
+  const ok = sup.state === "RUNNING" && !gh.present && quarantined === 0 && breached.length === 0;
+  const status = gh.present
+    ? "GLOBAL_HALTED"
+    : !ok
+      ? breached.length > 0
+        ? "GAS_FLOOR_BREACHED"
+        : quarantined > 0
+          ? "DEGRADED_QUARANTINED"
+          : String(sup.state ?? "DEGRADED")
+      : "HEALTHY";
+  const botSummary = {};
+  for (const id of Object.keys(bots).sort()) {
+    const b = bots[id] ?? {};
+    botSummary[id] = {
+      state: b.state ?? "UNKNOWN",
+      host_profile: b.host_profile ?? "tokyo",
+      gas_asset: b.gas_asset ?? "ETH",
+      gas_status: b.gas_watchdog ? b.gas_watchdog.status : "UNREPORTED_PAPER",
+      gas_ok: b.gas_watchdog ? Boolean(b.gas_watchdog.ok) : true,
+      live_armed_effective: b.live_armed_effective ?? "0",
+      total_starts: promNum(b.total_starts),
+      total_failures: promNum(b.total_failures),
+    };
+  }
+  return scrubDeep({
+    schema: "apex.fleet_supervisor.health.v1",
+    version: SUPERVISOR_VERSION,
+    ok,
+    status,
+    supervisor_state: sup.state ?? "UNKNOWN",
+    profile: sup.profile ?? null,
+    heartbeat_ms: sup.heartbeat_ms ?? null,
+    global_halt: Boolean(gh.present),
+    fleet_live_armed: Boolean(sup.fleet_live_armed),
+    bots_total: Object.keys(bots).length,
+    running,
+    quarantined,
+    bot_halted: botHalted,
+    gas_floor_breached: breached,
+    bots: botSummary,
+  });
+}
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+
+/**
+ * Start a strictly loopback-only HTTP server serving Prometheus `/metrics` and JSON `/health`.
+ * Refuses any non-loopback bind address (fail closed).
+ */
+export function startMetricsServer({ supervisor, host = "127.0.0.1", port = 0 } = {}) {
+  const cleanHost = String(host || "").trim().toLowerCase();
+  if (!LOOPBACK_HOSTS.has(cleanHost)) {
+    throw new ConfigError(`metrics server refuses non-loopback host: ${scrubSecrets(cleanHost)}`);
+  }
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new ConfigError(`metrics port must be an integer in [0, 65535] (got ${scrubSecrets(String(port))})`);
+  }
+  const server = http.createServer((req, res) => {
+    const urlPath = String(req.url || "/").split("?")[0];
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "no-store");
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("method not allowed\n");
+      return;
+    }
+    const snap = typeof supervisor === "function" ? supervisor() : supervisor.snapshot();
+    if (urlPath === "/metrics") {
+      const body = formatPrometheusMetrics(snap);
+      res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
+      res.end(req.method === "HEAD" ? "" : body);
+      return;
+    }
+    if (urlPath === "/health" || urlPath === "/healthz") {
+      const health = buildHealthSnapshot(snap);
+      const body = `${JSON.stringify(health, null, 2)}\n`;
+      res.writeHead(health.ok ? 200 : 503, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(req.method === "HEAD" ? "" : body);
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("not found\n");
+  });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, cleanHost, () => {
+      server.removeListener("error", reject);
+      const addr = server.address();
+      resolve({
+        server,
+        host: cleanHost,
+        port: typeof addr === "object" && addr ? addr.port : port,
+        close: () => new Promise((done) => server.close(() => done())),
+      });
+    });
   });
 }
 
@@ -1597,15 +2144,18 @@ export async function auditFleetNextgenReadiness({
 // ------------------------------------------------------------------------------------------------------------------
 // CLI
 // ------------------------------------------------------------------------------------------------------------------
-export const USAGE = `usage: node deploy/fleet_supervisor.mjs (--dry-run-plan | --once | --run) [--root DIR] [--only id,id] [--config FILE] [--help]
-  --dry-run-plan   print the supervision plan as JSON; spawns nothing, writes nothing
-  --once           run every bot once in its own one-shot mode, write status, exit (1 if a bot failed, 3 if GLOBAL_HALT)
-  --run            supervise until SIGINT / SIGTERM (stays up and refuses restarts while GLOBAL_HALT exists)
-  --root DIR       repository root (default: the parent of deploy/; state lives in DIR/state/paper)
-  --only a,b       supervise only these bot ids (env APEX_FLEET_ONLY)
-  --config FILE    JSON with {"tunables": {...}, "bots": {"<id>": {"enabled", "allowLive", "runArgs", ...}}}
+export const USAGE = `usage: node deploy/fleet_supervisor.mjs (--dry-run-plan | --once | --run) [--root DIR] [--only id,id] [--profile NAME] [--config FILE] [--metrics-port PORT] [--metrics-file FILE] [--help]
+  --dry-run-plan     print the supervision plan as JSON; spawns nothing, writes nothing
+  --once             run every bot once in its own one-shot mode, write status, exit (1 if a bot failed, 3 if GLOBAL_HALT)
+  --run              supervise until SIGINT / SIGTERM (stays up and refuses restarts while GLOBAL_HALT exists; SIGUSR2 engages GLOBAL_HALT)
+  --root DIR         repository root (default: the parent of deploy/; state lives in DIR/state/paper)
+  --only a,b         supervise only these bot ids (env APEX_FLEET_ONLY)
+  --profile NAME     supervise a VPS profile preset: tokyo-mev, tokyo-sui, eu-solana-meme, tokyo, solana, all (env APEX_FLEET_PROFILE)
+  --config FILE      JSON with {"tunables": {...}, "bots": {"<id>": {"enabled", "allowLive", "runArgs", ...}}}
+  --metrics-port P   optional loopback-only (127.0.0.1) Prometheus /metrics + JSON /health HTTP server port (env APEX_FLEET_METRICS_PORT)
+  --metrics-file F   optional atomic Prometheus .prom snapshot path (env APEX_FLEET_METRICS_FILE)
 Disarmed by default: every *_LIVE_ARMED is forced to "0" unless APEX_FLEET_LIVE_ARMED=1 AND the bot has allowLive: true.
-Emergency stop: create state/paper/GLOBAL_HALT.`;
+Emergency stop: create state/paper/GLOBAL_HALT or send SIGUSR2.`;
 
 class UsageError extends Error {
   constructor(message) {
@@ -1615,18 +2165,26 @@ class UsageError extends Error {
 }
 
 export function parseArgs(argv) {
-  const out = { mode: null, root: null, only: null, config: null, help: false };
+  const out = { mode: null, root: null, only: null, profile: null, config: null, metricsPort: null, metricsFile: null, help: false };
   const modes = { "--dry-run-plan": "dry-run-plan", "--once": "once", "--run": "run" };
+  const valueFlags = {
+    "--root": "root",
+    "--only": "only",
+    "--profile": "profile",
+    "--config": "config",
+    "--metrics-port": "metricsPort",
+    "--metrics-file": "metricsFile",
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--help" || a === "-h") out.help = true;
     else if (Object.hasOwn(modes, a)) {
       if (out.mode) throw new UsageError("choose exactly one of --dry-run-plan, --once, --run");
       out.mode = modes[a];
-    } else if (a === "--root" || a === "--only" || a === "--config") {
+    } else if (Object.hasOwn(valueFlags, a)) {
       const v = argv[++i];
       if (v === undefined || v.startsWith("--")) throw new UsageError(`${a} needs a value`);
-      out[a.slice(2)] = v;
+      out[valueFlags[a]] = v;
     } else throw new UsageError(`unknown argument: ${scrubSecrets(a).slice(0, 80)}`);
   }
   if (!out.mode && !out.help) throw new UsageError("choose one of --dry-run-plan, --once, --run");
@@ -1637,11 +2195,14 @@ function buildConfig(args, env, deps) {
   const file = args.config ? loadConfigFile(path.resolve(args.config)) : {};
   const onlyRaw = args.only ?? env.APEX_FLEET_ONLY ?? "";
   const only = onlyRaw ? onlyRaw.split(",").map((s) => s.trim()).filter(Boolean) : null;
+  const profileRaw = args.profile ?? env.APEX_FLEET_PROFILE ?? "";
+  const profile = profileRaw ? profileRaw.trim() : null;
   return resolveConfig({
     root: args.root ?? env.APEX_FLEET_ROOT ?? deps.root ?? DEFAULT_ROOT,
     tunables: { ...(file.tunables ?? {}), ...(deps.tunables ?? {}) },
     bots: file.bots,
     only,
+    profile,
     fleet: deps.fleet,
     stateRoot: deps.stateRoot,
   });
@@ -1671,6 +2232,21 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     stderr(`config error: ${scrubSecrets(e && e.message)}\n`);
     return EXIT.USAGE;
   }
+  const metricsPortRaw = args.metricsPort ?? env.APEX_FLEET_METRICS_PORT ?? "";
+  let metricsPort = null;
+  if (metricsPortRaw !== "") {
+    if (!/^\d+$/.test(String(metricsPortRaw).trim())) {
+      stderr("config error: --metrics-port must be an integer in [0, 65535]\n");
+      return EXIT.USAGE;
+    }
+    metricsPort = Number(String(metricsPortRaw).trim());
+    if (!Number.isInteger(metricsPort) || metricsPort < 0 || metricsPort > 65535) {
+      stderr("config error: --metrics-port must be an integer in [0, 65535]\n");
+      return EXIT.USAGE;
+    }
+  }
+  const metricsFileRaw = args.metricsFile ?? env.APEX_FLEET_METRICS_FILE ?? "";
+  const metricsFile = metricsFileRaw ? path.resolve(cfg.root, metricsFileRaw) : null;
   if (args.mode === "dry-run-plan") {
     stdout(`${JSON.stringify(buildPlan(cfg, env), null, 2)}\n`);
     return EXIT.OK;
@@ -1679,20 +2255,27 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     stderr("refused: no enabled bot has a deployed entry point, nothing to supervise (see --dry-run-plan)\n");
     return EXIT.USAGE;
   }
-  const sup = new FleetSupervisor({ cfg, env, clock: deps.clock ?? Date.now, echo: stdout });
+  const sup = new FleetSupervisor({ cfg, env, clock: deps.clock ?? Date.now, echo: stdout, metricsFile });
   const reaper = () => sup.killAllNow();
   process.on("exit", reaper);
+  let metricsSrv = null;
   try {
     if (args.mode === "once") {
       const result = await sup.runOnce();
       return result.exitCode;
+    }
+    if (metricsPort !== null) {
+      metricsSrv = await startMetricsServer({ supervisor: sup, host: "127.0.0.1", port: metricsPort });
     }
     sup.start("run");
     return await new Promise((resolve) => {
       const handlers = [];
       const stop = (sig) => {
         for (const [name, fn] of handlers) signals.off(name, fn);
-        sup.shutdown(`SIGNAL_${sig}`).then(() => resolve(EXIT.OK), () => resolve(EXIT.FAILED));
+        Promise.resolve()
+          .then(() => (metricsSrv ? metricsSrv.close() : null))
+          .then(() => sup.shutdown(`SIGNAL_${sig}`))
+          .then(() => resolve(EXIT.OK), () => resolve(EXIT.FAILED));
       };
       const names = process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK"] : ["SIGINT", "SIGTERM"];
       for (const name of names) {
@@ -1700,8 +2283,20 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         handlers.push([name, fn]);
         signals.once(name, fn);
       }
+      if (signals !== process || process.platform !== "win32") {
+        const onKillSwitch = () => sup.triggerGlobalHalt("SIGNAL_SIGUSR2");
+        handlers.push(["SIGUSR2", onKillSwitch]);
+        signals.on("SIGUSR2", onKillSwitch);
+      }
     });
   } catch (e) {
+    if (metricsSrv) {
+      try {
+        await metricsSrv.close();
+      } catch {
+        /* best effort */
+      }
+    }
     stderr(`${e instanceof LockError ? "refused" : "fatal"}: ${scrubSecrets(e && e.message)}\n`);
     sup.killAllNow();
     return e instanceof LockError ? EXIT.USAGE : EXIT.FAILED;

@@ -85,3 +85,9 @@ PY
 ```
 
 After revoking the test seat, repeat the check. Public ping should succeed and the authenticated snapshot should fail with HTTP `401`. If the public checks fail during rollout, stop the dedicated Caddy service to close commercial ingress and verify the private tailnet still works.
+
+## 5. OpenAPI 3.1 Contract & Zero-Leakage Commercial Verification
+
+- Verify the OpenAPI 3.1 contract (`docs/api/apex_terminal_openapi_3_1.json`) matches the exact 7-endpoint public read-only Terminal surface using `apex.app.client_sdk.verify_openapi_contract(...)` (Python) or `verifyOpenApiContract(...)` in `sdks/apex-terminal-js/index.mjs` (Node/TS).
+- Validate any commercial white-label theme overrides with `apex.app.licensing.validate_white_label_theme(...)` (strict CSP `'self'`, hex-only CSS variables, rejecting `url(http...)`, `<script>`, `javascript:`, and CSS injection).
+- Generate deterministic SHA-256 sealed DDQ packs (`apex.app.ddq_packager`) and zero-leakage Monthly LP statements (`apex.app.lp_monthly_report`) offline without opening secret files.

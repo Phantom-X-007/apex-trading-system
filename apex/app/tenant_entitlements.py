@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -32,7 +33,10 @@ _TENANT_ID = re.compile(r"[a-z0-9][a-z0-9_-]{2,47}")
 _WINDOWS_DEVICE = re.compile(r"con|prn|aux|nul|com[1-9]|lpt[1-9]")
 _COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 _THEME_PRESET = re.compile(r"[a-zA-Z0-9_-]+")
-_UNSAFE_BRAND = re.compile(r"[<>\\]|//|javascript\s*:|data\s*:|url\s*\(", re.IGNORECASE)
+_UNSAFE_BRAND = re.compile(
+    r"[<>\\;{}]|//|https?\s*:|javascript\s*:|data\s*:|url\s*\(|expression\s*\(|@import|0x[0-9a-f]{40}",
+    re.IGNORECASE,
+)
 _ADDRESS = re.compile(r"0x[0-9a-f]{40}", re.IGNORECASE)
 _PRIVATE_HASH = re.compile(r"[0-9a-fA-F]{64}")
 _CREDENTIAL = re.compile(
@@ -491,3 +495,298 @@ def build_viewer_snapshot(licenses: Iterable[TenantLicense], now_ms: int) -> dic
     }
     snapshot["snapshot_sha256"] = _sha256(snapshot)
     return snapshot
+
+
+# --------------------------------------------------------------------------- Wave 49: Commercial 4-tier seat lifecycle
+SEAT_LIFECYCLE_SCHEMA = "apex.seat_lifecycle.v1"
+_SEAT_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}")
+_SEAT_ROLES = frozenset({Role.LICENSED_TENANT_ADMIN, Role.LICENSED_PRO_TRADER, Role.VIEWER})
+
+
+class SeatStatus(StrEnum):
+    ACTIVE = "ACTIVE"
+    REVOKED = "REVOKED"
+    EXPIRED = "EXPIRED"
+
+
+def seat_token_digest(tenant_id: str, seat_id: str, raw_token: str) -> str:
+    """Domain-separated SHA-256 digest for a commercial seat token. Never persists the raw token."""
+    _validate_tenant_id(tenant_id)
+    if not isinstance(seat_id, str) or not _SEAT_ID_RE.fullmatch(seat_id):
+        raise ValueError("invalid seat_id")
+    if not isinstance(raw_token, str) or len(raw_token.strip()) < 12 or len(raw_token) > 256:
+        raise ValueError("seat token must be a non-empty string between 12 and 256 characters")
+    material = f"apex-seat-v1:{tenant_id}:{seat_id}:{raw_token}".encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
+@dataclass(frozen=True)
+class CommercialSeatRecord:
+    seat_id: str
+    tenant_id: str
+    tier: LicenseTier
+    role: Role
+    label: str
+    token_sha256: str
+    issued_ms: int
+    expires_ms: int | None = None
+    status: SeatStatus = SeatStatus.ACTIVE
+    rotation_count: int = 0
+    rotated_at_ms: int | None = None
+    revoked_at_ms: int | None = None
+    revocation_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_tenant_id(self.tenant_id)
+        if not isinstance(self.seat_id, str) or not _SEAT_ID_RE.fullmatch(self.seat_id):
+            raise ValueError("invalid seat_id")
+        object.__setattr__(self, "tier", LicenseTier(self.tier))
+        role = Role(self.role)
+        if role not in _SEAT_ROLES:
+            raise TenantIsolationError("commercial seats cannot hold OWNER role")
+        object.__setattr__(self, "role", role)
+        label = _display_label(self.label, "label")
+        if _UNSAFE_BRAND.search(label) or _CREDENTIAL.search(label):
+            raise ValueError("seat label contains unsafe markup, URL, address, or credential")
+        object.__setattr__(self, "label", label)
+        if not isinstance(self.token_sha256, str) or not _PRIVATE_HASH.fullmatch(self.token_sha256):
+            raise ValueError("invalid token_sha256")
+        _nonnegative_int(self.issued_ms, "issued_ms")
+        if self.expires_ms is not None:
+            _nonnegative_int(self.expires_ms, "expires_ms")
+            if self.expires_ms <= self.issued_ms:
+                raise ValueError("expires_ms must be greater than issued_ms")
+        object.__setattr__(self, "status", SeatStatus(self.status))
+        _nonnegative_int(self.rotation_count, "rotation_count")
+
+    def to_viewer_safe_dict(self) -> dict:
+        return {
+            "seat_id": self.seat_id,
+            "tenant_id": self.tenant_id,
+            "tier": self.tier.value,
+            "role": self.role.value,
+            "label": _export_label(self.label),
+            "token_fp12": self.token_sha256[:12],
+            "issued_ms": self.issued_ms,
+            "expires_ms": self.expires_ms,
+            "status": self.status.value,
+            "rotation_count": self.rotation_count,
+            "rotated_at_ms": self.rotated_at_ms,
+            "revoked_at_ms": self.revoked_at_ms,
+            "revocation_reason": self.revocation_reason,
+        }
+
+
+class SeatLifecycleManager:
+    """In-memory deterministic seat lifecycle manager (issue / rotate / revoke / expire / verify) across all 4 tiers.
+
+    Zero raw bearer tokens are ever stored; only domain-separated SHA-256 digests are retained.
+    """
+
+    def __init__(self) -> None:
+        self._seats: dict[str, CommercialSeatRecord] = {}
+        self._events: list[dict] = []
+
+    def _record_event(self, action: str, seat: CommercialSeatRecord, now_ms: int, detail: str = "") -> None:
+        self._events.append({
+            "seq": len(self._events) + 1,
+            "action": action,
+            "tenant_id": seat.tenant_id,
+            "seat_id": seat.seat_id,
+            "tier": seat.tier.value,
+            "status": seat.status.value,
+            "token_fp12": seat.token_sha256[:12],
+            "at_ms": now_ms,
+            "detail": detail,
+        })
+
+    def active_seats_for(self, tenant_id: str, now_ms: int) -> list[CommercialSeatRecord]:
+        _validate_tenant_id(tenant_id)
+        _nonnegative_int(now_ms, "now_ms")
+        out: list[CommercialSeatRecord] = []
+        for seat in self._seats.values():
+            if seat.tenant_id != tenant_id or seat.status != SeatStatus.ACTIVE:
+                continue
+            if seat.expires_ms is not None and now_ms >= seat.expires_ms:
+                continue
+            out.append(seat)
+        return sorted(out, key=lambda s: s.seat_id)
+
+    def issue_seat(
+        self,
+        license: TenantLicense,
+        *,
+        seat_id: str,
+        label: str,
+        role: Role | str,
+        raw_token: str,
+        now_ms: int,
+        expires_ms: int | None = None,
+    ) -> CommercialSeatRecord:
+        assert_tenant_isolation(license)
+        _nonnegative_int(now_ms, "now_ms")
+        denial = _license_denial(license, now_ms)
+        if denial is not None:
+            raise TenantIsolationError(f"cannot issue seat: {denial}")
+        if seat_id in self._seats:
+            raise ValueError(f"seat_id already exists: {seat_id}")
+        self.expire_seats(now_ms)
+        tier_cap = _TIERS[license.tier].max_seats
+        effective_cap = min(tier_cap, license.seats_licensed)
+        if len(self.active_seats_for(license.tenant_id, now_ms)) >= effective_cap:
+            raise ValueError(f"seat_limit_exceeded: max {effective_cap} active seat(s) for {license.tier.value}")
+        digest = seat_token_digest(license.tenant_id, seat_id, raw_token)
+        seat = CommercialSeatRecord(
+            seat_id=seat_id,
+            tenant_id=license.tenant_id,
+            tier=license.tier,
+            role=Role(role),
+            label=label,
+            token_sha256=digest,
+            issued_ms=now_ms,
+            expires_ms=expires_ms,
+            status=SeatStatus.ACTIVE,
+        )
+        self._seats[seat_id] = seat
+        self._record_event("SEAT_ISSUED", seat, now_ms)
+        return seat
+
+    def rotate_seat(
+        self,
+        license: TenantLicense,
+        *,
+        seat_id: str,
+        new_raw_token: str,
+        now_ms: int,
+        new_expires_ms: int | None = None,
+    ) -> CommercialSeatRecord:
+        assert_tenant_isolation(license)
+        _nonnegative_int(now_ms, "now_ms")
+        denial = _license_denial(license, now_ms)
+        if denial is not None:
+            raise TenantIsolationError(f"cannot rotate seat: {denial}")
+        self.expire_seats(now_ms)
+        cur = self._seats.get(seat_id)
+        if cur is None or cur.tenant_id != license.tenant_id:
+            raise KeyError(f"unknown seat_id for tenant: {seat_id}")
+        if cur.status != SeatStatus.ACTIVE:
+            raise ValueError(f"cannot rotate non-active seat ({cur.status.value})")
+        new_digest = seat_token_digest(cur.tenant_id, seat_id, new_raw_token)
+        if hmac.compare_digest(cur.token_sha256, new_digest):
+            raise ValueError("rotated token must differ from the active token")
+        eff_expires = new_expires_ms if new_expires_ms is not None else cur.expires_ms
+        if eff_expires is not None and eff_expires <= now_ms:
+            raise ValueError("new_expires_ms must be in the future")
+        updated = CommercialSeatRecord(
+            seat_id=cur.seat_id,
+            tenant_id=cur.tenant_id,
+            tier=license.tier,
+            role=cur.role,
+            label=cur.label,
+            token_sha256=new_digest,
+            issued_ms=cur.issued_ms,
+            expires_ms=eff_expires,
+            status=SeatStatus.ACTIVE,
+            rotation_count=cur.rotation_count + 1,
+            rotated_at_ms=now_ms,
+        )
+        self._seats[seat_id] = updated
+        self._record_event("SEAT_ROTATED", updated, now_ms, f"rotation={updated.rotation_count}")
+        return updated
+
+    def revoke_seat(self, *, seat_id: str, now_ms: int, reason: str = "owner_revoked") -> CommercialSeatRecord:
+        _nonnegative_int(now_ms, "now_ms")
+        cur = self._seats.get(seat_id)
+        if cur is None:
+            raise KeyError(f"unknown seat_id: {seat_id}")
+        if cur.status == SeatStatus.REVOKED:
+            return cur
+        clean_reason = _display_label(reason, "reason")
+        if _UNSAFE_BRAND.search(clean_reason) or _CREDENTIAL.search(clean_reason):
+            raise ValueError("revocation reason contains unsafe text")
+        revoked = CommercialSeatRecord(
+            seat_id=cur.seat_id,
+            tenant_id=cur.tenant_id,
+            tier=cur.tier,
+            role=cur.role,
+            label=cur.label,
+            token_sha256=cur.token_sha256,
+            issued_ms=cur.issued_ms,
+            expires_ms=cur.expires_ms,
+            status=SeatStatus.REVOKED,
+            rotation_count=cur.rotation_count,
+            rotated_at_ms=cur.rotated_at_ms,
+            revoked_at_ms=now_ms,
+            revocation_reason=clean_reason,
+        )
+        self._seats[seat_id] = revoked
+        self._record_event("SEAT_REVOKED", revoked, now_ms, clean_reason)
+        return revoked
+
+    def expire_seats(self, now_ms: int) -> list[str]:
+        _nonnegative_int(now_ms, "now_ms")
+        expired_ids: list[str] = []
+        for seat_id, cur in list(self._seats.items()):
+            if cur.status == SeatStatus.ACTIVE and cur.expires_ms is not None and now_ms >= cur.expires_ms:
+                exp = CommercialSeatRecord(
+                    seat_id=cur.seat_id,
+                    tenant_id=cur.tenant_id,
+                    tier=cur.tier,
+                    role=cur.role,
+                    label=cur.label,
+                    token_sha256=cur.token_sha256,
+                    issued_ms=cur.issued_ms,
+                    expires_ms=cur.expires_ms,
+                    status=SeatStatus.EXPIRED,
+                    rotation_count=cur.rotation_count,
+                    rotated_at_ms=cur.rotated_at_ms,
+                )
+                self._seats[seat_id] = exp
+                self._record_event("SEAT_EXPIRED", exp, now_ms, "ttl_elapsed")
+                expired_ids.append(seat_id)
+        return sorted(expired_ids)
+
+    def verify_seat(
+        self,
+        license: TenantLicense,
+        *,
+        seat_id: str,
+        raw_token: str,
+        now_ms: int,
+    ) -> tuple[bool, str, CommercialSeatRecord | None]:
+        if type(now_ms) is not int or now_ms < 0:
+            return False, "invalid_timestamp", None
+        denial = _license_denial(license, now_ms)
+        if denial is not None:
+            return False, denial, None
+        cur = self._seats.get(seat_id)
+        if cur is None or cur.tenant_id != license.tenant_id:
+            return False, "seat_unknown", None
+        if cur.status == SeatStatus.REVOKED:
+            return False, "seat_revoked", None
+        if cur.status == SeatStatus.EXPIRED or (cur.expires_ms is not None and now_ms >= cur.expires_ms):
+            return False, "seat_expired", None
+        try:
+            candidate = seat_token_digest(license.tenant_id, seat_id, raw_token)
+        except ValueError:
+            return False, "invalid_token", None
+        if not hmac.compare_digest(cur.token_sha256, candidate):
+            return False, "token_mismatch", None
+        return True, "ok", cur
+
+    def export_viewer_safe_summary(self, now_ms: int) -> dict:
+        _nonnegative_int(now_ms, "now_ms")
+        self.expire_seats(now_ms)
+        seats = [self._seats[k].to_viewer_safe_dict() for k in sorted(self._seats)]
+        by_status = dict.fromkeys((s.value for s in SeatStatus), 0)
+        for row in seats:
+            by_status[row["status"]] += 1
+        summary = {
+            "schema": SEAT_LIFECYCLE_SCHEMA,
+            "generated_ms": now_ms,
+            "counts": by_status,
+            "seats": seats,
+            "events": list(self._events),
+        }
+        summary["summary_sha256"] = _sha256(summary)
+        return summary

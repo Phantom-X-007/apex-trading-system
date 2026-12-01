@@ -200,4 +200,18 @@ Add the other `APEX_CHAIN_<NAME>_RPC_URLS` names (`AVALANCHE`, `XLAYER`, `FLARE`
 | Bot states | `RUNNING`, `BACKOFF`, `QUARANTINED`, `BOT_HALTED`, `GLOBAL_HALTED`, `NOT_DEPLOYED`, `DISABLED`, `STOPPED` |
 | Lock | `state/paper/fleet_supervisor.lock` (pid + boot time); a stale one is taken over automatically |
 | Soak harness | `node deploy/soak_all_bots.mjs [--run-tests] [--live-rpc] [--json]`, report schema `apex.bot_soak_report.v1` |
-| Tests | `node --test deploy/test/fleet_supervisor.test.mjs deploy/test/soak_all_bots.test.mjs` |
+| Tests | `node --test deploy/test/fleet_supervisor.test.mjs deploy/test/soak_all_bots.test.mjs deploy/test/wave49_fleet_ops.test.mjs` |
+
+## Wave 49 Multi-Region VPS Profiles, Gas Watchdog, Prometheus Metrics & Windows 11 Preflight
+
+- **Multi-stage Linux `x86_64` image (`deploy/Dockerfile`):** Compiles Release `rust/apex-napi` (`cargo build --release --locked --manifest-path rust/apex-napi/Cargo.toml`) into `rust/apex-napi/apex_napi.linux-x64.node`, bundles Node 22 + locked Python 3.13 wheels (`--only-binary :all: -r requirements.txt -c requirements.lock`), includes a container `HEALTHCHECK`, embeds zero secrets or tests, and ends with non-root `USER apex`.
+- **Opt-in Compose multi-region profiles (`deploy/compose.yml` `x-vps-profiles`):**
+  - `tokyo-mev`: `--profile fleet --profile telegram-killswitch` with `APEX_FLEET_PROFILE=tokyo-mev` (HyperEVM + EVM zero-cap bots, all `*_LIVE_ARMED=0`).
+  - `tokyo-hl-core`: default 6 core loops + `--profile app --profile frontier-refresh --profile telegram-killswitch`.
+  - `tokyo-sui`: `--profile fleet --profile telegram-killswitch` with `APEX_FLEET_PROFILE=tokyo-sui` (`sui_mev_bot`, disarmed).
+  - `eu-solana-meme`: `--profile fleet --profile telegram-killswitch` with `APEX_FLEET_PROFILE=eu-solana-meme` (`sol_jito_bot,meme_jito_bot`, disarmed).
+  - `commercial-terminal`: `--profile app --profile commercial-terminal` (Caddy TLS edge + read-only Terminal allowlist).
+- **Per-bot native gas-floor watchdog:** Exact BigInt base-unit floors (`HYPE >= 0.5`, `SUI >= 2.0`, `ETH >= 0.05`, `SOL >= 0.5`). Breaches emit `GAS_FLOOR_BREACHED` events and fail closed on live-armed bots by writing the bot's `HALT` marker and stopping the process.
+- **Prometheus `/metrics` & JSON `/health`:** Pass `--metrics-port <PORT>` (or `APEX_FLEET_METRICS_PORT`) to bind strictly to `127.0.0.1` (non-loopback hosts are refused fail-closed), or `--metrics-file <PATH>` for atomic `.prom` text snapshots.
+- **Unified signal kill switch:** Sending `SIGUSR2` to `fleet_supervisor.mjs --run` engages `state/paper/GLOBAL_HALT` and stops all `11/11` managed bots with `HALT` markers written before `SIGTERM`.
+- **Windows 11 single-command read-only preflight:** Run `powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\apex_preflight_health.ps1` (or `deploy\windows\apex_preflight_health.bat`; supports `-Json`). Strictly read-only: never reads or modifies `state/mainnet/ARMED`, `.env*`, or keys.
