@@ -106,8 +106,13 @@ function slim(k, body) {                                  // what the pages read
 // (401: a link that was replaced or removed) clears the copy too.
 const CACHE_NS = "apex2.c.owner:";
 const NEVER_KEPT = /^\/api\/(phone|audit|logs?|docs?|services|account\/raw|latency|admin(?:\/[^?]*)?|candles|depth)(\?|$)/;   // every OWNER_ONLY route in server.py, plus /api/phone; candles and depth (Wave 40-E: up to 900 KB a coin, they exhausted the storage quota) are read fresh
+// The APEX TERMINAL edition, when this page has the Wave 42-F wire helpers (declared with the network code below; a test that runs only
+// the storage functions has none, and is then the full edition, exactly as before).
+function wireIsTerminal() {
+  return typeof wireEdition === "function" && typeof WIRE_TERMINAL !== "undefined" && wireEdition() === WIRE_TERMINAL;
+}
 function saveCache(k, body) {
-  if (VIEWER || NEVER_KEPT.test(k) || wireEdition() === WIRE_TERMINAL) return;   // a licensed (APEX TERMINAL) answer is never kept
+  if (VIEWER || NEVER_KEPT.test(k) || wireIsTerminal()) return;   // a licensed (APEX TERMINAL) answer is never kept
   try {
     const s = JSON.stringify({ at: Date.now(), body: slim(k, body) });
     if (s.length <= CACHE_MAX) localStorage.setItem(CACHE_NS + k, s);
@@ -166,10 +171,14 @@ function syncWireEdition() {
   return true;
 }
 async function api(path, params) {
-  syncWireEdition();
-  if (wireEdition() === WIRE_TERMINAL && !LICENSED_WIRE_PATHS.has(path)) throw new Error("not part of the APEX TERMINAL licence");
+  // In this page every wire helper exists, so each check below always runs; the typeof guards only let a test evaluate this function
+  // on its own (tests/test_app_cache_roles.py), where it then reads as the full edition, exactly as before Wave 42-F.
+  if (typeof syncWireEdition === "function") syncWireEdition();
+  const terminal = typeof wireEdition === "function" && typeof WIRE_TERMINAL !== "undefined" && wireEdition() === WIRE_TERMINAL;
+  if (terminal && !LICENSED_WIRE_PATHS.has(path)) throw new Error("not part of the APEX TERMINAL licence");
   const q = params ? "?" + new URLSearchParams(params).toString() : "";
-  const hdrs = wireHeaders({ "X-APEX-Token": TOKEN });
+  const hdrs = { "X-APEX-Token": TOKEN };
+  if (terminal) hdrs[WIRE_EDITION_HEADER] = WIRE_TERMINAL;      // the PC answers with its licensed projection (server.py for_licensed)
   if (typeof IS_PREVIEW !== "undefined" && IS_PREVIEW) hdrs["X-APEX-View-As"] = "viewer";
   const r = await fetch(path + q, { headers: hdrs, cache: "no-store" });
   const body = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));

@@ -595,11 +595,22 @@ LIVE_JS = (V2 / "live.js").read_text(encoding="utf-8")
 def test_live_js_reads_only_the_stream_and_sends_nothing():
     assert set(re.findall(r'"(/api/[a-zA-Z0-9_/]+)', LIVE_JS)) == {"/api/stream"}
     assert "/api/stream" in S.routes()
-    assert re.findall(r"\bfetch\(([^,]+),", LIVE_JS) == ["STREAM", 'STREAM + "?once=1"']
+    # Wave 42-F: both reads build their URL with streamUrl(), which is STREAM ("/api/stream") plus query parameters only (the poll's
+    # once=1, the investor preview's view_as=viewer, APEX TERMINAL's edition=terminal): still the one endpoint, never another.
+    assert re.findall(r"\bfetch\(([^,]+),", LIVE_JS) == ["streamUrl()", 'streamUrl("once=1")']
+    assert re.findall(r'\bconst STREAM = "([^"]*)";', LIVE_JS) == ["/api/stream"]
+    url_fn = LIVE_JS[LIVE_JS.index("function streamUrl(extra) {"):LIVE_JS.index("function streamHeaders(base) {")]
+    assert url_fn.count("return ") == 1 and 'return STREAM + (qs.length ? "?" + qs.join("&") : "");' in url_fn
+    assert set(re.findall(r'"([^"]*)"', url_fn)) == {"", "view_as=viewer", "edition=terminal", "?", "&"}   # query parameters only
+    assert "/api/" not in url_fn and "//" not in url_fn and "http" not in url_fn
     low = LIVE_JS.lower()
     for word in ("method:", "post(", "/api/control", "data-act", "xmlhttprequest", "websocket", "eventsource(", "sendbeacon", "import(", "localstorage"):
         assert word not in low, word
-    assert LIVE_JS.count('"X-APEX-Token": TOKEN') == 2                     # both reads carry the page's token, as app.js's do
+    # both reads carry the page's token, as app.js's do: one header builder, used by the stream and by the poll
+    hdr_fn = LIVE_JS[LIVE_JS.index("function streamHeaders(base) {"):LIVE_JS.index("function reconnect() {")]
+    assert LIVE_JS.count('"X-APEX-Token": TOKEN') == 1 and '"X-APEX-Token": TOKEN' in hdr_fn
+    assert "const hdrs = streamHeaders({ Accept: \"text/event-stream\" });" in LIVE_JS and "{ headers: hdrs," in LIVE_JS
+    assert 'fetch(streamUrl("once=1"), { headers: streamHeaders(),' in LIVE_JS
     assert "prefers-reduced-motion" in LIVE_JS and "prefers-reduced-motion" in (V2 / "live.css").read_text(encoding="utf-8")
     assert "requestAnimationFrame" in LIVE_JS and "MutationObserver" in LIVE_JS
 

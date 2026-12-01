@@ -635,13 +635,14 @@ def test_app_and_live_wire_the_terminal_edition_on_every_get_and_never_on_a_post
     paths = set(re.findall(r'"(/api/[a-z0-9/_-]+)"', re.search(r"const LICENSED_WIRE_PATHS = new Set\(\[([^\]]+)\]\)", app).group(1)))
     assert paths == set(S.LICENSED_ALLOWED_GET_PATHS)                                          # the client mirrors the server's licence
     api = app[app.index("async function api(path, params) {"):app.index("async function post(path, body) {")]
-    assert "wireHeaders(" in api and "syncWireEdition();" in api and "LICENSED_WIRE_PATHS.has(path)" in api
+    assert "syncWireEdition();" in api and "if (terminal && !LICENSED_WIRE_PATHS.has(path)) throw" in api
+    assert "if (terminal) hdrs[WIRE_EDITION_HEADER] = WIRE_TERMINAL;" in api and "wireEdition() === WIRE_TERMINAL" in api
     post = app[app.index("async function post(path, body) {"):app.index("function load(path, params) {")]
     code = post.splitlines()[1:]                                                         # the body, without the comment line
     code = "\n".join(code)
     assert "X-APEX-Edition" not in code and "wireHeaders" not in code and "edition" not in code.lower()   # never downgraded
     assert 'h[WIRE_EDITION_HEADER] = WIRE_TERMINAL;' in app and 'const WIRE_EDITION_HEADER = "X-APEX-Edition"' in app
-    assert "wireEdition() === WIRE_TERMINAL) return;" in app                                    # a licensed answer is never kept
+    assert "NEVER_KEPT.test(k) || wireIsTerminal()) return;" in app                            # a licensed answer is never kept
     assert 'fetch("/api/ping", { headers: wireHeaders(), cache: "no-store" })' in app
     assert '"edition=terminal"' in live and 'h["X-APEX-Edition"] = "terminal";' in live
     assert "reconnect };" in live and "function reconnect()" in live and "L.ctl.abort()" in live
