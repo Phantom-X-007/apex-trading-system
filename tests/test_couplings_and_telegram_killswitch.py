@@ -155,10 +155,11 @@ def test_05_couplings_engine_has_no_wall_clock_or_network_imports():
             assert node.module.split(".")[0] not in {"urllib", "http", "socket", "requests", "time", "datetime"}
 
 
-def test_06_managed_halt_targets_cover_10_desks_and_10_zero_cap_bots():
+def test_06_managed_halt_targets_cover_10_desks_and_11_zero_cap_bots():
+    # Wave 44-B: meme_jito_bot joined (the supervisor's FLEET has always had 11); was pinned at 10 / 20.
     assert len(tg.APEX_DESKS) == 10
-    assert len(tg.ZERO_CAP_BOTS) == 10
-    assert len(tg.MANAGED_HALT_TARGETS) == 20
+    assert len(tg.ZERO_CAP_BOTS) == 11
+    assert len(tg.MANAGED_HALT_TARGETS) == 21
 
 
 # ===========================================================================
