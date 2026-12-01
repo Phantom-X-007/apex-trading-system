@@ -3348,9 +3348,138 @@ function predictionsHtml() {
   return `<section class="card full arsenal-shell-card"><div id="predictions-host" class="arsenal-host"></div></section>`;
 }
 
+function parseDefconLevel(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  const m = s.match(/DEFCON[_ ]?([1-5])(?![0-9])/i);
+  return m ? Number(m[1]) : null;
+}
+
+function resolveWarRoomDefcon(mn, ov, ks) {
+  const m = (mn && typeof mn === "object") ? mn : {};
+  const o = (ov && typeof ov === "object") ? ov : {};
+  const k = (ks && typeof ks === "object") ? ks : {};
+  const iw = (o.intel_workbench && typeof o.intel_workbench === "object") ? o.intel_workbench : {};
+  const sum = (o.intel_summary && typeof o.intel_summary === "object")
+    ? o.intel_summary
+    : ((iw.intel_summary && typeof iw.intel_summary === "object") ? iw.intel_summary : null);
+
+  // 1. Mainnet execution safety posture
+  const isFlatten = Boolean(m.flatten);
+  const isHalt = Boolean(m.halt);
+  const isArmed = Boolean(m.armed);
+  const mnLevel = isFlatten ? 1 : (isHalt ? 3 : (isArmed ? 4 : 5));
+  const mnState = isFlatten
+    ? "MAINNET FLATTEN"
+    : isHalt
+      ? "MAINNET HALT"
+      : isArmed
+        ? "MAINNET ARMED"
+        : "MAINNET SAFE LOCK";
+
+  // 2. Market-Intel live DEFCON (strictly ignores simulated fixtures and stale snapshots)
+  const intelLive = Boolean(sum && sum.present !== false && !sum.is_simulated && !sum.is_stale);
+  let intelLevel = 5;
+  if (intelLive) {
+    const parsed = parseDefconLevel(sum.defcon)
+      ?? parseDefconLevel(sum.defcon_level)
+      ?? parseDefconLevel(sum.headline);
+    if (parsed !== null) {
+      intelLevel = parsed;
+    } else if (String(sum.status || "").toUpperCase() === "CRIT") {
+      intelLevel = 2;
+    }
+  }
+  const INTEL_NAMES = { 1: "EMERGENCY", 2: "SEVERE", 3: "ELEVATED", 4: "GUARDED", 5: "CALM" };
+
+  // 3. Alert Triage & active non-mainnet FLATTEN / live CRIT alerts
+  const tr = (o.alert_triage && typeof o.alert_triage === "object")
+    ? o.alert_triage
+    : ((iw.alert_triage && typeof iw.alert_triage === "object") ? iw.alert_triage : shellTriage());
+  const act = (tr && Array.isArray(tr.actionable_live))
+    ? tr.actionable_live.filter((a) => a && !a.stale && !a.is_stale && !a.is_simulated)
+    : [];
+  const critRows = act.filter((a) => String(a.severity || "").toUpperCase() === "CRIT");
+  const reportedCrit = (tr && isNum(tr.live_crit_count) && tr.live_crit_count > 0) ? Math.floor(tr.live_crit_count) : 0;
+  const critCount = Math.max(critRows.length, reportedCrit);
+
+  const flags = Array.isArray(o.flags) ? o.flags : [];
+  const flagFlatten = flags.some((f) => {
+    if (!f || typeof f !== "object" || f.is_simulated || f.is_stale || f.stale) return false;
+    const r = String(f.runner || "").toLowerCase();
+    return String(f.flag || "").toUpperCase() === "FLATTEN" && r !== "mainnet" && !r.endsWith("/mainnet");
+  });
+  const triageFlatten = act.some((a) => {
+    if (String(a.scope || "").toLowerCase() === "mainnet") return false;
+    return /\bFLATTEN\b/i.test(`${a.label || ""} ${a.summary || ""}`);
+  });
+  const ksNonMainnetFlatten = Object.entries(k).some(([name, v]) => {
+    if (!v || typeof v !== "object") return false;
+    const n = String(name || "").toLowerCase();
+    return n !== "mainnet" && Boolean(v.flatten);
+  });
+  const hasRunnerFlatten = flagFlatten || triageFlatten || ksNonMainnetFlatten;
+  const isTestnetFlatten = hasRunnerFlatten && (
+    ksNonMainnetFlatten
+    || act.some((a) => String(a.scope || "").toLowerCase() === "testnet" && /\bFLATTEN\b/i.test(`${a.label || ""} ${a.summary || ""}`))
+    || flags.some((f) => f && String(f.flag || "").toUpperCase() === "FLATTEN" && String(f.runner || "").toLowerCase().includes("testnet"))
+  );
+
+  let triageLevel = 5;
+  let triageReason = "";
+  if (hasRunnerFlatten) {
+    triageLevel = 2;
+    triageReason = isTestnetFlatten ? "TESTNET FLATTEN" : "RUNNER FLATTEN";
+  } else if (critCount > 0) {
+    triageLevel = 2;
+    triageReason = `${critCount} LIVE CRIT ALERT${critCount === 1 ? "" : "S"}`;
+  }
+
+  // 4. Reconcile: lowest DEFCON number (highest severity) wins, clearly labeling mainnet vs market-intel vs alert-triage
+  const effLevel = Math.min(mnLevel, intelLevel, triageLevel);
+  let defcon;
+  if (mnLevel === effLevel && mnLevel < 5) {
+    defcon = mnLevel === 1
+      ? { level: 1, code: "DEFCON 1", label: "MAINNET FLATTEN ACTIVE", cls: "bad", source: "mainnet" }
+      : mnLevel === 3
+        ? { level: 3, code: "DEFCON 3", label: "MAINNET HALT ACTIVE", cls: "warn", source: "mainnet" }
+        : { level: 4, code: "DEFCON 4", label: "MAINNET LIVE ARMED", cls: "warn", source: "mainnet" };
+  } else if (intelLevel === effLevel && intelLevel < 5) {
+    defcon = {
+      level: intelLevel,
+      code: `DEFCON ${intelLevel}`,
+      label: `MARKET INTEL ${INTEL_NAMES[intelLevel] || "ALERT"} · ${mnState}`,
+      cls: intelLevel <= 2 ? "bad" : "warn",
+      source: "market-intel",
+    };
+  } else if (triageLevel === effLevel && triageLevel < 5) {
+    defcon = {
+      level: triageLevel,
+      code: `DEFCON ${triageLevel}`,
+      label: `${triageReason} · ${mnState}`,
+      cls: "bad",
+      source: "alert-triage",
+    };
+  } else {
+    defcon = { level: 5, code: "DEFCON 5", label: "NOMINAL · SAFE LOCK", cls: "ok", source: "nominal" };
+  }
+
+  const extraTags = [];
+  if (intelLevel <= 3 && defcon.source !== "market-intel") {
+    extraTags.push({ text: `MARKET INTEL DEFCON ${intelLevel} (${INTEL_NAMES[intelLevel]})`, cls: "is-amber" });
+  }
+  if (hasRunnerFlatten && defcon.source !== "alert-triage") {
+    extraTags.push({ text: isTestnetFlatten ? "TESTNET FLATTEN ACTIVE" : "RUNNER FLATTEN ACTIVE", cls: "is-amber" });
+  } else if (critCount > 0 && defcon.source !== "alert-triage") {
+    extraTags.push({ text: `${critCount} LIVE CRIT ALERT${critCount === 1 ? "" : "S"}`, cls: "is-amber" });
+  }
+
+  return { defcon, mnLevel, intelLevel, triageLevel, critCount, hasRunnerFlatten, extraTags };
+}
+
 function warRoomHtml() {
   const wr = D("/api/war-room"), wrm = M("/api/war-room");
-  const dq = D("/api/ddq"), mn = D("/api/mainnet") || {}, a2 = D("/api/apex2") || {}, ks = D("/api/kill_status") || {};
+  const dq = D("/api/ddq"), mn = D("/api/mainnet") || {}, a2 = D("/api/apex2") || {}, ks = D("/api/kill_status") || {}, ov = D("/api/overview") || {};
   if (!wr) return `<div class="card">${failNote("/api/war-room", null, "the executive war room")}</div>`;
   const hasWR = typeof window !== "undefined" && window.ApexWarRoom;
   const wf = wr.pnl_waterfall || {};
@@ -3366,13 +3495,9 @@ function warRoomHtml() {
   const mnT = mainnetTag(D("/api/mainnet"));
   const isFlatten = Boolean(mn.flatten);
   const isHalt = Boolean(mn.halt);
-  const defcon = isFlatten
-    ? { code: "DEFCON 1", label: "FLATTEN ACTIVE", cls: "bad" }
-    : isHalt
-      ? { code: "DEFCON 3", label: "HALT ACTIVE", cls: "warn" }
-      : mn.armed
-        ? { code: "DEFCON 4", label: "LIVE ARMED", cls: "warn" }
-        : { code: "DEFCON 5", label: "NOMINAL · SAFE LOCK", cls: "ok" };
+  const dcState = resolveWarRoomDefcon(mn, ov, ks);
+  const defcon = dcState.defcon;
+  const extraDefconTagsHtml = dcState.extraTags.map((t) => `<span class="lh-tag ${t.cls}">${esc(t.text)}</span>`).join("");
 
   const netPnl = isNum(wf.start_equity) && isNum(wf.end_equity) ? wf.end_equity - wf.start_equity : null;
   const netBp = isNum(netPnl) && wf.start_equity > 0 ? (netPnl / wf.start_equity) * 10000 : null;
@@ -3418,7 +3543,8 @@ function warRoomHtml() {
       <div class="wr-hero-top">
         <div class="wr-hero-title">
           <div class="wr-defcon-row">
-            <span class="wr-defcon is-${defcon.cls}"><i class="wr-pulse"></i>${esc(defcon.code)} · ${esc(defcon.label)}</span>
+            <span class="wr-defcon is-${defcon.cls}" data-defcon-level="${esc(String(defcon.level))}" data-defcon-source="${esc(defcon.source)}"><i class="wr-pulse"></i>${esc(defcon.code)} · ${esc(defcon.label)}</span>
+            ${extraDefconTagsHtml}
             <span class="lh-tag ${mnT[1] ? "is-amber" : mn.config ? "is-ok" : "is-info"}">${esc(mnT[0])}</span>
             <span class="lh-tag is-info">READ-ONLY · ZERO ORDER AUTHORITY</span>
           </div>

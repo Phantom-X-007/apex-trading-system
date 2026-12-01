@@ -1,15 +1,39 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   appendFileSync, closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync,
   unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { MAINNET_CHAIN_IDENTIFIER, makeFailoverSuiRpc, redactUrl, rpcUrlsFromEnv } from './sui_rpc.mjs';
+import {
+  MAINNET_CHAIN_IDENTIFIER,
+  ReferenceGasPriceCache,
+  createSuiStreamingTransport,
+  graphqlUrlsFromEnv,
+  grpcUrlFromEnv,
+  mapWithConcurrency,
+  parseSuiTimestampMs,
+  redactUrl,
+  rpcUrlsFromEnv,
+} from './sui_rpc.mjs';
 import {
   buildDeepBookLstArbPtb, buildLendingLiquidationPtb, encodePtb, epochMs, evaluatePtbProfitability,
-  exactUint, normalizeAddress, suiGasMist,
+  exactUint, normalizeAddress,
 } from './ptb_builder.mjs';
+import {
+  prescreenDeepBookCandidate,
+  quoteDeepBookV3Clob,
+} from './deepbook_v3_prescreen.mjs';
+import {
+  DISARMED_EXIT_CODE,
+  LANE_B_PROMOTION_REQUIRED,
+  LIVE_BROADCAST_CAPABLE,
+  SuiLiveArmViolationError,
+  createDisarmedLaneASigner,
+  createPtbSubmissionSeam,
+  enforceDisarmedCli,
+  resolveSignerSeam,
+} from './ptb_signer_seam.mjs';
 import {
   BPS as MC_BPS,
   DeterministicFailureCache,
@@ -39,6 +63,7 @@ const DRY_RUN = 'DRY_RUN_SUI_PTB_KEEPER';
 const SUI_TYPE = '0x2::sui::SUI';
 const MAX_FILE_BYTES = 1_048_576;
 const MAX_CANDIDATES = 100;
+const DEFAULT_POLL_MS = 250;
 const STATE_DIR = fileURLToPath(new URL('../state/paper/sui_mev_bot/', import.meta.url));
 const stringify = (value) => JSON.stringify(value, (_, entry) => typeof entry === 'bigint' ? entry.toString() : entry);
 
@@ -54,10 +79,15 @@ export function loadSuiConfig(env = process.env) {
       (operator && operator === treasury)) throw error('Invalid operator or treasury address');
   const chainIdentifier = env.SUI_MEV_CHAIN_IDENTIFIER ?? MAINNET_CHAIN_IDENTIFIER;
   if (!/^[a-f0-9]{8}$/.test(chainIdentifier)) throw error('Invalid Sui chain identifier');
+  const gasPriceTtlMs = Number(exactUint(env.SUI_MEV_GAS_PRICE_TTL_MS ?? '300000', 'gas price TTL', 1_000n, 86_400_000n));
+  const rawLead = Number(exactUint(env.SUI_MEV_GAS_PRICE_REFRESH_LEAD_MS ?? '30000', 'gas price refresh lead', 0n, 3_600_000n));
+  const gasPriceRefreshLeadMs = Math.min(rawLead, gasPriceTtlMs);
   return Object.freeze({
     liveArmed: armed === '1',
     chainIdentifier,
     rpcUrls: Object.freeze(rpcUrlsFromEnv(env)),
+    graphqlUrls: Object.freeze(graphqlUrlsFromEnv(env)),
+    grpcEndpoint: grpcUrlFromEnv(env),
     operator,
     treasury,
     stateDir: resolve(env.SUI_MEV_STATE_DIR || STATE_DIR),
@@ -70,6 +100,12 @@ export function loadSuiConfig(env = process.env) {
     maxAgeMs: epochMs(env.SUI_MEV_MAX_AGE_MS ?? '5000'),
     maxCheckpointLag: amount(env.SUI_MEV_MAX_CHECKPOINT_LAG ?? '3', 'max checkpoint lag', 0n),
     shioBidBps: exactUint(env.SUI_MEV_SHIO_BID_BPS ?? '0', 'Shio bid bps', 0n, 10_000n),
+    devInspectConcurrency: Number(exactUint(env.SUI_MEV_DEVINSPECT_CONCURRENCY ?? '8', 'devInspect concurrency', 1n, 32n)),
+    gasPriceTtlMs,
+    gasPriceRefreshLeadMs,
+    balanceCacheTtlMs: Number(exactUint(env.SUI_MEV_BALANCE_CACHE_TTL_MS ?? '0', 'balance cache TTL', 0n, 60_000n)),
+    handoffCheckpointRecheckMs: Number(exactUint(env.SUI_MEV_HANDOFF_RECHECK_MS ?? '500', 'handoff checkpoint recheck ms', 0n, 5_000n)),
+    streamPollMs: Number(exactUint(env.SUI_MEV_STREAM_POLL_MS ?? '250', 'stream poll ms', 50n, 10_000n)),
   });
 }
 
@@ -201,18 +237,46 @@ function observedProfit(inspection, ptb) {
 }
 
 export function createSuiKeeper({
-  config = loadSuiConfig(), rpc = makeFailoverSuiRpc(config.rpcUrls, { chainIdentifier: config.chainIdentifier }),
+  config = loadSuiConfig(),
+  rpc = createSuiStreamingTransport({
+    urls: config.rpcUrls,
+    graphqlUrls: config.graphqlUrls,
+    grpcEndpoint: config.grpcEndpoint,
+    chainIdentifier: config.chainIdentifier,
+    fastPollMs: config.streamPollMs,
+    gasPriceTtlMs: config.gasPriceTtlMs,
+    gasPriceRefreshLeadMs: config.gasPriceRefreshLeadMs,
+  }),
   candidates = () => config.candidatesFile ? readJson(config.candidatesFile, stat(config.candidatesFile)) : [],
-  breaker = createSuiBreaker({ stateDir: config.stateDir, limitMist: config.revertGasLimitMist,
-    windowMs: config.revertWindowMs }),
+  breaker = createSuiBreaker({
+    stateDir: config.stateDir,
+    limitMist: config.revertGasLimitMist,
+    windowMs: config.revertWindowMs,
+  }),
   gasPool = null,
-  signer, verifyTreasury, now = Date.now,
+  signer,
+  verifyTreasury,
+  now = Date.now,
 } = {}) {
   const pending = join(config.stateDir, 'submission_pending');
-  const activeGasPool = gasPool ?? (config.liveArmed ? null : new SuiGasCoinPoolN16({ env: { SUI_MEV_LIVE_ARMED: '0' } }));
+  const activeGasPool = gasPool ?? new SuiGasCoinPoolN16({ env: { SUI_MEV_LIVE_ARMED: '0' } });
+  const gasPriceCache = rpc?.gasPriceCache instanceof ReferenceGasPriceCache
+    ? rpc.gasPriceCache
+    : new ReferenceGasPriceCache({
+      fetcher: () => rpc.sui_getReferenceGasPrice(),
+      ttlMs: config.gasPriceTtlMs ?? 300_000,
+      refreshLeadMs: Math.min(config.gasPriceRefreshLeadMs ?? 30_000, config.gasPriceTtlMs ?? 300_000),
+      now,
+    });
+
   let inFlight;
   let lastCheckpoint;
+  let cachedChainId = null;
+  let cachedBalance = null; // { balance, fetchedAtMs }
   let telemetryFault = false;
+  let unsubscribeStream = null;
+  let tickSeq = 0;
+
   const fresh = (timestamp) => {
     const age = epochMs(now()) - epochMs(timestamp);
     return age >= 0 && age <= config.maxAgeMs;
@@ -221,19 +285,69 @@ export function createSuiKeeper({
   function status() {
     return {
       mode: config.liveArmed ? 'EXTERNAL_SIGNER_SUI_PTB_KEEPER' : DRY_RUN,
-      timestampMs: epochMs(now()), reason: 'SCAN_COMPLETE', candidates: 0, simulated: 0,
-      reverted: 0, rejected: 0, profitable: 0, submitted: 0,
+      liveBroadcastCapable: config.liveArmed ? resolveSignerSeam({ signer, verifyTreasury }).ready : LIVE_BROADCAST_CAPABLE,
+      laneBPromotionRequired: LANE_B_PROMOTION_REQUIRED,
+      transport: rpc?.transportKind ?? 'json-rpc',
+      timestampMs: epochMs(now()),
+      reason: 'SCAN_COMPLETE',
+      candidates: 0,
+      prescreenedOut: 0,
+      simulated: 0,
+      reverted: 0,
+      rejected: 0,
+      profitable: 0,
+      submitted: 0,
     };
   }
 
-  async function checkpoint() {
+  function ingestCheckpointHead(rawHead) {
+    const seq = amount(rawHead?.sequenceNumber ?? rawHead?.seq, 'checkpoint sequence', 0n);
+    if (lastCheckpoint !== undefined && seq < lastCheckpoint) throw error('Regressed Sui checkpoint sequence');
+    const timestamp = parseSuiTimestampMs(rawHead?.timestampMs ?? rawHead?.timestampNum ?? rawHead?.timestamp);
+    if (fresh(timestamp)) lastCheckpoint = seq;
+    const epoch = rawHead?.epoch ?? null;
+    if (rawHead?.referenceGasPrice) {
+      try {
+        gasPriceCache.seed({ gasPrice: rawHead.referenceGasPrice, epoch, nowMs: now() });
+      } catch {
+        // Ignore malformed optional header gas price; cache will fetch cleanly
+      }
+    }
+    return { seq, timestamp, epoch };
+  }
+
+  async function checkpointLegacy() {
+    if (typeof rpc.getLatestCheckpointHeader === 'function') {
+      const header = await rpc.getLatestCheckpointHeader();
+      return { head: ingestCheckpointHead(header), rtts: 1 };
+    }
     const seq = amount(await rpc.sui_getLatestCheckpointSequenceNumber(), 'checkpoint sequence', 0n);
     if (lastCheckpoint !== undefined && seq < lastCheckpoint) throw error('Regressed Sui checkpoint sequence');
     const data = await rpc.sui_getCheckpoint(seq.toString());
     if (amount(data?.sequenceNumber, 'checkpoint sequence', 0n) !== seq) throw error('Sui checkpoint mismatch');
-    const timestamp = epochMs(data.timestampMs);
+    const timestamp = parseSuiTimestampMs(data.timestampMs);
     if (fresh(timestamp)) lastCheckpoint = seq;
-    return { seq, timestamp };
+    return { head: { seq, timestamp, epoch: data?.epoch ?? null }, rtts: 2 };
+  }
+
+  async function getFreshHead(currentHead, headFetchedAtMs) {
+    // 0-RTT fast path: consume pushed checkpoint from stream if available and newer/fresh
+    if (typeof rpc.getLatestPushedCheckpoint === 'function') {
+      const pushed = rpc.getLatestPushedCheckpoint(config.maxAgeMs);
+      if (pushed) {
+        const ingested = ingestCheckpointHead(pushed);
+        if (ingested.seq >= currentHead.seq) return ingested;
+      }
+    }
+    // 0-RTT fast path: reuse current head when verifyTreasury completed inside the recheck window
+    const recheckMs = config.handoffCheckpointRecheckMs ?? 500;
+    const elapsedSinceHead = epochMs(now()) - headFetchedAtMs;
+    if (elapsedSinceHead >= 0 && elapsedSinceHead <= recheckMs && fresh(currentHead.timestamp)) {
+      return currentHead;
+    }
+    // Slow path: re-fetch fresh checkpoint header (1 RTT GraphQL, 2 RTT legacy JSON-RPC)
+    const refreshed = await checkpointLegacy();
+    return refreshed.head;
   }
 
   function gate() {
@@ -249,100 +363,353 @@ export function createSuiKeeper({
       fresh(head.timestamp) && fresh(row.oracleMs);
   }
 
-  async function handoff(row, request, report) {
-    const netFloor = valueInMist(row.ptb.minProfitUnits, row.ptb.assetType, row.valuation);
-    if (netFloor < config.minNetProfitMist + config.maxGasBudgetMist) return 'LIVE_PROFIT_FLOOR_REQUIRED';
-    if (await verifyTreasury(request) !== true) return 'TREASURY_UNVERIFIED';
-    const head = await checkpoint();
-    if (!snapshotFresh(row, head) || epochMs(now()) > request.expiresAtMs) return 'STALE_CANDIDATE';
-    const blocked = gate();
-    if (blocked) return blocked;
-    const fingerprint = createHash('sha256').update(Buffer.from(request.bytes, 'base64')).digest('hex');
-    try {
-      writeExclusive(pending, redactUrl(stringify({ fingerprint, timestampMs: epochMs(now()) })) + '\n');
-    } catch {
-      return 'SUBMISSION_LOCK_FAILED';
+  function readCachedBalance() {
+    const ttl = config.balanceCacheTtlMs ?? 0;
+    if (ttl <= 0 || !cachedBalance) return null;
+    const age = epochMs(now()) - cachedBalance.fetchedAtMs;
+    if (age < 0 || age > ttl) return null;
+    return cachedBalance.balance;
+  }
+
+  function storeCachedBalance(balance) {
+    if ((config.balanceCacheTtlMs ?? 0) > 0 && balance) {
+      cachedBalance = { balance, fetchedAtMs: epochMs(now()) };
     }
-    const state = breaker.status(now());
-    const expired = epochMs(now()) > request.expiresAtMs;
-    if (state.blocked || expired) {
-      unlinkSync(pending);
-      return state.blocked ? state.reason : 'STALE_CANDIDATE';
+  }
+
+  const submissionSeam = createPtbSubmissionSeam({
+    config,
+    gasPool: activeGasPool,
+    breaker,
+    pendingPath: pending,
+    signer,
+    verifyTreasury,
+    now,
+    gate,
+    snapshotFresh,
+    getFreshHead,
+    writeExclusive,
+    unlink: unlinkSync,
+    valueInMist,
+    onSettled: () => {
+      cachedBalance = null; // Invalidate operator balance cache immediately after any settled tx
+    },
+  });
+
+  async function warmup() {
+    const tasks = [];
+    if (cachedChainId === null) {
+      tasks.push(
+        Promise.resolve(rpc.sui_getChainIdentifier()).then((chain) => {
+          if (chain !== config.chainIdentifier) throw error('Sui chain mismatch during warmup');
+          cachedChainId = chain;
+        }),
+      );
     }
-    let outcome;
-    try {
-      outcome = await signer(request);
-      if (!['success', 'failure'].includes(outcome?.status)) return 'SUBMISSION_RECONCILIATION_REQUIRED';
-      if (outcome.status === 'failure') {
-        const spent = suiGasMist(outcome.gasUsed);
-        if (spent > 0n) {
-          const charged = breaker.recordRevert(spent, now());
-          if (['BREAKER_STATE_ERROR', 'HALT_WRITE_FAILED'].includes(charged.reason)) return charged.reason;
-        }
-      }
-      report.submitted += 1;
-      unlinkSync(pending);
-    } catch {
-      return 'SUBMISSION_RECONCILIATION_REQUIRED';
+    if (gasPriceCache.peek() === null) {
+      tasks.push(gasPriceCache.get());
     }
-    return outcome.status === 'success' ? 'SUBMISSION_CONFIRMED' : 'SUBMISSION_REVERTED';
+    await Promise.all(tasks);
+    return Object.freeze({
+      chainIdentifier: cachedChainId,
+      referenceGasPrice: gasPriceCache.peek(),
+    });
   }
 
   async function scan(report) {
+    const startedHr = process.hrtime.bigint();
+    const rttMetrics = {
+      chainIdRtts: 0,
+      checkpointRtts: 0,
+      balanceRtts: 0,
+      gasPriceRtts: 0,
+      devInspectRtts: 0,
+      devInspectParallelWaves: 0,
+      totalRtts: 0,
+      sequentialRounds: 0,
+      cacheHits: {
+        chainId: false,
+        gasPrice: false,
+        checkpointStream: false,
+        balance: false,
+      },
+      snapshotSource: 'legacy_jsonrpc',
+      elapsedMs: 0,
+    };
+
+    const finalizeMetrics = (reason) => {
+      rttMetrics.totalRtts =
+        rttMetrics.chainIdRtts +
+        rttMetrics.checkpointRtts +
+        rttMetrics.balanceRtts +
+        rttMetrics.gasPriceRtts +
+        rttMetrics.devInspectRtts;
+      rttMetrics.elapsedMs = Number(process.hrtime.bigint() - startedHr) / 1e6;
+      report.rttMetrics = rttMetrics;
+      return reason;
+    };
+
     const blocked = gate();
-    if (blocked) return blocked;
-    if (config.liveArmed && (typeof signer !== 'function' || typeof verifyTreasury !== 'function' ||
-        !config.operator || !config.treasury)) return 'LIVE_GATES_REQUIRED';
-    if (await rpc.sui_getChainIdentifier() !== config.chainIdentifier) return 'CHAIN_MISMATCH';
-    const head = await checkpoint();
-    if (!fresh(head.timestamp)) return 'STALE_CHECKPOINT';
+    if (blocked) return finalizeMetrics(blocked);
+
+    if (config.liveArmed && (!submissionSeam.ready || !config.operator || !config.treasury)) {
+      return finalizeMetrics(submissionSeam.ready ? 'LIVE_GATES_REQUIRED' : submissionSeam.reason);
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 1: Eliminate sequential RTT waterfall!
+    //   - Chain ID cached at startup (0 RTTs on warm ticks)
+    //   - Checkpoint + Balance fetched in 1 bundled GraphQL RTT, 0-RTT stream push,
+    //     or concurrently via Promise.all on legacy JSON-RPC
+    //   - ReferenceGasPrice served from epoch-aware cache (0 hot-path RTTs)
+    // -------------------------------------------------------------------------
+    const needChainId = cachedChainId === null;
+    if (!needChainId) rttMetrics.cacheHits.chainId = true;
+
+    const cachedBal = config.operator ? readCachedBalance() : null;
+    if (cachedBal) rttMetrics.cacheHits.balance = true;
+    const needBalance = Boolean(config.operator) && !cachedBal;
+
+    const gasWarmBeforeWave1 = gasPriceCache.peek() !== null;
+    const useSnapshotApi = typeof rpc.fetchTickSnapshot === 'function';
+
+    const chainPromise = needChainId
+      ? Promise.resolve().then(() => {
+        rttMetrics.chainIdRtts = 1;
+        return rpc.sui_getChainIdentifier();
+      })
+      : Promise.resolve(cachedChainId);
+
+    let snapshotPromise;
+    let balancePromise;
+    let gasPromise;
+
+    if (useSnapshotApi) {
+      snapshotPromise = Promise.resolve().then(() =>
+        rpc.fetchTickSnapshot({
+          owner: needBalance ? config.operator : null,
+          coinType: SUI_TYPE,
+          maxAgeMs: config.maxAgeMs,
+          preferPushed: true,
+        }),
+      );
+      balancePromise = Promise.resolve(cachedBal);
+      // On GraphQL snapshots, referenceGasPrice rides inside the single snapshot query for free!
+      gasPromise = Promise.resolve(null);
+    } else {
+      snapshotPromise = checkpointLegacy();
+      balancePromise = needBalance
+        ? Promise.resolve().then(() => {
+          rttMetrics.balanceRtts = 1;
+          return rpc.suix_getBalance(config.operator, SUI_TYPE);
+        })
+        : Promise.resolve(cachedBal);
+      gasPromise = !gasWarmBeforeWave1
+        ? Promise.resolve().then(() => {
+          rttMetrics.gasPriceRtts = 1;
+          return gasPriceCache.get();
+        })
+        : Promise.resolve(null);
+    }
+
+    const [chainSettled, snapSettled, balSettled, gasSettled] = await Promise.allSettled([
+      chainPromise,
+      snapshotPromise,
+      balancePromise,
+      gasPromise,
+    ]);
+
+    if (chainSettled.status !== 'fulfilled') throw chainSettled.reason;
+    if (chainSettled.value !== config.chainIdentifier) return finalizeMetrics('CHAIN_MISMATCH');
+    cachedChainId = chainSettled.value;
+
+    if (snapSettled.status !== 'fulfilled') throw snapSettled.reason;
+
+    let head;
+    let resolvedBalance = cachedBal;
+    let wave1Rounds = 0;
+
+    if (useSnapshotApi) {
+      const snap = snapSettled.value;
+      head = ingestCheckpointHead(snap.checkpoint);
+      rttMetrics.checkpointRtts = snap.checkpointRtts ?? 0;
+      rttMetrics.balanceRtts = snap.balanceRtts ?? 0;
+      rttMetrics.snapshotSource = snap.source ?? 'graphql_poll';
+      if (snap.checkpointRtts === 0) rttMetrics.cacheHits.checkpointStream = true;
+      wave1Rounds = Math.max(needChainId ? 1 : 0, snap.bundledRtts ?? 0);
+      if (needBalance && snap.balance) {
+        resolvedBalance = snap.balance;
+        storeCachedBalance(resolvedBalance);
+      }
+    } else {
+      head = snapSettled.value.head;
+      rttMetrics.checkpointRtts = snapSettled.value.rtts;
+      rttMetrics.snapshotSource = 'legacy_jsonrpc';
+      wave1Rounds = Math.max(
+        needChainId ? 1 : 0,
+        snapSettled.value.rtts,
+        needBalance ? 1 : 0,
+        !gasWarmBeforeWave1 ? 1 : 0,
+      );
+      if (needBalance && balSettled.status === 'fulfilled') {
+        resolvedBalance = balSettled.value;
+        storeCachedBalance(resolvedBalance);
+      }
+    }
+
+    const headFetchedAtMs = epochMs(now());
+    rttMetrics.sequentialRounds += wave1Rounds;
+
+    if (!fresh(head.timestamp)) return finalizeMetrics('STALE_CHECKPOINT');
+
     const entries = await candidates({ rpc, checkpoint: head.seq, checkpointMs: head.timestamp });
-    if (!Array.isArray(entries) || entries.length > MAX_CANDIDATES) return 'INVALID_CANDIDATE_FEED';
+    if (!Array.isArray(entries) || entries.length > MAX_CANDIDATES) {
+      return finalizeMetrics('INVALID_CANDIDATE_FEED');
+    }
     report.candidates = entries.length;
-    if (!entries.length) return 'NO_CANDIDATES';
-    if (!config.operator || !config.treasury) return 'ADDRESSES_REQUIRED';
-    const balance = await rpc.suix_getBalance(config.operator, SUI_TYPE);
+    if (!entries.length) return finalizeMetrics('NO_CANDIDATES');
+    if (!config.operator || !config.treasury) return finalizeMetrics('ADDRESSES_REQUIRED');
+
+    if (needBalance && !useSnapshotApi && balSettled.status !== 'fulfilled') throw balSettled.reason;
+    const balance = resolvedBalance;
     const total = amount(balance?.totalBalance, 'operator balance', 0n);
-    if (typeof balance.coinType !== 'string' || !/^0x0*2::sui::SUI$/.test(balance.coinType) ||
-        total < config.minOperatorSui || (config.liveArmed && total < config.maxGasBudgetMist)) return 'LOW_OPERATOR_GAS';
-    const gasPrice = amount(await rpc.sui_getReferenceGasPrice(), 'reference gas price').toString();
-    for (const entry of entries) {
-      const blocked = gate();
-      if (blocked) return blocked;
+    if (typeof balance?.coinType !== 'string' || !/^0x0*2::sui::SUI$/.test(balance.coinType) ||
+        total < config.minOperatorSui || (config.liveArmed && total < config.maxGasBudgetMist)) {
+      return finalizeMetrics('LOW_OPERATOR_GAS');
+    }
+
+    // Resolve cached referenceGasPrice (0 hot-path RTTs when warm or seeded by snapshot/stream)
+    let gasPrice;
+    if (!useSnapshotApi && !gasWarmBeforeWave1) {
+      if (gasSettled.status !== 'fulfilled') throw gasSettled.reason;
+      gasPrice = gasSettled.value;
+    } else {
+      const peeked = gasPriceCache.peek({ epoch: head.epoch });
+      if (peeked !== null) {
+        rttMetrics.cacheHits.gasPrice = true;
+        gasPrice = await gasPriceCache.get({ epoch: head.epoch });
+      } else {
+        rttMetrics.gasPriceRtts += 1;
+        rttMetrics.sequentialRounds += 1;
+        gasPrice = await gasPriceCache.get({ epoch: head.epoch });
+      }
+    }
+    gasPrice = amount(gasPrice, 'reference gas price').toString();
+
+    // -------------------------------------------------------------------------
+    // Local Synchronous Pre-Screen & PTB Compilation (0 RTTs)
+    //   - Freshness check
+    //   - DeepBook V3 exact BigInt lot_size / min_size CLOB abort pre-screen
+    //   - PTB compilation & deterministic BCS TransactionKind encoding
+    // -------------------------------------------------------------------------
+    const prepared = [];
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const entry = entries[idx];
       try {
         const seq = amount(entry?.checkpoint, 'candidate checkpoint', 0n);
         const oracleMs = epochMs(entry.oracleMs);
         if (!snapshotFresh({ seq, oracleMs }, head)) throw error('Stale Sui candidate');
+
+        const prescreen = prescreenDeepBookCandidate(entry);
+        if (!prescreen.passed) {
+          report.prescreenedOut += 1;
+          report.rejected += 1;
+          continue;
+        }
+
         const build = entry.kind === 'lst' ? buildDeepBookLstArbPtb
           : entry.kind === 'lending' ? buildLendingLiquidationPtb : null;
         if (!build) throw error('Invalid Sui candidate kind');
+
         const ptb = build({ ...entry.plan, treasury: config.treasury });
         const bytes = encodePtb(ptb);
-        report.simulated += 1;
-        const inspection = await rpc.sui_devInspectTransactionBlock(config.operator, bytes, gasPrice);
-        if (inspection?.effects?.status?.status !== 'success' || inspection.error) {
-          report.reverted += 1;
-          continue;
-        }
-        const profit = observedProfit(inspection, ptb);
+        prepared.push({ index: idx, entry, seq, oracleMs, ptb, bytes, prescreen });
+      } catch {
+        report.rejected += 1;
+      }
+    }
+
+    if (!prepared.length) return finalizeMetrics(report.reason);
+
+    const preSimBlocked = gate();
+    if (preSimBlocked) return finalizeMetrics(preSimBlocked);
+
+    // -------------------------------------------------------------------------
+    // Wave 2: Bounded-Concurrency Parallel devInspect / GraphQL simulateTransaction
+    //   - Eliminates serial O(K) candidate RTT loop -> 1 parallel RTT wave!
+    // -------------------------------------------------------------------------
+    const concurrency = config.devInspectConcurrency ?? 8;
+    report.simulated += prepared.length;
+    rttMetrics.devInspectRtts = prepared.length;
+    rttMetrics.devInspectParallelWaves = Math.ceil(prepared.length / concurrency);
+    rttMetrics.sequentialRounds += rttMetrics.devInspectParallelWaves;
+
+    const simOutcomes = await mapWithConcurrency(prepared, concurrency, async (item) => {
+      try {
+        const inspection = await rpc.sui_devInspectTransactionBlock(config.operator, item.bytes, gasPrice);
+        return { ok: true, item, inspection };
+      } catch {
+        return { ok: false, item, inspection: null };
+      }
+    });
+
+    const profitableCandidates = [];
+    for (const sim of simOutcomes) {
+      if (!sim.ok) {
+        report.rejected += 1;
+        continue;
+      }
+      const { item, inspection } = sim;
+      if (inspection?.effects?.status?.status !== 'success' || inspection.error) {
+        report.reverted += 1;
+        continue;
+      }
+      try {
+        const profit = observedProfit(inspection, item.ptb);
+        const grossEdgeMist = valueInMist(profit, item.ptb.assetType, item.entry.valuation);
         const quote = evaluatePtbProfitability({
-          grossEdgeMist: valueInMist(profit, ptb.assetType, entry.valuation),
-          gasUsed: inspection.effects.gasUsed, minNetProfitMist: config.minNetProfitMist,
-          shioBidBps: config.shioBidBps, nowMs: now(), checkpointMs: head.timestamp, oracleMs, maxAgeMs: config.maxAgeMs,
+          grossEdgeMist,
+          gasUsed: inspection.effects.gasUsed,
+          minNetProfitMist: config.minNetProfitMist,
+          shioBidBps: config.shioBidBps,
+          nowMs: now(),
+          checkpointMs: head.timestamp,
+          oracleMs: item.oracleMs,
+          maxAgeMs: config.maxAgeMs,
         });
         if (!quote.ok) {
           report.rejected += 1;
           continue;
         }
+        profitableCandidates.push({ item, profit, grossEdgeMist, quote });
+      } catch {
+        report.rejected += 1;
+      }
+    }
+
+    if (!profitableCandidates.length) return finalizeMetrics(report.reason);
+
+    // -------------------------------------------------------------------------
+    // Dry-Run Path: Parallel N=16 Gas Coin Leasing Across All Profitable PTBs
+    //   - Enforces zero double-spend, owned-object equivocation mutex, and 1.00 SUI floor
+    //   - Releases all dry-run leases cleanly at end of tick (activeLeases === 0)
+    // -------------------------------------------------------------------------
+    if (!config.liveArmed) {
+      const leasedPtbIds = [];
+      const leasesSummary = [];
+      const currentTick = ++tickSeq;
+
+      for (let i = 0; i < profitableCandidates.length; i += 1) {
+        const { item, grossEdgeMist, quote } = profitableCandidates[i];
+        const dryPtbId = `sui_dryrun_${head.seq.toString()}_${currentTick}_${i + 1}`;
         let gasPoolLease = null;
-        if (!config.liveArmed && activeGasPool) {
-          const dryPtbId = `sui_dryrun_${head.seq.toString()}_${report.simulated}`;
+        if (activeGasPool) {
           const leaseBudget = quote.gasMist > 0n ? quote.gasMist : config.maxGasBudgetMist;
           const lease = activeGasPool.reservePtb({
             ptbId: dryPtbId,
             requiredGasBudgetMist: leaseBudget,
-            ownedObjects: Array.isArray(entry.ownedObjects) ? entry.ownedObjects : [],
-            sharedObjects: Array.isArray(entry.sharedObjects) ? entry.sharedObjects : [],
+            ownedObjects: Array.isArray(item.entry.ownedObjects) ? item.entry.ownedObjects : [],
+            sharedObjects: Array.isArray(item.entry.sharedObjects) ? item.entry.sharedObjects : [],
             nowMs: epochMs(now()),
             checkpointTsMs: head.timestamp,
             maxCheckpointAgeMs: config.maxAgeMs,
@@ -354,40 +721,83 @@ export function createSuiKeeper({
             report.gasPoolStatus = activeGasPool.poolStatus();
             continue;
           }
+          leasedPtbIds.push(dryPtbId);
           gasPoolLease = {
             ptbId: dryPtbId,
             leasedGasCoinId: lease.leasedGasCoinId,
             leasedGasCoinVersion: lease.leasedGasCoinVersion,
           };
+          leasesSummary.push(gasPoolLease);
+        }
+        report.profitable += 1;
+        report.latestQuote = {
+          grossEdgeMist,
+          gasMist: quote.gasMist,
+          directNetMist: quote.directNetMist,
+          shioBidMist: quote.shio.bidMist,
+          shioNetMist: quote.shioNetMist,
+          ...(gasPoolLease ? { gasPoolLease } : {}),
+        };
+      }
+
+      if (leasedPtbIds.length > 0 && activeGasPool) {
+        report.gasPoolLeases = leasesSummary;
+        for (const pid of leasedPtbIds) {
           activeGasPool.releasePtb({
-            ptbId: dryPtbId,
+            ptbId: pid,
             gasSpentMist: 0n,
             settled: false,
             env: { SUI_MEV_LIVE_ARMED: '0' },
           });
-          report.gasPoolStatus = activeGasPool.poolStatus();
         }
-        report.profitable += 1;
-        report.latestQuote = {
-          grossEdgeMist: valueInMist(profit, ptb.assetType, entry.valuation),
-          gasMist: quote.gasMist, directNetMist: quote.directNetMist, shioBidMist: quote.shio.bidMist,
-          shioNetMist: quote.shioNetMist,
-          ...(gasPoolLease ? { gasPoolLease } : {}),
-        };
-        if (config.liveArmed) {
-          if (quote.gasMist >= config.maxGasBudgetMist) return 'SIMULATED_GAS_ABOVE_BUDGET';
-          const request = Object.freeze({
-            chainIdentifier: config.chainIdentifier, sender: config.operator, treasury: config.treasury,
-            bytes, gasPrice, gasBudgetMist: config.maxGasBudgetMist.toString(),
-            expiresAtMs: Math.min(oracleMs, head.timestamp) + config.maxAgeMs,
-          });
-          return await handoff({ seq, oracleMs, ptb, valuation: entry.valuation }, request, report);
-        }
-      } catch {
-        report.rejected += 1;
+        report.gasPoolStatus = activeGasPool.poolStatus();
       }
+      return finalizeMetrics(report.reason);
     }
-    return report.reason;
+
+    // -------------------------------------------------------------------------
+    // Armed Programmatic Seam Path (Lane B Promotion Seam):
+    //   Select highest directNetMist candidate and execute via submissionSeam
+    // -------------------------------------------------------------------------
+    profitableCandidates.sort((a, b) => {
+      if (a.quote.directNetMist !== b.quote.directNetMist) {
+        return a.quote.directNetMist > b.quote.directNetMist ? -1 : 1;
+      }
+      return a.item.index - b.item.index;
+    });
+
+    const winner = profitableCandidates[0];
+    report.profitable += 1;
+    report.latestQuote = {
+      grossEdgeMist: winner.grossEdgeMist,
+      gasMist: winner.quote.gasMist,
+      directNetMist: winner.quote.directNetMist,
+      shioBidMist: winner.quote.shio.bidMist,
+      shioNetMist: winner.quote.shioNetMist,
+    };
+
+    if (winner.quote.gasMist >= config.maxGasBudgetMist) {
+      return finalizeMetrics('SIMULATED_GAS_ABOVE_BUDGET');
+    }
+
+    const ptbId = `sui_seam_${head.seq.toString()}_${++tickSeq}`;
+    const outcomeReason = await submissionSeam.submit({
+      row: {
+        seq: winner.item.seq,
+        oracleMs: winner.item.oracleMs,
+        ptb: winner.item.ptb,
+        valuation: winner.item.entry.valuation,
+        ownedObjects: winner.item.entry.ownedObjects,
+        sharedObjects: winner.item.entry.sharedObjects,
+      },
+      bytes: winner.item.bytes,
+      gasPrice,
+      head,
+      headFetchedAtMs,
+      report,
+      ptbId,
+    });
+    return finalizeMetrics(outcomeReason);
   }
 
   async function tickOnce() {
@@ -403,15 +813,59 @@ export function createSuiKeeper({
     return report;
   }
 
+  function tick() {
+    inFlight ??= tickOnce().finally(() => { inFlight = undefined; });
+    return inFlight;
+  }
+
+  async function startStream({ onReport = null } = {}) {
+    if (typeof rpc.onCheckpoint === 'function' && !unsubscribeStream) {
+      unsubscribeStream = rpc.onCheckpoint(() => {
+        const run = tick();
+        if (typeof onReport === 'function') {
+          run.then((rep) => {
+            try { onReport(rep); } catch { /* isolate callback errors */ }
+          }).catch(() => {});
+        }
+      });
+    }
+    if (typeof rpc.startStream === 'function') {
+      await rpc.startStream();
+    }
+  }
+
+  async function stopStream() {
+    if (unsubscribeStream) {
+      unsubscribeStream();
+      unsubscribeStream = null;
+    }
+    if (typeof rpc.stopStream === 'function') {
+      await rpc.stopStream();
+    }
+  }
+
   return Object.freeze({
-    tick() {
-      inFlight ??= tickOnce().finally(() => { inFlight = undefined; });
-      return inFlight;
-    },
+    tick,
+    warmup,
+    startStream,
+    stopStream,
+    gasPool: activeGasPool,
+    gasPriceCache,
+    liveBroadcastCapable: config.liveArmed ? submissionSeam.ready : LIVE_BROADCAST_CAPABLE,
   });
 }
 
-export { SuiGasCoinPoolN16, SUI_MIN_POOL_GAS_RESERVE_MIST, SUI_DEFAULT_POOL_SIZE, SUI_DEFAULT_FINALITY_MS };
+export {
+  SuiGasCoinPoolN16,
+  SUI_MIN_POOL_GAS_RESERVE_MIST,
+  SUI_DEFAULT_POOL_SIZE,
+  SUI_DEFAULT_FINALITY_MS,
+  enforceDisarmedCli,
+  createDisarmedLaneASigner,
+  DISARMED_EXIT_CODE,
+  LIVE_BROADCAST_CAPABLE,
+  LANE_B_PROMOTION_REQUIRED,
+};
 
 /**
  * Wave 42-C — Dry-run PTB scheduler wired directly to `gas_coin_pool_n16.mjs` (`N=16` owned gas-coin pool).
@@ -532,6 +986,19 @@ function extractSuiHopDependencies(hop) {
 }
 
 function defaultSuiHopQuote(hop, amountIn) {
+  // Exact DeepBook V3 CLOB lot_size / min_size quoting when orderbook levels are supplied
+  if (String(hop?.venue || '').toLowerCase() === 'deepbook_v3' &&
+      Array.isArray(hop?.levels) &&
+      (hop.lotSize !== undefined || hop.lot_size !== undefined) &&
+      (hop.minSize !== undefined || hop.min_size !== undefined)) {
+    try {
+      const q = quoteDeepBookV3Clob(amountIn, hop);
+      return q.bookExhausted ? null : q.amountOut;
+    } catch {
+      return null;
+    }
+  }
+
   const spotPriceWad = toStrictBigInt(hop.spotPriceWad ?? hop.priceWad, 'hop.spotPriceWad', { min: 1n });
   const feePpm = hop.feePpm !== undefined && hop.feePpm !== null
     ? toStrictBigInt(hop.feePpm, 'hop.feePpm', { min: 0n, max: MC_FEE_PPM - 1n })
@@ -560,9 +1027,9 @@ function hopNetSpotScore(hop) {
   try {
     const s = toStrictBigInt(spot, 'spotPriceWad', { min: 1n });
     const feePpm = hop.feePpm !== undefined && hop.feePpm !== null
-      ? toStrictBigInt(hop.feePpm, 'feePpm', { min: 0n, max: MC_FEE_PPM - 1n })
+      ? toStrictBigInt(hop.feePpm, 'hop.feePpm', { min: 0n, max: MC_FEE_PPM - 1n })
       : hop.feeBps !== undefined && hop.feeBps !== null
-        ? toStrictBigInt(hop.feeBps, 'feeBps', { min: 0n, max: MC_BPS - 1n }) * 100n
+        ? toStrictBigInt(hop.feeBps, 'hop.feeBps', { min: 0n, max: MC_BPS - 1n }) * 100n
         : 0n;
     return (s * (MC_FEE_PPM - feePpm)) / MC_FEE_PPM;
   } catch {
@@ -898,31 +1365,113 @@ export function scanMultiHopSuiBeamRoutes({
   };
 }
 
-async function main(args) {
-  let once = false;
-  let pollMs = 1000;
-  for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === '--once') once = true;
-    else if (args[i] === '--poll-ms') pollMs = epochMs(args[++i]);
-    else throw error('Usage: node sui_keeper.mjs [--once] [--poll-ms <ms>]');
+// -----------------------------------------------------------------------------
+// Strictly Disarmed CLI Entry Point (Exits 2 BEFORE Any Network or Disk I/O)
+// -----------------------------------------------------------------------------
+
+const CLI_USAGE = 'Usage: node sui_keeper.mjs [--once] [--poll-ms <ms>] [--stream] [--concurrency <1..32>] [--help]';
+
+export async function runCli(args = process.argv.slice(2), deps = {}) {
+  const env = deps.env ?? process.env;
+  const stdout = deps.stdout ?? ((line) => process.stdout.write(line));
+  const stderr = deps.stderr ?? ((line) => process.stderr.write(line));
+
+  // CRITICAL FAIL-CLOSED INVARIANT:
+  // Refuse ANY non-"0" SUI_MEV_LIVE_ARMED BEFORE parsing args, reading disk, or opening network!
+  try {
+    enforceDisarmedCli(env);
+  } catch (err) {
+    stderr(`${redactUrl(err?.message ?? 'SUI_MEV_LIVE_ARMED must be "0"')}\n`);
+    return DISARMED_EXIT_CODE;
   }
-  if (pollMs > 2_147_483_647) throw error('Polling interval too large');
-  const keeper = createSuiKeeper();
+
+  let once = false;
+  let streamMode = false;
+  let pollMs = DEFAULT_POLL_MS;
+  let concurrencyOverride = null;
+
+  try {
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] === '--help' || args[i] === '-h') {
+        stdout(`${CLI_USAGE}\n`);
+        return 0;
+      } else if (args[i] === '--once') {
+        once = true;
+      } else if (args[i] === '--stream') {
+        streamMode = true;
+      } else if (args[i] === '--poll-ms') {
+        pollMs = epochMs(args[++i]);
+      } else if (args[i] === '--concurrency') {
+        concurrencyOverride = Number(exactUint(args[++i], 'devInspect concurrency', 1n, 32n));
+      } else {
+        stderr(`${CLI_USAGE}\n`);
+        return DISARMED_EXIT_CODE;
+      }
+    }
+    if (pollMs < 50 || pollMs > 2_147_483_647) {
+      stderr('Polling interval must be in [50, 2147483647] ms\n');
+      return DISARMED_EXIT_CODE;
+    }
+  } catch (err) {
+    stderr(`${redactUrl(err?.message ?? CLI_USAGE)}\n`);
+    return DISARMED_EXIT_CODE;
+  }
+
+  const effectiveEnv = concurrencyOverride !== null
+    ? { ...env, SUI_MEV_DEVINSPECT_CONCURRENCY: String(concurrencyOverride) }
+    : env;
+
+  const config = deps.config ?? loadSuiConfig(effectiveEnv);
+  const keeper = deps.keeper ?? createSuiKeeper({
+    config,
+    ...(deps.rpc ? { rpc: deps.rpc } : {}),
+    ...(deps.candidates ? { candidates: deps.candidates } : {}),
+    ...(deps.breaker ? { breaker: deps.breaker } : {}),
+    ...(deps.gasPool ? { gasPool: deps.gasPool } : {}),
+    ...(deps.now ? { now: deps.now } : {}),
+  });
+
+  if (once) {
+    const report = await keeper.tick();
+    stdout(`${redactUrl(stringify(report))}\n`);
+    return ['SCAN_COMPLETE', 'NO_CANDIDATES', 'HALT'].includes(report.reason) ? 0 : 1;
+  }
+
   let stopping = false;
-  process.once('SIGINT', () => { stopping = true; });
-  process.once('SIGTERM', () => { stopping = true; });
+  const onStop = () => { stopping = true; };
+  process.once('SIGINT', onStop);
+  process.once('SIGTERM', onStop);
+
+  if (streamMode) {
+    await keeper.startStream({
+      onReport: (report) => stdout(`${redactUrl(stringify(report))}\n`),
+    });
+    while (!stopping) {
+      await new Promise((done) => {
+        const timer = setTimeout(done, pollMs);
+        timer.unref?.();
+      });
+    }
+    await keeper.stopStream();
+    return 0;
+  }
+
   do {
     const report = await keeper.tick();
-    console.log(redactUrl(stringify(report)));
-    if (once && !['SCAN_COMPLETE', 'NO_CANDIDATES', 'HALT'].includes(report.reason)) process.exitCode = 1;
-    if (once || stopping) break;
+    stdout(`${redactUrl(stringify(report))}\n`);
+    if (stopping) break;
     await new Promise((done) => setTimeout(done, pollMs));
   } while (!stopping);
+  return 0;
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  main(process.argv.slice(2)).catch(() => {
-    console.error(redactUrl('Sui keeper stopped due to invalid configuration or an internal error'));
-    process.exitCode = 1;
-  });
+  runCli(process.argv.slice(2)).then(
+    (code) => { process.exitCode = code; },
+    (err) => {
+      const code = err instanceof SuiLiveArmViolationError ? DISARMED_EXIT_CODE : 1;
+      console.error(redactUrl('Sui keeper stopped due to invalid configuration or an internal error'));
+      process.exitCode = code;
+    },
+  );
 }

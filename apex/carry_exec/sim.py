@@ -151,6 +151,7 @@ class SimBinance(_Venue):
         self.server_offset_ms, self.offset_ms = server_offset_ms, 0
         self.need_resync = False
         self.oversell_attempts = 0
+        self.book_reads = 0
 
     def server_now(self) -> int:
         return self.clock.wall + self.server_offset_ms
@@ -168,6 +169,7 @@ class SimBinance(_Venue):
         return E.Rules(step=c.bn_step, min_qty=c.bn_step, min_notional=c.bn_min_notional, tick=c.bn_tick)
 
     def book(self, coin: str, symbol: str) -> E.Book:
+        self.book_reads += 1
         self._read()
         if symbol == "USDCUSDT":
             x = self.m.fx
@@ -285,6 +287,9 @@ class SimHyperliquid(_Venue):
         self.account_value, self.fee_bp = Decimal(account_value), Decimal(fee_bp)
         self.liq_px_override: Dict[str, Decimal] = {}
         self.flip_attempts = 0
+        self.funding: Dict[str, Decimal] = {}             # hourly rate per coin, as metaAndAssetCtxs publishes it; absent = unread
+        self.margin_lev: Optional[Decimal] = None         # set: totalMarginUsed = notional / margin_lev; None: margin unread
+        self.book_reads = 0
 
     def stamp(self) -> int:
         return self.clock.wall
@@ -294,6 +299,7 @@ class SimHyperliquid(_Venue):
         return E.Rules(step=c.hl_step, min_qty=c.hl_step, min_notional=E.HL_MIN_ORDER_USDC)
 
     def book(self, coin: str, symbol: str = "") -> E.Book:
+        self.book_reads += 1
         self._read()
         c = self.m.coins[coin]
         bids, asks = self.m.levels(self.m.hl_mid(coin), c, None)
@@ -310,9 +316,20 @@ class SimHyperliquid(_Venue):
             if c in self.liq_px_override:
                 pos_d["liquidationPx"] = str(self.liq_px_override[c])
             aps.append({"position": pos_d})
-        return {"marginSummary": {"accountValue": str(self.account_value), "totalNtlPos": str(ntl)},
-                "assetPositions": aps,
-                "time": self.clock.wall}
+        ms = {"accountValue": str(self.account_value), "totalNtlPos": str(ntl)}
+        if self.margin_lev is not None:
+            ms["totalMarginUsed"] = str(ntl / self.margin_lev)
+        return {"marginSummary": ms, "assetPositions": aps, "time": self.clock.wall}
+
+    def margin_used(self, st: Optional[Mapping[str, Any]] = None) -> Optional[Decimal]:
+        st = st if st is not None else self.state()
+        raw = st["marginSummary"].get("totalMarginUsed")
+        return None if raw is None else E.D(raw)
+
+    def funding_rates(self) -> Dict[str, Decimal]:
+        if self.faults.down:                              # no random draw here: seeded runs replay exactly as before
+            raise B.TransportError("simulated connection reset")
+        return dict(self.funding)
 
     def positions(self, st: Optional[Mapping[str, Any]] = None) -> Dict[str, Decimal]:
         st = st if st is not None else self.state()

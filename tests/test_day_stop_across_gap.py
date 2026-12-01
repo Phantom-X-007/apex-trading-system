@@ -48,8 +48,9 @@ def _here(tmp_path, monkeypatch):
     monkeypatch.setattr(sw, "TRANSFER_ADJUST", True)     # the gap rule acts only with transfers adjusted (review of #122)
 
 
-def test_the_switch_ships_off():
-    assert sw.DAY_STOP_ACROSS_GAP is False and sw.DAY_GAP_MAX_H == 24.0
+def test_the_switch_ships_on():
+    """Owner launch sign-off 2026-12-01 (runbook 2.1, row 17); TRANSFER_ADJUST ships on with it (tests/test_sprint8_live_wiring.py)."""
+    assert sw.DAY_STOP_ACROSS_GAP is True and sw.DAY_GAP_MAX_H == 24.0
 
 
 @pytest.mark.parametrize("enabled", [False, True])

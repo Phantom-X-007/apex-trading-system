@@ -543,6 +543,7 @@ def test_e2e_the_first_pass_buys_spot_first_then_shorts_up_to_it_and_the_next_pa
 def test_e2e_legging_leaves_a_plain_long_the_owner_hears_of_and_the_next_pass_shorts(live, monkeypatch):
     w, ac, env, said = live
     net, real, block = w.nets["main"], w.nets["main"].execute, [True]
+    monkeypatch.setattr(sw, "CYCLE_ID_SUFFIX", False)           # off for the first two passes (it ships on since the owner's 2026-12-01 sign-off)
 
     def refuse_hype_short(a, coin, is_buy, sz, px, ro, cl, trigger=None):
         if coin == "HYPE" and not ro and block[0]:

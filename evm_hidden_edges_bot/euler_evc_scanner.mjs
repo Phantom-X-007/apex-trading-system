@@ -304,13 +304,15 @@ export function eulerConfigFromEnv(env = process.env) {
 }
 
 /** Scan all 256 sub-accounts of every owner: controllers first, then liquidity only for accounts we can liquidate. */
-export async function collectEuler({ cfg, rpc, nowMs, owners }) {
+export async function collectEuler({ cfg, rpc, nowMs, owners, staticCache = null }) {
   const head = await getHead(rpc);
   const lag = BigInt(Math.floor(nowMs / 1000)) - head.timestampS;
   if (lag > BigInt(cfg.maxHeadLagS)) throw new SafetyError("STALE_HEAD", `head is ${lag}s behind the PC clock`);
   if (lag < -30n) throw new SafetyError("FUTURE_HEAD", "head timestamp is ahead of the PC clock by more than 30s");
   const blockTag = toQuantity(head.number);
   const vaultSet = new Set(cfg.vaults);
+  let staticCacheHits = 0;
+  let staticCacheMisses = 0;
 
   const accounts = [];
   for (const owner of owners.slice(0, cfg.maxOwners)) for (const s of enumerateSubAccounts(owner)) accounts.push({ owner, subAccountId: s.id, account: s.address });
@@ -328,29 +330,60 @@ export async function collectEuler({ cfg, rpc, nowMs, owners }) {
     s2.push({ target: a.vault, fn: ABI.accountLiquidityFull, args: [a.account, true] });
     s2.push({ target: cfg.evc, fn: ABI.lastStatusCheck, args: [a.account] });
   }
-  for (const v of vaultList) s2.push({ target: v, fn: ABI.maxLiquidationDiscount, args: [] }, { target: v, fn: ABI.coolOffTime, args: [] });
-  const r2 = await callMany(rpc, s2, { blockTag });
   const vp = new Map();
-  vaultList.forEach((v, i) => {
-    const d = r2[2 * indebted.length + 2 * i];
-    const c = r2[2 * indebted.length + 2 * i + 1];
-    if (d.ok && c.ok) vp.set(v, { maxDiscountWad: (d.value[0] * WAD) / LTV_SCALE, coolOffS: c.value[0] });
-  });
+  const uncachedVaults = [];
+  for (const v of vaultList) {
+    const vKey = `euler:${cfg.chainId}:vparams:${v}`;
+    const hit = staticCache ? staticCache.get(vKey, nowMs) : undefined;
+    if (hit !== undefined) {
+      vp.set(v, hit);
+      staticCacheHits++;
+    } else {
+      if (staticCache) staticCacheMisses++;
+      uncachedVaults.push({ v, vKey, dIdx: s2.length, cIdx: s2.length + 1 });
+      s2.push({ target: v, fn: ABI.maxLiquidationDiscount, args: [] }, { target: v, fn: ABI.coolOffTime, args: [] });
+    }
+  }
+  const r2 = await callMany(rpc, s2, { blockTag });
+  for (const { v, vKey, dIdx, cIdx } of uncachedVaults) {
+    const d = r2[dIdx];
+    const c = r2[cIdx];
+    if (d.ok && c.ok) {
+      const val = { maxDiscountWad: (d.value[0] * WAD) / LTV_SCALE, coolOffS: c.value[0] };
+      vp.set(v, val);
+      if (staticCache) staticCache.set(vKey, val, nowMs);
+    }
+  }
 
   const s3 = [];
   const s3Index = new Map();
+  const cachedLtvs = new Map();
   indebted.forEach((a, i) => {
     const liq = r2[2 * i];
     if (!liq.ok || !vp.has(a.vault)) return;
     for (const col of liq.value[0]) {
       const key = `${a.vault}:${col.toLowerCase()}`;
-      if (!s3Index.has(key)) {
-        s3Index.set(key, s3.length);
+      if (cachedLtvs.has(key) || s3Index.has(key)) continue;
+      const ltvCacheKey = `euler:${cfg.chainId}:ltv:${key}`;
+      const hit = staticCache ? staticCache.get(ltvCacheKey, nowMs) : undefined;
+      if (hit !== undefined) {
+        cachedLtvs.set(key, hit);
+        staticCacheHits++;
+      } else {
+        if (staticCache) staticCacheMisses++;
+        s3Index.set(key, { idx: s3.length, ltvCacheKey });
         s3.push({ target: a.vault, fn: ABI.ltvLiquidation, args: [col] });
       }
     }
   });
-  const r3 = await callMany(rpc, s3, { blockTag });
+  const r3 = s3.length > 0 ? await callMany(rpc, s3, { blockTag }) : [];
+  for (const [key, { idx, ltvCacheKey }] of s3Index) {
+    const r = r3[idx];
+    if (r && r.ok && r.value[0] > 0n) {
+      cachedLtvs.set(key, r.value[0]);
+      if (staticCache) staticCache.set(ltvCacheKey, r.value[0], nowMs);
+    }
+  }
   const toUsd = (v) => (v * cfg.unitOfAccountUsdWad) / (10n ** BigInt(cfg.unitOfAccountDecimals) * 10n ** 12n);
 
   const opportunities = [];
@@ -367,10 +400,10 @@ export async function collectEuler({ cfg, rpc, nowMs, owners }) {
     if (liability === 0n || cols.length !== adjValues.length) return;
     const collaterals = [];
     cols.forEach((col, j) => {
-      const r = r3[s3Index.get(`${a.vault}:${col.toLowerCase()}`)];
-      if (!r || !r.ok || r.value[0] === 0n) return;
-      const ltvWad = (r.value[0] * WAD) / LTV_SCALE;
-      const rawUoa = (adjValues[j] * LTV_SCALE) / r.value[0]; // adjusted value / LTV = market value
+      const rawLtv = cachedLtvs.get(`${a.vault}:${col.toLowerCase()}`);
+      if (!rawLtv || rawLtv === 0n) return;
+      const ltvWad = (rawLtv * WAD) / LTV_SCALE;
+      const rawUoa = (adjValues[j] * LTV_SCALE) / rawLtv; // adjusted value / LTV = market value
       collaterals.push({ vault: col.toLowerCase(), rawValueUsdMicro: toUsd(rawUoa), liquidationLtvWad: ltvWad, dexSwapFeeBps: cfg.dexSwapFeeBps, dexSlippageBps: cfg.dexSlippageBps, unwindGasUsdMicro: cfg.unwindGasUsdMicro });
     });
     opportunities.push({
@@ -394,7 +427,7 @@ export async function collectEuler({ cfg, rpc, nowMs, owners }) {
       timestampMs: nowMs, // receipt clock
     });
   });
-  return { opportunities, meta: { block: head.number, accountsScanned: accounts.length, indebted: indebted.length, unreadable } };
+  return { opportunities, meta: { block: head.number, accountsScanned: accounts.length, indebted: indebted.length, unreadable, staticCacheHits, staticCacheMisses } };
 }
 
 /** Deterministic offline fixtures: single-collateral sub 0, multi-collateral sub 7, healthy, cool-off, dust. */
@@ -432,7 +465,7 @@ export function sampleEulerOpportunities(nowMs) {
   ];
 }
 
-export async function scanEuler({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile }) {
+export async function scanEuler({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile, staticCache = null }) {
   const base = { scanner: "euler", results: [], plans: [], summary: {} };
   if (!cfg.enabled) return { ...base, status: "DISABLED" };
   try {
@@ -456,7 +489,7 @@ export async function scanEuler({ cfg, rpc = null, nowMs, sample = false, readFi
       if (!cfg.vaults.length) missing.push("vaults");
       if (!owners.length) missing.push("owners");
       if (missing.length || !rpc) return { ...base, status: "UNCONFIGURED", summary: { missing } };
-      ({ opportunities, meta } = await collectEuler({ cfg, rpc, nowMs, owners }));
+      ({ opportunities, meta } = await collectEuler({ cfg, rpc, nowMs, owners, staticCache }));
     }
     const results = opportunities.map((o) => {
       try {

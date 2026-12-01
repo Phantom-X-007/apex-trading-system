@@ -71,11 +71,19 @@ import {
 
 import {
   SCHEMA as RUNNER_SCHEMA,
+  UNIV4_HOOK_PERMISSION_BITS,
   appendRotatedEvent,
   attemptExecutionGuard,
   buildSampleOpportunities,
   createCoalescedLoop,
+  createEvmV3V4QuoteHook,
+  createWsNewHeadsTrigger,
+  decodeUniV4HookAddressFlags,
+  hydrateUniV4OpportunitiesFromMulticall,
+  main as runMain,
   runScanOnce,
+  scanMultiHopUniV4FluidCycles,
+  validateWsUrl,
 } from "../../univ4_fluid_runner.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1066,6 +1074,280 @@ describe("UNIV4_FLUID_LIVE_ARMED=0 Enforcement & Coalesced Runner", () => {
       atomicWriteJson(redJsonPath, { rpc: "https://foo.quiknode.pro/MY_PRIVATE_TOKEN_999/" });
       const written = fs.readFileSync(redJsonPath, "utf8");
       assert.ok(!written.includes("MY_PRIVATE_TOKEN_999"));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+// =============================================================================
+// 7. PR #8: Live Multicall3 Pool-Slot/Hook-Flags Hydration, Rust N-API Hook & WS newHeads Trigger
+// =============================================================================
+
+describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote hook & WS newHeads", () => {
+  test("decodes Uniswap V4 Hooks.sol 14-bit address permission flags and classifies risk tiers", () => {
+    const none = decodeUniV4HookAddressFlags("0x0000000000000000000000000000000000000000");
+    assert.equal(none.hasHook, false);
+    assert.equal(none.riskTier, "NONE");
+    assert.equal(none.canTakeCustomDelta, false);
+
+    // beforeSwap (0x0080) | afterSwap (0x0040) = 0x00c0
+    const swapHook = decodeUniV4HookAddressFlags("0x11111111111111111111111111111111111100c0");
+    assert.equal(swapHook.hasHook, true);
+    assert.equal(swapHook.beforeSwap, true);
+    assert.equal(swapHook.afterSwap, true);
+    assert.equal(swapHook.canTakeCustomDelta, false);
+    assert.equal(swapHook.riskTier, "MEDIUM_SWAP_HOOK");
+
+    // beforeSwap (0x0080) | beforeSwapReturnsDelta (0x0008) = 0x0088
+    const customDeltaHook = decodeUniV4HookAddressFlags("0x2222222222222222222222222222222222220088");
+    assert.equal(customDeltaHook.hasHook, true);
+    assert.equal(customDeltaHook.beforeSwapReturnsDelta, true);
+    assert.equal(customDeltaHook.canTakeCustomDelta, true);
+    assert.equal(customDeltaHook.riskTier, "HIGH_CUSTOM_DELTA");
+    assert.equal(customDeltaHook.mask, UNIV4_HOOK_PERMISSION_BITS.beforeSwap | UNIV4_HOOK_PERMISSION_BITS.beforeSwapReturnsDelta);
+
+    assert.throws(() => decodeUniV4HookAddressFlags("0x1234"), RangeError);
+  });
+
+  test("hydrates live UniV4 pool slot0 + liquidity + hook flags via Multicall3 while keeping sample mode deterministic", async () => {
+    const stateView = "0x3333333333333333333333333333333333333333";
+    const poolA = `0x${"aa".repeat(32)}`;
+    const poolB = `0x${"bb".repeat(32)}`;
+    const Q96 = 1n << 96n;
+    // Pool A: sqrtPriceX96 = 1 * 2^96 -> price = 1.0 WAD, dynamic fee flag set
+    const mockSlotA = `0x${padUint256(Q96)}${padUint256(0n)}${padUint256(0n)}${padUint256(LP_FEE_DYNAMIC_FLAG)}`;
+    const mockLiqA = `0x${padUint256(5_000_000n * WAD)}`;
+    // Pool B: reverted StateView call -> must fail closed (spotPriceWad=0n, poolLiquidityInWad=0n)
+    const rpc = makeReadOnlyRpc("https://base.example.invalid/v2/SECRET_KEY_123", {
+      fetchImpl: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        if (body.method === "eth_getBlockByNumber") {
+          return {
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: body.id,
+                result: { number: "0x17d7840", timestamp: "0x69279680", baseFeePerGas: "0x2faf080" },
+              }),
+          };
+        }
+        const result = encodeAggregate3Return([
+          { success: true, returnData: mockSlotA },
+          { success: true, returnData: mockLiqA },
+          { success: false, returnData: "0x" },
+          { success: false, returnData: "0x" },
+        ]);
+        return { status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) };
+      },
+    });
+
+    const opp = {
+      opportunityId: "live-v4-multicall-test",
+      chain: "base",
+      settlementToken: "USDC",
+      settlementTokenPriceUsdMicros: 1_000_000n,
+      maxFlashAmountWad: 10_000n * WAD,
+      baseFeePerGasWei: GWEI / 20n,
+      priorityFeePerGasWei: GWEI / 100n,
+      nativePriceUsdMicros: 3_000_000_000n,
+      timestampMs: SAMPLE_NOW_MS,
+      hops: [
+        {
+          hopId: "h1",
+          poolId: poolA,
+          venue: "univ4",
+          tokenIn: "USDC",
+          tokenOut: "USDT",
+          hookAddress: "0x1111111111111111111111111111111111110080",
+          beforeSwapFeePpm: 300n,
+          spotPriceWad: 1n,
+          poolLiquidityInWad: 1n,
+        },
+        {
+          hopId: "h2",
+          poolId: poolB,
+          venue: "univ4",
+          tokenIn: "USDT",
+          tokenOut: "USDC",
+          spotPriceWad: WAD,
+          poolLiquidityInWad: 1_000_000n * WAD,
+        },
+      ],
+    };
+
+    const res = await hydrateUniV4OpportunitiesFromMulticall({
+      rpc,
+      stateViewAddress: stateView,
+      opportunities: [opp],
+      nowMs: Number(SAMPLE_NOW_MS),
+      env: { UNIV4_FLUID_LIVE_ARMED: "0" },
+    });
+    assert.equal(res.hydratedPools, 1);
+    assert.equal(res.failedPools, 1);
+    const [h1, h2] = res.opportunities[0].hops;
+    assert.equal(h1.hydratedOnChain, true);
+    assert.equal(h1.spotPriceWad, WAD);
+    assert.equal(h1.isDynamicFeeHook, true);
+    assert.equal(h1.hookFlags.beforeSwap, true);
+    assert.equal(h1.hookFlags.riskTier, "MEDIUM_SWAP_HOOK");
+    assert.equal(h2.hydratedOnChain, false);
+    assert.equal(h2.onChainHydrationError, "STATE_VIEW_READ_FAILED");
+    assert.equal(h2.spotPriceWad, 0n);
+
+    // Wired into runScanOnce: populates multicallHydration telemetry cleanly
+    const tmp = makeTempDir();
+    try {
+      const scan = await runScanOnce({
+        env: { UNIV4_FLUID_LIVE_ARMED: "0", UNIV4_FLUID_STATE_DIR: tmp, UNIV4_STATE_VIEW_ADDRESS: stateView },
+        rpc,
+        inputs: { univ4Opportunities: [opp], fluidDexSpreads: [], fluidVaultLiquidations: [], oevAuctions: [] },
+        now: () => Number(SAMPLE_NOW_MS),
+      });
+      assert.equal(scan.status.multicallHydration.enabled, true);
+      assert.equal(scan.status.multicallHydration.hydratedPools, 1);
+      assert.equal(scan.status.multicallHydration.failedPools, 1);
+      assert.equal(scan.status.engines.univ4.executableCount, 0, "unreadable pool B must fail closed");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("wires optional Rust N-API mc_evm_v3_v4_quote hook with automatic fail-closed BigInt JS fallback", () => {
+    let nativeCalls = 0;
+    const mockAddon = {
+      mc_evm_v3_v4_quote(amountInStr, pool) {
+        nativeCalls += 1;
+        if (pool.feePpm === 9999) throw new Error("simulated native panic");
+        const amt = BigInt(amountInStr);
+        // 8-tuple matching rust/apex-core/src/multichain_amm.rs:
+        // (amount_in_used, fee, hook_fee, amount_out, sqrt_price_end_x96, liquidity_end, ticks_crossed, exhausted)
+        const out = (amt * 101n) / 100n;
+        return [amt.toString(), "0", "0", out.toString(), pool.sqrtPriceX96, pool.liquidity, 0, false];
+      },
+    };
+
+    const hook = createEvmV3V4QuoteHook({ nativeAddon: mockAddon, env: { UNIV4_FLUID_LIVE_ARMED: "0" } });
+    assert.equal(hook.nativeAvailable, true);
+
+    const route = {
+      id: "r-rust-v4",
+      inputWad: 1_000n * WAD,
+      gasCostWad: 0n,
+      timestampMs: Number(SAMPLE_NOW_MS),
+      optionsByHop: [
+        [
+          {
+            poolId: "pool-v4-rust-1",
+            venue: "univ4",
+            tokenIn: "USDC",
+            tokenOut: "WETH",
+            spotPriceWad: (WAD * 101n) / 100n,
+            sqrtPriceX96: 1n << 96n,
+            liquidity: 10_000_000n * WAD,
+            poolLiquidityInWad: 10_000_000n * WAD,
+            feePpm: 500n,
+            stateHash: "11".repeat(32),
+          },
+        ],
+        [
+          {
+            poolId: "pool-v4-fallback-2",
+            venue: "univ4",
+            tokenIn: "WETH",
+            tokenOut: "USDC",
+            spotPriceWad: (WAD * 102n) / 100n,
+            sqrtPriceX96: 1n << 96n,
+            liquidity: 10_000_000n * WAD,
+            poolLiquidityInWad: 10_000_000n * WAD,
+            feePpm: 9999n, // triggers mock native throw -> automatic JS BigInt fallback!
+            stateHash: "22".repeat(32),
+          },
+        ],
+      ],
+    };
+
+    const scan = scanMultiHopUniV4FluidCycles({
+      routes: [route],
+      rustQuoteHook: hook,
+      nowMs: Number(SAMPLE_NOW_MS),
+      env: { UNIV4_FLUID_LIVE_ARMED: "0" },
+    });
+    assert.equal(scan.executableCount, 1);
+    assert.ok(nativeCalls >= 2);
+    assert.ok(scan.rustQuoteStats.nativeCalls >= 1);
+    assert.ok(scan.rustQuoteStats.fallbacks >= 1, "throwing native hook must fall back fail-closed to BigInt JS");
+  });
+
+  test("validates WS URLs, enforces disarmed guard, and triggers continuous runner on WS newHeads", async () => {
+    assert.throws(() => validateWsUrl("ws://public.example.invalid/ws"), RangeError);
+    assert.throws(() => validateWsUrl("wss://user:pass@rpc.example.invalid/ws"), RangeError);
+    assert.equal(validateWsUrl("ws://127.0.0.1:8546").loopback, true);
+    assert.throws(
+      () => createWsNewHeadsTrigger({ urls: ["wss://rpc.example.invalid/ws"], env: { UNIV4_FLUID_LIVE_ARMED: "1" } }),
+      LiveArmViolationError,
+    );
+
+    const sockets = [];
+    class MockWs {
+      constructor(url) {
+        this.url = url;
+        this.sent = [];
+        this.closed = false;
+        this.listeners = new Map();
+        sockets.push(this);
+        queueMicrotask(() => this.emit("open", {}));
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      send(payload) { this.sent.push(payload); }
+      close() { this.closed = true; }
+      emit(type, ev) {
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      }
+    }
+
+    const tmp = makeTempDir();
+    try {
+      const handle = await runMain(
+        ["--poll-ms", "60000", "--state-dir", tmp],
+        { UNIV4_FLUID_LIVE_ARMED: "0", UNIV4_FLUID_WS_URLS: "wss://base-ws.example.invalid/v2/secret" },
+        {
+          WebSocketImpl: MockWs,
+          inputs: buildSampleOpportunities(Number(SAMPLE_NOW_MS)),
+          now: () => Number(SAMPLE_NOW_MS),
+        },
+      );
+      try {
+        assert.equal(handle.ok, true);
+        assert.equal(handle.wsTrigger.active, true);
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(sockets.length, 1);
+        assert.deepEqual(JSON.parse(sockets[0].sent[0]).params, ["newHeads"]);
+
+        const runsBefore = handle.loop.stats().runs;
+        sockets[0].emit("message", {
+          data: JSON.stringify({
+            jsonrpc: "2.0",
+            method: "eth_subscription",
+            params: {
+              subscription: "0x1",
+              result: { number: "0x17d7845", timestamp: "0x69279680", baseFeePerGas: "0x2faf080" },
+            },
+          }),
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        assert.ok(handle.loop.stats().runs > runsBefore, "WS newHeads must trigger scan loop immediately");
+        const status = JSON.parse(fs.readFileSync(path.join(tmp, "keeper_status.json"), "utf8"));
+        assert.equal(status.triggerSource, "ws_newHeads");
+        assert.equal(status.rpcHead.number, "25000005");
+      } finally {
+        handle.stop();
+      }
+      assert.equal(sockets[0].closed, true);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

@@ -7,6 +7,7 @@ import pytest
 import requests
 
 from apex.desk.execution import Order
+from apex.live import oms_switches as sw
 from apex.live import stack_testnet as tn
 from tests.test_testnet_min_order import venue
 
@@ -18,10 +19,18 @@ def no_network(monkeypatch):
     monkeypatch.setattr(requests.Session, "request", refuse)
 
 
+@pytest.fixture(autouse=True, params=[False, True], ids=["m2_off", "m2_on"])
+def margin_include_order(request, monkeypatch):
+    """OMS M2 (MARGIN_INCLUDE_ORDER) ships ON since the owner's 2026-12-01 launch sign-off: every gear test runs both ways."""
+    monkeypatch.setattr(sw, "MARGIN_INCLUDE_ORDER", request.param)
+    return request.param
+
+
 def geared(tmp_path, held, g, margin=0.10):
     v, ex = venue(tmp_path, held)
     v.gear = g
     v.real_margin_share = lambda: margin
+    v._margin_reading = lambda: None if margin is None else (margin * 1000.0, 1000.0, {})    # the same share for OMS M2's reading
     return v, ex
 
 

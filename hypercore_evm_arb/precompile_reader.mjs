@@ -34,8 +34,11 @@ import {
   abiEncode,
   abiFn,
   abiWord,
+  assertDisarmed,
+  errText,
   isqrt,
   multicall3,
+  redactUrl,
   reqAddress,
   reqInt,
 } from "./rpc_safety.mjs";
@@ -570,4 +573,217 @@ export async function readCoreAndPoolsSnapshot(
     coreAssets,
     poolStates,
   };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 6. HyperEVM WebSocket `newHeads` Event-Driven Trigger (Node 22 Built-In WebSocket, Zero External Deps)
+// ---------------------------------------------------------------------------------------------------------------
+const WS_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const HEX_QTY_RE = /^0x(0|[1-9a-fA-F][0-9a-fA-F]{0,31})$/;
+
+/** Strictly validates a HyperEVM read-only WS URL (`wss://`, or loopback `ws://` only; zero credentials). */
+export function validateHyperEvmWsUrl(url) {
+  if (typeof url !== "string" || !url.trim()) {
+    throw new SafetyError("BAD_CONFIG", "HyperEVM WS URL must be a non-empty string");
+  }
+  const raw = url.trim();
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new SafetyError("BAD_CONFIG", `invalid HyperEVM WS URL: ${redactUrl(raw).slice(0, 64)}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new SafetyError("BAD_CONFIG", `HyperEVM WS URL must not embed credentials: ${redactUrl(raw).slice(0, 64)}`);
+  }
+  const loopback = WS_LOOPBACK_HOSTS.has(parsed.hostname);
+  if (parsed.protocol !== "wss:" && !(parsed.protocol === "ws:" && loopback)) {
+    throw new SafetyError("BAD_CONFIG", `HyperEVM WS URL must use wss:// (or loopback ws://): ${redactUrl(raw).slice(0, 64)}`);
+  }
+  return { url: raw, redacted: redactUrl(raw), loopback };
+}
+
+/** Fail-closed parser for JSON-RPC `eth_subscribe("newHeads")` notifications. */
+export function parseWsNewHeadNotification(rawData) {
+  let msg;
+  try {
+    const text = typeof rawData === "string" ? rawData : Buffer.isBuffer(rawData) ? rawData.toString("utf8") : String(rawData ?? "");
+    if (!text || text.length > 262_144) return { ok: false, reason: "INVALID_FRAME_SIZE" };
+    msg = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: "INVALID_JSON" };
+  }
+  if (!msg || typeof msg !== "object" || msg.method !== "eth_subscription") {
+    return { ok: false, reason: "NOT_SUBSCRIPTION_NOTIFICATION" };
+  }
+  const h = msg.params?.result;
+  if (!h || typeof h !== "object" || typeof h.number !== "string" || !HEX_QTY_RE.test(h.number)) {
+    return { ok: false, reason: "INVALID_BLOCK_NUMBER" };
+  }
+  const number = BigInt(h.number);
+  let timestampS = null;
+  if (h.timestamp !== undefined && h.timestamp !== null) {
+    if (typeof h.timestamp !== "string" || !HEX_QTY_RE.test(h.timestamp)) {
+      return { ok: false, reason: "INVALID_BLOCK_TIMESTAMP" };
+    }
+    timestampS = BigInt(h.timestamp);
+  }
+  let baseFeePerGas = null;
+  if (h.baseFeePerGas !== undefined && h.baseFeePerGas !== null) {
+    if (typeof h.baseFeePerGas !== "string" || !HEX_QTY_RE.test(h.baseFeePerGas)) {
+      return { ok: false, reason: "INVALID_BASE_FEE" };
+    }
+    baseFeePerGas = BigInt(h.baseFeePerGas);
+  }
+  return {
+    ok: true,
+    number,
+    timestampS,
+    timestampMs: timestampS !== null ? timestampS * 1000n : null,
+    baseFeePerGas,
+  };
+}
+
+/**
+ * Event-driven HyperEVM WS `eth_subscribe("newHeads")` trigger eliminating 1s HTTP poll lag for
+ * Track 1 cross-pool lead-lag arb. Enforces `HYPERCORE_ARB_LIVE_ARMED=0` and falls back seamlessly
+ * to HTTP polling when WS endpoints are absent or temporarily disconnected.
+ */
+export function createHyperEvmWsNewHeadsTrigger({
+  urls = [],
+  onHead = () => {},
+  onError = () => {},
+  WebSocketImpl = globalThis.WebSocket,
+  reconnectDelayMs = 1_500,
+  maxReconnectDelayMs = 30_000,
+  env = process.env,
+} = {}) {
+  assertDisarmed(env);
+  const normalized = (Array.isArray(urls) ? urls : []).filter(Boolean).map((u) => validateHyperEvmWsUrl(u));
+  if (normalized.length === 0 || typeof WebSocketImpl !== "function") {
+    return Object.freeze({
+      active: false,
+      close: () => {},
+      stats: () => ({ active: false, endpoints: [], highestBlock: null, headsReceived: 0, triggersEmitted: 0, errors: 0 }),
+    });
+  }
+
+  let closed = false;
+  let highestBlock = null;
+  let headsReceived = 0;
+  let triggersEmitted = 0;
+  let errorCount = 0;
+  const sockets = new Map();
+  const timers = new Map();
+  const retries = new Map();
+
+  function schedule(idx, ep) {
+    if (closed) return;
+    const n = (retries.get(idx) ?? 0) + 1;
+    retries.set(idx, n);
+    const delay = Math.min(maxReconnectDelayMs, reconnectDelayMs * 2 ** Math.min(n - 1, 6));
+    const prev = timers.get(idx);
+    if (prev) clearTimeout(prev);
+    const t = setTimeout(() => {
+      timers.delete(idx);
+      connect(idx, ep);
+    }, delay);
+    if (typeof t.unref === "function") t.unref();
+    timers.set(idx, t);
+  }
+
+  function connect(idx, ep) {
+    if (closed) return;
+    let ws;
+    try {
+      ws = new WebSocketImpl(ep.url);
+    } catch (err) {
+      errorCount++;
+      onError({ endpoint: ep.redacted, error: errText(err, 160) });
+      schedule(idx, ep);
+      return;
+    }
+    sockets.set(idx, ws);
+
+    const handleOpen = () => {
+      if (closed) {
+        try { ws.close(); } catch { /* ignore */ }
+        return;
+      }
+      retries.set(idx, 0);
+      try {
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] }));
+      } catch (err) {
+        errorCount++;
+        onError({ endpoint: ep.redacted, error: errText(err, 160) });
+      }
+    };
+
+    const handleMessage = (ev) => {
+      if (closed) return;
+      const raw = ev && typeof ev === "object" && "data" in ev ? ev.data : ev;
+      const parsed = parseWsNewHeadNotification(raw);
+      if (!parsed.ok) return;
+      headsReceived++;
+      if (highestBlock === null || parsed.number > highestBlock) {
+        highestBlock = parsed.number;
+        triggersEmitted++;
+        onHead({
+          endpoint: ep.redacted,
+          number: parsed.number,
+          timestampS: parsed.timestampS,
+          timestampMs: parsed.timestampMs,
+          baseFeePerGas: parsed.baseFeePerGas,
+        });
+      }
+    };
+
+    const handleError = (ev) => {
+      errorCount++;
+      onError({ endpoint: ep.redacted, error: redactUrl(ev?.error?.message || ev?.message || "ws error").slice(0, 160) });
+    };
+
+    const handleClose = () => {
+      if (sockets.get(idx) === ws) sockets.delete(idx);
+      if (!closed) schedule(idx, ep);
+    };
+
+    if (typeof ws.addEventListener === "function") {
+      ws.addEventListener("open", handleOpen);
+      ws.addEventListener("message", handleMessage);
+      ws.addEventListener("error", handleError);
+      ws.addEventListener("close", handleClose);
+    } else {
+      ws.onopen = handleOpen;
+      ws.onmessage = handleMessage;
+      ws.onerror = handleError;
+      ws.onclose = handleClose;
+    }
+  }
+
+  normalized.forEach((ep, idx) => connect(idx, ep));
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    for (const t of timers.values()) clearTimeout(t);
+    timers.clear();
+    for (const ws of sockets.values()) {
+      try { ws.close(); } catch { /* ignore */ }
+    }
+    sockets.clear();
+  }
+
+  return Object.freeze({
+    active: true,
+    close,
+    stats: () => ({
+      active: !closed,
+      endpoints: normalized.map((e) => e.redacted),
+      highestBlock: highestBlock === null ? null : highestBlock.toString(),
+      headsReceived,
+      triggersEmitted,
+      errors: errorCount,
+    }),
+  });
 }

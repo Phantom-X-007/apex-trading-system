@@ -2,10 +2,12 @@
 kill switches, caps, FX valuation, client ids, invariants. No network, no clock, no files except the gate's ARMED record."""
 from __future__ import annotations
 
+import base64
 import json
 import re
 from dataclasses import replace
 from decimal import Decimal as Dm
+from pathlib import Path
 
 import pytest
 
@@ -366,19 +368,52 @@ def test_production_grant_checks_in_order_and_refuses_in_this_build(tmp_path):
         gate.production_grant(_prod_env(), tmp_path, WALL, True)
 
 
-def test_production_grant_once_promoted(tmp_path, monkeypatch):
-    """What the promotion would allow: ARMED valid gives a capped grant; ARMED missing, stale, for another host or over the hard cap
-    gives a reduce-only grant (reductions are never blocked)."""
+def _owner_key():
+    """An ephemeral owner key made for this test run only: nothing is committed, nothing is read from disk or the environment."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    k = Ed25519PrivateKey.generate()
+    pub = k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+    return k, pub
+
+
+def _signed(tmp_path, key, **kw):
+    rec = {"by": "owner", "at": "2026-11-26T00:00:00Z", "host": "tokyo-1", "stage": "ceiling", "cap_usdc": "20000", "pair_cap_usdc": "5000",
+           **kw}
+    signed = gate.sign_armed(rec, key)
+    (tmp_path / "ARMED").write_text(json.dumps(signed))
+    return signed
+
+
+@pytest.fixture
+def promoted(monkeypatch):
+    """The owner's promotion, simulated for one test: the constant flipped and one owner key pinned. The runtime grant starts empty and
+    is restored afterwards, so no other test inherits a production grant."""
+    key, pub = _owner_key()
     monkeypatch.setattr(gate, "LIVE_ORDER_CAPABLE", True)
-    g = gate.production_grant(_prod_env(), tmp_path, WALL, True)
+    monkeypatch.setattr(gate, "OWNER_ARMING_KEYS", (pub,))
+    monkeypatch.setitem(gate._RUNTIME, "grant", None)
+    return key
+
+
+def _opted(**kw):
+    return {**_prod_env(), gate.OPT_IN_ENV: gate.OPT_IN_VALUE, **kw}
+
+
+def test_production_grant_once_promoted(tmp_path, promoted):
+    """What the promotion would allow: a signed ARMED record AND the env opt-in give a capped grant; ARMED missing, unsigned, forged,
+    stale, for another host, over its stage cap, or no opt-in, gives a reduce-only grant (reductions are never blocked)."""
+    g = gate.production_grant(_opted(), tmp_path, WALL, True)
     assert g.reduce_only and "no ARMED" in g.why
-    _armed(tmp_path)
-    g = gate.production_grant(_prod_env(), tmp_path, WALL, True)
-    assert not g.reduce_only and g.cap_usdc == Dm("20000") and g.pair_cap_usdc == Dm("5000")
+    _signed(tmp_path, promoted)
+    g = gate.production_grant(_opted(), tmp_path, WALL, True)
+    assert not g.reduce_only and g.cap_usdc == Dm("20000") and g.pair_cap_usdc == Dm("5000") and g.stage == "ceiling"
     for bad in ({"host": "other"}, {"at": "2026-11-01T00:00:00Z"}, {"cap_usdc": "200000"}, {"pair_cap_usdc": "30000"},
-                {"cap_usdc": "NaN"}):
-        _armed(tmp_path, **bad)
-        assert gate.production_grant(_prod_env(), tmp_path, WALL, True).reduce_only, bad
+                {"cap_usdc": "NaN"}, {"cap_usdc": "30001"}, {"stage": "pilot"}, {"stage": "uncapped"}):
+        _signed(tmp_path, promoted, **bad)
+        assert gate.production_grant(_opted(), tmp_path, WALL, True).reduce_only, bad
+    _armed(tmp_path, stage="ceiling", sig="AAAA")                                         # the old unsigned shape: never armed
+    assert gate.production_grant(_opted(), tmp_path, WALL, True).reduce_only
 
 
 def test_testnet_check_needs_its_own_keys_and_no_proxy():
@@ -391,3 +426,187 @@ def test_testnet_check_needs_its_own_keys_and_no_proxy():
         gate.testnet_check({**env, "ALL_PROXY": "socks5://x"})
     prod = gate.ENV_KEYS[gate.PRODUCTION]
     assert not set(prod.values()) & set(k.values())                       # a testnet run can never pick up production keys
+
+
+# ------------------------------------------------------------------------------------------------ the production gate, promoted (PR #5)
+def test_disarmed_by_default_every_production_path_refuses(tmp_path, monkeypatch):
+    """This build: even a signed ARMED record, the opt-in and a pinned owner key cannot open production. Every host, REST, WS API,
+    market stream and HL socket stays testnet-only, and no grant is ever issued."""
+    from apex.carry_exec import binance_spot as B
+    from apex.carry_exec import ws_book_cache as W
+    key, pub = _owner_key()
+    monkeypatch.setattr(gate, "OWNER_ARMING_KEYS", (pub,))
+    monkeypatch.setitem(gate._RUNTIME, "grant", None)
+    _signed(tmp_path, key)
+    assert gate.LIVE_ORDER_CAPABLE is False and gate.EXECUTION_MODE == "TESTNET_ONLY" and gate.OWNER_ARMING_KEYS == (pub,)
+    with pytest.raises(gate.GateRefused, match="testnet-only"):
+        gate.production_grant(_opted(), tmp_path, WALL, True)
+    assert gate._RUNTIME["grant"] is None and not gate.production_open()
+    assert not gate.bn_rest_allowed(gate.BN_PRODUCTION_REST) and not gate.bn_ws_allowed(gate.BN_PRODUCTION_WS_API)
+    assert not gate.bn_stream_allowed(gate.BN_PRODUCTION_STREAM) and not gate.hl_ws_allowed(gate.HL_PRODUCTION_WS)
+    assert not gate.hl_host_allowed(gate.HL_PRODUCTION_HOST)
+    with pytest.raises(gate.GateRefused):
+        B.BinanceWsApi(gate.BN_PRODUCTION_WS_API, connect=lambda url: pytest.fail("no production socket may open"))
+    cache = W.BookCache()
+    with pytest.raises(gate.GateRefused):
+        W.BinanceBookFeed(gate.BN_PRODUCTION_STREAM, ["ETHUSDT"], cache, lambda: 0, connect=lambda url: pytest.fail("no socket"))
+    with pytest.raises(gate.GateRefused):
+        W.HlBookFeed(gate.HL_PRODUCTION_WS, ["ETH"], cache, lambda: 0, connect=lambda url: pytest.fail("no socket"))
+    with pytest.raises(gate.GateRefused):
+        W.build_feeds(gate.PRODUCTION, ["ETHUSDT"], ["ETH"], cache, lambda: 0, connect=lambda url: pytest.fail("no socket"))
+    # the shipped source: the constant is False and no owner key is pinned, so no ARMED record verifies even in a promoted build
+    text = Path(gate.__file__).read_text(encoding="utf-8")
+    assert "\nLIVE_ORDER_CAPABLE = False\n" in text and "\nOWNER_ARMING_KEYS: Tuple[str, ...] = ()\n" in text
+
+
+def test_the_gate_keeps_the_desk_caps():
+    assert (gate.PILOT_CAP_USDC, gate.CEILING_CAP_USDC, gate.PRODUCTION_HARD_CAP_USDC) == (Dm("5000"), Dm("30000"), Dm("100000"))
+    assert gate.STAGE_CAPS == {"pilot": Dm("5000"), "ceiling": Dm("30000")}
+    assert all(c <= gate.PRODUCTION_HARD_CAP_USDC for c in gate.STAGE_CAPS.values())
+    assert gate.MAX_VENUE_MARGIN_FRAC == Dm("0.80") and gate.HL_FUNDING_STOP_PER_H == Dm("0.004")
+    assert CFG.max_venue_margin_frac == gate.MAX_VENUE_MARGIN_FRAC and CFG.hl_funding_stop_h == gate.HL_FUNDING_STOP_PER_H
+
+
+def test_production_host_needs_a_grant_issued_in_this_process(tmp_path, promoted):
+    """Promoted build: production hosts stay closed until production_grant() ran here. A reduce-only grant (no ARMED) opens them,
+    because reductions and FLATTEN must always be able to reach the venue."""
+    assert not gate.production_open() and not gate.bn_rest_allowed(gate.BN_PRODUCTION_REST)
+    g = gate.production_grant(_prod_env(), tmp_path, WALL, True)
+    assert g.reduce_only and gate.production_open()
+    assert gate.bn_rest_allowed(gate.BN_PRODUCTION_REST) and gate.bn_ws_allowed(gate.BN_PRODUCTION_WS_API)
+    assert gate.bn_stream_allowed(gate.BN_PRODUCTION_STREAM) and gate.hl_ws_allowed(gate.HL_PRODUCTION_WS)
+    for bad in ("wss://stream.binance.com:9443/stream?streams=x", "wss://stream.binance.com.evil.io/stream", "ws://stream.binance.com/stream",
+                "wss://api.hyperliquid.xyz/ws/extra", "wss://user@api.hyperliquid.xyz/ws", "wss://api.hyperliquid.xyz:8443/ws"):
+        assert not gate.bn_stream_allowed(bad) and not gate.hl_ws_allowed(bad), bad
+    gate.reset_runtime()
+    assert not gate.production_open()
+
+
+def test_armed_signature_binds_every_field_and_only_pinned_keys_verify(tmp_path, promoted):
+    signed = _signed(tmp_path, promoted)
+    gate.verify_armed_sig(signed, gate.OWNER_ARMING_KEYS)
+    for k in gate.ARMED_FIELDS:
+        tampered = {**signed, k: signed[k] + "0"}
+        with pytest.raises(gate.GateRefused, match="does not verify"):
+            gate.verify_armed_sig(tampered, gate.OWNER_ARMING_KEYS)
+    other, other_pub = _owner_key()
+    forged = gate.sign_armed(signed, other)
+    with pytest.raises(gate.GateRefused, match="does not verify"):
+        gate.verify_armed_sig(forged, gate.OWNER_ARMING_KEYS)
+    gate.verify_armed_sig(forged, (other_pub,))
+    with pytest.raises(gate.GateRefused, match="no owner arming key is pinned"):
+        gate.verify_armed_sig(signed, ())
+    with pytest.raises(gate.GateRefused, match="64 lowercase hex"):
+        gate.verify_armed_sig(signed, ("ab",))
+    for sig in ("", "not base64!", base64.b64encode(b"short").decode()):
+        with pytest.raises(gate.GateRefused, match="sig"):
+            gate.verify_armed_sig({**signed, "sig": sig}, gate.OWNER_ARMING_KEYS)
+    assert gate.armed_payload(signed).startswith(gate.ARMED_DOMAIN)
+
+
+def test_opt_in_must_be_the_exact_phrase_and_the_pilot_stage_caps_day_one(tmp_path, promoted):
+    _signed(tmp_path, promoted, stage="pilot", cap_usdc="5000", pair_cap_usdc="1000")
+    g = gate.production_grant(_opted(), tmp_path, WALL, True)
+    assert not g.reduce_only and g.stage == "pilot" and g.cap_usdc == gate.PILOT_CAP_USDC
+    for val in ("", "1", "true", "yes", gate.OPT_IN_VALUE.lower(), gate.OPT_IN_VALUE + "!"):
+        g = gate.production_grant(_opted(**{gate.OPT_IN_ENV: val}), tmp_path, WALL, True)
+        assert g.reduce_only and gate.OPT_IN_ENV in g.why, val
+    _signed(tmp_path, promoted, stage="pilot", cap_usdc="5000.01", pair_cap_usdc="1000")
+    assert gate.production_grant(_opted(), tmp_path, WALL, True).reduce_only
+    rd = gate.production_readiness()
+    assert rd["build_promoted"] is True and rd["owner_keys_pinned"] == 1 and rd["grant"]["reduce_only"] is True
+
+
+def test_production_config_keeps_margin_cap_funding_stop_and_defense():
+    from apex.carry_exec import executor as X
+    g = gate.Grant(gate.PRODUCTION, "h", Dm("5000"), Dm("1000"), "", False, "", "pilot")
+    base = E.Config(env=gate.PRODUCTION)
+    X.check_caps(base, g)
+    for bad, why in (({"max_venue_margin_frac": None}, "margin"), ({"max_venue_margin_frac": Dm("0.81")}, "margin"),
+                     ({"hl_funding_stop_h": None}, "funding"), ({"hl_funding_stop_h": Dm("0.005")}, "funding"),
+                     ({"liq_amber_sigma": Dm("3.5")}, "margin defense"), ({"liq_black_sigma": Dm("1")}, "margin defense"),
+                     ({"liq_red_sigma": Dm("5")}, "margin defense")):
+        with pytest.raises(gate.GateRefused, match=why):
+            X.check_caps(replace(base, **bad), g)
+    X.check_caps(replace(base, max_venue_margin_frac=Dm("0.5"), hl_funding_stop_h=Dm("0.002"), liq_amber_sigma=Dm("5")), g)
+    X.check_caps(replace(CFG, max_venue_margin_frac=None, hl_funding_stop_h=None), None)       # testnet may turn them off
+
+
+# ------------------------------------------------------------------------------------------------ HL funding stop (0.40 %/h)
+def test_funding_stop_closes_a_paying_short_and_blocks_its_openings():
+    held = {"ZRO": pair(spot="100", perp="-100")}
+    for rate, stop in (("-0.004", True), ("-0.0041", True), ("-0.0039", False), ("0.004", False), ("0.05", False)):
+        v = replace(view(), hl_funding_h=Dm(rate))
+        assert (E.funding_stop(v, CFG) is not None) is stop, rate
+        d = E.decide(held, market(v, free={"ZRO": "100"}), E.Flags(), CFG, {"ZRO": Dm("400")}, WALL)
+        if stop:
+            assert d.kind == E.SEND and d.new_clip.kind == E.CLOSE, rate
+            assert any(e["event"] == "FUNDING_STOP" and e["coin"] == "ZRO" for e in d.events)
+            assert (d.intent.venue, d.intent.side) in ((E.BN, E.SELL), (E.HL, E.BUY))
+        else:
+            assert not any(e.get("event") == "FUNDING_STOP" for e in d.events), rate
+    v = replace(view(), hl_funding_h=Dm("-0.004"))
+    d = E.decide(held, market(v, free={"ZRO": "100"}), E.Flags(), CFG, None, WALL)        # stale targets: the stop still closes
+    assert d.kind == E.SEND and d.new_clip.kind == E.CLOSE
+    d = E.decide({}, market(v), E.Flags(), CFG, {"ZRO": Dm("400")}, WALL)
+    assert d.kind == E.IDLE                                                               # the stop sets the target to 0: nothing opens
+    assert E.desired_qty(["ZRO"], {}, market(v), E.Flags(), CFG, {"ZRO": Dm("400")}) == {"ZRO": Dm(0)}
+    assert any("0.40 %/h stop" in w for w in E.coin_open_reasons(E.Pair("ZRO"), v, market(v), CFG, WALL))
+    off = replace(CFG, hl_funding_stop_h=None)
+    assert E.decide({}, market(v), E.Flags(), off, {"ZRO": Dm("400")}, WALL).kind == E.SEND
+
+
+def test_production_never_opens_without_a_funding_rate():
+    prod = replace(CFG, env="production")
+    mk = replace(market(view()), hl_margin_used=Dm("0"))
+    d = E.decide({}, mk, E.Flags(), prod, {"ZRO": Dm("400")}, WALL)
+    assert d.kind == E.IDLE and "HL funding rate unread" in d.reason
+    mk = replace(mk, coins={"ZRO": replace(view(), hl_funding_h=Dm("0.0001"))})
+    assert E.decide({}, mk, E.Flags(), prod, {"ZRO": Dm("400")}, WALL).kind == E.SEND
+    assert E.decide({}, market(view()), E.Flags(), CFG, {"ZRO": Dm("400")}, WALL).kind == E.SEND   # testnet: no rate, no block
+
+
+# ------------------------------------------------------------------------------------------------ per-venue margin cap (80 %, independent)
+def test_venue_utilization_is_measured_per_venue():
+    v = view()
+    held = {"ZRO": pair(spot="100", perp="-100")}
+    mk = replace(market(v, usdt="600", free={"ZRO": "100"}, av="1000", ntl="400"), hl_margin_used=Dm("200"))
+    u = E.venue_utilization(held, mk)
+    assert u[E.HL] == Dm("0.2")
+    held_val = Dm("100") * v.bn.bids[0][0]
+    assert u[E.BN] == held_val / (Dm("600") + held_val)
+    assert E.venue_utilization(held, replace(mk, hl_margin_used=None))[E.HL] is None
+    assert E.venue_utilization(held, replace(mk, coins={}))[E.BN] is None               # a held coin without a book is not valued
+
+
+def test_margin_cap_blocks_openings_at_80_percent_on_either_venue():
+    v = view()
+    t = {"ZRO": Dm("400")}
+    hl_full = replace(market(v, av="1000", ntl="2000"), hl_margin_used=Dm("800"))
+    d = E.decide({}, hl_full, E.Flags(), CFG, t, WALL)
+    assert d.kind == E.IDLE and "hyperliquid margin utilization 80.0 % at or above the 80.0 % cap" in d.reason
+    assert E.decide({}, replace(hl_full, hl_margin_used=Dm("600")), E.Flags(), CFG, t, WALL).kind == E.SEND
+    d = E.decide({}, replace(hl_full, hl_margin_used=Dm("799")), E.Flags(), CFG, t, WALL)      # under the cap, but no room for a clip
+    assert d.kind == E.IDLE and "venue margin caps" in d.reason
+    held = {"ZRO": pair(spot="100", perp="-100")}
+    bn_full = market(v, usdt="90", free={"ZRO": "100"})                                 # ~400 USDT of coin, 90 USDT free: > 80 %
+    d = E.decide(held, bn_full, E.Flags(), CFG, {"ZRO": Dm("800")}, WALL)
+    assert d.kind == E.IDLE and "binance margin utilization" in d.reason
+    prod = replace(CFG, env="production")
+    v2 = replace(v, hl_funding_h=Dm("0"))
+    d = E.decide({}, market(v2), E.Flags(), prod, t, WALL)                                  # HL margin unread: production fails closed
+    assert d.kind == E.IDLE and "hyperliquid margin utilization unread" in d.reason
+
+
+def test_margin_cap_sizes_the_opening_clip_on_both_venues():
+    v = view(level_qty="5000")
+    big = replace(CFG, clip_usdc=Dm("5000"), pair_cap_usdc=Dm("5000"), total_cap_usdc=Dm("5000"))
+    d = E.decide({}, market(v, usdt="1000", av="100000"), E.Flags(), big, {"ZRO": Dm("5000")}, WALL)
+    assert d.kind == E.SEND
+    cost = d.intent.qty * E.bn_limit(v.bn, E.BUY, big.hedge_slip_bp, v.bn_rules.tick) * (1 + big.bn_fee_bp / E.BP)
+    assert Dm("750") < cost <= Dm("800")                                                     # 20 % of the venue's 1000 USDT stays free
+    hl_tight = replace(market(v, usdt="100000", av="1000", ntl="3500"), hl_margin_used=Dm("700"))   # 0.2 margin per notional
+    d = E.decide({}, hl_tight, E.Flags(), big, {"ZRO": Dm("5000")}, WALL)
+    assert d.kind == E.SEND
+    added = d.intent.qty * v.hl.mid * Dm("0.2")
+    assert Dm("90") < added <= Dm("100") and Dm("700") + added <= Dm("800")                  # never past 80 % of accountValue

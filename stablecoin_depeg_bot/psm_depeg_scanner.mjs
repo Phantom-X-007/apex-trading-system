@@ -21,6 +21,7 @@
  *
  * ZERO floating-point money math: 100% exact BigInt throughout.
  */
+import { createRequire } from "node:module";
 import {
   A_PRECISION,
   BPS,
@@ -76,6 +77,134 @@ import {
 
 export const CLMM_FEE_DENOMINATOR = 1_000_000n; // UniV3/V4 fee pips (100n = 1 bp)
 const WAD_TO_USD_MICRO = 10n ** 12n; // 1e18 / 1e6
+const MAX_U128 = (1n << 128n) - 1n;
+export const DEFAULT_HYDRATION_CONCURRENCY = 6;
+export const MAX_HYDRATION_CONCURRENCY = 32;
+
+function toNonNegBigIntOrNull(v) {
+  if (typeof v === "bigint" && v >= 0n) return v;
+  if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0) return BigInt(v);
+  if (typeof v === "string" && /^(0|[1-9][0-9]{0,77})$/.test(v)) return BigInt(v);
+  return null;
+}
+
+/**
+ * Optional Rust N-API `mc_curve_stableswap_quote` hook with automatic, fail-closed exact-BigInt JS fallback.
+ *
+ * Zero external npm dependencies: loads a local `.node` N-API binary via Node built-in `createRequire` ONLY
+ * when `nativeAddon` is injected or `addonPath` / `STABLE_DEPEG_RUST_NAPI_PATH` is explicitly configured.
+ * Whenever the native addon is absent, throws, inputs exceed u128, or output validation fails, falls back
+ * transparently to exact BigInt JS `getDyDetailed`.
+ */
+export function createCurveStableswapQuoteHook({ nativeAddon = null, addonPath = null, env = process.env } = {}) {
+  let addon = nativeAddon;
+  let loadError = null;
+  const resolvedPath = addonPath || String(env?.STABLE_DEPEG_RUST_NAPI_PATH || "").trim() || null;
+  if (!addon && resolvedPath) {
+    try {
+      const req = createRequire(import.meta.url);
+      addon = req(resolvedPath);
+    } catch (err) {
+      loadError = errText(err, 120);
+      addon = null;
+    }
+  }
+  const hasRust = typeof addon?.mc_curve_stableswap_quote === "function";
+  let rustHits = 0;
+  let jsFallbacks = 0;
+  let rustErrors = 0;
+
+  function quote({ idxIn, idxOut, dx, xp, amp, fee1e10 = 0n, offpegFeeMultiplier = 0n, D = null, rates = null }) {
+    const canTryRust =
+      hasRust &&
+      rates === null &&
+      dx >= 0n &&
+      dx <= MAX_U128 &&
+      amp <= 18_446_744_073_709_551_615n &&
+      fee1e10 % 10_000n === 0n &&
+      offpegFeeMultiplier % 10_000n === 0n &&
+      xp.every((b) => b > 0n && b <= MAX_U128);
+
+    if (canTryRust) {
+      try {
+        const pool = {
+          balances: xp,
+          precision_multipliers: xp.map(() => 1n),
+          coin_in: idxIn,
+          coin_out: idxOut,
+          a_precise: amp,
+          fee_ppm: Number(fee1e10 / 10_000n),
+          offpeg_fee_multiplier_ppm: Number(offpegFeeMultiplier / 10_000n),
+          max_iterations: 255,
+        };
+        const raw = addon.mc_curve_stableswap_quote(dx, pool);
+        let amountOut = null;
+        let fee = null;
+        let effFeePpm = null;
+        let dInv = null;
+        if (Array.isArray(raw) && raw.length >= 4) {
+          amountOut = toNonNegBigIntOrNull(raw[0]);
+          fee = toNonNegBigIntOrNull(raw[1]);
+          effFeePpm = toNonNegBigIntOrNull(raw[2]);
+          dInv = toNonNegBigIntOrNull(raw[3]);
+        } else if (raw && typeof raw === "object") {
+          amountOut = toNonNegBigIntOrNull(raw.amount_out ?? raw.amountOut ?? raw.dy);
+          fee = toNonNegBigIntOrNull(raw.fee ?? 0n);
+          effFeePpm = toNonNegBigIntOrNull(raw.effective_fee_ppm ?? raw.effectiveFeePpm ?? fee1e10 / 10_000n);
+          dInv = toNonNegBigIntOrNull(raw.d_invariant ?? raw.dInvariant ?? D ?? 0n);
+        }
+        if (amountOut !== null && fee !== null && effFeePpm !== null && dInv !== null && effFeePpm < 1_000_000n) {
+          rustHits += 1;
+          return {
+            dy: amountOut,
+            fee,
+            feeAmount: fee,
+            dynamicFee1e10: effFeePpm * 10_000n,
+            D: dInv,
+            engine: "rust_napi",
+          };
+        }
+        rustErrors += 1;
+      } catch {
+        rustErrors += 1;
+      }
+    }
+
+    jsFallbacks += 1;
+    const detail = getDyDetailed(idxIn, idxOut, dx, xp, amp, fee1e10, offpegFeeMultiplier, { D, rates });
+    return { ...detail, engine: "bigint_js_fallback" };
+  }
+
+  return Object.freeze({
+    rustAvailable: hasRust,
+    loadError,
+    quote,
+    stats: () => ({
+      rustAvailable: hasRust,
+      loadError,
+      rustHits,
+      jsFallbacks,
+      rustErrors,
+    }),
+  });
+}
+
+/** Bounded concurrent mapper using Promise.all over at most `concurrency` workers; preserves input index order. */
+export async function mapWithConcurrency(items, concurrency, worker) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const limit = Math.max(1, Math.min(MAX_HYDRATION_CONCURRENCY, Math.floor(concurrency || DEFAULT_HYDRATION_CONCURRENCY), items.length));
+  const out = new Array(items.length);
+  let cursor = 0;
+  const runWorker = async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      out[idx] = await worker(items[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return out;
+}
 
 export const FLASH_LOAN_SOURCES = Object.freeze([
   "MORPHO_BLUE_0BP",
@@ -436,9 +565,14 @@ export function evaluateCurveClmmArb(opp, cfg = {}, nowMs = null) {
   const minSearchWad = minBig(minFlashUsdMicro * WAD_TO_USD_MICRO, maxSearchWad);
   const stepWad = maxBig(100n * WAD, (maxSearchWad - minSearchWad) / 10_000n);
 
+  const curveDy = (idxIn, idxOut, dx) =>
+    cfg.curveQuoteHook && typeof cfg.curveQuoteHook.quote === "function"
+      ? cfg.curveQuoteHook.quote({ idxIn, idxOut, dx, xp, amp, fee1e10, offpegFeeMultiplier, D })
+      : getDyDetailed(idxIn, idxOut, dx, xp, amp, fee1e10, offpegFeeMultiplier, { D });
+
   // Direction 1: Flash-borrow tokenA -> Curve (A->B) -> CLMM (B->A) -> repay tokenA
   const evalCurveToClmm = (sizeWad) => {
-    const leg1 = getDyDetailed(idxA, idxB, sizeWad, xp, amp, fee1e10, offpegFeeMultiplier, { D });
+    const leg1 = curveDy(idxA, idxB, sizeWad);
     if (leg1.dy <= 0n) return -sizeWad;
     const leg2Out = clmmSwapOutWad({
       amountInWad: leg1.dy,
@@ -460,7 +594,7 @@ export function evaluateCurveClmmArb(opp, cfg = {}, nowMs = null) {
       zeroForOne: true,
     });
     if (leg1Out <= 0n) return -sizeWad;
-    const leg2 = getDyDetailed(idxB, idxA, leg1Out, xp, amp, fee1e10, offpegFeeMultiplier, { D });
+    const leg2 = curveDy(idxB, idxA, leg1Out);
     return leg2.dy - sizeWad - flashFeeWad(sizeWad, flashLoanFeeBps);
   };
 
@@ -486,7 +620,7 @@ export function evaluateCurveClmmArb(opp, cfg = {}, nowMs = null) {
   // Dynamic Curve fee diagnostic at optimal flash size
   let dynamicCurveFee1e10 = fee1e10;
   if (bestDir === "CURVE_TO_CLMM") {
-    dynamicCurveFee1e10 = getDyDetailed(idxA, idxB, best.optimalSize, xp, amp, fee1e10, offpegFeeMultiplier, { D }).dynamicFee1e10;
+    dynamicCurveFee1e10 = curveDy(idxA, idxB, best.optimalSize).dynamicFee1e10;
   } else {
     const leg1Out = clmmSwapOutWad({
       amountInWad: best.optimalSize,
@@ -495,7 +629,7 @@ export function evaluateCurveClmmArb(opp, cfg = {}, nowMs = null) {
       feePips: clmmFeePips,
       zeroForOne: true,
     });
-    dynamicCurveFee1e10 = getDyDetailed(idxB, idxA, leg1Out, xp, amp, fee1e10, offpegFeeMultiplier, { D }).dynamicFee1e10;
+    dynamicCurveFee1e10 = curveDy(idxB, idxA, leg1Out).dynamicFee1e10;
   }
 
   const venueSpreadBp = (absBig(curveSpotAInBWad - clmmPriceAInBWad) * BPS) / WAD;
@@ -653,10 +787,12 @@ export function evaluatePsmDexArb(opp, cfg = {}, nowMs = null) {
     dexInvariantD = computeD(xp, amp);
     dexStablePriceInGemWad = getSpotPriceWad(idxStable, idxGem, xp, amp, { D: dexInvariantD });
     dexLiquidityCapWad = (minBig(xp[idxStable], xp[idxGem]) * 60n) / 100n;
-    dexGemToStable = (gemInWad) =>
-      getDyDetailed(idxGem, idxStable, gemInWad, xp, amp, fee1e10, offpegFeeMultiplier, { D: dexInvariantD }).dy;
-    dexStableToGem = (stableInWad) =>
-      getDyDetailed(idxStable, idxGem, stableInWad, xp, amp, fee1e10, offpegFeeMultiplier, { D: dexInvariantD }).dy;
+    const curveDy = (idxIn, idxOut, dx) =>
+      cfg.curveQuoteHook && typeof cfg.curveQuoteHook.quote === "function"
+        ? cfg.curveQuoteHook.quote({ idxIn, idxOut, dx, xp, amp, fee1e10, offpegFeeMultiplier, D: dexInvariantD }).dy
+        : getDyDetailed(idxIn, idxOut, dx, xp, amp, fee1e10, offpegFeeMultiplier, { D: dexInvariantD }).dy;
+    dexGemToStable = (gemInWad) => curveDy(idxGem, idxStable, gemInWad);
+    dexStableToGem = (stableInWad) => curveDy(idxStable, idxGem, stableInWad);
   } else if (dex.kind === "clmm_1bp") {
     // priceStableInGemWad = price of 1 protocolStable in reserveGem (e.g. 0.995e18 when stable trades at 50bp discount)
     dexStablePriceInGemWad = dex.sqrtPriceX96 != null
@@ -1402,8 +1538,8 @@ export function buildSampleScenarios(nowMs = Date.now()) {
 // ---------------------------------------------------------------------------------------------------------------
 // 6. Multi-Chain Orchestrated Scanner Entry Point
 // ---------------------------------------------------------------------------------------------------------------
-async function hydrateOnChainOpportunity(rawOpp, rpc, nowMs) {
-  const feeData = await getEip1559FeeWei(rpc);
+async function hydrateOnChainOpportunity(rawOpp, rpc, nowMs, { feePromise = null } = {}) {
+  const feeData = await (feePromise ?? getEip1559FeeWei(rpc));
   const blockTimestampMs = Number(feeData.blockTimestampS) * 1000;
   const hydrated = {
     ...rawOpp,
@@ -1419,10 +1555,12 @@ async function hydrateOnChainOpportunity(rawOpp, rpc, nowMs) {
     hydrated.curve = { ...rawOpp.curve, ...curveState };
     hydrated.clmm = { ...rawOpp.clmm, ...clmmState };
   } else if (rawOpp.routeKind === "PSM_DEX_ARB") {
-    const psmState = await fetchPsmOnChain(rpc, rawOpp.psm);
-    const dexState = rawOpp.dex.kind === "curve_stableswap_ng"
-      ? await fetchCurvePoolOnChain(rpc, rawOpp.dex)
-      : await fetchClmmPoolOnChain(rpc, rawOpp.dex);
+    const [psmState, dexState] = await Promise.all([
+      fetchPsmOnChain(rpc, rawOpp.psm),
+      rawOpp.dex.kind === "curve_stableswap_ng"
+        ? fetchCurvePoolOnChain(rpc, rawOpp.dex)
+        : fetchClmmPoolOnChain(rpc, rawOpp.dex),
+    ]);
     hydrated.psm = { ...rawOpp.psm, ...psmState };
     hydrated.dex = { ...rawOpp.dex, ...dexState };
   }
@@ -1435,6 +1573,7 @@ export async function scanStableDepegs({
   opportunities = null,
   nowMs = Date.now(),
   sample = false,
+  curveQuoteHook = null,
 } = {}) {
   const scanner = "stablecoin_depeg_psm";
   try {
@@ -1464,30 +1603,37 @@ export async function scanStableDepegs({
       };
     }
 
+    const activeHook = curveQuoteHook ?? cfg.curveQuoteHook ?? null;
+    const hydrationConcurrency = reqInt(
+      "hydrationConcurrency",
+      cfg.hydrationConcurrency ?? DEFAULT_HYDRATION_CONCURRENCY,
+      { min: 1, max: MAX_HYDRATION_CONCURRENCY },
+    );
+
     const evalCfg = {
       minNetProfitUsdMicro: cfg.minNetProfitUsdMicro ?? 2n * USD_MICRO,
       minNetMarginBps: cfg.minNetMarginBps ?? 0n,
       maxTelemetryAgeMs: cfg.maxTelemetryAgeMs ?? 30_000,
       stressThresholds: cfg.stressThresholds ?? DEFAULT_STRESS_THRESHOLDS,
+      curveQuoteHook: activeHook,
     };
 
-    const results = [];
-    const plans = [];
-    const byChain = {};
-    const byRegime = {
-      [DEPEG_REGIMES.QUIET_MICRO_ARB]: 0,
-      [DEPEG_REGIMES.MODERATE_DISLOCATION]: 0,
-      [DEPEG_REGIMES.DEPEG_PANIC_ALERT]: 0,
-      [DEPEG_REGIMES.BROKEN_PEG_BLOCKED]: 0,
+    const feePromiseByChain = new Map();
+    const getChainFeePromise = (chainName, rpc) => {
+      if (!feePromiseByChain.has(chainName)) {
+        feePromiseByChain.set(chainName, getEip1559FeeWei(rpc));
+      }
+      return feePromiseByChain.get(chainName);
     };
 
-    for (const raw of sourceList) {
+    // Bounded concurrent on-chain hydration + evaluation via Promise.all worker pool (preserves input ordering)
+    const results = await mapWithConcurrency(sourceList, hydrationConcurrency, async (raw) => {
       try {
         let item = raw;
         if (!sample && raw.onChain) {
           const rpc = rpcByChain.get(raw.chainName);
           if (!rpc) {
-            results.push({
+            return {
               opportunityId: raw.opportunityId ?? "unknown",
               routeKind: raw.routeKind ?? "UNKNOWN",
               chainName: raw.chainName ?? "unknown",
@@ -1499,30 +1645,15 @@ export async function scanStableDepegs({
               depegBp: null,
               skipReason: "NO_RPC_FOR_CHAIN",
               plan: null,
-            });
-            continue;
+            };
           }
-          item = await hydrateOnChainOpportunity(raw, rpc, nowMs);
+          item = await hydrateOnChainOpportunity(raw, rpc, nowMs, {
+            feePromise: getChainFeePromise(raw.chainName, rpc),
+          });
         }
-        const ev = evaluateOpportunity(item, evalCfg, nowMs);
-        results.push(ev);
-        if (ev.regime && ev.regime in byRegime) byRegime[ev.regime]++;
-        if (!byChain[ev.chainName]) {
-          byChain[ev.chainName] = { evaluated: 0, actionable: 0, blocked: 0, skipped: 0, netProfitUsdMicro: 0n };
-        }
-        const cb = byChain[ev.chainName];
-        cb.evaluated++;
-        if (ev.status === "ACTIONABLE" && ev.plan) {
-          cb.actionable++;
-          cb.netProfitUsdMicro += ev.plan.netProfitUsdMicro;
-          plans.push(ev.plan);
-        } else if (ev.status === "BLOCKED") {
-          cb.blocked++;
-        } else {
-          cb.skipped++;
-        }
+        return evaluateOpportunity(item, evalCfg, nowMs);
       } catch (e) {
-        results.push({
+        return {
           opportunityId: raw?.opportunityId ?? "unknown",
           routeKind: raw?.routeKind ?? "UNKNOWN",
           chainName: raw?.chainName ?? "unknown",
@@ -1535,7 +1666,35 @@ export async function scanStableDepegs({
           skipReason: e instanceof SafetyError ? e.code : "EVAL_ERROR",
           error: errText(e, 160),
           plan: null,
-        });
+        };
+      }
+    });
+
+    const plans = [];
+    const byChain = {};
+    const byRegime = {
+      [DEPEG_REGIMES.QUIET_MICRO_ARB]: 0,
+      [DEPEG_REGIMES.MODERATE_DISLOCATION]: 0,
+      [DEPEG_REGIMES.DEPEG_PANIC_ALERT]: 0,
+      [DEPEG_REGIMES.BROKEN_PEG_BLOCKED]: 0,
+    };
+
+    for (const ev of results) {
+      if (ev.status === "ERROR" || ev.skipReason === "NO_RPC_FOR_CHAIN") continue;
+      if (ev.regime && ev.regime in byRegime) byRegime[ev.regime]++;
+      if (!byChain[ev.chainName]) {
+        byChain[ev.chainName] = { evaluated: 0, actionable: 0, blocked: 0, skipped: 0, netProfitUsdMicro: 0n };
+      }
+      const cb = byChain[ev.chainName];
+      cb.evaluated++;
+      if (ev.status === "ACTIONABLE" && ev.plan) {
+        cb.actionable++;
+        cb.netProfitUsdMicro += ev.plan.netProfitUsdMicro;
+        plans.push(ev.plan);
+      } else if (ev.status === "BLOCKED") {
+        cb.blocked++;
+      } else {
+        cb.skipped++;
       }
     }
 
@@ -1561,10 +1720,12 @@ export async function scanStableDepegs({
         skipped: skippedCount,
         errors: errorCount,
         chainsCovered: Object.keys(byChain).sort(),
+        hydrationConcurrency,
         totalNetProfitUsdMicro,
         totalNetProfitUsd: formatScaled(totalNetProfitUsdMicro, 6),
         topOpportunityId: plans[0]?.opportunityId ?? null,
         topNetProfitUsdMicro: plans[0]?.netProfitUsdMicro ?? 0n,
+        ...(activeHook && typeof activeHook.stats === "function" ? { curveQuoteEngine: activeHook.stats() } : {}),
       },
     };
   } catch (e) {

@@ -57,9 +57,11 @@ import {
   TRIGGER_NONE,
   BUNDLE_LIQUIDATION_BACKRUN,
   BUNDLE_PMM_BACKRUN,
+  createLiveRefPriceStreamAdapter,
   evaluateOracleLagOpportunity,
   sampleOracleLagInputs,
   scanOracleLag,
+  validateWsUrl,
 } from "../../oracle_lag_watcher.mjs";
 
 import {
@@ -962,4 +964,318 @@ test("parseArgs validates CLI flags and createCoalescedRunner coalesces overlapp
 
   assert.equal(maxConcurrent, 1, "cycles must never overlap");
   assert.equal(runs, 2, "burst triggers during an active cycle must coalesce to exactly one follow-up run");
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 6. PR #8: Live WebSocket CEX/Pyth Hermes/HL Reference Stream Adapter & Concurrent On-Chain Oracle Reads
+// ---------------------------------------------------------------------------------------------------------------
+test("PR #8: live WS reference stream supports hyperliquid_allmids, pyth_hermes (with confidence gate) & cex_ticker", async () => {
+  assert.throws(() => validateWsUrl("ws://public.example.invalid/ws"), (e) => e instanceof SafetyError);
+  assert.throws(() => validateWsUrl("wss://user:pass@hermes.example.invalid/ws"), (e) => e instanceof SafetyError);
+  assert.equal(validateWsUrl("ws://127.0.0.1:9001").loopback, true);
+  assert.throws(
+    () =>
+      createLiveRefPriceStreamAdapter({
+        url: "wss://api.example.invalid/ws",
+        env: { ORACLE_REBASE_LIVE_ARMED: "1" },
+      }),
+    (e) => e instanceof SafetyError && e.code === "LIVE_ARMED_REFUSED",
+  );
+
+  const sockets = [];
+  class MockWs {
+    constructor(url) {
+      this.url = url;
+      this.sent = [];
+      this.closed = false;
+      this.listeners = new Map();
+      sockets.push(this);
+      queueMicrotask(() => this.emit("open", {}));
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    send(payload) { this.sent.push(payload); }
+    close() { this.closed = true; }
+    emit(type, ev) {
+      for (const fn of this.listeners.get(type) ?? []) fn(ev);
+    }
+  }
+
+  // 1. Pyth Hermes WS stream: scales expo=-8 to exact WAD and rejects wide confidence (> 50 bp)
+  const pythEthId = `0x${"ab".repeat(32)}`;
+  const hermes = createLiveRefPriceStreamAdapter({
+    url: "wss://hermes.example.invalid/ws",
+    protocol: "pyth_hermes",
+    priceIdToSymbol: { [pythEthId]: "ETH" },
+    maxConfidenceBp: 50n,
+    WebSocketImpl: MockWs,
+    nowMs: () => FIXED_NOW_MS,
+    env: { ORACLE_REBASE_LIVE_ARMED: "0" },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(JSON.parse(sockets[0].sent[0]).type, "subscribe");
+
+  // Good Pyth frame: $3,175.00 with tight 0.1% conf -> accepted
+  sockets[0].emit("message", {
+    data: JSON.stringify({
+      type: "price_update",
+      price_feed: {
+        id: pythEthId.slice(2),
+        price: { price: "317500000000", conf: "100000000", expo: -8, publish_time: Number(FIXED_NOW_S) },
+      },
+    }),
+  });
+  const freshPyth = hermes.getFreshMids({ nowMs: FIXED_NOW_MS, maxAgeMs: 15_000n });
+  assert.equal(freshPyth.source, "ws_pyth_hermes");
+  assert.equal(freshPyth.mids.ETH.priceWad, 3_175n * WAD);
+
+  // Wide-confidence Pyth frame (10% conf > 50 bp) -> rejected fail-closed!
+  sockets[0].emit("message", {
+    data: JSON.stringify({
+      type: "price_update",
+      price_feed: {
+        id: pythEthId.slice(2),
+        price: { price: "200000000000", conf: "20000000000", expo: -8, publish_time: Number(FIXED_NOW_S) },
+      },
+    }),
+  });
+  assert.equal(hermes.getFreshMids({ nowMs: FIXED_NOW_MS }).mids.ETH.priceWad, 3_175n * WAD);
+  assert.equal(hermes.stats().rejectedFrames, 1);
+  // Stale query -> returns empty fail-closed
+  assert.equal(hermes.getFreshMids({ nowMs: FIXED_NOW_MS + 30_000, maxAgeMs: 15_000n }).mids.ETH, undefined);
+  hermes.close();
+  assert.equal(sockets[0].closed, true);
+
+  // 2. CEX bookTicker WS stream: averages bid/ask and rejects crossed book fail-closed
+  const cex = createLiveRefPriceStreamAdapter({
+    url: "wss://stream.example.invalid/ws",
+    protocol: "cex_ticker",
+    symbols: ["ethusdt"],
+    WebSocketImpl: MockWs,
+    nowMs: () => FIXED_NOW_MS,
+    env: { ORACLE_REBASE_LIVE_ARMED: "0" },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  sockets[1].emit("message", { data: JSON.stringify({ s: "ETHUSDT", b: "3170.00", a: "3180.00" }) });
+  assert.equal(cex.getFreshMids({ nowMs: FIXED_NOW_MS }).mids.ETH.priceWad, 3_175n * WAD);
+  // Crossed book (bid > ask) -> rejected
+  sockets[1].emit("message", { data: JSON.stringify({ s: "ETHUSDT", b: "3200.00", a: "3100.00" }) });
+  assert.equal(cex.stats().rejectedFrames, 1);
+  cex.close();
+});
+
+test("PR #8: scanOracleLag merges WS stream with allMids fallback, runs concurrent oracle RPC chunks, and caches decimals", async () => {
+  const dir = makeTmpDir();
+  try {
+    const feedEth = "0x1111111111111111111111111111111111111111";
+    const feedBtc = "0x2222222222222222222222222222222222222222";
+    const feedsFile = path.join(dir, "feeds.json");
+    fs.writeFileSync(
+      feedsFile,
+      JSON.stringify([
+        {
+          opportunityId: "eth-ws-feed",
+          asset: "ETH",
+          oracleKind: "chainlink",
+          feedAddress: feedEth,
+          deviationThresholdBp: 50,
+          heartbeatS: 3600,
+          preStageLeadS: 30,
+          pmmOpportunity: { venue: "mock_pmm", maxFillUsd: "100000", gasCostUsd: "2" },
+        },
+        {
+          opportunityId: "btc-fallback-feed",
+          asset: "BTC",
+          oracleKind: "chainlink",
+          feedAddress: feedBtc,
+          deviationThresholdBp: 50,
+          heartbeatS: 3600,
+          preStageLeadS: 30,
+          pmmOpportunity: { venue: "mock_pmm", maxFillUsd: "100000", gasCostUsd: "2" },
+        },
+      ]),
+    );
+
+    let inflight = 0;
+    let maxInflight = 0;
+    let decimalsCalls = 0;
+    const mockRpc = {
+      async call(method, params) {
+        assertReadOnlyMethod(method);
+        if (method === "eth_getBlockByNumber") {
+          return { number: "0x64", timestamp: `0x${FIXED_NOW_S.toString(16)}`, baseFeePerGas: "0x3b9aca00" };
+        }
+        if (method === "eth_call") {
+          inflight++;
+          if (inflight > maxInflight) maxInflight = inflight;
+          await new Promise((r) => setTimeout(r, 20));
+          const [{ data }] = params;
+          const [calls] = abiDecode(FN_AGGREGATE3.inTypes, `0x${data.slice(10)}`);
+          const results = calls.map(([target, _allowFail, callData]) => {
+            const sel = callData.slice(0, 10);
+            if (sel === FN_DECIMALS.selector) {
+              decimalsCalls++;
+              return [true, abiEncode(FN_DECIMALS.outTypes, [8n])];
+            }
+            if (target === feedEth && sel === FN_LATEST_ROUND_DATA.selector) {
+              return [true, abiEncode(FN_LATEST_ROUND_DATA.outTypes, [55n, 320_000_000_000n, FIXED_NOW_S - 100n, FIXED_NOW_S - 100n, 55n])];
+            }
+            if (target === feedBtc && sel === FN_LATEST_ROUND_DATA.selector) {
+              return [true, abiEncode(FN_LATEST_ROUND_DATA.outTypes, [55n, 9_500_000_000_000n, FIXED_NOW_S - 100n, FIXED_NOW_S - 100n, 55n])];
+            }
+            return [false, "0x"];
+          });
+          inflight--;
+          return abiEncode(FN_AGGREGATE3.outTypes, [results]);
+        }
+        throw new Error(`unexpected method ${method}`);
+      },
+    };
+
+    // WS stream covers ETH only ($3,175 = -78 bp); HTTP allMids fallback fills BTC ($94,000 = -105 bp)
+    const fakeWsStream = {
+      active: true,
+      getFreshMids: () => ({
+        source: "ws_hyperliquid_allmids",
+        mids: { ETH: { priceWad: 3_175n * WAD, timestampMs: BigInt(FIXED_NOW_MS) } },
+      }),
+      stats: () => ({ active: true }),
+    };
+    const mockFetch = async () => ({
+      ok: true,
+      text: async () => JSON.stringify({ ETH: "3200.00", BTC: "94000.00" }),
+    });
+
+    const decimalsCache = new Map();
+    const cfg = {
+      enabled: true,
+      chainId: 1,
+      chainName: "ethereum",
+      feedsFile,
+      refQuotesFile: "",
+      hlInfoUrl: "https://api.example.invalid/info",
+      rpcBatchSize: 2, // splits 4 calls into 2 batches -> proves concurrent execution!
+      rpcConcurrency: 4,
+      minNetProfitUsdMicro: 5n * USD_MICRO,
+      maxRefAgeMs: 15_000n,
+      maxStaleGraceS: 60n,
+    };
+
+    const s1 = await scanOracleLag({ cfg, rpc: mockRpc, refStream: fakeWsStream, decimalsCache, fetchImpl: mockFetch, nowMs: FIXED_NOW_MS });
+    assert.equal(s1.status, "OK");
+    assert.equal(s1.plans.length, 2, "ETH from WS + BTC from HTTP fallback must both pre-stage");
+    assert.equal(s1.results[0].refSource, "ws_hyperliquid_allmids");
+    assert.equal(s1.results[1].refSource, "hyperliquid_allmids");
+    assert.equal(s1.summary.wsRefHits, 1);
+    assert.equal(s1.summary.fallbackRefHits, 1);
+    assert.ok(maxInflight >= 2, `oracle RPC batches must run concurrently (maxInflight=${maxInflight})`);
+    assert.equal(decimalsCalls, 2);
+
+    // Tick 2 reuses cached decimals -> zero extra decimals() RPC calls!
+    const s2 = await scanOracleLag({ cfg, rpc: mockRpc, refStream: fakeWsStream, decimalsCache, fetchImpl: mockFetch, nowMs: FIXED_NOW_MS + 1000 });
+    assert.equal(s2.status, "OK");
+    assert.equal(decimalsCalls, 2, "cached Chainlink decimals must skip redundant RPC calls on tick 2");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PR #8: continuous runner wakes immediately on live WS allMids price push and closes socket cleanly", async () => {
+  const sockets = [];
+  class MockWs {
+    constructor(url) {
+      this.url = url;
+      this.sent = [];
+      this.closed = false;
+      this.listeners = new Map();
+      sockets.push(this);
+      queueMicrotask(() => this.emit("open", {}));
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    send(payload) { this.sent.push(payload); }
+    close() { this.closed = true; }
+    emit(type, ev) {
+      for (const fn of this.listeners.get(type) ?? []) fn(ev);
+    }
+  }
+
+  const dir = makeTmpDir();
+  try {
+    const feedEth = "0x1111111111111111111111111111111111111111";
+    const feedsFile = path.join(dir, "feeds.json");
+    fs.writeFileSync(
+      feedsFile,
+      JSON.stringify([
+        {
+          opportunityId: "live-ws-eth",
+          asset: "ETH",
+          oracleKind: "chainlink",
+          feedAddress: feedEth,
+          decimals: 8,
+          deviationThresholdBp: 50,
+          heartbeatS: 3600,
+          preStageLeadS: 30,
+          pmmOpportunity: { venue: "mock_pmm", maxFillUsd: "100000", gasCostUsd: "2" },
+        },
+      ]),
+    );
+    const mockRpc = {
+      async call(method) {
+        assertReadOnlyMethod(method);
+        if (method === "eth_getBlockByNumber") {
+          return { number: "0x65", timestamp: `0x${FIXED_NOW_S.toString(16)}`, baseFeePerGas: "0x3b9aca00" };
+        }
+        if (method === "eth_call") {
+          return abiEncode(FN_AGGREGATE3.outTypes, [
+            [[true, abiEncode(FN_LATEST_ROUND_DATA.outTypes, [55n, 320_000_000_000n, FIXED_NOW_S - 100n, FIXED_NOW_S - 100n, 55n])]],
+          ]);
+        }
+        throw new Error(`unexpected method ${method}`);
+      },
+    };
+
+    const t0 = Date.now();
+    const runPromise = main(["--poll-ms", "60000", "--state-dir", dir], {
+      env: {
+        ORACLE_REBASE_LIVE_ARMED: "0",
+        ORACLE_LAG_FEEDS_FILE: feedsFile,
+        ORACLE_LAG_WS_URL: "wss://api.hyperliquid.xyz/ws",
+        ORACLE_LAG_WS_PROTOCOL: "hyperliquid_allmids",
+        REBASE_ARB_ENABLED: "0",
+        PENDLE_ARB_ENABLED: "0",
+      },
+      loadDotenv: false,
+      now: () => FIXED_NOW_MS,
+      rpcFactory: () => mockRpc,
+      WebSocketImpl: MockWs,
+      maxCycles: 2,
+      stdout: { write: () => {} },
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sockets.length, 1);
+    assert.equal(JSON.parse(sockets[0].sent[0]).subscription.type, "allMids");
+
+    sockets[0].emit("message", {
+      data: JSON.stringify({ channel: "allMids", data: { mids: { ETH: "3175.00" } } }),
+    });
+
+    const code = await runPromise;
+    const elapsedMs = Date.now() - t0;
+    assert.equal(code, 0);
+    assert.ok(elapsedMs < 5_000, `WS price update must wake runner well before 60s poll fallback (took ${elapsedMs}ms)`);
+    assert.equal(sockets[0].closed, true);
+
+    const status = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
+    assert.equal(status.triggerSource, "ws_ref_stream");
+    assert.equal(status.scanners.oracle_lag.status, "OK");
+    assert.equal(status.scanners.oracle_lag.plans, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

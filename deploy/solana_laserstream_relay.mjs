@@ -25,6 +25,8 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http2 from "node:http2";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -1253,12 +1255,200 @@ function validateAndNormalizeMemeFrame(input, defaultProvider = "helius-laserstr
   return { frame: parsed, line, marketKey: MARKET_KEY(launch), decision };
 }
 
+// ------------------------------------------------------------------------------------------------------------------
+// Async Batched Tape Writer (durable feed.jsonl without per-frame fsync on the hot path)
+// ------------------------------------------------------------------------------------------------------------------
+export const FEED_DURABILITY = Object.freeze({ ASYNC_BATCHED: "async-batched", SYNC_FSYNC: "sync-fsync" });
+
+/**
+ * Appends complete NDJSON lines to one file off the hot path. `append()` only queues bytes in memory (no syscall);
+ * a timer (or `maxBatchBytes`) flushes the whole queue with ONE write loop and ONE fsync per batch on a file descriptor
+ * kept open. Every write is whole lines, so readers that consume up to the last newline never see a partial frame.
+ * Fail-closed: a torn tail on open (file not ending in a newline), an I/O error or a queue past `maxQueueBytes` puts the
+ * writer in FAILED, and every later `append()` is refused (`ok: false`) so callers stop instead of silently losing tape.
+ */
+export class AsyncBatchedTapeWriter {
+  constructor({
+    filePath,
+    flushIntervalMs = 25,
+    maxBatchBytes = 1_048_576,
+    maxQueueBytes = 64 * 1_048_576,
+    fsyncMode = "batch",
+    fsImpl = fs.promises,
+  } = {}) {
+    if (typeof filePath !== "string" || !filePath) throw new TypeError("AsyncBatchedTapeWriter requires a filePath");
+    if (!Number.isSafeInteger(flushIntervalMs) || flushIntervalMs < 1 || flushIntervalMs > 60_000) {
+      throw new RangeError("flushIntervalMs must be an integer in [1, 60000]");
+    }
+    if (fsyncMode !== "batch" && fsyncMode !== "none") throw new RangeError('fsyncMode must be "batch" or "none"');
+    this.filePath = path.resolve(filePath);
+    this.flushIntervalMs = flushIntervalMs;
+    this.maxBatchBytes = Math.max(1_024, Math.trunc(maxBatchBytes));
+    this.maxQueueBytes = Math.max(this.maxBatchBytes, Math.trunc(maxQueueBytes));
+    this.fsyncMode = fsyncMode;
+    this.fsImpl = fsImpl;
+    this._queue = [];
+    this._queuedBytes = 0;
+    this._handle = null;
+    this._timer = null;
+    this._chain = Promise.resolve();
+    this._failed = null;
+    this._closed = false;
+    this._stats = { linesQueued: 0, linesFlushed: 0, bytesFlushed: 0, flushes: 0, fsyncs: 0, maxBatchLines: 0, maxQueueBytesSeen: 0 };
+  }
+
+  get failed() {
+    return this._failed;
+  }
+
+  /** Queues one complete line (newline added). Synchronous, no I/O. */
+  append(line) {
+    if (this._closed) return { ok: false, reason: "TAPE_WRITER_CLOSED" };
+    if (this._failed) return { ok: false, reason: this._failed.code };
+    const text = String(line);
+    if (text.includes("\n")) return { ok: false, reason: "TAPE_LINE_CONTAINS_NEWLINE" };
+    const buf = Buffer.from(`${text}\n`, "utf8");
+    if (this._queuedBytes + buf.length > this.maxQueueBytes) {
+      this._fail("TAPE_QUEUE_OVERFLOW", "tape queue exceeded maxQueueBytes (disk slower than the stream)");
+      return { ok: false, reason: "TAPE_QUEUE_OVERFLOW" };
+    }
+    this._queue.push(buf);
+    this._queuedBytes += buf.length;
+    this._stats.linesQueued += 1;
+    if (this._queuedBytes > this._stats.maxQueueBytesSeen) this._stats.maxQueueBytesSeen = this._queuedBytes;
+    if (this._queuedBytes >= this.maxBatchBytes) void this.flush().catch(() => {});
+    else this._schedule();
+    return { ok: true, queuedBytes: this._queuedBytes };
+  }
+
+  _schedule() {
+    if (this._timer || this._closed) return;
+    this._timer = setTimeout(() => {
+      this._timer = null;
+      void this.flush().catch(() => {});
+    }, this.flushIntervalMs);
+    this._timer.unref?.();
+  }
+
+  _fail(code, message) {
+    if (this._failed) return;
+    const err = new Error(`${code}: ${message}`);
+    err.code = code;
+    this._failed = err;
+  }
+
+  async _open() {
+    if (this._handle) return this._handle;
+    await this.fsImpl.mkdir(path.dirname(this.filePath), { recursive: true });
+    const handle = await this.fsImpl.open(this.filePath, "a+", 0o600);
+    try {
+      const st = await handle.stat();
+      if (st.size > 0) {
+        const tail = Buffer.alloc(1);
+        await handle.read(tail, 0, 1, st.size - 1);
+        if (tail[0] !== 0x0a) {
+          const err = new Error("TAPE_TORN_TAIL: feed.jsonl does not end in a newline; refusing to append after a partial frame");
+          err.code = "TAPE_TORN_TAIL";
+          throw err;
+        }
+      }
+    } catch (err) {
+      await handle.close().catch(() => {});
+      throw err;
+    }
+    this._handle = handle;
+    return handle;
+  }
+
+  /** Writes everything queued so far (one write loop + one fsync). Resolves once durable; serialised across callers. */
+  flush() {
+    if (this._timer) {
+      clearTimeout(this._timer);
+      this._timer = null;
+    }
+    const run = async () => {
+      if (this._failed) throw this._failed;
+      if (!this._queue.length) return { flushed: 0 };
+      const parts = this._queue;
+      const lines = parts.length;
+      this._queue = [];
+      this._queuedBytes = 0;
+      const buf = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+      try {
+        const handle = await this._open();
+        let offset = 0;
+        while (offset < buf.length) {
+          const { bytesWritten } = await handle.write(buf, offset, buf.length - offset);
+          if (!bytesWritten) throw new Error("tape append made no progress");
+          offset += bytesWritten;
+        }
+        if (this.fsyncMode === "batch") {
+          await handle.sync();
+          this._stats.fsyncs += 1;
+        }
+      } catch (err) {
+        this._fail(err?.code === "TAPE_TORN_TAIL" ? "TAPE_TORN_TAIL" : "TAPE_IO_ERROR", safeRelayError(err, 160));
+        throw this._failed;
+      }
+      this._stats.flushes += 1;
+      this._stats.linesFlushed += lines;
+      this._stats.bytesFlushed += buf.length;
+      if (lines > this._stats.maxBatchLines) this._stats.maxBatchLines = lines;
+      return { flushed: lines };
+    };
+    this._chain = this._chain.then(run, run);
+    return this._chain;
+  }
+
+  async close() {
+    let flushError = null;
+    try {
+      await this.flush();
+    } catch (err) {
+      flushError = err;
+    }
+    this._closed = true;
+    if (this._handle) {
+      const h = this._handle;
+      this._handle = null;
+      await h.close().catch(() => {});
+    }
+    if (flushError) throw flushError;
+    return this.getStats();
+  }
+
+  getStats() {
+    return {
+      filePath: this.filePath,
+      fsyncMode: this.fsyncMode,
+      flushIntervalMs: this.flushIntervalMs,
+      queuedBytes: this._queuedBytes,
+      failed: this._failed ? this._failed.code : null,
+      ...this._stats,
+    };
+  }
+}
+
 export class MemeFeedEmitter {
-  constructor({ feedPath = null, defaultProvider = "helius-laserstream" } = {}) {
+  constructor({
+    feedPath = null,
+    defaultProvider = "helius-laserstream",
+    durability = FEED_DURABILITY.ASYNC_BATCHED,
+    tapeFlushIntervalMs = 25,
+    tapeWriter = null,
+  } = {}) {
+    if (durability !== FEED_DURABILITY.ASYNC_BATCHED && durability !== FEED_DURABILITY.SYNC_FSYNC) {
+      throw new RangeError(`feed durability must be "${FEED_DURABILITY.ASYNC_BATCHED}" or "${FEED_DURABILITY.SYNC_FSYNC}"`);
+    }
     this.feedPath = feedPath ? path.resolve(feedPath) : null;
+    this.durability = durability;
     this.defaultProvider = SUPPORTED_STREAM_PROVIDERS.has(defaultProvider)
       ? defaultProvider
       : "helius-laserstream";
+    this._tape =
+      this.feedPath && durability === FEED_DURABILITY.ASYNC_BATCHED
+        ? tapeWriter ?? new AsyncBatchedTapeWriter({ filePath: this.feedPath, flushIntervalMs: tapeFlushIntervalMs })
+        : null;
     this._lastDecisionMs = -1;
     this._marketWatermarks = new Map();
     this._emittedCount = 0;
@@ -1267,7 +1457,22 @@ export class MemeFeedEmitter {
     this._bytesAppended = 0;
   }
 
+  /** Resolves once every accepted frame is durable on disk (no-op without a feed path or in sync mode). */
+  async flush() {
+    if (this._tape) await this._tape.flush();
+    return this.getStats();
+  }
+
+  async close() {
+    if (this._tape) await this._tape.close();
+    return this.getStats();
+  }
+
   emit(rawFrame) {
+    if (this._tape?.failed) {
+      this._rejectedCount++;
+      return { ok: false, blocked: false, reason: "TAPE_WRITER_FAILED", detail: safeRelayError(this._tape.failed, 180) };
+    }
     let validated;
     try {
       validated = validateAndNormalizeMemeFrame(rawFrame, this.defaultProvider);
@@ -1305,8 +1510,15 @@ export class MemeFeedEmitter {
       };
     }
 
-    // Atomic complete-line append + fsync (never truncates or replaces inode; never writes partial JSONL)
-    if (this.feedPath) {
+    // Durable tape. Default: queue the complete line for the async batched writer (no syscall on the hot path).
+    // Opt-in legacy `sync-fsync`: atomic complete-line append + fsync per frame (never truncates or replaces the inode).
+    if (this._tape) {
+      const queued = this._tape.append(line);
+      if (!queued.ok) {
+        this._rejectedCount++;
+        return { ok: false, blocked: false, reason: "TAPE_WRITER_FAILED", detail: queued.reason };
+      }
+    } else if (this.feedPath) {
       fs.mkdirSync(path.dirname(this.feedPath), { recursive: true });
       const buf = Buffer.from(`${line}\n`, "utf8");
       const fd = fs.openSync(this.feedPath, "a", 0o600);
@@ -1331,16 +1543,279 @@ export class MemeFeedEmitter {
   }
 
   getStats() {
+    const tape = this._tape ? this._tape.getStats() : null;
     return {
       feedPath: this.feedPath,
+      durability: this.feedPath ? this.durability : null,
       emittedCount: this._emittedCount,
       rejectedCount: this._rejectedCount,
       driftRejectedCount: this._driftRejectedCount,
       trackedMarkets: this._marketWatermarks.size,
       lastDecisionMs: this._lastDecisionMs >= 0 ? this._lastDecisionMs : null,
-      bytesAppended: this._bytesAppended,
+      // Bytes durably on disk (async mode: flushed + fsynced batches only).
+      bytesAppended: tape ? tape.bytesFlushed : this._bytesAppended,
+      ...(tape ? { tape } : {}),
     };
   }
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Low-Latency Event Bus (in-process ring buffer + optional loopback NDJSON fan-out)
+// ------------------------------------------------------------------------------------------------------------------
+export const EVENT_BUS_SCHEMA = "apex.solana_laserstream_relay.event_bus.v1";
+export const BUS_TOPICS = Object.freeze({
+  SOL_DELTA: "sol_delta",
+  MEME_FRAME: "meme_frame",
+  HEARTBEAT: "heartbeat",
+  LOGS: "logs",
+});
+const BUS_TOPIC_SET = new Set(Object.values(BUS_TOPICS));
+const LOOPBACK_BUS_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+
+function busWireValue(value, depth = 0) {
+  if (depth > 8) return null;
+  if (typeof value === "bigint") return value.toString();
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return Buffer.from(value).toString("base64");
+  if (Array.isArray(value)) return value.map((v) => busWireValue(v, depth + 1));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k === "data" && (Buffer.isBuffer(v) || v instanceof Uint8Array) ? "dataBase64" : k] = busWireValue(v, depth + 1);
+    return out;
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) return null;
+  return value;
+}
+
+/**
+ * Zero-copy in-process fan-out for the relay's decoded stream. `publish()` is synchronous: it stamps a monotonic `seq`,
+ * stores the event in a fixed-capacity ring (oldest overwritten, counted), and calls in-process subscribers directly
+ * (a throwing subscriber is counted, never propagated). `readSince(seq)` lets a consumer catch up from the ring and reports
+ * a gap when it fell further behind than the ring holds. NDJSON serialisation happens only while loopback socket clients
+ * are attached; a client whose kernel buffer passes `maxClientBufferBytes` is disconnected, so a slow reader can never
+ * block or grow the hot path. Socket clients are read-only (inbound bytes are discarded) and loopback-only.
+ */
+export function createLowLatencyEventBus({ capacity = 8_192, maxClientBufferBytes = 8 * 1_048_576 } = {}) {
+  if (!Number.isSafeInteger(capacity) || capacity < 16 || capacity > 1_048_576) {
+    throw new RangeError("event bus capacity must be an integer in [16, 1048576]");
+  }
+  const ring = new Array(capacity);
+  let head = 0; // next write index
+  let size = 0;
+  let seq = 0;
+  const subscribers = new Set();
+  const clients = new Set();
+  const servers = new Set();
+  const stats = {
+    published: 0,
+    overwritten: 0,
+    subscriberErrors: 0,
+    deliveredInProcess: 0,
+    socketLinesWritten: 0,
+    socketBytesWritten: 0,
+    slowClientsDropped: 0,
+    clientsAccepted: 0,
+    byTopic: Object.fromEntries([...BUS_TOPIC_SET].map((t) => [t, 0])),
+  };
+
+  const wireLine = (event) =>
+    `${JSON.stringify(
+      event.topic === BUS_TOPICS.MEME_FRAME && typeof event.line === "string"
+        ? { seq: event.seq, topic: event.topic, line: event.line }
+        : { seq: event.seq, topic: event.topic, payload: scrubRelayDeep(busWireValue(event.payload)) },
+    )}\n`;
+
+  function publish(topic, payload, { line = null } = {}) {
+    if (!BUS_TOPIC_SET.has(topic)) throw new RangeError(`Unknown event bus topic: ${redactRelaySecrets(String(topic)).slice(0, 32)}`);
+    seq += 1;
+    const event = Object.freeze({ seq, topic, payload, line: typeof line === "string" ? line : null });
+    if (size === capacity) stats.overwritten += 1;
+    else size += 1;
+    ring[head] = event;
+    head = (head + 1) % capacity;
+    stats.published += 1;
+    stats.byTopic[topic] += 1;
+    for (const sub of subscribers) {
+      if (sub.topics && !sub.topics.has(topic)) continue;
+      try {
+        sub.handler(event);
+        stats.deliveredInProcess += 1;
+      } catch {
+        stats.subscriberErrors += 1;
+      }
+    }
+    if (clients.size) {
+      const text = wireLine(event);
+      for (const client of clients) {
+        if (client.topics && !client.topics.has(topic)) continue;
+        if (client.socket.destroyed) {
+          clients.delete(client);
+          continue;
+        }
+        client.socket.write(text);
+        stats.socketLinesWritten += 1;
+        stats.socketBytesWritten += text.length;
+        if (client.socket.writableLength > maxClientBufferBytes) {
+          stats.slowClientsDropped += 1;
+          clients.delete(client);
+          client.socket.destroy();
+        }
+      }
+    }
+    return seq;
+  }
+
+  function subscribe(handler, { topics = null } = {}) {
+    if (typeof handler !== "function") throw new TypeError("event bus subscriber must be a function");
+    const sub = { handler, topics: Array.isArray(topics) ? new Set(topics) : null };
+    subscribers.add(sub);
+    return () => subscribers.delete(sub);
+  }
+
+  function readSince(afterSeq = 0, { topics = null, limit = capacity } = {}) {
+    const after = Number.isSafeInteger(afterSeq) && afterSeq >= 0 ? afterSeq : 0;
+    const oldestSeq = size ? seq - size + 1 : seq + 1;
+    const filter = Array.isArray(topics) ? new Set(topics) : null;
+    const events = [];
+    const start = Math.max(after + 1, oldestSeq);
+    for (let s = start; s <= seq && events.length < limit; s++) {
+      const event = ring[(head - (seq - s) - 1 + capacity * 2) % capacity];
+      if (!filter || filter.has(event.topic)) events.push(event);
+    }
+    return { events, gap: after + 1 < oldestSeq && after < seq, oldestSeq: size ? oldestSeq : null, latestSeq: seq };
+  }
+
+  /**
+   * Serves the bus as NDJSON over a loopback TCP port or a local socket / named pipe. Non-loopback hosts are refused before
+   * a socket opens. Resolves to `{ address, close }`.
+   */
+  function attachLoopbackServer({ port = 0, host = "127.0.0.1", socketPath = null, maxClients = 8, topics = null, env = process.env } = {}) {
+    try {
+      enforceRelayDisarmed(env);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    if (socketPath === null && !LOOPBACK_BUS_HOSTS.has(String(host))) {
+      return Promise.reject(new RangeError("event bus server must bind a loopback host (127.0.0.1 / ::1) or a local socket"));
+    }
+    if (socketPath === null && (!Number.isSafeInteger(port) || port < 0 || port > 65_535)) {
+      return Promise.reject(new RangeError("event bus port must be an integer in [0, 65535]"));
+    }
+    const topicFilter = Array.isArray(topics) ? new Set(topics) : null;
+    const server = net.createServer((socket) => {
+      if (clients.size >= maxClients) {
+        socket.destroy();
+        return;
+      }
+      socket.setNoDelay?.(true);
+      const client = { socket, topics: topicFilter, server };
+      clients.add(client);
+      stats.clientsAccepted += 1;
+      socket.on("data", () => {}); // read-only bus: inbound bytes are discarded
+      socket.on("error", () => clients.delete(client));
+      socket.on("close", () => clients.delete(client));
+    });
+    servers.add(server);
+    return new Promise((resolve, reject) => {
+      server.once("error", (err) => {
+        servers.delete(server);
+        reject(new Error(`event bus server failed: ${safeRelayError(err, 160)}`));
+      });
+      const onListening = () => {
+        const addr = server.address();
+        resolve({
+          address: typeof addr === "string" ? { socketPath: addr } : { host: addr.address, port: addr.port },
+          close: () =>
+            new Promise((done) => {
+              servers.delete(server);
+              for (const c of clients) {
+                if (c.server !== server) continue;
+                clients.delete(c);
+                c.socket.destroy();
+              }
+              server.close(() => done());
+            }),
+        });
+      };
+      if (socketPath !== null) server.listen(socketPath, onListening);
+      else server.listen(port, host, onListening);
+    });
+  }
+
+  async function close() {
+    for (const c of clients) c.socket.destroy();
+    clients.clear();
+    await Promise.all([...servers].map((s) => new Promise((done) => s.close(() => done()))));
+    servers.clear();
+    subscribers.clear();
+  }
+
+  return {
+    schema: EVENT_BUS_SCHEMA,
+    capacity,
+    publish,
+    subscribe,
+    readSince,
+    attachLoopbackServer,
+    close,
+    get latestSeq() {
+      return seq;
+    },
+    getStats() {
+      return {
+        schema: EVENT_BUS_SCHEMA,
+        capacity,
+        retained: size,
+        latestSeq: seq,
+        subscribers: subscribers.size,
+        socketClients: clients.size,
+        servers: servers.size,
+        ...stats,
+        byTopic: { ...stats.byTopic },
+      };
+    },
+  };
+}
+
+/** Loopback NDJSON bus reader (tests, tools, other local consumers). Resolves with every parsed message when closed. */
+export function readLoopbackEventBus({ port = null, host = "127.0.0.1", socketPath = null, onMessage = null, maxLineBytes = 1_048_576 } = {}) {
+  if (socketPath === null && !LOOPBACK_BUS_HOSTS.has(String(host))) {
+    return { done: Promise.reject(new RangeError("event bus client must target a loopback host")), close() {} };
+  }
+  const socket = socketPath !== null ? net.connect({ path: socketPath }) : net.connect({ port, host });
+  socket.setEncoding("utf8");
+  const messages = [];
+  let buffer = "";
+  const done = new Promise((resolve, reject) => {
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      if (buffer.length > maxLineBytes && !buffer.includes("\n")) {
+        socket.destroy(new Error("event bus line exceeds maxLineBytes"));
+        return;
+      }
+      let nl = buffer.indexOf("\n");
+      while (nl >= 0) {
+        const raw = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        nl = buffer.indexOf("\n");
+        if (!raw) continue;
+        try {
+          const msg = JSON.parse(raw);
+          messages.push(msg);
+          if (typeof onMessage === "function") onMessage(msg);
+        } catch {
+          /* malformed line ignored */
+        }
+      }
+    });
+    socket.once("error", (err) => reject(new Error(safeRelayError(err, 160))));
+    socket.once("close", () => resolve(messages));
+  });
+  return {
+    socket,
+    done,
+    ready: new Promise((resolve) => socket.once("connect", resolve)),
+    close: () => socket.end(),
+  };
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -1389,9 +1864,755 @@ export function createReplayTransport({ frames = [], paceMs = 0 } = {}) {
   };
 }
 
+// ------------------------------------------------------------------------------------------------------------------
+// Live Streaming Transports (Node 22 built-ins only: global WebSocket, node:http2)
+// ------------------------------------------------------------------------------------------------------------------
+export const WS_READ_ONLY_SUBSCRIBE_METHODS = Object.freeze(
+  new Set([
+    "accountSubscribe",
+    "programSubscribe",
+    "logsSubscribe",
+    "slotSubscribe",
+    "accountUnsubscribe",
+    "programUnsubscribe",
+    "logsUnsubscribe",
+    "slotUnsubscribe",
+  ]),
+);
+export const STREAM_COMMITMENTS = Object.freeze(new Set(["processed", "confirmed", "finalized"]));
+const LOOPBACK_STREAM_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const B58_INDEX = new Map([...B58_ALPHABET].map((c, i) => [c, BigInt(i)]));
+
+export function base58EncodeBytes(bytes) {
+  const buf = Buffer.from(bytes);
+  let n = 0n;
+  for (const b of buf) n = (n << 8n) | BigInt(b);
+  let out = "";
+  while (n > 0n) {
+    out = B58_ALPHABET[Number(n % 58n)] + out;
+    n /= 58n;
+  }
+  for (const b of buf) {
+    if (b !== 0) break;
+    out = `1${out}`;
+  }
+  return out;
+}
+
+/** Strict 32-byte Solana pubkey check (base58, exactly 32 bytes). */
+export function isSolanaPubkey(value) {
+  if (typeof value !== "string" || value.length < 32 || value.length > 44) return false;
+  let n = 0n;
+  for (const c of value) {
+    const v = B58_INDEX.get(c);
+    if (v === undefined) return false;
+    n = n * 58n + v;
+  }
+  let lead = 0;
+  for (const c of value) {
+    if (c !== "1") break;
+    lead += 1;
+  }
+  let len = 0;
+  while (n > 0n) {
+    n >>= 8n;
+    len += 1;
+  }
+  return lead + len === 32;
+}
+
+/**
+ * Validates a live stream endpoint: `allowed` schemes only, the plain variant only on loopback, no URL credentials.
+ * Returns the parsed URL; errors never contain the raw URL (query / path tokens stay redacted).
+ */
+export function validateStreamEndpoint(endpoint, { secure, plain }) {
+  if (typeof endpoint !== "string" || !endpoint.trim()) throw new RangeError("stream endpoint is required");
+  let url;
+  try {
+    url = new URL(endpoint.trim());
+  } catch {
+    throw new RangeError("stream endpoint is not a valid URL");
+  }
+  if (url.username || url.password) throw new RangeError(`credentials in the stream URL are refused (${redactEndpoint(endpoint)})`);
+  if (url.protocol === secure) return url;
+  if (url.protocol === plain && LOOPBACK_STREAM_HOSTS.has(url.hostname)) return url;
+  throw new RangeError(`stream endpoint must be ${secure}// (${plain}// only on loopback): ${redactEndpoint(endpoint)}`);
+}
+
+function validateSubscriptionKeys(list, label) {
+  const keys = [...new Set((Array.isArray(list) ? list : []).map((k) => String(k).trim()).filter(Boolean))];
+  for (const key of keys) {
+    if (isBlockedProtocol(key)) throw new BlockedProtocolError(key, label);
+    if (!isSolanaPubkey(key)) throw new RangeError(`${label} entry is not a 32-byte base58 pubkey`);
+  }
+  return keys;
+}
+
+function streamCommitment(commitment) {
+  if (!STREAM_COMMITMENTS.has(commitment)) throw new RangeError("commitment must be processed, confirmed or finalized");
+  return commitment;
+}
+
+function createStreamGuards(nowFn) {
+  const lastAccountSlot = new Map();
+  let lastHeartbeatSlot = -1n;
+  const stats = { messages: 0, accounts: 0, heartbeats: 0, logs: 0, slotRegressionsDropped: 0, driftDropped: 0, malformedDropped: 0, oversizedDropped: 0 };
+  return {
+    stats,
+    /** true when the account update may pass (monotonic slot per account, Drift dropped). */
+    admitAccount(update) {
+      if (isBlockedProtocol(update.address) || isBlockedProtocol(update.owner)) {
+        stats.driftDropped += 1;
+        return false;
+      }
+      let slot;
+      try {
+        slot = toStrictBigInt(update.slot, "slot", { min: 1n });
+      } catch {
+        stats.malformedDropped += 1;
+        return false;
+      }
+      const prev = lastAccountSlot.get(update.address);
+      if (prev !== undefined && slot < prev) {
+        stats.slotRegressionsDropped += 1;
+        return false;
+      }
+      lastAccountSlot.set(update.address, slot);
+      if (lastAccountSlot.size > 65_536) lastAccountSlot.delete(lastAccountSlot.keys().next().value);
+      stats.accounts += 1;
+      return true;
+    },
+    admitHeartbeat(slotRaw) {
+      let slot;
+      try {
+        slot = toStrictBigInt(slotRaw, "slot", { min: 0n });
+      } catch {
+        stats.malformedDropped += 1;
+        return false;
+      }
+      if (slot < lastHeartbeatSlot) {
+        stats.slotRegressionsDropped += 1;
+        return false;
+      }
+      lastHeartbeatSlot = slot;
+      stats.heartbeats += 1;
+      return true;
+    },
+    now: nowFn,
+  };
+}
+
+// Reconnect backoff deliberately keeps the event loop alive (an unref'd timer would let the process exit mid-backoff);
+// disconnect() aborts it immediately.
+const sleepMs = (ms, signal) =>
+  new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener?.("abort", () => {
+      clearTimeout(t);
+      resolve();
+    });
+  });
+
+/**
+ * Live Solana JSON-RPC PubSub transport over the Node 22 global `WebSocket` (injectable for hermetic tests).
+ * Subscribes read-only (`accountSubscribe` / `programSubscribe` base64, `logsSubscribe` mentions, `slotSubscribe`); every
+ * outbound method is checked against `WS_READ_ONLY_SUBSCRIBE_METHODS` before `send`. Drift accounts / programs are refused
+ * at construction and dropped if they ever arrive; per-account and heartbeat slots are strictly monotonic. Reconnects
+ * with bounded exponential backoff and resubscribes. `connect()` resolves only when the transport is stopped (relay
+ * `stop()` / GLOBAL_HALT) or reconnects are exhausted. Endpoint and `xToken` never appear in errors or status.
+ */
+export function createSolanaWsTransport({
+  endpoint,
+  accounts = [],
+  programs = [],
+  logsMentions = [],
+  subscribeSlots = true,
+  commitment = "processed",
+  provider = "helius-laserstream",
+  xToken = null,
+  WebSocketImpl = globalThis.WebSocket,
+  maxReconnects = 5,
+  reconnectBaseMs = 250,
+  reconnectMaxMs = 5_000,
+  maxMessageBytes = 8 * 1_048_576,
+  nowFn = () => Date.now(),
+} = {}) {
+  const url = validateStreamEndpoint(endpoint, { secure: "wss:", plain: "ws:" });
+  const accountKeys = validateSubscriptionKeys(accounts, "accounts");
+  const programKeys = validateSubscriptionKeys(programs, "programs");
+  const mentionKeys = validateSubscriptionKeys(logsMentions, "logsMentions");
+  const level = streamCommitment(commitment);
+  if (typeof WebSocketImpl !== "function") throw new TypeError("a WebSocket implementation is required (Node 22 global WebSocket)");
+  if (!accountKeys.length && !programKeys.length && !mentionKeys.length && !subscribeSlots) {
+    throw new RangeError("live WS transport needs at least one subscription");
+  }
+  const safeEndpoint = redactEndpoint(url.href);
+  const guards = createStreamGuards(nowFn);
+  const subscriptions = new Map(); // subscription id -> { kind, key }
+  const pending = new Map(); // request id -> { kind, key }
+  const stats = { connects: 0, reconnects: 0, subscribeErrors: 0, transportErrors: 0 };
+  let stopped = false;
+  let ws = null;
+  let reqId = 0;
+  const abort = new AbortController();
+
+  const requests = () => [
+    ...accountKeys.map((key) => ({ method: "accountSubscribe", params: [key, { encoding: "base64", commitment: level }], kind: "account", key })),
+    ...programKeys.map((key) => ({ method: "programSubscribe", params: [key, { encoding: "base64", commitment: level }], kind: "program", key })),
+    ...mentionKeys.map((key) => ({ method: "logsSubscribe", params: [{ mentions: [key] }, { commitment: level }], kind: "logs", key })),
+    ...(subscribeSlots ? [{ method: "slotSubscribe", params: [], kind: "slot", key: null }] : []),
+  ];
+
+  const send = (socket, method, params, meta) => {
+    if (!WS_READ_ONLY_SUBSCRIBE_METHODS.has(method)) throw new ReadOnlyRpcError(method);
+    const id = ++reqId;
+    pending.set(id, meta);
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+  };
+
+  const accountFromWire = (value, address, slot) => {
+    const data = Array.isArray(value?.data) ? value.data[0] : null;
+    if (typeof data !== "string" || typeof value?.owner !== "string") return null;
+    return {
+      address,
+      owner: value.owner,
+      slot,
+      lamports: value.lamports,
+      data: Buffer.from(data, "base64"),
+      receivedAtMs: nowFn(),
+    };
+  };
+
+  function handleMessage(raw, handlers) {
+    let text;
+    if (typeof raw === "string") text = raw;
+    else if (raw instanceof ArrayBuffer) text = Buffer.from(raw).toString("utf8");
+    else if (ArrayBuffer.isView(raw)) text = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString("utf8");
+    else {
+      guards.stats.malformedDropped += 1;
+      return;
+    }
+    if (text.length > maxMessageBytes) {
+      guards.stats.oversizedDropped += 1;
+      return;
+    }
+    let msg;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      guards.stats.malformedDropped += 1;
+      return;
+    }
+    guards.stats.messages += 1;
+    if (msg && msg.id !== undefined && pending.has(msg.id)) {
+      const meta = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) {
+        stats.subscribeErrors += 1;
+        handlers.onError?.(new Error(`subscribe ${meta.kind} refused: ${safeRelayError(msg.error?.message ?? "error", 120)}`));
+      } else subscriptions.set(msg.result, meta);
+      return;
+    }
+    const params = msg?.params;
+    const meta = params ? subscriptions.get(params.subscription) : null;
+    if (!params || !meta) {
+      guards.stats.malformedDropped += 1;
+      return;
+    }
+    const result = params.result;
+    if (msg.method === "slotNotification") {
+      if (guards.admitHeartbeat(result?.slot)) handlers.onHeartbeat({ slot: result.slot, receivedAtMs: nowFn() });
+      return;
+    }
+    const slot = result?.context?.slot;
+    if (msg.method === "accountNotification" && meta.kind === "account") {
+      const update = accountFromWire(result?.value, meta.key, slot);
+      if (!update) guards.stats.malformedDropped += 1;
+      else if (guards.admitAccount(update)) handlers.onAccount(update);
+      return;
+    }
+    if (msg.method === "programNotification" && meta.kind === "program") {
+      const value = result?.value;
+      const update = typeof value?.pubkey === "string" ? accountFromWire(value.account, value.pubkey, slot) : null;
+      if (!update) guards.stats.malformedDropped += 1;
+      else if (guards.admitAccount(update)) handlers.onAccount(update);
+      return;
+    }
+    if (msg.method === "logsNotification" && meta.kind === "logs") {
+      const value = result?.value ?? {};
+      const logs = Array.isArray(value.logs) ? value.logs.slice(0, 256).map((l) => String(l).slice(0, 512)) : [];
+      if (logs.some((l) => isBlockedProtocol(l.split(/\s+/)[1] ?? "")) || logs.some((l) => l.includes(DRIFT_PROGRAM_ID))) {
+        guards.stats.driftDropped += 1;
+        return;
+      }
+      guards.stats.logs += 1;
+      handlers.onLogs?.({ slot, signature: typeof value.signature === "string" ? value.signature : null, err: value.err ?? null, logs, mention: meta.key, receivedAtMs: nowFn() });
+      return;
+    }
+    guards.stats.malformedDropped += 1;
+  }
+
+  function openOnce(handlers) {
+    return new Promise((resolve) => {
+      let socket;
+      try {
+        socket = xToken ? new WebSocketImpl(url.href, { headers: { "x-token": xToken } }) : new WebSocketImpl(url.href);
+      } catch (err) {
+        stats.transportErrors += 1;
+        handlers.onError?.(new Error(`WS connect failed for ${safeEndpoint}: ${safeRelayError(err, 140)}`));
+        resolve({ opened: false });
+        return;
+      }
+      ws = socket;
+      let opened = false;
+      try {
+        socket.binaryType = "arraybuffer";
+      } catch {
+        /* optional */
+      }
+      socket.addEventListener("open", () => {
+        opened = true;
+        stats.connects += 1;
+        subscriptions.clear();
+        pending.clear();
+        try {
+          for (const r of requests()) send(socket, r.method, r.params, { kind: r.kind, key: r.key });
+        } catch (err) {
+          handlers.onError?.(new Error(safeRelayError(err, 160)));
+          socket.close(1011);
+        }
+      });
+      socket.addEventListener("message", (ev) => {
+        if (!stopped) handleMessage(ev?.data, handlers);
+      });
+      socket.addEventListener("error", (ev) => {
+        stats.transportErrors += 1;
+        if (!stopped) handlers.onError?.(new Error(`WS error from ${safeEndpoint}: ${safeRelayError(ev?.message ?? ev?.error ?? "error", 140)}`));
+      });
+      socket.addEventListener("close", () => {
+        if (ws === socket) ws = null;
+        resolve({ opened });
+      });
+    });
+  }
+
+  return {
+    name: `${provider}:live-ws`,
+    safeEndpoint,
+    async connect(handlers) {
+      stopped = false;
+      let attempt = 0;
+      while (!stopped) {
+        const { opened } = await openOnce(handlers);
+        if (stopped) break;
+        attempt = opened ? 1 : attempt + 1;
+        if (attempt > maxReconnects) {
+          handlers.onError?.(new Error(`WS stream to ${safeEndpoint} closed; reconnect attempts exhausted`));
+          break;
+        }
+        stats.reconnects += 1;
+        await sleepMs(Math.min(reconnectMaxMs, reconnectBaseMs * 2 ** Math.max(0, attempt - 1)), abort.signal);
+      }
+      if (typeof handlers.onEnd === "function") handlers.onEnd();
+    },
+    async disconnect() {
+      stopped = true;
+      abort.abort();
+      const socket = ws;
+      ws = null;
+      if (socket) {
+        try {
+          socket.close(1000);
+        } catch {
+          /* best effort */
+        }
+      }
+    },
+    getStats() {
+      return { ...stats, ...guards.stats, activeSubscriptions: subscriptions.size, safeEndpoint };
+    },
+  };
+}
+
+// --- Minimal protobuf wire codec for the Yellowstone geyser subset the relay uses -----------------------------------
+// Field numbers follow the public yellowstone-grpc `geyser.proto` (SubscribeRequest: accounts=1, slots=2, commitment=6,
+// ping=9; SubscribeUpdate: filters=1, account=2, slot=3, ping=6, pong=9, created_at=11; SubscribeUpdateAccount:
+// account=1, slot=2, is_startup=3; SubscribeUpdateAccountInfo: pubkey=1, lamports=2, owner=3, executable=4, rent_epoch=5,
+// data=6, write_version=7). They must be re-verified against the provider's proto during the live shadow soak; the
+// codec is injectable (`encodeRequest` / `decodeUpdate`) so a provider variant never needs a relay change.
+export const GEYSER_COMMITMENT = Object.freeze({ processed: 0, confirmed: 1, finalized: 2 });
+export const GEYSER_SUBSCRIBE_PATH = "/geyser.Geyser/Subscribe";
+const GRPC_MAX_FRAME_BYTES = 16 * 1_048_576;
+
+function pbVarint(value) {
+  let v = BigInt(value);
+  if (v < 0n) throw new RangeError("negative varint");
+  const out = [];
+  do {
+    let byte = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v > 0n) byte |= 0x80;
+    out.push(byte);
+  } while (v > 0n);
+  return Buffer.from(out);
+}
+const pbTag = (field, wire) => pbVarint((field << 3) | wire);
+const pbBytes = (field, buf) => Buffer.concat([pbTag(field, 2), pbVarint(buf.length), buf]);
+const pbString = (field, s) => pbBytes(field, Buffer.from(String(s), "utf8"));
+const pbUint = (field, v) => Buffer.concat([pbTag(field, 0), pbVarint(v)]);
+
+/** Encodes a geyser SubscribeRequest: one accounts filter (account / owner lists), optional slots filter, commitment. */
+export function encodeGeyserSubscribeRequest({ accounts = [], owners = [], slots = true, commitment = "processed", pingId = null } = {}) {
+  const parts = [];
+  if (accounts.length || owners.length) {
+    const filter = Buffer.concat([...accounts.map((a) => pbString(2, a)), ...owners.map((o) => pbString(3, o))]);
+    parts.push(pbBytes(1, Buffer.concat([pbString(1, "apex_accounts"), pbBytes(2, filter)])));
+  }
+  if (slots) parts.push(pbBytes(2, Buffer.concat([pbString(1, "apex_slots"), pbBytes(2, Buffer.alloc(0))])));
+  parts.push(pbUint(6, GEYSER_COMMITMENT[streamCommitment(commitment)]));
+  if (pingId !== null) parts.push(pbBytes(9, pbUint(1, pingId)));
+  return Buffer.concat(parts);
+}
+
+function pbRead(buf) {
+  const fields = [];
+  let i = 0;
+  const varint = () => {
+    let result = 0n;
+    let shift = 0n;
+    for (;;) {
+      if (i >= buf.length) throw new RangeError("truncated varint");
+      const byte = buf[i++];
+      result |= BigInt(byte & 0x7f) << shift;
+      if (!(byte & 0x80)) return result;
+      shift += 7n;
+      if (shift > 70n) throw new RangeError("varint too long");
+    }
+  };
+  while (i < buf.length) {
+    const key = varint();
+    const field = Number(key >> 3n);
+    const wire = Number(key & 7n);
+    if (wire === 0) fields.push({ field, wire, value: varint() });
+    else if (wire === 2) {
+      const len = Number(varint());
+      if (len < 0 || i + len > buf.length) throw new RangeError("truncated length-delimited field");
+      fields.push({ field, wire, value: buf.subarray(i, i + len) });
+      i += len;
+    } else if (wire === 1) {
+      if (i + 8 > buf.length) throw new RangeError("truncated fixed64");
+      fields.push({ field, wire, value: buf.readBigUInt64LE(i) });
+      i += 8;
+    } else if (wire === 5) {
+      if (i + 4 > buf.length) throw new RangeError("truncated fixed32");
+      fields.push({ field, wire, value: BigInt(buf.readUInt32LE(i)) });
+      i += 4;
+    } else throw new RangeError(`unsupported protobuf wire type ${wire}`);
+  }
+  return fields;
+}
+const pbFirst = (fields, n) => fields.find((f) => f.field === n)?.value;
+
+/** Decodes the geyser SubscribeUpdate subset: `{ kind: "account" | "slot" | "ping" | "other", ... }` (throws on torn bytes). */
+export function decodeGeyserSubscribeUpdate(buf) {
+  const top = pbRead(Buffer.from(buf));
+  const createdAt = pbFirst(top, 11);
+  let providerTimestampMs = null;
+  if (createdAt) {
+    const ts = pbRead(createdAt);
+    const seconds = pbFirst(ts, 1) ?? 0n;
+    const nanos = pbFirst(ts, 2) ?? 0n;
+    providerTimestampMs = Number(seconds * 1000n + nanos / 1_000_000n);
+  }
+  const account = pbFirst(top, 2);
+  if (account) {
+    const outer = pbRead(account);
+    const info = pbFirst(outer, 1);
+    if (!info) throw new RangeError("account update without account info");
+    const f = pbRead(info);
+    const pubkey = pbFirst(f, 1);
+    const owner = pbFirst(f, 3);
+    if (!Buffer.isBuffer(pubkey) || pubkey.length !== 32 || !Buffer.isBuffer(owner) || owner.length !== 32) {
+      throw new RangeError("account update with a malformed pubkey / owner");
+    }
+    return {
+      kind: "account",
+      address: base58EncodeBytes(pubkey),
+      owner: base58EncodeBytes(owner),
+      lamports: pbFirst(f, 2) ?? 0n,
+      data: Buffer.from(pbFirst(f, 6) ?? Buffer.alloc(0)),
+      writeVersion: pbFirst(f, 7) ?? null,
+      slot: pbFirst(outer, 2) ?? 0n,
+      isStartup: (pbFirst(outer, 3) ?? 0n) === 1n,
+      providerTimestampMs,
+    };
+  }
+  const slot = pbFirst(top, 3);
+  if (slot) {
+    const f = pbRead(slot);
+    return { kind: "slot", slot: pbFirst(f, 1) ?? 0n, parent: pbFirst(f, 2) ?? null, status: Number(pbFirst(f, 3) ?? 0n), providerTimestampMs };
+  }
+  if (pbFirst(top, 6) || pbFirst(top, 9)) return { kind: "ping", providerTimestampMs };
+  return { kind: "other", providerTimestampMs };
+}
+
+/** Test / tooling helper: encodes a SubscribeUpdate for an account or slot (the inverse of the decoder subset). */
+export function encodeGeyserSubscribeUpdate(update) {
+  const created = update.providerTimestampMs != null
+    ? [pbBytes(11, Buffer.concat([pbUint(1, BigInt(update.providerTimestampMs) / 1000n), pbUint(2, (BigInt(update.providerTimestampMs) % 1000n) * 1_000_000n)]))]
+    : [];
+  if (update.kind === "account") {
+    const info = Buffer.concat([
+      pbBytes(1, Buffer.from(update.pubkeyBytes)),
+      pbUint(2, update.lamports ?? 0n),
+      pbBytes(3, Buffer.from(update.ownerBytes)),
+      pbBytes(6, Buffer.from(update.data ?? Buffer.alloc(0))),
+      ...(update.writeVersion != null ? [pbUint(7, update.writeVersion)] : []),
+    ]);
+    return Buffer.concat([pbString(1, "apex_accounts"), pbBytes(2, Buffer.concat([pbBytes(1, info), pbUint(2, update.slot)])), ...created]);
+  }
+  if (update.kind === "slot") return Buffer.concat([pbString(1, "apex_slots"), pbBytes(3, pbUint(1, update.slot)), ...created]);
+  return Buffer.concat([pbBytes(6, Buffer.alloc(0)), ...created]);
+}
+
+/** gRPC length-prefixed message framing (uncompressed only). */
+export function grpcFrame(message) {
+  const head = Buffer.alloc(5);
+  head.writeUInt8(0, 0);
+  head.writeUInt32BE(message.length, 1);
+  return Buffer.concat([head, message]);
+}
+
+/** Incremental gRPC frame parser; compressed frames and frames above 16 MiB fail closed. */
+export function createGrpcFrameParser(onMessage) {
+  let buffer = Buffer.alloc(0);
+  return (chunk) => {
+    buffer = buffer.length ? Buffer.concat([buffer, chunk]) : Buffer.from(chunk);
+    while (buffer.length >= 5) {
+      const compressed = buffer.readUInt8(0);
+      const len = buffer.readUInt32BE(1);
+      if (compressed !== 0) throw new RangeError("compressed gRPC frames are not supported");
+      if (len > GRPC_MAX_FRAME_BYTES) throw new RangeError("gRPC frame exceeds 16 MiB");
+      if (buffer.length < 5 + len) break;
+      const msg = buffer.subarray(5, 5 + len);
+      buffer = buffer.subarray(5 + len);
+      onMessage(msg);
+    }
+  };
+}
+
+/**
+ * Live Yellowstone / LaserStream gRPC transport over `node:http2` (no npm deps, no protobuf runtime). Opens one
+ * bidirectional `geyser.Geyser/Subscribe` stream, writes the framed SubscribeRequest, and decodes account / slot updates
+ * through the same guards as the WS transport (monotonic slots, Drift dropped). `x-token` goes only in the request
+ * header and never in an error or status. https only (h2c only on loopback). Injectable `http2Impl` and codec.
+ */
+export function createYellowstoneGrpcTransport({
+  endpoint,
+  xToken = null,
+  accounts = [],
+  owners = [],
+  subscribeSlots = true,
+  commitment = "processed",
+  provider = "yellowstone",
+  http2Impl = http2,
+  path: grpcPath = GEYSER_SUBSCRIBE_PATH,
+  pingIntervalMs = 10_000,
+  encodeRequest = encodeGeyserSubscribeRequest,
+  decodeUpdate = decodeGeyserSubscribeUpdate,
+  maxReconnects = 5,
+  reconnectBaseMs = 250,
+  reconnectMaxMs = 5_000,
+  nowFn = () => Date.now(),
+} = {}) {
+  const url = validateStreamEndpoint(endpoint, { secure: "https:", plain: "http:" });
+  const accountKeys = validateSubscriptionKeys(accounts, "accounts");
+  const ownerKeys = validateSubscriptionKeys(owners, "owners");
+  const level = streamCommitment(commitment);
+  const safeEndpoint = redactEndpoint(url.href);
+  const guards = createStreamGuards(nowFn);
+  const stats = { connects: 0, reconnects: 0, transportErrors: 0, grpcStatusErrors: 0, pings: 0 };
+  let stopped = false;
+  let session = null;
+  let stream = null;
+  const abort = new AbortController();
+
+  function openOnce(handlers) {
+    return new Promise((resolve) => {
+      let opened = false;
+      let pinger = null;
+      const finish = () => {
+        if (pinger) clearInterval(pinger);
+        pinger = null;
+        try {
+          stream?.close?.();
+        } catch {
+          /* best effort */
+        }
+        try {
+          session?.close?.();
+        } catch {
+          /* best effort */
+        }
+        stream = null;
+        session = null;
+        resolve({ opened });
+      };
+      try {
+        session = http2Impl.connect(url.origin);
+      } catch (err) {
+        stats.transportErrors += 1;
+        handlers.onError?.(new Error(`gRPC connect failed for ${safeEndpoint}: ${safeRelayError(err, 140)}`));
+        resolve({ opened: false });
+        return;
+      }
+      session.on("error", (err) => {
+        stats.transportErrors += 1;
+        if (!stopped) handlers.onError?.(new Error(`gRPC session error from ${safeEndpoint}: ${safeRelayError(err, 140)}`));
+      });
+      const headers = {
+        ":method": "POST",
+        ":path": grpcPath,
+        "content-type": "application/grpc",
+        te: "trailers",
+        ...(xToken ? { "x-token": xToken } : {}),
+      };
+      stream = session.request(headers, { endStream: false });
+      const parse = createGrpcFrameParser((msg) => {
+        let update;
+        try {
+          update = decodeUpdate(msg);
+        } catch {
+          guards.stats.malformedDropped += 1;
+          return;
+        }
+        guards.stats.messages += 1;
+        if (update.kind === "account") {
+          const acct = {
+            address: update.address,
+            owner: update.owner,
+            slot: update.slot,
+            lamports: update.lamports,
+            data: update.data,
+            ...(update.writeVersion !== null && update.writeVersion !== undefined ? { writeVersion: update.writeVersion } : {}),
+            receivedAtMs: nowFn(),
+            ...(update.providerTimestampMs !== null ? { providerTimestampMs: update.providerTimestampMs } : {}),
+          };
+          if (guards.admitAccount(acct)) handlers.onAccount(acct);
+        } else if (update.kind === "slot") {
+          if (guards.admitHeartbeat(update.slot)) {
+            handlers.onHeartbeat({ slot: update.slot, receivedAtMs: nowFn(), providerTimestampMs: update.providerTimestampMs ?? undefined });
+          }
+        }
+      });
+      stream.on("response", (h) => {
+        const status = Number(h[":status"]);
+        const ctype = String(h["content-type"] ?? "");
+        if (status !== 200 || !ctype.startsWith("application/grpc")) {
+          stats.grpcStatusErrors += 1;
+          handlers.onError?.(new Error(`gRPC stream refused by ${safeEndpoint} (HTTP ${status})`));
+          finish();
+          return;
+        }
+        opened = true;
+        stats.connects += 1;
+      });
+      stream.on("trailers", (t) => {
+        const code = Number(t["grpc-status"] ?? 0);
+        if (code !== 0 && !stopped) {
+          stats.grpcStatusErrors += 1;
+          handlers.onError?.(new Error(`gRPC status ${code} from ${safeEndpoint}: ${safeRelayError(String(t["grpc-message"] ?? ""), 120)}`));
+        }
+      });
+      stream.on("data", (chunk) => {
+        if (stopped) return;
+        try {
+          parse(chunk);
+        } catch (err) {
+          guards.stats.malformedDropped += 1;
+          handlers.onError?.(new Error(`gRPC framing error from ${safeEndpoint}: ${safeRelayError(err, 120)}`));
+          finish();
+        }
+      });
+      stream.on("error", (err) => {
+        stats.transportErrors += 1;
+        if (!stopped) handlers.onError?.(new Error(`gRPC stream error from ${safeEndpoint}: ${safeRelayError(err, 140)}`));
+      });
+      // The request side of the bidi stream stays open for pings, so the server ending its side (`end`) must finish the
+      // attempt too; waiting for `close` alone would hang forever on a half-closed stream.
+      stream.on("end", finish);
+      stream.on("close", finish);
+      try {
+        stream.write(grpcFrame(encodeRequest({ accounts: accountKeys, owners: ownerKeys, slots: subscribeSlots, commitment: level })));
+      } catch (err) {
+        handlers.onError?.(new Error(`gRPC subscribe failed: ${safeRelayError(err, 140)}`));
+        finish();
+        return;
+      }
+      if (pingIntervalMs > 0) {
+        let pingId = 0;
+        pinger = setInterval(() => {
+          try {
+            stream?.write(grpcFrame(encodeRequest({ accounts: accountKeys, owners: ownerKeys, slots: subscribeSlots, commitment: level, pingId: ++pingId })));
+            stats.pings += 1;
+          } catch {
+            /* stream closing */
+          }
+        }, pingIntervalMs);
+        pinger.unref?.();
+      }
+    });
+  }
+
+  return {
+    name: `${provider}:live-grpc`,
+    safeEndpoint,
+    async connect(handlers) {
+      stopped = false;
+      let attempt = 0;
+      while (!stopped) {
+        const { opened } = await openOnce(handlers);
+        if (stopped) break;
+        attempt = opened ? 1 : attempt + 1;
+        if (attempt > maxReconnects) {
+          handlers.onError?.(new Error(`gRPC stream to ${safeEndpoint} closed; reconnect attempts exhausted`));
+          break;
+        }
+        stats.reconnects += 1;
+        await sleepMs(Math.min(reconnectMaxMs, reconnectBaseMs * 2 ** Math.max(0, attempt - 1)), abort.signal);
+      }
+      if (typeof handlers.onEnd === "function") handlers.onEnd();
+    },
+    async disconnect() {
+      stopped = true;
+      abort.abort();
+      try {
+        stream?.close?.();
+      } catch {
+        /* best effort */
+      }
+      try {
+        session?.close?.();
+      } catch {
+        /* best effort */
+      }
+    },
+    getStats() {
+      return { ...stats, ...guards.stats, safeEndpoint };
+    },
+  };
+}
+
 /**
  * Injectable LaserStream / Yellowstone gRPC stream transport wrapper.
  * Never logs or exposes `xToken` / `apiKey` or endpoint query/path tokens in errors or status.
+ * Without a `streamFactory` it delegates to the built-in live transports: `wss://` / loopback `ws://` endpoints use
+ * `createSolanaWsTransport`, `https://` / loopback `http://` endpoints use `createYellowstoneGrpcTransport`.
  */
 export function createYellowstoneStreamTransport({
   endpoint,
@@ -1399,9 +2620,23 @@ export function createYellowstoneStreamTransport({
   provider = "helius-laserstream",
   subscribeRequest = null,
   streamFactory,
+  ...liveOptions
 } = {}) {
   if (typeof streamFactory !== "function") {
-    throw new TypeError("createYellowstoneStreamTransport requires an injectable streamFactory");
+    let scheme = "";
+    try {
+      scheme = new URL(String(endpoint)).protocol;
+    } catch {
+      throw new TypeError("createYellowstoneStreamTransport requires an injectable streamFactory or a valid live endpoint");
+    }
+    const subs = subscribeRequest && typeof subscribeRequest === "object" ? subscribeRequest : {};
+    if (scheme === "wss:" || scheme === "ws:") {
+      return createSolanaWsTransport({ endpoint, xToken, provider, ...subs, ...liveOptions });
+    }
+    if (scheme === "https:" || scheme === "http:") {
+      return createYellowstoneGrpcTransport({ endpoint, xToken, provider, ...subs, ...liveOptions });
+    }
+    throw new TypeError("createYellowstoneStreamTransport: endpoint must be wss:// (PubSub) or https:// (gRPC)");
   }
   const safeEndpoint = redactEndpoint(endpoint);
   let activeStream = null;
@@ -1486,6 +2721,10 @@ export class SolanaLaserstreamRelay {
     env = process.env,
     persistStatus = false,
     onEvent = null,
+    eventBus = null,
+    eventBusCapacity = 8_192,
+    feedDurability = FEED_DURABILITY.ASYNC_BATCHED,
+    tapeFlushIntervalMs = 25,
   } = {}) {
     // Hard fail-closed disarmed guard BEFORE any I/O or subscription setup
     enforceRelayDisarmed(env);
@@ -1515,7 +2754,17 @@ export class SolanaLaserstreamRelay {
     this.maxDepthSamples = maxDepthSamples;
 
     this.cache = cache ?? new SharedAccountStateCache({ nowFn });
-    this.memeEmitter = new MemeFeedEmitter({ feedPath: memeFeedPath, defaultProvider: this.provider });
+    this.memeEmitter = new MemeFeedEmitter({
+      feedPath: memeFeedPath,
+      defaultProvider: this.provider,
+      durability: feedDurability,
+      tapeFlushIntervalMs,
+    });
+    // In-process ring-buffer fan-out (always on, zero I/O); loopback NDJSON only when a server is attached.
+    this.eventBus = eventBus ?? createLowLatencyEventBus({ capacity: eventBusCapacity });
+    this._ownsEventBus = !eventBus;
+    this._busServers = [];
+    this._logsSeen = 0;
 
     this.state = "INIT";
     this.startedAtMs = null;
@@ -1549,7 +2798,26 @@ export class SolanaLaserstreamRelay {
       memeSubscriberErrors: 0,
       driftDroppedTotal: 0,
       transportErrors: 0,
+      busPublished: 0,
+      busErrors: 0,
     };
+  }
+
+  _publish(topic, payload, options) {
+    try {
+      this.eventBus.publish(topic, payload, options);
+      this._fanOut.busPublished++;
+    } catch (err) {
+      this._fanOut.busErrors++;
+      this._emitEvent("EVENT_BUS_ERROR", { error: safeRelayError(err, 160) });
+    }
+  }
+
+  /** Serves this relay's event bus as loopback NDJSON (127.0.0.1 / ::1 TCP or a local socket). */
+  async attachEventBusServer(options = {}) {
+    const server = await this.eventBus.attachLoopbackServer({ ...options, env: this.env });
+    this._busServers.push(server);
+    return server;
   }
 
   get currentQueueDepth() {
@@ -1662,7 +2930,27 @@ export class SolanaLaserstreamRelay {
       void this._triggerHalt(halt.reason, halt.error);
       return { ok: false, reason: halt.reason };
     }
-    return this.cache.recordHeartbeat(heartbeat);
+    const res = this.cache.recordHeartbeat(heartbeat);
+    if (res && res.ok !== false) this._publish(BUS_TOPICS.HEARTBEAT, { slot: heartbeat?.slot ?? null, receivedAtMs: heartbeat?.receivedAtMs ?? null });
+    return res;
+  }
+
+  /** Read-only program log notification (live WS `logsSubscribe`): Drift dropped, everything else fanned out on the bus. */
+  recordLogs(event) {
+    const halt = this.checkGlobalHalt({ force: false });
+    if (halt.halted) {
+      void this._triggerHalt(halt.reason, halt.error);
+      return { ok: false, reason: halt.reason };
+    }
+    if (!event || typeof event !== "object") return { ok: false, reason: "INVALID_LOGS_EVENT" };
+    const logs = Array.isArray(event.logs) ? event.logs : [];
+    if (isBlockedProtocol(event.mention) || logs.some((l) => String(l).includes(DRIFT_PROGRAM_ID))) {
+      this._fanOut.driftDroppedTotal++;
+      return { ok: false, blocked: true, reason: "BLOCKED_PROTOCOL_DRIFT" };
+    }
+    this._logsSeen++;
+    this._publish(BUS_TOPICS.LOGS, event);
+    return { ok: true };
   }
 
   /**
@@ -1832,6 +3120,7 @@ export class SolanaLaserstreamRelay {
       decoded: entry.decoded,
     });
 
+    this._publish(BUS_TOPICS.SOL_DELTA, delta);
     for (const sub of this._solSubscribers) {
       if (sub.categories && !sub.categories.has(entry.category)) continue;
       if (sub.venues && !sub.venues.has(entry.venue)) continue;
@@ -1872,6 +3161,7 @@ export class SolanaLaserstreamRelay {
     }
 
     this._fanOut.memeFramesEmitted++;
+    this._publish(BUS_TOPICS.MEME_FRAME, res.frame, { line: res.line });
     for (const handler of this._memeSubscribers) {
       try {
         handler(res.frame, res.line);
@@ -1902,6 +3192,12 @@ export class SolanaLaserstreamRelay {
       } catch {
         /* best effort disconnect */
       }
+    }
+    // Frames accepted before the halt stay durable: flush the tape (never drop accepted lines).
+    try {
+      await this.memeEmitter.flush();
+    } catch (err) {
+      this._emitEvent("TAPE_FLUSH_ERROR", { error: safeRelayError(err, 160) });
     }
     this._emitEvent("GLOBAL_HALT_SHUTDOWN", { reason, error });
     this._writeStatusIfEnabled();
@@ -1943,6 +3239,9 @@ export class SolanaLaserstreamRelay {
         onHeartbeat: (hb) => {
           this.recordHeartbeat(hb);
         },
+        onLogs: (ev) => {
+          this.recordLogs(ev);
+        },
         onError: (err) => {
           this._fanOut.transportErrors++;
           this._emitEvent("TRANSPORT_ERROR", { error: safeRelayError(err, 220) });
@@ -1978,6 +3277,21 @@ export class SolanaLaserstreamRelay {
       this.state = "STOPPED";
       this.stoppedAtMs = this.nowFn();
     }
+    try {
+      await this.memeEmitter.close();
+    } catch (err) {
+      this.tapeError = safeRelayError(err, 160);
+      this._emitEvent("TAPE_FLUSH_ERROR", { error: this.tapeError });
+    }
+    while (this._busServers.length) {
+      const server = this._busServers.pop();
+      try {
+        await server.close();
+      } catch {
+        /* best effort */
+      }
+    }
+    if (this._ownsEventBus) await this.eventBus.close();
     this._emitEvent("RELAY_STOPPED", { reason });
     this._writeStatusIfEnabled();
     return this.getStatus();
@@ -2018,7 +3332,11 @@ export class SolanaLaserstreamRelay {
         memeSubscribers: this._memeSubscribers.size,
         ...this._fanOut,
         memeFeed: this.memeEmitter.getStats(),
+        logsSeen: this._logsSeen,
       },
+      eventBus: this.eventBus.getStats(),
+      ...(this.tapeError ? { tapeError: this.tapeError } : {}),
+      ...(this.transport && typeof this.transport.getStats === "function" ? { transport: this.transport.getStats() } : {}),
       memory: {
         rssBytes,
         rssMb: Number((rssBytes / (1024 * 1024)).toFixed(2)),
@@ -2111,6 +3429,19 @@ export function buildSampleRelayFrames(baseSlot = 310_000_100n, epochMs = 1_800_
 // ------------------------------------------------------------------------------------------------------------------
 // CLI Entrypoint
 // ------------------------------------------------------------------------------------------------------------------
+export const RELAY_MODES = Object.freeze(["replay", "sample", "live-ws", "live-grpc"]);
+export const DEFAULT_ENDPOINT_ENV = "SOL_RELAY_ENDPOINT";
+export const DEFAULT_X_TOKEN_ENV = "SOL_RELAY_X_TOKEN";
+const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
+
+function splitKeys(raw, flag) {
+  if (!raw) throw new RangeError(`${flag} requires a comma-separated list`);
+  return String(raw)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 export function parseRelayCliArgs(argv = []) {
   const opts = {
     once: false,
@@ -2120,6 +3451,24 @@ export function parseRelayCliArgs(argv = []) {
     stateDir: null,
     memeFeed: null,
     help: false,
+    mode: "replay",
+    endpoint: null,
+    endpointEnv: DEFAULT_ENDPOINT_ENV,
+    xTokenEnv: DEFAULT_X_TOKEN_ENV,
+    accounts: [],
+    programs: [],
+    logsMentions: [],
+    commitment: "processed",
+    durationSec: null,
+    eventBusPort: null,
+    eventBusSocket: null,
+    feedDurability: FEED_DURABILITY.ASYNC_BATCHED,
+    tapeFlushMs: 25,
+  };
+  const value = (i, flag) => {
+    const v = argv[i];
+    if (v === undefined || v === null || String(v).startsWith("--")) throw new RangeError(`${flag} requires a value`);
+    return String(v);
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = String(argv[i]);
@@ -2127,60 +3476,168 @@ export function parseRelayCliArgs(argv = []) {
     else if (arg === "--sample") {
       opts.sample = true;
       opts.once = true;
+      opts.mode = "sample";
     } else if (arg === "--json") opts.json = true;
     else if (arg === "--help" || arg === "-h") opts.help = true;
-    else if (arg === "--root") {
-      const v = argv[++i];
-      if (!v) throw new RangeError("--root requires a directory");
-      opts.root = path.resolve(v);
-    } else if (arg === "--state-dir") {
-      const v = argv[++i];
-      if (!v) throw new RangeError("--state-dir requires a directory");
-      opts.stateDir = path.resolve(v);
-    } else if (arg === "--meme-feed") {
-      const v = argv[++i];
-      if (!v) throw new RangeError("--meme-feed requires a file path");
-      opts.memeFeed = path.resolve(v);
+    else if (arg === "--root") opts.root = path.resolve(value(++i, "--root"));
+    else if (arg === "--state-dir") opts.stateDir = path.resolve(value(++i, "--state-dir"));
+    else if (arg === "--meme-feed") opts.memeFeed = path.resolve(value(++i, "--meme-feed"));
+    else if (arg === "--mode") {
+      const m = value(++i, "--mode");
+      if (!RELAY_MODES.includes(m)) throw new RangeError(`--mode must be one of ${RELAY_MODES.join(", ")}`);
+      opts.mode = m;
+      if (m === "sample") {
+        opts.sample = true;
+        opts.once = true;
+      }
+    } else if (arg === "--endpoint") opts.endpoint = value(++i, "--endpoint");
+    else if (arg === "--endpoint-env" || arg === "--x-token-env") {
+      const name = value(++i, arg);
+      if (!ENV_NAME_RE.test(name)) throw new RangeError(`${arg} must name an environment variable`);
+      if (arg === "--endpoint-env") opts.endpointEnv = name;
+      else opts.xTokenEnv = name;
+    } else if (arg === "--accounts") opts.accounts = splitKeys(value(++i, arg), arg);
+    else if (arg === "--programs") opts.programs = splitKeys(value(++i, arg), arg);
+    else if (arg === "--logs-mentions") opts.logsMentions = splitKeys(value(++i, arg), arg);
+    else if (arg === "--commitment") {
+      const c = value(++i, arg);
+      if (!STREAM_COMMITMENTS.has(c)) throw new RangeError("--commitment must be processed, confirmed or finalized");
+      opts.commitment = c;
+    } else if (arg === "--duration-sec") {
+      const n = Number(value(++i, arg));
+      if (!Number.isFinite(n) || n <= 0 || n > 86_400) throw new RangeError("--duration-sec must be in (0, 86400]");
+      opts.durationSec = n;
+    } else if (arg === "--event-bus-port") {
+      const n = Number(value(++i, arg));
+      if (!Number.isSafeInteger(n) || n < 0 || n > 65_535) throw new RangeError("--event-bus-port must be 0-65535");
+      opts.eventBusPort = n;
+    } else if (arg === "--event-bus-socket") opts.eventBusSocket = value(++i, arg);
+    else if (arg === "--feed-durability") {
+      const d = value(++i, arg);
+      if (d !== FEED_DURABILITY.ASYNC_BATCHED && d !== FEED_DURABILITY.SYNC_FSYNC) {
+        throw new RangeError(`--feed-durability must be ${FEED_DURABILITY.ASYNC_BATCHED} or ${FEED_DURABILITY.SYNC_FSYNC}`);
+      }
+      opts.feedDurability = d;
+    } else if (arg === "--tape-flush-ms") {
+      const n = Number(value(++i, arg));
+      if (!Number.isSafeInteger(n) || n < 1 || n > 60_000) throw new RangeError("--tape-flush-ms must be 1-60000");
+      opts.tapeFlushMs = n;
     } else {
       throw new RangeError(`Unknown option: ${redactRelaySecrets(arg).slice(0, 64)}`);
     }
   }
+  if (opts.eventBusPort !== null && opts.eventBusSocket !== null) {
+    throw new RangeError("use one of --event-bus-port or --event-bus-socket");
+  }
+  if (opts.mode.startsWith("live-") && opts.sample) throw new RangeError("--sample cannot be combined with a live mode");
   return opts;
 }
 
-export async function main(argv = process.argv.slice(2), env = process.env) {
+export const RELAY_USAGE =
+  "Usage: node deploy/solana_laserstream_relay.mjs [--sample | --mode replay|sample|live-ws|live-grpc] [--once]\n" +
+  "       [--endpoint-env NAME (default SOL_RELAY_ENDPOINT) | --endpoint URL] [--x-token-env NAME (default SOL_RELAY_X_TOKEN)]\n" +
+  "       [--accounts K1,K2] [--programs P1,P2] [--logs-mentions K1] [--commitment processed|confirmed|finalized]\n" +
+  "       [--duration-sec N] [--event-bus-port N | --event-bus-socket PATH] [--meme-feed FILE]\n" +
+  "       [--feed-durability async-batched|sync-fsync] [--tape-flush-ms N] [--root DIR] [--state-dir DIR] [--json]\n" +
+  "Live modes are read-only and disarmed (SOL_RELAY_LIVE_ARMED / SOL_JITO_LIVE_ARMED / MEME_JITO_LIVE_ARMED must be 0).\n" +
+  "Prefer --endpoint-env over --endpoint so provider tokens never appear in the process list.\n";
+
+/** Builds the transport for a parsed CLI (`transportFactory` lets tests inject a fake live transport). */
+export function buildRelayTransport(opts, env = process.env, { transportFactory = null } = {}) {
+  if (!opts.mode.startsWith("live-")) {
+    return createReplayTransport({ frames: opts.sample ? buildSampleRelayFrames() : [] });
+  }
+  const endpoint = opts.endpoint ?? env?.[opts.endpointEnv] ?? null;
+  if (!endpoint) throw new RangeError(`live mode needs an endpoint (set ${opts.endpointEnv} or pass --endpoint)`);
+  const xToken = env?.[opts.xTokenEnv] ? String(env[opts.xTokenEnv]) : null;
+  if (typeof transportFactory === "function") return transportFactory({ mode: opts.mode, endpoint, xToken, opts });
+  if (opts.mode === "live-ws") {
+    return createSolanaWsTransport({
+      endpoint,
+      xToken,
+      accounts: opts.accounts,
+      programs: opts.programs,
+      logsMentions: opts.logsMentions,
+      commitment: opts.commitment,
+    });
+  }
+  return createYellowstoneGrpcTransport({
+    endpoint,
+    xToken,
+    accounts: opts.accounts,
+    owners: opts.programs,
+    commitment: opts.commitment,
+  });
+}
+
+export async function main(argv = process.argv.slice(2), env = process.env, deps = {}) {
+  const stdout = deps.stdout ?? process.stdout;
   let opts;
+  let transport;
   try {
+    // Disarmed guard FIRST: a non-"0" arming flag exits 2 before any argument parsing, network or disk I/O.
     enforceRelayDisarmed(env);
     opts = parseRelayCliArgs(argv);
+    if (opts.help) {
+      stdout.write(RELAY_USAGE);
+      return EXIT.OK;
+    }
+    transport = buildRelayTransport(opts, env, deps);
   } catch (err) {
     process.stderr.write(`[solana_laserstream_relay] ${safeRelayError(err, 220)}\n`);
     return EXIT.USAGE;
   }
 
-  if (opts.help) {
-    process.stdout.write(
-      "Usage: node deploy/solana_laserstream_relay.mjs [--sample] [--once] [--root DIR] [--state-dir DIR] [--meme-feed FILE] [--json]\n",
-    );
-    return EXIT.OK;
-  }
-
-  const frames = opts.sample ? buildSampleRelayFrames() : [];
-  const transport = createReplayTransport({ frames });
   const relay = new SolanaLaserstreamRelay({
     root: opts.root,
     relayStateDir: opts.stateDir,
     memeFeedPath: opts.memeFeed,
+    provider: opts.mode === "live-grpc" ? "yellowstone" : "helius-laserstream",
+    endpoint: opts.mode.startsWith("live-") ? (opts.endpoint ?? env?.[opts.endpointEnv] ?? null) : null,
     transport,
     env,
     persistStatus: Boolean(opts.stateDir),
+    feedDurability: opts.feedDurability,
+    tapeFlushIntervalMs: opts.tapeFlushMs,
   });
 
-  const startRes = await relay.start();
-  const status = await relay.stop(startRes.halted ? "global_halt" : "once_complete");
-  if (opts.json || opts.once) {
-    process.stdout.write(`${serializeJsonSafe(status, opts.json ? 0 : 2)}\n`);
+  if (opts.eventBusPort !== null || opts.eventBusSocket !== null) {
+    try {
+      const server = await relay.attachEventBusServer(
+        opts.eventBusSocket !== null ? { socketPath: opts.eventBusSocket } : { port: opts.eventBusPort },
+      );
+      process.stderr.write(`[solana_laserstream_relay] event bus on ${JSON.stringify(server.address)}\n`);
+    } catch (err) {
+      process.stderr.write(`[solana_laserstream_relay] ${safeRelayError(err, 220)}\n`);
+      await relay.stop("event_bus_failed");
+      return EXIT.FAILED;
+    }
   }
+
+  let durationTimer = null;
+  const signals = [];
+  const stopWith = (reason) => {
+    void relay.stop(reason);
+  };
+  if (opts.durationSec !== null) {
+    durationTimer = setTimeout(() => stopWith("duration_elapsed"), Math.round(opts.durationSec * 1000));
+  }
+  if (opts.mode.startsWith("live-")) {
+    for (const sig of ["SIGINT", "SIGTERM"]) {
+      const h = () => stopWith(sig.toLowerCase());
+      process.once(sig, h);
+      signals.push([sig, h]);
+    }
+  }
+
+  const startRes = await relay.start();
+  if (durationTimer) clearTimeout(durationTimer);
+  for (const [sig, h] of signals) process.removeListener(sig, h);
+  const status = await relay.stop(startRes.halted ? "global_halt" : opts.mode.startsWith("live-") ? "stream_ended" : "once_complete");
+  if (opts.json || opts.once || opts.mode.startsWith("live-")) {
+    stdout.write(`${serializeJsonSafe(status, opts.json ? 0 : 2)}\n`);
+  }
+  if (startRes.exitCode === EXIT.OK && status.tapeError) return EXIT.FAILED;
   return startRes.exitCode;
 }
 

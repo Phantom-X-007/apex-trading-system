@@ -11,6 +11,8 @@
  *
  * ZERO EXTERNAL RUNTIME DEPENDENCIES: Node 20+/22 ESM built-ins only.
  */
+import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -53,7 +55,10 @@ import {
   FN_SLOT0,
   FN_WOOFI_QUERY_SWAP,
   PRECOMPILE_ADDRESSES,
+  createHyperEvmWsNewHeadsTrigger,
+  parseWsNewHeadNotification,
   readCoreAndPoolsSnapshot,
+  validateHyperEvmWsUrl,
   wadPriceToSqrtPriceX96,
   wadToPerpRawPx,
   wadToSpotRawPx,
@@ -95,6 +100,100 @@ import {
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLL_MS = 1_000;
 const REALERT_EVERY_CYCLES = 20;
+export const TRACK2_COREWRITER_ATOMIC_STATUS = "BLOCKED_ASYNC_SETTLEMENT";
+export const PGA_ADVISORY_SCHEMA = "apex.pga_gas_optimizer.fee_advisory.v1";
+export const DEFAULT_PGA_ADVISORY_PATH = path.resolve(MODULE_DIR, "..", "state", "paper", "pga_gas_optimizer", "fee_advisory.json");
+
+function sortJsonKeys(x) {
+  if (Array.isArray(x)) return x.map(sortJsonKeys);
+  if (x && typeof x === "object") {
+    return Object.fromEntries(Object.keys(x).sort().map((k) => [k, sortJsonKeys(x[k])]));
+  }
+  return x;
+}
+
+function parseNonNegBigInt(val) {
+  if (typeof val === "bigint" && val >= 0n) return val;
+  if (typeof val === "string" && /^(0|[1-9][0-9]{0,77})$/.test(val)) return BigInt(val);
+  if (typeof val === "number" && Number.isSafeInteger(val) && val >= 0) return BigInt(val);
+  return null;
+}
+
+function verifyPgaAdvisorySeal(adv) {
+  if (!adv || typeof adv !== "object" || typeof adv.sha256 !== "string") return false;
+  const { sha256, ...body } = adv;
+  if (!/^[0-9a-fA-F]{64}$/.test(sha256)) return false;
+  const want = crypto.createHash("sha256").update(JSON.stringify(sortJsonKeys(body))).digest();
+  const got = Buffer.from(sha256, "hex");
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
+
+/**
+ * Optional, fail-closed reader for `pga_gas_optimizer/fee_advisory.json` (HyperEVM chainId=999).
+ * Verifies schema, disarmed flags, canonical SHA-256 seal, HALT state, mode, and TTL before
+ * returning exact `BigInt` wei fee bounds. Never throws on missing/stale/corrupt files.
+ */
+export function readPgaFeeAdvisory({
+  filePath = DEFAULT_PGA_ADVISORY_PATH,
+  chainId = Number(HYPEREVM_CHAIN_ID),
+  nowMs = Date.now(),
+  requireLive = true,
+  verifySeal = true,
+  fsImpl = fs,
+} = {}) {
+  const fail = (reason, extra = {}) => ({ ok: false, reason, chainId: chainId ?? null, ...extra });
+  if (!filePath || typeof filePath !== "string") return fail("ADVISORY_PATH_MISSING");
+  let text;
+  try {
+    text = fsImpl.readFileSync(filePath, "utf8");
+  } catch (err) {
+    return fail(err && err.code === "ENOENT" ? "ADVISORY_NOT_FOUND" : "ADVISORY_UNREADABLE");
+  }
+  let adv;
+  try {
+    adv = JSON.parse(text);
+  } catch {
+    return fail("ADVISORY_INVALID_JSON");
+  }
+  if (!adv || typeof adv !== "object" || Array.isArray(adv)) return fail("ADVISORY_MALFORMED");
+  if (adv.schema !== PGA_ADVISORY_SCHEMA) return fail("ADVISORY_SCHEMA_MISMATCH");
+  if (adv.armed !== false || adv.liveOrderCapable !== false) return fail("ADVISORY_DISARMED_INVARIANT_VIOLATED");
+  if (verifySeal && !verifyPgaAdvisorySeal(adv)) return fail("ADVISORY_SHA256_MISMATCH");
+  if (adv.halted === true) return fail("ADVISORY_HALTED", { haltFile: adv.haltFile ?? null });
+  if (requireLive && adv.mode !== "live") return fail("ADVISORY_NOT_LIVE", { mode: adv.mode ?? null });
+  if (typeof adv.validUntilMs !== "number" || !Number.isFinite(adv.validUntilMs) || nowMs > adv.validUntilMs) {
+    return fail("ADVISORY_EXPIRED", { validUntilMs: adv.validUntilMs ?? null });
+  }
+  const key = String(chainId);
+  const fast = adv.fleetFastRead?.chains?.[key] ?? null;
+  const full = adv.chains?.[key] ?? null;
+  if (!fast && !full) return fail("ADVISORY_CHAIN_MISSING");
+  if (fast && fast.status !== "OK") return fail("ADVISORY_CHAIN_NO_ADVICE", { error: fast.error ?? null });
+  if (!fast && full && full.status !== "OK") return fail("ADVISORY_CHAIN_NO_ADVICE", { error: full.error ?? null });
+
+  const gasWar = Boolean(fast?.gasWar ?? full?.gasWarAnyTier ?? false);
+  const bidTier = !fast && Array.isArray(full?.tiers) ? full.tiers.find((t) => t.decision === "BID") ?? null : null;
+  const maxPriorityFeePerGasWei = parseNonNegBigInt(fast?.recommendedPriorityFeeWei ?? bidTier?.maxPriorityFeePerGasWei);
+  const maxFeePerGasWei = parseNonNegBigInt(fast?.recommendedMaxFeePerGasWei ?? bidTier?.maxFeePerGasWei);
+  const nextBaseFeeWei = parseNonNegBigInt(fast?.nextBaseFeeWei ?? full?.head?.nextBaseFeeWei);
+  const blockNumber = parseNonNegBigInt(fast?.blockNumber ?? full?.head?.blockNumber);
+  const decision = fast?.decision ?? (gasWar ? "BACKOFF_GAS_WAR" : maxPriorityFeePerGasWei !== null ? "BID" : "NO_BID_TIER");
+
+  return {
+    ok: true,
+    reason: null,
+    chainId: Number(chainId),
+    schema: adv.schema,
+    generatedAtMs: adv.generatedAtMs ?? null,
+    validUntilMs: adv.validUntilMs,
+    blockNumber,
+    nextBaseFeeWei,
+    maxPriorityFeePerGasWei,
+    maxFeePerGasWei,
+    gasWar,
+    decision,
+  };
+}
 
 export const HELP = `APEX Wave 20-B HyperCore <-> HyperEVM Precompile Read & Cross-Pool Lag Arb Radar (DRY RUN ONLY)
 
@@ -185,6 +284,10 @@ export function buildConfig(env = process.env, args = {}) {
       : DEFAULT_STATE_DIR;
 
   const rpcUrls = splitList(env.HYPERCORE_ARB_RPC_URLS);
+  const wsUrls = splitList(env.HYPERCORE_ARB_WS_URLS).map((u) => validateHyperEvmWsUrl(u).url);
+  const pgaAdvisoryPath = env.HYPERCORE_ARB_PGA_ADVISORY_FILE
+    ? path.resolve(env.HYPERCORE_ARB_PGA_ADVISORY_FILE)
+    : null;
   const precompileAddresses = {
     markPx: env.HYPERCORE_ARB_PRECOMPILE_MARK_PX
       ? reqAddress("HYPERCORE_ARB_PRECOMPILE_MARK_PX", env.HYPERCORE_ARB_PRECOMPILE_MARK_PX)
@@ -259,6 +362,8 @@ export function buildConfig(env = process.env, args = {}) {
   return {
     stateDir,
     rpcUrls,
+    wsUrls,
+    pgaAdvisoryPath,
     multicallAddress: env.HYPERCORE_ARB_MULTICALL3_ADDRESS
       ? reqAddress("HYPERCORE_ARB_MULTICALL3_ADDRESS", env.HYPERCORE_ARB_MULTICALL3_ADDRESS)
       : MULTICALL3_ADDRESS,
@@ -530,6 +635,9 @@ export function evaluateDislocationWithCoreWriterBuffer(params = {}) {
     liveArmed: false,
     broadcastCapable: BROADCAST_CAPABLE,
     bufferSchema: COREWRITER_BUFFER_SCHEMA,
+    track2AtomicStatus: TRACK2_COREWRITER_ATOMIC_STATUS,
+    zeroDirectionalRiskAtomic: false,
+    coreWriterBlockReason: "COREWRITER_DELAYED_ASYNC_SETTLEMENT_DIRECTIONAL_RISK",
   };
 }
 
@@ -543,12 +651,27 @@ export {
   DEFAULT_SIGMA_1D_BP,
   DEFAULT_BUFFER_Z_SCALE100,
   computeAdverseMoveBuffer,
+  createHyperEvmWsNewHeadsTrigger,
+  parseWsNewHeadNotification,
+  validateHyperEvmWsUrl,
 };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Single Scan Cycle & Atomic Persistence
 // ---------------------------------------------------------------------------------------------------------------
-export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAlerts, say }) {
+export async function runCycle({
+  cfg,
+  now,
+  cycle,
+  sample,
+  breaker,
+  rpc,
+  lastAlerts,
+  say,
+  wsHead = null,
+  pgaAdvisoryPath = null,
+  fsImpl = fs,
+}) {
   const nowMs = now();
   const statusFile = path.join(cfg.stateDir, sample ? "keeper_status.sample.json" : "keeper_status.json");
   const eventsFile = path.join(cfg.stateDir, "events.jsonl");
@@ -563,6 +686,7 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
     broadcastCapable: BROADCAST_CAPABLE,
     activeEndpoint: rpc?.activeEndpoint ?? null,
     endpoints: rpc?.endpoints ?? [],
+    triggerSource: wsHead ? "ws_newHeads" : "http_poll",
   };
 
   // Fail-closed HALT file & circuit breaker check BEFORE any RPC reads
@@ -588,13 +712,48 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
     throw new SafetyError("RPC_NO_ENDPOINTS", "configure HYPERCORE_ARB_RPC_URLS or pass --sample");
   }
 
-  const head = await getHead(rpc);
-  const gasPriceWei = head.baseFeePerGas && head.baseFeePerGas > 0n ? head.baseFeePerGas : await getGasPriceWei(rpc);
+  const hasValidWsHead =
+    wsHead &&
+    typeof wsHead.number === "bigint" &&
+    wsHead.number >= 0n &&
+    typeof wsHead.timestampS === "bigint" &&
+    wsHead.timestampS > 0n;
+  const head = hasValidWsHead
+    ? {
+        number: wsHead.number,
+        timestampS: wsHead.timestampS,
+        timestampMs: wsHead.timestampMs ?? wsHead.timestampS * 1000n,
+        baseFeePerGas: typeof wsHead.baseFeePerGas === "bigint" ? wsHead.baseFeePerGas : null,
+      }
+    : await getHead(rpc);
+
+  const effectiveAdvisoryPath = pgaAdvisoryPath ?? cfg.pgaAdvisoryPath ?? null;
+  let pgaAdvisory = null;
+  if (effectiveAdvisoryPath && !sample) {
+    pgaAdvisory = readPgaFeeAdvisory({
+      filePath: effectiveAdvisoryPath,
+      chainId: Number(HYPEREVM_CHAIN_ID),
+      nowMs,
+      fsImpl,
+    });
+  }
+
+  const baseGasPriceWei = head.baseFeePerGas && head.baseFeePerGas > 0n ? head.baseFeePerGas : await getGasPriceWei(rpc);
+  const advisoryApplied = Boolean(
+    pgaAdvisory &&
+      pgaAdvisory.ok &&
+      !pgaAdvisory.gasWar &&
+      pgaAdvisory.maxFeePerGasWei !== null &&
+      pgaAdvisory.maxFeePerGasWei > 0n,
+  );
+  const gasPriceWei = advisoryApplied ? pgaAdvisory.maxFeePerGasWei : baseGasPriceWei;
+
   const snapshot = await readCoreAndPoolsSnapshot(rpc, {
     assets: cfg.assets,
     pools: cfg.pools,
     precompileAddresses: cfg.precompileAddresses,
     multicallAddress: cfg.multicallAddress,
+    blockTag: hasValidWsHead ? toQuantity(head.number) : "latest",
   });
 
   const scan = scanDislocations({
@@ -638,7 +797,7 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
   }
 
   // Wave 42-C: Evaluate every cross-domain Track 2 basis dislocation through the non-atomic CoreWriter async buffer
-  const hypeCoreSnap = snapshot.assets?.HYPE ?? snapshot.assets?.WHYPE ?? null;
+  const hypeCoreSnap = snapshot.coreAssets?.HYPE ?? snapshot.assets?.HYPE ?? snapshot.assets?.WHYPE ?? null;
   const hypeRefWad = hypeCoreSnap?.spotPxWad ?? hypeCoreSnap?.markPxWad ?? hypeCoreSnap?.oraclePxWad ?? null;
   const hypeUsdMicro =
     typeof hypeRefWad === "bigint" && hypeRefWad > 0n
@@ -648,7 +807,7 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
   const snapTsMs = Math.min(nowMs, Math.max(1, Number(head.timestampMs)));
   const coreWriterEvaluations = [];
 
-  // Emit Track 2 basis dislocation alerts
+  // Emit Track 2 basis dislocation alerts (STRICTLY BLOCKED_ASYNC_SETTLEMENT — NEVER zero-directional-risk atomic!)
   for (const basis of scan.track2.basisAlerts) {
     const cwEval = evaluateDislocationWithCoreWriterBuffer({
       basisAlert: basis,
@@ -667,6 +826,8 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
       poolId: basis.poolId,
       accepted: cwEval.accepted,
       status: cwEval.status,
+      atomicExecutionStatus: TRACK2_COREWRITER_ATOMIC_STATUS,
+      zeroDirectionalRiskAtomic: false,
       settlementMode: cwEval.corewriterSettlementMode,
       singleTxAtomic: cwEval.corewriterSingleTxAtomic,
       totalDelayMs: cwEval.totalDelayMs,
@@ -692,9 +853,13 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
       actionableBasisBp: basis.actionableBasisBp,
       signedBasisBp: basis.signedBasisBp,
       nonAtomicReadOnly: true,
+      atomicExecutionStatus: TRACK2_COREWRITER_ATOMIC_STATUS,
+      zeroDirectionalRiskAtomic: false,
       coreWriterAsyncBuffer: {
         accepted: cwEval.accepted,
         status: cwEval.status,
+        atomicExecutionStatus: TRACK2_COREWRITER_ATOMIC_STATUS,
+        zeroDirectionalRiskAtomic: false,
         settlementMode: cwEval.corewriterSettlementMode,
         singleTxAtomic: cwEval.corewriterSingleTxAtomic,
         adverseMoveBufferBp: cwEval.adverseMoveBufferBp,
@@ -702,7 +867,7 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
       },
     });
     say(
-      `TRACK2 BASIS_${basis.severity} ${basis.pair} ${basis.poolId} ${basis.side} basis=${basis.actionableBasisBp}bp cw_buf=${cwEval.adverseMoveBufferBp}bp cw_status=${cwEval.status} (read-only)`,
+      `TRACK2 BASIS_${basis.severity} ${basis.pair} ${basis.poolId} ${basis.side} basis=${basis.actionableBasisBp}bp cw_buf=${cwEval.adverseMoveBufferBp}bp cw_status=${cwEval.status} atomic=${TRACK2_COREWRITER_ATOMIC_STATUS} (read-only)`,
     );
   }
 
@@ -741,6 +906,17 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
     blockNumber: head.number,
     blockTimestampS: head.timestampS,
     gasPriceWei,
+    pgaAdvisory: pgaAdvisory
+      ? {
+          ok: pgaAdvisory.ok,
+          applied: advisoryApplied,
+          reason: pgaAdvisory.reason ?? null,
+          gasWar: pgaAdvisory.gasWar ?? false,
+          decision: pgaAdvisory.decision ?? null,
+          maxFeePerGasWei: pgaAdvisory.maxFeePerGasWei ?? null,
+          maxPriorityFeePerGasWei: pgaAdvisory.maxPriorityFeePerGasWei ?? null,
+        }
+      : null,
     multicallSubcalls: snapshot.totalSubcalls,
     scanner: {
       name: scan.scanner,
@@ -753,6 +929,8 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
       track2FundingAlerts: scan.track2.fundingAlerts,
       coreWriterAsyncBuffer: {
         schema: COREWRITER_BUFFER_SCHEMA,
+        atomicExecutionStatus: TRACK2_COREWRITER_ATOMIC_STATUS,
+        zeroDirectionalRiskAtomic: false,
         settlementMode: COREWRITER_SETTLEMENT_MODE,
         singleTxAtomic: COREWRITER_SINGLE_TX_ATOMIC,
         repaysFlash: COREWRITER_REPAYS_FLASH,
@@ -1202,10 +1380,13 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     let cycle = 0;
     let last = null;
     let cycleErr = null;
+    let pendingWsHead = null;
 
     const runner = createCoalescedRunner(
       async () => {
         cycle++;
+        const wsHead = pendingWsHead;
+        pendingWsHead = null;
         last = await runCycle({
           cfg,
           now,
@@ -1215,6 +1396,9 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           rpc,
           lastAlerts,
           say,
+          wsHead,
+          pgaAdvisoryPath: deps.pgaAdvisoryPath ?? cfg.pgaAdvisoryPath,
+          fsImpl: deps.fsImpl ?? fs,
         });
       },
       {
@@ -1233,17 +1417,67 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     }
 
     let stop = false;
+    let wakeWait = null;
+    const triggerWake = () => {
+      if (wakeWait) {
+        const fn = wakeWait;
+        wakeWait = null;
+        fn();
+      }
+    };
+    const waitPollOrWake = (ms) => {
+      if (deps.sleep) return deps.sleep(ms);
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (wakeWait === finish) wakeWait = null;
+          resolve();
+        };
+        const timer = setTimeout(finish, ms);
+        wakeWait = finish;
+      });
+    };
+
     const onStop = () => {
       stop = true;
+      triggerWake();
     };
     process.once("SIGINT", onStop);
     process.once("SIGTERM", onStop);
-    while (!stop) {
-      runner.trigger();
-      await (deps.sleep ?? sleep)(args.pollMs);
-      if (deps.maxCycles && cycle >= deps.maxCycles) break;
+
+    let wsTrigger = null;
+    if (!args.offlineSample && cfg.wsUrls.length > 0) {
+      wsTrigger = createHyperEvmWsNewHeadsTrigger({
+        urls: cfg.wsUrls,
+        WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
+        env,
+        onHead: (h) => {
+          pendingWsHead = h;
+          if (!stop) triggerWake();
+        },
+        onError: ({ endpoint, error }) => say(`ws newHeads warning (${endpoint}): ${error}`),
+      });
+      if (wsTrigger.active) {
+        say(`ws newHeads trigger active (${cfg.wsUrls.length} endpoint(s)); http poll fallback=${args.pollMs}ms`);
+      }
     }
-    await runner.trigger();
+
+    try {
+      while (!stop) {
+        await runner.trigger();
+        if (deps.maxCycles && cycle >= deps.maxCycles) break;
+        if (stop) break;
+        if (pendingWsHead) continue;
+        await waitPollOrWake(args.pollMs);
+      }
+    } finally {
+      if (wsTrigger) wsTrigger.close();
+      process.removeListener("SIGINT", onStop);
+      process.removeListener("SIGTERM", onStop);
+    }
     return 0;
   } catch (e) {
     say(`refused: ${errText(e)}`);

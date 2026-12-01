@@ -171,7 +171,7 @@ def test_sprint13_version_static_assets_and_sw(server):
         assert len(raw) > 200, fname
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert f'const SHELL = "apex-shell-v{maj}-{mn}";' in sw
+    assert f'const SHELL = "{V.SHELL}";' in sw and V.SHELL.startswith(f"apex-shell-v{maj}-{mn}")
     assert "hasTokenParam" in sw and "hasAuthTokenMeta" in sw  # Wave 2 M-02 preserved
     for stem in ("wow_skin", "ticker_tape", "pro_widgets", "cockpit_viz", "sim_studio", "war_room_viz", "admin_console", "arsenal_viz", "venue_hub", "predictions_viz", "frontier_viz"):
         assert stem in sw, f"{stem} missing from sw.js unversioned code check"

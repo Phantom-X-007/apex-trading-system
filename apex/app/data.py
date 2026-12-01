@@ -3232,10 +3232,26 @@ def _sanitize_zero_capital_warroom(raw_zc: object) -> Optional[dict]:
         n = _safe_num(val)
         return round(n, 2) if n is not None else None
 
+    raw_sim_feeds = raw_zc.get("simulated_feeds") if isinstance(raw_zc.get("simulated_feeds"), list) else []
+    sim_feeds = [
+        _safe_telemetry_str(x, 40)
+        for x in raw_sim_feeds[:16]
+        if isinstance(x, str) and x.strip()
+    ]
+    raw_origin = _safe_telemetry_str(raw_zc.get("data_origin") or "", 32).lower()
+    if raw_origin not in ("live_public", "offline_sample", "simulated", "fixture", "offline"):
+        raw_origin = "offline_sample"
+    is_sim = raw_zc.get("is_simulated")
+    is_simulated = True if not isinstance(is_sim, bool) else (is_sim or raw_origin != "live_public")
+
     return {
         "schema": "apex.zero_capital_warroom.v1",
         "paper_shadow_only": True,
         "live_order_capable": False,
+        "is_simulated": is_simulated,
+        "data_origin": raw_origin,
+        "simulated_feeds_count": _safe_int(raw_zc.get("simulated_feeds_count"), len(sim_feeds)),
+        "simulated_feeds": sim_feeds,
         "collateral_required_usd": "0",
         "active_feeds_count": _safe_int(raw_zc.get("active_feeds_count"), 0),
         "total_feeds_count": _safe_int(raw_zc.get("total_feeds_count"), 6),
@@ -3245,7 +3261,7 @@ def _sanitize_zero_capital_warroom(raw_zc: object) -> Optional[dict]:
         "combined_daily_ev_usd": _snum(raw_zc.get("combined_daily_ev_usd")),
         "monday_hyperevm_readiness": {
             "status": _safe_telemetry_str(raw_ready.get("status") or "OFFLINE_NO_FEEDS", 32),
-            "track1_label": _safe_telemetry_str(raw_ready.get("track1_label") or "HyperEVM Zero-Capital MEV Kit v2.4 ($0 collateral, disarmed preview)", 96),
+            "track1_label": _safe_telemetry_str(raw_ready.get("track1_label") or "HyperEVM Zero-Capital MEV Kit v2.5 ($0 collateral, disarmed preview)", 96),
             "track2_label": _safe_telemetry_str(raw_ready.get("track2_label") or "Mainnet Strategy-Ready (Disarmed Until Funded)", 96),
             "mainnet_armed": bool(raw_ready.get("mainnet_armed", False)),
             "breaker_state": _safe_telemetry_str(raw_ready.get("breaker_state") or "UNKNOWN", 32),
@@ -10954,7 +10970,7 @@ def doc(name: str) -> dict:
 # the UI never hands this payload to the APEX TERMINAL edition, and nothing here carries a path, address, URL or secret.
 FRONTIER_ENGINES_V22_1_SCHEMA = "apex.frontier_engines_v22_1.v1"
 # The roll-up keeps its v22.1 key and schema (backward compatible); "version" is the Control Center release that built it.
-FRONTIER_ENGINES_V22_1_VERSION = "22.3.0"
+FRONTIER_ENGINES_V22_1_VERSION = "22.3.1"
 # (key, file, schema, wave, label, evidence class) in refresh-stage order (27..39).
 _FRONTIER_ENGINE_SNAPSHOTS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
     ("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1", "36-A",

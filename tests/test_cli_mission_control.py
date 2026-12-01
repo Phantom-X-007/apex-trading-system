@@ -68,7 +68,9 @@ def test_real_repo_root_snapshot_and_invariants() -> None:
     # 2. Go-live / preflight populated cleanly without mutating live switches
     gl = snap["go_live"]
     assert gl["owner_signoff_required"] is True
-    assert gl["switches"]["on_count"] == 0
+    on = gl["switches"]["switches_on"]                          # the owner's 2026-12-01 launch sign-off: oms_switches.py ships 19 of
+    assert gl["switches"]["on_count"] == len(on) == 17            # 21 ON (apex2_data lists 17 of them); no config switch is on here
+    assert not {"STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"} & set(on)
     assert gl["pilot_envelope"]["hard_cap_usd"] == 250000.0
 
     # 3. Venues: 110 CCXT venues across all 5 verticals + APEX profiles + Intafaced adapter

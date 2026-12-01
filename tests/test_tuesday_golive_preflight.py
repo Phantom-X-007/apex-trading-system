@@ -881,13 +881,18 @@ def test_real_repo_readonly_scan():
     assert lock["missing_files"] == []
     assert lock["mismatched_files"] == []
 
-    # All 21 OMS switches parsed cleanly via pure AST; all 18 critical ship OFF
+    # All 21 OMS switches parsed cleanly via pure AST; the owner's 2026-12-01 launch sign-off turns all 18 critical ON, plus
+    # FOREIGN_HALT_REDUCE (drill DR5), and leaves STAGGER_FULL_PASS and TESTNET_HALT_PER_ORDER OFF
     oms = snap["track2_funded_mainnet"]["oms_switches"]
     assert oms["ok"] is True
     assert oms["total_found"] == 21
     assert oms["missing_switches"] == []
-    assert len(oms["critical_disabled"]) == 18
-    assert oms["critical_enabled"] == []
+    assert oms["dependency_violations"] == []
+    assert oms["critical_disabled"] == []
+    assert oms["critical_enabled"] == list(tgp.CRITICAL_OMS_SWITCHES)
+    assert oms["optional_enabled"] == ["FOREIGN_HALT_REDUCE"]
+    assert oms["optional_disabled"] == ["STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"]
+    assert _gate_map(snap["track2_funded_mainnet"])["mainnet_oms_switches"]["ok"] is True
 
 
 def test_cli_root_writes_atomic_verified_snapshot(tmp_path: Path, capsys):

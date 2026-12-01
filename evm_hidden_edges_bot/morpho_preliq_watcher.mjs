@@ -512,14 +512,13 @@ export async function discoverBorrowers({ rpc, morpho, marketId, fromBlock, toBl
 }
 
 /** Read market, position, opt-in and PreLiquidation params for every target in two pinned-block multicalls. */
-export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets }) {
+export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, staticCache = null }) {
   let targets = inputTargets;
-  const head = await getHead(rpc);
+  const [head, gasPriceWei] = await Promise.all([getHead(rpc), getGasPriceWei(rpc)]);
   const lag = BigInt(Math.floor(nowMs / 1000)) - head.timestampS;
   if (lag > BigInt(cfg.maxHeadLagS)) throw new SafetyError("STALE_HEAD", `head is ${lag}s behind the PC clock`);
   if (lag < -30n) throw new SafetyError("FUTURE_HEAD", "head timestamp is ahead of the PC clock by more than 30s");
   const blockTag = toQuantity(head.number);
-  const gasPriceWei = await getGasPriceWei(rpc);
   const gasCostUsdMicro = (cfg.gasUnits * gasPriceWei * cfg.nativePriceUsdWad) / (WAD * 10n ** 12n);
 
   if (cfg.discoveryBlocks > 0) {
@@ -537,30 +536,96 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets }) 
     targets = [...targets, ...extra].slice(0, 2000);
   }
 
+  let staticCacheHits = 0;
+  let staticCacheMisses = 0;
   const markets = [...new Set(targets.map((t) => t.marketId))];
+  const uniquePreLiqs = [...new Set(targets.map((t) => t.preLiquidation))];
+
   const s1 = [];
+  const marketCallIdx = new Map();
+  const cachedMarketParams = new Map();
   for (const id of markets) {
+    const mIdx = s1.length;
     s1.push({ target: cfg.morpho, fn: ABI.market, args: [id] });
-    s1.push({ target: cfg.morpho, fn: ABI.idToMarketParams, args: [id] });
+    const pKey = `morpho:${cfg.chainId}:${cfg.morpho}:params:${id}`;
+    const cachedP = staticCache ? staticCache.get(pKey, nowMs) : undefined;
+    let pIdx = -1;
+    if (cachedP !== undefined) {
+      cachedMarketParams.set(id, cachedP);
+      staticCacheHits++;
+    } else {
+      if (staticCache) staticCacheMisses++;
+      pIdx = s1.length;
+      s1.push({ target: cfg.morpho, fn: ABI.idToMarketParams, args: [id] });
+    }
+    marketCallIdx.set(id, { mIdx, pIdx, pKey });
   }
-  for (const t of targets) {
+
+  const preLiqCallIdx = new Map();
+  const cachedPreLiqParams = new Map();
+  for (const pl of uniquePreLiqs) {
+    const plKey = `morpho:${cfg.chainId}:preliq:${pl}`;
+    const cachedPl = staticCache ? staticCache.get(plKey, nowMs) : undefined;
+    if (cachedPl !== undefined) {
+      cachedPreLiqParams.set(pl, cachedPl);
+      staticCacheHits++;
+    } else {
+      if (staticCache) staticCacheMisses++;
+      preLiqCallIdx.set(pl, { idx: s1.length, key: plKey });
+      s1.push({ target: pl, fn: ABI.preLiquidationParams, args: [] });
+    }
+  }
+
+  const targetCallIdx = targets.map((t) => {
+    const posIdx = s1.length;
     s1.push({ target: cfg.morpho, fn: ABI.position, args: [t.marketId, t.borrower] });
+    const authIdx = s1.length;
     s1.push({ target: cfg.morpho, fn: ABI.isAuthorized, args: [t.borrower, t.preLiquidation] });
-    s1.push({ target: t.preLiquidation, fn: ABI.preLiquidationParams, args: [] });
-  }
+    return { posIdx, authIdx };
+  });
+
   const r1 = await callMany(rpc, s1, { blockTag });
   const marketInfo = new Map();
-  markets.forEach((id, i) => {
-    const m = r1[2 * i];
-    const p = r1[2 * i + 1];
-    if (m.ok && p.ok) marketInfo.set(id, { market: m.value, params: p.value });
-  });
+  for (const id of markets) {
+    const { mIdx, pIdx, pKey } = marketCallIdx.get(id);
+    const m = r1[mIdx];
+    let params = cachedMarketParams.get(id);
+    if (params === undefined && pIdx >= 0 && r1[pIdx].ok) {
+      params = r1[pIdx].value;
+      if (staticCache) staticCache.set(pKey, params, nowMs);
+    }
+    if (m.ok && params !== undefined) marketInfo.set(id, { market: m.value, params });
+  }
+
+  const preLiqValues = new Map(cachedPreLiqParams);
+  for (const [pl, { idx, key }] of preLiqCallIdx) {
+    if (r1[idx].ok) {
+      preLiqValues.set(pl, r1[idx].value);
+      if (staticCache) staticCache.set(key, r1[idx].value, nowMs);
+    }
+  }
+
   const s2 = [];
   const s2Index = new Map();
+  const cachedLoanDec = new Map();
   for (const [id, info] of marketInfo) {
     const [loanToken, , oracle, irm] = info.params;
-    s2Index.set(id, s2.length);
-    s2.push({ target: irm, fn: ABI.rateAtTarget, args: [id] }, { target: oracle, fn: ABI.oraclePrice, args: [] }, { target: loanToken, fn: ABI.decimals, args: [] });
+    const rateIdx = s2.length;
+    s2.push({ target: irm, fn: ABI.rateAtTarget, args: [id] });
+    const priceIdx = s2.length;
+    s2.push({ target: oracle, fn: ABI.oraclePrice, args: [] });
+    const decKey = `morpho:${cfg.chainId}:decimals:${String(loanToken).toLowerCase()}`;
+    const hitDec = staticCache ? staticCache.get(decKey, nowMs) : undefined;
+    let decIdx = -1;
+    if (hitDec !== undefined) {
+      cachedLoanDec.set(id, hitDec);
+      staticCacheHits++;
+    } else {
+      if (staticCache) staticCacheMisses++;
+      decIdx = s2.length;
+      s2.push({ target: loanToken, fn: ABI.decimals, args: [] });
+    }
+    s2Index.set(id, { rateIdx, priceIdx, decIdx, decKey });
   }
   const r2 = await callMany(rpc, s2, { blockTag });
   const recvMs = nowMs; // receipt clock
@@ -568,21 +633,32 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets }) 
   const positions = [];
   const skipped = [];
   targets.forEach((t, i) => {
-    const base = 2 * markets.length + 3 * i;
-    const [pos, auth, pre] = [r1[base], r1[base + 1], r1[base + 2]];
+    const { posIdx, authIdx } = targetCallIdx[i];
+    const pos = r1[posIdx];
+    const auth = r1[authIdx];
+    const preVal = preLiqValues.get(t.preLiquidation);
     const info = marketInfo.get(t.marketId);
     const k = s2Index.get(t.marketId);
-    if (!pos.ok || !auth.ok || !pre.ok || !info || k === undefined || !r2[k].ok || !r2[k + 1].ok || !r2[k + 2].ok) {
+    if (!pos.ok || !auth.ok || !preVal || !info || !k || !r2[k.rateIdx].ok || !r2[k.priceIdx].ok) {
       skipped.push({ borrower: t.borrower, reason: "READ_FAILED" });
       return;
+    }
+    let decimals = cachedLoanDec.get(t.marketId);
+    if (decimals === undefined) {
+      if (k.decIdx < 0 || !r2[k.decIdx].ok) {
+        skipped.push({ borrower: t.borrower, reason: "READ_FAILED" });
+        return;
+      }
+      decimals = Number(r2[k.decIdx].value[0]);
+      cachedLoanDec.set(t.marketId, decimals);
+      if (staticCache) staticCache.set(k.decKey, decimals, nowMs);
     }
     const [totalSupplyAssets, , totalBorrowAssets, totalBorrowShares, lastUpdate] = info.market;
     const lltv = info.params[4];
     const [, borrowShares, collateral] = pos.value;
-    const [preLltv, lcf1, lcf2, lif1, lif2] = pre.value;
-    const rate = r2[k].value[0];
-    const price = r2[k + 1].value[0];
-    const decimals = Number(r2[k + 2].value[0]);
+    const [preLltv, lcf1, lcf2, lif1, lif2] = preVal;
+    const rate = r2[k.rateIdx].value[0];
+    const price = r2[k.priceIdx].value[0];
     if (totalSupplyAssets <= 0n || borrowShares <= 0n || collateral <= 0n || price <= 0n || rate <= 0n) {
       skipped.push({ borrower: t.borrower, reason: "NO_ACTIVE_POSITION" });
       return;
@@ -618,7 +694,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets }) 
       timestampMs: recvMs,
     });
   });
-  return { positions, meta: { block: head.number, markets: markets.length, skipped: skipped.length } };
+  return { positions, meta: { block: head.number, markets: markets.length, skipped: skipped.length, staticCacheHits, staticCacheMisses } };
 }
 
 /** Deterministic offline fixtures covering READY, WATCH (IRM-accelerated), hard-breach and not-opted-in. */
@@ -664,7 +740,7 @@ export function sampleMorphoPositions(nowMs) {
   ];
 }
 
-export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile }) {
+export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile, staticCache = null }) {
   const base = { scanner: "morpho", results: [], plans: [], summary: {} };
   if (!cfg.enabled) return { ...base, status: "DISABLED" };
   try {
@@ -681,7 +757,7 @@ export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readF
       if (!cfg.nativePriceUsdWad) missing.push("nativePriceUsd");
       if (missing.length || !rpc) return { ...base, status: "UNCONFIGURED", summary: { missing } };
       const targets = parseTargets(readFile("MORPHO_TARGETS_FILE", cfg.targetsFile));
-      ({ positions, meta } = await collectMorpho({ cfg, rpc, nowMs, targets }));
+      ({ positions, meta } = await collectMorpho({ cfg, rpc, nowMs, targets, staticCache }));
     }
     const results = positions.map((p) => {
       try {

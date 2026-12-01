@@ -159,6 +159,10 @@ NYFED_SOFR_URL: str = "https://markets.newyorkfed.org/api/rates/secured/sofr/las
 TREASURY_RATES_URL: str = (
     "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/accounting/od/avg_interest_rates"
 )
+TREASURY_RATES_PARAMS: Mapping[str, str] = {"sort": "-record_date", "page[size]": "20"}
+MIN_BOX_DTE_DAYS: Decimal = Decimal("14")
+MAX_TBILL_SOURCE_AGE_DAYS: int = 90
+_MAX_TBILL_SOURCE_AGE_MS: int = MAX_TBILL_SOURCE_AGE_DAYS * _MS_PER_DAY
 
 POLYMARKET_GAMMA_MARKETS_URL: str = "https://gamma-api.polymarket.com/markets"
 POLYMARKET_GAMMA_EVENTS_URL: str = "https://gamma-api.polymarket.com/events"
@@ -1126,6 +1130,7 @@ def normalize_deribit_linear_boxes(
     *,
     receipt_ts_ms: int,
     max_age_ms: int = usd_rate_map.DEFAULT_MAX_QUOTE_AGE_MS,
+    min_dte_days: Decimal = MIN_BOX_DTE_DAYS,
     stats: dict[str, Any] | None = None,
 ) -> tuple[list[usd_rate_map.BoxSpreadQuote], int | None, list[dict[str, Any]]]:
     """Normalize Deribit public linear USDC BTC/ETH option ticker rows into European BoxSpreadQuotes."""
@@ -1134,6 +1139,7 @@ def normalize_deribit_linear_boxes(
     rows = doc["result"]
     if not isinstance(rows, list):
         raise RecorderDataError("DERIBIT_BAD_RESULT", "Deribit result must be a list of option summaries")
+    min_dte = _dec(min_dte_days, field="deribit.min_dte_days", allow_zero=False)
 
     top_source_ts: int | None = None
     if doc.get("usOut") is not None:
@@ -1146,6 +1152,7 @@ def normalize_deribit_linear_boxes(
     non_linear_rejections: list[dict[str, Any]] = []
     skipped_non_target = 0
     skipped_unquoted = 0
+    skipped_short_dte = 0
     # Group: (base_asset, expiry_ms) -> {strike: {"CALL": ..., "PUT": ...}}
     grouped: dict[tuple[str, int], dict[Decimal, dict[str, dict[str, Any]]]] = {}
     expiry_tags: dict[tuple[str, int], str] = {}
@@ -1289,6 +1296,9 @@ def normalize_deribit_linear_boxes(
             dte_days = (Decimal(expiry_ms - box_ts) / Decimal(_MS_PER_DAY)).quantize(_Q4, rounding=ROUND_HALF_EVEN)
             if dte_days <= _ZERO:
                 continue
+            if dte_days < min_dte:
+                skipped_short_dte += 1
+                continue
             min_oi = min(c1["oi"], p1["oi"], c2["oi"], p2["oi"])
             avail_usd = max(Decimal("50000"), min_oi * (k2 - k1))
 
@@ -1355,6 +1365,7 @@ def normalize_deribit_linear_boxes(
     if stats is not None:
         stats["skipped_non_target_count"] = skipped_non_target
         stats["skipped_unquoted_count"] = skipped_unquoted
+        stats["skipped_short_dte_count"] = skipped_short_dte
         stats["skipped_non_linear_count"] = len(non_linear_rejections)
         if boxes and non_linear_rejections:
             stats["warnings"] = list(non_linear_rejections[:20])
@@ -1742,23 +1753,46 @@ def _normalize_tradfi_sofr(doc: Any, *, receipt_ts_ms: int, max_age_ms: int) -> 
     )
 
 
-def _normalize_tradfi_tbill(doc: Any, *, receipt_ts_ms: int, max_age_ms: int) -> tuple[usd_rate_map.RateQuote | None, int | None]:
+def _normalize_tradfi_tbill(
+    doc: Any,
+    *,
+    receipt_ts_ms: int,
+    max_age_ms: int,
+    max_source_age_ms: int = _MAX_TBILL_SOURCE_AGE_MS,
+) -> tuple[usd_rate_map.RateQuote | None, int | None]:
     if not isinstance(doc, Mapping) or not isinstance(doc.get("data"), list) or not doc["data"]:
         raise RecorderDataError("TBILL_BAD_SHAPE", "Treasury payload missing data[]")
-    chosen = None
+    bill_candidates: list[tuple[int, int, Mapping[str, Any], int | None]] = []
+    saw_mapping = False
     for row in doc["data"]:
-        if isinstance(row, Mapping) and "bill" in str(row.get("security_desc") or "").lower():
-            chosen = row
-            break
-    if chosen is None:
-        chosen = doc["data"][0]
-    if not isinstance(chosen, Mapping):
-        raise RecorderDataError("TBILL_BAD_SHAPE", "Treasury data row must be mapping")
+        if not isinstance(row, Mapping):
+            continue
+        saw_mapping = True
+        desc = str(row.get("security_desc") or "").strip().lower()
+        if "bill" not in desc:
+            continue
+        row_ts = _parse_ts_ms(row.get("record_date"), field="tbill.record_date")
+        if row_ts is not None and row_ts > receipt_ts_ms:
+            raise RecorderDataError("FUTURE_SOURCE_CLOCK", "Treasury record_date is in the future")
+        is_exact = 1 if desc == "treasury bills" else 0
+        bill_candidates.append((row_ts if row_ts is not None else -1, is_exact, row, row_ts))
+    if not saw_mapping:
+        raise RecorderDataError("TBILL_BAD_SHAPE", "Treasury data rows must be mappings")
+    if not bill_candidates:
+        raise RecorderDataError("TBILL_MISSING_ROW", "Treasury payload contains no Treasury Bills row")
+    _, _, chosen, src_ts = max(bill_candidates, key=lambda item: (item[0], item[1]))
     pct = _dec(chosen.get("avg_interest_rate_amt"), field="tbill.avg_interest_rate_amt", allow_zero=True)
-    src_ts = _parse_ts_ms(chosen.get("record_date"), field="tbill.record_date")
-    if src_ts is not None and src_ts > receipt_ts_ms:
-        raise RecorderDataError("FUTURE_SOURCE_CLOCK", "Treasury record_date is in the future")
-    quote_ts = src_ts if (src_ts is not None and receipt_ts_ms - src_ts <= max_age_ms) else receipt_ts_ms
+    if src_ts is None:
+        raise RecorderDataError("TBILL_MISSING_RECORD_DATE", "Treasury Bills row missing record_date")
+    age_ms = receipt_ts_ms - src_ts
+    if age_ms > max_source_age_ms:
+        age_days = age_ms // _MS_PER_DAY
+        max_days = max_source_age_ms // _MS_PER_DAY
+        raise RecorderDataError(
+            "STALE_TBILL_RECORD_DATE",
+            f"Treasury Bills record_date is {age_days} days old (exceeds {max_days}d freshness limit)",
+        )
+    quote_ts = src_ts if age_ms <= max_age_ms else receipt_ts_ms
     return (
         usd_rate_map.RateQuote(
             quote_id="tbill_3m",
@@ -1826,6 +1860,9 @@ def record_usd_rate_map(
         if deribit_stats.get("skipped_unquoted_count"):
             skipped_counts["deribit_unquoted_legs"] = int(deribit_stats["skipped_unquoted_count"])
             notes.append(f"deribit_unquoted_legs_skipped:{deribit_stats['skipped_unquoted_count']}")
+        if deribit_stats.get("skipped_short_dte_count"):
+            skipped_counts["deribit_short_dte_boxes"] = int(deribit_stats["skipped_short_dte_count"])
+            notes.append(f"deribit_short_dte_boxes_skipped:{deribit_stats['skipped_short_dte_count']}")
         if deribit_stats.get("warnings"):
             skipped_counts["deribit_non_linear_skipped"] = int(deribit_stats.get("skipped_non_linear_count", 0))
             warnings.extend(deribit_stats["warnings"])
@@ -1980,12 +2017,12 @@ def record_usd_rate_map(
     # 5. Optional TradFi benchmarks (SOFR + 3M T-bill); corrupt payload degrades, unavailable notes gracefully
     tradfi_corrupt = False
     if include_tradfi_benchmarks:
-        for src_name, url, norm_fn in (
-            ("nyfed_sofr", NYFED_SOFR_URL, _normalize_tradfi_sofr),
-            ("us_treasury_tbill", TREASURY_RATES_URL, _normalize_tradfi_tbill),
+        for src_name, url, req_params, norm_fn in (
+            ("nyfed_sofr", NYFED_SOFR_URL, None, _normalize_tradfi_sofr),
+            ("us_treasury_tbill", TREASURY_RATES_URL, TREASURY_RATES_PARAMS, _normalize_tradfi_tbill),
         ):
             try:
-                doc, rcpt = _fetch_public_json(transport, url, None, timeout_s, clock, source=src_name)
+                doc, rcpt = _fetch_public_json(transport, url, req_params, timeout_s, clock, source=src_name)
                 receipts.append(rcpt)
                 q, src_ts = norm_fn(doc, receipt_ts_ms=rcpt, max_age_ms=max_age_ms)
                 source_clocks[src_name] = _clock_entry(

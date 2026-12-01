@@ -9,12 +9,21 @@ the next start reconstructs exactly; an intent without an outcome is looked up b
 Kill switches in the state folder: HALT (no openings; an unhedged clip is unwound), FLATTEN (every target 0, held while the file exists).
 REBASELINE (the owner's answer to a reconcile mismatch): with nothing pending and no clip open, what the venues hold beyond the book's own
 pair becomes the new baseline (foreign, never traded), the file is removed, and openings may resume.
+
+Books between a clip's lead and its hedge (_refresh_after, the naked-leg window). Both venues' books are taken from the live WebSocket
+cache (ws_book_cache.BookCache: zero round trips) when it holds a fresh, in-order book. A venue the cache misses (feed down, stale, never
+seen) is read over REST: one venue alone inline, both at once in parallel on a two-thread pool, so the window costs at most one REST round
+trip instead of the old Binance-then-Hyperliquid pair. The hedge venue is always asked first. A read that fails keeps the old book, which
+ages out of freshness and so can price no order (engine.fresh): the hedge waits, it is never priced off a stale book.
+RunConfig.ws_books / ws_orders turn the WS book feeds and the Binance WS API order path on (off by default: REST as before).
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
@@ -25,10 +34,22 @@ from apex.live import inflight
 
 from . import engine as E
 from . import gate
+from . import ws_book_cache as W
 
 JOURNAL, STATUS, CONFIG = "journal.jsonl", "status.json", "config.json"
 HALT, FLATTEN, REBASELINE = "HALT", "FLATTEN", "REBASELINE"
 CARRY_STATE = Path("state/paper/carry_book/book_state.json")
+
+_POOL: Dict[str, Any] = {"pool": None}
+_POOL_LOCK = threading.Lock()
+
+
+def refresh_pool() -> ThreadPoolExecutor:
+    """The process's two-thread pool for parallel REST book reads (one per venue). Created once, reused by every executor."""
+    with _POOL_LOCK:
+        if _POOL["pool"] is None:
+            _POOL["pool"] = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pair-book-refresh")
+        return _POOL["pool"]
 
 
 @dataclass(frozen=True)
@@ -59,6 +80,9 @@ class RunConfig:
     inline_lookup_wait_s: Decimal = Decimal("2")
     lock_stale_ms: int = 120000
     rules_every_s: int = 3600
+    ws_books: bool = False                           # Binance depth20/bookTicker + HL l2Book over WS into the book cache
+    ws_orders: bool = False                          # Binance IOCs over the WS API (order.place), REST as the fallback
+    parallel_refresh: bool = True                    # both venues missed by the cache: read them over REST at once
 
     @classmethod
     def from_json(cls, raw: Mapping[str, Any]) -> "RunConfig":
@@ -73,6 +97,10 @@ class RunConfig:
                 kw[k] = (E.D(v[0]), E.D(v[1]))
             elif isinstance(cur, Decimal) or k == "fx_fixed":
                 kw[k] = None if v is None else E.D(v)
+            elif isinstance(cur, bool):
+                if not isinstance(v, bool):
+                    raise ValueError(f"run config {k} must be true or false")
+                kw[k] = v
             elif isinstance(cur, int):
                 if isinstance(v, bool) or not isinstance(v, int):
                     raise ValueError(f"run config {k} must be an integer")
@@ -104,6 +132,14 @@ def check_caps(cfg: E.Config, grant: Optional[gate.Grant]) -> None:
             raise gate.GateRefused("config caps above the owner's ARMED caps")
         if cfg.max_entry_abs_basis_bp is None or cfg.max_spread_bp is None:
             raise gate.GateRefused("production keeps the basis and spread checks on")
+        if cfg.max_venue_margin_frac is None or not Decimal(0) < cfg.max_venue_margin_frac <= gate.MAX_VENUE_MARGIN_FRAC:
+            raise gate.GateRefused(f"production keeps each venue's margin at or under {gate.MAX_VENUE_MARGIN_FRAC} (max_venue_margin_frac)")
+        if cfg.hl_funding_stop_h is None or not Decimal(0) < cfg.hl_funding_stop_h <= gate.HL_FUNDING_STOP_PER_H:
+            raise gate.GateRefused(f"production keeps the HL funding stop at or under {gate.HL_FUNDING_STOP_PER_H} an hour (hl_funding_stop_h)")
+        ref = E.Config()
+        if (cfg.liq_amber_sigma < ref.liq_amber_sigma or cfg.liq_red_sigma < ref.liq_red_sigma or cfg.liq_black_sigma < ref.liq_black_sigma
+                or not cfg.liq_black_sigma < cfg.liq_red_sigma < cfg.liq_amber_sigma):
+            raise gate.GateRefused("production keeps the GREEN/AMBER/RED/BLACK margin defense at 4/3/2 sigma or tighter, in that order")
 
 
 # ------------------------------------------------------------------------------------------------ journal and replay
@@ -236,7 +272,7 @@ class PairExecutor:
     def __init__(self, state_dir: Path, cfg: E.Config, rc: RunConfig, bn, hl, targets_fn: Callable[[int], Optional[Dict[str, Decimal]]],
                  wall_ms: Callable[[], int], mono_ms: Callable[[], int], sleep: Callable[[float], None],
                  grant: Optional[gate.Grant] = None, stream=None, log: Callable[[str], None] = print,
-                 hooks: Optional[Dict[str, Callable]] = None):
+                 hooks: Optional[Dict[str, Callable]] = None, books: Optional[W.BookCache] = None):
         check_caps(cfg, grant)
         if cfg.env == gate.PRODUCTION and rc.fx_fixed is not None:
             raise gate.GateRefused("production values Binance legs at the live USDCUSDT book, never a fixed rate")
@@ -262,6 +298,8 @@ class PairExecutor:
         self.last_open_orders_ms = -10**15
         self.mk: Optional[E.Market] = None
         self.started = False
+        self.books = books                               # injected (tests) or built at start when rc.ws_books
+        self.feeds: List[Any] = []
 
     # -- start
     def start(self) -> None:
@@ -279,10 +317,38 @@ class PairExecutor:
                            "cfg_sha": hashlib.sha256(E.dumps({"engine": self.cfg.to_json(), "run": asdict(self.rc)}).encode()).hexdigest(),
                            "grant": None if self.grant is None else {"reduce_only": self.grant.reduce_only, "cap": self.grant.cap_usdc}})
             self._sync_time()
+            self._start_ws()
             self.started = True
         except BaseException:
+            self._stop_ws()
             self.lock.release()
             raise
+
+    def _start_ws(self) -> None:
+        """The opt-in WS paths. A feed or WS API that cannot start leaves REST in charge; a URL the gate refuses stops the start."""
+        if self.rc.ws_books and self.books is None:
+            self.books = W.BookCache(min(self.cfg.max_book_age_ms, W.MAX_BOOK_AGE_MS))
+            syms = {s.bn_symbol for s in self.specs.values()} | (set() if self.rc.fx_fixed is not None else {"USDCUSDT"})
+            self.feeds = W.build_feeds(self.cfg.env, sorted(syms), sorted(self.specs), self.books, self.mono_ms, log=self.log)
+            for f in self.feeds:
+                f.start()
+        if self.rc.ws_orders:
+            en = getattr(self.bn, "enable_ws_orders", None)
+            if callable(en) and getattr(self.bn, "ws_api", None) is None:
+                en(gate.BN_PRODUCTION_WS_API if self.cfg.env == gate.PRODUCTION else gate.BN_TESTNET_WS_API)
+
+    def _stop_ws(self) -> None:
+        for f in self.feeds:
+            try:
+                f.stop()
+            except Exception:                              # stopping is best effort; the threads are daemons
+                pass
+        close = getattr(self.bn, "close_ws", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:                              # a socket already gone: nothing to close
+                pass
 
     def _take_baseline(self) -> None:
         """First start on this account: record what it already holds. A Hyperliquid position in any coin of the universe refuses the start
@@ -298,6 +364,7 @@ class PairExecutor:
         self.baseline = {"bn": {a: total.get(a, Decimal(0)) for a in bases}, "hl": {c: Decimal(0) for c in self.specs}}
 
     def stop(self) -> None:
+        self._stop_ws()
         self.lock.release()
 
     # -- journal and hooks
@@ -341,6 +408,24 @@ class PairExecutor:
             self.rules[key] = leg.rules(coin, self.specs[coin].bn_symbol if venue == E.BN else coin)
         return self.rules[key]
 
+    def _cached(self, venue: str, symbol: str, need_depth: bool) -> Optional[E.Book]:
+        if self.books is None:
+            return None
+        return self.books.get(venue, symbol, self.mono_ms(), self.cfg.max_book_age_ms, need_depth=need_depth)
+
+    def _read_book(self, venue: str, coin: str, symbol: str, need_depth: bool = True) -> E.Book:
+        """The cache's book when it is fresh and in order, else the venue's REST read."""
+        b = self._cached(venue, symbol, need_depth)
+        if b is not None:
+            return b
+        return (self.bn if venue == E.BN else self.hl).book(coin, symbol)
+
+    def _rest_book(self, venue: str, coin: str, symbol: str) -> Tuple[Optional[E.Book], str]:
+        try:
+            return (self.bn if venue == E.BN else self.hl).book(coin, symbol), ""
+        except Exception as e:                             # the caller keeps the old book, which ages out of freshness
+            return None, f"{type(e).__name__}: {str(e)[:60]}"
+
     def gather(self, targets: Optional[Mapping[str, Decimal]]) -> E.Market:
         now = self.wall_ms()
         if now - self.rules_at > self.rc.rules_every_s * 1000:
@@ -349,6 +434,12 @@ class PairExecutor:
             self._sync_time()
             if hasattr(self.bn, "need_resync"):
                 self.bn.need_resync = False
+        warm = getattr(self.bn, "warm", None)
+        if callable(warm):
+            try:
+                warm()                                     # the WS API connection is opened here, between clips, never inside one
+            except Exception as e:                         # REST carries the orders meanwhile
+                self.log(f"[pair-exec] Binance WS API warm-up failed: {type(e).__name__}")
         coins: Dict[str, E.CoinView] = {}
         ok = {E.BN: bool(self.bn.healthy()), E.HL: bool(self.hl.healthy())}
         for c in self._coins_in_play(targets):
@@ -357,7 +448,7 @@ class PairExecutor:
             parts: Dict[str, Any] = {}
             prev = self.mk.coins.get(c) if self.mk is not None else None
             for name, fn in (("bn_rules", lambda: self._rules(E.BN, c)), ("hl_rules", lambda: self._rules(E.HL, c)),
-                             ("bn", lambda: self.bn.book(c, s.bn_symbol)), ("hl", lambda: self.hl.book(c, c))):
+                             ("bn", lambda: self._read_book(E.BN, c, s.bn_symbol)), ("hl", lambda: self._read_book(E.HL, c, c))):
                 try:
                     parts[name] = fn()
                 except Exception as e:                     # a failed read keeps the last book: it values the pair, and being stale
@@ -371,8 +462,9 @@ class PairExecutor:
         except Exception as e:                             # unread balances: no spot sells, no openings
             ok[E.BN] = False
             self.log(f"[pair-exec] Binance balances unread: {type(e).__name__}")
-        av = ntl = None
+        av = ntl = used = None
         hl_pos = None
+        st = None
         hl_liqs: Dict[str, Decimal] = {}
         try:
             st = self.hl.state()
@@ -384,10 +476,22 @@ class PairExecutor:
         except Exception as e:                             # unread HL account: no openings
             ok[E.HL] = False
             self.log(f"[pair-exec] Hyperliquid account unread: {type(e).__name__}")
-        if hl_liqs:
-            for c, cv in list(coins.items()):
-                if c in hl_liqs:
-                    coins[c] = replace(cv, hl_liq_px=hl_liqs[c])
+        mu_fn = getattr(self.hl, "margin_used", None)
+        if callable(mu_fn) and st is not None:
+            try:
+                used = mu_fn(st)
+            except Exception as e:                         # unread margin: production opens nothing (engine.margin_blockers)
+                self.log(f"[pair-exec] Hyperliquid margin used unread: {type(e).__name__}")
+        rates: Mapping[str, Decimal] = {}
+        fr_fn = getattr(self.hl, "funding_rates", None)
+        if callable(fr_fn) and coins:
+            try:
+                rates = fr_fn() or {}
+            except Exception as e:                         # unread funding: no stop fires blind; production opens nothing
+                self.log(f"[pair-exec] Hyperliquid funding unread: {type(e).__name__}")
+        for c, cv in list(coins.items()):
+            if c in hl_liqs or c in rates:
+                coins[c] = replace(cv, hl_liq_px=hl_liqs.get(c, cv.hl_liq_px), hl_funding_h=rates.get(c, cv.hl_funding_h))
         if (self.dir / REBASELINE).exists() and total is not None and hl_pos is not None:
             self._rebaseline(total, hl_pos)
         blockers: List[str] = []
@@ -406,14 +510,14 @@ class PairExecutor:
             blockers.append("foreign orders: " + "; ".join(self.foreign[:3]))
         self.mk = E.Market(now_ms=self.mono_ms(), coins=coins, fx=fx, fx_errors=tuple(fx_errs), bn_free=free,
                            bn_baseline=dict(self.baseline["bn"]), hl_account_value=av, hl_total_ntl=ntl, venue_ok=ok,
-                           blockers=tuple(blockers))
+                           blockers=tuple(blockers), hl_margin_used=used)
         return self.mk
 
     def _fx(self) -> Tuple[Optional[Decimal], List[str]]:
         if self.rc.fx_fixed is not None:
             return self.rc.fx_fixed, []
         try:
-            b = self.bn.book("USDC", "USDCUSDT")
+            b = self._read_book(E.BN, "USDC", "USDCUSDT", need_depth=False)
         except Exception as e:                             # no FX, no openings (docs/pending/hl_vs_cex_usdc_usdt_basis.md); the last
             return self.last_fx, [f"USDCUSDT unread: {type(e).__name__}"]     # rate only values the book
         x = b.mid
@@ -546,23 +650,59 @@ class PairExecutor:
                  f"filled {cfb.S(out.filled)} {out.reason[:80]}")
         return out
 
-    def _refresh_after(self, mk: E.Market, it: E.Intent, out: E.Outcome) -> E.Market:
-        """New books for the coin just traded (we consumed liquidity) and the balances moved by the fill, without an account read."""
+    def _refresh_books(self, coin: str, symbols: Mapping[str, str], order: Sequence[str]) -> Tuple[Dict[str, E.Book], Dict[str, str],
+                                                                                                    List[str], bool]:
+        """Books for the venues in `order` (the hedge venue first): the cache's at zero round trips; the misses over REST, both in
+        parallel when both missed. (books, source per venue: ws | rest | error, errors, parallel?)."""
+        got: Dict[str, E.Book] = {}
+        src: Dict[str, str] = {}
+        errs: List[str] = []
+        miss = []
+        for v in order:
+            b = self._cached(v, symbols[v], need_depth=False)
+            if b is not None:
+                got[v], src[v] = b, "ws"
+            else:
+                miss.append(v)
+        res: Dict[str, Tuple[Optional[E.Book], str]] = {}
+        futs: Dict[str, Any] = {}
+        if len(miss) == 2 and self.rc.parallel_refresh:
+            for v in miss:
+                try:
+                    futs[v] = refresh_pool().submit(self._rest_book, v, coin, symbols[v])
+                except RuntimeError:                       # a pool shut down at interpreter exit: the rest is read inline
+                    break
+            res = {v: f.result() for v, f in futs.items()}  # every submitted read ends before any inline one: one thread per leg
+        parallel = len(futs) == 2
+        for v in miss:
+            if v not in res:
+                res[v] = self._rest_book(v, coin, symbols[v])
+        for v in miss:
+            b, e = res[v]
+            if b is not None:
+                got[v], src[v] = b, "rest"
+            else:
+                src[v] = "error"
+                errs.append(f"{v} refresh: {e}")
+        return got, src, errs, parallel
+
+    def _refresh_after(self, mk: E.Market, it: E.Intent, out: E.Outcome, rep: Optional[Dict[str, Any]] = None) -> E.Market:
+        """New books for the coin just traded (we consumed liquidity; the hedge prices off the other venue) and the balances moved by
+        the fill, without an account read. Zero round trips when the WS cache is warm; at most one REST round trip otherwise."""
         cv = mk.coins.get(it.coin)
         if cv is None:
             return mk
         s = self.specs.get(it.coin) or CoinSpec(it.coin, f"{it.coin}USDT", it.coin)
-        bn_b, hl_b, errs = cv.bn, cv.hl, list(cv.errors)
-        for v in (E.BN, E.HL):
-            try:
-                if v == E.BN:
-                    bn_b = self.bn.book(it.coin, s.bn_symbol)
-                else:
-                    hl_b = self.hl.book(it.coin, it.coin)
-            except Exception as e:                         # the old book stays and ages out of freshness
-                errs.append(f"{v} refresh: {type(e).__name__}")
+        t0 = self.mono_ms()
+        hedge = E.HL if it.venue == E.BN else E.BN
+        got, src, new_errs, parallel = self._refresh_books(it.coin, {E.BN: s.bn_symbol, E.HL: it.coin}, (hedge, it.venue))
+        bn_b, hl_b = got.get(E.BN, cv.bn), got.get(E.HL, cv.hl)  # a failed read keeps the old book: it ages out of freshness
+        errs = list(cv.errors) + new_errs
+        if rep is not None:
+            rep.setdefault("refresh", []).append({"coin": it.coin, "after": it.cloid, "hedge_venue": hedge, E.BN: src.get(E.BN),
+                                                  E.HL: src.get(E.HL), "parallel": parallel, "ms": self.mono_ms() - t0})
         free = dict(mk.bn_free) if mk.bn_free is not None else None
-        ntl = mk.hl_total_ntl
+        ntl, used = mk.hl_total_ntl, mk.hl_margin_used
         if out.state == E.DONE and out.filled > 0:
             if it.venue == E.BN and free is not None:
                 free[s.bn_base] = free.get(s.bn_base, Decimal(0)) + E.fill_delta(it, out)
@@ -570,10 +710,13 @@ class PairExecutor:
                 fee_q = out.fee if out.fee_ccy == "USDT" else Decimal(0)
                 free["USDT"] = free.get("USDT", Decimal(0)) + (-quote - fee_q if it.side == E.BUY else quote - fee_q)
             elif it.venue == E.HL and ntl is not None:
-                ntl = ntl + (out.filled * it.ref_px if it.side == E.SELL else -out.filled * it.ref_px)
+                d_ntl = out.filled * it.ref_px if it.side == E.SELL else -out.filled * it.ref_px
+                if used is not None:                       # margin moves with notional; 1 per notional (1x) bounds it when unknown
+                    used = max(Decimal(0), used + d_ntl * E.margin_per_notional(used, ntl))
+                ntl = ntl + d_ntl
         coins = dict(mk.coins)
         coins[it.coin] = replace(cv, bn=bn_b, hl=hl_b, errors=tuple(errs))
-        self.mk = replace(mk, coins=coins, bn_free=free, hl_total_ntl=ntl, now_ms=self.mono_ms())
+        self.mk = replace(mk, coins=coins, bn_free=free, hl_total_ntl=ntl, hl_margin_used=used, now_ms=self.mono_ms())
         return self.mk
 
     # -- one pass
@@ -605,7 +748,7 @@ class PairExecutor:
                 break
             leads += d.intent.role == E.LEAD
             out = self._execute(d, rep)
-            mk = self._refresh_after(mk, d.intent, out)
+            mk = self._refresh_after(mk, d.intent, out, rep)
             if out.state == E.UNKNOWN:
                 break
         rep["invariants"] = E.check_invariants(self.pairs, mk, self.cfg)
@@ -632,7 +775,20 @@ class PairExecutor:
                         "broken": p.broken, "clip": p.clip.to_json() if p.clip else None, "pending": sorted(p.pending),
                         "orders": p.orders, "fees_usdt": p.fees_usdt, "fees_usdc": p.fees_usdc}
         book_def, _ = E.book_margin_defense(self.pairs, mk, self.cfg)
+        util = E.venue_utilization(self.pairs, mk)
+        funding = {}
+        for c in coins:
+            cv = mk.coins.get(c)
+            if cv is not None:
+                funding[c] = {"rate_h": cv.hl_funding_h, "stop": E.funding_stop(cv, self.cfg)}
+        ws_orders = getattr(self.bn, "ws_status", None)
         doc = {"env": self.cfg.env, "execution_mode": gate.EXECUTION_MODE, "live_order_capable": gate.LIVE_ORDER_CAPABLE,
+               "production_gate": gate.production_readiness(),
+               "venue_margin": {"cap": self.cfg.max_venue_margin_frac, "utilization": util},
+               "funding": {"stop_per_h": self.cfg.hl_funding_stop_h, "pairs": funding},
+               "books": {"ws_cache": None if self.books is None else self.books.stats(), "feeds": [f.status() for f in self.feeds],
+                         "last_refresh": list(rep.get("refresh", ()))[-3:]},
+               "bn_ws_orders": ws_orders() if callable(ws_orders) else None,
                "wall_ms": self.wall_ms(), "flags": asdict(fl), "fx": mk.fx, "fx_errors": list(mk.fx_errors), "venue_ok": dict(mk.venue_ok),
                "margin_defense": {"state": book_def.state, "coin": book_def.coin, "d_sigma": book_def.d_sigma, "reason": book_def.reason},
                "blockers": list(mk.blockers), "findings": list(self.findings), "pairs": pairs, "invariants": list(rep.get("invariants", ())),

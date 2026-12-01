@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v22.3.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v22.3.1).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "22.3.0";
+  const VERSION = "22.3.1";
   const SOLANA_RSS_GUARD_MB = 500;
   const SOLANA_RUST_ENGINES = Object.freeze([
     Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
@@ -110,7 +110,7 @@
   const PAGE_EXPLAINERS = Object.freeze({
     home: Object.freeze({
       badge: "HOME COMMAND",
-      text: "Executive overview connecting live public feeds, the 138-module upgraded strategy estate, risk guardrails, and live-money readiness gates in one screen.",
+      text: "Executive overview connecting live public feeds, the upgraded strategy estate, risk guardrails, and live-money readiness gates in one screen.",
       liveCapable: true,
       flow: "Feeds -> Strategies -> Risk -> Execution",
     }),
@@ -118,7 +118,7 @@
       badge: "NEURAL COMMAND",
       text: "Full read-only telemetry deck across all 5 Neural Meshes, 6 Wave 31 Secrets, 15 Cross-Desk Couplings, 11 Disarmed Bots, 15 Venues, and Paper Book Health.",
       liveCapable: false,
-      flow: "22-Stage Read-Only Telemetry Hub",
+      flow: "51-Stage Read-Only Telemetry Hub",
     }),
     trading: Object.freeze({
       badge: "TRADING DESK",
@@ -128,7 +128,7 @@
     }),
     strategies: Object.freeze({
       badge: "STRATEGY ESTATE",
-      text: "Searchable directory of all 138 strategy modules across 10 desks and 15 venues, plus stack allocations, forward tests, and upgrade coverage (100% of active sleeves).",
+      text: "Searchable directory of all strategy modules across 10 desks and 15 venues, plus stack allocations, forward tests, and upgrade coverage (100% of active sleeves).",
       liveCapable: false,
       flow: "Research -> 9-Upgrade Adapter -> Paper & Stacks",
     }),
@@ -224,9 +224,9 @@
     Object.freeze({ desk_id: "flow_detective", name: "Flow & Detective (H1–H16)", mnemonic: "FLOW", modules: "TWAP-follow · Depeg redemption · Detective H1–H16", venues: "Hyperliquid · Stablecoins · Multi-Venue", mode: "PAPER_SHADOW", status: "STAGED", posture: "SHADOW_STANDBY", feed_source: "onchain_flow", feed_backed: false, kill_switch: "READY", headline_metric: "TWAP-follow · depeg redemption · Detective H1-H16" }),
   ]);
   const ZERO_CAP_DEFAULT_VENUES = Object.freeze([
-    Object.freeze({ venue_id: "hyperevm", name: "HyperEVM", chain_id: "999", daily_ev_range_usd: "$130-$262", observed_daily_ev_usd: null, contract_status: "MEV Kit v2.4 (Disarmed)", svr_status: "RedStone Atom / No SVR", capital_required_usd: "0", role: "Track 1 Primary", status: "STAGED", feed_backed: false }),
-    Object.freeze({ venue_id: "avalanche", name: "Avalanche", chain_id: "43114", daily_ev_range_usd: "$80-$163", observed_daily_ev_usd: null, contract_status: "Drop-In v2.4 Ready", svr_status: "No SVR (PGA + Aave V3)", capital_required_usd: "0", role: "Wave 2 Expansion", status: "STAGED", feed_backed: false }),
-    Object.freeze({ venue_id: "xlayer", name: "X Layer", chain_id: "196", daily_ev_range_usd: "$55-$112", observed_daily_ev_usd: null, contract_status: "Drop-In v2.4 Ready", svr_status: "No SVR (Morpho 0-bp)", capital_required_usd: "0", role: "Wave 2 Expansion", status: "STAGED", feed_backed: false }),
+    Object.freeze({ venue_id: "hyperevm", name: "HyperEVM", chain_id: "999", daily_ev_range_usd: "$130-$262", observed_daily_ev_usd: null, contract_status: "MEV Kit v2.5 (Disarmed)", svr_status: "RedStone Atom / No SVR", capital_required_usd: "0", role: "Track 1 Primary", status: "STAGED", feed_backed: false }),
+    Object.freeze({ venue_id: "avalanche", name: "Avalanche", chain_id: "43114", daily_ev_range_usd: "$80-$163", observed_daily_ev_usd: null, contract_status: "Drop-In v2.5 Ready", svr_status: "No SVR (PGA + Aave V3)", capital_required_usd: "0", role: "Wave 2 Expansion", status: "STAGED", feed_backed: false }),
+    Object.freeze({ venue_id: "xlayer", name: "X Layer", chain_id: "196", daily_ev_range_usd: "$55-$112", observed_daily_ev_usd: null, contract_status: "Drop-In v2.5 Ready", svr_status: "No SVR (Morpho 0-bp)", capital_required_usd: "0", role: "Wave 2 Expansion", status: "STAGED", feed_backed: false }),
     Object.freeze({ venue_id: "sui", name: "Sui", chain_id: "Zero-Contract PTB", daily_ev_range_usd: "$155-$254", observed_daily_ev_usd: null, contract_status: "0 Contracts (Move PTB)", svr_status: "Shio SIP-19 / No SVR", capital_required_usd: "0", role: "Zero-Contract PTB", status: "STAGED", feed_backed: false }),
     Object.freeze({ venue_id: "flare", name: "Flare", chain_id: "14", daily_ev_range_usd: "$35-$90", observed_daily_ev_usd: null, contract_status: "FTSOv2 Adapter Ready", svr_status: "No SVR (FTSOv2 + SparkDEX)", capital_required_usd: "0", role: "Wave 2 Expansion", status: "STAGED", feed_backed: false }),
     Object.freeze({ venue_id: "plasma", name: "Plasma", chain_id: "9745", daily_ev_range_usd: "$2 quiet / $90 tail", observed_daily_ev_usd: null, contract_status: "Passive Watchdog", svr_status: "No SVR ($425M Aave Crash)", capital_required_usd: "0", role: "Passive Crash Watchdog", status: "WATCHDOG", feed_backed: false }),
@@ -1969,6 +1969,73 @@
     return null;
   }
 
+  const ZC_NON_LIVE_TOKENS = Object.freeze([
+    "simulated", "offline_sample", "offline-sample", "offline", "fixture", "stress_fixture",
+    "paper", "paper_shadow", "paper_shadow_only", "dry_run", "synthetic", "preview",
+    "ready_preview", "guarded_preview", "offline_no_feeds", "offline_preview",
+  ]);
+
+  function isNonLiveFeedToken(raw) {
+    const s = String(raw == null ? "" : raw).trim().toLowerCase();
+    if (!s) return false;
+    if (ZC_NON_LIVE_TOKENS.indexOf(s) >= 0) return true;
+    return s.indexOf("simulat") >= 0 || s.indexOf("fixture") >= 0 || s.indexOf("offline") >= 0 || s.indexOf("paper") >= 0 || s.indexOf("preview") >= 0;
+  }
+
+  function classifyZeroCapFeedOrigin(zc, srcObj) {
+    const data = srcObj && typeof srcObj === "object" ? srcObj : {};
+    const iw = data.intel_workbench && typeof data.intel_workbench === "object" ? data.intel_workbench : {};
+    const summary = iw.intel_summary && typeof iw.intel_summary === "object" ? iw.intel_summary : {};
+    const z = zc && typeof zc === "object" ? zc : null;
+    const activeFeeds = z && isNum(z.active_feeds_count) ? z.active_feeds_count : 0;
+    const hasLiveFeeds = activeFeeds > 0;
+    if (!z || !hasLiveFeeds) {
+      return { simulated: true, offline: true, mode: "offline", badge: "SIMULATED", label: "OFFLINE / SIMULATED" };
+    }
+    const readiness = z.monday_hyperevm_readiness && typeof z.monday_hyperevm_readiness === "object"
+      ? z.monday_hyperevm_readiness
+      : {};
+    const explicitSim =
+      z.is_simulated === true ||
+      z.simulated === true ||
+      summary.is_simulated === true ||
+      (isNum(z.simulated_feeds_count) && z.simulated_feeds_count > 0) ||
+      (Array.isArray(z.simulated_feeds) && z.simulated_feeds.length > 0) ||
+      isNonLiveFeedToken(z.data_origin) ||
+      isNonLiveFeedToken(z.feed_origin) ||
+      isNonLiveFeedToken(z.origin) ||
+      isNonLiveFeedToken(z.feed_status) ||
+      isNonLiveFeedToken(z.status) ||
+      isNonLiveFeedToken(z.mode) ||
+      isNonLiveFeedToken(z.execution_mode) ||
+      isNonLiveFeedToken(readiness.status) ||
+      isNonLiveFeedToken(readiness.tier_label) ||
+      isNonLiveFeedToken(summary.data_origin) ||
+      isNonLiveFeedToken(summary.input_mode);
+
+    const feedStatuses = z.feed_statuses && typeof z.feed_statuses === "object" ? z.feed_statuses : {};
+    const anyFeedNonLive = Object.keys(feedStatuses).some(function (k) {
+      return isNonLiveFeedToken(feedStatuses[k]);
+    });
+    const sleevesObj = z.sleeves && typeof z.sleeves === "object" ? z.sleeves : {};
+    const anySleeveNonLive = Object.keys(sleevesObj).some(function (k) {
+      const sl = sleevesObj[k];
+      return sl && typeof sl === "object" && (
+        sl.is_simulated === true || isNonLiveFeedToken(sl.status) || isNonLiveFeedToken(sl.data_origin) || isNonLiveFeedToken(sl.feed_status)
+      );
+    });
+
+    const isPaperOrDisarmed = z.paper_shadow_only !== false || z.live_order_capable !== true;
+    const rawOrigin = String(z.data_origin || z.feed_status || "").trim().toLowerCase();
+    const isVerifiedLive = !explicitSim && !anyFeedNonLive && !anySleeveNonLive && !isPaperOrDisarmed &&
+      (rawOrigin === "live" || rawOrigin === "live_realized" || rawOrigin === "live_public");
+
+    if (isVerifiedLive) {
+      return { simulated: false, offline: false, mode: "live", badge: "LIVE", label: "LIVE" };
+    }
+    return { simulated: true, offline: false, mode: "simulated", badge: "SIMULATED", label: "SIMULATED · PAPER MODEL" };
+  }
+
   function renderZeroCapWarRoomHtml(srcObj, opts) {
     const options = opts && typeof opts === "object" ? opts : {};
     const rawTab = String(options.zcTab || "all").trim().toLowerCase();
@@ -1977,6 +2044,9 @@
     const activeFeeds = zc && isNum(zc.active_feeds_count) ? zc.active_feeds_count : 0;
     const totalFeeds = zc && isNum(zc.total_feeds_count) && zc.total_feeds_count > 0 ? zc.total_feeds_count : 6;
     const hasLiveFeeds = activeFeeds > 0;
+    const zcOrigin = classifyZeroCapFeedOrigin(zc, srcObj);
+    const isSimulated = zcOrigin.simulated === true;
+    const simBadgeHtml = isSimulated ? '<span class="pill info" data-zc-simulated-badge="1">' + esc(zcOrigin.badge) + "</span>" : "";
     const readiness = zc && zc.monday_hyperevm_readiness && typeof zc.monday_hyperevm_readiness === "object"
       ? zc.monday_hyperevm_readiness
       : {};
@@ -1991,7 +2061,8 @@
 
     const readyStatus = String(readiness.status || (hasLiveFeeds ? "READY_PREVIEW" : "OFFLINE_NO_FEEDS")).toUpperCase();
     const readyLabel = hasLiveFeeds ? readyStatus : "OFFLINE FALLBACK";
-    const readyTone = hasLiveFeeds ? (statusTone(readyStatus) || "info") : "info";
+    const rawReadyTone = hasLiveFeeds ? (statusTone(readyStatus) || "info") : "info";
+    const readyTone = isSimulated && rawReadyTone === "ok" ? "info" : rawReadyTone;
     const breakerState = String(readiness.breaker_state || (hasLiveFeeds ? "RUNNING" : "STANDBY")).toUpperCase();
     const crashOk = readiness.crash_reserves_ok === true
       ? "3× VERIFIED"
@@ -2007,12 +2078,12 @@
       : "$0 collateral · gas float only";
     const combinedEvN = zc ? parseFiniteNum(zc.combined_daily_ev_usd) : null;
     const combinedEvTxt = hasLiveFeeds && combinedEvN !== null
-      ? fmtCompactUsd(combinedEvN, false) + "/day (offline model)"
+      ? fmtCompactUsd(combinedEvN, false) + (isSimulated ? "/d · SIMULATED model (not live yield)" : "/day")
       : "Offline preview · awaiting intel_summary.json";
     const deployN = isNum(readiness.deploy_now_venues) ? readiness.deploy_now_venues : 0;
     const deployEvN = parseFiniteNum(readiness.deploy_now_daily_ev_usd);
     const deployTxt = hasLiveFeeds
-      ? String(deployN) + " venues" + (deployEvN !== null ? " · " + fmtCompactUsd(deployEvN, false) + "/d" : "")
+      ? String(deployN) + " venues" + (deployEvN !== null ? " · " + fmtCompactUsd(deployEvN, false) + (isSimulated ? "/d (SIMULATED)" : "/d") : "")
       : "Run refresh_all_intel.py --sample";
 
     const tabDefs = [
@@ -2042,7 +2113,7 @@
       '<span class="iw-mnemonic">TRACK 1 · ZERO-CAP</span>' +
       pill("DISARMED PREVIEW", readyTone === "bad" ? "bad" : "ok") +
       "</div>" +
-      '<div class="zc-track-title">HyperEVM Zero-Capital MEV Kit v2.4 — $0 Collateral</div>' +
+      '<div class="zc-track-title">HyperEVM Zero-Capital MEV Kit v2.5 — $0 Collateral</div>' +
       '<div class="iw-kv-grid">' +
       kv("Revert Breaker", esc(breakerState), statusTone(breakerState) === "bad" ? "down" : statusTone(breakerState) === "warn" ? "warn-t" : "up") +
       kv("Crash-Day Gas Reserve", esc(crashOk), crashCls) +
@@ -2050,15 +2121,16 @@
       kv("Fleet Coverage", esc(hasLiveFeeds ? String(readiness.funded_venue_count || 0) + " funded · " + String(readiness.active_chain_count || 0) + " active" : "8 venues staged")) +
       "</div>" +
       "</div>" +
-      '<div class="zc-track-card" data-zc-track="2">' +
+      '<div class="zc-track-card" data-zc-track="2"' + (isSimulated ? ' data-zc-simulated="1"' : "") + ">" +
       '<div class="zc-track-head">' +
       '<span class="iw-mnemonic">TRACK 2 · MAINNET</span>' +
+      simBadgeHtml +
       (readiness.mainnet_armed === true ? pill("MAINNET ARMED", "bad") : pill("DISARMED UNTIL FUNDED", "ok")) +
       "</div>" +
       '<div class="zc-track-title">Mainnet Strategy-Ready — Disarmed Until Funded</div>' +
       '<div class="iw-kv-grid">' +
       kv("Collateral Risk", esc("$0 live risk · owner arming required"), "up") +
-      kv("Combined Modeled EV", esc(combinedEvTxt), hasLiveFeeds && combinedEvN && combinedEvN > 0 ? "up" : "soft") +
+      kv(isSimulated ? "Combined Simulated EV" : "Combined Modeled EV", esc(combinedEvTxt), isSimulated ? "soft" : (hasLiveFeeds && combinedEvN && combinedEvN > 0 ? "up" : "soft")) +
       kv("Deploy-Now Expansion", esc(deployTxt)) +
       kv("Isolation & Safety", esc("3-Plane Isolated · Zero Keys"), "up") +
       "</div>" +
@@ -2068,33 +2140,40 @@
     const venueRowsHtml = venues.map(function (v) {
       const row = v && typeof v === "object" ? v : {};
       const obsN = parseFiniteNum(row.observed_daily_ev_usd);
+      const rowSim = isSimulated || row.is_simulated === true || isNonLiveFeedToken(row.data_origin) || isNonLiveFeedToken(row.status);
       const evDisplay = row.feed_backed && obsN !== null
-        ? fmtCompactUsd(obsN, false) + "/d (" + String(row.daily_ev_range_usd || "–") + ")"
+        ? fmtCompactUsd(obsN, false) + (rowSim ? "/d sim (" : "/d (") + String(row.daily_ev_range_usd || "–") + ")"
         : String(row.daily_ev_range_usd || "–");
       const capStr = String(row.capital_required_usd || "0");
       const capLabel = capStr === "0" ? "$0" : fmtZeroCapUsd(capStr);
       const st = String(row.status || "STAGED").toUpperCase();
+      const rowTone = rowSim && statusTone(st) === "ok" ? "info" : statusTone(st);
       return (
-        '<tr data-zc-venue="' + esc(row.venue_id || "") + '">' +
+        '<tr data-zc-venue="' + esc(row.venue_id || "") + '"' + (rowSim ? ' data-zc-simulated="1"' : "") + ">" +
         '<td><div class="zc-venue-name"><b>' + esc(row.name || "–") + '</b><span class="zc-venue-role">' + esc(row.role || "") + "</span></div></td>" +
         '<td class="mono small">' + esc(row.chain_id || "–") + "</td>" +
-        '<td class="n ' + (row.feed_backed ? "up" : "soft") + '">' + esc(evDisplay) + "</td>" +
+        '<td class="n ' + (row.feed_backed && !rowSim ? "up" : "soft") + '">' + esc(evDisplay) + "</td>" +
         '<td class="small zc-wrap-cell">' + esc(row.contract_status || "–") + "</td>" +
         '<td class="small zc-wrap-cell">' + esc(row.svr_status || "–") + "</td>" +
         '<td class="n up"><b>' + esc(capLabel) + "</b></td>" +
-        "<td>" + pill(st, statusTone(st)) + "</td>" +
+        "<td>" + pill(st, rowTone) + "</td>" +
         "</tr>"
       );
     }).join("");
 
+    const matrixSubTxt = isSimulated
+      ? (hasLiveFeeds ? "Simulated / fixture model telemetry (not live realized yield) · $0 collateral" : "Offline reference expansion matrix (simulated ranges) · $0 collateral")
+      : (hasLiveFeeds ? "Live feed telemetry · $0 collateral" : "Reference expansion matrix · $0 collateral");
+
     const matrixHtml = (activeTab === "all" || activeTab === "venues")
-      ? '<div class="zc-matrix-wrap" data-zc-venue-matrix="1" tabindex="-1">' +
+      ? '<div class="zc-matrix-wrap" data-zc-venue-matrix="1"' + (isSimulated ? ' data-zc-simulated="1"' : "") + ' tabindex="-1">' +
         '<div class="zc-subhead">' +
         '<b>Global Multi-Chain Expansion Venue Matrix</b>' +
-        '<span class="small muted">' + esc(hasLiveFeeds ? "Live offline-model feed telemetry · $0 collateral" : "Reference expansion matrix · $0 collateral") + "</span>" +
+        simBadgeHtml +
+        '<span class="small muted">' + esc(matrixSubTxt) + "</span>" +
         "</div>" +
         '<div class="tw"><table class="iw-table zc-table"><thead><tr>' +
-        '<th>Venue</th><th>Chain ID</th><th class="n">Daily EV Range</th><th>Contract Status</th><th>SVR / OEV</th><th class="n">Capital</th><th>Posture</th>' +
+        '<th>Venue</th><th>Chain ID</th><th class="n">' + esc(isSimulated ? "Daily EV Range (Simulated)" : "Daily EV Range") + '</th><th>Contract Status</th><th>SVR / OEV</th><th class="n">Capital</th><th>Posture</th>' +
         "</tr></thead><tbody>" +
         venueRowsHtml +
         "</tbody></table></div>" +
@@ -2105,45 +2184,56 @@
     const suiSt = String(sui.status || "MISSING").toUpperCase();
     const quietSt = String(quiet.status || "MISSING").toUpperCase();
     const gemsSt = String(gems.status || "MISSING").toUpperCase();
-    const keeperEvTxt = gems.keeper_algebra_daily_ev_usd != null ? fmtZeroCapUsd(gems.keeper_algebra_daily_ev_usd) + "/d" : "–";
+    const felixSim = isSimulated || felix.is_simulated === true || isNonLiveFeedToken(felixSt) || isNonLiveFeedToken(felix.data_origin);
+    const suiSim = isSimulated || sui.is_simulated === true || isNonLiveFeedToken(suiSt) || isNonLiveFeedToken(sui.data_origin);
+    const quietSim = isSimulated || quiet.is_simulated === true || isNonLiveFeedToken(quietSt) || isNonLiveFeedToken(quiet.data_origin);
+    const gemsSim = isSimulated || gems.is_simulated === true || isNonLiveFeedToken(gemsSt) || isNonLiveFeedToken(gems.data_origin);
+    const slTone = function (st, sim) {
+      const t = statusTone(st);
+      return sim && t === "ok" ? "info" : t;
+    };
+    const slBadge = function (sim) {
+      return sim ? '<span class="pill info" data-zc-simulated-badge="1">SIMULATED</span>' : "";
+    };
+    const keeperEvTxt = gems.keeper_algebra_daily_ev_usd != null ? fmtZeroCapUsd(gems.keeper_algebra_daily_ev_usd) + (gemsSim ? "/d (sim)" : "/d") : "–";
 
     const sleevesHtml = (activeTab === "all" || activeTab === "sleeves")
-      ? '<div class="zc-sleeves-grid" data-zc-sleeves="1">' +
-        '<div class="zc-sleeve-card" data-zc-sleeve="felix" tabindex="-1">' +
-        '<div class="zc-sleeve-head"><span class="iw-mnemonic">FELIX</span>' + pill(felixSt, statusTone(felixSt)) + "</div>" +
+      ? '<div class="zc-sleeves-grid" data-zc-sleeves="1"' + (isSimulated ? ' data-zc-simulated="1"' : "") + ">" +
+        '<div class="zc-sleeve-card" data-zc-sleeve="felix"' + (felixSim ? ' data-zc-simulated="1"' : "") + ' tabindex="-1">' +
+        '<div class="zc-sleeve-head"><span class="iw-mnemonic">FELIX</span>' + slBadge(felixSim) + pill(felixSt, slTone(felixSt, felixSim)) + "</div>" +
         '<div class="zc-sleeve-title">Felix CDP + Zombie Troves</div>' +
         '<div class="iw-kv-grid">' +
         kv("Actionable / Liq Troves", esc(felixSt !== "MISSING" ? String(felix.actionable_troves || 0) + " / " + String(felix.liquidatable_troves || 0) : "–")) +
-        kv("Risk-Adj Net EV", esc(felixSt !== "MISSING" ? fmtZeroCapUsd(felix.risk_adjusted_ev_usd) : "–"), felixSt === "OK" ? "up" : "") +
+        kv("Risk-Adj Net EV", esc(felixSt !== "MISSING" ? fmtZeroCapUsd(felix.risk_adjusted_ev_usd) + (felixSim ? " (sim)" : "") : "–"), felixSim ? "soft" : (felixSt === "OK" ? "up" : "")) +
         kv("Liq Debt Pool", esc(felixSt !== "MISSING" ? fmtZeroCapUsd(felix.liquidatable_debt_usd) : "–")) +
         kv("Flash / Capital", esc("Direct EOA · $0")) +
         "</div>" +
         "</div>" +
-        '<div class="zc-sleeve-card" data-zc-sleeve="sui" tabindex="-1">' +
-        '<div class="zc-sleeve-head"><span class="iw-mnemonic">SUI</span>' + pill(suiSt, statusTone(suiSt)) + "</div>" +
+        '<div class="zc-sleeve-card" data-zc-sleeve="sui"' + (suiSim ? ' data-zc-simulated="1"' : "") + ' tabindex="-1">' +
+        '<div class="zc-sleeve-head"><span class="iw-mnemonic">SUI</span>' + slBadge(suiSim) + pill(suiSt, slTone(suiSt, suiSim)) + "</div>" +
         '<div class="zc-sleeve-title">Sui DeepBook V3 + Instant-Unstake LST PTBs</div>' +
         '<div class="iw-kv-grid">' +
         kv("Move Contracts", esc("0 (Native PTB)"), "up") +
-        kv("Expected Net EV", esc(suiSt !== "MISSING" ? fmtZeroCapUsd(sui.expected_net_ev_usd) : "–"), suiSt === "OK" ? "up" : "") +
+        kv("Expected Net EV", esc(suiSt !== "MISSING" ? fmtZeroCapUsd(sui.expected_net_ev_usd) + (suiSim ? " (sim)" : "") : "–"), suiSim ? "soft" : (suiSt === "OK" ? "up" : "")) +
         kv("DeepBook 0% / Exec", esc(suiSt !== "MISSING" ? String(sui.deepbook_zero_fee_plans || 0) + " / " + String(sui.executable_count || 0) : "–")) +
         kv("LST / Liq / Bucket", esc(suiSt !== "MISSING" ? String(sui.lst_executable_count || 0) + " / " + String(sui.liquidation_executable_count || 0) + " / " + String(sui.bucket_usdb_executable_count || 0) : "–")) +
         "</div>" +
         "</div>" +
-        '<div class="zc-sleeve-card" data-zc-sleeve="quiet_day" tabindex="-1">' +
-        '<div class="zc-sleeve-head"><span class="iw-mnemonic">QUIET</span>' + pill(quietSt, statusTone(quietSt)) + "</div>" +
+        '<div class="zc-sleeve-card" data-zc-sleeve="quiet_day"' + (quietSim ? ' data-zc-simulated="1"' : "") + ' tabindex="-1">' +
+        '<div class="zc-sleeve-head"><span class="iw-mnemonic">QUIET</span>' + slBadge(quietSim) + pill(quietSt, slTone(quietSt, quietSim)) + "</div>" +
         '<div class="zc-sleeve-title">Curve PegKeeperV2 / Sky bark &amp; redo / Avantis Keepers</div>' +
         '<div class="iw-kv-grid">' +
-        kv("Quiet-Day Daily EV", esc(quietSt !== "MISSING" ? fmtZeroCapUsd(quiet.daily_expected_net_usd) + "/d" : "–"), quietSt === "OK" ? "up" : "") +
+        kv("Quiet-Day Daily EV", esc(quietSt !== "MISSING" ? fmtZeroCapUsd(quiet.daily_expected_net_usd) + (quietSim ? "/d (sim)" : "/d") : "–"), quietSim ? "soft" : (quietSt === "OK" ? "up" : "")) +
         kv("PegKeeper / Sky EV", esc(gemsSt !== "MISSING" ? keeperEvTxt : "–")) +
         kv("LLAMMA / Avantis", esc(quietSt !== "MISSING" ? fmtZeroCapUsd(quiet.llamma_daily_ev_usd) + " / " + fmtZeroCapUsd(quiet.avantis_daily_ev_usd) : "–")) +
         kv("Executable Jobs", esc(quietSt !== "MISSING" ? String(quiet.executable_count || 0) + " · $0 cap" : "–")) +
         "</div>" +
         "</div>" +
-        '<div class="zc-sleeve-card" data-zc-sleeve="firepit" tabindex="-1">' +
-        '<div class="zc-sleeve-head"><span class="iw-mnemonic">GEMS</span>' + pill(gemsSt, statusTone(gemsSt)) + "</div>" +
+        '<div class="zc-sleeve-card" data-zc-sleeve="firepit"' + (gemsSim ? ' data-zc-simulated="1"' : "") + ' tabindex="-1">' +
+        '<div class="zc-sleeve-head"><span class="iw-mnemonic">GEMS</span>' + slBadge(gemsSim) + pill(gemsSt, slTone(gemsSt, gemsSim)) + "</div>" +
         '<div class="zc-sleeve-title">Uniswap Firepit / Morpho PreLiq / Algebra Fee Decay</div>' +
         '<div class="iw-kv-grid">' +
-        kv("Hidden-Gems Daily EV", esc(gemsSt !== "MISSING" ? fmtZeroCapUsd(gems.daily_expected_net_usd) + "/d" : "–"), gemsSt === "OK" ? "up" : "") +
+        kv("Hidden-Gems Daily EV", esc(gemsSt !== "MISSING" ? fmtZeroCapUsd(gems.daily_expected_net_usd) + (gemsSim ? "/d (sim)" : "/d") : "–"), gemsSim ? "soft" : (gemsSt === "OK" ? "up" : "")) +
         kv("Firepit Long-Tail", esc(gemsSt !== "MISSING" ? fmtZeroCapUsd(gems.firepit_long_tail_alpha_usd) : "–")) +
         kv("PreLiq / EVC / Decay", esc(gemsSt !== "MISSING" ? String(gems.morpho_preliq_exclusive_wins || 0) + " / " + String(gems.euler_nonzero_subaccount_wins || 0) + " / " + String(gems.algebra_fee_decay_wins || 0) : "–")) +
         kv("Executable / Cap", esc(gemsSt !== "MISSING" ? String(gems.executable_count || 0) + " · $0 cap" : "–")) +
@@ -2152,14 +2242,19 @@
         "</div>"
       : "";
 
+    const simNoticeHtml = isSimulated
+      ? '<div class="small muted zc-sim-notice" data-zc-sim-notice="1"><b>SIMULATED / PAPER MODEL:</b> Displayed daily EV figures are modeled from offline or fixture telemetry and are not live realized yield. Every rail ships disarmed ($0 live collateral at risk).</div>'
+      : "";
+
     return (
-      '<section class="zc-warroom" data-zero-cap-warroom="1" data-zc-active-tab="' + esc(activeTab) + '" tabindex="-1">' +
+      '<section class="zc-warroom" data-zero-cap-warroom="1" data-zc-active-tab="' + esc(activeTab) + '" data-zc-feed-mode="' + esc(zcOrigin.mode) + '"' + (isSimulated ? ' data-zc-simulated="1"' : "") + ' tabindex="-1">' +
       '<div class="zc-head">' +
       '<div class="zc-head-l">' +
       '<div class="iw-eyebrow">WAVE 12–16 ZERO-CAPITAL EXTRACTION WAR-ROOM · $0 COLLATERAL</div>' +
       '<div class="zc-title-row"><h3>Zero-Capital Extraction War-Room &amp; Global Venue Matrix</h3>' +
+      simBadgeHtml +
       pill(readyLabel, readyTone) +
-      pill(String(activeFeeds) + "/" + String(totalFeeds) + " FEEDS", hasLiveFeeds ? "ok" : "") +
+      pill(String(activeFeeds) + "/" + String(totalFeeds) + " FEEDS", hasLiveFeeds ? (isSimulated ? "info" : "ok") : "") +
       pill("$0 COLLATERAL", "ok") +
       pill("PAPER SHADOW", "info") +
       "</div>" +
@@ -2168,6 +2263,7 @@
       tabBtns +
       "</div>" +
       "</div>" +
+      simNoticeHtml +
       dualTrackHtml +
       matrixHtml +
       sleevesHtml +
@@ -2820,7 +2916,7 @@
 
     const headline = avail && ph.active_fleet_health_headline
       ? String(ph.active_fleet_health_headline)
-      : "Awaiting state/paper_book_health_audit.json — run 16-stage scripts/refresh_live_master_app.py to classify active live books vs historical archives.";
+      : "Awaiting state/paper_book_health_audit.json — run 51-stage scripts/refresh_live_master_app.py to classify active live books vs historical archives.";
 
     const bc = avail && ph.bucket_counts && typeof ph.bucket_counts === "object" ? ph.bucket_counts : {};
     const nActive = isNum(bc.ACTIVE_LIVE_TICKING) ? bc.ACTIVE_LIVE_TICKING : 0;
@@ -3599,7 +3695,7 @@
     }
 
     const engStatusLabel = !anyAvail
-      ? "STANDBY · RUN 26-STAGE REFRESH"
+      ? "STANDBY · RUN 51-STAGE REFRESH"
       : allEngComplete
         ? "100.00% COMPLETE"
         : (engHeadlinePct !== null ? engHeadlinePct.toFixed(2) + "%" : "PARTIAL") +
@@ -3759,7 +3855,7 @@
 
     if (!avail) {
       return {
-        html: '<div class="so-empty"><b>14-Venue Global Connector Snapshot Standby</b><span class="small muted">Run 26-stage scripts/refresh_live_master_app.py to generate state/multi_venue_golive_connector.json (14 active venues + Drift hard-block + MT5 demo-only guard).</span></div>',
+        html: '<div class="so-empty"><b>14-Venue Global Connector Snapshot Standby</b><span class="small muted">Run 51-stage scripts/refresh_live_master_app.py to generate state/multi_venue_golive_connector.json (14 active venues + Drift hard-block + MT5 demo-only guard).</span></div>',
         shownCount: 0,
         totalCount: 0,
         activeCount: 0,
@@ -3902,7 +3998,7 @@
       "</div>" +
       "</div>" +
       '<div class="md-rate-kpis">' +
-      '<div class="md-kpi-card"><span class="iw-k">Active Venues Engineering Ready</span><span class="md-kpi-val num up">' + esc(avail ? String(engReady) + "/" + String(activeTotal) : "Standby") + '</span><span class="small muted">' + esc(avgEng !== null ? avgEng.toFixed(2) + "% avg across 6 contract/fee/signing checks" : "Run 26-stage refresh") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Active Venues Engineering Ready</span><span class="md-kpi-val num up">' + esc(avail ? String(engReady) + "/" + String(activeTotal) : "Standby") + '</span><span class="small muted">' + esc(avgEng !== null ? avgEng.toFixed(2) + "% avg across 6 contract/fee/signing checks" : "Run 51-stage refresh") + "</span></div>" +
       '<div class="md-kpi-card"><span class="iw-k">Live Public API &amp; RPC Probes</span><span class="md-kpi-val num ' + (probesReq ? (epPass === epTot ? "up" : "warn-t") : "info") + '">' + esc(probesReq ? String(epPass) + "/" + String(epTot) + " PASS" : "Offline") + '</span><span class="small muted">9 venue HTTP endpoints + 7 chain RPCs (read-only)</span></div>' +
       '<div class="md-kpi-card"><span class="iw-k">Real Accounts Connected</span><span class="md-kpi-val num warn-t">' + esc(String(connected) + "/" + String(activeTotal)) + '</span><span class="small muted">Owner secret store only · zero keys in repo</span></div>' +
       '<div class="md-kpi-card"><span class="iw-k">Hard Guards &amp; Margin Isolation</span><span class="md-kpi-val num up">' + esc(String(guardsVer) + "/" + String(guardsTot) + " VERIFIED") + '</span><span class="small muted">Per-venue ≤80% cap · 0 cross-venue margin · 3-plane isolated</span></div>' +
@@ -3943,7 +4039,7 @@
         '<div class="iw-eyebrow">WAVE 35-F / 38-B · ZERO-COLLATERAL-FIRST 3-STAGE GO-LIVE COMMAND</div>' +
         '<h3>Stage 1 Atomic Zero-Collateral FIRST → Stage 2 Delta-Neutral → Stage 3 High-Alpha Directional</h3>' +
         '</div><div class="iw-badge-row">' + pill("OFFLINE STANDBY", "") + pill("PAPER_SHADOW_ONLY", "info") + "</div></div>" +
-        '<div class="so-empty"><b>Zero-Collateral Go-Live Snapshot Standby</b><span class="small muted">Run 26-stage scripts/refresh_live_master_app.py to generate state/zero_collateral_golive.json covering all 7 Stage-1 atomic systems, 5 Stage-2 delta-neutral compounders, 3 Stage-3 directional engines, Anti-Self-Sabotage audit &amp; 8-step rollout playbook.</span></div>' +
+        '<div class="so-empty"><b>Zero-Collateral Go-Live Snapshot Standby</b><span class="small muted">Run 51-stage scripts/refresh_live_master_app.py to generate state/zero_collateral_golive.json covering all 7 Stage-1 atomic systems, 5 Stage-2 delta-neutral compounders, 3 Stage-3 directional engines, Anti-Self-Sabotage audit &amp; 8-step rollout playbook.</span></div>' +
         "</section>"
       );
     }
@@ -5231,7 +5327,7 @@
       perfLedgerHtml +
       resurrectionHtml +
       venues14Html +
-      '<span class="src">Read-only viewer-safe live tracking (v21.16.0) · 26-stage refresh · honest data_origin provenance · zero orders, zero keys, zero external URLs · PAPER_SHADOW_ONLY</span>' +
+      '<span class="src">Read-only viewer-safe live tracking (v' + esc(VERSION) + ') · 51-stage refresh · honest data_origin provenance · zero orders, zero keys, zero external URLs · PAPER_SHADOW_ONLY</span>' +
       "</section>"
     );
   }
@@ -5297,7 +5393,7 @@
       : "—/6 Public Recorders";
     const l1Sub = "Upbit Kimchi · HL Peg · Weather · Rates";
 
-    // Layer 2: 138-Module Strategy Estate
+    // Layer 2: Strategy Estate
     const srSum = srAvail && sr.summary && typeof sr.summary === "object" ? sr.summary : {};
     const totalStratMods = srAvail && isNum(srSum.total_modules) ? srSum.total_modules : null;
     const activeStratCount = srAvail && isNum(srSum.active_strategy_count) ? srSum.active_strategy_count : null;
@@ -5305,8 +5401,8 @@
     const livePaperBooks = phAvail && isNum(phBc.ACTIVE_LIVE_TICKING)
       ? phBc.ACTIVE_LIVE_TICKING
       : (estAvail && est.summary && isNum(est.summary.live_paper_books_discovered) ? est.summary.live_paper_books_discovered : null);
-    const l2Title = totalStratMods !== null ? String(totalStratMods) + "-Module Strategy Estate" : "138-Module Strategy Estate";
-    const l2Metric = (activeStratCount !== null ? String(activeStratCount) + " Active Upgraded" : "65 Active Upgraded") + " · 10 Desks";
+    const l2Title = totalStratMods !== null ? String(totalStratMods) + "-Module Strategy Estate" : "Strategy Estate";
+    const l2Metric = (activeStratCount !== null ? String(activeStratCount) + " Active Upgraded" : "Active Upgraded") + " · 10 Desks";
     const l2Sub = (livePaperBooks !== null ? String(livePaperBooks) + " Live Paper Books" : "— Live Paper Books") + " · 15-Venue Matrix · 9/9 Upgrades";
     const l2PillTxt = srAvail && srSum.all_active_fully_covered ? "100% UPGRADED" : (srAvail ? "CATALOGED" : "STANDBY");
     const l2PillTone = srAvail && srSum.all_active_fully_covered ? "ok" : "info";
@@ -5463,8 +5559,8 @@
     const totalRustK = flAvail && isNum(rustObj.total_kernels_count) && rustObj.total_kernels_count > 0 ? rustObj.total_kernels_count : 13;
 
     const srSum = srAvail && sr.summary && typeof sr.summary === "object" ? sr.summary : {};
-    const totalMods = srAvail && isNum(srSum.total_modules) ? srSum.total_modules : 138;
-    const activeMods = srAvail && isNum(srSum.active_strategy_count) ? srSum.active_strategy_count : 65;
+    const totalMods = srAvail && isNum(srSum.total_modules) ? srSum.total_modules : null;
+    const activeMods = srAvail && isNum(srSum.active_strategy_count) ? srSum.active_strategy_count : null;
     const w33Native = srAvail && isNum(srSum.wave33_native_overlay_count) ? srSum.wave33_native_overlay_count : 0;
 
     const phVerdict = phAvail ? String(ph.active_fleet_health || "OFFLINE_NO_BOOKS").toUpperCase() : "OFFLINE_NO_SNAPSHOT";
@@ -5512,14 +5608,14 @@
         badge: isViewer ? "VIEW-ONLY" : "TELEMETRY STANDBY",
         tone: "info",
         title: "Paper-Book Health Snapshot Standby",
-        detail: "Run 16-stage refresh_live_master_app.py to audit live ticking books vs scheduled and historical archives.",
+        detail: "Run 51-stage scripts/refresh_live_master_app.py to audit live ticking books vs scheduled and historical archives.",
         href: "#/home/neural",
         extraAttr: ' data-sysmap-lt-tab="estate"',
         cta: "Open Estate Health ›",
       };
     }
 
-    // Action 2: Rust Speed-Stack OR 138-Module Strategy Estate Organizer
+    // Action 2: Rust Speed-Stack OR Strategy Estate Organizer
     let act2;
     if (flAvail && activeRustK !== null && activeRustK < totalRustK) {
       act2 = {
@@ -5535,7 +5631,9 @@
       act2 = {
         badge: srAvail ? "100% COVERED" : "ORGANIZED",
         tone: "ok",
-        title: "Browse " + String(totalMods) + " Strategy Modules (" + String(activeMods) + " Active Upgraded)",
+        title: totalMods !== null
+          ? "Browse " + String(totalMods) + " Strategy Modules" + (activeMods !== null ? " (" + String(activeMods) + " Active Upgraded)" : "")
+          : "Browse Strategy Estate Modules",
         detail: "Filter all 10 desks & 15 venues across 9 institutional upgrades" + (w33Native > 0 ? " (" + String(w33Native) + " with native Wave 33 overlay)" : "") + ". PAPER_SHADOW_ONLY.",
         href: "#/strategies/stacks",
         extraAttr: "",
@@ -5673,7 +5771,7 @@
         html:
           '<div class="so-empty" data-so-empty="1">' +
           '<b>Strategy Registry Offline Standby</b>' +
-          '<span class="small muted">state/universal_strategy_registry.json has not been generated yet. Run 16-stage scripts/refresh_live_master_app.py to load all 138 strategy modules across 10 desks and 15 venues.</span>' +
+          '<span class="small muted">state/universal_strategy_registry.json has not been generated yet. Run 51-stage scripts/refresh_live_master_app.py to load all strategy modules across 10 desks and 15 venues.</span>' +
           "</div>",
       };
     }
@@ -5843,11 +5941,11 @@
     const soFiltersActive = searchVal !== "" || statusVal !== "ALL" || deskVal !== "ALL" || venueVal !== "all";
 
     return (
-      '<section class="so-panel" data-v21-14-strategy-organizer="1" aria-label="138-Module Strategy Organizer">' +
+      '<section class="so-panel" data-v21-14-strategy-organizer="1" aria-label="Strategy Estate Organizer">' +
       '<div class="so-head">' +
       '<div>' +
       '<div class="iw-eyebrow">WAVE 33-B + 33-E · UNIVERSAL STRATEGY ORGANIZER &amp; 9-UPGRADE COVERAGE</div>' +
-      '<h3>' + esc(avail ? String(totalMods) + "-Module Strategy Estate Organizer" : "138-Module Strategy Estate Organizer") + '</h3>' +
+      '<h3>' + esc(avail ? String(totalMods) + "-Module Strategy Estate Organizer" : "Strategy Estate Organizer") + '</h3>' +
       "</div>" +
       '<div class="iw-badge-row">' +
       (avail ? originPill(reg.data_origin) : pill("OFFLINE STANDBY", "")) +
@@ -5856,7 +5954,7 @@
       "</div>" +
       "</div>" +
       covStrip +
-      (soCompact ? '<details class="fos-deep-drawer" data-fos-drawer="organizer"' + (drawerOpen(options, "organizer", soFiltersActive) ? " open" : "") + '><summary class="fos-deep-summary">' + esc("Search all " + String(avail ? totalMods : 138) + " modules · filter by status, desk and venue") + "</summary>" : "") +
+      (soCompact ? '<details class="fos-deep-drawer" data-fos-drawer="organizer"' + (drawerOpen(options, "organizer", soFiltersActive) ? " open" : "") + '><summary class="fos-deep-summary">' + esc(avail ? "Search all " + String(totalMods) + " modules · filter by status, desk and venue" : "Search strategy modules · filter by status, desk and venue") + "</summary>" : "") +
       '<div class="so-controls" data-so-controls="1">' +
       '<div class="so-inputs">' +
       '<input type="search" class="field so-search" data-strat-search="1" value="' + esc(searchVal) + '" placeholder="Search modules by name, ID, plain-English summary, desk, venue, or asset class…" aria-label="Search strategy modules">' +
@@ -6888,6 +6986,7 @@
     STALE_AFTER_S: STALE_AFTER_S,
     resolveHomeLens: resolveHomeLens,
     classifyCardAlertState: classifyCardAlertState,
+    classifyZeroCapFeedOrigin: classifyZeroCapFeedOrigin,
     renderLiveSignalSummaryStripHtml: renderLiveSignalSummaryStripHtml,
     renderDeepDrawerHtml: renderDeepDrawerHtml,
     renderScreenerHtml: renderScreenerHtml,

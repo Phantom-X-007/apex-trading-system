@@ -107,6 +107,36 @@ def test_black_reduces_hl_short_first_even_when_binance_is_down():
     assert any(ev.get("event") == "MARGIN_DEFENSE_BLACK" for ev in dec.events)
 
 
+def test_four_state_ladder_holds_under_the_production_config_beside_the_new_caps():
+    """PR #5: production keeps the GREEN/AMBER/RED/BLACK ladder exactly as on testnet, next to the 80 % venue margin cap and the
+    0.40 %/h funding stop (both satisfied here), and refuses a production config that loosens it."""
+    from dataclasses import replace
+    from apex.carry_exec import gate
+    cfg = E.Config(env="production", clip_usdc=D("300"), pair_cap_usdc=D("3000"), total_cap_usdc=D("3000"))
+    pairs = {"SOL": E.Pair("SOL", spot=D("10"), perp=D("-10"))}
+
+    def mk(liq):
+        m = _market(hl_liq_px=liq)
+        return replace(m, coins={"SOL": replace(m.coins["SOL"], hl_funding_h=D("0.0001"))}, hl_margin_used=D("200"))
+
+    want = {"130": E.DEFENSE_GREEN, "117": E.DEFENSE_AMBER, "112": E.DEFENSE_RED, "107": E.DEFENSE_BLACK}
+    for liq, state in want.items():
+        m = mk(liq)
+        assert E.coin_margin_defense(pairs["SOL"], m.coins["SOL"], m, cfg).state == state, liq
+    green = E.decide(pairs, mk("130"), E.Flags(), cfg, {"SOL": D("2000")}, wall_ms=10_500)
+    assert green.kind == E.SEND and green.new_clip.kind == E.OPEN
+    amber = E.decide(pairs, mk("117"), E.Flags(), cfg, {"SOL": D("2000")}, wall_ms=10_500)
+    assert amber.kind == E.IDLE and "margin_defense AMBER" in amber.reason
+    red = E.decide(pairs, mk("112"), E.Flags(), cfg, {"SOL": D("2000")}, wall_ms=10_500)
+    assert red.kind == E.SEND and red.new_clip.kind == E.CLOSE and any(e["event"] == "MARGIN_DEFENSE_RED" for e in red.events)
+    black = E.decide(pairs, mk("107"), E.Flags(), cfg, {"SOL": D("2000")}, wall_ms=10_500)
+    assert (black.intent.venue, black.intent.side, black.intent.reduce_only) == (E.HL, E.BUY, True)
+    g = gate.Grant(gate.PRODUCTION, "h", D("5000"), D("1000"), "", False, "", "pilot")
+    EX.check_caps(E.Config(env="production"), g)
+    with pytest.raises(gate.GateRefused, match="margin defense"):
+        EX.check_caps(E.Config(env="production", liq_amber_sigma=D("3"), liq_red_sigma=D("2.5")), g)
+
+
 def test_hl_perp_liquidation_prices_parses_positive_and_skips_bad_entries():
     hl = H.HlPerp.__new__(H.HlPerp)
     st = {

@@ -53,9 +53,9 @@ def opened(w, monkeypatch):
     return len(w.sent)
 
 
-# ------------------------------------------------------------------------------------------------ the switch ships off
-def test_the_switch_ships_off():
-    assert sw.PARTIAL_ACCOUNT_READ is False
+# ------------------------------------------------------------------------------------------------ the switch ships on
+def test_the_switch_ships_on():
+    assert sw.PARTIAL_ACCOUNT_READ is True                  # the owner's launch sign-off, 2026-12-01 (runbook 2.1, row 21; drill DR6)
 
 
 # ------------------------------------------------------------------------------------------------ FLATTEN with a side read failing
@@ -76,7 +76,7 @@ def test_on_a_flatten_goes_when_a_side_read_fails(world, monkeypatch, side):
 @pytest.mark.parametrize("side", ["agents", "builder"])
 def test_off_a_flatten_with_a_side_read_failing_sends_nothing_as_before(world, monkeypatch, side):
     n = opened(world, monkeypatch)
-    assert sw.PARTIAL_ACCOUNT_READ is False
+    monkeypatch.setattr(sw, "PARTIAL_ACCOUNT_READ", False)   # the OFF path (ships on since 2026-12-01)
     M.FLATTEN.write_text("x")
     out = M.one_pass(env=ENV, post=failing(world, side), limits_only=True)
     assert out == {"status": "held", "reason": "the mainnet account could not be read; trying again in a few minutes"}
@@ -150,6 +150,7 @@ def test_account_read_off_raises_on_each_side_read_and_on_reports_what_it_could_
     from tests.test_mainnet_e2e import World
     w = World()
     w.pos = {"BTC": 0.01}
+    monkeypatch.setattr(sw, "PARTIAL_ACCOUNT_READ", False)   # the OFF path (ships on since 2026-12-01)
     for side in ("agents", "builder", "spot", "mode"):
         with pytest.raises(requests.HTTPError):
             M.account_read(ADDR, failing(w, side))

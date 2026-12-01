@@ -991,3 +991,182 @@ describe("mutation-checked guards (each guard is load-bearing)", () => {
     assert.equal(RUN.verifyAdvisory({ ...adv, armed: true }), false);
   });
 });
+
+describe("PR #8: WS newHeads racing + fleetFastRead / readFeeAdvisory contract", () => {
+  function makeMockWsFactory() {
+    const instances = [];
+    class FakeWs {
+      constructor(url) {
+        this.url = url;
+        this.sent = [];
+        this.closed = false;
+        this.listeners = new Map();
+        instances.push(this);
+        queueMicrotask(() => {
+          if (!this.closed) this.emit("open", {});
+        });
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      send(data) {
+        this.sent.push(JSON.parse(data));
+      }
+      emit(type, ev) {
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      }
+      pushHead(blockNumber, timestampS = 1_795_737_600n, baseFeeWei = 100_000_000n) {
+        this.emit("message", {
+          data: JSON.stringify({
+            jsonrpc: "2.0",
+            method: "eth_subscription",
+            params: {
+              subscription: "0xsub1",
+              result: {
+                number: `0x${blockNumber.toString(16)}`,
+                timestamp: `0x${timestampS.toString(16)}`,
+                baseFeePerGas: `0x${baseFeeWei.toString(16)}`,
+              },
+            },
+          }),
+        });
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+    return { FakeWs, instances };
+  }
+
+  test("validateWsRpcUrl accepts wss:// and loopback ws://, rejects remote ws:// and embedded creds", () => {
+    assert.equal(MON.validateWsRpcUrl("wss://rpc-a.example.invalid/v2/SECRET_WS_KEY").redacted, "wss://rpc-a.example.invalid/***");
+    assert.equal(MON.validateWsRpcUrl("ws://127.0.0.1:8546").isLoopback, true);
+    assert.throws(() => MON.validateWsRpcUrl("ws://remote.example.invalid/ws"), MON.RpcError);
+    assert.throws(() => MON.validateWsRpcUrl("wss://user:pass@rpc.example.invalid/ws"), MON.RpcError);
+    assert.throws(() => MON.validateWsRpcUrl("https://rpc.example.invalid"), MON.RpcError);
+  });
+
+  test("createWsNewHeadsRacer races WS newHeads, tracks winner, redacts keys, and enforces PGA_LIVE_ARMED=0", async () => {
+    assert.throws(
+      () => MON.createWsNewHeadsRacer({ endpoints: ["wss://a.example.invalid/KEY1"], WebSocketImpl: makeMockWsFactory().FakeWs, env: { PGA_LIVE_ARMED: "1" } }),
+      MON.ArmedRefusedError,
+    );
+
+    const { FakeWs, instances } = makeMockWsFactory();
+    const monitor = new MON.RaceMonitor({ endpoints: [{ id: "ws-a", redacted: "wss://a.example.invalid/***" }, { id: "ws-b", redacted: "wss://b.example.invalid/***" }] });
+    let nowUs = 1_000_000;
+    const heads = [];
+    const racer = MON.createWsNewHeadsRacer({
+      endpoints: [
+        { id: "ws-a", url: "wss://a.example.invalid/v2/SECRET_TOKEN_ALPHA" },
+        { id: "ws-b", url: "wss://b.example.invalid/v2/SECRET_TOKEN_BETA" },
+      ],
+      monitor,
+      clock: { nowUs: () => (nowUs += 500) },
+      WebSocketImpl: FakeWs,
+      env: { PGA_LIVE_ARMED: "0" },
+      onHead: (h) => heads.push(h),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(instances.length, 2);
+    assert.deepEqual(instances[0].sent[0], { jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] });
+    assert.deepEqual(instances[1].sent[0], { jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] });
+
+    // ws-a sees block 9001 first, ws-b sees block 9001 second
+    instances[0].pushHead(9001n);
+    instances[1].pushHead(9001n);
+    // ws-a sees block 9002 first, ws-b sees block 9002 second
+    instances[0].pushHead(9002n);
+    instances[1].pushHead(9002n);
+
+    const st = racer.stats();
+    assert.equal(st.highestBlock, "9002");
+    assert.equal(st.totalHeadsReceived, 4);
+    assert.equal(st.newHeadEvents, 2);
+    assert.equal(st.wsRanking[0].id, "ws-a");
+    assert.equal(st.wsRanking[0].wsHeadWins, 2);
+    assert.equal(st.wsRanking[0].wsHeadWinRateBps, 10_000);
+    assert.ok(!JSON.stringify(st).includes("SECRET_TOKEN_ALPHA"));
+    assert.ok(!JSON.stringify(st).includes("SECRET_TOKEN_BETA"));
+    racer.close();
+    assert.equal(instances[0].closed, true);
+    assert.equal(instances[1].closed, true);
+  });
+
+  test("pga_runner WS newHeads wakes poll loop early and publishes schema-stamped fleetFastRead verified by readFeeAdvisory", async () => {
+    const dir = tmp("ws-pga");
+    const URL_A = "https://rpc-a.example.invalid/v2/HTTP_SECRET_111";
+    const WS_A = "wss://ws-a.example.invalid/v2/WS_SECRET_222";
+    const { FakeWs, instances } = makeMockWsFactory();
+    const fetchMock = fakeFetch((req) => {
+      if (req.method === "eth_chainId") return { result: hx(999) };
+      if (req.method === "eth_getBlockByNumber") return { result: { number: hx(7005n), timestamp: hx(1_700_000_000), baseFeePerGas: hx(GW / 10n) } };
+      if (req.method === "eth_feeHistory") return { result: mkFH({ blocks: Number(BigInt(req.params[0])), tips: () => [10_000_000n, 20_000_000n, 50_000_000n, 100_000_000n, 200_000_000n], base: GW / 10n }) };
+      return { error: { code: -32601, message: "no" } };
+    });
+
+    const t0 = Date.now();
+    const runP = RUN.main(
+      ["--poll-ms", "15000", "--out-dir", dir],
+      {
+        PGA_LIVE_ARMED: "0",
+        PGA_CHAINS: "999",
+        PGA_RPC_URLS_999: URL_A,
+        PGA_WS_URLS_999: WS_A,
+        PGA_NATIVE_USD_MICROS_999: "25000000",
+        PGA_COMPETITORS_999: "2",
+        PGA_REVERT_GAS_FRACTION_BP_999: "1000",
+        PGA_MAX_GAS_GWEI_999: "5000",
+        PGA_TIERS_USD: "1,25,500",
+        PGA_HALT_FILES: path.join(dir, "NO_HALT"),
+      },
+      { fetch: fetchMock, now: () => NOW, clockFor: () => fixedClock(5_000), WebSocketImpl: FakeWs, maxCycles: 2, stdout: () => {}, stderr: () => {} },
+    );
+
+    // Wait briefly for cycle 1 + WS connect, then push a newHead to wake cycle 2 well before 15,000 ms!
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(instances.length, 1);
+    instances[0].pushHead(7006n);
+    const code = await runP;
+    const elapsed = Date.now() - t0;
+    assert.equal(code, 0);
+    assert.ok(elapsed < 4_000, `WS newHeads should wake poll loop early (elapsed=${elapsed}ms)`);
+    assert.equal(instances[0].closed, true, "WS socket closed on shutdown");
+
+    const filePath = path.join(dir, "fee_advisory.json");
+    const rawText = fs.readFileSync(filePath, "utf8");
+    assert.ok(!rawText.includes("WS_SECRET_222"));
+    assert.ok(!rawText.includes("HTTP_SECRET_111"));
+    const adv = JSON.parse(rawText);
+    assert.equal(RUN.verifyAdvisory(adv), true);
+    assert.equal(adv.fleetFastRead.contractVersion, RUN.FLEET_ADVISORY_CONTRACT_VERSION);
+    assert.equal(adv.fleetFastRead.chains["999"].wsRaceActive, true);
+    assert.equal(adv.fleetFastRead.chains["999"].wsHighestBlock, "7006");
+
+    // Fast consumer helper readFeeAdvisory parses exact BigInts and fails closed on expiry/tamper/halt
+    const good = RUN.readFeeAdvisory({ filePath, chainId: 999, nowMs: NOW + 1_000 });
+    assert.equal(good.ok, true);
+    assert.equal(good.decision, "BID");
+    assert.equal(typeof good.maxPriorityFeePerGasWei, "bigint");
+    assert.equal(typeof good.maxFeePerGasWei, "bigint");
+    assert.equal(good.wsRaceActive, true);
+
+    // Expired TTL fails closed
+    const expired = RUN.readFeeAdvisory({ filePath, chainId: 999, nowMs: adv.validUntilMs + 1 });
+    assert.equal(expired.ok, false);
+    assert.equal(expired.reason, "ADVISORY_EXPIRED");
+
+    // Tampered file fails SHA-256 seal check fail-closed
+    const tampered = path.join(dir, "tampered.json");
+    fs.writeFileSync(tampered, JSON.stringify({ ...adv, ttlMs: 999_999 }));
+    const badSeal = RUN.readFeeAdvisory({ filePath: tampered, chainId: 999, nowMs: NOW + 1_000 });
+    assert.equal(badSeal.ok, false);
+    assert.equal(badSeal.reason, "ADVISORY_SHA256_MISMATCH");
+
+    // Missing file fails closed
+    const missing = RUN.readFeeAdvisory({ filePath: path.join(dir, "does-not-exist.json"), chainId: 999, nowMs: NOW });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.reason, "ADVISORY_NOT_FOUND");
+  });
+});

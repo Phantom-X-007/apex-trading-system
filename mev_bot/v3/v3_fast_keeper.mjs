@@ -1,0 +1,1178 @@
+/**
+ * APEX MEV kit v3.0 — ultra-low-latency HyperEVM (chain 999) keeper. ADDITIVE: it wraps the sealed v2.5 engine
+ * (keeper_engine.mjs createKeeper, its Breaker, gates and send path) without editing any of the 18 sealed files, so
+ * `node mev_bot/verify_launch_lock.mjs --require-artifact` stays 18/18 and the v2.5 soak runs unchanged beside it.
+ *
+ * Ships DISARMED. It signs only when APEX_MEV_V3_LIVE_ARMED=1 AND APEX_MEV_LIVE_ARMED=1 (either alone: DRY_RUN), the
+ * launch lock is intact, every RPC URL is https:// (or loopback http://) and the WS URL wss:// (or loopback ws://),
+ * APEX_TREASURY_ADDRESS is set (the executor's treasury() must equal it and it may not be the operator), and every
+ * sealed startup gate passes (bytecode == sealed artifact, key == on-chain operator, executor unpaused, small blocks).
+ *
+ * What changes against v2.5 (the 2026-12-01 latency audit; see v3_fast_rpc.mjs and v3_local_sizer.mjs):
+ *   - the scan's gas context comes from the WS newHeads header (0 round trips; network fallback when it is stale)
+ *   - allMids, the kHYPE oracle and the hourly WOOFi re-verification run on background timers; a scan never waits
+ *     on them (a stale price snapshot reads as no price; WOOFi legs switch off if the re-verification is overdue)
+ *   - arbitrage sizing is local (exact BigInt V3 / Algebra / WOOFi math, optional N-API) and verified with ONE batched
+ *     round trip carrying every executor simulation and gas estimate of the 2-hop, WOOFi AND 3-hop routes together:
+ *     a scan is 2 round trips (the per-block Multicall3 read + the verification batch) instead of 6-21
+ *   - the breaker is the sealed Breaker with its HALT file and breaker_state.json mirrored in memory (fs.watch +
+ *     debounced async re-validation): in its steady state a pre-sign check reads nothing from disk; any change event,
+ *     a stale mirror, a broken watcher or any non-steady state (tripped, corrupt, cooldown, unwritable) runs the exact
+ *     sealed synchronous check instead. Persistence on every state transition is the sealed synchronous atomic write
+ *   - armed sends go through createFastBroadcastProvider: ONE micro-batched pre-send round trip, the nonce from memory,
+ *     a durable pending-tx journal (v3_pending_tx.json) written before the broadcast, a parallel broadcast to every
+ *     verified endpoint, and reconciliation of an unresolved record on chain (receipt or nonce) before any other send
+ *
+ * State (separate from the v2.5 soak): state/paper/mev_bot_v3/ (breaker_state.json, HALT, v3_pending_tx.json,
+ * v3_events.jsonl, v3_keeper_status.json). The v2.5 kill switch state/paper/mev_bot/HALT stops v3 too.
+ *
+ * Usage:
+ *   node mev_bot/v3/v3_fast_keeper.mjs --once
+ *   node mev_bot/v3/v3_fast_keeper.mjs                # WS newHeads (APEX_HYPEREVM_WS_URL), heartbeat poll fallback
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
+import { ethers } from "ethers";
+import { assertLaunchLockIntact } from "../verify_launch_lock.mjs";
+import {
+  CHAIN_ID, ROOT, KIT_DIR, TOKENS, makeRpc, makeFailoverRpc, rpcUrlsFromEnv, loadArtifact, fetchHlMids, redactUrl, errText, sanitizeLogText,
+  createCoalescedRunner, sleep,
+} from "../hyperevm_common.mjs";
+import {
+  Breaker, parseBreakerState, createKeeper, loadConfig, makeIndexRpc, feePlan, smallBlockLimit, findSpreads, findCycles, findWoofiArbs,
+  poolDepthUsd, v3ArbCall, woofiArbCall, poolStep, algebraDecayView, priorityBid, minProfitFloor, usdToRaw, usdToRawCeil, rawToUsd,
+  tokenMeta, CYCLE_HUBS, WOOFI_REVERIFY_MS, ALGEBRA_REGIMES,
+} from "../keeper_engine.mjs";
+import {
+  V3_KIT_VERSION, armedUrlProblem, makeFastProvider, makeFastRpc, makeHeaderRpc, makeCountingRpc, makeMicroBatchRpc, createHeadTracker,
+  createSnapshotRefresher, createFastBroadcastProvider, createNonceCache, createTxJournal, subscribeNewHeads, receiptAny,
+} from "./v3_fast_rpc.mjs";
+import { createLocalSizer, loadNapiSizer, verificationSizes } from "./v3_local_sizer.mjs";
+
+export const V3_STATE_DIR = path.join(ROOT, "state", "paper", "mev_bot_v3");
+export const GLOBAL_HALT_FILE = path.join(ROOT, "state", "paper", "mev_bot", "HALT");   // the v2.5 kill switch stops v3 too
+export const V25_STATUS_FILE = path.join(ROOT, "state", "paper", "mev_bot", "keeper_status.json");
+export const V25_FELIX_STATUS_FILE = path.join(ROOT, "state", "paper", "mev_bot", "felix_keeper_status.json");
+export const V25_ACTIVE_WINDOW_MS = 5 * 60_000;
+export const V3_MODE_ARMED = "LIVE_ARMED_ATOMIC_V3";
+export const V3_MODE_DRY_VIRTUAL = "DRY_RUN_VIRTUAL_EXECUTOR_V3";
+export const V3_MODE_DRY = "DRY_RUN_WS_KEEPER_V3";
+const MAX = ethers.MaxUint256;
+const HEX_QTY = /^0x[0-9a-fA-F]{1,64}$/;
+const lc = (a) => String(a ?? "").toLowerCase();
+// the same conversions keeper_engine uses (not exported there)
+export const gweiToWei = (g) => ethers.parseUnits(Number(g).toFixed(9), "gwei");
+export const hypeToWei = (h) => ethers.parseEther(Number(h).toFixed(18));
+
+// ---------------------------------------------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------------------------------------------
+/** v3-only settings (the sealed loadConfig keeps every v2.5 setting). A bad value throws without echoing it. */
+export function loadV3Config(env = process.env) {
+  const num = (k, d, { min = -Infinity, max = Infinity } = {}) => {
+    const raw = env[k];
+    const v = raw === undefined || raw === "" ? d : Number(raw);
+    if (!Number.isFinite(v) || v < min || v > max) throw new Error(`config ${k} is not a number in [${min}, ${max}]`);
+    return v;
+  };
+  const points = String(env.APEX_V3_VERIFY_POINTS || "1,0.5").split(",").map((x) => Number(x.trim())).filter((x) => Number.isFinite(x) && x > 0 && x <= 1);
+  if (!points.length || points.length > 4) throw new Error("config APEX_V3_VERIFY_POINTS must list 1-4 fractions in (0, 1]");
+  return {
+    v3Armed: env.APEX_MEV_V3_LIVE_ARMED === "1",
+    maxHeadServeMs: num("APEX_V3_MAX_HEAD_SERVE_MS", 2_000, { min: 200, max: 10_000 }),
+    midsRefreshMs: num("APEX_V3_MIDS_REFRESH_MS", 3_000, { min: 500, max: 60_000 }),
+    midsMaxAgeMs: num("APEX_V3_MIDS_MAX_AGE_MS", 20_000, { min: 2_000, max: 120_000 }),
+    oracleRefreshMs: num("APEX_V3_ORACLE_REFRESH_MS", 5_000, { min: 1_000, max: 60_000 }),
+    woofiPrefetchMs: num("APEX_V3_WOOFI_PREFETCH_MS", 300_000, { min: 10_000, max: 1_800_000 }),
+    verifyPoints: [...new Set(points)].sort((a, b) => b - a),
+    verifyBatchMax: num("APEX_V3_VERIFY_BATCH_MAX", 40, { min: 1, max: 200 }),
+    presendBatchMax: num("APEX_V3_PRESEND_BATCH_MAX", 16, { min: 1, max: 64 }),
+    broadcastTimeoutMs: num("APEX_V3_BROADCAST_TIMEOUT_MS", 2_500, { min: 300, max: 30_000 }),
+    receiptPollMs: num("APEX_V3_RECEIPT_POLL_MS", 200, { min: 50, max: 5_000 }),
+    mirrorDebounceMs: num("APEX_V3_MIRROR_DEBOUNCE_MS", 10, { min: 0, max: 1_000 }),
+    mirrorMaxAgeMs: num("APEX_V3_MIRROR_MAX_AGE_MS", 1_000, { min: 100, max: 60_000 }),
+    reconcileEveryMs: num("APEX_V3_RECONCILE_MS", 2_000, { min: 250, max: 60_000 }),
+    heartbeatMs: num("APEX_V3_HEARTBEAT_MS", 3_000, { min: 250, max: 60_000 }),
+  };
+}
+
+/**
+ * The environment the sealed loadConfig sees: APEX_MEV_LIVE_ARMED stays "1" only when APEX_MEV_V3_LIVE_ARMED is "1"
+ * too (v3 never arms on the v2.5 flag alone). Nothing else changes.
+ */
+export function effectiveArmedEnv(env = process.env) {
+  const armed = env.APEX_MEV_LIVE_ARMED === "1" && env.APEX_MEV_V3_LIVE_ARMED === "1";
+  return { ...env, APEX_MEV_LIVE_ARMED: armed ? "1" : "0" };
+}
+
+/**
+ * Fail-closed mutual exclusion between armed v2.5 and armed v3 keepers sharing mev_bot/.env & one operator key.
+ * Running both armed doubles daily-gas / revert budgets and races nonces. Returns null when safe, or a refusal string.
+ */
+export function v25ArmedConflict({ statusFile = V25_STATUS_FILE, armedMode = "LIVE_ARMED_ATOMIC", maxAgeMs = V25_ACTIVE_WINDOW_MS, now = () => Date.now() } = {}) {
+  if (!statusFile || !fs.existsSync(statusFile)) return null;
+  let doc;
+  let st;
+  try {
+    st = fs.statSync(statusFile);
+    doc = JSON.parse(fs.readFileSync(statusFile, "utf8"));
+  } catch {
+    return `v2.5 status file unreadable/corrupt (${path.basename(statusFile)}): stop v2.5 and inspect state/paper/mev_bot before arming v3`;
+  }
+  const mode = String(doc?.mode || "");
+  if (mode !== armedMode && !mode.startsWith("LIVE_ARMED")) return null;
+  const ts = Date.parse(String(doc?.asOfUtc || ""));
+  const refMs = Number.isFinite(ts) ? ts : st.mtimeMs;
+  const ageMs = now() - refMs;
+  if (!Number.isFinite(ageMs) || ageMs <= maxAgeMs) {
+    return `v2.5 armed keeper appears active (${mode}, age ${Number.isFinite(ageMs) ? Math.max(0, Math.round(ageMs / 1000)) : "?"}s): stop v2.5 before arming v3 to prevent nonce races and doubled gas/revert budgets`;
+  }
+  return null;
+}
+
+/**
+ * The armed preflight the CLI runs before anything is read with a key: both flags, https:// / loopback RPC URLs,
+ * wss:// / loopback WS URL, an executor, a cold treasury, and mutual exclusion against an active armed v2.5 keeper.
+ */
+export function v3ArmPreflight({ env = process.env, urls = [], wsUrl = "", v25StatusFile = V25_STATUS_FILE, now = () => Date.now() } = {}) {
+  const v3Armed = env.APEX_MEV_V3_LIVE_ARMED === "1";
+  const legacy = env.APEX_MEV_LIVE_ARMED === "1";
+  const armed = v3Armed && legacy;
+  const problems = [];
+  if (armed) {
+    if (!urls.length) problems.push("no RPC endpoint configured");
+    for (const u of urls) {
+      const p = armedUrlProblem(u);
+      if (p) problems.push(`RPC ${redactUrl(u)}: ${p}`);
+    }
+    if (!String(wsUrl || "").trim()) problems.push("APEX_HYPEREVM_WS_URL is required armed (the newHeads trigger)");
+    else {
+      const p = armedUrlProblem(wsUrl, { ws: true });
+      if (p) problems.push(`WS ${redactUrl(wsUrl)}: ${p}`);
+    }
+    if (!String(env.APEX_EXECUTOR_ADDRESS || "").trim()) problems.push("APEX_EXECUTOR_ADDRESS is required armed");
+    if (!String(env.APEX_TREASURY_ADDRESS || "").trim()) problems.push("APEX_TREASURY_ADDRESS is required armed (cold treasury verification)");
+    const conflict = v25ArmedConflict({ statusFile: v25StatusFile, armedMode: "LIVE_ARMED_ATOMIC", now });
+    if (conflict) problems.push(conflict);
+  }
+  const notice = legacy && !v3Armed ? "APEX_MEV_LIVE_ARMED=1 without APEX_MEV_V3_LIVE_ARMED=1: v3 stays DRY_RUN (both flags arm v3)" : null;
+  return { armed, v3Armed, legacy, ok: problems.length === 0, problems, notice };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Breaker mirror (HALT files + breaker_state.json in memory)
+// ---------------------------------------------------------------------------------------------------------------
+function diskErrorSync(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, "utf-8");
+  } catch (err) {
+    return err?.code === "ENOENT" ? "ENOENT" : `is unreadable (${err?.code || "error"})`;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return "is not valid JSON";
+  }
+  return parseBreakerState(parsed).error || null;
+}
+
+async function diskErrorAsync(fsp, file) {
+  let raw;
+  try {
+    raw = await fsp.readFile(file, "utf-8");
+  } catch (err) {
+    return err?.code === "ENOENT" ? "ENOENT" : `is unreadable (${err?.code || "error"})`;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return "is not valid JSON";
+  }
+  return parseBreakerState(parsed).error || null;
+}
+
+async function haltAsync(fsp, file) {
+  try {
+    await fsp.stat(file);
+    return { present: true };
+  } catch (err) {
+    return { present: err?.code !== "ENOENT" };          // anything but "absent" counts as present (fail closed)
+  }
+}
+
+/**
+ * The breaker's files, mirrored in memory: diskError() is what Breaker._diskStateError() would read now (null, "ENOENT"
+ * or the reason) and haltPresent(file) whether a HALT file exists. usable() is true only when the mirror was validated
+ * within maxAgeMs AND no change event arrived since: an fs.watch event marks it dirty at once (the caller then uses the
+ * sealed synchronous check) and a debounced async re-validation cleans it. A watcher error disables it for good.
+ * Unknown means present / invalid (fail closed). The breaker's own HALT writes are noted synchronously.
+ */
+export class BreakerMirror {
+  constructor({ stateFile, haltFiles = [], debounceMs = 10, maxAgeMs = 1_000, now = () => Date.now(), fsp = fs.promises, watchImpl = fs.watch, timers = { setTimeout, clearTimeout, setInterval, clearInterval } } = {}) {
+    this.stateFile = stateFile;
+    this.haltFiles = [...new Set((haltFiles || []).filter(Boolean))];
+    this.debounceMs = debounceMs;
+    this.maxAgeMs = maxAgeMs;
+    this.now = now;
+    this.fsp = fsp;
+    this.watchImpl = watchImpl;
+    this.timers = timers;
+    this.disk = { error: "NOT_VALIDATED" };
+    this.halts = new Map(this.haltFiles.map((f) => [f, { present: true }]));
+    this.dirty = true;
+    this.validatedAt = 0;
+    this.generation = 0;
+    this.broken = null;
+    this.watchers = [];
+    this.timer = null;
+    this.debounce = null;
+    this.revalidating = null;
+    this.again = false;
+    this.started = false;
+    this.stats = { events: 0, revalidations: 0, syncValidations: 0 };
+    const dirs = new Map();
+    const add = (file, names) => {
+      if (!file) return;
+      const d = path.dirname(file);
+      if (!dirs.has(d)) dirs.set(d, new Set());
+      for (const n of names) dirs.get(d).add(n);
+    };
+    add(stateFile, stateFile ? [path.basename(stateFile), `${path.basename(stateFile)}.tmp`] : []);
+    for (const f of this.haltFiles) add(f, [path.basename(f)]);
+    this.dirs = dirs;
+  }
+
+  start() {
+    if (this.started) return this;
+    this.started = true;
+    this.validateSync();
+    for (const dir of this.dirs.keys()) {
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        const w = this.watchImpl(dir, { persistent: false }, (_ev, name) => this.notify(dir, name));
+        if (typeof w?.on === "function") w.on("error", () => this.breakMirror("WATCH_ERROR"));
+        this.watchers.push(w);
+      } catch {
+        this.breakMirror("WATCH_UNAVAILABLE");
+      }
+    }
+    this.timer = this.timers.setInterval(() => {
+      this.revalidate();
+    }, Math.max(50, Math.floor(this.maxAgeMs / 2)));
+    this.timer?.unref?.();
+    return this;
+  }
+
+  stop() {
+    for (const w of this.watchers) {
+      try {
+        w.close();
+      } catch {
+        // closing anyway
+      }
+    }
+    this.watchers = [];
+    if (this.timer) this.timers.clearInterval(this.timer);
+    if (this.debounce) this.timers.clearTimeout(this.debounce);
+    this.timer = null;
+    this.debounce = null;
+    this.started = false;
+  }
+
+  breakMirror(reason) {
+    this.broken = reason;
+    this.dirty = true;
+  }
+
+  /** A change event for `name` in `dir` (null name: unknown, treated as relevant). */
+  notify(dir, name) {
+    if (name != null) {
+      const names = this.dirs.get(dir);
+      if (names && !names.has(String(name))) return;
+    }
+    this.generation += 1;
+    this.dirty = true;
+    this.stats.events += 1;
+    if (this.debounce) return;
+    this.debounce = this.timers.setTimeout(() => {
+      this.debounce = null;
+      this.revalidate();
+    }, this.debounceMs);
+    this.debounce?.unref?.();
+  }
+
+  validateSync() {
+    this.disk = { error: this.stateFile ? diskErrorSync(this.stateFile) : null };
+    for (const f of this.haltFiles) this.halts.set(f, { present: fs.existsSync(f) });
+    this.dirty = false;
+    this.validatedAt = this.now();
+    this.stats.syncValidations += 1;
+  }
+
+  revalidate() {
+    if (this.revalidating) {
+      this.again = true;
+      return this.revalidating;
+    }
+    this.revalidating = (async () => {
+      try {
+        for (let i = 0; i < 5; i++) {
+          this.again = false;
+          const gen = this.generation;
+          let disk;
+          let halts;
+          try {
+            disk = this.stateFile ? await diskErrorAsync(this.fsp, this.stateFile) : null;
+            halts = await Promise.all(this.haltFiles.map((f) => haltAsync(this.fsp, f)));
+          } catch {
+            return false;
+          }
+          if (gen === this.generation && !this.again) {
+            this.disk = { error: disk };
+            this.haltFiles.forEach((f, j) => this.halts.set(f, halts[j]));
+            this.dirty = false;
+            this.validatedAt = this.now();
+            this.stats.revalidations += 1;
+            return true;
+          }
+        }
+        return false;                                  // the files keep changing: stay dirty (the sealed path runs)
+      } finally {
+        this.revalidating = null;
+      }
+    })();
+    return this.revalidating;
+  }
+
+  usable() {
+    return !this.broken && !this.dirty && this.validatedAt > 0 && this.now() - this.validatedAt <= this.maxAgeMs;
+  }
+
+  diskError() {
+    return this.disk.error;
+  }
+
+  haltPresent(file) {
+    return this.halts.get(file)?.present !== false;
+  }
+
+  noteOwnHalt(file) {
+    if (this.halts.has(file)) this.halts.set(file, { present: true });
+  }
+
+  snapshot() {
+    return {
+      usable: this.usable(), dirty: this.dirty, broken: this.broken, validatedAgoMs: this.validatedAt ? this.now() - this.validatedAt : null,
+      watchers: this.watchers.length, ...this.stats,
+    };
+  }
+}
+
+/**
+ * The sealed Breaker with a mirrored steady-state check. canBroadcast():
+ *   - extra gates first (stricter only): any extra HALT file (the v2.5 kill switch) and the pending-tx journal
+ *   - steady state (not tripped, not corrupt, no cooldown, no unwritable state) with a usable mirror that shows a valid
+ *     breaker_state.json and no HALT: the sealed checks that remain (UTC rollover, rolling revert gas, daily budget)
+ *     on memory only, no disk read
+ *   - everything else: the sealed synchronous Breaker.canBroadcast(), unchanged
+ * record() attaches the in-flight transaction's hash to a mined charge (idempotent with reconciliation) and clears the
+ * journal record only once that charge is on disk; TX_TIMEOUT / AMBIGUOUS_SEND keep it for reconciliation.
+ */
+export class FastBreaker extends Breaker {
+  constructor(opts) {
+    super(opts);
+    this.mirror = null;
+    this.extraHaltFiles = [];
+    this.journal = null;
+    this.fastStats = { fast: 0, slow: 0, extraBlocked: 0 };
+  }
+
+  attachMirror(mirror) {
+    this.mirror = mirror || null;
+    return this;
+  }
+
+  _writeHalt(reason) {
+    const ok = super._writeHalt(reason);
+    if (ok && this.mirror) this.mirror.noteOwnHalt(this.haltFile);
+    return ok;
+  }
+
+  _steady() {
+    return !this.tripped && !this.corrupt && !this.persistError && !this.cooldownUntil;
+  }
+
+  _extraGate() {
+    const m = this.mirror;
+    const usable = Boolean(m && m.usable());
+    for (const f of this.extraHaltFiles || []) {
+      const present = usable && m.halts.has(f) ? m.haltPresent(f) : fs.existsSync(f);
+      if (present) return { ok: false, reason: `GLOBAL_HALT_FILE_PRESENT: ${path.basename(path.dirname(f))}/${path.basename(f)} (delete it to resume)` };
+    }
+    const j = this.journal?.blockReason?.();
+    if (j) return { ok: false, reason: j };
+    return null;
+  }
+
+  canBroadcast() {
+    const extra = this._extraGate();
+    if (extra) {
+      this.fastStats.extraBlocked += 1;
+      return extra;
+    }
+    const m = this.mirror;
+    if (!m || !m.usable() || !this._steady() || (this.stateFile && m.diskError() !== null) || (this.haltFile && m.haltPresent(this.haltFile))) {
+      this.fastStats.slow += 1;
+      return super.canBroadcast();
+    }
+    this._rollDay();
+    if (!this._steady()) {
+      this.fastStats.slow += 1;
+      return super.canBroadcast();
+    }
+    this.fastStats.fast += 1;
+    const rolling = this._rollingBreached();
+    if (rolling != null) return { ok: false, reason: `ROLLING_REVERT_GAS_BUDGET: $${Number.isFinite(rolling) ? rolling.toFixed(4) : "unbounded"} of revert gas in the last ${this.revertWindowMs / 1000} s` };
+    if (this.maxDailyGasWei <= 0n) return { ok: false, reason: "DAILY_GAS_BUDGET_ZERO (APEX_MAX_DAILY_GAS_HYPE=0)" };
+    if (this.dailyGasWei >= this.maxDailyGasWei) return { ok: false, reason: "DAILY_GAS_BUDGET_SPENT" };
+    return { ok: true };
+  }
+
+  record(args) {
+    const j = this.journal;
+    const cur = j?.inFlight?.() ?? null;
+    const status = args?.status;
+    const mined = status === "EXECUTED_PROFIT_CAPTURED" || status === "TX_REVERTED_ONCHAIN";
+    const own = Boolean(cur) && args?.txHash == null;
+    const r = super.record(own && mined ? { ...args, txHash: cur.hash } : args);
+    if (own) {
+      if (mined) {
+        if (r.ok) j.settle(cur.hash);
+        else {
+          j.endFlight(cur.hash);
+          this.trip(`BREAKER: the gas of ${cur.hash} could not be recorded durably (breaker_state.json); its pending record is kept`);
+        }
+      } else if (status === "BROADCAST_ERROR") {
+        j.settle(cur.hash);                            // every endpoint answered "not known": a plain failed send
+      } else {
+        j.endFlight(cur.hash);                         // TX_TIMEOUT / AMBIGUOUS_SEND: kept until reconciled on chain
+      }
+    }
+    return r;
+  }
+
+  snapshot() {
+    return { ...super.snapshot(), mirror: this.mirror ? this.mirror.snapshot() : null, fastChecks: { ...this.fastStats } };
+  }
+}
+
+/** The arbitrage keeper's breaker options, exactly as keeper_engine.createKeeper builds them. */
+export function arbBreakerOptions(config, stateDir, now = () => Date.now()) {
+  return {
+    maxConsecutiveReverts: config.maxConsecutiveReverts,
+    maxDailyGasWei: hypeToWei(config.maxDailyGasHype),
+    haltFile: path.join(stateDir, "HALT"),
+    stateFile: path.join(stateDir, "breaker_state.json"),
+    now,
+    maxRollingRevertGasUsd: config.maxRollingRevertGasUsd ?? 5,
+    revertWindowS: config.revertWindowS ?? 3600,
+    revertCooldownS: config.revertCooldownS ?? 60,
+  };
+}
+
+/** Throws unless two breakers enforce the same policy on the same files (the swap must never loosen anything). */
+export function assertSameBreakerPolicy(a, b) {
+  const keys = ["max", "maxDailyGasWei", "haltFile", "stateFile", "maxRollingRevertGasUsd", "revertWindowMs", "cooldownMs"];
+  for (const k of keys) {
+    if (a[k] !== b[k]) throw new Error(`v3 breaker policy differs from the sealed one on ${k}: refusing to run`);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Gas context and costing (the sealed formulas, fed by the newHeads header)
+// ---------------------------------------------------------------------------------------------------------------
+/** keeper_engine's gasContext, over any rpc (the header rpc serves the block from newHeads; 0 round trips). */
+export async function gasContextV3(rpc, config, now = () => Date.now()) {
+  const blk = await rpc.call("eth_getBlockByNumber", ["latest", false]);
+  const baseFeeWei = blk?.baseFeePerGas ? BigInt(blk.baseFeePerGas) : BigInt(await rpc.call("eth_gasPrice", []));
+  const blockGasLimit = smallBlockLimit(blk?.gasLimit ? BigInt(blk.gasLimit) : 0n);
+  const headTimestamp = blk?.timestamp ? Number(BigInt(blk.timestamp)) : null;
+  return {
+    blockNumber: blk?.number ? Number(BigInt(blk.number)) : 0,
+    timestamp: headTimestamp ?? Math.floor(now() / 1000),
+    headTimestamp,
+    baseFeeWei,
+    blockGasLimit,
+    fees: feePlan({ baseFeeWei, priorityWei: gweiToWei(config.priorityGwei), maxGasWei: gweiToWei(config.maxGasGwei) }),
+    source: blk?.source === "newHeads" ? "newHeads" : "rpc",
+  };
+}
+
+/** keeper_engine's withMinProfit (the minProfit field of a call's plan). */
+export function withMinProfit(c, minProfit) {
+  if (c.fn === "executeAaveLiquidation") return [{ ...c.args[0], minProfit }];
+  const a = [...c.args];
+  a[a.length - 1] = { ...a[a.length - 1], minProfit };
+  return a;
+}
+
+function receiptGasPrice(rc, fallback) {
+  for (const v of [rc?.effectiveGasPrice, rc?.gasPrice]) if (typeof v === "string" && HEX_QTY.test(v)) return BigInt(v);
+  return BigInt(fallback ?? 0);
+}
+
+const jsonSafe = (v, space) => JSON.stringify(v, (k, x) => (typeof x === "bigint" ? x.toString() : x), space);
+
+// ---------------------------------------------------------------------------------------------------------------
+// The keeper
+// ---------------------------------------------------------------------------------------------------------------
+/**
+ * Wrap the sealed engine: createKeeper over the header rpc, its Breaker swapped for a FastBreaker on the same files
+ * and policy, and a v3 scan (scanOnce) whose arbitrage stage sizes locally and verifies in one batch; the HyperLend
+ * and Morpho stages are the sealed ones (with the header gas context). Every send is the sealed maybeExecute.
+ */
+export function createFastKeeper({
+  rpc, headTracker = createHeadTracker(), config, v3 = loadV3Config({}), artifact, signer = null, provider = null, mids = null,
+  stateDir = V3_STATE_DIR, now = () => Date.now(), log = console.log, sizer = createLocalSizer(), extraHaltFiles = [GLOBAL_HALT_FILE],
+  journal = null, indexRpc = null, poolsList, extraOverrides = null, morphoMarkets, borrowerCachePath, morphoCachePath,
+  watchImpl = fs.watch, timers = { setInterval, clearInterval, setTimeout, clearTimeout }, mirrorEnabled = true,
+}) {
+  const say = (m) => {
+    try {
+      log(sanitizeLogText(String(m), { hex64: false }));
+    } catch {
+      // logging only
+    }
+  };
+  const counted = makeCountingRpc(rpc);                 // network requests only (a header-served block is not one)
+  const scanRpc = makeHeaderRpc(counted, headTracker);
+  const midsNow = () => {
+    try {
+      return (typeof mids?.value === "function" ? mids.value() : null) || {};
+    } catch {
+      return {};
+    }
+  };
+  const keeper = createKeeper({
+    rpc: scanRpc, indexRpc, config, artifact, signer, provider, mids: async () => midsNow(), stateDir, now, log: say,
+    poolsList, extraOverrides, morphoMarkets,
+    borrowerCachePath: borrowerCachePath ?? path.join(stateDir, "borrowers_cache.json"),
+    morphoCachePath: morphoCachePath ?? path.join(stateDir, "morpho_positions_cache.json"),
+  });
+  const st = keeper.state;
+  const iface = new ethers.Interface(artifact.abi);
+  const breaker = new FastBreaker(arbBreakerOptions(config, stateDir, now));
+  assertSameBreakerPolicy(st.breaker, breaker);
+  breaker.extraHaltFiles = [...extraHaltFiles];
+  breaker.journal = journal;
+  const mirror = mirrorEnabled
+    ? new BreakerMirror({ stateFile: breaker.stateFile, haltFiles: [breaker.haltFile, ...extraHaltFiles], debounceMs: v3.mirrorDebounceMs, maxAgeMs: v3.mirrorMaxAgeMs, now, watchImpl, timers })
+    : null;
+  breaker.attachMirror(mirror);
+  st.breaker = breaker;
+  const eventsLog = path.join(stateDir, "v3_events.jsonl");
+  const statusPath = path.join(stateDir, "v3_keeper_status.json");
+  const v3state = { scans: 0, lastScan: null, pending: null, woofiBusy: false, reconcileBusy: false, bg: [], started: false };
+
+  // ---- costing: keeper_engine chooseBest's row, per verified size ----------------------------------------------
+  function planBid(profitUsd, gasLimit, baseAllowanceWei, hype) {
+    if (!hype) return { ok: false, reason: "NO_HYPE_PRICE" };
+    const left = st.breaker.left(usdToRaw(config.maxDailyPrioritySpendUsd, 18, hype.usd));
+    const gasLeftForBid = left.gasWei - gasLimit * baseAllowanceWei;
+    return priorityBid({
+      netProfitWei: usdToRaw(profitUsd, 18, hype.usd) - gasLimit * baseAllowanceWei,
+      gasLimit,
+      bidShare: config.priorityBidShare,
+      floorWei: gweiToWei(config.priorityGwei),
+      maxPerGasWei: gweiToWei(config.maxPriorityGwei),
+      maxSpendWei: usdToRaw(config.maxPrioritySpendUsd, 18, hype.usd),
+      budgetWei: left.priorityWei < gasLeftForBid ? left.priorityWei : gasLeftForBid,
+      minProfitWei: usdToRawCeil(config.minProfitUsd, 18, hype.usd),
+    });
+  }
+
+  /** One candidate's row exactly as keeper_engine chooseBest builds it (null: no profit or no price). */
+  function costRow(c, sim, est, gctx, px) {
+    if (!sim?.ok || !(sim.profit > 0n)) return null;
+    const usd = px(c.profitToken);
+    if (!usd) return null;
+    const profitRaw = sim.profit;
+    const profitUsd = rawToUsd(profitRaw, usd.decimals, usd.usd);
+    const hype = px(TOKENS.WHYPE.address);
+    const baseAllowanceWei = gctx.fees.ok ? gctx.fees.baseAllowanceWei : gctx.baseFeeWei;
+    const floorWei = gweiToWei(config.priorityGwei);
+    const cap = (smallBlockLimit(gctx.blockGasLimit) * 9n) / 10n;
+    const gasUnits = est?.ok ? est.gas : 900_000n;
+    const gasLimit = (gasUnits * 12n) / 10n;
+    const bid = planBid(profitUsd, gasLimit, baseAllowanceWei, hype);
+    const priorityWei = bid.ok ? bid.perGasWei : floorWei;
+    const gasCostWei = gasLimit * (baseAllowanceWei + priorityWei);
+    const gasCostUsd = hype ? (Number(gasCostWei) / 1e18) * hype.usd : null;
+    const gasCostRaw = gasCostUsd != null ? usdToRawCeil(gasCostUsd, usd.decimals, usd.usd) : profitRaw;
+    const minProfit = minProfitFloor({ simulatedProfitRaw: profitRaw, gasCostRaw, slack: config.profitSlack });
+    const row = {
+      ...c, sim, profitRaw, profitUsd, usd, gasUnits, gasLimit, gasEstimated: Boolean(est?.ok), gasCostWei, gasCostUsd, gasCostRaw, minProfit, bid, priorityWei,
+      hypeUsd: hype?.usd ?? null,
+      prioritySpendUsd: hype && bid.ok ? (Number(bid.spendWei) / 1e18) * hype.usd : null,
+      netUsd: gasCostUsd != null ? profitUsd - gasCostUsd : null,
+      fits: gasLimit <= BigInt(config.maxTxGas) && gasLimit <= cap,
+      floorOk: minProfit <= profitRaw,
+      pricedAtBlock: gctx.blockNumber > 0 ? gctx.blockNumber : null,
+    };
+    row.notExecutable = keeper.notExecutableReason(row);
+    row.executable = row.notExecutable === null;
+    return row;
+  }
+
+  function bidView(row) {
+    const b = row?.bid;
+    if (!b) return null;
+    return {
+      ok: b.ok, reason: b.ok ? null : b.reason, limitedBy: b.limitedBy ?? null,
+      priorityGwei: b.perGasWei != null ? +(Number(b.perGasWei) / 1e9).toFixed(4) : null,
+      spendUsd: row.prioritySpendUsd == null ? null : +row.prioritySpendUsd.toFixed(4), share: config.priorityBidShare,
+    };
+  }
+
+  function countOpportunity(row) {
+    st.totals.simulatedOpportunities += 1;
+    if (row?.executable && row.netUsd > 0) st.totals.wouldCaptureUsd += row.netUsd;
+  }
+
+  const notExecutedView = (row) => (st.armed ? { status: "SKIP_NOT_EXECUTABLE", reason: row?.notExecutable || "NO_CANDIDATE" } : { status: "DRY_RUN_NOT_ARMED" });
+
+  /** eth_estimateGas of a call as keeper_engine estimates it (minProfit 1: the gas of the path, not of the floor). */
+  async function estimateVia(via, c) {
+    const params = [{ from: st.exec.from, to: st.exec.address, data: iface.encodeFunctionData(c.fn, withMinProfit(c, 1n)) }];
+    if (st.exec.overrides) params.push("latest", st.exec.overrides);
+    try {
+      return { ok: true, gas: BigInt(await via.call("eth_estimateGas", params)) };
+    } catch (err) {
+      return { ok: false, reason: errText(err?.message || err, 120) };
+    }
+  }
+
+  // ---- the v3 arbitrage stage ----------------------------------------------------------------------------------
+  /**
+   * Round trip 1: the per-block Multicall3 read (prices, liquidity, WOOFi probes). Then, locally: the top 3 spreads,
+   * the top 2 WOOFi round trips and the top 4 3-hop cycles (as v2.5 picks them), each sized by the local sizer.
+   * Round trip 2: one batch with the executor simulation AND the gas estimate of every verification size of every
+   * route. The best EXECUTABLE row across all routes is sent through the sealed maybeExecute.
+   */
+  async function scanArbV3(gctx, px) {
+    const p0 = performance.now();
+    const read = await keeper.readPoolPrices(px, gctx?.blockNumber ?? null);
+    const p1 = performance.now();
+    const { sqrtBy, liqBy } = read;
+    const depthBy = new Map();
+    for (const p of st.pools) {
+      const a = lc(p.address);
+      const d = poolDepthUsd(p, sqrtBy.get(a), liqBy.get(a), px);
+      if (Number.isFinite(d) && d > 0) depthBy.set(a, d);
+    }
+    const sym = (a) => tokenMeta(a)?.sym || String(a).slice(0, 8);
+    const { candidates, all } = findSpreads(st.pools, sqrtBy, config.minEdgeBp);
+    st.algebraFeesView = algebraDecayView(st.algebraFees, all, config.minEdgeBp);
+    const pairLabel = (r) => `${tokenMeta(r.lo.token0)?.sym || "?"}/${tokenMeta(r.lo.token1)?.sym || "?"}`;
+    const pairSpreads = all.map((r) => ({ pair: pairLabel(r), buy: r.lo.label, sell: r.hi.label, spreadBp: r.spreadBp, feeBp: r.feeBp, executableNow: r.executableNow }));
+    // fail closed: a WOOFi whose hourly re-verification is overdue is off, even if this block's probe answered
+    const woofiFresh = Boolean(st.woofi?.ok) && now() - (st.woofi?.checkedAt || 0) < WOOFI_REVERIFY_MS;
+    const woofi = {
+      live: Boolean(read.woofi.live && woofiFresh),
+      reason: read.woofi.live && !woofiFresh ? "WOOFI_REVERIFY_OVERDUE (off until the background re-check passes)" : read.woofi.reason ?? null,
+      quotes: read.woofi.quotes.length, routes: 0,
+    };
+    const snap = (p) => {
+      const a = lc(p.address);
+      return { sqrtPriceX96: sqrtBy.get(a) ?? 0n, liquidity: liqBy.get(a) ?? 0n, feePpm: p.feePpm, token0: p.token0, token1: p.token1 };
+    };
+    const minUsd = config.arbMinUsd ?? 25;
+    const maxUsdAll = config.arbMaxUsd ?? 250_000;
+    const bounds = (u, capRaw = null) => {
+      const lo = usdToRaw(minUsd, u.decimals, u.usd);
+      let hi = usdToRaw(maxUsdAll, u.decimals, u.usd);
+      if (capRaw != null && hi > capRaw) hi = capRaw;
+      return lo > 0n && hi >= lo ? { lo, hi } : null;
+    };
+    const routes = [];
+    for (const cand of candidates.slice(0, 3)) {
+      const u = px(cand.lo.token0);
+      const b = u ? bounds(u) : null;
+      if (!b) continue;
+      routes.push({
+        kind: "V3_FLASH_ARB", what: pairLabel(cand), pair: pairLabel(cand), buy: cand.lo.label, sell: cand.hi.label, midEdgeBp: +(cand.spreadBp - cand.feeBp).toFixed(2),
+        u, b, local: sizer.sizeTwoHop(snap(cand.lo), snap(cand.hi), b.lo, b.hi), build: (raw) => v3ArbCall(cand, raw, 1n),
+      });
+    }
+    if (config.morpho && woofi.live) {
+      const rows = findWoofiArbs(st.pools, sqrtBy, read.woofi.quotes, config.minEdgeBp).slice(0, 2);
+      woofi.routes = rows.length;
+      for (const row of rows) {
+        const u = px(row.from);
+        const q = read.woofi.quotes.find((x) => x.from === row.from && x.to === row.to);
+        const b = u && q ? bounds(u, row.capInRaw) : null;
+        if (!b) continue;
+        routes.push({
+          kind: "WOOFI_MORPHO_FLASH", what: `${sym(row.from)}>${sym(row.to)}`, pair: `${sym(row.from)}>${sym(row.to)}`, buy: "woofi", sell: row.exit.label, midEdgeBp: row.edgeBp,
+          u, b, local: sizer.sizeWoofi({ ...q, capInRaw: row.capInRaw }, snap(row.exit), b.lo, b.hi),
+          build: (raw) => woofiArbCall({ from: row.from, to: row.to, exitPool: row.exit, amountIn: raw > row.capInRaw ? row.capInRaw : raw, executor: st.exec.address, morpho: config.morpho }),
+        });
+      }
+    }
+    if (config.morpho) {
+      for (const cyc of findCycles(st.pools, sqrtBy, CYCLE_HUBS, config.minEdgeBp, { depthByAddr: depthBy }).slice(0, 4)) {
+        const u = px(cyc.root);
+        const b = u ? bounds(u) : null;
+        if (!b) continue;
+        const steps = cyc.legs.map((l) => poolStep(l.pool, l.from, l.to));
+        const route = cyc.legs.map((l) => l.pool.label).join(">");
+        routes.push({
+          kind: "TRIANGLE_MORPHO_FLASH", what: route, route, root: sym(cyc.root), midEdgeBp: cyc.edgeBp,
+          u, b, local: sizer.sizeCycle(cyc.legs.map((l) => ({ pool: snap(l.pool), from: l.from })), b.lo, b.hi),
+          build: (raw) => ({ fn: "executeMorphoFlashArb", args: [config.morpho, cyc.root, raw, { minProfit: 1n, steps }], profitToken: cyc.root }),
+        });
+      }
+    }
+    const usdLabel = (x) => `$${x >= 100 ? Math.round(x) : x.toFixed(2)}`;
+    const calls = [];
+    for (const r of routes) {
+      if (!r.local.ok) continue;
+      for (const raw of verificationSizes(r.local.x, r.b.lo, r.b.hi, v3.verifyPoints)) {
+        const c = r.build(raw);
+        if (!c) continue;
+        const usd = rawToUsd(raw, r.u.decimals, r.u.usd);
+        calls.push({ ...c, label: usdLabel(usd), sizeUsd: usd, route: r });
+      }
+    }
+    let sims = [];
+    let ests = [];
+    if (calls.length) {
+      const mb = makeMicroBatchRpc(scanRpc, { maxBatch: v3.verifyBatchMax });
+      [sims, ests] = await Promise.all([
+        Promise.all(calls.map((c) => keeper.simulate(c.fn, withMinProfit(c, MAX), mb))),
+        Promise.all(calls.map((c) => estimateVia(mb, c))),
+      ]);
+    }
+    const p2 = performance.now();
+    const rows = [];
+    const tried = [];
+    calls.forEach((c, i) => {
+      const s = sims[i];
+      tried.push({ what: c.route.what, size: c.label, ok: Boolean(s?.ok), profit: s?.ok ? s.profit.toString() : null, reason: s?.ok ? null : s?.reason ?? null, gas: ests[i]?.ok ? ests[i].gas.toString() : null });
+      const row = costRow(c, s, ests[i], gctx, px);
+      if (row) rows.push(row);
+    });
+    const sizing = {
+      sizer: sizer.source, routes: routes.length, simulated: calls.length, roundTrips: calls.length ? 2 : 1,
+      readMs: +(p1 - p0).toFixed(3), verifyMs: +(p2 - p1).toFixed(3),
+      local: routes.map((r) => ({ kind: r.kind, what: r.what, ok: r.local.ok, evals: r.local.evals, x: r.local.x == null ? null : r.local.x.toString(), profit: r.local.profit == null ? null : r.local.profit.toString() })),
+    };
+    const view = (row) => {
+      const r = row.route;
+      const base = r.kind === "TRIANGLE_MORPHO_FLASH"
+        ? { kind: r.kind, route: r.route, root: r.root, midEdgeBp: r.midEdgeBp }
+        : { kind: r.kind, pair: r.pair, buy: r.buy, sell: r.sell, midEdgeBp: r.midEdgeBp };
+      return {
+        ...base, size: row.label, profitUsd: +row.profitUsd.toFixed(4), gasCostUsd: row.gasCostUsd == null ? null : +row.gasCostUsd.toFixed(5),
+        netUsd: row.netUsd == null ? null : +row.netUsd.toFixed(4), gas: row.gasUnits.toString(), gasEstimated: row.gasEstimated, fits: row.fits,
+        floorOk: row.floorOk, bid: bidView(row), executable: row.executable, notExecutable: row.notExecutable, tried: tried.slice(0, 12),
+        localProfitRaw: r.local.profit == null ? null : r.local.profit.toString(),
+      };
+    };
+    const byNet = (a, b) => (b.netUsd ?? -Infinity) - (a.netUsd ?? -Infinity) || b.profitUsd - a.profitUsd;
+    const best = rows.filter((r) => r.executable).sort(byNet)[0] || null;
+    if (best) {
+      countOpportunity(best);
+      return { pairSpreads, woofi, sizing, opportunity: view(best), execution: await keeper.maybeExecute(best, gctx) };
+    }
+    const priced = [...rows].sort(byNet)[0] || null;
+    if (!priced) return { pairSpreads, woofi, sizing, opportunity: null, execution: null, tried: tried.slice(0, 12) };
+    countOpportunity(priced);
+    return { pairSpreads, woofi, sizing, opportunity: view(priced), execution: notExecutedView(priced) };
+  }
+
+  // ---- one scan ------------------------------------------------------------------------------------------------
+  async function scanOnce() {
+    const t0 = now();
+    const p0 = performance.now();
+    st.scans += 1;
+    v3state.scans += 1;
+    const before = counted.count();
+    const servedBefore = headTracker.stats().served;
+    const m = midsNow();
+    const gctx = await gasContextV3(scanRpc, config, now);
+    const headServed = headTracker.stats().served > servedBefore;
+    const px = keeper.pricer(m);
+    keeper.kickBorrowerIndex(gctx.blockNumber);          // background: never delays a scan
+    const emptyLiq = { activeBorrowers: 0, liquidatable: [], closest: null, opportunity: null, execution: null };
+    const stage = async (name, fn, fallback) => {
+      try {
+        return await fn();
+      } catch (err) {
+        return { ...fallback, error: errText(err, 160), stageError: name };
+      }
+    };
+    const [arb, liq, mo] = await Promise.all([
+      stage("arb", () => scanArbV3(gctx, px), { pairSpreads: [], opportunity: null, execution: null }),
+      st.scans % config.liqEveryN === 0 ? stage("liq", () => keeper.scanLiquidations(gctx, px), emptyLiq) : emptyLiq,
+      keeper.morpho && st.scans % config.morphoEveryN === 0
+        ? stage("morpho", () => keeper.scanMorpho(gctx, px), { enabled: true, opportunity: null, execution: null })
+        : { enabled: false, opportunity: null, execution: null },
+    ]);
+    const execution = [arb.execution, liq.execution, mo.execution].find((x) => x?.txHash) || arb.execution || liq.execution || mo.execution;
+    const gate = st.breaker.canBroadcast();
+    const event = {
+      asOfUtc: new Date(now()).toISOString(),
+      mode: st.armed ? V3_MODE_ARMED : st.exec?.virtual ? V3_MODE_DRY_VIRTUAL : V3_MODE_DRY,
+      kitVersion: V3_KIT_VERSION,
+      liveBroadcast: Boolean(execution?.txHash),
+      broadcastAttempted: Boolean(execution?.txHash),
+      executionResult: execution || null,
+      breaker: gate.ok ? "OK" : gate.reason,
+      chainId: CHAIN_ID,
+      blockNumber: gctx.blockNumber,
+      gasGwei: +(Number(gctx.baseFeeWei) / 1e9).toFixed(6),
+      latencyMs: now() - t0,
+      latency: {
+        scanMs: +(performance.now() - p0).toFixed(3), headSource: gctx.source, headServed, headAgeMs: headTracker.ageMs(),
+        rpcRequests: counted.count() - before, midsAgeMs: typeof mids?.get === "function" ? mids.get().ageMs : null, sizing: arb.sizing ?? null,
+      },
+      pairSpreads: arb.pairSpreads,
+      arbOpportunity: arb.opportunity,
+      activeBorrowers: liq.activeBorrowers,
+      liquidatableNow: liq.liquidatable.length,
+      closestBorrower: liq.closest,
+      liquidationOpportunity: liq.opportunity,
+      liquidationTier: liq.tier ?? null,
+      liquidationStatus: liq.status ?? null,
+      stageErrors: [arb, liq, mo].filter((x) => x?.stageError).map((x) => ({ stage: x.stageError, error: x.error })),
+      breakerDetail: st.breaker.snapshot(),
+      usdPricesOk: Boolean(m.HYPE),
+      morphoScan: mo.enabled ? {
+        positions: mo.positions, known: mo.known, atRisk: mo.atRisk, liquidatableNow: mo.liquidatableNow, unrouted: mo.liquidatableUnrouted,
+        index: mo.index, triggers: mo.triggers, latencyMs: mo.latencyMs, error: mo.error || null,
+      } : null,
+      morphoLiquidatableNow: mo.liquidatableNow ?? 0,
+      morphoOpportunity: mo.opportunity ?? null,
+      woofi: arb.woofi ?? null,
+      algebraFees: st.algebraFeesView,
+      algebraDecaying: (st.algebraFeesView || []).filter((r) => r.regime === ALGEBRA_REGIMES.DECAYING).map((r) => r.pool),
+      pendingTx: journal?.blockReason?.() ?? null,
+      transport: typeof provider?.stats === "function" ? provider.stats() : null,
+      warnings: st.warnings,
+    };
+    v3state.lastScan = { at: event.asOfUtc, block: event.blockNumber, latency: event.latency };
+    appendEvent(event);
+    writeStatus(event);
+    return event;
+  }
+
+  function appendEvent(ev) {
+    try {
+      fs.mkdirSync(stateDir, { recursive: true });
+      try {
+        if (fs.statSync(eventsLog).size > config.logMaxBytes) fs.renameSync(eventsLog, `${eventsLog}.1`);
+      } catch {
+        // no log yet
+      }
+      fs.appendFileSync(eventsLog, `${redactUrl(sanitizeLogText(jsonSafe(ev), { hex64: false }))}\n`, "utf-8");
+    } catch (err) {
+      say(`[keeper v3] event log write failed: ${errText(err, 120)}`);
+    }
+  }
+
+  function writeStatus(ev) {
+    const status = {
+      asOfUtc: ev.asOfUtc, mode: ev.mode, kitVersion: V3_KIT_VERSION, executor: st.exec?.address, virtualExecutor: Boolean(st.exec?.virtual), armed: st.armed,
+      breaker: ev.breaker, breakerDetail: st.breaker.snapshot(), lastBlock: ev.blockNumber, latency: ev.latency, scans: v3state.scans,
+      pools: st.pools.length, rejectedPools: st.rejectedPools, totals: st.totals, lastTx: st.lastTx, pendingTx: ev.pendingTx, woofi: { check: st.woofi, lastProbe: st.woofiLast },
+      transport: ev.transport, sizer: sizer.source, head: headTracker.stats(), mids: typeof mids?.stats === "function" ? mids.stats() : null,
+      policy: {
+        verifyPoints: v3.verifyPoints, maxHeadServeMs: v3.maxHeadServeMs, midsMaxAgeMs: v3.midsMaxAgeMs, mirrorMaxAgeMs: v3.mirrorMaxAgeMs,
+        arbMinUsd: config.arbMinUsd, arbMaxUsd: config.arbMaxUsd, minProfitUsd: config.minProfitUsd, maxDailyGasHype: config.maxDailyGasHype,
+      },
+    };
+    try {
+      fs.mkdirSync(stateDir, { recursive: true });
+      const tmp = `${statusPath}.tmp`;
+      fs.writeFileSync(tmp, `${redactUrl(sanitizeLogText(jsonSafe(status, 2), { hex64: false }))}\n`, "utf-8");
+      fs.renameSync(tmp, statusPath);
+    } catch {
+      // status is advisory
+    }
+  }
+
+  // ---- the pending-tx journal: reconciliation on chain ---------------------------------------------------------
+  /**
+   * Resolve a journal record left by a timed-out / ambiguous send or a crash: a VALID mined receipt for its hash is
+   * charged to the breaker by hash (idempotent: a charge already on disk is never doubled) and the record removed; a
+   * mined nonce strictly above its nonce charges its worst case and removes it; otherwise it stays and every send
+   * stays refused. A record whose send is still in flight is left to the send path.
+   */
+  async function reconcileJournal() {
+    if (!journal || !provider) return { ok: true, pending: false };
+    if (journal.corrupt()) return { ok: false, pending: true, reason: journal.blockReason() };
+    const rec = journal.record();
+    if (!rec) return { ok: true, pending: false };
+    if (journal.inFlight()?.hash === lc(rec.hash)) return { ok: false, pending: true, reason: "PENDING_TX_IN_FLIGHT" };
+    const clients = provider.clients || [];
+    if (!clients.length) return { ok: false, pending: true, reason: "PENDING_TX_UNRECONCILED: no endpoint" };
+    let rc = null;
+    let latest = null;
+    try {
+      rc = await receiptAny(clients, rec.hash);
+      if (!rc) {
+        const n = await clients[0].call("eth_getTransactionCount", [rec.from, "latest"]);
+        if (typeof n !== "string" || !HEX_QTY.test(n)) return { ok: false, pending: true, reason: "PENDING_TX_UNRECONCILED: NONCE_MALFORMED" };
+        latest = Number(BigInt(n));
+      }
+    } catch (err) {
+      return { ok: false, pending: true, reason: `PENDING_TX_UNRECONCILED: lookup failed (${err?.transport ? "RPC_TRANSPORT_ERROR" : "RPC_ERROR"})` };
+    }
+    provider.nonceCache?.invalidate?.(rec.from, "RECONCILE");
+    let charge = null;
+    if (rc) {
+      charge = { status: rc.status === "0x1" ? "RECONCILED_SUCCESS" : "TX_REVERTED_ONCHAIN", gasWei: BigInt(rc.gasUsed) * receiptGasPrice(rc, rec.maxFeePerGas), resolved: "RECEIPT" };
+    } else if (latest > rec.nonce) {
+      charge = { status: "RECONCILED_NONCE_ADVANCED", gasWei: BigInt(rec.gasLimit ?? 0) * BigInt(rec.maxFeePerGas ?? 0), resolved: "NONCE_ADVANCED" };
+    }
+    if (!charge) return { ok: false, pending: true, hash: lc(rec.hash), nonce: rec.nonce, reason: `PENDING_TX_UNRECONCILED: nonce ${rec.nonce} not mined (latest ${latest}); every send stays refused` };
+    const r = st.breaker.record({ status: charge.status, gasWei: charge.gasWei, txHash: rec.hash });
+    if (!r.ok) {
+      st.breaker.trip(`BREAKER: the gas of ${lc(rec.hash)} could not be recorded durably (breaker_state.json); its pending record is kept`);
+      return { ok: false, pending: true, reason: "PENDING_TX_UNRECONCILED: CHARGE_NOT_PERSISTED" };
+    }
+    if (!journal.settle(rec.hash)) return { ok: false, pending: true, reason: "PENDING_TX_UNRECONCILED: the record could not be removed (charged once)" };
+    return { ok: true, pending: false, resolved: charge.resolved, hash: lc(rec.hash), duplicate: r.duplicate, gasWei: charge.gasWei.toString() };
+  }
+
+  // ---- background work (never on the scan path) ------------------------------------------------------------------
+  async function prefetchWoofi() {
+    const w = st.woofi;
+    if (v3state.woofiBusy || !config.woofiScan || w?.mismatch || w?.disabled || !st.exec) return false;
+    const age = now() - (w?.checkedAt || 0);
+    const due = w?.ok ? age >= WOOFI_REVERIFY_MS - v3.woofiPrefetchMs : age >= 55_000;
+    if (!due) return false;
+    v3state.woofiBusy = true;
+    try {
+      await keeper.checkWoofi();
+    } catch {
+      // checkWoofi fails closed by itself
+    } finally {
+      v3state.woofiBusy = false;
+    }
+    return true;
+  }
+
+  async function reconcileIfNeeded() {
+    if (v3state.reconcileBusy || !journal?.record?.()) return null;
+    v3state.reconcileBusy = true;
+    try {
+      v3state.pending = await reconcileJournal();
+      return v3state.pending;
+    } finally {
+      v3state.reconcileBusy = false;
+    }
+  }
+
+  function every(ms, fn) {
+    const t = timers.setInterval(() => {
+      Promise.resolve().then(fn).catch(() => {});
+    }, ms);
+    t?.unref?.();
+    v3state.bg.push(t);
+  }
+
+  function startBackground() {
+    if (v3state.started) return;
+    v3state.started = true;
+    if (typeof mids?.start === "function") mids.start();
+    every(v3.oracleRefreshMs, () => keeper.refreshTokenOracles(midsNow()));
+    every(15_000, prefetchWoofi);
+    if (journal && provider) every(v3.reconcileEveryMs, reconcileIfNeeded);
+  }
+
+  function stopBackground() {
+    for (const t of v3state.bg) timers.clearInterval(t);
+    v3state.bg = [];
+    v3state.started = false;
+    if (typeof mids?.stop === "function") mids.stop();
+    mirror?.stop();
+  }
+
+  async function init() {
+    mirror?.start();
+    if (journal) journal.loadSync();
+    if (config.liveArmed) {
+      if (!config.treasury) throw new Error("ARMED v3 requires APEX_TREASURY_ADDRESS (cold treasury verification)");
+      if (!signer) throw new Error("ARMED v3 requires the operator key");
+      // the sealed send path signs locally ONLY for an ethers.Wallet; any other signer would send through its own
+      // provider, around the pending-tx journal and the parallel broadcast: refused
+      if (!(signer instanceof ethers.Wallet)) throw new Error("ARMED v3 requires a local ethers.Wallet signer (signed locally, broadcast through the fast provider)");
+      const me = lc(await signer.getAddress());
+      if (lc(config.treasury) === me) throw new Error("APEX_TREASURY_ADDRESS is the operator hot key: the treasury must be a separate cold wallet");
+      if (config.executor && lc(config.treasury) === lc(config.executor)) throw new Error("APEX_TREASURY_ADDRESS is the executor itself");
+      if (!provider || typeof provider.broadcastTransaction !== "function" || !journal) throw new Error("ARMED v3 requires the fast broadcast provider and the pending-tx journal");
+    }
+    const info = await keeper.init();                    // the sealed startup gates
+    if (journal) v3state.pending = await reconcileJournal();
+    return {
+      ...info, kitVersion: V3_KIT_VERSION, sizer: sizer.source, mirror: mirror ? "fs.watch" : "off", stateDir, pending: v3state.pending,
+      transport: provider ? { endpoints: provider.endpoints } : null,
+    };
+  }
+
+  return {
+    init, scanOnce, scanArbV3, costRow, reconcileJournal, prefetchWoofi, startBackground, stopBackground,
+    keeper, state: st, breaker, mirror, journal, headTracker, scanRpc, counted, v3state,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------------------------------------------
+async function verifiedEndpoints(urls, say) {
+  const ok = [];
+  for (const u of urls) {
+    try {
+      const id = Number(BigInt(await makeRpc(u, { retries: 1, timeoutMs: 6000 }).call("eth_chainId", [])));
+      if (id === CHAIN_ID) ok.push(u);
+      else say(`[keeper v3] RPC ${redactUrl(u)} is chain ${id}, not ${CHAIN_ID}: not used`);
+    } catch (err) {
+      say(`[keeper v3] RPC ${redactUrl(u)} did not answer eth_chainId (${errText(err, 80)}): not used`);
+    }
+  }
+  return ok;
+}
+
+function operatorKey(env) {
+  const raw = (env.APEX_OPERATOR_KEY || env.APEX_SEARCHER_KEY || env.APEX_DEPLOYER_KEY || "").trim();
+  const k = raw.startsWith("0x") ? raw : `0x${raw}`;
+  return /^0x[0-9a-fA-F]{64}$/.test(k) ? k : null;
+}
+
+/** Copy a v2.5 index cache into the v3 state dir once (read-only for v2.5; v3 never writes v2.5's files). */
+function seedCache(from, to) {
+  try {
+    if (!fs.existsSync(to) && fs.existsSync(from)) {
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.copyFileSync(from, to);
+    }
+  } catch {
+    // the index rebuilds itself
+  }
+}
+
+async function main() {
+  const say = (msg) => console.log(sanitizeLogText(String(msg), { hex64: false }));
+  const warn = (msg) => console.error(sanitizeLogText(String(msg), { hex64: false }));
+  process.on("unhandledRejection", (err) => {
+    warn(`[FATAL unhandled rejection] ${errText(err, 200)}`);
+    process.exit(1);
+  });
+  try {
+    const envFile = path.join(KIT_DIR, ".env");                  // mev_bot/.env, the same file the v2.5 keepers read
+    if (fs.existsSync(envFile)) (await import("dotenv")).config({ path: envFile, quiet: true });
+  } catch {
+    // the dry run works without dotenv
+  }
+  const env = process.env;
+  const args = process.argv.slice(2);
+  const runOnce = args.includes("--once");
+  const pollIdx = args.indexOf("--poll-ms");
+  const pollMs = pollIdx >= 0 ? Math.max(250, parseInt(args[pollIdx + 1] || "1000", 10) || 1000) : 1000;
+
+  const v3 = loadV3Config(env);
+  const RPC_URLS = rpcUrlsFromEnv(env);
+  const WS_URL = String(env.APEX_HYPEREVM_WS_URL || "").trim();
+  const pre = v3ArmPreflight({ env, urls: RPC_URLS, wsUrl: WS_URL });
+  if (pre.notice) say(`[keeper v3] ${pre.notice}`);
+  if (!pre.ok) throw new Error(`armed preflight refused: ${pre.problems.join("; ")}`);
+  const config = loadConfig(effectiveArmedEnv(env));
+  const artifact = loadArtifact();
+  if (!artifact) throw new Error("missing mev_bot/artifacts/ApexAtomicFlashExecutor.json (npm run compile)");
+  if (config.liveArmed) assertLaunchLockIntact({ requireArtifact: true });
+
+  const urls = await verifiedEndpoints(RPC_URLS, say);
+  if (!urls.length) throw new Error(`no RPC endpoint answered chain ${CHAIN_ID} (${RPC_URLS.map(redactUrl).join(", ")})`);
+  const rpc = urls.length > 1
+    ? makeFailoverRpc(urls, { retries: 1, timeoutMs: 4000, onSwitch: (s) => say(`[keeper v3] RPC failover ${s.from} -> ${s.to}`) })
+    : makeRpc(urls[0]);
+  const napi = await loadNapiSizer();
+  const sizer = createLocalSizer({ impl: napi.impl });
+  say(`[keeper v3] sizer: ${sizer.source}${napi.ok ? "" : ` (${napi.reason}: exact JS BigInt)`}`);
+  const headTracker = createHeadTracker({ maxServeMs: v3.maxHeadServeMs });
+  const mids = createSnapshotRefresher({ name: "allMids", load: () => fetchHlMids(), intervalMs: v3.midsRefreshMs, maxAgeMs: v3.midsMaxAgeMs });
+  await mids.refresh();
+
+  let signer = null;
+  let provider = null;
+  let journal = null;
+  fs.mkdirSync(V3_STATE_DIR, { recursive: true });
+  if (config.liveArmed) {
+    const key = operatorKey(env);
+    if (!key) throw new Error("ARMED v3 requires APEX_OPERATOR_KEY (the executor's operator hot key)");
+    signer = new ethers.Wallet(key, makeFastProvider(urls[0], { armed: true }));
+    journal = createTxJournal(path.join(V3_STATE_DIR, "v3_pending_tx.json"));
+    provider = createFastBroadcastProvider({
+      endpoints: urls.map((u) => makeFastRpc(u, { timeoutMs: v3.broadcastTimeoutMs })), nonceCache: createNonceCache(), journal,
+      receiptPollMs: v3.receiptPollMs, maxBatch: v3.presendBatchMax,
+    });
+    say(`[keeper v3] ARMED: pre-send reads via ${redactUrl(urls[0])} (one micro-batched round trip); broadcast fans out to ${urls.length} endpoint(s)`);
+  }
+  seedCache(path.join(ROOT, "state", "paper", "hyperlend_keeper", "borrowers_cache.json"), path.join(V3_STATE_DIR, "borrowers_cache.json"));
+  seedCache(path.join(ROOT, "state", "paper", "morpho_keeper", "positions_cache.json"), path.join(V3_STATE_DIR, "morpho_positions_cache.json"));
+  const INDEX_RPC_URL = String(env.APEX_HYPEREVM_INDEX_RPC_URL || "").trim();
+  const indexRpc = await makeIndexRpc(INDEX_RPC_URL, { verify: (u) => verifiedEndpoints(u, say) });
+  const fk = createFastKeeper({ rpc, headTracker, config, v3, artifact, signer, provider, mids, sizer, journal, indexRpc, log: say });
+  const info = await fk.init();
+  say(`[keeper v3] ${config.liveArmed ? V3_MODE_ARMED : info.virtual ? V3_MODE_DRY_VIRTUAL : V3_MODE_DRY} executor=${info.executor} pools=${info.pools} breaker=${info.mirror}`);
+  if (info.pending?.pending) say(`[keeper v3] ${info.pending.reason}`);
+  const report = (ev) => say(
+    `[#${ev.blockNumber} ${ev.gasGwei} gwei ${ev.latency.scanMs}ms head=${ev.latency.headSource} rpc=${ev.latency.rpcRequests} ${ev.mode}] ` +
+      `arb=${ev.arbOpportunity ? `${ev.arbOpportunity.kind} net=$${ev.arbOpportunity.netUsd ?? "?"}${ev.arbOpportunity.executable ? "" : " (not executable)"}` : "-"} ` +
+      `sized=${ev.latency.sizing ? `${ev.latency.sizing.routes}r/${ev.latency.sizing.simulated}sim/${ev.latency.sizing.roundTrips}rtt` : "-"} ` +
+      `liq=${ev.liquidatableNow} morpho=${ev.morphoLiquidatableNow}` +
+      (ev.executionResult ? ` exec=${ev.executionResult.status}` : "") +
+      (ev.breaker !== "OK" ? ` BREAKER=${ev.breaker}` : ""),
+  );
+  if (runOnce) {
+    report(await fk.scanOnce());
+    fk.stopBackground();
+    return;
+  }
+  fk.startBackground();
+  const runner = createCoalescedRunner(async () => report(await fk.scanOnce()), { onError: (err) => warn(`[keeper v3 scan err] ${errText(err, 160)}`) });
+  if (WS_URL) {
+    const sub = subscribeNewHeads({
+      url: WS_URL,
+      onHead: (h) => {
+        if (headTracker.update(h)) runner.trigger();
+      },
+      onStatus: (s) => say(`[keeper v3] ws ${s.event}${s.inMs != null ? ` (${s.inMs} ms)` : ""} ${s.url}`),
+    });
+    if (!sub.ok) say(`[keeper v3] ${sub.reason}: HTTP heartbeat polling only`);
+  } else {
+    say(`[keeper v3] no APEX_HYPEREVM_WS_URL: HTTP poll every ${pollMs} ms`);
+  }
+  const beat = WS_URL ? v3.heartbeatMs : pollMs;
+  for (;;) {
+    await sleep(beat);
+    const age = headTracker.ageMs();
+    if (!WS_URL || age == null || age > Math.max(5_000, beat * 2)) await runner.trigger();
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(sanitizeLogText(`[FATAL] ${errText(err, 300)}`, { hex64: false }));
+    process.exit(1);
+  });
+}

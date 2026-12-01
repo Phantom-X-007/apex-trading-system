@@ -404,7 +404,9 @@ def test_monthly_lp_statement_csv_rbac_and_two_track_viewer_isolation(tmp_path, 
     # Spin up local ephemeral server with owner + viewer tokens
     owner_tok = "ownertok_wave23_test_1234567890"
     viewer_tok = "viewertok_wave23_test_1234567890"
-    monkeypatch.setattr(R, "role", lambda tok, own: "owner" if tok == own else ("viewer" if tok == viewer_tok else None))
+    _resolve_role = lambda tok, own: "owner" if tok == own else ("viewer" if tok == viewer_tok else None)
+    monkeypatch.setattr(S, "_link_role", _resolve_role)
+    monkeypatch.setattr(R, "role", _resolve_role)
     monkeypatch.setattr(R, "viewer_name", lambda tok: "lp-client")
     monkeypatch.setattr(C, "audit", lambda rec: None)
 

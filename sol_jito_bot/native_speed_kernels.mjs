@@ -1,0 +1,974 @@
+/**
+ * APEX — Optional Rust N-API speed-kernel loader + exact BigInt JS twins (Pure Lane A, `sol_jito_bot/`).
+ *
+ * Six hot-path kernels, each with an exact JS twin that runs whenever the native addon is absent, switched off, stale or
+ * throwing:
+ *   solana_cpmm_quote · solana_clmm_quote · solana_dlmm_quote · solana_cycle_prescreen · solana_optimal_cycle_borrow
+ *   eval_jito_ev_lamports
+ * (`eval_meme_shield_bitmask` lives in `meme_jito_bot/native_shield_kernel.mjs` so that bot stays self-contained.)
+ *
+ * The twins are line-for-line ports of the Python twins in `apex/core_bridge.py` (themselves bit-for-bit twins of
+ * `rust/apex-core/src/solana_amm.rs` and `speed_stack.rs`): plain BigInt, no float, no clock, no I/O. Outputs round down,
+ * required inputs and every fee round up, every refusal is a `SpeedKernelRefusal`. `test/fixtures/native_speed_kernel_parity.v1.json`
+ * holds vectors computed by the Python twin; the unit suite holds these twins to them exactly.
+ *
+ * Native addon contract (optional, not built in this repository yet): `rust/apex-napi/index.mjs` exporting the kernel names
+ * above with the PyO3 bindings' argument tuples, plus `speed_stack_contract()` and `solana_amm_contract()`. A family of kernels
+ * is routed to native ONLY when that family's contract text equals the text built here from the same constants, so a stale
+ * build can never decide. A native throw falls back to the twin (which raises its own refusal for a real one), and
+ * `crossCheck: true` runs both and serves the twin on any mismatch. `APEX_RUST_CORE=0` forces the twins.
+ *
+ * Nothing here sends, signs or holds a key: it answers numbers, and the disarmed runner acts on them.
+ */
+
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+
+import { enforceDisarmedMode, errText } from "./sol_rpc_safety.mjs";
+
+export const NATIVE_SPEED_SCHEMA = "apex.sol_jito.native_speed_kernels.v1";
+export const NATIVE_ADDON_SPECIFIERS = Object.freeze(["../rust/apex-napi/index.mjs"]);
+export const RUST_CORE_SWITCH = "APEX_RUST_CORE";
+
+// ------------------------------------------------------------------------------------------------ integer ranges
+export const U16_MAX = (1n << 16n) - 1n;
+export const U32_MAX = (1n << 32n) - 1n;
+export const U64_MAX = (1n << 64n) - 1n;
+export const U128_MAX = (1n << 128n) - 1n;
+export const I32_MIN = -(1n << 31n);
+export const I32_MAX = (1n << 31n) - 1n;
+export const I64_MIN = -(1n << 63n);
+export const I64_MAX = (1n << 63n) - 1n;
+export const I128_MIN = -(1n << 127n);
+export const I128_MAX = (1n << 127n) - 1n;
+
+// ------------------------------------------------------------------------------------------------ speed_stack.rs rules
+export const SPEED_STACK_CONTRACT_VERSION = 2;
+export const JITO_EV_INVALID = I128_MIN;
+const SPEED_STACK_CONTRACT_FIELDS = Object.freeze([
+  ["MAX_TOP10_BPS", 3_000n],
+  ["MAX_DEV_HOLD_BPS", 2_000n],
+  ["MAX_BUNDLER_BPS", 1_000n],
+  ["MIN_LIQUIDITY_USD_CENTS", 100_000n],
+  ["MAX_TAX_BPS", 500n],
+  ["BPS_DENOM", 10_000n],
+  ["FAIL_MINT_AUTHORITY_LIVE", 1n << 0n],
+  ["FAIL_FREEZE_AUTHORITY_LIVE", 1n << 1n],
+  ["FAIL_LP_UNSECURED", 1n << 2n],
+  ["FAIL_TOP10_CONCENTRATION", 1n << 3n],
+  ["FAIL_DEV_HOLD", 1n << 4n],
+  ["FAIL_BUNDLER_SHARE", 1n << 5n],
+  ["FAIL_LIQUIDITY_LOW", 1n << 6n],
+  ["FAIL_TAX_HIGH", 1n << 7n],
+  ["FAIL_HONEYPOT", 1n << 8n],
+  ["FAIL_WASH", 1n << 9n],
+  ["FAIL_INVALID_INPUT", 1n << 31n],
+  ["JITO_EV_INVALID", JITO_EV_INVALID],
+  ["MAX_SIG_FIGS", 36n],
+  ["MAX_PRICE_DECIMALS", 8n],
+]);
+
+/** speed_stack.rs `contract()` text, built from the constants above (the native build must return exactly this). */
+export function speedStackContract() {
+  return `speed_stack/${SPEED_STACK_CONTRACT_VERSION}${SPEED_STACK_CONTRACT_FIELDS.map(([k, v]) => `;${k}=${v}`).join("")}`;
+}
+
+// ------------------------------------------------------------------------------------------------ solana_amm.rs rules
+export const SOLANA_AMM_CONTRACT_VERSION = 1;
+export const Q64_SHIFT = 64n;
+export const Q64 = 1n << Q64_SHIFT;
+export const MIN_SQRT_PRICE_X64 = 4_295_048_016n;
+export const MAX_SQRT_PRICE_X64 = 79_226_673_521_066_979_257_578_248_091n;
+export const CLMM_FEE_DENOM = 1_000_000n;
+export const DLMM_FEE_PRECISION = 1_000_000_000n;
+export const DLMM_MAX_FEE_RATE = 100_000_000n;
+export const DLMM_BASIS_POINT_MAX = 10_000n;
+export const DLMM_VARIABLE_FEE_SCALE = 100_000_000_000n;
+export const TRANSFER_FEE_BPS_DENOM = 10_000n;
+export const FLASH_REFERRAL_BPS_DENOM = 10_000n;
+export const MAX_TICKS = 1_024;
+export const MAX_BINS = 1_024;
+export const MIN_HOPS = 2;
+export const MAX_HOPS = 4;
+export const GOLDEN_NUM = 618_033_988_749n;
+export const GOLDEN_DEN = 1_000_000_000_000n;
+export const SEARCH_BRUTE_WIDTH = 4n;
+export const CLOSED_FORM_Q = 32n;
+
+const SOLANA_AMM_CONTRACT_FIELDS = Object.freeze([
+  ["Q64_SHIFT", Q64_SHIFT],
+  ["MIN_SQRT_PRICE_X64", MIN_SQRT_PRICE_X64],
+  ["MAX_SQRT_PRICE_X64", MAX_SQRT_PRICE_X64],
+  ["CLMM_FEE_DENOM", CLMM_FEE_DENOM],
+  ["DLMM_FEE_PRECISION", DLMM_FEE_PRECISION],
+  ["DLMM_MAX_FEE_RATE", DLMM_MAX_FEE_RATE],
+  ["DLMM_BASIS_POINT_MAX", DLMM_BASIS_POINT_MAX],
+  ["DLMM_VARIABLE_FEE_SCALE", DLMM_VARIABLE_FEE_SCALE],
+  ["TRANSFER_FEE_BPS_DENOM", TRANSFER_FEE_BPS_DENOM],
+  ["FLASH_REFERRAL_BPS_DENOM", FLASH_REFERRAL_BPS_DENOM],
+  ["MAX_TICKS", MAX_TICKS],
+  ["MAX_BINS", MAX_BINS],
+  ["MIN_HOPS", MIN_HOPS],
+  ["MAX_HOPS", MAX_HOPS],
+  ["GOLDEN_NUM", GOLDEN_NUM],
+  ["GOLDEN_DEN", GOLDEN_DEN],
+  ["SEARCH_BRUTE_WIDTH", SEARCH_BRUTE_WIDTH],
+  ["CLOSED_FORM_Q", CLOSED_FORM_Q],
+]);
+
+/** solana_amm.rs `contract()` text, built from the constants above. */
+export function solanaAmmContract() {
+  return `solana_amm/${SOLANA_AMM_CONTRACT_VERSION}${SOLANA_AMM_CONTRACT_FIELDS.map(([k, v]) => `;${k}=${v}`).join("")}`;
+}
+
+export const SPEED_KERNELS = Object.freeze({
+  solana_cpmm_quote: "solana_amm",
+  solana_clmm_quote: "solana_amm",
+  solana_dlmm_quote: "solana_amm",
+  solana_cycle_prescreen: "solana_amm",
+  solana_optimal_cycle_borrow: "solana_amm",
+  eval_jito_ev_lamports: "speed_stack",
+});
+
+// ------------------------------------------------------------------------------------------------ strict inputs
+export class SpeedKernelRefusal extends Error {
+  constructor(message) {
+    super(String(message).slice(0, 200));
+    this.name = "SpeedKernelRefusal";
+    this.code = "KERNEL_REFUSED";
+  }
+}
+
+const refuse = (message) => {
+  throw new SpeedKernelRefusal(message);
+};
+
+/** An exact integer (BigInt or safe-integer Number; never a bool, float or string) within [lo, hi]. */
+function int(value, what, lo, hi) {
+  let v;
+  if (typeof value === "bigint") v = value;
+  else if (typeof value === "number" && Number.isSafeInteger(value)) v = BigInt(value);
+  else refuse(`${what} must be an integer from ${lo} to ${hi}`);
+  if (v < lo || v > hi) refuse(`${what} must be an integer from ${lo} to ${hi}`);
+  return v;
+}
+
+function flag(value, what) {
+  if (typeof value !== "boolean") refuse(`${what} must be a bool`);
+  return value;
+}
+
+function items(value, what, { n = null, maxLen = null } = {}) {
+  if (!Array.isArray(value)) refuse(`${what} must be an array`);
+  if (n !== null && value.length !== n) refuse(`${what} has ${n} fields`);
+  if (maxLen !== null && value.length > maxLen) refuse(`${what}: ${value.length} items, at most ${maxLen}`);
+  return value;
+}
+
+function required(obj, key, what = key) {
+  if (!obj || typeof obj !== "object" || obj[key] === undefined) refuse(`${what} is required`);
+  return obj[key];
+}
+
+const ceilDiv = (a, d) => (a <= 0n ? -((-a) / d) : (a + d - 1n) / d);
+const minB = (a, b) => (a < b ? a : b);
+const maxB = (a, b) => (a > b ? a : b);
+const absB = (a) => (a < 0n ? -a : a);
+
+function isqrt(n) {
+  if (n < 0n) refuse("isqrt of a negative");
+  if (n < 2n) return n;
+  let x = 1n << (BigInt(n.toString(2).length + 1) >> 1n);
+  for (;;) {
+    const y = (x + n / x) >> 1n;
+    if (y >= x) return x;
+    x = y;
+  }
+}
+
+function transferTuple(p) {
+  return [
+    int(p.transferFeeInBps ?? 0n, "transferFeeInBps", 0n, U16_MAX),
+    int(p.transferFeeInMax ?? U64_MAX, "transferFeeInMax", 0n, U64_MAX),
+    int(p.transferFeeOutBps ?? 0n, "transferFeeOutBps", 0n, U16_MAX),
+    int(p.transferFeeOutMax ?? U64_MAX, "transferFeeOutMax", 0n, U64_MAX),
+  ];
+}
+
+/** CPMM pool tuple: [reserveIn, reserveOut, feeNum, feeDen, feeOnOutput, tInBps, tInMax, tOutBps, tOutMax]. */
+export function normalizeCpmmPool(p) {
+  if (!p || typeof p !== "object") refuse("a CPMM pool must be an object");
+  return [
+    int(required(p, "reserveIn"), "reserveIn", 0n, U64_MAX),
+    int(required(p, "reserveOut"), "reserveOut", 0n, U64_MAX),
+    int(required(p, "feeNum"), "feeNum", 0n, U64_MAX),
+    int(required(p, "feeDen"), "feeDen", 0n, U64_MAX),
+    flag(p.feeOnOutput ?? false, "feeOnOutput"),
+    ...transferTuple(p),
+  ];
+}
+
+/** CLMM pool tuple: [sqrtPriceX64, liquidity, ticks, aToB, feePpm, sqrtPriceLimitX64, segmentFeePpm, ...transfer]. */
+export function normalizeClmmPool(p) {
+  if (!p || typeof p !== "object") refuse("a CLMM pool must be an object");
+  const ticks = items(p.ticks ?? [], "ticks", { maxLen: MAX_TICKS }).map((t) => {
+    const row = Array.isArray(t) ? items(t, "a tick", { n: 2 }) : [required(t, "sqrtPriceX64"), required(t, "liquidityNet")];
+    return [int(row[0], "tick sqrtPriceX64", 0n, U128_MAX), int(row[1], "tick liquidityNet", I128_MIN, I128_MAX)];
+  });
+  const segments = items(p.segmentFeePpm ?? [], "segmentFeePpm", { maxLen: MAX_TICKS + 1 }).map((f) =>
+    int(f, "segment feePpm", 0n, U32_MAX),
+  );
+  return [
+    int(required(p, "sqrtPriceX64"), "sqrtPriceX64", 0n, U128_MAX),
+    int(required(p, "liquidity"), "liquidity", 0n, U128_MAX),
+    ticks,
+    flag(required(p, "aToB"), "aToB"),
+    int(required(p, "feePpm"), "feePpm", 0n, U32_MAX),
+    int(required(p, "sqrtPriceLimitX64"), "sqrtPriceLimitX64", 0n, U128_MAX),
+    segments,
+    ...transferTuple(p),
+  ];
+}
+
+const DLMM_PARAM_FIELDS = Object.freeze([
+  ["baseFactor", 0n, U16_MAX],
+  ["filterPeriod", 0n, U16_MAX],
+  ["decayPeriod", 0n, U16_MAX],
+  ["reductionFactor", 0n, U16_MAX],
+  ["variableFeeControl", 0n, U32_MAX],
+  ["maxVolatilityAccumulator", 0n, U32_MAX],
+  ["volatilityAccumulator", 0n, U32_MAX],
+  ["volatilityReference", 0n, U32_MAX],
+  ["indexReference", I32_MIN, I32_MAX],
+  ["lastUpdateTimestamp", I64_MIN, I64_MAX],
+]);
+
+/** DLMM pool tuple (19 fields, the binding's order). Every fee parameter is required: none is assumed. */
+export function normalizeDlmmPool(p) {
+  if (!p || typeof p !== "object") refuse("a DLMM pool must be an object");
+  const bins = items(required(p, "bins"), "bins", { maxLen: MAX_BINS }).map((b) => {
+    const row = Array.isArray(b)
+      ? items(b, "a bin", { n: 4 })
+      : [required(b, "binId"), required(b, "priceX64"), required(b, "reserveX"), required(b, "reserveY")];
+    return [
+      int(row[0], "binId", I32_MIN, I32_MAX),
+      int(row[1], "bin priceX64", 0n, U128_MAX),
+      int(row[2], "bin reserveX", 0n, U64_MAX),
+      int(row[3], "bin reserveY", 0n, U64_MAX),
+    ];
+  });
+  return [
+    int(required(p, "activeId"), "activeId", I32_MIN, I32_MAX),
+    int(required(p, "binStep"), "binStep", 0n, U16_MAX),
+    bins,
+    flag(required(p, "swapForY"), "swapForY"),
+    int(required(p, "clockUnixTs"), "clockUnixTs", I64_MIN, I64_MAX),
+    ...DLMM_PARAM_FIELDS.map(([k, lo, hi]) => int(required(p, k), k, lo, hi)),
+    ...transferTuple(p),
+  ];
+}
+
+// ------------------------------------------------------------------------------------------------ twins (core_bridge.py)
+function transferFee(amount, bps, maxFee) {
+  if (bps === 0n || amount === 0n) return 0n;
+  return minB(ceilDiv(amount * bps, TRANSFER_FEE_BPS_DENOM), maxFee);
+}
+
+function checkTransfer(inBps, outBps) {
+  if (inBps > TRANSFER_FEE_BPS_DENOM || outBps > TRANSFER_FEE_BPS_DENOM) refuse("a transfer fee above 100 %");
+}
+
+function cpmmCheck(pool) {
+  const [reserveIn, reserveOut, feeNum, feeDen, , inBps, , outBps] = pool;
+  if (reserveIn === 0n || reserveOut === 0n) refuse("zero liquidity where input remains");
+  if (feeDen === 0n || feeNum >= feeDen) refuse("the pool fee must be below 100 % (fee_num < fee_den)");
+  checkTransfer(inBps, outBps);
+}
+
+function cpmmRun(amount, pool) {
+  const [reserveIn, reserveOut, feeNum, feeDen, onOutput, inBps, inMax, outBps, outMax] = pool;
+  const poolIn = amount - transferFee(amount, inBps, inMax);
+  let fee;
+  let out;
+  if (onOutput) {
+    const gross = (reserveOut * poolIn) / (reserveIn + poolIn);
+    fee = ceilDiv(gross * feeNum, feeDen);
+    out = gross - fee;
+  } else {
+    fee = ceilDiv(poolIn * feeNum, feeDen);
+    const after = poolIn - fee;
+    out = (reserveOut * after) / (reserveIn + after);
+  }
+  return [poolIn, fee, out, out - transferFee(out, outBps, outMax)];
+}
+
+const sqrtInRange = (v) => v >= MIN_SQRT_PRICE_X64 && v <= MAX_SQRT_PRICE_X64;
+
+function clmmCheck(pool) {
+  const [sqrtPrice, , ticks, aToB, feePpm, limit, segmentFees, inBps, , outBps] = pool;
+  if (!sqrtInRange(sqrtPrice)) refuse("sqrt price out of range");
+  if (!sqrtInRange(limit) || (aToB ? limit >= sqrtPrice : limit <= sqrtPrice)) {
+    refuse("the price limit must lie in range, beyond the current price in the swap's direction");
+  }
+  if (feePpm >= CLMM_FEE_DENOM) refuse("fee_ppm must be below 1,000,000");
+  if (ticks.length > MAX_TICKS) refuse("too many ticks");
+  let prev = sqrtPrice;
+  ticks.forEach(([tickPrice], i) => {
+    if (!sqrtInRange(tickPrice)) refuse("tick sqrt price out of range");
+    const ordered = aToB ? (i === 0 ? tickPrice <= prev : tickPrice < prev) : tickPrice > prev;
+    if (!ordered) refuse("ticks must run strictly in the swap's direction from the current price");
+    prev = tickPrice;
+  });
+  if (segmentFees.length && segmentFees.length !== ticks.length + 1) {
+    refuse("segment_fee_ppm needs one fee per stretch (len(ticks) + 1), or none");
+  }
+  if (segmentFees.some((f) => f >= CLMM_FEE_DENOM)) refuse("segment fee_ppm must be below 1,000,000");
+  checkTransfer(inBps, outBps);
+}
+
+function deltaA(lo, hi, liquidity, up) {
+  const num = (liquidity * (hi - lo)) << Q64_SHIFT;
+  const den = lo * hi;
+  return up ? ceilDiv(num, den) : num / den;
+}
+
+function deltaB(lo, hi, liquidity, up) {
+  const num = liquidity * (hi - lo);
+  return up ? ceilDiv(num, Q64) : num >> Q64_SHIFT;
+}
+
+function clmmStep(s, target, liquidity, remaining, feePpm, aToB) {
+  const lessFee = (remaining * (CLMM_FEE_DENOM - feePpm)) / CLMM_FEE_DENOM;
+  const toTarget = aToB ? deltaA(target, s, liquidity, true) : deltaB(s, target, liquidity, true);
+  const reached = toTarget <= lessFee;
+  let nxt;
+  if (reached) nxt = target;
+  else if (aToB) nxt = s - (lessFee * s * s) / ((liquidity << Q64_SHIFT) + lessFee * s);
+  else nxt = s + (lessFee << Q64_SHIFT) / liquidity;
+  if (!(minB(s, target) <= nxt && nxt <= maxB(s, target))) refuse("internal: a proved invariant failed");
+  const amountIn = reached ? toTarget : aToB ? deltaA(nxt, s, liquidity, true) : deltaB(s, nxt, liquidity, true);
+  if (amountIn > remaining) refuse("internal: a proved invariant failed");
+  const amountOut = aToB ? deltaB(nxt, s, liquidity, false) : deltaA(s, nxt, liquidity, false);
+  if (amountOut > U64_MAX) refuse("overflow: a value does not fit its integer type");
+  const fee = nxt !== target ? remaining - amountIn : ceilDiv(amountIn * feePpm, CLMM_FEE_DENOM - feePpm);
+  if (amountIn + fee > remaining) refuse("internal: a proved invariant failed");
+  return [nxt, amountIn, amountOut, fee];
+}
+
+function clmmRun(amount, pool) {
+  let [s, liquidity] = pool;
+  const [, , ticks, aToB, feePpm, limit, segmentFees, inBps, inMax, outBps, outMax] = pool;
+  const poolIn = amount - transferFee(amount, inBps, inMax);
+  let remaining = poolIn;
+  let used = 0n;
+  let fee = 0n;
+  let out = 0n;
+  let i = 0;
+  while (remaining > 0n && s !== limit) {
+    const tick =
+      i < ticks.length && (aToB ? ticks[i][0] >= limit : ticks[i][0] <= limit) ? ticks[i] : null;
+    const target = tick === null ? limit : tick[0];
+    if (target !== s && liquidity === 0n) {
+      if (tick === null) refuse("zero liquidity where input remains");
+      s = target;
+    } else if (target !== s) {
+      const [nxt, stepIn, stepOut, stepFee] = clmmStep(
+        s,
+        target,
+        liquidity,
+        remaining,
+        segmentFees.length ? segmentFees[i] : feePpm,
+        aToB,
+      );
+      remaining -= stepIn + stepFee;
+      used += stepIn + stepFee;
+      fee += stepFee;
+      out += stepOut;
+      if (out > U64_MAX) refuse("overflow: a value does not fit its integer type");
+      s = nxt;
+    }
+    if (tick !== null && s === target) {
+      liquidity = aToB ? liquidity - tick[1] : liquidity + tick[1];
+      if (liquidity < 0n || liquidity > U128_MAX) refuse("crossing a tick drives liquidity out of range");
+      i += 1;
+    }
+  }
+  return [poolIn, used, fee, out, out - transferFee(out, outBps, outMax), s, liquidity, i, remaining > 0n];
+}
+
+function dlmmReady(pool) {
+  const [activeId, binStep, bins, swapForY, clock, , filterPeriod, decayPeriod, reductionFactor, , , va, vr0, ir0, lastUpdate, inBps, , outBps] =
+    pool;
+  let vr = vr0;
+  let ir = ir0;
+  if (binStep === 0n) refuse("bin_step must be positive");
+  if (reductionFactor > DLMM_BASIS_POINT_MAX) refuse("reduction_factor above 10,000");
+  if (bins.length > MAX_BINS) refuse("too many bins");
+  let prev = null;
+  for (const [binId, price] of bins) {
+    if (price === 0n) refuse("a bin price must be positive");
+    let ordered;
+    if (prev === null) ordered = swapForY ? binId <= activeId : binId >= activeId;
+    else if (swapForY) ordered = binId < prev[0] && price < prev[1];
+    else ordered = binId > prev[0] && price > prev[1];
+    if (!ordered) refuse("bins must run strictly in the swap's direction from the active bin");
+    prev = [binId, price];
+  }
+  checkTransfer(inBps, outBps);
+  const elapsed = clock - lastUpdate;
+  if (!(elapsed >= 0n && elapsed <= I64_MAX)) refuse("the clock is before the pool's last update");
+  if (elapsed >= filterPeriod) {
+    ir = activeId;
+    if (elapsed < decayPeriod) {
+      if (va * reductionFactor > U32_MAX) refuse("the decayed volatility reference overflows a u32");
+      vr = (va * reductionFactor) / DLMM_BASIS_POINT_MAX;
+    } else {
+      vr = 0n;
+    }
+  }
+  return [ir, vr];
+}
+
+function dlmmFeeRate(va, binStep, baseFactor, control) {
+  const variable = control > 0n ? ceilDiv(control * (va * binStep) ** 2n, DLMM_VARIABLE_FEE_SCALE) : 0n;
+  return minB(baseFactor * binStep * 10n + variable, DLMM_MAX_FEE_RATE);
+}
+
+function dlmmBinSwap(remaining, price, reserveOut, rate, swapForY) {
+  const maxIn = swapForY ? ceilDiv(reserveOut << Q64_SHIFT, price) : ceilDiv(reserveOut * price, Q64);
+  if (maxIn > U64_MAX) refuse("overflow: a value does not fit its integer type");
+  const maxFee = ceilDiv(maxIn * rate, DLMM_FEE_PRECISION - rate);
+  if (maxIn + maxFee > U64_MAX) refuse("overflow: a value does not fit its integer type");
+  if (remaining >= maxIn + maxFee) return [maxIn + maxFee, maxFee, reserveOut];
+  const fee = ceilDiv(remaining * rate, DLMM_FEE_PRECISION);
+  const after = remaining - fee;
+  const out = swapForY ? (after * price) >> Q64_SHIFT : (after << Q64_SHIFT) / price;
+  if (out > U64_MAX) refuse("overflow: a value does not fit its integer type");
+  return [remaining, fee, minB(out, reserveOut)];
+}
+
+function dlmmRun(amount, pool, refs) {
+  const [activeId, binStep, bins, swapForY, , baseFactor, , , , control, maxVa, va, , , , inBps, inMax, outBps, outMax] = pool;
+  const [ir, vr] = refs;
+  const poolIn = amount - transferFee(amount, inBps, inMax);
+  let remaining = poolIn;
+  let used = 0n;
+  let fee = 0n;
+  let out = 0n;
+  let binsUsed = 0;
+  let activeEnd = activeId;
+  let vaEnd = va;
+  if (remaining > 0n) {
+    for (const [binId, price, reserveX, reserveY] of bins) {
+      vaEnd = minB(vr + absB(ir - binId) * DLMM_BASIS_POINT_MAX, maxVa);
+      activeEnd = binId;
+      const reserveOut = swapForY ? reserveY : reserveX;
+      if (reserveOut > 0n) {
+        const [u, f, o] = dlmmBinSwap(remaining, price, reserveOut, dlmmFeeRate(vaEnd, binStep, baseFactor, control), swapForY);
+        remaining -= u;
+        used += u;
+        fee += f;
+        binsUsed += 1;
+        out += o;
+        if (out > U64_MAX) refuse("overflow: a value does not fit its integer type");
+      }
+      if (remaining === 0n) break;
+    }
+  }
+  return [poolIn, used, fee, out, out - transferFee(out, outBps, outMax), activeEnd, binsUsed, remaining > 0n, vaEnd];
+}
+
+function prescreenRun(hops) {
+  if (hops.length < MIN_HOPS || hops.length > MAX_HOPS) refuse("a cycle has 2 to 4 hops");
+  for (const [price, feeNum, feeDen] of hops) {
+    if (price === 0n) refuse("a hop price must be positive");
+    if (feeDen === 0n || feeNum >= feeDen) refuse("a hop fee must be below 100 % (fee_num < fee_den)");
+  }
+  let acc = Q64;
+  for (const [price, feeNum, feeDen] of hops) {
+    acc = (acc * price) >> Q64_SHIFT;
+    if (acc > U128_MAX) refuse("overflow: a value does not fit its integer type");
+    acc = (acc * (feeDen - feeNum)) / feeDen;
+  }
+  return [acc > Q64, acc];
+}
+
+function hopReady([kind, pool]) {
+  if (kind === "cpmm") {
+    cpmmCheck(pool);
+    return (x) => cpmmRun(x, pool)[3];
+  }
+  let run;
+  if (kind === "clmm") {
+    clmmCheck(pool);
+    run = (x) => clmmRun(x, pool);
+  } else if (kind === "dlmm") {
+    const refs = dlmmReady(pool);
+    run = (x) => dlmmRun(x, pool, refs);
+  } else {
+    refuse("a hop's kind is cpmm, clmm or dlmm");
+  }
+  return (x) => {
+    let q;
+    try {
+      q = run(x);
+    } catch (err) {
+      if (err instanceof SpeedKernelRefusal) return null;
+      throw err;
+    }
+    const exhausted = kind === "dlmm" ? q[7] : q[8];
+    return exhausted ? null : q[4];
+  };
+}
+
+function cpmmMobius(pool) {
+  const [reserveIn, reserveOut, feeNum, feeDen, onOutput, inBps, , outBps] = pool;
+  if (inBps || outBps || feeDen > U32_MAX) return null;
+  const g = feeDen - feeNum;
+  return [g * reserveOut, feeDen * reserveIn, onOutput ? feeDen : g];
+}
+
+function flashFee(borrow, num, den, referralBps) {
+  const protocol = ceilDiv(borrow * num, den);
+  return protocol + ceilDiv(protocol * referralBps, FLASH_REFERRAL_BPS_DENOM);
+}
+
+function closedFormBorrow(hops, ffn, ffd, referralBps) {
+  if (hops.length !== 2 || hops.some(([kind]) => kind !== "cpmm")) return null;
+  const m1 = cpmmMobius(hops[0][1]);
+  const m2 = cpmmMobius(hops[1][1]);
+  if (m1 === null || m2 === null) return null;
+  const [a1, b1, c1] = m1;
+  const [a2, b2, c2] = m2;
+  const bigA = a1 * a2;
+  const bigB = b1 * b2;
+  const bigC = b2 * c1 + c2 * a1;
+  const rin = (bigB << CLOSED_FORM_Q) / bigC;
+  const rout = (bigA << CLOSED_FORM_Q) / bigC;
+  const n = ffn * (FLASH_REFERRAL_BPS_DENOM + referralBps);
+  const d = ffd * FLASH_REFERRAL_BPS_DENOM;
+  const root = isqrt(((rin * rout) / (d + n)) * d);
+  return root > rin ? (root - rin) >> CLOSED_FORM_Q : 0n;
+}
+
+function optimalBorrowRun(hops, ffn, ffd, referralBps, borrowMin, borrowMax) {
+  if (hops.length < MIN_HOPS || hops.length > MAX_HOPS) refuse("a cycle has 2 to 4 hops");
+  if (ffd === 0n || ffn > ffd) refuse("the flash fee must be at most 100 % (flash_fee_num <= flash_fee_den)");
+  if (referralBps > FLASH_REFERRAL_BPS_DENOM) refuse("a referral share above 100 %");
+  if (borrowMin > borrowMax) refuse("borrow_min above borrow_max");
+  const deliver = hops.map(hopReady);
+  let evaluations = 0;
+
+  const price = (x) => {
+    evaluations += 1;
+    let amount = x;
+    for (const hop of deliver) {
+      amount = hop(amount);
+      if (amount === null) return null;
+    }
+    const fee = flashFee(x, ffn, ffd, referralBps);
+    return [amount - x - fee, amount, fee];
+  };
+  const better = (p, q) => p !== null && (q === null || p[0] > q[0]);
+  const central = (r, lo, hi) => 4n * (r - lo) >= hi - lo && 4n * (r - lo) <= 3n * (hi - lo);
+  const step = (w) => maxB((w * GOLDEN_NUM) / GOLDEN_DEN, w / 2n + 1n);
+
+  let a = borrowMin;
+  let b = borrowMax;
+  if (b - a > SEARCH_BRUTE_WIDTH) {
+    let x1 = b - step(b - a);
+    let x2 = a + step(b - a);
+    let f1 = price(x1);
+    let f2 = price(x2);
+    while (b - a > SEARCH_BRUTE_WIDTH) {
+      if (better(f2, f1)) {
+        a = x1;
+        x1 = x2;
+        f1 = f2;
+        if (b - a <= SEARCH_BRUTE_WIDTH) break;
+        x2 = a + step(b - a);
+        if (!(x1 < x2 && central(x1, a, b))) {
+          x1 = b - step(b - a);
+          f1 = price(x1);
+        }
+        f2 = price(x2);
+      } else {
+        b = x2;
+        x2 = x1;
+        f2 = f1;
+        if (b - a <= SEARCH_BRUTE_WIDTH) break;
+        x1 = b - step(b - a);
+        if (!(x1 < x2 && central(x2, a, b))) {
+          x2 = a + step(b - a);
+          f2 = price(x2);
+        }
+        f1 = price(x1);
+      }
+    }
+  }
+  let closed = closedFormBorrow(hops, ffn, ffd, referralBps);
+  closed = closed === null ? null : minB(maxB(closed, borrowMin), borrowMax);
+  let best = null;
+  const consider = (x) => {
+    const r = price(x);
+    if (r !== null && (best === null || r[0] > best[1][0] || (r[0] === best[1][0] && x < best[0]))) best = [x, r];
+  };
+  for (let x = a; x <= b; x += 1n) consider(x);
+  if (closed !== null) consider(closed);
+  if (best === null) refuse("no borrow in the range can be filled in full");
+  const [borrow, [profit, out, fee]] = best;
+  return [borrow, out, fee, profit, evaluations, closed];
+}
+
+// ------------------------------------------------------------------------------------------------ native routing
+const registry = {
+  loaded: false,
+  crossCheck: false,
+  module: null,
+  addon: null,
+  families: { speed_stack: false, solana_amm: false },
+  reason: "native addon not loaded (exact JS twins decide)",
+  fns: new Map(),
+  stats: { nativeCalls: 0, jsCalls: 0, nativeErrors: 0, parityChecks: 0, parityMismatches: 0 },
+};
+
+function safeContract(mod, name) {
+  try {
+    return typeof mod?.[name] === "function" ? String(mod[name]()) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Resets routing to the JS twins (tests and `APEX_RUST_CORE=0`). */
+export function resetNativeSpeedKernels() {
+  registry.loaded = false;
+  registry.crossCheck = false;
+  registry.module = null;
+  registry.addon = null;
+  registry.families = { speed_stack: false, solana_amm: false };
+  registry.reason = "native addon not loaded (exact JS twins decide)";
+  registry.fns = new Map();
+  registry.stats = { nativeCalls: 0, jsCalls: 0, nativeErrors: 0, parityChecks: 0, parityMismatches: 0 };
+}
+
+/**
+ * Tries the optional native addon once. Never throws for a missing / broken / stale addon: the twins keep deciding.
+ * `importFn(urlHref)` is injectable for hermetic tests; `crossCheck` runs native and twin side by side.
+ */
+export async function loadNativeSpeedKernels({
+  env = process.env,
+  importFn = null,
+  specifiers = NATIVE_ADDON_SPECIFIERS,
+  baseUrl = import.meta.url,
+  crossCheck = false,
+  force = false,
+} = {}) {
+  enforceDisarmedMode(env);
+  if (registry.loaded && !force) return nativeSpeedStatus();
+  resetNativeSpeedKernels();
+  registry.crossCheck = crossCheck === true;
+  registry.loaded = true;
+  if (env?.[RUST_CORE_SWITCH] === "0") {
+    registry.reason = `switched off (${RUST_CORE_SWITCH}=0): exact JS twins decide`;
+    return nativeSpeedStatus();
+  }
+  const load = typeof importFn === "function" ? importFn : (href) => import(href);
+  for (const spec of specifiers) {
+    let url;
+    try {
+      url = new URL(spec, baseUrl);
+    } catch {
+      registry.reason = "native addon specifier invalid";
+      continue;
+    }
+    if (typeof importFn !== "function" && url.protocol === "file:") {
+      let present = false;
+      try {
+        present = fs.statSync(fileURLToPath(url)).isFile();
+      } catch {
+        present = false;
+      }
+      if (!present) {
+        registry.reason = "native addon not built (rust/apex-napi absent): exact JS twins decide";
+        continue;
+      }
+    }
+    let mod;
+    try {
+      mod = await load(url.href);
+    } catch (err) {
+      registry.reason = `native addon failed to load (${errText(err, 120)}): exact JS twins decide`;
+      continue;
+    }
+    registry.families.speed_stack = safeContract(mod, "speed_stack_contract") === speedStackContract();
+    registry.families.solana_amm = safeContract(mod, "solana_amm_contract") === solanaAmmContract();
+    for (const [name, family] of Object.entries(SPEED_KERNELS)) {
+      if (registry.families[family] && typeof mod[name] === "function") registry.fns.set(name, mod[name]);
+    }
+    registry.module = mod;
+    registry.addon = spec;
+    registry.reason = registry.fns.size
+      ? "native addon contract verified"
+      : "native addon contract mismatch (stale build): exact JS twins decide";
+    break;
+  }
+  return nativeSpeedStatus();
+}
+
+export function nativeSpeedStatus() {
+  const kernels = {};
+  for (const name of Object.keys(SPEED_KERNELS)) kernels[name] = registry.fns.has(name) ? "native" : "js";
+  return {
+    schema: NATIVE_SPEED_SCHEMA,
+    source: registry.fns.size ? "native" : "js",
+    loaded: registry.loaded,
+    addon: registry.addon,
+    reason: registry.reason,
+    crossCheck: registry.crossCheck,
+    families: { ...registry.families },
+    kernels,
+    stats: { ...registry.stats },
+    contracts: { speedStack: speedStackContract(), solanaAmm: solanaAmmContract() },
+  };
+}
+
+const canon = (value) => JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? `${v}n` : v));
+
+function dispatch(name, nativeArgs, fromNative, twin) {
+  const fn = registry.fns.get(name);
+  if (fn) {
+    let nativeRes;
+    try {
+      nativeRes = fromNative(fn(...nativeArgs));
+      registry.stats.nativeCalls += 1;
+    } catch {
+      registry.stats.nativeErrors += 1;
+      nativeRes = undefined;
+    }
+    if (nativeRes !== undefined) {
+      if (!registry.crossCheck) return { ...nativeRes, impl: "native" };
+      registry.stats.parityChecks += 1;
+      const jsRes = twin();
+      if (canon(jsRes) !== canon(nativeRes)) {
+        registry.stats.parityMismatches += 1;
+        return { ...jsRes, impl: "js", parityMismatch: true };
+      }
+      return { ...nativeRes, impl: "native", parityChecked: true };
+    }
+  }
+  registry.stats.jsCalls += 1;
+  return { ...twin(), impl: "js" };
+}
+
+const big = (v, what) => {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isSafeInteger(v)) return BigInt(v);
+  throw new TypeError(`native ${what} is not an integer`);
+};
+const num = (v, what) => {
+  const b = big(v, what);
+  if (b < BigInt(Number.MIN_SAFE_INTEGER) || b > BigInt(Number.MAX_SAFE_INTEGER)) throw new TypeError(`native ${what} out of range`);
+  return Number(b);
+};
+const bool = (v, what) => {
+  if (typeof v !== "boolean") throw new TypeError(`native ${what} is not a bool`);
+  return v;
+};
+const tuple = (v, n) => {
+  if (!Array.isArray(v) || v.length !== n) throw new TypeError(`native result must be a ${n}-tuple`);
+  return v;
+};
+
+const cpmmObj = ([amountInPool, fee, amountOut, amountOutNet]) => ({ amountInPool, fee, amountOut, amountOutNet });
+const clmmObj = ([amountInPool, amountInUsed, fee, amountOut, amountOutNet, sqrtPriceEndX64, liquidityEnd, ticksCrossed, exhausted]) => ({
+  amountInPool,
+  amountInUsed,
+  fee,
+  amountOut,
+  amountOutNet,
+  sqrtPriceEndX64,
+  liquidityEnd,
+  ticksCrossed: Number(ticksCrossed),
+  exhausted,
+});
+const dlmmObj = ([amountInPool, amountInUsed, fee, amountOut, amountOutNet, activeIdEnd, binsUsed, exhausted, vaEnd]) => ({
+  amountInPool,
+  amountInUsed,
+  fee,
+  amountOut,
+  amountOutNet,
+  activeIdEnd: Number(activeIdEnd),
+  binsUsed: Number(binsUsed),
+  exhausted,
+  volatilityAccumulatorEnd: Number(vaEnd),
+});
+const borrowObj = ([borrow, amountOut, flashFeeAmt, profit, evaluations, closed]) => ({
+  borrow,
+  amountOut,
+  flashFee: flashFeeAmt,
+  profit,
+  evaluations: Number(evaluations),
+  closedFormBorrow: closed,
+  profitable: profit > 0n,
+});
+
+// ------------------------------------------------------------------------------------------------ public kernels
+/** Exact-input swap through a constant-product pool (Raydium AMM v4 / CPMM, PumpSwap). */
+export function solanaCpmmQuote(amountIn, pool) {
+  const amount = int(amountIn, "amountIn", 0n, U64_MAX);
+  const p = normalizeCpmmPool(pool);
+  return dispatch(
+    "solana_cpmm_quote",
+    [amount, p],
+    (r) => cpmmObj(tuple(r, 4).map((v, i) => big(v, `cpmm[${i}]`))),
+    () => {
+      cpmmCheck(p);
+      return cpmmObj(cpmmRun(amount, p));
+    },
+  );
+}
+
+/** Exact-input multi-tick swap through a concentrated-liquidity pool (Orca Whirlpool, Raydium CLMM), Q64.64 sqrt prices. */
+export function solanaClmmQuote(amountIn, pool) {
+  const amount = int(amountIn, "amountIn", 0n, U64_MAX);
+  const p = normalizeClmmPool(pool);
+  return dispatch(
+    "solana_clmm_quote",
+    [amount, p],
+    (r) => {
+      const t = tuple(r, 9);
+      return clmmObj([...t.slice(0, 7).map((v, i) => big(v, `clmm[${i}]`)), num(t[7], "ticksCrossed"), bool(t[8], "exhausted")]);
+    },
+    () => {
+      clmmCheck(p);
+      return clmmObj(clmmRun(amount, p));
+    },
+  );
+}
+
+/** Exact-input swap through a Meteora DLMM pool walking bins from the active bin (clock pinned by the caller). */
+export function solanaDlmmQuote(amountIn, pool) {
+  const amount = int(amountIn, "amountIn", 0n, U64_MAX);
+  const p = normalizeDlmmPool(pool);
+  return dispatch(
+    "solana_dlmm_quote",
+    [amount, p],
+    (r) => {
+      const t = tuple(r, 9);
+      return dlmmObj([
+        ...t.slice(0, 5).map((v, i) => big(v, `dlmm[${i}]`)),
+        num(t[5], "activeIdEnd"),
+        num(t[6], "binsUsed"),
+        bool(t[7], "exhausted"),
+        num(t[8], "volatilityAccumulatorEnd"),
+      ]);
+    },
+    () => dlmmObj(dlmmRun(amount, p, dlmmReady(p))),
+  );
+}
+
+/** Fee-adjusted cycle prescreen over 2-4 hops of [priceQ64, feeNum, feeDen]. */
+export function solanaCyclePrescreen(hops) {
+  const rows = items(hops, "hops", { maxLen: MAX_HOPS }).map((h) => {
+    const row = Array.isArray(h) ? items(h, "a prescreen hop", { n: 3 }) : [required(h, "priceQ64"), required(h, "feeNum"), required(h, "feeDen")];
+    return [int(row[0], "priceQ64", 0n, U128_MAX), int(row[1], "feeNum", 0n, U64_MAX), int(row[2], "feeDen", 0n, U64_MAX)];
+  });
+  return dispatch(
+    "solana_cycle_prescreen",
+    [rows],
+    (r) => {
+      const t = tuple(r, 2);
+      return { passed: bool(t[0], "passed"), productQ64: big(t[1], "productQ64") };
+    },
+    () => {
+      const [passed, productQ64] = prescreenRun(rows);
+      return { passed, productQ64 };
+    },
+  );
+}
+
+const HOP_BUILDERS = Object.freeze({ cpmm: normalizeCpmmPool, clmm: normalizeClmmPool, dlmm: normalizeDlmmPool });
+
+/** Kamino-style flash borrow in [borrowMin, borrowMax] maximising a 2-4 hop cycle's exact net (golden section + closed form). */
+export function solanaOptimalCycleBorrow({
+  hops,
+  flashFeeNum,
+  flashFeeDen,
+  borrowMax,
+  borrowMin = 0n,
+  flashReferralBps = 0n,
+} = {}) {
+  const canonHops = items(hops, "hops", { maxLen: MAX_HOPS }).map((h) => {
+    if (!h || typeof h !== "object" || !Object.hasOwn(HOP_BUILDERS, h.kind)) {
+      refuse("a hop is an object with kind 'cpmm', 'clmm' or 'dlmm' and that pool's fields");
+    }
+    return [h.kind, HOP_BUILDERS[h.kind](h)];
+  });
+  const args = [
+    canonHops,
+    int(flashFeeNum, "flashFeeNum", 0n, U64_MAX),
+    int(flashFeeDen, "flashFeeDen", 0n, U64_MAX),
+    int(flashReferralBps, "flashReferralBps", 0n, U16_MAX),
+    int(borrowMin, "borrowMin", 0n, U64_MAX),
+    int(borrowMax, "borrowMax", 0n, U64_MAX),
+  ];
+  return dispatch(
+    "solana_optimal_cycle_borrow",
+    args,
+    (r) => {
+      const t = tuple(r, 6);
+      return borrowObj([
+        big(t[0], "borrow"),
+        big(t[1], "amountOut"),
+        big(t[2], "flashFee"),
+        big(t[3], "profit"),
+        num(t[4], "evaluations"),
+        t[5] === null || t[5] === undefined ? null : big(t[5], "closedFormBorrow"),
+      ]);
+    },
+    () => borrowObj(optimalBorrowRun(...args)),
+  );
+}
+
+/**
+ * A Jito bundle's net in exact lamports: gross - tip - priority - base, passed when strictly above the floor. Never throws:
+ * a negative cost or floor, a non-integer, or a value / net outside i128 returns `{ passed: false, netLamports: JITO_EV_INVALID }`.
+ */
+export function evalJitoEvLamports({
+  grossEdgeLamports,
+  jitoTipLamports,
+  priorityFeeLamports,
+  baseFeeLamports,
+  minNetLamports,
+} = {}) {
+  const invalid = { passed: false, netLamports: JITO_EV_INVALID, invalid: true };
+  let vals;
+  try {
+    vals = [grossEdgeLamports, jitoTipLamports, priorityFeeLamports, baseFeeLamports, minNetLamports].map((v, i) =>
+      int(v, `jito_ev[${i}]`, I128_MIN, I128_MAX),
+    );
+  } catch {
+    registry.stats.jsCalls += 1;
+    return { ...invalid, impl: "js" };
+  }
+  const [gross, tip, prio, base, floor] = vals;
+  if (tip < 0n || prio < 0n || base < 0n || floor < 0n) {
+    registry.stats.jsCalls += 1;
+    return { ...invalid, impl: "js" };
+  }
+  return dispatch(
+    "eval_jito_ev_lamports",
+    vals,
+    (r) => {
+      const t = tuple(r, 2);
+      const net = big(t[1], "net");
+      return { passed: bool(t[0], "passed"), netLamports: net, invalid: net === JITO_EV_INVALID };
+    },
+    () => {
+      const net = gross - tip - prio - base;
+      if (net <= JITO_EV_INVALID) return invalid;
+      return { passed: net > floor, netLamports: net, invalid: false };
+    },
+  );
+}

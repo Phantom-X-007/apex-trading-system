@@ -4,6 +4,7 @@
  */
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1110,5 +1111,295 @@ describe("supply chain and lane hygiene", () => {
     assert.throws(() => S.assertDryRunOnly({ HIDDEN_EDGES_LIVE_ARMED: "1" }), /LIVE_ARMED_REFUSED/);
     assert.doesNotThrow(() => S.assertDryRunOnly({}));
     assert.throws(() => S.parseArmedFlag("maybe"), /FLAG_MALFORMED/);
+  });
+});
+
+// =================================================================================================================
+describe("PR #8: WS newHeads trigger, PGA fee advisory consumer & cached chain/gas/static-metadata context", () => {
+  function sealAdvisory(body) {
+    const sortKeys = (x) =>
+      Array.isArray(x)
+        ? x.map(sortKeys)
+        : x && typeof x === "object"
+          ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, sortKeys(x[k])]))
+          : x;
+    const sha256 = crypto.createHash("sha256").update(JSON.stringify(sortKeys(body))).digest("hex");
+    return { ...body, sha256 };
+  }
+
+  it("coalesces chain/head/gas reads and caches static metadata across Firepit, Morpho & Euler ticks", async () => {
+    const jar = addr(0x1a1);
+    const firepitAddr = addr(0x1a2);
+    const weth = addr(0xe1);
+    const morpho = addr(0xb10);
+    const id = `0x${"ab".repeat(32)}`;
+    const [loan, coll, oracle, irm, pre, borrower] = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16].map(addr);
+    const [evc, vault, colA] = [0xe0c, 0x7a17, 0xca].map(addr);
+    const owner = `0x${"12ab".repeat(10)}`;
+    const liquidatable = E.deriveEvcSubAccount(owner, 7);
+
+    const staticCounts = {
+      firepitDecimals: 0,
+      firepitThreshold: 0,
+      morphoParams: 0,
+      morphoPreLiq: 0,
+      morphoLoanDecimals: 0,
+      eulerMaxDisc: 0,
+      eulerCoolOff: 0,
+      eulerLtv: 0,
+    };
+
+    const tba = 9_500_000n * 1_000_000n;
+    const chain = mockChain({ headTs: NOW_S });
+    chain.on(weth, F.ABI.balanceOf, () => [20n * WAD]);
+    chain.on(weth, F.ABI.decimals, () => { staticCounts.firepitDecimals++; return [18n]; });
+    chain.on(firepitAddr, F.ABI.threshold, () => { staticCounts.firepitThreshold++; return [4000n * WAD]; });
+
+    chain.on(morpho, M.ABI.market, () => [10_000_000n * 1_000_000n, 10_000_000n * 10n ** 12n, tba, tba * 1_000_000n, NOW_S, 0n]);
+    chain.on(morpho, M.ABI.idToMarketParams, () => { staticCounts.morphoParams++; return [loan, coll, oracle, irm, 915n * 10n ** 15n]; });
+    chain.on(morpho, M.ABI.position, () => [0n, 880_000n * 10n ** 12n, 500n * WAD]);
+    chain.on(morpho, M.ABI.isAuthorized, () => [true]);
+    chain.on(pre, M.ABI.preLiquidationParams, () => { staticCounts.morphoPreLiq++; return [860n * 10n ** 15n, 200n * 10n ** 15n, WAD, 1_002n * 10n ** 15n, 1_040n * 10n ** 15n, oracle]; });
+    chain.on(irm, M.ABI.rateAtTarget, () => [(40n * 10n ** 15n) / M.SECONDS_PER_YEAR]);
+    chain.on(oracle, M.ABI.oraclePrice, () => [(2_000n * 10n ** 6n * 10n ** 36n) / WAD]);
+    chain.on(loan, M.ABI.decimals, () => { staticCounts.morphoLoanDecimals++; return [6n]; });
+
+    chain.on(evc, E.ABI.getControllers, ([acct]) => [acct === liquidatable ? [vault] : []]);
+    chain.on(evc, E.ABI.lastStatusCheck, () => [NOW_S - 600n]);
+    chain.on(vault, E.ABI.accountLiquidityFull, () => [[colA], [90_000n * WAD], 100_000n * WAD]);
+    chain.on(vault, E.ABI.maxLiquidationDiscount, () => { staticCounts.eulerMaxDisc++; return [1_500n]; });
+    chain.on(vault, E.ABI.coolOffTime, () => { staticCounts.eulerCoolOff++; return [60n]; });
+    chain.on(vault, E.ABI.ltvLiquidation, () => { staticCounts.eulerLtv++; return [8_500n]; });
+
+    const dir = path.join(tmp(), "state");
+    const files = tmp();
+    fs.writeFileSync(path.join(files, "tl.json"), JSON.stringify([{ address: weth, symbol: "WETH", decimals: 18 }]));
+    fs.writeFileSync(path.join(files, "q.json"), JSON.stringify({ generatedAtMs: NOW - 1000, uniPriceUsd: "7.5", uniBuySlippageBps: "25", baseReleaseGasUsd: "40", tokens: { [weth]: { priceUsd: "5000", unwindSlippageBps: "10", swapFeeBps: "5", marginalGasUsd: "3" } } }));
+    fs.writeFileSync(path.join(files, "targets.json"), JSON.stringify({ targets: [{ marketId: id, borrower, preLiquidation: pre, loanPriceUsd: "1" }] }));
+
+    const cfg = R.buildConfig(
+      {
+        HIDDEN_EDGES_STATE_DIR: dir,
+        HIDDEN_EDGES_RPC_URLS: "https://rpc.example.invalid/key",
+        FIREPIT_TOKEN_JAR: jar,
+        FIREPIT_CONTRACT: firepitAddr,
+        FIREPIT_TOKEN_LIST_FILE: path.join(files, "tl.json"),
+        FIREPIT_QUOTES_FILE: path.join(files, "q.json"),
+        MORPHO_BLUE: morpho,
+        MORPHO_TARGETS_FILE: path.join(files, "targets.json"),
+        MORPHO_NATIVE_PRICE_USD: "3000",
+        EULER_EVC: evc,
+        EULER_VAULTS: vault,
+        EULER_OWNERS: owner,
+        EULER_LIQUIDATOR_OWNER: addr(0x99),
+      },
+      { stateDir: dir },
+    );
+
+    const contextCache = R.createHiddenEdgesContextCache({ staticMetaTtlMs: 300_000 });
+    const breaker = S.createCircuitBreaker({ stateDir: dir, now: () => NOW });
+    const lastAlerts = new Map();
+    const say = () => {};
+
+    // Tick 1: populates head + gas + static metadata caches; 3 concurrent scanners share ONE eth_getBlockByNumber!
+    const d1 = await R.runCycle({ cfg, now: () => NOW, cycle: 1, sample: false, breaker, rpcFor: () => chain, lastAlerts, say, contextCache });
+    assert.equal(d1.scanners.firepit.status, "OK");
+    assert.equal(d1.scanners.morpho.status, "OK");
+    assert.equal(d1.scanners.euler.status, "OK");
+    const headsAfterTick1 = chain.methods.filter((m) => m === "eth_getBlockByNumber").length;
+    assert.equal(headsAfterTick1, 1, "Firepit/Morpho/Euler must coalesce eth_getBlockByNumber on same chain");
+    assert.deepEqual(staticCounts, {
+      firepitDecimals: 1,
+      firepitThreshold: 1,
+      morphoParams: 1,
+      morphoPreLiq: 1,
+      morphoLoanDecimals: 1,
+      eulerMaxDisc: 1,
+      eulerCoolOff: 1,
+      eulerLtv: 1,
+    });
+
+    // Simulate new block invalidation (head/gas reset, static metadata stays warm!) and run Tick 2
+    contextCache.invalidateBlockState(1);
+    const d2 = await R.runCycle({ cfg, now: () => NOW + 12_000, cycle: 2, sample: false, breaker, rpcFor: () => chain, lastAlerts, say, contextCache });
+    assert.equal(d2.scanners.firepit.status, "OK");
+    assert.equal(d2.scanners.morpho.status, "OK");
+    assert.equal(d2.scanners.euler.status, "OK");
+    assert.equal(d2.scanners.firepit.summary.thresholdSource, "cache");
+    assert.ok(d2.contextCache.staticMetaHits >= 7, "Tick 2 must serve static metadata from cache");
+    assert.deepEqual(staticCounts, {
+      firepitDecimals: 1,
+      firepitThreshold: 1,
+      morphoParams: 1,
+      morphoPreLiq: 1,
+      morphoLoanDecimals: 1,
+      eulerMaxDisc: 1,
+      eulerCoolOff: 1,
+      eulerLtv: 1,
+    });
+  });
+
+  it("consumes SHA-256 sealed pga_gas_optimizer fee_advisory.json (skipping eth_gasPrice) and fails closed on tamper/expiry", async () => {
+    const dir = path.join(tmp(), "state");
+    const files = tmp();
+    const advPath = path.join(files, "fee_advisory.json");
+    const validAdv = sealAdvisory({
+      schema: R.PGA_ADVISORY_SCHEMA,
+      mode: "live",
+      armed: false,
+      liveOrderCapable: false,
+      halted: false,
+      generatedAtMs: NOW - 1_000,
+      validUntilMs: NOW + 15_000,
+      fleetFastRead: {
+        contractVersion: 1,
+        chains: {
+          "1": {
+            status: "OK",
+            blockNumber: "24000001",
+            nextBaseFeeWei: "10000000000",
+            recommendedPriorityFeeWei: "1500000000",
+            recommendedMaxFeePerGasWei: "21500000000",
+            gasWar: false,
+            decision: "BID",
+          },
+        },
+      },
+    });
+    fs.writeFileSync(advPath, JSON.stringify(validAdv));
+
+    const ok = R.readPgaFeeAdvisory({ filePath: advPath, chainId: 1, nowMs: NOW });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.maxFeePerGasWei, 21_500_000_000n);
+
+    assert.equal(R.readPgaFeeAdvisory({ filePath: advPath, chainId: 1, nowMs: NOW + 30_000 }).reason, "ADVISORY_EXPIRED");
+    const badPath = path.join(files, "tampered.json");
+    fs.writeFileSync(badPath, JSON.stringify({ ...validAdv, generatedAtMs: NOW }));
+    assert.equal(R.readPgaFeeAdvisory({ filePath: badPath, chainId: 1, nowMs: NOW }).reason, "ADVISORY_SHA256_MISMATCH");
+
+    // Live Morpho scan uses PGA fee directly without issuing eth_gasPrice over RPC
+    const morpho = addr(0xb10);
+    const id = `0x${"ab".repeat(32)}`;
+    const [loan, coll, oracle, irm, pre, borrower] = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16].map(addr);
+    const tba = 9_500_000n * 1_000_000n;
+    const chain = mockChain({ headTs: NOW_S });
+    chain.on(morpho, M.ABI.market, () => [10_000_000n * 1_000_000n, 10_000_000n * 10n ** 12n, tba, tba * 1_000_000n, NOW_S, 0n]);
+    chain.on(morpho, M.ABI.idToMarketParams, () => [loan, coll, oracle, irm, 915n * 10n ** 15n]);
+    chain.on(morpho, M.ABI.position, () => [0n, 880_000n * 10n ** 12n, 500n * WAD]);
+    chain.on(morpho, M.ABI.isAuthorized, () => [true]);
+    chain.on(pre, M.ABI.preLiquidationParams, () => [860n * 10n ** 15n, 200n * 10n ** 15n, WAD, 1_002n * 10n ** 15n, 1_040n * 10n ** 15n, oracle]);
+    chain.on(irm, M.ABI.rateAtTarget, () => [(40n * 10n ** 15n) / M.SECONDS_PER_YEAR]);
+    chain.on(oracle, M.ABI.oraclePrice, () => [(2_000n * 10n ** 6n * 10n ** 36n) / WAD]);
+    chain.on(loan, M.ABI.decimals, () => [6n]);
+    fs.writeFileSync(path.join(files, "targets.json"), JSON.stringify({ targets: [{ marketId: id, borrower, preLiquidation: pre, loanPriceUsd: "1" }] }));
+
+    const cap = capture();
+    const code = await R.main(["--once", "--state-dir", dir], {
+      env: {
+        HIDDEN_EDGES_LIVE_ARMED: "0",
+        HIDDEN_EDGES_PGA_ADVISORY_FILE: advPath,
+        FIREPIT_ENABLED: "0",
+        EULER_ENABLED: "0",
+        MORPHO_RPC_URLS: "https://rpc.example.invalid/key",
+        MORPHO_BLUE: morpho,
+        MORPHO_TARGETS_FILE: path.join(files, "targets.json"),
+        MORPHO_NATIVE_PRICE_USD: "3000",
+      },
+      now: () => NOW,
+      stdout: cap.stdout,
+      loadDotenv: false,
+      rpcFactory: () => chain,
+    });
+    assert.equal(code, 0);
+    assert.equal(chain.methods.filter((m) => m === "eth_gasPrice").length, 0, "PGA advisory must serve gas price without RPC eth_gasPrice");
+    const status = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
+    assert.equal(status.pgaAdvisory["1"].ok, true);
+    assert.equal(status.pgaAdvisory["1"].applied, true);
+  });
+
+  it("wakes continuous runner immediately on WS newHeads, seeds cached head, and enforces URL/disarmed safety", async () => {
+    assert.throws(() => R.validateWsUrl("ws://public.example.invalid/ws"), /wss:\/\//);
+    assert.throws(() => R.validateWsUrl("wss://user:pass@rpc.example.invalid/ws"), /credentials/);
+    assert.equal(R.validateWsUrl("ws://127.0.0.1:8546").loopback, true);
+    assert.throws(
+      () => R.createWsNewHeadsTrigger({ urls: ["wss://rpc.example.invalid/ws"], env: { HIDDEN_EDGES_LIVE_ARMED: "1" } }),
+      /LIVE_ARMED_REFUSED/,
+    );
+
+    const sockets = [];
+    class MockWs {
+      constructor(url) {
+        this.url = url;
+        this.sent = [];
+        this.closed = false;
+        this.listeners = new Map();
+        sockets.push(this);
+        queueMicrotask(() => this.emit("open", {}));
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      send(payload) { this.sent.push(payload); }
+      close() { this.closed = true; }
+      emit(type, ev) {
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      }
+    }
+
+    const dir = path.join(tmp(), "state");
+    const files = tmp();
+    const jar = addr(0x1a1);
+    const weth = addr(0xe1);
+    fs.writeFileSync(path.join(files, "tl.json"), JSON.stringify([{ address: weth, symbol: "WETH", decimals: 18 }]));
+    fs.writeFileSync(path.join(files, "q.json"), JSON.stringify({ generatedAtMs: NOW - 1000, uniPriceUsd: "7.5", uniBuySlippageBps: "25", baseReleaseGasUsd: "40", tokens: { [weth]: { priceUsd: "5000", unwindSlippageBps: "10", swapFeeBps: "5", marginalGasUsd: "3" } } }));
+    const chain = mockChain({ headTs: NOW_S });
+    chain.on(weth, F.ABI.balanceOf, () => [20n * WAD]).on(weth, F.ABI.decimals, () => [18n]);
+
+    const t0 = Date.now();
+    const cap = capture();
+    const runPromise = R.main(["--poll-ms", "60000", "--state-dir", dir], {
+      env: {
+        HIDDEN_EDGES_LIVE_ARMED: "0",
+        HIDDEN_EDGES_WS_URLS: "wss://eth-ws.example.invalid/v2/secret",
+        FIREPIT_RPC_URLS: "https://rpc.example.invalid/key",
+        FIREPIT_TOKEN_JAR: jar,
+        FIREPIT_TOKEN_LIST_FILE: path.join(files, "tl.json"),
+        FIREPIT_QUOTES_FILE: path.join(files, "q.json"),
+        MORPHO_ENABLED: "0",
+        EULER_ENABLED: "0",
+      },
+      now: () => NOW,
+      stdout: cap.stdout,
+      loadDotenv: false,
+      rpcFactory: () => chain,
+      WebSocketImpl: MockWs,
+      maxCycles: 2,
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sockets.length, 1);
+    assert.deepEqual(JSON.parse(sockets[0].sent[0]).params, ["newHeads"]);
+
+    sockets[0].emit("message", {
+      data: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "eth_subscription",
+        params: {
+          subscription: "0x1",
+          result: { number: S.toQuantity(24_000_005n), timestamp: S.toQuantity(NOW_S), baseFeePerGas: "0x2540be400" },
+        },
+      }),
+    });
+
+    const code = await runPromise;
+    const elapsedMs = Date.now() - t0;
+    assert.equal(code, 0);
+    assert.ok(elapsedMs < 5_000, `WS newHeads must wake runner well before 60s poll fallback (took ${elapsedMs}ms)`);
+    assert.equal(sockets[0].closed, true);
+    const status = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
+    assert.equal(status.triggerSource, "ws_newHeads");
+    assert.equal(status.scanners.firepit.summary.block, "24000005");
+    assert.equal(chain.methods.filter((m) => m === "eth_getBlockByNumber").length, 1, "Cycle 2 must use seeded WS head without HTTP eth_getBlockByNumber");
   });
 });

@@ -366,8 +366,8 @@ def test_data_intel_summary_snapshot_loads_all_boards_and_tracks_backwards_compa
     assert fleet["all_disarmed_ready"] is True
     assert tuple(b["bot_id"] for b in fleet["bots"]) == EXPECTED_11_BOTS
     assert set(fl["rust_hot_path"]["kernels"].keys()) == {"meme_shield", "jito_ev", "hl_alo"}
-    assert fl["operating_stance_summary"]["oms_switches_enabled"] == 0
-    assert fl["operating_stance_summary"]["oms_all_ship_off"] is True
+    assert fl["operating_stance_summary"]["oms_switches_enabled"] == 19          # the owner's 2026-12-01 launch sign-off: 19 of 21 ON
+    assert fl["operating_stance_summary"]["oms_all_ship_off"] is False
     assert fl["operating_stance_summary"]["hard_lines_all_enforced"] is True
 
     # 3) Live public venue recorders
@@ -578,7 +578,7 @@ console.log(JSON.stringify({
     )
     out = json.loads(proc.stdout)
 
-    assert out["version"] == "22.3.0"
+    assert out["version"] == "22.3.1"
     assert out["tabs"][:4] == ["all", "couplings", "fleet", "venues"]
     assert out["couplingCatalogLen"] == 15
     assert out["botCatalogLen"] == 11
@@ -641,11 +641,11 @@ console.log(JSON.stringify({
 
 # ------------------------------------------------------------------ 6. Version, SW, CSP 'self', node --check & Security Audit
 def test_version_sw_csp_self_js_syntax_and_security_audit():
-    assert V.VERSION == "22.3.0"
-    assert V.SHELL == "apex-shell-v22-3"
+    assert V.VERSION == "22.3.1"
+    assert V.SHELL == "apex-shell-v22-3-1"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "22.3.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "22.3.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "22.3.1";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "22.3.1"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     # Strict CSP 'self' audit on modified static assets
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):

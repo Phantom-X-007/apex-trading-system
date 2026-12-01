@@ -353,7 +353,7 @@ export function firepitConfigFromEnv(env = process.env) {
 }
 
 /** Read the jar, price it with the operator's quotes, and build one opportunity. Throws SafetyError on any bad data. */
-export async function collectFirepit({ cfg, rpc, nowMs, tokens, quotes }) {
+export async function collectFirepit({ cfg, rpc, nowMs, tokens, quotes, staticCache = null }) {
   const head = await getHead(rpc);
   const lag = BigInt(Math.floor(nowMs / 1000)) - head.timestampS;
   if (lag > BigInt(cfg.maxHeadLagS)) throw new SafetyError("STALE_HEAD", `head is ${lag}s behind the PC clock`);
@@ -363,37 +363,85 @@ export async function collectFirepit({ cfg, rpc, nowMs, tokens, quotes }) {
   if (quotes.generatedAtMs > nowMs) throw new SafetyError("FUTURE_QUOTES", "quotes are stamped in the future");
 
   const items = [];
-  for (const t of tokens) {
+  const balIdx = new Array(tokens.length);
+  const decIdx = new Array(tokens.length).fill(-1);
+  const cachedDec = new Array(tokens.length).fill(undefined);
+  let staticCacheHits = 0;
+  let staticCacheMisses = 0;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    balIdx[i] = items.length;
     items.push({ target: t.address, fn: ABI.balanceOf, args: [cfg.tokenJar] });
-    items.push({ target: t.address, fn: ABI.decimals, args: [] });
+    const decKey = `firepit:${cfg.chainId}:decimals:${t.address}`;
+    const hit = staticCache ? staticCache.get(decKey, nowMs) : undefined;
+    if (hit !== undefined) {
+      cachedDec[i] = hit;
+      staticCacheHits++;
+    } else {
+      if (staticCache) staticCacheMisses++;
+      decIdx[i] = items.length;
+      items.push({ target: t.address, fn: ABI.decimals, args: [] });
+    }
   }
-  if (cfg.firepit) items.push({ target: cfg.firepit, fn: ABI.threshold, args: [] });
+
+  let thresholdIdx = -1;
+  let cachedThreshold;
+  const thresholdKey = cfg.firepit ? `firepit:${cfg.chainId}:threshold:${cfg.firepit}` : null;
+  if (cfg.firepit) {
+    cachedThreshold = staticCache ? staticCache.get(thresholdKey, nowMs) : undefined;
+    if (cachedThreshold !== undefined) {
+      staticCacheHits++;
+    } else {
+      if (staticCache) staticCacheMisses++;
+      thresholdIdx = items.length;
+      items.push({ target: cfg.firepit, fn: ABI.threshold, args: [] });
+    }
+  }
+
   const res = await callMany(rpc, items, { blockTag });
   const recvMs = nowMs; // receipt clock: the PC time the replies were accepted
 
   let thresholdUniWad = cfg.thresholdUniWad;
   let thresholdSource = "config";
   if (cfg.firepit) {
-    const r = res[res.length - 1];
-    if (!r.ok || r.value[0] <= 0n) throw new SafetyError("THRESHOLD_UNAVAILABLE", "Firepit.threshold() did not return a positive value");
-    thresholdUniWad = r.value[0];
-    thresholdSource = "chain";
+    if (cachedThreshold !== undefined) {
+      thresholdUniWad = cachedThreshold;
+      thresholdSource = "cache";
+    } else {
+      const r = res[thresholdIdx];
+      if (!r.ok || r.value[0] <= 0n) throw new SafetyError("THRESHOLD_UNAVAILABLE", "Firepit.threshold() did not return a positive value");
+      thresholdUniWad = r.value[0];
+      thresholdSource = "chain";
+      if (staticCache) staticCache.set(thresholdKey, thresholdUniWad, nowMs);
+    }
   }
 
   let readFailures = 0;
   const balances = [];
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
-    const bal = res[2 * i];
-    const dec = res[2 * i + 1];
-    if (!bal.ok || !dec.ok) {
+    const bal = res[balIdx[i]];
+    let chainDec;
+    if (cachedDec[i] !== undefined) {
+      chainDec = cachedDec[i];
+    } else {
+      const dec = res[decIdx[i]];
+      if (!dec.ok) {
+        readFailures++;
+        continue;
+      }
+      chainDec = Number(dec.value[0]);
+      if (staticCache) staticCache.set(`firepit:${cfg.chainId}:decimals:${t.address}`, chainDec, nowMs);
+    }
+    if (!bal.ok) {
       readFailures++;
       continue;
     }
     const raw = bal.value[0];
     if (raw === 0n) continue;
     const q = quotes.tokens[t.address];
-    const decimalsMismatch = Number(dec.value[0]) !== t.decimals;
+    const decimalsMismatch = chainDec !== t.decimals;
     const blocked = t.blocked || cfg.blockedTokens.has(t.address) || decimalsMismatch;
     const illiquid = t.illiquid || !q || q.illiquid;
     balances.push({
@@ -424,7 +472,7 @@ export async function collectFirepit({ cfg, rpc, nowMs, tokens, quotes }) {
       timestampMs: recvMs,
       balances,
     },
-    meta: { block: head.number, thresholdSource, readFailures },
+    meta: { block: head.number, thresholdSource, readFailures, staticCacheHits, staticCacheMisses },
   };
 }
 
@@ -449,7 +497,7 @@ export function sampleFirepitOpportunity(nowMs) {
   };
 }
 
-export async function scanFirepit({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile }) {
+export async function scanFirepit({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile, staticCache = null }) {
   const base = { scanner: "firepit", results: [], plans: [], summary: {} };
   if (!cfg.enabled) return { ...base, status: "DISABLED" };
   try {
@@ -464,7 +512,7 @@ export async function scanFirepit({ cfg, rpc = null, nowMs, sample = false, read
       }
       const tokens = parseTokenList(readFile("FIREPIT_TOKEN_LIST_FILE", cfg.tokenListFile));
       const quotes = parseQuotes(readFile("FIREPIT_QUOTES_FILE", cfg.quotesFile));
-      ({ opportunity, meta } = await collectFirepit({ cfg, rpc, nowMs, tokens, quotes }));
+      ({ opportunity, meta } = await collectFirepit({ cfg, rpc, nowMs, tokens, quotes, staticCache }));
     }
     const result = optimizeFirepitRelease(opportunity, cfg.optimizer, nowMs);
     const plans = result.executable ? [planFirepitRelease(result, cfg.optimizer)] : [];
