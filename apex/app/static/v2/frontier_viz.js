@@ -3274,10 +3274,18 @@
       'white-space:nowrap;border:1px solid ' + t.bd + ';color:' + t.fg + '">' + esc(badge) + "</span>";
   }
 
+  /* Wave 46-C: the verified, sealed Stage 51 manifest arrives inside the owner-only live_launch_hub (never a top-level cockpit key);
+     a top-level `tomorrow_launch_manifest` is still honoured for older payloads. A view the server did not verify is ignored. */
+  function launchManifestOf(gm) {
+    const g = gm && typeof gm === "object" ? gm : {};
+    const hub = g.live_launch_hub && typeof g.live_launch_hub === "object" ? g.live_launch_hub : null;
+    const m = g.tomorrow_launch_manifest || (hub && hub.tomorrow_launch_manifest);
+    return m && typeof m === "object" && m.available !== false && m.verified !== false ? m : null;
+  }
+
   function buildLaunchReadinessModel(gmPayload) {
     const gm = gmPayload && typeof gmPayload === "object" ? gmPayload : {};
-    const man = gm.tomorrow_launch_manifest && typeof gm.tomorrow_launch_manifest === "object" && gm.tomorrow_launch_manifest.available !== false
-      ? gm.tomorrow_launch_manifest : null;
+    const man = launchManifestOf(gm);
     const leb = gm.live_edge_book && typeof gm.live_edge_book === "object" && gm.live_edge_book.available !== false ? gm.live_edge_book : {};
     const mpb = gm.max_profit_blueprint && typeof gm.max_profit_blueprint === "object" && gm.max_profit_blueprint.available !== false ? gm.max_profit_blueprint : {};
     const hub = gm.live_launch_hub && typeof gm.live_launch_hub === "object" && gm.live_launch_hub.available ? gm.live_launch_hub : {};
@@ -3349,6 +3357,7 @@
 
     return {
       source: man ? "TOMORROW_LAUNCH_MANIFEST" : "DERIVED_FROM_OWNER_PAYLOAD",
+      manifestSha12: man && typeof man.sha12 === "string" ? man.sha12 : "",
       available: Boolean(man) || famIn.length > 0 || bots.length > 0,
       families: families,
       familiesWithFills: families.filter(function (f) { return f.hasFills; }).length,
@@ -3409,7 +3418,7 @@
     return (
       '<div class="ax-prop-lab-card" data-v46-launch-readiness="1" data-v46-source="' + esc(m.source) + '">' +
         '<div class="ax-section-head"><span class="ax-section-title" style="color:#ff6a2b">TOMORROW GO-LIVE &amp; ZERO-COLLATERAL LAUNCH READINESS</span>' +
-          '<span class="mono small muted">' + esc(m.source === "TOMORROW_LAUNCH_MANIFEST" ? "Launch manifest" : "Derived from the live-marked book and launch hub") + " · PAPER_SHADOW_ONLY · mainnet " + esc(yn(t0.mainnetArmed, "ARMED", "DISARMED")) + "</span></div>" +
+          '<span class="mono small muted">' + esc(m.source === "TOMORROW_LAUNCH_MANIFEST" ? "Sealed launch manifest" + (m.manifestSha12 ? " #" + m.manifestSha12 : "") + " · " + m.families.length + " families" : "Derived from the live-marked book and launch hub") + " · PAPER_SHADOW_ONLY · mainnet " + esc(yn(t0.mainnetArmed, "ARMED", "DISARMED")) + "</span></div>" +
         '<div class="ax-section-head" style="margin-top:6px"><span class="ax-section-title">TIER 0 · ZERO-COLLATERAL LAUNCH STRIP</span></div>' +
         '<div class="ax-roi-grid" data-v46-tier0="1">' +
           '<div class="ax-roi-kpi"><span class="lbl">Collateral at risk</span><b class="val up">$0</b><span class="sub">Atomic revert; gas, tip and VPS only</span></div>' +
@@ -3656,7 +3665,7 @@
 
       // Wave 46-B: Tomorrow Go-Live & Zero-Collateral Launch Readiness (owner only; firewalled in APEX TERMINAL and for viewers)
       const launchOpts = { edition: options && options.edition !== undefined ? options.edition : undefined, viewer: Boolean(options && options.viewer === true) };
-      const hasLaunchData = Boolean(state.gm && (state.gm.tomorrow_launch_manifest || (state.gm.live_edge_book && state.gm.live_edge_book.available)));
+      const hasLaunchData = Boolean(state.gm && (launchManifestOf(state.gm) || (state.gm.live_edge_book && state.gm.live_edge_book.available)));
       const launchHtml = hasLaunchData && !launchFirewalled(launchOpts) ? renderLaunchReadinessHtml(buildLaunchReadinessModel(state.gm), launchOpts) : "";
 
       // Owner-Only On-Chain Bubblemap Cluster & Launch Extraction Radar (Bubloo Feed + Rug-Shield Veto + Native Canvas Graph)
@@ -4811,7 +4820,7 @@
 
   /* ------------------------------------------------------------------ Public Export */
   const ApexFrontier = Object.freeze({
-    version: "22.2.0",
+    version: "22.3.0",
     SLEEVE_DIRECTORY: SLEEVE_DIRECTORY,
     esc: esc,
     escapeHtml: esc,
@@ -4834,6 +4843,7 @@
     mountLiveLaunchHub: mountLiveLaunchHub,
     mountLaunchReadiness: mountLaunchReadiness,
     buildLaunchReadinessModel: buildLaunchReadinessModel,
+    launchManifestOf: launchManifestOf,
     renderLaunchReadinessHtml: renderLaunchReadinessHtml,
     classifyLaunchBadge: classifyLaunchBadge,
     LAUNCH_BADGES: LAUNCH_BADGES,

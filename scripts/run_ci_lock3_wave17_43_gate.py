@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
-"""CI Lock #3 (Waves 17-43) executable local gate runner. Pure Lane A, read-only, zero live paths.
+"""CI Lock #3 (Waves 17-46) executable local gate runner. Pure Lane A, read-only, zero live paths.
 
 Why this exists. The GitHub token on the owner's PC lacks the `workflow` scope, so the CI Lock #3 step
 cannot be pushed into `.github/workflows/tests.yml` yet (see `docs/pending/CI_LOCK_3_WORKFLOW_PATCH.md`).
 Until the owner runs `gh auth refresh -s workflow` and a dedicated Lane B PR lands, this runner gives every
-agent and the owner the same single command that the Fast Gate step will later run, so a Wave 17-43 break
-is caught locally and the pin list lives in exactly one place.
+agent and the owner the same single command that the Fast Gate step will later run, so a Wave 17-46 break
+is caught locally and the pin list lives in exactly one place. (Wave 46-C extended the pack to the Wave 44-46 suites and the
+pinned MJS list to the Wave 44-A hot-path gates and runners plus deploy/tomorrow_golive_launch.mjs; the file name, the step ids
+and the tier ids are unchanged so the pending workflow patch still applies.)
 
 What it runs (each is a step id usable with `--only` / `--skip`):
 
   compile          python -W error::SyntaxWarning -m compileall -q apex scripts tests
   js_syntax        node --check on apex/app/static/sw.js and every apex/app/static/v2/*.js
   mjs_syntax       node --check on every tracked .mjs (outside mev_bot/ and node_modules/), and the pinned
-                   Wave 41-C / 42-C hot-path modules must exist
+                   Wave 41-C / 42-C hot-path modules, the Wave 44-A gates + runners and the Wave 46-A
+                   deploy/tomorrow_golive_launch.mjs must exist
   security_audit   python -m apex.security_audit --root .   (must be 7/7 PASS, 0 violations)
   lane_guard       scripts/check_lane_guard.py --base BASE --head HEAD   (only when --base is supplied)
   node_soak        node deploy/soak_all_bots.mjs --run-tests --json   (468/468 + 37/37 + 28/28 minimums)
-  pytest_pack      the curated Wave 17-43 Core Regression Pack, PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+  pytest_pack      the curated Wave 17-46 Core Regression Pack, PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
   worktree_unchanged   `git status` is identical before and after (the runner itself mutates nothing)
 
 Modes: `--quick-static` (compile + JS + MJS + audit [+ lane guard]; no pytest, no soak), `--fast` (pack limited
-to anchors and Waves 35-43), `--include-playwright` (also run the headless-browser tests; skipped by default so
+to anchors and Waves 35-46), `--include-playwright` (also run the headless-browser tests; skipped by default so
 the result matches CI, where no browser is installed), `--list-suites` (print the resolved pack and exit),
 `--json` (one machine-readable document on stdout, no host paths).
 
@@ -56,7 +59,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SCHEMA = "apex.ci_lock3_gate.v1"
-GATE_NAME = "CI Lock #3 (Waves 17-43)"
+GATE_NAME = "CI Lock #3 (Waves 17-46)"
 PAPER_SHADOW_ONLY = True
 LIVE_ORDER_CAPABLE = False
 
@@ -105,6 +108,21 @@ WAVE_41C_42C_MJS: Tuple[str, ...] = (
     "deploy/fleet_supervisor.mjs",
     "deploy/soak_all_bots.mjs",
 )
+# Wave 44-A (the remaining 5 bots' next-gen hot-path gates and their wired runners) and Wave 46-A (the tomorrow go-live launcher).
+WAVE_44A_46A_MJS: Tuple[str, ...] = (
+    "evm_hidden_edges_bot/revm_multibuilder_gate.mjs",
+    "univ4_fluid_bot/hook_safety_and_oev_gate.mjs",
+    "oracle_rebase_bot/pendle_pyth_latency_gate.mjs",
+    "pga_gas_optimizer/flashblocks_timeboost_calibrator.mjs",
+    "stablecoin_depeg_bot/redemption_par_arb_gate.mjs",
+    "evm_hidden_edges_bot/hidden_edges_runner.mjs",
+    "univ4_fluid_bot/univ4_fluid_runner.mjs",
+    "oracle_rebase_bot/oracle_rebase_runner.mjs",
+    "pga_gas_optimizer/pga_runner.mjs",
+    "stablecoin_depeg_bot/depeg_runner.mjs",
+    "deploy/tomorrow_golive_launch.mjs",
+)
+PINNED_MJS: Tuple[str, ...] = WAVE_41C_42C_MJS + WAVE_44A_46A_MJS
 
 SOAK_SCRIPT = "deploy/soak_all_bots.mjs"
 SOAK_MIN_TESTS = 468        # per-bot `node --test` cases (all must pass)
@@ -144,9 +162,11 @@ W17_34_GLOBS: Tuple[str, ...] = (
     "tests/test_wave2[0-9]*.py",
     "tests/test_wave3[0-4]*.py",
 )
+# The tier id stays "wave35_43" (the workflow patch and earlier reports name it); since Wave 46-C it also covers Waves 44-46.
 W35_43_GLOBS: Tuple[str, ...] = (
     "tests/test_wave3[5-9]*.py",
     "tests/test_wave4[0-3]*.py",
+    "tests/test_wave4[4-6]*.py",
 )
 
 PLAYWRIGHT_DESELECT = "not playwright"
@@ -415,17 +435,19 @@ def step_js(opt: Options) -> StepResult:
 
 def step_mjs(opt: Options) -> StepResult:
     started = time.monotonic()
-    title = "node --check every tracked .mjs (Wave 41-C / 42-C pinned)"
+    title = "node --check every tracked .mjs (Wave 41-C / 42-C / 44-A / 46-A pinned)"
     node = _need_node()
     if node is None:
         return StepResult(STEP_MJS, title, ERROR, time.monotonic() - started, {"reason": "TOOL_NOT_FOUND: node"})
     files = discover_mjs(opt.root)
-    pinned_missing = [rel for rel in WAVE_41C_42C_MJS if rel not in set(files)]
+    present = set(files)
+    pinned_missing = [rel for rel in PINNED_MJS if rel not in present]
     checked, failures = _node_check_many(opt, node, files) if files else (0, [])
     detail: Dict[str, Any] = {
         "checked": checked,
         "failed": len(failures),
         "pinned_wave41c_42c": len(WAVE_41C_42C_MJS),
+        "pinned_wave44a_46a": len(WAVE_44A_46A_MJS),
         "pinned_missing": pinned_missing,
     }
     if failures:
@@ -602,7 +624,7 @@ def find_crash_site(output: str) -> Optional[Dict[str, Any]]:
 
 def step_pytest(opt: Options) -> StepResult:
     started = time.monotonic()
-    title = "Wave 17-43 Core Regression Pack (PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)"
+    title = "Wave 17-46 Core Regression Pack (PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)"
     suites, missing = resolve_suites(opt.root)
     tiers = FAST_TIERS if opt.fast else ALL_TIERS
     chosen = select_suites(suites, tiers)
@@ -783,7 +805,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--expect-verdict", default=None, help="Require this lane guard verdict, e.g. PASS_LANE_A")
     ap.add_argument("--quick-static", action="store_true",
                     help="Static checks only: compile, JS, MJS, security audit [+ lane guard]; no soak, no pytest")
-    ap.add_argument("--fast", action="store_true", help="Pytest pack limited to anchors + Waves 35-43")
+    ap.add_argument("--fast", action="store_true", help="Pytest pack limited to anchors + Waves 35-46")
     ap.add_argument("--include-playwright", action="store_true", help="Also run the headless-browser tests")
     ap.add_argument("--list-suites", action="store_true", help="Print the resolved pytest pack and exit")
     ap.add_argument("--only", default="", help=f"Comma list of step ids to run ({', '.join(ALL_STEPS)})")

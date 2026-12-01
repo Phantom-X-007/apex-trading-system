@@ -290,6 +290,43 @@ docker compose -f deploy/compose.yml --profile fullrate up -d fullrate
 
 Both are public data only and hold no key. `twin` is paper: it has no testnet or mainnet venue. Each fails to start (and restarts in a loop, harmlessly) until its module is in the image, so start them only after those lanes are merged and the image is rebuilt.
 
+## Wave 44-B opt-in operations profiles
+
+Four more services sit in `deploy/compose.yml` behind their own profiles. None starts unless its profile is named, none takes a trading key and none places an order. The three that mount `state/` mount `state/mainnet` read-only on top (Audit Y07 / H-03), so none can forge `ARMED`. None uses a required `${VAR:?}`, because one would block `up` for the six default services; each fails closed at its own start instead.
+
+| Profile | Service | What it is | Needs |
+|---|---|---|---|
+| `frontier-refresh` | `frontier-refresh` | `python -m scripts.refresh_live_master_app --fast-public-only` every 30 minutes: public feeds, couplings and the intel roll-up only. The full 51-stage refresh is not run here. | Nothing |
+| `telegram-killswitch` | `telegram-killswitch` | The owner's phone halts the fleet (`/halt all`, `/halt <desk or bot>`) and reads `/status`. It never arms, never orders and never clears a HALT. | `APEX_TELEGRAM_BOT_TOKEN`, `APEX_TELEGRAM_OWNER_CHAT_ID` (the bot exits 2 without them) |
+| `fleet` | `fleet-supervisor` | The eleven zero-capital bots under `deploy/fleet_supervisor.mjs`, with `APEX_FLEET_LIVE_ARMED=0`. `APEX_FLEET_ONLY` picks this host's bots (Tokyo 9, Solana 2). | RPC endpoints in a compose override, never in this file |
+| `commercial-terminal` | `caddy-terminal` | Caddy in front of the app's loopback listener, serving only the licensed read-only routes (`deploy/COMMERCIAL_TERMINAL_DEPLOYMENT.md`). It mounts no APEX state. | The public domain (Caddy refuses an empty one) |
+
+```
+docker compose -f deploy/compose.yml --profile frontier-refresh up -d frontier-refresh
+docker compose -f deploy/compose.yml --profile telegram-killswitch up -d telegram-killswitch
+docker compose -f deploy/compose.yml --profile fleet up -d fleet-supervisor
+docker compose -f deploy/compose.yml --profile commercial-terminal up -d caddy-terminal
+```
+
+The same three long-running jobs also ship as hardened systemd units in `deploy/systemd/`, for a host without Docker. Each runs as the `apex` user with `NoNewPrivileges` and `ProtectSystem=strict`, keeps `state/mainnet` read-only, and is changed only through a drop-in (`sudo systemctl edit <unit>`), never by editing the file:
+
+- `apex-frontier-refresh.service` and `apex-frontier-refresh.timer`: the same fast public refresh, one pass every 30 minutes. Enable the timer, not the service.
+- `apex-telegram-killswitch.service`: the phone kill switch, with the same two required variables.
+- `apex-mev-fleet.service`: the fleet supervisor with `APEX_FLEET_LIVE_ARMED=0`.
+
+```
+sudo install -m 644 deploy/systemd/apex-*.service deploy/systemd/apex-*.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now apex-frontier-refresh.timer
+```
+
+Before starting the fleet on a host, run the Wave 46-A launch preflight from the repository root:
+
+```
+node deploy/tomorrow_golive_launch.mjs --dry-run-manifest --json
+```
+
+It is read-only. It checks the 18-file MEV launch lock and the pinned bytecode hash, the 11 bot entry points against the supervisor's fleet table, that every `*ARMED` flag ships as `0`, which RPC variable names are set (names only, never values), and the kill-switch wiring, then prints the per-host `APEX_FLEET_ONLY=... node deploy/fleet_supervisor.mjs` commands. Add `--host tokyo` or `--host eu-us` for one host. Exit 0 means safe and disarmed (owner inputs may still be missing; see its warnings), 1 means a safety violation, 2 a usage error. Arming any bot remains the owner's decision.
+
 ## Recovery drill
 
 Run drills 1 to 3 before any real money is on the server, and write the results into docs/CONTROL_ACCEPTANCE.md. None of them has been run: there is no server yet. If a result differs from what is written here, stop and do not arm.

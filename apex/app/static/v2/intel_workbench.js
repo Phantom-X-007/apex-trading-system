@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v22.2.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v22.3.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "22.2.0";
+  const VERSION = "22.3.0";
   const SOLANA_RSS_GUARD_MB = 500;
   const SOLANA_RUST_ENGINES = Object.freeze([
     Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
@@ -5883,10 +5883,12 @@
     }).length;
   }
 
-  /* ---- Frontier Command Floor (Wave 41-F: Waves 40-41, 13 sealed engines; Wave 42-F v22.2.0: + 4 sealed public recorders) ----
+  /* ---- Frontier Command Floor (Wave 41-F: Waves 40-41, 13 sealed engines; Wave 42-F v22.2.0: + 4 sealed public recorders;
+     Wave 46-C v22.3.0: + the 8 sealed Wave 43-46 snapshots) ----
      Reads ONLY options-supplied `frontier_engines_v22_1` (app.js hands it over for APEX PRIME / APEX INTAFACED, never for the licensed
-     APEX TERMINAL edition). A 3-second executive strip first, then five closed drawers (the fifth: the Wave 42-B live public frontier
-     recorders, P04/P10/P11/P15). Every number comes from a sealed, verified snapshot; a missing one reads "not built", a tampered one is
+     APEX TERMINAL edition). A 3-second executive strip first, then six closed drawers (the fifth: the Wave 42-B live public frontier
+     recorders, P04/P10/P11/P15; the sixth: G1/G3 ground truth, the P02/P05/P14 and couplings labs, the wallet shadow runners and the
+     tomorrow launch summary). Every number comes from a sealed, verified snapshot; a missing one reads "not built", a tampered one is
      hidden. Paper shadow only: nothing here can place an order. */
   const FLOOR_LABEL = "PAPER SHADOW · ZERO LIVE ORDERS";
   const FLOOR_STATUS_TONE = { verified: "ok", not_built: "", tampered: "bad" };
@@ -6118,6 +6120,69 @@
       floorTable(["Stablecoin", "Price", "Deviation", "Peg"], skRows);
     const recSummary = "Live Public Frontier Recorders (P04/P10/P11/P15) · " + String(lpVerified) + "/" + String(lpTotal) + " sealed";
 
+    // 6. Wave 46-C: the 8 sealed Wave 43-46 snapshots (refresh Stages 44-51). Each label says what the seal proves: a synthetic lab run
+    //    is plumbing, a real-data run that found nothing is a recorded failure, the launch summary is counts only (detail: owner hub).
+    const w46 = floorObj(f.wave43_46_snapshots);
+    const w46Total = isNum(w46.snapshots_total) ? w46.snapshots_total : 8;
+    const w46Verified = isNum(w46.snapshots_verified) ? w46.snapshots_verified : 0;
+    const g13 = floorObj(w46.g1_g3_ground_truth), cal = floorObj(w46.coupled_alpha_lab), swr = floorObj(w46.shadow_wallet_runners);
+    const p02 = floorObj(w46.p02_grid), p14 = floorObj(w46.p14_residual), p05 = floorObj(w46.p05_event_book), cpl = floorObj(w46.couplings_lab);
+    const tl = floorObj(w46.tomorrow_launch);
+    const W46_BASIS = {
+      SYNTHETIC_PLUMBING_ONLY: ["SYNTHETIC PLUMBING · NOT EVIDENCE", ""], REAL_DATA_RECORDED_FAILURE: ["REAL DATA · RECORDED FAILURE", "warn"],
+      REAL_DATA_EDGE_PENDING_FORWARD: ["REAL DATA · FORWARD PENDING", "info"], LIVE_PUBLIC_RECORDING: ["LIVE PUBLIC RECORDING", "info"],
+      NOT_A_LIVE_RECORDING: ["NOT A LIVE RECORDING", ""], WAITING_FOR_WALLET_TAPE: ["WAITING FOR WALLET TAPE", ""],
+      FORWARD_SHADOW_TAPE_READ: ["FORWARD SHADOW TAPE", "info"], ALL_LIVE_PATHS_DISARMED: ["ALL LIVE PATHS DISARMED", "ok"],
+      NOT_ALL_LIVE_PATHS_DISARMED: ["CHECK ARMED FLAGS", "bad"],
+    };
+    const w46Basis = function (part) {
+      const b = W46_BASIS[String(floorObj(part).evidence_basis || "")];
+      return b ? pill(b[0], b[1]) : "";
+    };
+    const w46Snaps = floorObj(w46.snapshots);
+    const w46Rows = Object.keys(w46Snaps).map(function (key) { return floorObj(w46Snaps[key]); })
+      .sort(function (a, b) { return (Number(a.stage) || 0) - (Number(b.stage) || 0); })
+      .map(function (r) {
+        return ['<span class="num">' + esc(floorTxt(r.stage)) + "</span>", "<b>" + esc(floorTxt(r.label)) + "</b>", esc(floorTxt(r.wave)),
+                floorStatusPill(r), w46Basis(r)];
+      });
+    const tlVerdicts = floorObj(tl.verdict_counts);
+    const tlReady = (Number(tlVerdicts.LAUNCH_READY_ZERO_COLLATERAL) || 0) + (Number(tlVerdicts.LAUNCH_READY_ON_ACCOUNT) || 0);
+    const w46Inner =
+      '<div class="iw-badge-row">' + pill("PAPER SHADOW · PRE-HOLDOUT · ZERO LIVE ORDERS", "ok") +
+      pill(String(w46Verified) + "/" + String(w46Total) + " snapshots sealed", w46Verified === w46Total ? "ok" : "") +
+      (isNum(w46.synthetic_plumbing_labs) && w46.synthetic_plumbing_labs > 0 ? pill(String(w46.synthetic_plumbing_labs) + " lab(s) on synthetic plumbing", "") : "") +
+      "</div>" +
+      '<div class="fos-kpis">' +
+      floorKpi("G1 AI data-center · G3 ERCOT", floorTxt(g13.stac_sites_ok, "0") + "/" + floorTxt(g13.site_count, "24") + " sites",
+               floorTxt(g13.lwir11_ready_scenes, "0") + " LWIR11 scenes · " + floorTxt(g13.grid_permit_signals, "0") + " grid-queue signals · causal " +
+               floorBool(g13.causal_proof_passed, "PASS", "–"), g13.status === "verified" ? "ok" : "muted", "w46-g1g3") +
+      floorKpi("P02 1h intraday grid", floorTxt(p02.survivors, "0") + "/" + floorTxt(p02.grid_size, "0") + " survive",
+               floorTxt(p02.overall_verdict, "not built").replace(/_/g, " ").toLowerCase() + " · PBO " + floorTxt(p02.pbo), p02.status === "verified" ? "ok" : "muted", "w46-p02") +
+      floorKpi("P14 HL maker residual", floorTxt(p14.survivors, "0") + "/" + floorTxt(p14.grid_size, "0") + " survive",
+               floorTxt(p14.overall_verdict, "not built").replace(/_/g, " ").toLowerCase() + " · maker-only ALO fills", p14.status === "verified" ? "ok" : "muted", "w46-p14") +
+      floorKpi("P05 unified event book", floorTxt(p05.sleeves_cleared, "0") + "/" + floorTxt(p05.sleeves_evaluated, "3") + " sleeves clear",
+               floorTxt(p05.events_total, "0") + " unlock / delist / listing events · leaky control " + floorBool(p05.negative_control_caught, "caught", "–"),
+               p05.status === "verified" ? "ok" : "muted", "w46-p05") +
+      floorKpi("C01-C15 couplings lab", floorTxt(cpl.real_data_backtests_passed, "0") + "/" + floorTxt(cpl.real_data_backtests_run, "0") + " pass",
+               floorTxt(cpl.couplings_registered, "15") + " couplings registered · " + floorTxt(cpl.causal_proofs_passed, "0") + " causal proofs",
+               cpl.status === "verified" ? "ok" : "muted", "w46-couplings") +
+      floorKpi("Coupled alpha lab", floorTxt(cal.pass_bar_cleared, "0") + "/" + floorTxt(cal.couplings_evaluated, "5") + " clear the bar",
+               floorTxt(cal.negative_controls_caught, "0") + " leaky controls caught · promotion " + floorTxt(cal.promotion_claim, "NONE"),
+               cal.status === "verified" ? "ok" : "muted", "w46-coupled") +
+      floorKpi("Wallet shadow runners", floorTxt(swr.run_status, swr.status === "verified" ? "–" : "not built").replace(/_/g, " ").toLowerCase(), "copy_book #284 · whale_exit #281 · " +
+               floorTxt(swr.wallet_tape_hours, "0") + " wallet-tape hours · offline only", swr.status === "verified" ? "ok" : "muted", "w46-wallets") +
+      floorKpi("Tomorrow launch summary", floorTxt(tl.family_count, "0") + " families · " + floorTxt(tl.zero_collateral_bot_count, "0") + " bots",
+               "MEV lock " + floorTxt(tl.mev_lock_files) + " · " + String(tlReady) + " launch-ready · live paths " + floorBool(tl.all_live_paths_disarmed, "all disarmed", "CHECK"),
+               tl.status === "verified" ? (tl.all_live_paths_disarmed === true ? "ok" : "crit") : "muted", "w46-launch") +
+      "</div>" +
+      floorTable(["Stage", "Snapshot", "Wave", "Seal", "What the seal proves"], w46Rows) +
+      '<p class="small muted">' + (viewer ? "Launch detail (families, bots, rails) is an owner view." :
+        "Family-level launch detail (rails, collateral, paper P&amp;L) sits in the owner-only launch hub.") +
+      " Pre-holdout research and a disarmed fleet: nothing here is promoted, armed or trading.</p>";
+    const w46Summary = "Wave 43-46 Sealed Snapshots (G1/G3 · P02/P05/P14 · Couplings · Wallet Shadows · Launch) · " +
+      String(w46Verified) + "/" + String(w46Total) + " sealed";
+
     const head =
       '<div class="zc-subhead fos-floor-head"><b>Frontier Command Floor · v' + esc(VERSION) + "</b>" +
       '<span class="small muted">Waves 40-41 · ' + esc(String(verified)) + "/" + esc(String(total)) + " engines sealed" +
@@ -6131,6 +6196,7 @@
       floorDrawer("floor-zerocap", "Zero-Cap Flash-Loan · Shizu-Plus · 10-Bot Hot-Path (41-C)", zeroInner, options) +
       floorDrawer("floor-pillars", "Pillars P11 / P12 / P14 · Quant ML / HRP (41-A) · MT5 Demo (41-B)", pillarsInner, options) +
       floorDrawer("floor-recorders", recSummary, recInner, options) +
+      floorDrawer("floor-wave43-46", w46Summary, w46Inner, options) +
       "</section>"
     );
   }

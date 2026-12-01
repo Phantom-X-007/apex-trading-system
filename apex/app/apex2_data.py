@@ -3291,6 +3291,124 @@ def _load_measured_mev(base: Path) -> Dict[str, Any]:
     }
 
 
+# ------------------------------------------------------------------------------------------------ Wave 46-C: owner-only launch manifest
+# state/tomorrow_launch_manifest.json (refresh Stage 51, apex.tomorrow_launch_manifest.v1) projected for the owner's Tomorrow Go-Live &
+# Zero-Collateral Launch Readiness card (frontier_viz.js). It is attached ONLY inside the owner-only live_launch_hub (server.py
+# GM_OWNER_ONLY / LICENSED_DROP_KEYS drop it again for every viewer and APEX TERMINAL answer). The file must pass the orchestrator's own
+# verify_tomorrow_launch_manifest (imported lazily: this module is never reachable from a live entry point) or nothing is shown.
+TOMORROW_LAUNCH_VIEW_SCHEMA = "apex.tomorrow_launch_manifest_view.v1"
+_TLM_CACHE: Dict[str, Any] = {}
+_TLM_LOCK = threading.Lock()
+_TLM_MAX_BYTES = 4 * 1024 * 1024
+_TLM_BADGES = {"LAUNCH_READY_ZERO_COLLATERAL": "LAUNCH READY (ZERO-CAP)", "LAUNCH_READY_ON_ACCOUNT": "LAUNCH READY (ON ACCOUNT)",
+               "INCUBATING_SHADOW_ONLY": "INCUBATING (SHADOW)", "AUTO_BLOCKED_BLEEDER": "AUTO-BLOCKED BLEEDER"}
+_TLM_ZERO_COLLATERAL = frozenset({"ZERO_COLLATERAL_FLASHLOAN", "MICRO_GAS_AND_CAP"})
+_TLM_VAULT_RULE = "30% of each positive net harvest is swept to the extracted-profit vault"
+
+
+def _tlm_words(v: Any, max_len: int = 96) -> Optional[str]:
+    s = _lh_sval(v, max_len)
+    return s.replace("_", " ") if s else None
+
+
+def _tlm_dec(v: Any) -> Optional[str]:
+    """An exact decimal string (money stays Decimal text, never a float), or None."""
+    if isinstance(v, bool) or not isinstance(v, (str, int)):
+        return None
+    try:
+        d = Decimal(str(v).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return format(d, "f") if d.is_finite() else None
+
+
+def _tlm_project(man: Dict[str, Any]) -> Dict[str, Any]:
+    """The card's view: 22 families, 11 bots, the 18-file MEV lock, hosts and the kill switch. No env-var names, commands or keys."""
+    fleet = man.get("zero_collateral_launch_fleet") if isinstance(man.get("zero_collateral_launch_fleet"), dict) else {}
+    book = man.get("twenty_family_launch_book") if isinstance(man.get("twenty_family_launch_book"), dict) else {}
+    summ = man.get("summary") if isinstance(man.get("summary"), dict) else {}
+    lock = fleet.get("launch_lock") if isinstance(fleet.get("launch_lock"), dict) else {}
+    kill = fleet.get("kill_switch") if isinstance(fleet.get("kill_switch"), dict) else {}
+    hosts = [h for h in (fleet.get("hosts") or []) if isinstance(h, dict)]
+    region_of = {str(h.get("host_id")): _lh_sval(h.get("region"), 120) or "not reported" for h in hosts}
+    families = []
+    for f in book.get("families") or []:
+        if not isinstance(f, dict) or not _lh_sval(f.get("family_id"), 64):
+            continue
+        pm = f.get("live_paper_metrics") if isinstance(f.get("live_paper_metrics"), dict) else {}
+        verdict = str(f.get("promotion_verdict") or "")
+        rail = _lh_sval(f.get("live_execution_rail"), 48) or "rail not mapped"
+        rail_status = _tlm_words(f.get("rail_status"), 64)
+        families.append({
+            "family": str(f["family_id"]), "promotion_verdict": verdict, "launch_badge": _TLM_BADGES.get(verdict, "INCUBATING (SHADOW)"),
+            "launch_tier": _tlm_words(f.get("launch_tier"), 48), "venue": _lh_sval(f.get("venue"), 32),
+            "rail": rail + (" · " + rail_status if rail_status else ""), "collateral": _tlm_words(f.get("collateral_model"), 48) or "not mapped",
+            "zero_cap": str(f.get("collateral_model") or "") in _TLM_ZERO_COLLATERAL,
+            "net_pnl_usd": _tlm_dec(pm.get("net_pnl_usd")), "closed_count": _lh_inum(_tlm_dec(pm.get("closed_count"))) or 0,
+            "open_count": _lh_inum(_tlm_dec(pm.get("open_count"))) or 0, "bandit_scale": _tlm_dec(pm.get("bandit_scale")),
+            "promotion_status": _lh_sval(pm.get("book_promotion_status"), 40) or "NOT_STATED",
+            "evidence_state": _lh_sval(pm.get("evidence_state"), 40), "day1_risk_cap_usd": _tlm_dec(f.get("day1_risk_cap_usd")),
+            "owner_armable_after_soak": f.get("owner_armable_after_soak") is True, "live_today": False, "vault_rule": _TLM_VAULT_RULE,
+            "owner_unblocks_count": len(f.get("required_owner_unblocks") or []),
+        })
+    bots = []
+    for b in fleet.get("bots") or []:
+        if not isinstance(b, dict) or not _lh_sval(b.get("bot_id"), 48):
+            continue
+        disarmed = b.get("default_armed_all_zero") is True
+        bots.append({"id": str(b["bot_id"]), "name": _lh_sval(b.get("label"), 80) or str(b["bot_id"]), "chain": _lh_sval(b.get("chain"), 40) or "—",
+                     "vps_region": region_of.get(str(b.get("vps_host")), "not reported"), "rollout_phase": _tlm_words(b.get("rollout_phase"), 40),
+                     "status": "DISARMED" if disarmed else "CHECK_ARMED_FLAGS", "entry_present": b.get("entry_present") is True,
+                     "halt_file_present": b.get("halt_file_present") is True})
+    locked, expected = _lh_inum(lock.get("locked_file_count")), _lh_inum(lock.get("expected_locked_file_count"))
+    return {
+        "schema": TOMORROW_LAUNCH_VIEW_SCHEMA, "source_schema": man.get("schema"), "available": True, "verified": True,
+        "audience": "OWNER_AND_INTERNAL_TEAM_ONLY", "paper_shadow_only": True, "live_order_capable": False,
+        "sha12": str(man.get("snapshot_sha256") or "")[:12], "now_utc": _lh_sval(man.get("now_utc"), 32),
+        "family_count": len(families), "families": families, "bot_count": len(bots), "bots": bots,
+        "mev_lock": {"verified": _lh_inum(lock.get("checked_files")) if lock.get("status") == "VERIFIED" else locked, "locked": locked,
+                     "total": expected, "sealed": lock.get("status") == "VERIFIED", "status": _lh_sval(lock.get("status"), 32),
+                     "bytecode_sha256_pinned": lock.get("bytecode_sha256_pinned") is True},
+        "vps_regions": [region_of[k] for k in region_of],
+        "kill_switch": {"name": "GLOBAL_HALT", "state": _lh_sval(kill.get("verdict"), 40) or "not reported",
+                        "global_halt_present_now": kill.get("global_halt_present_now") is True},
+        "summary": {"verdict_counts": {k: v for k, v in (summ.get("verdict_counts") or {}).items() if isinstance(v, int)},
+                    "profitable_family_count": _lh_inum(summ.get("profitable_family_count")),
+                    "zero_collateral_bot_count": _lh_inum(summ.get("zero_collateral_bot_count")),
+                    "book_evidence_state": _lh_sval(summ.get("book_evidence_state"), 40),
+                    "all_live_paths_currently_disarmed": summ.get("all_live_paths_currently_disarmed") is True},
+    }
+
+
+def _load_tomorrow_launch_manifest_view(base: Path) -> Dict[str, Any]:
+    """The verified owner view of state/tomorrow_launch_manifest.json, cached on (mtime_ns, size); fail closed to available=False."""
+    p = base / "state" / "tomorrow_launch_manifest.json"
+    try:
+        st = p.stat() if (p.is_file() and not p.is_symlink()) else None
+    except OSError:
+        st = None
+    if st is None:
+        return {"schema": TOMORROW_LAUNCH_VIEW_SCHEMA, "available": False, "verified": False, "status": "not_built"}
+    key = (str(p.absolute()), st.st_mtime_ns, st.st_size)
+    with _TLM_LOCK:
+        hit = _TLM_CACHE.get("entry")
+        if hit is not None and hit[0] == key:
+            return json.loads(hit[1])
+    view: Dict[str, Any] = {"schema": TOMORROW_LAUNCH_VIEW_SCHEMA, "available": False, "verified": False, "status": "tampered"}
+    try:
+        if st.st_size <= _TLM_MAX_BYTES:
+            from apex.tomorrow_launch_orchestrator import verify_tomorrow_launch_manifest
+            man = _lh_strict_loads(p.read_text(encoding="utf-8"))
+            if isinstance(man, dict) and verify_tomorrow_launch_manifest(man) is True:
+                view = {**_tlm_project(man), "status": "verified"}
+    except Exception:  # noqa: BLE001 - an unreadable or foreign manifest shows nothing, never a crash
+        view = {"schema": TOMORROW_LAUNCH_VIEW_SCHEMA, "available": False, "verified": False, "status": "tampered"}
+    wire = json.dumps(view, allow_nan=False)
+    with _TLM_LOCK:
+        _TLM_CACHE["entry"] = (key, wire)
+    return json.loads(wire)
+
+
 def _load_live_launch_hub(
     base: Path,
     *,
@@ -3488,6 +3606,8 @@ def _load_live_launch_hub(
             "bubloo_rug_vetoes": _lh_inum(bm_cnt.get("rug_vetoes")) or 0,
         },
         "measured_mev": _load_measured_mev(base),
+        # Wave 46-C: inside the owner-only hub (never a new top-level cockpit key; tests/test_server_viewer_hardening.py).
+        "tomorrow_launch_manifest": _load_tomorrow_launch_manifest_view(base),
     }
 
 

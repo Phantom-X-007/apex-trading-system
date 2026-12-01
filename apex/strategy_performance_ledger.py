@@ -398,12 +398,13 @@ def _canon_seal(obj: Any, ascii_only: bool) -> str:
     raise LedgerError("UNSEALABLE_JSON_TYPE", type(obj).__name__)
 
 
-def _seal_ok(obj: Mapping[str, Any]) -> bool:
-    """``snapshot_sha256`` equals SHA-256 of the sorted compact body (the Stage 27-46 seal). Never raises."""
-    claimed = obj.get("snapshot_sha256")
+def _seal_ok(obj: Mapping[str, Any], seal_field: str = "snapshot_sha256") -> bool:
+    """``seal_field`` equals SHA-256 of the sorted compact body without it (the Stage 27-51 seal is ``snapshot_sha256``;
+    ``apex.solana_speed_stack.v1`` is sealed by ``content_sha256``, the field intel_aggregator verifies). Never raises."""
+    claimed = obj.get(seal_field)
     if not isinstance(claimed, str) or len(claimed) != 64:
         return False
-    body = {k: v for k, v in obj.items() if k != "snapshot_sha256"}
+    body = {k: v for k, v in obj.items() if k != seal_field}
     for ascii_only in (True, False):
         try:
             digest = hashlib.sha256(_canon_seal(body, ascii_only).encode("utf-8")).hexdigest()
@@ -2159,6 +2160,7 @@ class EngineSnapshotSpec:
     producer: str           # logical engine name (never a host path)
     wave: str
     kind: str               # extractor
+    seal_field: str = "snapshot_sha256"   # the field the producer seals with (Wave 46-C: solana_speed_stack uses content_sha256)
 
 
 ENGINE_SNAPSHOT_SPECS: Tuple[EngineSnapshotSpec, ...] = (
@@ -2185,7 +2187,7 @@ ENGINE_SNAPSHOT_SPECS: Tuple[EngineSnapshotSpec, ...] = (
                        "liq_desk.cascade_and_radar", "33", "liq"),
     EngineSnapshotSpec("meme_shield_desk", "meme_shield_desk.json", "apex.meme_desk.v1", "meme_desk.recorder", "33", "meme_shield"),
     EngineSnapshotSpec("solana_speed_stack", "solana_speed_stack.json", "apex.solana_speed_stack.v1",
-                       "solana_speed_stack", "31", "generic"),
+                       "solana_speed_stack", "31", "generic", seal_field="content_sha256"),
     EngineSnapshotSpec("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1",
                        "atomic_flash_loan_engine", "37", "flash"),
     EngineSnapshotSpec("nextgen_zero_cap_infra_kit", "nextgen_zero_cap_infra_kit.json", "apex.nextgen_zero_cap_infra_kit.v1",
@@ -2488,7 +2490,7 @@ def _load_engine_snapshots(state_dir: Optional[Path], log: ArtifactLog) -> Dict[
         if not schema_ok or obj.get("paper_shadow_only") is not True or obj.get("live_order_capable") is not False:
             log.add(spec.filename, "REFUSED_SCHEMA_OR_PAPER_POSTURE")
             continue
-        if not _seal_ok(obj):
+        if not _seal_ok(obj, spec.seal_field):
             log.add(spec.filename, "REFUSED_SEAL_NOT_VERIFIED")
             continue
         try:

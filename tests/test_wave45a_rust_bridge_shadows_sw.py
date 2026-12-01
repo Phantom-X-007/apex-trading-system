@@ -799,7 +799,7 @@ def sw_precache_list() -> list:
 
 def test_the_shell_name_is_untouched_and_the_precache_is_exactly_the_twenty_v2_assets():
     text = SW.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v22-2";' in text
+    assert 'const SHELL = "apex-shell-v22-3";' in text
     listed = sw_precache_list()
     assert sorted(listed) == sorted(f"/v2/{n}" for n in REQUIRED_V2) and len(listed) == len(set(listed)) == 20
     on_disk = {p.name for p in (STATIC / "v2").iterdir() if p.suffix in (".js", ".css")}
@@ -828,7 +828,7 @@ let net = async () => new R("net");
 const fetched = [];
 const listeners = {};
 const ctx = { URL, Response: R, location: { origin: ORIGIN },
-  caches: { async open() { return cache; }, async keys() { return ["apex-shell-v22-2"]; }, async delete() { return true; } },
+  caches: { async open() { return cache; }, async keys() { return ["apex-shell-v22-3"]; }, async delete() { return true; } },
   fetch: async (req) => { fetched.push(typeof req === "string" ? req : req.url); return net(req); },
   self: { addEventListener(n, f) { listeners[n] = f; }, skipWaiting() { ctx.skipped = true; }, clients: { async claim() {}, async matchAll() { return []; } } },
   setTimeout, clearTimeout, Date, Promise };
