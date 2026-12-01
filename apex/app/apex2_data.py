@@ -3411,6 +3411,41 @@ def _load_tomorrow_launch_manifest_view(base: Path) -> Dict[str, Any]:
     return json.loads(wire)
 
 
+# The owner's Max-Profit Turn-On Ladder (apex/max_profit_turn_on_ladder.py): every max-profit engine grouped in the order it is switched on,
+# zero-collateral first, each capital stage only once the earlier ones make profit. Built from three sealed artifacts, each re-verified by
+# its own module; attached ONLY inside the owner-only live_launch_hub (never a top-level cockpit key; tests/test_server_viewer_hardening.py).
+# Cached on the (mtime_ns, size) of all three sources, so the Strategy page reads it at no cost between refreshes.
+_MPL_SOURCES = ("tomorrow_launch_manifest.json", "max_profit_cherry_pick.json", "strategy_performance_ledger.json")
+_MPL_LOCK = threading.Lock()
+_MPL_CACHE: Dict[str, Any] = {}
+
+
+def _load_turn_on_ladder_view(base: Path) -> Dict[str, Any]:
+    """The owner's ladder from <base>/state, cached on its three sources' stat; fail closed to available=False (never a crash)."""
+    stats = []
+    for name in _MPL_SOURCES:
+        p = base / "state" / name
+        try:
+            st = p.stat() if (p.is_file() and not p.is_symlink()) else None
+        except OSError:
+            st = None
+        stats.append((name, st.st_mtime_ns, st.st_size) if st is not None else (name, None, None))
+    key = (str((base / "state").absolute()), *stats)
+    with _MPL_LOCK:
+        hit = _MPL_CACHE.get("entry")
+        if hit is not None and hit[0] == key:
+            return json.loads(hit[1])
+    try:
+        from apex.max_profit_turn_on_ladder import load_turn_on_ladder
+        view = load_turn_on_ladder(base)
+    except Exception:  # noqa: BLE001 - an unreadable or foreign source shows nothing, never a crash
+        view = {"schema": "apex.max_profit_turn_on_ladder.v1", "available": False, "live_order_capable": False, "status": "unreadable"}
+    wire = json.dumps(view, allow_nan=False)
+    with _MPL_LOCK:
+        _MPL_CACHE["entry"] = (key, wire)
+    return json.loads(wire)
+
+
 def _load_live_launch_hub(
     base: Path,
     *,
@@ -3610,6 +3645,8 @@ def _load_live_launch_hub(
         "measured_mev": _load_measured_mev(base),
         # Wave 46-C: inside the owner-only hub (never a new top-level cockpit key; tests/test_server_viewer_hardening.py).
         "tomorrow_launch_manifest": _load_tomorrow_launch_manifest_view(base),
+        # Wave 47: the owner's Max-Profit Turn-On Ladder for the Strategy page (same owner-only hub, same rule).
+        "max_profit_turn_on_ladder": _load_turn_on_ladder_view(base),
     }
 
 
