@@ -1,7 +1,8 @@
 """Sprint 8 final live-path guardrail wiring tests (offline, fakes only, no network).
 
 Covers EVERY Sprint 8 guardrail in BOTH states:
-  - Default OFF: every switch in apex/live/oms_switches.py ships False, preserving existing behavior bit-for-bit.
+  - Switched OFF: every switch False preserves the pre-audit behavior bit-for-bit (each test pins the state it tests; since the owner's
+    launch sign-off of 2026-12-01 the file ships 19 of 21 ON, STAGGER_FULL_PASS and TESTNET_HALT_PER_ORDER OFF).
   - Switched ON: every single guardrail fires cleanly on synthetic scenarios, edge cases, and failure paths:
       * Mainnet: E09 (adjust_risk_for_transfers), E17 + L3 + V03 (foreign_fills_watermark + fail-closed + skew),
                  OMS M2 (margin includes order), OMS M7 (sub-$10 rounded opening -> VENUE_SKIP),
@@ -65,8 +66,11 @@ def _ms(t: pd.Timestamp) -> int:
     return int(t.timestamp() * 1000)
 
 
-# ------------------------------------------------------------------------------------------------ 0. All switches ship OFF
-def test_all_sprint8_switches_ship_off_by_default():
+# ------------------------------------------------------------------------------------------------ 0. The owner's launch posture
+LAUNCH_OFF = {"STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"}       # owner sign-off 2026-12-01: every other switch ships ON
+
+
+def test_all_sprint8_switches_ship_in_the_owners_launch_posture():
     switches = [
         "FRESH_MID",
         "EXIT_BAND",
@@ -89,7 +93,10 @@ def test_all_sprint8_switches_ship_off_by_default():
         "CANONICAL_SPOT_ONLY",
     ]
     for name in switches:
-        assert getattr(sw, name) is False, f"{name} must ship OFF by default"
+        assert getattr(sw, name) is (name not in LAUNCH_OFF), f"{name} must ship {'OFF' if name in LAUNCH_OFF else 'ON'}"
+    names = [n for n, v in vars(sw).items() if n.isupper() and type(v) is bool]
+    assert len(names) == 21 and {n for n in names if not getattr(sw, n)} == LAUNCH_OFF      # the whole file, not only sprint 8's
+    assert sw.TRANSFER_ADJUST or not sw.DAY_STOP_ACROSS_GAP      # the gap rule needs transfers adjusted (review of #122)
 
 
 # ------------------------------------------------------------------------------------------------ 1. Mainnet E09: transfer-adjusted risk

@@ -157,12 +157,16 @@ def test_all_8_sections_populated_against_real_repo_root() -> None:
     assert s3["facts"]["explicit_arm_gate"] is True
 
     # Section 4: Execution & Multi-Venue OMS
+    # The owner's 2026-12-01 launch sign-off ships 19 of 21 OMS switches ON: ops_go_live gate 2 WARNs on any switch ON in code (its
+    # "verify intentional switch overrides"), so this section reads ATTENTION, never VERIFIED, and names every switch that is on
     s4 = secs["execution_and_multi_venue_oms"]
-    assert s4["status"] == DDQ.STATUS_VERIFIED
+    assert s4["facts"]["oms_safety_gate_status"] == "WARN" and s4["facts"]["multi_venue_gate_status"] == "PASS"
+    assert s4["status"] == DDQ.STATUS_ATTENTION
     assert s4["facts"]["ccxt_total_venues"] == 110
     assert s4["facts"]["ccxt_active_vertical_count"] == 5
     assert s4["facts"]["intafaced_adapter_ready"] is True
-    assert s4["facts"]["oms_switches_default_on"] == []
+    on = s4["facts"]["oms_switches_default_on"]
+    assert len(on) == 19 and on == sorted(on) and not {"STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"} & set(on)
 
     # Section 5: Custody & Key Security
     s5 = secs["custody_and_key_security"]

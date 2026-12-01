@@ -28,7 +28,10 @@ def test_apex2_evidence_sizing_and_oms_switches_read_only(tmp_path):
 
     sw = A2.oms_switches(mainnet_dir=tmp_path / "state/mainnet", ideas_dir=tmp_path / "state/fund/paper_ideas")
     assert sw["total_count"] >= 20
-    assert sw["on_count"] == 0  # every audit switch ships OFF by default
+    oms_rows = [s for s in sw["switches"] if s["group"] == "oms_switches.py"]       # the owner's 2026-12-01 launch sign-off: all but two ON
+    assert oms_rows and all(s["on"] is (s["name"] not in {"STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"}) for s in oms_rows)
+    assert not any(s["on"] for s in sw["switches"] if s["group"] != "oms_switches.py")     # config, TARGETS_AT_CLOSE: still OFF here
+    assert sw["on_count"] == sum(s["on"] for s in oms_rows)
     names = {s["name"] for s in sw["switches"]}
     assert {"FRESH_MID", "EXIT_BAND", "TRANSFER_ADJUST", "CANONICAL_SPOT_ONLY", "TARGETS_AT_CLOSE"} <= names
     assert sw["paper_ideas"]["netted_pilot_twin"] is False

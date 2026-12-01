@@ -640,12 +640,14 @@ def test_live_repo_key_module_lanes_and_postures(live_report: Dict[str, object])
     assert mods["meme_jito_bot/meme_shadow_telemetry.mjs"]["armed_default_safe"] is True
 
 
-def test_live_repo_oms_switches_all_ship_off(live_report: Dict[str, object]):
+def test_live_repo_oms_switches_ship_in_the_owners_launch_posture(live_report: Dict[str, object]):
+    """Owner launch sign-off 2026-12-01: 19 of 21 ON, STAGGER_FULL_PASS and TESTNET_HALT_PER_ORDER OFF (arming stays separate)."""
     oms = live_report["repo_summary"]["oms_switches_status"]
     assert oms["present"] is True
     assert oms["total_count"] == 21
-    assert oms["enabled_count"] == 0
-    assert oms["all_ship_off"] is True
+    assert oms["enabled_count"] == 19
+    assert oms["disabled_switches"] == ["STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"]
+    assert oms["all_ship_off"] is False
 
 
 def test_live_repo_mev_launch_lock_verified(live_report: Dict[str, object]):

@@ -71,9 +71,10 @@ def test_a_trade_whose_funding_is_not_in_holds_its_day_back(tmp_path):
         f.mkdir()
         for c in coins:
             pd.DataFrame({"rate": 1e-5}, index=pd.date_range("2026-06-01", end, freq="1h")).to_parquet(f / f"{c}_funding.parquet")
-    a = es.score_breadth(hrs, now, start, store=tmp_path / "a", funding_root=full)
-    b = es.score_breadth(hrs, now, start, store=tmp_path / "b", funding_root=short)
-    c = es.score_breadth(hrs, now, start, store=tmp_path / "c", funding_root=tmp_path / "none")
+    own = tmp_path / "empty"                                                # no own funding copy: data/live_estate on this PC must not leak in
+    a = es.score_breadth(hrs, now, start, store=tmp_path / "a", funding_root=full, funding_own=own)
+    b = es.score_breadth(hrs, now, start, store=tmp_path / "b", funding_root=short, funding_own=own)
+    c = es.score_breadth(hrs, now, start, store=tmp_path / "c", funding_root=tmp_path / "none", funding_own=own)
     assert a["stored_days"] > b["stored_days"] > 0 and b["stored_through"] < "2026-10-20"
     stored_c = pd.read_parquet(tmp_path / "c" / "superatr_breadth_daily.parquet")["net"]
     assert c["stored_days"] < b["stored_days"] and (stored_c == 0).all()   # no funding at all: only days with no trade, never a trade at zero funding
@@ -81,7 +82,7 @@ def test_a_trade_whose_funding_is_not_in_holds_its_day_back(tmp_path):
     zero.mkdir()
     for x in coins:
         pd.DataFrame({"rate": 0.0}, index=pd.date_range("2026-06-01", now, freq="1h")).to_parquet(zero / f"{x}_funding.parquet")
-    z = es.score_breadth(hrs, now, start, store=tmp_path / "z", funding_root=zero)
+    z = es.score_breadth(hrs, now, start, store=tmp_path / "z", funding_root=zero, funding_own=own)
     assert z["stored_days"] == a["stored_days"] and z["total_net"] != a["total_net"]   # the funding is charged
 
 

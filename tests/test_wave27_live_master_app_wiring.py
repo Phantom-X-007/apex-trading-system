@@ -366,8 +366,8 @@ def test_data_intel_summary_snapshot_loads_all_boards_and_tracks_backwards_compa
     assert fleet["all_disarmed_ready"] is True
     assert tuple(b["bot_id"] for b in fleet["bots"]) == EXPECTED_11_BOTS
     assert set(fl["rust_hot_path"]["kernels"].keys()) == {"meme_shield", "jito_ev", "hl_alo"}
-    assert fl["operating_stance_summary"]["oms_switches_enabled"] == 0
-    assert fl["operating_stance_summary"]["oms_all_ship_off"] is True
+    assert fl["operating_stance_summary"]["oms_switches_enabled"] == 19          # the owner's 2026-12-01 launch sign-off: 19 of 21 ON
+    assert fl["operating_stance_summary"]["oms_all_ship_off"] is False
     assert fl["operating_stance_summary"]["hard_lines_all_enforced"] is True
 
     # 3) Live public venue recorders
