@@ -137,16 +137,100 @@ test("twins refuse floats, bools, strings and out-of-range integers (exact or re
 // 2. Optional Rust N-API loader: contract-gated routing, clean fallback
 // =============================================================================
 
-test("N-API loader: absent addon and APEX_RUST_CORE=0 keep the JS twins deciding", async () => {
-  resetNativeSpeedKernels();
-  const absent = await loadNativeSpeedKernels({ env: ENV0, force: true });
-  assert.equal(absent.source, "js");
-  assert.match(absent.reason, /not built/);
-  const off = await loadNativeSpeedKernels({ env: { ...ENV0, APEX_RUST_CORE: "0" }, importFn: async () => ({}), force: true });
-  assert.equal(off.source, "js");
-  assert.match(off.reason, /switched off/);
-  await assert.rejects(() => loadNativeSpeedKernels({ env: { SOL_JITO_LIVE_ARMED: "1" }, force: true }), LiveArmViolationError);
-  resetNativeSpeedKernels();
+test("N-API loader: absent addon, APEX_NAPI_DISABLE=1 and APEX_RUST_CORE=0 keep JS twins; live addon proves 84/84 parity", async () => {
+  try {
+    resetNativeSpeedKernels();
+    const absent = await loadNativeSpeedKernels({
+      env: ENV0,
+      specifiers: ["../rust/apex-napi/__nonexistent_addon__.mjs"],
+      force: true,
+    });
+    assert.equal(absent.source, "js");
+    assert.match(absent.reason, /not built/);
+
+    const unloaded = await loadNativeSpeedKernels({
+      env: ENV0,
+      importFn: async () => ({
+        nativeLoaded: false,
+        loadReason: "binary missing",
+        speed_stack_contract: () => speedStackContract(),
+        solana_amm_contract: () => solanaAmmContract(),
+      }),
+      force: true,
+    });
+    assert.equal(unloaded.source, "js");
+    assert.match(unloaded.reason, /not built/);
+
+    const disabled = await loadNativeSpeedKernels({ env: { ...ENV0, APEX_NAPI_DISABLE: "1" }, importFn: async () => ({}), force: true });
+    assert.equal(disabled.source, "js");
+    assert.match(disabled.reason, /disabled/);
+
+    const off = await loadNativeSpeedKernels({ env: { ...ENV0, APEX_RUST_CORE: "0" }, importFn: async () => ({}), force: true });
+    assert.equal(off.source, "js");
+    assert.match(off.reason, /switched off/);
+
+    await assert.rejects(() => loadNativeSpeedKernels({ env: { SOL_JITO_LIVE_ARMED: "1" }, force: true }), LiveArmViolationError);
+
+    // Exercise the real auto-discovered rust/apex-napi/index.mjs with crossCheck: true!
+    const live = await loadNativeSpeedKernels({ env: { ...ENV0, APEX_NAPI_DISABLE: process.env.APEX_NAPI_DISABLE, APEX_RUST_CORE: process.env.APEX_RUST_CORE }, crossCheck: true, force: true });
+    if (live.source === "native") {
+      assert.equal(live.nativeLoaded, true);
+      assert.equal(live.families.speed_stack, true);
+      assert.equal(live.families.solana_amm, true);
+      for (const k of Object.keys(live.kernels)) {
+        assert.equal(live.kernels[k], "native", `expected ${k} to route natively`);
+      }
+      let okVectors = 0;
+      let total = 0;
+      for (const [kind, fn] of [
+        ["cpmm", (a) => solanaCpmmQuote(a.amountIn, a)],
+        ["clmm", (a) => solanaClmmQuote(a.amountIn, a)],
+        ["dlmm", (a) => solanaDlmmQuote(a.amountIn, a)],
+        ["prescreen", (a) => solanaCyclePrescreen(a.hops)],
+        ["borrow", (a) => solanaOptimalCycleBorrow(a)],
+      ]) {
+        for (const c of FIXTURE[kind]) {
+          const args = dec(c.args);
+          if (c.ok) {
+            const out = fn(args);
+            assert.equal(out.impl, "native", `${kind} should execute natively`);
+            assert.equal(out.parityChecked, true);
+            assert.equal(strip(out), want(c.out));
+            okVectors++;
+          } else {
+            assert.throws(() => fn(args), SpeedKernelRefusal);
+          }
+          total++;
+        }
+      }
+      const I128_MIN = -(1n << 127n);
+      const I128_MAX = (1n << 127n) - 1n;
+      for (const c of FIXTURE.jito) {
+        const [g, t, p, b, m] = dec(c.args);
+        const r = evalJitoEvLamports({ grossEdgeLamports: g, jitoTipLamports: t, priorityFeeLamports: p, baseFeeLamports: b, minNetLamports: m });
+        assert.equal(r.passed, c.passed);
+        assert.equal(r.netLamports.toString(), c.net);
+        const inI128 = [g, t, p, b, m].every((v) => v >= I128_MIN && v <= I128_MAX);
+        if (inI128 && t >= 0n && p >= 0n && b >= 0n && m >= 0n) {
+          assert.equal(r.impl, "native");
+          assert.equal(r.parityChecked, true);
+          okVectors++;
+        } else {
+          assert.equal(r.impl, "js");
+          assert.equal(r.invalid, true);
+        }
+        total++;
+      }
+      assert.equal(total, 84);
+      const st = nativeSpeedStatus();
+      assert.equal(st.stats.parityMismatches, 0);
+      assert.equal(st.stats.nativeCalls, okVectors);
+    } else {
+      assert.equal(live.nativeLoaded, false);
+    }
+  } finally {
+    resetNativeSpeedKernels();
+  }
 });
 
 test("N-API loader: verified contract routes to native; stale contract, throws and parity mismatches fall back to JS", async () => {

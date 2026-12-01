@@ -70,6 +70,9 @@ import {
 } from "../../oev_bid_engine.mjs";
 
 import {
+  MC_MAX_SQRT_PRICE_X96,
+  MC_MIN_SQRT_PRICE_X96,
+  MULTICHAIN_AMM_CONTRACT,
   SCHEMA as RUNNER_SCHEMA,
   UNIV4_HOOK_PERMISSION_BITS,
   appendRotatedEvent,
@@ -81,6 +84,7 @@ import {
   decodeUniV4HookAddressFlags,
   hydrateUniV4OpportunitiesFromMulticall,
   main as runMain,
+  quoteEvmV3V4ExactTwin,
   runScanOnce,
   scanMultiHopUniV4FluidCycles,
   validateWsUrl,
@@ -1278,6 +1282,161 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
     assert.ok(nativeCalls >= 2);
     assert.ok(scan.rustQuoteStats.nativeCalls >= 1);
     assert.ok(scan.rustQuoteStats.fallbacks >= 1, "throwing native hook must fall back fail-closed to BigInt JS");
+  });
+
+  test("auto-loads rust/apex-napi mc_evm_v3_v4_quote with 0 bit-level mismatches vs exact JS twin and honors disable switches", () => {
+    const Q96 = 1n << 96n;
+    const pools = [
+      {
+        label: "multi_tick_zero_for_one_hook_fee",
+        amountIn: 10n ** 20n,
+        pool: {
+          sqrt_price_x96: Q96 * 2n,
+          liquidity: 10n ** 21n,
+          ticks: [
+            [(Q96 * 195n) / 100n, 3n * 10n ** 20n],
+            [(Q96 * 190n) / 100n, -(10n ** 20n)],
+          ],
+          zero_for_one: true,
+          fee_ppm: 3_000n,
+          hook_fee_ppm: 500n,
+          sqrt_price_limit_x96: MC_MIN_SQRT_PRICE_X96,
+        },
+      },
+      {
+        label: "one_for_zero_u128",
+        amountIn: 5n * 10n ** 19n,
+        pool: {
+          sqrt_price_x96: Q96,
+          liquidity: 5n * 10n ** 21n,
+          ticks: [[(Q96 * 105n) / 100n, 10n ** 21n]],
+          zero_for_one: false,
+          fee_ppm: 500n,
+          hook_fee_ppm: 0n,
+          sqrt_price_limit_x96: MC_MAX_SQRT_PRICE_X96,
+        },
+      },
+      {
+        label: "zero_liquidity_gap_cross",
+        amountIn: 10n ** 18n,
+        pool: {
+          sqrt_price_x96: Q96 * 2n,
+          liquidity: 0n,
+          ticks: [[(Q96 * 18n) / 10n, -(5n * 10n ** 20n)]],
+          zero_for_one: true,
+          fee_ppm: 3_000n,
+          hook_fee_ppm: 0n,
+          sqrt_price_limit_x96: MC_MIN_SQRT_PRICE_X96,
+        },
+      },
+    ];
+
+    const autoHook = createEvmV3V4QuoteHook({
+      env: { UNIV4_FLUID_LIVE_ARMED: "0", APEX_NAPI_DISABLE: process.env.APEX_NAPI_DISABLE, APEX_RUST_CORE: process.env.APEX_RUST_CORE },
+    });
+    const disabledHook = createEvmV3V4QuoteHook({ env: { UNIV4_FLUID_LIVE_ARMED: "0", APEX_NAPI_DISABLE: "1" } });
+    const rustCoreOffHook = createEvmV3V4QuoteHook({ env: { UNIV4_FLUID_LIVE_ARMED: "0", APEX_RUST_CORE: "0" } });
+    assert.equal(disabledHook.nativeLoaded, false);
+    assert.equal(rustCoreOffHook.nativeLoaded, false);
+
+    // Contract mismatch and nativeLoaded:false refuse fail-closed
+    const staleHook = createEvmV3V4QuoteHook({
+      nativeAddon: {
+        nativeLoaded: true,
+        multichain_amm_contract: () => "multichain_amm/999;STALE",
+        mc_evm_v3_v4_quote: () => ({}),
+      },
+      env: { UNIV4_FLUID_LIVE_ARMED: "0" },
+    });
+    assert.equal(staleHook.nativeLoaded, false);
+    const unloadedHook = createEvmV3V4QuoteHook({
+      nativeAddon: {
+        nativeLoaded: false,
+        multichain_amm_contract: () => MULTICHAIN_AMM_CONTRACT,
+        mc_evm_v3_v4_quote: () => ({}),
+      },
+      env: { UNIV4_FLUID_LIVE_ARMED: "0" },
+    });
+    assert.equal(unloadedHook.nativeLoaded, false);
+
+    for (const { label, amountIn, pool } of pools) {
+      const qAuto = autoHook.quotePool(amountIn, pool);
+      const qDis = disabledHook.quotePool(amountIn, pool);
+      const qTwin = quoteEvmV3V4ExactTwin(amountIn, pool);
+      if (autoHook.nativeLoaded) {
+        assert.equal(qAuto.engine, "rust_napi", `${label} must run on compiled rust_napi`);
+      } else {
+        assert.equal(qAuto.engine, "bigint_js_exact");
+      }
+      assert.equal(qDis.engine, "bigint_js_exact");
+      assert.equal(qAuto.amountInUsed, qTwin.amount_in_used, `${label}: amountInUsed`);
+      assert.equal(qAuto.fee, qTwin.fee, `${label}: fee`);
+      assert.equal(qAuto.hookFee, qTwin.hook_fee, `${label}: hookFee`);
+      assert.equal(qAuto.amountOut, qTwin.amount_out, `${label}: amountOut`);
+      assert.equal(qAuto.sqrtPriceEndX96, qTwin.sqrt_price_end_x96, `${label}: sqrtPriceEndX96`);
+      assert.equal(qAuto.liquidityEnd, qTwin.liquidity_end, `${label}: liquidityEnd`);
+      assert.equal(qAuto.ticksCrossed, Number(qTwin.ticks_crossed), `${label}: ticksCrossed`);
+      assert.equal(qAuto.exhausted, qTwin.exhausted, `${label}: exhausted`);
+      assert.equal(qDis.amountOut, qAuto.amountOut, `${label}: disabled parity`);
+    }
+
+    // End-to-end multi-hop cycle scan produces bit-identical output across native vs disabled
+    const q96Route = {
+      id: "r-q96-parity",
+      inputWad: 10n ** 19n,
+      gasCostWad: 0n,
+      timestampMs: Number(SAMPLE_NOW_MS),
+      optionsByHop: [
+        [
+          {
+            poolId: "pool-q96-leg1",
+            venue: "univ4",
+            tokenIn: "USDC",
+            tokenOut: "WETH",
+            spotPriceWad: 4n * WAD,
+            sqrtPriceX96: Q96 * 2n,
+            liquidity: 10n ** 22n,
+            poolLiquidityInWad: 10n ** 22n,
+            zeroForOne: true,
+            feePpm: 500n,
+            hookFeePpm: 100n,
+            stateHash: "aa".repeat(32),
+          },
+        ],
+        [
+          {
+            poolId: "pool-q96-leg2",
+            venue: "univ4",
+            tokenIn: "WETH",
+            tokenOut: "USDC",
+            spotPriceWad: WAD / 2n,
+            sqrtPriceX96: (Q96 * 19n) / 10n,
+            liquidity: 10n ** 22n,
+            poolLiquidityInWad: 10n ** 22n,
+            zeroForOne: false,
+            feePpm: 500n,
+            hookFeePpm: 0n,
+            stateHash: "bb".repeat(32),
+          },
+        ],
+      ],
+    };
+    const scanAuto = scanMultiHopUniV4FluidCycles({
+      routes: [q96Route],
+      nowMs: Number(SAMPLE_NOW_MS),
+      env: { UNIV4_FLUID_LIVE_ARMED: "0", APEX_NAPI_DISABLE: process.env.APEX_NAPI_DISABLE, APEX_RUST_CORE: process.env.APEX_RUST_CORE },
+    });
+    const scanDis = scanMultiHopUniV4FluidCycles({
+      routes: [q96Route],
+      nowMs: Number(SAMPLE_NOW_MS),
+      env: { UNIV4_FLUID_LIVE_ARMED: "0", APEX_NAPI_DISABLE: "1" },
+    });
+    assert.equal(scanAuto.executableCount, scanDis.executableCount);
+    assert.equal(scanAuto.results[0].expectedOutWad, scanDis.results[0].expectedOutWad);
+    assert.equal(scanAuto.results[0].netProfitWad, scanDis.results[0].netProfitWad);
+    if (autoHook.nativeLoaded) {
+      assert.ok(scanAuto.rustQuoteStats.nativeCalls >= 2);
+    }
   });
 
   test("validates WS URLs, enforces disarmed guard, and triggers continuous runner on WS newHeads", async () => {

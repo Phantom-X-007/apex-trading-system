@@ -296,11 +296,306 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
   };
 }
 
+export const NATIVE_ADDON_SPECIFIERS = Object.freeze(["../rust/apex-napi/index.mjs"]);
+export const NATIVE_DISABLE_SWITCH = "APEX_NAPI_DISABLE";
+export const RUST_CORE_SWITCH = "APEX_RUST_CORE";
+export const MC_Q96_SHIFT = 96n;
+export const MC_MIN_SQRT_PRICE_X96 = 4_295_128_739n;
+export const MC_MAX_SQRT_PRICE_X96 = 170_141_183_460_469_231_731_687_303_715_884_105_727n;
+export const MC_MAX_TICKS = 1_024;
+export const MULTICHAIN_AMM_CONTRACT_VERSION = 2;
+export const MULTICHAIN_AMM_CONTRACT = [
+  `multichain_amm/${MULTICHAIN_AMM_CONTRACT_VERSION}`,
+  "MC_Q64_SHIFT=64",
+  "MC_Q96_SHIFT=96",
+  "MC_MIN_SQRT_PRICE_X96=4295128739",
+  "MC_MAX_SQRT_PRICE_X96=170141183460469231731687303715884105727",
+  "MC_FEE_PPM_DENOM=1000000",
+  "MC_MIN_COINS=2",
+  "MC_MAX_COINS=4",
+  "MC_CURVE_A_PRECISION=100",
+  "MC_CURVE_MAX_A_PRECISE=100000000",
+  "MC_CURVE_MAX_ITERATIONS=255",
+  "MC_CURVE_MAX_OFFPEG_MULTIPLIER_PPM=100000000",
+  "MC_WOOFI_SCALE=1000000000000000000",
+  "MC_WOOFI_FEE_RATE_DENOM=100000",
+  "MC_MAX_TICKS=1024",
+  "MC_MAX_LEVELS=1024",
+  "MC_MIN_HOPS=2",
+  "MC_MAX_HOPS=4",
+  "MC_GOLDEN_NUM=618033988749",
+  "MC_GOLDEN_DEN=1000000000000",
+  "MC_SEARCH_BRUTE_WIDTH=4",
+].join(";");
+
+const MC_Q96_MASK = (1n << MC_Q96_SHIFT) - 1n;
+const I128_MIN = -(1n << 127n);
+const I128_MAX = (1n << 127n) - 1n;
+
+function ceilDivPos(a, d) {
+  if (a === 0n) return 0n;
+  return (a + d - 1n) / d;
+}
+
+function toStrictU128Val(v, label) {
+  let n;
+  if (typeof v === "bigint") n = v;
+  else if (typeof v === "string" && /^\d{1,40}$/.test(v.trim())) n = BigInt(v.trim());
+  else if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0) n = BigInt(v);
+  else throw new RangeError(`invalid u128 ${label}`);
+  if (n < 0n || n > MAX_UINT128) throw new RangeError(`${label} out of u128 range`);
+  return n;
+}
+
+function toStrictI128Val(v, label) {
+  let n;
+  if (typeof v === "bigint") n = v;
+  else if (typeof v === "string" && /^-?\d{1,40}$/.test(v.trim())) n = BigInt(v.trim());
+  else if (typeof v === "number" && Number.isSafeInteger(v)) n = BigInt(v);
+  else throw new RangeError(`invalid i128 ${label}`);
+  if (n < I128_MIN || n > I128_MAX) throw new RangeError(`${label} out of i128 range`);
+  return n;
+}
+
+function sqrtX96InRange(v) {
+  return v >= MC_MIN_SQRT_PRICE_X96 && v <= MC_MAX_SQRT_PRICE_X96;
+}
+
+/** Exact nested Q64.96 token0 delta matching `rust/apex-core/src/multichain_amm.rs::delta_0_x96`. */
+function delta0X96(lo, hi, liquidity, roundUp) {
+  if (lo === hi) return 0n;
+  const num = (liquidity * (hi - lo)) << MC_Q96_SHIFT;
+  const y = roundUp ? ceilDivPos(num, hi) : num / hi;
+  const q = roundUp ? ceilDivPos(y, lo) : y / lo;
+  if (q > MAX_UINT128) return null;
+  return q;
+}
+
+/** Exact Q64.96 token1 delta matching `rust/apex-core/src/multichain_amm.rs::delta_1_x96`. */
+function delta1X96(lo, hi, liquidity, roundUp) {
+  if (lo === hi) return 0n;
+  const n = liquidity * (hi - lo);
+  const q = n >> MC_Q96_SHIFT;
+  const out = roundUp && (n & MC_Q96_MASK) !== 0n ? q + 1n : q;
+  if (out > MAX_UINT128) return null;
+  return out;
+}
+
+/** Exact Q64.96 next sqrt price matching `rust/apex-core/src/multichain_amm.rs::next_sqrt_x96_from_input`. */
+function nextSqrtX96FromInput(s, liquidity, amount, zeroForOne) {
+  if (amount === 0n) return s;
+  if (zeroForOne) {
+    const l96 = liquidity << MC_Q96_SHIFT;
+    const num = l96 * s;
+    const den = l96 + amount * s;
+    const nxt = ceilDivPos(num, den);
+    return nxt <= MAX_UINT128 ? nxt : null;
+  }
+  const nxt = s + ((amount << MC_Q96_SHIFT) / liquidity);
+  return nxt <= MAX_UINT128 ? nxt : null;
+}
+
+function normalizeEvmTicks(rawTicks) {
+  if (!Array.isArray(rawTicks) || rawTicks.length > MC_MAX_TICKS) {
+    throw new RangeError("ticks must be an array of at most 1024 entries");
+  }
+  return rawTicks.map((t, i) => {
+    if (Array.isArray(t) && t.length === 2) {
+      return [toStrictU128Val(t[0], `ticks[${i}][0]`), toStrictI128Val(t[1], `ticks[${i}][1]`)];
+    }
+    if (t && typeof t === "object") {
+      return [
+        toStrictU128Val(t.sqrt_price_x96 ?? t.sqrtPriceX96, `ticks[${i}].sqrt_price_x96`),
+        toStrictI128Val(t.liquidity_net ?? t.liquidityNet, `ticks[${i}].liquidity_net`),
+      ];
+    }
+    throw new RangeError(`invalid EVM tick at index ${i}`);
+  });
+}
+
+/**
+ * Exact bit-for-bit JS BigInt twin of `rust/apex-napi::mc_evm_v3_v4_quote`
+ * (`rust/apex-core/src/multichain_amm.rs::evm_v3_v4_quote`).
+ */
+export function quoteEvmV3V4ExactTwin(amountIn, rawPool) {
+  const amt = toStrictU128Val(amountIn, "amount_in");
+  if (!rawPool || typeof rawPool !== "object") {
+    throw new RangeError("EVM V3/V4 pool must be an object");
+  }
+  const s0 = toStrictU128Val(rawPool.sqrt_price_x96 ?? rawPool.sqrtPriceX96, "sqrt_price_x96");
+  const liq0 = toStrictU128Val(rawPool.liquidity, "liquidity");
+  const zeroForOne = rawPool.zero_for_one ?? rawPool.zeroForOne;
+  if (typeof zeroForOne !== "boolean") throw new RangeError("zero_for_one must be a boolean");
+  const feePpm = toStrictU128Val(rawPool.fee_ppm ?? rawPool.feePpm, "fee_ppm");
+  const hookFeePpm = toStrictU128Val(rawPool.hook_fee_ppm ?? rawPool.hookFeePpm ?? 0n, "hook_fee_ppm");
+  const limitRaw = rawPool.sqrt_price_limit_x96 ?? rawPool.sqrtPriceLimitX96;
+  const limit = toStrictU128Val(limitRaw, "sqrt_price_limit_x96");
+  const ticks = normalizeEvmTicks(rawPool.ticks ?? []);
+
+  if (!sqrtX96InRange(s0)) throw new RangeError("sqrt_price_x96 out of range");
+  if (!sqrtX96InRange(limit) || (zeroForOne ? limit >= s0 : limit <= s0)) {
+    throw new RangeError("sqrt_price_limit_x96 must lie in range, beyond sqrt_price_x96 in the swap's direction");
+  }
+  const totalFeePpm = feePpm + hookFeePpm;
+  if (totalFeePpm >= MC_FEE_PPM) {
+    throw new RangeError("total fee (fee_ppm + hook_fee_ppm) must be below 1,000,000");
+  }
+  let prev = s0;
+  for (let idx = 0; idx < ticks.length; idx += 1) {
+    const v = ticks[idx][0];
+    if (!sqrtX96InRange(v)) throw new RangeError("tick sqrt_price_x96 out of range");
+    const ordered = zeroForOne ? (idx === 0 ? v <= prev : v < prev) : v > prev;
+    if (!ordered) throw new RangeError("ticks must run strictly in the swap's direction from sqrt_price_x96");
+    prev = v;
+  }
+
+  let s = s0;
+  let liquidity = liq0;
+  let remaining = amt;
+  let used = 0n;
+  let feeTotal = 0n;
+  let hookFeeTotal = 0n;
+  let outTotal = 0n;
+  let i = 0;
+
+  while (remaining > 0n && s !== limit) {
+    const tick =
+      i < ticks.length && (zeroForOne ? ticks[i][0] >= limit : ticks[i][0] <= limit)
+        ? ticks[i]
+        : null;
+    const target = tick === null ? limit : tick[0];
+    if (target !== s && liquidity === 0n) {
+      if (tick === null) throw new RangeError("zero liquidity where input remains");
+      s = target;
+    } else if (target !== s) {
+      const lessFee = (remaining * (MC_FEE_PPM - totalFeePpm)) / MC_FEE_PPM;
+      const toTarget = zeroForOne
+        ? delta0X96(target, s, liquidity, true)
+        : delta1X96(s, target, liquidity, true);
+      const reached = toTarget !== null && toTarget <= lessFee;
+      const next = reached
+        ? target
+        : nextSqrtX96FromInput(s, liquidity, lessFee, zeroForOne);
+      const loBound = s < target ? s : target;
+      const hiBound = s > target ? s : target;
+      if (next === null || next < loBound || next > hiBound) {
+        throw new RangeError("internal: a proved invariant failed");
+      }
+      const stepIn = reached
+        ? toTarget
+        : zeroForOne
+          ? delta0X96(next, s, liquidity, true)
+          : delta1X96(s, next, liquidity, true);
+      if (stepIn === null || stepIn > remaining) {
+        throw new RangeError("internal: a proved invariant failed");
+      }
+      const stepOut = zeroForOne
+        ? delta1X96(next, s, liquidity, false)
+        : delta0X96(s, next, liquidity, false);
+      if (stepOut === null) throw new RangeError("overflow: a value does not fit its integer type");
+      const stepFee =
+        next !== target
+          ? remaining - stepIn
+          : ceilDivPos(stepIn * totalFeePpm, MC_FEE_PPM - totalFeePpm);
+      if (stepIn + stepFee > remaining) {
+        throw new RangeError("internal: a proved invariant failed");
+      }
+      let stepHookFee = 0n;
+      if (hookFeePpm > 0n && stepFee > 0n) {
+        const hf = ceilDivPos(stepFee * hookFeePpm, totalFeePpm);
+        stepHookFee = hf < stepFee ? hf : stepFee;
+      }
+      const spent = stepIn + stepFee;
+      remaining -= spent;
+      used += spent;
+      feeTotal += stepFee;
+      hookFeeTotal += stepHookFee;
+      outTotal += stepOut;
+      if (outTotal > MAX_UINT128) throw new RangeError("overflow: a value does not fit its integer type");
+      s = next;
+    }
+    if (tick !== null && s === target) {
+      const net = tick[1];
+      liquidity = zeroForOne ? liquidity - net : liquidity + net;
+      if (liquidity < 0n || liquidity > MAX_UINT128) {
+        throw new RangeError("crossing a tick drives liquidity out of range");
+      }
+      i += 1;
+    }
+  }
+
+  return {
+    amount_in_used: used,
+    fee: feeTotal,
+    hook_fee: hookFeeTotal,
+    amount_out: outTotal,
+    sqrt_price_end_x96: s,
+    liquidity_end: liquidity,
+    ticks_crossed: BigInt(i),
+    exhausted: remaining > 0n,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Auto-Loaded `rust/apex-napi/index.mjs` Fail-Closed Bridge Cache
+// -----------------------------------------------------------------------------
+
+let autoApexNapiBridge = null;
+let autoApexNapiReason = "native addon not probed";
+
+function verifyEvmAddonContract(mod, { requireNativeLoaded = false } = {}) {
+  if (!mod || typeof mod !== "object") return { ok: false, reason: "addon must be an object", verifiedContract: false };
+  if (requireNativeLoaded ? mod.nativeLoaded !== true : "nativeLoaded" in mod && mod.nativeLoaded !== true) {
+    return { ok: false, reason: `native binary not loaded (${String(mod.loadReason ?? "unavailable")})`, verifiedContract: false };
+  }
+  const hasFn = typeof mod.mc_evm_v3_v4_quote === "function" || typeof mod.mcEvmV3V4Quote === "function";
+  if (!hasFn) return { ok: false, reason: "missing mc_evm_v3_v4_quote export", verifiedContract: false };
+  if (typeof mod.multichain_amm_contract === "function") {
+    let actual = null;
+    try {
+      actual = String(mod.multichain_amm_contract());
+    } catch {
+      actual = null;
+    }
+    if (actual !== MULTICHAIN_AMM_CONTRACT) {
+      return { ok: false, reason: "multichain_amm_contract mismatch (stale native binary)", verifiedContract: false };
+    }
+    return { ok: true, reason: "native addon contract verified", verifiedContract: true };
+  }
+  if (requireNativeLoaded) {
+    return { ok: false, reason: "missing multichain_amm_contract export", verifiedContract: false };
+  }
+  return { ok: true, reason: "custom native addon injected", verifiedContract: false };
+}
+
+if (!process.env.UNIV4_FLUID_LIVE_ARMED || process.env.UNIV4_FLUID_LIVE_ARMED === "0") {
+  try {
+    const napiUrl = new URL(NATIVE_ADDON_SPECIFIERS[0], import.meta.url);
+    if (fs.existsSync(fileURLToPath(napiUrl))) {
+      const mod = await import(napiUrl.href);
+      const check = verifyEvmAddonContract(mod, { requireNativeLoaded: true });
+      if (check.ok) {
+        autoApexNapiBridge = mod;
+        autoApexNapiReason = check.reason;
+      } else {
+        autoApexNapiBridge = null;
+        autoApexNapiReason = check.reason;
+      }
+    } else {
+      autoApexNapiReason = "native addon not built (rust/apex-napi absent)";
+    }
+  } catch (err) {
+    autoApexNapiBridge = null;
+    autoApexNapiReason = errText(err, 120);
+  }
+}
+
 /**
  * Optional Rust N-API `mc_evm_v3_v4_quote` hook matching `rust/apex-core/src/multichain_amm.rs`.
- * Loads a local N-API binary via Node built-in `createRequire` ONLY when `nativeAddon` or
- * `addonPath` / `UNIV4_FLUID_RUST_NAPI_PATH` is explicitly configured; fails closed and falls
- * back automatically to exact BigInt JS `defaultUniV4FluidHopQuote`.
+ * Auto-discovers `../rust/apex-napi/index.mjs` (honoring `APEX_NAPI_DISABLE=1` and `APEX_RUST_CORE=0`,
+ * verifying `nativeLoaded === true` and `MULTICHAIN_AMM_CONTRACT` parity verbatim) and fails closed
+ * cleanly to exact BigInt JS (`quoteEvmV3V4ExactTwin` for Q64.96 pools, `defaultUniV4FluidHopQuote`
+ * for non-Q96 / fallback hops). Zero external npm dependencies.
  */
 export function createEvmV3V4QuoteHook({
   nativeAddon = null,
@@ -308,18 +603,52 @@ export function createEvmV3V4QuoteHook({
   env = process.env,
 } = {}) {
   enforceDisarmedMode(env);
-  let loadedAddon = nativeAddon;
+  const disabledByEnv = env?.[NATIVE_DISABLE_SWITCH] === "1" || env?.[RUST_CORE_SWITCH] === "0";
+  let loadedAddon = null;
   let loadError = null;
+  let loadReason = "exact JS twin decides";
+  let isContractVerifiedNative = false;
   const resolvedPath = addonPath || env?.UNIV4_FLUID_RUST_NAPI_PATH || null;
 
-  if (!loadedAddon && resolvedPath) {
+  if (nativeAddon) {
+    const check = verifyEvmAddonContract(nativeAddon, { requireNativeLoaded: false });
+    if (check.ok) {
+      loadedAddon = nativeAddon;
+      loadReason = check.reason;
+      isContractVerifiedNative = check.verifiedContract;
+    } else {
+      loadError = check.reason;
+      loadReason = check.reason;
+    }
+  } else if (disabledByEnv) {
+    loadReason =
+      env?.[NATIVE_DISABLE_SWITCH] === "1"
+        ? `disabled (${NATIVE_DISABLE_SWITCH}=1): exact JS twin decides`
+        : `switched off (${RUST_CORE_SWITCH}=0): exact JS twin decides`;
+  } else if (resolvedPath) {
     try {
       const req = createRequire(import.meta.url);
-      loadedAddon = req(path.resolve(String(resolvedPath)));
+      const loaded = req(path.resolve(String(resolvedPath)));
+      const check = verifyEvmAddonContract(loaded, { requireNativeLoaded: false });
+      if (check.ok) {
+        loadedAddon = loaded;
+        loadReason = check.reason;
+        isContractVerifiedNative = check.verifiedContract;
+      } else {
+        loadError = check.reason;
+        loadReason = check.reason;
+      }
     } catch (err) {
       loadError = errText(err, 160);
+      loadReason = loadError;
       loadedAddon = null;
     }
+  } else if (autoApexNapiBridge) {
+    loadedAddon = autoApexNapiBridge;
+    loadReason = autoApexNapiReason;
+    isContractVerifiedNative = true;
+  } else {
+    loadReason = autoApexNapiReason;
   }
 
   const nativeFn =
@@ -330,6 +659,7 @@ export function createEvmV3V4QuoteHook({
         : null;
 
   let nativeCalls = 0;
+  let twinCalls = 0;
   let fallbacks = 0;
 
   function toBigIntStrict(v) {
@@ -339,41 +669,185 @@ export function createEvmV3V4QuoteHook({
     return null;
   }
 
+  function parseNativeEvmQuote(out) {
+    if (Array.isArray(out) && out.length >= 8) {
+      const amountInUsed = toBigIntStrict(out[0]);
+      const fee = toBigIntStrict(out[1]);
+      const hookFee = toBigIntStrict(out[2]);
+      const amountOut = toBigIntStrict(out[3]);
+      const sqrtPriceEndX96 = toBigIntStrict(out[4]);
+      const liquidityEnd = toBigIntStrict(out[5]);
+      const ticksCrossed = toBigIntStrict(out[6]);
+      if (
+        amountInUsed !== null &&
+        fee !== null &&
+        hookFee !== null &&
+        amountOut !== null &&
+        sqrtPriceEndX96 !== null &&
+        liquidityEnd !== null &&
+        ticksCrossed !== null
+      ) {
+        return {
+          amountInUsed,
+          fee,
+          hookFee,
+          amountOut,
+          sqrtPriceEndX96,
+          liquidityEnd,
+          ticksCrossed: Number(ticksCrossed),
+          exhausted: Boolean(out[7]),
+          engine: "rust_napi",
+        };
+      }
+      return null;
+    }
+    if (out && typeof out === "object") {
+      const amountInUsed = toBigIntStrict(out.amount_in_used ?? out.amountInUsed);
+      const fee = toBigIntStrict(out.fee);
+      const hookFee = toBigIntStrict(out.hook_fee ?? out.hookFee ?? 0n);
+      const amountOut = toBigIntStrict(out.amount_out ?? out.amountOut);
+      const sqrtPriceEndX96 = toBigIntStrict(out.sqrt_price_end_x96 ?? out.sqrtPriceEndX96);
+      const liquidityEnd = toBigIntStrict(out.liquidity_end ?? out.liquidityEnd);
+      const ticksCrossed = toBigIntStrict(out.ticks_crossed ?? out.ticksCrossed ?? 0n);
+      if (
+        amountInUsed !== null &&
+        fee !== null &&
+        hookFee !== null &&
+        amountOut !== null &&
+        sqrtPriceEndX96 !== null &&
+        liquidityEnd !== null &&
+        ticksCrossed !== null
+      ) {
+        return {
+          amountInUsed,
+          fee,
+          hookFee,
+          amountOut,
+          sqrtPriceEndX96,
+          liquidityEnd,
+          ticksCrossed: Number(ticksCrossed),
+          exhausted: Boolean(out.exhausted),
+          engine: "rust_napi",
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Direct `mc_evm_v3_v4_quote(amountIn, pool)` wrapper executing on compiled Rust N-API when loaded,
+   * otherwise on bit-exact JS BigInt twin `quoteEvmV3V4ExactTwin` (0 bit-level mismatches).
+   */
+  function quotePool(amountIn, rawPool) {
+    const amt = toStrictU128Val(amountIn, "amount_in");
+    const zeroForOne = Boolean(rawPool.zero_for_one ?? rawPool.zeroForOne);
+    const sqrtP = toStrictU128Val(rawPool.sqrt_price_x96 ?? rawPool.sqrtPriceX96, "sqrt_price_x96");
+    const liq = toStrictU128Val(rawPool.liquidity, "liquidity");
+    const feePpm = toStrictU128Val(rawPool.fee_ppm ?? rawPool.feePpm, "fee_ppm");
+    const hookFeePpm = toStrictU128Val(rawPool.hook_fee_ppm ?? rawPool.hookFeePpm ?? 0n, "hook_fee_ppm");
+    const rawLimit = rawPool.sqrt_price_limit_x96 ?? rawPool.sqrtPriceLimitX96;
+    const limit =
+      rawLimit !== undefined && rawLimit !== null && BigInt(rawLimit) > 0n
+        ? toStrictU128Val(rawLimit, "sqrt_price_limit_x96")
+        : zeroForOne
+          ? MC_MIN_SQRT_PRICE_X96
+          : MC_MAX_SQRT_PRICE_X96;
+    const ticks = normalizeEvmTicks(rawPool.ticks ?? []);
+    const poolObj = {
+      sqrt_price_x96: sqrtP,
+      liquidity: liq,
+      ticks,
+      zero_for_one: zeroForOne,
+      fee_ppm: feePpm,
+      hook_fee_ppm: hookFeePpm,
+      sqrt_price_limit_x96: limit,
+    };
+
+    if (nativeFn !== null) {
+      const out = nativeFn(amt, poolObj);
+      const parsed = parseNativeEvmQuote(out);
+      if (parsed !== null) {
+        nativeCalls += 1;
+        return parsed;
+      }
+    }
+
+    twinCalls += 1;
+    const t = quoteEvmV3V4ExactTwin(amt, poolObj);
+    return {
+      amountInUsed: t.amount_in_used,
+      fee: t.fee,
+      hookFee: t.hook_fee,
+      amountOut: t.amount_out,
+      sqrtPriceEndX96: t.sqrt_price_end_x96,
+      liquidityEnd: t.liquidity_end,
+      ticksCrossed: Number(t.ticks_crossed),
+      exhausted: t.exhausted,
+      engine: "bigint_js_exact",
+    };
+  }
+
   function quoteHop(hop, amountInWad) {
     const amt = toStrictBigInt(amountInWad, "amountInWad", { min: 1n });
     const venue = String(hop?.venue || "univ4").toLowerCase();
-    const canTryNative =
-      nativeFn !== null &&
+    const isQ96Hop =
       (venue === "univ4" || venue === "univ3") &&
       hop?.sqrtPriceX96 !== undefined &&
       hop?.sqrtPriceX96 !== null &&
       amt <= MAX_UINT128;
 
-    if (canTryNative) {
+    if (isQ96Hop) {
       try {
         const sqrtP = toStrictBigInt(hop.sqrtPriceX96, "hop.sqrtPriceX96", { min: 1n });
         const liq = toStrictBigInt(hop.liquidity ?? hop.poolLiquidityInWad ?? 0n, "hop.liquidity", { min: 0n });
-        if (sqrtP <= MAX_UINT128 && liq > 0n && liq <= MAX_UINT128) {
-          const feePpm = Number(resolveUniV4FluidEffectiveFeePpm(hop));
-          const hookFeePpm = Number(hop.hookFeePpm ?? 0n);
-          const ticks = Array.isArray(hop.ticks) ? hop.ticks : [];
-          const poolInput = {
-            sqrtPriceX96: sqrtP.toString(),
-            liquidity: liq.toString(),
+        if (sqrtX96InRange(sqrtP) && liq > 0n && liq <= MAX_UINT128) {
+          const feePpm = resolveUniV4FluidEffectiveFeePpm(hop);
+          const hookFeePpm = toStrictBigInt(hop.hookFeePpm ?? 0n, "hop.hookFeePpm", { min: 0n });
+          const zeroForOne = hop.zeroForOne !== false;
+          const rawLimit = hop.sqrtPriceLimitX96 !== undefined && hop.sqrtPriceLimitX96 !== null ? BigInt(hop.sqrtPriceLimitX96) : 0n;
+          const limit =
+            rawLimit > 0n && sqrtX96InRange(rawLimit)
+              ? rawLimit
+              : zeroForOne
+                ? MC_MIN_SQRT_PRICE_X96
+                : MC_MAX_SQRT_PRICE_X96;
+          const ticks = normalizeEvmTicks(Array.isArray(hop.ticks) ? hop.ticks : []);
+          const poolObj = {
+            sqrt_price_x96: sqrtP,
+            liquidity: liq,
             ticks,
-            zeroForOne: hop.zeroForOne !== false,
-            feePpm,
-            hookFeePpm,
-            sqrtPriceLimitX96: hop.sqrtPriceLimitX96 ? String(hop.sqrtPriceLimitX96) : "0",
+            zero_for_one: zeroForOne,
+            fee_ppm: feePpm,
+            hook_fee_ppm: hookFeePpm,
+            sqrt_price_limit_x96: limit,
           };
-          const out = nativeFn(amt.toString(), poolInput);
-          const amountOut = Array.isArray(out)
-            ? toBigIntStrict(out[3])
-            : toBigIntStrict(out?.amountOut ?? out?.amount_out);
-          const exhausted = Array.isArray(out) ? Boolean(out[7]) : Boolean(out?.exhausted);
-          if (amountOut !== null && amountOut > 0n && !exhausted) {
-            nativeCalls += 1;
-            return amountOut;
+
+          if (nativeFn !== null) {
+            const out = isContractVerifiedNative
+              ? nativeFn(amt, poolObj)
+              : nativeFn(amt.toString(), {
+                  ...poolObj,
+                  sqrtPriceX96: sqrtP.toString(),
+                  zeroForOne,
+                  feePpm: Number(feePpm),
+                  hookFeePpm: Number(hookFeePpm),
+                  sqrtPriceLimitX96: limit.toString(),
+                });
+            const amountOut = Array.isArray(out)
+              ? toBigIntStrict(out[3])
+              : toBigIntStrict(out?.amountOut ?? out?.amount_out);
+            const exhausted = Array.isArray(out) ? Boolean(out[7]) : Boolean(out?.exhausted);
+            if (amountOut !== null && amountOut > 0n && !exhausted) {
+              nativeCalls += 1;
+              return amountOut;
+            }
+          } else {
+            const t = quoteEvmV3V4ExactTwin(amt, poolObj);
+            if (t.amount_out > 0n && !t.exhausted) {
+              twinCalls += 1;
+              fallbacks += 1;
+              return t.amount_out;
+            }
           }
         }
       } catch {
@@ -388,14 +862,21 @@ export function createEvmV3V4QuoteHook({
   return Object.freeze({
     engine: nativeFn ? "rust_napi_with_bigint_fallback" : "bigint_js_exact",
     nativeAvailable: nativeFn !== null,
+    nativeLoaded: nativeFn !== null,
     loadError,
+    loadReason,
+    contract: MULTICHAIN_AMM_CONTRACT,
+    quotePool,
     quoteHop,
     stats: () => ({
       engine: nativeFn ? "rust_napi_with_bigint_fallback" : "bigint_js_exact",
       nativeAvailable: nativeFn !== null,
+      nativeLoaded: nativeFn !== null,
       nativeCalls,
+      twinCalls,
       fallbacks,
       loadError,
+      loadReason,
     }),
   });
 }
@@ -1434,10 +1915,7 @@ export function scanMultiHopUniV4FluidCycles({
 } = {}) {
   enforceDisarmedMode(env);
   const activeRustHook =
-    rustQuoteHook ??
-    (nativeAddon || env?.UNIV4_FLUID_RUST_NAPI_PATH
-      ? createEvmV3V4QuoteHook({ nativeAddon, env })
-      : null);
+    rustQuoteHook ?? createEvmV3V4QuoteHook({ nativeAddon, env });
 
   const minProfit = toStrictBigInt(minProfitWad, "minProfitWad", { min: 1n });
   const routeMap = new Map();

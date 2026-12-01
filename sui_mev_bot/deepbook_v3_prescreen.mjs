@@ -9,9 +9,15 @@
  *     `mc_sui_deepbook_clob_quote` Rust kernel when present (zero external npm dependencies).
  */
 
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
 import { redactUrl } from './sui_rpc.mjs';
 
 export const DEEPBOOK_PRESCREEN_SCHEMA = 'apex.sui_mev_bot.deepbook_v3_prescreen.v1';
+export const NATIVE_ADDON_SPECIFIERS = Object.freeze(['../rust/apex-napi/index.mjs']);
+export const NATIVE_DISABLE_SWITCH = 'APEX_NAPI_DISABLE';
+export const RUST_CORE_SWITCH = 'APEX_RUST_CORE';
 
 export const MC_Q64_SHIFT = 64n;
 export const MC_Q64_ONE = 1n << MC_Q64_SHIFT;
@@ -131,18 +137,45 @@ function normalizePool(rawPool) {
 }
 
 // -----------------------------------------------------------------------------
-// Optional N-API Rust Kernel Hook Stub (Ready for PR #4A mc_sui_deepbook_clob_quote)
+// Optional N-API Rust Kernel Hook & Fail-Closed Auto-Loader (`rust/apex-napi`)
 // -----------------------------------------------------------------------------
 
 let registeredNativeKernel = null;
+let nativeLoadAttempted = false;
+let nativeAddonSpecifier = null;
+let nativeLoadReason = 'native addon not loaded (exact JS twin decides)';
+const kernelStats = { nativeCalls: 0, jsCalls: 0, nativeErrors: 0 };
+
+function classifyMinSizeAbortCode(amount, pool) {
+  if (amount === 0n) return 'DEEPBOOK_BELOW_MIN_SIZE';
+  const rawFee = ceilDiv(amount * pool.takerFeePpm, MC_FEE_PPM_DENOM);
+  if (rawFee >= amount) return 'DEEPBOOK_LOT_SIZE_DUST_ABORT';
+  const netIn = amount - rawFee;
+  if (pool.sellBase) {
+    const roundedLots = (netIn / pool.lotSize) * pool.lotSize;
+    return roundedLots === 0n ? 'DEEPBOOK_LOT_SIZE_DUST_ABORT' : 'DEEPBOOK_BELOW_MIN_SIZE';
+  }
+  if (pool.levels.length === 0) return 'DEEPBOOK_LOT_SIZE_DUST_ABORT';
+  const firstPrice = pool.levels[0][0];
+  const qBase = (netIn << MC_Q64_SHIFT) / firstPrice;
+  const roundedLots = (qBase / pool.lotSize) * pool.lotSize;
+  return roundedLots === 0n ? 'DEEPBOOK_LOT_SIZE_DUST_ABORT' : 'DEEPBOOK_BELOW_MIN_SIZE';
+}
 
 /**
  * Registers an optional compiled Rust N-API module exposing `mc_sui_deepbook_clob_quote`
- * and `multichain_amm_contract`. Verifies the contract line verbatim before enabling.
+ * and `multichain_amm_contract`. Verifies `nativeLoaded !== false` and the contract line
+ * verbatim before enabling.
  */
 export function registerDeepBookNativeKernel(addon) {
   if (!addon || typeof addon !== 'object') {
     throw new DeepBookV3Error('NATIVE_KERNEL_INVALID', 'Native N-API addon must be an object');
+  }
+  if ('nativeLoaded' in addon && addon.nativeLoaded !== true) {
+    throw new DeepBookV3Error(
+      'NATIVE_KERNEL_UNLOADED',
+      `Native N-API binary not loaded: ${String(addon.loadReason ?? 'unavailable')}`,
+    );
   }
   if (typeof addon.mc_sui_deepbook_clob_quote !== 'function') {
     throw new DeepBookV3Error('NATIVE_KERNEL_MISSING_FN', 'Addon missing mc_sui_deepbook_clob_quote');
@@ -158,6 +191,8 @@ export function registerDeepBookNativeKernel(addon) {
     );
   }
   registeredNativeKernel = addon;
+  nativeLoadAttempted = true;
+  nativeLoadReason = 'native addon contract verified';
   return Object.freeze({
     registered: true,
     kernel: 'rust_napi',
@@ -167,6 +202,8 @@ export function registerDeepBookNativeKernel(addon) {
 
 export function unregisterDeepBookNativeKernel() {
   registeredNativeKernel = null;
+  nativeAddonSpecifier = null;
+  nativeLoadReason = 'native addon unregistered (exact JS twin decides)';
   return Object.freeze({
     registered: false,
     kernel: 'js_bigint',
@@ -174,38 +211,138 @@ export function unregisterDeepBookNativeKernel() {
   });
 }
 
+/**
+ * Attempts to auto-load `../rust/apex-napi/index.mjs` fail-closed.
+ * Honors `APEX_NAPI_DISABLE=1` and `APEX_RUST_CORE=0`, requires `nativeLoaded === true`
+ * (when present) and verbatim `MULTICHAIN_AMM_CONTRACT` parity. Never throws on missing,
+ * unbuilt, disabled, or stale native binaries.
+ */
+export async function loadDeepBookNativeKernel({
+  env = process.env,
+  importFn = null,
+  specifiers = NATIVE_ADDON_SPECIFIERS,
+  baseUrl = import.meta.url,
+  force = false,
+} = {}) {
+  if (nativeLoadAttempted && !force) return getDeepBookKernelStatus();
+  registeredNativeKernel = null;
+  nativeAddonSpecifier = null;
+  nativeLoadAttempted = true;
+  if (env?.[NATIVE_DISABLE_SWITCH] === '1') {
+    nativeLoadReason = `disabled (${NATIVE_DISABLE_SWITCH}=1): exact JS twin decides`;
+    return getDeepBookKernelStatus();
+  }
+  if (env?.[RUST_CORE_SWITCH] === '0') {
+    nativeLoadReason = `switched off (${RUST_CORE_SWITCH}=0): exact JS twin decides`;
+    return getDeepBookKernelStatus();
+  }
+  const load = typeof importFn === 'function' ? importFn : (href) => import(href);
+  for (const spec of specifiers) {
+    let url;
+    try {
+      url = new URL(spec, baseUrl);
+    } catch {
+      nativeLoadReason = 'native addon specifier invalid';
+      continue;
+    }
+    if (typeof importFn !== 'function' && url.protocol === 'file:') {
+      let present = false;
+      try {
+        present = fs.statSync(fileURLToPath(url)).isFile();
+      } catch {
+        present = false;
+      }
+      if (!present) {
+        nativeLoadReason = 'native addon not built (rust/apex-napi absent): exact JS twin decides';
+        continue;
+      }
+    }
+    let mod;
+    try {
+      mod = await load(url.href);
+    } catch {
+      nativeLoadReason = 'native addon failed to load: exact JS twin decides';
+      continue;
+    }
+    if (typeof importFn !== 'function' ? mod?.nativeLoaded !== true : 'nativeLoaded' in (mod ?? {}) && mod.nativeLoaded !== true) {
+      nativeAddonSpecifier = spec;
+      nativeLoadReason = `native binary not loaded (${String(mod?.loadReason ?? 'unavailable')}): exact JS twin decides`;
+      break;
+    }
+    let contract = null;
+    try {
+      contract = typeof mod?.multichain_amm_contract === 'function' ? String(mod.multichain_amm_contract()) : null;
+    } catch {
+      contract = null;
+    }
+    nativeAddonSpecifier = spec;
+    if (contract === MULTICHAIN_AMM_CONTRACT && typeof mod?.mc_sui_deepbook_clob_quote === 'function') {
+      registeredNativeKernel = mod;
+      nativeLoadReason = 'native addon contract verified';
+    } else {
+      nativeLoadReason = 'native addon contract mismatch (stale build): exact JS twin decides';
+    }
+    break;
+  }
+  return getDeepBookKernelStatus();
+}
+
 export function getDeepBookKernelStatus() {
   return Object.freeze({
     schema: DEEPBOOK_PRESCREEN_SCHEMA,
     activeKernel: registeredNativeKernel ? 'rust_napi' : 'js_bigint',
     nativeRegistered: registeredNativeKernel !== null,
+    nativeLoaded: registeredNativeKernel !== null,
     nativeSymbol: 'mc_sui_deepbook_clob_quote',
+    addon: nativeAddonSpecifier,
+    loadReason: nativeLoadReason,
+    stats: Object.freeze({ ...kernelStats }),
     contractVersion: MULTICHAIN_AMM_CONTRACT_VERSION,
     contract: MULTICHAIN_AMM_CONTRACT,
   });
 }
 
 function invokeNativeDeepBook(amountIn, pool) {
-  const tupleArgs = [pool.levels, pool.sellBase, pool.takerFeePpm, pool.lotSize, pool.minSize];
-  const raw = registeredNativeKernel.mc_sui_deepbook_clob_quote(amountIn, tupleArgs);
+  const poolObj = {
+    levels: pool.levels,
+    sell_base: pool.sellBase,
+    taker_fee_ppm: pool.takerFeePpm,
+    lot_size: pool.lotSize,
+    min_size: pool.minSize,
+  };
+  const raw = registeredNativeKernel.mc_sui_deepbook_clob_quote(amountIn, poolObj);
   if (Array.isArray(raw) && raw.length === 6) {
+    const amountInUsed = toStrictU128(raw[0], 'native.amountInUsed');
+    const fee = toStrictU128(raw[1], 'native.fee');
+    const amountOut = toStrictU128(raw[2], 'native.amountOut');
+    const baseFilledTotal = pool.sellBase
+      ? (amountInUsed >= fee ? amountInUsed - fee : 0n)
+      : amountOut;
     return {
-      amountInUsed: toStrictU128(raw[0], 'native.amountInUsed'),
-      fee: toStrictU128(raw[1], 'native.fee'),
-      amountOut: toStrictU128(raw[2], 'native.amountOut'),
+      amountInUsed,
+      fee,
+      amountOut,
       levelsUsed: Number(toStrictU128(raw[3], 'native.levelsUsed', 0n, BigInt(MC_MAX_LEVELS))),
       lastPriceQ64: toStrictU128(raw[4], 'native.lastPriceQ64'),
+      baseFilledTotal,
       bookExhausted: Boolean(raw[5]),
       kernel: 'rust_napi',
     };
   }
   if (raw && typeof raw === 'object') {
+    const amountInUsed = toStrictU128(raw.amountInUsed ?? raw.amount_in_used, 'native.amountInUsed');
+    const fee = toStrictU128(raw.fee, 'native.fee');
+    const amountOut = toStrictU128(raw.amountOut ?? raw.amount_out, 'native.amountOut');
+    const baseFilledTotal = raw.baseFilledTotal !== undefined
+      ? toStrictU128(raw.baseFilledTotal, 'native.baseFilledTotal')
+      : (pool.sellBase ? (amountInUsed >= fee ? amountInUsed - fee : 0n) : amountOut);
     return {
-      amountInUsed: toStrictU128(raw.amountInUsed ?? raw.amount_in_used, 'native.amountInUsed'),
-      fee: toStrictU128(raw.fee, 'native.fee'),
-      amountOut: toStrictU128(raw.amountOut ?? raw.amount_out, 'native.amountOut'),
+      amountInUsed,
+      fee,
+      amountOut,
       levelsUsed: Number(toStrictU128(raw.levelsUsed ?? raw.levels_used, 'native.levelsUsed', 0n, BigInt(MC_MAX_LEVELS))),
       lastPriceQ64: toStrictU128(raw.lastPriceQ64 ?? raw.last_price_q64, 'native.lastPriceQ64'),
+      baseFilledTotal,
       bookExhausted: Boolean(raw.bookExhausted ?? raw.exhausted),
       kernel: 'rust_napi',
     };
@@ -348,6 +485,7 @@ export function quoteDeepBookV3Clob(amountIn, rawPool) {
   if (registeredNativeKernel) {
     try {
       const nativeRes = invokeNativeDeepBook(amount, pool);
+      kernelStats.nativeCalls += 1;
       return Object.freeze({
         ok: true,
         ...nativeRes,
@@ -355,16 +493,23 @@ export function quoteDeepBookV3Clob(amountIn, rawPool) {
         minSize: pool.minSize,
       });
     } catch (err) {
-      if (err instanceof DeepBookV3Error) throw err;
-      const msg = String(err?.message ?? '');
-      const code = /min_size/i.test(msg)
-        ? 'DEEPBOOK_BELOW_MIN_SIZE'
-        : /lot_size/i.test(msg)
-          ? 'DEEPBOOK_LOT_SIZE_DUST_ABORT'
-          : 'DEEPBOOK_NATIVE_ABORT';
-      throw new DeepBookV3Error(code, msg || 'Native DeepBook kernel aborted');
+      if (err?.code === 'APEX_NAPI_UNAVAILABLE') {
+        kernelStats.nativeErrors += 1;
+        // Fail closed cleanly to exact JS BigInt twin if native bridge is unavailable
+      } else if (err instanceof DeepBookV3Error) {
+        throw err;
+      } else {
+        const msg = String(err?.message ?? '');
+        const code = /min_size/i.test(msg)
+          ? classifyMinSizeAbortCode(amount, pool)
+          : /lot_size/i.test(msg)
+            ? 'DEEPBOOK_LOT_SIZE_DUST_ABORT'
+            : 'DEEPBOOK_NATIVE_ABORT';
+        throw new DeepBookV3Error(code, msg || 'Native DeepBook kernel aborted');
+      }
     }
   }
+  kernelStats.jsCalls += 1;
   const result = quoteDeepBookJsBigInt(amount, pool);
   return Object.freeze({
     ok: true,
@@ -442,4 +587,12 @@ export function prescreenDeepBookCandidate(entry) {
       quote: null,
     });
   }
+}
+
+// Best-effort fail-closed auto-load of `rust/apex-napi/index.mjs` at module init.
+// Honors `APEX_NAPI_DISABLE=1` and `APEX_RUST_CORE=0`; falls back silently to exact JS BigInt twin.
+try {
+  await loadDeepBookNativeKernel({ env: process.env });
+} catch {
+  unregisterDeepBookNativeKernel();
 }
