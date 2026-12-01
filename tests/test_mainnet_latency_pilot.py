@@ -269,6 +269,30 @@ def test_sent_index_same_size_rewrite_in_place_is_seen_on_a_small_file():
     assert M.lookup_first("ETH", "0xnew", False, sent=p).startswith("unresolved order on ETH")
 
 
+def test_sent_index_a_damaged_line_buried_mid_file_keeps_every_opening_held_until_the_file_is_rewritten():
+    """Adversarial review: SENT corrupt must fail closed on the kept index exactly as on a whole read, wherever the damage sits."""
+    M.STATE.mkdir(parents=True, exist_ok=True)
+    good = [inflight.open_line(f"0x{n:032x}", "BTC", 1, 1.0, "p", n) for n in range(300)]
+    closes = [{"c": f"0x{n:032x}", "t": n, "ev": "close", "outcome": "fill"} for n in range(300)]
+    inflight.append_lines(M.SENT, good[:150] + closes[:150], header={"since": 0})
+    with open(M.SENT, "ab") as f:
+        f.write(b"\x00" * 64 + b"\n")                                    # a block the disk left zeroed, now far from both ends
+    inflight.append_lines(M.SENT, good[150:] + closes[150:])
+    assert M.SENT.stat().st_size > 4 * M._SENT_CHECK
+    want = "unresolved order on ETH: reconcile before retry (SENT corrupt)"
+    assert M.lookup_first("ETH", "0xe1", False) == want
+    for n in range(5):                                                     # orders keep appending: the damage is still there
+        M.record_sent(f"0xc{n:031x}", order={"coin": "SOL", "side": -1, "qty": 1.0, "pass": "p"})
+        inflight.record_close(M.SENT, f"0xc{n:031x}", inflight.FILL)
+        assert M.lookup_first("ETH", f"0xe{n + 2}", False) == want and M.lookup_first("ETH", f"0xe{n + 2}", True) == ""
+        assert M._sent_index(M.SENT) == reference(M.SENT)
+    M._SENT_INDEX.clear()                                                  # a restart reads it whole: the same answer
+    assert M.lookup_first("ETH", "0xe9", False) == want
+    lines = [ln for ln in M.SENT.read_bytes().splitlines(keepends=True) if b"\x00" not in ln]
+    write_durable(M.SENT, b"".join(lines).decode("utf-8"), backup=False)  # compaction drops the damaged line (a replace)
+    assert M.lookup_first("ETH", "0xea", False) == ""
+
+
 class CountingJson:
     def __init__(self):
         self.loads_calls = 0
@@ -347,6 +371,7 @@ def test_shared_exchange_is_kept_for_the_same_account_and_key_and_rebuilt_otherw
     ex1, how1 = M.shared_exchange(ADDR, key, b)
     ex2, how2 = M.shared_exchange(ADDR.upper().replace("0X", "0x"), key, b)
     assert (how1, how2) == ("built", "reused") and ex1 is ex2 and b.n == 1 and b.closed == 1     # pooled sockets closed before reuse
+    assert ex2._apex_close_only is True                                    # an earlier pass's flag never carries over: fail closed
     assert key not in json.dumps({k: str(v) for k, v in M._EX.items()}) and key[2:] not in str(M._EX)     # a salted digest, never the key
     ex3, how3 = M.shared_exchange(ADDR, "0x" + "22" * 32, b)
     assert how3 == "built" and ex3 is not ex1 and b.n == 2                # another key: another object
@@ -355,6 +380,31 @@ def test_shared_exchange_is_kept_for_the_same_account_and_key_and_rebuilt_otherw
     monkeypatch.setattr(M, "EX_MAX_AGE_H", 1.0)
     M.drop_exchange()
     assert M._EX == {} and M.shared_exchange(ADDR, "0x" + "22" * 32, b)[1] == "built" and b.n == 4
+
+
+def test_a_reused_signer_refuses_openings_until_the_pass_rebinds_it_and_never_refuses_a_close(monkeypatch):
+    """Adversarial review: the kept object must not carry a close-only flag (or its absence) from one pass into the next. Reused, it is
+    close-only at once; the signer then refuses an opening action and still signs a reduce-only one, until one_pass binds the pass's flag."""
+    sent = []
+    inner = FakeEx()
+    inner.privatePostExchange = lambda request, *a, **k: sent.append(request) or {"status": "ok"}
+    build = lambda addr, key: M.make_exchange(addr, key, factory=lambda cfg: inner)
+    M._save(M.ARMED, {"at": "now"})
+    ex, _ = M.shared_exchange(ADDR, "0x" + "11" * 32, build)
+    ex._apex_close_only = False                                            # the first pass bound "not close-only"
+    ex2, how = M.shared_exchange(ADDR, "0x" + "11" * 32, build)
+    assert how == "reused" and ex2 is ex
+
+    def action(reduce):
+        return {"action": {"type": "order", "grouping": "na", "orders": [
+            {"a": 0, "b": True, "p": "1", "s": "1", "r": reduce, "t": {"limit": {"tif": "Ioc"}}, "c": M.order_cloid(f"0x{int(reduce)}")}]}}
+    with pytest.raises(RuntimeError, match="close-only"):
+        ex2.privatePostExchange(action(False))
+    ex2.privatePostExchange(action(True))                                  # a reduction is never blocked by it
+    assert [r["action"]["orders"][0]["r"] for r in sent] == [True]
+    ex2._apex_close_only = False                                           # what one_pass binds for a pass with no cap mismatch
+    ex2.privatePostExchange(action(False))
+    assert [r["action"]["orders"][0]["r"] for r in sent] == [True, False]
 
 
 class CcxtLike:
@@ -775,6 +825,22 @@ def test_s01_shape_clips_27_of_32_legs_at_3x_carry_and_renorm_clips_none(monkeyp
     for w in S01.values():
         assert 2 * k * abs(w) <= 0.05 + 1e-12 and 2 * k * abs(w) <= min(2 * 3.0 * abs(w), 0.05) + 1e-12
     assert M.MAX_COIN == 0.05 and M.MAX_GROSS == 2.0                      # the hard limits are not touched
+
+
+def test_renorm_lands_the_largest_leg_exactly_at_the_cap_in_the_runners_arithmetic_and_the_risk_officer_clips_nothing():
+    """Adversarial review: exact 5 %. The runner computes 2 x (w x k) in floats; the renormed k puts the largest leg at or under 0.05 in
+    that arithmetic (never 0.05000000000000001), and desk.risk.review on the book then clips no leg."""
+    from apex.desk.risk import RiskLimits, review
+    rng = random.Random(11)
+    for case in range(200):
+        legs = S01 if case == 0 else {f"C{i}": rng.uniform(-0.03, 0.03) for i in range(rng.randint(2, 50))}
+        write_targets(hx.TARGETS, legs)
+        k, _ = M.renorm_carry((3.0, "n"), hx.TARGETS)
+        book = {c: 2.0 * (float(w) * k) for c, w in legs.items()}
+        top = max(abs(v) for v in book.values())
+        assert top <= M.MAX_COIN and (k == 3.0 or top > M.MAX_COIN * (1 - 1e-12)), (case, top)
+        d = review(book, {}, 10_000.0, 1.0, cycle_id="s01", limits=RiskLimits(max_gross=1e9, max_coin=M.MAX_COIN, max_turnover=1e9, max_data_age_h=48))
+        assert not [n for n in d.notes if "clipped" in n], (case, d.notes)
 
 
 def test_renorm_never_raises_the_multiplier_and_never_lets_a_leg_past_its_clipped_size():

@@ -1140,13 +1140,17 @@ def renorm_carry(res: Tuple[float, str], path: Path) -> Tuple[float, str]:
     weights. Every leg ends at or under its clipped size, so no limit is weakened. Unreadable targets: k as given, the clip applies."""
     k, note = res
     try:
-        kd = _finite_dec(k, "carry multiplier")
-        k2 = _renorm_scale(hx.read_targets(path)["binance_sleeve_perps"], Decimal(2) * kd, Decimal(str(MAX_COIN))) / Decimal(2)
+        kd, legs = _finite_dec(k, "carry multiplier"), hx.read_targets(path)["binance_sleeve_perps"]
+        k2 = _renorm_scale(legs, Decimal(2) * kd, Decimal(str(MAX_COIN))) / Decimal(2)
+        top = max(abs(float(w)) for w in legs.values())
     except Exception:                                # the runner's own read of the file decides, as without the switch
         return res
     if k2 >= kd:
         return res
-    return float(k2), f"{note}; S01 renorm: carry {float(k2):.2f}x, its largest leg at the {MAX_COIN:.0%} coin cap"
+    kf = float(k2)
+    while kf > 0 and 2.0 * (top * kf) > MAX_COIN:    # exact in the runner's own float arithmetic (stack_targets: 2 x (w x k))
+        kf = math.nextafter(kf, 0.0)
+    return kf, f"{note}; S01 renorm: carry {kf:.2f}x, its largest leg at the {MAX_COIN:.0%} coin cap"
 
 
 def _renormed(fn: Callable, cfg: Mapping, path: Path) -> Callable:
@@ -1709,6 +1713,10 @@ def shared_exchange(addr: str, key: str, factory: Optional[Callable] = None) -> 
     if (ex is not None and _EX.get("address") == addr.lower() and hmac.compare_digest(str(_EX.get("key")), digest)
             and abs(time.time() - float(_EX["built"])) < EX_MAX_AGE_H * 3600):
         _fresh_connections(ex)                       # no pass starts on a socket that sat idle since the last one
+        try:                                         # an earlier pass's flag never carries over: close-only (fail closed) until
+            setattr(ex, "_apex_close_only", True)    # one_pass binds this pass's own flag and arm record on it
+        except (AttributeError, TypeError):
+            pass
         return ex, "reused"
     drop_exchange()
     ex = (factory or make_exchange)(addr, key)
