@@ -1112,6 +1112,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(503, {"ok": False, "error": "server busy: only HALT, FLATTEN and disarm get through right now"})
             res = C.execute(str(body.get("action", "")), {} if params is None else params, client=self._who())
             return self._json(200 if res.get("ok") else 400, res)
+        if url.path == "/api/viewer/add":                    # Wave 44-E: the Seat Manager issues a team link or a licensed APEX TERMINAL seat
+            if self._kill_only:                              # an overflow slot is for risk reductions only
+                return self._json(503, {"ok": False, "error": "server busy: only HALT, FLATTEN and disarm get through right now"})
+            return self._viewer_add(body)
         if url.path == "/api/pods/control":                  # Wave 23: owner-only independent pod pause/resume, allocation scaling & internal gate toggle (PAPER_SHADOW_ONLY)
             from apex.fund import pod_governance as PG
             try:
@@ -1142,6 +1146,24 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
         return self._json(404, {"ok": False, "error": "not found"})
+
+    def _viewer_add(self, body: dict):
+        """Owner only (checked in _post). Strings only, refused with 400 and an audit line before viewers.json is touched; neither the
+        new link's token nor its URL is ever answered or audited: the Seat Manager reads the URL from the owner's GET /api/phone."""
+        name, role, edition = body.get("name"), body.get("role", "viewer"), body.get("edition")
+        bad = ("name must be a non-empty string" if not isinstance(name, str) or not name.strip() else
+               "role must be a string" if not isinstance(role, str) else
+               "edition must be a string" if edition is not None and not isinstance(edition, str) else None)
+        try:
+            if bad:
+                raise ValueError(bad)
+            res = R.add_viewer(name, role=role, edition=edition)
+        except ValueError as e:
+            C.audit({"action": "viewer.add", "ok": False, "error": str(e)[:200], "client": self._who()})
+            return self._json(400, {"ok": False, "error": str(e)})
+        seat = {"id": res.get("id"), "name": res.get("name"), "role": res.get("role", "viewer"), "edition": res.get("edition")}
+        C.audit({"action": "viewer.add", **seat, "ok": True, "client": self._who()})
+        return self._json(200, {"ok": True, **seat})
 
     def _page(self, tok: str, role: str, extra: dict = None, v2: bool = False):
         name = R.viewer_name(tok) if role != "owner" else "owner"

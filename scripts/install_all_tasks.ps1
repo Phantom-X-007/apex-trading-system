@@ -15,6 +15,8 @@
 #           APEX grand paper        hourly at HH:35:00 (apex.fund.grand_main_live_shadow --if-due), paper shadow only, logged off
 #           APEX multi-venue feeds  daily at 00:25:00 UTC (scripts\refresh_multi_venue_feeds.py), public read-only REST, logged off
 #           APEX edge scanner       every 15 minutes (scripts\scan_edge_opportunities.py), public read-only REST/RPC, logged off
+#           APEX frontier refresh fast   every 30 minutes (scripts.refresh_live_master_app --fast-public-only), public read-only, logged off
+#           APEX frontier refresh daily  daily at 00:45:00 UTC (scripts.refresh_live_master_app), full read-only refresh, logged off
 #           APEX outcomes, APEX outcome trades, APEX fullrate: only if already installed, switched to run logged off
 #           APEX time sync          hourly clock resync (as SYSTEM)
 #   power   no sleep and no hibernate while on mains power; wake timers allowed, so an hourly task can wake a sleeping PC
@@ -181,6 +183,23 @@ $edgeScanSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnB
     -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -RestartCount 1 -RestartInterval (New-TimeSpan -Minutes 2)
 Install-Task "APEX edge scanner" "Every-15-min read-only public REST/RPC edge scanner (Hyperliquid, HyperEVM, Solana DEX, Polymarket) into state\paper\edge_scanner\latest.json (zero keys, zero orders)." `
     $edgeScan @(Every 15 $now.AddMinutes(2)) $edgeScanSet
+
+# Read-only public frontier refresh of the Control Center's state files (zero API keys, zero orders, never apex.live): the fast public
+# feeds every 30 minutes, and the full refresh daily at 00:45:00 UTC in local time, 20 minutes after the multi-venue feeds.
+$frontierFast = New-ScheduledTaskAction -Execute $pyw `
+    -Argument "-B -X specialize=0 -m scripts.refresh_live_master_app --fast-public-only" -WorkingDirectory $root
+$frontierFastSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -RestartCount 1 -RestartInterval (New-TimeSpan -Minutes 2)
+Install-Task "APEX frontier refresh fast" "Every-30-min read-only public fast feed refresh (scripts\refresh_live_master_app.py --fast-public-only) into state\ (zero keys, zero orders)." `
+    $frontierFast @(Every 30 $now.AddMinutes(4)) $frontierFastSet
+
+$utcFrontierAt = [DateTime]::SpecifyKind($now.ToUniversalTime().Date.AddMinutes(45), [DateTimeKind]::Utc).ToLocalTime()
+$frontierDaily = New-ScheduledTaskAction -Execute $pyw `
+    -Argument "-B -X specialize=0 -m scripts.refresh_live_master_app" -WorkingDirectory $root
+$frontierDailySet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -RestartCount 1 -RestartInterval (New-TimeSpan -Minutes 5)
+Install-Task "APEX frontier refresh daily" "Daily 00:45 UTC read-only full frontier refresh (scripts\refresh_live_master_app.py) into state\ (zero keys, zero orders)." `
+    $frontierDaily @(New-ScheduledTaskTrigger -Daily -At $utcFrontierAt) $frontierDailySet
 
 # No "APEX master all-stacks" task: scripts\keepalive.ps1 already keeps scripts\run_master_all_stacks.py --loop running (every 15 minutes
 # inside the loop). A second, scheduled copy would run the same paper meta-executor twice and race on its state files.
