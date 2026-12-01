@@ -112,14 +112,17 @@ def test_soak_all_bots_default_and_run_tests_pass_100_pct() -> None:
     assert doc["summary"]["bots"] == 10
     assert doc["summary"]["static_pass"] == 10
     assert doc["nextgen_hotpath"]["ok"] is True
-    assert doc["nextgen_hotpath"]["modules_total"] == 6
-    assert doc["nextgen_hotpath"]["modules_pass"] == 6
+    assert doc["nextgen_hotpath"]["modules_total"] >= 6
+    assert doc["nextgen_hotpath"]["modules_pass"] == doc["nextgen_hotpath"]["modules_total"]
     assert doc["nextgen_hotpath"]["modules_fail"] == 0
     assert doc["nextgen_hotpath"]["checks_total"] >= 35
     assert doc["nextgen_hotpath"]["checks_pass"] == doc["nextgen_hotpath"]["checks_total"]
     assert doc["nextgen_hotpath"]["checks_fail"] == 0
+    w41c_mods = {m["file"]: m for m in doc["nextgen_hotpath"]["modules"]}
+    for rel in NEW_MODULES:
+        assert rel in w41c_mods and w41c_mods[rel]["ok"] is True
 
-    # Full --run-tests soak preserves all 468/468 original bot tests AND 6/6 next-gen modules
+    # Full --run-tests soak preserves all 468/468 original bot tests AND all next-gen modules
     full = _run_node(["deploy/soak_all_bots.mjs", "--run-tests", "--json"], timeout=240)
     assert full.returncode == 0, f"soak --run-tests failed:\n{full.stderr}\n{full.stdout[-1000:]}"
     full_doc = json.loads(full.stdout)
@@ -130,7 +133,8 @@ def test_soak_all_bots_default_and_run_tests_pass_100_pct() -> None:
     assert full_doc["summary"]["tests_pass"] == full_doc["summary"]["tests_total"]
     assert full_doc["summary"]["tests_fail"] == 0
     assert full_doc["nextgen_hotpath"]["ok"] is True
-    assert full_doc["nextgen_hotpath"]["modules_pass"] == 6
+    assert full_doc["nextgen_hotpath"]["modules_pass"] == full_doc["nextgen_hotpath"]["modules_total"]
+    assert full_doc["nextgen_hotpath"]["modules_pass"] >= 6
 
 
 def test_existing_soak_unit_suite_remains_100_pct_green() -> None:

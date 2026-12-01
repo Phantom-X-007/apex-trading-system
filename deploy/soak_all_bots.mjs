@@ -124,7 +124,7 @@ export const BOTS = Object.freeze([
   }),
 ]);
 
-/** Wave 41-C next-gen zero-cap Node.js hot-path modules soak-verified alongside the ten Lane A bots. */
+/** Wave 41-C + Wave 44-A next-gen zero-cap Node.js hot-path modules soak-verified across all 10/10 Lane A bots + fleet supervisor. */
 export const NEXTGEN_HOTPATH_MODULES = Object.freeze([
   Object.freeze({ id: "sol_alt_shredstream_adapter", bot: "sol_jito_bot", file: "sol_jito_bot/alt_shredstream_adapter.mjs" }),
   Object.freeze({ id: "sui_gas_coin_pool_n16", bot: "sui_mev_bot", file: "sui_mev_bot/gas_coin_pool_n16.mjs" }),
@@ -132,9 +132,14 @@ export const NEXTGEN_HOTPATH_MODULES = Object.freeze([
   Object.freeze({ id: "hypercore_corewriter_async_buffer", bot: "hypercore_evm_arb", file: "hypercore_evm_arb/corewriter_async_buffer.mjs" }),
   Object.freeze({ id: "keepers_flashblocks_router", bot: "keepers_evm", file: "keepers_evm/flashblocks_timeboost_router.mjs" }),
   Object.freeze({ id: "deploy_multiregion_vps_orchestrator", bot: "deploy", file: "deploy/multiregion_vps_orchestrator.mjs" }),
+  Object.freeze({ id: "evm_hidden_edges_revm_multibuilder_gate", bot: "evm_hidden_edges_bot", file: "evm_hidden_edges_bot/revm_multibuilder_gate.mjs" }),
+  Object.freeze({ id: "univ4_fluid_hook_safety_oev_gate", bot: "univ4_fluid_bot", file: "univ4_fluid_bot/hook_safety_and_oev_gate.mjs" }),
+  Object.freeze({ id: "oracle_rebase_pendle_pyth_latency_gate", bot: "oracle_rebase_bot", file: "oracle_rebase_bot/pendle_pyth_latency_gate.mjs" }),
+  Object.freeze({ id: "pga_flashblocks_timeboost_calibrator", bot: "pga_gas_optimizer", file: "pga_gas_optimizer/flashblocks_timeboost_calibrator.mjs" }),
+  Object.freeze({ id: "stablecoin_redemption_par_arb_gate", bot: "stablecoin_depeg_bot", file: "stablecoin_depeg_bot/redemption_par_arb_gate.mjs" }),
 ]);
 
-/** Wave 42-C runner-to-hotpath wiring verification targets across all 5 bot runners + fleet_supervisor. */
+/** Wave 42-C + Wave 44-A runner-to-hotpath wiring verification targets across all 10 standalone bot runners + fleet_supervisor. */
 export const RUNNER_HOTPATH_WIRING_TARGETS = Object.freeze([
   Object.freeze({
     id: "sol_jito_runner_alt_shredstream",
@@ -183,6 +188,46 @@ export const RUNNER_HOTPATH_WIRING_TARGETS = Object.freeze([
     hotpathModule: "deploy/multiregion_vps_orchestrator.mjs",
     exportName: "auditFleetNextgenReadiness",
     probeKind: "fleet_supervisor",
+  }),
+  Object.freeze({
+    id: "hidden_edges_runner_revm_multibuilder_gate",
+    bot: "evm_hidden_edges_bot",
+    runner: "evm_hidden_edges_bot/hidden_edges_runner.mjs",
+    hotpathModule: "evm_hidden_edges_bot/revm_multibuilder_gate.mjs",
+    exportName: "evaluateHiddenEdgeWithRevmGate",
+    probeKind: "evm_hidden_edges",
+  }),
+  Object.freeze({
+    id: "univ4_fluid_runner_hook_safety_oev_gate",
+    bot: "univ4_fluid_bot",
+    runner: "univ4_fluid_bot/univ4_fluid_runner.mjs",
+    hotpathModule: "univ4_fluid_bot/hook_safety_and_oev_gate.mjs",
+    exportName: "evaluateUniv4FluidWithHookOevGate",
+    probeKind: "univ4_fluid",
+  }),
+  Object.freeze({
+    id: "oracle_rebase_runner_pendle_pyth_gate",
+    bot: "oracle_rebase_bot",
+    runner: "oracle_rebase_bot/oracle_rebase_runner.mjs",
+    hotpathModule: "oracle_rebase_bot/pendle_pyth_latency_gate.mjs",
+    exportName: "evaluateOracleRebaseWithLatencyGate",
+    probeKind: "oracle_rebase",
+  }),
+  Object.freeze({
+    id: "pga_runner_flashblocks_timeboost_calibrator",
+    bot: "pga_gas_optimizer",
+    runner: "pga_gas_optimizer/pga_runner.mjs",
+    hotpathModule: "pga_gas_optimizer/flashblocks_timeboost_calibrator.mjs",
+    exportName: "calibrateMultiChainNextgenGas",
+    probeKind: "pga_gas_optimizer",
+  }),
+  Object.freeze({
+    id: "depeg_runner_redemption_par_arb_gate",
+    bot: "stablecoin_depeg_bot",
+    runner: "stablecoin_depeg_bot/depeg_runner.mjs",
+    hotpathModule: "stablecoin_depeg_bot/redemption_par_arb_gate.mjs",
+    exportName: "evaluateDepegWithRedemptionGate",
+    probeKind: "stablecoin_depeg",
   }),
 ]);
 
@@ -920,6 +965,81 @@ function buildRunnerWiringProbeScript(target, root) {
       `const badArm = await runner.auditFleetNextgenReadiness({ root: ${JSON.stringify(root)}, env: { SOL_JITO_LIVE_ARMED: "1" } });`,
       `add(!badArm.ok && badArm.allBotsDisarmedVerified === false);`,
       `disarmedOk = clean.liveArmed === false && clean.liveBroadcastCapable === false;`,
+    );
+  } else if (target.probeKind === "evm_hidden_edges") {
+    lines.push(
+      `const env0 = { HIDDEN_EDGES_LIVE_ARMED: "0" };`,
+      `const nowMs = 1_795_996_800_000;`,
+      `const revmGood = { simEngine: "local_revm", simReverted: false, simulatedGasUsed: 280_000n, gasSafetyCeiling: 500_000n, gasPriceWei: 15_000_000_000n, builderTipWei: 3_000_000_000_000_000n, flashFeeWei: 800_000_000_000_000n, grossProfitWei: 20_000_000_000_000_000n, safetyMarginWei: 2_000_000_000_000_000n, simStateBlock: 22_000_500, headBlock: 22_000_500, simTsMs: nowMs - 40, nowMs };`,
+      `const ethOk = runner.evaluateHiddenEdgeWithRevmGate({ chain: "ethereum", protocol: "euler_evc", opportunityKind: "liquidation", revm: revmGood, env: env0 });`,
+      `add(ethOk.accepted === true && ethOk.runnerWired === true && ethOk.builderCount === 4 && ethOk.publicMempoolAllowed === false && ethOk.zeroMempoolLeakage === true && ethOk.broadcastsAttempted === 0);`,
+      `const baseOk = runner.evaluateHiddenEdgeWithRevmGate({ chain: "base", protocol: "morpho_preliq", opportunityKind: "preliquidation", revm: { ...revmGood, gasPriceWei: 50_000_000n }, flashblocksElapsedMs: 55, rpcRttMs: 15, env: env0 });`,
+      `add(baseOk.accepted === true && baseOk.inclusionPath === "BASE_200MS_FLASHBLOCKS");`,
+      `const revFail = runner.evaluateHiddenEdgeWithRevmGate({ chain: "ethereum", protocol: "firepit", opportunityKind: "firepit_release", revm: { ...revmGood, simReverted: true }, env: env0 });`,
+      `add(!revFail.accepted && revFail.reasons.includes("REVM_SIMULATION_REVERTED"));`,
+      `const staleFail = runner.evaluateHiddenEdgeWithRevmGate({ chain: "ethereum", protocol: "morpho_preliq", opportunityKind: "preliquidation", revm: { ...revmGood, simStateBlock: 22_000_499 }, env: env0 });`,
+      `add(!staleFail.accepted && staleFail.reasons.includes("STALE_SIMULATION_BLOCK"));`,
+      `disarmedOk = ethOk.liveArmed === false && ethOk.liveBroadcastCapable === false;`,
+    );
+  } else if (target.probeKind === "univ4_fluid") {
+    lines.push(
+      `const env0 = { UNIV4_FLUID_LIVE_ARMED: "0" };`,
+      `const nowMs = 1_795_996_800_000;`,
+      `const hookAddr = "0x" + "12".repeat(20);`,
+      `const revmGood = { chain: "base", simEngine: "local_revm", simReverted: false, simulatedGasUsed: 240_000n, gasSafetyCeiling: 500_000n, gasPriceWei: 100_000_000n, builderTipWei: 0n, grossProfitWei: 15_000_000_000_000_000n, flashFeeWei: 0n, safetyMarginWei: 1_000_000_000_000_000n, expectedOutAmount: 1_000_000_000n, simulatedOutAmount: 999_000_000n, minOutAmount: 992_000_000n, simStateBlock: 25_000_100, headBlock: 25_000_100, simTsMs: nowMs - 30, nowMs, feeOnTransferOrHookBp: 20n };`,
+      `const okGate = runner.evaluateUniv4FluidWithHookOevGate({ hook: { hookAddress: hookAddr, hasHook: true, hookVerified: true, dynamicHookFeeBp: 25n, feeOnTransferBp: 15n }, oev: { auctionId: "soak-oev", grossEdgeUsdMicros: 500_000_000n, gasCostUsdMicros: 2_000_000n, proposedBidUsdMicros: 300_000_000n, competitorCount: 4n, oracleTimestampMs: BigInt(nowMs - 200), nowMs: BigInt(nowMs) }, revm: revmGood, requireOev: true, env: env0 });`,
+      `add(okGate.accepted === true && okGate.runnerWired === true && okGate.broadcastsAttempted === 0);`,
+      `const over50 = runner.evaluateUniv4FluidWithHookOevGate({ hook: { hookAddress: hookAddr, hasHook: true, hookVerified: true, dynamicHookFeeBp: 35n, feeOnTransferBp: 16n }, revm: revmGood, env: env0 });`,
+      `add(!over50.accepted && over50.reasons.includes("UNIV4_HOOK_SLIPPAGE_EXCEEDS_50BP_CAP"));`,
+      `const unverifiedHook = runner.evaluateUniv4FluidWithHookOevGate({ hook: { hookAddress: hookAddr, hasHook: true, hookVerified: false, dynamicHookFeeBp: 5n }, revm: revmGood, env: env0 });`,
+      `add(!unverifiedHook.accepted && unverifiedHook.reasons.includes("UNVERIFIED_UNIV4_HOOK_REFUSED"));`,
+      `const negOev = runner.evaluateUniv4FluidWithHookOevGate({ hook: { hasHook: false }, oev: { auctionId: "soak-neg", grossEdgeUsdMicros: 100_000_000n, gasCostUsdMicros: 5_000_000n, proposedBidUsdMicros: 90_000_000n, revertLossUsdMicros: 10_000_000n, competitorCount: 5n, oracleTimestampMs: BigInt(nowMs - 200), nowMs: BigInt(nowMs) }, revm: revmGood, requireOev: true, env: env0 });`,
+      `add(!negOev.accepted && negOev.oevNegativeEvRefused === true && negOev.reasons.includes("REDSTONE_OEV_NEGATIVE_EV_BID_REFUSED"));`,
+      `disarmedOk = okGate.liveArmed === false && okGate.liveBroadcastCapable === false;`,
+    );
+  } else if (target.probeKind === "oracle_rebase") {
+    lines.push(
+      `const env0 = { ORACLE_REBASE_LIVE_ARMED: "0" };`,
+      `const nowMs = 1_795_996_800_000;`,
+      `const pythOk = { price: 320_000_000_000n, conf: 200_000_000n, expo: -8, publishTimeMs: nowMs - 300 };`,
+      `const clOk = { answer: 320_050_000_000n, decimals: 8, roundId: 100n, answeredInRound: 100n, updatedAtMs: nowMs - 5_000 };`,
+      `const revmGood = { chain: "ethereum", simEngine: "local_revm", simReverted: false, simulatedGasUsed: 300_000n, gasSafetyCeiling: 600_000n, gasPriceWei: 12_000_000_000n, builderTipWei: 2_000_000_000_000_000n, grossProfitWei: 18_000_000_000_000_000n, flashFeeWei: 500_000_000_000_000n, safetyMarginWei: 1_000_000_000_000_000n, simStateBlock: 22_000_800, headBlock: 22_000_800, simTsMs: nowMs - 30, nowMs };`,
+      `const good = runner.evaluateOracleRebaseWithLatencyGate({ oracle: { pyth: pythOk, chainlink: clOk, nowMs }, pendle: { marketId: "soak-pendle", asset: "USDE", ptImpliedFixedApyBp: 1_250n, underlyingFloatingApyBp: 950n, daysToMaturity: 90n, liquidityUsdMicro: 5_000_000_000_000n }, revm: revmGood, env: env0 });`,
+      `add(good.accepted === true && good.runnerWired === true && good.pendleGate.netSpreadBp === 260n && good.broadcastsAttempted === 0);`,
+      `const stalePyth = runner.evaluateOracleRebaseWithLatencyGate({ oracle: { pyth: { ...pythOk, publishTimeMs: nowMs - 10_000 }, nowMs }, revm: revmGood, env: env0 });`,
+      `add(!stalePyth.accepted && stalePyth.reasons.includes("PYTH_STALE_ORACLE_TIMESTAMP"));`,
+      `const wideConf = runner.evaluateOracleRebaseWithLatencyGate({ oracle: { pyth: { ...pythOk, conf: 2_500_000_000n }, nowMs }, revm: revmGood, env: env0 });`,
+      `add(!wideConf.accepted && wideConf.reasons.includes("PYTH_WIDE_CONFIDENCE_INTERVAL"));`,
+      `const revFail = runner.evaluateOracleRebaseWithLatencyGate({ oracle: { pyth: pythOk, nowMs }, revm: { ...revmGood, simReverted: true }, env: env0 });`,
+      `add(!revFail.accepted && revFail.reasons.includes("REVM_SIMULATION_REVERTED"));`,
+      `disarmedOk = good.liveArmed === false && good.liveBroadcastCapable === false;`,
+    );
+  } else if (target.probeKind === "pga_gas_optimizer") {
+    lines.push(
+      `const env0 = { PGA_LIVE_ARMED: "0" };`,
+      `const good = runner.calibrateMultiChainNextgenGas({ base: { baseFeeWei: 20_000_000n, observedPriorityTipsWei: [2_000_000n, 5_000_000n, 15_000_000n, 35_000_000n], estGas: 300_000n, grossProfitWei: 10_000_000_000_000_000n, minNetProfitWei: 1_000_000_000_000_000n, flashblocksElapsedMs: 45, rpcRttMs: 18 }, arbitrum: { expectedNetProfitWei: 12_000_000_000_000_000n, expressLaneBidWei: 3_000_000_000_000_000n, maxBidShareBp: 3_500n }, env: env0 });`,
+      `add(good.ok === true && good.runnerWired === true && good.baseFlashblocks.inclusionPath === "BASE_200MS_FLASHBLOCKS" && good.arbitrumTimeboost.inclusionPath === "ARBITRUM_TIMEBOOST_EXPRESS_LANE" && good.broadcastsAttempted === 0);`,
+      `const negEv = runner.calibrateMultiChainNextgenGas({ arbitrum: { expectedNetProfitWei: 12_000_000_000_000_000n, expressLaneBidWei: 11_000_000_000_000_000n, maxBidShareBp: 3_500n }, env: env0 });`,
+      `add(!negEv.ok && negEv.arbitrumTimeboost.negativeEvRefused === true && negEv.reasons.includes("TIMEBOOST_NEGATIVE_EV_BID_REFUSED"));`,
+      `const fcfs = runner.calibrateMultiChainNextgenGas({ arbitrum: { expectedNetProfitWei: 12_000_000_000_000_000n, expressLaneBidWei: 7_000_000_000_000_000n, maxBidShareBp: 3_500n }, env: env0 });`,
+      `add(fcfs.ok === true && fcfs.arbitrumTimeboost.inclusionPath === "ARBITRUM_STANDARD_FCFS" && fcfs.arbitrumTimeboost.plannedBidWei === 0n);`,
+      `const lateFb = runner.calibrateMultiChainNextgenGas({ base: { baseFeeWei: 20_000_000n, estGas: 300_000n, grossProfitWei: 10_000_000_000_000_000n, flashblocksElapsedMs: 190, rpcRttMs: 25 }, env: env0 });`,
+      `add(!lateFb.ok && lateFb.reasons.includes("BASE_FLASHBLOCKS_200MS_WINDOW_MISSED"));`,
+      `disarmedOk = good.liveArmed === false && good.liveBroadcastCapable === false;`,
+    );
+  } else if (target.probeKind === "stablecoin_depeg") {
+    lines.push(
+      `const env0 = { STABLE_DEPEG_LIVE_ARMED: "0" };`,
+      `const nowMs = 1_795_996_800_000;`,
+      `const skyOk = runner.evaluateDepegWithRedemptionGate({ asset: "DAI", redemptionRail: "SKY_PSM", parDiscountBps: 80n, gasBps: 3n, swapFeeBps: 5n, redemptionFeeBps: 0n, timeValueBps: 2n, counterpartyHaircutBps: 5n, minNetEdgeBps: 15n, observedMs: nowMs - 1_000, nowMs, env: env0 });`,
+      `add(skyOk.accepted === true && skyOk.runnerWired === true && skyOk.netEdgeBps === 65n && skyOk.broadcastsAttempted === 0);`,
+      `const ustFail = runner.evaluateDepegWithRedemptionGate({ asset: "UST", redemptionRail: "ALGO_BURN", backingModel: "ALGORITHMIC", isBacked: false, isAlgorithmic: true, parDiscountBps: 3_000n, env: env0 });`,
+      `add(!ustFail.accepted && ustFail.hardKnifeCatchBlocked === true && ustFail.reasons.includes("ALGORITHMIC_OR_UNBACKED_STABLECOIN_HARD_REFUSED"));`,
+      `const pausedFail = runner.evaluateDepegWithRedemptionGate({ asset: "USDC", redemptionRail: "CIRCLE_USDC", redemptionPaused: true, parDiscountBps: 200n, env: env0 });`,
+      `add(!pausedFail.accepted && pausedFail.hardKnifeCatchBlocked === true && pausedFail.reasons.includes("REDEMPTION_RAIL_PAUSED_OR_INACTIVE"));`,
+      `const thinFail = runner.evaluateDepegWithRedemptionGate({ asset: "USDe", redemptionRail: "ETHENA_MINT_REDEEM", parDiscountBps: 45n, gasBps: 5n, swapFeeBps: 5n, redemptionFeeBps: 10n, timeValueBps: 5n, counterpartyHaircutBps: 25n, minNetEdgeBps: 15n, env: env0 });`,
+      `add(!thinFail.accepted && thinFail.reasons.includes("NET_EDGE_BPS_AT_OR_BELOW_MIN"));`,
+      `disarmedOk = skyOk.liveArmed === false && skyOk.liveBroadcastCapable === false;`,
     );
   }
 

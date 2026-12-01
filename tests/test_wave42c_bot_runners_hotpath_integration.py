@@ -131,14 +131,15 @@ def test_soak_all_bots_includes_runner_hotpath_wiring_and_preserves_100pct_green
     assert doc["summary"]["bots"] == 10
     assert doc["summary"]["static_pass"] == 10
     assert doc["nextgen_hotpath"]["ok"] is True
-    assert doc["nextgen_hotpath"]["modules_pass"] == 6
+    assert doc["nextgen_hotpath"]["modules_pass"] == doc["nextgen_hotpath"]["modules_total"]
+    assert doc["nextgen_hotpath"]["modules_pass"] >= 6
     assert doc["nextgen_hotpath"]["checks_total"] >= 37
     assert doc["nextgen_hotpath"]["checks_fail"] == 0
 
     wiring = doc["runner_hotpath_wiring"]
     assert wiring["ok"] is True
-    assert wiring["runners_total"] == 6
-    assert wiring["runners_pass"] == 6
+    assert wiring["runners_total"] >= 6
+    assert wiring["runners_pass"] == wiring["runners_total"]
     assert wiring["runners_fail"] == 0
     assert wiring["checks_total"] >= 20
     assert wiring["checks_pass"] == wiring["checks_total"]
@@ -150,8 +151,11 @@ def test_soak_all_bots_includes_runner_hotpath_wiring_and_preserves_100pct_green
         assert row["export_verified"] is True
         assert row["disarmed_verified"] is True
         assert row["failure"] is None
+    w42c_runners = {row["runner"]: row for row in wiring["runners"]}
+    for runner_rel, _, _ in RUNNER_HOTPATH_PAIRS:
+        assert runner_rel in w42c_runners and w42c_runners[runner_rel]["ok"] is True
 
-    # Full --run-tests soak keeps 468/468 + 37/37 + 6/6 wiring green
+    # Full --run-tests soak keeps 468/468 + nextgen modules + all runner wirings green
     full = _run_node(["deploy/soak_all_bots.mjs", "--run-tests", "--json"], timeout=240)
     assert full.returncode == 0, f"soak --run-tests failed:\n{full.stderr}\n{full.stdout[-1200:]}"
     full_doc = json.loads(full.stdout)
@@ -162,7 +166,8 @@ def test_soak_all_bots_includes_runner_hotpath_wiring_and_preserves_100pct_green
     assert full_doc["summary"]["tests_pass"] == full_doc["summary"]["tests_total"]
     assert full_doc["summary"]["tests_fail"] == 0
     assert full_doc["runner_hotpath_wiring"]["ok"] is True
-    assert full_doc["runner_hotpath_wiring"]["runners_pass"] == 6
+    assert full_doc["runner_hotpath_wiring"]["runners_pass"] == full_doc["runner_hotpath_wiring"]["runners_total"]
+    assert full_doc["runner_hotpath_wiring"]["runners_pass"] >= 6
 
 
 def test_existing_soak_and_fleet_unit_suites_pass_100pct() -> None:
