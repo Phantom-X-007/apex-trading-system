@@ -134,6 +134,58 @@ export const NEXTGEN_HOTPATH_MODULES = Object.freeze([
   Object.freeze({ id: "deploy_multiregion_vps_orchestrator", bot: "deploy", file: "deploy/multiregion_vps_orchestrator.mjs" }),
 ]);
 
+/** Wave 42-C runner-to-hotpath wiring verification targets across all 5 bot runners + fleet_supervisor. */
+export const RUNNER_HOTPATH_WIRING_TARGETS = Object.freeze([
+  Object.freeze({
+    id: "sol_jito_runner_alt_shredstream",
+    bot: "sol_jito_bot",
+    runner: "sol_jito_bot/sol_jito_runner.mjs",
+    hotpathModule: "sol_jito_bot/alt_shredstream_adapter.mjs",
+    exportName: "evaluateNextgenShadowBundle",
+    probeKind: "sol_jito",
+  }),
+  Object.freeze({
+    id: "sui_keeper_gas_coin_pool_n16",
+    bot: "sui_mev_bot",
+    runner: "sui_mev_bot/sui_keeper.mjs",
+    hotpathModule: "sui_mev_bot/gas_coin_pool_n16.mjs",
+    exportName: "scheduleDryRunPtbWithGasPool",
+    probeKind: "sui_keeper",
+  }),
+  Object.freeze({
+    id: "meme_jito_runner_h1_h2_shield",
+    bot: "meme_jito_bot",
+    runner: "meme_jito_bot/meme_jito_runner.mjs",
+    hotpathModule: "meme_jito_bot/h1_h2_wash_bundler_shield.mjs",
+    exportName: "evaluateMemeCandidateWithH1H2Shield",
+    probeKind: "meme_jito",
+  }),
+  Object.freeze({
+    id: "hypercore_arb_runner_corewriter_buffer",
+    bot: "hypercore_evm_arb",
+    runner: "hypercore_evm_arb/hypercore_arb_runner.mjs",
+    hotpathModule: "hypercore_evm_arb/corewriter_async_buffer.mjs",
+    exportName: "evaluateDislocationWithCoreWriterBuffer",
+    probeKind: "hypercore_arb",
+  }),
+  Object.freeze({
+    id: "keeper_runner_flashblocks_router",
+    bot: "keepers_evm",
+    runner: "keepers_evm/keeper_runner.mjs",
+    hotpathModule: "keepers_evm/flashblocks_timeboost_router.mjs",
+    exportName: "planKeeperBundleWithNextgenRouter",
+    probeKind: "keepers_evm",
+  }),
+  Object.freeze({
+    id: "fleet_supervisor_multiregion_orchestrator",
+    bot: "deploy",
+    runner: "deploy/fleet_supervisor.mjs",
+    hotpathModule: "deploy/multiregion_vps_orchestrator.mjs",
+    exportName: "auditFleetNextgenReadiness",
+    probeKind: "fleet_supervisor",
+  }),
+]);
+
 /** The harness keeps its own list so a new fleet bot is a loud failure, not a silent gap. */
 export function checkCatalogSync(catalog = BOTS, fleet = FLEET) {
   const problems = [];
@@ -772,7 +824,225 @@ export function checkNextgenHotpath(root, { only = null, modules = NEXTGEN_HOTPA
   };
 }
 
-/** Build the soak report. `deps`: root, env, fetchImpl, runTests, catalog, nextgenModules. */
+// ------------------------------------------------------------------------------------------------------------------
+// Wave 42-C runner-to-hotpath wiring soak checks (proves all 6 runners import & execute Wave 41-C modules)
+// ------------------------------------------------------------------------------------------------------------------
+function buildRunnerWiringProbeScript(target, root) {
+  const runnerUrl = pathToFileURL(path.join(root, ...target.runner.split("/"))).href;
+  const hotpathUrl = pathToFileURL(path.join(root, ...target.hotpathModule.split("/"))).href;
+  const lines = [
+    `import * as runner from ${JSON.stringify(runnerUrl)};`,
+    `import * as hotpath from ${JSON.stringify(hotpathUrl)};`,
+    `const checks = [];`,
+    `const add = (ok) => checks.push(ok === true);`,
+    `const exportOk = typeof runner[${JSON.stringify(target.exportName)}] === "function";`,
+    `add(exportOk);`,
+    `let disarmedOk = false;`,
+  ];
+
+  if (target.probeKind === "sol_jito") {
+    lines.push(
+      `const env0 = { SOL_JITO_LIVE_ARMED: "0" };`,
+      `const good = runner.evaluateNextgenShadowBundle({ useBenchmarkFixture: true, borrowLamports: 10_000_000_000n, grossEvLamports: 450_000n, flashLender: "kamino", flashFeePpm: 10n, flashFeeVerified: true, minNetProfitLamports: 25_000n, competitorP75TipLamports: 60_000n, maxTipShareBp: 4_500n, env: env0 });`,
+      `add(good.accepted === true && good.v0TxBytes === 758 && good.legacyTxBytes === 1866 && good.broadcastsAttempted === 0);`,
+      `const mtuFail = runner.evaluateNextgenShadowBundle({ routeId: "sol_mtu_overflow", instructions: hotpath.BENCHMARK_5HOP_KAMINO_INSTRUCTIONS, altTables: {}, venues: ["raydium_clmm", "orca_whirlpool"], grossEvLamports: 450_000n, env: env0 });`,
+      `add(!mtuFail.accepted && mtuFail.failClosed && mtuFail.reasons.includes("SOLANA_MTU_1232_EXCEEDED"));`,
+      `const driftFail = runner.evaluateNextgenShadowBundle({ routeId: "sol_drift_block", venues: ["drift_v2", "raydium_clmm"], grossEvLamports: 450_000n, env: env0 });`,
+      `add(!driftFail.accepted && driftFail.driftBlocked && driftFail.reasons.includes("DRIFT_HARD_BLOCKED"));`,
+      `const zeroBpFail = runner.evaluateNextgenShadowBundle({ routeId: "sol_kamino_0bp", venues: ["raydium_clmm", "orca_whirlpool"], grossEvLamports: 450_000n, flashLender: "kamino", flashFeePpm: 0n, flashFeeVerified: false, env: env0 });`,
+      `add(!zeroBpFail.accepted && zeroBpFail.reasons.includes("KAMINO_UNVERIFIED_ZERO_BP_REFUSED"));`,
+      `disarmedOk = good.liveArmed === false && good.liveBroadcastCapable === false;`,
+    );
+  } else if (target.probeKind === "sui_keeper") {
+    lines.push(
+      `const env0 = { SUI_MEV_LIVE_ARMED: "0" };`,
+      `const ptbs = Array.from({ length: 16 }, (_, i) => ({ ptbId: "soak_ptb_" + i, requiredGasBudgetMist: 25_000_000n, ownedObjects: [["vault_" + i, 2n]], sharedObjects: [["pool_" + i, 5n, true]] }));`,
+      `const batch = runner.scheduleDryRunPtbWithGasPool({ ptbs, env: env0 });`,
+      `add(batch.reservedCount === 16 && batch.distinctGasCoinsLeased === 16 && batch.zeroDoubleSpendVerified === true && batch.broadcastsAttempted === 0);`,
+      `const equivPool = runner.scheduleDryRunPtbWithGasPool({ ptbId: "eq_1", requiredGasBudgetMist: 25_000_000n, ownedObjects: [["shared_owned_obj", 4n]], env: env0 });`,
+      `const equivHit = runner.scheduleDryRunPtbWithGasPool({ ptbId: "eq_2", requiredGasBudgetMist: 25_000_000n, ownedObjects: [["shared_owned_obj", 4n]], gasPool: equivPool.gasPool, env: env0 });`,
+      `add(equivPool.reserved === true && !equivHit.reserved && equivHit.equivocationConflict === true && equivHit.reasons.includes("SUI_OWNED_OBJECT_EQUIVOCATION_CONFLICT"));`,
+      `const lowFloor = runner.scheduleDryRunPtbWithGasPool({ ptbId: "low_floor_ptb", requiredGasBudgetMist: 50_000_000n, poolOptions: { coinCount: 4, balancePerCoinMist: 200_000_000n, minCoinBalanceMist: 50_000_000n }, env: env0 });`,
+      `add(!lowFloor.reserved && lowFloor.reserveFloorBreached === true && lowFloor.reasons.includes("SUI_POOL_GAS_RESERVE_BELOW_1_SUI_FLOOR"));`,
+      `disarmedOk = batch.liveArmed === false && batch.liveBroadcastCapable === false;`,
+    );
+  } else if (target.probeKind === "meme_jito") {
+    lines.push(
+      `const env0 = { MEME_JITO_LIVE_ARMED: "0" };`,
+      `const nowMs = 1_795_996_800_000;`,
+      `const cleanH1 = { nowMs, observedMs: nowMs - 5_000, volumeUsd: "120000", uniqueTraders: 400, baselineVolumePerTraderUsd: "350", circularFlowRatio: "0.02", sharedFunderRatio: "0.05", volumeMultiple: "1.1", holderGrowthRatio: "0.18", roundRepeatRatio: "0.04", perpListed: false };`,
+      `const cleanH2 = { nowMs, observedMs: nowMs - 5_000, previousMs: nowMs - 605_000, totalSupply: "1000000000", prevClusterBalance: "40000000", clusterBalance: "40000000", largestWalletBalance: "10000000", perpListed: false, shortOpen: false };`,
+      `const okClean = runner.evaluateMemeCandidateWithH1H2Shield({ h1: cleanH1, h2: cleanH2, env: env0 });`,
+      `add(okClean.ok === true && okClean.decision === "CLEAN" && okClean.snipeAllowed === true && okClean.broadcastsAttempted === 0);`,
+      `const vetoLong = runner.evaluateMemeCandidateWithH1H2Shield({ h1: { ...cleanH1, volumeUsd: "900000", uniqueTraders: 300, baselineVolumePerTraderUsd: "500", circularFlowRatio: "0.38", sharedFunderRatio: "0.55", volumeMultiple: "4.2", holderGrowthRatio: "0.00", roundRepeatRatio: "0.58", perpListed: false }, h2: cleanH2, env: env0 });`,
+      `add(vetoLong.ok === true && vetoLong.decision === "VETO_LONG" && vetoLong.snipeAllowed === false);`,
+      `const shortPerp = runner.evaluateMemeCandidateWithH1H2Shield({ h1: { ...cleanH1, perpListed: true, enforcementPublishedMs: nowMs - 60_000 }, h2: cleanH2, env: env0 });`,
+      `add(shortPerp.ok === true && shortPerp.decision === "SHORT_PERP_CANDIDATE" && shortPerp.snipeAllowed === false && shortPerp.shortPerpCandidate === true);`,
+      `const nanFail = runner.evaluateMemeCandidateWithH1H2Shield({ h1: { ...cleanH1, circularFlowRatio: Number.NaN }, h2: cleanH2, env: env0 });`,
+      `add(nanFail.ok === false && nanFail.failClosed === true && nanFail.decision === "VETO_LONG" && nanFail.snipeAllowed === false);`,
+      `disarmedOk = okClean.liveArmed === false && okClean.liveBroadcastCapable === false;`,
+    );
+  } else if (target.probeKind === "hypercore_arb") {
+    lines.push(
+      `const env0 = { HYPERCORE_ARB_LIVE_ARMED: "0" };`,
+      `const base = { asset: "HYPE", direction: "DISCOUNT", settlementMode: "COREWRITER_HEDGED_RESIDUAL", evmBlockLatencyMs: 1_000, coreSettlementBlocks: 5, coreBlockLatencyMs: 200, bridgeQueueDelayMs: 3_000, sigma1dBp: 500n, zScale100: 300n, extraJumpCushionBp: 2n, flashPrincipalUsdMicro: 50_000_000_000n, flashFeeUsdMicro: 0n, atomicEvmRepaymentUsdMicro: 50_000_000_000n, residualNotionalUsdMicro: 10_000_000_000n, grossEdgeUsdMicro: 120_000_000n, minNetProfitUsdMicro: 5_000_000n, safetyMarginUsdMicro: 2_000_000n, estimatedGasUnits: 640_000n, gasPriceWei: 100_000_000n, hypeUsdMicro: 25_000_000n, hypeGasReserveWei: 2_000_000_000_000_000_000n, env: env0 };`,
+      `const okPlan = runner.evaluateDislocationWithCoreWriterBuffer(base);`,
+      `add(okPlan.accepted === true && okPlan.corewriterSettlementMode === "ASYNCHRONOUS" && okPlan.corewriterSingleTxAtomic === false && okPlan.adverseMoveBufferBp === 14n && okPlan.broadcastsAttempted === 0);`,
+      `const atomicRefused = runner.evaluateDislocationWithCoreWriterBuffer({ ...base, assumeAtomicSettlement: true });`,
+      `add(!atomicRefused.accepted && atomicRefused.reasons.includes("COREWRITER_NON_ATOMIC_INSTANT_SETTLEMENT_REFUSED"));`,
+      `const gasCapRefused = runner.evaluateDislocationWithCoreWriterBuffer({ ...base, estimatedGasUnits: 2_800_000n });`,
+      `add(!gasCapRefused.accepted && gasCapRefused.reasons.includes("HYPEREVM_SMALL_BLOCK_2_7M_GAS_CAP_EXCEEDED"));`,
+      `const hypeFloorRefused = runner.evaluateDislocationWithCoreWriterBuffer({ ...base, hypeGasReserveWei: 400_000_000_000_000_000n });`,
+      `add(!hypeFloorRefused.accepted && hypeFloorRefused.reasons.includes("HYPE_GAS_RESERVE_BELOW_FLOOR"));`,
+      `disarmedOk = okPlan.liveArmed === false && okPlan.liveBroadcastCapable === false;`,
+    );
+  } else if (target.probeKind === "keepers_evm") {
+    lines.push(
+      `const env0 = { KEEPER_LIVE_ARMED: "0" };`,
+      `const nowMs = 1_795_996_800_000;`,
+      `const revmGood = { simEngine: "local_revm", simReverted: false, simulatedGasUsed: 260_000n, gasSafetyCeiling: 500_000n, gasPriceWei: 15_000_000_000n, builderTipWei: 4_000_000_000_000_000n, grossProfitWei: 25_000_000_000_000_000n, flashLoanFeeWei: 1_000_000_000_000_000n, safetyMarginWei: 1_000_000_000_000_000n, expectedOutAmount: 1_000_000_000n, simulatedOutAmount: 999_500_000n, minOutAmount: 995_000_000n, simStateBlock: 22_000_100, headBlock: 22_000_100, simTsMs: nowMs - 40, nowMs };`,
+      `const ethPlan = runner.planKeeperBundleWithNextgenRouter({ chain: "ethereum", revm: revmGood, expectedNetProfitWei: 20_000_000_000_000_000n, estimatedGasUnits: 260_000n, env: env0 });`,
+      `add(ethPlan.accepted === true && ethPlan.routePlan.builderCount === 4 && ethPlan.publicMempoolAllowed === false && ethPlan.broadcastsAttempted === 0);`,
+      `const basePlan = runner.planKeeperBundleWithNextgenRouter({ chain: "base", revm: revmGood, expectedNetProfitWei: 8_000_000_000_000_000n, estimatedGasUnits: 260_000n, flashblocksElapsedMs: 55, rpcRttMs: 18, env: env0 });`,
+      `add(basePlan.accepted === true && basePlan.inclusionPath === "BASE_200MS_FLASHBLOCKS");`,
+      `const revmFail = runner.planKeeperBundleWithNextgenRouter({ chain: "ethereum", revm: { ...revmGood, simReverted: true }, expectedNetProfitWei: 20_000_000_000_000_000n, estimatedGasUnits: 260_000n, env: env0 });`,
+      `add(!revmFail.accepted && revmFail.reasons.includes("REVM_SIMULATION_REVERTED"));`,
+      `const arbNeg = runner.planKeeperBundleWithNextgenRouter({ chain: "arbitrum", revm: revmGood, expectedNetProfitWei: 12_000_000_000_000_000n, expressLaneBidWei: 11_000_000_000_000_000n, env: env0 });`,
+      `add(!arbNeg.accepted && arbNeg.routePlan.negativeEvRefused === true);`,
+      `disarmedOk = ethPlan.liveArmed === false && ethPlan.liveBroadcastCapable === false;`,
+    );
+  } else if (target.probeKind === "fleet_supervisor") {
+    lines.push(
+      `const clean = await runner.auditFleetNextgenReadiness({ root: ${JSON.stringify(root)}, env: {} });`,
+      `add(clean.ok === true && clean.allBotsDisarmedVerified === true && clean.tailscaleOnlyVerified === true && clean.manifestSealVerified === true && clean.totalLaneABots === 10);`,
+      `const badBind = await runner.auditFleetNextgenReadiness({ root: ${JSON.stringify(root)}, regionOverrides: { tokyo_hl_hyperevm: { bindAddress: "0.0.0.0" } }, env: {} });`,
+      `add(!badBind.ok && badBind.tailscaleOnlyVerified === false);`,
+      `const badArm = await runner.auditFleetNextgenReadiness({ root: ${JSON.stringify(root)}, env: { SOL_JITO_LIVE_ARMED: "1" } });`,
+      `add(!badArm.ok && badArm.allBotsDisarmedVerified === false);`,
+      `disarmedOk = clean.liveArmed === false && clean.liveBroadcastCapable === false;`,
+    );
+  }
+
+  lines.push(
+    `const pass = checks.filter(Boolean).length;`,
+    `const fail = checks.length - pass;`,
+    `process.stdout.write(JSON.stringify({ ok: exportOk && disarmedOk && fail === 0 && checks.length > 0, export_verified: exportOk, disarmed_verified: disarmedOk, checks_total: checks.length, checks_pass: pass, checks_fail: fail }));`,
+  );
+  return lines.join("\n");
+}
+
+/** Verifies one runner imports and executes its corresponding Wave 41-C hot-path module end-to-end. */
+export function checkRunnerHotpathTarget(target, root, { env = process.env, timeoutMs = 30_000 } = {}) {
+  const runnerAbs = path.join(root, ...target.runner.split("/"));
+  const moduleBasename = path.basename(target.hotpathModule);
+  const src = readText(runnerAbs);
+  if (!src.ok) {
+    return {
+      id: target.id,
+      bot: target.bot,
+      runner: target.runner,
+      hotpath_module: target.hotpathModule,
+      export_name: target.exportName,
+      ok: false,
+      source_wired: false,
+      syntax_ok: false,
+      export_verified: false,
+      disarmed_verified: false,
+      checks_total: 0,
+      checks_pass: 0,
+      checks_fail: 0,
+      failure: `RUNNER_FILE_${src.code}`,
+    };
+  }
+
+  const sourceWired = src.text.includes(moduleBasename);
+  const childEnv = hermeticTestEnv(env);
+  const syntaxProc = spawnSync(process.execPath, ["--check", runnerAbs], {
+    cwd: root, env: childEnv, encoding: "utf8", windowsHide: true, shell: false, timeout: timeoutMs,
+  });
+  const syntaxOk = !syntaxProc.error && syntaxProc.status === 0;
+
+  let exportVerified = false;
+  let disarmedVerified = false;
+  let checksTotal = 0;
+  let checksPass = 0;
+  let checksFail = 0;
+  let probeOk = false;
+  let failure = null;
+
+  if (!sourceWired) failure = "HOTPATH_MODULE_NOT_WIRED_IN_RUNNER";
+  else if (!syntaxOk) failure = "RUNNER_SYNTAX_CHECK_FAILED";
+  else {
+    const script = buildRunnerWiringProbeScript(target, root);
+    const probeProc = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: root, env: childEnv, encoding: "utf8", windowsHide: true, shell: false, timeout: timeoutMs, maxBuffer: MAX_CAPTURE,
+    });
+    if (probeProc.error || probeProc.status !== 0) {
+      failure = probeProc.error ? "WIRING_PROBE_SPAWN_ERROR" : "WIRING_PROBE_NONZERO_EXIT";
+    } else {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(probeProc.stdout || "");
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        failure = "WIRING_PROBE_INVALID_JSON";
+      } else {
+        exportVerified = parsed.export_verified === true;
+        disarmedVerified = parsed.disarmed_verified === true;
+        checksTotal = Number.isInteger(parsed.checks_total) && parsed.checks_total >= 0 ? parsed.checks_total : 0;
+        checksPass = Number.isInteger(parsed.checks_pass) && parsed.checks_pass >= 0 ? parsed.checks_pass : 0;
+        checksFail = Number.isInteger(parsed.checks_fail) && parsed.checks_fail >= 0 ? parsed.checks_fail : 0;
+        probeOk = parsed.ok === true && exportVerified && disarmedVerified && checksTotal > 0 && checksPass === checksTotal && checksFail === 0;
+        if (!probeOk) {
+          failure = !exportVerified ? "WIRING_EXPORT_MISSING" : !disarmedVerified ? "WIRING_NOT_DISARMED" : "WIRING_PROBE_ASSERTIONS_FAILED";
+        }
+      }
+    }
+  }
+
+  const ok = sourceWired && syntaxOk && exportVerified && disarmedVerified && probeOk;
+  return {
+    id: target.id,
+    bot: target.bot,
+    runner: target.runner,
+    hotpath_module: target.hotpathModule,
+    export_name: target.exportName,
+    ok,
+    source_wired: sourceWired,
+    syntax_ok: syntaxOk,
+    export_verified: exportVerified,
+    disarmed_verified: disarmedVerified,
+    checks_total: checksTotal,
+    checks_pass: checksPass,
+    checks_fail: checksFail,
+    failure: ok ? null : failure,
+  };
+}
+
+/** Soak-verifies runner-to-hotpath wiring across all selected Wave 42-C targets under `root`. */
+export function checkRunnerHotpathWiring(root, { only = null, targets = RUNNER_HOTPATH_WIRING_TARGETS, env = process.env, timeoutMs = 30_000 } = {}) {
+  const selected = only ? targets.filter((t) => only.has(t.bot)) : [...targets];
+  const results = selected.map((target) => checkRunnerHotpathTarget(target, root, { env, timeoutMs }));
+  const runnersPass = results.filter((r) => r.ok).length;
+  const runnersFail = results.length - runnersPass;
+  const checksTotal = results.reduce((n, r) => n + r.checks_total, 0);
+  const checksPass = results.reduce((n, r) => n + r.checks_pass, 0);
+  const checksFail = results.reduce((n, r) => n + r.checks_fail, 0);
+  return {
+    ok: runnersFail === 0,
+    runners_total: results.length,
+    runners_pass: runnersPass,
+    runners_fail: runnersFail,
+    checks_total: checksTotal,
+    checks_pass: checksPass,
+    checks_fail: checksFail,
+    runners: results,
+  };
+}
+
+/** Build the soak report. `deps`: root, env, fetchImpl, runTests, catalog, nextgenModules, runnerHotpathTargets. */
 export async function buildReport(opts = {}, deps = {}) {
   const root = path.resolve(deps.root ?? opts.root ?? DEFAULT_ROOT);
   const env = deps.env ?? process.env;
@@ -788,6 +1058,10 @@ export async function buildReport(opts = {}, deps = {}) {
   const nextgenHotpath =
     !deps.catalog || deps.nextgenModules
       ? checkNextgenHotpath(root, { only, modules: deps.nextgenModules ?? NEXTGEN_HOTPATH_MODULES, env, timeoutMs: Math.min(testTimeoutMs, 30_000) })
+      : null;
+  const runnerHotpathWiring =
+    !deps.catalog || deps.runnerHotpathTargets
+      ? checkRunnerHotpathWiring(root, { only, targets: deps.runnerHotpathTargets ?? RUNNER_HOTPATH_WIRING_TARGETS, env, timeoutMs: Math.min(testTimeoutMs, 30_000) })
       : null;
 
   const staticResults = selected.map((bot) => checkBotStatic(bot, root));
@@ -817,6 +1091,9 @@ export async function buildReport(opts = {}, deps = {}) {
   if (nextgenHotpath && !nextgenHotpath.ok) {
     for (const m of nextgenHotpath.modules) if (!m.ok) warnings.push(`NEXTGEN_MODULE_FAILED:${m.id}:${m.failure}`);
   }
+  if (runnerHotpathWiring && !runnerHotpathWiring.ok) {
+    for (const r of runnerHotpathWiring.runners) if (!r.ok) warnings.push(`RUNNER_HOTPATH_WIRING_FAILED:${r.id}:${r.failure}`);
+  }
   const summary = {
     bots: bots.length,
     static_pass: bots.filter((b) => b.static.ok).length,
@@ -837,7 +1114,8 @@ export async function buildReport(opts = {}, deps = {}) {
     bots.length > 0 &&
     bots.every((b) => b.ok) &&
     (catalogCheck === null || catalogCheck.ok) &&
-    (nextgenHotpath === null || nextgenHotpath.ok)
+    (nextgenHotpath === null || nextgenHotpath.ok) &&
+    (runnerHotpathWiring === null || runnerHotpathWiring.ok)
       ? "PASS"
       : "FAIL";
   const report = scrubDeep({
@@ -847,6 +1125,7 @@ export async function buildReport(opts = {}, deps = {}) {
     modes: { static: true, run_tests: opts.runTests === true, live_rpc: opts.liveRpc === true },
     catalog: catalogCheck ?? { ok: true, problems: [], harness_bots: catalog.length, fleet_bots: null, excluded: [] },
     ...(nextgenHotpath ? { nextgen_hotpath: nextgenHotpath } : {}),
+    ...(runnerHotpathWiring ? { runner_hotpath_wiring: runnerHotpathWiring } : {}),
     summary,
     verdict,
     warnings,
@@ -877,6 +1156,11 @@ export function renderText(report) {
   if (ng && ng.modules_total > 0) {
     for (const m of ng.modules) if (!m.ok) out.push(`  nextgen ${m.id}: ${m.failure}`);
     out.push(`nextgen hot-path ${ng.modules_pass}/${ng.modules_total} modules (${ng.checks_pass}/${ng.checks_total} checks, ${ng.checks_fail} failed)`);
+  }
+  const rw = report.runner_hotpath_wiring;
+  if (rw && rw.runners_total > 0) {
+    for (const r of rw.runners) if (!r.ok) out.push(`  wiring ${r.id}: ${r.failure}`);
+    out.push(`runner hot-path wiring ${rw.runners_pass}/${rw.runners_total} runners (${rw.checks_pass}/${rw.checks_total} checks, ${rw.checks_fail} failed)`);
   }
   out.push(
     `static ${s.static_pass}/${s.bots}`

@@ -14,6 +14,7 @@
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  BPS,
   BROADCAST_CAPABLE,
   DEFAULT_STATE_DIR,
   FN_AGGREGATE3,
@@ -63,6 +64,20 @@ import {
   DEFAULT_SCAN_CONFIG,
   scanDislocations,
 } from "./dislocation_scanner.mjs";
+import {
+  COREWRITER_REPAYS_FLASH,
+  COREWRITER_SETTLEMENT_MODE,
+  COREWRITER_SINGLE_TX_ATOMIC,
+  DEFAULT_BUFFER_Z_SCALE100,
+  DEFAULT_CORE_PERP_TAKER_FEE_BP,
+  DEFAULT_MIN_HYPE_GAS_RESERVE_WEI,
+  DEFAULT_SIGMA_1D_BP,
+  HYPEREVM_SMALL_BLOCK_GAS_CAP,
+  MAX_COREWRITER_DELAY_MS,
+  SCHEMA as COREWRITER_BUFFER_SCHEMA,
+  computeAdverseMoveBuffer,
+  evaluateCoreWriterAsyncBuffer,
+} from "./corewriter_async_buffer.mjs";
 import {
   DeterministicFailureCache,
   ExactHopQuoteCache,
@@ -446,6 +461,90 @@ function abiDecodeAggregate3Input(calldataHex) {
   return [rows];
 }
 
+/**
+ * Wave 42-C — Cross-domain HyperEVM <-> HyperCore dislocation evaluator wired directly to
+ * `corewriter_async_buffer.mjs`. Enforces:
+ *   - Asynchronous non-atomic `CoreWriter` settlement (`COREWRITER_SETTLEMENT_MODE = "ASYNCHRONOUS"`,
+ *     strictly refusing instant-atomic `FL05` assumptions!)
+ *   - Settlement-lag adverse-move volatility reserve (`computeAdverseMoveBuffer`) + Core perp taker fee
+ *   - HyperEVM `2,700,000` small-block gas cap & `1.00 HYPE` reserve floor
+ *   - Atomic EVM-only flash-loan repayment & `HYPERCORE_ARB_LIVE_ARMED=0` disarmed guard
+ */
+export function evaluateDislocationWithCoreWriterBuffer(params = {}) {
+  const {
+    basisAlert = null,
+    dislocation = null,
+    env = process.env,
+    ...rest
+  } = params ?? {};
+  assertDisarmed(env);
+
+  const source = basisAlert ?? dislocation ?? null;
+  let derived = {};
+  if (source && typeof source === "object") {
+    const pairStr = String(source.pair || source.asset || "HYPE/USDC");
+    const assetFromPair = pairStr.split("/")[0].replace(/^W(?=HYPE$)/i, "") || "HYPE";
+    const sideStr = String(source.side || source.direction || "DISCOUNT").toUpperCase();
+    const direction = sideStr.includes("PREMIUM") ? "PREMIUM" : "DISCOUNT";
+    const principal =
+      rest.flashPrincipalUsdMicro ??
+      source.flashPrincipalUsdMicro ??
+      DEFAULT_SCAN_CONFIG.defaultFlashNotionalUsdMicro;
+    const residual =
+      rest.residualNotionalUsdMicro ??
+      source.residualNotionalUsdMicro ??
+      (principal > 0n ? principal / 5n : 10_000n * USD_MICRO);
+    const basisBp =
+      typeof source.actionableBasisBp === "bigint" && source.actionableBasisBp > 0n
+        ? source.actionableBasisBp
+        : 0n;
+    const derivedGrossEdge =
+      rest.grossEdgeUsdMicro ??
+      source.grossEdgeUsdMicro ??
+      (basisBp > 0n ? (residual * basisBp) / BPS : 0n);
+
+    derived = {
+      asset: assetFromPair,
+      direction,
+      flashPrincipalUsdMicro: principal,
+      atomicEvmRepaymentUsdMicro: rest.atomicEvmRepaymentUsdMicro ?? principal,
+      residualNotionalUsdMicro: residual,
+      grossEdgeUsdMicro: derivedGrossEdge,
+      coreTakerFeeBp:
+        typeof source.coreTakerFeeBp === "bigint"
+          ? source.coreTakerFeeBp
+          : DEFAULT_CORE_PERP_TAKER_FEE_BP,
+    };
+  }
+
+  const evaluation = evaluateCoreWriterAsyncBuffer({
+    ...derived,
+    ...rest,
+    env,
+  });
+
+  return {
+    ...evaluation,
+    runnerWired: true,
+    dryRunOnly: true,
+    liveArmed: false,
+    broadcastCapable: BROADCAST_CAPABLE,
+    bufferSchema: COREWRITER_BUFFER_SCHEMA,
+  };
+}
+
+export {
+  COREWRITER_SETTLEMENT_MODE,
+  COREWRITER_SINGLE_TX_ATOMIC,
+  COREWRITER_REPAYS_FLASH,
+  HYPEREVM_SMALL_BLOCK_GAS_CAP,
+  MAX_COREWRITER_DELAY_MS,
+  DEFAULT_MIN_HYPE_GAS_RESERVE_WEI,
+  DEFAULT_SIGMA_1D_BP,
+  DEFAULT_BUFFER_Z_SCALE100,
+  computeAdverseMoveBuffer,
+};
+
 // ---------------------------------------------------------------------------------------------------------------
 // Single Scan Cycle & Atomic Persistence
 // ---------------------------------------------------------------------------------------------------------------
@@ -538,8 +637,44 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
     );
   }
 
+  // Wave 42-C: Evaluate every cross-domain Track 2 basis dislocation through the non-atomic CoreWriter async buffer
+  const hypeCoreSnap = snapshot.assets?.HYPE ?? snapshot.assets?.WHYPE ?? null;
+  const hypeRefWad = hypeCoreSnap?.spotPxWad ?? hypeCoreSnap?.markPxWad ?? hypeCoreSnap?.oraclePxWad ?? null;
+  const hypeUsdMicro =
+    typeof hypeRefWad === "bigint" && hypeRefWad > 0n
+      ? (hypeRefWad * USD_MICRO) / WAD
+      : 25n * USD_MICRO;
+  const safeGasPriceWei = gasPriceWei > 0n ? gasPriceWei : 100_000_000n;
+  const snapTsMs = Math.min(nowMs, Math.max(1, Number(head.timestampMs)));
+  const coreWriterEvaluations = [];
+
   // Emit Track 2 basis dislocation alerts
   for (const basis of scan.track2.basisAlerts) {
+    const cwEval = evaluateDislocationWithCoreWriterBuffer({
+      basisAlert: basis,
+      flashPrincipalUsdMicro: cfg.scanCfg.defaultFlashNotionalUsdMicro,
+      gasPriceWei: safeGasPriceWei,
+      hypeUsdMicro: hypeUsdMicro > 0n ? hypeUsdMicro : 25n * USD_MICRO,
+      quoteTsMs: snapTsMs,
+      coreMarkTsMs: snapTsMs,
+      nowMs,
+      maxTelemetryAgeMs: cfg.scanCfg.maxTelemetryAgeMs,
+      env: { HYPERCORE_ARB_LIVE_ARMED: "0" },
+    });
+    coreWriterEvaluations.push({
+      alertId: basis.alertId,
+      pair: basis.pair,
+      poolId: basis.poolId,
+      accepted: cwEval.accepted,
+      status: cwEval.status,
+      settlementMode: cwEval.corewriterSettlementMode,
+      singleTxAtomic: cwEval.corewriterSingleTxAtomic,
+      totalDelayMs: cwEval.totalDelayMs,
+      adverseMoveBufferBp: cwEval.adverseMoveBufferBp,
+      requiredRiskReserveUsd: cwEval.requiredRiskReserveUsd,
+      netExpectedProfitUsd: cwEval.netExpectedProfitUsd,
+      reasons: cwEval.reasons,
+    });
     const prev = lastAlerts.get(basis.alertId);
     if (prev !== undefined && cycle - prev < REALERT_EVERY_CYCLES) continue;
     lastAlerts.set(basis.alertId, cycle);
@@ -557,9 +692,17 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
       actionableBasisBp: basis.actionableBasisBp,
       signedBasisBp: basis.signedBasisBp,
       nonAtomicReadOnly: true,
+      coreWriterAsyncBuffer: {
+        accepted: cwEval.accepted,
+        status: cwEval.status,
+        settlementMode: cwEval.corewriterSettlementMode,
+        singleTxAtomic: cwEval.corewriterSingleTxAtomic,
+        adverseMoveBufferBp: cwEval.adverseMoveBufferBp,
+        netExpectedProfitUsd: cwEval.netExpectedProfitUsd,
+      },
     });
     say(
-      `TRACK2 BASIS_${basis.severity} ${basis.pair} ${basis.poolId} ${basis.side} basis=${basis.actionableBasisBp}bp (read-only)`,
+      `TRACK2 BASIS_${basis.severity} ${basis.pair} ${basis.poolId} ${basis.side} basis=${basis.actionableBasisBp}bp cw_buf=${cwEval.adverseMoveBufferBp}bp cw_status=${cwEval.status} (read-only)`,
     );
   }
 
@@ -608,6 +751,18 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
       track1Actionable: scan.track1.actionable,
       track2BasisAlerts: scan.track2.basisAlerts,
       track2FundingAlerts: scan.track2.fundingAlerts,
+      coreWriterAsyncBuffer: {
+        schema: COREWRITER_BUFFER_SCHEMA,
+        settlementMode: COREWRITER_SETTLEMENT_MODE,
+        singleTxAtomic: COREWRITER_SINGLE_TX_ATOMIC,
+        repaysFlash: COREWRITER_REPAYS_FLASH,
+        smallBlockGasCap: HYPEREVM_SMALL_BLOCK_GAS_CAP,
+        minHypeGasReserveWei: DEFAULT_MIN_HYPE_GAS_RESERVE_WEI,
+        evaluatedCount: coreWriterEvaluations.length,
+        approvedCount: coreWriterEvaluations.filter((e) => e.accepted).length,
+        rejectedCount: coreWriterEvaluations.filter((e) => !e.accepted).length,
+        evaluations: coreWriterEvaluations,
+      },
       rejectedAssets: scan.rejectedAssets,
       rejectedPools: scan.rejectedPools,
     },

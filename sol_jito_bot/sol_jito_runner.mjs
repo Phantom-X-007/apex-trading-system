@@ -16,6 +16,7 @@
  *     `state/paper/sol_jito_bot/events.jsonl`.
  */
 
+import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -24,8 +25,10 @@ import {
   DEFAULT_STATE_DIR,
   LIVE_BROADCAST_CAPABLE,
   LiveArmViolationError,
+  SOL_BASE_SIGNATURE_FEE_LAMPORTS,
   SOL_MAX_TX_COMPUTE_UNITS,
   appendRotatedEvent,
+  atomicWriteFile,
   atomicWriteJson,
   createCoalescedLoop,
   createSolanaReadOnlyRpcClient,
@@ -34,6 +37,8 @@ import {
   errText,
   evaluateDryRunGuard,
   formatLamportsAsSol,
+  formatUsdMicros,
+  lamportsToUsdMicrosDown,
   redactUrl,
   serializeJsonSafe,
   toStrictBigInt,
@@ -62,10 +67,22 @@ import {
   createPoolDiscoveryFeeder,
 } from "./pool_discovery_feeder.mjs";
 import { RouteGraph } from "./route_graph.mjs";
+import {
+  BENCHMARK_5HOP_KAMINO_ALTS,
+  BENCHMARK_5HOP_KAMINO_INSTRUCTIONS,
+  DEFAULT_STAKED_ENDPOINTS,
+  JITO_MIN_TIP_LAMPORTS,
+  SCHEMA as ALT_ADAPTER_SCHEMA,
+  SOLANA_MAX_TX_BYTES,
+  packSolanaV0AltTransaction,
+  scoreShredstreamSwqosRouting,
+  validateJitoTipBounds,
+} from "./alt_shredstream_adapter.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 
 export const SCHEMA = "apex.sol_jito_bot.keeper_status.v1";
+export const SHADOW_TELEMETRY_SCHEMA = "apex.sol_jito_bot.shadow_replay_summary.v1";
 
 // Public read-only Solana mainnet fallback (never contains private tokens)
 export const DEFAULT_PUBLIC_SOL_RPC_URL = "https://api.mainnet-beta.solana.com";
@@ -76,6 +93,7 @@ export function parseCliArgs(argv = []) {
   let liveCatalog = false;
   let pollMs = null;
   let stateDir = null;
+  let emitShadowTelemetryDir = null;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = String(argv[i]);
@@ -107,6 +125,20 @@ export function parseCliArgs(argv = []) {
       const val = arg.slice("--state-dir=".length);
       if (!val) throw new RangeError("--state-dir requires a path");
       stateDir = path.resolve(val);
+    } else if (arg === "--emit-shadow-telemetry") {
+      const next = argv[++i];
+      if (!next || String(next).startsWith("--")) {
+        throw new RangeError("--emit-shadow-telemetry requires a target directory path");
+      }
+      emitShadowTelemetryDir = path.resolve(String(next));
+      once = true;
+    } else if (arg.startsWith("--emit-shadow-telemetry=")) {
+      const val = arg.slice("--emit-shadow-telemetry=".length);
+      if (!val) {
+        throw new RangeError("--emit-shadow-telemetry requires a target directory path");
+      }
+      emitShadowTelemetryDir = path.resolve(val);
+      once = true;
     } else {
       throw new RangeError(`Unknown CLI flag: ${redactUrl(arg).slice(0, 64)}`);
     }
@@ -115,9 +147,19 @@ export function parseCliArgs(argv = []) {
   if (liveCatalog && useSample) {
     throw new RangeError("--live-catalog cannot be combined with --sample (sample mode is offline)");
   }
+  if (liveCatalog && emitShadowTelemetryDir) {
+    throw new RangeError("--live-catalog cannot be combined with --emit-shadow-telemetry (shadow telemetry is offline)");
+  }
 
-  // `liveCatalog` is only present when requested so the default parse shape is unchanged.
-  return { once, useSample, pollMs, stateDir, ...(liveCatalog ? { liveCatalog: true } : {}) };
+  // Optional flags are only attached when requested so the default parse shape is unchanged.
+  return {
+    once,
+    useSample,
+    pollMs,
+    stateDir,
+    ...(liveCatalog ? { liveCatalog: true } : {}),
+    ...(emitShadowTelemetryDir ? { emitShadowTelemetryDir } : {}),
+  };
 }
 
 function parseOptionalBigIntEnv(env, key, fallback, bounds = {}) {
@@ -316,6 +358,455 @@ export async function runLiveCatalogStage({
   };
 }
 
+function sortCanonicalJson(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "bigint") return value.toString();
+  if (Array.isArray(value)) return value.map(sortCanonicalJson);
+  if (typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      out[key] = sortCanonicalJson(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function canonicalCompactJson(value) {
+  return JSON.stringify(sortCanonicalJson(value));
+}
+
+function sha256Hex(text) {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function formatIsoUtcSeconds(ms) {
+  const iso = new Date(ms).toISOString();
+  return `${iso.slice(0, 19)}Z`;
+}
+
+function buildInstructionsFromOpportunity(opportunity) {
+  const planSteps = Array.isArray(opportunity?.atomicV0Plan?.instructions)
+    ? opportunity.atomicV0Plan.instructions
+    : null;
+  if (planSteps && planSteps.length > 0) {
+    return planSteps.map((step, idx) => {
+      const programId = String(step.program || step.venue || `prog_step_${idx}`);
+      const accts = [["fee_payer_signer", true, true]];
+      if (step.venue) accts.push([`venue_${String(step.venue)}`, false, true]);
+      if (step.obligationId) accts.push([`obl_${String(step.obligationId)}`, false, true]);
+      if (step.lstMint) accts.push([`mint_${String(step.lstMint)}`, false, false]);
+      if (step.tipAccount) accts.push([`tip_${String(step.tipAccount)}`, false, true]);
+      return { programId, accounts: accts, dataBytes: 24 };
+    });
+  }
+  const prog = String(
+    opportunity?.programId ||
+      opportunity?.protocol ||
+      opportunity?.dexVenue ||
+      "prog_sol_jito_shadow",
+  );
+  return [
+    {
+      programId: prog,
+      accounts: [
+        ["fee_payer_signer", true, true],
+        [`acct_${String(opportunity?.obligationId || opportunity?.opportunityId || "shadow")}`, false, true],
+      ],
+      dataBytes: 24,
+    },
+  ];
+}
+
+function deriveOpportunityParams(opportunity, jitoConfig = {}) {
+  const isLending = opportunity?.kind === "SOL_LENDING_LIQUIDATION";
+  const routeId = String(
+    opportunity?.obligationId || opportunity?.opportunityId || "sol_jito_shadow_bundle",
+  );
+  const venues = [];
+  if (opportunity?.protocol) venues.push(String(opportunity.protocol));
+  if (opportunity?.swapVenue) venues.push(String(opportunity.swapVenue));
+  if (opportunity?.dexVenue) venues.push(String(opportunity.dexVenue));
+  if (opportunity?.sanctumVenue) venues.push(String(opportunity.sanctumVenue));
+  const resolvedVenues = venues.length > 0 ? [...new Set(venues)] : ["raydium_clmm"];
+
+  const flashRaw = String(opportunity?.flashProvider || "klend").trim().toLowerCase();
+  const flashLender = flashRaw === "klend" ? "kamino" : flashRaw;
+  let flashFeePpm = flashLender === "marginfi" ? 0n : 10n;
+  if (flashLender === "kamino") {
+    const bpCeil = opportunity?.kaminoFlash?.effectiveFeeBpCeil;
+    if (typeof bpCeil === "bigint") {
+      flashFeePpm = bpCeil > 0n ? (bpCeil * 100n <= 100n ? bpCeil * 100n : 100n) : 0n;
+    } else {
+      flashFeePpm = 10n;
+    }
+  }
+  const grossEvLamports =
+    typeof opportunity?.grossProfitLamports === "bigint"
+      ? opportunity.grossProfitLamports
+      : typeof opportunity?.netProfitLamports === "bigint"
+        ? opportunity.netProfitLamports + 100_000n
+        : 450_000n;
+
+  return {
+    routeId,
+    venues: resolvedVenues,
+    flashLender,
+    flashFeePpm,
+    flashFeeVerified: true,
+    flashFeeLamports: typeof opportunity?.flashFeeLamports === "bigint" ? opportunity.flashFeeLamports : 0n,
+    grossEvLamports,
+    baseFeeLamports: opportunity?.jito?.baseFeeLamports ?? SOL_BASE_SIGNATURE_FEE_LAMPORTS,
+    priorityFeeLamports: opportunity?.jito?.priorityFeeLamports ?? 15_000n,
+    minNetProfitLamports: jitoConfig.minProfitLamports ?? DEFAULT_MIN_PROFIT_LAMPORTS,
+    competitorP75TipLamports: jitoConfig.tipFloorP75Lamports ?? 60_000n,
+    proposedTipLamports:
+      typeof opportunity?.jito?.optimalTipLamports === "bigint"
+        ? opportunity.jito.optimalTipLamports
+        : null,
+    maxTipShareBp: jitoConfig.maxTipShareBp ?? DEFAULT_MAX_TIP_SHARE_BP,
+    opportunityKind: isLending ? "liquidation" : "atomic_arb",
+    instructions: buildInstructionsFromOpportunity(opportunity),
+  };
+}
+
+/**
+ * Wave 42-C — Next-Gen Shadow Bundle Gate wiring `alt_shredstream_adapter.mjs` directly into
+ * `sol_jito_runner.mjs`:
+ *   1. Enforces `SOL_JITO_LIVE_ARMED=0` fail-closed before any evaluation.
+ *   2. Runs v0 Address Lookup Table (ALT) compression & strictly rejects legacy routes > 1,232 B
+ *      unless ALT-compressed <= 1,232 B (with Drift permanently hard-blocked).
+ *   3. Validates exact BigInt Jito tip floor (>= 1,000n lamports) & strict EV ceiling.
+ *   4. Scores ShredStream pre-slot lead + SWQoS RTT advantage + Jito BAM 20 ms window + Kamino
+ *      unverified 0 bp refusal.
+ */
+export function evaluateNextgenShadowBundle({
+  routeId = null,
+  opportunity = null,
+  instructions = null,
+  altTables = {},
+  feePayer = "fee_payer_signer",
+  extraSigners = [],
+  maxTxBytes = SOLANA_MAX_TX_BYTES,
+  useBenchmarkFixture = false,
+  venues = null,
+  grossEvLamports = null,
+  flashLender = null,
+  flashFeePpm = null,
+  flashFeeVerified = true,
+  borrowLamports = 0n,
+  flashFeeLamports = null,
+  baseFeeLamports = SOL_BASE_SIGNATURE_FEE_LAMPORTS,
+  priorityFeeLamports = 15_000n,
+  minNetProfitLamports = DEFAULT_MIN_PROFIT_LAMPORTS,
+  tipFloorLamports = JITO_MIN_TIP_LAMPORTS,
+  competitorP75TipLamports = 60_000n,
+  proposedTipLamports = null,
+  maxTipShareBp = DEFAULT_MAX_TIP_SHARE_BP,
+  shredstreamLeadMs = 120,
+  standardRpcLagMs = 260,
+  swqosRttMs = 14,
+  standardRpcRttMs = 85,
+  bamElapsedMs = 8,
+  leaderIsJito = true,
+  leaderVerified = true,
+  leaderSlot = 310_000_102n,
+  requireAtomicBundle = true,
+  endpoints = DEFAULT_STAKED_ENDPOINTS,
+  opportunityKind = null,
+  txBytes = null,
+  telemetryTsMs = 1_795_996_799_900,
+  nowMs = 1_795_996_800_000,
+  maxTelemetryAgeMs = 2_000,
+  jitoConfig = {},
+  env = process.env,
+} = {}) {
+  enforceDisarmedMode(env);
+
+  const fromOpp = opportunity ? deriveOpportunityParams(opportunity, jitoConfig) : null;
+  const resolvedInstructions = Array.isArray(instructions)
+    ? instructions
+    : useBenchmarkFixture
+      ? BENCHMARK_5HOP_KAMINO_INSTRUCTIONS
+      : fromOpp
+        ? fromOpp.instructions
+        : null;
+  const resolvedAltTables =
+    useBenchmarkFixture && Object.keys(altTables || {}).length === 0
+      ? BENCHMARK_5HOP_KAMINO_ALTS
+      : altTables;
+
+  const altPack = resolvedInstructions
+    ? packSolanaV0AltTransaction({
+        instructions: resolvedInstructions,
+        altTables: resolvedAltTables,
+        feePayer,
+        extraSigners,
+        maxTxBytes,
+        env,
+      })
+    : null;
+
+  const effectiveTxBytes =
+    altPack !== null
+      ? altPack.v0TxBytes > 0
+        ? altPack.v0TxBytes
+        : null
+      : txBytes;
+
+  const resolvedRouteId =
+    routeId ??
+    fromOpp?.routeId ??
+    (useBenchmarkFixture ? "sol_kamino_5hop_ray_orca_met_ps_phx" : "sol_jito_shadow_bundle");
+  const resolvedVenues =
+    venues ??
+    fromOpp?.venues ??
+    (useBenchmarkFixture
+      ? ["raydium_clmm", "orca_whirlpool", "meteora_dlmm", "pumpswap", "phoenix"]
+      : ["raydium_clmm", "orca_whirlpool"]);
+  const resolvedGrossEv = grossEvLamports ?? fromOpp?.grossEvLamports ?? 450_000n;
+  const resolvedFlashLender = flashLender ?? fromOpp?.flashLender ?? "kamino";
+  const resolvedFlashFeePpm = flashFeePpm ?? fromOpp?.flashFeePpm ?? 10n;
+  const resolvedFlashFeeLamports =
+    flashFeeLamports !== null && flashFeeLamports !== undefined
+      ? flashFeeLamports
+      : fromOpp?.flashFeeLamports ?? null;
+  const resolvedBaseFee = baseFeeLamports ?? fromOpp?.baseFeeLamports ?? SOL_BASE_SIGNATURE_FEE_LAMPORTS;
+  const resolvedPrioFee = priorityFeeLamports ?? fromOpp?.priorityFeeLamports ?? 15_000n;
+  const resolvedMinNet = minNetProfitLamports ?? fromOpp?.minNetProfitLamports ?? DEFAULT_MIN_PROFIT_LAMPORTS;
+  const resolvedCompTip = competitorP75TipLamports ?? fromOpp?.competitorP75TipLamports ?? 60_000n;
+  const resolvedPropTip = proposedTipLamports !== undefined && proposedTipLamports !== null
+    ? proposedTipLamports
+    : fromOpp?.proposedTipLamports ?? null;
+  const resolvedMaxTipShareBp = maxTipShareBp ?? fromOpp?.maxTipShareBp ?? DEFAULT_MAX_TIP_SHARE_BP;
+  const resolvedOppKind = opportunityKind ?? fromOpp?.opportunityKind ?? "atomic_arb";
+
+  const routing = scoreShredstreamSwqosRouting({
+    routeId: resolvedRouteId,
+    venues: resolvedVenues,
+    grossEvLamports: resolvedGrossEv,
+    flashLender: resolvedFlashLender,
+    flashFeePpm: resolvedFlashFeePpm,
+    flashFeeVerified,
+    borrowLamports,
+    flashFeeLamports: resolvedFlashFeeLamports,
+    baseFeeLamports: resolvedBaseFee,
+    priorityFeeLamports: resolvedPrioFee,
+    minNetProfitLamports: resolvedMinNet,
+    tipFloorLamports,
+    competitorP75TipLamports: resolvedCompTip,
+    proposedTipLamports: resolvedPropTip,
+    maxTipShareBp: resolvedMaxTipShareBp,
+    shredstreamLeadMs,
+    standardRpcLagMs,
+    swqosRttMs,
+    standardRpcRttMs,
+    bamElapsedMs,
+    leaderIsJito,
+    leaderVerified,
+    leaderSlot,
+    requireAtomicBundle,
+    endpoints,
+    opportunityKind: resolvedOppKind,
+    txBytes: effectiveTxBytes,
+    telemetryTsMs,
+    nowMs,
+    maxTelemetryAgeMs,
+    env,
+  });
+
+  const tipBounds = validateJitoTipBounds({
+    grossEvLamports: resolvedGrossEv,
+    baseFeeLamports: resolvedBaseFee,
+    priorityFeeLamports: resolvedPrioFee,
+    flashFeeLamports: routing.flashFeeLamports,
+    minNetProfitLamports: resolvedMinNet,
+    tipFloorLamports,
+    competitorP75TipLamports: resolvedCompTip,
+    proposedTipLamports: resolvedPropTip,
+    maxTipShareBp: resolvedMaxTipShareBp,
+    requireAtomicBundle,
+  });
+
+  const reasons = [
+    ...new Set([
+      ...(altPack ? altPack.reasons : []),
+      ...routing.reasons,
+      ...tipBounds.reasons,
+    ]),
+  ];
+  const driftBlocked = Boolean(altPack?.driftBlocked || routing.driftBlocked);
+  const altOk = altPack === null ? true : altPack.accepted && altPack.fitsMtu;
+  const accepted = altOk && routing.accepted && tipBounds.ok && !driftBlocked && reasons.length === 0;
+
+  return {
+    schema: ALT_ADAPTER_SCHEMA,
+    runnerWired: true,
+    accepted,
+    failClosed: !accepted,
+    driftBlocked,
+    liveArmed: false,
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    broadcastsAttempted: 0,
+    status: accepted ? "SHADOW_BUNDLE_VERIFIED" : `REJECTED_${reasons[0] || "UNKNOWN"}`,
+    reasons,
+    routeId: resolvedRouteId,
+    legacyTxBytes: altPack ? altPack.legacyTxBytes : effectiveTxBytes,
+    v0TxBytes: altPack ? altPack.v0TxBytes : effectiveTxBytes,
+    bytesSaved: altPack ? altPack.bytesSaved : 0,
+    fitsMtu: altPack ? altPack.fitsMtu : (effectiveTxBytes === null || effectiveTxBytes <= maxTxBytes),
+    legacyFitsMtu: altPack ? altPack.legacyFitsMtu : (effectiveTxBytes === null || effectiveTxBytes <= maxTxBytes),
+    slotAdvantageBp: routing.slotAdvantageBp,
+    totalLatencyAdvantageMs: routing.totalLatencyAdvantageMs,
+    plannedTipLamports: accepted ? routing.plannedTipLamports : 0n,
+    netEvLamports: accepted ? routing.netEvLamports : 0n,
+    altPack,
+    tipBounds,
+    routing,
+  };
+}
+
+/**
+ * Wave 42-C — Deterministic, canonical, viewer-safe shadow replay telemetry emitter for `sol_jito_bot`.
+ * Strictly disarmed (`SOL_JITO_LIVE_ARMED=0`), zero network I/O, zero host paths / URLs / secrets.
+ * Writes `shadow_replay_summary.json` matching `apex/paper_book_health_auditor.py` schema conventions.
+ */
+export function emitShadowReplayTelemetry({
+  targetDir,
+  nowMs = Date.now(),
+  env = process.env,
+} = {}) {
+  enforceDisarmedMode(env);
+
+  if (typeof targetDir !== "string" || !targetDir.trim()) {
+    throw new RangeError("targetDir must be a non-empty directory path");
+  }
+  const resolvedDir = path.resolve(targetDir);
+  const clockMs =
+    typeof nowMs === "number" && Number.isSafeInteger(nowMs) && nowMs >= 946_684_800_000
+      ? nowMs
+      : Date.now();
+
+  const sampleJitoConfig = {
+    tipFloorP50Lamports: 15_000n,
+    tipFloorP75Lamports: 60_000n,
+    tipFloorP95Lamports: 250_000n,
+    microLamportsPerCu: 25_000n,
+    targetTipShareBp: DEFAULT_TARGET_TIP_SHARE_BP,
+    maxTipShareBp: DEFAULT_MAX_TIP_SHARE_BP,
+    minProfitLamports: DEFAULT_MIN_PROFIT_LAMPORTS,
+    maxSlotLag: DEFAULT_MAX_SLOT_LAG,
+    solPriceUsdMicros: DEFAULT_SOL_PRICE_USD_MICROS,
+    urgencyTier: URGENCY_TIERS.COMPETITIVE,
+    currentSlot: 310_000_102n,
+  };
+
+  const lendingSummary = scanLendingLiquidations(SAMPLE_LENDING_OBLIGATIONS, sampleJitoConfig);
+  const lstSummary = scanLstClmmOpportunities(SAMPLE_LST_CLMM_OPPORTUNITIES, sampleJitoConfig);
+
+  const executableCandidates = [
+    ...lendingSummary.results.filter((r) => r.executable),
+    ...lstSummary.results.filter((r) => r.executable),
+  ];
+
+  const bundleEvals = executableCandidates.map((cand) =>
+    evaluateNextgenShadowBundle({
+      opportunity: cand,
+      jitoConfig: sampleJitoConfig,
+      leaderSlot: sampleJitoConfig.currentSlot,
+      telemetryTsMs: clockMs - 100,
+      nowMs: clockMs,
+      env,
+    }),
+  );
+
+  const benchmarkBundle = evaluateNextgenShadowBundle({
+    useBenchmarkFixture: true,
+    borrowLamports: 10_000_000_000n,
+    grossEvLamports: 450_000n,
+    flashLender: "kamino",
+    flashFeePpm: 10n,
+    flashFeeVerified: true,
+    minNetProfitLamports: 25_000n,
+    competitorP75TipLamports: 60_000n,
+    maxTipShareBp: 4_500n,
+    leaderSlot: sampleJitoConfig.currentSlot,
+    telemetryTsMs: clockMs - 100,
+    nowMs: clockMs,
+    env,
+  });
+
+  const totalExecutableNetLamports = executableCandidates.reduce((acc, r) => acc + r.netProfitLamports, 0n);
+  const totalExecutableNetUsdMicros = lamportsToUsdMicrosDown(
+    totalExecutableNetLamports,
+    sampleJitoConfig.solPriceUsdMicros,
+  );
+  const nextgenAcceptedCount = bundleEvals.filter((b) => b.accepted).length;
+
+  const body = {
+    schema: SHADOW_TELEMETRY_SCHEMA,
+    book_name: "sol_jito_bot",
+    status: "SHADOW_REPLAY_OK",
+    mode: "PAPER_SHADOW_ONLY",
+    engine_role: "SOLANA_JITO_SHADOW_REPLAY_SCANNER",
+    paper_shadow_only: true,
+    live_armed: false,
+    live_order_capable: false,
+    live_broadcast_capable: LIVE_BROADCAST_CAPABLE,
+    broadcasts_attempted: 0,
+    viewer_safe: true,
+    last_updated_utc: formatIsoUtcSeconds(clockMs),
+    as_of_ms: clockMs,
+    open_positions_count: 0,
+    pnl_usd: "0.00",
+    zero_revert_burn_model: true,
+    revert_tip_burn_lamports: "0",
+    blocked_protocols: ["drift", "drift_v2"],
+    shadow_replay_metrics: {
+      replay_slot: sampleJitoConfig.currentSlot.toString(),
+      lending_scanned: lendingSummary.scannedCount,
+      lending_executable: lendingSummary.executableCount,
+      lending_blocked_drift: lendingSummary.blockedDriftCount,
+      lst_clmm_scanned: lstSummary.scannedCount,
+      lst_clmm_executable: lstSummary.executableCount,
+      lst_clmm_blocked_drift: lstSummary.blockedDriftCount,
+      aggregate_executable_net_profit_lamports: totalExecutableNetLamports.toString(),
+      aggregate_executable_net_profit_sol: formatLamportsAsSol(totalExecutableNetLamports),
+      aggregate_executable_net_profit_usd: formatUsdMicros(totalExecutableNetUsdMicros),
+    },
+    nextgen_alt_shredstream: {
+      adapter_schema: ALT_ADAPTER_SCHEMA,
+      candidates_evaluated: bundleEvals.length,
+      candidates_accepted: nextgenAcceptedCount,
+      candidates_rejected: bundleEvals.length - nextgenAcceptedCount,
+      benchmark_accepted: benchmarkBundle.accepted,
+      benchmark_legacy_tx_bytes: benchmarkBundle.legacyTxBytes,
+      benchmark_v0_tx_bytes: benchmarkBundle.v0TxBytes,
+      benchmark_bytes_saved: benchmarkBundle.bytesSaved,
+      benchmark_fits_mtu: benchmarkBundle.fitsMtu,
+      benchmark_latency_advantage_ms: benchmarkBundle.totalLatencyAdvantageMs,
+      benchmark_slot_advantage_bp: benchmarkBundle.slotAdvantageBp.toString(),
+      benchmark_planned_tip_lamports: benchmarkBundle.plannedTipLamports.toString(),
+      benchmark_net_ev_lamports: benchmarkBundle.netEvLamports.toString(),
+    },
+    notes: [
+      "Deterministic offline shadow replay (SOL_JITO_LIVE_ARMED=0, zero live RPC broadcast).",
+      "Wave 41-C ALT v0 compression and ShredStream/SWQoS routing gate active.",
+    ],
+  };
+
+  const digest = sha256Hex(canonicalCompactJson(body));
+  const payload = sortCanonicalJson({
+    ...body,
+    integrity_sha256: digest,
+    snapshot_sha256: digest,
+  });
+
+  const outputPath = path.join(resolvedDir, "shadow_replay_summary.json");
+  atomicWriteFile(outputPath, `${JSON.stringify(payload, null, 2)}\n`);
+  return { outputPath, payload };
+}
+
 /**
  * Executes a single strictly disarmed, read-only Solana Jito scan cycle.
  */
@@ -451,6 +942,7 @@ export async function runScanOnce({
     results: [],
   };
   const guardDecisions = [];
+  const nextgenBundleEvaluations = [];
 
   if (breakerStatus.ok && !rpcError) {
     lendingSummary = scanLendingLiquidations(lendingInputs, effectiveJitoConfig);
@@ -469,6 +961,16 @@ export async function runScanOnce({
           breaker: safetyBreaker,
         }),
       );
+      nextgenBundleEvaluations.push(
+        evaluateNextgenShadowBundle({
+          opportunity: cand,
+          jitoConfig: effectiveJitoConfig,
+          leaderSlot: rpcHead?.slot ?? 310_000_102n,
+          telemetryTsMs: scanAtMs - 100,
+          nowMs: scanAtMs,
+          env,
+        }),
+      );
     }
   }
 
@@ -476,6 +978,12 @@ export async function runScanOnce({
     ...lendingSummary.results.filter((r) => r.executable),
     ...lstSummary.results.filter((r) => r.executable),
   ].reduce((acc, r) => acc + r.netProfitLamports, 0n);
+
+  const nextgenAcceptedCount = nextgenBundleEvaluations.filter((b) => b.accepted).length;
+  const nextgenDriftBlockedCount = nextgenBundleEvaluations.filter((b) => b.driftBlocked).length;
+  const nextgenTotalNetEvLamports = nextgenBundleEvaluations
+    .filter((b) => b.accepted)
+    .reduce((acc, b) => acc + b.netEvLamports, 0n);
 
   const statusPayload = {
     schema: SCHEMA,
@@ -532,6 +1040,15 @@ export async function runScanOnce({
         bestNetProfitUsd: lstSummary.best?.netProfitUsd || "0",
       },
     },
+    nextgenAltShredstream: {
+      adapterSchema: ALT_ADAPTER_SCHEMA,
+      evaluatedCount: nextgenBundleEvaluations.length,
+      acceptedCount: nextgenAcceptedCount,
+      rejectedCount: nextgenBundleEvaluations.length - nextgenAcceptedCount,
+      driftBlockedCount: nextgenDriftBlockedCount,
+      aggregateNetEvLamports: nextgenTotalNetEvLamports.toString(),
+      mtuCeilingBytes: SOLANA_MAX_TX_BYTES,
+    },
     aggregateExecutableNetProfitLamports: totalExecutableNetLamports.toString(),
     aggregateExecutableNetProfitSol: formatLamportsAsSol(totalExecutableNetLamports),
     dryRunGuardDecisionsCount: guardDecisions.length,
@@ -557,6 +1074,8 @@ export async function runScanOnce({
       lendingBlockedDrift: lendingSummary.blockedDriftCount,
       lstClmmExecutable: lstSummary.executableCount,
       lstClmmBlockedDrift: lstSummary.blockedDriftCount,
+      nextgenShadowEvaluated: nextgenBundleEvaluations.length,
+      nextgenShadowAccepted: nextgenAcceptedCount,
       aggregateNetProfitLamports: totalExecutableNetLamports.toString(),
       revertTipBurnLamports: "0",
       broadcastsAttempted: 0,
@@ -575,6 +1094,7 @@ export async function runScanOnce({
     lendingSummary,
     lstSummary,
     guardDecisions,
+    nextgenBundleEvaluations,
   };
 }
 
@@ -589,6 +1109,14 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     // Hard fail-closed check BEFORE any CLI/RPC/file side effects
     enforceDisarmedMode(env);
     cli = parseCliArgs(argv);
+    if (cli.emitShadowTelemetryDir) {
+      const emitted = emitShadowReplayTelemetry({
+        targetDir: cli.emitShadowTelemetryDir,
+        env,
+      });
+      process.stdout.write(`${redactUrl(serializeJsonSafe(emitted.payload, 0))}\n`);
+      return { ok: true, exitCode: 0, outputPath: emitted.outputPath, telemetry: emitted.payload };
+    }
     cfg = loadRunnerConfig(env, {
       pollMs: cli.pollMs,
       stateDir: cli.stateDir,

@@ -24,6 +24,16 @@ import {
   searchLiquidityAwareRoute,
   toStrictBigInt,
 } from '../deploy/multichain_route_cache_engine.mjs';
+import {
+  LIVE_BROADCAST_CAPABLE as SUI_GAS_POOL_LIVE_BROADCAST_CAPABLE,
+  SCHEMA as GAS_POOL_SCHEMA,
+  SUI_DEFAULT_FINALITY_MS,
+  SUI_DEFAULT_POOL_SIZE,
+  SUI_MIN_POOL_GAS_RESERVE_MIST,
+  SuiGasCoinPoolN16,
+  assertSuiDisarmed,
+  computeConcurrentPtbThroughput,
+} from './gas_coin_pool_n16.mjs';
 
 const DRY_RUN = 'DRY_RUN_SUI_PTB_KEEPER';
 const SUI_TYPE = '0x2::sui::SUI';
@@ -195,9 +205,11 @@ export function createSuiKeeper({
   candidates = () => config.candidatesFile ? readJson(config.candidatesFile, stat(config.candidatesFile)) : [],
   breaker = createSuiBreaker({ stateDir: config.stateDir, limitMist: config.revertGasLimitMist,
     windowMs: config.revertWindowMs }),
+  gasPool = null,
   signer, verifyTreasury, now = Date.now,
 } = {}) {
   const pending = join(config.stateDir, 'submission_pending');
+  const activeGasPool = gasPool ?? (config.liveArmed ? null : new SuiGasCoinPoolN16({ env: { SUI_MEV_LIVE_ARMED: '0' } }));
   let inFlight;
   let lastCheckpoint;
   let telemetryFault = false;
@@ -322,11 +334,45 @@ export function createSuiKeeper({
           report.rejected += 1;
           continue;
         }
+        let gasPoolLease = null;
+        if (!config.liveArmed && activeGasPool) {
+          const dryPtbId = `sui_dryrun_${head.seq.toString()}_${report.simulated}`;
+          const leaseBudget = quote.gasMist > 0n ? quote.gasMist : config.maxGasBudgetMist;
+          const lease = activeGasPool.reservePtb({
+            ptbId: dryPtbId,
+            requiredGasBudgetMist: leaseBudget,
+            ownedObjects: Array.isArray(entry.ownedObjects) ? entry.ownedObjects : [],
+            sharedObjects: Array.isArray(entry.sharedObjects) ? entry.sharedObjects : [],
+            nowMs: epochMs(now()),
+            checkpointTsMs: head.timestamp,
+            maxCheckpointAgeMs: config.maxAgeMs,
+            env: { SUI_MEV_LIVE_ARMED: '0' },
+          });
+          if (!lease.reserved) {
+            report.rejected += 1;
+            report.gasPoolRejected = lease.reasons;
+            report.gasPoolStatus = activeGasPool.poolStatus();
+            continue;
+          }
+          gasPoolLease = {
+            ptbId: dryPtbId,
+            leasedGasCoinId: lease.leasedGasCoinId,
+            leasedGasCoinVersion: lease.leasedGasCoinVersion,
+          };
+          activeGasPool.releasePtb({
+            ptbId: dryPtbId,
+            gasSpentMist: 0n,
+            settled: false,
+            env: { SUI_MEV_LIVE_ARMED: '0' },
+          });
+          report.gasPoolStatus = activeGasPool.poolStatus();
+        }
         report.profitable += 1;
         report.latestQuote = {
           grossEdgeMist: valueInMist(profit, ptb.assetType, entry.valuation),
           gasMist: quote.gasMist, directNetMist: quote.directNetMist, shioBidMist: quote.shio.bidMist,
           shioNetMist: quote.shioNetMist,
+          ...(gasPoolLease ? { gasPoolLease } : {}),
         };
         if (config.liveArmed) {
           if (quote.gasMist >= config.maxGasBudgetMist) return 'SIMULATED_GAS_ABOVE_BUDGET';
@@ -363,6 +409,98 @@ export function createSuiKeeper({
       return inFlight;
     },
   });
+}
+
+export { SuiGasCoinPoolN16, SUI_MIN_POOL_GAS_RESERVE_MIST, SUI_DEFAULT_POOL_SIZE, SUI_DEFAULT_FINALITY_MS };
+
+/**
+ * Wave 42-C — Dry-run PTB scheduler wired directly to `gas_coin_pool_n16.mjs` (`N=16` owned gas-coin pool).
+ * Guarantees strict lease/release mutex isolation (zero equivocation locks) and enforces the mandatory
+ * `>= 1.00 SUI` (`1_000_000_000n` MIST) pool gas reserve floor while remaining strictly disarmed (`SUI_MEV_LIVE_ARMED=0`).
+ */
+export function scheduleDryRunPtbWithGasPool({
+  ptbId = 'sui_dryrun_ptb_0',
+  requiredGasBudgetMist = 25_000_000n,
+  ownedObjects = [],
+  sharedObjects = [],
+  ptbs = null,
+  nowMs = 1_795_996_800_000,
+  checkpointTsMs = null,
+  maxCheckpointAgeMs = 2_000,
+  allowSharedMutableOverlap = false,
+  autoRelease = false,
+  gasSpentMist = 0n,
+  settled = false,
+  gasPool = null,
+  poolOptions = null,
+  env = process.env,
+} = {}) {
+  assertSuiDisarmed(env);
+  const pool = gasPool ?? new SuiGasCoinPoolN16({ ...(poolOptions ?? {}), env });
+
+  if (Array.isArray(ptbs)) {
+    const batch = pool.scheduleConcurrentBatch(ptbs, {
+      nowMs,
+      checkpointTsMs,
+      maxCheckpointAgeMs,
+      env,
+    });
+    const releases = [];
+    if (autoRelease === true) {
+      for (const r of batch.results) {
+        if (r.reserved) {
+          releases.push(pool.releasePtb({ ptbId: r.ptbId, gasSpentMist, settled, env }));
+        }
+      }
+    }
+    return {
+      schema: GAS_POOL_SCHEMA,
+      runnerWired: true,
+      mode: 'BATCH',
+      liveArmed: false,
+      liveBroadcastCapable: SUI_GAS_POOL_LIVE_BROADCAST_CAPABLE,
+      broadcastsAttempted: 0,
+      ...batch,
+      releases,
+      poolStatus: pool.poolStatus(),
+      gasPool: pool,
+    };
+  }
+
+  const reservation = pool.reservePtb({
+    ptbId,
+    requiredGasBudgetMist,
+    ownedObjects,
+    sharedObjects,
+    nowMs,
+    checkpointTsMs,
+    maxCheckpointAgeMs,
+    allowSharedMutableOverlap,
+    env,
+  });
+
+  let release = null;
+  if (reservation.reserved && autoRelease === true) {
+    release = pool.releasePtb({ ptbId, gasSpentMist, settled, env });
+  }
+
+  const statusSnapshot = pool.poolStatus();
+  return {
+    schema: GAS_POOL_SCHEMA,
+    runnerWired: true,
+    mode: 'SINGLE',
+    liveArmed: false,
+    liveBroadcastCapable: SUI_GAS_POOL_LIVE_BROADCAST_CAPABLE,
+    broadcastsAttempted: 0,
+    ...reservation,
+    release,
+    throughput: computeConcurrentPtbThroughput({
+      poolSizeN: statusSnapshot.poolSizeN,
+      finalityLatencyMs: pool.finalityLatencyMs,
+    }),
+    poolStatus: statusSnapshot,
+    gasPool: pool,
+  };
 }
 
 const SUI_BEAM_VENUES = Object.freeze(
