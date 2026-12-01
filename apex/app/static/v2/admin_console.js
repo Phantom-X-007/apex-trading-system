@@ -1,11 +1,11 @@
 /* APEX Owner-Only Super-Admin Control Plane & Multi-Tenant Licensee Console (window.ApexAdminConsole).
    Stripe x Linear x Palantir executive density.
    Strict security invariants:
-     - 100% CSP 'self' compliant: ZERO external URLs, ZERO CDNs, ZERO fetch/network calls,
+     - 100% CSP 'self' compliant: ZERO external URLs and CDNs, same-origin seat actions through the app shell,
        ZERO inline scripts, ZERO inline DOM event handler attributes, ZERO dynamic eval/Function.
      - Full HTML entity escaping via esc() on every interpolated string + strict hex color validation.
      - Fail-closed rendering when payload.owner_only !== true.
-     - Read-only inspector UI: NEVER triggers silent live mutations without explicit server/CLI controls.
+     - The registry inspector is read-only. Seat mutations require an explicit owner action.
      - Works identically in modern browsers and headless Node VM. */
 (function (root) {
   "use strict";
@@ -393,6 +393,75 @@
 
   function fosFirewalled(opts) {
     return fosEdition(opts) === "terminal" || Boolean(opts && typeof opts === "object" && opts.viewer === true);
+  }
+
+  function canManageSeats(opts) {
+    return Boolean(opts && opts.role === "owner" && !fosFirewalled(opts));
+  }
+
+  function isCommercialSeat(seat) {
+    return seat.role === "licensed" || seat.edition === "terminal";
+  }
+
+  function renderCommercialSeatManagerHtml(state, opts) {
+    if (!canManageSeats(opts)) return "";
+    const s = state || {};
+    const team = s.seatRole === "viewer";
+    const disabled = s.busy ? " disabled" : "";
+    const rows = (Array.isArray(s.links) ? s.links : []).filter(function (seat) {
+      return seat && typeof seat.id === "string" && seat.id;
+    }).map(function (seat) {
+      const badge = isCommercialSeat(seat)
+        ? '<span class="pill info">COMMERCIAL TERMINAL</span>'
+        : '<span class="pill">TEAM VIEWER</span>';
+      return '<li style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 0;border-top:1px solid var(--line);">' +
+        '<strong style="overflow-wrap:anywhere;">' + esc(seat.name || "Unnamed seat") + '</strong>' + badge +
+        '<button type="button" class="ghost small" style="margin-inline-start:auto;" aria-label="Revoke ' + esc(seat.name || "seat") +
+        '" data-acp-seat-revoke="' + esc(seat.id) + '"' + disabled + '>Revoke</button></li>';
+    }).join("");
+    return '<section class="card" data-acp-seat-manager aria-labelledby="acp-seat-title" style="min-width:0;">' +
+      '<h2 id="acp-seat-title">Commercial APEX TERMINAL Seat Manager</h2>' +
+      '<div class="banner" style="margin-block:10px 14px;overflow-wrap:anywhere;">' +
+      '<strong>IP Firewall Contract</strong><div class="small soft">' +
+      '7 public routes only · keep-list scrubbed · read-only 403 on all POSTs · zero alpha/MM/fusion/ledger keys</div></div>' +
+      '<form data-acp-seat-form="1" autocomplete="off" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr));gap:10px;align-items:end;">' +
+      '<label for="acp-seat-name">Seat name<input id="acp-seat-name" class="field" name="name" required maxlength="40" value="' + esc(s.name) +
+      '" style="display:block;width:100%;min-width:0;"></label>' +
+      '<label for="acp-seat-role">Seat role<select id="acp-seat-role" class="field" name="role" style="display:block;width:100%;min-width:0;">' +
+      '<option value="licensed"' + (team ? "" : " selected") + '>APEX TERMINAL</option>' +
+      '<option value="viewer"' + (team ? " selected" : "") + '>Team Read-Only</option></select></label>' +
+      '<label for="acp-seat-host">Public Terminal hostname <span class="small muted">(optional)</span>' +
+      '<input id="acp-seat-host" class="field" name="host" maxlength="253" spellcheck="false" value="' + esc(s.host) +
+      '" style="display:block;width:100%;min-width:0;"></label>' +
+      '<button type="submit" class="primary" style="white-space:normal;"' + disabled + '>' +
+      (team ? "Issue Team Viewer Link" : "Issue Commercial Terminal Seat") + '</button></form>' +
+      '<p class="small soft" role="status">' + esc(s.message || s.listStatus) + '</p>' +
+      (s.seatUrl ? '<div class="toolbar"><label for="acp-issued-seat-url">Issued seat URL</label>' +
+        '<input id="acp-issued-seat-url" class="field mono" style="flex:1;min-width:0;" readonly value="' + esc(s.seatUrl) + '">' +
+        '<button type="button" class="ghost" data-copy="' + esc(s.seatUrl) + '" data-copy-what="Seat URL">Copy seat URL</button></div>' : "") +
+      '<h3>Existing seat links</h3>' +
+      (rows ? '<ul style="padding:0;margin:0;list-style:none;">' + rows + '</ul>'
+        : s.listStatus ? "" : '<p class="small muted">No active links.</p>') +
+      '</section>';
+  }
+
+  function issuedSeatUrl(raw, role, host) {
+    try {
+      const url = new URL(raw);
+      const token = url.searchParams.get("t");
+      if (url.protocol !== "https:" || url.username || url.password || !/^[A-Za-z0-9_-]+$/.test(token || "")) return "";
+      if (role === "licensed" && host) {
+        url.hostname = host;
+        url.port = "";
+      }
+      url.pathname = "/v2/";
+      url.search = "";
+      url.searchParams.set("t", token);
+      url.hash = role === "licensed" ? "/licensed" : "";
+      return url.href;
+    } catch (_) {
+      return "";
+    }
   }
 
   function fosOwnerRoute(route) {
@@ -1215,7 +1284,7 @@
       return renderLockedAccessPanel(T);
     }
     /* Fail closed for read-only viewers and the licensed APEX TERMINAL edition: the Super-Admin console is owner-only. */
-    if (fosFirewalled(o)) {
+    if (fosFirewalled(o) || (o.role !== undefined && o.role !== "owner")) {
       return renderLockedAccessPanel(T);
     }
 
@@ -1240,6 +1309,7 @@
       'style="display:flex;flex-direction:column;gap:16px;color:var(--text,' + T.text + ');font-family:var(--sans,sans-serif);">' +
         renderAdminStrip(payload, T) +
         renderHeaderBanner(payload, T) +
+        renderCommercialSeatManagerHtml(o.commercialSeats, o) +
         renderKpiHeroStrip(payload, T) +
         renderTierBreakdownStrip(payload, T) +
         renderTenantManagementSection(payload, state, T) +
@@ -1285,6 +1355,10 @@
 
     let currentPayload = payload;
     const o = opts && typeof opts === "object" ? opts : {};
+    const roleMeta = root.document && root.document.querySelector('meta[name="apex-role"]');
+    const pageRole = roleMeta ? roleMeta.content : undefined;
+    const preview = typeof IS_PREVIEW !== "undefined" && IS_PREVIEW;
+    const effectiveRole = (role) => pageRole && pageRole !== "owner" ? pageRole : role;
     const state = {
       theme: String(o.theme || "obsidian-acid"),
       search: String(o.search || ""),
@@ -1292,43 +1366,132 @@
       statusFilter: String(o.statusFilter || "ALL").toUpperCase(),
       selectedTenantId: o.selectedTenantId ? String(o.selectedTenantId) : "",
       edition: o.edition === undefined || o.edition === null ? "" : String(o.edition),
-      viewer: o.viewer === true,
+      viewer: o.viewer === true || preview,
+      role: effectiveRole(o.role === undefined ? pageRole : o.role),
       openDrawers: {},
     };
+    let seats = {};
+    let seatAccess = false;
+    let seatGeneration = 0;
 
-    function rerender(preserveSearchFocus) {
-      let caretPos = null;
-      if (
-        preserveSearchFocus &&
-        typeof document !== "undefined" &&
-        document &&
-        document.activeElement &&
-        typeof document.activeElement.getAttribute === "function" &&
-        document.activeElement.getAttribute("data-acp-search") === "1"
-      ) {
-        caretPos = document.activeElement.selectionStart;
+    function rerender(preserveFocus) {
+      const active = preserveFocus && root.document && root.document.activeElement;
+      let selector;
+      if (active && containerEl.contains && containerEl.contains(active)) {
+        if (active.getAttribute("data-acp-search") === "1") selector = '[data-acp-search="1"]';
+        if (/^acp-seat-(name|role|host)$/.test(active.id)) selector = "#" + active.id;
       }
 
-      containerEl.innerHTML = renderAdminConsole(currentPayload, state);
+      containerEl.innerHTML = renderAdminConsole(currentPayload, { ...state, commercialSeats: seats });
 
-      if (
-        preserveSearchFocus &&
-        caretPos !== null &&
-        typeof containerEl.querySelector === "function"
-      ) {
-        const inp = containerEl.querySelector('[data-acp-search="1"]');
-        if (inp && typeof inp.focus === "function") {
+      if (selector) {
+        const inp = containerEl.querySelector(selector);
+        if (inp) {
           inp.focus();
-          if (typeof inp.setSelectionRange === "function") {
-            inp.setSelectionRange(caretPos, caretPos);
-          }
+          if (typeof active.selectionStart === "number") inp.setSelectionRange(active.selectionStart, active.selectionEnd);
         }
       }
+    }
+
+    async function refreshSeats(generation, issuedId) {
+      try {
+        const page = await root.api("/api/phone");
+        if (generation !== seatGeneration) return null;
+        if (!page || !Array.isArray(page.viewers)) throw new Error("seat list unavailable");
+        const links = page.viewers.filter((seat) => seat && typeof seat.id === "string" && seat.id);
+        seats.links = links.map(({ id, name, role, edition }) => ({ id, name, role, edition }));
+        seats.listStatus = "";
+        return issuedId ? links.find((seat) => seat.id === issuedId) : null;
+      } catch (_) {
+        if (generation === seatGeneration) {
+          seats.links = [];
+          seats.listStatus = "Seat list unavailable. Reload Admin to try again.";
+        }
+        return null;
+      }
+    }
+
+    function syncSeatAccess() {
+      const allowed = currentPayload && currentPayload.owner_only === true && canManageSeats(state);
+      if (Boolean(allowed) === seatAccess) return;
+      seatAccess = Boolean(allowed);
+      const generation = ++seatGeneration;
+      seats = {};
+      if (!seatAccess) return;
+      seats.busy = true;
+      seats.listStatus = "Loading seat links…";
+      refreshSeats(generation).then(function () {
+        if (generation !== seatGeneration) return;
+        seats.busy = false;
+        rerender(true);
+      });
+    }
+
+    async function mutateSeat(path, body, onSuccess) {
+      const generation = seatGeneration;
+      seats.busy = true;
+      seats.seatUrl = "";
+      seats.message = "Updating seat links…";
+      rerender(false);
+      try {
+        const result = await root.post(path, body);
+        if (generation !== seatGeneration) return;
+        if (!result || !result.ok) {
+          const error = result && result.error;
+          throw new Error(path === "/api/viewer/add" && /^(not found|HTTP 404)$/i.test(error || "")
+            ? "Seat issuance is unavailable on this server." : error || "The server refused the request.");
+        }
+        const listed = await refreshSeats(generation, result.id);
+        if (generation === seatGeneration) onSuccess(result, listed);
+      } catch (error) {
+        if (generation === seatGeneration) seats.message = (error && error.message) || "Seat update failed.";
+      } finally {
+        if (generation === seatGeneration) {
+          seats.busy = false;
+          rerender(true);
+        }
+      }
+    }
+
+    function onSubmit(ev) {
+      const form = ev.target;
+      if (!_readAttr(form, "data-acp-seat-form")) return;
+      ev.preventDefault();
+      if (!seatAccess || seats.busy) return;
+      const name = form.elements.name.value.trim();
+      const role = form.elements.role.value;
+      const host = form.elements.host.value.trim();
+      if (!name || (role !== "viewer" && role !== "licensed")) return;
+      Object.assign(seats, { name, seatRole: role, host, seatUrl: "" });
+      if (role === "licensed" && host && (host.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(host))) {
+        seats.message = "Enter a public DNS hostname without a scheme, port or path.";
+        rerender(true);
+        return;
+      }
+      return mutateSeat("/api/viewer/add", { name, role, edition: role === "licensed" ? "terminal" : "prime" }, function (result, listed) {
+        seats.name = "";
+        const commercial = isCommercialSeat(result) || (listed && isCommercialSeat(listed));
+        if (Boolean(commercial) !== (role === "licensed")) {
+          seats.message = "The server did not confirm the requested role. Check the seat list before sharing.";
+          return;
+        }
+        seats.seatUrl = issuedSeatUrl(result.url || (listed && listed.url), role, host);
+        seats.message = seats.seatUrl ? "Seat issued. Share its URL privately." : "Seat issued. The server returned no usable HTTPS link.";
+      });
     }
 
     function onClick(ev) {
       const target = ev && ev.target ? ev.target : null;
       if (!target) return;
+
+      const revokeId = _readAttr(target, "data-acp-seat-revoke");
+      if (revokeId) {
+        ev.preventDefault();
+        if (!seatAccess || seats.busy || !seats.links || !seats.links.some((seat) => seat.id === revokeId)) return;
+        return mutateSeat("/api/control", { action: "phone", params: { value: "remove", target: revokeId } }, function () {
+          seats.message = "Seat revoked.";
+        });
+      }
 
       /* Progressive-disclosure drawers: remember the operator's choice so a re-render never snaps them shut. */
       const drawerId = _readAttr(target, "data-fos-drawer-summary");
@@ -1362,6 +1525,15 @@
     function onInput(ev) {
       const target = ev && ev.target ? ev.target : null;
       if (!target) return;
+      if (seatAccess && _readAttr(target, "data-acp-seat-form")) {
+        if (target.name === "name") seats.name = target.value;
+        if (target.name === "host") seats.host = target.value;
+        if (target.name === "role") {
+          seats.seatRole = target.value;
+          rerender(true);
+        }
+        return;
+      }
       const isSearch = _readAttr(target, "data-acp-search");
       if (isSearch) {
         state.search = String(target.value !== undefined ? target.value : "");
@@ -1372,8 +1544,10 @@
     if (typeof containerEl.addEventListener === "function") {
       containerEl.addEventListener("click", onClick);
       containerEl.addEventListener("input", onInput);
+      containerEl.addEventListener("submit", onSubmit);
     }
 
+    syncSeatAccess();
     rerender(false);
 
     const controller = {
@@ -1388,13 +1562,17 @@
           if (patch.statusFilter !== undefined) state.statusFilter = String(patch.statusFilter).toUpperCase();
           if (patch.selectedTenantId !== undefined) state.selectedTenantId = String(patch.selectedTenantId);
           if (patch.edition !== undefined) state.edition = String(patch.edition);
-          if (patch.viewer !== undefined) state.viewer = patch.viewer === true;
+          if (patch.viewer !== undefined) state.viewer = patch.viewer === true || preview;
+          if (patch.role !== undefined) state.role = effectiveRole(patch.role);
         }
+        syncSeatAccess();
         rerender(false);
       },
       update: function (nextPayload) {
+        if (nextPayload === currentPayload) return;
         currentPayload = nextPayload;
-        rerender(false);
+        syncSeatAccess();
+        rerender(true);
       },
       rerender: function () {
         rerender(false);
@@ -1403,6 +1581,14 @@
         if (typeof containerEl.removeEventListener === "function") {
           containerEl.removeEventListener("click", onClick);
           containerEl.removeEventListener("input", onInput);
+          containerEl.removeEventListener("submit", onSubmit);
+        }
+        if (seatAccess) {
+          seatGeneration++;
+          seatAccess = false;
+          seats = {};
+          const seatPanel = containerEl.querySelector && containerEl.querySelector("[data-acp-seat-manager]");
+          if (seatPanel) seatPanel.remove();
         }
         MOUNT_REGISTRY.delete(containerEl);
       },
@@ -1422,6 +1608,7 @@
     escapeHtml: esc,
     filterTenants: filterTenants,
     renderAdminConsole: renderAdminConsole,
+    renderCommercialSeatManagerHtml: renderCommercialSeatManagerHtml,
     renderAdminStrip: renderAdminStrip,
     mountAdminConsole: mountAdminConsole,
   });
