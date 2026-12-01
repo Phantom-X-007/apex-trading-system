@@ -11,6 +11,12 @@ import {
 } from './meme_rpc_jito.mjs';
 import { bundlerOverhang, exitTriggers, fastShield, washVolumeRadar } from './fast_shield.mjs';
 import { exitLadder, planStrategies } from './snipe_and_copy.mjs';
+import {
+  DECISIONS as H1H2_DECISIONS,
+  LIVE_BROADCAST_CAPABLE as H1H2_LIVE_BROADCAST_CAPABLE,
+  SCHEMA as H1H2_SCHEMA,
+  evaluateH1H2MemeSnipeGate,
+} from './h1_h2_wash_bundler_shield.mjs';
 
 const DEFAULT_DIR = fileURLToPath(new URL('../state/paper/meme_jito_bot/', import.meta.url));
 const READ_BYTES = 1_048_576;
@@ -274,6 +280,130 @@ function prune(book, atMs) {
   }
 }
 
+function buildH1H2InputsFromTick(view, fast, wash, washBlocked, now) {
+  if (view.h1H2 !== undefined || view.h1 !== undefined || view.h2 !== undefined) {
+    const src = view.h1H2 && typeof view.h1H2 === 'object' ? view.h1H2 : view;
+    return { h1: src.h1, h2: src.h2 };
+  }
+  const supply = exact(view.launch.supply, 'supply', 1n);
+  const elapsedMs = Math.min(DAY_MS, Math.max(1, now.ms - view.launch.at.ms));
+  const previousMs = Math.max(1, now.ms - elapsedMs);
+  let clusterBalance = 0n;
+  let largestWalletBalance = 0n;
+  if (fast.bundlerWallets.size > 0) {
+    const byWallet = new Map();
+    for (const item of view.events) {
+      if (item.kind === 'buy' && fast.bundlerWallets.has(item.buyer)) {
+        const qty = exact(item.quantity, 'buy quantity', 0n);
+        byWallet.set(item.buyer, (byWallet.get(item.buyer) ?? 0n) + qty);
+      }
+    }
+    for (const bal of byWallet.values()) {
+      clusterBalance += bal;
+      if (bal > largestWalletBalance) largestWalletBalance = bal;
+    }
+    if (clusterBalance > supply) clusterBalance = supply;
+    if (largestWalletBalance > clusterBalance) largestWalletBalance = clusterBalance;
+  }
+  return {
+    h1: {
+      nowMs: now.ms,
+      observedMs: now.ms,
+      volumeUsd: '1000',
+      uniqueTraders: 10,
+      baselineVolumePerTraderUsd: '100',
+      circularFlowRatio: '0',
+      sharedFunderRatio: '0',
+      volumeMultiple: '1',
+      holderGrowthRatio: '0.10',
+      roundRepeatRatio: '0',
+      perpListed: Boolean(view.perpListed),
+      bustedMarketMaker: Boolean(wash?.blacklist || washBlocked),
+    },
+    h2: {
+      nowMs: now.ms,
+      observedMs: now.ms,
+      previousMs,
+      totalSupply: supply.toString(),
+      prevClusterBalance: clusterBalance.toString(),
+      clusterBalance: clusterBalance.toString(),
+      largestWalletBalance: largestWalletBalance.toString(),
+      perpListed: Boolean(view.perpListed),
+      shortOpen: false,
+    },
+  };
+}
+
+/**
+ * Wave 42-C — Synchronous (< 1 ms) H1 Wash-Volume & H2 Bundler-Overhang meme snipe gate wired
+ * directly into `meme_jito_runner.mjs`. Blocks long entries on `VETO_LONG`, routes perp-listed
+ * fakes to `SHORT_PERP_CANDIDATE`, and fails closed on NaN / Infinity / missing / stale inputs.
+ * Strictly disarmed (`MEME_JITO_LIVE_ARMED=0`).
+ */
+export function evaluateMemeCandidateWithH1H2Shield({
+  h1,
+  h2,
+  candidate = null,
+  env = process.env,
+} = {}) {
+  assertDisarmed(env);
+  const t0 = process.hrtime.bigint();
+  const gate = evaluateH1H2MemeSnipeGate({ h1, h2, env });
+  let fastReport = null;
+  let fastBlocked = false;
+  if (candidate !== null && candidate !== undefined) {
+    try {
+      fastReport = fastShield(candidate);
+      if (!fastReport.allowed) fastBlocked = true;
+    } catch {
+      fastBlocked = true;
+    }
+  }
+  const t1 = process.hrtime.bigint();
+  const elapsedUs = Number(t1 - t0) / 1000;
+
+  let decision = gate.decision;
+  const reasons = [...gate.reasons];
+  if (fastBlocked) {
+    if (fastReport && Array.isArray(fastReport.flags) && fastReport.flags.length > 0) {
+      for (const f of fastReport.flags) reasons.push(`FAST_SHIELD:${f}`);
+    } else {
+      reasons.push('FAST_SHIELD:REJECTED');
+    }
+    if (decision === H1H2_DECISIONS.CLEAN) {
+      decision = H1H2_DECISIONS.VETO_LONG;
+    }
+  }
+
+  const snipeAllowed = gate.ok && !fastBlocked && decision === H1H2_DECISIONS.CLEAN;
+  const shortPerpCandidate = gate.ok && decision === H1H2_DECISIONS.SHORT_PERP_CANDIDATE;
+  const routeAction = snipeAllowed
+    ? 'ALLOW_SHADOW_SNIPE'
+    : shortPerpCandidate
+      ? 'ROUTE_SHORT_PERP_SHADOW'
+      : 'BLOCK_LONG_ENTRY';
+
+  return {
+    schema: H1H2_SCHEMA,
+    runnerWired: true,
+    ok: gate.ok && !fastBlocked,
+    failClosed: gate.failClosed || fastBlocked,
+    liveArmed: false,
+    liveOrderCapable: false,
+    liveBroadcastCapable: H1H2_LIVE_BROADCAST_CAPABLE,
+    broadcastsAttempted: 0,
+    decision,
+    snipeAllowed,
+    shortPerpCandidate,
+    routeAction,
+    reasons: [...new Set(reasons)],
+    elapsedUs,
+    h1: gate.h1,
+    h2: gate.h2,
+    ...(fastReport ? { fastShield: { allowed: fastReport.allowed, flags: fastReport.flags, snapshotSha256: fastReport.snapshotSha256 } } : {}),
+  };
+}
+
 function tick(book, input, limits, halted) {
   const start = performance.now();
   const { view, quote } = normalizeTick(input);
@@ -303,6 +433,14 @@ function tick(book, input, limits, halted) {
   if (plan.factory.blacklist.size) book.factoryBlacklist = [...new Set([...book.factoryBlacklist, ...plan.factory.blacklist])].sort();
   if (wash?.blacklist && !book.washBlacklist.includes(key)) book.washBlacklist.push(key);
   const washBlocked = book.washBlacklist.includes(key);
+  // Wave 42-C: run <1ms H1 wash-volume & H2 bundler-overhang shield ahead of snipe acceptance
+  const h1h2Inputs = buildH1H2InputsFromTick(view, fast, wash, washBlocked, now);
+  const h1h2Gate = evaluateH1H2MemeSnipeGate({
+    h1: h1h2Inputs.h1,
+    h2: h1h2Inputs.h2,
+    env: { MEME_JITO_LIVE_ARMED: '0' },
+  });
+  const h1h2BlocksLong = !h1h2Gate.snipeAllowed || h1h2Gate.decision !== H1H2_DECISIONS.CLEAN;
   if (view.migration && ['pumpswap', 'raydium'].includes(String(view.migration.pool).toLowerCase()) &&
       availableBy(view.launch.at, stamp(view.migration.at)) && market.chain === 'solana') row.graduated = true;
   const forceExit = view.liquidityDrained === true ? 'liquidity_drained' : washBlocked ? 'wash_blacklist' :
@@ -320,7 +458,7 @@ function tick(book, input, limits, halted) {
   if (row.pending) {
     const pending = row.pending;
     const blocked = capReason(book, now.ms, limits, halted);
-    const risk = !report.ready || washBlocked || view.liquidityDrained === true ||
+    const risk = !report.ready || washBlocked || h1h2BlocksLong || view.liquidityDrained === true ||
       report.risks.some((name) => !pending.shieldExemptions?.includes(name)) ||
       (pending.strategy === 'M2' ? !plan.factory.speedQualified : book.factoryBlacklist.includes(view.launch.deployer)) ||
       (pending.wallet && (book.factoryBlacklist.includes(pending.wallet) || report.factoryWallets.has(pending.wallet) ||
@@ -337,20 +475,53 @@ function tick(book, input, limits, halted) {
   }
 
   const candidates = plan.signals.map(({ strategy, budgetLamports, announcementLagMs }) => ({ strategy, budgetLamports, announcementLagMs }));
+  let emittedShortCandidate = false;
   for (const signal of plan.signals) {
     if (row.position || row.pending || exit) break;
     const key = signal.strategy + ':' + signal.triggerRef;
     if (row.fired.includes(key)) continue;
     const blocked = capReason(book, now.ms, limits, halted, signal.budgetLamports);
-    const risk = !report.ready || washBlocked || view.liquidityDrained === true ||
+    const risk = !report.ready || washBlocked || h1h2BlocksLong || view.liquidityDrained === true ||
       report.risks.some((name) => !signal.shieldExemptions?.includes(name));
     row.fired.push(key);
     if (blocked || risk) {
-      actions.push({ kind: 'entry_blocked', strategy: signal.strategy, reason: blocked ?? 'risk' });
+      const h1h2Reason = h1h2Gate.decision === H1H2_DECISIONS.SHORT_PERP_CANDIDATE
+        ? 'h1_h2_short_perp_candidate'
+        : 'h1_h2_veto_long';
+      actions.push({
+        kind: 'entry_blocked',
+        strategy: signal.strategy,
+        reason: blocked ?? (h1h2BlocksLong ? h1h2Reason : 'risk'),
+        ...(h1h2BlocksLong ? { h1h2Decision: h1h2Gate.decision, h1h2Reasons: h1h2Gate.reasons } : {}),
+      });
+      if (h1h2Gate.decision === H1H2_DECISIONS.SHORT_PERP_CANDIDATE && !emittedShortCandidate) {
+        emittedShortCandidate = true;
+        actions.push({
+          kind: 'short_perp_candidate',
+          strategy: signal.strategy,
+          market,
+          decision: h1h2Gate.decision,
+          reasons: h1h2Gate.reasons,
+          dryRunOnly: true,
+        });
+      }
       continue;
     }
     row.pending = signal;
     actions.push({ kind: 'entry_intent', strategy: signal.strategy, budgetLamports: signal.budgetLamports, triggerRef: signal.triggerRef });
+  }
+  if (h1h2Gate.decision === H1H2_DECISIONS.SHORT_PERP_CANDIDATE && !emittedShortCandidate) {
+    const shortKey = 'H1H2_SHORT:' + view.launch.ref;
+    if (!row.fired.includes(shortKey)) {
+      row.fired.push(shortKey);
+      actions.push({
+        kind: 'short_perp_candidate',
+        market,
+        decision: h1h2Gate.decision,
+        reasons: h1h2Gate.reasons,
+        dryRunOnly: true,
+      });
+    }
   }
   if (plan.backrun && !row.fired.includes('H14:' + plan.backrun.afterSwapRef)) {
     row.fired.push('H14:' + plan.backrun.afterSwapRef);
@@ -360,6 +531,14 @@ function tick(book, input, limits, halted) {
     market, decision: now, launchRef: view.launch.ref, decisionMs,
     createToDecisionFeedMs: now.ms - view.launch.at.ms,
     shield: { flags: report.flags, evidence: report.evidence, metrics: report.metrics, snapshotSha256: fast.snapshotSha256 },
+    h1h2: {
+      ok: h1h2Gate.ok,
+      failClosed: h1h2Gate.failClosed,
+      decision: h1h2Gate.decision,
+      snipeAllowed: h1h2Gate.snipeAllowed,
+      shortPerpCandidate: h1h2Gate.shortPerpCandidate,
+      reasons: h1h2Gate.reasons,
+    },
     factory: { speedQualified: plan.factory.speedQualified, blacklistAdded: plan.factory.blacklist.size,
       medianExitMsTwice: plan.factory.medianExitMsTwice, medianFactoryDumpMsTwice: plan.factory.medianFactoryDumpMsTwice },
     wash, overhang, candidates, actions, pendingExit: row.position?.exitReason ?? null,

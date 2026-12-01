@@ -1467,6 +1467,134 @@ export function buildPlan(cfg, env = process.env) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------
+// Wave 42-C: Next-Gen Multi-Region VPS Readiness Audit (wired to deploy/multiregion_vps_orchestrator.mjs)
+// Loaded lazily via dynamic ESM import to avoid circular module initialization with multiregion_vps_orchestrator.mjs
+// (which statically imports FLEET from this file) while keeping zero external dependencies.
+// ------------------------------------------------------------------------------------------------------------------
+export async function auditFleetNextgenReadiness({
+  root = DEFAULT_ROOT,
+  region = null,
+  regionOverrides = null,
+  bindAddresses = null,
+  firewallPolicy = null,
+  env = process.env,
+} = {}) {
+  const orchestrator = await import("./multiregion_vps_orchestrator.mjs");
+  const resolvedRoot = path.resolve(root);
+  const manifest = orchestrator.generateMultiRegionFleetManifest({
+    root: resolvedRoot,
+    regionOverrides,
+    env,
+  });
+  const sealValid = orchestrator.verifyFleetManifestSha256(manifest);
+  const launchPlan = orchestrator.buildDryRunLaunchPlan({
+    root: resolvedRoot,
+    region,
+    regionOverrides,
+    env,
+  });
+
+  const extraBindChecks = Array.isArray(bindAddresses)
+    ? bindAddresses.map((addr) => orchestrator.validateTailscaleBindAddress(addr))
+    : [];
+  const extraBindViolations = extraBindChecks
+    .filter((r) => !r.ok)
+    .map((r) => `BIND_ADDRESS_REJECTED:${r.reason}`);
+
+  const extraFirewall =
+    firewallPolicy !== null && firewallPolicy !== undefined
+      ? orchestrator.verifyTailscaleFirewallRules(
+          firewallPolicy,
+          Array.isArray(bindAddresses) ? bindAddresses : [],
+        )
+      : null;
+  const extraFirewallViolations = extraFirewall && !extraFirewall.ok ? extraFirewall.violations : [];
+
+  const fleetArm = fleetArmedFromEnv(env);
+  const supervisorArmViolations = [];
+  if (fleetArm.armed) supervisorArmViolations.push("SUPERVISOR_FLEET_LIVE_ARMED_NONZERO");
+  if (fleetArm.note) supervisorArmViolations.push(`SUPERVISOR_FLEET_ARM_NOTE:${fleetArm.note}`);
+
+  const allLaunchesDisarmed =
+    Array.isArray(launchPlan.launches) &&
+    launchPlan.launches.every((l) => Object.values(l.forcedDisarmedEnv ?? {}).every((v) => v === "0"));
+  if (!allLaunchesDisarmed) {
+    supervisorArmViolations.push("LAUNCH_PLAN_NOT_FULLY_DISARMED");
+  }
+
+  const violations = [
+    ...new Set([
+      ...manifest.violations,
+      ...(!sealValid ? ["MANIFEST_SHA256_SEAL_INVALID"] : []),
+      ...(!launchPlan.ok ? [launchPlan.reason || "DRY_RUN_LAUNCH_PLAN_FAILED"] : []),
+      ...extraBindViolations,
+      ...extraFirewallViolations,
+      ...supervisorArmViolations,
+    ]),
+  ].sort();
+
+  const tailscaleOnlyVerified =
+    Object.values(manifest.regions).every((r) => r.tailscaleOnlyVerified === true) &&
+    extraBindViolations.length === 0 &&
+    (extraFirewall ? extraFirewall.ok : true);
+  const allBotsDisarmedVerified =
+    manifest.disarmedEnforcement.ok && !fleetArm.armed && !fleetArm.note && allLaunchesDisarmed;
+  const ok =
+    violations.length === 0 &&
+    manifest.ok &&
+    sealValid &&
+    launchPlan.ok &&
+    tailscaleOnlyVerified &&
+    allBotsDisarmedVerified;
+
+  const safePlanSha256 =
+    typeof manifest.planSha256 === "string" && /^[0-9a-f]{64}$/.test(manifest.planSha256)
+      ? manifest.planSha256
+      : null;
+
+  const scrubbed = scrubDeep({
+    schema: "apex.fleet_supervisor.nextgen_readiness.v1",
+    runnerWired: true,
+    orchestratorSchema: orchestrator.SCHEMA,
+    orchestratorVersion: orchestrator.ORCHESTRATOR_VERSION,
+    ok,
+    failClosed: !ok,
+    liveArmed: false,
+    liveBroadcastCapable: orchestrator.LIVE_BROADCAST_CAPABLE,
+    fleetLiveArmedEnv: fleetArm.armed,
+    allBotsDisarmedVerified,
+    tailscaleOnlyVerified,
+    manifestSealVerified: sealValid,
+    totalLaneABots: manifest.totalLaneABots,
+    regions: Object.fromEntries(
+      Object.entries(manifest.regions).map(([rid, reg]) => [
+        rid,
+        {
+          regionId: reg.regionId,
+          cloudRegion: reg.cloudRegion,
+          primaryLocation: reg.primaryLocation,
+          bindAddress: reg.bindAddress,
+          tailscaleBindAddress: reg.tailscaleBindAddress,
+          tailscaleOnlyVerified: reg.tailscaleOnlyVerified,
+          botCount: reg.botCount,
+          botIds: reg.bots.map((b) => b.id),
+          nextgenModules: reg.nextgenModules,
+        },
+      ]),
+    ),
+    disarmedEnforcement: manifest.disarmedEnforcement,
+    healthChecks: manifest.healthChecks,
+    extraBindChecks,
+    extraFirewall,
+    launchRegions: launchPlan.launches.map((l) => l.regionId),
+    violations,
+  });
+
+  // Preserve the verified public manifest SHA-256 digest (not a secret key).
+  return { ...scrubbed, planSha256: safePlanSha256 };
+}
+
+// ------------------------------------------------------------------------------------------------------------------
 // CLI
 // ------------------------------------------------------------------------------------------------------------------
 export const USAGE = `usage: node deploy/fleet_supervisor.mjs (--dry-run-plan | --once | --run) [--root DIR] [--only id,id] [--config FILE] [--help]
