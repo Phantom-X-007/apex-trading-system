@@ -669,14 +669,31 @@
     try { return typeof sessionStorage !== "undefined" && sessionStorage && sessionStorage.getItem("apexPreview") === "investor"; }
     catch (e) { return false; }
   }
+  // Wave 42-F: in the licensed APEX TERMINAL edition the stream is read through the server's own licensed projection (server.py
+  // for_licensed, Wave 42-A): ?edition=terminal on the URL and the X-APEX-Edition header, for an owner, team or licensed link alike.
+  function streamUrl(extra) {
+    const qs = [extra || "", isInvestorPreview() && !extra ? "view_as=viewer" : "", isLicensed() ? "edition=terminal" : ""].filter(Boolean);
+    return STREAM + (qs.length ? "?" + qs.join("&") : "");
+  }
+  function streamHeaders(base) {
+    const h = Object.assign({ "X-APEX-Token": TOKEN }, base || {});
+    if (isInvestorPreview()) h["X-APEX-View-As"] = "viewer";
+    if (isLicensed()) h["X-APEX-Edition"] = "terminal";
+    return h;
+  }
+  // The edition changed (app.js): end the stream now so the loop reopens it under the new edition at once. Entering the licensed
+  // edition also forgets the last frame, so nothing read under the full edition is drawn there.
+  function reconnect() {
+    if (isLicensed()) { L.snap = null; L.pending = null; L.tapeKey = ""; }
+    L.fails = 0;
+    if (L.ctl) { try { L.ctl.abort(); } catch (e) { } }
+  }
   async function streamOnce() {
     const ctl = typeof AbortController === "function" ? new AbortController() : null;
     L.ctl = ctl;
-    const preview = isInvestorPreview();
-    const STREAM = preview ? "/api/stream?view_as=viewer" : "/api/stream";
-    const hdrs = { "X-APEX-Token": TOKEN, Accept: "text/event-stream" };
-    if (preview) hdrs["X-APEX-View-As"] = "viewer";
-    const r = await fetch(STREAM, { headers: hdrs, cache: "no-store", signal: ctl ? ctl.signal : undefined });
+    L.streamEdition = isLicensed() ? "terminal" : "full";
+    const hdrs = streamHeaders({ Accept: "text/event-stream" });
+    const r = await fetch(streamUrl(), { headers: hdrs, cache: "no-store", signal: ctl ? ctl.signal : undefined });
     if (!r.ok || !r.body || typeof r.body.getReader !== "function") throw new Error("HTTP " + r.status);
     L.mode = "stream"; L.fails = 0; L.beatAt = nowMs();
     const rd = r.body.getReader(), dec = new TextDecoder();
@@ -690,10 +707,7 @@
     }
   }
   async function pollOnce() {
-    const preview = isInvestorPreview();
-    const hdrs = { "X-APEX-Token": TOKEN };
-    if (preview) hdrs["X-APEX-View-As"] = "viewer";
-    const r = await fetch(STREAM + "?once=1", { headers: hdrs, cache: "no-store" });
+    const r = await fetch(streamUrl("once=1"), { headers: streamHeaders(), cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
     L.beatAt = nowMs();
     onSnap(await r.json());
@@ -763,5 +777,5 @@
   bind();
   decorate();
   run();
-  W.ApexLive = { decorate, pause: setPaused, state: L, onBlock, squarify, heatFill };   // for app.js (a redraw hook) and the tests
+  W.ApexLive = { decorate, pause: setPaused, state: L, onBlock, squarify, heatFill, reconnect };   // for app.js (a redraw hook) and the tests
 })();

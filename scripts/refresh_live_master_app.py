@@ -1,4 +1,4 @@
-"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C + Wave 41-F — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
+"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C + Wave 41-F + Wave 42-F — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
 
 Strictly read-only public HTTPS + local disk lake/state orchestrator that refreshes
 all 38 institutional/Master Strategy/Solana feeds plus all 20 live cross-desk,
@@ -6,10 +6,10 @@ neural-mesh, Wave 31 "Secrets of the Secret", Wave 32 Pod/Exchange, Wave 33 Clar
 Wave 34–35 Max-Profit/Resurrection/Performance/Gap/Zero-Collateral Go-Live, and
 Wave 38 Pre-Account Verification / 4-Chain Preflight / Live Funding Readiness / 14-Venue
 Global Execution Connector artifacts, plus the 13 Wave 40–41 frontier research/desk engines (v22.1.0
-capstone), into ``STATE_DIR`` without ever placing orders, reading keys, importing ``apex.live.*``,
-or touching ``state/mainnet/ARMED``.
+capstone) and the 4 Wave 42-B zero-key public frontier recorders (v22.2.0 capstone), into ``STATE_DIR``
+without ever placing orders, reading keys, importing ``apex.live.*``, or touching ``state/mainnet/ARMED``.
 
-Outputs written atomically to ``STATE_DIR`` (39 stages):
+Outputs written atomically to ``STATE_DIR`` (43 stages):
   Stages 1–7 (v21.11.0, preserved intact):
     1–2. All 38 institutional + zero-cap + Master Strategy + Solana feed JSONs
          (including live public R1 ``usd_rate_map.json``, I2 ``weather_markets.json``,
@@ -88,12 +88,29 @@ Outputs written atomically to ``STATE_DIR`` (39 stages):
     37. ``mt5_demo_desk.json``                 Wave 41-B IC Markets MT5 TradFi desk (DEMO_ONLY).
     38. ``intafaced_mm_desk.json``             Wave 41-E Intafaced MM toxic-flow, 14-venue hedge router, R1 margin yield.
     39. ``cross_desk_alpha_bridge.json``       Wave 40-J cross-desk alpha fusion queue (runs AFTER Stages 27–38).
-  Stage 21 (the 16-pillar gap audit) runs AFTER Stage 39 so it credits the freshly sealed Wave 40–41 snapshots;
-  Stages 34/35 therefore read the previous cycle's sealed audit as their "gap answered" baseline.
+  Stages 40–43 (Wave 42-F v22.2.0 capstone: the 4 Wave 42-B zero-key public frontier recorders,
+  ``apex.live_public_recorders_frontier``, fault-isolated, each snapshot verified by
+  ``verify_frontier_recorder_snapshot``):
+    40. ``deribit_options_live.json``            P04/F07 Deribit BTC/ETH chain, ATM term structure, 25-delta skew, wing hedge.
+    41. ``defi_yields_pendle_live.json``         P10/F05 DeFiLlama + Pendle PT/YT fixed-vs-floating + Hyperliquid HLP yields.
+    42. ``prediction_weather_calibration.json``  P11 weather/prediction resolution tracking (Brier, log loss, ECE).
+    43. ``stable_depeg_kimchi_live.json``        P15/F03 six stablecoin pegs + Upbit KRW kimchi premium episodes.
+  A live run bounds every recorder by ``--timeout-s`` per request and a per-stage budget, appends its
+  manifest to ``<data>/recorders/*.jsonl`` when the data directory exists, and writes the verified state
+  JSON. ``--offline-only`` (and injected venue-only mocks) never touch the network: each stage records an
+  honest ``SKIPPED_OFFLINE_ONLY`` row, keeps any earlier sealed file as it is, and Stage 42 only dry-runs
+  against a local ``weather_markets.json`` through a transport that refuses every request.
+  Stage 21 (the 16-pillar gap audit) runs AFTER Stages 39 and 40–43 so it credits the freshly sealed Wave 40–41
+  snapshots and the 4 public recorder snapshots; Stages 34/35 therefore read the previous cycle's sealed audit as
+  their "gap answered" baseline.
   Stages 27–39 never touch the network (F07's Deribit probe stays off), skip real-data backtests when
   ``--offline-only`` is set or ``data/`` is absent, and are never run by ``--fast-public-only``. Each one is
   recorded in ``intel_snapshot_provenance.json`` as research/offline evidence (never a live public feed), so
-  none of them can raise a live stale alert.
+  none of them can raise a live stale alert. Stages 40–43 are never run by ``--fast-public-only`` either; their
+  provenance rows (``stale_alert_eligible: false``) survive every fast merge.
+  Before Stage 16 (paper-book health), when subprocesses are allowed and ``<state>/paper/sol_jito_bot`` exists
+  but is empty, the disarmed ``sol_jito_bot`` runner (``SOL_JITO_LIVE_ARMED=0``, 10 s bound, zero network)
+  emits its deterministic shadow replay telemetry there, so the folder is no longer counted as uninitialized.
 
 Fast path (Wave 39-A): ``--fast-public-only`` / :func:`run_fast_public_refresh` re-reads only the live public feeds (a few seconds, no
 backtests, no child-process test suites), rewrites ``master_couplings.json`` / ``intel_summary.json`` / ``venue_measurements.json`` and merges
@@ -110,6 +127,7 @@ import hashlib
 import hmac
 import importlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -206,7 +224,7 @@ ZERO_CAP_4CHAIN_PREFLIGHT_SCHEMA: str = "apex.zero_cap_4chain_preflight.v1"
 LIVE_FUNDING_READINESS_SCHEMA: str = "apex.live_funding_readiness.v1"
 MULTI_VENUE_GOLIVE_CONNECTOR_SCHEMA: str = "apex.multi_venue_golive_connector.v1"
 REFRESH_REPORT_SCHEMA: str = "apex.live_master_refresh_report.v1"
-CONTROL_CENTER_VERSION: str = "22.1.0"
+CONTROL_CENTER_VERSION: str = "22.2.0"
 CORE_STAGES_TOTAL: int = 26
 
 # Wave 41-F: Stages 27–39 — (stage, state name, module, expected schema, module verifier, evidence class).
@@ -238,7 +256,22 @@ FRONTIER_ENGINE_STAGES: tuple[tuple[int, str, str, str, str | None, str], ...] =
      "verify_cross_desk_bridge_snapshot", "DESK_SNAPSHOT"),
 )
 FRONTIER_ENGINE_FILES: dict[str, str] = {name: f"{name}.json" for _, name, *_rest in FRONTIER_ENGINE_STAGES}
-STAGES_TOTAL: int = CORE_STAGES_TOTAL + len(FRONTIER_ENGINE_STAGES)
+
+# Wave 42-F: Stages 40–43 — the 4 Wave 42-B zero-key public frontier recorders (apex.live_public_recorders_frontier, imported lazily).
+# (stage, state name, recorder function, append-only tape under <data>/recorders, pillars / frontiers served). Writes ``<name>.json``.
+FRONTIER_RECORDER_MODULE: str = "apex.live_public_recorders_frontier"
+FRONTIER_RECORDER_STAGES: tuple[tuple[int, str, str, str, tuple[str, ...]], ...] = (
+    (40, "deribit_options_live", "record_deribit_options_surface", "deribit_options_surface.jsonl", ("P04", "F07")),
+    (41, "defi_yields_pendle_live", "record_defi_fixed_and_vault_yields", "defi_yields_pendle.jsonl", ("P10", "F05")),
+    (42, "prediction_weather_calibration", "record_prediction_weather_calibration", "prediction_weather_resolutions.jsonl", ("P11",)),
+    (43, "stable_depeg_kimchi_live", "record_stable_depeg_and_kimchi_episodes", "stable_depeg_kimchi_episodes.jsonl", ("P15", "F03")),
+)
+FRONTIER_RECORDER_FILES: dict[str, str] = {name: f"{name}.json" for _, name, *_rest in FRONTIER_RECORDER_STAGES}
+FRONTIER_RECORDER_EVIDENCE_CLASS: str = "LIVE_PUBLIC_RECORDER"
+STAGES_TOTAL: int = CORE_STAGES_TOTAL + len(FRONTIER_ENGINE_STAGES) + len(FRONTIER_RECORDER_STAGES)
+# The disarmed sol_jito_bot shadow telemetry step (before Stage 16): bounded, zero network, never armed.
+SOL_JITO_TELEMETRY_TIMEOUT_S: float = 10.0
+SOL_JITO_TELEMETRY_SCHEMA: str = "apex.sol_jito_bot.shadow_replay_summary.v1"
 # Declared origins that mean "fixture, not a measurement" whatever the engine calls them.
 _FIXTURE_ORIGIN_MARKERS: tuple[str, ...] = ("FIXTURE", "SYNTHETIC", "SAMPLE", "BENCHMARK", "SIMULATED")
 
@@ -414,6 +447,18 @@ def _has_rows(rows) -> bool:
     return isinstance(rows, list) and any(isinstance(row, dict) and row for row in rows)
 
 
+def _has_rows_or_mapping(rows) -> bool:
+    """A non-empty list of non-empty dicts, or a non-empty dict whose values hold at least one non-empty dict.
+
+    G2 keys its live streams by protocol or token (``protocol_reality.signals`` maps ~212 protocol tokens to their signal),
+    so a valid live snapshot carries a mapping, not a list. ``{}``, ``[]``, a mapping of empty or non-dict values and any
+    other type still fail closed.
+    """
+    if isinstance(rows, dict):
+        return any(isinstance(row, dict) and row for row in rows.values())
+    return _has_rows(rows)
+
+
 def _public_overlay_valid(name: str, doc: Any) -> bool:
     from apex.intel_aggregator import _FEEDS, _read
 
@@ -447,7 +492,7 @@ def _public_overlay_valid(name: str, doc: Any) -> bool:
         return _has_rows(doc.get("markets"))
     g2 = doc.get("g2_onchain_thermal")
     return isinstance(g2, dict) and any(
-        isinstance(stream, dict) and (_has_rows(stream.get("signals")) or _has_rows(stream.get("events")))
+        isinstance(stream, dict) and (_has_rows_or_mapping(stream.get("signals")) or _has_rows(stream.get("events")))
         for stream in g2.values()
     )
 
@@ -2844,6 +2889,222 @@ def _frontier_report_row(stage: int, evidence_class: str, wire: Mapping[str, Any
             "live_public_feed": False, "sha12": str(wire.get("snapshot_sha256") or "")[:12]}
 
 
+# --------------------------------------------------------------------------- Stages 40–43: Wave 42-B public frontier recorders (v22.2.0)
+def _frontier_recorder_module() -> Any:
+    """Imported lazily, so ``--fast-public-only`` and the module import graph never load the Wave 42-B recorders."""
+    return importlib.import_module(FRONTIER_RECORDER_MODULE)
+
+
+class _NetworkRefusingTransport:
+    """The offline transport: every request is refused before any socket exists, and counted (``refused``)."""
+
+    def __init__(self) -> None:
+        self.refused = 0
+
+    def __call__(self, url: Any, params: Any = None, timeout_s: Any = None) -> Any:
+        self.refused += 1
+        raise recorders.RecorderSecurityError("OFFLINE_ONLY_NETWORK_REFUSED", "offline refresh: the public network is not used")
+
+
+def _bounded_recorder_transport(transport: Any, timeout_s: float, budget_s: float, counter: dict[str, int]):
+    """At most ``timeout_s`` per request and one ``budget_s`` deadline per stage; past it every request times out unsent."""
+    deadline = time.monotonic() + budget_s
+
+    def bounded(url: Any, params: Any = None, timeout: Any = timeout_s) -> Any:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("frontier recorder stage budget exhausted")
+        counter["requests"] = counter.get("requests", 0) + 1
+        return transport(url, params, max(0.05, min(float(timeout), float(timeout_s), left)))
+
+    return bounded
+
+
+def _verified_recorder_file(module: Any, path: Path) -> dict[str, Any] | None:
+    """The state file when it is a verified frontier recorder snapshot (``verify_frontier_recorder_snapshot``), else None."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        doc = recorders.decode_json_strict(path.read_bytes())
+    except (OSError, ValueError, RecursionError, recorders.RecorderError):
+        return None
+    try:
+        return doc if isinstance(doc, dict) and module.verify_frontier_recorder_snapshot(doc) is True else None
+    except Exception:  # noqa: BLE001 - a verifier failure is an unverified file, never a crash
+        return None
+
+
+def _recorder_provenance(path: Path, doc: Mapping[str, Any] | None, *, offline: bool) -> dict[str, Any]:
+    """The sidecar row for one Stage 40–43 file. Never stale-alert eligible: these are research recorders, not desk feeds."""
+    row: dict[str, Any] = {"file": path.name, "evidence_class": FRONTIER_RECORDER_EVIDENCE_CLASS, "stale_alert_eligible": False}
+    if doc is not None:
+        row.update(wire_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), origin=ORIGIN_LIVE_PUBLIC, live_public_feed=True,
+                   sealed=True)
+    else:
+        row.update(wire_sha256=None, origin=ORIGIN_OFFLINE_SAMPLE, live_public_feed=False, sealed=False)
+    if offline:
+        row["refresh_mode"] = "offline_only"
+    return row
+
+
+def run_frontier_public_recorder_stage(
+    name: str,
+    *,
+    state_dir: Path,
+    data_dir: Path | None,
+    now_ms: int | None,
+    timeout_s: float,
+    transport: Any | None,
+    offline: bool,
+) -> tuple[dict[str, Any], dict[str, Any], str | None]:
+    """Run one Stage 40–43 recorder; return ``(report row, provenance row, isolated error code or None)``.
+
+    Offline (``--offline-only`` or injected venue-only mocks): no request ever leaves the machine. The row says
+    ``SKIPPED_OFFLINE_ONLY``, an earlier sealed file is kept exactly as it is, and Stage 42 only dry-runs against a local
+    ``weather_markets.json`` through a transport that refuses every request. Live: every request is bounded by
+    ``timeout_s`` and the stage by one budget, the manifest is appended to ``<data>/recorders/<tape>.jsonl`` when the data
+    directory exists, and the state JSON written by the recorder must pass ``verify_frontier_recorder_snapshot``.
+    """
+    spec = next((row for row in FRONTIER_RECORDER_STAGES if row[1] == name), None)
+    if spec is None:
+        raise KeyError(name)
+    stage_no, _name, fn_name, tape_name, served = spec
+    module = _frontier_recorder_module()
+    record = getattr(module, fn_name)
+    out_dir = Path(state_dir)
+    path = out_dir / FRONTIER_RECORDER_FILES[name]
+    clock = (lambda: int(now_ms)) if now_ms is not None else recorders.wall_clock_ms
+    row: dict[str, Any] = {"stage": stage_no, "evidence_class": FRONTIER_RECORDER_EVIDENCE_CLASS, "serves": list(served),
+                           "tape": f"recorders/{tape_name}", "stale_alert_eligible": False}
+    if offline:
+        prior = _verified_recorder_file(module, path)
+        row.update(status="SKIPPED_OFFLINE_ONLY", mode="offline_only", live_public_feed=False, network_calls_made=0,
+                   network_requests_refused=0,
+                   snapshot_on_disk="sealed" if prior is not None else ("unverified" if path.exists() else "absent"),
+                   sha12=str(prior["snapshot_sha256"])[:12] if prior is not None else None, tape_appended_count=0)
+        if name == "prediction_weather_calibration" and (out_dir / "weather_markets.json").is_file():
+            refuser = _NetworkRefusingTransport()
+            try:
+                dry = record(transport=refuser, clock=clock, out_dir=out_dir, data_dir=None, timeout_s=timeout_s, dry_run=True)
+                snap = dry.get("snapshot") if isinstance(dry.get("snapshot"), dict) else {}
+                row["offline_dry_run"] = {"status": dry.get("status"), "valid": dry.get("valid") is True,
+                                          "forecast_count": snap.get("forecast_count"), "resolved_count": snap.get("resolved_count"),
+                                          "error_codes": _public_issue_codes(dry.get("errors"))}
+            except Exception as exc:  # noqa: BLE001 - an offline dry run is best effort and must never fail the stage
+                row["offline_dry_run"] = {"status": "UNAVAILABLE", "valid": False, "error_codes": [_safe_err_code(exc)]}
+            row["network_requests_refused"] = refuser.refused
+        return row, _recorder_provenance(path, prior, offline=True), None
+
+    if transport is None:
+        transport = module.default_frontier_public_transport
+    tape_dir = Path(data_dir) / "recorders" if data_dir is not None and Path(data_dir).is_dir() else None
+    counter: dict[str, int] = {"requests": 0}
+    bounded = _bounded_recorder_transport(transport, float(timeout_s), max(2.0 * float(timeout_s), 10.0), counter)
+    result = record(transport=bounded, clock=clock, out_dir=out_dir, data_dir=tape_dir, timeout_s=timeout_s, dry_run=False)
+    on_disk = _verified_recorder_file(module, path)
+    run_status = str(result.get("status") or "DEGRADED")
+    issues = _public_issue_codes(result.get("errors"))
+    if result.get("valid") is True and on_disk is not None:
+        status = "SEALED_VERIFIED"
+    elif on_disk is not None:
+        status = "PRESERVED_LAST_VALID"
+    else:
+        status = "DEGRADED_NO_SNAPSHOT"
+    row.update(status=status, mode="live_public", run_status=run_status, action=str(result.get("action") or ""),
+               live_public_feed=on_disk is not None, network_calls_made=counter["requests"],
+               snapshot_on_disk="sealed" if on_disk is not None else ("unverified" if path.exists() else "absent"),
+               sha12=str(on_disk["snapshot_sha256"])[:12] if on_disk is not None else None,
+               tape_appended_count=int(result.get("jsonl_appended_count") or 0), tape_configured=tape_dir is not None,
+               error_codes=issues)
+    error = None
+    if status != "SEALED_VERIFIED":
+        error = f"{status}:" + ",".join(issues) if issues else status
+    elif run_status == "PARTIAL":
+        error = "PARTIAL:" + ",".join(issues) if issues else "PARTIAL"
+    return row, _recorder_provenance(path, on_disk, offline=False), error
+
+
+def _frontier_recorders_report(rows: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Compact counts for the refresh report (the snapshots themselves stay in their sealed state files)."""
+    ordered = dict(sorted(rows.items(), key=lambda kv: kv[1].get("stage", 0)))
+
+    def count(status: str) -> int:
+        return sum(1 for r in ordered.values() if r.get("status") == status)
+
+    return {
+        "stages_total": len(FRONTIER_RECORDER_STAGES),
+        "stages_completed": sum(1 for r in ordered.values() if r.get("status") in ("SEALED_VERIFIED", "SKIPPED_OFFLINE_ONLY")),
+        "sealed_verified": count("SEALED_VERIFIED"),
+        "skipped_offline_only": count("SKIPPED_OFFLINE_ONLY"),
+        "preserved_last_valid": count("PRESERVED_LAST_VALID"),
+        "degraded_no_snapshot": count("DEGRADED_NO_SNAPSHOT"),
+        "snapshots_sealed_on_disk": sum(1 for r in ordered.values() if r.get("snapshot_on_disk") == "sealed"),
+        "tape_rows_appended": sum(int(r.get("tape_appended_count") or 0) for r in ordered.values()),
+        "network_calls_made": sum(int(r.get("network_calls_made") or 0) for r in ordered.values()),
+        "read_only_public_data": True,
+        "live_order_capable": False,
+        "recorders": ordered,
+    }
+
+
+# --------------------------------------------------------------------------- Before Stage 16: disarmed sol_jito_bot shadow telemetry
+def _child_env_disarmed() -> dict[str, str]:
+    """A minimal child environment (no keys, tokens or RPC URLs are passed on) with the Solana runner forced disarmed."""
+    keep = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
+            "LANG", "LC_ALL")
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    env["SOL_JITO_LIVE_ARMED"] = "0"
+    return env
+
+
+def _verify_sol_jito_shadow_summary(path: Path) -> bool:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if (not isinstance(doc, dict) or doc.get("schema") != SOL_JITO_TELEMETRY_SCHEMA or doc.get("live_armed") is not False
+            or doc.get("live_order_capable") is not False or doc.get("paper_shadow_only") is not True):
+        return False
+    body = {k: v for k, v in doc.items() if k not in ("integrity_sha256", "snapshot_sha256")}
+    try:
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                                           allow_nan=False).encode("utf-8")).hexdigest()
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(digest, str(doc.get("integrity_sha256") or ""))
+
+
+def emit_sol_jito_shadow_telemetry(*, state_dir: Path, repo_root: Path, skip_subprocesses: bool) -> tuple[dict[str, Any], str | None]:
+    """Graduate an empty ``<state>/paper/sol_jito_bot`` book out of UNINITIALIZED_OR_CORRUPT with the runner's own disarmed,
+    deterministic, zero-network shadow replay telemetry (``--emit-shadow-telemetry``, 10 s bound). Anything else is left alone."""
+    book = Path(state_dir) / "paper" / "sol_jito_bot"
+    runner = Path(repo_root) / "sol_jito_bot" / "sol_jito_runner.mjs"
+    if skip_subprocesses:
+        return {"status": "SKIPPED_SUBPROCESSES"}, None
+    if book.is_symlink() or not book.is_dir():
+        return {"status": "SKIPPED_NO_BOOK_FOLDER"}, None
+    try:
+        if any(book.iterdir()):
+            return {"status": "SKIPPED_BOOK_NOT_EMPTY"}, None
+    except OSError as exc:
+        return {"status": "FAILED", "live_armed": False}, _safe_err_code(exc)
+    node = shutil.which("node")
+    if node is None or not runner.is_file():
+        return {"status": "SKIPPED_NO_NODE_RUNTIME"}, None
+    try:
+        proc = subprocess.run([node, str(runner), "--emit-shadow-telemetry", str(book)], cwd=str(Path(repo_root)),
+                              env=_child_env_disarmed(), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=SOL_JITO_TELEMETRY_TIMEOUT_S, check=False)
+    except subprocess.TimeoutExpired:
+        return {"status": "FAILED", "live_armed": False}, "TIMEOUT"
+    except OSError as exc:
+        return {"status": "FAILED", "live_armed": False}, _safe_err_code(exc)
+    summary = book / "shadow_replay_summary.json"
+    if proc.returncode != 0 or not _verify_sol_jito_shadow_summary(summary):
+        return {"status": "FAILED", "live_armed": False, "exit_code": proc.returncode}, f"EXIT_{proc.returncode}_OR_UNVERIFIED"
+    return {"status": "EMITTED", "live_armed": False, "broadcasts_attempted": 0, "file": "shadow_replay_summary.json"}, None
+
+
 # --------------------------------------------------------------------------- Main Orchestrator
 def run_live_master_refresh(
     *,
@@ -2859,7 +3120,7 @@ def run_live_master_refresh(
     run_full_ab_study: bool = False,
     skip_subprocesses: bool = False,
 ) -> dict[str, Any]:
-    """Run all 39 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
+    """Run all 43 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
     if now_ms is not None and (type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS):
         raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
 
@@ -3063,6 +3324,17 @@ def run_live_master_refresh(
         stages_completed += 1
     except Exception as exc:
         errors["universal_strategy_registry"] = _safe_err_code(exc)
+
+    # Wave 42-F (before Stage 16): an empty state/paper/sol_jito_bot book gets the runner's disarmed shadow replay telemetry
+    # (SOL_JITO_LIVE_ARMED=0, zero network, 10 s bound), so the health audit no longer counts it UNINITIALIZED_OR_CORRUPT.
+    try:
+        sol_jito_telemetry, sol_jito_err = emit_sol_jito_shadow_telemetry(
+            state_dir=out_dir, repo_root=root_path, skip_subprocesses=bool(skip_subprocesses),
+        )
+    except Exception as exc:  # noqa: BLE001 - fault-isolated like every other stage
+        sol_jito_telemetry, sol_jito_err = {"status": "FAILED", "live_armed": False}, _safe_err_code(exc)
+    if sol_jito_err:
+        errors["sol_jito_shadow_telemetry"] = sol_jito_err
 
     # Stage 16: Wave 33-I Paper Book Health Audit -> state/paper_book_health_audit.json
     try:
@@ -3281,8 +3553,37 @@ def run_live_master_refresh(
         with _publication_lock(out_dir):
             _merge_provenance_sidecar(out_dir, frontier_updates)
 
+    # Stages 40–43 (Wave 42-F v22.2.0): the 4 Wave 42-B zero-key public frontier recorders, in stage order, BEFORE Stage 21 so the
+    # 16-pillar audit credits their freshly sealed snapshots. Offline (or venue-only mocks): zero network, an honest skip row each.
+    # Injected recorder transports (tests) are used as given, so nothing leaves the machine there either.
+    recorders_offline = bool(offline_only or (mocked_transports and recorder_transport is None))
+    recorder_rows: dict[str, dict[str, Any]] = {}
+    recorder_updates: dict[str, dict[str, Any]] = {}
+    for _stage_no, rec_name, *_rec_rest in FRONTIER_RECORDER_STAGES:
+        try:
+            rec_row, rec_prov, rec_err = run_frontier_public_recorder_stage(
+                rec_name,
+                state_dir=out_dir,
+                data_dir=eff_data_dir,
+                now_ms=now_ms,
+                timeout_s=timeout_s,
+                transport=recorder_transport,
+                offline=recorders_offline,
+            )
+            recorder_rows[rec_name] = rec_row
+            recorder_updates[rec_name] = rec_prov
+            if rec_err:
+                errors[rec_name] = rec_err
+            if rec_row.get("status") in ("SEALED_VERIFIED", "SKIPPED_OFFLINE_ONLY"):
+                stages_completed += 1
+        except Exception as exc:
+            errors[rec_name] = _safe_err_code(exc)
+    if recorder_updates:
+        with _publication_lock(out_dir):
+            _merge_provenance_sidecar(out_dir, recorder_updates)
+
     # Stage 21: Wave 35-A 16-Pillar Estate, Data Lake & Missed Verticals Auditor -> state/estate_verticals_gap_audit.json
-    # (executed last so its pillar/frontier credit reads the freshly sealed Stage 27–39 snapshots)
+    # (executed last so its pillar/frontier credit reads the freshly sealed Stage 27–39 and 40–43 snapshots)
     try:
         gap_audit_doc = build_estate_verticals_gap_audit_live(
             data_dir=eff_data_dir,
@@ -3618,6 +3919,8 @@ def run_live_master_refresh(
             "engines": dict(sorted(frontier_rows.items(), key=lambda kv: kv[1]["stage"])),
         },
         "cross_desk_alpha_bridge": _bridge_report(frontier_docs.get("cross_desk_alpha_bridge")),
+        "frontier_public_recorders_v22_2": _frontier_recorders_report(recorder_rows),
+        "sol_jito_shadow_telemetry": sol_jito_telemetry,
         "recorders_provenance": venue_live["recorders_provenance"],
         "intel_summary_sha12": summary["snapshot_sha256"][:12],
         "isolated_errors": errors,
@@ -3738,7 +4041,7 @@ def _merge_provenance_sidecar(out_dir: Path, updates: Mapping[str, Mapping[str, 
             and isinstance(doc.get("feeds"), dict)
         ):
             canonical_files = {**base_refresh.SNAPSHOT_FILES, **_PUBLIC_STATE_FILES, "tuesday_golive": "tuesday_golive.json",
-                               **FRONTIER_ENGINE_FILES}
+                               **FRONTIER_ENGINE_FILES, **FRONTIER_RECORDER_FILES}
             feeds = {name: row for name, row in doc["feeds"].items()
                      if name in canonical_files and isinstance(row, dict) and row.get("file") == canonical_files[name]}
     except (OSError, ValueError, RecursionError, AttributeError, TypeError):
@@ -3996,9 +4299,17 @@ def main(argv: list[str] | None = None) -> int:
         fe_r = report.get("frontier_engines_v22_1") or {}
         br_r = report.get("cross_desk_alpha_bridge") or {}
         print(
-            f"Wave 41-F v22.1.0 Frontier Engines | sealed {fe_r.get('stages_completed', 0)}/{fe_r.get('stages_total', 0)} · "
+            f"Wave 41-F Frontier Engines | sealed {fe_r.get('stages_completed', 0)}/{fe_r.get('stages_total', 0)} · "
             f"Bridge live-actionable={br_r.get('live_actionable_count')} shadow={br_r.get('shadow_model_count')} "
             f"orders={br_r.get('live_order_count')} (PAPER SHADOW · ZERO LIVE ORDERS)"
+        )
+        pr_r = report.get("frontier_public_recorders_v22_2") or {}
+        sj_r = report.get("sol_jito_shadow_telemetry") or {}
+        print(
+            f"Wave 42-F v{CONTROL_CENTER_VERSION} Public Recorders | {pr_r.get('stages_completed', 0)}/{pr_r.get('stages_total', 0)} "
+            f"(sealed {pr_r.get('sealed_verified', 0)} · offline skip {pr_r.get('skipped_offline_only', 0)} · "
+            f"kept {pr_r.get('preserved_last_valid', 0)} · degraded {pr_r.get('degraded_no_snapshot', 0)}) · "
+            f"tape rows +{pr_r.get('tape_rows_appended', 0)} · sol_jito telemetry {sj_r.get('status', '-')} (READ-ONLY · DISARMED)"
         )
     return 0
 

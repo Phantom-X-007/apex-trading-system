@@ -106,8 +106,13 @@ function slim(k, body) {                                  // what the pages read
 // (401: a link that was replaced or removed) clears the copy too.
 const CACHE_NS = "apex2.c.owner:";
 const NEVER_KEPT = /^\/api\/(phone|audit|logs?|docs?|services|account\/raw|latency|admin(?:\/[^?]*)?|candles|depth)(\?|$)/;   // every OWNER_ONLY route in server.py, plus /api/phone; candles and depth (Wave 40-E: up to 900 KB a coin, they exhausted the storage quota) are read fresh
+// The APEX TERMINAL edition, when this page has the Wave 42-F wire helpers (declared with the network code below; a test that runs only
+// the storage functions has none, and is then the full edition, exactly as before).
+function wireIsTerminal() {
+  return typeof wireEdition === "function" && typeof WIRE_TERMINAL !== "undefined" && wireEdition() === WIRE_TERMINAL;
+}
 function saveCache(k, body) {
-  if (VIEWER || NEVER_KEPT.test(k)) return;
+  if (VIEWER || NEVER_KEPT.test(k) || wireIsTerminal()) return;   // a licensed (APEX TERMINAL) answer is never kept
   try {
     const s = JSON.stringify({ at: Date.now(), body: slim(k, body) });
     if (s.length <= CACHE_MAX) localStorage.setItem(CACHE_NS + k, s);
@@ -138,9 +143,42 @@ function loadCache() {
 /* ------------------------------------------------------------------------------------------ network: the Control Center's own API only */
 const DATA = {}, INFLIGHT = {};
 const keyOf = (path, params) => path + (params ? "?" + new URLSearchParams(params).toString() : "");
+/* Wave 42-F: the APEX TERMINAL wire firewall, end to end. In the licensed edition every GET carries `X-APEX-Edition: terminal`, so the
+   PC itself answers with its licensed projection (server.py for_licensed, Wave 42-A) for an owner, team or licensed link alike, and a
+   path outside the licence (LICENSED_WIRE_PATHS mirrors server.py LICENSED_ALLOWED_GET_PATHS) is never asked for at all. Answers read in
+   one edition are never shown in the other, a licensed answer is never kept on this device, and live.js reopens the stream with
+   ?edition=terminal. A POST never carries the header: HALT, FLATTEN and every other risk reduction are exactly as they were. */
+const WIRE_EDITION_HEADER = "X-APEX-Edition", WIRE_TERMINAL = "terminal", WIRE_FULL = "full";
+const LICENSED_WIRE_PATHS = new Set(["/api/ping", "/api/candles", "/api/depth", "/api/options", "/api/stream", "/api/apex2", "/api/overview"]);
+let WIRE_ED = WIRE_FULL;                                   // what DATA holds now (loadCache fills it with the owner's full answers)
+function wireEdition() { return typeof UI === "object" && UI && UI.edition === "terminal" ? WIRE_TERMINAL : WIRE_FULL; }
+function wireHeaders(base) {
+  const h = Object.assign({}, base || {});
+  if (wireEdition() === WIRE_TERMINAL) h[WIRE_EDITION_HEADER] = WIRE_TERMINAL;
+  return h;
+}
+// The edition changed since DATA was filled: drop every answer (and every read still in flight) of the other edition, refill the owner's
+// kept copies when going back to the full edition, and reconnect the live stream under the new edition. True when it switched.
+function syncWireEdition() {
+  const ed = wireEdition();
+  if (ed === WIRE_ED) return false;
+  WIRE_ED = ed;
+  for (const k of Object.keys(DATA)) delete DATA[k];
+  for (const k of Object.keys(INFLIGHT)) delete INFLIGHT[k];
+  if (ed === WIRE_FULL) loadCache();
+  const LV = typeof window !== "undefined" ? window.ApexLive : null;
+  if (LV && typeof LV.reconnect === "function") { try { LV.reconnect(); } catch (e) { } }
+  return true;
+}
 async function api(path, params) {
+  // In this page every wire helper exists, so each check below always runs; the typeof guards only let a test evaluate this function
+  // on its own (tests/test_app_cache_roles.py), where it then reads as the full edition, exactly as before Wave 42-F.
+  if (typeof syncWireEdition === "function") syncWireEdition();
+  const terminal = typeof wireEdition === "function" && typeof WIRE_TERMINAL !== "undefined" && wireEdition() === WIRE_TERMINAL;
+  if (terminal && !LICENSED_WIRE_PATHS.has(path)) throw new Error("not part of the APEX TERMINAL licence");
   const q = params ? "?" + new URLSearchParams(params).toString() : "";
   const hdrs = { "X-APEX-Token": TOKEN };
+  if (terminal) hdrs[WIRE_EDITION_HEADER] = WIRE_TERMINAL;      // the PC answers with its licensed projection (server.py for_licensed)
   if (typeof IS_PREVIEW !== "undefined" && IS_PREVIEW) hdrs["X-APEX-View-As"] = "viewer";
   const r = await fetch(path + q, { headers: hdrs, cache: "no-store" });
   const body = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
@@ -148,24 +186,31 @@ async function api(path, params) {
   if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
   return body;
 }
-async function post(path, body) {
+async function post(path, body) {                         // never the edition header: a control or risk reduction is never downgraded
   const hdrs = { "X-APEX-Token": TOKEN, "Content-Type": "application/json" };
   if (typeof IS_PREVIEW !== "undefined" && IS_PREVIEW) hdrs["X-APEX-View-As"] = "viewer";
   const r = await fetch(path, { method: "POST", headers: hdrs, body: JSON.stringify(body) });
   return r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
 }
 function load(path, params) {
-  const k = keyOf(path, params);
+  syncWireEdition();
+  const k = keyOf(path, params), ed = WIRE_ED;
   if (INFLIGHT[k]) return INFLIGHT[k];
   const p = api(path, params)
-    .then((body) => { DATA[k] = { body, at: Date.now() }; saveCache(k, body); return body; })
-    .catch((e) => { DATA[k] = { ...(DATA[k] || {}), err: e.message, errAt: Date.now() }; return null; })
-    .finally(() => { delete INFLIGHT[k]; scheduleRender(); });
+    .then((body) => {
+      if (ed !== WIRE_ED) return null;                    // read under the other edition: never shown in this one
+      DATA[k] = { body, at: Date.now() };
+      saveCache(k, body);
+      return body;
+    })
+    .catch((e) => { if (ed === WIRE_ED) DATA[k] = { ...(DATA[k] || {}), err: e.message, errAt: Date.now() }; return null; })
+    .finally(() => { if (INFLIGHT[k] === p) delete INFLIGHT[k]; scheduleRender(); });
   INFLIGHT[k] = p;
   return p;
 }
 const MAX_AGE = { "/api/apex2": 60000, "/api/candles": 60000, "/api/depth": 15000, "/api/ideas": 120000, "/api/shocks": 60000, "/api/strategies": 60000, "/api/research": 120000, "/api/docs": 300000, "/api/controls": 15000, "/api/portfolio": 30000, "/api/guide": 3600000, "/api/cockpit": 30000, "/api/sim-studio": 60000, "/api/war-room": 60000, "/api/ddq": 120000, "/api/admin/control-plane": 30000, "/api/arsenal": 60000, "/api/options": 60000, "/api/venues/connectivity": 30000, "/api/predictions": 60000 };
 function ensure(path, params) {                           // ask the PC again when the answer is older than its age limit
+  syncWireEdition();
   const k = keyOf(path, params), d = DATA[k];
   if (INFLIGHT[k] || document.hidden) return;
   if (d && d.errAt && Date.now() - d.errAt < 15000) return;
@@ -5814,6 +5859,7 @@ function render() {
   // Wave 39-C edition firewall: a page the edition (or a view-only link) may not open is never drawn; its home opens instead.
   const eg = editionGuard();
   if (eg) { if (location.replace) location.replace(eg); else location.hash = eg; return; }
+  syncWireEdition();                                       // Wave 42-F: nothing read under the other edition is drawn in this one
   const R = route(), P = PAGES[R.sec];
   if (UI.edition !== "terminal") {                         // the licensed edition reads market snapshots only: no account, runner or desk
     ensure("/api/overview"); ensure("/api/runners");
@@ -5894,7 +5940,7 @@ function reloadedFor(b) {
 }
 async function checkBuild() {
   try {
-    const r = await fetch("/api/ping", { cache: "no-store" }), pj = await r.json();
+    const r = await fetch("/api/ping", { headers: wireHeaders(), cache: "no-store" }), pj = await r.json();
     UI.codeChanged = !!pj.code_changed_since_start;
     const b = pj.app_build;
     if (b === undefined || b === null || b === "") return;

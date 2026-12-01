@@ -150,8 +150,8 @@ def test_e2e_14_stage_offline_refresh_generates_and_verifies_all_snapshots(w30d_
     assert report["paper_shadow_only"] is True
     assert report["live_order_capable"] is False
     assert report["offline_only"] is True
-    assert report["stages_completed"] == 39  # Wave 41-F: 26 core + 13 frontier-engine stages
-    assert report["stages_total"] == 39
+    assert report["stages_completed"] == 43  # Wave 42-F: 26 core + 13 frontier-engine + 4 public-recorder stages
+    assert report["stages_total"] == 43
     assert report["isolated_errors"] == {}
     assert report["feeds_total"] == 38
     assert report["feeds_written"] == 38
@@ -425,7 +425,7 @@ console.log(JSON.stringify({
     )
     out = json.loads(proc.stdout)
 
-    assert out["version"] == "22.1.0"
+    assert out["version"] == "22.2.0"
     assert out["tabs"] == ALL_LIVE_TRACK_TABS
     for m, ok in out["mnemonicChecks"].items():
         assert ok is True, f"Mnemonic {m} missing from app.js or index.html"
@@ -512,11 +512,11 @@ console.log(JSON.stringify({
 
 # ------------------------------------------------------------------ 5. Version, SW, CSP 'self', node --check & Security Audit
 def test_v21_12_version_sw_csp_self_js_syntax_and_security_audit():
-    assert V.VERSION == "22.1.0"
-    assert V.SHELL == "apex-shell-v22-1"
+    assert V.VERSION == "22.2.0"
+    assert V.SHELL == "apex-shell-v22-2"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "22.1.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "22.1.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "22.2.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "22.2.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     # Strict CSP 'self' audit on modified static assets (app.js is checked by security_audit below)
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):
