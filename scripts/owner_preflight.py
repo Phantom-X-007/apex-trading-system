@@ -173,7 +173,7 @@ def format_report(data: Dict[str, Any]) -> str:
         f"   Optional frozen ML model (state/fund/hl_shadow/xs_ml_net.joblib): {'present' if dh['xs_ml_net_model_exists'] else 'absent'} ({dh['xs_ml_net_model_mb']} MB)",
         "",
         "4. Audit Safety Switches & Ops Readiness",
-        f"   Live-path switches ON: {sw['on_count']} / {sw['total_count']} (all ship OFF by default)",
+        f"   Live-path switches ON: {sw['on_count']} / {sw['total_count']} (oms_switches.py ships the owner's launch posture: 19 of 21 ON; a switch arms nothing)",
         f"   Alert URL set: {ops['alert_url_set']} | External heartbeat URL set: {ops['heartbeat_url_set']} | Drive for desktop installed: {ops['drive_for_desktop_installed']}",
     ]
     return "\n".join(lines)

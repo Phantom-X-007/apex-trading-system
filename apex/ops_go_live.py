@@ -645,8 +645,13 @@ def _gate_2_oms_safety_defaults(root: Path) -> GateCheck:
             blocking=True,
         )
 
+    from apex.tuesday_golive_preflight import LAUNCH_POSTURE_OFF, LAUNCH_POSTURE_ON, launch_posture_drift
+
     bool_switches = {k: v for k, v in sw_consts.items() if isinstance(v, bool)}
     enabled_default_switches = sorted(k for k, v in bool_switches.items() if v is True)
+    # The owner's launch posture (sign-off 2026-12-01) is what the file must ship: a switch ON that the posture keeps OFF, or OFF that it
+    # turns ON, is drift for the owner to confirm. Switches being ON is not itself a warning any more; a switch arms nothing.
+    posture = launch_posture_drift(bool_switches)
 
     defaults = mn_consts.get("DEFAULTS") if isinstance(mn_consts.get("DEFAULTS"), dict) else {}
     hard_cap = _as_float(mn_consts.get("HARD_CAP_USD")) or PILOT_HARD_CAP_USD
@@ -658,8 +663,10 @@ def _gate_2_oms_safety_defaults(root: Path) -> GateCheck:
 
     if not bool_switches:
         blockers.append("apex/live/oms_switches.py defines zero boolean safety switches")
-    if enabled_default_switches:
-        warnings.append(f"oms_switches.py has switches defaulted ON in code: {', '.join(enabled_default_switches)}")
+    if posture["unexpected_on"]:
+        warnings.append(f"oms_switches.py has switches ON that the owner's launch posture keeps OFF: {', '.join(posture['unexpected_on'])}")
+    if posture["unexpected_off"]:
+        warnings.append(f"oms_switches.py has switches OFF that the owner's launch posture turns ON: {', '.join(posture['unexpected_off'])}")
     if not has_fail_closed_risk:
         blockers.append("mainnet.py missing fail-closed RISK_UNREADABLE / risk_tripped guard")
     if not has_explicit_arm:
@@ -708,6 +715,11 @@ def _gate_2_oms_safety_defaults(root: Path) -> GateCheck:
     evidence = {
         "oms_switch_count": len(bool_switches),
         "oms_switches_default_on": enabled_default_switches,
+        "launch_posture_match": posture["matches"],
+        "launch_posture_on_count": len(LAUNCH_POSTURE_ON),
+        "launch_posture_off": list(LAUNCH_POSTURE_OFF),
+        "posture_unexpected_on": posture["unexpected_on"],
+        "posture_unexpected_off": posture["unexpected_off"],
         "fail_closed_risk_guard": has_fail_closed_risk,
         "explicit_arm_gate": has_explicit_arm,
         "config_present": cfg_present,
@@ -734,7 +746,8 @@ def _gate_2_oms_safety_defaults(root: Path) -> GateCheck:
             status="WARN",
             plain_english="; ".join(warnings),
             evidence=evidence,
-            remediation="Verify intentional switch overrides and confirm mainnet remains disarmed until T-0h.",
+            remediation="Confirm any switch that differs from the owner's launch posture (apex/tuesday_golive_preflight.LAUNCH_POSTURE_ON) "
+                        "is intentional, and confirm mainnet remains disarmed until T-0h.",
             blocking=False,
         )
     return GateCheck(
@@ -743,7 +756,8 @@ def _gate_2_oms_safety_defaults(root: Path) -> GateCheck:
         title="OMS Safety Switches & Fail-Closed Defaults",
         status="PASS",
         plain_english=(
-            f"All {len(bool_switches)} OMS switches default OFF, fail-closed risk guards and explicit ARM MAINNET "
+            f"All {len(bool_switches)} OMS switches match the owner's launch posture ({len(enabled_default_switches)} ON, "
+            f"{len(bool_switches) - len(enabled_default_switches)} OFF; a switch arms nothing), fail-closed risk guards and explicit ARM MAINNET "
             f"requirements are intact{', and state/mainnet/config.json is within pilot limits' if cfg_present else ' (clean checkout; no local mainnet config)'}."
         ),
         evidence=evidence,

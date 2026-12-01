@@ -30,6 +30,8 @@ def test_apex2_evidence_sizing_and_oms_switches_read_only(tmp_path):
     assert sw["total_count"] >= 20
     oms_rows = [s for s in sw["switches"] if s["group"] == "oms_switches.py"]       # the owner's 2026-12-01 launch sign-off: all but two ON
     assert oms_rows and all(s["on"] is (s["name"] not in {"STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"}) for s in oms_rows)
+    from apex.tuesday_golive_preflight import ALL_OMS_SWITCHES
+    assert [s["name"] for s in oms_rows] == list(ALL_OMS_SWITCHES)       # every switch of the file listed, in file order (was 19 of 21)
     assert not any(s["on"] for s in sw["switches"] if s["group"] != "oms_switches.py")     # config, TARGETS_AT_CLOSE: still OFF here
     assert sw["on_count"] == sum(s["on"] for s in oms_rows)
     names = {s["name"] for s in sw["switches"]}

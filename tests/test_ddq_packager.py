@@ -157,11 +157,12 @@ def test_all_8_sections_populated_against_real_repo_root() -> None:
     assert s3["facts"]["explicit_arm_gate"] is True
 
     # Section 4: Execution & Multi-Venue OMS
-    # The owner's 2026-12-01 launch sign-off ships 19 of 21 OMS switches ON: ops_go_live gate 2 WARNs on any switch ON in code (its
-    # "verify intentional switch overrides"), so this section reads ATTENTION, never VERIFIED, and names every switch that is on
+    # The owner's 2026-12-01 launch sign-off ships 19 of 21 OMS switches ON. ops_go_live gate 2 compares the file with that signed posture
+    # (tuesday_golive_preflight.LAUNCH_POSTURE_ON), so the shipped posture is VERIFIED and only drift from it would read ATTENTION
     s4 = secs["execution_and_multi_venue_oms"]
-    assert s4["facts"]["oms_safety_gate_status"] == "WARN" and s4["facts"]["multi_venue_gate_status"] == "PASS"
-    assert s4["status"] == DDQ.STATUS_ATTENTION
+    assert s4["facts"]["oms_safety_gate_status"] == "PASS" and s4["facts"]["multi_venue_gate_status"] == "PASS"
+    assert s4["facts"]["oms_launch_posture_match"] is True
+    assert s4["status"] == DDQ.STATUS_VERIFIED
     assert s4["facts"]["ccxt_total_venues"] == 110
     assert s4["facts"]["ccxt_active_vertical_count"] == 5
     assert s4["facts"]["intafaced_adapter_ready"] is True

@@ -1360,7 +1360,8 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         ("fleet_live_audit.json", "master_fund_ab.json", "universal_strategy_registry.json", "paper", "sweep_14c_closure.json"),
         "The only pillar with a complete live path in code: order gate, idempotent client ids, exchange-side stops, reconciliation and in-flight "
         "tracking, plus registered carry, band-trend and weekend-fade books running forward on paper. Costs, funding and rounding are modelled.",
-        "Mainnet ships disarmed (arming is the owner's act) and every order-management switch ships OFF, so nothing here has earned live money. "
+        "Mainnet ships disarmed (arming is the owner's act; the order-management switches ship in the owner's signed launch posture, and a "
+        "switch arms nothing), so nothing here has earned live money. "
         "The master-fund A/B cannot yet claim superiority, and Hyperliquid funding carry is capacity-bound and modest per dollar.",
         "Run the owner-approved testnet-to-mainnet graduation ladder on the proven sleeves only and publish the realised-vs-modelled slippage gap."),
     _pillar(
@@ -2263,7 +2264,9 @@ def _summarize(lake: Mapping[str, Any], pillars: Sequence[Mapping[str, Any]], fr
     top5 = [dict(g, rank=i + 1) for i, g in enumerate(gap_items[:5])]
     top5_pillars = [dict(g, rank=i + 1) for i, g in enumerate([g for g in gap_items if g["kind"] == "pillar"][:5])]
     fs = _art_summary(arts, "fleet_live_audit")
-    flags = [fs.get("oms_all_ship_off"), fs.get("all_disarmed_ready")]
+    # Disarmed is the fleet's own disarm check (every bot and live path armed only by the owner), never "every OMS switch OFF": since the
+    # owner's launch posture of 2026-12-01 19 of 21 switches ship ON, and a switch arms nothing (mainnet needs state/mainnet/ARMED).
+    flags = [fs.get("all_disarmed_ready")]
     known = [v for v in flags if isinstance(v, bool)]
     disarmed: Optional[bool] = all(known) if known else None
     ledger_status = {"ok": "PRESENT", "absent": "ABSENT", "corrupt": "CORRUPT", "too_large": "TOO_LARGE"}.get(

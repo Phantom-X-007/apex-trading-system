@@ -498,9 +498,11 @@ _OMS_SWITCH_META = (
     ("TURNOVER_ALLOW_EXITS", "M5", "Allow due exits during turnover hold"),
     ("FLATTEN_WITHOUT_HYPE", "L1", "Allow FLATTEN on unhedged books if HYPE price missing"),
     ("BAK_TRIP_STICKY", "L7", "Treat tripped risk.json.bak as sticky"),
+    ("DAY_STOP_ACROSS_GAP", "DAY-GAP", "Judge the day stop across a PC outage (needs TRANSFER_ADJUST)"),
     ("CARRY_NET_CAPS", "B6", "Enforce net dollar & alt caps on carry sleeve"),
     ("STEPPED_REENTRY", "B8", "Step re-entry inside turnover cap after flatten"),
     ("CANONICAL_SPOT_ONLY", "S10", "Reject non-canonical wrapped spot pairs & >5% depegs"),
+    ("PARTIAL_ACCOUNT_READ", "PAR", "Let a FLATTEN or trip close past a failed side read; hold openings"),
 )
 
 

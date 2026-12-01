@@ -419,6 +419,14 @@ def test_core_track_switches_runners_and_armed_file(tmp_path):
     assert core["weekend_fade"]["step_1_pct"] == "25"
     assert core["arm_mainnet_owner_checklist"][-1].startswith("Owner types ARM MAINNET $30,000")
     assert m["summary"]["disarm_evidence"]["mainnet_armed_file_absent"] is True
+    # The OMS switches arm nothing: since the owner's 2026-12-01 launch posture (19 of 21 ON) they are no disarm evidence, and the real
+    # repo's posture still reads disarmed while ARMED is absent (it used to read NOT disarmed the moment any switch was ON)
+    assert "oms_switches_all_21_false" not in m["summary"]["disarm_evidence"]
+    assert oms["launch_posture_match"] is True and oms["all_21_currently_false"] is False
+    assert m["summary"]["all_live_paths_currently_disarmed"] is True
+    # The switch sign-off is done (#424): the owner checklist says so, and no family lists it as an unblock any more
+    assert any(i.startswith("Done: the 12 DR-required OMS switches ship ON") for i in core["arm_mainnet_owner_checklist"])
+    assert not any("DR-required switches" in u for f in m["twenty_family_launch_book"]["families"] for u in f["required_owner_unblocks"])
 
     (sdir / "mainnet" / "ARMED").write_text("x", encoding="utf-8")
     armed = T.build_tomorrow_launch_manifest(ROOT, sdir, now_ms=NOW_MS)

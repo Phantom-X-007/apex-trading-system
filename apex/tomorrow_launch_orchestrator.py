@@ -144,7 +144,8 @@ HL_RAIL = "apex/live/hl_core_exec.py + apex/live/stack_exec.py"
 HL_RAIL_STATUS = "STACK_OMNI_TESTNET_PAPER_ONLY_NOT_IN_MAINNET_RUNNERS"
 
 _HL_NATIVE_UNBLOCKS = (
-    "Owner sign-off flipping the 12 DR-required switches in apex/live/oms_switches.py (protected Lane B file; 0/21 ON today)",
+    # The 12 DR-required OMS switches are ON since the owner's signed launch posture of 2026-12-01 (PR #424): no longer an unblock. The
+    # T6 go/no-go and core_funded_mainnet_track.oms_switches still check them on every build.
     "exch_stops=true, 24h clean testnet soak, fresh dry run (< 24h) and DR1-DR8 PASS",
     "Lane B PR routing live-edge book families into a MAINNET_RUNNERS runner (stack_omni is testnet/paper only)",
     "Owner types ARM MAINNET $30,000 in the app (state/mainnet/ARMED ships absent)",
@@ -1072,6 +1073,7 @@ def _core_mainnet_section(repo_root: Path, state_dir: Path, now_ms: int) -> dict
             "total_found": oms.get("total_found"),
             "structural_ok": bool(oms.get("ok")),
             "all_21_currently_false": all_21_false,
+            "launch_posture_match": (oms.get("launch_posture") or {}).get("matches") is True,
             "enabled_switches": enabled,
             "dr_required_switches": [{"switch": s, "currently_enabled": switches.get(s) is True} for s in DR_REQUIRED_SWITCHES],
             "dr_required_enabled_count": sum(1 for s in DR_REQUIRED_SWITCHES if switches.get(s) is True),
@@ -1104,7 +1106,9 @@ def _core_mainnet_section(repo_root: Path, state_dir: Path, now_ms: int) -> dict
         "arm_mainnet_owner_checklist": [
             "Fund the APEX unified-mode HL account (three-plane isolation: never the Intafaced builder address)",
             "Approve an HL API agent wallet (agent can trade, cannot withdraw)",
-            "Sign off the 12 DR-required OMS switches (Lane B PR)",
+            ("Sign off the 12 DR-required OMS switches (Lane B PR)"
+             if sum(1 for s in DR_REQUIRED_SWITCHES if switches.get(s) is True) < len(DR_REQUIRED_SWITCHES) else
+             "Done: the 12 DR-required OMS switches ship ON in the owner's signed launch posture (2026-12-01, PR #424)"),
             "Set exch_stops=true and confirm resting exchange stops on testnet",
             "Align runner: testnet soak runner == mainnet config runner (stack_core)",
             "24h clean testnet soak",
@@ -1198,10 +1202,11 @@ def _launch_sequence(fleet: Mapping[str, Any], families: Sequence[Mapping[str, A
 # Public API
 # ---------------------------------------------------------------------------------------------------------------------
 def _disarm_evidence(repo_root: Path, core: Mapping[str, Any], fleet: Mapping[str, Any]) -> dict[str, Any]:
+    # Only what arms a live path counts here. The OMS switches arm nothing (mainnet trades only with state/mainnet/ARMED) and since the
+    # owner's launch posture of 2026-12-01 19 of 21 ship ON, so "all 21 OFF" is no disarm evidence (core.oms_switches reports them).
     found, carry_capable = _ast_constant(repo_root / "apex" / "carry_exec" / "gate.py", "LIVE_ORDER_CAPABLE")
     evidence = {
         "mainnet_armed_file_absent": core["mainnet_armed_file_present"] is False,
-        "oms_switches_all_21_false": core["oms_switches"]["all_21_currently_false"] is True,
         "fleet_default_armed_flags_all_zero": all(b["default_armed_all_zero"] for b in fleet["bots"]),
         "carry_exec_live_order_capable_false": found and carry_capable is False,
         "orchestrator_live_order_capable_false": LIVE_ORDER_CAPABLE is False,

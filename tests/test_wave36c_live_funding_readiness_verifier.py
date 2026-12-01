@@ -254,12 +254,32 @@ def test_catalog_is_exactly_the_21_switches_of_the_real_file():
 
 def test_real_oms_file_ships_the_owners_launch_posture_and_gate_reads_it_without_importing():
     """Owner launch sign-off 2026-12-01: 19 of 21 ON. OWNED_RETRY and PRUNE_ACCOUNTED_FILLS are ON (tuesday_golive_preflight's critical
-    18) though this catalog files them Keep OFF, so C10 reports OMS_KEEP_OFF_ENABLED for the owner to see: an owner action, never a pass."""
+    18) though this catalog's recommendation files them Keep OFF: C10 reports them as owner-signed ON, not as a Keep OFF breach."""
     audit = audit_oms_switches_source((ROOT / "apex/live/oms_switches.py").read_text(encoding="utf-8"))
     assert audit["issues"] == [] and len(audit["switches"]) == 21
     assert {n for n, on in audit["switches"].items() if not on} == {"STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"}
     assert all(audit["switches"][n] for n in TIER_1_NAMES + TIER_2_NAMES)
     assert audit["optional"] == {}
+
+
+def test_keep_off_switches_the_owner_signed_on_pass_c10_and_any_other_still_needs_review(tmp_path):
+    """The owner's signed launch posture (tuesday_golive_preflight.LAUNCH_POSTURE_ON) turns OWNED_RETRY and PRUNE_ACCOUNTED_FILLS ON though
+    this catalog recommends Keep OFF. With exactly that posture C10 passes and names them as owner-signed; a Keep OFF switch the posture
+    does not turn ON (STAGGER_FULL_PASS) is still an owner review, and the catalog, its table and the pending doc are unchanged."""
+    from apex.tuesday_golive_preflight import LAUNCH_POSTURE_OFF, LAUNCH_POSTURE_ON
+    assert set(LAUNCH_POSTURE_ON) == set(GREEN_ON) | {"OWNED_RETRY", "PRUNE_ACCOUNTED_FILLS"}
+    assert set(LAUNCH_POSTURE_OFF) == set(KEEP_OFF_NAMES) - {"OWNED_RETRY", "PRUNE_ACCOUNTED_FILLS"}
+    snap = _build(_repo(tmp_path / "posture", on=LAUNCH_POSTURE_ON), _good())
+    c10 = _check(snap, "C10")
+    assert c10["status"] == v.PASS and c10["reason_codes"] == [] and c10["evidence"]["keep_off_enabled"] == []
+    assert c10["evidence"]["keep_off_owner_signed_on"] == ["OWNED_RETRY", "PRUNE_ACCOUNTED_FILLS"]
+    assert snap["oms_switch_audit"]["keep_off"]["owner_signed_on"] == ["OWNED_RETRY", "PRUNE_ACCOUNTED_FILLS"]
+    rows = {r["name"]: r for r in snap["oms_switch_audit"]["switches"]}
+    assert rows["OWNED_RETRY"]["action_needed"] == rows["PRUNE_ACCOUNTED_FILLS"]["action_needed"] == "NONE_OWNER_SIGNED_ON"
+    extra = _build(_repo(tmp_path / "extra", on=tuple(LAUNCH_POSTURE_ON) + ("STAGGER_FULL_PASS",)), _good())
+    c10x = _check(extra, "C10")
+    assert c10x["status"] == v.OWNER_ACTION and c10x["reason_codes"] == ["OMS_KEEP_OFF_ENABLED"]
+    assert c10x["evidence"]["keep_off_enabled"] == ["STAGGER_FULL_PASS"]
 
 
 def test_tier_split_is_13_4_4_and_follows_the_stated_rule():
