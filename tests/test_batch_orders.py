@@ -12,6 +12,7 @@ import requests
 from apex.desk import execution as E
 from apex.desk.execution import BOOK_SKIP, LEG_FILLED, LEG_REFUSED, TIER_SKIP, LEG_UNCONFIRMED, LEG_UNSENT, VENUE_SKIP, BatchLeg, Executioner, Fill, Order, PaperVenue
 from apex.desk.risk import review
+from apex.live import oms_switches as sw
 from apex.live import stack_testnet as tn
 from apex.live import testnet_check as tc
 from tests.test_testnet_check import BTC
@@ -814,7 +815,9 @@ def test_a_geared_batch_goes_at_gear_times_and_comes_back_in_runner_units(tmp_pa
 
 
 @pytest.mark.parametrize("used,down", [(8_100.0, False), (1_000.0, True)])
-def test_past_the_margin_line_or_with_the_account_unreadable_a_batch_opens_nothing_and_still_reduces(tmp_path, used, down):
+def test_past_the_margin_line_or_with_the_account_unreadable_a_batch_opens_nothing_and_still_reduces(tmp_path, monkeypatch, used, down):
+    monkeypatch.setattr(sw, "MARGIN_INCLUDE_ORDER", False)  # the batch margin line as counted before OMS M2; ON (shipped since the
+    # owner's 2026-12-01 sign-off) each opening's own margin is judged first: tests/test_sprint8_live_wiring.py test_testnet_m2_and_l2
     def run(d, batch):
         v, ex, info = venue(tmp_path / d, held={"AAA": 400.0}, gear=4.0, batch=batch)
         info.used, info.margin_down = used, down
@@ -827,7 +830,9 @@ def test_past_the_margin_line_or_with_the_account_unreadable_a_batch_opens_nothi
     assert trail(tmp_path / "many", v, ex) == trail(tmp_path / "one", w, ex2)
 
 
-def test_orders_that_reach_the_line_on_the_batchs_own_count_are_sent_and_the_account_read_again(tmp_path):
+def test_orders_that_reach_the_line_on_the_batchs_own_count_are_sent_and_the_account_read_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "MARGIN_INCLUDE_ORDER", False)  # the batch margin line as counted before OMS M2; ON (shipped since the
+    # owner's 2026-12-01 sign-off) each opening's own margin is judged first: tests/test_sprint8_live_wiring.py test_testnet_m2_and_l2
     v, ex, info = venue(tmp_path, held={"BBB": 10.0}, gear=4.0, batch=True)
     info.used, info.lev = 5_000.0, {"BBB": 5}                                 # 50 % of 10,000 in use
     orders = book([("BBB", 1, 500.0, False), ("CCC", 1, 150.0, False), ("EEE", 1, 100.0, False), ("AAA", 1, 100.0, False)])
@@ -854,7 +859,9 @@ def test_reductions_go_first_and_the_margin_they_free_lets_the_openings_follow(t
     assert [[o["c"] for o in a["action"]["orders"]] for a in ex.actions] == [[cid(1)], [cid(2), cid(3)]]
 
 
-def test_a_fresh_reading_past_the_line_refuses_the_rest_of_a_batch(tmp_path):
+def test_a_fresh_reading_past_the_line_refuses_the_rest_of_a_batch(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "MARGIN_INCLUDE_ORDER", False)  # the batch margin line as counted before OMS M2; ON (shipped since the
+    # owner's 2026-12-01 sign-off) each opening's own margin is judged first: tests/test_sprint8_live_wiring.py test_testnet_m2_and_l2
     v, ex, info = venue(tmp_path, gear=4.0, batch=True)
     info.used = 7_900.0
     send = ex.privatePostExchange
