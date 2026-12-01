@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from apex.fsutil import replace_retry  # noqa: E402
 from apex.fund.multi_exec_orchestrator import (  # noqa: E402
     SleeveExposure,
     demo_cross_intents,
@@ -81,7 +82,11 @@ def load_json(path: Path):
 
 
 def write_atomic(path: Path, body: str) -> None:
-    """Sibling temp file + fsync + os.replace; the old file survives any failure."""
+    """Sibling temp file + fsync + replace; the old file survives any failure.
+
+    The replace goes through ``apex.fsutil.replace_retry``: on Windows a reader holding the target for a moment (the Control
+    Center, a 30-minute fast refresh) makes ``os.replace`` raise PermissionError, so the swap is retried briefly instead of
+    failing the whole write (PR #410 review, P2). The last failure is still raised and the temp file removed."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -90,7 +95,7 @@ def write_atomic(path: Path, body: str) -> None:
             handle.write(body.encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        replace_retry(temporary, path)
         temporary = None
     finally:
         if temporary is not None:

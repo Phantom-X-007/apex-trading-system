@@ -1,5 +1,9 @@
 """Wave 42-F (Pure Lane A): the v22.2.0 / ``apex-shell-v22-2`` final end-to-end capstone for Wave 42.
 
+Wave 46-C (v22.3.0 / apex-shell-v22-3) moved the shared pins forward: the lockstep version, the refresh total (51 stages: + the 8
+Wave 43-46 snapshots, Stages 44-51), the auditor's capstone wave and a sixth (Wave 43-46) Floor drawer. Everything this suite proves
+about Wave 42 is unchanged.
+
 Proves, offline (no network, no key, no order):
   1. lockstep version     ``version.py``, ``sw.js``, every versioned V2 module, the refresh banner, the auditor and the data roll-up;
   2. G2 admission fix     ``_public_overlay_valid("ground_truth_desk", ...)`` admits the live mapping-shaped
@@ -151,7 +155,7 @@ def _node(body: str, tmp_path: Path) -> Any:
 # ------------------------------------------------------------------------------------------ fixtures
 @pytest.fixture(scope="module")
 def capstone(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    """All 43 stages once, offline, into an isolated state directory; every public transport is a tripwire."""
+    """All 51 stages once (Wave 46-C), offline, into an isolated state directory; every public transport is a tripwire."""
     state = tmp_path_factory.mktemp("w42f_state")
     calls: list[str] = []
 
@@ -185,17 +189,18 @@ def recorded(capstone, tmp_path_factory: pytest.TempPathFactory) -> dict[str, An
 
 # ------------------------------------------------------------------------------------------ 1. lockstep version
 def test_lockstep_v22_2_0_across_version_shell_modules_banner_auditor_and_data():
-    assert V.VERSION == "22.2.0" and V.SHELL == "apex-shell-v22-2"
+    # Wave 46-C owns the current lockstep bump (v22.3.0 / apex-shell-v22-3); the Wave 42-F refresh banner line is kept.
+    assert V.VERSION == "22.3.0" and V.SHELL == "apex-shell-v22-3"
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v22-2";' in sw and "apex-shell-v22-1" not in sw
+    assert 'const SHELL = "apex-shell-v22-3";' in sw and "apex-shell-v22-1" not in sw and "apex-shell-v22-2" not in sw
     for name in ("intel_workbench.js", "edition_studio.js", "alert_triage.js"):
-        assert 'const VERSION = "22.2.0";' in (V2 / name).read_text(encoding="utf-8"), name
-    assert 'version: "22.2.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v22.2.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+        assert 'const VERSION = "22.3.0";' in (V2 / name).read_text(encoding="utf-8"), name
+    assert 'version: "22.3.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v22.3.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
     src = Path(RLM.__file__).read_text(encoding="utf-8")
-    assert RLM.CONTROL_CENTER_VERSION == "22.2.0" and "v22.2.0" in src and "(43 stages)" in src
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "22.2.0" and EVGA.CAPSTONE_WAVE == "42-F"
-    assert D.FRONTIER_ENGINES_V22_1_VERSION == "22.2.0" and D.FRONTIER_ENGINES_V22_1_SCHEMA == "apex.frontier_engines_v22_1.v1"
+    assert RLM.CONTROL_CENTER_VERSION == "22.3.0" and "v22.2.0" in src and "(51 stages)" in src
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "22.3.0" and EVGA.CAPSTONE_WAVE == "46-C"
+    assert D.FRONTIER_ENGINES_V22_1_VERSION == "22.3.0" and D.FRONTIER_ENGINES_V22_1_SCHEMA == "apex.frontier_engines_v22_1.v1"
     for path in (ROOT / "apex" / "app" / "version.py", STATIC / "sw.js"):
         text = path.read_text(encoding="utf-8")
         assert "22.1.0" not in text and "apex-shell-v22-1" not in text, path.name
@@ -260,9 +265,9 @@ def test_g2_mapping_snapshot_reaches_the_live_overlay_through_the_recorder_path(
     assert errors["usd_rate_map"].startswith("EMPTY_OR_INVALID_PUBLIC_RESPONSE")
 
 
-# ------------------------------------------------------------------------------------------ 3. the 43-stage refresh
+# ------------------------------------------------------------------------------------------ 3. the 43-stage refresh (51 since Wave 46-C)
 def test_stage_table_adds_40_to_43_lazily_before_the_gap_audit():
-    assert RLM.CORE_STAGES_TOTAL == 26 and len(RLM.FRONTIER_ENGINE_STAGES) == 13 and RLM.STAGES_TOTAL == 43
+    assert RLM.CORE_STAGES_TOTAL == 26 and len(RLM.FRONTIER_ENGINE_STAGES) == 13 and RLM.STAGES_TOTAL == 51      # + 44-51 (46-C)
     assert [r[0] for r in RLM.FRONTIER_RECORDER_STAGES] == [40, 41, 42, 43]
     assert tuple(r[1] for r in RLM.FRONTIER_RECORDER_STAGES) == RECORDER_KEYS
     assert tuple(r[3] for r in RLM.FRONTIER_RECORDER_STAGES) == RECORDER_TAPES
@@ -289,7 +294,7 @@ def test_stage_table_adds_40_to_43_lazily_before_the_gap_audit():
 def test_offline_refresh_runs_43_of_43_with_zero_errors_and_zero_network(capstone):
     state, rep = capstone["state"], capstone["report"]
     assert capstone["transport_calls"] == []
-    assert rep["stages_completed"] == rep["stages_total"] == 43 and rep["control_center_version"] == "22.2.0"
+    assert rep["stages_completed"] == rep["stages_total"] == 51 and rep["control_center_version"] == "22.3.0"
     assert {k: v for k, v in rep["isolated_errors"].items() if v != "BENCH_SKIPPED"} == {}
     assert rep["paper_shadow_only"] is True and rep["live_order_capable"] is False and not (state / "mainnet" / "ARMED").exists()
     pr = rep["frontier_public_recorders_v22_2"]
@@ -309,7 +314,7 @@ def test_offline_refresh_runs_43_of_43_with_zero_errors_and_zero_network(capston
     assert not (state / "__offline_no_data__").exists() and not list(state.rglob("*.jsonl"))
     assert rep["sol_jito_shadow_telemetry"] == {"status": "SKIPPED_SUBPROCESSES"}
     gap = json.loads((state / "estate_verticals_gap_audit.json").read_text(encoding="utf-8"))
-    assert gap["target_control_center_version"] == "22.2.0" and gap["capstone_wave"] == "42-F"
+    assert gap["target_control_center_version"] == "22.3.0" and gap["capstone_wave"] == "46-C"
     assert gap["summary"]["frontier_public_recorders_total"] == 4 and gap["summary"]["frontier_public_recorders_sealed"] == 0
 
 
@@ -437,7 +442,7 @@ def test_gap_audit_credits_sealed_recorders_and_tapes_and_drops_a_tampered_one(r
     snap = EVGA.build_estate_verticals_gap_audit_snapshot(recorded["data"], recorded["state"], NOW_MS)
     monkeypatch.setattr(builtins, "open", real_open)
     assert not [o for o in opened if "/recorders/" in o], "a research tape was opened"
-    assert EVGA.verify_snapshot_integrity(snap) and snap["target_control_center_version"] == "22.2.0"
+    assert EVGA.verify_snapshot_integrity(snap) and snap["target_control_center_version"] == "22.3.0"
     s = snap["summary"]
     assert s["frontier_public_recorders_sealed"] == s["frontier_public_recorders_total"] == s["frontier_public_recorder_tapes_present"] == 4
     by = {p["pillar_id"]: p for p in snap["pillars"]}
@@ -536,7 +541,7 @@ def test_live_public_recorders_block_is_verified_viewer_safe_cached_and_fail_clo
     fe = D.frontier_wave40_41_engines_summary(recorded["state"])
     out = fe["live_public_recorders"]
     assert fe["engines_verified"] == fe["engines_total"] == 13                                # the Wave 40-41 roll-up is unchanged
-    assert out["schema"] == "apex.live_public_recorders_v22_2.v1" and out["version"] == "22.2.0" and out["available"] is True
+    assert out["schema"] == "apex.live_public_recorders_v22_2.v1" and out["version"] == "22.3.0" and out["available"] is True
     assert out["recorders_verified"] == out["recorders_total"] == 4 and out["recorders_tampered"] == out["recorders_not_built"] == 0
     assert out["read_only_public_data"] is True and out["live_order_capable"] is False and out["live_order_count"] == 0
     assert out["terminal_edition_visible"] is False and out["edition_scope"] == "prime_and_intafaced_only"
@@ -670,9 +675,10 @@ out.empty = W.renderFrontierCommandFloorHtml({}, {});
 out.terminal = W.renderHomeUpgradeDeckHtml({ frontier_engines_v22_1: fe }, { homeLens: "alpha", frontierEngines: fe, edition: "terminal" });
 out.prime = W.renderHomeUpgradeDeckHtml({}, { homeLens: "alpha", frontierEngines: fe, edition: "prime" });
 """ % (json.dumps(fe), json.dumps(fx)), tmp_path)
-    assert out["version"] == "22.2.0"
+    assert out["version"] == "22.3.0"
     floor = out["floor"]
-    assert floor.count('<details class="fos-deep-drawer" data-fos-drawer="floor-') == 5 and " open>" not in floor
+    # Wave 46-C added a sixth (Wave 43-46) drawer after this suite's fifth; all six stay closed on first open
+    assert floor.count('<details class="fos-deep-drawer" data-fos-drawer="floor-') == 6 and " open>" not in floor
     assert 'data-fos-drawer="floor-recorders">' in floor and 'data-fos-drawer="floor-recorders" open>' in out["open"]
     for text in ("Live Public Frontier Recorders (P04/P10/P11/P15) · 4/4 sealed", "READ-ONLY PUBLIC DATA · ZERO ORDERS",
                  "4/4 recorders sealed", "BTC-25DEC26-90000-P", "P04 Deribit options", "P10 Pendle / HLP yields", "P11 weather calibration",
@@ -855,8 +861,8 @@ def _prime_flow(page, stub: _WireStub, label: str, *, switch: bool) -> None:
     stub.log.clear()
     _go(page, stub.url, "#/home/overview")
     page.wait_for_selector('[data-fos-frontier-floor="1"]', state="visible", timeout=20000)
-    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v22.2.0")
-    assert page.get_attribute('[data-fos-frontier-floor="1"]', "data-fos-floor-version") == "22.2.0"
+    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v22.3.0")
+    assert page.get_attribute('[data-fos-frontier-floor="1"]', "data-fos-floor-version") == "22.3.0"
     assert page.locator('[data-fos-frontier-floor="1"] details[open]').count() == 0                 # compact first open
     drawer = page.locator('[data-fos-drawer="floor-recorders"]')
     assert drawer.count() == 1 and "4/4 sealed" in drawer.locator("summary").inner_text()

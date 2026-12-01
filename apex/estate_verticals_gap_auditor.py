@@ -1,7 +1,7 @@
 """APEX Wave 35-A (Pure Lane A): Complete Estate Pillar, Engine, Data & Profit-Vertical Coverage-vs-Gap Master Auditor.
 
 One brutally honest, machine-verified answer to: "which pillars, engines, local datasets and profit
-verticals have we covered, and which did we miss or under-exploit?" - ready for Control Center ``22.2.0``.
+verticals have we covered, and which did we miss or under-exploit?" - ready for Control Center ``22.3.0``.
 
 Wave 41-F capstone: every Wave 40-41 engine is cited on the pillar it serves, and the 13 sealed Wave 40-41 snapshots
 (refresh Stages 27-39) count as state evidence only when their own SHA-256 seal verifies. A missed frontier (F01-F08) is
@@ -14,6 +14,16 @@ read-only/paper posture and canonical SHA-256 seal verify (a hand-edited snapsho
 tapes under ``data/recorders`` are credited by existence and size only (never opened). The IC Markets demo-only MQL5 EA
 (``mt5/APEX_Demo_ROC_Session_TripleSwap.mq5``) and its tester config are cited on P06 as non-Python assets: existence only,
 never parsed or opened, so the AST engine scan is unchanged.
+
+Wave 46-C capstone: the 8 sealed Wave 43-46 snapshots (refresh Stages 44-51: G1/G3 ground truth, the coupled-alpha lab, the wallet
+shadow runners, the P02 / P14 / P05 labs, the C01-C15 couplings lab and the tomorrow launch manifest) are cited on the pillars they
+serve and count as state evidence only when their schema, paper posture and canonical SHA-256 seal verify AND the snapshot proves
+what it is credited for: a research lab only for a real-data run (its synthetic fallback is plumbing), a real-data run that found no
+edge only as the registered run (reported as a recorded failure, never as an edge), the G1/G3 recorder only for a live public
+recording, the wallet runners only once a wallet tape exists, the launch manifest only while every live path is disarmed. Adding
+them can only lower a grade when they are missing; no grade rises for a failed backtest. Wave 44-A's remaining 5 next-gen hot-path
+gates (evm_hidden_edges_bot, univ4_fluid_bot, oracle_rebase_bot, pga_gas_optimizer on P09; stablecoin_depeg_bot on P15) are cited
+and counted as wired only when the bot's runner imports the gate and exports its wiring function (text check, nothing executed).
 
 What is verified mechanically (never asserted from prose alone):
   * Engines: every engine module a pillar cites is looked up inside the repository and parsed with
@@ -70,8 +80,8 @@ LIVE_ORDER_CAPABLE: bool = False
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 SCHEMA: str = "apex.estate_verticals_gap_audit.v1"
 WAVE: str = "35-A"
-TARGET_CONTROL_CENTER_VERSION: str = "22.2.0"
-CAPSTONE_WAVE: str = "42-F"
+TARGET_CONTROL_CENTER_VERSION: str = "22.3.0"
+CAPSTONE_WAVE: str = "46-C"
 
 STATUS_LIVE_CAPABLE_DISARMED: str = "LIVE_CAPABLE_DISARMED"
 STATUS_COVERED_REAL_DATA_VERIFIED: str = "COVERED_REAL_DATA_VERIFIED"
@@ -852,6 +862,180 @@ def load_frontier_recorder_snapshots(state_dir: Optional[Path], data_dir: Option
     return out
 
 
+# Wave 46-C: the 8 sealed Wave 43-46 snapshots (refresh Stages 44-51): (key, file, schema, engine, pillars served, kind).
+# kind decides what a verified seal is credited as (never more than the run itself proves):
+#   recorder  a live public recording (data_origin live_public, status OK or PARTIAL); an offline catalog run is not evidence
+#   lab       a pre-registered research lab: credited only for a real-data run (a synthetic fallback is plumbing, never evidence);
+#             a real-data run that found no edge is credited as the registered run, its verdict reported as a recorded failure
+#   desk      a forward shadow runner: credited once it has a wallet tape to read (status OK or PARTIAL)
+#   manifest  the launch manifest: credited while it verifies and reports every live path disarmed
+_WAVE43_46_SNAPSHOTS: Tuple[Tuple[str, str, str, str, Tuple[str, ...], str], ...] = (
+    ("g1_g3_ground_truth_live", "g1_g3_ground_truth_live.json", "apex.g1_g3_ground_truth_live.v1",
+     "apex/ground_truth/g1_g3_public_recorders.py", ("P12",), "recorder"),
+    ("coupled_alpha_discovery_lab", "coupled_alpha_discovery_lab.json", "apex.coupled_alpha_discovery_lab.v1",
+     "apex/coupled_alpha_discovery_lab.py", ("P13",), "lab"),
+    ("shadow_wallet_runners", "shadow_wallet_runners.json", "apex.shadow_wallet_runners.v1", "apex/shadow_wallet_runners.py",
+     ("P12",), "desk"),
+    ("p02_intraday_1h_grid", "p02_intraday_1h_grid.json", "apex.p02_intraday_1h_grid_lab.v1", "apex/p02_intraday_1h_grid_lab.py",
+     ("P02",), "lab"),
+    ("p14_hl_maker_residual", "p14_hl_maker_residual.json", "apex.p14_hl_maker_residual_book.v1",
+     "apex/p14_hl_maker_residual_book.py", ("P14",), "lab"),
+    ("p05_unified_event_book", "p05_unified_event_book.json", "apex.p05_unified_event_book.v1", "apex/p05_unified_event_book.py",
+     ("P05",), "lab"),
+    ("master_couplings_real_data_lab", "master_couplings_real_data_lab.json", "apex.master_couplings_real_data_lab.v1",
+     "apex/master_couplings_real_data_lab.py", ("P13",), "lab"),
+    ("tomorrow_launch_manifest", "tomorrow_launch_manifest.json", "apex.tomorrow_launch_manifest.v1",
+     "apex/tomorrow_launch_orchestrator.py", ("P08", "P09", "P16"), "manifest"),
+)
+_WAVE43_46_EVIDENCE_FILES: Dict[str, str] = {fname: key for key, fname, *_rest in _WAVE43_46_SNAPSHOTS}
+_WAVE43_46_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+_SYNTHETIC_ORIGIN_MARKERS: Tuple[str, ...] = ("SYNTHETIC", "FIXTURE", "SAMPLE", "OFFLINE", "BENCHMARK", "SIMULATED")
+# Verdict tokens a lab uses when its registered real-data test found an edge (anything else on real data is a recorded failure).
+_LAB_EDGE_FIELDS: Tuple[str, ...] = ("survivors_count", "pass_bar_cleared_count", "sleeves_cleared_count", "real_data_backtests_passed")
+
+
+def _lab_counters(obj: Mapping[str, Any]) -> Dict[str, int]:
+    return {k: obj[k] for k in _LAB_EDGE_FIELDS if isinstance(obj.get(k), int) and not isinstance(obj.get(k), bool)}
+
+
+def _classify_wave43_46(kind: str, obj: Mapping[str, Any]) -> Tuple[bool, str]:
+    """(credited as state evidence, honest basis token) for one SEALED Wave 43-46 snapshot."""
+    origin = str(obj.get("data_origin") or "").upper()
+    status = str(obj.get("status") or "").upper()
+    if kind == "recorder":
+        if origin == "LIVE_PUBLIC" and status in ("OK", "PARTIAL"):
+            return True, "LIVE_PUBLIC_RECORDING"
+        return False, "NOT_A_LIVE_RECORDING"
+    if kind == "desk":
+        return (True, "FORWARD_SHADOW_TAPE_READ") if status in ("OK", "PARTIAL") else (False, "WAITING_FOR_WALLET_TAPE")
+    if kind == "manifest":
+        summ = obj.get("summary") if isinstance(obj.get("summary"), Mapping) else {}
+        if summ.get("all_live_paths_currently_disarmed") is True:
+            return True, "LAUNCH_MANIFEST_ALL_LIVE_PATHS_DISARMED"
+        return False, "LAUNCH_MANIFEST_NOT_ALL_DISARMED"
+    # lab
+    if not origin or any(marker in origin for marker in _SYNTHETIC_ORIGIN_MARKERS):
+        return False, "SYNTHETIC_PLUMBING_ONLY_NOT_EVIDENCE"
+    counters = _lab_counters(obj)
+    found_edge = any(v > 0 for v in counters.values())
+    return True, ("REAL_DATA_REGISTERED_RUN_EDGE_PENDING_FORWARD" if found_edge else "REAL_DATA_REGISTERED_RUN_RECORDED_FAILURE")
+
+
+def _summarize_wave43_46(key: str, obj: Mapping[str, Any]) -> Dict[str, Any]:
+    """Whitelisted ints, booleans and safe tokens only (never free text, never a measured price or a cap)."""
+    s: Dict[str, Any] = {}
+    for name in ("data_origin", "status", "overall_verdict", "evidence_grade", "promotion_claim"):
+        tok = _safe_token(obj.get(name))
+        if tok:
+            s[name] = tok
+    s.update(_lab_counters(obj))
+    for name in ("grid_size", "couplings_evaluated", "couplings_registered", "sleeves_evaluated", "real_data_backtests_run", "site_count",
+                 "events_total", "causal_proofs_passed"):
+        if isinstance(obj.get(name), int) and not isinstance(obj.get(name), bool):
+            s[name] = obj[name]
+    if key == "tomorrow_launch_manifest":
+        summ = obj.get("summary") if isinstance(obj.get("summary"), Mapping) else {}
+        fleet = obj.get("zero_collateral_launch_fleet") if isinstance(obj.get("zero_collateral_launch_fleet"), Mapping) else {}
+        lock = fleet.get("launch_lock") if isinstance(fleet.get("launch_lock"), Mapping) else {}
+        for name in ("family_count", "zero_collateral_bot_count", "profitable_family_count", "zero_collateral_launch_ready_count",
+                     "on_account_launch_ready_count", "incubating_shadow_only_count", "auto_blocked_bleeder_count"):
+            if isinstance(summ.get(name), int) and not isinstance(summ.get(name), bool):
+                s[name] = summ[name]
+        if isinstance(summ.get("all_live_paths_currently_disarmed"), bool):
+            s["all_live_paths_currently_disarmed"] = summ["all_live_paths_currently_disarmed"]
+        for name in ("launch_lock_status", "kill_switch_verdict"):
+            tok = _safe_token(summ.get(name))
+            if tok:
+                s[name] = tok
+        if isinstance(lock.get("locked_file_count"), int) and isinstance(lock.get("expected_locked_file_count"), int):
+            s["mev_lock_files"] = f"{lock['locked_file_count']}/{lock['expected_locked_file_count']}"
+    return s
+
+
+def load_wave43_46_snapshots(state_dir: Optional[Path]) -> Dict[str, Dict[str, Any]]:
+    """Read the 8 Wave 43-46 snapshots. Each -> {status: absent|sealed|unsealed|corrupt|too_large, seal_verified, credited, ...}.
+
+    Credit needs the schema, the paper/shadow posture flags and the canonical SHA-256 seal (sorted keys, compact separators), and
+    then what the snapshot itself proves (see ``_classify_wave43_46``): a synthetic-fallback lab or an offline catalog run is sealed
+    but never credited, and a real-data lab that found no edge is credited as the registered run, never as an edge.
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, fname, schema, engine, pillars, kind in _WAVE43_46_SNAPSHOTS:
+        entry: Dict[str, Any] = {"key": key, "artifact": f"state/{fname}", "engine": _logical_name(engine), "pillars": list(pillars),
+                                 "kind": kind, "status": "absent", "seal_verified": False, "credited": False, "credit_basis": None,
+                                 "summary": {}}
+        path = _safe_state_path(state_dir, fname) if state_dir is not None else None
+        try:
+            st = path.stat() if path is not None and path.is_file() else None
+        except OSError:
+            st = None
+        if st is not None and st.st_size > MAX_STATE_JSON_BYTES:
+            entry["status"] = "too_large"
+        elif st is not None and path is not None:
+            cache_key = (str(path), st.st_mtime_ns, st.st_size)
+            cached = _WAVE43_46_CACHE.get(cache_key)
+            if cached is None:
+                text = _read_text_bounded(path, MAX_STATE_JSON_BYTES)
+                try:
+                    obj = _strict_json_loads(text) if text is not None else None
+                except (ValueError, RecursionError):
+                    obj = None
+                cached = {"status": "corrupt", "seal_verified": False, "credited": False, "credit_basis": None, "summary": {}}
+                if isinstance(obj, Mapping):
+                    posture_ok = (obj.get("schema") == schema and obj.get("paper_shadow_only") is True
+                                  and obj.get("live_order_capable") is False)
+                    sealed = posture_ok and _seal_verified(obj)
+                    credited, basis = _classify_wave43_46(kind, obj) if sealed else (False, None)
+                    cached = {"status": "sealed" if sealed else "unsealed", "seal_verified": sealed, "credited": credited,
+                              "credit_basis": basis, "summary": _summarize_wave43_46(key, obj) if sealed else {}}
+                if len(_WAVE43_46_CACHE) > 64:
+                    _WAVE43_46_CACHE.clear()
+                _WAVE43_46_CACHE[cache_key] = cached
+            entry.update(status=cached["status"], seal_verified=cached["seal_verified"], credited=cached["credited"],
+                         credit_basis=cached["credit_basis"], summary=dict(cached["summary"]))
+        out[key] = entry
+    return out
+
+
+# Wave 46-C: the remaining 5 of 10 standalone bots' Wave 44-A next-gen hot-path gates, cited on the pillar each bot serves. A gate is
+# counted as wired only when the gate file exists, the bot's runner imports it (statically, or the PGA runner's guarded dynamic
+# import) and the runner exports its gate-wiring function (read as text, never run).
+_HOT_PATH_GATES_44A: Tuple[Tuple[str, str, str, str], ...] = (
+    ("evm_hidden_edges_bot/revm_multibuilder_gate.mjs", "evm_hidden_edges_bot/hidden_edges_runner.mjs",
+     "evaluateHiddenEdgeWithRevmGate", "P09"),
+    ("univ4_fluid_bot/hook_safety_and_oev_gate.mjs", "univ4_fluid_bot/univ4_fluid_runner.mjs", "evaluateUniv4FluidWithHookOevGate", "P09"),
+    ("oracle_rebase_bot/pendle_pyth_latency_gate.mjs", "oracle_rebase_bot/oracle_rebase_runner.mjs",
+     "evaluateOracleRebaseWithLatencyGate", "P09"),
+    ("pga_gas_optimizer/flashblocks_timeboost_calibrator.mjs", "pga_gas_optimizer/pga_runner.mjs", "calibrateMultiChainNextgenGas", "P09"),
+    ("stablecoin_depeg_bot/redemption_par_arb_gate.mjs", "stablecoin_depeg_bot/depeg_runner.mjs", "evaluateDepegWithRedemptionGate",
+     "P15"),
+)
+
+
+def _source_text(root: Path, rel: str) -> Optional[str]:
+    path = root / rel
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+    except OSError:
+        return None
+    return _read_text_bounded(path)
+
+
+def audit_hot_path_gates_44a(repo_root: Path) -> List[Dict[str, Any]]:
+    """One row per Wave 44-A gate: present, imported by its runner, wiring function exported by the runner (wired)."""
+    rows: List[Dict[str, Any]] = []
+    for gate, runner, export, pid in _HOT_PATH_GATES_44A:
+        gate_text = _source_text(repo_root, gate)
+        runner_text = _source_text(repo_root, runner) or ""
+        base = re.escape(gate.rsplit("/", 1)[-1])
+        imported = re.search(r"""(?:from\s+|import\s*\(\s*)["']\./""" + base + r"""["']""", runner_text) is not None
+        exported = re.search(r"export\s+(?:async\s+)?function\s+" + re.escape(export) + r"\b", runner_text) is not None
+        rows.append({"gate": gate, "runner": runner, "pillar": pid, "present": gate_text is not None, "runner_imports_gate": imported,
+                     "runner_exports_wiring": exported, "wired": bool(gate_text is not None and imported and exported)})
+    return rows
+
+
 def _pillar_assets_present(root: Path, pid: str) -> List[str]:
     present: List[str] = []
     for rel in _PILLAR_ASSETS.get(pid, ()):
@@ -865,14 +1049,20 @@ def _pillar_assets_present(root: Path, pid: str) -> List[str]:
 
 
 def _evidence_present(state_dir: Optional[Path], rel: str, sealed: Mapping[str, Mapping[str, Any]],
-                      recorded: Optional[Mapping[str, Mapping[str, Any]]] = None) -> bool:
-    """Existence for the classic evidence names; a verified seal for the 13 Wave 40-41 and 4 Wave 42-B snapshots."""
+                      recorded: Optional[Mapping[str, Mapping[str, Any]]] = None,
+                      wave43_46: Optional[Mapping[str, Mapping[str, Any]]] = None) -> bool:
+    """Existence for the classic evidence names; a verified seal for the 13 Wave 40-41 and 4 Wave 42-B snapshots; a verified seal
+    AND what the snapshot proves (``credited``) for the 8 Wave 43-46 snapshots."""
     key = _SEALED_EVIDENCE_FILES.get(rel)
     if key is not None:
         return bool((sealed.get(key) or {}).get("seal_verified"))
     rkey = _RECORDER_EVIDENCE_FILES.get(rel)
     if rkey is not None:
         return bool(((recorded or {}).get(rkey) or {}).get("seal_verified"))
+    wkey = _WAVE43_46_EVIDENCE_FILES.get(rel)
+    if wkey is not None:
+        entry = (wave43_46 or {}).get(wkey) or {}
+        return bool(entry.get("seal_verified") and entry.get("credited"))
     return _state_exists(state_dir, rel)
 
 
@@ -1179,9 +1369,9 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         ("apex/alpha/intraday_breadth_engine.py", "apex/alpha/asia_breakout.py", "apex/alpha/fast_hull.py", "apex/alpha/frama_regime.py",
          "apex/alpha/trend_vt.py", "apex/scalp1m.py", "apex/deep1m.py", "apex/m1search.py", "apex/vwap_ema.py", "apex/lvn_reject.py",
          "apex/smc.py", "apex/strategies/microstructure_alpha.py", "apex/strategies/lead_lag_micro_alpha.py",
-         "apex/shizu_plus_alpha_lab.py"),
+         "apex/shizu_plus_alpha_lab.py", "apex/p02_intraday_1h_grid_lab.py"),
         (), ("archive/futures_um", "live_hl", "h1_fresh", "m1", "universe_ohlcv"),
-        ("paper", "paper_book_health_audit.json", "shizu_plus_alpha_lab.json"),
+        ("paper", "paper_book_health_audit.json", "shizu_plus_alpha_lab.json", "p02_intraday_1h_grid.json"),
         "A wide engine family (breakouts, hull and FRAMA regimes, session and 1-minute searches) with four early paper-book sleeves ticking "
         "forward on real data, backed by the huge 30-coin, up-to-57-month 1h lake.",
         "The 30-coin, up-to-57-month 1h lake is the largest unmined asset on the PC: no single registered, fee-aware, purged walk-forward verdict "
@@ -1221,9 +1411,10 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_BUILT_BUT_UNDER_EXPLOITED, "1.50",
         ("apex/lockup_short.py", "apex/listing_long.py", "apex/futures_delist.py", "apex/buy_the_breakers.py", "apex/hl_notice.py",
          "apex/event_blacklist.py", "apex/data/unlocks.py", "apex/data/notices.py", "apex/strategies/meme_listing_unlock_alpha.py",
-         "apex/strategies/spot_basis_notices_delist_alpha.py", "apex/strategies/event_structural_alpha.py"),
+         "apex/strategies/spot_basis_notices_delist_alpha.py", "apex/strategies/event_structural_alpha.py",
+         "apex/p05_unified_event_book.py"),
         (), ("unlocks", "listing_long", "futures_delist", "notices", "llama"),
-        ("paper",),
+        ("paper", "p05_unified_event_book.json"),
         "The richest event tape on disk (unlock schedules, about 9.7k listing files, about 3.3k delisting files, 242 notices) with studies for "
         "unlock shorts, listing longs and delist forced-selling already coded.",
         "The unlock_short study survived its holdout but missed the top deflated-Sharpe gate, buy_the_breakers failed measurement, and none of the "
@@ -1263,7 +1454,8 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         ("apex/strategies/solana_atomic_arb.py", "apex/fund/solana_jito_bubloo_extractor.py", "apex/fund/onchain_mev_scanner.py",
          "apex/atomic_flash_loan_engine.py", "apex/nextgen_zero_cap_infra_kit.py", "sol_jito_bot/alt_shredstream_adapter.mjs"),
         ("sol_jito_bot/", "meme_jito_bot/"), (),
-        ("solana_speed_stack.json", "fleet_live_audit.json", "atomic_flash_loan_engine.json", "nextgen_zero_cap_infra_kit.json"),
+        ("solana_speed_stack.json", "fleet_live_audit.json", "atomic_flash_loan_engine.json", "nextgen_zero_cap_infra_kit.json",
+         "tomorrow_launch_manifest.json"),
         "Disarmed Solana bots with Jito tip and leader controllers, route-graph and pool-discovery engines, lending-liquidation and LST scanners, "
         "a quote-parity canary and five native Rust AMM quote kernels.",
         "Realised on-chain profit is not claimed anywhere in this audit, the Rust hot path is registered but not wired into the live loop, and "
@@ -1276,9 +1468,12 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
          "apex/strategies/hyperevm_arb.py", "apex/strategies/intent_rfq_solver.py", "apex/mev_profit_optimizer.py",
          "apex/multichain_mev_venue_scorer.py", "apex/sui_ptb_zero_contract_engine.py", "apex/univ4_and_fluid_flash_engine.py",
          "apex/atomic_flash_loan_engine.py", "apex/nextgen_zero_cap_infra_kit.py", "sui_mev_bot/gas_coin_pool_n16.mjs",
-         "hypercore_evm_arb/corewriter_async_buffer.mjs", "keepers_evm/flashblocks_timeboost_router.mjs"),
+         "hypercore_evm_arb/corewriter_async_buffer.mjs", "keepers_evm/flashblocks_timeboost_router.mjs",
+         "evm_hidden_edges_bot/revm_multibuilder_gate.mjs", "univ4_fluid_bot/hook_safety_and_oev_gate.mjs",
+         "oracle_rebase_bot/pendle_pyth_latency_gate.mjs", "pga_gas_optimizer/flashblocks_timeboost_calibrator.mjs"),
         ("mev_bot/", "hypercore_evm_arb/", "sui_mev_bot/", "keepers_evm/", "evm_hidden_edges_bot/"), (),
-        ("multichain_mev_venues.json", "fleet_live_audit.json", "atomic_flash_loan_engine.json", "nextgen_zero_cap_infra_kit.json"),
+        ("multichain_mev_venues.json", "fleet_live_audit.json", "atomic_flash_loan_engine.json", "nextgen_zero_cap_infra_kit.json",
+         "tomorrow_launch_manifest.json"),
         "A sealed, launch-locked EVM executor and keeper set, HyperEVM and Sui bots, a flash-loan family with a safety verifier, an intent solver "
         "and five multichain Rust AMM kernels; every bot ships disarmed.",
         "No realised on-chain profit is claimed here; the extraction research found these edges small and lumpy, and each bot needs an "
@@ -1318,9 +1513,11 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         ("apex/meme_shield.py", "apex/meme_perps.py", "apex/meme_desk/sniper_engine.py", "apex/meme_desk/copy_grad_rot.py",
          "apex/fund/bubblemap_cluster_alpha.py", "apex/onchain_flow_engine.py", "apex/wallet_vetting_unified.py", "apex/wallet_book.py",
          "apex/hl_wallets.py", "apex/whale_exit.py", "apex/declared_flow.py", "apex/meme_desk/m7_m10_expansion_engine.py",
-         "apex/detective_file_h1_h16_engine.py", "meme_jito_bot/h1_h2_wash_bundler_shield.mjs"),
+         "apex/detective_file_h1_h16_engine.py", "meme_jito_bot/h1_h2_wash_bundler_shield.mjs",
+         "apex/ground_truth/g1_g3_public_recorders.py", "apex/shadow_wallet_runners.py"),
         (), (),
-        ("meme_shield_desk.json", "onchain_flow.json", "wallet_book", "meme_m7_m10_expansion.json", "detective_file_h1_h16.json"),
+        ("meme_shield_desk.json", "onchain_flow.json", "wallet_book", "meme_m7_m10_expansion.json", "detective_file_h1_h16.json",
+         "g1_g3_ground_truth_live.json", "shadow_wallet_runners.json"),
         "A causal Meme Shield that gates launches, a paper meme desk, bubblemap cluster scoring, smart-wallet vetting and an on-chain flow "
         "engine; the G2 on-chain thermal recorder reads live public data.",
         "Meme edges decay fast and are adversarial; the sniper and copy modules are paper or disarmed, wallet signals have no forward verdict, "
@@ -1332,10 +1529,11 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         ("apex/center_book_netter_engine.py", "apex/composable_pod_stack_runtime.py", "apex/bocpd_conformal_engine.py", "apex/fund/pod_governance.py",
          "apex/fund/independent_multi_stack_netter.py", "apex/unified_risk_credit_mesh.py", "apex/risk/governor.py", "apex/risk/stress_engine.py",
          "apex/risk_guardrails.py", "apex/portfolio.py", "apex/cross_desk_alpha_bridge.py", "apex/features/frontier_feature_store.py",
-         "apex/ml/causal_meta_labeler.py", "apex/ensemble/frontier_meta_ensemble.py"),
+         "apex/ml/causal_meta_labeler.py", "apex/ensemble/frontier_meta_ensemble.py", "apex/coupled_alpha_discovery_lab.py",
+         "apex/master_couplings_real_data_lab.py"),
         ("apex/risk_guardrails.py",), (),
         ("composable_pod_stack.json", "secrets_frontier_live.json", "portfolio_risk.json", "cross_desk_alpha_bridge.json",
-         "frontier_ml_ensemble.json"),
+         "frontier_ml_ensemble.json", "coupled_alpha_discovery_lab.json", "master_couplings_real_data_lab.json"),
         "Internal crossing, composable pods and change-point and conformal risk sizing are built and verified on shadow pods; risk reductions "
         "(halt and flatten) are never blocked on the live side.",
         "The pod and crossing layers run on paper pods only and are not wired to the live order manager, and the master-fund A/B has not "
@@ -1346,9 +1544,10 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_BUILT_BUT_UNDER_EXPLOITED, "1.20",
         ("apex/statarb.py", "apex/statarb_band.py", "apex/pairs_arb.py", "apex/strategies/stat_arb_pca.py", "apex/strategies/kalman_ecosystem_pairs_alpha.py",
          "apex/strategies/crypto_factor_model.py", "apex/strategies/orthogonal_factors.py", "apex/factor_zoo.py", "apex/fade_residual.py",
-         "apex/factor_hedge_engine.py", "apex/dispersion_rev.py", "apex/fund/statarb_shadow.py", "apex/hl_tradable_kalman_statarb.py"),
+         "apex/factor_hedge_engine.py", "apex/dispersion_rev.py", "apex/fund/statarb_shadow.py", "apex/hl_tradable_kalman_statarb.py",
+         "apex/p14_hl_maker_residual_book.py"),
         (), ("universe_ohlcv", "archive/futures_um", "live_hl"),
-        ("factor_hedge.json", "paper", "hl_kalman_statarb.json"),
+        ("factor_hedge.json", "paper", "hl_kalman_statarb.json", "p14_hl_maker_residual.json"),
         "PCA stat-arb, Kalman pairs, a factor zoo and residual hedging are all built, with a shadow book; 900 wide-universe files provide the "
         "cross-section.",
         "Residual and pairs edges are the first to be eaten by Hyperliquid taker fees and borrow-like funding; the wide universe is not tradable "
@@ -1358,7 +1557,8 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         "P15", "Stablecoin Depeg Ladders & Regional Premia (Upbit Kimchi, HL Peg)", "Stablecoin and regional premia",
         STATUS_PARTIAL_OFFLINE_ONLY, "1.30",
         ("apex/venue_measurement_recorders.py", "apex/strategies/peg_and_yield_arb.py", "apex/alpha/lst_peg_yield_arb.py",
-         "apex/oracle_lag_and_rebase_arb_engine.py", "apex/detective_file_h1_h16_engine.py", "apex/live_public_recorders_frontier.py"),
+         "apex/oracle_lag_and_rebase_arb_engine.py", "apex/detective_file_h1_h16_engine.py", "apex/live_public_recorders_frontier.py",
+         "stablecoin_depeg_bot/redemption_par_arb_gate.mjs"),
         ("stablecoin_depeg_bot/",), (),
         ("venue_measurements.json", "usd_rate_map.json", "detective_file_h1_h16.json", "stable_depeg_kimchi_live.json"),
         "A live public recorder measures the Hyperliquid stable peg and the Upbit kimchi premium, and a disarmed depeg bot and peg-yield arb "
@@ -1371,9 +1571,9 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_LIVE_CAPABLE_DISARMED, "1.90",
         ("apex/fsutil.py", "apex/ratelimit.py", "apex/risk_guardrails.py", "apex/security_audit.py", "apex/fund/ledger.py", "apex/fund/ledger_verify.py",
          "apex/live/oms_switches.py", "apex/live/restart_on_boot.py", "apex/live/dynamic.py", "apex/live/fast_watch.py", "rust/apex-core/src/lib.rs",
-         "apex/sweep_14c_closure_engine.py", "deploy/multiregion_vps_orchestrator.mjs"),
+         "apex/sweep_14c_closure_engine.py", "deploy/multiregion_vps_orchestrator.mjs", "apex/tomorrow_launch_orchestrator.py"),
         _LIVE_CORE, (),
-        ("fleet_live_audit.json", "paper_book_health_audit.json", "ledger", "sweep_14c_closure.json"),
+        ("fleet_live_audit.json", "paper_book_health_audit.json", "ledger", "sweep_14c_closure.json", "tomorrow_launch_manifest.json"),
         "Idempotent orders, exchange-side stops, durable fsync writes, a hash-chained tamper-evident ledger, a 7-check security audit, rate "
         "limits and a mechanical Lane A / Lane B guard that keeps research out of the live path.",
         "Everything ships disarmed by design, the Rust hot path is registered but not wired in, and the testnet-to-mainnet gap is unproven; "
@@ -1824,6 +2024,8 @@ def _audit_pillars(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mappin
     consumers = _scan_dataset_consumers(root)
     sealed = load_frontier_engine_snapshots(state_path)
     recorded = load_frontier_recorder_snapshots(state_path, ctx["data_path"])
+    wave43_46 = load_wave43_46_snapshots(state_path)
+    gates_44a = audit_hot_path_gates_44a(root)
     lake_by_key = {d["dataset_key"]: d for d in lake["domains"]}
     out: List[Dict[str, Any]] = []
     for spec in _PILLARS:
@@ -1839,8 +2041,8 @@ def _audit_pillars(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mappin
         available = [k for k in spec["datasets"] if lake_by_key.get(k, {}).get("exists")]
         used = [k for k in available if any(_engine_references_dataset(root, e, k, consumers) for e in verified)]
         data_ratio: Optional[Decimal] = _ratio(len(used), len(spec["datasets"])) if spec["datasets"] else None
-        ev_present = [f"state/{e}" for e in spec["evidence"] if _evidence_present(state_path, e, sealed, recorded)]
-        ev_missing = [f"state/{e}" for e in spec["evidence"] if not _evidence_present(state_path, e, sealed, recorded)]
+        ev_present = [f"state/{e}" for e in spec["evidence"] if _evidence_present(state_path, e, sealed, recorded, wave43_46)]
+        ev_missing = [f"state/{e}" for e in spec["evidence"] if not _evidence_present(state_path, e, sealed, recorded, wave43_46)]
         evidence_ratio = _ratio(len(ev_present), len(spec["evidence"]))
         data_ok = (not spec["datasets"]) or bool(available)
         status, downgrade = _resolve_status(spec["target"], engine_ratio, len(verified), live_ok, data_ok, bool(ev_present),
@@ -1861,6 +2063,29 @@ def _audit_pillars(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mappin
             mis_extra.append("The Wave 42-B public recorder for this pillar has no sealed snapshot here yet (run the live refresh).")
         if rec_tapes:
             cov_extra.append("Append-only research tape(s) on disk: " + ", ".join(rec_tapes) + ".")
+        w_served = [e for e in wave43_46.values() if spec["pillar_id"] in e["pillars"]]
+        w_credited = [e["key"] for e in w_served if e["seal_verified"] and e["credited"]]
+        w_uncredited = [e for e in w_served if e["seal_verified"] and not e["credited"]]
+        if w_credited:
+            cov_extra.append("Sealed Wave 43-46 snapshot(s) credited for this pillar: " + ", ".join(w_credited)
+                             + " (paper/shadow evidence of the registered run; nothing here is armed for live money).")
+        for e in w_served:
+            if e["credit_basis"] == "REAL_DATA_REGISTERED_RUN_RECORDED_FAILURE":
+                mis_extra.append(f"{e['key']} ran its registered test on real data and recorded no edge "
+                                 f"({e['summary'].get('overall_verdict') or e['summary'].get('evidence_grade') or 'no survivor'}): "
+                                 "credited as the run, never as an edge.")
+        for e in w_uncredited:
+            mis_extra.append(f"{e['key']} is sealed but not credited here ({e['credit_basis']}).")
+        w_absent = [e["key"] for e in w_served if not e["seal_verified"]]
+        if w_absent:
+            mis_extra.append("No sealed Wave 43-46 snapshot here yet for: " + ", ".join(w_absent) + " (run the full refresh).")
+        p_gates = [g for g in gates_44a if g["pillar"] == spec["pillar_id"]]
+        if p_gates:
+            wired = [g["gate"] for g in p_gates if g["wired"]]
+            cov_extra.append(f"Wave 44-A next-gen hot-path gates wired into their disarmed bot runners: {len(wired)}/{len(p_gates)}.")
+            unwired = [g["gate"] for g in p_gates if not g["wired"]]
+            if unwired:
+                mis_extra.append("Wave 44-A hot-path gate(s) not wired into their runner: " + ", ".join(unwired) + ".")
         assets = _pillar_assets_present(root, spec["pillar_id"])
         if assets:
             cov_extra.append("Demo-only MQL5 EA and tester assets present (cited, never executed here): " + ", ".join(assets) + ".")
@@ -1905,6 +2130,9 @@ def _audit_pillars(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mappin
             "wave_40_41_snapshots_verified": verified_keys,
             "wave_42b_recorder_snapshots_verified": rec_verified,
             "wave_42b_recorder_tapes_present": rec_tapes,
+            "wave_43_46_snapshots_credited": w_credited,
+            "wave_43_46_snapshots_sealed_not_credited": [e["key"] for e in w_uncredited],
+            "wave_44a_hot_path_gates_wired": [g["gate"] for g in p_gates if g["wired"]],
             "non_python_assets_cited": assets,
         })
     return out
@@ -2004,10 +2232,14 @@ def audit_missed_frontiers(data_dir: Any = None, state_dir: Any = None, *, repo_
 # ---------------------------------------------------------------------------
 def _summarize(lake: Mapping[str, Any], pillars: Sequence[Mapping[str, Any]], frontiers: Sequence[Mapping[str, Any]],
                arts: Mapping[str, Mapping[str, Any]], sealed: Optional[Mapping[str, Mapping[str, Any]]] = None,
-               recorded: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
+               recorded: Optional[Mapping[str, Mapping[str, Any]]] = None,
+               wave43_46: Optional[Mapping[str, Mapping[str, Any]]] = None,
+               gates_44a: Optional[Sequence[Mapping[str, Any]]] = None) -> Dict[str, Any]:
     counts = {s: sum(1 for p in pillars if p["coverage_status"] == s) for s in ALL_COVERAGE_STATUSES}
     sealed = sealed or {}
     recorded = recorded or {}
+    wave43_46 = wave43_46 or {}
+    gates_44a = gates_44a or []
     credited = [f for f in frontiers if f.get("engine_built_and_causal_proofed")]
     real_bt = sum(1 for f in credited if (f.get("wave_40b_evidence") or {}).get("real_data_backtested"))
     pillar_avg = _q2(sum((p["maturity_score_0_100"] for p in pillars), _ZERO) / Decimal(len(pillars)))
@@ -2076,6 +2308,13 @@ def _summarize(lake: Mapping[str, Any], pillars: Sequence[Mapping[str, Any]], fr
         "frontier_public_recorders_sealed": sum(1 for e in recorded.values() if e.get("seal_verified")),
         "frontier_public_recorders_total": len(_FRONTIER_RECORDER_SNAPSHOTS),
         "frontier_public_recorder_tapes_present": sum(1 for e in recorded.values() if e.get("tape_present")),
+        "wave43_46_snapshots_total": len(_WAVE43_46_SNAPSHOTS),
+        "wave43_46_snapshots_sealed": sum(1 for e in wave43_46.values() if e.get("seal_verified")),
+        "wave43_46_snapshots_credited": sum(1 for e in wave43_46.values() if e.get("seal_verified") and e.get("credited")),
+        "wave43_46_real_data_recorded_failures": sum(1 for e in wave43_46.values()
+                                                     if e.get("credit_basis") == "REAL_DATA_REGISTERED_RUN_RECORDED_FAILURE"),
+        "wave44a_hot_path_gates_total": len(_HOT_PATH_GATES_44A),
+        "wave44a_hot_path_gates_wired": sum(1 for g in gates_44a if g.get("wired")),
         "plain_english_executive_verdict": redact_viewer_text(verdict),
     }
 
@@ -2094,7 +2333,9 @@ def build_estate_verticals_gap_audit_snapshot(data_dir: Any = None, state_dir: A
     frontiers = _audit_frontiers(ctx, lake, arts)
     sealed = load_frontier_engine_snapshots(ctx["state_path"])
     recorded = load_frontier_recorder_snapshots(ctx["state_path"], ctx["data_path"])
-    summary = _summarize(lake, pillars, frontiers, arts, sealed, recorded)
+    wave43_46 = load_wave43_46_snapshots(ctx["state_path"])
+    gates_44a = audit_hot_path_gates_44a(ctx["root"])
+    summary = _summarize(lake, pillars, frontiers, arts, sealed, recorded, wave43_46, gates_44a)
     degraded = not (lake["data_lake_verified"] or summary["state_artifacts_readable"] > 0)
     payload: Dict[str, Any] = {
         "schema": SCHEMA,
@@ -2116,6 +2357,8 @@ def build_estate_verticals_gap_audit_snapshot(data_dir: Any = None, state_dir: A
                             for k, a in sorted(arts.items())],
         "frontier_engine_snapshots": [sealed[key] for key, *_rest in _FRONTIER_ENGINE_SNAPSHOTS],
         "frontier_public_recorder_snapshots": [recorded[key] for key, *_rest in _FRONTIER_RECORDER_SNAPSHOTS],
+        "wave43_46_snapshots": [wave43_46[key] for key, *_rest in _WAVE43_46_SNAPSHOTS],
+        "wave44a_hot_path_gates": gates_44a,
         "summary": summary,
     }
     _assert_viewer_safe(payload)
@@ -2152,8 +2395,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 __all__ = [
     "ALL_COVERAGE_STATUSES", "ALL_UTILIZATION_STATUSES", "EXECUTION_MODE", "LIVE_ORDER_CAPABLE", "PAPER_SHADOW_ONLY", "SCHEMA",
     "TARGET_CONTROL_CENTER_VERSION", "WAVE", "audit_data_lake_utilization", "audit_missed_frontiers", "audit_pillars",
-    "build_estate_verticals_gap_audit_snapshot", "canonical_json", "compute_snapshot_sha256", "load_frontier_engine_snapshots",
-    "load_frontier_recorder_snapshots", "load_state_artifacts", "main",
+    "audit_hot_path_gates_44a", "build_estate_verticals_gap_audit_snapshot", "canonical_json", "compute_snapshot_sha256",
+    "load_frontier_engine_snapshots", "load_frontier_recorder_snapshots", "load_state_artifacts", "load_wave43_46_snapshots", "main",
     "redact_viewer_text", "verify_snapshot_integrity",
 ]
 

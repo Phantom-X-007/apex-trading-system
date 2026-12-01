@@ -5826,7 +5826,13 @@ _W35_SPL_PROVENANCES = frozenset({
     "CI_DETERMINISTIC_BENCHMARK",
     "INFRA_OR_SUPPORT_MODULE",
     "NOT_YET_BACKTESTED",
+    # Wave 46-B tags (apex.strategy_performance_ledger.DATA_PROVENANCE_TAGS + the awaiting-feed tag): before Wave 46-C an unknown tag
+    # was rewritten to NOT_YET_BACKTESTED, so a recorded failure or a module waiting on an external feed read as never tested.
+    "ARCHIVED_RECORDED_FAILURE",
+    "AWAITING_EXTERNAL_VENUE_DATA",
 })
+# Distinct performance verdicts kept in the ledger summary (Wave 46-B emits 24 on the live state; the old cap of 16 cut the rest off).
+_W35_SPL_MAX_VERDICTS = 32
 
 _W35_CHERRY_PORTFOLIO_KEYS = (
     "P1_ALL_INDIVIDUALS_EQUAL_1X",
@@ -6217,10 +6223,11 @@ def strategy_performance_ledger_snapshot(path: Optional[Path] = None) -> dict:
         for k, v in (raw_sum.get("by_data_provenance") if isinstance(raw_sum.get("by_data_provenance"), dict) else {}).items()
         if str(k) in _W35_SPL_PROVENANCES
     }
-    by_verd = {
-        _lt_clean_code(k, max_len=48, upper=True, default="OTHER"): _safe_int(v, 0)
-        for k, v in list((raw_sum.get("by_performance_verdict") if isinstance(raw_sum.get("by_performance_verdict"), dict) else {}).items())[:16]
-    }
+    by_verd: Dict[str, int] = {}
+    raw_verd = raw_sum.get("by_performance_verdict") if isinstance(raw_sum.get("by_performance_verdict"), dict) else {}
+    for k, v in list(raw_verd.items())[:_W35_SPL_MAX_VERDICTS]:
+        code = _lt_clean_code(k, max_len=56, upper=True, default="OTHER")
+        by_verd[code] = by_verd.get(code, 0) + _safe_int(v, 0)      # two unreadable keys add up under OTHER, never overwrite
     summary = {
         "row_count": _safe_int(raw_sum.get("row_count"), 0),
         "by_category": by_cat,
@@ -10947,7 +10954,7 @@ def doc(name: str) -> dict:
 # the UI never hands this payload to the APEX TERMINAL edition, and nothing here carries a path, address, URL or secret.
 FRONTIER_ENGINES_V22_1_SCHEMA = "apex.frontier_engines_v22_1.v1"
 # The roll-up keeps its v22.1 key and schema (backward compatible); "version" is the Control Center release that built it.
-FRONTIER_ENGINES_V22_1_VERSION = "22.2.0"
+FRONTIER_ENGINES_V22_1_VERSION = "22.3.0"
 # (key, file, schema, wave, label, evidence class) in refresh-stage order (27..39).
 _FRONTIER_ENGINE_SNAPSHOTS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
     ("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1", "36-A",
@@ -11461,9 +11468,192 @@ def _build_live_public_recorders(base: Path) -> dict:
     }
 
 
+# ------------------------------------------------------------------------------------------------ Wave 46-C: v22.3.0 Wave 43-46 snapshots
+# The 8 sealed Wave 43-46 snapshots (refresh Stages 44-51), summarised inside the same cached roll-up under "wave43_46_snapshots".
+# Each must carry its schema, the paper/shadow posture, the canonical SHA-256 seal (`_fe_seal_ok`) and pass the viewer-safety scan;
+# missing -> "not_built", anything else -> "tampered" (no number from it is shown). Restated here (no research module is imported:
+# this module is reachable from scripts/fund_tick.py); tests/test_wave46c proves the verdicts agree with each module's own verifier.
+# The launch manifest is summarised as counts and safety states only (no family P&L, no cap): its full owner view is
+# /api/apex2 grand_main_stack.live_launch_hub.tomorrow_launch_manifest (owner only). Never an alert-triage input.
+WAVE43_46_SNAPSHOTS_SCHEMA = "apex.wave43_46_snapshots_v22_3.v1"
+# (key, file, schema, refresh stage, wave, label, kind, pillars served)
+_WAVE43_46_SNAPSHOTS: Tuple[Tuple[str, str, str, int, str, str, str, Tuple[str, ...]], ...] = (
+    ("g1_g3_ground_truth_live", "g1_g3_ground_truth_live.json", "apex.g1_g3_ground_truth_live.v1", 44, "43-A",
+     "G1 AI data-center thermal · G3 ERCOT grid queue", "recorder", ("P12",)),
+    ("coupled_alpha_discovery_lab", "coupled_alpha_discovery_lab.json", "apex.coupled_alpha_discovery_lab.v1", 45, "44-D",
+     "Cross-desk coupled alpha lab", "lab", ("P13",)),
+    ("shadow_wallet_runners", "shadow_wallet_runners.json", "apex.shadow_wallet_runners.v1", 46, "45-A",
+     "Wallet shadow runners (copy_book #284 · whale_exit #281)", "desk", ("P12",)),
+    ("p02_intraday_1h_grid", "p02_intraday_1h_grid.json", "apex.p02_intraday_1h_grid_lab.v1", 47, "45-B",
+     "P02 registered 1h intraday grid", "lab", ("P02",)),
+    ("p14_hl_maker_residual", "p14_hl_maker_residual.json", "apex.p14_hl_maker_residual_book.v1", 48, "45-B",
+     "P14 HL maker-only residual book", "lab", ("P14",)),
+    ("p05_unified_event_book", "p05_unified_event_book.json", "apex.p05_unified_event_book.v1", 49, "45-C",
+     "P05 unified event book", "lab", ("P05",)),
+    ("master_couplings_real_data_lab", "master_couplings_real_data_lab.json", "apex.master_couplings_real_data_lab.v1", 50, "45-C",
+     "C01-C15 couplings real-data lab", "lab", ("P13",)),
+    ("tomorrow_launch_manifest", "tomorrow_launch_manifest.json", "apex.tomorrow_launch_manifest.v1", 51, "46-A",
+     "Tomorrow launch summary", "manifest", ("P08", "P09", "P16")),
+)
+_W46_SYNTHETIC_MARKERS: Tuple[str, ...] = ("SYNTHETIC", "FIXTURE", "SAMPLE", "OFFLINE", "BENCHMARK", "SIMULATED")
+_W46_LABEL = "PAPER SHADOW · PRE-HOLDOUT · ZERO LIVE ORDERS"
+
+
+def wave43_46_snapshot_ok(raw: Any, schema: Optional[str] = None) -> bool:
+    """True for a sealed Wave 43-46 snapshot: a known schema, the paper/shadow posture, the canonical SHA-256 and viewer safe."""
+    schemas = {spec[2] for spec in _WAVE43_46_SNAPSHOTS}
+    if not isinstance(raw, dict) or raw.get("schema") not in schemas or (schema is not None and raw.get("schema") != schema):
+        return False
+    if raw.get("paper_shadow_only") is not True or raw.get("live_order_capable") is not False:
+        return False
+    return _fe_seal_ok(raw) and _lpr_viewer_safe(raw)
+
+
+def _w46_int(raw: Any, *path: str) -> Optional[int]:
+    return _fe_int(_fe_get(raw, *path))
+
+
+def _w46_basis(kind: str, raw: dict) -> str:
+    """What the verified snapshot proves (the same rule as the 16-pillar audit): real data, plumbing, a live recording, a waiting tape."""
+    origin = str(raw.get("data_origin") or "").upper()
+    if kind == "lab":
+        if not origin or any(m in origin for m in _W46_SYNTHETIC_MARKERS):
+            return "SYNTHETIC_PLUMBING_ONLY"
+        counts = [_fe_int(raw.get(k)) or 0 for k in ("survivors_count", "pass_bar_cleared_count", "sleeves_cleared_count",
+                                                     "real_data_backtests_passed")]
+        return "REAL_DATA_EDGE_PENDING_FORWARD" if any(c > 0 for c in counts) else "REAL_DATA_RECORDED_FAILURE"
+    if kind == "recorder":
+        return "LIVE_PUBLIC_RECORDING" if origin == "LIVE_PUBLIC" else "NOT_A_LIVE_RECORDING"
+    if kind == "desk":
+        return "FORWARD_SHADOW_TAPE_READ" if str(raw.get("status") or "") in ("OK", "PARTIAL") else "WAITING_FOR_WALLET_TAPE"
+    return ("ALL_LIVE_PATHS_DISARMED" if _fe_get(raw, "summary", "all_live_paths_currently_disarmed") is True
+            else "NOT_ALL_LIVE_PATHS_DISARMED")
+
+
+def _w46_g1g3(raw: dict) -> dict:
+    stac = raw.get("g1_stac_thermal") or {}
+    g3 = raw.get("g3_grid_queue") or {}
+    sources = raw.get("sources") if isinstance(raw.get("sources"), dict) else {}
+    return {"run_status": _fe_tok(raw.get("status")), "site_count": _fe_int(raw.get("site_count")),
+            "stac_sites_ok": _fe_int(stac.get("sites_ok")), "stac_sites_with_scenes": _fe_int(stac.get("sites_with_scenes")),
+            "lwir11_ready_scenes": _fe_int(stac.get("lwir11_ready_scenes")),
+            "thermal_observations_scored": _fe_int(stac.get("thermal_observations_scored_count")),
+            "grid_permit_signals": _fe_int(g3.get("grid_permit_signals_count")),
+            "causal_proof_passed": _fe_get(raw, "causality_proof", "passed") is True,
+            "sources_ok": sum(1 for v in sources.values() if isinstance(v, dict) and v.get("status") == "OK"), "sources_total": len(sources)}
+
+
+def _w46_coupled(raw: dict) -> dict:
+    return {"evidence_grade": _fe_tok(raw.get("evidence_grade")), "couplings_evaluated": _fe_int(raw.get("couplings_evaluated")),
+            "pass_bar_cleared": _fe_int(raw.get("pass_bar_cleared_count")),
+            "solo_baselines_beaten": _fe_int(raw.get("solo_baselines_beaten_count")),
+            "causal_proofs_passed": _fe_int(raw.get("causal_proofs_passed")),
+            "negative_controls_caught": _fe_int(raw.get("negative_controls_caught")), "promotion_claim": _fe_tok(raw.get("promotion_claim"))}
+
+
+def _w46_wallets(raw: dict) -> dict:
+    tape = raw.get("wallet_tape") or {}
+    return {"run_status": _fe_tok(raw.get("status")), "copy_book_status": _fe_tok(_fe_get(raw, "copy_book", "status")),
+            "whale_exit_status": _fe_tok(_fe_get(raw, "whale_exit", "status")),
+            "wallet_tape_hours": _w46_int(tape, "wallet_book", "hours"), "vault_tape_hours": _w46_int(tape, "vault_book", "hours"),
+            "offline_only": raw.get("offline_only") is True}
+
+
+def _w46_grid(raw: dict) -> dict:
+    pbo = raw.get("grid_pbo_cscv") if isinstance(raw.get("grid_pbo_cscv"), dict) else {}
+    return {"overall_verdict": _fe_tok(raw.get("overall_verdict")), "evidence_grade": _fe_tok(raw.get("evidence_grade")),
+            "grid_size": _fe_int(raw.get("grid_size")), "survivors": _fe_int(raw.get("survivors_count")),
+            "pbo": _fe_num(pbo.get("pbo"), 4), "promotion_claim": _fe_tok(raw.get("promotion_claim"))}
+
+
+def _w46_p05(raw: dict) -> dict:
+    return {"evidence_grade": _fe_tok(raw.get("evidence_grade")), "sleeves_evaluated": _fe_int(raw.get("sleeves_evaluated")),
+            "sleeves_cleared": _fe_int(raw.get("sleeves_cleared_count")), "events_total": _fe_int(raw.get("events_total")),
+            "causal_proof_passed": raw.get("causal_proof_passed") is True,
+            "negative_control_caught": raw.get("negative_control_caught") is True, "promotion_claim": _fe_tok(raw.get("promotion_claim"))}
+
+
+def _w46_couplings(raw: dict) -> dict:
+    return {"evidence_grade": _fe_tok(raw.get("evidence_grade")), "couplings_registered": _fe_int(raw.get("couplings_registered")),
+            "real_data_backtests_run": _fe_int(raw.get("real_data_backtests_run")),
+            "real_data_backtests_passed": _fe_int(raw.get("real_data_backtests_passed")),
+            "causal_proofs_passed": _fe_int(raw.get("causal_proofs_passed")),
+            "classification_counts": _fe_map(raw.get("classification_counts")), "promotion_claim": _fe_tok(raw.get("promotion_claim"))}
+
+
+def _w46_launch(raw: dict) -> dict:
+    """Counts and safety states only: never a family's paper P&L, a day-1 cap, a host, a command or an env-var name."""
+    s = raw.get("summary") or {}
+    lock = _fe_get(raw, "zero_collateral_launch_fleet", "launch_lock") or {}
+    locked, expected = _fe_int(lock.get("locked_file_count")), _fe_int(lock.get("expected_locked_file_count"))
+    return {"family_count": _fe_int(s.get("family_count")), "verdict_counts": _fe_map(s.get("verdict_counts")),
+            "zero_collateral_bot_count": _fe_int(s.get("zero_collateral_bot_count")), "tokyo_bot_count": _fe_int(s.get("tokyo_bot_count")),
+            "eu_us_bot_count": _fe_int(s.get("eu_us_bot_count")), "launch_lock_status": _fe_tok(s.get("launch_lock_status")),
+            "mev_lock_files": f"{locked}/{expected}" if locked is not None and expected is not None else None,
+            "kill_switch_verdict": _fe_tok(s.get("kill_switch_verdict")), "book_evidence_state": _fe_tok(s.get("book_evidence_state")),
+            "all_live_paths_disarmed": s.get("all_live_paths_currently_disarmed") is True,
+            "owner_detail": "owner-only launch hub"}
+
+
+_W46_EXTRACTORS = {"g1_g3_ground_truth_live": _w46_g1g3, "coupled_alpha_discovery_lab": _w46_coupled, "shadow_wallet_runners": _w46_wallets,
+                   "p02_intraday_1h_grid": _w46_grid, "p14_hl_maker_residual": _w46_grid, "p05_unified_event_book": _w46_p05,
+                   "master_couplings_real_data_lab": _w46_couplings, "tomorrow_launch_manifest": _w46_launch}
+
+
+def _wave43_46_row(base: Path, spec: Tuple[str, str, str, int, str, str, str, Tuple[str, ...]]) -> dict:
+    key, fname, schema, stage, wave, label, kind, serves = spec
+    row = {"key": key, "stage": stage, "wave": wave, "label": label, "kind": kind, "serves": list(serves), "status": "not_built",
+           "verified": False, "sha12": None, "as_of_ms": None, "data_origin": None, "evidence_basis": None, "summary": {}}
+    kind_, parsed = _snapshot(base / fname)
+    if kind_ == "missing":
+        return row
+    raw = parsed.raw if parsed is not None else None
+    if not wave43_46_snapshot_ok(raw, schema):
+        row["status"] = "tampered"
+        return row
+    try:
+        summary = _W46_EXTRACTORS[key](raw)
+    except Exception:  # noqa: BLE001 - a malformed but sealed body shows no numbers, never a crash
+        summary = {}
+    stamp = next((raw.get(k) for k in ("generated_at_ms", "recorded_at_ms", "now_ms")
+                  if isinstance(raw.get(k), int) and not isinstance(raw.get(k), bool) and 0 <= raw.get(k) <= 9_999_999_999_999), None)
+    row.update(status="verified", verified=True, sha12=str(raw["snapshot_sha256"])[:12].lower(), as_of_ms=stamp,
+               data_origin=_fe_tok(raw.get("data_origin")), evidence_basis=_w46_basis(kind, raw), summary=summary)
+    return row
+
+
+def _build_wave43_46_snapshots(base: Path) -> dict:
+    rows = [_wave43_46_row(base, spec) for spec in _WAVE43_46_SNAPSHOTS]
+    snaps = {r["key"]: r for r in rows}
+    counts = {st: sum(1 for r in rows if r["status"] == st) for st in ("verified", "not_built", "tampered")}
+
+    def part(key: str) -> dict:
+        # the seal status always wins over any field of the same name in a snapshot's own summary
+        r = snaps[key]
+        return {**(r["summary"] if r["verified"] else {}), "status": r["status"], "sha12": r["sha12"], "as_of_ms": r["as_of_ms"],
+                "evidence_basis": r["evidence_basis"]}
+
+    return {
+        "schema": WAVE43_46_SNAPSHOTS_SCHEMA, "version": FRONTIER_ENGINES_V22_1_VERSION, "available": counts["verified"] > 0,
+        "paper_shadow_only": True, "live_order_capable": False, "live_order_count": 0, "execution_label": _W46_LABEL,
+        "edition_scope": "prime_and_intafaced_only", "terminal_edition_visible": False,
+        "snapshots_total": len(rows), "snapshots_verified": counts["verified"], "snapshots_not_built": counts["not_built"],
+        "snapshots_tampered": counts["tampered"],
+        "real_data_labs": sum(1 for r in rows if r["evidence_basis"] in ("REAL_DATA_EDGE_PENDING_FORWARD", "REAL_DATA_RECORDED_FAILURE")),
+        "synthetic_plumbing_labs": sum(1 for r in rows if r["evidence_basis"] == "SYNTHETIC_PLUMBING_ONLY"),
+        "snapshots": snaps,
+        "g1_g3_ground_truth": part("g1_g3_ground_truth_live"), "coupled_alpha_lab": part("coupled_alpha_discovery_lab"),
+        "shadow_wallet_runners": part("shadow_wallet_runners"), "p02_grid": part("p02_intraday_1h_grid"),
+        "p14_residual": part("p14_hl_maker_residual"), "p05_event_book": part("p05_unified_event_book"),
+        "couplings_lab": part("master_couplings_real_data_lab"), "tomorrow_launch": part("tomorrow_launch_manifest"),
+    }
+
+
 def _frontier_rollup_files() -> Tuple[str, ...]:
-    """Every file the cached roll-up reads: the 13 Wave 40-41 engine snapshots, then the 4 Wave 42-B recorder snapshots."""
-    return tuple(spec[1] for spec in _FRONTIER_ENGINE_SNAPSHOTS) + tuple(spec[1] for spec in _LIVE_PUBLIC_RECORDERS)
+    """Every file the cached roll-up reads: the 13 Wave 40-41 engine snapshots, the 4 Wave 42-B recorder snapshots, then the 8
+    Wave 43-46 snapshots (Wave 46-C)."""
+    return (tuple(spec[1] for spec in _FRONTIER_ENGINE_SNAPSHOTS) + tuple(spec[1] for spec in _LIVE_PUBLIC_RECORDERS)
+            + tuple(spec[1] for spec in _WAVE43_46_SNAPSHOTS))
 
 
 def _build_frontier_engines_summary(base: Path) -> dict:
@@ -11502,12 +11692,14 @@ def _build_frontier_engines_summary(base: Path) -> dict:
                           "p14_kalman": part("hl_kalman_statarb"), "quant_ml": part("frontier_ml_ensemble"), "mt5_demo": part("mt5_demo_desk")},
         "intafaced_mm_desk": mm,
         "live_public_recorders": _build_live_public_recorders(base),
+        "wave43_46_snapshots": _build_wave43_46_snapshots(base),
     }
 
 
 def frontier_wave40_41_engines_summary(state_dir: Optional[Path] = None) -> dict:
     """Viewer-safe, verified roll-up of the 13 Wave 40–41 snapshots plus (Wave 42-F, additive "live_public_recorders") the 4 Wave 42-B
-    public recorder snapshots, cached against all 17 (mtime_ns, size) signatures: a warm read is 17 stat calls and no file opens."""
+    public recorder snapshots and (Wave 46-C, additive "wave43_46_snapshots") the 8 Wave 43-46 snapshots, cached against all 25
+    (mtime_ns, size) signatures: a warm read is 25 stat calls and no file opens."""
     base = Path(state_dir) if state_dir is not None else STATE
     files = _frontier_rollup_files()
     sigs = tuple(_file_signature(base / name) for name in files)

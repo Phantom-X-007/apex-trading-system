@@ -1,4 +1,4 @@
-"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C + Wave 41-F + Wave 42-F — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
+"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C + Wave 41-F + Wave 42-F + Wave 46-C — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
 
 Strictly read-only public HTTPS + local disk lake/state orchestrator that refreshes
 all 38 institutional/Master Strategy/Solana feeds plus all 20 live cross-desk,
@@ -6,10 +6,11 @@ neural-mesh, Wave 31 "Secrets of the Secret", Wave 32 Pod/Exchange, Wave 33 Clar
 Wave 34–35 Max-Profit/Resurrection/Performance/Gap/Zero-Collateral Go-Live, and
 Wave 38 Pre-Account Verification / 4-Chain Preflight / Live Funding Readiness / 14-Venue
 Global Execution Connector artifacts, plus the 13 Wave 40–41 frontier research/desk engines (v22.1.0
-capstone) and the 4 Wave 42-B zero-key public frontier recorders (v22.2.0 capstone), into ``STATE_DIR``
-without ever placing orders, reading keys, importing ``apex.live.*``, or touching ``state/mainnet/ARMED``.
+capstone), the 4 Wave 42-B zero-key public frontier recorders (v22.2.0 capstone) and the 8 sealed Wave 43–46
+snapshots (v22.3.0 capstone), into ``STATE_DIR`` without ever placing orders, reading keys, importing
+``apex.live.*``, or touching ``state/mainnet/ARMED``.
 
-Outputs written atomically to ``STATE_DIR`` (43 stages):
+Outputs written atomically to ``STATE_DIR`` (51 stages):
   Stages 1–7 (v21.11.0, preserved intact):
     1–2. All 38 institutional + zero-cap + Master Strategy + Solana feed JSONs
          (including live public R1 ``usd_rate_map.json``, I2 ``weather_markets.json``,
@@ -100,9 +101,27 @@ Outputs written atomically to ``STATE_DIR`` (43 stages):
   JSON. ``--offline-only`` (and injected venue-only mocks) never touch the network: each stage records an
   honest ``SKIPPED_OFFLINE_ONLY`` row, keeps any earlier sealed file as it is, and Stage 42 only dry-runs
   against a local ``weather_markets.json`` through a transport that refuses every request.
-  Stage 21 (the 16-pillar gap audit) runs AFTER Stages 39 and 40–43 so it credits the freshly sealed Wave 40–41
-  snapshots and the 4 public recorder snapshots; Stages 34/35 therefore read the previous cycle's sealed audit as
-  their "gap answered" baseline.
+  Stages 44–51 (Wave 46-C v22.3.0 capstone: the 8 sealed Wave 43–46 snapshots, each module imported lazily, each file
+  verified by its module's own ``verify_*`` AND the canonical seal when read back from disk):
+    44. ``g1_g3_ground_truth_live.json``         G1 AI data-center thermal (Planetary Computer STAC) + G3 ERCOT grid queue
+                                                 (zero-key public recorder: live only, bounded by ``--timeout-s``; offline it is
+                                                 SKIPPED_OFFLINE_ONLY and an earlier sealed file is kept; tape ``g1_g3_ground_truth.jsonl``).
+    45. ``coupled_alpha_discovery_lab.json``     Wave 44-D cross-desk coupled alpha lab (pre-holdout, offline-safe).
+    46. ``shadow_wallet_runners.json``           Wave 45-A copy_book (#284) + whale_exit (#281) shadow runners (``offline_only=True``).
+    47. ``p02_intraday_1h_grid.json``            Wave 45-B P02 registered 1h intraday grid (pre-holdout, offline-safe).
+    48. ``p14_hl_maker_residual.json``           Wave 45-B P14 HL maker-only residual book (pre-holdout, offline-safe).
+    49. ``p05_unified_event_book.json``          Wave 45-C P05 unified unlock / delist / listing event book (pre-holdout).
+    50. ``master_couplings_real_data_lab.json``  Wave 45-C C01–C15 couplings real-data lab (pre-holdout, offline-safe).
+    51. ``tomorrow_launch_manifest.json``        Wave 46-A launch manifest (runs after 44–50: live_edge_book, 18/18 MEV lock,
+                                                 the 11 zero-collateral bots, all 22 families; never arms, never sends).
+  After Stage 51 the Stage 19 performance ledger is re-sealed (it already ran once before Stage 22, which reads it), so the
+  Strategy Tab consumes every Stage 27–51 snapshot sealed in this run. Stage 44–51 provenance rows are
+  ``stale_alert_eligible: false`` and survive every fast merge; ``--fast-public-only`` never runs them.
+  Stage 21 (the 16-pillar gap audit) runs AFTER Stages 39, 40–43 and 44–51 (and the Stage 19 re-seal) so it credits the
+  freshly sealed Wave 40–41 snapshots, the 4 public recorder snapshots and the 8 Wave 43–46 snapshots; Stages 34/35
+  therefore read the previous cycle's sealed audit as their "gap answered" baseline.
+  ``solana_speed_stack.json`` is sealed by ``content_sha256`` (the field intel_aggregator verifies, never a second
+  ``snapshot_sha256``) and is read back and verified after every full refresh (report ``solana_speed_stack.seal_verified``).
   Stages 27–39 never touch the network (F07's Deribit probe stays off), skip real-data backtests when
   ``--offline-only`` is set or ``data/`` is absent, and are never run by ``--fast-public-only``. Each one is
   recorded in ``intel_snapshot_provenance.json`` as research/offline evidence (never a live public feed), so
@@ -224,7 +243,7 @@ ZERO_CAP_4CHAIN_PREFLIGHT_SCHEMA: str = "apex.zero_cap_4chain_preflight.v1"
 LIVE_FUNDING_READINESS_SCHEMA: str = "apex.live_funding_readiness.v1"
 MULTI_VENUE_GOLIVE_CONNECTOR_SCHEMA: str = "apex.multi_venue_golive_connector.v1"
 REFRESH_REPORT_SCHEMA: str = "apex.live_master_refresh_report.v1"
-CONTROL_CENTER_VERSION: str = "22.2.0"
+CONTROL_CENTER_VERSION: str = "22.3.0"
 CORE_STAGES_TOTAL: int = 26
 
 # Wave 41-F: Stages 27–39 — (stage, state name, module, expected schema, module verifier, evidence class).
@@ -268,7 +287,37 @@ FRONTIER_RECORDER_STAGES: tuple[tuple[int, str, str, str, tuple[str, ...]], ...]
 )
 FRONTIER_RECORDER_FILES: dict[str, str] = {name: f"{name}.json" for _, name, *_rest in FRONTIER_RECORDER_STAGES}
 FRONTIER_RECORDER_EVIDENCE_CLASS: str = "LIVE_PUBLIC_RECORDER"
-STAGES_TOTAL: int = CORE_STAGES_TOTAL + len(FRONTIER_ENGINE_STAGES) + len(FRONTIER_RECORDER_STAGES)
+
+# Wave 46-C: Stages 44–51 — the 8 sealed Wave 43–46 snapshots, each module imported lazily (never by --fast-public-only).
+# (stage, state name, module, builder, expected schema, module verifier, evidence class, pillars served). Writes ``<name>.json``.
+# Stage 44 is a zero-key public recorder (live Planetary Computer STAC + ERCOT queue, bounded by --timeout-s; SKIPPED_OFFLINE_ONLY
+# offline, an earlier sealed file kept). Stages 45 and 47–50 are pre-holdout research labs (real lake when present, else their own
+# synthetic fallback, which is plumbing and never evidence). Stage 46 evaluates the copy_book (#284) and whale_exit (#281) books with
+# offline_only=True. Stage 51 runs after 44–50 and reads the latest live state (live_edge_book, launch lock, 11 zero-cap bots).
+WAVE43_46_STAGES: tuple[tuple[int, str, str, str, str, str, str, tuple[str, ...]], ...] = (
+    (44, "g1_g3_ground_truth_live", "apex.ground_truth.g1_g3_public_recorders", "record_g1_g3_ground_truth",
+     "apex.g1_g3_ground_truth_live.v1", "verify_g1_g3_snapshot", FRONTIER_RECORDER_EVIDENCE_CLASS, ("P12",)),
+    (45, "coupled_alpha_discovery_lab", "apex.coupled_alpha_discovery_lab", "build_coupled_alpha_lab_snapshot",
+     "apex.coupled_alpha_discovery_lab.v1", "verify_coupled_alpha_lab_snapshot", "RESEARCH_VERDICT", ("P13",)),
+    (46, "shadow_wallet_runners", "apex.shadow_wallet_runners", "run_wallet_shadow_runners",
+     "apex.shadow_wallet_runners.v1", "verify_shadow_wallet_snapshot", "DESK_SNAPSHOT", ("P12",)),
+    (47, "p02_intraday_1h_grid", "apex.p02_intraday_1h_grid_lab", "build_p02_intraday_1h_grid_snapshot",
+     "apex.p02_intraday_1h_grid_lab.v1", "verify_p02_snapshot", "RESEARCH_VERDICT", ("P02",)),
+    (48, "p14_hl_maker_residual", "apex.p14_hl_maker_residual_book", "build_p14_hl_maker_residual_snapshot",
+     "apex.p14_hl_maker_residual_book.v1", "verify_p14_snapshot", "RESEARCH_VERDICT", ("P14",)),
+    (49, "p05_unified_event_book", "apex.p05_unified_event_book", "build_p05_unified_event_book_snapshot",
+     "apex.p05_unified_event_book.v1", "verify_p05_snapshot", "RESEARCH_VERDICT", ("P05",)),
+    (50, "master_couplings_real_data_lab", "apex.master_couplings_real_data_lab", "build_master_couplings_snapshot",
+     "apex.master_couplings_real_data_lab.v1", "verify_master_couplings_snapshot", "RESEARCH_VERDICT", ("P13",)),
+    (51, "tomorrow_launch_manifest", "apex.tomorrow_launch_orchestrator", "build_tomorrow_launch_manifest",
+     "apex.tomorrow_launch_manifest.v1", "verify_tomorrow_launch_manifest", "DESK_SNAPSHOT", ("P08", "P09", "P16")),
+)
+WAVE43_46_FILES: dict[str, str] = {name: f"{name}.json" for _, name, *_rest in WAVE43_46_STAGES}
+# Stage 44 sends one STAC search per catalogued site plus the ERCOT queue: each request is bounded by --timeout-s and the whole
+# stage by this budget (at least 45 s, or 6 request timeouts), past which every remaining request times out unsent.
+G1_G3_STAGE_MIN_BUDGET_S: float = 45.0
+G1_G3_TAPE_NAME: str = "g1_g3_ground_truth.jsonl"
+STAGES_TOTAL: int = CORE_STAGES_TOTAL + len(FRONTIER_ENGINE_STAGES) + len(FRONTIER_RECORDER_STAGES) + len(WAVE43_46_STAGES)
 # The disarmed sol_jito_bot shadow telemetry step (before Stage 16): bounded, zero network, never armed.
 SOL_JITO_TELEMETRY_TIMEOUT_S: float = 10.0
 SOL_JITO_TELEMETRY_SCHEMA: str = "apex.sol_jito_bot.shadow_replay_summary.v1"
@@ -1293,6 +1342,38 @@ def _rust_status_map_from_core_bridge() -> dict[str, str]:
     return mapped
 
 
+SOLANA_SPEED_STACK_SCHEMA: str = "apex.solana_speed_stack.v1"
+# apex.solana_speed_stack.v1 is sealed by ``content_sha256`` (the field intel_aggregator verifies). It never carries a
+# ``snapshot_sha256``: the aggregator's private-value scan refuses any other 64-hex value in this feed, and a second seal over the
+# first would be circular. Wave 46-B's ledger refused the file because it only knew the snapshot_sha256 seal (now fixed there).
+SOLANA_SPEED_STACK_SEAL_FIELD: str = "content_sha256"
+
+
+def solana_speed_stack_seal_ok(doc: Any) -> bool:
+    """True when ``content_sha256`` is the SHA-256 of the canonical body and the paper/shadow posture holds. Never raises."""
+    if (not isinstance(doc, Mapping) or doc.get("schema") != SOLANA_SPEED_STACK_SCHEMA or doc.get("paper_shadow_only") is not True
+            or doc.get("live_order_capable") is not False or "snapshot_sha256" in doc):
+        return False
+    claimed = doc.get(SOLANA_SPEED_STACK_SEAL_FIELD)
+    if not isinstance(claimed, str) or len(claimed) != 64:
+        return False
+    try:
+        digest = _sha256_canonical({k: v for k, v in doc.items() if k != SOLANA_SPEED_STACK_SEAL_FIELD})
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(digest, claimed)
+
+
+def _solana_speed_stack_file_ok(path: Path) -> bool:
+    """The written state file read back from disk passes :func:`solana_speed_stack_seal_ok`."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        return solana_speed_stack_seal_ok(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def build_solana_speed_stack_live(
     *,
     repo_root: Path,
@@ -1382,6 +1463,8 @@ def build_solana_speed_stack_live(
                         "rust_hot_path_status": rust_map,
                     }
                     body["content_sha256"] = _sha256_canonical(body)
+                    if not solana_speed_stack_seal_ok(body):
+                        raise RuntimeError("solana_speed_stack.json failed its content_sha256 self-verification")
                     return body, ORIGIN_LOCAL_VERIFIED, None
                 err = "BENCH_UNEXPECTED_SCHEMA"
             else:
@@ -1394,8 +1477,11 @@ def build_solana_speed_stack_live(
     # Graceful fallback preserving exact schema + real core_bridge hot_path_status()
     fallback = base_refresh._sample_solana_speed_stack(int(now_ms))
     fallback.pop("content_sha256", None)
+    fallback.pop("snapshot_sha256", None)
     fallback["rust_hot_path_status"] = rust_map
     fallback["content_sha256"] = _sha256_canonical(fallback)
+    if not solana_speed_stack_seal_ok(fallback):
+        err = (err + "+" if err else "") + "FALLBACK_SEAL_UNVERIFIED"
     return fallback, ORIGIN_OFFLINE_SAMPLE, err
 
 
@@ -3047,6 +3133,263 @@ def _frontier_recorders_report(rows: Mapping[str, Mapping[str, Any]]) -> dict[st
     }
 
 
+# --------------------------------------------------------------------------- Stages 44–51: Wave 43–46 sealed snapshots (v22.3.0)
+def _wave43_46_spec(name: str) -> tuple[int, str, str, str, str, str, str, tuple[str, ...]]:
+    spec = next((row for row in WAVE43_46_STAGES if row[1] == name), None)
+    if spec is None:
+        raise KeyError(name)
+    return spec
+
+
+def wave43_46_snapshot_ok(name: str, doc: Any) -> bool:
+    """True for a sealed Stage 44–51 snapshot: its schema, the paper/shadow posture, no raw float, the module's own verifier AND
+    the generic canonical seal (:func:`frontier_snapshot_seal_ok`). The module is imported lazily. Never raises."""
+    try:
+        _stage, _name, module_name, _builder, schema, verifier_name, _cls, _served = _wave43_46_spec(name)
+        if (not isinstance(doc, Mapping) or doc.get("schema") != schema or doc.get("paper_shadow_only") is not True
+                or doc.get("live_order_capable") is not False or _contains_raw_float(doc)):
+            return False
+        verifier = getattr(importlib.import_module(module_name), verifier_name)
+        return verifier(dict(doc)) is True and frontier_snapshot_seal_ok(doc)
+    except Exception:  # noqa: BLE001 - an unverifiable snapshot is simply not sealed
+        return False
+
+
+def _verified_wave43_46_file(name: str, path: Path) -> dict[str, Any] | None:
+    """The state file when it parses strictly (no NaN, no duplicate key) and passes :func:`wave43_46_snapshot_ok`, else None."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        doc = recorders.decode_json_strict(path.read_bytes())
+    except (OSError, ValueError, RecursionError, recorders.RecorderError):
+        return None
+    return doc if isinstance(doc, dict) and wave43_46_snapshot_ok(name, doc) else None
+
+
+def _call_wave43_46_builder(name: str, module: Any, *, state_dir: Path, data_dir: Path | None, repo_root: Path, now_ms: int,
+                            offline_only: bool) -> dict[str, Any]:
+    """Call one Stage 45–51 builder with exactly its own keyword contract (none of them touches the network here)."""
+    if name == "coupled_alpha_discovery_lab":
+        return module.build_coupled_alpha_lab_snapshot(data_dir=data_dir, now_ms=now_ms, offline_only=offline_only)
+    if name == "shadow_wallet_runners":
+        # copy_book (#284) + whale_exit (#281), offline_only=True: neither book's own forward pass runs; nothing is written here.
+        return module.run_wallet_shadow_runners(state_dir, data_dir, offline_only=True, now_ms=now_ms, write=False)
+    if name == "p02_intraday_1h_grid":
+        return module.build_p02_intraday_1h_grid_snapshot(data_dir, now_ms=now_ms, offline_only=offline_only)
+    if name == "p14_hl_maker_residual":
+        return module.build_p14_hl_maker_residual_snapshot(data_dir, now_ms=now_ms, offline_only=offline_only)
+    if name == "p05_unified_event_book":
+        return module.build_p05_unified_event_book_snapshot(data_dir, now_ms=now_ms, offline_only=offline_only)
+    if name == "master_couplings_real_data_lab":
+        return module.build_master_couplings_snapshot(data_dir, now_ms=now_ms, offline_only=offline_only)
+    if name == "tomorrow_launch_manifest":
+        return module.build_tomorrow_launch_manifest(repo_root, state_dir, now_ms=now_ms)
+    raise KeyError(name)
+
+
+def build_wave43_46_snapshot_live(
+    name: str,
+    *,
+    state_dir: Path,
+    data_dir: Path | None,
+    repo_root: Path,
+    now_ms: int,
+    offline_only: bool,
+) -> tuple[str, dict[str, Any]]:
+    """Build one Stage 45–51 snapshot; return ``(canonical wire text, wire doc)`` exactly as it will sit on disk.
+
+    The module's own ``canonical_json`` (when it has one) renders the body so its seal is kept; the re-parsed wire must then pass
+    :func:`wave43_46_snapshot_ok` (schema, posture, no float, module verifier, generic seal) before anything is written.
+    """
+    _stage, _name, module_name, _builder, _schema, _verifier, _cls, _served = _wave43_46_spec(name)
+    if name == "g1_g3_ground_truth_live":
+        raise KeyError("Stage 44 is a public recorder: use run_g1_g3_ground_truth_stage")
+    module = importlib.import_module(module_name)
+    doc = _call_wave43_46_builder(name, module, state_dir=Path(state_dir), data_dir=data_dir, repo_root=Path(repo_root),
+                                  now_ms=int(now_ms), offline_only=bool(offline_only))
+    to_text = getattr(module, "canonical_json", None)
+    wire = json.loads(to_text(doc) if callable(to_text) else canonical_json(doc))
+    if not wave43_46_snapshot_ok(name, wire):
+        raise RuntimeError(f"Generated {name}.json failed its verifier, posture or seal")
+    return canonical_json(wire), wire
+
+
+def _snapshot_on_disk_state(doc: Mapping[str, Any] | None, path: Path) -> str:
+    return "sealed" if doc is not None else ("unverified" if path.exists() else "absent")
+
+
+def _wave43_46_provenance(path: Path, doc: Mapping[str, Any] | None, *, stage: int, evidence_class: str, origin: str,
+                          offline: bool) -> dict[str, Any]:
+    """The sidecar row for one Stage 44–51 file. Never stale-alert eligible (research labs, a public research recorder and a
+    launch manifest, never a desk feed), bound to the exact bytes on disk when the file verified."""
+    row: dict[str, Any] = {"file": path.name, "stage": stage, "evidence_class": evidence_class, "stale_alert_eligible": False}
+    if doc is not None:
+        row.update(wire_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), origin=origin,
+                   live_public_feed=origin == ORIGIN_LIVE_PUBLIC, sealed=True)
+    else:
+        row.update(wire_sha256=None, origin=ORIGIN_OFFLINE_SAMPLE, live_public_feed=False, sealed=False)
+    if offline:
+        row["refresh_mode"] = "offline_only"
+    return row
+
+
+def _declared_origin_token(doc: Mapping[str, Any]) -> str | None:
+    value = doc.get("data_origin")
+    return value[:48] if isinstance(value, str) and value.replace("_", "").replace("-", "").isalnum() else None
+
+
+def run_wave43_46_snapshot_stage(
+    name: str,
+    *,
+    state_dir: Path,
+    data_dir: Path | None,
+    repo_root: Path,
+    now_ms: int,
+    offline_only: bool,
+) -> tuple[dict[str, Any], dict[str, Any], str | None]:
+    """Run one Stage 45–51 builder: verify, write atomically, read the bytes back and verify the seal again from disk.
+
+    Returns ``(report row, provenance row, isolated error code or None)``. A failure writes nothing, so an earlier sealed file
+    is kept exactly as it was (reported as ``PRESERVED_LAST_VALID``)."""
+    stage_no, _name, _module, _builder, _schema, _verifier, evidence_class, served = _wave43_46_spec(name)
+    out_dir = Path(state_dir)
+    path = out_dir / WAVE43_46_FILES[name]
+    row: dict[str, Any] = {"stage": stage_no, "evidence_class": evidence_class, "serves": list(served), "live_public_feed": False,
+                           "network_calls_made": 0, "stale_alert_eligible": False}
+    try:
+        text, wire = build_wave43_46_snapshot_live(name, state_dir=out_dir, data_dir=data_dir, repo_root=Path(repo_root),
+                                                   now_ms=int(now_ms), offline_only=offline_only)
+        payload = text + "\n"
+        write_atomic(path, payload)
+        on_disk = _verified_wave43_46_file(name, path) if path.read_bytes() == payload.encode("utf-8") else None
+        if on_disk is None or on_disk.get("snapshot_sha256") != wire.get("snapshot_sha256"):
+            raise RuntimeError(f"{name}.json failed its seal when read back from disk")
+    except Exception as exc:  # noqa: BLE001 - fault-isolated like every other stage
+        prior = _verified_wave43_46_file(name, path)
+        row.update(status="PRESERVED_LAST_VALID" if prior is not None else "FAILED_NO_SNAPSHOT",
+                   snapshot_on_disk=_snapshot_on_disk_state(prior, path),
+                   sha12=str(prior["snapshot_sha256"])[:12] if prior is not None else None)
+        prior_origin = (frontier_snapshot_origin(evidence_class, prior, offline_only=offline_only) if prior is not None
+                        else ORIGIN_OFFLINE_SAMPLE)
+        return row, _wave43_46_provenance(path, prior, stage=stage_no, evidence_class=evidence_class, origin=prior_origin,
+                                          offline=offline_only), _safe_err_code(exc)
+    origin = frontier_snapshot_origin(evidence_class, wire, offline_only=offline_only)
+    row.update(status="SEALED_VERIFIED", data_origin=origin, declared_data_origin=_declared_origin_token(wire), snapshot_on_disk="sealed",
+               sha12=str(wire["snapshot_sha256"])[:12])
+    return row, _wave43_46_provenance(path, on_disk, stage=stage_no, evidence_class=evidence_class, origin=origin,
+                                      offline=offline_only), None
+
+
+def run_g1_g3_ground_truth_stage(
+    *,
+    state_dir: Path,
+    data_dir: Path | None,
+    now_ms: int | None,
+    timeout_s: float,
+    transport: Any | None,
+    offline: bool,
+) -> tuple[dict[str, Any], dict[str, Any], str | None]:
+    """Stage 44: the G1 AI data-center thermal (Planetary Computer STAC) + G3 ERCOT grid-queue zero-key public recorder.
+
+    Offline (``--offline-only`` or injected venue-only mocks): no request leaves the machine, the row says ``SKIPPED_OFFLINE_ONLY``,
+    an earlier sealed file is kept exactly as it is, and the catalog + causal proof is only dry-run through a transport that refuses
+    every request. Live: each request is bounded by ``timeout_s`` and the stage by one budget, the manifest is appended to
+    ``<data>/recorders/g1_g3_ground_truth.jsonl`` when the data directory exists, and the state JSON written by the recorder must
+    pass :func:`wave43_46_snapshot_ok` (``verify_g1_g3_snapshot`` + the canonical seal) when read back from disk.
+    """
+    stage_no, name, module_name, fn_name, _schema, verifier_name, evidence_class, served = _wave43_46_spec("g1_g3_ground_truth_live")
+    module = importlib.import_module(module_name)
+    record = getattr(module, fn_name)
+    out_dir = Path(state_dir)
+    path = out_dir / WAVE43_46_FILES[name]
+    clock = (lambda: int(now_ms)) if now_ms is not None else recorders.wall_clock_ms
+    row: dict[str, Any] = {"stage": stage_no, "evidence_class": evidence_class, "serves": list(served),
+                           "tape": f"recorders/{G1_G3_TAPE_NAME}", "stale_alert_eligible": False}
+
+    def _origin_of(doc: Mapping[str, Any] | None) -> str:
+        return ORIGIN_LIVE_PUBLIC if doc is not None and doc.get("data_origin") == ORIGIN_LIVE_PUBLIC else ORIGIN_OFFLINE_SAMPLE
+
+    if offline:
+        prior = _verified_wave43_46_file(name, path)
+        refuser = _NetworkRefusingTransport()
+        try:
+            dry = record(transport=refuser, clock=clock, out_dir=None, data_dir=None, timeout_s=timeout_s, dry_run=True,
+                         offline_only=True)
+            proof = dry.get("causality_proof") if isinstance(dry.get("causality_proof"), Mapping) else {}
+            row["offline_dry_run"] = {"status": dry.get("status"), "valid": getattr(module, verifier_name)(dry) is True,
+                                      "site_count": dry.get("site_count"), "causal_proof_passed": proof.get("passed") is True}
+        except Exception as exc:  # noqa: BLE001 - an offline dry run is best effort and must never fail the stage
+            row["offline_dry_run"] = {"status": "UNAVAILABLE", "valid": False, "error_codes": [_safe_err_code(exc)]}
+        row.update(status="SKIPPED_OFFLINE_ONLY", mode="offline_only", live_public_feed=False, network_calls_made=0,
+                   network_requests_refused=refuser.refused, snapshot_on_disk=_snapshot_on_disk_state(prior, path),
+                   sha12=str(prior["snapshot_sha256"])[:12] if prior is not None else None, tape_appended_count=0)
+        return row, _wave43_46_provenance(path, prior, stage=stage_no, evidence_class=evidence_class, origin=_origin_of(prior),
+                                          offline=True), None
+
+    if transport is None:
+        transport = module.default_g1_g3_transport
+    tape_dir = Path(data_dir) / "recorders" if data_dir is not None and Path(data_dir).is_dir() else None
+    tape_path = tape_dir / G1_G3_TAPE_NAME if tape_dir is not None else None
+
+    def _tape_size() -> int:
+        try:
+            return tape_path.stat().st_size if tape_path is not None and tape_path.is_file() else 0
+        except OSError:
+            return 0
+
+    before = _tape_size()
+    counter: dict[str, int] = {"requests": 0}
+    budget = max(G1_G3_STAGE_MIN_BUDGET_S, 6.0 * float(timeout_s))
+    bounded = _bounded_recorder_transport(transport, float(timeout_s), budget, counter)
+    if tape_dir is not None:
+        tape_dir.mkdir(parents=True, exist_ok=True)
+    result = record(transport=bounded, clock=clock, out_dir=out_dir, data_dir=tape_dir, timeout_s=timeout_s, dry_run=False,
+                    offline_only=False)
+    on_disk = _verified_wave43_46_file(name, path)
+    run_status = str(result.get("status") or "DEGRADED")
+    issues = _public_issue_codes(result.get("errors"))
+    fresh = on_disk is not None and on_disk.get("snapshot_sha256") == result.get("snapshot_sha256")
+    if fresh and run_status in ("OK", "PARTIAL"):
+        status = "SEALED_VERIFIED"
+    elif on_disk is not None:
+        status = "PRESERVED_LAST_VALID"
+    else:
+        status = "DEGRADED_NO_SNAPSHOT"
+    row.update(status=status, mode="live_public", run_status=run_status, live_public_feed=on_disk is not None,
+               network_calls_made=counter["requests"], snapshot_on_disk=_snapshot_on_disk_state(on_disk, path),
+               sha12=str(on_disk["snapshot_sha256"])[:12] if on_disk is not None else None,
+               tape_appended_count=1 if _tape_size() > before else 0, tape_configured=tape_dir is not None, error_codes=issues)
+    error = None
+    if status != "SEALED_VERIFIED":
+        error = f"{status}:" + ",".join(issues) if issues else status
+    elif run_status == "PARTIAL":
+        error = "PARTIAL:" + ",".join(issues) if issues else "PARTIAL"
+    return row, _wave43_46_provenance(path, on_disk, stage=stage_no, evidence_class=evidence_class, origin=_origin_of(on_disk),
+                                      offline=False), error
+
+
+def _wave43_46_report(rows: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Compact counts for the refresh report (each snapshot itself stays in its sealed state file)."""
+    ordered = dict(sorted(rows.items(), key=lambda kv: kv[1].get("stage", 0)))
+
+    def count(status: str) -> int:
+        return sum(1 for r in ordered.values() if r.get("status") == status)
+
+    return {
+        "stages_total": len(WAVE43_46_STAGES),
+        "stages_completed": sum(1 for r in ordered.values() if r.get("status") in ("SEALED_VERIFIED", "SKIPPED_OFFLINE_ONLY")),
+        "sealed_verified": count("SEALED_VERIFIED"),
+        "skipped_offline_only": count("SKIPPED_OFFLINE_ONLY"),
+        "preserved_last_valid": count("PRESERVED_LAST_VALID"),
+        "failed_or_degraded": count("FAILED_NO_SNAPSHOT") + count("DEGRADED_NO_SNAPSHOT"),
+        "snapshots_sealed_on_disk": sum(1 for r in ordered.values() if r.get("snapshot_on_disk") == "sealed"),
+        "network_calls_made": sum(int(r.get("network_calls_made") or 0) for r in ordered.values()),
+        "stale_alert_eligible": False,
+        "live_order_capable": False,
+        "snapshots": ordered,
+    }
+
+
 # --------------------------------------------------------------------------- Before Stage 16: disarmed sol_jito_bot shadow telemetry
 def _child_env_disarmed() -> dict[str, str]:
     """A minimal child environment (no keys, tokens or RPC URLs are passed on) with the Solana runner forced disarmed."""
@@ -3120,7 +3463,7 @@ def run_live_master_refresh(
     run_full_ab_study: bool = False,
     skip_subprocesses: bool = False,
 ) -> dict[str, Any]:
-    """Run all 43 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
+    """Run all 51 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
     if now_ms is not None and (type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS):
         raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
 
@@ -3221,6 +3564,11 @@ def run_live_master_refresh(
             if offline_only or new_public or not summary_path.exists():
                 _publish_snapshot(out_dir, "intel_summary", summary, summary["data_origin"], sidecar_updates)
         _merge_provenance_sidecar(out_dir, sidecar_updates)
+
+    # Wave 46-C: the Solana speed-stack file just published must verify its own content_sha256 seal when read back from disk.
+    sol_seal_verified = _solana_speed_stack_file_ok(out_dir / base_refresh.SNAPSHOT_FILES["solana_speed_stack"])
+    if not sol_seal_verified:
+        errors["solana_speed_stack_seal"] = "SEAL_UNVERIFIED_ON_DISK"
 
     # Stages 8–16 (Wave 30-D + Wave 33-E — fault-isolated, atomic, viewer-safe, zero-float)
     stages_completed = 7
@@ -3582,8 +3930,70 @@ def run_live_master_refresh(
         with _publication_lock(out_dir):
             _merge_provenance_sidecar(out_dir, recorder_updates)
 
+    # Stages 44–51 (Wave 46-C v22.3.0): the 8 sealed Wave 43–46 snapshots, in stage order, AFTER Stage 43 and BEFORE the Stage 19
+    # Strategy Tab re-seal and Stage 21, so the performance ledger and the 16-pillar audit both read them fresh. Stage 44 follows the
+    # public-recorder rules of Stages 40–43 (offline: zero network, an honest skip row, the earlier sealed file kept). Stages 45–50 run
+    # offline whenever the probes are (synthetic fallback when no lake is present: plumbing, never evidence). Stage 51 runs last, so
+    # the tomorrow launch manifest reflects the latest live state. Each verifies its own seal from disk; provenance never alerts.
+    wave_data_dir: Path | None = frontier_data_dir  # None: each lab's own pre-holdout lake discovery (live runs only)
+    w46_rows: dict[str, dict[str, Any]] = {}
+    w46_updates: dict[str, dict[str, Any]] = {}
+    for _w_stage, w_name, *_w_rest in WAVE43_46_STAGES:
+        try:
+            if w_name == "g1_g3_ground_truth_live":
+                w_row, w_prov, w_err = run_g1_g3_ground_truth_stage(
+                    state_dir=out_dir,
+                    data_dir=eff_data_dir,
+                    now_ms=now_ms,
+                    timeout_s=timeout_s,
+                    transport=recorder_transport,
+                    offline=recorders_offline,
+                )
+            else:
+                w_row, w_prov, w_err = run_wave43_46_snapshot_stage(
+                    w_name,
+                    state_dir=out_dir,
+                    data_dir=wave_data_dir if w_name != "shadow_wallet_runners" else (wave_data_dir or eff_data_dir),
+                    repo_root=root_path,
+                    now_ms=_readiness_now_ms(),
+                    offline_only=eff_offline_probes,
+                )
+            w46_rows[w_name] = w_row
+            w46_updates[w_name] = w_prov
+            if w_err:
+                errors[w_name] = w_err
+            if w_row.get("status") in ("SEALED_VERIFIED", "SKIPPED_OFFLINE_ONLY"):
+                stages_completed += 1
+        except Exception as exc:  # noqa: BLE001 - fault-isolated like every other stage
+            errors[w_name] = _safe_err_code(exc)
+    if w46_updates:
+        with _publication_lock(out_dir):
+            _merge_provenance_sidecar(out_dir, w46_updates)
+
+    # Stage 19 Strategy Tab re-seal (Wave 46-C): Stage 19 ran before Stage 22 (which reads it); rebuild the ledger now so the
+    # Strategy Tab and the Stage 21 audit consume every Stage 27–51 snapshot sealed in this run. Not a new stage (counted once).
+    strategy_tab_reseal: dict[str, Any] = {"status": "SKIPPED_STAGE_19_FAILED"}
+    if perf_ledger_doc is not None:
+        try:
+            resealed = build_strategy_performance_ledger_live(
+                data_dir=eff_data_dir,
+                state_dir=out_dir,
+                repo_root=root_path,
+                now_ms=_readiness_now_ms(),
+            )
+            write_atomic(out_dir / "strategy_performance_ledger.json", canonical_json(resealed) + "\n")
+            perf_ledger_doc = resealed
+            evidence = resealed.get("engine_snapshot_evidence")
+            loaded = (sum(1 for r in evidence if isinstance(r, Mapping) and r.get("status") == "LOADED_SEAL_VERIFIED")
+                      if isinstance(evidence, list) else None)
+            strategy_tab_reseal = {"status": "RESEALED_AFTER_STAGE_51", "engine_snapshots_loaded": loaded,
+                                   "sha12": resealed["snapshot_sha256"][:12]}
+        except Exception as exc:  # noqa: BLE001 - the Stage 19 file written earlier in this run stays as it is
+            strategy_tab_reseal = {"status": "FAILED_KEPT_STAGE_19"}
+            errors["strategy_performance_ledger_reseal"] = _safe_err_code(exc)
+
     # Stage 21: Wave 35-A 16-Pillar Estate, Data Lake & Missed Verticals Auditor -> state/estate_verticals_gap_audit.json
-    # (executed last so its pillar/frontier credit reads the freshly sealed Stage 27–39 and 40–43 snapshots)
+    # (executed last so its pillar/frontier credit reads the freshly sealed Stage 27–39, 40–43 and 44–51 snapshots)
     try:
         gap_audit_doc = build_estate_verticals_gap_audit_live(
             data_dir=eff_data_dir,
@@ -3658,6 +4068,8 @@ def run_live_master_refresh(
             "gate": (summary.get("solana_speed_stack") or {}).get("thirty_min_benchmark_gate"),
             "p99_ms": (summary.get("solana_speed_stack") or {}).get("relay_p99_ms"),
             "data_origin": sol_origin,
+            "seal_field": SOLANA_SPEED_STACK_SEAL_FIELD,
+            "seal_verified": sol_seal_verified,
         },
         "total_estate_catalog": (
             {
@@ -3920,6 +4332,8 @@ def run_live_master_refresh(
         },
         "cross_desk_alpha_bridge": _bridge_report(frontier_docs.get("cross_desk_alpha_bridge")),
         "frontier_public_recorders_v22_2": _frontier_recorders_report(recorder_rows),
+        "wave43_46_snapshots_v22_3": _wave43_46_report(w46_rows),
+        "strategy_tab_reseal": strategy_tab_reseal,
         "sol_jito_shadow_telemetry": sol_jito_telemetry,
         "recorders_provenance": venue_live["recorders_provenance"],
         "intel_summary_sha12": summary["snapshot_sha256"][:12],
@@ -4041,7 +4455,7 @@ def _merge_provenance_sidecar(out_dir: Path, updates: Mapping[str, Mapping[str, 
             and isinstance(doc.get("feeds"), dict)
         ):
             canonical_files = {**base_refresh.SNAPSHOT_FILES, **_PUBLIC_STATE_FILES, "tuesday_golive": "tuesday_golive.json",
-                               **FRONTIER_ENGINE_FILES, **FRONTIER_RECORDER_FILES}
+                               **FRONTIER_ENGINE_FILES, **FRONTIER_RECORDER_FILES, **WAVE43_46_FILES}
             feeds = {name: row for name, row in doc["feeds"].items()
                      if name in canonical_files and isinstance(row, dict) and row.get("file") == canonical_files[name]}
     except (OSError, ValueError, RecursionError, AttributeError, TypeError):
@@ -4310,6 +4724,15 @@ def main(argv: list[str] | None = None) -> int:
             f"(sealed {pr_r.get('sealed_verified', 0)} · offline skip {pr_r.get('skipped_offline_only', 0)} · "
             f"kept {pr_r.get('preserved_last_valid', 0)} · degraded {pr_r.get('degraded_no_snapshot', 0)}) · "
             f"tape rows +{pr_r.get('tape_rows_appended', 0)} · sol_jito telemetry {sj_r.get('status', '-')} (READ-ONLY · DISARMED)"
+        )
+        w_r = report.get("wave43_46_snapshots_v22_3") or {}
+        st_r = report.get("strategy_tab_reseal") or {}
+        print(
+            f"Wave 46-C v{CONTROL_CENTER_VERSION} Stages 44-51 | {w_r.get('stages_completed', 0)}/{w_r.get('stages_total', 0)} "
+            f"(sealed {w_r.get('sealed_verified', 0)} · offline skip {w_r.get('skipped_offline_only', 0)} · "
+            f"kept {w_r.get('preserved_last_valid', 0)} · failed {w_r.get('failed_or_degraded', 0)}) · "
+            f"Strategy Tab {st_r.get('status', '-')} · Solana seal {'OK' if s.get('seal_verified') else 'UNVERIFIED'} "
+            f"(PAPER SHADOW · ZERO LIVE ORDERS)"
         )
     return 0
 
