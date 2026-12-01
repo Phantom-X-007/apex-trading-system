@@ -39,15 +39,18 @@ import math
 import os
 import secrets
 import shutil
+import threading
 import time
-from decimal import Context, Decimal, DecimalException, Inexact, InvalidOperation, localcontext
+from concurrent.futures import ThreadPoolExecutor
+from decimal import ROUND_FLOOR, Context, Decimal, DecimalException, Inexact, InvalidOperation, localcontext
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import pandas as pd
 import requests
 
-from ..desk.execution import CCXT_QUIET, MARGIN_SKIP, MAX_SLIPPAGE, NOT_OPENABLE, VENUE_SKIP, Fill, Order, Venue, price_band_breach, sent_price
+from ..desk.execution import (BATCH_MAX, CCXT_QUIET, LEG_FILLED, LEG_REFUSED, LEG_UNSENT, MARGIN_SKIP, MAX_SLIPPAGE, NOT_OPENABLE, STALE_SKIP,
+                              VENUE_SKIP, BatchLeg, Fill, Order, Venue, price_band_breach, send_batch, sent_price)
 from ..fsutil import is_corrupt, read_json_safe, replace_retry, write_durable
 from . import exch_stops as xs
 from . import hl_core_exec as hx
@@ -92,8 +95,12 @@ DEFAULTS = {"cap_usd": DEFAULT_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner
             # info_retry (E02) asks a public read again when the venue did not answer; flatten_keeps_stops (E03, E04) leaves the reduce-only
             # stops resting while a flatten closes the book and when the loop disarms itself with positions open; exch_stop_trail (E05)
             # never moves a stop away from the price; arm_signed (Y07) counts only an ARMED that arm() wrote as armed.
-            "info_retry": False, "flatten_keeps_stops": False, "exch_stop_trail": False, "arm_signed": False}
-SWITCHES = ("info_retry", "flatten_keeps_stops", "exch_stop_trail", "arm_signed")
+            "info_retry": False, "flatten_keeps_stops": False, "exch_stop_trail": False, "arm_signed": False,
+            # Latency and pilot-shape switches (2026-12-01), OFF until the owner sets the JSON value true: mainnet_batch_orders sends a pass's
+            # orders as one signed action per group (MainnetVenue.submit_many); carry_sameday trades the same-day carry signal (carry_targets);
+            # pilot_renorm scales the carry down so no leg passes MAX_COIN instead of clipping legs one by one (renorm_carry, S01).
+            "mainnet_batch_orders": False, "carry_sameday": False, "pilot_renorm": False}
+SWITCHES = ("info_retry", "flatten_keeps_stops", "exch_stop_trail", "arm_signed", "mainnet_batch_orders", "carry_sameday", "pilot_renorm")
 # The HYPE spot leg (docs/design/mainnet_spot_leg.md). config.json hedge_share is the owner's share of the book for it, set by hand (never by
 # set_config); spot HYPE is not collateral on a unified account, so each buy leaves the account at most HEDGE_BUILD_MARGIN margin use after its
 # short, 30 points under MARGIN_MAX for the rest of the book and a rally against the short. One buy a pass is at most one sweep (SLICE_USD).
@@ -773,6 +780,22 @@ def liq_near(liq: Dict[str, dict], warn: float = LIQ_WARN) -> List[str]:
     return [f"{c} {d:.0%}" for d, c in near]
 
 
+# Latency audit 2026-12-01: account_read's five reads went one after another (five round trips, several times a pass). The four that do not
+# need the first now go at once on ACCOUNT_READ_WORKERS kept threads (each keeps its own connection through http_keepalive) while this
+# thread makes the first. Every answer, and every error, is taken in the order the reads were made before, so what is raised, what is named
+# "unread" and what is returned are the same.
+ACCOUNT_READ_WORKERS = 4
+_READ_POOL: List[ThreadPoolExecutor] = []
+_READ_POOL_LOCK = threading.Lock()
+
+
+def _read_pool() -> ThreadPoolExecutor:
+    with _READ_POOL_LOCK:
+        if not _READ_POOL:
+            _READ_POOL.append(ThreadPoolExecutor(max_workers=ACCOUNT_READ_WORKERS, thread_name_prefix="mainnet-read"))
+        return _READ_POOL[0]
+
+
 def account_read(address: str, post: Callable = requests.post) -> dict:
     """The mainnet account as anyone can read it: perp equity, positions, margin, its mode, spot USDC and its approved agents.
     With oms_switches.PARTIAL_ACCOUNT_READ on, a failed side read (the agents, the builder dex, the spot outside a unified account) is
@@ -780,12 +803,19 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
     from . import oms_switches as sw
     partial = sw.PARTIAL_ACCOUNT_READ
     unread: List[str] = []
+    bodies = {"mode": {"type": "userAbstraction", "user": address}, "spot": {"type": "spotClearinghouseState", "user": address},
+              "builder_dex": {"type": "clearinghouseState", "user": address, "dex": BUILDER_DEX}, "agents": {"type": "extraAgents", "user": address}}
+    pool = _read_pool()
+    ahead = {k: pool.submit(info, b, post) for k, b in bodies.items()}
 
-    def side(name: str, body: dict, default):
+    def got(name: str):                              # the answer, or its error raised here, where the read used to be made
+        return ahead[name].result()
+
+    def side(name: str, default):
         if not partial:
-            return info(body, post)
+            return got(name)
         try:
-            return info(body, post)
+            return got(name)
         except Exception:                            # requests and JSON raise many types: named, and the pass holds on it
             unread.append(name)
             return default
@@ -805,11 +835,11 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
         if q_d != 0:
             pos[pinfo["coin"]] = _dec_to_float(q_d, f"position[{pinfo.get('coin')}].szi")
             _liq_of(pinfo, liq)
-    mode = str(info({"type": "userAbstraction", "user": address}, post)).strip('"')
+    mode = str(got("mode")).strip('"')
     if partial and mode != UNIFIED:                  # outside a unified account the spot wallet is not in the equity: reported only
-        spot = side("spot", {"type": "spotClearinghouseState", "user": address}, None)
+        spot = side("spot", None)
     else:
-        spot = info({"type": "spotClearinghouseState", "user": address}, post)
+        spot = got("spot")
     usdc_d = sum(
         (_finite_dec(b.get("total"), "spot.USDC.total", allow_empty=True) for b in (spot or {}).get("balances") or [] if isinstance(b, dict) and b.get("coin") == "USDC"),
         Decimal("0"),
@@ -823,7 +853,7 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
             raise RuntimeError(f"unified account: spot USDC {_dec_to_float(usdc_d, 'spot.USDC.total'):.2f} below the perp value {_dec_to_float(equity_d, 'marginSummary.accountValue'):.2f}; not reading an equity from it")
         equity_d = usdc_d
     # Positions on the builder dex are read whatever the mode, so one that is there is never invisible to the book or to the flat-start check.
-    bx = side("builder_dex", {"type": "clearinghouseState", "user": address, "dex": BUILDER_DEX}, {}) or {}
+    bx = side("builder_dex", {}) or {}
     for p in bx.get("assetPositions") or []:
         if not isinstance(p, dict) or not isinstance(p.get("position") or {}, dict):
             raise RuntimeError(f"malformed builder assetPositions entry: {type(p).__name__}")
@@ -841,7 +871,7 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
         used_d = max(used_d, hold_d)
     if equity_d <= 0 and pos:                        # nothing of value behind positions held: a wrong reading, not an empty account
         raise RuntimeError(f"equity {_dec_to_float(equity_d, 'equity'):.2f} read while {len(pos)} positions are held: not reading an equity from it")
-    agents = side("agents", {"type": "extraAgents", "user": address}, []) or []
+    agents = side("agents", []) or []
     until = {}
     for a in agents:
         try:
@@ -1059,13 +1089,72 @@ def _read_targets_readonly(path: Path) -> Tuple[Optional[dict], Optional[str]]:
 
 def _audit_target_path(cfg: Mapping) -> Optional[Path]:
     """Resolve the active target file matching run_kwargs() for the configured mainnet runner."""
+    return carry_targets(cfg)[0] if (cfg.get("runner") or "stack_combo") in MAINNET_RUNNERS else None
+
+
+# carry_sameday (HL_EDGE 137; docs/pending/carry_sameday_phase_a_and_seven_tranche.md): the carry signal from the same-day Binance funding in
+# place of the day-late one. OFF until the owner sets config carry_sameday to true (after the Phase-A gate reads READY_FOR_OWNER_LIVE_SWITCH).
+# On, the stack and stack_core runners read CARRY_SAMEDAY_TARGETS, written in hl_core_targets.json's own format, only while it reads as
+# targets of finite weights no older than the runners' data-age limit; otherwise the day-late file stays in use and readiness says why.
+# stack_combo's netted file has no same-day twin, so it is unchanged.
+CARRY_SAMEDAY_TARGETS = Path("state/fund/hl_shadow/hl_core_sameday_targets.json")
+
+
+def carry_targets(cfg: Mapping, now: Optional[pd.Timestamp] = None) -> Tuple[Path, str]:
+    """(the targets file the configured runner trades, why it is that one)."""
+    from . import stack_exec as se
     runner = cfg.get("runner") or "stack_combo"
-    if runner in ("stack_core", "stack"):
-        return hx.TARGETS
+    late = se.TARGETS_N if runner == "stack_combo" else hx.TARGETS
+    if not switch_on("carry_sameday", dict(cfg)):
+        return late, "day-late carry signal (carry_sameday off)"
     if runner == "stack_combo":
-        from . import stack_exec as se
-        return se.TARGETS_N
-    return None
+        return late, "carry_sameday is on, but stack_combo has no same-day targets file: day-late carry in use"
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    try:
+        t = hx.read_targets(CARRY_SAMEDAY_TARGETS)
+        legs, age = t["binance_sleeve_perps"], hx.data_age_hours(t["as_of"], now)
+        if not isinstance(t.get("hype_sleeve"), dict) or not isinstance(legs, dict) or not legs:
+            raise ValueError("no carry legs")
+        for c, w in legs.items():
+            _finite_dec(w, f"carry weight {c}")
+        if not 0.0 <= age <= se.LIMITS_MAX.max_data_age_h:
+            raise ValueError(f"as_of {t['as_of']} is {age:.1f} h old")
+    except Exception as e:                           # missing, torn, stale or not targets: the proven day-late file, never no file
+        return late, f"carry_sameday is on, but {CARRY_SAMEDAY_TARGETS.name} is not usable ({type(e).__name__}: {str(e)[:80]}): day-late carry in use"
+    return CARRY_SAMEDAY_TARGETS, f"same-day carry signal ({CARRY_SAMEDAY_TARGETS.name}, as of {t['as_of']})"
+
+
+def _renorm_scale(legs: Mapping, scale: Decimal, cap: Decimal) -> Decimal:
+    """S01: the largest scale, never above scale, at which no leg's |weight| x scale passes cap. Raises RuntimeError on a bad weight."""
+    top = max((_finite_dec(w, f"carry weight {c}").copy_abs() for c, w in legs.items()), default=Decimal(0))
+    if top <= 0 or scale * top <= cap:
+        return scale
+    with localcontext() as ctx:
+        ctx.rounding = ROUND_FLOOR
+        return cap / top
+
+
+def renorm_carry(res: Tuple[float, str], path: Path) -> Tuple[float, str]:
+    """pilot_renorm (S01, off by default): the carry multiplier lowered, never raised, so the largest carry leg (2 x k x weight, as
+    stack_exec.stack_targets doubles the file) is at MAX_COIN, keeping the signal's shape where the per-coin clip flattens it to equal
+    weights. Every leg ends at or under its clipped size, so no limit is weakened. Unreadable targets: k as given, the clip applies."""
+    k, note = res
+    try:
+        kd = _finite_dec(k, "carry multiplier")
+        k2 = _renorm_scale(hx.read_targets(path)["binance_sleeve_perps"], Decimal(2) * kd, Decimal(str(MAX_COIN))) / Decimal(2)
+    except Exception:                                # the runner's own read of the file decides, as without the switch
+        return res
+    if k2 >= kd:
+        return res
+    return float(k2), f"{note}; S01 renorm: carry {float(k2):.2f}x, its largest leg at the {MAX_COIN:.0%} coin cap"
+
+
+def _renormed(fn: Callable, cfg: Mapping, path: Path) -> Callable:
+    """The carry hook with renorm_carry after it when pilot_renorm is on; the hook itself otherwise. Keeps the hook's own signature, which
+    stack_exec._carry_kw reads (now, state=BOOK, equity=None, book=None)."""
+    if not switch_on("pilot_renorm", dict(cfg)):
+        return fn
+    return lambda now, state=BOOK, equity=None, book=None: renorm_carry(fn(now, state=state, equity=equity, book=book), path)
 
 
 def pilot_cap_clipping_audit(targets: Mapping, per_coin_cap: Decimal = Decimal("0.05"), *,
@@ -1241,8 +1330,17 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
                 except (RuntimeError, ArithmeticError) as e:
                     clip_audit = _clip_audit_result("INVALID", f"S01 pilot cap clipping audit invalid carry multiplier: {e}", cap_d)
                 else:
-                    clip_audit = pilot_cap_clipping_audit(raw_targets, per_coin_cap=cap_d, scale=scale_d)
+                    renorm = switch_on("pilot_renorm", cfg)
+                    legs = raw_targets.get("binance_sleeve_perps", raw_targets)
+                    try:                             # with pilot_renorm the book's own scale, which clips no leg (renorm_carry)
+                        scale_d = _renorm_scale(legs, scale_d, cap_d) if renorm and isinstance(legs, Mapping) else scale_d
+                    except RuntimeError:             # a bad weight: the audit below names it (INVALID)
+                        pass
+                    clip_audit = {**pilot_cap_clipping_audit(raw_targets, per_coin_cap=cap_d, scale=scale_d),
+                                  "clip_mode": "renorm" if renorm else "clip", "scale": scale_d, "targets": tpath.name}
+    c_path, c_why = carry_targets(cfg, now)          # for information: which carry signal the book trades (carry_sameday); never an item
     out ={"ran": now.isoformat(timespec="seconds"), "ready": all(i["ok"] for i in items), "items": items, "account": acct, "cap_usd": cfg["cap_usd"],
+          "carry_signal": {"sameday": c_path == CARRY_SAMEDAY_TARGETS, "targets": c_path.as_posix(), "detail": c_why},
           **({"leverage_reads": lev} if lev else {}),
           **({"pilot_clipping_audit": clip_audit} if clip_audit else {})}
     if save:
@@ -1348,23 +1446,24 @@ def run_kwargs(cfg: dict, preview: bool = False) -> dict:
     from . import hl_core_exec as hx
     if (cfg.get("runner") or "stack_combo") not in MAINNET_RUNNERS:     # 2026-11-20 review: any other name fell through to the combo path
         raise ValueError(f"mainnet runner {cfg.get('runner')!r} is not one of {MAINNET_RUNNERS}")
+    path = carry_targets(cfg)[0]                     # the day-late file unless carry_sameday is on and its file is usable
     if cfg.get("runner") == "stack_core":
         from ..desk.risk import RiskLimits
         limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
-        carry = lambda now, state=BOOK, equity=None, book=None: se._core_carry(now, state=state, equity=equity, book=book, mult=MAINNET_CORE_CARRY_MULT)
-        return dict(targets_path=hx.TARGETS, extras=se._core_extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
+        carry = _renormed(lambda now, state=BOOK, equity=None, book=None: se._core_carry(now, state=state, equity=equity, book=book, mult=MAINNET_CORE_CARRY_MULT), cfg, path)
+        return dict(targets_path=path, extras=se._core_extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
                     net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=False, max_dd=cfg["max_dd"], max_day=cfg["max_day"])
     if cfg.get("runner") == "stack":
         from ..desk.risk import RiskLimits
         limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
-        carry = (lambda now: (1.0, "preview: the stack runner's carry at 1x")) if preview else mainnet_carry
-        return dict(targets_path=hx.TARGETS, extras=no_extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
+        carry = (lambda now: (1.0, "preview: the stack runner's carry at 1x")) if preview else _renormed(mainnet_carry, cfg, path)
+        return dict(targets_path=path, extras=no_extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
                     net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=False, max_dd=cfg["max_dd"], max_day=cfg["max_day"])
     extras = (lambda now: dynamic.combo_extras(now)) if preview else mainnet_extras
-    carry = (lambda now: (dynamic.combo_shares(dynamic.allocate(now))[1], "preview: the testnet book's carry lever")) if preview else mainnet_carry
+    carry = (lambda now: (dynamic.combo_shares(dynamic.allocate(now))[1], "preview: the testnet book's carry lever")) if preview else _renormed(mainnet_carry, cfg, path)
     from ..desk.risk import RiskLimits
     limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
-    return dict(targets_path=se.TARGETS_N, extras=extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
+    return dict(targets_path=path, extras=extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
                 net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=False, max_dd=cfg["max_dd"], max_day=cfg["max_day"])
 
 
@@ -1576,6 +1675,45 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None, ex
     ex.private_post_exchange = only_orders           # the snake-case name is a second way in (review of lane E1)
     _guard_exchange_path(ex, check)
     return ex
+
+
+# Latency audit 2026-12-01 (stack_testnet's B4): the --loop keeps one exchange object for its process instead of building one, and reading
+# every market (load_markets), every five minutes. It is built by make_exchange, so it carries the same signer guard; it is kept only for the
+# same address and key and for EX_MAX_AGE_H (the market list is then read again), and dropped after any pass that raised. one_pass still
+# runs key_refusal and ccxt_refusal first at every pass and binds the pass's own arm record and close-only flag on it.
+EX_MAX_AGE_H = 1.0
+_EX: Dict[str, object] = {}                          # ex, address, key (a salted digest, never the key), built
+_EX_SALT = secrets.token_bytes(16)
+
+
+def drop_exchange() -> None:
+    """Forget the loop's exchange object, so the next pass builds one; its pooled connections are closed."""
+    ex = _EX.get("ex")
+    _EX.clear()
+    _fresh_connections(ex)
+
+
+def _fresh_connections(ex) -> None:
+    close = getattr(getattr(ex, "session", None), "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:                            # closing pooled sockets is housekeeping: never a reason to stop a pass
+            pass
+
+
+def shared_exchange(addr: str, key: str, factory: Optional[Callable] = None) -> Tuple[object, str]:
+    """(the loop's exchange object for this account and key, "built" or "reused")."""
+    digest = hmac.new(_EX_SALT, key.encode("utf-8"), hashlib.sha256).hexdigest()
+    ex = _EX.get("ex")
+    if (ex is not None and _EX.get("address") == addr.lower() and hmac.compare_digest(str(_EX.get("key")), digest)
+            and abs(time.time() - float(_EX["built"])) < EX_MAX_AGE_H * 3600):
+        _fresh_connections(ex)                       # no pass starts on a socket that sat idle since the last one
+        return ex, "reused"
+    drop_exchange()
+    ex = (factory or make_exchange)(addr, key)
+    _EX.update(ex=ex, address=addr.lower(), key=digest, built=time.time())
+    return ex, "built"
 
 
 def _guard_exchange_path(ex, check: Callable[[dict], None]) -> None:
@@ -1934,6 +2072,12 @@ class MainnetVenue(Venue):
             self.lev_warm, self._lev_cache = w, None     # the file changed: leverage()'s own write must start from it, not from a stale copy
 
     def submit(self, o: Order) -> Fill:
+        p = self._prepare(o)
+        return p if isinstance(p, Fill) else self._send(p)
+
+    def _prepare(self, o: Order):
+        """submit's checks, in submit's order, up to and including the order's durable line in SENT: the Fill of an order that does not
+        go, or (order, symbol, client id, amount, price, slippage, recorded) for _send or a batch."""
         require_mainnet(self.ex)
         if not armed() and not self.dry:
             return Fill(o.coin, False, error="not armed")
@@ -2008,25 +2152,131 @@ class MainnetVenue(Venue):
             except OSError:                          # disk full, a file held open: an opening order is refused; a close still goes, as a
                 if not o.reduce_only:                # trip's or a FLATTEN's close matters more than a false HALT later
                     raise
+        except Exception as e:                       # ccxt raises many types; none may stop the other orders
+            return self._failed(o, e, cid, recorded)
+        return o, sym, cid, amount, price, slippage, recorded
+
+    def _failed(self, o: Order, e: Exception, cid, recorded: bool) -> Fill:
+        if ":" in o.coin and not o.reduce_only and refused_by_exchange(e):
+            _builder_off(o.coin, e)
+        if recorded and refused_by_exchange(e):      # the exchange said no: closed. Anything else (a timeout) stays open for reconcile
+            inflight.record_close(SENT, cid, inflight.REJECT, detail=f"{type(e).__name__}: {str(e)[:120]}")
+        return Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
+
+    def _send(self, p) -> Fill:
+        """One prepared order on its own, as submit always sent it."""
+        o, sym, cid, amount, price, slippage, recorded = p
+        try:
             r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
                                      {"reduceOnly": o.reduce_only, "clientOrderId": cid, "slippage": slippage})
         except Exception as e:                       # ccxt raises many types; none may stop the other orders
-            if ":" in o.coin and not o.reduce_only and refused_by_exchange(e):
-                _builder_off(o.coin, e)
-            if recorded and refused_by_exchange(e):  # the exchange said no: closed. Anything else (a timeout) stays open for reconcile
-                inflight.record_close(SENT, cid, inflight.REJECT, detail=f"{type(e).__name__}: {str(e)[:120]}")
-            return Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
+            return self._failed(o, e, cid, recorded)
         if recorded:                                 # never raises; an answer that establishes nothing leaves the record open
             inflight.record_close(SENT, cid, inflight.outcome_of(r))
+        return self._filled(o, r.get("filled"), r.get("average"))
+
+    def _filled(self, o: Order, filled, avg) -> Fill:
         try:
-            filled = _finite_dec(r.get("filled"), "filled quantity")
-            avg = _finite_dec(r.get("average"), "average fill price")
+            filled, avg = _finite_dec(filled, "filled quantity"), _finite_dec(avg, "average fill price")
             ok = float(filled) > 0 and float(avg) > 0
         except RuntimeError:
             ok = False
         if ok and o.coin == hx.HEDGE_COIN:
             self._hype_sent += o.side * filled
         return Fill(o.coin, True, float(filled), float(avg)) if ok else Fill(o.coin, False, error="unconfirmed fill: reconcile before retry")
+
+    # ------------------------------------------------------------------ opt-in: a pass's orders in one signed action (execution.send_batch)
+    # config mainnet_batch_orders (off: every order through submit, exactly as before). Each order still gets every check of submit, one at a
+    # time and in order (_prepare: arming, HALT, close-only, partial read, fresh mid, openable, naked short, MARGIN_MAX, minimum, price band,
+    # lookup_first) and its fsync'd SENT line before its action goes. Reductions go first, in actions of their own, so a close never shares an
+    # action with an opening or waits on one; at most BATCH_MAX orders and one order a market an action, and a group is sent before an order
+    # in a market it holds is prepared, so lookup_first sees the earlier order's record. The signer's own checks still run on every action.
+    def batches(self) -> bool:
+        return not self.dry and switch_on("mainnet_batch_orders")
+
+    def submit_many(self, orders: Sequence[Order]) -> List[Fill]:
+        orders = list(orders)
+        if len(orders) < 2 or not self.batches():
+            return [self.submit(o) for o in orders]
+        out: List[Optional[Fill]] = [None] * len(orders)
+        for reducing in (True, False):
+            group: list = []
+            for i, o in enumerate(orders):
+                if bool(o.reduce_only) is not reducing:
+                    continue
+                if len(group) >= BATCH_MAX or any(q[0].coin == o.coin for _, q in group):
+                    self._send_group(group, out, reducing)
+                    group = []
+                p = self._prepare(o)
+                if isinstance(p, Fill):
+                    out[i] = p
+                else:
+                    group.append((i, p))
+            self._send_group(group, out, reducing)
+        return out
+
+    def _send_group(self, group: list, out: list, reducing: bool) -> None:
+        if len(group) < 2:                           # one order: its own send, as submit
+            for i, p in group:
+                out[i] = self._send(p)
+            return
+        refused: list = []
+
+        def guard() -> None:                         # just before the action is signed: the signer's arm checks, and HALT for openings
+            try:
+                require_mainnet(self.ex)
+                cur = armed()
+                if not cur or armed_elsewhere(cur):
+                    raise RuntimeError("refusing: mainnet is not armed on this machine")
+                bound = _arm_token(getattr(self.ex, "_apex_expected_arm", None))
+                if bound is not None and _arm_token(cur) != bound:
+                    raise RuntimeError("refusing: mainnet arm record changed mid-pass")
+                if not reducing and (HALT.exists() or self.close_only):
+                    raise RuntimeError("halted: HALT refuses opening orders, reductions only")
+            except Exception as e:
+                refused.append(e)
+                raise
+        legs = [BatchLeg(Order(o.coin, o.side, amount, o.reduce_only, o.mid, cid), sym, amount, price, slippage)
+                for _, (o, sym, cid, amount, price, slippage, _r) in group]
+        try:
+            res = send_batch(self.ex, legs, guard, lambda body: info(body, self._post), self.address)
+        except Exception as e:                       # the guard refused (nothing signed or sent), or the outcome is not known
+            for i, (o, _s, cid, *_x, recorded) in group:
+                if refused and recorded:
+                    inflight.record_close(SENT, cid, inflight.UNSENT, detail=f"{type(e).__name__}: {str(e)[:120]}")
+                out[i] = Fill(o.coin, False, error=str(e)[:200] if refused else f"unconfirmed fill: reconcile before retry: {type(e).__name__}: {str(e)[:160]}")
+            return
+        for (i, p), r in zip(group, res):
+            out[i] = self._settle(p, r)
+
+    def _settle(self, p, r) -> Fill:
+        """One batch leg's result, closed in SENT as submit closes its own: filled, refused, or left open for reconcile."""
+        o, cid, recorded = p[0], p[2], p[6]
+        if r.state == LEG_UNSENT:                    # provably never reached the book
+            if recorded:
+                inflight.record_close(SENT, cid, inflight.UNSENT, via=r.via, detail=r.error[:120])
+            if r.via != "unbuilt" and not o.reduce_only:     # an opening whose action expired unanswered is priced again next pass
+                return Fill(o.coin, False, error=f"{STALE_SKIP}: its batch never reached the book; priced again next pass")
+            try:                                     # its own send, under its id, with a new open record first
+                record_sent(cid, order={"coin": o.coin, "side": o.side, "qty": p[3], "pass": getattr(self, "pass_id", None)})
+                p = p[:6] + (True,)
+            except OSError as e:
+                if not o.reduce_only:
+                    return Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
+                p = p[:6] + (False,)
+            return self._send(p)
+        if r.state == LEG_REFUSED:
+            if recorded:
+                inflight.record_close(SENT, cid, inflight.REJECT, via=r.via, detail=r.error[:120])
+            if ":" in o.coin and not o.reduce_only:
+                _builder_off(o.coin, RuntimeError(r.error))
+            return Fill(o.coin, False, error=f"venue refused: {r.error[:200]}")
+        f = self._filled(o, r.filled, r.avg) if r.state == LEG_FILLED else None
+        if f is not None and f.ok:
+            if recorded:
+                inflight.record_close(SENT, cid, inflight.FILL, via=r.via)
+            return f
+        return Fill(o.coin, False, error="unconfirmed fill: reconcile before retry" + (f" ({r.error[:160]})" if r.error else ""))
 
 
 TRANSIENT_WORDS = inflight.TRANSIENT_WORDS
@@ -2043,25 +2293,17 @@ def _coin_key(coin) -> str:
     return c.upper()
 
 
-def lookup_first(coin: str, cid: str, reduce_only: bool, sent: Optional[Path] = None) -> str:
-    """Lookup first, never blindly resend: why an order must not go ("" when it may), from one read of SENT itself (not sent_ids or
-    inflight.read, which skip what they cannot read) and, only when needed, the reconcile.json beside it. Nothing is sent or written.
-    An id already in SENT never goes again, opening or close: the venue may hold its fill. A new opening is refused while its coin has
-    an order with no terminal outcome (none, or REST: still on the book) in SENT or in reconcile.json's "resolved" (reconcile never
-    writes SENT): an opening that timed out is not followed by a second one under a new id (the next hour, a limit pass, a
-    CYCLE_ID_SUFFIX id) until reconcile has said what became of it. A SENT that cannot be read, or with a line that does not parse (a
-    torn write, NUL bytes, an open line with no id or coin), refuses every opening: a record it hid could be the coin's. A reduction is
-    never held by another order's record or by a damaged file: a trip's or a FLATTEN's close under a new id always goes."""
-    from .reconcile import FILE
-    path = SENT if sent is None else Path(sent)
-    hold = f"unresolved order on {coin}: reconcile before retry"
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:                        # nothing sent from this machine yet
-        return ""
-    except OSError as e:                             # locked by another program, not a file: an opening waits, a close goes
-        return "" if reduce_only else f"{hold} (SENT unreadable: {type(e).__name__})"
-    ids, recs, corrupt = set(), {}, "�" in text     # bytes that are not UTF-8: some line is damaged
+# Latency audit 2026-12-01: lookup_first parsed the whole of SENT before every order (a week of lines, again for each order of a pass). The
+# parse is kept per file and only the lines appended since are read: a fold over the lines in file order, so the answer is the one a whole
+# read gives. The file is read whole again when it is another file (device, inode), shrank, changed its time at the same size, or no longer
+# has the kept first and last _SENT_CHECK bytes before the kept end (rewritten in place). A last line with no end yet is never kept.
+_SENT_CHECK = 4096
+_SENT_INDEX: Dict[str, dict] = {}
+
+
+def _sent_fold(text: str, ids: set, recs: dict) -> bool:
+    """SENT's lines folded into ids and recs (id -> [coin, outcome]), in file order. True when a line is damaged."""
+    corrupt = "�" in text                       # bytes that are not UTF-8: some line is damaged
     for ln in text.splitlines():
         if not ln.strip():
             continue
@@ -2083,6 +2325,60 @@ def lookup_first(coin: str, cid: str, reduce_only: bool, sent: Optional[Path] = 
             recs[c] = [_coin_key(j["coin"]), None]
         elif ev == inflight.CLOSE and c in recs:
             recs[c][1] = j.get("outcome")
+    return corrupt
+
+
+def _sent_index(path: Path) -> Tuple[set, dict, bool]:
+    """(ids, records, corrupt) as one whole read of SENT gives them. Raises OSError (FileNotFoundError: no file) as that read did."""
+    key = os.path.normcase(os.path.abspath(path))
+    with Path(path).open("rb") as f:
+        st, k = os.fstat(f.fileno()), _SENT_INDEX.get(key)
+        if k is not None:
+            off = k["off"]
+            ok = (k["dev"], k["ino"]) == (st.st_dev, st.st_ino) and (st.st_size > off or (st.st_size == off and st.st_mtime_ns == k["mtime"]))
+            if ok:
+                f.seek(0)
+                head = f.read(min(off, _SENT_CHECK))
+                f.seek(max(0, off - _SENT_CHECK))
+                ok = head == k["head"] and f.read(min(off, _SENT_CHECK)) == k["tail"]
+            if not ok:
+                k = None
+        if k is None:
+            k = {"dev": st.st_dev, "ino": st.st_ino, "off": 0, "head": b"", "tail": b"", "ids": set(), "recs": {}, "corrupt": False}
+        f.seek(k["off"])
+        new = f.read()
+        k["mtime"] = os.fstat(f.fileno()).st_mtime_ns
+    cut = new.rfind(b"\n") + 1                       # whole lines only are kept; a torn last line is read again next time
+    if cut:
+        bad = _sent_fold(new[:cut].decode("utf-8", errors="replace"), k["ids"], k["recs"])
+        k["corrupt"] = k["corrupt"] or bad
+        k["head"], k["tail"] = (k["head"] + new[:cut])[:_SENT_CHECK], (k["tail"] + new[:cut])[-_SENT_CHECK:]
+        k["off"] += cut
+    _SENT_INDEX[key] = k
+    if cut == len(new):
+        return k["ids"], k["recs"], k["corrupt"]
+    ids, recs = set(k["ids"]), {c: list(r) for c, r in k["recs"].items()}
+    return ids, recs, _sent_fold(new[cut:].decode("utf-8", errors="replace"), ids, recs) or k["corrupt"]
+
+
+def lookup_first(coin: str, cid: str, reduce_only: bool, sent: Optional[Path] = None) -> str:
+    """Lookup first, never blindly resend: why an order must not go ("" when it may), from one read of SENT itself (not sent_ids or
+    inflight.read, which skip what they cannot read) and, only when needed, the reconcile.json beside it. Nothing is sent or written.
+    An id already in SENT never goes again, opening or close: the venue may hold its fill. A new opening is refused while its coin has
+    an order with no terminal outcome (none, or REST: still on the book) in SENT or in reconcile.json's "resolved" (reconcile never
+    writes SENT): an opening that timed out is not followed by a second one under a new id (the next hour, a limit pass, a
+    CYCLE_ID_SUFFIX id) until reconcile has said what became of it. A SENT that cannot be read, or with a line that does not parse (a
+    torn write, NUL bytes, an open line with no id or coin), refuses every opening: a record it hid could be the coin's. A reduction is
+    never held by another order's record or by a damaged file: a trip's or a FLATTEN's close under a new id always goes."""
+    from .reconcile import FILE
+    path = SENT if sent is None else Path(sent)
+    hold = f"unresolved order on {coin}: reconcile before retry"
+    try:
+        ids, recs, corrupt = _sent_index(path)
+    except FileNotFoundError:                        # nothing sent from this machine yet
+        return ""
+    except OSError as e:                             # locked by another program, not a file: an opening waits, a close goes
+        return "" if reduce_only else f"{hold} (SENT unreadable: {type(e).__name__})"
     if str(cid).strip().lower() in ids:
         return DUPLICATE_SKIP
     if reduce_only:
@@ -2325,9 +2621,10 @@ def spot_leg(venue, mode: Optional[str], state: Path = BOOK):
     return MainnetSpot(venue, state) if spot_on() and mode == UNIFIED else NoSpot(state)
 
 
-def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, post: Callable = requests.post, exchange=None) -> dict:
+def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, post: Callable = requests.post, exchange=None,
+             reuse_exchange: bool = False) -> dict:
     """One pass of the armed loop. "full" in the result is True when the book's full pass ran (not the limits alone): main() counts the
-    hour's full pass done only then.
+    hour's full pass done only then. reuse_exchange: the loop's passes share one exchange object (shared_exchange); main() alone sets it.
     HALT: no opening order is sent; the limits are still checked every pass and a trip's or a FLATTEN's closing orders still go (review,
     2026-11-18: under HALT nothing ran, so a 10 % fall went unflattened). FLATTEN goes before HALT. Under HALT alone the stops on the
     exchange are left as they rest; under HALT with a FLATTEN or a trip they are cancelled before the book is closed and synced after it
@@ -2458,11 +2755,11 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         if why:
             del key
             return {"status": "held", "reason": f"untested ccxt: {why}"}
-    ex = exchange if exchange is not None else make_exchange(addr, key)
+    ex = exchange if exchange is not None else (shared_exchange(addr, key)[0] if reuse_exchange else make_exchange(addr, key))
     try:
         setattr(ex, "_apex_expected_arm", a)
-        if cap_mismatch_reason:
-            setattr(ex, "_apex_close_only", True)
+        if cap_mismatch_reason or exchange is None:  # set at every pass: a kept object never carries an earlier pass's flag
+            setattr(ex, "_apex_close_only", bool(cap_mismatch_reason))
     except (AttributeError, TypeError):
         pass
     del key
@@ -3431,7 +3728,7 @@ def main(argv=None) -> int:
         now = pd.Timestamp.now(tz="UTC")
         full = full_due(now)                         # the first look at or after :25 with no full pass yet this hour
         try:
-            r = one_pass(limits_only=not full, post=http_keepalive.post)     # the loop's public reads on one kept-alive connection; orders go through ccxt as before
+            r = one_pass(limits_only=not full, post=http_keepalive.post, reuse_exchange=True)     # public reads kept alive; one exchange object kept
             print(now.isoformat(), json.dumps({k: r.get(k) for k in ("status", "trigger", "failed", "equity", "reason", "timing", "halt")}, default=str), flush=True)
             if full and r.get("full"):                # held, or limits only (an unhealthy twin, HALT): the next look tries the full pass again
                 mark_full(now)
@@ -3440,6 +3737,7 @@ def main(argv=None) -> int:
                 flush_outbox()                       # the DISARMED notice: one more try before the loop ends; the hourly tick retries after
                 return 1
         except Exception as e:                       # one bad pass must not end the loop
+            drop_exchange()                          # and the next pass builds its exchange, and reads the markets, again
             print(now.isoformat(), f"pass failed: {type(e).__name__}: {str(e)[:300]}", flush=True)
             _tell_once("pass_failed", type(e).__name__, f"APEX MAINNET: a pass failed ({type(e).__name__}) and the loop tries again in {WATCH_MIN} "
                        "minutes; it may have stopped after some orders went: check the account on app.hyperliquid.xyz.")
