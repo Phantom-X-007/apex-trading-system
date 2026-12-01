@@ -2734,7 +2734,9 @@ class MainnetSpot:
             r = v.ex.create_order(sym, "market", "buy" if side > 0 else "sell", amount, float(v.ex.price_to_precision(sym, float(px_d))),
                                   {"clientOrderId": cid, "slippage": MAX_SLIPPAGE})
         except Exception as e:                       # ccxt raises many types; a failed spot order must not stop the cycle's checks
-            v._drop_if_stale_markets(e)
+            drop = getattr(v, "_drop_if_stale_markets", None)
+            if callable(drop):
+                drop(e)
             if recorded and refused_by_exchange(e):
                 inflight.record_close(SENT, cid, inflight.REJECT, detail=f"{type(e).__name__}: {str(e)[:120]}")
             return False, f"{type(e).__name__}: {str(e)[:200]}"

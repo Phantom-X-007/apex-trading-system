@@ -427,8 +427,8 @@ class PairExecutor:
         try:
             raw = armed_p.read_bytes()
             armed = gate.parse_armed(raw, self.grant.host, self.wall_ms())
-        except (OSError, gate.GateRefused) as e:
-            why = str(e) if isinstance(e, gate.GateRefused) else f"ARMED unreadable: {type(e).__name__}"
+        except Exception as e:
+            why = str(e) if isinstance(e, gate.GateRefused) else f"ARMED verification failed: {type(e).__name__}"
             self._demote_reduce_only(why, rep)
             return
         if self.cfg.total_cap_usdc > armed["cap_usdc"] or self.cfg.pair_cap_usdc > armed["pair_cap_usdc"]:
