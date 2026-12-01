@@ -17,6 +17,9 @@ COMPOSE = Path("deploy/compose.yml")
 TODAY = {"owner", "recorder", "tick", "watch", "outcome-trades", "outcome-books", "quiet-alert"}   # the one-shot owner step and the six services
 PROFILED = {"mainnet": "python -m deploy.mainnet_start", "app": "python -m apex.app", "twin": "python -m apex.live.twin_exec --paper --loop",
             "fullrate": "python -m apex.fullrate --loop"}
+# Wave 44-B: four more opt-in services, service -> its one profile (the full rules are in tests/test_wave44b_telegram_11bot_and_deploy_profiles.py)
+OPT_IN_44B = {"frontier-refresh": "frontier-refresh", "telegram-killswitch": "telegram-killswitch", "fleet-supervisor": "fleet",
+              "caddy-terminal": "commercial-terminal"}
 SHARED = ["../data:/app/data", "../state:/app/state", "../logs:/app/logs", "../reports:/app/reports"]
 NOW = pd.Timestamp("2026-11-17T12:00:00+00:00")
 
@@ -57,7 +60,8 @@ def write_armed(guard, at: pd.Timestamp) -> dict:
 def test_no_profile_starts_exactly_todays_services_and_every_new_one_is_behind_its_own_profile():
     s = services()
     assert {n for n, c in s.items() if not c.get("profiles")} == TODAY
-    assert set(s) == TODAY | set(PROFILED)
+    assert set(s) == TODAY | set(PROFILED) | set(OPT_IN_44B)
+    assert all(s[n]["profiles"] == [p] for n, p in OPT_IN_44B.items())            # Wave 44-B: each of its four has one explicit profile and never starts by default
     for name, command in PROFILED.items():
         c = s[name]
         assert c["profiles"] == [name] and c["command"] == command
@@ -89,7 +93,10 @@ def test_no_service_publishes_a_port_and_the_app_stays_on_loopback():
     s = services()
     assert not any("ports" in c or "expose" in c for c in s.values())
     assert s["app"]["network_mode"] == "host"                                      # the app binds 127.0.0.1 itself (apex/app/server.py)
-    assert [n for n, c in s.items() if "network_mode" in c] == ["app"]
+    # Wave 44-B: the commercial edge is the one other service on the host's network, because that is the only way to reach the app's loopback
+    # listener; it binds 80/443 itself (profile commercial-terminal, never by default) and mounts no APEX state.
+    assert sorted(n for n, c in s.items() if "network_mode" in c) == ["app", "caddy-terminal"]
+    assert s["caddy-terminal"]["network_mode"] == "host" and s["caddy-terminal"]["profiles"] == ["commercial-terminal"]
     assert "HL_" not in json.dumps(s["app"])
 
 
@@ -166,7 +173,7 @@ def test_every_continuous_service_has_a_healthcheck_and_reports_are_mounted():
     for name, c in s.items():
         if name not in ("owner", "mainnet"):
             assert c["healthcheck"]["interval"] and c["healthcheck"]["retries"], name
-        if name != "app":
+        if name not in ("app", "telegram-killswitch", "fleet-supervisor", "caddy-terminal"):   # Wave 44-B: these write no report, so they mount none
             assert "../reports:/app/reports" in c["volumes"], name
     assert "/app/reports" in s["owner"]["command"]
 

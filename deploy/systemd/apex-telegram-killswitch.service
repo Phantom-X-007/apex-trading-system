@@ -1,0 +1,73 @@
+# APEX Telegram kill switch (Audit A9, Wave 44-B). The owner's phone: /halt all, /halt <desk or bot>, /status. It never arms mainnet, never
+# places or cancels an order, never clears a HALT, and answers only the owner's chat id. It halts all 11 zero-capital bots (the fleet
+# supervisor's table, meme_jito_bot included) and the 10 desks by writing HALT files under state/paper.
+# Install:  sudo install -m 644 deploy/systemd/apex-telegram-killswitch.service /etc/systemd/system/
+#           sudo install -m 600 -o root -g root /dev/null /etc/apex/telegram.env && sudoedit /etc/apex/telegram.env
+#           sudo systemctl daemon-reload && sudo systemctl enable --now apex-telegram-killswitch
+# /etc/apex/telegram.env holds exactly two lines, typed on the server and never in the repo or in chat:
+#           APEX_TELEGRAM_BOT_TOKEN=<the bot's token from @BotFather>
+#           APEX_TELEGRAM_OWNER_CHAT_ID=<your numeric chat id, never 0 and never a wildcard>
+# Adjust paths / the interpreter with `sudo systemctl edit apex-telegram-killswitch` (a drop-in), never by editing this file.
+# The same bot in a container: `docker compose -f deploy/compose.yml --profile telegram-killswitch up -d telegram-killswitch`.
+[Unit]
+Description=APEX Telegram kill switch (owner phone: halt and status only, never arms, never orders)
+Documentation=file:///home/apex/apex-trading-system/deploy/README_VPS_FLEET.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=apex
+Group=apex
+WorkingDirectory=/home/apex/apex-trading-system
+ExecStart=/home/apex/apex-trading-system/.venv/bin/python -m apex.telegram_killswitch_bot --run --root /home/apex/apex-trading-system
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Root-owned, mode 600: the bot token and the owner chat id. The leading '-' keeps a missing file from failing the unit at load;
+# the bot then exits 2 with MISSING_BOT_TOKEN, a deliberate stop that is not restarted.
+EnvironmentFile=-/etc/apex/telegram.env
+
+# Restart only after a crash. Exit 2 is a refused configuration (no token, bad chat id, bad interval).
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=2
+TimeoutStopSec=15
+KillSignal=SIGTERM
+
+# Hardening. state/ is the only writable path (HALT files, replay guard, heartbeat live in state/paper) and state/mainnet inside it is
+# read-only again on top, so a phone command can never forge or touch ARMED (Audit Y07 / H-03). A leading '-' ignores a folder that does not exist yet.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/apex/apex-trading-system/state
+ReadOnlyPaths=-/home/apex/apex-trading-system/state/mainnet
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+# Left off on purpose: a kill switch that cannot start because an interpreter or TLS library maps writable+executable memory is worse than the hardening gained.
+MemoryDenyWriteExecute=no
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+LimitNOFILE=4096
+TasksMax=64
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=apex-telegram-killswitch
+
+[Install]
+WantedBy=multi-user.target
