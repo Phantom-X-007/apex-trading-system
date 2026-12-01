@@ -21,6 +21,7 @@ import {
   MC_Q64_ONE,
   MULTICHAIN_AMM_CONTRACT,
   getDeepBookKernelStatus,
+  loadDeepBookNativeKernel,
   prescreenDeepBookCandidate,
   quoteDeepBookV3Clob,
   registerDeepBookNativeKernel,
@@ -493,10 +494,12 @@ test('BENCHMARK: GraphQL fast-poll reduces 6-candidate scan to <= 2 RTT waves (~
 // 5. DeepBook V3 lot_size / min_size Pre-Screening & Optional N-API Rust Hook
 // =============================================================================
 
-test('DeepBook V3 exact BigInt pre-screen catches lot_size/min_size aborts with 0 devInspect RTTs and supports N-API hook stub', async (t) => {
-  t.after(() => unregisterDeepBookNativeKernel());
+test('DeepBook V3 exact BigInt pre-screen catches lot_size/min_size aborts with 0 devInspect RTTs and supports N-API hook auto-load', async (t) => {
+  t.after(async () => {
+    await loadDeepBookNativeKernel({ env: process.env, force: true });
+  });
 
-  // 1. Exact BigInt book walk + lot_size floor + min_size abort checks
+  // 1. Exact BigInt book walk + lot_size floor + min_size abort checks (verify both active auto-loaded kernel and JS twin)
   const validPool = {
     levels: [
       [MC_Q64_ONE * 2n, 10_000n],
@@ -507,12 +510,33 @@ test('DeepBook V3 exact BigInt pre-screen catches lot_size/min_size aborts with 
     lotSize: 1_000n,
     minSize: 2_000n,
   };
+  const initialStatus = getDeepBookKernelStatus();
+  const qAuto = quoteDeepBookV3Clob(10_000n, validPool);
+  assert.equal(qAuto.ok, true);
+  assert.equal(qAuto.kernel, initialStatus.nativeLoaded ? 'rust_napi' : 'js_bigint');
+  assert.ok(qAuto.amountOut > 0n);
+  assert.equal(qAuto.baseFilledTotal % 1_000n, 0n);
+
+  // Switch explicitly to JS twin via APEX_NAPI_DISABLE=1 & APEX_RUST_CORE=0 and verify bit-exact parity!
+  const disabledStatus = await loadDeepBookNativeKernel({ env: { APEX_NAPI_DISABLE: '1' }, force: true });
+  assert.equal(disabledStatus.activeKernel, 'js_bigint');
+  assert.equal(disabledStatus.nativeLoaded, false);
+  const offStatus = await loadDeepBookNativeKernel({ env: { APEX_RUST_CORE: '0' }, force: true });
+  assert.equal(offStatus.activeKernel, 'js_bigint');
+
   const q = quoteDeepBookV3Clob(10_000n, validPool);
   assert.equal(q.ok, true);
   assert.equal(q.kernel, 'js_bigint');
-  assert.ok(q.amountOut > 0n);
-  assert.equal(q.baseFilledTotal % 1_000n, 0n);
+  assert.equal(q.amountInUsed, qAuto.amountInUsed);
+  assert.equal(q.fee, qAuto.fee);
+  assert.equal(q.amountOut, qAuto.amountOut);
+  assert.equal(q.levelsUsed, qAuto.levelsUsed);
+  assert.equal(q.lastPriceQ64, qAuto.lastPriceQ64);
+  assert.equal(q.baseFilledTotal, qAuto.baseFilledTotal);
+  assert.equal(q.bookExhausted, qAuto.bookExhausted);
 
+  // Re-enable auto-load and confirm abort codes match bit-for-bit across native and JS twin
+  await loadDeepBookNativeKernel({ env: process.env, force: true });
   // Below min_size -> deterministic DEEPBOOK_BELOW_MIN_SIZE abort
   assert.throws(() => quoteDeepBookV3Clob(1_500n, validPool), (err) => err instanceof DeepBookV3Error && err.code === 'DEEPBOOK_BELOW_MIN_SIZE');
 
@@ -575,8 +599,17 @@ test('DeepBook V3 exact BigInt pre-screen catches lot_size/min_size aborts with 
   assert.equal(rep.simulated, 1, 'only 1 of 3 candidates reached devInspect!');
   assert.equal(rep.profitable, 1);
 
-  // 3. Optional N-API Rust kernel hook stub (contract verification + dispatch + unregister)
+  // 3. Optional N-API Rust kernel hook registration (contract verification + nativeLoaded guard + dispatch + unregister)
+  unregisterDeepBookNativeKernel();
   assert.equal(getDeepBookKernelStatus().activeKernel, 'js_bigint');
+  assert.throws(
+    () => registerDeepBookNativeKernel({
+      nativeLoaded: false,
+      multichain_amm_contract: () => MULTICHAIN_AMM_CONTRACT,
+      mc_sui_deepbook_clob_quote: () => ({ amount_in_used: 0n, fee: 0n, amount_out: 0n, levels_used: 0n, last_price_q64: 0n, exhausted: false }),
+    }),
+    (err) => err instanceof DeepBookV3Error && err.code === 'NATIVE_KERNEL_UNLOADED',
+  );
   assert.throws(
     () => registerDeepBookNativeKernel({
       multichain_amm_contract: () => 'multichain_amm/999;BAD',
@@ -587,12 +620,21 @@ test('DeepBook V3 exact BigInt pre-screen catches lot_size/min_size aborts with 
 
   let nativeCalls = 0;
   const reg = registerDeepBookNativeKernel({
+    nativeLoaded: true,
     multichain_amm_contract: () => MULTICHAIN_AMM_CONTRACT,
-    mc_sui_deepbook_clob_quote: (amt, poolTuple) => {
+    mc_sui_deepbook_clob_quote: (amt, poolObj) => {
       nativeCalls += 1;
       assert.equal(amt, 10_000n);
-      assert.equal(poolTuple[3], 1_000n); // lotSize
-      return [10_000n, 5n, 19_990n, 1, MC_Q64_ONE * 2n, false];
+      assert.equal(poolObj.lot_size, 1_000n);
+      assert.equal(poolObj.sell_base, true);
+      return {
+        amount_in_used: 10_000n,
+        fee: 5n,
+        amount_out: 19_990n,
+        levels_used: 1n,
+        last_price_q64: MC_Q64_ONE * 2n,
+        exhausted: false,
+      };
     },
   });
   assert.equal(reg.registered, true);
@@ -601,6 +643,7 @@ test('DeepBook V3 exact BigInt pre-screen catches lot_size/min_size aborts with 
   assert.equal(nativeCalls, 1);
   assert.equal(nativeQuote.kernel, 'rust_napi');
   assert.equal(nativeQuote.amountOut, 19_990n);
+  assert.equal(nativeQuote.baseFilledTotal, 9_995n);
 
   unregisterDeepBookNativeKernel();
   assert.equal(getDeepBookKernelStatus().activeKernel, 'js_bigint');

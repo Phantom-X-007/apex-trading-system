@@ -28,6 +28,7 @@ import { enforceDisarmedMode, errText } from "./sol_rpc_safety.mjs";
 
 export const NATIVE_SPEED_SCHEMA = "apex.sol_jito.native_speed_kernels.v1";
 export const NATIVE_ADDON_SPECIFIERS = Object.freeze(["../rust/apex-napi/index.mjs"]);
+export const NATIVE_DISABLE_SWITCH = "APEX_NAPI_DISABLE";
 export const RUST_CORE_SWITCH = "APEX_RUST_CORE";
 
 // ------------------------------------------------------------------------------------------------ integer ranges
@@ -654,6 +655,7 @@ export function resetNativeSpeedKernels() {
 
 /**
  * Tries the optional native addon once. Never throws for a missing / broken / stale addon: the twins keep deciding.
+ * Honors `APEX_NAPI_DISABLE=1` and `APEX_RUST_CORE=0`.
  * `importFn(urlHref)` is injectable for hermetic tests; `crossCheck` runs native and twin side by side.
  */
 export async function loadNativeSpeedKernels({
@@ -669,6 +671,10 @@ export async function loadNativeSpeedKernels({
   resetNativeSpeedKernels();
   registry.crossCheck = crossCheck === true;
   registry.loaded = true;
+  if (env?.[NATIVE_DISABLE_SWITCH] === "1") {
+    registry.reason = `disabled (${NATIVE_DISABLE_SWITCH}=1): exact JS twins decide`;
+    return nativeSpeedStatus();
+  }
   if (env?.[RUST_CORE_SWITCH] === "0") {
     registry.reason = `switched off (${RUST_CORE_SWITCH}=0): exact JS twins decide`;
     return nativeSpeedStatus();
@@ -701,6 +707,12 @@ export async function loadNativeSpeedKernels({
       registry.reason = `native addon failed to load (${errText(err, 120)}): exact JS twins decide`;
       continue;
     }
+    if (typeof importFn !== "function" ? mod?.nativeLoaded !== true : "nativeLoaded" in (mod ?? {}) && mod.nativeLoaded !== true) {
+      registry.module = mod;
+      registry.addon = spec;
+      registry.reason = `native addon not built (${String(mod?.loadReason ?? "unloaded")}): exact JS twins decide`;
+      break;
+    }
     registry.families.speed_stack = safeContract(mod, "speed_stack_contract") === speedStackContract();
     registry.families.solana_amm = safeContract(mod, "solana_amm_contract") === solanaAmmContract();
     for (const [name, family] of Object.entries(SPEED_KERNELS)) {
@@ -722,6 +734,7 @@ export function nativeSpeedStatus() {
   return {
     schema: NATIVE_SPEED_SCHEMA,
     source: registry.fns.size ? "native" : "js",
+    nativeLoaded: registry.fns.size > 0,
     loaded: registry.loaded,
     addon: registry.addon,
     reason: registry.reason,
@@ -735,11 +748,12 @@ export function nativeSpeedStatus() {
 
 const canon = (value) => JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? `${v}n` : v));
 
-function dispatch(name, nativeArgs, fromNative, twin) {
+function dispatch(name, buildNativeArgs, fromNative, twin) {
   const fn = registry.fns.get(name);
   if (fn) {
     let nativeRes;
     try {
+      const nativeArgs = typeof buildNativeArgs === "function" ? buildNativeArgs() : buildNativeArgs;
       nativeRes = fromNative(fn(...nativeArgs));
       registry.stats.nativeCalls += 1;
     } catch {
@@ -779,6 +793,87 @@ const tuple = (v, n) => {
   if (!Array.isArray(v) || v.length !== n) throw new TypeError(`native result must be a ${n}-tuple`);
   return v;
 };
+const isPlainObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+const cpmmNativePool = ([reserveIn, reserveOut, feeNum, feeDen, feeOnOutput, tInBps, tInMax, tOutBps, tOutMax]) => ({
+  reserve_in: reserveIn,
+  reserve_out: reserveOut,
+  fee_num: feeNum,
+  fee_den: feeDen,
+  fee_on_output: feeOnOutput,
+  transfer_fee_in_bps: tInBps,
+  transfer_fee_in_max: tInMax,
+  transfer_fee_out_bps: tOutBps,
+  transfer_fee_out_max: tOutMax,
+});
+
+const clmmNativePool = ([
+  sqrtPriceX64,
+  liquidity,
+  ticks,
+  aToB,
+  feePpm,
+  sqrtPriceLimitX64,
+  segmentFeePpm,
+  tInBps,
+  tInMax,
+  tOutBps,
+  tOutMax,
+]) => ({
+  sqrt_price_x64: sqrtPriceX64,
+  liquidity,
+  ticks,
+  a_to_b: aToB,
+  fee_ppm: feePpm,
+  sqrt_price_limit_x64: sqrtPriceLimitX64,
+  segment_fee_ppm: segmentFeePpm,
+  transfer_fee_in_bps: tInBps,
+  transfer_fee_in_max: tInMax,
+  transfer_fee_out_bps: tOutBps,
+  transfer_fee_out_max: tOutMax,
+});
+
+const dlmmNativePool = ([
+  activeId,
+  binStep,
+  bins,
+  swapForY,
+  clockUnixTs,
+  baseFactor,
+  filterPeriod,
+  decayPeriod,
+  reductionFactor,
+  variableFeeControl,
+  maxVolatilityAccumulator,
+  volatilityAccumulator,
+  volatilityReference,
+  indexReference,
+  lastUpdateTimestamp,
+  tInBps,
+  tInMax,
+  tOutBps,
+  tOutMax,
+]) => ({
+  active_id: activeId,
+  bin_step: binStep,
+  bins,
+  swap_for_y: swapForY,
+  clock_unix_ts: clockUnixTs,
+  base_factor: baseFactor,
+  filter_period: filterPeriod,
+  decay_period: decayPeriod,
+  reduction_factor: reductionFactor,
+  variable_fee_control: variableFeeControl,
+  max_volatility_accumulator: maxVolatilityAccumulator,
+  volatility_accumulator: volatilityAccumulator,
+  volatility_reference: volatilityReference,
+  index_reference: indexReference,
+  last_update_timestamp: lastUpdateTimestamp,
+  transfer_fee_in_bps: tInBps,
+  transfer_fee_in_max: tInMax,
+  transfer_fee_out_bps: tOutBps,
+  transfer_fee_out_max: tOutMax,
+});
 
 const cpmmObj = ([amountInPool, fee, amountOut, amountOutNet]) => ({ amountInPool, fee, amountOut, amountOutNet });
 const clmmObj = ([amountInPool, amountInUsed, fee, amountOut, amountOutNet, sqrtPriceEndX64, liquidityEnd, ticksCrossed, exhausted]) => ({
@@ -820,8 +915,18 @@ export function solanaCpmmQuote(amountIn, pool) {
   const p = normalizeCpmmPool(pool);
   return dispatch(
     "solana_cpmm_quote",
-    [amount, p],
-    (r) => cpmmObj(tuple(r, 4).map((v, i) => big(v, `cpmm[${i}]`))),
+    () => [amount, cpmmNativePool(p)],
+    (r) => {
+      if (isPlainObj(r)) {
+        return cpmmObj([
+          big(r.amount_in_pool, "cpmm.amount_in_pool"),
+          big(r.fee, "cpmm.fee"),
+          big(r.amount_out, "cpmm.amount_out"),
+          big(r.amount_out_net, "cpmm.amount_out_net"),
+        ]);
+      }
+      return cpmmObj(tuple(r, 4).map((v, i) => big(v, `cpmm[${i}]`)));
+    },
     () => {
       cpmmCheck(p);
       return cpmmObj(cpmmRun(amount, p));
@@ -835,8 +940,21 @@ export function solanaClmmQuote(amountIn, pool) {
   const p = normalizeClmmPool(pool);
   return dispatch(
     "solana_clmm_quote",
-    [amount, p],
+    () => [amount, clmmNativePool(p)],
     (r) => {
+      if (isPlainObj(r)) {
+        return clmmObj([
+          big(r.amount_in_pool, "clmm.amount_in_pool"),
+          big(r.amount_in_used, "clmm.amount_in_used"),
+          big(r.fee, "clmm.fee"),
+          big(r.amount_out, "clmm.amount_out"),
+          big(r.amount_out_net, "clmm.amount_out_net"),
+          big(r.sqrt_price_end_x64, "clmm.sqrt_price_end_x64"),
+          big(r.liquidity_end, "clmm.liquidity_end"),
+          num(r.ticks_crossed, "clmm.ticks_crossed"),
+          bool(r.exhausted, "clmm.exhausted"),
+        ]);
+      }
       const t = tuple(r, 9);
       return clmmObj([...t.slice(0, 7).map((v, i) => big(v, `clmm[${i}]`)), num(t[7], "ticksCrossed"), bool(t[8], "exhausted")]);
     },
@@ -853,8 +971,21 @@ export function solanaDlmmQuote(amountIn, pool) {
   const p = normalizeDlmmPool(pool);
   return dispatch(
     "solana_dlmm_quote",
-    [amount, p],
+    () => [amount, dlmmNativePool(p)],
     (r) => {
+      if (isPlainObj(r)) {
+        return dlmmObj([
+          big(r.amount_in_pool, "dlmm.amount_in_pool"),
+          big(r.amount_in_used, "dlmm.amount_in_used"),
+          big(r.fee, "dlmm.fee"),
+          big(r.amount_out, "dlmm.amount_out"),
+          big(r.amount_out_net, "dlmm.amount_out_net"),
+          num(r.active_id_end, "dlmm.active_id_end"),
+          num(r.bins_used, "dlmm.bins_used"),
+          bool(r.exhausted, "dlmm.exhausted"),
+          num(r.volatility_accumulator_end, "dlmm.volatility_accumulator_end"),
+        ]);
+      }
       const t = tuple(r, 9);
       return dlmmObj([
         ...t.slice(0, 5).map((v, i) => big(v, `dlmm[${i}]`)),
@@ -878,6 +1009,9 @@ export function solanaCyclePrescreen(hops) {
     "solana_cycle_prescreen",
     [rows],
     (r) => {
+      if (isPlainObj(r)) {
+        return { passed: bool(r.passed, "passed"), productQ64: big(r.product_q64, "product_q64") };
+      }
       const t = tuple(r, 2);
       return { passed: bool(t[0], "passed"), productQ64: big(t[1], "productQ64") };
     },
@@ -889,6 +1023,7 @@ export function solanaCyclePrescreen(hops) {
 }
 
 const HOP_BUILDERS = Object.freeze({ cpmm: normalizeCpmmPool, clmm: normalizeClmmPool, dlmm: normalizeDlmmPool });
+const HOP_NATIVE_ENCODERS = Object.freeze({ cpmm: cpmmNativePool, clmm: clmmNativePool, dlmm: dlmmNativePool });
 
 /** Kamino-style flash borrow in [borrowMin, borrowMax] maximising a 2-4 hop cycle's exact net (golden section + closed form). */
 export function solanaOptimalCycleBorrow({
@@ -905,18 +1040,33 @@ export function solanaOptimalCycleBorrow({
     }
     return [h.kind, HOP_BUILDERS[h.kind](h)];
   });
-  const args = [
-    canonHops,
-    int(flashFeeNum, "flashFeeNum", 0n, U64_MAX),
-    int(flashFeeDen, "flashFeeDen", 0n, U64_MAX),
-    int(flashReferralBps, "flashReferralBps", 0n, U16_MAX),
-    int(borrowMin, "borrowMin", 0n, U64_MAX),
-    int(borrowMax, "borrowMax", 0n, U64_MAX),
-  ];
+  const ffn = int(flashFeeNum, "flashFeeNum", 0n, U64_MAX);
+  const ffd = int(flashFeeDen, "flashFeeDen", 0n, U64_MAX);
+  const refBps = int(flashReferralBps, "flashReferralBps", 0n, U16_MAX);
+  const bMin = int(borrowMin, "borrowMin", 0n, U64_MAX);
+  const bMax = int(borrowMax, "borrowMax", 0n, U64_MAX);
+  const args = [canonHops, ffn, ffd, refBps, bMin, bMax];
   return dispatch(
     "solana_optimal_cycle_borrow",
-    args,
+    () => [
+      canonHops.map(([kind, p]) => ({ kind, ...HOP_NATIVE_ENCODERS[kind](p) })),
+      ffn,
+      ffd,
+      refBps,
+      bMin,
+      bMax,
+    ],
     (r) => {
+      if (isPlainObj(r)) {
+        return borrowObj([
+          big(r.borrow, "borrow"),
+          big(r.amount_out, "amount_out"),
+          big(r.flash_fee, "flash_fee"),
+          big(r.profit, "profit"),
+          num(r.evaluations, "evaluations"),
+          r.closed_form_borrow === null || r.closed_form_borrow === undefined ? null : big(r.closed_form_borrow, "closed_form_borrow"),
+        ]);
+      }
       const t = tuple(r, 6);
       return borrowObj([
         big(t[0], "borrow"),
@@ -961,6 +1111,10 @@ export function evalJitoEvLamports({
     "eval_jito_ev_lamports",
     vals,
     (r) => {
+      if (isPlainObj(r)) {
+        const net = big(r.net_lamports, "net_lamports");
+        return { passed: bool(r.passed, "passed"), netLamports: net, invalid: net === JITO_EV_INVALID };
+      }
       const t = tuple(r, 2);
       const net = big(t[1], "net");
       return { passed: bool(t[0], "passed"), netLamports: net, invalid: net === JITO_EV_INVALID };
@@ -971,4 +1125,14 @@ export function evalJitoEvLamports({
       return { passed: net > floor, netLamports: net, invalid: false };
     },
   );
+}
+
+// Best-effort fail-closed auto-load of `rust/apex-napi/index.mjs` at module init.
+// Only attempts when disarmed (`SOL_JITO_LIVE_ARMED` unset or "0") so CLI armed checks exit cleanly.
+if (!process.env.SOL_JITO_LIVE_ARMED || process.env.SOL_JITO_LIVE_ARMED === "0") {
+  try {
+    await loadNativeSpeedKernels({ env: process.env });
+  } catch {
+    resetNativeSpeedKernels();
+  }
 }

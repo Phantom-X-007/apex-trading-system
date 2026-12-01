@@ -21,7 +21,9 @@
  *
  * ZERO floating-point money math: 100% exact BigInt throughout.
  */
+import fs from "node:fs";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import {
   A_PRECISION,
   BPS,
@@ -81,6 +83,42 @@ const MAX_U128 = (1n << 128n) - 1n;
 export const DEFAULT_HYDRATION_CONCURRENCY = 6;
 export const MAX_HYDRATION_CONCURRENCY = 32;
 
+export const NATIVE_ADDON_SPECIFIERS = Object.freeze(["../rust/apex-napi/index.mjs"]);
+export const NATIVE_DISABLE_SWITCH = "APEX_NAPI_DISABLE";
+export const RUST_CORE_SWITCH = "APEX_RUST_CORE";
+export const MULTICHAIN_AMM_CONTRACT_VERSION = 2;
+export const MULTICHAIN_AMM_CONTRACT = [
+  `multichain_amm/${MULTICHAIN_AMM_CONTRACT_VERSION}`,
+  "MC_Q64_SHIFT=64",
+  "MC_Q96_SHIFT=96",
+  "MC_MIN_SQRT_PRICE_X96=4295128739",
+  "MC_MAX_SQRT_PRICE_X96=170141183460469231731687303715884105727",
+  "MC_FEE_PPM_DENOM=1000000",
+  "MC_MIN_COINS=2",
+  "MC_MAX_COINS=4",
+  "MC_CURVE_A_PRECISION=100",
+  "MC_CURVE_MAX_A_PRECISE=100000000",
+  "MC_CURVE_MAX_ITERATIONS=255",
+  "MC_CURVE_MAX_OFFPEG_MULTIPLIER_PPM=100000000",
+  "MC_WOOFI_SCALE=1000000000000000000",
+  "MC_WOOFI_FEE_RATE_DENOM=100000",
+  "MC_MAX_TICKS=1024",
+  "MC_MAX_LEVELS=1024",
+  "MC_MIN_HOPS=2",
+  "MC_MAX_HOPS=4",
+  "MC_GOLDEN_NUM=618033988749",
+  "MC_GOLDEN_DEN=1000000000000",
+  "MC_SEARCH_BRUTE_WIDTH=4",
+].join(";");
+
+const MC_FEE_PPM_DENOM = 1_000_000n;
+const MC_MIN_COINS = 2;
+const MC_MAX_COINS = 4;
+const MC_CURVE_A_PRECISION = 100n;
+const MC_CURVE_MAX_A_PRECISE = 100_000_000n;
+const MC_CURVE_MAX_ITERATIONS = 255;
+const MC_CURVE_MAX_OFFPEG_MULTIPLIER_PPM = 100_000_000n;
+
 function toNonNegBigIntOrNull(v) {
   if (typeof v === "bigint" && v >= 0n) return v;
   if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0) return BigInt(v);
@@ -88,86 +126,420 @@ function toNonNegBigIntOrNull(v) {
   return null;
 }
 
-/**
- * Optional Rust N-API `mc_curve_stableswap_quote` hook with automatic, fail-closed exact-BigInt JS fallback.
- *
- * Zero external npm dependencies: loads a local `.node` N-API binary via Node built-in `createRequire` ONLY
- * when `nativeAddon` is injected or `addonPath` / `STABLE_DEPEG_RUST_NAPI_PATH` is explicitly configured.
- * Whenever the native addon is absent, throws, inputs exceed u128, or output validation fails, falls back
- * transparently to exact BigInt JS `getDyDetailed`.
- */
-export function createCurveStableswapQuoteHook({ nativeAddon = null, addonPath = null, env = process.env } = {}) {
-  let addon = nativeAddon;
-  let loadError = null;
-  const resolvedPath = addonPath || String(env?.STABLE_DEPEG_RUST_NAPI_PATH || "").trim() || null;
-  if (!addon && resolvedPath) {
-    try {
-      const req = createRequire(import.meta.url);
-      addon = req(resolvedPath);
-    } catch (err) {
-      loadError = errText(err, 120);
-      addon = null;
+// -----------------------------------------------------------------------------
+// Bit-for-Bit JS BigInt Twin of `rust/apex-core/src/multichain_amm.rs::curve_stableswap_quote`
+// -----------------------------------------------------------------------------
+
+function curveTwinGetD(xp, aPrecise, maxIterations) {
+  const n = BigInt(xp.length);
+  const nPowN = xp.length === 2 ? 4n : xp.length === 3 ? 27n : 256n;
+  const ann = aPrecise * n;
+  let s = 0n;
+  for (const x of xp) {
+    s += x;
+    if (s > MAX_U128) throw new SafetyError("STABLESWAP_MATH_ERROR", "curve_get_d sum overflow");
+  }
+  let d = s;
+  const annSDiv = (ann * s) / MC_CURVE_A_PRECISION;
+  const annMinusAp = ann - MC_CURVE_A_PRECISION;
+  for (let iter = 1; iter <= maxIterations; iter += 1) {
+    let dP = d;
+    for (const x of xp) {
+      dP = (dP * d) / x;
+    }
+    dP = dP / nPowN;
+    const dPrev = d;
+    const num = (annSDiv + dP * n) * d;
+    const den = (d * annMinusAp) / MC_CURVE_A_PRECISION + dP * (n + 1n);
+    if (den <= 0n) throw new SafetyError("STABLESWAP_MATH_ERROR", "curve_get_d denominator non-positive");
+    d = num / den;
+    if (absBig(d - dPrev) <= 1n) {
+      if (d > MAX_U128) throw new SafetyError("STABLESWAP_MATH_ERROR", "curve_get_d overflow");
+      return { d, iterationsD: iter };
     }
   }
+  throw new SafetyError("STABLESWAP_NO_CONVERGENCE", "newton solver failed to converge within max_iterations");
+}
+
+function curveTwinGetY(i, j, xNew, xp, aPrecise, d, maxIterations) {
+  const n = BigInt(xp.length);
+  const ann = aPrecise * n;
+  let sPrime = 0n;
+  let c = d;
+  for (let k = 0; k < xp.length; k += 1) {
+    if (k === j) continue;
+    const xk = k === i ? xNew : xp[k];
+    sPrime += xk;
+    c = ceilDiv(c * d, xk * n);
+  }
+  c = ceilDiv(c * d * MC_CURVE_A_PRECISION, ann * n);
+  const b = sPrime + (d * MC_CURVE_A_PRECISION) / ann;
+  let y = d;
+  for (let iter = 1; iter <= maxIterations; iter += 1) {
+    const yPrev = y;
+    const den = 2n * y + b - d;
+    if (den <= 0n) throw new SafetyError("STABLESWAP_NO_CONVERGENCE", "curve_get_y denominator non-positive");
+    y = (y * y + c) / den;
+    if (absBig(y - yPrev) <= 1n) {
+      if (y > MAX_U128) throw new SafetyError("STABLESWAP_MATH_ERROR", "curve_get_y overflow");
+      return { y, iterationsY: iter };
+    }
+  }
+  throw new SafetyError("STABLESWAP_NO_CONVERGENCE", "newton solver failed to converge within max_iterations");
+}
+
+function curveTwinDynamicFeePpm(xpi, xpj, baseFeePpm, offpegMultPpm) {
+  if (offpegMultPpm <= MC_FEE_PPM_DENOM || baseFeePpm === 0n) return baseFeePpm;
+  const sum = xpi + xpj;
+  if (sum === 0n) return baseFeePpm;
+  const xps2 = sum * sum;
+  const term = (xpi * xpj * 4n * (offpegMultPpm - MC_FEE_PPM_DENOM)) / xps2;
+  const denom = term + MC_FEE_PPM_DENOM;
+  const dynFee = ceilDiv(offpegMultPpm * baseFeePpm, denom);
+  if (dynFee >= MC_FEE_PPM_DENOM) {
+    throw new SafetyError("INVALID_INPUT", "effective dynamic fee reaches or exceeds 100 %");
+  }
+  return dynFee;
+}
+
+/**
+ * Exact bit-for-bit JS BigInt twin of `rust/apex-napi::mc_curve_stableswap_quote`
+ * (`rust/apex-core/src/multichain_amm.rs::curve_stableswap_quote`).
+ */
+export function quoteCurveStableswapExactTwin(amountIn, pool) {
+  const amt = toNonNegBigIntOrNull(amountIn);
+  if (amt === null || amt > MAX_U128) throw new SafetyError("INVALID_INPUT", "amount_in must be u128");
+  if (!pool || typeof pool !== "object") throw new SafetyError("INVALID_INPUT", "Curve StableSwap pool must be an object");
+  const rawBalances = pool.balances;
+  if (!Array.isArray(rawBalances) || rawBalances.length < MC_MIN_COINS || rawBalances.length > MC_MAX_COINS) {
+    throw new SafetyError("INVALID_INPUT", "Curve StableSwap-NG requires 2 to 4 coins");
+  }
+  const n = rawBalances.length;
+  const balances = rawBalances.map((b, k) => {
+    const v = toNonNegBigIntOrNull(b);
+    if (v === null || v === 0n || v > MAX_U128) throw new SafetyError("INVALID_INPUT", `balances[${k}] must be positive u128`);
+    return v;
+  });
+  const rawMults = pool.precision_multipliers ?? balances.map(() => 1n);
+  if (!Array.isArray(rawMults) || rawMults.length !== n) {
+    throw new SafetyError("INVALID_INPUT", "precision_multipliers length must match balances length");
+  }
+  const mults = rawMults.map((m, k) => {
+    const v = toNonNegBigIntOrNull(m);
+    if (v === null || v === 0n || v > MAX_U128) throw new SafetyError("INVALID_INPUT", `precision_multipliers[${k}] must be positive u128`);
+    return v;
+  });
+  const coinIn = Number(toNonNegBigIntOrNull(pool.coin_in) ?? -1n);
+  const coinOut = Number(toNonNegBigIntOrNull(pool.coin_out) ?? -1n);
+  if (!Number.isInteger(coinIn) || !Number.isInteger(coinOut) || coinIn < 0 || coinIn >= n || coinOut < 0 || coinOut >= n || coinIn === coinOut) {
+    throw new SafetyError("INVALID_INPUT", "coin_in and coin_out must be distinct valid coin indices");
+  }
+  const aPrecise = toNonNegBigIntOrNull(pool.a_precise);
+  if (aPrecise === null || aPrecise === 0n || aPrecise > MC_CURVE_MAX_A_PRECISE || aPrecise * BigInt(n) < MC_CURVE_A_PRECISION) {
+    throw new SafetyError("INVALID_INPUT", "a_precise out of range");
+  }
+  const feePpm = toNonNegBigIntOrNull(pool.fee_ppm);
+  if (feePpm === null || feePpm >= MC_FEE_PPM_DENOM) throw new SafetyError("INVALID_INPUT", "fee_ppm must be below 1,000,000");
+  const offpegMultPpm = toNonNegBigIntOrNull(pool.offpeg_fee_multiplier_ppm ?? 0n);
+  if (offpegMultPpm === null || offpegMultPpm > MC_CURVE_MAX_OFFPEG_MULTIPLIER_PPM) {
+    throw new SafetyError("INVALID_INPUT", "offpeg_fee_multiplier_ppm exceeds maximum");
+  }
+  const maxIterations = Number(toNonNegBigIntOrNull(pool.max_iterations ?? MC_CURVE_MAX_ITERATIONS) ?? 0n);
+  if (!Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > MC_CURVE_MAX_ITERATIONS) {
+    throw new SafetyError("INVALID_INPUT", "max_iterations must be between 1 and 255");
+  }
+
+  const xp = balances.map((b, k) => {
+    const scaled = b * mults[k];
+    if (scaled > MAX_U128) throw new SafetyError("STABLESWAP_MATH_ERROR", "scaled balance overflow");
+    return scaled;
+  });
+
+  const { d, iterationsD } = curveTwinGetD(xp, aPrecise, maxIterations);
+  if (amt === 0n) {
+    const effFee = curveTwinDynamicFeePpm(xp[coinIn], xp[coinOut], feePpm, offpegMultPpm);
+    return {
+      amount_out: 0n,
+      fee: 0n,
+      effective_fee_ppm: effFee,
+      d_invariant: d,
+      iterations_d: BigInt(iterationsD),
+      iterations_y: 0n,
+    };
+  }
+  const dxScaled = amt * mults[coinIn];
+  const xNew = xp[coinIn] + dxScaled;
+  if (dxScaled > MAX_U128 || xNew > MAX_U128) throw new SafetyError("STABLESWAP_MATH_ERROR", "dx_scaled overflow");
+  const { y, iterationsY } = curveTwinGetY(coinIn, coinOut, xNew, xp, aPrecise, d, maxIterations);
+  const dyScaled = xp[coinOut] > y + 1n ? xp[coinOut] - y - 1n : 0n;
+  const xpi = xp[coinIn] + dxScaled / 2n;
+  const xpj = minBig(xp[coinOut], y) + absBig(xp[coinOut] - y) / 2n;
+  const effFee = curveTwinDynamicFeePpm(xpi, xpj, feePpm, offpegMultPpm);
+  const dyGrossNative = dyScaled / mults[coinOut];
+  const fee = ceilDiv(dyGrossNative * effFee, MC_FEE_PPM_DENOM);
+  if (fee > MAX_U128) throw new SafetyError("STABLESWAP_MATH_ERROR", "fee overflow");
+  const amountOut = dyGrossNative > fee ? dyGrossNative - fee : 0n;
+  return {
+    amount_out: amountOut,
+    fee,
+    effective_fee_ppm: effFee,
+    d_invariant: d,
+    iterations_d: BigInt(iterationsD),
+    iterations_y: BigInt(iterationsY),
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Auto-Loaded `rust/apex-napi/index.mjs` Fail-Closed Bridge Cache
+// -----------------------------------------------------------------------------
+
+let autoApexNapiBridge = null;
+let autoApexNapiReason = "native addon not probed";
+
+function verifyCurveAddonContract(mod, { requireNativeLoaded = false } = {}) {
+  if (!mod || typeof mod !== "object") return { ok: false, reason: "addon must be an object" };
+  if (requireNativeLoaded ? mod.nativeLoaded !== true : "nativeLoaded" in mod && mod.nativeLoaded !== true) {
+    return { ok: false, reason: `native binary not loaded (${String(mod.loadReason ?? "unavailable")})` };
+  }
+  if (typeof mod.mc_curve_stableswap_quote !== "function") {
+    return { ok: false, reason: "missing mc_curve_stableswap_quote export" };
+  }
+  if (typeof mod.multichain_amm_contract === "function") {
+    let actual = null;
+    try {
+      actual = String(mod.multichain_amm_contract());
+    } catch {
+      actual = null;
+    }
+    if (actual !== MULTICHAIN_AMM_CONTRACT) {
+      return { ok: false, reason: "multichain_amm_contract mismatch (stale native binary)" };
+    }
+  } else if (requireNativeLoaded) {
+    return { ok: false, reason: "missing multichain_amm_contract export" };
+  }
+  return { ok: true, reason: "native addon contract verified" };
+}
+
+try {
+  const napiUrl = new URL(NATIVE_ADDON_SPECIFIERS[0], import.meta.url);
+  if (fs.existsSync(fileURLToPath(napiUrl))) {
+    const mod = await import(napiUrl.href);
+    const check = verifyCurveAddonContract(mod, { requireNativeLoaded: true });
+    if (check.ok) {
+      autoApexNapiBridge = mod;
+      autoApexNapiReason = check.reason;
+    } else {
+      autoApexNapiBridge = null;
+      autoApexNapiReason = check.reason;
+    }
+  } else {
+    autoApexNapiReason = "native addon not built (rust/apex-napi absent)";
+  }
+} catch (err) {
+  autoApexNapiBridge = null;
+  autoApexNapiReason = errText(err, 120);
+}
+
+/**
+ * Optional Rust N-API `mc_curve_stableswap_quote` hook with automatic `../rust/apex-napi/index.mjs`
+ * discovery and fail-closed bit-exact JS BigInt fallback.
+ *
+ * Honors `APEX_NAPI_DISABLE=1` and `APEX_RUST_CORE=0`, verifies `nativeLoaded === true` and
+ * `MULTICHAIN_AMM_CONTRACT` parity verbatim, and falls back transparently to `quoteCurveStableswapExactTwin`
+ * (or `getDyDetailed` outside the 2..4-coin u128 ppm domain) with zero external npm dependencies.
+ */
+export function createCurveStableswapQuoteHook({ nativeAddon = null, addonPath = null, env = process.env } = {}) {
+  const disabledByEnv = env?.[NATIVE_DISABLE_SWITCH] === "1" || env?.[RUST_CORE_SWITCH] === "0";
+  let addon = null;
+  let loadError = null;
+  let loadReason = "exact JS twin decides";
+  const resolvedPath = addonPath || String(env?.STABLE_DEPEG_RUST_NAPI_PATH || "").trim() || null;
+
+  if (nativeAddon) {
+    const check = verifyCurveAddonContract(nativeAddon, { requireNativeLoaded: false });
+    if (check.ok) {
+      addon = nativeAddon;
+      loadReason = check.reason;
+    } else {
+      loadError = check.reason;
+      loadReason = check.reason;
+    }
+  } else if (disabledByEnv) {
+    loadReason =
+      env?.[NATIVE_DISABLE_SWITCH] === "1"
+        ? `disabled (${NATIVE_DISABLE_SWITCH}=1): exact JS twin decides`
+        : `switched off (${RUST_CORE_SWITCH}=0): exact JS twin decides`;
+  } else if (resolvedPath) {
+    try {
+      const req = createRequire(import.meta.url);
+      const loaded = req(resolvedPath);
+      const check = verifyCurveAddonContract(loaded, { requireNativeLoaded: false });
+      if (check.ok) {
+        addon = loaded;
+        loadReason = check.reason;
+      } else {
+        loadError = check.reason;
+        loadReason = check.reason;
+      }
+    } catch (err) {
+      loadError = errText(err, 120);
+      loadReason = loadError;
+      addon = null;
+    }
+  } else if (autoApexNapiBridge) {
+    addon = autoApexNapiBridge;
+    loadReason = autoApexNapiReason;
+  } else {
+    loadReason = autoApexNapiReason;
+  }
+
   const hasRust = typeof addon?.mc_curve_stableswap_quote === "function";
   let rustHits = 0;
   let jsFallbacks = 0;
   let rustErrors = 0;
 
-  function quote({ idxIn, idxOut, dx, xp, amp, fee1e10 = 0n, offpegFeeMultiplier = 0n, D = null, rates = null }) {
-    const canTryRust =
-      hasRust &&
-      rates === null &&
-      dx >= 0n &&
-      dx <= MAX_U128 &&
-      amp <= 18_446_744_073_709_551_615n &&
-      fee1e10 % 10_000n === 0n &&
-      offpegFeeMultiplier % 10_000n === 0n &&
-      xp.every((b) => b > 0n && b <= MAX_U128);
+  function parseNativeCurveResult(raw, fallbackFeePpm, fallbackD) {
+    let amountOut = null;
+    let fee = null;
+    let effFeePpm = null;
+    let dInv = null;
+    let iterationsD = null;
+    let iterationsY = null;
+    if (Array.isArray(raw) && raw.length >= 4) {
+      amountOut = toNonNegBigIntOrNull(raw[0]);
+      fee = toNonNegBigIntOrNull(raw[1]);
+      effFeePpm = toNonNegBigIntOrNull(raw[2]);
+      dInv = toNonNegBigIntOrNull(raw[3]);
+      iterationsD = raw.length >= 5 ? toNonNegBigIntOrNull(raw[4]) : 0n;
+      iterationsY = raw.length >= 6 ? toNonNegBigIntOrNull(raw[5]) : 0n;
+    } else if (raw && typeof raw === "object") {
+      amountOut = toNonNegBigIntOrNull(raw.amount_out ?? raw.amountOut ?? raw.dy);
+      fee = toNonNegBigIntOrNull(raw.fee ?? 0n);
+      effFeePpm = toNonNegBigIntOrNull(raw.effective_fee_ppm ?? raw.effectiveFeePpm ?? fallbackFeePpm);
+      dInv = toNonNegBigIntOrNull(raw.d_invariant ?? raw.dInvariant ?? fallbackD ?? 0n);
+      iterationsD = toNonNegBigIntOrNull(raw.iterations_d ?? raw.iterationsD ?? 0n);
+      iterationsY = toNonNegBigIntOrNull(raw.iterations_y ?? raw.iterationsY ?? 0n);
+    }
+    if (amountOut !== null && fee !== null && effFeePpm !== null && dInv !== null && effFeePpm < MC_FEE_PPM_DENOM) {
+      return {
+        dy: amountOut,
+        fee,
+        feeAmount: fee,
+        dynamicFee1e10: effFeePpm * 10_000n,
+        effectiveFeePpm: effFeePpm,
+        D: dInv,
+        iterationsD: iterationsD ?? 0n,
+        iterationsY: iterationsY ?? 0n,
+        engine: "rust_napi",
+      };
+    }
+    return null;
+  }
 
-    if (canTryRust) {
+  /**
+   * Direct `mc_curve_stableswap_quote(amountIn, pool)` wrapper accepting exact snake_case pool objects
+   * (including heterogeneous `precision_multipliers`), dispatching to compiled Rust N-API when loaded
+   * and falling back bit-for-bit to `quoteCurveStableswapExactTwin`.
+   */
+  function quoteRaw(amountIn, pool) {
+    const dx = toNonNegBigIntOrNull(amountIn);
+    if (dx === null || dx > MAX_U128) {
+      throw new SafetyError("INVALID_INPUT", "amountIn must be u128");
+    }
+    const normalizedPool = {
+      balances: pool.balances.map((b) => BigInt(b)),
+      precision_multipliers: (pool.precision_multipliers ?? pool.balances.map(() => 1n)).map((m) => BigInt(m)),
+      coin_in: BigInt(pool.coin_in),
+      coin_out: BigInt(pool.coin_out),
+      a_precise: BigInt(pool.a_precise),
+      fee_ppm: BigInt(pool.fee_ppm),
+      offpeg_fee_multiplier_ppm: BigInt(pool.offpeg_fee_multiplier_ppm ?? 0n),
+      max_iterations: BigInt(pool.max_iterations ?? MC_CURVE_MAX_ITERATIONS),
+    };
+    if (hasRust) {
       try {
-        const pool = {
-          balances: xp,
-          precision_multipliers: xp.map(() => 1n),
-          coin_in: idxIn,
-          coin_out: idxOut,
-          a_precise: amp,
-          fee_ppm: Number(fee1e10 / 10_000n),
-          offpeg_fee_multiplier_ppm: Number(offpegFeeMultiplier / 10_000n),
-          max_iterations: 255,
-        };
-        const raw = addon.mc_curve_stableswap_quote(dx, pool);
-        let amountOut = null;
-        let fee = null;
-        let effFeePpm = null;
-        let dInv = null;
-        if (Array.isArray(raw) && raw.length >= 4) {
-          amountOut = toNonNegBigIntOrNull(raw[0]);
-          fee = toNonNegBigIntOrNull(raw[1]);
-          effFeePpm = toNonNegBigIntOrNull(raw[2]);
-          dInv = toNonNegBigIntOrNull(raw[3]);
-        } else if (raw && typeof raw === "object") {
-          amountOut = toNonNegBigIntOrNull(raw.amount_out ?? raw.amountOut ?? raw.dy);
-          fee = toNonNegBigIntOrNull(raw.fee ?? 0n);
-          effFeePpm = toNonNegBigIntOrNull(raw.effective_fee_ppm ?? raw.effectiveFeePpm ?? fee1e10 / 10_000n);
-          dInv = toNonNegBigIntOrNull(raw.d_invariant ?? raw.dInvariant ?? D ?? 0n);
-        }
-        if (amountOut !== null && fee !== null && effFeePpm !== null && dInv !== null && effFeePpm < 1_000_000n) {
+        const raw = addon.mc_curve_stableswap_quote(dx, normalizedPool);
+        const parsed = parseNativeCurveResult(raw, normalizedPool.fee_ppm, 0n);
+        if (parsed !== null) {
           rustHits += 1;
-          return {
-            dy: amountOut,
-            fee,
-            feeAmount: fee,
-            dynamicFee1e10: effFeePpm * 10_000n,
-            D: dInv,
-            engine: "rust_napi",
-          };
+          return parsed;
         }
         rustErrors += 1;
       } catch {
         rustErrors += 1;
       }
+    }
+    jsFallbacks += 1;
+    const twin = quoteCurveStableswapExactTwin(dx, normalizedPool);
+    return {
+      dy: twin.amount_out,
+      fee: twin.fee,
+      feeAmount: twin.fee,
+      dynamicFee1e10: twin.effective_fee_ppm * 10_000n,
+      effectiveFeePpm: twin.effective_fee_ppm,
+      D: twin.d_invariant,
+      iterationsD: twin.iterations_d,
+      iterationsY: twin.iterations_y,
+      engine: "bigint_js_fallback",
+    };
+  }
+
+  function quote({ idxIn, idxOut, dx, xp, amp, fee1e10 = 0n, offpegFeeMultiplier = 0n, D = null, rates = null }) {
+    const feePpm = fee1e10 / 10_000n;
+    const offpegPpm = offpegFeeMultiplier / 10_000n;
+    const inRustKernelDomain =
+      rates === null &&
+      Array.isArray(xp) &&
+      xp.length >= MC_MIN_COINS &&
+      xp.length <= MC_MAX_COINS &&
+      dx >= 0n &&
+      dx <= MAX_U128 &&
+      amp >= 1n &&
+      amp <= MC_CURVE_MAX_A_PRECISE &&
+      amp * BigInt(xp.length) >= MC_CURVE_A_PRECISION &&
+      fee1e10 % 10_000n === 0n &&
+      feePpm < MC_FEE_PPM_DENOM &&
+      offpegFeeMultiplier % 10_000n === 0n &&
+      offpegPpm <= MC_CURVE_MAX_OFFPEG_MULTIPLIER_PPM &&
+      xp.every((b) => b > 0n && b <= MAX_U128);
+
+    if (inRustKernelDomain) {
+      const pool = {
+        balances: xp,
+        precision_multipliers: xp.map(() => 1n),
+        coin_in: BigInt(idxIn),
+        coin_out: BigInt(idxOut),
+        a_precise: amp,
+        fee_ppm: feePpm,
+        offpeg_fee_multiplier_ppm: offpegPpm,
+        max_iterations: BigInt(MC_CURVE_MAX_ITERATIONS),
+      };
+      if (hasRust) {
+        try {
+          const raw = addon.mc_curve_stableswap_quote(dx, pool);
+          const parsed = parseNativeCurveResult(raw, feePpm, D);
+          if (parsed !== null) {
+            rustHits += 1;
+            return parsed;
+          }
+          rustErrors += 1;
+        } catch {
+          rustErrors += 1;
+        }
+      }
+      jsFallbacks += 1;
+      const twin = quoteCurveStableswapExactTwin(dx, pool);
+      return {
+        dy: twin.amount_out,
+        fee: twin.fee,
+        feeAmount: twin.fee,
+        dynamicFee1e10: twin.effective_fee_ppm * 10_000n,
+        effectiveFeePpm: twin.effective_fee_ppm,
+        D: twin.d_invariant,
+        iterationsD: twin.iterations_d,
+        iterationsY: twin.iterations_y,
+        engine: "bigint_js_fallback",
+      };
     }
 
     jsFallbacks += 1;
@@ -177,11 +549,17 @@ export function createCurveStableswapQuoteHook({ nativeAddon = null, addonPath =
 
   return Object.freeze({
     rustAvailable: hasRust,
+    nativeLoaded: hasRust,
     loadError,
+    loadReason,
+    contract: MULTICHAIN_AMM_CONTRACT,
     quote,
+    quoteRaw,
     stats: () => ({
       rustAvailable: hasRust,
+      nativeLoaded: hasRust,
       loadError,
+      loadReason,
       rustHits,
       jsFallbacks,
       rustErrors,
@@ -1603,7 +1981,7 @@ export async function scanStableDepegs({
       };
     }
 
-    const activeHook = curveQuoteHook ?? cfg.curveQuoteHook ?? null;
+    const activeHook = curveQuoteHook ?? cfg.curveQuoteHook ?? createCurveStableswapQuoteHook({ env: cfg.env ?? process.env });
     const hydrationConcurrency = reqInt(
       "hydrationConcurrency",
       cfg.hydrationConcurrency ?? DEFAULT_HYDRATION_CONCURRENCY,

@@ -59,6 +59,7 @@ import {
 
 import {
   DEPEG_REGIMES,
+  MULTICHAIN_AMM_CONTRACT,
   SUPPORTED_CHAINS,
   buildSampleScenarios,
   classifyDepegStress,
@@ -71,6 +72,7 @@ import {
   evaluateOpportunity,
   evaluatePsmDexArb,
   mapWithConcurrency,
+  quoteCurveStableswapExactTwin,
   scanStableDepegs,
 } from "../../psm_depeg_scanner.mjs";
 
@@ -935,34 +937,116 @@ describe("PR #8: Bounded Concurrent Hydration, WS newHeads & Rust N-API mc_curve
     assert.equal(res.summary.hydrationConcurrency, 3);
   });
 
-  it("createCurveStableswapQuoteHook invokes Rust N-API mc_curve_stableswap_quote when provided and falls back cleanly to exact BigInt JS", () => {
+  it("createCurveStableswapQuoteHook auto-loads rust/apex-napi with 0-mismatch JS twin fallback and honors APEX_NAPI_DISABLE=1 / APEX_RUST_CORE=0", () => {
     const xp = [50_000_000n * WAD, 50_000_000n * WAD];
     const amp = ampFromA(2000n);
     const dx = 100_000n * WAD;
-    const expected = getDyDetailed(0, 1, dx, xp, amp, 1_000_000n, 20_000_000_000n);
+    const expectedTwin = quoteCurveStableswapExactTwin(dx, {
+      balances: xp,
+      precision_multipliers: [1n, 1n],
+      coin_in: 0n,
+      coin_out: 1n,
+      a_precise: amp,
+      fee_ppm: 100n,
+      offpeg_fee_multiplier_ppm: 2_000_000n,
+      max_iterations: 255n,
+    });
 
-    // 1. Native addon happy path (tuple return matching Rust mc_curve_stableswap_quote)
+    // 1. Auto-load real rust/apex-napi when compiled & enabled; verify 0 bit-level mismatches against exact JS twin!
+    const autoHook = createCurveStableswapQuoteHook({ env: process.env });
+    const qAuto = autoHook.quote({ idxIn: 0, idxOut: 1, dx, xp, amp, fee1e10: 1_000_000n, offpegFeeMultiplier: 20_000_000_000n });
+    assert.equal(qAuto.dy, expectedTwin.amount_out);
+    assert.equal(qAuto.fee, expectedTwin.fee);
+    assert.equal(qAuto.effectiveFeePpm, expectedTwin.effective_fee_ppm);
+    assert.equal(qAuto.D, expectedTwin.d_invariant);
+    if (autoHook.nativeLoaded) {
+      assert.equal(qAuto.engine, "rust_napi");
+      assert.equal(autoHook.stats().rustHits, 1);
+      assert.equal(autoHook.stats().rustErrors, 0);
+      // 3-coin heterogeneous precision_multipliers direct parity check
+      const rawPool3 = {
+        balances: [5_000_000_000_000n, 5_100_000_000_000_000_000_000_000n, 4_950_000_000_000n],
+        precision_multipliers: [1_000_000_000_000n, 1n, 1_000_000_000_000n],
+        coin_in: 0n,
+        coin_out: 1n,
+        a_precise: 50_000n,
+        fee_ppm: 100n,
+        offpeg_fee_multiplier_ppm: 5_000_000n,
+        max_iterations: 255n,
+      };
+      const q3Native = autoHook.quoteRaw(250_000_000_000n, rawPool3);
+      const q3Twin = quoteCurveStableswapExactTwin(250_000_000_000n, rawPool3);
+      assert.equal(q3Native.engine, "rust_napi");
+      assert.equal(q3Native.dy, q3Twin.amount_out);
+      assert.equal(q3Native.fee, q3Twin.fee);
+      assert.equal(q3Native.D, q3Twin.d_invariant);
+    } else {
+      assert.equal(qAuto.engine, "bigint_js_fallback");
+    }
+
+    // 2. Disable switches (APEX_NAPI_DISABLE=1 and APEX_RUST_CORE=0) force exact JS twin
+    for (const disEnv of [{ APEX_NAPI_DISABLE: "1" }, { APEX_RUST_CORE: "0" }]) {
+      const jsOnly = createCurveStableswapQuoteHook({ env: disEnv });
+      assert.equal(jsOnly.rustAvailable, false);
+      assert.equal(jsOnly.nativeLoaded, false);
+      const qJs = jsOnly.quote({ idxIn: 0, idxOut: 1, dx, xp, amp, fee1e10: 1_000_000n, offpegFeeMultiplier: 20_000_000_000n });
+      assert.equal(qJs.engine, "bigint_js_fallback");
+      assert.equal(qJs.dy, expectedTwin.amount_out);
+      assert.equal(qJs.fee, expectedTwin.fee);
+      assert.equal(qJs.D, expectedTwin.d_invariant);
+    }
+
+    // 3. Stale contract or nativeLoaded:false is refused fail-closed
+    const staleHook = createCurveStableswapQuoteHook({
+      nativeAddon: {
+        nativeLoaded: true,
+        multichain_amm_contract: () => "multichain_amm/999;BAD",
+        mc_curve_stableswap_quote: () => [1n, 0n, 100n, 1n],
+      },
+    });
+    assert.equal(staleHook.rustAvailable, false);
+    const unloadedHook = createCurveStableswapQuoteHook({
+      nativeAddon: {
+        nativeLoaded: false,
+        multichain_amm_contract: () => MULTICHAIN_AMM_CONTRACT,
+        mc_curve_stableswap_quote: () => [1n, 0n, 100n, 1n],
+      },
+    });
+    assert.equal(unloadedHook.rustAvailable, false);
+
+    // 4. Native addon happy path (strict BigInt marshaling matching rust/apex-napi)
     let rustCalls = 0;
     const fakeRust = {
+      nativeLoaded: true,
+      multichain_amm_contract: () => MULTICHAIN_AMM_CONTRACT,
       mc_curve_stableswap_quote(amountIn, pool) {
         rustCalls++;
         assert.equal(amountIn, dx);
-        assert.equal(pool.coin_in, 0);
-        assert.equal(pool.coin_out, 1);
+        assert.equal(pool.coin_in, 0n);
+        assert.equal(pool.coin_out, 1n);
         assert.equal(pool.a_precise, amp);
-        assert.equal(pool.fee_ppm, 100);
-        return [expected.dy, expected.feeAmount, Number(expected.dynamicFee1e10 / 10_000n), expected.D, 4, 5];
+        assert.equal(pool.fee_ppm, 100n);
+        assert.equal(pool.offpeg_fee_multiplier_ppm, 2_000_000n);
+        assert.equal(pool.max_iterations, 255n);
+        return {
+          amount_out: expectedTwin.amount_out,
+          fee: expectedTwin.fee,
+          effective_fee_ppm: expectedTwin.effective_fee_ppm,
+          d_invariant: expectedTwin.d_invariant,
+          iterations_d: expectedTwin.iterations_d,
+          iterations_y: expectedTwin.iterations_y,
+        };
       },
     };
     const hook = createCurveStableswapQuoteHook({ nativeAddon: fakeRust });
     assert.equal(hook.rustAvailable, true);
     const q = hook.quote({ idxIn: 0, idxOut: 1, dx, xp, amp, fee1e10: 1_000_000n, offpegFeeMultiplier: 20_000_000_000n });
     assert.equal(q.engine, "rust_napi");
-    assert.equal(q.dy, expected.dy);
+    assert.equal(q.dy, expectedTwin.amount_out);
     assert.equal(rustCalls, 1);
     assert.equal(hook.stats().rustHits, 1);
 
-    // 2. Native addon throwing or returning malformed value falls back transparently to exact BigInt JS
+    // 5. Native addon throwing falls back transparently to exact BigInt JS twin
     const brokenHook = createCurveStableswapQuoteHook({
       nativeAddon: {
         mc_curve_stableswap_quote() {
@@ -972,16 +1056,23 @@ describe("PR #8: Bounded Concurrent Hydration, WS newHeads & Rust N-API mc_curve
     });
     const fb = brokenHook.quote({ idxIn: 0, idxOut: 1, dx, xp, amp, fee1e10: 1_000_000n, offpegFeeMultiplier: 20_000_000_000n });
     assert.equal(fb.engine, "bigint_js_fallback");
-    assert.equal(fb.dy, expected.dy);
+    assert.equal(fb.dy, expectedTwin.amount_out);
     assert.equal(brokenHook.stats().rustErrors, 1);
     assert.equal(brokenHook.stats().jsFallbacks, 1);
 
-    // 3. No addon configured uses exact BigInt JS cleanly
-    const jsOnly = createCurveStableswapQuoteHook({ env: {} });
-    assert.equal(jsOnly.rustAvailable, false);
-    const qJs = jsOnly.quote({ idxIn: 0, idxOut: 1, dx, xp, amp, fee1e10: 1_000_000n, offpegFeeMultiplier: 20_000_000_000n });
-    assert.equal(qJs.engine, "bigint_js_fallback");
-    assert.equal(qJs.dy, expected.dy);
+    // 6. Outside Rust 2..4-coin no-rates domain (e.g. stored_rates supplied) falls back cleanly to getDyDetailed
+    const withRates = autoHook.quote({
+      idxIn: 0,
+      idxOut: 1,
+      dx,
+      xp,
+      amp,
+      fee1e10: 1_000_000n,
+      offpegFeeMultiplier: 20_000_000_000n,
+      rates: [WAD, WAD],
+    });
+    assert.equal(withRates.engine, "bigint_js_fallback");
+    assert.equal(withRates.dy, getDyDetailed(0, 1, dx, xp, amp, 1_000_000n, 20_000_000_000n, { rates: [WAD, WAD] }).dy);
   });
 
   it("WS newHeads trigger validates URLs, enforces STABLE_DEPEG_LIVE_ARMED=0, and wakes continuous runner early", async () => {

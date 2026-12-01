@@ -21,6 +21,7 @@ import { assertDisarmed } from "./meme_rpc_jito.mjs";
 export const NATIVE_SHIELD_SCHEMA = "apex.meme_jito.native_shield_kernel.v1";
 export const NATIVE_SHIELD_KERNEL = "eval_meme_shield_bitmask";
 export const NATIVE_ADDON_SPECIFIERS = Object.freeze(["../rust/apex-napi/index.mjs"]);
+export const NATIVE_DISABLE_SWITCH = "APEX_NAPI_DISABLE";
 export const RUST_CORE_SWITCH = "APEX_RUST_CORE";
 
 export const MAX_TOP10_BPS = 3_000n;
@@ -139,6 +140,10 @@ export async function loadNativeShieldKernel({
   resetNativeShieldKernel();
   registry.loaded = true;
   registry.crossCheck = crossCheck === true;
+  if (env?.[NATIVE_DISABLE_SWITCH] === "1") {
+    registry.reason = `disabled (${NATIVE_DISABLE_SWITCH}=1): exact JS twin decides`;
+    return nativeShieldStatus();
+  }
   if (env?.[RUST_CORE_SWITCH] === "0") {
     registry.reason = `switched off (${RUST_CORE_SWITCH}=0): exact JS twin decides`;
     return nativeShieldStatus();
@@ -170,13 +175,17 @@ export async function loadNativeShieldKernel({
       registry.reason = "native addon failed to load: exact JS twin decides";
       continue;
     }
+    registry.addon = spec;
+    if (typeof importFn !== "function" ? mod?.nativeLoaded !== true : "nativeLoaded" in (mod ?? {}) && mod.nativeLoaded !== true) {
+      registry.reason = `native addon not built (${String(mod?.loadReason ?? "unloaded")}): exact JS twin decides`;
+      break;
+    }
     let contract = null;
     try {
       contract = typeof mod?.speed_stack_contract === "function" ? String(mod.speed_stack_contract()) : null;
     } catch {
       contract = null;
     }
-    registry.addon = spec;
     if (contract === speedStackContract() && typeof mod[NATIVE_SHIELD_KERNEL] === "function") {
       registry.fn = mod[NATIVE_SHIELD_KERNEL];
       registry.reason = "native addon contract verified";
@@ -193,6 +202,7 @@ export function nativeShieldStatus() {
     schema: NATIVE_SHIELD_SCHEMA,
     kernel: NATIVE_SHIELD_KERNEL,
     impl: registry.fn ? "native" : "js",
+    nativeLoaded: registry.fn !== null,
     loaded: registry.loaded,
     addon: registry.addon,
     reason: registry.reason,
@@ -247,9 +257,19 @@ export function evalMemeShieldBitmask({
     let nativeMask = null;
     try {
       const out = registry.fn(...args);
-      if (!Array.isArray(out) || out.length !== 2 || typeof out[0] !== "boolean") throw new TypeError("malformed");
-      const m = typeof out[1] === "bigint" ? out[1] : Number.isSafeInteger(out[1]) ? BigInt(out[1]) : null;
-      if (m === null || m < 0n || m > U32_MAX || out[0] !== (m === 0n)) throw new TypeError("malformed");
+      let passed;
+      let rawMask;
+      if (Array.isArray(out) && out.length === 2) {
+        [passed, rawMask] = out;
+      } else if (out !== null && typeof out === "object" && "passed" in out && "fail_bitmask" in out) {
+        passed = out.passed;
+        rawMask = out.fail_bitmask;
+      } else {
+        throw new TypeError("malformed");
+      }
+      if (typeof passed !== "boolean") throw new TypeError("malformed");
+      const m = typeof rawMask === "bigint" ? rawMask : Number.isSafeInteger(rawMask) ? BigInt(rawMask) : null;
+      if (m === null || m < 0n || m > U32_MAX || passed !== (m === 0n)) throw new TypeError("malformed");
       nativeMask = m;
       registry.stats.nativeCalls += 1;
     } catch {
@@ -269,4 +289,14 @@ export function evalMemeShieldBitmask({
   }
   registry.stats.jsCalls += 1;
   return result(twin(...args), "js");
+}
+
+// Best-effort fail-closed auto-load of `rust/apex-napi/index.mjs` at module init.
+// Only attempts when disarmed (`MEME_JITO_LIVE_ARMED` unset or "0") so CLI armed checks exit cleanly.
+if (!process.env.MEME_JITO_LIVE_ARMED || process.env.MEME_JITO_LIVE_ARMED === "0") {
+  try {
+    await loadNativeShieldKernel({ env: process.env });
+  } catch {
+    resetNativeShieldKernel();
+  }
 }

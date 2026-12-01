@@ -82,13 +82,67 @@ test('meme shield bitmask: native N-API routes only on a matching contract; thro
     },
   };
   try {
-    assert.equal((await loadNativeShieldKernel({ env: ENV0, force: true })).impl, 'js', 'absent addon');
+    assert.equal(
+      (await loadNativeShieldKernel({ env: ENV0, specifiers: ['../rust/apex-napi/__missing__.mjs'], force: true })).impl,
+      'js',
+      'absent addon',
+    );
+    assert.equal(
+      (await loadNativeShieldKernel({
+        env: ENV0,
+        importFn: async () => ({ ...honest, nativeLoaded: false, loadReason: 'binary absent' }),
+        force: true,
+      })).impl,
+      'js',
+      'unloaded native bridge',
+    );
+    assert.equal((await loadNativeShieldKernel({ env: { ...ENV0, APEX_NAPI_DISABLE: '1' }, importFn: async () => honest, force: true })).impl, 'js');
     assert.equal((await loadNativeShieldKernel({ env: { ...ENV0, APEX_RUST_CORE: '0' }, importFn: async () => honest, force: true })).impl, 'js');
     assert.equal((await loadNativeShieldKernel({ env: ENV0, importFn: async () => honest, force: true })).impl, 'native');
     assert.equal(evalMemeShieldBitmask(asInput(PY_VECTORS[0][0])).impl, 'native');
     assert.equal(calls, 1);
     const invalid = evalMemeShieldBitmask({});
     assert.equal(invalid.impl, 'js', 'invalid input never reaches native');
+
+    // Also accept real rust/apex-napi object shape `{ passed, fail_bitmask }`
+    await loadNativeShieldKernel({
+      env: ENV0,
+      importFn: async () => ({
+        nativeLoaded: true,
+        speed_stack_contract: () => speedStackContract(),
+        eval_meme_shield_bitmask: () => ({ passed: false, fail_bitmask: 1023n }),
+      }),
+      force: true,
+    });
+    const objRes = evalMemeShieldBitmask(asInput(PY_VECTORS[1][0]));
+    assert.equal(objRes.impl, 'native');
+    assert.equal(objRes.mask, 1023);
+
+    // Real auto-discovered rust/apex-napi/index.mjs end-to-end cross-check!
+    const live = await loadNativeShieldKernel({
+      env: { ...ENV0, APEX_NAPI_DISABLE: process.env.APEX_NAPI_DISABLE, APEX_RUST_CORE: process.env.APEX_RUST_CORE },
+      crossCheck: true,
+      force: true,
+    });
+    if (live.impl === 'native') {
+      assert.equal(live.nativeLoaded, true);
+      let validCount = 0;
+      for (const [args, passed, mask] of PY_VECTORS) {
+        const r = evalMemeShieldBitmask(asInput(args));
+        assert.equal(r.passed, passed);
+        assert.equal(r.mask, mask);
+        if (!r.invalidInput) {
+          assert.equal(r.impl, 'native');
+          assert.equal(r.parityChecked, true);
+          validCount++;
+        }
+      }
+      assert.equal(nativeShieldStatus().stats.parityMismatches, 0);
+      assert.equal(nativeShieldStatus().stats.nativeErrors, 0);
+      assert.equal(nativeShieldStatus().stats.nativeCalls, validCount);
+    } else {
+      assert.equal(live.nativeLoaded, false);
+    }
 
     await loadNativeShieldKernel({ env: ENV0, importFn: async () => ({ ...honest, eval_meme_shield_bitmask: () => [true, 0] }), crossCheck: true, force: true });
     const lie = evalMemeShieldBitmask(asInput(PY_VECTORS[1][0]));
@@ -102,6 +156,9 @@ test('meme shield bitmask: native N-API routes only on a matching contract; thro
 
     await loadNativeShieldKernel({ env: ENV0, importFn: async () => ({ ...honest, eval_meme_shield_bitmask: () => [true, 7] }), force: true });
     assert.equal(evalMemeShieldBitmask(asInput(PY_VECTORS[1][0])).impl, 'js', 'malformed native answer (passed with a non-zero mask) is refused');
+
+    await loadNativeShieldKernel({ env: ENV0, importFn: async () => ({ ...honest, eval_meme_shield_bitmask: () => ({ passed: true, fail_bitmask: 7n }) }), force: true });
+    assert.equal(evalMemeShieldBitmask(asInput(PY_VECTORS[1][0])).impl, 'js', 'malformed native object answer is refused');
 
     const stale = await loadNativeShieldKernel({ env: ENV0, importFn: async () => ({ ...honest, speed_stack_contract: () => 'speed_stack/1' }), force: true });
     assert.equal(stale.impl, 'js');
