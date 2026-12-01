@@ -970,3 +970,31 @@ def test_unbuilt_batch_fallback_refuses_opening_when_halted_but_allows_close(mon
         assert f_close.ok and len(actions) == 1
     finally:
         M.HALT.unlink(missing_ok=True)
+
+
+def test_batching_keeps_margin_ceiling_even_when_ttl_expires_inside_prepare(monkeypatch, offline):
+    """Audit P1-1 intra-prepare race: even if MARGIN_TTL_S expires AFTER submit_many enters _prepare
+    (before margin_use() runs), _group_margin_usd preserves all prepared-but-unsent openings."""
+    from apex.live import oms_switches as sw
+    monkeypatch.setattr(M, "MARGIN_TTL_S", 5.0)
+    monkeypatch.setattr(sw, "MARGIN_INCLUDE_ORDER", True)
+    ex, actions = mainnet_exchange()
+    v = batch_venue(monkeypatch, ex, use=0.70, batch=True)
+
+    def filled_notional():
+        return sum(float(w["s"]) * float(w["p"]) for req, _ in actions for w in req["action"]["orders"])
+
+    monkeypatch.setattr(v, "real_account", lambda: (1000.0, {}, 0.70 + filled_notional() / 1000.0))
+    orig_prepare = v._prepare
+
+    def slow_inside_prepare(order):
+        if getattr(v, "_use_at", None) is not None:
+            v._use_at -= 6.0                                               # expires INSIDE _prepare before margin_use()
+        return orig_prepare(order)
+
+    monkeypatch.setattr(v, "_prepare", slow_inside_prepare)
+    fills = v.submit_many([o(c, f"0xd{i}") for i, c in enumerate(["BTC", "ETH", "SOL", "AVAX", "DOGE"])])
+    after = 0.70 + filled_notional() / 1000.0
+    assert [f.ok for f in fills] == [True, True, False, False, False]
+    assert all(f.error.startswith(MARGIN_SKIP) for f in fills[2:])
+    assert after <= M.MARGIN_MAX + 1e-9 and v._group_margin_usd == 0

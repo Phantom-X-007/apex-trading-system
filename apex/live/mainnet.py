@@ -1810,6 +1810,8 @@ class MainnetVenue(Venue):
         self._use: Optional[float] = None            # margin in use over equity: the last reading plus what was sent since (MARGIN_TTL_S)
         self._use_d = Decimal(0)
         self._use_at, self._use_eq = 0.0, 0.0
+        self._group_margin_usd = Decimal(0)          # margin USD reserved by prepared-but-unsent openings in an active submit_many group
+        self._last_order_margin_usd = Decimal(0)     # margin USD computed for the opening most recently prepared
         self._lev: Dict[str, float] = {}             # each market's cross leverage on this account, read once per venue (per pass)
         self._lev_reads, self._lev_cache = 0, None
         self._planned: set = set()                   # this pass's planned openings (venue_order), whose leverage warm() reads at once
@@ -2020,6 +2022,10 @@ class MainnetVenue(Venue):
             self._use_d = Decimal(str(use))
             if self._acct is not None and self._acct is not prev and eq > 0:
                 self._use_d = _finite_dec(self._acct["margin_used"], "margin_used") / _finite_dec(eq, "equity")
+            if self._group_margin_usd > 0:           # never drop prepared-but-unsent openings if TTL expires mid-prepare
+                eq_d = _finite_dec(eq, "equity") if eq > 0 else Decimal(0)
+                self._use_d = (self._use_d + self._group_margin_usd / eq_d) if eq_d > 0 else Decimal("Infinity")
+                use = float(self._use_d)
             self._use, self._use_at, self._use_eq = use, time.monotonic(), eq
         return self._use
 
@@ -2108,6 +2114,7 @@ class MainnetVenue(Venue):
         if stale:
             return Fill(o.coin, False, error=stale)
         slippage = self.exit_slippage if o.reduce_only and self.exit_slippage else MAX_SLIPPAGE
+        self._last_order_margin_usd = Decimal(0)
         from . import oms_switches as sw
         try:
             qty_d, mid_d = _finite_dec(o.qty, "quantity"), _finite_dec(o.mid, "mid")
@@ -2148,13 +2155,15 @@ class MainnetVenue(Venue):
                 self.margin_use()
             if not o.reduce_only and self._use is not None:      # counted before it goes, filled or not: the figure may only run high
                 lev, eq = _finite_dec(self.leverage(o.coin), "leverage"), _finite_dec(self._use_eq, "equity")
-                add_margin = amount_d * mid_d / (lev * eq) if lev > 0 and eq > 0 else Decimal("Infinity")
+                order_margin_usd = amount_d * mid_d / lev if lev > 0 else Decimal("Infinity")
+                add_margin = order_margin_usd / eq if lev > 0 and eq > 0 else Decimal("Infinity")
                 valid_use = self._use_d.is_finite() and self._use_d >= 0
                 next_use = self._use_d + add_margin if valid_use else self._use_d
                 if sw.MARGIN_INCLUDE_ORDER and (not valid_use or next_use > Decimal(str(MARGIN_MAX))):
                     return Fill(o.coin, False, error=f"{MARGIN_SKIP}: real margin use {self._use:.0%} + order {float(add_margin):.0%} of equity, over the {MARGIN_MAX:.0%} ceiling; "
                                                     "not sent, tried again at the next full pass")
                 self._use_d, self._use = next_use, float(next_use)
+                self._last_order_margin_usd = order_margin_usd
             try:
                 if not self.dry:                     # before it goes: a fill under it is never taken for another loop's, and the line is its
                     record_sent(cid, order={"coin": o.coin, "side": o.side, "qty": amount, "pass": getattr(self, "pass_id", None)})
@@ -2210,24 +2219,31 @@ class MainnetVenue(Venue):
         if len(orders) < 2 or not self.batches():
             return [self.submit(o) for o in orders]
         out: List[Optional[Fill]] = [None] * len(orders)
-        for reducing in (True, False):
-            group: list = []
-            for i, o in enumerate(orders):
-                if bool(o.reduce_only) is not reducing:
-                    continue
-                if group and (
-                    len(group) >= BATCH_MAX
-                    or any(q[0].coin == o.coin for _, q in group)
-                    or (not reducing and (self._use is None or time.monotonic() - self._use_at >= MARGIN_TTL_S))
-                ):
-                    self._send_group(group, out, reducing)
-                    group = []
-                p = self._prepare(o)
-                if isinstance(p, Fill):
-                    out[i] = p
-                else:
-                    group.append((i, p))
-            self._send_group(group, out, reducing)
+        try:
+            for reducing in (True, False):
+                group: list = []
+                for i, o in enumerate(orders):
+                    if bool(o.reduce_only) is not reducing:
+                        continue
+                    if group and (
+                        len(group) >= BATCH_MAX
+                        or any(q[0].coin == o.coin for _, q in group)
+                        or (not reducing and (self._use is None or time.monotonic() - self._use_at >= MARGIN_TTL_S))
+                    ):
+                        self._send_group(group, out, reducing)
+                        group = []
+                        self._group_margin_usd = Decimal(0)
+                    p = self._prepare(o)
+                    if isinstance(p, Fill):
+                        out[i] = p
+                    else:
+                        group.append((i, p))
+                        if not reducing and self._last_order_margin_usd.is_finite():
+                            self._group_margin_usd += self._last_order_margin_usd
+                self._send_group(group, out, reducing)
+                self._group_margin_usd = Decimal(0)
+        finally:
+            self._group_margin_usd = Decimal(0)
         return out
 
     def _send_group(self, group: list, out: list, reducing: bool) -> None:
