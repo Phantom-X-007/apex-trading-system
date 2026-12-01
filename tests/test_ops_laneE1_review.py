@@ -205,12 +205,18 @@ def test_9_a_connection_out_is_really_refused_and_paths_compare_normalised():
 
 
 # ------------------------------------------------------------------------------------------------ 10 the ccxt check
-def test_10_only_a_missing_version_guard_counts_as_absent(here, monkeypatch):
+def test_10_a_missing_or_broken_version_guard_refuses_and_only_a_passing_check_signs(here, monkeypatch):
+    """PR #173 (2026-11-26) made this fail closed: the old rule (a missing apex.version_guard counted as absent, so mainnet signed
+    unchecked, as before lane E2) is gone. Missing and broken both refuse; only a guard whose assert_ccxt_ok passes lets mainnet sign."""
     from apex.live import mainnet as M
-    monkeypatch.setitem(sys.modules, "apex.version_guard", None)              # not there: as before lane E2
-    assert M.ccxt_refusal() is None
+    monkeypatch.setitem(sys.modules, "apex.version_guard", None)              # not there: refuse, never sign unchecked
+    assert "could not be loaded" in M.ccxt_refusal()
     monkeypatch.setitem(sys.modules, "apex.version_guard", types.ModuleType("apex.version_guard"))   # there, but broken
     assert "could not be loaded" in M.ccxt_refusal()
+    good = types.ModuleType("apex.version_guard")
+    good.assert_ccxt_ok = lambda: None
+    monkeypatch.setitem(sys.modules, "apex.version_guard", good)              # there and passing: the only way to None
+    assert M.ccxt_refusal() is None
     bad = types.ModuleType("apex.version_guard")
     bad.assert_ccxt_ok = lambda: (_ for _ in ()).throw(RuntimeError("ccxt 9.9 is installed"))
     monkeypatch.setitem(sys.modules, "apex.version_guard", bad)

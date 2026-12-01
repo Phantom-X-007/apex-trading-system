@@ -243,7 +243,7 @@ def test_the_count_reads_no_return_and_too_few_stops_the_test(tmp_path):
     d["opens"] = lambda s: (touched.append(s), opens(s))[1]
     r = fd.run(load=lambda: d, reports=tmp_path, opened=tmp_path / "o.txt", draws=2)
     assert r["status"].startswith("too few") and "development" not in r
-    text = (tmp_path / "futures_delist_count.txt").read_text()
+    text = (tmp_path / "futures_delist_count.txt").read_text(encoding="utf-8")
     assert '"with_bars": 12' in text and "Binance Futures Will Delist USDⓈ-M C00USDT" in text
     assert fd.count_of(fd.prepare(d), fd.DEV_START, fd.DEV_END)["flagged"] == 1
 
@@ -315,7 +315,7 @@ def test_fetch_asks_both_catalogs_and_only_the_registered_bodies(tmp_path, monke
     monkeypatch.setattr(fd, "load_data", lambda: (_ for _ in ()).throw(RuntimeError("stop after the titles and bodies")))
     with pytest.raises(RuntimeError):
         fd.fetch(get_page=lambda c, p: {"articles": pages[c] if p == 1 else []}, detail=lambda code: asked.append(code) or "")
-    rows = json.loads((tmp_path / "rows.json").read_text())
+    rows = json.loads((tmp_path / "rows.json").read_text(encoding="utf-8"))
     assert sorted(r["catalog"] for r in rows) == [49, 161, 161] and asked == ["x1"]
 
 

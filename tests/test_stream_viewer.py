@@ -43,14 +43,21 @@ def _stream(srv, tok: str, timeout: float = 8.0) -> str:
 
 def test_a_team_links_stream_is_masked_like_once(server, phones, addr_poller):
     R, v, tok = phones
+    short = ADDR[:6] + "…" + ADDR[-4:]
     owner = _stream(server, TOKEN)
-    assert ADDR in owner                                     # the owner sees the address (the fixture carries one)
+    owner_frames = [f for f in owner.split("\n\n") if "event: tick" in f]
+    assert owner_frames, owner[:300]
+    # Wave 40-D (#383): alert text is scrubbed where it is built (stream.alerts -> D._safe_telemetry_str), for every role, so the
+    # owner's frame carries the shortened address too; the full address must reach neither stream.
+    assert ADDR not in owner, "the event stream handed the owner a full address in alert text"
+    owner_snap = json.loads(owner_frames[-1].split("data: ", 1)[1])
+    assert any(short in a["text"] for a in owner_snap["alerts"])     # the fixture carries an address: it must still be there, shortened
     team = _stream(server, tok)
     frames = [f for f in team.split("\n\n") if "event: tick" in f]
     assert frames, team[:300]
     assert ADDR not in team, "the event stream handed a team link a full address"
     snap = json.loads(frames[-1].split("data: ", 1)[1])
-    assert any(ADDR[:6] + "…" + ADDR[-4:] in a["text"] for a in snap["alerts"])     # shortened, as /api/stream?once=1 shows it
+    assert any(short in a["text"] for a in snap["alerts"])     # shortened, as /api/stream?once=1 shows it
 
 
 def test_a_removed_team_link_loses_its_open_stream(server, phones, addr_poller):
