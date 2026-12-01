@@ -123,6 +123,7 @@ def test_mainnet_passes_the_owner_ceiling_to_the_runner_only_when_it_is_set():
     for runner in M.MAINNET_RUNNERS:
         assert "fade_ramp_step" not in M.run_kwargs({**cfg, "runner": runner})                     # unset: nothing changes
         assert M.run_kwargs({**cfg, "runner": runner, "fade_ramp_step": 1})["fade_ramp_step"] == 1
+        assert M.run_kwargs({**cfg, "runner": runner, "fade_ramp_step": None})["fade_ramp_step"] == 0            # explicit null fails closed to step 0
         assert M.run_kwargs({**cfg, "runner": runner, "fade_ramp_step": "junk"})["fade_ramp_step"] == "junk"   # read as step 0 below
     with pytest.raises(ValueError):
         M.set_config({"fade_ramp_step": 3})
@@ -267,10 +268,12 @@ def test_the_phase_a_coverage_gate(over, require, ok):
         assert "coverage" in detail and "day-late carry in use" in detail
 
 
-def test_only_the_json_value_true_enforces_the_coverage_gate():
+def test_malformed_require_coverage_config_fails_closed():
     put(seal(sameday_doc()))
-    for typed in ("true", 1, "yes"):
-        assert M.carry_targets(cfg_on(carry_sameday_require_coverage=typed), NOW)[0] == M.CARRY_SAMEDAY_TARGETS
+    assert M.carry_targets(cfg_on(carry_sameday_require_coverage=False), NOW)[0] == M.CARRY_SAMEDAY_TARGETS
+    for typed in ("true", 1, "yes", None):
+        path, detail = M.carry_targets(cfg_on(carry_sameday_require_coverage=typed), NOW)
+        assert path == hx.TARGETS and "coverage" in detail and "day-late carry in use" in detail
 
 
 @pytest.mark.parametrize("raw", ["", "{", "[]", "null", "\x00" * 20, '{"as_of": "2026-11-17"}'])
@@ -450,3 +453,26 @@ def test_no_waterfall_is_an_empty_one_and_the_hour_ledger_is_unchanged(here):
     r = lv.verify_waterfall_reconciliation(here)
     assert r["problems"] == [] and r["entries"] == [] and all(v == 0 for v in r["balances"].values())
     assert inspect.signature(L._locked).parameters["lock"].default == ".writer.lock"                 # the hour writer's lock is as it was
+
+
+@pytest.mark.parametrize("bad_key, bad_val", [
+    ("seq", 99), ("t", "2020-01-01T00:00:00Z"), ("prev", "0" * 64), ("kind", "treasury_sweep"), ("id", "spoof"), ("balances", {}),
+])
+def test_reserved_envelope_keys_in_fields_are_refused_without_corrupting_waterfall(here, bad_key, bad_val):
+    assert add(here, "bot_mev_realized", "ok-1", {"bot": "mev_v3", "realized_usd": "10", "gas_usd": "1"}, 0)["status"] == "appended"
+    res = add(here, "bot_mev_realized", "bad-1", {"bot": "mev_v3", "realized_usd": "5", "gas_usd": "1", bad_key: bad_val}, 1)
+    assert res["status"] == "refused" and "reserved" in res["problems"][0]
+    assert lv.verify_waterfall_reconciliation(here)["problems"] == []
+    assert add(here, "bot_mev_realized", "ok-2", {"bot": "mev_v3", "realized_usd": "5", "gas_usd": "1"}, 2)["status"] == "appended"
+
+
+def test_blank_line_tampering_is_detected_in_waterfall(here):
+    three(here)
+    p = here / lv.WATERFALL
+    good = p.read_bytes()
+    p.write_bytes(good + b"\n")
+    assert lv.verify_waterfall_reconciliation(here)["problems"]
+    p.write_bytes(b"\n")
+    assert lv.verify_waterfall_reconciliation(here)["problems"]
+    p.write_bytes(good)
+    assert lv.verify_waterfall_reconciliation(here)["problems"] == []

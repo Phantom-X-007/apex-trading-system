@@ -1180,13 +1180,15 @@ def carry_targets(cfg: Mapping, now: Optional[pd.Timestamp] = None) -> Tuple[Pat
 
 def _sameday_coverage_gate(t: Mapping, cfg: Mapping) -> None:
     """The Phase-A coverage gate on the same-day file. A coverage_ok the file states (top level or in provenance) must be the JSON value
-    true; with config carry_sameday_require_coverage true (set by hand, never by set_config) a file that states none is refused too. Raises."""
+    true; when config carry_sameday_require_coverage is present and anything other than JSON false (fail-closed on malformed values),
+    a file that states no coverage_ok is refused too. Raises."""
     prov = t.get("provenance")
     stated = [d["coverage_ok"] for d in (t, prov if isinstance(prov, Mapping) else {}) if "coverage_ok" in d]
     if any(v is not True for v in stated):
         raise ValueError(f"Phase-A coverage_ok is {stated!r}, not true")
-    if not stated and cfg.get("carry_sameday_require_coverage") is True:
-        raise ValueError("Phase-A coverage gate required, but the file states no coverage_ok")
+    req = cfg.get("carry_sameday_require_coverage", False)
+    if not stated and req is not False:
+        raise ValueError(f"Phase-A coverage gate required (carry_sameday_require_coverage={req!r}), but the file states no coverage_ok")
 
 
 def _renorm_scale(legs: Mapping, scale: Decimal, cap: Decimal) -> Decimal:
@@ -1516,7 +1518,7 @@ def run_kwargs(cfg: dict, preview: bool = False) -> dict:
     if (cfg.get("runner") or "stack_combo") not in MAINNET_RUNNERS:     # 2026-11-20 review: any other name fell through to the combo path
         raise ValueError(f"mainnet runner {cfg.get('runner')!r} is not one of {MAINNET_RUNNERS}")
     path = carry_targets(cfg)[0]                     # the day-late file unless carry_sameday is on and its file is usable
-    ramp = {"fade_ramp_step": cfg["fade_ramp_step"]} if "fade_ramp_step" in cfg else {}     # the owner's ceiling on the fade's ramp (by hand)
+    ramp = {"fade_ramp_step": 0 if cfg["fade_ramp_step"] is None else cfg["fade_ramp_step"]} if "fade_ramp_step" in cfg else {}     # explicit null fails closed to step 0
     if cfg.get("runner") == "stack_core":
         from ..desk.risk import RiskLimits
         limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)

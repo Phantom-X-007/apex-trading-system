@@ -1203,7 +1203,8 @@ def verify_waterfall_reconciliation(folder: Path, head: Optional[str] = None) ->
     ids: Dict[str, int] = {}
     entries: List[dict] = []
     prev, last_t = FIRST_PREV, None
-    for i, raw in enumerate(x for x in raw_all.split(b"\n") if x):
+    lines = (raw_all[:-1] if raw_all.endswith(b"\n") else raw_all).split(b"\n") if raw_all else []
+    for i, raw in enumerate(lines):
         try:
             e = json.loads(raw, parse_float=_wf_number, parse_constant=_wf_number)
             if not isinstance(e, dict) or dumps(e) != raw:

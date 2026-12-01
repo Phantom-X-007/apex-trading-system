@@ -503,6 +503,8 @@ def append_waterfall(folder: Path, kind: str, event_id: str, fields: Dict[str, o
         entry = {"seq": len(r["entries"]), "t": t, "prev": r["hashes"][-1] if r["hashes"] else lv.FIRST_PREV, "kind": kind, "id": event_id}
         try:
             for k, v in fields.items():
+                if k in {"seq", "t", "prev", "kind", "id", "balances"}:
+                    raise ValueError(f"{k!r} is a reserved waterfall envelope field")
                 if isinstance(v, (float, bool)):
                     raise ValueError(f"{k} is a {type(v).__name__}, not an exact amount")
                 entry[k] = lv.wf_str(v) if isinstance(v, Decimal) else v
