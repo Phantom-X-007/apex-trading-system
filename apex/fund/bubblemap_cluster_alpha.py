@@ -295,6 +295,16 @@ def compute_wallet_clusters(
     }
 
 
+def _is_valid_authority_payload(payload: Any) -> bool:
+    """Return True only when an authority RPC response explicitly verifies mint & freeze authorities."""
+    return (
+        isinstance(payload, Mapping)
+        and not payload.get("error")
+        and "mintAuthority" in payload
+        and "freezeAuthority" in payload
+    )
+
+
 def parse_bubloo_launches(
     raw_payload: Any,
     authorities_by_mint: Optional[Mapping[str, Mapping[str, Any]]] = None,
@@ -335,14 +345,19 @@ def parse_bubloo_launches(
         vol_liq_ratio = round(vol / max(1.0, liq), 2)
         liq_mcap_pct = round((liq / mcap) * 100.0, 2) if mcap > 0.0 else None
 
-        auth = auth_map.get(mint) or {}
+        auth_raw = auth_map.get(mint)
+        authorities_checked = _is_valid_authority_payload(auth_raw)
+        auth = auth_raw if authorities_checked and isinstance(auth_raw, Mapping) else {}
         mint_auth_on = bool(auth.get("mintAuthority"))
         freeze_auth_on = bool(auth.get("freezeAuthority"))
         token2022 = bool(auth.get("token2022"))
 
-        # Risk scoring for launch-velocity extraction vs rug/blow-off distribution
+        # Risk scoring for launch-velocity extraction vs rug/blow-off distribution (fail closed on unverified authorities!)
         risk = 18.0
         reasons: List[str] = []
+        if not authorities_checked:
+            risk += 45.0
+            reasons.append("AUTHORITIES_UNVERIFIED")
         if mint_auth_on:
             risk += 45.0
             reasons.append("MINT_AUTH_ACTIVE")
@@ -363,7 +378,7 @@ def parse_bubloo_launches(
             reasons.append("LOW_LIQ_MCAP_RATIO")
         risk = round(min(100.0, max(0.0, risk)), 1)
 
-        if mint_auth_on or freeze_auth_on or risk >= 62.0:
+        if (not authorities_checked) or mint_auth_on or freeze_auth_on or risk >= 62.0:
             signal = "RUG_SHIELD_VETO"
         elif vol_liq_ratio >= 3.0 and liq >= 20_000.0 and risk < 42.0:
             signal = "LAUNCH_VELOCITY_EXTRACTION"
@@ -386,6 +401,7 @@ def parse_bubloo_launches(
             "change_1h_pct": ch1h,
             "change_24h_pct": ch24h,
             "tx_24h": tx24,
+            "authorities_checked": authorities_checked,
             "mint_authority_active": mint_auth_on,
             "freeze_authority_active": freeze_auth_on,
             "token2022": token2022,
@@ -459,8 +475,10 @@ def run_bubblemap_cluster_scan(
                 continue
             try:
                 a = http_get(f"{BUBLOO_BASE_URL}/api/tokens/authorities?address={mint}", min(timeout_s, 5.0))
-                if isinstance(a, Mapping):
+                if _is_valid_authority_payload(a):
                     auth_map[mint] = dict(a)
+                else:
+                    errors[f"auth_{mint[:8]}"] = "INVALID_AUTHORITY_PAYLOAD"
             except Exception as exc:
                 errors[f"auth_{mint[:8]}"] = f"{type(exc).__name__}:{str(exc)[:80]}"
 
@@ -469,17 +487,20 @@ def run_bubblemap_cluster_scan(
     # 2. Check authorities & cached cluster state on Hyperliquid-perp-listed Solana tokens (WIF, FARTCOIN, JUP, BONK, PENGU, TRUMP)
     hl_perp_shield: List[Dict[str, Any]] = []
     for sym, mint in HL_SOLANA_PERP_MINTS[:6]:
-        auth_ok = True
+        auth_ok = False
         mint_on = False
         freeze_on = False
         token2022 = False
         cached_clusters: Dict[str, Any] = {}
         try:
             a = http_get(f"{BUBLOO_BASE_URL}/api/tokens/authorities?address={mint}", min(timeout_s, 4.0))
-            if isinstance(a, Mapping):
+            if _is_valid_authority_payload(a):
+                auth_ok = True
                 mint_on = bool(a.get("mintAuthority"))
                 freeze_on = bool(a.get("freezeAuthority"))
                 token2022 = bool(a.get("token2022"))
+            else:
+                errors[f"hl_auth_{sym}"] = "INVALID_AUTHORITY_PAYLOAD"
         except Exception as exc:
             auth_ok = False
             errors[f"hl_auth_{sym}"] = f"{type(exc).__name__}:{str(exc)[:80]}"
@@ -492,7 +513,14 @@ def run_bubblemap_cluster_scan(
         bundle_links = len(((cached_clusters.get("bundles") or {}).get("links") or [])) if isinstance(cached_clusters.get("bundles"), Mapping) else 0
         transfer_links = len(((cached_clusters.get("transfers") or {}).get("links") or [])) if isinstance(cached_clusters.get("transfers"), Mapping) else 0
         relay_routes = len(((cached_clusters.get("relays") or {}).get("routes") or [])) if isinstance(cached_clusters.get("relays"), Mapping) else 0
-        veto = bool(mint_on or freeze_on or bundle_links >= 5)
+        cabal_or_auth_veto = bool(mint_on or freeze_on or bundle_links >= 5)
+        # Fail CLOSED: if Solana authority RPC verification failed, veto the symbol (never CLEAN_PERP_ELIGIBLE!)
+        veto = bool((not auth_ok) or cabal_or_auth_veto)
+        status = (
+            "AUTHORITIES_UNVERIFIED"
+            if not auth_ok
+            else ("VETO_CABAL_OR_AUTH" if cabal_or_auth_veto else "CLEAN_PERP_ELIGIBLE")
+        )
         hl_perp_shield.append({
             "symbol": sym,
             "mint": mint,
@@ -504,7 +532,7 @@ def run_bubblemap_cluster_scan(
             "cached_transfer_links": transfer_links,
             "cached_relay_routes": relay_routes,
             "rug_shield_veto": veto,
-            "status": "VETO_CABAL_OR_AUTH" if veto else "CLEAN_PERP_ELIGIBLE",
+            "status": status,
         })
 
     vetoed_symbols = sorted({r["symbol"] for r in hl_perp_shield if r["rug_shield_veto"]})
