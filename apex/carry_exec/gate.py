@@ -14,7 +14,8 @@ tests/test_live_reachability.py). Disarmed by default, in this order:
      a reduce-only grant. Reductions, unwinds and FLATTEN are never blocked (AGENTS.md).
   4. Caps: the ARMED stage caps the book (pilot 5,000 USDC on Day 1, ceiling 30,000); nothing passes PRODUCTION_HARD_CAP_USDC.
   5. executor.check_caps keeps production configs at least this tight: each venue's margin <= MAX_VENUE_MARGIN_FRAC (independent, no
-     netting), the HL funding stop <= HL_FUNDING_STOP_PER_H, the GREEN/AMBER/RED/BLACK margin defense at 4/3/2 sigma or tighter.
+     netting), the HL funding stop <= HL_FUNDING_STOP_PER_H, the GREEN/AMBER/RED/BLACK margin defense at 4/3/2 sigma or tighter, and
+     the whole multi-coin book's gross notional <= MAX_PORTFOLIO_LEVERAGE x its equity (engine.portfolio_lev_cap: 1x even when unset).
 
 Keys: only their NAMES are here. Values are read from the process environment at start, kept in memory, never written or logged.
 """
@@ -53,6 +54,7 @@ PRODUCTION_HARD_CAP_USDC = Decimal("100000")  # nothing, config or ARMED, passes
 STAGE_CAPS: Dict[str, Decimal] = {"pilot": PILOT_CAP_USDC, "ceiling": CEILING_CAP_USDC}
 MAX_VENUE_MARGIN_FRAC = Decimal("0.80")       # per venue, independent (docs/TOMORROW_GOLIVE_MASTER_LAUNCHBOOK.md: MAX_VENUE_MARGIN_PCT)
 HL_FUNDING_STOP_PER_H = Decimal("0.004")      # 0.40 %/h: a short paying this closes (GROUND_TRUTH 1, stack_exec.EMERGENCY_RATE)
+MAX_PORTFOLIO_LEVERAGE = Decimal("1")         # production: spot + perp gross of every coin <= 1x the book's equity on both venues
 ARMED_MAX_AGE_D = 7
 
 OPT_IN_ENV = "APEX_CARRY_EXEC_PRODUCTION_OPT_IN"
@@ -321,7 +323,7 @@ def production_readiness() -> Dict[str, Any]:
             "grant": None if g is None else {"reduce_only": g.reduce_only, "stage": g.stage, "cap_usdc": str(g.cap_usdc)},
             "pilot_cap_usdc": str(PILOT_CAP_USDC), "ceiling_cap_usdc": str(CEILING_CAP_USDC),
             "hard_cap_usdc": str(PRODUCTION_HARD_CAP_USDC), "max_venue_margin_frac": str(MAX_VENUE_MARGIN_FRAC),
-            "hl_funding_stop_per_h": str(HL_FUNDING_STOP_PER_H)}
+            "hl_funding_stop_per_h": str(HL_FUNDING_STOP_PER_H), "max_portfolio_leverage": str(MAX_PORTFOLIO_LEVERAGE)}
 
 
 def testnet_check(env: Mapping[str, str]) -> None:

@@ -136,6 +136,10 @@ def check_caps(cfg: E.Config, grant: Optional[gate.Grant]) -> None:
             raise gate.GateRefused(f"production keeps each venue's margin at or under {gate.MAX_VENUE_MARGIN_FRAC} (max_venue_margin_frac)")
         if cfg.hl_funding_stop_h is None or not Decimal(0) < cfg.hl_funding_stop_h <= gate.HL_FUNDING_STOP_PER_H:
             raise gate.GateRefused(f"production keeps the HL funding stop at or under {gate.HL_FUNDING_STOP_PER_H} an hour (hl_funding_stop_h)")
+        lev = cfg.max_portfolio_leverage
+        if lev is not None and (not lev.is_finite() or not Decimal(0) < lev <= gate.MAX_PORTFOLIO_LEVERAGE):
+            raise gate.GateRefused(f"production keeps the book's gross at or under {gate.MAX_PORTFOLIO_LEVERAGE}x its equity "
+                                   "(max_portfolio_leverage)")
         ref = E.Config()
         if (cfg.liq_amber_sigma < ref.liq_amber_sigma or cfg.liq_red_sigma < ref.liq_red_sigma or cfg.liq_black_sigma < ref.liq_black_sigma
                 or not cfg.liq_black_sigma < cfg.liq_red_sigma < cfg.liq_amber_sigma):
@@ -852,6 +856,7 @@ class PairExecutor:
         doc = {"env": self.cfg.env, "execution_mode": gate.EXECUTION_MODE, "live_order_capable": gate.LIVE_ORDER_CAPABLE,
                "production_gate": gate.production_readiness(),
                "venue_margin": {"cap": self.cfg.max_venue_margin_frac, "utilization": util},
+               "portfolio": {"lev_cap": E.portfolio_lev_cap(self.cfg), "leverage": E.portfolio_leverage(self.pairs, mk)},
                "funding": {"stop_per_h": self.cfg.hl_funding_stop_h, "pairs": funding},
                "books": {"ws_cache": None if self.books is None else self.books.stats(), "feeds": [f.status() for f in self.feeds],
                          "last_refresh": list(rep.get("refresh", ()))[-3:]},
