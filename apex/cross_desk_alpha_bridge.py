@@ -37,6 +37,17 @@ Honesty rules enforced in code
   execution cost, the residual earns the edge.
 * Every number on the wire is an exact ``Decimal`` string; a float anywhere in a snapshot raises. Output carries relative logical names only.
 * ``edition_scope = "prime_and_intafaced_only"``: the commercial APEX TERMINAL edition must never render the internal alpha queue.
+
+Wave 45-A live ingestion
+------------------------
+``LIVE_SOURCES`` (apart from the 14 pinned ``SOURCES``) classifies the other recorded snapshots by where their data really came from
+(``_classify_origin``: the intel summary's fixture list, a declared offline origin, the venue-measurements recorder provenance, a recorder
+snapshot's own sealed ``live_public`` declaration, else ``local_verified`` for a sealed local snapshot) and lets only measured fields
+create candidates: the cross-venue mark basis and funding spreads of ``telemetry_spine.json`` that clear the round-trip cost. Everything
+else (OEV oracle quorum, weather markets, G1-G3 ground truth, the Kalman stat-arb study, the Wave 42-B recorders) is context: counts and
+status, never a candidate. Nothing here relaxes a veto: a live-origin candidate still waits behind ``GLOBAL_POSTURE_NEW_RISK_BLOCKED``
+and ``R1_STRESS_NO_NEW_BORROWING``, and ``live_ingestion`` in the snapshot says which one holds each of them. The Center Book only ever
+crosses opposite LONG and SHORT live-origin theses; delta-neutral candidates are not netted.
 """
 from __future__ import annotations
 
@@ -1114,7 +1125,7 @@ SOURCES: Tuple[Tuple[str, str, str], ...] = (
     ("atomic_flash_loan_engine.json", "SIMULATED_FIXTURE", "apex.atomic_flash_loan_engine.v1"),
     ("nextgen_zero_cap_infra_kit.json", "SIMULATED_FIXTURE", "apex.nextgen_zero_cap_infra_kit.v1"),
 )
-_AS_OF_KEYS = ("as_of_ms", "now_ms", "generated_at_ms", "generated_ms", "decision_ts_ms")
+_AS_OF_KEYS = ("as_of_ms", "now_ms", "generated_at_ms", "generated_ms", "decision_ts_ms", "recorded_at_ms")
 _RECORDER_KEY = {"usd_rate_map.json": "r1_usd_rate_map"}
 # desk snapshots that are fixtures unless the intel summary positively lists them as verified, non-simulated upstreams
 _FIXTURE_DEFAULT_DESKS = frozenset({"liq_oracle_desk.json", "meme_shield_desk.json", "regime_detector.json"})
@@ -1379,6 +1390,200 @@ def _ingest_research(name: str, doc: Mapping[str, Any], ctx: Dict[str, Any]) -> 
             ctx["research_verdicts"][k] = v
 
 
+# ---------------------------------------------------------------------------
+# Wave 45-A live ingestion: which recorded snapshots are genuine measurements, which are fixtures, and what each may contribute
+# ---------------------------------------------------------------------------
+# Kept apart from SOURCES (the 14 files the 40-J contract pins). Columns: file, kind, expected schema, role, the venue_measurements
+# recorder key that vouches for its origin (None: none does), whether the snapshot is itself a recorder and may declare its own origin.
+#   candidates  may create candidates (only from measured fields, never from a model's probability)
+#   notes       context only: counts and status for the audit trail, never a candidate
+#   gate        a research verdict, reported; it gates its own engine's candidates and creates none
+LIVE_SOURCES: Tuple[Tuple[str, str, str, str, Optional[str], bool], ...] = (
+    ("telemetry_spine.json", "LIVE_MEASUREMENT", "apex.telemetry_spine.v1", "candidates", "hl_public_feeds", False),
+    ("oev_oracle.json", "LIVE_MEASUREMENT", "apex.oev_oracle.v1", "notes", "hl_public_feeds", False),
+    ("funding_basis.json", "DESK_SNAPSHOT", "apex.funding_basis.v1", "notes", None, False),
+    ("deribit_options_live.json", "LIVE_MEASUREMENT", "apex.deribit_options_live.v1", "notes", None, True),
+    ("defi_yields_pendle_live.json", "LIVE_MEASUREMENT", "apex.defi_yields_pendle_live.v1", "notes", None, True),
+    ("prediction_weather_calibration.json", "LIVE_MEASUREMENT", "apex.prediction_weather_calibration.v1", "notes", None, True),
+    ("stable_depeg_kimchi_live.json", "LIVE_MEASUREMENT", "apex.stable_depeg_kimchi_live.v1", "notes", None, True),
+    ("g1_g3_ground_truth_live.json", "LIVE_MEASUREMENT", "apex.g1_g3_ground_truth_live.v1", "notes", None, True),
+    ("ground_truth_desk.json", "DESK_SNAPSHOT", "apex.ground_truth.thermal_and_onchain.v1", "notes", "g2_ground_truth", False),
+    ("weather_markets.json", "DESK_SNAPSHOT", "apex.weather_markets.i2.v1", "notes", "i2_weather_markets", False),
+    ("hl_kalman_statarb.json", "RESEARCH_VERDICT", "apex.hl_tradable_kalman_statarb.v1", "gate", None, False),
+    ("meme_m7_m10_expansion.json", "DESK_SNAPSHOT", "apex.meme_m7_m10_expansion.v1", "notes", None, False),
+)
+_OFFLINE_DECLARATIONS = frozenset({"offline_only", "offline_sample", "offline_fixture"})
+_MAX_LIVE_ROWS = 40  # per snapshot: the strongest rows by edge; the report says how many were over the cap
+_TELEMETRY_CANDIDATE_POLICY = ("cross-venue basis and funding spreads that clear the round-trip cost become delta-neutral candidates from "
+                               "their measured fields; HIP-3 oracle dislocations are not candidates (no registered rule trades them)")
+
+
+def _classify_origin(name: str, doc: Mapping[str, Any], recorder_key: Optional[str], self_declares: bool, fixtures: set,
+                     origins: Mapping[str, str]) -> Tuple[str, str]:
+    """(data_origin, why). The first rule that applies wins and the default is the more cautious class."""
+    if name[:-5] in fixtures:
+        return "offline_sample", "intel_summary lists this feed as a simulated fixture"
+    declared = doc.get("data_origin")
+    if declared in _OFFLINE_DECLARATIONS:       # "offline_only" in a study's flags means no network, not fixture data; only the origin counts
+        return "offline_sample", "the snapshot declares an offline data origin"
+    vouched = origins.get(recorder_key) if recorder_key else None
+    if vouched in DATA_ORIGINS:
+        return vouched, f"venue_measurements recorder provenance: {recorder_key}"
+    if self_declares and declared == "live_public" and doc.get("live_order_capable") is False:
+        return "live_public", "a sealed public-data recorder snapshot declares live_public"
+    if self_declares and declared == "local_verified":
+        return "local_verified", "a sealed recorder snapshot declares local_verified"
+    return "local_verified", "sealed local snapshot; nothing vouches that it was measured live"
+
+
+def _quant(value: Any) -> Optional[Decimal]:
+    """A producer's long exact decimal string, cut to the wire's 6 places; None when it is not a finite number in range."""
+    if value is None or isinstance(value, (bool, float)) or not isinstance(value, (int, str)):
+        return None
+    try:
+        out = Decimal(str(value).strip())
+    except Exception:  # noqa: BLE001 - any parse failure is a refusal
+        return None
+    if not out.is_finite() or abs(out) > _MAX_ABS:
+        return None
+    return _w(out)
+
+
+def _live_candidate(symbol: str, desk: str, engine: str, edge_bp: Decimal, cost_bp: Decimal, horizon: Decimal, route: Tuple[str, ...],
+                    origin: str, ts: int, cfg: BridgeConfig) -> Optional[Dict[str, Any]]:
+    cand = {"symbol": symbol, "venue": "hyperliquid", "desk_id": desk, "source_engine": engine, "direction": "NEUTRAL_ARB",
+            "raw_edge_bp": _w(edge_bp), "est_cost_bp": cost_bp, "confidence_0_1": cfg.default_prior_confidence,
+            "confidence_source": "DEFAULT_PRIOR", "capital_required_usd": cfg.reference_notional_usd,
+            "notional_usd": cfg.reference_notional_usd, "notional_basis": "REFERENCE", "data_origin": origin, "provenance_verified": True,
+            "ts_ms": ts, "financed": False, "horizon_days": horizon, "route": list(route)}
+    try:
+        normalize_candidate(cand)
+    except BridgeInputError:
+        return None
+    return cand
+
+
+def _ingest_telemetry_spine(doc: Mapping[str, Any], origin: str, stale: bool, cfg: BridgeConfig, cands: List[Dict[str, Any]],
+                            rep: Dict[str, Any]) -> None:
+    """Cross-venue mark basis (Hyperliquid against Binance, else Bybit / OKX) and funding spreads that beat the round-trip cost."""
+    ts = _as_of(doc)
+    rep["candidate_policy"] = _TELEMETRY_CANDIDATE_POLICY
+    seen, below, skipped, rows = 0, 0, 0, []
+    for key in ("basis_adjusted_spreads", "fallback_basis_adjusted_spreads"):
+        for row in doc.get(key) if isinstance(doc.get(key), list) else []:
+            seen += 1
+            adj = _quant(row.get("adjusted_bp")) if isinstance(row, Mapping) else None
+            coin = _clean_label(row.get("coin")) if isinstance(row, Mapping) else None
+            cex = _clean_label(row.get("cex_venue") or "binance") if isinstance(row, Mapping) else None
+            if adj is None or coin is None or cex is None:
+                skipped += 1
+            elif abs(adj) <= cfg.carry_round_trip_cost_bp:
+                below += 1
+            else:
+                rows.append((abs(adj), "basis", coin, cex, _ONE))
+    for row in doc.get("funding_spreads") if isinstance(doc.get("funding_spreads"), list) else []:
+        seen += 1
+        coin = _clean_label(row.get("coin")) if isinstance(row, Mapping) else None
+        if coin is None or row.get("hl_cap_pin") is True:       # a rate pinned at the venue cap is not a marginal price
+            skipped += 1
+            continue
+        best: Optional[Tuple[Decimal, str]] = None
+        for cex in ("bybit", "okx", "binance"):
+            leg = row.get(cex) if isinstance(row.get(cex), Mapping) else None
+            spread = _quant(leg.get("spread_annualized")) if leg else None
+            if spread is not None and (best is None or abs(spread) > best[0]):
+                best = (abs(spread), cex)
+        if best is None:
+            skipped += 1
+            continue
+        edge = best[0] * _BP * cfg.carry_horizon_days / D(365)    # an annualised fraction, over the carry horizon, in bp
+        if edge <= cfg.carry_round_trip_cost_bp:
+            below += 1
+        else:
+            rows.append((edge, "funding", coin, best[1], cfg.carry_horizon_days))
+    rows.sort(key=lambda r: (-r[0], r[1], r[2], r[3]))
+    kept = rows[:_MAX_LIVE_ROWS]
+    ingested = 0
+    seen_ids: set = set()
+    for edge, kind, coin, cex, horizon in kept:
+        if stale or ts is None:
+            break
+        cand = _live_candidate(coin, f"telemetry_{kind}_{cex}", "TS_BASIS" if kind == "basis" else "TS_FUNDING", edge,
+                               cfg.carry_round_trip_cost_bp, horizon, ("hyperliquid", cex), origin, ts, cfg)
+        if cand is None:
+            skipped += 1
+            continue
+        key = (cand["desk_id"], coin)
+        if key in seen_ids:                                     # one row per coin per leg venue: the stronger one came first
+            continue
+        seen_ids.add(key)
+        cands.append(cand)
+        ingested += 1
+    rep.update(candidate_rows_seen=seen, rows_below_round_trip_cost=below, rows_skipped_invalid=skipped,
+               rows_over_cap=max(len(rows) - len(kept), 0), candidates_ingested=ingested)
+
+
+def _notes_for(name: str, doc: Mapping[str, Any]) -> Dict[str, Any]:
+    """Counts and statuses only: what a non-candidate snapshot says about itself, for the audit trail."""
+    def count(value: Any) -> Optional[int]:
+        return len(value) if isinstance(value, (list, dict)) else None
+
+    def label(value: Any) -> Optional[str]:
+        return _clean_label(value)
+    summ = doc.get("summary") if isinstance(doc.get("summary"), Mapping) else {}
+    if name == "oev_oracle.json":
+        return {"status": label(summ.get("status")), "assets_monitored": summ.get("assets_monitored") if type(summ.get("assets_monitored")) is int else None,
+                "crit_assets": count(summ.get("crit_assets")), "viable_opportunities": summ.get("viable_opportunities")
+                if type(summ.get("viable_opportunities")) is int else None, "candidate_rows": count(doc.get("oev_opportunities")),
+                "candidate_policy": "an OEV opportunity needs a liquidation target and a bid budget; none is turned into a flat-notional candidate"}
+    if name in ("weather_markets.json",):
+        return {"markets": count(doc.get("markets")), "model_flagged_trades": count(doc.get("actionable_trades")),
+                "candidate_policy": "prediction-market stakes rest on an unvalidated forecast probability: context only, never a candidate"}
+    if name == "hl_kalman_statarb.json":
+        verdict = doc.get("verdict") if isinstance(doc.get("verdict"), Mapping) else {}
+        return {"edge_status": label(verdict.get("edge_status")), "passes": verdict.get("edge_status") == "PASSES_DEV_BAR_FORWARD_ONLY",
+                "candidate_policy": "a research verdict gates its own engine and creates no candidate"}
+    if name == "meme_m7_m10_expansion.json":
+        return {"modules_built": summ.get("modules_built") if type(summ.get("modules_built")) is int else None,
+                "pending_live_feeds": summ.get("pending_live_feeds_count") if type(summ.get("pending_live_feeds_count")) is int else None,
+                "candidate_policy": "provenance and context only"}
+    srcs = doc.get("sources") if isinstance(doc.get("sources"), Mapping) else {}
+    ok = sum(1 for r in srcs.values() if isinstance(r, Mapping) and r.get("status") == "OK")
+    return {"status": label(doc.get("status")), "sources_ok": ok, "sources_total": len(srcs), "candidate_policy": "provenance and context only"}
+
+
+def _load_live_sources(root: Optional[Path], now: int, cfg: BridgeConfig, cands: List[Dict[str, Any]], notes: Dict[str, Any],
+                       fixtures: set, origins: Mapping[str, str]) -> List[Dict[str, Any]]:
+    """Read the LIVE_SOURCES snapshots under the same strict rules as SOURCES (shape, seal, age) and classify each one's origin."""
+    rows: List[Dict[str, Any]] = []
+    for name, kind, schema, role, recorder_key, self_declares in LIVE_SOURCES:
+        rec: Dict[str, Any] = {"name": name, "kind": kind, "role": role, "status": "ABSENT", "integrity_verified": False, "data_origin": None,
+                               "evidence_class": None, "origin_basis": None, "as_of_ms": None, "age_ms": None, "candidates_ingested": 0}
+        doc = _read_strict_json(root / name) if root is not None else None
+        if doc is None and root is not None and (root / name).exists():
+            rec["status"] = "INVALID"
+        elif doc is not None:
+            if not (isinstance(doc, dict) and doc.get("schema") == schema and doc.get("live_order_capable") is not True
+                    and doc.get("paper_shadow_only", True) is True):
+                rec["status"] = "INVALID"
+            elif not _seal_ok(doc):
+                rec["status"] = "UNVERIFIED"                    # tampered, or sealed some other way: not used at all
+            else:
+                rec["integrity_verified"] = True
+                ts = _as_of(doc)
+                stale = ts is None or now - ts > cfg.max_age_ms or ts > now + cfg.max_age_ms
+                origin, why = _classify_origin(name, doc, recorder_key, self_declares, fixtures, origins)
+                rec.update(as_of_ms=ts, age_ms=None if ts is None else now - ts, status="STALE" if stale else "LOADED", data_origin=origin,
+                           evidence_class=_evidence_class(origin), origin_basis=why)
+                if role == "candidates":
+                    _ingest_telemetry_spine(doc, origin, stale, cfg, cands, rec)
+                else:
+                    rec["notes"] = _notes_for(name, doc)
+                    notes[name[:-5]] = rec["notes"]
+        rows.append(rec)
+    return rows
+
+
 @_exact
 def load_state_sources(state_dir: Any = None, *, now_ms: int, config: Optional[BridgeConfig] = None) -> Dict[str, Any]:
     """Read every available snapshot read-only and return ``{candidates, context, sources, notes}``. Absent files are reported, not faked."""
@@ -1433,8 +1638,9 @@ def load_state_sources(state_dir: Any = None, *, now_ms: int, config: Optional[B
                 if name == "venue_measurements.json":
                     origins = dict(notes.get("recorders_provenance", {}))
         sources.append(rec)
+    live_sources = _load_live_sources(root, now, cfg, cands, notes, fixtures, origins)
     return {"candidates": cands, "context": ctx, "sources": sources, "notes": notes,
-            "state_present": root is not None}
+            "state_present": root is not None, "live_sources": live_sources}
 
 
 # ---------------------------------------------------------------------------
@@ -1448,7 +1654,7 @@ def build_cross_desk_bridge_snapshot(*, candidates: Optional[Iterable[Any]] = No
     now = _ms(int(time.time_ns() // 1_000_000) if now_ms is None else now_ms, "now_ms")
     cfg = _cfg(config)
     loaded = load_state_sources(state_dir, now_ms=now, config=cfg) if load_state else {
-        "candidates": [], "context": empty_context(), "sources": [], "notes": {}, "state_present": False}
+        "candidates": [], "context": empty_context(), "sources": [], "notes": {}, "state_present": False, "live_sources": []}
     ctx = merge_contexts(loaded["context"], context or {})
     all_candidates = list(loaded["candidates"]) + list(candidates or [])
     decisions = fuse_candidates(all_candidates, as_of_ms=now, context=ctx, config=cfg)
@@ -1463,6 +1669,7 @@ def build_cross_desk_bridge_snapshot(*, candidates: Optional[Iterable[Any]] = No
                     "research_verdicts_are_gates_not_signals": True, "vetoes_apply_whatever_their_origin": True},
         "config": cfg.to_wire(),
         "sources": loaded["sources"], "state_present": loaded["state_present"],
+        "live_ingestion": _live_ingestion(loaded, decisions),
         "context_summary": _context_summary(ctx, loaded["notes"]),
         **decisions,
         "causality": {"visible_rule": "ts_ms <= as_of_ms", "prefix_sha256": prefix, "proof_function": "prove_causal_prefix"},
@@ -1471,6 +1678,44 @@ def build_cross_desk_bridge_snapshot(*, candidates: Optional[Iterable[Any]] = No
     _assert_viewer_safe(doc)
     doc["snapshot_sha256"] = compute_snapshot_sha256(doc)
     return doc
+
+
+def _live_ingestion(loaded: Mapping[str, Any], decisions: Mapping[str, Any]) -> Dict[str, Any]:
+    """Wave 45-A audit block: where each snapshot's evidence class came from, how many candidates are live-origin, and (when the live
+    queue is empty) exactly which constitutional veto keeps each of them out. It reads the decisions; it never changes one."""
+    rows = [dict(r) for r in loaded.get("live_sources", [])]
+    for r in loaded["sources"]:
+        if r["name"] == "usd_rate_map.json" and r["data_origin"] is not None:      # the R1 snapshot is a SOURCES file; shown here with the rest
+            rows.insert(0, {**r, "role": "candidates", "evidence_class": _evidence_class(r["data_origin"]),
+                            "origin_basis": "venue_measurements recorder provenance r1_usd_rate_map, else the snapshot's own declaration"})
+    queued = decisions["live_actionable_queue"] + decisions["shadow_model_queue"]
+    visible = queued + [r for r in decisions["rejected"] if r.get("data_origin") in DATA_ORIGINS]
+    by_class: Dict[str, int] = {}
+    for e in visible:
+        cls = _evidence_class(e["data_origin"])
+        by_class[cls] = by_class.get(cls, 0) + 1
+    blocked: Dict[str, int] = {}
+    for r in decisions["rejected"]:
+        if r.get("data_origin") in LIVE_ELIGIBLE_ORIGINS:
+            key = "+".join(sorted(r["reason_codes"]))
+            blocked[key] = blocked.get(key, 0) + 1
+    live_count = len(decisions["live_actionable_queue"])
+    why_empty: List[str] = []
+    if live_count == 0:
+        if blocked:
+            why_empty.append("every live-origin candidate was stopped by a veto (see live_origin_rejections)")
+        if not blocked and not by_class.get("LIVE_MEASUREMENT") and not by_class.get("LOCAL_VERIFIED"):
+            why_empty.append("no live-origin or locally verified candidate is visible: simulated fixtures are quarantined and nothing else qualified")
+    return {
+        "policy": "origin classes come from sealed snapshots only; a fixture, an offline snapshot or an unverified seal never reaches the live queue",
+        "sources": rows,
+        "visible_candidates_by_evidence_class": {k: by_class[k] for k in sorted(by_class)},
+        "fixtures_in_live_queue": any(e["data_origin"] == "offline_sample" for e in decisions["live_actionable_queue"]),
+        "live_origin_rejections": {k: blocked[k] for k in sorted(blocked)},
+        "live_queue_empty_because": why_empty,
+        "center_book_note": ("the Center Book crosses opposite LONG and SHORT live-origin theses on one underlying; delta-neutral "
+                             "candidates are never netted"),
+    }
 
 
 def _context_summary(ctx: Mapping[str, Any], notes: Mapping[str, Any]) -> Dict[str, Any]:

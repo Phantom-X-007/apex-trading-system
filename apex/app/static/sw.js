@@ -20,11 +20,38 @@ const PAGE_WAIT_UPDATED_MS = 30000;      // ... unless the app was just updated:
 const UPDATE_WINDOW_MS = 10 * 60 * 1000;
 let updatedAt = 0;                       // when this worker took over or saw the PC serve a changed page
 
+// Wave 45-A: the 20 V2 scripts and styles the unified terminal loads besides app.js / app.css. The page names them as /v2/<file>?v=<mtime>,
+// which only exists in Cache Storage after a first online visit; so a phone that installs the app and then goes offline lacked them. They
+// are kept at install under their plain path (never a query string, never /api/, never a ?t= link), best effort: a file the PC does not
+// answer 200 for is skipped and still arrives on the next online visit. An offline request for /v2/<file>?v=<mtime> with no exact kept copy
+// falls back to the plain-path copy below. The list is the same 20 stems the code check in the fetch handler already treats as the app's code.
+const V2_PRECACHE = [
+  "/v2/admin_console.js", "/v2/alert_triage.js", "/v2/arsenal_viz.js", "/v2/chart.js", "/v2/cockpit_viz.js", "/v2/depth.js",
+  "/v2/edition_studio.js", "/v2/frontier_os.css", "/v2/frontier_viz.js", "/v2/intel_workbench.js", "/v2/live.css", "/v2/live.js",
+  "/v2/predictions_viz.js", "/v2/pro_widgets.js", "/v2/sim_studio.js", "/v2/terminal.css", "/v2/ticker_tape.js", "/v2/venue_hub.js",
+  "/v2/war_room_viz.js", "/v2/wow_skin.css",
+];
+const precacheable = (p) => typeof p === "string" && /^\/v2\/[a-z0-9_]+\.(js|css)$/.test(p);       // a plain static path: no query, no folder, no /api/
+async function precacheShell() {
+  try {
+    const cache = await caches.open(SHELL);
+    await Promise.all(V2_PRECACHE.filter(precacheable).map(async (p) => {
+      try {
+        const res = await fetch(p);
+        if (res && res.ok && !res.redirected && res.type === "basic") await cache.put(p, res.clone());
+      } catch (e) { }
+    }));
+  } catch (e) { }
+}
+
 const bodyOf = async (r) => { try { if (!r) return null; const c = typeof r.clone === "function" ? r.clone() : r; return typeof c.text === "function" ? await c.text() : (typeof c.body === "string" ? c.body : null); } catch (e) { return null; } };
 const hasAuthTokenMeta = (html) => typeof html === "string" && /<meta\b[^>]*\bname\s*=\s*["']?apex-token["']?/i.test(html);
 const offline = () => new Response("<!doctype html><meta name=color-scheme content=dark><body style='background:#060706;color:#e8ecdf;font:15px system-ui;display:grid;place-items:center;height:100vh;margin:0'>APEX can't reach the PC right now. Check the PC is on and try again.", { headers: { "Content-Type": "text/html; charset=utf-8" } });
 
-self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("install", (e) => {
+  self.skipWaiting();
+  if (e && typeof e.waitUntil === "function") e.waitUntil(precacheShell());
+});
 self.addEventListener("activate", (e) => e.waitUntil((async () => {
   updatedAt = Date.now();
   for (const k of await caches.keys()) if (k !== SHELL) await caches.delete(k);
@@ -110,7 +137,12 @@ self.addEventListener("fetch", (e) => {
       }
       const kept = await cache.match(req);                         // versioned scripts, styles, fonts, icons: kept copy first
       if (kept) return kept;
-      const res = await fetch(req);
+      let res;
+      try { res = await fetch(req); } catch (err) {
+        const pre = V2_PRECACHE.includes(url.pathname) ? await cache.match(url.origin + url.pathname) : null;   // offline: the install-time copy of the same file
+        if (pre) return pre;
+        throw err;
+      }
       if (res.ok) Promise.resolve(cache.put(req, res.clone())).then(() => pruneOlderVersions(cache, req)).catch(() => {});
       else if (res.status === 401 || res.status === 403) await forget(req);
       return res;

@@ -5,13 +5,40 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal
 from hashlib import sha256
+from importlib.util import find_spec
 import json
+import os
+import sys
 
 D = Decimal
 ZERO = D(0)
 PAPER_SHADOW_ONLY = True
 LIVE_ORDER_CAPABLE = False
 _MS_DAY = 86_400_000
+
+# --- Wave 45-A: the instant gate's share/authority comparisons run on the compiled speed-stack kernel when it is built --------------
+# apex.core_bridge.fast_meme_shield_eval (Rust `eval_meme_shield_bitmask` when apex_core is importable, APEX_RUST_CORE is not "0", the
+# build's contract matches and a parity canary agrees; its exact integer Python twin otherwise). The kernel compares integer basis
+# points against fixed caps, so a Decimal share is turned into the exact CEILING of its basis points (ceil(x) > cap <=> x > cap for an
+# integer cap): the decision is the same as `quantity > supply * cap` on every input, whichever engine answers. Without the kernel the
+# original Decimal comparisons run untouched (the Python route IS the old code). Everything the kernel has no counterpart for (sniper
+# share, deployer history, funding graph, FDV, social timing, dump clock) stays plain Decimal Python on both routes.
+RUST_KERNEL = "eval_meme_shield_bitmask"
+RUST_SWITCH = "APEX_RUST_CORE"                       # "0" forces the Python twin, as in apex.core_bridge
+_BPS = 10_000
+_FAIL_MINT, _FAIL_FREEZE, _FAIL_LP = 1 << 0, 1 << 1, 1 << 2
+_FAIL_TOP10, _FAIL_DEV, _FAIL_BUNDLER = 1 << 3, 1 << 4, 1 << 5
+_FAIL_INVALID = 1 << 31
+_SLOTS = {                                           # slot: (kernel fail bit, the cap the kernel carries, in basis points)
+    "top10": (_FAIL_TOP10, 3_000),                   # concentration and cluster share: a 30 % cap of supply
+    "dev": (_FAIL_DEV, 2_000),                       # deployer self-buy: a 20 % cap
+    "bundler": (_FAIL_BUNDLER, 1_000),               # same-block bundle: a 10 % cap
+}
+_NEUTRAL_LIQUIDITY_CENTS = 100_000                   # exactly the kernel's floor, so its liquidity bit never fires here
+_EXACT_DIGITS = 60                                   # a Decimal wider than this keeps the plain Decimal comparison
+
+_bridge_cache = [None]                               # [the apex.core_bridge module, or False when it cannot be used]
+_canary_cache: dict = {}                             # id of a compiled kernel -> (the kernel, whether it agreed with the Python twin)
 
 
 def number(value: Decimal, *, positive: bool = False) -> Decimal:
@@ -223,6 +250,134 @@ class ShieldReport:
     exit_required: bool
 
 
+def _py_gate_mask(mint_ok: bool, freeze_ok: bool, lp_ok: bool, top10: int, dev: int, bundler: int) -> int:
+    """The kernel's rule for the six checks used here, in plain integers (its exact Python twin: core_bridge._meme_shield_py)."""
+    return ((0 if mint_ok else _FAIL_MINT) | (0 if freeze_ok else _FAIL_FREEZE) | (0 if lp_ok else _FAIL_LP)
+            | (_FAIL_TOP10 if top10 > _SLOTS["top10"][1] else 0) | (_FAIL_DEV if dev > _SLOTS["dev"][1] else 0)
+            | (_FAIL_BUNDLER if bundler > _SLOTS["bundler"][1] else 0))
+
+
+def _core_bridge():
+    """apex.core_bridge, imported only when apex_core is installed (the bridge pulls in numpy and pandas), else None."""
+    module = sys.modules.get("apex.core_bridge")
+    if module is not None:
+        return module
+    if _bridge_cache[0] is None:
+        try:
+            if find_spec("apex_core") is None:
+                _bridge_cache[0] = False
+            else:
+                from apex import core_bridge
+                _bridge_cache[0] = core_bridge
+        except Exception:                            # a broken wheel or a half-built core never blocks the Python twin
+            _bridge_cache[0] = False
+    return _bridge_cache[0] or None
+
+
+def _canary_vectors():
+    for mint_ok in (True, False):
+        for freeze_ok in (True, False):
+            for lp_ok in (True, False):
+                for top10 in (0, 2_999, 3_000, 3_001, _BPS):
+                    for dev in (0, 2_000, 2_001):
+                        for bundler in (0, 1_000, 1_001):
+                            yield mint_ok, freeze_ok, lp_ok, top10, dev, bundler
+
+
+def _kernel_agrees(fn) -> bool:
+    """One parity pass of the compiled kernel against the twin over every boundary of the six checks; cached per kernel."""
+    cached = _canary_cache.get(id(fn))
+    if cached is not None and cached[0] is fn:                # the entry holds the function, so its id cannot be reused while cached
+        return cached[1]
+    try:
+        agreed = True
+        for vector in _canary_vectors():
+            expected = _py_gate_mask(*vector)
+            if tuple(fn(*vector, _NEUTRAL_LIQUIDITY_CENTS, 0, False, False)) != (expected == 0, expected):
+                agreed = False
+                break
+    except Exception:
+        agreed = False
+    _canary_cache[id(fn)] = (fn, agreed)
+    return agreed
+
+
+def _resolve_route() -> tuple:
+    """(the compiled kernel or None, status). The route, the build's contract check and the switch are apex.core_bridge's own."""
+    if os.environ.get(RUST_SWITCH, "1") == "0":
+        return None, {"engine": "python", "rust_kernel_used": False, "rust_kernel_name": "", "reason": f"switched off ({RUST_SWITCH}=0)"}
+    bridge = _core_bridge()
+    if bridge is None:
+        return None, {"engine": "python", "rust_kernel_used": False, "rust_kernel_name": "", "reason": "apex_core is not importable"}
+    try:
+        fn, why = bridge._speed_route("meme_shield")
+        if fn is not None and not _kernel_agrees(fn):
+            fn, why = None, "python: the compiled kernel disagreed with its twin on the parity canary"
+    except Exception as exc:
+        fn, why = None, f"python: the kernel route is unreadable ({type(exc).__name__})"
+    used = fn is not None
+    return fn, {"engine": "rust" if used else "python", "rust_kernel_used": used, "rust_kernel_name": RUST_KERNEL if used else "",
+                "reason": "rust" if used else why}
+
+
+def gate_engine_status() -> dict:
+    """Which engine decides the instant gate right now, and why not the Rust where it is not. Reports facts, decides nothing."""
+    return _resolve_route()[1]
+
+
+class _GateEngine:
+    """One evaluation's use of the kernel: resolves the engine once, counts its calls, and ORs together every mask it saw. Without a
+    kernel it makes no calls at all and the original comparisons decide."""
+    __slots__ = ("fn", "status", "calls", "rust_calls", "seen")
+
+    def __init__(self):
+        self.fn, self.status = _resolve_route()       # no kernel (not built, switched off, stale contract, failed canary): the local twin decides
+        self.calls = self.rust_calls = self.seen = 0
+
+    def mask(self, mint_ok: bool = True, freeze_ok: bool = True, lp_ok: bool = True, top10: int = 0, dev: int = 0, bundler: int = 0) -> int:
+        """The kernel's fail bits for these six checks. The inputs here are bools and ints in range by construction, so the compiled
+        function is called directly (apex.core_bridge.fast_meme_shield_eval re-validates them, which costs ten times the kernel)."""
+        self.calls += 1
+        mask = None
+        if self.fn is not None:
+            try:
+                passed, raw = self.fn(mint_ok, freeze_ok, lp_ok, top10, dev, bundler, _NEUTRAL_LIQUIDITY_CENTS, 0, False, False)
+            except Exception:                          # a kernel that raises is not trusted: the twin answers this call
+                raw = None
+            if raw is not None:
+                if raw & _FAIL_INVALID or bool(passed) != (raw == 0):
+                    raise ValueError("meme shield kernel refused its inputs")  # fail closed: never read a bit off a refused call
+                mask = raw
+                self.rust_calls += 1
+        if mask is None:
+            mask = _py_gate_mask(mint_ok, freeze_ok, lp_ok, top10, dev, bundler)
+        self.seen |= mask
+        return mask
+
+    def authorities_unsafe(self, auth: Authority) -> bool:
+        if self.fn is None:                          # the Python route is the original comparison, unchanged
+            return auth.mint_live or auth.freeze_live or not auth.lp_locked
+        return bool(self.mask(not auth.mint_live, not auth.freeze_live, auth.lp_locked) & (_FAIL_MINT | _FAIL_FREEZE | _FAIL_LP))
+
+    def over(self, slot: str, quantity: Decimal, supply: Decimal, cap: Decimal) -> bool:
+        """quantity > supply * cap, decided by the kernel when the cap is the slot's own and both sides are exact integers' worth."""
+        if self.fn is None:                          # the Python route is the original comparison, unchanged
+            return quantity > supply * cap
+        bit, cap_bps = _SLOTS[slot]
+        bps = _share_bps(quantity, supply)
+        if bps is None or cap != D(cap_bps) / _BPS:
+            return quantity > supply * cap
+        return bool(self.mask(**{slot: bps}) & bit)
+
+
+def _share_bps(quantity: Decimal, supply: Decimal) -> int | None:
+    """ceil(quantity / supply in basis points), at most 10,000, from exact integer ratios; None when a magnitude is out of range."""
+    if not (-_EXACT_DIGITS <= quantity.adjusted() <= _EXACT_DIGITS and -_EXACT_DIGITS <= supply.adjusted() <= _EXACT_DIGITS) or supply <= ZERO:
+        return None
+    (qn, qd), (sn, sd) = quantity.as_integer_ratio(), supply.as_integer_ratio()
+    return min(-(-(qn * sd * _BPS) // (qd * sn)), _BPS)
+
+
 def _graph(links: list[FundingLink], *, incoming: bool = False):
     edges = defaultdict(list)
     for link in links:
@@ -251,7 +406,8 @@ def _neighborhood(wallets, graph):
     return reached, refs
 
 
-def _evaluate(view: ShieldSnapshot, *, continuous: bool) -> ShieldReport:
+def _evaluate(view: ShieldSnapshot, *, continuous: bool, engine: _GateEngine | None = None) -> ShieldReport:
+    engine = engine or _GateEngine()
     launch = view.launch
     require_causal(view.decision, launch, *view.events)
     if view.seed_evidence is not None:
@@ -279,9 +435,9 @@ def _evaluate(view: ShieldSnapshot, *, continuous: bool) -> ShieldReport:
     def flag(name, refs):
         flags[name] = tuple(sorted(set(refs)))
 
-    def share(name, quantity, threshold, refs):
+    def share(name, quantity, threshold, refs, slot=None):
         metrics[name] = quantity / supply
-        if quantity > supply * threshold:
+        if (engine.over(slot, quantity, supply, threshold) if slot else quantity > supply * threshold):
             flag(name, refs)
 
     links = buckets[FundingLink]
@@ -314,7 +470,7 @@ def _evaluate(view: ShieldSnapshot, *, continuous: bool) -> ShieldReport:
     bundle_size = sum((buy.quantity for buy in bundle), ZERO)
     metrics["same_block_bundle"] = bundle_size / supply
     peer_buys = [buy for buy in same_slot if buy.buyer != launch.deployer]
-    if peer_buys or bundle_size > supply * D(".10"):
+    if peer_buys or engine.over("bundler", bundle_size, supply, D(".10")):
         flag("same_block_bundle", (buy.ref for buy in (*bundle, *peer_buys)))
 
     snipers = defaultdict(lambda: ZERO)
@@ -332,7 +488,7 @@ def _evaluate(view: ShieldSnapshot, *, continuous: bool) -> ShieldReport:
 
     self_buys = [buy for buy in buys if buy.buyer in neighbors and buy.at.ms - launch.at.ms <= 1_000]
     share("deployer_self_buy", sum((buy.quantity for buy in self_buys), ZERO), D(".20"),
-          (buy.ref for buy in self_buys))
+          (buy.ref for buy in self_buys), "dev")
 
     if buckets[Liquidity]:
         liquidity = buckets[Liquidity][-1]
@@ -343,7 +499,7 @@ def _evaluate(view: ShieldSnapshot, *, continuous: bool) -> ShieldReport:
             flag("fdv_to_real_liq", (liquidity.ref,))
     if buckets[Authority]:
         auth = buckets[Authority][-1]
-        if auth.mint_live or auth.freeze_live or not auth.lp_locked:
+        if engine.authorities_unsafe(auth):
             flag("authorities", (auth.ref,))
 
     social = [
@@ -374,7 +530,7 @@ def _evaluate(view: ShieldSnapshot, *, continuous: bool) -> ShieldReport:
             holders = dict(frame.ranked())
             if sum(holders.values(), ZERO) > supply:
                 raise ValueError("holder balances exceed supply")
-            share("concentration", sum(list(holders.values())[:10], ZERO), D(".30"), (frame.ref,))
+            share("concentration", sum(list(holders.values())[:10], ZERO), D(".30"), (frame.ref,), "top10")
             # Only identified funding links contribute to a cluster, even if a single whale is large.
             largest = ZERO
             cluster_refs = ()
@@ -385,7 +541,7 @@ def _evaluate(view: ShieldSnapshot, *, continuous: bool) -> ShieldReport:
                     size = sum((holders[member] for member in members), ZERO)
                     if size > largest:
                         largest, cluster_refs = size, (frame.ref, *refs)
-            share("cluster_share", largest, D(".30"), cluster_refs)
+            share("cluster_share", largest, D(".30"), cluster_refs, "top10")
         dumps = [
             sell.ref for sell in buckets[Sell]
             if sell.seller == launch.deployer and sell.at.ms - launch.at.ms <= 60_000
@@ -411,6 +567,59 @@ def evaluate_fast_gate(view: ShieldSnapshot) -> ShieldReport:
 def evaluate_exit_triggers(view: ShieldSnapshot) -> ShieldReport:
     """Evaluate all observable red flags, including slow post-entry checks."""
     return _evaluate(view, continuous=True)
+
+
+TOKEN_SCORE_SCHEMA = "apex.meme_shield.token_score.v1"
+
+
+@dataclass(frozen=True)
+class TokenScore:
+    """A ShieldReport plus honest telemetry about which engine answered the kernel-backed checks. ShieldReport itself is unchanged, so
+    recorded rows, digests and equality between engines are unaffected; this wrapper is never recorded."""
+    report: ShieldReport
+    rust_kernel_used: bool            # True only when the compiled kernel (after its parity canary) answered the kernel-backed checks
+    rust_kernel_name: str             # the compiled kernel's name when used, else ""
+    engine: str                       # "rust" or "python"
+    engine_reason: str                # "rust", or why the Python twin decided
+    kernel_calls: int                 # how many kernel decisions this evaluation made
+    gate_mask: int                    # every kernel fail bit seen, ORed (informational; the report's flags are the decision)
+    rust_kernel_calls: int = 0        # how many of those the compiled kernel answered (any other fell to the Python twin)
+    schema: str = TOKEN_SCORE_SCHEMA
+    paper_shadow_only: bool = PAPER_SHADOW_ONLY
+    live_order_capable: bool = LIVE_ORDER_CAPABLE
+
+    @property
+    def snapshot_sha256(self) -> str:
+        return self.report.snapshot_sha256
+
+    @property
+    def allowed(self) -> bool:
+        return self.report.allowed
+
+    def to_dict(self) -> dict:
+        return {"schema": self.schema, "snapshot_sha256": self.snapshot_sha256, "score": self.report.score, "allowed": self.report.allowed,
+                "exit_required": self.report.exit_required, "flags": list(self.report.flags),
+                "metrics": {key: str(value) for key, value in sorted(self.report.metrics.items())},
+                "rust_kernel_used": self.rust_kernel_used, "rust_kernel_name": self.rust_kernel_name, "engine": self.engine,
+                "engine_reason": self.engine_reason, "kernel_calls": self.kernel_calls, "rust_kernel_calls": self.rust_kernel_calls,
+                "gate_mask": self.gate_mask,
+                "paper_shadow_only": self.paper_shadow_only, "live_order_capable": self.live_order_capable}
+
+
+def score_token_fast(view: ShieldSnapshot, *, continuous: bool = False) -> TokenScore:
+    """The instant gate (continuous=False: entry checks over cached memory) or the full post-entry score (continuous=True: concentration
+    and cluster share too), with telemetry on whether the compiled Rust speed-stack kernel decided. The report is exactly what
+    evaluate_fast_gate / evaluate_exit_triggers return for the same snapshot, whichever engine answers."""
+    engine = _GateEngine()
+    report = _evaluate(view, continuous=continuous, engine=engine)
+    status = engine.status
+    used = engine.rust_calls > 0                                   # a kernel that answered nothing did not decide anything
+    if used:
+        reason = "rust" if engine.rust_calls == engine.calls else "rust (some calls fell to the Python twin)"
+    else:
+        reason = status["reason"] if not status["rust_kernel_used"] else "python: no kernel-backed check ran or the kernel raised"
+    return TokenScore(report, used, RUST_KERNEL if used else "", "rust" if used else "python", reason, engine.calls, engine.seen,
+                      engine.rust_calls)
 
 
 def factory_identities(view: ShieldSnapshot) -> frozenset[str]:
