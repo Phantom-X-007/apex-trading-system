@@ -663,6 +663,8 @@ def _empty_state(now_iso: str) -> Dict[str, Any]:
         "fills_total": 0,
         "wins": 0,
         "losses": 0,
+        "total_closed_trades_count": 0,
+        "family_closed_totals": {},
         "open_positions": [],
         "closed_trades": [],
         "equity_curve": [],
@@ -685,6 +687,227 @@ def _norm_coin(sym: str) -> str:
     if s.endswith("-PERP"):
         s = s[:-5]
     return s
+
+
+def _xarb_ext_venue_upper(sp: Mapping[str, Any]) -> str:
+    ext = str(sp.get("ext_venue") or "").strip().upper()
+    if ext:
+        return ext
+    venues = sp.get("venues")
+    if isinstance(venues, (list, tuple)):
+        for v in venues:
+            vu = str(v or "").strip().upper()
+            if vu and vu != "HYPERLIQUID":
+                return vu
+    return ""
+
+
+def _signed_xarb_spread_ann(sp: Mapping[str, Any]) -> Decimal:
+    """Return signed (hl_ann_pct - ext_ann_pct) annualized funding spread (never abs())."""
+    hl_raw = sp.get("hl_ann_pct")
+    ext_raw = sp.get("ext_ann_pct") if sp.get("ext_ann_pct") is not None else sp.get("bybit_ann_pct")
+    if hl_raw is not None and ext_raw is not None:
+        return _dec(hl_raw) - _dec(ext_raw)
+    raw = _dec(sp.get("spread_ann_pct"))
+    action = str(sp.get("action") or "").strip().lower()
+    if raw > Decimal("0") and "long hl" in action:
+        return -raw
+    return raw
+
+
+def _xarb_leg_sign(venue: str, side: str) -> Decimal:
+    """Return +1 if leg profits when hl_ann > ext_ann (SHORT HL / LONG EXT), else -1."""
+    v = str(venue or "").strip().lower()
+    s = str(side or "").strip().lower()
+    if v == "hyperliquid":
+        return Decimal("1") if s == "short" else Decimal("-1")
+    return Decimal("1") if s == "long" else Decimal("-1")
+
+
+def _is_partial_harvest_rec(rec: Mapping[str, Any]) -> bool:
+    return (
+        bool(rec.get("is_partial_harvest"))
+        or str(rec.get("position_id") or "").endswith("-TP50")
+        or str(rec.get("exit_reason") or "").startswith("PARTIAL_50PCT_HARVEST")
+    )
+
+
+def _extract_xarb_ext_prices(edge_scan: Mapping[str, Any]) -> Dict[str, Tuple[Decimal, Decimal]]:
+    """Extract optional external-venue mark/index prices from cross_venue_funding_spreads."""
+    out: Dict[str, Tuple[Decimal, Decimal]] = {}
+    for sp in (edge_scan.get("cross_venue_funding_spreads") or []):
+        if not isinstance(sp, Mapping) or not sp.get("symbol"):
+            continue
+        coin = _norm_coin(str(sp["symbol"]))
+        ext_v = _xarb_ext_venue_upper(sp)
+        if not coin or not ext_v:
+            continue
+        ext_m = _dec(sp.get("ext_mark_px") or sp.get("binance_mark_px") or sp.get("bybit_mark_px"))
+        ext_o = _dec(sp.get("ext_oracle_px") or sp.get("ext_index_px") or sp.get("binance_index_px") or sp.get("bybit_index_px"))
+        if ext_m > 0:
+            out[f"{ext_v}:{coin}"] = (ext_m, ext_o if ext_o > 0 else Decimal("0"))
+    return out
+
+
+def _venue_mark_and_oracle(
+    marks: Mapping[str, Mapping[str, Decimal]],
+    xarb_ext_px: Mapping[str, Tuple[Decimal, Decimal]],
+    venue: str,
+    coin: str,
+    fallback_px: Decimal,
+) -> Tuple[Decimal, Decimal, bool]:
+    """Return (venue_mark_px, venue_oracle_px, has_own_venue_basis) strictly isolated per venue.
+
+    Never applies Hyperliquid's `markPx - oraclePx` basis to Binance, Bybit, or other non-HL legs.
+    """
+    v = str(venue or "").strip().lower()
+    vu = v.upper()
+    c = _norm_coin(coin)
+    hl_rec = marks.get(c)
+    if v == "hyperliquid":
+        mpx = hl_rec["mark_px"] if (hl_rec and hl_rec.get("mark_px", Decimal("0")) > 0) else fallback_px
+        opx = hl_rec["oracle_px"] if (hl_rec and hl_rec.get("oracle_px", Decimal("0")) > 0) else mpx
+        return mpx, opx, True
+
+    # Non-Hyperliquid venue: look up ONLY that venue's own mark/index feed
+    vrec = marks.get(f"{vu}:{c}") or marks.get(f"{c}:{vu}")
+    if vrec and vrec.get("mark_px", Decimal("0")) > 0:
+        vm = vrec["mark_px"]
+        vo = vrec.get("oracle_px", Decimal("0"))
+        if vo <= 0:
+            vo = vrec.get("index_px", Decimal("0"))
+        if vo > 0:
+            return vm, vo, True
+        return vm, vm, False
+
+    if hl_rec is not None:
+        vm = _dec(hl_rec.get(f"{v}_mark_px"))
+        vo = _dec(hl_rec.get(f"{v}_oracle_px") or hl_rec.get(f"{v}_index_px"))
+        if vm > 0:
+            if vo > 0:
+                return vm, vo, True
+            return vm, vm, False
+
+    ext_pair = xarb_ext_px.get(f"{vu}:{c}")
+    if ext_pair is not None and ext_pair[0] > 0:
+        vm, vo = ext_pair
+        if vo > 0:
+            return vm, vo, True
+        return vm, vm, False
+
+    # No separate external-venue mark/basis feed: fall back to underlying index/oracle (or stored price),
+    # explicitly signaling has_own_venue_basis=False so HL mark-oracle dislocation is NEVER credited here.
+    idx_px = hl_rec["oracle_px"] if (hl_rec and hl_rec.get("oracle_px", Decimal("0")) > 0) else fallback_px
+    return idx_px, idx_px, False
+
+
+def _empty_family_closed_bucket() -> Dict[str, Any]:
+    return {
+        "closed_count": 0,
+        "partial_harvests_count": 0,
+        "funding_usd": Decimal("0.00"),
+        "net_pnl_usd": Decimal("0.00"),
+        "realized_price_pnl_usd": Decimal("0.00"),
+        "fees_paid_usd": Decimal("0.00"),
+        "wins": 0,
+        "losses": 0,
+    }
+
+
+def _load_family_closed_totals(
+    book: Mapping[str, Any],
+    closed_trades: Sequence[Mapping[str, Any]],
+) -> Tuple[Dict[str, Dict[str, Any]], int]:
+    """Load lossless cumulative per-family closed-trade accounting (bootstrapping legacy states cleanly)."""
+    totals: Dict[str, Dict[str, Any]] = {}
+    raw_totals = book.get("family_closed_totals")
+    if isinstance(raw_totals, Mapping) and "family_closed_totals" in book:
+        for fam, rec in raw_totals.items():
+            if not isinstance(rec, Mapping):
+                continue
+            key = str(fam or "OTHER")
+            totals[key] = {
+                "closed_count": int(rec.get("closed_count") or 0),
+                "partial_harvests_count": int(rec.get("partial_harvests_count") or 0),
+                "funding_usd": _dec(rec.get("funding_usd")).quantize(Q2),
+                "net_pnl_usd": _dec(rec.get("net_pnl_usd")).quantize(Q2),
+                "realized_price_pnl_usd": _dec(rec.get("realized_price_pnl_usd")).quantize(Q2),
+                "fees_paid_usd": _dec(rec.get("fees_paid_usd")).quantize(Q2),
+                "wins": int(rec.get("wins") or 0),
+                "losses": int(rec.get("losses") or 0),
+            }
+        tot_closed = (
+            int(book["total_closed_trades_count"])
+            if book.get("total_closed_trades_count") is not None
+            else sum(int(v["closed_count"]) for v in totals.values())
+        )
+        return totals, tot_closed
+
+    # Legacy state without `family_closed_totals`: bootstrap from existing `closed_trades`
+    for c in closed_trades:
+        if not isinstance(c, Mapping):
+            continue
+        vec = str(c.get("vector") or "OTHER")
+        b = totals.setdefault(vec, _empty_family_closed_bucket())
+        np_val = _dec(c.get("net_pnl_usd"))
+        b["funding_usd"] = (b["funding_usd"] + _dec(c.get("funding_earned_usd"))).quantize(Q2)
+        b["net_pnl_usd"] = (b["net_pnl_usd"] + np_val).quantize(Q2)
+        b["realized_price_pnl_usd"] = (b["realized_price_pnl_usd"] + _dec(c.get("price_pnl_usd"))).quantize(Q2)
+        b["fees_paid_usd"] = (b["fees_paid_usd"] + _dec(c.get("fees_paid_usd"))).quantize(Q2)
+        if _is_partial_harvest_rec(c):
+            b["partial_harvests_count"] += 1
+        else:
+            b["closed_count"] += 1
+            if np_val >= Decimal("0"):
+                b["wins"] += 1
+            else:
+                b["losses"] += 1
+    tot_closed = sum(int(v["closed_count"]) for v in totals.values())
+    return totals, tot_closed
+
+
+def _record_family_realized(
+    totals: Dict[str, Dict[str, Any]],
+    vec: str,
+    *,
+    price_pnl: Decimal,
+    funding_usd: Decimal,
+    fees_paid: Decimal,
+    net_pnl: Decimal,
+    is_partial: bool,
+    parent_net_pnl: Optional[Decimal] = None,
+) -> None:
+    b = totals.setdefault(str(vec or "OTHER"), _empty_family_closed_bucket())
+    b["realized_price_pnl_usd"] = (b["realized_price_pnl_usd"] + price_pnl).quantize(Q2, rounding=ROUND_HALF_UP)
+    b["funding_usd"] = (b["funding_usd"] + funding_usd).quantize(Q2, rounding=ROUND_HALF_UP)
+    b["fees_paid_usd"] = (b["fees_paid_usd"] + fees_paid).quantize(Q2, rounding=ROUND_HALF_UP)
+    b["net_pnl_usd"] = (b["net_pnl_usd"] + net_pnl).quantize(Q2, rounding=ROUND_HALF_UP)
+    if is_partial:
+        b["partial_harvests_count"] += 1
+    else:
+        b["closed_count"] += 1
+        score_pnl = parent_net_pnl if parent_net_pnl is not None else net_pnl
+        if score_pnl >= Decimal("0"):
+            b["wins"] += 1
+        else:
+            b["losses"] += 1
+
+
+def _serialize_family_closed_totals(totals: Mapping[str, Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for fam in sorted(totals.keys()):
+        b = totals[fam]
+        out[fam] = {
+            "closed_count": int(b.get("closed_count") or 0),
+            "partial_harvests_count": int(b.get("partial_harvests_count") or 0),
+            "funding_usd": format(_dec(b.get("funding_usd")).quantize(Q2), "f"),
+            "net_pnl_usd": format(_dec(b.get("net_pnl_usd")).quantize(Q2), "f"),
+            "realized_price_pnl_usd": format(_dec(b.get("realized_price_pnl_usd")).quantize(Q2), "f"),
+            "fees_paid_usd": format(_dec(b.get("fees_paid_usd")).quantize(Q2), "f"),
+            "wins": int(b.get("wins") or 0),
+            "losses": int(b.get("losses") or 0),
+        }
+    return out
 
 
 def run_live_edge_book_tick(
@@ -723,12 +946,14 @@ def run_live_edge_book_tick(
         for k, v in fetched.items():
             marks[k] = v
 
-    # Map current active cross-venue funding spreads by (symbol, ext_venue)
-    xarb_ann_map: Dict[str, Decimal] = {}
+    # Map current active cross-venue funding spreads (signed hl_ann - ext_ann) by (symbol, ext_venue)
+    xarb_signed_map: Dict[str, Decimal] = {}
     for sp in (edge_scan.get("cross_venue_funding_spreads") or []):
         if isinstance(sp, Mapping) and sp.get("symbol"):
-            key = f"{str(sp['symbol']).upper()}:{str(sp.get('ext_venue') or '').upper()}"
-            xarb_ann_map[key] = _dec(sp.get("spread_ann_pct"))
+            ext_v = _xarb_ext_venue_upper(sp)
+            key = f"{_norm_coin(str(sp['symbol']))}:{ext_v}"
+            xarb_signed_map[key] = _signed_xarb_spread_ann(sp)
+    xarb_ext_px = _extract_xarb_ext_prices(edge_scan)
 
     # Index oracle-mark basis bps by symbol
     omrk_bp_map: Dict[str, Decimal] = {}
@@ -746,44 +971,146 @@ def run_live_edge_book_tick(
     losses = int(book.get("losses") or 0)
     open_positions: List[Dict[str, Any]] = [dict(p) for p in (book.get("open_positions") or []) if isinstance(p, dict)]
     closed_trades: List[Dict[str, Any]] = [dict(c) for c in (book.get("closed_trades") or []) if isinstance(c, dict)]
+    family_closed_totals, total_closed_trades_count = _load_family_closed_totals(book, closed_trades)
     new_ledger_events: List[Dict[str, Any]] = []
+
+    # Count open CROSS_VENUE_FUNDING_ARB legs per xkey and coin so pair funding is never > 1.0x
+    xarb_legs_by_key: Dict[str, int] = {}
+    xarb_legs_by_coin: Dict[str, int] = {}
+    for _p in open_positions:
+        if str(_p.get("vector") or "") == "CROSS_VENUE_FUNDING_ARB":
+            _xk = str(_p.get("xarb_key") or "")
+            _cn = _norm_coin(_p.get("symbol", ""))
+            if _xk:
+                xarb_legs_by_key[_xk] = xarb_legs_by_key.get(_xk, 0) + 1
+            xarb_legs_by_coin[_cn] = xarb_legs_by_coin.get(_cn, 0) + 1
 
     # ------------------------------------------------------------------ 1. Mark-to-market & evaluate exits on open positions
     still_open: List[Dict[str, Any]] = []
+    closed_xarb_coins: set[str] = set()
+
+    def _finalize_close(
+        pos: Dict[str, Any],
+        *,
+        vec: str,
+        side: str,
+        notional: Decimal,
+        cost_bp: Decimal,
+        cur_px: Decimal,
+        hold_hours: float,
+        price_pnl: Decimal,
+        pos_funding: Decimal,
+        close_reason: str,
+    ) -> None:
+        nonlocal total_fees, realized_pnl, wins, losses, extracted_vault, fills_total
+        nonlocal closed_trades, total_closed_trades_count
+        exit_fee = (notional * cost_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
+        entry_fee_rem = _dec(pos.get("entry_fee_usd"))
+        total_fees = (total_fees + exit_fee).quantize(Q2, rounding=ROUND_HALF_UP)
+        realized_pnl = (realized_pnl + price_pnl).quantize(Q2, rounding=ROUND_HALF_UP)
+        net_trade_pnl = (price_pnl + pos_funding - entry_fee_rem - exit_fee).quantize(Q2, rounding=ROUND_HALF_UP)
+        parent_total_net_pnl = (_dec(pos.get("partial_harvest_net_pnl_usd")) + net_trade_pnl).quantize(Q2, rounding=ROUND_HALF_UP)
+        if parent_total_net_pnl >= Decimal("0"):
+            wins += 1
+        else:
+            losses += 1
+        if net_trade_pnl > Decimal("0"):
+            extracted_vault = (extracted_vault + (net_trade_pnl * Decimal("0.30"))).quantize(Q2, rounding=ROUND_HALF_UP)
+        fills_total += 1
+        total_closed_trades_count += 1
+        fees_paid = (entry_fee_rem + exit_fee).quantize(Q2)
+        _record_family_realized(
+            family_closed_totals,
+            vec,
+            price_pnl=price_pnl,
+            funding_usd=pos_funding,
+            fees_paid=fees_paid,
+            net_pnl=net_trade_pnl,
+            is_partial=False,
+            parent_net_pnl=parent_total_net_pnl,
+        )
+        closed_rec = {
+            "position_id": pos["position_id"],
+            "vector": vec,
+            "venue": pos.get("venue"),
+            "symbol": pos.get("symbol"),
+            "side": side,
+            "notional_usd": pos.get("notional_usd"),
+            "entry_fill_px": pos.get("entry_fill_px"),
+            "exit_fill_px": format(cur_px, "f"),
+            "opened_utc": pos.get("opened_utc"),
+            "closed_utc": now_iso,
+            "hold_hours": round(hold_hours, 2),
+            "price_pnl_usd": format(price_pnl, "f"),
+            "funding_earned_usd": format(pos_funding, "f"),
+            "fees_paid_usd": format(fees_paid, "f"),
+            "net_pnl_usd": format(net_trade_pnl, "f"),
+            "exit_reason": close_reason,
+            "is_partial_harvest": False,
+        }
+        closed_trades.insert(0, closed_rec)
+        closed_trades = closed_trades[:120]
+        new_ledger_events.append({"event": "CLOSE", **closed_rec})
+
     for pos in open_positions:
         coin = _norm_coin(pos.get("symbol", ""))
         vec = str(pos.get("vector") or "")
+        venue_l = str(pos.get("venue") or "").strip().lower()
         side = str(pos.get("side") or "long").lower()
         notional = _dec(pos.get("notional_usd"))
         entry_px = _dec(pos.get("entry_fill_px"), Decimal("1"))
         qty = _dec(pos.get("qty"))
         mrec = marks.get(coin)
-        cur_px = mrec["mark_px"] if (mrec and mrec["mark_px"] > 0) else _dec(pos.get("mark_px"), entry_px)
-        ora_px = mrec["oracle_px"] if (mrec and mrec["oracle_px"] > 0) else cur_px
+        fallback_px = _dec(pos.get("mark_px"), entry_px)
+        cur_px, ora_px, has_own_basis = _venue_mark_and_oracle(marks, xarb_ext_px, venue_l, coin, fallback_px)
         cost_bp = _dec(pos.get("one_way_cost_bp"), Decimal("6.5"))
 
-        # Price PnL (for delta-neutral hedged CROSS_VENUE_FUNDING_ARB or SPOT_PERP, directional leg delta is hedged ~95%, basis moves PnL)
+        # Price PnL: hedged legs track ONLY their own venue's mark-oracle basis (never credit HL basis to Binance/Bybit!)
         is_hedged = vec in ("CROSS_VENUE_FUNDING_ARB", "HL_SPOT_PERP_BASIS")
         if is_hedged:
-            # Delta-neutral pair: price mark-to-market tracks basis convergence + minor execution tracking error
-            basis_now_bp = ((cur_px - ora_px) / ora_px * Decimal("10000")) if ora_px > 0 else Decimal("0")
-            entry_basis_bp = _dec(pos.get("entry_basis_bp"))
-            basis_delta_bp = (entry_basis_bp - basis_now_bp) if side == "short" else (basis_now_bp - entry_basis_bp)
-            price_pnl = (notional * basis_delta_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
+            if venue_l == "hyperliquid" or has_own_basis:
+                basis_now_bp = ((cur_px - ora_px) / ora_px * Decimal("10000")) if ora_px > 0 else Decimal("0")
+                entry_basis_bp = _dec(pos.get("entry_basis_bp"))
+                basis_delta_bp = (entry_basis_bp - basis_now_bp) if side == "short" else (basis_now_bp - entry_basis_bp)
+                price_pnl = (notional * basis_delta_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
+            else:
+                price_pnl = Decimal("0.00")
         else:
             raw_diff = (cur_px - entry_px) if side == "long" else (entry_px - cur_px)
             price_pnl = (raw_diff * qty).quantize(Q2, rounding=ROUND_HALF_UP)
 
-        # Live Funding Carry Accrual over elapsed dt_hours
-        ann_rate_pct = _dec(pos.get("live_funding_ann_pct"))
+        # Live Funding Carry Accrual over elapsed dt_hours (strictly signed, pair-split, never frozen when missing)
+        ann_rate_pct = Decimal("0.00")
+        pair_legs = 2
         if vec == "CROSS_VENUE_FUNDING_ARB":
             xkey = str(pos.get("xarb_key") or "")
-            if xkey in xarb_ann_map:
-                ann_rate_pct = abs(xarb_ann_map[xkey])
-        elif mrec is not None and vec == "HL_EXTREME_FUNDING_CARRY":
-            hl_f = mrec.get("funding_ann_pct", Decimal("0"))
-            # Short collects positive funding; long collects negative funding
-            ann_rate_pct = hl_f if side == "short" else (-hl_f)
+            if not xkey and venue_l != "hyperliquid":
+                xkey = f"{coin}:{venue_l.upper()}"
+            pair_legs = max(2, xarb_legs_by_key.get(xkey, 0), xarb_legs_by_coin.get(coin, 0))
+            if xkey and xkey in xarb_signed_map:
+                signed_spread = xarb_signed_map[xkey]
+                leg_sign = _xarb_leg_sign(venue_l, side)
+                ann_rate_pct = (leg_sign * signed_spread) / Decimal(pair_legs)
+                pos["funding_rate_stale"] = False
+                pos["funding_stale_ticks"] = 0
+            else:
+                # Spread dropped off top list or missing: zero rate & mark stale so convergence exits fire
+                ann_rate_pct = Decimal("0.00")
+                pos["funding_rate_stale"] = True
+                pos["funding_stale_ticks"] = int(pos.get("funding_stale_ticks") or 0) + 1
+        elif vec in ("HL_EXTREME_FUNDING_CARRY", "FUNDING_PERSISTENCE_CARRY"):
+            if mrec is not None:
+                hl_f = mrec.get("funding_ann_pct", Decimal("0"))
+                # Short collects positive funding; long collects negative funding (signed, never abs!)
+                ann_rate_pct = hl_f if side == "short" else (-hl_f)
+                pos["funding_rate_stale"] = False
+                pos["funding_stale_ticks"] = 0
+            else:
+                ann_rate_pct = Decimal("0.00")
+                pos["funding_rate_stale"] = True
+                pos["funding_stale_ticks"] = int(pos.get("funding_stale_ticks") or 0) + 1
+        else:
+            ann_rate_pct = _dec(pos.get("live_funding_ann_pct"))
 
         # Cap per-tick accrual strictly for realistic extreme funding spikes (max 2500%/yr realistic settlement cap)
         capped_ann = max(Decimal("-2500"), min(Decimal("2500"), ann_rate_pct))
@@ -799,6 +1126,7 @@ def run_live_edge_book_tick(
         pos["peak_pnl_bp"] = format(peak_pnl_bp.quantize(Q2), "f")
 
         # Smart Profit Extractor Stage 3: 50% Partial Cash Harvest at >= +220 bp (take half off, let runner trail!)
+        # Partial harvests realize 50% PnL/fees cleanly WITHOUT incrementing independent closed trade count or wins/losses.
         if (
             not is_hedged
             and not bool(pos.get("scaled_out_50pct"))
@@ -816,11 +1144,18 @@ def run_live_edge_book_tick(
             net_half_pnl = (half_price_pnl + half_funding - half_entry_fee - half_exit_fee).quantize(Q2, rounding=ROUND_HALF_UP)
             if net_half_pnl > Decimal("0"):
                 extracted_vault = (extracted_vault + (net_half_pnl * Decimal("0.30"))).quantize(Q2, rounding=ROUND_HALF_UP)
-                wins += 1
-            else:
-                losses += 1
             fills_total += 1
             partial_harvests += 1
+            half_fees_paid = (half_entry_fee + half_exit_fee).quantize(Q2)
+            _record_family_realized(
+                family_closed_totals,
+                vec,
+                price_pnl=half_price_pnl,
+                funding_usd=half_funding,
+                fees_paid=half_fees_paid,
+                net_pnl=net_half_pnl,
+                is_partial=True,
+            )
             # Reduce remaining live position in place by 50% (preserving exact Decimal conservation!)
             notional = (notional - half_notional).quantize(Q2)
             qty = (qty - half_qty).quantize(Q6)
@@ -829,9 +1164,13 @@ def run_live_edge_book_tick(
             pos["notional_usd"] = format(notional, "f")
             pos["qty"] = format(qty, "f")
             pos["entry_fee_usd"] = format((_dec(pos.get("entry_fee_usd")) - half_entry_fee).quantize(Q2), "f")
+            pos["partial_harvest_net_pnl_usd"] = format(
+                (_dec(pos.get("partial_harvest_net_pnl_usd")) + net_half_pnl).quantize(Q2), "f"
+            )
             pos["scaled_out_50pct"] = True
             harvest_rec = {
                 "position_id": f"{pos['position_id']}-TP50",
+                "parent_position_id": pos["position_id"],
                 "vector": vec,
                 "venue": pos.get("venue"),
                 "symbol": pos.get("symbol"),
@@ -844,9 +1183,10 @@ def run_live_edge_book_tick(
                 "hold_hours": round(hold_hours, 2),
                 "price_pnl_usd": format(half_price_pnl, "f"),
                 "funding_earned_usd": format(half_funding, "f"),
-                "fees_paid_usd": format((half_entry_fee + half_exit_fee).quantize(Q2), "f"),
+                "fees_paid_usd": format(half_fees_paid, "f"),
                 "net_pnl_usd": format(net_half_pnl, "f"),
                 "exit_reason": f"PARTIAL_50PCT_HARVEST_{pnl_bp.quantize(Q2)}bp",
+                "is_partial_harvest": True,
             }
             closed_trades.insert(0, harvest_rec)
             closed_trades = closed_trades[:120]
@@ -868,12 +1208,17 @@ def run_live_edge_book_tick(
             elif hold_hours >= 18.0:
                 close_reason = "MAX_HOLD_18H"
         elif vec == "CROSS_VENUE_FUNDING_ARB":
-            if abs(ann_rate_pct) < Decimal("5.0") and hold_hours >= 1.0:
+            pair_signed_spread_ann = ann_rate_pct * Decimal(pair_legs)
+            if pos.get("funding_rate_stale") and hold_hours >= 1.0:
+                close_reason = "SPREAD_CONVERGED_OR_STALE"
+            elif pair_signed_spread_ann < Decimal("0") and hold_hours >= 1.0:
+                close_reason = "SPREAD_REVERSED_ADVERSE"
+            elif pair_signed_spread_ann < Decimal("5.0") and hold_hours >= 1.0:
                 close_reason = "SPREAD_CONVERGED_BELOW_5PCT"
             elif pnl_bp <= Decimal("-150.0"):
                 close_reason = "BASIS_STOP_150BP"
         elif vec in ("HL_EXTREME_FUNDING_CARRY", "FUNDING_PERSISTENCE_CARRY"):
-            if ann_rate_pct < Decimal("5.0") and hold_hours >= 1.0:
+            if (pos.get("funding_rate_stale") or ann_rate_pct < Decimal("5.0")) and hold_hours >= 1.0:
                 close_reason = "FUNDING_NORMALIZED"
             elif pnl_bp <= Decimal("-250.0"):
                 close_reason = "STOP_LOSS_250BP"
@@ -923,49 +1268,54 @@ def run_live_edge_book_tick(
         pos["hold_hours"] = round(hold_hours, 2)
 
         if close_reason is not None:
-            exit_fee = (notional * cost_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
-            total_fees = (total_fees + exit_fee).quantize(Q2, rounding=ROUND_HALF_UP)
-            realized_pnl = (realized_pnl + price_pnl).quantize(Q2, rounding=ROUND_HALF_UP)
-            net_trade_pnl = (price_pnl + pos_funding - _dec(pos.get("entry_fee_usd")) - exit_fee).quantize(Q2, rounding=ROUND_HALF_UP)
-            if net_trade_pnl >= 0:
-                wins += 1
-                if net_trade_pnl > Decimal("0"):
-                    extracted_vault = (extracted_vault + (net_trade_pnl * Decimal("0.30"))).quantize(Q2, rounding=ROUND_HALF_UP)
-            else:
-                losses += 1
-            fills_total += 1
-            closed_rec = {
-                "position_id": pos["position_id"],
-                "vector": vec,
-                "venue": pos.get("venue"),
-                "symbol": pos.get("symbol"),
-                "side": side,
-                "notional_usd": pos.get("notional_usd"),
-                "entry_fill_px": pos.get("entry_fill_px"),
-                "exit_fill_px": format(cur_px, "f"),
-                "opened_utc": pos.get("opened_utc"),
-                "closed_utc": now_iso,
-                "hold_hours": round(hold_hours, 2),
-                "price_pnl_usd": format(price_pnl, "f"),
-                "funding_earned_usd": format(pos_funding, "f"),
-                "fees_paid_usd": format((_dec(pos.get("entry_fee_usd")) + exit_fee).quantize(Q2), "f"),
-                "net_pnl_usd": format(net_trade_pnl, "f"),
-                "exit_reason": close_reason,
-            }
-            closed_trades.insert(0, closed_rec)
-            closed_trades = closed_trades[:120]
-            new_ledger_events.append({"event": "CLOSE", **closed_rec})
+            if vec == "CROSS_VENUE_FUNDING_ARB":
+                closed_xarb_coins.add(coin)
+            _finalize_close(
+                pos,
+                vec=vec,
+                side=side,
+                notional=notional,
+                cost_bp=cost_bp,
+                cur_px=cur_px,
+                hold_hours=hold_hours,
+                price_pnl=price_pnl,
+                pos_funding=pos_funding,
+                close_reason=close_reason,
+            )
         else:
             still_open.append(pos)
+
+    # Close any remaining partner leg of a CROSS_VENUE_FUNDING_ARB pair whose other leg closed this tick
+    if closed_xarb_coins:
+        reconciled_open: List[Dict[str, Any]] = []
+        for pos in still_open:
+            if (
+                str(pos.get("vector") or "") == "CROSS_VENUE_FUNDING_ARB"
+                and _norm_coin(pos.get("symbol", "")) in closed_xarb_coins
+            ):
+                _finalize_close(
+                    pos,
+                    vec="CROSS_VENUE_FUNDING_ARB",
+                    side=str(pos.get("side") or "long").lower(),
+                    notional=_dec(pos.get("notional_usd")),
+                    cost_bp=_dec(pos.get("one_way_cost_bp"), Decimal("6.5")),
+                    cur_px=_dec(pos.get("mark_px"), _dec(pos.get("entry_fill_px"), Decimal("1"))),
+                    hold_hours=float(pos.get("hold_hours") or 0.0),
+                    price_pnl=_dec(pos.get("unrealized_pnl_usd")),
+                    pos_funding=_dec(pos.get("funding_earned_usd")),
+                    close_reason="XARB_PARTNER_LEG_CLOSED",
+                )
+            else:
+                reconciled_open.append(pos)
+        still_open = reconciled_open
 
     open_positions = still_open
 
     # ------------------------------------------------------------------ 2. Open REAL tracked positions (with self-tuning bandit & coin dedup)
-    # Compute live self-tuning bandit scale per family from BOTH closed AND live open net P&L (0.35x..1.40x)
-    hist_fam_pnl: Dict[str, Decimal] = {}
-    for _c in closed_trades:
-        _fv = str(_c.get("vector") or "")
-        hist_fam_pnl[_fv] = hist_fam_pnl.get(_fv, Decimal("0")) + _dec(_c.get("net_pnl_usd"))
+    # Compute live self-tuning bandit scale per family from ALL cumulative closed + live open net P&L (zero truncation amnesia!)
+    hist_fam_pnl: Dict[str, Decimal] = {
+        _fv: _dec(_rec.get("net_pnl_usd")) for _fv, _rec in family_closed_totals.items()
+    }
     for _p in open_positions:
         _fv = str(_p.get("vector") or "")
         hist_fam_pnl[_fv] = hist_fam_pnl.get(_fv, Decimal("0")) + _dec(_p.get("total_pos_pnl_usd"))
@@ -986,6 +1336,11 @@ def run_live_edge_book_tick(
             bandit_scales[_fv] = Decimal("1.00")
 
     open_keys = {(str(p.get("vector")), str(p.get("venue")), _norm_coin(p.get("symbol", ""))) for p in open_positions}
+    open_xarb_coins = {
+        _norm_coin(p.get("symbol", ""))
+        for p in open_positions
+        if str(p.get("vector") or "") == "CROSS_VENUE_FUNDING_ARB"
+    }
     # Bug Fix A: prevent duplicate same-side single-leg directional stacking on the exact same coin
     # (Dollar-neutral relative-value pair families like FACTOR_RV_DISPERSION & KALMAN_ECOSYSTEM_PAIRS stay unblocked.)
     _DIR_FAMILIES = frozenset({
@@ -1010,9 +1365,129 @@ def run_live_edge_book_tick(
         + _generate_multi_family_live_signals(marks, edge_scan, STARTING_CAPITAL_USD)
         + _generate_shizu_daily_gem_signals(base, marks, STARTING_CAPITAL_USD, now)
     )
+
+    # Pre-pair CROSS_VENUE_FUNDING_ARB tickets strictly as 1-long + 1-short hedged pairs across 2 distinct venues per coin
+    xarb_by_coin: Dict[str, List[Mapping[str, Any]]] = {}
+    non_xarb_tickets: List[Mapping[str, Any]] = []
     for t in tickets:
         if not isinstance(t, Mapping):
             continue
+        if str(t.get("vector") or "") == "CROSS_VENUE_FUNDING_ARB":
+            x_coin = _norm_coin(str(t.get("symbol") or ""))
+            if x_coin:
+                xarb_by_coin.setdefault(x_coin, []).append(t)
+        else:
+            non_xarb_tickets.append(t)
+
+    xarb_b_mult = bandit_scales.get("CROSS_VENUE_FUNDING_ARB", Decimal("1.00"))
+    for coin, c_tickets in xarb_by_coin.items():
+        if coin in open_xarb_coins or coin in vetoed_long_coins:
+            continue
+        # Find the first valid 1-long + 1-short opposite-side pair across 2 distinct venues
+        chosen_pair: Optional[Tuple[Mapping[str, Any], Mapping[str, Any]]] = None
+        for i, ta in enumerate(c_tickets):
+            va = str(ta.get("venue") or "").strip().lower()
+            sa = str(ta.get("side") or "").strip().lower()
+            if not va or sa not in ("long", "short"):
+                continue
+            for tb in c_tickets[i + 1:]:
+                vb = str(tb.get("venue") or "").strip().lower()
+                sb = str(tb.get("side") or "").strip().lower()
+                if not vb or vb == va or sb not in ("long", "short") or sb == sa:
+                    continue
+                chosen_pair = (ta, tb)
+                break
+            if chosen_pair is not None:
+                break
+        if chosen_pair is None:
+            continue
+
+        ta, tb = chosen_pair
+        na = (_dec(ta.get("notional_usd")) * xarb_b_mult).quantize(Q2, rounding=ROUND_DOWN)
+        nb = (_dec(tb.get("notional_usd")) * xarb_b_mult).quantize(Q2, rounding=ROUND_DOWN)
+        if na < Decimal("10.00") or nb < Decimal("10.00"):
+            continue
+        if (len(open_positions) + 2) > MAX_OPEN_POSITIONS or (gross_open + na + nb) > max_gross_usd:
+            continue
+
+        va = str(ta.get("venue") or "").strip().lower()
+        vb = str(tb.get("venue") or "").strip().lower()
+        ext_v = vb if va == "hyperliquid" else (va if vb == "hyperliquid" else vb)
+        xkey = f"{coin}:{ext_v.upper()}"
+        signed_spread = xarb_signed_map.get(xkey, Decimal("0.00"))
+
+        # Validate live mark availability for both legs before committing either leg
+        leg_specs: List[Tuple[Mapping[str, Any], Decimal, Decimal, Decimal, bool]] = []
+        valid_both = True
+        for leg_t, leg_n in ((ta, na), (tb, nb)):
+            lv = str(leg_t.get("venue") or "").strip().lower()
+            ls = str(leg_t.get("side") or "").strip().lower()
+            px_override = _dec(leg_t.get("live_px_override"))
+            lm, lo, l_has_basis = _venue_mark_and_oracle(marks, xarb_ext_px, lv, coin, px_override)
+            if lm <= 0:
+                valid_both = False
+                break
+            half_spread_frac = Decimal("0.0002")
+            l_fill = (lm * (Decimal("1") + half_spread_frac if ls == "long" else Decimal("1") - half_spread_frac)).quantize(Q6, rounding=ROUND_HALF_EVEN)
+            if l_fill <= 0:
+                valid_both = False
+                break
+            leg_specs.append((leg_t, leg_n, lm, lo, l_has_basis))
+        if not valid_both or len(leg_specs) != 2:
+            continue
+
+        pair_id = f"xarb-{coin}-{ext_v}-{fills_total + 1}"
+        for leg_t, leg_n, lm, lo, l_has_basis in leg_specs:
+            lv = str(leg_t.get("venue") or "").strip().lower()
+            ls = str(leg_t.get("side") or "").strip().lower()
+            lsym = str(leg_t.get("symbol") or coin).upper()
+            l_cost_bp = _dec(leg_t.get("est_one_way_cost_bp"), Decimal("6.5"))
+            half_spread_frac = Decimal("0.0002")
+            l_fill = (lm * (Decimal("1") + half_spread_frac if ls == "long" else Decimal("1") - half_spread_frac)).quantize(Q6, rounding=ROUND_HALF_EVEN)
+            l_qty = (leg_n / l_fill).quantize(Q6, rounding=ROUND_DOWN)
+            l_entry_fee = (leg_n * l_cost_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
+            total_fees = (total_fees + l_entry_fee).quantize(Q2, rounding=ROUND_HALF_UP)
+            fills_total += 1
+            l_init_ann = (_xarb_leg_sign(lv, ls) * signed_spread) / Decimal("2")
+            l_entry_basis_bp = (
+                ((lm - lo) / lo * Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_EVEN)
+                if (l_has_basis and lo > 0)
+                else Decimal("0.00")
+            )
+            pos_rec = {
+                "position_id": str(leg_t.get("client_id") or f"pos-{lv}-{coin}-{fills_total}"),
+                "pair_id": pair_id,
+                "vector": "CROSS_VENUE_FUNDING_ARB",
+                "venue": lv,
+                "symbol": lsym,
+                "coin": coin,
+                "side": ls,
+                "notional_usd": format(leg_n, "f"),
+                "qty": format(l_qty, "f"),
+                "entry_fill_px": format(l_fill, "f"),
+                "mark_px": format(lm, "f"),
+                "entry_basis_bp": format(l_entry_basis_bp, "f"),
+                "one_way_cost_bp": float(l_cost_bp),
+                "entry_fee_usd": format(l_entry_fee, "f"),
+                "funding_earned_usd": "0.00",
+                "unrealized_pnl_usd": "0.00",
+                "total_pos_pnl_usd": format((-l_entry_fee).quantize(Q2), "f"),
+                "live_funding_ann_pct": float(l_init_ann.quantize(Q2, rounding=ROUND_HALF_EVEN)),
+                "xarb_key": xkey,
+                "funding_rate_stale": False,
+                "funding_stale_ticks": 0,
+                "expected_edge": str(leg_t.get("expected_edge") or ""),
+                "opened_utc": now_iso,
+                "hold_hours": 0.0,
+                "execution_mode": EXECUTION_MODE,
+            }
+            open_positions.append(pos_rec)
+            open_keys.add(("CROSS_VENUE_FUNDING_ARB", lv, coin))
+            gross_open += leg_n
+            new_ledger_events.append({"event": "OPEN", **pos_rec})
+        open_xarb_coins.add(coin)
+
+    for t in non_xarb_tickets:
         vec = str(t.get("vector") or "")
         venue = str(t.get("venue") or "")
         sym = str(t.get("symbol") or "").upper()
@@ -1048,7 +1523,17 @@ def run_live_edge_book_tick(
             total_fees = (total_fees + fee_usd).quantize(Q2, rounding=ROUND_HALF_UP)
             fills_total += 1
             wins += 1
+            total_closed_trades_count += 1
             extracted_vault = (extracted_vault + (net_profit * Decimal("0.30"))).quantize(Q2, rounding=ROUND_HALF_UP)
+            _record_family_realized(
+                family_closed_totals,
+                vec,
+                price_pnl=gross_profit,
+                funding_usd=Decimal("0.00"),
+                fees_paid=fee_usd,
+                net_pnl=net_profit,
+                is_partial=False,
+            )
             rec = {
                 "position_id": str(opp.get("id") or f"hevm-{coin}-{now_iso}"),
                 "vector": vec,
@@ -1066,6 +1551,7 @@ def run_live_edge_book_tick(
                 "fees_paid_usd": format(fee_usd, "f"),
                 "net_pnl_usd": format(net_profit, "f"),
                 "exit_reason": f"ATOMIC_MORPHO_0BP_{opp.get('buy_dex')}_{opp.get('sell_dex')}_{opp.get('gross_spread_bp')}bp",
+                "is_partial_harvest": False,
             }
             closed_trades.insert(0, rec)
             closed_trades = closed_trades[:120]
@@ -1100,10 +1586,20 @@ def run_live_edge_book_tick(
             realized_pnl = (realized_pnl + gross_profit).quantize(Q2, rounding=ROUND_HALF_UP)
             total_fees = (total_fees + atomic_fee).quantize(Q2, rounding=ROUND_HALF_UP)
             fills_total += 1
+            total_closed_trades_count += 1
             if net_profit >= 0:
                 wins += 1
             else:
                 losses += 1
+            _record_family_realized(
+                family_closed_totals,
+                vec,
+                price_pnl=gross_profit,
+                funding_usd=Decimal("0.00"),
+                fees_paid=atomic_fee,
+                net_pnl=net_profit,
+                is_partial=False,
+            )
             rec = {
                 "position_id": str(t.get("client_id") or f"sol-{coin}-{now_iso}"),
                 "vector": vec,
@@ -1121,6 +1617,7 @@ def run_live_edge_book_tick(
                 "fees_paid_usd": format(atomic_fee, "f"),
                 "net_pnl_usd": format(net_profit, "f"),
                 "exit_reason": f"ATOMIC_JITO_SETTLED_{gross_bp.quantize(Q2)}bp",
+                "is_partial_harvest": False,
             }
             closed_trades.insert(0, rec)
             closed_trades = closed_trades[:120]
@@ -1137,14 +1634,11 @@ def run_live_edge_book_tick(
             continue
         mrec = marks.get(coin)
         px_override = _dec(t.get("live_px_override"))
-        if (mrec is None or mrec["mark_px"] <= 0) and px_override > 0:
-            mrec = {"mark_px": px_override, "oracle_px": px_override, "funding_ann_pct": Decimal("0")}
+        mid_px, ora_px, has_own_basis = _venue_mark_and_oracle(marks, xarb_ext_px, venue, coin, px_override)
         # Skip opening if we have no real observed live price (never invent fake prices!)
-        if mrec is None or mrec["mark_px"] <= 0:
+        if mid_px <= 0:
             continue
 
-        mid_px = mrec["mark_px"]
-        ora_px = mrec["oracle_px"]
         # Apply realistic no-mid-fill half-spread adverse slippage on entry fill price
         half_spread_frac = Decimal("0.0002")  # 2 bp half-spread
         fill_px = (mid_px * (Decimal("1") + half_spread_frac if side == "long" else Decimal("1") - half_spread_frac)).quantize(Q6, rounding=ROUND_HALF_EVEN)
@@ -1155,21 +1649,17 @@ def run_live_edge_book_tick(
         total_fees = (total_fees + entry_fee).quantize(Q2, rounding=ROUND_HALF_UP)
         fills_total += 1
 
-        # Determine initial live funding rate for this position
+        # Determine initial live funding rate for this position (strictly signed)
         init_ann = Decimal("0.00")
-        xkey = ""
-        if vec == "CROSS_VENUE_FUNDING_ARB":
-            # Find matching cross-venue spread from scanner
-            for sp in (edge_scan.get("cross_venue_funding_spreads") or []):
-                if isinstance(sp, Mapping) and str(sp.get("symbol") or "").upper() == coin:
-                    xkey = f"{coin}:{str(sp.get('ext_venue') or '').upper()}"
-                    init_ann = abs(_dec(sp.get("spread_ann_pct"))) / Decimal("2")  # split across 2 legs
-                    break
-        elif vec == "HL_EXTREME_FUNDING_CARRY":
+        if vec in ("HL_EXTREME_FUNDING_CARRY", "FUNDING_PERSISTENCE_CARRY") and mrec is not None:
             hl_f = mrec.get("funding_ann_pct", Decimal("0"))
             init_ann = hl_f if side == "short" else (-hl_f)
 
-        entry_basis_bp = ((mid_px - ora_px) / ora_px * Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_EVEN) if ora_px > 0 else Decimal("0.00")
+        entry_basis_bp = (
+            ((mid_px - ora_px) / ora_px * Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_EVEN)
+            if (has_own_basis and ora_px > 0)
+            else Decimal("0.00")
+        )
         pos_rec = {
             "position_id": str(t.get("client_id") or f"pos-{venue}-{coin}-{fills_total}"),
             "vector": vec,
@@ -1188,7 +1678,7 @@ def run_live_edge_book_tick(
             "unrealized_pnl_usd": "0.00",
             "total_pos_pnl_usd": format((-entry_fee).quantize(Q2), "f"),
             "live_funding_ann_pct": float(init_ann.quantize(Q2, rounding=ROUND_HALF_EVEN)),
-            "xarb_key": xkey,
+            "xarb_key": "",
             "expected_edge": str(t.get("expected_edge") or ""),
             "opened_utc": now_iso,
             "hold_hours": 0.0,
@@ -1215,8 +1705,17 @@ def run_live_edge_book_tick(
     closed_n = wins + losses
     win_rate = round(wins / closed_n * 100.0, 1) if closed_n > 0 else None
 
-    # Per-strategy-family live attribution summary (Arb + Momentum + Rebound + RV + OI Squeeze + Gold + Vol Tail + Polymarket)
+    # Per-strategy-family live attribution summary from ALL cumulative closed totals + live open positions
     fam_map: Dict[str, Dict[str, Any]] = {}
+    for vec, ct in family_closed_totals.items():
+        fam_map[vec] = {
+            "family": vec,
+            "open_count": 0,
+            "closed_count": int(ct.get("closed_count") or 0),
+            "notional_usd": Decimal("0"),
+            "funding_usd": _dec(ct.get("funding_usd")),
+            "net_pnl_usd": _dec(ct.get("net_pnl_usd")),
+        }
     for p in open_positions:
         vec = str(p.get("vector") or "OTHER")
         f = fam_map.setdefault(vec, {"family": vec, "open_count": 0, "closed_count": 0, "notional_usd": Decimal("0"), "funding_usd": Decimal("0"), "net_pnl_usd": Decimal("0")})
@@ -1224,12 +1723,6 @@ def run_live_edge_book_tick(
         f["notional_usd"] += _dec(p.get("notional_usd"))
         f["funding_usd"] += _dec(p.get("funding_earned_usd"))
         f["net_pnl_usd"] += _dec(p.get("total_pos_pnl_usd"))
-    for c in closed_trades:
-        vec = str(c.get("vector") or "OTHER")
-        f = fam_map.setdefault(vec, {"family": vec, "open_count": 0, "closed_count": 0, "notional_usd": Decimal("0"), "funding_usd": Decimal("0"), "net_pnl_usd": Decimal("0")})
-        f["closed_count"] += 1
-        f["funding_usd"] += _dec(c.get("funding_earned_usd"))
-        f["net_pnl_usd"] += _dec(c.get("net_pnl_usd"))
     by_family = []
     for k, v in sorted(fam_map.items(), key=lambda kv: (-kv[1]["open_count"] - kv[1]["closed_count"], kv[0])):
         np_d = v["net_pnl_usd"]
@@ -1275,11 +1768,13 @@ def run_live_edge_book_tick(
         "gross_leverage": round(float(gross_open / nav_usd), 2) if nav_usd > 0 else 0.0,
         "active_families_count": len(by_family),
         "open_positions_count": len(open_positions),
-        "closed_trades_count": len(closed_trades),
+        "closed_trades_count": total_closed_trades_count,
+        "total_closed_trades_count": total_closed_trades_count,
         "fills_total": fills_total,
         "wins": wins,
         "losses": losses,
         "win_rate_pct": win_rate,
+        "family_closed_totals": _serialize_family_closed_totals(family_closed_totals),
         "by_family": by_family,
         "open_positions": open_positions,
         "closed_trades": closed_trades[:40],

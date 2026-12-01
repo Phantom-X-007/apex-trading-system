@@ -318,6 +318,19 @@ def compute_optimal_flash_arb(
     }
 
 
+def _enforce_lender_flash_fee_bp(flash_lender: str, flash_fee_bp: Optional[float]) -> Optional[float]:
+    """Enforce Hard Line #3: Kamino flash fee must be >= 1.0 bp (0 bp is MarginFi V2 / EVM vaults only)."""
+    lender_norm = str(flash_lender or "").strip().lower()
+    if flash_fee_bp is None:
+        if lender_norm in _KAMINO_LENDERS:
+            return float(KAMINO_MIN_ASSUMED_FEE_BP)
+        return None
+    fee_dec = _w29_strict_decimal(flash_fee_bp, "flash_fee_bp", min_zero=True)
+    if lender_norm in _KAMINO_LENDERS and fee_dec < KAMINO_MIN_ASSUMED_FEE_BP:
+        fee_dec = KAMINO_MIN_ASSUMED_FEE_BP
+    return float(fee_dec)
+
+
 def verify_opportunity_with_8_gates(
     *,
     opp_id: str,
@@ -337,6 +350,7 @@ def verify_opportunity_with_8_gates(
     builder_tip_usd: float,
     channel: str,
     as_of_ms: int,
+    flash_fee_bp: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Run an atomic flashloan route through all 8 hard adversarial gates in `flashloan_safety_verifier`."""
     _ = as_of_ms
@@ -390,11 +404,13 @@ def verify_opportunity_with_8_gates(
         TokenSecurityProfile(symbol="USDC", address="0x0000000000000000000000000000000000000001", chain=chain, decimals=6),
         TokenSecurityProfile(symbol=symbol, address="0x0000000000000000000000000000000000000002", chain=chain, decimals=18),
     )
+    resolved_flash_fee_bp = _enforce_lender_flash_fee_bp(flash_lender, flash_fee_bp)
     spec = FlashloanBundleSpec(
         bundle_id=opp_id,
         chain=chain,
         route_type="arb",
         flashloan_provider=flash_lender,
+        flashloan_fee_bp=resolved_flash_fee_bp,
         borrow_token="USDC",
         borrow_amount_usd=borrow_usd,
         execution_channel=channel,
@@ -486,6 +502,8 @@ def parse_dex_atomic_flash_arbs(
     rpc_fee_overrides: Optional[Mapping[str, float]] = None,
 ) -> Dict[str, Any]:
     """Scan live DEX pool pairs on a single chain for 1-tx atomic flashloan arbitrage cycles."""
+    effective_flash_fee_bp = _enforce_lender_flash_fee_bp(flash_lender, flash_fee_bp)
+    assert effective_flash_fee_bp is not None
     by_symbol: Dict[str, List[Dict[str, Any]]] = {}
     seen_addr: set[str] = set()
     scanned = 0
@@ -541,7 +559,7 @@ def parse_dex_atomic_flash_arbs(
             sell_liq_usd=hi["liq_usd"],
             buy_fee_bp=lo["fee_bp"],
             sell_fee_bp=hi["fee_bp"],
-            flash_fee_bp=flash_fee_bp,
+            flash_fee_bp=effective_flash_fee_bp,
             gas_usd=gas_usd,
             builder_tip_share=builder_tip_share,
         )
@@ -560,6 +578,7 @@ def parse_dex_atomic_flash_arbs(
                 buy_fee_bp=lo["fee_bp"],
                 sell_fee_bp=hi["fee_bp"],
                 flash_lender=flash_lender,
+                flash_fee_bp=effective_flash_fee_bp,
                 borrow_usd=calc["optimal_borrow_usd"],
                 gas_usd=gas_usd,
                 builder_tip_usd=calc["tip_usd"],
@@ -575,7 +594,7 @@ def parse_dex_atomic_flash_arbs(
             "chain": chain_id.lower(),
             "symbol": sym,
             "flash_lender": flash_lender,
-            "flash_fee_bp": flash_fee_bp,
+            "flash_fee_bp": effective_flash_fee_bp,
             "buy_dex": lo["dex"],
             "buy_pair": lo["pair"],
             "buy_pool": lo["address"],
@@ -706,12 +725,14 @@ def build_defi_liquidation_oev_radar(
             debts={"USDC": 100_000.0},
             liquidation_thresholds={"COLL": 0.82},
         )
+        is_kamino = key == "kamino_sol" or prof.chain == "solana"
+        liq_flash_fee_bp = float(KAMINO_MIN_ASSUMED_FEE_BP) if is_kamino else 0.0
         res = size_and_price_liquidation(
             position=pos,
             oracle_prices={"COLL": 1_000.0, "USDC": 1.0},
             dex_slippage_fn=make_cpmm_slippage_fn(pool_depth_usd=4_000_000.0, dex_fee_bp=15.0),
             protocol=prof,
-            flashloan_fee_bp=0.0,
+            flashloan_fee_bp=liq_flash_fee_bp,
             gas_usd=prof.avg_gas_usd,
             tip_share=prof.default_tip_share,
             market_prices={"COLL": 1_000.0, "USDC": 1.0},
@@ -721,7 +742,12 @@ def build_defi_liquidation_oev_radar(
             "display_name": prof.display_name,
             "chain": prof.chain,
             "liquidation_bonus_bp": prof.liquidation_bonus_bp,
-            "flashloan_source": "Morpho 0bp / Kamino 0bp" if prof.chain != "arbitrum" else "Balancer V3 0bp",
+            "flashloan_fee_bp": liq_flash_fee_bp,
+            "flashloan_source": (
+                "Kamino >=1bp (MarginFi V2 0bp)"
+                if is_kamino
+                else ("Morpho 0bp" if prof.chain != "arbitrum" else "Balancer V3 0bp")
+            ),
             "avg_gas_usd": prof.avg_gas_usd,
             "benchmark_100k_net_profit_usd": round(float(res.net_profit_usd), 2),
             "benchmark_status": res.status,
@@ -877,7 +903,7 @@ def run_onchain_mev_scan(
         as_of_ms=as_of_ms,
     )
 
-    # 5. Solana Kamino 0-bp Flash-Borrow + Jito Atomic Bundle Scanner
+    # 5. Solana Kamino (>= 1 bp reserve fee floor; 0 bp is MarginFi V2 only) + Jito Atomic Bundle Scanner
     sol_pairs: List[Mapping[str, Any]] = []
     sol_mints = (
         "So11111111111111111111111111111111111111112,"
@@ -897,7 +923,7 @@ def run_onchain_mev_scan(
         sol_pairs,
         chain_id="solana",
         flash_lender="solana_kamino",
-        flash_fee_bp=0.0,
+        flash_fee_bp=float(KAMINO_MIN_ASSUMED_FEE_BP),
         gas_usd=0.01,
         builder_tip_share=0.50,
         channel="jito_bundle",
@@ -1024,7 +1050,7 @@ def run_onchain_mev_scan(
 
     # Unified 6-Vector Flashloan & MEV Master Matrix (V1..V6 from flashloan_master_engine.py)
     flashloan_6_vectors = [
-        {"vector": "V1_ATOMIC_DEX_ARB", "name": "0-bp Multi-DEX Atomic Flash-Swap (HyperEVM/Solana/Base)", "lender": "Morpho 0bp / Kamino 0bp / V3 Flash", "live_candidates": len(all_atomic), "executable_now": len(executable_atomic), "principal_risk": "$0.00 (Atomic Revert)"},
+        {"vector": "V1_ATOMIC_DEX_ARB", "name": "Multi-DEX Atomic Flash-Swap (HyperEVM/Solana/Base)", "lender": "Morpho 0bp / MarginFi V2 0bp / Kamino >=1bp / V3 Flash", "live_candidates": len(all_atomic), "executable_now": len(executable_atomic), "principal_risk": "$0.00 (Atomic Revert)"},
         {"vector": "V2_OEV_LIQUIDATION", "name": "Zero-Capital DeFi Flash-Liquidation & OEV Keeper", "lender": "Morpho 0bp -> HyperLend $352M / Kamino", "live_candidates": len(liquidation_radar), "executable_now": 0, "principal_risk": "$0.00 (Atomic Revert)"},
         {"vector": "V3_PEG_MINT_REDEEM", "name": "LST (kHYPE $560M / stHYPE $133M) & Stablecoin Peg Flash-Arb", "lender": "Morpho Blue 0bp (HyperEVM)", "live_candidates": len(lst_opps), "executable_now": sum(1 for x in lst_opps if x["executable_now"]), "principal_risk": "$0.00 (Atomic Revert)"},
         {"vector": "V4_ATOMIC_REFI_LOOP", "name": "One-Tx Institutional Debt Refi & E-Mode Rate-Spread Loop", "lender": "Morpho / Euler V2 / HyperLend", "live_candidates": 2, "executable_now": 0, "principal_risk": "Stress HF >= 1.20"},

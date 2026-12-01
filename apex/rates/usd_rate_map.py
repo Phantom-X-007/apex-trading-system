@@ -64,6 +64,8 @@ RATE_EDGE_MIN_PCT = Decimal("4.00")        # 4.00%/yr minimum net arb edge
 BOX_STRESS_ELEVATED_BP = Decimal("60")     # 60 bp over T-bill -> 0.75x sleeve mult
 BOX_STRESS_THRESHOLD_BP = Decimal("100")   # >= 100 bp over T-bill -> stress cut (0.50x)
 BOX_STRESS_CRISIS_BP = Decimal("130")      # >= 130 bp (Oct 2008 level) -> crisis cut (0.25x, 0 borrow)
+MIN_BOX_DTE_DAYS = Decimal("14")           # Minimum DTE (days) for box-spread stress evaluation
+MAX_MEDIUM_TENOR_DTE_DAYS = Decimal("180") # Preferred liquid medium-tenor upper bound for stress gate
 
 # R3 financing caps
 MAX_BORROW_TO_EQUITY_RATIO = Decimal("0.50")        # Hard <= 50% borrowed / sleeve equity
@@ -1038,8 +1040,8 @@ def build_usd_rate_map(
     # 4. Box-over-T-bill spreads & R2 stress gate
     default_tbill: Decimal | None = tbill_by_tenor.get("3m") or (all_tbills[0] if all_tbills else None)
     box_vs_tbill: dict[str, str] = {}
-    spx_box_rates: list[tuple[Decimal, Decimal]] = []  # (spread_bp, box_mid_apr)
-    deribit_box_rates: list[Decimal] = []
+    eligible_spx_boxes: list[BoxSpreadResult] = []
+    eligible_deribit_boxes: list[BoxSpreadResult] = []
 
     for b in valid_boxes:
         bench = tbill_by_tenor.get(b.tenor_label, default_tbill)
@@ -1047,31 +1049,40 @@ def build_usd_rate_map(
             with localcontext(_CALC_CTX):
                 sp_bp = _q4((b.mid_apr_simple_pct - bench) * _HUNDRED)
             box_vs_tbill[b.quote_id] = str(sp_bp)
-            if b.venue.lower() == "deribit":
-                deribit_box_rates.append(b.mid_apr_simple_pct)
-            else:
-                spx_box_rates.append((sp_bp, b.mid_apr_simple_pct))
-        elif b.venue.lower() == "deribit":
-            deribit_box_rates.append(b.mid_apr_simple_pct)
+            if b.dte_days >= MIN_BOX_DTE_DAYS:
+                if b.venue.lower() == "deribit":
+                    eligible_deribit_boxes.append(b)
+                else:
+                    eligible_spx_boxes.append(b)
+        elif b.venue.lower() == "deribit" and b.dte_days >= MIN_BOX_DTE_DAYS:
+            eligible_deribit_boxes.append(b)
 
-    # Worst (highest stress) SPX box spread drives the cross-APEX stress gate (conservative)
+    # Prefer liquid medium-tenor (>= 14d, <= 180d when available) boxes for stress evaluation so
+    # sub-day/weekly expiry bid-ask noise cannot trigger false BOX_STRESS_CRISIS / DEFCON_1.
+    def _prefer_medium_tenor(cands: list[BoxSpreadResult]) -> list[BoxSpreadResult]:
+        med = [b for b in cands if b.dte_days <= MAX_MEDIUM_TENOR_DTE_DAYS]
+        return med if med else cands
+
+    stress_spx_pool = _prefer_medium_tenor(eligible_spx_boxes)
+    stress_deribit_pool = _prefer_medium_tenor(eligible_deribit_boxes)
+
+    # Worst (highest stress) eligible SPX box spread drives the cross-APEX stress gate (conservative)
     stress_box_apr: Decimal | None = None
     stress_tbill_apr: Decimal | None = default_tbill
-    if spx_box_rates:
-        # Pick the SPX box with maximum spread over its matched T-bill
+    if stress_spx_pool:
         worst_box = max(
-            (b for b in valid_boxes if b.venue.lower() != "deribit"),
+            stress_spx_pool,
             key=lambda b: Decimal(box_vs_tbill.get(b.quote_id, "-999999")),
         )
         stress_box_apr = worst_box.mid_apr_simple_pct
         stress_tbill_apr = tbill_by_tenor.get(worst_box.tenor_label, default_tbill)
-    elif deribit_box_rates and default_tbill is not None:
-        stress_box_apr = max(deribit_box_rates)
+    elif stress_deribit_pool and default_tbill is not None:
+        stress_box_apr = max(b.mid_apr_simple_pct for b in stress_deribit_pool)
 
     stress_gate = evaluate_box_stress_gate(
         box_mid_apr_pct=stress_box_apr,
         tbill_apr_pct=stress_tbill_apr,
-        deribit_box_mid_apr_pct=max(deribit_box_rates) if deribit_box_rates else None,
+        deribit_box_mid_apr_pct=max(b.mid_apr_simple_pct for b in stress_deribit_pool) if stress_deribit_pool else None,
         active_sleeves=active_sleeves,
     )
 
