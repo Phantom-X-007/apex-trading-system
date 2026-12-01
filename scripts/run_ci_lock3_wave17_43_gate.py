@@ -24,6 +24,13 @@ to anchors and Waves 35-43), `--include-playwright` (also run the headless-brows
 the result matches CI, where no browser is installed), `--list-suites` (print the resolved pack and exit),
 `--json` (one machine-readable document on stdout, no host paths).
 
+Crash resilience. The pack runs in batches of `--batch-size` suites (default 10), one pytest process each, because a
+long single process on the owner's PC has died with a native access violation (exit code 3221225477) in numpy code
+on a test that passes alone. A batch whose pytest process dies that way (any exit code outside pytest's own 0-5) is
+re-run up to `--crash-retries` times (default 1); every retry is listed under `crash_events` with the test that was
+running, so a flaky machine is visible and never silently green. A real test failure (exit 1) is never retried, and a
+crash that repeats fails the gate. CI uses `--batch-size 0` (one process, with xdist).
+
 Safety. Nothing here signs, sends, arms or reads a key. `APEX_DEPLOY_ARMED` and `APEX_MEV_LIVE_ARMED` are
 forced to `0` in every child process, `PYTHONMALLOC` is removed from child environments (CPython 3.13 must not
 run with `PYTHONMALLOC=malloc`), bytecode goes to a throw-away directory, and the pytest cache provider is off.
@@ -346,6 +353,8 @@ class Options:
     pytest_timeout_s: float
     step_timeout_s: float
     jobs: int
+    batch_size: int = 10      # suites per pytest process; 0 = one process for the whole pack (CI with xdist)
+    crash_retries: int = 1    # extra attempts for a batch whose pytest process died natively
 
 
 def _need_node() -> Optional[str]:
@@ -565,6 +574,32 @@ def build_pytest_argv(opt: Options, suite_paths: Sequence[str]) -> List[str]:
     return argv
 
 
+# pytest's own exit codes: 0 ok, 1 test failures, 2 interrupted, 3 internal error, 4 usage error, 5 nothing collected.
+# Anything else (a Windows access violation such as 3221225477, or a negative POSIX signal) means the interpreter
+# itself died, which says nothing about the tests.
+PYTEST_EXIT_CODES = frozenset(range(0, 6))
+_TEST_FRAME = re.compile(r'tests[\\/](test_\w+\.py)", line (\d+) in (\w+)')
+
+
+def is_native_crash(returncode: int, timed_out: bool) -> bool:
+    return not timed_out and returncode not in PYTEST_EXIT_CODES and returncode != 127
+
+
+def chunk(items: Sequence[str], size: int) -> List[List[str]]:
+    if size <= 0 or size >= len(items):
+        return [list(items)]
+    return [list(items[i:i + size]) for i in range(0, len(items), size)]
+
+
+def find_crash_site(output: str) -> Optional[Dict[str, Any]]:
+    """The innermost test frame in a faulthandler dump, so a crash report names the test that was running."""
+    found = _TEST_FRAME.findall(output)
+    if not found:
+        return None
+    file_name, line, func = found[0]
+    return {"file": f"tests/{file_name}", "line": int(line), "test": func}
+
+
 def step_pytest(opt: Options) -> StepResult:
     started = time.monotonic()
     title = "Wave 17-43 Core Regression Pack (PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)"
@@ -577,25 +612,57 @@ def step_pytest(opt: Options) -> StepResult:
     if not chosen:
         return StepResult(STEP_PYTEST, title, FAIL, time.monotonic() - started, {"reason": "NO_SUITES_RESOLVED"})
     paths = [s.path for s in chosen]
-    argv = build_pytest_argv(opt, paths)
-    code, out, err, timed_out = run_cmd(
-        argv, cwd=opt.root, env=child_env(plugin_autoload=opt.plugin_autoload), timeout_s=opt.pytest_timeout_s,
-    )
-    counts = parse_pytest_summary(out)
-    ok = code == 0 and not timed_out and counts.get("passed", 0) > 0 and counts.get("failed", 0) == 0 \
-        and counts.get("errors", 0) == 0
+    batches = chunk(paths, opt.batch_size)
+    totals: Dict[str, int] = {}
+    crash_events: List[Dict[str, Any]] = []
+    failing_tails: List[str] = []
+    all_ok = True
+    last_code = 0
+    any_timeout = False
+    for index, batch in enumerate(batches, 1):
+        argv = build_pytest_argv(opt, batch)
+        attempt = 0
+        while True:
+            code, out, err, timed_out = run_cmd(
+                argv, cwd=opt.root, env=child_env(plugin_autoload=opt.plugin_autoload), timeout_s=opt.pytest_timeout_s,
+            )
+            if is_native_crash(code, timed_out):
+                event: Dict[str, Any] = {"batch": index, "attempt": attempt + 1, "returncode": code,
+                                         "site": find_crash_site(out + "\n" + err)}
+                if attempt < opt.crash_retries:
+                    event["action"] = "RETRY"
+                    crash_events.append(event)
+                    attempt += 1
+                    continue
+                event["action"] = "FAIL"
+                crash_events.append(event)
+            break
+        counts = parse_pytest_summary(out)
+        for key, value in counts.items():
+            totals[key] = totals.get(key, 0) + value
+        batch_ok = (code == 0 and not timed_out and counts.get("failed", 0) == 0 and counts.get("errors", 0) == 0)
+        any_timeout = any_timeout or timed_out
+        if not batch_ok:
+            all_ok = False
+            last_code = code
+            failing_tails.extend(tail_lines(out + "\n" + err, opt.root, 25))
+    ok = all_ok and totals.get("passed", 0) > 0
     detail: Dict[str, Any] = {
         "mode": "fast" if opt.fast else "full",
         "tiers": list(tiers),
         "suites": len(paths),
+        "batches": len(batches),
         "playwright_included": opt.include_playwright,
         "plugin_autoload_disabled": not opt.plugin_autoload,
-        "counts": counts,
-        "returncode": code,
-        "timed_out": timed_out,
+        "counts": totals,
+        "returncode": last_code,
+        "timed_out": any_timeout,
+        "native_crash_retries": sum(1 for e in crash_events if e["action"] == "RETRY"),
     }
+    if crash_events:
+        detail["crash_events"] = crash_events
     if not ok:
-        detail["tail"] = tail_lines(out + "\n" + err, opt.root, 40)
+        detail["tail"] = failing_tails[-40:]
     return StepResult(STEP_PYTEST, title, PASS if ok else FAIL, time.monotonic() - started, detail)
 
 
@@ -693,7 +760,8 @@ def render_text(report: Mapping[str, Any]) -> str:
         detail = step.get("detail") or {}
         headline = {k: v for k, v in detail.items() if k in ("checked", "failed", "node_tests", "nextgen_hotpath_checks",
                                                             "runner_wiring_checks", "counts", "suites", "verdict",
-                                                            "passed", "violations", "reason", "missing")}
+                                                            "passed", "violations", "reason", "missing", "batches",
+                                                            "native_crash_retries")}
         if headline:
             lines.append(f"              {json.dumps(headline, sort_keys=True)}")
         for row in (detail.get("tail") or [])[-8:]:
@@ -723,7 +791,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--plugin-autoload", action="store_true",
                     help="Do not set PYTEST_DISABLE_PLUGIN_AUTOLOAD (needed for pytest-xdist in CI)")
     ap.add_argument("--pytest-args", default="", help="Extra pytest arguments, e.g. --pytest-args='-n auto --dist loadscope'")
-    ap.add_argument("--pytest-timeout-s", type=float, default=3600.0)
+    ap.add_argument("--pytest-timeout-s", type=float, default=3600.0, help="Timeout per pytest process")
+    ap.add_argument("--batch-size", type=int, default=10,
+                    help="Suites per pytest process (default 10; 0 = a single process, used in CI with xdist)")
+    ap.add_argument("--crash-retries", type=int, default=1,
+                    help="Re-run a batch up to N times when pytest itself dies natively (access violation, signal); "
+                         "every retry is recorded in the output")
     ap.add_argument("--step-timeout-s", type=float, default=900.0)
     ap.add_argument("--jobs", type=int, default=4, help="Parallel `node --check` workers")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit one JSON document on stdout")
@@ -773,7 +846,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         root=root, base=args.base, head=args.head, expect_verdict=args.expect_verdict, fast=args.fast,
         include_playwright=args.include_playwright, plugin_autoload=args.plugin_autoload,
         pytest_args=pytest_args, pytest_timeout_s=args.pytest_timeout_s, step_timeout_s=args.step_timeout_s,
-        jobs=args.jobs,
+        jobs=args.jobs, batch_size=args.batch_size, crash_retries=max(0, args.crash_retries),
     )
     steps = select_steps(quick_static=args.quick_static, only=only, skip=skip)
     report = run_gate(opt, steps, progress=True)

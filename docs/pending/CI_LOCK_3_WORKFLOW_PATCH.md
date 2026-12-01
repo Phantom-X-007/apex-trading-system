@@ -37,7 +37,7 @@ It adds two steps at the end of the `fast-gate` job, after the `Lane B core mone
 
 ```diff
 diff --git a/.github/workflows/tests.yml b/.github/workflows/tests.yml
-index b06c87c..da02dfc 100644
+index b06c87c..7cbe42f 100644
 --- a/.github/workflows/tests.yml
 +++ b/.github/workflows/tests.yml
 @@ -251,6 +251,26 @@ jobs:
@@ -56,7 +56,7 @@ index b06c87c..da02dfc 100644
 +            PYTEST_ARGS="-n auto --dist loadscope"
 +          fi
 +          .venv/bin/python -B -u scripts/run_ci_lock3_wave17_43_gate.py \
-+            --only pytest_pack --plugin-autoload --pytest-args="${PYTEST_ARGS}" --json
++            --only pytest_pack --plugin-autoload --batch-size 0 --pytest-args="${PYTEST_ARGS}" --json
 +
 +      - name: "CI Lock #3 - Node bot hot-path syntax and soak (468/468 + 37/37 + 28/28)"
 +        shell: bash
@@ -72,7 +72,7 @@ index b06c87c..da02dfc 100644
 Two details that matter and are easy to get wrong:
 
 - **The step names are quoted on purpose.** In YAML an unquoted ` #3` starts a comment, so `name: CI Lock #3 - ...` parses as `CI Lock`. This was caught while preparing the patch; the diff above is the corrected one.
-- **`--plugin-autoload`.** The local default sets `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` (so a stray third-party pytest plugin cannot change results on a developer machine). CI needs `pytest-xdist`, which is a plugin, so the CI step turns the autoload back on; the runner's `-k "not playwright"` deselection still applies.
+- **`--plugin-autoload` and `--batch-size 0`.** The local default sets `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` (so a stray third-party pytest plugin cannot change results on a developer machine) and runs the pack in batches of 10 suites, one pytest process each (section 8, native crashes). CI needs `pytest-xdist`, which is a plugin, and wants one process so `--dist loadscope` can balance the whole pack, so the CI step turns the autoload back on and sets the batch size to 0; the runner's `-k "not playwright"` deselection still applies.
 
 ### 3.1 Companion pin, same PR (`tests/test_fast_gate_coverage.py`)
 
@@ -152,7 +152,7 @@ What the checks cost, measured on the owner's Windows PC (24 threads, shared wit
 | `--quick-static` | compile, 18 JS, 85 `.mjs`, security audit | about 15 s | all pass |
 | `--only mjs_syntax,node_soak` (the second new CI step) | 85 `.mjs` syntax + 468 node tests + 37 + 28 checks | about 4 s | all pass |
 | `--fast --only pytest_pack` (the first new CI step, limited to anchors and Wave 35-43) | 48 suites, 5 browser tests deselected | 19 min 33 s | 3,075 passed, 6 skipped, 2 failed (see below) |
-| default `--only pytest_pack` (what the patch runs: anchors, engines, Wave 17-34, Wave 35-43) | 99 suites | recorded in the PR that adds this file | recorded there |
+| default `--only pytest_pack` (what the patch runs: anchors, engines, Wave 17-34, Wave 35-43) | 100 suites | recorded in the PR that adds this file | recorded there |
 
 The two failures in the `--fast` run were not code regressions: `test_viewer_safe_zero_secret_snapshot_and_discoveries_report` compared the live snapshot with the Alpha-Genesis report while that report was being regenerated for the three new `docs/pending` files, and `test_arsenal_warm_rebuild_and_app_cache_speed` (a build-parity and speed test, which passes when run alone: 52 passed) ran while files in the checkout were being edited and other agents were loading the machine. A clean re-run is recorded in the PR.
 
@@ -179,6 +179,7 @@ This hunk touches a different region from section 3, so the two apply independen
 ## 8. Limits and risks
 
 - **Not yet seen on Linux.** Everything above was run on Windows. The soak harness and `.mjs` checks use portable Node, but the first Linux run is the PR's own Fast Gate run, which is why section 5 item 5 matters.
+- **Native interpreter crashes on the owner's PC.** One local run of the full pack died with a Windows access violation (exit code 3221225477) inside numpy code on `tests/test_wave30c_orthogonal_alpha_exec_mesh.py::test_prefix_sha256_causality_and_leaky_negative_control`, which then passed 21 of 21, twice, when run alone. This matches the intermittent native crashes already suspected on this machine in long runs. The local runner therefore runs batches of 10 suites and re-runs a batch once when pytest itself dies (any exit code outside pytest's 0 to 5), and prints every retry under `crash_events` with the running test; real test failures are never retried and a repeated crash fails the gate. This is a local-machine measure. CI runs one process (`--batch-size 0`) and would show a crash as a failure.
 - **Browser tests are deselected in CI** (`-k "not playwright"`). The seven browser-bearing files still run their non-browser tests. The desktop and mobile overflow checks stay a local and Lane A obligation (`--include-playwright`).
 - **One pack, one place.** Adding a new Wave suite means adding a file that matches the globs in `scripts/run_ci_lock3_wave17_43_gate.py` (`tests/test_wave3[5-9]*.py`, `tests/test_wave4[0-3]*.py` and the Wave 17-34 globs). A new Wave 44 suite needs one glob edit there; `--list-suites` shows exactly what ran.
 - **A missing pinned file fails the gate.** Pinned names that disappear are reported as `missing` and the run exits 1, so a deleted or renamed anchor suite cannot silently shrink the pack.

@@ -548,6 +548,96 @@ def test_resolve_suites_marks_playwright_files_and_pins_tiers(gate):
     assert "tests/test_wave42c_bot_runners_hotpath_integration.py" in fast
 
 
+CRASH_DUMP = (
+    "Windows fatal exception: access violation\n\n"
+    "Current thread 0x00001234 (most recent call first):\n"
+    '  File "<repo>\\apex\\alpha_combiner_engine.py", line 1260 in compute_causal_ic\n'
+    '  File "<repo>\\tests\\test_wave30c_orthogonal_alpha_exec_mesh.py", line 477 in test_prefix_sha256_causality\n'
+    '  File "<home>\\site-packages\\_pytest\\python.py", line 166 in pytest_pyfunc_call\n'
+)
+
+
+def test_native_crash_classification_and_batching_helpers(gate):
+    for code in (0, 1, 2, 3, 4, 5):
+        assert gate.is_native_crash(code, False) is False
+    assert gate.is_native_crash(3221225477, False) is True  # 0xC0000005 access violation
+    assert gate.is_native_crash(-11, False) is True          # SIGSEGV on POSIX
+    assert gate.is_native_crash(124, True) is False          # a timeout is not a crash
+    assert gate.is_native_crash(127, False) is False         # the executable could not be started
+    items = [f"tests/test_{i}.py" for i in range(23)]
+    assert [len(b) for b in gate.chunk(items, 10)] == [10, 10, 3]
+    assert gate.chunk(items, 0) == [items] and gate.chunk(items, 50) == [items]
+    assert sum(gate.chunk(items, 7), []) == items
+    site = gate.find_crash_site(CRASH_DUMP)
+    assert site == {"file": "tests/test_wave30c_orthogonal_alpha_exec_mesh.py", "line": 477,
+                    "test": "test_prefix_sha256_causality"}
+    assert gate.find_crash_site("no frames here") is None
+
+
+def _scripted_run_cmd(script, calls):
+    """Return a run_cmd stand-in that replays (returncode, stdout) pairs in order and records every call."""
+    queue = list(script)
+
+    def fake(argv, **kwargs):
+        calls.append(list(argv))
+        code, out = queue.pop(0) if queue else (0, "1 passed in 0.1s")
+        return code, out, "", False
+
+    return fake
+
+
+def test_pytest_step_batches_the_pack_and_sums_counts(gate, monkeypatch):
+    calls = []
+    monkeypatch.setattr(gate, "run_cmd", _scripted_run_cmd([], calls))
+    result = gate.step_pytest(_opt(gate, ROOT, batch_size=10))
+    n_suites = len(gate.select_suites(gate.resolve_suites(ROOT)[0], gate.ALL_TIERS))
+    assert result.status == "PASS" and result.detail["batches"] == -(-n_suites // 10) == len(calls)
+    assert result.detail["counts"]["passed"] == len(calls) and result.detail["native_crash_retries"] == 0
+    assert "crash_events" not in result.detail
+    one = []
+    monkeypatch.setattr(gate, "run_cmd", _scripted_run_cmd([], one))
+    single = gate.step_pytest(_opt(gate, ROOT, batch_size=0))
+    assert single.detail["batches"] == 1 and len(one) == 1  # CI mode: one process for the whole pack
+
+
+def test_pytest_step_retries_a_native_crash_once_and_reports_it(gate, monkeypatch):
+    calls = []
+    script = [(3221225477, CRASH_DUMP), (0, "10 passed in 1.0s")]
+    monkeypatch.setattr(gate, "run_cmd", _scripted_run_cmd(script, calls))
+    result = gate.step_pytest(_opt(gate, ROOT, batch_size=0))
+    assert result.status == "PASS" and len(calls) == 2
+    assert result.detail["native_crash_retries"] == 1
+    event = result.detail["crash_events"][0]
+    assert event["action"] == "RETRY" and event["returncode"] == 3221225477
+    assert event["site"]["test"] == "test_prefix_sha256_causality"
+
+
+def test_pytest_step_fails_when_a_crash_repeats_and_never_retries_real_failures(gate, monkeypatch):
+    calls = []
+    monkeypatch.setattr(gate, "run_cmd", _scripted_run_cmd([(3221225477, CRASH_DUMP)] * 2, calls))
+    crashed = gate.step_pytest(_opt(gate, ROOT, batch_size=0, crash_retries=1))
+    assert crashed.status == "FAIL" and len(calls) == 2
+    assert [e["action"] for e in crashed.detail["crash_events"]] == ["RETRY", "FAIL"]
+
+    calls.clear()
+    monkeypatch.setattr(gate, "run_cmd", _scripted_run_cmd([(1, "1 failed, 9 passed in 1.0s")], calls))
+    failed = gate.step_pytest(_opt(gate, ROOT, batch_size=0, crash_retries=3))
+    assert failed.status == "FAIL" and len(calls) == 1  # a real test failure is final, not a flake to retry
+    assert failed.detail["counts"] == {"failed": 1, "passed": 9} and failed.detail["native_crash_retries"] == 0
+
+    calls.clear()
+    monkeypatch.setattr(gate, "run_cmd", _scripted_run_cmd([(3221225477, CRASH_DUMP)], calls))
+    no_retry = gate.step_pytest(_opt(gate, ROOT, batch_size=0, crash_retries=0))
+    assert no_retry.status == "FAIL" and len(calls) == 1
+
+
+def test_batch_and_retry_flags_are_exposed_on_the_command_line(gate):
+    args = gate.build_parser().parse_args(["--batch-size", "0", "--crash-retries", "2"])
+    assert (args.batch_size, args.crash_retries) == (0, 2)
+    defaults = gate.build_parser().parse_args([])
+    assert (defaults.batch_size, defaults.crash_retries) == (10, 1)
+
+
 def test_worktree_unchanged_step_detects_mutation(gate, tmp_path, monkeypatch):
     git = shutil.which("git")
     if git is None:
@@ -643,7 +733,8 @@ def test_ci_patch_applies_to_current_workflow_and_keeps_required_check_name(tmp_
         "CI Lock #3 - Node bot hot-path syntax and soak (468/468 + 37/37 + 28/28)",
     ]
     run_blob = "\n".join(s.get("run", "") for s in job["steps"])
-    assert "--only pytest_pack --plugin-autoload" in run_blob and "--only mjs_syntax,node_soak" in run_blob
+    assert "--only pytest_pack --plugin-autoload --batch-size 0" in run_blob
+    assert "--only mjs_syntax,node_soak" in run_blob
     assert isinstance(job["timeout-minutes"], int) and job["timeout-minutes"] >= 25
 
 
