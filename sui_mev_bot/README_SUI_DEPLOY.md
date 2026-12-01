@@ -1,41 +1,49 @@
-# Wave 17-B Sui PTB keeper
+# Sui PTB MEV Keeper — Max-Speed GraphQL / gRPC-Ready Streaming & Fail-Closed PTB Signer Seam
 
-Run from the repository root with Node 22. The keeper uses existing Move packages through a programmable transaction block (PTB). There is no contract deployment or package installation.
+Run from the repository root with Node 22 (zero external npm dependencies — Node 22 built-ins only). The keeper uses existing Move packages through a programmable transaction block (PTB) with no contract deployment or npm installation.
 
 ~~~shell
-node --test sui_mev_bot/test/unit/sui_ptb.test.mjs
+node --test "sui_mev_bot/test/**/*.test.mjs"
 node sui_mev_bot/sui_keeper.mjs --once
-node sui_mev_bot/sui_keeper.mjs --poll-ms 1000
+node sui_mev_bot/sui_keeper.mjs --poll-ms 250
+node sui_mev_bot/sui_keeper.mjs --stream --poll-ms 250
 ~~~
 
-Set process environment variables using [env.example](env.example) as a template. The default public RPC is Sui mainnet. For a different network, set both the RPC endpoints and the expected chain identifier. Use HTTPS endpoints you trust. The keeper checks each endpoint's chain identifier before sending reads or simulations to it.
+## Disarmed Posture (Pure Lane A)
 
-With no candidate feed, a healthy dry run reports `NO_CANDIDATES`. To simulate routes, set the public operator and treasury addresses and `SUI_MEV_CANDIDATES_FILE`. The operator needs at least `1000000000` MIST on the configured chain by default. The standalone CLI consumes configured routes and snapshots from this feed. The route publisher supplies deployed package IDs, pool references, ABI arguments, targets and quotes. Refresh the JSON atomically at the configured checkpoint cadence, or inject a programmatic candidate source that receives the verified RPC, checkpoint number and checkpoint time.
+- `SUI_MEV_LIVE_ARMED=0` is the default and is strictly enforced by the CLI **before any disk or network I/O**: any non-`"0"` value exits immediately with status code **`2`**.
+- `LIVE_BROADCAST_CAPABLE = false` and `LANE_B_PROMOTION_REQUIRED = true` in `sui_mev_bot/ptb_signer_seam.mjs`. No private keys, seed phrases, or live broadcast logic exist in `sui_mev_bot/`.
 
-## Feed format
+## Transport Architecture (`sui_rpc.mjs`)
 
-The feed is an array of at most 100 entries. Each entry carries a route kind (`lst` or `lending`), `checkpoint` (decimal string), `oracleMs` (UTC epoch milliseconds), and `plan`. For non-SUI repayment assets, provide `valuation.numerator` and `valuation.denominator` as positive decimal strings expressing MIST per smallest unit of the asset. Use a conservative oracle valuation. `oracleMs` must be fresh for every route.
+Public Sui JSON-RPC is retired by Mysten/Sui Foundation. `createSuiStreamingTransport` replaces the legacy 8+ sequential HTTP JSON-RPC RTT waterfall with a zero-dependency hybrid transport:
 
-- Every plan provides `flash` (`packageId`, mutable `pool` with `objectId` and `initialSharedVersion`, `baseType`, `quoteType`, `side` and `amount`) and `minProfitUnits`. Specify smallest-unit amounts as decimal strings. The keeper supplies the configured treasury.
-- LST plans provide `protocol` (`spring_sui`, `haedal`, `alphafi` or `volo`), `dex` (`cetus`, `deepbook_v3`, `turbos`, `aftermath`, `bluefin` or `momentum`), `direction` (`discount` or `premium`), `conversion` and `swap`. The discount route buys the LST and unstakes it. The premium route mints the LST and sells it. Both repay in SUI.
-- Lending plans provide `protocol` (`current`, `suilend`, `navi`, `fluid_sui` or `bucket_v2`), `liquidation` and one to three `unwind` legs. For a Bucket PSM route, set `action` to `psm` and provide the PSM calls as the first leg.
-- Each leg specifies its `inputType`, `outputType` and ordered `calls`. Each call contains `target` (`package::module::function`), `typeArgs` and `args` in ABI order. Use `"$coin"` for the leg's input coin, or `{"call":0,"index":1}` for a prior call's nested result within the leg. Omit `index` for a single return value. Supply other arguments as `shared` or `owned` object inputs, or `pure` inputs of type `u64`, `address`, `bool` or `bcs` (hex bytes). Set the leg's `output` to select a specific result. It defaults to the last call's single return value. Consume any additional non-droppable outputs in the leg.
+1. **Sui GraphQL Primary (`makeSuiGraphqlClient`):** Auto-detected on `/graphql` endpoints. Bundles checkpoint header, epoch, `referenceGasPrice`, and operator balance into **1 single HTTP RTT** (`fetchTickSnapshot`), and runs candidate simulations via GraphQL `simulateTransaction`.
+2. **gRPC-Ready Checkpoint Streaming (`streamFactory` / `--stream`):** Accepts an injectable `streamFactory` (for private Sui gRPC v2 `SubscribeCheckpoints` or subscription bridges) and consumes pushed checkpoint headers directly with **0 checkpoint RTTs** and strict monotonic sequence validation.
+3. **Private Fullnode JSON-RPC Fallback:** Automatically fails over to verified private JSON-RPC fullnodes while validating every endpoint via `validateArmedSuiRpcUrl` (HTTPS/GRPCS only, plaintext HTTP/GRPC allowed strictly on loopback, zero embedded URL credentials, full URL/token redaction).
+4. **RTT Waterfall Elimination (`<= 2` RTTs steady state, ~30–60 ms target):**
+   - Chain identifier verified and cached **once at startup** (0 hot-path RTTs).
+   - `ReferenceGasPriceCache` caches `referenceGasPrice` with epoch-aware TTL (`SUI_MEV_GAS_PRICE_TTL_MS=300000`) and non-blocking background refresh (0 hot-path stall).
+   - Candidate simulations (`sui_devInspectTransactionBlock` / GraphQL `simulateTransaction`) execute **concurrently** with bounded parallelism (`SUI_MEV_DEVINSPECT_CONCURRENCY=8`).
 
-The composer splits the exact principal for DeepBook repayment and passes the matching receipt to the same pool and flash-loan side. A separate split and merge enforces the configured profit floor in the PTB. Dev-inspect then reads the remaining coin's value before the treasury transfer. A profitable report includes that value in MIST, the exact gas cost after storage rebate, and the projected direct and Shio net values. Failed simulations consume zero revert-gas allowance. [DeepBook flash-loan ABI](https://www.docs.sui.io/onchain-finance/deepbook/deepbookv3/contract-information/flash-loans)
+## DeepBook V3 Pre-Screening & Optional Rust N-API Hook (`deepbook_v3_prescreen.mjs`)
 
-## HALT and recovery
+Before spending any simulation RTT, candidates carrying DeepBook V3 orderbook snapshots are pre-screened locally using exact `BigInt` Q64.64 book-walk math matching `rust/apex-core/src/multichain_amm.rs::mc_sui_deepbook_clob_quote`:
+- Enforces exact `lot_size` floor rounding and `min_size` abort rules (`DEEPBOOK_BELOW_MIN_SIZE`, `DEEPBOOK_LOT_SIZE_DUST_ABORT`, `DEEPBOOK_BOOK_EXHAUSTED`, `DEEPBOOK_INSUFFICIENT_OUTPUT`).
+- Exposes `registerDeepBookNativeKernel(addon)` (contract-verified against `MULTICHAIN_AMM_CONTRACT`) so PR #4A's compiled Rust N-API `mc_sui_deepbook_clob_quote` kernel plugs in cleanly with zero changes when loaded.
 
-The default state directory is `state/paper/sui_mev_bot/`. The keeper atomically writes `keeper_status.json` and rotates `sui_events.jsonl` to `.1` at 1 MiB. `HALT` blocks new simulations and external handoffs. Use the actual configured state directory when creating it.
+## N=16 Owned Gas-Coin Pool & Lane B Signer Seam (`gas_coin_pool_n16.mjs` & `ptb_signer_seam.mjs`)
+
+- Every profitable PTB leases a disjoint owned SUI gas coin from `SuiGasCoinPoolN16`, enforcing owned-object FastPath equivocation protection and the mandatory `>= 1.00 SUI` (`1_000_000_000n` MIST) reserve floor.
+- `createPtbSubmissionSeam` packages the complete execution lifecycle (gas coin lease -> frozen execution request with SHA-256 PTB fingerprint & bound `gasPayment` -> `verifyTreasury` -> fast freshness + `HALT` re-check -> exclusive `submission_pending` lock -> signer execution -> atomic coin release & version bump, or equivocation-safe coin quarantine on ambiguous outcomes) behind a clean Lane B promotion seam so a `<50` LOC Lane B PR can wire a private Sui gRPC signer once owner deploys.
+
+## Feed Format, HALT & Recovery
+
+- Feed format: JSON array of at most 100 `lst` or `lending` entries with `checkpoint`, `oracleMs`, `plan`, optional `valuation`, optional `deepbookPool`, and optional `ownedObjects` / `sharedObjects`.
+- Default state directory: `state/paper/sui_mev_bot/` (`keeper_status.json`, rotated `sui_events.jsonl`, `breaker_state.json`, `HALT`, `submission_pending`).
+- Create `HALT` inside the configured state directory to immediately block all simulations and handoffs:
 
 ~~~powershell
 New-Item -ItemType Directory -Force state/paper/sui_mev_bot | Out-Null
 New-Item -ItemType File -Force state/paper/sui_mev_bot/HALT | Out-Null
 ~~~
-
-Confirmed external reverts accumulate in `breaker_state.json`. The breaker latches at the configured gas limit, even when writing `HALT` fails. Stop the keeper and reconcile external execution before resetting a latched breaker. Remove the operator-created `HALT` only after reviewing the cause. If `submission_pending` exists, reconcile the transaction in the external signer using the recorded PTB fingerprint before clearing the marker.
-
-## Shio and external execution
-
-`SUI_MEV_SHIO_BID_BPS` sizes a hypothetical bid from the gross edge, rounded down and capped to retain the minimum net profit. Direct net uses the simulated computation and storage costs less the storage rebate. Shio net subtracts the hypothetical bid. A real SIP-19 bid requires its own transaction with Shio's payment call, matching opportunity gas price and bundle simulation. [Shio submission requirements](https://docs.getshio.com/searcher-guides/submit-bid)
-
-The CLI is disarmed and has no signer. An authorized external integration must verify the treasury and exact PTB bytes using the injected `verifyTreasury` callback. The injected `signer` receives a frozen request containing the same bytes, chain, sender, treasury, gas price, gas budget and expiry. It must validate the complete transaction and treasury balance delta, respect the expiry, submit at most once, and return a finalized `{ status: "success" }` or `{ status: "failure", gasUsed }`. A missing result, timeout or ambiguous outcome requires reconciliation. The repository's separate owner approval and soak requirements apply before any live use.
