@@ -122,6 +122,31 @@ class HlPerp:
                 ntl += abs(E.D((ap.get("position") or {}).get("positionValue", "0")))
         return av, ntl
 
+    def margin_used(self, st: Optional[Mapping[str, Any]] = None) -> Decimal:
+        """marginSummary.totalMarginUsed (USDC): the HL side of the per-venue margin cap. Raises DataError when absent or not finite."""
+        st = st if st is not None else self.state()
+        used = E.D((st.get("marginSummary") or {}).get("totalMarginUsed"))
+        if used < 0:
+            raise E.DataError("totalMarginUsed is negative")
+        return used
+
+    def funding_rates(self) -> Dict[str, Decimal]:
+        """The current hourly funding rate per perp, as published (metaAndAssetCtxs: universe[i].name with ctxs[i].funding). A coin
+        whose rate is missing or not a finite number is left out: unread, never zero."""
+        raw = self.info({"type": "metaAndAssetCtxs"})
+        if not isinstance(raw, list) or len(raw) != 2 or not isinstance(raw[0], Mapping) or not isinstance(raw[1], list):
+            raise E.DataError("metaAndAssetCtxs: unexpected shape")
+        uni = raw[0].get("universe") or []
+        if len(uni) != len(raw[1]):
+            raise E.DataError("metaAndAssetCtxs: universe and contexts differ in length")
+        out: Dict[str, Decimal] = {}
+        for u, ctx in zip(uni, raw[1]):
+            try:
+                out[str(u["name"])] = E.D(ctx["funding"])
+            except (KeyError, TypeError, E.DataError):
+                continue
+        return out
+
     def liquidation_prices(self, st: Optional[Mapping[str, Any]] = None) -> Dict[str, Decimal]:
         """Per-coin positive liquidationPx reported by clearinghouseState (empty when absent or unreadable)."""
         st = st if st is not None else self.state()

@@ -105,3 +105,40 @@ def test_the_production_host_is_refused_in_this_build(monkeypatch):
     ex = ccxt.hyperliquid({"walletAddress": ADDR, "privateKey": KEY, "options": {"builderFee": False, "refSet": True}})
     with pytest.raises(gate.GateRefused):
         H.HlPerp(ex, ADDR, lambda body: {})
+
+
+# ------------------------------------------------------------------------------------------------ funding and margin reads (PR #5)
+class _TestnetEx:
+    urls = {"api": {"public": f"https://{gate.HL_TESTNET_HOST}", "private": f"https://{gate.HL_TESTNET_HOST}"}}
+
+
+def _leg(answers):
+    seen = []
+
+    def info(body):
+        seen.append(body)
+        return answers[body["type"]]
+    return H.HlPerp(_TestnetEx(), ADDR, info), seen
+
+
+def test_funding_rates_are_exact_and_an_unreadable_rate_is_left_out():
+    meta = {"universe": [{"name": "ETH", "szDecimals": 4}, {"name": "ZRO", "szDecimals": 1}, {"name": "BAD", "szDecimals": 1},
+                         {"name": "NAN", "szDecimals": 1}]}
+    ctxs = [{"funding": "0.0000125"}, {"funding": "-0.0041"}, {}, {"funding": "NaN"}]
+    leg, seen = _leg({"metaAndAssetCtxs": [meta, ctxs]})
+    rates = leg.funding_rates()
+    assert rates == {"ETH": Dm("0.0000125"), "ZRO": Dm("-0.0041")} and seen == [{"type": "metaAndAssetCtxs"}]
+    assert all(isinstance(v, Dm) for v in rates.values())
+    for bad in ({"universe": []}, [meta, ctxs[:2]], [meta], [[], []]):
+        leg, _ = _leg({"metaAndAssetCtxs": bad})
+        with pytest.raises(E.DataError):
+            leg.funding_rates()
+
+
+def test_margin_used_reads_total_margin_used_and_refuses_junk():
+    leg, _ = _leg({})
+    assert leg.margin_used({"marginSummary": {"accountValue": "1000", "totalMarginUsed": "412.5"}}) == Dm("412.5")
+    for bad in ({"marginSummary": {}}, {"marginSummary": {"totalMarginUsed": "Infinity"}}, {"marginSummary": {"totalMarginUsed": "-1"}},
+                {}):
+        with pytest.raises(E.DataError):
+            leg.margin_used(bad)

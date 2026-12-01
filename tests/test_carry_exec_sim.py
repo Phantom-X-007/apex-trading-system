@@ -31,12 +31,12 @@ def world(seed=0, coins=("ZRO",), bn=None, hl=None, usdt="5000", bases=None, fee
     return clock, m, b, h
 
 
-def make(d, clock, bn, hl, targets, cfg=None, rc=None, hooks=None, stream=None):
+def make(d, clock, bn, hl, targets, cfg=None, rc=None, hooks=None, stream=None, books=None):
     coins = tuple(sorted(bn.m.coins))
     rc = rc or X.RunConfig(coins=coins, lock_stale_ms=30_000)
     tf = targets if callable(targets) else (lambda wall: None if targets.get("__stale__") else {c: Dm(v) for c, v in targets.items()})
     return X.PairExecutor(Path(d), cfg or E.Config(), rc, bn, hl, tf, clock.wall_ms, clock.mono_ms, clock.sleep, log=lambda s: None,
-                          hooks=hooks, stream=stream)
+                          hooks=hooks, stream=stream, books=books)
 
 
 def passes(ex, clock, m, n, step=20_000, move=True):
@@ -505,3 +505,325 @@ def test_property_sweep_regressions(tmp_path, seed):
     """Seeds a wider local sweep (300 seeds x 60 passes) once failed on: a clip starting from a dust residual (16), and FLATTEN leaving
     a real short beside a dust spot (114, 144, 266, 366). Kept at their original length."""
     _scenario(seed, tmp_path, n_passes=60 if seed != 16 else 40)
+
+
+# ------------------------------------------------------------------------------------------------ WS book cache (PR #5)
+from apex.carry_exec import ws_book_cache as W  # noqa: E402
+
+
+def _seq():
+    n = [0]
+
+    def nxt():
+        n[0] += 1
+        return n[0]
+    return nxt
+
+
+def warm(cache, bn, hl, coins, seq):
+    """Fill the cache the way the feeds would: Binance depth20 per coin and a USDCUSDT bookTicker, HL l2Book per coin."""
+    cache.set_up(E.BN, True)
+    cache.set_up(E.HL, True)
+    for c in coins:
+        assert cache.put(E.BN, f"{c}USDT", W.DEPTH, bn.book(c, f"{c}USDT"), seq=seq())
+        assert cache.put(E.HL, c, W.DEPTH, hl.book(c), exch_ms=hl.clock.wall)
+    assert cache.put(E.BN, "USDCUSDT", W.BBO, bn.book("USDC", "USDCUSDT"), seq=seq())
+    bn.book_reads = hl.book_reads = 0
+
+
+def test_parsers_take_exact_decimals_and_refuse_bad_books():
+    depth = {"stream": "zrousdt@depth20@100ms", "data": {"lastUpdateId": 160, "bids": [["4.0010", "12.5"], ["4.0000", "3"]],
+                                                         "asks": [["4.0020", "7"]]}}
+    sym, kind, book, seq = W.parse_bn_combined(depth, 777)
+    assert (sym, kind, seq, book.recv_ms) == ("ZROUSDT", W.DEPTH, 160, 777)
+    assert book.bids[0] == (Dm("4.0010"), Dm("12.5")) and isinstance(book.asks[0][0], Dm) and book.exch_ms is None
+    bbo = {"stream": "zrousdt@bookTicker", "data": {"u": 400900217, "s": "ZROUSDT", "b": "4.001", "B": "31.21", "a": "4.002", "A": "40.66"}}
+    sym, kind, book, seq = W.parse_bn_combined(bbo, 5)
+    assert (sym, kind, seq) == ("ZROUSDT", W.BBO, 400900217) and book.mid == Dm("4.0015")
+    assert W.parse_bn_combined({"result": None, "id": 1}, 5) is None
+    assert W.parse_bn_combined({"stream": "zrousdt@trade", "data": {}}, 5) is None
+    for bad in ({**depth, "data": {**depth["data"], "bids": [["NaN", "1"]]}},
+                {**depth, "data": {**depth["data"], "bids": [["4.003", "1"]]}},                 # crossed
+                {**depth, "data": {**depth["data"], "asks": [["4.002", "0"]]}},                 # an empty level
+                {**depth, "data": {**depth["data"], "lastUpdateId": "160"}},
+                {**depth, "data": {**depth["data"], "lastUpdateId": True}},
+                {**bbo, "data": {**bbo["data"], "s": "LDOUSDT"}},
+                {**bbo, "data": {**bbo["data"], "b": None}}):
+        with pytest.raises(E.DataError):
+            W.parse_bn_combined(bad, 5)
+    hl = {"channel": "l2Book", "data": {"coin": "ZRO", "time": 1_795_654_800_123,
+                                        "levels": [[{"px": "4.01", "sz": "10", "n": 1}], [{"px": "4.02", "sz": "11", "n": 2}]]}}
+    coin, book, t = W.parse_hl_l2(hl, 9)
+    assert (coin, t, book.recv_ms, book.exch_ms) == ("ZRO", 1_795_654_800_123, 9, 1_795_654_800_123) and book.bids[0][0] == Dm("4.01")
+    assert W.parse_hl_l2({"channel": "pong"}, 9) is None
+    with pytest.raises(E.DataError):
+        W.parse_hl_l2({"channel": "l2Book", "data": {**hl["data"], "time": 0}}, 9)
+
+
+def test_cache_serves_only_fresh_in_order_books_from_a_connected_feed():
+    clock, m, bn, hl = world()
+    c = W.BookCache()
+    b0 = bn.book("ZRO", "ZROUSDT")
+    assert not c.put(E.BN, "ZROUSDT", W.DEPTH, b0, seq=1)                 # feed not up yet: nothing is stored
+    c.set_up(E.BN, True)
+    assert c.put(E.BN, "ZROUSDT", W.DEPTH, b0, seq=5)
+    assert not c.put(E.BN, "ZROUSDT", W.DEPTH, b0, seq=5)                 # a duplicate update id
+    assert not c.put(E.BN, "ZROUSDT", W.DEPTH, b0, seq=4)                 # an older one
+    older = E.Book(b0.bids, b0.asks, b0.recv_ms - 1)
+    assert not c.put(E.BN, "ZROUSDT", W.DEPTH, older, seq=6)              # receipt clock went backwards
+    now = b0.recv_ms
+    assert c.lookup(E.BN, "ZROUSDT", now + 3000) == (b0, "hit")           # exactly max age: still fresh
+    assert c.lookup(E.BN, "ZROUSDT", now + 3001) == (None, "stale")
+    assert c.lookup(E.BN, "ZROUSDT", now - 1) == (None, "stale")          # a book from the future is not trusted
+    assert c.lookup(E.BN, "ZROUSDT", now + 1000, max_age_ms=500) == (None, "stale")   # the stricter of the two ages wins
+    assert c.lookup(E.BN, "LDOUSDT", now) == (None, "absent")
+    bbo = E.make_book([(Dm("4"), Dm("1"))], [(Dm("4.01"), Dm("1"))], now + 10)
+    assert c.put(E.BN, "USDCUSDT", W.BBO, bbo, seq=1)
+    assert c.get(E.BN, "USDCUSDT", now + 10) is None                       # depth wanted: a bookTicker is not enough
+    assert c.get(E.BN, "USDCUSDT", now + 10, need_depth=False) is bbo
+    c.set_up(E.HL, True)
+    h = hl.book("ZRO")
+    assert c.put(E.HL, "ZRO", W.DEPTH, h, exch_ms=100) and c.put(E.HL, "ZRO", W.DEPTH, h, exch_ms=100)
+    assert not c.put(E.HL, "ZRO", W.DEPTH, h, exch_ms=99)                  # HL time went backwards
+    c.set_up(E.BN, False)                                                  # a disconnect drops every Binance book at once
+    assert c.lookup(E.BN, "ZROUSDT", now) == (None, "down") and c.get(E.HL, "ZRO", h.recv_ms) is h
+    c.set_up(E.BN, True)
+    assert c.lookup(E.BN, "ZROUSDT", now) == (None, "absent")              # nothing from before the disconnect comes back
+    st = c.stats()
+    assert st["out_of_order"] == 4 and st["down_drop"] == 1 and st["up"] == {E.BN: True, E.HL: True}
+    with pytest.raises(ValueError):
+        W.BookCache(max_age_ms=5000)
+
+
+def test_cache_is_safe_across_a_writer_thread_and_a_reader():
+    import threading
+    c = W.BookCache()
+    c.set_up(E.BN, True)
+    bids, asks = ((Dm("4"), Dm("1")),), ((Dm("4.01"), Dm("1")),)
+    stop, seen, errors = threading.Event(), [], []
+
+    def writer():
+        for i in range(1, 3001):
+            c.put(E.BN, "ZROUSDT", W.DEPTH, E.Book(bids, asks, i), seq=i)
+        stop.set()
+
+    def reader():
+        try:
+            while not stop.is_set():
+                b = c.get(E.BN, "ZROUSDT", 3000)
+                if b is not None:
+                    seen.append(b.recv_ms)
+        except Exception as e:                                             # any exception is the failure this test looks for
+            errors.append(e)
+
+    th = [threading.Thread(target=writer), threading.Thread(target=reader)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join(30)
+    assert not errors and seen == sorted(seen)                             # a reader never sees an update go backwards
+    assert c.get(E.BN, "ZROUSDT", 3000).recv_ms == 3000
+
+
+class FakeFeedWS:
+    def __init__(self, frames):
+        self.frames, self.sent, self.closed = list(frames), [], False
+
+    def send(self, m):
+        self.sent.append(json.loads(m))
+
+    def recv(self, timeout=None):
+        if not self.frames:
+            raise ConnectionResetError("simulated reset")
+        f = self.frames.pop(0)
+        if f == "timeout":
+            raise TimeoutError()
+        return f
+
+    def close(self):
+        self.closed = True
+
+
+def test_feeds_subscribe_store_and_drop_everything_on_disconnect():
+    t = [1000]
+    c = W.BookCache()
+    depth = json.dumps({"stream": "zrousdt@depth20@100ms", "data": {"lastUpdateId": 2, "bids": [["4.0", "1"]], "asks": [["4.1", "1"]]}})
+    stale = json.dumps({"stream": "zrousdt@depth20@100ms", "data": {"lastUpdateId": 1, "bids": [["4.0", "1"]], "asks": [["4.1", "1"]]}})
+    other = json.dumps({"stream": "ldousdt@depth20@100ms", "data": {"lastUpdateId": 3, "bids": [["1.0", "1"]], "asks": [["1.1", "1"]]}})
+    urls, ws = [], FakeFeedWS([depth, "not json", stale, other])
+    f = W.BinanceBookFeed(gate.BN_TESTNET_STREAM, ["ZROUSDT", "USDCUSDT"], c, lambda: t[0], connect=lambda u: urls.append(u) or ws)
+    assert f.streams == ("usdcusdt@depth20@100ms", "zrousdt@depth20@100ms", "usdcusdt@bookTicker", "zrousdt@bookTicker")
+    seen = []
+    orig_put = c.put
+    c.put = lambda *a, **k: seen.append(orig_put(*a, **k)) or seen[-1]
+    with pytest.raises(ConnectionResetError):
+        f.run_once()
+    assert urls == [gate.BN_TESTNET_STREAM + "?streams=" + "/".join(f.streams)]
+    assert seen == [True, False] and f.rejected == 3 and f.frames == 4       # bad JSON, an old update id, an unsubscribed symbol
+    assert ws.closed and not f.up and not c.is_up(E.BN) and c.get(E.BN, "ZROUSDT", 1000) is None
+    with pytest.raises(ValueError):
+        W.BinanceBookFeed(gate.BN_TESTNET_STREAM, ["zrousdt"], c, lambda: 0)
+    with pytest.raises(gate.GateRefused):
+        W.BinanceBookFeed(gate.BN_TESTNET_STREAM + "?streams=evil", ["ZROUSDT"], c, lambda: 0)
+    l2 = json.dumps({"channel": "l2Book", "data": {"coin": "ZRO", "time": 5, "levels": [[{"px": "4", "sz": "1", "n": 1}],
+                                                                                         [{"px": "4.1", "sz": "1", "n": 1}]]}})
+    hws = FakeFeedWS([json.dumps({"channel": "subscriptionResponse", "data": {}}), l2, "timeout"])
+    h = W.HlBookFeed(gate.HL_TESTNET_WS, ["ZRO", "ETH"], c, lambda: t[0], connect=lambda u: hws, ping_every_s=0)
+    got = []
+    real_put = c.put
+
+    def spy(*a, **k):
+        got.append(real_put(*a, **k))
+        if a[0] == E.HL:
+            got.append(c.get(E.HL, "ZRO", t[0]) is not None)               # served while the feed is up
+        return got[-2]
+    c.put = spy
+    with pytest.raises(ConnectionResetError):
+        h.run_once()
+    subs = [s for s in hws.sent if s.get("method") == "subscribe"]
+    assert [s["subscription"] for s in subs] == [{"type": "l2Book", "coin": "ETH"}, {"type": "l2Book", "coin": "ZRO"}]
+    assert {"method": "ping"} in hws.sent and got == [True, True] and not c.is_up(E.HL)
+
+
+def test_feeds_refuse_non_gate_urls_and_build_testnet_feeds_by_default():
+    c = W.BookCache()
+    with pytest.raises(gate.GateRefused):
+        W.HlBookFeed("wss://api.hyperliquid-testnet.xyz/info", ["ZRO"], c, lambda: 0)
+    feeds = W.build_feeds(gate.TESTNET, ["ZROUSDT"], ["ZRO"], c, lambda: 0)
+    assert [type(f).__name__ for f in feeds] == ["BinanceBookFeed", "HlBookFeed"]
+    assert feeds[0].url == gate.BN_TESTNET_STREAM and feeds[1].url == gate.HL_TESTNET_WS
+
+
+# ------------------------------------------------------------------------------------------------ the leg-2 handoff (naked-leg window)
+def test_warm_ws_cache_hands_the_hedge_its_book_with_zero_round_trips(tmp_path):
+    clock, m, bn, hl = world()
+    cache, seq = W.BookCache(), _seq()
+    ex = make(tmp_path, clock, bn, hl, {"ZRO": "400"}, books=cache)
+    ex.start()
+    warm(cache, bn, hl, ["ZRO"], seq)
+    rep = ex.run_pass()
+    roles = [(o["venue"], o["role"]) for o in rep["orders"]]
+    assert (E.HL, E.LEAD) in roles and (E.BN, E.HEDGE) in roles and rep["invariants"] == []
+    assert rep["refresh"] and all(r[E.BN] == "ws" and r[E.HL] == "ws" and r["parallel"] is False for r in rep["refresh"])
+    assert all(r["hedge_venue"] != o["venue"] for r, o in zip(rep["refresh"], rep["orders"]))
+    assert bn.book_reads == 0 and hl.book_reads == 0                       # not one REST book read in the pass, the naked leg included
+    assert E.is_hedged(ex.pairs["ZRO"], ex.mk.coins["ZRO"], ex.mk.fx, ex.cfg)
+    no_repeats(bn, hl)
+    venue_matches_book(ex, bn, hl)
+    st = json.loads((tmp_path / X.STATUS).read_text())
+    assert st["books"]["ws_cache"]["hit"] > 0 and st["books"]["last_refresh"][-1][E.BN] == "ws"
+
+
+def test_stale_ws_falls_back_to_parallel_rest_and_one_venue_down_to_one_read(tmp_path):
+    clock, m, bn, hl = world()
+    cache, seq = W.BookCache(), _seq()
+    ex = make(tmp_path, clock, bn, hl, {"ZRO": "400"}, books=cache)
+    ex.start()
+    warm(cache, bn, hl, ["ZRO"], seq)
+    clock.advance(3001)                                                    # every cached book is now older than max_book_age_ms
+    rep = ex.run_pass()
+    assert any(o["role"] == E.HEDGE for o in rep["orders"]) and rep["invariants"] == []
+    assert rep["refresh"] and all(r[E.BN] == "rest" and r[E.HL] == "rest" and r["parallel"] is True for r in rep["refresh"])
+    assert cache.stats()["miss_stale"] > 0
+    # the HL feed drops: its books go at once; Binance stays warm, so only HL is read, and only once per refresh
+    passes(ex, clock, m, 1)
+    m.step()
+    warm(cache, bn, hl, ["ZRO"], seq)
+    cache.set_up(E.HL, False)
+    ex.targets_fn = lambda wall: {"ZRO": Dm("800")}
+    rep = ex.run_pass()
+    assert rep["refresh"] and rep["invariants"] == []
+    assert all(r[E.BN] == "ws" and r[E.HL] == "rest" and r["parallel"] is False for r in rep["refresh"])
+    assert bn.book_reads == 0 and hl.book_reads == 1 + len(rep["refresh"])  # the pass's own read plus one per refresh
+    no_repeats(bn, hl)
+
+
+def test_a_failed_refresh_keeps_the_old_book_and_never_prices_off_it_once_stale(tmp_path):
+    clock, m, bn, hl = world()
+    ex = make(tmp_path, clock, bn, hl, {"ZRO": "400"}, cfg=E.Config(first_leg=E.BN))
+    ex.start()
+    orig = hl.book
+
+    def failing(coin, symbol=""):
+        if ex.pairs.get("ZRO") and ex.pairs["ZRO"].pending == {} and ex.pairs["ZRO"].clip is not None:
+            clock.advance(3001)                                            # a slow read that fails: the old book is now stale too
+            raise S.B.TransportError("refresh lost")
+        return orig(coin, symbol)
+    hl.book = failing
+    rep = ex.run_pass()
+    assert rep["refresh"][0][E.HL] == "error" and rep["refresh"][0][E.BN] == "rest" and rep["refresh"][0]["parallel"] is True
+    assert any("hyperliquid refresh: TransportError" in e for e in ex.mk.coins["ZRO"].errors)
+    assert [(o["venue"], o["side"]) for o in rep["orders"]] == [(E.BN, E.BUY), (E.BN, E.SELL)]   # no HL order on the stale book:
+    assert rep["decisions"][1]["reason"].startswith("reduce imbalance")    # the lead is reduced on the venue it can still price
+    assert flat(ex, "ZRO", m) and rep["invariants"] == []
+    no_repeats(bn, hl)
+
+
+def test_parallel_and_sequential_refresh_send_the_same_orders(tmp_path):
+    def run(parallel, sub):
+        clock, m, bn, hl = world(seed=3, bn=S.Faults(partial=0.4, reset_after=0.1), hl=S.Faults(partial=0.4, reset_before=0.1))
+        rc = X.RunConfig(coins=("ZRO",), lock_stale_ms=30_000, parallel_refresh=parallel)
+        ex = make(tmp_path / sub, clock, bn, hl, {"ZRO": "800"}, rc=rc)
+        passes(ex, clock, m, 8)
+        recs = X.Journal(tmp_path / sub / X.JOURNAL).read()
+        return [(r["k"], r.get("cloid"), r.get("state"), r.get("filled")) for r in recs if r["k"] in ("intent", "outcome", "clip", "clip_end")]
+    a, b = run(True, "par"), run(False, "seq")
+    assert a == b and len(a) > 4
+
+
+# ------------------------------------------------------------------------------------------------ funding stop, margin cap, wiring, status
+def test_funding_stop_flattens_the_pair_end_to_end(tmp_path):
+    clock, m, bn, hl = world()
+    ex = make(tmp_path, clock, bn, hl, {"ZRO": "400"})
+    passes(ex, clock, m, 3)
+    assert not flat(ex, "ZRO", m)
+    hl.funding["ZRO"] = Dm("-0.0045")                                     # the short now pays 0.45 %/h
+    reps = passes(ex, clock, m, 4)
+    assert flat(ex, "ZRO", m)
+    evs = [e for r in reps for e in r["events"] if e["event"] == "FUNDING_STOP"]
+    assert evs and evs[0]["coin"] == "ZRO" and evs[0]["rate_h"] == "-0.0045"
+    assert any(r.get("event") == "FUNDING_STOP" for r in X.Journal(tmp_path / X.JOURNAL).read() if r["k"] == "event")
+    st = json.loads((tmp_path / X.STATUS).read_text())
+    assert st["funding"]["pairs"]["ZRO"]["stop"] and st["funding"]["stop_per_h"] == "0.004"
+    hl.funding["ZRO"] = Dm("0.0001")
+    passes(ex, clock, m, 3)
+    assert not flat(ex, "ZRO", m)                                         # the stop lifts with the rate: the pair rebuilds
+    no_repeats(bn, hl)
+    venue_matches_book(ex, bn, hl)
+
+
+def test_hl_margin_cap_stops_openings_at_80_percent(tmp_path):
+    clock, m, bn, hl = world(usdt="20000")
+    hl.account_value, hl.margin_lev = Dm("500"), Dm("1")                 # margin used = notional: the cap binds before leverage does
+    ex = make(tmp_path, clock, bn, hl, {"ZRO": "2000"}, cfg=E.Config(lev_max_open=Dm("10"), lev_trim=Dm("12")))
+    reps = passes(ex, clock, m, 6, move=False)
+    used, av = hl.margin_used(), hl.account_value
+    assert used / av <= Dm("0.81")
+    reasons = " ".join(d["reason"] for r in reps for d in r["decisions"])
+    assert "hyperliquid margin utilization" in reasons or "venue margin caps" in reasons
+    st = json.loads((tmp_path / X.STATUS).read_text())
+    assert st["venue_margin"]["cap"] == "0.8" and Dm(st["venue_margin"]["utilization"][E.HL]) == used / av
+    assert st["production_gate"]["build_promoted"] is False and st["production_gate"]["owner_keys_pinned"] == 0
+    no_repeats(bn, hl)
+
+
+def test_run_config_turns_the_ws_paths_on_and_stop_turns_them_off(tmp_path, monkeypatch):
+    assert X.RunConfig.from_json({"ws_books": True, "ws_orders": True}).ws_books is True
+    with pytest.raises(ValueError, match="true or false"):
+        X.RunConfig.from_json({"ws_books": 1})
+    assert X.RunConfig().ws_books is False and X.RunConfig().ws_orders is False   # off by default: REST, as before
+    started = []
+    monkeypatch.setattr(W._Feed, "start", lambda self: started.append(self))      # build the feeds, open no socket
+    clock, m, bn, hl = world()
+    enabled = []
+    bn.enable_ws_orders = lambda url: enabled.append(url)
+    rc = X.RunConfig(coins=("ZRO",), lock_stale_ms=30_000, ws_books=True, ws_orders=True)
+    ex = make(tmp_path, clock, bn, hl, {"ZRO": "400"}, rc=rc)
+    ex.start()
+    assert enabled == [gate.BN_TESTNET_WS_API]
+    assert [f.url for f in started] == [gate.BN_TESTNET_STREAM, gate.HL_TESTNET_WS]
+    assert started[0].symbols == ("USDCUSDT", "ZROUSDT") and started[1].coins == ("ZRO",)
+    assert isinstance(ex.books, W.BookCache) and ex.books.max_age_ms == 3000
+    ex.books.set_up(E.BN, True)
+    ex.stop()
+    assert all(f._stop.is_set() for f in started) and not ex.books.is_up(E.BN)

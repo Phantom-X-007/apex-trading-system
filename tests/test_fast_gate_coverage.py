@@ -38,6 +38,8 @@ CORE_TESTS = {
     "apex/carry_exec/executor.py": ["tests/test_carry_exec_sim.py"],
     "apex/carry_exec/hl_perp.py": ["tests/test_carry_exec_hl.py"],
     "apex/carry_exec/binance_spot.py": ["tests/test_carry_exec_binance.py"],
+    "apex/carry_exec/gate.py": ["tests/test_carry_exec_engine.py"],
+    "apex/carry_exec/ws_book_cache.py": ["tests/test_carry_exec_sim.py"],
     "apex/app/controls.py": [
         "tests/test_runtime_controls.py", "tests/test_order_recovery_controls.py", "tests/test_controls_hardening.py"],
     "apex/app/server.py": ["tests/test_server_viewer_hardening.py"],
