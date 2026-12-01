@@ -714,7 +714,7 @@ def a_phone(p: dict) -> dict:
         if what == "off":
             return R.disable()
         if what == "add":
-            r = R.add_viewer(str(p.get("target", "")))
+            r = R.add_viewer(str(p.get("target", "")), role=p.get("role", "viewer"), edition=p.get("edition"))
             return {**r, "note": f"view-only link made for {r['name']}"}
         if what == "remove":
             r = R.remove_viewer(str(p.get("target", "")))
