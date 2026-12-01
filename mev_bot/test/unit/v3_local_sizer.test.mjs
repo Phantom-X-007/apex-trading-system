@@ -175,10 +175,14 @@ describe("optional Rust N-API behind an exact-parity gate", () => {
     },
   };
 
-  test("absent (today): exact JS BigInt fallback", async () => {
+  test("absent or unaligned N-API exports: exact JS BigInt fallback", async () => {
+    const absent = await loadNapiSizer({ exists: () => false });
+    assert.equal(absent.ok, false);
+    assert.equal(absent.reason, "NAPI_ABSENT");
+    assert.equal(absent.impl, JS_IMPL);
     const r = await loadNapiSizer();
     assert.equal(r.ok, false);
-    assert.equal(r.reason, "NAPI_ABSENT");
+    assert.ok(["NAPI_ABSENT", "NAPI_API_MISSING"].includes(r.reason), `unexpected reason: ${r.reason}`);
     assert.equal(r.impl, JS_IMPL);
     assert.equal(napiParity(JS_IMPL), true);
     assert.ok(PARITY_VECTORS.length >= 6);
