@@ -453,7 +453,7 @@ def _prime_flow(page, url: str, label: str) -> None:
     page.wait_for_selector('[data-fos-frontier-floor="1"]', state="visible", timeout=20000)
     assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v22.1.0")
     assert page.get_attribute('[data-fos-frontier-floor="1"]', "data-fos-floor-version") == "22.1.0"
-    page.wait_for_function("() => /13\/13/.test((document.querySelector('[data-fos-floor-strip=\"1\"]') || {}).innerText || '')", timeout=15000)
+    page.wait_for_function("() => /13\\/13/.test((document.querySelector('[data-fos-floor-strip=\"1\"]') || {}).innerText || '')", timeout=15000)
     assert page.locator('[data-fos-frontier-floor="1"] details[open]').count() == 0             # compact first open
     page.locator('[data-fos-drawer="floor-fusion"] > summary').click()
     page.wait_for_selector('[data-fos-floor-kpi="fusion-live"]', state="visible", timeout=5000)
