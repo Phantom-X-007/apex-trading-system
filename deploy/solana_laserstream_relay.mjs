@@ -1689,7 +1689,11 @@ export function createLowLatencyEventBus({ capacity = 8_192, maxClientBufferByte
    * a socket opens. Resolves to `{ address, close }`.
    */
   function attachLoopbackServer({ port = 0, host = "127.0.0.1", socketPath = null, maxClients = 8, topics = null, env = process.env } = {}) {
-    enforceRelayDisarmed(env);
+    try {
+      enforceRelayDisarmed(env);
+    } catch (err) {
+      return Promise.reject(err);
+    }
     if (socketPath === null && !LOOPBACK_BUS_HOSTS.has(String(host))) {
       return Promise.reject(new RangeError("event bus server must bind a loopback host (127.0.0.1 / ::1) or a local socket"));
     }
@@ -1999,10 +2003,15 @@ function createStreamGuards(nowFn) {
   };
 }
 
+// Reconnect backoff deliberately keeps the event loop alive (an unref'd timer would let the process exit mid-backoff);
+// disconnect() aborts it immediately.
 const sleepMs = (ms, signal) =>
   new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
     const t = setTimeout(resolve, ms);
-    t.unref?.();
     signal?.addEventListener?.("abort", () => {
       clearTimeout(t);
       resolve();
@@ -2534,6 +2543,9 @@ export function createYellowstoneGrpcTransport({
         stats.transportErrors += 1;
         if (!stopped) handlers.onError?.(new Error(`gRPC stream error from ${safeEndpoint}: ${safeRelayError(err, 140)}`));
       });
+      // The request side of the bidi stream stays open for pings, so the server ending its side (`end`) must finish the
+      // attempt too; waiting for `close` alone would hang forever on a half-closed stream.
+      stream.on("end", finish);
       stream.on("close", finish);
       try {
         stream.write(grpcFrame(encodeRequest({ accounts: accountKeys, owners: ownerKeys, slots: subscribeSlots, commitment: level })));
@@ -3559,6 +3571,7 @@ export function buildRelayTransport(opts, env = process.env, { transportFactory 
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env, deps = {}) {
+  const stdout = deps.stdout ?? process.stdout;
   let opts;
   let transport;
   try {
@@ -3566,7 +3579,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     enforceRelayDisarmed(env);
     opts = parseRelayCliArgs(argv);
     if (opts.help) {
-      process.stdout.write(RELAY_USAGE);
+      stdout.write(RELAY_USAGE);
       return EXIT.OK;
     }
     transport = buildRelayTransport(opts, env, deps);
@@ -3622,7 +3635,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   for (const [sig, h] of signals) process.removeListener(sig, h);
   const status = await relay.stop(startRes.halted ? "global_halt" : opts.mode.startsWith("live-") ? "stream_ended" : "once_complete");
   if (opts.json || opts.once || opts.mode.startsWith("live-")) {
-    process.stdout.write(`${serializeJsonSafe(status, opts.json ? 0 : 2)}\n`);
+    stdout.write(`${serializeJsonSafe(status, opts.json ? 0 : 2)}\n`);
   }
   if (startRes.exitCode === EXIT.OK && status.tapeError) return EXIT.FAILED;
   return startRes.exitCode;

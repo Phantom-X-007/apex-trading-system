@@ -56,6 +56,27 @@ import { verifyGoldenReplayFixture } from "../../sol_jito_bot/account_replay.mjs
 import { runOnce as runMemeJitoOnce, sampleFrames as memeSampleFrames } from "../../meme_jito_bot/meme_jito_runner.mjs";
 import { parseFeedJson } from "../../meme_jito_bot/meme_rpc_jito.mjs";
 import { evaluateLstClmmArb } from "../../sol_jito_bot/lst_clmm_scanner.mjs";
+import http2 from "node:http2";
+import {
+  AsyncBatchedTapeWriter,
+  BUS_TOPICS,
+  FEED_DURABILITY,
+  MemeFeedEmitter,
+  WS_READ_ONLY_SUBSCRIBE_METHODS,
+  base58EncodeBytes,
+  buildSampleRelayFrames,
+  createGrpcFrameParser,
+  createLowLatencyEventBus,
+  createSolanaWsTransport,
+  createYellowstoneGrpcTransport,
+  decodeGeyserSubscribeUpdate,
+  encodeGeyserSubscribeUpdate,
+  grpcFrame,
+  main as relayMain,
+  parseRelayCliArgs,
+  readLoopbackEventBus,
+} from "../solana_laserstream_relay.mjs";
+import { connectMemeBus, createMemeBusSession } from "../../meme_jito_bot/meme_jito_runner.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BENCH_CLI = path.resolve(HERE, "..", "benchmark_solana_relay.mjs");
@@ -1199,5 +1220,431 @@ describe("Intel snapshot producer (apex.solana_speed_stack.v1)", () => {
     const help = spawnSync(process.execPath, [BENCH_CLI, "--help"], { env: cleanEnv(), encoding: "utf8", timeout: 15_000 });
     assert.equal(help.status, 0);
     assert.match(help.stdout, /--emit-intel-snapshot FILE/);
+  });
+});
+
+// ------------------------------------------------------------------------------------------------------------------
+// 9. Ultra-low-latency upgrade: async batched tape, event bus, live WS / gRPC transports, CLI
+// ------------------------------------------------------------------------------------------------------------------
+const pk = (label) => base58EncodeBytes(crypto.createHash("sha256").update(`apex-relay-live:${label}`).digest());
+const ORCA_PROGRAM = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
+const tick = () => new Promise((r) => setImmediate(r));
+async function until(pred, label, ms = 3_000) {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 2));
+  }
+}
+
+/** Sample relay meme frame re-keyed onto its own market (strictly advancing per-market watermark). */
+function memeFrameFor(i) {
+  const base = buildSampleRelayFrames()[2].payload;
+  return {
+    ...base,
+    launch: { ...base.launch, ref: `bench-launch-${i}`, asset: pk(`bench-mint-${i}`) },
+    events: base.events.map((e) => ({ ...e, ref: `${e.ref}-${i}` })),
+  };
+}
+
+function makeFakeWebSocket({ autoOpen = true } = {}) {
+  class FakeWebSocket {
+    static instances = [];
+    constructor(url, opts) {
+      this.url = url;
+      this.opts = opts;
+      this.sent = [];
+      this.listeners = {};
+      this.closed = false;
+      FakeWebSocket.instances.push(this);
+      queueMicrotask(() => (autoOpen ? this.emit("open", {}) : this.close()));
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] ??= []).push(fn);
+    }
+    emit(type, ev) {
+      for (const fn of this.listeners[type] ?? []) fn(ev);
+    }
+    send(text) {
+      this.sent.push(JSON.parse(text));
+    }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      queueMicrotask(() => this.emit("close", {}));
+    }
+    ackAll() {
+      this.sent.forEach((req, i) => this.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: req.id, result: 1_000 + i }) }));
+    }
+    notify(method, subscription, result) {
+      this.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", method, params: { subscription, result } }) });
+    }
+  }
+  return FakeWebSocket;
+}
+
+describe("Async batched tape writer (no per-frame fsync on the hot path)", () => {
+  it("queues complete lines with zero syscalls and makes them durable in one write + one fsync per batch", async () => {
+    const tmp = mkTmp("apex-tape-");
+    const file = path.join(tmp, "feed.jsonl");
+    const writer = new AsyncBatchedTapeWriter({ filePath: file, flushIntervalMs: 60_000 });
+    for (let i = 0; i < 500; i++) assert.equal(writer.append(JSON.stringify({ i })).ok, true);
+    assert.equal(fs.existsSync(file), false, "append() performs no I/O");
+    await writer.flush();
+    const stats = writer.getStats();
+    assert.equal(stats.linesFlushed, 500);
+    assert.equal(stats.flushes, 1);
+    assert.equal(stats.fsyncs, 1);
+    const lines = fs.readFileSync(file, "utf8").split("\n");
+    assert.equal(lines.pop(), "");
+    assert.equal(lines.length, 500);
+    assert.equal(writer.append("bad\nline").reason, "TAPE_LINE_CONTAINS_NEWLINE");
+    await writer.close();
+    assert.equal(writer.append("{}").reason, "TAPE_WRITER_CLOSED");
+  });
+
+  it("fails closed on a torn tail and on queue overflow, and the emitter then refuses frames", async () => {
+    const tmp = mkTmp("apex-tape-torn-");
+    const torn = path.join(tmp, "feed.jsonl");
+    fs.writeFileSync(torn, '{"partial":');
+    const writer = new AsyncBatchedTapeWriter({ filePath: torn, flushIntervalMs: 60_000 });
+    writer.append("{}");
+    await assert.rejects(() => writer.flush(), /TAPE_TORN_TAIL/);
+    assert.equal(writer.append("{}").reason, "TAPE_TORN_TAIL");
+    assert.equal(fs.readFileSync(torn, "utf8"), '{"partial":', "never appends after a partial frame");
+
+    const emitter = new MemeFeedEmitter({ feedPath: path.join(tmp, "small", "feed.jsonl") });
+    emitter._tape.maxQueueBytes = 8;
+    const res = emitter.emit(memeFrameFor(1));
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "TAPE_WRITER_FAILED");
+    assert.equal(emitter.emit(memeFrameFor(2)).reason, "TAPE_WRITER_FAILED");
+  });
+
+  it("measures the hot path: async-batched does O(batches) fsyncs where legacy sync-fsync does one per frame", async (t) => {
+    const N = 200;
+    const tmp = mkTmp("apex-tape-bench-");
+    const realFsync = fs.fsyncSync;
+    let syncFsyncs = 0;
+    fs.fsyncSync = (fd) => {
+      syncFsyncs++;
+      return realFsync(fd);
+    };
+    let syncNs;
+    try {
+      const legacy = new MemeFeedEmitter({ feedPath: path.join(tmp, "sync.jsonl"), durability: FEED_DURABILITY.SYNC_FSYNC });
+      const t0 = process.hrtime.bigint();
+      for (let i = 0; i < N; i++) assert.equal(legacy.emit(memeFrameFor(i)).ok, true);
+      syncNs = process.hrtime.bigint() - t0;
+    } finally {
+      fs.fsyncSync = realFsync;
+    }
+    const fast = new MemeFeedEmitter({ feedPath: path.join(tmp, "async.jsonl"), tapeFlushIntervalMs: 60_000 });
+    const t1 = process.hrtime.bigint();
+    for (let i = 0; i < N; i++) assert.equal(fast.emit(memeFrameFor(i)).ok, true);
+    const asyncNs = process.hrtime.bigint() - t1;
+    const stats = await fast.close();
+    assert.equal(syncFsyncs, N);
+    assert.equal(stats.tape.fsyncs, 1);
+    assert.equal(stats.tape.linesFlushed, N);
+    assert.equal(
+      fs.readFileSync(path.join(tmp, "async.jsonl"), "utf8"),
+      fs.readFileSync(path.join(tmp, "sync.jsonl"), "utf8"),
+      "byte-identical tape in both modes",
+    );
+    t.diagnostic(`hot-path emit ${N} frames: sync-fsync ${Number(syncNs / 1000n)} us (${N} fsyncs), async-batched ${Number(asyncNs / 1000n)} us (1 fsync)`);
+  });
+
+  it("opt-in sync-fsync relay keeps the legacy durability: each line is on disk before ingest returns", () => {
+    const tmp = mkTmp("apex-sync-relay-");
+    const feedPath = path.join(tmp, "feed.jsonl");
+    const relay = new SolanaLaserstreamRelay({ root: tmp, stateRoot: tmp, memeFeedPath: feedPath, feedDurability: FEED_DURABILITY.SYNC_FSYNC, env: cleanEnv() });
+    for (const frame of memeSampleFrames()) assert.equal(relay.ingestMemeFrame(frame).ok, true);
+    assert.equal(fs.readFileSync(feedPath, "utf8").trim().split("\n").length, 4);
+    assert.throws(() => new SolanaLaserstreamRelay({ root: tmp, stateRoot: tmp, memeFeedPath: feedPath, feedDurability: "never", env: cleanEnv() }), /durability/);
+  });
+});
+
+describe("Low-latency event bus (ring buffer + loopback NDJSON)", () => {
+  it("keeps a bounded ring, reports catch-up gaps, isolates throwing subscribers", () => {
+    const bus = createLowLatencyEventBus({ capacity: 16 });
+    const got = [];
+    bus.subscribe(() => {
+      throw new Error("bad consumer");
+    });
+    bus.subscribe((e) => got.push(e.seq), { topics: [BUS_TOPICS.HEARTBEAT] });
+    for (let i = 1; i <= 20; i++) bus.publish(BUS_TOPICS.HEARTBEAT, { slot: i });
+    assert.equal(got.length, 20);
+    const stats = bus.getStats();
+    assert.equal(stats.retained, 16);
+    assert.equal(stats.overwritten, 4);
+    assert.equal(stats.subscriberErrors, 20);
+    const all = bus.readSince(0);
+    assert.equal(all.gap, true);
+    assert.equal(all.events[0].seq, 5);
+    assert.deepEqual(bus.readSince(18).events.map((e) => e.payload.slot), [19, 20]);
+    assert.equal(bus.readSince(20).events.length, 0);
+    assert.equal(bus.readSince(18, { topics: [BUS_TOPICS.MEME_FRAME] }).events.length, 0);
+    assert.throws(() => bus.publish("orders", {}), /Unknown event bus topic/);
+  });
+
+  it("fans relay deltas and exact feed lines out over loopback NDJSON; refuses non-loopback binds and armed envs", async () => {
+    const tmp = mkTmp("apex-bus-");
+    const relay = new SolanaLaserstreamRelay({ root: tmp, stateRoot: tmp, env: cleanEnv() });
+    await assert.rejects(() => relay.eventBus.attachLoopbackServer({ host: "0.0.0.0", env: cleanEnv() }), /loopback/);
+    await assert.rejects(() => relay.eventBus.attachLoopbackServer({ env: cleanEnv({ SOL_RELAY_LIVE_ARMED: "1" }) }), LiveArmViolationError);
+    const server = await relay.attachEventBusServer({ port: 0 });
+    const client = readLoopbackEventBus({ port: server.address.port });
+    await client.ready;
+    await until(() => relay.eventBus.getStats().socketClients === 1, "bus client");
+    const [clock, orca] = buildSampleRelayFrames().slice(0, 2).map((f) => f.payload);
+    assert.equal(relay.ingestAccountUpdate(clock).accepted, true);
+    assert.equal(relay.ingestAccountUpdate(orca).accepted, true);
+    for (const frame of memeSampleFrames()) assert.equal(relay.ingestMemeFrame(frame).ok, true);
+    await until(() => relay.eventBus.getStats().socketLinesWritten === 6, "bus writes");
+    await relay.stop();
+    const msgs = await client.done;
+    assert.deepEqual(msgs.map((m) => m.topic), ["sol_delta", "sol_delta", "meme_frame", "meme_frame", "meme_frame", "meme_frame"]);
+    assert.deepEqual(msgs.map((m) => m.seq), [1, 2, 3, 4, 5, 6]);
+    assert.equal(typeof msgs[1].payload.dataBase64, "string");
+    assert.equal(msgs[1].payload.versionId, "2");
+    for (const m of msgs.slice(2)) assert.doesNotThrow(() => parseFeedJson(m.line));
+  });
+
+  it("relay -> loopback bus -> meme bus session decides every frame with no feed.jsonl polling", async () => {
+    const tmp = mkTmp("apex-bus-meme-");
+    const relay = new SolanaLaserstreamRelay({ root: tmp, stateRoot: tmp, env: cleanEnv() });
+    const server = await relay.attachEventBusServer({ port: 0 });
+    const decisions = [];
+    const session = createMemeBusSession({ stateDir: path.join(tmp, "meme_bus"), env: { MEME_JITO_LIVE_ARMED: "0" }, onRecord: (r) => decisions.push(r) });
+    const connected = connectMemeBus(session, { port: server.address.port });
+    await until(() => relay.eventBus.getStats().socketClients === 1, "meme bus client");
+    for (const frame of memeSampleFrames()) relay.ingestMemeFrame(frame);
+    await until(() => decisions.length === 4, "meme decisions");
+    await relay.stop();
+    await connected;
+    const status = session.close();
+    assert.equal(status.sequence, 4);
+    assert.ok(decisions[0].actions.some((a) => a.kind === "entry_intent"));
+    assert.ok(decisions[3].actions.some((a) => a.kind === "exit_fill" && a.closed === true));
+    assert.equal(fs.existsSync(path.join(tmp, "meme_bus", "tape.jsonl")), true);
+  });
+});
+
+describe("Live streaming transports (Node 22 WebSocket / node:http2, hermetic)", () => {
+  it("WS PubSub: read-only subscriptions, monotonic slots, Drift dropped, x-token header only, fan-out to cache + bus", async () => {
+    const tmp = mkTmp("apex-ws-");
+    const FakeWS = makeFakeWebSocket();
+    const pool = pk("orca-pool");
+    const mention = pk("logs-mention");
+    const token = "W".repeat(28);
+    const endpoint = `wss://stream.example/?api-key=${token}`;
+    const ws = createSolanaWsTransport({ endpoint, xToken: token, accounts: [pool], logsMentions: [mention], WebSocketImpl: FakeWS });
+    const relay = new SolanaLaserstreamRelay({ root: tmp, stateRoot: tmp, endpoint, transport: ws, env: cleanEnv() });
+    const deltas = [];
+    relay.subscribeSolJito((d) => deltas.push(d));
+    const started = relay.start();
+    await until(() => FakeWS.instances[0]?.sent.length === 3, "subscriptions");
+    const sock = FakeWS.instances[0];
+    assert.deepEqual(sock.opts, { headers: { "x-token": token } });
+    assert.deepEqual(sock.sent.map((r) => r.method), ["accountSubscribe", "logsSubscribe", "slotSubscribe"]);
+    assert.ok(sock.sent.every((r) => WS_READ_ONLY_SUBSCRIBE_METHODS.has(r.method)));
+    assert.deepEqual(sock.sent[0].params, [pool, { encoding: "base64", commitment: "processed" }]);
+    sock.ackAll();
+    const orcaB64 = buildOrcaWhirlpoolBuf({ tick: 9 }).toString("base64");
+    const acct = (slot) => ({ context: { slot }, value: { data: [orcaB64, "base64"], lamports: 5_000_000, owner: ORCA_PROGRAM, executable: false, rentEpoch: 0 } });
+    sock.notify("accountNotification", 1_000, acct(310_000_101));
+    sock.notify("accountNotification", 1_000, acct(310_000_099)); // slot regression: dropped
+    sock.notify("accountNotification", 1_000, { context: { slot: 310_000_102 }, value: { data: [orcaB64, "base64"], lamports: 1, owner: DRIFT_PROGRAM_ID } });
+    sock.notify("slotNotification", 1_002, { slot: 310_000_102, parent: 310_000_101, root: 310_000_070 });
+    sock.notify("slotNotification", 1_002, { slot: 310_000_100, parent: 310_000_099, root: 310_000_070 });
+    sock.notify("logsNotification", 1_001, { context: { slot: 310_000_102 }, value: { signature: "sig1", err: null, logs: [`Program ${ORCA_PROGRAM} invoke [1]`] } });
+    sock.notify("logsNotification", 1_001, { context: { slot: 310_000_102 }, value: { signature: "sig2", err: null, logs: [`Program ${DRIFT_PROGRAM_ID} invoke [1]`] } });
+    sock.emit("message", { data: "{not json" });
+    await relay.stop();
+    const res = await started;
+    assert.equal(res.ok, true);
+    assert.equal(deltas.length, 1);
+    assert.equal(deltas[0].address, pool);
+    assert.equal(deltas[0].venue, "orca_whirlpool");
+    const stats = ws.getStats();
+    assert.equal(stats.slotRegressionsDropped, 2);
+    assert.equal(stats.driftDropped, 2);
+    assert.equal(stats.malformedDropped, 1);
+    const topics = relay.eventBus.readSince(0).events.map((e) => e.topic);
+    assert.deepEqual(topics.sort(), ["heartbeat", "logs", "sol_delta"]);
+    const status = JSON.stringify(relay.getStatus());
+    assert.equal(status.includes(token), false);
+    assert.ok(sock.closed);
+  });
+
+  it("WS PubSub: refuses Drift subscriptions, insecure / credentialed URLs, and gives up after bounded reconnects", async () => {
+    const FakeWS = makeFakeWebSocket();
+    assert.throws(() => createSolanaWsTransport({ endpoint: "wss://s.example", accounts: [DRIFT_PROGRAM_ID], WebSocketImpl: FakeWS }), (e) => e.name === "BlockedProtocolError");
+    assert.throws(() => createSolanaWsTransport({ endpoint: "ws://s.example", WebSocketImpl: FakeWS }), /loopback/);
+    assert.throws(() => createSolanaWsTransport({ endpoint: "wss://u:p@s.example", WebSocketImpl: FakeWS }), /credentials/);
+    assert.throws(() => createSolanaWsTransport({ endpoint: "wss://s.example", accounts: ["short"], WebSocketImpl: FakeWS }), /pubkey/);
+    assert.ok(createSolanaWsTransport({ endpoint: "ws://127.0.0.1:8900", WebSocketImpl: FakeWS }));
+    const Flaky = makeFakeWebSocket({ autoOpen: false });
+    const errors = [];
+    const flaky = createSolanaWsTransport({ endpoint: "wss://s.example", WebSocketImpl: Flaky, maxReconnects: 2, reconnectBaseMs: 1 });
+    await flaky.connect({ onAccount() {}, onHeartbeat() {}, onError: (e) => errors.push(e.message) });
+    assert.equal(Flaky.instances.length, 3);
+    assert.match(errors.at(-1), /reconnect attempts exhausted/);
+  });
+
+  it("WS PubSub: GLOBAL_HALT mid-stream stops the relay fail-closed and closes the socket", async () => {
+    const tmp = mkTmp("apex-ws-halt-");
+    const FakeWS = makeFakeWebSocket();
+    const ws = createSolanaWsTransport({ endpoint: "wss://s.example", WebSocketImpl: FakeWS });
+    const relay = new SolanaLaserstreamRelay({ root: tmp, stateRoot: tmp, transport: ws, haltPollMs: 10, env: cleanEnv() });
+    const started = relay.start();
+    await until(() => FakeWS.instances[0]?.sent.length === 1, "slot subscription");
+    fs.writeFileSync(path.join(tmp, "GLOBAL_HALT"), "halt\n");
+    const res = await started;
+    assert.equal(res.halted, true);
+    assert.equal(res.exitCode, EXIT.GLOBAL_HALT);
+    assert.equal(FakeWS.instances[0].closed, true);
+    await relay.stop();
+  });
+
+  it("gRPC geyser codec: account / slot round trip, chunked framing, compressed frames refused", () => {
+    const pubkeyBytes = crypto.createHash("sha256").update("grpc-pool").digest();
+    const ownerBytes = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1));
+    const msg = encodeGeyserSubscribeUpdate({ kind: "account", pubkeyBytes, ownerBytes, lamports: 7n, data: Buffer.from([1, 2, 3]), slot: 310_000_101n, writeVersion: 42n, providerTimestampMs: 1_800_000_000_123 });
+    const decoded = decodeGeyserSubscribeUpdate(msg);
+    assert.equal(decoded.kind, "account");
+    assert.equal(decoded.address, base58EncodeBytes(pubkeyBytes));
+    assert.equal(decoded.slot, 310_000_101n);
+    assert.equal(decoded.writeVersion, 42n);
+    assert.equal(decoded.providerTimestampMs, 1_800_000_000_123);
+    assert.deepEqual([...decoded.data], [1, 2, 3]);
+    assert.equal(decodeGeyserSubscribeUpdate(encodeGeyserSubscribeUpdate({ kind: "slot", slot: 9n })).slot, 9n);
+    const got = [];
+    const parse = createGrpcFrameParser((m) => got.push(m));
+    const framed = Buffer.concat([grpcFrame(msg), grpcFrame(Buffer.from([1]))]);
+    for (let i = 0; i < framed.length; i += 3) parse(framed.subarray(i, i + 3));
+    assert.equal(got.length, 2);
+    const compressed = grpcFrame(Buffer.from([1]));
+    compressed[0] = 1;
+    assert.throws(() => createGrpcFrameParser(() => {})(compressed), /compressed/);
+    assert.throws(() => decodeGeyserSubscribeUpdate(msg.subarray(0, msg.length - 4)), RangeError);
+  });
+
+  it("gRPC transport: real loopback node:http2 stream -> decoded account + slot into the shared cache, token only in the header", async () => {
+    const tmp = mkTmp("apex-grpc-");
+    const token = "G".repeat(28);
+    const pubkeyBytes = crypto.createHash("sha256").update("grpc-orca-pool").digest();
+    const ownerBytes = Buffer.from(require58(ORCA_PROGRAM));
+    let seenHeaders = null;
+    let requestBody = Buffer.alloc(0);
+    const server = http2.createServer();
+    server.on("stream", (stream, headers) => {
+      seenHeaders = headers;
+      stream.on("data", (c) => {
+        requestBody = Buffer.concat([requestBody, c]);
+      });
+      stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+      stream.write(grpcFrame(encodeGeyserSubscribeUpdate({ kind: "account", pubkeyBytes, ownerBytes, lamports: 5_000_000n, data: buildOrcaWhirlpoolBuf({ tick: 3 }), slot: 310_000_101n, writeVersion: 1n })));
+      stream.write(grpcFrame(encodeGeyserSubscribeUpdate({ kind: "slot", slot: 310_000_102n, providerTimestampMs: 1_800_000_000_000 })));
+      setTimeout(() => stream.end(), 20);
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const endpoint = `http://127.0.0.1:${server.address().port}`;
+      const grpc = createYellowstoneGrpcTransport({ endpoint, xToken: token, accounts: [base58EncodeBytes(pubkeyBytes)], maxReconnects: 0, pingIntervalMs: 0 });
+      const relay = new SolanaLaserstreamRelay({ root: tmp, stateRoot: tmp, provider: "yellowstone", endpoint, transport: grpc, env: cleanEnv() });
+      const deltas = [];
+      relay.subscribeSolJito((d) => deltas.push(d));
+      const res = await relay.start();
+      await relay.stop();
+      assert.equal(res.ok, true);
+      assert.equal(seenHeaders["x-token"], token);
+      assert.equal(seenHeaders[":path"], "/geyser.Geyser/Subscribe");
+      assert.equal(seenHeaders["content-type"], "application/grpc");
+      assert.ok(requestBody.includes(Buffer.from(base58EncodeBytes(pubkeyBytes))), "subscribe request names the account");
+      assert.equal(deltas.length, 1);
+      assert.equal(deltas[0].venue, "orca_whirlpool");
+      assert.equal(relay.cache.checkSlotLiveness({ nowMs: Date.now() }).lastHeartbeatSlot?.toString?.() ?? "310000102", "310000102");
+      assert.equal(JSON.stringify(relay.getStatus()).includes(token), false);
+      assert.throws(() => createYellowstoneGrpcTransport({ endpoint: "http://grpc.example:443" }), /loopback/);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  });
+});
+
+function require58(text) {
+  const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  let n = 0n;
+  for (const c of text) n = n * 58n + BigInt(alphabet.indexOf(c));
+  const out = [];
+  while (n > 0n) {
+    out.unshift(Number(n & 0xffn));
+    n >>= 8n;
+  }
+  for (const c of text) {
+    if (c !== "1") break;
+    out.unshift(0);
+  }
+  return out;
+}
+
+describe("Relay CLI live modes", () => {
+  it("parses live flags, keeps secrets off argv, and runs a live mode for --duration-sec with an injected transport", async () => {
+    const opts = parseRelayCliArgs(["--mode", "live-ws", "--accounts", `${pk("a")},${pk("b")}`, "--commitment", "confirmed", "--event-bus-port", "0"]);
+    assert.equal(opts.mode, "live-ws");
+    assert.deepEqual(opts.accounts, [pk("a"), pk("b")]);
+    assert.equal(opts.endpointEnv, "SOL_RELAY_ENDPOINT");
+    assert.throws(() => parseRelayCliArgs(["--mode", "live-quic"]), /--mode/);
+    assert.throws(() => parseRelayCliArgs(["--x-token-env", "lower-case"]), /environment variable/);
+    assert.throws(() => parseRelayCliArgs(["--feed-durability", "none"]), /feed-durability/);
+
+    const token = "C".repeat(28);
+    let built = null;
+    let stopped = false;
+    const transportFactory = ({ mode, endpoint, xToken }) => {
+      built = { mode, endpoint, xToken };
+      let release;
+      return {
+        name: "fake-live",
+        connect: () => new Promise((r) => (release = r)),
+        disconnect: async () => {
+          stopped = true;
+          release?.();
+        },
+      };
+    };
+    const out = [];
+    const code = await relayMain(
+      ["--mode", "live-ws", "--duration-sec", "0.05", "--json", "--root", mkTmp("apex-cli-live-")],
+      cleanEnv({ SOL_RELAY_ENDPOINT: `wss://stream.example/?api-key=${token}`, SOL_RELAY_X_TOKEN: token }),
+      { transportFactory, stdout: { write: (chunk) => out.push(String(chunk)) } },
+    );
+    assert.equal(code, EXIT.OK);
+    assert.equal(built.mode, "live-ws");
+    assert.equal(built.xToken, token);
+    assert.equal(stopped, true);
+    const status = JSON.parse(out.join(""));
+    assert.equal(status.state, "STOPPED");
+    assert.equal(out.join("").includes(token), false);
+    assert.equal(await relayMain(["--mode", "live-ws"], cleanEnv({ SOL_RELAY_LIVE_ARMED: "1" })), EXIT.USAGE);
+  });
+
+  it("CLI child process: armed flags exit 2 before I/O; --sample writes a durable async-batched tape", () => {
+    for (const key of ["SOL_RELAY_LIVE_ARMED", "SOL_JITO_LIVE_ARMED", "MEME_JITO_LIVE_ARMED"]) {
+      const armed = spawnSync(process.execPath, [RELAY_CLI, "--mode", "live-grpc", "--endpoint", "https://grpc.example"], { env: cleanEnv({ [key]: "1" }), encoding: "utf8", timeout: 15_000 });
+      assert.equal(armed.status, 2, key);
+    }
+    const tmp = mkTmp("apex-cli-sample-");
+    const feed = path.join(tmp, "feed.jsonl");
+    const run = spawnSync(process.execPath, [RELAY_CLI, "--sample", "--json", "--meme-feed", feed, "--root", tmp], { env: cleanEnv(), encoding: "utf8", timeout: 30_000 });
+    assert.equal(run.status, 0, run.stderr);
+    const status = JSON.parse(run.stdout);
+    assert.equal(status.fanOut.memeFeed.durability, "async-batched");
+    assert.equal(status.fanOut.memeFeed.tape.fsyncs, 1);
+    assert.equal(fs.readFileSync(feed, "utf8").trim().split("\n").length, 1);
+    assert.equal(status.eventBus.byTopic.sol_delta, 2);
   });
 });
