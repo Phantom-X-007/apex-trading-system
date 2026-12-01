@@ -1,0 +1,9 @@
+target/
+*.node
+*.dll
+*.so
+*.dylib
+*.lib
+*.exp
+*.pdb
+*.whl

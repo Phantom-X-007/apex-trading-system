@@ -1,0 +1,19 @@
+[package]
+name = "apex-napi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Zero-dep Node-API v8 native addon exposing all 13 apex-core hot-path kernels to Node.js with exact BigInt/string precision"
+publish = false
+
+[lib]
+name = "apex_napi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+apex-core = { path = "../apex-core", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
