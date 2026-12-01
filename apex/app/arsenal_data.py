@@ -3367,6 +3367,27 @@ def _build_frontier_catalog(root_path: Path) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 _BRIDGE_LOCK = threading.Lock()
 _BRIDGE_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+_DISK_SUMMARY_CACHE: Dict[Tuple[str, str], Tuple[Tuple[Any, ...], Dict[str, Any]]] = {}
+
+
+def clear_arsenal_caches() -> None:
+    """Clear process-wide memo tables in ``arsenal_data`` (hermetic test isolation)."""
+    with _BRIDGE_LOCK:
+        _BRIDGE_CACHE.clear()
+        _DISK_SUMMARY_CACHE.clear()
+    _LINE_COUNT_CACHE.clear()
+
+
+def _path_stat_sig(path: Path) -> Optional[Tuple[int, int, int]]:
+    try:
+        if path.is_symlink():
+            return None
+        st = path.stat()
+        if not _stat.S_ISREG(st.st_mode):
+            return None
+        return (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        return None
 
 
 def _single_flight(fn: Any) -> Any:
@@ -3779,6 +3800,13 @@ def _load_omni_market_payload(root_path: Path) -> Dict[str, Any]:
     }
     if not summary_p.is_file() or summary_p.is_symlink():
         return empty
+    sig = (_path_stat_sig(summary_p),)
+    ckey = ("omni_market", str(summary_p))
+    if sig[0] is not None:
+        with _BRIDGE_LOCK:
+            hit = _DISK_SUMMARY_CACHE.get(ckey)
+        if hit is not None and hit[0] == sig:
+            return copy.deepcopy(hit[1])
     try:
         raw = json.loads(summary_p.read_text(encoding="utf-8"))
         if not isinstance(raw, Mapping):
@@ -3860,7 +3888,7 @@ def _load_omni_market_payload(root_path: Path) -> Dict[str, Any]:
             if isinstance(pt, Mapping)
         ]
 
-        return {
+        out_omni = {
             "available": True,
             "status": "ON_DISK_VERIFIED",
             "state_path": rel_path,
@@ -3890,6 +3918,10 @@ def _load_omni_market_payload(root_path: Path) -> Dict[str, Any]:
             "statistical_validation": dict(raw.get("statistical_validation") or {}),
             "summary_sha256": str(raw.get("summary_sha256") or "")[:16],
         }
+        if sig[0] is not None:
+            with _BRIDGE_LOCK:
+                _DISK_SUMMARY_CACHE[ckey] = (sig, copy.deepcopy(out_omni))
+        return out_omni
     except Exception:
         return empty
 
@@ -3911,13 +3943,20 @@ def _load_unified_real_stack_payload(root_path: Path) -> Dict[str, Any]:
     }
     if not summary_p.is_file() or summary_p.is_symlink():
         return empty
+    sig = (_path_stat_sig(summary_p),)
+    ckey = ("unified_real", str(summary_p))
+    if sig[0] is not None:
+        with _BRIDGE_LOCK:
+            hit = _DISK_SUMMARY_CACHE.get(ckey)
+        if hit is not None and hit[0] == sig:
+            return copy.deepcopy(hit[1])
     try:
         raw = json.loads(summary_p.read_text(encoding="utf-8"))
         if not isinstance(raw, Mapping):
             return empty
         if raw.get("execution_mode") != EXECUTION_MODE or raw.get("live_order_capable") is not False:
             return {**empty, "available": False, "status": "SAFETY_CONTRACT_MISMATCH"}
-        return {
+        out_uni = {
             "available": True,
             "status": "ON_DISK_VERIFIED",
             "state_path": rel_path,
@@ -3932,6 +3971,10 @@ def _load_unified_real_stack_payload(root_path: Path) -> Dict[str, Any]:
             "aum_capacity_by_venue_mode": dict(raw.get("aum_capacity_by_venue_mode") or {}),
             "summary_sha256": str(raw.get("summary_sha256") or "")[:16],
         }
+        if sig[0] is not None:
+            with _BRIDGE_LOCK:
+                _DISK_SUMMARY_CACHE[ckey] = (sig, copy.deepcopy(out_uni))
+        return out_uni
     except Exception:
         return empty
 
@@ -3970,18 +4013,25 @@ def _load_grand_main_stack_payload(root_path: Path) -> Dict[str, Any]:
     }
     if not summary_p.is_file():
         return empty
+    ledger_p = summary_p.parent / "grand_main_ledger.jsonl"
+    sig = (_path_stat_sig(summary_p), _path_stat_sig(ledger_p))
+    ckey = ("grand_main", str(summary_p))
+    if sig[0] is not None:
+        with _BRIDGE_LOCK:
+            hit = _DISK_SUMMARY_CACHE.get(ckey)
+        if hit is not None and hit[0] == sig:
+            return copy.deepcopy(hit[1])
     try:
         _gm_verify = importlib.import_module("apex.fund.apex_grand_combined_main_stack")
 
         raw = _gm_verify.loads_strict_json_object(summary_p.read_text(encoding="utf-8"))
         if raw.get("execution_mode") != EXECUTION_MODE or raw.get("live_order_capable") is not False:
             return {**empty, "status": "SAFETY_CONTRACT_MISMATCH"}
-        ledger_p = summary_p.parent / "grand_main_ledger.jsonl"
         ok_int, _ = _gm_verify.verify_grand_summary_integrity(raw, ledger_path=ledger_p)
         if not ok_int:
             return {**empty, "status": "SAFETY_CONTRACT_MISMATCH"}
         flag = raw.get("flagship_grand_stack") if isinstance(raw.get("flagship_grand_stack"), Mapping) else {}
-        return {
+        out_gm = {
             "available": True,
             "status": "ON_DISK_VERIFIED",
             "state_path": rel_path,
@@ -4013,6 +4063,10 @@ def _load_grand_main_stack_payload(root_path: Path) -> Dict[str, Any]:
             "full_system_omnibus_model": dict(raw.get("full_system_omnibus_model") or {}),
             "summary_sha256": str(raw.get("summary_sha256") or "")[:16],
         }
+        if sig[0] is not None:
+            with _BRIDGE_LOCK:
+                _DISK_SUMMARY_CACHE[ckey] = (sig, copy.deepcopy(out_gm))
+        return out_gm
     except Exception:
         return empty
 
@@ -4442,4 +4496,5 @@ __all__ = [
     "WAVE3_AUDIT_CLOSED",
     "build_arsenal_payload",
     "build_options_surface_payload",
+    "clear_arsenal_caches",
 ]

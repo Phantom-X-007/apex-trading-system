@@ -3739,11 +3739,16 @@
             '</tr>'
           );
         }).join("");
+        const mevNonLive = mev.is_simulated === true || mev.paper_shadow_only !== false || mev.live_order_capable !== true ||
+          /simulat|offline|fixture|paper|dry_run/i.test(String(mev.data_origin || mev.feed_status || mev.status || mev.execution_mode || "PAPER_SHADOW_ONLY"));
+        const mevSimBadge = mevNonLive
+          ? '<span class="mono small" data-fv-simulated-badge="1" style="margin-left:6px;padding:1px 6px;border-radius:4px;border:1px solid rgba(96,165,250,.45);color:#93c5fd">SIMULATED · PAPER</span>'
+          : "";
         onchainMevHtml =
-          '<div class="ax-prop-lab-card" style="margin-top:10px" data-v24-onchain-mev="1">' +
+          '<div class="ax-prop-lab-card" style="margin-top:10px" data-v24-onchain-mev="1"' + (mevNonLive ? ' data-fv-simulated="1"' : "") + '>' +
             '<div class="ax-section-head">' +
-              '<span class="ax-section-title" style="color:#ff6a2b">ZERO-CAPITAL FLASHLOAN &amp; MEV LIVE ENGINE · HYPEREVM #999 + SOLANA + BASE</span>' +
-              '<span class="mono small muted">Block #' + esc(hch.block_number ? Number(hch.block_number).toLocaleString("en-US") : "—") + ' · ' + esc(toNum(hch.gas_gwei, 0).toFixed(2)) + ' gwei ($' + esc(toNum(hch.est_atomic_tx_gas_usd, 0).toFixed(4)) + '/tx) · DRY_RUN (ApexAtomicFlashExecutor.sol)</span>' +
+              '<span class="ax-section-title" style="color:#ff6a2b">ZERO-CAPITAL FLASHLOAN &amp; MEV ENGINE · HYPEREVM #999 + SOLANA + BASE' + mevSimBadge + '</span>' +
+              '<span class="mono small muted">Block #' + esc(hch.block_number ? Number(hch.block_number).toLocaleString("en-US") : "—") + ' · ' + esc(toNum(hch.gas_gwei, 0).toFixed(2)) + ' gwei ($' + esc(toNum(hch.est_atomic_tx_gas_usd, 0).toFixed(4)) + '/tx) · DRY_RUN · SIMULATED/PAPER (ApexAtomicFlashExecutor.sol)</span>' +
             '</div>' +
             '<div class="ax-roi-grid" style="margin-top:8px">' +
               '<div class="ax-roi-kpi"><span class="lbl">Executable Atomic Now</span><b class="val up">' + esc(String(mc.executable_atomic_now || 0)) + '</b><span class="sub">' + esc(String(mc.total_candidates || 0)) + ' pools/pairs tracked live</span></div>' +
@@ -3850,11 +3855,16 @@
           );
         }).join("");
 
+        const w25NonLive = w25.is_simulated === true || w25.paper_shadow_only !== false || w25.live_order_capable !== true ||
+          /simulat|offline|fixture|paper|dry_run/i.test(String(w25.data_origin || w25.feed_status || w25.status || w25.execution_mode || "PAPER_SHADOW_ONLY"));
+        const w25SimBadge = w25NonLive
+          ? '<span class="mono small" data-fv-simulated-badge="1" style="margin-left:6px;padding:1px 6px;border-radius:4px;border:1px solid rgba(96,165,250,.45);color:#93c5fd">SIMULATED · PAPER</span>'
+          : "";
         wave25Html =
-          '<div class="ax-prop-lab-card" style="margin-bottom:10px;border-color:rgba(255,106,43,.45)" data-v25-command-deck="1">' +
+          '<div class="ax-prop-lab-card" style="margin-bottom:10px;border-color:rgba(255,106,43,.45)" data-v25-command-deck="1"' + (w25NonLive ? ' data-fv-simulated="1"' : "") + '>' +
             '<div class="ax-section-head">' +
-              '<span class="ax-section-title" style="color:#ff6a2b">WAVE 25 PARALLEL EXTRACTION DECK · HYPERLEND KEEPER · DELTA-NEUTRAL XARB · SOLANA JITO/BUBLOO</span>' +
-              '<span class="mono small muted">DRY_RUN · $0 Live Risk · Ready for Owner Keys/Deploy</span>' +
+              '<span class="ax-section-title" style="color:#ff6a2b">WAVE 25 PARALLEL EXTRACTION DECK · HYPERLEND KEEPER · DELTA-NEUTRAL XARB · SOLANA JITO/BUBLOO' + w25SimBadge + '</span>' +
+              '<span class="mono small muted">DRY_RUN · SIMULATED/PAPER · $0 Live Risk · Ready for Owner Keys/Deploy</span>' +
             '</div>' +
             '<div class="ax-roi-grid" style="margin-top:8px">' +
               '<div class="ax-roi-kpi"><span class="lbl">HyperLend Borrowers Indexed</span><b class="val" style="color:#ff6a2b">' + esc(String(hkc.cached_borrowers_total || 0)) + '</b><span class="sub">' + esc(fmtUsd(hkc.total_monitored_debt_usd, { decimals: 0 })) + ' debt · ' + esc(String(hkc.liquidatable_now || 0)) + ' liq now / ' + esc(String(hkc.critical_watch_hf_le_108 || 0)) + ' crit</span></div>' +
@@ -3952,7 +3962,7 @@
             extraChips +
             groupsHtml +
             (v6Rows ? '<div class="ax-section-head" style="margin-top:10px"><span class="ax-section-title">ALL 6 FLASHLOAN &amp; MEV VECTORS (V1–V6 UNIFIED)</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Vector</th><th>Strategy &amp; 0-bp Lender</th><th class="n">Live Feed</th><th class="n">Principal Risk</th></tr></thead><tbody>' + v6Rows + '</tbody></table></div>' : "") +
-            (capRows ? '<div class="ax-section-head" style="margin-top:10px"><span class="ax-section-title">COMBINED HAIRCUTTED PROFIT FORECAST BY ACCOUNT SIZE (CAPITAL + ZERO-CAPITAL MEV)</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Live Capital</th><th class="n">Conservative</th><th class="n">Realistic Base</th><th class="n">Max-Prop</th><th class="n">MEV Share / DD</th></tr></thead><tbody>' + capRows + '</tbody></table></div>' : "") +
+            (capRows ? '<div class="ax-section-head" style="margin-top:10px"><span class="ax-section-title">COMBINED HAIRCUTTED PROFIT FORECAST BY ACCOUNT SIZE (CAPITAL + ZERO-CAPITAL MEV)<span class="mono small" data-fv-simulated-badge="1" style="margin-left:6px;padding:1px 6px;border-radius:4px;border:1px solid rgba(96,165,250,.45);color:#93c5fd">SIMULATED · PAPER FORECAST</span></span></div><div class="tw"><table class="ax-table"><thead><tr><th>Live Capital</th><th class="n">Conservative</th><th class="n">Realistic Base</th><th class="n">Max-Prop</th><th class="n">MEV Share / DD</th></tr></thead><tbody>' + capRows + '</tbody></table></div>' : "") +
           '</div>';
       }
 
@@ -4820,7 +4830,7 @@
 
   /* ------------------------------------------------------------------ Public Export */
   const ApexFrontier = Object.freeze({
-    version: "22.3.0",
+    version: "22.3.1",
     SLEEVE_DIRECTORY: SLEEVE_DIRECTORY,
     esc: esc,
     escapeHtml: esc,
