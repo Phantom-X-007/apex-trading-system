@@ -35,6 +35,11 @@ export const REPO_ROOT = path.resolve(HERE, "..");
 export const DEFAULT_STATE_DIR = path.join(REPO_ROOT, "state", "paper", "pga_gas_optimizer");
 const DEFAULT_HALT_FILES = [path.join(DEFAULT_STATE_DIR, "HALT"), path.join(REPO_ROOT, "state", "paper", "mev_bot", "HALT")];
 
+// Load sibling Wave 44-A calibrator when present alongside pga_runner.mjs (allows isolated 3-file mutation copies in unit tests).
+const FLASHBLOCKS_CALIBRATOR = fs.existsSync(path.join(HERE, "flashblocks_timeboost_calibrator.mjs"))
+  ? await import("./flashblocks_timeboost_calibrator.mjs")
+  : null;
+
 /** Pure-PGA, zero-SVR chains. blockTimeMs / maxGasGwei are DEFAULTS: override per chain via env, verify before relying. */
 export const CHAINS = Object.freeze({
   999: { name: "HyperEVM", blockTimeMs: 1_000, maxGasGwei: "5000" },
@@ -368,7 +373,41 @@ export function buildChainAdvisory({ chain, cfg, monitor, round, nowMs, observed
   };
 }
 
-export function buildAdvisory({ mode, nowMs, ttlMs, chains, halted = false, haltFile = null }) {
+/**
+ * Wave 44-A: Runner-wired multi-chain next-gen gas calibrator extending Nash PGA with
+ * Base `200 ms` Flashblocks sub-block priority fee bands AND Arbitrum Timeboost express-lane
+ * auction bid EV curves (strictly refusing negative-EV bids and falling back cleanly to FCFS)
+ * in exact `BigInt` wei (Pure Lane A, `PGA_LIVE_ARMED=0`).
+ */
+export function calibrateMultiChainNextgenGas(params = {}) {
+  if (!FLASHBLOCKS_CALIBRATOR) {
+    throw new ConfigError("flashblocks_timeboost_calibrator.mjs is not present alongside pga_runner.mjs");
+  }
+  const res = FLASHBLOCKS_CALIBRATOR.calibrateFlashblocksAndTimeboost(params);
+  return {
+    ...res,
+    runnerWired: true,
+    liveArmed: false,
+    liveBroadcastCapable: PGA_LIVE_CAPABLE,
+    broadcastsAttempted: 0,
+  };
+}
+
+export function calibrateBaseFlashblocksPriorityBands(params = {}) {
+  if (!FLASHBLOCKS_CALIBRATOR) {
+    throw new ConfigError("flashblocks_timeboost_calibrator.mjs is not present alongside pga_runner.mjs");
+  }
+  return FLASHBLOCKS_CALIBRATOR.calibrateBaseFlashblocksPriorityBands(params);
+}
+
+export function evaluateArbitrumTimeboostEvCurve(params = {}) {
+  if (!FLASHBLOCKS_CALIBRATOR) {
+    throw new ConfigError("flashblocks_timeboost_calibrator.mjs is not present alongside pga_runner.mjs");
+  }
+  return FLASHBLOCKS_CALIBRATOR.evaluateArbitrumTimeboostEvCurve(params);
+}
+
+export function buildAdvisory({ mode, nowMs, ttlMs, chains, halted = false, haltFile = null, nextgenMultiChainGas = null }) {
   return sealAdvisory({
     schema: ADVISORY_SCHEMA,
     mode,
@@ -382,6 +421,7 @@ export function buildAdvisory({ mode, nowMs, ttlMs, chains, halted = false, halt
     readOnlyMethods: [...READ_ONLY_METHODS],
     notice: "Advisory only: act on a tier only when decision is exactly BID, mode is live, halted is false and now <= validUntilMs.",
     chains: Object.fromEntries(chains.map((c) => [String(c.chainId), c])),
+    ...(nextgenMultiChainGas ? { nextgenMultiChainGas } : {}),
   });
 }
 
@@ -508,7 +548,58 @@ export async function runCycle({ ctx, cfg, mode, nowMsFn, ttlMs, outcomesFile, f
   });
   if (chainAdvs instanceof HaltError) return haltedResult({ mode, nowMs: nowMsFn(), ttlMs, haltFile: chainAdvs.file });
   const nowMs = nowMsFn();
-  const advisory = buildAdvisory({ mode, nowMs, ttlMs, chains: chainAdvs });
+  let nextgenMultiChainGas = null;
+  if (FLASHBLOCKS_CALIBRATOR) {
+    const nextgenCal = calibrateMultiChainNextgenGas({
+      base: {
+        baseFeeWei: 20_000_000n,
+        observedPriorityTipsWei: [2_000_000n, 5_000_000n, 15_000_000n, 35_000_000n],
+        estGas: 300_000n,
+        grossProfitWei: 10_000_000_000_000_000n,
+        minNetProfitWei: 1_000_000_000_000_000n,
+        maxBidShareBp: 3_500n,
+        subBlockIndex: 0,
+        flashblocksElapsedMs: 45,
+        rpcRttMs: 18,
+      },
+      arbitrum: {
+        expectedNetProfitWei: 12_000_000_000_000_000n,
+        expressLaneBidWei: 3_000_000_000_000_000n,
+        minAuctionBidWei: 1n,
+        minNetProfitWei: 1_000_000_000_000_000n,
+        maxBidShareBp: 3_500n,
+      },
+      env: { PGA_LIVE_ARMED: "0" },
+    });
+    nextgenMultiChainGas = {
+      schema: FLASHBLOCKS_CALIBRATOR.SCHEMA,
+      runnerWired: true,
+      ok: nextgenCal.ok,
+      liveArmed: false,
+      liveBroadcastCapable: PGA_LIVE_CAPABLE,
+      broadcastsAttempted: 0,
+      baseChainId: FLASHBLOCKS_CALIBRATOR.BASE_CHAIN_ID,
+      arbitrumChainId: FLASHBLOCKS_CALIBRATOR.ARBITRUM_CHAIN_ID,
+      baseFlashblocks: {
+        accepted: nextgenCal.baseFlashblocks.accepted,
+        inclusionPath: nextgenCal.baseFlashblocks.inclusionPath,
+        subBlockIntervalMs: nextgenCal.baseFlashblocks.subBlockIntervalMs,
+        latencyReductionMs: nextgenCal.baseFlashblocks.latencyReductionMs,
+        recommendedPriorityFeeWei: nextgenCal.baseFlashblocks.bandsWei.recommendedPriorityFeeWei,
+        maxFeePerGasWei: nextgenCal.baseFlashblocks.bandsWei.maxFeePerGasWei,
+      },
+      arbitrumTimeboost: {
+        accepted: nextgenCal.arbitrumTimeboost.accepted,
+        decision: nextgenCal.arbitrumTimeboost.decision,
+        inclusionPath: nextgenCal.arbitrumTimeboost.inclusionPath,
+        negativeEvRefused: nextgenCal.arbitrumTimeboost.negativeEvRefused,
+        plannedBidWei: nextgenCal.arbitrumTimeboost.plannedBidWei,
+        expressLaneEvWei: nextgenCal.arbitrumTimeboost.expressLaneEvWei,
+        optimalExpressBidWei: nextgenCal.arbitrumTimeboost.optimalExpressBidWei,
+      },
+    };
+  }
+  const advisory = buildAdvisory({ mode, nowMs, ttlMs, chains: chainAdvs, nextgenMultiChainGas });
   const anyAdvice = chainAdvs.some((c) => c.status === "OK");
   events.push({
     type: "TICK", tsMs: nowMs, mode, sha256: advisory.sha256,

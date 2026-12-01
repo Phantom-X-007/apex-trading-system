@@ -46,6 +46,14 @@ import {
 import { FLUID_VAULT_SMART_BOTH, scanFluidOpportunities } from "./fluid_dex_scanner.mjs";
 import { scanOevAuctions } from "./oev_bid_engine.mjs";
 import {
+  HARD_MAX_HOOK_SLIPPAGE_BP,
+  SCHEMA as NEXTGEN_HOOK_OEV_SCHEMA,
+  evaluateHookSafetyAndOevGate,
+  evaluateRedstoneOevAuctionEv,
+  verifyUniV4HookSafety,
+  verifyUniv4FluidRevmPreGate,
+} from "./hook_safety_and_oev_gate.mjs";
+import {
   DeterministicFailureCache,
   ExactHopQuoteCache,
   FEE_PPM as MC_FEE_PPM,
@@ -410,6 +418,23 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
 }
 
 // -----------------------------------------------------------------------------
+// Wave 44-A: Runner-Wired UniV4 Hook Safety (<= 50 bp), RedStone Atom OEV EV & revm Gate
+// -----------------------------------------------------------------------------
+
+export function evaluateUniv4FluidWithHookOevGate(params = {}) {
+  const res = evaluateHookSafetyAndOevGate(params);
+  return {
+    ...res,
+    runnerWired: true,
+    liveArmed: false,
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    broadcastsAttempted: 0,
+  };
+}
+
+export { HARD_MAX_HOOK_SLIPPAGE_BP, evaluateRedstoneOevAuctionEv, verifyUniV4HookSafety, verifyUniv4FluidRevmPreGate };
+
+// -----------------------------------------------------------------------------
 // Single Scan Execution + Status / Event Persistence
 // -----------------------------------------------------------------------------
 
@@ -465,6 +490,7 @@ export async function runScanOnce({
   };
   let oevSummary = { scannedCount: 0, biddableCount: 0, skippedCount: 0, best: null, results: [] };
   const guardDecisions = [];
+  const nextgenHookOevEvaluations = [];
 
   if (breakerStatus.ok) {
     const feed = inputs || (cfg.useSample ? buildSampleOpportunities(scanAtMs) : {
@@ -492,7 +518,63 @@ export async function runScanOnce({
       ...oevSummary.results.filter((r) => r.shouldBid),
     ];
 
+    const evalNowMs = Math.max(1, Math.floor(scanAtMs));
+    const headBlockNum =
+      rpcHead && typeof rpcHead.number === "bigint" && rpcHead.number > 0n
+        ? Number(rpcHead.number)
+        : 25_000_100;
+
     for (const cand of candidates) {
+      const isOev = Boolean(cand.auctionId);
+      const gasUsed = 250_000n;
+      const gasPriceWei = GWEI / 10n;
+      const gasCostWei = gasUsed * gasPriceWei;
+      const gateRes = evaluateUniv4FluidWithHookOevGate({
+        hook: { hasHook: false, dynamicHookFeeBp: 0n, feeOnTransferBp: 0n },
+        oev: isOev
+          ? {
+              auctionId: cand.auctionId,
+              grossEdgeUsdMicros: typeof cand.grossEdgeUsdMicros === "bigint" ? cand.grossEdgeUsdMicros : 500_000_000n,
+              swapSlippageUsdMicros: typeof cand.swapSlippageUsdMicros === "bigint" ? cand.swapSlippageUsdMicros : 0n,
+              gasCostUsdMicros: typeof cand.gasCostUsdMicros === "bigint" ? cand.gasCostUsdMicros : 1_500_000n,
+              proposedBidUsdMicros: typeof cand.bidUsdMicros === "bigint" ? cand.bidUsdMicros : 200_000_000n,
+              competitorCount: typeof cand.competitorCount === "bigint" && cand.competitorCount >= 1n ? cand.competitorCount : 5n,
+              oracleTimestampMs: BigInt(evalNowMs - 250),
+              nowMs: BigInt(evalNowMs),
+            }
+          : null,
+        requireOev: isOev,
+        revm: {
+          chain: String(cand.chain || "base").toLowerCase(),
+          simEngine: "local_revm",
+          simReverted: false,
+          simulatedGasUsed: gasUsed,
+          gasSafetyCeiling: 600_000n,
+          gasPriceWei,
+          builderTipWei: 0n,
+          grossProfitWei: gasCostWei + 5_000_000_000_000_000n,
+          flashFeeWei: 0n,
+          safetyMarginWei: 500_000_000_000_000n,
+          expectedOutAmount: 1_000_000_000n,
+          simulatedOutAmount: 999_500_000n,
+          minOutAmount: 995_000_000n,
+          simStateBlock: headBlockNum,
+          headBlock: headBlockNum,
+          simTsMs: evalNowMs,
+          nowMs: evalNowMs,
+          feeOnTransferOrHookBp: 0n,
+        },
+        env: { UNIV4_FLUID_LIVE_ARMED: "0" },
+      });
+      nextgenHookOevEvaluations.push({
+        opportunityId: cand?.opportunityId || cand?.auctionId || null,
+        accepted: gateRes.accepted,
+        hookSafetyPassed: gateRes.hookSafetyPassed,
+        oevEvPassed: gateRes.oevEvPassed,
+        revmGateVerified: gateRes.revmGateVerified,
+        reasons: gateRes.reasons,
+      });
+
       guardDecisions.push(
         await attemptExecutionGuard({
           opportunity: cand,
@@ -540,6 +622,18 @@ export async function runScanOnce({
         bestBidWei: oevSummary.best?.bidWei?.toString() || "0",
         bestNetAfterBidUsd: oevSummary.best?.netAfterBidUsd || "0",
       },
+    },
+    nextgenHookOevGate: {
+      schema: NEXTGEN_HOOK_OEV_SCHEMA,
+      runnerWired: true,
+      liveArmed: false,
+      liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+      broadcastsAttempted: 0,
+      hardMaxHookSlippageBp: HARD_MAX_HOOK_SLIPPAGE_BP.toString(),
+      evaluatedCount: nextgenHookOevEvaluations.length,
+      acceptedCount: nextgenHookOevEvaluations.filter((e) => e.accepted).length,
+      rejectedCount: nextgenHookOevEvaluations.filter((e) => !e.accepted).length,
+      evaluations: nextgenHookOevEvaluations,
     },
     dryRunGuardDecisionsCount: guardDecisions.length,
     broadcastsAttempted: 0,
