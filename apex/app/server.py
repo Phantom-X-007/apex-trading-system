@@ -39,6 +39,8 @@ from . import apex2_data as A2
 from . import guide as GD
 from . import kill_status as KS
 from . import stream as ST
+from . import war_room_data as WRD
+from . import ddq_packager as DDQ
 from .version import SHELL, VERSION
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -80,6 +82,41 @@ VIEWER_DROP = ("raw", "closed_all", "transfers", "history")
 GM_OWNER_ONLY = ("owner_mainnet_cap_usd", "internal_prop_lab", "live_edge_book", "onchain_mev", "bubblemap_alpha", "wave25_extraction",
                  "max_profit_blueprint", "live_launch_hub")
 _ADDR = re.compile(r"0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")      # an address, not the start of a 64-digit hash
+# Wave 42-A: the commercial APEX TERMINAL edition on the wire. A licensed link (a team link whose viewers.json record has role "licensed"
+# or edition "terminal"), or any link asking for the edition (?edition=terminal or X-APEX-Edition: terminal), is answered only these GET
+# routes, each through for_licensed(); a licensed link's POSTs are refused. The edition never touches a POST, and the owner's requests
+# without it are unchanged, so HALT, FLATTEN and disarm are never blocked (AGENTS.md). /api/predictions and /api/venues/connectivity stay
+# out: neither the terminal page nor client_sdk.TerminalEditionClient reads them, and they carry forward-desk equity and account reads.
+LICENSED_ALLOWED_GET_PATHS: frozenset = frozenset({"/api/ping", "/api/candles", "/api/depth", "/api/options", "/api/stream", "/api/apex2",
+                                                   "/api/overview"})
+LICENSED_DROP_KEYS: frozenset = frozenset(VIEWER_DROP) | frozenset(GM_OWNER_ONLY) | {
+    "frontier_engines_v22_1", "cross_desk_alpha_bridge", "intafaced_mm_desk", "detective_file", "detective_file_h1_h16",
+    "missed_frontiers_f01_f08", "sweep_14c_closure", "meme_m7_m10_expansion", "hl_kalman_statarb", "frontier_ml_ensemble", "mt5_demo_desk",
+    "tail_hedge_plan", "ledger", "master_couplings", "secrets_frontier_live", "neural_meshes_live", "composable_pod_stack",
+    "unified_opportunity_radar", "retired_resurrection_lab", "max_profit_cherry_pick", "strategy_performance_ledger", "zero_collateral_golive",
+    "tuesday_golive", "fleet_live_audit", "paper_book_health_audit", "total_estate_catalog", "universal_strategy_registry",
+    "pre_account_verification_receipt", "zero_cap_4chain_preflight", "live_funding_readiness", "alert_triage", "alerts", "runners", "testnet",
+    "mainnet", "services", "tickets", "keepalive", "loop_log", "file_path", "state_path", "cap_usd"}
+# What a composite route keeps for a licensee (default deny: a key added upstream later stays private). /api/stream's mids and ctx are
+# rebuilt from the public top-volume list, and the overview and apex2 pages add the public USD rate map (_rate_map).
+LICENSED_KEEP = {
+    "/api/overview": ("now",),
+    "/api/apex2": ("at", "cross_venue_matrix", "themes"),
+    "/api/stream": ("v", "ok", "at", "seq", "poll_s", "app_version", "movers24", "top"),
+    "/api/options": ("available", "schema_version", "tab", "mode", "execution_mode", "paper_shadow_only", "live_order_capable", "venue",
+                     "venue_fee_verified", "honest_banner", "underlying", "spot", "as_of_ms", "as_of_utc", "surface_grid", "term_structure",
+                     "static_arbitrage", "safety_invariants"),
+}
+# Inside those, default deny too: the public USD rate quotes only (never the desk's borrowing / lending policy, leverage, cost model or
+# rate-arb gate), and the options page's own no-order flags only (never the tail hedge's funding allocation).
+_LICENSED_RATE_MAP_KEEP = ("status", "feed_backed", "cheapest_borrow_venue", "cheapest_borrow_instrument", "cheapest_borrow_apr_pct",
+                           "highest_yield_venue", "highest_yield_instrument", "highest_yield_apr_pct", "as_of_ms")
+_LICENSED_RATE_ROW_KEEP = ("rank", "category", "venue", "instrument", "tenor", "mid_apr_pct", "borrow_apr_pct", "lend_carry_apr_pct",
+                           "available_liquidity_usd", "is_offshore")
+_LICENSED_SAFETY_KEEP = ("paper_shadow_only", "live_order_capable", "no_mid_fills", "zero_network_io")
+_STATE_PATH = re.compile(r"(?<![\w-])state[\\/][^\s\"'<>|,;]*")
+_ABS_PATH = re.compile(r"(?:\b[A-Za-z]:[\\/]|\\\\[\w.$-]+\\|(?<![\w.:/~-])/(?:home|Users|root|var|tmp|opt|etc|usr|mnt|srv|private|Volumes|Library|media)/)"
+                       r"[^\s\"'<>|,;]*")      # any other absolute path on a PC or server: a Windows drive, a share, a Unix home or system folder
 
 
 def mask_addresses(o):
@@ -138,9 +175,101 @@ def _csv_safe_cell(val):
     return "'" + val
 
 
+def _roots() -> tuple:
+    return tuple(dict.fromkeys([str(D.ROOT), str(D.ROOT).replace("\\", "/"), str(D.ROOT).replace("/", "\\")]))
+
+
+def _scrub_licensed_str(s: str, roots: tuple) -> str:
+    for r in roots:
+        if r and r in s:
+            s = s.replace(r, "<apex>")
+    s = _ABS_PATH.sub("<path>", _STATE_PATH.sub("<state>", s))
+    return _ADDR.sub(lambda m: m.group(0)[:6] + "…" + m.group(0)[-4:], s)
+
+
+def _scrub_licensed(o, roots: tuple):
+    """Every string, dict keys included: full addresses shortened; the checkout folder, state/ paths and any other absolute path masked."""
+    if isinstance(o, str):
+        return _scrub_licensed_str(o, roots)
+    if isinstance(o, dict):
+        return {(_scrub_licensed_str(k, roots) if isinstance(k, str) else k): _scrub_licensed(v, roots) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_scrub_licensed(v, roots) for v in o]
+    return o
+
+
+def _finite_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _public_rate_map(rm):
+    """The public USD rate quotes of a rate map (_LICENSED_RATE_MAP_KEEP, _LICENSED_RATE_ROW_KEEP), or None."""
+    if not isinstance(rm, dict):
+        return None
+    rows = rm.get("rows") if isinstance(rm.get("rows"), list) else []
+    return {**{k: rm[k] for k in _LICENSED_RATE_MAP_KEEP if k in rm},
+            "rows": [{k: r[k] for k in _LICENSED_RATE_ROW_KEEP if k in r} for r in rows if isinstance(r, dict)]}
+
+
+def _rate_map(o: dict):
+    """The public USD rate map wherever a page carries it (client_sdk._resolve_rate_map's places), or None."""
+    d = lambda v: v if isinstance(v, dict) else {}
+    iw, isum = d(o.get("intel_workbench")), d(o.get("intel_summary"))
+    for pool in (o, iw, d(iw.get("intel_summary")), isum, d(o.get("overview")), d(o.get("master_desks_board")),
+                 d(d(iw.get("intel_summary")).get("master_desks_board")), d(isum.get("master_desks_board")), d(iw.get("master_desks_board"))):
+        if isinstance(pool.get("usd_rate_map"), dict):
+            return pool["usd_rate_map"]
+    return None
+
+
+def for_licensed(path: str, obj):
+    """The answer the commercial APEX TERMINAL edition gets: a team link's (for_viewer), then only the route's public market part
+    (LICENSED_KEEP), less every proprietary key at any depth (LICENSED_DROP_KEYS), with full addresses, the PC's folder and state/ paths
+    masked. Never changes obj (it can be the owner's cached value); the same input always gives the same answer."""
+    src = for_viewer(path, obj)
+    if isinstance(src, dict):
+        keep = LICENSED_KEEP.get(path)
+        out = {k: v for k, v in src.items() if keep is None or k in keep}
+        rm = _public_rate_map(_rate_map(src)) if path in ("/api/overview", "/api/apex2") else None
+        if rm is not None:
+            out["usd_rate_map"] = rm
+        out = _drop_keys(out, LICENSED_DROP_KEYS)
+        if path == "/api/stream":                              # the public mainnet market of the top-volume coins: no testnet, no held coin
+            top = [c for c in (src.get("top") or []) if isinstance(c, str)]
+            mn = lambda k: (src.get(k) if isinstance(src.get(k), dict) else {}).get("mainnet")
+            for k in ("mids", "ctx"):
+                out[k] = {"mainnet": {c: mn(k)[c] for c in top if c in mn(k)} if isinstance(mn(k), dict) else {}}
+            for k in ("mids_at", "ctx_at"):                    # when they were read: the page's LIVE / NO PRICES pill (live.js)
+                out[k] = {"mainnet": mn(k) if _finite_num(mn(k)) else None}
+            nxt = (src.get("clock") if isinstance(src.get("clock"), dict) else {}).get("funding_next_ms")
+            out["clock"] = {"funding_next_ms": nxt if _finite_num(nxt) else None}      # not the PC's own pass schedule
+        if path == "/api/options" and isinstance(out.get("safety_invariants"), dict):
+            out["safety_invariants"] = {k: v for k, v in out["safety_invariants"].items() if k in _LICENSED_SAFETY_KEEP}
+        if path == "/api/overview":
+            out["version"] = VERSION
+        out["edition"] = "terminal"
+    else:
+        out = _drop_keys(src, LICENSED_DROP_KEYS)
+    return _scrub_licensed(out, _roots())
+
+
+def _link_role(tok: str, owner: str):
+    """'owner', 'viewer', 'licensed' or None, from ONE read of viewers.json (as remote.role, constant-time): a licensed link revoked
+    between two reads can never come back as a plain team link. Licensed: the record says role "licensed" or edition "terminal"."""
+    if not tok:
+        return None
+    if hmac.compare_digest(tok.encode(), owner.encode()):
+        return "owner"
+    for v in R.viewers():
+        if hmac.compare_digest(tok.encode(), str(v.get("token", "")).encode()):
+            lic = str(v.get("role") or "").strip().lower() == "licensed" or str(v.get("edition") or "").strip().lower() == "terminal"
+            return "licensed" if lic else "viewer"
+    return None
+
+
 def for_viewer(path: str, obj):
     """The answer a view-only link gets: the owner's, less what only the owner sees. Never changes obj (it can be a cached value)."""
-    roots = tuple(dict.fromkeys([str(D.ROOT), str(D.ROOT).replace("\\", "/"), str(D.ROOT).replace("/", "\\")]))
+    roots = _roots()
     if path == "/api/shocks":                                  # a shock can name the wallet that moved: shortened, as everywhere else
         return _mask_root_paths(mask_addresses(obj), roots)
     if not isinstance(obj, dict):
@@ -282,6 +411,25 @@ def warm_once() -> bool:
     if ok:
         D.PROCESS["warm_last_ok"] = D.iso_now()
     return ok
+
+
+def warm_research() -> None:
+    """Once on boot, on its own thread: start the War Room go-live and DDQ memo warm-ups (each on a daemon thread of its own, so the first
+    page never pays for the static audit), then build the deterministic research pages. A failure is logged, never raised: a warm-up
+    must never stop the server from starting."""
+    for name, fn in (
+        ("war_room_go_live", lambda: WRD.prewarm_go_live(D.ROOT)),
+        ("ddq", lambda: DDQ.prewarm_ddq(D.ROOT)),
+        ("arsenal", lambda: A2.arsenal(D.ROOT)),
+        ("options", lambda: A2.options_surface(D.ROOT)),
+        ("predictions", lambda: A2.predictions(D.ROOT)),
+        ("venue_connectivity", lambda: A2.venue_connectivity(D.ROOT)),
+        ("frontier_v20_suites", lambda: A2.warm_frontier_v20_suites(D.ROOT)),
+    ):
+        try:
+            fn()
+        except BaseException as e:
+            D.note_error(f"warm:{name}", e)
 
 
 _ACTIVE_SERVERS: list = []
@@ -656,7 +804,12 @@ class Handler(BaseHTTPRequestHandler):
         return self._local() or h in R.hosts() or h.removesuffix(":443") in R.hosts()
 
     def _role(self, tok: str):
-        return R.role(tok, self.server.token)
+        """'owner', 'viewer', 'licensed' (a team link issued for the APEX TERMINAL licence) or None."""
+        return _link_role(tok, self.server.token)
+
+    def _terminal_edition_requested(self, q: dict) -> bool:
+        """The request asks for the APEX TERMINAL projection (?edition=terminal or X-APEX-Edition: terminal): a downgrade, never more."""
+        return "terminal" in ((self.headers.get("X-APEX-Edition") or "").strip().lower(), (q.get("edition") or [""])[0].strip().lower())
 
     def _who(self) -> str:
         """The audit's client. tailscale serve sets Tailscale-User-Login (which tailnet member is asking) on what it proxies, and that
@@ -825,6 +978,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(403, b"view-only link", "text/plain")
             p = D.APP / "track_record.html"
             return self._send(200, p.read_bytes(), "text/html; charset=utf-8") if p.is_file() else self._send(404, b"run 'Build the track record pack' first", "text/plain")
+        if real_role == "licensed" and url.path in ("/tearsheet.html", "/reports/ddq.html", "/reports/monthly_lp.html"):
+            return self._send(403, b"not part of the APEX TERMINAL licence", "text/plain")    # the fund's LP reports: an investor's, not a licensee's
         if url.path == "/tearsheet.html":                    # self-contained, address-scrubbed, print/PDF-ready LP executive tear sheet
             if not authed:
                 return self._send(401, b"unauthorized", "text/plain")
@@ -851,7 +1006,12 @@ class Handler(BaseHTTPRequestHandler):
             downgraded = real_hrole == "owner" and self._view_as_viewer_requested(
                 q, allow_view_as_query=(url.path == "/api/stream")
             )
-            hrole = "viewer" if downgraded else real_hrole
+            # Wave 42-A: a licensed link, or any link asking for the APEX TERMINAL edition, gets the licensed routes and projection only
+            terminal = real_hrole == "licensed" or self._terminal_edition_requested(q)
+            hrole = "owner" if (real_hrole == "owner" and not downgraded and not terminal) else "viewer"
+            if terminal and url.path not in LICENSED_ALLOWED_GET_PATHS:
+                return self._json(403, {"ok": False, "error": "endpoint restricted in APEX TERMINAL licensed edition"})
+            view = for_licensed if terminal else for_viewer
             if url.path == "/api/phone":                     # carries the links: owner only
                 if hrole != "owner":
                     return self._json(403, {"error": "view-only link"})
@@ -859,19 +1019,20 @@ class Handler(BaseHTTPRequestHandler):
             if url.path in OWNER_ONLY and hrole != "owner":
                 return self._json(403, {"error": "view-only link"})
             if url.path == "/api/candles":                   # Audit A15: owner keeps reserved candle quota separate from viewers
-                return self._json(200, A2.candles((q.get("coin") or [""])[0], (q.get("interval") or ["1h"])[0] or "1h", role=hrole))
+                res = A2.candles((q.get("coin") or [""])[0], (q.get("interval") or ["1h"])[0] or "1h", role=hrole)
+                return self._json(200, for_licensed(url.path, res) if terminal else res)
             if url.path == "/api/depth":                     # Audit A15: owner keeps reserved L2 depth quota separate from viewers
-                return self._json(200, A2.depth((q.get("coin") or [""])[0], role=hrole))
+                res = A2.depth((q.get("coin") or [""])[0], role=hrole)
+                return self._json(200, for_licensed(url.path, res) if terminal else res)
             if url.path == "/api/stream" and "once" not in q:  # the live page's event stream: one thread per stream, capped (stream.py)
                 if hrole == "owner":
                     return ST.serve(self, role="owner")
-                # Team link OR owner previewing Investor View: strictly masked via for_viewer, ended if underlying token loses its role
-                expected_real = "owner" if downgraded else "viewer"
+                # Team link, licensed link, or owner previewing: masked by view, ended if the underlying token loses its role
                 return ST.serve(
                     self,
-                    view=lambda snap: for_viewer("/api/stream", snap),
-                    still_ok=lambda: self._role(hdr_tok) == expected_real,
-                    role=expected_real,
+                    view=lambda snap: view("/api/stream", snap),
+                    still_ok=lambda: self._role(hdr_tok) == real_hrole,
+                    role="owner" if real_hrole == "owner" else "viewer",
                 )
             fn = self.server.routes.get(url.path)
             if fn is None:
@@ -884,13 +1045,15 @@ class Handler(BaseHTTPRequestHandler):
                         res = A2.cockpit(D.ROOT, role=hrole)
                 else:
                     res = fn(q)
-                return self._json(200, res if hrole == "owner" else for_viewer(url.path, res))
+                if terminal and url.path == "/api/apex2" and isinstance(res, dict) and _rate_map(res) is None:
+                    res = {**res, "usd_rate_map": _rate_map(D.intel_summary_snapshot())}  # the overview's source: the licensee's rate map
+                return self._json(200, res if hrole == "owner" else view(url.path, res))
             except KeyError as e:
-                return self._json(404, {"error": str(e).strip("'\"")})
+                return self._json(404, {"error": "not found" if terminal else str(e).strip("'\"")})
             except Exception as e:
                 D.note_error(f"GET {url.path}", e)
                 if hrole != "owner":                         # a view-only link learns that it failed, not where in the code or why
-                    return self._json(500, {"error": f"server error ({type(e).__name__})"})
+                    return self._json(500, {"error": "server error" if terminal else f"server error ({type(e).__name__})"})
                 tb = traceback.format_exc(limit=4)
                 return self._json(500, {"error": D.redact(f"{type(e).__name__}: {e}"), "trace": D.redact(tb)})
         return self._send(404, b"not found", "text/plain")
@@ -926,6 +1089,9 @@ class Handler(BaseHTTPRequestHandler):
             C.audit({"action": "stale_page.refused", "path": self.path[:200], "ok": False, "error": "page token is not the browser's link", "client": self._who()})
             return self._json(401, {"ok": False, "error": "another APEX link was opened in this browser since this page loaded: reload the page or open your link again"})
         if prole != "owner":                                 # team links look, they never act
+            if prole == "licensed":                          # Wave 42-A: the APEX TERMINAL licence has no execution authority at all
+                C.audit({"action": "licensed.refused", "path": self.path[:200], "ok": False, "error": "licensed edition is read-only", "client": self._who()})
+                return self._json(403, {"ok": False, "error": "licensed edition is read-only"})
             C.audit({"action": "view_only.refused", "path": self.path, "ok": False, "error": "view-only link", "client": self._who()})
             return self._json(403, {"ok": False, "error": "This is a view-only link: only the owner can change anything."})
         if (self.headers.get("X-APEX-View-As") or "").strip().lower() == "viewer":
@@ -978,20 +1144,22 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"ok": False, "error": "not found"})
 
     def _page(self, tok: str, role: str, extra: dict = None, v2: bool = False):
-        name = R.viewer_name(tok) if role == "viewer" else "owner"
+        name = R.viewer_name(tok) if role != "owner" else "owner"
+        shown = "viewer" if role == "licensed" else role     # the page knows owner and viewer only: a licensed link gets the read-only one
         folder, prefix = (STATIC / "v2", "/v2/") if v2 else (STATIC, "/static/")
         page = (
             (folder / "index.html")
             .read_text(encoding="utf-8")
             .replace("{{TOKEN}}", html.escape(tok, quote=True))
             .replace("{{VERSION}}", html.escape(VERSION, quote=True))
-            .replace("{{ROLE}}", html.escape(role, quote=True))
+            .replace("{{ROLE}}", html.escape(shown, quote=True))
             .replace("{{WHO}}", html.escape(name or "team", quote=True))
         )
         for asset in (
             "app.js", "app.css", "live.js", "live.css", "chart.js", "depth.js", "terminal.css",
             "wow_skin.css", "ticker_tape.js", "pro_widgets.js", "cockpit_viz.js", "sim_studio.js", "war_room_viz.js",
             "admin_console.js", "arsenal_viz.js", "venue_hub.js", "predictions_viz.js", "frontier_viz.js",
+            "intel_workbench.js", "frontier_os.css", "edition_studio.js", "alert_triage.js",
         ):   # a new version reaches every browser and phone at once
             try:
                 page = page.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")
@@ -1062,18 +1230,6 @@ def main(argv=None) -> int:
                     D.note_error("warm", e)
                 _t.sleep(15)
         threading.Thread(target=warm, daemon=True, name="warm").start()
-        def warm_research():                             # pre-warm deterministic Wave 10-21 arsenal, options, predictions, venue hub & v20 suites once on boot
-            for name, fn in (
-                ("arsenal", lambda: A2.arsenal(D.ROOT)),
-                ("options", lambda: A2.options_surface(D.ROOT)),
-                ("predictions", lambda: A2.predictions(D.ROOT)),
-                ("venue_connectivity", lambda: A2.venue_connectivity(D.ROOT)),
-                ("frontier_v20_suites", lambda: A2.warm_frontier_v20_suites(D.ROOT)),
-            ):
-                try:
-                    fn()
-                except BaseException as e:
-                    D.note_error(f"warm:{name}", e)
         threading.Thread(target=warm_research, daemon=True, name="warm-research").start()
     C.audit({"action": "app.start", "ok": True, "port": a.port, "pid": os.getpid()})
     print(f"APEX Control Center on http://127.0.0.1:{a.port}  (Ctrl+C to stop)", flush=True)
