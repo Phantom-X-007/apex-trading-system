@@ -144,7 +144,8 @@ HL_RAIL = "apex/live/hl_core_exec.py + apex/live/stack_exec.py"
 HL_RAIL_STATUS = "STACK_OMNI_TESTNET_PAPER_ONLY_NOT_IN_MAINNET_RUNNERS"
 
 _HL_NATIVE_UNBLOCKS = (
-    "Owner sign-off flipping the 12 DR-required switches in apex/live/oms_switches.py (protected Lane B file; 0/21 ON today)",
+    # The 12 DR-required OMS switches are ON since the owner's signed launch posture of 2026-12-01 (PR #424): no longer an unblock. The
+    # T6 go/no-go and core_funded_mainnet_track.oms_switches still check them on every build.
     "exch_stops=true, 24h clean testnet soak, fresh dry run (< 24h) and DR1-DR8 PASS",
     "Lane B PR routing live-edge book families into a MAINNET_RUNNERS runner (stack_omni is testnet/paper only)",
     "Owner types ARM MAINNET $30,000 in the app (state/mainnet/ARMED ships absent)",
@@ -1105,7 +1106,9 @@ def _core_mainnet_section(repo_root: Path, state_dir: Path, now_ms: int) -> dict
         "arm_mainnet_owner_checklist": [
             "Fund the APEX unified-mode HL account (three-plane isolation: never the Intafaced builder address)",
             "Approve an HL API agent wallet (agent can trade, cannot withdraw)",
-            "Sign off the 12 DR-required OMS switches (Lane B PR)",
+            ("Sign off the 12 DR-required OMS switches (Lane B PR)"
+             if sum(1 for s in DR_REQUIRED_SWITCHES if switches.get(s) is True) < len(DR_REQUIRED_SWITCHES) else
+             "Done: the 12 DR-required OMS switches ship ON in the owner's signed launch posture (2026-12-01, PR #424)"),
             "Set exch_stops=true and confirm resting exchange stops on testnet",
             "Align runner: testnet soak runner == mainnet config runner (stack_core)",
             "24h clean testnet soak",
