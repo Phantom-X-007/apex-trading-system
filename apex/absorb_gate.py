@@ -32,6 +32,7 @@ from .backtest.metrics import sharpe
 from .broad import eligible, load_universe, sleeves
 from .hl_absorb import PAST, PAST_MIN, TOP, absorption
 from .hl_multi import DEV_END, DEV_START, HOLD_END, HOLD_START, _net
+from .hl_supply import timing_weights
 from .validation.holdout import open_once
 
 PAPER_SHADOW_ONLY: bool = True
@@ -316,6 +317,123 @@ def run_fresh(
     rep["report"] = str(_write_json_atomic(Path(reports) / f"{FRESH_NAME}_{t_stamp}.json", rep))
     print(f"{FRESH_NAME} forward ({first_day}..{last_day}): {json.dumps(rep['forward'])}", flush=True)
     return rep
+
+
+# ------------------------------------------------------------------------------------------------ Wave 45-C: fresh opposite entrypoint
+# Additive. The owner's directive of 2026-11-28 lifted cluster 209's "opposite is not tried" line (14C row C `absorb_low` / `absorb_gate`: "lift the lock by
+# owner directive; register the gate as a new trial with fresh data only"). `evaluate_absorb_gate_fresh_opposite` reads the lifted rule on FRESH data only:
+# it scores nothing before 2026-11-28, refuses a scoring window that starts earlier, refuses a window with no fresh bar, and reads earlier bars only as the
+# trailing history the 365-day percentile needs (or refuses them outright under history_policy="REFUSE"). Two arms: the registered gate (ts_trend with its
+# shorts zeroed while absorption is high and the market fell: unchanged) and the plain opposite of `absorb_low`: long BTC and ETH on a day whose absorption
+# share is NOT below the median of the 365 days before it (docs/pending/absorb_gate_inv209_fresh.md says that arm needs its own page, so it is reported
+# as an unregistered research read and never as a pass). Research only: no order, no network, promotion_claim NONE. Nothing above this line changes.
+OPPOSITE_NAME = "absorb_gate_fresh_opposite"
+OPPOSITE_SCHEMA = "apex.absorb_gate_fresh_opposite.v1"
+LIFT_START = "2026-11-28"          # the directive's date: no scored timestamp may be earlier
+OPPOSITE_SEED = 20261128
+OPPOSITE_MIN_DAYS = 30             # fewer scored days than this is TOO_FEW_DAYS and never a pass
+HISTORY_POLICIES = ("TRAILING_ONLY", "REFUSE")
+
+
+def opposite_on(share: pd.Series) -> pd.Series:
+    """The plain opposite of absorb_on: in the market when today's share is NOT below the median of the 365 days before today (at least 180 of them).
+    Off when either is missing (fail closed): `~absorb_on` would switch ON exactly when history is missing, which this does not."""
+    past = share.shift(1).rolling(PAST, min_periods=PAST_MIN).median()
+    return ((share >= past) & past.notna() & share.notna()).astype(bool)
+
+
+def opposite_prefix_sha256(P: pd.DataFrame, Q: pd.DataFrame, cutoff: pd.Timestamp) -> str:
+    """Deterministic SHA-256 of the causal share and the opposite timer through `cutoff`."""
+    elig = eligible(P, Q, TOP)[0]
+    share = absorption(np.log(P).diff(), elig)
+    on = opposite_on(share).loc[:cutoff]
+    s = share.loc[:cutoff]
+    rows = [{"d": str(ts.date()), "o": bool(on.loc[ts]), "s": None if pd.isna(s.loc[ts]) else round(float(s.loc[ts]), 12)} for ts in on.index]
+    return hashlib.sha256(json.dumps({"cutoff": str(pd.Timestamp(cutoff).date()), "rows": rows}, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def verify_opposite_causality(P: pd.DataFrame, Q: pd.DataFrame, cutoff: pd.Timestamp, seed: int = OPPOSITE_SEED) -> dict:
+    """The opposite timer through `cutoff` is bit-for-bit invariant to shuffling OR truncating bars after it."""
+    cut = pd.Timestamp(cutoff)
+    h0 = opposite_prefix_sha256(P, Q, cut)
+    fut = np.flatnonzero(P.index > cut)
+    P2, Q2 = P.copy(), Q.copy()
+    if len(fut) > 1:
+        perm = np.random.default_rng(seed).permutation(fut)
+        P2.iloc[fut] = P.iloc[perm].to_numpy()
+        Q2.iloc[fut] = Q.iloc[perm].to_numpy()
+    elif len(fut) == 1:
+        P2.iloc[fut] = P.iloc[fut] * 1.5
+        Q2.iloc[fut] = Q.iloc[fut] * 2.0
+    h1 = opposite_prefix_sha256(P2, Q2, cut)
+    h2 = opposite_prefix_sha256(P.loc[:cut], Q.loc[:cut], cut)
+    return {"cutoff": str(cut.date()), "future_days": int(len(fut)), "prefix_sha256": h0, "after_future_shuffle": h1, "after_future_truncate": h2,
+            "prefix_equal": bool(h0 == h1 == h2), "vacuous": bool(len(fut) == 0)}
+
+
+def _sr(r: pd.Series) -> Optional[float]:
+    r = r.dropna()
+    if len(r) < 3 or not float(r.std()) > 0:
+        return None
+    return float(sharpe(r, 365))
+
+
+def evaluate_absorb_gate_fresh_opposite(P: pd.DataFrame, Q: pd.DataFrame, F: pd.DataFrame, *, score_from: str = LIFT_START, history_policy: str = "TRAILING_ONLY",
+                                        draws: int = DRAWS, seed: int = OPPOSITE_SEED, min_spells: int = FRESH_MIN_SPELLS, min_days: int = OPPOSITE_MIN_DAYS) -> dict:
+    """Score the lifted rule on fresh bars (>= 2026-11-28) only. Raises ValueError (fail closed) when `score_from` is before the lift, when the window
+    holds no fresh bar, or, under history_policy="REFUSE", when any bar is earlier than the lift. Nothing is promoted: `promotion_claim` is always NONE."""
+    start, floor = pd.Timestamp(score_from), pd.Timestamp(LIFT_START)
+    if start < floor:
+        raise ValueError(f"REFUSED: scoring may not start before the owner's lift {LIFT_START}, got {score_from!r}; in-sample timestamps are forbidden")
+    if history_policy not in HISTORY_POLICIES:
+        raise ValueError(f"REFUSED: history_policy must be one of {HISTORY_POLICIES}")
+    pre = int((P.index < start).sum())
+    if history_policy == "REFUSE" and (P.index < floor).any():
+        raise ValueError("REFUSED: pre-lift bars are present and history_policy is REFUSE")
+    fresh = P.index[P.index >= start]
+    if len(fresh) == 0:
+        raise ValueError(f"REFUSED: zero fresh bars >= {score_from}; nothing before the lift is ever scored")
+    a, b = str(fresh.min().date()), str(fresh.max().date())
+
+    Bk = books(P, Q, F)                                           # computed on history + fresh, causal; only [a, b] is scored below
+    ev = evaluate(Bk, P, Q, F, (a, b), seed=seed, draws=draws)
+    ok_bar, gate_status = passes_fresh(ev["sharpe"], ev["ts_trend_sharpe"], ev["max_dd"], ev["ts_trend_max_dd"], ev["max_dd_at_ts_trend_vol"],
+                                       ev["late_sharpe"], ev["double_cost_sharpe"], ev["control_p95"], ev["spells"], min_spells=min_spells)
+    n_days = int(len(fresh))
+    if n_days < min_days:
+        ok_bar, gate_status = False, "TOO_FEW_DAYS"
+
+    share = Bk["share"]
+    opp = opposite_on(share)
+    always = pd.Series(True, index=P.index)
+    cut_r = lambda r: r.loc[a:b]
+    opp_r = cut_r(_net(timing_weights(opp, P), P, Q, F)[0])
+    base_r = cut_r(_net(timing_weights(always, P), P, Q, F)[0])
+    late_r = cut_r(_net(timing_weights(opp, P, delay=1), P, Q, F)[0])
+    dbl_r = cut_r(_net(timing_weights(opp, P), P, Q, F, 2.0)[0])
+    rng = np.random.default_rng(seed + 1)
+    ctrl = [s for s in (_sr(cut_r(_net(timing_weights(spells_like(opp, a, b, rng), P), P, Q, F)[0])) for _ in range(draws)) if s is not None]
+    q95 = float(np.quantile(ctrl, CONTROL_Q)) if ctrl else None
+    sr_o, sr_b, sr_l, sr_d = _sr(opp_r), _sr(base_r), _sr(late_r), _sr(dbl_r)
+    on_fresh = opp.loc[a:b]
+    spells_o = int((on_fresh & ~on_fresh.shift(1, fill_value=False)).sum())
+    opp_status = ("TOO_FEW_DAYS" if n_days < min_days else "TOO_FEW_SPELLS" if spells_o < min_spells else
+                  "RESEARCH_READ_ONLY_NEEDS_OWN_REGISTRATION_PAGE")
+    cut = P.index[len(P) - 1 - max(1, n_days // 2)]
+    causality = {"gate": verify_gate_causality(P, Q, cut, seed=seed), "opposite": verify_opposite_causality(P, Q, cut, seed=seed)}
+    causality["proof_passed"] = bool(causality["gate"]["prefix_equal"] and causality["opposite"]["prefix_equal"]
+                                     and causality["gate"]["future_days_shuffled"] > 0 and not causality["opposite"]["vacuous"])
+    return {
+        "schema": OPPOSITE_SCHEMA, "name": OPPOSITE_NAME, "registration": FRESH_REGISTRATION, "lift_start": LIFT_START,
+        "paper_shadow_only": PAPER_SHADOW_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE, "execution_mode": EXECUTION_MODE, "promotion_claim": "NONE",
+        "history_policy": history_policy, "scored_from": a, "scored_to": b, "scored_days": n_days, "history_only_bars": pre,
+        "gate": {**ev, "status": gate_status if causality["proof_passed"] else "CAUSALITY_FAIL", "pass": bool(ok_bar and causality["proof_passed"])},
+        "opposite_timer": {"sharpe": None if sr_o is None else round(sr_o, 3), "always_on_sharpe": None if sr_b is None else round(sr_b, 3),
+                           "late_sharpe": None if sr_l is None else round(sr_l, 3), "double_cost_sharpe": None if sr_d is None else round(sr_d, 3),
+                           "control_p95": None if q95 is None else round(q95, 3), "control_draws": len(ctrl), "spells": spells_o, "days_on": int(on_fresh.sum()),
+                           "status": opp_status, "pass": False},
+        "causality": causality,
+    }
 
 
 # ------------------------------------------------------------------------------------------------ the run

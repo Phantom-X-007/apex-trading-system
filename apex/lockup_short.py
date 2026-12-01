@@ -324,5 +324,147 @@ def main(argv: Optional[List[str]] = None) -> int:
     return 0
 
 
+
+# ------------------------------------------------------------------------------------------------ Wave 45-C: widened unlock x G2 entrypoint
+# Additive (14C row D `lockup_short`: "widen the definition (all major unlocks) and feed it from G2's team-wallet tracker (M10/H9)"). The module above shorts
+# xyz stocks into IPO lockup expiries and has no events; this entrypoint takes the CRYPTO scheduled unlocks instead: every unlock of 1.0 % or more of the
+# circulating supply, optionally confirmed by G2 team/VC-wallet inflow to exchanges. It is a pure function over the tables it is given: no file, no clock, no
+# network. Nothing above this line changes. promotion_claim is always NONE.
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
+WIDE_SCHEMA = "apex.lockup_short_widened_g2.v1"
+WIDE_MIN_PCT = 1.0                 # percent of circulating supply
+WIDE_LEAD_DAYS, WIDE_EXIT_LAG = 7, 1
+WIDE_SIDE_BP = 6.5                 # 4.5 bp taker + 2 bp slippage, a side
+WIDE_BORROW_BP_DAY = 2.0
+WIDE_G2_MIN_USD = 500_000.0
+WIDE_G2_WINDOW_DAYS = 30
+WIDE_MIN_EVENTS = 30
+WIDE_DRAWS, WIDE_SEED = 200, 296_001
+
+
+def _wide_event_table(unlocks: pd.DataFrame) -> pd.DataFrame:
+    need = {"coin", "unlock_ts", "pct_circulating"}
+    if not need <= set(unlocks.columns):
+        raise ValueError(f"REFUSED: unlock table needs columns {sorted(need)}")
+    t = unlocks.copy()
+    t["unlock_ts"] = pd.to_datetime(t["unlock_ts"])
+    t["pct_circulating"] = pd.to_numeric(t["pct_circulating"], errors="raise")
+    if not np.isfinite(t["pct_circulating"].to_numpy(dtype=float)).all():
+        raise ValueError("REFUSED: non-finite pct_circulating")
+    if "published_ts" not in t:
+        t["published_ts"] = pd.NaT
+    t["published_ts"] = pd.to_datetime(t["published_ts"])
+    return t.sort_values(["unlock_ts", "coin"], kind="mergesort").reset_index(drop=True)
+
+
+def widened_unlock_decisions(unlocks: pd.DataFrame, g2: Optional[pd.DataFrame] = None, *, min_pct: float = WIDE_MIN_PCT, leaky_px: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """One row per major unlock: decision at the close of T - 7 days, strictly after the schedule's publication and after any G2 observation it uses.
+    `g2` has coin, observed_ts, inflow_usd; a G2 row confirms only when observed strictly before the decision, within 30 days, at 500k USD or more.
+    `leaky_px` (a daily close frame) makes the side come from the 120 days AFTER the decision: the negative control the proof must catch."""
+    t = _wide_event_table(unlocks)
+    t = t[t["pct_circulating"] >= min_pct].reset_index(drop=True)
+    rows = []
+    for r in t.itertuples(index=False):
+        dec = pd.Timestamp(r.unlock_ts).normalize() - pd.Timedelta(days=WIDE_LEAD_DAYS) + pd.Timedelta(days=1)      # close of the T-7 bar
+        if pd.notna(r.published_ts) and not dec > pd.Timestamp(r.published_ts):
+            continue                                                       # the schedule was not public yet: no decision (zero lookahead)
+        confirmed: Optional[bool] = None
+        if g2 is not None and len(g2):
+            gg = g2[(g2["coin"] == r.coin) & (pd.to_datetime(g2["observed_ts"]) < dec) & (pd.to_datetime(g2["observed_ts"]) >= dec - pd.Timedelta(days=WIDE_G2_WINDOW_DAYS))]
+            confirmed = bool(len(gg) and float(gg["inflow_usd"].astype(float).max()) >= WIDE_G2_MIN_USD)
+        side = -1
+        if leaky_px is not None and r.coin in leaky_px:
+            c0, c1 = leaky_px[r.coin].get(dec - pd.Timedelta(days=1)), leaky_px[r.coin].get(dec - pd.Timedelta(days=1) + pd.Timedelta(days=120))
+            side = 1 if (c0 is not None and c1 is not None and c1 > c0) else -1
+        rows.append({"coin": r.coin, "unlock_ts": pd.Timestamp(r.unlock_ts), "pct": float(r.pct_circulating), "decision_ts": dec, "side": side,
+                     "g2_confirmed": confirmed, "schedule_vintage_verified": bool(pd.notna(r.published_ts))})
+    return pd.DataFrame(rows, columns=["coin", "unlock_ts", "pct", "decision_ts", "side", "g2_confirmed", "schedule_vintage_verified"])
+
+
+def _wide_net(px: pd.DataFrame, dec: pd.DataFrame, cost_mult: float = 1.0, delay: int = 0, shift: pd.Series | None = None) -> pd.DataFrame:
+    out = []
+    for i, r in enumerate(dec.itertuples(index=False)):
+        if r.coin not in px:
+            continue
+        sh = 0 if shift is None else int(shift.iloc[i])
+        e = r.decision_ts - pd.Timedelta(days=1) + pd.Timedelta(days=delay - sh)
+        z = pd.Timestamp(r.unlock_ts).normalize() + pd.Timedelta(days=WIDE_EXIT_LAG + delay - sh)
+        c0, c1 = px[r.coin].get(e), px[r.coin].get(z)
+        if c0 is None or c1 is None or not (np.isfinite(c0) and np.isfinite(c1) and c0 > 0 and c1 > 0):
+            continue
+        days = (z - e).days
+        net = r.side * (c1 / c0 - 1.0) - 2 * WIDE_SIDE_BP * 1e-4 * cost_mult - (WIDE_BORROW_BP_DAY * 1e-4 * days if r.side < 0 else 0.0)
+        out.append({"coin": r.coin, "unlock_ts": r.unlock_ts, "g2_confirmed": r.g2_confirmed, "net": float(net)})
+    return pd.DataFrame(out, columns=["coin", "unlock_ts", "g2_confirmed", "net"])
+
+
+def _wide_arm(px: pd.DataFrame, dec: pd.DataFrame, draws: int, seed: int) -> dict:
+    n_dec = int(len(dec))
+    rows = _wide_net(px, dec)
+    if not len(rows):
+        return {"decisions": n_dec, "events": 0, "status": "NO_EVENTS"}
+    x = rows["net"].to_numpy(dtype=float)
+    t = float(x.mean() / (x.std(ddof=1) / math.sqrt(len(x)))) if len(x) > 2 and x.std(ddof=1) > 0 else None
+    rng = np.random.default_rng(seed)
+    means = []
+    for _ in range(draws):
+        m = _wide_net(px, dec, shift=pd.Series(rng.integers(20, 61, len(dec))))
+        if len(m):
+            means.append(float(m["net"].mean()))
+    p = (1.0 + sum(1 for v in means if v >= x.mean())) / (1.0 + len(means)) if means else None
+    late, dbl = _wide_net(px, dec, delay=1), _wide_net(px, dec, cost_mult=2.0)
+    ok = bool(len(x) >= WIDE_MIN_EVENTS and x.mean() > 0 and t is not None and t >= 1.5 and len(late) and late["net"].mean() > 0
+              and len(dbl) and dbl["net"].mean() > 0 and p is not None and p <= 0.05)
+    return {"decisions": n_dec, "events": int(len(x)), "mean_net_bp": round(float(x.mean()) * 1e4, 2), "t": None if t is None else round(t, 3),
+            "hit_rate": round(float((x > 0).mean()), 3), "late_mean_net_bp": round(float(late["net"].mean()) * 1e4, 2) if len(late) else None,
+            "double_cost_mean_net_bp": round(float(dbl["net"].mean()) * 1e4, 2) if len(dbl) else None, "control_p": None if p is None else round(p, 4),
+            "control_draws": len(means), "status": "PASS_BAR_CANDIDATE" if ok else ("TOO_FEW_EVENTS" if len(x) < WIDE_MIN_EVENTS else "FAILS_BAR"), "pass": ok}
+
+
+def _wide_digest(dec: pd.DataFrame, cut: pd.Timestamp) -> str:
+    d = dec[dec["decision_ts"] <= cut]
+    rows = [[r.coin, str(r.unlock_ts), str(r.decision_ts), int(r.side), r.g2_confirmed, round(r.pct, 9)] for r in d.itertuples(index=False)]
+    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def evaluate_widened_unlock_g2_short(unlocks: pd.DataFrame, px: pd.DataFrame, g2: Optional[pd.DataFrame] = None, *, min_pct: float = WIDE_MIN_PCT,
+                                     draws: int = WIDE_DRAWS, seed: int = WIDE_SEED, cut: Optional[pd.Timestamp] = None) -> dict:
+    """Every scheduled unlock of `min_pct` percent of circulating supply or more (default 1.0), short from T-7 to T+1, with and without G2 confirmation.
+    `px` is a daily close frame (index = bar label, columns = coins). Returns both arms, a random-date control, 1-bar-late and 2x-cost stress, and a
+    prefix_sha256 proof (random prices, schedule rows and G2 rows after the cut leave every earlier decision identical; the leaky variant must change)."""
+    dec = widened_unlock_decisions(unlocks, g2, min_pct=min_pct)
+    confirmed = dec[[bool(v) if v is not None else False for v in dec["g2_confirmed"]]]
+    arms = {"ALL_MAJOR_UNLOCKS": _wide_arm(px, dec, draws, seed), "G2_CONFIRMED": _wide_arm(px, confirmed, draws, seed + 1)}
+    if g2 is None or not len(g2):
+        arms["G2_CONFIRMED"] = {"decisions": 0, "events": 0, "status": "NO_HISTORY", "pass": False}
+    if cut is None:
+        cut = pd.Timestamp(dec["decision_ts"].sort_values().iloc[len(dec) // 2]) if len(dec) else pd.Timestamp(px.index[len(px) // 2])
+    cut = pd.Timestamp(cut)
+    rng = np.random.default_rng(seed + 2)
+    px2 = px.copy()
+    m = px2.index > cut
+    px2.loc[m] = px2.loc[m].to_numpy(dtype=float) * rng.uniform(0.5, 2.0, px2.loc[m].shape)
+    u2 = _wide_event_table(unlocks)
+    later = u2["unlock_ts"] > cut + pd.Timedelta(days=WIDE_LEAD_DAYS + 1)
+    u2.loc[later, "pct_circulating"] = rng.uniform(0.2, 9.0, int(later.sum()))
+    u2.loc[later, "unlock_ts"] = u2.loc[later, "unlock_ts"] + pd.to_timedelta(rng.integers(-3, 4, int(later.sum())), unit="D")
+    g2b = None
+    if g2 is not None and len(g2):
+        g2b = g2.copy()
+        g2b["observed_ts"] = pd.to_datetime(g2b["observed_ts"])
+        late = g2b["observed_ts"] > cut
+        g2b.loc[late, "inflow_usd"] = rng.uniform(0.0, 5e6, int(late.sum()))
+    h0 = _wide_digest(dec, cut)
+    h1 = _wide_digest(widened_unlock_decisions(u2, g2b, min_pct=min_pct), cut)
+    l0 = _wide_digest(widened_unlock_decisions(unlocks, g2, min_pct=min_pct, leaky_px=px), cut)
+    l1 = _wide_digest(widened_unlock_decisions(u2, g2b, min_pct=min_pct, leaky_px=px2), cut)
+    n_prefix = int((dec["decision_ts"] <= cut).sum())
+    return {"schema": WIDE_SCHEMA, "paper_shadow_only": PAPER_SHADOW_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE, "promotion_claim": "NONE",
+            "min_pct_circulating": min_pct, "schedule_vintage_verified": int(dec["schedule_vintage_verified"].sum()) if len(dec) else 0, "arms": arms,
+            "causality": {"cut": str(cut), "prefix_sha256": h0, "prefix_equal": bool(h0 == h1), "negative_control_caught": bool(l0 != l1), "decisions_in_prefix": n_prefix,
+                          "vacuous": n_prefix == 0, "proof_passed": bool(h0 == h1 and l0 != l1 and n_prefix > 0)}}
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -27,6 +27,7 @@ python -m apex.lead_lag
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from concurrent.futures import ProcessPoolExecutor
@@ -211,6 +212,153 @@ def write_md(r: dict, path: Path) -> None:
     for g in r["info_all_variants_held"]:
         L.append(f"| {g['k']:.0f} | {g['hold']} | {g['period']} | {g['sharpe']:+.2f} | {g['gross']['sharpe']:+.2f} | {g['annual_pct']:+.2f} |")
     path.write_text("\n".join(L) + "\n", encoding="utf-8")
+
+
+
+# ------------------------------------------------------------------------------------------------ Wave 45-C: maker / VIP-maker entrypoint
+# Additive (14C row C `lead_lag` C243: "maker-only alt entries on a BTC move, or trade it on the venue with the lowest fees"). apex.lead_lag_maker_study re-costs the
+# chosen variant at maker fees but fills every resting order at the next open, which its own docstring calls an UPPER BOUND. `evaluate_lead_lag_maker_vip` adds the
+# missing conservative passive fill model before C243 is retired: a resting order placed at bar i's open fills ONLY when the bar trades through it (a buy needs
+# close < open, a sell needs close > open: the move against us that a real resting order must absorb, which is adverse selection), all-or-none; an unfilled order
+# changes nothing and is re-sent next bar. Two fee scenarios: the Hyperliquid base-tier maker 1.5 bp a side and the VIP maker 0.0 bp a side. The signal, sizing, hold
+# and replacement rule are `features`, `trigger_hours` and `book_weights` above, unchanged. Pure function over frames: no file, no clock, no network. Nothing above
+# this line changes. promotion_claim is always NONE.
+MAKER_SCHEMA = "apex.lead_lag_maker_vip.v1"
+MAKER_SCENARIOS = (("maker_1p5bp", 1.5), ("vip_maker_0bp", 0.0))
+MAKER_BAR_SHARPE, MAKER_DRAWS, MAKER_SEED = 0.75, 50, 243_450
+MAKER_FILL = "TRADE_THROUGH_CLOSE_VS_OPEN_ALL_OR_NONE"
+
+
+def passive_held(W: pd.DataFrame, opn: pd.DataFrame, close: pd.DataFrame) -> tuple:
+    """(effective held weights, order attempts, order fills). Row i is in force during bar i; the target is W's row i-1, ordered at open i."""
+    cols = list(W.columns)
+    T = W.shift(1).fillna(0.0).to_numpy(dtype=float)
+    o, c = opn[cols].to_numpy(dtype=float), close[cols].to_numpy(dtype=float)
+    eff = np.zeros_like(T)
+    attempts = fills = 0
+    for i in range(len(T)):
+        prev = eff[i - 1] if i else np.zeros(T.shape[1])
+        delta = T[i] - prev
+        buy, sell = delta > 1e-15, delta < -1e-15
+        ok = (buy & (c[i] < o[i])) | (sell & (c[i] > o[i]))
+        eff[i] = np.where(buy | sell, np.where(ok, T[i], prev), prev)
+        attempts += int((buy | sell).sum())
+        fills += int(ok.sum())
+    return pd.DataFrame(eff, index=W.index, columns=cols), attempts, fills
+
+
+def _daily_from_held(held: pd.DataFrame, opn: pd.DataFrame, side_bp: float, rates: Optional[dict]) -> pd.Series:
+    """daily_pnl's arithmetic on a held-weight frame (already the weights in force): open-to-open return, turnover cost, funding at each settlement."""
+    o = opn[held.columns]
+    ret = (o.shift(-1) / o - 1).fillna(0.0)
+    turn = held.diff().abs()
+    turn.iloc[0] = held.iloc[0].abs()
+    pnl = (held * ret).sum(axis=1) - turn.sum(axis=1) * side_bp * 1e-4
+    out = pnl.groupby(pnl.index.floor("D")).sum()
+    if rates:
+        for c_, rate in rates.items():
+            if c_ not in held.columns or not len(rate):
+                continue
+            r = rate[(rate.index >= held.index[0]) & (rate.index <= held.index[-1])]
+            at = held[c_].reindex(r.index - pd.Timedelta(milliseconds=1), method="ffill").fillna(0.0).to_numpy()
+            f = pd.Series(-at * r.to_numpy(), index=r.index)
+            out = out.add(f.groupby(f.index.floor("D")).sum(), fill_value=0.0)
+    return out
+
+
+def _maker_sharpe(x: pd.Series) -> Optional[float]:
+    x = x.dropna()
+    return float(sl.sharpe(x)) if len(x) > 3 and float(x.std()) > 0 else None
+
+
+def _maker_scores(W: pd.DataFrame, close: pd.DataFrame, opn: pd.DataFrame, rates: Optional[dict], bp: float) -> tuple:
+    eff, attempts, fills = passive_held(W, opn, close)
+    d = _daily_from_held(eff, opn, bp, rates)
+    return d, eff, attempts, fills
+
+
+def _maker_prefix(W: pd.DataFrame, eff: pd.DataFrame, cut: pd.Timestamp) -> str:
+    h = hashlib.sha256()
+    for f in (W.loc[:cut], eff.loc[:cut]):
+        h.update(np.ascontiguousarray(np.round(f.to_numpy(dtype=float), 12)).tobytes())
+        h.update(str(f.shape).encode("ascii"))
+    return h.hexdigest()
+
+
+def evaluate_lead_lag_maker_vip(close: pd.DataFrame, opn: pd.DataFrame, rates: Optional[dict] = None, *, k: float = 3.0, hold: int = 6, draws: int = MAKER_DRAWS,
+                                seed: int = MAKER_SEED, cut: Optional[pd.Timestamp] = None) -> dict:
+    """C243's chosen BTC -> alt lead-lag (k = 3, H = 6 by default) costed as RESTING orders under a conservative passive fill model, at the 1.5 bp base maker
+    and the 0.0 bp VIP maker, beside the taker (4.5 bp, instant fill) and gross (0 bp, instant fill) readings. `close` and `opn` are hourly frames with a "BTC"
+    column; `rates` is the optional {coin: funding series}. Returns Sharpe, fill ratios, one-bar-late and double-fee stress, a random-trigger control, a
+    prefix_sha256 proof with its leaky negative control, and a retire/keep verdict (KEEP only when a maker scenario clears the bar AND the control)."""
+    for name, f in (("close", close), ("opn", opn)):
+        if "BTC" not in f.columns:
+            raise ValueError(f"REFUSED: {name} needs a BTC column")
+        if np.isinf(f.to_numpy(dtype=float)).any() or (f.to_numpy(dtype=float) <= 0).any():
+            raise ValueError(f"REFUSED: {name} holds a non-positive or infinite price")
+    b, sd_prev, w = features(close)
+    trig = trigger_hours(b, sd_prev, k)
+    W = book_weights(trig, w, hold)
+    first = close.index.min().floor("D")
+    days = pd.date_range(first, opn.index.max().floor("D"), freq="D")
+
+    def score(Wx: pd.DataFrame, bp: float) -> tuple:
+        d, eff, att, fil = _maker_scores(Wx, close, opn, rates, bp)
+        return d.reindex(days, fill_value=0.0), eff, att, fil
+
+    taker = daily_pnl(W, opn, SIDE_BP, rates).reindex(days, fill_value=0.0)
+    gross = daily_pnl(W, opn, 0.0, None).reindex(days, fill_value=0.0)
+    out_s: dict = {}
+    for name, bp in MAKER_SCENARIOS:
+        d0, eff, att, fil = score(W, bp)
+        d_late, _, _, _ = score(W.shift(1).fillna(0.0), bp)
+        d_dbl, _, _, _ = score(W, 2.0 * bp if bp > 0 else 3.0)
+        rng = np.random.default_rng(seed)
+        ok = (sd_prev.notna()).to_numpy()
+        pool = np.flatnonzero(ok)
+        ctrl = []
+        n_trig = int(trig.sum())
+        for _ in range(draws):
+            tr = np.zeros(len(b), dtype=bool)
+            if len(pool) and n_trig:
+                tr[rng.choice(pool, size=min(n_trig, len(pool)), replace=False)] = True
+            dc, _, _, _ = score(book_weights(tr, w, hold), bp)
+            s = _maker_sharpe(dc)
+            if s is not None:
+                ctrl.append(s)
+        sh = _maker_sharpe(d0)
+        q95 = float(np.percentile(ctrl, 95)) if ctrl else None
+        tgt = float(W.shift(1).abs().sum().sum())
+        out_s[name] = {"side_bp": bp, "sharpe": sh, "late_sharpe": _maker_sharpe(d_late), "double_fee_sharpe": _maker_sharpe(d_dbl), "control_p95": q95,
+                       "control_draws": len(ctrl), "fill_ratio": (fil / att) if att else None, "exposure_ratio": float(eff.abs().sum().sum()) / tgt if tgt > 0 else None,
+                       "pass": bool(sh is not None and sh >= MAKER_BAR_SHARPE and q95 is not None and sh > q95
+                                    and (_maker_sharpe(d_late) or 0.0) > 0 and (_maker_sharpe(d_dbl) or 0.0) > 0)}
+    # causality: random data in every price after the cut must not change any weight or effective holding before it
+    if cut is None:
+        cut = close.index[int(len(close) * 0.6)]
+    cut = pd.Timestamp(cut)
+    rng = np.random.default_rng(seed + 7)
+    c2, o2 = close.copy(), opn.copy()
+    m = c2.index > cut
+    for f in (c2, o2):
+        f.loc[m] = f.loc[m].to_numpy(dtype=float) * rng.uniform(0.5, 2.0, f.loc[m].shape)
+    b2, sd2, w2 = features(c2)
+    W2 = book_weights(trigger_hours(b2, sd2, k), w2, hold)
+    eff1, _, _ = passive_held(W, opn, close)
+    eff2, _, _ = passive_held(W2, o2, c2)
+    h0, h1 = _maker_prefix(W, eff1, cut), _maker_prefix(W2, eff2, cut)
+    leak = lambda cl, ww: ww.abs().mul(np.sign(cl.shift(-72) / cl - 1.0).reindex(columns=ww.columns).fillna(1.0))
+    Wl1 = book_weights(trig, leak(close, w), hold)
+    Wl2 = book_weights(trigger_hours(b2, sd2, k), leak(c2, w2), hold)
+    l0, l1 = _maker_prefix(Wl1, eff1, cut), _maker_prefix(Wl2, eff2, cut)
+    n_prefix = int((trig[: int((close.index <= cut).sum())]).sum())
+    passes_any = any(s["pass"] for s in out_s.values())
+    return {"schema": MAKER_SCHEMA, "name": "lead_lag_maker_vip_c243", "paper_shadow_only": True, "live_order_capable": False, "promotion_claim": "NONE",
+            "fill_model": MAKER_FILL, "k": k, "hold": hold, "triggers": int(trig.sum()), "days": int(len(days)),
+            "taker_4p5bp_sharpe": _maker_sharpe(taker), "gross_sharpe": _maker_sharpe(gross), "scenarios": out_s,
+            "causality": {"cut": str(cut), "prefix_sha256": h0, "prefix_equal": bool(h0 == h1), "negative_control_caught": bool(l0 != l1),
+                          "triggers_in_prefix": n_prefix, "vacuous": n_prefix == 0, "proof_passed": bool(h0 == h1 and l0 != l1 and n_prefix > 0)},
+            "verdict": "KEEP_FOR_FORWARD_FILL_MEASUREMENT" if passes_any else "RETIRE_C243"}
 
 
 if __name__ == "__main__":
