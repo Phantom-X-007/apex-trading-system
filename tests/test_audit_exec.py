@@ -14,6 +14,7 @@ import requests
 from apex.live import dynamic
 from apex.live import exch_stops as xs
 from apex.live import mainnet as M
+from apex.live import oms_switches as sw
 from tests.test_mainnet_e2e import ADDR, World, env_ok, ready, world  # noqa: F401  (world is a fixture)
 
 
@@ -68,7 +69,8 @@ def test_e02_one_timed_out_read_does_not_skip_a_flatten(world, monkeypatch, retr
     """Audit E02: a FLATTEN pass first needs every read of readiness and of the watch to succeed. Without a retry one timed-out read
     returns 'held' and the flatten waits 5 minutes. With info_retry on it is asked again; off, the pass holds exactly as before."""
     _armed_with_book(world, monkeypatch)
-    M.set_config({"info_retry": retry})
+    monkeypatch.setattr(sw, "PARTIAL_ACCOUNT_READ", False)   # info_retry alone: with PARTIAL_ACCOUNT_READ (on since the owner's 2026-12-01
+    M.set_config({"info_retry": retry})                       # sign-off) a failed extraAgents read never holds a FLATTEN (test_partial_account_read)
     monkeypatch.setattr(M.time, "sleep", lambda s: None)
     monkeypatch.setattr(M, "_net_down_until", 0.0)
     M.FLATTEN.write_text("x")
@@ -360,10 +362,10 @@ def test_e05_with_the_trail_switch_a_stop_never_moves_away_and_still_follows_a_r
 
 
 # ------------------------------------------------------------------------------------------------ E17 (from the PC's DST seed 3)
-@pytest.mark.xfail(strict=True, reason="E17: _foreign_fills reads only the last FILLS_LOOKBACK_H (6 h) back from now, not from its last "
-                   "successful read; a loop that could not read fills for longer (the PC's 9-11 h nightly outages, E11) never judges a "
-                   "second machine's fills from the gap. Fix: read from the last successful check (kept in foreign_check.json), paged")
+# E17: fixed behind oms_switches.FOREIGN_WATERMARK (reads from the last successful check, paged), on since the owner's 2026-12-01
+# launch sign-off (was xfail(strict=True))
 def test_e17_a_second_machines_fill_inside_a_long_outage_is_still_judged(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "FOREIGN_WATERMARK", True)
     from types import SimpleNamespace
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("APEX_HOST_ID", "pc-host")

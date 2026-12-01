@@ -167,7 +167,7 @@ def test_m1_on_a_young_read_without_the_coin_holds_an_opening_and_lets_a_close_g
 
 
 def test_m1_off_every_order_goes_at_its_planned_mid_as_before(tmp_path, monkeypatch):
-    assert sw.FRESH_MID is False                               # ships off
+    monkeypatch.setattr(sw, "FRESH_MID", False)              # the OFF path (ships on since the owner's 2026-12-01 launch sign-off)
     v, ex, feed, clock = _venue(tmp_path, monkeypatch, {"BTC": 100000.0}, {"BTC": 97000.0})
     clock[0] = 112.0
     assert v.submit(Order("BTC", -1, 0.01, True, 100000.0, "0x1")).ok
@@ -350,8 +350,8 @@ def test_exit_band_the_first_pass_that_is_not_a_flatten_clears_the_record(tmp_pa
     assert not (tmp_path / se.EXIT_BAND).exists()
 
 
-def test_exit_band_off_a_flatten_sends_its_closes_at_half_a_percent_as_before(tmp_path):
-    assert sw.EXIT_BAND is False                                            # ships off
+def test_exit_band_off_a_flatten_sends_its_closes_at_half_a_percent_as_before(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "EXIT_BAND", False)                           # the OFF path (ships on since 2026-12-01)
     v, out = _flatten_passes(tmp_path, [0, 15, 30, 60])
     assert [q for _, q, _ in out] == [30.0] * 4 and all(r is None for _, _, r in out)
 
@@ -413,11 +413,13 @@ def test_funding_stop_rate_is_the_rule_over_the_multiplier_and_never_looser():
         assert se.funding_stop_rate(5.0) == pytest.approx(0.0002) and se.funding_stop_rate(3.0) == pytest.approx(0.001 / 3)
         assert se.funding_stop_rate(0.5) == se.FUNDING_STOP_RATE and se.funding_stop_rate(float("nan")) == se.FUNDING_STOP_RATE
         assert se.funding_stop_rate(None) is None
-    assert se.funding_stop_rate(5.0) is None                                # off
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sw, "FUNDING_STOP_BY_LEVERAGE", False)
+        assert se.funding_stop_rate(5.0) is None                            # off
 
 
-def test_funding_stop_off_at_5x_0_05_percent_is_held_as_before(tmp_path):
-    assert sw.FUNDING_STOP_BY_LEVERAGE is False                             # ships off
+def test_funding_stop_off_at_5x_0_05_percent_is_held_as_before(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "FUNDING_STOP_BY_LEVERAGE", False)            # the OFF path (ships on since 2026-12-01)
     u, _, r2 = _five_x_book(tmp_path, -0.0005)
     assert "funding stop" not in str(r2.get("trigger")) and u.qty()["ETH"] < 0
     assert json.loads((tmp_path / se.FUNDING_STOP).read_text(encoding="utf-8"))["rate"] == se.FUNDING_STOP_RATE

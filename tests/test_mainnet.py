@@ -9,6 +9,7 @@ import pytest
 
 from apex.desk.execution import Order
 from apex.live import mainnet as M
+from apex.live import oms_switches as sw
 
 ADDR = "0x" + "a" * 40
 AGENT = "0x" + "b" * 40
@@ -152,7 +153,9 @@ def test_the_signer_sends_only_orders_and_cancels_and_only_when_armed():
         M.make_exchange(ADDR, "key", factory=lambda cfg: FakeEx(sandbox=True))
 
 
-def test_the_book_is_sized_on_the_cap_and_orders_need_arming_and_margin_room(monkeypatch):
+@pytest.mark.parametrize("include_order", [False, True])        # OMS M2 (MARGIN_INCLUDE_ORDER): on since the owner's 2026-12-01 sign-off
+def test_the_book_is_sized_on_the_cap_and_orders_need_arming_and_margin_room(monkeypatch, include_order):
+    monkeypatch.setattr(sw, "MARGIN_INCLUDE_ORDER", include_order)
     v = M.MainnetVenue(FakeEx(), ADDR, 5000.0, fake_post(equity=12000.0))
     assert v.account()[0] == 5000.0
     v2 = M.MainnetVenue(FakeEx(), ADDR, 5000.0, fake_post(equity=800.0))
@@ -164,7 +167,7 @@ def test_the_book_is_sized_on_the_cap_and_orders_need_arming_and_margin_room(mon
     monkeypatch.setattr(M, "MARGIN_TTL_S", 0.0)      # every order reads the account, as before the readings were shared (next test)
     assert v.submit(o).ok
     monkeypatch.setattr(v, "real_account", lambda: (1000.0, {}, 0.95))
-    f = v.submit(o)
+    f = v.submit(Order("BTC", 1, 0.001, False, 100000.0, "0x4"))      # a new id: 0x1 went above, and a resend is refused as a duplicate
     assert not f.ok and "margin" in f.error
     assert v.submit(Order("BTC", -1, 0.001, True, 100000.0, "0x2")).ok      # a reduction goes regardless
     bad = M.MainnetVenue(FakeEx(resp={"filled": None, "average": None}), ADDR, 5000.0, fake_post())
@@ -175,9 +178,12 @@ def test_the_book_is_sized_on_the_cap_and_orders_need_arming_and_margin_room(mon
     assert not v.submit(o).ok
 
 
-def test_the_margin_reading_is_shared_for_a_few_seconds_and_can_only_run_high(monkeypatch):
+@pytest.mark.parametrize("include_order", [False, True])
+def test_the_margin_reading_is_shared_for_a_few_seconds_and_can_only_run_high(monkeypatch, include_order):
     """Six reads before every opening order made a 70-order first pass take minutes. One reading now serves MARGIN_TTL_S, and each
-    opening order sent since is added at its full value, so the 80 % ceiling is reached early or on time, never late."""
+    opening order sent since is added at its full value, so the 80 % ceiling is reached early or on time, never late. With OMS M2
+    (MARGIN_INCLUDE_ORDER, on since the owner's 2026-12-01 sign-off) the order's own margin counts before it goes: one order earlier."""
+    monkeypatch.setattr(sw, "MARGIN_INCLUDE_ORDER", include_order)
     M._save(M.ARMED, {"at": "now"})
     monkeypatch.setattr(M, "sent_price", lambda ex, sym, mid, side, slippage=None: mid)
     clock = [100.0]
@@ -192,7 +198,11 @@ def test_the_margin_reading_is_shared_for_a_few_seconds_and_can_only_run_high(mo
     assert v.submit(o()).ok and len(reads) == 1 and v._use == pytest.approx(0.50)
     assert v.submit(o()).ok and len(reads) == 1 and v._use == pytest.approx(0.70)       # no second read inside the window
     assert v.submit(Order("BTC", -1, 0.001, True, 100000.0, "0x2")).ok and v._use == pytest.approx(0.70)   # a reduction adds nothing
-    assert v.submit(o()).ok and v._use == pytest.approx(0.90)
+    f = v.submit(o())
+    if include_order:                                                 # 70 % + this order's 20 % passes 80 %: refused before it goes
+        assert not f.ok and "margin" in f.error and len(reads) == 1 and v._use == pytest.approx(0.70)
+    else:                                                             # 70 % is under 80 %: it goes, and counts
+        assert f.ok and v._use == pytest.approx(0.90)
     f = v.submit(o())
     assert not f.ok and "margin" in f.error and len(reads) == 1      # the running figure passed 80 %: refused without waiting for a read
     clock[0] += M.MARGIN_TTL_S                                        # the window over: the exchange's own figure again

@@ -327,7 +327,10 @@ def test_lane_b_modules_have_zero_offline_research_imports_and_defaults_unchange
 
     # Protected live defaults remain untouched
     assert M.MAX_COIN == 0.05 and M.MAINNET_CORE_CARRY_MULT == 3.0 and se.CORE_CARRY_MULT == 5.0
-    assert not any(getattr(sw, k) is True for k in dir(sw) if k.isupper() and isinstance(getattr(sw, k), bool))
+    # OMS switches: exactly the owner's 2026-12-01 launch posture, 19 of 21 ON, nothing else changed
+    off = {k for k in dir(sw) if k.isupper() and isinstance(getattr(sw, k), bool) and getattr(sw, k) is False}
+    on = {k for k in dir(sw) if k.isupper() and isinstance(getattr(sw, k), bool) and getattr(sw, k) is True}
+    assert off == {"STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"} and len(on) == 19
 
 
 # --------------------------------------------------------------------------- 6. Cross-Model Lane B Review Regressions (Findings 1-5)

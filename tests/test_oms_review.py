@@ -1,8 +1,10 @@
 """The OMS review of 2026-11-20 (docs/OMS_REVIEW_2026-11-20.md): one test per finding, fakes only, no network.
 
-H1 and H2 are fixed and their tests pass. Every other finding is left for the owner or for the agent that owns the file, and its test is
-marked xfail(strict=True): it fails today, shows the failure scenario, and turns into an error the day the fix lands, so it is then
-un-marked rather than forgotten. Each xfail names the finding and the minimal fix the document gives."""
+H1 and H2 are fixed and their tests pass. M2, M7, L3, M5, L1, L7 and M6 are fixed behind their apex/live/oms_switches.py switches, ON
+since the owner's launch sign-off of 2026-12-01: their tests pin the switch on and pass. Every other finding is left for the owner or for
+the agent that owns the file, and its test is marked xfail(strict=True): it fails today, shows the failure scenario, and turns into an
+error the day the fix lands, so it is then un-marked rather than forgotten. Each xfail names the finding and the minimal fix the
+document gives."""
 from __future__ import annotations
 
 import json
@@ -17,6 +19,7 @@ from apex import fsutil
 from apex.desk.execution import (MAX_SLIPPAGE, Executioner, Fill, Order, PaperVenue, Venue, is_venue_skip, read_book)
 from apex.desk.risk import RiskDecision
 from apex.live import hl_core_exec as hx
+from apex.live import oms_switches as sw
 from apex.live import order_gate as og
 
 NOW = pd.Timestamp("2026-11-06 01:00:00")
@@ -225,18 +228,18 @@ def mn(tmp_path, monkeypatch):
     return M
 
 
-@pytest.mark.xfail(strict=True, reason="OMS M2: the margin ceiling is compared before the order's own margin is added (fix in "
-                                       "docs/pending/oms_fixes.md: refuse when use + this order's margin passes MARGIN_MAX)")
+# OMS M2: fixed behind oms_switches.MARGIN_INCLUDE_ORDER, on since the owner's 2026-12-01 launch sign-off (was xfail(strict=True))
 def test_m2_an_opening_order_cannot_take_real_margin_past_the_ceiling(mn, monkeypatch):
+    monkeypatch.setattr(sw, "MARGIN_INCLUDE_ORDER", True)
     v = mn.MainnetVenue(FakeEx(), ADDR, 5000.0, _post)
     monkeypatch.setattr(v, "real_account", lambda: (1000.0, {}, 0.79))
     f = v.submit(Order("BTC", 1, 0.002, False, 100000.0, "0x1"))          # $200 at 1x on $1,000: 0.79 -> 0.99
     assert not f.ok and "margin" in f.error
 
 
-@pytest.mark.xfail(strict=True, reason="OMS M7: an opening the venue's rounding takes under $10 is refused as 'below venue minimum 10', "
-                                       "which is not a venue skip, so it counts as a failed order (fix: answer with execution.VENUE_SKIP)")
+# OMS M7: fixed behind oms_switches.SUBMIN_VENUE_SKIP, on since the owner's 2026-12-01 launch sign-off (was xfail(strict=True))
 def test_m7_an_opening_under_the_minimum_after_rounding_is_a_venue_skip_not_a_failure(mn, monkeypatch):
+    monkeypatch.setattr(sw, "SUBMIN_VENUE_SKIP", True)
     v = mn.MainnetVenue(FakeEx(step=0.00003), ADDR, 5000.0, _post)         # a $3 size step: $10.40 planned rounds to 0.00009 BTC, $9
     monkeypatch.setattr(v, "real_account", lambda: (1000.0, {}, 0.10))
     f = v.submit(Order("BTC", 1, 0.000104, False, 100000.0, "0x1"))
@@ -270,10 +273,9 @@ def test_l4_the_mainnet_signer_refuses_an_order_without_this_machines_client_id(
     send({**own, "c": own["c"].upper().replace("0X", "0x")})               # case is not part of the id
 
 
-@pytest.mark.xfail(strict=True, reason="OMS L3: the foreign-fill cutoff is the PC's clock against the exchange's fill times; with the "
-                                       "PC 60 s fast another loop's fill 30 s after the real arm is not judged (fix: cutoff less the "
-                                       "measured skew, state/fund/health.json clock.skew_s, never more than it)")
+# OMS L3: fixed behind oms_switches.FOREIGN_WATERMARK, on since the owner's 2026-12-01 launch sign-off (was xfail(strict=True))
 def test_l3_a_foreign_fill_inside_the_measured_clock_skew_is_still_judged(mn, monkeypatch):
+    monkeypatch.setattr(sw, "FOREIGN_WATERMARK", True)
     armed_ms = int(NOW.tz_localize("UTC").timestamp() * 1000)
     mn.STATE.mkdir(parents=True, exist_ok=True)
     mn.SENT.write_text(json.dumps({"since": armed_ms - 3_600_000}) + "\n")
@@ -297,9 +299,9 @@ def test_m4_repeated_cycles_inside_one_minute_cannot_send_more_than_a_cycle_cap(
 
 
 # ------------------------------------------------------------------------------------------------ M5: the turnover hold blocks due exits
-@pytest.mark.xfail(strict=True, reason="OMS M5: risk.review's turnover hold holds the whole cycle, a due exit included; only stale "
-                                       "targets take the cut path (fix: hl_core_exec.cycle takes the cut path on any hold but HALT)")
-def test_m5_a_due_exit_goes_even_when_the_rest_of_the_plan_is_held_for_turnover(tmp_path):
+# OMS M5: fixed behind oms_switches.TURNOVER_ALLOW_EXITS, on since the owner's 2026-12-01 launch sign-off (was xfail(strict=True))
+def test_m5_a_due_exit_goes_even_when_the_rest_of_the_plan_is_held_for_turnover(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "TURNOVER_ALLOW_EXITS", True)
     mids = {"HYPE": 10.0, "BTC": 100.0, "ETH": 50.0, "SOL": 100.0, "DOGE": 1.0}
     v = PaperVenue(tmp_path, lambda: mids, equity=10_000.0, cost_bp=0.0)
     v.s["qty"] = {"BTC": 30.0, "ETH": 80.0, "SOL": 40.0, "DOGE": 4000.0}   # 0.3, 0.4, 0.4, 0.4 of equity
@@ -311,9 +313,9 @@ def test_m5_a_due_exit_goes_even_when_the_rest_of_the_plan_is_held_for_turnover(
 
 
 # ------------------------------------------------------------------------------------------------ L1: a flatten needs HYPE's price
-@pytest.mark.xfail(strict=True, reason="OMS L1: hl_core_exec.cycle returns 'no HYPE price' before it looks at FLATTEN or a trip, and the "
-                                       "mainnet pilot holds no HYPE (fix: price the spot leg only when HYPE is quoted; flatten without it)")
-def test_l1_a_flatten_does_not_wait_for_a_price_of_a_coin_the_book_does_not_hold(tmp_path):
+# OMS L1: fixed behind oms_switches.FLATTEN_WITHOUT_HYPE, on since the owner's 2026-12-01 launch sign-off (was xfail(strict=True))
+def test_l1_a_flatten_does_not_wait_for_a_price_of_a_coin_the_book_does_not_hold(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "FLATTEN_WITHOUT_HYPE", True)
     v = PaperVenue(tmp_path, lambda: {"BTC": 100.0}, equity=10_000.0, cost_bp=0.0)
     v.s["qty"], v.s["px"] = {"BTC": 10.0}, {"BTC": 100.0}
     (tmp_path / "FLATTEN").write_text("owner")
@@ -322,10 +324,9 @@ def test_l1_a_flatten_does_not_wait_for_a_price_of_a_coin_the_book_does_not_hold
 
 
 # ------------------------------------------------------------------------------------------------ L7: a trip in the .bak only
-@pytest.mark.xfail(strict=True, reason="OMS L7: write_durable writes the .bak first; a crash or a failed replace before the main file "
-                                       "leaves the trip in risk.json.bak only, and the old untripped main is read (fix: hl_core_exec._load "
-                                       "treats a .bak that holds a trip the main file lacks as tripped)")
+# OMS L7: fixed behind oms_switches.BAK_TRIP_STICKY, on since the owner's 2026-12-01 launch sign-off (was xfail(strict=True))
 def test_l7_a_trip_written_to_the_backup_only_still_holds(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "BAK_TRIP_STICKY", True)
     p = tmp_path / "risk.json"
     hx._save(p, {"peak": 10_000.0, "day": "2026-11-06", "day_start": 10_000.0})
     real = fsutil.replace_retry
@@ -342,9 +343,9 @@ def test_l7_a_trip_written_to_the_backup_only_still_holds(tmp_path, monkeypatch)
 
 
 # ------------------------------------------------------------------------------------------------ M6: owned.json grows without bound
-@pytest.mark.xfail(strict=True, reason="OMS M6: stack_testnet._check_owned keeps every accounted fill id forever, and own() rewrites "
-                                       "owned.json before every order (fix: keep only ids at or after at_ms)")
-def test_m6_fill_ids_that_can_never_be_read_again_are_dropped(tmp_path):
+# OMS M6: fixed behind oms_switches.PRUNE_ACCOUNTED_FILLS, on since the owner's 2026-12-01 launch sign-off (was xfail(strict=True))
+def test_m6_fill_ids_that_can_never_be_read_again_are_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "PRUNE_ACCOUNTED_FILLS", True)
     from apex.live import stack_testnet as tn
     cid = "0x" + "1" * 32
     fills = {1: {"cloid": cid, "coin": "BTC", "tid": 1, "time": 1_000, "side": "B", "sz": "1"}}

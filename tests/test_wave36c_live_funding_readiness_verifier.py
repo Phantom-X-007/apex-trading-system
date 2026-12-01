@@ -252,9 +252,13 @@ def test_catalog_is_exactly_the_21_switches_of_the_real_file():
     assert list(CATALOG_NAMES) == file_names and len(file_names) == 21 and len(set(file_names)) == 21
 
 
-def test_real_oms_file_ships_every_switch_off_and_gate_reads_it_without_importing():
+def test_real_oms_file_ships_the_owners_launch_posture_and_gate_reads_it_without_importing():
+    """Owner launch sign-off 2026-12-01: 19 of 21 ON. OWNED_RETRY and PRUNE_ACCOUNTED_FILLS are ON (tuesday_golive_preflight's critical
+    18) though this catalog files them Keep OFF, so C10 reports OMS_KEEP_OFF_ENABLED for the owner to see: an owner action, never a pass."""
     audit = audit_oms_switches_source((ROOT / "apex/live/oms_switches.py").read_text(encoding="utf-8"))
-    assert audit["issues"] == [] and len(audit["switches"]) == 21 and not any(audit["switches"].values())
+    assert audit["issues"] == [] and len(audit["switches"]) == 21
+    assert {n for n, on in audit["switches"].items() if not on} == {"STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"}
+    assert all(audit["switches"][n] for n in TIER_1_NAMES + TIER_2_NAMES)
     assert audit["optional"] == {}
 
 

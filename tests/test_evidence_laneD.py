@@ -71,9 +71,10 @@ def test_a_trade_whose_funding_is_not_in_holds_its_day_back(tmp_path):
         f.mkdir()
         for c in coins:
             pd.DataFrame({"rate": 1e-5}, index=pd.date_range("2026-06-01", end, freq="1h")).to_parquet(f / f"{c}_funding.parquet")
-    a = es.score_breadth(hrs, now, start, store=tmp_path / "a", funding_root=full)
-    b = es.score_breadth(hrs, now, start, store=tmp_path / "b", funding_root=short)
-    c = es.score_breadth(hrs, now, start, store=tmp_path / "c", funding_root=tmp_path / "none")
+    own = tmp_path / "empty"                                                # no own funding copy: data/live_estate on this PC must not leak in
+    a = es.score_breadth(hrs, now, start, store=tmp_path / "a", funding_root=full, funding_own=own)
+    b = es.score_breadth(hrs, now, start, store=tmp_path / "b", funding_root=short, funding_own=own)
+    c = es.score_breadth(hrs, now, start, store=tmp_path / "c", funding_root=tmp_path / "none", funding_own=own)
     assert a["stored_days"] > b["stored_days"] > 0 and b["stored_through"] < "2026-10-20"
     stored_c = pd.read_parquet(tmp_path / "c" / "superatr_breadth_daily.parquet")["net"]
     assert c["stored_days"] < b["stored_days"] and (stored_c == 0).all()   # no funding at all: only days with no trade, never a trade at zero funding
@@ -81,7 +82,7 @@ def test_a_trade_whose_funding_is_not_in_holds_its_day_back(tmp_path):
     zero.mkdir()
     for x in coins:
         pd.DataFrame({"rate": 0.0}, index=pd.date_range("2026-06-01", now, freq="1h")).to_parquet(zero / f"{x}_funding.parquet")
-    z = es.score_breadth(hrs, now, start, store=tmp_path / "z", funding_root=zero)
+    z = es.score_breadth(hrs, now, start, store=tmp_path / "z", funding_root=zero, funding_own=own)
     assert z["stored_days"] == a["stored_days"] and z["total_net"] != a["total_net"]   # the funding is charged
 
 
@@ -93,8 +94,9 @@ def test_the_lab_books_pay_funding_too(tmp_path):
         (tmp_path / name).mkdir()
         for c in coins:
             pd.DataFrame({"rate": r}, index=pd.date_range("2026-06-01", now, freq="1h")).to_parquet(tmp_path / name / f"{c}_funding.parquet")
-    z = es.score_lab(hrs, now, start=start, funding_root=tmp_path / "zero")
-    p = es.score_lab(hrs, now, start=start, funding_root=tmp_path / "paid")
+    own = tmp_path / "empty"                                                # no own funding copy: data/live_estate on this PC must not leak in
+    z = es.score_lab(hrs, now, start=start, funding_root=tmp_path / "zero", funding_own=own)
+    p = es.score_lab(hrs, now, start=start, funding_root=tmp_path / "paid", funding_own=own)
     assert any(p[k]["total_net"] != z[k]["total_net"] for k in z if k != "lab_blend")
 
 
@@ -401,7 +403,7 @@ def test_the_gold_rules_controls_pay_the_same_funding(tmp_path, monkeypatch):
     b5 = pd.DataFrame({"open": px, "high": px * 1.0006, "low": px * 0.9994, "close": px, "volume": 1.0}, index=idx)
     (tmp_path / "f").mkdir()
     pd.DataFrame({"rate": 1e-5}, index=pd.date_range("2026-11-01", "2026-11-20", freq="1h")).to_parquet(tmp_path / "f" / "PAXG_funding.parquet")
-    r = es.score("superatr_stop_1h", b5, rule["start"] + pd.Timedelta(weeks=27), funding_root=tmp_path / "f")
+    r = es.score("superatr_stop_1h", b5, rule["start"] + pd.Timedelta(weeks=27), funding_root=tmp_path / "f", funding_own=tmp_path / "empty")
     assert "control_p95" in r and len(seen) == 2 and all(isinstance(x, pd.Series) and len(x) for x in seen)
 
 

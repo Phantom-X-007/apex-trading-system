@@ -844,8 +844,8 @@ def fake_info(ex, listed=("BTC", "ETH", "HYPE")):
             return Resp({k: str(v) for k, v in TN_MIDS.items()})
         if t == "clearinghouseState":
             return Resp({"marginSummary": {"accountValue": "10000"}, "assetPositions": [{"position": {"coin": c, "szi": str(q)}} for c, q in ex.pos.items() if q]})
-        if t == "userFillsByTime":
-            return Resp(list(ex.fills))
+        if t == "userFillsByTime":                              # startTime is inclusive, as on the venue (OMS M6 prunes ids older than it)
+            return Resp([f for f in ex.fills if int(f.get("time", 0)) >= int(json.get("startTime", 0))])
         if t == "spotClearinghouseState":                       # the spot wallet, apart from the stand-in's spot leg (ex.spot)
             return Resp({"balances": [{"coin": "USDC", "total": str(getattr(ex, "spot_wallet_usdc", 0.0))}]})
         if t == "activeAssetData":                              # the leverage set for one market (ex.lev), cross unless the test says so

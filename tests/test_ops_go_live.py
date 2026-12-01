@@ -305,8 +305,14 @@ def test_repo_root_passes_code_gates_and_never_auto_passes_owner_signoff():
         assert by_id["security_posture"]["status"] in ("PASS", "WARN")
     else:
         assert by_id["security_posture"]["status"] == "PASS"
+    # The owner's 2026-12-01 launch sign-off ships 19 of 21 OMS switches ON: gate 2 WARNs (never BLOCKs) and names each one
+    oms = by_id["oms_safety_defaults"]
+    assert oms["status"] == "WARN" and oms["blocking"] is False, oms
+    on = oms["evidence"]["oms_switches_default_on"]
+    assert len(on) == 19 and not {"STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"} & set(on)
+    assert oms["evidence"]["fail_closed_risk_guard"] is True and oms["evidence"]["explicit_arm_gate"] is True
+    assert oms["evidence"]["armed_flag_present"] is False
     for code_gate in (
-        "oms_safety_defaults",
         "risk_envelope",
         "multi_venue_readiness",
         "terminal_and_ops_ui",
