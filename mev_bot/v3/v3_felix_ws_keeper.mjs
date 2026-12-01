@@ -38,7 +38,7 @@ import {
   createSnapshotRefresher, createFastBroadcastProvider, createNonceCache, subscribeNewHeads,
 } from "./v3_fast_rpc.mjs";
 import {
-  FastBreaker, BreakerMirror, V3_STATE_DIR, GLOBAL_HALT_FILE, loadV3Config, hypeToWei, assertSameBreakerPolicy,
+  FastBreaker, BreakerMirror, V3_STATE_DIR, GLOBAL_HALT_FILE, V25_FELIX_STATUS_FILE, v25ArmedConflict, loadV3Config, hypeToWei, assertSameBreakerPolicy,
 } from "./v3_fast_keeper.mjs";
 
 export const FELIX_V3_MODE_ARMED = "LIVE_ARMED_FELIX_DIRECT_EOA_V3";
@@ -50,8 +50,8 @@ export function effectiveFelixArmedEnv(env = process.env) {
   return { ...env, APEX_FELIX_LIVE_ARMED: armed ? "1" : "0" };
 }
 
-/** Armed preflight: both flags, https:// / loopback RPC URLs and a wss:// / loopback WS URL. */
-export function felixV3ArmPreflight({ env = process.env, urls = [], wsUrl = "" } = {}) {
+/** Armed preflight: both flags, https:// / loopback RPC URLs, wss:// / loopback WS URL, and no active armed v2.5 Felix keeper. */
+export function felixV3ArmPreflight({ env = process.env, urls = [], wsUrl = "", v25StatusFile = V25_FELIX_STATUS_FILE, now = () => Date.now() } = {}) {
   const v3Armed = env.APEX_MEV_V3_LIVE_ARMED === "1";
   const legacy = env.APEX_FELIX_LIVE_ARMED === "1";
   const armed = v3Armed && legacy;
@@ -67,6 +67,8 @@ export function felixV3ArmPreflight({ env = process.env, urls = [], wsUrl = "" }
       const p = armedUrlProblem(wsUrl, { ws: true });
       if (p) problems.push(`WS ${redactUrl(wsUrl)}: ${p}`);
     }
+    const conflict = v25ArmedConflict({ statusFile: v25StatusFile, armedMode: "LIVE_ARMED_FELIX_DIRECT_EOA", now });
+    if (conflict) problems.push(conflict);
   }
   const notice = legacy && !v3Armed ? "APEX_FELIX_LIVE_ARMED=1 without APEX_MEV_V3_LIVE_ARMED=1: the v3 Felix keeper stays DRY_RUN" : null;
   return { armed, v3Armed, legacy, ok: problems.length === 0, problems, notice };

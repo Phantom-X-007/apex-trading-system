@@ -62,6 +62,8 @@ These are round-trip counts. Wall-clock latency depends on the endpoint and has 
 
 - v3 keeps its own state in `state/paper/mev_bot_v3/`: `breaker_state.json`, `felix_breaker_state.json`, `HALT`, `v3_pending_tx.json`, events and status.
 - The v2.5 kill switch `state/paper/mev_bot/HALT` stops v3 as well.
+- **Stop v2.5 before arming v3:** v2.5 and v3 share `mev_bot/.env` (`APEX_MEV_LIVE_ARMED=1`) and the operator key, so running both armed simultaneously would double gas/revert budgets and race nonces. Armed v3 preflight fails closed if `state/paper/mev_bot/keeper_status.json` (or `felix_keeper_status.json`) shows a fresh (`<= 5 min`) armed v2.5 keeper or is unreadable.
+- Set `APEX_NAPI_DISABLE=1` when running v3 armed until `v3_local_sizer.mjs` is wired to `mc_evm_v3_v4_quote`.
 - On first start, v3 seeds its borrower and Morpho index caches from v2.5's caches as read-only copies.
 
 ## Running (dry run)

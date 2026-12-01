@@ -54,6 +54,9 @@ import { createLocalSizer, loadNapiSizer, verificationSizes } from "./v3_local_s
 
 export const V3_STATE_DIR = path.join(ROOT, "state", "paper", "mev_bot_v3");
 export const GLOBAL_HALT_FILE = path.join(ROOT, "state", "paper", "mev_bot", "HALT");   // the v2.5 kill switch stops v3 too
+export const V25_STATUS_FILE = path.join(ROOT, "state", "paper", "mev_bot", "keeper_status.json");
+export const V25_FELIX_STATUS_FILE = path.join(ROOT, "state", "paper", "mev_bot", "felix_keeper_status.json");
+export const V25_ACTIVE_WINDOW_MS = 5 * 60_000;
 export const V3_MODE_ARMED = "LIVE_ARMED_ATOMIC_V3";
 export const V3_MODE_DRY_VIRTUAL = "DRY_RUN_VIRTUAL_EXECUTOR_V3";
 export const V3_MODE_DRY = "DRY_RUN_WS_KEEPER_V3";
@@ -106,10 +109,35 @@ export function effectiveArmedEnv(env = process.env) {
 }
 
 /**
- * The armed preflight the CLI runs before anything is read with a key: both flags, https:// / loopback RPC URLs,
- * wss:// / loopback WS URL, an executor and a cold treasury configured. { armed, ok, problems[], notice }.
+ * Fail-closed mutual exclusion between armed v2.5 and armed v3 keepers sharing mev_bot/.env & one operator key.
+ * Running both armed doubles daily-gas / revert budgets and races nonces. Returns null when safe, or a refusal string.
  */
-export function v3ArmPreflight({ env = process.env, urls = [], wsUrl = "" } = {}) {
+export function v25ArmedConflict({ statusFile = V25_STATUS_FILE, armedMode = "LIVE_ARMED_ATOMIC", maxAgeMs = V25_ACTIVE_WINDOW_MS, now = () => Date.now() } = {}) {
+  if (!statusFile || !fs.existsSync(statusFile)) return null;
+  let doc;
+  let st;
+  try {
+    st = fs.statSync(statusFile);
+    doc = JSON.parse(fs.readFileSync(statusFile, "utf8"));
+  } catch {
+    return `v2.5 status file unreadable/corrupt (${path.basename(statusFile)}): stop v2.5 and inspect state/paper/mev_bot before arming v3`;
+  }
+  const mode = String(doc?.mode || "");
+  if (mode !== armedMode && !mode.startsWith("LIVE_ARMED")) return null;
+  const ts = Date.parse(String(doc?.asOfUtc || ""));
+  const refMs = Number.isFinite(ts) ? ts : st.mtimeMs;
+  const ageMs = now() - refMs;
+  if (!Number.isFinite(ageMs) || ageMs <= maxAgeMs) {
+    return `v2.5 armed keeper appears active (${mode}, age ${Number.isFinite(ageMs) ? Math.max(0, Math.round(ageMs / 1000)) : "?"}s): stop v2.5 before arming v3 to prevent nonce races and doubled gas/revert budgets`;
+  }
+  return null;
+}
+
+/**
+ * The armed preflight the CLI runs before anything is read with a key: both flags, https:// / loopback RPC URLs,
+ * wss:// / loopback WS URL, an executor, a cold treasury, and mutual exclusion against an active armed v2.5 keeper.
+ */
+export function v3ArmPreflight({ env = process.env, urls = [], wsUrl = "", v25StatusFile = V25_STATUS_FILE, now = () => Date.now() } = {}) {
   const v3Armed = env.APEX_MEV_V3_LIVE_ARMED === "1";
   const legacy = env.APEX_MEV_LIVE_ARMED === "1";
   const armed = v3Armed && legacy;
@@ -127,6 +155,8 @@ export function v3ArmPreflight({ env = process.env, urls = [], wsUrl = "" } = {}
     }
     if (!String(env.APEX_EXECUTOR_ADDRESS || "").trim()) problems.push("APEX_EXECUTOR_ADDRESS is required armed");
     if (!String(env.APEX_TREASURY_ADDRESS || "").trim()) problems.push("APEX_TREASURY_ADDRESS is required armed (cold treasury verification)");
+    const conflict = v25ArmedConflict({ statusFile: v25StatusFile, armedMode: "LIVE_ARMED_ATOMIC", now });
+    if (conflict) problems.push(conflict);
   }
   const notice = legacy && !v3Armed ? "APEX_MEV_LIVE_ARMED=1 without APEX_MEV_V3_LIVE_ARMED=1: v3 stays DRY_RUN (both flags arm v3)" : null;
   return { armed, v3Armed, legacy, ok: problems.length === 0, problems, notice };

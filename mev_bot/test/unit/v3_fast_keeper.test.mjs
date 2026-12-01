@@ -794,4 +794,34 @@ describe("ARMED end to end through the fast broadcast provider (audit items 5, 6
     const notWallet = createFastKeeper({ rpc: { call: async () => null, batch: async () => [] }, config: s.config, artifact: ART, signer: hd, provider: s.provider, journal: s.journal, stateDir: tmp("hd"), extraHaltFiles: [], watchImpl: fakeWatch, timers: manualTimers, log: quiet, poolsList: [] });
     await assert.rejects(notWallet.init(), /local ethers\.Wallet/);
   });
+
+  test("armed preflight refuses when an armed v2.5 keeper is active or status is corrupt (P1-2 mutual exclusion)", async () => {
+    const dir = tmp("coarm");
+    const statusFile = path.join(dir, "keeper_status.json");
+    const t0 = 1_700_000_000_000;
+    const baseEnv = {
+      APEX_MEV_LIVE_ARMED: "1",
+      APEX_MEV_V3_LIVE_ARMED: "1",
+      APEX_EXECUTOR_ADDRESS: "0x1111111111111111111111111111111111111111",
+      APEX_TREASURY_ADDRESS: "0x2222222222222222222222222222222222222222",
+    };
+    const common = { env: baseEnv, urls: ["https://rpc.example.com"], wsUrl: "wss://ws.example.com", v25StatusFile: statusFile, now: () => t0 };
+    assert.equal(v3ArmPreflight(common).ok, true, "missing v2.5 status allows armed v3");
+
+    fs.writeFileSync(statusFile, JSON.stringify({ mode: "LIVE_ARMED_ATOMIC", asOfUtc: new Date(t0 - 15_000).toISOString() }));
+    const active = v3ArmPreflight(common);
+    assert.equal(active.ok, false);
+    assert.match(active.problems.join(" "), /v2\.5 armed keeper appears active/);
+
+    fs.writeFileSync(statusFile, "{corrupt json");
+    const corrupt = v3ArmPreflight(common);
+    assert.equal(corrupt.ok, false);
+    assert.match(corrupt.problems.join(" "), /unreadable\/corrupt/);
+
+    fs.writeFileSync(statusFile, JSON.stringify({ mode: "DRY_RUN_WS_KEEPER", asOfUtc: new Date(t0 - 5_000).toISOString() }));
+    assert.equal(v3ArmPreflight(common).ok, true, "dry-run v2.5 does not block armed v3");
+
+    fs.writeFileSync(statusFile, JSON.stringify({ mode: "LIVE_ARMED_ATOMIC", asOfUtc: new Date(t0 - 10 * 60_000).toISOString() }));
+    assert.equal(v3ArmPreflight(common).ok, true, "stale (>5m) v2.5 status does not block armed v3");
+  });
 });
