@@ -14,6 +14,7 @@
  *  10. HYPERCORE_ARB_LIVE_ARMED=0 fail-closed enforcement (exit code 2 before network I/O) & CLI --sample/--once flows
  */
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -78,7 +79,16 @@ import {
   evaluatePoolBasisSignal,
   scanDislocations,
 } from "../../dislocation_scanner.mjs";
-import { createSampleRpc, main } from "../../hypercore_arb_runner.mjs";
+import {
+  PGA_ADVISORY_SCHEMA,
+  TRACK2_COREWRITER_ATOMIC_STATUS,
+  createHyperEvmWsNewHeadsTrigger,
+  createSampleRpc,
+  evaluateDislocationWithCoreWriterBuffer,
+  main,
+  readPgaFeeAdvisory,
+  validateHyperEvmWsUrl,
+} from "../../hypercore_arb_runner.mjs";
 
 function mkTmpDir(prefix = "apex-hc-arb-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -728,6 +738,269 @@ describe("Security redaction, HALT, rolling circuit breaker & HYPERCORE_ARB_LIVE
       const haltedDoc = JSON.parse(fs.readFileSync(statusPath, "utf8"));
       assert.equal(haltedDoc.halted, true);
       assert.equal(haltedDoc.haltReason, "OWNER_MANUAL_HALT");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 6. PR #8: WS newHeads Early Trigger, Track 2 BLOCKED_ASYNC_SETTLEMENT & PGA Fee Advisory Consumer
+// ---------------------------------------------------------------------------------------------------------------
+describe("PR #8: HyperEVM WS newHeads trigger, Track 2 BLOCKED_ASYNC_SETTLEMENT & PGA advisory", () => {
+  function sealAdvisory(body) {
+    const sortKeys = (x) =>
+      Array.isArray(x)
+        ? x.map(sortKeys)
+        : x && typeof x === "object"
+          ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, sortKeys(x[k])]))
+          : x;
+    const sha256 = crypto.createHash("sha256").update(JSON.stringify(sortKeys(body))).digest("hex");
+    return { ...body, sha256 };
+  }
+
+  it("strictly stamps Track 2 CoreWriter as BLOCKED_ASYNC_SETTLEMENT with zeroDirectionalRiskAtomic=false", async () => {
+    const ev = evaluateDislocationWithCoreWriterBuffer({
+      asset: "HYPE",
+      direction: "DISCOUNT",
+      flashPrincipalUsdMicro: 10_000n * USD_MICRO,
+      atomicEvmRepaymentUsdMicro: 10_000n * USD_MICRO,
+      residualNotionalUsdMicro: 2_000n * USD_MICRO,
+      grossEdgeUsdMicro: 120n * USD_MICRO,
+      gasPriceWei: 100_000_000n,
+      hypeUsdMicro: 25n * USD_MICRO,
+      quoteTsMs: 1_764_220_000_000,
+      coreMarkTsMs: 1_764_220_000_000,
+      nowMs: 1_764_220_000_000,
+      env: { HYPERCORE_ARB_LIVE_ARMED: "0" },
+    });
+    assert.equal(TRACK2_COREWRITER_ATOMIC_STATUS, "BLOCKED_ASYNC_SETTLEMENT");
+    assert.equal(ev.track2AtomicStatus, "BLOCKED_ASYNC_SETTLEMENT");
+    assert.equal(ev.zeroDirectionalRiskAtomic, false);
+    assert.equal(ev.corewriterSingleTxAtomic, false);
+
+    const dir = mkTmpDir();
+    try {
+      const cap = makeStdoutCapture();
+      const code = await main(["--sample", "--state-dir", dir], {
+        env: { HYPERCORE_ARB_LIVE_ARMED: "0" },
+        loadDotenv: false,
+        stdout: cap.stream,
+      });
+      assert.equal(code, 0);
+      const statusDoc = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.sample.json"), "utf8"));
+      assert.equal(statusDoc.scanner.coreWriterAsyncBuffer.atomicExecutionStatus, "BLOCKED_ASYNC_SETTLEMENT");
+      assert.equal(statusDoc.scanner.coreWriterAsyncBuffer.zeroDirectionalRiskAtomic, false);
+      assert.ok(statusDoc.scanner.coreWriterAsyncBuffer.evaluations.length >= 2);
+      for (const item of statusDoc.scanner.coreWriterAsyncBuffer.evaluations) {
+        assert.equal(item.atomicExecutionStatus, "BLOCKED_ASYNC_SETTLEMENT");
+        assert.equal(item.zeroDirectionalRiskAtomic, false);
+      }
+      const events = fs
+        .readFileSync(path.join(dir, "events.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      const track2Events = events.filter((e) => e.type === "TRACK2_BASIS_DISLOCATION");
+      assert.ok(track2Events.length >= 2);
+      for (const e of track2Events) {
+        assert.equal(e.atomicExecutionStatus, "BLOCKED_ASYNC_SETTLEMENT");
+        assert.equal(e.zeroDirectionalRiskAtomic, false);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("consumes SHA-256 sealed pga_gas_optimizer fee_advisory.json for chain 999 and fails closed on expiry/tamper/gasWar", async () => {
+    const dir = mkTmpDir();
+    try {
+      const advPath = path.join(dir, "fee_advisory.json");
+      const nowMs = 1_764_220_000_000;
+      const validAdv = sealAdvisory({
+        schema: PGA_ADVISORY_SCHEMA,
+        mode: "live",
+        armed: false,
+        liveOrderCapable: false,
+        halted: false,
+        generatedAtMs: nowMs - 1_000,
+        validUntilMs: nowMs + 10_000,
+        fleetFastRead: {
+          contractVersion: 1,
+          chains: {
+            "999": {
+              status: "OK",
+              blockNumber: "52400123",
+              nextBaseFeeWei: "120000000",
+              recommendedPriorityFeeWei: "50000000",
+              recommendedMaxFeePerGasWei: "290000000",
+              gasWar: false,
+              decision: "BID",
+            },
+          },
+        },
+      });
+      fs.writeFileSync(advPath, JSON.stringify(validAdv));
+
+      const okRes = readPgaFeeAdvisory({ filePath: advPath, chainId: 999, nowMs });
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.maxFeePerGasWei, 290_000_000n);
+      assert.equal(okRes.gasWar, false);
+
+      // Expired TTL -> fail closed
+      const expRes = readPgaFeeAdvisory({ filePath: advPath, chainId: 999, nowMs: nowMs + 20_000 });
+      assert.equal(expRes.ok, false);
+      assert.equal(expRes.reason, "ADVISORY_EXPIRED");
+
+      // Tampered seal -> fail closed
+      const tampered = { ...validAdv, fleetFastRead: { chains: { "999": { ...validAdv.fleetFastRead.chains["999"], recommendedMaxFeePerGasWei: "1" } } } };
+      const tamperPath = path.join(dir, "tampered.json");
+      fs.writeFileSync(tamperPath, JSON.stringify(tampered));
+      const tampRes = readPgaFeeAdvisory({ filePath: tamperPath, chainId: 999, nowMs });
+      assert.equal(tampRes.ok, false);
+      assert.equal(tampRes.reason, "ADVISORY_SHA256_MISMATCH");
+
+      // Run CLI --once with sample RPC + live PGA advisory -> uses 290_000_000n fee
+      const cap = makeStdoutCapture();
+      const rpc = createSampleRpc({ nowMs });
+      const code = await main(["--once", "--state-dir", dir], {
+        env: { HYPERCORE_ARB_LIVE_ARMED: "0", HYPERCORE_ARB_PGA_ADVISORY_FILE: advPath },
+        loadDotenv: false,
+        now: () => nowMs,
+        rpc,
+        stdout: cap.stream,
+      });
+      assert.equal(code, 0);
+      const statusDoc = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
+      assert.equal(statusDoc.gasPriceWei, "290000000");
+      assert.equal(statusDoc.pgaAdvisory.ok, true);
+      assert.equal(statusDoc.pgaAdvisory.applied, true);
+
+      // Gas war advisory -> does NOT apply inflated fee
+      const gasWarAdv = sealAdvisory({
+        ...validAdv,
+        sha256: undefined,
+        fleetFastRead: {
+          contractVersion: 1,
+          chains: {
+            "999": {
+              ...validAdv.fleetFastRead.chains["999"],
+              recommendedMaxFeePerGasWei: "999000000000",
+              gasWar: true,
+              decision: "BACKOFF_GAS_WAR",
+            },
+          },
+        },
+      });
+      delete gasWarAdv.sha256;
+      fs.writeFileSync(advPath, JSON.stringify(sealAdvisory(gasWarAdv)));
+      const code2 = await main(["--once", "--state-dir", dir], {
+        env: { HYPERCORE_ARB_LIVE_ARMED: "0", HYPERCORE_ARB_PGA_ADVISORY_FILE: advPath },
+        loadDotenv: false,
+        now: () => nowMs,
+        rpc,
+        stdout: cap.stream,
+      });
+      assert.equal(code2, 0);
+      const statusDoc2 = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
+      assert.equal(statusDoc2.gasPriceWei, "100000000");
+      assert.equal(statusDoc2.pgaAdvisory.applied, false);
+      assert.equal(statusDoc2.pgaAdvisory.gasWar, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("wakes continuous runner immediately on HyperEVM WS newHeads, pins Multicall3 blockTag, and validates WS URLs", async () => {
+    assert.throws(() => validateHyperEvmWsUrl("ws://public.example.invalid/ws"), /wss:\/\//);
+    assert.throws(() => validateHyperEvmWsUrl("wss://user:pass@rpc.example.invalid/ws"), /credentials/);
+    assert.equal(validateHyperEvmWsUrl("ws://127.0.0.1:8546").loopback, true);
+
+    assert.throws(
+      () => createHyperEvmWsNewHeadsTrigger({ urls: ["wss://rpc.example.invalid/ws"], env: { HYPERCORE_ARB_LIVE_ARMED: "1" } }),
+      (e) => e instanceof SafetyError && e.code === "LIVE_ARMED_REFUSED",
+    );
+
+    const sockets = [];
+    class MockWs {
+      constructor(url) {
+        this.url = url;
+        this.sent = [];
+        this.closed = false;
+        this.listeners = new Map();
+        sockets.push(this);
+        queueMicrotask(() => this.emit("open", {}));
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      send(payload) {
+        this.sent.push(payload);
+      }
+      close() {
+        this.closed = true;
+      }
+      emit(type, ev) {
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      }
+    }
+
+    const dir = mkTmpDir();
+    try {
+      const nowMs = 1_764_220_000_000;
+      const baseRpc = createSampleRpc({ nowMs });
+      const ethCallBlockTags = [];
+      const rpc = {
+        ...baseRpc,
+        async call(method, params) {
+          if (method === "eth_call") ethCallBlockTags.push(params[1]);
+          return baseRpc.call(method, params);
+        },
+      };
+
+      const t0 = Date.now();
+      const cap = makeStdoutCapture();
+      const runPromise = main(["--poll-ms", "60000", "--state-dir", dir], {
+        env: { HYPERCORE_ARB_LIVE_ARMED: "0", HYPERCORE_ARB_WS_URLS: "wss://hyperevm-ws.example.invalid/v2/secret" },
+        loadDotenv: false,
+        now: () => nowMs,
+        rpc,
+        WebSocketImpl: MockWs,
+        maxCycles: 2,
+        stdout: cap.stream,
+      });
+
+      // Wait briefly for cycle 1 + WS open, then push a newHeads frame -> wakes cycle 2 immediately!
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(sockets.length, 1);
+      assert.equal(JSON.parse(sockets[0].sent[0]).method, "eth_subscribe");
+      assert.deepEqual(JSON.parse(sockets[0].sent[0]).params, ["newHeads"]);
+
+      const nextBlockHex = `0x${(52_400_124n).toString(16)}`;
+      const tsHex = `0x${BigInt(Math.floor(nowMs / 1000)).toString(16)}`;
+      sockets[0].emit("message", {
+        data: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "eth_subscription",
+          params: {
+            subscription: "0x1",
+            result: { number: nextBlockHex, timestamp: tsHex, baseFeePerGas: "0x5f5e100" },
+          },
+        }),
+      });
+
+      const code = await runPromise;
+      const elapsedMs = Date.now() - t0;
+      assert.equal(code, 0);
+      assert.ok(elapsedMs < 5_000, `WS newHeads must wake runner well before 60s poll fallback (took ${elapsedMs}ms)`);
+      assert.equal(sockets[0].closed, true, "WS trigger must close cleanly on exit");
+      assert.equal(ethCallBlockTags[0], "latest");
+      assert.equal(ethCallBlockTags[1], nextBlockHex);
+
+      const statusDoc = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
+      assert.equal(statusDoc.triggerSource, "ws_newHeads");
+      assert.equal(statusDoc.blockNumber, "52400124");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

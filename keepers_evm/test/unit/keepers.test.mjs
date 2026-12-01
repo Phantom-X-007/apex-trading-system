@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -62,11 +63,16 @@ import {
 } from "../../avantis_base_keeper.mjs";
 import {
   LIVE_BROADCAST_CAPABLE,
+  PGA_ADVISORY_SCHEMA,
   appendRotatedEvent,
   attemptBroadcastGuard,
   createCoalescedLoop,
+  createWsNewHeadsTrigger,
   loadRunnerConfig,
+  main as runKeeperMain,
+  readPgaFeeAdvisory,
   runKeeperCycle,
+  validateWsUrl,
 } from "../../keeper_runner.mjs";
 
 // Helper to ABI-encode Multicall3 aggregate3 output `((bool,bytes)[])` in tests
@@ -1168,6 +1174,229 @@ test("KEEPER_LIVE_ARMED=0 never broadcasts; runner writes atomic status, rotates
     assert.equal(parseDecimalToBigInt(0, 18), 0n);
     assert.equal(formatBigIntDecimal(-parseDecimalToBigInt("12.345", 18), 18, 4), "-12.345");
     assert.equal(BPS, 10_000n);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 7. PR #8: Concurrent Promise.allSettled Scanning, WS newHeads & PGA Advisory
+// =============================================================================
+
+test("PR #8: runKeeperCycle scans PegKeeperV2, Sky, and Avantis concurrently via Promise.allSettled and isolates errors", async () => {
+  const dir = makeTempDir("apex-keeper-conc-");
+  try {
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const blockTs = 1_700_060_000n;
+    const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    const ethRpc = makeEvmRpc("https://eth.example.invalid", {
+      fetchImpl: makeJsonFetchMock(async (_url, body) => {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        try {
+          await delay(30);
+          if (body.method === "eth_chainId") return { result: "0x1" };
+          if (body.method === "eth_getBlockByNumber") {
+            return {
+              result: {
+                number: "0x1400200",
+                timestamp: `0x${blockTs.toString(16)}`,
+                baseFeePerGas: `0x${(8n * GWEI).toString(16)}`,
+                gasLimit: "0x1c9c380",
+              },
+            };
+          }
+          if (body.method === "eth_call") {
+            const tx = body.params[0];
+            if (tx.to === MULTICALL3_ADDRESS.toLowerCase()) {
+              // Sky Dog/Vat batch references dog address 0x6666...6661 -> throw to verify Promise.allSettled fault isolation
+              if (tx.data.toLowerCase().includes("6666666666666666666666666666666666666661")) throw new Error("sky rpc timeout");
+              return {
+                result: encodeAggregate3Output([
+                  { success: true, returnData: `0x${padUint256(50n * WAD)}` },
+                  { success: true, returnData: `0x${padUint256(blockTs - 1200n)}` },
+                  { success: true, returnData: `0x${padUint256(900n)}` },
+                  { success: true, returnData: `0x${padUint256(100_000n * WAD)}` },
+                ]),
+              };
+            }
+            return { result: `0x${padUint256(50n * WAD)}` };
+          }
+          if (body.method === "eth_estimateGas") return { result: `0x${(200_000n).toString(16)}` };
+          throw new Error(`unexpected ${body.method}`);
+        } finally {
+          inFlight -= 1;
+        }
+      }),
+      retries: 0,
+    });
+
+    const baseRpc = makeEvmRpc("https://base.example.invalid", {
+      fetchImpl: makeJsonFetchMock(async (_url, body) => {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        try {
+          await delay(30);
+          if (body.method === "eth_chainId") return { result: `0x${BASE_CHAIN_ID.toString(16)}` };
+          if (body.method === "eth_getBlockByNumber") {
+            return {
+              result: {
+                number: "0x1500200",
+                timestamp: `0x${blockTs.toString(16)}`,
+                baseFeePerGas: `0x${(5_000_000n).toString(16)}`,
+                gasLimit: "0x3938700",
+              },
+            };
+          }
+          if (body.method === "eth_call") {
+            const tx = body.params[0];
+            if (tx.to === BASE_GAS_PRICE_ORACLE) return { result: `0x${padUint256(10_000_000_000_000n)}` };
+            return { result: "0x" };
+          }
+          if (body.method === "eth_estimateGas") return { result: `0x${(250_000n).toString(16)}` };
+          throw new Error(`unexpected ${body.method}`);
+        } finally {
+          inFlight -= 1;
+        }
+      }),
+      retries: 0,
+    });
+
+    const cfg = loadRunnerConfig({
+      KEEPER_LIVE_ARMED: "0",
+      KEEPER_STATE_DIR: dir,
+      KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "pk-1", address: "0x9999999999999999999999999999999999999991" }]),
+      KEEPER_SKY_DOG_ADDRESS: "0x6666666666666666666666666666666666666661",
+      KEEPER_SKY_VAT_ADDRESS: "0x6666666666666666666666666666666666666662",
+      KEEPER_SKY_VAULTS_JSON: JSON.stringify([{ ilk: "ETH-A", urn: "0x6666666666666666666666666666666666666664" }]),
+      KEEPER_AVANTIS_TRADING_ADDRESS: "0x8888888888888888888888888888888888888881",
+      KEEPER_AVANTIS_TRADES_JSON: JSON.stringify([
+        {
+          tradeId: "base-tp-conc",
+          trader: "0x8888888888888888888888888888888888888882",
+          pairIndex: "0",
+          tradeIndex: "2",
+          market: "ETH/USD",
+          side: "long",
+          collateralUsdWad: (500n * WAD).toString(),
+          notionalUsdWad: (5000n * WAD).toString(),
+          openPriceUsdWad: (3000n * WAD).toString(),
+          tpPriceUsdWad: (3350n * WAD).toString(),
+          executionFeeUsdWad: parseDecimalToBigInt("1.20", 18).toString(),
+        },
+      ]),
+      KEEPER_AVANTIS_ORACLE_QUOTES_JSON: JSON.stringify({
+        "ETH/USD": { priceUsdWad: (3400n * WAD).toString(), publishTimeS: Number(blockTs) - 2, priceUpdateData: ["0xabcd"] },
+      }),
+    });
+
+    const out = await runKeeperCycle({ config: cfg, ethRpc, baseRpc, now: () => Number(blockTs) * 1000 });
+    assert.equal(out.scanConcurrency, "parallel_allSettled");
+    assert.ok(peakInFlight >= 2, `expected concurrent RPC calls across keepers, got peakInFlight=${peakInFlight}`);
+    assert.equal(out.keepers.curve_pegkeeper_v2.status, "ok");
+    assert.equal(out.keepers.avantis_base.status, "ok");
+    assert.equal(out.keepers.sky_bark_redo.status, "error");
+    assert.equal(out.totalReady, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PR #8: WS newHeads trigger, PGA fee_advisory.json consumer, and KEEPER_LIVE_ARMED=1 exit 2", async () => {
+  const dir = makeTempDir("apex-keeper-ws-pga-");
+  try {
+    // 1. Strict disarmed exit 2
+    const errs = [];
+    const codeArmed = await runKeeperMain(["--once", "--state-dir", dir], { KEEPER_LIVE_ARMED: "1" }, { stderr: { write: (s) => errs.push(s) } });
+    assert.equal(codeArmed, 2);
+    assert.match(errs.join(""), /LIVE_ARMED_REFUSED/);
+
+    // 2. WS URL validation
+    assert.throws(() => validateWsUrl("ws://remote.example.invalid/ws"), RangeError);
+    assert.throws(() => validateWsUrl("wss://user:pass@remote.example.invalid/ws"), RangeError);
+    assert.equal(validateWsUrl("ws://127.0.0.1:8546").loopback, true);
+
+    // 3. PGA fee_advisory.json sealed consumer
+    const nowMs = 1_795_737_600_000;
+    const sortKeys = (x) => (Array.isArray(x) ? x.map(sortKeys) : x && typeof x === "object" ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, sortKeys(x[k])])) : x);
+    const body = {
+      schema: PGA_ADVISORY_SCHEMA,
+      mode: "live",
+      armed: false,
+      liveOrderCapable: false,
+      halted: false,
+      generatedAtMs: nowMs,
+      validUntilMs: nowMs + 15_000,
+      chains: {},
+      fleetFastRead: {
+        contractVersion: "1",
+        schema: PGA_ADVISORY_SCHEMA,
+        chains: {
+          "1": { status: "OK", decision: "BID", gasWar: false, blockNumber: "22000100", nextBaseFeeWei: "10000000000", recommendedPriorityFeeWei: "500000000", recommendedMaxFeePerGasWei: "10500000000", wsRaceActive: true },
+          "8453": { status: "OK", decision: "BID", gasWar: false, blockNumber: "25000100", nextBaseFeeWei: "20000000", recommendedPriorityFeeWei: "12000000", recommendedMaxFeePerGasWei: "32000000", wsRaceActive: false },
+        },
+      },
+    };
+    const sha256 = crypto.createHash("sha256").update(JSON.stringify(sortKeys(body))).digest("hex");
+    const advPath = path.join(dir, "fee_advisory.json");
+    fs.writeFileSync(advPath, JSON.stringify({ ...body, sha256 }));
+
+    const ethAdv = readPgaFeeAdvisory({ filePath: advPath, chainId: 1, nowMs: nowMs + 1_000 });
+    assert.equal(ethAdv.ok, true);
+    assert.equal(ethAdv.maxPriorityFeePerGasWei, 500_000_000n);
+    assert.equal(ethAdv.wsRaceActive, true);
+    assert.equal(readPgaFeeAdvisory({ filePath: advPath, chainId: 1, nowMs: nowMs + 20_000 }).reason, "ADVISORY_EXPIRED");
+
+    // Tampered seal fails closed
+    const badPath = path.join(dir, "bad_advisory.json");
+    fs.writeFileSync(badPath, JSON.stringify({ ...body, mode: "sample", sha256 }));
+    assert.equal(readPgaFeeAdvisory({ filePath: badPath, chainId: 1, nowMs: nowMs + 1_000 }).reason, "ADVISORY_SHA256_MISMATCH");
+
+    // 4. WS newHeads triggers coalesced scan in main() well before pollMs
+    const sockets = [];
+    class FakeWs {
+      constructor(url) {
+        this.url = url;
+        this.sent = [];
+        this.closed = false;
+        this.listeners = new Map();
+        sockets.push(this);
+        queueMicrotask(() => this.emit("open", {}));
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      send(s) { this.sent.push(JSON.parse(s)); }
+      emit(type, ev) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
+      close() { this.closed = true; }
+    }
+
+    const lines = [];
+    const t0 = Date.now();
+    const runP = runKeeperMain(
+      ["--poll-ms", "20000", "--state-dir", dir],
+      { KEEPER_LIVE_ARMED: "0", KEEPER_ETH_WS_URLS: "wss://eth-ws.example.invalid/v2/WS_SECRET_999", KEEPER_PGA_ADVISORY_FILE: advPath },
+      { WebSocketImpl: FakeWs, maxCycles: 2, now: () => nowMs + 1_000, stdout: { write: (s) => lines.push(s) }, stderr: { write: () => {} } },
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(sockets.length, 1);
+    assert.deepEqual(sockets[0].sent[0], { jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] });
+    sockets[0].emit("message", { data: JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { result: { number: "0x1500001" } } }) });
+    const code = await runP;
+    assert.equal(code, 0);
+    assert.ok(Date.now() - t0 < 5_000, "WS newHeads woke runner immediately");
+    assert.equal(sockets[0].closed, true);
+    assert.ok(!lines.join("").includes("WS_SECRET_999"));
+    const statusDoc = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
+    assert.equal(statusDoc.pgaAdvisory.ethereum.ok, true);
+    assert.equal(statusDoc.pgaAdvisory.ethereum.appliedPriorityFeeWei, "500000000");
+
+    // Direct createWsNewHeadsTrigger unit check
+    const trig = createWsNewHeadsTrigger({ urls: [], env: { KEEPER_LIVE_ARMED: "0" } });
+    assert.equal(trig.active, false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

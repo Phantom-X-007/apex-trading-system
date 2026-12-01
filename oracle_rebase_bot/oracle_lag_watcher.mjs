@@ -15,6 +15,7 @@ import {
   USD_MICRO,
   BROADCAST_CAPABLE,
   SafetyError,
+  assertDisarmed,
   FN_LATEST_ROUND_DATA,
   FN_DECIMALS,
   FN_PYTH_GET_PRICE_UNSAFE,
@@ -37,6 +38,7 @@ import {
   getHead,
   fetchPublicJson,
   readJsonFile,
+  redactUrl,
   splitList,
   errText,
 } from "./rpc_safety.mjs";
@@ -53,7 +55,371 @@ export const TRIGGER_BOTH = "DEVIATION_AND_HEARTBEAT";
 export const BUNDLE_LIQUIDATION_BACKRUN = "LIQUIDATION_BACKRUN";
 export const BUNDLE_PMM_BACKRUN = "PMM_ORACLE_BACKRUN";
 
+export const SUPPORTED_WS_REF_PROTOCOLS = Object.freeze(new Set(["hyperliquid_allmids", "pyth_hermes", "cex_ticker"]));
+const WS_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const DECIMAL_POS_RE = /^\d+(?:\.\d+)?$/;
+const INT_SIGNED_RE = /^-?\d{1,38}$/;
+
 const PRICE_USD_SCALE = 10n ** 30n; // (qtyWad [1e18] * priceWad [1e18]) / 1e30 -> USD micro [1e6]
+
+/** Strictly validates a read-only WS URL (`wss://` or loopback `ws://` only; zero credentials). */
+export function validateWsUrl(url) {
+  if (typeof url !== "string" || !url.trim()) {
+    throw new SafetyError("BAD_CONFIG", "WS URL must be a non-empty string");
+  }
+  const raw = url.trim();
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new SafetyError("BAD_CONFIG", `invalid WS URL: ${redactUrl(raw).slice(0, 64)}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new SafetyError("BAD_CONFIG", `WS URL must not embed credentials: ${redactUrl(raw).slice(0, 64)}`);
+  }
+  const loopback = WS_LOOPBACK_HOSTS.has(parsed.hostname);
+  if (parsed.protocol !== "wss:" && !(parsed.protocol === "ws:" && loopback)) {
+    throw new SafetyError("BAD_CONFIG", `WS URL must use wss:// (or loopback ws://): ${redactUrl(raw).slice(0, 64)}`);
+  }
+  return { url: raw, redacted: redactUrl(raw), loopback };
+}
+
+function normalizePriceIdKey(id) {
+  return String(id || "").trim().replace(/^0x/i, "").toLowerCase();
+}
+
+function normalizeCexSymbolAliases(rawSym) {
+  const up = String(rawSym || "").trim().toUpperCase();
+  if (!up) return [];
+  const aliases = [up];
+  for (const suffix of ["USDT", "USDC", "-USD", "/USD", "USD"]) {
+    if (up.length > suffix.length && up.endsWith(suffix)) {
+      aliases.push(up.slice(0, -suffix.length));
+      break;
+    }
+  }
+  return aliases;
+}
+
+/**
+ * Live WebSocket CEX / Hyperliquid `allMids` / Pyth Hermes off-chain reference price stream adapter
+ * using Node 22 built-in `WebSocket` (injectable via `WebSocketImpl` for deterministic offline tests).
+ * Enforces `ORACLE_REBASE_LIVE_ARMED=0` and fails closed on crossed books, negative prices, or wide
+ * Pyth confidence intervals.
+ */
+export function createLiveRefPriceStreamAdapter({
+  url,
+  protocol = "hyperliquid_allmids",
+  priceIdToSymbol = {},
+  symbols = [],
+  maxConfidenceBp = 50n,
+  WebSocketImpl = globalThis.WebSocket,
+  nowMs = () => Date.now(),
+  onPriceUpdate = null,
+  onError = null,
+  reconnectDelayMs = 1_500,
+  maxReconnectDelayMs = 30_000,
+  env = process.env,
+} = {}) {
+  assertDisarmed(env);
+  const proto = String(protocol || "hyperliquid_allmids").toLowerCase();
+  if (!SUPPORTED_WS_REF_PROTOCOLS.has(proto)) {
+    throw new SafetyError("BAD_CONFIG", `unsupported WS reference price protocol: ${proto}`);
+  }
+  const endpoint = validateWsUrl(url);
+
+  const idToSym = new Map();
+  if (priceIdToSymbol && typeof priceIdToSymbol === "object") {
+    for (const [id, sym] of Object.entries(priceIdToSymbol)) {
+      const k = normalizePriceIdKey(id);
+      if (k && typeof sym === "string" && sym.trim()) idToSym.set(k, sym.trim().toUpperCase());
+    }
+  }
+
+  if (typeof WebSocketImpl !== "function") {
+    return Object.freeze({
+      active: false,
+      protocol: proto,
+      getFreshMids: () => ({ source: `ws_${proto}`, mids: {} }),
+      close: () => {},
+      stats: () => ({
+        active: false,
+        protocol: proto,
+        endpoint: endpoint.redacted,
+        framesReceived: 0,
+        updatesApplied: 0,
+        rejectedFrames: 0,
+        errors: 0,
+        trackedSymbols: 0,
+      }),
+    });
+  }
+
+  const cache = new Map(); // SYMBOL -> { priceWad, timestampMs, providerPublishTimeS }
+  let closed = false;
+  let socket = null;
+  let reconnectTimer = null;
+  let retries = 0;
+  let framesReceived = 0;
+  let updatesApplied = 0;
+  let rejectedFrames = 0;
+  let errorCount = 0;
+
+  function applyMid(symbol, priceWad, recvMsBig, providerPublishTimeS = null) {
+    if (!symbol || typeof priceWad !== "bigint" || priceWad <= 0n) return false;
+    cache.set(symbol.toUpperCase(), {
+      priceWad,
+      timestampMs: recvMsBig,
+      providerPublishTimeS,
+    });
+    updatesApplied++;
+    return true;
+  }
+
+  function parsePythFeedObject(feed, recvMsBig) {
+    if (!feed || typeof feed !== "object") return false;
+    const idKey = normalizePriceIdKey(feed.id);
+    const sym = idToSym.get(idKey);
+    const pObj = feed.price;
+    if (!sym || !pObj || typeof pObj !== "object") return false;
+    const rawPx = String(pObj.price ?? "");
+    const rawConf = String(pObj.conf ?? "0");
+    const expo = Number(pObj.expo);
+    if (!INT_SIGNED_RE.test(rawPx) || !/^\d{1,38}$/.test(rawConf) || !Number.isSafeInteger(expo)) return false;
+    const price = BigInt(rawPx);
+    const conf = BigInt(rawConf);
+    if (price <= 0n || conf < 0n) return false;
+    const shift = 18 + expo;
+    if (shift < -36 || shift > 36) return false;
+    const confBp = mulDivCeil(conf, BPS, price);
+    if (confBp > maxConfidenceBp) return false;
+    const priceWad = shift >= 0 ? price * 10n ** BigInt(shift) : price / 10n ** BigInt(-shift);
+    if (priceWad <= 0n) return false;
+    const pubS = pObj.publish_time !== undefined ? Number(pObj.publish_time) : null;
+    return applyMid(sym, priceWad, recvMsBig, Number.isSafeInteger(pubS) ? pubS : null);
+  }
+
+  function processFrame(rawData) {
+    framesReceived++;
+    let msg;
+    try {
+      const text = typeof rawData === "string" ? rawData : Buffer.isBuffer(rawData) ? rawData.toString("utf8") : String(rawData ?? "");
+      if (!text || text.length > 524_288) {
+        rejectedFrames++;
+        return;
+      }
+      msg = JSON.parse(text);
+    } catch {
+      rejectedFrames++;
+      return;
+    }
+    if (!msg || typeof msg !== "object") {
+      rejectedFrames++;
+      return;
+    }
+
+    const recvMsBig = BigInt(Math.floor(nowMs()));
+    let changed = 0;
+
+    if (proto === "hyperliquid_allmids") {
+      const midsObj =
+        msg.channel === "allMids" && msg.data && typeof msg.data.mids === "object"
+          ? msg.data.mids
+          : msg.mids && typeof msg.mids === "object"
+            ? msg.mids
+            : null;
+      if (!midsObj) return;
+      for (const [sym, px] of Object.entries(midsObj)) {
+        if (typeof px !== "string" || !DECIMAL_POS_RE.test(px)) continue;
+        try {
+          const wad = parseDecimalToScaled(`ws.allMids.${sym}`, px, 18);
+          if (applyMid(sym, wad, recvMsBig)) changed++;
+        } catch {
+          /* ignore exotic malformed quote */
+        }
+      }
+    } else if (proto === "pyth_hermes") {
+      if (msg.type === "price_update" && msg.price_feed) {
+        if (parsePythFeedObject(msg.price_feed, recvMsBig)) changed++;
+        else rejectedFrames++;
+      } else if (Array.isArray(msg.parsed)) {
+        for (const item of msg.parsed) {
+          if (parsePythFeedObject(item, recvMsBig)) changed++;
+          else rejectedFrames++;
+        }
+      }
+    } else if (proto === "cex_ticker") {
+      const payload = msg.data && typeof msg.data === "object" ? msg.data : msg;
+      const aliases = normalizeCexSymbolAliases(payload.s ?? payload.symbol ?? payload.product_id);
+      if (aliases.length === 0) return;
+      const bidStr = payload.b ?? payload.bid ?? payload.best_bid;
+      const askStr = payload.a ?? payload.ask ?? payload.best_ask;
+      const midStr = payload.mid ?? payload.c ?? payload.price;
+      let midWad = null;
+      try {
+        if (typeof bidStr === "string" && typeof askStr === "string" && DECIMAL_POS_RE.test(bidStr) && DECIMAL_POS_RE.test(askStr)) {
+          const bidWad = parseDecimalToScaled("ws.cex.bid", bidStr, 18);
+          const askWad = parseDecimalToScaled("ws.cex.ask", askStr, 18);
+          if (bidWad > 0n && askWad >= bidWad) {
+            midWad = (bidWad + askWad) / 2n;
+          } else {
+            rejectedFrames++;
+            return;
+          }
+        } else if (typeof midStr === "string" && DECIMAL_POS_RE.test(midStr)) {
+          const pxWad = parseDecimalToScaled("ws.cex.mid", midStr, 18);
+          if (pxWad > 0n) midWad = pxWad;
+        }
+      } catch {
+        rejectedFrames++;
+        return;
+      }
+      if (midWad !== null) {
+        for (const sym of aliases) {
+          if (applyMid(sym, midWad, recvMsBig)) changed++;
+        }
+      }
+    }
+
+    if (changed > 0 && typeof onPriceUpdate === "function") {
+      onPriceUpdate({ protocol: proto, updates: changed, timestampMs: recvMsBig });
+    }
+  }
+
+  function scheduleReconnect() {
+    if (closed) return;
+    retries++;
+    const delay = Math.min(maxReconnectDelayMs, reconnectDelayMs * 2 ** Math.min(retries - 1, 6));
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+    if (typeof reconnectTimer.unref === "function") reconnectTimer.unref();
+  }
+
+  function connect() {
+    if (closed) return;
+    let ws;
+    try {
+      ws = new WebSocketImpl(endpoint.url);
+    } catch (err) {
+      errorCount++;
+      if (typeof onError === "function") onError({ endpoint: endpoint.redacted, error: errText(err, 160) });
+      scheduleReconnect();
+      return;
+    }
+    socket = ws;
+
+    const handleOpen = () => {
+      if (closed) {
+        try { ws.close(); } catch { /* ignore */ }
+        return;
+      }
+      retries = 0;
+      try {
+        if (proto === "hyperliquid_allmids") {
+          ws.send(JSON.stringify({ method: "subscribe", subscription: { type: "allMids" } }));
+        } else if (proto === "pyth_hermes" && idToSym.size > 0) {
+          ws.send(JSON.stringify({ type: "subscribe", ids: [...idToSym.keys()].map((id) => `0x${id}`) }));
+        } else if (proto === "cex_ticker" && Array.isArray(symbols) && symbols.length > 0) {
+          ws.send(JSON.stringify({ method: "SUBSCRIBE", params: symbols.map((s) => `${String(s).toLowerCase()}@bookTicker`), id: 1 }));
+        }
+      } catch (err) {
+        errorCount++;
+        if (typeof onError === "function") onError({ endpoint: endpoint.redacted, error: errText(err, 160) });
+      }
+    };
+
+    const handleMessage = (ev) => {
+      if (closed) return;
+      const raw = ev && typeof ev === "object" && "data" in ev ? ev.data : ev;
+      processFrame(raw);
+    };
+
+    const handleError = (ev) => {
+      errorCount++;
+      if (typeof onError === "function") {
+        onError({ endpoint: endpoint.redacted, error: redactUrl(ev?.error?.message || ev?.message || "ws error").slice(0, 160) });
+      }
+    };
+
+    const handleClose = () => {
+      if (socket === ws) socket = null;
+      if (!closed) scheduleReconnect();
+    };
+
+    if (typeof ws.addEventListener === "function") {
+      ws.addEventListener("open", handleOpen);
+      ws.addEventListener("message", handleMessage);
+      ws.addEventListener("error", handleError);
+      ws.addEventListener("close", handleClose);
+    } else {
+      ws.onopen = handleOpen;
+      ws.onmessage = handleMessage;
+      ws.onerror = handleError;
+      ws.onclose = handleClose;
+    }
+  }
+
+  connect();
+
+  function getFreshMids({ nowMs: evalNowMs = nowMs(), maxAgeMs = 15_000n } = {}) {
+    const nowBig = BigInt(Math.floor(evalNowMs));
+    const maxAgeBig = typeof maxAgeMs === "bigint" ? maxAgeMs : BigInt(maxAgeMs);
+    const mids = {};
+    for (const [sym, entry] of cache.entries()) {
+      if (entry.timestampMs <= nowBig && nowBig - entry.timestampMs <= maxAgeBig) {
+        mids[sym] = { priceWad: entry.priceWad, timestampMs: entry.timestampMs };
+      }
+    }
+    return { source: `ws_${proto}`, mids };
+  }
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (socket) {
+      try { socket.close(); } catch { /* ignore */ }
+      socket = null;
+    }
+  }
+
+  return Object.freeze({
+    active: true,
+    protocol: proto,
+    getFreshMids,
+    close,
+    stats: () => ({
+      active: !closed,
+      protocol: proto,
+      endpoint: endpoint.redacted,
+      framesReceived,
+      updatesApplied,
+      rejectedFrames,
+      errors: errorCount,
+      trackedSymbols: cache.size,
+    }),
+  });
+}
+
+async function mapWithConcurrency(items, concurrency, worker) {
+  const limit = Math.max(1, Math.min(concurrency, items.length || 1));
+  const out = new Array(items.length);
+  let cursor = 0;
+  async function runWorker() {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      out[idx] = await worker(items[idx], idx);
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return out;
+}
 
 /**
  * Validate raw on-chain oracle round/price data and convert to WAD (1e18) price.
@@ -409,10 +775,29 @@ export function buildPreStagePlan(result) {
   };
 }
 
+function parseOptionalJsonObject(name, raw) {
+  if (!raw || !String(raw).trim()) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(String(raw));
+  } catch {
+    throw new SafetyError("BAD_CONFIG", `${name} must be valid JSON object`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new SafetyError("BAD_CONFIG", `${name} must be a JSON object`);
+  }
+  return parsed;
+}
+
 export function oracleLagConfigFromEnv(env = process.env) {
   const enabled = parseFlag01("ORACLE_LAG_ENABLED", env.ORACLE_LAG_ENABLED, true);
   const rpcUrls = splitList(env.ORACLE_LAG_RPC_URLS || env.ORACLE_REBASE_RPC_URLS);
   const chainId = reqInt("ORACLE_LAG_CHAIN_ID", Number(env.ORACLE_LAG_CHAIN_ID || 1), { min: 1 });
+  const wsUrl = env.ORACLE_LAG_WS_URL ? validateWsUrl(env.ORACLE_LAG_WS_URL).url : "";
+  const wsProtocol = String(env.ORACLE_LAG_WS_PROTOCOL || "hyperliquid_allmids").trim().toLowerCase();
+  if (!SUPPORTED_WS_REF_PROTOCOLS.has(wsProtocol)) {
+    throw new SafetyError("BAD_CONFIG", `ORACLE_LAG_WS_PROTOCOL must be one of ${[...SUPPORTED_WS_REF_PROTOCOLS].join(", ")}`);
+  }
   return {
     enabled,
     rpcUrls,
@@ -421,6 +806,11 @@ export function oracleLagConfigFromEnv(env = process.env) {
     feedsFile: env.ORACLE_LAG_FEEDS_FILE || "",
     refQuotesFile: env.ORACLE_LAG_REF_QUOTES_FILE || "",
     hlInfoUrl: env.ORACLE_LAG_HL_INFO_URL || "",
+    wsUrl,
+    wsProtocol,
+    wsPriceIds: parseOptionalJsonObject("ORACLE_LAG_WS_PRICE_IDS_JSON", env.ORACLE_LAG_WS_PRICE_IDS_JSON),
+    rpcConcurrency: reqInt("ORACLE_LAG_RPC_CONCURRENCY", Number(env.ORACLE_LAG_RPC_CONCURRENCY || 4), { min: 1, max: 16 }),
+    rpcBatchSize: reqInt("ORACLE_LAG_RPC_BATCH_SIZE", Number(env.ORACLE_LAG_RPC_BATCH_SIZE || 32), { min: 1, max: 200 }),
     minNetProfitUsdMicro: parseDecimalToScaled("ORACLE_LAG_MIN_NET_PROFIT_USD", env.ORACLE_LAG_MIN_NET_PROFIT_USD || "5", 6),
     maxRefAgeMs: BigInt(reqInt("ORACLE_LAG_MAX_REF_AGE_MS", Number(env.ORACLE_LAG_MAX_REF_AGE_MS || 15_000), { min: 100 })),
     maxStaleGraceS: BigInt(reqInt("ORACLE_LAG_MAX_STALE_GRACE_S", Number(env.ORACLE_LAG_MAX_STALE_GRACE_S || 60), { min: 0 })),
@@ -565,7 +955,15 @@ async function fetchRefMids({ cfg, fetchImpl, nowMs }) {
   return null;
 }
 
-export async function scanOracleLag({ cfg, rpc, fetchImpl = globalThis.fetch, nowMs = Date.now(), sample = false } = {}) {
+export async function scanOracleLag({
+  cfg,
+  rpc,
+  refStream = null,
+  decimalsCache = null,
+  fetchImpl = globalThis.fetch,
+  nowMs = Date.now(),
+  sample = false,
+} = {}) {
   if (!cfg.enabled) {
     return { scanner: SCANNER_NAME, status: "DISABLED", results: [], plans: [], summary: {} };
   }
@@ -595,20 +993,64 @@ export async function scanOracleLag({ cfg, rpc, fetchImpl = globalThis.fetch, no
     if (!Array.isArray(feeds) || !feeds.length) {
       throw new SafetyError("INPUT_FILE_INVALID", "feeds file must be a non-empty JSON array");
     }
-    const refData = await fetchRefMids({ cfg, fetchImpl, nowMs });
-    if (!refData) {
+
+    const wsData =
+      refStream && typeof refStream.getFreshMids === "function"
+        ? refStream.getFreshMids({ nowMs, maxAgeMs: cfg.maxRefAgeMs ?? 15_000n })
+        : null;
+    const wsMids = wsData?.mids ?? {};
+    const neededAssets = new Set(feeds.map((f) => String(f.asset || "").toUpperCase()).filter(Boolean));
+    const wsCoversAll = neededAssets.size > 0 && [...neededAssets].every((sym) => Boolean(wsMids[sym]));
+    const hasHttpOrFileFallback = Boolean(cfg.refQuotesFile || cfg.hlInfoUrl);
+
+    if (!wsCoversAll && !hasHttpOrFileFallback && Object.keys(wsMids).length === 0) {
       return {
         scanner: SCANNER_NAME,
         status: "UNCONFIGURED",
         results: [],
         plans: [],
-        summary: { detail: "no reference mid feed configured (set ORACLE_LAG_HL_INFO_URL or ORACLE_LAG_REF_QUOTES_FILE)" },
+        summary: {
+          detail:
+            "no reference mid feed configured (set ORACLE_LAG_WS_URL, ORACLE_LAG_HL_INFO_URL, or ORACLE_LAG_REF_QUOTES_FILE)",
+        },
       };
     }
 
-    const head = await getHead(rpc);
+    // Run fallback reference fetch (only when needed) and on-chain head read CONCURRENTLY!
+    const [fallbackRefData, head] = await Promise.all([
+      !wsCoversAll && hasHttpOrFileFallback ? fetchRefMids({ cfg, fetchImpl, nowMs }) : Promise.resolve(null),
+      getHead(rpc),
+    ]);
+
+    const mergedMids = {};
+    let wsRefHits = 0;
+    let fallbackRefHits = 0;
+    if (fallbackRefData?.mids) {
+      for (const [sym, entry] of Object.entries(fallbackRefData.mids)) {
+        mergedMids[sym] = { ...entry, source: fallbackRefData.source };
+      }
+    }
+    for (const [sym, entry] of Object.entries(wsMids)) {
+      mergedMids[sym] = { ...entry, source: wsData.source };
+    }
+    for (const sym of neededAssets) {
+      if (wsMids[sym]) wsRefHits++;
+      else if (fallbackRefData?.mids?.[sym]) fallbackRefHits++;
+    }
+    const primaryRefSource =
+      wsRefHits > 0 && fallbackRefHits > 0
+        ? `${wsData.source}+${fallbackRefData.source}`
+        : wsRefHits > 0
+          ? wsData.source
+          : fallbackRefData?.source ?? wsData?.source ?? "none";
+
     const calls = [];
     const callMeta = [];
+    const perFeed = feeds.map((f) => ({
+      decimals: f.decimals !== undefined ? Number(f.decimals) : null,
+      oracle: null,
+      error: null,
+    }));
 
     for (let idx = 0; idx < feeds.length; idx++) {
       const f = feeds[idx];
@@ -617,33 +1059,50 @@ export async function scanOracleLag({ cfg, rpc, fetchImpl = globalThis.fetch, no
       if (kind === "pyth") {
         const priceId = reqBytes32(`feeds[${idx}].priceId`, f.priceId);
         calls.push({ target: addr, fn: FN_PYTH_GET_PRICE_UNSAFE, args: [priceId] });
-        callMeta.push({ idx, role: "pyth" });
+        callMeta.push({ idx, role: "pyth", addr });
       } else {
         calls.push({ target: addr, fn: FN_LATEST_ROUND_DATA, args: [] });
-        callMeta.push({ idx, role: "round" });
-        if (f.decimals === undefined) {
-          calls.push({ target: addr, fn: FN_DECIMALS, args: [] });
-          callMeta.push({ idx, role: "decimals" });
+        callMeta.push({ idx, role: "round", addr });
+        if (perFeed[idx].decimals === null) {
+          const decCacheKey = `${cfg.chainId ?? 1}:${addr}`;
+          const cachedDec = decimalsCache instanceof Map ? decimalsCache.get(decCacheKey) : undefined;
+          if (cachedDec !== undefined) {
+            perFeed[idx].decimals = cachedDec;
+          } else {
+            calls.push({ target: addr, fn: FN_DECIMALS, args: [] });
+            callMeta.push({ idx, role: "decimals", addr, decCacheKey });
+          }
         }
       }
     }
 
-    const replies = await callMany(rpc, calls, { blockTag: `0x${head.number.toString(16)}` });
-    const perFeed = feeds.map((f) => ({
-      decimals: f.decimals !== undefined ? Number(f.decimals) : null,
-      oracle: null,
-      error: null,
-    }));
+    // Execute chunked Multicall3 oracle reads concurrently with bounded concurrency!
+    const batchSize = Math.max(1, Number(cfg.rpcBatchSize || 32));
+    const concurrency = Math.max(1, Number(cfg.rpcConcurrency || 4));
+    const blockTag = `0x${head.number.toString(16)}`;
+    const chunks = [];
+    for (let start = 0; start < calls.length; start += batchSize) {
+      chunks.push(calls.slice(start, start + batchSize));
+    }
+    const chunkReplies =
+      chunks.length <= 1
+        ? chunks.length === 1
+          ? [await callMany(rpc, chunks[0], { blockTag })]
+          : []
+        : await mapWithConcurrency(chunks, concurrency, (chunk) => callMany(rpc, chunk, { blockTag }));
+    const replies = chunkReplies.flat();
 
     for (let i = 0; i < replies.length; i++) {
-      const { idx, role } = callMeta[i];
+      const { idx, role, decCacheKey } = callMeta[i];
       const rep = replies[i];
       if (!rep.ok) {
         perFeed[idx].error = rep.error;
         continue;
       }
       if (role === "decimals") {
-        perFeed[idx].decimals = Number(rep.value[0]);
+        const decVal = Number(rep.value[0]);
+        perFeed[idx].decimals = decVal;
+        if (decimalsCache instanceof Map && decCacheKey) decimalsCache.set(decCacheKey, decVal);
       } else if (role === "round") {
         const [roundId, answer, _startedAt, updatedAtS, answeredInRound] = rep.value;
         perFeed[idx].oracle = { oracleKind: String(feeds[idx].oracleKind || "chainlink").toLowerCase(), roundId, answer, updatedAtS, answeredInRound };
@@ -656,7 +1115,7 @@ export async function scanOracleLag({ cfg, rpc, fetchImpl = globalThis.fetch, no
     const nowBigMs = BigInt(nowMs);
     const results = feeds.map((f, idx) => {
       const assetKey = String(f.asset || "").toUpperCase();
-      const refEntry = refData.mids[assetKey];
+      const refEntry = mergedMids[assetKey];
       const pf = perFeed[idx];
       const oracle = pf.oracle
         ? pf.oracle.oracleKind === "pyth"
@@ -669,7 +1128,7 @@ export async function scanOracleLag({ cfg, rpc, fetchImpl = globalThis.fetch, no
           chain: f.chain || cfg.chainName,
           asset: f.asset,
           oracleProvider: f.oracleKind || "chainlink",
-          refSource: refData.source,
+          refSource: refEntry?.source ?? primaryRefSource,
           refMidWad: refEntry ? refEntry.priceWad : 0n,
           refTimestampMs: refEntry ? refEntry.timestampMs : undefined,
           deviationThresholdBp: BigInt(f.deviationThresholdBp ?? 50),
@@ -703,6 +1162,11 @@ export async function scanOracleLag({ cfg, rpc, fetchImpl = globalThis.fetch, no
       summary: {
         blockNumber: head.number,
         blockTimestampS: head.timestampS,
+        refSource: primaryRefSource,
+        wsRefHits,
+        fallbackRefHits,
+        rpcBatches: chunks.length,
+        rpcConcurrency: concurrency,
         feedsEvaluated: results.length,
         imminentCount: results.filter((r) => r.imminentPush).length,
         preStagedCount: plans.length,

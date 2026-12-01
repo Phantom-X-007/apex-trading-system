@@ -69,6 +69,281 @@ export const DEFAULT_STATE_DIR = path.join(REPO_ROOT, "state", "paper", "keepers
 // Hard Lane A boundary: this standalone dry-run package never broadcasts live transactions.
 export const LIVE_BROADCAST_CAPABLE = false;
 export const SCHEMA = "APEX_KEEPERS_EVM_STATUS_V1";
+export const PGA_ADVISORY_SCHEMA = "apex.pga_gas_optimizer.fee_advisory.v1";
+export const DEFAULT_PGA_ADVISORY_PATH = path.join(REPO_ROOT, "state", "paper", "pga_gas_optimizer", "fee_advisory.json");
+
+const WS_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const HEX_QTY_RE = /^0x(0|[1-9a-fA-F][0-9a-fA-F]{0,31})$/;
+
+function sortJsonKeys(x) {
+  if (Array.isArray(x)) return x.map(sortJsonKeys);
+  if (x && typeof x === "object") {
+    return Object.fromEntries(Object.keys(x).sort().map((k) => [k, sortJsonKeys(x[k])]));
+  }
+  return x;
+}
+
+function parseNonNegBigInt(val) {
+  if (typeof val === "bigint" && val >= 0n) return val;
+  if (typeof val === "string" && /^(0|[1-9][0-9]{0,77})$/.test(val)) return BigInt(val);
+  if (typeof val === "number" && Number.isSafeInteger(val) && val >= 0) return BigInt(val);
+  return null;
+}
+
+/**
+ * Verifies canonical SHA-256 seal on a `pga_gas_optimizer/fee_advisory.json` document.
+ */
+function verifyPgaAdvisorySeal(adv) {
+  if (!adv || typeof adv !== "object" || typeof adv.sha256 !== "string") return false;
+  const { sha256, ...body } = adv;
+  if (!/^[0-9a-fA-F]{64}$/.test(sha256)) return false;
+  const want = crypto.createHash("sha256").update(JSON.stringify(sortJsonKeys(body))).digest();
+  const got = Buffer.from(sha256, "hex");
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
+
+/**
+ * Optional, fail-closed reader for `pga_gas_optimizer/fee_advisory.json`.
+ * Verifies schema, disarmed flags, canonical SHA-256 seal, HALT state, mode, and TTL before
+ * returning exact `BigInt` wei fee bounds. Never throws on missing/stale/corrupt files.
+ */
+export function readPgaFeeAdvisory({
+  filePath = DEFAULT_PGA_ADVISORY_PATH,
+  chainId,
+  nowMs = Date.now(),
+  requireLive = true,
+  verifySeal = true,
+  fsImpl = fs,
+} = {}) {
+  const fail = (reason, extra = {}) => ({ ok: false, reason, chainId: chainId ?? null, ...extra });
+  if (!filePath || typeof filePath !== "string") return fail("ADVISORY_PATH_MISSING");
+  let text;
+  try {
+    text = fsImpl.readFileSync(filePath, "utf8");
+  } catch (err) {
+    return fail(err && err.code === "ENOENT" ? "ADVISORY_NOT_FOUND" : "ADVISORY_UNREADABLE");
+  }
+  let adv;
+  try {
+    adv = JSON.parse(text);
+  } catch {
+    return fail("ADVISORY_INVALID_JSON");
+  }
+  if (!adv || typeof adv !== "object" || Array.isArray(adv)) return fail("ADVISORY_MALFORMED");
+  if (adv.schema !== PGA_ADVISORY_SCHEMA) return fail("ADVISORY_SCHEMA_MISMATCH");
+  if (adv.armed !== false || adv.liveOrderCapable !== false) return fail("ADVISORY_DISARMED_INVARIANT_VIOLATED");
+  if (verifySeal && !verifyPgaAdvisorySeal(adv)) return fail("ADVISORY_SHA256_MISMATCH");
+  if (adv.halted === true) return fail("ADVISORY_HALTED", { haltFile: adv.haltFile ?? null });
+  if (requireLive && adv.mode !== "live") return fail("ADVISORY_NOT_LIVE", { mode: adv.mode ?? null });
+  if (typeof adv.validUntilMs !== "number" || !Number.isFinite(adv.validUntilMs) || nowMs > adv.validUntilMs) {
+    return fail("ADVISORY_EXPIRED", { validUntilMs: adv.validUntilMs ?? null });
+  }
+  const key = String(chainId);
+  const fast = adv.fleetFastRead?.chains?.[key] ?? null;
+  const full = adv.chains?.[key] ?? null;
+  const baseNextgen = key === String(BASE_CHAIN_ID) ? adv.nextgenMultiChainGas?.baseFlashblocks ?? null : null;
+  if (!fast && !full && !baseNextgen) return fail("ADVISORY_CHAIN_MISSING");
+  if (fast && fast.status !== "OK") return fail("ADVISORY_CHAIN_NO_ADVICE", { error: fast.error ?? null });
+  if (!fast && full && full.status !== "OK") return fail("ADVISORY_CHAIN_NO_ADVICE", { error: full.error ?? null });
+
+  const gasWar = Boolean(fast?.gasWar ?? full?.gasWarAnyTier ?? false);
+  const bidTier = !fast && Array.isArray(full?.tiers) ? full.tiers.find((t) => t.decision === "BID") ?? null : null;
+  const maxPriorityFeePerGasWei = parseNonNegBigInt(
+    fast?.recommendedPriorityFeeWei ?? bidTier?.maxPriorityFeePerGasWei ?? baseNextgen?.recommendedPriorityFeeWei,
+  );
+  const maxFeePerGasWei = parseNonNegBigInt(
+    fast?.recommendedMaxFeePerGasWei ?? bidTier?.maxFeePerGasWei ?? baseNextgen?.maxFeePerGasWei,
+  );
+  const nextBaseFeeWei = parseNonNegBigInt(fast?.nextBaseFeeWei ?? full?.head?.nextBaseFeeWei);
+  const blockNumber = parseNonNegBigInt(fast?.blockNumber ?? full?.head?.blockNumber);
+  const decision = fast?.decision ?? (gasWar ? "BACKOFF_GAS_WAR" : maxPriorityFeePerGasWei !== null ? "BID" : "NO_BID_TIER");
+
+  return {
+    ok: true,
+    reason: null,
+    schema: adv.schema,
+    chainId: Number(chainId),
+    decision,
+    gasWar,
+    blockNumber,
+    nextBaseFeeWei,
+    maxPriorityFeePerGasWei,
+    maxFeePerGasWei,
+    validUntilMs: adv.validUntilMs,
+    wsRaceActive: Boolean(fast?.wsRaceActive),
+    sha256: adv.sha256,
+  };
+}
+
+/** Validates a read-only WS URL (`wss://`, or `ws://` strictly on loopback, zero credentials). */
+export function validateWsUrl(url) {
+  if (typeof url !== "string" || !url.trim()) throw new RangeError("WS URL must be a non-empty string");
+  const raw = url.trim();
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new RangeError(`invalid WS URL: ${redactUrl(raw).slice(0, 64)}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new RangeError(`WS URL must not contain credentials: ${redactUrl(raw).slice(0, 64)}`);
+  }
+  const loopback = WS_LOOPBACK_HOSTS.has(parsed.hostname);
+  if (parsed.protocol !== "wss:" && !(parsed.protocol === "ws:" && loopback)) {
+    throw new RangeError(`WS URL must be wss:// (or loopback ws://): ${redactUrl(raw).slice(0, 64)}`);
+  }
+  return { url: raw, redacted: redactUrl(raw), loopback };
+}
+
+/**
+ * Event-driven WS `eth_subscribe("newHeads")` trigger using Node 22 built-in `WebSocket`
+ * (injectable via `WebSocketImpl` for deterministic tests). Falls back gracefully to HTTP polling
+ * when WS URLs are empty or connections drop. Strictly disarmed (`KEEPER_LIVE_ARMED=0`).
+ */
+export function createWsNewHeadsTrigger({
+  urls = [],
+  label = "evm",
+  onHead = () => {},
+  onError = () => {},
+  WebSocketImpl = globalThis.WebSocket,
+  reconnectDelayMs = 2_000,
+  maxReconnectDelayMs = 30_000,
+  env = process.env,
+} = {}) {
+  assertKeeperDisarmed(env);
+  const normalized = (Array.isArray(urls) ? urls : []).filter(Boolean).map((u) => validateWsUrl(u));
+  if (normalized.length === 0 || typeof WebSocketImpl !== "function") {
+    return Object.freeze({
+      active: false,
+      close: () => {},
+      stats: () => ({ active: false, label, endpoints: [], highestBlock: null, headsReceived: 0, triggersEmitted: 0, errors: 0 }),
+    });
+  }
+
+  let closed = false;
+  let highestBlock = null;
+  let headsReceived = 0;
+  let triggersEmitted = 0;
+  let errorCount = 0;
+  const sockets = new Map();
+  const timers = new Map();
+  const retries = new Map();
+
+  function schedule(idx, ep) {
+    if (closed) return;
+    const n = (retries.get(idx) ?? 0) + 1;
+    retries.set(idx, n);
+    const delay = Math.min(maxReconnectDelayMs, reconnectDelayMs * 2 ** Math.min(n - 1, 6));
+    const prev = timers.get(idx);
+    if (prev) clearTimeout(prev);
+    const t = setTimeout(() => {
+      timers.delete(idx);
+      connect(idx, ep);
+    }, delay);
+    if (typeof t.unref === "function") t.unref();
+    timers.set(idx, t);
+  }
+
+  function connect(idx, ep) {
+    if (closed) return;
+    let ws;
+    try {
+      ws = new WebSocketImpl(ep.url);
+    } catch (err) {
+      errorCount++;
+      onError({ label, endpoint: ep.redacted, error: errText(err, 160) });
+      schedule(idx, ep);
+      return;
+    }
+    sockets.set(idx, ws);
+
+    const handleOpen = () => {
+      if (closed) {
+        try { ws.close(); } catch { /* ignore */ }
+        return;
+      }
+      retries.set(idx, 0);
+      try {
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] }));
+      } catch (err) {
+        errorCount++;
+        onError({ label, endpoint: ep.redacted, error: errText(err, 160) });
+      }
+    };
+
+    const handleMessage = (ev) => {
+      if (closed) return;
+      const raw = ev && typeof ev === "object" && "data" in ev ? ev.data : ev;
+      let msg;
+      try {
+        msg = JSON.parse(typeof raw === "string" ? raw : Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw ?? ""));
+      } catch {
+        return;
+      }
+      if (!msg || msg.method !== "eth_subscription") return;
+      const res = msg.params?.result;
+      if (!res || typeof res.number !== "string" || !HEX_QTY_RE.test(res.number)) return;
+      const blockNumber = BigInt(res.number);
+      const timestampS = typeof res.timestamp === "string" && HEX_QTY_RE.test(res.timestamp) ? BigInt(res.timestamp) : null;
+      const baseFeePerGas = typeof res.baseFeePerGas === "string" && HEX_QTY_RE.test(res.baseFeePerGas) ? BigInt(res.baseFeePerGas) : null;
+      headsReceived++;
+      if (highestBlock === null || blockNumber > highestBlock) {
+        highestBlock = blockNumber;
+        triggersEmitted++;
+        onHead({ label, endpoint: ep.redacted, blockNumber, timestampS, baseFeePerGas });
+      }
+    };
+
+    const handleError = (ev) => {
+      errorCount++;
+      onError({ label, endpoint: ep.redacted, error: redactUrl(ev?.error?.message || ev?.message || "ws error").slice(0, 160) });
+    };
+
+    const handleClose = () => {
+      if (sockets.get(idx) === ws) sockets.delete(idx);
+      if (!closed) schedule(idx, ep);
+    };
+
+    if (typeof ws.addEventListener === "function") {
+      ws.addEventListener("open", handleOpen);
+      ws.addEventListener("message", handleMessage);
+      ws.addEventListener("error", handleError);
+      ws.addEventListener("close", handleClose);
+    } else {
+      ws.onopen = handleOpen;
+      ws.onmessage = handleMessage;
+      ws.onerror = handleError;
+      ws.onclose = handleClose;
+    }
+  }
+
+  normalized.forEach((ep, idx) => connect(idx, ep));
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    for (const t of timers.values()) clearTimeout(t);
+    timers.clear();
+    for (const ws of sockets.values()) {
+      try { ws.close(); } catch { /* ignore */ }
+    }
+    sockets.clear();
+  }
+
+  return Object.freeze({
+    active: true,
+    close,
+    stats: () => ({
+      active: !closed,
+      label,
+      endpoints: normalized.map((e) => e.redacted),
+      highestBlock: highestBlock === null ? null : highestBlock.toString(),
+      headsReceived,
+      triggersEmitted,
+      errors: errorCount,
+    }),
+  });
+}
 
 // -----------------------------------------------------------------------------
 // Coalesced Loop & Size-Rotated Redacted Event Logger
@@ -211,6 +486,7 @@ function parseJsonEnv(raw, fallback, name) {
 }
 
 export function loadRunnerConfig(env = process.env, overrides = {}) {
+  assertKeeperDisarmed(env);
   const stateDir = path.resolve(overrides.stateDir || env.KEEPER_STATE_DIR || DEFAULT_STATE_DIR);
   const haltPath = path.resolve(overrides.haltPath || env.KEEPER_HALT_FILE || path.join(stateDir, "HALT"));
   const breakerStatePath = path.join(stateDir, "breaker_state.json");
@@ -222,13 +498,20 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
     throw new RangeError(`invalid pollMs: ${pollMsRaw} (must be in [250, 3600000])`);
   }
 
+  const ethWsUrls = parseUrlList(env.KEEPER_ETH_WS_URLS || env.KEEPER_ETH_WS_URL);
+  const baseWsUrls = parseUrlList(env.KEEPER_BASE_WS_URLS || env.KEEPER_BASE_WS_URL);
+  for (const u of [...ethWsUrls, ...baseWsUrls]) validateWsUrl(u);
+
+  const pgaAdvisoryRaw = String(overrides.pgaAdvisoryPath ?? env.KEEPER_PGA_ADVISORY_FILE ?? "").trim();
+
   return {
-    liveArmed: env.KEEPER_LIVE_ARMED === "1", // strictly false unless explicitly "1" (and Lane A still blocks broadcast)
+    liveArmed: false,
     stateDir,
     haltPath,
     breakerStatePath,
     statusPath,
     eventsPath,
+    pgaAdvisoryPath: pgaAdvisoryRaw ? path.resolve(pgaAdvisoryRaw) : null,
     pollMs: Math.floor(pollMsRaw),
     maxLogBytes: Number(env.KEEPER_LOG_MAX_BYTES || 10 * 1024 * 1024),
     maxLogFiles: Number(env.KEEPER_LOG_MAX_FILES || 3),
@@ -239,6 +522,8 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
     maxConsecutiveReverts: Number(env.KEEPER_MAX_CONSECUTIVE_REVERTS || 3),
     ethRpcUrls: parseUrlList(env.KEEPER_ETH_RPC_URLS || env.KEEPER_ETH_RPC_URL),
     baseRpcUrls: parseUrlList(env.KEEPER_BASE_RPC_URLS || env.KEEPER_BASE_RPC_URL),
+    ethWsUrls,
+    baseWsUrls,
     pegKeeper: {
       enabled: env.KEEPER_ENABLE_PEGKEEPER !== "0",
       minProfitUsdWad: parseDecimalToBigInt(env.KEEPER_PEG_MIN_PROFIT_USD || "2.00", 18),
@@ -307,7 +592,9 @@ export async function runKeeperCycle({
   baseRpc = null,
   broadcastFn = null,
   accelerator = null,
+  pgaAdvisoryPath = null,
   now = () => Date.now(),
+  fsImpl = fs,
 } = {}) {
   const startedMs = now();
   const cycleMonoStartNs = accelerator ? readMonotonicNs() : null;
@@ -331,6 +618,7 @@ export async function runKeeperCycle({
   };
   const broadcastAttempts = [];
   const nextgenRoutingPlans = [];
+  let pgaAdvisorySummary = null;
 
   if (!breakerStatus.ok) {
     events.push({
@@ -340,6 +628,39 @@ export async function runKeeperCycle({
       reason: redactUrl(breakerStatus.reason),
     });
   } else {
+    const resolvedAdvisoryPath = pgaAdvisoryPath ?? config.pgaAdvisoryPath ?? null;
+    let ethPriorityFeeWei = config.pegKeeper.priorityFeeWei;
+    let skyPriorityFeeWei = config.sky.priorityFeeWei;
+    let basePriorityFeeWei = config.avantis.l2PriorityFeeWei;
+    if (resolvedAdvisoryPath) {
+      const ethAdv = readPgaFeeAdvisory({ filePath: resolvedAdvisoryPath, chainId: ETH_L1_CHAIN_ID, nowMs: startedMs, fsImpl });
+      const baseAdv = readPgaFeeAdvisory({ filePath: resolvedAdvisoryPath, chainId: Number(BASE_CHAIN_ID), nowMs: startedMs, fsImpl });
+      if (ethAdv.ok && !ethAdv.gasWar && ethAdv.maxPriorityFeePerGasWei !== null && ethAdv.maxPriorityFeePerGasWei <= config.pegKeeper.maxBaseFeeWei) {
+        ethPriorityFeeWei = ethAdv.maxPriorityFeePerGasWei;
+      }
+      if (ethAdv.ok && !ethAdv.gasWar && ethAdv.maxPriorityFeePerGasWei !== null && ethAdv.maxPriorityFeePerGasWei <= config.sky.maxBaseFeeWei) {
+        skyPriorityFeeWei = ethAdv.maxPriorityFeePerGasWei;
+      }
+      if (baseAdv.ok && !baseAdv.gasWar && baseAdv.maxPriorityFeePerGasWei !== null && baseAdv.maxPriorityFeePerGasWei <= config.avantis.maxL2BaseFeeWei) {
+        basePriorityFeeWei = baseAdv.maxPriorityFeePerGasWei;
+      }
+      pgaAdvisorySummary = {
+        schema: PGA_ADVISORY_SCHEMA,
+        ethereum: {
+          ok: ethAdv.ok,
+          reason: ethAdv.reason,
+          gasWar: ethAdv.gasWar ?? false,
+          appliedPriorityFeeWei: ethPriorityFeeWei,
+        },
+        base: {
+          ok: baseAdv.ok,
+          reason: baseAdv.reason,
+          gasWar: baseAdv.gasWar ?? false,
+          appliedPriorityFeeWei: basePriorityFeeWei,
+        },
+      };
+    }
+
     const resolvedEthRpc =
       ethRpc ||
       (config.ethRpcUrls.length > 0
@@ -358,24 +679,25 @@ export async function runKeeperCycle({
           })
         : null);
 
-    // 1. Curve PegKeeperV2
+    // Run Curve PegKeeperV2, Sky Dog.bark()/Clipper.redo(), and Avantis Base concurrently via Promise.allSettled!
+    const hasSkyTargets = config.sky.vaults.length > 0 || config.sky.auctions.length > 0;
+    const scanTasks = [];
+
     if (config.pegKeeper.enabled && resolvedEthRpc && config.pegKeeper.pools.length > 0) {
-      try {
-        const res = await scanPegKeepersV2({
+      scanTasks.push({
+        key: "curve_pegkeeper_v2",
+        errorEvent: "pegkeeper_scan_error",
+        promise: scanPegKeepersV2({
           rpc: resolvedEthRpc,
           pools: config.pegKeeper.pools,
           ethPriceUsdWad: config.ethPriceUsdWad,
           keeperAddress: config.keeperAddress,
           minProfitUsdWad: config.pegKeeper.minProfitUsdWad,
           maxBaseFeeWei: config.pegKeeper.maxBaseFeeWei,
-          priorityFeeWei: config.pegKeeper.priorityFeeWei,
+          priorityFeeWei: ethPriorityFeeWei,
           nowS: () => Math.floor(now() / 1000),
-        });
-        keepers.curve_pegkeeper_v2 = { status: "ok", ...res };
-      } catch (err) {
-        keepers.curve_pegkeeper_v2 = { status: "error", error: errText(err, 180), ready: 0, opportunities: [] };
-        events.push({ ts: new Date(now()).toISOString(), level: "error", event: "pegkeeper_scan_error", error: errText(err, 180) });
-      }
+        }),
+      });
     } else if (config.pegKeeper.enabled) {
       keepers.curve_pegkeeper_v2 = {
         status: "idle_unconfigured",
@@ -385,11 +707,11 @@ export async function runKeeperCycle({
       };
     }
 
-    // 2. Sky Dog.bark() & Clipper.redo()
-    const hasSkyTargets = config.sky.vaults.length > 0 || config.sky.auctions.length > 0;
     if (config.sky.enabled && resolvedEthRpc && hasSkyTargets) {
-      try {
-        const res = await scanSkyBarkRedo({
+      scanTasks.push({
+        key: "sky_bark_redo",
+        errorEvent: "sky_scan_error",
+        promise: scanSkyBarkRedo({
           rpc: resolvedEthRpc,
           dogAddress: config.sky.dogAddress,
           vatAddress: config.sky.vatAddress,
@@ -399,13 +721,9 @@ export async function runKeeperCycle({
           ethPriceUsdWad: config.ethPriceUsdWad,
           minProfitUsdWad: config.sky.minProfitUsdWad,
           maxBaseFeeWei: config.sky.maxBaseFeeWei,
-          priorityFeeWei: config.sky.priorityFeeWei,
-        });
-        keepers.sky_bark_redo = { status: "ok", ...res };
-      } catch (err) {
-        keepers.sky_bark_redo = { status: "error", error: errText(err, 180), ready: 0, opportunities: [] };
-        events.push({ ts: new Date(now()).toISOString(), level: "error", event: "sky_scan_error", error: errText(err, 180) });
-      }
+          priorityFeeWei: skyPriorityFeeWei,
+        }),
+      });
     } else if (config.sky.enabled) {
       keepers.sky_bark_redo = {
         status: "idle_unconfigured",
@@ -415,10 +733,11 @@ export async function runKeeperCycle({
       };
     }
 
-    // 3. Avantis Base (chain 8453)
     if (config.avantis.enabled && resolvedBaseRpc && config.avantis.tradingContract && config.avantis.trades.length > 0) {
-      try {
-        const res = await scanAvantisBase({
+      scanTasks.push({
+        key: "avantis_base",
+        errorEvent: "avantis_scan_error",
+        promise: scanAvantisBase({
           rpc: resolvedBaseRpc,
           tradingContract: config.avantis.tradingContract,
           keeperAddress: config.keeperAddress,
@@ -429,14 +748,10 @@ export async function runKeeperCycle({
           maxOracleAgeS: config.avantis.maxOracleAgeS,
           minProfitUsdWad: config.avantis.minProfitUsdWad,
           maxL2BaseFeeWei: config.avantis.maxL2BaseFeeWei,
-          l2PriorityFeeWei: config.avantis.l2PriorityFeeWei,
+          l2PriorityFeeWei: basePriorityFeeWei,
           nowS: () => Math.floor(now() / 1000),
-        });
-        keepers.avantis_base = { status: "ok", ...res };
-      } catch (err) {
-        keepers.avantis_base = { status: "error", error: errText(err, 180), ready: 0, opportunities: [] };
-        events.push({ ts: new Date(now()).toISOString(), level: "error", event: "avantis_scan_error", error: errText(err, 180) });
-      }
+        }),
+      });
     } else if (config.avantis.enabled) {
       keepers.avantis_base = {
         status: "idle_unconfigured",
@@ -444,6 +759,21 @@ export async function runKeeperCycle({
         ready: 0,
         opportunities: [],
       };
+    }
+
+    if (scanTasks.length > 0) {
+      const settled = await Promise.allSettled(scanTasks.map((t) => t.promise));
+      for (let i = 0; i < scanTasks.length; i++) {
+        const task = scanTasks[i];
+        const outcome = settled[i];
+        if (outcome.status === "fulfilled") {
+          keepers[task.key] = { status: "ok", ...outcome.value };
+        } else {
+          const msg = errText(outcome.reason, 180);
+          keepers[task.key] = { status: "error", error: msg, ready: 0, opportunities: [] };
+          events.push({ ts: new Date(now()).toISOString(), level: "error", event: task.errorEvent, error: msg });
+        }
+      }
     }
 
     // Run every SIMULATED_READY opportunity through the Wave 41-C next-gen router planner
@@ -566,6 +896,8 @@ export async function runKeeperCycle({
       plans: nextgenRoutingPlans,
     },
     keepers,
+    scanConcurrency: "parallel_allSettled",
+    ...(pgaAdvisorySummary ? { pgaAdvisory: pgaAdvisorySummary } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
   });
 
@@ -1091,27 +1423,36 @@ export function createEvmKeeperAccelerator({
 // CLI Entrypoint
 // -----------------------------------------------------------------------------
 
-async function main() {
-  const cli = parseCliArgs(process.argv.slice(2));
-  if (cli.help) {
-    process.stdout.write(
-      [
-        "APEX Wave 17-C — Zero-Collateral Permissionless EOA Protocol Keepers (Pure Lane A Dry-Run)",
-        "Usage:",
-        "  node keeper_runner.mjs --once [--state-dir <path>]",
-        "  node keeper_runner.mjs --poll-ms 3000 [--state-dir <path>]",
-        "",
-        "Safety: KEEPER_LIVE_ARMED=0 by default; Lane A build never signs or broadcasts live transactions.",
-        "Kill-switch: create state/paper/keepers_evm/HALT to immediately halt execution.",
-      ].join("\n") + "\n",
-    );
-    return;
+export async function main(argv = process.argv.slice(2), env = process.env, deps = {}) {
+  const stdout = deps.stdout ?? process.stdout;
+  const stderr = deps.stderr ?? process.stderr;
+  let cli;
+  let config;
+  try {
+    assertKeeperDisarmed(env);
+    cli = parseCliArgs(argv);
+    if (cli.help) {
+      stdout.write(
+        [
+          "APEX Wave 17-C — Zero-Collateral Permissionless EOA Protocol Keepers (Pure Lane A Dry-Run)",
+          "Usage:",
+          "  node keeper_runner.mjs --once [--state-dir <path>]",
+          "  node keeper_runner.mjs --poll-ms 3000 [--state-dir <path>]",
+          "",
+          "Safety: KEEPER_LIVE_ARMED=0 by default; any non-0 value exits 2 before any I/O.",
+          "Kill-switch: create state/paper/keepers_evm/HALT to immediately halt execution.",
+        ].join("\n") + "\n",
+      );
+      return 0;
+    }
+    config = loadRunnerConfig(env, {
+      ...(cli.pollMs != null ? { pollMs: cli.pollMs } : {}),
+      ...(cli.stateDir != null ? { stateDir: cli.stateDir } : {}),
+    });
+  } catch (err) {
+    stderr.write(`${redactUrl(`[keeper_runner] refused: ${errText(err, 240)}`)}\n`);
+    return 2;
   }
-
-  const config = loadRunnerConfig(process.env, {
-    ...(cli.pollMs != null ? { pollMs: cli.pollMs } : {}),
-    ...(cli.stateDir != null ? { stateDir: cli.stateDir } : {}),
-  });
 
   const breaker = createKeeperBreaker({
     statePath: config.breakerStatePath,
@@ -1119,40 +1460,99 @@ async function main() {
     maxRollingGasUsd: config.maxRollingGasUsd,
     windowS: config.breakerWindowS,
     maxConsecutiveReverts: config.maxConsecutiveReverts,
+    now: deps.now,
   });
 
   if (cli.once) {
-    const out = await runKeeperCycle({ config, breaker });
-    process.stdout.write(`${redactUrl(JSON.stringify(out))}\n`);
-    return;
+    const out = await runKeeperCycle({
+      config,
+      breaker,
+      ethRpc: deps.ethRpc ?? null,
+      baseRpc: deps.baseRpc ?? null,
+      now: deps.now ?? (() => Date.now()),
+    });
+    stdout.write(`${redactUrl(JSON.stringify(out))}\n`);
+    return out.breaker?.ok === false ? 3 : 0;
   }
 
+  let cycles = 0;
+  let onCycleDone = null;
   const loop = createCoalescedLoop(
     async () => {
-      const out = await runKeeperCycle({ config, breaker });
-      process.stdout.write(
+      cycles += 1;
+      const out = await runKeeperCycle({
+        config,
+        breaker,
+        ethRpc: deps.ethRpc ?? null,
+        baseRpc: deps.baseRpc ?? null,
+        now: deps.now ?? (() => Date.now()),
+      });
+      stdout.write(
         `${redactUrl(JSON.stringify({ ts: out.updatedUtc, mode: out.mode, halted: out.breaker.halted, totalReady: out.totalReady, durationMs: out.durationMs }))}\n`,
       );
+      if (typeof onCycleDone === "function") onCycleDone();
     },
     {
       onError: (err) => {
-        process.stderr.write(`${redactUrl(`[keeper_runner] cycle error: ${errText(err, 200)}`)}\n`);
+        stderr.write(`${redactUrl(`[keeper_runner] cycle error: ${errText(err, 200)}`)}\n`);
       },
     },
   );
 
-  await loop.trigger();
-  const timer = setInterval(() => {
-    void loop.trigger();
-  }, config.pollMs);
-
-  const shutdown = () => {
-    clearInterval(timer);
-    process.stdout.write("[keeper_runner] shutting down cleanly\n");
-    process.exit(0);
+  const wsTriggers = [];
+  const startWs = (urls, label) => {
+    if (!urls.length) return;
+    const trig = createWsNewHeadsTrigger({
+      urls,
+      label,
+      WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
+      env,
+      onHead: () => {
+        void loop.trigger();
+      },
+      onError: (e) => {
+        stderr.write(`${redactUrl(`[keeper_runner] ws(${e.label}) ${e.endpoint}: ${e.error}`)}\n`);
+      },
+    });
+    wsTriggers.push(trig);
   };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  startWs(config.ethWsUrls, "ethereum");
+  startWs(config.baseWsUrls, "base");
+
+  await loop.trigger();
+  if (deps.maxCycles !== undefined && cycles >= deps.maxCycles) {
+    for (const t of wsTriggers) t.close();
+    return 0;
+  }
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(timer);
+      onCycleDone = null;
+      for (const t of wsTriggers) t.close();
+      process.removeListener("SIGINT", shutdown);
+      process.removeListener("SIGTERM", shutdown);
+      resolve(code);
+    };
+    const checkMax = () => {
+      if (deps.maxCycles !== undefined && cycles >= deps.maxCycles) finish(0);
+    };
+    onCycleDone = checkMax;
+    const timer = setInterval(() => {
+      void loop.trigger();
+    }, config.pollMs);
+
+    const shutdown = () => {
+      stdout.write("[keeper_runner] shutting down cleanly\n");
+      finish(0);
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    checkMax();
+  });
 }
 
 const isDirectRun =
@@ -1160,8 +1560,13 @@ const isDirectRun =
   path.resolve(process.argv[1]).toLowerCase() === path.resolve(__filename).toLowerCase();
 
 if (isDirectRun) {
-  main().catch((err) => {
-    process.stderr.write(`${redactUrl(`[keeper_runner] fatal: ${errText(err, 240)}`)}\n`);
-    process.exit(1);
-  });
+  main().then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err) => {
+      process.stderr.write(`${redactUrl(`[keeper_runner] fatal: ${errText(err, 240)}`)}\n`);
+      process.exit(1);
+    },
+  );
 }
