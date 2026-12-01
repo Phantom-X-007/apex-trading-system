@@ -7,17 +7,18 @@
  * to start the disarmed fleet, and which owner inputs are still missing?"
  *
  * Usage (from the repository root):
- *   node deploy/tomorrow_golive_launch.mjs --dry-run-manifest [--json] [--host tokyo|eu-us|all] [--root DIR]
+ *   node deploy/tomorrow_golive_launch.mjs --dry-run-manifest [--json] [--host tokyo|eu-us|all] [--phase 1|2|3|4|all] [--root DIR]
  *
  * Checks:
  *   1. mev_bot/launch_lock.json: schema, lockedFileCount == 18 == listed files, every sealed file's SHA-256 (CRLF
  *      normalized, exactly like mev_bot/verify_launch_lock.mjs), the pinned executor bytecode SHA-256, and the compiled
  *      artifact's bytecode when it exists (MISSING is expected before compiling on the VPS).
  *   2. All 11 bot entry points exist and match deploy/fleet_supervisor.mjs's own FLEET export (id, entry, arm key, host).
- *   3. Every bot's env.example ships every *ARMED flag as "0", and no arm flag is non-"0" in the current shell.
+ *   3. Every bot's env.example (plus deploy/.env.example) ships every *ARMED flag as "0", and no arm flag is non-"0" in the shell.
  *   4. Required RPC env var NAMES are SET or MISSING in the current shell (value never read into the output).
  *   5. Kill switch wiring: state/paper/GLOBAL_HALT, apex/telegram_killswitch_bot.py `/halt all`.
- *   6. Emits ready-to-paste `APEX_FLEET_ONLY=... node deploy/fleet_supervisor.mjs ...` commands per host.
+ *   6. Emits ready-to-paste `APEX_FLEET_ONLY=... node deploy/fleet_supervisor.mjs ...` commands per host and the
+ *      Lean-Pro ($300-$1,000/mo) 4-phase rollout alignment (`docs/LEAN_PRO_GOLIVE_RUNBOOK.md`).
  *
  * Exit codes: 0 safe and disarmed (owner inputs may still be missing, see warnings), 1 a safety violation (or the
  * secret-leak guard tripped), 2 usage error.
@@ -46,22 +47,79 @@ export const HOSTS = Object.freeze({
 
 /** Mirrors FLEET_BOTS in apex/tomorrow_launch_orchestrator.py (tests cross-check both). */
 export const LAUNCH_BOTS = Object.freeze([
-  { id: "mev_bot", entry: "mev_bot/hyperevm_ws_keeper.mjs", host: "tokyo", phase: "DAY_1_IMMEDIATE", liveArmedKey: "APEX_MEV_LIVE_ARMED", rpcEnv: ["APEX_HYPEREVM_RPC_URLS", "APEX_HYPEREVM_WS_URL", "APEX_HYPEREVM_INDEX_RPC_URL"], livePath: "SEALED_KIT_OWNER_ARMABLE_AFTER_SOAK" },
-  { id: "pga_gas_optimizer", entry: "pga_gas_optimizer/pga_runner.mjs", host: "tokyo", phase: "DAY_1_IMMEDIATE", liveArmedKey: "PGA_LIVE_ARMED", rpcEnv: ["PGA_RPC_URLS_999"], livePath: "ADVISORY_READ_ONLY_NEVER_SIGNS" },
-  { id: "hypercore_evm_arb", entry: "hypercore_evm_arb/hypercore_arb_runner.mjs", host: "tokyo", phase: "DAY_1_IMMEDIATE", liveArmedKey: "HYPERCORE_ARB_LIVE_ARMED", rpcEnv: ["HYPERCORE_ARB_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
-  { id: "sui_mev_bot", entry: "sui_mev_bot/sui_keeper.mjs", host: "tokyo", phase: "WEEK_2_EXPANSION", liveArmedKey: "SUI_MEV_LIVE_ARMED", rpcEnv: ["APEX_SUI_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
-  { id: "keepers_evm", entry: "keepers_evm/keeper_runner.mjs", host: "tokyo", phase: "WEEK_2_EXPANSION", liveArmedKey: "KEEPER_LIVE_ARMED", rpcEnv: ["KEEPER_ETH_RPC_URLS", "KEEPER_BASE_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
-  { id: "evm_hidden_edges_bot", entry: "evm_hidden_edges_bot/hidden_edges_runner.mjs", host: "tokyo", phase: "WEEK_2_EXPANSION", liveArmedKey: "HIDDEN_EDGES_LIVE_ARMED", rpcEnv: ["HIDDEN_EDGES_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
-  { id: "univ4_fluid_bot", entry: "univ4_fluid_bot/univ4_fluid_runner.mjs", host: "tokyo", phase: "WEEK_2_EXPANSION", liveArmedKey: "UNIV4_FLUID_LIVE_ARMED", rpcEnv: ["UNIV4_FLUID_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
-  { id: "oracle_rebase_bot", entry: "oracle_rebase_bot/oracle_rebase_runner.mjs", host: "tokyo", phase: "WEEK_2_EXPANSION", liveArmedKey: "ORACLE_REBASE_LIVE_ARMED", rpcEnv: ["ORACLE_REBASE_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
-  { id: "stablecoin_depeg_bot", entry: "stablecoin_depeg_bot/depeg_runner.mjs", host: "tokyo", phase: "PASSIVE_WATCHDOG", liveArmedKey: "STABLE_DEPEG_LIVE_ARMED", rpcEnv: ["STABLE_DEPEG_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
-  { id: "sol_jito_bot", entry: "sol_jito_bot/sol_jito_runner.mjs", host: "eu-us", phase: "WEEK_1_SOLANA", liveArmedKey: "SOL_JITO_LIVE_ARMED", rpcEnv: ["SOL_RPC_PRIMARY_URL", "SOL_RPC_FALLBACK_URL", "JITO_BLOCK_ENGINE_URL"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
-  { id: "meme_jito_bot", entry: "meme_jito_bot/meme_jito_runner.mjs", host: "eu-us", phase: "WEEK_1_SOLANA", liveArmedKey: "MEME_JITO_LIVE_ARMED", rpcEnv: ["MEME_JITO_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
+  { id: "mev_bot", entry: "mev_bot/hyperevm_ws_keeper.mjs", host: "tokyo", phase: "DAY_1_IMMEDIATE", leanProPhase: "PHASE_1_TOKYO_CORE", liveArmedKey: "APEX_MEV_LIVE_ARMED", rpcEnv: ["APEX_HYPEREVM_RPC_URLS", "APEX_HYPEREVM_WS_URL", "APEX_HYPEREVM_INDEX_RPC_URL"], livePath: "SEALED_KIT_OWNER_ARMABLE_AFTER_SOAK" },
+  { id: "pga_gas_optimizer", entry: "pga_gas_optimizer/pga_runner.mjs", host: "tokyo", phase: "DAY_1_IMMEDIATE", leanProPhase: "PHASE_1_TOKYO_CORE", liveArmedKey: "PGA_LIVE_ARMED", rpcEnv: ["PGA_RPC_URLS_999"], livePath: "ADVISORY_READ_ONLY_NEVER_SIGNS" },
+  { id: "hypercore_evm_arb", entry: "hypercore_evm_arb/hypercore_arb_runner.mjs", host: "tokyo", phase: "DAY_1_IMMEDIATE", leanProPhase: "PHASE_1_TOKYO_CORE", liveArmedKey: "HYPERCORE_ARB_LIVE_ARMED", rpcEnv: ["HYPERCORE_ARB_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
+  { id: "sui_mev_bot", entry: "sui_mev_bot/sui_keeper.mjs", host: "tokyo", phase: "WEEK_2_EXPANSION", leanProPhase: "PHASE_3_WEEK2_TOKYO_EXPANSION", liveArmedKey: "SUI_MEV_LIVE_ARMED", rpcEnv: ["APEX_SUI_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
+  { id: "keepers_evm", entry: "keepers_evm/keeper_runner.mjs", host: "tokyo", phase: "WEEK_2_EXPANSION", leanProPhase: "PHASE_3_WEEK2_TOKYO_EXPANSION", liveArmedKey: "KEEPER_LIVE_ARMED", rpcEnv: ["KEEPER_ETH_RPC_URLS", "KEEPER_BASE_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
+  { id: "evm_hidden_edges_bot", entry: "evm_hidden_edges_bot/hidden_edges_runner.mjs", host: "tokyo", phase: "WEEK_2_EXPANSION", leanProPhase: "PHASE_3_WEEK2_TOKYO_EXPANSION", liveArmedKey: "HIDDEN_EDGES_LIVE_ARMED", rpcEnv: ["HIDDEN_EDGES_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
+  { id: "univ4_fluid_bot", entry: "univ4_fluid_bot/univ4_fluid_runner.mjs", host: "tokyo", phase: "WEEK_2_EXPANSION", leanProPhase: "PHASE_3_WEEK2_TOKYO_EXPANSION", liveArmedKey: "UNIV4_FLUID_LIVE_ARMED", rpcEnv: ["UNIV4_FLUID_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
+  { id: "oracle_rebase_bot", entry: "oracle_rebase_bot/oracle_rebase_runner.mjs", host: "tokyo", phase: "WEEK_2_EXPANSION", leanProPhase: "PHASE_3_WEEK2_TOKYO_EXPANSION", liveArmedKey: "ORACLE_REBASE_LIVE_ARMED", rpcEnv: ["ORACLE_REBASE_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
+  { id: "stablecoin_depeg_bot", entry: "stablecoin_depeg_bot/depeg_runner.mjs", host: "tokyo", phase: "PASSIVE_WATCHDOG", leanProPhase: "PHASE_3_WEEK2_TOKYO_EXPANSION", liveArmedKey: "STABLE_DEPEG_LIVE_ARMED", rpcEnv: ["STABLE_DEPEG_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
+  { id: "sol_jito_bot", entry: "sol_jito_bot/sol_jito_runner.mjs", host: "eu-us", phase: "WEEK_1_SOLANA", leanProPhase: "PHASE_4_OPTIONAL_EU_US_SOLANA", liveArmedKey: "SOL_JITO_LIVE_ARMED", rpcEnv: ["SOL_RPC_PRIMARY_URL", "SOL_RPC_FALLBACK_URL", "JITO_BLOCK_ENGINE_URL"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
+  { id: "meme_jito_bot", entry: "meme_jito_bot/meme_jito_runner.mjs", host: "eu-us", phase: "WEEK_1_SOLANA", leanProPhase: "PHASE_4_OPTIONAL_EU_US_SOLANA", liveArmedKey: "MEME_JITO_LIVE_ARMED", rpcEnv: ["MEME_JITO_RPC_URLS"], livePath: "REFUSES_ARMING_DRY_RUN_ONLY_LANE_B_PROMOTION_REQUIRED" },
 ].map((b) => Object.freeze({ ...b, rpcEnv: Object.freeze([...b.rpcEnv]) })));
+
+/** Lean-Pro ($300-$1,000/mo) 4-phase rollout alignment (docs/LEAN_PRO_GOLIVE_RUNBOOK.md). */
+export const LEAN_PRO_PHASES = Object.freeze([
+  Object.freeze({
+    phase_number: 1,
+    phase_id: "PHASE_1_TOKYO_CORE",
+    title: "Phase 1 — Tokyo Core (mev_bot v2.5 + pga_gas_optimizer + hypercore_evm_arb + Telegram kill-switch)",
+    host: "tokyo",
+    host_id: "TOKYO_VPS_1",
+    region: "Tokyo (ap-northeast-1)",
+    monthly_budget_usd: "$230-$380/mo",
+    gas_float_note: "$100-$180 HYPE (deployer 0.05-0.10 HYPE single-shot, operator <= $100 HYPE Day 1)",
+    bot_ids: Object.freeze(["mev_bot", "pga_gas_optimizer", "hypercore_evm_arb"]),
+    supervisor_command: "APEX_FLEET_ONLY=mev_bot,pga_gas_optimizer,hypercore_evm_arb node deploy/fleet_supervisor.mjs --run",
+    gate: "24h disarmed dry soak + Telegram /halt all DR2 + DR1 hot balance cap + delete APEX_DEPLOYER_KEY immediately after deploy:live before owner arms mev_bot v2.5.",
+  }),
+  Object.freeze({
+    phase_number: 2,
+    phase_id: "PHASE_2_HL_MAINNET_STACK_CORE",
+    title: "Phase 2 — Hyperliquid Mainnet stack_core ($5k-$10k TCA Pilot -> $30k -> $60k -> $100k, hard cap $250k)",
+    host: "tokyo",
+    host_id: "TOKYO_VPS_1",
+    region: "Tokyo (ap-northeast-1)",
+    monthly_budget_usd: "$0 incremental (shared Tokyo VPS)",
+    gas_float_note: "Mainnet unified account equity staged $5k-$10k -> $100k; keys ONLY in chmod 600 /etc/apex/mainnet.env",
+    bot_ids: Object.freeze([]),
+    sameday_writer_command: "python scripts/write_hl_sameday_targets.py --dry-run --offline-fixture --verify-causal",
+    gate: "24h clean stack_core testnet soak + verify 18+ critical oms_switches.py flags active (19/21 ON via owner-approved PR #424) + DR1-DR8 + exch_stops=true + Three-Plane Isolation; keep carry_sameday=false until Phase-A gate READY + explicit owner go.",
+  }),
+  Object.freeze({
+    phase_number: 3,
+    phase_id: "PHASE_3_WEEK2_TOKYO_EXPANSION",
+    title: "Phase 3 — Week-2 Tokyo Expansion (sui_mev_bot + 5 PR #8 EVM dry-run bots + carry_exec prep)",
+    host: "tokyo",
+    host_id: "TOKYO_VPS_1",
+    region: "Tokyo (ap-northeast-1)",
+    monthly_budget_usd: "+$70-$120/mo (private Sui gRPC; public Sui JSON-RPC retired)",
+    gas_float_note: "2-5 SUI (1.00 SUI floor, N=16 gas-coin pool); carry_exec $5k -> $30k requires dedicated Lane B PR",
+    bot_ids: Object.freeze(["sui_mev_bot", "keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot", "oracle_rebase_bot", "stablecoin_depeg_bot"]),
+    supervisor_command: "APEX_FLEET_ONLY=mev_bot,pga_gas_optimizer,hypercore_evm_arb,sui_mev_bot,keepers_evm,evm_hidden_edges_bot,univ4_fluid_bot,oracle_rebase_bot,stablecoin_depeg_bot node deploy/fleet_supervisor.mjs --run",
+    gate: "All 6 expansion bots stay strictly Lane A disarmed dry-run until dedicated Lane B promotion PRs; cross-venue apex/carry_exec/ ($5k -> $30k WS BBO, <=80% per-venue margin, 0.40%/h HL stop) requires dedicated Lane B PR.",
+  }),
+  Object.freeze({
+    phase_number: 4,
+    phase_id: "PHASE_4_OPTIONAL_EU_US_SOLANA",
+    title: "Phase 4 — Optional EU/US Solana VPS (ONLY after 30-min live-shadow GO; NEVER Tokyo)",
+    host: "eu-us",
+    host_id: "EU_US_VPS_2",
+    region: "Frankfurt / Amsterdam / New York (not Tokyo)",
+    monthly_budget_usd: "+$350-$600/mo (gated — do NOT rent before live-shadow GO)",
+    gas_float_note: "~0.5 SOL searcher float (meme cap 0.2 SOL/trade, 1.0 SOL/day loss cap)",
+    bot_ids: Object.freeze(["sol_jito_bot", "meme_jito_bot"]),
+    benchmark_command: "node sol_jito_bot/benchmark_solana_relay.mjs --mode live-shadow --emit-intel-snapshot",
+    supervisor_command: "APEX_FLEET_ONLY=sol_jito_bot,meme_jito_bot node deploy/fleet_supervisor.mjs --run",
+    gate: "HARD BUDGET GATE: do NOT rent EU/US VPS #2 until 30-min live-shadow benchmark returns GO (positive net-of-tip EV, 0 Kamino mulDivUp mismatches, 0 Drift executions) + dedicated Lane B promotion PR.",
+  }),
+]);
 
 const DAY1_PHASES = new Set(["DAY_1_IMMEDIATE", "WEEK_1_SOLANA"]);
 export const TELEGRAM_ENV = Object.freeze(["APEX_TELEGRAM_BOT_TOKEN", "APEX_TELEGRAM_OWNER_CHAT_ID"]);
-const EXTRA_ARMED_KEYS = ["APEX_FLEET_LIVE_ARMED", "APEX_DEPLOY_ARMED", "APEX_FELIX_LIVE_ARMED", "APEX_JITO_LIVE_ARMED", "APEX_MULTICHAIN_LIVE_ARMED"];
+const EXTRA_ARMED_KEYS = ["APEX_FLEET_LIVE_ARMED", "APEX_DEPLOY_ARMED", "APEX_FELIX_LIVE_ARMED", "APEX_JITO_LIVE_ARMED", "APEX_MULTICHAIN_LIVE_ARMED", "SOL_RELAY_LIVE_ARMED"];
 const ENV_ARMED_LINE = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]*ARMED)\s*=\s*(.*?)\s*$/;
 const SEALED_PATH = /^(?:mev_bot|contracts)(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -250,6 +308,7 @@ function botReport(root, bot, env) {
     bot_id: bot.id,
     vps_host: HOSTS[bot.host].hostId,
     rollout_phase: bot.phase,
+    lean_pro_phase: bot.leanProPhase,
     entry: bot.entry,
     entry_present: isRegularFile(path.join(root, ...bot.entry.split("/"))),
     live_armed_key: bot.liveArmedKey,
@@ -260,6 +319,42 @@ function botReport(root, bot, env) {
     shell_arm_state: Object.fromEntries(armKeys.map((k) => [k, shellArmState(env, k)])),
     required_rpc_env: bot.rpcEnv.map((name) => ({ name, status: envPresence(env, name) })),
     dotenv_file_present: fs.existsSync(path.join(root, bot.id, ".env")),
+  };
+}
+
+function deployEnvExampleReport(root) {
+  const rel = "deploy/.env.example";
+  const abs = path.join(root, "deploy", ".env.example");
+  let present = false;
+  let flags = {};
+  try {
+    flags = parseEnvExampleArmed(readTextLf(abs));
+    present = true;
+  } catch {
+    /* reported below */
+  }
+  const sortedFlags = Object.fromEntries(Object.entries(flags).sort(([a], [b]) => a.localeCompare(b)));
+  const nonzeroKeys = Object.entries(sortedFlags).filter(([, v]) => v !== "0").map(([k]) => k);
+  const allZero = present && Object.keys(sortedFlags).length > 0 && nonzeroKeys.length === 0;
+  return {
+    path: rel,
+    present,
+    runbook_ref: "docs/LEAN_PRO_GOLIVE_RUNBOOK.md",
+    default_armed_flags: sortedFlags,
+    default_armed_all_zero: allZero,
+    nonzero_armed_keys: nonzeroKeys,
+  };
+}
+
+function samedayCarryWriterReport(root) {
+  return {
+    module_path: "apex/fund/hl_sameday_writer.py",
+    cli_path: "scripts/write_hl_sameday_targets.py",
+    target_path: "state/fund/hl_shadow/hl_core_sameday_targets.json",
+    module_present: isRegularFile(path.join(root, "apex", "fund", "hl_sameday_writer.py")),
+    cli_present: isRegularFile(path.join(root, "scripts", "write_hl_sameday_targets.py")),
+    target_present_now: fs.existsSync(path.join(root, "state", "fund", "hl_shadow", "hl_core_sameday_targets.json")),
+    dry_run_command: "python scripts/write_hl_sameday_targets.py --dry-run --offline-fixture --verify-causal",
   };
 }
 
@@ -303,10 +398,27 @@ function hostPlan(hostKey, bots) {
   };
 }
 
+function leanProPlanReport(root, hostKeys, phase) {
+  const phaseNum = phase === "all" ? null : Number(phase);
+  const phases = LEAN_PRO_PHASES.filter(
+    (p) => hostKeys.includes(p.host) && (phaseNum === null || p.phase_number === phaseNum),
+  );
+  return {
+    runbook: "docs/LEAN_PRO_GOLIVE_RUNBOOK.md",
+    runbook_present: isRegularFile(path.join(root, "docs", "LEAN_PRO_GOLIVE_RUNBOOK.md")),
+    env_template: "deploy/.env.example",
+    budget_envelope_monthly_usd: "$300-$500/mo (Phase 1-3 Tokyo) / $650-$1,000/mo (with optional Phase 4 EU/US)",
+    phase_filter: phase,
+    selected_bot_ids: phases.flatMap((p) => p.bot_ids),
+    phases,
+    sameday_carry_writer: samedayCarryWriterReport(root),
+  };
+}
+
 // ------------------------------------------------------------------------------------------------------------------
 // Manifest
 // ------------------------------------------------------------------------------------------------------------------
-export async function buildDryRunManifest({ root = DEFAULT_ROOT, env = process.env, host = "all" } = {}) {
+export async function buildDryRunManifest({ root = DEFAULT_ROOT, env = process.env, host = "all", phase = "all" } = {}) {
   const hostKeys = host === "all" ? Object.keys(HOSTS) : [host];
   const bots = LAUNCH_BOTS.filter((b) => hostKeys.includes(b.host));
   const violations = [];
@@ -331,11 +443,19 @@ export async function buildDryRunManifest({ root = DEFAULT_ROOT, env = process.e
   }
   for (const k of EXTRA_ARMED_KEYS) if (shellArmState(env, k) === "NONZERO") violations.push(`SHELL_ARMED_FLAG_NONZERO:${k}`);
 
+  const deployEnv = deployEnvExampleReport(root);
+  if (!deployEnv.present) warnings.push("DEPLOY_ENV_EXAMPLE_MISSING");
+  else {
+    for (const k of deployEnv.nonzero_armed_keys) violations.push(`DEPLOY_ENV_EXAMPLE_ARMED_FLAG_NONZERO:${k}`);
+    if (Object.keys(deployEnv.default_armed_flags).length === 0) violations.push("DEPLOY_ENV_EXAMPLE_NO_ARMED_FLAGS");
+  }
+
   const killSwitch = killSwitchReport(root, env);
   if (!killSwitch.telegram_halt_all_supported) violations.push("TELEGRAM_HALT_ALL_NOT_FOUND");
   if (killSwitch.global_halt_present_now) warnings.push("GLOBAL_HALT_PRESENT_FLEET_WILL_NOT_START");
   for (const e of killSwitch.telegram_env) if (e.status === "MISSING") warnings.push(`TELEGRAM_ENV_MISSING:${e.name}`);
 
+  const leanProPlan = leanProPlanReport(root, hostKeys, phase);
   const uniqueViolations = [...new Set(violations)].sort();
   const uniqueWarnings = [...new Set(warnings)].sort();
   const verdict = uniqueViolations.length ? "BLOCKED" : uniqueWarnings.length ? "SAFE_DISARMED_OWNER_INPUTS_MISSING" : "SAFE_DISARMED_READY";
@@ -347,10 +467,12 @@ export async function buildDryRunManifest({ root = DEFAULT_ROOT, env = process.e
     host_filter: host,
     launch_lock: launchLockOut,
     supervisor: { path: "deploy/fleet_supervisor.mjs", present: sup.present, fleet_matches: parity.matches },
+    deploy_env_example: deployEnv,
+    lean_pro_plan: leanProPlan,
     bots: botReports,
     hosts: hostKeys.map((k) => hostPlan(k, LAUNCH_BOTS)),
     kill_switch: killSwitch,
-    all_default_armed_flags_zero: botReports.every((r) => r.default_armed_all_zero),
+    all_default_armed_flags_zero: botReports.every((r) => r.default_armed_all_zero) && (!deployEnv.present || deployEnv.default_armed_all_zero),
     live_today_note: "Only mev_bot has an owner-armable live path (after a 24h clean soak); the other 10 bots refuse any non-0 arm flag.",
     verdict,
     ok: uniqueViolations.length === 0,
@@ -373,10 +495,14 @@ function inspectedValues(env) {
 
 function renderText(m) {
   const lines = [
-    `APEX tomorrow go-live preflight (${m.host_filter}) -> ${m.verdict}`,
+    `APEX tomorrow go-live preflight (${m.host_filter}, phase=${m.lean_pro_plan.phase_filter}) -> ${m.verdict}`,
     `  launch lock: ${m.launch_lock.status} ${m.launch_lock.checked_files}/${m.launch_lock.locked_file_count} files, bytecode pinned: ${m.launch_lock.bytecode_sha256_pinned}, artifact: ${m.launch_lock.compiled_artifact}`,
-    `  supervisor parity: ${m.supervisor.fleet_matches} | all default *_ARMED = 0: ${m.all_default_armed_flags_zero}`,
+    `  supervisor parity: ${m.supervisor.fleet_matches} | deploy/.env.example: ${m.deploy_env_example.present ? (m.deploy_env_example.default_armed_all_zero ? "ok (all 0)" : "ARMED_VIOLATION") : "MISSING"} | all default *_ARMED = 0: ${m.all_default_armed_flags_zero}`,
+    `  lean-pro runbook: ${m.lean_pro_plan.runbook} (${m.lean_pro_plan.budget_envelope_monthly_usd})`,
   ];
+  for (const p of m.lean_pro_plan.phases) {
+    lines.push(`  [Phase ${p.phase_number}] ${p.phase_id} (${p.host_id}, ${p.monthly_budget_usd}) bots=${p.bot_ids.length ? p.bot_ids.join(",") : "hl-mainnet-stack_core"}`);
+  }
   for (const b of m.bots) {
     const env = b.required_rpc_env.map((e) => `${e.name}=${e.status}`).join(" ");
     lines.push(`  [${b.vps_host}] ${b.bot_id.padEnd(22)} ${b.rollout_phase.padEnd(17)} entry:${b.entry_present ? "ok" : "MISSING"} ${env}`);
@@ -393,24 +519,26 @@ function renderText(m) {
 // ------------------------------------------------------------------------------------------------------------------
 // CLI
 // ------------------------------------------------------------------------------------------------------------------
-export const USAGE = `usage: node deploy/tomorrow_golive_launch.mjs --dry-run-manifest [--json] [--host tokyo|eu-us|all] [--root DIR]
+export const USAGE = `usage: node deploy/tomorrow_golive_launch.mjs --dry-run-manifest [--json] [--host tokyo|eu-us|all] [--phase 1|2|3|4|all] [--root DIR]
   --dry-run-manifest  read-only preflight of the 11-bot zero-collateral fleet (signs, sends, spawns and writes nothing)
   --json              print the manifest as JSON
   --host H            tokyo (TOKYO_VPS_1, 9 bots), eu-us (EU_US_VPS_2, 2 Solana bots) or all (default)
+  --phase P           filter Lean-Pro rollout phases: 1, 2, 3, 4, or all (default)
   --root DIR          repository root (default: the parent of deploy/)
 Env vars are reported by NAME as SET or MISSING; values are never printed.`;
 
 export function parseArgs(argv) {
-  const out = { dryRun: false, json: false, host: "all", root: null, help: false };
+  const out = { dryRun: false, json: false, host: "all", phase: "all", root: null, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--help" || a === "-h") out.help = true;
     else if (a === "--dry-run-manifest") out.dryRun = true;
     else if (a === "--json") out.json = true;
-    else if (a === "--host" || a === "--root") {
+    else if (a === "--host" || a === "--phase" || a === "--root") {
       const v = argv[++i];
       if (v === undefined || v.startsWith("--")) throw new Error(`${a} needs a value`);
       if (a === "--host" && !["tokyo", "eu-us", "all"].includes(v)) throw new Error("--host must be tokyo, eu-us or all");
+      if (a === "--phase" && !["1", "2", "3", "4", "all"].includes(v)) throw new Error("--phase must be 1, 2, 3, 4 or all");
       out[a.slice(2)] = v;
     } else throw new Error("unknown argument (value not echoed)");
   }
@@ -434,7 +562,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     return EXIT.OK;
   }
   const root = path.resolve(args.root ?? DEFAULT_ROOT);
-  const manifest = await buildDryRunManifest({ root, env, host: args.host });
+  const manifest = await buildDryRunManifest({ root, env, host: args.host, phase: args.phase });
   const rendered = args.json ? `${JSON.stringify(manifest, null, 2)}\n` : renderText(manifest);
   if (inspectedValues(env).some((v) => rendered.includes(v))) {
     stderr("refused: SECRET_LEAK_GUARD_TRIPPED (an inspected env value would have been printed)\n");

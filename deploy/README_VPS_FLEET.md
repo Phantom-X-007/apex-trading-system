@@ -4,6 +4,14 @@
 
 `deploy/soak_all_bots.mjs` (see [Readiness soak harness](#readiness-soak-harness-deploysoak_all_botsmjs)) is the pre-flight check: it proves the ten standalone Lane A bots still ship disarmed, secret-free and green, and can probe your read-only RPC endpoints, before you start the supervisor.
 
+## Lean-Pro (`$300–$1,000/mo`) Phased Go-Live & Environment Template
+
+For the complete 4-phase Lean-Pro shopping list, budget envelope, 18-switch `oms_switches.py` Lane B gate, and Telegram `/halt all` drill, start with **`docs/LEAN_PRO_GOLIVE_RUNBOOK.md`**:
+
+- **Unified zero-secret env template:** `deploy/.env.example` — covers Tokyo VPS Phases 1–3 (`$300–$500/mo`) and optional EU/US Solana Phase 4 (`+$350–$600/mo`, gated strictly behind 30-minute live-shadow `GO`), with every `*_LIVE_ARMED=0` / `*_ARMED=0` by default. Copy locally with `install -m 600 deploy/.env.example deploy/.env` and never commit it; keep mainnet Hyperliquid API keys strictly out of `deploy/.env` in root-owned `chmod 600 /etc/apex/mainnet.env`.
+- **Phased preflight manifest (read-only):** `node deploy/tomorrow_golive_launch.mjs --dry-run-manifest [--host tokyo|eu-us|all] [--phase 1|2|3|4|all] [--json]` — checks the 18/18 `mev_bot/launch_lock.json`, supervisor parity, `deploy/.env.example` + all 11 bot `env.example` zero-arm invariants, Telegram `/halt all` wiring, and Phase 1–4 rollout commands without printing any env values.
+- **Phase 2 intraday same-day carry writer (Pure Lane A):** `python scripts/write_hl_sameday_targets.py --dry-run --offline-fixture --verify-causal` (or omit `--dry-run` / `--offline-fixture` on the Tokyo VPS once local caches and `data/venues/funding/hyperliquid` recordings are populated) atomically writes `state/fund/hl_shadow/hl_core_sameday_targets.json` for `apex/live/mainnet.py`'s opt-in `carry_sameday` switch (which remains `false` in `state/mainnet/config.json` until the Phase-A coverage gate reads `READY_FOR_OWNER_LIVE_SWITCH` and the owner explicitly flips it).
+
 ## The eleven bots and their hosts
 
 | Bot id | Entry point | Host | Arming key (forced `0`) | Deadman file |
