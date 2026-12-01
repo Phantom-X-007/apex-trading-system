@@ -998,3 +998,9 @@ pre.block { font-size: 12px; }
 }
 
 @media (prefers-reduced-motion: reduce) { .toast { animation: none; } .ht { transition: none; } }
+
+/* Strategies › Alpha engines: the owner's max-profit turn-on order (app.js turnOnLadderHtml) */
+.ladder-stage { border-top: 1px solid var(--line); padding: 4px 0; }
+.ladder-stage > summary { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ladder-todo { margin: 0 0 4px; padding-left: 16px; }
+.ladder-todo li { margin: 2px 0; overflow-wrap: anywhere; }

@@ -5015,13 +5015,75 @@ function guideBlock(g, open = false) {
     ${g.edge || g.why ? `<h3 class="small">Why it should make money</h3><p class="small soft">${esc(g.edge || g.why)}</p>` : ""}${g.risk ? `<h3 class="small">When it loses</h3><p class="small soft">${esc(g.risk)}</p>` : ""}${g.where ? `<h3 class="small">Where it runs</h3><p class="small soft">${esc(g.where)}</p>` : ""}</details>`;
 }
 const paperCurve = (n) => { const b = ((D("/api/papers") || {}).books || []).find((x) => x.name === n); return b && b.curve; };
+/* ---- Strategies › Alpha engines: the owner's Max-Profit Turn-On Ladder (apex/max_profit_turn_on_ladder.py, inside the owner-only
+   live_launch_hub of /api/cockpit). Every max-profit engine in the one order it is switched on: zero collateral first (gas only), then
+   each capital stage only once the stages before it make realized profit. Each row says what is unfinished and the next step. Owner
+   only (the server drops live_launch_hub for every viewer); nothing on this card arms anything. */
+const LADDER_STATUS = {
+  ARMED: ["armed", "ok"], READY_TO_ARM_AFTER_SOAK: ["ready after the soak", "ok"], READY_TO_ARM: ["ready to arm", "ok"],
+  TURNS_ON_WITH_CORE_PILOT: ["on with the core pilot", "info"], ADVISORY_ONLY: ["advisory, never signs", ""],
+  NEEDS_LANE_B_PROMOTION: ["needs its Lane B live path", "warn"], LOCKED_UNTIL_EARNED: ["locked until earned", ""],
+  INCUBATING: ["incubating on paper", "info"], NEEDS_PAPER_BOOK: ["needs a paper book", "warn"], NEEDS_VENUE_RAIL: ["needs a venue rail", "warn"],
+};
+const LADDER_STATE = {
+  FIRST_TO_TURN_ON: ["turn on first", "ok"], GAS_ONLY_NEXT: ["gas only, next", "info"], LIVE: ["live", "ok"],
+  LOCKED_UNTIL_EARLIER_STAGES_PROFIT: ["locked until the stages before it profit", ""],
+};
+function turnOnLadderHtml() {
+  if (VIEWER || isLicensed()) return "";
+  const ck = D("/api/cockpit"), gm = ck && ck.grand_main_stack, hub = gm && gm.live_launch_hub, L = hub && hub.max_profit_turn_on_ladder;
+  if (!L || typeof L !== "object") return "";
+  const head = `<h2>Max-profit turn-on order <span class="aside small muted">zero collateral first · each capital stage once the stages before it make profit</span></h2>`;
+  if (!L.available) {
+    return `<section class="card full" data-turn-on-ladder="1">${head}<span class="small soft">${esc(L.note || "Not built yet: the refresh's Stage 51 writes the verified launch manifest this order is read from.")}</span></section>`;
+  }
+  const S = L.summary || {}, BS = S.by_status || {}, words = (v) => String(v || "").replace(/_/g, " ").toLowerCase();
+  const stPill = (k, map) => pill(...(map[k] || [words(k), ""]));
+  const evidence = (r) => {
+    const e = r.evidence || {}, bits = [];
+    if (e.oos_sharpe) bits.push(`out-of-sample Sharpe <b>${esc(e.oos_sharpe)}</b>${e.oos_rank ? ` · rank ${esc(e.oos_rank)}` : ""}${e.in_current_basket ? " · in the basket" : ""}`);
+    if (e.paper_net_pnl_usd) bits.push(`paper P&amp;L <b>$${esc(e.paper_net_pnl_usd)}</b>${e.paper_closed_trades ? ` · ${esc(e.paper_closed_trades)} closed` : ""}`);
+    if (e.verdict) bits.push(esc(words(e.verdict)));
+    return bits.length ? `<div class="small">${bits.join("<br>")}</div>` : DASH;
+  };
+  const todo = (r) => `${(r.unfinished || []).length ? `<ul class="small soft ladder-todo">${r.unfinished.map((u) => `<li>${esc(u)}</li>`).join("")}</ul>` : ""}<div class="small"><b>Next:</b> ${esc(r.next_step || "")}</div>`;
+  const stage = (st) => `<details class="ladder-stage" data-ladder-stage="${esc(st.stage_id)}"${st.position <= 2 ? " open" : ""}>
+      <summary><b>${esc(String(st.position))}. ${esc(st.title)}</b> ${stPill(st.state, LADDER_STATE)} <span class="small muted">${(st.rows || []).length} engines</span></summary>
+      <div class="small soft" style="margin:6px 0">${esc(st.unlock_rule || "")}</div>
+      ${tbl([
+        { h: "#", n: 1, f: (r) => esc(String(r.order)) },
+        { h: "Engine", f: (r) => `<b>${esc(r.name || r.id)}</b><div class="small muted">${esc(words(r.kind))} · ${esc(r.venue || "")}</div>` },
+        { h: "Status", f: (r) => stPill(r.status, LADDER_STATUS) },
+        { h: "Capital", f: (r) => (r.capital_usd ? `<b>$${esc(r.capital_usd)}</b>` : "") + `<div class="small muted">${esc(r.capital_note || "")}</div>` },
+        { h: "Evidence", f: evidence },
+        { h: "Unfinished, then next", f: todo },
+      ], st.rows || [], { empty: "Nothing in this stage." })}
+    </details>`;
+  const counts = [["ready now", S.ready_now], ["need a Lane B live path", BS.NEEDS_LANE_B_PROMOTION], ["incubating on paper", BS.INCUBATING],
+    ["need a venue rail", BS.NEEDS_VENUE_RAIL], ["locked capital steps", BS.LOCKED_UNTIL_EARNED]].filter(([, n]) => isNum(n) && n > 0)
+    .map(([t, n]) => `${esc(String(n))} ${esc(t)}`).join(" · ");
+  const um = (L.unmeasured_strategy_rows || []);
+  const unmeasured = um.length ? `<details class="ladder-stage" data-ladder-unmeasured="1"><summary><b>Still unmeasured across the estate</b> <span class="small muted">${um.reduce((a, u) => a + (Number(u.rows) || 0), 0)} strategy rows in the performance ledger</span></summary>
+      ${tbl([{ h: "Ledger verdict", f: (u) => `<b>${esc(u.plain)}</b>` }, { h: "Rows", n: 1, f: (u) => esc(u.rows) }, { h: "What finishing it takes", f: (u) => `<span class="small soft">${esc(u.to_finish)}</span>` }], um)}
+    </details>` : "";
+  const off = [S.failing_oos_strategies_not_placed ? `${esc(String(S.failing_oos_strategies_not_placed))} scored strategies fail the out-of-sample bar` : "",
+    S.auto_blocked_bleeders_not_placed ? `${esc(String(S.auto_blocked_bleeders_not_placed))} auto-blocked bleeder` : ""].filter(Boolean).join(" and ");
+  return `<section class="card full" data-turn-on-ladder="1">${head}
+    <div class="small"><b>Realized live profit so far: ${L.realized_live_profit_usd != null ? `$${esc(L.realized_live_profit_usd)}` : "read the live ledger"}</b> <span class="soft">${esc(L.realized_live_profit_note || "")}</span></div>
+    <div class="small soft" style="margin:4px 0 8px">${esc(L.owner_rule || "")} ${counts ? `Now: ${counts}.` : ""}${off ? ` Off the ladder: ${off}.` : ""}</div>
+    ${(L.stages || []).map(stage).join("")}${unmeasured}
+    <div class="small muted" style="margin-top:6px">Read from the verified launch manifest, the out-of-sample cherry-pick and the performance ledger; ${(Object.values(L.sources || {}).filter((x) => x && x.verified).length)} of 3 seals verified.</div>
+  </section>`;
+}
+
 function stacksHtml() {
+  const ladder = turnOnLadderHtml();
   const organizer = strategyOrganizerHtml();
   const cherryPick = cherryPickDashboardHtml();
   const perfLedger = unifiedPerfLedgerHtml();
   const pillarsMap = pillarsGapMapHtml();
   const s = D("/api/strategies"), sm = M("/api/strategies");
-  if (!s) return `${organizer}${cherryPick}${perfLedger}${pillarsMap}<div class="card">${failNote("/api/strategies", null, "the strategies")}</div>`;
+  if (!s) return `${ladder}${organizer}${cherryPick}${perfLedger}${pillarsMap}<div class="card">${failNote("/api/strategies", null, "the strategies")}</div>`;
   const R = s.rows || {}, Dy = s.dynamic || {}, rev = Object.fromEntries(Object.entries(Dy.alias || {}).map(([k, v]) => [v, k]));
   const switchCell = (n) => {
     const k = rev[n] || n;
@@ -5045,7 +5107,7 @@ function stacksHtml() {
       ${line("<b>Waiting for you</b>", `<span class="small soft">${(s.notices || []).filter((x) => x.kind !== "change").map((x) => esc(x.text)).join("<br>") || "Nothing yet. A strategy reaches this list after 28 days of forward record at Sharpe 1+ with a gain (sleeves), or 4 weeks with a gain and a tested-or-promising label (paper books)."}</span>`)}
       ${line("<b>Changed today</b>", `<span class="small soft">${(Dy.changes || []).map((c) => `${esc(c.sleeve)} ${num(c.from, 3)} → ${num(c.to, 3)}: ${esc(c.why)}`).join("<br>") || "No share changed today: every sleeve is still on its starting share until its record is long enough to count."}</span>`)}
       ${line("<b>ML allocator</b>", `<span class="small soft">${esc((Dy.ml || {}).status || "not run yet")}${(Dy.ml || {}).switch ? ` · ${esc(Dy.ml.switch)}` : ""}. In shadow until its own record earns it.</span>`)}</section>`;
-  return `${organizer}${cherryPick}${perfLedger}${pillarsMap}<div class="row">${grandMainHeroHtml()}</div>
+  return `${ladder}${organizer}${cherryPick}${perfLedger}${pillarsMap}<div class="row">${grandMainHeroHtml()}</div>
     <div class="pro-only">
     <section class="card full"><h2>Every strategy, stack by stack <span class="aside">${src("Strategy records", sm.at, sm.cached)}</span></h2><span class="small soft">Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One to three weeks of forward data says very little: verdicts come at 12 or 26 weeks.</span></section>
     <div class="row"><section class="card wide"><h2>How APEX works <span class="aside small muted">the words used on this page</span></h2>${(s.overview || []).map((r) => line(`<b>${esc(r[0])}</b>`, `<span class="small soft">${esc(r[1])}</span>`)).join("") || '<div class="muted small">No glossary in this read.</div>'}</section>
@@ -5579,7 +5641,7 @@ function cmdItems() {
   out.push({ mnemonic: "OPT PIN", label: "Options Greeks Book, Pin-Risk Scan & Dry-Run Hedger", hint: "OPT · PIN", go: "#/risk/limits", focusSel: '[data-intel-card="options_hedger"]' });
   // Wave 12–16 Zero-Capital Extraction War-Room Mnemonics
   out.push({ mnemonic: "ZEROCAP", label: "Zero-Capital Extraction War-Room (Dual-Track + 8-Chain Matrix)", hint: "ZEROCAP · $0 CAP", go: "#/risk/limits", focusSel: '[data-zero-cap-warroom="1"]' });
-  out.push({ mnemonic: "MEV", label: "HyperEVM Zero-Capital MEV Kit v2.4 & Dual-Track Launch", hint: "MEV · TRACK 1", go: "#/risk/limits", focusSel: '[data-zc-dual-track="1"]' });
+  out.push({ mnemonic: "MEV", label: "HyperEVM Zero-Capital MEV Kit v2.5 & Dual-Track Launch", hint: "MEV · TRACK 1", go: "#/risk/limits", focusSel: '[data-zc-dual-track="1"]' });
   out.push({ mnemonic: "MULTICHAIN", label: "Global Multi-Chain Expansion Venue Matrix (8 Chains · $0 Cap)", hint: "MULTICHAIN · 8 CHAINS", go: "#/risk/limits", focusSel: '[data-zc-venue-matrix="1"]' });
   out.push({ mnemonic: "FELIX", label: "Felix CDP & Zombie Troves Direct-EOA Liquidation Sleeve", hint: "FELIX · CDP", go: "#/risk/limits", focusSel: '[data-zc-sleeve="felix"]' });
   out.push({ mnemonic: "SUI", label: "Sui Zero-Contract PTB Engine (DeepBook V3 + LSTs + Bucket V2)", hint: "SUI · 0-CONTRACT", go: "#/risk/limits", focusSel: '[data-zc-sleeve="sui"]' });
