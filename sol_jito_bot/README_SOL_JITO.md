@@ -92,3 +92,21 @@ New-Item -ItemType File -Force state/paper/sol_jito_bot/HALT | Out-Null
 # Clear HALT kill-switch
 Remove-Item -Force state/paper/sol_jito_bot/HALT
 ```
+
+## Speed stack (zero hot-path RTT, still disarmed)
+
+Loop mode (`node sol_jito_runner.mjs`, not `--once` / `--sample`) starts a background cache that refreshes
+`getLatestBlockhash(processed)` every 400 ms, recent prioritization fees every 2 s and the leader schedule every 30 s.
+Each scan then reads its chain head from that cache with zero RTTs (`status.speedStack.chainHeadSource`), falling back to
+RPC when the cache is stale (> 5 s). `SOL_JITO_SPEED_STACK=0` turns it off. `SOL_JITO_JITO_VALIDATORS` (comma list of
+validator identities) marks Jito-BAM leaders for `LeaderScheduleTipController`; unknown leaders are refused for bundles.
+
+- Leader schedule reads use a separate two-method read-only allowlist (`getEpochInfo`, `getLeaderSchedule`); the pinned
+  8-method `sol_rpc_safety.mjs` allowlist is unchanged.
+- `evaluateSpeedStackShadowBundle` composes the cached blockhash, the leader-aware EV-optimal tip, an exact Jito EV
+  re-check, `unsigned_tx_verifier.mjs` pre-sim invariants, cached ALT tables and a multi-land lane plan
+  (`planMultiLandSubmission`: atomic bundles only on Jito bundle lanes). It never signs or submits.
+- `native_speed_kernels.mjs` routes CPMM / CLMM / DLMM quotes, the cycle prescreen, the optimal flash borrow and the
+  Jito EV check to `rust/apex-napi/index.mjs` when that addon exists and its contract text matches; otherwise the exact
+  BigInt twins decide (held to `test/fixtures/native_speed_kernel_parity.v1.json`, computed by `apex/core_bridge.py`).
+  `APEX_RUST_CORE=0` forces the twins.

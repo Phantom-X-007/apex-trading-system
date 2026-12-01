@@ -371,15 +371,19 @@ export function scoreH2BundlerOverhang(input, { env = process.env } = {}) {
  * Returns strictly `"VETO_LONG"`, `"SHORT_PERP_CANDIDATE"`, or `"CLEAN"`.
  * Fail-closed: if EITHER H1 or H2 fails validation, forces `"VETO_LONG"` and `snipeAllowed = false`.
  */
-export function evaluateH1H2MemeSnipeGate({ h1, h2, env = process.env } = {}) {
+export function evaluateH1H2MemeSnipeGate({ h1, h2, authority, requireAuthority = false, env = process.env } = {}) {
   assertDisarmed(env);
   const r1 = scoreH1WashVolume(h1, { env });
   const r2 = scoreH2BundlerOverhang(h2, { env });
+  // Authority verification is opt-in (callers that pass `authority`, even null, or `requireAuthority`); when on it fails
+  // closed on a missing, errored, stale or malformed read exactly like H1/H2 do.
+  const auth = authority !== undefined || requireAuthority === true ? checkAuthorityObservation(authority, h1?.nowMs) : null;
 
-  if (!r1.ok || !r2.ok) {
+  if (!r1.ok || !r2.ok || (auth && !auth.ok)) {
     const reasons = [
       ...(!r1.ok ? r1.reasons.map((r) => `H1:${r}`) : []),
       ...(!r2.ok ? r2.reasons.map((r) => `H2:${r}`) : []),
+      ...(auth && !auth.ok ? auth.reasons.map((r) => `AUTHORITY:${r}`) : []),
     ];
     return {
       schema: SCHEMA,
@@ -393,6 +397,7 @@ export function evaluateH1H2MemeSnipeGate({ h1, h2, env = process.env } = {}) {
       reasons,
       h1: r1,
       h2: r2,
+      ...(auth ? { authority: auth } : {}),
     };
   }
 
@@ -402,8 +407,13 @@ export function evaluateH1H2MemeSnipeGate({ h1, h2, env = process.env } = {}) {
   } else if (r1.decision === DECISIONS.VETO_LONG || r2.decision === DECISIONS.VETO_LONG) {
     decision = DECISIONS.VETO_LONG;
   }
+  if (auth && auth.live && decision === DECISIONS.CLEAN) decision = DECISIONS.VETO_LONG;
 
-  const reasons = [...r1.reasons.map((r) => `H1:${r}`), ...r2.reasons.map((r) => `H2:${r}`)];
+  const reasons = [
+    ...r1.reasons.map((r) => `H1:${r}`),
+    ...r2.reasons.map((r) => `H2:${r}`),
+    ...(auth ? auth.reasons.map((r) => `AUTHORITY:${r}`) : []),
+  ];
   return {
     schema: SCHEMA,
     ok: true,
@@ -416,6 +426,59 @@ export function evaluateH1H2MemeSnipeGate({ h1, h2, env = process.env } = {}) {
     reasons,
     h1: r1,
     h2: r2,
+    ...(auth ? { authority: auth } : {}),
+  };
+}
+
+export const MAX_AUTHORITY_AGE_MS = 60_000;
+const AUTHORITY_FAILURE_STATUSES = new Set(["error", "rpc_error", "timeout", "unavailable", "failed", "stale"]);
+
+/**
+ * Zero-trust mint / freeze / LP authority read check. Accepts either `{ mintAuthorityRevoked, freezeAuthorityRevoked,
+ * lpLocked }` or the feed's `{ mintLive, freezeLive, lpLocked }`. Fails closed (`ok: false`) on a missing read, an RPC error /
+ * failure status, a non-boolean field, or (when `observedMs` and `nowMs` are given) a read older than 60 s or from the future.
+ * A clean read with a live authority or an unlocked LP is `ok: true, live: true` (a veto, not a malformed input).
+ */
+export function checkAuthorityObservation(authority, nowMs = undefined, { maxAgeMs = MAX_AUTHORITY_AGE_MS } = {}) {
+  const fail = (code) => ({ ok: false, failClosed: true, live: null, reasons: [code] });
+  if (authority === undefined || authority === null) return fail("AUTHORITY_CHECK_MISSING");
+  if (typeof authority !== "object" || Array.isArray(authority)) return fail("AUTHORITY_CHECK_MALFORMED");
+  if (
+    authority.checkFailed === true ||
+    (authority.rpcError !== undefined && authority.rpcError !== null && authority.rpcError !== false) ||
+    (typeof authority.status === "string" && AUTHORITY_FAILURE_STATUSES.has(authority.status.toLowerCase()))
+  ) {
+    return fail("AUTHORITY_CHECK_FAILED");
+  }
+  const mintRevoked = authority.mintAuthorityRevoked ?? (typeof authority.mintLive === "boolean" ? !authority.mintLive : undefined);
+  const freezeRevoked =
+    authority.freezeAuthorityRevoked ?? (typeof authority.freezeLive === "boolean" ? !authority.freezeLive : undefined);
+  const lpLocked = authority.lpLocked;
+  if ([mintRevoked, freezeRevoked, lpLocked].some((v) => typeof v !== "boolean")) return fail("AUTHORITY_CHECK_MALFORMED");
+  if (authority.observedMs !== undefined && nowMs !== undefined) {
+    let observed;
+    let now;
+    try {
+      observed = parseStrictInt(authority.observedMs, "authority.observedMs", { min: 0 });
+      now = parseStrictInt(nowMs, "nowMs", { min: 0 });
+    } catch {
+      return fail("AUTHORITY_CHECK_MALFORMED");
+    }
+    if (observed > now) return fail("AUTHORITY_CHECK_FUTURE_TIMESTAMP");
+    if (now - observed > maxAgeMs) return fail("AUTHORITY_CHECK_STALE");
+  }
+  const reasons = [];
+  if (!mintRevoked) reasons.push("MINT_AUTHORITY_LIVE");
+  if (!freezeRevoked) reasons.push("FREEZE_AUTHORITY_LIVE");
+  if (!lpLocked) reasons.push("LP_UNLOCKED");
+  return {
+    ok: true,
+    failClosed: false,
+    live: reasons.length > 0,
+    mintAuthorityRevoked: mintRevoked,
+    freezeAuthorityRevoked: freezeRevoked,
+    lpLocked,
+    reasons,
   };
 }
 
@@ -535,7 +598,31 @@ export function runSelfCheck(env = { MEME_JITO_LIVE_ARMED: "0" }) {
     `nan=${nanGate.reasons[0]} missing=${missingGate.reasons[0]}`,
   );
 
-  // 6. Disarmed guard enforced
+  // 6. Authority read fails closed on RPC error / missing read; a clean read with a live mint authority vetoes
+  const authRpcError = evaluateH1H2MemeSnipeGate({ h1: cleanH1, h2: cleanH2, authority: { rpcError: "timeout" }, env });
+  const authMissing = evaluateH1H2MemeSnipeGate({ h1: cleanH1, h2: cleanH2, requireAuthority: true, env });
+  const authLive = evaluateH1H2MemeSnipeGate({
+    h1: cleanH1,
+    h2: cleanH2,
+    authority: { mintAuthorityRevoked: false, freezeAuthorityRevoked: true, lpLocked: true, observedMs: nowMs - 1_000 },
+    env,
+  });
+  const authClean = evaluateH1H2MemeSnipeGate({
+    h1: cleanH1,
+    h2: cleanH2,
+    authority: { mintAuthorityRevoked: true, freezeAuthorityRevoked: true, lpLocked: true, observedMs: nowMs - 1_000 },
+    env,
+  });
+  add(
+    "authority_fail_closed_and_live_veto",
+    !authRpcError.ok && authRpcError.failClosed && authRpcError.decision === DECISIONS.VETO_LONG && !authRpcError.snipeAllowed &&
+      !authMissing.ok && authMissing.reasons.includes("AUTHORITY:AUTHORITY_CHECK_MISSING") &&
+      authLive.ok && authLive.decision === DECISIONS.VETO_LONG && !authLive.snipeAllowed &&
+      authClean.ok && authClean.decision === DECISIONS.CLEAN && authClean.snipeAllowed,
+    `rpcError=${authRpcError.reasons[0]} live=${authLive.decision} clean=${authClean.decision}`,
+  );
+
+  // 7. Disarmed guard enforced
   let armedRejected = false;
   try {
     evaluateH1H2MemeSnipeGate({ h1: cleanH1, h2: cleanH2, env: { MEME_JITO_LIVE_ARMED: "1" } });

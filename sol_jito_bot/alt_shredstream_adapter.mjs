@@ -23,6 +23,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   BPS,
+  DRIFT_PROGRAM_ID,
   ENV_LIVE_ARMED_KEY,
   LAMPORTS_PER_SOL,
   LIVE_BROADCAST_CAPABLE,
@@ -959,6 +960,284 @@ export const BENCHMARK_5HOP_KAMINO_ALTS = Object.freeze({
 });
 
 // -----------------------------------------------------------------------------
+// 4. On-Chain Address Lookup Table Resolver (read-only, cached by ALT pubkey)
+// -----------------------------------------------------------------------------
+
+export const ADDRESS_LOOKUP_TABLE_PROGRAM_ID = "AddressLookupTab1e1111111111111111111111111";
+export const ALT_LOOKUP_TABLE_META_SIZE = 56;
+export const ALT_STATE_LOOKUP_TABLE = 1;
+export const ALT_ACTIVE_DEACTIVATION_SLOT = 18_446_744_073_709_551_615n; // u64::MAX = never deactivated
+export const ALT_RESOLVER_BATCH = 100;
+
+const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const B58_INDEX = new Map([...B58_ALPHABET].map((c, i) => [c, BigInt(i)]));
+
+/** Base58 (Bitcoin alphabet) of raw bytes, as Solana prints a pubkey. */
+export function altBase58Encode(bytes) {
+  const buf = Buffer.from(bytes);
+  let n = 0n;
+  for (const b of buf) n = (n << 8n) | BigInt(b);
+  let out = "";
+  while (n > 0n) {
+    out = B58_ALPHABET[Number(n % 58n)] + out;
+    n /= 58n;
+  }
+  for (const b of buf) {
+    if (b !== 0) break;
+    out = `1${out}`;
+  }
+  return out;
+}
+
+/** Strict 32-byte pubkey decode (throws AltAdapterError on anything else). */
+export function altBase58DecodePubkey(text) {
+  const s = strictStr(text, "pubkey");
+  if (s.length > 44) throw new AltAdapterError("INVALID_PUBKEY", "pubkey longer than 44 base58 characters");
+  let n = 0n;
+  for (const c of s) {
+    const v = B58_INDEX.get(c);
+    if (v === undefined) throw new AltAdapterError("INVALID_PUBKEY", "pubkey is not base58");
+    n = n * 58n + v;
+  }
+  const bytes = [];
+  while (n > 0n) {
+    bytes.unshift(Number(n & 0xffn));
+    n >>= 8n;
+  }
+  for (const c of s) {
+    if (c !== "1") break;
+    bytes.unshift(0);
+  }
+  if (bytes.length !== SOLANA_PUBKEY_BYTES) throw new AltAdapterError("INVALID_PUBKEY", "pubkey must decode to exactly 32 bytes");
+  return Buffer.from(bytes);
+}
+
+/**
+ * Decodes an on-chain Address Lookup Table account (`AddressLookupTab1e...` program state): u32 state (1 = LookupTable),
+ * u64 deactivation slot (u64::MAX = active), u64 last extended slot, u8 start index, Option<Pubkey> authority, then
+ * 32-byte addresses from byte 56. Fails closed (never throws) on a wrong owner, a wrong state, a torn length, or any Drift
+ * address inside the table.
+ */
+export function decodeAddressLookupTableAccount(data, { owner = null } = {}) {
+  const reject = (reason) => ({ ok: false, reason, active: false, addresses: [] });
+  let buf;
+  try {
+    buf = Buffer.isBuffer(data) ? data : data instanceof Uint8Array ? Buffer.from(data) : typeof data === "string" ? Buffer.from(data, "base64") : null;
+  } catch {
+    buf = null;
+  }
+  if (!buf) return reject("ALT_DATA_INVALID");
+  if (owner !== null && owner !== ADDRESS_LOOKUP_TABLE_PROGRAM_ID) return reject("ALT_OWNER_MISMATCH");
+  if (buf.length < ALT_LOOKUP_TABLE_META_SIZE || (buf.length - ALT_LOOKUP_TABLE_META_SIZE) % SOLANA_PUBKEY_BYTES !== 0) {
+    return reject("ALT_LENGTH_INVALID");
+  }
+  if (buf.readUInt32LE(0) !== ALT_STATE_LOOKUP_TABLE) return reject("ALT_NOT_INITIALIZED");
+  const deactivationSlot = buf.readBigUInt64LE(4);
+  const lastExtendedSlot = buf.readBigUInt64LE(12);
+  const lastExtendedSlotStartIndex = buf.readUInt8(20);
+  const authorityTag = buf.readUInt8(21);
+  if (authorityTag > 1) return reject("ALT_AUTHORITY_TAG_INVALID");
+  const authority = authorityTag === 1 ? altBase58Encode(buf.subarray(22, 54)) : null;
+  const addresses = [];
+  for (let off = ALT_LOOKUP_TABLE_META_SIZE; off < buf.length; off += SOLANA_PUBKEY_BYTES) {
+    addresses.push(altBase58Encode(buf.subarray(off, off + SOLANA_PUBKEY_BYTES)));
+  }
+  if (addresses.length > SOLANA_MAX_ALT_TABLE_ENTRIES) return reject("ALT_TOO_MANY_ENTRIES");
+  if (addresses.some((a) => isBlockedProtocol(a))) return reject("ALT_CONTAINS_DRIFT");
+  return {
+    ok: true,
+    reason: "OK",
+    active: deactivationSlot === ALT_ACTIVE_DEACTIVATION_SLOT,
+    deactivationSlot,
+    lastExtendedSlot,
+    lastExtendedSlotStartIndex,
+    authority,
+    addresses,
+  };
+}
+
+/**
+ * Read-only ALT resolver cached by ALT pubkey. Uncached (or stale: older than `refreshAfterSlots` vs `headSlot`) tables are
+ * fetched with `getMultipleAccounts` (on the sol_rpc_safety read-only allowlist) in batches of 100; deactivated, missing,
+ * foreign-owned or Drift-tainted tables are reported and never served. `toAltTables()` is a synchronous zero-RTT read in
+ * `packSolanaV0AltTransaction`'s `altTables` shape.
+ */
+export function createAltLookupResolver({ rpc, maxTables = 1_024, refreshAfterSlots = 150n, env = process.env } = {}) {
+  enforceDisarmedMode(env);
+  if (!rpc || typeof rpc.getMultipleAccounts !== "function") {
+    throw new AltAdapterError("INVALID_RPC", "ALT resolver requires a read-only rpc client with getMultipleAccounts");
+  }
+  const limit = strictInt(maxTables, "maxTables", 1, 65_536);
+  const refreshSlots = strictBigInt(refreshAfterSlots, "refreshAfterSlots", { min: 0n });
+  const cache = new Map(); // pubkey -> { table, fetchedSlot }
+  const stats = { rpcCalls: 0, fetched: 0, cacheHits: 0, rejected: 0, evictions: 0 };
+
+  const remember = (key, entry) => {
+    cache.delete(key);
+    cache.set(key, entry);
+    while (cache.size > limit) {
+      cache.delete(cache.keys().next().value);
+      stats.evictions += 1;
+    }
+  };
+
+  return {
+    async resolve(pubkeys, { headSlot = null, force = false } = {}) {
+      enforceDisarmedMode(env);
+      if (!Array.isArray(pubkeys)) throw new AltAdapterError("INVALID_PUBKEYS", "pubkeys must be an array");
+      const head = headSlot === null ? null : strictBigInt(headSlot, "headSlot", { min: 0n });
+      const keys = [...new Set(pubkeys.map((k, i) => strictStr(k, `pubkeys[${i}]`)))];
+      const rejected = [];
+      const need = [];
+      for (const key of keys) {
+        if (isBlockedProtocol(key)) {
+          rejected.push({ pubkey: key, reason: "DRIFT_HARD_BLOCKED" });
+          continue;
+        }
+        try {
+          altBase58DecodePubkey(key);
+        } catch {
+          rejected.push({ pubkey: key, reason: "INVALID_PUBKEY" });
+          continue;
+        }
+        const hit = cache.get(key);
+        const stale = hit && head !== null && hit.fetchedSlot !== null && head - hit.fetchedSlot > refreshSlots;
+        if (hit && !stale && !force) stats.cacheHits += 1;
+        else need.push(key);
+      }
+      for (let i = 0; i < need.length; i += ALT_RESOLVER_BATCH) {
+        const batch = need.slice(i, i + ALT_RESOLVER_BATCH);
+        stats.rpcCalls += 1;
+        const res = await rpc.getMultipleAccounts(batch, { encoding: "base64", commitment: "confirmed" });
+        const values = res?.value;
+        if (!Array.isArray(values) || values.length !== batch.length) {
+          throw new AltAdapterError("ALT_RPC_MALFORMED", "getMultipleAccounts returned a malformed value array");
+        }
+        const slot = res?.context?.slot != null ? strictBigInt(res.context.slot, "context.slot", { min: 0n }) : null;
+        batch.forEach((key, j) => {
+          const acct = values[j];
+          if (!acct) {
+            cache.delete(key);
+            rejected.push({ pubkey: key, reason: "ALT_ACCOUNT_MISSING" });
+            return;
+          }
+          const raw = Array.isArray(acct.data) ? acct.data[0] : acct.data;
+          const table = decodeAddressLookupTableAccount(typeof raw === "string" ? raw : null, { owner: String(acct.owner ?? "") });
+          stats.fetched += 1;
+          remember(key, { table, fetchedSlot: slot });
+        });
+      }
+      const tables = {};
+      for (const key of keys) {
+        const entry = cache.get(key);
+        if (!entry) continue;
+        if (!entry.table.ok) rejected.push({ pubkey: key, reason: entry.table.reason });
+        else if (!entry.table.active) rejected.push({ pubkey: key, reason: "ALT_DEACTIVATED" });
+        else tables[key] = [...entry.table.addresses];
+      }
+      const unique = new Map(rejected.map((r) => [r.pubkey, r]));
+      stats.rejected += unique.size;
+      return { ok: unique.size === 0, tables, rejected: [...unique.values()], rpcCallsTotal: stats.rpcCalls };
+    },
+    /** Synchronous zero-RTT read of cached, active, clean tables. Unknown keys are simply absent. */
+    toAltTables(pubkeys) {
+      const out = {};
+      for (const key of pubkeys) {
+        const entry = cache.get(key);
+        if (entry?.table.ok && entry.table.active) out[key] = [...entry.table.addresses];
+      }
+      return out;
+    },
+    getCached(pubkey) {
+      return cache.get(pubkey)?.table ?? null;
+    },
+    stats() {
+      return { ...stats, cachedTables: cache.size, maxTables: limit };
+    },
+  };
+}
+
+// -----------------------------------------------------------------------------
+// 5. Multi-Land SWQoS / Jito Lane Planner (read-only plan; submits nothing)
+// -----------------------------------------------------------------------------
+
+export const MULTI_LAND_SCHEMA = "apex.sol_jito_bot.multi_land_plan.v1";
+
+/**
+ * Plans which landing lanes ONE identical signed payload would be fanned out to (signature dedup makes duplicates land at
+ * most once). Atomic bundles (the zero-revert-burn model) may only use bundle-capable lanes: a plain SWQoS lane could land a
+ * revertible transaction and burn fees, so it is refused when `requireAtomicBundle` is true. Jito lanes need a verified Jito
+ * leader. Unhealthy, slow (> `maxRttMs`) or Drift-tagged endpoints are skipped with a reason. Disarmed: this is a plan for
+ * the shadow book; `submissionsAttempted` is always 0.
+ */
+export function planMultiLandSubmission({
+  routeId = "sol_jito_multi_land",
+  endpoints = DEFAULT_STAKED_ENDPOINTS,
+  requireAtomicBundle = true,
+  leaderIsJito = true,
+  leaderVerified = true,
+  maxLands = 3,
+  maxRttMs = 250,
+  txBytes = null,
+  env = process.env,
+} = {}) {
+  enforceDisarmedMode(env);
+  const rid = strictStr(routeId, "routeId");
+  const reqAtomic = strictBool(requireAtomicBundle, "requireAtomicBundle");
+  const isJito = strictBool(leaderIsJito, "leaderIsJito");
+  const verified = strictBool(leaderVerified, "leaderVerified");
+  const cap = strictInt(maxLands, "maxLands", 1, 16);
+  const rttCap = strictInt(maxRttMs, "maxRttMs", 1, 5_000);
+  const bytes = txBytes === null || txBytes === undefined ? null : strictInt(txBytes, "txBytes", 1);
+  if (!Array.isArray(endpoints)) throw new AltAdapterError("INVALID_ENDPOINTS", "endpoints must be an array");
+
+  const reasons = [];
+  const skipped = [];
+  const candidates = [];
+  if (bytes !== null && bytes > SOLANA_MAX_TX_BYTES) reasons.push("SOLANA_MTU_1232_EXCEEDED");
+  endpoints.forEach((raw, i) => {
+    const endpointId = strictStr(raw?.endpointId, `endpoints[${i}].endpointId`);
+    const kind = strictStr(raw?.kind, `endpoints[${i}].kind`);
+    const atomic = strictBool(raw?.supportsAtomicBundle, `endpoints[${i}].supportsAtomicBundle`);
+    const healthy = strictBool(raw?.healthy, `endpoints[${i}].healthy`);
+    const rttMs = strictInt(raw?.rttMs, `endpoints[${i}].rttMs`, 0, 60_000);
+    const stakeWeightBp = strictBigInt(raw?.stakeWeightBp ?? 0n, `endpoints[${i}].stakeWeightBp`, { min: 0n, max: BPS });
+    const skip = (reason) => skipped.push({ endpointId, reason });
+    if (isBlockedProtocol(endpointId) || isBlockedProtocol(kind)) return skip("DRIFT_HARD_BLOCKED");
+    if (!healthy) return skip("ENDPOINT_UNHEALTHY");
+    if (rttMs > rttCap) return skip("RTT_ABOVE_CEILING");
+    if (reqAtomic && !atomic) return skip("NON_ATOMIC_LANE_REFUSED");
+    if (atomic && (!isJito || !verified)) return skip(isJito ? "LEADER_UNVERIFIED" : "NON_JITO_LEADER");
+    candidates.push({ endpointId, kind, lane: atomic ? "jito_bundle" : "swqos_single_tx", rttMs, stakeWeightBp, atomic });
+  });
+  candidates.sort(
+    (a, b) =>
+      Number(b.atomic) - Number(a.atomic) ||
+      a.rttMs - b.rttMs ||
+      (a.stakeWeightBp > b.stakeWeightBp ? -1 : a.stakeWeightBp < b.stakeWeightBp ? 1 : 0) ||
+      (a.endpointId < b.endpointId ? -1 : a.endpointId > b.endpointId ? 1 : 0),
+  );
+  const lands = reasons.length ? [] : candidates.slice(0, cap).map(({ atomic, ...rest }) => rest);
+  for (const extra of candidates.slice(cap)) skipped.push({ endpointId: extra.endpointId, reason: "MAX_LANDS_REACHED" });
+  if (!reasons.length && !lands.length) reasons.push(reqAtomic ? "NO_ATOMIC_LANE_AVAILABLE" : "NO_LANE_AVAILABLE");
+  return {
+    schema: MULTI_LAND_SCHEMA,
+    routeId: rid,
+    accepted: reasons.length === 0,
+    failClosed: reasons.length > 0,
+    reasons,
+    lands,
+    skipped,
+    idempotency: "SAME_SIGNED_PAYLOAD_ALL_LANDS",
+    requireAtomicBundle: reqAtomic,
+    dryRunOnly: true,
+    liveArmed: false,
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    submissionsAttempted: 0,
+  };
+}
+
+// -----------------------------------------------------------------------------
 // Deterministic Self-Check Suite (called by deploy/soak_all_bots.mjs)
 // -----------------------------------------------------------------------------
 
@@ -1061,7 +1340,43 @@ export function runSelfCheck(env = { SOL_JITO_LIVE_ARMED: "0" }) {
     `status=${zeroBp.status}`,
   );
 
-  // 7. Armed environment fails closed
+  // 7. On-chain ALT account decode (active table, 3 entries) and Drift-tainted table refusal
+  const altBytes = (entries, { state = ALT_STATE_LOOKUP_TABLE, deactivation = ALT_ACTIVE_DEACTIVATION_SLOT } = {}) => {
+    const buf = Buffer.alloc(ALT_LOOKUP_TABLE_META_SIZE + entries.length * SOLANA_PUBKEY_BYTES);
+    buf.writeUInt32LE(state, 0);
+    buf.writeBigUInt64LE(deactivation, 4);
+    buf.writeBigUInt64LE(310_000_000n, 12);
+    entries.forEach((e, i) => e.copy(buf, ALT_LOOKUP_TABLE_META_SIZE + i * SOLANA_PUBKEY_BYTES));
+    return buf;
+  };
+  const entryKeys = [1, 2, 3].map((n) => crypto.createHash("sha256").update(`apex-alt-self-check-${n}`).digest());
+  const decodedAlt = decodeAddressLookupTableAccount(altBytes(entryKeys), { owner: ADDRESS_LOOKUP_TABLE_PROGRAM_ID });
+  const driftAlt = decodeAddressLookupTableAccount(altBytes([entryKeys[0], altBase58DecodePubkey(DRIFT_PROGRAM_ID)]), {
+    owner: ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+  });
+  const foreignAlt = decodeAddressLookupTableAccount(altBytes(entryKeys), { owner: "11111111111111111111111111111111" });
+  add(
+    "alt_onchain_decode_and_drift_refusal",
+    decodedAlt.ok && decodedAlt.active && decodedAlt.addresses.length === 3 &&
+      decodedAlt.addresses[0] === altBase58Encode(entryKeys[0]) &&
+      !driftAlt.ok && driftAlt.reason === "ALT_CONTAINS_DRIFT" && !foreignAlt.ok && foreignAlt.reason === "ALT_OWNER_MISMATCH",
+    `entries=${decodedAlt.addresses.length} drift=${driftAlt.reason} owner=${foreignAlt.reason}`,
+  );
+
+  // 8. Multi-land planner: atomic bundles only ride bundle-capable Jito lanes; a non-Jito leader leaves no lane
+  const atomicPlan = planMultiLandSubmission({ env });
+  const openPlan = planMultiLandSubmission({ requireAtomicBundle: false, env });
+  const nonJitoPlan = planMultiLandSubmission({ leaderIsJito: false, env });
+  add(
+    "multi_land_atomic_only_and_non_jito_refused",
+    atomicPlan.accepted && atomicPlan.lands.length === 1 && atomicPlan.lands[0].lane === "jito_bundle" &&
+      atomicPlan.skipped.every((s) => s.reason === "NON_ATOMIC_LANE_REFUSED") && atomicPlan.submissionsAttempted === 0 &&
+      openPlan.accepted && openPlan.lands.length === 3 &&
+      !nonJitoPlan.accepted && nonJitoPlan.reasons.includes("NO_ATOMIC_LANE_AVAILABLE"),
+    `atomic=${atomicPlan.lands.length} open=${openPlan.lands.length} nonJito=${nonJitoPlan.reasons.join(",")}`,
+  );
+
+  // 9. Armed environment fails closed
   let armedRejected = false;
   try {
     packSolanaV0AltTransaction({

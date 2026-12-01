@@ -3,7 +3,18 @@ import {
   receipt, requireCausal, stamp, stampOrder,
 } from './meme_rpc_jito.mjs';
 
+import { evalMemeShieldBitmask } from './native_shield_kernel.mjs';
+
 const TYPES = new Set(['history', 'funding', 'buy', 'sell', 'transfer', 'holders', 'liquidity', 'authority', 'social']);
+const AUTHORITY_FAILURE_STATUSES = new Set(['error', 'rpc_error', 'timeout', 'unavailable', 'failed', 'stale']);
+
+/** True when an authority observation reports that the authority read itself failed (fail closed, never "safe"). */
+export function authorityCheckFailed(item) {
+  if (!item || typeof item !== 'object') return true;
+  if (item.checkFailed === true) return true;
+  if (item.rpcError !== undefined && item.rpcError !== null && item.rpcError !== false) return true;
+  return typeof item.status === 'string' && AUTHORITY_FAILURE_STATUSES.has(item.status.toLowerCase());
+}
 const sum = (values) => values.reduce((total, value) => total + value, 0n);
 const quantity = (event) => exact(event.quantity, 'token quantity', 1n);
 const byStamp = (a, b) => stampOrder(stamp(a.at), stamp(b.at)) || compare(a.ref, b.ref);
@@ -158,13 +169,18 @@ function evaluate(view, continuous) {
     metrics.fdvToRealBps = real ? fdv * BPS / real : null;
     if (!real || fdv > real * 15n) flag('fdv_to_real_liq', [liquidity.ref]);
   }
+  // Zero-trust: an authority read that failed (RPC error, timeout, unavailable) is never evidence of safety. It is
+  // flagged as a risk (blocks entries, forces exits) and never counts as the observation that makes a frame ready.
   const authorities = get('authority');
+  const failedAuthority = authorities.filter(authorityCheckFailed);
   for (const item of authorities) {
+    if (authorityCheckFailed(item)) continue;
     if ([item.mintLive, item.freezeLive, item.lpLocked].some((value) => typeof value !== 'boolean')) {
       throw new Error('Invalid authority observation');
     }
   }
-  const authority = latest(authorities);
+  if (failedAuthority.length) flag('authority_check_failed', failedAuthority.map((item) => item.ref));
+  const authority = latest(authorities.filter((item) => !authorityCheckFailed(item)));
   if (authority && (authority.mintLive || authority.freezeLive || !authority.lpLocked)) flag('authorities', [authority.ref]);
   const social = get('social').filter((item) => {
     const diff = Number(item.at.ms) - launchAt.ms;
@@ -214,7 +230,7 @@ function evaluate(view, continuous) {
   const factory = risks.includes('deployer_history') || risks.includes('network_membership');
   return {
     flags, risks, evidence, metrics, ready, allowed: ready && !risks.length, exitRequired: Boolean(risks.length),
-    score: 12 - risks.length, bundlerWallets, knownFactoryWallets: seedNetwork.wallets,
+    score: 12 - risks.length, bundlerWallets, knownFactoryWallets: seedNetwork.wallets, authority,
     factoryWallets: new Set([...seedNetwork.wallets, ...(factory ? neighbors.wallets : []), ...bundlerWallets]),
     snapshotSha256: canonicalHash({ launch, decision, events: [...events].sort(byStamp), seeds, complete, seedEvidence: view.seedEvidence }),
   };
@@ -296,5 +312,57 @@ export function bundlerOverhang(view, projection, { perpListed = false } = {}) {
     wallets, remainingBps: remaining * BPS / supply,
     shortSignal: perpListed === true && overhang && until !== null && until > 0 && until <= 60_000,
     coverSignal: !overhang || until !== null && until <= 0,
+  };
+}
+
+const maxBig = (...values) => values.reduce((a, b) => (a > b ? a : b));
+
+/**
+ * Inputs for the instant bitmask (rust `eval_meme_shield_bitmask`) from a fast-shield report and an upstream screener
+ * snapshot (`top10Bps`, `devHoldBps`, `bundlerBps`, `liquidityUsdCents`, `taxBps`, `honeypot`, `wash`). Authority bits come
+ * only from a successful authority read; a missing read or a missing snapshot field stays undefined, which the bitmask
+ * refuses (FAIL_INVALID_INPUT) -- nothing defaults to safe.
+ */
+export function memeShieldBitmaskInputs(report, snapshot = {}) {
+  const authority = report?.authority ?? null;
+  const snap = snapshot && typeof snapshot === 'object' ? snapshot : {};
+  const share = (value, floor) => {
+    if (typeof value !== 'bigint' && !Number.isSafeInteger(value)) return undefined;
+    const v = BigInt(value);
+    return typeof floor === 'bigint' ? maxBig(v, floor) : v;
+  };
+  return {
+    mintAuthRevoked: authority ? authority.mintLive === false : undefined,
+    freezeAuthRevoked: authority ? authority.freezeLive === false : undefined,
+    lpBurnedOrLocked: authority ? authority.lpLocked === true : undefined,
+    top10Bps: share(snap.top10Bps, typeof report?.metrics?.top10Bps === 'bigint' ? report.metrics.top10Bps : null),
+    devHoldBps: share(snap.devHoldBps, typeof report?.metrics?.devBuyBps === 'bigint' ? report.metrics.devBuyBps : null),
+    bundlerBps: share(snap.bundlerBps, typeof report?.metrics?.bundleBps === 'bigint' ? report.metrics.bundleBps : null),
+    liquidityUsdCents: share(snap.liquidityUsdCents, null),
+    taxBps: share(snap.taxBps, null),
+    honeypot: snap.honeypot,
+    wash: snap.wash,
+  };
+}
+
+/**
+ * Fast shield + instant bitmask in one synchronous call (native bitmask when the N-API addon is loaded, exact JS twin
+ * otherwise). `allowed` requires BOTH the evidence shield and the bitmask; without a screener snapshot the bitmask is
+ * skipped unless `requireBitmask` is true, in which case it fails closed.
+ */
+export function fastShieldGate(view, { shieldSnapshot = view?.shieldSnapshot ?? null, requireBitmask = false } = {}) {
+  const t0 = process.hrtime.bigint();
+  const report = fastShield(view);
+  let bitmask = null;
+  if (shieldSnapshot !== null || requireBitmask === true) {
+    bitmask = evalMemeShieldBitmask(memeShieldBitmaskInputs(report, shieldSnapshot ?? {}));
+  }
+  const allowed = report.allowed && (bitmask === null || bitmask.passed);
+  return {
+    ...report,
+    allowed,
+    exitRequired: report.exitRequired || (bitmask !== null && !bitmask.passed),
+    bitmask,
+    gateElapsedUs: Number(process.hrtime.bigint() - t0) / 1000,
   };
 }

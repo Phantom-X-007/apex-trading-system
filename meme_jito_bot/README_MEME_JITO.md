@@ -30,3 +30,17 @@ Use a local, read-only decoding relay for Helius LaserStream or Triton Yellowsto
 2. For the 3–5 day shadow window after trial registration, inspect `keeper_status.json`, append-only `tape.jsonl`, and rotating `events.jsonl`. Compare `decisionMs` (local normalization and strategy planning) with `createToDecisionFeedMs` (relay source-to-decision time). Check the 50 ms target on the VPS, landed-depth assumptions, fees and tips, M2 exit/dump medians, and net results per module. The sample only exercises fixture timing.
 3. Create `HALT` in the state directory to block new entries while the book continues to process reductions. UTC daily and trailing 24-hour realized loss gates also cover outstanding risk reserves. Five consecutive closed losses latch the book across restarts. Keep the checkpoint, feed and tape together. After an unclean process exit, verify the writer is gone before removing its stale `runner.lock`. A corrupt or missing checkpoint alongside prior output stops the runner.
 4. Hand the shadow tape and per-module evidence to the owner for the micro-live decision. The planned pilot is seven days at minimum size with a hard loss cap and a separate capped wallet. Micro-live requires owner approval and a separate, reviewed Lane B execution adapter. This build only exposes shadow actions and read-only probes.
+
+## Low-latency bus mode (shadow only)
+
+`node meme_jito_runner.mjs --bus-port N` (or `--bus-socket PATH`) connects to the relay's loopback event bus
+(`deploy/solana_laserstream_relay.mjs --event-bus-port N`) and decides each frame in memory as it arrives, with no
+`feed.jsonl` polling. Decided records are journaled in batches (`--flush-ms`, default 250; `--batch`, default 64) through the
+same crash-safe checkpoint protocol as the file runner, in a separate state directory (`state/paper/meme_jito_bot/bus/`).
+After a crash at most one unflushed batch is lost; the session resumes after the last journaled bus sequence and skips
+re-delivered frames.
+
+The fast shield now treats an authority read that failed (`rpcError`, `checkFailed`, or an error / timeout status) as a
+risk that blocks entries, and the H1/H2 gate verifies authority when the caller passes one. With an upstream screener
+snapshot (`shieldSnapshot`) the instant Meme Shield bitmask runs too, natively when `rust/apex-napi` is built, otherwise as
+the exact JS twin. `MEME_JITO_LIVE_ARMED` must stay `0`; any other value exits 2 before any I/O.

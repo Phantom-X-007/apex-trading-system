@@ -74,10 +74,29 @@ import {
   JITO_MIN_TIP_LAMPORTS,
   SCHEMA as ALT_ADAPTER_SCHEMA,
   SOLANA_MAX_TX_BYTES,
+  createAltLookupResolver,
   packSolanaV0AltTransaction,
+  planMultiLandSubmission,
   scoreShredstreamSwqosRouting,
   validateJitoTipBounds,
 } from "./alt_shredstream_adapter.mjs";
+import { LeaderScheduleTipController, ROUTE_MODES } from "./leader_tip_controller.mjs";
+import {
+  DeterministicFailureCache,
+  ExactHopQuoteCache,
+  canonicalDependencyContentDigest,
+} from "./route_optimizer_cache.mjs";
+import { verifyPreSimInvariants } from "./unsigned_tx_verifier.mjs";
+import { createBlockhashLeaderCache, createLeaderScheduleReader } from "./blockhash_leader_cache.mjs";
+import {
+  SpeedKernelRefusal,
+  evalJitoEvLamports,
+  loadNativeSpeedKernels,
+  nativeSpeedStatus,
+  solanaClmmQuote,
+  solanaCpmmQuote,
+  solanaDlmmQuote,
+} from "./native_speed_kernels.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -666,6 +685,239 @@ export function evaluateNextgenShadowBundle({
   };
 }
 
+// -----------------------------------------------------------------------------
+// Speed stack: zero hot-path RTT shadow planning (background chain-head cache, leader-aware EV-optimal tip, exact cached
+// hop quotes with native N-API kernels when present, unsigned pre-sim invariants, ALT resolver, multi-land lane plan).
+// Everything below is disarmed shadow planning: it never signs, never submits (`broadcastsAttempted === 0`).
+// -----------------------------------------------------------------------------
+
+export const SPEED_STACK_SCHEMA = "apex.sol_jito_bot.speed_stack.v1";
+
+/**
+ * Builds the runner's speed stack. `rpcClient` is the sol_rpc_safety read-only client (blockhash, fees, ALT accounts);
+ * `leaderReader` the 2-method leader reader. Nothing starts until `start()`; importing the runner has no side effects.
+ */
+export function createSolJitoSpeedStack({
+  env = process.env,
+  rpcClient,
+  leaderReader = null,
+  controller = null,
+  jitoValidatorIdentities = [],
+  hopQuoteCacheEntries = 50_000,
+  failureCacheEntries = 50_000,
+  cacheOptions = {},
+  nowFn = () => Date.now(),
+} = {}) {
+  enforceDisarmedMode(env);
+  const leaderController = controller ?? new LeaderScheduleTipController({ env });
+  const cache = createBlockhashLeaderCache({
+    rpc: rpcClient,
+    leaderReader,
+    controller: leaderController,
+    jitoValidatorIdentities,
+    nowFn,
+    env,
+    ...cacheOptions,
+  });
+  const altResolver = typeof rpcClient?.getMultipleAccounts === "function" ? createAltLookupResolver({ rpc: rpcClient, env }) : null;
+  const hopQuotes = new ExactHopQuoteCache({ maxEntries: hopQuoteCacheEntries });
+  const failures = new DeterministicFailureCache({ maxEntries: failureCacheEntries });
+  return {
+    schema: SPEED_STACK_SCHEMA,
+    controller: leaderController,
+    cache,
+    altResolver,
+    hopQuotes,
+    failures,
+    start() {
+      enforceDisarmedMode(env);
+      cache.start();
+      return this;
+    },
+    stop() {
+      return cache.stop();
+    },
+    /** Anchors a slot's local monotonic start (from a slot / shred notification) for the controller's phase clock. */
+    markSlot(slot) {
+      return leaderController.markSlotStart(slot);
+    },
+    snapshot({ nowMs = nowFn() } = {}) {
+      return {
+        schema: SPEED_STACK_SCHEMA,
+        liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+        chainHeadCache: cache.snapshot({ nowMs }),
+        hopQuoteCache: hopQuotes.stats(),
+        deterministicFailureCache: failures.stats(),
+        altResolver: altResolver ? altResolver.stats() : null,
+        nativeKernels: nativeSpeedStatus(),
+        leaderTipController: leaderController.buildTelemetrySnapshot(),
+      };
+    },
+  };
+}
+
+const HOP_KERNELS = Object.freeze({
+  cpmm: { quote: solanaCpmmQuote, direction: () => "in_to_out" },
+  clmm: { quote: solanaClmmQuote, direction: (pool) => (pool?.aToB ? "a_to_b" : "b_to_a") },
+  dlmm: { quote: solanaDlmmQuote, direction: (pool) => (pool?.swapForY ? "x_to_y" : "y_to_x") },
+});
+
+/**
+ * One exact hop quote through the speed stack: native kernel when loaded (exact JS BigInt twin otherwise), memoised in the
+ * content-keyed `ExactHopQuoteCache` (slot-only refreshes hit, any content / freshness change misses), and skipped while a
+ * content-deterministic refusal is cached for the same dependency content. Never throws for a kernel refusal.
+ */
+export function quoteHopWithSpeedStack(speedStack, { hopId, kind, pool, amountIn, dependencies = [], freshnessState = "fresh" } = {}) {
+  const kernel = HOP_KERNELS[kind];
+  if (!kernel) return { ok: false, reason: "UNSUPPORTED_HOP_KIND", cacheHit: false };
+  const contentVersion = canonicalDependencyContentDigest(dependencies);
+  if (speedStack.failures.shouldSkip(hopId, contentVersion)) {
+    return { ok: false, reason: "DETERMINISTIC_FAILURE_CACHED", cacheHit: true, skipped: true };
+  }
+  const descriptor = { hopId, direction: `${kind}:${kernel.direction(pool)}`, amountIn, dependencies, freshnessState };
+  const res = speedStack.hopQuotes.getOrCompute(descriptor, () => {
+    try {
+      return { ok: true, quote: kernel.quote(amountIn, pool) };
+    } catch (err) {
+      if (err instanceof SpeedKernelRefusal) return { ok: false, reason: `KERNEL_REFUSED: ${err.message}` };
+      throw err;
+    }
+  });
+  if (!res.value.ok) speedStack.failures.record(hopId, contentVersion, { reason: res.value.reason });
+  return { ...res.value, cacheHit: res.hit };
+}
+
+/**
+ * Zero-RTT shadow bundle plan for one candidate: cached processed blockhash (fail closed when stale), leader-aware
+ * EV-optimal tip + CU price (`LeaderScheduleTipController`), exact Jito EV re-check (native kernel or BigInt twin),
+ * unsigned v0 pre-sim invariants (`unsigned_tx_verifier.mjs`, no RPC), cached ALT tables, and a multi-land lane plan.
+ * `hotPathRpcCalls` is always 0: every read is a synchronous cache read.
+ */
+export function evaluateSpeedStackShadowBundle({
+  speedStack,
+  slot = null,
+  slotElapsedMs = null,
+  grossProfitLamports,
+  computeUnits = 400_000n,
+  signatureCount = 1n,
+  writeLockAccounts = [],
+  programs = [],
+  protocol = null,
+  venue = null,
+  routeMode = ROUTE_MODES.JITO_BUNDLE,
+  minNetProfitLamports = DEFAULT_MIN_PROFIT_LAMPORTS,
+  maxTipShareBps = DEFAULT_MAX_TIP_SHARE_BP,
+  plan = null,
+  unsignedTx = null,
+  lookupTables = null,
+  altPubkeys = [],
+  requireAtomicBundle = true,
+  landingEndpoints = DEFAULT_STAKED_ENDPOINTS,
+  nowMs = Date.now(),
+  env = process.env,
+} = {}) {
+  enforceDisarmedMode(env);
+  if (!speedStack || !speedStack.cache || !speedStack.controller) throw new TypeError("speedStack is required");
+  const t0 = process.hrtime.bigint();
+  const reasons = [];
+
+  const blockhash = speedStack.cache.getBlockhash({ nowMs });
+  if (!blockhash.ok) reasons.push(blockhash.reason);
+
+  let targetSlot = slot;
+  if (targetSlot === null && blockhash.ok && blockhash.contextSlot !== null) {
+    targetSlot = speedStack.cache.getUpcomingLeaders(blockhash.contextSlot + 1n, 1)[0]?.slot ?? null;
+  }
+  let bid = null;
+  if (targetSlot === null) reasons.push("LEADER_SLOT_UNKNOWN");
+  else {
+    bid = speedStack.controller.optimizeBid({
+      slot: targetSlot,
+      slotElapsedMs,
+      grossProfitLamports,
+      computeUnits,
+      signatureCount,
+      writeLockAccounts,
+      programs,
+      protocol,
+      venue,
+      routeMode,
+      minNetProfitLamports,
+      maxTipShareBps,
+    });
+    if (!bid.executable) reasons.push(`LEADER_TIP_${bid.reason}`);
+  }
+
+  let jitoEv = null;
+  if (bid?.executable) {
+    jitoEv = evalJitoEvLamports({
+      grossEdgeLamports: grossProfitLamports,
+      jitoTipLamports: bid.optimalTipLamports,
+      priorityFeeLamports: bid.cuFeeLamports,
+      baseFeeLamports: bid.baseFeeLamports,
+      minNetLamports: minNetProfitLamports,
+    });
+    if (!jitoEv.passed) reasons.push(jitoEv.invalid ? "JITO_EV_INVALID_INPUT" : "JITO_EV_BELOW_FLOOR");
+  }
+
+  let tables = Array.isArray(lookupTables) ? lookupTables : [];
+  if (!Array.isArray(lookupTables) && altPubkeys.length) {
+    const cached = speedStack.altResolver ? speedStack.altResolver.toAltTables(altPubkeys) : {};
+    const missing = altPubkeys.filter((k) => !cached[k]);
+    if (missing.length) reasons.push("ALT_TABLE_NOT_CACHED");
+    tables = Object.entries(cached).map(([key, addresses]) => ({ key, addresses }));
+  }
+
+  let preSim = null;
+  if (plan !== null || unsignedTx !== null) {
+    preSim = verifyPreSimInvariants({ plan, unsignedTx, lookupTables: tables });
+    if (!preSim.ok) reasons.push(`PRE_SIM_${preSim.reason}`);
+  }
+
+  const landing = planMultiLandSubmission({
+    endpoints: landingEndpoints,
+    requireAtomicBundle,
+    leaderIsJito: Boolean(bid?.jitoBamEnabled),
+    leaderVerified: Boolean(bid?.executable),
+    txBytes: preSim?.serializedBytes ?? null,
+    env,
+  });
+  if (!landing.accepted) reasons.push(`LANDING_${landing.reasons[0] ?? "REFUSED"}`);
+
+  const accepted = reasons.length === 0;
+  return {
+    schema: SPEED_STACK_SCHEMA,
+    runnerWired: true,
+    accepted,
+    failClosed: !accepted,
+    reasons: [...new Set(reasons)],
+    hotPathRpcCalls: 0,
+    blockhash: blockhash.ok
+      ? { ok: true, contextSlot: blockhash.contextSlot, lastValidBlockHeight: blockhash.lastValidBlockHeight, ageMs: blockhash.ageMs }
+      : { ok: false, reason: blockhash.reason },
+    leader: bid
+      ? {
+          executable: bid.executable,
+          reason: bid.reason,
+          slot: bid.slot ?? targetSlot,
+          leaderPubkey: bid.leaderPubkey ?? null,
+          jitoBamEnabled: Boolean(bid.jitoBamEnabled),
+          optimalTipLamports: bid.optimalTipLamports,
+          optimalCuPriceMicroLamports: bid.optimalCuPriceMicroLamports,
+          expectedValueLamports: bid.expectedValueLamports,
+          jitoTipAccount: bid.jitoTipAccount ?? null,
+        }
+      : null,
+    jitoEv,
+    preSim: preSim ? { ok: preSim.ok, reason: preSim.reason, serializedBytes: preSim.serializedBytes ?? null, rpcCallsMade: preSim.rpcCallsMade } : null,
+    landing,
+    liveArmed: false,
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    broadcastsAttempted: 0,
+    elapsedUs: Number(process.hrtime.bigint() - t0) / 1000,
+  };
+}
+
 /**
  * Wave 42-C — Deterministic, canonical, viewer-safe shadow replay telemetry emitter for `sol_jito_bot`.
  * Strictly disarmed (`SOL_JITO_LIVE_ARMED=0`), zero network I/O, zero host paths / URLs / secrets.
@@ -820,6 +1072,7 @@ export async function runScanOnce({
   catalogFeeder = null,
   fetchImpl = globalThis.fetch,
   nowFn = () => Date.now(),
+  speedStack = null,
 } = {}) {
   // 1. Hard fail-closed disarmed guard BEFORE any I/O
   enforceDisarmedMode(env);
@@ -841,9 +1094,15 @@ export async function runScanOnce({
   let rpcHead = null;
   let rpcError = null;
   let activeRpc = rpcClient;
+  // Speed stack: a warm, fresh background chain-head cache replaces the 4 chain-head RTTs (zero hot-path RPC).
+  const cachedHead = speedStack && !cfg.useSample && breakerStatus.ok ? speedStack.cache.getChainHead({ nowMs: scanAtMs }) : null;
+  const chainHeadSource = cachedHead ? "background_cache" : "rpc";
 
   // 2. Query read-only Solana RPC head when NOT in offline --sample mode and NOT halted
-  if (!cfg.useSample && breakerStatus.ok) {
+  if (cachedHead) {
+    rpcHead = cachedHead;
+    breakerStatus = safetyBreaker.recordSuccess();
+  } else if (!cfg.useSample && breakerStatus.ok) {
     try {
       if (!activeRpc) {
         activeRpc = createSolanaReadOnlyRpcClient({
@@ -943,6 +1202,7 @@ export async function runScanOnce({
   };
   const guardDecisions = [];
   const nextgenBundleEvaluations = [];
+  const speedStackEvaluations = [];
 
   if (breakerStatus.ok && !rpcError) {
     lendingSummary = scanLendingLiquidations(lendingInputs, effectiveJitoConfig);
@@ -971,6 +1231,24 @@ export async function runScanOnce({
           env,
         }),
       );
+      if (speedStack) {
+        speedStackEvaluations.push(
+          evaluateSpeedStackShadowBundle({
+            speedStack,
+            grossProfitLamports:
+              typeof cand.grossProfitLamports === "bigint"
+                ? cand.grossProfitLamports
+                : typeof cand.netProfitLamports === "bigint"
+                  ? cand.netProfitLamports + 100_000n
+                  : 0n,
+            protocol: cand.protocol ?? null,
+            venue: cand.dexVenue ?? cand.swapVenue ?? null,
+            minNetProfitLamports: effectiveJitoConfig.minProfitLamports,
+            nowMs: scanAtMs,
+            env,
+          }),
+        );
+      }
     }
   }
 
@@ -1054,6 +1332,19 @@ export async function runScanOnce({
     dryRunGuardDecisionsCount: guardDecisions.length,
     broadcastsAttempted: 0,
     ...(liveCatalog ? { liveCatalog } : {}),
+    ...(speedStack
+      ? {
+          speedStack: {
+            schema: SPEED_STACK_SCHEMA,
+            chainHeadSource,
+            evaluatedCount: speedStackEvaluations.length,
+            acceptedCount: speedStackEvaluations.filter((e) => e.accepted).length,
+            hotPathRpcCalls: 0,
+            rejectionReasons: [...new Set(speedStackEvaluations.flatMap((e) => e.reasons))].slice(0, 16),
+            snapshot: speedStack.snapshot({ nowMs: scanAtMs }),
+          },
+        }
+      : {}),
   };
 
   atomicWriteJson(cfg.statusPath, statusPayload, 2);
@@ -1095,6 +1386,7 @@ export async function runScanOnce({
     lstSummary,
     guardDecisions,
     nextgenBundleEvaluations,
+    ...(speedStack ? { speedStackEvaluations } : {}),
   };
 }
 
@@ -1160,7 +1452,36 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       return { ok: false, exitCode: 1, error: errText(err, 240) };
     }
   }
-  const scanArgs = { env, config: cfg, breaker, rpcClient: sharedRpc, catalogFeeder: sharedFeeder };
+  // Speed stack (loop mode only; SOL_JITO_SPEED_STACK=0 disables): background processed-blockhash / fee / leader-schedule
+  // cache so each scan reads its chain head with zero RTTs, plus native N-API kernels when the addon is built.
+  let speedStack = null;
+  if (!cli.once && !cfg.useSample && env.SOL_JITO_SPEED_STACK !== "0") {
+    try {
+      await loadNativeSpeedKernels({ env });
+      sharedRpc =
+        sharedRpc ??
+        createSolanaReadOnlyRpcClient({
+          rpcUrls: cfg.rpcUrls,
+          timeoutMs: cfg.rpcTimeoutMs,
+          env,
+        });
+      const leaderReader = createLeaderScheduleReader({ rpcUrls: cfg.rpcUrls, timeoutMs: cfg.rpcTimeoutMs, env });
+      speedStack = createSolJitoSpeedStack({
+        env,
+        rpcClient: sharedRpc,
+        leaderReader,
+        jitoValidatorIdentities: String(env.SOL_JITO_JITO_VALIDATORS ?? "")
+          .split(/[,\s]+/)
+          .map((v) => v.trim())
+          .filter(Boolean),
+      });
+      speedStack.start();
+    } catch (err) {
+      process.stderr.write(`[sol_jito_runner] speed stack disabled: ${errText(err, 200)}\n`);
+      speedStack = null;
+    }
+  }
+  const scanArgs = { env, config: cfg, breaker, rpcClient: sharedRpc, catalogFeeder: sharedFeeder, speedStack };
 
   if (cli.once) {
     const res = await runScanOnce(scanArgs);
@@ -1186,11 +1507,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 
   const shutdown = () => {
     clearInterval(timer);
+    if (speedStack) speedStack.stop();
     process.exitCode = 0;
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
-  return { ok: true, exitCode: 0, loop, stop: shutdown };
+  return { ok: true, exitCode: 0, loop, stop: shutdown, speedStack };
 }
 
 const isDirectRun =
