@@ -2124,7 +2124,8 @@ class MainnetVenue(Venue):
                                                         "not sent, tried again at the next full pass")
             if qty_d <= 0 or mid_d <= 0:
                 return Fill(o.coin, False, error="below venue minimum 10")
-            amount_d = _finite_dec(self.ex.amount_to_precision(sym, o.qty), "rounded quantity")
+            with localcontext():                     # ccxt's decimal_to_precision mutates the thread-global Decimal context (ROUND_HALF_UP + Underflow trap)
+                amount_d = _finite_dec(self.ex.amount_to_precision(sym, o.qty), "rounded quantity")
             amount = float(amount_d)
             if amount <= 0:
                 return Fill(o.coin, False, error="below venue minimum 10")
@@ -2134,8 +2135,9 @@ class MainnetVenue(Venue):
                     if sw.SUBMIN_VENUE_SKIP:
                         return Fill(o.coin, False, error=f"{VENUE_SKIP}: ${notional:.2f} after the venue's rounding")
                     return Fill(o.coin, False, error="below venue minimum 10")
-            price = float(self.ex.price_to_precision(sym, o.mid))
-            band = None if o.reduce_only else price_band_breach(planned, sent_price(self.ex, sym, o.mid, o.side))
+            with localcontext():
+                price = float(self.ex.price_to_precision(sym, o.mid))
+                band = None if o.reduce_only else price_band_breach(planned, sent_price(self.ex, sym, o.mid, o.side))
             if band:
                 return Fill(o.coin, False, error=band)
             cid = order_cloid(o.cloid)
@@ -2175,8 +2177,9 @@ class MainnetVenue(Venue):
         """One prepared order on its own, as submit always sent it."""
         o, sym, cid, amount, price, slippage, recorded = p
         try:
-            r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
-                                     {"reduceOnly": o.reduce_only, "clientOrderId": cid, "slippage": slippage})
+            with localcontext():
+                r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
+                                         {"reduceOnly": o.reduce_only, "clientOrderId": cid, "slippage": slippage})
         except Exception as e:                       # ccxt raises many types; none may stop the other orders
             return self._failed(o, e, cid, recorded)
         if recorded:                                 # never raises; an answer that establishes nothing leaves the record open
@@ -2212,7 +2215,11 @@ class MainnetVenue(Venue):
             for i, o in enumerate(orders):
                 if bool(o.reduce_only) is not reducing:
                     continue
-                if len(group) >= BATCH_MAX or any(q[0].coin == o.coin for _, q in group):
+                if group and (
+                    len(group) >= BATCH_MAX
+                    or any(q[0].coin == o.coin for _, q in group)
+                    or (not reducing and (self._use is None or time.monotonic() - self._use_at >= MARGIN_TTL_S))
+                ):
                     self._send_group(group, out, reducing)
                     group = []
                 p = self._prepare(o)
@@ -2247,7 +2254,8 @@ class MainnetVenue(Venue):
         legs = [BatchLeg(Order(o.coin, o.side, amount, o.reduce_only, o.mid, cid), sym, amount, price, slippage)
                 for _, (o, sym, cid, amount, price, slippage, _r) in group]
         try:
-            res = send_batch(self.ex, legs, guard, lambda body: info(body, self._post), self.address)
+            with localcontext():
+                res = send_batch(self.ex, legs, guard, lambda body: info(body, self._post), self.address)
         except Exception as e:                       # the guard refused (nothing signed or sent), or the outcome is not known
             for i, (o, _s, cid, *_x, recorded) in group:
                 if refused and recorded:
@@ -2265,6 +2273,8 @@ class MainnetVenue(Venue):
                 inflight.record_close(SENT, cid, inflight.UNSENT, via=r.via, detail=r.error[:120])
             if r.via != "unbuilt" and not o.reduce_only:     # an opening whose action expired unanswered is priced again next pass
                 return Fill(o.coin, False, error=f"{STALE_SKIP}: its batch never reached the book; priced again next pass")
+            if not o.reduce_only and (HALT.exists() or self.close_only):
+                return Fill(o.coin, False, error="halted: HALT refuses opening orders, reductions only")
             try:                                     # its own send, under its id, with a new open record first
                 record_sent(cid, order={"coin": o.coin, "side": o.side, "qty": p[3], "pass": getattr(self, "pass_id", None)})
                 p = p[:6] + (True,)

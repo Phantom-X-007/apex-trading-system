@@ -495,7 +495,6 @@ def offline(monkeypatch):
     monkeypatch.setattr(ccxt.hyperliquid, "fetch", boom)
     monkeypatch.setattr(requests.Session, "request", boom)
     monkeypatch.setattr(se, "margin_modes", lambda *a, **k: {})
-    monkeypatch.setattr(M, "MARGIN_TTL_S", 0.0)
 
 
 def fill_all(req, refuse=(), rest=()):
@@ -619,6 +618,7 @@ def test_batching_every_per_order_check_still_applies(monkeypatch, offline):
     assert fills[3].ok and fills[4].ok
     assert [orders_of(r) for r, _ in actions] == [[(M.order_cloid("0x45"), True)], [(M.order_cloid("0x44"), False)]]
     actions.clear()
+    v._use = None
     monkeypatch.setattr(v, "real_account", lambda: (1000.0, {}, 0.95))    # MARGIN_MAX: openings held back, reductions go
     fills = v.submit_many([o("BTC", "0x46"), o("ETH", "0x47"), o("SOL", "0x48", -1, True), o("AVAX", "0x49", -1, True)])
     assert [f.error.startswith(MARGIN_SKIP) for f in fills[:2]] == [True, True] and fills[2].ok and fills[3].ok
@@ -880,3 +880,93 @@ def test_renorm_is_off_by_default_and_the_hook_keeps_its_signature_for_the_runne
         k, note = hook(NOW, **kw)
         assert k == pytest.approx(0.05 / (2 * 0.0156)) and "S01 renorm" in note
     assert 4321.0 in seen
+
+
+def test_batching_flushes_pending_openings_before_margin_ttl_refresh_preventing_ceiling_breach(monkeypatch, offline):
+    """Audit P1-1 regression: if MARGIN_TTL_S expires mid-batch, pending openings MUST flush to the exchange
+    before margin_use() re-reads real_account(), so prepared-but-unsent orders are never forgotten."""
+    from apex.live import oms_switches as sw
+    monkeypatch.setattr(sw, "MARGIN_INCLUDE_ORDER", True)
+    clock = [100.0]
+    monkeypatch.setattr(M.time, "monotonic", lambda: clock[0])
+    state = {"used": 700.0}                                                # $1,000 equity, 70% margin used
+
+    def settle_with_margin(req):
+        for leg in req["action"]["orders"]:
+            state["used"] += float(leg["s"]) * float(leg["p"])
+        return fill_all(req)
+
+    ex, actions = mainnet_exchange([settle_with_margin, settle_with_margin, settle_with_margin])
+    v = batch_venue(monkeypatch, ex, use=0.70, batch=True)
+    monkeypatch.setattr(v, "real_account", lambda: (1000.0, {}, state["used"] / 1000.0))
+    monkeypatch.setattr(v, "leverage", lambda coin: 1.0)                   # 1x conservative: each $40 order = +4% margin
+    orig_prepare = v._prepare
+    prep_calls = [0]
+
+    def slow_prepare(order):
+        prep_calls[0] += 1
+        res = orig_prepare(order)
+        if prep_calls[0] == 2:
+            clock[0] += M.MARGIN_TTL_S + 1.0                               # TTL expires right after 2nd opening is prepared
+        return res
+
+    monkeypatch.setattr(v, "_prepare", slow_prepare)
+    batch = [o("BTC", "0xe1"), o("ETH", "0xe2"), o("SOL", "0xe3"), o("AVAX", "0xe4"), o("DOGE", "0xe5")]
+    fills = v.submit_many(batch)
+    assert [f.ok for f in fills] == [True, True, False, False, False]
+    assert all(f.error.startswith(MARGIN_SKIP) for f in fills[2:])
+    assert state["used"] / 1000.0 <= M.MARGIN_MAX + 1e-9
+    assert len(actions) == 1 and len(actions[0][0]["action"]["orders"]) == 2
+
+
+def test_prepare_isolates_ccxt_decimal_context_mutation(monkeypatch, offline):
+    """Audit cross-cutting regression: ccxt decimal_to_precision mutates thread-global rounding & Underflow trap;
+    MainnetVenue._prepare must keep the caller's Decimal context intact."""
+    import decimal
+    ex, _ = mainnet_exchange()
+    orig_amt = ex.amount_to_precision
+    orig_px = ex.price_to_precision
+
+    def mutating_amt(sym, qty):
+        ctx = decimal.getcontext()
+        ctx.rounding = decimal.ROUND_HALF_UP
+        ctx.traps[decimal.Underflow] = True
+        return orig_amt(sym, qty)
+
+    def mutating_px(sym, px):
+        ctx = decimal.getcontext()
+        ctx.rounding = decimal.ROUND_HALF_UP
+        ctx.traps[decimal.Underflow] = True
+        return orig_px(sym, px)
+
+    monkeypatch.setattr(ex, "amount_to_precision", mutating_amt)
+    monkeypatch.setattr(ex, "price_to_precision", mutating_px)
+    v = batch_venue(monkeypatch, ex, batch=False)
+    with decimal.localcontext() as ctx:
+        ctx.rounding = decimal.ROUND_HALF_EVEN
+        ctx.traps[decimal.Underflow] = False
+        f = v.submit(o("BTC", "0xf1"))
+        assert f.ok
+        assert decimal.getcontext().rounding == decimal.ROUND_HALF_EVEN
+        assert decimal.getcontext().traps[decimal.Underflow] is False
+
+
+def test_unbuilt_batch_fallback_refuses_opening_when_halted_but_allows_close(monkeypatch, offline):
+    """Audit minor fix: _settle unbuilt-batch fallback must re-check HALT/close_only for openings, never blocking closes."""
+    from types import SimpleNamespace
+    from apex.desk.execution import LEG_UNSENT
+    ex, actions = mainnet_exchange()
+    v = batch_venue(monkeypatch, ex, batch=True)
+    p_open = v._prepare(o("BTC", "0xf2", side=1, reduce=False))
+    p_close = v._prepare(o("ETH", "0xf3", side=-1, reduce=True))
+    assert not isinstance(p_open, M.Fill) and not isinstance(p_close, M.Fill)
+    M.HALT.write_text("operator halt", encoding="utf-8")
+    try:
+        r_unbuilt = SimpleNamespace(state=LEG_UNSENT, via="unbuilt", error="unbuilt", filled=0.0, avg=None)
+        f_open = v._settle(p_open, r_unbuilt)
+        assert not f_open.ok and "halted" in f_open.error
+        assert len(actions) == 0
+        f_close = v._settle(p_close, r_unbuilt)
+        assert f_close.ok and len(actions) == 1
+    finally:
+        M.HALT.unlink(missing_ok=True)
