@@ -648,6 +648,8 @@ def test_live_repo_oms_switches_ship_in_the_owners_launch_posture(live_report: D
     assert oms["enabled_count"] == 19
     assert oms["disabled_switches"] == ["STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"]
     assert oms["all_ship_off"] is False
+    assert oms["launch_posture_match"] is True                     # tuesday_golive_preflight.LAUNCH_POSTURE_ON/OFF, exactly
+    assert oms["launch_posture_unexpected_on"] == [] and oms["launch_posture_unexpected_off"] == []
 
 
 def test_live_repo_mev_launch_lock_verified(live_report: Dict[str, object]):

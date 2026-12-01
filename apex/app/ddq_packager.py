@@ -977,6 +977,7 @@ def _section_4_execution_and_oms(
         "multi_venue_gate_status": mv_gate.get("status", "UNAVAILABLE"),
         "oms_boolean_switch_count": switch_count,
         "oms_switches_default_on": switches_on,
+        "oms_launch_posture_match": oms_ev.get("launch_posture_match") is True,
         "ccxt_offline_universe_available": bool(ccxt_d.get("available", False)),
         "ccxt_total_venues": ccxt_total,
         "ccxt_active_vertical_count": verticals_active,

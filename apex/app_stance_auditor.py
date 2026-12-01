@@ -391,8 +391,8 @@ MODULE_STANCE_RULES: Dict[str, StanceRule] = {
     "apex/live/oms_switches.py": StanceRule(
         categories=(FINDING_THROTTLED, FINDING_BLOCKED_INFRA),
         levers=(LEVER_3, LEVER_7),
-        owner_unblock="Owner: explicitly sign off and flip the 12 DR-required switches (FRESH_MID, EXIT_BAND, FUNDING_STOP_BY_LEVERAGE, TRANSFER_ADJUST, FOREIGN_WATERMARK, FOREIGN_HALT_REDUCE, FLATTEN_WITHOUT_HYPE, BAK_TRIP_STICKY, DAY_STOP_ACROSS_GAP, CARRY_NET_CAPS, CANONICAL_SPOT_ONLY, PARTIAL_ACCOUNT_READ)",
-        notes="Protected Lane B file; all 21 switches ship OFF (0/21). Keeps Tuesday Track 2 DR3-DR7 blocked until owner signs switch flips.",
+        owner_unblock="Owner: the launch posture is signed (2026-12-01: 19 of 21 ON incl. every DR-required switch; STAGGER_FULL_PASS and TESTNET_HALT_PER_ORDER OFF); take the testnet-copy switches at a planned testnet restart and keep any further flip an explicit Lane B sign-off",
+        notes="Protected Lane B file; ships the owner's launch posture (19/21 ON, signed 2026-12-01; tuesday_golive_preflight.LAUNCH_POSTURE_ON). A switch arms nothing: mainnet stays disarmed until the owner's state/mainnet/ARMED.",
         subsystem="A_live_and_testnet_books",
     ),
     "apex/live/dynamic.py": StanceRule(
@@ -1251,8 +1251,11 @@ def _classify_python_posture(
 
 
 def _audit_oms_switches(root: Path) -> Dict[str, Any]:
+    from apex.tuesday_golive_preflight import launch_posture_drift
+
     path = root / "apex" / "live" / "oms_switches.py"
     if not path.is_file():
+        drift = launch_posture_drift({})
         return {
             "present": False,
             "enabled_count": 0,
@@ -1260,11 +1263,16 @@ def _audit_oms_switches(root: Path) -> Dict[str, Any]:
             "all_ship_off": True,
             "enabled_switches": [],
             "disabled_switches": [],
+            "launch_posture_match": drift["matches"],
+            "launch_posture_unexpected_on": drift["unexpected_on"],
+            "launch_posture_unexpected_off": drift["unexpected_off"],
         }
     facts = _extract_python_ast_facts(_read_text(path), "apex/live/oms_switches.py")
     switches: Dict[str, bool] = facts["top_bool_switches"]
     enabled = sorted(k for k, v in switches.items() if v is True)
     disabled = sorted(k for k, v in switches.items() if v is False)
+    # all_ship_off is a plain fact (no switch ON), kept for its readers; the owner's signed launch posture is what the file should ship
+    drift = launch_posture_drift(switches)
     return {
         "present": True,
         "enabled_count": len(enabled),
@@ -1272,6 +1280,9 @@ def _audit_oms_switches(root: Path) -> Dict[str, Any]:
         "all_ship_off": len(enabled) == 0,
         "enabled_switches": enabled,
         "disabled_switches": disabled,
+        "launch_posture_match": drift["matches"],
+        "launch_posture_unexpected_on": drift["unexpected_on"],
+        "launch_posture_unexpected_off": drift["unexpected_off"],
     }
 
 

@@ -165,9 +165,27 @@ OPTIONAL_OMS_SWITCHES: tuple[str, ...] = tuple(
     name for name in ALL_OMS_SWITCHES if name not in CRITICAL_OMS_SWITCHES
 )
 
+# The owner's launch posture (sign-off 2026-12-01, PR #424, docs/TUESDAY_GO_LIVE_RUNBOOK.md section 2.1): the 18 critical switches plus
+# FOREIGN_HALT_REDUCE (drill DR5: a reduce-only pass after a foreign-fill HALT) ON; STAGGER_FULL_PASS (only while two armed hosts must
+# coexist) and TESTNET_HALT_PER_ORDER (testnet only) OFF. The one list every readiness reader compares apex/live/oms_switches.py with
+# (ops_go_live gate 2, app_stance_auditor, live_funding_readiness_verifier's tiers in tests). A switch arms nothing: mainnet trades only
+# with the owner's state/mainnet/ARMED.
+LAUNCH_POSTURE_ON: tuple[str, ...] = CRITICAL_OMS_SWITCHES + ("FOREIGN_HALT_REDUCE",)
+LAUNCH_POSTURE_OFF: tuple[str, ...] = tuple(name for name in ALL_OMS_SWITCHES if name not in LAUNCH_POSTURE_ON)
+
+
+def launch_posture_drift(switches: Mapping[str, Any]) -> dict[str, Any]:
+    """How a parsed switch map ({name: bool}) differs from the owner's launch posture. A switch that is missing or not the literal True
+    counts as not ON, so an unreadable file never reads as matching."""
+    unexpected_on = [name for name in LAUNCH_POSTURE_OFF if switches.get(name) is True]
+    unexpected_off = [name for name in LAUNCH_POSTURE_ON if switches.get(name) is not True]
+    return {"matches": not unexpected_on and not unexpected_off, "unexpected_on": unexpected_on, "unexpected_off": unexpected_off}
+
+
 PROTECTED_SWITCHES_NOTICE: str = (
-    "apex/live/oms_switches.py is a protected Lane B file (all 21 switches ship OFF); "
-    "enabling any switch requires explicit owner sign-off."
+    "apex/live/oms_switches.py is a protected Lane B file; it ships the owner's launch posture (sign-off 2026-12-01: 19 of 21 ON, "
+    "STAGGER_FULL_PASS and TESTNET_HALT_PER_ORDER OFF), and changing any switch requires explicit owner sign-off. "
+    "A switch arms nothing: mainnet trades only with the owner's state/mainnet/ARMED."
 )
 
 # Readiness items already evaluated by dedicated gates in Track 2
@@ -749,6 +767,7 @@ def audit_oms_switches_ast(oms_switches_path: Path | str) -> dict[str, Any]:
             "optional_enabled": [],
             "optional_disabled": list(OPTIONAL_OMS_SWITCHES),
             "dependency_violations": [],
+            "launch_posture": launch_posture_drift({}),
             "protected_file_notice": PROTECTED_SWITCHES_NOTICE,
         }
 
@@ -770,6 +789,7 @@ def audit_oms_switches_ast(oms_switches_path: Path | str) -> dict[str, Any]:
             "optional_enabled": [],
             "optional_disabled": list(OPTIONAL_OMS_SWITCHES),
             "dependency_violations": [],
+            "launch_posture": launch_posture_drift({}),
             "protected_file_notice": PROTECTED_SWITCHES_NOTICE,
         }
 
@@ -791,6 +811,7 @@ def audit_oms_switches_ast(oms_switches_path: Path | str) -> dict[str, Any]:
             "optional_enabled": [],
             "optional_disabled": list(OPTIONAL_OMS_SWITCHES),
             "dependency_violations": [],
+            "launch_posture": launch_posture_drift({}),
             "protected_file_notice": PROTECTED_SWITCHES_NOTICE,
         }
 
@@ -846,6 +867,7 @@ def audit_oms_switches_ast(oms_switches_path: Path | str) -> dict[str, Any]:
         "optional_enabled": optional_enabled,
         "optional_disabled": optional_disabled,
         "dependency_violations": dependency_violations,
+        "launch_posture": launch_posture_drift(ordered_switches),
         "protected_file_notice": PROTECTED_SWITCHES_NOTICE,
     }
 

@@ -25,6 +25,7 @@ from typing import List
 import pytest
 
 from apex import ops_go_live as GL
+from apex.tuesday_golive_preflight import ALL_OMS_SWITCHES, LAUNCH_POSTURE_OFF, LAUNCH_POSTURE_ON
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,7 +41,8 @@ def _seed_minimal_passing_repo(
     files = {
         ".gitignore": "/state/\n.env\n.env.*\n*.key\n*.pem\n",
         "apex/__init__.py": "",
-        "apex/live/oms_switches.py": "FRESH_MID = False\nEXIT_BAND = False\nTRANSFER_ADJUST = False\n",
+        # The owner's signed launch posture (2026-12-01), which gate 2 passes; drift from it is a WARN (test_gate_2_warns_on_posture_drift)
+        "apex/live/oms_switches.py": "".join(f"{n} = {n in LAUNCH_POSTURE_ON}\n" for n in ALL_OMS_SWITCHES),
         "apex/live/mainnet.py": (
             'ALLOWED_ACTIONS = ("order", "cancelByCloid")\n'
             "HARD_CAP_USD = 5_000.0\n"
@@ -305,14 +307,16 @@ def test_repo_root_passes_code_gates_and_never_auto_passes_owner_signoff():
         assert by_id["security_posture"]["status"] in ("PASS", "WARN")
     else:
         assert by_id["security_posture"]["status"] == "PASS"
-    # The owner's 2026-12-01 launch sign-off ships 19 of 21 OMS switches ON: gate 2 WARNs (never BLOCKs) and names each one
+    # The owner's 2026-12-01 launch sign-off ships 19 of 21 OMS switches ON: gate 2 checks the file against that signed posture and passes
     oms = by_id["oms_safety_defaults"]
-    assert oms["status"] == "WARN" and oms["blocking"] is False, oms
     on = oms["evidence"]["oms_switches_default_on"]
     assert len(on) == 19 and not {"STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"} & set(on)
+    assert oms["evidence"]["launch_posture_match"] is True, oms
+    assert oms["evidence"]["posture_unexpected_on"] == [] and oms["evidence"]["posture_unexpected_off"] == []
     assert oms["evidence"]["fail_closed_risk_guard"] is True and oms["evidence"]["explicit_arm_gate"] is True
     assert oms["evidence"]["armed_flag_present"] is False
     for code_gate in (
+        "oms_safety_defaults",
         "risk_envelope",
         "multi_venue_readiness",
         "terminal_and_ops_ui",
@@ -625,3 +629,29 @@ def test_cli_json_and_exit_codes(tmp_path, capsys):
     sub_report = json.loads(proc.stdout)
     assert len(sub_report["gates"]) == 10
     assert sub_report["owner_signoff_required"] is True
+
+
+def test_gate_2_passes_the_signed_posture_and_warns_on_any_drift_from_it(tmp_path):
+    """Gate 2 compares oms_switches.py with the owner's signed launch posture (tuesday_golive_preflight.LAUNCH_POSTURE_ON/OFF): the
+    posture itself passes, a switch ON that the posture keeps OFF or OFF that it turns ON is a non-blocking WARN that names it."""
+    _seed_minimal_passing_repo(tmp_path)
+    sw_p = tmp_path / "apex" / "live" / "oms_switches.py"
+    g = GL._gate_2_oms_safety_defaults(tmp_path)
+    assert g.status == "PASS" and g.evidence["launch_posture_match"] is True, g
+    assert sorted(g.evidence["oms_switches_default_on"]) == sorted(LAUNCH_POSTURE_ON)
+    assert g.evidence["launch_posture_off"] == list(LAUNCH_POSTURE_OFF) == ["STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"]
+
+    on = set(LAUNCH_POSTURE_ON) | {"STAGGER_FULL_PASS"}                  # an extra switch ON
+    sw_p.write_text("".join(f"{n} = {n in on}\n" for n in ALL_OMS_SWITCHES), encoding="utf-8")
+    g = GL._gate_2_oms_safety_defaults(tmp_path)
+    assert g.status == "WARN" and g.blocking is False and g.evidence["posture_unexpected_on"] == ["STAGGER_FULL_PASS"]
+    assert "STAGGER_FULL_PASS" in g.plain_english and g.evidence["launch_posture_match"] is False
+
+    on = set(LAUNCH_POSTURE_ON) - {"FRESH_MID"}                         # a critical switch OFF
+    sw_p.write_text("".join(f"{n} = {n in on}\n" for n in ALL_OMS_SWITCHES), encoding="utf-8")
+    g = GL._gate_2_oms_safety_defaults(tmp_path)
+    assert g.status == "WARN" and g.blocking is False and g.evidence["posture_unexpected_off"] == ["FRESH_MID"]
+
+    sw_p.write_text("".join(f"{n} = False\n" for n in ALL_OMS_SWITCHES), encoding="utf-8")   # the pre-sign-off all-OFF file
+    g = GL._gate_2_oms_safety_defaults(tmp_path)
+    assert g.status == "WARN" and sorted(g.evidence["posture_unexpected_off"]) == sorted(LAUNCH_POSTURE_ON)

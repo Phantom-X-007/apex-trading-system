@@ -1162,8 +1162,21 @@ def audit_oms_switches_source(text: str | None) -> dict[str, Any]:
             "unclassified": sorted(set(unclassified)), "dependency_violations": dependency}
 
 
+def _owner_signed_on() -> frozenset[str]:
+    """The switches the owner's signed launch posture turns ON (sign-off 2026-12-01; tuesday_golive_preflight.LAUNCH_POSTURE_ON). This
+    catalog keeps its own recommendations (the pending doc embeds them verbatim), so a Keep OFF switch the owner signed ON (OWNED_RETRY,
+    PRUNE_ACCOUNTED_FILLS: testnet copy only) is reported as signed, not as a Keep OFF breach. Imported lazily (no top-level apex
+    import); if it cannot be read, nothing counts as signed and the gate stays strict."""
+    try:
+        from apex.tuesday_golive_preflight import LAUNCH_POSTURE_ON
+    except Exception:                                        # the gate never fails open on an import problem
+        return frozenset()
+    return frozenset(LAUNCH_POSTURE_ON)
+
+
 def _switch_rows(current: Mapping[str, bool]) -> list[dict[str, Any]]:
     rows = []
+    signed = _owner_signed_on()
     for s in OMS_SWITCH_CATALOG:
         state = current.get(s.name)
         first = s.tier == TIER_1
@@ -1175,7 +1188,7 @@ def _switch_rows(current: Mapping[str, bool]) -> list[dict[str, Any]]:
         elif s.tier == TIER_2 and not state:
             action = "ENABLE_BEFORE_10K_30K_STEP"
         elif s.tier == KEEP_OFF and state:
-            action = "REVIEW_THEN_DISABLE"
+            action = "NONE_OWNER_SIGNED_ON" if s.name in signed else "REVIEW_THEN_DISABLE"
         else:
             action = "NONE"
         rows.append({
@@ -1202,7 +1215,8 @@ def _oms_audit_block(audit: Mapping[str, Any]) -> dict[str, Any]:
         "missing": list(audit["missing"]), "invalid_type": list(audit["invalid_type"]), "duplicates": list(audit["duplicates"]),
         "unclassified": list(audit["unclassified"]), "dependency_violations": list(audit["dependency_violations"]),
         "tier_1": tier(TIER_1_NAMES), "tier_2": tier(TIER_2_NAMES),
-        "keep_off": {"total": len(KEEP_OFF_NAMES), "enabled": [n for n in KEEP_OFF_NAMES if cur.get(n) is True]},
+        "keep_off": {"total": len(KEEP_OFF_NAMES), "enabled": [n for n in KEEP_OFF_NAMES if cur.get(n) is True],
+                     "owner_signed_on": [n for n in KEEP_OFF_NAMES if cur.get(n) is True and n in _owner_signed_on()]},
         "optional_switches": {n: ("ON" if audit["optional"].get(n) else "OFF") if n in audit["optional"] else "ABSENT_MEANS_OFF"
                               for n in OPTIONAL_KNOWN_SWITCHES},
         "switches": _switch_rows(cur),
@@ -1218,7 +1232,9 @@ def _check_oms(audit: Mapping[str, Any], cap: Decimal | None) -> list[dict[str, 
         "unclassified": list(audit["unclassified"]), "dependency_violations": list(audit["dependency_violations"]),
     })
     tier1_off = [n for n in TIER_1_NAMES if cur.get(n) is not True]
-    keep_on = [n for n in KEEP_OFF_NAMES if cur.get(n) is True]
+    signed = _owner_signed_on()
+    keep_signed = [n for n in KEEP_OFF_NAMES if cur.get(n) is True and n in signed]      # ON by the owner's signed launch posture
+    keep_on = [n for n in KEEP_OFF_NAMES if cur.get(n) is True and n not in signed]
     optional_on = [n for n, v in audit["optional"].items() if v]
     codes1 = (["OMS_TIER_1_OFF"] if tier1_off else []) + (["OMS_KEEP_OFF_ENABLED"] if keep_on else []) + (
         ["OMS_OPTIONAL_SWITCH_ON"] if optional_on else [])
@@ -1228,7 +1244,7 @@ def _check_oms(audit: Mapping[str, Any], cap: Decimal | None) -> list[dict[str, 
         status1 = OWNER_ACTION if codes1 else PASS
     tier1 = _result("C10_OMS_TIER_1_SIGNOFF", status1, codes1 if not structural else [], {
         "tier_1_total": len(TIER_1_NAMES), "tier_1_enabled": len(TIER_1_NAMES) - len(tier1_off), "tier_1_disabled": tier1_off,
-        "keep_off_enabled": keep_on, "optional_enabled": optional_on,
+        "keep_off_enabled": keep_on, "keep_off_owner_signed_on": keep_signed, "optional_enabled": optional_on,
     })
     tier2_off = [n for n in TIER_2_NAMES if cur.get(n) is not True]
     status2 = UNVERIFIED if structural else (OWNER_ACTION if tier2_off else PASS)

@@ -1072,6 +1072,7 @@ def _core_mainnet_section(repo_root: Path, state_dir: Path, now_ms: int) -> dict
             "total_found": oms.get("total_found"),
             "structural_ok": bool(oms.get("ok")),
             "all_21_currently_false": all_21_false,
+            "launch_posture_match": (oms.get("launch_posture") or {}).get("matches") is True,
             "enabled_switches": enabled,
             "dr_required_switches": [{"switch": s, "currently_enabled": switches.get(s) is True} for s in DR_REQUIRED_SWITCHES],
             "dr_required_enabled_count": sum(1 for s in DR_REQUIRED_SWITCHES if switches.get(s) is True),
@@ -1198,10 +1199,11 @@ def _launch_sequence(fleet: Mapping[str, Any], families: Sequence[Mapping[str, A
 # Public API
 # ---------------------------------------------------------------------------------------------------------------------
 def _disarm_evidence(repo_root: Path, core: Mapping[str, Any], fleet: Mapping[str, Any]) -> dict[str, Any]:
+    # Only what arms a live path counts here. The OMS switches arm nothing (mainnet trades only with state/mainnet/ARMED) and since the
+    # owner's launch posture of 2026-12-01 19 of 21 ship ON, so "all 21 OFF" is no disarm evidence (core.oms_switches reports them).
     found, carry_capable = _ast_constant(repo_root / "apex" / "carry_exec" / "gate.py", "LIVE_ORDER_CAPABLE")
     evidence = {
         "mainnet_armed_file_absent": core["mainnet_armed_file_present"] is False,
-        "oms_switches_all_21_false": core["oms_switches"]["all_21_currently_false"] is True,
         "fleet_default_armed_flags_all_zero": all(b["default_armed_all_zero"] for b in fleet["bots"]),
         "carry_exec_live_order_capable_false": found and carry_capable is False,
         "orchestrator_live_order_capable_false": LIVE_ORDER_CAPABLE is False,

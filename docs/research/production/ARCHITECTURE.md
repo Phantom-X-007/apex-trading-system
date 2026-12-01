@@ -194,7 +194,7 @@ Recommendation: the own node plus one **shared** plan (≤ $199) as read/send fa
 Exchange-side stops (`apex/live/exch_stops.py`) keep positions protected with no host alive.
 
 **Kill switches, in escalating order:**
-1. **Strategy disarm:** `state/mainnet/ARMED` removed; the 21 OMS switches ship OFF.
+1. **Strategy disarm:** `state/mainnet/ARMED` removed. The OMS switches keep the owner's launch posture (19 of 21 ON since 2026-12-01); a switch arms nothing, so removing `ARMED` is the disarm.
 2. **HALT:** cancel all, open nothing.
 3. **FLATTEN:** reduce-only to zero.
 4. **Key revocation from the owner's phone:**

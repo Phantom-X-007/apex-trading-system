@@ -522,6 +522,23 @@ def test_live_measurements_flow_into_pillar_and_frontier_text(full_snap: Dict[st
     assert full_snap["summary"]["live_paths_all_disarmed"] is True
 
 
+def test_disarmed_follows_the_fleets_disarm_check_not_the_oms_switch_posture(tmp_path: Path) -> None:
+    """Since the owner's launch posture of 2026-12-01 ships 19 of 21 OMS switches ON, "every switch OFF" is no disarm signal: a switch
+    arms nothing. live_paths_all_disarmed follows the fleet's own all_disarmed_ready, whatever the switch count."""
+    data = build_data_dir(tmp_path / "data")
+    fname = dict(aud._STATE_ARTIFACTS)["fleet_live_audit"]
+    for ready, want in ((True, True), (False, False)):
+        state = build_state_dir(tmp_path / f"state_{ready}")
+        body = _artifact_bodies()["fleet_live_audit"]
+        body["operating_stance_summary"].update(oms_switches_enabled=19, oms_all_ship_off=False)   # the signed launch posture
+        body["standalone_fleet"]["all_disarmed_ready"] = ready
+        _write_json(state / fname, body)
+        snap = aud.build_estate_verticals_gap_audit_snapshot(data, state, NOW_MS)
+        assert snap["summary"]["live_paths_all_disarmed"] is want, ready
+        p1 = _by_id(snap["pillars"], "pillar_id")["P01"]
+        assert "19 of 21 order-management switches are ON" in p1["what_is_covered"]
+
+
 def test_ci_frontier_text_says_premium_not_measurable(ci_snap: Dict[str, Any]) -> None:
     f3 = _by_id(ci_snap["missed_frontiers"], "frontier_id")["F03"]
     assert "not measurable" in f3["current_status_in_apex"]

@@ -892,7 +892,24 @@ def test_real_repo_readonly_scan():
     assert oms["critical_enabled"] == list(tgp.CRITICAL_OMS_SWITCHES)
     assert oms["optional_enabled"] == ["FOREIGN_HALT_REDUCE"]
     assert oms["optional_disabled"] == ["STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER"]
+    assert oms["launch_posture"] == {"matches": True, "unexpected_on": [], "unexpected_off": []}
+    assert "19 of 21 ON" in oms["protected_file_notice"] and "ship OFF" not in oms["protected_file_notice"]
     assert _gate_map(snap["track2_funded_mainnet"])["mainnet_oms_switches"]["ok"] is True
+
+
+def test_launch_posture_is_the_18_critical_plus_foreign_halt_reduce_and_drift_is_named():
+    assert tgp.LAUNCH_POSTURE_ON == tgp.CRITICAL_OMS_SWITCHES + ("FOREIGN_HALT_REDUCE",) and len(tgp.LAUNCH_POSTURE_ON) == 19
+    assert tgp.LAUNCH_POSTURE_OFF == ("STAGGER_FULL_PASS", "TESTNET_HALT_PER_ORDER")
+    assert set(tgp.LAUNCH_POSTURE_ON) | set(tgp.LAUNCH_POSTURE_OFF) == set(tgp.ALL_OMS_SWITCHES)
+    posture = {n: n in tgp.LAUNCH_POSTURE_ON for n in tgp.ALL_OMS_SWITCHES}
+    assert tgp.launch_posture_drift(posture) == {"matches": True, "unexpected_on": [], "unexpected_off": []}
+    drift = tgp.launch_posture_drift({**posture, "STAGGER_FULL_PASS": True, "FRESH_MID": False})
+    assert drift == {"matches": False, "unexpected_on": ["STAGGER_FULL_PASS"], "unexpected_off": ["FRESH_MID"]}
+    # unreadable or not a literal True never reads as ON: an empty, missing or string-valued map never matches
+    assert tgp.launch_posture_drift({})["unexpected_off"] == list(tgp.LAUNCH_POSTURE_ON)
+    assert tgp.launch_posture_drift({**posture, "EXIT_BAND": "True"})["unexpected_off"] == ["EXIT_BAND"]
+    missing = tgp.audit_oms_switches_ast(Path("does/not/exist/oms_switches.py"))
+    assert missing["launch_posture"]["matches"] is False
 
 
 def test_cli_root_writes_atomic_verified_snapshot(tmp_path: Path, capsys):
