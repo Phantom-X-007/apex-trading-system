@@ -21,11 +21,12 @@ import {
   E18, PgaInputError, calibrate, gweiToWei, parseFeeHistory, summarizeFeeHistory, toBig, toJsonSafe, floorDiv,
 } from "./pga_calibrator.mjs";
 import {
-  ArmedRefusedError, HaltError, READ_ONLY_METHODS, RaceMonitor, assertDisarmed, createRpcClient, haltFilePresent, pollRound, redactUrl,
-  systemClock, verifyChainIds,
+  ArmedRefusedError, HaltError, READ_ONLY_METHODS, RaceMonitor, assertDisarmed, createRpcClient, createWsNewHeadsRacer, haltFilePresent, pollRound, redactUrl,
+  systemClock, validateWsRpcUrl, verifyChainIds,
 } from "./rpc_race_monitor.mjs";
 
 export const ADVISORY_SCHEMA = "apex.pga_gas_optimizer.fee_advisory.v1";
+export const FLEET_ADVISORY_CONTRACT_VERSION = "1";
 export const PGA_SHADOW_READINESS_SCHEMA = "apex.pga_gas_optimizer.shadow_readiness.v1";
 export const PGA_LIVE_CAPABLE = false;
 export const SAMPLE_NOW_MS = 1_795_737_600_000; // 2026-11-27T00:00:00Z (same fixed clock as the Python spec)
@@ -150,11 +151,14 @@ export function loadConfig(env, { chains: chainsOverride = null } = {}) {
     const chains = ids.map((id) => {
       const k = (n) => `${n}_${id}`;
       const urls = csv(env[k("PGA_RPC_URLS")] ?? "");
+      const wsUrls = csv(env[k("PGA_WS_URLS")] ?? "");
+      for (const u of wsUrls) validateWsRpcUrl(u);
       const price = env[k("PGA_NATIVE_USD_MICROS")];
       return {
         chainId: id,
         name: CHAINS[id].name,
         rpcUrls: urls,
+        wsUrls,
         blockTimeMs: envInt(env, k("PGA_BLOCK_TIME_MS"), CHAINS[id].blockTimeMs, 50, 600_000),
         estGas: BigInt(envInt(env, k("PGA_EST_GAS"), 450_000, 21_000, 1_000_000_000)),
         competitorCount: envInt(env, k("PGA_COMPETITORS"), 3, 0, 64),
@@ -178,6 +182,7 @@ export function loadConfig(env, { chains: chainsOverride = null } = {}) {
       stateDir: env.PGA_STATE_DIR || DEFAULT_STATE_DIR,
       outcomesFile: env.PGA_OUTCOMES_FILE || null,
       pollMs: envInt(env, "PGA_POLL_MS", 1_000, 250, 3_600_000),
+      wsEnabled: env.PGA_WS_ENABLED !== "0",
     });
   } catch (err) {
     if (err instanceof ConfigError) throw err;
@@ -407,7 +412,78 @@ export function evaluateArbitrumTimeboostEvCurve(params = {}) {
   return FLASHBLOCKS_CALIBRATOR.evaluateArbitrumTimeboostEvCurve(params);
 }
 
-export function buildAdvisory({ mode, nowMs, ttlMs, chains, halted = false, haltFile = null, nextgenMultiChainGas = null }) {
+/**
+ * Builds the fast-readable, schema-stamped per-chain fee lookup table consumed by zero-collateral
+ * fleet bots (`keepers_evm`, `hypercore_evm_arb`, `evm_hidden_edges_bot`, etc.) in O(1) without
+ * re-scanning tiers or performing extra RPC calls.
+ */
+export function buildFleetFastRead({ chains = [], nextgenMultiChainGas = null, wsRaceByChain = null } = {}) {
+  const fastChains = {};
+  for (const c of chains) {
+    const cid = String(c.chainId);
+    const wsStats = wsRaceByChain && typeof wsRaceByChain === "object" ? wsRaceByChain[cid] ?? null : null;
+    if (c.status !== "OK") {
+      fastChains[cid] = {
+        chainId: c.chainId,
+        status: "NO_ADVICE",
+        error: c.error ?? "NO_ADVICE",
+        gasWar: false,
+        decision: "NO_ADVICE",
+        blockNumber: null,
+        nextBaseFeeWei: null,
+        recommendedPriorityFeeWei: null,
+        recommendedMaxFeePerGasWei: null,
+        wsRaceActive: Boolean(wsStats?.active),
+      };
+      continue;
+    }
+    const bidTiers = Array.isArray(c.tiers) ? c.tiers.filter((t) => t.decision === "BID") : [];
+    const chosen = bidTiers.length > 0 ? bidTiers[Math.floor((bidTiers.length - 1) / 2)] : null;
+    const gasWar = Boolean(c.gasWarAnyTier);
+    fastChains[cid] = {
+      chainId: c.chainId,
+      status: "OK",
+      decision: gasWar ? "BACKOFF_GAS_WAR" : chosen ? "BID" : "NO_BID_TIER",
+      gasWar,
+      blockNumber: c.head?.blockNumber ?? null,
+      nextBaseFeeWei: c.head?.nextBaseFeeWei ?? null,
+      recommendedPriorityFeeWei: !gasWar && chosen ? chosen.maxPriorityFeePerGasWei : null,
+      recommendedMaxFeePerGasWei: !gasWar && chosen ? chosen.maxFeePerGasWei : null,
+      bestBidTierUsdMicros: !gasWar && chosen ? chosen.grossProfitUsdMicros : null,
+      bestRpcId: c.bestRpc?.id ?? null,
+      wsRaceActive: Boolean(wsStats?.active),
+      ...(wsStats ? { wsHighestBlock: wsStats.highestBlock ?? null, wsHeadWinsLeader: wsStats.wsRanking?.[0]?.id ?? null } : {}),
+    };
+  }
+  if (
+    nextgenMultiChainGas?.baseFlashblocks?.accepted === true &&
+    !Object.prototype.hasOwnProperty.call(fastChains, String(nextgenMultiChainGas.baseChainId ?? 8453))
+  ) {
+    const baseId = Number(nextgenMultiChainGas.baseChainId ?? 8453);
+    fastChains[String(baseId)] = {
+      chainId: baseId,
+      status: "OK",
+      decision: "BID",
+      gasWar: false,
+      source: "nextgen_base_flashblocks",
+      inclusionPath: nextgenMultiChainGas.baseFlashblocks.inclusionPath,
+      subBlockIntervalMs: nextgenMultiChainGas.baseFlashblocks.subBlockIntervalMs,
+      blockNumber: null,
+      nextBaseFeeWei: null,
+      recommendedPriorityFeeWei: nextgenMultiChainGas.baseFlashblocks.recommendedPriorityFeeWei,
+      recommendedMaxFeePerGasWei: nextgenMultiChainGas.baseFlashblocks.maxFeePerGasWei,
+      wsRaceActive: false,
+    };
+  }
+  return {
+    contractVersion: FLEET_ADVISORY_CONTRACT_VERSION,
+    schema: ADVISORY_SCHEMA,
+    chains: fastChains,
+  };
+}
+
+export function buildAdvisory({ mode, nowMs, ttlMs, chains, halted = false, haltFile = null, nextgenMultiChainGas = null, wsRaceByChain = null }) {
+  const fleetFastRead = buildFleetFastRead({ chains, nextgenMultiChainGas, wsRaceByChain });
   return sealAdvisory({
     schema: ADVISORY_SCHEMA,
     mode,
@@ -421,8 +497,84 @@ export function buildAdvisory({ mode, nowMs, ttlMs, chains, halted = false, halt
     readOnlyMethods: [...READ_ONLY_METHODS],
     notice: "Advisory only: act on a tier only when decision is exactly BID, mode is live, halted is false and now <= validUntilMs.",
     chains: Object.fromEntries(chains.map((c) => [String(c.chainId), c])),
+    fleetFastRead,
     ...(nextgenMultiChainGas ? { nextgenMultiChainGas } : {}),
+    ...(wsRaceByChain && Object.keys(wsRaceByChain).length > 0 ? { wsRace: wsRaceByChain } : {}),
   });
+}
+
+function parseAdvisoryBigInt(val) {
+  if (typeof val === "bigint" && val >= 0n) return val;
+  if (typeof val === "string" && /^(0|[1-9][0-9]{0,77})$/.test(val)) return BigInt(val);
+  if (typeof val === "number" && Number.isSafeInteger(val) && val >= 0) return BigInt(val);
+  return null;
+}
+
+/**
+ * Fast, schema-verified, fail-closed reader for `state/paper/pga_gas_optimizer/fee_advisory.json`.
+ * Never throws on missing/stale/corrupt/halted files; returns `{ ok: false, reason }` fail-closed.
+ */
+export function readFeeAdvisory({
+  filePath = path.join(DEFAULT_STATE_DIR, "fee_advisory.json"),
+  chainId,
+  nowMs = Date.now(),
+  requireLive = true,
+  verifySeal = true,
+  fsImpl = fs,
+} = {}) {
+  const fail = (reason, extra = {}) => ({ ok: false, reason, chainId: chainId ?? null, ...extra });
+  if (!filePath || typeof filePath !== "string") return fail("ADVISORY_PATH_MISSING");
+  let raw;
+  try {
+    raw = fsImpl.readFileSync(filePath, "utf8");
+  } catch (err) {
+    return fail(err && err.code === "ENOENT" ? "ADVISORY_NOT_FOUND" : "ADVISORY_UNREADABLE");
+  }
+  let adv;
+  try {
+    adv = JSON.parse(raw);
+  } catch {
+    return fail("ADVISORY_INVALID_JSON");
+  }
+  if (!adv || typeof adv !== "object" || Array.isArray(adv)) return fail("ADVISORY_MALFORMED");
+  if (adv.schema !== ADVISORY_SCHEMA) return fail("ADVISORY_SCHEMA_MISMATCH");
+  if (adv.armed !== false || adv.liveOrderCapable !== false) return fail("ADVISORY_DISARMED_INVARIANT_VIOLATED");
+  if (verifySeal && !verifyAdvisory(adv)) return fail("ADVISORY_SHA256_MISMATCH");
+  if (adv.halted === true) return fail("ADVISORY_HALTED", { haltFile: adv.haltFile ?? null });
+  if (requireLive && adv.mode !== "live") return fail("ADVISORY_NOT_LIVE", { mode: adv.mode ?? null });
+  if (typeof adv.validUntilMs !== "number" || !Number.isFinite(adv.validUntilMs) || nowMs > adv.validUntilMs) {
+    return fail("ADVISORY_EXPIRED", { validUntilMs: adv.validUntilMs ?? null, nowMs });
+  }
+  const key = String(chainId);
+  const fast = adv.fleetFastRead?.chains?.[key] ?? null;
+  const full = adv.chains?.[key] ?? null;
+  if (!fast && !full) return fail("ADVISORY_CHAIN_MISSING");
+  const status = fast?.status ?? full?.status ?? "NO_ADVICE";
+  if (status !== "OK") return fail("ADVISORY_CHAIN_NO_ADVICE", { error: fast?.error ?? full?.error ?? null });
+  const gasWar = Boolean(fast?.gasWar ?? full?.gasWarAnyTier);
+  const bidTier = !fast && Array.isArray(full?.tiers) ? full.tiers.find((t) => t.decision === "BID") ?? null : null;
+  const maxPriorityFeePerGasWei = parseAdvisoryBigInt(fast?.recommendedPriorityFeeWei ?? bidTier?.maxPriorityFeePerGasWei);
+  const maxFeePerGasWei = parseAdvisoryBigInt(fast?.recommendedMaxFeePerGasWei ?? bidTier?.maxFeePerGasWei);
+  const nextBaseFeeWei = parseAdvisoryBigInt(fast?.nextBaseFeeWei ?? full?.head?.nextBaseFeeWei);
+  const blockNumber = parseAdvisoryBigInt(fast?.blockNumber ?? full?.head?.blockNumber);
+  const decision = fast?.decision ?? (gasWar ? "BACKOFF_GAS_WAR" : bidTier ? "BID" : "NO_BID_TIER");
+  return {
+    ok: true,
+    reason: null,
+    schema: adv.schema,
+    mode: adv.mode,
+    chainId: Number(chainId),
+    decision,
+    gasWar,
+    blockNumber,
+    nextBaseFeeWei,
+    maxPriorityFeePerGasWei,
+    maxFeePerGasWei,
+    validUntilMs: adv.validUntilMs,
+    generatedAtMs: adv.generatedAtMs,
+    wsRaceActive: Boolean(fast?.wsRaceActive),
+    sha256: adv.sha256,
+  };
 }
 
 // --------------------------------------------------------------------------- offline fixtures (--sample): deterministic, no network
@@ -497,7 +649,7 @@ export function haltedResult({ mode, nowMs, ttlMs, haltFile }) {
 }
 
 /** One full cycle for every chain. Returns { advisory, events, exitCode, anyAdvice }. */
-export async function runCycle({ ctx, cfg, mode, nowMsFn, ttlMs, outcomesFile, fsImpl = fs, rounds = 1, telemetryGuard = null }) {
+export async function runCycle({ ctx, cfg, mode, nowMsFn, ttlMs, outcomesFile, fsImpl = fs, rounds = 1, telemetryGuard = null, wsRaceByChain = null }) {
   const halt = haltFilePresent(cfg.haltFiles, fsImpl);
   if (halt !== null) return haltedResult({ mode, nowMs: nowMsFn(), ttlMs, haltFile: halt });
   const outcomes = outcomesFile ? loadOutcomes(outcomesFile, fsImpl) : { ok: true, chains: {} };
@@ -599,7 +751,7 @@ export async function runCycle({ ctx, cfg, mode, nowMsFn, ttlMs, outcomesFile, f
       },
     };
   }
-  const advisory = buildAdvisory({ mode, nowMs, ttlMs, chains: chainAdvs, nextgenMultiChainGas });
+  const advisory = buildAdvisory({ mode, nowMs, ttlMs, chains: chainAdvs, nextgenMultiChainGas, wsRaceByChain });
   const anyAdvice = chainAdvs.some((c) => c.status === "OK");
   events.push({
     type: "TICK", tsMs: nowMs, mode, sha256: advisory.sha256,
@@ -1091,6 +1243,50 @@ export async function main(argv = process.argv.slice(2), env = process.env, io =
     const clock = mode === "sample" ? () => SAMPLE_NOW_MS : nowMsFn;
     let ctx = null; // built lazily AFTER the HALT check: a HALT file means not even the startup eth_chainId probe is sent
     let cycles = 0;
+    const wsRacers = new Map(); // chainId -> { racer, monitor }
+    let wakeWait = null;
+    const triggerWake = () => {
+      if (wakeWait) {
+        const fn = wakeWait;
+        wakeWait = null;
+        fn();
+      }
+    };
+    const collectWsRace = () => {
+      if (wsRacers.size === 0) return null;
+      const outMap = {};
+      for (const [cid, entry] of wsRacers.entries()) {
+        outMap[String(cid)] = entry.racer.stats();
+      }
+      return outMap;
+    };
+    const ensureWsRacers = () => {
+      if (mode !== "live" || !cfg.wsEnabled) return;
+      const WsCtor = io.WebSocketImpl ?? globalThis.WebSocket;
+      if (typeof WsCtor !== "function") return;
+      for (const ch of cfg.chains) {
+        if (!Array.isArray(ch.wsUrls) || ch.wsUrls.length === 0 || wsRacers.has(ch.chainId)) continue;
+        const wsMonitor = new RaceMonitor({ endpoints: ch.wsUrls.map((u, i) => ({ id: `${ch.chainId}-ws-${i}`, redacted: redactUrl(u) })) });
+        const racer = createWsNewHeadsRacer({
+          endpoints: ch.wsUrls.map((url, i) => ({ id: `${ch.chainId}-ws-${i}`, url })),
+          monitor: wsMonitor,
+          clock: io.wsClock ?? systemClock,
+          WebSocketImpl: WsCtor,
+          haltFiles: cfg.haltFiles,
+          fsImpl,
+          env: merged,
+          onHead: (ev) => {
+            if (ev.isNewHead) triggerWake();
+          },
+          onError: () => { /* errors tracked inside racer.stats() without crashing HTTP fallback */ },
+        });
+        wsRacers.set(ch.chainId, { racer, monitor: wsMonitor });
+      }
+    };
+    const closeWsRacers = () => {
+      for (const entry of wsRacers.values()) entry.racer.close();
+      wsRacers.clear();
+    };
     const cycle = async () => {
       const halt = haltFilePresent(cfg.haltFiles, fsImpl);
       let r;
@@ -1098,7 +1294,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, io =
       else {
         // rebuilt every 60 cycles so endpoints dropped at startup (wrong chain, transient error) are re-verified
         if (ctx === null || (cycles > 0 && cycles % 60 === 0)) ctx = await buildContext({ cfg, env: merged, mode, fetchImpl: io.fetch ?? globalThis.fetch, clockFor: io.clockFor });
-        r = await runCycle({ ctx, cfg, mode, nowMsFn: clock, ttlMs, outcomesFile, fsImpl, rounds: args.mode === "sample" ? 3 : 1 });
+        r = await runCycle({ ctx, cfg, mode, nowMsFn: clock, ttlMs, outcomesFile, fsImpl, rounds: args.mode === "sample" ? 3 : 1, wsRaceByChain: collectWsRace() });
       }
       writeOutputs({ outDir, mode, advisory: r.advisory, events: r.events, cfg, fsImpl });
       const okChains = Object.values(r.advisory.chains).filter((c) => c.status === "OK").length;
@@ -1107,17 +1303,35 @@ export async function main(argv = process.argv.slice(2), env = process.env, io =
     };
     if (args.mode !== "poll") return (await cycle()).exitCode;
     let stop = false;
-    const stopper = () => { stop = true; };
+    const stopper = () => {
+      stop = true;
+      triggerWake();
+    };
     process.once("SIGINT", stopper);
     process.once("SIGTERM", stopper);
     let last = null;
-    while (!stop && (io.maxCycles === undefined || cycles < io.maxCycles)) {
-      last = await cycle();
-      cycles++;
-      if (stop || (io.maxCycles !== undefined && cycles >= io.maxCycles)) break;
-      await new Promise((r) => setTimeout(r, pollMs));
+    try {
+      if (haltFilePresent(cfg.haltFiles, fsImpl) === null) ensureWsRacers();
+      while (!stop && (io.maxCycles === undefined || cycles < io.maxCycles)) {
+        last = await cycle();
+        cycles++;
+        if (stop || (io.maxCycles !== undefined && cycles >= io.maxCycles)) break;
+        await new Promise((resolve) => {
+          const t = setTimeout(() => {
+            if (wakeWait === done) wakeWait = null;
+            resolve();
+          }, pollMs);
+          const done = () => {
+            clearTimeout(t);
+            resolve();
+          };
+          wakeWait = done;
+        });
+      }
+      return last ? last.exitCode : 0;
+    } finally {
+      closeWsRacers();
     }
-    return last ? last.exitCode : 0;
   } catch (e) {
     if (e instanceof ArmedRefusedError || e instanceof ConfigError || e instanceof UsageError) {
       err(`pga_runner refused: ${redactUrl(e.message)}`);

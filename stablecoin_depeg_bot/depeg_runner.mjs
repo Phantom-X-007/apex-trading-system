@@ -36,12 +36,15 @@ import {
   splitList,
 } from "./rpc_safety.mjs";
 import {
+  DEFAULT_HYDRATION_CONCURRENCY,
   DEFAULT_STRESS_THRESHOLDS,
+  MAX_HYDRATION_CONCURRENCY,
   SUPPORTED_CHAINS,
   classifyDepegStress,
   clmmSwapOutWad,
   computeDepegBp,
   computePsmOutWad,
+  createCurveStableswapQuoteHook,
   scanStableDepegs,
 } from "./psm_depeg_scanner.mjs";
 import { computeD, getDyDetailed, getSpotPriceWad } from "./stableswap_math.mjs";
@@ -68,6 +71,179 @@ import {
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLL_MS = 3_000;
 const REALERT_EVERY_CYCLES = 20;
+const WS_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const HEX_QTY_RE = /^0x(0|[1-9a-fA-F][0-9a-fA-F]{0,31})$/;
+
+export { createCurveStableswapQuoteHook };
+
+/** Validates a read-only WS URL (`wss://`, or loopback `ws://` only; zero credentials). */
+export function validateWsUrl(url) {
+  if (typeof url !== "string" || !url.trim()) throw new SafetyError("BAD_CONFIG", "WS URL must be a non-empty string");
+  const raw = url.trim();
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new SafetyError("BAD_CONFIG", `invalid WS URL: ${redactUrl(raw).slice(0, 64)}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new SafetyError("BAD_CONFIG", `WS URL must not contain credentials: ${redactUrl(raw).slice(0, 64)}`);
+  }
+  const loopback = WS_LOOPBACK_HOSTS.has(parsed.hostname);
+  if (parsed.protocol !== "wss:" && !(parsed.protocol === "ws:" && loopback)) {
+    throw new SafetyError("BAD_CONFIG", `WS URL must be wss:// (or loopback ws://): ${redactUrl(raw).slice(0, 64)}`);
+  }
+  return { url: raw, redacted: redactUrl(raw), loopback };
+}
+
+/**
+ * Event-driven WS `eth_subscribe("newHeads")` trigger using Node 22 built-in `WebSocket`
+ * (injectable via `WebSocketImpl` for deterministic tests). Enforces `STABLE_DEPEG_LIVE_ARMED=0`
+ * and falls back seamlessly to HTTP polling when unavailable or disconnected.
+ */
+export function createWsNewHeadsTrigger({
+  urls = [],
+  label = "stable-depeg",
+  onHead = () => {},
+  onError = () => {},
+  WebSocketImpl = globalThis.WebSocket,
+  reconnectDelayMs = 2_000,
+  maxReconnectDelayMs = 30_000,
+  env = process.env,
+} = {}) {
+  assertDisarmed(env);
+  const normalized = (Array.isArray(urls) ? urls : []).filter(Boolean).map((u) => validateWsUrl(u));
+  if (normalized.length === 0 || typeof WebSocketImpl !== "function") {
+    return Object.freeze({
+      active: false,
+      close: () => {},
+      stats: () => ({ active: false, label, endpoints: [], highestBlock: null, headsReceived: 0, triggersEmitted: 0, errors: 0 }),
+    });
+  }
+
+  let closed = false;
+  let highestBlock = null;
+  let headsReceived = 0;
+  let triggersEmitted = 0;
+  let errorCount = 0;
+  const sockets = new Map();
+  const timers = new Map();
+  const retries = new Map();
+
+  function schedule(idx, ep) {
+    if (closed) return;
+    const n = (retries.get(idx) ?? 0) + 1;
+    retries.set(idx, n);
+    const delay = Math.min(maxReconnectDelayMs, reconnectDelayMs * 2 ** Math.min(n - 1, 6));
+    const prev = timers.get(idx);
+    if (prev) clearTimeout(prev);
+    const t = setTimeout(() => {
+      timers.delete(idx);
+      connect(idx, ep);
+    }, delay);
+    if (typeof t.unref === "function") t.unref();
+    timers.set(idx, t);
+  }
+
+  function connect(idx, ep) {
+    if (closed) return;
+    let ws;
+    try {
+      ws = new WebSocketImpl(ep.url);
+    } catch (err) {
+      errorCount++;
+      onError({ label, endpoint: ep.redacted, error: errText(err, 160) });
+      schedule(idx, ep);
+      return;
+    }
+    sockets.set(idx, ws);
+
+    const handleOpen = () => {
+      if (closed) {
+        try { ws.close(); } catch { /* ignore */ }
+        return;
+      }
+      retries.set(idx, 0);
+      try {
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] }));
+      } catch (err) {
+        errorCount++;
+        onError({ label, endpoint: ep.redacted, error: errText(err, 160) });
+      }
+    };
+
+    const handleMessage = (ev) => {
+      if (closed) return;
+      const raw = ev && typeof ev === "object" && "data" in ev ? ev.data : ev;
+      let msg;
+      try {
+        msg = JSON.parse(typeof raw === "string" ? raw : Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw ?? ""));
+      } catch {
+        return;
+      }
+      if (!msg || msg.method !== "eth_subscription") return;
+      const res = msg.params?.result;
+      if (!res || typeof res.number !== "string" || !HEX_QTY_RE.test(res.number)) return;
+      const blockNumber = BigInt(res.number);
+      const timestampS = typeof res.timestamp === "string" && HEX_QTY_RE.test(res.timestamp) ? BigInt(res.timestamp) : null;
+      headsReceived++;
+      if (highestBlock === null || blockNumber > highestBlock) {
+        highestBlock = blockNumber;
+        triggersEmitted++;
+        onHead({ label, endpoint: ep.redacted, blockNumber, timestampS });
+      }
+    };
+
+    const handleError = (ev) => {
+      errorCount++;
+      onError({ label, endpoint: ep.redacted, error: redactUrl(ev?.error?.message || ev?.message || "ws error").slice(0, 160) });
+    };
+
+    const handleClose = () => {
+      if (sockets.get(idx) === ws) sockets.delete(idx);
+      if (!closed) schedule(idx, ep);
+    };
+
+    if (typeof ws.addEventListener === "function") {
+      ws.addEventListener("open", handleOpen);
+      ws.addEventListener("message", handleMessage);
+      ws.addEventListener("error", handleError);
+      ws.addEventListener("close", handleClose);
+    } else {
+      ws.onopen = handleOpen;
+      ws.onmessage = handleMessage;
+      ws.onerror = handleError;
+      ws.onclose = handleClose;
+    }
+  }
+
+  normalized.forEach((ep, idx) => connect(idx, ep));
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    for (const t of timers.values()) clearTimeout(t);
+    timers.clear();
+    for (const ws of sockets.values()) {
+      try { ws.close(); } catch { /* ignore */ }
+    }
+    sockets.clear();
+  }
+
+  return Object.freeze({
+    active: true,
+    close,
+    stats: () => ({
+      active: !closed,
+      label,
+      endpoints: normalized.map((e) => e.redacted),
+      highestBlock: highestBlock === null ? null : highestBlock.toString(),
+      headsReceived,
+      triggersEmitted,
+      errors: errorCount,
+    }),
+  });
+}
 
 export const HELP = `APEX Wave 19-B Multi-Chain Stablecoin Depeg, Curve StableSwap-NG & Protocol PSM Scanner (DRY RUN ONLY)
 
@@ -173,9 +349,31 @@ export function buildConfig(env = process.env, args = {}) {
     { min: depegPanicBp, max: 10_000n },
   );
 
+  const fallbackWsUrls = splitList(env.STABLE_DEPEG_WS_URLS);
+  const chainWsUrls = {
+    ethereum: splitList(env.STABLE_DEPEG_ETH_WS_URLS || "").length ? splitList(env.STABLE_DEPEG_ETH_WS_URLS) : fallbackWsUrls,
+    hyperevm: splitList(env.STABLE_DEPEG_HYPEREVM_WS_URLS || ""),
+    avalanche: splitList(env.STABLE_DEPEG_AVAX_WS_URLS || ""),
+    xlayer: splitList(env.STABLE_DEPEG_XLAYER_WS_URLS || ""),
+    base: splitList(env.STABLE_DEPEG_BASE_WS_URLS || ""),
+    plasma: splitList(env.STABLE_DEPEG_PLASMA_WS_URLS || ""),
+  };
+  for (const list of Object.values(chainWsUrls)) {
+    for (const u of list) validateWsUrl(u);
+  }
+  const hydrationConcurrency = parseIntEnv(
+    "STABLE_DEPEG_HYDRATION_CONCURRENCY",
+    env.STABLE_DEPEG_HYDRATION_CONCURRENCY,
+    DEFAULT_HYDRATION_CONCURRENCY,
+    { min: 1, max: MAX_HYDRATION_CONCURRENCY },
+  );
+  const rustNapiPath = env.STABLE_DEPEG_RUST_NAPI_PATH ? String(env.STABLE_DEPEG_RUST_NAPI_PATH).trim() : null;
+
   return {
     stateDir,
     chainRpcUrls,
+    chainWsUrls,
+    rustNapiPath,
     poolsFile,
     opportunities,
     scanner: {
@@ -190,6 +388,7 @@ export function buildConfig(env = process.env, args = {}) {
         min: 1_000,
         max: 3_600_000,
       }),
+      hydrationConcurrency,
       stressThresholds: {
         moderateDislocationBp,
         depegPanicBp,
@@ -291,6 +490,7 @@ export async function runCycle({
   lastAlerts = new Map(),
   say = () => {},
   depegStatePath = null,
+  curveQuoteHook = null,
 } = {}) {
   const nowMs = now();
   const statusFile = path.join(cfg.stateDir, sample ? "keeper_status.sample.json" : "keeper_status.json");
@@ -334,6 +534,7 @@ export async function runCycle({
     opportunities: cfg.opportunities,
     nowMs,
     sample,
+    curveQuoteHook,
   });
 
   const evalNowMs = Math.max(1, Math.floor(nowMs));
@@ -631,7 +832,7 @@ function screenStableDepegHop(hop, { stressThresholds, decodeCache, blockedLegs 
   return { ok: true };
 }
 
-function quoteStableDepegHop(hop, amountInWad, decodeCache) {
+function quoteStableDepegHop(hop, amountInWad, decodeCache, curveQuoteHook = null) {
   if (hop.maxInputWad !== undefined && hop.maxInputWad !== null) {
     const maxIn = toStrictBigInt(hop.maxInputWad, "hop.maxInputWad", { min: 1n });
     if (amountInWad > maxIn) return null;
@@ -641,16 +842,28 @@ function quoteStableDepegHop(hop, amountInWad, decodeCache) {
     const state = resolveCurveState(hop, decodeCache);
     const idxIn = hop.idxIn ?? 0;
     const idxOut = hop.idxOut ?? 1;
-    const detail = getDyDetailed(
-      idxIn,
-      idxOut,
-      amountInWad,
-      state.xp,
-      state.amp,
-      state.fee1e10,
-      state.offpegFeeMultiplier,
-      { D: state.D },
-    );
+    const detail =
+      curveQuoteHook && typeof curveQuoteHook.quote === "function"
+        ? curveQuoteHook.quote({
+            idxIn,
+            idxOut,
+            dx: amountInWad,
+            xp: state.xp,
+            amp: state.amp,
+            fee1e10: state.fee1e10,
+            offpegFeeMultiplier: state.offpegFeeMultiplier,
+            D: state.D,
+          })
+        : getDyDetailed(
+            idxIn,
+            idxOut,
+            amountInWad,
+            state.xp,
+            state.amp,
+            state.fee1e10,
+            state.offpegFeeMultiplier,
+            { D: state.D },
+          );
     return detail.dy > 0n ? detail.dy : null;
   }
   if (kind === "psm") {
@@ -700,6 +913,8 @@ export function searchMultiHopStableDepegRoutes({
   inputWad,
   decodeCache = new BoundedDecodeCache(),
   quoteCache = null,
+  curveQuoteHook = null,
+  nativeAddon = null,
   freshnessState = "fresh",
   beamWidth = 4,
   slippageBps = 2n,
@@ -712,6 +927,7 @@ export function searchMultiHopStableDepegRoutes({
   env = process.env,
 } = {}) {
   assertDisarmed(env);
+  const activeCurveHook = curveQuoteHook ?? (nativeAddon ? createCurveStableswapQuoteHook({ nativeAddon, env }) : null);
 
   const amountIn = toStrictBigInt(inputWad, "inputWad", { min: 1n });
   const flashBps = toStrictBigInt(flashLoanFeeBps, "flashLoanFeeBps", { min: 0n, max: MC_BPS - 1n });
@@ -739,7 +955,7 @@ export function searchMultiHopStableDepegRoutes({
   const filterHop = (hop) => screenStableDepegHop(hop, { stressThresholds, decodeCache, blockedLegs });
 
   const quoter = (hop, amt) => {
-    const compute = () => quoteStableDepegHop(hop, amt, decodeCache);
+    const compute = () => quoteStableDepegHop(hop, amt, decodeCache, activeCurveHook);
     if (quoteCache instanceof ExactHopQuoteCache && (Array.isArray(hop.dependencies) || hop.dataSha256 || hop.stateHash)) {
       const pid = hop.poolId ?? hop.pool?.id ?? hop.id;
       const deps = Array.isArray(hop.dependencies)
@@ -829,6 +1045,7 @@ export function searchMultiHopStableDepegRoutes({
     prescreen,
     decodeCacheStats: decodeCache.stats(),
     quoteCacheStats: quoteCache instanceof ExactHopQuoteCache ? quoteCache.stats() : null,
+    curveQuoteEngineStats: activeCurveHook && typeof activeCurveHook.stats === "function" ? activeCurveHook.stats() : null,
     beamStats,
   };
 }
@@ -881,6 +1098,12 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       `DRY RUN ONLY, STABLE_DEPEG_LIVE_ARMED=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`,
     );
 
+    const curveQuoteHook =
+      deps.curveQuoteHook ??
+      (deps.nativeAddon || cfg.rustNapiPath
+        ? createCurveStableswapQuoteHook({ nativeAddon: deps.nativeAddon ?? null, addonPath: cfg.rustNapiPath, env })
+        : null);
+
     const lastAlerts = new Map();
     let cycle = 0;
     let last = null;
@@ -898,6 +1121,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           rpcByChain,
           lastAlerts,
           say,
+          curveQuoteHook,
         });
       },
       {
@@ -915,18 +1139,70 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     }
 
     let stop = false;
+    let wakeWait = null;
+    const triggerWake = () => {
+      if (wakeWait) {
+        const fn = wakeWait;
+        wakeWait = null;
+        fn();
+      }
+    };
     const onStop = () => {
       stop = true;
+      triggerWake();
     };
     process.once("SIGINT", onStop);
     process.once("SIGTERM", onStop);
-    while (!stop) {
-      runner.trigger();
-      await (deps.sleep ?? sleep)(args.pollMs);
-      if (deps.maxCycles && cycle >= deps.maxCycles) break;
+
+    const wsTriggers = [];
+    if (!args.offlineSample) {
+      const WsCtor = deps.WebSocketImpl ?? globalThis.WebSocket;
+      for (const [chainName, wsUrls] of Object.entries(cfg.chainWsUrls ?? {})) {
+        if (!wsUrls.length) continue;
+        wsTriggers.push(
+          createWsNewHeadsTrigger({
+            urls: wsUrls,
+            label: chainName,
+            WebSocketImpl: WsCtor,
+            env,
+            onHead: () => {
+              runner.trigger();
+              triggerWake();
+            },
+            onError: (e) => say(`ws(${e.label}) ${e.endpoint}: ${e.error}`),
+          }),
+        );
+      }
     }
-    await runner.trigger();
-    return 0;
+
+    const waitPollOrWs = (ms) => {
+      if (deps.sleep) return deps.sleep(ms);
+      return new Promise((resolve) => {
+        const t = setTimeout(() => {
+          if (wakeWait === done) wakeWait = null;
+          resolve();
+        }, ms);
+        const done = () => {
+          clearTimeout(t);
+          resolve();
+        };
+        wakeWait = done;
+      });
+    };
+
+    try {
+      while (!stop) {
+        await runner.trigger();
+        if (deps.maxCycles && cycle >= deps.maxCycles) break;
+        if (stop) break;
+        await waitPollOrWs(args.pollMs);
+      }
+      return 0;
+    } finally {
+      for (const t of wsTriggers) t.close();
+      process.removeListener("SIGINT", onStop);
+      process.removeListener("SIGTERM", onStop);
+    }
   } catch (e) {
     say(`refused: ${errText(e)}`);
     return e instanceof SafetyError ? 2 : 1;

@@ -33,7 +33,13 @@ import {
   safeJson,
   sleep,
 } from "./rpc_safety.mjs";
-import { oracleLagConfigFromEnv, scanOracleLag } from "./oracle_lag_watcher.mjs";
+import {
+  SUPPORTED_WS_REF_PROTOCOLS,
+  createLiveRefPriceStreamAdapter,
+  oracleLagConfigFromEnv,
+  scanOracleLag,
+  validateWsUrl,
+} from "./oracle_lag_watcher.mjs";
 import { rebaseArbConfigFromEnv, scanRebaseArb } from "./rebase_arb_scanner.mjs";
 import { pendleArbConfigFromEnv, scanPendleArb } from "./pendle_arb_scanner.mjs";
 import {
@@ -170,15 +176,33 @@ export function evaluateOracleRebaseWithLatencyGate(params = {}) {
 }
 
 export {
+  SUPPORTED_WS_REF_PROTOCOLS,
+  createLiveRefPriceStreamAdapter,
   evaluatePendlePtYtImpliedYieldSpread,
   loadVerifiedPendleLiveState,
+  validateWsUrl,
   verifyOracleFreshnessAndConfidence,
   verifyOracleRebaseRevmPreGate,
 };
 
 /** Execute one cycle and atomically write `keeper_status.json` + rotated `events.jsonl`. */
 export async function runCycle(ctx) {
-  const { cfg, now, cycle, sample, breaker, rpcFor, fetchImpl, lastAlerts, rateHistory, say, accelerator = null } = ctx;
+  const {
+    cfg,
+    now,
+    cycle,
+    sample,
+    breaker,
+    rpcFor,
+    fetchImpl,
+    lastAlerts,
+    rateHistory,
+    say,
+    accelerator = null,
+    refStream = null,
+    decimalsCache = null,
+    triggerSource = "http_poll",
+  } = ctx;
   const nowMs = now();
   const cycleMonoStartNs = accelerator ? readMonotonicNs() : null;
   const halt = checkHalt(cfg.stateDir);
@@ -193,6 +217,7 @@ export async function runCycle(ctx) {
     dryRun: true,
     broadcastCapable: BROADCAST_CAPABLE,
     offlineSample: sample,
+    triggerSource,
   };
 
   if (halt.halted || brk.tripped) {
@@ -208,6 +233,8 @@ export async function runCycle(ctx) {
     scanOracleLag({
       cfg: cfg.oracleLag,
       rpc: sample ? null : rpcFor("oracle_lag", cfg.oracleLag),
+      refStream: sample ? null : refStream,
+      decimalsCache,
       fetchImpl,
       nowMs,
       sample,
@@ -354,6 +381,7 @@ export async function runCycle(ctx) {
     scanners,
     nextgenPendlePythGate,
     alerts,
+    ...(refStream && typeof refStream.stats === "function" ? { refStream: refStream.stats() } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
   };
   atomicWriteFileSync(statusFile, safeJson(doc));
@@ -802,13 +830,18 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
 
     const lastAlerts = new Map();
     const rateHistory = new Map();
+    const decimalsCache = deps.decimalsCache ?? new Map();
     let cycle = 0;
     let last = null;
     let failed = false;
+    let pendingWsUpdate = false;
+    let refStream = deps.refStream ?? null;
 
     const runner = createCoalescedRunner(
       async () => {
         cycle++;
+        const triggeredByWs = pendingWsUpdate;
+        pendingWsUpdate = false;
         last = await runCycle({
           cfg,
           now,
@@ -820,6 +853,9 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           lastAlerts,
           rateHistory,
           say,
+          refStream,
+          decimalsCache,
+          triggerSource: triggeredByWs ? "ws_ref_stream" : "http_poll",
         });
       },
       {
@@ -837,17 +873,71 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     }
 
     let stop = false;
+    let wakeWait = null;
+    const triggerWake = () => {
+      if (wakeWait) {
+        const fn = wakeWait;
+        wakeWait = null;
+        fn();
+      }
+    };
+    const waitPollOrWake = (ms) => {
+      if (deps.sleep) return deps.sleep(ms);
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (wakeWait === finish) wakeWait = null;
+          resolve();
+        };
+        const timer = setTimeout(finish, ms);
+        wakeWait = finish;
+      });
+    };
+
     const onStop = () => {
       stop = true;
+      triggerWake();
     };
     process.once("SIGINT", onStop);
     process.once("SIGTERM", onStop);
-    while (!stop) {
-      runner.trigger();
-      await (deps.sleep ?? sleep)(args.pollMs);
-      if (deps.maxCycles && cycle >= deps.maxCycles) break;
+
+    let ownedStream = false;
+    if (!args.offlineSample && !refStream && cfg.oracleLag.wsUrl) {
+      refStream = createLiveRefPriceStreamAdapter({
+        url: cfg.oracleLag.wsUrl,
+        protocol: cfg.oracleLag.wsProtocol,
+        priceIdToSymbol: cfg.oracleLag.wsPriceIds,
+        WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
+        nowMs: now,
+        env,
+        onPriceUpdate: () => {
+          pendingWsUpdate = true;
+          if (!stop) triggerWake();
+        },
+        onError: ({ endpoint, error }) => say(`ws ref stream warning (${endpoint}): ${error}`),
+      });
+      ownedStream = true;
+      if (refStream.active) {
+        say(`ws ref stream active (${cfg.oracleLag.wsProtocol}); poll fallback=${args.pollMs}ms`);
+      }
     }
-    await runner.trigger();
+
+    try {
+      while (!stop) {
+        await runner.trigger();
+        if (deps.maxCycles && cycle >= deps.maxCycles) break;
+        if (stop) break;
+        if (pendingWsUpdate) continue;
+        await waitPollOrWake(args.pollMs);
+      }
+    } finally {
+      if (ownedStream && refStream) refStream.close();
+      process.removeListener("SIGINT", onStop);
+      process.removeListener("SIGTERM", onStop);
+    }
     return 0;
   } catch (e) {
     say(`refused: ${errText(e)}`);

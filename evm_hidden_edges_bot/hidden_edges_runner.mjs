@@ -14,12 +14,13 @@
  * read-only method allowlist, so it cannot broadcast; HIDDEN_EDGES_LIVE_ARMED=1 is refused (exit 2), never honored.
  */
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   SCHEMA_VERSION, BROADCAST_CAPABLE, DEFAULT_STATE_DIR, SafetyError, assertDryRunOnly, atomicWriteFileSync, appendEvent,
   checkHalt, createCircuitBreaker, errText, loadEnvFile, makeFailoverRpc, parseDecimalToScaled, redactUrl, reqInt, safeJson, sleep,
-  maskAddress,
+  maskAddress, splitList, toQuantity,
 } from "./rpc_and_safety.mjs";
 import { firepitConfigFromEnv, scanFirepit } from "./firepit_basket_scanner.mjs";
 import { morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
@@ -37,6 +38,449 @@ import {
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REALERT_EVERY_CYCLES = 30;
+export const PGA_ADVISORY_SCHEMA = "apex.pga_gas_optimizer.fee_advisory.v1";
+export const DEFAULT_PGA_ADVISORY_PATH = path.resolve(MODULE_DIR, "..", "state", "paper", "pga_gas_optimizer", "fee_advisory.json");
+
+const WS_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const HEX_QTY_RE = /^0x(0|[1-9a-fA-F][0-9a-fA-F]{0,31})$/;
+
+function sortJsonKeys(x) {
+  if (Array.isArray(x)) return x.map(sortJsonKeys);
+  if (x && typeof x === "object") {
+    return Object.fromEntries(Object.keys(x).sort().map((k) => [k, sortJsonKeys(x[k])]));
+  }
+  return x;
+}
+
+function parseNonNegBigInt(val) {
+  if (typeof val === "bigint" && val >= 0n) return val;
+  if (typeof val === "string" && /^(0|[1-9][0-9]{0,77})$/.test(val)) return BigInt(val);
+  if (typeof val === "number" && Number.isSafeInteger(val) && val >= 0) return BigInt(val);
+  return null;
+}
+
+function verifyPgaAdvisorySeal(adv) {
+  if (!adv || typeof adv !== "object" || typeof adv.sha256 !== "string") return false;
+  const { sha256, ...body } = adv;
+  if (!/^[0-9a-fA-F]{64}$/.test(sha256)) return false;
+  const want = crypto.createHash("sha256").update(JSON.stringify(sortJsonKeys(body))).digest();
+  const got = Buffer.from(sha256, "hex");
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
+
+/**
+ * Optional, fail-closed consumer for `pga_gas_optimizer/fee_advisory.json`.
+ * Verifies schema, disarmed flags, canonical SHA-256 seal, HALT flag, mode, and TTL before
+ * returning exact BigInt wei fees. Never throws on missing/stale/corrupt files.
+ */
+export function readPgaFeeAdvisory({
+  filePath = DEFAULT_PGA_ADVISORY_PATH,
+  chainId,
+  nowMs = Date.now(),
+  requireLive = true,
+  verifySeal = true,
+  fsImpl = fs,
+} = {}) {
+  const fail = (reason, extra = {}) => ({ ok: false, reason, chainId: chainId ?? null, ...extra });
+  if (!filePath || typeof filePath !== "string") return fail("ADVISORY_PATH_MISSING");
+  let text;
+  try {
+    text = fsImpl.readFileSync(filePath, "utf8");
+  } catch (err) {
+    return fail(err && err.code === "ENOENT" ? "ADVISORY_NOT_FOUND" : "ADVISORY_UNREADABLE");
+  }
+  let adv;
+  try {
+    adv = JSON.parse(text);
+  } catch {
+    return fail("ADVISORY_INVALID_JSON");
+  }
+  if (!adv || typeof adv !== "object" || Array.isArray(adv)) return fail("ADVISORY_MALFORMED");
+  if (adv.schema !== PGA_ADVISORY_SCHEMA) return fail("ADVISORY_SCHEMA_MISMATCH");
+  if (adv.armed !== false || adv.liveOrderCapable !== false) return fail("ADVISORY_DISARMED_INVARIANT_VIOLATED");
+  if (verifySeal && !verifyPgaAdvisorySeal(adv)) return fail("ADVISORY_SHA256_MISMATCH");
+  if (adv.halted === true) return fail("ADVISORY_HALTED", { haltFile: adv.haltFile ?? null });
+  if (requireLive && adv.mode !== "live") return fail("ADVISORY_NOT_LIVE", { mode: adv.mode ?? null });
+  if (typeof adv.validUntilMs !== "number" || !Number.isFinite(adv.validUntilMs) || nowMs > adv.validUntilMs) {
+    return fail("ADVISORY_EXPIRED", { validUntilMs: adv.validUntilMs ?? null });
+  }
+  const key = String(chainId);
+  const fast = adv.fleetFastRead?.chains?.[key] ?? null;
+  const full = adv.chains?.[key] ?? null;
+  if (!fast && !full) return fail("ADVISORY_CHAIN_MISSING");
+  if (fast && fast.status !== "OK") return fail("ADVISORY_CHAIN_NO_ADVICE", { error: fast.error ?? null });
+  if (!fast && full && full.status !== "OK") return fail("ADVISORY_CHAIN_NO_ADVICE", { error: full.error ?? null });
+
+  const gasWar = Boolean(fast?.gasWar ?? full?.gasWarAnyTier ?? false);
+  const bidTier = !fast && Array.isArray(full?.tiers) ? full.tiers.find((t) => t.decision === "BID") ?? null : null;
+  const maxPriorityFeePerGasWei = parseNonNegBigInt(fast?.recommendedPriorityFeeWei ?? bidTier?.maxPriorityFeePerGasWei);
+  const maxFeePerGasWei = parseNonNegBigInt(fast?.recommendedMaxFeePerGasWei ?? bidTier?.maxFeePerGasWei);
+  const nextBaseFeeWei = parseNonNegBigInt(fast?.nextBaseFeeWei ?? full?.head?.nextBaseFeeWei);
+  const blockNumber = parseNonNegBigInt(fast?.blockNumber ?? full?.head?.blockNumber);
+  const decision = fast?.decision ?? (gasWar ? "BACKOFF_GAS_WAR" : maxPriorityFeePerGasWei !== null ? "BID" : "NO_BID_TIER");
+
+  return {
+    ok: true,
+    reason: null,
+    chainId: Number(chainId),
+    schema: adv.schema,
+    generatedAtMs: adv.generatedAtMs ?? null,
+    validUntilMs: adv.validUntilMs,
+    blockNumber,
+    nextBaseFeeWei,
+    maxPriorityFeePerGasWei,
+    maxFeePerGasWei,
+    gasWar,
+    decision,
+  };
+}
+
+/** Validates a read-only WS URL (`wss://` or loopback `ws://` only; rejects embedded credentials). */
+export function validateWsUrl(url) {
+  if (typeof url !== "string" || !url.trim()) {
+    throw new SafetyError("BAD_CONFIG", "WS URL must be a non-empty string");
+  }
+  const raw = url.trim();
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new SafetyError("BAD_CONFIG", `invalid WS URL: ${redactUrl(raw).slice(0, 64)}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new SafetyError("BAD_CONFIG", `WS URL must not embed credentials: ${redactUrl(raw).slice(0, 64)}`);
+  }
+  const loopback = WS_LOOPBACK_HOSTS.has(parsed.hostname);
+  if (parsed.protocol !== "wss:" && !(parsed.protocol === "ws:" && loopback)) {
+    throw new SafetyError("BAD_CONFIG", `WS URL must use wss:// (or loopback ws://): ${redactUrl(raw).slice(0, 64)}`);
+  }
+  return { url: raw, redacted: redactUrl(raw), loopback };
+}
+
+/**
+ * Node 22 built-in `WebSocket` `eth_subscribe("newHeads")` event-driven trigger.
+ * Enforces `HIDDEN_EDGES_LIVE_ARMED=0` and falls back seamlessly to poll timer when WS is absent/disconnected.
+ */
+export function createWsNewHeadsTrigger({
+  urls = [],
+  onHead = () => {},
+  onError = () => {},
+  WebSocketImpl = globalThis.WebSocket,
+  reconnectDelayMs = 1_500,
+  maxReconnectDelayMs = 30_000,
+  env = process.env,
+} = {}) {
+  assertDryRunOnly(env);
+  const normalized = (Array.isArray(urls) ? urls : []).filter(Boolean).map((u) => validateWsUrl(u));
+  if (normalized.length === 0 || typeof WebSocketImpl !== "function") {
+    return Object.freeze({
+      active: false,
+      close: () => {},
+      stats: () => ({ active: false, endpoints: [], highestBlock: null, headsReceived: 0, triggersEmitted: 0, errors: 0 }),
+    });
+  }
+
+  let closed = false;
+  let highestBlock = null;
+  let headsReceived = 0;
+  let triggersEmitted = 0;
+  let errorCount = 0;
+  const sockets = new Map();
+  const timers = new Map();
+  const retries = new Map();
+
+  function schedule(idx, ep) {
+    if (closed) return;
+    const n = (retries.get(idx) ?? 0) + 1;
+    retries.set(idx, n);
+    const delay = Math.min(maxReconnectDelayMs, reconnectDelayMs * 2 ** Math.min(n - 1, 6));
+    const prev = timers.get(idx);
+    if (prev) clearTimeout(prev);
+    const t = setTimeout(() => {
+      timers.delete(idx);
+      connect(idx, ep);
+    }, delay);
+    if (typeof t.unref === "function") t.unref();
+    timers.set(idx, t);
+  }
+
+  function connect(idx, ep) {
+    if (closed) return;
+    let ws;
+    try {
+      ws = new WebSocketImpl(ep.url);
+    } catch (err) {
+      errorCount++;
+      onError({ endpoint: ep.redacted, error: errText(err) });
+      schedule(idx, ep);
+      return;
+    }
+    sockets.set(idx, ws);
+
+    const handleOpen = () => {
+      if (closed) {
+        try { ws.close(); } catch { /* ignore */ }
+        return;
+      }
+      retries.set(idx, 0);
+      try {
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] }));
+      } catch (err) {
+        errorCount++;
+        onError({ endpoint: ep.redacted, error: errText(err) });
+      }
+    };
+
+    const handleMessage = (ev) => {
+      if (closed) return;
+      const raw = ev && typeof ev === "object" && "data" in ev ? ev.data : ev;
+      let msg;
+      try {
+        const text = typeof raw === "string" ? raw : Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw ?? "");
+        if (!text || text.length > 262_144) return;
+        msg = JSON.parse(text);
+      } catch {
+        return;
+      }
+      if (!msg || msg.method !== "eth_subscription") return;
+      const h = msg.params?.result;
+      if (!h || typeof h.number !== "string" || !HEX_QTY_RE.test(h.number)) return;
+      const number = BigInt(h.number);
+      const timestampS = typeof h.timestamp === "string" && HEX_QTY_RE.test(h.timestamp) ? BigInt(h.timestamp) : null;
+      const baseFeePerGas = typeof h.baseFeePerGas === "string" && HEX_QTY_RE.test(h.baseFeePerGas) ? BigInt(h.baseFeePerGas) : null;
+      headsReceived++;
+      if (highestBlock === null || number > highestBlock) {
+        highestBlock = number;
+        triggersEmitted++;
+        onHead({ endpoint: ep.redacted, number, timestampS, baseFeePerGas, rawHead: h });
+      }
+    };
+
+    const handleError = (ev) => {
+      errorCount++;
+      onError({ endpoint: ep.redacted, error: redactUrl(ev?.error?.message || ev?.message || "ws error").slice(0, 160) });
+    };
+
+    const handleClose = () => {
+      if (sockets.get(idx) === ws) sockets.delete(idx);
+      if (!closed) schedule(idx, ep);
+    };
+
+    if (typeof ws.addEventListener === "function") {
+      ws.addEventListener("open", handleOpen);
+      ws.addEventListener("message", handleMessage);
+      ws.addEventListener("error", handleError);
+      ws.addEventListener("close", handleClose);
+    } else {
+      ws.onopen = handleOpen;
+      ws.onmessage = handleMessage;
+      ws.onerror = handleError;
+      ws.onclose = handleClose;
+    }
+  }
+
+  normalized.forEach((ep, idx) => connect(idx, ep));
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    for (const t of timers.values()) clearTimeout(t);
+    timers.clear();
+    for (const ws of sockets.values()) {
+      try { ws.close(); } catch { /* ignore */ }
+    }
+    sockets.clear();
+  }
+
+  return Object.freeze({
+    active: true,
+    close,
+    stats: () => ({
+      active: !closed,
+      endpoints: normalized.map((e) => e.redacted),
+      highestBlock: highestBlock === null ? null : highestBlock.toString(),
+      headsReceived,
+      triggersEmitted,
+      errors: errorCount,
+    }),
+  });
+}
+
+/**
+ * Shared chain/head/gas + bounded static-metadata cache so Firepit, Morpho PreLiq, and Euler EVC
+ * coalesce per-tick `eth_getBlockByNumber("latest")` / `eth_gasPrice` / `eth_chainId` calls and
+ * avoid re-fetching immutable/slow-changing metadata (`decimals()`, `Firepit.threshold()`,
+ * `idToMarketParams`, `preLiquidationParams`, Euler vault discount/coolOff/LTV) on every tick.
+ */
+export function createHiddenEdgesContextCache({
+  headTtlMs = 1_500,
+  gasTtlMs = 3_000,
+  staticMetaTtlMs = 300_000,
+  maxStaticEntries = 4_096,
+} = {}) {
+  const headCache = new Map(); // chainKey -> { block, tsMs }
+  const headInflight = new Map();
+  const gasCache = new Map(); // chainKey -> { gasHex, tsMs }
+  const gasInflight = new Map();
+  const chainIdCache = new Map(); // chainKey -> chainIdHex
+  const staticEntries = new Map(); // key -> { value, tsMs }
+
+  const counters = {
+    headHits: 0,
+    headMisses: 0,
+    gasHits: 0,
+    gasMisses: 0,
+    chainIdHits: 0,
+    staticMetaHits: 0,
+    staticMetaMisses: 0,
+    wsHeadSeeds: 0,
+    blockInvalidations: 0,
+  };
+
+  const staticMeta = {
+    get(key, nowMs = Date.now()) {
+      const entry = staticEntries.get(key);
+      if (!entry) {
+        counters.staticMetaMisses++;
+        return undefined;
+      }
+      if (nowMs - entry.tsMs > staticMetaTtlMs) {
+        staticEntries.delete(key);
+        counters.staticMetaMisses++;
+        return undefined;
+      }
+      // LRU touch
+      staticEntries.delete(key);
+      staticEntries.set(key, entry);
+      counters.staticMetaHits++;
+      return entry.value;
+    },
+    set(key, value, nowMs = Date.now()) {
+      staticEntries.delete(key);
+      staticEntries.set(key, { value, tsMs: nowMs });
+      while (staticEntries.size > maxStaticEntries) {
+        const oldest = staticEntries.keys().next().value;
+        if (oldest === undefined) break;
+        staticEntries.delete(oldest);
+      }
+    },
+    clear() {
+      staticEntries.clear();
+    },
+    get size() {
+      return staticEntries.size;
+    },
+  };
+
+  function invalidateBlockState(chainId = null) {
+    counters.blockInvalidations++;
+    if (chainId === null || chainId === undefined) {
+      headCache.clear();
+      gasCache.clear();
+    } else {
+      const k = String(chainId);
+      headCache.delete(k);
+      gasCache.delete(k);
+    }
+  }
+
+  function seedWsHead(chainId, wsHead, nowMs = Date.now()) {
+    if (!wsHead || typeof wsHead.number !== "bigint" || typeof wsHead.timestampS !== "bigint") return false;
+    const k = String(chainId);
+    const block = {
+      number: toQuantity(wsHead.number),
+      timestamp: toQuantity(wsHead.timestampS),
+      ...(typeof wsHead.baseFeePerGas === "bigint" ? { baseFeePerGas: toQuantity(wsHead.baseFeePerGas) } : {}),
+    };
+    headCache.set(k, { block, tsMs: nowMs });
+    gasCache.delete(k);
+    counters.wsHeadSeeds++;
+    return true;
+  }
+
+  function wrapRpc(rpc, { chainId, nowMs = Date.now(), pgaFeeWei = null } = {}) {
+    if (!rpc || typeof rpc.call !== "function") return rpc;
+    const k = String(chainId ?? "default");
+    return {
+      ...rpc,
+      async call(method, params = []) {
+        if (method === "eth_chainId") {
+          const cached = chainIdCache.get(k);
+          if (cached !== undefined) {
+            counters.chainIdHits++;
+            return cached;
+          }
+          const res = await rpc.call(method, params);
+          chainIdCache.set(k, res);
+          return res;
+        }
+        if (method === "eth_getBlockByNumber" && params[0] === "latest" && params[1] === false) {
+          const cached = headCache.get(k);
+          if (cached && nowMs - cached.tsMs <= headTtlMs) {
+            counters.headHits++;
+            return cached.block;
+          }
+          if (headInflight.has(k)) {
+            counters.headHits++;
+            return headInflight.get(k);
+          }
+          counters.headMisses++;
+          const p = Promise.resolve(rpc.call(method, params))
+            .then((block) => {
+              headCache.set(k, { block, tsMs: nowMs });
+              return block;
+            })
+            .finally(() => {
+              headInflight.delete(k);
+            });
+          headInflight.set(k, p);
+          return p;
+        }
+        if (method === "eth_gasPrice") {
+          if (typeof pgaFeeWei === "bigint" && pgaFeeWei > 0n) {
+            counters.gasHits++;
+            return toQuantity(pgaFeeWei);
+          }
+          const cached = gasCache.get(k);
+          if (cached && nowMs - cached.tsMs <= gasTtlMs) {
+            counters.gasHits++;
+            return cached.gasHex;
+          }
+          if (gasInflight.has(k)) {
+            counters.gasHits++;
+            return gasInflight.get(k);
+          }
+          counters.gasMisses++;
+          const p = Promise.resolve(rpc.call(method, params))
+            .then((gasHex) => {
+              gasCache.set(k, { gasHex, tsMs: nowMs });
+              return gasHex;
+            })
+            .finally(() => {
+              gasInflight.delete(k);
+            });
+          gasInflight.set(k, p);
+          return p;
+        }
+        return rpc.call(method, params);
+      },
+    };
+  }
+
+  return Object.freeze({
+    staticMeta,
+    invalidateBlockState,
+    seedWsHead,
+    wrapRpc,
+    stats: () => ({
+      ...counters,
+      staticMetaEntries: staticEntries.size,
+      headTtlMs,
+      gasTtlMs,
+      staticMetaTtlMs,
+    }),
+  });
+}
 
 export const HELP = `usage: node hidden_edges_runner.mjs [--once] [--poll-ms N] [--offline-sample] [--state-dir DIR] [--help]
   --once             run one cycle and exit (exit 3 if HALT or the circuit breaker is tripped)
@@ -97,8 +541,17 @@ export function createCoalescedRunner(task, { onError = () => {} } = {}) {
 
 export function buildConfig(env, args) {
   const stateDir = path.resolve(args.stateDir || env.HIDDEN_EDGES_STATE_DIR || DEFAULT_STATE_DIR);
+  const wsUrls = splitList(env.HIDDEN_EDGES_WS_URLS).map((u) => validateWsUrl(u).url);
+  const pgaAdvisoryPath = env.HIDDEN_EDGES_PGA_ADVISORY_FILE ? path.resolve(env.HIDDEN_EDGES_PGA_ADVISORY_FILE) : null;
+  const staticMetaTtlMs = reqInt("HIDDEN_EDGES_STATIC_META_TTL_MS", Number(env.HIDDEN_EDGES_STATIC_META_TTL_MS || 300_000), {
+    min: 1_000,
+    max: 86_400_000,
+  });
   return {
     stateDir,
+    wsUrls,
+    pgaAdvisoryPath,
+    staticMetaTtlMs,
     firepit: firepitConfigFromEnv(env),
     morpho: morphoConfigFromEnv(env),
     euler: eulerConfigFromEnv(env),
@@ -134,14 +587,37 @@ export { FOUR_PRIVATE_BUILDERS, planMultiBuilderPrivateFanout, verifyRevmSimulat
 
 /** One cycle. Returns the status document that was (atomically) written. */
 export async function runCycle(ctx) {
-  const { cfg, now, cycle, sample, breaker, rpcFor, lastAlerts, say, accelerator = null } = ctx;
+  const {
+    cfg,
+    now,
+    cycle,
+    sample,
+    breaker,
+    rpcFor,
+    lastAlerts,
+    say,
+    accelerator = null,
+    contextCache = null,
+    wsHead = null,
+    pgaAdvisoryPath = null,
+    fsImpl = fs,
+  } = ctx;
   const nowMs = now();
   const cycleMonoStartNs = accelerator ? process.hrtime.bigint() : null;
   const halt = checkHalt(cfg.stateDir);
   const brk = breaker.status();
   const statusFile = path.join(cfg.stateDir, "keeper_status.json");
   const eventsFile = path.join(cfg.stateDir, "events.jsonl");
-  const base = { schema: SCHEMA_VERSION, ts: nowMs, cycle, armed: false, dryRun: true, broadcastCapable: BROADCAST_CAPABLE, offlineSample: sample };
+  const base = {
+    schema: SCHEMA_VERSION,
+    ts: nowMs,
+    cycle,
+    armed: false,
+    dryRun: true,
+    broadcastCapable: BROADCAST_CAPABLE,
+    offlineSample: sample,
+    triggerSource: wsHead ? "ws_newHeads" : "http_poll",
+  };
 
   if (halt.halted || brk.tripped) {
     const reason = halt.halted ? `HALT: ${halt.reason}` : `BREAKER: ${brk.reasons.join(",")}`;
@@ -152,7 +628,34 @@ export async function runCycle(ctx) {
     return doc;
   }
 
-  const run = (name, fn, scfg) => fn({ cfg: scfg, rpc: sample ? null : rpcFor(name, scfg), nowMs, sample });
+  const effectiveAdvisoryPath = pgaAdvisoryPath ?? cfg.pgaAdvisoryPath ?? null;
+  const advisoryByChainId = new Map();
+  if (effectiveAdvisoryPath && !sample) {
+    const chainIds = new Set([cfg.firepit?.chainId, cfg.morpho?.chainId, cfg.euler?.chainId].filter((c) => Number.isSafeInteger(c) && c > 0));
+    for (const cid of chainIds) {
+      advisoryByChainId.set(cid, readPgaFeeAdvisory({ filePath: effectiveAdvisoryPath, chainId: cid, nowMs, fsImpl }));
+    }
+  }
+
+  const feeWeiForChain = (chainId) => {
+    const adv = advisoryByChainId.get(chainId);
+    if (adv && adv.ok && !adv.gasWar && adv.maxFeePerGasWei !== null && adv.maxFeePerGasWei > 0n) {
+      return adv.maxFeePerGasWei;
+    }
+    return null;
+  };
+
+  const run = (name, fn, scfg) => {
+    let rpc = sample ? null : rpcFor(name, scfg);
+    if (rpc && contextCache) {
+      rpc = contextCache.wrapRpc(rpc, {
+        chainId: scfg.chainId,
+        nowMs,
+        pgaFeeWei: feeWeiForChain(scfg.chainId),
+      });
+    }
+    return fn({ cfg: scfg, rpc, nowMs, sample, staticCache: contextCache?.staticMeta ?? null });
+  };
   const [firepit, morpho, euler] = await Promise.all([
     run("firepit", scanFirepit, cfg.firepit),
     run("morpho", scanMorpho, cfg.morpho),
@@ -168,8 +671,10 @@ export async function runCycle(ctx) {
     for (const plan of scan.plans) {
       const planChain = String(plan.chain || "ethereum").toLowerCase();
       const targetChain = planChain === "base" ? "base" : "ethereum";
+      const targetChainId = targetChain === "base" ? 8453 : 1;
       const gasUsed = 280_000n;
-      const gasPriceWei = targetChain === "base" ? 50_000_000n : 12n * NEXTGEN_GWEI;
+      const pgaGasPriceWei = feeWeiForChain(targetChainId);
+      const gasPriceWei = pgaGasPriceWei ?? (targetChain === "base" ? 50_000_000n : 12n * NEXTGEN_GWEI);
       const gasCostWei = gasUsed * gasPriceWei;
       const rawUsdMicro =
         typeof plan.expectedNetUsdMicro === "bigint" && plan.expectedNetUsdMicro > 0n
@@ -260,6 +765,23 @@ export async function runCycle(ctx) {
       stats: typeof accelerator.stats === "function" ? accelerator.stats() : null,
     };
   }
+  const pgaAdvisorySummary =
+    advisoryByChainId.size > 0
+      ? Object.fromEntries(
+          [...advisoryByChainId.entries()].map(([cid, adv]) => [
+            String(cid),
+            {
+              ok: adv.ok,
+              applied: Boolean(adv.ok && !adv.gasWar && adv.maxFeePerGasWei !== null && adv.maxFeePerGasWei > 0n),
+              reason: adv.reason ?? null,
+              gasWar: adv.gasWar ?? false,
+              decision: adv.decision ?? null,
+              maxFeePerGasWei: adv.maxFeePerGasWei ?? null,
+              maxPriorityFeePerGasWei: adv.maxPriorityFeePerGasWei ?? null,
+            },
+          ]),
+        )
+      : null;
   const doc = {
     ...base,
     halted: false,
@@ -268,6 +790,8 @@ export async function runCycle(ctx) {
     scanners,
     nextgenRevmMultiBuilder,
     alerts,
+    ...(pgaAdvisorySummary ? { pgaAdvisory: pgaAdvisorySummary } : {}),
+    ...(contextCache ? { contextCache: contextCache.stats() } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
   };
   atomicWriteFileSync(statusFile, safeJson(doc));
@@ -1162,12 +1686,30 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     say(`DRY RUN ONLY, armed=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`);
 
     const lastAlerts = new Map();
+    const contextCache = deps.contextCache ?? createHiddenEdgesContextCache({ staticMetaTtlMs: cfg.staticMetaTtlMs });
     let cycle = 0;
     let last = null;
     let failed = false;
+    let pendingWsHead = null;
+
     const runner = createCoalescedRunner(async () => {
       cycle++;
-      last = await runCycle({ cfg, now, cycle, sample: args.offlineSample, breaker, rpcFor, lastAlerts, say });
+      const wsHead = pendingWsHead;
+      pendingWsHead = null;
+      last = await runCycle({
+        cfg,
+        now,
+        cycle,
+        sample: args.offlineSample,
+        breaker,
+        rpcFor,
+        lastAlerts,
+        say,
+        contextCache,
+        wsHead,
+        pgaAdvisoryPath: deps.pgaAdvisoryPath ?? cfg.pgaAdvisoryPath,
+        fsImpl: deps.fsImpl ?? fs,
+      });
     }, { onError: (e) => {
       failed = true;
       say(`cycle error: ${errText(e)}`);
@@ -1178,18 +1720,72 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       if (failed || last === null) return 1;
       return last.halted ? 3 : 0;
     }
+
     let stop = false;
+    let wakeWait = null;
+    const triggerWake = () => {
+      if (wakeWait) {
+        const fn = wakeWait;
+        wakeWait = null;
+        fn();
+      }
+    };
+    const waitPollOrWake = (ms) => {
+      if (deps.sleep) return deps.sleep(ms);
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (wakeWait === finish) wakeWait = null;
+          resolve();
+        };
+        const timer = setTimeout(finish, ms);
+        wakeWait = finish;
+      });
+    };
+
     const onStop = () => {
       stop = true;
+      triggerWake();
     };
     process.once("SIGINT", onStop);
     process.once("SIGTERM", onStop);
-    while (!stop) {
-      runner.trigger();
-      await (deps.sleep ?? sleep)(args.pollMs);
-      if (deps.maxCycles && cycle >= deps.maxCycles) break;
+
+    let wsTrigger = null;
+    if (!args.offlineSample && cfg.wsUrls.length > 0) {
+      const primaryChainId = cfg.firepit?.chainId || cfg.morpho?.chainId || cfg.euler?.chainId || 1;
+      wsTrigger = createWsNewHeadsTrigger({
+        urls: cfg.wsUrls,
+        WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
+        env,
+        onHead: (h) => {
+          pendingWsHead = h;
+          contextCache.invalidateBlockState();
+          if (h.timestampS !== null) contextCache.seedWsHead(primaryChainId, h, now());
+          if (!stop) triggerWake();
+        },
+        onError: ({ endpoint, error }) => say(`ws newHeads warning (${endpoint}): ${error}`),
+      });
+      if (wsTrigger.active) {
+        say(`ws newHeads trigger active (${cfg.wsUrls.length} endpoint(s)); poll fallback=${args.pollMs}ms`);
+      }
     }
-    await runner.trigger();
+
+    try {
+      while (!stop) {
+        await runner.trigger();
+        if (deps.maxCycles && cycle >= deps.maxCycles) break;
+        if (stop) break;
+        if (pendingWsHead) continue;
+        await waitPollOrWake(args.pollMs);
+      }
+    } finally {
+      if (wsTrigger) wsTrigger.close();
+      process.removeListener("SIGINT", onStop);
+      process.removeListener("SIGTERM", onStop);
+    }
     return 0;
   } catch (e) {
     say(`refused: ${errText(e)}`);

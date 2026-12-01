@@ -66,17 +66,21 @@ import {
   clmmSwapOutWad,
   computeDepegBp,
   computePsmOutWad,
+  createCurveStableswapQuoteHook,
   evaluateCurveClmmArb,
   evaluateOpportunity,
   evaluatePsmDexArb,
+  mapWithConcurrency,
   scanStableDepegs,
 } from "../../psm_depeg_scanner.mjs";
 
 import {
   createCoalescedRunner,
+  createWsNewHeadsTrigger,
   main,
   parseArgs,
   runCycle,
+  validateWsUrl,
 } from "../../depeg_runner.mjs";
 
 function mkTempDir(prefix = "apex-stable-depeg-") {
@@ -857,6 +861,172 @@ describe("Unified Multi-Chain Runner (depeg_runner.mjs)", () => {
       assert.equal(doc.halted, true);
       assert.ok(doc.haltReason.includes("breaker tripped"));
       assert.ok(fs.existsSync(path.join(dir, "keeper_status.json")));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PR #8: Bounded Concurrent Hydration, WS newHeads & Rust N-API mc_curve_stableswap_quote Hook", () => {
+  it("mapWithConcurrency enforces concurrency ceiling while preserving exact input index order", async () => {
+    let active = 0;
+    let peak = 0;
+    const inputs = [10, 20, 30, 40, 50, 60, 70, 80];
+    const results = await mapWithConcurrency(inputs, 3, async (val, idx) => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, (inputs.length - idx) * 4));
+      active--;
+      return val * 2;
+    });
+    assert.deepEqual(results, inputs.map((x) => x * 2));
+    assert.equal(peak, 3);
+  });
+
+  it("scanStableDepegs hydrates on-chain opportunities concurrently with bounded Promise.all and memoizes per-chain EIP-1559 fees", async () => {
+    let feeCalls = 0;
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const nowMs = 1_795_737_600_000;
+    const blockTsHex = `0x${BigInt(Math.floor(nowMs / 1000)).toString(16)}`;
+    const mockRpc = {
+      async call(method, params) {
+        if (method === "eth_getBlockByNumber") {
+          feeCalls++;
+          return { number: "0x1500000", timestamp: blockTsHex, baseFeePerGas: "0x3b9aca00" };
+        }
+        if (method === "eth_maxPriorityFeePerGas") {
+          return "0x5f5e100";
+        }
+        if (method === "eth_call") {
+          inFlight++;
+          peakInFlight = Math.max(peakInFlight, inFlight);
+          await new Promise((r) => setTimeout(r, 20));
+          inFlight--;
+          // Return minimal revert so callMany fails closed gracefully while still proving concurrent hydration
+          throw new Error("simulated mock call");
+        }
+        return "0x1";
+      },
+    };
+    const opps = Array.from({ length: 6 }, (_, i) => ({
+      opportunityId: `eth-conc-pool-${i}`,
+      routeKind: "CURVE_CLMM_ARB",
+      chainName: "ethereum",
+      chainId: 1,
+      pair: "USDC/USDT",
+      tokenA: "USDC",
+      tokenB: "USDT",
+      onChain: true,
+      curve: { poolAddress: `0x${(i + 1).toString(16).padStart(40, "1")}`, coinCount: 2, decimals: [6, 6] },
+      clmm: { poolAddress: `0x${(i + 1).toString(16).padStart(40, "2")}`, decimalsA: 6, decimalsB: 6 },
+    }));
+    const res = await scanStableDepegs({
+      cfg: { hydrationConcurrency: 3 },
+      rpcByChain: new Map([["ethereum", mockRpc]]),
+      opportunities: opps,
+      nowMs,
+      sample: false,
+    });
+    assert.equal(res.results.length, 6);
+    assert.deepEqual(res.results.map((r) => r.opportunityId), opps.map((o) => o.opportunityId));
+    assert.equal(feeCalls, 1, "per-chain EIP-1559 fee read must be memoized across concurrent pool hydrations");
+    assert.ok(peakInFlight >= 2, `expected concurrent on-chain hydration, got peakInFlight=${peakInFlight}`);
+    assert.equal(res.summary.hydrationConcurrency, 3);
+  });
+
+  it("createCurveStableswapQuoteHook invokes Rust N-API mc_curve_stableswap_quote when provided and falls back cleanly to exact BigInt JS", () => {
+    const xp = [50_000_000n * WAD, 50_000_000n * WAD];
+    const amp = ampFromA(2000n);
+    const dx = 100_000n * WAD;
+    const expected = getDyDetailed(0, 1, dx, xp, amp, 1_000_000n, 20_000_000_000n);
+
+    // 1. Native addon happy path (tuple return matching Rust mc_curve_stableswap_quote)
+    let rustCalls = 0;
+    const fakeRust = {
+      mc_curve_stableswap_quote(amountIn, pool) {
+        rustCalls++;
+        assert.equal(amountIn, dx);
+        assert.equal(pool.coin_in, 0);
+        assert.equal(pool.coin_out, 1);
+        assert.equal(pool.a_precise, amp);
+        assert.equal(pool.fee_ppm, 100);
+        return [expected.dy, expected.feeAmount, Number(expected.dynamicFee1e10 / 10_000n), expected.D, 4, 5];
+      },
+    };
+    const hook = createCurveStableswapQuoteHook({ nativeAddon: fakeRust });
+    assert.equal(hook.rustAvailable, true);
+    const q = hook.quote({ idxIn: 0, idxOut: 1, dx, xp, amp, fee1e10: 1_000_000n, offpegFeeMultiplier: 20_000_000_000n });
+    assert.equal(q.engine, "rust_napi");
+    assert.equal(q.dy, expected.dy);
+    assert.equal(rustCalls, 1);
+    assert.equal(hook.stats().rustHits, 1);
+
+    // 2. Native addon throwing or returning malformed value falls back transparently to exact BigInt JS
+    const brokenHook = createCurveStableswapQuoteHook({
+      nativeAddon: {
+        mc_curve_stableswap_quote() {
+          throw new Error("rust panic");
+        },
+      },
+    });
+    const fb = brokenHook.quote({ idxIn: 0, idxOut: 1, dx, xp, amp, fee1e10: 1_000_000n, offpegFeeMultiplier: 20_000_000_000n });
+    assert.equal(fb.engine, "bigint_js_fallback");
+    assert.equal(fb.dy, expected.dy);
+    assert.equal(brokenHook.stats().rustErrors, 1);
+    assert.equal(brokenHook.stats().jsFallbacks, 1);
+
+    // 3. No addon configured uses exact BigInt JS cleanly
+    const jsOnly = createCurveStableswapQuoteHook({ env: {} });
+    assert.equal(jsOnly.rustAvailable, false);
+    const qJs = jsOnly.quote({ idxIn: 0, idxOut: 1, dx, xp, amp, fee1e10: 1_000_000n, offpegFeeMultiplier: 20_000_000_000n });
+    assert.equal(qJs.engine, "bigint_js_fallback");
+    assert.equal(qJs.dy, expected.dy);
+  });
+
+  it("WS newHeads trigger validates URLs, enforces STABLE_DEPEG_LIVE_ARMED=0, and wakes continuous runner early", async () => {
+    assert.throws(() => validateWsUrl("ws://remote.example.invalid/ws"), SafetyError);
+    assert.throws(() => createWsNewHeadsTrigger({ urls: ["wss://a.example.invalid"], env: { STABLE_DEPEG_LIVE_ARMED: "1" } }), SafetyError);
+
+    const sockets = [];
+    class FakeWs {
+      constructor(url) {
+        this.url = url;
+        this.sent = [];
+        this.closed = false;
+        this.listeners = new Map();
+        sockets.push(this);
+        queueMicrotask(() => this.emit("open", {}));
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      send(s) { this.sent.push(JSON.parse(s)); }
+      emit(type, ev) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
+      close() { this.closed = true; }
+    }
+
+    const dir = mkTempDir();
+    const out = makeBufStream();
+    try {
+      const t0 = Date.now();
+      const runP = main(["--poll-ms", "20000", "--state-dir", dir], {
+        env: { STABLE_DEPEG_LIVE_ARMED: "0", STABLE_DEPEG_WS_URLS: "wss://eth-ws.example.invalid/v2/WS_SECRET_TOKEN" },
+        loadDotenv: false,
+        stdout: out,
+        WebSocketImpl: FakeWs,
+        maxCycles: 2,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(sockets.length, 1);
+      assert.deepEqual(sockets[0].sent[0], { jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] });
+      sockets[0].emit("message", { data: JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { result: { number: "0x1555555" } } }) });
+      const code = await runP;
+      assert.equal(code, 0);
+      assert.ok(Date.now() - t0 < 5_000);
+      assert.equal(sockets[0].closed, true);
+      assert.ok(!out.lines.join("").includes("WS_SECRET_TOKEN"));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
