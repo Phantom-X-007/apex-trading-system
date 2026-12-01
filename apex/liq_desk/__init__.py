@@ -1,7 +1,14 @@
-"""APEX Liquidation & Oracle Desk (Track C — O2 + O4, Paper/Shadow Only).
+"""APEX Liquidation & Oracle Desk (Track C — O1–O4, Paper/Shadow Only).
 
-Exposes Hyperliquid public liquidation-cascade continuation (O2) and
-Mango/JELLY manipulation radar with immediate APEX self-defence (O4).
+Exposes:
+  - O1: Solana (Kamino/MarginFi/Save/Drift) & EVM (Aave/Morpho/Euler/Spark) flash-loan
+        liquidator shadow EV & latency-race scorer (`o1_liquidator_shadow.py`).
+  - O2: Hyperliquid public liquidation-cascade continuation (front-run magnet + ride chain
+        two registered trials; `cascade_and_radar.py`, `o2_o4_cascade_and_radar.py`).
+  - O3: Pyth/Chainlink deviation-threshold & heartbeat oracle-lag distribution and
+        no-mid-fill net fill edge analyzer (`o3_oracle_lag_analyzer.py`).
+  - O4: Mango/JELLY manipulation radar with immediate APEX self-defence veto
+        (`APEX_SELF_DEFENCE_NO_HOLD`).
 """
 from __future__ import annotations
 
@@ -32,31 +39,93 @@ from .cascade_and_radar import (
     verify_liq_desk_snapshot,
     weekend_fade_cascade_veto,
 )
+from .o1_liquidator_shadow import (
+    EVM_PROTOCOLS,
+    SOLANA_PROTOCOLS,
+    SUPPORTED_PROTOCOLS,
+    O1LiquidatorValidationError,
+    O1ShadowConfig,
+    ProtocolLiquidationSpec,
+    UnderwaterLoanCandidate,
+    build_offline_o1_sample_timeline,
+    compute_landing_win_probability,
+    evaluate_o1_liquidator_shadow_snapshot,
+    prove_o1_causality,
+    score_liquidation_candidate,
+    verify_o1_liquidator_shadow_snapshot,
+)
+from .o2_o4_cascade_and_radar import (
+    O2_REGISTERED_TRIAL_IDS,
+    evaluate_o2_o4_sealed_snapshot,
+    evaluate_o2_registered_trials,
+    verify_o2_o4_sealed_snapshot,
+)
+from .o3_oracle_lag_analyzer import (
+    PROTOCOL_TOS_DISCLOSURES,
+    VALID_FEED_KINDS,
+    O3AnalyzerConfig,
+    O3OracleLagValidationError,
+    OracleLagObservation,
+    build_offline_o3_sample_timeline,
+    evaluate_o3_oracle_lag_snapshot,
+    measure_oracle_lag_observation,
+    prove_o3_causality,
+    summarize_lag_distribution,
+    verify_o3_oracle_lag_snapshot,
+)
 
 __all__ = [
     "APEX_SELF_DEFENCE_NO_HOLD",
+    "EVM_PROTOCOLS",
     "EXECUTION_MODE",
     "LIVE_ORDER_CAPABLE",
+    "O2_REGISTERED_TRIAL_IDS",
     "PAPER_SHADOW_ONLY",
     "PROHIBITS_PRICE_PUSHING",
+    "PROTOCOL_TOS_DISCLOSURES",
     "SCHEMA",
+    "SOLANA_PROTOCOLS",
+    "SUPPORTED_PROTOCOLS",
+    "VALID_FEED_KINDS",
     "LiqDeskValidationError",
     "LiquidationCluster",
     "MarketMomentumSnapshot",
+    "O1LiquidatorValidationError",
+    "O1ShadowConfig",
     "O2CascadeConfig",
     "O2ControlEpisode",
+    "O3AnalyzerConfig",
+    "O3OracleLagValidationError",
     "O4RadarConfig",
+    "OracleLagObservation",
     "OracleSourceMarketState",
+    "ProtocolLiquidationSpec",
     "PublicLeveragedPosition",
+    "UnderwaterLoanCandidate",
     "build_hl_liquidation_map",
+    "build_offline_o1_sample_timeline",
+    "build_offline_o3_sample_timeline",
     "build_offline_sample_timeline",
     "causal_liq_desk_series",
+    "compute_landing_win_probability",
     "evaluate_front_run_magnet",
     "evaluate_liq_desk_snapshot",
+    "evaluate_o1_liquidator_shadow_snapshot",
+    "evaluate_o2_o4_sealed_snapshot",
     "evaluate_o2_random_level_control",
+    "evaluate_o2_registered_trials",
+    "evaluate_o3_oracle_lag_snapshot",
     "evaluate_o4_manipulation_radar",
     "evaluate_ride_chain",
+    "measure_oracle_lag_observation",
     "prove_causality",
+    "prove_o1_causality",
+    "prove_o3_causality",
+    "score_liquidation_candidate",
+    "summarize_lag_distribution",
     "verify_liq_desk_snapshot",
+    "verify_o1_liquidator_shadow_snapshot",
+    "verify_o2_o4_sealed_snapshot",
+    "verify_o3_oracle_lag_snapshot",
     "weekend_fade_cascade_veto",
 ]

@@ -30,12 +30,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import math
 import os
 from dataclasses import dataclass, field
+from decimal import Decimal, ROUND_HALF_EVEN
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -87,10 +89,16 @@ FIRM_SR_SD = 0.91                            # hl_edge.FIRM_SR_SD, the cross-tri
 PBO_SPLITS = 16
 
 ETF_NAMES = ("SPY", "QQQ", "EWJ", "GLD", "SLV", "CPER", "USO", "UNG", "FXE", "FXY")
+MT5_DEMO_NAMES = ("US500", "USTEC", "DE40", "XAUUSD", "XAGUSD", "EURUSD", "USDJPY", "GBPUSD")
+MT5_SIDE_BP = 3.5                            # IC Markets raw spread + commission per side in bp
+MT5_SWAP_ANNUAL = 0.045                      # Default long financing / swap rate (4.5%/yr)
+MT5_TRIPLE_SWAP_WEEKDAY = 2                  # Wednesday triple swap rollover (0=Mon..2=Wed)
+MT5_EXECUTION_MODE = "DEMO_ONLY_READ_ONLY_LIVE"
 LAB_COINS = ("ADA", "AVAX", "BNB", "BTC", "DOGE", "ETH", "LINK", "SOL", "SUI", "XRP",
              "LTC", "TRX", "XLM", "BCH", "DOT", "UNI", "AAVE", "NEAR", "ARB", "INJ")   # estate_shadow.LAB_COINS
 BAYES_LENGTHS = (30, 60, 120)
 MA50_N, MA50_COST_BP = 50, 4.5
+SCHEMA = "apex.roc_reset.v1"
 
 REPORTS = Path("reports")
 OPENED = REPORTS / "roc_reset_holdouts_opened.txt"
@@ -108,7 +116,8 @@ class Market:
 
 CRYPTO = Market("crypto", 365, 365, 183, ("2022-03-01", "2024-12-31"), ("2025-01-01", "2026-09-30"))
 ETF = Market("etf", 252, 252, 126, ("2007-01-03", "2018-12-31"), ("2019-01-01", "2026-09-30"))
-MARKETS = {"crypto": CRYPTO, "etf": ETF}
+MT5 = Market("mt5", 252, 252, 126, ("2015-01-02", "2023-12-31"), ("2024-01-01", "2026-09-30"))
+MARKETS = {"crypto": CRYPTO, "etf": ETF, "mt5": MT5}
 
 
 @dataclass(frozen=True)
@@ -679,7 +688,82 @@ def load_etf(root: Path = Path("data/etf_live"), names: Sequence[str] = ETF_NAME
     fund = pd.DataFrame(np.repeat((ETF_FUNDING * days.to_numpy() / 365.0)[:, None], len(names), axis=1), index=idx, columns=list(names))
     cost = pd.DataFrame(ETF_SIDE_BP, index=idx, columns=list(names))
     p = make_panel(O, Hh, Ll, C, C.notna(), cost, fund, ETF, fund_doubles=True)
-    p.extra["source"] = {"root": str(root), "names": list(names), "first": str(idx[0].date()), "last": str(idx[-1].date()), "bar_hygiene": hyg}
+    p.extra["source"] = {"root": str(root), "names": list(names), "first": str(idx[0].date()), "last": str(idx[-1].date()), "bar_hygiene": hyg,
+                         "cluster_80_standin_declared": True}
+    return p
+
+
+def build_mt5_demo_panel(
+    frames: Mapping[str, pd.DataFrame],
+    *,
+    swap_rates_annual: Optional[Mapping[str, float]] = None,
+    side_bp: float = MT5_SIDE_BP,
+    triple_swap_wednesday: bool = True,
+) -> Panel:
+    """Build an IC Markets MT5 demo-history Panel with broker spread+commission and swap/financing (pure)."""
+    if not frames:
+        raise ValueError("roc_reset: MT5 demo frames mapping must be non-empty")
+    if not math.isfinite(float(side_bp)) or float(side_bp) < 0:
+        raise ValueError("roc_reset: MT5 side_bp must be finite and non-negative")
+    cleaned: Dict[str, pd.DataFrame] = {}
+    for sym, df in sorted(frames.items()):
+        if not isinstance(df.index, pd.DatetimeIndex):
+            raise ValueError(f"roc_reset: MT5 symbol {sym} must have a DatetimeIndex")
+        d = df.sort_index()
+        if d.index.tz is not None:
+            d = d.copy()
+            d.index = d.index.tz_convert("UTC").tz_localize(None)
+        cleaned[sym] = d[~d.index.duplicated(keep="last")]
+    names = list(cleaned.keys())
+    idx = pd.DatetimeIndex(sorted(set().union(*[set(d.index) for d in cleaned.values()])))
+    g = lambda col: pd.DataFrame({n: cleaned[n][col] for n in names if col in cleaned[n]}).reindex(index=idx, columns=names)
+    vol = g("volume") if any("volume" in cleaned[n] for n in names) else None
+    O, Hh, Ll, C, hyg = clean_bars(g("open"), g("high"), g("low"), g("close"), vol)
+    swap_map = dict(swap_rates_annual or {})
+    wed_mult = np.where(idx.weekday == MT5_TRIPLE_SWAP_WEEKDAY, 3.0, 1.0) if triple_swap_wednesday else np.ones(len(idx))
+    day_frac = wed_mult / 365.0
+    fund_cols: Dict[str, np.ndarray] = {}
+    for sym in names:
+        ann = float(swap_map.get(sym, MT5_SWAP_ANNUAL))
+        if not math.isfinite(ann):
+            raise ValueError(f"roc_reset: non-finite swap rate for MT5 symbol {sym}")
+        fund_cols[sym] = ann * day_frac
+    fund = pd.DataFrame(fund_cols, index=idx, columns=names)
+    cost = pd.DataFrame(float(side_bp), index=idx, columns=names)
+    p = make_panel(O, Hh, Ll, C, C.notna(), cost, fund, MT5, fund_doubles=True)
+    p.extra["source"] = {
+        "venue": "ic_markets_mt5_demo",
+        "mt5_execution_mode": MT5_EXECUTION_MODE,
+        "names": names,
+        "first": str(idx[0].date()),
+        "last": str(idx[-1].date()),
+        "side_bp": float(side_bp),
+        "triple_swap_wednesday": bool(triple_swap_wednesday),
+        "bar_hygiene": hyg,
+    }
+    return p
+
+
+def load_mt5_demo(
+    root: Path = Path("data/mt5_demo"),
+    names: Sequence[str] = MT5_DEMO_NAMES,
+    swap_rates_annual: Optional[Mapping[str, float]] = None,
+) -> Panel:
+    """Read-only loader for IC Markets MT5 demo terminal daily exports (`<SYM>_D1.csv` or `<SYM>.parquet`)."""
+    frames: Dict[str, pd.DataFrame] = {}
+    for n in names:
+        csv_p = root / f"{n}_D1.csv"
+        pq_p = root / f"{n}.parquet"
+        if csv_p.is_file():
+            d = pd.read_csv(csv_p, parse_dates=["time"]).set_index("time").sort_index()
+            frames[n] = d[~d.index.duplicated(keep="last")]
+        elif pq_p.is_file():
+            d = pd.read_parquet(pq_p).sort_index()
+            frames[n] = d[~d.index.duplicated(keep="last")]
+    if not frames:
+        raise FileNotFoundError(f"no IC Markets MT5 demo history found under {root}")
+    p = build_mt5_demo_panel(frames, swap_rates_annual=swap_rates_annual)
+    p.extra["source"]["root"] = str(root)
     return p
 
 
@@ -732,12 +816,116 @@ def _clean(m: dict) -> dict:
     return {k: v for k, v in m.items() if not k.startswith("_")}
 
 
+def _to_decimal_safe(obj: Any) -> Any:
+    """Recursively convert floats to fixed-point decimal strings so sealed snapshots carry zero floats."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
+        return obj
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            return None
+        return format(obj.quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN), "f")
+    if isinstance(obj, (float, np.floating)):
+        v = float(obj)
+        if not math.isfinite(v):
+            return None
+        return format(Decimal(str(v)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN), "f")
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, Mapping):
+        return {str(k): _to_decimal_safe(v) for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(obj, (list, tuple)):
+        return [_to_decimal_safe(item) for item in obj]
+    return str(obj)
+
+
+def _has_raw_float(obj: Any) -> bool:
+    if isinstance(obj, float):
+        return True
+    if isinstance(obj, Mapping):
+        return any(_has_raw_float(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_has_raw_float(v) for v in obj)
+    return False
+
+
+def _snapshot_sha256(payload: Mapping[str, Any]) -> str:
+    body = {k: v for k, v in payload.items() if k not in {"snapshot_sha256", "content_sha256"}}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_roc_reset_sealed_snapshot(
+    books_report: Mapping[str, Any],
+    *,
+    as_of_iso: str,
+) -> dict[str, Any]:
+    """Seal a V1 roc_reset multi-universe report into a zero-float canonical SHA-256 snapshot."""
+    if not isinstance(as_of_iso, str) or not as_of_iso.strip():
+        raise ValueError("roc_reset: as_of_iso must be a non-empty ISO string")
+    doc: dict[str, Any] = _to_decimal_safe({
+        "schema": SCHEMA,
+        "study": NAME,
+        "registration": REGISTRATION,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+        "mt5_execution_mode": MT5_EXECUTION_MODE,
+        "as_of_iso": as_of_iso.strip(),
+        "supported_universes": ["crypto", "etf", "mt5"],
+        "books": dict(books_report),
+    })
+    digest = _snapshot_sha256(doc)
+    doc["snapshot_sha256"] = digest
+    doc["content_sha256"] = digest
+    return doc
+
+
+def verify_roc_reset_sealed_snapshot(doc: Any) -> bool:
+    """Verify V1 roc_reset sealed snapshot flags, zero raw floats, and SHA-256 digests."""
+    if not isinstance(doc, Mapping):
+        return False
+    if doc.get("schema") != SCHEMA:
+        return False
+    if (
+        doc.get("paper_shadow_only") is not True
+        or doc.get("live_order_capable") is not False
+        or doc.get("execution_mode") != EXECUTION_MODE
+    ):
+        return False
+    if _has_raw_float(doc):
+        return False
+    snap = doc.get("snapshot_sha256")
+    cont = doc.get("content_sha256")
+    if not isinstance(snap, str) or len(snap) != 64 or not isinstance(cont, str) or len(cont) != 64:
+        return False
+    expected = _snapshot_sha256(doc)
+    return hmac.compare_digest(snap, expected) and hmac.compare_digest(cont, expected)
+
+
 def run_market(which: str, open_holdout: bool = False, reports: Path = REPORTS, draws: int = CONTROL_DRAWS,
-               opened: Optional[Path] = None) -> dict:
+               opened: Optional[Path] = None, *, panel: Optional[Panel] = None,
+               reference_returns: Optional[Mapping[str, pd.Series]] = None) -> dict:
     m = MARKETS[which]
-    full = load_crypto() if which == "crypto" else load_etf()
+    if panel is not None:
+        full = panel
+    elif which == "crypto":
+        full = load_crypto()
+    elif which == "etf":
+        full = load_etf()
+    elif which == "mt5":
+        full = load_mt5_demo()
+    else:
+        raise ValueError(f"roc_reset: unknown universe {which!r}")
+    control_scheme = (
+        "cluster_80_spell_matched"
+        if which == "etf"
+        else ("mt5_demo_spell_matched" if which == "mt5" else "crypto_spell_matched")
+    )
     out: dict = {"book": which, "source": full.extra.get("source"), "periods": {"development": list(m.dev), "holdout": list(m.hold)},
-                 "holdout_status": "locked"}
+                 "holdout_status": "locked", "cluster_80_standin_declared": bool(which == "etf"),
+                 "control_scheme": control_scheme}
+    if which == "mt5":
+        out["mt5_execution_mode"] = MT5_EXECUTION_MODE
     trials = _trials()
     _, dev_hi = full.rows(*m.dev)
     dev_p = full.head(dev_hi)                                                   # nothing after development's last day exists
@@ -752,7 +940,9 @@ def run_market(which: str, open_holdout: bool = False, reports: Path = REPORTS, 
         return out
     dev = measure(dev_p, *m.dev, draws=draws, trials=trials)
     out["development"] = _clean(dev)
-    if which == "crypto":
+    if reference_returns is not None:
+        out["development"]["correlation"] = correlations(dev["_blend_series"], dict(reference_returns))
+    elif which == "crypto":
         refs: Dict[str, object] = {}
         for k, fn in (("ma50_trend", ma50_replay), ("bayes_band", bayes_band_replay)):
             try:
@@ -786,7 +976,7 @@ def run_market(which: str, open_holdout: bool = False, reports: Path = REPORTS, 
     return out
 
 
-def run(books: Sequence[str] = ("crypto", "etf"), open_holdout: bool = False, reports: Path = REPORTS, draws: int = CONTROL_DRAWS) -> dict:
+def run(books: Sequence[str] = ("crypto", "etf", "mt5"), open_holdout: bool = False, reports: Path = REPORTS, draws: int = CONTROL_DRAWS) -> dict:
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
     res = {"study": NAME, "registration": REGISTRATION, "ran": now.isoformat(timespec="seconds"), "paper_shadow_only": PAPER_SHADOW_ONLY,
            "rule": {"roc": ROC_N, "peak": PEAK_N, "ma": MA_N, "slope": SLOPE_N, "atr": ATR_N, "sigma_ref": round(SIGMA_REF, 6), "stop_roc": STOP_ROC,
@@ -808,14 +998,14 @@ def run(books: Sequence[str] = ("crypto", "etf"), open_holdout: bool = False, re
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("cmd", choices=["run", "proof"])
-    ap.add_argument("--book", choices=["crypto", "etf", "all"], default="all")
+    ap.add_argument("--book", choices=["crypto", "etf", "mt5", "all"], default="all")
     ap.add_argument("--open-holdout", action="store_true")
     ap.add_argument("--root", default=None, help="the APEX checkout whose data/ and reports/ to use (the PC's main checkout)")
     ap.add_argument("--draws", type=int, default=CONTROL_DRAWS)
     a = ap.parse_args(argv)
     if a.root:
         os.chdir(a.root)
-    books = ("crypto", "etf") if a.book == "all" else (a.book,)
+    books = ("crypto", "etf", "mt5") if a.book == "all" else (a.book,)
     if a.cmd == "proof":
         p = load_crypto()
         lo, hi = p.rows(*CRYPTO.dev)

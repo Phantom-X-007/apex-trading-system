@@ -32,6 +32,7 @@ __all__ = [
     "align_funding_to_bars",
     "build_crypto_session_masks",
     "build_s2_overnight_intraday_returns",
+    "build_session_desk_sealed_snapshot",
     "classify_us_equity_session",
     "compute_bar_returns",
     "compute_s1_prefix_sha256",
@@ -47,6 +48,7 @@ __all__ = [
     "run_s3_crypto_decomposition",
     "simulate_session_schedule",
     "verify_s2_prefix_causality",
+    "verify_session_desk_snapshot",
 ]
 
 

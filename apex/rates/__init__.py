@@ -39,6 +39,8 @@ __all__ = [
     "allocate_sleeve_financing",
     "annualize_basis_apr_pct",
     "annualize_funding_apr_pct",
+    "build_offline_sample_snapshot",
+    "build_rate_desk_full_sealed_snapshot",
     "build_usd_rate_map",
     "evaluate_box_stress_gate",
     "evaluate_deribit_box_vs_hl_funding",

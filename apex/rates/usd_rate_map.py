@@ -1118,7 +1118,9 @@ def build_usd_rate_map(
         "stress_gate": stress_gate.to_dict(),
         "rejected_inputs": rejected,
     }
-    payload["snapshot_sha256"] = _sha256_canonical(payload)
+    digest = _sha256_canonical(payload)
+    payload["snapshot_sha256"] = digest
+    payload["content_sha256"] = digest
     return payload
 
 
@@ -1129,9 +1131,102 @@ def verify_usd_rate_map_snapshot(snapshot: Mapping[str, Any]) -> bool:
     stored = snapshot.get("snapshot_sha256")
     if not isinstance(stored, str) or len(stored) != 64:
         return False
-    body = {k: v for k, v in snapshot.items() if k != "snapshot_sha256"}
+    content = snapshot.get("content_sha256")
+    if content is not None and (not isinstance(content, str) or len(content) != 64):
+        return False
+    body = {k: v for k, v in snapshot.items() if k not in {"snapshot_sha256", "content_sha256"}}
     expected = _sha256_canonical(body)
-    return hmac.compare_digest(stored, expected)
+    if not hmac.compare_digest(stored, expected):
+        return False
+    if content is not None and not hmac.compare_digest(content, expected):
+        return False
+    return True
+
+
+def build_rate_desk_full_sealed_snapshot(
+    *,
+    now_ms: int = 1_764_412_800_000,
+    rate_map: Mapping[str, Any] | None = None,
+    sleeve_requests: Sequence[SleeveFinancingRequest] | None = None,
+    rate_edge_min_pct: Decimal | int | str = RATE_EDGE_MIN_PCT,
+    extra_carry_exec_cost_pct: Decimal | int | str = Decimal("0"),
+    hl_funding_rate_1h: Decimal | int | str = Decimal("0.000020"),
+    deribit_box: BoxSpreadResult | None = None,
+) -> dict[str, Any]:
+    """Build a unified R1–R3 Rate Desk sealed snapshot with canonical content_sha256 & snapshot_sha256."""
+    rm = dict(build_offline_sample_snapshot(now_ms=now_ms) if rate_map is None else rate_map)
+    if not verify_usd_rate_map_snapshot(rm):
+        raise RateDeskValidationError("INVALID_RATE_MAP_SNAPSHOT", "rate_map failed snapshot SHA-256 verification")
+    arb = evaluate_rate_arbitrage(
+        rate_map=rm,
+        rate_edge_min_pct=rate_edge_min_pct,
+        extra_carry_exec_cost_pct=extra_carry_exec_cost_pct,
+    )
+    three_leg: dict[str, Any] | None = None
+    if deribit_box is not None:
+        three_leg = evaluate_deribit_box_vs_hl_funding(
+            deribit_box=deribit_box,
+            hl_funding_rate_1h=hl_funding_rate_1h,
+        ).to_dict()
+    else:
+        deribit_boxes = [b for b in rm.get("box_spreads", ()) if b.get("venue") == "deribit"]
+        if deribit_boxes:
+            b = deribit_boxes[0]
+            hl_apr = annualize_funding_apr_pct(hl_funding_rate_1h, interval_h=1)
+            box_borrow = Decimal(str(b["borrow_apr_simple_pct"]))
+            box_lend = Decimal(str(b["lend_apr_simple_pct"]))
+            hl_net = _q4(hl_apr - Decimal("0.50"))
+            arb_net = _q4(hl_net - box_borrow)
+            three_leg = {
+                "box_quote_id": b["quote_id"],
+                "deribit_box_borrow_apr_pct": str(box_borrow),
+                "deribit_box_lend_apr_pct": str(box_lend),
+                "hl_funding_apr_pct": str(hl_apr),
+                "hl_net_carry_apr_pct": str(hl_net),
+                "arb_net_edge_pct": str(arb_net),
+                "action": (
+                    "FLIP_LEND_VIA_BOX"
+                    if box_lend > hl_net and box_lend > _ZERO
+                    else ("OPEN_3LEG_ARB" if arb_net >= Decimal(str(rate_edge_min_pct)) else "HOLD_FLAT")
+                ),
+            }
+
+    borrow_ladder = rm.get("borrow_ladder") or ()
+    cheapest_borrow_apr = (
+        Decimal(str(borrow_ladder[0]["effective_borrow_apr_pct"]))
+        if borrow_ladder
+        else Decimal("5.00")
+    )
+    reqs = list(sleeve_requests) if sleeve_requests is not None else [
+        SleeveFinancingRequest(
+            sleeve_id="carry_sameday",
+            equity_usd=Decimal("100000"),
+            expected_carry_apr_pct=Decimal("14.50"),
+            requested_borrow_usd=Decimal("50000"),
+            is_proven=True,
+        ),
+    ]
+    financing = allocate_sleeve_financing(
+        sleeves=reqs,
+        box_borrow_apr_pct=cheapest_borrow_apr,
+        total_collateral_usd=Decimal("100000"),
+    )
+
+    out: dict[str, Any] = {
+        "schema": "apex.rate_desk_r1_r3.v1",
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+        "as_of_ms": rm["as_of_ms"],
+        "r1_usd_rate_map": rm,
+        "r2_rate_arbitrage": arb.to_dict(),
+        "r2_deribit_box_vs_hl_funding": three_leg,
+        "r3_sleeve_financing": financing.to_dict(),
+    }
+    digest = _sha256_canonical(out)
+    out["snapshot_sha256"] = digest
+    out["content_sha256"] = digest
+    return out
 
 
 # --------------------------------------------------------------------------- R2 Rate Arbitrage
