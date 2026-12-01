@@ -1412,13 +1412,13 @@ def test_lookup_first_a_sent_that_is_not_a_file_refuses_openings_and_lets_closes
 def test_lookup_first_a_locked_sent_refuses_openings_and_lets_closes_go(monkeypatch):
     v = lookup_venue(monkeypatch)
     assert v.submit(btc("0xc3")).ok
-    read = Path.read_text
+    read = Path.open
 
-    def locked(self, *a, **k):                                             # another program holds the file (Windows sharing)
-        if Path(self) == M.SENT:
+    def locked(self, mode="r", *a, **k):                                   # another program holds the file (Windows sharing): any read of
+        if Path(self) == M.SENT and "r" in mode:                           # it fails at the open, whole read or the kept index's tail read
             raise PermissionError(13, "The process cannot access the file because it is being used by another process")
-        return read(self, *a, **k)
-    monkeypatch.setattr(Path, "read_text", locked)
+        return read(self, mode, *a, **k)
+    monkeypatch.setattr(Path, "open", locked)
     f = v.submit(eth("0xc4"))
     assert not f.ok and "SENT unreadable: PermissionError" in f.error and f.error.startswith("unresolved order on ETH")
     assert v.submit(btc("0xc5", side=-1, reduce=True)).ok

@@ -53,7 +53,7 @@ Worst case is gas. Atomic invariants revert any trade that does not profit; the 
 
 ## Track 2: funded Hyperliquid mainnet account
 
-Pilot size is `$30,000` (`cap_usd` in `state/mainnet/config.json`; code ceiling `HARD_CAP_USD = $250,000`; stops default `max_dd 10 %`, `max_day 3 %`).
+The first live step is the owner-approved **initial TCA validation pilot at `$5,000`-`$10,000`** (`cap_usd` in `state/mainnet/config.json`; the fresh-install default is `$5,000`; code ceiling `HARD_CAP_USD = $250,000`; stops default `max_dd 10 %`, `max_day 3 %`). It proves live fills, fees and slippage against the paper twin at a size where a mistake is cheap, before the ladder in 2.3 steps to `$30,000`, `$60,000` and `$100,000`.
 
 ### 2.1 Twenty-one switch sign-off
 
@@ -91,25 +91,26 @@ Rows marked ON are what the drills require; the rest are the owner's reviewed ca
 2. **Windows clock sync.** Settings, Time and language, Sync now (or `w32tm /resync`). The `clock` readiness item must agree with Hyperliquid's; skew corrupts the foreign-fill watermark and the day stop.
 3. **Wallet and agent.** On `app.hyperliquid.xyz`: unified account, then More, API, generate an API wallet and approve it. The API wallet can place and cancel only; never put the main wallet key anywhere. Exactly one approved agent.
 4. **Launcher.** Copy `scripts/mainnet_run.ps1.template` to `state/mainnet/run.ps1`; set `HL_MAINNET_ADDRESS` and `HL_MAINNET_AGENT_KEY` (agent key only). The file stays on this PC, never in git. Keep the window open: closing it stops the loop (positions stay; exchange stops keep resting).
-5. **Config.** In Control Center, Go live: both addresses, `cap_usd = 30000`, `exch_stops` on. Never raise past the owner-approved cap.
+5. **Config.** In Control Center, Go live: both addresses, `cap_usd` between `5000` and `10000` (the TCA pilot), `exch_stops` on. Never raise past the owner-approved cap. Leave `mainnet_batch_orders`, `carry_sameday` and `pilot_renorm` off unless the owner has decided them (2.5).
 6. **Fresh dry run (< 24 h).** `python -m apex.live.mainnet --dry-run`, or Dry run in Go live. It simulates and sends nothing. The `dry_run` item goes red after 24 h; repeat it.
 7. **Readiness all green.** `python -m apex.live.mainnet --check` and `python -m apex.ops_go_live --json`: gate 10 stays `WARN` until the owner signs.
 8. **DR gate.** Section 0, all eight PASS.
-9. **Arm (owner types it).** In the app: `ARM MAINNET $30,000`. `state/mainnet/ARMED` records who and when. Then `APEX Mainnet.bat` (`python -m apex.live.mainnet --loop`).
+9. **Arm (owner types it).** In the app: `ARM MAINNET $<cap>`, for example `ARM MAINNET $5,000`. `state/mainnet/ARMED` records who and when. Then `APEX Mainnet.bat` (`python -m apex.live.mainnet --loop`).
 10. **First 24 h.** Watch the first full pass, confirm exchange stops are resting for every position, confirm `HALT` and `FLATTEN` are clear and `risk.json` is untripped.
 
 ### 2.3 Capital scaling (owner approves each step)
 
-Proposed ladder; each step needs the owner's explicit approval naming the new `cap_usd`. Nothing above `$250,000`.
+Each step needs the owner's explicit approval naming the new `cap_usd`. Nothing above `$250,000`. A cap change disarms; the owner arms again at the new figure.
 
 | Step | `cap_usd` | Earn it with |
 |---|---|---|
-| Pilot | $30,000 | everything above |
-| Tier 2 | $60,000 | 7 clean days: no HALT/FLATTEN trip, ledger verifies, live fills within the TCA tolerance of paper, exchange stops reconciled |
+| TCA pilot | $5,000-$10,000 | everything above. Run it for at least 7 days and 2 full weekends of the fade |
+| Pilot | $30,000 | TCA pilot clean: no HALT/FLATTEN trip, ledger verifies, every order reconciled (no open SENT record older than a pass), live slippage and fees within the TCA tolerance of `pilot_twin`, exchange stops resting and reconciled, S01 decided (2.5) |
+| Tier 2 | $60,000 | 7 clean days at $30,000 on the same terms |
 | Tier 3 | $100,000 | 14 more clean days, DR1-DR8 re-run and PASS on the new numbers, a rehearsed FLATTEN |
 | Tier 4 | up to $250,000 | owner decision with the multi-venue and counterparty plan (`docs/GO_LIVE_READINESS_PLAYBOOK.md`) |
 
-Before each step: re-run the drills with the new equity, take a fresh dry run, and type the new arm phrase (`ARM MAINNET $<new cap>`). Do not raise the cap during a trip, a HALT or a stale clock.
+Before each step: re-run the drills with the new equity, take a fresh dry run, and type the new arm phrase (`ARM MAINNET $<new cap>`). Do not raise the cap during a trip, a HALT or a stale clock. The book's shape does not change with the cap (`MAX_COIN 5 %`, `MAX_GROSS 2x` are shares of equity), so the S01 reading at `$5,000` is the reading at `$100,000`.
 
 ### 2.4 Emergency procedures
 
@@ -124,6 +125,27 @@ Before each step: re-run the drills with the new equity, take a fresh dry run, a
 | Tripped stop | Do not clear it to resume. Find the cause, then the owner decides | Trips are sticky, including a trip found only in `risk.json.bak` |
 
 HALT and FLATTEN are file flags the owner can create by hand even if the app is down. Never delete `HALT` or a trip to "see if it works".
+
+### 2.5 Owner switches for latency, S01 and carry_sameday (all OFF by default)
+
+Each is a JSON `true` in `state/mainnet/config.json` (anything else, the string `"true"` included, is off). Settable through `set_config` (true/false only) like the other config switches. None of them changes `MAX_COIN`, `MAX_GROSS`, `MARGIN_MAX`, `max_dd`, `max_day` or `HARD_CAP_USD`.
+
+Always on, no switch (behaviour unchanged, only faster): the loop keeps one guarded exchange object for its process (markets read once an hour instead of every 5 minutes; rebuilt for another key, after a failed pass, and checked against the key and ccxt at every pass); the account read makes its five `/info` reads at once; `lookup_first` keeps the parse of `sent_cloids.jsonl` and reads only the lines appended since (the file is still fsync'd before every order).
+
+| Switch | Off (default) | On |
+|---|---|---|
+| `mainnet_batch_orders` | every order is its own signed action | a pass's orders go in signed actions of up to 40 (one order a market each). Every per-order check still runs first; reductions go first in actions of their own; HALT and the arm record are checked again just before signing; a lost answer is looked up by client id, never resent blind; an opening whose batch provably never landed waits for the next pass, a reduction goes again on its own |
+| `pilot_renorm` | S01: each carry leg over 5 % is clipped to 5 % (the book turns equal weight) | the carry multiplier is lowered until the largest carry leg sits at 5 %, so the signal keeps its shape; every leg is at or under its clipped size, gross is lower |
+| `carry_sameday` | the day-late carry signal (`hl_core_targets.json`) | the `stack` and `stack_core` runners read `state/fund/hl_shadow/hl_core_sameday_targets.json` (same format) while it holds finite weights no older than 48 h; otherwise the day-late file stays in use. `stack_combo` has no same-day file and is unchanged |
+
+**S01: why 27 of 32 carry legs clip.** `stack_core` carries 3x and `stack_exec.stack_targets` doubles the file's weights (the file holds half the capital in carry), so a leg of about 1.6 % in the file is about 9.4 % of equity against the 5 % per-coin cap (`MAX_COIN`). The risk officer clips each such leg to 5 % before the 2x gross scale, so 27 of 32 legs end at the same size: an equal-weight book, not the carry signal's shape, and not what `pilot_twin` was shaped on. The cap itself is not the problem and stays: at the 20 % exchange stop one coin costs at most 1 % of equity. The owner picks one, before the $30,000 step:
+
+1. Keep the clip (default). The book is equal weight at about 1.6x gross. Accept the shape divergence and verify `pilot_twin` parity at the TCA pilot.
+2. Turn on `pilot_renorm`. The book keeps the signal's shape at lower gross (the largest leg at 5 %, the rest in proportion). `--check` then shows `pilot_clipping_audit` with `clip_mode: "renorm"`, `clipped_count: 0` and the scale it uses.
+
+Either way `python -m apex.live.mainnet --check` shows the reading (`pilot_clipping_audit`: status, clipped count, `clip_mode`, scale, targets file) and the carry signal in use (`carry_signal`). Neither line blocks arming.
+
+**carry_sameday on the Tokyo VPS.** Switch it on only after the Phase-A coverage gate reads `READY_FOR_OWNER_LIVE_SWITCH` (`apex/carry_sameday_and_glide_study.py`) and the same-day targets file is being written there. Check `carry_signal.sameday` is `true` in `--check` after the next hourly write; if the file goes stale or missing, the book falls back to the day-late signal by itself and `carry_signal.detail` says why. Take a fresh dry run after switching it.
 
 ## After the launch
 

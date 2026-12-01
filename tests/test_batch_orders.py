@@ -364,14 +364,20 @@ def test_a_venue_whose_switch_cannot_be_read_goes_one_by_one(tmp_path):
     assert v.calls == [("one", "BTC"), ("one", "ETH")]
 
 
-def test_no_mainnet_or_paper_venue_batches_whatever_the_flag_file_says(tmp_path):
+def test_no_mainnet_or_paper_venue_batches_whatever_the_flag_file_says(tmp_path, monkeypatch):
+    from types import SimpleNamespace
     from apex.live import mainnet as M
     from apex.live import stack_exec as se
+    monkeypatch.chdir(tmp_path)                                                # no state/mainnet/config.json: the defaults
     E.BATCH_FILE.write_text("", encoding="utf-8")
-    for cls in (M.MainnetVenue, PaperVenue, se.FundedPaperVenue):
+    for cls in (PaperVenue, se.FundedPaperVenue):
         assert cls.batches is E.Venue.batches and cls.submit_many is E.Venue.submit_many
+    # Mainnet batches only behind its own config switch (mainnet_batch_orders, off by default; tests/test_mainnet_latency_pilot.py),
+    # never because of the testnet's flag file.
+    assert M.DEFAULTS["mainnet_batch_orders"] is False and M.MainnetVenue.batches(SimpleNamespace(dry=False)) is False
     assert E.Venue.batches(object()) is False
-    assert "BATCH" not in open(M.__file__, encoding="utf-8").read()            # the mainnet path never reads the testnet's switch
+    src = open(M.__file__, encoding="utf-8").read()
+    assert "BATCH_FILE" not in src and "batch_on" not in src                   # the mainnet path never reads the testnet's switch
     assert 'BATCH_FILE = Path("state/testnet/BATCH")' in open(E.__file__, encoding="utf-8").read() and tn.REFUSED == "REFUSED"
 
 
