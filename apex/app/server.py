@@ -107,7 +107,16 @@ LICENSED_KEEP = {
                      "venue_fee_verified", "honest_banner", "underlying", "spot", "as_of_ms", "as_of_utc", "surface_grid", "term_structure",
                      "static_arbitrage", "safety_invariants"),
 }
+# Inside those, default deny too: the public USD rate quotes only (never the desk's borrowing / lending policy, leverage, cost model or
+# rate-arb gate), and the options page's own no-order flags only (never the tail hedge's funding allocation).
+_LICENSED_RATE_MAP_KEEP = ("status", "feed_backed", "cheapest_borrow_venue", "cheapest_borrow_instrument", "cheapest_borrow_apr_pct",
+                           "highest_yield_venue", "highest_yield_instrument", "highest_yield_apr_pct", "as_of_ms")
+_LICENSED_RATE_ROW_KEEP = ("rank", "category", "venue", "instrument", "tenor", "mid_apr_pct", "borrow_apr_pct", "lend_carry_apr_pct",
+                           "available_liquidity_usd", "is_offshore")
+_LICENSED_SAFETY_KEEP = ("paper_shadow_only", "live_order_capable", "no_mid_fills", "zero_network_io")
 _STATE_PATH = re.compile(r"(?<![\w-])state[\\/][^\s\"'<>|,;]*")
+_ABS_PATH = re.compile(r"(?:\b[A-Za-z]:[\\/]|\\\\[\w.$-]+\\|(?<![\w.:/~-])/(?:home|Users|root|var|tmp|opt|etc|usr|mnt|srv|private|Volumes|Library|media)/)"
+                       r"[^\s\"'<>|,;]*")      # any other absolute path on a PC or server: a Windows drive, a share, a Unix home or system folder
 
 
 def mask_addresses(o):
@@ -170,14 +179,36 @@ def _roots() -> tuple:
     return tuple(dict.fromkeys([str(D.ROOT), str(D.ROOT).replace("\\", "/"), str(D.ROOT).replace("/", "\\")]))
 
 
-def _strip_state_paths(o):
+def _scrub_licensed_str(s: str, roots: tuple) -> str:
+    for r in roots:
+        if r and r in s:
+            s = s.replace(r, "<apex>")
+    s = _ABS_PATH.sub("<path>", _STATE_PATH.sub("<state>", s))
+    return _ADDR.sub(lambda m: m.group(0)[:6] + "…" + m.group(0)[-4:], s)
+
+
+def _scrub_licensed(o, roots: tuple):
+    """Every string, dict keys included: full addresses shortened; the checkout folder, state/ paths and any other absolute path masked."""
     if isinstance(o, str):
-        return _STATE_PATH.sub("<state>", o)
+        return _scrub_licensed_str(o, roots)
     if isinstance(o, dict):
-        return {k: _strip_state_paths(v) for k, v in o.items()}
+        return {(_scrub_licensed_str(k, roots) if isinstance(k, str) else k): _scrub_licensed(v, roots) for k, v in o.items()}
     if isinstance(o, (list, tuple)):
-        return [_strip_state_paths(v) for v in o]
+        return [_scrub_licensed(v, roots) for v in o]
     return o
+
+
+def _finite_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _public_rate_map(rm):
+    """The public USD rate quotes of a rate map (_LICENSED_RATE_MAP_KEEP, _LICENSED_RATE_ROW_KEEP), or None."""
+    if not isinstance(rm, dict):
+        return None
+    rows = rm.get("rows") if isinstance(rm.get("rows"), list) else []
+    return {**{k: rm[k] for k in _LICENSED_RATE_MAP_KEEP if k in rm},
+            "rows": [{k: r[k] for k in _LICENSED_RATE_ROW_KEEP if k in r} for r in rows if isinstance(r, dict)]}
 
 
 def _rate_map(o: dict):
@@ -199,28 +230,41 @@ def for_licensed(path: str, obj):
     if isinstance(src, dict):
         keep = LICENSED_KEEP.get(path)
         out = {k: v for k, v in src.items() if keep is None or k in keep}
-        if path in ("/api/overview", "/api/apex2") and _rate_map(src) is not None:
-            out["usd_rate_map"] = _rate_map(src)
+        rm = _public_rate_map(_rate_map(src)) if path in ("/api/overview", "/api/apex2") else None
+        if rm is not None:
+            out["usd_rate_map"] = rm
         out = _drop_keys(out, LICENSED_DROP_KEYS)
-        if path == "/api/stream":                              # mainnet prices of the public top-volume coins only: no testnet, no held coin
+        if path == "/api/stream":                              # the public mainnet market of the top-volume coins: no testnet, no held coin
             top = [c for c in (src.get("top") or []) if isinstance(c, str)]
+            mn = lambda k: (src.get(k) if isinstance(src.get(k), dict) else {}).get("mainnet")
             for k in ("mids", "ctx"):
-                mn = src.get(k).get("mainnet") if isinstance(src.get(k), dict) else None
-                out[k] = {"mainnet": {c: mn[c] for c in top if c in mn} if isinstance(mn, dict) else {}}
+                out[k] = {"mainnet": {c: mn(k)[c] for c in top if c in mn(k)} if isinstance(mn(k), dict) else {}}
+            for k in ("mids_at", "ctx_at"):                    # when they were read: the page's LIVE / NO PRICES pill (live.js)
+                out[k] = {"mainnet": mn(k) if _finite_num(mn(k)) else None}
+            nxt = (src.get("clock") if isinstance(src.get("clock"), dict) else {}).get("funding_next_ms")
+            out["clock"] = {"funding_next_ms": nxt if _finite_num(nxt) else None}      # not the PC's own pass schedule
+        if path == "/api/options" and isinstance(out.get("safety_invariants"), dict):
+            out["safety_invariants"] = {k: v for k, v in out["safety_invariants"].items() if k in _LICENSED_SAFETY_KEEP}
         if path == "/api/overview":
             out["version"] = VERSION
         out["edition"] = "terminal"
     else:
         out = _drop_keys(src, LICENSED_DROP_KEYS)
-    return _strip_state_paths(_mask_root_paths(mask_addresses(out), _roots()))
+    return _scrub_licensed(out, _roots())
 
 
-def _licensed_link(tok: str) -> bool:
-    """A team link the owner issued for the APEX TERMINAL licence: its viewers.json record says role "licensed" or edition "terminal"."""
+def _link_role(tok: str, owner: str):
+    """'owner', 'viewer', 'licensed' or None, from ONE read of viewers.json (as remote.role, constant-time): a licensed link revoked
+    between two reads can never come back as a plain team link. Licensed: the record says role "licensed" or edition "terminal"."""
+    if not tok:
+        return None
+    if hmac.compare_digest(tok.encode(), owner.encode()):
+        return "owner"
     for v in R.viewers():
         if hmac.compare_digest(tok.encode(), str(v.get("token", "")).encode()):
-            return str(v.get("role") or "").strip().lower() == "licensed" or str(v.get("edition") or "").strip().lower() == "terminal"
-    return False
+            lic = str(v.get("role") or "").strip().lower() == "licensed" or str(v.get("edition") or "").strip().lower() == "terminal"
+            return "licensed" if lic else "viewer"
+    return None
 
 
 def for_viewer(path: str, obj):
@@ -761,8 +805,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _role(self, tok: str):
         """'owner', 'viewer', 'licensed' (a team link issued for the APEX TERMINAL licence) or None."""
-        r = R.role(tok, self.server.token)
-        return "licensed" if r == "viewer" and _licensed_link(tok) else r
+        return _link_role(tok, self.server.token)
 
     def _terminal_edition_requested(self, q: dict) -> bool:
         """The request asks for the APEX TERMINAL projection (?edition=terminal or X-APEX-Edition: terminal): a downgrade, never more."""
@@ -1002,13 +1045,15 @@ class Handler(BaseHTTPRequestHandler):
                         res = A2.cockpit(D.ROOT, role=hrole)
                 else:
                     res = fn(q)
+                if terminal and url.path == "/api/apex2" and isinstance(res, dict) and _rate_map(res) is None:
+                    res = {**res, "usd_rate_map": _rate_map(D.intel_summary_snapshot())}  # the overview's source: the licensee's rate map
                 return self._json(200, res if hrole == "owner" else view(url.path, res))
             except KeyError as e:
-                return self._json(404, {"error": str(e).strip("'\"")})
+                return self._json(404, {"error": "not found" if terminal else str(e).strip("'\"")})
             except Exception as e:
                 D.note_error(f"GET {url.path}", e)
                 if hrole != "owner":                         # a view-only link learns that it failed, not where in the code or why
-                    return self._json(500, {"error": f"server error ({type(e).__name__})"})
+                    return self._json(500, {"error": "server error" if terminal else f"server error ({type(e).__name__})"})
                 tb = traceback.format_exc(limit=4)
                 return self._json(500, {"error": D.redact(f"{type(e).__name__}: {e}"), "trace": D.redact(tb)})
         return self._send(404, b"not found", "text/plain")
