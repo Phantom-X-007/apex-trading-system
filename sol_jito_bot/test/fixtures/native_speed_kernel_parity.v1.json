@@ -1,0 +1,2277 @@
+{
+ "schema": "apex.sol_jito.native_speed_kernel_parity.v1",
+ "source": "apex/core_bridge.py Python twins (APEX_RUST_CORE=0), generated 2026-12-01",
+ "note": "Integers are decimal strings; keys are the Python bridge argument names (snake_case).",
+ "speed_stack_contract": "speed_stack/2;MAX_TOP10_BPS=3000;MAX_DEV_HOLD_BPS=2000;MAX_BUNDLER_BPS=1000;MIN_LIQUIDITY_USD_CENTS=100000;MAX_TAX_BPS=500;BPS_DENOM=10000;FAIL_MINT_AUTHORITY_LIVE=1;FAIL_FREEZE_AUTHORITY_LIVE=2;FAIL_LP_UNSECURED=4;FAIL_TOP10_CONCENTRATION=8;FAIL_DEV_HOLD=16;FAIL_BUNDLER_SHARE=32;FAIL_LIQUIDITY_LOW=64;FAIL_TAX_HIGH=128;FAIL_HONEYPOT=256;FAIL_WASH=512;FAIL_INVALID_INPUT=2147483648;JITO_EV_INVALID=-170141183460469231731687303715884105728;MAX_SIG_FIGS=36;MAX_PRICE_DECIMALS=8",
+ "solana_amm_contract": "solana_amm/1;Q64_SHIFT=64;MIN_SQRT_PRICE_X64=4295048016;MAX_SQRT_PRICE_X64=79226673521066979257578248091;CLMM_FEE_DENOM=1000000;DLMM_FEE_PRECISION=1000000000;DLMM_MAX_FEE_RATE=100000000;DLMM_BASIS_POINT_MAX=10000;DLMM_VARIABLE_FEE_SCALE=100000000000;TRANSFER_FEE_BPS_DENOM=10000;FLASH_REFERRAL_BPS_DENOM=10000;MAX_TICKS=1024;MAX_BINS=1024;MIN_HOPS=2;MAX_HOPS=4;GOLDEN_NUM=618033988749;GOLDEN_DEN=1000000000000;SEARCH_BRUTE_WIDTH=4;CLOSED_FORM_Q=32",
+ "cpmm": [
+  {
+   "args": {
+    "amount_in": "0",
+    "reserve_in": "10000",
+    "reserve_out": "10000",
+    "fee_num": "30",
+    "fee_den": "10000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "0",
+    "fee": "0",
+    "amount_out": "0",
+    "amount_out_net": "0"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1",
+    "reserve_in": "10000",
+    "reserve_out": "10000",
+    "fee_num": "30",
+    "fee_den": "10000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1",
+    "fee": "1",
+    "amount_out": "0",
+    "amount_out_net": "0"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "reserve_in": "10000",
+    "reserve_out": "10000",
+    "fee_num": "30",
+    "fee_den": "10000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "fee": "3",
+    "amount_out": "906",
+    "amount_out_net": "906"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "123456",
+    "reserve_in": "10000",
+    "reserve_out": "10000",
+    "fee_num": "30",
+    "fee_den": "10000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "123456",
+    "fee": "371",
+    "amount_out": "9248",
+    "amount_out_net": "9248"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000000000",
+    "reserve_in": "10000",
+    "reserve_out": "10000",
+    "fee_num": "30",
+    "fee_den": "10000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000000000",
+    "fee": "3000000",
+    "amount_out": "9999",
+    "amount_out_net": "9999"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "reserve_in": "10000",
+    "reserve_out": "10000",
+    "fee_num": "30",
+    "fee_den": "10000",
+    "fee_on_output": true
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "fee": "3",
+    "amount_out": "906",
+    "amount_out_net": "906"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "reserve_in": "10000",
+    "reserve_out": "10000",
+    "fee_num": "30",
+    "fee_den": "10000",
+    "transfer_fee_in_bps": "100",
+    "transfer_fee_in_max": "5",
+    "transfer_fee_out_bps": "100",
+    "transfer_fee_out_max": "1000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "995",
+    "fee": "3",
+    "amount_out": "902",
+    "amount_out_net": "892"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "18446744073709551615",
+    "reserve_in": "18446744073709551615",
+    "reserve_out": "18446744073709551615",
+    "fee_num": "1",
+    "fee_den": "2"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "18446744073709551615",
+    "fee": "9223372036854775808",
+    "amount_out": "6148914691236517204",
+    "amount_out_net": "6148914691236517204"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000000000000",
+    "reserve_in": "3000000000000000",
+    "reserve_out": "700000000000000",
+    "fee_num": "25",
+    "fee_den": "10000",
+    "fee_on_output": true,
+    "transfer_fee_out_bps": "37",
+    "transfer_fee_out_max": "1000000000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000000000000",
+    "fee": "583138954",
+    "amount_out": "232672442518",
+    "amount_out_net": "231811554480"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "reserve_in": "0",
+    "reserve_out": "10",
+    "fee_num": "30",
+    "fee_den": "10000"
+   },
+   "ok": false,
+   "error": "zero liquidity where input remains"
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "reserve_in": "10",
+    "reserve_out": "10",
+    "fee_num": "10",
+    "fee_den": "10"
+   },
+   "ok": false,
+   "error": "the pool fee must be below 100 % (fee_num < fee_den)"
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "reserve_in": "10000",
+    "reserve_out": "10000",
+    "fee_num": "30",
+    "fee_den": "10000",
+    "transfer_fee_in_bps": "10001"
+   },
+   "ok": false,
+   "error": "a transfer fee above 100 %"
+  }
+ ],
+ "clmm": [
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "18446744073709551616",
+    "ticks": [],
+    "a_to_b": false,
+    "fee_ppm": "0",
+    "sqrt_price_limit_x64": "79226673521066979257578248091"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "amount_in_used": "1000",
+    "fee": "0",
+    "amount_out": "999",
+    "amount_out_net": "999",
+    "sqrt_price_end_x64": "18446744073709552616",
+    "liquidity_end": "18446744073709551616",
+    "ticks_crossed": "0",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "18446744073709551616",
+    "ticks": [],
+    "a_to_b": true,
+    "fee_ppm": "0",
+    "sqrt_price_limit_x64": "4295048016"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "amount_in_used": "1000",
+    "fee": "0",
+    "amount_out": "999",
+    "amount_out_net": "999",
+    "sqrt_price_end_x64": "18446744073709550617",
+    "liquidity_end": "18446744073709551616",
+    "ticks_crossed": "0",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "18446744073709551616",
+    "ticks": [],
+    "a_to_b": false,
+    "fee_ppm": "3000",
+    "sqrt_price_limit_x64": "79226673521066979257578248091"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "amount_in_used": "1000",
+    "fee": "3",
+    "amount_out": "996",
+    "amount_out_net": "996",
+    "sqrt_price_end_x64": "18446744073709552613",
+    "liquidity_end": "18446744073709551616",
+    "ticks_crossed": "0",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "18446744073709551616",
+    "ticks": [
+     [
+      "18446744073709552116",
+      "18446744073709551616"
+     ]
+    ],
+    "a_to_b": false,
+    "fee_ppm": "0",
+    "sqrt_price_limit_x64": "79226673521066979257578248091"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "amount_in_used": "1000",
+    "fee": "0",
+    "amount_out": "998",
+    "amount_out_net": "998",
+    "sqrt_price_end_x64": "18446744073709552366",
+    "liquidity_end": "36893488147419103232",
+    "ticks_crossed": "1",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "36893488147419103232",
+    "ticks": [
+     [
+      "18446744073709551616",
+      "18446744073709551616"
+     ]
+    ],
+    "a_to_b": true,
+    "fee_ppm": "0",
+    "sqrt_price_limit_x64": "4295048016"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "amount_in_used": "1000",
+    "fee": "0",
+    "amount_out": "999",
+    "amount_out_net": "999",
+    "sqrt_price_end_x64": "18446744073709550617",
+    "liquidity_end": "18446744073709551616",
+    "ticks_crossed": "1",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "18446744073709551616",
+    "ticks": [
+     [
+      "18446744073709552116",
+      "0"
+     ]
+    ],
+    "a_to_b": false,
+    "fee_ppm": "0",
+    "sqrt_price_limit_x64": "79226673521066979257578248091",
+    "segment_fee_ppm": [
+     "0",
+     "3000"
+    ]
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "amount_in_used": "1000",
+    "fee": "2",
+    "amount_out": "996",
+    "amount_out_net": "996",
+    "sqrt_price_end_x64": "18446744073709552614",
+    "liquidity_end": "18446744073709551616",
+    "ticks_crossed": "1",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "18446744073709551616",
+    "ticks": [],
+    "a_to_b": false,
+    "fee_ppm": "0",
+    "sqrt_price_limit_x64": "79226673521066979257578248091",
+    "transfer_fee_in_bps": "50",
+    "transfer_fee_out_bps": "10000",
+    "transfer_fee_out_max": "9"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "995",
+    "amount_in_used": "995",
+    "fee": "0",
+    "amount_out": "994",
+    "amount_out_net": "985",
+    "sqrt_price_end_x64": "18446744073709552611",
+    "liquidity_end": "18446744073709551616",
+    "ticks_crossed": "0",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "18446744073709551616",
+    "ticks": [
+     [
+      "18446744073709551716",
+      "-18446744073709551616"
+     ],
+     [
+      "18446744073709551816",
+      "18446744073709551616"
+     ]
+    ],
+    "a_to_b": false,
+    "fee_ppm": "0",
+    "sqrt_price_limit_x64": "79226673521066979257578248091"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "amount_in_used": "1000",
+    "fee": "0",
+    "amount_out": "998",
+    "amount_out_net": "998",
+    "sqrt_price_end_x64": "18446744073709552716",
+    "liquidity_end": "18446744073709551616",
+    "ticks_crossed": "2",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "18446744073709551616",
+    "ticks": [
+     [
+      "18446744073709551516",
+      "18446744073709551616"
+     ],
+     [
+      "18446744073709551416",
+      "-18446744073709551616"
+     ]
+    ],
+    "a_to_b": true,
+    "fee_ppm": "0",
+    "sqrt_price_limit_x64": "4295048016"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "amount_in_used": "1000",
+    "fee": "0",
+    "amount_out": "998",
+    "amount_out_net": "998",
+    "sqrt_price_end_x64": "18446744073709550518",
+    "liquidity_end": "18446744073709551616",
+    "ticks_crossed": "2",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "5000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "0",
+    "ticks": [
+     [
+      "18446744073709551716",
+      "18446744073709551616"
+     ]
+    ],
+    "a_to_b": false,
+    "fee_ppm": "3000",
+    "sqrt_price_limit_x64": "79226673521066979257578248091"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "5000",
+    "amount_in_used": "5000",
+    "fee": "15",
+    "amount_out": "4984",
+    "amount_out_net": "4984",
+    "sqrt_price_end_x64": "18446744073709556701",
+    "liquidity_end": "18446744073709551616",
+    "ticks_crossed": "1",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "5000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "0",
+    "ticks": [
+     [
+      "18446744073709551516",
+      "-18446744073709551616"
+     ]
+    ],
+    "a_to_b": true,
+    "fee_ppm": "3000",
+    "sqrt_price_limit_x64": "4295048016"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "5000",
+    "amount_in_used": "5000",
+    "fee": "15",
+    "amount_out": "4984",
+    "amount_out_net": "4984",
+    "sqrt_price_end_x64": "18446744073709546532",
+    "liquidity_end": "18446744073709551616",
+    "ticks_crossed": "1",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "0",
+    "ticks": [
+     [
+      "18446744073709551716",
+      "5"
+     ]
+    ],
+    "a_to_b": false,
+    "fee_ppm": "0",
+    "sqrt_price_limit_x64": "18446744073709551716"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "amount_in_used": "0",
+    "fee": "0",
+    "amount_out": "0",
+    "amount_out_net": "0",
+    "sqrt_price_end_x64": "18446744073709551716",
+    "liquidity_end": "5",
+    "ticks_crossed": "1",
+    "exhausted": true
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "18446744073709551616",
+    "ticks": [],
+    "a_to_b": false,
+    "fee_ppm": "0",
+    "sqrt_price_limit_x64": "18446744073709551716"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "amount_in_used": "100",
+    "fee": "0",
+    "amount_out": "99",
+    "amount_out_net": "99",
+    "sqrt_price_end_x64": "18446744073709551716",
+    "liquidity_end": "18446744073709551616",
+    "ticks_crossed": "0",
+    "exhausted": true
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000000000000",
+    "sqrt_price_x64": "27670116110564327424",
+    "liquidity": "1000000000000000000",
+    "ticks": [
+     [
+      "27669116110564327424",
+      "100000000000000000"
+     ],
+     [
+      "27668116110564327424",
+      "-50000000000000000"
+     ]
+    ],
+    "a_to_b": true,
+    "fee_ppm": "500",
+    "sqrt_price_limit_x64": "4295048016"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000000000000",
+    "amount_in_used": "1000000000000",
+    "fee": "500000000",
+    "amount_out": "2248871628379",
+    "amount_out_net": "2248871628379",
+    "sqrt_price_end_x64": "27670074626204944087",
+    "liquidity_end": "1000000000000000000",
+    "ticks_crossed": "0",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000000000000",
+    "sqrt_price_x64": "27670116110564327424",
+    "liquidity": "1000000000000000000",
+    "ticks": [
+     [
+      "27671116110564327424",
+      "100000000000000000"
+     ],
+     [
+      "27672116110564327424",
+      "-50000000000000000"
+     ]
+    ],
+    "a_to_b": false,
+    "fee_ppm": "2500",
+    "sqrt_price_limit_x64": "79226673521066979257578248091",
+    "segment_fee_ppm": [
+     "2500",
+     "3000",
+     "100"
+    ]
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000000000000",
+    "amount_in_used": "1000000000000",
+    "fee": "2500000000",
+    "amount_out": "443333038516",
+    "amount_out_net": "443333038516",
+    "sqrt_price_end_x64": "27670134511191540949",
+    "liquidity_end": "1000000000000000000",
+    "ticks_crossed": "0",
+    "exhausted": false
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "0",
+    "ticks": [],
+    "a_to_b": false,
+    "fee_ppm": "0",
+    "sqrt_price_limit_x64": "79226673521066979257578248091"
+   },
+   "ok": false,
+   "error": "zero liquidity where input remains"
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "18446744073709551616",
+    "ticks": [
+     [
+      "18446744073709551626",
+      "-18446744073709551616"
+     ]
+    ],
+    "a_to_b": false,
+    "fee_ppm": "0",
+    "sqrt_price_limit_x64": "79226673521066979257578248091"
+   },
+   "ok": false,
+   "error": "zero liquidity where input remains"
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "sqrt_price_x64": "18446744073709551616",
+    "liquidity": "18446744073709551616",
+    "ticks": [],
+    "a_to_b": false,
+    "fee_ppm": "1000000",
+    "sqrt_price_limit_x64": "79226673521066979257578248091"
+   },
+   "ok": false,
+   "error": "fee_ppm must be below 1,000,000"
+  }
+ ],
+ "dlmm": [
+  {
+   "args": {
+    "amount_in": "100",
+    "active_id": "0",
+    "bin_step": "1",
+    "bins": [
+     [
+      "0",
+      "18446744073709551616",
+      "0",
+      "1000"
+     ]
+    ],
+    "swap_for_y": true,
+    "clock_unix_ts": "1000",
+    "base_factor": "10000",
+    "filter_period": "30",
+    "decay_period": "600",
+    "reduction_factor": "5000",
+    "variable_fee_control": "0",
+    "max_volatility_accumulator": "350000",
+    "volatility_accumulator": "0",
+    "volatility_reference": "0",
+    "index_reference": "0",
+    "last_update_timestamp": "1000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "100",
+    "amount_in_used": "100",
+    "fee": "1",
+    "amount_out": "99",
+    "amount_out_net": "99",
+    "active_id_end": "0",
+    "bins_used": "1",
+    "exhausted": false,
+    "volatility_accumulator_end": "0"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "2000",
+    "active_id": "0",
+    "bin_step": "1",
+    "bins": [
+     [
+      "0",
+      "18446744073709551616",
+      "0",
+      "1000"
+     ]
+    ],
+    "swap_for_y": true,
+    "clock_unix_ts": "1000",
+    "base_factor": "10000",
+    "filter_period": "30",
+    "decay_period": "600",
+    "reduction_factor": "5000",
+    "variable_fee_control": "0",
+    "max_volatility_accumulator": "350000",
+    "volatility_accumulator": "0",
+    "volatility_reference": "0",
+    "index_reference": "0",
+    "last_update_timestamp": "1000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "2000",
+    "amount_in_used": "1001",
+    "fee": "1",
+    "amount_out": "1000",
+    "amount_out_net": "1000",
+    "active_id_end": "0",
+    "bins_used": "1",
+    "exhausted": true,
+    "volatility_accumulator_end": "0"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "2000",
+    "active_id": "0",
+    "bin_step": "1",
+    "bins": [
+     [
+      "0",
+      "18446744073709551616",
+      "0",
+      "1000"
+     ],
+     [
+      "-1",
+      "9223372036854775808",
+      "0",
+      "1000"
+     ]
+    ],
+    "swap_for_y": true,
+    "clock_unix_ts": "1000",
+    "base_factor": "10000",
+    "filter_period": "30",
+    "decay_period": "600",
+    "reduction_factor": "5000",
+    "variable_fee_control": "0",
+    "max_volatility_accumulator": "350000",
+    "volatility_accumulator": "0",
+    "volatility_reference": "0",
+    "index_reference": "0",
+    "last_update_timestamp": "1000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "2000",
+    "amount_in_used": "2000",
+    "fee": "2",
+    "amount_out": "1499",
+    "amount_out_net": "1499",
+    "active_id_end": "-1",
+    "bins_used": "2",
+    "exhausted": false,
+    "volatility_accumulator_end": "10000"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000",
+    "active_id": "0",
+    "bin_step": "1",
+    "bins": [
+     [
+      "0",
+      "36893488147419103232",
+      "1000",
+      "0"
+     ]
+    ],
+    "swap_for_y": false,
+    "clock_unix_ts": "1000",
+    "base_factor": "0",
+    "filter_period": "30",
+    "decay_period": "600",
+    "reduction_factor": "5000",
+    "variable_fee_control": "0",
+    "max_volatility_accumulator": "350000",
+    "volatility_accumulator": "0",
+    "volatility_reference": "0",
+    "index_reference": "0",
+    "last_update_timestamp": "1000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000",
+    "amount_in_used": "1000",
+    "fee": "0",
+    "amount_out": "500",
+    "amount_out_net": "500",
+    "active_id_end": "0",
+    "bins_used": "1",
+    "exhausted": false,
+    "volatility_accumulator_end": "0"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "50",
+    "active_id": "0",
+    "bin_step": "1",
+    "bins": [
+     [
+      "0",
+      "18446744073709551616",
+      "1000",
+      "0"
+     ],
+     [
+      "-1",
+      "9223372036854775808",
+      "0",
+      "100"
+     ]
+    ],
+    "swap_for_y": true,
+    "clock_unix_ts": "1000",
+    "base_factor": "0",
+    "filter_period": "30",
+    "decay_period": "600",
+    "reduction_factor": "5000",
+    "variable_fee_control": "0",
+    "max_volatility_accumulator": "350000",
+    "volatility_accumulator": "0",
+    "volatility_reference": "0",
+    "index_reference": "0",
+    "last_update_timestamp": "1000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "50",
+    "amount_in_used": "50",
+    "fee": "0",
+    "amount_out": "25",
+    "amount_out_net": "25",
+    "active_id_end": "-1",
+    "bins_used": "1",
+    "exhausted": false,
+    "volatility_accumulator_end": "10000"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000000",
+    "active_id": "0",
+    "bin_step": "1",
+    "bins": [
+     [
+      "0",
+      "18446744073709551616",
+      "0",
+      "1000000"
+     ]
+    ],
+    "swap_for_y": true,
+    "clock_unix_ts": "1029",
+    "base_factor": "10000",
+    "filter_period": "30",
+    "decay_period": "600",
+    "reduction_factor": "5000",
+    "variable_fee_control": "40000",
+    "max_volatility_accumulator": "350000",
+    "volatility_accumulator": "0",
+    "volatility_reference": "0",
+    "index_reference": "3",
+    "last_update_timestamp": "1000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000000",
+    "amount_in_used": "1000000",
+    "fee": "101",
+    "amount_out": "999899",
+    "amount_out_net": "999899",
+    "active_id_end": "0",
+    "bins_used": "1",
+    "exhausted": false,
+    "volatility_accumulator_end": "30000"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "1000000",
+    "active_id": "0",
+    "bin_step": "1",
+    "bins": [
+     [
+      "0",
+      "18446744073709551616",
+      "0",
+      "1000000"
+     ]
+    ],
+    "swap_for_y": true,
+    "clock_unix_ts": "1030",
+    "base_factor": "10000",
+    "filter_period": "30",
+    "decay_period": "600",
+    "reduction_factor": "5000",
+    "variable_fee_control": "40000",
+    "max_volatility_accumulator": "350000",
+    "volatility_accumulator": "0",
+    "volatility_reference": "0",
+    "index_reference": "3",
+    "last_update_timestamp": "1000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "1000000",
+    "amount_in_used": "1000000",
+    "fee": "100",
+    "amount_out": "999900",
+    "amount_out_net": "999900",
+    "active_id_end": "0",
+    "bins_used": "1",
+    "exhausted": false,
+    "volatility_accumulator_end": "0"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "10",
+    "active_id": "-2",
+    "bin_step": "1",
+    "bins": [
+     [
+      "-2",
+      "18446744073709551616",
+      "0",
+      "1000"
+     ]
+    ],
+    "swap_for_y": true,
+    "clock_unix_ts": "1100",
+    "base_factor": "10000",
+    "filter_period": "30",
+    "decay_period": "600",
+    "reduction_factor": "5000",
+    "variable_fee_control": "0",
+    "max_volatility_accumulator": "350000",
+    "volatility_accumulator": "20000",
+    "volatility_reference": "0",
+    "index_reference": "0",
+    "last_update_timestamp": "1000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "10",
+    "amount_in_used": "10",
+    "fee": "1",
+    "amount_out": "9",
+    "amount_out_net": "9",
+    "active_id_end": "-2",
+    "bins_used": "1",
+    "exhausted": false,
+    "volatility_accumulator_end": "10000"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "10",
+    "active_id": "-2",
+    "bin_step": "1",
+    "bins": [
+     [
+      "-2",
+      "18446744073709551616",
+      "0",
+      "1000"
+     ]
+    ],
+    "swap_for_y": true,
+    "clock_unix_ts": "1600",
+    "base_factor": "10000",
+    "filter_period": "30",
+    "decay_period": "600",
+    "reduction_factor": "5000",
+    "variable_fee_control": "0",
+    "max_volatility_accumulator": "350000",
+    "volatility_accumulator": "20000",
+    "volatility_reference": "0",
+    "index_reference": "0",
+    "last_update_timestamp": "1000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "10",
+    "amount_in_used": "10",
+    "fee": "1",
+    "amount_out": "9",
+    "amount_out_net": "9",
+    "active_id_end": "-2",
+    "bins_used": "1",
+    "exhausted": false,
+    "volatility_accumulator_end": "0"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "7000000000",
+    "active_id": "5",
+    "bin_step": "25",
+    "bins": [
+     [
+      "5",
+      "55340232221128654848",
+      "0",
+      "1000000000"
+     ],
+     [
+      "4",
+      "36893488147419103232",
+      "0",
+      "2000000000"
+     ],
+     [
+      "2",
+      "18446744073709551616",
+      "0",
+      "4000000000"
+     ]
+    ],
+    "swap_for_y": true,
+    "clock_unix_ts": "5000",
+    "base_factor": "10000",
+    "filter_period": "30",
+    "decay_period": "600",
+    "reduction_factor": "5000",
+    "variable_fee_control": "12000",
+    "max_volatility_accumulator": "350000",
+    "volatility_accumulator": "8000",
+    "volatility_reference": "0",
+    "index_reference": "9",
+    "last_update_timestamp": "1000",
+    "transfer_fee_in_bps": "20",
+    "transfer_fee_in_max": "1000000"
+   },
+   "ok": true,
+   "out": {
+    "amount_in_pool": "6999000000",
+    "amount_in_used": "5346978997",
+    "fee": "13645663",
+    "amount_out": "7000000000",
+    "amount_out_net": "7000000000",
+    "active_id_end": "2",
+    "bins_used": "3",
+    "exhausted": true,
+    "volatility_accumulator_end": "30000"
+   }
+  },
+  {
+   "args": {
+    "amount_in": "10",
+    "active_id": "0",
+    "bin_step": "1",
+    "bins": [
+     [
+      "0",
+      "18446744073709551616",
+      "0",
+      "1000"
+     ]
+    ],
+    "swap_for_y": true,
+    "clock_unix_ts": "999",
+    "base_factor": "10000",
+    "filter_period": "30",
+    "decay_period": "600",
+    "reduction_factor": "5000",
+    "variable_fee_control": "0",
+    "max_volatility_accumulator": "350000",
+    "volatility_accumulator": "0",
+    "volatility_reference": "0",
+    "index_reference": "0",
+    "last_update_timestamp": "1000"
+   },
+   "ok": false,
+   "error": "the clock is before the pool's last update"
+  },
+  {
+   "args": {
+    "amount_in": "10",
+    "active_id": "0",
+    "bin_step": "1",
+    "bins": [
+     [
+      "0",
+      "18446744073709551616",
+      "0",
+      "1000"
+     ],
+     [
+      "1",
+      "9223372036854775808",
+      "0",
+      "1"
+     ]
+    ],
+    "swap_for_y": true,
+    "clock_unix_ts": "1000",
+    "base_factor": "10000",
+    "filter_period": "30",
+    "decay_period": "600",
+    "reduction_factor": "5000",
+    "variable_fee_control": "0",
+    "max_volatility_accumulator": "350000",
+    "volatility_accumulator": "0",
+    "volatility_reference": "0",
+    "index_reference": "0",
+    "last_update_timestamp": "1000"
+   },
+   "ok": false,
+   "error": "bins must run strictly in the swap's direction from the active bin"
+  }
+ ],
+ "prescreen": [
+  {
+   "args": {
+    "hops": [
+     [
+      "18631211514446647132",
+      "25",
+      "10000"
+     ],
+     [
+      "18446744073709551616",
+      "25",
+      "10000"
+     ]
+    ]
+   },
+   "ok": true,
+   "out": {
+    "passed": true,
+    "product_q64": "18538171901946379187"
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     [
+      "18446744073709551616",
+      "30",
+      "10000"
+     ],
+     [
+      "18446744073709551616",
+      "30",
+      "10000"
+     ]
+    ]
+   },
+   "ok": true,
+   "out": {
+    "passed": false,
+    "product_q64": "18336229629963957692"
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     [
+      "18446744073709551616",
+      "0",
+      "1"
+     ],
+     [
+      "18446744073709551616",
+      "0",
+      "1"
+     ]
+    ]
+   },
+   "ok": true,
+   "out": {
+    "passed": false,
+    "product_q64": "18446744073709551616"
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     [
+      "18446744073709551617",
+      "0",
+      "1"
+     ],
+     [
+      "18446744073709551616",
+      "0",
+      "1"
+     ]
+    ]
+   },
+   "ok": true,
+   "out": {
+    "passed": true,
+    "product_q64": "18446744073709551617"
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     [
+      "18446744073709551616",
+      "0",
+      "1"
+     ],
+     [
+      "18446744073709551616",
+      "0",
+      "1"
+     ],
+     [
+      "18446744073709551616",
+      "0",
+      "1"
+     ],
+     [
+      "18446744073709551616",
+      "0",
+      "1"
+     ]
+    ]
+   },
+   "ok": true,
+   "out": {
+    "passed": false,
+    "product_q64": "18446744073709551616"
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     [
+      "55340232221128654848",
+      "30",
+      "10000"
+     ],
+     [
+      "9223372036854775808",
+      "25",
+      "10000"
+     ],
+     [
+      "12912720851596686131",
+      "4",
+      "10000"
+     ]
+    ]
+   },
+   "ok": true,
+   "out": {
+    "passed": true,
+    "product_q64": "19254991519839545422"
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     [
+      "18446744073709551616",
+      "0",
+      "1"
+     ]
+    ]
+   },
+   "ok": false,
+   "error": "a cycle has 2 to 4 hops"
+  },
+  {
+   "args": {
+    "hops": [
+     [
+      "0",
+      "0",
+      "1"
+     ],
+     [
+      "18446744073709551616",
+      "0",
+      "1"
+     ]
+    ]
+   },
+   "ok": false,
+   "error": "a hop price must be positive"
+  },
+  {
+   "args": {
+    "hops": [
+     [
+      "18446744073709551616",
+      "1",
+      "1"
+     ],
+     [
+      "18446744073709551616",
+      "0",
+      "1"
+     ]
+    ]
+   },
+   "ok": false,
+   "error": "a hop fee must be below 100 % (fee_num < fee_den)"
+  },
+  {
+   "args": {
+    "hops": [
+     [
+      "340282366920938463463374607431768211455",
+      "0",
+      "1"
+     ],
+     [
+      "340282366920938463463374607431768211455",
+      "0",
+      "1"
+     ]
+    ]
+   },
+   "ok": false,
+   "error": "overflow: a value does not fit its integer type"
+  }
+ ],
+ "borrow": [
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "0",
+    "flash_fee_den": "1",
+    "borrow_max": "1000000000"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "0",
+    "amount_out": "0",
+    "flash_fee": "0",
+    "profit": "0",
+    "evaluations": "47",
+    "closed_form_borrow": "0",
+    "profitable": false
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "1000000000"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "0",
+    "amount_out": "0",
+    "flash_fee": "0",
+    "profit": "0",
+    "evaluations": "47",
+    "closed_form_borrow": "0",
+    "profitable": false
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "1",
+    "flash_fee_den": "1000000",
+    "borrow_max": "1",
+    "borrow_min": "1"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "1",
+    "amount_out": "0",
+    "flash_fee": "1",
+    "profit": "-2",
+    "evaluations": "2",
+    "closed_form_borrow": "1",
+    "profitable": false
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "1000000000",
+    "flash_referral_bps": "2500"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "0",
+    "amount_out": "0",
+    "flash_fee": "0",
+    "profit": "0",
+    "evaluations": "47",
+    "closed_form_borrow": "0",
+    "profitable": false
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "4000000000000000000",
+      "reserve_out": "6000000000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "6000000000000000000",
+      "reserve_out": "4800000000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "18446744073709551615"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "185123867342227579",
+    "amount_out": "202377061865546694",
+    "flash_fee": "166611480608005",
+    "profit": "17086583042711110",
+    "evaluations": "97",
+    "closed_form_borrow": "185123867907907157",
+    "profitable": true
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "4000000000000000000",
+      "reserve_out": "6000000000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "6000000000000000000",
+      "reserve_out": "4800000000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "18446744073709551615",
+    "borrow_min": "6148914691236517205"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "6148914691236517205",
+    "amount_out": "1807029969737209685",
+    "flash_fee": "5534023222112866",
+    "profit": "-4347418744721420386",
+    "evaluations": "96",
+    "closed_form_borrow": "6148914691236517205",
+    "profitable": false
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "4000000000000000000",
+      "reserve_out": "6000000000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "6000000000000000000",
+      "reserve_out": "4800000000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "1000000000000"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "1000000000000",
+    "amount_out": "1194006905232",
+    "flash_fee": "900000000",
+    "profit": "193106905232",
+    "evaluations": "61",
+    "closed_form_borrow": "1000000000000",
+    "profitable": true
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "4000000000000000000",
+      "reserve_out": "6000000000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "6000000000000000000",
+      "reserve_out": "4800000000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "1000000000000",
+    "borrow_min": "333333333333"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "1000000000000",
+    "amount_out": "1194006905232",
+    "flash_fee": "900000000",
+    "profit": "193106905232",
+    "evaluations": "61",
+    "closed_form_borrow": "1000000000000",
+    "profitable": true
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "4000000000000000000",
+      "reserve_out": "6000000000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "6000000000000000000",
+      "reserve_out": "4800000000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "7"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "4",
+    "amount_out": "2",
+    "flash_fee": "1",
+    "profit": "-3",
+    "evaluations": "8",
+    "closed_form_borrow": "7",
+    "profitable": false
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "4000000000000000000",
+      "reserve_out": "6000000000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "6000000000000000000",
+      "reserve_out": "4800000000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "7",
+    "borrow_min": "2"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "2",
+    "amount_out": "0",
+    "flash_fee": "1",
+    "profit": "-3",
+    "evaluations": "7",
+    "closed_form_borrow": "7",
+    "profitable": false
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "2000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "550000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "18446744073709551615"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "15302277491",
+    "amount_out": "16016252975",
+    "flash_fee": "13772050",
+    "profit": "700203434",
+    "evaluations": "96",
+    "closed_form_borrow": "15302483092",
+    "profitable": true
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "2000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "550000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "18446744073709551615",
+    "borrow_min": "6148914691236517205"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "6148914691236517205",
+    "amount_out": "366360581058",
+    "flash_fee": "5534023222112866",
+    "profit": "-6154448348098049013",
+    "evaluations": "96",
+    "closed_form_borrow": "6148914691236517205",
+    "profitable": false
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "2000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "550000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "1000000000000"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "15302483092",
+    "amount_out": "16016458761",
+    "flash_fee": "13772235",
+    "profit": "700203434",
+    "evaluations": "61",
+    "closed_form_borrow": "15302483092",
+    "profitable": true
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "2000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "550000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "1000000000000",
+    "borrow_min": "333333333333"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "333333333333",
+    "amount_out": "182798261380",
+    "flash_fee": "300000000",
+    "profit": "-150835071953",
+    "evaluations": "61",
+    "closed_form_borrow": "333333333333",
+    "profitable": false
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "2000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "550000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "7"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "0",
+    "amount_out": "0",
+    "flash_fee": "0",
+    "profit": "0",
+    "evaluations": "8",
+    "closed_form_borrow": "7",
+    "profitable": false
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "2000000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "550000000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "7",
+    "borrow_min": "2"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "2",
+    "amount_out": "0",
+    "flash_fee": "1",
+    "profit": "-3",
+    "evaluations": "7",
+    "closed_form_borrow": "7",
+    "profitable": false
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1200000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "clmm",
+      "sqrt_price_x64": "18446744073709551616",
+      "liquidity": "18446744073709",
+      "ticks": [
+       [
+        "18428297329635842065",
+        "0"
+       ]
+      ],
+      "a_to_b": true,
+      "fee_ppm": "500",
+      "sqrt_price_limit_x64": "4295048016"
+     },
+     {
+      "kind": "dlmm",
+      "active_id": "0",
+      "bin_step": "1",
+      "bins": [
+       [
+        "0",
+        "18446744073709551616",
+        "0",
+        "300000"
+       ],
+       [
+        "-1",
+        "18262276632972456100",
+        "0",
+        "300000"
+       ]
+      ],
+      "swap_for_y": true,
+      "clock_unix_ts": "1000",
+      "base_factor": "10000",
+      "filter_period": "30",
+      "decay_period": "600",
+      "reduction_factor": "5000",
+      "variable_fee_control": "0",
+      "max_volatility_accumulator": "350000",
+      "volatility_accumulator": "0",
+      "volatility_reference": "0",
+      "index_reference": "0",
+      "last_update_timestamp": "1000"
+     }
+    ],
+    "flash_fee_num": "9",
+    "flash_fee_den": "10000",
+    "borrow_max": "6000"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "5988",
+    "amount_out": "7119",
+    "flash_fee": "6",
+    "profit": "1125",
+    "evaluations": "21",
+    "closed_form_borrow": null,
+    "profitable": true
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "1000000000000000",
+      "fee_num": "0",
+      "fee_den": "1",
+      "transfer_fee_in_bps": "1"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "1000000000000",
+      "fee_num": "0",
+      "fee_den": "1"
+     }
+    ],
+    "flash_fee_num": "0",
+    "flash_fee_den": "1",
+    "borrow_max": "6"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "6",
+    "amount_out": "4998",
+    "flash_fee": "0",
+    "profit": "4992",
+    "evaluations": "7",
+    "closed_form_borrow": null,
+    "profitable": true
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "1000000000000000",
+      "fee_num": "0",
+      "fee_den": "1",
+      "transfer_fee_in_bps": "1"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "1000000000000",
+      "fee_num": "0",
+      "fee_den": "1"
+     }
+    ],
+    "flash_fee_num": "0",
+    "flash_fee_den": "1",
+    "borrow_max": "8"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "8",
+    "amount_out": "6998",
+    "flash_fee": "0",
+    "profit": "6990",
+    "evaluations": "7",
+    "closed_form_borrow": null,
+    "profitable": true
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "1000000000000000",
+      "fee_num": "0",
+      "fee_den": "1",
+      "transfer_fee_in_bps": "1"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000",
+      "reserve_out": "1000000000000",
+      "fee_num": "0",
+      "fee_den": "1"
+     }
+    ],
+    "flash_fee_num": "0",
+    "flash_fee_den": "1",
+    "borrow_max": "11"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "11",
+    "amount_out": "9998",
+    "flash_fee": "0",
+    "profit": "9987",
+    "evaluations": "9",
+    "closed_form_borrow": null,
+    "profitable": true
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "dlmm",
+      "active_id": "0",
+      "bin_step": "1",
+      "bins": [
+       [
+        "0",
+        "36893488147419103232",
+        "0",
+        "1142824"
+       ],
+       [
+        "-1",
+        "18446744073709551",
+        "0",
+        "2000000"
+       ]
+      ],
+      "swap_for_y": true,
+      "clock_unix_ts": "1000",
+      "base_factor": "0",
+      "filter_period": "30",
+      "decay_period": "600",
+      "reduction_factor": "5000",
+      "variable_fee_control": "0",
+      "max_volatility_accumulator": "350000",
+      "volatility_accumulator": "0",
+      "volatility_reference": "0",
+      "index_reference": "0",
+      "last_update_timestamp": "1000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000000000000",
+      "reserve_out": "1000000000000000",
+      "fee_num": "0",
+      "fee_den": "1"
+     }
+    ],
+    "flash_fee_num": "0",
+    "flash_fee_den": "1",
+    "borrow_max": "1000000"
+   },
+   "ok": true,
+   "out": {
+    "borrow": "571412",
+    "amount_out": "1142823",
+    "flash_fee": "0",
+    "profit": "571411",
+    "evaluations": "31",
+    "closed_form_borrow": null,
+    "profitable": true
+   }
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "0",
+    "flash_fee_den": "1",
+    "borrow_max": "10",
+    "flash_referral_bps": "10001"
+   },
+   "ok": false,
+   "error": "a referral share above 100 %"
+  },
+  {
+   "args": {
+    "hops": [
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     },
+     {
+      "kind": "cpmm",
+      "reserve_in": "1000000",
+      "reserve_out": "1000000",
+      "fee_num": "25",
+      "fee_den": "10000"
+     }
+    ],
+    "flash_fee_num": "0",
+    "flash_fee_den": "1",
+    "borrow_max": "10",
+    "borrow_min": "11"
+   },
+   "ok": false,
+   "error": "borrow_min above borrow_max"
+  }
+ ],
+ "jito": [
+  {
+   "args": [
+    "450000",
+    "60000",
+    "15000",
+    "5000",
+    "25000"
+   ],
+   "passed": true,
+   "net": "370000"
+  },
+  {
+   "args": [
+    "100",
+    "0",
+    "0",
+    "0",
+    "100"
+   ],
+   "passed": false,
+   "net": "100"
+  },
+  {
+   "args": [
+    "101",
+    "0",
+    "0",
+    "0",
+    "100"
+   ],
+   "passed": true,
+   "net": "101"
+  },
+  {
+   "args": [
+    "-5",
+    "0",
+    "0",
+    "0",
+    "0"
+   ],
+   "passed": false,
+   "net": "-5"
+  },
+  {
+   "args": [
+    "1000",
+    "-1",
+    "0",
+    "0",
+    "0"
+   ],
+   "passed": false,
+   "net": "-170141183460469231731687303715884105728"
+  },
+  {
+   "args": [
+    "170141183460469231731687303715884105727",
+    "0",
+    "0",
+    "0",
+    "0"
+   ],
+   "passed": true,
+   "net": "170141183460469231731687303715884105727"
+  },
+  {
+   "args": [
+    "-170141183460469231731687303715884105723",
+    "5",
+    "0",
+    "0",
+    "0"
+   ],
+   "passed": false,
+   "net": "-170141183460469231731687303715884105728"
+  },
+  {
+   "args": [
+    "-170141183460469231731687303715884105723",
+    "4",
+    "0",
+    "0",
+    "0"
+   ],
+   "passed": false,
+   "net": "-170141183460469231731687303715884105727"
+  },
+  {
+   "args": [
+    "170141183460469231731687303715884105728",
+    "0",
+    "0",
+    "0",
+    "0"
+   ],
+   "passed": false,
+   "net": "-170141183460469231731687303715884105728"
+  }
+ ]
+}

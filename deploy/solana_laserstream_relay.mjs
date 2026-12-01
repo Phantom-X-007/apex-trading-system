@@ -25,6 +25,8 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http2 from "node:http2";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -1253,12 +1255,200 @@ function validateAndNormalizeMemeFrame(input, defaultProvider = "helius-laserstr
   return { frame: parsed, line, marketKey: MARKET_KEY(launch), decision };
 }
 
+// ------------------------------------------------------------------------------------------------------------------
+// Async Batched Tape Writer (durable feed.jsonl without per-frame fsync on the hot path)
+// ------------------------------------------------------------------------------------------------------------------
+export const FEED_DURABILITY = Object.freeze({ ASYNC_BATCHED: "async-batched", SYNC_FSYNC: "sync-fsync" });
+
+/**
+ * Appends complete NDJSON lines to one file off the hot path. `append()` only queues bytes in memory (no syscall);
+ * a timer (or `maxBatchBytes`) flushes the whole queue with ONE write loop and ONE fsync per batch on a file descriptor
+ * kept open. Every write is whole lines, so readers that consume up to the last newline never see a partial frame.
+ * Fail-closed: a torn tail on open (file not ending in a newline), an I/O error or a queue past `maxQueueBytes` puts the
+ * writer in FAILED, and every later `append()` is refused (`ok: false`) so callers stop instead of silently losing tape.
+ */
+export class AsyncBatchedTapeWriter {
+  constructor({
+    filePath,
+    flushIntervalMs = 25,
+    maxBatchBytes = 1_048_576,
+    maxQueueBytes = 64 * 1_048_576,
+    fsyncMode = "batch",
+    fsImpl = fs.promises,
+  } = {}) {
+    if (typeof filePath !== "string" || !filePath) throw new TypeError("AsyncBatchedTapeWriter requires a filePath");
+    if (!Number.isSafeInteger(flushIntervalMs) || flushIntervalMs < 1 || flushIntervalMs > 60_000) {
+      throw new RangeError("flushIntervalMs must be an integer in [1, 60000]");
+    }
+    if (fsyncMode !== "batch" && fsyncMode !== "none") throw new RangeError('fsyncMode must be "batch" or "none"');
+    this.filePath = path.resolve(filePath);
+    this.flushIntervalMs = flushIntervalMs;
+    this.maxBatchBytes = Math.max(1_024, Math.trunc(maxBatchBytes));
+    this.maxQueueBytes = Math.max(this.maxBatchBytes, Math.trunc(maxQueueBytes));
+    this.fsyncMode = fsyncMode;
+    this.fsImpl = fsImpl;
+    this._queue = [];
+    this._queuedBytes = 0;
+    this._handle = null;
+    this._timer = null;
+    this._chain = Promise.resolve();
+    this._failed = null;
+    this._closed = false;
+    this._stats = { linesQueued: 0, linesFlushed: 0, bytesFlushed: 0, flushes: 0, fsyncs: 0, maxBatchLines: 0, maxQueueBytesSeen: 0 };
+  }
+
+  get failed() {
+    return this._failed;
+  }
+
+  /** Queues one complete line (newline added). Synchronous, no I/O. */
+  append(line) {
+    if (this._closed) return { ok: false, reason: "TAPE_WRITER_CLOSED" };
+    if (this._failed) return { ok: false, reason: this._failed.code };
+    const text = String(line);
+    if (text.includes("\n")) return { ok: false, reason: "TAPE_LINE_CONTAINS_NEWLINE" };
+    const buf = Buffer.from(`${text}\n`, "utf8");
+    if (this._queuedBytes + buf.length > this.maxQueueBytes) {
+      this._fail("TAPE_QUEUE_OVERFLOW", "tape queue exceeded maxQueueBytes (disk slower than the stream)");
+      return { ok: false, reason: "TAPE_QUEUE_OVERFLOW" };
+    }
+    this._queue.push(buf);
+    this._queuedBytes += buf.length;
+    this._stats.linesQueued += 1;
+    if (this._queuedBytes > this._stats.maxQueueBytesSeen) this._stats.maxQueueBytesSeen = this._queuedBytes;
+    if (this._queuedBytes >= this.maxBatchBytes) void this.flush().catch(() => {});
+    else this._schedule();
+    return { ok: true, queuedBytes: this._queuedBytes };
+  }
+
+  _schedule() {
+    if (this._timer || this._closed) return;
+    this._timer = setTimeout(() => {
+      this._timer = null;
+      void this.flush().catch(() => {});
+    }, this.flushIntervalMs);
+    this._timer.unref?.();
+  }
+
+  _fail(code, message) {
+    if (this._failed) return;
+    const err = new Error(`${code}: ${message}`);
+    err.code = code;
+    this._failed = err;
+  }
+
+  async _open() {
+    if (this._handle) return this._handle;
+    await this.fsImpl.mkdir(path.dirname(this.filePath), { recursive: true });
+    const handle = await this.fsImpl.open(this.filePath, "a+", 0o600);
+    try {
+      const st = await handle.stat();
+      if (st.size > 0) {
+        const tail = Buffer.alloc(1);
+        await handle.read(tail, 0, 1, st.size - 1);
+        if (tail[0] !== 0x0a) {
+          const err = new Error("TAPE_TORN_TAIL: feed.jsonl does not end in a newline; refusing to append after a partial frame");
+          err.code = "TAPE_TORN_TAIL";
+          throw err;
+        }
+      }
+    } catch (err) {
+      await handle.close().catch(() => {});
+      throw err;
+    }
+    this._handle = handle;
+    return handle;
+  }
+
+  /** Writes everything queued so far (one write loop + one fsync). Resolves once durable; serialised across callers. */
+  flush() {
+    if (this._timer) {
+      clearTimeout(this._timer);
+      this._timer = null;
+    }
+    const run = async () => {
+      if (this._failed) throw this._failed;
+      if (!this._queue.length) return { flushed: 0 };
+      const parts = this._queue;
+      const lines = parts.length;
+      this._queue = [];
+      this._queuedBytes = 0;
+      const buf = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+      try {
+        const handle = await this._open();
+        let offset = 0;
+        while (offset < buf.length) {
+          const { bytesWritten } = await handle.write(buf, offset, buf.length - offset);
+          if (!bytesWritten) throw new Error("tape append made no progress");
+          offset += bytesWritten;
+        }
+        if (this.fsyncMode === "batch") {
+          await handle.sync();
+          this._stats.fsyncs += 1;
+        }
+      } catch (err) {
+        this._fail(err?.code === "TAPE_TORN_TAIL" ? "TAPE_TORN_TAIL" : "TAPE_IO_ERROR", safeRelayError(err, 160));
+        throw this._failed;
+      }
+      this._stats.flushes += 1;
+      this._stats.linesFlushed += lines;
+      this._stats.bytesFlushed += buf.length;
+      if (lines > this._stats.maxBatchLines) this._stats.maxBatchLines = lines;
+      return { flushed: lines };
+    };
+    this._chain = this._chain.then(run, run);
+    return this._chain;
+  }
+
+  async close() {
+    let flushError = null;
+    try {
+      await this.flush();
+    } catch (err) {
+      flushError = err;
+    }
+    this._closed = true;
+    if (this._handle) {
+      const h = this._handle;
+      this._handle = null;
+      await h.close().catch(() => {});
+    }
+    if (flushError) throw flushError;
+    return this.getStats();
+  }
+
+  getStats() {
+    return {
+      filePath: this.filePath,
+      fsyncMode: this.fsyncMode,
+      flushIntervalMs: this.flushIntervalMs,
+      queuedBytes: this._queuedBytes,
+      failed: this._failed ? this._failed.code : null,
+      ...this._stats,
+    };
+  }
+}
+
 export class MemeFeedEmitter {
-  constructor({ feedPath = null, defaultProvider = "helius-laserstream" } = {}) {
+  constructor({
+    feedPath = null,
+    defaultProvider = "helius-laserstream",
+    durability = FEED_DURABILITY.ASYNC_BATCHED,
+    tapeFlushIntervalMs = 25,
+    tapeWriter = null,
+  } = {}) {
+    if (durability !== FEED_DURABILITY.ASYNC_BATCHED && durability !== FEED_DURABILITY.SYNC_FSYNC) {
+      throw new RangeError(`feed durability must be "${FEED_DURABILITY.ASYNC_BATCHED}" or "${FEED_DURABILITY.SYNC_FSYNC}"`);
+    }
     this.feedPath = feedPath ? path.resolve(feedPath) : null;
+    this.durability = durability;
     this.defaultProvider = SUPPORTED_STREAM_PROVIDERS.has(defaultProvider)
       ? defaultProvider
       : "helius-laserstream";
+    this._tape =
+      this.feedPath && durability === FEED_DURABILITY.ASYNC_BATCHED
+        ? tapeWriter ?? new AsyncBatchedTapeWriter({ filePath: this.feedPath, flushIntervalMs: tapeFlushIntervalMs })
+        : null;
     this._lastDecisionMs = -1;
     this._marketWatermarks = new Map();
     this._emittedCount = 0;
@@ -1267,7 +1457,22 @@ export class MemeFeedEmitter {
     this._bytesAppended = 0;
   }
 
+  /** Resolves once every accepted frame is durable on disk (no-op without a feed path or in sync mode). */
+  async flush() {
+    if (this._tape) await this._tape.flush();
+    return this.getStats();
+  }
+
+  async close() {
+    if (this._tape) await this._tape.close();
+    return this.getStats();
+  }
+
   emit(rawFrame) {
+    if (this._tape?.failed) {
+      this._rejectedCount++;
+      return { ok: false, blocked: false, reason: "TAPE_WRITER_FAILED", detail: safeRelayError(this._tape.failed, 180) };
+    }
     let validated;
     try {
       validated = validateAndNormalizeMemeFrame(rawFrame, this.defaultProvider);
@@ -1305,8 +1510,15 @@ export class MemeFeedEmitter {
       };
     }
 
-    // Atomic complete-line append + fsync (never truncates or replaces inode; never writes partial JSONL)
-    if (this.feedPath) {
+    // Durable tape. Default: queue the complete line for the async batched writer (no syscall on the hot path).
+    // Opt-in legacy `sync-fsync`: atomic complete-line append + fsync per frame (never truncates or replaces the inode).
+    if (this._tape) {
+      const queued = this._tape.append(line);
+      if (!queued.ok) {
+        this._rejectedCount++;
+        return { ok: false, blocked: false, reason: "TAPE_WRITER_FAILED", detail: queued.reason };
+      }
+    } else if (this.feedPath) {
       fs.mkdirSync(path.dirname(this.feedPath), { recursive: true });
       const buf = Buffer.from(`${line}\n`, "utf8");
       const fd = fs.openSync(this.feedPath, "a", 0o600);
@@ -1331,16 +1543,275 @@ export class MemeFeedEmitter {
   }
 
   getStats() {
+    const tape = this._tape ? this._tape.getStats() : null;
     return {
       feedPath: this.feedPath,
+      durability: this.feedPath ? this.durability : null,
       emittedCount: this._emittedCount,
       rejectedCount: this._rejectedCount,
       driftRejectedCount: this._driftRejectedCount,
       trackedMarkets: this._marketWatermarks.size,
       lastDecisionMs: this._lastDecisionMs >= 0 ? this._lastDecisionMs : null,
-      bytesAppended: this._bytesAppended,
+      // Bytes durably on disk (async mode: flushed + fsynced batches only).
+      bytesAppended: tape ? tape.bytesFlushed : this._bytesAppended,
+      ...(tape ? { tape } : {}),
     };
   }
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Low-Latency Event Bus (in-process ring buffer + optional loopback NDJSON fan-out)
+// ------------------------------------------------------------------------------------------------------------------
+export const EVENT_BUS_SCHEMA = "apex.solana_laserstream_relay.event_bus.v1";
+export const BUS_TOPICS = Object.freeze({
+  SOL_DELTA: "sol_delta",
+  MEME_FRAME: "meme_frame",
+  HEARTBEAT: "heartbeat",
+  LOGS: "logs",
+});
+const BUS_TOPIC_SET = new Set(Object.values(BUS_TOPICS));
+const LOOPBACK_BUS_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+
+function busWireValue(value, depth = 0) {
+  if (depth > 8) return null;
+  if (typeof value === "bigint") return value.toString();
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return Buffer.from(value).toString("base64");
+  if (Array.isArray(value)) return value.map((v) => busWireValue(v, depth + 1));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k === "data" && (Buffer.isBuffer(v) || v instanceof Uint8Array) ? "dataBase64" : k] = busWireValue(v, depth + 1);
+    return out;
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) return null;
+  return value;
+}
+
+/**
+ * Zero-copy in-process fan-out for the relay's decoded stream. `publish()` is synchronous: it stamps a monotonic `seq`,
+ * stores the event in a fixed-capacity ring (oldest overwritten, counted), and calls in-process subscribers directly
+ * (a throwing subscriber is counted, never propagated). `readSince(seq)` lets a consumer catch up from the ring and reports
+ * a gap when it fell further behind than the ring holds. NDJSON serialisation happens only while loopback socket clients
+ * are attached; a client whose kernel buffer passes `maxClientBufferBytes` is disconnected, so a slow reader can never
+ * block or grow the hot path. Socket clients are read-only (inbound bytes are discarded) and loopback-only.
+ */
+export function createLowLatencyEventBus({ capacity = 8_192, maxClientBufferBytes = 8 * 1_048_576 } = {}) {
+  if (!Number.isSafeInteger(capacity) || capacity < 16 || capacity > 1_048_576) {
+    throw new RangeError("event bus capacity must be an integer in [16, 1048576]");
+  }
+  const ring = new Array(capacity);
+  let head = 0; // next write index
+  let size = 0;
+  let seq = 0;
+  const subscribers = new Set();
+  const clients = new Set();
+  const servers = new Set();
+  const stats = {
+    published: 0,
+    overwritten: 0,
+    subscriberErrors: 0,
+    deliveredInProcess: 0,
+    socketLinesWritten: 0,
+    socketBytesWritten: 0,
+    slowClientsDropped: 0,
+    clientsAccepted: 0,
+    byTopic: Object.fromEntries([...BUS_TOPIC_SET].map((t) => [t, 0])),
+  };
+
+  const wireLine = (event) =>
+    `${JSON.stringify(
+      event.topic === BUS_TOPICS.MEME_FRAME && typeof event.line === "string"
+        ? { seq: event.seq, topic: event.topic, line: event.line }
+        : { seq: event.seq, topic: event.topic, payload: scrubRelayDeep(busWireValue(event.payload)) },
+    )}\n`;
+
+  function publish(topic, payload, { line = null } = {}) {
+    if (!BUS_TOPIC_SET.has(topic)) throw new RangeError(`Unknown event bus topic: ${redactRelaySecrets(String(topic)).slice(0, 32)}`);
+    seq += 1;
+    const event = Object.freeze({ seq, topic, payload, line: typeof line === "string" ? line : null });
+    if (size === capacity) stats.overwritten += 1;
+    else size += 1;
+    ring[head] = event;
+    head = (head + 1) % capacity;
+    stats.published += 1;
+    stats.byTopic[topic] += 1;
+    for (const sub of subscribers) {
+      if (sub.topics && !sub.topics.has(topic)) continue;
+      try {
+        sub.handler(event);
+        stats.deliveredInProcess += 1;
+      } catch {
+        stats.subscriberErrors += 1;
+      }
+    }
+    if (clients.size) {
+      const text = wireLine(event);
+      for (const client of clients) {
+        if (client.topics && !client.topics.has(topic)) continue;
+        if (client.socket.destroyed) {
+          clients.delete(client);
+          continue;
+        }
+        client.socket.write(text);
+        stats.socketLinesWritten += 1;
+        stats.socketBytesWritten += text.length;
+        if (client.socket.writableLength > maxClientBufferBytes) {
+          stats.slowClientsDropped += 1;
+          clients.delete(client);
+          client.socket.destroy();
+        }
+      }
+    }
+    return seq;
+  }
+
+  function subscribe(handler, { topics = null } = {}) {
+    if (typeof handler !== "function") throw new TypeError("event bus subscriber must be a function");
+    const sub = { handler, topics: Array.isArray(topics) ? new Set(topics) : null };
+    subscribers.add(sub);
+    return () => subscribers.delete(sub);
+  }
+
+  function readSince(afterSeq = 0, { topics = null, limit = capacity } = {}) {
+    const after = Number.isSafeInteger(afterSeq) && afterSeq >= 0 ? afterSeq : 0;
+    const oldestSeq = size ? seq - size + 1 : seq + 1;
+    const filter = Array.isArray(topics) ? new Set(topics) : null;
+    const events = [];
+    const start = Math.max(after + 1, oldestSeq);
+    for (let s = start; s <= seq && events.length < limit; s++) {
+      const event = ring[(head - (seq - s) - 1 + capacity * 2) % capacity];
+      if (!filter || filter.has(event.topic)) events.push(event);
+    }
+    return { events, gap: after + 1 < oldestSeq && after < seq, oldestSeq: size ? oldestSeq : null, latestSeq: seq };
+  }
+
+  /**
+   * Serves the bus as NDJSON over a loopback TCP port or a local socket / named pipe. Non-loopback hosts are refused before
+   * a socket opens. Resolves to `{ address, close }`.
+   */
+  function attachLoopbackServer({ port = 0, host = "127.0.0.1", socketPath = null, maxClients = 8, topics = null, env = process.env } = {}) {
+    enforceRelayDisarmed(env);
+    if (socketPath === null && !LOOPBACK_BUS_HOSTS.has(String(host))) {
+      return Promise.reject(new RangeError("event bus server must bind a loopback host (127.0.0.1 / ::1) or a local socket"));
+    }
+    if (socketPath === null && (!Number.isSafeInteger(port) || port < 0 || port > 65_535)) {
+      return Promise.reject(new RangeError("event bus port must be an integer in [0, 65535]"));
+    }
+    const topicFilter = Array.isArray(topics) ? new Set(topics) : null;
+    const server = net.createServer((socket) => {
+      if (clients.size >= maxClients) {
+        socket.destroy();
+        return;
+      }
+      socket.setNoDelay?.(true);
+      const client = { socket, topics: topicFilter, server };
+      clients.add(client);
+      stats.clientsAccepted += 1;
+      socket.on("data", () => {}); // read-only bus: inbound bytes are discarded
+      socket.on("error", () => clients.delete(client));
+      socket.on("close", () => clients.delete(client));
+    });
+    servers.add(server);
+    return new Promise((resolve, reject) => {
+      server.once("error", (err) => {
+        servers.delete(server);
+        reject(new Error(`event bus server failed: ${safeRelayError(err, 160)}`));
+      });
+      const onListening = () => {
+        const addr = server.address();
+        resolve({
+          address: typeof addr === "string" ? { socketPath: addr } : { host: addr.address, port: addr.port },
+          close: () =>
+            new Promise((done) => {
+              servers.delete(server);
+              for (const c of clients) {
+                if (c.server !== server) continue;
+                clients.delete(c);
+                c.socket.destroy();
+              }
+              server.close(() => done());
+            }),
+        });
+      };
+      if (socketPath !== null) server.listen(socketPath, onListening);
+      else server.listen(port, host, onListening);
+    });
+  }
+
+  async function close() {
+    for (const c of clients) c.socket.destroy();
+    clients.clear();
+    await Promise.all([...servers].map((s) => new Promise((done) => s.close(() => done()))));
+    servers.clear();
+    subscribers.clear();
+  }
+
+  return {
+    schema: EVENT_BUS_SCHEMA,
+    capacity,
+    publish,
+    subscribe,
+    readSince,
+    attachLoopbackServer,
+    close,
+    get latestSeq() {
+      return seq;
+    },
+    getStats() {
+      return {
+        schema: EVENT_BUS_SCHEMA,
+        capacity,
+        retained: size,
+        latestSeq: seq,
+        subscribers: subscribers.size,
+        socketClients: clients.size,
+        servers: servers.size,
+        ...stats,
+        byTopic: { ...stats.byTopic },
+      };
+    },
+  };
+}
+
+/** Loopback NDJSON bus reader (tests, tools, other local consumers). Resolves with every parsed message when closed. */
+export function readLoopbackEventBus({ port = null, host = "127.0.0.1", socketPath = null, onMessage = null, maxLineBytes = 1_048_576 } = {}) {
+  if (socketPath === null && !LOOPBACK_BUS_HOSTS.has(String(host))) {
+    return { done: Promise.reject(new RangeError("event bus client must target a loopback host")), close() {} };
+  }
+  const socket = socketPath !== null ? net.connect({ path: socketPath }) : net.connect({ port, host });
+  socket.setEncoding("utf8");
+  const messages = [];
+  let buffer = "";
+  const done = new Promise((resolve, reject) => {
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      if (buffer.length > maxLineBytes && !buffer.includes("\n")) {
+        socket.destroy(new Error("event bus line exceeds maxLineBytes"));
+        return;
+      }
+      let nl = buffer.indexOf("\n");
+      while (nl >= 0) {
+        const raw = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        nl = buffer.indexOf("\n");
+        if (!raw) continue;
+        try {
+          const msg = JSON.parse(raw);
+          messages.push(msg);
+          if (typeof onMessage === "function") onMessage(msg);
+        } catch {
+          /* malformed line ignored */
+        }
+      }
+    });
+    socket.once("error", (err) => reject(new Error(safeRelayError(err, 160))));
+    socket.once("close", () => resolve(messages));
+  });
+  return {
+    socket,
+    done,
+    ready: new Promise((resolve) => socket.once("connect", resolve)),
+    close: () => socket.end(),
+  };
 }
 
 // ------------------------------------------------------------------------------------------------------------------

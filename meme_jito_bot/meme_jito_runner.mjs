@@ -1,6 +1,7 @@
 import {
   closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync,
 } from 'node:fs';
+import net from 'node:net';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -9,7 +10,10 @@ import {
   minBig, normalizeEventFrame, parseFeedJson, pathPresent, readState, receipt, recordCashflow, recordOutcome, requireCausal,
   scrubSecrets, stamp, stampOrder,
 } from './meme_rpc_jito.mjs';
-import { bundlerOverhang, exitTriggers, fastShield, washVolumeRadar } from './fast_shield.mjs';
+import {
+  bundlerOverhang, exitTriggers, fastShield, fastShieldGate, memeShieldBitmaskInputs, washVolumeRadar,
+} from './fast_shield.mjs';
+import { evalMemeShieldBitmask, loadNativeShieldKernel, nativeShieldStatus } from './native_shield_kernel.mjs';
 import { exitLadder, planStrategies } from './snipe_and_copy.mjs';
 import {
   DECISIONS as H1H2_DECISIONS,
@@ -344,16 +348,22 @@ export function evaluateMemeCandidateWithH1H2Shield({
   h1,
   h2,
   candidate = null,
+  authority,
+  requireAuthority = false,
+  shieldSnapshot = null,
   env = process.env,
 } = {}) {
   assertDisarmed(env);
   const t0 = process.hrtime.bigint();
-  const gate = evaluateH1H2MemeSnipeGate({ h1, h2, env });
+  const gate = evaluateH1H2MemeSnipeGate({
+    h1, h2, env, ...(authority !== undefined || requireAuthority ? { authority, requireAuthority } : {}),
+  });
   let fastReport = null;
   let fastBlocked = false;
   if (candidate !== null && candidate !== undefined) {
     try {
-      fastReport = fastShield(candidate);
+      // Evidence shield + (with a screener snapshot) the instant bitmask: native N-API when loaded, exact JS twin otherwise.
+      fastReport = fastShieldGate(candidate, { shieldSnapshot: shieldSnapshot ?? undefined });
       if (!fastReport.allowed) fastBlocked = true;
     } catch {
       fastBlocked = true;
@@ -365,11 +375,13 @@ export function evaluateMemeCandidateWithH1H2Shield({
   let decision = gate.decision;
   const reasons = [...gate.reasons];
   if (fastBlocked) {
+    const bitmaskFlags = fastReport?.bitmask && !fastReport.bitmask.passed ? fastReport.bitmask.flags : [];
     if (fastReport && Array.isArray(fastReport.flags) && fastReport.flags.length > 0) {
       for (const f of fastReport.flags) reasons.push(`FAST_SHIELD:${f}`);
-    } else {
+    } else if (!bitmaskFlags.length) {
       reasons.push('FAST_SHIELD:REJECTED');
     }
+    for (const f of bitmaskFlags) reasons.push(`FAST_SHIELD:BITMASK_${f}`);
     if (decision === H1H2_DECISIONS.CLEAN) {
       decision = H1H2_DECISIONS.VETO_LONG;
     }
@@ -400,7 +412,10 @@ export function evaluateMemeCandidateWithH1H2Shield({
     elapsedUs,
     h1: gate.h1,
     h2: gate.h2,
-    ...(fastReport ? { fastShield: { allowed: fastReport.allowed, flags: fastReport.flags, snapshotSha256: fastReport.snapshotSha256 } } : {}),
+    ...(fastReport ? { fastShield: {
+      allowed: fastReport.allowed, flags: fastReport.flags, snapshotSha256: fastReport.snapshotSha256,
+      ...(fastReport.bitmask ? { bitmask: { passed: fastReport.bitmask.passed, mask: fastReport.bitmask.mask, flags: fastReport.bitmask.flags, impl: fastReport.bitmask.impl } } : {}),
+    } } : {}),
   };
 }
 
@@ -421,6 +436,9 @@ function tick(book, input, limits, halted) {
     throw new Error('Duplicate or regressing market watermark');
   }
   const report = exitTriggers(view);
+  // Instant bitmask (native N-API when loaded) only when an upstream screener snapshot rides on the frame.
+  const bitmask = view.shieldSnapshot ? evalMemeShieldBitmask(memeShieldBitmaskInputs(report, view.shieldSnapshot)) : null;
+  const bitmaskBlocks = bitmask !== null && !bitmask.passed;
   const wash = view.wash ? washVolumeRadar(now, view.wash.previous, view.wash.current, {
     funding: view.events.filter((item) => item.kind === 'funding'), status: view.wash.status, perpListed: view.perpListed,
   }) : null;
@@ -458,7 +476,7 @@ function tick(book, input, limits, halted) {
   if (row.pending) {
     const pending = row.pending;
     const blocked = capReason(book, now.ms, limits, halted);
-    const risk = !report.ready || washBlocked || h1h2BlocksLong || view.liquidityDrained === true ||
+    const risk = !report.ready || washBlocked || h1h2BlocksLong || bitmaskBlocks || view.liquidityDrained === true ||
       report.risks.some((name) => !pending.shieldExemptions?.includes(name)) ||
       (pending.strategy === 'M2' ? !plan.factory.speedQualified : book.factoryBlacklist.includes(view.launch.deployer)) ||
       (pending.wallet && (book.factoryBlacklist.includes(pending.wallet) || report.factoryWallets.has(pending.wallet) ||
@@ -481,7 +499,7 @@ function tick(book, input, limits, halted) {
     const key = signal.strategy + ':' + signal.triggerRef;
     if (row.fired.includes(key)) continue;
     const blocked = capReason(book, now.ms, limits, halted, signal.budgetLamports);
-    const risk = !report.ready || washBlocked || h1h2BlocksLong || view.liquidityDrained === true ||
+    const risk = !report.ready || washBlocked || h1h2BlocksLong || bitmaskBlocks || view.liquidityDrained === true ||
       report.risks.some((name) => !signal.shieldExemptions?.includes(name));
     row.fired.push(key);
     if (blocked || risk) {
@@ -530,7 +548,10 @@ function tick(book, input, limits, halted) {
   return {
     market, decision: now, launchRef: view.launch.ref, decisionMs,
     createToDecisionFeedMs: now.ms - view.launch.at.ms,
-    shield: { flags: report.flags, evidence: report.evidence, metrics: report.metrics, snapshotSha256: fast.snapshotSha256 },
+    shield: {
+      flags: report.flags, evidence: report.evidence, metrics: report.metrics, snapshotSha256: fast.snapshotSha256,
+      ...(bitmask ? { bitmask: { passed: bitmask.passed, mask: bitmask.mask, flags: bitmask.flags, impl: bitmask.impl } } : {}),
+    },
     h1h2: {
       ok: h1h2Gate.ok,
       failClosed: h1h2Gate.failClosed,
@@ -626,6 +647,7 @@ export async function runOnce({
   }
   try {
     const book = load(stateDir, path);
+    if (book.source !== undefined) throw new Error('Runner state belongs to a bus session');
     flush(stateDir, path, book);
     const source = resolve(feedPath ?? env.MEME_JITO_FEED_PATH ?? join(stateDir, 'feed.jsonl'));
     const feed = readFeed(source, book);
@@ -661,20 +683,293 @@ export async function runOnce({
   }
 }
 
+// ------------------------------------------------------------------------------------------------------------------
+// Low-latency bus session: frames pushed from the relay's in-memory / loopback event bus are decided in memory the
+// moment they arrive (no disk read, no fsync on the frame path). Durability is preserved by journaling decided records
+// in batches through the SAME crash-safe outbox protocol runOnce uses (checkpoint publishes exact bytes before append,
+// append + fsync, checkpoint again), off the hot path, every `flushIntervalMs` or `maxBatchFrames` frames.
+// Crash window: at most one unflushed batch; on restart the session resumes after the last journaled bus sequence and
+// skips any re-delivered sequence (idempotent). Bus state lives in its own directory and is tagged `source: 'bus'` so it
+// can never be confused with (or advanced by) the file-feed runner.
+// ------------------------------------------------------------------------------------------------------------------
+export const DEFAULT_BUS_DIR = fileURLToPath(new URL('../state/paper/meme_jito_bot/bus/', import.meta.url));
+export const BUS_TOPIC_MEME = 'meme_frame';
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+const MAX_BUS_LINE_BYTES = 1_048_576;
+
+export function createMemeBusSession({
+  stateDir = DEFAULT_BUS_DIR,
+  env = process.env,
+  flushIntervalMs = 250,
+  maxBatchFrames = 64,
+  haltCheckMs = 100,
+  onRecord = null,
+  nowFn = () => Date.now(),
+} = {}) {
+  assertDisarmed(env);
+  const limits = config(env);
+  if (limits.stakeLamports > 500_000_000n) throw new Error('Stake exceeds 0.5 SOL before confluence');
+  if (!Number.isSafeInteger(flushIntervalMs) || flushIntervalMs < 1 || flushIntervalMs > 60_000) {
+    throw new RangeError('flushIntervalMs must be 1-60000');
+  }
+  if (!Number.isSafeInteger(maxBatchFrames) || maxBatchFrames < 1 || maxBatchFrames > 4_096) {
+    throw new RangeError('maxBatchFrames must be 1-4096');
+  }
+  mkdirSync(stateDir, { recursive: true });
+  const lock = join(stateDir, 'runner.lock');
+  const path = join(stateDir, 'checkpoint.json');
+  let lockFd;
+  try {
+    lockFd = openSync(lock, 'wx', 0o600);
+  } catch {
+    throw new Error('Cannot acquire runner state lock');
+  }
+  let book;
+  try {
+    book = load(stateDir, path);
+    if (book.sequence === 0 && book.source === undefined && !pathPresent(path)) {
+      book.source = 'bus';
+      book.busSeq = 0;
+    }
+    if (book.source !== 'bus' || !Number.isSafeInteger(book.busSeq) || book.busSeq < 0) {
+      throw new Error('Runner state belongs to the file-feed runner');
+    }
+    flush(stateDir, path, book);
+  } catch (error) {
+    closeSync(lockFd);
+    unlinkSync(lock);
+    throw error;
+  }
+
+  let pending = [];
+  let previous = book.sequence;
+  let timer = null;
+  let closed = false;
+  let failure = null; // journal failure: nothing more may be written
+  let decisionFailure = null; // decision failure: nothing more may be decided
+  let haltCachedAt = -Infinity;
+  let haltCached = false;
+  const stats = { pushed: 0, decided: 0, duplicatesSkipped: 0, rejected: 0, flushes: 0, journaledRecords: 0, maxDecisionUs: 0 };
+
+  const halted = () => {
+    const now = nowFn();
+    if (now - haltCachedAt >= haltCheckMs) {
+      try {
+        haltCached = haltPresent(stateDir);
+      } catch {
+        haltCached = true; // cannot inspect HALT: fail closed (blocks new entries)
+      }
+      haltCachedAt = now;
+    }
+    return haltCached;
+  };
+
+  const flushNow = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (failure) throw failure;
+    if (!pending.length) return { flushed: 0 };
+    const records = pending;
+    pending = [];
+    try {
+      const tapeText = records.map(cleanJson).join('\n') + '\n';
+      const eventText = records.map(({ sequence, decision, market, actions, shield }) =>
+        cleanJson({ sequence, decision, market, actions, flags: shield.flags })).join('\n') + '\n';
+      const rotateAt = book.eventBytes && book.eventBytes + Buffer.byteLength(eventText) > ROTATE_BYTES ? previous : null;
+      if (book.markets && Object.keys(book.markets).length) prune(book, book.lastMs);
+      book.outbox = { tapeText, eventText, rotateAt };
+      save(path, book);
+      flush(stateDir, path, book);
+      previous = book.sequence;
+      stats.flushes += 1;
+      stats.journaledRecords += records.length;
+      publishStatus(join(stateDir, 'keeper_status.json'), status(book, limits, halted(), 'bus_shadow', {}));
+      return { flushed: records.length };
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error('Bus journal flush failed');
+      throw failure;
+    }
+  };
+
+  const schedule = () => {
+    if (closed || timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      try {
+        flushNow();
+      } catch {
+        /* recorded in `failure`; the next push or close() surfaces it */
+      }
+    }, flushIntervalMs);
+    timer.unref?.();
+  };
+
+  return {
+    stateDir,
+    /** Decide one bus frame now. `seq` is the bus sequence (strictly increasing; re-delivered sequences are skipped). */
+    push(seq, frameOrLine) {
+      if (closed) throw new Error('Bus session closed');
+      if (failure) throw failure;
+      if (decisionFailure) throw decisionFailure;
+      if (!Number.isSafeInteger(seq) || seq < 1) throw new Error('Bus sequence must be a positive safe integer');
+      stats.pushed += 1;
+      if (seq <= book.busSeq) {
+        stats.duplicatesSkipped += 1;
+        return { accepted: false, duplicate: true, record: null };
+      }
+      const started = process.hrtime.bigint();
+      // A malformed frame or a decision error (regressed watermark, invalid observation) stops the session fail-closed,
+      // exactly as runOnce stops on the same frame; the bus sequence does not advance past it.
+      let record;
+      try {
+        let frame;
+        try {
+          frame = typeof frameOrLine === 'string' ? parseFeedJson(frameOrLine) : frameOrLine;
+        } catch {
+          throw new Error('Malformed or inexact decoded feed JSON');
+        }
+        if (!frame || typeof frame !== 'object') throw new Error('Malformed or inexact decoded feed JSON');
+        record = tick(book, frame, limits, halted());
+      } catch (error) {
+        stats.rejected += 1;
+        decisionFailure = error instanceof Error ? error : new Error('Bus decision failed');
+        throw decisionFailure;
+      }
+      book.busSeq = seq;
+      const elapsedUs = Number(process.hrtime.bigint() - started) / 1000;
+      if (elapsedUs > stats.maxDecisionUs) stats.maxDecisionUs = elapsedUs;
+      let out = null;
+      if (record) {
+        out = { sequence: ++book.sequence, ...record };
+        pending.push(out);
+        stats.decided += 1;
+        if (typeof onRecord === 'function') {
+          try {
+            onRecord(out);
+          } catch {
+            /* observer failure never breaks the session */
+          }
+        }
+      }
+      if (pending.length >= maxBatchFrames) flushNow();
+      else if (pending.length) schedule();
+      return { accepted: true, duplicate: false, record: out, decisionUs: elapsedUs };
+    },
+    flush: flushNow,
+    get busSeq() {
+      return book.busSeq;
+    },
+    status() {
+      return {
+        ...status(book, limits, halted(), 'bus_shadow', {}),
+        busSeq: book.busSeq,
+        pendingRecords: pending.length,
+        bus: { ...stats },
+        nativeShield: nativeShieldStatus(),
+      };
+    },
+    close() {
+      if (closed) return this.status();
+      let result;
+      try {
+        flushNow();
+        result = this.status();
+      } finally {
+        closed = true;
+        if (timer) clearTimeout(timer);
+        timer = null;
+        closeSync(lockFd);
+        unlinkSync(lock);
+      }
+      return result;
+    },
+  };
+}
+
+/**
+ * Connects a bus session to the relay's loopback NDJSON event bus (`deploy/solana_laserstream_relay.mjs --event-bus-port /
+ * --event-bus-socket`). Loopback only: any non-loopback host is refused before a socket opens. Each line is
+ * `{"seq":N,"topic":"meme_frame","line":"<exact feed JSON>"}`; other topics are ignored. Resolves when the connection closes.
+ */
+export function connectMemeBus(session, { port = null, host = '127.0.0.1', socketPath = null, connectImpl = net.connect } = {}) {
+  if (socketPath === null && !LOOPBACK_HOSTS.has(String(host))) {
+    return Promise.reject(new Error('Meme bus host must be loopback'));
+  }
+  if (socketPath === null && (!Number.isSafeInteger(port) || port < 1 || port > 65_535)) {
+    return Promise.reject(new Error('Meme bus port must be 1-65535'));
+  }
+  return new Promise((resolveDone, rejectDone) => {
+    const socket = socketPath !== null ? connectImpl({ path: socketPath }) : connectImpl({ port, host });
+    let buffer = '';
+    let failed = null;
+    socket.setEncoding?.('utf8');
+    socket.on('data', (chunk) => {
+      if (failed) return;
+      buffer += chunk;
+      if (buffer.length > MAX_BUS_LINE_BYTES && !buffer.includes('\n')) {
+        failed = new Error('Meme bus line exceeds byte limit');
+        socket.destroy();
+        return;
+      }
+      let newline = buffer.indexOf('\n');
+      while (newline >= 0) {
+        const raw = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf('\n');
+        if (!raw.trim()) continue;
+        let msg;
+        try {
+          msg = JSON.parse(raw);
+        } catch {
+          continue;
+        }
+        if (msg?.topic !== BUS_TOPIC_MEME || typeof msg.line !== 'string') continue;
+        try {
+          session.push(msg.seq, msg.line);
+        } catch (error) {
+          failed = error;
+          socket.destroy();
+          return;
+        }
+      }
+    });
+    socket.once('error', (error) => {
+      failed ??= error;
+    });
+    socket.once('close', () => (failed ? rejectDone(new Error('Meme bus stopped: ' + scrubSecrets(failed.message ?? 'error'))) : resolveDone()));
+  });
+}
+
 function argumentsFor(args) {
   const options = { pollMs: 25 };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--once') options.once = true;
     else if (arg === '--sample') options.sample = true;
-    else if (arg === '--poll-ms' || arg === '--state-dir') {
+    else if (['--poll-ms', '--state-dir', '--bus-port', '--bus-socket', '--flush-ms', '--batch'].includes(arg)) {
       const value = args[++i];
       if (!value || value.startsWith('--')) throw new Error('Missing runner option value');
       if (arg === '--poll-ms') {
         options.pollMs = counter(value, 'poll interval');
         if (options.pollMs < 1 || options.pollMs > 60_000) throw new Error('Poll interval must be 1–60000 ms');
+      } else if (arg === '--bus-port') {
+        options.busPort = counter(value, 'bus port');
+        if (options.busPort < 1 || options.busPort > 65_535) throw new Error('Bus port must be 1–65535');
+      } else if (arg === '--bus-socket') options.busSocket = resolve(value);
+      else if (arg === '--flush-ms') {
+        options.flushMs = counter(value, 'flush interval');
+        if (options.flushMs < 1 || options.flushMs > 60_000) throw new Error('Flush interval must be 1–60000 ms');
+      } else if (arg === '--batch') {
+        options.batch = counter(value, 'batch size');
+        if (options.batch < 1 || options.batch > 4_096) throw new Error('Batch size must be 1–4096');
       } else options.stateDir = resolve(value);
     } else throw new Error('Unknown runner option');
+  }
+  if (options.busPort !== undefined && options.busSocket !== undefined) throw new Error('Use one of --bus-port or --bus-socket');
+  if ((options.busPort !== undefined || options.busSocket !== undefined) && (options.once || options.sample)) {
+    throw new Error('Bus mode cannot be combined with --once or --sample');
   }
   return options;
 }
@@ -688,7 +983,27 @@ export async function main(args, { env = process.env, log = console.log } = {}) 
     return 2;
   }
   try {
-    const { pollMs, once, sample, stateDir } = argumentsFor(args);
+    const { pollMs, once, sample, stateDir, busPort, busSocket, flushMs, batch } = argumentsFor(args);
+    if (busPort !== undefined || busSocket !== undefined) {
+      // Low-latency bus mode: decisions in memory per frame, journal in batches (see createMemeBusSession).
+      await loadNativeShieldKernel({ env });
+      const session = createMemeBusSession({
+        stateDir: stateDir ?? DEFAULT_BUS_DIR, env, flushIntervalMs: flushMs ?? 250, maxBatchFrames: batch ?? 64,
+      });
+      const stop = () => {
+        try {
+          print(cleanJson(session.close()));
+        } catch (error) {
+          print('Meme Jito bus session stopped. ' + error.message);
+        }
+      };
+      try {
+        await connectMemeBus(session, busSocket !== undefined ? { socketPath: busSocket } : { port: busPort });
+      } finally {
+        stop();
+      }
+      return 0;
+    }
     let probe = true;
     let lastSequence = null;
     do {
