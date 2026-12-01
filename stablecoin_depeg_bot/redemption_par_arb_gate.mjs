@@ -1,0 +1,660 @@
+#!/usr/bin/env node
+/**
+ * APEX Wave 44-A — I2 / H15 / P15 Depeg-With-Redemption Par-Arbitrage Parity Gate
+ * (Pure Lane A, `stablecoin_depeg_bot/`).
+ *
+ * Implements the exact I2/H15/P15 par-arbitrage parity equation in exact `BigInt` basis points:
+ *   `netEdgeBps = parDiscountBps - gasBps - swapFeeBps - redemptionFeeBps - timeValueBps - counterpartyHaircutBps`
+ *   Accepted ONLY when `netEdgeBps > minNetEdgeBps` AND a verified active solvent redemption rail exists!
+ *
+ * Verified active redemption rails:
+ *   - `SKY_PSM` (DAI / USDS collateralized PSM)
+ *   - `CIRCLE_USDC` (USDC fiat reserve mint/redeem)
+ *   - `ETHENA_MINT_REDEEM` (USDe delta-neutral verified mint/redeem)
+ *
+ * Hard Fail-Closed Solvency & Anti-Knife-Catching Guarantees:
+ *   - HARD-REFUSES algorithmic, unbacked, seigniorage, or fractional-algo stablecoins
+ *     (ZERO UST / USTC / IRON / unbacked knife-catching!).
+ *   - HARD-REFUSES paused, frozen, unverified, or undercollateralized (`backingRatioBps < 10_000n`) rails.
+ *   - Accepts optional strictly read-only `state/stable_depeg_kimchi_live.json` context with
+ *     canonical SHA-256 verification and freshness validation.
+ *   - 100% DISARMED (`STABLE_DEPEG_LIVE_ARMED=0`), `LIVE_BROADCAST_CAPABLE = false`,
+ *     zero private-key signing, zero live RPC broadcast, zero external npm packages.
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import {
+  BPS,
+  BROADCAST_CAPABLE,
+  SafetyError,
+  USD_MICRO,
+  WAD,
+  assertDisarmed,
+  mulDivFloor,
+  redactUrl,
+  reqBig,
+  reqBool,
+  reqInt,
+} from "./rpc_safety.mjs";
+
+export const SCHEMA = "apex.stablecoin_depeg_bot.redemption_par_arb_gate.v1";
+export const LIVE_BROADCAST_CAPABLE = BROADCAST_CAPABLE; // strictly false
+export const ENV_LIVE_ARMED_KEY = "STABLE_DEPEG_LIVE_ARMED";
+
+export const DEFAULT_DEPEG_LIVE_STATE_REL_PATH = path.join("state", "stable_depeg_kimchi_live.json");
+export const DEPEG_LIVE_STATE_SCHEMA = "apex.stable_depeg_kimchi_live.v1";
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+export const REPO_ROOT = path.resolve(MODULE_DIR, "..");
+
+export const ACTIVE_REDEMPTION_RAILS = Object.freeze({
+  SKY_PSM: Object.freeze({
+    id: "SKY_PSM",
+    supportedAssets: Object.freeze(["DAI", "USDS"]),
+    backingModel: "OVERCOLLATERALIZED_PSM",
+    maxSettlementDays: 1,
+    defaultRedemptionFeeBps: 0n,
+    defaultCounterpartyHaircutBps: 5n,
+  }),
+  CIRCLE_USDC: Object.freeze({
+    id: "CIRCLE_USDC",
+    supportedAssets: Object.freeze(["USDC"]),
+    backingModel: "FIAT_RESERVE_1TO1",
+    maxSettlementDays: 3,
+    defaultRedemptionFeeBps: 0n,
+    defaultCounterpartyHaircutBps: 10n,
+  }),
+  ETHENA_MINT_REDEEM: Object.freeze({
+    id: "ETHENA_MINT_REDEEM",
+    supportedAssets: Object.freeze(["USDE"]),
+    backingModel: "DELTA_NEUTRAL_BACKED",
+    maxSettlementDays: 7,
+    defaultRedemptionFeeBps: 10n,
+    defaultCounterpartyHaircutBps: 25n,
+  }),
+});
+
+export const VERIFIED_REDEMPTION_RAIL_IDS = Object.freeze(Object.keys(ACTIVE_REDEMPTION_RAILS));
+
+export const FORBIDDEN_BACKING_MODELS = Object.freeze(
+  new Set([
+    "ALGORITHMIC",
+    "UNBACKED",
+    "SEIGNIORAGE",
+    "FRACTIONAL_ALGO",
+    "REBASING_UNBACKED",
+    "ENDOGENOUS_COLLATERAL",
+    "NONE",
+    "UNKNOWN",
+  ]),
+);
+
+export const FORBIDDEN_ALGO_ASSETS = Object.freeze(
+  new Set(["UST", "USTC", "IRON", "TITAN", "USN", "USDN", "AMPL", "ESD", "BAC"]),
+);
+
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+
+export class RedemptionParArbValidationError extends SafetyError {
+  constructor(code, message) {
+    super(code, message);
+    this.name = "RedemptionParArbValidationError";
+  }
+}
+
+function sortKeysDeep(value) {
+  if (Array.isArray(value)) return value.map(sortKeysDeep);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((k) => [k, sortKeysDeep(value[k])]),
+    );
+  }
+  return value;
+}
+
+function escapeNonAscii(str) {
+  return str.replace(/[\u0080-\uffff]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+export function canonicalSha256(obj) {
+  const payload = escapeNonAscii(JSON.stringify(sortKeysDeep(obj)));
+  return crypto.createHash("sha256").update(payload, "utf8").digest("hex");
+}
+
+function parseDecimalToWad(value) {
+  if (typeof value === "bigint") return value * WAD;
+  let text;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new RedemptionParArbValidationError("INVALID_PRICE", "price must be finite positive");
+    }
+    text = String(value);
+  } else if (typeof value === "string") {
+    text = value.trim();
+  } else {
+    throw new RedemptionParArbValidationError("INVALID_PRICE", "unsupported price type");
+  }
+  const m = /^(\d{1,20})(?:\.(\d{1,18}))?$/.exec(text);
+  if (!m) throw new RedemptionParArbValidationError("INVALID_PRICE", `malformed price ${redactUrl(text).slice(0, 32)}`);
+  const frac = (m[2] || "").padEnd(18, "0");
+  return BigInt(m[1] + frac);
+}
+
+function parseSignedBp(value) {
+  if (typeof value === "bigint") return value;
+  const text = typeof value === "number" && Number.isFinite(value) ? String(value) : typeof value === "string" ? value.trim() : "";
+  const m = /^([+-])?(\d{1,12})(?:\.\d{1,18})?$/.exec(text);
+  if (!m) throw new RedemptionParArbValidationError("INVALID_BP", "malformed basis points");
+  const mag = BigInt(m[2]);
+  return m[1] === "-" && mag !== 0n ? -mag : mag;
+}
+
+// -----------------------------------------------------------------------------
+// 1. Optional Read-Only Verified `state/stable_depeg_kimchi_live.json` Loader
+// -----------------------------------------------------------------------------
+
+export function loadVerifiedDepegLiveState(
+  stateFilePath = path.join(REPO_ROOT, DEFAULT_DEPEG_LIVE_STATE_REL_PATH),
+  { nowMs = null, maxStateAgeMs = 3_600_000, verifySha = true } = {},
+) {
+  let rawText;
+  try {
+    rawText = fs.readFileSync(stateFilePath, "utf8");
+  } catch (err) {
+    return {
+      ok: false,
+      available: false,
+      verified: false,
+      reason: err && err.code === "ENOENT" ? "DEPEG_STATE_FILE_MISSING" : "DEPEG_STATE_UNREADABLE",
+      stablecoins: [],
+    };
+  }
+
+  let doc;
+  try {
+    doc = JSON.parse(rawText);
+  } catch {
+    return { ok: false, available: true, verified: false, reason: "DEPEG_STATE_CORRUPT_JSON", stablecoins: [] };
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    return { ok: false, available: true, verified: false, reason: "DEPEG_STATE_INVALID_SHAPE", stablecoins: [] };
+  }
+  if (doc.schema !== undefined && doc.schema !== DEPEG_LIVE_STATE_SCHEMA) {
+    return { ok: false, available: true, verified: false, reason: "DEPEG_STATE_SCHEMA_MISMATCH", stablecoins: [] };
+  }
+  if (doc.live_order_capable === true || doc.paper_shadow_only === false) {
+    return { ok: false, available: true, verified: false, reason: "DEPEG_STATE_UNSAFE_FLAGS", stablecoins: [] };
+  }
+
+  if (verifySha && typeof doc.snapshot_sha256 === "string") {
+    const body = Object.fromEntries(Object.entries(doc).filter(([k]) => k !== "snapshot_sha256"));
+    const expected = canonicalSha256(body);
+    if (!/^[a-f0-9]{64}$/.test(doc.snapshot_sha256) || doc.snapshot_sha256 !== expected) {
+      return { ok: false, available: true, verified: false, reason: "DEPEG_STATE_SHA256_MISMATCH", stablecoins: [] };
+    }
+  } else if (verifySha) {
+    return { ok: false, available: true, verified: false, reason: "DEPEG_STATE_SHA256_MISSING", stablecoins: [] };
+  }
+
+  const stampMs = doc.observed_at_ms ?? doc.receipt_ts_ms ?? doc.generated_at_ms ?? null;
+  if (nowMs !== null && Number.isSafeInteger(nowMs)) {
+    if (!Number.isSafeInteger(stampMs) || stampMs <= 0) {
+      return { ok: false, available: true, verified: false, reason: "DEPEG_STATE_MISSING_TIMESTAMP", stablecoins: [] };
+    }
+    if (stampMs > nowMs) {
+      return { ok: false, available: true, verified: false, reason: "DEPEG_STATE_FUTURE_TIMESTAMP", stablecoins: [] };
+    }
+    if (nowMs - stampMs > maxStateAgeMs) {
+      return { ok: false, available: true, verified: false, reason: "DEPEG_STATE_STALE", stablecoins: [] };
+    }
+  }
+
+  const rows = Array.isArray(doc.stablecoins) ? doc.stablecoins : [];
+  const stablecoins = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || typeof row.asset !== "string") continue;
+    try {
+      const priceWad = parseDecimalToWad(row.price_usd);
+      const pegDeviationBps =
+        row.peg_deviation_bps !== undefined && row.peg_deviation_bps !== null
+          ? parseSignedBp(row.peg_deviation_bps)
+          : priceWad < WAD
+            ? -mulDivFloor(WAD - priceWad, BPS, WAD)
+            : mulDivFloor(priceWad - WAD, BPS, WAD);
+      stablecoins.push({
+        asset: row.asset.trim().toUpperCase(),
+        priceWad,
+        pegDeviationBps,
+        depegEpisode: row.depeg_episode === true,
+      });
+    } catch {
+      // skip malformed entries fail-closed
+    }
+  }
+
+  return {
+    ok: true,
+    available: true,
+    verified: true,
+    reason: null,
+    observedAtMs: stampMs,
+    stablecoins,
+    depegAssets: Array.isArray(doc.depeg_assets) ? doc.depeg_assets.map((s) => String(s).toUpperCase()) : [],
+  };
+}
+
+// -----------------------------------------------------------------------------
+// 2. I2 / H15 / P15 Depeg-With-Redemption Par-Arbitrage Parity Gate
+// -----------------------------------------------------------------------------
+
+/**
+ * Exact BigInt I2 / H15 / P15 Depeg-With-Redemption Par-Arbitrage Parity Gate:
+ *   `netEdgeBps = parDiscountBps - gasBps - swapFeeBps - redemptionFeeBps - timeValueBps - counterpartyHaircutBps`
+ *   Passes ONLY when `netEdgeBps > minNetEdgeBps` AND a verified active solvent redemption rail
+ *   (`SKY_PSM`, `CIRCLE_USDC`, `ETHENA_MINT_REDEEM`) passes every solvency & anti-knife-catching guard!
+ */
+export function evaluateRedemptionParArbGate({
+  asset,
+  redemptionRail,
+  backingModel = null,
+  isBacked = true,
+  isAlgorithmic = false,
+  railActive = true,
+  redemptionPaused = false,
+  railFrozen = false,
+  redemptionContractVerified = true,
+  redemptionContractAddress = null,
+  backingRatioBps = BPS, // >= 10_000n (100.00%) required
+  settlementDays = 1,
+  maxSettlementDays = 14,
+  redemptionCapacityUsdMicro = 1_000_000n * USD_MICRO,
+  notionalUsdMicro = 50_000n * USD_MICRO,
+  marketPriceWad = null,
+  parValueWad = WAD,
+  parDiscountBps = null,
+  gasBps = 2n,
+  swapFeeBps = 5n,
+  redemptionFeeBps = null,
+  timeValueBps = 5n,
+  counterpartyHaircutBps = null,
+  minNetEdgeBps = 15n,
+  observedMs = null,
+  nowMs = null,
+  maxTelemetryAgeMs = 60_000,
+  depegLiveState = null,
+  depegStatePath = null,
+  env = process.env,
+} = {}) {
+  assertDisarmed(env);
+
+  const sym = typeof asset === "string" && asset.trim().length > 0 ? asset.trim().toUpperCase() : "UNKNOWN";
+  const railKey = typeof redemptionRail === "string" ? redemptionRail.trim().toUpperCase() : "";
+  const railMeta = Object.hasOwn(ACTIVE_REDEMPTION_RAILS, railKey) ? ACTIVE_REDEMPTION_RAILS[railKey] : null;
+  const modelKey =
+    typeof backingModel === "string" && backingModel.trim().length > 0
+      ? backingModel.trim().toUpperCase()
+      : railMeta
+        ? railMeta.backingModel
+        : "UNKNOWN";
+
+  const backedFlag = reqBool("isBacked", isBacked);
+  const algoFlag = reqBool("isAlgorithmic", isAlgorithmic);
+  const activeFlag = reqBool("railActive", railActive);
+  const pausedFlag = reqBool("redemptionPaused", redemptionPaused);
+  const frozenFlag = reqBool("railFrozen", railFrozen);
+  const contractVerifiedFlag = reqBool("redemptionContractVerified", redemptionContractVerified);
+
+  const backRatio = reqBig("backingRatioBps", backingRatioBps, { min: 0n, max: 100_000n });
+  const settleDays = reqInt("settlementDays", settlementDays, { min: 0, max: 365 });
+  const maxDays = reqInt("maxSettlementDays", maxSettlementDays, { min: 1, max: 365 });
+  const capUsd = reqBig("redemptionCapacityUsdMicro", redemptionCapacityUsdMicro, { min: 0n });
+  const notionalUsd = reqBig("notionalUsdMicro", notionalUsdMicro, { min: 1n });
+  const parWad = reqBig("parValueWad", parValueWad, { min: 1n });
+
+  const gasBp = reqBig("gasBps", gasBps, { min: 0n, max: BPS });
+  const swapBp = reqBig("swapFeeBps", swapFeeBps, { min: 0n, max: BPS });
+  const redeemBp = reqBig(
+    "redemptionFeeBps",
+    redemptionFeeBps !== null && redemptionFeeBps !== undefined
+      ? redemptionFeeBps
+      : railMeta
+        ? railMeta.defaultRedemptionFeeBps
+        : 0n,
+    { min: 0n, max: BPS },
+  );
+  const timeBp = reqBig("timeValueBps", timeValueBps, { min: 0n, max: BPS });
+  const cpHaircutBp = reqBig(
+    "counterpartyHaircutBps",
+    counterpartyHaircutBps !== null && counterpartyHaircutBps !== undefined
+      ? counterpartyHaircutBps
+      : railMeta
+        ? railMeta.defaultCounterpartyHaircutBps
+        : 100n,
+    { min: 0n, max: BPS },
+  );
+  const minNetBp = reqBig("minNetEdgeBps", minNetEdgeBps, { min: 0n, max: BPS });
+
+  const liveState =
+    depegLiveState !== null && depegLiveState !== undefined
+      ? depegLiveState
+      : depegStatePath
+        ? loadVerifiedDepegLiveState(depegStatePath, { nowMs })
+        : null;
+
+  const reasons = [];
+  let hardKnifeCatchBlocked = false;
+
+  // 1. Hard anti-knife-catching solvency & backing model checks
+  if (FORBIDDEN_ALGO_ASSETS.has(sym) || FORBIDDEN_BACKING_MODELS.has(modelKey) || algoFlag || !backedFlag) {
+    reasons.push("ALGORITHMIC_OR_UNBACKED_STABLECOIN_HARD_REFUSED");
+    hardKnifeCatchBlocked = true;
+  }
+
+  // 2. Verified active redemption rail check (SKY_PSM / CIRCLE_USDC / ETHENA_MINT_REDEEM)
+  if (!railMeta) {
+    reasons.push("UNVERIFIED_OR_UNSUPPORTED_REDEMPTION_RAIL");
+    hardKnifeCatchBlocked = true;
+  } else if (!railMeta.supportedAssets.includes(sym)) {
+    reasons.push("ASSET_NOT_SUPPORTED_BY_REDEMPTION_RAIL");
+    hardKnifeCatchBlocked = true;
+  }
+
+  if (pausedFlag || !activeFlag || frozenFlag) {
+    reasons.push("REDEMPTION_RAIL_PAUSED_OR_INACTIVE");
+    hardKnifeCatchBlocked = true;
+  }
+  if (backRatio < BPS) {
+    reasons.push("UNDERCOLLATERALIZED_BACKING_HARD_REFUSED");
+    hardKnifeCatchBlocked = true;
+  }
+  if (!contractVerifiedFlag) {
+    reasons.push("REDEMPTION_CONTRACT_UNVERIFIED");
+  }
+  if (redemptionContractAddress !== null && redemptionContractAddress !== undefined) {
+    const cleanAddr = String(redemptionContractAddress).trim().toLowerCase();
+    if (!ADDRESS_RE.test(cleanAddr) || cleanAddr === ZERO_ADDRESS) {
+      reasons.push("INVALID_REDEMPTION_CONTRACT_ADDRESS");
+    }
+  }
+
+  // 3. Capacity, settlement window, live-state integrity, & telemetry freshness checks
+  if (capUsd < notionalUsd) {
+    reasons.push("INSUFFICIENT_REDEMPTION_CAPACITY");
+  }
+  const effectiveMaxDays = railMeta ? Math.min(maxDays, railMeta.maxSettlementDays) : maxDays;
+  if (settleDays > effectiveMaxDays) {
+    reasons.push("REDEMPTION_SETTLEMENT_WINDOW_EXCEEDED");
+  }
+  if (liveState && liveState.available === true && liveState.verified !== true) {
+    reasons.push(liveState.reason || "DEPEG_LIVE_STATE_UNVERIFIED");
+  }
+  if (observedMs !== null && nowMs !== null) {
+    const obs = reqInt("observedMs", observedMs, { min: 1 });
+    const clk = reqInt("nowMs", nowMs, { min: 1 });
+    const maxAge = reqInt("maxTelemetryAgeMs", maxTelemetryAgeMs, { min: 0, max: 86_400_000 });
+    if (obs > clk) reasons.push("FUTURE_DEPEG_TELEMETRY");
+    else if (clk - obs > maxAge) reasons.push("STALE_DEPEG_TELEMETRY");
+  }
+
+  // 4. Resolve parDiscountBps (explicit BigInt, marketPriceWad, or verified live state row)
+  let resolvedPriceWad = marketPriceWad !== null && marketPriceWad !== undefined ? reqBig("marketPriceWad", marketPriceWad, { min: 1n }) : null;
+  let liveContextApplied = false;
+  if (resolvedPriceWad === null && parDiscountBps === null && liveState?.verified === true) {
+    const match = liveState.stablecoins.find((r) => r.asset === sym);
+    if (match) {
+      resolvedPriceWad = match.priceWad;
+      liveContextApplied = true;
+    }
+  }
+
+  let discountBp;
+  if (parDiscountBps !== null && parDiscountBps !== undefined) {
+    discountBp = reqBig("parDiscountBps", parDiscountBps, { min: 0n, max: BPS });
+  } else if (resolvedPriceWad !== null) {
+    discountBp = resolvedPriceWad < parWad ? mulDivFloor(parWad - resolvedPriceWad, BPS, parWad) : 0n;
+  } else {
+    discountBp = 0n;
+    reasons.push("MISSING_PAR_DISCOUNT_OR_MARKET_PRICE");
+  }
+
+  if (discountBp <= 0n) {
+    reasons.push("NO_PAR_DISCOUNT_AVAILABLE");
+  }
+
+  // 5. Exact I2 / H15 / P15 Par-Arbitrage Parity Equation (exact BigInt bps):
+  //    netEdgeBps = parDiscountBps - gasBps - swapFeeBps - redemptionFeeBps - timeValueBps - counterpartyHaircutBps
+  const totalCostBps = gasBp + swapBp + redeemBp + timeBp + cpHaircutBp;
+  const netEdgeBps = discountBp - totalCostBps;
+  if (netEdgeBps <= minNetBp) {
+    reasons.push("NET_EDGE_BPS_AT_OR_BELOW_MIN");
+  }
+
+  const estimatedNetProfitUsdMicro = netEdgeBps > 0n ? mulDivFloor(notionalUsd, netEdgeBps, BPS) : 0n;
+  const uniqueReasons = [...new Set(reasons)];
+  const accepted = uniqueReasons.length === 0;
+
+  return {
+    schema: SCHEMA,
+    accepted,
+    failClosed: !accepted,
+    hardKnifeCatchBlocked,
+    liveArmed: false,
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    broadcastsAttempted: 0,
+    asset: sym,
+    redemptionRail: railMeta ? railMeta.id : railKey || "NONE",
+    backingModel: modelKey,
+    backingRatioBps: backRatio,
+    settlementDays: settleDays,
+    maxSettlementDays: effectiveMaxDays,
+    parDiscountBps: discountBp,
+    gasBps: gasBp,
+    swapFeeBps: swapBp,
+    redemptionFeeBps: redeemBp,
+    timeValueBps: timeBp,
+    counterpartyHaircutBps: cpHaircutBp,
+    totalCostBps,
+    netEdgeBps,
+    minNetEdgeBps: minNetBp,
+    notionalUsdMicro: notionalUsd,
+    estimatedNetProfitUsdMicro: accepted ? estimatedNetProfitUsdMicro : 0n,
+    liveContextApplied,
+    liveStateVerified: liveState?.verified === true,
+    reasons: uniqueReasons,
+    status: accepted ? `PAR_ARB_ACCEPTED_${railMeta.id}` : `REFUSED_${uniqueReasons[0]}`,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic Self-Check Suite (called by deploy/soak_all_bots.mjs)
+// -----------------------------------------------------------------------------
+
+export function runSelfCheck(env = { STABLE_DEPEG_LIVE_ARMED: "0" }) {
+  const checks = [];
+  const add = (id, ok, detail) => checks.push({ id, ok: ok === true, detail });
+  const nowMs = 1_795_996_800_000;
+
+  // 1. All 3 active redemption rails (SKY_PSM, CIRCLE_USDC, ETHENA_MINT_REDEEM) pass exact I2/H15/P15 math
+  const skyOk = evaluateRedemptionParArbGate({
+    asset: "DAI",
+    redemptionRail: "SKY_PSM",
+    parDiscountBps: 80n,
+    gasBps: 3n,
+    swapFeeBps: 5n,
+    redemptionFeeBps: 0n,
+    timeValueBps: 2n,
+    counterpartyHaircutBps: 5n, // 80 - 15 = 65bp > 15bp
+    minNetEdgeBps: 15n,
+    observedMs: nowMs - 1_000,
+    nowMs,
+    env,
+  });
+  const circleOk = evaluateRedemptionParArbGate({
+    asset: "USDC",
+    redemptionRail: "CIRCLE_USDC",
+    marketPriceWad: 985_000_000_000_000_000n, // $0.985 -> 150bp discount
+    gasBps: 4n,
+    swapFeeBps: 5n,
+    redemptionFeeBps: 0n,
+    timeValueBps: 6n,
+    counterpartyHaircutBps: 10n, // 150 - 25 = 125bp > 15bp
+    settlementDays: 2,
+    observedMs: nowMs - 1_000,
+    nowMs,
+    env,
+  });
+  const ethenaOk = evaluateRedemptionParArbGate({
+    asset: "USDe",
+    redemptionRail: "ETHENA_MINT_REDEEM",
+    parDiscountBps: 120n,
+    gasBps: 5n,
+    swapFeeBps: 10n,
+    redemptionFeeBps: 10n,
+    timeValueBps: 10n,
+    counterpartyHaircutBps: 25n, // 120 - 60 = 60bp > 15bp
+    settlementDays: 3,
+    observedMs: nowMs - 1_000,
+    nowMs,
+    env,
+  });
+  add(
+    "active_redemption_rails_exact_par_arb_math",
+    skyOk.accepted &&
+      skyOk.netEdgeBps === 65n &&
+      circleOk.accepted &&
+      circleOk.parDiscountBps === 150n &&
+      circleOk.netEdgeBps === 125n &&
+      ethenaOk.accepted &&
+      ethenaOk.netEdgeBps === 60n,
+    `sky=${skyOk.netEdgeBps}bp circle=${circleOk.netEdgeBps}bp ethena=${ethenaOk.netEdgeBps}bp`,
+  );
+
+  // 2. Algorithmic / unbacked UST knife-catching HARD-REFUSED
+  const ustRefused = evaluateRedemptionParArbGate({
+    asset: "UST",
+    redemptionRail: "ALGO_BURN_MINT",
+    backingModel: "ALGORITHMIC",
+    isBacked: false,
+    isAlgorithmic: true,
+    parDiscountBps: 3_500n, // juicy 35% discount on UST -> MUST HARD REFUSE!
+    env,
+  });
+  add(
+    "algorithmic_unbacked_knife_catch_hard_refused",
+    !ustRefused.accepted &&
+      ustRefused.hardKnifeCatchBlocked === true &&
+      ustRefused.reasons.includes("ALGORITHMIC_OR_UNBACKED_STABLECOIN_HARD_REFUSED") &&
+      ustRefused.reasons.includes("UNVERIFIED_OR_UNSUPPORTED_REDEMPTION_RAIL"),
+    `reasons=${ustRefused.reasons.join(",")}`,
+  );
+
+  // 3. Paused redemption rail & undercollateralized backing HARD-REFUSED
+  const pausedRail = evaluateRedemptionParArbGate({
+    asset: "USDC",
+    redemptionRail: "CIRCLE_USDC",
+    redemptionPaused: true,
+    parDiscountBps: 300n,
+    env,
+  });
+  const underBacked = evaluateRedemptionParArbGate({
+    asset: "DAI",
+    redemptionRail: "SKY_PSM",
+    backingRatioBps: 9_400n, // 94% < 100% -> HARD REFUSED!
+    parDiscountBps: 400n,
+    env,
+  });
+  add(
+    "paused_and_undercollateralized_rails_hard_refused",
+    !pausedRail.accepted &&
+      pausedRail.hardKnifeCatchBlocked === true &&
+      pausedRail.reasons.includes("REDEMPTION_RAIL_PAUSED_OR_INACTIVE") &&
+      !underBacked.accepted &&
+      underBacked.hardKnifeCatchBlocked === true &&
+      underBacked.reasons.includes("UNDERCOLLATERALIZED_BACKING_HARD_REFUSED"),
+    `paused=${pausedRail.reasons[0]} underBacked=${underBacked.reasons[0]}`,
+  );
+
+  // 4. Net edge <= minNetEdgeBps refused & tampered live state refused
+  const thinEdge = evaluateRedemptionParArbGate({
+    asset: "DAI",
+    redemptionRail: "SKY_PSM",
+    parDiscountBps: 30n,
+    gasBps: 5n,
+    swapFeeBps: 5n,
+    redemptionFeeBps: 0n,
+    timeValueBps: 2n,
+    counterpartyHaircutBps: 3n, // 30 - 15 = 15bp == minNetEdgeBps -> strict > refuses!
+    minNetEdgeBps: 15n,
+    env,
+  });
+  const tamperedLive = evaluateRedemptionParArbGate({
+    asset: "USDC",
+    redemptionRail: "CIRCLE_USDC",
+    parDiscountBps: 100n,
+    depegLiveState: { ok: false, available: true, verified: false, reason: "DEPEG_STATE_SHA256_MISMATCH" },
+    env,
+  });
+  add(
+    "strict_min_edge_and_live_state_integrity",
+    !thinEdge.accepted &&
+      thinEdge.reasons.includes("NET_EDGE_BPS_AT_OR_BELOW_MIN") &&
+      !tamperedLive.accepted &&
+      tamperedLive.reasons.includes("DEPEG_STATE_SHA256_MISMATCH"),
+    `thin=${thinEdge.reasons[0]} tampered=${tamperedLive.reasons[0]}`,
+  );
+
+  // 5. Disarmed guard strictly rejects STABLE_DEPEG_LIVE_ARMED=1
+  let armedRefused = false;
+  try {
+    evaluateRedemptionParArbGate({
+      asset: "DAI",
+      redemptionRail: "SKY_PSM",
+      parDiscountBps: 100n,
+      env: { STABLE_DEPEG_LIVE_ARMED: "1" },
+    });
+  } catch (err) {
+    armedRefused = err instanceof SafetyError && err.code === "LIVE_ARMED_REFUSED";
+  }
+  add("disarmed_guard_enforced", armedRefused, `armedRefused=${armedRefused}`);
+
+  const passed = checks.filter((c) => c.ok).length;
+  const failed = checks.length - passed;
+  return {
+    schema: SCHEMA,
+    ok: failed === 0,
+    live_armed: false,
+    live_broadcast_capable: LIVE_BROADCAST_CAPABLE,
+    checks_total: checks.length,
+    checks_passed: passed,
+    checks_failed: failed,
+    verified_redemption_rails: [...VERIFIED_REDEMPTION_RAIL_IDS],
+    checks,
+  };
+}
+
+function isDirectRun() {
+  try {
+    return Boolean(process.argv[1]) && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
+  const args = new Set(process.argv.slice(2));
+  if (args.has("--self-check")) {
+    const res = runSelfCheck(process.env);
+    process.stdout.write(`${JSON.stringify(res, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2)}\n`);
+    process.exitCode = res.ok ? 0 : 1;
+  } else {
+    process.stderr.write(`usage: node ${path.basename(fileURLToPath(import.meta.url))} --self-check [--json]\n`);
+    process.exitCode = 2;
+  }
+}

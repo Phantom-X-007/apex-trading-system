@@ -46,6 +46,15 @@ import {
 } from "./psm_depeg_scanner.mjs";
 import { computeD, getDyDetailed, getSpotPriceWad } from "./stableswap_math.mjs";
 import {
+  ACTIVE_REDEMPTION_RAILS,
+  DEFAULT_DEPEG_LIVE_STATE_REL_PATH,
+  REPO_ROOT as DEPEG_REPO_ROOT,
+  SCHEMA as NEXTGEN_REDEMPTION_GATE_SCHEMA,
+  VERIFIED_REDEMPTION_RAIL_IDS,
+  evaluateRedemptionParArbGate,
+  loadVerifiedDepegLiveState,
+} from "./redemption_par_arb_gate.mjs";
+import {
   BPS as MC_BPS,
   BoundedDecodeCache,
   ExactHopQuoteCache,
@@ -236,6 +245,42 @@ function alertKey(plan) {
   return `${plan.routeKind}|${plan.chainName}|${plan.opportunityId}|${plan.direction}|${plan.regime}`;
 }
 
+/**
+ * Wave 44-A: Runner-wired I2 / H15 / P15 Depeg-With-Redemption Par-Arbitrage Parity Gate
+ * verifying active solvent redemption rails (`SKY_PSM`, `CIRCLE_USDC`, `ETHENA_MINT_REDEEM`),
+ * hard-refusing algorithmic/unbacked/paused rails, and supporting optional read-only
+ * `state/stable_depeg_kimchi_live.json` context (Pure Lane A, `STABLE_DEPEG_LIVE_ARMED=0`).
+ */
+export function evaluateDepegWithRedemptionGate(params = {}) {
+  const res = evaluateRedemptionParArbGate(params);
+  return {
+    ...res,
+    runnerWired: true,
+    liveArmed: false,
+    liveBroadcastCapable: BROADCAST_CAPABLE,
+    broadcastsAttempted: 0,
+  };
+}
+
+export { ACTIVE_REDEMPTION_RAILS, VERIFIED_REDEMPTION_RAIL_IDS, loadVerifiedDepegLiveState };
+
+function inferRedemptionRailForPlan(item) {
+  const stable = String(item?.protocolStable || item?.intermediateToken || item?.pair?.split("/")?.[0] || "")
+    .trim()
+    .toUpperCase();
+  const psm = String(item?.psmProtocol || "").trim().toUpperCase();
+  if (psm.includes("SKY") || stable === "USDS" || stable === "DAI") {
+    return { asset: stable === "DAI" ? "DAI" : "USDS", rail: "SKY_PSM", backed: true };
+  }
+  if (stable === "USDC") {
+    return { asset: "USDC", rail: "CIRCLE_USDC", backed: true };
+  }
+  if (stable === "USDE") {
+    return { asset: "USDE", rail: "ETHENA_MINT_REDEEM", backed: true };
+  }
+  return { asset: stable || "UNKNOWN", rail: psm || "UNVERIFIED_RAIL", backed: item?.status !== "BLOCKED" };
+}
+
 export async function runCycle({
   cfg,
   now = () => Date.now(),
@@ -245,6 +290,7 @@ export async function runCycle({
   rpcByChain = new Map(),
   lastAlerts = new Map(),
   say = () => {},
+  depegStatePath = null,
 } = {}) {
   const nowMs = now();
   const statusFile = path.join(cfg.stateDir, sample ? "keeper_status.sample.json" : "keeper_status.json");
@@ -290,8 +336,44 @@ export async function runCycle({
     sample,
   });
 
+  const evalNowMs = Math.max(1, Math.floor(nowMs));
+  const resolvedStatePath = depegStatePath ?? path.join(DEPEG_REPO_ROOT, DEFAULT_DEPEG_LIVE_STATE_REL_PATH);
+  const liveDepegState = sample ? null : loadVerifiedDepegLiveState(resolvedStatePath, { nowMs: evalNowMs });
+  const redemptionEvaluations = [];
+
   let alerts = 0;
   for (const plan of scan.plans) {
+    const inferred = inferRedemptionRailForPlan(plan);
+    const parDisc = typeof plan.depegBp === "bigint" && plan.depegBp > 0n ? plan.depegBp : 0n;
+    const redeemFee = typeof plan.psmFeeBps === "bigint" && plan.psmFeeBps >= 0n ? plan.psmFeeBps : 0n;
+    const gated = evaluateDepegWithRedemptionGate({
+      asset: inferred.asset,
+      redemptionRail: inferred.rail,
+      isBacked: inferred.backed,
+      parDiscountBps: parDisc,
+      gasBps: 2n,
+      swapFeeBps: 5n,
+      redemptionFeeBps: redeemFee,
+      timeValueBps: 3n,
+      minNetEdgeBps: 15n,
+      notionalUsdMicro: typeof plan.optimalFlashUsdMicro === "bigint" && plan.optimalFlashUsdMicro > 0n ? plan.optimalFlashUsdMicro : 50_000n * USD_MICRO,
+      redemptionCapacityUsdMicro: typeof plan.psmCapUsdMicro === "bigint" && plan.psmCapUsdMicro > 0n ? plan.psmCapUsdMicro : 1_000_000n * USD_MICRO,
+      observedMs: evalNowMs,
+      nowMs: evalNowMs,
+      depegLiveState: liveDepegState,
+      env: { STABLE_DEPEG_LIVE_ARMED: "0" },
+    });
+    redemptionEvaluations.push({
+      opportunityId: plan.opportunityId ?? null,
+      asset: gated.asset,
+      redemptionRail: gated.redemptionRail,
+      accepted: gated.accepted,
+      hardKnifeCatchBlocked: gated.hardKnifeCatchBlocked,
+      parDiscountBps: gated.parDiscountBps,
+      netEdgeBps: gated.netEdgeBps,
+      reasons: gated.reasons,
+    });
+
     const key = alertKey(plan);
     const last = lastAlerts.get(key);
     if (last !== undefined && cycle - last < REALERT_EVERY_CYCLES) continue;
@@ -305,6 +387,28 @@ export async function runCycle({
 
   for (const res of scan.results) {
     if (res.status === "BLOCKED") {
+      const inferred = inferRedemptionRailForPlan(res);
+      const blockedGate = evaluateDepegWithRedemptionGate({
+        asset: inferred.asset,
+        redemptionRail: inferred.rail,
+        isBacked: false,
+        backingModel: "UNBACKED",
+        parDiscountBps: typeof res.depegBp === "bigint" && res.depegBp > 0n ? res.depegBp : 100n,
+        observedMs: evalNowMs,
+        nowMs: evalNowMs,
+        env: { STABLE_DEPEG_LIVE_ARMED: "0" },
+      });
+      redemptionEvaluations.push({
+        opportunityId: res.opportunityId ?? null,
+        asset: blockedGate.asset,
+        redemptionRail: blockedGate.redemptionRail,
+        accepted: blockedGate.accepted,
+        hardKnifeCatchBlocked: blockedGate.hardKnifeCatchBlocked,
+        parDiscountBps: blockedGate.parDiscountBps,
+        netEdgeBps: blockedGate.netEdgeBps,
+        reasons: blockedGate.reasons,
+      });
+
       appendEvent(eventsFile, {
         ts: nowMs,
         type: "BROKEN_PEG_BLOCKED",
@@ -330,6 +434,22 @@ export async function runCycle({
     });
   }
 
+  const nextgenRedemptionParArb = {
+    schema: NEXTGEN_REDEMPTION_GATE_SCHEMA,
+    runnerWired: true,
+    liveArmed: false,
+    liveBroadcastCapable: BROADCAST_CAPABLE,
+    broadcastsAttempted: 0,
+    verifiedRails: [...VERIFIED_REDEMPTION_RAIL_IDS],
+    liveStateAvailable: liveDepegState?.available === true,
+    liveStateVerified: liveDepegState?.verified === true,
+    evaluatedCount: redemptionEvaluations.length,
+    acceptedCount: redemptionEvaluations.filter((e) => e.accepted).length,
+    rejectedCount: redemptionEvaluations.filter((e) => !e.accepted).length,
+    hardKnifeCatchBlockedCount: redemptionEvaluations.filter((e) => e.hardKnifeCatchBlocked).length,
+    evaluations: redemptionEvaluations,
+  };
+
   const doc = {
     ...base,
     halted: false,
@@ -344,6 +464,7 @@ export async function runCycle({
       byRegime: scan.byRegime,
       plans: scan.plans,
     },
+    nextgenRedemptionParArb,
     alerts,
   };
   atomicWriteFileSync(statusFile, safeJson(doc));
