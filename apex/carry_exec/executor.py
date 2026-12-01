@@ -137,7 +137,7 @@ def check_caps(cfg: E.Config, grant: Optional[gate.Grant]) -> None:
         if cfg.hl_funding_stop_h is None or not Decimal(0) < cfg.hl_funding_stop_h <= gate.HL_FUNDING_STOP_PER_H:
             raise gate.GateRefused(f"production keeps the HL funding stop at or under {gate.HL_FUNDING_STOP_PER_H} an hour (hl_funding_stop_h)")
         lev = cfg.max_portfolio_leverage
-        if lev is not None and (not lev.is_finite() or not Decimal(0) < lev <= gate.MAX_PORTFOLIO_LEVERAGE):
+        if lev is not None and (not isinstance(lev, Decimal) or not lev.is_finite() or not Decimal(0) < lev <= gate.MAX_PORTFOLIO_LEVERAGE):
             raise gate.GateRefused(f"production keeps the book's gross at or under {gate.MAX_PORTFOLIO_LEVERAGE}x its equity "
                                    "(max_portfolio_leverage)")
         ref = E.Config()

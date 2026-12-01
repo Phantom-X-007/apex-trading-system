@@ -59,12 +59,22 @@ class _ShadowPerp:
 
     # -- rules and books
     def load_instruments(self, rows: Iterable[Mapping[str, Any]]) -> Dict[str, E.Rules]:
-        """Rows not trading are left out (their rules stay unread); a malformed trading row raises and loads nothing."""
-        got = {}
+        """Rows not trading are evicted on refresh (their rules stay unread); a malformed trading row raises and changes nothing."""
+        got: Dict[str, Tuple[E.Rules, Decimal]] = {}
+        evict = set()
         for r in rows:
-            one = self._instrument(r) if isinstance(r, Mapping) else None
+            if not isinstance(r, Mapping):
+                continue
+            one = self._instrument(r)
             if one is not None:
                 got[one[0]] = one[1:]
+                evict.discard(one[0])
+            else:
+                sym = r.get("instId") if self.venue == OKX else r.get("symbol")
+                if isinstance(sym, str) and sym and sym not in got:
+                    evict.add(sym)
+        for s in evict:
+            self._rules.pop(s, None)
         self._rules.update(got)
         return {s: v[0] for s, v in got.items()}
 
@@ -125,8 +135,8 @@ class _ShadowPerp:
             raise E.DataError(f"reference {cfb.S(it.ref_px)} is more than {MAX_SLIP_BP} bp off the fresh book's mid {cfb.S(mid)}")
         band = it.slip_bp / E.BP
         px = E.floor_to(it.ref_px * (ONE + band), rules.tick) if it.side == E.BUY else E.ceil_to(it.ref_px * (ONE - band), rules.tick)
-        if px <= 0 or (not it.reduce_only and it.qty * px < rules.min_notional):
-            raise E.DataError("the limit rounds to zero or the opening is below the venue's minimum notional")
+        if px <= 0 or abs(px / mid - ONE) * E.BP > MAX_SLIP_BP or (not it.reduce_only and it.qty * px < rules.min_notional):
+            raise E.DataError("the limit rounds to zero, passes the 100 bp mid band, or the opening is below minimum notional")
         size = it.qty / unit
         if size * unit != it.qty:
             raise E.DataError(f"{cfb.S(it.qty)} is not a whole number of order units of {cfb.S(unit)}")
@@ -233,10 +243,15 @@ def transfer_advisory(venues: Mapping[str, Tuple[Any, Any]], amber_gap: Decimal 
             raise ValueError("thresholds, step_usdc and max_usdc must be finite positive Decimals")
     if not amber_gap < red_gap:
         raise ValueError("amber_gap must be below red_gap")
+    if not isinstance(venues, Mapping):
+        return TransferAdvisory(UNREAD, reason="venues must be a mapping: no advice on unread data")
     acct: Dict[str, Tuple[Decimal, Decimal]] = {}
     for v in sorted(venues):
         try:
-            acct[v] = (_pos(venues[v][0], f"{v} margin used", allow_zero=True), _pos(venues[v][1], f"{v} equity"))
+            pair = venues[v]
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(f"{v}: expected a 2-tuple of (margin used, equity)")
+            acct[v] = (_pos(pair[0], f"{v} margin used", allow_zero=True), _pos(pair[1], f"{v} equity"))
         except (ValueError, TypeError, IndexError, KeyError) as e:
             return TransferAdvisory(UNREAD, reason=f"{str(e)[:120]}: no advice on unread data")
     if len(acct) < 2:
@@ -249,8 +264,15 @@ def transfer_advisory(venues: Mapping[str, Tuple[Any, Any]], amber_gap: Decimal 
     if level == GREEN:
         return TransferAdvisory(GREEN, util, reason=f"utilization gap {(gap * 100).quantize(Decimal('0.1'))} pp: no transfer advised")
     (uh, eh), (ul, el) = acct[hi], acct[lo]                      # not GREEN: uh > 0
-    x = (uh * el - ul * eh) / (uh + ul)                          # both venues at the pooled (uh + ul) / (eh + el) afterwards
-    amt = E.floor_to(max(min(x, max_usdc if max_usdc is not None else x), ZERO), step_usdc)
+    cap_bound = min(venue_cap, ONE)
+    if ul == 0:
+        x = max(uh / amber_gap - eh, ZERO)                       # bring hi down to amber_gap without emptying an idle venue
+        avail = max(el - max(step_usdc, el * Decimal("0.10")), ZERO)
+    else:
+        x = (uh * el - ul * eh) / (uh + ul)                      # both venues at the pooled (uh + ul) / (eh + el) afterwards
+        avail = max(min(el - ul, el - ul / cap_bound), ZERO)     # never breach lo's venue_cap or free equity
+    bound = min(x, avail, max_usdc) if max_usdc is not None else min(x, avail)
+    amt = E.floor_to(max(bound, ZERO), step_usdc)
     if amt == 0:
         return TransferAdvisory(level, util, reason=f"{hi} {pct[hi]} % vs {lo} {pct[lo]} %: no transfer of {cfb.S(step_usdc)} USDC or more "
                                                     "evens the venues; reduce exposure instead")

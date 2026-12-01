@@ -413,3 +413,36 @@ def test_transfer_advisory_refuses_blind_data_and_cannot_claim_automation():
         VA.TransferAdvisory(VA.RED, automated_transfer_capable=True)
     with pytest.raises(ValueError, match="owner-action only"):
         VA.TransferAdvisory(VA.RED, requires_owner_execution=False)
+
+
+def test_review_fixes_transfer_bounds_unread_mid_band_and_eviction():
+    # P1 #1: never exceed free equity, never breach source venue_cap, never drain idle source to $0
+    over = VA.transfer_advisory({"hi": (Dm("1500"), Dm("1000")), "lo": (Dm("700"), Dm("1000"))})
+    assert over.amount_usdc == Dm("125") and Dm("700") / (Dm("1000") - over.amount_usdc) <= gate.MAX_VENUE_MARGIN_FRAC
+    both_over = VA.transfer_advisory({"hi": (Dm("1200"), Dm("1000")), "lo": (Dm("1100"), Dm("1000"))})
+    assert both_over.level == VA.RED and both_over.amount_usdc == 0
+    cap_safe = VA.transfer_advisory({"hi": (Dm("950"), Dm("1000")), "lo": (Dm("750"), Dm("1000"))})
+    assert cap_safe.amount_usdc == Dm("62") and Dm("750") / (Dm("1000") - cap_safe.amount_usdc) <= gate.MAX_VENUE_MARGIN_FRAC
+    idle = VA.transfer_advisory({"binance": (Dm("0"), Dm("1000")), "hyperliquid": (Dm("250"), Dm("1000"))})
+    assert idle.level == VA.AMBER and idle.amount_usdc == Dm("250") and Dm("1000") - idle.amount_usdc > 0
+    idle_hi = VA.transfer_advisory({"binance": (Dm("0"), Dm("1000")), "hyperliquid": (Dm("900"), Dm("1000"))})
+    assert idle_hi.level == VA.RED and idle_hi.amount_usdc == Dm("900") and Dm("1000") - idle_hi.amount_usdc == Dm("100")
+
+    # P1 #2: non-mapping and 2-char numeric strings return UNREAD
+    assert VA.transfer_advisory(None).level == VA.UNREAD  # type: ignore[arg-type]
+    assert VA.transfer_advisory({"binance": "59", "hyperliquid": (Dm("500"), Dm("1000"))}).level == VA.UNREAD  # type: ignore[dict-item]
+
+    # P1 #3: rounded IOC limit px cannot exceed 100 bp from fresh mid even when ref_px and slip_bp individually pass
+    _, _, okx, byb = adapters()
+    stacked_sell = intent(okx, side=E.SELL, ref="49501", slip="100")  # -100 bp ref + 100 bp slip => ~-200 bp limit
+    assert okx.send(stacked_sell).via == "guard" and okx.shadow_orders() == {}
+    stacked_buy = intent(byb, side=E.BUY, qty="0.005", ref="50499", slip="100")
+    assert byb.send(stacked_buy).via == "guard" and byb.shadow_orders() == {}
+
+    # P1 #4: suspended / closed symbols on refresh are evicted from _rules
+    okx.load_instruments([{**OKX_ROW, "state": "suspend"}])
+    with pytest.raises(E.DataError, match="unread or not trading"):
+        okx.rules("BTC", "BTC-USDT-SWAP")
+    byb.load_instruments([{**BYBIT_ROW, "status": "Closed"}])
+    with pytest.raises(E.DataError, match="unread or not trading"):
+        byb.rules("BTC", "BTCUSDT")
