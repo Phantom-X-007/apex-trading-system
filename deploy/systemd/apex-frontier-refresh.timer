@@ -1,0 +1,15 @@
+# Starts apex-frontier-refresh.service every 30 minutes (Wave 44-B). Enable this timer, not the service:
+#   sudo systemctl enable --now apex-frontier-refresh.timer      journalctl -u apex-frontier-refresh -f      systemctl list-timers apex-frontier-refresh
+[Unit]
+Description=APEX fast public refresh, every 30 minutes
+Documentation=file:///home/apex/apex-trading-system/deploy/README_VPS_FLEET.md
+
+[Timer]
+# The first pass two minutes after boot, then 30 minutes after each pass last started. A pass still running is never started twice.
+OnBootSec=2min
+OnUnitActiveSec=30min
+AccuracySec=30s
+Unit=apex-frontier-refresh.service
+
+[Install]
+WantedBy=timers.target

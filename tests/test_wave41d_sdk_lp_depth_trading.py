@@ -330,7 +330,7 @@ def test_terminal_edition_refuses_every_owner_route_before_any_io(path):
     assert never.calls == 0
 
 
-@pytest.mark.parametrize("path", ["/api/overview", "/api/stream/extra", "/api/depthx", "/tearsheet.html", "/", "/api", "/export/monthly_lp_pack.csv",
+@pytest.mark.parametrize("path", ["/api/overview/extra", "/api/stream/extra", "/api/depthx", "/tearsheet.html", "/", "/api", "/export/monthly_lp_pack.csv",
                                   "/api/venues/connectivity", "/api/ddq", "/api/shocks", "/static/app.js"])
 def test_terminal_edition_is_default_deny_outside_the_allowlist(path):
     never = _NeverOpener()
@@ -355,7 +355,7 @@ def test_permission_error_carries_the_path_but_never_the_token():
 def test_allowlist_canonicalises_and_is_exactly_the_licensed_surface():
     assert SDK.check_licensed_endpoint("/API/Depth/") == "/api/depth"
     assert SDK.check_licensed_endpoint("/api/candles?coin=BTC") == "/api/candles"
-    assert set(SDK.LICENSED_TERMINAL_ENDPOINTS) == {"/api/ping", "/api/candles", "/api/depth", "/api/stream", "/api/options", "/api/apex2"}
+    assert set(SDK.LICENSED_TERMINAL_ENDPOINTS) == {"/api/ping", "/api/candles", "/api/depth", "/api/stream", "/api/options", "/api/apex2", "/api/overview"}
     assert not (set(SDK.LICENSED_TERMINAL_ENDPOINTS) & set(SDK.OWNER_ONLY_PATH_PREFIXES))
     for must in ("/api/admin", "/api/controls", "/api/phone", "/api/logs", "/api/audit", "/api/services"):
         assert must in SDK.OWNER_ONLY_PATH_PREFIXES
@@ -380,7 +380,7 @@ def test_base_client_surface_is_unchanged_and_still_read_only():
         assert name in SDK.__all__
     assert not any(n.startswith(("post", "put", "delete", "patch", "send", "place", "arm")) for n in dir(SDK.TerminalEditionClient) if not n.startswith("_"))
     assert issubclass(SDK.TerminalEditionClient, SDK.ApexTerminalClient)
-    assert SDK.SDK_VERSION == "1.1.0"
+    assert SDK.SDK_VERSION == "1.2.0"
 
 
 def test_licensed_reads_hit_only_licensed_routes_with_the_token_in_the_header_only():

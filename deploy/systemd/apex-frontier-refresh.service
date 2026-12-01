@@ -1,0 +1,58 @@
+# APEX fast public refresh (Wave 44-B). One pass of scripts/refresh_live_master_app.py --fast-public-only, started every 30 minutes by
+# apex-frontier-refresh.timer. Public feeds only: no key, no order, and it cannot write state/mainnet. Disarmed by construction.
+# Install:  sudo install -m 644 deploy/systemd/apex-frontier-refresh.service deploy/systemd/apex-frontier-refresh.timer /etc/systemd/system/
+#           sudo systemctl daemon-reload && sudo systemctl enable --now apex-frontier-refresh.timer
+# Enable the timer, not this service. Adjust paths / the interpreter with `sudo systemctl edit apex-frontier-refresh` (a drop-in), never by editing this file.
+# The interpreter is the repository's virtualenv (pip install -r deploy/requirements.txt -c requirements.lock). As `apex`: mkdir -p state data logs reports.
+# The same loop in a container: `docker compose -f deploy/compose.yml --profile frontier-refresh up -d frontier-refresh`.
+[Unit]
+Description=APEX fast public refresh (public feeds only, no key, no orders)
+Documentation=file:///home/apex/apex-trading-system/deploy/README_VPS_FLEET.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=apex
+Group=apex
+WorkingDirectory=/home/apex/apex-trading-system
+ExecStart=/home/apex/apex-trading-system/.venv/bin/python -m scripts.refresh_live_master_app --fast-public-only --state-dir state --timeout-s 8
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Nice=10
+# A pass takes a few seconds; the generous limit only catches a hung socket.
+TimeoutStartSec=900
+
+# Hardening. state/ data/ logs/ reports/ are the only writable paths and state/mainnet inside state/ is read-only again on top:
+# the refresh can read the mainnet folder and never forge ARMED (Audit Y07 / H-03). A leading '-' ignores a folder that does not exist yet.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/apex/apex-trading-system/state
+ReadWritePaths=-/home/apex/apex-trading-system/data
+ReadWritePaths=-/home/apex/apex-trading-system/logs
+ReadWritePaths=-/home/apex/apex-trading-system/reports
+ReadOnlyPaths=-/home/apex/apex-trading-system/state/mainnet
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# numpy / scipy / numba may map writable+executable memory for their kernels; MemoryDenyWriteExecute=yes could crash them.
+MemoryDenyWriteExecute=no
+UMask=0077
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=apex-frontier-refresh

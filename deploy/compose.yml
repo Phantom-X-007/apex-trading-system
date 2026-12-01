@@ -7,6 +7,9 @@
 # to "apex-server" on every server, so a second server built from the same files took the first one's name and its arming (deploy/README.md).
 # Healthchecks show in `docker compose ps` (healthy / unhealthy). Docker does not restart an unhealthy container by itself; the restart policy
 # covers a process that exits, and hl_status's alerts cover the rest.
+# Wave 44-B added four more opt-in ones, each behind its own profile and each disarmed (LIVE_ARMED stays 0, nothing writes state/mainnet):
+# frontier-refresh, telegram-killswitch, fleet (service fleet-supervisor) and commercial-terminal (service caddy-terminal). Their notes sit
+# above them at the end of this file.
 x-health: &health
   interval: 5m
   timeout: 60s
@@ -202,3 +205,128 @@ services:
     healthcheck:              # the loop holds its lock while it lives (apex/singleton.py)
       <<: *health
       test: ["CMD", "python", "-m", "apex.singleton", "held", "fullrate"]
+
+  # ------------------------------------------------------------------------------------------------ Wave 44-B: opt-in operations profiles
+  # Four more, each behind its own profile and each disarmed: docker compose -f deploy/compose.yml --profile <name> up -d <service>.
+  # None of them takes a key and none places an order. None of them can write state/mainnet: the three that mount ../state repeat the
+  # read-only mainnet shield (Audit Y07 / H-03); Caddy mounts no APEX state at all.
+  # None of them uses `${VAR:?}`. Compose interpolates every service in the file whether its profile is on or not (measured on compose
+  # v2.39, 2026-12-01), so one required variable here would stop `up` of the six default services too. Each one fails closed at its own
+  # start instead: the bot refuses an empty token or chat id (exit 2), Caddy an empty domain.
+
+  frontier-refresh:         # the fast public refresh (scripts/refresh_live_master_app.py --fast-public-only) every 30 minutes: public feeds only, no key, no order
+    <<: *apex
+    profiles: ["frontier-refresh"]
+    depends_on:
+      owner:
+        condition: service_completed_successfully
+    volumes:                # the image carries only scripts/hl_tick.py and prune_data.py; the refresh imports scripts.refresh_all_intel and more, so scripts/ comes in read-only
+      - ../data:/app/data
+      - ../state:/app/state
+      - ../state/mainnet:/app/state/mainnet:ro   # Audit Y07 / H-03: the refresh cannot forge ARMED
+      - ../logs:/app/logs
+      - ../reports:/app/reports
+      - ../scripts:/app/scripts:ro
+    command: >
+      sh -c 'while true; do
+      python -m scripts.refresh_live_master_app --fast-public-only --state-dir state --timeout-s 8
+      || echo "fast public refresh failed: next try after the pause";
+      sleep 1800; done'
+    healthcheck:              # the refresh rewrites state/intel_summary.json whenever a live feed answered: two hours old means the feeds or the loop are down
+      <<: *health
+      test: ["CMD", "python", "-c", "import pathlib,sys,time; p=pathlib.Path('state/intel_summary.json'); sys.exit(0 if p.is_file() and time.time()-p.stat().st_mtime < 7200 else 1)"]
+
+  telegram-killswitch:      # Audit A9: the owner's phone halts the fleet (/halt all, /halt <desk or bot>) and reads /status. It never arms, never orders, never clears a HALT
+    <<: *apex
+    profiles: ["telegram-killswitch"]
+    depends_on:
+      owner:
+        condition: service_completed_successfully
+    volumes:                # state/paper is the only place it writes (HALT files, replay guard, heartbeat)
+      - ../state:/app/state
+      - ../state/mainnet:/app/state/mainnet:ro   # Audit Y07 / H-03: a phone command cannot forge ARMED either
+    command: python -m apex.telegram_killswitch_bot --run --root /app
+    healthcheck:              # the loop stamps state/paper/telegram_killswitch/heartbeat.json after every poll, a failed poll included
+      <<: *health
+      interval: 1m
+      start_period: 1m
+      test: ["CMD", "python", "-c", "import pathlib,sys,time; p=pathlib.Path('state/paper/telegram_killswitch/heartbeat.json'); sys.exit(0 if p.is_file() and time.time()-p.stat().st_mtime < 180 else 1)"]
+    environment:            # both are required: the bot exits 2 without them. The token only talks to this bot and cannot trade; the owner chat id is the authority
+      APEX_TELEGRAM_BOT_TOKEN: ${APEX_TELEGRAM_BOT_TOKEN:-}
+      APEX_TELEGRAM_OWNER_CHAT_ID: ${APEX_TELEGRAM_OWNER_CHAT_ID:-}
+
+  fleet-supervisor:         # the eleven zero-capital bots under deploy/fleet_supervisor.mjs, DISARMED. README_VPS_FLEET.md has the systemd route; this is the same supervisor in a container
+    profiles: ["fleet"]
+    image: node:22-slim     # dependency-free Node 22, as the supervisor's README says; the Python image has no Node
+    restart: always
+    init: true              # signals reach the supervisor, which stops its children itself
+    stop_grace_period: 30s
+    user: "1000:1000"       # the node image's own user, the same uid the owner step hands state/ to
+    working_dir: /app
+    depends_on:
+      owner:
+        condition: service_completed_successfully
+    command: ["node", "deploy/fleet_supervisor.mjs", "--run"]
+    environment:
+      APEX_FLEET_LIVE_ARMED: "0"   # the only arming line here and it stays 0 (arming needs this flag, the bot's allowLive in a config file and the bot's own key; never this file)
+      NODE_ENV: production
+      APEX_FLEET_ONLY: ${APEX_FLEET_ONLY:-}   # which of the eleven this host runs (Tokyo 9, Solana 2); empty means all
+    volumes:                # the repo read-only (the bots import across folders) with state/ writable: the supervisor writes only state/paper. RPC endpoints go in a compose override, never here
+      - ..:/app:ro
+      - ../state:/app/state
+      - ../state/mainnet:/app/state/mainnet:ro   # Audit Y07 / H-03
+    healthcheck:              # fleet_supervisor_status.json carries supervisor.heartbeat_ms, rewritten every few seconds
+      <<: *health
+      interval: 1m
+      start_period: 2m
+      test: ["CMD", "node", "-e", "const f=JSON.parse(require('fs').readFileSync('state/paper/fleet_supervisor_status.json','utf8')); process.exit(Date.now()-f.supervisor.heartbeat_ms<60000?0:1)"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  caddy-terminal:           # the public edge of the commercial APEX TERMINAL: Caddy in front of the app's loopback listener, serving only the licensed read-only routes in the Caddyfile
+    profiles: ["commercial-terminal"]
+    image: caddy:2.8.4-alpine
+    restart: always
+    init: true
+    # Host network, because the app listens on 127.0.0.1 and nowhere else (apex/app/server.py): Caddy binds 80 and 443 itself and proxies to the app's port. The
+    # only service besides `app` on the host's network, and the only one that is reachable from the internet; it mounts no APEX state, so it cannot read or write state/mainnet.
+    network_mode: host
+    cap_drop: ["ALL"]
+    cap_add: ["NET_BIND_SERVICE"]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    command:                # refuses to start with an empty domain: an empty site address would serve plain HTTP for every host name
+      - sh
+      - -c
+      - 'test -n "$$APEX_TERMINAL_DOMAIN" || { echo "APEX_TERMINAL_DOMAIN is empty: set it in deploy/.env"; exit 2; }; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile'
+    environment:            # the Caddyfile reads these as {$NAME}; the upstream and Host default to the app's loopback address
+      APEX_TERMINAL_DOMAIN: ${APEX_TERMINAL_DOMAIN:-}
+      APEX_TERMINAL_UPSTREAM: ${APEX_TERMINAL_UPSTREAM:-127.0.0.1:8766}
+      APEX_TERMINAL_ORIGIN_HOST: ${APEX_TERMINAL_ORIGIN_HOST:-127.0.0.1:8766}
+    volumes:
+      - type: bind
+        source: ./caddy_apex_terminal.Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind:
+          create_host_path: false   # a missing Caddyfile stops the start; without this compose would make a directory of that name
+      - caddy-data:/data            # the ACME account and certificates: kept across a recreate, or Let's Encrypt's rate limit bites
+      - caddy-config:/config
+    healthcheck:
+      <<: *health
+      interval: 1m
+      start_period: 1m
+      test: ["CMD-SHELL", "pidof caddy > /dev/null"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  caddy-data:
+  caddy-config:

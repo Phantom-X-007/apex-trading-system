@@ -23,10 +23,19 @@ Hard Zero-Trust & Lane-A Invariants:
     IDs, symlinks escaping ``state/paper``, and any ``ARMED`` path.
   - Every log line, error string, status report, and reply is scrubbed of secrets, Telegram
     bot tokens, private keys, private RPC URLs, and raw ``0x`` addresses.
+  - ``/status`` is read-only and fail-closed: besides the desk / bot HALT view (all 11 zero-capital bots,
+    matching ``deploy/fleet_supervisor.mjs``) it adds compact summary lines for
+    ``state/cross_desk_alpha_bridge.json``, ``state/live_funding_readiness.json`` and the four Wave 42-B
+    frontier public recorders. Only allowlisted codes and small integers are copied out of those files
+    (never a free-text field, symbol, address or path); a missing file reads ABSENT and a corrupt,
+    wrong-schema, live-order-claiming or future-dated one reads INVALID.
 
 CLI:
   python -m apex.telegram_killswitch_bot --check-config --owner-chat-id <INT> [--root DIR]
   python -m apex.telegram_killswitch_bot --dry-run-sim
+  python -m apex.telegram_killswitch_bot --run [--root DIR] [--owner-chat-id <INT>] [--interval-s 3]
+      (long-running poller; token and chat id come from APEX_TELEGRAM_BOT_TOKEN / APEX_TELEGRAM_OWNER_CHAT_ID;
+       writes state/paper/telegram_killswitch/heartbeat.json after every poll; exits 2 on a bad config)
 """
 from __future__ import annotations
 
@@ -38,8 +47,10 @@ import math
 import os
 import re
 import secrets
+import signal
 import stat
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -73,13 +84,22 @@ DEFAULT_HIGH_SIZE_TAP_THRESHOLD_USD: Decimal = Decimal("10000")
 _MAX_HTTP_BYTES: int = 1_048_576
 _MAX_JSON_BYTES: int = 4_194_304
 
+# /status context lines (Wave 44-B): a snapshot older than this reads STALE. Display only: it never gates a HALT.
+STATE_FRESH_MAX_AGE_S: int = 6 * 3_600
+_STATE_FUTURE_SKEW_S: int = 300
+_MAX_EPOCH_MS: int = 10**13
+DEFAULT_POLL_INTERVAL_S: float = 3.0
+MAX_POLL_INTERVAL_S: float = 60.0
+_MAX_BACKOFF_S: float = 60.0
+
 _CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
 _ZERO = Decimal("0")
 _Q2 = Decimal("0.01")
 
 # ---------------------------------------------------------------------------
-# Strict allowlist: 10 APEX Desks (Section 9) + 10 Managed Zero-Capital Bots
-# (aligned with deploy/fleet_supervisor.mjs)
+# Strict allowlist: 10 APEX Desks (Section 9) + 11 Managed Zero-Capital Bots
+# (exactly the FLEET table of deploy/fleet_supervisor.mjs; Wave 44-B added meme_jito_bot, which
+# the first 10-bot list omitted, so a phone `/halt all` never wrote its HALT file)
 # ---------------------------------------------------------------------------
 APEX_DESKS: tuple[str, ...] = (
     "trend",
@@ -105,6 +125,7 @@ ZERO_CAP_BOTS: tuple[str, ...] = (
     "sol_jito_bot",
     "stablecoin_depeg_bot",
     "hypercore_evm_arb",
+    "meme_jito_bot",
 )
 
 # Relative paths strictly inside `<root>/state/paper`
@@ -118,6 +139,17 @@ _BOT_STATUS_FILES: Mapping[str, str] = {
     for bot in ZERO_CAP_BOTS
 }
 
+# The four Wave 42-B frontier public recorders (apex/live_public_recorders_frontier.py): state/<file>.json,
+# schema "apex.<file>.v1", stamped with recorded_at_ms. The short tag is what /status prints.
+_FRONTIER_RECORDERS: tuple[tuple[str, str], ...] = (
+    ("deribit_options_live", "deribit"),
+    ("defi_yields_pendle_live", "pendle"),
+    ("prediction_weather_calibration", "weather"),
+    ("stable_depeg_kimchi_live", "depeg"),
+)
+
+_STATE_FILE_RE = re.compile(r"[a-z0-9_]{1,64}\.json")
+_SAFE_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,39}")
 _DESK_ID_RE = re.compile(r"^[a-z0-9_]{1,48}$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _CMD_TOKEN_RE = re.compile(r"^(/[a-z0-9_]+)(?:@[A-Za-z0-9_]{3,64})?$", re.IGNORECASE)
@@ -435,6 +467,38 @@ def _utc_iso(ts_s: int) -> str:
     return datetime.fromtimestamp(ts_s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _safe_state_file(root: Path, filename: str) -> Path:
+    """`<root>/state/<filename>` for a READ-ONLY status view: a flat lowercase json name, never a symlinked state dir."""
+    if not isinstance(filename, str) or not _STATE_FILE_RE.fullmatch(filename):
+        raise KillSwitchError("INVALID_PATH", "Malformed state file name")
+    state = root.resolve() / "state"
+    if state.is_symlink():
+        raise KillSwitchError("SYMLINK_FORBIDDEN", "Refusing symlink state directory")
+    return state / filename
+
+
+def _clean_code(value: Any, *, default: str = "UNKNOWN") -> str:
+    """Allowlisted short code (letters, digits, `_.:-`); anything else, and any 0x-prefixed value, reads as `default`."""
+    if type(value) is int and 0 <= value <= 9:
+        return str(value)
+    if not isinstance(value, str):
+        return default
+    cand = value.strip()
+    if not _SAFE_CODE_RE.fullmatch(cand) or cand.lower().startswith("0x"):
+        return default
+    return cand.upper()
+
+
+def _small_int(value: Any) -> int | None:
+    return value if type(value) is int and 0 <= value <= 1_000_000_000 else None
+
+
+def _fmt_age_min(age_min: int | None) -> str:
+    if age_min is None:
+        return "?"
+    return f"{age_min}m" if age_min < 60 else f"{age_min // 60}h"
+
+
 # ---------------------------------------------------------------------------
 # Injectable Telegram Transport (Default HTTPS + Offline Injectable)
 # ---------------------------------------------------------------------------
@@ -531,6 +595,7 @@ class TelegramKillSwitchBot:
         self._tap_path = _safe_paper_path(config.root, "telegram_killswitch/tap_requests.json")
         self._audit_path = _safe_paper_path(config.root, "telegram_killswitch/audit.jsonl")
         self._global_halt_path = _safe_paper_path(config.root, "GLOBAL_HALT")
+        self._heartbeat_path = _safe_paper_path(config.root, "telegram_killswitch/heartbeat.json")
 
     def _scrub(self, text: Any) -> str:
         return scrub_sensitive_text(text, extra_secrets=self._extra_secrets)
@@ -765,6 +830,179 @@ class TelegramKillSwitchBot:
                 continue
         return None
 
+    # --- read-only context lines for /status (Wave 44-B) ---
+    def _read_state_snapshot(
+        self, filename: str, schema: str, ts_key: str, *, now_s: int
+    ) -> tuple[str, int | None, Mapping[str, Any] | None]:
+        """Read ONE file under `<root>/state` without ever writing. Never raises.
+
+        Returns (state, age_min, doc) with state in OK | STALE | ABSENT | INVALID. The doc is returned only for
+        OK / STALE. INVALID means unreadable, duplicate-keyed, wrong schema, claiming it can place live orders,
+        not paper/shadow, missing or future-dated timestamp: the line fails closed and shows nothing from the file.
+        """
+        try:
+            path = _safe_state_file(self.config.root, filename)
+            if not os.path.lexists(path):
+                return "ABSENT", None, None
+            doc = _read_regular_json(path)
+        except Exception:
+            return "INVALID", None, None
+        if (
+            doc.get("schema") != schema
+            or doc.get("live_order_capable", False) is not False
+            or doc.get("paper_shadow_only", True) is not True
+        ):
+            return "INVALID", None, None
+        ts_ms = doc.get(ts_key)
+        if type(ts_ms) is not int or not 0 < ts_ms <= _MAX_EPOCH_MS:
+            return "INVALID", None, None
+        age_s = now_s - ts_ms // 1000
+        if age_s < -_STATE_FUTURE_SKEW_S:
+            return "INVALID", None, None
+        age_s = max(0, age_s)
+        return ("STALE" if age_s > STATE_FRESH_MAX_AGE_S else "OK"), age_s // 60, doc
+
+    def _summarize_bridge(self, now_s: int) -> dict[str, Any]:
+        state, age_min, doc = self._read_state_snapshot(
+            "cross_desk_alpha_bridge.json", "apex.cross_desk_alpha_bridge.v1", "generated_at_ms", now_s=now_s
+        )
+        out: dict[str, Any] = {
+            "state": state,
+            "age_min": age_min,
+            "defcon": None,
+            "new_risk_entries_blocked": None,
+            "veto_symbol_count": None,
+            "live_actionable": None,
+            "shadow_model": None,
+            "rejected": None,
+            "live_orders": None,
+        }
+        if doc is None:
+            return out
+        summary = doc.get("summary") if isinstance(doc.get("summary"), Mapping) else {}
+        ctx = doc.get("context_summary") if isinstance(doc.get("context_summary"), Mapping) else {}
+        posture = ctx.get("posture") if isinstance(ctx.get("posture"), Mapping) else {}
+        live_orders = _small_int(summary.get("live_order_count"))
+        if live_orders != 0:
+            # A shadow-only bridge must state exactly 0 live orders; anything else is not shown, only flagged.
+            out["state"] = "INVALID"
+            return out
+        veto_keys = (
+            "o4_active_symbols",
+            "o2_active_symbols",
+            "h1_veto_symbols",
+            "h2_veto_symbols",
+            "meme_shield_deny",
+            "blacklist",
+            "c14_exit",
+        )
+        veto_count = sum(min(len(ctx[k]), 10_000) for k in veto_keys if isinstance(ctx.get(k), list))
+        blocked = posture.get("new_risk_entries_blocked")
+        out.update(
+            defcon=_clean_code(posture.get("defcon"), default="UNKNOWN"),
+            new_risk_entries_blocked=blocked if type(blocked) is bool else None,
+            veto_symbol_count=veto_count,
+            live_actionable=_small_int(summary.get("live_actionable_count")),
+            shadow_model=_small_int(summary.get("shadow_model_count")),
+            rejected=_small_int(summary.get("rejected_count")),
+            live_orders=0,
+        )
+        return out
+
+    def _summarize_funding_readiness(self, now_s: int) -> dict[str, Any]:
+        state, age_min, doc = self._read_state_snapshot(
+            "live_funding_readiness.json", "apex.live_funding_readiness.v1", "as_of_ms", now_s=now_s
+        )
+        out: dict[str, Any] = {
+            "state": state,
+            "age_min": age_min,
+            "engineering_checks_passed": None,
+            "engineering_checks_total": None,
+            "stage_1_verdict": None,
+            "authorizes_capital": None,
+        }
+        if doc is None:
+            return out
+        if doc.get("authorizes_capital", False) is not False:
+            out["state"] = "INVALID"
+            return out
+        overall = doc.get("overall") if isinstance(doc.get("overall"), Mapping) else {}
+        out.update(
+            engineering_checks_passed=_small_int(overall.get("pre_account_engineering_checks_passed")),
+            engineering_checks_total=_small_int(overall.get("pre_account_engineering_checks_total")),
+            stage_1_verdict=_clean_code(overall.get("gas_only_stage_1_verdict")),
+            authorizes_capital=False,
+        )
+        return out
+
+    def _summarize_frontier_recorders(self, now_s: int) -> dict[str, Any]:
+        rows: dict[str, dict[str, Any]] = {}
+        fresh = 0
+        for name, tag in _FRONTIER_RECORDERS:
+            state, age_min, doc = self._read_state_snapshot(
+                f"{name}.json", f"apex.{name}.v1", "recorded_at_ms", now_s=now_s
+            )
+            ok_src: int | None = None
+            total_src: int | None = None
+            if doc is not None and isinstance(doc.get("sources"), Mapping):
+                srcs = [s for s in doc["sources"].values() if isinstance(s, Mapping)]
+                total_src = min(len(srcs), 1_000)
+                ok_src = min(sum(1 for s in srcs if s.get("status") == "OK"), 1_000)
+            if state == "OK":
+                fresh += 1
+            rows[tag] = {"state": state, "age_min": age_min, "sources_ok": ok_src, "sources_total": total_src}
+        return {"fresh": fresh, "total": len(_FRONTIER_RECORDERS), "recorders": rows}
+
+    def _context_status(self, now_s: int) -> tuple[dict[str, Any], list[str]]:
+        """Compact, allowlisted read-only status lines for the bridge, funding readiness and frontier recorders."""
+        bridge = self._summarize_bridge(now_s)
+        funding = self._summarize_funding_readiness(now_s)
+        frontier = self._summarize_frontier_recorders(now_s)
+
+        def head(state: str, age_min: int | None) -> str:
+            if state in ("OK", "STALE"):
+                return f"{state} ({_fmt_age_min(age_min)})"
+            return "INVALID (failed closed)" if state == "INVALID" else state
+
+        def n(value: int | None) -> str:
+            return "?" if value is None else str(value)
+
+        if bridge["state"] in ("OK", "STALE"):
+            blocked = bridge["new_risk_entries_blocked"]
+            blocked_txt = "?" if blocked is None else ("YES" if blocked else "NO")
+            defcon = str(bridge["defcon"])
+            defcon_txt = defcon if defcon.startswith("DEFCON") else f"DEFCON {defcon}"
+            bridge_line = (
+                f"Bridge: {head(bridge['state'], bridge['age_min'])} | {defcon_txt} | "
+                f"entries blocked: {blocked_txt} | vetoes {n(bridge['veto_symbol_count'])} | "
+                f"live actionable {n(bridge['live_actionable'])} / shadow {n(bridge['shadow_model'])} / "
+                f"rejected {n(bridge['rejected'])} | live orders {n(bridge['live_orders'])}"
+            )
+        else:
+            bridge_line = f"Bridge: {head(bridge['state'], bridge['age_min'])}"
+
+        if funding["state"] in ("OK", "STALE"):
+            funding_line = (
+                f"Funding readiness: {head(funding['state'], funding['age_min'])} | engineering "
+                f"{n(funding['engineering_checks_passed'])}/{n(funding['engineering_checks_total'])} | "
+                f"stage 1 {funding['stage_1_verdict']} | capital authorized: NO"
+            )
+        else:
+            funding_line = f"Funding readiness: {head(funding['state'], funding['age_min'])}"
+
+        parts = []
+        for tag, row in frontier["recorders"].items():
+            if row["state"] in ("OK", "STALE"):
+                parts.append(f"{tag} {row['state']} {_fmt_age_min(row['age_min'])}")
+            else:
+                parts.append(f"{tag} {row['state']}")
+        frontier_line = f"Frontier recorders: {frontier['fresh']}/{frontier['total']} fresh | " + " | ".join(parts)
+
+        return (
+            {"bridge": bridge, "funding_readiness": funding, "frontier_recorders": frontier},
+            [bridge_line, funding_line, frontier_line],
+        )
+
     def _build_status_snapshot(self, *, now_s: int) -> tuple[dict[str, Any], str]:
         global_halted = self._global_halt_path.exists()
         desks_info: dict[str, dict[str, Any]] = {}
@@ -859,6 +1097,11 @@ class TelegramKillSwitchBot:
         gas_sum_str = f"${total_gas_1h.quantize(_Q2, rounding=ROUND_HALF_EVEN)}" if gas_known else "$0.00"
         lines.append(f"Reported Desk PnL Sum: {pnl_sum_str}")
         lines.append(f"Zero-Cap Bots: {bots_halted}/{len(ZERO_CAP_BOTS)} halted | Rolling 1h Gas Burn: {gas_sum_str}")
+        try:
+            context_details, context_lines = self._context_status(now_s)
+        except Exception:  # read-only extras must never take /status (or the loop) down
+            context_details, context_lines = {}, ["Context: UNAVAILABLE (failed closed)"]
+        lines.extend(context_lines)
 
         snap = {
             "as_of_utc": _utc_iso(now_s),
@@ -871,6 +1114,7 @@ class TelegramKillSwitchBot:
             "rolling_gas_burn_usd_1h": str(total_gas_1h.quantize(_Q2, rounding=ROUND_HALF_EVEN)),
             "pending_taps": pending_taps,
             "per_trade_approval_enabled": self.config.per_trade_approval_enabled,
+            **context_details,
         }
         return snap, self._scrub("\n".join(lines))
 
@@ -1206,6 +1450,67 @@ class TelegramKillSwitchBot:
                     self._append_audit({"at": _utc_iso(now), "code": "SEND_REPLY_ERROR", "detail": self._scrub(exc)})
         return results
 
+    # --- long-running poller (compose profile `telegram-killswitch`, systemd apex-telegram-killswitch) ---
+    def write_heartbeat(self, *, now_s: int, ok: bool, consecutive_failures: int) -> None:
+        """Atomic liveness stamp under state/paper/telegram_killswitch/ for the container / unit health probe. Best effort."""
+        try:
+            _atomic_write_json(
+                self._heartbeat_path,
+                {
+                    "schema": "apex.telegram_killswitch.heartbeat.v1",
+                    "updated_at_s": now_s,
+                    "updated_at_utc": _utc_iso(now_s),
+                    "last_poll_ok": bool(ok),
+                    "consecutive_failures": int(consecutive_failures),
+                },
+            )
+        except Exception:
+            pass
+
+    def run_forever(
+        self,
+        *,
+        interval_s: float = DEFAULT_POLL_INTERVAL_S,
+        max_polls: int | None = None,
+        clock: Callable[[], float] = time.time,
+        stop: threading.Event | None = None,
+        log: Callable[[str], Any] = print,
+    ) -> int:
+        """Poll Telegram until `stop` is set (or `max_polls` is reached, for tests). Never raises on a failed poll.
+
+        A failed poll (network, Telegram error, any handler error) is logged as a scrubbed code only, backs the
+        delay off (capped at 60 s) and the loop carries on: a flaky link must not take the kill switch down. Only the
+        owner ever receives a reply (poll_once). Exits 0 on stop; the caller maps config errors to exit 2 beforehand.
+        """
+        if type(interval_s) not in (int, float) or not math.isfinite(interval_s) or interval_s <= 0:
+            raise KillSwitchConfigError("INVALID_CONFIG_INT", "interval_s must be finite and > 0")
+        if max_polls is not None:
+            _validate_positive_int(max_polls, "max_polls")
+        stop = stop if stop is not None else threading.Event()
+        polls = 0
+        failures = 0
+        while not stop.is_set():
+            now_s = int(clock())
+            ok = True
+            try:
+                self.poll_once(now_s=now_s)
+                failures = 0
+            except KillSwitchError as exc:
+                ok = False
+                failures += 1
+                log(json.dumps({"event": "poll_failed", "code": exc.code, "consecutive_failures": failures}))
+            except Exception as exc:  # a handler / filesystem error: log the class only, never the text
+                ok = False
+                failures += 1
+                log(json.dumps({"event": "poll_error", "type": type(exc).__name__, "consecutive_failures": failures}))
+            self.write_heartbeat(now_s=now_s, ok=ok, consecutive_failures=failures)
+            polls += 1
+            if max_polls is not None and polls >= max_polls:
+                break
+            delay = interval_s if failures == 0 else min(interval_s * (2 ** min(failures, 5)), _MAX_BACKOFF_S)
+            stop.wait(delay)
+        return 0
+
 
 # ---------------------------------------------------------------------------
 # Deterministic Dry-Run Simulation & CLI
@@ -1297,13 +1602,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="APEX Audit A9 Zero-Trust Telegram Kill-Switch Bot")
     parser.add_argument("--check-config", action="store_true", help="Validate config fail-closed without network I/O")
     parser.add_argument("--dry-run-sim", action="store_true", help="Run isolated offline simulation in temp dir")
+    parser.add_argument("--run", action="store_true", help="Poll Telegram until stopped (token from APEX_TELEGRAM_BOT_TOKEN)")
     parser.add_argument("--root", type=Path, default=Path("."), help="Repository root directory")
     parser.add_argument("--owner-chat-id", default=None, help="Explicit integer owner chat ID (or env var)")
+    parser.add_argument(
+        "--interval-s", type=float, default=DEFAULT_POLL_INTERVAL_S, help="Seconds between polls (1 to 60; default 3)"
+    )
     args = parser.parse_args(argv)
 
     if args.dry_run_sim:
         print(json.dumps(run_dry_run_simulation(), indent=2))
         return 0
+
+    if args.run:
+        raw_cid = args.owner_chat_id if args.owner_chat_id is not None else os.environ.get(OWNER_CHAT_ID_ENV_VAR)
+        token = (os.environ.get(BOT_TOKEN_ENV_VAR) or "").strip() or None
+        try:
+            if token is None:
+                raise KillSwitchConfigError("MISSING_BOT_TOKEN", f"{BOT_TOKEN_ENV_VAR} is not set")
+            cid = _parse_strict_chat_id_str(raw_cid)
+            if not math.isfinite(args.interval_s) or not 1.0 <= args.interval_s <= MAX_POLL_INTERVAL_S:
+                raise KillSwitchConfigError("INVALID_CONFIG_INT", "--interval-s must be between 1 and 60")
+            cfg = KillSwitchConfig(root=args.root, owner_chat_id=cid, bot_token=token)
+            bot = TelegramKillSwitchBot(cfg)
+        except KillSwitchError as exc:
+            print(json.dumps({"ok": False, "code": exc.code, "message": scrub_sensitive_text(exc.message, extra_secrets=(token or "",))}, indent=2))
+            return 2
+        stop = threading.Event()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, lambda _signo, _frame: stop.set())
+            except (ValueError, OSError):  # not the main thread / platform without that signal
+                pass
+        print(json.dumps({"event": "started", "config": cfg.sanitized_summary()}), flush=True)
+        return bot.run_forever(interval_s=args.interval_s, stop=stop, log=lambda line: print(line, flush=True))
 
     if args.check_config:
         raw_cid = args.owner_chat_id if args.owner_chat_id is not None else os.environ.get(OWNER_CHAT_ID_ENV_VAR)

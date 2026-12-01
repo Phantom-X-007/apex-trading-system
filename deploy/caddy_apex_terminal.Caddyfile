@@ -1,0 +1,61 @@
+# Dedicated public Caddy instance. Use the service environment in the deployment guide.
+{
+	admin off
+	persist_config off
+	log default {
+		exclude http.log.access http.log.error
+	}
+}
+
+(terminal_upstream) {
+	header_up Host {$APEX_TERMINAL_ORIGIN_HOST}
+	header_up X-APEX-Edition terminal
+	header_up X-APEX-View-As viewer
+	header_up -Tailscale-User-*
+}
+
+(terminal_security) {
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		-Server
+	}
+}
+
+{$APEX_TERMINAL_DOMAIN} {
+	@write {
+		not method GET
+	}
+	@private path /api/admin /api/admin/* /api/controls /api/control /api/mainnet* /api/account* /api/logs* /api/audit* /api/services /api/shutdown /api/viewer /api/viewer/* /api/phone /reports /reports/* /tearsheet.html
+	@stream path /api/stream
+	@public_api path /api/ping /api/candles /api/depth /api/options /api/stream /api/apex2 /api/overview
+	@assets path /v2/* /favicon* /manifest*
+	@bootstrap path /v2/
+
+	route {
+		import terminal_security
+		respond @write 403
+		respond @private 403
+		# The origin can choose the classic shell from this parameter during link redemption.
+		uri @bootstrap query -classic
+		reverse_proxy @stream {$APEX_TERMINAL_UPSTREAM} {
+			import terminal_upstream
+			flush_interval -1
+		}
+		reverse_proxy @public_api {$APEX_TERMINAL_UPSTREAM} {
+			import terminal_upstream
+		}
+		reverse_proxy @assets {$APEX_TERMINAL_UPSTREAM} {
+			import terminal_upstream
+		}
+		respond 403
+	}
+
+	handle_errors {
+		import terminal_security
+		respond "Commercial Terminal temporarily unavailable" {err.status_code}
+	}
+}
