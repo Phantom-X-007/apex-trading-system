@@ -1,12 +1,19 @@
 """APEX Wave 35-A (Pure Lane A): Complete Estate Pillar, Engine, Data & Profit-Vertical Coverage-vs-Gap Master Auditor.
 
 One brutally honest, machine-verified answer to: "which pillars, engines, local datasets and profit
-verticals have we covered, and which did we miss or under-exploit?" - ready for Control Center ``22.1.0``.
+verticals have we covered, and which did we miss or under-exploit?" - ready for Control Center ``22.2.0``.
 
 Wave 41-F capstone: every Wave 40-41 engine is cited on the pillar it serves, and the 13 sealed Wave 40-41 snapshots
 (refresh Stages 27-39) count as state evidence only when their own SHA-256 seal verifies. A missed frontier (F01-F08) is
 credited as built only when the sealed Wave 40-B snapshot proves its engine ran and its causal prefix proof passed; its
 real-data evidence, edge status and the external prerequisites that remain are reported beside the credit.
+
+Wave 42-F capstone: the Wave 42-B zero-key public recorder module (``apex/live_public_recorders_frontier.py``) is cited on
+P04, P10, P11 and P15, and its 4 sealed snapshots (refresh Stages 40-43) count as state evidence only when their schema,
+read-only/paper posture and canonical SHA-256 seal verify (a hand-edited snapshot loses all credit). The append-only research
+tapes under ``data/recorders`` are credited by existence and size only (never opened). The IC Markets demo-only MQL5 EA
+(``mt5/APEX_Demo_ROC_Session_TripleSwap.mq5``) and its tester config are cited on P06 as non-Python assets: existence only,
+never parsed or opened, so the AST engine scan is unchanged.
 
 What is verified mechanically (never asserted from prose alone):
   * Engines: every engine module a pillar cites is looked up inside the repository and parsed with
@@ -63,8 +70,8 @@ LIVE_ORDER_CAPABLE: bool = False
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 SCHEMA: str = "apex.estate_verticals_gap_audit.v1"
 WAVE: str = "35-A"
-TARGET_CONTROL_CENTER_VERSION: str = "22.1.0"
-CAPSTONE_WAVE: str = "41-F"
+TARGET_CONTROL_CENTER_VERSION: str = "22.2.0"
+CAPSTONE_WAVE: str = "42-F"
 
 STATUS_LIVE_CAPABLE_DISARMED: str = "LIVE_CAPABLE_DISARMED"
 STATUS_COVERED_REAL_DATA_VERIFIED: str = "COVERED_REAL_DATA_VERIFIED"
@@ -739,11 +746,133 @@ def load_frontier_engine_snapshots(state_dir: Optional[Path]) -> Dict[str, Dict[
     return out
 
 
-def _evidence_present(state_dir: Optional[Path], rel: str, sealed: Mapping[str, Mapping[str, Any]]) -> bool:
-    """Existence for the classic evidence names; a verified seal for the 13 Wave 40-41 snapshots."""
+# Wave 42-F: the 4 sealed Wave 42-B public recorder snapshots (refresh Stages 40-43): (key, file, schema, tape under
+# data/recorders, pillars served). Read only to verify their seals; the tapes are never opened.
+_FRONTIER_RECORDER_MODULE: str = "apex/live_public_recorders_frontier.py"
+_FRONTIER_RECORDER_SNAPSHOTS: Tuple[Tuple[str, str, str, str, Tuple[str, ...]], ...] = (
+    ("deribit_options_live", "deribit_options_live.json", "apex.deribit_options_live.v1", "deribit_options_surface.jsonl", ("P04",)),
+    ("defi_yields_pendle_live", "defi_yields_pendle_live.json", "apex.defi_yields_pendle_live.v1", "defi_yields_pendle.jsonl", ("P10",)),
+    ("prediction_weather_calibration", "prediction_weather_calibration.json", "apex.prediction_weather_calibration.v1",
+     "prediction_weather_resolutions.jsonl", ("P11",)),
+    ("stable_depeg_kimchi_live", "stable_depeg_kimchi_live.json", "apex.stable_depeg_kimchi_live.v1",
+     "stable_depeg_kimchi_episodes.jsonl", ("P15",)),
+)
+_RECORDER_EVIDENCE_FILES: Dict[str, str] = {fname: key for key, fname, _schema, _tape, _p in _FRONTIER_RECORDER_SNAPSHOTS}
+_RECORDER_POSTURE: Tuple[Tuple[str, bool], ...] = (("paper_shadow_only", True), ("live_order_capable", False), ("read_only_public_data", True))
+_RECORDER_SNAPSHOT_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+# Non-Python assets cited on a pillar: existence only (stat), never opened or parsed.
+_PILLAR_ASSETS: Dict[str, Tuple[str, ...]] = {
+    "P06": ("mt5/APEX_Demo_ROC_Session_TripleSwap.mq5", "mt5/tester/apex_demo_parity_week.ini", "mt5/sets/APEX_Demo_ROC_Session_TripleSwap.set"),
+}
+
+
+def _summarize_recorder_snapshot(key: str, obj: Mapping[str, Any]) -> Dict[str, Any]:
+    """Whitelisted ints, booleans and safe tokens only (never free text, never a measured price)."""
+    s: Dict[str, Any] = {}
+    origin = _safe_token(obj.get("data_origin"))
+    if origin:
+        s["data_origin"] = origin
+    sources = obj.get("sources") if isinstance(obj.get("sources"), Mapping) else {}
+    s["sources_total"] = len(sources)
+    s["sources_ok"] = sum(1 for row in sources.values() if isinstance(row, Mapping) and row.get("status") == "OK")
+    if key == "deribit_options_live":
+        cur = obj.get("currencies") if isinstance(obj.get("currencies"), Mapping) else {}
+        s["currencies_measured"] = len(cur)
+        s["instruments_recorded"] = sum(v.get("instrument_count") for v in cur.values()
+                                        if isinstance(v, Mapping) and isinstance(v.get("instrument_count"), int))
+    elif key == "defi_yields_pendle_live":
+        s["ranked_yield_count"] = len(obj.get("ranked_measured_yields") or [])
+        s["pendle_market_count"] = len(obj.get("pendle_markets") or [])
+        s["hlp_vault_measured"] = isinstance(obj.get("hyperliquid_hlp_vault"), Mapping)
+    elif key == "prediction_weather_calibration":
+        for name in ("market_count", "forecast_count", "open_count", "resolved_count"):
+            if isinstance(obj.get(name), int) and not isinstance(obj.get(name), bool):
+                s[name] = obj[name]
+    elif key == "stable_depeg_kimchi_live":
+        s["stablecoin_count"] = len(obj.get("stablecoins") or [])
+        s["depeg_episode_count"] = len(obj.get("depeg_assets") or [])
+        s["kimchi_measured"] = isinstance(obj.get("kimchi"), Mapping)
+    return s
+
+
+def load_frontier_recorder_snapshots(state_dir: Optional[Path], data_dir: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    """Read the 4 Wave 42-B recorder snapshots. Each -> {status: absent|sealed|unsealed|corrupt|too_large, tape_present, ...}.
+
+    Credit needs the schema, the read-only paper posture flags and the canonical SHA-256 seal (the same body the recorder hashes:
+    sorted keys, compact separators, ASCII, Decimals already written as strings). The tape under ``data/recorders`` is checked by
+    existence and size only.
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    tape_root = None
+    if data_dir is not None:
+        candidate = Path(data_dir) / "recorders"
+        try:
+            tape_root = candidate if candidate.is_dir() and not candidate.is_symlink() else None
+        except OSError:
+            tape_root = None
+    for key, fname, schema, tape, pillars in _FRONTIER_RECORDER_SNAPSHOTS:
+        entry: Dict[str, Any] = {"key": key, "artifact": f"state/{fname}", "engine": _logical_name(_FRONTIER_RECORDER_MODULE),
+                                 "pillars": list(pillars), "status": "absent", "seal_verified": False, "summary": {},
+                                 "tape": f"data/recorders/{tape}", "tape_present": False, "tape_size_bytes": 0}
+        if tape_root is not None:
+            tpath = tape_root / tape
+            try:
+                if tpath.is_file() and not tpath.is_symlink():
+                    size = tpath.stat().st_size
+                    entry.update(tape_present=size > 0, tape_size_bytes=size)
+            except OSError:
+                pass
+        path = _safe_state_path(state_dir, fname) if state_dir is not None else None
+        try:
+            st = path.stat() if path is not None and path.is_file() else None
+        except OSError:
+            st = None
+        if st is not None and st.st_size > MAX_STATE_JSON_BYTES:
+            entry["status"] = "too_large"
+        elif st is not None and path is not None:
+            cache_key = (str(path), st.st_mtime_ns, st.st_size)
+            cached = _RECORDER_SNAPSHOT_CACHE.get(cache_key)
+            if cached is None:
+                text = _read_text_bounded(path, MAX_STATE_JSON_BYTES)
+                try:
+                    obj = _strict_json_loads(text) if text is not None else None
+                except (ValueError, RecursionError):
+                    obj = None
+                cached = {"status": "corrupt", "seal_verified": False, "summary": {}}
+                if isinstance(obj, Mapping):
+                    posture_ok = obj.get("schema") == schema and all(obj.get(k) is v for k, v in _RECORDER_POSTURE)
+                    sealed = posture_ok and _seal_verified(obj)
+                    cached = {"status": "sealed" if sealed else "unsealed", "seal_verified": sealed,
+                              "summary": _summarize_recorder_snapshot(key, obj) if sealed else {}}
+                if len(_RECORDER_SNAPSHOT_CACHE) > 64:
+                    _RECORDER_SNAPSHOT_CACHE.clear()
+                _RECORDER_SNAPSHOT_CACHE[cache_key] = cached
+            entry.update(status=cached["status"], seal_verified=cached["seal_verified"], summary=dict(cached["summary"]))
+        out[key] = entry
+    return out
+
+
+def _pillar_assets_present(root: Path, pid: str) -> List[str]:
+    present: List[str] = []
+    for rel in _PILLAR_ASSETS.get(pid, ()):
+        try:
+            path = root / rel
+            if path.is_file() and not path.is_symlink():
+                present.append(rel)
+        except OSError:
+            continue
+    return present
+
+
+def _evidence_present(state_dir: Optional[Path], rel: str, sealed: Mapping[str, Mapping[str, Any]],
+                      recorded: Optional[Mapping[str, Mapping[str, Any]]] = None) -> bool:
+    """Existence for the classic evidence names; a verified seal for the 13 Wave 40-41 and 4 Wave 42-B snapshots."""
     key = _SEALED_EVIDENCE_FILES.get(rel)
     if key is not None:
         return bool((sealed.get(key) or {}).get("seal_verified"))
+    rkey = _RECORDER_EVIDENCE_FILES.get(rel)
+    if rkey is not None:
+        return bool(((recorded or {}).get(rkey) or {}).get("seal_verified"))
     return _state_exists(state_dir, rel)
 
 
@@ -1076,13 +1205,16 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_PARTIAL_OFFLINE_ONLY, "1.30",
         ("apex/vol_premium.py", "apex/vol_premium_catbond.py", "apex/vol_surface_engine.py", "apex/options_hedger_engine.py",
          "apex/strategies/options_vol_surface.py", "apex/strategies/onchain_defi_vrp_events_engine.py", "apex/strategies/rough_vol_variance_arb.py",
-         "apex/strategies/vol_dispersion_rv.py", "apex/options/vol_surface_tail_hedge.py", "apex/rates/usd_rate_map.py"),
+         "apex/strategies/vol_dispersion_rv.py", "apex/options/vol_surface_tail_hedge.py", "apex/rates/usd_rate_map.py",
+         "apex/live_public_recorders_frontier.py"),
         (), ("binance_bvol",),
-        ("usd_rate_map.json", "vol_surface.json", "options_hedger.json"),
-        "An implied-vs-realized volatility framework, a vol-surface engine, tail-hedge overlay and the R1 USD rate-map recorder that prices "
-        "box-financing against crypto carry.",
-        "Real options chains are not on disk: only a couple of BVOL index series exist, and the R2 box-financing trade needs a brokerage or Deribit "
-        "account that does not exist yet. The headline financing spread is a model output; nothing is executable.",
+        ("usd_rate_map.json", "vol_surface.json", "options_hedger.json", "deribit_options_live.json"),
+        "An implied-vs-realized volatility framework, a vol-surface engine, tail-hedge overlay, the R1 USD rate-map recorder that prices "
+        "box-financing against crypto carry, and the Wave 42-B zero-key Deribit BTC/ETH chain recorder (ATM term structure, 25-delta "
+        "skew proxy and the cheapest liquid put wing).",
+        "Option chains are only as deep as the recorder's own history: until the Deribit tape accumulates, only a couple of BVOL index "
+        "series exist on disk, and the R2 box-financing trade needs a brokerage or Deribit account that does not exist yet. The headline "
+        "financing spread is a model output; nothing is executable.",
         "Start a read-only Deribit chain and skew recorder so the vol-surface engine runs on real quotes before any account is opened."),
     _pillar(
         "P05", "Token Unlocks (~330 tokens), New Listings & Delisting Structural Events", "Event structure",
@@ -1157,25 +1289,28 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_PARTIAL_OFFLINE_ONLY, "1.40",
         ("apex/collateral_stacking_engine.py", "apex/treasury_yield_engine.py", "apex/desk/treasury_router.py", "apex/desk/margin_yield_optimizer.py",
          "apex/fund/portfolio_margin_recycler.py", "apex/desk/cross_venue_margin_rebalancer.py", "apex/strategies/peg_and_yield_arb.py",
-         "apex/alpha/lst_peg_yield_arb.py", "apex/desk/intafaced_mm_engine.py"),
+         "apex/alpha/lst_peg_yield_arb.py", "apex/desk/intafaced_mm_engine.py", "apex/live_public_recorders_frontier.py"),
         (), ("llama",),
-        ("treasury_yield.json", "composable_pod_stack.json", "intafaced_mm_desk.json"),
+        ("treasury_yield.json", "composable_pod_stack.json", "intafaced_mm_desk.json", "defi_yields_pendle_live.json"),
         "A haircut-aware collateral-stacking model and a treasury yield router that rank idle margin against T-bill, staking, vault and lending "
-        "yields on real public yield series.",
-        "It is a model: no wallet, vault or lending account exists, Pendle fixed-rate legs have no recorder, and every yield figure is gross of "
-        "smart-contract, depeg and withdrawal-queue risk.",
+        "yields on real public yield series, plus the Wave 42-B recorder of measured DeFiLlama, Pendle PT/YT fixed-vs-floating and "
+        "Hyperliquid HLP vault yields after fixed research haircuts.",
+        "It is a model: no wallet, vault or lending account exists, the Pendle and HLP yields are measured observations rather than a "
+        "traded leg, and every yield figure is gross of smart-contract, depeg and withdrawal-queue risk.",
         "Record real vault, lending and fixed-rate yields daily so the router compares measured, not modelled, net yield."),
     _pillar(
         "P11", "Prediction Markets & Ensemble Weather Arbitrage (I2 Polymarket / Kalshi / Open-Meteo)", "Prediction markets",
         STATUS_PARTIAL_OFFLINE_ONLY, "1.20",
         ("apex/prediction_arb_engine.py", "apex/weather_markets.py", "apex/strategies/prediction_market_arb.py",
-         "apex/strategies/prediction_outcome_super_engine.py", "apex/prediction_weather_live_edge.py"),
+         "apex/strategies/prediction_outcome_super_engine.py", "apex/prediction_weather_live_edge.py",
+         "apex/live_public_recorders_frontier.py"),
         (), (),
-        ("prediction_arb.json", "weather_markets.json", "prediction_weather_live_edge.json"),
+        ("prediction_arb.json", "weather_markets.json", "prediction_weather_live_edge.json", "prediction_weather_calibration.json"),
         "Prediction-market arbitrage and an ensemble-weather model that compares forecast probabilities with market prices, with a recorder "
         "skeleton ready for live public feeds.",
-        "The weather recorder runs on offline sample data rather than a live feed, no market-resolution history has been stored, and neither "
-        "venue account nor settlement rail exists, so no edge is verified.",
+        "Calibration needs resolved markets: the Wave 42-B journal records each binary contract hourly and only scores it after an official "
+        "outcome, so until resolutions accumulate there is no Brier or ECE verdict, and neither venue account nor settlement rail exists, so "
+        "no edge is verified.",
         "Switch the weather recorder to a live public feed and store every market through resolution to measure calibration."),
     _pillar(
         "P12", "On-Chain Thermal, Bubblemap Meme Shield & Smart-Wallet Flow (G2/M5)", "Meme and on-chain flow",
@@ -1223,9 +1358,9 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         "P15", "Stablecoin Depeg Ladders & Regional Premia (Upbit Kimchi, HL Peg)", "Stablecoin and regional premia",
         STATUS_PARTIAL_OFFLINE_ONLY, "1.30",
         ("apex/venue_measurement_recorders.py", "apex/strategies/peg_and_yield_arb.py", "apex/alpha/lst_peg_yield_arb.py",
-         "apex/oracle_lag_and_rebase_arb_engine.py", "apex/detective_file_h1_h16_engine.py"),
+         "apex/oracle_lag_and_rebase_arb_engine.py", "apex/detective_file_h1_h16_engine.py", "apex/live_public_recorders_frontier.py"),
         ("stablecoin_depeg_bot/",), (),
-        ("venue_measurements.json", "usd_rate_map.json", "detective_file_h1_h16.json"),
+        ("venue_measurements.json", "usd_rate_map.json", "detective_file_h1_h16.json", "stable_depeg_kimchi_live.json"),
         "A live public recorder measures the Hyperliquid stable peg and the Upbit kimchi premium, and a disarmed depeg bot and peg-yield arb "
         "engines exist for the executable on-chain leg.",
         "Measuring a premium is not harvesting it: the kimchi premium needs a compliant onshore KRW and FX rail that does not exist, depeg "
@@ -1688,6 +1823,7 @@ def _audit_pillars(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mappin
     state_path: Optional[Path] = ctx["state_path"]
     consumers = _scan_dataset_consumers(root)
     sealed = load_frontier_engine_snapshots(state_path)
+    recorded = load_frontier_recorder_snapshots(state_path, ctx["data_path"])
     lake_by_key = {d["dataset_key"]: d for d in lake["domains"]}
     out: List[Dict[str, Any]] = []
     for spec in _PILLARS:
@@ -1703,8 +1839,8 @@ def _audit_pillars(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mappin
         available = [k for k in spec["datasets"] if lake_by_key.get(k, {}).get("exists")]
         used = [k for k in available if any(_engine_references_dataset(root, e, k, consumers) for e in verified)]
         data_ratio: Optional[Decimal] = _ratio(len(used), len(spec["datasets"])) if spec["datasets"] else None
-        ev_present = [f"state/{e}" for e in spec["evidence"] if _evidence_present(state_path, e, sealed)]
-        ev_missing = [f"state/{e}" for e in spec["evidence"] if not _evidence_present(state_path, e, sealed)]
+        ev_present = [f"state/{e}" for e in spec["evidence"] if _evidence_present(state_path, e, sealed, recorded)]
+        ev_missing = [f"state/{e}" for e in spec["evidence"] if not _evidence_present(state_path, e, sealed, recorded)]
         evidence_ratio = _ratio(len(ev_present), len(spec["evidence"]))
         data_ok = (not spec["datasets"]) or bool(available)
         status, downgrade = _resolve_status(spec["target"], engine_ratio, len(verified), live_ok, data_ok, bool(ev_present),
@@ -1715,6 +1851,19 @@ def _audit_pillars(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mappin
         if verified_keys:
             cov_extra.append("Sealed Wave 40-41 snapshot(s) verified for this pillar: " + ", ".join(verified_keys)
                              + " (research or simulated evidence; nothing here is armed for live money).")
+        rec_served = [e for e in recorded.values() if spec["pillar_id"] in e["pillars"]]
+        rec_verified = [e["key"] for e in rec_served if e["seal_verified"]]
+        rec_tapes = [e["tape"] for e in rec_served if e["tape_present"]]
+        if rec_verified:
+            cov_extra.append("Sealed Wave 42-B public recorder snapshot(s) verified for this pillar: " + ", ".join(rec_verified)
+                             + " (read-only public measurements; nothing is traded).")
+        elif rec_served:
+            mis_extra.append("The Wave 42-B public recorder for this pillar has no sealed snapshot here yet (run the live refresh).")
+        if rec_tapes:
+            cov_extra.append("Append-only research tape(s) on disk: " + ", ".join(rec_tapes) + ".")
+        assets = _pillar_assets_present(root, spec["pillar_id"])
+        if assets:
+            cov_extra.append("Demo-only MQL5 EA and tester assets present (cited, never executed here): " + ", ".join(assets) + ".")
         penalty = sum((pts for pts, _why in adjustments), _ZERO)
         maturity = _q2(max(_ZERO, _maturity(status, engine_ratio, data_ratio, evidence_ratio, live_ok) - penalty))
         covered = " ".join([spec["covered"]] + cov_extra)
@@ -1754,6 +1903,9 @@ def _audit_pillars(ctx: Mapping[str, Any], lake: Mapping[str, Any], arts: Mappin
             "edge_weight": spec["weight"],
             "gap_score": _q2((_HUNDRED - maturity) * spec["weight"]),
             "wave_40_41_snapshots_verified": verified_keys,
+            "wave_42b_recorder_snapshots_verified": rec_verified,
+            "wave_42b_recorder_tapes_present": rec_tapes,
+            "non_python_assets_cited": assets,
         })
     return out
 
@@ -1851,9 +2003,11 @@ def audit_missed_frontiers(data_dir: Any = None, state_dir: Any = None, *, repo_
 # 4. Completeness summary
 # ---------------------------------------------------------------------------
 def _summarize(lake: Mapping[str, Any], pillars: Sequence[Mapping[str, Any]], frontiers: Sequence[Mapping[str, Any]],
-               arts: Mapping[str, Mapping[str, Any]], sealed: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
+               arts: Mapping[str, Mapping[str, Any]], sealed: Optional[Mapping[str, Mapping[str, Any]]] = None,
+               recorded: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
     counts = {s: sum(1 for p in pillars if p["coverage_status"] == s) for s in ALL_COVERAGE_STATUSES}
     sealed = sealed or {}
+    recorded = recorded or {}
     credited = [f for f in frontiers if f.get("engine_built_and_causal_proofed")]
     real_bt = sum(1 for f in credited if (f.get("wave_40b_evidence") or {}).get("real_data_backtested"))
     pillar_avg = _q2(sum((p["maturity_score_0_100"] for p in pillars), _ZERO) / Decimal(len(pillars)))
@@ -1919,6 +2073,9 @@ def _summarize(lake: Mapping[str, Any], pillars: Sequence[Mapping[str, Any]], fr
         "frontiers_real_data_backtested": real_bt,
         "frontier_engine_snapshots_sealed": sum(1 for e in sealed.values() if e.get("seal_verified")),
         "frontier_engine_snapshots_total": len(_FRONTIER_ENGINE_SNAPSHOTS),
+        "frontier_public_recorders_sealed": sum(1 for e in recorded.values() if e.get("seal_verified")),
+        "frontier_public_recorders_total": len(_FRONTIER_RECORDER_SNAPSHOTS),
+        "frontier_public_recorder_tapes_present": sum(1 for e in recorded.values() if e.get("tape_present")),
         "plain_english_executive_verdict": redact_viewer_text(verdict),
     }
 
@@ -1936,7 +2093,8 @@ def build_estate_verticals_gap_audit_snapshot(data_dir: Any = None, state_dir: A
     pillars = _audit_pillars(ctx, lake, arts)
     frontiers = _audit_frontiers(ctx, lake, arts)
     sealed = load_frontier_engine_snapshots(ctx["state_path"])
-    summary = _summarize(lake, pillars, frontiers, arts, sealed)
+    recorded = load_frontier_recorder_snapshots(ctx["state_path"], ctx["data_path"])
+    summary = _summarize(lake, pillars, frontiers, arts, sealed, recorded)
     degraded = not (lake["data_lake_verified"] or summary["state_artifacts_readable"] > 0)
     payload: Dict[str, Any] = {
         "schema": SCHEMA,
@@ -1957,6 +2115,7 @@ def build_estate_verticals_gap_audit_snapshot(data_dir: Any = None, state_dir: A
         "state_artifacts": [{"key": k, "artifact": a["artifact"], "status": a["status"], "summary": a["summary"]}
                             for k, a in sorted(arts.items())],
         "frontier_engine_snapshots": [sealed[key] for key, *_rest in _FRONTIER_ENGINE_SNAPSHOTS],
+        "frontier_public_recorder_snapshots": [recorded[key] for key, *_rest in _FRONTIER_RECORDER_SNAPSHOTS],
         "summary": summary,
     }
     _assert_viewer_safe(payload)
@@ -1994,7 +2153,7 @@ __all__ = [
     "ALL_COVERAGE_STATUSES", "ALL_UTILIZATION_STATUSES", "EXECUTION_MODE", "LIVE_ORDER_CAPABLE", "PAPER_SHADOW_ONLY", "SCHEMA",
     "TARGET_CONTROL_CENTER_VERSION", "WAVE", "audit_data_lake_utilization", "audit_missed_frontiers", "audit_pillars",
     "build_estate_verticals_gap_audit_snapshot", "canonical_json", "compute_snapshot_sha256", "load_frontier_engine_snapshots",
-    "load_state_artifacts", "main",
+    "load_frontier_recorder_snapshots", "load_state_artifacts", "main",
     "redact_viewer_text", "verify_snapshot_integrity",
 ]
 

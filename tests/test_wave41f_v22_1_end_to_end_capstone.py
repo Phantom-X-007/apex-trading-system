@@ -14,6 +14,10 @@ Proves, end to end and offline (no network, no key, no order):
      Floor, the instrument header on #/terminal and the cockpit strip on #/home/cockpit; APEX INTAFACED draws the live MM desk; APEX
      TERMINAL stays behind the IP firewall (no internal engine, fusion queue, MM desk, tail-hedge plan or state path), zero overflow and
      zero console errors everywhere.
+
+Wave 42-F (v22.2.0 / apex-shell-v22-2) moved the shared pins forward: the lockstep version, the refresh total (43 stages: 26 core +
+13 frontier engines + 4 Wave 42-B public recorders), the auditor's capstone wave and the Floor's fifth (recorder) drawer. Everything
+this suite proves about Waves 40-41 is unchanged. Playwright diagnostics now name the URL of every console error and failed request.
 """
 from __future__ import annotations
 
@@ -47,7 +51,7 @@ from tests.test_app import root  # noqa: F401  (fixture)
 from tests.test_wave40e_frontend_firewall_and_perf import (
     _PRELUDE,
     TERMINAL_FORBIDDEN_API,
-    _ctx,
+    TOAST_RECORDER,
     _go,
     _no_overflow,
     _overview,
@@ -91,6 +95,43 @@ CHANGED_FILES = (
 )
 
 
+class _Diag(list):
+    """Console and page errors (asserted empty) that also carry, for the failure message only, every failed request's URL."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed_requests: list[str] = []
+
+    def __repr__(self) -> str:
+        return f"{list.__repr__(self)} | failed requests: {self.failed_requests}"
+
+
+def _ctx(browser, vp: dict, init: str = ""):
+    """The Wave 40-E browser context, with the URL (and line) of each console error and a log of every failed request (Wave 42-F)."""
+    ctx = browser.new_context(viewport=vp, service_workers="block")
+    ctx.add_init_script(TOAST_RECORDER)
+    if init:
+        ctx.add_init_script(init)
+    page = ctx.new_page()
+    errors = _Diag()
+
+    def on_console(m) -> None:
+        if m.type != "error":
+            return
+        loc = m.location or {}
+        where = f" @ {loc.get('url')}:{loc.get('lineNumber')}" if loc.get("url") else ""
+        errors.append(f"console: {m.text}{where}")
+
+    def on_failed(req) -> None:
+        errors.failed_requests.append(f"{req.method} {req.url} ({req.failure})")
+
+    page.on("console", on_console)
+    page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+    page.on("requestfailed", on_failed)
+    page.on("response", lambda r: errors.failed_requests.append(f"HTTP {r.status} {r.url}") if r.status >= 400 else None)
+    return ctx, page, errors
+
+
 def _node(body: str, tmp_path: Path) -> Any:
     """The Wave 40-E Node VM prelude, run from a script file (the sealed payloads exceed the Windows command-line limit)."""
     if NODE is None:
@@ -122,15 +163,17 @@ def capstone(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 
 # ------------------------------------------------------------------------------------------ 1. lockstep version
 def test_lockstep_v22_1_0_across_version_shell_modules_banner_and_auditor():
-    assert V.VERSION == "22.1.0" and V.SHELL == "apex-shell-v22-1"
-    assert 'const SHELL = "apex-shell-v22-1";' in (STATIC / "sw.js").read_text(encoding="utf-8")
+    # Wave 42-F owns the current lockstep bump (v22.2.0 / apex-shell-v22-2); the Wave 41-F roll-up keeps its v22_1 key and schema.
+    assert V.VERSION == "22.2.0" and V.SHELL == "apex-shell-v22-2"
+    assert 'const SHELL = "apex-shell-v22-2";' in (STATIC / "sw.js").read_text(encoding="utf-8")
     for name in ("intel_workbench.js", "edition_studio.js", "alert_triage.js"):
-        assert 'const VERSION = "22.1.0";' in (V2 / name).read_text(encoding="utf-8"), name
-    assert 'version: "22.1.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v22.1.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+        assert 'const VERSION = "22.2.0";' in (V2 / name).read_text(encoding="utf-8"), name
+    assert 'version: "22.2.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v22.2.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
     src = Path(RLM.__file__).read_text(encoding="utf-8")
-    assert RLM.CONTROL_CENTER_VERSION == "22.1.0" and "v22.1.0" in src and "v22.0.0" not in src
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "22.1.0" and D.FRONTIER_ENGINES_V22_1_VERSION == "22.1.0"
+    assert RLM.CONTROL_CENTER_VERSION == "22.2.0" and "v22.1.0" in src and "v22.0.0" not in src
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "22.2.0" and D.FRONTIER_ENGINES_V22_1_VERSION == "22.2.0"
+    assert D.FRONTIER_ENGINES_V22_1_SCHEMA == "apex.frontier_engines_v22_1.v1"
     for path in [STATIC / "sw.js", ROOT / "apex" / "app" / "version.py", V2 / "frontier_os.css", *sorted(V2.glob("*.js"))]:
         text = path.read_text(encoding="utf-8")
         assert "22.0.0" not in text and "apex-shell-v22-0" not in text, path.name
@@ -145,7 +188,7 @@ def test_node_check_every_shipped_script(path: Path):
 
 # ------------------------------------------------------------------------------------------ 2. the 39-stage refresh
 def test_stage_table_is_27_to_39_with_lazy_engine_imports_and_no_fast_path_use():
-    assert RLM.CORE_STAGES_TOTAL == 26 and RLM.STAGES_TOTAL == 39
+    assert RLM.CORE_STAGES_TOTAL == 26 and RLM.STAGES_TOTAL == 43           # Wave 42-F added Stages 40-43 (public recorders)
     rows = RLM.FRONTIER_ENGINE_STAGES
     assert [r[0] for r in rows] == list(range(27, 40)) and rows[-1][1] == "cross_desk_alpha_bridge"
     assert set(RLM.FRONTIER_ENGINE_FILES.values()) == FRONTIER_FILES
@@ -166,7 +209,7 @@ def test_stage_table_is_27_to_39_with_lazy_engine_imports_and_no_fast_path_use()
 
 def test_offline_refresh_runs_39_stages_and_seals_all_13_snapshots(capstone):
     state, rep = capstone["state"], capstone["report"]
-    assert rep["stages_completed"] == rep["stages_total"] == 39 and rep["control_center_version"] == "22.1.0"
+    assert rep["stages_completed"] == rep["stages_total"] == 43 and rep["control_center_version"] == "22.2.0"
     assert {k: v for k, v in rep["isolated_errors"].items() if v != "BENCH_SKIPPED"} == {}
     assert rep["paper_shadow_only"] is True and rep["live_order_capable"] is False
     assert not (state / "mainnet" / "ARMED").exists()
@@ -228,7 +271,7 @@ def test_fast_public_refresh_never_runs_the_frontier_engines_and_keeps_their_row
 # ------------------------------------------------------------------------------------------ 3. honest 16-pillar / 20-domain credit
 def test_gap_audit_runs_last_and_credits_every_new_engine_honestly(capstone):
     gap = json.loads((capstone["state"] / "estate_verticals_gap_audit.json").read_text(encoding="utf-8"))
-    assert EVGA.verify_snapshot_integrity(gap) and gap["target_control_center_version"] == "22.1.0" and gap["capstone_wave"] == "41-F"
+    assert EVGA.verify_snapshot_integrity(gap) and gap["target_control_center_version"] == "22.2.0" and gap["capstone_wave"] == "42-F"
     s = gap["summary"]
     assert s["frontier_engine_snapshots_sealed"] == s["frontier_engine_snapshots_total"] == 13
     assert s["frontiers_built_causal_proofed"] == 8 and s["frontiers_real_data_backtested"] == 0      # offline: nothing inflated
@@ -271,7 +314,7 @@ def test_gap_audit_drops_all_credit_for_a_tampered_or_missing_snapshot(capstone,
 # ------------------------------------------------------------------------------------------ 4. data layer
 def test_frontier_engines_summary_is_verified_viewer_safe_cached_and_fail_closed(capstone, tmp_path, monkeypatch):
     out = D.frontier_wave40_41_engines_summary(capstone["state"])
-    assert out["schema"] == "apex.frontier_engines_v22_1.v1" and out["version"] == "22.1.0"
+    assert out["schema"] == "apex.frontier_engines_v22_1.v1" and out["version"] == "22.2.0"
     assert out["engines_verified"] == out["engines_total"] == 13 and out["engines_tampered"] == out["engines_not_built"] == 0
     assert out["paper_shadow_only"] is True and out["live_order_capable"] is False and out["live_order_count"] == 0
     assert out["terminal_edition_visible"] is False and out["edition_scope"] == "prime_and_intafaced_only"
@@ -391,10 +434,11 @@ out.optLicensed = A.renderOptionsView(op, { licensed: true });
 out.optTerminal = A.renderOptionsView(op, { edition: "terminal" });
 out.optOwner = A.renderOptionsView(op, {});
 """ % (json.dumps(fe), json.dumps(fx), json.dumps(options)), tmp_path)
-    assert out["version"] == ["22.1.0", "22.1.0"]
+    assert out["version"] == ["22.2.0", "22.2.0"]
     floor = out["floor"]
-    assert 'data-fos-frontier-floor="1"' in floor and 'data-fos-floor-version="22.1.0"' in floor and "13/13 engines sealed" in floor
-    assert floor.count('<details class="fos-deep-drawer" data-fos-drawer="floor-') == 4 and " open>" not in floor   # compact first open
+    assert 'data-fos-frontier-floor="1"' in floor and 'data-fos-floor-version="22.2.0"' in floor and "13/13 engines sealed" in floor
+    # Wave 42-F added the fifth (public recorder) drawer; all five stay closed on first open
+    assert floor.count('<details class="fos-deep-drawer" data-fos-drawer="floor-') == 5 and " open>" not in floor
     assert 'data-fos-drawer="floor-fusion" open>' in out["floorOpen"]
     for text in ("PAPER SHADOW · ZERO LIVE ORDERS", "Cross-Desk Alpha Fusion Queue (40-J)", "Structural Edges · H1-H16 · F01-F08",
                  "Zero-Cap Flash-Loan · Shizu-Plus · 10-Bot Hot-Path (41-C)", "Pillars P11 / P12 / P14", "1866→758 B", "N=16", "DEMO_ONLY",
@@ -451,8 +495,8 @@ def _view_text(page) -> str:
 def _prime_flow(page, url: str, label: str) -> None:
     _go(page, url, "#/home/overview")
     page.wait_for_selector('[data-fos-frontier-floor="1"]', state="visible", timeout=20000)
-    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v22.1.0")
-    assert page.get_attribute('[data-fos-frontier-floor="1"]', "data-fos-floor-version") == "22.1.0"
+    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v22.2.0")
+    assert page.get_attribute('[data-fos-frontier-floor="1"]', "data-fos-floor-version") == "22.2.0"
     page.wait_for_function("() => /13\\/13/.test((document.querySelector('[data-fos-floor-strip=\"1\"]') || {}).innerText || '')", timeout=15000)
     assert page.locator('[data-fos-frontier-floor="1"] details[open]').count() == 0             # compact first open
     page.locator('[data-fos-drawer="floor-fusion"] > summary').click()

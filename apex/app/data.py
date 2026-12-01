@@ -10946,7 +10946,8 @@ def doc(name: str) -> dict:
 # roll-up is cached against the 13 file signatures, so a warm overview costs 13 stat calls and no file opens. Prime/Intafaced only:
 # the UI never hands this payload to the APEX TERMINAL edition, and nothing here carries a path, address, URL or secret.
 FRONTIER_ENGINES_V22_1_SCHEMA = "apex.frontier_engines_v22_1.v1"
-FRONTIER_ENGINES_V22_1_VERSION = "22.1.0"
+# The roll-up keeps its v22.1 key and schema (backward compatible); "version" is the Control Center release that built it.
+FRONTIER_ENGINES_V22_1_VERSION = "22.2.0"
 # (key, file, schema, wave, label, evidence class) in refresh-stage order (27..39).
 _FRONTIER_ENGINE_SNAPSHOTS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
     ("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1", "36-A",
@@ -11285,6 +11286,186 @@ def _frontier_engine_row(base: Path, stage: int, spec: Tuple[str, str, str, str,
     return row
 
 
+# ------------------------------------------------------------------------------------------------ Wave 42-F: v22.2.0 live public recorders
+# The 4 Wave 42-B zero-key public recorder snapshots (refresh Stages 40-43), summarised inside the same cached roll-up under
+# "live_public_recorders". Verified with the checks of apex.live_public_recorders_frontier.verify_frontier_recorder_snapshot (schema,
+# the three read-only paper posture flags, the canonical SHA-256 seal and viewer safety), restated here because this module is
+# reachable from scripts/fund_tick.py and so never imports a research module (tests/test_wave42f proves the two verdicts agree).
+# Missing -> "not_built", anything else that fails -> "tampered" (no number from it is shown). Never an alert-triage input.
+LIVE_PUBLIC_RECORDERS_SCHEMA = "apex.live_public_recorders_v22_2.v1"
+# (key, file, schema, refresh stage, pillars / frontiers served, label)
+_LIVE_PUBLIC_RECORDERS: Tuple[Tuple[str, str, str, int, Tuple[str, ...], str], ...] = (
+    ("deribit_options_live", "deribit_options_live.json", "apex.deribit_options_live.v1", 40, ("P04", "F07"),
+     "Deribit BTC/ETH options surface"),
+    ("defi_yields_pendle_live", "defi_yields_pendle_live.json", "apex.defi_yields_pendle_live.v1", 41, ("P10", "F05"),
+     "DeFi fixed vs floating yields · Pendle PT/YT · HLP"),
+    ("prediction_weather_calibration", "prediction_weather_calibration.json", "apex.prediction_weather_calibration.v1", 42, ("P11",),
+     "Weather resolution calibration"),
+    ("stable_depeg_kimchi_live", "stable_depeg_kimchi_live.json", "apex.stable_depeg_kimchi_live.v1", 43, ("P15", "F03"),
+     "Stablecoin pegs · Upbit kimchi"),
+)
+_LPR_POSTURE: Tuple[Tuple[str, bool], ...] = (("paper_shadow_only", True), ("live_order_capable", False), ("read_only_public_data", True))
+_LPR_LABEL = "READ-ONLY PUBLIC DATA · ZERO ORDERS"
+_LPR_UNSAFE = (
+    re.compile(r"""(?:https?|wss?|ftp)://[^\s<>"'`\\)\]}]+""", re.IGNORECASE),
+    re.compile(r"\b0x[0-9a-fA-F]{64}\b"), re.compile(r"\b0x[0-9a-fA-F]{40}\b"),
+    re.compile(r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----"), re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE),
+    re.compile(r"(?:\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b|\bgh[pousr]_[A-Za-z0-9]{16,}\b|\bAKIA[0-9A-Z]{16}\b)"),
+    re.compile(r"""(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|\\|/)[^\s"'<>|]+"""),
+    re.compile(r"""(?<![A-Za-z0-9_])\\\\[A-Za-z0-9._-]+\\[^\s"'<>|]+"""),
+    re.compile(r"""(?<![A-Za-z0-9_/])/(?:Users|home|root|var|tmp|etc|opt|srv|mnt)/[^\s"'<>|]+"""),
+)
+
+
+def _lpr_viewer_safe(raw: dict) -> bool:
+    try:
+        wire = json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError):
+        return False
+    return not any(rx.search(wire) for rx in _LPR_UNSAFE)
+
+
+def live_public_recorder_snapshot_ok(raw: Any, schema: Optional[str] = None) -> bool:
+    """True for a sealed Wave 42-B recorder snapshot: known schema, read-only paper posture, canonical SHA-256, viewer safe."""
+    schemas = {spec[2] for spec in _LIVE_PUBLIC_RECORDERS}
+    if not isinstance(raw, dict) or raw.get("schema") not in schemas or (schema is not None and raw.get("schema") != schema):
+        return False
+    if any(raw.get(flag) is not value for flag, value in _LPR_POSTURE):
+        return False
+    return _fe_seal_ok(raw) and _lpr_viewer_safe(raw)
+
+
+def _lpr_rows(val: Any, limit: int) -> list:
+    return [r for r in val if isinstance(r, dict)][:limit] if isinstance(val, list) else []
+
+
+def _lpr_deribit(raw: dict) -> dict:
+    cur = raw.get("currencies") if isinstance(raw.get("currencies"), dict) else {}
+    out = {}
+    for code in ("BTC", "ETH"):
+        x = cur.get(code)
+        if not isinstance(x, dict):
+            continue
+        term = x.get("atm_term_structure") if isinstance(x.get("atm_term_structure"), dict) else {}
+        front = term.get("front") if isinstance(term.get("front"), dict) else {}
+        back = term.get("back") if isinstance(term.get("back"), dict) else {}
+        put = x.get("cheapest_liquid_otm_put") if isinstance(x.get("cheapest_liquid_otm_put"), dict) else None
+        out[code] = {
+            "index_price_usd": _fe_num(x.get("index_price_usd"), 2), "instrument_count": _fe_int(x.get("instrument_count")),
+            "expiry_count": len(x.get("expiries") or []) if isinstance(x.get("expiries"), list) else 0,
+            "atm_iv_front_pct": _fe_num(front.get("atm_iv_pct"), 2), "atm_iv_back_pct": _fe_num(back.get("atm_iv_pct"), 2),
+            "term_slope_iv_points": _fe_num(x.get("term_slope_iv_points"), 2),
+            "skew_25d_proxy_iv_points": _fe_num(x.get("skew_25d_proxy_iv_points"), 2),
+            "wing_put": None if put is None else {
+                "instrument": _fe_tok(put.get("instrument")), "strike_usd": _fe_num(put.get("strike_usd"), 2),
+                "ask_premium_usd": _fe_num(put.get("ask_premium_usd"), 2), "spread_bps": _fe_num(put.get("spread_bps"), 1),
+                "annualized_wing_drag_bps": _fe_num(put.get("annualized_wing_drag_bps"), 1)},
+        }
+    return {"currencies": out, "currencies_measured": len(out)}
+
+
+def _lpr_defi(raw: dict) -> dict:
+    ranked = _lpr_rows(raw.get("ranked_measured_yields"), 10_000)
+    pendle = _lpr_rows(raw.get("pendle_markets"), 10_000)
+    f05 = raw.get("f05_spread_summary") if isinstance(raw.get("f05_spread_summary"), dict) else {}
+    hlp = raw.get("hyperliquid_hlp_vault") if isinstance(raw.get("hyperliquid_hlp_vault"), dict) else None
+    return {
+        "ranked_yield_count": len(ranked),
+        "top_yields": [{"provider": _fe_tok(r.get("provider")), "asset": _fe_tok(r.get("asset")), "chain": _fe_tok(r.get("chain")),
+                        "yield_kind": _fe_tok(r.get("yield_kind")), "measured_yield_bps": _fe_num(r.get("measured_yield_bps"), 1),
+                        "risk_haircut_bps": _fe_num(r.get("risk_haircut_bps"), 0),
+                        "net_measured_yield_bps": _fe_num(r.get("net_measured_yield_bps"), 1), "tvl_usd": _fe_num(r.get("tvl_usd"), 0)}
+                       for r in ranked[:6]],
+        "pendle_market_count": len(pendle),
+        "pendle_markets": [{"asset": _fe_tok(r.get("asset")), "chain_id": _fe_int(r.get("chain_id")),
+                            "days_to_maturity": _fe_num(r.get("days_to_maturity"), 1),
+                            "pt_implied_fixed_apy_pct": _fe_num(r.get("pt_implied_fixed_apy_pct"), 2),
+                            "underlying_floating_apy_pct": _fe_num(r.get("underlying_floating_apy_pct"), 2),
+                            "fixed_vs_floating_spread_bps": _fe_num(r.get("fixed_vs_floating_spread_bps"), 1),
+                            "liquidity_usd": _fe_num(r.get("liquidity_usd"), 0)} for r in pendle[:6]],
+        "measured_spread_count": _fe_int(f05.get("measured_spread_count")),
+        "median_fixed_vs_floating_bps": _fe_num(f05.get("median_fixed_vs_floating_bps"), 1),
+        "hlp": None if hlp is None else {"apr_pct": _fe_num(hlp.get("apr_pct"), 2), "tvl_usd": _fe_num(hlp.get("tvl_usd"), 0)},
+    }
+
+
+def _lpr_weather(raw: dict) -> dict:
+    out = {k: _fe_int(raw.get(k)) for k in ("market_count", "forecast_count", "open_count", "resolved_count", "priced_resolution_count")}
+    out.update({k: _fe_num(raw.get(k), 4) for k in ("brier_score", "log_loss", "ece")})
+    out.update({k: _fe_num(raw.get(k), 1) for k in ("predicted_edge_bps", "realized_edge_bps", "realized_minus_predicted_edge_bps")})
+    out["calibration_bins"] = len(raw.get("calibration_bins") or []) if isinstance(raw.get("calibration_bins"), list) else 0
+    out["verdict"] = "CALIBRATION_MEASURED" if (out["resolved_count"] or 0) > 0 else "AWAITING_RESOLUTIONS"
+    return out
+
+
+def _lpr_stable(raw: dict) -> dict:
+    rows = _lpr_rows(raw.get("stablecoins"), 12)
+    k = raw.get("kimchi") if isinstance(raw.get("kimchi"), dict) else None
+    toks = lambda v: [t for t in (_fe_tok(x) for x in (v if isinstance(v, list) else [])) if t][:12]  # noqa: E731
+    return {
+        "stablecoin_count": len(rows), "depeg_threshold_bps": _fe_int(raw.get("depeg_threshold_bps")),
+        "stablecoins": [{"asset": _fe_tok(r.get("asset")), "price_usd": _fe_num(r.get("price_usd"), 5),
+                         "peg_deviation_bps": _fe_num(r.get("peg_deviation_bps"), 1), "depeg_episode": r.get("depeg_episode") is True}
+                        for r in rows],
+        "depeg_assets": toks(raw.get("depeg_assets")), "unobserved_stablecoins": toks(raw.get("unobserved_stablecoins")),
+        "kimchi": None if k is None else {"premium_bps": _fe_num(k.get("premium_bps"), 1), "reference": _fe_tok(k.get("reference")),
+                                          "fx_method": _fe_tok(k.get("fx_method"))},
+    }
+
+
+_LPR_EXTRACTORS = {"deribit_options_live": _lpr_deribit, "defi_yields_pendle_live": _lpr_defi,
+                   "prediction_weather_calibration": _lpr_weather, "stable_depeg_kimchi_live": _lpr_stable}
+
+
+def _live_public_recorder_row(base: Path, spec: Tuple[str, str, str, int, Tuple[str, ...], str]) -> dict:
+    key, fname, schema, stage, serves, label = spec
+    row = {"key": key, "stage": stage, "serves": list(serves), "label": label, "status": "not_built", "verified": False, "sha12": None,
+           "as_of_ms": None, "data_origin": None, "sources_ok": None, "sources_total": None, "summary": {}}
+    kind, parsed = _snapshot(base / fname)
+    if kind == "missing":
+        return row
+    raw = parsed.raw if parsed is not None else None
+    if not live_public_recorder_snapshot_ok(raw, schema):
+        row["status"] = "tampered"
+        return row
+    sources = raw.get("sources") if isinstance(raw.get("sources"), dict) else {}
+    try:
+        summary = _LPR_EXTRACTORS[key](raw)
+    except Exception:  # noqa: BLE001 - a malformed but sealed body shows no numbers, never a crash
+        summary = {}
+    stamp = raw.get("recorded_at_ms")
+    row.update(status="verified", verified=True, sha12=str(raw["snapshot_sha256"])[:12].lower(),
+               as_of_ms=stamp if isinstance(stamp, int) and not isinstance(stamp, bool) and 0 <= stamp <= 9_999_999_999_999 else None,
+               data_origin=_fe_tok(raw.get("data_origin")), sources_total=len(sources),
+               sources_ok=sum(1 for v in sources.values() if isinstance(v, dict) and v.get("status") == "OK"), summary=summary)
+    return row
+
+
+def _build_live_public_recorders(base: Path) -> dict:
+    rows = [_live_public_recorder_row(base, spec) for spec in _LIVE_PUBLIC_RECORDERS]
+    recs = {r["key"]: r for r in rows}
+    counts = {st: sum(1 for r in rows if r["status"] == st) for st in ("verified", "not_built", "tampered")}
+
+    def part(key: str) -> dict:
+        r = recs[key]
+        return {"status": r["status"], "sha12": r["sha12"], "as_of_ms": r["as_of_ms"], **(r["summary"] if r["verified"] else {})}
+
+    return {
+        "schema": LIVE_PUBLIC_RECORDERS_SCHEMA, "version": FRONTIER_ENGINES_V22_1_VERSION, "available": counts["verified"] > 0,
+        "read_only_public_data": True, "paper_shadow_only": True, "live_order_capable": False, "live_order_count": 0,
+        "execution_label": _LPR_LABEL, "edition_scope": "prime_and_intafaced_only", "terminal_edition_visible": False,
+        "recorders_total": len(rows), "recorders_verified": counts["verified"], "recorders_not_built": counts["not_built"],
+        "recorders_tampered": counts["tampered"], "recorders": recs,
+        "deribit_options": part("deribit_options_live"), "defi_yields": part("defi_yields_pendle_live"),
+        "weather_calibration": part("prediction_weather_calibration"), "stable_depeg_kimchi": part("stable_depeg_kimchi_live"),
+    }
+
+
+def _frontier_rollup_files() -> Tuple[str, ...]:
+    """Every file the cached roll-up reads: the 13 Wave 40-41 engine snapshots, then the 4 Wave 42-B recorder snapshots."""
+    return tuple(spec[1] for spec in _FRONTIER_ENGINE_SNAPSHOTS) + tuple(spec[1] for spec in _LIVE_PUBLIC_RECORDERS)
+
+
 def _build_frontier_engines_summary(base: Path) -> dict:
     rows = [_frontier_engine_row(base, 27 + i, spec) for i, spec in enumerate(_FRONTIER_ENGINE_SNAPSHOTS)]
     engines = {r["key"]: r for r in rows}
@@ -11320,13 +11501,16 @@ def _build_frontier_engines_summary(base: Path) -> dict:
         "pillars_quant": {"p11_weather": part("prediction_weather_live_edge"), "p12_meme": part("meme_m7_m10_expansion"),
                           "p14_kalman": part("hl_kalman_statarb"), "quant_ml": part("frontier_ml_ensemble"), "mt5_demo": part("mt5_demo_desk")},
         "intafaced_mm_desk": mm,
+        "live_public_recorders": _build_live_public_recorders(base),
     }
 
 
 def frontier_wave40_41_engines_summary(state_dir: Optional[Path] = None) -> dict:
-    """Viewer-safe, verified roll-up of the 13 Wave 40–41 snapshots, cached against their (mtime_ns, size) signatures."""
+    """Viewer-safe, verified roll-up of the 13 Wave 40–41 snapshots plus (Wave 42-F, additive "live_public_recorders") the 4 Wave 42-B
+    public recorder snapshots, cached against all 17 (mtime_ns, size) signatures: a warm read is 17 stat calls and no file opens."""
     base = Path(state_dir) if state_dir is not None else STATE
-    sigs = tuple(_file_signature(base / spec[1]) for spec in _FRONTIER_ENGINE_SNAPSHOTS)
+    files = _frontier_rollup_files()
+    sigs = tuple(_file_signature(base / name) for name in files)
     key = (str(base.absolute()), sigs)
     with _FRONTIER_ENGINES_LOCK:
         cached = _FRONTIER_ENGINES_CACHE.get("entry")
@@ -11337,7 +11521,7 @@ def frontier_wave40_41_engines_summary(state_dir: Optional[Path] = None) -> dict
         wire = json.dumps(out, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     except (TypeError, ValueError):
         return out
-    if tuple(_file_signature(base / spec[1]) for spec in _FRONTIER_ENGINE_SNAPSHOTS) == sigs:   # no writer raced the read
+    if tuple(_file_signature(base / name) for name in files) == sigs:   # no writer raced the read
         with _FRONTIER_ENGINES_LOCK:
             _FRONTIER_ENGINES_CACHE["entry"] = (key, wire)
     return json.loads(wire)

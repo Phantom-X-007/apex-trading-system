@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v22.1.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v22.2.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "22.1.0";
+  const VERSION = "22.2.0";
   const SOLANA_RSS_GUARD_MB = 500;
   const SOLANA_RUST_ENGINES = Object.freeze([
     Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
@@ -5883,10 +5883,11 @@
     }).length;
   }
 
-  /* ---- Wave 41-F v22.1.0: Frontier Command Floor (Waves 40-41, 13 sealed engines) ----
+  /* ---- Frontier Command Floor (Wave 41-F: Waves 40-41, 13 sealed engines; Wave 42-F v22.2.0: + 4 sealed public recorders) ----
      Reads ONLY options-supplied `frontier_engines_v22_1` (app.js hands it over for APEX PRIME / APEX INTAFACED, never for the licensed
-     APEX TERMINAL edition). A 3-second executive strip first, then four closed drawers. Every number comes from a sealed, verified
-     snapshot; a missing one reads "not built", a tampered one is hidden. Paper shadow only: nothing here can place an order. */
+     APEX TERMINAL edition). A 3-second executive strip first, then five closed drawers (the fifth: the Wave 42-B live public frontier
+     recorders, P04/P10/P11/P15). Every number comes from a sealed, verified snapshot; a missing one reads "not built", a tampered one is
+     hidden. Paper shadow only: nothing here can place an order. */
   const FLOOR_LABEL = "PAPER SHADOW · ZERO LIVE ORDERS";
   const FLOOR_STATUS_TONE = { verified: "ok", not_built: "", tampered: "bad" };
 
@@ -6071,6 +6072,52 @@
       esc(floorBool(ml.ensemble_causal_passed, "PASS", "–")) + " · research weights, not an allocation instruction</span></div>" +
       floorTable(["Sleeve", "Weight"], hrpRows);
 
+    // 5. Wave 42-B live public frontier recorders (P04 / P10 / P11 / P15): zero-key, read-only, sealed public measurements.
+    const lp = floorObj(f.live_public_recorders);
+    const lpTotal = isNum(lp.recorders_total) ? lp.recorders_total : 4;
+    const lpVerified = isNum(lp.recorders_verified) ? lp.recorders_verified : 0;
+    const dv = floorObj(lp.deribit_options), dy = floorObj(lp.defi_yields), wc = floorObj(lp.weather_calibration), sk = floorObj(lp.stable_depeg_kimchi);
+    const dvCur = floorObj(dv.currencies);
+    const dvRows = Object.keys(dvCur).sort().map(function (code) {
+      const c = floorObj(dvCur[code]), put = floorObj(c.wing_put);
+      return ["<b>" + esc(code) + "</b>", '<span class="num">$' + esc(floorTxt(c.index_price_usd)) + "</span>",
+              '<span class="num">' + esc(floorTxt(c.atm_iv_front_pct)) + "% → " + esc(floorTxt(c.atm_iv_back_pct)) + "%</span>",
+              '<span class="num">' + esc(floorTxt(c.skew_25d_proxy_iv_points)) + " pts</span>", esc(floorTxt(put.instrument)),
+              '<span class="num">' + esc(floorTxt(put.annualized_wing_drag_bps)) + " bp/yr</span>"];
+    });
+    const dyRows = (Array.isArray(dy.top_yields) ? dy.top_yields.slice(0, 5) : []).map(function (r) {
+      const y = floorObj(r);
+      return [esc(floorTxt(y.provider)), esc(floorTxt(y.asset)) + " · " + esc(floorTxt(y.chain)), esc(floorTxt(y.yield_kind).replace(/_/g, " ")),
+              '<span class="num">' + esc(floorTxt(y.measured_yield_bps)) + " bp</span>", '<span class="num">' + esc(floorTxt(y.net_measured_yield_bps)) + " bp</span>"];
+    });
+    const skRows = (Array.isArray(sk.stablecoins) ? sk.stablecoins.slice(0, 6) : []).map(function (r) {
+      const x = floorObj(r);
+      return ["<b>" + esc(floorTxt(x.asset)) + "</b>", '<span class="num">$' + esc(floorTxt(x.price_usd)) + "</span>",
+              '<span class="num">' + esc(floorTxt(x.peg_deviation_bps)) + " bp</span>", pill(x.depeg_episode === true ? "DEPEG EPISODE" : "ON PEG", x.depeg_episode === true ? "warn" : "ok")];
+    });
+    const hlp = floorObj(dy.hlp), kim = floorObj(sk.kimchi);
+    const recInner =
+      '<div class="iw-badge-row">' + pill("READ-ONLY PUBLIC DATA · ZERO ORDERS", "ok") + pill(String(lpVerified) + "/" + String(lpTotal) + " recorders sealed", lpVerified === lpTotal ? "ok" : "") +
+      floorStatusPill(dv) + floorStatusPill(dy) + floorStatusPill(wc) + floorStatusPill(sk) + "</div>" +
+      '<div class="fos-kpis">' +
+      floorKpi("P04 Deribit options", floorTxt(dv.currencies_measured, "0") + " chains", "ATM term structure · 25-delta skew proxy · cheapest liquid put wing",
+               dv.status === "verified" ? "ok" : "muted", "rec-deribit") +
+      floorKpi("P10 Pendle / HLP yields", floorTxt(dy.median_fixed_vs_floating_bps) + " bp", "median PT fixed − floating · " + floorTxt(dy.pendle_market_count, "0") +
+               " Pendle markets · HLP APR " + floorTxt(hlp.apr_pct) + "%", dy.status === "verified" ? "ok" : "muted", "rec-yields") +
+      floorKpi("P11 weather calibration", floorTxt(wc.resolved_count, "0") + " resolved", "Brier " + floorTxt(wc.brier_score) + " · ECE " + floorTxt(wc.ece) + " · " +
+               floorTxt(wc.open_count, "0") + " open · " + floorTxt(wc.verdict, "AWAITING_RESOLUTIONS").replace(/_/g, " ").toLowerCase(), wc.status === "verified" ? "ok" : "muted", "rec-weather") +
+      floorKpi("P15 pegs · Upbit kimchi", floorTxt(kim.premium_bps) + " bp", floorTxt(sk.stablecoin_count, "0") + " stablecoins · " +
+               (Array.isArray(sk.depeg_assets) ? sk.depeg_assets.length : 0) + " depeg episode(s) at ±" + floorTxt(sk.depeg_threshold_bps, "25") + " bp",
+               sk.status === "verified" ? "ok" : "muted", "rec-pegs") +
+      "</div>" +
+      '<div class="zc-subhead"><b>Deribit surface (P04 / F07)</b><span class="small muted">measured quotes, not a hedge instruction</span></div>' +
+      floorTable(["Chain", "Index", "ATM IV front → back", "25Δ skew", "Cheapest liquid put", "Wing drag"], dvRows) +
+      '<div class="zc-subhead"><b>Measured yields after research haircuts (P10 / F05)</b><span class="small muted">gross of smart-contract and depeg risk</span></div>' +
+      floorTable(["Provider", "Asset", "Kind", "Measured", "Net of haircut"], dyRows) +
+      '<div class="zc-subhead"><b>Stablecoin pegs (P15 / F03)</b><span class="small muted">a measured premium is not a harvested one</span></div>' +
+      floorTable(["Stablecoin", "Price", "Deviation", "Peg"], skRows);
+    const recSummary = "Live Public Frontier Recorders (P04/P10/P11/P15) · " + String(lpVerified) + "/" + String(lpTotal) + " sealed";
+
     const head =
       '<div class="zc-subhead fos-floor-head"><b>Frontier Command Floor · v' + esc(VERSION) + "</b>" +
       '<span class="small muted">Waves 40-41 · ' + esc(String(verified)) + "/" + esc(String(total)) + " engines sealed" +
@@ -6083,6 +6130,7 @@
       floorDrawer("floor-edges", "Structural Edges · H1-H16 · F01-F08 · Section 14C", edgesInner, options) +
       floorDrawer("floor-zerocap", "Zero-Cap Flash-Loan · Shizu-Plus · 10-Bot Hot-Path (41-C)", zeroInner, options) +
       floorDrawer("floor-pillars", "Pillars P11 / P12 / P14 · Quant ML / HRP (41-A) · MT5 Demo (41-B)", pillarsInner, options) +
+      floorDrawer("floor-recorders", recSummary, recInner, options) +
       "</section>"
     );
   }

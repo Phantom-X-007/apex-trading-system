@@ -4,10 +4,12 @@ The server still listens on 127.0.0.1 only. Phones reach it through Tailscale: `
 https://<this-pc>.<tailnet>.ts.net/ inside the owner's private network and passes each request to the local server, so
 nothing is open to the internet and only devices the owner lets into the tailnet can connect at all.
 
-Two kinds of link get past the lock:
+Three kinds of link get past the lock:
 - the owner link (state/app/token): every page and every control, as on the PC;
 - team links (state/app/viewers.json), one per person: every page, no controls. The server refuses their posts, so a
-  team link cannot switch a strategy, approve a share or arm, halt or flatten mainnet whatever the page shows.
+  team link cannot switch a strategy, approve a share or arm, halt or flatten mainnet whatever the page shows;
+- licensed seats (state/app/viewers.json, role "licensed" / edition "terminal", Wave 42-F): the commercial APEX TERMINAL.
+  The server answers them the public market routes only, scrubbed on the wire (server.py for_licensed), and refuses every post.
 A team link is revoked by deleting it in the app; the next request with it gets the lock page.
 """
 from __future__ import annotations
@@ -100,7 +102,34 @@ def viewer_name(tok: str) -> Optional[str]:
 
 
 # ------------------------------------------------------------------------------------------------ team links
-def add_viewer(name: str) -> dict:
+# Wave 42-F: a link is either a team link ("viewer", every page, no controls) or a commercial APEX TERMINAL seat ("licensed",
+# edition "terminal"). server.py's Wave 42-A wire firewall reads the record's role / edition on every request: a licensed seat gets
+# the public market routes only, each through for_licensed(), and can never act. A plain team link's record is exactly as before.
+LINK_ROLES = ("viewer", "licensed")
+LICENSED_EDITION = "terminal"
+
+
+def _link_kind(v: dict) -> tuple:
+    """('licensed', 'terminal') when the record is a licensed seat (role "licensed" or edition "terminal", as server.py reads it),
+    else ('viewer', None)."""
+    role = str(v.get("role") or "").strip().lower()
+    edition = str(v.get("edition") or "").strip().lower()
+    if role == "licensed" or edition == LICENSED_EDITION:
+        return "licensed", LICENSED_EDITION
+    return "viewer", None
+
+
+def add_viewer(name: str, *, role: str = "viewer", edition: Optional[str] = None) -> dict:
+    """Issue a link. ``role="viewer"`` (the default) is the team link exactly as before; ``role="licensed"`` or
+    ``edition="terminal"`` issues a commercial APEX TERMINAL seat (stored as role "licensed", edition "terminal"). Anything else is
+    refused (ValueError) before viewers.json is touched."""
+    if not isinstance(role, str) or role.strip().lower() not in LINK_ROLES:
+        raise ValueError(f"role must be one of {', '.join(LINK_ROLES)}")
+    kind = role.strip().lower()
+    if edition is not None:
+        if not isinstance(edition, str) or edition.strip().lower() != LICENSED_EDITION:
+            raise ValueError(f"edition must be {LICENSED_EDITION!r} (the licensed APEX TERMINAL) or left out")
+        kind = "licensed"
     name = " ".join(str(name or "").split())[:40]
     if not name:
         raise ValueError("give the team member a name")
@@ -108,8 +137,22 @@ def add_viewer(name: str) -> dict:
     if any(v.get("name", "").lower() == name.lower() for v in vs):
         raise ValueError(f"{name} already has a link: remove it first to make a new one")
     v = {"id": secrets.token_hex(4), "name": name, "token": secrets.token_urlsafe(32), "created": D.iso_now()}
+    if kind == "licensed":
+        v.update(role="licensed", edition=LICENSED_EDITION)
     _save(VIEWERS, {"viewers": vs + [v]})
-    return {"id": v["id"], "name": name}
+    out = {"id": v["id"], "name": name}
+    if kind == "licensed":
+        out.update(role="licensed", edition=LICENSED_EDITION)
+    return out
+
+
+def list_viewers() -> List[dict]:
+    """Every link without its token: id, name, created, role ("viewer" | "licensed") and edition ("terminal" | None)."""
+    out = []
+    for v in viewers():
+        kind, edition = _link_kind(v)
+        out.append({"id": v.get("id"), "name": v.get("name"), "created": v.get("created"), "role": kind, "edition": edition})
+    return out
 
 
 def remove_viewer(vid: str) -> dict:
@@ -236,7 +279,9 @@ def page(owner_token: str) -> dict:
     out["owner"] = {"url": me, "qr": qr_svg(me) if me else None} if me else None
     for v in viewers():
         u = links_url(v["token"])
-        out["viewers"].append({"id": v["id"], "name": v["name"], "created": v.get("created"), "url": u, "qr": qr_svg(u) if u else None})
+        kind, edition = _link_kind(v)
+        out["viewers"].append({"id": v["id"], "name": v["name"], "created": v.get("created"), "role": kind, "edition": edition,
+                               "url": u, "qr": qr_svg(u) if u else None})
     out["qr"] = qr_svg("apex") is not None
     out["check"] = self_check() if on else None
     from apex import alert_config as AC

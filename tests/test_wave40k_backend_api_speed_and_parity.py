@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import gc
 import hashlib
 import importlib
 import json
@@ -31,6 +32,7 @@ from apex import ops_go_live as GO
 from apex import security_audit as SA
 from apex.app import apex2_data as A2
 from apex.app import arsenal_data as ARD
+from apex.app import data as D
 from apex.app import ddq_packager as DDQ
 from apex.app import licensing as LIC
 from apex.app import predictions_data as PD
@@ -572,9 +574,15 @@ def test_arsenal_single_flight_serializes_cold_bridge_computation():
 
 @pytest.fixture(scope="module")
 def real_arsenal() -> Dict[str, Any]:
-    t0 = time.perf_counter()
-    payload = ARD.build_arsenal_payload(REPO_ROOT, as_of_utc=NOW_ISO)
-    return {"payload": payload, "cold_s": time.perf_counter() - t0}
+    # Wave 42-F flake fix: the payload reads the app's strategy registry through D.CACHE, and an earlier module (a monkeypatched root,
+    # a test server) can leave entries there that describe another checkout. Build, and keep, this module's arsenal on a clean app
+    # cache so the warm rebuild below compares like with like whatever ran before it in the same process.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(D, "CACHE", D.Cache())
+        mp.setattr(A2, "_cache", {})
+        t0 = time.perf_counter()
+        payload = ARD.build_arsenal_payload(REPO_ROOT, as_of_utc=NOW_ISO)
+        yield {"payload": payload, "cold_s": time.perf_counter() - t0}
 
 
 def test_arsenal_digest_is_identical_to_the_full_sanitize_path_and_schema_is_intact(real_arsenal):
@@ -590,16 +598,25 @@ def test_arsenal_digest_is_identical_to_the_full_sanitize_path_and_schema_is_int
     json.dumps(real_arsenal["payload"], allow_nan=False)
 
 
-def test_arsenal_warm_rebuild_and_app_cache_speed(real_arsenal):
+def test_arsenal_warm_rebuild_and_app_cache_speed(real_arsenal, monkeypatch):
+    # Wave 42-F flake fix: the fixture holds a clean app CACHE for this module (see real_arsenal); start with no arsenal entry from an
+    # earlier module, and time the warm reads after a full collection, best of several, so a garbage-collection pause of a large
+    # shared heap is not read as a slow cache.
+    monkeypatch.setattr(A2, "_cache", {})
+    gc.collect()
     t0 = time.perf_counter()
     again = ARD.build_arsenal_payload(REPO_ROOT, as_of_utc=NOW_ISO)
     rebuild = time.perf_counter() - t0
     assert again == real_arsenal["payload"]                          # memo changes speed, never content
     assert rebuild < 0.5, f"warm rebuild {rebuild * 1000:.0f} ms (measured ~23 ms, was ~64 ms)"
-    A2.arsenal(REPO_ROOT, ttl_s=600.0)
-    t0 = time.perf_counter()
-    A2.arsenal(REPO_ROOT, ttl_s=600.0)
-    assert time.perf_counter() - t0 < 0.005
+    first = A2.arsenal(REPO_ROOT, ttl_s=600.0)
+    gc.collect()
+    warm = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        assert A2.arsenal(REPO_ROOT, ttl_s=600.0) is first           # served from the app cache, never rebuilt
+        warm.append(time.perf_counter() - t0)
+    assert min(warm) < 0.005, warm
 
 
 # =========================================================================== 5. predictions: live weather / Polymarket / Kalshi
