@@ -859,9 +859,22 @@ def _prime_flow(page, stub: _WireStub, label: str, *, switch: bool) -> None:
     assert page.locator('[data-fos-frontier-floor="1"] details[open]').count() == 0                 # compact first open
     drawer = page.locator('[data-fos-drawer="floor-recorders"]')
     assert drawer.count() == 1 and "4/4 sealed" in drawer.locator("summary").inner_text()
-    drawer.locator("summary").click()
+    # Open it and wait until the open drawer shows its content. A re-render that lands between the click and its (asynchronous)
+    # toggle event while the page key is still settling can redraw the drawer closed (a pre-existing first-seconds race of every
+    # Floor drawer), so the summary is clicked again only when the drawer is found closed.
+    opened = "() => { const d = document.querySelector('[data-fos-drawer=\"floor-recorders\"]'); " \
+             "return !!d && d.open && /recorders sealed/i.test(d.innerText); }"
+    for attempt in range(3):
+        if not page.evaluate("() => !!(document.querySelector('[data-fos-drawer=\"floor-recorders\"]') || {}).open"):
+            drawer.locator("summary").click()
+        try:
+            page.wait_for_function(opened, timeout=5000)
+            break
+        except Exception:
+            if attempt == 2:
+                raise
     page.wait_for_selector('[data-fos-floor-kpi="rec-deribit"]', state="visible", timeout=5000)
-    txt = drawer.inner_text().lower()                                                       # KPI labels are drawn upper-case by CSS
+    txt = page.evaluate("() => document.querySelector('[data-fos-drawer=\"floor-recorders\"]').innerText").lower()   # CSS upper-cases KPI labels
     for text in ("READ-ONLY PUBLIC DATA · ZERO ORDERS", "4/4 recorders sealed", "BTC-25DEC26-90000-P", "P10 Pendle / HLP yields",
                  "P11 weather calibration", "P15 pegs · Upbit kimchi"):
         assert text.lower() in txt, (label, text)
