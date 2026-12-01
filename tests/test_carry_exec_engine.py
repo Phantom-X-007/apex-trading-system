@@ -610,3 +610,25 @@ def test_margin_cap_sizes_the_opening_clip_on_both_venues():
     assert d.kind == E.SEND
     added = d.intent.qty * v.hl.mid * Dm("0.2")
     assert Dm("90") < added <= Dm("100") and Dm("700") + added <= Dm("800")                  # never past 80 % of accountValue
+
+
+def test_production_margin_room_uses_conservative_1x_bound_per_coin():
+    """Opus 5.5 hardening: in production mode, clip sizing against the 80% HL margin ceiling uses a conservative 1x
+    bound per coin (notional / equity) rather than account-average margin per notional, so a single low-leverage coin
+    clip can never overshoot 80%."""
+    assert E.margin_per_notional(Dm("700"), Dm("3500"), env="testnet") == Dm("0.2")
+    assert E.margin_per_notional(Dm("700"), Dm("3500"), env="production") == Dm("1")
+    v = replace(view(level_qty="5000"), hl_funding_h=Dm("0.0001"))
+    prod_big = replace(CFG, env="production", clip_usdc=Dm("5000"), pair_cap_usdc=Dm("5000"), total_cap_usdc=Dm("5000"))
+    # Equity 1000, margin used 700 (70%), ntl 3500 (avg 0.2x margin/notional). Remaining room under 80% = 100 USDC.
+    hl_tight = replace(market(v, usdt="100000", av="1000", ntl="3500"), hl_margin_used=Dm("700"))
+    d = E.decide({}, hl_tight, E.Flags(), prod_big, {"ZRO": Dm("5000")}, WALL)
+    assert d.kind == E.SEND
+    # Full 1x notional must fit inside the 100 USDC remaining headroom (never ~500 USDC as 0.2 avg would allow)
+    notional_1x = d.intent.qty * v.hl.mid
+    assert Dm("90") < notional_1x <= Dm("100")
+    assert Dm("700") + notional_1x <= Dm("800")
+    # With only 20 USDC remaining under 80% (< min_clip_usdc 30), production refuses to open even though 0.2 avg thinks 100 fits
+    hl_almost_full = replace(hl_tight, hl_margin_used=Dm("780"))
+    d2 = E.decide({}, hl_almost_full, E.Flags(), prod_big, {"ZRO": Dm("5000")}, WALL)
+    assert d2.kind == E.IDLE and "venue margin caps" in d2.reason

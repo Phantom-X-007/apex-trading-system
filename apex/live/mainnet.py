@@ -32,11 +32,13 @@ Arming
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import hashlib
 import hmac
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import threading
@@ -1098,6 +1100,46 @@ def _audit_target_path(cfg: Mapping) -> Optional[Path]:
 # targets of finite weights no older than the runners' data-age limit; otherwise the day-late file stays in use and readiness says why.
 # stack_combo's netted file has no same-day twin, so it is unchanged.
 CARRY_SAMEDAY_TARGETS = Path("state/fund/hl_shadow/hl_core_sameday_targets.json")
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?$")
+
+
+def _parse_sameday_ts(raw, *, allow_date_only: bool) -> _dt.datetime:
+    """Parse an explicit ISO-8601 UTC timestamp (or daily YYYY-MM-DD label when allow_date_only=True) into a UTC datetime."""
+    if not isinstance(raw, str):
+        raise ValueError("as_of timestamp must be a string")
+    s = raw.strip()
+    if not s:
+        raise ValueError("as_of timestamp is empty")
+    if allow_date_only and _DATE_ONLY_RE.fullmatch(s):
+        d = _dt.date.fromisoformat(s)
+        return _dt.datetime(d.year, d.month, d.day, tzinfo=_dt.timezone.utc)
+    if not _ISO_TS_RE.fullmatch(s):
+        raise ValueError(f"invalid ISO-8601 timestamp {s!r}")
+    norm = s[:-1] + "+00:00" if s[-1] in ("Z", "z") else s
+    dt = _dt.datetime.fromisoformat(norm)
+    return dt.replace(tzinfo=_dt.timezone.utc) if dt.tzinfo is None else dt.astimezone(_dt.timezone.utc)
+
+
+def _sameday_age_hours(t: Mapping, now: pd.Timestamp) -> Tuple[float, str]:
+    """Freshness age in hours and display label for hl_core_sameday_targets.json.
+    Prefers explicit ISO-8601 UTC timestamp `as_of_utc` when present; otherwise accepts either an ISO-8601
+    timestamp or a daily `YYYY-MM-DD` label in `as_of` (measured from 00:00 UTC of that date so today's intraday
+    targets have 0h <= age < 24h while targets past 48h are rejected rather than accepted up to 72h)."""
+    now_ts = pd.Timestamp(now)
+    now_utc = (now_ts.tz_localize("UTC") if now_ts.tzinfo is None else now_ts.tz_convert("UTC")).to_pydatetime()
+    if t.get("as_of_utc") is not None:
+        ref = _parse_sameday_ts(t["as_of_utc"], allow_date_only=False)
+        if t.get("as_of") is not None:
+            _parse_sameday_ts(t["as_of"], allow_date_only=True)
+        label = str(t.get("as_of") or t["as_of_utc"])
+    else:
+        if "as_of" not in t:
+            raise KeyError("as_of")
+        ref = _parse_sameday_ts(t["as_of"], allow_date_only=True)
+        label = str(t["as_of"])
+    age = (now_utc - ref).total_seconds() / 3600.0
+    return age, label
 
 
 def carry_targets(cfg: Mapping, now: Optional[pd.Timestamp] = None) -> Tuple[Path, str]:
@@ -1112,16 +1154,25 @@ def carry_targets(cfg: Mapping, now: Optional[pd.Timestamp] = None) -> Tuple[Pat
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     try:
         t = hx.read_targets(CARRY_SAMEDAY_TARGETS)
-        legs, age = t["binance_sleeve_perps"], hx.data_age_hours(t["as_of"], now)
-        if not isinstance(t.get("hype_sleeve"), dict) or not isinstance(legs, dict) or not legs:
+        if not isinstance(t, Mapping):
+            raise ValueError("targets payload is not an object")
+        legs = t["binance_sleeve_perps"]
+        hype = t.get("hype_sleeve")
+        if not isinstance(hype, dict) or not isinstance(legs, dict) or not legs:
             raise ValueError("no carry legs")
+        if "perp_HYPE" not in hype:
+            raise ValueError("hype_sleeve missing perp_HYPE")
+        _finite_dec(hype["perp_HYPE"], "hype_sleeve.perp_HYPE")
+        if "spot_HYPE" in hype:
+            _finite_dec(hype["spot_HYPE"], "hype_sleeve.spot_HYPE")
         for c, w in legs.items():
             _finite_dec(w, f"carry weight {c}")
-        if not 0.0 <= age <= se.LIMITS_MAX.max_data_age_h:
-            raise ValueError(f"as_of {t['as_of']} is {age:.1f} h old")
+        age, stamp_label = _sameday_age_hours(t, now)
+        if not (math.isfinite(age) and 0.0 <= age <= se.LIMITS_MAX.max_data_age_h):
+            raise ValueError(f"as_of {stamp_label} is {age:.1f} h old")
     except Exception as e:                           # missing, torn, stale or not targets: the proven day-late file, never no file
         return late, f"carry_sameday is on, but {CARRY_SAMEDAY_TARGETS.name} is not usable ({type(e).__name__}: {str(e)[:80]}): day-late carry in use"
-    return CARRY_SAMEDAY_TARGETS, f"same-day carry signal ({CARRY_SAMEDAY_TARGETS.name}, as of {t['as_of']})"
+    return CARRY_SAMEDAY_TARGETS, f"same-day carry signal ({CARRY_SAMEDAY_TARGETS.name}, as of {stamp_label})"
 
 
 def _renorm_scale(legs: Mapping, scale: Decimal, cap: Decimal) -> Decimal:
@@ -1697,6 +1748,60 @@ def drop_exchange() -> None:
     _fresh_connections(ex)
 
 
+_MARKET_META_WORDS = (
+    "invalid size",
+    "order has invalid size",
+    "size must be",
+    "zero size",
+    "invalid price",
+    "order has invalid price",
+    "tick size",
+    "divisible by tick",
+    "price must be divisible",
+    "invalid tick",
+    "precision",
+    "unknown asset",
+    "asset not found",
+    "invalid asset",
+    "unknown symbol",
+    "bad symbol",
+    "does not have market symbol",
+    "market not found",
+    "asset is delisted",
+    "delisted",
+    "not active",
+    "market closed",
+    "szdecimals",
+    "sz decimals",
+    "lot size",
+    "step size",
+    "min_size",
+    "min size",
+)
+
+
+def _is_market_metadata_refusal(err) -> bool:
+    """True when an order refusal or exception indicates stale cached market metadata (size/price/tick/precision/unknown-asset),
+    so the cached shared_exchange should be dropped and markets reloaded on the next pass (protecting FLATTEN closes)."""
+    if err is None:
+        return False
+    if isinstance(err, BaseException):
+        try:
+            from ccxt.base.errors import BadSymbol, MarketClosed, NetworkError
+        except ImportError:
+            BadSymbol = MarketClosed = NetworkError = ()
+        if NetworkError and isinstance(err, NetworkError):
+            return False
+        if isinstance(err, KeyError) or (BadSymbol and isinstance(err, BadSymbol)) or (MarketClosed and isinstance(err, MarketClosed)):
+            return True
+        text = str(err).lower()
+    else:
+        text = str(err).lower()
+    if not text or any(w in text for w in TRANSIENT_WORDS):
+        return False
+    return any(w in text for w in _MARKET_META_WORDS)
+
+
 def _fresh_connections(ex) -> None:
     close = getattr(getattr(ex, "session", None), "close", None)
     if callable(close):
@@ -2175,9 +2280,14 @@ class MainnetVenue(Venue):
             return self._failed(o, e, cid, recorded)
         return o, sym, cid, amount, price, slippage, recorded
 
+    def _drop_if_stale_markets(self, err) -> None:
+        if not self.dry and _is_market_metadata_refusal(err):
+            drop_exchange()
+
     def _failed(self, o: Order, e: Exception, cid, recorded: bool) -> Fill:
         if ":" in o.coin and not o.reduce_only and refused_by_exchange(e):
             _builder_off(o.coin, e)
+        self._drop_if_stale_markets(e)
         if recorded and refused_by_exchange(e):      # the exchange said no: closed. Anything else (a timeout) stays open for reconcile
             inflight.record_close(SENT, cid, inflight.REJECT, detail=f"{type(e).__name__}: {str(e)[:120]}")
         return Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
@@ -2273,6 +2383,7 @@ class MainnetVenue(Venue):
             with localcontext():
                 res = send_batch(self.ex, legs, guard, lambda body: info(body, self._post), self.address)
         except Exception as e:                       # the guard refused (nothing signed or sent), or the outcome is not known
+            self._drop_if_stale_markets(e)
             for i, (o, _s, cid, *_x, recorded) in group:
                 if refused and recorded:
                     inflight.record_close(SENT, cid, inflight.UNSENT, detail=f"{type(e).__name__}: {str(e)[:120]}")
@@ -2285,6 +2396,8 @@ class MainnetVenue(Venue):
         """One batch leg's result, closed in SENT as submit closes its own: filled, refused, or left open for reconcile."""
         o, cid, recorded = p[0], p[2], p[6]
         if r.state == LEG_UNSENT:                    # provably never reached the book
+            if r.via == "unbuilt" and r.error:
+                self._drop_if_stale_markets(r.error)
             if recorded:
                 inflight.record_close(SENT, cid, inflight.UNSENT, via=r.via, detail=r.error[:120])
             if r.via != "unbuilt" and not o.reduce_only:     # an opening whose action expired unanswered is priced again next pass
@@ -2304,6 +2417,7 @@ class MainnetVenue(Venue):
                 inflight.record_close(SENT, cid, inflight.REJECT, via=r.via, detail=r.error[:120])
             if ":" in o.coin and not o.reduce_only:
                 _builder_off(o.coin, RuntimeError(r.error))
+            self._drop_if_stale_markets(r.error)
             return Fill(o.coin, False, error=f"venue refused: {r.error[:200]}")
         f = self._filled(o, r.filled, r.avg) if r.state == LEG_FILLED else None
         if f is not None and f.ok:
@@ -2620,6 +2734,9 @@ class MainnetSpot:
             r = v.ex.create_order(sym, "market", "buy" if side > 0 else "sell", amount, float(v.ex.price_to_precision(sym, float(px_d))),
                                   {"clientOrderId": cid, "slippage": MAX_SLIPPAGE})
         except Exception as e:                       # ccxt raises many types; a failed spot order must not stop the cycle's checks
+            drop = getattr(v, "_drop_if_stale_markets", None)
+            if callable(drop):
+                drop(e)
             if recorded and refused_by_exchange(e):
                 inflight.record_close(SENT, cid, inflight.REJECT, detail=f"{type(e).__name__}: {str(e)[:120]}")
             return False, f"{type(e).__name__}: {str(e)[:200]}"
@@ -2859,6 +2976,13 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     # last, on what the account holds after the pass. {"on": False} by default: nothing read or sent. Under HALT what rests stays as it
     # is, unless the book is being closed (FLATTEN or a trip): then the sync cancels the stops of the positions closed.
     stops = _exch_stops(venue, cfg, now) if not halted or closing else {"on": xs.switched_on(cfg), "held": "HALT in place: the stops on the exchange are left as they rest"}
+    if reuse_exchange and isinstance(out, dict):
+        # Belt-and-suspenders: drop cached shared_exchange if any order or stop in the pass hit a market-metadata refusal
+        # so the very next pass reloads fresh market tables (protecting FLATTEN closes from up to EX_MAX_AGE_H stale tables).
+        order_errs = [entry.get("error") for entry in (out.get("orders") or []) if isinstance(entry, dict) and not entry.get("ok")]
+        stop_errs = [e for e in (stops.get("errors") or [])] if isinstance(stops, dict) else []
+        if any(_is_market_metadata_refusal(err) for err in (*order_errs, *stop_errs, out.get("error"))):
+            drop_exchange()
     if cap_mismatch_reason:
         # Pending FLATTEN ran close-only first so risk reduction was never blocked.
         # Keep close-only retries active while FLATTEN is still set and positions remain open (e.g., flatten_incomplete)

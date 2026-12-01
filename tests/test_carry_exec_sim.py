@@ -695,10 +695,24 @@ def test_feeds_refuse_non_gate_urls_and_build_testnet_feeds_by_default():
 
 
 # ------------------------------------------------------------------------------------------------ the leg-2 handoff (naked-leg window)
+def _ws_post_fill_push(cache, bn, hl, seq):
+    """Simulate live connected WS feeds publishing fresh post-fill book frames at current mono_ms without REST reads."""
+    def after_send(it, out):
+        if it.venue == E.BN and cache.is_up(E.BN):
+            c = bn.m.coins[it.coin]
+            bids, asks = bn.m.levels(c.mid, c, c.bn_tick)
+            cache.put(E.BN, f"{it.coin}USDT", W.DEPTH, E.make_book(bids, asks, bn.clock.mono), seq=seq())
+        elif it.venue == E.HL and cache.is_up(E.HL):
+            c = hl.m.coins[it.coin]
+            bids, asks = hl.m.levels(hl.m.hl_mid(it.coin), c, None)
+            cache.put(E.HL, it.coin, W.DEPTH, E.make_book(bids, asks, hl.clock.mono, hl.clock.wall), exch_ms=hl.clock.wall)
+    return {"after_send": after_send}
+
+
 def test_warm_ws_cache_hands_the_hedge_its_book_with_zero_round_trips(tmp_path):
     clock, m, bn, hl = world()
     cache, seq = W.BookCache(), _seq()
-    ex = make(tmp_path, clock, bn, hl, {"ZRO": "400"}, books=cache)
+    ex = make(tmp_path, clock, bn, hl, {"ZRO": "400"}, books=cache, hooks=_ws_post_fill_push(cache, bn, hl, seq))
     ex.start()
     warm(cache, bn, hl, ["ZRO"], seq)
     rep = ex.run_pass()
@@ -714,6 +728,53 @@ def test_warm_ws_cache_hands_the_hedge_its_book_with_zero_round_trips(tmp_path):
     assert st["books"]["ws_cache"]["hit"] > 0 and st["books"]["last_refresh"][-1][E.BN] == "ws"
 
 
+def test_book_cache_min_ts_ms_rejects_pre_fill_books_and_accepts_post_fill_updates():
+    clock, m, bn, hl = world()
+    c = W.BookCache()
+    c.set_up(E.BN, True)
+    pre_depth = E.make_book([(Dm("4.00"), Dm("50"))], [(Dm("4.01"), Dm("50"))], 1000)
+    assert c.put(E.BN, "ZROUSDT", W.DEPTH, pre_depth, seq=1)
+    assert c.lookup(E.BN, "ZROUSDT", 1200, min_ts_ms=1200) == (None, "stale")
+    assert c.get(E.BN, "ZROUSDT", 1200, min_ts_ms=1200) is None
+    assert c.stats()["miss_stale"] == 2
+    # Post-fill BBO arrives at fill_done_ms=1200: need_depth=False skips stale pre-fill DEPTH and serves fresh BBO
+    post_bbo = E.make_book([(Dm("4.02"), Dm("10"))], [(Dm("4.03"), Dm("10"))], 1200)
+    assert c.put(E.BN, "ZROUSDT", W.BBO, post_bbo, seq=2)
+    assert c.lookup(E.BN, "ZROUSDT", 1250, need_depth=True, min_ts_ms=1200) == (None, "stale")
+    assert c.lookup(E.BN, "ZROUSDT", 1250, need_depth=False, min_ts_ms=1200) == (post_bbo, "hit")
+    # Post-fill DEPTH arrives at 1250: now depth lookup hits too
+    post_depth = E.make_book([(Dm("4.02"), Dm("50"))], [(Dm("4.03"), Dm("50"))], 1250)
+    assert c.put(E.BN, "ZROUSDT", W.DEPTH, post_depth, seq=3)
+    assert c.lookup(E.BN, "ZROUSDT", 1300, need_depth=True, min_ts_ms=1200) == (post_depth, "hit")
+
+
+def test_post_fill_refresh_never_serves_pre_fill_lead_ws_book_and_falls_back_to_rest(tmp_path):
+    """Opus 5.5 hardening: after Leg 1 fills on the lead venue, min_ts_ms=fill_done_ms rejects any pre-fill cached
+    WS book on that filled venue (falling back to fresh REST), while still serving the hedge venue's warm WS book."""
+    clock, m, bn, hl = world()
+    cache, seq = W.BookCache(), _seq()
+    ex = make(tmp_path, clock, bn, hl, {"ZRO": "400"}, books=cache)
+    ex.start()
+    warm(cache, bn, hl, ["ZRO"], seq)
+    pre_fill_ts = clock.mono
+    rep = ex.run_pass()
+    assert rep["invariants"] == [] and rep["refresh"]
+    lead_order = rep["orders"][0]
+    first_refresh = rep["refresh"][0]
+    lead_venue = lead_order["venue"]
+    hedge_venue = E.BN if lead_venue == E.HL else E.HL
+    # Hedge venue had no fill yet -> served from WS at 0 RTT; filled lead venue -> pre-fill WS rejected -> fresh REST
+    assert first_refresh["hedge_venue"] == hedge_venue
+    assert first_refresh[hedge_venue] == "ws"
+    assert first_refresh[lead_venue] == "rest"
+    assert cache.stats()["miss_stale"] > 0
+    assert ex.mk.coins["ZRO"].hl.recv_ms > pre_fill_ts
+    assert ex.mk.coins["ZRO"].bn.recv_ms > pre_fill_ts
+    assert E.is_hedged(ex.pairs["ZRO"], ex.mk.coins["ZRO"], ex.mk.fx, ex.cfg)
+    no_repeats(bn, hl)
+    venue_matches_book(ex, bn, hl)
+
+
 def test_stale_ws_falls_back_to_parallel_rest_and_one_venue_down_to_one_read(tmp_path):
     clock, m, bn, hl = world()
     cache, seq = W.BookCache(), _seq()
@@ -725,11 +786,12 @@ def test_stale_ws_falls_back_to_parallel_rest_and_one_venue_down_to_one_read(tmp
     assert any(o["role"] == E.HEDGE for o in rep["orders"]) and rep["invariants"] == []
     assert rep["refresh"] and all(r[E.BN] == "rest" and r[E.HL] == "rest" and r["parallel"] is True for r in rep["refresh"])
     assert cache.stats()["miss_stale"] > 0
-    # the HL feed drops: its books go at once; Binance stays warm, so only HL is read, and only once per refresh
+    # the HL feed drops: its books go at once; Binance stays warm (live WS feed), so only HL is read, and only once per refresh
     passes(ex, clock, m, 1)
     m.step()
     warm(cache, bn, hl, ["ZRO"], seq)
     cache.set_up(E.HL, False)
+    ex.hooks = _ws_post_fill_push(cache, bn, hl, seq)
     ex.targets_fn = lambda wall: {"ZRO": Dm("800")}
     rep = ex.run_pass()
     assert rep["refresh"] and rep["invariants"] == []
@@ -739,17 +801,27 @@ def test_stale_ws_falls_back_to_parallel_rest_and_one_venue_down_to_one_read(tmp
 
 
 def test_a_failed_refresh_keeps_the_old_book_and_never_prices_off_it_once_stale(tmp_path):
+    import threading
     clock, m, bn, hl = world()
     ex = make(tmp_path, clock, bn, hl, {"ZRO": "400"}, cfg=E.Config(first_leg=E.BN))
     ex.start()
-    orig = hl.book
+    orig_hl, orig_bn = hl.book, bn.book
+    hl_timed_out = threading.Event()
 
     def failing(coin, symbol=""):
         if ex.pairs.get("ZRO") and ex.pairs["ZRO"].pending == {} and ex.pairs["ZRO"].clip is not None:
             clock.advance(3001)                                            # a slow read that fails: the old book is now stale too
+            hl_timed_out.set()
             raise S.B.TransportError("refresh lost")
-        return orig(coin, symbol)
+        return orig_hl(coin, symbol)
+
+    def bn_after_hl(coin, symbol=""):
+        if ex.pairs.get("ZRO") and ex.pairs["ZRO"].pending == {} and ex.pairs["ZRO"].clip is not None:
+            hl_timed_out.wait(timeout=2.0)                                 # deterministic: Binance fresh read finishes at/after the clock advance
+        return orig_bn(coin, symbol)
+
     hl.book = failing
+    bn.book = bn_after_hl
     rep = ex.run_pass()
     assert rep["refresh"][0][E.HL] == "error" and rep["refresh"][0][E.BN] == "rest" and rep["refresh"][0]["parallel"] is True
     assert any("hyperliquid refresh: TransportError" in e for e in ex.mk.coins["ZRO"].errors)
@@ -827,3 +899,83 @@ def test_run_config_turns_the_ws_paths_on_and_stop_turns_them_off(tmp_path, monk
     ex.books.set_up(E.BN, True)
     ex.stop()
     assert all(f._stop.is_set() for f in started) and not ex.books.is_up(E.BN)
+
+
+def _ephemeral_owner_key():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    k = Ed25519PrivateKey.generate()
+    pub = k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+    return k, pub
+
+
+@pytest.mark.parametrize("sabotage", ["remove", "tamper", "expire"])
+def test_production_executor_re_verifies_armed_every_pass_and_demotes_to_reduce_only(tmp_path, monkeypatch, sabotage):
+    """Opus 5.5 hardening: production PairExecutor re-verifies ARMED (existence + signature + 7-day expiry) on every
+    pass. Removing, tampering with, or expiring ARMED mid-run immediately demotes the running process to reduce-only:
+    openings are blocked while reductions/FLATTEN remain allowed."""
+    import datetime as dt
+    key, pub = _ephemeral_owner_key()
+    monkeypatch.setattr(gate, "LIVE_ORDER_CAPABLE", True)
+    monkeypatch.setattr(gate, "OWNER_ARMING_KEYS", (pub,))
+    monkeypatch.setitem(gate._RUNTIME, "grant", None)
+
+    clock, m, bn, hl = world(usdt="5000")
+    hl.funding["ZRO"] = Dm("0.0001")
+    hl.margin_lev = Dm("1")
+    armed_at = dt.datetime.fromtimestamp(clock.wall / 1000.0, tz=dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    rec = {"by": "owner", "at": armed_at, "host": "tokyo-1", "stage": "pilot", "cap_usdc": "5000", "pair_cap_usdc": "1000"}
+    signed = gate.sign_armed(rec, key)
+    armed_p = tmp_path / X.ARMED
+    armed_p.write_text(json.dumps(signed), encoding="utf-8")
+
+    k_env = gate.ENV_KEYS[gate.PRODUCTION]
+    prod_env = {k_env["bn_key"]: "k", k_env["bn_ed25519"]: "/x.pem", k_env["hl_address"]: "0xabc", k_env["hl_key"]: "x",
+                "APEX_HOST_ID": "tokyo-1", gate.OPT_IN_ENV: gate.OPT_IN_VALUE}
+    grant = gate.production_grant(prod_env, tmp_path, clock.wall, True)
+    assert grant.reduce_only is False
+
+    cfg = E.Config(env=gate.PRODUCTION, clip_usdc=Dm("200"), pair_cap_usdc=Dm("1000"), total_cap_usdc=Dm("3000"))
+    rc = X.RunConfig(coins=("ZRO",), lock_stale_ms=30_000)
+    target = {"ZRO": Dm("400")}
+    ex = X.PairExecutor(tmp_path, cfg, rc, bn, hl, lambda wall: dict(target), clock.wall_ms, clock.mono_ms, clock.sleep,
+                        grant=grant, log=lambda s: None)
+    # Pass 1: valid ARMED -> opens position cleanly
+    rep1 = ex.run_pass()
+    assert rep1["flags"]["reduce_only"] is False and rep1["orders"] and rep1["invariants"] == []
+    assert not flat(ex, "ZRO", m)
+
+    # Mid-run ARMED invalidation
+    target["ZRO"] = Dm("800")                                              # wants to open more
+    if sabotage == "remove":
+        armed_p.unlink()
+    elif sabotage == "tamper":
+        tampered = {**signed, "cap_usdc": "4999"}
+        armed_p.write_text(json.dumps(tampered), encoding="utf-8")
+    elif sabotage == "expire":
+        clock.advance(gate.ARMED_MAX_AGE_D * 86_400_000 + 60_000)
+
+    # Pass 2: immediately demoted to reduce-only; zero openings sent
+    rep2 = ex.run_pass()
+    assert rep2["flags"]["reduce_only"] is True
+    assert ex.grant.reduce_only is True
+    assert gate.production_readiness()["grant"]["reduce_only"] is True
+    assert rep2["orders"] == []
+    assert any(ev.get("event") == "ARMED_DEMOTED" for ev in rep2["events"])
+    assert any("reduce-only mode" in d["reason"] for d in rep2["decisions"])
+
+    # Even if ARMED is restored on disk later, the demoted process stays reduce-only until clean restart
+    if sabotage in ("remove", "tamper"):
+        armed_p.write_text(json.dumps(signed), encoding="utf-8")
+        rep_sticky = ex.run_pass()
+        assert rep_sticky["flags"]["reduce_only"] is True and rep_sticky["orders"] == []
+
+    # Reductions / FLATTEN are NEVER blocked after demotion
+    target["ZRO"] = Dm("0")
+    for _ in range(4):
+        rep_close = ex.run_pass()
+        assert rep_close["invariants"] == []
+        clock.advance(20_000)
+    assert flat(ex, "ZRO", m)
+    no_repeats(bn, hl)
+    venue_matches_book(ex, bn, hl)

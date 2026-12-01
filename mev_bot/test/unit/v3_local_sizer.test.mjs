@@ -175,17 +175,125 @@ describe("optional Rust N-API behind an exact-parity gate", () => {
     },
   };
 
-  test("absent or unaligned N-API exports: exact JS BigInt fallback", async () => {
+  test("absent, disabled, or unloaded N-API exports: exact JS BigInt fallback (fail closed)", async () => {
     const absent = await loadNapiSizer({ exists: () => false });
     assert.equal(absent.ok, false);
     assert.equal(absent.reason, "NAPI_ABSENT");
     assert.equal(absent.impl, JS_IMPL);
-    const r = await loadNapiSizer();
-    assert.equal(r.ok, false);
-    assert.ok(["NAPI_ABSENT", "NAPI_API_MISSING"].includes(r.reason), `unexpected reason: ${r.reason}`);
-    assert.equal(r.impl, JS_IMPL);
+
+    const disabled = await loadNapiSizer({ env: { APEX_NAPI_DISABLE: "1" } });
+    assert.equal(disabled.ok, false);
+    assert.equal(disabled.reason, "NAPI_DISABLED");
+    assert.equal(disabled.impl, JS_IMPL);
+
+    // Real rust/apex-napi/index.mjs with a missing native binary (simulating CI without compiled .node)
+    const { createBridge } = await import("../../../rust/apex-napi/index.mjs");
+    const unloadedBridge = createBridge({ binaryPath: "/nonexistent/apex_napi.node" });
+    assert.equal(unloadedBridge.nativeLoaded, false);
+    const unloaded = await loadNapiSizer({ exists: () => true, importer: async () => ({ default: unloadedBridge }) });
+    assert.equal(unloaded.ok, false);
+    assert.equal(unloaded.reason, "NAPI_NATIVE_UNLOADED");
+    assert.equal(unloaded.impl, JS_IMPL);
+
     assert.equal(napiParity(JS_IMPL), true);
     assert.ok(PARITY_VECTORS.length >= 6);
+  });
+
+  test("real rust/apex-napi mc_evm_v3_v4_quote loads with bit-for-bit parity when built and fails closed when disabled/absent", async () => {
+    const napiMod = await import("../../../rust/apex-napi/index.mjs");
+    const r = await loadNapiSizer();
+    if (process.env.APEX_NAPI_DISABLE === "1") {
+      assert.equal(r.ok, false);
+      assert.equal(r.reason, "NAPI_DISABLED");
+      assert.equal(r.impl, JS_IMPL);
+      return;
+    }
+    if (napiMod.nativeLoaded) {
+      assert.equal(r.ok, true);
+      assert.equal(r.reason, null);
+      assert.equal(r.impl.source, "napi");
+      assert.equal(napiParity(r.impl), true);
+      const s = createLocalSizer({ impl: r.impl });
+      const js = createLocalSizer();
+      const lo = pool(4e-11, 1e12, 500);
+      const hi = pool(4e-11 * 1.004, 1e12, 500);
+      const a = s.sizeTwoHop(lo, hi, 10n ** 17n, 10n ** 22n);
+      const b = js.sizeTwoHop(lo, hi, 10n ** 17n, 10n ** 22n);
+      assert.equal(a.source, "napi");
+      assert.equal(a.ok, true);
+      assert.equal(a.x, b.x);
+      assert.equal(a.profit, b.profit);
+      // 3-hop cycle exercises swapExactIn on every leg via native Rust mc_evm_v3_v4_quote
+      const USDC = "0xb8", WHYPE = "0x55", USDT = "0xb9";
+      const legs = [
+        { pool: pool(4e-11, 1e12, 500, WHYPE, USDC), from: USDC },
+        { pool: pool(4e-11 * 1.006, 1e12, 500, WHYPE, USDT), from: WHYPE },
+        { pool: pool(1, 5e11, 100, USDC, USDT), from: USDT },
+      ];
+      const cycN = s.sizeCycle(legs, 25_000_000n, 250_000_000_000n);
+      const cycJ = js.sizeCycle(legs, 25_000_000n, 250_000_000_000n);
+      assert.equal(cycN.source, "napi");
+      assert.equal(cycN.x, cycJ.x);
+      assert.equal(cycN.profit, cycJ.profit);
+      // 50 seeded random swapExactIn vectors match JS BigInt bit for bit
+      const rand = rng(48);
+      for (let i = 0; i < 50; i++) {
+        const p = pool(10 ** (rand() * 6 - 3), 10 ** (12 + rand() * 8), [100, 500, 3000, 10_000][i % 4]);
+        const zeroForOne = rand() < 0.5;
+        const amt = BigInt(1 + Math.floor(rand() * 1e12));
+        const qn = r.impl.swapExactIn({ ...p, zeroForOne, amountIn: amt });
+        const qj = JS_IMPL.swapExactIn({ ...p, zeroForOne, amountIn: amt });
+        assert.deepEqual(qn, qj, `random native parity vector ${i}`);
+      }
+    } else {
+      // CI environment without compiled Release .node binary: must fail closed cleanly to JS_IMPL
+      assert.equal(r.ok, false);
+      assert.equal(r.reason, "NAPI_NATIVE_UNLOADED");
+      assert.equal(r.impl, JS_IMPL);
+    }
+  });
+
+  test("mc_evm_v3_v4_quote adapter checks nativeLoaded, exact parity, and fails closed on mismatch or throw", async () => {
+    const faithfulMc = {
+      nativeLoaded: true,
+      mc_evm_v3_v4_quote: (amountIn, p) => {
+        const q = swapExactIn({
+          sqrtPriceX96: p.sqrt_price_x96,
+          liquidity: p.liquidity,
+          feePpm: Number(p.fee_ppm),
+          zeroForOne: p.zero_for_one,
+          amountIn,
+        });
+        return { amount_out: q.amountOut, sqrt_price_end_x96: q.sqrtAfter, exhausted: false };
+      },
+    };
+    const ok = await loadNapiSizer({ exists: () => true, importer: async () => ({ default: faithfulMc }) });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.impl.source, "napi");
+
+    const offByOneMc = {
+      nativeLoaded: true,
+      mc_evm_v3_v4_quote: (amountIn, p) => {
+        const q = faithfulMc.mc_evm_v3_v4_quote(amountIn, p);
+        return { ...q, amount_out: q.amount_out + 1n };
+      },
+    };
+    assert.equal((await loadNapiSizer({ exists: () => true, importer: async () => ({ default: offByOneMc }) })).reason, "NAPI_PARITY_MISMATCH");
+
+    const exhaustedMc = {
+      nativeLoaded: true,
+      mc_evm_v3_v4_quote: () => ({ amount_out: 0n, sqrt_price_end_x96: Q96, exhausted: true }),
+    };
+    assert.equal((await loadNapiSizer({ exists: () => true, importer: async () => ({ default: exhaustedMc }) })).reason, "NAPI_PARITY_MISMATCH");
+
+    const throwingMc = {
+      nativeLoaded: true,
+      mc_evm_v3_v4_quote: () => { throw new Error("native panic"); },
+    };
+    assert.equal((await loadNapiSizer({ exists: () => true, importer: async () => ({ default: throwingMc }) })).reason, "NAPI_PARITY_MISMATCH");
+
+    const unloadedMc = { ...faithfulMc, nativeLoaded: false };
+    assert.equal((await loadNapiSizer({ exists: () => true, importer: async () => ({ default: unloadedMc }) })).reason, "NAPI_NATIVE_UNLOADED");
   });
 
   test("a module that reproduces the JS results bit for bit is used", async () => {

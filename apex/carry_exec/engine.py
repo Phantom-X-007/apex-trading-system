@@ -548,9 +548,12 @@ def margin_blockers(pairs: Mapping[str, Pair], mk: Market, cfg: Config) -> List[
     return why
 
 
-def margin_per_notional(used: Optional[Decimal], ntl: Optional[Decimal]) -> Decimal:
-    """Hyperliquid margin per unit of notional: the account's own ratio when it holds any; else 1 (1x), an upper bound, since no HL
-    position takes more margin than its notional."""
+def margin_per_notional(used: Optional[Decimal], ntl: Optional[Decimal], env: str = "testnet") -> Decimal:
+    """Hyperliquid margin per unit of notional: conservative 1 (1x) in production so a single coin clip cannot
+    overshoot max_venue_margin_frac using an account-average ratio; elsewhere the account's own ratio when it holds
+    any, else 1 (1x), an upper bound since no HL position takes more margin than its notional."""
+    if env == "production":
+        return ONE
     if used is not None and ntl is not None and used > 0 and ntl > 0:
         return min(ONE, used / ntl)
     return ONE
@@ -558,7 +561,8 @@ def margin_per_notional(used: Optional[Decimal], ntl: Optional[Decimal]) -> Deci
 
 def _margin_room(pairs: Mapping[str, Pair], mk: Market, cfg: Config, cv: CoinView, bn_lim: Decimal, lot: Decimal) -> Optional[Decimal]:
     """The largest opening clip both venues' margin caps allow, or None when no cap applies. Binance: USDT after the buy stays at least
-    (1 - cap) of the venue's capital. Hyperliquid: margin used grows at the account's own margin per notional (1x when unknown)."""
+    (1 - cap) of the venue's capital. Hyperliquid: conservative 1x margin bound (notional / equity) in production so no single coin clip
+    can overshoot the ceiling; elsewhere the account's own margin per notional (1x when unknown)."""
     cap = cfg.max_venue_margin_frac
     if cap is None:
         return None
@@ -570,7 +574,7 @@ def _margin_room(pairs: Mapping[str, Pair], mk: Market, cfg: Config, cv: CoinVie
         q = floor_to(max(room, ZERO) / (bn_lim * (ONE + cfg.bn_fee_bp / BP)), lot)
     used, av = mk.hl_margin_used, mk.hl_account_value
     if used is not None and av is not None and cv.hl is not None:
-        per = margin_per_notional(used, mk.hl_total_ntl)
+        per = margin_per_notional(used, mk.hl_total_ntl, env=cfg.env)
         h = floor_to(max(cap * av - used, ZERO) / (per * cv.hl.mid), lot)
         q = h if q is None else min(q, h)
     return q
