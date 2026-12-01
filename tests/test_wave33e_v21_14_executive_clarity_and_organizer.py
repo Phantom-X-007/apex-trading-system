@@ -183,8 +183,9 @@ def test_wave33_native_overlay_detector_ast_and_repo_snapshot():
     assert USIA.verify_registry_snapshot(snap) is True
     # Wave 40-H (#388) added apex/meme_desk/m7_m10_expansion_engine.py, an active module under a scanned desk: 138 -> 139, 65 -> 66.
     # Wave 43-A (#403) added apex/ground_truth/g1_g3_public_recorders.py, an active module under the scanned GROUND_TRUTH desk: 139 -> 140, 66 -> 67.
-    assert snap["summary"]["total_modules"] == 140
-    assert snap["summary"]["active_strategy_count"] == 67
+    # Wave 48-C (#431) added apex/fund/hl_sameday_writer.py, an active causal module under the scanned CARRY desk: 140 -> 141, 67 -> 68.
+    assert snap["summary"]["total_modules"] == 141
+    assert snap["summary"]["active_strategy_count"] == 68
     assert snap["summary"]["all_active_fully_covered"] is True
     assert snap["summary"]["wave33_native_overlay_count"] >= 16
 
@@ -220,8 +221,8 @@ def test_16_stage_offline_refresh_emits_registry_and_paper_health(w33e_refresh_b
     assert reg_doc["schema"] == "apex.universal_strategy_registry.v1"
     assert reg_doc["paper_shadow_only"] is True
     assert reg_doc["live_order_capable"] is False
-    assert reg_doc["summary"]["total_modules"] == 140
-    assert reg_doc["summary"]["active_strategy_count"] == 67
+    assert reg_doc["summary"]["total_modules"] == 141
+    assert reg_doc["summary"]["active_strategy_count"] == 68
     assert reg_doc["summary"]["wave33_native_overlay_count"] >= 16
     _assert_no_raw_floats(reg_doc, "universal_strategy_registry.json")
     assert _verify_canonical_sha256(reg_doc)
@@ -262,9 +263,9 @@ def test_data_py_loaders_viewer_safe_sanitization_and_fail_closed(
 
     assert usr["available"] is True
     assert usr["status"] == "OK"
-    assert usr["summary"]["total_modules"] == 140
+    assert usr["summary"]["total_modules"] == 141
     assert usr["summary"]["wave33_native_overlay_count"] >= 16
-    assert len(usr["strategies"]) == 140
+    assert len(usr["strategies"]) == 141
     assert all(bool(s["plain_english_summary"]) for s in usr["strategies"])
     # No host paths leaked in viewer-safe allowlist
     usr_blob = json.dumps(usr)
@@ -528,7 +529,7 @@ process.stdout.write(JSON.stringify(out));
     for idx in ("1", "2", "3", "4"):
         assert f'data-sysmap-layer="{idx}"' in sm
     assert "6/6 Public Recorders LIVE" in sm
-    assert "140-Module Strategy Estate" in sm
+    assert "141-Module Strategy Estate" in sm
     assert "13/13 Native Rust Kernels" in sm
     assert "#/treasury/golive" in sm
     assert "<svg " not in sm and "data-act=" not in sm
@@ -567,10 +568,10 @@ process.stdout.write(JSON.stringify(out));
     assert "LIVE-CAPABLE · ARMED" in out["explainers"]["trading"]
     assert "VIEW-ONLY" in out["explainers"]["strategies"]
 
-    # 138-Module Strategy Organizer
+    # 141-Module Strategy Organizer
     org = out["orgFull"]
     assert 'data-v21-14-strategy-organizer="1"' in org
-    assert "Showing 140 of 140 modules (67 active strategies)" in org
+    assert "Showing 141 of 141 modules (68 active strategies)" in org
     assert "W33 Native" in org
     assert "so-upg native" in org and "so-upg wrapper" in org
     assert "data-act=" not in org and "NaN" not in org and "undefined" not in org
@@ -836,7 +837,7 @@ def test_playwright_v21_14_desktop_mobile_all_routes_interactive_and_viewer(
                     page.goto(f"{base_url}/#/strategies/stacks", wait_until="domcontentloaded", timeout=20000)
                     page.wait_for_selector('[data-v21-14-strategy-organizer="1"] [data-strat-id]', state="visible", timeout=15000)
                     initial_cards = page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count()
-                    assert initial_cards == 140, f"Expected 140 organizer cards, got {initial_cards}"
+                    assert initial_cards == 141, f"Expected 141 organizer cards, got {initial_cards}"
 
                     # Type into live search box and verify input stays focused + count drops
                     search_input = page.locator('[data-strat-search]')
@@ -845,27 +846,27 @@ def test_playwright_v21_14_desktop_mobile_all_routes_interactive_and_viewer(
                     after_search = page.evaluate(
                         "() => ({ count: document.querySelectorAll('[data-v21-14-strategy-organizer=\"1\"] [data-strat-id]').length, focused: Boolean(document.activeElement && document.activeElement.hasAttribute('data-strat-search')) })"
                     )
-                    assert 0 < after_search["count"] < 140, f"Search did not filter cards: {after_search}"
+                    assert 0 < after_search["count"] < 141, f"Search did not filter cards: {after_search}"
                     assert after_search["focused"] is True, "Search input lost focus during live filtering"
 
-                    # Reset back to 140, then click Closed status filter
+                    # Reset back to 141, then click Closed status filter
                     page.click('[data-strat-reset]')
-                    assert page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count() == 140
+                    assert page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count() == 141
                     page.click('[data-strat-filter-status="CLOSED"]')
                     closed_cards = page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count()
-                    assert 0 < closed_cards < 140
+                    assert 0 < closed_cards < 141
                     assert page.locator('[data-strat-closed-reason="1"]').count() > 0
 
                     # Reset, then filter by Desk and Venue
                     page.click('[data-strat-reset]')
                     page.select_option('[data-strat-filter-desk]', "CARRY")
                     desk_cards = page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count()
-                    assert 0 < desk_cards < 140
+                    assert 0 < desk_cards < 141
                     page.select_option('[data-strat-filter-venue]', "hyperliquid")
                     desk_venue_cards = page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count()
                     assert 0 < desk_venue_cards <= desk_cards
                     page.click('[data-strat-reset]')
-                    assert page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count() == 140
+                    assert page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count() == 141
 
                     dims_org = page.evaluate(
                         "() => ({ innerWidth: window.innerWidth, docScroll: document.documentElement.scrollWidth, bodyScroll: document.body.scrollWidth })"
