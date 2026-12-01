@@ -57,7 +57,7 @@ def test_sprint17_version_sw_and_95_engine_arsenal(server, root, monkeypatch):
     assert code == 200 and json.loads(body)["version"] == S.VERSION
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert f'const SHELL = "apex-shell-v{maj}-{mn}";' in sw
+    assert f'const SHELL = "{V.SHELL}";' in sw and V.SHELL.startswith(f"apex-shell-v{maj}-{mn}")
     assert "hasTokenParam" in sw and "hasAuthTokenMeta" in sw
 
     ar = AD.build_arsenal_payload(root=REPO_ROOT, as_of_utc="2026-11-23T00:00:00Z")

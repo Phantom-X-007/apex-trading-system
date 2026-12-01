@@ -16,8 +16,11 @@ STATIC = Path(__file__).resolve().parents[1] / "apex" / "app" / "static"
 
 
 def test_the_shell_name_follows_the_version_and_the_assets_carry_it():
-    maj, mn = V.VERSION.split(".")[:2]
-    assert V.SHELL == f"apex-shell-v{maj}-{mn}"
+    parts = V.VERSION.split(".")
+    maj, mn = parts[0], parts[1]
+    patch = parts[2] if len(parts) > 2 else "0"
+    expected_shell = f"apex-shell-v{maj}-{mn}" if patch == "0" else f"apex-shell-v{maj}-{mn}-{patch}"
+    assert V.SHELL == expected_shell
     assert f'const SHELL = "{V.SHELL}";' in (STATIC / "sw.js").read_text(encoding="utf-8")
     assert f'version: "{V.VERSION}"' in (STATIC / "v2" / "frontier_viz.js").read_text(encoding="utf-8")
 

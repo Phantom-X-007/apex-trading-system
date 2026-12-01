@@ -7,7 +7,7 @@ Wave 34–35 Max-Profit/Resurrection/Performance/Gap/Zero-Collateral Go-Live, an
 Wave 38 Pre-Account Verification / 4-Chain Preflight / Live Funding Readiness / 14-Venue
 Global Execution Connector artifacts, plus the 13 Wave 40–41 frontier research/desk engines (v22.1.0
 capstone), the 4 Wave 42-B zero-key public frontier recorders (v22.2.0 capstone) and the 8 sealed Wave 43–46
-snapshots (v22.3.0 capstone), into ``STATE_DIR`` without ever placing orders, reading keys, importing
+snapshots (v22.3.0 capstone; v22.3.1 UI truth & test hygiene), into ``STATE_DIR`` without ever placing orders, reading keys, importing
 ``apex.live.*``, or touching ``state/mainnet/ARMED``.
 
 Outputs written atomically to ``STATE_DIR`` (51 stages):
@@ -243,7 +243,7 @@ ZERO_CAP_4CHAIN_PREFLIGHT_SCHEMA: str = "apex.zero_cap_4chain_preflight.v1"
 LIVE_FUNDING_READINESS_SCHEMA: str = "apex.live_funding_readiness.v1"
 MULTI_VENUE_GOLIVE_CONNECTOR_SCHEMA: str = "apex.multi_venue_golive_connector.v1"
 REFRESH_REPORT_SCHEMA: str = "apex.live_master_refresh_report.v1"
-CONTROL_CENTER_VERSION: str = "22.3.0"
+CONTROL_CENTER_VERSION: str = "22.3.1"
 CORE_STAGES_TOTAL: int = 26
 
 # Wave 41-F: Stages 27–39 — (stage, state name, module, expected schema, module verifier, evidence class).

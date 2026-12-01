@@ -68,7 +68,7 @@ def test_sprint14_version_assets_and_sw_v14(server):
     assert "immutable" in hdrs["Cache-Control"] and b"ApexAdminConsole" in raw
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert f'const SHELL = "apex-shell-v{maj}-{mn}";' in sw
+    assert f'const SHELL = "{V.SHELL}";' in sw and V.SHELL.startswith(f"apex-shell-v{maj}-{mn}")
     assert "admin_console" in sw
     assert "hasTokenParam" in sw and "hasAuthTokenMeta" in sw
 

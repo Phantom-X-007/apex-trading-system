@@ -72,7 +72,7 @@ def test_sprint15_version_assets_and_sw_v15(server):
     assert "immutable" in hdrs["Cache-Control"] and b"ApexArsenal" in raw
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert f'const SHELL = "apex-shell-v{maj}-{mn}";' in sw
+    assert f'const SHELL = "{V.SHELL}";' in sw and V.SHELL.startswith(f"apex-shell-v{maj}-{mn}")
     assert "arsenal_viz" in sw
     assert "hasTokenParam" in sw and "hasAuthTokenMeta" in sw
 

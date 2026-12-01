@@ -1999,7 +1999,7 @@ _EXPANSION_VENUE_CATALOG: tuple[dict, ...] = (
         "name": "HyperEVM",
         "chain_id": "999",
         "daily_ev_range_usd": "$130-$262",
-        "contract_status": "MEV Kit v2.4 (Disarmed)",
+        "contract_status": "MEV Kit v2.5 (Disarmed)",
         "svr_status": "RedStone Atom / No SVR",
         "capital_required_usd": "0",
         "role": "Track 1 Primary",
@@ -2009,7 +2009,7 @@ _EXPANSION_VENUE_CATALOG: tuple[dict, ...] = (
         "name": "Avalanche",
         "chain_id": "43114",
         "daily_ev_range_usd": "$80-$163",
-        "contract_status": "Drop-In v2.4 Ready",
+        "contract_status": "Drop-In v2.5 Ready",
         "svr_status": "No SVR (PGA + Aave V3)",
         "capital_required_usd": "0",
         "role": "Wave 2 Expansion",
@@ -2019,7 +2019,7 @@ _EXPANSION_VENUE_CATALOG: tuple[dict, ...] = (
         "name": "X Layer",
         "chain_id": "196",
         "daily_ev_range_usd": "$55-$112",
-        "contract_status": "Drop-In v2.4 Ready",
+        "contract_status": "Drop-In v2.5 Ready",
         "svr_status": "No SVR (Morpho 0-bp)",
         "capital_required_usd": "0",
         "role": "Wave 2 Expansion",
@@ -2077,8 +2077,20 @@ _EXPANSION_VENUE_CATALOG: tuple[dict, ...] = (
 )
 
 
-def _build_zero_capital_warroom(upstreams: dict, extra: dict) -> dict:
+def _build_zero_capital_warroom(
+    upstreams: dict,
+    extra: dict,
+    *,
+    raw_upstreams: dict | None = None,
+    input_mode: str = "offline-sample",
+) -> dict:
     feed_statuses = {name: upstreams[name]["status"] for name in _ZERO_CAP_FEEDS}
+    raw_src = raw_upstreams if isinstance(raw_upstreams, dict) else upstreams
+    simulated_feeds = sorted(
+        name for name in _ZERO_CAP_FEEDS
+        if isinstance(raw_src.get(name), dict) and raw_src[name].get("status") == SIMULATED
+    )
+    is_simulated = bool(simulated_feeds) or input_mode != "live-public" or PAPER_SHADOW_ONLY or (not LIVE_ORDER_CAPABLE)
     active_count = sum(1 for st in feed_statuses.values() if st in _RANK)
     healthy_count = sum(1 for st in feed_statuses.values() if st == "OK")
     invalid_count = sum(1 for st in feed_statuses.values() if st == "INVALID")
@@ -2141,6 +2153,10 @@ def _build_zero_capital_warroom(upstreams: dict, extra: dict) -> dict:
         "schema": "apex.zero_capital_warroom.v1",
         "paper_shadow_only": PAPER_SHADOW_ONLY,
         "live_order_capable": LIVE_ORDER_CAPABLE,
+        "is_simulated": is_simulated,
+        "data_origin": "offline_sample" if is_simulated else "live_public",
+        "simulated_feeds_count": len(simulated_feeds),
+        "simulated_feeds": simulated_feeds,
         "collateral_required_usd": "0",
         "active_feeds_count": active_count,
         "total_feeds_count": len(_ZERO_CAP_FEEDS),
@@ -2149,7 +2165,7 @@ def _build_zero_capital_warroom(upstreams: dict, extra: dict) -> dict:
         "feed_statuses": feed_statuses,
         "monday_hyperevm_readiness": {
             "status": readiness_status,
-            "track1_label": "HyperEVM Zero-Capital MEV Kit v2.4 ($0 collateral, disarmed preview)",
+            "track1_label": "HyperEVM Zero-Capital MEV Kit v2.5 ($0 collateral, disarmed preview)",
             "track2_label": "Mainnet Strategy-Ready (Disarmed Until Funded)",
             "mainnet_armed": False,
             "breaker_state": orch["breaker_state"] if orch else "UNKNOWN",
@@ -2722,7 +2738,7 @@ def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode
         # roll-up above (score, DEFCON, posture, alerts, signals, metrics, opportunities) is live-only.
         board_view = {name: ({**row, "status": row["fixture_status"]} if row["status"] == SIMULATED else row)
                       for name, row in upstreams.items()}
-        zero_cap_warroom = _build_zero_capital_warroom(board_view, extra)
+        zero_cap_warroom = _build_zero_capital_warroom(board_view, extra, raw_upstreams=upstreams, input_mode=input_mode)
         master_desks_board = _build_master_desks_board(board_view, {**fixture_metrics, **metrics}, extra)
         solana_speed_stack = _build_solana_speed_board(board_view, extra)
         summary = {

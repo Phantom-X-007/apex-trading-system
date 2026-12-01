@@ -70,7 +70,7 @@ def test_sprint16_version_assets_and_sw_v16(server):
         assert len(raw) > 500
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert f'const SHELL = "apex-shell-v{maj}-{mn}";' in sw
+    assert f'const SHELL = "{V.SHELL}";' in sw and V.SHELL.startswith(f"apex-shell-v{maj}-{mn}")
     # v16.1.0 mobile safe-area & zero-overlap regression locks
     app_css = (REPO_ROOT / "apex" / "app" / "static" / "v2" / "app.css").read_text(encoding="utf-8")
     wow_css = (REPO_ROOT / "apex" / "app" / "static" / "v2" / "wow_skin.css").read_text(encoding="utf-8")

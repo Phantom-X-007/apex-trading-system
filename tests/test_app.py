@@ -45,7 +45,7 @@ def root(tmp_path, monkeypatch):
     monkeypatch.setattr(D, "BOOKS", {"fund": st / "fund", "crypto_book": st / "crypto_book"})
     monkeypatch.setattr(C, "AUDIT", st / "app" / "audit.jsonl")
     monkeypatch.setattr(C, "JOBS_DIR", st / "app" / "jobs")
-    D.CACHE._d.clear()
+    monkeypatch.setattr(D, "CACHE", D.Cache())
     return tmp_path
 
 
