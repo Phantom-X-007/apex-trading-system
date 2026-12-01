@@ -98,6 +98,7 @@ class CoinView:
     errors: Tuple[str, ...] = ()
     hl_liq_px: Optional[Decimal] = None             # Hyperliquid reported liquidationPx for this short perp
     daily_sigma: Optional[Decimal] = None           # fractional 1-day vol (e.g. 0.06 = 6%/day)
+    hl_funding_h: Optional[Decimal] = None          # HL funding rate per hour as published (a short pays when it is negative)
 
 
 @dataclass(frozen=True)
@@ -120,6 +121,7 @@ class Market:
     hl_total_ntl: Optional[Decimal] = None
     venue_ok: Mapping[str, bool] = field(default_factory=lambda: {BN: True, HL: True})
     blockers: Tuple[str, ...] = ()                  # reasons no pair may open (reconcile, clock, foreign order, rate budget, ...)
+    hl_margin_used: Optional[Decimal] = None        # clearinghouseState marginSummary.totalMarginUsed; None = unread
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,8 @@ class Config:
     liq_black_sigma: Decimal = Decimal("2")         # d < 2 sigma: emergency reduce-only IOC on HL short FIRST
     liq_default_daily_sigma: Decimal = Decimal("0.06")
     liq_red_trim_frac: Decimal = Decimal("0.5")     # proportional cut in RED state when lev_trim alone isn't tighter
+    max_venue_margin_frac: Optional[Decimal] = Decimal("0.80")   # per venue, independent: openings stop at this utilization
+    hl_funding_stop_h: Optional[Decimal] = Decimal("0.004")      # 0.40 %/h: a short paying this much an hour is closed
     bn_fee_bp: Decimal = Decimal("10")
     allow_neutralize: bool = True
     lead_fail_limit: int = 3
@@ -489,6 +493,89 @@ def _lev(mk: Market) -> Optional[Decimal]:
     return mk.hl_total_ntl / mk.hl_account_value
 
 
+# ------------------------------------------------------------------------------------------------ funding stop and venue margin caps
+def funding_stop(cv: Optional[CoinView], cfg: Config) -> Optional[str]:
+    """Why this pair's HL short must close on funding, or None. A short pays when the hourly rate is negative (GROUND_TRUTH 1); at
+    hl_funding_stop_h or more (0.40 %/h, stack_exec.EMERGENCY_RATE) the pair goes to 0. An unread rate never fires a trade."""
+    if cfg.hl_funding_stop_h is None or cv is None or cv.hl_funding_h is None or not cv.hl_funding_h.is_finite():
+        return None
+    if cv.hl_funding_h <= -cfg.hl_funding_stop_h:
+        return (f"{cv.coin} HL funding {(cv.hl_funding_h * 100).quantize(Decimal('0.0001'))} %/h: the short pays at or past the "
+                f"{(cfg.hl_funding_stop_h * 100).quantize(Decimal('0.01'))} %/h stop")
+    return None
+
+
+def bn_equity(pairs: Mapping[str, Pair], mk: Market) -> Optional[Tuple[Decimal, Decimal]]:
+    """(free USDT, the book's own spot valued at the Binance bid) on Binance; None when a held coin has no book to value it. Coins held
+    before the first trade (the baseline) are not the executor's and are left out."""
+    if mk.bn_free is None:
+        return None
+    held = ZERO
+    for c, p in pairs.items():
+        if p.spot <= 0:
+            continue
+        cv = mk.coins.get(c)
+        if cv is None or cv.bn is None:
+            return None
+        held += p.spot * cv.bn.bids[0][0]
+    return mk.bn_free.get("USDT", ZERO), held
+
+
+def venue_utilization(pairs: Mapping[str, Pair], mk: Market) -> Dict[str, Optional[Decimal]]:
+    """Each venue's margin use as a fraction, measured on its own (no cross-venue netting). Hyperliquid: totalMarginUsed / accountValue.
+    Binance spot (no margin): the share of the venue's capital in the book's coins, so 1 - cap stays in USDT for repairs and fees."""
+    out: Dict[str, Optional[Decimal]] = {BN: None, HL: None}
+    if mk.hl_margin_used is not None and mk.hl_account_value is not None and mk.hl_account_value > 0:
+        out[HL] = max(ZERO, mk.hl_margin_used) / mk.hl_account_value
+    eq = bn_equity(pairs, mk)
+    if eq is not None and eq[0] + eq[1] > 0:
+        out[BN] = eq[1] / (eq[0] + eq[1])
+    return out
+
+
+def margin_blockers(pairs: Mapping[str, Pair], mk: Market, cfg: Config) -> List[str]:
+    """Openings stop when either venue is at or above max_venue_margin_frac. Production fails closed on an unread venue."""
+    cap = cfg.max_venue_margin_frac
+    if cap is None:
+        return []
+    why = []
+    for v, u in sorted(venue_utilization(pairs, mk).items()):
+        if u is None:
+            if cfg.env == "production":
+                why.append(f"{v} margin utilization unread")
+        elif u >= cap:
+            why.append(f"{v} margin utilization {(u * 100).quantize(Decimal('0.1'))} % at or above the {(cap * 100).quantize(Decimal('0.1'))} % cap")
+    return why
+
+
+def margin_per_notional(used: Optional[Decimal], ntl: Optional[Decimal]) -> Decimal:
+    """Hyperliquid margin per unit of notional: the account's own ratio when it holds any; else 1 (1x), an upper bound, since no HL
+    position takes more margin than its notional."""
+    if used is not None and ntl is not None and used > 0 and ntl > 0:
+        return min(ONE, used / ntl)
+    return ONE
+
+
+def _margin_room(pairs: Mapping[str, Pair], mk: Market, cfg: Config, cv: CoinView, bn_lim: Decimal, lot: Decimal) -> Optional[Decimal]:
+    """The largest opening clip both venues' margin caps allow, or None when no cap applies. Binance: USDT after the buy stays at least
+    (1 - cap) of the venue's capital. Hyperliquid: margin used grows at the account's own margin per notional (1x when unknown)."""
+    cap = cfg.max_venue_margin_frac
+    if cap is None:
+        return None
+    q: Optional[Decimal] = None
+    eq = bn_equity(pairs, mk)
+    if eq is not None:
+        usdt, held = eq
+        room = usdt - (ONE - cap) * (usdt + held)
+        q = floor_to(max(room, ZERO) / (bn_lim * (ONE + cfg.bn_fee_bp / BP)), lot)
+    used, av = mk.hl_margin_used, mk.hl_account_value
+    if used is not None and av is not None and cv.hl is not None:
+        per = margin_per_notional(used, mk.hl_total_ntl)
+        h = floor_to(max(cap * av - used, ZERO) / (per * cv.hl.mid), lot)
+        q = h if q is None else min(q, h)
+    return q
+
+
 def coin_margin_defense(p: Pair, cv: Optional[CoinView], mk: Market, cfg: Config) -> MarginDefense:
     """Classify one pair's Hyperliquid short liquidation distance `d` in units of 1-day sigma.
 
@@ -529,8 +616,8 @@ def book_margin_defense(pairs: Mapping[str, Pair], mk: Market, cfg: Config) -> T
 
 def desired_qty(coins: Sequence[str], pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config,
                 targets: Optional[Mapping[str, Decimal]]) -> Dict[str, Optional[Decimal]]:
-    """Base quantity each pair should hold now: 0 under FLATTEN or BLACK margin defense; proportionally trimmed under
-    RED margin defense or HL leverage past lev_trim; None (hold) without targets or prices unless RED/BLACK overrides."""
+    """Base quantity each pair should hold now: 0 under FLATTEN, BLACK margin defense or the HL funding stop; proportionally trimmed
+    under RED margin defense or HL leverage past lev_trim; None (hold) without targets or prices unless RED/BLACK/funding overrides."""
     out: Dict[str, Optional[Decimal]] = {}
     if fl.flatten:
         return {c: ZERO for c in coins}
@@ -541,7 +628,7 @@ def desired_qty(coins: Sequence[str], pairs: Mapping[str, Pair], mk: Market, fl:
             p, cv = pairs.get(c), mk.coins.get(c)
             if md is None or p is None or cv is None or cv.bn_rules is None or cv.hl_rules is None:
                 out[c] = None
-            elif md.state == DEFENSE_BLACK:
+            elif md.state == DEFENSE_BLACK or funding_stop(cv, cfg):
                 out[c] = ZERO
             elif md.state == DEFENSE_RED:
                 out[c] = floor_to(p.spot * max(ZERO, ONE - cfg.liq_red_trim_frac), coarse_lot(cv))
@@ -575,7 +662,7 @@ def desired_qty(coins: Sequence[str], pairs: Mapping[str, Pair], mk: Market, fl:
         if trim is not None:
             q = min(q, floor_to((p.spot if p else ZERO) * trim, lot))
         md = per_def.get(c)
-        if md is not None and md.state == DEFENSE_BLACK:
+        if (md is not None and md.state == DEFENSE_BLACK) or funding_stop(cv, cfg):
             q = ZERO
         elif md is not None and md.state == DEFENSE_RED and p is not None:
             q = min(q, floor_to(p.spot * max(ZERO, ONE - cfg.liq_red_trim_frac), lot))
@@ -608,6 +695,7 @@ def open_blockers(pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config,
         why.append(f"HL leverage {lev.quantize(Decimal('0.01'))} above lev_max_open")
     if mk.bn_free is None:
         why.append("binance balances unread")
+    why += margin_blockers(pairs, mk, cfg)
     return why
 
 
@@ -636,6 +724,11 @@ def coin_open_reasons(p: Pair, cv: Optional[CoinView], mk: Market, cfg: Config, 
         why.append(f"basis {basis_bp(cv, mk.fx).quantize(Decimal('0.1'))} bp")
     if wall_ms < p.cooldown_until_wall_ms:
         why.append("lead cooldown")
+    fs = funding_stop(cv, cfg)
+    if fs:
+        why.append(fs)
+    elif cfg.env == "production" and cfg.hl_funding_stop_h is not None and (cv.hl_funding_h is None or not cv.hl_funding_h.is_finite()):
+        why.append("HL funding rate unread")                 # production never opens a short it cannot price the carry of
     return why
 
 
@@ -727,8 +820,11 @@ def _open_clip(p: Pair, cv: CoinView, d: Decimal, pairs: Mapping[str, Pair], mk:
     q = min(q, floor_to(usdt / (bn_lim * (ONE + cfg.bn_fee_bp / BP)), lot))
     lev_room = cfg.lev_max_open * mk.hl_account_value - mk.hl_total_ntl
     q = min(q, floor_to(max(lev_room, ZERO) / cv.hl.mid, lot))
+    m_room = _margin_room(pairs, mk, cfg, cv, bn_lim, lot)
+    if m_room is not None:
+        q = min(q, m_room)
     if q <= 0 or q * px < cfg.min_clip_usdc:
-        return None, "clip below min_clip_usdc after depth, USDT and leverage"
+        return None, "clip below min_clip_usdc after depth, USDT, leverage and the venue margin caps"
     for v, side in ((BN, BUY), (HL, SELL)):
         bad = _order_ok(v, side, q, cv)
         if bad:
@@ -780,6 +876,10 @@ def decide(pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config, target
         if (d == 0 and big * px > cfg.dust_usdc) or (d > 0 and (stressed_red or p.spot - d > _band(d, p.spot, px, cfg))):
             dec = _close_clip(p, cv, d, mk, cfg, wall_ms, defense=md)
             if dec is not None:
+                fs = funding_stop(cv, cfg)
+                if fs and dec.kind == SEND and dec.new_clip is not None:
+                    dec = replace(dec, events=dec.events + ({"event": "FUNDING_STOP", "coin": c, "rate_h": cfb.S(cv.hl_funding_h),
+                                                             "reason": fs},))
                 return dec
     blocked = open_blockers(pairs, mk, fl, cfg, targets)
     if blocked:

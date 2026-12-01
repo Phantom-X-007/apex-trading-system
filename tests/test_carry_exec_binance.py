@@ -307,3 +307,163 @@ def test_user_stream_subscribes_queues_reports_and_survives_a_reset():
     assert ws.sent[0]["method"] == "userDataStream.subscribe.signature" and ws.closed and not s.up
     assert [r["cloid"] for r in s.poll()] == ["apx-x"]
     assert API_KEY not in repr(s)
+
+
+# ------------------------------------------------------------------------------------------------ WS API v3 order.place (PR #5)
+class FakeWsApi:
+    """A WS API socket: answers each request from a script keyed by method. An answer is a dict (sent back with the request's id), a
+    list of raw frames (sent as they are, then the answer), "timeout" (TimeoutError on recv), "send_error" or "closed"."""
+
+    def __init__(self, clock):
+        self.clock, self.script, self.sent, self.frames, self.closed = clock, [], [], [], False
+
+    def answer(self, *items):
+        self.script.extend(items)
+
+    def send(self, m):
+        if self.closed:
+            raise ConnectionError("socket closed")
+        req = json.loads(m)
+        self.sent.append(req)
+        step = self.script.pop(0) if self.script else "timeout"
+        if step == "send_error":
+            raise ConnectionResetError("reset while writing")
+        if step == "timeout":
+            self.frames.append("timeout")
+            return
+        for extra in step.get("before", ()):
+            self.frames.append(json.dumps(extra))
+        self.frames.append(json.dumps({**{k: v for k, v in step.items() if k != "before"}, "id": req["id"]}))
+
+    def recv(self, timeout=None):
+        if not self.frames or self.frames[0] == "timeout":
+            if self.frames:
+                self.frames.pop(0)
+            self.clock[0] += int((timeout or 0) * 1000)
+            raise TimeoutError("no frame")
+        return self.frames.pop(0)
+
+    def close(self):
+        self.closed = True
+
+
+WS_LIMITS = [{"rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 6000, "count": 12},
+             {"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 50, "count": 1},
+             {"rateLimitType": "ORDERS", "interval": "DAY", "intervalNum": 1, "limit": 160000, "count": 1}]
+
+
+@pytest.fixture
+def wscli(cli):
+    c, fake, clock = cli
+    sock = FakeWsApi(clock)
+    opened = []
+    c.enable_ws_orders(gate.BN_TESTNET_WS_API, connect=lambda url: opened.append(url) or sock)
+    assert c.warm() and opened == [gate.BN_TESTNET_WS_API]
+    return c, fake, clock, sock
+
+
+def test_ws_order_place_is_signed_sent_once_and_booked_without_rest(wscli):
+    c, fake, clock, sock = wscli
+    it = intent()
+    sock.answer({"status": 200, "result": filled(it.cloid), "rateLimits": WS_LIMITS,
+                 "before": [{"id": "apx-" + "9" * 32, "status": 200, "result": {}}, {"event": {"e": "serverShutdown"}}]})
+    out = c.send(it)
+    assert out.state == E.DONE and out.via == "ws" and out.filled == Dm("50") and out.base_delta == Dm("49.95")
+    assert fake.orders_posted() == [] and len(sock.sent) == 1
+    req = sock.sent[0]
+    assert req["id"] == it.cloid and req["method"] == "order.place"
+    p = req["params"]
+    assert (p["symbol"], p["side"], p["type"], p["timeInForce"], p["quantity"], p["price"]) == ("ZROUSDT", "BUY", "LIMIT", "IOC", "50", "4.01")
+    assert p["newClientOrderId"] == it.cloid and p["timestamp"] == T0 and p["recvWindow"] == 5000 and p["newOrderRespType"] == "FULL"
+    assert B.HmacSigner(SECRET).sign(B.ws_signature_payload(p)) == p["signature"]
+    assert c.rate.used["weight_1m"][0] == 12 and c.rate.limits["orders_10s"] == 50
+    text = repr(c) + repr(c.ws_api) + repr(out) + out.reason + json.dumps(c.ws_status())
+    assert SECRET not in json.dumps(sock.sent) and API_KEY not in text and SECRET not in text
+    assert c.ws_status()["ws_sent"] == 1 and c.ws_status()["ready"] is True
+
+
+def test_ws_timeout_is_unknown_then_looked_up_by_client_id_never_resent(wscli):
+    c, fake, clock, sock = wscli
+    it = intent()
+    sock.answer("timeout")
+    out = c.send(it)
+    assert out.state == E.UNKNOWN and out.via == "ws" and "look up" in out.reason
+    assert fake.orders_posted() == [] and len(sock.sent) == 1                       # no REST resend under the same id
+    assert not c.ws_api.ready() and sock.closed                                   # a socket that did not answer is dropped
+    fake.on("GET", "/api/v3/order", (200, {}, {k: v for k, v in filled(it.cloid).items() if k != "fills"}))
+    fake.on("GET", "/api/v3/myTrades", (200, {}, filled(it.cloid)["fills"]))
+    looked = c.lookup(it)
+    assert looked.state == E.DONE and looked.filled == Dm("50") and looked.via == "lookup"
+    assert [q["q"]["origClientOrderId"] for q in fake.calls if q["path"] == "/api/v3/order"] == [it.cloid]
+    it2 = intent("apx-" + "e" * 32)
+    sock2 = FakeWsApi(clock)
+    c.ws_api.connect = lambda url: sock2
+    sock2.answer("send_error")
+    assert c.warm()
+    out = c.send(it2)
+    assert out.state == E.UNKNOWN and fake.orders_posted() == []
+    fake.on("GET", "/api/v3/order", (400, {}, {"code": -2013, "msg": "Order does not exist."}))
+    clock[0] = T0 + 5000 + B.SETTLE_MS
+    assert c.lookup(it2).state == E.UNSENT                                         # past timestamp + recvWindow on Binance's clock
+
+
+def test_ws_down_falls_back_to_rest_only_when_nothing_left(cli):
+    c, fake, clock = cli
+    c.enable_ws_orders(gate.BN_TESTNET_WS_API, connect=lambda url: (_ for _ in ()).throw(ConnectionRefusedError("down")))
+    assert c.warm() is False and c.ws_api.last_error == "connect: ConnectionRefusedError"
+    fake.on("POST", "/api/v3/order", (200, {}, filled("apx-" + "a" * 32)))
+    out = c.send(intent())
+    assert out.state == E.DONE and out.via == "answer" and len(fake.orders_posted()) == 1
+    assert c.warm() is False                                                       # inside the backoff: no reconnect storm
+    sock = FakeWsApi(clock)
+    c.ws_api.connect = lambda url: sock
+    clock[0] += 1000
+    assert c.warm() is True
+    odd = intent("apx-a:b")                                                        # not plain text: one payload is not certain, so REST
+    fake.on("POST", "/api/v3/order", (200, {}, filled("apx-a:b")))
+    assert c.send(odd).state == E.DONE and sock.sent == [] and len(fake.orders_posted()) == 2
+    assert c.ws_counts["ws_fallback_rest"] == 1
+
+
+@pytest.mark.parametrize("status, err, want, flag", [
+    (400, {"code": -2010, "msg": "Account has insufficient balance for requested action."}, E.DONE, None),
+    (400, {"code": -1013, "msg": "Filter failure: LOT_SIZE"}, E.DONE, None),
+    (400, {"code": -1021, "msg": "Timestamp for this request is outside of the recvWindow."}, E.DONE, "need_resync"),
+    (401, {"code": -2015, "msg": "Invalid API-key, IP, or permissions for action."}, E.DONE, "key_trouble"),
+    (503, {"code": -1007, "msg": "Timeout waiting for response from backend server."}, E.UNKNOWN, None),
+    (400, {"code": -1015, "msg": "Too many new orders"}, E.UNKNOWN, None),
+])
+def test_ws_errors_are_refusals_only_when_binance_says_so(wscli, status, err, want, flag):
+    c, fake, _, sock = wscli
+    sock.answer({"status": status, "error": err, "rateLimits": WS_LIMITS})
+    out = c.send(intent())
+    assert out.state == want and out.via == "ws" and fake.orders_posted() == []
+    if want == E.DONE:
+        assert out.filled == 0 and out.status == "REJECTED"
+    if flag:
+        assert getattr(c, flag) is True
+
+
+def test_ws_429_blocks_until_retry_after_and_local_limits_send_nothing(wscli):
+    c, fake, clock, sock = wscli
+    sock.answer({"status": 429, "error": {"code": -1003, "msg": "Too much request weight used", "data": {"retryAfter": T0 + 30_000}}})
+    assert c.send(intent()).state == E.UNKNOWN
+    assert c.rate.blocked_until_ms == T0 + 30_000 and not c.healthy()
+    out = c.send(intent("apx-" + "b" * 32, role=E.UNWIND))
+    assert out.state == E.UNSENT and out.via == "local" and len(sock.sent) == 1 and fake.orders_posted() == []
+    clock[0] += 31_000
+    assert c.healthy()
+    r = B.RateTracker()
+    r.update_ws([{"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": True, "count": "9"}, "junk"], 200, T0)
+    assert r.used == {} and r.limits["orders_10s"] == 100                          # malformed counters change nothing
+
+
+def test_ws_api_url_is_gated_and_holds_no_key():
+    with pytest.raises(gate.GateRefused):
+        B.BinanceWsApi("wss://ws-api.testnet.binance.vision/ws-api/v3?x=1")
+    with pytest.raises(gate.GateRefused):
+        B.BinanceWsApi("wss://ws-api.binance.com:443/ws-api/v3")
+    api = B.BinanceWsApi(gate.BN_TESTNET_WS_API, connect=lambda url: None)
+    assert not api.ready() and "key" not in vars(api) and not any("key" in k.lower() for k in vars(api))
+    with pytest.raises(B.WsNotSent):
+        api.request("order.place", {}, "x")

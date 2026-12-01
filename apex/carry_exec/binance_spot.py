@@ -12,6 +12,15 @@ Rules this file relies on (binance-spot-api-docs, read 2026-11-26: rest-api.md, 
     before signing (enforced since 2026-01).
   - Headers X-MBX-USED-WEIGHT-<n><unit> on every answer, X-MBX-ORDER-COUNT-<n><unit> on accepted orders.
   - The REST listenKey endpoints were removed on 2026-02-20; the user-data stream is the WS API userDataStream.subscribe.signature.
+  - WS API v3 order.place takes the same parameters, filters, recvWindow rule and error codes as POST /api/v3/order, plus apiKey and a
+    signature over every other parameter sorted by name; its answer is {"id", "status", "result" | "error", "rateLimits"} and it counts
+    against the same request-weight and order-count limits (web-socket-api.md).
+
+Order path (send). With a warm WS API connection (enable_ws_orders, kept open by warm() outside any clip) the IOC goes as order.place
+and its answer comes back on the same socket: no TLS or HTTP set-up inside the naked-leg window. Fallback to REST POST /api/v3/order
+only when the WS request CERTAINLY never left this process (not connected, a parameter that is not plain text). Once a WS request may
+have left (send error, closed socket, no answer in time) the outcome is UNKNOWN and the client id is looked up by origClientOrderId
+before anything else; it is never resent on either path (an IOC id whose order FILLED may be accepted again: a double fill).
 
 Keys: the API key and secret are held in memory by this object only. Nothing here logs, repr()s or raises with a key, a secret, a
 signature or the signed query string.
@@ -23,6 +32,7 @@ import hashlib
 import hmac
 import json
 import queue
+import re
 import threading
 import time
 import urllib.parse
@@ -40,6 +50,9 @@ TERMINAL = frozenset({"FILLED", "CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_M
 REFUSED_CODES = frozenset({-1013, -1021, -1022, -2010, -2014, -2015} | set(range(-1199, -1099)))
 KEY_CODES = frozenset({-2014, -2015, -1022})
 UNKNOWN_CODES = frozenset({-1007, -1003, -1015, -1006, -1008})
+WS_TIMEOUT_S = 5.0                 # an IOC answers in milliseconds; past this the order is looked up, never resent
+_PLAIN = re.compile(r"^[A-Za-z0-9._-]*$")     # identical before and after percent-encoding: one signature payload, whichever rule applies
+_WS_LIMITS = {("REQUEST_WEIGHT", "MINUTE", 1): "weight_1m", ("ORDERS", "SECOND", 10): "orders_10s", ("ORDERS", "DAY", 1): "orders_1d"}
 
 
 class BinanceError(Exception):
@@ -163,6 +176,23 @@ class RateTracker:
             self.blocked_until_ms = max(self.blocked_until_ms, server_ms + wait_s * 1000)
             self.banned = self.banned or status == 418
 
+    def update_ws(self, rate_limits: Any, status: Any, server_ms: int, retry_after_ms: Any = None) -> None:
+        """The WS API's own counters ({"rateLimitType", "interval", "intervalNum", "limit", "count"}) and its 429/418 retryAfter (ms)."""
+        for r in rate_limits if isinstance(rate_limits, list) else ():
+            if not isinstance(r, Mapping):
+                continue
+            name = _WS_LIMITS.get((r.get("rateLimitType"), r.get("interval"), r.get("intervalNum")))
+            cnt, lim = r.get("count"), r.get("limit")
+            if name is None or isinstance(cnt, bool) or not isinstance(cnt, int):
+                continue
+            self.used[name] = (cnt, self._window(name, server_ms))
+            if isinstance(lim, int) and not isinstance(lim, bool) and lim > 0:
+                self.limits[name] = lim
+        if status in (429, 418):
+            ok = isinstance(retry_after_ms, int) and not isinstance(retry_after_ms, bool) and retry_after_ms > server_ms
+            self.blocked_until_ms = max(self.blocked_until_ms, retry_after_ms if ok else server_ms + 60_000)
+            self.banned = self.banned or status == 418
+
     def allows(self, weight: int, order: bool, reduce: bool, server_ms: int) -> Optional[str]:
         if server_ms < self.blocked_until_ms:
             return f"rate limited until {self.blocked_until_ms}"
@@ -223,9 +253,30 @@ class BinanceSpot:
         self.symbols: Dict[str, SymbolInfo] = {}
         self.key_trouble = False
         self.need_resync = False
+        self.ws_api: Optional["BinanceWsApi"] = None
+        self.ws_counts: Dict[str, int] = {"ws_sent": 0, "ws_fallback_rest": 0, "ws_unknown": 0}
 
     def __repr__(self) -> str:
         return f"BinanceSpot({self.base!r}, key=<redacted>)"
+
+    # -- the WS API order path
+    def enable_ws_orders(self, ws_url: str, connect: Optional[Callable] = None, timeout_s: float = WS_TIMEOUT_S) -> "BinanceWsApi":
+        """Send IOCs as WS API order.place from now on (REST stays the fallback). The URL passes the gate; the key stays here."""
+        self.ws_api = BinanceWsApi(ws_url, connect=connect, mono_ms=self.mono_ms, timeout_s=timeout_s)
+        return self.ws_api
+
+    def warm(self) -> bool:
+        """Open (or re-open, after its backoff) the WS API connection. Called once a pass, before any clip: never inside one."""
+        return self.ws_api.ensure_open() if self.ws_api is not None else False
+
+    def close_ws(self) -> None:
+        if self.ws_api is not None:
+            self.ws_api.close()
+
+    def ws_status(self) -> Optional[Dict[str, Any]]:
+        if self.ws_api is None:
+            return None
+        return {"ready": self.ws_api.ready(), "last_error": self.ws_api.last_error, **self.ws_counts}
 
     # -- transport
     def _request(self, method: str, path: str, params: Sequence[Tuple[str, Any]] = (), signed: bool = False, weight: int = 1,
@@ -345,9 +396,62 @@ class BinanceSpot:
 
     # -- orders
     def send(self, it: E.Intent) -> E.Outcome:
-        """One IOC limit order under the intent's client id and timestamp (it.ts_ms, journaled before this call)."""
+        """One IOC limit order under the intent's client id and timestamp (it.ts_ms, journaled before this call): over the warm WS API
+        when it is up, else REST. Never both for one id unless the WS request certainly never left (see the module docstring)."""
         if it.venue != E.BN or it.limit_px is None or it.qty <= 0 or not it.ts_ms:
             return E.Outcome(E.UNSENT, reason="malformed Binance intent")
+        out = self._send_ws(it)
+        if out is not None:
+            return out
+        return self._send_rest(it)
+
+    def _send_ws(self, it: E.Intent) -> Optional[E.Outcome]:
+        """The order.place fast path. None: nothing left this process over WS, so the REST path may send this id."""
+        ws = self.ws_api
+        if ws is None or not ws.ready():
+            return None
+        if not self.__api_key or self.__signer is None:
+            raise gate.GateRefused("signed Binance request without a key")
+        why = self.rate.allows(1, True, it.role != E.LEAD, self.server_now_ms())
+        if why:
+            return E.Outcome(E.UNSENT, reason=f"not sent: rate limited ({why})", via="local")
+        params: Dict[str, Any] = {"symbol": it.symbol, "side": it.side, "type": "LIMIT", "timeInForce": "IOC", "quantity": fmt(it.qty),
+                                  "price": fmt(it.limit_px), "newClientOrderId": it.cloid, "newOrderRespType": "FULL",
+                                  "recvWindow": self.recv_window_ms, "timestamp": int(it.ts_ms), "apiKey": self.__api_key}
+        if not all(_PLAIN.fullmatch(str(v)) for v in params.values()):
+            self.ws_counts["ws_fallback_rest"] += 1
+            return None
+        params["signature"] = self.__signer.sign(ws_signature_payload(params))
+        try:
+            msg = ws.request("order.place", params, it.cloid)
+        except WsNotSent:
+            self.ws_counts["ws_fallback_rest"] += 1
+            return None
+        except WsNoAnswer as e:
+            self.ws_counts["ws_unknown"] += 1
+            return E.Outcome(E.UNKNOWN, reason=f"ws: {e}: look up before anything else", via="ws")
+        except Exception as e:                                 # anything after the attempt began: it may have left, so look it up
+            self.ws_counts["ws_unknown"] += 1
+            return E.Outcome(E.UNKNOWN, reason=f"ws: {type(e).__name__}: look up before anything else", via="ws")
+        self.ws_counts["ws_sent"] += 1
+        status = msg.get("status")
+        err = msg.get("error") if isinstance(msg.get("error"), Mapping) else {}
+        data = err.get("data") if isinstance(err.get("data"), Mapping) else {}
+        self.rate.update_ws(msg.get("rateLimits"), status, self.server_now_ms(), data.get("retryAfter"))
+        if status == 200 and isinstance(msg.get("result"), Mapping):
+            res = msg["result"]
+            return self._from_order(it, res, fills=res.get("fills"), via="ws")
+        code = err.get("code") if isinstance(err.get("code"), int) and not isinstance(err.get("code"), bool) else None
+        text = str(err.get("msg") or "")[:160]
+        if code in KEY_CODES:
+            self.key_trouble = True
+        if code == -1021:
+            self.need_resync = True
+        if isinstance(status, int) and not isinstance(status, bool) and status < 500 and code in REFUSED_CODES:
+            return E.Outcome(E.DONE, status="REJECTED", reason=f"refused {code}: {text}", via="ws")
+        return E.Outcome(E.UNKNOWN, reason=f"ws status {status} code {code}: look up", via="ws")
+
+    def _send_rest(self, it: E.Intent) -> E.Outcome:
         params = [("symbol", it.symbol), ("side", it.side), ("type", "LIMIT"), ("timeInForce", "IOC"), ("quantity", fmt(it.qty)),
                   ("price", fmt(it.limit_px)), ("newClientOrderId", it.cloid), ("newOrderRespType", "FULL"), ("__ts", it.ts_ms)]
         try:
@@ -427,6 +531,118 @@ class BinanceSpot:
 
 class RateLimited(Exception):
     """Not sent: Binance's own counters (or a Retry-After) say this request would pass the limit."""
+
+
+# ------------------------------------------------------------------------------------------------ WS API v3 (order.place)
+class WsNotSent(Exception):
+    """Certain: no byte of this request left the process (no open connection). The REST path may send the same id."""
+
+
+class WsNoAnswer(Exception):
+    """The request may have reached Binance (a send error, a closed socket or no answer in time): look the id up, never resend it."""
+
+
+class BinanceWsApi:
+    """One WS API v3 connection carrying order.place for the executor's thread: a synchronous request and its answer, one at a time (the
+    executor sends one order at a time). It holds no key; BinanceSpot signs every request. Opened by ensure_open() between clips, with a
+    backoff after failures, and dropped on any doubt (send error, timeout, close), so the next order goes by REST until it is warm again.
+    The websockets client answers Binance's pings on its own thread while the connection idles."""
+
+    def __init__(self, ws_url: str, connect: Optional[Callable] = None, mono_ms: Callable[[], int] = lambda: int(time.monotonic() * 1000),
+                 timeout_s: float = WS_TIMEOUT_S, backoff_ms: Sequence[int] = (1000, 2000, 5000, 10000, 30000)):
+        if not gate.bn_ws_allowed(ws_url):
+            raise gate.GateRefused(f"Binance WS URL not allowed in this build: {ws_url!r}")
+        if not 0 < float(timeout_s) <= 30:
+            raise ValueError("timeout_s must be in (0, 30]")
+        self.url, self.connect, self.mono_ms = ws_url, connect, mono_ms
+        self.timeout_ms = int(float(timeout_s) * 1000)
+        self.backoff_ms = tuple(int(b) for b in backoff_ms)
+        self.ws = None
+        self.fails = 0
+        self.next_try_ms = -10**15
+        self.last_error = ""
+        self._lock = threading.Lock()
+
+    def __repr__(self) -> str:
+        return f"BinanceWsApi({self.url!r}, ready={self.ready()})"
+
+    def ready(self) -> bool:
+        return self.ws is not None
+
+    def _open(self):
+        if self.connect is not None:
+            return self.connect(self.url)
+        from websockets.sync.client import connect
+        kw: Dict[str, Any] = {"open_timeout": 5, "close_timeout": 1}
+        if "proxy" in connect.__code__.co_varnames:
+            kw["proxy"] = None                                   # never through a proxy (ARCHITECTURE section 9)
+        return connect(self.url, **kw)
+
+    def ensure_open(self) -> bool:
+        with self._lock:
+            if self.ws is not None:
+                return True
+            now = int(self.mono_ms())
+            if now < self.next_try_ms:
+                return False
+            try:
+                self.ws = self._open()
+                self.fails = 0
+                return True
+            except Exception as e:                               # unreachable now: REST carries the orders; try again after the backoff
+                self.ws = None
+                self.last_error = f"connect: {type(e).__name__}"
+                self.next_try_ms = now + self.backoff_ms[min(self.fails, len(self.backoff_ms) - 1)]
+                self.fails += 1
+                return False
+
+    def _drop(self, why: str) -> None:
+        ws, self.ws = self.ws, None
+        self.last_error = why
+        self.next_try_ms = int(self.mono_ms())                   # reconnect at the next warm(), outside any clip
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:                                    # already broken: nothing more to do
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._drop("closed")
+
+    def request(self, method: str, params: Mapping[str, Any], req_id: str, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        """Send {"id", "method", "params"} and return the answer with that id. WsNotSent before any byte leaves; WsNoAnswer after."""
+        with self._lock:
+            ws = self.ws
+            if ws is None:
+                raise WsNotSent("WS API not connected")
+            frame = json.dumps({"id": req_id, "method": method, "params": dict(params)}, separators=(",", ":"))
+            try:
+                ws.send(frame)
+            except Exception as e:
+                self._drop(f"send: {type(e).__name__}")
+                raise WsNoAnswer(f"send failed ({type(e).__name__})") from None
+            deadline = int(self.mono_ms()) + (self.timeout_ms if timeout_s is None else int(float(timeout_s) * 1000))
+            while True:
+                left = deadline - int(self.mono_ms())
+                if left <= 0:
+                    self._drop("no answer in time")
+                    raise WsNoAnswer("no answer in time")
+                try:
+                    raw = ws.recv(timeout=left / 1000.0)
+                except TimeoutError:
+                    self._drop("no answer in time")
+                    raise WsNoAnswer("no answer in time") from None
+                except Exception as e:
+                    self._drop(f"recv: {type(e).__name__}")
+                    raise WsNoAnswer(f"connection lost ({type(e).__name__})") from None
+                try:
+                    msg = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == req_id:
+                    return msg
+                # any other frame (a server event, a late answer to an earlier request) is not this order's answer
 
 
 # ------------------------------------------------------------------------------------------------ user-data stream (advisory)
