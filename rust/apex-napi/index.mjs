@@ -1,0 +1,366 @@
+/**
+ * Zero-dependency ESM loader for `rust/apex-napi` (Node-API v8 native addon).
+ *
+ * Exposes all 13 `apex-core` Rust hot-path kernels to Node.js with exact BigInt/string
+ * inputs & outputs (JS `number` floats are unconditionally refused at the native boundary).
+ *
+ * Fail-closed guarantee:
+ *   - If the compiled native binary is absent, disabled (`APEX_NAPI_DISABLE=1`), fails to
+ *     load, misses any kernel export, or fails any of the 3 contract checks, `nativeLoaded`
+ *     is `false` (never crashes on import, safe for CI without prebuilt binaries).
+ *   - When `nativeLoaded === false`:
+ *       * `eval_meme_shield_bitmask` returns `{ passed: false, fail_bitmask: FAIL_INVALID_INPUT }`.
+ *       * `eval_jito_ev_lamports` returns `{ passed: false, net_lamports: JITO_EV_INVALID }`.
+ *       * All 11 quote/pricing/borrow kernels throw `ApexNapiUnavailableError`.
+ *
+ * Build locally:
+ *   cargo build --release --manifest-path rust/apex-napi/Cargo.toml
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+export const FAIL_MINT_AUTHORITY_LIVE = 1n << 0n;
+export const FAIL_FREEZE_AUTHORITY_LIVE = 1n << 1n;
+export const FAIL_LP_UNSECURED = 1n << 2n;
+export const FAIL_TOP10_CONCENTRATION = 1n << 3n;
+export const FAIL_DEV_HOLD = 1n << 4n;
+export const FAIL_BUNDLER_SHARE = 1n << 5n;
+export const FAIL_LIQUIDITY_LOW = 1n << 6n;
+export const FAIL_TAX_HIGH = 1n << 7n;
+export const FAIL_HONEYPOT = 1n << 8n;
+export const FAIL_WASH = 1n << 9n;
+export const FAIL_INVALID_INPUT = 1n << 31n;
+export const JITO_EV_INVALID = -(1n << 127n);
+
+const SPEED_STACK_CONSTS = [
+  ["MAX_TOP10_BPS", 3_000n],
+  ["MAX_DEV_HOLD_BPS", 2_000n],
+  ["MAX_BUNDLER_BPS", 1_000n],
+  ["MIN_LIQUIDITY_USD_CENTS", 100_000n],
+  ["MAX_TAX_BPS", 500n],
+  ["BPS_DENOM", 10_000n],
+  ["FAIL_MINT_AUTHORITY_LIVE", FAIL_MINT_AUTHORITY_LIVE],
+  ["FAIL_FREEZE_AUTHORITY_LIVE", FAIL_FREEZE_AUTHORITY_LIVE],
+  ["FAIL_LP_UNSECURED", FAIL_LP_UNSECURED],
+  ["FAIL_TOP10_CONCENTRATION", FAIL_TOP10_CONCENTRATION],
+  ["FAIL_DEV_HOLD", FAIL_DEV_HOLD],
+  ["FAIL_BUNDLER_SHARE", FAIL_BUNDLER_SHARE],
+  ["FAIL_LIQUIDITY_LOW", FAIL_LIQUIDITY_LOW],
+  ["FAIL_TAX_HIGH", FAIL_TAX_HIGH],
+  ["FAIL_HONEYPOT", FAIL_HONEYPOT],
+  ["FAIL_WASH", FAIL_WASH],
+  ["FAIL_INVALID_INPUT", FAIL_INVALID_INPUT],
+  ["JITO_EV_INVALID", JITO_EV_INVALID],
+  ["MAX_SIG_FIGS", 36n],
+  ["MAX_PRICE_DECIMALS", 8n],
+];
+
+const SOLANA_AMM_CONSTS = [
+  ["Q64_SHIFT", 64n],
+  ["MIN_SQRT_PRICE_X64", 4_295_048_016n],
+  ["MAX_SQRT_PRICE_X64", 79_226_673_521_066_979_257_578_248_091n],
+  ["CLMM_FEE_DENOM", 1_000_000n],
+  ["DLMM_FEE_PRECISION", 1_000_000_000n],
+  ["DLMM_MAX_FEE_RATE", 100_000_000n],
+  ["DLMM_BASIS_POINT_MAX", 10_000n],
+  ["DLMM_VARIABLE_FEE_SCALE", 100_000_000_000n],
+  ["TRANSFER_FEE_BPS_DENOM", 10_000n],
+  ["FLASH_REFERRAL_BPS_DENOM", 10_000n],
+  ["MAX_TICKS", 1_024n],
+  ["MAX_BINS", 1_024n],
+  ["MIN_HOPS", 2n],
+  ["MAX_HOPS", 4n],
+  ["GOLDEN_NUM", 618_033_988_749n],
+  ["GOLDEN_DEN", 1_000_000_000_000n],
+  ["SEARCH_BRUTE_WIDTH", 4n],
+  ["CLOSED_FORM_Q", 32n],
+];
+
+const MULTICHAIN_AMM_CONSTS = [
+  ["MC_Q64_SHIFT", 64n],
+  ["MC_Q96_SHIFT", 96n],
+  ["MC_MIN_SQRT_PRICE_X96", 4_295_128_739n],
+  ["MC_MAX_SQRT_PRICE_X96", 170_141_183_460_469_231_731_687_303_715_884_105_727n],
+  ["MC_FEE_PPM_DENOM", 1_000_000n],
+  ["MC_MIN_COINS", 2n],
+  ["MC_MAX_COINS", 4n],
+  ["MC_CURVE_A_PRECISION", 100n],
+  ["MC_CURVE_MAX_A_PRECISE", 100_000_000n],
+  ["MC_CURVE_MAX_ITERATIONS", 255n],
+  ["MC_CURVE_MAX_OFFPEG_MULTIPLIER_PPM", 100_000_000n],
+  ["MC_WOOFI_SCALE", 1_000_000_000_000_000_000n],
+  ["MC_WOOFI_FEE_RATE_DENOM", 100_000n],
+  ["MC_MAX_TICKS", 1_024n],
+  ["MC_MAX_LEVELS", 1_024n],
+  ["MC_MIN_HOPS", 2n],
+  ["MC_MAX_HOPS", 4n],
+  ["MC_GOLDEN_NUM", 618_033_988_749n],
+  ["MC_GOLDEN_DEN", 1_000_000_000_000n],
+  ["MC_SEARCH_BRUTE_WIDTH", 4n],
+];
+
+function buildContract(prefix, entries) {
+  return prefix + entries.map(([k, v]) => `;${k}=${v.toString()}`).join("");
+}
+
+export const EXPECTED_CONTRACTS = Object.freeze({
+  speed_stack: buildContract("speed_stack/2", SPEED_STACK_CONSTS),
+  solana_amm: buildContract("solana_amm/1", SOLANA_AMM_CONSTS),
+  multichain_amm: buildContract("multichain_amm/2", MULTICHAIN_AMM_CONSTS),
+});
+
+export const KERNELS = Object.freeze([
+  "eval_meme_shield_bitmask",
+  "eval_jito_ev_lamports",
+  "hl_alo_maker_price_str",
+  "solana_clmm_quote",
+  "solana_dlmm_quote",
+  "solana_cpmm_quote",
+  "solana_cycle_prescreen",
+  "solana_optimal_cycle_borrow",
+  "mc_evm_v3_v4_quote",
+  "mc_curve_stableswap_quote",
+  "mc_woofi_pmm_quote",
+  "mc_sui_deepbook_clob_quote",
+  "mc_optimal_multichain_cycle_borrow",
+]);
+
+const REQUIRED_EXPORTS = Object.freeze([
+  "version",
+  "speed_stack_contract",
+  "solana_amm_contract",
+  "multichain_amm_contract",
+  ...KERNELS,
+]);
+
+export class ApexNapiUnavailableError extends Error {
+  constructor(kernel, reason) {
+    super(`apex-napi kernel '${kernel}' unavailable (fail-closed): ${reason}`);
+    this.name = "ApexNapiUnavailableError";
+    this.code = "APEX_NAPI_UNAVAILABLE";
+    this.kernel = kernel;
+  }
+}
+
+function cargoCdylibFilename() {
+  if (process.platform === "win32") return "apex_napi.dll";
+  if (process.platform === "darwin") return "libapex_napi.dylib";
+  return "libapex_napi.so";
+}
+
+export function candidateBinaryPaths() {
+  const lib = cargoCdylibFilename();
+  return [
+    path.join(__dirname, `apex_napi.${process.platform}-${process.arch}.node`),
+    path.join(__dirname, "apex_napi.node"),
+    path.join(__dirname, "target", "release", "apex_napi.node"),
+    path.join(__dirname, "target", "release", lib),
+    path.join(__dirname, "target", "debug", "apex_napi.node"),
+    path.join(__dirname, "target", "debug", lib),
+  ];
+}
+
+function tryLoadNative(options = {}) {
+  if (options.disabled || process.env.APEX_NAPI_DISABLE === "1") {
+    return {
+      nativeLoaded: false,
+      binaryPath: null,
+      version: null,
+      reason: "disabled (APEX_NAPI_DISABLE=1)",
+      raw: null,
+    };
+  }
+
+  const candidates =
+    typeof options.binaryPath === "string"
+      ? [path.resolve(options.binaryPath)]
+      : candidateBinaryPaths();
+
+  const existing = candidates.filter((p) => {
+    try {
+      return fs.existsSync(p) && fs.statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  });
+
+  if (existing.length === 0) {
+    return {
+      nativeLoaded: false,
+      binaryPath: null,
+      version: null,
+      reason:
+        "native addon binary not found; build with `cargo build --release --manifest-path rust/apex-napi/Cargo.toml`",
+      raw: null,
+    };
+  }
+
+  let lastErr = "unknown load error";
+  for (const candidate of existing) {
+    try {
+      const mod = { exports: {} };
+      process.dlopen(mod, candidate);
+      const raw = mod.exports;
+
+      for (const name of REQUIRED_EXPORTS) {
+        if (typeof raw[name] !== "function") {
+          throw new Error(`missing required export '${name}'`);
+        }
+      }
+
+      const actualContracts = {
+        speed_stack: raw.speed_stack_contract(),
+        solana_amm: raw.solana_amm_contract(),
+        multichain_amm: raw.multichain_amm_contract(),
+      };
+      for (const [group, expected] of Object.entries(EXPECTED_CONTRACTS)) {
+        if (actualContracts[group] !== expected) {
+          throw new Error(`contract mismatch for ${group} (stale native binary)`);
+        }
+      }
+
+      return {
+        nativeLoaded: true,
+        binaryPath: candidate,
+        version: raw.version(),
+        reason: "loaded",
+        raw,
+      };
+    } catch (err) {
+      lastErr = `${path.basename(candidate)}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  return {
+    nativeLoaded: false,
+    binaryPath: null,
+    version: null,
+    reason: `failed to load native addon (${lastErr})`,
+    raw: null,
+  };
+}
+
+/**
+ * Construct an isolated bridge instance (default export uses auto-discovery).
+ * Pass `{ binaryPath: "/nonexistent/apex_napi.node" }` or `{ disabled: true }` to exercise
+ * fail-closed missing-binary behavior deterministically.
+ */
+export function createBridge(options = {}) {
+  const loaded = tryLoadNative(options);
+  const raw = loaded.raw;
+
+  const unavailableThrow = (kernel) => () => {
+    throw new ApexNapiUnavailableError(kernel, loaded.reason);
+  };
+
+  const api = {
+    nativeLoaded: loaded.nativeLoaded,
+    binaryPath: loaded.binaryPath,
+    loadReason: loaded.reason,
+    KERNELS,
+    EXPECTED_CONTRACTS,
+    FAIL_INVALID_INPUT,
+    JITO_EV_INVALID,
+
+    status() {
+      return {
+        nativeLoaded: loaded.nativeLoaded,
+        binaryPath: loaded.binaryPath,
+        version: loaded.version,
+        reason: loaded.reason,
+        contracts: loaded.nativeLoaded
+          ? {
+              speed_stack: raw.speed_stack_contract(),
+              solana_amm: raw.solana_amm_contract(),
+              multichain_amm: raw.multichain_amm_contract(),
+            }
+          : null,
+        kernels: [...KERNELS],
+      };
+    },
+
+    version: loaded.nativeLoaded ? raw.version : () => null,
+    speed_stack_contract: loaded.nativeLoaded ? raw.speed_stack_contract : () => null,
+    solana_amm_contract: loaded.nativeLoaded ? raw.solana_amm_contract : () => null,
+    multichain_amm_contract: loaded.nativeLoaded ? raw.multichain_amm_contract : () => null,
+
+    // Group 1: speed_stack (fail closed cleanly with refusal values when unloaded)
+    eval_meme_shield_bitmask: loaded.nativeLoaded
+      ? raw.eval_meme_shield_bitmask
+      : () => ({ passed: false, fail_bitmask: FAIL_INVALID_INPUT }),
+    eval_jito_ev_lamports: loaded.nativeLoaded
+      ? raw.eval_jito_ev_lamports
+      : () => ({ passed: false, net_lamports: JITO_EV_INVALID }),
+    hl_alo_maker_price_str: loaded.nativeLoaded
+      ? raw.hl_alo_maker_price_str
+      : unavailableThrow("hl_alo_maker_price_str"),
+
+    // Group 2: solana_amm
+    solana_clmm_quote: loaded.nativeLoaded
+      ? raw.solana_clmm_quote
+      : unavailableThrow("solana_clmm_quote"),
+    solana_dlmm_quote: loaded.nativeLoaded
+      ? raw.solana_dlmm_quote
+      : unavailableThrow("solana_dlmm_quote"),
+    solana_cpmm_quote: loaded.nativeLoaded
+      ? raw.solana_cpmm_quote
+      : unavailableThrow("solana_cpmm_quote"),
+    solana_cycle_prescreen: loaded.nativeLoaded
+      ? raw.solana_cycle_prescreen
+      : unavailableThrow("solana_cycle_prescreen"),
+    solana_optimal_cycle_borrow: loaded.nativeLoaded
+      ? raw.solana_optimal_cycle_borrow
+      : unavailableThrow("solana_optimal_cycle_borrow"),
+
+    // Group 3: multichain_amm
+    mc_evm_v3_v4_quote: loaded.nativeLoaded
+      ? raw.mc_evm_v3_v4_quote
+      : unavailableThrow("mc_evm_v3_v4_quote"),
+    mc_curve_stableswap_quote: loaded.nativeLoaded
+      ? raw.mc_curve_stableswap_quote
+      : unavailableThrow("mc_curve_stableswap_quote"),
+    mc_woofi_pmm_quote: loaded.nativeLoaded
+      ? raw.mc_woofi_pmm_quote
+      : unavailableThrow("mc_woofi_pmm_quote"),
+    mc_sui_deepbook_clob_quote: loaded.nativeLoaded
+      ? raw.mc_sui_deepbook_clob_quote
+      : unavailableThrow("mc_sui_deepbook_clob_quote"),
+    mc_optimal_multichain_cycle_borrow: loaded.nativeLoaded
+      ? raw.mc_optimal_multichain_cycle_borrow
+      : unavailableThrow("mc_optimal_multichain_cycle_borrow"),
+  };
+
+  return Object.freeze(api);
+}
+
+const defaultBridge = createBridge();
+
+export const {
+  nativeLoaded,
+  binaryPath,
+  loadReason,
+  status,
+  version,
+  speed_stack_contract,
+  solana_amm_contract,
+  multichain_amm_contract,
+  eval_meme_shield_bitmask,
+  eval_jito_ev_lamports,
+  hl_alo_maker_price_str,
+  solana_clmm_quote,
+  solana_dlmm_quote,
+  solana_cpmm_quote,
+  solana_cycle_prescreen,
+  solana_optimal_cycle_borrow,
+  mc_evm_v3_v4_quote,
+  mc_curve_stableswap_quote,
+  mc_woofi_pmm_quote,
+  mc_sui_deepbook_clob_quote,
+  mc_optimal_multichain_cycle_borrow,
+} = defaultBridge;
+
+export default defaultBridge;
