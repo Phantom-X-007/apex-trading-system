@@ -41,6 +41,23 @@ Nothing here is invented. Every number carries a ``data_provenance`` tag:
 ``NOT_YET_BACKTESTED``
     A trading module whose evidence needs tick, L2, on-chain, options or external-venue data that
     the local daily bars cannot supply. Honest blank, not a zero.
+``ARCHIVED_RECORDED_FAILURE``
+    (Wave 46-B) A retired module whose failed study is recorded in the strategy registry and that no
+    resurrection-lab artifact re-scored. Honest blank: the recorded failure stands, no number is shown.
+
+Wave 46-B completeness layers (read-only, allowlisted, fail-closed; never a new number):
+    - ``retired_resurrection_lab.json`` is read with its own field names (``sharpe_full``/``sharpe_oos``,
+      entry-level ``dsr``/``pbo``) and its own verdict, so a re-scored retired module is never shown as
+      un-backtested; companion study/paper harnesses point at their re-scored core engine.
+    - Sealed Wave 26-46 engine snapshots under ``state/`` (schema, paper posture and ``snapshot_sha256``
+      re-verified byte-exactly) speak for the module that produced them (``OWN_MODULE_SNAPSHOT``) or for
+      a module of the same signal family (``FAMILY_ENGINE_SNAPSHOT``, never presented as its own code
+      path). A real-data backtest maps to ``PERSISTED_ENGINE_RUN_REAL_DATA``; a model, premise test or
+      shadow-decision run maps to ``SUBSYSTEM_MEASURED`` and claims no edge.
+    - The live-marked edge book's per-family paper tape and the live read-only scanners' telemetry are
+      ``LIVE_PAPER_TAPE`` (paper money, no Sharpe from a days-long tape).
+    - A module with no evidence that needs a feed this host does not record is
+      ``AWAITING_EXTERNAL_VENUE_DATA`` and names the feed.
 
 Combined meta-strategy (``meta_strategy_combined``)
     Four portfolios on the same dates: ``LEGACY_EQUAL_UNUPGRADED`` (legacy arms, equal weight),
@@ -115,9 +132,10 @@ PROV_CI = "CI_DETERMINISTIC_BENCHMARK"
 PROV_INFRA = "INFRA_OR_SUPPORT_MODULE"
 PROV_PERSISTED = "PERSISTED_ENGINE_RUN_REAL_DATA"
 PROV_NONE = "NOT_YET_BACKTESTED"
+PROV_ARCHIVED = "ARCHIVED_RECORDED_FAILURE"
 DATA_PROVENANCE_TAGS: Tuple[str, ...] = (
     PROV_REAL, PROV_MASTER, PROV_PAPER, PROV_RETIRED, PROV_SUBSYSTEM,
-    PROV_CI, PROV_INFRA, PROV_PERSISTED, PROV_NONE,
+    PROV_CI, PROV_INFRA, PROV_PERSISTED, PROV_NONE, PROV_ARCHIVED,
 )
 
 ORIGIN_LOCAL = "LOCAL_PARQUET"
@@ -347,51 +365,113 @@ class ArtifactLog:
         self.entries.append(row)
 
 
+class _NumTok(Decimal):
+    """A JSON number parsed exactly that remembers its source token (byte-exact seal re-verification)."""
+
+    raw: str
+
+    def __new__(cls, text: str) -> "_NumTok":
+        obj = Decimal.__new__(cls, text)
+        obj.raw = text
+        return obj
+
+
+def _canon_seal(obj: Any, ascii_only: bool) -> str:
+    """``json.dumps(obj, sort_keys=True, separators=(",", ":"))`` re-built with the original number tokens."""
+    if isinstance(obj, Mapping):
+        return "{" + ",".join(
+            json.dumps(str(k), ensure_ascii=ascii_only) + ":" + _canon_seal(obj[k], ascii_only) for k in sorted(obj)) + "}"
+    if isinstance(obj, list):
+        return "[" + ",".join(_canon_seal(v, ascii_only) for v in obj) + "]"
+    if isinstance(obj, _NumTok):
+        return obj.raw
+    if obj is True:
+        return "true"
+    if obj is False:
+        return "false"
+    if obj is None:
+        return "null"
+    if isinstance(obj, int):
+        return str(obj)
+    if isinstance(obj, str):
+        return json.dumps(obj, ensure_ascii=ascii_only)
+    raise LedgerError("UNSEALABLE_JSON_TYPE", type(obj).__name__)
+
+
+def _seal_ok(obj: Mapping[str, Any]) -> bool:
+    """``snapshot_sha256`` equals SHA-256 of the sorted compact body (the Stage 27-46 seal). Never raises."""
+    claimed = obj.get("snapshot_sha256")
+    if not isinstance(claimed, str) or len(claimed) != 64:
+        return False
+    body = {k: v for k, v in obj.items() if k != "snapshot_sha256"}
+    for ascii_only in (True, False):
+        try:
+            digest = hashlib.sha256(_canon_seal(body, ascii_only).encode("utf-8")).hexdigest()
+        except (LedgerError, RecursionError, TypeError, ValueError):
+            return False
+        if hmac.compare_digest(digest, claimed):
+            return True
+    return False
+
+
 def _read_artifact(state_dir: Optional[Path], key: str, log: ArtifactLog) -> Optional[Dict[str, Any]]:
     """Read one allowlisted state artifact. Never raises; records why it was refused."""
-    rel = ARTIFACT_PATHS[key]
-    name = rel.rsplit("/", 1)[-1]
+    data, _digest = _read_state_json(state_dir, ARTIFACT_PATHS[key], log)
+    return data
+
+
+def _read_state_json(
+    state_dir: Optional[Path], rel: str, log: ArtifactLog, *, log_name: Optional[str] = None,
+    keep_tokens: bool = False, log_success: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Bounded, strict, read-only JSON object reader for one relative path under ``state_dir``.
+
+    Returns ``(object, file_sha256)`` or ``(None, None)``; never raises and logs every refusal.
+    """
+    name = log_name or rel.rsplit("/", 1)[-1]
     if state_dir is None:
         log.add(name, "ABSENT_NO_STATE_DIR")
-        return None
+        return None, None
     try:
         root = state_dir.resolve()
         path = root.joinpath(*rel.split("/"))
         if any(part.lower() in _FORBIDDEN_STATE_PARTS for part in path.parts):
             log.add(name, "REFUSED_FORBIDDEN_PATH")
-            return None
+            return None, None
         if not path.exists():
             log.add(name, "ABSENT")
-            return None
+            return None, None
         if path.is_symlink() or not path.is_file():
             log.add(name, "REFUSED_NOT_REGULAR_FILE")
-            return None
+            return None, None
         resolved = path.resolve()
         if root not in resolved.parents:
             log.add(name, "REFUSED_OUTSIDE_STATE_DIR")
-            return None
+            return None, None
         if path.stat().st_size > MAX_ARTIFACT_BYTES:
             log.add(name, "REFUSED_TOO_LARGE")
-            return None
+            return None, None
         raw = path.read_bytes()
         text = raw.decode("utf-8")
         data = json.loads(
             text,
-            parse_float=D,
+            parse_float=_NumTok if keep_tokens else D,
             parse_constant=_reject_constant,
             object_pairs_hook=_no_dup_pairs,
         )
     except LedgerError as exc:
         log.add(name, f"REFUSED_{exc.code}")
-        return None
-    except (OSError, UnicodeDecodeError, ValueError, InvalidOperation):
+        return None, None
+    except (OSError, UnicodeDecodeError, ValueError, InvalidOperation, RecursionError):
         log.add(name, "REFUSED_UNREADABLE_OR_CORRUPT")
-        return None
+        return None, None
     if not isinstance(data, dict):
         log.add(name, "REFUSED_NOT_AN_OBJECT")
-        return None
-    log.add(name, "LOADED", hashlib.sha256(raw).hexdigest())
-    return data
+        return None, None
+    digest = hashlib.sha256(raw).hexdigest()
+    if log_success:
+        log.add(name, "LOADED", digest)
+    return data, digest
 
 
 def _get(obj: Any, *path: str) -> Any:
@@ -1453,14 +1533,22 @@ def _load_retired_lab(blob: Optional[Dict[str, Any]], registry_ids: Sequence[str
     out: Dict[str, Dict[str, Any]] = {}
     skipped = 0
 
-    def side(node: Any) -> Optional[Dict[str, Optional[Decimal]]]:
+    def first(node: Mapping[str, Any], *keys: str) -> Any:
+        for k in keys:
+            if node.get(k) is not None:
+                return node.get(k)
+        return None
+
+    def side(node: Any, dsr_fallback: Any = None, pbo_fallback: Any = None) -> Optional[Dict[str, Optional[Decimal]]]:
         if not isinstance(node, Mapping):
             return None
+        # the Wave 34-B lab names its fields sharpe_full / sharpe_oos and keeps DSR and PBO at entry level
         got = {
-            "sharpe": _dec(node.get("sharpe")), "oos_sharpe": _dec(node.get("oos_sharpe")),
+            "sharpe": _dec(first(node, "sharpe", "sharpe_full")), "oos_sharpe": _dec(first(node, "oos_sharpe", "sharpe_oos")),
             "max_dd_pct": _dec(node.get("max_dd_pct")),
-            "ann_return_pct": _dec(node.get("ann_return_pct") if node.get("ann_return_pct") is not None else node.get("cagr_pct")),
-            "dsr": _dec(node.get("dsr")), "pbo": _dec(node.get("pbo")),
+            "ann_return_pct": _dec(first(node, "ann_return_pct", "cagr_pct")),
+            "dsr": _dec(first(node, "dsr")) if node.get("dsr") is not None else _dec(dsr_fallback),
+            "pbo": _dec(first(node, "pbo")) if node.get("pbo") is not None else _dec(pbo_fallback),
             "win_rate_pct": _dec(node.get("win_rate_pct")), "profit_factor": _dec(node.get("profit_factor")),
             "trade_count": _dec(node.get("trade_count")),
         }
@@ -1471,13 +1559,42 @@ def _load_retired_lab(blob: Optional[Dict[str, Any]], registry_ids: Sequence[str
         rid = None
         if isinstance(ident, str):
             rid = ident if ident in registry_ids else suffix_index.get(ident.rsplit(".", 1)[-1])
-        before = side(e.get("before") or e.get("baseline") or e.get("legacy"))
-        after = side(e.get("after") or e.get("upgraded") or e.get("resurrected"))
+        dsr_block = e.get("dsr") if isinstance(e.get("dsr"), Mapping) else {}
+        pbo_block = e.get("pbo") if isinstance(e.get("pbo"), Mapping) else {}
+        before = side(e.get("before") or e.get("baseline") or e.get("legacy"), _get(dsr_block, "before", "dsr"))
+        after = side(e.get("after") or e.get("upgraded") or e.get("resurrected"), _get(dsr_block, "after", "dsr"),
+                     pbo_block.get("pbo"))
+        lab_verdict = _label(e.get("verdict"), "")
         if rid is None or (before is None and after is None):
+            if rid is not None and lab_verdict == LAB_COMPANION:
+                continue  # a companion harness is linked to its re-scored core engine, not an unparseable entry
             skipped += 1
             continue
-        out[rid] = {"before": before, "after": after}
+        item: Dict[str, Any] = {"before": before, "after": after}
+        if lab_verdict in RETIRED_LAB_VERDICTS:
+            item["lab_verdict"] = lab_verdict
+            item["lab_data_origin"] = _label(e.get("data_origin"), "NOT_STATED")
+            item["lab_causal_proof_ok"] = e.get("causal_proof_ok") if isinstance(e.get("causal_proof_ok"), bool) else None
+        out[rid] = item
     return out, skipped
+
+
+def _load_retired_lab_companions(blob: Optional[Dict[str, Any]], registry_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """Companion study / paper harnesses the lab links to a re-scored core engine (no standalone P&L)."""
+    if blob is None or not str(blob.get("schema", "")).startswith("apex.retired_resurrection_lab"):
+        return {}
+    container = blob.get("results")
+    if not isinstance(container, list):
+        return {}
+    ids = set(registry_ids)
+    out: Dict[str, Dict[str, Any]] = {}
+    for e in container:
+        if not isinstance(e, Mapping) or _label(e.get("verdict"), "") != LAB_COMPANION:
+            continue
+        rid, core = e.get("strategy_id"), e.get("linked_core_engine")
+        if isinstance(rid, str) and rid in ids and isinstance(core, str) and core in ids:
+            out[rid] = {"linked_core_engine": core, "evaluation_role": _label(e.get("evaluation_role"), "COMPANION_HARNESS")}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1973,27 +2090,645 @@ def _apply_lab(row: Dict[str, Any], lab: Mapping[str, Any]) -> None:
         "profit_factor": g(after, "profit_factor"), "dsr": g(after, "dsr"), "pbo": g(after, "pbo"),
         "trade_count": int(after["trade_count"]) if after and after.get("trade_count") is not None else None,
     })
-    row["performance_verdict"] = _verdict_from_arms(
+    rule_verdict = _verdict_from_arms(
         base_full=b, up_full=a, up_oos=_dec_or_none(row["oos_sharpe"]), dsr=_dec_or_none(row["dsr"]),
         max_dd=_dec_or_none(row["max_dd_pct"]), pbo=_dec_or_none(row["pbo"]))
-    row["evidence_detail"]["retired_resurrection_lab"] = {"before_present": before is not None, "after_present": after is not None}
+    lab_verdict = lab.get("lab_verdict")
+    row["performance_verdict"] = f"RETIRED_LAB_{lab_verdict}" if lab_verdict in RETIRED_LAB_VERDICTS else rule_verdict
+    detail: Dict[str, Any] = {"before_present": before is not None, "after_present": after is not None}
+    if lab_verdict in RETIRED_LAB_VERDICTS:
+        detail.update({"lab_verdict": lab_verdict, "ledger_rule_verdict": rule_verdict,
+                       "lab_data_origin": lab.get("lab_data_origin"), "lab_causal_proof_ok": lab.get("lab_causal_proof_ok")})
+    row["evidence_detail"]["retired_resurrection_lab"] = detail
     row["plain_english_perf_note"] = (
         f"Retired strategy re-run by the resurrection lab: Sharpe {_fmt(row['baseline_sharpe'])} before -> "
         f"{_fmt(row['upgraded_sharpe'])} after. The archived verdict stands until the pre-registered bars are met.")
+    if lab_verdict in RETIRED_LAB_VERDICTS:
+        row["plain_english_perf_note"] += (
+            f" Lab verdict {lab_verdict.replace('_', ' ').lower()} (out-of-sample Sharpe {_fmt(row['oos_sharpe'])}, "
+            f"DSR {row['dsr'] or 'n/a'}, PBO {row['pbo'] or 'n/a'}).")
 
 
-def _paper_row(card: Mapping[str, Any]) -> Dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Wave 46-B: strategy-tab completeness. Every layer below is read-only, allowlisted and fail-closed,
+# and copies only labels, booleans, integers and quantized decimals from on-disk evidence: it never
+# invents a Sharpe or a P&L, and a family-level number is never presented as a module's own code path.
+# ---------------------------------------------------------------------------
+
+COMPLETENESS_WAVE = "46-B"
+LAB_COMPANION = "COMPANION_HARNESS_LINKED"
+RETIRED_LAB_VERDICTS: frozenset[str] = frozenset({"RESURRECTED_PASS", "PROMISING_BORDERLINE_SHADOW", "STILL_FAILED_CONFIRMED"})
+
+VERDICT_NOT_YET = "NOT_YET_BACKTESTED"
+VERDICT_AWAITING = "AWAITING_EXTERNAL_VENUE_DATA"
+VERDICT_ARCHIVED = "ARCHIVED_NO_RESCORE_RECORDED_FAILURE_STANDS"
+VERDICT_FAILS = "MEASURED_REAL_DATA_FAILS_BAR"
+VERDICT_PASSES = "MEASURED_REAL_DATA_PASSES_BAR_FWD_PENDING"
+VERDICT_MODEL = "MEASURED_MODEL_ONLY_NO_EDGE_CLAIMED"
+VERDICT_SCANNER = "LIVE_SCANNER_ACTIVE_NO_PAPER_PNL"
+VERDICT_BLEEDER = "LIVE_PAPER_AUTO_BLOCKED_BLEEDER"
+VERDICT_ARCHIVED_RUN = "ARCHIVED_SHADOW_RUN_NO_PNL"
+VERDICT_UNINIT = "UNINITIALIZED_NO_TELEMETRY_YET"
+VERDICT_NO_PNL = "LIVE_PAPER_NO_PNL_REPORTED"
+VERDICT_INFRA = "N/A_INFRASTRUCTURE_HELPER"
+
+SCOPE_OWN = "OWN_MODULE_SNAPSHOT"
+SCOPE_FAMILY = "FAMILY_ENGINE_SNAPSHOT"
+FID_OWN_SNAPSHOT = "SEALED_OWN_ENGINE_SNAPSHOT"
+FID_FAMILY_SNAPSHOT = "SEALED_FAMILY_ENGINE_SNAPSHOT"
+FID_FAMILY_TAPE = "LIVE_EDGE_BOOK_FAMILY_VECTOR"
+FID_SCANNER = "LIVE_SCANNER_TELEMETRY"
+
+EC_REAL_BACKTEST = "REAL_DATA_BACKTEST"
+EC_REAL_PROXY = "REAL_DATA_PROXY_DIAGNOSTIC"
+EC_SHADOW = "SHADOW_DECISION_TELEMETRY"
+EC_MODEL = "MODEL_OR_STRUCTURAL_ONLY"
+EC_AWAITING_INPUT = "AWAITING_PUBLIC_INPUT"
+EC_AWAITING_FEEDS = "BUILT_AWAITING_LIVE_FEEDS"
+_AWAITING_CLASSES: frozenset[str] = frozenset({EC_AWAITING_INPUT, EC_AWAITING_FEEDS})
+_PASS_RE = re.compile(r"(?:^|_)PASS(?:ES|ED)?(?:_|$)")
+_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,47}$")
+MAX_COUNTERS = 14
+
+
+@dataclass(frozen=True)
+class EngineSnapshotSpec:
+    key: str
+    filename: str
+    schema: Optional[str]   # None: schema not yet known (wave not merged here); any "apex.*" label is accepted
+    producer: str           # logical engine name (never a host path)
+    wave: str
+    kind: str               # extractor
+
+
+ENGINE_SNAPSHOT_SPECS: Tuple[EngineSnapshotSpec, ...] = (
+    EngineSnapshotSpec("detective_file_h1_h16", "detective_file_h1_h16.json", "apex.detective_file_h1_h16.v1",
+                       "detective_file_h1_h16_engine", "38", "detective"),
+    EngineSnapshotSpec("missed_frontiers_f01_f08", "missed_frontiers_f01_f08.json", "apex.missed_frontiers_f01_f08.v1",
+                       "missed_frontiers_f01_f08_engine", "40-B", "frontiers"),
+    EngineSnapshotSpec("sweep_14c_closure", "sweep_14c_closure.json", "apex.sweep_14c_closure.v1",
+                       "sweep_14c_closure_engine", "40", "generic"),
+    EngineSnapshotSpec("meme_m7_m10_expansion", "meme_m7_m10_expansion.json", "apex.meme_m7_m10_expansion.v1",
+                       "meme_desk.m7_m10_expansion_engine", "40", "meme_m7"),
+    EngineSnapshotSpec("hl_kalman_statarb", "hl_kalman_statarb.json", "apex.hl_tradable_kalman_statarb.v1",
+                       "hl_tradable_kalman_statarb", "40", "kalman"),
+    EngineSnapshotSpec("prediction_weather_live_edge", "prediction_weather_live_edge.json", "apex.prediction_weather_live_edge.v1",
+                       "prediction_weather_live_edge", "40", "generic"),
+    EngineSnapshotSpec("frontier_ml_ensemble", "frontier_ml_ensemble.json", "apex.frontier_ml_ensemble.v1",
+                       "ensemble.frontier_meta_ensemble", "41-A", "generic"),
+    EngineSnapshotSpec("mt5_demo_desk", "mt5_demo_desk.json", "apex.mt5_demo_desk.v1", "mt5_demo_desk", "41", "mt5"),
+    EngineSnapshotSpec("intafaced_mm_desk", "intafaced_mm_desk.json", "apex.intafaced_mm_desk.v1",
+                       "desk.intafaced_mm_engine", "41", "generic"),
+    EngineSnapshotSpec("cross_desk_alpha_bridge", "cross_desk_alpha_bridge.json", "apex.cross_desk_alpha_bridge.v1",
+                       "cross_desk_alpha_bridge", "41", "generic"),
+    EngineSnapshotSpec("liq_oracle_desk", "liq_oracle_desk.json", "apex.liq_desk.cascade_and_radar.v1",
+                       "liq_desk.cascade_and_radar", "33", "liq"),
+    EngineSnapshotSpec("meme_shield_desk", "meme_shield_desk.json", "apex.meme_desk.v1", "meme_desk.recorder", "33", "meme_shield"),
+    EngineSnapshotSpec("solana_speed_stack", "solana_speed_stack.json", "apex.solana_speed_stack.v1",
+                       "solana_speed_stack", "31", "generic"),
+    EngineSnapshotSpec("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1",
+                       "atomic_flash_loan_engine", "37", "flash"),
+    EngineSnapshotSpec("nextgen_zero_cap_infra_kit", "nextgen_zero_cap_infra_kit.json", "apex.nextgen_zero_cap_infra_kit.v1",
+                       "nextgen_zero_cap_infra_kit", "38", "generic"),
+    EngineSnapshotSpec("g1_g3_ground_truth_live", "g1_g3_ground_truth_live.json", None, "g1_g3_ground_truth_live", "44", "generic"),
+    EngineSnapshotSpec("coupled_alpha_discovery_lab", "coupled_alpha_discovery_lab.json", None,
+                       "coupled_alpha_discovery_lab", "44-D", "generic"),
+    EngineSnapshotSpec("p02_intraday_1h_grid", "p02_intraday_1h_grid.json", None, "p02_intraday_1h_grid", "45", "generic"),
+    EngineSnapshotSpec("p05_unified_event_book", "p05_unified_event_book.json", None, "p05_unified_event_book", "45", "generic"),
+    EngineSnapshotSpec("p14_hl_maker_residual", "p14_hl_maker_residual.json", None, "p14_hl_maker_residual", "45", "generic"),
+    EngineSnapshotSpec("master_couplings_real_data_lab", "master_couplings_real_data_lab.json", None,
+                       "master_couplings_real_data_lab", "45", "generic"),
+    EngineSnapshotSpec("shadow_wallet_runners", "shadow_wallet_runners.json", None, "shadow_wallet_runners", "45", "generic"),
+    EngineSnapshotSpec("tomorrow_launch_manifest", "tomorrow_launch_manifest.json", None, "tomorrow_launch_manifest", "46", "generic"),
+)
+
+# (snapshot key, sub-record id or "_" for the headline record, registry module, scope)
+SNAPSHOT_TO_REGISTRY: Tuple[Tuple[str, str, str, str], ...] = (
+    ("missed_frontiers_f01_f08", "F07", "strategies.options_vol_surface", SCOPE_FAMILY),
+    ("missed_frontiers_f01_f08", "F07", "strategies.rough_vol_variance_arb", SCOPE_FAMILY),
+    ("missed_frontiers_f01_f08", "F07", "strategies.gamma_scalp_funding_arb", SCOPE_FAMILY),
+    ("missed_frontiers_f01_f08", "F02", "strategies.microstructure_alpha", SCOPE_FAMILY),
+    ("missed_frontiers_f01_f08", "F08", "strategies.intent_rfq_solver", SCOPE_FAMILY),
+    ("missed_frontiers_f01_f08", "F05", "strategies.peg_and_yield_arb", SCOPE_FAMILY),
+    ("missed_frontiers_f01_f08", "F06", "strategies.event_structural_alpha", SCOPE_FAMILY),
+    ("missed_frontiers_f01_f08", "F04", "strategies.hip3_weekend_gap_arb", SCOPE_FAMILY),
+    ("missed_frontiers_f01_f08", "F01", "strategies.cross_venue_arb", SCOPE_FAMILY),
+    ("hl_kalman_statarb", "_", "strategies.kalman_ecosystem_pairs_alpha", SCOPE_FAMILY),
+    ("p14_hl_maker_residual", "_", "strategies.kalman_ecosystem_pairs_alpha", SCOPE_FAMILY),
+    ("mt5_demo_desk", "session_desk", "sessions.session_desk", SCOPE_FAMILY),
+    ("atomic_flash_loan_engine", "_", "strategies.flashloan_master_engine", SCOPE_FAMILY),
+    ("atomic_flash_loan_engine", "FL01_MULTI_DEX_ATOMIC_ARB", "strategies.flashloan_arb", SCOPE_FAMILY),
+    ("atomic_flash_loan_engine", "FL02_ATOMIC_FLASH_LIQUIDATION_AND_PRELIQ", "strategies.defi_liquidation_keeper", SCOPE_FAMILY),
+    ("atomic_flash_loan_engine", "SOLANA", "strategies.solana_atomic_arb", SCOPE_FAMILY),
+    ("liq_oracle_desk", "_", "liq_desk.cascade_and_radar", SCOPE_OWN),
+    ("liq_oracle_desk", "_", "strategies.liquidation_cascade", SCOPE_FAMILY),
+    ("meme_shield_desk", "_", "meme_desk.sniper_engine", SCOPE_OWN),
+    ("meme_shield_desk", "_", "meme_desk.copy_grad_rot", SCOPE_OWN),
+    ("meme_m7_m10_expansion", "_", "meme_desk.m7_m10_expansion_engine", SCOPE_OWN),
+    ("prediction_weather_live_edge", "_", "strategies.prediction_market_arb", SCOPE_FAMILY),
+    ("detective_file_h1_h16", "H11", "strategies.index_rebalance_xyz", SCOPE_FAMILY),
+    ("p02_intraday_1h_grid", "_", "alpha.intraday_breadth_engine", SCOPE_FAMILY),
+    ("p05_unified_event_book", "_", "strategies.event_structural_alpha", SCOPE_FAMILY),
+    ("g1_g3_ground_truth_live", "_", "ground_truth.g1_g3_public_recorders", SCOPE_OWN),
+    ("g1_g3_ground_truth_live", "_", "ground_truth.thermal_and_onchain", SCOPE_FAMILY),
+)
+
+# live-marked edge book family vector -> registry modules of the same signal family (a re-implementation inside
+# apex/fund/live_edge_paper_trader.py, so the tape is family evidence, never the module's own code path)
+LIVE_EDGE_FAMILY_TO_REGISTRY: Mapping[str, Tuple[str, ...]] = {
+    "LIQUIDATION_REBOUND": ("alpha.liquidation_cascade_rebound",),
+    "HL_ORACLE_MARK_MEANREV": ("strategies.oracle_index_mark_arb",),
+    "SOLANA_DEX_ATOMIC_ARB": ("strategies.solana_atomic_arb",),
+    "HYPEREVM_ATOMIC_FLASH_ARB": ("strategies.flashloan_arb",),
+    "KALMAN_ECOSYSTEM_PAIRS": ("strategies.kalman_ecosystem_pairs_alpha",),
+    "INTRADAY_BREADTH_THRUST": ("alpha.intraday_breadth_engine",),
+    "VOL_TAIL_OVERLAY": ("strategies.vol_tail_overlay",),
+    "POLYMARKET_EVENT_ALPHA": ("strategies.prediction_market_arb",),
+    "CROSS_VENUE_FUNDING_ARB": ("strategies.cross_venue_arb",),
+    "OI_CROWDING_SQUEEZE": ("strategies.hlp_liquidation_oi_flow_alpha",),
+    "VOL_DISPERSION_RV": ("strategies.vol_dispersion_rv",),
+}
+
+# a live read-only scanner that runs a registry module's own code (hyperlend_liquidation_indexer sizes every
+# liquidation through defi_liquidation_keeper)
+PAPER_SCANNER_TO_REGISTRY: Mapping[str, Tuple[str, ...]] = {"hyperlend_keeper": ("strategies.defi_liquidation_keeper",)}
+
+# modules with no on-disk evidence whose faithful test needs a feed this host does not record (named honestly)
+AWAITING_EXTERNAL_FEEDS: Mapping[str, str] = {
+    "alpha.basis_term_structure_alpha": "a dated-futures term-structure history from a venue this host does not reach",
+    "strategies.basis_term_structure": "a dated-futures term-structure history from a venue this host does not reach",
+    "strategies.vol_tail_overlay": "an option-chain history; the zero-key Deribit chain recorder is still accumulating",
+    "micro.hawkes_contagion_engine": "a tick-level trade tape with an L2 fill model for shock clusters",
+    "alpha.lst_peg_yield_arb": "on-chain LST pool depth and redemption-queue history",
+    "micro.maker_rebate_queue_engine": "L2 queue-position history with own maker fills",
+    "micro.mm": "L2 book history with own maker fills and adverse-selection marks",
+    "micro.orderbook_microprice_alpha": "L2 order-book history at sub-second resolution",
+    "strategies.clmm_active_lp_engine": "on-chain concentrated-liquidity pool tick and fee history",
+    "strategies.index_rebalance_xyz": "a public index-rebalance announcement feed (detective hole H11 is awaiting public input)",
+    "strategies.twap_metaorder": "a Hyperliquid public TWAP stream history; the TWAP lifecycle recorder is still accumulating",
+    "strategies.whale_vault_flow_alpha": "on-chain vault deposit and withdrawal flow history",
+    "strategies.implied_funding_swap_arb": "funding-swap and rate quotes from a venue this host does not reach",
+    "strategies.synthetic_parity_arb": "an option-chain and borrow-rate history for put-call parity",
+    "strategies.execution_revival_challenger": "HIP-3 twin order-book history to replay its frozen execution arms",
+    "meme_desk.m7_m10_expansion_engine": "live launchpad, listing and wallet-label feeds (the sealed snapshot lists them as pending)",
+    "ground_truth.g1_g3_public_recorders": "its own G1 thermal and G3 grid-queue public recordings, which are still accumulating",
+}
+_NOT_YET_NEEDS: Mapping[str, str] = {
+    "alpha.intraday_breadth_engine": "the registered P02 grid over the local 30-coin 1h lake, which has not been run",
+}
+
+
+def _safe_note(value: Any, max_len: int = 220) -> str:
+    """ASCII one-line text that also passes the viewer-safety audit, else empty (fail closed)."""
+    text = _text(value, "", max_len).replace("0x", "0 x")
+    if not text or find_viewer_safety_violations({"note": text}):
+        return ""
+    return text
+
+
+def _num_str(value: Any, quantum: Decimal = Q4) -> Optional[str]:
+    v = _dec(value)
+    return _s(v, quantum) if v is not None else None
+
+
+def _counters(node: Any, *, keys: Optional[Sequence[str]] = None, limit: int = MAX_COUNTERS) -> Dict[str, Any]:
+    """Allowlisted scalar counters: ints and booleans stay, decimals become quantized strings, text is dropped."""
+    out: Dict[str, Any] = {}
+    if not isinstance(node, Mapping):
+        return out
+    names = list(keys) if keys is not None else sorted(str(k) for k in node.keys())
+    for name in names:
+        if len(out) >= limit:
+            break
+        if not _KEY_RE.match(name) or name not in node:
+            continue
+        val = node[name]
+        if isinstance(val, bool) or (isinstance(val, int) and not isinstance(val, bool)):
+            item: Any = val
+        else:
+            dv = _dec(val) if isinstance(val, (Decimal, str)) else None
+            if dv is None:
+                continue
+            item = _s(dv, Q2)
+        if not find_viewer_safety_violations({name: item}):
+            out[name] = item
+    return out
+
+
+def _record(*, evidence_class: str, real_data: bool, edge_status: Any = None, oos: Any = None, full: Any = None,
+            max_dd: Any = None, causal: Any = None, title: Any = None, headline: Any = None,
+            counters: Optional[Dict[str, Any]] = None, data_origin: Any = None) -> Dict[str, Any]:
+    return {
+        "evidence_class": evidence_class, "real_data_backtested": bool(real_data),
+        "edge_status": _label(edge_status, "") or None if edge_status is not None else None,
+        "oos_net_sharpe": _num_str(oos), "full_sharpe": _num_str(full), "max_dd_pct": _num_str(max_dd, Q2),
+        "causal_proof_passed": causal if isinstance(causal, bool) else None,
+        "title": _safe_note(title, 120) or None, "headline": _safe_note(headline, 220) or None,
+        "counters": counters or {}, "data_origin": _label(data_origin, "") or None if data_origin is not None else None,
+        "sharpe_basis": "OUT_OF_SAMPLE_NET" if _num_str(oos) is not None else ("FULL_SAMPLE" if _num_str(full) is not None else None),
+    }
+
+
+def _generic_record(obj: Mapping[str, Any]) -> Dict[str, Any]:
+    summ = obj.get("summary") if isinstance(obj.get("summary"), Mapping) else {}
+    verdict = obj.get("verdict") if isinstance(obj.get("verdict"), Mapping) else {}
+    rdb = summ.get("real_data_backtested")
+    rdc = summ.get("real_data_backtested_count")
+    real = rdb is True or (isinstance(rdc, int) and not isinstance(rdc, bool) and rdc > 0)
+    causal = summ.get("causal_proof_passed")
+    if not isinstance(causal, bool):
+        cpp = summ.get("causal_proofs_passed")
+        causal = (cpp > 0) if isinstance(cpp, int) and not isinstance(cpp, bool) else None
+    edge = summ.get("edge_status") if summ.get("edge_status") is not None else verdict.get("edge_status")
+    oos = verdict.get("oos_net_sharpe") if verdict.get("oos_net_sharpe") is not None else summ.get("oos_net_sharpe")
+    return _record(evidence_class=EC_REAL_BACKTEST if real else EC_MODEL, real_data=real, edge_status=edge, oos=oos,
+                   causal=causal, headline=summ.get("honest_headline"), counters=_counters(summ),
+                   data_origin=obj.get("data_origin"))
+
+
+def _extract_frontiers(obj: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    out = {"_": _generic_record(obj)}
+    for rec in obj.get("frontiers") or []:
+        if not isinstance(rec, Mapping) or not _LABEL_RE.match(str(rec.get("frontier_id") or "")):
+            continue
+        verdict = rec.get("verdict") if isinstance(rec.get("verdict"), Mapping) else {}
+        real = rec.get("real_data_backtested") is True
+        ec = _label(rec.get("evidence_class"), EC_MODEL)
+        out[str(rec["frontier_id"])] = _record(
+            evidence_class=EC_REAL_BACKTEST if real else ec, real_data=real, edge_status=verdict.get("edge_status"),
+            oos=verdict.get("oos_net_sharpe"), causal=rec.get("causal_proof_passed"), title=rec.get("title"),
+            counters={"premise_tested": rec.get("real_data_premise_tested") is True, "built": rec.get("built") is True},
+            data_origin="LOCAL_REAL_DATA" if real else None)
+    return out
+
+
+def _extract_kalman(obj: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    base = _generic_record(obj)
+    basket = _get(obj, "study", "basket") or {}
+    full = _get(basket, "full_dev") or {}
+    oos = _get(basket, "out_of_sample") or {}
+    base.update({
+        "sharpe_basis": "OUT_OF_SAMPLE_NET" if isinstance(oos, Mapping) and _num_str(oos.get("sharpe")) is not None else None,
+        "oos_net_sharpe": _num_str(oos.get("sharpe")) if isinstance(oos, Mapping) else None,
+        "full_sharpe": _num_str(full.get("sharpe")) if isinstance(full, Mapping) else None,
+        "max_dd_pct": _num_str(full.get("max_drawdown_pct"), Q2) if isinstance(full, Mapping) else None,
+    })
+    base["counters"] = _counters(obj.get("summary"), keys=("pairs_accepted", "pairs_rejected", "total_trades", "candidates_total"))
+    return {"_": base}
+
+
+def _extract_mt5(obj: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    sd = obj.get("session_desk") if isinstance(obj.get("session_desk"), Mapping) else {}
+    base = sd.get("base") if isinstance(sd.get("base"), Mapping) else {}
+    variants: Dict[str, Any] = {}
+    for name in ("s1_always_overnight", "s1_gated_overnight", "s2_tug_of_war"):
+        node = base.get(name)
+        if isinstance(node, Mapping) and _num_str(node.get("sharpe")) is not None:
+            variants[f"{name}_sharpe"] = _num_str(node.get("sharpe"))
+    best = max((_dec(v) for v in variants.values()), default=None)
+    status = _label(sd.get("status"), "")
+    real = bool(variants) and status.startswith("DEV_DIAGNOSTIC")
+    kind = _text(_get(obj, "data", "kind"), "", 80)
+    rec = _record(evidence_class=EC_REAL_PROXY if real else EC_MODEL, real_data=real, edge_status=None, full=best,
+                  headline=f"Session-desk diagnostic ({status.replace('_', ' ').lower() or 'status not stated'}) on {kind or 'unstated data'}; "
+                           f"promotion claim {_label(obj.get('promotion_claim'), 'NOT_STATED')}.",
+                  counters=variants, data_origin="LOCAL_ETF_DAILY_PROXY" if real else None)
+    if rec["full_sharpe"] is not None:
+        rec["sharpe_basis"] = "BEST_VARIANT_FULL_SAMPLE"
+    return {"_": _generic_record(obj), "session_desk": rec}
+
+
+def _extract_flash(obj: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    summ = obj.get("summary") if isinstance(obj.get("summary"), Mapping) else {}
+    top = _counters(summ.get("by_verdict"))
+    top.update(_counters(summ, keys=("decision_count", "internal_errors", "drift_hard_blocked", "illegitimate_edge_refusals")))
+    out = {"_": _record(evidence_class=EC_SHADOW, real_data=False, counters=top,
+                        headline="Atomic flash-loan kernel shadow decisions across EVM, HyperEVM, Solana and Sui; "
+                                 "every decision is a shadow verdict, none was broadcast.")}
+    for group in ("by_pattern", "by_chain_family"):
+        node = summ.get(group)
+        if isinstance(node, Mapping):
+            for sub, counts in node.items():
+                if isinstance(sub, str) and _LABEL_RE.match(sub):
+                    out[sub] = _record(evidence_class=EC_SHADOW, real_data=False, counters=_counters(counts),
+                                       title=sub.replace("_", " ").title())
+    return out
+
+
+def _extract_liq(obj: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    magnet = obj.get("o2_front_run_magnet") if isinstance(obj.get("o2_front_run_magnet"), Mapping) else {}
+    veto = obj.get("coupling_11_weekend_fade_veto") if isinstance(obj.get("coupling_11_weekend_fade_veto"), Mapping) else {}
+    vetoed = obj.get("o4_vetoed_tokens")
+    counters = {"o2_magnet_active": magnet.get("active") is True, "weekend_fade_veto": veto.get("veto") is True,
+                "o4_vetoed_tokens": len(vetoed) if isinstance(vetoed, (list, Mapping)) else 0,
+                "prohibits_price_pushing": obj.get("prohibits_price_pushing") is True}
+    return {"_": _record(evidence_class=EC_SHADOW, real_data=False, counters=counters,
+                         headline="Liquidation cascade and manipulation-radar shadow decision for one coin; the snapshot "
+                                  "states no data origin, so no real-data edge is claimed.")}
+
+
+def _extract_meme_shield(obj: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    summ = obj.get("summary") if isinstance(obj.get("summary"), Mapping) else {}
+    mods = summ.get("active_modules")
+    evals = obj.get("shield_evaluations")
+    counters = _counters(summ, keys=("clean_launches_passed", "factory_blacklist_count", "consecutive_losses", "killed"))
+    counters["active_modules"] = len(mods) if isinstance(mods, list) else 0
+    counters["shield_evaluations"] = len(evals) if isinstance(evals, list) else 0
+    counters["meme_desk_live_armed"] = obj.get("meme_desk_live_armed") is True
+    return {"_": _record(evidence_class=EC_SHADOW, real_data=False, counters=counters,
+                         headline="Meme desk recorder ran the shield, sniper and copy modules in shadow; the snapshot states "
+                                  "no data origin, so its paper SOL figure is not reported as P&L.")}
+
+
+def _extract_meme_m7(obj: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    rec = _generic_record(obj)
+    summ = obj.get("summary") if isinstance(obj.get("summary"), Mapping) else {}
+    pending = summ.get("pending_live_feeds_count")
+    if not rec["real_data_backtested"] and isinstance(pending, int) and not isinstance(pending, bool) and pending > 0:
+        rec["evidence_class"] = EC_AWAITING_FEEDS
+    rec["counters"] = _counters(summ, keys=("modules_built", "causal_proofs_passed", "negative_leaky_controls_caught",
+                                            "real_data_backtested_count", "pending_live_feeds_count",
+                                            "local_unlock_dev_events_found", "local_listing_notices_found"))
+    return {"_": rec}
+
+
+def _extract_detective(obj: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    out = {"_": _generic_record(obj)}
+    holes = obj.get("holes")
+    if isinstance(holes, Mapping):
+        for hid, hole in holes.items():
+            if not isinstance(hid, str) or not _LABEL_RE.match(hid) or not isinstance(hole, Mapping):
+                continue
+            status = _label(hole.get("status"), "NOT_STATED")
+            metrics = _get(hole, "research", "metrics")
+            awaiting = status == EC_AWAITING_INPUT or metrics is None
+            out[hid] = _record(evidence_class=EC_AWAITING_INPUT if awaiting else EC_MODEL, real_data=False,
+                               title=f"Detective hole {hid} ({status.replace('_', ' ').lower()})",
+                               counters={"research_registered": _label(_get(hole, "research", "status"), "") == "REGISTERED"})
+    return out
+
+
+_EXTRACTORS: Mapping[str, Callable[[Mapping[str, Any]], Dict[str, Dict[str, Any]]]] = {
+    "generic": lambda obj: {"_": _generic_record(obj)},
+    "frontiers": _extract_frontiers, "kalman": _extract_kalman, "mt5": _extract_mt5, "flash": _extract_flash,
+    "liq": _extract_liq, "meme_shield": _extract_meme_shield, "meme_m7": _extract_meme_m7, "detective": _extract_detective,
+}
+
+
+def _load_engine_snapshots(state_dir: Optional[Path], log: ArtifactLog) -> Dict[str, Dict[str, Any]]:
+    """Read every allowlisted Wave 26-46 engine snapshot; keep only schema-, posture- and seal-verified ones."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for spec in ENGINE_SNAPSHOT_SPECS:
+        obj, digest = _read_state_json(state_dir, spec.filename, log, keep_tokens=True, log_success=False)
+        if obj is None:
+            continue
+        schema = obj.get("schema")
+        schema_ok = (schema == spec.schema) if spec.schema else (
+            isinstance(schema, str) and schema.startswith("apex.") and bool(_LABEL_RE.match(schema)))
+        if not schema_ok or obj.get("paper_shadow_only") is not True or obj.get("live_order_capable") is not False:
+            log.add(spec.filename, "REFUSED_SCHEMA_OR_PAPER_POSTURE")
+            continue
+        if not _seal_ok(obj):
+            log.add(spec.filename, "REFUSED_SEAL_NOT_VERIFIED")
+            continue
+        try:
+            records = _EXTRACTORS[spec.kind](obj)
+        except (LedgerError, ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+            log.add(spec.filename, "REFUSED_UNPARSEABLE_FIELDS")
+            continue
+        log.add(spec.filename, "LOADED_SEAL_VERIFIED", digest)
+        out[spec.key] = {"spec": spec, "schema": _label(schema), "records": records}
+    return out
+
+
+def _snapshot_classify(rec: Mapping[str, Any]) -> Tuple[str, str]:
+    """(provenance, verdict) of one snapshot record. Unsoftened: a failing real-data verdict stays failing."""
+    if rec["evidence_class"] in _AWAITING_CLASSES:
+        return PROV_NONE, VERDICT_AWAITING
+    if rec["real_data_backtested"]:
+        status = rec.get("edge_status") or ""
+        if "FAIL" in status:
+            return PROV_PERSISTED, VERDICT_FAILS
+        if _PASS_RE.search(status):
+            return PROV_PERSISTED, VERDICT_PASSES
+        sharpe = _dec_or_none(rec.get("oos_net_sharpe"))
+        if sharpe is None:
+            sharpe = _dec_or_none(rec.get("full_sharpe"))
+        if sharpe is not None and sharpe > ZERO:
+            return PROV_PERSISTED, "PERSISTED_FULL_SAMPLE_POSITIVE_NOT_PROMOTABLE"
+        return PROV_PERSISTED, "PERSISTED_FULL_SAMPLE_NEGATIVE_OR_FLAT"
+    return PROV_SUBSYSTEM, VERDICT_MODEL
+
+
+def _apply_engine_snapshot(row: Dict[str, Any], link: Mapping[str, Any], *, primary: bool) -> Tuple[str, str]:
+    rec, spec, scope, sub = link["record"], link["spec"], link["scope"], link["sub"]
+    prov, verdict = _snapshot_classify(rec)
+    detail = {
+        "snapshot": spec.key, "artifact": spec.filename, "producer": spec.producer, "wave": spec.wave, "scope": scope,
+        "sub_record": None if sub == "_" else sub, "seal_verified": True, "is_realized_pnl": False,
+        "evidence_class": rec["evidence_class"], "edge_status": rec["edge_status"], "oos_net_sharpe": rec["oos_net_sharpe"],
+        "full_sharpe": rec["full_sharpe"], "max_dd_pct": rec["max_dd_pct"], "real_data_backtested": rec["real_data_backtested"],
+        "causal_proof_passed": rec["causal_proof_passed"], "counters": dict(rec["counters"]), "classified_as": verdict,
+        "sharpe_basis": rec.get("sharpe_basis"),
+    }
+    row["evidence_detail"].setdefault("engine_snapshots", []).append(detail)
+    if not primary:
+        return prov, verdict
+    own = scope == SCOPE_OWN
+    row["data_provenance"] = prov
+    row["performance_verdict"] = verdict
+    row["evaluation_fidelity"] = FID_OWN_SNAPSHOT if own else FID_FAMILY_SNAPSHOT
+    row["data_origin"] = rec.get("data_origin") or "STATE_SNAPSHOT_ORIGIN_NOT_STATED"
+    if prov == PROV_PERSISTED:
+        row["oos_sharpe"] = rec["oos_net_sharpe"]
+        row["max_dd_pct"] = rec["max_dd_pct"]
+    who = ("its own sealed engine snapshot" if own else
+           f"the sealed snapshot of the sibling {spec.producer} engine of the same family (not this module's own code path)")
+    where = spec.filename + ("" if sub == "_" else f" record {sub}")
+    title = f" ({rec['title']})" if rec.get("title") else ""
+    if prov == PROV_NONE:
+        note = f"Not measurable yet: {who} ({where}{title}) records no real-data backtest."
+    elif prov == PROV_PERSISTED:
+        sharpe = rec["oos_net_sharpe"] if rec["oos_net_sharpe"] is not None else rec["full_sharpe"]
+        basis = (rec.get("sharpe_basis") or "sharpe").replace("_", " ").lower()
+        status = (rec["edge_status"] or "no pre-registered bar stated").replace("_", " ").lower()
+        note = (f"Measured on real local data by {who} ({where}{title}): {basis} Sharpe {_fmt(sharpe)}, verdict {status}. "
+                "Not promotable without its own registration, DSR and forward record; no P&L is claimed.")
+    else:
+        bits = _telemetry_phrase({"counters": rec["counters"]}, limit=5) if rec["counters"] else ""
+        note = (f"Measured by {who} ({where}{title}) as a model, premise test or shadow decision run"
+                f"{': ' + bits if bits else ''}. No edge, Sharpe or P&L is claimed from it.")
+    if rec.get("headline") and prov != PROV_PERSISTED:
+        note += " " + rec["headline"]
+    row["plain_english_perf_note"] = note
+    return prov, verdict
+
+
+def _family_card(entry: Mapping[str, Any], book_as_of: str) -> Optional[Dict[str, Any]]:
+    fam = _label(entry.get("family"), "")
+    pnl = _dec(entry.get("net_pnl_usd"))
+    if not fam or pnl is None:
+        return None
+    oc, cc = entry.get("open_count"), entry.get("closed_count")
+    return {
+        "family": fam, "net_paper_pnl_usd": _s(pnl, Q2), "funding_usd": _num_str(entry.get("funding_usd"), Q2),
+        "open_count": oc if isinstance(oc, int) and not isinstance(oc, bool) else None,
+        "closed_count": cc if isinstance(cc, int) and not isinstance(cc, bool) else None,
+        "open_notional_usd": _num_str(entry.get("open_notional_usd"), Q2),
+        "bandit_scale": _num_str(entry.get("bandit_scale"), Q2), "promotion_status": _label(entry.get("promotion_status"), "NOT_STATED"),
+        "book": "live_edge_book", "book_as_of_utc": book_as_of, "is_real_money": False,
+    }
+
+
+def _apply_family_tape(row: Dict[str, Any], fam: Mapping[str, Any], *, primary: bool) -> None:
+    row["evidence_detail"]["live_edge_family"] = dict(fam)
+    if row["live_paper_pnl_usd"] is None:
+        row["live_paper_pnl_usd"] = fam["net_paper_pnl_usd"]
+    if not primary:
+        return
+    pnl = _dec(fam["net_paper_pnl_usd"]) or ZERO
+    if fam["promotion_status"] == "THROTTLED_BLEEDER":
+        verdict = VERDICT_BLEEDER
+    else:
+        verdict = "LIVE_PAPER_POSITIVE" if pnl > ZERO else ("LIVE_PAPER_NEGATIVE" if pnl < ZERO else "LIVE_PAPER_FLAT")
+    row.update({"data_provenance": PROV_PAPER, "performance_verdict": verdict, "evaluation_fidelity": FID_FAMILY_TAPE,
+                "data_origin": "LIVE_PAPER_STATE"})
+    status = fam["promotion_status"].replace("_", " ").lower()
+    row["plain_english_perf_note"] = (
+        f"Forward paper tape of the {fam['family'].replace('_', ' ').lower()} vector in the live-marked edge book (a family "
+        f"re-implementation, not this module's own code path): {fam['closed_count'] or 0} closed and {fam['open_count'] or 0} open, "
+        f"net paper P&L {_fmt(fam['net_paper_pnl_usd'])} USD, bandit status {status}. Paper money only; no Sharpe is claimed "
+        "from a days-long tape.")
+    if verdict == VERDICT_BLEEDER:
+        row["plain_english_perf_note"] += " The bandit has paused new entries for this family (auto-blocked bleeder)."
+
+
+# ----------------------------------------------------------------------------- live paper-book telemetry
+
+PAPER_TELEMETRY_SPECS: Mapping[str, Tuple[str, str]] = {
+    "live_edge_book": ("paper/live_edge_book/book_state.json", "live_edge"),
+    "hyperlend_keeper": ("paper/hyperlend_keeper/latest.json", "counts"),
+    "solana_jito_extractor": ("paper/solana_jito_extractor/latest.json", "counts"),
+    "onchain_mev": ("paper/onchain_mev/latest.json", "counts"),
+    "bubblemap_alpha": ("paper/bubblemap_alpha/latest.json", "counts"),
+    "edge_scanner": ("paper/edge_scanner/latest.json", "counts"),
+    "xarb_engine": ("paper/xarb_engine/latest.json", "summary"),
+    "max_profit_blueprint": ("paper/max_profit_blueprint/latest.json", "summary"),
+    "master_all_stacks": ("paper/master_all_stacks/latest.json", "master"),
+    "multi_venue_router": ("paper/multi_venue_router/latest_plan.json", "router"),
+    "mev_measured": ("paper/mev_measured/sessions.json", "mev_sessions"),
+    "mev_bot": ("paper/mev_bot/deploy_preflight.json", "mev_preflight"),
+    "morpho_keeper": ("paper/morpho_keeper/positions_cache.run5.json", "morpho_cache"),
+    "ground_truth_flows": ("paper/ground_truth_flows.json", "summary"),
+}
+_ROLE_OVERRIDES: Mapping[str, str] = {
+    "master_all_stacks": "master all-stacks aggregator", "multi_venue_router": "multi-venue router planner",
+    "ground_truth_flows": "scheduled ground-truth flow recorder", "edge_scanner": "read-only public scanner",
+}
+INFRA_PAPER_BOOKS: frozenset[str] = frozenset({"hygiene_audit"})
+_MASTER_KEYS = ("engines_active", "engines_total", "live_edge_signals_count", "router_tickets_count",
+                "router_planned_notional_usd", "router_venues_active", "prop_lab_tickets_count")
+_ROUTER_KEYS = ("tickets_count", "venues_active", "total_planned_notional_usd", "rejected_count", "total_est_execution_cost_usd")
+_LIVE_EDGE_KEYS = ("nav_usd", "net_pnl_usd", "return_pct", "starting_capital_usd", "extracted_profit_vault_usd",
+                   "realized_pnl_usd", "unrealized_pnl_usd", "accrued_funding_usd", "total_fees_usd", "fills_total",
+                   "closed_trades_count", "open_positions_count", "win_rate_pct", "active_families_count", "ticks")
+
+
+def _paper_posture_ok(obj: Mapping[str, Any]) -> bool:
+    if "live_order_capable" in obj and obj.get("live_order_capable") is not False:
+        return False
+    mode = obj.get("execution_mode")
+    return mode is None or mode == EXECUTION_MODE
+
+
+def _extract_paper_telemetry(kind: str, obj: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    if kind == "counts":
+        counters = _counters(obj.get("counts"))
+    elif kind == "summary":
+        counters = _counters(obj.get("summary"))
+    elif kind == "master":
+        counters = _counters(obj, keys=_MASTER_KEYS)
+    elif kind == "router":
+        counters = _counters(obj, keys=_ROUTER_KEYS)
+    elif kind == "live_edge":
+        counters = _counters(obj, keys=_LIVE_EDGE_KEYS, limit=len(_LIVE_EDGE_KEYS))
+    elif kind == "mev_sessions":
+        sessions = [s for s in obj.get("sessions") or [] if isinstance(s, Mapping)]
+        if not sessions:
+            return None
+        total = sum((_dec(s.get("would_capture_usd")) or ZERO for s in sessions), ZERO)
+        counters = {"sessions": len(sessions),
+                    "scans_ok": sum(s.get("scans_ok") for s in sessions if isinstance(s.get("scans_ok"), int)),
+                    "hurdle_beat_scans": sum(s.get("hurdle_beat_scans") for s in sessions if isinstance(s.get("hurdle_beat_scans"), int)),
+                    "executed": sum(s.get("executed") for s in sessions if isinstance(s.get("executed"), int)),
+                    "would_capture_usd": _s(total, Q2), "any_session_armed": any(s.get("armed") is True for s in sessions)}
+    elif kind == "mev_preflight":
+        if obj.get("liveBroadcast") is not False:
+            return None
+        wl = obj.get("verifiedWhitelist")
+        counters = {"artifact_compiled": obj.get("artifactCompiled") is True,
+                    "launch_lock_verified": obj.get("launchLockVerified") is True,
+                    "all_targets_have_bytecode": obj.get("allTargetsHaveBytecode") is True,
+                    "whitelisted_targets": len(wl) if isinstance(wl, list) else 0, "live_broadcast": False}
+    elif kind == "morpho_cache":
+        markets, known = obj.get("markets"), obj.get("known")
+        counters = {"markets_cached": len(markets) if isinstance(markets, (list, Mapping)) else 0,
+                    "positions_known": len(known) if isinstance(known, (list, Mapping)) else 0}
+    else:
+        return None
+    if not counters:
+        return None
+    tele: Dict[str, Any] = {"kind": kind, "counters": counters,
+                            "engine_role": _label(obj.get("engine_role"), "") or None,
+                            "provenance_tier": _label(obj.get("provenance_tier"), "") or None,
+                            "as_of_utc": _label(obj.get("as_of_utc") or obj.get("updated_utc") or obj.get("asOfUtc"), "unknown")}
+    if kind == "live_edge":
+        fams = [c for c in (_family_card(e, tele["as_of_utc"]) for e in obj.get("by_family") or [] if isinstance(e, Mapping)) if c]
+        tele["by_family"] = fams
+    return tele
+
+
+def _load_paper_telemetry(state_dir: Optional[Path], book_names: Sequence[str], log: ArtifactLog) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for name in book_names:
+        spec = PAPER_TELEMETRY_SPECS.get(name)
+        if spec is None:
+            continue
+        rel, kind = spec
+        obj, _digest = _read_state_json(state_dir, rel, log, log_name=rel)
+        if obj is None or not _paper_posture_ok(obj):
+            continue
+        try:
+            tele = _extract_paper_telemetry(kind, obj)
+        except (LedgerError, ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+            tele = None
+        if tele is not None:
+            out[name] = tele
+    return out
+
+
+def _telemetry_phrase(tele: Mapping[str, Any], limit: int = 6) -> str:
+    items = [(k, v) for k, v in tele["counters"].items() if not isinstance(v, bool)][:limit]
+    flags = [k.replace("_", " ") for k, v in tele["counters"].items() if v is True][:3]
+    text = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in items)
+    if flags:
+        text += ("; " if text else "") + ", ".join(flags)
+    return text or "telemetry present"
+
+
+def _paper_row(card: Mapping[str, Any], telemetry: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     name = _label(card.get("book_name"), "unnamed_book")
     pnl, ret = _dec(card.get("pnl_usd")), _dec(card.get("return_pct"))
     bucket = _label(card.get("bucket"))
     if pnl is None:
-        verdict = "LIVE_PAPER_NO_PNL_REPORTED"
+        verdict = VERDICT_NO_PNL
     elif pnl > ZERO:
         verdict = "LIVE_PAPER_POSITIVE"
     elif pnl < ZERO:
         verdict = "LIVE_PAPER_NEGATIVE"
     else:
         verdict = "LIVE_PAPER_FLAT"
+    base_note = _text(card.get("plain_english_status"), "Paper book status unavailable.")
     row = {
         "strategy_id": f"paper_book.{name}", "human_name": _text(card.get("human_title"), name, 96),
         "desk": "PAPER_FLEET", "desk_name": "Live paper-book fleet", "category": CAT_PAPER,
@@ -2001,14 +2736,48 @@ def _paper_row(card: Mapping[str, Any]) -> Dict[str, Any]:
         "sharpe_delta": None, "oos_sharpe": None, "ann_return_pct": None, "max_dd_pct": None, "win_rate_pct": None,
         "profit_factor": None, "trade_count": None, "dsr": None, "pbo": None,
         "live_paper_pnl_usd": _s(pnl, Q2), "live_paper_return_pct": _s(ret, Q2), "performance_verdict": verdict,
-        "plain_english_perf_note": _text(card.get("plain_english_status"), "Paper book status unavailable.")
-        + " Paper money only; no Sharpe is claimed from a short forward tape.",
+        "plain_english_perf_note": base_note + " Paper money only; no Sharpe is claimed from a short forward tape.",
         "module_path": None, "evaluation_fidelity": "LIVE_FORWARD_PAPER_TAPE", "data_origin": "LIVE_PAPER_STATE",
         "closed_reason": None, "evidence_sources": [PROV_PAPER], "evidence_detail": {
             "equity_usd": _s(_dec(card.get("equity_usd")), Q2), "open_positions_count": card.get("open_positions_count")
             if isinstance(card.get("open_positions_count"), int) else None,
             "last_updated_utc": _label(card.get("last_updated_utc"), "unknown"), "is_real_money": False},
     }
+    if name in INFRA_PAPER_BOOKS and pnl is None:
+        row.update({"data_provenance": PROV_INFRA, "performance_verdict": VERDICT_INFRA,
+                    "evaluation_fidelity": "INFRA_AUDIT_SNAPSHOT_NOT_A_BOOK", "evidence_sources": [PROV_INFRA],
+                    "plain_english_perf_note": base_note + " This is an infrastructure audit snapshot kept beside the paper "
+                                                           "books, not a trading book; no performance is invented for it."})
+        return row
+    if telemetry is not None:
+        row["evidence_detail"]["telemetry"] = {k: v for k, v in telemetry.items() if k != "by_family"}
+        if telemetry.get("by_family") is not None:
+            row["evidence_detail"]["family_count"] = len(telemetry["by_family"])
+    if telemetry is not None and telemetry.get("kind") == "live_edge":
+        c = telemetry["counters"]
+        row["plain_english_perf_note"] = (
+            f"{base_note} Live-marked paper NAV {c.get('nav_usd', 'n/a')} USD from a {c.get('starting_capital_usd', 'n/a')} USD start "
+            f"(net {_fmt(c.get('net_pnl_usd'))} USD, {_fmt(c.get('return_pct'))}%), extracted profit vault "
+            f"{c.get('extracted_profit_vault_usd', 'n/a')} USD (30% of each positive harvest), {c.get('fills_total', 'n/a')} fills, "
+            f"win rate {c.get('win_rate_pct', 'n/a')}%, {c.get('active_families_count', 'n/a')} active families. "
+            "Paper money only; no Sharpe is claimed from a short forward tape.")
+    elif pnl is None and telemetry is not None:
+        role = _ROLE_OVERRIDES.get(name) or (telemetry.get("engine_role") or "read-only scanner").replace("_", " ").lower()
+        phrase = _telemetry_phrase(telemetry)
+        if bucket in ("ACTIVE_LIVE_TICKING", "PAUSED_OR_SCHEDULED"):
+            row["performance_verdict"] = VERDICT_SCANNER
+            row["evaluation_fidelity"] = FID_SCANNER
+            row["plain_english_perf_note"] = (
+                f"{base_note} Live {role} telemetry: {phrase}. It scans, sizes or stages and keeps no paper P&L ledger, "
+                "so no P&L or Sharpe is shown; any dollar figure here is a scan or plan estimate, not realized.")
+        else:
+            row["performance_verdict"] = VERDICT_ARCHIVED_RUN
+            row["evaluation_fidelity"] = "ARCHIVED_SHADOW_RUN_TELEMETRY"
+            row["plain_english_perf_note"] = (
+                f"{base_note} Archived shadow or dry run telemetry: {phrase}. It never traded paper money, so no P&L is shown.")
+    elif pnl is None and bucket == "UNINITIALIZED_OR_CORRUPT":
+        row["performance_verdict"] = VERDICT_UNINIT
+        row["plain_english_perf_note"] = base_note + " No telemetry has been written yet, so nothing is measured."
     return row
 
 
@@ -2020,8 +2789,31 @@ def _build_rows(
     registry: Sequence[Mapping[str, Any]], *, computed: Mapping[str, SleeveRun], dates: Sequence[str], prov: str,
     origin: str, lab: Mapping[str, Mapping[str, Any]], persisted: Optional[Mapping[str, Any]],
     edges: Optional[Mapping[str, Any]], paper_cards: Sequence[Mapping[str, Any]],
+    snapshots: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    families: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    scanners: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    companions: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     is_dates, oos_dates = _wf_split(dates)
+    snap_by_reg: Dict[str, List[Dict[str, Any]]] = {}
+    for skey, sub, rid, scope in SNAPSHOT_TO_REGISTRY:
+        snap = (snapshots or {}).get(skey)
+        rec = snap["records"].get(sub) if snap is not None else None
+        if rec is not None:
+            snap_by_reg.setdefault(rid, []).append({"record": rec, "spec": snap["spec"], "scope": scope, "sub": sub})
+    fam_by_reg: Dict[str, Mapping[str, Any]] = {}
+    for fname, rids in LIVE_EDGE_FAMILY_TO_REGISTRY.items():
+        fam = (families or {}).get(fname)
+        if fam is not None:
+            for rid in rids:
+                fam_by_reg.setdefault(rid, fam)
+    scan_by_reg: Dict[str, Tuple[str, Mapping[str, Any]]] = {}
+    for book, rids in PAPER_SCANNER_TO_REGISTRY.items():
+        tele = (scanners or {}).get(book)
+        if tele is not None:
+            for rid in rids:
+                scan_by_reg.setdefault(rid, (book, tele))
+    companions = companions or {}
     comp_by_reg: Dict[str, SleeveRun] = {}
     for run in computed.values():
         for rid in run.spec.registry_ids:
@@ -2094,19 +2886,76 @@ def _build_rows(
             row["live_paper_return_pct"] = _s(_dec(card.get("return_pct")), Q2)
             row["evidence_detail"]["live_paper_book"] = _label(card.get("book_name"))
             sources.append(PROV_PAPER)
+        if not retired:
+            # Wave 46-B evidence order: real-data engine snapshot > live family paper tape > live scanner running
+            # the module's own code > model / premise / shadow snapshot (an "awaiting" record only names the gap)
+            links = snap_by_reg.get(rid, [])
+            real_links = [lk for lk in links if lk["record"]["real_data_backtested"]]
+            other_links = [lk for lk in links if not lk["record"]["real_data_backtested"]]
+            for lk in real_links:
+                s_prov, _v = _apply_engine_snapshot(row, lk, primary=not primary_set)
+                primary_set = True
+                sources.append(s_prov)
+            if rid in fam_by_reg:
+                _apply_family_tape(row, fam_by_reg[rid], primary=not primary_set)
+                primary_set = True
+                sources.append(PROV_PAPER)
+            if rid in scan_by_reg:
+                book, tele = scan_by_reg[rid]
+                row["evidence_detail"]["live_scanner"] = {"book": book, "counters": dict(tele["counters"]),
+                                                          "engine_role": tele.get("engine_role"), "is_realized_pnl": False}
+                if not primary_set:
+                    row.update({"data_provenance": PROV_PAPER, "performance_verdict": VERDICT_SCANNER,
+                                "evaluation_fidelity": FID_SCANNER, "data_origin": "LIVE_PAPER_STATE"})
+                    row["plain_english_perf_note"] = (
+                        f"The live read-only {book.replace('_', ' ')} scanner runs this module's own sizing code on public "
+                        f"on-chain data: {_telemetry_phrase(tele)}. It stages, it does not trade, so no P&L or Sharpe is shown.")
+                    primary_set = True
+                sources.append(PROV_PAPER)
+            for lk in other_links:
+                s_prov, _v = _apply_engine_snapshot(row, lk, primary=not primary_set)
+                if s_prov != PROV_NONE:
+                    sources.append(s_prov)
+                primary_set = True
         if not primary_set:
             needs = _NEEDS_BY_DESK.get(entry["desk"], "data not available in local daily bars")
-            if retired:
-                row["performance_verdict"] = "ARCHIVED_NO_RESCORE_RECORDED_FAILURE_STANDS"
+            reason = entry.get("closed_reason") or "see registry"
+            if retired and rid in companions:
+                core = companions[rid]["linked_core_engine"]
+                core_lab = lab.get(core, {})
+                core_verdict = core_lab.get("lab_verdict") or "NOT_LOADED"
+                row.update({"performance_verdict": VERDICT_ARCHIVED, "data_provenance": PROV_RETIRED,
+                            "evaluation_fidelity": "RESURRECTION_LAB_COMPANION_HARNESS"})
+                row["evidence_detail"]["retired_resurrection_lab"] = {
+                    "companion_of": core, "evaluation_role": companions[rid]["evaluation_role"], "core_lab_verdict": core_verdict}
+                row["plain_english_perf_note"] = (
+                    f"Archived companion harness ({companions[rid]['evaluation_role'].replace('_', ' ').lower()}) of {core}. "
+                    f"The resurrection lab re-scored the core engine (verdict {core_verdict.replace('_', ' ').lower()}); this "
+                    f"harness has no standalone P&L, so no number is shown. Recorded reason: {reason}")
+                sources.append(PROV_RETIRED)
+            elif retired:
+                row["performance_verdict"] = VERDICT_ARCHIVED
+                row["data_provenance"] = PROV_ARCHIVED
                 row["plain_english_perf_note"] = (
                     "Archived after a recorded failed study; not re-scored here (no resurrection-lab result and no "
-                    f"daily-bar evaluator). Honest blank, not a zero. Recorded reason: {entry.get('closed_reason') or 'see registry'}.")
+                    f"daily-bar evaluator). Honest blank, not a zero. Recorded reason: {reason}.")
+                sources.append(PROV_ARCHIVED)
+            elif rid in AWAITING_EXTERNAL_FEEDS:
+                row["performance_verdict"] = VERDICT_AWAITING
+                row["plain_english_perf_note"] = (
+                    f"Built, awaiting external data. A faithful test needs {AWAITING_EXTERNAL_FEEDS[rid]}; a daily-bar "
+                    "stand-in would not be this strategy, so no number is shown.")
             else:
                 row["plain_english_perf_note"] = (
-                    f"Not yet backtested in this ledger. A faithful test needs {needs}; a daily-bar stand-in "
-                    "would not be this strategy, so no number is shown.")
-        if retired and primary_set and row["performance_verdict"] != "ARCHIVED_NO_RESCORE_RECORDED_FAILURE_STANDS":
+                    f"Not yet backtested in this ledger. A faithful test needs {_NOT_YET_NEEDS.get(rid, needs)}; a daily-bar "
+                    "stand-in would not be this strategy, so no number is shown.")
+        if retired and primary_set and row["performance_verdict"] != VERDICT_ARCHIVED:
             row["plain_english_perf_note"] += f" Archived reason on record: {entry.get('closed_reason') or 'see registry'}."
+        if row["data_provenance"] == PROV_NONE and row["performance_verdict"] == VERDICT_AWAITING and rid in AWAITING_EXTERNAL_FEEDS:
+            row["evidence_detail"]["awaiting_feed"] = AWAITING_EXTERNAL_FEEDS[rid]
+            if AWAITING_EXTERNAL_FEEDS[rid] not in row["plain_english_perf_note"]:
+                row["plain_english_perf_note"] = (f"Built, awaiting external data: a faithful test needs {AWAITING_EXTERNAL_FEEDS[rid]}. "
+                                                  + row["plain_english_perf_note"])
         row["evidence_sources"] = sources or [PROV_NONE]
         rows.append(row)
     return rows
@@ -2262,6 +3111,56 @@ ASSUMPTIONS: Tuple[str, ...] = (
 )
 
 
+def _engine_snapshot_evidence(snaps: Mapping[str, Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """One viewer-safe line per allowlisted engine snapshot (loaded and seal-verified, or absent)."""
+    out: List[Dict[str, Any]] = []
+    linked: Dict[str, List[str]] = {}
+    for skey, _sub, rid, _scope in SNAPSHOT_TO_REGISTRY:
+        linked.setdefault(skey, [])
+        if rid not in linked[skey]:
+            linked[skey].append(rid)
+    for spec in ENGINE_SNAPSHOT_SPECS:
+        snap = snaps.get(spec.key)
+        head = snap["records"].get("_") if snap is not None else None
+        out.append({
+            "snapshot": spec.key, "artifact": spec.filename, "producer": spec.producer, "wave": spec.wave,
+            "status": "LOADED_SEAL_VERIFIED" if snap is not None else "NOT_LOADED_SEE_SOURCE_ARTIFACTS",
+            "schema": snap["schema"] if snap is not None else spec.schema,
+            "record_count": len(snap["records"]) if snap is not None else 0,
+            "evidence_class": head["evidence_class"] if head else None,
+            "real_data_backtested": head["real_data_backtested"] if head else None,
+            "headline": head["headline"] if head else None,
+            "linked_registry_modules": linked.get(spec.key, []),
+        })
+    return out
+
+
+def _completeness_summary(rows: Sequence[Mapping[str, Any]], snaps: Mapping[str, Any],
+                          families: Mapping[str, Any]) -> Dict[str, Any]:
+    """Wave 46-B honesty counters for the Strategy tab (how many rows are still genuinely blank, and why)."""
+    def n(pred: Callable[[Mapping[str, Any]], bool]) -> int:
+        return sum(1 for r in rows if pred(r))
+
+    return {
+        "wave": COMPLETENESS_WAVE,
+        "not_yet_backtested_verdict_rows": n(lambda r: r["performance_verdict"] == VERDICT_NOT_YET),
+        "awaiting_external_venue_data_rows": n(lambda r: r["performance_verdict"] == VERDICT_AWAITING),
+        "retired_rows": n(lambda r: r["category"] == CAT_RETIRED),
+        "retired_rows_labelled_not_yet_backtested": n(
+            lambda r: r["category"] == CAT_RETIRED and (r["performance_verdict"] == VERDICT_NOT_YET or r["data_provenance"] == PROV_NONE)),
+        "retired_rows_rescored_by_lab": n(lambda r: str(r["performance_verdict"]).startswith("RETIRED_LAB_")),
+        "paper_rows_no_pnl_reported": n(lambda r: r["performance_verdict"] == VERDICT_NO_PNL),
+        "paper_rows_live_scanner_telemetry": n(lambda r: r["category"] == CAT_PAPER and r["performance_verdict"] == VERDICT_SCANNER),
+        "rows_with_engine_snapshot_evidence": n(lambda r: bool(r["evidence_detail"].get("engine_snapshots"))),
+        "rows_primary_engine_snapshot": n(lambda r: r["evaluation_fidelity"] in (FID_OWN_SNAPSHOT, FID_FAMILY_SNAPSHOT)),
+        "rows_primary_live_family_tape": n(lambda r: r["evaluation_fidelity"] == FID_FAMILY_TAPE),
+        "engine_snapshots_loaded": len(snaps),
+        "engine_snapshots_allowlisted": len(ENGINE_SNAPSHOT_SPECS),
+        "live_edge_families_loaded": len(families),
+        "note": "Counts only re-label evidence already on disk; no Sharpe or P&L is created by this layer.",
+    }
+
+
 def _summarize(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     by_cat: Dict[str, int] = {}
     by_prov: Dict[str, int] = {}
@@ -2352,6 +3251,8 @@ def build_strategy_performance_ledger_snapshot(
         grand = _load_grand_main(grand_blob)
         edges = _load_edge_matrix(edge_blob)
         lab, lab_skipped = _load_retired_lab(lab_blob, reg_ids)
+        companions = _load_retired_lab_companions(lab_blob, reg_ids)
+        engine_snaps = _load_engine_snapshots(state_for_artifacts, log)
         overlay = _load_collateral_overlay(frontier_blob)
         subsystem = _load_center_book_and_pod(frontier_blob, pod_blob)
         if edges is not None:
@@ -2370,6 +3271,9 @@ def build_strategy_performance_ledger_snapshot(
 
         paper_snap = build_paper_book_health_snapshot(state_path, now_utc=now_dt)  # PermissionError propagates (mainnet/testnet)
         paper_cards = [c for c in paper_snap.get("book_cards", []) if isinstance(c, Mapping)]
+        paper_tele = _load_paper_telemetry(
+            state_for_artifacts, sorted({_label(c.get("book_name"), "") for c in paper_cards} - {""}), log)
+        families = {f["family"]: f for f in (paper_tele.get("live_edge_book") or {}).get("by_family", [])}
 
         prov = PROV_CI if bundle.data_origin == ORIGIN_CI else PROV_REAL
         dates: List[str] = []
@@ -2394,9 +3298,10 @@ def build_strategy_performance_ledger_snapshot(
 
         rows = _build_rows(
             registry, computed=runs, dates=dates, prov=prov, origin=bundle.data_origin, lab=lab,
-            persisted=grand, edges=edges, paper_cards=paper_cards)
+            persisted=grand, edges=edges, paper_cards=paper_cards, snapshots=engine_snaps, families=families,
+            scanners=paper_tele, companions=companions)
         meta_rows = _meta_rows(meta, anchor)
-        paper_rows = [_paper_row(c) for c in paper_cards]
+        paper_rows = [_paper_row(c, paper_tele.get(_label(c.get("book_name"), ""))) for c in paper_cards]
         all_rows = meta_rows + rows + paper_rows
         ids = [r["strategy_id"] for r in all_rows]
         if len(set(ids)) != len(ids):
@@ -2437,6 +3342,8 @@ def build_strategy_performance_ledger_snapshot(
                             "status": "LOADED" if lab else "ABSENT_FALLBACK_COMPUTED_WHERE_POSSIBLE"},
             "source_artifacts": log.entries,
             "causality_proof": causality,
+            "engine_snapshot_evidence": _engine_snapshot_evidence(engine_snaps),
+            "completeness_summary": _completeness_summary(all_rows, engine_snaps, families),
             "strategy_rows": all_rows,
         }
         violations = find_viewer_safety_violations(snapshot)

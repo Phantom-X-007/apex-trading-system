@@ -3187,6 +3187,266 @@
   }
 
   /* ------------------------------------------------------------------ 10. Live Real-Time Edge Blotter + 10-Vector Table + Risk Oscilloscope */
+  /* ------------------------------------------------------------------ 10b. Wave 46-B Tomorrow Go-Live & Zero-Collateral Launch Readiness
+     Pure model + HTML. Reads `tomorrow_launch_manifest` when the payload carries one, otherwise derives every
+     field from data already on the owner payload (`live_edge_book.by_family`, `max_profit_blueprint.groups`,
+     `live_launch_hub.security_and_readiness`). Nothing is invented: an unreported field renders as
+     "not reported". Firewalled: the licensed APEX TERMINAL edition, viewers and non-owner sessions get a
+     neutral note with zero family, bot, rail or vault data. */
+  const LAUNCH_MOUNTS_46B = new WeakMap();
+  const LAUNCH_BADGES = Object.freeze({
+    ZERO_CAP: "LAUNCH READY (ZERO-CAP)",
+    ON_ACCOUNT: "LAUNCH READY (ON ACCOUNT)",
+    INCUBATING: "INCUBATING (SHADOW)",
+    BLEEDER: "AUTO-BLOCKED BLEEDER",
+  });
+  const LAUNCH_BADGE_SET = Object.freeze([LAUNCH_BADGES.ZERO_CAP, LAUNCH_BADGES.ON_ACCOUNT, LAUNCH_BADGES.INCUBATING, LAUNCH_BADGES.BLEEDER]);
+  const VAULT_RULE = "30% of each positive net harvest is swept to the extracted-profit vault";
+  const HL_MARGIN = "On-account USDC margin";
+  /* family vector -> real-money rail and collateral type (descriptive; the rail ships disarmed) */
+  const LAUNCH_FAMILY_RAILS = Object.freeze({
+    CROSS_VENUE_FUNDING_ARB: { rail: "Hyperliquid + Binance/Bybit perps, delta-neutral", collateral: "On-account USDC margin, both venues", zeroCap: false },
+    SOLANA_DEX_ATOMIC_ARB: { rail: "Solana Jito bundle, atomic", collateral: "$0 principal, gas and tip only", zeroCap: true },
+    HYPEREVM_ATOMIC_FLASH_ARB: { rail: "HyperEVM flash-loan executor, atomic", collateral: "$0 principal, gas only", zeroCap: true },
+    BUBBLEMAP_CLUSTER_ALPHA: { rail: "Solana spot launches", collateral: "On-wallet SOL inventory", zeroCap: false },
+    LIQUIDATION_REBOUND: { rail: "Hyperliquid perps", collateral: HL_MARGIN, zeroCap: false },
+    POLYMARKET_EVENT_ALPHA: { rail: "Polymarket order book", collateral: "On-wallet USDC", zeroCap: false },
+    HL_ORACLE_MARK_MEANREV: { rail: "Hyperliquid perps", collateral: HL_MARGIN, zeroCap: false },
+    FACTOR_RV_DISPERSION: { rail: "Hyperliquid perps, dollar-neutral pair", collateral: HL_MARGIN, zeroCap: false },
+    OI_CROWDING_SQUEEZE: { rail: "Hyperliquid perps", collateral: HL_MARGIN, zeroCap: false },
+    HL_EXTREME_FUNDING_CARRY: { rail: "Hyperliquid perps", collateral: HL_MARGIN, zeroCap: false },
+    HL_SPOT_PERP_BASIS: { rail: "Hyperliquid spot + perp, unified account", collateral: HL_MARGIN, zeroCap: false },
+    MOMENTUM_BREAKOUT: { rail: "Hyperliquid perps", collateral: HL_MARGIN, zeroCap: false },
+    MACRO_GOLD_TREND: { rail: "Hyperliquid PAXG perp", collateral: HL_MARGIN, zeroCap: false },
+    VOL_TAIL_OVERLAY: { rail: "Hyperliquid BTC/ETH perps, tail hedge", collateral: HL_MARGIN, zeroCap: false },
+    KALMAN_ECOSYSTEM_PAIRS: { rail: "Hyperliquid perps, dollar-neutral pair", collateral: HL_MARGIN, zeroCap: false },
+    LEAD_LAG_CATCHUP: { rail: "Hyperliquid perps", collateral: HL_MARGIN, zeroCap: false },
+    INTRADAY_BREADTH_THRUST: { rail: "Hyperliquid perps", collateral: HL_MARGIN, zeroCap: false },
+    SMC_LIQUIDITY_SWEEP: { rail: "Hyperliquid perps", collateral: HL_MARGIN, zeroCap: false },
+    FUNDING_PERSISTENCE_CARRY: { rail: "Hyperliquid perps", collateral: HL_MARGIN, zeroCap: false },
+    VOL_DISPERSION_RV: { rail: "Hyperliquid perps, dollar-neutral pair", collateral: HL_MARGIN, zeroCap: false },
+    SHIZU_D1_EFFICIENT_TREND_5D: { rail: "Hyperliquid perps", collateral: HL_MARGIN, zeroCap: false },
+    SHIZU_D1_WICK_CONT: { rail: "Hyperliquid perps", collateral: HL_MARGIN, zeroCap: false },
+  });
+
+  function bodyEdition() {
+    try {
+      if (typeof document !== "undefined" && document && document.body && document.body.dataset) {
+        return String(document.body.dataset.edition || "").trim().toLowerCase();
+      }
+    } catch (_err) {
+      return "";
+    }
+    return "";
+  }
+
+  function launchFirewalled(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const ed = String(o.edition === undefined || o.edition === null ? bodyEdition() : o.edition).trim().toLowerCase();
+    if (ed === "terminal" || o.viewer === true) return true;
+    return !(o.owner === true || isOwnerSession());
+  }
+
+  /* Evidence-gated badge: a bleeder is blocked, a family needs realized evidence (>= 2 closed trades or >= $50
+     funding) or the bandit's OUTPERFORMING status before it is called launch-ready. */
+  function classifyLaunchBadge(fam, zeroCap) {
+    const f = fam && typeof fam === "object" ? fam : {};
+    const st = String(f.promotion_status || "").toUpperCase();
+    if (st === "THROTTLED_BLEEDER" || st === "AUTO_BLOCKED_BLEEDER") return LAUNCH_BADGES.BLEEDER;
+    const pnl = toNum(f.net_pnl_usd, 0);
+    const closed = toNum(f.closed_count, 0);
+    const funding = toNum(f.funding_usd, 0);
+    const evidenced = st === "OUTPERFORMING" || (st === "POSITIVE_LIVE" && pnl > 0 && (closed >= 2 || funding >= 50));
+    if (!evidenced) return LAUNCH_BADGES.INCUBATING;
+    return zeroCap ? LAUNCH_BADGES.ZERO_CAP : LAUNCH_BADGES.ON_ACCOUNT;
+  }
+
+  function launchBadgeTone(badge) {
+    if (badge === LAUNCH_BADGES.ZERO_CAP) return { fg: "#34d399", bd: "rgba(52,211,153,.45)" };
+    if (badge === LAUNCH_BADGES.ON_ACCOUNT) return { fg: "#60a5fa", bd: "rgba(96,165,250,.45)" };
+    if (badge === LAUNCH_BADGES.BLEEDER) return { fg: "#fb7185", bd: "rgba(251,113,133,.5)" };
+    return { fg: "#ffc65c", bd: "rgba(255,198,92,.4)" };
+  }
+
+  function launchBadgeHtml(badge) {
+    const t = launchBadgeTone(badge);
+    return '<span class="mono small" data-v46-badge="' + esc(badge) + '" style="display:inline-block;padding:2px 7px;border-radius:4px;' +
+      'white-space:nowrap;border:1px solid ' + t.bd + ';color:' + t.fg + '">' + esc(badge) + "</span>";
+  }
+
+  function buildLaunchReadinessModel(gmPayload) {
+    const gm = gmPayload && typeof gmPayload === "object" ? gmPayload : {};
+    const man = gm.tomorrow_launch_manifest && typeof gm.tomorrow_launch_manifest === "object" && gm.tomorrow_launch_manifest.available !== false
+      ? gm.tomorrow_launch_manifest : null;
+    const leb = gm.live_edge_book && typeof gm.live_edge_book === "object" && gm.live_edge_book.available !== false ? gm.live_edge_book : {};
+    const mpb = gm.max_profit_blueprint && typeof gm.max_profit_blueprint === "object" && gm.max_profit_blueprint.available !== false ? gm.max_profit_blueprint : {};
+    const hub = gm.live_launch_hub && typeof gm.live_launch_hub === "object" && gm.live_launch_hub.available ? gm.live_launch_hub : {};
+    const sec = hub.security_and_readiness && typeof hub.security_and_readiness === "object" ? hub.security_and_readiness : {};
+
+    /* Families: book families first (real paper evidence), then the catalogued vectors with no fills yet. */
+    const famIn = man && Array.isArray(man.families) ? man.families : (Array.isArray(leb.by_family) ? leb.by_family : []);
+    const seen = {};
+    const families = [];
+    famIn.forEach(function (f) {
+      if (!f || typeof f !== "object") return;
+      const id = String(f.family || f.id || "").toUpperCase();
+      if (!id || seen[id]) return;
+      seen[id] = true;
+      const meta = LAUNCH_FAMILY_RAILS[id] || null;
+      const zeroCap = typeof f.zero_cap === "boolean" ? f.zero_cap : Boolean(meta && meta.zeroCap);
+      const given = String(f.launch_badge || "").toUpperCase();
+      const badge = LAUNCH_BADGE_SET.indexOf(given) !== -1 ? given : classifyLaunchBadge(f, zeroCap);
+      families.push({
+        family: id,
+        badge: badge,
+        rail: String(f.rail || (meta ? meta.rail : "Rail not mapped")),
+        collateral: String(f.collateral || (meta ? meta.collateral : "Collateral not mapped")),
+        zeroCap: zeroCap,
+        netPnlUsd: isFiniteNum(toNum(f.net_pnl_usd, NaN)) ? toNum(f.net_pnl_usd, 0) : null,
+        closed: toNum(f.closed_count, 0),
+        open: toNum(f.open_count, 0),
+        promotionStatus: String(f.promotion_status || "NOT_STATED"),
+        hasFills: toNum(f.closed_count, 0) + toNum(f.open_count, 0) > 0,
+        vaultRule: String(f.vault_rule || VAULT_RULE),
+      });
+    });
+    if (!man && families.length > 0) {
+      Object.keys(LAUNCH_FAMILY_RAILS).forEach(function (id) {
+        if (seen[id]) return;
+        const meta = LAUNCH_FAMILY_RAILS[id];
+        families.push({
+          family: id, badge: LAUNCH_BADGES.INCUBATING, rail: meta.rail, collateral: meta.collateral, zeroCap: meta.zeroCap,
+          netPnlUsd: null, closed: 0, open: 0, promotionStatus: "NO_FILLS_YET", hasFills: false, vaultRule: VAULT_RULE,
+        });
+      });
+    }
+    const badgeCounts = {};
+    LAUNCH_BADGE_SET.forEach(function (b) { badgeCounts[b] = 0; });
+    families.forEach(function (f) { badgeCounts[f.badge] = (badgeCounts[f.badge] || 0) + 1; });
+
+    /* Tier 0 zero-collateral bots: manifest roster, else the blueprint's gas-only engines. */
+    let bots = [];
+    if (man && Array.isArray(man.bots)) {
+      bots = man.bots.filter(function (b) { return b && typeof b === "object"; }).map(function (b) {
+        return { name: String(b.name || b.id || "bot"), chain: String(b.chain || "—"), region: String(b.vps_region || b.region || "not reported"), status: String(b.status || "DISARMED") };
+      });
+    } else {
+      (Array.isArray(mpb.groups) ? mpb.groups : []).forEach(function (g) {
+        if (!g || typeof g !== "object") return;
+        const cap = String(g.capital_type || "").toUpperCase();
+        if (cap.indexOf("GAS_ONLY") !== 0 && cap.indexOf("$0") !== 0 && cap.indexOf("ZERO") !== 0) return;
+        (Array.isArray(g.engines) ? g.engines : []).forEach(function (e) {
+          if (!e || typeof e !== "object") return;
+          bots.push({ name: String(e.name || e.engine || e.id || "engine"), chain: String(e.chain || e.venue || e.id || "—"), region: "not reported", status: String(e.status || "DISARMED") });
+        });
+      });
+    }
+    const lockTotal = man && man.mev_lock && isFiniteNum(toNum(man.mev_lock.total, NaN)) ? toNum(man.mev_lock.total, 0) : null;
+    const lockVerified = man && man.mev_lock && isFiniteNum(toNum(man.mev_lock.verified, NaN)) ? toNum(man.mev_lock.verified, 0)
+      : (sec.lock_sealed === true && isFiniteNum(toNum(sec.locked_file_count, NaN)) ? toNum(sec.locked_file_count, 0) : null);
+    const vpsRegions = man && Array.isArray(man.vps_regions) ? man.vps_regions.map(function (v) { return String(v); }) : [];
+    const halt = man && man.kill_switch && typeof man.kill_switch === "object" ? man.kill_switch : null;
+
+    return {
+      source: man ? "TOMORROW_LAUNCH_MANIFEST" : "DERIVED_FROM_OWNER_PAYLOAD",
+      available: Boolean(man) || famIn.length > 0 || bots.length > 0,
+      families: families,
+      familiesWithFills: families.filter(function (f) { return f.hasFills; }).length,
+      badgeCounts: badgeCounts,
+      tier0: {
+        collateralUsd: 0,
+        bots: bots,
+        botCount: bots.length,
+        vpsRegions: vpsRegions,
+        tokyoBundlePacked: man && typeof man.tokyo_bundle_packed === "boolean" ? man.tokyo_bundle_packed : (typeof sec.frozen_bundle_ready === "boolean" ? sec.frozen_bundle_ready : null),
+        mevLockVerified: lockVerified,
+        mevLockTotal: lockTotal,
+        mevLockSealed: man && man.mev_lock && typeof man.mev_lock.sealed === "boolean" ? man.mev_lock.sealed : (typeof sec.lock_sealed === "boolean" ? sec.lock_sealed : null),
+        globalHaltLabel: halt ? String(halt.name || "GLOBAL_HALT") : "GLOBAL_HALT",
+        globalHaltState: halt ? String(halt.state || "not reported") : "not reported",
+        mainnetArmed: typeof sec.mainnet_armed === "boolean" ? sec.mainnet_armed : (typeof mpb.mainnet_armed === "boolean" ? mpb.mainnet_armed : null),
+      },
+      vault: {
+        rule: VAULT_RULE,
+        extractedUsd: isFiniteNum(toNum(leb.extracted_profit_vault_usd, NaN)) ? toNum(leb.extracted_profit_vault_usd, 0) : null,
+        navUsd: isFiniteNum(toNum(leb.nav_usd, NaN)) ? toNum(leb.nav_usd, 0) : null,
+        netPnlUsd: isFiniteNum(toNum(leb.net_pnl_usd, NaN)) ? toNum(leb.net_pnl_usd, 0) : null,
+      },
+    };
+  }
+
+  function renderLaunchReadinessHtml(model, opts) {
+    if (launchFirewalled(opts)) {
+      return '<div class="small muted" data-v46-launch-readiness="firewalled">Launch readiness is an internal owner view and is not part of this edition.</div>';
+    }
+    const m = model && typeof model === "object" ? model : buildLaunchReadinessModel({});
+    if (!m.available) {
+      return '<div class="small muted" data-v46-launch-readiness="empty">Launch readiness is waiting for the live-marked book or a launch manifest; nothing is shown until one exists.</div>';
+    }
+    const t0 = m.tier0;
+    const yn = function (v, yes, no) { return v === true ? yes : (v === false ? no : "not reported"); };
+    const lockTxt = t0.mevLockVerified !== null
+      ? (t0.mevLockTotal !== null ? t0.mevLockVerified + "/" + t0.mevLockTotal + " files locked" : t0.mevLockVerified + " files locked") + (t0.mevLockSealed === false ? " (not sealed)" : "")
+      : "lock not reported";
+    const vpsTxt = t0.vpsRegions.length ? t0.vpsRegions.join(" vs ") : ("Tokyo bundle " + yn(t0.tokyoBundlePacked, "packed", "not packed") + " · region not reported");
+    const botRows = t0.bots.slice(0, 16).map(function (b) {
+      return '<tr><td><b style="color:#fff">' + esc(b.name) + '</b></td><td class="mono small">' + esc(b.chain) + '</td><td class="mono small muted">' + esc(b.region) + '</td><td class="mono small">' + esc(String(b.status).replace(/_/g, " ")) + "</td></tr>";
+    }).join("");
+    const famRows = m.families.map(function (f) {
+      const pnl = f.netPnlUsd;
+      return (
+        '<tr data-v46-family="' + esc(f.family) + '">' +
+          '<td><b style="color:#fff">' + esc(f.family.replace(/_/g, " ")) + '</b><div class="small muted">' + esc(f.hasFills ? f.closed + " closed / " + f.open + " open" : "no fills yet") + "</div></td>" +
+          "<td>" + launchBadgeHtml(f.badge) + "</td>" +
+          '<td class="small">' + esc(f.rail) + "</td>" +
+          '<td class="small muted">' + esc(f.collateral) + "</td>" +
+          '<td class="n ' + (pnl === null ? "muted" : (pnl >= 0 ? "up" : "down")) + '">' + esc(pnl === null ? "—" : fmtUsd(pnl, { signed: true, decimals: 2 })) + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+    const bc = m.badgeCounts;
+    const chip = function (label, n) { return launchBadgeHtml(label) + ' <span class="mono small muted">' + esc(String(n)) + "</span>"; };
+    return (
+      '<div class="ax-prop-lab-card" data-v46-launch-readiness="1" data-v46-source="' + esc(m.source) + '">' +
+        '<div class="ax-section-head"><span class="ax-section-title" style="color:#ff6a2b">TOMORROW GO-LIVE &amp; ZERO-COLLATERAL LAUNCH READINESS</span>' +
+          '<span class="mono small muted">' + esc(m.source === "TOMORROW_LAUNCH_MANIFEST" ? "Launch manifest" : "Derived from the live-marked book and launch hub") + " · PAPER_SHADOW_ONLY · mainnet " + esc(yn(t0.mainnetArmed, "ARMED", "DISARMED")) + "</span></div>" +
+        '<div class="ax-section-head" style="margin-top:6px"><span class="ax-section-title">TIER 0 · ZERO-COLLATERAL LAUNCH STRIP</span></div>' +
+        '<div class="ax-roi-grid" data-v46-tier0="1">' +
+          '<div class="ax-roi-kpi"><span class="lbl">Collateral at risk</span><b class="val up">$0</b><span class="sub">Atomic revert; gas, tip and VPS only</span></div>' +
+          '<div class="ax-roi-kpi"><span class="lbl">Zero-collateral bots</span><b class="val">' + esc(String(t0.botCount)) + '</b><span class="sub">' + esc(t0.botCount ? "Roster below, every bot disarmed until owner arming" : "No roster in this payload") + "</span></div>" +
+          '<div class="ax-roi-kpi"><span class="lbl">VPS placement</span><b class="val" style="font-size:13px">' + esc(vpsTxt) + '</b><span class="sub">Tokyo vs EU/US latency choice is the owner\'s</span></div>' +
+          '<div class="ax-roi-kpi"><span class="lbl">MEV launch lock</span><b class="val" style="font-size:13px">' + esc(lockTxt) + '</b><span class="sub">Kill switch ' + esc(t0.globalHaltLabel) + ": " + esc(t0.globalHaltState) + "</span></div>" +
+        "</div>" +
+        (botRows ? '<div class="tw"><table class="ax-table"><thead><tr><th>Zero-collateral bot</th><th>Chain / id</th><th>VPS region</th><th>State</th></tr></thead><tbody>' + botRows + "</tbody></table></div>" : "") +
+        '<div class="ax-section-head" style="margin-top:10px"><span class="ax-section-title">' + esc(String(m.families.length)) + "-FAMILY LAUNCH PROMOTION MATRIX</span>" +
+          '<span class="small">' + chip(LAUNCH_BADGES.ZERO_CAP, bc[LAUNCH_BADGES.ZERO_CAP] || 0) + " " + chip(LAUNCH_BADGES.ON_ACCOUNT, bc[LAUNCH_BADGES.ON_ACCOUNT] || 0) + " " +
+          chip(LAUNCH_BADGES.INCUBATING, bc[LAUNCH_BADGES.INCUBATING] || 0) + " " + chip(LAUNCH_BADGES.BLEEDER, bc[LAUNCH_BADGES.BLEEDER] || 0) + "</span></div>" +
+        '<div class="tw"><table class="ax-table" data-v46-matrix="1"><thead><tr><th>Family</th><th>Launch gate</th><th>Real-money rail</th><th>Collateral</th><th class="n">Paper P&amp;L</th></tr></thead><tbody>' + famRows + "</tbody></table></div>" +
+        '<div class="small muted" style="margin-top:6px">Profit extraction: ' + esc(m.vault.rule) +
+          (m.vault.extractedUsd !== null ? " (vault " + esc(fmtUsd(m.vault.extractedUsd, { decimals: 2 })) + " paper)" : "") +
+          '. "Launch ready" is a paper promotion signal from the live-marked bandit, gated on realized fills; every rail ships disarmed, needs owner arming, and no real money has traded.</div>' +
+      "</div>"
+    );
+  }
+
+  function mountLaunchReadiness(hostEl, gmPayload, options) {
+    if (!hostEl || typeof hostEl !== "object") return null;
+    const prev = LAUNCH_MOUNTS_46B.get(hostEl);
+    if (prev && typeof prev.destroy === "function") prev.destroy();
+    const state = { gm: gmPayload && typeof gmPayload === "object" ? gmPayload : {}, opts: options && typeof options === "object" ? options : {}, destroyed: false };
+    function render() {
+      if (state.destroyed) return;
+      hostEl.innerHTML = renderLaunchReadinessHtml(buildLaunchReadinessModel(state.gm), state.opts);
+    }
+    render();
+    const controller = {
+      update: function (nextGm) { state.gm = nextGm && typeof nextGm === "object" ? nextGm : {}; render(); },
+      destroy: function () { state.destroyed = true; LAUNCH_MOUNTS_46B.delete(hostEl); },
+    };
+    LAUNCH_MOUNTS_46B.set(hostEl, controller);
+    return controller;
+  }
+
   function mountEdgeCaseRadarAndOscilloscope(hostEl, gmPayload, options) {
     if (!hostEl || typeof hostEl !== "object") return null;
     const prev = RADAR_MOUNTS.get(hostEl);
@@ -3371,6 +3631,7 @@
               '<td class="n up mono small">' + esc(fmtUsd(f.funding_usd, { signed: true, decimals: 2 })) + '</td>' +
               '<td class="n ' + (fp >= 0 ? "up" : "down") + '" style="font-weight:700">' + esc(fmtUsd(fp, { signed: true, decimals: 2 })) + '</td>' +
               '<td class="n mono small" style="color:' + stClr + '">' + esc(stLbl) + '</td>' +
+              '<td class="n">' + launchBadgeHtml(classifyLaunchBadge(f, Boolean((LAUNCH_FAMILY_RAILS[String(f.family || "").toUpperCase()] || {}).zeroCap))) + '</td>' +
             '</tr>'
           );
         }).join("");
@@ -3387,11 +3648,16 @@
               '<div class="ax-roi-kpi"><span class="lbl">Funding + Realized</span><b class="val ' + ((toNum(leb.accrued_funding_usd, 0) + toNum(leb.realized_pnl_usd, 0)) >= 0 ? "up" : "down") + '">' + esc(fmtUsd(toNum(leb.accrued_funding_usd, 0) + toNum(leb.realized_pnl_usd, 0), { signed: true, decimals: 2 })) + '</b><span class="sub">Funding ' + esc(fmtUsd(leb.accrued_funding_usd, { signed: true, decimals: 2 })) + ' · Fees -' + esc(fmtUsd(leb.total_fees_usd, { decimals: 2 })) + '</span></div>' +
               '<div class="ax-roi-kpi"><span class="lbl">Open Gross Exposure</span><b class="val">' + esc(fmtUsd(leb.gross_notional_usd, { decimals: 0 })) + '</b><span class="sub">' + esc(toNum(leb.gross_leverage, 0).toFixed(2)) + 'x gross · ' + esc(String(leb.closed_trades_count || 0)) + ' closed</span></div>' +
             '</div>' +
-            (famRows ? '<div class="ax-section-head" style="margin-top:8px"><span class="ax-section-title">20-FAMILY ATTRIBUTION &amp; CLIENT-PROMOTION SCOREBOARD</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Strategy Family</th><th class="n">Activity</th><th class="n">Exposure</th><th class="n">Bandit</th><th class="n">Funding</th><th class="n">Net P&amp;L</th><th class="n">Promotion Status</th></tr></thead><tbody>' + famRows + '</tbody></table></div>' : "") +
+            (famRows ? '<div class="ax-section-head" style="margin-top:8px"><span class="ax-section-title">20-FAMILY ATTRIBUTION &amp; CLIENT-PROMOTION SCOREBOARD</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Strategy Family</th><th class="n">Activity</th><th class="n">Exposure</th><th class="n">Bandit</th><th class="n">Funding</th><th class="n">Net P&amp;L</th><th class="n">Promotion Status</th><th class="n">Launch Gate</th></tr></thead><tbody>' + famRows + '</tbody></table></div>' : "") +
             (posRows ? '<div class="ax-section-head" style="margin-top:10px"><span class="ax-section-title">OPEN LIVE-MARKED POSITIONS</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Open Signal Position</th><th>Side</th><th class="n">Notional</th><th class="n">Fill &rarr; Live Mark</th><th class="n">Funding</th><th class="n">Net P&amp;L</th></tr></thead><tbody>' + posRows + '</tbody></table></div>' : '<div class="small muted">Awaiting first live-marked entry fill.</div>') +
             (closedRows ? '<div class="ax-section-head" style="margin-top:10px"><span class="ax-section-title">RECENT SETTLED / HARVESTED TRADES</span><span class="mono small muted">Win rate: ' + esc(leb.win_rate_pct != null ? (leb.win_rate_pct + "%") : "—") + '</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Market</th><th>Settlement / Exit</th><th class="n">Notional</th><th class="n">Fees</th><th class="n">Net P&amp;L</th></tr></thead><tbody>' + closedRows + '</tbody></table></div>' : "") +
           '</div>';
       }
+
+      // Wave 46-B: Tomorrow Go-Live & Zero-Collateral Launch Readiness (owner only; firewalled in APEX TERMINAL and for viewers)
+      const launchOpts = { edition: options && options.edition !== undefined ? options.edition : undefined, viewer: Boolean(options && options.viewer === true) };
+      const hasLaunchData = Boolean(state.gm && (state.gm.tomorrow_launch_manifest || (state.gm.live_edge_book && state.gm.live_edge_book.available)));
+      const launchHtml = hasLaunchData && !launchFirewalled(launchOpts) ? renderLaunchReadinessHtml(buildLaunchReadinessModel(state.gm), launchOpts) : "";
 
       // Owner-Only On-Chain Bubblemap Cluster & Launch Extraction Radar (Bubloo Feed + Rug-Shield Veto + Native Canvas Graph)
       const bm = (isOwnerSession() && state.gm && state.gm.bubblemap_alpha && state.gm.bubblemap_alpha.available) ? state.gm.bubblemap_alpha : null;
@@ -3687,6 +3953,7 @@
           wave25Html +
           onchainMevHtml +
           bubblemapHtml +
+          launchHtml +
           liveBookHtml +
           liveBlotterHtml +
           routerHtml +
@@ -4565,6 +4832,11 @@
     mountEdgeCaseRadarAndOscilloscope: mountEdgeCaseRadarAndOscilloscope,
     mountExecutionRoiPanel: mountExecutionRoiPanel,
     mountLiveLaunchHub: mountLiveLaunchHub,
+    mountLaunchReadiness: mountLaunchReadiness,
+    buildLaunchReadinessModel: buildLaunchReadinessModel,
+    renderLaunchReadinessHtml: renderLaunchReadinessHtml,
+    classifyLaunchBadge: classifyLaunchBadge,
+    LAUNCH_BADGES: LAUNCH_BADGES,
     mountInstitutionalClientSuite: mountInstitutionalClientSuite,
     renderProvenanceExplainerHtml: renderProvenanceExplainerHtml,
     renderDeepDrawerHtml: renderDeepDrawerHtml,
