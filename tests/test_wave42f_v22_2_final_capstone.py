@@ -479,9 +479,13 @@ def test_add_viewer_licensed_seat_record_list_and_backward_compatible_default(ph
     assert set(rec["Dan"]) == {"id", "name", "token", "created"}
     assert rec["Commercial Seat"]["role"] == "licensed" and rec["Commercial Seat"]["edition"] == "terminal"
     assert R.add_viewer("Pro Desk", edition="TERMINAL")["role"] == "licensed"
+    team = R.add_viewer("Team B", role="viewer", edition="prime")                            # what the Wave 43-C Seat Manager sends
+    assert set(team) == {"id", "name"}
+    assert set(next(v for v in json.loads(R.VIEWERS.read_text(encoding="utf-8"))["viewers"] if v["name"] == "Team B")) == {
+        "id", "name", "token", "created"}
     before = R.VIEWERS.read_bytes()
     for kwargs in ({"role": "owner"}, {"role": "admin"}, {"role": None}, {"role": "licensed", "edition": "prime"}, {"edition": ""},
-                   {"edition": 3}):
+                   {"edition": 3}, {"edition": "intafaced"}):
         with pytest.raises(ValueError):
             R.add_viewer("Mallory", **kwargs)
     assert R.VIEWERS.read_bytes() == before                                                   # a refusal never touches viewers.json

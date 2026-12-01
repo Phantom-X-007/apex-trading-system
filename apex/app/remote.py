@@ -107,6 +107,7 @@ def viewer_name(tok: str) -> Optional[str]:
 # the public market routes only, each through for_licensed(), and can never act. A plain team link's record is exactly as before.
 LINK_ROLES = ("viewer", "licensed")
 LICENSED_EDITION = "terminal"
+TEAM_EDITION = "prime"                  # what the Wave 43-C Seat Manager sends for a team seat: a plain team link, stored as before
 
 
 def _link_kind(v: dict) -> tuple:
@@ -120,16 +121,20 @@ def _link_kind(v: dict) -> tuple:
 
 
 def add_viewer(name: str, *, role: str = "viewer", edition: Optional[str] = None) -> dict:
-    """Issue a link. ``role="viewer"`` (the default) is the team link exactly as before; ``role="licensed"`` or
-    ``edition="terminal"`` issues a commercial APEX TERMINAL seat (stored as role "licensed", edition "terminal"). Anything else is
-    refused (ValueError) before viewers.json is touched."""
+    """Issue a link. ``role="viewer"`` (the default, or with ``edition="prime"`` as the Wave 43-C Seat Manager sends it) is the team
+    link exactly as before; ``role="licensed"`` or ``edition="terminal"`` issues a commercial APEX TERMINAL seat (stored as role
+    "licensed", edition "terminal"). Anything else, a licensed seat asking for the prime edition included, is refused (ValueError)
+    before viewers.json is touched."""
     if not isinstance(role, str) or role.strip().lower() not in LINK_ROLES:
         raise ValueError(f"role must be one of {', '.join(LINK_ROLES)}")
     kind = role.strip().lower()
     if edition is not None:
-        if not isinstance(edition, str) or edition.strip().lower() != LICENSED_EDITION:
-            raise ValueError(f"edition must be {LICENSED_EDITION!r} (the licensed APEX TERMINAL) or left out")
-        kind = "licensed"
+        ed = edition.strip().lower() if isinstance(edition, str) else None
+        if ed == LICENSED_EDITION:
+            kind = "licensed"
+        elif ed != TEAM_EDITION or kind == "licensed":
+            raise ValueError(f"edition must be {LICENSED_EDITION!r} (the licensed APEX TERMINAL), {TEAM_EDITION!r} for a team link, "
+                             "or left out")
     name = " ".join(str(name or "").split())[:40]
     if not name:
         raise ValueError("give the team member a name")
