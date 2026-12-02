@@ -1,0 +1,1154 @@
+"""Concrete private-relay on-chain broadcast transports (Wave 52-3, Lane B, standalone, DISARMED by default).
+
+Three transports share one lifecycle (simulate first, check the gas floor, then send once):
+  EvmPrivateRelayTransport   Ethereum / Arbitrum / Base / Optimism / HyperEVM: eth_callBundle -> eth_getBalance -> eth_sendBundle
+  SolanaJitoBundleTransport  Solana through a Jito block engine:               simulateBundle -> getBalance -> sendBundle
+  SuiPtbTransport            Sui programmable transaction block (atomic):     sui_dryRunTransactionBlock -> suix_getBalance
+                                                                                -> sui_executeTransactionBlock
+
+No live entry point imports this module (tests/test_live_reachability.py). LIVE_ORDER_CAPABLE stays False until an armed entry point
+wires a transport in through its own Lane B review.
+
+STATE MACHINE (one record per deterministic bundle_id)
+  BUILT --simulate: venue says ok--> SIMULATED_OK --send: floor ok, claim--> SENDING --venue accepted--> SENT
+    |                                                                          |--venue error---------> SEND_FAILED
+    |                                                                          '--no/odd reply--------> SEND_UNCONFIRMED
+    |--simulate: venue says fail, error or malformed reply --> SIMULATION_FAILED (terminal: build a new bundle)
+    '--cancel (from any state) --> CANCELLED (terminal)
+  transport.halt(reason) latches HALTED: every later simulate/send is refused; halt() and cancel() never are.
+
+INVARIANTS
+  I1  No network I/O unless env[ARM_ENV] == "1" exactly AND allow_network is True AND (except for cancel) the transport is not halted.
+  I2  send needs SIMULATED_OK for the SAME bundle_id (same signed bytes, same target), so the simulation gate cannot be skipped.
+  I3  A bundle_id that reached SENDING, SENT, SEND_FAILED or SEND_UNCONFIRMED is never sent again (lookup first, never blindly resend).
+  I4  HTTPS only, port 443, exact allowlisted host, no userinfo or fragment. Literal private, loopback, link-local, reserved and
+      multicast IPs and local hostnames are refused; the default poster re-checks every DNS answer and pins the TLS connection to
+      the checked address (no DNS rebinding, no proxy, no redirect following).
+  I5  Public-mempool methods (eth_sendRawTransaction, eth_sendTransaction, sendTransaction, ...) are never built or posted.
+  I6  EVM bundles always carry revertingTxHashes == []: if any transaction would revert the builder drops the whole bundle.
+  I7  Wei, lamports and MIST are exact Decimal integers; replies are parsed with parse_float=Decimal and NaN/Infinity is refused.
+      No private key is accepted, stored or logged: only already-signed bytes, public addresses and an injected header signer.
+  I8  halt() and cancel() take no arming, simulation or proof precondition, and halt() never waits for an in-flight request.
+
+FAILURE MODES
+  crash mid-send       the in-memory registry is lost. bundle_id is deterministic, so a restarted caller rebuilds the same id and
+                       must look up its own journal before sending. EVM bundles are pinned to one block; Solana bytes carry a recent
+                       blockhash and dedupe on signature; the same signed Sui bytes have one digest and execute at most once.
+  disconnect / timeout during send  -> SEND_UNCONFIRMED, never resent automatically.
+  venue error, non-200, oversized or malformed JSON -> SIMULATION_FAILED / SEND_FAILED with a code; nothing is retried here.
+  stale simulation     the caller builds a new bundle for the next block / blockhash and simulates that one.
+
+VENUE NOTES (checked 2026-12-02; re-check before arming, never guess a venue rule)
+  * Flashbots relay (relay.flashbots.net) serves eth_callBundle / eth_sendBundle / eth_cancelBundle and needs an
+    X-Flashbots-Signature header (an ECDSA reputation key, never the funds key): the caller injects `auth_signer`.
+    BuilderNet cancels by re-sending eth_sendBundle with the same replacementUuid and no txs (cancel_style="empty_replacement").
+  * Arbitrum, Base, Optimism and HyperEVM have no default relay host here: GROUND_TRUTH lists no verified bundle relay for them,
+    so the owner adds a checked private endpoint with `relay_allowed_hosts`.
+  * simulateBundle is served by Jito-enabled RPC providers, not by the block engine, so the Solana transport takes a separate
+    simulation RPC URL (provider-specific host, owner-allowlisted). Bundles hold at most 5 transactions.
+  * Jito block engines allowlisted by default: Frankfurt, Amsterdam, NY. Tokyo is refused unless allow_non_optimal_region=True and
+    then carries a warning: APEX's Tokyo server is placed for Hyperliquid, while Solana leader and stake traffic sits mainly in EU/US.
+  * Sui documents its JSON-RPC (sui_* / suix_*) as deprecated in favour of gRPC and GraphQL, with mainnet full-node removal during
+    2026, and WaitForLocalExecution as deprecated. SuiPtbTransport therefore has NO default host: the owner must confirm a provider
+    still serves JSON-RPC before allowlisting one; request_type may be set to "WaitForEffectsCert".
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import re
+import socket
+import ssl
+import threading
+import urllib.parse
+import uuid
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from decimal import (ROUND_HALF_EVEN, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow,
+                     Rounded)
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+LIVE_ORDER_CAPABLE = False
+MODULE_ID = "apex.live.onchain_relay_transports"
+
+# Exact arithmetic for money: any rounding raises instead of silently losing a wei.
+_EXACT = Context(prec=80, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact, Rounded])
+_MAX_ABS_EXPONENT = 40                       # accepted Decimal magnitudes: |adjusted exponent| and fraction digits <= 40
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024         # local bound on any venue reply
+MAX_TRACKED_BUNDLES = 4096                   # local bound on the in-memory registry (oldest evicted first)
+DEFAULT_TIMEOUT_S = 10
+
+WEI_PER_ETH = 10 ** 18
+LAMPORTS_PER_SOL = 10 ** 9
+MIST_PER_SUI = 10 ** 9
+
+# Never built, never posted (I5).
+FORBIDDEN_PUBLIC_METHODS = frozenset({
+    "eth_sendRawTransaction", "eth_sendTransaction", "eth_sendRawTransactionConditional",
+    "sendTransaction", "sendRawTransaction",
+})
+PUBLIC_MEMPOOL_ALIASES = frozenset({"public_mempool", "public-mempool", "mempool", "public", "public_rpc"})
+
+STATE_BUILT = "BUILT"
+STATE_SIMULATED_OK = "SIMULATED_OK"
+STATE_SIMULATION_FAILED = "SIMULATION_FAILED"
+STATE_SENDING = "SENDING"
+STATE_SENT = "SENT"
+STATE_SEND_FAILED = "SEND_FAILED"
+STATE_SEND_UNCONFIRMED = "SEND_UNCONFIRMED"
+STATE_CANCELLED = "CANCELLED"
+_NEVER_RESEND = frozenset({STATE_SENDING, STATE_SENT, STATE_SEND_FAILED, STATE_SEND_UNCONFIRMED})
+
+Poster = Callable[[str, bytes, Mapping[str, str]], Tuple[int, bytes]]
+
+
+class TransportBlocked(ValueError):
+    """A refusal with a stable machine code (config, validation or safety gate)."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+# --------------------------------------------------------------------------------------------------------- exact numbers and text
+def strict_decimal(value: Any, name: str, *, integral: bool = False, min_value: Optional[Decimal] = None,
+                   max_value: Optional[Decimal] = None) -> Decimal:
+    """int / str / Decimal -> finite Decimal with bounded exponent. float and bool are refused outright (bool is an int subclass)."""
+    if isinstance(value, bool) or isinstance(value, float) or not isinstance(value, (int, str, Decimal)):
+        raise TransportBlocked("NON_DECIMAL_NUMERIC", f"{name}: {type(value).__name__} is not int, str or Decimal")
+    if isinstance(value, str):
+        txt = value.strip()
+        if not txt or len(txt) > 96:
+            raise TransportBlocked("DECIMAL_PARSE_ERROR", name)
+        try:
+            d = Decimal(txt)
+        except InvalidOperation:
+            raise TransportBlocked("DECIMAL_PARSE_ERROR", name) from None
+    elif isinstance(value, int):
+        if value.bit_length() > 160:
+            raise TransportBlocked("DECIMAL_EXPONENT_OUT_OF_BOUNDS", name)
+        d = Decimal(value)
+    else:
+        d = value
+    if not d.is_finite():
+        raise TransportBlocked("NON_FINITE_DECIMAL", name)
+    if d.is_zero():
+        d = Decimal(0)
+    else:
+        exp = d.as_tuple().exponent
+        if abs(d.adjusted()) > _MAX_ABS_EXPONENT or (isinstance(exp, int) and -exp > _MAX_ABS_EXPONENT):
+            raise TransportBlocked("DECIMAL_EXPONENT_OUT_OF_BOUNDS", name)
+    if integral:
+        if d != d.to_integral_value():
+            raise TransportBlocked("NOT_INTEGRAL", name)
+        d = Decimal(int(d))
+    if min_value is not None and d < min_value:
+        raise TransportBlocked("BELOW_MINIMUM", f"{name} < {min_value}")
+    if max_value is not None and d > max_value:
+        raise TransportBlocked("ABOVE_MAXIMUM", f"{name} > {max_value}")
+    return d
+
+
+def _amount_from_reply(value: Any, name: str, *, allow_hex: bool = False) -> Decimal:
+    """A non-negative integer amount from a venue reply: int, decimal-digit string, or (EVM) 0x-hex string."""
+    if isinstance(value, bool):
+        raise TransportBlocked("MALFORMED_AMOUNT", name)
+    if isinstance(value, str) and allow_hex and value[:2] in ("0x", "0X"):
+        body = value[2:]
+        if not body or len(body) > 64 or not re.fullmatch(r"[0-9a-fA-F]+", body):
+            raise TransportBlocked("MALFORMED_AMOUNT", name)
+        return Decimal(int(body, 16))
+    if isinstance(value, str) and not re.fullmatch(r"[0-9]{1,40}", value):
+        raise TransportBlocked("MALFORMED_AMOUNT", name)
+    return strict_decimal(value, name, integral=True, min_value=Decimal(0))
+
+
+def wei_to_eth(wei: Decimal) -> Decimal:
+    return _EXACT.divide(strict_decimal(wei, "wei", integral=True), Decimal(WEI_PER_ETH))
+
+
+def lamports_to_sol(lamports: Decimal) -> Decimal:
+    return _EXACT.divide(strict_decimal(lamports, "lamports", integral=True), Decimal(LAMPORTS_PER_SOL))
+
+
+def mist_to_sui(mist: Decimal) -> Decimal:
+    return _EXACT.divide(strict_decimal(mist, "mist", integral=True), Decimal(MIST_PER_SUI))
+
+
+def _clean_text(value: Any, limit: int = 160) -> str:
+    txt = value if isinstance(value, str) else type(value).__name__
+    out = "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in txt)
+    return out[:limit]
+
+
+def _assert_json_safe(obj: Any, path: str = "$") -> None:
+    """Refuses floats (and non-JSON types) anywhere in an outgoing payload."""
+    if obj is None or isinstance(obj, (bool, str)):
+        return
+    if isinstance(obj, float):
+        raise TransportBlocked("FLOAT_IN_PAYLOAD", path)
+    if isinstance(obj, int):
+        return
+    if isinstance(obj, (list, tuple)):
+        for i, item in enumerate(obj):
+            _assert_json_safe(item, f"{path}[{i}]")
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                raise TransportBlocked("NON_STRING_KEY", path)
+            _assert_json_safe(v, f"{path}.{k}")
+        return
+    raise TransportBlocked("NON_JSON_TYPE", f"{path}: {type(obj).__name__}")
+
+
+def canonical_json(obj: Any) -> bytes:
+    _assert_json_safe(obj)
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _bundle_id(kind: str, body: Dict[str, Any]) -> str:
+    return _sha256_hex(canonical_json({"kind": kind, **body}))
+
+
+def _reject_constant(token: str) -> Any:
+    raise TransportBlocked("NON_FINITE_JSON", token)
+
+
+def parse_reply(raw: bytes) -> Any:
+    """JSON reply -> Python, floats as Decimal, NaN/Infinity refused, size bounded."""
+    if not isinstance(raw, (bytes, bytearray)):
+        raise TransportBlocked("MALFORMED_REPLY", "reply is not bytes")
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise TransportBlocked("REPLY_TOO_LARGE")
+    try:
+        return json.loads(bytes(raw).decode("utf-8"), parse_float=Decimal, parse_constant=_reject_constant)
+    except TransportBlocked:
+        raise
+    except (ValueError, UnicodeDecodeError):
+        raise TransportBlocked("MALFORMED_REPLY", "not JSON") from None
+
+
+def rpc_payload(method: str, params: List[Any]) -> Dict[str, Any]:
+    if method in FORBIDDEN_PUBLIC_METHODS:
+        raise TransportBlocked("PUBLIC_MEMPOOL_FORBIDDEN", method)
+    return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+
+
+# --------------------------------------------------------------------------------------------------------- SSRF guard
+_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".intranet", ".corp")
+
+
+def _ip_is_public(ip: Any) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_global) and not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                                       or ip.is_multicast or ip.is_unspecified)
+
+
+@dataclass(frozen=True)
+class RelayEndpoint:
+    url: str
+    host: str
+    path: str
+
+
+def validate_relay_url(url: Any, allowed_hosts: frozenset, *, allow_private_for_tests: bool = False,
+                       required_path: Optional[str] = None) -> RelayEndpoint:
+    """HTTPS, port 443, exact allowlisted host, no userinfo/fragment, and no private/loopback/link-local target (I4)."""
+    if not isinstance(url, str) or not url or len(url) > 2048:
+        raise TransportBlocked("RELAY_URL_INVALID")
+    if url.strip().lower() in PUBLIC_MEMPOOL_ALIASES:
+        raise TransportBlocked("PUBLIC_MEMPOOL_FORBIDDEN", "public mempool broadcast is hard-blocked")
+    if any(ord(ch) <= 32 or ord(ch) >= 127 for ch in url):
+        raise TransportBlocked("RELAY_URL_INVALID", "whitespace, control or non-ASCII character")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != "https":
+        raise TransportBlocked("RELAY_URL_NOT_HTTPS", parts.scheme or "(none)")
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
+        raise TransportBlocked("RELAY_URL_USERINFO_FORBIDDEN")
+    if parts.fragment:
+        raise TransportBlocked("RELAY_URL_FRAGMENT_FORBIDDEN")
+    try:
+        port = parts.port
+    except ValueError:
+        raise TransportBlocked("RELAY_URL_INVALID", "bad port") from None
+    if port not in (None, 443):
+        raise TransportBlocked("RELAY_PORT_FORBIDDEN", str(port))
+    host = (parts.hostname or "").lower()
+    if not host or host.endswith("."):
+        raise TransportBlocked("RELAY_URL_INVALID", "empty or trailing-dot host")
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if not _ip_is_public(literal) and not allow_private_for_tests:
+            raise TransportBlocked("SSRF_PRIVATE_ADDRESS", host)
+    elif (host == "localhost" or host.endswith(_LOCAL_SUFFIXES) or "." not in host) and not allow_private_for_tests:
+        raise TransportBlocked("SSRF_PRIVATE_HOSTNAME", host)
+    if host not in allowed_hosts:
+        raise TransportBlocked("RELAY_HOST_NOT_ALLOWLISTED", host)
+    path = parts.path or "/"
+    if required_path is not None and (path.rstrip("/") != required_path.rstrip("/") or parts.query):
+        raise TransportBlocked("RELAY_PATH_FORBIDDEN", path)
+    return RelayEndpoint(url=url, host=host, path=path)
+
+
+def _hosts(values: Optional[Sequence[str]], name: str) -> frozenset:
+    if values is None:
+        return frozenset()
+    if isinstance(values, str):
+        raise TransportBlocked("HOST_ALLOWLIST_INVALID", f"{name} must be a sequence of hostnames")
+    out = set()
+    for h in values:
+        if not isinstance(h, str) or not re.fullmatch(r"[a-z0-9.-]{1,253}", h) or h.startswith(".") or h.endswith("."):
+            raise TransportBlocked("HOST_ALLOWLIST_INVALID", _clean_text(h))
+        out.add(h)
+    return frozenset(out)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """TLS to `host` (certificate and hostname verified) over a socket to an address that was already checked public."""
+
+    def __init__(self, host: str, pinned_ip: str, *, timeout: int, context: ssl.SSLContext) -> None:
+        super().__init__(host, 443, timeout=timeout, context=context)
+        self._apex_ip = pinned_ip
+        self._apex_ctx = context
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._apex_ip, 443), self.timeout)
+        self.sock = self._apex_ctx.wrap_socket(sock, server_hostname=self.host)
+
+
+def https_post_pinned(url: str, body: bytes, headers: Mapping[str, str], timeout_s: int = DEFAULT_TIMEOUT_S) -> Tuple[int, bytes]:
+    """The only real network path: every DNS answer must be public; no proxy, no redirect, bounded reply."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    addrs = sorted({info[4][0] for info in infos})
+    if not addrs:
+        raise TransportBlocked("DNS_EMPTY", host)
+    for addr in addrs:
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            raise TransportBlocked("SSRF_DNS_UNPARSEABLE", host) from None
+        if not _ip_is_public(ip):
+            raise TransportBlocked("SSRF_DNS_PRIVATE_ADDRESS", host)
+    conn = _PinnedHTTPSConnection(host, addrs[0], timeout=timeout_s, context=ssl.create_default_context())
+    target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    try:
+        conn.request("POST", target, body=body, headers={**dict(headers), "Host": host})
+        resp = conn.getresponse()
+        raw = resp.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise TransportBlocked("REPLY_TOO_LARGE")
+        return int(resp.status), raw
+    finally:
+        conn.close()
+
+
+# --------------------------------------------------------------------------------------------------------- results and registry
+@dataclass(frozen=True)
+class TransportResult:
+    status: str                        # DRY_RUN | SIMULATED_OK | SIMULATION_FAILED | SENT | SEND_FAILED | SEND_UNCONFIRMED
+    code: str                          # | BLOCKED | CANCELLED | HALTED
+    bundle_id: Optional[str]
+    method: Optional[str]
+    payload: Optional[Dict[str, Any]]
+    network_called: bool
+    detail: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return self.status in (STATE_SIMULATED_OK, STATE_SENT, "CANCELLED", "HALTED")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"status": self.status, "code": self.code, "bundle_id": self.bundle_id, "method": self.method,
+                "payload": self.payload, "network_called": self.network_called, "detail": dict(self.detail)}
+
+
+@dataclass
+class _Record:
+    bundle_id: str
+    state: str
+    bundle: Any
+    detail: Dict[str, Any] = field(default_factory=dict)
+
+
+class _RelayTransportBase:
+    """Shared gate, registry and simulate -> floor -> send template. Subclasses supply the venue requests and judges."""
+
+    ARM_ENV = ""
+    VENUE = ""
+    ALLOWED_METHODS: frozenset = frozenset()
+
+    def __init__(self, *, env: Optional[Mapping[str, str]], allow_network: bool, poster: Optional[Poster], timeout_s: int,
+                 test_allow_private_hosts: bool) -> None:
+        if not isinstance(allow_network, bool):
+            raise TransportBlocked("ALLOW_NETWORK_NOT_BOOL")
+        if not isinstance(test_allow_private_hosts, bool):
+            raise TransportBlocked("TEST_FLAG_NOT_BOOL")
+        if test_allow_private_hosts and poster is None:
+            raise TransportBlocked("TEST_PRIVATE_HOSTS_REQUIRE_MOCK_POSTER")
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or not 1 <= timeout_s <= 60:
+            raise TransportBlocked("TIMEOUT_INVALID", "integer seconds 1..60")
+        self._env: Mapping[str, str] = os.environ if env is None else env
+        self._allow_network = allow_network
+        self._poster = poster
+        self._timeout_s = timeout_s
+        self._test_private = test_allow_private_hosts
+        self._halted = threading.Event()
+        self._halt_reason: Optional[str] = None
+        self._lock = threading.Lock()
+        self._records: "OrderedDict[str, _Record]" = OrderedDict()
+        self._warnings: List[str] = []
+
+    # ---- gates
+    @property
+    def armed(self) -> bool:
+        return self._env.get(self.ARM_ENV) == "1"
+
+    @property
+    def halted(self) -> bool:
+        return self._halted.is_set()
+
+    @property
+    def network_enabled(self) -> bool:
+        return self.armed and self._allow_network is True and not self._halted.is_set()
+
+    def _offline_code(self) -> str:
+        if self._halted.is_set():
+            return "HALTED"
+        if not self.armed:
+            return "NOT_ARMED"
+        return "NETWORK_NOT_ALLOWED"
+
+    def posture(self) -> Dict[str, Any]:
+        return {"venue": self.VENUE, "arm_env": self.ARM_ENV, "armed": self.armed, "allow_network": self._allow_network,
+                "network_enabled": self.network_enabled, "halted": self.halted, "halt_reason": self._halt_reason,
+                "tracked_bundles": len(self._records), "warnings": list(self._warnings),
+                "live_order_capable": LIVE_ORDER_CAPABLE}
+
+    def halt(self, reason: str = "operator") -> TransportResult:
+        """Latches HALTED. No precondition, no lock, never raises (I8)."""
+        try:
+            self._halt_reason = _clean_text(reason)
+        except Exception:                                   # pragma: no cover - _clean_text does not raise on str/obj
+            self._halt_reason = "halt"
+        self._halted.set()
+        return TransportResult("HALTED", "HALT_LATCHED", None, None, None, False, {"reason": self._halt_reason})
+
+    def bundle_state(self, bundle_id: str) -> Optional[str]:
+        with self._lock:
+            rec = self._records.get(bundle_id)
+            return rec.state if rec else None
+
+    # ---- registry
+    def _register(self, bundle_id: str, bundle: Any) -> None:
+        with self._lock:
+            if bundle_id in self._records:
+                return                                       # same deterministic id: keep its state (never reset to BUILT)
+            self._records[bundle_id] = _Record(bundle_id, STATE_BUILT, bundle)
+            while len(self._records) > MAX_TRACKED_BUNDLES:
+                self._records.popitem(last=False)
+
+    def _get(self, bundle_id: Any) -> _Record:
+        if not isinstance(bundle_id, str):
+            raise TransportBlocked("UNKNOWN_BUNDLE")
+        with self._lock:
+            rec = self._records.get(bundle_id)
+        if rec is None:
+            raise TransportBlocked("UNKNOWN_BUNDLE", bundle_id[:16])
+        return rec
+
+    def _set_state(self, rec: _Record, new: str, *, expect: Optional[frozenset] = None) -> bool:
+        with self._lock:
+            if expect is not None and rec.state not in expect:
+                return False
+            rec.state = new
+            return True
+
+    # ---- wire
+    def _auth_headers(self, endpoint: RelayEndpoint, body: bytes) -> Dict[str, str]:
+        return {}
+
+    def _post(self, endpoint: RelayEndpoint, payload: Dict[str, Any]) -> Any:
+        method = payload.get("method")
+        if method in FORBIDDEN_PUBLIC_METHODS or method not in self.ALLOWED_METHODS:
+            raise TransportBlocked("METHOD_FORBIDDEN", _clean_text(method))
+        body = canonical_json(payload)
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        try:
+            headers.update(self._auth_headers(endpoint, body))
+        except TransportBlocked:
+            raise
+        except Exception as exc:                            # signer fault: nothing has left the process
+            raise TransportBlocked("AUTH_SIGNER_ERROR", type(exc).__name__) from None
+        if self._poster is not None:
+            status, raw = self._poster(endpoint.url, body, headers)
+        else:
+            status, raw = https_post_pinned(endpoint.url, body, headers, self._timeout_s)
+        if isinstance(status, bool) or not isinstance(status, int) or status != 200:
+            raise TransportBlocked("HTTP_STATUS", _clean_text(str(status)))
+        reply = parse_reply(raw)
+        if not isinstance(reply, dict):
+            raise TransportBlocked("MALFORMED_REPLY", "not an object")
+        if reply.get("error") is not None:
+            err = reply.get("error")
+            code = err.get("code") if isinstance(err, dict) else None
+            msg = err.get("message") if isinstance(err, dict) else err
+            raise TransportBlocked("RPC_ERROR", f"{_clean_text(str(code))}: {_clean_text(msg)}")
+        if "result" not in reply:
+            raise TransportBlocked("MALFORMED_REPLY", "no result")
+        return reply["result"]
+
+    # ---- subclass hooks
+    def _simulation(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _judge_simulation(self, rec: _Record, result: Any) -> Tuple[bool, str, Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _balance(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _judge_balance(self, rec: _Record, result: Any) -> Tuple[bool, Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _send(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _judge_send(self, rec: _Record, result: Any) -> Tuple[str, str, Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _preflight(self) -> Optional[str]:
+        """A code that blocks any network call for this transport (e.g. a missing auth signer), or None."""
+        return None
+
+    # ---- lifecycle
+    def build_simulation_payload(self, bundle_id: str) -> Dict[str, Any]:
+        return self._simulation(self._get(bundle_id))[1]
+
+    def build_send_payload(self, bundle_id: str) -> Dict[str, Any]:
+        return self._send(self._get(bundle_id))[1]
+
+    def simulate(self, bundle_id: str) -> TransportResult:
+        rec = self._get(bundle_id)
+        endpoint, payload = self._simulation(rec)
+        method = payload["method"]
+        if self._halted.is_set():
+            return TransportResult("BLOCKED", "HALTED", rec.bundle_id, method, payload, False, {"reason": self._halt_reason})
+        if rec.state in (STATE_CANCELLED, STATE_SIMULATION_FAILED) or rec.state in _NEVER_RESEND:
+            return TransportResult("BLOCKED", f"STATE_{rec.state}", rec.bundle_id, method, payload, False)
+        if not self.network_enabled:
+            return TransportResult("DRY_RUN", self._offline_code(), rec.bundle_id, method, payload, False,
+                                   {"relay_host": endpoint.host})
+        pre = self._preflight()
+        if pre:
+            return TransportResult("BLOCKED", pre, rec.bundle_id, method, payload, False)
+        try:
+            result = self._post(endpoint, payload)
+            ok, code, detail = self._judge_simulation(rec, result)
+        except TransportBlocked as exc:
+            ok, code, detail = False, exc.code, {"detail": _clean_text(exc.detail)}
+        except Exception as exc:                            # network fault: the simulation did not pass
+            ok, code, detail = False, "NETWORK_ERROR", {"error": type(exc).__name__}
+        if ok:
+            moved = self._set_state(rec, STATE_SIMULATED_OK, expect=frozenset({STATE_BUILT, STATE_SIMULATED_OK}))
+            if not moved:
+                return TransportResult("BLOCKED", f"STATE_{rec.state}", rec.bundle_id, method, payload, True, detail)
+            rec.detail["simulation"] = detail
+            return TransportResult(STATE_SIMULATED_OK, code, rec.bundle_id, method, payload, True, detail)
+        self._set_state(rec, STATE_SIMULATION_FAILED, expect=frozenset({STATE_BUILT, STATE_SIMULATED_OK}))
+        return TransportResult(STATE_SIMULATION_FAILED, code, rec.bundle_id, method, payload, True, detail)
+
+    def send(self, bundle_id: str) -> TransportResult:
+        rec = self._get(bundle_id)
+        endpoint, payload = self._send(rec)
+        method = payload["method"]
+        if self._halted.is_set():
+            return TransportResult("BLOCKED", "HALTED", rec.bundle_id, method, payload, False, {"reason": self._halt_reason})
+        if rec.state in _NEVER_RESEND:
+            return TransportResult("BLOCKED", "DUPLICATE_SEND_REFUSED", rec.bundle_id, method, payload, False,
+                                   {"state": rec.state})
+        if rec.state == STATE_CANCELLED:
+            return TransportResult("BLOCKED", "CANCELLED", rec.bundle_id, method, payload, False)
+        if rec.state != STATE_SIMULATED_OK:
+            return TransportResult("BLOCKED", "SIMULATION_REQUIRED", rec.bundle_id, method, payload, False,
+                                   {"state": rec.state})
+        if not self.network_enabled:
+            return TransportResult("BLOCKED", self._offline_code(), rec.bundle_id, method, payload, False)
+        pre = self._preflight()
+        if pre:
+            return TransportResult("BLOCKED", pre, rec.bundle_id, method, payload, False)
+        bal_endpoint, bal_payload = self._balance(rec)
+        try:
+            floor_ok, floor_detail = self._judge_balance(rec, self._post(bal_endpoint, bal_payload))
+        except TransportBlocked as exc:
+            floor_ok, floor_detail = False, {"code": exc.code, "detail": _clean_text(exc.detail)}
+        except Exception as exc:
+            floor_ok, floor_detail = False, {"code": "NETWORK_ERROR", "error": type(exc).__name__}
+        if not floor_ok:
+            return TransportResult("BLOCKED", "GAS_FLOOR_BREACH" if "code" not in floor_detail else "GAS_FLOOR_UNVERIFIED",
+                                   rec.bundle_id, method, payload, True, {"gas_floor": floor_detail})
+        if self._halted.is_set():                           # a halt during the balance read wins
+            return TransportResult("BLOCKED", "HALTED", rec.bundle_id, method, payload, True, {"reason": self._halt_reason})
+        if not self._set_state(rec, STATE_SENDING, expect=frozenset({STATE_SIMULATED_OK})):
+            return TransportResult("BLOCKED", "DUPLICATE_SEND_REFUSED", rec.bundle_id, method, payload, True,
+                                   {"state": rec.state})
+        try:
+            status, code, detail = self._judge_send(rec, self._post(endpoint, payload))
+        except TransportBlocked as exc:
+            unconfirmed = exc.code in ("REPLY_TOO_LARGE", "MALFORMED_REPLY", "NON_FINITE_JSON")
+            status = STATE_SEND_UNCONFIRMED if unconfirmed else STATE_SEND_FAILED
+            code, detail = exc.code, {"detail": _clean_text(exc.detail)}
+        except Exception as exc:                            # request may have left: outcome unknown, never resent (I3)
+            status, code, detail = STATE_SEND_UNCONFIRMED, "NETWORK_ERROR", {"error": type(exc).__name__}
+        detail = {**detail, "gas_floor": floor_detail}
+        self._set_state(rec, status, expect=frozenset({STATE_SENDING}))
+        rec.detail["send"] = detail
+        return TransportResult(status, code, rec.bundle_id, method, payload, True, detail)
+
+    def _remote_cancel(self, rec: _Record, previous: str) -> Optional[TransportResult]:
+        return None
+
+    def cancel(self, bundle_id: str, reason: str = "operator") -> TransportResult:
+        """Local cancel latch for the bundle; never blocked by halt, arming or simulation (I8). Remote cancel where the venue has one."""
+        try:
+            rec = self._get(bundle_id)
+        except TransportBlocked:
+            return TransportResult("CANCELLED", "UNKNOWN_BUNDLE_NOOP", None, None, None, False)
+        with self._lock:
+            previous = rec.state
+            rec.state = STATE_CANCELLED
+        detail: Dict[str, Any] = {"previous_state": previous, "reason": _clean_text(reason)}
+        remote = None
+        try:
+            remote = self._remote_cancel(rec, previous)
+        except Exception as exc:                            # local latch already holds
+            detail["remote_cancel_error"] = type(exc).__name__
+        if remote is not None:
+            detail["remote_cancel"] = {"status": remote.status, "code": remote.code}
+            return TransportResult("CANCELLED", "CANCELLED_LOCAL_AND_REMOTE", rec.bundle_id, remote.method, remote.payload,
+                                   remote.network_called, detail)
+        return TransportResult("CANCELLED", "CANCELLED_LOCAL", rec.bundle_id, None, None, False, detail)
+
+
+# --------------------------------------------------------------------------------------------------------- EVM / HyperEVM
+EVM_CHAINS: Dict[str, Dict[str, Any]] = {
+    "ethereum": {"chain_id": 1, "default_relay_hosts": ("relay.flashbots.net",)},
+    "arbitrum": {"chain_id": 42161, "default_relay_hosts": ()},
+    "base": {"chain_id": 8453, "default_relay_hosts": ()},
+    "optimism": {"chain_id": 10, "default_relay_hosts": ()},
+    "hyperevm": {"chain_id": 999, "default_relay_hosts": ()},
+}
+FLASHBOTS_AUTH_HOSTS = frozenset({"relay.flashbots.net"})
+EVM_MAX_TX_BYTES = 128 * 1024                # geth's default pool limit, used as a local bound
+EVM_MAX_BUNDLE_TXS = 32                      # local bound, not a venue rule
+EVM_MAX_WINDOW_S = 3600                      # local bound on maxTimestamp - minTimestamp
+_EVM_TYPED_TX = frozenset({0x01, 0x02, 0x04})  # EIP-2930, EIP-1559, EIP-7702; blob (0x03) network form is refused
+_HEX_RE = re.compile(r"0x(?:[0-9a-fA-F]{2})+")
+_EVM_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}")
+_FLASHBOTS_SIG_RE = re.compile(r"0x[0-9a-fA-F]{40}:0x[0-9a-fA-F]{130}")
+
+
+def validate_evm_raw_tx(raw: Any) -> str:
+    """0x-prefixed, even-length hex of a SIGNED transaction envelope. A bare 32-byte value (a key) is refused outright."""
+    if not isinstance(raw, str) or len(raw) > 2 + 2 * EVM_MAX_TX_BYTES or not _HEX_RE.fullmatch(raw):
+        raise TransportBlocked("EVM_RAW_TX_INVALID", "need 0x-prefixed even-length hex")
+    data = bytes.fromhex(raw[2:])
+    if len(data) == 32:
+        raise TransportBlocked("LOOKS_LIKE_PRIVATE_KEY", "32-byte value refused; only signed transactions are accepted")
+    if len(data) < 64:
+        raise TransportBlocked("EVM_RAW_TX_TOO_SHORT")
+    first = data[0]
+    if not (first >= 0xC0 or first in _EVM_TYPED_TX):
+        raise TransportBlocked("EVM_RAW_TX_TYPE_UNSUPPORTED", hex(first))
+    return raw.lower()
+
+
+def _strict_int(value: Any, name: str, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+        raise TransportBlocked("INT_OUT_OF_RANGE", f"{name} must be an int in [{lo}, {hi}]")
+    return value
+
+
+@dataclass(frozen=True)
+class EvmBundle:
+    bundle_id: str
+    chain: str
+    chain_id: int
+    txs: Tuple[str, ...]
+    target_block: int
+    min_timestamp: int
+    max_timestamp: int
+    replacement_uuid: str
+
+
+class EvmPrivateRelayTransport(_RelayTransportBase):
+    """Flashbots / BuilderNet-style private bundle relay. Public mempool is hard-blocked (I5); revertingTxHashes is always []."""
+
+    ARM_ENV = "APEX_EVM_PRIVATE_RELAY_LIVE_ARMED"
+    VENUE = "evm_private_relay"
+    ALLOWED_METHODS = frozenset({"eth_callBundle", "eth_sendBundle", "eth_cancelBundle", "eth_getBalance"})
+
+    def __init__(self, *, chain: str, relay_url: str, balance_rpc_url: str, sender_address: str,
+                 min_gas_balance_wei: Any, relay_allowed_hosts: Optional[Sequence[str]] = None,
+                 balance_rpc_allowed_hosts: Optional[Sequence[str]] = None,
+                 auth_signer: Optional[Callable[[bytes], str]] = None, broadcast_mode: str = "private_relay",
+                 cancel_style: str = "eth_cancelBundle", env: Optional[Mapping[str, str]] = None, allow_network: bool = False,
+                 poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
+                 test_allow_private_hosts: bool = False) -> None:
+        if broadcast_mode != "private_relay":
+            raise TransportBlocked("PUBLIC_MEMPOOL_FORBIDDEN", f"broadcast_mode={_clean_text(broadcast_mode)}")
+        super().__init__(env=env, allow_network=allow_network, poster=poster, timeout_s=timeout_s,
+                         test_allow_private_hosts=test_allow_private_hosts)
+        spec = EVM_CHAINS.get(chain) if isinstance(chain, str) else None
+        if spec is None:
+            raise TransportBlocked("EVM_CHAIN_UNKNOWN", _clean_text(chain))
+        if cancel_style not in ("eth_cancelBundle", "empty_replacement"):
+            raise TransportBlocked("CANCEL_STYLE_INVALID")
+        if not isinstance(sender_address, str) or not _EVM_ADDR_RE.fullmatch(sender_address):
+            raise TransportBlocked("EVM_ADDRESS_INVALID", "sender_address must be 0x + 40 hex (public address)")
+        if auth_signer is not None and not callable(auth_signer):
+            raise TransportBlocked("AUTH_SIGNER_NOT_CALLABLE")
+        self.chain = chain
+        self.chain_id = int(spec["chain_id"])
+        relay_hosts = frozenset(spec["default_relay_hosts"]) | _hosts(relay_allowed_hosts, "relay_allowed_hosts")
+        self.relay = validate_relay_url(relay_url, relay_hosts, allow_private_for_tests=self._test_private)
+        self.balance_rpc = validate_relay_url(balance_rpc_url, _hosts(balance_rpc_allowed_hosts, "balance_rpc_allowed_hosts"),
+                                              allow_private_for_tests=self._test_private)
+        self.sender_address = sender_address.lower()
+        self.min_gas_balance_wei = strict_decimal(min_gas_balance_wei, "min_gas_balance_wei", integral=True,
+                                                  min_value=Decimal(0))
+        self._auth_signer = auth_signer
+        self._cancel_style = cancel_style
+
+    def _preflight(self) -> Optional[str]:
+        if self.relay.host in FLASHBOTS_AUTH_HOSTS and self._auth_signer is None:
+            return "AUTH_SIGNER_REQUIRED"
+        return None
+
+    def _auth_headers(self, endpoint: RelayEndpoint, body: bytes) -> Dict[str, str]:
+        if endpoint.host != self.relay.host or self._auth_signer is None:
+            return {}
+        value = self._auth_signer(body)
+        if not isinstance(value, str) or not _FLASHBOTS_SIG_RE.fullmatch(value):
+            raise TransportBlocked("AUTH_SIGNATURE_MALFORMED")
+        return {"X-Flashbots-Signature": value}
+
+    def build_bundle(self, raw_txs: Sequence[str], *, target_block: int, min_timestamp: int, max_timestamp: int) -> EvmBundle:
+        if isinstance(raw_txs, (str, bytes)) or not isinstance(raw_txs, (list, tuple)):
+            raise TransportBlocked("EVM_BUNDLE_TXS_INVALID", "a list of signed raw transactions")
+        if not 1 <= len(raw_txs) <= EVM_MAX_BUNDLE_TXS:
+            raise TransportBlocked("EVM_BUNDLE_SIZE", f"1..{EVM_MAX_BUNDLE_TXS} transactions")
+        txs = tuple(validate_evm_raw_tx(t) for t in raw_txs)
+        if len(set(txs)) != len(txs):
+            raise TransportBlocked("EVM_BUNDLE_DUPLICATE_TX")
+        block = _strict_int(target_block, "target_block", 1, 2 ** 63 - 1)
+        lo = _strict_int(min_timestamp, "min_timestamp", 0, 2 ** 40)
+        hi = _strict_int(max_timestamp, "max_timestamp", 1, 2 ** 40)
+        if hi < lo or hi - lo > EVM_MAX_WINDOW_S:
+            raise TransportBlocked("EVM_TIMESTAMP_WINDOW_INVALID", f"need min <= max and window <= {EVM_MAX_WINDOW_S}s")
+        bid = _bundle_id("evm_bundle", {"chain_id": self.chain_id, "txs": list(txs), "block": block, "min_ts": lo, "max_ts": hi})
+        ruuid = str(uuid.UUID(bytes=hashlib.sha256(bid.encode("ascii")).digest()[:16], version=4))
+        bundle = EvmBundle(bid, self.chain, self.chain_id, txs, block, lo, hi, ruuid)
+        self._register(bid, bundle)
+        return bundle
+
+    def _simulation(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
+        b: EvmBundle = rec.bundle
+        return self.relay, rpc_payload("eth_callBundle", [{"txs": list(b.txs), "blockNumber": hex(b.target_block),
+                                                           "stateBlockNumber": "latest"}])
+
+    def _judge_simulation(self, rec: _Record, result: Any) -> Tuple[bool, str, Dict[str, Any]]:
+        b: EvmBundle = rec.bundle
+        if not isinstance(result, dict):
+            return False, "MALFORMED_SIMULATION", {}
+        if result.get("error"):
+            return False, "SIMULATION_ERROR", {"error": _clean_text(str(result.get("error")))}
+        rows = result.get("results")
+        if not isinstance(rows, list) or len(rows) != len(b.txs):
+            return False, "MALFORMED_SIMULATION", {"rows": len(rows) if isinstance(rows, list) else None}
+        for i, row in enumerate(rows):
+            if not isinstance(row, dict):
+                return False, "MALFORMED_SIMULATION", {"index": i}
+            if row.get("error") or row.get("revert"):
+                return False, "SIMULATION_REVERTED", {"index": i, "error": _clean_text(str(row.get("error") or row.get("revert")))}
+        gas = result.get("totalGasUsed")
+        detail: Dict[str, Any] = {"txs": len(rows)}
+        if isinstance(gas, int) and not isinstance(gas, bool):
+            detail["total_gas_used"] = gas
+        return True, "SIMULATION_OK", detail
+
+    def _balance(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
+        return self.balance_rpc, rpc_payload("eth_getBalance", [self.sender_address, "latest"])
+
+    def _judge_balance(self, rec: _Record, result: Any) -> Tuple[bool, Dict[str, Any]]:
+        wei = _amount_from_reply(result, "eth_getBalance", allow_hex=True)
+        detail = {"balance_wei": str(wei), "balance_eth": str(wei_to_eth(wei)),
+                  "floor_wei": str(self.min_gas_balance_wei), "floor_eth": str(wei_to_eth(self.min_gas_balance_wei))}
+        return wei >= self.min_gas_balance_wei, detail
+
+    def _send(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
+        b: EvmBundle = rec.bundle
+        return self.relay, rpc_payload("eth_sendBundle", [{
+            "txs": list(b.txs),
+            "blockNumber": hex(b.target_block),
+            "minTimestamp": b.min_timestamp,
+            "maxTimestamp": b.max_timestamp,
+            "revertingTxHashes": [],               # I6: zero reverting txs allowed, the bundle is all-or-nothing
+            "replacementUuid": b.replacement_uuid,
+        }])
+
+    def _judge_send(self, rec: _Record, result: Any) -> Tuple[str, str, Dict[str, Any]]:
+        h = result.get("bundleHash") if isinstance(result, dict) else None
+        if isinstance(h, str) and re.fullmatch(r"0x[0-9a-fA-F]{64}", h):
+            return STATE_SENT, "RELAY_ACCEPTED", {"relay_bundle_hash": h.lower()}
+        return STATE_SEND_UNCONFIRMED, "RELAY_REPLY_WITHOUT_BUNDLE_HASH", {}
+
+    def build_cancel_payload(self, bundle_id: str) -> Dict[str, Any]:
+        b: EvmBundle = self._get(bundle_id).bundle
+        if self._cancel_style == "empty_replacement":
+            return rpc_payload("eth_sendBundle", [{"txs": [], "blockNumber": hex(b.target_block),
+                                                   "revertingTxHashes": [], "replacementUuid": b.replacement_uuid}])
+        return rpc_payload("eth_cancelBundle", [{"replacementUuid": b.replacement_uuid}])
+
+    def _remote_cancel(self, rec: _Record, previous: str) -> Optional[TransportResult]:
+        if previous not in (STATE_SENDING, STATE_SENT, STATE_SEND_UNCONFIRMED):
+            return None
+        payload = self.build_cancel_payload(rec.bundle_id)
+        # Cancel is a risk reduction: it ignores the halt latch, but still needs arming and allow_network (I1).
+        if not (self.armed and self._allow_network is True) or self._preflight():
+            return TransportResult("DRY_RUN", "REMOTE_CANCEL_NOT_SENT", rec.bundle_id, payload["method"], payload, False)
+        try:
+            self._post(self.relay, payload)
+            return TransportResult("CANCELLED", "REMOTE_CANCEL_ACCEPTED", rec.bundle_id, payload["method"], payload, True)
+        except TransportBlocked as exc:
+            return TransportResult("SEND_FAILED", exc.code, rec.bundle_id, payload["method"], payload, True)
+
+
+# --------------------------------------------------------------------------------------------------------- Solana / Jito
+JITO_BLOCK_ENGINE_HOSTS = frozenset({
+    "frankfurt.mainnet.block-engine.jito.wtf",
+    "amsterdam.mainnet.block-engine.jito.wtf",
+    "ny.mainnet.block-engine.jito.wtf",
+})
+JITO_NON_OPTIMAL_HOSTS: Dict[str, str] = {
+    "tokyo.mainnet.block-engine.jito.wtf": (
+        "TOKYO_NON_OPTIMAL_FOR_SOLANA_JITO: the APEX Tokyo server is placed for Hyperliquid; Solana leader and stake traffic is "
+        "mainly EU/US, so use Frankfurt, Amsterdam or NY for Jito bundles"),
+}
+JITO_BUNDLE_PATH = "/api/v1/bundles"
+JITO_MAX_TXS_PER_BUNDLE = 5
+JITO_MIN_TIP_LAMPORTS = 1000
+SOLANA_MAX_TX_BYTES = 1232
+_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_B58_INDEX = {ch: i for i, ch in enumerate(_B58_ALPHABET)}
+
+
+def b58decode(text: str, max_len: int = 2048) -> bytes:
+    if not isinstance(text, str) or not text or len(text) > max_len:
+        raise TransportBlocked("BASE58_INVALID", "empty or too long")
+    n = 0
+    for ch in text:
+        idx = _B58_INDEX.get(ch)
+        if idx is None:
+            raise TransportBlocked("BASE58_INVALID", "character outside the base58 alphabet")
+        n = n * 58 + idx
+    body = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    return b"\x00" * (len(text) - len(text.lstrip("1"))) + body
+
+
+def _b64decode(text: Any, max_bytes: int, code: str) -> bytes:
+    if not isinstance(text, str) or not text or len(text) > 4 * ((max_bytes + 2) // 3) + 4:
+        raise TransportBlocked(code, "empty or too long")
+    try:
+        data = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        raise TransportBlocked(code, "not strict base64") from None
+    if not data or len(data) > max_bytes:
+        raise TransportBlocked(code, "decoded size out of range")
+    return data
+
+
+def _compact_u16(data: bytes, offset: int) -> Tuple[int, int]:
+    value = 0
+    for i in range(3):
+        if offset + i >= len(data):
+            raise TransportBlocked("SOLANA_TX_MALFORMED", "truncated compact-u16")
+        byte = data[offset + i]
+        value |= (byte & 0x7F) << (7 * i)
+        if not byte & 0x80:
+            return value, offset + i + 1
+    raise TransportBlocked("SOLANA_TX_MALFORMED", "compact-u16 too long")
+
+
+def validate_solana_signed_tx(data: bytes) -> int:
+    """Serialized Solana transaction with >= 1 non-zero signature and within the 1232-byte packet. Returns signature count."""
+    if not 1 <= len(data) <= SOLANA_MAX_TX_BYTES:
+        raise TransportBlocked("SOLANA_TX_SIZE", f"1..{SOLANA_MAX_TX_BYTES} bytes")
+    count, off = _compact_u16(data, 0)
+    if count < 1:
+        raise TransportBlocked("SOLANA_TX_UNSIGNED", "zero signatures")
+    if len(data) < off + 64 * count + 3:
+        raise TransportBlocked("SOLANA_TX_MALFORMED", "shorter than its signatures and message header")
+    zero = bytes(64)
+    for i in range(count):
+        if data[off + 64 * i: off + 64 * (i + 1)] == zero:
+            raise TransportBlocked("SOLANA_TX_UNSIGNED", f"signature {i} is empty")
+    return count
+
+
+@dataclass(frozen=True)
+class JitoBundle:
+    bundle_id: str
+    txs_base64: Tuple[str, ...]
+    tip_lamports: Decimal
+    input_encoding: str
+
+
+class SolanaJitoBundleTransport(_RelayTransportBase):
+    """Jito bundle: simulateBundle on a Jito-enabled RPC, getBalance floor, then sendBundle to an allowlisted block engine."""
+
+    ARM_ENV = "APEX_SOLANA_JITO_LIVE_ARMED"
+    VENUE = "solana_jito"
+    ALLOWED_METHODS = frozenset({"simulateBundle", "sendBundle", "getBalance"})
+
+    def __init__(self, *, block_engine_url: str, simulation_rpc_url: str, fee_payer: str, max_tip_lamports: Any,
+                 min_balance_lamports: Any, simulation_allowed_hosts: Optional[Sequence[str]] = None,
+                 allow_non_optimal_region: bool = False, env: Optional[Mapping[str, str]] = None, allow_network: bool = False,
+                 poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
+                 test_allow_private_hosts: bool = False) -> None:
+        super().__init__(env=env, allow_network=allow_network, poster=poster, timeout_s=timeout_s,
+                         test_allow_private_hosts=test_allow_private_hosts)
+        if not isinstance(allow_non_optimal_region, bool):
+            raise TransportBlocked("FLAG_NOT_BOOL", "allow_non_optimal_region")
+        engines = JITO_BLOCK_ENGINE_HOSTS | (frozenset(JITO_NON_OPTIMAL_HOSTS) if allow_non_optimal_region else frozenset())
+        try:
+            self.block_engine = validate_relay_url(block_engine_url, engines, required_path=JITO_BUNDLE_PATH,
+                                                   allow_private_for_tests=self._test_private)
+        except TransportBlocked as exc:
+            host = (urllib.parse.urlsplit(block_engine_url).hostname or "") if isinstance(block_engine_url, str) else ""
+            if exc.code == "RELAY_HOST_NOT_ALLOWLISTED" and host in JITO_NON_OPTIMAL_HOSTS:
+                raise TransportBlocked("JITO_REGION_NON_OPTIMAL", JITO_NON_OPTIMAL_HOSTS[host]) from None
+            raise
+        if self.block_engine.host in JITO_NON_OPTIMAL_HOSTS:
+            self._warnings.append(JITO_NON_OPTIMAL_HOSTS[self.block_engine.host])
+        self.simulation_rpc = validate_relay_url(simulation_rpc_url, _hosts(simulation_allowed_hosts, "simulation_allowed_hosts"),
+                                                 allow_private_for_tests=self._test_private)
+        if not isinstance(fee_payer, str) or len(b58decode(fee_payer, 64)) != 32:
+            raise TransportBlocked("SOLANA_PUBKEY_INVALID", "fee_payer must be a base58 32-byte public key")
+        self.fee_payer = fee_payer
+        self.max_tip_lamports = strict_decimal(max_tip_lamports, "max_tip_lamports", integral=True,
+                                               min_value=Decimal(JITO_MIN_TIP_LAMPORTS))
+        self.min_balance_lamports = strict_decimal(min_balance_lamports, "min_balance_lamports", integral=True,
+                                                   min_value=Decimal(0))
+
+    @property
+    def warnings(self) -> List[str]:
+        return list(self._warnings)
+
+    def build_bundle(self, txs: Sequence[str], *, tip_lamports: Any, encoding: str = "base64") -> JitoBundle:
+        """`tip_lamports` is the tip the signer put in the bundle's own transfer to a Jito tip account (declared, then capped)."""
+        if encoding not in ("base64", "base58"):
+            raise TransportBlocked("SOLANA_ENCODING_INVALID", "base64 or base58")
+        if isinstance(txs, (str, bytes)) or not isinstance(txs, (list, tuple)):
+            raise TransportBlocked("JITO_BUNDLE_TXS_INVALID", "a list of signed serialized transactions")
+        if not 1 <= len(txs) <= JITO_MAX_TXS_PER_BUNDLE:
+            raise TransportBlocked("JITO_MAX_5_TXS", f"a Jito bundle holds 1..{JITO_MAX_TXS_PER_BUNDLE} transactions")
+        raw: List[bytes] = []
+        for t in txs:
+            data = b58decode(t, 1800) if encoding == "base58" else _b64decode(t, SOLANA_MAX_TX_BYTES, "BASE64_INVALID")
+            validate_solana_signed_tx(data)
+            raw.append(data)
+        if len(set(raw)) != len(raw):
+            raise TransportBlocked("JITO_BUNDLE_DUPLICATE_TX")
+        tip = strict_decimal(tip_lamports, "tip_lamports", integral=True, min_value=Decimal(JITO_MIN_TIP_LAMPORTS))
+        if tip > self.max_tip_lamports:
+            raise TransportBlocked("JITO_TIP_ABOVE_CAP", f"{tip} > max_tip_lamports {self.max_tip_lamports}")
+        b64 = tuple(base64.b64encode(d).decode("ascii") for d in raw)
+        bid = _bundle_id("jito_bundle", {"txs_sha256": [_sha256_hex(d) for d in raw], "tip_lamports": str(tip)})
+        bundle = JitoBundle(bid, b64, tip, encoding)
+        self._register(bid, bundle)
+        return bundle
+
+    def _simulation(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
+        b: JitoBundle = rec.bundle
+        n = len(b.txs_base64)
+        return self.simulation_rpc, rpc_payload("simulateBundle", [
+            {"encodedTransactions": list(b.txs_base64)},
+            {"preExecutionAccountsConfigs": [None] * n, "postExecutionAccountsConfigs": [None] * n},
+        ])
+
+    def _judge_simulation(self, rec: _Record, result: Any) -> Tuple[bool, str, Dict[str, Any]]:
+        value = result.get("value") if isinstance(result, dict) else None
+        if not isinstance(value, dict) or "summary" not in value:
+            return False, "MALFORMED_SIMULATION", {}
+        summary = value.get("summary")
+        if summary == "succeeded":
+            rows = value.get("transactionResults")
+            return True, "SIMULATION_OK", {"transactions": len(rows) if isinstance(rows, list) else None}
+        return False, "SIMULATION_FAILED", {"summary": _clean_text(json.dumps(summary, default=str))}
+
+    def _balance(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
+        return self.simulation_rpc, rpc_payload("getBalance", [self.fee_payer, {"commitment": "confirmed"}])
+
+    def _judge_balance(self, rec: _Record, result: Any) -> Tuple[bool, Dict[str, Any]]:
+        b: JitoBundle = rec.bundle
+        value = result.get("value") if isinstance(result, dict) else None
+        lamports = _amount_from_reply(value, "getBalance")
+        need = _EXACT.add(self.min_balance_lamports, b.tip_lamports)
+        detail = {"balance_lamports": str(lamports), "balance_sol": str(lamports_to_sol(lamports)),
+                  "floor_lamports": str(self.min_balance_lamports), "tip_lamports": str(b.tip_lamports),
+                  "required_lamports": str(need)}
+        return lamports >= need, detail
+
+    def _send(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
+        b: JitoBundle = rec.bundle
+        return self.block_engine, rpc_payload("sendBundle", [list(b.txs_base64), {"encoding": "base64"}])
+
+    def _judge_send(self, rec: _Record, result: Any) -> Tuple[str, str, Dict[str, Any]]:
+        if isinstance(result, str) and re.fullmatch(r"[0-9a-fA-F]{64}", result):
+            return STATE_SENT, "BLOCK_ENGINE_ACCEPTED", {"jito_bundle_id": result.lower()}
+        return STATE_SEND_UNCONFIRMED, "BLOCK_ENGINE_REPLY_WITHOUT_BUNDLE_ID", {}
+
+
+# --------------------------------------------------------------------------------------------------------- Sui PTB
+SUI_MAX_TX_BYTES = 128 * 1024                # protocol max transaction size, used as a local bound
+SUI_REQUEST_TYPES = ("WaitForLocalExecution", "WaitForEffectsCert")
+SUI_COIN_TYPE = "0x2::sui::SUI"
+_SUI_SIG_FLAGS = frozenset({0x00, 0x01, 0x02, 0x03, 0x05, 0x06})   # ed25519, secp256k1, secp256r1, multisig, zkLogin, passkey
+_SUI_ADDR_RE = re.compile(r"0x[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class SuiPtb:
+    bundle_id: str
+    tx_bytes_b64: str
+    signatures_b64: Tuple[str, ...]
+    gas_budget_mist: Decimal
+
+
+class SuiPtbTransport(_RelayTransportBase):
+    """Sui PTB: dry-run (status == success, exact gas budget) -> balance floor -> execute. No default host (JSON-RPC deprecation)."""
+
+    ARM_ENV = "APEX_SUI_PTB_LIVE_ARMED"
+    VENUE = "sui_ptb"
+    ALLOWED_METHODS = frozenset({"sui_dryRunTransactionBlock", "sui_executeTransactionBlock", "suix_getBalance"})
+
+    def __init__(self, *, rpc_url: str, allowed_hosts: Optional[Sequence[str]], sender: str, max_gas_budget_mist: Any,
+                 gas_floor_mist: Any, request_type: str = "WaitForLocalExecution", env: Optional[Mapping[str, str]] = None,
+                 allow_network: bool = False, poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
+                 test_allow_private_hosts: bool = False) -> None:
+        super().__init__(env=env, allow_network=allow_network, poster=poster, timeout_s=timeout_s,
+                         test_allow_private_hosts=test_allow_private_hosts)
+        if request_type not in SUI_REQUEST_TYPES:
+            raise TransportBlocked("SUI_REQUEST_TYPE_INVALID", _clean_text(request_type))
+        self.rpc = validate_relay_url(rpc_url, _hosts(allowed_hosts, "allowed_hosts"), allow_private_for_tests=self._test_private)
+        if not isinstance(sender, str) or not _SUI_ADDR_RE.fullmatch(sender):
+            raise TransportBlocked("SUI_ADDRESS_INVALID", "sender must be 0x + 64 lowercase hex (public address)")
+        self.sender = sender
+        self.request_type = request_type
+        self.max_gas_budget_mist = strict_decimal(max_gas_budget_mist, "max_gas_budget_mist", integral=True,
+                                                  min_value=Decimal(1))
+        self.gas_floor_mist = strict_decimal(gas_floor_mist, "gas_floor_mist", integral=True, min_value=Decimal(0))
+        self._warnings.append("SUI_JSON_RPC_DEPRECATED: confirm the provider still serves sui_* JSON-RPC before arming")
+
+    def build_transaction(self, tx_bytes_b64: str, signatures_b64: Sequence[str], *, gas_budget_mist: Any) -> SuiPtb:
+        tx = _b64decode(tx_bytes_b64, SUI_MAX_TX_BYTES, "SUI_TX_BYTES_INVALID")
+        if isinstance(signatures_b64, (str, bytes)) or not isinstance(signatures_b64, (list, tuple)):
+            raise TransportBlocked("SUI_SIGNATURES_INVALID", "a list of base64 serialized signatures")
+        if not 1 <= len(signatures_b64) <= 10:
+            raise TransportBlocked("SUI_SIGNATURES_INVALID", "1..10 signatures (explicitly signed PTB required)")
+        for s in signatures_b64:
+            sig = _b64decode(s, 4096, "SUI_SIGNATURE_INVALID")
+            if sig[0] not in _SUI_SIG_FLAGS or len(sig) < 65:
+                raise TransportBlocked("SUI_SIGNATURE_INVALID", "unknown scheme flag or too short")
+        budget = strict_decimal(gas_budget_mist, "gas_budget_mist", integral=True, min_value=Decimal(1))
+        if budget > self.max_gas_budget_mist:
+            raise TransportBlocked("SUI_GAS_BUDGET_ABOVE_CAP", f"{budget} > {self.max_gas_budget_mist}")
+        canon_tx = base64.b64encode(tx).decode("ascii")
+        bid = _bundle_id("sui_ptb", {"tx_sha256": _sha256_hex(tx), "gas_budget_mist": str(budget)})
+        ptb = SuiPtb(bid, canon_tx, tuple(signatures_b64), budget)
+        self._register(bid, ptb)
+        return ptb
+
+    def _simulation(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
+        return self.rpc, rpc_payload("sui_dryRunTransactionBlock", [rec.bundle.tx_bytes_b64])
+
+    def _judge_simulation(self, rec: _Record, result: Any) -> Tuple[bool, str, Dict[str, Any]]:
+        p: SuiPtb = rec.bundle
+        effects = result.get("effects") if isinstance(result, dict) else None
+        status = effects.get("status") if isinstance(effects, dict) else None
+        if not isinstance(status, dict) or status.get("status") != "success":
+            err = status.get("error") if isinstance(status, dict) else None
+            return False, "DRY_RUN_FAILED", {"error": _clean_text(str(err))} if err else {}
+        gas_data = (result.get("input") or {}).get("gasData") if isinstance(result.get("input"), dict) else None
+        if not isinstance(gas_data, dict) or "budget" not in gas_data:
+            return False, "GAS_BUDGET_UNVERIFIED", {}
+        declared = _amount_from_reply(gas_data.get("budget"), "gasData.budget")
+        if declared != p.gas_budget_mist:
+            return False, "GAS_BUDGET_MISMATCH", {"signed_budget": str(declared), "declared_budget": str(p.gas_budget_mist)}
+        owner = gas_data.get("owner")
+        if owner is not None and owner != self.sender:
+            return False, "GAS_OWNER_MISMATCH", {}
+        used = effects.get("gasUsed")
+        if not isinstance(used, dict):
+            return False, "GAS_USED_MISSING", {}
+        comp = _amount_from_reply(used.get("computationCost"), "computationCost")
+        storage = _amount_from_reply(used.get("storageCost"), "storageCost")
+        rebate = _amount_from_reply(used.get("storageRebate", "0"), "storageRebate")
+        gross = _EXACT.add(comp, storage)
+        if gross > p.gas_budget_mist:
+            return False, "GAS_BUDGET_EXCEEDED", {"gross_gas_mist": str(gross), "budget_mist": str(p.gas_budget_mist)}
+        return True, "DRY_RUN_OK", {"gross_gas_mist": str(gross), "net_gas_mist": str(_EXACT.subtract(gross, rebate)),
+                                    "budget_mist": str(p.gas_budget_mist)}
+
+    def _balance(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
+        return self.rpc, rpc_payload("suix_getBalance", [self.sender, SUI_COIN_TYPE])
+
+    def _judge_balance(self, rec: _Record, result: Any) -> Tuple[bool, Dict[str, Any]]:
+        p: SuiPtb = rec.bundle
+        total = _amount_from_reply(result.get("totalBalance") if isinstance(result, dict) else None, "totalBalance")
+        need = _EXACT.add(self.gas_floor_mist, p.gas_budget_mist)
+        return total >= need, {"balance_mist": str(total), "balance_sui": str(mist_to_sui(total)),
+                               "floor_mist": str(self.gas_floor_mist), "required_mist": str(need)}
+
+    def _send(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
+        p: SuiPtb = rec.bundle
+        return self.rpc, rpc_payload("sui_executeTransactionBlock", [p.tx_bytes_b64, list(p.signatures_b64),
+                                                                     {"showEffects": True}, self.request_type])
+
+    def _judge_send(self, rec: _Record, result: Any) -> Tuple[str, str, Dict[str, Any]]:
+        if not isinstance(result, dict):
+            return STATE_SEND_UNCONFIRMED, "MALFORMED_EXECUTE_REPLY", {}
+        digest = result.get("digest")
+        status = (result.get("effects") or {}).get("status") if isinstance(result.get("effects"), dict) else None
+        if not isinstance(digest, str) or not isinstance(status, dict):
+            return STATE_SEND_UNCONFIRMED, "EXECUTE_REPLY_WITHOUT_EFFECTS", {}
+        if status.get("status") == "success":
+            return STATE_SENT, "EXECUTED_SUCCESS", {"digest": _clean_text(digest, 64)}
+        return STATE_SEND_FAILED, "EFFECTS_FAILURE", {"digest": _clean_text(digest, 64), "error": _clean_text(str(status.get("error")))}
+
+
+__all__ = [
+    "LIVE_ORDER_CAPABLE", "TransportBlocked", "TransportResult", "RelayEndpoint", "strict_decimal", "validate_relay_url",
+    "canonical_json", "parse_reply", "rpc_payload", "https_post_pinned", "wei_to_eth", "lamports_to_sol", "mist_to_sui",
+    "EvmBundle", "EvmPrivateRelayTransport", "validate_evm_raw_tx", "EVM_CHAINS",
+    "JitoBundle", "SolanaJitoBundleTransport", "validate_solana_signed_tx", "b58decode", "JITO_BLOCK_ENGINE_HOSTS",
+    "JITO_NON_OPTIMAL_HOSTS", "JITO_MAX_TXS_PER_BUNDLE", "JITO_MIN_TIP_LAMPORTS",
+    "SuiPtb", "SuiPtbTransport", "SUI_REQUEST_TYPES",
+]

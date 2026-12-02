@@ -1,0 +1,665 @@
+"""Unified 7-venue fleet launcher (Wave 52-3, Lane B, standalone): SHADOW_DRY_RUN by default, owner-armed per venue.
+
+One deterministic lifecycle over the seven live venue rails. The launcher never talks to a venue itself: each rail registers a
+handler (`submit`, `halt`, `flatten`) and the launcher decides, journals and dispatches. No live entry point imports this module
+(tests/test_live_reachability.py), so LIVE_ORDER_CAPABLE stays False until an armed entry point wires it in through Lane B review.
+
+MODES
+  SHADOW_DRY_RUN (default)  every intent on all 7 rails is evaluated against the same gates live would use (Center Book netting,
+                            proof gate, caps, slippage telemetry); handlers' submit() is never called; $0 live capital at risk.
+  LIVE_OWNER_ARMED          an intent is dispatched only when ALL hold:
+                              (a) env APEX_UNIVERSAL_FLEET_MASTER_ARMED == "1" exactly
+                              (b) env APEX_<RAIL>_LIVE_ARMED == "1" exactly for that rail (the owner arms 1, 3 or every rail one by one)
+                              (c) no in-process halt latch and no GLOBAL_HALT file; a symlinked, non-regular or unreadable
+                                  GLOBAL_HALT (or a symlinked state dir) counts as halted (fail closed)
+                              (d) intent.proof_gate_passed is True (the bool True; truthy values are refused)
+                              (e) a per-rail notional cap > 0 is configured and this cycle's admitted notional stays within it
+                            plus: the journal chain verifies, the rail has a handler, the intent id was never dispatched before,
+                            expected slippage <= the intent's limit, and no opposite-side opening on the same rail and symbol
+                            (Center Book: net internally instead of crossing on a venue, which risks a self-trade).
+                            Reduce-only intents skip the proof gate, cap consumption, slippage limit and cross check, but still
+                            need (a), (b), (c) and a configured cap: after a halt, reductions belong to the rails' FLATTEN.
+  MT5_GOLD_FX_BRIDGE is LIVE-LOCKED: the owner's standing rule is that MT5 is read-only (Strategy Tester or demo only, never a live
+  account), so arming its env flag never dispatches; it stays evaluated in shadow.
+
+STATE TRANSITIONS
+  per cycle:  EVALUATE (pure: gates, netting, caps) -> for each admitted intent, in deterministic rail/intent order:
+              re-check halt latch -> journal LIVE_DISPATCH_INTENT (write-ahead; failure blocks this and every later dispatch)
+              -> handler.submit(order) -> DISPATCHED | DISPATCH_ERROR_UNCONFIRMED -> journal LIVE_DISPATCH_RESULT -> journal CYCLE.
+  halt:       any state --emergency_global_halt--> HALTED (process latch, never cleared in-process; the owner removes
+              GLOBAL_HALT by hand and restarts to re-arm).
+
+INVARIANTS
+  L1  submit() is called only in LIVE_OWNER_ARMED with every gate above true at evaluation and the halt latch re-checked just before.
+  L2  No dispatch without a durable journal record written first; an intent id is dispatched at most once, across restarts too
+      (the journal is replayed on start: lookup first, never blindly resend). Each order carries a deterministic client id.
+  L3  emergency_global_halt() latches first, then writes GLOBAL_HALT (write_durable, never through a symlink), then sends halt() and
+      flatten() to every registered rail. Arming, mode, proof gates, handler errors and journal errors never stop it.
+  L4  The journal is hash chained (sha256 over canonical JSON, prev -> hash), written whole with write_durable, holds no floats
+      (Decimal as strings) and no secrets (secret-looking keys are redacted). A chain that does not verify blocks live dispatch.
+  L5  Money is exact Decimal; float and bool are refused as numbers; NaN/Infinity and unbounded exponents are refused.
+
+FAILURE MODES
+  crash after the write-ahead record and before submit returns -> on restart the id is in the journal and is never resent;
+              the rail's own reconcile decides whether the order exists (lookup by client id).
+  submit raises / times out -> DISPATCH_ERROR_UNCONFIRMED, never retried here.
+  journal unwritable (disk, symlink, tampered chain) -> live dispatch blocked; halt still runs and reports the journal error.
+  GLOBAL_HALT unreadable / symlinked -> treated as halted.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import ROUND_HALF_EVEN, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow, Rounded
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from apex.fsutil import write_durable
+
+LIVE_ORDER_CAPABLE = False
+MODULE_ID = "apex.live.universal_fleet_launcher"
+
+VENUE_RAILS: Tuple[str, ...] = (
+    "HL_UNIVERSAL_PERP_HIP3",
+    "ZERO_CAP_MEV_FLASHLOAN_11BOTS",
+    "CEX_MULTI_VENUE_PERP_SPOT",
+    "MT5_GOLD_FX_BRIDGE",
+    "DERIBIT_OPTIONS_VOL_SURFACE",
+    "PREDICTION_MARKETS_WEATHER",
+    "DEFI_YIELD_ACTIVE_CLMM_LP",
+)
+MODE_SHADOW_DRY_RUN = "SHADOW_DRY_RUN"
+MODE_LIVE_OWNER_ARMED = "LIVE_OWNER_ARMED"
+FLEET_MODES: Tuple[str, ...] = (MODE_SHADOW_DRY_RUN, MODE_LIVE_OWNER_ARMED)
+MASTER_ARM_ENV = "APEX_UNIVERSAL_FLEET_MASTER_ARMED"
+GLOBAL_HALT_NAME = "GLOBAL_HALT"
+JOURNAL_NAME = "universal_fleet_journal.jsonl"
+LIVE_LOCKED_RAILS: Dict[str, str] = {"MT5_GOLD_FX_BRIDGE": "MT5_READ_ONLY_TESTER_DEMO_ONLY"}
+DEFAULT_MAX_SLIPPAGE_BPS = Decimal(50)        # desk.execution.MAX_SLIPPAGE is 0.5 % of mid
+MAX_NOTIONAL_USD = Decimal(10) ** 12
+MAX_JOURNAL_ENTRIES = 20000                   # each append rewrites the file; the owner archives and starts a new chain past this
+JOURNAL_LOCK_TIMEOUT_S = 2                    # the halt path waits at most this long for the journal, and only after dispatching
+GENESIS = "GENESIS"
+
+_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}")
+_SYMBOL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,47}")
+_SECRET_KEY_RE = re.compile(r"(?i)(private|secret|token|passw|mnemonic|seed|api_?key|signature|auth|cookie|bearer|credential)")
+_TELEMETRY = Context(prec=50, rounding=ROUND_HALF_EVEN)       # slippage averages only (reported, rounded to 0.0001 bp)
+_EXACT = Context(prec=80, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact, Rounded])
+_USD_MAX_DP = 8
+_BPS_QUANTUM = Decimal("0.0001")
+_MAX_ABS_EXPONENT = 40
+
+
+def venue_arm_env(rail_id: str) -> str:
+    return f"APEX_{rail_id}_LIVE_ARMED"
+
+
+class FleetJournalError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+# --------------------------------------------------------------------------------------------------------- exact numbers
+def _strict_decimal(value: Any, name: str, *, lo: Decimal, hi: Decimal) -> Decimal:
+    if isinstance(value, bool) or isinstance(value, float) or not isinstance(value, (int, str, Decimal)):
+        raise ValueError(f"{name}: {type(value).__name__} is not int, str or Decimal (no float, no bool)")
+    if isinstance(value, str):
+        if not value.strip() or len(value) > 96:
+            raise ValueError(f"{name}: empty or too long")
+        try:
+            d = Decimal(value.strip())
+        except InvalidOperation:
+            raise ValueError(f"{name}: not a decimal") from None
+    elif isinstance(value, int):
+        if value.bit_length() > 160:
+            raise ValueError(f"{name}: out of bounds")
+        d = Decimal(value)
+    else:
+        d = value
+    if not d.is_finite():
+        raise ValueError(f"{name}: NaN/Infinity refused")
+    if d.is_zero():
+        d = Decimal(0)
+    else:
+        exp = d.as_tuple().exponent
+        if abs(d.adjusted()) > _MAX_ABS_EXPONENT or (isinstance(exp, int) and -exp > _MAX_ABS_EXPONENT):
+            raise ValueError(f"{name}: exponent out of bounds")
+    if d < lo or d > hi:
+        raise ValueError(f"{name}: outside [{lo}, {hi}]")
+    return d
+
+
+def _dsum(values: Any) -> Decimal:
+    total = Decimal(0)
+    for v in values:
+        total = _EXACT.add(total, v)
+    return total
+
+
+def _clean(value: Any, limit: int = 160) -> str:
+    txt = value if isinstance(value, str) else type(value).__name__
+    return "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in txt)[:limit]
+
+
+# --------------------------------------------------------------------------------------------------------- intents
+@dataclass(frozen=True)
+class StrategyIntent:
+    intent_id: str
+    rail_id: str
+    strategy_id: str
+    symbol: str
+    side: str
+    notional_usd: Any
+    proof_gate_passed: Any
+    reduce_only: bool = False
+    expected_slippage_bps: Any = Decimal(0)
+    max_slippage_bps: Any = DEFAULT_MAX_SLIPPAGE_BPS
+
+    def __post_init__(self) -> None:
+        for name in ("intent_id", "strategy_id"):
+            v = getattr(self, name)
+            if not isinstance(v, str) or not _ID_RE.fullmatch(v):
+                raise ValueError(f"{name} must match {_ID_RE.pattern}")
+        if self.rail_id not in VENUE_RAILS:
+            raise ValueError(f"unknown rail_id {_clean(self.rail_id)}")
+        if not isinstance(self.symbol, str) or not _SYMBOL_RE.fullmatch(self.symbol):
+            raise ValueError("symbol invalid")
+        if self.side not in ("BUY", "SELL"):
+            raise ValueError("side must be BUY or SELL")
+        if type(self.proof_gate_passed) is not bool:
+            raise ValueError("proof_gate_passed must be the bool True or False")
+        if type(self.reduce_only) is not bool:
+            raise ValueError("reduce_only must be a bool")
+        notional = _strict_decimal(self.notional_usd, "notional_usd", lo=Decimal(0), hi=MAX_NOTIONAL_USD)
+        if notional <= 0:
+            raise ValueError("notional_usd must be > 0")
+        if -notional.as_tuple().exponent > _USD_MAX_DP:
+            raise ValueError(f"notional_usd: at most {_USD_MAX_DP} decimal places")
+        object.__setattr__(self, "notional_usd", notional)
+        object.__setattr__(self, "expected_slippage_bps",
+                           _strict_decimal(self.expected_slippage_bps, "expected_slippage_bps", lo=Decimal(0), hi=Decimal(10000)))
+        object.__setattr__(self, "max_slippage_bps",
+                           _strict_decimal(self.max_slippage_bps, "max_slippage_bps", lo=Decimal(0), hi=Decimal(10000)))
+
+    @property
+    def client_id(self) -> str:
+        """Deterministic 16-byte client order id (0x + 32 hex), the same on every retry or restart."""
+        return "0x" + hashlib.sha256(f"apex-fleet|{self.rail_id}|{self.intent_id}".encode("ascii")).hexdigest()[:32]
+
+
+# --------------------------------------------------------------------------------------------------------- flags and symlinks
+def _is_symlink(path: Path) -> bool:
+    """Single seam for symlink checks (tests substitute it on hosts where creating a symlink needs privileges)."""
+    return path.is_symlink()
+
+
+def probe_flag(path: Path) -> Tuple[str, Optional[str]]:
+    """('absent' | 'active' | 'unknown', error code). Unknown is fail-closed: callers treat it as an active halt."""
+    try:
+        if _is_symlink(path.parent):
+            return "unknown", "STATE_DIR_SYMLINK"
+        if not os.path.lexists(path):
+            return "absent", None
+        if _is_symlink(path):
+            return "unknown", "SYMLINK_FORBIDDEN"
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return "unknown", "NON_REGULAR_FLAG"
+        return "active", None
+    except OSError:
+        return "unknown", "FLAG_PROBE_ERROR"
+
+
+def _symlink_refusal(path: Path) -> Optional[str]:
+    try:
+        if _is_symlink(path.parent):
+            return "PARENT_SYMLINK"
+        for p in (path, path.with_name(path.name + ".bak")):
+            if _is_symlink(p):
+                return "TARGET_SYMLINK"
+            if os.path.lexists(p) and not stat.S_ISREG(os.lstat(p).st_mode):
+                return "TARGET_NOT_REGULAR"
+    except OSError:
+        return "PROBE_ERROR"
+    return None
+
+
+# --------------------------------------------------------------------------------------------------------- hash-chained journal
+def _journal_safe(obj: Any, depth: int = 0) -> Any:
+    """Decimal -> str; floats refused; secret-looking keys redacted; strings cleaned and bounded."""
+    if depth > 12:
+        raise FleetJournalError("JOURNAL_PAYLOAD_TOO_DEEP")
+    if obj is None or isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        raise FleetJournalError("JOURNAL_FLOAT_REFUSED")
+    if isinstance(obj, int):
+        return obj
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise FleetJournalError("JOURNAL_NON_FINITE_REFUSED")
+        return str(obj)
+    if isinstance(obj, str):
+        return _clean(obj, 512)
+    if isinstance(obj, (list, tuple)):
+        return [_journal_safe(v, depth + 1) for v in obj]
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            key = _clean(str(k), 64)
+            out[key] = "[REDACTED]" if _SECRET_KEY_RE.search(key) else _journal_safe(v, depth + 1)
+        return out
+    return _clean(type(obj).__name__)
+
+
+def _canon(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+
+
+def _refuse_float(token: str) -> Any:
+    raise ValueError("float in journal")
+
+
+def _refuse_constant(token: str) -> Any:
+    raise ValueError("non-finite constant in journal")
+
+
+_ENTRY_KEYS = frozenset({"v", "seq", "ts_utc", "kind", "payload", "prev", "hash"})
+
+
+def _read_chain(path: Path) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"ok": True, "entries": 0, "tip": GENESIS, "first_bad_seq": None, "reason": None,
+                           "_lines": [], "_dispatched": set()}
+
+    def bad(seq: Optional[int], reason: str) -> Dict[str, Any]:
+        out.update(ok=False, first_bad_seq=seq, reason=reason, _lines=[], _dispatched=set())
+        return out
+
+    try:
+        if _is_symlink(path.parent) or _is_symlink(path):
+            return bad(None, "JOURNAL_SYMLINK")
+        if not os.path.lexists(path):
+            return out
+        raw = path.read_bytes()
+    except OSError:
+        return bad(None, "JOURNAL_UNREADABLE")
+    if not raw:
+        return out
+    if not raw.endswith(b"\n"):
+        return bad(raw.count(b"\n"), "TORN_OR_TRUNCATED_TAIL")
+    lines = [ln + b"\n" for ln in raw[:-1].split(b"\n")]
+    prev = GENESIS
+    dispatched: Set[str] = set()
+    for i, line in enumerate(lines):
+        try:
+            entry = json.loads(line.decode("ascii"), parse_float=_refuse_float, parse_constant=_refuse_constant)
+        except (ValueError, UnicodeDecodeError):
+            return bad(i, "UNPARSEABLE_ENTRY")
+        if not isinstance(entry, dict) or set(entry) != _ENTRY_KEYS:
+            return bad(i, "SCHEMA_MISMATCH")
+        if entry.get("seq") != i or isinstance(entry.get("seq"), bool):
+            return bad(i, "SEQ_GAP")
+        if entry.get("prev") != prev:
+            return bad(i, "PREV_HASH_MISMATCH")
+        body = {k: v for k, v in entry.items() if k != "hash"}
+        if hashlib.sha256(_canon(body)).hexdigest() != entry.get("hash"):
+            return bad(i, "HASH_MISMATCH")
+        if _canon(entry) + b"\n" != line:
+            return bad(i, "NON_CANONICAL_LINE")
+        if entry.get("kind") == "LIVE_DISPATCH_INTENT" and isinstance(entry.get("payload"), dict):
+            iid = entry["payload"].get("intent_id")
+            if isinstance(iid, str):
+                dispatched.add(iid)
+        prev = entry["hash"]
+    out.update(entries=len(lines), tip=prev, _lines=lines, _dispatched=dispatched)
+    return out
+
+
+def verify_fleet_journal(path: Any) -> Dict[str, Any]:
+    """Recomputes every hash and link. {'ok', 'entries', 'tip', 'first_bad_seq', 'reason'}."""
+    res = _read_chain(Path(path))
+    return {k: v for k, v in res.items() if not k.startswith("_")}
+
+
+class FleetJournal:
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        res = _read_chain(self.path)
+        self._lines: List[bytes] = list(res["_lines"])
+        self._tip: str = res["tip"]
+        self._dispatched: Set[str] = set(res["_dispatched"])
+        self.broken: Optional[str] = None if res["ok"] else f"{res['reason']}@{res['first_bad_seq']}"
+
+    @property
+    def entries(self) -> int:
+        return len(self._lines)
+
+    def was_dispatched(self, intent_id: str) -> bool:
+        return intent_id in self._dispatched
+
+    def append(self, kind: str, payload: Dict[str, Any], ts_utc: str, *, lock_timeout_s: Optional[int] = None) -> str:
+        acquired = self._lock.acquire() if lock_timeout_s is None else self._lock.acquire(timeout=lock_timeout_s)
+        if not acquired:
+            raise FleetJournalError("JOURNAL_BUSY")
+        try:
+            if self.broken:
+                raise FleetJournalError("JOURNAL_CHAIN_BROKEN")
+            if len(self._lines) >= MAX_JOURNAL_ENTRIES:
+                raise FleetJournalError("JOURNAL_FULL_ARCHIVE_AND_ROTATE")
+            refusal = _symlink_refusal(self.path)
+            if refusal:
+                raise FleetJournalError(f"JOURNAL_{refusal}")
+            body = {"v": 1, "seq": len(self._lines), "ts_utc": _clean(ts_utc, 40), "kind": _clean(kind, 48),
+                    "payload": _journal_safe(payload), "prev": self._tip}
+            digest = hashlib.sha256(_canon(body)).hexdigest()
+            line = _canon({**body, "hash": digest}) + b"\n"
+            new_lines = self._lines + [line]
+            try:
+                write_durable(self.path, b"".join(new_lines), backup=True)
+            except OSError as exc:
+                raise FleetJournalError(f"JOURNAL_WRITE_FAILED:{type(exc).__name__}") from None
+            self._lines = new_lines
+            self._tip = digest
+            if kind == "LIVE_DISPATCH_INTENT" and isinstance(payload.get("intent_id"), str):
+                self._dispatched.add(payload["intent_id"])
+            return digest
+        finally:
+            self._lock.release()
+
+
+# --------------------------------------------------------------------------------------------------------- launcher
+class UniversalFleetLauncher:
+    def __init__(self, state_dir: Any, *, mode: str = MODE_SHADOW_DRY_RUN, venue_caps_usd: Optional[Mapping[str, Any]] = None,
+                 env: Optional[Mapping[str, str]] = None, clock: Optional[Callable[[], datetime]] = None) -> None:
+        if mode not in FLEET_MODES:
+            raise ValueError(f"mode must be one of {FLEET_MODES}")
+        self.state_dir = Path(state_dir)
+        self.mode = mode
+        self._env: Mapping[str, str] = os.environ if env is None else env
+        self._clock = clock
+        self._caps: Dict[str, Decimal] = {}
+        for rail, cap in (venue_caps_usd or {}).items():
+            if rail not in VENUE_RAILS:
+                raise ValueError(f"cap for unknown rail {_clean(rail)}")
+            self._caps[rail] = _strict_decimal(cap, f"cap[{rail}]", lo=Decimal(0), hi=MAX_NOTIONAL_USD)
+        self._handlers: Dict[str, Any] = {}
+        self._halt_latch = threading.Event()
+        self._halt_reason: Optional[str] = None
+        self._cycle_lock = threading.Lock()
+        self._cycle_seq = 0
+        self.global_halt_path = self.state_dir / GLOBAL_HALT_NAME
+        self.journal = FleetJournal(self.state_dir / JOURNAL_NAME)
+
+    # ---- registration and gates
+    def register_rail(self, rail_id: str, handler: Any) -> None:
+        if rail_id not in VENUE_RAILS:
+            raise ValueError(f"unknown rail {_clean(rail_id)}")
+        for name in ("halt", "flatten"):
+            if not callable(getattr(handler, name, None)):
+                raise ValueError(f"handler for {rail_id} must provide callable {name}(reason): every rail must be haltable")
+        self._handlers[rail_id] = handler
+
+    def master_armed(self) -> bool:
+        return self._env.get(MASTER_ARM_ENV) == "1"
+
+    def venue_armed(self, rail_id: str) -> bool:
+        return self._env.get(venue_arm_env(rail_id)) == "1"
+
+    @property
+    def halted(self) -> bool:
+        return self._halt_latch.is_set()
+
+    def _now(self) -> str:
+        try:
+            dt = self._clock() if self._clock is not None else datetime.now(timezone.utc)
+            if not isinstance(dt, datetime) or dt.tzinfo is None:
+                raise ValueError("clock must return an aware datetime")
+        except Exception:
+            dt = datetime.now(timezone.utc)
+        return dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat(timespec="microseconds")
+
+    def _fleet_block_reasons(self) -> Tuple[List[str], Dict[str, Any]]:
+        reasons: List[str] = []
+        halt_state, halt_err = probe_flag(self.global_halt_path)
+        if self._halt_latch.is_set():
+            reasons.append("HALT_LATCHED")
+        if halt_state == "active":
+            reasons.append("GLOBAL_HALT_ACTIVE")
+        elif halt_state == "unknown":
+            reasons.append(f"GLOBAL_HALT_UNKNOWN_FAIL_CLOSED:{halt_err}")
+        if self.journal.broken:
+            reasons.append("JOURNAL_CHAIN_BROKEN")
+        master = self.master_armed()
+        if not master:
+            reasons.append("MASTER_NOT_ARMED")
+        gates = {"master_armed": master, "halt_latched": self._halt_latch.is_set(), "halt_reason": self._halt_reason,
+                 "global_halt_file": halt_state, "global_halt_error": halt_err, "journal_ok": self.journal.broken is None,
+                 "journal_error": self.journal.broken}
+        return reasons, gates
+
+    # ---- Center Book
+    @staticmethod
+    def _center_book(intents: Sequence[StrategyIntent]) -> Tuple[Dict[str, Any], Set[Tuple[str, str]]]:
+        symbols: Dict[str, Dict[str, Decimal]] = {}
+        sides: Dict[Tuple[str, str], Set[str]] = {}
+        for it in intents:
+            row = symbols.setdefault(it.symbol, {"buy": Decimal(0), "sell": Decimal(0)})
+            key = "buy" if it.side == "BUY" else "sell"
+            row[key] = _EXACT.add(row[key], it.notional_usd)
+            if not it.reduce_only:
+                sides.setdefault((it.rail_id, it.symbol), set()).add(it.side)
+        crossed = {k for k, v in sides.items() if len(v) == 2}
+        rows: Dict[str, Dict[str, str]] = {}
+        gross = net_abs = Decimal(0)
+        for sym, r in sorted(symbols.items()):
+            g = _EXACT.add(r["buy"], r["sell"])
+            net = _EXACT.subtract(r["buy"], r["sell"])
+            gross, net_abs = _EXACT.add(gross, g), _EXACT.add(net_abs, abs(net))
+            rows[sym] = {"gross_buy_usd": str(r["buy"]), "gross_sell_usd": str(r["sell"]), "net_usd": str(net),
+                         "internalizable_usd": str(_EXACT.subtract(g, abs(net)))}
+        out = {
+            "symbols": rows,
+            "gross_usd": str(gross), "net_abs_usd": str(net_abs), "internalizable_usd": str(_EXACT.subtract(gross, net_abs)),
+            "crossed_same_rail": [[r, s] for r, s in sorted(crossed)],
+        }
+        return out, crossed
+
+    # ---- cycle
+    def run_cycle(self, intents: Sequence[StrategyIntent]) -> Dict[str, Any]:
+        if isinstance(intents, (str, bytes)) or not isinstance(intents, (list, tuple)):
+            raise TypeError("intents must be a list of StrategyIntent")
+        for it in intents:
+            if not isinstance(it, StrategyIntent):
+                raise TypeError("every intent must be a StrategyIntent")
+        with self._cycle_lock:
+            self._cycle_seq += 1
+            ts = self._now()
+            live = self.mode == MODE_LIVE_OWNER_ARMED
+            ordered = sorted(intents, key=lambda i: (VENUE_RAILS.index(i.rail_id), i.intent_id))
+            fleet_reasons, gates = self._fleet_block_reasons()
+            book, crossed = self._center_book(ordered)
+            used: Dict[str, Decimal] = {r: Decimal(0) for r in VENUE_RAILS}
+            seen: Set[str] = set()
+            decisions: List[Dict[str, Any]] = []
+            for it in ordered:
+                reasons = list(fleet_reasons)
+                if it.intent_id in seen:
+                    reasons.append("DUPLICATE_INTENT_ID_IN_BATCH")
+                elif self.journal.was_dispatched(it.intent_id):
+                    reasons.append("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED")
+                seen.add(it.intent_id)
+                if not self.venue_armed(it.rail_id):
+                    reasons.append("VENUE_NOT_ARMED")
+                if it.rail_id in LIVE_LOCKED_RAILS:
+                    reasons.append(f"RAIL_LIVE_LOCKED:{LIVE_LOCKED_RAILS[it.rail_id]}")
+                handler = self._handlers.get(it.rail_id)
+                if handler is None or not callable(getattr(handler, "submit", None)):
+                    reasons.append("NO_RAIL_HANDLER")
+                cap = self._caps.get(it.rail_id)
+                if cap is None or cap <= 0:
+                    reasons.append("VENUE_CAP_NOT_SET")
+                if not it.reduce_only:
+                    if it.proof_gate_passed is not True:
+                        reasons.append("PROOF_GATE_NOT_PASSED")
+                    if it.expected_slippage_bps > it.max_slippage_bps:
+                        reasons.append("SLIPPAGE_ABOVE_LIMIT")
+                    if (it.rail_id, it.symbol) in crossed:
+                        reasons.append("CENTER_BOOK_CROSS_SAME_RAIL")
+                    if cap is not None and cap > 0 and _EXACT.add(used[it.rail_id], it.notional_usd) > cap:
+                        reasons.append("VENUE_CAP_EXCEEDED")
+                if not reasons and not it.reduce_only:
+                    used[it.rail_id] = _EXACT.add(used[it.rail_id], it.notional_usd)
+                decisions.append({
+                    "intent_id": it.intent_id, "rail_id": it.rail_id, "strategy_id": it.strategy_id, "symbol": it.symbol,
+                    "side": it.side, "notional_usd": str(it.notional_usd), "reduce_only": it.reduce_only,
+                    "client_id": it.client_id, "live_block_reasons": reasons, "would_dispatch_live": not reasons,
+                    "status": ("DISPATCH_PENDING" if not reasons else "BLOCKED") if live else "SHADOW_EVALUATED",
+                })
+            journal_errors: List[str] = []
+            if live:
+                self._dispatch(ordered, decisions, ts, journal_errors)
+            at_risk = _dsum(Decimal(d["notional_usd"]) for d in decisions
+                            if d["status"] == "DISPATCHED" and not d["reduce_only"])
+            report = {
+                "module": MODULE_ID, "mode": self.mode, "cycle_seq": self._cycle_seq, "ts_utc": ts,
+                "live_order_capable": LIVE_ORDER_CAPABLE, "gates": {**gates, "fleet_block_reasons": fleet_reasons},
+                "rails": self._rail_summary(ordered, decisions, used),
+                "center_book": book, "decisions": decisions,
+                "armed_rails": [r for r in VENUE_RAILS if self.venue_armed(r) and r not in LIVE_LOCKED_RAILS],
+                "live_capital_at_risk_usd": str(at_risk),
+            }
+            try:
+                self.journal.append("CYCLE", {"mode": self.mode, "cycle_seq": self._cycle_seq,
+                                              "fleet_block_reasons": fleet_reasons,
+                                              "decisions": [{k: d[k] for k in ("intent_id", "rail_id", "status", "client_id")}
+                                                            for d in decisions],
+                                              "live_capital_at_risk_usd": str(at_risk)}, ts)
+            except FleetJournalError as exc:
+                journal_errors.append(exc.code)
+            report["journal"] = {"ok": self.journal.broken is None and not journal_errors, "errors": journal_errors,
+                                 "entries": self.journal.entries}
+            return report
+
+    def _dispatch(self, ordered: Sequence[StrategyIntent], decisions: List[Dict[str, Any]], ts: str,
+                  journal_errors: List[str]) -> None:
+        stop: Optional[str] = None
+        for it, d in zip(ordered, decisions):
+            if d["status"] != "DISPATCH_PENDING":
+                continue
+            if stop is not None:
+                d.update(status="BLOCKED", live_block_reasons=[stop], would_dispatch_live=False)
+                continue
+            if self._halt_latch.is_set():
+                d.update(status="BLOCKED", live_block_reasons=["HALT_LATCHED_DURING_CYCLE"], would_dispatch_live=False)
+                continue
+            order = {"rail_id": it.rail_id, "intent_id": it.intent_id, "client_id": it.client_id,
+                     "strategy_id": it.strategy_id, "symbol": it.symbol, "side": it.side, "notional_usd": it.notional_usd,
+                     "reduce_only": it.reduce_only, "max_slippage_bps": it.max_slippage_bps}
+            try:
+                self.journal.append("LIVE_DISPATCH_INTENT", dict(order), ts)
+            except FleetJournalError as exc:
+                stop = f"JOURNAL_WRITE_FAILED:{exc.code}"
+                journal_errors.append(exc.code)
+                d.update(status="BLOCKED", live_block_reasons=[stop], would_dispatch_live=False)
+                continue
+            try:
+                ack = self._handlers[it.rail_id].submit(dict(order))
+                d.update(status="DISPATCHED", ack_type=type(ack).__name__)
+            except Exception as exc:                       # outcome unknown: journaled, never resent (L2)
+                d.update(status="DISPATCH_ERROR_UNCONFIRMED", error=type(exc).__name__)
+            try:
+                self.journal.append("LIVE_DISPATCH_RESULT", {"intent_id": it.intent_id, "client_id": it.client_id,
+                                                             "status": d["status"]}, ts)
+            except FleetJournalError as exc:
+                journal_errors.append(exc.code)
+
+    def _rail_summary(self, ordered: Sequence[StrategyIntent], decisions: List[Dict[str, Any]],
+                      used: Dict[str, Decimal]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for rail in VENUE_RAILS:
+            rows = [(it, d) for it, d in zip(ordered, decisions) if it.rail_id == rail]
+            notional = _dsum(it.notional_usd for it, _ in rows)
+            weighted = Decimal(0)
+            for it, _ in rows:
+                weighted = _TELEMETRY.add(weighted, _TELEMETRY.multiply(it.notional_usd, it.expected_slippage_bps))
+            avg = _TELEMETRY.divide(weighted, notional).quantize(_BPS_QUANTUM, context=_TELEMETRY) if notional > 0 else None
+            cap = self._caps.get(rail)
+            out[rail] = {
+                "armed": self.venue_armed(rail), "live_locked": LIVE_LOCKED_RAILS.get(rail),
+                "arm_env": venue_arm_env(rail), "cap_usd": str(cap) if cap is not None else None,
+                "handler_registered": rail in self._handlers, "intents": len(rows), "gross_notional_usd": str(notional),
+                "admitted_notional_usd": str(used[rail]),
+                "dispatched": sum(1 for _, d in rows if d["status"] == "DISPATCHED"),
+                "blocked": sum(1 for _, d in rows if d["status"] == "BLOCKED"),
+                "slippage": {"max_expected_bps": str(max((it.expected_slippage_bps for it, _ in rows), default=Decimal(0))),
+                             "notional_weighted_expected_bps": str(avg) if avg is not None else None,
+                             "above_limit": sum(1 for it, _ in rows if it.expected_slippage_bps > it.max_slippage_bps)},
+            }
+        return out
+
+    # ---- emergency halt
+    def emergency_global_halt(self, reason: str) -> Dict[str, Any]:
+        """Latch -> GLOBAL_HALT file -> halt()+flatten() to every registered rail -> journal. Never raises, never gated (L3)."""
+        self._halt_latch.set()
+        try:
+            clean_reason = _clean(reason) or "unspecified"
+        except Exception:                                 # pragma: no cover - _clean handles any object
+            clean_reason = "unspecified"
+        self._halt_reason = clean_reason
+        ts = self._now()
+        report: Dict[str, Any] = {"halt_latched": True, "reason": clean_reason, "ts_utc": ts, "mode": self.mode}
+        try:
+            refusal = _symlink_refusal(self.global_halt_path)
+            if refusal:
+                report["global_halt_file"] = {"written": False, "code": f"GLOBAL_HALT_{refusal}_REFUSED"}
+            else:
+                doc = {"triggered_at_utc": ts, "source": "universal_fleet_launcher", "reason": clean_reason}
+                write_durable(self.global_halt_path, _canon(doc), backup=False)
+                report["global_halt_file"] = {"written": True, "code": "GLOBAL_HALT_WRITTEN"}
+        except Exception as exc:
+            report["global_halt_file"] = {"written": False, "code": f"GLOBAL_HALT_WRITE_FAILED:{type(exc).__name__}"}
+        rails: Dict[str, Any] = {}
+        for rail in VENUE_RAILS:
+            handler = self._handlers.get(rail)
+            if handler is None:
+                rails[rail] = {"halt": "NO_HANDLER_REGISTERED", "flatten": "NO_HANDLER_REGISTERED"}
+                continue
+            row: Dict[str, str] = {}
+            for signal in ("halt", "flatten"):
+                try:
+                    getattr(handler, signal)(clean_reason)
+                    row[signal] = "DISPATCHED"
+                except Exception as exc:
+                    row[signal] = f"HANDLER_ERROR:{type(exc).__name__}"
+            rails[rail] = row
+        report["rails"] = rails
+        try:
+            self.journal.append("EMERGENCY_GLOBAL_HALT", {"reason": clean_reason, "global_halt_file": report["global_halt_file"],
+                                                          "rails": rails}, ts, lock_timeout_s=JOURNAL_LOCK_TIMEOUT_S)
+            report["journal"] = {"ok": True}
+        except Exception as exc:
+            report["journal"] = {"ok": False, "error": exc.code if isinstance(exc, FleetJournalError) else type(exc).__name__}
+        return report
+
+    def status(self) -> Dict[str, Any]:
+        reasons, gates = self._fleet_block_reasons()
+        return {"module": MODULE_ID, "mode": self.mode, "live_order_capable": LIVE_ORDER_CAPABLE, "rails": list(VENUE_RAILS),
+                "gates": {**gates, "fleet_block_reasons": reasons},
+                "armed_rails": [r for r in VENUE_RAILS if self.venue_armed(r) and r not in LIVE_LOCKED_RAILS],
+                "live_locked_rails": dict(LIVE_LOCKED_RAILS), "handlers": sorted(self._handlers),
+                "caps_usd": {r: str(c) for r, c in sorted(self._caps.items())}, "journal_entries": self.journal.entries}
+
+
+__all__ = [
+    "LIVE_ORDER_CAPABLE", "VENUE_RAILS", "MODE_SHADOW_DRY_RUN", "MODE_LIVE_OWNER_ARMED", "MASTER_ARM_ENV", "GLOBAL_HALT_NAME",
+    "JOURNAL_NAME", "LIVE_LOCKED_RAILS", "venue_arm_env", "StrategyIntent", "UniversalFleetLauncher", "FleetJournal",
+    "FleetJournalError", "verify_fleet_journal", "probe_flag",
+]
