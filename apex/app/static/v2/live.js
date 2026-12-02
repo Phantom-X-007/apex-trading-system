@@ -17,7 +17,10 @@
   const doc = document;
   const TOKEN = ((doc.querySelector('meta[name="apex-token"]') || {}).content) || "";
   const STREAM = "/api/stream";
+  const TOPICS = Object.freeze(["pnl", "fleet", "risk", "alerts", "carry", "meme_shield"]);
+  const TOPIC_SET = new Set(TOPICS);
   const POLL_MS = 5000, STALE_MS = 12000, DEAD_MS = 25000, TICKS = 40, CHART_EVERY_MS = 5000;
+  const BACKOFF_BASE_MS = 1000, BACKOFF_MAX_MS = 30000;
   const mq = W.matchMedia ? W.matchMedia("(prefers-reduced-motion: reduce)") : null;
   let REDUCED = !!(mq && mq.matches);
   if (mq && mq.addEventListener) mq.addEventListener("change", (e) => { REDUCED = e.matches; drawTapeTrack(true); });
@@ -26,10 +29,19 @@
   const nowMs = () => Date.now();
 
   const L = {
-    snap: null, gotAt: 0, beatAt: 0, mode: "connecting", paused: false, pending: null, queued: false, fails: 0, ctl: null,
-    seenFills: null, seenAlerts: null, hist: {}, histAt: {}, session: {}, series: { testnet: [], mainnet: [] }, chartAt: 0,
+    snap: null, gotAt: 0, beatAt: 0, mode: "connecting", connState: "connecting", paused: false, pending: null, queued: false,
+    fails: 0, reconnectAttempt: 0, nextRetryMs: 0, serverRetryMs: 3000, lastEventId: 0, replayGapCount: 0, topics: {},
+    ctl: null, seenFills: null, seenAlerts: null, hist: {}, histAt: {}, session: {}, series: { testnet: [], mainnet: [] }, chartAt: 0,
     tapeKey: "", tape: new Map(), anims: new Map(), rows: new Map(), lastMidsAt: {},
   };
+
+  function nextBackoffMs(attempt, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const base = isNum(o.baseMs) && o.baseMs > 0 ? o.baseMs : BACKOFF_BASE_MS;
+    const cap = isNum(o.maxMs) && o.maxMs >= base ? o.maxMs : BACKOFF_MAX_MS;
+    const n = Math.max(1, Math.floor(isNum(attempt) ? attempt : 1));
+    return Math.min(cap, Math.round(base * Math.pow(2, Math.min(n - 1, 6))));
+  }
 
   /* -------------------------------------------------------------------------------- formatting (the same as app.js's) */
   const isNum = (v) => typeof v === "number" && isFinite(v);
@@ -224,16 +236,36 @@
     if (!stateEl) return;
     const s = L.snap, t = nowMs();
     const net = netOf(money());
-    let k = "ok", text;
-    if (L.paused) { k = "pause"; text = "PAUSED · space resumes"; }
-    else if (!s) { k = L.mode === "poll" ? "warn" : ""; text = L.mode === "poll" ? "Polling…" : "Connecting…"; }
-    else [k, text] = pillState(s, net, L.gotAt, L.beatAt, t, L.mode);
+    let k = "ok", text, conn = L.connState || "connecting";
+    if (L.paused) { k = "pause"; text = "PAUSED · space resumes"; conn = "paused"; }
+    else if (L.connState === "reconnecting") {
+      k = "warn";
+      const sec = Math.max(1, Math.ceil((L.nextRetryMs || BACKOFF_BASE_MS) / 1000));
+      text = `RECONNECTING (${sec}s)` + (L.lastEventId ? ` · #${L.lastEventId}` : "");
+      conn = "reconnecting";
+    } else if (!s) {
+      k = L.mode === "poll" ? "warn" : "";
+      text = L.mode === "poll" ? "Polling…" : "Connecting…";
+      conn = L.mode === "poll" ? "polling" : "connecting";
+    } else {
+      [k, text] = pillState(s, net, L.gotAt, L.beatAt, t, L.mode);
+      conn = k === "bad" ? "offline" : L.mode === "poll" ? "polling" : "live";
+    }
     dotEl.className = "lv-dot " + k + (k === "ok" && !REDUCED ? " pulse" : "");
     stateEl.className = "lv-state " + k;
     stateEl.textContent = text;
+    if (stateEl.setAttribute) {
+      stateEl.setAttribute("data-lv-conn", conn);
+      stateEl.setAttribute("data-lv-seq", String(L.lastEventId || 0));
+      stateEl.setAttribute("data-lv-retry-ms", String(L.nextRetryMs || 0));
+    }
+    const stBox = doc.getElementById("lv-status");
+    if (stBox && stBox.setAttribute) stBox.setAttribute("data-lv-conn", conn);
     const lic = isLicensed();
-    setSrc(stateEl, s ? (lic ? `Public market stream: ${L.mode === "poll" ? "polled every 5 s" : "pushed every " + (s.poll_s || 3) + " s"}`
+    setSrc(stateEl, s ? (lic ? `Public market stream: ${L.mode === "poll" ? "polled every 5 s" : "pushed every " + (s.poll_s || 3) + " s"}${L.lastEventId ? " · seq #" + L.lastEventId : ""}`
       : `Live stream /api/stream: ${L.mode === "poll" ? "polled every 5 s" : "pushed every " + (s.poll_s || 3) + " s"} · ${s.streams || 0} stream(s) open on the PC`
+      + (L.lastEventId ? ` · seq #${L.lastEventId}` : "")
+      + (L.reconnectAttempt ? ` · retry #${L.reconnectAttempt} (${Math.ceil((L.nextRetryMs || 0) / 1000)}s backoff)` : "")
       + (Object.keys(s.errors || {}).length ? " · not read: " + Object.entries(s.errors).map(([n, e]) => `${n} (${e.error}, retry in ${e.retry_in_s} s)`).join("; ") : "")) : (lic ? "Public market stream" : "Live stream /api/stream"), L.gotAt);
     if (!s) return;
     if (lic) {                                          // the licensed edition: funding clock only; no internal pass, loop or fund-tick status
@@ -344,7 +376,9 @@
   }
   function onSnap(s) {
     if (!s || s.v !== 1 || !s.ok) return;
+    if (isNum(s.seq) && s.seq > L.lastEventId) L.lastEventId = Math.floor(s.seq);
     L.gotAt = nowMs();
+    if (L.connState === "connecting" || L.connState === "reconnecting") L.connState = L.mode === "poll" ? "polling" : "live";
     tickTelemetry(s);
     if (L.paused) { L.pending = s; return; }
     L.pending = s;
@@ -656,14 +690,59 @@
 
   /* -------------------------------------------------------------------------------- transport: the stream, else a poll */
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  function onBlock(block) {
-    let ev = "message", data = "";
-    for (const line of block.split("\n")) {
-      if (line.startsWith(":")) { L.beatAt = nowMs(); continue; }
+  function parseEventBlock(block) {
+    let ev = "message", data = "", id = null, retry = null, comment = false;
+    for (const line of String(block || "").split("\n")) {
+      if (line.startsWith(":")) { comment = true; continue; }
       const i = line.indexOf(":"), k = i < 0 ? line : line.slice(0, i), v = i < 0 ? "" : line.slice(i + 1).replace(/^ /, "");
-      if (k === "event") ev = v; else if (k === "data") data += (data ? "\n" : "") + v;
+      if (k === "event") ev = v;
+      else if (k === "data") data += (data ? "\n" : "") + v;
+      else if (k === "id" && /^[0-9]{1,12}$/.test(v.trim())) id = Number(v.trim());
+      else if (k === "retry" && /^[0-9]{1,7}$/.test(v.trim())) retry = Math.max(500, Math.min(60000, Number(v.trim())));
     }
-    if (ev === "tick" && data) { try { onSnap(JSON.parse(data)); } catch (e) { /* a torn frame: the next one replaces it */ } }
+    return { ev, data, id, retry, comment };
+  }
+  function emitDelta(topic, env) {
+    try {
+      if (typeof doc.dispatchEvent === "function" && typeof CustomEvent === "function") {
+        doc.dispatchEvent(new CustomEvent("apex:stream-delta", {
+          detail: { topic, seq: env.seq || L.lastEventId, at: env.at || nowMs(), changed: !!env.changed, delta: env.delta || {}, payload: env.payload || {} },
+        }));
+      }
+    } catch (e) { /* minimal DOM / restricted host */ }
+  }
+  function onBlock(block) {
+    const parsed = parseEventBlock(block);
+    if (parsed.comment) L.beatAt = nowMs();
+    if (isNum(parsed.retry)) L.serverRetryMs = parsed.retry;
+    if (isNum(parsed.id) && parsed.id > L.lastEventId) L.lastEventId = parsed.id;
+    if (!parsed.data) return;
+    if (parsed.ev === "tick") {
+      try { onSnap(JSON.parse(parsed.data)); } catch (e) { /* a torn frame: the next one replaces it */ }
+      return;
+    }
+    if (parsed.ev === "replay_gap") {
+      L.replayGapCount += 1;
+      try {
+        const info = JSON.parse(parsed.data);
+        if (typeof doc.dispatchEvent === "function" && typeof CustomEvent === "function") {
+          doc.dispatchEvent(new CustomEvent("apex:stream-gap", { detail: info }));
+        }
+      } catch (e) { /* ignore */ }
+      return;
+    }
+    if (TOPIC_SET.has(parsed.ev)) {
+      try {
+        const env = JSON.parse(parsed.data);
+        if (env && typeof env === "object") {
+          if (isNum(env.seq) && env.seq > L.lastEventId) L.lastEventId = Math.floor(env.seq);
+          L.topics[parsed.ev] = env;
+          L.beatAt = nowMs();
+          L.gotAt = nowMs();
+          emitDelta(parsed.ev, env);
+        }
+      } catch (e) { /* torn topic frame */ }
+    }
   }
   function isInvestorPreview() {
     try { return typeof sessionStorage !== "undefined" && sessionStorage && sessionStorage.getItem("apexPreview") === "investor"; }
@@ -679,13 +758,21 @@
     const h = Object.assign({ "X-APEX-Token": TOKEN }, base || {});
     if (isInvestorPreview()) h["X-APEX-View-As"] = "viewer";
     if (isLicensed()) h["X-APEX-Edition"] = "terminal";
+    if (base && base.Accept === "text/event-stream" && isNum(L.lastEventId) && L.lastEventId > 0) {
+      h["Last-Event-ID"] = String(Math.floor(L.lastEventId));
+    }
     return h;
   }
   // The edition changed (app.js): end the stream now so the loop reopens it under the new edition at once. Entering the licensed
   // edition also forgets the last frame, so nothing read under the full edition is drawn there.
   function reconnect() {
     if (isLicensed()) { L.snap = null; L.pending = null; L.tapeKey = ""; }
+    L.lastEventId = 0;
+    L.topics = {};
     L.fails = 0;
+    L.reconnectAttempt = 0;
+    L.nextRetryMs = 0;
+    L.connState = "connecting";
     if (L.ctl) { try { L.ctl.abort(); } catch (e) { } }
   }
   async function streamOnce() {
@@ -695,7 +782,8 @@
     const hdrs = streamHeaders({ Accept: "text/event-stream" });
     const r = await fetch(streamUrl(), { headers: hdrs, cache: "no-store", signal: ctl ? ctl.signal : undefined });
     if (!r.ok || !r.body || typeof r.body.getReader !== "function") throw new Error("HTTP " + r.status);
-    L.mode = "stream"; L.fails = 0; L.beatAt = nowMs();
+    L.mode = "stream"; L.connState = "live"; L.fails = 0; L.reconnectAttempt = 0; L.nextRetryMs = 0; L.beatAt = nowMs();
+    drawStatus();
     const rd = r.body.getReader(), dec = new TextDecoder();
     let buf = "";
     for (;;) {
@@ -716,16 +804,35 @@
     let pollUntil = 0;
     for (;;) {
       if (doc.hidden) { await sleep(1500); continue; }
-      if (nowMs() < pollUntil) {                         // the stream failed twice: poll every 5 s, and try the stream again each minute
+      if (nowMs() < pollUntil) {                         // stream failed twice: poll every 5 s, then retry SSE with Last-Event-ID
         L.mode = "poll";
+        L.connState = "polling";
         try { await pollOnce(); } catch (e) { /* the dot turns amber, then red */ }
         drawStatus();
         await sleep(POLL_MS);
         continue;
       }
-      try { await streamOnce(); } catch (e) { if (!(e && e.name === "AbortError")) L.fails++; }
-      if (L.fails >= 2) { pollUntil = nowMs() + 60000; L.fails = 0; }
-      else await sleep(L.fails ? 1500 : 250);           // a stream the server ended after its time: again at once
+      let aborted = false;
+      try { await streamOnce(); } catch (e) {
+        if (e && e.name === "AbortError") aborted = true;
+        else { L.fails++; L.reconnectAttempt++; }
+      }
+      if (aborted) { await sleep(150); continue; }
+      if (L.fails >= 2) {
+        L.nextRetryMs = nextBackoffMs(L.reconnectAttempt);
+        pollUntil = nowMs() + Math.min(60000, Math.max(15000, L.nextRetryMs * 2));
+        L.fails = 0;
+        L.connState = "polling";
+        drawStatus();
+      } else if (L.fails > 0) {
+        L.nextRetryMs = nextBackoffMs(L.reconnectAttempt);
+        L.connState = "reconnecting";
+        drawStatus();
+        await sleep(L.nextRetryMs);
+      } else {
+        L.nextRetryMs = 0;
+        await sleep(250);                                // a stream the server ended after STREAM_MAX_S: reconnect at once with Last-Event-ID
+      }
     }
   }
 
@@ -777,5 +884,5 @@
   bind();
   decorate();
   run();
-  W.ApexLive = { decorate, pause: setPaused, state: L, onBlock, squarify, heatFill, reconnect };   // for app.js (a redraw hook) and the tests
+  W.ApexLive = { decorate, pause: setPaused, state: L, onBlock, parseEventBlock, nextBackoffMs, streamHeaders, streamUrl, TOPICS, squarify, heatFill, reconnect };   // for app.js (a redraw hook) and the tests
 })();

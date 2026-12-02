@@ -1752,6 +1752,7 @@
             '</div>' +
           '</div>' +
           '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">' +
+            renderProvenanceBadgeHtml(c, providers.length ? "PAPER" : "OFFLINE") +
             '<span class="' + vetoBadgeClass + '" data-war-room="veto-shield">' + ICONS.shield + ' ' + escapeHtml(vetoBadgeLabel) + '</span>' +
             '<span class="pill warn" data-war-room="advisory-lock-pill" ' +
             'style="border:1px solid var(--warn,' + T.warn + ');font-weight:700;">' +
@@ -1935,6 +1936,7 @@
                 '<span>GO-LIVE 10-GATE MISSION CONTROL</span>' +
               '</div>' +
               '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
+                renderProvenanceBadgeHtml(r, normalizedGates.length ? "PAPER" : "OFFLINE") +
                 '<span class="' + verdictCls + '" data-war-room="go-live-verdict">' + escapeHtml(verdictRaw) + '</span>' +
                 '<span class="pill ok">PASS ' + passCount + '</span>' +
                 '<span class="pill warn">WARN ' + warnCount + '</span>' +
@@ -1973,13 +1975,279 @@
     );
   }
 
+  /* ------------------------------------------------------------------ 7b. Wave 49 v23.0 Provenance, Unified Profit Waterfall & Gas-Floor Watchdog */
+  const PROVENANCE_TIERS = Object.freeze(["LIVE", "PAPER", "SIMULATED", "OFFLINE"]);
+  const PROVENANCE_TONE = Object.freeze({ LIVE: "ok", PAPER: "info", SIMULATED: "warn", OFFLINE: "" });
+  const _SIM_RE = /SIMULATED|FIXTURE|SYNTHETIC|SAMPLE|OFFLINE_SAMPLE|BENCHMARK/;
+  const _PAPER_RE = /PAPER|SHADOW|DRY_RUN|DEMO|ADVISORY/;
+  const _LIVE_RE = /^(?:LIVE|LIVE_PUBLIC|LIVE_REALIZED|REAL_PC_DATA|LOCAL_REAL_PARQUET)$/;
+
+  const GAS_FLOOR_CHAINS = Object.freeze([
+    Object.freeze({ id: "hyperevm", name: "HyperEVM", symbol: "HYPE", minFloor: 0.15, role: "Track 1 Primary" }),
+    Object.freeze({ id: "avalanche", name: "Avalanche C-Chain", symbol: "AVAX", minFloor: 0.50, role: "Week 2 EVM" }),
+    Object.freeze({ id: "xlayer", name: "X Layer", symbol: "OKB", minFloor: 0.10, role: "Week 2 EVM" }),
+    Object.freeze({ id: "sui", name: "Sui Mainnet", symbol: "SUI", minFloor: 1.00, role: "Zero-Contract PTB" }),
+    Object.freeze({ id: "flare", name: "Flare", symbol: "FLR", minFloor: 250.0, role: "Week 3 EVM" }),
+    Object.freeze({ id: "solana", name: "Solana", symbol: "SOL", minFloor: 0.25, role: "Jito Speed Stack" }),
+    Object.freeze({ id: "base", name: "Base", symbol: "ETH", minFloor: 0.02, role: "Avantis & Firepit" }),
+    Object.freeze({ id: "ethereum", name: "Ethereum", symbol: "ETH", minFloor: 0.05, role: "PegKeeper & Sky" }),
+  ]);
+
+  function classifyProvenanceTier(input, fallbackTier) {
+    const fb = PROVENANCE_TIERS.indexOf(String(fallbackTier || "").toUpperCase()) >= 0
+      ? String(fallbackTier).toUpperCase()
+      : "OFFLINE";
+    if (typeof input === "string") {
+      const up = input.trim().toUpperCase();
+      if (PROVENANCE_TIERS.indexOf(up) >= 0) return { tier: up, tone: PROVENANCE_TONE[up], label: up };
+      if (_SIM_RE.test(up)) return { tier: "SIMULATED", tone: "warn", label: "SIMULATED" };
+      if (_PAPER_RE.test(up)) return { tier: "PAPER", tone: "info", label: "PAPER" };
+      if (_LIVE_RE.test(up)) return { tier: "LIVE", tone: "ok", label: "LIVE" };
+      return { tier: fb, tone: PROVENANCE_TONE[fb], label: fb };
+    }
+    if (!input || typeof input !== "object") {
+      return { tier: fb, tone: PROVENANCE_TONE[fb], label: fb };
+    }
+    if (input.available === false || input.status === "not_built" || input.status === "absent") {
+      return { tier: "OFFLINE", tone: "", label: "OFFLINE" };
+    }
+    const origin = String(input.data_origin || input.origin || input.source || "").trim().toUpperCase();
+    const mode = String(input.execution_mode || input.mode || "").trim().toUpperCase();
+    if (input.is_simulated === true || input.is_sample === true || input.simulated === true || _SIM_RE.test(origin) || _SIM_RE.test(mode)) {
+      return { tier: "SIMULATED", tone: "warn", label: "SIMULATED" };
+    }
+    if (input.paper_shadow_only === true || input.live_order_capable === false || input.advisory_only === true || _PAPER_RE.test(origin) || _PAPER_RE.test(mode)) {
+      return { tier: "PAPER", tone: "info", label: "PAPER" };
+    }
+    if (input.live === true || _LIVE_RE.test(origin)) {
+      return { tier: "LIVE", tone: "ok", label: "LIVE" };
+    }
+    return { tier: fb, tone: PROVENANCE_TONE[fb], label: fb };
+  }
+
+  function renderProvenanceBadgeHtml(tierOrObj, fallbackTier) {
+    const info = classifyProvenanceTier(tierOrObj, fallbackTier || "OFFLINE");
+    return (
+      '<span class="pill ' +
+      escapeHtml(info.tone) +
+      " v23-prov v23-prov-" +
+      escapeHtml(info.tier.toLowerCase()) +
+      '" data-provenance-badge="' +
+      escapeHtml(info.tier) +
+      '">' +
+      escapeHtml(info.label) +
+      "</span>"
+    );
+  }
+
+  function _wrCsvCell(v) {
+    if (v === null || v === undefined) return "";
+    let s = typeof v === "number" ? (Number.isFinite(v) ? String(v) : "") : String(v);
+    s = s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ")
+      .replace(/\b0x[0-9a-fA-F]{64}\b/g, "[REDACTED_HEX64]")
+      .replace(/\b0x([0-9a-fA-F]{4})[0-9a-fA-F]{32}([0-9a-fA-F]{4})\b/g, "0x$1…$2");
+    if (/^[=+\-@\t\r]/.test(s) && !/^[+-]?\d+(?:\.\d+)?%?$/.test(s)) s = "'" + s;
+    return /[",\r\n]/.test(s) ? ('"' + s.replace(/"/g, '""') + '"') : s;
+  }
+
+  function _normalizeGasRows(gasInput) {
+    const src = gasInput && typeof gasInput === "object" ? gasInput : {};
+    const list = Array.isArray(gasInput) ? gasInput : (Array.isArray(src.chains) ? src.chains : []);
+    const byId = {};
+    list.forEach(function (item) {
+      if (item && typeof item === "object") {
+        const key = String(item.chain_id || item.id || item.chain || "").trim().toLowerCase();
+        if (key) byId[key] = item;
+      }
+    });
+    return GAS_FLOOR_CHAINS.map(function (base) {
+      const live = byId[base.id] || (src[base.id] && typeof src[base.id] === "object" ? src[base.id] : null);
+      const bal = live ? toFinite(live.balance_native != null ? live.balance_native : live.balance, NaN) : NaN;
+      const floor = live ? toFinite(live.min_gas_floor_native != null ? live.min_gas_floor_native : live.floor, base.minFloor) : base.minFloor;
+      const hasBal = Number.isFinite(bal) && bal >= 0;
+      const headroomPct = hasBal && floor > 0 ? ((bal - floor) / floor) * 100 : null;
+      let status = "OFFLINE";
+      if (hasBal) {
+        if (bal < floor) status = "BELOW_FLOOR";
+        else if (bal < floor * 1.5) status = "LOW_GAS";
+        else status = "OK";
+      }
+      return {
+        id: base.id,
+        name: String((live && live.name) || base.name),
+        symbol: String((live && (live.native_symbol || live.symbol)) || base.symbol),
+        role: base.role,
+        balance: hasBal ? bal : null,
+        floor: floor,
+        headroomPct: headroomPct,
+        status: status,
+        burn1hUsd: live ? toFinite(live.rolling_gas_burn_usd_1h, NaN) : NaN,
+      };
+    });
+  }
+
+  function exportProfitWaterfallJson(payload) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    const wf = p.pnl_waterfall && typeof p.pnl_waterfall === "object" ? normalizeWaterfall(p.pnl_waterfall) : null;
+    const gasRows = _normalizeGasRows(p.gas_watchdog || p.gas_floors);
+    const out = {
+      gas_watchdog: gasRows.map(function (g) {
+        return { balance: g.balance, floor: g.floor, id: g.id, status: g.status, symbol: g.symbol };
+      }),
+      provenance: classifyProvenanceTier(p.pnl_waterfall || p, wf ? "PAPER" : "OFFLINE").tier,
+      schema: "apex.export.profit_waterfall_gas.v1",
+      waterfall: wf ? {
+        end_equity: wf.endEquity,
+        financing_borrow: wf.financingBorrow,
+        funding_carry: wf.fundingCarry,
+        maker_rebates: wf.makerRebates,
+        price_alpha: wf.priceAlpha,
+        reconciled: wf.reconciled,
+        residual_usd: wf.residualUsd,
+        slippage_impact: wf.slippageImpact,
+        spread_capture: wf.spreadCapture,
+        start_equity: wf.startEquity,
+        taker_fees: wf.takerFees,
+      } : null,
+    };
+    return JSON.stringify(out, null, 2);
+  }
+
+  function exportProfitWaterfallCsv(payload) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    const gasRows = _normalizeGasRows(p.gas_watchdog || p.gas_floors);
+    const headers = ["chain_id", "name", "symbol", "balance_native", "min_floor_native", "headroom_pct", "status"];
+    const lines = [headers.map(_wrCsvCell).join(",")];
+    gasRows.forEach(function (g) {
+      lines.push([
+        g.id, g.name, g.symbol,
+        g.balance !== null ? g.balance.toFixed(4) : "",
+        g.floor.toFixed(4),
+        g.headroomPct !== null ? g.headroomPct.toFixed(1) + "%" : "",
+        g.status,
+      ].map(_wrCsvCell).join(","));
+    });
+    return lines.join("\n");
+  }
+
+  function renderProfitWaterfallGasWatchdogHtml(payload, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    if (String(o.edition || "").toLowerCase() === "terminal") {
+      return '<div class="small muted v23-firewalled" data-v23-profit-gas-card="firewalled">Unified Profit Waterfall &amp; Gas-Floor Watchdog is an internal desk view and is not included in APEX TERMINAL.</div>';
+    }
+    const T = resolveTheme(null, o);
+    const p = payload && typeof payload === "object" ? payload : {};
+    const rawWf = p.pnl_waterfall && typeof p.pnl_waterfall === "object" ? p.pnl_waterfall : null;
+    const wf = rawWf ? normalizeWaterfall(rawWf) : null;
+    const wfProv = classifyProvenanceTier(rawWf || p, rawWf ? "PAPER" : "OFFLINE");
+    const gasRows = _normalizeGasRows(p.gas_watchdog || p.gas_floors);
+    const belowCount = gasRows.filter(function (g) { return g.status === "BELOW_FLOOR"; }).length;
+    const lowCount = gasRows.filter(function (g) { return g.status === "LOW_GAS"; }).length;
+    const monitoredCount = gasRows.filter(function (g) { return g.status !== "OFFLINE"; }).length;
+    const gasProv = monitoredCount > 0 ? classifyProvenanceTier(p.gas_watchdog || p, "PAPER").tier : "OFFLINE";
+
+    const fmtUsdSigned = function (v) {
+      if (!Number.isFinite(v)) return "–";
+      const s = v > 0 ? "+" : (v < 0 ? "-" : "");
+      return s + "$" + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    };
+
+    const wfBodyHtml = wf
+      ? '<div class="v23-wf-rows">' +
+        [
+          ["Start Equity", wf.startEquity, false],
+          ["Price Alpha", wf.priceAlpha, true],
+          ["Funding Carry", wf.fundingCarry, true],
+          ["Spread Capture", wf.spreadCapture, true],
+          ["Maker Rebates", wf.makerRebates, true],
+          ["Taker Fees", wf.takerFees, true],
+          ["Slippage Impact", wf.slippageImpact, true],
+          ["Financing / Gas Burn", wf.financingBorrow, true],
+          ["End Equity", wf.endEquity, false],
+        ].map(function (row) {
+          const val = row[1];
+          const signed = row[2];
+          const tone = !signed ? "" : (val > 0 ? "up" : (val < 0 ? "down" : "muted"));
+          const disp = signed ? fmtUsdSigned(val) : ("$" + Math.abs(val).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+          return (
+            '<div class="v23-wf-row">' +
+              '<span>' + escapeHtml(row[0]) + '</span>' +
+              '<b class="num ' + escapeHtml(tone) + '">' + escapeHtml(disp) + '</b>' +
+            '</div>'
+          );
+        }).join("") +
+        '<div class="v23-wf-foot">' +
+          '<span class="pill ' + (wf.reconciled ? "ok" : "bad") + '">' +
+            escapeHtml(wf.reconciled ? "Residual $0.00 Verified" : ("Residual Mismatch " + fmtUsdSigned(wf.residualUsd))) +
+          '</span>' +
+          '<span class="small muted">' + escapeHtml(wfProv.tier === "SIMULATED" ? "Sample / simulated attribution" : "Reconciled attribution bridge") + '</span>' +
+        '</div>' +
+        '</div>'
+      : '<div class="v23-empty-banner" data-v23-empty-state="waterfall"><b>Zero-Account / Offline Waterfall</b><span class="small muted">No realized account ledger loaded yet. Attribution components stay honest dashes until paper or live fills arrive.</span></div>';
+
+    const gasRowsHtml = gasRows.map(function (g) {
+      const stCls = g.status === "OK" ? "pill ok" : (g.status === "LOW_GAS" ? "pill warn" : (g.status === "BELOW_FLOOR" ? "pill bad" : "pill"));
+      const balTxt = g.balance !== null ? (g.balance.toFixed(g.floor >= 10 ? 1 : 3) + " " + g.symbol) : ("– " + g.symbol);
+      const flrTxt = g.floor.toFixed(g.floor >= 10 ? 0 : 2) + " " + g.symbol;
+      const hdTxt = g.headroomPct !== null ? ((g.headroomPct >= 0 ? "+" : "") + g.headroomPct.toFixed(0) + "%") : "–";
+      return (
+        '<tr data-v23-gas-chain="' + escapeHtml(g.id) + '">' +
+          '<td><b>' + escapeHtml(g.name) + '</b><div class="small muted">' + escapeHtml(g.role) + '</div></td>' +
+          '<td class="n mono">' + escapeHtml(balTxt) + '</td>' +
+          '<td class="n mono muted">' + escapeHtml(flrTxt) + '</td>' +
+          '<td class="n mono">' + escapeHtml(hdTxt) + '</td>' +
+          '<td><span class="' + stCls + '">' + escapeHtml(g.status.replace(/_/g, " ")) + '</span></td>' +
+        '</tr>'
+      );
+    }).join("");
+
+    return (
+      '<section class="wow-hero v23-profit-gas" data-v23-profit-gas-card="1" data-v23-provenance="' + escapeHtml(wfProv.tier) + '" ' +
+      'aria-label="Unified Profit Waterfall and Gas-Floor Watchdog" ' +
+      'style="border-color:var(--edge,' + T.edge + ');background-color:var(--card,' + T.card + ');color:var(--text,' + T.text + ');">' +
+        '<header class="v23-panel-head">' +
+          '<div class="v23-head-l">' +
+            '<div class="wow-card-title">' + ICONS.layers + '<span>UNIFIED PROFIT WATERFALL &amp; GAS-FLOOR WATCHDOG</span></div>' +
+            '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:4px;">' +
+              renderProvenanceBadgeHtml(wfProv.tier) +
+              renderProvenanceBadgeHtml(gasProv) +
+              '<span class="pill ' + (belowCount > 0 ? "bad" : (lowCount > 0 ? "warn" : "ok")) + '">' +
+                escapeHtml(belowCount > 0 ? (belowCount + " BELOW GAS FLOOR") : (lowCount > 0 ? (lowCount + " LOW GAS") : (monitoredCount + "/" + gasRows.length + " GAS FLOORS MONITORED"))) +
+              '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="v23-export-group" role="group" aria-label="Waterfall and gas watchdog export hooks">' +
+            '<button type="button" class="ghost small v23-export-btn" data-v23-export="waterfall-json">Export JSON</button>' +
+            '<button type="button" class="ghost small v23-export-btn" data-v23-export="waterfall-csv">Export CSV</button>' +
+          '</div>' +
+        '</header>' +
+        '<div class="v23-split-grid">' +
+          '<div class="v23-subpanel">' +
+            '<div class="v23-subhead"><b>8-Component Profit Waterfall</b><span class="small muted">Exact Decimal / $0.00 Residual Contract</span></div>' +
+            wfBodyHtml +
+          '</div>' +
+          '<div class="v23-subpanel">' +
+            '<div class="v23-subhead"><b>Multi-Chain Gas-Floor Watchdog</b><span class="small muted">Fail-closed auto-halt below reserve floor</span></div>' +
+            '<div class="v23-scroll"><table class="iw-table zc-table v23-table"><thead><tr>' +
+              '<th>Chain</th><th class="n">Balance</th><th class="n">Min Floor</th><th class="n">Headroom</th><th>Status</th>' +
+            '</tr></thead><tbody>' + gasRowsHtml + '</tbody></table></div>' +
+          '</div>' +
+        '</div>' +
+      '</section>'
+    );
+  }
+
   /* ------------------------------------------------------------------ 8. Public Export (Browser + globalThis + CJS) */
   const ApexWarRoom = {
     THEME_PRESETS: THEME_PRESETS,
+    PROVENANCE_TIERS: PROVENANCE_TIERS,
+    GAS_FLOOR_CHAINS: GAS_FLOOR_CHAINS,
     ADVISORY_LOCK_TEXT: ADVISORY_LOCK_TEXT,
     OWNER_SIGNOFF_SEAL_TEXT: OWNER_SIGNOFF_SEAL_TEXT,
     escapeHtml: escapeHtml,
     resolveTheme: resolveTheme,
+    classifyProvenanceTier: classifyProvenanceTier,
+    renderProvenanceBadgeHtml: renderProvenanceBadgeHtml,
     normalizeWaterfall: normalizeWaterfall,
     normalizeClusters: normalizeClusters,
     renderPnlWaterfall: renderPnlWaterfall,
@@ -1988,6 +2256,9 @@
     renderGoLiveMissionControl: renderGoLiveMissionControl,
     renderRiskExecutiveGlanceStrip: renderRiskExecutiveGlanceStrip,
     classifyRiskSignal: classifyRiskSignal,
+    renderProfitWaterfallGasWatchdogHtml: renderProfitWaterfallGasWatchdogHtml,
+    exportProfitWaterfallJson: exportProfitWaterfallJson,
+    exportProfitWaterfallCsv: exportProfitWaterfallCsv,
   };
 
   if (typeof window !== "undefined" && window) {

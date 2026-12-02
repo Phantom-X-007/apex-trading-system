@@ -6178,3 +6178,109 @@ body::after {
   background: transparent !important;
 }
 
+/* ------------------------------------------------------------------ Wave 49 v23.0 Provenance Badges, SSE Indicator & Theme Contrast */
+.v23-prov {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+
+.v23-prov-live {
+  background: var(--ok-bg, #0d2a20);
+  color: var(--up, #34d399);
+  border-color: var(--up, #34d399);
+}
+
+.v23-prov-paper {
+  background: var(--info-bg, #0e2238);
+  color: var(--info, #8fc0ff);
+  border-color: var(--info, #8fc0ff);
+}
+
+.v23-prov-simulated {
+  background: var(--warn-bg, #2e220c);
+  color: var(--warn, #ffc65c);
+  border-color: var(--warn, #ffc65c);
+}
+
+.v23-prov-offline {
+  background: var(--muted-bg, #181c24);
+  color: var(--soft, #9ca3b0);
+  border-color: var(--edge, #2b313e);
+}
+
+/* Explicit high-contrast tuning across APEX Ember, Bloomberg Amber, and Obsidian Acid */
+[data-theme="apex-ember"] .v23-prov-live {
+  background: #0b261d;
+  color: #4ade80;
+  border-color: #2c7a56;
+}
+[data-theme="apex-ember"] .v23-prov-simulated {
+  background: #2b1d09;
+  color: #ffd166;
+  border-color: #b57c1a;
+}
+
+[data-theme="bloomberg-amber"] .v23-prov-live {
+  background: #0d2618;
+  color: #5eead4;
+  border-color: #2f855a;
+}
+[data-theme="bloomberg-amber"] .v23-prov-paper {
+  background: #10203a;
+  color: #93c5fd;
+  border-color: #3b82f6;
+}
+[data-theme="bloomberg-amber"] .v23-prov-simulated {
+  background: #2d1e07;
+  color: #ffbe4f;
+  border-color: #d98218;
+}
+
+[data-theme="obsidian-acid"] .v23-prov-live {
+  background: #1a2909;
+  color: #d6fb3e;
+  border-color: #7ea31a;
+}
+[data-theme="obsidian-acid"] .v23-prov-paper {
+  background: #0f1c2e;
+  color: #9cc3ff;
+  border-color: #4a78b5;
+}
+[data-theme="obsidian-acid"] .v23-prov-simulated {
+  background: #2a210c;
+  color: #ffcf70;
+  border-color: #a67c22;
+}
+
+#lv-state[data-lv-conn="reconnecting"] {
+  color: var(--warn, #ffc65c);
+  font-weight: 700;
+}
+
+#lv-state[data-lv-conn="live"] {
+  color: var(--up, #34d399);
+}
+
+#lv-state[data-lv-conn="offline"] {
+  color: var(--danger, #ff6170);
+  font-weight: 700;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .v23-panel,
+  .v23-prov,
+  #lv-state {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+

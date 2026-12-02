@@ -1598,6 +1598,57 @@
     return controller;
   }
 
+  function _acpCsvCell(v) {
+    if (v === null || v === undefined) return "";
+    let s = typeof v === "number" ? (Number.isFinite(v) ? String(v) : "") : String(v);
+    s = s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ")
+      .replace(/\b0x[0-9a-fA-F]{64}\b/g, "[REDACTED_HEX64]")
+      .replace(/\b0x([0-9a-fA-F]{4})[0-9a-fA-F]{32}([0-9a-fA-F]{4})\b/g, "0x$1…$2");
+    if (/^[=+\-@\t\r]/.test(s) && !/^[+-]?\d+(?:\.\d+)?%?$/.test(s)) s = "'" + s;
+    return /[",\r\n]/.test(s) ? ('"' + s.replace(/"/g, '""') + '"') : s;
+  }
+
+  function exportTenantsJson(payload) {
+    if (!payload || typeof payload !== "object" || payload.owner_only !== true) {
+      return JSON.stringify({ error: "OWNER_ONLY_REQUIRED", ok: false, tenants: [] }, null, 2);
+    }
+    const list = Array.isArray(payload.tenants) ? payload.tenants : [];
+    return JSON.stringify({
+      mode: String(payload.mode || "LIVE_REGISTRY"),
+      ok: true,
+      schema: "apex.export.admin_tenants.v1",
+      tenants: list.map(function (t) {
+        return {
+          active_mrr_usd: t.is_proprietary ? 0 : toFinite(t.active_mrr_usd, 0),
+          firm_name: String(t.firm_name || ""),
+          region: String(t.region || "global"),
+          status: String(t.status || ""),
+          tenant_id: String(t.tenant_id || ""),
+          tier: String(t.tier || ""),
+        };
+      }),
+    }, null, 2);
+  }
+
+  function exportTenantsCsv(payload) {
+    if (!payload || typeof payload !== "object" || payload.owner_only !== true) {
+      return "tenant_id,firm_name,tier,status,region,active_mrr_usd";
+    }
+    const list = Array.isArray(payload.tenants) ? payload.tenants : [];
+    const lines = ["tenant_id,firm_name,tier,status,region,active_mrr_usd"];
+    list.forEach(function (t) {
+      lines.push([
+        t.tenant_id || "",
+        t.firm_name || "",
+        t.tier || "",
+        t.status || "",
+        t.region || "global",
+        t.is_proprietary ? "0" : String(toFinite(t.active_mrr_usd, 0)),
+      ].map(_acpCsvCell).join(","));
+    });
+    return lines.join("\n");
+  }
+
   /* ------------------------------------------------------------------ UMD / Global Export */
   const ApexAdminConsole = Object.freeze({
     OWNER_BANNER_TEXT: OWNER_BANNER_TEXT,
@@ -1607,6 +1658,8 @@
     esc: esc,
     escapeHtml: esc,
     filterTenants: filterTenants,
+    exportTenantsJson: exportTenantsJson,
+    exportTenantsCsv: exportTenantsCsv,
     renderAdminConsole: renderAdminConsole,
     renderCommercialSeatManagerHtml: renderCommercialSeatManagerHtml,
     renderAdminStrip: renderAdminStrip,

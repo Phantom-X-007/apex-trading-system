@@ -23,13 +23,15 @@ goes out every KEEPALIVE_S so proxies (tailscale serve) keep the connection.
 """
 from __future__ import annotations
 
+from collections import deque
 import datetime as _dt
 import hashlib
 import json
 import math
+import re
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 POLL_S = 3.0                # one round of reads; the snapshot moves this often
 MIDS_MIN_S = 3.0            # the least time between two allMids reads of one network (and dex)
@@ -43,14 +45,293 @@ OWNER_RESERVED_SLOTS = 2    # Audit A15: reserve 2 of 8 SSE slots so viewer tabs
 KEEPALIVE_S = 15.0
 STREAM_MAX_S = 600.0
 IDLE_STOP_S = 60.0
+RING_BUFFER_SIZE = 128      # bounded missed-event replay ring buffer for Last-Event-ID reconnects
 FILLS_SENT = 15             # the newest fills of each account in every snapshot: the page toasts the ones it has not seen
 TOP_N = 12                  # top coins by mainnet day volume, beside the coins held
 MOVERS_N = 6
 MOVERS_MIN_VOL = 1_000_000  # a coin trading less than this a day is left out of the 24 h movers (a thin book's jump is not news)
 TOP_FALLBACK = ("BTC", "ETH", "SOL", "HYPE", "XRP", "DOGE", "BNB", "SUI", "AVAX", "LINK", "ENA", "kPEPE")
+TOPICS: Tuple[str, ...] = ("pnl", "fleet", "risk", "alerts", "carry", "meme_shield")
+_TOPIC_SET: frozenset[str] = frozenset(TOPICS)
 # The hourly passes, as scripts/install_all_tasks.ps1 schedules them on the PC's clock.
 PASSES = (("fund", 6, 30, "APEX fund task, hourly at HH:06:30 on the PC's clock (scripts/install_all_tasks.ps1)"),
           ("paper", 1, 30, "Paper book task, hourly at HH:01:30 on the PC's clock (scripts/install_all_tasks.ps1)"))
+
+# Role-based SSE redaction constants (defense in depth beside server.py)
+_OWNER_ONLY_KEYS: frozenset[str] = frozenset({
+    "live_launch_hub",
+    "tomorrow_launch_manifest",
+    "owner_controls",
+    "vault_secrets",
+    "private_rpc",
+    "signer_key",
+    "bot_token",
+    "webhook_secret",
+})
+_VIEWER_DROP_KEYS: frozenset[str] = frozenset({"raw", "closed_all", "transfers", "history"}) | _OWNER_ONLY_KEYS
+_TERMINAL_SNAP_KEEP: Tuple[str, ...] = ("v", "ok", "at", "seq", "poll_s", "app_version", "movers24", "top")
+_TERMINAL_PUBLIC_TOPICS: frozenset[str] = frozenset({"carry"})
+
+_RE_HEX64 = re.compile(r"\b0x[0-9a-fA-F]{64}\b")
+_RE_ADDR40 = re.compile(r"\b0x([0-9a-fA-F]{4})[0-9a-fA-F]{32}([0-9a-fA-F]{4})\b")
+_RE_TG_TOKEN = re.compile(r"\b[0-9]{6,14}:[A-Za-z0-9_-]{20,80}\b")
+_RE_BEARER = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_RE_ABS_PATH = re.compile(r"(?:[A-Za-z]:\\[^\s\"'<>|]+|/(?:Users|home|root|var|etc)/[^\s\"'<>|]+)")
+
+
+def normalize_role(role: Any) -> str:
+    """Normalize SSE caller role into OWNER | VIEWER | TERMINAL (unknown fails closed to TERMINAL)."""
+    r = str(role or "").strip().upper()
+    if r == "OWNER":
+        return "OWNER"
+    if r in ("VIEWER", "TEAM"):
+        return "VIEWER"
+    if r in ("TERMINAL", "LICENSED"):
+        return "TERMINAL"
+    return "TERMINAL"
+
+
+def _scrub_str(text: str, *, strip_paths: bool = False) -> str:
+    s = _RE_HEX64.sub("[REDACTED_HEX64]", text)
+    s = _RE_ADDR40.sub(r"0x\1…\2", s)
+    s = _RE_TG_TOKEN.sub("[REDACTED_TG_TOKEN]", s)
+    s = _RE_BEARER.sub("Bearer [REDACTED]", s)
+    if strip_paths:
+        s = _RE_ABS_PATH.sub("<path>", s)
+    return s
+
+
+def _scrub_deep(obj: Any, *, drop_keys: frozenset[str] = frozenset(), strip_paths: bool = False) -> Any:
+    if isinstance(obj, str):
+        return _scrub_str(obj, strip_paths=strip_paths)
+    if isinstance(obj, Mapping):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if ks in drop_keys:
+                continue
+            out[ks] = _scrub_deep(v, drop_keys=drop_keys, strip_paths=strip_paths)
+        return out
+    if isinstance(obj, list):
+        return [_scrub_deep(item, drop_keys=drop_keys, strip_paths=strip_paths) for item in obj]
+    if isinstance(obj, tuple):
+        return [_scrub_deep(item, drop_keys=drop_keys, strip_paths=strip_paths) for item in obj]
+    return obj
+
+
+def redact_for_role(obj: Any, role: str = "VIEWER", *, is_topic_envelope: bool = False) -> Any:
+    """Apply strict per-role SSE redaction (OWNER vs VIEWER vs TERMINAL) without mutating input."""
+    norm = normalize_role(role)
+    if norm == "OWNER":
+        return _scrub_deep(obj, drop_keys=frozenset(), strip_paths=False)
+    if norm == "VIEWER":
+        return _scrub_deep(obj, drop_keys=_VIEWER_DROP_KEYS, strip_paths=True)
+
+    # TERMINAL (strict allowlist: public market data only; zero accounts, alerts, live_launch_hub, or 0x leaks)
+    if not isinstance(obj, Mapping):
+        return _scrub_deep(obj, drop_keys=_VIEWER_DROP_KEYS, strip_paths=True)
+    if is_topic_envelope:
+        topic = str(obj.get("topic") or "")
+        base = {
+            "v": obj.get("v", 1),
+            "seq": obj.get("seq"),
+            "at": obj.get("at"),
+            "topic": topic,
+            "role": "TERMINAL",
+        }
+        if topic not in _TERMINAL_PUBLIC_TOPICS:
+            return {**base, "changed": False, "restricted": True, "payload": {}, "delta": {}}
+        raw_payload = obj.get("payload") if isinstance(obj.get("payload"), Mapping) else {}
+        pub_payload = {
+            "funding_next_ms": raw_payload.get("funding_next_ms"),
+            "public_funding_rates": _scrub_deep(raw_payload.get("public_funding_rates") or {}, drop_keys=_VIEWER_DROP_KEYS, strip_paths=True),
+        }
+        return {**base, "changed": bool(obj.get("changed")), "restricted": False, "payload": pub_payload, "delta": pub_payload}
+
+    top = [str(c) for c in (obj.get("top") or []) if isinstance(c, str)][:TOP_N]
+    mids_mn = (obj.get("mids") or {}).get("mainnet") if isinstance(obj.get("mids"), Mapping) else {}
+    ctx_mn = (obj.get("ctx") or {}).get("mainnet") if isinstance(obj.get("ctx"), Mapping) else {}
+    pub_mids = {c: mids_mn[c] for c in top if isinstance(mids_mn, Mapping) and c in mids_mn}
+    pub_ctx = {c: ctx_mn[c] for c in top if isinstance(ctx_mn, Mapping) and c in ctx_mn}
+    clk = obj.get("clock") if isinstance(obj.get("clock"), Mapping) else {}
+    projected: Dict[str, Any] = {k: obj[k] for k in _TERMINAL_SNAP_KEEP if k in obj}
+    projected["mids"] = {"mainnet": pub_mids}
+    projected["mids_at"] = {"mainnet": (obj.get("mids_at") or {}).get("mainnet") if isinstance(obj.get("mids_at"), Mapping) else None}
+    projected["ctx"] = {"mainnet": pub_ctx}
+    projected["ctx_at"] = {"mainnet": (obj.get("ctx_at") or {}).get("mainnet") if isinstance(obj.get("ctx_at"), Mapping) else None}
+    projected["clock"] = {"funding_next_ms": clk.get("funding_next_ms")}
+    projected["edition"] = "terminal"
+    return _scrub_deep(projected, drop_keys=_VIEWER_DROP_KEYS, strip_paths=True)
+
+
+def parse_last_event_id(raw: Any) -> Optional[int]:
+    """Parse SSE Last-Event-ID safely into a positive integer, or None when absent/invalid."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or not re.fullmatch(r"[0-9]{1,12}", s):
+        return None
+    val = int(s)
+    return val if val > 0 else None
+
+
+def parse_topics_param(raw: Any) -> Tuple[str, ...]:
+    """Parse comma-separated topic names filtered strictly against TOPICS."""
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)):
+        items = [str(x).strip().lower() for x in raw]
+    else:
+        items = [x.strip().lower() for x in str(raw).split(",")]
+    out: List[str] = []
+    for item in items:
+        if item in _TOPIC_SET and item not in out:
+            out.append(item)
+    return tuple(out)
+
+
+def _extract_query_params(path: str) -> Dict[str, str]:
+    """Minimal zero-urllib query parser (stream.py AST test forbids urllib imports)."""
+    if not isinstance(path, str) or "?" not in path:
+        return {}
+    qs = path.split("?", 1)[1].split("#", 1)[0]
+    out: Dict[str, str] = {}
+    for pair in qs.split("&"):
+        if not pair:
+            continue
+        k, _, v = pair.partition("=")
+        if k:
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+def _dict_delta(prev: Mapping[str, Any], cur: Mapping[str, Any]) -> Dict[str, Any]:
+    diff: Dict[str, Any] = {}
+    for k, v in cur.items():
+        if k not in prev or prev[k] != v:
+            diff[k] = v
+    return diff
+
+
+def build_topic_envelopes(
+    snap: Mapping[str, Any],
+    prev_snap: Optional[Mapping[str, Any]] = None,
+    *,
+    prev_envelopes: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Build topic-aware delta envelopes for pnl, fleet, risk, alerts, carry, and meme_shield."""
+    seq = snap.get("seq", 0)
+    at = snap.get("at")
+    accounts = snap.get("accounts") if isinstance(snap.get("accounts"), Mapping) else {}
+    tn = accounts.get("testnet") if isinstance(accounts.get("testnet"), Mapping) else {}
+    mn = accounts.get("mainnet") if isinstance(accounts.get("mainnet"), Mapping) else {}
+    gm = snap.get("grand_main") if isinstance(snap.get("grand_main"), Mapping) else {}
+    loops = snap.get("loops") if isinstance(snap.get("loops"), list) else []
+    al_list = snap.get("alerts") if isinstance(snap.get("alerts"), list) else []
+    tri = snap.get("alert_triage_counts") if isinstance(snap.get("alert_triage_counts"), Mapping) else {}
+    clk = snap.get("clock") if isinstance(snap.get("clock"), Mapping) else {}
+    ctx_mn = (snap.get("ctx") or {}).get("mainnet") if isinstance(snap.get("ctx"), Mapping) else {}
+    top = [str(c) for c in (snap.get("top") or []) if isinstance(c, str)][:TOP_N]
+    errs = snap.get("errors") if isinstance(snap.get("errors"), Mapping) else {}
+    fleet_meta = snap.get("fleet_summary") if isinstance(snap.get("fleet_summary"), Mapping) else {}
+    meme_meta = snap.get("meme_shield") if isinstance(snap.get("meme_shield"), Mapping) else {}
+    carry_meta = snap.get("carry_summary") if isinstance(snap.get("carry_summary"), Mapping) else {}
+
+    def _acct_pnl(a: Mapping[str, Any]) -> Dict[str, Any]:
+        return {
+            "ok": bool(a.get("ok")),
+            "equity_live": a.get("equity_live"),
+            "pnl_live": a.get("pnl_live"),
+            "day_live": a.get("day_live"),
+            "upnl_live": a.get("upnl_live"),
+            "drawdown_live": a.get("drawdown_live"),
+            "positions_count": len(a.get("positions") or []),
+            "fills_count": len(a.get("fills") or []),
+        }
+
+    pub_funding = {
+        c: (ctx_mn[c].get("fr") if isinstance(ctx_mn.get(c), Mapping) else None)
+        for c in top
+        if isinstance(ctx_mn, Mapping) and c in ctx_mn
+    }
+
+    payloads: Dict[str, Dict[str, Any]] = {
+        "pnl": {
+            "testnet": _acct_pnl(tn),
+            "mainnet": _acct_pnl(mn),
+            "grand_main_nav_usd": gm.get("nav_usd"),
+            "mids_at": dict(snap.get("mids_at") or {}) if isinstance(snap.get("mids_at"), Mapping) else {},
+        },
+        "fleet": {
+            "bots_total": int(fleet_meta.get("bots_total", 11)),
+            "bots_halted": int(fleet_meta.get("bots_halted", 0)),
+            "bots_running": int(fleet_meta.get("bots_running", 0)),
+            "bots_unknown": int(fleet_meta.get("bots_unknown", 0)),
+            "global_halt_active": bool(fleet_meta.get("global_halt_active", False)),
+            "rust_kernels_active": fleet_meta.get("rust_kernels_active"),
+            "rust_kernels_total": fleet_meta.get("rust_kernels_total"),
+            "engines_active": ((gm.get("unified_engines_status") or {}).get("active_count") if isinstance(gm.get("unified_engines_status"), Mapping) else None),
+            "engines_total": ((gm.get("unified_engines_status") or {}).get("total_count") if isinstance(gm.get("unified_engines_status"), Mapping) else None),
+        },
+        "risk": {
+            "mainnet_drawdown_live": mn.get("drawdown_live"),
+            "testnet_drawdown_live": tn.get("drawdown_live"),
+            "loops_running": sum(1 for lp in loops if isinstance(lp, Mapping) and lp.get("running") is True),
+            "loops_total": len(loops),
+            "error_sources": sorted(str(k) for k in errs.keys()),
+            "error_count": len(errs),
+            "kill_severity": str(fleet_meta.get("overall_severity") or "ok"),
+            "global_halt_active": bool(fleet_meta.get("global_halt_active", False)),
+        },
+        "alerts": {
+            "triage_counts": dict(tri),
+            "active_count": len(al_list),
+            "alert_ids": [str(a.get("id")) for a in al_list if isinstance(a, Mapping) and a.get("id")],
+            "items": list(al_list),
+        },
+        "carry": {
+            "funding_next_ms": clk.get("funding_next_ms"),
+            "public_funding_rates": pub_funding,
+            "carry_exec_state": str(carry_meta.get("state") or "disarmed"),
+            "carry_halt_active": bool(carry_meta.get("halt_active", False)),
+            "carry_flatten_active": bool(carry_meta.get("flatten_active", False)),
+        },
+        "meme_shield": {
+            "status": str(meme_meta.get("status") or "PAPER_SHADOW_ONLY"),
+            "live_order_capable": False,
+            "deny_count": int(meme_meta.get("deny_count", 0)),
+            "warnings_count": int(meme_meta.get("warnings_count", 0)),
+            "bot_halted": bool(meme_meta.get("bot_halted", False)),
+        },
+    }
+
+    prev_payloads: Dict[str, Mapping[str, Any]] = {}
+    if prev_envelopes is not None:
+        prev_payloads = {k: v["payload"] for k, v in prev_envelopes.items() if isinstance(v, Mapping) and isinstance(v.get("payload"), Mapping)}
+    elif prev_snap is not None:
+        prev_env = build_topic_envelopes(prev_snap, None)
+        prev_payloads = {k: v["payload"] for k, v in prev_env.items()}
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for topic in TOPICS:
+        cur_p = payloads[topic]
+        prev_p = prev_payloads.get(topic)
+        if prev_p is None:
+            delta = dict(cur_p)
+            changed = True
+        else:
+            delta = _dict_delta(prev_p, cur_p)
+            changed = bool(delta)
+        out[topic] = {
+            "v": 1,
+            "seq": seq,
+            "at": at,
+            "topic": topic,
+            "changed": changed,
+            "payload": cur_p,
+            "delta": delta,
+        }
+    return out
 
 
 def _num(v) -> Optional[float]:
@@ -332,11 +613,13 @@ class Poller:
 
     def __init__(self, src: Optional[Sources] = None, clock: Callable[[], float] = time.time, poll_s: float = POLL_S,
                  mids_min_s: float = MIDS_MIN_S, ctx_every_s: float = CTX_EVERY_S, max_streams: int = MAX_STREAMS,
-                 keepalive_s: float = KEEPALIVE_S, stream_max_s: float = STREAM_MAX_S, idle_stop_s: float = IDLE_STOP_S):
+                 keepalive_s: float = KEEPALIVE_S, stream_max_s: float = STREAM_MAX_S, idle_stop_s: float = IDLE_STOP_S,
+                 ring_size: int = RING_BUFFER_SIZE):
         self.src = src or Sources()
         self.clock = clock
         self.poll_s, self.mids_min_s, self.ctx_every_s = poll_s, mids_min_s, ctx_every_s
         self.max_streams, self.keepalive_s, self.stream_max_s, self.idle_stop_s = max_streams, keepalive_s, stream_max_s, idle_stop_s
+        self.ring_size = max(1, int(ring_size))
         self.cond = threading.Condition()
         self.subs = 0
         self.wanted = 0.0                  # the last moment anyone asked (a stream open counts as asking all along)
@@ -344,6 +627,8 @@ class Poller:
         self.seq = 0
         self.snap: Optional[dict] = None
         self.frame: bytes = b""            # the snapshot as one SSE event, encoded once for every stream
+        self.envelopes: Dict[str, Dict[str, Any]] = {}
+        self._ring: Deque[Tuple[int, dict, Dict[str, Dict[str, Any]]]] = deque(maxlen=self.ring_size)
         self.last: Dict[str, float] = {}   # source -> when it was last asked
         self.next_ok: Dict[str, float] = {}
         self.fails: Dict[str, int] = {}
@@ -551,10 +836,115 @@ class Poller:
         with self.cond:
             self.seq += 1
             snap["seq"] = self.seq
-            self.snap = snap
-            self.frame = sse("tick", snap, self.seq)
+            clean_snap = redact_for_role(snap, "OWNER")
+            envelopes = build_topic_envelopes(clean_snap, prev_envelopes=self.envelopes or None)
+            self.snap = clean_snap
+            self.envelopes = envelopes
+            self.frame = sse("tick", clean_snap, self.seq)
+            self._ring.append((self.seq, clean_snap, envelopes))
             self.cond.notify_all()
-        return snap
+        return clean_snap
+
+    def replay_since(
+        self,
+        last_event_id: int,
+        *,
+        role: str = "OWNER",
+        topics: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Replay missed buffered ticks/topic envelopes strictly after last_event_id, redacted for role."""
+        norm_role = normalize_role(role)
+        want_topics = parse_topics_param(topics) if topics else ()
+        with self.cond:
+            ring_copy = list(self._ring)
+            latest_seq = self.seq
+        oldest_seq = ring_copy[0][0] if ring_copy else None
+        gap = bool(
+            last_event_id is not None
+            and last_event_id > 0
+            and oldest_seq is not None
+            and last_event_id < oldest_seq - 1
+        )
+        items: List[Dict[str, Any]] = []
+        for entry_seq, entry_snap, entry_envs in ring_copy:
+            if entry_seq <= last_event_id:
+                continue
+            item: Dict[str, Any] = {
+                "seq": entry_seq,
+                "tick": redact_for_role(entry_snap, norm_role),
+            }
+            if want_topics:
+                item["topics"] = {
+                    t: redact_for_role(entry_envs[t], norm_role, is_topic_envelope=True)
+                    for t in want_topics
+                    if t in entry_envs
+                }
+            items.append(item)
+        return {
+            "role": norm_role,
+            "last_event_id": last_event_id,
+            "oldest_seq": oldest_seq,
+            "latest_seq": latest_seq,
+            "gap": gap,
+            "replayed": items,
+        }
+
+    def topic_frames_for(
+        self,
+        entry_envs: Mapping[str, Mapping[str, Any]],
+        *,
+        role: str = "OWNER",
+        topics: Sequence[str] = (),
+        only_changed: bool = False,
+    ) -> List[bytes]:
+        """Encode redacted SSE topic envelopes for the requested topics."""
+        norm_role = normalize_role(role)
+        frames: List[bytes] = []
+        for topic in topics:
+            env = entry_envs.get(topic)
+            if not isinstance(env, Mapping):
+                continue
+            if only_changed and not env.get("changed"):
+                continue
+            red = redact_for_role(env, norm_role, is_topic_envelope=True)
+            if norm_role == "TERMINAL" and red.get("restricted") is True:
+                continue
+            frames.append(sse(topic, red, red.get("seq")))
+        return frames
+
+    def replay_frames(
+        self,
+        last_event_id: int,
+        *,
+        role: str = "OWNER",
+        view: Optional[Callable[[dict], Any]] = None,
+        topics: Sequence[str] = (),
+    ) -> Tuple[int, List[bytes], bool]:
+        """Build ordered SSE wire frames for every buffered event strictly newer than last_event_id."""
+        norm_role = normalize_role(role)
+        with self.cond:
+            ring_copy = list(self._ring)
+        oldest_seq = ring_copy[0][0] if ring_copy else None
+        gap = bool(oldest_seq is not None and last_event_id < oldest_seq - 1)
+        out: List[bytes] = []
+        last_seq = last_event_id
+        if gap and ring_copy:
+            out.append(sse("replay_gap", {
+                "v": 1,
+                "requested_after": last_event_id,
+                "oldest_available": oldest_seq,
+                "latest_seq": ring_copy[-1][0],
+            }, ring_copy[0][0]))
+        for entry_seq, entry_snap, entry_envs in ring_copy:
+            if entry_seq <= last_event_id:
+                continue
+            payload = view(entry_snap) if view is not None else entry_snap
+            payload = redact_for_role(payload, norm_role)
+            out.append(sse("tick", payload, entry_seq))
+            if topics:
+                out.extend(self.topic_frames_for(entry_envs, role=norm_role, topics=topics, only_changed=False))
+            last_seq = entry_seq
+        return last_seq, out, gap
 
 
 # ------------------------------------------------------------------------------------------------ the parts of a snapshot
@@ -694,23 +1084,53 @@ KEEPALIVE = b": keep-alive\n\n"
 POLLER = Poller()
 
 
+def _detect_effective_role(h: Any, role: str, view: Optional[Callable[[dict], Any]], qs: Mapping[str, str]) -> str:
+    """Resolve effective SSE redaction role (OWNER | VIEWER | TERMINAL), strictly downgrade-only."""
+    hdrs = getattr(h, "headers", None)
+    ed_hdr = (hdrs.get("X-APEX-Edition") if hdrs and hasattr(hdrs, "get") else None) or ""
+    va_hdr = (hdrs.get("X-APEX-View-As") if hdrs and hasattr(hdrs, "get") else None) or ""
+    norm = normalize_role(role)
+    if norm == "TERMINAL" or str(ed_hdr).strip().lower() == "terminal" or qs.get("edition", "").lower() == "terminal":
+        return "TERMINAL"
+    if norm == "VIEWER" or str(va_hdr).strip().lower() == "viewer" or qs.get("view_as", "").lower() == "viewer" or view is not None:
+        return "VIEWER"
+    return "OWNER"
+
+
 def serve(h, poller: Optional[Poller] = None, view: Optional[Callable[[dict], Any]] = None,
-          still_ok: Optional[Callable[[], bool]] = None, role: str = "owner") -> None:
+          still_ok: Optional[Callable[[], bool]] = None, role: str = "owner", *,
+          topics: Optional[Sequence[str]] = None, last_event_id: Optional[int] = None) -> None:
     """Answer one GET /api/stream on its own handler thread (ThreadingHTTPServer), until the client goes or STREAM_MAX_S passes.
     The caller has checked the host and the token.
 
-    view: what this client may see of a snapshot (the server passes its view-only masking for a team link; audit 2026-11-21, A2: the
-    stream sent team links the owner's snapshot unmasked, where ?once=1 masked it). With a view each frame is built from the snapshot
-    for this client; without one, the shared frame goes out as before. still_ok: asked before every frame; False ends the stream, so a
-    team link removed while its phone is streaming stops at the next frame instead of up to STREAM_MAX_S later."""
+    Supports monotonic `id: <seq>`, `Last-Event-ID` missed-event ring-buffer replay, optional topic-aware delta envelopes
+    (`?topics=pnl,fleet,risk,alerts,carry,meme_shield`), and defense-in-depth per-role redaction (OWNER / VIEWER / TERMINAL).
+    """
     p = poller or POLLER
+    qs = _extract_query_params(getattr(h, "path", "") or "")
+    eff_role = _detect_effective_role(h, role, view, qs)
+    want_topics = parse_topics_param(topics if topics is not None else qs.get("topics"))
+    hdrs = getattr(h, "headers", None)
+    raw_lei = last_event_id if last_event_id is not None else (hdrs.get("Last-Event-ID") if hdrs and hasattr(hdrs, "get") else None)
+    resume_after = parse_last_event_id(raw_lei)
 
-    def frame_of(seq: int, frame: bytes) -> bytes:
-        if view is None:
-            return frame
+    def frames_of(seq: int, frame: bytes, *, only_changed_topics: bool = True) -> List[bytes]:
         with p.cond:
             snap = p.snap
-        return sse("tick", view(snap), snap.get("seq", seq)) if isinstance(snap, dict) else KEEPALIVE
+            envs = dict(p.envelopes)
+        if not isinstance(snap, dict):
+            return [KEEPALIVE]
+        out: List[bytes] = []
+        if view is None and eff_role == "OWNER":
+            out.append(frame)
+        else:
+            payload = view(snap) if view is not None else snap
+            payload = redact_for_role(payload, eff_role)
+            out.append(sse("tick", payload, snap.get("seq", seq)))
+        if want_topics and envs:
+            out.extend(p.topic_frames_for(envs, role=eff_role, topics=want_topics, only_changed=only_changed_topics))
+        return out
+
     if not p.acquire(role=role):
         body = json.dumps({"error": f"{p.max_streams} live streams are open already: the page reads /api/stream?once=1 instead"}).encode()
         h.send_response(503)
@@ -745,10 +1165,22 @@ def serve(h, poller: Optional[Poller] = None, view: Optional[Callable[[dict], An
         w = h.wfile
         w.write(b"retry: 3000\n\n")
         seq = 0
-        if p.snap is not None and (still_ok is None or still_ok()):   # the latest at once, so a new tab paints without waiting a round
-            with p.cond:
-                seq, frame = p.seq, p.frame
-            w.write(frame_of(seq, frame))
+        if p.snap is not None and (still_ok is None or still_ok()):
+            if resume_after is not None:
+                last_seq, replayed, _gap = p.replay_frames(
+                    resume_after,
+                    role=eff_role,
+                    view=view,
+                    topics=want_topics,
+                )
+                seq = last_seq
+                for f in replayed:
+                    w.write(f)
+            else:
+                with p.cond:
+                    seq, frame = p.seq, p.frame
+                for f in frames_of(seq, frame, only_changed_topics=False):
+                    w.write(f)
         w.flush()
         start = time.monotonic()
         while time.monotonic() - start < p.stream_max_s:
@@ -759,7 +1191,8 @@ def serve(h, poller: Optional[Poller] = None, view: Optional[Callable[[dict], An
                 w.write(KEEPALIVE)
             else:
                 seq, frame = got
-                w.write(frame_of(seq, frame))
+                for f in frames_of(seq, frame, only_changed_topics=True):
+                    w.write(f)
             w.flush()
     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
         pass                                                 # the tab closed or the phone went away: the slot is freed below

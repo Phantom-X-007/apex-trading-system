@@ -454,6 +454,110 @@
     return '<span class="pill' + (tone ? " " + esc(tone) : "") + '">' + esc(text) + "</span>";
   }
 
+  /* ------------------------------------------------------------------ Wave 49 v23.0 Provenance Badges & Deterministic Exports */
+  const PROVENANCE_TIERS = Object.freeze(["LIVE", "PAPER", "SIMULATED", "OFFLINE"]);
+  const PROVENANCE_TONE = Object.freeze({ LIVE: "ok", PAPER: "info", SIMULATED: "warn", OFFLINE: "" });
+  const _SIM_ORIGIN_RE = /SIMULATED|FIXTURE|SYNTHETIC|OFFLINE_SAMPLE|SAMPLE|BENCHMARK|DRY_RUN_SIM/;
+  const _PAPER_ORIGIN_RE = /PAPER|SHADOW|DRY_RUN|DEMO/;
+  const _LIVE_ORIGIN_RE = /^(?:LIVE|LIVE_PUBLIC|LIVE_REALIZED|REAL_PC_DATA|LOCAL_REAL_PARQUET|LIVE_MEASUREMENT|LIVE_PUBLIC_RECORDING)$/;
+  const _EXPORT_HEX64_RE = /\b0x[0-9a-fA-F]{64}\b/g;
+  const _EXPORT_ADDR40_RE = /\b0x([0-9a-fA-F]{4})[0-9a-fA-F]{32}([0-9a-fA-F]{4})\b/g;
+
+  function classifyProvenanceTier(input, fallbackTier) {
+    const fb = PROVENANCE_TIERS.indexOf(String(fallbackTier || "").toUpperCase()) >= 0
+      ? String(fallbackTier).toUpperCase()
+      : "OFFLINE";
+    if (typeof input === "string") {
+      const up = input.trim().toUpperCase();
+      if (PROVENANCE_TIERS.indexOf(up) >= 0) return { tier: up, tone: PROVENANCE_TONE[up], label: up };
+      if (_SIM_ORIGIN_RE.test(up)) return { tier: "SIMULATED", tone: "warn", label: "SIMULATED" };
+      if (_PAPER_ORIGIN_RE.test(up)) return { tier: "PAPER", tone: "info", label: "PAPER" };
+      if (_LIVE_ORIGIN_RE.test(up)) return { tier: "LIVE", tone: "ok", label: "LIVE" };
+      return { tier: fb, tone: PROVENANCE_TONE[fb], label: fb };
+    }
+    if (!input || typeof input !== "object") {
+      return { tier: fb, tone: PROVENANCE_TONE[fb], label: fb };
+    }
+    if (input.available === false || input.status === "not_built" || input.status === "absent" || input.status === "MISSING") {
+      return { tier: "OFFLINE", tone: "", label: "OFFLINE" };
+    }
+    const originStr = String(input.data_origin || input.origin || input.feed_origin || input.evidence_basis || "").trim().toUpperCase();
+    const modeStr = String(input.execution_mode || input.mode || input.status || "").trim().toUpperCase();
+    if (input.is_simulated === true || input.simulated === true || _SIM_ORIGIN_RE.test(originStr) || _SIM_ORIGIN_RE.test(modeStr)) {
+      return { tier: "SIMULATED", tone: "warn", label: "SIMULATED" };
+    }
+    if (input.paper_shadow_only === true || input.live_order_capable === false || _PAPER_ORIGIN_RE.test(originStr) || _PAPER_ORIGIN_RE.test(modeStr)) {
+      return { tier: "PAPER", tone: "info", label: "PAPER" };
+    }
+    if (input.live === true || input.feed_backed === true || _LIVE_ORIGIN_RE.test(originStr)) {
+      return { tier: "LIVE", tone: "ok", label: "LIVE" };
+    }
+    return { tier: fb, tone: PROVENANCE_TONE[fb], label: fb };
+  }
+
+  function renderProvenanceBadgeHtml(tierOrObj, extraNote) {
+    const info = classifyProvenanceTier(tierOrObj, "OFFLINE");
+    const suffix = extraNote ? " · " + String(extraNote) : "";
+    return (
+      '<span class="pill ' +
+      esc(info.tone) +
+      " v23-prov v23-prov-" +
+      esc(info.tier.toLowerCase()) +
+      '" data-provenance-badge="' +
+      esc(info.tier) +
+      '">' +
+      esc(info.label + suffix) +
+      "</span>"
+    );
+  }
+
+  function _scrubExportValue(v) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === "number") return Number.isFinite(v) ? v : null;
+    if (typeof v === "boolean") return v;
+    if (typeof v === "string") {
+      return v.replace(_EXPORT_HEX64_RE, "[REDACTED_HEX64]").replace(_EXPORT_ADDR40_RE, "0x$1…$2");
+    }
+    if (Array.isArray(v)) return v.map(_scrubExportValue);
+    if (typeof v === "object") {
+      const out = {};
+      Object.keys(v).sort().forEach(function (k) {
+        if (k === "live_launch_hub" || k === "bot_token" || k === "private_key" || k === "webhook_secret") return;
+        out[k] = _scrubExportValue(v[k]);
+      });
+      return out;
+    }
+    return String(v);
+  }
+
+  function serializeDeterministicJson(obj) {
+    return JSON.stringify(_scrubExportValue(obj), null, 2);
+  }
+
+  function sanitizeCsvCell(val) {
+    if (val === null || val === undefined) return "";
+    let s = typeof val === "number" ? (Number.isFinite(val) ? String(val) : "") : String(val);
+    s = s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ")
+      .replace(_EXPORT_HEX64_RE, "[REDACTED_HEX64]")
+      .replace(_EXPORT_ADDR40_RE, "0x$1…$2");
+    // Prevent CSV formula injection in spreadsheet tools while preserving plain signed numbers
+    if (/^[=+\-@\t\r]/.test(s) && !/^[+-]?\d+(?:\.\d+)?%?$/.test(s)) {
+      s = "'" + s;
+    }
+    if (/[",\r\n]/.test(s)) {
+      return '"' + s.replace(/"/g, '""') + '"';
+    }
+    return s;
+  }
+
+  function serializeDeterministicCsv(headers, rows) {
+    const hdr = (Array.isArray(headers) ? headers : []).map(sanitizeCsvCell).join(",");
+    const body = (Array.isArray(rows) ? rows : []).map(function (r) {
+      return (Array.isArray(r) ? r : []).map(sanitizeCsvCell).join(",");
+    });
+    return [hdr].concat(body).join("\n");
+  }
+
   function kv(label, valueHtml, valueCls) {
     return (
       '<div class="iw-kv"><span class="iw-k">' +
@@ -2046,7 +2150,10 @@
     const hasLiveFeeds = activeFeeds > 0;
     const zcOrigin = classifyZeroCapFeedOrigin(zc, srcObj);
     const isSimulated = zcOrigin.simulated === true;
-    const simBadgeHtml = isSimulated ? '<span class="pill info" data-zc-simulated-badge="1">' + esc(zcOrigin.badge) + "</span>" : "";
+    const zcProvTier = zcOrigin.offline ? "OFFLINE" : (isSimulated ? "SIMULATED" : "LIVE");
+    const simBadgeHtml = isSimulated
+      ? '<span class="pill info v23-prov v23-prov-' + esc(zcProvTier.toLowerCase()) + '" data-zc-simulated-badge="1" data-provenance-badge="' + esc(zcProvTier) + '">' + esc(zcOrigin.badge) + "</span>"
+      : renderProvenanceBadgeHtml(zcProvTier);
     const readiness = zc && zc.monday_hyperevm_readiness && typeof zc.monday_hyperevm_readiness === "object"
       ? zc.monday_hyperevm_readiness
       : {};
@@ -2391,11 +2498,13 @@
       );
     }).join("");
 
+    const rateProv = classifyProvenanceTier(rm, rateBacked ? "PAPER" : "OFFLINE");
     const rateMapHtml = (activeTab === "all" || activeTab === "rates")
       ? '<div class="md-rate-wrap" data-md-rate-map="1" tabindex="-1">' +
         '<div class="zc-subhead">' +
-        '<b>Live R1 USD Rate Map — Cheapest Money vs Most Expensive Money</b>' +
-        '<span class="small muted">' + esc(rateBacked ? "European boxes only · 4-leg executable net rates · " + String(rm.valid_box_count || 0) + " boxes / " + String(rm.valid_rate_count || 0) + " quotes" : "Reference R1 rate ladder · awaiting usd_rate_map.json") + "</span>" +
+        '<b>R1–R3 USD Rate Map — Cheapest Money vs Most Expensive Money</b> ' +
+        renderProvenanceBadgeHtml(rateProv.tier) +
+        '<span class="small muted">' + esc(rateBacked ? "European boxes only · 4-leg executable net rates · " + String(rm.valid_box_count || 0) + " boxes / " + String(rm.valid_rate_count || 0) + " quotes" : "Reference R1–R3 rate ladder · awaiting usd_rate_map.json") + "</span>" +
         "</div>" +
         '<div class="md-rate-kpis" data-md-rate-kpis="1">' +
         '<div class="md-kpi-card">' +
@@ -2433,11 +2542,13 @@
       const ks = String(desk.kill_switch || "READY").toUpperCase();
       const posture = String(desk.posture || "SHADOW_STANDBY").toUpperCase();
       const mode = String(desk.mode || "PAPER_SHADOW").toUpperCase();
+      const deskProv = classifyProvenanceTier(desk, desk.feed_backed ? "PAPER" : "OFFLINE");
       return (
         '<article class="md-desk-card" data-md-desk="' + esc(desk.desk_id || "") + '" tabindex="-1">' +
         '<div class="md-desk-head">' +
         '<div class="iw-title-wrap"><span class="iw-mnemonic">' + esc(desk.mnemonic || "DESK") + "</span><h4>" + esc(desk.name || "Desk") + "</h4></div>" +
         '<div class="md-desk-pills">' +
+        renderProvenanceBadgeHtml(deskProv.tier) +
         pill(st, statusTone(st)) +
         pill("KS " + ks, statusTone(ks)) +
         "</div>" +
@@ -3403,7 +3514,7 @@
   }
 
   /* =========================================================================
-     Wave 35-D (v21.15.0) — Pure Inline SVG Charts & 5 Executive Dashboards
+     Wave 35-D — Pure Inline SVG Charts & 5 Executive Dashboards
      (100% CSP 'self', ZERO xmlns/external URLs, 100% esc(), ZERO data-act=)
      ========================================================================= */
 
@@ -3470,7 +3581,7 @@
         '<svg class="v15-svg-chart v15-svg-standby" viewBox="0 0 ' + esc(String(W)) + " " + esc(String(H)) + '" role="img" aria-label="' + aria + '"' + dataAttr + ">" +
         '<rect x="12" y="12" width="' + esc(String(W - 24)) + '" height="' + esc(String(H - 24)) + '" rx="8" fill="none" stroke="#2b313e" stroke-dasharray="5 5" stroke-width="1.2"/>' +
         '<text x="' + esc(String(Math.round(W / 2))) + '" y="' + esc(String(Math.round(H / 2))) + '" text-anchor="middle" fill="#9ca3b0" font-size="13" font-family="monospace">' +
-        esc(cfg.emptyText || "Offline Standby — run 22-stage refresh_live_master_app.py to render chart") +
+        esc(cfg.emptyText || "Offline Standby — run 51-stage refresh_live_master_app.py to render chart") +
         "</text>" +
         "</svg>" +
         "</div>"
@@ -3593,7 +3704,7 @@
     );
   }
 
-  // ------------------------------------------------------------------------- Wave 38-C (v21.16.0): Dual-Meter Pre-Account Readiness Banner
+  // ------------------------------------------------------------------------- Wave 38-C: Dual-Meter Pre-Account Readiness Banner
   function renderPreAccountDualMeterHtml(srcObj, opts) {
     const options = opts && typeof opts === "object" ? opts : {};
     const hideBalance = !!options.hideBalance;
@@ -3808,7 +3919,7 @@
     );
   }
 
-  // ------------------------------------------------------------------------- Wave 38-C / 38-D (v21.16.0): Interactive 14-Venue Global Execution Connector
+  // ------------------------------------------------------------------------- Wave 38-C / 38-D: Interactive 14-Venue Global Execution Connector
   function filterMultiVenueRows(venues, tierFilter) {
     const list = Array.isArray(venues) ? venues : [];
     const tier = String(tierFilter || "ALL").trim().toUpperCase();
@@ -4477,7 +4588,7 @@
       return {
         shownCount: 0,
         totalCount: 0,
-        html: '<div class="so-empty" data-perf-empty="1"><b>Unified Performance Ledger Offline Standby</b><span class="small muted">Run 22-stage scripts/refresh_live_master_app.py to load all 167+ strategy performance rows.</span></div>',
+        html: '<div class="so-empty" data-perf-empty="1"><b>Unified Performance Ledger Offline Standby</b><span class="small muted">Run 51-stage scripts/refresh_live_master_app.py to load all cataloged strategy performance rows.</span></div>',
       };
     }
     if (!filtered.length) {
@@ -4788,7 +4899,7 @@
             "</article>"
           );
         }).join("")
-      : '<div class="so-empty"><b>16-Pillar Gap Map Standby</b><span class="small muted">Run 22-stage scripts/refresh_live_master_app.py to load all 16 institutional pillars, 20 data domains &amp; 8 missed profit frontiers.</span></div>';
+      : '<div class="so-empty"><b>16-Pillar Gap Map Standby</b><span class="small muted">Run 51-stage scripts/refresh_live_master_app.py to load all 16 institutional pillars, 20 data domains &amp; 8 missed profit frontiers.</span></div>';
 
     const dlUtilPct = parseFiniteNum(dl.data_lake_utilization_pct != null ? dl.data_lake_utilization_pct : sum.data_lake_utilization_pct);
     const domainChipsHtml = domains.length
@@ -4807,6 +4918,7 @@
     const frontierRowsHtml = frontiers.length
       ? frontiers.map(function (f) {
           const mp = Array.isArray(f.missing_pieces) ? f.missing_pieces.slice(0, 2).join(" · ") : "";
+          const fProv = classifyProvenanceTier(f, f.real_data_backtested ? "PAPER" : "OFFLINE");
           return (
             '<tr data-v15-frontier="' + esc(f.frontier_id || "") + '">' +
             '<td class="mono small muted">#' + esc(String(f.priority_rank || 0)) + "</td>" +
@@ -4814,7 +4926,7 @@
             '<td class="small zc-wrap-cell">' + esc(f.realistic_edge_profile || f.why_profitable || "—") + "</td>" +
             '<td class="small zc-wrap-cell">' + esc(mp || f.current_status_in_apex || "—") + "</td>" +
             '<td class="n mono">' + esc(ltNumStr(f.build_progress_pct, 0, "%")) + "</td>" +
-            '<td>' + pill(String(f.coverage_status || "MISSED").replace(/_/g, " "), v15VerdictTone(f.coverage_status)) + "</td>" +
+            '<td>' + renderProvenanceBadgeHtml(fProv.tier) + " " + pill(String(f.coverage_status || "MISSED").replace(/_/g, " "), v15VerdictTone(f.coverage_status)) + "</td>" +
             "</tr>"
           );
         }).join("")
@@ -6094,7 +6206,9 @@
     const det = floorObj(se.detective_file), mf = floorObj(se.missed_frontiers), sw = floorObj(se.sweep_14c);
     const fRows = (Array.isArray(mf.frontiers) ? mf.frontiers : []).map(function (r) {
       const x = floorObj(r);
-      return ["<b>" + esc(floorTxt(x.id)) + "</b>", pill(floorBool(x.built, "BUILT", "NOT BUILT"), x.built ? "ok" : ""),
+      const rowProv = x.real_data_backtested ? "PAPER" : (x.built ? "SIMULATED" : "OFFLINE");
+      return ["<b>" + esc(floorTxt(x.id)) + "</b>", renderProvenanceBadgeHtml(rowProv),
+              pill(floorBool(x.built, "BUILT", "NOT BUILT"), x.built ? "ok" : ""),
               pill(floorBool(x.causal_proof_passed, "CAUSAL PASS", "NO PROOF"), x.causal_proof_passed ? "ok" : "bad"),
               pill(floorBool(x.real_data_backtested, "REAL-DATA OOS", "NO REAL-DATA OOS"), x.real_data_backtested ? "info" : ""),
               esc(floorTxt(x.edge_status).replace(/_/g, " ")), '<span class="num">' + esc(floorTxt(x.oos_net_sharpe)) + "</span>"];
@@ -6111,7 +6225,7 @@
                floorTxt(sw.owner_blocked, "0") + " owner-blocked · " + floorTxt(sw.promotions_claimed, "0") + " promotions", sw.status === "verified" ? "ok" : "muted", "edges-14c") +
       "</div>" +
       '<div class="iw-badge-row">' + floorStatusPill(det) + floorStatusPill(mf) + floorStatusPill(sw) + "</div>" +
-      floorTable(["Frontier", "Engine", "Causal proof", "Real data", "Edge status", "OOS Sharpe"], fRows) +
+      floorTable(["Frontier", "Provenance", "Engine", "Causal proof", "Real data", "Edge status", "OOS Sharpe"], fRows) +
       (mf.honest_headline ? '<p class="small muted">' + esc(mf.honest_headline) + "</p>" : "") +
       '<p class="small muted">Built and causally proofed is not live: Deribit, Pendle, Upbit KRW and other venue prerequisites stay owner acts.</p>';
 
@@ -6898,6 +7012,8 @@
 
     const masterDesksHtml = renderMasterDesksBoardHtml(data, { mdTab: options.mdTab, hideBalance: hideBalance });
     const zeroCapHtml = renderZeroCapWarRoomHtml(data, { zcTab: options.zcTab, hideBalance: hideBalance });
+    const fleetRustHtml = options.edition === "terminal" ? "" : renderZeroCapFleetRustPanelHtml(data, { edition: options.edition, viewer: isViewer });
+    const frontiersTruthHtml = options.edition === "terminal" ? "" : renderFrontiersCertificationTruthTableHtml(data, { edition: options.edition, viewer: isViewer });
     const solanaSpeedHtml = renderSolanaSpeedStackHtml(data);
     const liveTrackingHtml = renderLiveTrackingPanelHtml(data, { ltTab: options.ltTab, hideBalance: hideBalance, viewer: isViewer, mvTier: options.mvTier });
 
@@ -6942,6 +7058,8 @@
       signalStripHtml +
       masterDesksHtml +
       zeroCapHtml +
+      fleetRustHtml +
+      frontiersTruthHtml +
       solanaSpeedHtml +
       liveTrackingHtml +
       '<div class="iw-grid">' +
@@ -6953,8 +7071,397 @@
     );
   }
 
+  /* =========================================================================
+     Wave 49 v23.0 — Responsive Fleet/Rust µs Panel, F01–F08 Real-Lake Truth Table,
+     Zero-Account Onboarding & Deterministic JSON/CSV Export Hooks
+     (100% CSP 'self', ZERO external URLs, 100% esc(), ZERO data-act=)
+     ========================================================================= */
+  const FRONTIERS_F01_F08_CATALOG = Object.freeze([
+    Object.freeze({ id: "F01", title: "HyperEVM ↔ HyperCore Precompile & Cross-Pool Lag", pillar: "P09", venue: "HyperEVM / HyperCore", blocker: "Tokyo VPS + private RPC + owner go" }),
+    Object.freeze({ id: "F02", title: "Sui DeepBook v3 Zero-Fee PTB & Object-Pool Arb", pillar: "P09", venue: "Sui Mainnet", blocker: "Sui gas float + owner go" }),
+    Object.freeze({ id: "F03", title: "Stablecoin Depeg, PSM & Upbit Kimchi Dispersion", pillar: "P15", venue: "Multi-Chain / Upbit", blocker: "Korean KRW rail / CEX API keys" }),
+    Object.freeze({ id: "F04", title: "Zero-Capital Protocol Keepers (PegKeeper / Sky / Avantis)", pillar: "P09", venue: "Ethereum / Base", blocker: "Gas reserve + private relay + owner go" }),
+    Object.freeze({ id: "F05", title: "Pendle PT/YT Fixed-vs-Floating & HLP Yield Routing", pillar: "P10", venue: "Pendle / Hyperliquid", blocker: "Multi-chain wallet + owner sign-off" }),
+    Object.freeze({ id: "F06", title: "Solana Jito Atomic Bundles & Meme Shield H1/H2", pillar: "P12", venue: "Solana / Jito", blocker: "Frankfurt VPS + Helius/Jito + owner go" }),
+    Object.freeze({ id: "F07", title: "Deribit Options Volatility Risk Premium & Tail Wings", pillar: "P04", venue: "Deribit", blocker: "Deribit account + trade-only API key" }),
+    Object.freeze({ id: "F08", title: "Prediction / Weather Calibration & Event Catalyst Book", pillar: "P11", venue: "Polymarket / Kalshi", blocker: "Resolved calibration tape + venue account" }),
+  ]);
+
+  function _resolveFleetRustRows(srcObj) {
+    const data = srcObj && typeof srcObj === "object" ? srcObj : {};
+    const payload = resolveLiveTrackingPayload(data);
+    const fl = payload.fleet && payload.fleet.available === true ? payload.fleet : null;
+    const ks = data.kill_status && typeof data.kill_status === "object" ? data.kill_status : null;
+    const zcKs = ks && ks.zero_cap_bots && typeof ks.zero_cap_bots === "object" ? ks.zero_cap_bots : null;
+    const ksBots = zcKs && zcKs.bots && typeof zcKs.bots === "object" ? zcKs.bots : {};
+    const flBotsArr = fl && fl.standalone_fleet && Array.isArray(fl.standalone_fleet.bots) ? fl.standalone_fleet.bots : [];
+    const flById = {};
+    flBotsArr.forEach(function (b) { if (b && b.bot_id) flById[String(b.bot_id)] = b; });
+    const rustObj = fl && fl.rust_hot_path && typeof fl.rust_hot_path === "object" ? fl.rust_hot_path : {};
+    const napiObj = data.rust_napi_telemetry && typeof data.rust_napi_telemetry === "object"
+      ? data.rust_napi_telemetry
+      : (rustObj.napi_telemetry && typeof rustObj.napi_telemetry === "object" ? rustObj.napi_telemetry : {});
+
+    const catalog = STANDALONE_BOT_CATALOG.slice();
+    const rows = catalog.map(function (spec) {
+      const id = String(spec.bot_id || spec.id || "");
+      const fb = flById[id] || {};
+      const kb = ksBots[id] || {};
+      const isMev = id === "mev_bot";
+      const armedSafe = fb.armed_default_safe !== false;
+      const haltActive = kb.halt_active === true || fb.halt_active === true || (zcKs && zcKs.global_halt_active === true);
+      const ksState = kb.state ? String(kb.state).toLowerCase() : (haltActive ? "halted" : (fb.present ? "idle" : "offline"));
+      const latencyUs = parseFiniteNum(
+        fb.rust_p50_us != null ? fb.rust_p50_us
+          : (napiObj.per_bot_p50_us && napiObj.per_bot_p50_us[id] != null ? napiObj.per_bot_p50_us[id] : null)
+      );
+      const prov = kb.fail_closed_unknown === true
+        ? "OFFLINE"
+        : (fl || zcKs ? classifyProvenanceTier(fb.data_origin ? fb : (fl || zcKs), "PAPER").tier : "OFFLINE");
+      return {
+        bot_id: id,
+        label: String(spec.label || spec.name || id),
+        version_family: isMev ? "v2.5 / v3" : "Standalone",
+        host_profile: String(kb.host_profile || spec.host_profile || (id.indexOf("sol_") === 0 || id.indexOf("meme_") === 0 ? "solana" : "tokyo")),
+        armed_status: armedSafe ? "DISARMED" : "CHECK_ARMED",
+        halt_status: haltActive ? "HALTED" : (ksState === "unknown" ? "UNKNOWN" : "CLEAR"),
+        state: ksState.toUpperCase(),
+        heartbeat_age_s: parseFiniteNum(kb.heartbeat_age_s),
+        rust_p50_us: latencyUs,
+        provenance: prov,
+      };
+    });
+
+    const activeKernels = fl && isNum(rustObj.active_rust_kernels_count) ? rustObj.active_rust_kernels_count
+      : (isNum(napiObj.active_kernels) ? napiObj.active_kernels : null);
+    const totalKernels = fl && isNum(rustObj.total_kernels_count) && rustObj.total_kernels_count > 0 ? rustObj.total_kernels_count
+      : (isNum(napiObj.total_kernels) && napiObj.total_kernels > 0 ? napiObj.total_kernels : 13);
+    const p50Us = parseFiniteNum(napiObj.p50_us != null ? napiObj.p50_us : rustObj.p50_us);
+    const p95Us = parseFiniteNum(napiObj.p95_us != null ? napiObj.p95_us : rustObj.p95_us);
+    const p99Us = parseFiniteNum(napiObj.p99_us != null ? napiObj.p99_us : rustObj.p99_us);
+    const parityOk = napiObj.parity_verified === true || rustObj.parity_verified === true;
+    const backed = !!(fl || zcKs || Object.keys(napiObj).length);
+    const provTier = backed ? classifyProvenanceTier(fl || napiObj, "PAPER").tier : "OFFLINE";
+
+    return {
+      backed: backed,
+      provenance: provTier,
+      rows: rows,
+      totalBots: rows.length,
+      disarmedBots: rows.filter(function (r) { return r.armed_status === "DISARMED"; }).length,
+      haltedBots: rows.filter(function (r) { return r.halt_status === "HALTED"; }).length,
+      unknownBots: rows.filter(function (r) { return r.halt_status === "UNKNOWN"; }).length,
+      activeKernels: activeKernels,
+      totalKernels: totalKernels,
+      p50Us: p50Us,
+      p95Us: p95Us,
+      p99Us: p99Us,
+      parityOk: parityOk,
+      globalHalt: !!(zcKs && zcKs.global_halt_active === true),
+    };
+  }
+
+  function renderZeroCapFleetRustPanelHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    if (options.edition === "terminal") {
+      return '<div class="small muted v23-firewalled" data-v23-fleet-rust-panel="firewalled">Zero-capital bot fleet telemetry is an internal desk view and is not included in APEX TERMINAL.</div>';
+    }
+    const m = _resolveFleetRustRows(srcObj);
+    const fmtUs = function (v) { return v !== null ? v.toFixed(v >= 100 ? 0 : 1) + " µs" : "–"; };
+    const rowsHtml = m.rows.map(function (r) {
+      const haltTone = r.halt_status === "HALTED" ? "warn" : (r.halt_status === "UNKNOWN" ? "bad" : "ok");
+      const armTone = r.armed_status === "DISARMED" ? "ok" : "bad";
+      return (
+        '<tr data-v23-bot="' + esc(r.bot_id) + '">' +
+        '<td><div class="zc-venue-name"><b>' + esc(r.bot_id) + '</b><span class="zc-venue-role">' + esc(r.label) + "</span></div></td>" +
+        '<td class="mono small">' + esc(r.version_family) + "</td>" +
+        '<td class="mono small muted">' + esc(r.host_profile) + "</td>" +
+        "<td>" + renderProvenanceBadgeHtml(r.provenance) + "</td>" +
+        "<td>" + pill(r.armed_status, armTone) + "</td>" +
+        "<td>" + pill(r.halt_status, haltTone) + "</td>" +
+        '<td class="n mono">' + esc(fmtUs(r.rust_p50_us)) + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    const emptyNotice = !m.backed
+      ? '<div class="v23-empty-banner" data-v23-empty-state="fleet"><b>Zero-Account / Offline Standby</b><span class="small muted">No live fleet heartbeat loaded yet. All ' + esc(String(m.totalBots)) + "/" + esc(String(m.totalBots)) + " zero-cap bots ship strictly DISARMED until Tokyo/Frankfurt VPS launch and explicit owner approval.</span></div>"
+      : "";
+
+    return (
+      '<section class="v23-panel v23-fleet-rust" data-v23-fleet-rust-panel="1" data-v23-provenance="' + esc(m.provenance) + '" aria-label="11/11 Zero-Cap Bot Fleet and Native Rust Microsecond Telemetry">' +
+      '<div class="v23-panel-head">' +
+      '<div class="v23-head-l">' +
+      '<div class="iw-eyebrow">WAVE 49 · ZERO-CAPITAL BOT FLEET &amp; NATIVE RUST N-API TELEMETRY</div>' +
+      '<div class="zc-title-row"><h3>11/11 Zero-Cap Bot Fleet &amp; Native Rust µs Telemetry</h3>' +
+      renderProvenanceBadgeHtml(m.provenance) +
+      pill(String(m.disarmedBots) + "/" + String(m.totalBots) + " DISARMED", m.disarmedBots === m.totalBots ? "ok" : "bad") +
+      (m.globalHalt ? pill("GLOBAL HALT ACTIVE", "warn") : "") +
+      "</div></div>" +
+      '<div class="v23-export-group" role="group" aria-label="Deterministic fleet export hooks">' +
+      '<button type="button" class="ghost small v23-export-btn" data-v23-export="fleet-json">Export JSON</button>' +
+      '<button type="button" class="ghost small v23-export-btn" data-v23-export="fleet-csv">Export CSV</button>' +
+      "</div></div>" +
+      emptyNotice +
+      '<div class="v23-kpi-grid">' +
+      '<div class="md-kpi-card"><span class="iw-k">Zero-Cap Bot Fleet</span><span class="md-kpi-val num up">' + esc(String(m.totalBots)) + "/" + esc(String(m.totalBots)) + '</span><span class="small muted">' + esc(String(m.haltedBots)) + " halted · " + esc(String(m.unknownBots)) + " unknown · $0 collateral</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Native Rust Kernels</span><span class="md-kpi-val num info">' + esc(m.activeKernels !== null ? String(m.activeKernels) + "/" + String(m.totalKernels) : "–/" + String(m.totalKernels)) + '</span><span class="small muted">' + esc(m.parityOk ? "N-API parity verified" : "Awaiting fleet parity bench") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Rust Hot-Path p50 / p95</span><span class="md-kpi-val num">' + esc(fmtUs(m.p50Us)) + " / " + esc(fmtUs(m.p95Us)) + '</span><span class="small muted">Sub-millisecond rounding &amp; AMM kernels</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">Rust Tail p99 Latency</span><span class="md-kpi-val num ' + esc(m.p99Us !== null && m.p99Us < 1000 ? "up" : "soft") + '">' + esc(fmtUs(m.p99Us)) + '</span><span class="small muted">Target &lt; 1,000 µs (1 ms)</span></div>' +
+      "</div>" +
+      '<div class="v23-scroll"><table class="iw-table zc-table v23-table"><thead><tr>' +
+      '<th>Bot ID / Role</th><th>Kit</th><th>Region</th><th>Provenance</th><th>Arm State</th><th>Kill Switch</th><th class="n">Rust p50</th>' +
+      "</tr></thead><tbody>" + rowsHtml + "</tbody></table></div>" +
+      '<span class="src">Read-only 11/11 zero-cap fleet &amp; Rust µs telemetry · zero keys · zero live orders · PAPER_SHADOW_ONLY</span>' +
+      "</section>"
+    );
+  }
+
+  function _resolveFrontiersTruthRows(srcObj) {
+    const data = srcObj && typeof srcObj === "object" ? srcObj : {};
+    const fe = data.frontier_engines_v22_1 && typeof data.frontier_engines_v22_1 === "object" ? data.frontier_engines_v22_1 : {};
+    const se = fe.structural_edges && typeof fe.structural_edges === "object" ? fe.structural_edges : {};
+    const mf = data.missed_frontiers_f01_f08 && typeof data.missed_frontiers_f01_f08 === "object"
+      ? data.missed_frontiers_f01_f08
+      : (se.missed_frontiers && typeof se.missed_frontiers === "object" ? se.missed_frontiers : {});
+    const liveArr = Array.isArray(mf.frontiers) ? mf.frontiers : [];
+    const byId = {};
+    liveArr.forEach(function (r) {
+      if (r && typeof r === "object") {
+        const key = String(r.id || r.frontier_id || "").trim().toUpperCase();
+        if (key) byId[key] = r;
+      }
+    });
+
+    const rows = FRONTIERS_F01_F08_CATALOG.map(function (base) {
+      const live = byId[base.id] || null;
+      const built = !!(live && live.built === true);
+      const causalPass = !!(live && live.causal_proof_passed === true);
+      const realLake = !!(live && (live.real_data_backtested === true || live.real_lake_certified === true));
+      const oosSharpe = live ? parseFiniteNum(live.oos_net_sharpe) : null;
+      const dsr = live ? parseFiniteNum(live.dsr) : null;
+      const pbo = live ? parseFiniteNum(live.pbo) : null;
+      const prov = !live
+        ? "OFFLINE"
+        : (realLake
+            ? classifyProvenanceTier(live, "PAPER").tier
+            : (built ? "SIMULATED" : "OFFLINE"));
+      const certLabel = realLake ? "REAL-LAKE OOS" : (built ? "SYNTHETIC ONLY" : "AWAITING DATA");
+      return {
+        id: base.id,
+        title: String((live && live.title) || base.title),
+        pillar: String((live && live.pillar) || base.pillar),
+        venue: String((live && live.venue) || base.venue),
+        provenance: prov,
+        built: built,
+        causal_proof_passed: causalPass,
+        real_lake_certified: realLake,
+        certification: certLabel,
+        edge_status: String((live && live.edge_status) || (built ? "PRE_HOLDOUT_SHADOW" : "NOT_BUILT")).toUpperCase(),
+        oos_net_sharpe: oosSharpe,
+        dsr: dsr,
+        pbo: pbo,
+        blocker: String((live && (live.blocker || live.prerequisite)) || base.blocker),
+      };
+    });
+
+    const backed = liveArr.length > 0;
+    return {
+      backed: backed,
+      provenance: backed ? classifyProvenanceTier(mf, "PAPER").tier : "OFFLINE",
+      rows: rows,
+      builtCount: rows.filter(function (r) { return r.built; }).length,
+      causalCount: rows.filter(function (r) { return r.causal_proof_passed; }).length,
+      realLakeCount: rows.filter(function (r) { return r.real_lake_certified; }).length,
+      positiveOosCount: rows.filter(function (r) { return r.real_lake_certified && r.oos_net_sharpe !== null && r.oos_net_sharpe > 0; }).length,
+    };
+  }
+
+  function renderFrontiersCertificationTruthTableHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    if (options.edition === "terminal") {
+      return '<div class="small muted v23-firewalled" data-v23-frontiers-truth="firewalled">Missed Frontiers F01–F08 research certification is an internal view and is not part of APEX TERMINAL.</div>';
+    }
+    const m = _resolveFrontiersTruthRows(srcObj);
+    const rowsHtml = m.rows.map(function (r) {
+      const srTxt = r.oos_net_sharpe !== null ? r.oos_net_sharpe.toFixed(2) : "–";
+      const certTone = r.real_lake_certified ? "ok" : (r.built ? "warn" : "");
+      return (
+        '<tr data-v23-frontier="' + esc(r.id) + '">' +
+        '<td><b class="mono">' + esc(r.id) + '</b><div class="small muted mono">' + esc(r.pillar) + "</div></td>" +
+        '<td><div class="zc-venue-name"><b>' + esc(r.title) + '</b><span class="zc-venue-role">' + esc(r.venue) + "</span></div></td>" +
+        "<td>" + renderProvenanceBadgeHtml(r.provenance) + "</td>" +
+        "<td>" + pill(r.built ? "BUILT" : "NOT BUILT", r.built ? "ok" : "") + "</td>" +
+        "<td>" + pill(r.causal_proof_passed ? "CAUSAL PASS" : "PENDING", r.causal_proof_passed ? "ok" : "") + "</td>" +
+        "<td>" + pill(r.certification, certTone) + "</td>" +
+        '<td class="n mono">' + esc(srTxt) + "</td>" +
+        '<td class="small zc-wrap-cell muted">' + esc(r.blocker) + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    const emptyNotice = !m.backed
+      ? '<div class="v23-empty-banner" data-v23-empty-state="frontiers"><b>Offline Catalog Standby</b><span class="small muted">Run 51-stage refresh_live_master_app.py to hydrate F01–F08 causal prefix proofs and real-lake certification metrics. Unmeasured OOS Sharpes stay honest dashes (–).</span></div>'
+      : "";
+
+    return (
+      '<section class="v23-panel v23-frontiers-truth" data-v23-frontiers-truth="1" data-v23-provenance="' + esc(m.provenance) + '" aria-label="F01 to F08 Frontiers and Real-Lake Certification Truth Table">' +
+      '<div class="v23-panel-head">' +
+      '<div class="v23-head-l">' +
+      '<div class="iw-eyebrow">WAVE 49 · STRUCTURAL FRONTIERS F01–F08 &amp; REAL-LAKE CERTIFICATION TRUTH TABLE</div>' +
+      '<div class="zc-title-row"><h3>F01–F08 Frontiers &amp; Real-Lake Certification</h3>' +
+      renderProvenanceBadgeHtml(m.provenance) +
+      pill(String(m.realLakeCount) + "/8 REAL-LAKE", m.realLakeCount > 0 ? "ok" : "info") +
+      pill("0 LIVE ORDERS", "ok") +
+      "</div></div>" +
+      '<div class="v23-export-group" role="group" aria-label="Deterministic frontiers export hooks">' +
+      '<button type="button" class="ghost small v23-export-btn" data-v23-export="frontiers-json">Export JSON</button>' +
+      '<button type="button" class="ghost small v23-export-btn" data-v23-export="frontiers-csv">Export CSV</button>' +
+      "</div></div>" +
+      emptyNotice +
+      '<div class="v23-kpi-grid">' +
+      '<div class="md-kpi-card"><span class="iw-k">Frontiers Built</span><span class="md-kpi-val num">' + esc(String(m.builtCount)) + '/8</span><span class="small muted">F01–F08 engine modules</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">Causal prefix_sha256</span><span class="md-kpi-val num info">' + esc(String(m.causalCount)) + '/8</span><span class="small muted">Lookahead shuffle verified</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">Real-Lake Certified</span><span class="md-kpi-val num ' + esc(m.realLakeCount > 0 ? "up" : "soft") + '">' + esc(String(m.realLakeCount)) + '/8</span><span class="small muted">Zero synthetic credit</span></div>' +
+      '<div class="md-kpi-card"><span class="iw-k">Positive OOS Edges</span><span class="md-kpi-val num ' + esc(m.positiveOosCount > 0 ? "up" : "soft") + '">' + esc(String(m.positiveOosCount)) + '/8</span><span class="small muted">Post-fee DSR/PBO gated</span></div>' +
+      "</div>" +
+      '<div class="v23-scroll"><table class="iw-table zc-table v23-table"><thead><tr>' +
+      '<th>ID</th><th>Frontier / Venue</th><th>Provenance</th><th>Engine</th><th>Causal</th><th>Certification</th><th class="n">OOS SR</th><th>Blocker / Prereq</th>' +
+      "</tr></thead><tbody>" + rowsHtml + "</tbody></table></div>" +
+      '<span class="src">Honest F01–F08 certification truth table · built ≠ certified ≠ live · PAPER_SHADOW_ONLY</span>' +
+      "</section>"
+    );
+  }
+
+  function renderZeroAccountOnboardingHtml(opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const title = String(options.title || "Zero-Account Ready · Start Without Exchange Keys");
+    const edition = String(options.edition || "prime").toLowerCase();
+    const isTerminal = edition === "terminal";
+    const steps = isTerminal
+      ? [
+          { num: "01", badge: "LIVE", heading: "Public Market Telemetry Active", detail: "Live mids, 24h movers, funding countdowns, and R1–R3 USD rate benchmarks stream read-only with zero API keys." },
+          { num: "02", badge: "PAPER", heading: "Execution Algo & Cost Calculators", detail: "Model TWAP/VWAP/IS schedules and venue fees locally inside the browser — zero orders sent." },
+          { num: "03", badge: "OFFLINE", heading: "Commercial Seat Firewall Active", detail: "Proprietary books, internal desks, and live controls stay strictly isolated behind HTTP 403." },
+        ]
+      : [
+          { num: "01", badge: "PAPER", heading: "Public Recorders & Paper Shadow Active Now", detail: "Run the 51-stage refresh to populate public market snapshots, paper shadow ledgers, and F01–F08 certification." },
+          { num: "02", badge: "SIMULATED", heading: "11/11 Zero-Cap Bot Fleet (Gas-Only Ready)", detail: "All 11 zero-capital bots ship strictly DISARMED. Zero directional collateral required once funded with gas float." },
+          { num: "03", badge: "OFFLINE", heading: "Optional Trade-Only Exchange Keys (Owner-Only)", detail: "Keep withdrawals physically disabled, IP allow-list ON, and arm only after completing the 10-gate Go-Live checklist." },
+        ];
+    return (
+      '<section class="v23-panel v23-onboarding" data-v23-onboarding="1" data-v23-edition="' + esc(edition) + '" aria-label="Zero-Account Onboarding Guide">' +
+      '<div class="v23-panel-head">' +
+      '<div class="v23-head-l">' +
+      '<div class="iw-eyebrow">ZERO-ACCOUNT ONBOARDING · HONEST EMPTY STATE</div>' +
+      '<div class="zc-title-row"><h3>' + esc(title) + "</h3>" +
+      renderProvenanceBadgeHtml(isTerminal ? "LIVE" : "PAPER") +
+      pill("0 LIVE ORDERS", "ok") +
+      "</div></div></div>" +
+      '<div class="v23-onboard-grid">' +
+      steps.map(function (st) {
+        return (
+          '<article class="v23-step-card" data-v23-step="' + esc(st.num) + '">' +
+          '<div class="v23-step-top"><span class="mono small muted">STEP ' + esc(st.num) + "</span>" + renderProvenanceBadgeHtml(st.badge) + "</div>" +
+          '<h4>' + esc(st.heading) + "</h4>" +
+          '<p class="small muted">' + esc(st.detail) + "</p>" +
+          "</article>"
+        );
+      }).join("") +
+      "</div></section>"
+    );
+  }
+
+  function exportPanelData(panelId, srcObj, format) {
+    const pid = String(panelId || "").trim().toLowerCase();
+    const fmt = String(format || "json").trim().toLowerCase() === "csv" ? "csv" : "json";
+    if (pid === "fleet") {
+      const m = _resolveFleetRustRows(srcObj);
+      if (fmt === "csv") {
+        return {
+          filename: "apex_zero_cap_fleet.csv",
+          mime: "text/csv;charset=utf-8",
+          content: serializeDeterministicCsv(
+            ["bot_id", "label", "version_family", "host_profile", "provenance", "armed_status", "halt_status", "state", "rust_p50_us"],
+            m.rows.map(function (r) {
+              return [r.bot_id, r.label, r.version_family, r.host_profile, r.provenance, r.armed_status, r.halt_status, r.state, r.rust_p50_us === null ? "" : r.rust_p50_us];
+            })
+          ),
+        };
+      }
+      return {
+        filename: "apex_zero_cap_fleet.json",
+        mime: "application/json;charset=utf-8",
+        content: serializeDeterministicJson({
+          schema: "apex.export.zero_cap_fleet.v1",
+          provenance: m.provenance,
+          total_bots: m.totalBots,
+          disarmed_bots: m.disarmedBots,
+          halted_bots: m.haltedBots,
+          rust_kernels_active: m.activeKernels,
+          rust_kernels_total: m.totalKernels,
+          bots: m.rows,
+        }),
+      };
+    }
+    if (pid === "frontiers") {
+      const m = _resolveFrontiersTruthRows(srcObj);
+      if (fmt === "csv") {
+        return {
+          filename: "apex_frontiers_f01_f08.csv",
+          mime: "text/csv;charset=utf-8",
+          content: serializeDeterministicCsv(
+            ["id", "title", "pillar", "venue", "provenance", "built", "causal_proof_passed", "real_lake_certified", "oos_net_sharpe", "blocker"],
+            m.rows.map(function (r) {
+              return [r.id, r.title, r.pillar, r.venue, r.provenance, r.built, r.causal_proof_passed, r.real_lake_certified, r.oos_net_sharpe === null ? "" : r.oos_net_sharpe, r.blocker];
+            })
+          ),
+        };
+      }
+      return {
+        filename: "apex_frontiers_f01_f08.json",
+        mime: "application/json;charset=utf-8",
+        content: serializeDeterministicJson({
+          schema: "apex.export.frontiers_f01_f08.v1",
+          provenance: m.provenance,
+          built_count: m.builtCount,
+          causal_count: m.causalCount,
+          real_lake_count: m.realLakeCount,
+          frontiers: m.rows,
+        }),
+      };
+    }
+    // Default: R1-R3 USD Rate Map
+    const md = resolveMasterDesksPayload(srcObj);
+    const rm = md && md.usd_rate_map && typeof md.usd_rate_map === "object" ? md.usd_rate_map : {};
+    const rows = Array.isArray(rm.rows) && rm.rows.length ? rm.rows : MASTER_DESK_DEFAULT_RATES;
+    if (fmt === "csv") {
+      return {
+        filename: "apex_rate_map_r1_r3.csv",
+        mime: "text/csv;charset=utf-8",
+        content: serializeDeterministicCsv(
+          ["rank", "venue", "instrument", "category", "borrow_apr_pct", "lend_carry_apr_pct", "cost_drag_apr_pct"],
+          rows.map(function (r, idx) {
+            return [r.rank || (idx + 1), r.venue || "", r.instrument || "", r.category || "", r.borrow_apr_pct != null ? r.borrow_apr_pct : "", r.lend_carry_apr_pct != null ? r.lend_carry_apr_pct : "", r.cost_drag_apr_pct != null ? r.cost_drag_apr_pct : ""];
+          })
+        ),
+      };
+    }
+    return {
+      filename: "apex_rate_map_r1_r3.json",
+      mime: "application/json;charset=utf-8",
+      content: serializeDeterministicJson({
+        schema: "apex.export.rate_map_r1_r3.v1",
+        provenance: classifyProvenanceTier(rm, rm.feed_backed ? "PAPER" : "OFFLINE").tier,
+        rows: rows,
+      }),
+    };
+  }
+
   const ApexIntelWorkbench = Object.freeze({
     version: VERSION,
+    PROVENANCE_TIERS: PROVENANCE_TIERS,
+    FRONTIERS_F01_F08_CATALOG: FRONTIERS_F01_F08_CATALOG,
     CATEGORIES: CATEGORIES,
     THEME_OPTIONS: THEME_OPTIONS,
     ALL_CARDS: ALL_CARDS,
@@ -6979,6 +7486,15 @@
     MULTI_VENUE_TIER_FILTERS: MULTI_VENUE_TIER_FILTERS,
     resolveDeskLayout: resolveDeskLayout,
     esc: esc,
+    classifyProvenanceTier: classifyProvenanceTier,
+    renderProvenanceBadgeHtml: renderProvenanceBadgeHtml,
+    sanitizeCsvCell: sanitizeCsvCell,
+    serializeDeterministicCsv: serializeDeterministicCsv,
+    serializeDeterministicJson: serializeDeterministicJson,
+    exportPanelData: exportPanelData,
+    renderZeroCapFleetRustPanelHtml: renderZeroCapFleetRustPanelHtml,
+    renderFrontiersCertificationTruthTableHtml: renderFrontiersCertificationTruthTableHtml,
+    renderZeroAccountOnboardingHtml: renderZeroAccountOnboardingHtml,
     buildScreenerRows: buildScreenerRows,
     filterScreenerRows: filterScreenerRows,
     HOME_LENSES: HOME_LENSES,
