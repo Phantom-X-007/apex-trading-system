@@ -60,7 +60,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal, localcontext
-from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import urlencode
 
 from .hl_universal_transport import (BUY, EXACT, SELL, ClockSkewError, DisarmedHttpBlocked, HttpRequest, MalformedVenueResponse,
@@ -75,6 +75,7 @@ CEX_ARMED_ENV = "APEX_CEX_MULTI_VENUE_LIVE_ARMED"     # the CEX rail's own switc
 PERP, SPOT = "perp", "spot"
 RECV_WINDOW_MS = 5_000
 MAX_CLOCK_SKEW_MS = 1_000             # hl_universal_router.MAX_CLOCK_SKEW_MS
+MAX_FALLBACK_SKEW_MS = 86_400_000     # plausibility ceiling for emergency reduce/stop/cancel/lookup clock offset
 TIME_SYNC_MAX_AGE_MS = 300_000
 SETTLE_LOOKUPS, SETTLE_WAIT_MS = 3, 150
 
@@ -342,9 +343,10 @@ class CexSignedTransport(WireGate):
         self._sleep: Callable[[int], None] = sleep_ms or (lambda ms: time.sleep(ms / 1000))
         self._lock = threading.Lock()
         self._clock: Dict[str, Tuple[int, int]] = {}               # clock key -> (read at, skew ms)
-        self._last_skew: Dict[str, int] = {}                       # clock key -> last measured (venue - pc) ms within recvWindow
-        self._clock_ctx = threading.local()                        # per-thread fallback offset for reduce/stop/cancel
+        self._last_skew: Dict[str, int] = {}                       # clock key -> last measured (venue - pc) ms
+        self._clock_ctx = threading.local()                        # per-thread fallback offset for reduce/stop/cancel/lookup
         self._cloids: Dict[str, Tuple[str, str, bool]] = {}        # cloid -> (symbol, market type, is a stop)
+        self._canceled_cloids: Set[str] = set()                    # cloids canceled by this process (post-cancel lookup fallback)
 
     def __repr__(self) -> str:
         return (f"{type(self).__name__}(venue={self.VENUE!r}, instruments={len(self.instruments)}, wired={self.wired}, "
@@ -439,9 +441,12 @@ class CexSignedTransport(WireGate):
             server = self._server_time_ms(market_type)
             t1 = int(self.clock_ms())
             rtt, skew = t1 - t0, server - (t0 + t1) // 2
-            if 0 <= rtt <= self.recv_window_ms and abs(skew) <= self.recv_window_ms:
+            if 0 <= rtt <= self.recv_window_ms:
                 with self._lock:
-                    self._last_skew[key] = skew
+                    if abs(skew) <= MAX_FALLBACK_SKEW_MS:
+                        self._last_skew[key] = skew
+                    else:
+                        self._last_skew.pop(key, None)
             if rtt < 0 or rtt > self.recv_window_ms or abs(skew) + (rtt + 1) // 2 > self.max_clock_skew_ms:
                 raise ClockSkewError(f"CLOCK_SKEW:{skew}ms, round trip {rtt}ms (max skew {self.max_clock_skew_ms}ms "
                                      f"including half the round trip, max round trip {self.recv_window_ms}ms)")
@@ -460,7 +465,7 @@ class CexSignedTransport(WireGate):
     def _fallback_offset(self, key: str) -> int:
         with self._lock:
             off = self._last_skew.get(key, 0)
-        return off if abs(off) <= self.recv_window_ms else 0
+        return off if abs(off) <= MAX_FALLBACK_SKEW_MS else 0
 
     def _ensure_clock(self, market_type: str, *, allow_fallback: bool = False) -> Optional[int]:
         key = self._clock_key(market_type)
@@ -578,9 +583,12 @@ class CexSignedTransport(WireGate):
         self._require_wire()
         self._need_creds()
         c = self.cloid_ok(cloid)
+        with self._lock:
+            allow_fb = c in self._cloids or c in self._canceled_cloids
         for inst, is_stop in self._candidates(symbol, c):
-            self._ensure_clock(inst.market_type)
-            ans = self._lookup_one(inst, c, is_stop)
+            clock_offset = self._ensure_clock(inst.market_type, allow_fallback=allow_fb)
+            with self._clock_fallback(inst.market_type, clock_offset):
+                ans = self._lookup_one(inst, c, is_stop)
             if ans is not None:
                 return ans
         return None
@@ -626,8 +634,11 @@ class CexSignedTransport(WireGate):
         self._require_wire()
         self._need_creds()
         c = self.cloid_ok(cloid)
+        candidates = self._candidates(symbol, c)
+        with self._lock:
+            self._canceled_cloids.add(c)
         out: Dict[str, Any] = {"status": "rejected", "reason": "NOT_FOUND"}
-        for inst, is_stop in self._candidates(symbol, c):
+        for inst, is_stop in candidates:
             clock_offset = self._ensure_clock(inst.market_type, allow_fallback=True)
             with self._clock_fallback(inst.market_type, clock_offset):
                 try:

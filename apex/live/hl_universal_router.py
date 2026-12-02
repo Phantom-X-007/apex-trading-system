@@ -887,11 +887,9 @@ class DualGateRail:
             status, filled = UNKNOWN, None
         if status == UNKNOWN:
             try:
-                looked = self.transport.lookup_order_by_cloid(order["venue"], order["symbol"], order["cloid"])
+                status, filled = _answer(self.transport.lookup_order_by_cloid(order["venue"], order["symbol"], order["cloid"]))
             except Exception:
                 pass
-            else:
-                status, filled = (REJECTED, Decimal(0)) if looked is None else _answer(looked)
         return status, filled
 
     def _place_stop(self, order: Mapping[str, Any]) -> str:
@@ -899,8 +897,7 @@ class DualGateRail:
         c, venue, symbol = order["cloid"], order["venue"], order["symbol"]
         if not self._claim(c):
             try:
-                looked = self.transport.lookup_order_by_cloid(venue, symbol, c)
-                return REJECTED if looked is None else _answer(looked)[0]
+                return _answer(self.transport.lookup_order_by_cloid(venue, symbol, c))[0]
             except Exception:
                 return UNKNOWN
         try:
@@ -914,9 +911,17 @@ class DualGateRail:
 
     def _protect(self, it: RailOrderIntent, ctx: Dict[str, Any], res: RailExecResult) -> RailExecResult:
         """I4: a reduce-only stop-market trigger, sized to the reported fill of an IOC order, to the whole order while any of it may
-        still rest or nothing was reported. Not taken by the venue: the opening is unwound, and the result says if that is unconfirmed."""
+        still rest or nothing was reported. On SPOT (no exchange reduceOnly), an UNKNOWN opening is cancelled/queried first and gets
+        a stop only when a positive fill is confirmed (no phantom stop). Not taken by the venue: the opening is unwound."""
+        spot_sized = False
+        if it.market_type == SPOT and res.status == UNKNOWN:
+            _, st, filled = self._cancel(it.venue, it.symbol, res.cloid)
+            if filled is None or filled <= 0:
+                return replace(res, stop_cloid="")
+            res = replace(res, status=st if st in (FILLED, PARTIAL) else PARTIAL, filled_qty=filled)
+            spot_sized = True
         stop_cloid = child_cloid(it.venue, res.cloid, "sl")
-        sized = it.exec_style != MAKER_ALO and res.status in (FILLED, PARTIAL) and res.filled_qty is not None
+        sized = (it.exec_style != MAKER_ALO or spot_sized) and res.status in (FILLED, PARTIAL) and res.filled_qty is not None
         order = {"kind": "stop_loss", "venue": it.venue, "symbol": it.symbol, "market_type": it.market_type, "side": _opp(it.side),
                  "qty": res.exposure() if sized else ctx["qty"], "trigger": ctx["stop"], "cloid": stop_cloid, "parent": res.cloid,
                  "reduce_only": True, "tpsl": "sl", "is_market": True, "strategy_id": it.strategy_id}
@@ -946,14 +951,14 @@ class DualGateRail:
             self._note("cancel_failed", {"cloid": cloid, "venue": venue, "error": err or type(e).__name__, "after": "unread"})
             return False, UNKNOWN, None
         gone = raw is None or (isinstance(raw, Mapping) and str(raw.get("status", "")).strip().lower() in _TERMINAL)
-        status, filled = (REJECTED, Decimal(0)) if raw is None else _answer(raw)
+        status, filled = (UNKNOWN, None) if raw is None else _answer(raw)
         self._note("cancel" if gone else "cancel_failed", {"cloid": cloid, "venue": venue, "error": err, "after": status})
         return gone, status, filled
 
     def unwind(self, it: RailOrderIntent, res: RailExecResult, tag: str = "unwind") -> Tuple[Tuple[RailExecResult, ...], Tuple[str, ...]]:
         """Takes an opening back: cancels what may still rest and re-reads its fill, then a reduce-only flatten of what may have filled,
         then, once flat, cancels its stop. Nothing gates any of it. Returns (the flatten, problems): CANCEL_FAILED:entry,
-        FLATTEN_INCOMPLETE:<status> or CANCEL_FAILED:stop for each step not confirmed; () when all of it was."""
+        SPOT_FILL_UNCONFIRMED, FLATTEN_INCOMPLETE:<status> or CANCEL_FAILED:stop for each step not confirmed; () when all of it was."""
         problems: List[str] = []
         if res.status in (RESTING, UNKNOWN) or (res.status == PARTIAL and it.exec_style == MAKER_ALO):
             gone, status, filled = self._cancel(it.venue, it.symbol, res.cloid)
@@ -961,6 +966,11 @@ class DualGateRail:
                 problems.append("CANCEL_FAILED:entry")
             elif status != UNKNOWN and filled is not None:
                 res = replace(res, status=status, filled_qty=filled)
+        if it.market_type == SPOT and res.filled_qty is None:
+            problems.append("SPOT_FILL_UNCONFIRMED")
+            if res.stop_cloid and not self._cancel(it.venue, it.symbol, res.stop_cloid)[0]:
+                problems.append("CANCEL_FAILED:stop")
+            return (), tuple(problems)
         qty = res.exposure()
         if qty > 0:
             flat, more = self.take_back(it, res, qty, tag)

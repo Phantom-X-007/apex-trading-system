@@ -2,8 +2,8 @@
 
 Covers:
   1. Deribit tiered tick grid (0.0001 < 0.005, 0.0005 >= 0.005) in DeribitOptionsRail + DeribitV2SignedTransport
-  2. CexSignedTransport clock fallback on reduce_only, place_stop_trigger, and cancel_by_cloid
-  3. HLUniversalRouter / CexMultiVenueExecutor: lookup=None on timed-out entry -> REJECTED (no phantom stop / SPOT SELL)
+  2. CexSignedTransport clock fallback on reduce_only, place_stop_trigger, cancel_by_cloid, and post-submit/cancel lookup
+  3. HLUniversalRouter / CexMultiVenueExecutor: SPOT UNKNOWN no phantom stop / no blind SPOT SELL; PERP + late-stop preserved
   4. carry_exec BinanceSpot RateTracker: CLOSE/reduce_only/HEDGE/UNWIND bypass local caps; 429/418 still throttle
   5. carry_exec HlPerp._leg(): decimal.localcontext() isolation against ccxt precision mutations
   6. carry_exec StateLock.beat(): unique per-pid/tid temp name + fsutil.replace_retry resilience
@@ -252,7 +252,91 @@ def test_2_prior_measured_offset_reused_when_time_endpoint_goes_503_across_bybit
     assert cancel_call.headers["OK-ACCESS-TIMESTAMP"] == C.okx_iso_timestamp(NOW + 1_100)
 
 
-# ================================================================================================ 3. Router lookup=None vs exception
+def test_2_large_skew_updates_last_skew_and_evicts_absurd_values():
+    fake = _FakeCexHttp({
+        ("GET", "/fapi/v1/time"): {"serverTime": NOW + 4_000},
+        ("POST", "/fapi/v1/order"): {"status": "FILLED", "executedQty": "0.01"},
+        ("POST", "/fapi/v1/algoOrder"): {"algoId": 1, "algoStatus": "NEW"},
+        ("DELETE", "/fapi/v1/order"): {"status": "CANCELED"},
+    })
+    t = C.BinanceSignedTransport(BIN_INST, creds=C.CexCredentials("binance", KEY, SECRET), http_request=fake,
+                                 allow_network=True, armed=True, clock_ms=lambda: NOW, sleep_ms=lambda ms: None)
+
+    # First read measures +4000ms skew (still refuses openings, records +4000).
+    with pytest.raises(C.ClockSkewError):
+        t.sync_server_time("perp")
+    assert t._last_skew[t._clock_key("perp")] == 4_000
+
+    # Clock then drifts to -6000ms (exceeds recvWindow=5000ms, within MAX_FALLBACK_SKEW_MS): must REPLACE +4000, not keep stale +4000!
+    fake.routes[("GET", "/fapi/v1/time")] = {"serverTime": NOW - 6_000}
+    opened = t.submit(_order("binance", "BTCUSDT", _cloid(20), reduce_only=False))
+    assert opened["status"] == "rejected" and opened["sent"] is False
+    assert t._last_skew[t._clock_key("perp")] == -6_000
+
+    red = t.submit(_order("binance", "BTCUSDT", _cloid(21), reduce_only=True, side="sell"))
+    assert red["status"] == "filled"
+    post_order = [c for c in fake.calls if c.path == "/fapi/v1/order" and c.method == "POST"][-1]
+    assert int(post_order.params["timestamp"]) == NOW - 6_000
+
+    stop = t.place_stop_trigger(_order("binance", "BTCUSDT", _cloid(22), kind="stop_loss"))
+    assert stop["status"] == "open"
+    post_algo = [c for c in fake.calls if c.path == "/fapi/v1/algoOrder" and c.method == "POST"][-1]
+    assert int(post_algo.params["timestamp"]) == NOW - 6_000
+
+    assert t.cancel_by_cloid("binance", "BTCUSDT", _cloid(21)) == {"status": "canceled"}
+    del_order = [c for c in fake.calls if c.path == "/fapi/v1/order" and c.method == "DELETE"][-1]
+    assert int(del_order.params["timestamp"]) == NOW - 6_000
+
+    # Absurd /time reading (> MAX_FALLBACK_SKEW_MS) must evict stale _last_skew and fall back to 0 offset.
+    fake.routes[("GET", "/fapi/v1/time")] = {"serverTime": NOW + C.MAX_FALLBACK_SKEW_MS + 10_000}
+    red2 = t.submit(_order("binance", "BTCUSDT", _cloid(23), reduce_only=True, side="sell"))
+    assert red2["status"] == "filled"
+    assert t._clock_key("perp") not in t._last_skew
+    post_order2 = [c for c in fake.calls if c.path == "/fapi/v1/order" and c.method == "POST"][-1]
+    assert int(post_order2.params["timestamp"]) == NOW
+
+
+def test_2_lookup_order_by_cloid_fallback_for_submitted_and_canceled_cloids_only(tmp_path):
+    fake = _FakeCexHttp({
+        ("GET", "/fapi/v1/time"): {"serverTime": NOW + 1_100},
+        ("POST", "/fapi/v1/order"): {"status": "FILLED", "executedQty": "0.01"},
+        ("GET", "/fapi/v1/order"): {"status": "CANCELED", "executedQty": "0"},
+        ("DELETE", "/fapi/v1/order"): {"status": "CANCELED"},
+    })
+    t = C.BinanceSignedTransport(BIN_INST, creds=C.CexCredentials("binance", KEY, SECRET), http_request=fake,
+                                 allow_network=True, armed=True, clock_ms=lambda: NOW, sleep_ms=lambda ms: None)
+
+    # Unsent cloid MUST still fail pre-wire under +1100ms skew (and under /time 503).
+    with pytest.raises(C.ClockSkewError):
+        t.lookup_order_by_cloid("binance", "BTCUSDT", _cloid(99))
+    assert not [c for c in fake.calls if c.path == "/fapi/v1/order"]
+
+    # Submitted cloid (in self._cloids) succeeds under +1100ms skew AND when /time goes 503.
+    assert t.submit(_order("binance", "BTCUSDT", _cloid(30), reduce_only=True, side="sell"))["status"] == "filled"
+    ans1 = t.lookup_order_by_cloid("binance", "BTCUSDT", _cloid(30))
+    assert ans1 is not None and ans1["status"] == "canceled"
+    get1 = [c for c in fake.calls if c.path == "/fapi/v1/order" and c.method == "GET"][-1]
+    assert int(get1.params["timestamp"]) == NOW + 1_100
+
+    # Pre-restart cloid never submitted in this process: cancel_by_cloid records it in _canceled_cloids,
+    # so the post-cancel lookup succeeds under both +1100ms skew and /time 503!
+    fake.routes[("GET", "/fapi/v1/time")] = (503, "Service Unavailable")
+    with pytest.raises(C.VenueUnknownError):
+        t.lookup_order_by_cloid("binance", "BTCUSDT", _cloid(88))         # still blocked before cancel
+    assert t.cancel_by_cloid("binance", "BTCUSDT", _cloid(88)) == {"status": "canceled"}
+    ans2 = t.lookup_order_by_cloid("binance", "BTCUSDT", _cloid(88))
+    assert ans2 is not None and ans2["status"] == "canceled"
+    get2 = [c for c in fake.calls if c.path == "/fapi/v1/order" and c.method == "GET"][-1]
+    assert int(get2.params["timestamp"]) == NOW + 1_100
+
+    # End-to-end DualGateRail._cancel() under /time 503 confirms gone=True instead of CANCEL_FAILED!
+    rail = cx.CexMultiVenueExecutor({"carry_x": _policy()}, tmp_path / "c2.jsonl", universe={"binance": {"BTCUSDT"}},
+                                    transport=C.CexRoutingTransport([t]), armed=True, clock=lambda: NOW)
+    gone, st, filled = rail._cancel("binance", "BTCUSDT", _cloid(87))
+    assert gone is True and st == hl.REJECTED and filled == D("0")
+
+
+# ================================================================================================ 3. Router SPOT safety + PERP/late-stop preserved
 class _RouterVenue:
     def __init__(self, *, submit_fn=None, lookup_fn=None):
         self.submit_fn = submit_fn
@@ -279,6 +363,8 @@ class _RouterVenue:
 
     def cancel_by_cloid(self, venue, symbol, cloid):
         self.cancels.append(cloid)
+        if cloid in self.known:
+            self.known[cloid] = {**self.known[cloid], "status": "canceled"}
         return {"status": "canceled"}
 
 
@@ -287,56 +373,138 @@ def _policy(sid="carry_x"):
                              proof_gate_passed=True, dsr=D("0.95"), pbo=D("0.20"), forward_record_verified=True)
 
 
-def test_3_timeout_with_lookup_none_is_rejected_no_phantom_stop_no_spot_sell(tmp_path):
+def test_3_spot_unknown_no_phantom_stop_no_blind_sell_and_perp_late_stop_preserved(tmp_path):
     pols = {"carry_x": _policy()}
 
     def timeout_open(order):
         if order["kind"] == "order" and not order["reduce_only"]:
-            raise TimeoutError("POST timed out before reaching venue")
+            raise TimeoutError("POST timed out")
 
-    hv = _RouterVenue()
-    cv = _RouterVenue(submit_fn=timeout_open)                            # lookup returns None -> venue confirms never existed
-    h = hl.HLUniversalRouter(pols, tmp_path / "hl.jsonl", universe={"hyperliquid": {"BTC"}}, transport=hv, armed=True, clock=lambda: NOW)
-    e = cx.CexMultiVenueExecutor(pols, tmp_path / "cex.jsonl", universe={"binance": {"BTCUSDT"}}, transport=cv, armed=True,
-                                 hl_router=h, clock=lambda: NOW)
-    h.set_margin("hyperliquid", hl.MarginSnapshot(D("10000"), D("1000"), NOW))
-    e.set_margin("binance", hl.MarginSnapshot(D("10000"), D("1000"), NOW))
+    def mk_pair(sub, cv):
+        hv = _RouterVenue()
+        h = hl.HLUniversalRouter(pols, tmp_path / f"hl_{sub}.jsonl", universe={"hyperliquid": {"BTC"}}, transport=hv, armed=True, clock=lambda: NOW)
+        e = cx.CexMultiVenueExecutor(pols, tmp_path / f"cex_{sub}.jsonl", universe={"binance": {"BTCUSDT"}}, transport=cv, armed=True,
+                                     hl_router=h, clock=lambda: NOW)
+        h.set_margin("hyperliquid", hl.MarginSnapshot(D("10000"), D("1000"), NOW))
+        e.set_margin("binance", hl.MarginSnapshot(D("10000"), D("1000"), NOW))
+        return hv, h, e
 
     leg1 = hl.HLUniversalOrderIntent(strategy_id="carry_x", symbol="BTC", side="sell", qty=D("0.01"), price=D("99950"),
                                      nonce_bucket="n1", leverage=D("2"), stop_loss_trigger=D("110000"), bid=D("99990"),
                                      ask=D("100010"), quote_recv_ms=NOW - 100)
-    leg2 = cx.CexOrderIntent(venue="binance", strategy_id="carry_x", symbol="BTCUSDT", side="buy", qty=D("0.01"), price=D("100050"),
-                             nonce_bucket="n1", market_type="spot", stop_loss_trigger=D("80000"), bid=D("99990"),
-                             ask=D("100010"), quote_recv_ms=NOW - 100)
-    res = e.execute_paired_legs(leg1, leg2)
+    leg2_spot = cx.CexOrderIntent(venue="binance", strategy_id="carry_x", symbol="BTCUSDT", side="buy", qty=D("0.01"), price=D("100050"),
+                                  nonce_bucket="n1", market_type="spot", stop_loss_trigger=D("80000"), bid=D("99990"),
+                                  ask=D("100010"), quote_recv_ms=NOW - 100)
 
-    assert res.leg2.status == hl.REJECTED and res.leg2.filled_qty == D(0) and res.leg2.exposure() == D(0)
-    assert res.leg2.stop_cloid == ""
-    assert [o for o in cv.sent if o["kind"] == "stop_loss"] == []         # ZERO phantom stop-loss
-    assert [o for o in cv.sent if o["side"] == "sell"] == []              # ZERO SPOT SELL unwind (inventory safe!)
-    assert e._reservations.get("binance", {}) == {}                       # margin reservation released
-    assert [(c.venue, c.side, c.risk_reducing) for c in res.compensation] == [("hyperliquid", "buy", True)]
-    assert e.execute(leg2).status == hl.DUPLICATE_SUPPRESSED              # cloid still never resent
+    # 3a. SPOT timeout with lookup=None: stays UNKNOWN, margin stays reserved, ZERO phantom SPOT STOP_LOSS,
+    # ZERO blind SPOT SELL, HL leg1 is flattened, pair reports LEG2_FAILED_FLATTEN_INCOMPLETE + SPOT_FILL_UNCONFIRMED.
+    cv_none = _RouterVenue(submit_fn=timeout_open)
+    _, _, e_none = mk_pair("none", cv_none)
+    res_none = e_none.execute_paired_legs(leg1, leg2_spot)
+    assert res_none.status == cx.LEG2_FAILED_INCOMPLETE
+    assert res_none.leg2.status == hl.UNKNOWN and res_none.leg2.filled_qty is None and res_none.leg2.stop_cloid == ""
+    assert "SPOT_FILL_UNCONFIRMED" in res_none.reasons
+    assert [o for o in cv_none.sent if o["kind"] == "stop_loss"] == []     # ZERO phantom SPOT stop-loss
+    assert [o for o in cv_none.sent if o["side"] == "sell"] == []          # ZERO blind SPOT SELL unwind
+    assert res_none.leg2.cloid in cv_none.cancels                          # canceled/queried before skipping stop
+    assert res_none.leg2.cloid in e_none._reservations.get("binance", {})  # margin reservation preserved!
+    assert [(c.venue, c.side, c.risk_reducing) for c in res_none.compensation] == [("hyperliquid", "buy", True)]
+    assert e_none.execute(leg2_spot).status == hl.DUPLICATE_SUPPRESSED
 
-    # Direct unwind() when _cancel's lookup returns None also sends ZERO SPOT SELL.
-    u_venue = _RouterVenue()
-    u_rail = cx.CexMultiVenueExecutor(pols, tmp_path / "u.jsonl", universe={"binance": {"BTCUSDT"}}, transport=u_venue,
+    # 3b. SPOT timeout with lookup RAISING ConnectionError: STILL zero phantom SPOT stop, zero blind SPOT SELL,
+    # HL leg1 flattened, pair reports LEG2_FAILED_FLATTEN_INCOMPLETE + CANCEL_FAILED:entry + SPOT_FILL_UNCONFIRMED.
+    cv_err = _RouterVenue(submit_fn=timeout_open,
+                          lookup_fn=lambda v, s, c, k: (_ for _ in ()).throw(ConnectionError("lookup down")) if cv_err.sent else None)
+    _, _, e_err = mk_pair("err", cv_err)
+    res_err = e_err.execute_paired_legs(leg1, leg2_spot)
+    assert res_err.status == cx.LEG2_FAILED_INCOMPLETE
+    assert res_err.leg2.status == hl.UNKNOWN and res_err.leg2.stop_cloid == ""
+    assert "SPOT_FILL_UNCONFIRMED" in res_err.reasons and "CANCEL_FAILED:entry" in res_err.reasons
+    assert [o for o in cv_err.sent if o["kind"] == "stop_loss"] == []
+    assert [o for o in cv_err.sent if o["side"] == "sell"] == []
+    assert [(c.venue, c.side, c.risk_reducing) for c in res_err.compensation] == [("hyperliquid", "buy", True)]
+
+    # 3b2. SPOT venue returns {"status": "filled"} WITHOUT filled_qty: unwind cancels stop, sends ZERO blind SPOT SELL,
+    # flattens HL leg1, reports LEG2_FAILED_FLATTEN_INCOMPLETE + SPOT_FILL_UNCONFIRMED.
+    cv_nosz = _RouterVenue(submit_fn=lambda o: {"status": "filled"} if o["kind"] == "order" and not o["reduce_only"] else None)
+    _, _, e_nosz = mk_pair("nosz", cv_nosz)
+    res_nosz = e_nosz.execute_paired_legs(leg1, leg2_spot)
+    assert res_nosz.status == cx.LEG2_FAILED_INCOMPLETE and "SPOT_FILL_UNCONFIRMED" in res_nosz.reasons
+    assert res_nosz.leg2.stop_cloid in cv_nosz.cancels
+    assert [o for o in cv_nosz.sent if o["kind"] == "order" and o["side"] == "sell"] == []
+    assert [(c.venue, c.side, c.risk_reducing) for c in res_nosz.compensation] == [("hyperliquid", "buy", True)]
+
+    # 3c. SPOT timeout where _cancel confirms a positive partial fill (0.004): _protect places SPOT stop sized ONLY to 0.004,
+    # and execute_paired_legs trims HL leg1 by 0.006 -> PAIRED_TRIMMED.
+    def confirm_partial_on_cancel(v, s, c, k):
+        if c in cv_part.cancels:
+            return {"status": "canceled", "filled_qty": "0.004"}
+        return k.get(c)
+
+    cv_part = _RouterVenue(submit_fn=timeout_open, lookup_fn=confirm_partial_on_cancel)
+    _, _, e_part = mk_pair("part", cv_part)
+    res_part = e_part.execute_paired_legs(leg1, leg2_spot)
+    assert res_part.status == cx.PAIRED_TRIMMED
+    assert res_part.leg2.status == hl.PARTIAL and res_part.leg2.filled_qty == D("0.004") and res_part.leg2.stop_cloid != ""
+    stops = [o for o in cv_part.sent if o["kind"] == "stop_loss"]
+    assert len(stops) == 1 and stops[0]["qty"] == D("0.004")
+    assert len(res_part.compensation) == 1 and res_part.compensation[0].venue == "hyperliquid" and res_part.compensation[0].qty == D("0.006")
+
+    # 3d. Direct unwind() on SPOT: unconfirmed fill -> cancels stop, appends SPOT_FILL_UNCONFIRMED, ZERO SPOT SELL;
+    # confirmed partial fill -> sells ONLY confirmed fill.
+    u_none = _RouterVenue()
+    u_rail = cx.CexMultiVenueExecutor(pols, tmp_path / "u_none.jsonl", universe={"binance": {"BTCUSDT"}}, transport=u_none,
                                       armed=True, clock=lambda: NOW)
-    fake_unknown = hl.RailExecResult(hl.UNKNOWN, "binance", "carry_x", "BTCUSDT", "buy", D("0.01"), "ax" + "1" * 30, stop_cloid="ax" + "2" * 30)
-    flat, probs = u_rail.unwind(leg2, fake_unknown, "manual")
-    assert flat == () and probs == () and u_venue.sent == []              # confirmed absent -> no SPOT SELL
-    assert u_venue.cancels == ["ax" + "1" * 30, "ax" + "2" * 30]
+    unk = hl.RailExecResult(hl.UNKNOWN, "binance", "carry_x", "BTCUSDT", "buy", D("0.01"), "ax" + "1" * 30, stop_cloid="ax" + "2" * 30)
+    flat, probs = u_rail.unwind(leg2_spot, unk, "manual")
+    assert flat == () and probs == ("SPOT_FILL_UNCONFIRMED",) and u_none.sent == []
+    assert u_none.cancels == ["ax" + "1" * 30, "ax" + "2" * 30]
 
-    # Contrast: lookup raises transport exception -> stays UNKNOWN and DOES place protective stop-loss.
-    err_venue = _RouterVenue(submit_fn=timeout_open,
-                             lookup_fn=lambda v, s, c, k: (_ for _ in ()).throw(ConnectionError("lookup down")) if err_venue.sent else None)
-    r2 = hl.HLUniversalRouter(pols, tmp_path / "hl2.jsonl", universe={"hyperliquid": {"BTC"}}, transport=err_venue, armed=True, clock=lambda: NOW)
-    r2.set_margin("hyperliquid", hl.MarginSnapshot(D("10000"), D("1000"), NOW))
-    res_unk = r2.execute(hl.HLUniversalOrderIntent(strategy_id="carry_x", symbol="BTC", side="buy", qty=D("0.01"), price=D("100050"),
-                                                   nonce_bucket="n2", leverage=D("2"), stop_loss_trigger=D("90000"), bid=D("99990"),
-                                                   ask=D("100010"), quote_recv_ms=NOW - 100))
-    assert res_unk.status == hl.UNKNOWN and res_unk.stop_cloid != ""
-    assert len([o for o in err_venue.sent if o["kind"] == "stop_loss"]) == 1
+    u_conf = _RouterVenue(lookup_fn=lambda v, s, c, k: {"status": "canceled", "filled_qty": "0.004"} if c == "ax" + "1" * 30 else k.get(c))
+    u_rail2 = cx.CexMultiVenueExecutor(pols, tmp_path / "u_conf.jsonl", universe={"binance": {"BTCUSDT"}}, transport=u_conf,
+                                       armed=True, clock=lambda: NOW)
+    flat2, probs2 = u_rail2.unwind(leg2_spot, unk, "manual")
+    assert probs2 == () and len(flat2) == 1 and flat2[0].qty == D("0.004") and flat2[0].side == "sell"
+
+    # 3e. PERP (HL and CEX perp) invariants strictly preserved: timeout + lookup=None keeps UNKNOWN,
+    # margin reserved, places reduceOnly=True stop-loss, and unwinds PERP with reduce_only=True.
+    cv_perp = _RouterVenue(submit_fn=timeout_open)
+    _, _, e_perp = mk_pair("perp", cv_perp)
+    leg2_perp = cx.CexOrderIntent(venue="binance", strategy_id="carry_x", symbol="BTCUSDT", side="buy", qty=D("0.01"), price=D("100050"),
+                                  nonce_bucket="n1", market_type="perp", leverage=D("2"), stop_loss_trigger=D("80000"), bid=D("99990"),
+                                  ask=D("100010"), quote_recv_ms=NOW - 100)
+    res_perp = e_perp.execute_paired_legs(leg1, leg2_perp)
+    assert res_perp.status == cx.LEG2_FAILED and res_perp.leg2.status == hl.UNKNOWN and res_perp.leg2.stop_cloid != ""
+    assert res_perp.leg2.cloid in e_perp._reservations.get("binance", {})
+    assert len([o for o in cv_perp.sent if o["kind"] == "stop_loss" and o["reduce_only"]]) == 1
+    assert [(c.venue, c.side, c.risk_reducing) for c in res_perp.compensation] == [("binance", "sell", True), ("hyperliquid", "buy", True)]
+
+    # 3f. Late-arriving stop safety preserved (PR #455): stop timeout + lookup=None stays STOP_UNKNOWN and cancels the orphan stop.
+    class _LateStop(_RouterVenue):
+        late = None
+
+        def submit(self, order):
+            if order["kind"] == "stop_loss":
+                self.sent.append(dict(order))
+                self.late = order["cloid"]
+                raise TimeoutError("stop timed out")
+            return super().submit(order)
+
+        def cancel_by_cloid(self, venue, symbol, cloid):
+            if cloid == self.late:
+                self.cancels.append(cloid)
+                self.known[cloid] = {"status": "resting", "filled_qty": "0"}
+                raise ConnectionError("cancel lost")
+            return super().cancel_by_cloid(venue, symbol, cloid)
+
+    r_late = hl.HLUniversalRouter(pols, tmp_path / "hl_late.jsonl", universe={"hyperliquid": {"BTC"}}, transport=_LateStop(),
+                                  armed=True, clock=lambda: NOW)
+    r_late.set_margin("hyperliquid", hl.MarginSnapshot(D("10000"), D("1000"), NOW))
+    res_late = r_late.execute(hl.HLUniversalOrderIntent(strategy_id="carry_x", symbol="BTC", side="buy", qty=D("0.01"), price=D("100050"),
+                                                        nonce_bucket="n3", leverage=D("2"), stop_loss_trigger=D("90000"), bid=D("99990"),
+                                                        ask=D("100010"), quote_recv_ms=NOW - 100))
+    assert res_late.status == hl.STOP_FAILED_UNWIND_INCOMPLETE
+    assert "STOP_UNKNOWN" in res_late.reasons and "CANCEL_FAILED:stop" in res_late.reasons
 
 
 # ================================================================================================ 4. carry_exec BinanceSpot rate limits
