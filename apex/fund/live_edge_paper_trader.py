@@ -26,7 +26,7 @@ import json
 import math
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib import request as urlrequest
 
 from apex import fsutil
@@ -36,10 +36,45 @@ EXECUTION_MODE = "PAPER_SHADOW_ONLY"
 LIVE_ORDER_CAPABLE = False
 SCHEMA_VERSION = "APEX_LIVE_EDGE_BOOK_V4"
 STARTING_CAPITAL_USD = Decimal("200000.00")
-MAX_OPEN_POSITIONS = 58
-MAX_GROSS_LEVERAGE = Decimal("4.25")
+MAX_OPEN_POSITIONS = 80
+INCUMBENT_MAX_OPEN_POSITIONS = 56
+MAX_GROSS_LEVERAGE = Decimal("4.50")
+INCUMBENT_MAX_GROSS_LEVERAGE = Decimal("4.00")
+MAX_POSITIONS_PER_INCUMBENT_FAMILY = 14
 Q2 = Decimal("0.01")
 Q6 = Decimal("0.000001")
+
+# Canonical 22-Family Launch Promotion Matrix catalog (matches frontier_viz.js & tomorrow_launch_orchestrator.py)
+CATALOGUED_22_FAMILIES: Tuple[str, ...] = (
+    "CROSS_VENUE_FUNDING_ARB",
+    "SOLANA_DEX_ATOMIC_ARB",
+    "HYPEREVM_ATOMIC_FLASH_ARB",
+    "BUBBLEMAP_CLUSTER_ALPHA",
+    "LIQUIDATION_REBOUND",
+    "POLYMARKET_EVENT_ALPHA",
+    "HL_ORACLE_MARK_MEANREV",
+    "FACTOR_RV_DISPERSION",
+    "OI_CROWDING_SQUEEZE",
+    "HL_EXTREME_FUNDING_CARRY",
+    "HL_SPOT_PERP_BASIS",
+    "MOMENTUM_BREAKOUT",
+    "MACRO_GOLD_TREND",
+    "VOL_TAIL_OVERLAY",
+    "KALMAN_ECOSYSTEM_PAIRS",
+    "LEAD_LAG_CATCHUP",
+    "INTRADAY_BREADTH_THRUST",
+    "SMC_LIQUIDITY_SWEEP",
+    "FUNDING_PERSISTENCE_CARRY",
+    "VOL_DISPERSION_RV",
+    "SHIZU_D1_WICK_CONT",
+    "SHIZU_D1_EFFICIENT_TREND_5D",
+)
+
+DOLLAR_NEUTRAL_PAIR_FAMILIES: frozenset[str] = frozenset({
+    "FACTOR_RV_DISPERSION",
+    "KALMAN_ECOSYSTEM_PAIRS",
+    "VOL_DISPERSION_RV",
+})
 
 
 def _iso_utc(now: Optional[dt.datetime] = None) -> str:
@@ -112,12 +147,65 @@ def fetch_hl_live_marks(timeout_s: float = 8.0) -> Dict[str, Dict[str, Decimal]]
     return out
 
 
+def fetch_hl_daily_candles(
+    coin: str,
+    now_utc: dt.datetime,
+    *,
+    lookback_days: int = 35,
+    timeout_s: float = 6.0,
+) -> List[Dict[str, Any]]:
+    """Public read-only fetch of strictly CLOSED UTC daily candles from Hyperliquid `candleSnapshot`."""
+    end_dt = now_utc.astimezone(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    start_dt = end_dt - dt.timedelta(days=max(25, int(lookback_days)))
+    body = json.dumps({
+        "type": "candleSnapshot",
+        "req": {
+            "coin": str(coin).strip().upper(),
+            "interval": "1d",
+            "startTime": int(start_dt.timestamp() * 1000),
+            "endTime": int(end_dt.timestamp() * 1000) - 1,
+        },
+    }).encode("utf-8")
+    req = urlrequest.Request(
+        "https://api.hyperliquid.xyz/info",
+        data=body,
+        headers={"Content-Type": "application/json", "User-Agent": "APEX-LiveEdgeBook/1.0"},
+        method="POST",
+    )
+    try:
+        with urlrequest.urlopen(req, timeout=timeout_s) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    end_ms = int(end_dt.timestamp() * 1000)
+    rows: List[Dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        t_ms = item.get("t")
+        if isinstance(t_ms, bool) or not isinstance(t_ms, (int, float)) or t_ms >= end_ms:
+            continue
+        o_v, h_v, l_v, c_v = _dec(item.get("o")), _dec(item.get("h")), _dec(item.get("l")), _dec(item.get("c"))
+        if min(o_v, h_v, l_v, c_v) <= 0:
+            continue
+        rows.append({
+            "ts": dt.datetime.fromtimestamp(float(t_ms) / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%d"),
+            "open": float(o_v),
+            "high": float(h_v),
+            "low": float(l_v),
+            "close": float(c_v),
+        })
+    return rows
+
+
 def _generate_multi_family_live_signals(
     marks: Mapping[str, Mapping[str, Decimal]],
     edge_scan: Mapping[str, Any],
     capital_usd: Decimal,
 ) -> List[Dict[str, Any]]:
-    """Generate live multi-strategy trade tickets across ALL 10 non-arb & arb alpha families from real live market data."""
+    """Generate live causal multi-strategy trade tickets across all non-router alpha families from observed market data."""
     extra: List[Dict[str, Any]] = []
     liquid: List[Tuple[str, Mapping[str, Decimal]]] = []
     for coin, m in marks.items():
@@ -126,11 +214,14 @@ def _generate_multi_family_live_signals(
         if mpx > 0 and vol >= Decimal("5000000"):
             liquid.append((coin, m))
 
-    # 1. MOMENTUM_BREAKOUT (Trend Velocity / Fast Hull / Asia Breakout — top +6% leaders LONG, <= -6% breakdowns SHORT)
-    by_ret = sorted(liquid, key=lambda kv: _dec(kv[1].get("ret_24h_pct")), reverse=True)
-    for coin, m in by_ret[:4]:
+    # 1. MOMENTUM_BREAKOUT (Trend Velocity / Fast Hull / Asia Breakout — causal >= +3.0% leaders LONG, <= -3.0% breakdowns SHORT)
+    by_ret = sorted(liquid, key=lambda kv: (_dec(kv[1].get("ret_24h_pct")), _dec(kv[1].get("day_vol_usd")), kv[0]), reverse=True)
+    mom_longs = 0
+    for coin, m in by_ret[:6]:
+        if mom_longs >= 4:
+            break
         r24 = _dec(m.get("ret_24h_pct"))
-        if r24 >= Decimal("6.0"):
+        if r24 >= Decimal("3.0"):
             extra.append({
                 "vector": "MOMENTUM_BREAKOUT",
                 "venue": "hyperliquid",
@@ -140,9 +231,13 @@ def _generate_multi_family_live_signals(
                 "est_one_way_cost_bp": 6.5,
                 "expected_edge": f"+{r24}% 24h momentum breakout · liquid vol ${int(_dec(m.get('day_vol_usd')) // 1000000)}M",
             })
-    for coin, m in list(reversed(by_ret))[:3]:
+            mom_longs += 1
+    mom_shorts = 0
+    for coin, m in list(reversed(by_ret))[:6]:
+        if mom_shorts >= 4:
+            break
         r24 = _dec(m.get("ret_24h_pct"))
-        if r24 <= Decimal("-6.0"):
+        if r24 <= Decimal("-3.0"):
             extra.append({
                 "vector": "MOMENTUM_BREAKOUT",
                 "venue": "hyperliquid",
@@ -152,6 +247,7 @@ def _generate_multi_family_live_signals(
                 "est_one_way_cost_bp": 6.5,
                 "expected_edge": f"{r24}% 24h momentum breakdown · trend follow short",
             })
+            mom_shorts += 1
 
     # 2. LIQUIDATION_REBOUND (Oversold flush + negative funding -> long squeeze; parabolic + extreme funding -> fade short)
     for coin, m in liquid:
@@ -178,18 +274,20 @@ def _generate_multi_family_live_signals(
                 "expected_edge": f"Blow-off fade +{r24}% 24h · crowded longs (+{f_ann}%/yr funding)",
             })
 
-    # 3. FACTOR_RV_DISPERSION (Dollar-neutral relative value pair: strongest top-10 major LONG vs weakest liquid alt SHORT)
-    if len(by_ret) >= 6:
+    # 3. FACTOR_RV_DISPERSION (Dollar-neutral relative value pair: strongest liquid leader LONG vs weakest liquid alt SHORT)
+    if len(by_ret) >= 4:
         top_c, top_m = by_ret[0]
         bot_c, bot_m = by_ret[-1]
         spread_r = _dec(top_m.get("ret_24h_pct")) - _dec(bot_m.get("ret_24h_pct"))
-        if top_c != bot_c and spread_r >= Decimal("5.0"):
+        if top_c != bot_c and spread_r >= Decimal("4.0"):
             rv_notional = format(min(Decimal("10000.00"), (capital_usd * Decimal("0.035")).quantize(Q2, rounding=ROUND_DOWN)), "f")
+            pg = f"rv-{top_c}-{bot_c}"
             extra.append({
                 "vector": "FACTOR_RV_DISPERSION",
                 "venue": "hyperliquid",
                 "symbol": top_c,
                 "side": "long",
+                "pair_group": pg,
                 "notional_usd": rv_notional,
                 "est_one_way_cost_bp": 6.5,
                 "expected_edge": f"Cross-sectional RV long leg vs {bot_c} ({spread_r}% dispersion)",
@@ -199,12 +297,13 @@ def _generate_multi_family_live_signals(
                 "venue": "hyperliquid",
                 "symbol": bot_c,
                 "side": "short",
+                "pair_group": pg,
                 "notional_usd": rv_notional,
                 "est_one_way_cost_bp": 6.5,
                 "expected_edge": f"Cross-sectional RV short leg vs {top_c} ({spread_r}% dispersion)",
             })
 
-    # 4. OI_CROWDING_SQUEEZE (High OI/Vol ratio > 0.60 with skewed funding -> fade crowded leverage)
+    # 4. OI_CROWDING_SQUEEZE (High OI/Vol ratio >= 0.55 with skewed funding -> fade crowded leverage)
     oi_cands: List[Tuple[Decimal, str, Mapping[str, Decimal]]] = []
     for coin, m in liquid:
         vol = _dec(m.get("day_vol_usd"))
@@ -214,8 +313,8 @@ def _generate_multi_family_live_signals(
             ratio = oi / vol
             if ratio >= Decimal("0.55"):
                 oi_cands.append((abs(f_ann) * ratio, coin, m))
-    oi_cands.sort(key=lambda x: x[0], reverse=True)
-    for _, coin, m in oi_cands[:3]:
+    oi_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    for _, coin, m in oi_cands[:4]:
         f_ann = _dec(m.get("funding_ann_pct"))
         ratio = (_dec(m.get("oi_usd")) / max(Decimal("1"), _dec(m.get("day_vol_usd")))).quantize(Q2)
         extra.append({
@@ -228,35 +327,80 @@ def _generate_multi_family_live_signals(
             "expected_edge": f"OI/Vol {ratio}x crowding · {f_ann}%/yr funding skew",
         })
 
-    # 5. MACRO_GOLD_TREND (Tokenized Gold PAXG live on Hyperliquid — macro trend & safe-haven ballast)
-    if "PAXG" in marks and _dec(marks["PAXG"].get("mark_px")) > 0:
-        r_gold = _dec(marks["PAXG"].get("ret_24h_pct"))
+    # 5. MACRO_GOLD_TREND (Tokenized Gold PAXG / XAUT / XYZ:GOLD live on Hyperliquid — macro trend & safe-haven ballast)
+    gold_sym = next((g for g in ("PAXG", "XAUT", "XYZ:GOLD", "GOLD") if g in marks and _dec(marks[g].get("mark_px")) > 0), None)
+    if gold_sym is not None:
+        r_gold = _dec(marks[gold_sym].get("ret_24h_pct"))
         extra.append({
             "vector": "MACRO_GOLD_TREND",
             "venue": "hyperliquid",
-            "symbol": "PAXG",
-            "side": "long" if r_gold >= Decimal("-1.5") else "short",
-            "notional_usd": format(min(Decimal("15000.00"), (capital_usd * Decimal("0.05")).quantize(Q2, rounding=ROUND_DOWN)), "f"),
+            "symbol": gold_sym,
+            "side": "long" if r_gold >= Decimal("-1.0") else "short",
+            "notional_usd": format(min(Decimal("12000.00"), (capital_usd * Decimal("0.045")).quantize(Q2, rounding=ROUND_DOWN)), "f"),
             "est_one_way_cost_bp": 6.5,
-            "expected_edge": f"Live Gold PAXG macro sleeve ({r_gold}% 24h)",
+            "expected_edge": f"Live Gold {gold_sym} macro sleeve ({r_gold}% 24h)",
         })
 
-    # 6. VOL_TAIL_OVERLAY (Defensive BTC/ETH volatility tail hedge when cross-market vol expands)
-    if "BTC" in marks and _dec(marks["BTC"].get("mark_px")) > 0:
-        btc_r = _dec(marks["BTC"].get("ret_24h_pct"))
-        if btc_r <= Decimal("-2.0"):
+    # 6. VOL_TAIL_OVERLAY (Defensive BTC/ETH volatility tail hedge on drawdowns, funding stress, or vol-dispersion expansion)
+    btc_m = marks.get("BTC") if ("BTC" in marks and _dec(marks["BTC"].get("mark_px")) > 0) else None
+    eth_m = marks.get("ETH") if ("ETH" in marks and _dec(marks["ETH"].get("mark_px")) > 0) else None
+    if btc_m is not None or eth_m is not None:
+        btc_r = _dec(btc_m.get("ret_24h_pct")) if btc_m is not None else Decimal("0")
+        eth_r = _dec(eth_m.get("ret_24h_pct")) if eth_m is not None else Decimal("0")
+        btc_f = _dec(btc_m.get("funding_ann_pct")) if btc_m is not None else Decimal("0")
+        eth_f = _dec(eth_m.get("funding_ann_pct")) if eth_m is not None else Decimal("0")
+        disp_range = (
+            (_dec(by_ret[0][1].get("ret_24h_pct")) - _dec(by_ret[-1][1].get("ret_24h_pct")))
+            if len(by_ret) >= 4
+            else Decimal("0")
+        )
+        adv_ratio = (
+            Decimal(sum(1 for _, m in liquid if _dec(m.get("ret_24h_pct")) > 0)) / Decimal(len(liquid))
+            if liquid
+            else Decimal("0.5")
+        )
+        vt_sym: Optional[str] = None
+        vt_side: Optional[str] = None
+        vt_edge = ""
+        vt_sz = format(min(Decimal("12000.00"), (capital_usd * Decimal("0.04")).quantize(Q2, rounding=ROUND_DOWN)), "f")
+        if btc_m is not None and btc_r <= Decimal("-1.5"):
+            vt_sym, vt_side = "BTC", "short"
+            vt_edge = f"Dynamic crash tail overlay (BTC {btc_r}% 24h)"
+        elif eth_m is not None and eth_r <= Decimal("-2.0"):
+            vt_sym, vt_side = "ETH", "short"
+            vt_edge = f"Dynamic crash tail overlay (ETH {eth_r}% 24h)"
+        elif (btc_m is not None and btc_f >= Decimal("20.0")) or (eth_m is not None and eth_f >= Decimal("20.0")):
+            vt_sym = "BTC" if (btc_m is not None and btc_f >= eth_f) else ("ETH" if eth_m is not None else "BTC")
+            vt_side = "short"
+            vt_sz = format(min(Decimal("8000.00"), (capital_usd * Decimal("0.025")).quantize(Q2, rounding=ROUND_DOWN)), "f")
+            vt_edge = f"Overheated funding tail hedge ({vt_sym} funding {btc_f if vt_sym == 'BTC' else eth_f}%/yr)"
+        elif disp_range >= Decimal("6.0") or abs(btc_r) >= Decimal("2.0") or abs(eth_r) >= Decimal("2.5"):
+            vt_sym = "BTC" if btc_m is not None else "ETH"
+            vt_sz = format(min(Decimal("8000.00"), (capital_usd * Decimal("0.025")).quantize(Q2, rounding=ROUND_DOWN)), "f")
+            if adv_ratio < Decimal("0.50") or (vt_sym == "BTC" and btc_r < 0) or (vt_sym == "ETH" and eth_r < 0):
+                vt_side = "short"
+                vt_edge = f"Vol-dispersion defensive tail hedge ({disp_range}% cross-mkt spread)"
+            else:
+                vt_side = "long"
+                vt_edge = f"Upside vol-expansion convexity overlay ({vt_sym} {btc_r if vt_sym == 'BTC' else eth_r:+.1f}%, disp {disp_range}%)"
+        if vt_sym is not None and vt_side is not None:
             extra.append({
                 "vector": "VOL_TAIL_OVERLAY",
                 "venue": "hyperliquid",
-                "symbol": "BTC",
-                "side": "short",
-                "notional_usd": format(min(Decimal("12000.00"), (capital_usd * Decimal("0.04")).quantize(Q2, rounding=ROUND_DOWN)), "f"),
+                "symbol": vt_sym,
+                "side": vt_side,
+                "notional_usd": vt_sz,
                 "est_one_way_cost_bp": 6.5,
-                "expected_edge": f"Dynamic crash tail overlay (BTC {btc_r}% 24h)",
+                "expected_edge": vt_edge,
             })
 
     # 7. POLYMARKET_EVENT_ALPHA (Live prediction market Dutch-book / high-volume catalyst legs)
-    for pm in ((edge_scan.get("polymarket_dutch_book") or []) + (edge_scan.get("polymarket_catalysts") or []))[:2]:
+    poly_items = (
+        list(edge_scan.get("polymarket_dutch_book") or [])
+        + list(edge_scan.get("polymarket_catalysts") or [])
+        + list(edge_scan.get("active_catalysts") or [])
+    )
+    for pm in poly_items[:2]:
         if not isinstance(pm, Mapping):
             continue
         yes_px = _dec(pm.get("yes_px") or pm.get("yes_price"))
@@ -274,72 +418,99 @@ def _generate_multi_family_live_signals(
             "expected_edge": str(pm.get("direction") or pm.get("question") or "Live prediction event")[:80],
         })
 
-    # 8. KALMAN_ECOSYSTEM_PAIRS (Dollar-neutral live ecosystem spread mean reversion: ETH/ARB, ETH/LDO, ETH/ENA, SOL/JUP, BTC/STX)
-    eco_pairs = (("SOL", "JUP"), ("ETH", "ARB"), ("ETH", "LDO"), ("ETH", "ENA"), ("BTC", "STX"), ("AVAX", "NEAR"))
+    # 8. KALMAN_ECOSYSTEM_PAIRS (Dollar-neutral live ecosystem spread mean reversion across 13 liquid HL ecosystem pairs)
+    eco_pairs = (
+        ("SOL", "JUP"), ("ETH", "ARB"), ("ETH", "LDO"), ("ETH", "ENA"),
+        ("BTC", "STX"), ("AVAX", "NEAR"), ("SOL", "WIF"), ("SOL", "BONK"),
+        ("ETH", "OP"), ("ETH", "AAVE"), ("ETH", "UNI"), ("HYPE", "PURR"), ("BTC", "ETH"),
+    )
     eco_size = format(min(Decimal("8000.00"), (capital_usd * Decimal("0.03")).quantize(Q2, rounding=ROUND_DOWN)), "f")
-    eco_added = 0
+    eco_cands: List[Tuple[Decimal, str, str, Decimal]] = []
     for base_c, beta_c in eco_pairs:
-        if eco_added >= 2:
-            break
         if base_c not in marks or beta_c not in marks:
+            continue
+        if _dec(marks[base_c].get("mark_px")) <= 0 or _dec(marks[beta_c].get("mark_px")) <= 0:
             continue
         r_b = _dec(marks[base_c].get("ret_24h_pct"))
         r_a = _dec(marks[beta_c].get("ret_24h_pct"))
         spread = r_a - r_b
-        if abs(spread) >= Decimal("3.5"):
-            # Mean revert ecosystem divergence: short stretched alt / long anchor (or reverse)
-            extra.append({
-                "vector": "KALMAN_ECOSYSTEM_PAIRS",
-                "venue": "hyperliquid",
-                "symbol": beta_c,
-                "side": "short" if spread > 0 else "long",
-                "notional_usd": eco_size,
-                "est_one_way_cost_bp": 6.5,
-                "expected_edge": f"Kalman pair {beta_c}/{base_c} {spread:+.1f}% divergence mean-rev",
-            })
-            extra.append({
-                "vector": "KALMAN_ECOSYSTEM_PAIRS",
-                "venue": "hyperliquid",
-                "symbol": base_c,
-                "side": "long" if spread > 0 else "short",
-                "notional_usd": eco_size,
-                "est_one_way_cost_bp": 6.5,
-                "expected_edge": f"Kalman hedge {base_c} vs {beta_c} ({spread:+.1f}%)",
-            })
-            eco_added += 1
+        if abs(spread) >= Decimal("1.8"):
+            eco_cands.append((abs(spread), base_c, beta_c, spread))
+    eco_cands.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    for _, base_c, beta_c, spread in eco_cands[:2]:
+        pg = f"kalman-{base_c}-{beta_c}"
+        extra.append({
+            "vector": "KALMAN_ECOSYSTEM_PAIRS",
+            "venue": "hyperliquid",
+            "symbol": beta_c,
+            "side": "short" if spread > 0 else "long",
+            "pair_group": pg,
+            "notional_usd": eco_size,
+            "est_one_way_cost_bp": 6.5,
+            "expected_edge": f"Kalman pair {beta_c}/{base_c} {spread:+.1f}% divergence mean-rev",
+        })
+        extra.append({
+            "vector": "KALMAN_ECOSYSTEM_PAIRS",
+            "venue": "hyperliquid",
+            "symbol": base_c,
+            "side": "long" if spread > 0 else "short",
+            "pair_group": pg,
+            "notional_usd": eco_size,
+            "est_one_way_cost_bp": 6.5,
+            "expected_edge": f"Kalman hedge {base_c} vs {beta_c} ({spread:+.1f}%)",
+        })
 
-    # 9. LEAD_LAG_CATCHUP (When BTC/ETH moves >= +/-2.5% in 24h, trade high-beta liquid L1/L2 laggards)
-    btc_r24 = _dec((marks.get("BTC") or {}).get("ret_24h_pct"))
-    eth_r24 = _dec((marks.get("ETH") or {}).get("ret_24h_pct"))
-    leader_r = btc_r24 if abs(btc_r24) >= abs(eth_r24) else eth_r24
-    if abs(leader_r) >= Decimal("2.5"):
-        ll_cands = []
-        for coin, m in liquid:
-            if coin in ("BTC", "ETH", "PAXG"):
-                continue
-            r_c = _dec(m.get("ret_24h_pct"))
-            gap = (leader_r - r_c) if leader_r > 0 else (r_c - leader_r)
-            if gap >= Decimal("2.0"):
-                ll_cands.append((gap, coin, r_c))
-        ll_cands.sort(key=lambda x: x[0], reverse=True)
-        for gap, coin, r_c in ll_cands[:2]:
-            extra.append({
-                "vector": "LEAD_LAG_CATCHUP",
-                "venue": "hyperliquid",
-                "symbol": coin,
-                "side": "long" if leader_r > 0 else "short",
-                "notional_usd": format(min(Decimal("8000.00"), (capital_usd * Decimal("0.03")).quantize(Q2, rounding=ROUND_DOWN)), "f"),
-                "est_one_way_cost_bp": 6.5,
-                "expected_edge": f"Lead-lag catch-up: leader {leader_r:+.1f}% vs {coin} {r_c:+.1f}%",
-            })
+    # 9. LEAD_LAG_CATCHUP (When major leader BTC/ETH/SOL moves >= +/-1.2% in 24h, trade liquid laggards with >= 1.2% gap)
+    leader_choices: List[Tuple[Decimal, str, Decimal]] = []
+    for lsym in ("BTC", "ETH", "SOL"):
+        if lsym in marks and _dec(marks[lsym].get("mark_px")) > 0:
+            lr = _dec(marks[lsym].get("ret_24h_pct"))
+            leader_choices.append((abs(lr), lsym, lr))
+    if leader_choices:
+        leader_choices.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        _, leader_sym, leader_r = leader_choices[0]
+        if abs(leader_r) >= Decimal("1.2"):
+            ll_cands: List[Tuple[Decimal, str, Decimal]] = []
+            for coin, m in liquid:
+                if coin in (leader_sym, "PAXG", "XAUT", "XYZ:GOLD", "GOLD"):
+                    continue
+                r_c = _dec(m.get("ret_24h_pct"))
+                # Exclude idiosyncratic crashing/parabolic opposite-trend knives (those belong to sweep/liquidation families)
+                if leader_r > 0 and r_c < Decimal("-3.0"):
+                    continue
+                if leader_r < 0 and r_c > Decimal("3.0"):
+                    continue
+                gap = (leader_r - r_c) if leader_r > 0 else (r_c - leader_r)
+                if gap >= Decimal("1.2"):
+                    ll_cands.append((gap, coin, r_c))
+            ll_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            for gap, coin, r_c in ll_cands[:5]:
+                extra.append({
+                    "vector": "LEAD_LAG_CATCHUP",
+                    "venue": "hyperliquid",
+                    "symbol": coin,
+                    "side": "long" if leader_r > 0 else "short",
+                    "notional_usd": format(min(Decimal("8000.00"), (capital_usd * Decimal("0.03")).quantize(Q2, rounding=ROUND_DOWN)), "f"),
+                    "est_one_way_cost_bp": 6.5,
+                    "expected_edge": f"Lead-lag catch-up: {leader_sym} {leader_r:+.1f}% vs {coin} {r_c:+.1f}% (gap {gap:.1f}%)",
+                })
 
-    # 10. INTRADAY_BREADTH_THRUST (Live 235-market advance/decline breadth extreme thrust >= 75% or washout <= 25%)
-    if len(liquid) >= 12:
+    # 10. INTRADAY_BREADTH_THRUST (Liquid advance/decline breadth thrust >= 65% or washout <= 35% with mean-return confirmation)
+    if len(liquid) >= 6:
         adv = sum(1 for _, m in liquid if _dec(m.get("ret_24h_pct")) > 0)
+        dec_n = sum(1 for _, m in liquid if _dec(m.get("ret_24h_pct")) < 0)
+        mean_ret = sum((_dec(m.get("ret_24h_pct")) for _, m in liquid), Decimal("0")) / Decimal(len(liquid))
         breadth_pct = (Decimal(adv) / Decimal(len(liquid)) * Decimal("100")).quantize(Q2)
-        if breadth_pct >= Decimal("75.0") or breadth_pct <= Decimal("25.0"):
-            b_side = "long" if breadth_pct >= Decimal("75.0") else "short"
-            for maj in ("ETH", "SOL"):
+        b_side: Optional[str] = None
+        if breadth_pct >= Decimal("65.0") and mean_ret > Decimal("0"):
+            b_side = "long"
+        elif breadth_pct <= Decimal("35.0") and mean_ret < Decimal("0") and dec_n > adv:
+            b_side = "short"
+        if b_side is not None:
+            b_added = 0
+            for maj in ("ETH", "SOL", "BTC", "HYPE"):
+                if b_added >= 2:
+                    break
                 if maj in marks and _dec(marks[maj].get("mark_px")) > 0:
                     extra.append({
                         "vector": "INTRADAY_BREADTH_THRUST",
@@ -348,39 +519,50 @@ def _generate_multi_family_live_signals(
                         "side": b_side,
                         "notional_usd": format(min(Decimal("10000.00"), (capital_usd * Decimal("0.035")).quantize(Q2, rounding=ROUND_DOWN)), "f"),
                         "est_one_way_cost_bp": 6.5,
-                        "expected_edge": f"Market breadth {breadth_pct}% ({adv}/{len(liquid)} advancing)",
+                        "expected_edge": f"Market breadth {breadth_pct}% ({adv}/{len(liquid)} advancing, mean {mean_ret:+.2f}%)",
                     })
+                    b_added += 1
 
-    # 11. SMC_LIQUIDITY_SWEEP (Extreme >= +/-9% range sweep + >= $25M volume surge -> institutional liquidity sweep reversal)
-    smc_added = 0
+    # 11. SMC_LIQUIDITY_SWEEP (Stop-hunt liquidity sweep reversal on >= $10M vol: crowded stop-run OR oracle-mark sweep overshoot)
+    smc_cands: List[Tuple[Decimal, str, str, str]] = []
     for coin, m in liquid:
-        if smc_added >= 2:
-            break
-        r24 = _dec(m.get("ret_24h_pct"))
         vol = _dec(m.get("day_vol_usd"))
+        if vol < Decimal("10000000"):
+            continue
+        r24 = _dec(m.get("ret_24h_pct"))
         f_ann = _dec(m.get("funding_ann_pct"))
-        if vol >= Decimal("25000000") and ((r24 <= Decimal("-9.0") and f_ann < 0) or (r24 >= Decimal("12.0") and f_ann > Decimal("25.0"))):
-            extra.append({
-                "vector": "SMC_LIQUIDITY_SWEEP",
-                "venue": "hyperliquid",
-                "symbol": coin,
-                "side": "long" if r24 < 0 else "short",
-                "notional_usd": format(min(Decimal("8000.00"), (capital_usd * Decimal("0.03")).quantize(Q2, rounding=ROUND_DOWN)), "f"),
-                "est_one_way_cost_bp": 6.5,
-                "expected_edge": f"SMC sweep {r24:+.1f}% on ${int(vol // 1000000)}M vol · funding {f_ann:+.0f}%/yr",
-            })
-            smc_added += 1
+        mpx = _dec(m.get("mark_px"))
+        opx = _dec(m.get("oracle_px"), mpx)
+        disloc_bp = ((mpx - opx) / opx * Decimal("10000")) if (opx > 0 and mpx > 0) else Decimal("0")
+        if r24 <= Decimal("-4.5") and f_ann <= Decimal("10.95"):
+            smc_cands.append((abs(r24), coin, "long", f"SMC sell-side sweep {r24:+.1f}% on ${int(vol // 1000000)}M vol · funding {f_ann:+.1f}%/yr"))
+        elif r24 >= Decimal("6.0") and f_ann >= Decimal("15.0"):
+            smc_cands.append((abs(r24), coin, "short", f"SMC buy-side sweep {r24:+.1f}% on ${int(vol // 1000000)}M vol · funding {f_ann:+.1f}%/yr"))
+        elif abs(disloc_bp) >= Decimal("8.0") and abs(r24) >= Decimal("2.0"):
+            s_side = "short" if disloc_bp > 0 else "long"
+            smc_cands.append((abs(disloc_bp) / Decimal("5"), coin, s_side, f"SMC oracle-mark stop-run {disloc_bp:+.1f}bp ({r24:+.1f}% 24h)"))
+    smc_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    for _, coin, s_side, s_edge in smc_cands[:5]:
+        extra.append({
+            "vector": "SMC_LIQUIDITY_SWEEP",
+            "venue": "hyperliquid",
+            "symbol": coin,
+            "side": s_side,
+            "notional_usd": format(min(Decimal("8000.00"), (capital_usd * Decimal("0.03")).quantize(Q2, rounding=ROUND_DOWN)), "f"),
+            "est_one_way_cost_bp": 6.5,
+            "expected_edge": s_edge,
+        })
 
-    # 12. FUNDING_PERSISTENCE_CARRY (High OI >= $25M + steady moderate funding 12%..65%/yr + calm price |ret24| <= 5%)
-    fp_cands = []
+    # 12. FUNDING_PERSISTENCE_CARRY (High OI >= $8M + persistent HL carry 9.0%..65%/yr incl. 10.95% HL baseline + calm |ret24| <= 6%)
+    fp_cands: List[Tuple[Decimal, Decimal, str, Decimal]] = []
     for coin, m in liquid:
         oi = _dec(m.get("oi_usd"))
         f_ann = _dec(m.get("funding_ann_pct"))
         r24 = abs(_dec(m.get("ret_24h_pct")))
-        if oi >= Decimal("25000000") and Decimal("12.0") <= abs(f_ann) <= Decimal("65.0") and r24 <= Decimal("5.0"):
-            fp_cands.append((abs(f_ann), coin, f_ann, oi))
-    fp_cands.sort(key=lambda x: x[0], reverse=True)
-    for _, coin, f_ann, oi in fp_cands[:3]:
+        if oi >= Decimal("8000000") and Decimal("9.0") <= abs(f_ann) <= Decimal("65.0") and r24 <= Decimal("6.0"):
+            fp_cands.append((abs(f_ann), oi, coin, f_ann))
+    fp_cands.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    for _, oi, coin, f_ann in fp_cands[:5]:
         extra.append({
             "vector": "FUNDING_PERSISTENCE_CARRY",
             "venue": "hyperliquid",
@@ -391,19 +573,43 @@ def _generate_multi_family_live_signals(
             "expected_edge": f"Persistent carry {f_ann:+.1f}%/yr · OI ${int(oi // 1000000)}M · calm vol",
         })
 
-    # 13. VOL_DISPERSION_RV (Long calm major vs short overextended high-beta mover)
-    if len(by_ret) >= 8 and "BTC" in marks:
-        hot_c, hot_m = by_ret[0]
-        if hot_c != "BTC" and _dec(hot_m.get("ret_24h_pct")) >= Decimal("10.0"):
+    # 13. VOL_DISPERSION_RV (True dollar-neutral pair: fade stretched high-beta outlier vs calm BTC/ETH anchor)
+    vd_anchor = "BTC" if ("BTC" in marks and _dec(marks["BTC"].get("mark_px")) > 0) else (
+        "ETH" if ("ETH" in marks and _dec(marks["ETH"].get("mark_px")) > 0) else None
+    )
+    if len(by_ret) >= 4 and vd_anchor is not None:
+        anc_r = _dec(marks[vd_anchor].get("ret_24h_pct"))
+        vd_best: Optional[Tuple[Decimal, str, Decimal]] = None
+        for coin, m in by_ret:
+            if coin == vd_anchor:
+                continue
+            diff = _dec(m.get("ret_24h_pct")) - anc_r
+            if abs(diff) >= Decimal("5.0"):
+                if vd_best is None or abs(diff) > vd_best[0]:
+                    vd_best = (abs(diff), coin, diff)
+        if vd_best is not None:
+            _, hot_c, diff = vd_best
             vd_sz = format(min(Decimal("8000.00"), (capital_usd * Decimal("0.03")).quantize(Q2, rounding=ROUND_DOWN)), "f")
+            pg = f"voldisp-{hot_c}-{vd_anchor}"
             extra.append({
                 "vector": "VOL_DISPERSION_RV",
                 "venue": "hyperliquid",
                 "symbol": hot_c,
-                "side": "short",
+                "side": "short" if diff > 0 else "long",
+                "pair_group": pg,
                 "notional_usd": vd_sz,
                 "est_one_way_cost_bp": 6.5,
-                "expected_edge": f"Vol dispersion short stretched {hot_c} (+{_dec(hot_m.get('ret_24h_pct'))}%) vs BTC",
+                "expected_edge": f"Vol dispersion fade {hot_c} ({diff:+.1f}% vs {vd_anchor})",
+            })
+            extra.append({
+                "vector": "VOL_DISPERSION_RV",
+                "venue": "hyperliquid",
+                "symbol": vd_anchor,
+                "side": "long" if diff > 0 else "short",
+                "pair_group": pg,
+                "notional_usd": vd_sz,
+                "est_one_way_cost_bp": 6.5,
+                "expected_edge": f"Vol dispersion anchor leg {vd_anchor} vs {hot_c} ({diff:+.1f}%)",
             })
 
     # 14. HYPEREVM_ATOMIC_FLASH_ARB (0-bp Morpho/V3 atomic flash-arb on HyperEVM Chain 999 from live on-chain scanner)
@@ -430,16 +636,22 @@ def _generate_multi_family_live_signals(
     # 15. BUBBLEMAP_CLUSTER_ALPHA (Live Solana launch velocity extraction & blow-off fade from Bubloo on-chain scanner)
     bm_block = edge_scan.get("bubblemap_alpha") if isinstance(edge_scan.get("bubblemap_alpha"), Mapping) else {}
     bm_added = 0
-    for tgt in (bm_block.get("extraction_targets") or [])[:6]:
+    for tgt in (bm_block.get("extraction_targets") or [])[:8]:
         if bm_added >= 2 or not isinstance(tgt, Mapping):
             continue
-        sig = str(tgt.get("signal") or "")
+        sig = str(tgt.get("signal") or "").upper()
         sym = str(tgt.get("symbol") or "").upper()
-        px = _dec(tgt.get("price_usd"))
-        liq = _dec(tgt.get("liquidity_usd"))
+        px = _dec(tgt.get("price_usd") or tgt.get("priceUsd"))
+        liq = _dec(tgt.get("liquidity_usd") or tgt.get("liquidity"))
         if not sym or px <= 0 or liq < Decimal("15000"):
             continue
-        if sig == "LAUNCH_VELOCITY_EXTRACTION":
+        clean_renounced = (
+            tgt.get("authorities_checked") is not False
+            and tgt.get("mint_authority_active") is False
+            and tgt.get("freeze_authority_active") is False
+            and _dec(tgt.get("cabal_risk_score"), Decimal("100")) < Decimal("45.0")
+        )
+        if sig == "LAUNCH_VELOCITY_EXTRACTION" or (sig == "CLUSTER_MONITOR" and clean_renounced and _dec(tgt.get("vol_liq_ratio")) >= Decimal("0.75")):
             extra.append({
                 "vector": "BUBBLEMAP_CLUSTER_ALPHA",
                 "venue": "solana",
@@ -469,22 +681,44 @@ def _generate_multi_family_live_signals(
 def compute_shizu_daily_gems_from_df(daily_ohlc: Any) -> Dict[str, int]:
     """Pure causal daily evaluation of Shizu's two dev-proven D1 reframings (zero lookahead).
 
-    Input `daily_ohlc` must contain strictly CLOSED UTC daily bars (`open`, `high`, `low`, `close`).
+    Input `daily_ohlc` must contain strictly CLOSED UTC daily bars (`open`/`o`, `high`/`h`, `low`/`l`, `close`/`c`).
     Returns `{"wick_cont": -1|0|+1, "efficient_trend_5d": -1|0|+1}` for the latest closed daily bar:
       - `SHIZU_D1_WICK_CONT`: Inverted `failed_breakout` (20-day wick break + inside close ->
-        stop-hunt absorption continuation; dev 13bp SR +0.69, 26bp 2x cost SR +0.42, -0.14 BTC corr).
+        stop-hunt absorption continuation, active over a 3-day causal continuation window;
+        dev 13bp SR +0.69, 26bp 2x cost SR +0.42, -0.14 BTC corr).
       - `SHIZU_D1_EFFICIENT_TREND_5D`: Kaufman 20-day Efficiency Ratio >= 0.55 (or <= -0.55),
+        or SP02 multi-horizon agreement (`|ER_10| >= 0.65` & `|ER_5| >= 0.80` same sign),
         active over a 5-day causal window (dev 13bp SR +0.53, 26bp 2x cost SR +0.50, -0.03 BTC corr).
     """
     if daily_ohlc is None or len(daily_ohlc) < 22:
         return {"wick_cont": 0, "efficient_trend_5d": 0}
-    h = daily_ohlc["high"].astype(float)
-    l = daily_ohlc["low"].astype(float)
-    c = daily_ohlc["close"].astype(float)
+    cols = {str(col).lower(): col for col in daily_ohlc.columns}
+    h_col = cols.get("high") or cols.get("h")
+    l_col = cols.get("low") or cols.get("l")
+    c_col = cols.get("close") or cols.get("c")
+    if h_col is None or l_col is None or c_col is None:
+        return {"wick_cont": 0, "efficient_trend_5d": 0}
+    h = daily_ohlc[h_col].astype(float)
+    l = daily_ohlc[l_col].astype(float)
+    c = daily_ohlc[c_col].astype(float)
+    if not (c.iloc[-22:].apply(math.isfinite).all() and h.iloc[-22:].apply(math.isfinite).all() and l.iloc[-22:].apply(math.isfinite).all()):
+        return {"wick_cont": 0, "efficient_trend_5d": 0}
 
-    path_len = c.diff().abs().rolling(20).sum()
-    eff = c.diff(20).div(path_len.where(path_len.gt(0)))
-    et_series = eff.ge(0.55).astype(int) - eff.le(-0.55).astype(int)
+    # Kaufman Efficiency Ratio (20d primary + SP02 10d/5d causal multi-horizon confirmation)
+    path20 = c.diff().abs().rolling(20).sum()
+    eff20 = c.diff(20).div(path20.where(path20.gt(0)))
+    et20 = eff20.ge(0.55).astype(int) - eff20.le(-0.55).astype(int)
+
+    path10 = c.diff().abs().rolling(10).sum()
+    eff10 = c.diff(10).div(path10.where(path10.gt(0)))
+    path5 = c.diff().abs().rolling(5).sum()
+    eff5 = c.diff(5).div(path5.where(path5.gt(0)))
+    et_multi = (
+        (eff10.ge(0.65) & eff5.ge(0.80)).astype(int)
+        - (eff10.le(-0.65) & eff5.le(-0.80)).astype(int)
+    )
+    et_series = et20.where(et20.ne(0), et_multi)
+
     # 5-day causal persistence: most recent non-zero efficient_trend signal within last 5 closed days
     et_5d = 0
     for val in reversed(et_series.iloc[-5:].tolist()):
@@ -499,8 +733,55 @@ def compute_shizu_daily_gems_from_df(daily_ohlc: Any) -> Dict[str, int]:
     bl = l.lt(pl)
     # Shizu original failed_breakout inverted -> continuation in direction of absorbed wick break
     fb_orig = (inside & bl & ~bh).astype(int) - (inside & bh & ~bl).astype(int)
-    wick_cont = -int(fb_orig.iloc[-1])
+    wick_series = -fb_orig
+    # 3-day causal continuation window (matches Shizu's multi-day absorption follow-through; zero lookahead)
+    wick_cont = 0
+    for val in reversed(wick_series.iloc[-3:].tolist()):
+        if int(val) != 0:
+            wick_cont = int(val)
+            break
     return {"wick_cont": wick_cont, "efficient_trend_5d": et_5d}
+
+
+def _normalize_ohlc_frame(df: Any, today_utc_naive: dt.datetime, *, resample_daily: bool) -> Any:
+    """Normalize a pandas DataFrame (supports open/high/low/close, o/h/l/c, or close-only) to closed UTC D1 bars."""
+    import pandas as pd
+
+    if df is None or len(df) == 0:
+        return None
+    work = df.copy()
+    if not isinstance(work.index, pd.DatetimeIndex):
+        tcol = next((k for k in ("ts", "open_ts", "date", "time", "t") if k in work.columns), None)
+        if tcol is None:
+            return None
+        work = work.set_index(pd.to_datetime(work[tcol], utc=True))
+    idx = work.index.tz_convert("UTC").tz_localize(None) if work.index.tz is not None else work.index
+    work = work.set_axis(idx).sort_index()
+    work = work[~work.index.duplicated(keep="last")]
+    cols = {str(col).lower(): col for col in work.columns}
+    c_col = cols.get("close") or cols.get("c")
+    h_col = cols.get("high") or cols.get("h")
+    l_col = cols.get("low") or cols.get("l")
+    o_col = cols.get("open") or cols.get("o")
+    if c_col is None:
+        return None
+    if h_col is not None and l_col is not None:
+        out = pd.DataFrame(
+            {
+                "open": work[o_col].astype(float) if o_col is not None else work[c_col].astype(float).shift(1).fillna(work[c_col].astype(float)),
+                "high": work[h_col].astype(float),
+                "low": work[l_col].astype(float),
+                "close": work[c_col].astype(float),
+            },
+            index=work.index,
+        )
+        out = out[out.index < today_utc_naive]
+        if resample_daily:
+            out = out.resample("1D").agg({"open": "first", "high": "max", "low": "min", "close": "last"})
+        return out.dropna()
+    c_ser = work[c_col].astype(float)
+    c_ser = c_ser[c_ser.index < today_utc_naive]
+    return c_ser.resample("1D").agg(open="first", high="max", low="min", close="last").dropna()
 
 
 def _generate_shizu_daily_gem_signals(
@@ -508,73 +789,132 @@ def _generate_shizu_daily_gem_signals(
     marks: Mapping[str, Mapping[str, Decimal]],
     capital_usd: Decimal,
     now_utc: dt.datetime,
+    *,
+    daily_ohlc_by_coin: Optional[Mapping[str, Any]] = None,
+    fetch_live_candles: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Evaluate Shizu's two dev-proven D1 strategies on strictly closed daily bars from live HL disk feeds."""
-    # Prefer live recorder hourly feeds (`data/live_hl/*_1h.parquet`, `data/live_estate/*_1h.parquet`), fallback `data/archive`
+    """Evaluate Shizu's two dev-proven D1 strategies on strictly closed daily bars.
+
+    Checks sources in priority order:
+      1. Caller-supplied `daily_ohlc_by_coin` (DataFrame or list of OHLC dicts)
+      2. Real daily HL caches (`data/hl/live/d1/<COIN>.parquet` overlaid on `data/hl/d1/<COIN>.parquet`)
+      3. Hourly HL caches (`data/live_hl/*_1h.parquet`, `data/live_estate/*_1h.parquet`, `data/archive/perp_*_1h.parquet`)
+      4. Bounded live public HL `candleSnapshot` (`interval="1d"`, closed bars only) when `fetch_live_candles=True`
+         and fewer than 6 coins had fresh local bars.
+    """
+    try:
+        import pandas as pd  # local optional import (keeps lightweight environments clean)
+    except Exception:
+        return []
+
+    today_utc_naive = now_utc.astimezone(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    coin_d1_frames: Dict[str, Any] = {}
+
+    # 1. Explicit caller/scanner-supplied closed daily OHLC frames (deterministic offline & test path)
+    if isinstance(daily_ohlc_by_coin, Mapping):
+        for raw_coin, payload in daily_ohlc_by_coin.items():
+            coin = _norm_coin(str(raw_coin))
+            if not coin or coin not in marks or _dec(marks[coin].get("mark_px")) <= 0:
+                continue
+            try:
+                frame = payload if isinstance(payload, pd.DataFrame) else pd.DataFrame(list(payload))
+                d1 = _normalize_ohlc_frame(frame, today_utc_naive, resample_daily=False)
+                if d1 is not None and len(d1) >= 22 and (today_utc_naive - d1.index[-1]).days <= 4:
+                    coin_d1_frames[coin] = d1
+            except Exception:
+                continue
+
+    # 2. Real daily HL caches (`data/hl/live/d1/*.parquet` overlaid onto `data/hl/d1/*.parquet`)
+    d1_base_dir = Path(root) / "data" / "hl" / "d1"
+    d1_live_dir = Path(root) / "data" / "hl" / "live" / "d1"
+    d1_coins: Dict[str, List[Path]] = {}
+    for dpath in (d1_base_dir, d1_live_dir):
+        if not dpath.is_dir():
+            continue
+        for fp in sorted(dpath.glob("*.parquet")):
+            coin = _norm_coin(fp.stem)
+            if coin and coin in marks and _dec(marks[coin].get("mark_px")) > 0:
+                d1_coins.setdefault(coin, []).append(fp)
+    for coin, paths in sorted(d1_coins.items()):
+        if coin in coin_d1_frames:
+            continue
+        parts = []
+        for fp in paths:
+            try:
+                norm = _normalize_ohlc_frame(pd.read_parquet(fp), today_utc_naive, resample_daily=False)
+                if norm is not None and len(norm) > 0:
+                    parts.append(norm)
+            except Exception:
+                continue
+        if not parts:
+            continue
+        merged = pd.concat(parts).sort_index()
+        merged = merged[~merged.index.duplicated(keep="last")]
+        if len(merged) >= 22 and (today_utc_naive - merged.index[-1]).days <= 4:
+            coin_d1_frames[coin] = merged
+
+    # 3. Hourly recorder & archive feeds resampled to closed UTC D1 bars
     search_dirs = [
         (Path(root) / "data" / "live_hl", "*_1h.parquet", 0),
         (Path(root) / "data" / "live_estate", "*_1h.parquet", 0),
         (Path(root) / "data" / "archive", "perp_*_1h.parquet", 1),
     ]
-    coin_files: Dict[str, Path] = {}
+    hourly_files: Dict[str, Path] = {}
     for dpath, pat, idx_pos in search_dirs:
         if not dpath.is_dir():
             continue
         for fp in sorted(dpath.glob(pat)):
-            parts = fp.stem.split("_")
-            if len(parts) <= idx_pos:
+            toks = fp.stem.split("_")
+            if len(toks) <= idx_pos:
                 continue
-            coin = parts[idx_pos].upper()
-            if coin not in coin_files:
-                coin_files[coin] = fp
-    if not coin_files:
-        return []
-    try:
-        import pandas as pd  # local optional import (keeps unit tests without parquet fast)
-    except Exception:
+            coin = _norm_coin(toks[idx_pos])
+            if coin and coin not in coin_d1_frames and coin not in hourly_files:
+                hourly_files[coin] = fp
+    for coin, fp in sorted(hourly_files.items()):
+        if coin not in marks or _dec(marks[coin].get("mark_px")) <= 0:
+            continue
+        try:
+            d1 = _normalize_ohlc_frame(pd.read_parquet(fp), today_utc_naive, resample_daily=True)
+            if d1 is not None and len(d1) >= 22 and (today_utc_naive - d1.index[-1]).days <= 4:
+                coin_d1_frames[coin] = d1
+        except Exception:
+            continue
+
+    # 4. Bounded public HL `candleSnapshot` closed-D1 fallback ONLY when live network fetch is enabled & disk has < 6 coins
+    if fetch_live_candles and len(coin_d1_frames) < 6:
+        top_liquid = sorted(
+            [
+                (coin, _dec(m.get("day_vol_usd")))
+                for coin, m in marks.items()
+                if coin not in coin_d1_frames and _dec(m.get("mark_px")) > 0 and _dec(m.get("day_vol_usd")) >= Decimal("5000000")
+            ],
+            key=lambda kv: (kv[1], kv[0]),
+            reverse=True,
+        )[:12]
+        for coin, _ in top_liquid:
+            rows = fetch_hl_daily_candles(coin, now_utc)
+            if len(rows) < 22:
+                continue
+            try:
+                d1 = _normalize_ohlc_frame(pd.DataFrame(rows), today_utc_naive, resample_daily=False)
+                if d1 is not None and len(d1) >= 22 and (today_utc_naive - d1.index[-1]).days <= 4:
+                    coin_d1_frames[coin] = d1
+            except Exception:
+                continue
+
+    if not coin_d1_frames:
         return []
 
-    today_utc_naive = now_utc.astimezone(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
     tickets: List[Dict[str, Any]] = []
     wick_added = 0
     et_added = 0
     sz = format(min(Decimal("9000.00"), (capital_usd * Decimal("0.032")).quantize(Q2, rounding=ROUND_DOWN)), "f")
 
-    for coin, fp in sorted(coin_files.items()):
+    for coin in sorted(coin_d1_frames.keys()):
         if wick_added >= 4 and et_added >= 4:
             break
-        if coin not in marks or _dec(marks[coin].get("mark_px")) <= 0:
-            continue
         try:
-            df = pd.read_parquet(fp)
-            if not isinstance(df.index, pd.DatetimeIndex):
-                tcol = "ts" if "ts" in df.columns else ("open_ts" if "open_ts" in df.columns else None)
-                if tcol is None:
-                    continue
-                df = df.set_index(pd.to_datetime(df[tcol], utc=True))
-            idx = df.index.tz_convert("UTC").tz_localize(None) if df.index.tz is not None else df.index
-            df = df.set_axis(idx).sort_index()
-            cols = {str(col).lower(): col for col in df.columns}
-            if all(k in cols for k in ("open", "high", "low", "close")):
-                df = df[[cols["open"], cols["high"], cols["low"], cols["close"]]].rename(
-                    columns={cols[k]: k for k in ("open", "high", "low", "close")}
-                )
-                d1 = df[df.index < today_utc_naive].resample("1D").agg(
-                    {"open": "first", "high": "max", "low": "min", "close": "last"}
-                ).dropna()
-            elif "close" in cols:
-                # Live recorder 1h feeds (`data/live_hl/*_1h.parquet`) store hourly close+volume -> exact daily OHLC from 24 hourly closes
-                c_ser = df[cols["close"]].astype(float)
-                c_ser = c_ser[c_ser.index < today_utc_naive]
-                d1 = c_ser.resample("1D").agg(open="first", high="max", low="min", close="last").dropna()
-            else:
-                continue
-            if len(d1) < 22:
-                continue
-            # Fail closed if feed is stale (> 4 days behind now_utc)
-            if (today_utc_naive - d1.index[-1]).days > 4:
-                continue
-            sigs = compute_shizu_daily_gems_from_df(d1)
+            sigs = compute_shizu_daily_gems_from_df(coin_d1_frames[coin])
         except Exception:
             continue
 
@@ -606,7 +946,7 @@ def _generate_shizu_daily_gem_signals(
 
 
 def _extract_prices_from_scan(edge_scan: Mapping[str, Any]) -> Dict[str, Dict[str, Decimal]]:
-    """Extract any live prices/rates already embedded in `edge_scan` (works offline & in tests)."""
+    """Extract any live prices, volumes, OI, and rates already embedded in `edge_scan` (works offline & in tests)."""
     out: Dict[str, Dict[str, Decimal]] = {}
     for d in (edge_scan.get("hyperliquid_oracle_dislocations") or []):
         if not isinstance(d, Mapping):
@@ -615,7 +955,12 @@ def _extract_prices_from_scan(edge_scan: Mapping[str, Any]) -> Dict[str, Dict[st
         mpx = _dec(d.get("mark_px"))
         opx = _dec(d.get("oracle_px"))
         if sym and mpx > 0:
-            out[sym] = {"mark_px": mpx, "oracle_px": opx if opx > 0 else mpx, "funding_ann_pct": Decimal("0")}
+            rec = out.setdefault(sym, {"mark_px": mpx, "oracle_px": opx if opx > 0 else mpx, "funding_ann_pct": Decimal("0")})
+            rec["mark_px"] = mpx
+            rec["oracle_px"] = opx if opx > 0 else mpx
+            dv = _dec(d.get("day_volume_usd") or d.get("day_vol_usd"))
+            if dv > 0:
+                rec["day_vol_usd"] = dv
     for b in (edge_scan.get("hyperliquid_spot_perp_basis") or []):
         if not isinstance(b, Mapping):
             continue
@@ -632,6 +977,12 @@ def _extract_prices_from_scan(edge_scan: Mapping[str, Any]) -> Dict[str, Dict[st
         if sym and mpx > 0:
             rec = out.setdefault(sym, {"mark_px": mpx, "oracle_px": mpx, "funding_ann_pct": Decimal("0")})
             rec["funding_ann_pct"] = _dec(f.get("annualized_pct"))
+            dv = _dec(f.get("day_volume_usd") or f.get("day_vol_usd"))
+            oi = _dec(f.get("oi_usd"))
+            if dv > 0:
+                rec["day_vol_usd"] = dv
+            if oi > 0:
+                rec["oi_usd"] = oi
     for sa in (edge_scan.get("solana_dex_arbs") or []):
         if not isinstance(sa, Mapping):
             continue
@@ -916,6 +1267,7 @@ def run_live_edge_book_tick(
     edge_scan: Mapping[str, Any],
     router_plan: Mapping[str, Any],
     live_marks: Optional[Mapping[str, Mapping[str, Decimal]]] = None,
+    daily_ohlc_by_coin: Optional[Mapping[str, Any]] = None,
     fetch_live_prices: bool = True,
     now_utc: Optional[dt.datetime] = None,
 ) -> Dict[str, Any]:
@@ -1217,11 +1569,21 @@ def run_live_edge_book_tick(
                 close_reason = "SPREAD_CONVERGED_BELOW_5PCT"
             elif pnl_bp <= Decimal("-150.0"):
                 close_reason = "BASIS_STOP_150BP"
+        elif vec == "HL_SPOT_PERP_BASIS":
+            cur_basis_bp = abs(((cur_px - ora_px) / ora_px * Decimal("10000")) if ora_px > 0 else Decimal("0"))
+            if cur_basis_bp <= Decimal("2.0") and hold_hours >= 1.0 and price_pnl > Decimal("0"):
+                close_reason = f"BASIS_CONVERGED_{cur_basis_bp.quantize(Q2)}bp"
+            elif pnl_bp <= Decimal("-200.0"):
+                close_reason = "BASIS_STOP_200BP"
+            elif hold_hours >= 168.0:
+                close_reason = "BASIS_REBALANCE_7D"
         elif vec in ("HL_EXTREME_FUNDING_CARRY", "FUNDING_PERSISTENCE_CARRY"):
             if (pos.get("funding_rate_stale") or ann_rate_pct < Decimal("5.0")) and hold_hours >= 1.0:
                 close_reason = "FUNDING_NORMALIZED"
             elif pnl_bp <= Decimal("-250.0"):
                 close_reason = "STOP_LOSS_250BP"
+            elif hold_hours >= 168.0:
+                close_reason = "CARRY_REBALANCE_7D"
         elif vec in ("MOMENTUM_BREAKOUT", "LEAD_LAG_CATCHUP", "INTRADAY_BREADTH_THRUST"):
             if pnl_bp >= Decimal("400.0"):
                 close_reason = "TAKE_PROFIT_400BP"
@@ -1243,6 +1605,35 @@ def run_live_edge_book_tick(
                 close_reason = "RV_STOP_220BP"
             elif hold_hours >= 72.0:
                 close_reason = "RV_ROTATE_72H"
+        elif vec == "MACRO_GOLD_TREND":
+            if pnl_bp >= Decimal("250.0"):
+                close_reason = "MACRO_GOLD_TP_250BP"
+            elif pnl_bp <= Decimal("-200.0"):
+                close_reason = "MACRO_GOLD_STOP_200BP"
+            elif hold_hours >= 120.0:
+                close_reason = "MACRO_GOLD_REBALANCE_5D"
+        elif vec == "VOL_TAIL_OVERLAY":
+            if pnl_bp >= Decimal("250.0"):
+                close_reason = "VOL_TAIL_TP_250BP"
+            elif pnl_bp <= Decimal("-180.0"):
+                close_reason = "VOL_TAIL_STOP_180BP"
+            elif hold_hours >= 48.0:
+                close_reason = "VOL_TAIL_REBALANCE_48H"
+        elif vec == "POLYMARKET_EVENT_ALPHA":
+            if pnl_bp >= Decimal("350.0"):
+                close_reason = "POLY_EVENT_TP_350BP"
+            elif pnl_bp <= Decimal("-250.0"):
+                close_reason = "POLY_EVENT_STOP_250BP"
+            elif hold_hours >= 72.0:
+                close_reason = "POLY_EVENT_REBALANCE_72H"
+        elif vec == "BUBBLEMAP_CLUSTER_ALPHA":
+            bm_stop = Decimal("-1200.0") if venue_l == "solana" else Decimal("-250.0")
+            if pnl_bp >= Decimal("350.0"):
+                close_reason = "BUBLOO_TP_350BP"
+            elif pnl_bp <= bm_stop:
+                close_reason = "BUBLOO_HARD_STOP"
+            elif hold_hours >= 24.0:
+                close_reason = "BUBLOO_SCALP_TIMEOUT_24H"
         elif vec == "SHIZU_D1_WICK_CONT":
             if pnl_bp >= Decimal("400.0"):
                 close_reason = "SHIZU_WICK_TP_400BP"
@@ -1342,10 +1733,10 @@ def run_live_edge_book_tick(
         if str(p.get("vector") or "") == "CROSS_VENUE_FUNDING_ARB"
     }
     # Bug Fix A: prevent duplicate same-side single-leg directional stacking on the exact same coin
-    # (Dollar-neutral relative-value pair families like FACTOR_RV_DISPERSION & KALMAN_ECOSYSTEM_PAIRS stay unblocked.)
+    # (Dollar-neutral relative-value pair families FACTOR_RV_DISPERSION, KALMAN_ECOSYSTEM_PAIRS & VOL_DISPERSION_RV stay unblocked.)
     _DIR_FAMILIES = frozenset({
         "MOMENTUM_BREAKOUT", "LIQUIDATION_REBOUND",
-        "OI_CROWDING_SQUEEZE", "LEAD_LAG_CATCHUP", "SMC_LIQUIDITY_SWEEP", "VOL_DISPERSION_RV",
+        "OI_CROWDING_SQUEEZE", "LEAD_LAG_CATCHUP", "SMC_LIQUIDITY_SWEEP",
     })
     open_dir_coin_side = {
         (_norm_coin(p.get("symbol", "")), str(p.get("side") or "").lower())
@@ -1354,36 +1745,220 @@ def run_live_edge_book_tick(
     }
     gross_open = sum((_dec(p.get("notional_usd")) for p in open_positions), Decimal("0"))
     max_gross_usd = (STARTING_CAPITAL_USD * MAX_GROSS_LEVERAGE).quantize(Q2, rounding=ROUND_DOWN)
+    incumbent_max_gross_usd = (STARTING_CAPITAL_USD * INCUMBENT_MAX_GROSS_LEVERAGE).quantize(Q2, rounding=ROUND_DOWN)
+
+    # Track historical family visits (closed + currently open) for deterministic UCB unvisited exploration reservation
+    fam_visits: Dict[str, int] = {}
+    open_count_by_family: Dict[str, int] = {}
+    for _fv, _rec in family_closed_totals.items():
+        fam_visits[_fv] = int(_rec.get("closed_count") or 0)
+    for _p in open_positions:
+        _fv = str(_p.get("vector") or "")
+        fam_visits[_fv] = fam_visits.get(_fv, 0) + 1
+        open_count_by_family[_fv] = open_count_by_family.get(_fv, 0) + 1
 
     # Portfolio-wide Bubblemap Rug-Shield Veto set (blocks ALL longs on tokens flagged for active mint/freeze/cabal risk!)
     _bm_blk = edge_scan.get("bubblemap_alpha") if isinstance(edge_scan.get("bubblemap_alpha"), Mapping) else {}
     vetoed_long_coins = {str(c).upper() for c in (_bm_blk.get("vetoed_hl_symbols") or [])}
 
-    # Combine routed arb tickets + ALL non-arb, HyperEVM flash-arb, Shizu D1 daily gems & Bubblemap cluster alpha (20 families total!)
+    # Combine routed arb tickets + ALL non-arb, HyperEVM flash-arb, Shizu D1 daily gems & Bubblemap cluster alpha (22 families total!)
+    shizu_ohlc_src = daily_ohlc_by_coin if daily_ohlc_by_coin is not None else edge_scan.get("daily_ohlc_by_coin")
     tickets = (
         list(router_plan.get("tickets") or [])
         + _generate_multi_family_live_signals(marks, edge_scan, STARTING_CAPITAL_USD)
-        + _generate_shizu_daily_gem_signals(base, marks, STARTING_CAPITAL_USD, now)
+        + _generate_shizu_daily_gem_signals(
+            base,
+            marks,
+            STARTING_CAPITAL_USD,
+            now,
+            daily_ohlc_by_coin=shizu_ohlc_src if isinstance(shizu_ohlc_src, Mapping) else None,
+            fetch_live_candles=bool(fetch_live_prices and live_marks is None),
+        )
     )
 
-    # Pre-pair CROSS_VENUE_FUNDING_ARB tickets strictly as 1-long + 1-short hedged pairs across 2 distinct venues per coin
+    # Partition tickets cleanly into atomic settlements, XARB pairs, dollar-neutral 2-leg pairs, and single-leg tickets
+    atomic_tickets: List[Mapping[str, Any]] = []
     xarb_by_coin: Dict[str, List[Mapping[str, Any]]] = {}
-    non_xarb_tickets: List[Mapping[str, Any]] = []
+    dn_pairs_by_fam: Dict[str, Dict[str, List[Mapping[str, Any]]]] = {}
+    single_by_fam: Dict[str, List[Mapping[str, Any]]] = {}
+    candidate_order_fams: List[str] = []
     for t in tickets:
         if not isinstance(t, Mapping):
             continue
-        if str(t.get("vector") or "") == "CROSS_VENUE_FUNDING_ARB":
+        vec = str(t.get("vector") or "")
+        if not vec:
+            continue
+        if vec not in candidate_order_fams:
+            candidate_order_fams.append(vec)
+        if vec in ("HYPEREVM_ATOMIC_FLASH_ARB", "SOLANA_DEX_ATOMIC_ARB"):
+            atomic_tickets.append(t)
+        elif vec == "CROSS_VENUE_FUNDING_ARB":
             x_coin = _norm_coin(str(t.get("symbol") or ""))
             if x_coin:
                 xarb_by_coin.setdefault(x_coin, []).append(t)
+        elif vec in DOLLAR_NEUTRAL_PAIR_FAMILIES and t.get("pair_group"):
+            dn_pairs_by_fam.setdefault(vec, {}).setdefault(str(t.get("pair_group")), []).append(t)
         else:
-            non_xarb_tickets.append(t)
+            single_by_fam.setdefault(vec, []).append(t)
 
-    xarb_b_mult = bandit_scales.get("CROSS_VENUE_FUNDING_ARB", Decimal("1.00"))
-    for coin, c_tickets in xarb_by_coin.items():
+    exploration_entries_this_tick: List[str] = []
+
+    def _try_settle_atomic(t: Mapping[str, Any]) -> bool:
+        nonlocal realized_pnl, total_fees, fills_total, wins, losses, extracted_vault
+        nonlocal closed_trades, total_closed_trades_count
+        vec = str(t.get("vector") or "")
+        venue = str(t.get("venue") or "")
+        sym = str(t.get("symbol") or "").upper()
+        coin = _norm_coin(sym)
+        b_mult = bandit_scales.get(vec, Decimal("1.00"))
+        notional = (_dec(t.get("notional_usd")) * b_mult).quantize(Q2, rounding=ROUND_DOWN)
+        if notional < Decimal("10.00"):
+            return False
+
+        # Atomic HyperEVM 0-bp Morpho/V3 Flash-Arb settles in same block (reverts atomically if unprofitable!)
+        if vec == "HYPEREVM_ATOMIC_FLASH_ARB":
+            opp = t.get("mev_opp") if isinstance(t.get("mev_opp"), Mapping) else None
+            if opp is None or not opp.get("executable_now"):
+                return False
+            net_profit = _dec(opp.get("net_profit_usd")).quantize(Q2, rounding=ROUND_HALF_UP)
+            if net_profit < Decimal("0.50"):
+                return False
+            recent_same = any(
+                c.get("vector") == vec and _norm_coin(c.get("symbol", "")) == coin
+                and (_parse_iso(c.get("closed_utc")) is not None and (now - _parse_iso(c.get("closed_utc"))).total_seconds() < 3600)
+                for c in closed_trades[:25]
+            )
+            if recent_same:
+                return False
+            borrow_usd = _dec(opp.get("optimal_borrow_usd")).quantize(Q2, rounding=ROUND_HALF_UP)
+            fee_usd = (_dec(opp.get("gas_usd")) + _dec(opp.get("tip_usd"))).quantize(Q2, rounding=ROUND_HALF_UP)
+            gross_profit = (net_profit + fee_usd).quantize(Q2, rounding=ROUND_HALF_UP)
+            realized_pnl = (realized_pnl + gross_profit).quantize(Q2, rounding=ROUND_HALF_UP)
+            total_fees = (total_fees + fee_usd).quantize(Q2, rounding=ROUND_HALF_UP)
+            fills_total += 1
+            wins += 1
+            total_closed_trades_count += 1
+            extracted_vault = (extracted_vault + (net_profit * Decimal("0.30"))).quantize(Q2, rounding=ROUND_HALF_UP)
+            _record_family_realized(
+                family_closed_totals,
+                vec,
+                price_pnl=gross_profit,
+                funding_usd=Decimal("0.00"),
+                fees_paid=fee_usd,
+                net_pnl=net_profit,
+                is_partial=False,
+            )
+            rec = {
+                "position_id": str(opp.get("id") or f"hevm-{coin}-{now_iso}"),
+                "vector": vec,
+                "venue": "hyperevm",
+                "symbol": coin,
+                "side": "atomic_flashloan",
+                "notional_usd": format(borrow_usd, "f"),
+                "entry_fill_px": str(opp.get("buy_px") or "1.0"),
+                "exit_fill_px": str(opp.get("sell_px") or "1.0"),
+                "opened_utc": now_iso,
+                "closed_utc": now_iso,
+                "hold_hours": 0.0,
+                "price_pnl_usd": format(gross_profit, "f"),
+                "funding_earned_usd": "0.00",
+                "fees_paid_usd": format(fee_usd, "f"),
+                "net_pnl_usd": format(net_profit, "f"),
+                "exit_reason": f"ATOMIC_MORPHO_0BP_{opp.get('buy_dex')}_{opp.get('sell_dex')}_{opp.get('gross_spread_bp')}bp",
+                "is_partial_harvest": False,
+            }
+            closed_trades.insert(0, rec)
+            closed_trades = closed_trades[:120]
+            new_ledger_events.append({"event": "ATOMIC_FLASHLOAN_SETTLE", **rec})
+            if fam_visits.get(vec, 0) == 0 and vec not in exploration_entries_this_tick:
+                exploration_entries_this_tick.append(vec)
+            fam_visits[vec] = fam_visits.get(vec, 0) + 1
+            return True
+
+        # Atomic Solana DEX arb settles immediately within the same block (atomic bundle) — record exact atomic trade
+        if vec == "SOLANA_DEX_ATOMIC_ARB":
+            sol_match = next(
+                (x for x in (edge_scan.get("solana_dex_arbs") or []) if isinstance(x, Mapping) and str(x.get("symbol") or "").upper() == coin),
+                None,
+            )
+            if sol_match is None:
+                return False
+            gross_bp = _dec(sol_match.get("spread_bp"))
+            hurdle_bp = Decimal("18.0")
+            if gross_bp <= hurdle_bp:
+                return False
+            recent_same = any(
+                c.get("vector") == vec and _norm_coin(c.get("symbol", "")) == coin
+                and (_parse_iso(c.get("closed_utc")) is not None and (now - _parse_iso(c.get("closed_utc"))).total_seconds() < 3600)
+                for c in closed_trades[:20]
+            )
+            if recent_same:
+                return False
+            gross_profit = (notional * gross_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
+            atomic_fee = (notional * hurdle_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
+            net_profit = (gross_profit - atomic_fee).quantize(Q2, rounding=ROUND_HALF_UP)
+            realized_pnl = (realized_pnl + gross_profit).quantize(Q2, rounding=ROUND_HALF_UP)
+            total_fees = (total_fees + atomic_fee).quantize(Q2, rounding=ROUND_HALF_UP)
+            fills_total += 1
+            total_closed_trades_count += 1
+            if net_profit >= 0:
+                wins += 1
+            else:
+                losses += 1
+            _record_family_realized(
+                family_closed_totals,
+                vec,
+                price_pnl=gross_profit,
+                funding_usd=Decimal("0.00"),
+                fees_paid=atomic_fee,
+                net_pnl=net_profit,
+                is_partial=False,
+            )
+            rec = {
+                "position_id": str(t.get("client_id") or f"sol-{coin}-{now_iso}"),
+                "vector": vec,
+                "venue": venue,
+                "symbol": coin,
+                "side": "atomic_split",
+                "notional_usd": format(notional, "f"),
+                "entry_fill_px": str(sol_match.get("buy_px") or "1.0"),
+                "exit_fill_px": str(sol_match.get("sell_px") or "1.0"),
+                "opened_utc": now_iso,
+                "closed_utc": now_iso,
+                "hold_hours": 0.0,
+                "price_pnl_usd": format(gross_profit, "f"),
+                "funding_earned_usd": "0.00",
+                "fees_paid_usd": format(atomic_fee, "f"),
+                "net_pnl_usd": format(net_profit, "f"),
+                "exit_reason": f"ATOMIC_JITO_SETTLED_{gross_bp.quantize(Q2)}bp",
+                "is_partial_harvest": False,
+            }
+            closed_trades.insert(0, rec)
+            closed_trades = closed_trades[:120]
+            new_ledger_events.append({"event": "ATOMIC_SETTLE", **rec})
+            if fam_visits.get(vec, 0) == 0 and vec not in exploration_entries_this_tick:
+                exploration_entries_this_tick.append(vec)
+            fam_visits[vec] = fam_visits.get(vec, 0) + 1
+            return True
+        return False
+
+    def _try_open_xarb_pair(
+        coin: str,
+        c_tickets: Sequence[Mapping[str, Any]],
+        *,
+        pos_cap: int,
+        gross_cap: Decimal,
+        allow_scale_down: bool,
+        enforce_family_cap: bool,
+    ) -> bool:
+        nonlocal total_fees, fills_total, gross_open
         if coin in open_xarb_coins or coin in vetoed_long_coins:
-            continue
-        # Find the first valid 1-long + 1-short opposite-side pair across 2 distinct venues
+            return False
+        if enforce_family_cap and (open_count_by_family.get("CROSS_VENUE_FUNDING_ARB", 0) + 2) > MAX_POSITIONS_PER_INCUMBENT_FAMILY:
+            return False
+        xarb_b_mult = bandit_scales.get("CROSS_VENUE_FUNDING_ARB", Decimal("1.00"))
+        if xarb_b_mult <= Decimal("0"):
+            return False
         chosen_pair: Optional[Tuple[Mapping[str, Any], Mapping[str, Any]]] = None
         for i, ta in enumerate(c_tickets):
             va = str(ta.get("venue") or "").strip().lower()
@@ -1400,15 +1975,23 @@ def run_live_edge_book_tick(
             if chosen_pair is not None:
                 break
         if chosen_pair is None:
-            continue
+            return False
 
         ta, tb = chosen_pair
         na = (_dec(ta.get("notional_usd")) * xarb_b_mult).quantize(Q2, rounding=ROUND_DOWN)
         nb = (_dec(tb.get("notional_usd")) * xarb_b_mult).quantize(Q2, rounding=ROUND_DOWN)
         if na < Decimal("10.00") or nb < Decimal("10.00"):
-            continue
-        if (len(open_positions) + 2) > MAX_OPEN_POSITIONS or (gross_open + na + nb) > max_gross_usd:
-            continue
+            return False
+        if (len(open_positions) + 2) > pos_cap:
+            return False
+        if (gross_open + na + nb) > gross_cap:
+            if not allow_scale_down:
+                return False
+            avail_each = ((gross_cap - gross_open) / Decimal("2")).quantize(Q2, rounding=ROUND_DOWN)
+            if avail_each < Decimal("10.00"):
+                return False
+            na = min(na, avail_each)
+            nb = min(nb, avail_each)
 
         va = str(ta.get("venue") or "").strip().lower()
         vb = str(tb.get("venue") or "").strip().lower()
@@ -1416,25 +1999,19 @@ def run_live_edge_book_tick(
         xkey = f"{coin}:{ext_v.upper()}"
         signed_spread = xarb_signed_map.get(xkey, Decimal("0.00"))
 
-        # Validate live mark availability for both legs before committing either leg
         leg_specs: List[Tuple[Mapping[str, Any], Decimal, Decimal, Decimal, bool]] = []
-        valid_both = True
         for leg_t, leg_n in ((ta, na), (tb, nb)):
             lv = str(leg_t.get("venue") or "").strip().lower()
             ls = str(leg_t.get("side") or "").strip().lower()
             px_override = _dec(leg_t.get("live_px_override"))
             lm, lo, l_has_basis = _venue_mark_and_oracle(marks, xarb_ext_px, lv, coin, px_override)
             if lm <= 0:
-                valid_both = False
-                break
+                return False
             half_spread_frac = Decimal("0.0002")
             l_fill = (lm * (Decimal("1") + half_spread_frac if ls == "long" else Decimal("1") - half_spread_frac)).quantize(Q6, rounding=ROUND_HALF_EVEN)
             if l_fill <= 0:
-                valid_both = False
-                break
+                return False
             leg_specs.append((leg_t, leg_n, lm, lo, l_has_basis))
-        if not valid_both or len(leg_specs) != 2:
-            continue
 
         pair_id = f"xarb-{coin}-{ext_v}-{fills_total + 1}"
         for leg_t, leg_n, lm, lo, l_has_basis in leg_specs:
@@ -1484,177 +2061,68 @@ def run_live_edge_book_tick(
             open_positions.append(pos_rec)
             open_keys.add(("CROSS_VENUE_FUNDING_ARB", lv, coin))
             gross_open += leg_n
+            open_count_by_family["CROSS_VENUE_FUNDING_ARB"] = open_count_by_family.get("CROSS_VENUE_FUNDING_ARB", 0) + 1
             new_ledger_events.append({"event": "OPEN", **pos_rec})
         open_xarb_coins.add(coin)
+        fam_visits["CROSS_VENUE_FUNDING_ARB"] = fam_visits.get("CROSS_VENUE_FUNDING_ARB", 0) + 2
+        return True
 
-    for t in non_xarb_tickets:
+    def _try_open_single(
+        t: Mapping[str, Any],
+        *,
+        pos_cap: int,
+        gross_cap: Decimal,
+        allow_scale_down: bool,
+        enforce_family_cap: bool,
+    ) -> bool:
+        nonlocal total_fees, fills_total, gross_open
         vec = str(t.get("vector") or "")
         venue = str(t.get("venue") or "")
         sym = str(t.get("symbol") or "").upper()
         coin = _norm_coin(sym)
         side = str(t.get("side") or "long").lower()
         if side == "long" and coin in vetoed_long_coins:
-            continue
+            return False
+        if enforce_family_cap and open_count_by_family.get(vec, 0) >= MAX_POSITIONS_PER_INCUMBENT_FAMILY:
+            return False
         b_mult = bandit_scales.get(vec, Decimal("1.00"))
         notional = (_dec(t.get("notional_usd")) * b_mult).quantize(Q2, rounding=ROUND_DOWN)
         cost_bp = _dec(t.get("est_one_way_cost_bp"), Decimal("6.5"))
         if notional < Decimal("10.00"):
-            continue
-
-        # Atomic HyperEVM 0-bp Morpho/V3 Flash-Arb settles in same block (reverts atomically if unprofitable!)
-        if vec == "HYPEREVM_ATOMIC_FLASH_ARB":
-            opp = t.get("mev_opp") if isinstance(t.get("mev_opp"), Mapping) else None
-            if opp is None or not opp.get("executable_now"):
-                continue
-            net_profit = _dec(opp.get("net_profit_usd")).quantize(Q2, rounding=ROUND_HALF_UP)
-            if net_profit < Decimal("0.50"):
-                continue
-            recent_same = any(
-                c.get("vector") == vec and _norm_coin(c.get("symbol", "")) == coin
-                and (_parse_iso(c.get("closed_utc")) is not None and (now - _parse_iso(c.get("closed_utc"))).total_seconds() < 3600)
-                for c in closed_trades[:25]
-            )
-            if recent_same:
-                continue
-            borrow_usd = _dec(opp.get("optimal_borrow_usd")).quantize(Q2, rounding=ROUND_HALF_UP)
-            fee_usd = (_dec(opp.get("gas_usd")) + _dec(opp.get("tip_usd"))).quantize(Q2, rounding=ROUND_HALF_UP)
-            gross_profit = (net_profit + fee_usd).quantize(Q2, rounding=ROUND_HALF_UP)
-            realized_pnl = (realized_pnl + gross_profit).quantize(Q2, rounding=ROUND_HALF_UP)
-            total_fees = (total_fees + fee_usd).quantize(Q2, rounding=ROUND_HALF_UP)
-            fills_total += 1
-            wins += 1
-            total_closed_trades_count += 1
-            extracted_vault = (extracted_vault + (net_profit * Decimal("0.30"))).quantize(Q2, rounding=ROUND_HALF_UP)
-            _record_family_realized(
-                family_closed_totals,
-                vec,
-                price_pnl=gross_profit,
-                funding_usd=Decimal("0.00"),
-                fees_paid=fee_usd,
-                net_pnl=net_profit,
-                is_partial=False,
-            )
-            rec = {
-                "position_id": str(opp.get("id") or f"hevm-{coin}-{now_iso}"),
-                "vector": vec,
-                "venue": "hyperevm",
-                "symbol": coin,
-                "side": "atomic_flashloan",
-                "notional_usd": format(borrow_usd, "f"),
-                "entry_fill_px": str(opp.get("buy_px") or "1.0"),
-                "exit_fill_px": str(opp.get("sell_px") or "1.0"),
-                "opened_utc": now_iso,
-                "closed_utc": now_iso,
-                "hold_hours": 0.0,
-                "price_pnl_usd": format(gross_profit, "f"),
-                "funding_earned_usd": "0.00",
-                "fees_paid_usd": format(fee_usd, "f"),
-                "net_pnl_usd": format(net_profit, "f"),
-                "exit_reason": f"ATOMIC_MORPHO_0BP_{opp.get('buy_dex')}_{opp.get('sell_dex')}_{opp.get('gross_spread_bp')}bp",
-                "is_partial_harvest": False,
-            }
-            closed_trades.insert(0, rec)
-            closed_trades = closed_trades[:120]
-            new_ledger_events.append({"event": "ATOMIC_FLASHLOAN_SETTLE", **rec})
-            continue
-
-        # Atomic Solana DEX arb settles immediately within the same block (atomic bundle) — record exact atomic trade
-        if vec == "SOLANA_DEX_ATOMIC_ARB":
-            # Parse spread bp from live scan
-            sol_match = next(
-                (x for x in (edge_scan.get("solana_dex_arbs") or []) if isinstance(x, Mapping) and str(x.get("symbol") or "").upper() == coin),
-                None,
-            )
-            if sol_match is None:
-                continue
-            gross_bp = _dec(sol_match.get("spread_bp"))
-            # Conservative atomic hurdle: 18 bp DEX swap fees + Jito tip + slippage (only fires if positive net!)
-            hurdle_bp = Decimal("18.0")
-            if gross_bp <= hurdle_bp:
-                continue
-            # Only record once per hour per coin so repeated ticks don't double-count the same static pool snapshot
-            recent_same = any(
-                c.get("vector") == vec and _norm_coin(c.get("symbol", "")) == coin
-                and (_parse_iso(c.get("closed_utc")) is not None and (now - _parse_iso(c.get("closed_utc"))).total_seconds() < 3600)
-                for c in closed_trades[:20]
-            )
-            if recent_same:
-                continue
-            gross_profit = (notional * gross_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
-            atomic_fee = (notional * hurdle_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
-            net_profit = (gross_profit - atomic_fee).quantize(Q2, rounding=ROUND_HALF_UP)
-            realized_pnl = (realized_pnl + gross_profit).quantize(Q2, rounding=ROUND_HALF_UP)
-            total_fees = (total_fees + atomic_fee).quantize(Q2, rounding=ROUND_HALF_UP)
-            fills_total += 1
-            total_closed_trades_count += 1
-            if net_profit >= 0:
-                wins += 1
-            else:
-                losses += 1
-            _record_family_realized(
-                family_closed_totals,
-                vec,
-                price_pnl=gross_profit,
-                funding_usd=Decimal("0.00"),
-                fees_paid=atomic_fee,
-                net_pnl=net_profit,
-                is_partial=False,
-            )
-            rec = {
-                "position_id": str(t.get("client_id") or f"sol-{coin}-{now_iso}"),
-                "vector": vec,
-                "venue": venue,
-                "symbol": coin,
-                "side": "atomic_split",
-                "notional_usd": format(notional, "f"),
-                "entry_fill_px": str(sol_match.get("buy_px") or "1.0"),
-                "exit_fill_px": str(sol_match.get("sell_px") or "1.0"),
-                "opened_utc": now_iso,
-                "closed_utc": now_iso,
-                "hold_hours": 0.0,
-                "price_pnl_usd": format(gross_profit, "f"),
-                "funding_earned_usd": "0.00",
-                "fees_paid_usd": format(atomic_fee, "f"),
-                "net_pnl_usd": format(net_profit, "f"),
-                "exit_reason": f"ATOMIC_JITO_SETTLED_{gross_bp.quantize(Q2)}bp",
-                "is_partial_harvest": False,
-            }
-            closed_trades.insert(0, rec)
-            closed_trades = closed_trades[:120]
-            new_ledger_events.append({"event": "ATOMIC_SETTLE", **rec})
-            continue
-
-        # Standard directional / hedged carry / basis open positions
-        if len(open_positions) >= MAX_OPEN_POSITIONS or (gross_open + notional) > max_gross_usd:
-            continue
+            return False
+        if len(open_positions) >= pos_cap:
+            return False
+        if (gross_open + notional) > gross_cap:
+            if not allow_scale_down:
+                return False
+            avail = (gross_cap - gross_open).quantize(Q2, rounding=ROUND_DOWN)
+            if avail < Decimal("10.00"):
+                return False
+            notional = min(notional, avail)
         okey = (vec, venue, coin)
         if okey in open_keys:
-            continue
+            return False
         if vec in _DIR_FAMILIES and (coin, side) in open_dir_coin_side:
-            continue
+            return False
         mrec = marks.get(coin)
         px_override = _dec(t.get("live_px_override"))
         mid_px, ora_px, has_own_basis = _venue_mark_and_oracle(marks, xarb_ext_px, venue, coin, px_override)
-        # Skip opening if we have no real observed live price (never invent fake prices!)
         if mid_px <= 0:
-            continue
-
-        # Apply realistic no-mid-fill half-spread adverse slippage on entry fill price
-        half_spread_frac = Decimal("0.0002")  # 2 bp half-spread
+            return False
+        half_spread_frac = Decimal("0.0002")
         fill_px = (mid_px * (Decimal("1") + half_spread_frac if side == "long" else Decimal("1") - half_spread_frac)).quantize(Q6, rounding=ROUND_HALF_EVEN)
         if fill_px <= 0:
-            continue
+            return False
         qty = (notional / fill_px).quantize(Q6, rounding=ROUND_DOWN)
+        if qty <= 0:
+            return False
         entry_fee = (notional * cost_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
         total_fees = (total_fees + entry_fee).quantize(Q2, rounding=ROUND_HALF_UP)
         fills_total += 1
-
-        # Determine initial live funding rate for this position (strictly signed)
         init_ann = Decimal("0.00")
         if vec in ("HL_EXTREME_FUNDING_CARRY", "FUNDING_PERSISTENCE_CARRY") and mrec is not None:
             hl_f = mrec.get("funding_ann_pct", Decimal("0"))
             init_ann = hl_f if side == "short" else (-hl_f)
-
         entry_basis_bp = (
             ((mid_px - ora_px) / ora_px * Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_EVEN)
             if (has_own_basis and ora_px > 0)
@@ -1689,7 +2157,186 @@ def run_live_edge_book_tick(
         if vec in _DIR_FAMILIES:
             open_dir_coin_side.add((coin, side))
         gross_open += notional
+        open_count_by_family[vec] = open_count_by_family.get(vec, 0) + 1
+        fam_visits[vec] = fam_visits.get(vec, 0) + 1
         new_ledger_events.append({"event": "OPEN", **pos_rec})
+        return True
+
+    def _try_open_dn_pair(
+        vec: str,
+        pair_legs: Sequence[Mapping[str, Any]],
+        *,
+        pos_cap: int,
+        gross_cap: Decimal,
+        allow_scale_down: bool,
+        enforce_family_cap: bool,
+    ) -> bool:
+        nonlocal total_fees, fills_total, gross_open
+        if len(pair_legs) != 2:
+            return False
+        if enforce_family_cap and (open_count_by_family.get(vec, 0) + 2) > MAX_POSITIONS_PER_INCUMBENT_FAMILY:
+            return False
+        b_mult = bandit_scales.get(vec, Decimal("1.00"))
+        if b_mult <= Decimal("0"):
+            return False
+        if (len(open_positions) + 2) > pos_cap:
+            return False
+        ta, tb = pair_legs[0], pair_legs[1]
+        na = (_dec(ta.get("notional_usd")) * b_mult).quantize(Q2, rounding=ROUND_DOWN)
+        nb = (_dec(tb.get("notional_usd")) * b_mult).quantize(Q2, rounding=ROUND_DOWN)
+        if na < Decimal("10.00") or nb < Decimal("10.00"):
+            return False
+        if (gross_open + na + nb) > gross_cap:
+            if not allow_scale_down:
+                return False
+            avail_each = ((gross_cap - gross_open) / Decimal("2")).quantize(Q2, rounding=ROUND_DOWN)
+            if avail_each < Decimal("10.00"):
+                return False
+            na = min(na, avail_each)
+            nb = min(nb, avail_each)
+
+        prepped: List[Tuple[Mapping[str, Any], str, str, str, str, Decimal, Decimal, Decimal, bool]] = []
+        seen_okeys: set[Tuple[str, str, str]] = set()
+        for leg_t, leg_n in ((ta, na), (tb, nb)):
+            lv = str(leg_t.get("venue") or "")
+            lsym = str(leg_t.get("symbol") or "").upper()
+            lcoin = _norm_coin(lsym)
+            lside = str(leg_t.get("side") or "long").lower()
+            if lside == "long" and lcoin in vetoed_long_coins:
+                return False
+            okey = (vec, lv, lcoin)
+            if okey in open_keys or okey in seen_okeys:
+                return False
+            seen_okeys.add(okey)
+            px_override = _dec(leg_t.get("live_px_override"))
+            lm, lo, l_has_basis = _venue_mark_and_oracle(marks, xarb_ext_px, lv, lcoin, px_override)
+            if lm <= 0:
+                return False
+            half_spread_frac = Decimal("0.0002")
+            l_fill = (lm * (Decimal("1") + half_spread_frac if lside == "long" else Decimal("1") - half_spread_frac)).quantize(Q6, rounding=ROUND_HALF_EVEN)
+            if l_fill <= 0 or (leg_n / l_fill).quantize(Q6, rounding=ROUND_DOWN) <= 0:
+                return False
+            prepped.append((leg_t, lv, lsym, lcoin, lside, leg_n, lm, lo, l_has_basis))
+
+        pg_id = str(ta.get("pair_group") or f"dn-{vec}-{fills_total + 1}")
+        for leg_t, lv, lsym, lcoin, lside, leg_n, lm, lo, l_has_basis in prepped:
+            cost_bp = _dec(leg_t.get("est_one_way_cost_bp"), Decimal("6.5"))
+            half_spread_frac = Decimal("0.0002")
+            l_fill = (lm * (Decimal("1") + half_spread_frac if lside == "long" else Decimal("1") - half_spread_frac)).quantize(Q6, rounding=ROUND_HALF_EVEN)
+            l_qty = (leg_n / l_fill).quantize(Q6, rounding=ROUND_DOWN)
+            l_entry_fee = (leg_n * cost_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
+            total_fees = (total_fees + l_entry_fee).quantize(Q2, rounding=ROUND_HALF_UP)
+            fills_total += 1
+            entry_basis_bp = (
+                ((lm - lo) / lo * Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_EVEN)
+                if (l_has_basis and lo > 0)
+                else Decimal("0.00")
+            )
+            pos_rec = {
+                "position_id": str(leg_t.get("client_id") or f"pos-{lv}-{lcoin}-{fills_total}"),
+                "pair_id": pg_id,
+                "vector": vec,
+                "venue": lv,
+                "symbol": lsym,
+                "coin": lcoin,
+                "side": lside,
+                "notional_usd": format(leg_n, "f"),
+                "qty": format(l_qty, "f"),
+                "entry_fill_px": format(l_fill, "f"),
+                "mark_px": format(lm, "f"),
+                "entry_basis_bp": format(entry_basis_bp, "f"),
+                "one_way_cost_bp": float(cost_bp),
+                "entry_fee_usd": format(l_entry_fee, "f"),
+                "funding_earned_usd": "0.00",
+                "unrealized_pnl_usd": "0.00",
+                "total_pos_pnl_usd": format((-l_entry_fee).quantize(Q2), "f"),
+                "live_funding_ann_pct": 0.0,
+                "xarb_key": "",
+                "expected_edge": str(leg_t.get("expected_edge") or ""),
+                "opened_utc": now_iso,
+                "hold_hours": 0.0,
+                "execution_mode": EXECUTION_MODE,
+            }
+            open_positions.append(pos_rec)
+            open_keys.add((vec, lv, lcoin))
+            gross_open += leg_n
+            open_count_by_family[vec] = open_count_by_family.get(vec, 0) + 1
+            new_ledger_events.append({"event": "OPEN", **pos_rec})
+        fam_visits[vec] = fam_visits.get(vec, 0) + 2
+        return True
+
+    # Phase 0: Same-block atomic settlements (zero open slots or balance-sheet gross consumed)
+    for t in atomic_tickets:
+        _try_settle_atomic(t)
+
+    # Phase 1: Deterministic UCB Exploration Priority — every unvisited family (0 closed & 0 open, non-bleeder)
+    # gets FIRST access to reserved exploration slots & gross budget so incumbents can never starve them!
+    ordered_fams = list(CATALOGUED_22_FAMILIES) + sorted(f for f in candidate_order_fams if f not in CATALOGUED_22_FAMILIES)
+    unvisited_with_cands: List[Tuple[str, Decimal]] = []
+    for fam in ordered_fams:
+        if fam_visits.get(fam, 0) > 0:
+            continue
+        b_mult = bandit_scales.get(fam, Decimal("1.00"))
+        if b_mult <= Decimal("0"):
+            continue
+        est_need = Decimal("0")
+        if fam == "CROSS_VENUE_FUNDING_ARB" and xarb_by_coin:
+            first_c = next(iter(xarb_by_coin.values()))
+            est_need = sum((_dec(t.get("notional_usd")) * b_mult for t in first_c[:2]), Decimal("0"))
+        elif fam in dn_pairs_by_fam and dn_pairs_by_fam[fam]:
+            first_legs = next(iter(dn_pairs_by_fam[fam].values()))
+            est_need = sum((_dec(t.get("notional_usd")) * b_mult for t in first_legs[:2]), Decimal("0"))
+        elif fam in single_by_fam and single_by_fam[fam]:
+            est_need = _dec(single_by_fam[fam][0].get("notional_usd")) * b_mult
+        if est_need > Decimal("0"):
+            unvisited_with_cands.append((fam, est_need.quantize(Q2, rounding=ROUND_DOWN)))
+
+    for idx_u, (fam, _est_need) in enumerate(unvisited_with_cands):
+        rem_fams = len(unvisited_with_cands) - idx_u
+        rem_gross = max(Decimal("0.00"), max_gross_usd - gross_open)
+        rem_total_need = sum((need for _, need in unvisited_with_cands[idx_u:]), Decimal("0.00"))
+        if rem_total_need <= rem_gross:
+            fam_gross_cap = max_gross_usd
+        else:
+            fair_share = (rem_gross / Decimal(max(1, rem_fams))).quantize(Q2, rounding=ROUND_DOWN)
+            fam_gross_cap = min(max_gross_usd, (gross_open + max(Decimal("50.00"), fair_share)).quantize(Q2))
+        entered = False
+        if fam == "CROSS_VENUE_FUNDING_ARB":
+            for x_coin, c_tks in xarb_by_coin.items():
+                if _try_open_xarb_pair(x_coin, c_tks, pos_cap=MAX_OPEN_POSITIONS, gross_cap=fam_gross_cap, allow_scale_down=True, enforce_family_cap=False):
+                    entered = True
+                    break
+        elif fam in dn_pairs_by_fam:
+            for _pg, legs in dn_pairs_by_fam[fam].items():
+                if _try_open_dn_pair(fam, legs, pos_cap=MAX_OPEN_POSITIONS, gross_cap=fam_gross_cap, allow_scale_down=True, enforce_family_cap=False):
+                    entered = True
+                    break
+        if not entered and fam in single_by_fam:
+            for tk in single_by_fam[fam]:
+                if _try_open_single(tk, pos_cap=MAX_OPEN_POSITIONS, gross_cap=fam_gross_cap, allow_scale_down=True, enforce_family_cap=False):
+                    entered = True
+                    break
+        if entered and fam not in exploration_entries_this_tick:
+            exploration_entries_this_tick.append(fam)
+
+    # Phase 2: Incumbent & secondary fills (reserve exploration headroom whenever any catalogued family remains unvisited)
+    has_unvisited_catalog = any(
+        fam_visits.get(f, 0) == 0 and bandit_scales.get(f, Decimal("1.00")) > Decimal("0")
+        for f in CATALOGUED_22_FAMILIES
+    )
+    inc_pos_cap = INCUMBENT_MAX_OPEN_POSITIONS if has_unvisited_catalog else MAX_OPEN_POSITIONS
+    inc_gross_cap = incumbent_max_gross_usd if has_unvisited_catalog else max_gross_usd
+
+    for x_coin, c_tks in xarb_by_coin.items():
+        _try_open_xarb_pair(x_coin, c_tks, pos_cap=inc_pos_cap, gross_cap=inc_gross_cap, allow_scale_down=False, enforce_family_cap=True)
+
+    for fam, pg_map in dn_pairs_by_fam.items():
+        for _pg, legs in pg_map.items():
+            _try_open_dn_pair(fam, legs, pos_cap=inc_pos_cap, gross_cap=inc_gross_cap, allow_scale_down=False, enforce_family_cap=True)
+
+    for fam in candidate_order_fams:
+        for tk in single_by_fam.get(fam, ()):
+            _try_open_single(tk, pos_cap=inc_pos_cap, gross_cap=inc_gross_cap, allow_scale_down=False, enforce_family_cap=True)
 
     # ------------------------------------------------------------------ 3. Exact Decimal Conservation Accounting ($0.00 residual)
     unrealized_pnl = sum((_dec(p.get("unrealized_pnl_usd")) for p in open_positions), Decimal("0")).quantize(Q2, rounding=ROUND_HALF_UP)
@@ -1746,6 +2393,17 @@ def run_live_edge_book_tick(
             "promotion_status": promo,
         })
 
+    visited_catalog = [f for f in CATALOGUED_22_FAMILIES if fam_visits.get(f, 0) > 0]
+    unvisited_catalog = [f for f in CATALOGUED_22_FAMILIES if fam_visits.get(f, 0) == 0]
+    families_coverage = {
+        "catalogued_total": len(CATALOGUED_22_FAMILIES),
+        "visited_count": len(visited_catalog),
+        "unvisited_count": len(unvisited_catalog),
+        "unvisited_families": unvisited_catalog,
+        "exploration_entries_this_tick": exploration_entries_this_tick,
+        "exploration_reserve_active": bool(unvisited_catalog),
+    }
+
     out: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "execution_mode": EXECUTION_MODE,
@@ -1767,6 +2425,7 @@ def run_live_edge_book_tick(
         "gross_notional_usd": format(gross_open, "f"),
         "gross_leverage": round(float(gross_open / nav_usd), 2) if nav_usd > 0 else 0.0,
         "active_families_count": len(by_family),
+        "families_coverage": families_coverage,
         "open_positions_count": len(open_positions),
         "closed_trades_count": total_closed_trades_count,
         "total_closed_trades_count": total_closed_trades_count,
