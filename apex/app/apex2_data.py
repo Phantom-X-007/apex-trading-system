@@ -25,9 +25,14 @@ import threading
 import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+from .w50_truth_patches import (
+    coerce_flashloan_mev_suite_shape,
+    read_active_testnet_runner,
+)
 
 LIQ = Path("state/mainnet/liq_watch.json")
 SHADOW = Path("state/fund/hl_shadow")
@@ -1437,133 +1442,19 @@ def _unavailable_flashloan_suite(status: str = "UNAVAILABLE") -> Dict[str, Any]:
 
 
 def _normalize_flashloan_mev_suite(raw: Any, *, source: str) -> Dict[str, Any]:
-    """Strictly validate & normalize 6-Vector Flashloan & MEV + 8-Gate Safety Verifier payload."""
-    if not isinstance(raw, dict):
-        return _unavailable_flashloan_suite("INVALID_PAYLOAD")
-    if raw.get("live_order_capable") is not False or raw.get("live_execution_enabled") is True:
-        return _unavailable_flashloan_suite("FAIL_CLOSED_LIVE_FLAG")
-    if raw.get("is_live_data") is True or raw.get("live_claims") is True:
-        return _unavailable_flashloan_suite("FAIL_CLOSED_PROVENANCE")
-    try:
-        json.dumps(raw, allow_nan=False)
-    except (TypeError, ValueError):
-        return _unavailable_flashloan_suite("FAIL_CLOSED_NONFINITE")
+    """Strictly validate & normalize 6-Vector Flashloan & MEV + 8-Gate Safety Verifier payload.
 
-    vecs_in = raw.get("vectors") if isinstance(raw.get("vectors"), list) else []
-    vecs_out: List[Dict[str, Any]] = []
-    for v in vecs_in[:16]:
-        if not isinstance(v, dict):
-            continue
-        vid = _v20_sval(v.get("vector_id") or v.get("vector"), 64)
-        if not vid:
-            continue
-        romc_pct = _v20_fnum(v.get("annualized_romc_pct"), 1, 1e9)
-        if romc_pct is None:
-            romc_raw = _v20_fnum(v.get("annualized_romc"), 4, 1e7)
-            romc_pct = round(romc_raw * 100.0, 1) if romc_raw is not None else None
-        vecs_out.append({
-            "vector_id": vid,
-            "label": _v20_sval(v.get("label"), 96) or _FLASH_VECTOR_LABELS.get(vid, vid),
-            "opportunity_id": _v20_sval(v.get("opportunity_id"), 96) or vid,
-            "chain": _v20_sval(v.get("chain"), 48) or "ethereum",
-            "provider": _v20_sval(v.get("provider") or v.get("provider_name"), 48) or "balancer_v3",
-            "provider_fee_bp": _v20_fnum(v.get("provider_fee_bp"), 2, 1e4),
-            "flashloan_notional_usd": _v20_fnum(v.get("flashloan_notional_usd"), 2, 1e12),
-            "posted_margin_usd": _v20_fnum(v.get("posted_margin_usd") if v.get("posted_margin_usd") is not None else v.get("required_margin_usd"), 2, 1e12),
-            "expected_net_profit_usd": _v20_fnum(v.get("expected_net_profit_usd"), 2, 1e12),
-            "daily_expected_net_profit_usd": _v20_fnum(v.get("daily_expected_net_profit_usd"), 2, 1e12),
-            "annualized_romc_pct": romc_pct,
-            "channel": _v20_sval(v.get("channel"), 48) or "PRIVATE_BUNDLE",
-            "executable": v.get("executable") is True,
-            "allocated": v.get("allocated") is True,
-        })
-
-    sv_in = raw.get("safety_verifier") if isinstance(raw.get("safety_verifier"), dict) else {}
-    gates_in = sv_in.get("gates") if isinstance(sv_in.get("gates"), list) else []
-    gates_out: List[Dict[str, Any]] = []
-    for g in gates_in[:16]:
-        if not isinstance(g, dict):
-            continue
-        gnum = _v20_inum(g.get("gate_number"))
-        gname = _v20_sval(g.get("gate_name"), 80)
-        gst = _v20_sval(g.get("status"), 24)
-        if gnum is None or not gname or not gst:
-            continue
-        gates_out.append({
-            "gate_number": gnum,
-            "gate_name": gname,
-            "status": gst,
-            "summary": _v20_sval(g.get("summary"), 220) or "",
-            "blocker_codes": [str(x)[:64] for x in (g.get("blocker_codes") or []) if isinstance(x, str)][:8],
-            "warning_codes": [str(x)[:64] for x in (g.get("warning_codes") or []) if isinstance(x, str)][:8],
-        })
-
-    if not vecs_out and not gates_out:
-        return _unavailable_flashloan_suite("EMPTY_SUITE")
-
-    alloc_in = raw.get("allocator_summary") if isinstance(raw.get("allocator_summary"), dict) else {}
-    alloc_out = {
-        "total_candidates": _v20_inum(alloc_in.get("total_candidates")) or len(vecs_out),
-        "executable_count": _v20_inum(alloc_in.get("executable_count")) if alloc_in.get("executable_count") is not None else sum(1 for x in vecs_out if x["executable"]),
-        "allocated_count": _v20_inum(alloc_in.get("allocated_count")) if alloc_in.get("allocated_count") is not None else sum(1 for x in vecs_out if x["allocated"]),
-        "total_expected_net_profit_usd": _v20_fnum(alloc_in.get("total_expected_net_profit_usd"), 2, 1e12),
-        "total_daily_expected_net_profit_usd": _v20_fnum(alloc_in.get("total_daily_expected_net_profit_usd"), 2, 1e12),
-        "total_flashloan_notional_usd": _v20_fnum(alloc_in.get("total_flashloan_notional_usd"), 2, 1e12),
-        "total_margin_allocated_usd": _v20_fnum(alloc_in.get("total_margin_allocated_usd"), 2, 1e12),
-        "total_gas_allocated_usd": _v20_fnum(alloc_in.get("total_gas_allocated_usd"), 2, 1e12),
-        "portfolio_capital_velocity_multiplier": _v20_fnum(alloc_in.get("portfolio_capital_velocity_multiplier"), 2, 1e6),
-    }
-
-    gates_passed = _v20_inum(sv_in.get("gates_passed"))
-    if gates_passed is None:
-        gates_passed = sum(1 for g in gates_out if g["status"] == "PASS")
-    gates_blocked = _v20_inum(sv_in.get("gates_blocked"))
-    if gates_blocked is None:
-        gates_blocked = sum(1 for g in gates_out if g["status"] == "BLOCK")
-    gates_warned = _v20_inum(sv_in.get("gates_warned"))
-    if gates_warned is None:
-        gates_warned = sum(1 for g in gates_out if g["status"] == "WARN")
-
-    sv_out = {
-        "verifier_mode": "DRY_RUN_VERIFIER_ONLY",
-        "bundle_id": _v20_sval(sv_in.get("bundle_id"), 80) or "balv3_atomic_arb_001",
-        "verdict": _v20_sval(sv_in.get("verdict"), 64) or ("APPROVED_FOR_PRIVATE_SIM" if gates_blocked == 0 and gates_passed >= 8 else "BLOCKED_UNSAFE"),
-        "approved_for_private_sim": sv_in.get("approved_for_private_sim") is True,
-        "gates_passed": gates_passed,
-        "gates_total": _v20_inum(sv_in.get("gates_total")) or max(len(gates_out), 8),
-        "gates_blocked": gates_blocked,
-        "gates_warned": gates_warned,
-        "expected_net_profit_usd": _v20_fnum(sv_in.get("expected_net_profit_usd"), 2, 1e12),
-        "sandwich_extractable_usd": _v20_fnum(sv_in.get("sandwich_extractable_usd"), 2, 1e12),
-        "max_worst_case_loss_usd": _v20_fnum(sv_in.get("max_worst_case_loss_usd"), 2, 1e12),
-        "adversarial_control_blocked": sv_in.get("adversarial_control_blocked") is True,
-        "adversarial_blocker_codes": [str(x)[:64] for x in (sv_in.get("adversarial_blocker_codes") or []) if isinstance(x, str)][:8],
-        "gates": gates_out,
-    }
-
-    out = {
-        "available": True,
-        "status": "DRY_RUN_PLAN_ONLY",
-        "mode": "DRY_RUN_PLAN_ONLY",
-        "execution_mode": "DRY_RUN_PLAN_ONLY",
-        "provenance_tier": "OFFLINE_DRY_RUN_PLAN_ONLY",
-        "live_order_capable": False,
-        "live_execution_enabled": False,
-        "fee_schedule_verified": False,
-        "is_live_data": False,
-        "live_claims": False,
-        "source": source,
-        "vectors_count": len(vecs_out),
-        "vectors": vecs_out,
-        "allocator_summary": alloc_out,
-        "safety_verifier": sv_out,
-        "disclosure": (
-            "DRY_RUN_PLAN_ONLY: deterministic 6-vector flashloan/MEV planner and 8-gate adversarial pre-flight "
-            "safety verifier; zero private keys, zero RPC broadcasts, live_order_capable=False, is_live_data=False."
-        ),
-    }
-    json.dumps(out, allow_nan=False)
-    return out
+    Delegates to ``coerce_flashloan_mev_suite_shape`` (Wave 50-6) so BOTH legacy flat
+    ``grand_main_summary.json`` and canonical nested ``safety_verifier``/``allocator_summary``
+    shapes normalize cleanly to ``8/8 PASS`` / ``APPROVED_FOR_PRIVATE_SIM`` with exact Decimal
+    allocator totals while failing closed to ``BLOCKED_UNSAFE`` on any blocked/missing gate.
+    """
+    coerced = coerce_flashloan_mev_suite_shape(raw)
+    if not coerced.get("available"):
+        return _unavailable_flashloan_suite(str(coerced.get("status") or "INVALID_PAYLOAD"))
+    coerced["source"] = source
+    json.dumps(coerced, allow_nan=False)
+    return coerced
 
 
 def _build_flashloan_mev_suite(sum_d: Dict[str, Any], *, direct: bool = True) -> Dict[str, Any]:
@@ -2983,7 +2874,7 @@ def _load_grand_main_live_cockpit(
                 try:
                     _d = _strict_loads(_fp.read_text(encoding="utf-8"))
                     if isinstance(_d, dict) and _d.get("live_order_capable") is False:
-                        _w25[_key] = _d
+                        _w25[_key] = _enrich_hyperlend_keeper_payload(_d) if _key == "hyperlend_keeper" else _d
                         _w25["available"] = True
                 except Exception:
                     pass
@@ -2996,7 +2887,7 @@ def _load_grand_main_live_cockpit(
             try:
                 _mpb = _strict_loads(mpb_p.read_text(encoding="utf-8"))
                 if isinstance(_mpb, dict) and _mpb.get("live_order_capable") is False:
-                    max_profit_blueprint = {**_mpb, "available": True}
+                    max_profit_blueprint = _enrich_max_profit_blueprint({**_mpb, "available": True}, base)
             except Exception:
                 max_profit_blueprint = {"available": False, "live_order_capable": False}
 
@@ -3553,6 +3444,153 @@ def _load_turn_on_ladder_view(base: Path) -> Dict[str, Any]:
     return json.loads(wire)
 
 
+_HL_DEC_ZERO = Decimal("0")
+_HL_DEC_Q2 = Decimal("0.01")
+_HL_TRIGGER_HF = Decimal("0.99")
+_HL_CLOSE_FACTOR = Decimal("0.50")
+_HL_NET_BONUS_RATE = Decimal("0.060")
+_HL_GROSS_BONUS_MULT = Decimal("1.065")
+_HL_OEV_KEEPER_SHARE = Decimal("0.85")
+
+
+def _hl_safe_dec(val: Any, default: Decimal = _HL_DEC_ZERO) -> Decimal:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        d = Decimal(str(val).strip())
+    except (InvalidOperation, ValueError):
+        return default
+    return d if d.is_finite() else default
+
+
+def _hl_projected_trigger_usd(debt_usd: Any, lt: Any = "0.80", gas_usd: Any = "0.05") -> float:
+    debt_d = _hl_safe_dec(debt_usd)
+    if debt_d < Decimal("50"):
+        return 0.0
+    lt_d = max(Decimal("0.05"), min(Decimal("0.98"), _hl_safe_dec(lt, Decimal("0.80"))))
+    gas_d = max(_HL_DEC_ZERO, _hl_safe_dec(gas_usd, Decimal("0.05")))
+    col_at_trigger = (_HL_TRIGGER_HF * debt_d) / lt_d
+    max_col_repay = col_at_trigger / _HL_GROSS_BONUS_MULT
+    repay_d = min(debt_d * _HL_CLOSE_FACTOR, max_col_repay).quantize(_HL_DEC_Q2, rounding=ROUND_HALF_UP)
+    net_d = (repay_d * _HL_NET_BONUS_RATE * _HL_OEV_KEEPER_SHARE - gas_d).quantize(_HL_DEC_Q2, rounding=ROUND_HALF_UP)
+    return float(max(_HL_DEC_ZERO, net_d))
+
+
+def _enrich_hyperlend_keeper_payload(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure HyperLend borrower rows and summary cleanly expose both instant and projected trigger profit (@ HF 0.99)."""
+    out = dict(raw)
+    chain = out.get("chain") if isinstance(out.get("chain"), dict) else {}
+    gas_usd = _lh_fnum(chain.get("est_liq_gas_usd"), 4)
+    gas_val = gas_usd if gas_usd is not None else 0.05
+
+    def _norm_row(row: Any) -> Any:
+        if not isinstance(row, dict):
+            return row
+        r = dict(row)
+        hf = _lh_fnum(r.get("health_factor"), 6)
+        debt = _lh_fnum(r.get("debt_usd"), 2) or 0.0
+        est_net = _lh_fnum(r.get("est_net_profit_usd"), 2) or 0.0
+        inst = _lh_fnum(r.get("instant_est_net_profit_usd"), 2)
+        trig = _lh_fnum(
+            r.get("projected_trigger_net_profit_usd")
+            if r.get("projected_trigger_net_profit_usd") is not None
+            else r.get("trigger_net_profit_usd"),
+            2,
+        )
+        if hf is not None and hf < 1.0:
+            if inst is None:
+                inst = est_net
+            if trig is None:
+                trig = max(0.0, inst)
+            r.setdefault("profit_basis", "INSTANT_LIQUIDATABLE_NOW")
+        elif hf is not None and hf <= 1.25 and debt >= 50.0:
+            if inst is None:
+                inst = 0.0
+            if trig is None:
+                trig = est_net if est_net > 0.0 else _hl_projected_trigger_usd(debt, r.get("liquidation_threshold", "0.80"), gas_val)
+            r.setdefault("profit_basis", "PROJECTED_AT_HF_099_TRIGGER")
+        else:
+            if inst is None:
+                inst = 0.0
+            if trig is None:
+                trig = 0.0
+            r.setdefault("profit_basis", "HEALTHY_SKIP")
+        r["instant_est_net_profit_usd"] = round(float(inst), 2)
+        r["projected_trigger_net_profit_usd"] = round(float(trig), 2)
+        r["trigger_net_profit_usd"] = round(float(trig), 2)
+        return r
+
+    for list_key in ("liquidatable_now", "critical_watch", "closest_to_liquidation"):
+        if isinstance(out.get(list_key), list):
+            out[list_key] = [_norm_row(r) for r in out[list_key]]
+
+    closest = out.get("closest_to_liquidation") if isinstance(out.get("closest_to_liquidation"), list) else []
+    inst_sum_d = sum((_hl_safe_dec(r.get("instant_est_net_profit_usd")) for r in closest if isinstance(r, dict) and r.get("tier") == "LIQUIDATABLE_NOW"), _HL_DEC_ZERO)
+    trig_sum_d = sum((_hl_safe_dec(r.get("projected_trigger_net_profit_usd")) for r in closest if isinstance(r, dict) and r.get("tier") in ("CRITICAL_WATCH", "AT_RISK")), _HL_DEC_ZERO)
+
+    for blk_key in ("summary", "counts"):
+        blk = dict(out.get(blk_key)) if isinstance(out.get(blk_key), dict) else {}
+        if blk.get("instant_liq_net_profit_usd") is None:
+            blk["instant_liq_net_profit_usd"] = float(inst_sum_d.quantize(_HL_DEC_Q2, rounding=ROUND_HALF_UP))
+        if blk.get("projected_watchlist_net_profit_usd") is None:
+            blk["projected_watchlist_net_profit_usd"] = float(trig_sum_d.quantize(_HL_DEC_Q2, rounding=ROUND_HALF_UP))
+        blk["projected_trigger_net_profit_usd"] = _lh_fnum(blk.get("projected_watchlist_net_profit_usd"), 2) or 0.0
+        out[blk_key] = blk
+    return out
+
+
+def _enrich_max_profit_blueprint(raw: Dict[str, Any], base: Path) -> Dict[str, Any]:
+    """Sync active testnet runner & compute honest 12/12 Master Engine readiness (including Engine #5 LIVE_SCANNER_ACTIVE)."""
+    out = dict(raw)
+    tn_runner = read_active_testnet_runner(base, default="stack_core")
+    out["testnet_runner"] = tn_runner
+
+    groups = out.get("groups") if isinstance(out.get("groups"), list) else []
+    all_engines: List[Dict[str, Any]] = []
+    engine_5_status: Optional[str] = None
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        for eng in (g.get("engines") or []):
+            if not isinstance(eng, dict):
+                continue
+            all_engines.append(eng)
+            if eng.get("rank") == 5 or eng.get("id") == "V4_V5_CLMM_JIT_REFI":
+                engine_5_status = _lh_sval(eng.get("status"), 48)
+
+    summ = dict(out.get("summary")) if isinstance(out.get("summary"), dict) else {}
+    if all_engines:
+        sc: Dict[str, int] = {}
+        for eng in all_engines:
+            st = str(eng.get("status") or "")
+            sc[st] = sc.get(st, 0) + 1
+        live_tn = sc.get("LIVE_TESTNET_ACTIVE", 0)
+        live_ps = sc.get("LIVE_PAPER_TRACKED", 0) + sc.get("LIVE_SCANNER_ACTIVE", 0)
+        dry_rk = sc.get("DRY_RUN_READY", 0)
+        off_rd = sc.get("OFFLINE_ENGINE_READY", 0)
+        total_e = len(all_engines)
+        ready_e = live_tn + live_ps + dry_rk
+        summ["total_master_engines"] = total_e
+        summ["live_testnet_active"] = live_tn
+        summ["live_paper_or_scanner_active"] = live_ps
+        summ["dry_run_ready_for_keys"] = dry_rk
+        summ["offline_engine_ready"] = off_rd
+        summ["engines_ready_count"] = ready_e
+        summ["master_engines_ready_ratio"] = f"{ready_e}/{total_e}"
+        summ["all_12_engines_ready"] = bool(total_e == 12 and ready_e == 12 and off_rd == 0)
+    else:
+        total_e = _lh_inum(summ.get("total_master_engines")) or 0
+        ready_e = (_lh_inum(summ.get("live_testnet_active")) or 0) + (_lh_inum(summ.get("live_paper_or_scanner_active")) or 0) + (_lh_inum(summ.get("dry_run_ready_for_keys")) or 0)
+        summ["engines_ready_count"] = ready_e
+        summ["master_engines_ready_ratio"] = f"{ready_e}/{total_e}" if total_e else "0/0"
+        summ["all_12_engines_ready"] = bool(total_e == 12 and ready_e == 12 and (_lh_inum(summ.get("offline_engine_ready")) or 0) == 0)
+    if engine_5_status:
+        summ["engine_5_clmm_status"] = engine_5_status
+    summ["testnet_runner"] = tn_runner
+    out["summary"] = summ
+    return out
+
+
 def _load_live_launch_hub(
     base: Path,
     *,
@@ -3640,14 +3678,7 @@ def _load_live_launch_hub(
         except Exception:
             conc_d = {}
 
-    tn_runner = "stack_omni"
-    if tn_runner_p.is_file():
-        try:
-            _rtxt = tn_runner_p.read_text(encoding="utf-8").strip()
-            if _rtxt:
-                tn_runner = _rtxt
-        except Exception:
-            pass
+    tn_runner = read_active_testnet_runner(base, default="stack_core")
 
     bundle_ready = bundle_p.is_file()
     bundle_kb = round(bundle_p.stat().st_size / 1024.0, 1) if bundle_ready else 0.0
@@ -3657,9 +3688,28 @@ def _load_live_launch_hub(
     sj_e = wave25_extraction.get("solana_jito") if isinstance(wave25_extraction.get("solana_jito"), dict) else {}
 
     hl_sum = hl_k.get("summary") if isinstance(hl_k.get("summary"), dict) else {}
+    hl_cnt = hl_k.get("counts") if isinstance(hl_k.get("counts"), dict) else {}
     xa_sum = xa_e.get("summary") if isinstance(xa_e.get("summary"), dict) else {}
     sj_tip = sj_e.get("jito_tip_floor") if isinstance(sj_e.get("jito_tip_floor"), dict) else {}
     bm_cnt = bubblemap_alpha.get("counts") if isinstance(bubblemap_alpha.get("counts"), dict) else {}
+    mpb_sum = max_profit_blueprint.get("summary") if isinstance(max_profit_blueprint.get("summary"), dict) else {}
+
+    hl_inst_profit = _lh_fnum(
+        hl_sum.get("instant_liq_net_profit_usd")
+        if hl_sum.get("instant_liq_net_profit_usd") is not None
+        else hl_cnt.get("instant_liq_net_profit_usd"),
+        2,
+    ) or 0.0
+    hl_trig_profit = _lh_fnum(
+        hl_sum.get("projected_watchlist_net_profit_usd")
+        if hl_sum.get("projected_watchlist_net_profit_usd") is not None
+        else (
+            hl_cnt.get("projected_watchlist_net_profit_usd")
+            if hl_cnt.get("projected_watchlist_net_profit_usd") is not None
+            else hl_sum.get("projected_trigger_net_profit_usd")
+        ),
+        2,
+    ) or 0.0
 
     leb_open = live_edge_book.get("open_positions") if isinstance(live_edge_book.get("open_positions"), list) else []
     shizu_count = sum(1 for p in leb_open if isinstance(p, dict) and str(p.get("vector") or "").startswith("SHIZU_"))
@@ -3724,6 +3774,9 @@ def _load_live_launch_hub(
             "liquidatable_now": _lh_inum(ws_last.get("liquidatableNow") or hl_sum.get("liquidatable_now")) or 0,
             "closest_hf": _lh_fnum((ws_last.get("closestBorrower") or {}).get("hf") if isinstance(ws_last.get("closestBorrower"), dict) else hl_sum.get("closest_hf"), 4),
             "hyperlend_debt_usd": _lh_fnum(hl_sum.get("total_monitored_debt_usd"), 0) or 0.0,
+            "hyperlend_instant_est_net_profit_usd": hl_inst_profit,
+            "hyperlend_projected_trigger_net_profit_usd": hl_trig_profit,
+            "projected_trigger_net_profit_usd": hl_trig_profit,
             "pair_spreads": ws_last.get("pairSpreads") if isinstance(ws_last.get("pairSpreads"), list) else [],
             "live_tx_sent": live_tx_sent,
             "live_tx_succeeded": live_tx_succeeded,
@@ -3741,6 +3794,10 @@ def _load_live_launch_hub(
             "xarb_top_pairs": top_xarb_pairs,
             "testnet_runner": tn_runner,
             "testnet_gear": _lh_inum(max_profit_blueprint.get("testnet_gear")),
+            "master_engines_ready_count": _lh_inum(mpb_sum.get("engines_ready_count")) or 0,
+            "master_engines_total_count": _lh_inum(mpb_sum.get("total_master_engines")) or 12,
+            "all_12_engines_ready": mpb_sum.get("all_12_engines_ready") is True,
+            "engine_5_clmm_status": _lh_sval(mpb_sum.get("engine_5_clmm_status"), 48) or "LIVE_SCANNER_ACTIVE",
             "concentrated_tickets": len(conc_d.get("tickets") or []),
             "vault_extracted_usd": _lh_fnum(live_edge_book.get("extracted_profit_vault_usd"), 2) or 0.0,
             "partial_harvests_count": _lh_inum(live_edge_book.get("partial_harvests_count")) or 0,

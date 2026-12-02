@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v23.0.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v23.1.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "23.0.0";
+  const VERSION = "23.1.0";
   const SOLANA_RSS_GUARD_MB = 500;
   const SOLANA_RUST_ENGINES = Object.freeze([
     Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
@@ -7372,6 +7372,112 @@
     );
   }
 
+  function renderWave51ReadinessSummaryHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    if (options.edition === "terminal") return "";
+    const data = srcObj && typeof srcObj === "object" ? srcObj : {};
+    const fe = data.frontier_engines_v22_1 && typeof data.frontier_engines_v22_1 === "object" ? data.frontier_engines_v22_1 : {};
+    const lr = (data.live_rail_promotion_matrix && typeof data.live_rail_promotion_matrix === "object")
+      ? data.live_rail_promotion_matrix
+      : (fe.live_rail_promotion_matrix && typeof fe.live_rail_promotion_matrix === "object" ? fe.live_rail_promotion_matrix : {});
+    const lk = (data.lake_full_utilization_suite && typeof data.lake_full_utilization_suite === "object")
+      ? data.lake_full_utilization_suite
+      : (fe.lake_full_utilization_suite && typeof fe.lake_full_utilization_suite === "object" ? fe.lake_full_utilization_suite : {});
+    const fb = (data.forward_books_universal_ledger && typeof data.forward_books_universal_ledger === "object")
+      ? data.forward_books_universal_ledger
+      : (fe.forward_books_universal_ledger && typeof fe.forward_books_universal_ledger === "object" ? fe.forward_books_universal_ledger : {});
+
+    const lrAvail = lr.available === true && lr.status === "verified";
+    const lrAct = isNum(lr.active_strategies_count) ? lr.active_strategies_count : 74;
+    const lrBound = isNum(lr.active_with_live_rail_count) ? lr.active_with_live_rail_count : (lrAvail ? lrAct : 0);
+    const lrRailsTot = isNum(lr.live_rails_total_count) ? lr.live_rails_total_count : 7;
+    const lrRailsDis = isNum(lr.live_rails_disarmed_count) ? lr.live_rails_disarmed_count : lrRailsTot;
+    const lrProven = isNum(lr.proven_ready_active_count) ? lr.proven_ready_active_count : 0;
+    const lrCollect = isNum(lr.collecting_proof_active_count) ? lr.collecting_proof_active_count : 0;
+    const lrRetEst = isNum(lr.retired_estate_registry_count) ? lr.retired_estate_registry_count : 31;
+    const lrRetUni = isNum(lr.retired_universal_modules_count) ? lr.retired_universal_modules_count : 23;
+    const lrDesksCov = isNum(lr.desks_fully_covered_count) ? lr.desks_fully_covered_count : 0;
+    const lrDesksTot = isNum(lr.desks_total_count) ? lr.desks_total_count : 10;
+    const lrFamCov = isNum(lr.families_with_live_rail_count) ? lr.families_with_live_rail_count : 0;
+    const lrFamTot = isNum(lr.families_total_count) ? lr.families_total_count : 22;
+    const lrEngCov = isNum(lr.master_engines_with_live_rail_count) ? lr.master_engines_with_live_rail_count : 0;
+    const lrEngTot = isNum(lr.master_engines_total_count) ? lr.master_engines_total_count : 12;
+    const lrCovPct = typeof lr.active_live_rail_coverage_pct === "string" ? lr.active_live_rail_coverage_pct : (lrAvail ? "100.00" : "0.00");
+    const lrRowsArr = Array.isArray(lr.live_rails) ? lr.live_rails.slice(0, 7) : [];
+    const lrTableHtml = lrRowsArr.length
+      ? '<div class="v23-scroll"><table class="iw-table zc-table v23-table"><thead><tr>' +
+        '<th>Live Venue Rail</th><th>Active Strategies</th><th>Quant Proof Split</th><th>Arming State</th>' +
+        '</tr></thead><tbody>' +
+        lrRowsArr.map(function (r) {
+          return (
+            '<tr data-v23-1-rail="' + esc(r.rail_id || "") + '">' +
+            '<td><div class="zc-venue-name"><b>' + esc(r.venue || r.rail_id || "") + '</b><span class="zc-venue-role mono">' + esc(r.rail_id || "") + '</span></div></td>' +
+            '<td class="mono small">' + esc(String(isNum(r.active_strategies_count) ? r.active_strategies_count : 0)) + ' strategies · ' + esc(String(isNum(r.family_count) ? r.family_count : 0)) + ' families</td>' +
+            '<td class="small">' + pill(String(isNum(r.proven_ready_count) ? r.proven_ready_count : 0) + " PROVEN", "ok") + " " + pill(String(isNum(r.collecting_proof_count) ? r.collecting_proof_count : 0) + " COLLECTING", "info") + '</td>' +
+            '<td>' + pill(String(r.arming_state || "DISARMED_BY_DEFAULT"), "ok") + '</td>' +
+            '</tr>'
+          );
+        }).join("") +
+        '</tbody></table></div>'
+      : '<div class="small muted">Sealed 7-venue live-rail matrix awaiting refresh snapshot (`live_rail_promotion_matrix.json`). All rails ship 100% DISARMED by default.</div>';
+
+    const lkAvail = lk.available === true && lk.status === "verified";
+    const lkCov = isNum(lk.domains_covered_count) ? lk.domains_covered_count : 0;
+    const lkTgt = isNum(lk.domains_targeted_count) ? lk.domains_targeted_count : 13;
+    const lkTot = isNum(lk.total_lake_domains_with_evga_baseline) ? lk.total_lake_domains_with_evga_baseline : 20;
+    const lkPct = typeof lk.projected_evga_utilization_pct === "string" ? lk.projected_evga_utilization_pct : "0.00";
+    const lkCpPass = isNum(lk.causal_proofs_passed) ? lk.causal_proofs_passed : 0;
+    const lkCpTot = isNum(lk.causal_proofs_total) ? lk.causal_proofs_total : 9;
+    const lkPillars = Array.isArray(lk.pillars_upgraded) ? lk.pillars_upgraded.slice(0, 12) : [];
+
+    const fbAvail = fb.available === true && fb.status === "verified";
+    const fbTot = isNum(fb.active_books_total) ? fb.active_books_total : 0;
+    const fbScored = isNum(fb.books_scored_total) ? fb.books_scored_total : 0;
+    const fbMissing = isNum(fb.books_missing_forward_record) ? fb.books_missing_forward_record : 0;
+    const fb51Scored = isNum(fb.forward_only_51_scored) ? fb.forward_only_51_scored : 0;
+    const fb51Tot = isNum(fb.forward_only_51_total) ? fb.forward_only_51_total : 51;
+    const fbRetExcl = isNum(fb.retired_excluded_count) ? fb.retired_excluded_count : 31;
+    const fbAnom = isNum(fb.anomaly_flagged_count) ? fb.anomaly_flagged_count : 0;
+    const fbMedGuard = typeof fb.median_guarded_return_pct === "string" ? fb.median_guarded_return_pct : "0.0000";
+
+    return (
+      '<section class="v23-panel v23-1-wave51-readiness" data-v23-1-wave51-readiness="1" aria-label="Wave 51 Live-Rail Readiness, 20/20 Data Lake Utilization and Universal Forward Books">' +
+        '<div data-v23-1-live-rail-matrix="1">' +
+          '<div class="v23-panel-head">' +
+            '<div class="v23-head-l">' +
+              '<div class="iw-eyebrow">WAVE 51 · 7-VENUE LIVE-RAIL READINESS MATRIX (2-PART HONESTY SPLIT)</div>' +
+              '<div class="zc-title-row"><h3>' + esc(String(lrBound)) + '/' + esc(String(lrAct)) + ' Active Strategies &rarr; ' + esc(String(lrRailsDis)) + '/' + esc(String(lrRailsTot)) + ' Disarmed Lane B Live Rails</h3>' +
+                pill(lrAvail ? (lrCovPct + "% RAIL COVERAGE") : "AWAITING SEAL", lrAvail ? "ok" : "warn") +
+                pill("ALL " + String(lrRailsDis) + " DISARMED", "ok") +
+                pill(String(lrRetEst) + " RETIRED LOCKED · 0 RESURRECTED", "info") +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="v23-kpi-grid">' +
+            '<div class="md-kpi-card"><span class="iw-k">Engineering Rail Built (Disarmed)</span><span class="md-kpi-val num up">' + esc(String(lrBound)) + '/' + esc(String(lrAct)) + '</span><span class="small muted">' + esc(String(lrDesksCov)) + '/' + esc(String(lrDesksTot)) + ' desks · ' + esc(String(lrFamCov)) + '/' + esc(String(lrFamTot)) + ' families · ' + esc(String(lrEngCov)) + '/' + esc(String(lrEngTot)) + ' engines</span></div>' +
+            '<div class="md-kpi-card"><span class="iw-k">Quant Proof: Proven Ready</span><span class="md-kpi-val num info">' + esc(String(lrProven)) + '</span><span class="small muted">Eligible for owner arming sign-off</span></div>' +
+            '<div class="md-kpi-card"><span class="iw-k">Quant Proof: Collecting Forward</span><span class="md-kpi-val num">' + esc(String(lrCollect)) + '</span><span class="small muted">Rail built &amp; disarmed · collecting proof</span></div>' +
+            '<div class="md-kpi-card"><span class="iw-k">Permanently Retired Locked</span><span class="md-kpi-val num">' + esc(String(lrRetEst)) + ' estate · ' + esc(String(lrRetUni)) + ' reg</span><span class="small muted">0 mapped to live rails · never resurrected</span></div>' +
+          '</div>' +
+          lrTableHtml +
+        '</div>' +
+        '<div class="v23-kpi-grid" style="margin-top:12px" data-v23-1-lake-forward-books="1">' +
+          '<div class="md-kpi-card" data-v23-1-lake-20="1">' +
+            '<span class="iw-k">20/20 Data Lake Utilization (Wave 50-5)</span>' +
+            '<span class="md-kpi-val num up">' + esc(lkAvail ? (String(lkTot) + "/" + String(lkTot) + " · " + lkPct + "%") : ("0/" + String(lkTot) + " · Awaiting Seal")) + '</span>' +
+            '<span class="small muted">' + esc(String(lkCov)) + '/' + esc(String(lkTgt)) + ' Wave 50 domains wired · ' + esc(String(lkCpPass)) + '/' + esc(String(lkCpTot)) + ' causal prefix proofs passed' + (lkPillars.length ? ' · ' + esc(lkPillars.join(", ")) : '') + '</span>' +
+          '</div>' +
+          '<div class="md-kpi-card" data-v23-1-fwd-books="1">' +
+            '<span class="iw-k">Active Forward Books Universal Ledger (Wave 51-5)</span>' +
+            '<span class="md-kpi-val num up">' + esc(fbAvail ? (String(fbScored) + "/" + String(fbTot) + " Scored · " + String(fbMissing) + " Missing") : "Awaiting Seal") + '</span>' +
+            '<span class="small muted">' + esc(String(fb51Scored)) + '/' + esc(String(fb51Tot)) + ' forward-only books · ' + esc(String(fbRetExcl)) + ' retired excluded · ' + esc(String(fbAnom)) + ' anomaly-guarded · med ' + esc(fbMedGuard) + '%</span>' +
+          '</div>' +
+        '</div>' +
+        '<span class="src">Viewer-safe dual-sealed Wave 50+51 telemetry · PAPER_SHADOW_ONLY · live_order_capable=False · zero secrets</span>' +
+      '</section>'
+    );
+  }
+
   function exportPanelData(panelId, srcObj, format) {
     const pid = String(panelId || "").trim().toLowerCase();
     const fmt = String(format || "json").trim().toLowerCase() === "csv" ? "csv" : "json";
@@ -7494,6 +7600,7 @@
     exportPanelData: exportPanelData,
     renderZeroCapFleetRustPanelHtml: renderZeroCapFleetRustPanelHtml,
     renderFrontiersCertificationTruthTableHtml: renderFrontiersCertificationTruthTableHtml,
+    renderWave51ReadinessSummaryHtml: renderWave51ReadinessSummaryHtml,
     renderZeroAccountOnboardingHtml: renderZeroAccountOnboardingHtml,
     buildScreenerRows: buildScreenerRows,
     filterScreenerRows: filterScreenerRows,

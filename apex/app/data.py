@@ -39,6 +39,12 @@ MODEL_MARGIN_TARGET = 0.80
 MODEL_MARGIN_TRIGGER = 0.90
 from ..runner_names import PAPER_RUNNERS as RUNNER_ORDER  # noqa: E402  (one list, apex/runner_names.py)
 from ..runner_names import STACK_RUNNERS as TESTNET_RUNNERS  # noqa: E402
+from .w50_truth_patches import (  # noqa: E402  (pure stdlib, zero apex.live reachability)
+    SAFE_LIVE_TRACK_SECRET_RE,
+    SAFE_PROSE_SECRET_STRIP_RE,
+    classify_setup_and_header_health,
+    read_active_testnet_runner,
+)
 LOOPS = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record", "quiet_alert", "fullrate", "twin_exec", "mainnet")
 LOOP_LABEL = {"stack_testnet": "Testnet copy", "fast_watch": "5-minute limit watch", "hl_outcomes_trades": "Outcome trade feed",
               "hl_outcomes_record": "Outcome book recorder", "quiet_alert": "Mainnet quiet watch", "fullrate": "Full-rate quote recorder",
@@ -3546,10 +3552,7 @@ _LIVE_TRACK_URL_RE = re.compile(
     r"\b[a-z0-9-]+\.(?:com|io|net|org|xyz|dev|app|cloud|so|network|rpcpool|pro)\b|"
     r"[?&;](?:api[-_]?key|token|secret|x-token)="
 )
-_LIVE_TRACK_SECRET_RE = re.compile(
-    r"(?i)\b0x[0-9a-f]{40}\b|[0-9a-f]{64}|(?:sk-|gh[pousr]_|AKIA)[A-Za-z0-9_-]{8,}|"
-    r"(?:bearer|authorization|private[_.-]?key|api[_.-]?key|password|mnemonic)\s*[:=]"
-)
+_LIVE_TRACK_SECRET_RE = SAFE_LIVE_TRACK_SECRET_RE
 _LIVE_TRACK_BASE58_RE = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,}")
 
 _MASTER_COUPLING_IDS = (
@@ -5317,12 +5320,7 @@ _PROSE_URL_STRIP_RE = re.compile(
     r"(?i)(?:https?|wss?|grpc|ftp)://\S+|\bwww\.\S+|"
     r"\b(?:[a-z0-9-]+\.)+(?:com|io|net|org|xyz|dev|app|cloud|so|network|rpcpool|pro)(?:/\S*)?"
 )
-_PROSE_SECRET_STRIP_RE = re.compile(
-    r"(?i)(?:(?:sk|pk|rk)[-_](?:proj[-_]|ant[-_]|live[-_]|test[-_])?[A-Za-z0-9_-]{8,}|"
-    r"gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{20,}|"
-    r"AKIA[0-9A-Z]{12,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
-    r"(?:private[_.-]?key|api[_.-]?key|password|passwd|mnemonic|secret|token)\s*[:=]\s*\S+)"
-)
+_PROSE_SECRET_STRIP_RE = SAFE_PROSE_SECRET_STRIP_RE
 _PROSE_HEX64_STRIP_RE = re.compile(r"(?<![0-9A-Za-z])(?:0[xX])?[0-9a-fA-F]{64}(?![0-9A-Za-z])")
 _PROSE_BASE58_CAND_RE = re.compile(r"(?<![A-Za-z0-9_/-])[1-9A-HJ-NP-Za-km-z]{32,44}(?![A-Za-z0-9_/-])")
 
@@ -10970,7 +10968,7 @@ def doc(name: str) -> dict:
 # the UI never hands this payload to the APEX TERMINAL edition, and nothing here carries a path, address, URL or secret.
 FRONTIER_ENGINES_V22_1_SCHEMA = "apex.frontier_engines_v22_1.v1"
 # The roll-up keeps its v22.1 key and schema (backward compatible); "version" is the Control Center release that built it.
-FRONTIER_ENGINES_V22_1_VERSION = "23.0.0"
+FRONTIER_ENGINES_V22_1_VERSION = "23.1.0"
 # (key, file, schema, wave, label, evidence class) in refresh-stage order (27..39).
 _FRONTIER_ENGINE_SNAPSHOTS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
     ("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1", "36-A",
@@ -11956,12 +11954,393 @@ def _kill_status_zero_cap_brief(root_dir: Optional[Path] = None) -> dict:
     }
 
 
+# ------------------------------------------------------------------------------------------------ Wave 50+51 Capstone (v23.1.0): Dual-Sealed Lake Suite, Live-Rail Matrix & Forward Books Loaders
+# Pure stdlib disk readers (zero apex.fund / apex.live imports so live reachability stays 100% clean).
+LAKE_FULL_UTILIZATION_SUITE_SCHEMA = "apex.fund.lake_full_utilization_suite.v1"
+LIVE_RAIL_PROMOTION_MATRIX_SCHEMA = "apex.live_rail_promotion_matrix.v1"
+FORWARD_BOOKS_UNIVERSAL_LEDGER_SCHEMA = "apex.forward_books_universal_ledger.v1"
+_W51_LAKE_LOCK = threading.Lock()
+_W51_LAKE_CACHE: Dict[str, Any] = {}
+_W51_RAILS_LOCK = threading.Lock()
+_W51_RAILS_CACHE: Dict[str, Any] = {}
+_W51_FWD_LOCK = threading.Lock()
+_W51_FWD_CACHE: Dict[str, Any] = {}
+
+
+def _fe_dual_seal_ok(raw: dict) -> bool:
+    """Strict dual-seal verification: both ``snapshot_sha256`` and ``content_sha256`` must match canonical body SHA-256."""
+    s_sha = raw.get("snapshot_sha256")
+    c_sha = raw.get("content_sha256")
+    if not isinstance(s_sha, str) or not isinstance(c_sha, str):
+        return False
+    if not (_HEX64_RE.fullmatch(s_sha) and _HEX64_RE.fullmatch(c_sha)):
+        return False
+    if not hmac.compare_digest(s_sha.lower(), c_sha.lower()):
+        return False
+    return _fe_seal_ok(raw)
+
+
+def _contains_forbidden_key(obj: Any, forbidden: str = "live_launch_hub") -> bool:
+    if isinstance(obj, dict):
+        if forbidden in obj:
+            return True
+        return any(_contains_forbidden_key(v, forbidden) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_forbidden_key(v, forbidden) for v in obj)
+    return False
+
+
+def _clean_dec_pct_str(val: Any, default: str = "0.00") -> str:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        d = Decimal(str(val).strip())
+    except (InvalidOperation, ValueError):
+        return default
+    if not d.is_finite():
+        return default
+    return format(d, "f")
+
+
+def _empty_lake_full_utilization_suite(status: str = "not_built") -> dict:
+    return {
+        "schema": LAKE_FULL_UTILIZATION_SUITE_SCHEMA,
+        "version": FRONTIER_ENGINES_V22_1_VERSION,
+        "available": False,
+        "status": status,
+        "sha12": None,
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "viewer_safe": True,
+        "domains_targeted_count": 13,
+        "domains_covered_count": 0,
+        "domains_with_real_disk_data_count": 0,
+        "baseline_domains_present_count": 0,
+        "total_lake_domains_with_evga_baseline": 20,
+        "projected_evga_utilization_pct": "0.00",
+        "pillars_upgraded": [],
+        "causal_proofs_total": 9,
+        "causal_proofs_passed": 0,
+        "all_causal_proofs_passed": False,
+        "books": [],
+    }
+
+
+def _build_lake_full_utilization_suite_summary(base: Path) -> dict:
+    """Fail-closed, viewer-safe summary of ``state/lake_full_utilization_suite.json``."""
+    p = base / "lake_full_utilization_suite.json"
+    kind, parsed = _snapshot(p)
+    raw = parsed.raw if (kind == "ok" and parsed is not None) else None
+    if not isinstance(raw, dict):
+        return _empty_lake_full_utilization_suite("not_built" if kind == "missing" else "tampered")
+    posture_ok = (
+        raw.get("schema") == LAKE_FULL_UTILIZATION_SUITE_SCHEMA
+        and raw.get("paper_shadow_only") is True
+        and raw.get("live_order_capable") is False
+        and raw.get("viewer_safe") is True
+        and raw.get("hard_lines_1_5_clean") is True
+    )
+    if not (posture_ok and _fe_dual_seal_ok(raw) and _lpr_viewer_safe(raw) and not _contains_forbidden_key(raw)):
+        return _empty_lake_full_utilization_suite("tampered")
+    cp_sum = raw.get("causal_proofs_summary") if isinstance(raw.get("causal_proofs_summary"), dict) else {}
+    books_in = raw.get("books") if isinstance(raw.get("books"), dict) else {}
+    books_rows: List[dict] = []
+    for pid in sorted(books_in.keys())[:16]:
+        b = books_in.get(pid)
+        if not isinstance(b, dict):
+            continue
+        cp = b.get("causal_proof") if isinstance(b.get("causal_proof"), dict) else {}
+        raw_ef = str(b.get("evidence_file") or "")
+        book_stem = raw_ef[:-5] if raw_ef.lower().endswith(".json") else raw_ef
+        books_rows.append({
+            "pillar_id": _fe_tok(b.get("pillar_id") or pid) or str(pid)[:8],
+            "book_id": _fe_tok(book_stem) or str(pid)[:32],
+            "domains_consumed": [_fe_text(x, 48) for x in (b.get("domains_consumed") or []) if isinstance(x, str)][:8],
+            "data_origin": _fe_tok(b.get("data_origin")) or "UNKNOWN",
+            "is_live_data": b.get("is_live_data") is True,
+            "overall_verdict": _fe_tok(b.get("overall_verdict")) or "UNKNOWN",
+            "causal_proof_passed": cp.get("passed") is True and cp.get("vacuous") is False,
+        })
+    return {
+        "schema": LAKE_FULL_UTILIZATION_SUITE_SCHEMA,
+        "version": FRONTIER_ENGINES_V22_1_VERSION,
+        "available": True,
+        "status": "verified",
+        "sha12": str(raw.get("snapshot_sha256") or "")[:12].lower(),
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "viewer_safe": True,
+        "domains_targeted_count": _fe_int(raw.get("domains_targeted_count")) or 13,
+        "domains_covered_count": _fe_int(raw.get("domains_covered_count")) or 0,
+        "domains_with_real_disk_data_count": _fe_int(raw.get("domains_with_real_disk_data_count")) or 0,
+        "baseline_domains_present_count": _fe_int(raw.get("baseline_domains_present_count")) or 0,
+        "total_lake_domains_with_evga_baseline": _fe_int(raw.get("total_lake_domains_with_evga_baseline")) or 20,
+        "projected_evga_utilization_pct": _clean_dec_pct_str(raw.get("projected_evga_utilization_pct")),
+        "pillars_upgraded": [_fe_tok(x) for x in (raw.get("pillars_upgraded") or []) if _fe_tok(x)][:16],
+        "causal_proofs_total": _fe_int(cp_sum.get("total_families")) or len(books_rows) or 9,
+        "causal_proofs_passed": _fe_int(cp_sum.get("passed_count")) or 0,
+        "all_causal_proofs_passed": cp_sum.get("all_passed") is True,
+        "books": books_rows,
+    }
+
+
+def lake_full_utilization_suite_snapshot(state_dir: Optional[Path] = None) -> dict:
+    """Lazy, mtime-cached, fail-closed dual-seal reader for ``state/lake_full_utilization_suite.json``."""
+    base = Path(state_dir) if state_dir is not None else STATE
+    sig = _file_signature(base / "lake_full_utilization_suite.json")
+    key = (str(base.absolute()), sig)
+    with _W51_LAKE_LOCK:
+        hit = _W51_LAKE_CACHE.get("entry")
+        if hit is not None and hit[0] == key:
+            return json.loads(hit[1])
+    out = _build_lake_full_utilization_suite_summary(base)
+    wire = json.dumps(out, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    if _file_signature(base / "lake_full_utilization_suite.json") == sig:
+        with _W51_LAKE_LOCK:
+            _W51_LAKE_CACHE["entry"] = (key, wire)
+    return json.loads(wire)
+
+
+def _empty_live_rail_promotion_matrix(status: str = "not_built") -> dict:
+    return {
+        "schema": LIVE_RAIL_PROMOTION_MATRIX_SCHEMA,
+        "version": FRONTIER_ENGINES_V22_1_VERSION,
+        "available": False,
+        "status": status,
+        "sha12": None,
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "arming_state": "DISARMED_BY_DEFAULT",
+        "viewer_safe": True,
+        "active_strategies_count": 0,
+        "active_with_live_rail_count": 0,
+        "active_missing_live_rail_count": 0,
+        "active_live_rail_coverage_pct": "0.00",
+        "proven_ready_active_count": 0,
+        "collecting_proof_active_count": 0,
+        "desks_fully_covered_count": 0,
+        "desks_total_count": 10,
+        "families_with_live_rail_count": 0,
+        "families_total_count": 22,
+        "master_engines_with_live_rail_count": 0,
+        "master_engines_total_count": 12,
+        "live_rails_total_count": 7,
+        "live_rails_disarmed_count": 7,
+        "retired_universal_modules_count": 0,
+        "retired_estate_registry_count": 0,
+        "retired_mapped_to_live_rail_count": 0,
+        "all_rails_disarmed_by_default": True,
+        "retired_never_resurrected": True,
+        "live_rails": [],
+    }
+
+
+def _build_live_rail_promotion_matrix_summary(base: Path) -> dict:
+    """Fail-closed, viewer-safe summary of ``state/live_rail_promotion_matrix.json``."""
+    p = base / "live_rail_promotion_matrix.json"
+    kind, parsed = _snapshot(p)
+    raw = parsed.raw if (kind == "ok" and parsed is not None) else None
+    if not isinstance(raw, dict):
+        return _empty_live_rail_promotion_matrix("not_built" if kind == "missing" else "tampered")
+    summ = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    posture_ok = (
+        raw.get("schema") == LIVE_RAIL_PROMOTION_MATRIX_SCHEMA
+        and raw.get("paper_shadow_only") is True
+        and raw.get("live_order_capable") is False
+        and raw.get("arming_state") == "DISARMED_BY_DEFAULT"
+        and summ.get("retired_mapped_to_live_rail_count") == 0
+        and summ.get("all_rails_disarmed_by_default") is True
+    )
+    if not (posture_ok and _fe_dual_seal_ok(raw) and _lpr_viewer_safe(raw) and not _contains_forbidden_key(raw)):
+        return _empty_live_rail_promotion_matrix("tampered")
+    rails_rows: List[dict] = []
+    for r in (raw.get("live_rails") or [])[:12]:
+        if not isinstance(r, dict):
+            continue
+        rid = _fe_tok(r.get("rail_id") or r.get("live_rail_id"))
+        if not rid:
+            continue
+        rails_rows.append({
+            "rail_id": rid,
+            "venue": _fe_text(r.get("display_name") or r.get("venue_group") or r.get("venue") or r.get("label") or rid, 64),
+            "module_path": _fe_text(r.get("module_path"), 96),
+            "arming_env": _fe_tok(r.get("arming_env")) or "",
+            "arming_state": _fe_tok(r.get("arming_state")) or "DISARMED_BY_DEFAULT",
+            "live_rail_status": _fe_tok(r.get("live_rail_status")) or "LIVE_RAIL_BUILT_DISARMED",
+            "active_strategies_count": _fe_int(r.get("active_strategy_count") if r.get("active_strategy_count") is not None else r.get("active_strategies_count")) or 0,
+            "proven_ready_count": _fe_int(r.get("proven_ready_strategy_count") if r.get("proven_ready_strategy_count") is not None else r.get("proven_ready_count")) or 0,
+            "collecting_proof_count": _fe_int(r.get("collecting_proof_strategy_count") if r.get("collecting_proof_strategy_count") is not None else r.get("collecting_proof_count")) or 0,
+            "family_count": _fe_int(r.get("family_count")) or 0,
+            "master_engine_count": _fe_int(r.get("master_engine_count")) or 0,
+        })
+    return {
+        "schema": LIVE_RAIL_PROMOTION_MATRIX_SCHEMA,
+        "version": FRONTIER_ENGINES_V22_1_VERSION,
+        "available": True,
+        "status": "verified",
+        "sha12": str(raw.get("snapshot_sha256") or "")[:12].lower(),
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "arming_state": "DISARMED_BY_DEFAULT",
+        "viewer_safe": True,
+        "active_strategies_count": _fe_int(summ.get("active_strategies_count")) or 0,
+        "active_with_live_rail_count": _fe_int(summ.get("active_with_live_rail_count")) or 0,
+        "active_missing_live_rail_count": _fe_int(summ.get("active_missing_live_rail_count")) or 0,
+        "active_live_rail_coverage_pct": _clean_dec_pct_str(summ.get("active_live_rail_coverage_pct")),
+        "proven_ready_active_count": _fe_int(summ.get("proven_ready_active_count")) or 0,
+        "collecting_proof_active_count": _fe_int(summ.get("collecting_proof_active_count")) or 0,
+        "desks_fully_covered_count": _fe_int(summ.get("desks_fully_covered_count")) or 0,
+        "desks_total_count": _fe_int(summ.get("desks_total_count")) or 10,
+        "families_with_live_rail_count": _fe_int(summ.get("families_with_live_rail_count")) or 0,
+        "families_total_count": _fe_int(summ.get("families_total_count")) or 22,
+        "master_engines_with_live_rail_count": _fe_int(summ.get("master_engines_with_live_rail_count")) or 0,
+        "master_engines_total_count": _fe_int(summ.get("master_engines_total_count")) or 12,
+        "live_rails_total_count": _fe_int(summ.get("live_rails_total_count")) or len(rails_rows) or 7,
+        "live_rails_disarmed_count": _fe_int(summ.get("live_rails_disarmed_count")) or len(rails_rows) or 7,
+        "retired_universal_modules_count": _fe_int(summ.get("retired_universal_modules_count")) or 0,
+        "retired_estate_registry_count": _fe_int(summ.get("retired_estate_registry_count")) or 0,
+        "retired_mapped_to_live_rail_count": 0,
+        "all_rails_disarmed_by_default": True,
+        "retired_never_resurrected": True,
+        "live_rails": rails_rows,
+    }
+
+
+def live_rail_promotion_matrix_snapshot(state_dir: Optional[Path] = None) -> dict:
+    """Lazy, mtime-cached, fail-closed dual-seal reader for ``state/live_rail_promotion_matrix.json``."""
+    base = Path(state_dir) if state_dir is not None else STATE
+    sig = _file_signature(base / "live_rail_promotion_matrix.json")
+    key = (str(base.absolute()), sig)
+    with _W51_RAILS_LOCK:
+        hit = _W51_RAILS_CACHE.get("entry")
+        if hit is not None and hit[0] == key:
+            return json.loads(hit[1])
+    out = _build_live_rail_promotion_matrix_summary(base)
+    wire = json.dumps(out, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    if _file_signature(base / "live_rail_promotion_matrix.json") == sig:
+        with _W51_RAILS_LOCK:
+            _W51_RAILS_CACHE["entry"] = (key, wire)
+    return json.loads(wire)
+
+
+def _empty_forward_books_universal_ledger(status: str = "not_built") -> dict:
+    return {
+        "schema": FORWARD_BOOKS_UNIVERSAL_LEDGER_SCHEMA,
+        "version": FRONTIER_ENGINES_V22_1_VERSION,
+        "available": False,
+        "status": status,
+        "sha12": None,
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "viewer_safe": True,
+        "data_origin": "UNAVAILABLE",
+        "as_of_utc": None,
+        "active_books_total": 0,
+        "books_scored_total": 0,
+        "books_missing_forward_record": 0,
+        "forward_only_51_total": 51,
+        "forward_only_51_scored": 0,
+        "forward_only_51_missing": 0,
+        "desk_forward_books_total": 0,
+        "stack_sleeves_total": 0,
+        "retired_excluded_count": 0,
+        "anomaly_flagged_count": 0,
+        "median_cum_return_pct": "0.0000",
+        "median_guarded_return_pct": "0.0000",
+        "all_causal_prefixes_present": False,
+        "origin_counts": {},
+        "verdict_counts": {},
+        "anomaly_books": [],
+    }
+
+
+def _build_forward_books_universal_ledger_summary(base: Path) -> dict:
+    """Fail-closed, viewer-safe summary of ``state/forward_books_universal_ledger.json``."""
+    p = base / "forward_books_universal_ledger.json"
+    kind, parsed = _snapshot(p)
+    raw = parsed.raw if (kind == "ok" and parsed is not None) else None
+    if not isinstance(raw, dict):
+        return _empty_forward_books_universal_ledger("not_built" if kind == "missing" else "tampered")
+    summ = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    posture_ok = (
+        raw.get("schema") == FORWARD_BOOKS_UNIVERSAL_LEDGER_SCHEMA
+        and raw.get("paper_shadow_only") is True
+        and raw.get("live_order_capable") is False
+        and raw.get("viewer_safe") is True
+        and isinstance(summ.get("active_books_total"), int)
+        and not isinstance(summ.get("active_books_total"), bool)
+    )
+    if not (posture_ok and _fe_dual_seal_ok(raw) and _lpr_viewer_safe(raw) and not _contains_forbidden_key(raw)):
+        return _empty_forward_books_universal_ledger("tampered")
+    anomaly_books: List[dict] = []
+    for row in (raw.get("books") or []):
+        if not isinstance(row, dict) or row.get("anomaly_detected") is not True:
+            continue
+        bname = _fe_tok(row.get("book"))
+        if not bname:
+            continue
+        anomaly_books.append({
+            "book": bname,
+            "cum_return_pct": _clean_dec_pct_str(row.get("cum_return_pct"), "0.0000"),
+            "anomaly_guarded_return_pct": _clean_dec_pct_str(row.get("anomaly_guarded_return_pct"), "0.0000"),
+            "forward_verdict": _fe_tok(row.get("forward_verdict")) or "ANOMALY_FLAGGED",
+        })
+        if len(anomaly_books) >= 12:
+            break
+    return {
+        "schema": FORWARD_BOOKS_UNIVERSAL_LEDGER_SCHEMA,
+        "version": FRONTIER_ENGINES_V22_1_VERSION,
+        "available": True,
+        "status": "verified",
+        "sha12": str(raw.get("snapshot_sha256") or "")[:12].lower(),
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "viewer_safe": True,
+        "data_origin": _fe_tok(raw.get("data_origin")) or "UNKNOWN",
+        "as_of_utc": _fe_text(raw.get("as_of_utc"), 48),
+        "active_books_total": _fe_int(summ.get("active_books_total")) or 0,
+        "books_scored_total": _fe_int(summ.get("books_scored_total")) or 0,
+        "books_missing_forward_record": _fe_int(summ.get("books_missing_forward_record")) or 0,
+        "forward_only_51_total": _fe_int(summ.get("forward_only_51_total")) or 51,
+        "forward_only_51_scored": _fe_int(summ.get("forward_only_51_scored")) or 0,
+        "forward_only_51_missing": _fe_int(summ.get("forward_only_51_missing")) or 0,
+        "desk_forward_books_total": _fe_int(summ.get("desk_forward_books_total")) or 0,
+        "stack_sleeves_total": _fe_int(summ.get("stack_sleeves_total")) or 0,
+        "retired_excluded_count": _fe_int(summ.get("retired_excluded_count")) or 0,
+        "anomaly_flagged_count": _fe_int(summ.get("anomaly_flagged_count")) or 0,
+        "median_cum_return_pct": _clean_dec_pct_str(summ.get("median_cum_return_pct"), "0.0000"),
+        "median_guarded_return_pct": _clean_dec_pct_str(summ.get("median_guarded_return_pct"), "0.0000"),
+        "all_causal_prefixes_present": summ.get("all_causal_prefixes_present") is True,
+        "origin_counts": _fe_map(summ.get("origin_counts")),
+        "verdict_counts": _fe_map(summ.get("verdict_counts")),
+        "anomaly_books": anomaly_books,
+    }
+
+
+def forward_books_universal_ledger_snapshot(state_dir: Optional[Path] = None) -> dict:
+    """Lazy, mtime-cached, fail-closed dual-seal reader for ``state/forward_books_universal_ledger.json``."""
+    base = Path(state_dir) if state_dir is not None else STATE
+    sig = _file_signature(base / "forward_books_universal_ledger.json")
+    key = (str(base.absolute()), sig)
+    with _W51_FWD_LOCK:
+        hit = _W51_FWD_CACHE.get("entry")
+        if hit is not None and hit[0] == key:
+            return json.loads(hit[1])
+    out = _build_forward_books_universal_ledger_summary(base)
+    wire = json.dumps(out, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    if _file_signature(base / "forward_books_universal_ledger.json") == sig:
+        with _W51_FWD_LOCK:
+            _W51_FWD_CACHE["entry"] = (key, wire)
+    return json.loads(wire)
+
+
 def _frontier_rollup_files() -> Tuple[str, ...]:
     """Every file the cached roll-up reads: the 13 Wave 40-41 engine snapshots, the 4 Wave 42-B recorder snapshots, the 8
-    Wave 43-46 snapshots (Wave 46-C), and the Wave 49 F01-F08 suite + Rust N-API benchmark + fleet audit files."""
+    Wave 43-46 snapshots (Wave 46-C), the Wave 49 F01-F08 suite + Rust N-API benchmark + fleet audit, and the 3 Wave 50+51 suites."""
     return (tuple(spec[1] for spec in _FRONTIER_ENGINE_SNAPSHOTS) + tuple(spec[1] for spec in _LIVE_PUBLIC_RECORDERS)
             + tuple(spec[1] for spec in _WAVE43_46_SNAPSHOTS)
-            + ("frontiers_v2_suite.json", "rust_napi_fleet_benchmark.json", "fleet_live_audit.json"))
+            + ("frontiers_v2_suite.json", "rust_napi_fleet_benchmark.json", "fleet_live_audit.json",
+               "lake_full_utilization_suite.json", "live_rail_promotion_matrix.json", "forward_books_universal_ledger.json"))
 
 
 def _build_frontier_engines_summary(base: Path) -> dict:
@@ -12003,6 +12382,9 @@ def _build_frontier_engines_summary(base: Path) -> dict:
         "wave43_46_snapshots": _build_wave43_46_snapshots(base),
         "frontiers_v2_suite": _build_frontiers_v2_suite_summary(base, fallback_frontiers=frontiers),
         "rust_napi_telemetry": _build_rust_napi_telemetry(base),
+        "lake_full_utilization_suite": lake_full_utilization_suite_snapshot(base),
+        "live_rail_promotion_matrix": live_rail_promotion_matrix_snapshot(base),
+        "forward_books_universal_ledger": forward_books_universal_ledger_snapshot(base),
     }
 
 
@@ -12089,10 +12471,14 @@ def overview() -> dict:
             flags.append({"runner": b, "flag": "PAUSED"})
         if c.get("level"):
             flags.append({"runner": b, "flag": f"CIRCUIT L{c.get('level')}"})
+    active_tn_runner = read_active_testnet_runner(STATE, default="stack_core")
+    if isinstance(tn, dict):
+        tn["active_runner"] = active_tn_runner
     out = {"now": iso_now(), "health": {"bad": [_safe_telemetry_str(b, 2000) for b in _as_list(h.get("bad"))],
                                         "at": _safe_telemetry_str(h["at"]) if h.get("at") else None,
                                         "took_s": h.get("took_s"), "running": h.get("running"), "n_lines": len(h.get("lines") or [])},
-           "runners": rn, "books": books, "testnet": tn, "loops": loops(), "tape": tape(), "ticks": {k: {kk: vv for kk, vv in v.items() if kk != "log"} if isinstance(v, dict) else v for k, v in ticks().items()},
+           "runners": rn, "books": books, "testnet": tn, "active_testnet_runner": active_tn_runner,
+           "loops": loops(), "tape": tape(), "ticks": {k: {kk: vv for kk, vv in v.items() if kk != "log"} if isinstance(v, dict) else v for k, v in ticks().items()},
            "flags": flags, "machine": machine(), "mainnet": _mainnet_brief(), "notices": _notices_brief()}
     out.update(ops_telemetry(_overview=out))
     out["alert_triage"] = out["intel_workbench"]["alert_triage"]
@@ -12101,15 +12487,27 @@ def overview() -> dict:
         out["frontier_engines_v22_1"] = fe
         out["missed_frontiers_f01_f08"] = fe.get("frontiers_v2_suite") or (fe.get("structural_edges") or {}).get("missed_frontiers") or {}
         out["rust_napi_telemetry"] = fe.get("rust_napi_telemetry") or {}
+        out["lake_full_utilization_suite"] = fe.get("lake_full_utilization_suite") or _empty_lake_full_utilization_suite()
+        out["live_rail_promotion_matrix"] = fe.get("live_rail_promotion_matrix") or _empty_live_rail_promotion_matrix()
+        out["forward_books_universal_ledger"] = fe.get("forward_books_universal_ledger") or _empty_forward_books_universal_ledger()
     except Exception as e:  # noqa: BLE001 - the front page never fails on one roll-up
         out["frontier_engines_v22_1"] = {"schema": FRONTIER_ENGINES_V22_1_SCHEMA, "available": False,
                                          "error": _safe_telemetry_str(type(e).__name__)}
         out["missed_frontiers_f01_f08"] = {"schema": FRONTIERS_V2_SUITE_SCHEMA, "available": False, "frontiers": []}
         out["rust_napi_telemetry"] = {"schema": RUST_NAPI_TELEMETRY_SCHEMA, "available": False}
+        out["lake_full_utilization_suite"] = _empty_lake_full_utilization_suite()
+        out["live_rail_promotion_matrix"] = _empty_live_rail_promotion_matrix()
+        out["forward_books_universal_ledger"] = _empty_forward_books_universal_ledger()
     try:
         out["kill_status"] = _kill_status_zero_cap_brief(ROOT)
     except Exception:  # noqa: BLE001 - never fail overview on kill_status summary
         out["kill_status"] = {"zero_cap_bots": {"total": 11, "halted_count": 0, "unknown_count": 0, "bots": {}}}
+    try:
+        iw_sum = (out.get("intel_workbench") or {}).get("intel_summary") if isinstance(out.get("intel_workbench"), dict) else {}
+        vr = iw_sum.get("multi_venue_golive_connector") if isinstance(iw_sum, dict) else {}
+        out["header_health_audit"] = classify_setup_and_header_health(vr if isinstance(vr, dict) else {}, out)
+    except Exception:  # noqa: BLE001 - fail closed without breaking overview
+        out["header_health_audit"] = classify_setup_and_header_health({}, {})
     return out
 
 

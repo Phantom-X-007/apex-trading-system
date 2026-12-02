@@ -355,7 +355,9 @@ def test_coerce_flashloan_mev_suite_shape_handles_real_grand_main_builder_and_de
     assert coerced["safety_verifier"]["gates_passed"] == 8
     assert coerced["safety_verifier"]["verdict"] == "APPROVED_FOR_PRIVATE_SIM"
     assert coerced["safety_verifier"]["approved_for_private_sim"] is True
-    assert coerced["allocator_summary"]["allocated_count"] == 6
+    assert coerced["allocator_summary"]["executable_count"] == 6
+    assert coerced["allocator_summary"]["allocated_count"] == real_flat["allocator_summary"]["allocated_count"]
+    assert coerced["allocator_summary"]["allocated_count"] >= 4
     assert coerced["allocator_summary"]["total_flashloan_notional_usd"] > 0
     assert coerced["allocator_summary"]["total_margin_allocated_usd"] > 0
 

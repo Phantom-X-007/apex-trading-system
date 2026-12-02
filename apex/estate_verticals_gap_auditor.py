@@ -80,9 +80,10 @@ LIVE_ORDER_CAPABLE: bool = False
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 SCHEMA: str = "apex.estate_verticals_gap_audit.v1"
 WAVE: str = "35-A"
-TARGET_CONTROL_CENTER_VERSION: str = "23.0.0"
+TARGET_CONTROL_CENTER_VERSION: str = "23.1.0"
 CAPSTONE_WAVE: str = "46-C"
 WAVE49_CAPSTONE_TAG: str = "49-CAPSTONE"
+WAVE51_CAPSTONE_TAG: str = "51-CAPSTONE"
 
 STATUS_LIVE_CAPABLE_DISARMED: str = "LIVE_CAPABLE_DISARMED"
 STATUS_COVERED_REAL_DATA_VERIFIED: str = "COVERED_REAL_DATA_VERIFIED"
@@ -1195,6 +1196,182 @@ def load_frontiers_v2_suite_snapshot(state_dir: Optional[Path]) -> Dict[str, Any
     return entry
 
 
+# Wave 50-5 / Wave 51 Capstone: declarative stdlib mirror of WAVE50_DOMAIN_EVIDENCE_MAP
+# (apex/fund/lake_full_utilization_suite.py; never imported here so EVGA stays 100% stdlib-only).
+_WAVE50_LAKE_CONSUMER: str = "apex/fund/lake_full_utilization_suite.py"
+_WAVE50_RECORDER_MOD: str = "apex/fund/public_pillar_recorders.py"
+
+WAVE50_DOMAIN_EVIDENCE_MAP: Dict[str, Dict[str, Any]] = {
+    "h1_fresh": {"domain_key": "h1_fresh", "dataset_key": "data/h1_fresh", "pillar_id": "P02", "evidence_file": "p02_h1_fresh_grid_book.json", "schema": "apex.p02_h1_fresh_grid_book.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": None},
+    "etf": {"domain_key": "etf", "dataset_key": "data/etf", "pillar_id": "P06", "evidence_file": "p06_tradfi_gold_forward_book.json", "schema": "apex.p06_tradfi_gold_forward_book.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": None},
+    "unlocks": {"domain_key": "unlocks", "dataset_key": "data/unlocks", "pillar_id": "P05", "evidence_file": "p05_events_forward_book.json", "schema": "apex.p05_events_forward_book.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": None},
+    "binance_tradfi": {"domain_key": "binance_tradfi", "dataset_key": "data/binance_tradfi", "pillar_id": "P06", "evidence_file": "p06_tradfi_gold_forward_book.json", "schema": "apex.p06_tradfi_gold_forward_book.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": None},
+    "binance_bvol": {"domain_key": "binance_bvol", "dataset_key": "data/binance_bvol", "pillar_id": "P04", "evidence_file": "p04_deribit_vol_surface.json", "schema": "apex.p04_deribit_vol_surface.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": _WAVE50_RECORDER_MOD},
+    "live_paxg": {"domain_key": "live_paxg", "dataset_key": "data/live_paxg", "pillar_id": "P06", "evidence_file": "p06_tradfi_gold_forward_book.json", "schema": "apex.p06_tradfi_gold_forward_book.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": None},
+    "listing_long": {"domain_key": "listing_long", "dataset_key": "data/listing_long", "pillar_id": "P05", "evidence_file": "p05_events_forward_book.json", "schema": "apex.p05_events_forward_book.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": None},
+    "futures_delist": {"domain_key": "futures_delist", "dataset_key": "data/futures_delist", "pillar_id": "P05", "evidence_file": "p05_events_forward_book.json", "schema": "apex.p05_events_forward_book.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": None},
+    "depth": {"domain_key": "depth", "dataset_key": "data/depth", "pillar_id": "P07", "evidence_file": "p07_l2_cascade_forward_book.json", "schema": "apex.p07_l2_cascade_forward_book.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": _WAVE50_RECORDER_MOD},
+    "m1": {"domain_key": "m1", "dataset_key": "data/m1", "pillar_id": "P07", "evidence_file": "p07_l2_cascade_forward_book.json", "schema": "apex.p07_l2_cascade_forward_book.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": _WAVE50_RECORDER_MOD},
+    "universe_ohlcv": {"domain_key": "universe_ohlcv", "dataset_key": "data/universe_ohlcv", "pillar_id": "P14", "evidence_file": "p14_hl_maker_residual_book.json", "schema": "apex.p14_hl_maker_residual_book.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": None},
+    "llama": {"domain_key": "llama", "dataset_key": "data/llama", "pillar_id": "P10", "evidence_file": "p10_defi_yield_router_book.json", "schema": "apex.p10_defi_yield_router_book.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": _WAVE50_RECORDER_MOD},
+    "notices": {"domain_key": "notices", "dataset_key": "data/notices", "pillar_id": "P05", "evidence_file": "p05_events_forward_book.json", "schema": "apex.p05_events_forward_book.v1", "consumer_module": _WAVE50_LAKE_CONSUMER, "recorder_module": None},
+}
+
+_WAVE50_PILLAR_BOOK_SCHEMAS: Dict[str, str] = {
+    "p02_h1_fresh_grid_book.json": "apex.p02_h1_fresh_grid_book.v1",
+    "p04_deribit_vol_surface.json": "apex.p04_deribit_vol_surface.v1",
+    "p05_events_forward_book.json": "apex.p05_events_forward_book.v1",
+    "p06_tradfi_gold_forward_book.json": "apex.p06_tradfi_gold_forward_book.v1",
+    "p07_l2_cascade_forward_book.json": "apex.p07_l2_cascade_forward_book.v1",
+    "p10_defi_yield_router_book.json": "apex.p10_defi_yield_router_book.v1",
+    "p11_weather_resolution_journal.json": "apex.p11_weather_resolution_journal.v1",
+    "p14_hl_maker_residual_book.json": "apex.p14_hl_maker_residual_book.v1",
+    "p15_peg_kimchi_episodes.json": "apex.p15_peg_kimchi_episodes.v1",
+}
+
+_WAVE50_51_MODULES: Tuple[str, ...] = (
+    "apex/app/w50_truth_patches.py",
+    "apex/fund/lake_full_utilization_suite.py",
+    "apex/fund/public_pillar_recorders.py",
+    "apex/fund/live_rail_promotion_matrix.py",
+    "apex/fund/forward_books_universal_scorer.py",
+)
+
+_WAVE50_51_SUITES: Tuple[Tuple[str, str, str, str], ...] = (
+    ("lake_full_utilization_suite", "lake_full_utilization_suite.json", "apex.fund.lake_full_utilization_suite.v1", "apex/fund/lake_full_utilization_suite.py"),
+    ("live_rail_promotion_matrix", "live_rail_promotion_matrix.json", "apex.live_rail_promotion_matrix.v1", "apex/fund/live_rail_promotion_matrix.py"),
+    ("forward_books_universal_ledger", "forward_books_universal_ledger.json", "apex.forward_books_universal_ledger.v1", "apex/fund/forward_books_universal_scorer.py"),
+)
+_WAVE50_BOOK_CACHE: Dict[Tuple[str, int, int], bool] = {}
+_WAVE50_51_SUITE_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+
+
+def _dual_seal_verified(obj: Mapping[str, Any]) -> bool:
+    """Require BOTH ``snapshot_sha256`` and ``content_sha256`` present, equal, and matching canonical body."""
+    s_sha = obj.get("snapshot_sha256")
+    c_sha = obj.get("content_sha256")
+    if not isinstance(s_sha, str) or not isinstance(c_sha, str) or len(s_sha) != 64 or len(c_sha) != 64:
+        return False
+    if not hmac.compare_digest(s_sha.lower(), c_sha.lower()):
+        return False
+    return _seal_verified(obj)
+
+
+def _wave50_pillar_book_sealed(state_dir: Optional[Path], fname: str) -> bool:
+    """Fail-closed check: Wave 50 pillar evidence file exists on disk, parses strictly, matches schema, and verifies dual seal."""
+    expected_schema = _WAVE50_PILLAR_BOOK_SCHEMAS.get(fname)
+    if expected_schema is None or state_dir is None:
+        return False
+    path = _safe_state_path(state_dir, fname)
+    try:
+        st = path.stat() if path is not None and path.is_file() else None
+    except OSError:
+        st = None
+    if st is None or path is None or st.st_size > MAX_STATE_JSON_BYTES:
+        return False
+    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _WAVE50_BOOK_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    text = _read_text_bounded(path, MAX_STATE_JSON_BYTES)
+    try:
+        obj = _strict_json_loads(text) if text is not None else None
+    except (ValueError, RecursionError):
+        obj = None
+    ok = bool(
+        isinstance(obj, Mapping)
+        and obj.get("schema") == expected_schema
+        and obj.get("paper_shadow_only") is True
+        and obj.get("live_order_capable") is False
+        and _dual_seal_verified(obj)
+    )
+    if len(_WAVE50_BOOK_CACHE) > 256:
+        _WAVE50_BOOK_CACHE.clear()
+    _WAVE50_BOOK_CACHE[cache_key] = ok
+    return ok
+
+
+def load_wave50_51_suite_snapshots(state_dir: Optional[Path]) -> Dict[str, Dict[str, Any]]:
+    """Read & verify the 3 dual-sealed Wave 50+51 master suite snapshots fail-closed."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, fname, schema, engine in _WAVE50_51_SUITES:
+        entry: Dict[str, Any] = {
+            "key": key,
+            "artifact": f"state/{fname}",
+            "engine": _logical_name(engine),
+            "status": "absent",
+            "seal_verified": False,
+            "summary": {},
+        }
+        path = _safe_state_path(state_dir, fname) if state_dir is not None else None
+        try:
+            st = path.stat() if path is not None and path.is_file() else None
+        except OSError:
+            st = None
+        if st is not None and st.st_size > MAX_STATE_JSON_BYTES:
+            entry["status"] = "too_large"
+            out[key] = entry
+            continue
+        if st is None or path is None:
+            out[key] = entry
+            continue
+        cache_key = (str(path), st.st_mtime_ns, st.st_size)
+        cached = _WAVE50_51_SUITE_CACHE.get(cache_key)
+        if cached is None:
+            text = _read_text_bounded(path, MAX_STATE_JSON_BYTES)
+            try:
+                obj = _strict_json_loads(text) if text is not None else None
+            except (ValueError, RecursionError):
+                obj = None
+            cached = {"status": "corrupt", "seal_verified": False, "summary": {}}
+            if isinstance(obj, Mapping):
+                posture_ok = (
+                    obj.get("schema") == schema
+                    and obj.get("paper_shadow_only") is True
+                    and obj.get("live_order_capable") is False
+                )
+                if key == "live_rail_promotion_matrix":
+                    posture_ok = posture_ok and obj.get("arming_state") == "DISARMED_BY_DEFAULT"
+                sealed = posture_ok and _dual_seal_verified(obj)
+                if sealed:
+                    summ_out: Dict[str, Any] = {}
+                    if key == "lake_full_utilization_suite":
+                        cp = obj.get("causal_proofs_summary") if isinstance(obj.get("causal_proofs_summary"), Mapping) else {}
+                        summ_out = {
+                            "domains_covered_count": _int_or_none(obj.get("domains_covered_count")) or 0,
+                            "domains_targeted_count": _int_or_none(obj.get("domains_targeted_count")) or 13,
+                            "causal_proofs_passed": _int_or_none(cp.get("passed_count")) or 0,
+                            "all_causal_proofs_passed": cp.get("all_passed") is True,
+                        }
+                    elif key == "live_rail_promotion_matrix":
+                        sr = obj.get("summary") if isinstance(obj.get("summary"), Mapping) else {}
+                        summ_out = {
+                            "active_strategies_count": _int_or_none(sr.get("active_strategies_count")) or 0,
+                            "active_with_live_rail_count": _int_or_none(sr.get("active_with_live_rail_count")) or 0,
+                            "live_rails_total_count": _int_or_none(sr.get("live_rails_total_count")) or 7,
+                            "live_rails_disarmed_count": _int_or_none(sr.get("live_rails_disarmed_count")) or 7,
+                            "retired_mapped_to_live_rail_count": _int_or_none(sr.get("retired_mapped_to_live_rail_count")) or 0,
+                        }
+                    elif key == "forward_books_universal_ledger":
+                        sr = obj.get("summary") if isinstance(obj.get("summary"), Mapping) else {}
+                        summ_out = {
+                            "active_books_total": _int_or_none(sr.get("active_books_total")) or 0,
+                            "books_scored_total": _int_or_none(sr.get("books_scored_total")) or 0,
+                            "books_missing_forward_record": _int_or_none(sr.get("books_missing_forward_record")) or 0,
+                            "retired_excluded_count": _int_or_none(sr.get("retired_excluded_count")) or 0,
+                            "anomaly_flagged_count": _int_or_none(sr.get("anomaly_flagged_count")) or 0,
+                        }
+                    cached = {"status": "sealed", "seal_verified": True, "summary": summ_out}
+                else:
+                    cached = {"status": "unsealed", "seal_verified": False, "summary": {}}
+            if len(_WAVE50_51_SUITE_CACHE) > 64:
+                _WAVE50_51_SUITE_CACHE.clear()
+            _WAVE50_51_SUITE_CACHE[cache_key] = cached
+        entry.update(status=cached["status"], seal_verified=cached["seal_verified"], summary=dict(cached["summary"]))
+        out[key] = entry
+    return out
+
+
 def _pillar_assets_present(root: Path, pid: str) -> List[str]:
     present: List[str] = []
     for rel in _PILLAR_ASSETS.get(pid, ()):
@@ -1430,13 +1607,13 @@ _DATASETS: Tuple[Dict[str, Any], ...] = (
         ("apex/data/hourly.py", "apex/data/perp_universe.py", "apex/data/perp_ohlcv.py", "apex/vol_band.py", "apex/carry_timing.py"),
         ("paper",), True,
         "The 30-coin Binance USD-M 1h lake (monthly archives, up to 57 months from 2022-01): the backbone of trend, band and carry research. "
-        "Real forward paper books run on it, but most intraday signal families have never had one registered full-lake walk-forward verdict."),
+        "Real forward paper books run on it, and Wave 50-5 cross-checks it against fresh 1h bars."),
     _ds("live_hl",
         ("apex/desk/analyst.py", "apex/carry_sameday_and_glide_study.py", "apex/desk/desk.py"),
         ("paper",), True,
         "Hyperliquid own-venue 1h bars plus hourly funding for 30 coins: the exact venue we trade, so the cleanest cost-realistic research tape."),
-    _ds("h1_fresh", ("apex/data/hourly.py",), (), False,
-        "Fresh 1h parquet pulls with no engine reading them: a refreshed-bars goldmine that should replace or cross-check the archive tape."),
+    _ds("h1_fresh", ("apex/data/hourly.py", _WAVE50_LAKE_CONSUMER), (WAVE50_DOMAIN_EVIDENCE_MAP["h1_fresh"]["evidence_file"],), True,
+        "Fresh 1h parquet pulls wired into Wave 50-5 P02 grid book and archive cross-check (requires sealed p02_h1_fresh_grid_book.json on disk)."),
     _ds("funding",
         ("apex/data/funding.py", "apex/carry_sameday_and_glide_study.py", "apex/strategies/funding_dispersion_carry.py"),
         ("funding_basis.json",), True,
@@ -1449,49 +1626,48 @@ _DATASETS: Tuple[Dict[str, Any], ...] = (
         ("apex/carry.py", "apex/strategies/spot_perp_basis.py", "apex/data/cross.py"),
         ("funding_basis.json",), True,
         "775 spot parquets that pair with the funding lake for spot-perp cash-and-carry basis; wired into carry and basis engines."),
-    _ds("etf", ("apex/roc_reset.py", "apex/perp_book.py", "apex/strategies/macro_cross_asset_alpha.py"), (), False,
-        "Daily commodity/macro ETF history for rotation research; touched by study code only, with no registered forward book."),
+    _ds("etf", ("apex/roc_reset.py", "apex/perp_book.py", "apex/strategies/macro_cross_asset_alpha.py", _WAVE50_LAKE_CONSUMER),
+        (WAVE50_DOMAIN_EVIDENCE_MAP["etf"]["evidence_file"],), True,
+        "Daily commodity/macro ETF history wired into Wave 50-5 P06 TradFi/gold forward paper book (requires sealed p06_tradfi_gold_forward_book.json)."),
     _ds("etf_live", ("apex/fund/macro_shadow.py", "apex/fund/market_regime_specialist_matrix.py", "apex/roc_reset.py"),
         ("paper",), True,
         "Live ETF recorder that feeds the macro shadow and regime matrix on paper."),
-    _ds("unlocks", ("apex/data/unlocks.py", "apex/strategies/meme_listing_unlock_alpha.py", "apex/lockup_short.py"),
-        (), False,
-        "Public token-unlock schedules for roughly 330 tokens. The unlock_short study survived its holdout but missed the top deflated-Sharpe "
-        "gate, so it earned forward paper only, not capital."),
+    _ds("unlocks", ("apex/data/unlocks.py", "apex/strategies/meme_listing_unlock_alpha.py", "apex/lockup_short.py", _WAVE50_LAKE_CONSUMER),
+        (WAVE50_DOMAIN_EVIDENCE_MAP["unlocks"]["evidence_file"],), True,
+        "Public token-unlock schedules for roughly 330 tokens (early lockup-short missed the top deflated-Sharpe gate) now wired into Wave 50-5 P05 unified event forward paper book (requires sealed p05_events_forward_book.json)."),
     _ds("xyz", ("apex/hl_xyz.py", "apex/xyz_orb.py", "apex/strategies/hip3_weekend_gap_arb.py"),
         ("xyz_orb",), True,
         "HIP-3 xyz equity, commodity and gold perp history: the 24/7 proxy for TradFi that closed cash markets cannot offer."),
-    _ds("binance_tradfi", ("apex/data/cross.py", "apex/fund/omni_market_unified_stack.py", "apex/strategies/builder_markets_super_engine.py"),
-        (), False,
-        "Binance TradFi perp history (stocks, metals, oil) for cross-venue gap and basis work; consumed by research stacks, not a live book."),
-    _ds("binance_bvol", ("apex/data/bvol.py", "apex/move_fade.py", "apex/strategies/onchain_defi_vrp_events_engine.py"),
-        (), False,
-        "Binance BVOL implied-vol index history: only a couple of series, so volatility-risk-premium work has an implied leg but no options chains."),
-    _ds("live_paxg", ("apex/fund/estate_shadow.py",), (), False,
-        "A single PAXG 5-minute series for tokenised-gold work: a tiny sample consumed by one shadow module."),
-    _ds("listing_long", ("apex/listing_long.py", "apex/futures_delist.py", "apex/data/notices.py", "apex/hl_edge.py"),
-        (), False,
-        "Roughly 9.7k files of listing-event tape: the largest event-study base on disk, with no registered forward book on top of it."),
-    _ds("futures_delist", ("apex/futures_delist.py", "apex/fund/benchmark_certifier.py", "apex/fund/pareto_capital_allocator.py"),
-        (), False,
-        "About 3.3k files of delisted-perp history that remove survivorship bias and feed forced-selling studies."),
-    _ds("depth", ("apex/data/depth.py", "apex/strategies/l2_depth_maker_mm_super_engine.py", "apex/hl_depth.py"),
-        (), False,
-        "555 coins of Binance order-book depth summaries sampled roughly every fifth day: a liquidity and skew regime filter, NOT tick-level "
-        "L2, so it cannot prove a microstructure edge on its own."),
-    _ds("m1", ("apex/scalp1m.py", "apex/deep1m.py", "apex/m1search.py", "apex/combine_test.py"),
-        (), False,
-        "1-minute bars with taker-buy volume for the 10 most liquid perps, 2024-01 to 2026-09: enough for funding-reset-hour and session "
-        "micro-seasonality, but minute edges rarely survive Hyperliquid taker fees."),
-    _ds("universe_ohlcv", ("apex/data/perp_ohlcv.py", "apex/factor_zoo.py", "apex/fund/omni_market_unified_stack.py"),
-        (), False,
-        "900 files of wide-universe OHLCV that support cross-sectional factor and stat-arb research well beyond the 30 core coins."),
-    _ds("llama", ("apex/data/cross.py", "apex/data/fees.py", "apex/hl_supply.py", "apex/treasury_yield_engine.py"),
-        (), False,
-        "Public DeFi stablecoin-supply and TVL series used for yield and flow context; not yet driving a fixed-yield rotation book."),
-    _ds("notices", ("apex/data/notices.py", "apex/hl_notice.py", "apex/futures_delist.py"),
-        (), False,
-        "242 saved exchange notice bodies (listings, delistings): public text for event studies; feeds studies, not a live reaction desk."),
+    _ds("binance_tradfi", ("apex/data/cross.py", "apex/fund/omni_market_unified_stack.py", "apex/strategies/builder_markets_super_engine.py", _WAVE50_LAKE_CONSUMER),
+        (WAVE50_DOMAIN_EVIDENCE_MAP["binance_tradfi"]["evidence_file"],), True,
+        "Binance TradFi perp history (stocks, metals, oil) wired into Wave 50-5 P06 forward paper book (requires sealed p06_tradfi_gold_forward_book.json)."),
+    _ds("binance_bvol", ("apex/data/bvol.py", "apex/move_fade.py", "apex/strategies/onchain_defi_vrp_events_engine.py", _WAVE50_LAKE_CONSUMER, _WAVE50_RECORDER_MOD),
+        (WAVE50_DOMAIN_EVIDENCE_MAP["binance_bvol"]["evidence_file"],), True,
+        "Binance BVOL implied-vol index history merged with zero-key Deribit option surface in Wave 50-5 P04 (requires sealed p04_deribit_vol_surface.json)."),
+    _ds("live_paxg", ("apex/fund/estate_shadow.py", _WAVE50_LAKE_CONSUMER),
+        (WAVE50_DOMAIN_EVIDENCE_MAP["live_paxg"]["evidence_file"],), True,
+        "PAXG tokenised-gold series wired into Wave 50-5 P06 cross-asset gold forward paper book (requires sealed p06_tradfi_gold_forward_book.json)."),
+    _ds("listing_long", ("apex/listing_long.py", "apex/futures_delist.py", "apex/data/notices.py", "apex/hl_edge.py", _WAVE50_LAKE_CONSUMER),
+        (WAVE50_DOMAIN_EVIDENCE_MAP["listing_long"]["evidence_file"],), True,
+        "Roughly 9.7k files of listing-event tape wired into Wave 50-5 P05 survivorship-free event book (requires sealed p05_events_forward_book.json)."),
+    _ds("futures_delist", ("apex/futures_delist.py", "apex/fund/benchmark_certifier.py", "apex/fund/pareto_capital_allocator.py", _WAVE50_LAKE_CONSUMER),
+        (WAVE50_DOMAIN_EVIDENCE_MAP["futures_delist"]["evidence_file"],), True,
+        "About 3.3k files of delisted-perp history wired into Wave 50-5 P05 survivorship-free event book (requires sealed p05_events_forward_book.json)."),
+    _ds("depth", ("apex/data/depth.py", "apex/strategies/l2_depth_maker_mm_super_engine.py", "apex/hl_depth.py", _WAVE50_LAKE_CONSUMER, _WAVE50_RECORDER_MOD),
+        (WAVE50_DOMAIN_EVIDENCE_MAP["depth"]["evidence_file"],), True,
+        "555 coins of Binance order-book depth summaries (NOT tick-level L2) paired with HL L2 snapshot in Wave 50-5 P07 cascade book (requires sealed p07_l2_cascade_forward_book.json)."),
+    _ds("m1", ("apex/scalp1m.py", "apex/deep1m.py", "apex/m1search.py", "apex/combine_test.py", _WAVE50_LAKE_CONSUMER, _WAVE50_RECORDER_MOD),
+        (WAVE50_DOMAIN_EVIDENCE_MAP["m1"]["evidence_file"],), True,
+        "1-minute bars with taker-buy volume (standalone 1m scalping loses to taker fees) wired into Wave 50-5 P07 fee-aware cascade-follow forward book (requires sealed p07_l2_cascade_forward_book.json)."),
+    _ds("universe_ohlcv", ("apex/data/perp_ohlcv.py", "apex/factor_zoo.py", "apex/fund/omni_market_unified_stack.py", _WAVE50_LAKE_CONSUMER),
+        (WAVE50_DOMAIN_EVIDENCE_MAP["universe_ohlcv"]["evidence_file"],), True,
+        "900 files of wide-universe OHLCV wired into Wave 50-5 P14 HL-tradable maker-only residual book (requires sealed p14_hl_maker_residual_book.json)."),
+    _ds("llama", ("apex/data/cross.py", "apex/data/fees.py", "apex/hl_supply.py", "apex/treasury_yield_engine.py", _WAVE50_LAKE_CONSUMER, _WAVE50_RECORDER_MOD),
+        (WAVE50_DOMAIN_EVIDENCE_MAP["llama"]["evidence_file"],), True,
+        "Public DeFi stablecoin-supply and TVL series wired into Wave 50-5 P10 net-yield router book (requires sealed p10_defi_yield_router_book.json)."),
+    _ds("notices", ("apex/data/notices.py", "apex/hl_notice.py", "apex/futures_delist.py", _WAVE50_LAKE_CONSUMER),
+        (WAVE50_DOMAIN_EVIDENCE_MAP["notices"]["evidence_file"],), True,
+        "242 saved exchange notice bodies wired into Wave 50-5 P05 unified event forward book (requires sealed p05_events_forward_book.json)."),
 )
 _DATASET_BY_KEY: Dict[str, Dict[str, Any]] = {d["key"]: d for d in _DATASETS}
 
@@ -1530,7 +1706,7 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         ("apex/alpha/intraday_breadth_engine.py", "apex/alpha/asia_breakout.py", "apex/alpha/fast_hull.py", "apex/alpha/frama_regime.py",
          "apex/alpha/trend_vt.py", "apex/scalp1m.py", "apex/deep1m.py", "apex/m1search.py", "apex/vwap_ema.py", "apex/lvn_reject.py",
          "apex/smc.py", "apex/strategies/microstructure_alpha.py", "apex/strategies/lead_lag_micro_alpha.py",
-         "apex/shizu_plus_alpha_lab.py", "apex/p02_intraday_1h_grid_lab.py"),
+         "apex/shizu_plus_alpha_lab.py", "apex/p02_intraday_1h_grid_lab.py", "apex/fund/lake_full_utilization_suite.py"),
         (), ("archive/futures_um", "live_hl", "h1_fresh", "m1", "universe_ohlcv"),
         ("paper", "paper_book_health_audit.json", "shizu_plus_alpha_lab.json", "p02_intraday_1h_grid.json"),
         "A wide engine family (breakouts, hull and FRAMA regimes, session and 1-minute searches) with four early paper-book sleeves ticking "
@@ -1558,7 +1734,8 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         ("apex/vol_premium.py", "apex/vol_premium_catbond.py", "apex/vol_surface_engine.py", "apex/options_hedger_engine.py",
          "apex/strategies/options_vol_surface.py", "apex/strategies/onchain_defi_vrp_events_engine.py", "apex/strategies/rough_vol_variance_arb.py",
          "apex/strategies/vol_dispersion_rv.py", "apex/options/vol_surface_tail_hedge.py", "apex/rates/usd_rate_map.py",
-         "apex/live_public_recorders_frontier.py", "apex/frontiers/f07_options_skew_gex.py"),
+         "apex/live_public_recorders_frontier.py", "apex/frontiers/f07_options_skew_gex.py",
+         "apex/fund/lake_full_utilization_suite.py", "apex/fund/public_pillar_recorders.py"),
         (), ("binance_bvol",),
         ("usd_rate_map.json", "vol_surface.json", "options_hedger.json", "deribit_options_live.json"),
         "An implied-vs-realized volatility framework, a vol-surface engine, tail-hedge overlay, the R1 USD rate-map recorder that prices "
@@ -1574,7 +1751,7 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         ("apex/lockup_short.py", "apex/listing_long.py", "apex/futures_delist.py", "apex/buy_the_breakers.py", "apex/hl_notice.py",
          "apex/event_blacklist.py", "apex/data/unlocks.py", "apex/data/notices.py", "apex/strategies/meme_listing_unlock_alpha.py",
          "apex/strategies/spot_basis_notices_delist_alpha.py", "apex/strategies/event_structural_alpha.py",
-         "apex/p05_unified_event_book.py", "apex/frontiers/f06_launchpool_premarket.py"),
+         "apex/p05_unified_event_book.py", "apex/frontiers/f06_launchpool_premarket.py", "apex/fund/lake_full_utilization_suite.py"),
         (), ("unlocks", "listing_long", "futures_delist", "notices", "llama"),
         ("paper", "p05_unified_event_book.json"),
         "The richest event tape on disk (unlock schedules, about 9.7k listing files, about 3.3k delisting files, 242 notices) with studies for "
@@ -1588,7 +1765,7 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         ("apex/hl_xyz.py", "apex/xyz_mm.py", "apex/xyz_mom.py", "apex/xyz_orb.py", "apex/strategies/hip3_weekend_gap_arb.py",
          "apex/strategies/index_rebalance_xyz.py", "apex/strategies/macro_cross_asset_alpha.py", "apex/strategies/xyz_clientele_tug.py",
          "apex/strategies/hip3_corporate_action_guard.py", "apex/fund/xyz_shadow.py", "apex/fund/macro_shadow.py", "apex/tv_gold.py",
-         "apex/mt5_demo_desk.py", "apex/frontiers/f04_cme_weekend_gap.py"),
+         "apex/mt5_demo_desk.py", "apex/frontiers/f04_cme_weekend_gap.py", "apex/fund/lake_full_utilization_suite.py"),
         (), ("xyz", "binance_tradfi", "etf", "etf_live", "live_paxg"),
         ("xyz_orb", "paper", "universal_strategy_registry.json", "mt5_demo_desk.json"),
         "Real xyz, Binance TradFi and ETF history with a weekend-gap, opening-range, momentum and market-making family and a corporate-action "
@@ -1604,7 +1781,7 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
          "apex/strategies/liquidation_cascade.py", "apex/strategies/liq_map.py", "apex/alpha/liquidation_cascade_rebound.py",
          "apex/strategies/hlp_liquidation_oi_flow_alpha.py", "apex/hl_depth.py", "apex/strategies/l2_depth_maker_mm_super_engine.py",
          "apex/adl.py", "apex/firepit_preliq_evc_engine.py", "apex/desk/intafaced_mm_engine.py",
-         "apex/frontiers/f02_microstructure_l2.py"),
+         "apex/frontiers/f02_microstructure_l2.py", "apex/fund/lake_full_utilization_suite.py", "apex/fund/public_pillar_recorders.py"),
         (), ("depth", "live_hl"),
         ("liq_squeeze_radar.json", "liq_map", "firepit_preliq_evc.json", "intafaced_mm_desk.json"),
         "A squeeze radar, cascade-fade and liquidation-map stack, an L2 depth maker engine and a pre-liquidation scanner, all running on real "
@@ -1653,7 +1830,8 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         ("apex/collateral_stacking_engine.py", "apex/treasury_yield_engine.py", "apex/desk/treasury_router.py", "apex/desk/margin_yield_optimizer.py",
          "apex/fund/portfolio_margin_recycler.py", "apex/desk/cross_venue_margin_rebalancer.py", "apex/strategies/peg_and_yield_arb.py",
          "apex/alpha/lst_peg_yield_arb.py", "apex/desk/intafaced_mm_engine.py", "apex/live_public_recorders_frontier.py",
-         "apex/frontiers/f01_portfolio_margin.py", "apex/frontiers/f05_pendle_yield_rotator.py"),
+         "apex/frontiers/f01_portfolio_margin.py", "apex/frontiers/f05_pendle_yield_rotator.py",
+         "apex/fund/lake_full_utilization_suite.py", "apex/fund/public_pillar_recorders.py"),
         (), ("llama",),
         ("treasury_yield.json", "composable_pod_stack.json", "intafaced_mm_desk.json", "defi_yields_pendle_live.json"),
         "A haircut-aware collateral-stacking model and a treasury yield router that rank idle margin against T-bill, staking, vault and lending "
@@ -1667,7 +1845,7 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_PARTIAL_OFFLINE_ONLY, "1.20",
         ("apex/prediction_arb_engine.py", "apex/weather_markets.py", "apex/strategies/prediction_market_arb.py",
          "apex/strategies/prediction_outcome_super_engine.py", "apex/prediction_weather_live_edge.py",
-         "apex/live_public_recorders_frontier.py"),
+         "apex/live_public_recorders_frontier.py", "apex/fund/lake_full_utilization_suite.py", "apex/fund/public_pillar_recorders.py"),
         (), (),
         ("prediction_arb.json", "weather_markets.json", "prediction_weather_live_edge.json", "prediction_weather_calibration.json"),
         "Prediction-market arbitrage and an ensemble-weather model that compares forecast probabilities with market prices, with a recorder "
@@ -1701,7 +1879,8 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
          "apex/fund/independent_multi_stack_netter.py", "apex/unified_risk_credit_mesh.py", "apex/risk/governor.py", "apex/risk/stress_engine.py",
          "apex/risk_guardrails.py", "apex/portfolio.py", "apex/cross_desk_alpha_bridge.py", "apex/features/frontier_feature_store.py",
          "apex/ml/causal_meta_labeler.py", "apex/ensemble/frontier_meta_ensemble.py", "apex/coupled_alpha_discovery_lab.py",
-         "apex/master_couplings_real_data_lab.py", "apex/couplings_c01_c15.py", "apex/frontiers/suite.py"),
+         "apex/master_couplings_real_data_lab.py", "apex/couplings_c01_c15.py", "apex/frontiers/suite.py",
+         "apex/fund/forward_books_universal_scorer.py"),
         ("apex/risk_guardrails.py",), (),
         ("composable_pod_stack.json", "secrets_frontier_live.json", "portfolio_risk.json", "cross_desk_alpha_bridge.json",
          "frontier_ml_ensemble.json", "coupled_alpha_discovery_lab.json", "master_couplings_real_data_lab.json"),
@@ -1716,7 +1895,7 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         ("apex/statarb.py", "apex/statarb_band.py", "apex/pairs_arb.py", "apex/strategies/stat_arb_pca.py", "apex/strategies/kalman_ecosystem_pairs_alpha.py",
          "apex/strategies/crypto_factor_model.py", "apex/strategies/orthogonal_factors.py", "apex/factor_zoo.py", "apex/fade_residual.py",
          "apex/factor_hedge_engine.py", "apex/dispersion_rev.py", "apex/fund/statarb_shadow.py", "apex/hl_tradable_kalman_statarb.py",
-         "apex/p14_hl_maker_residual_book.py"),
+         "apex/p14_hl_maker_residual_book.py", "apex/fund/lake_full_utilization_suite.py"),
         (), ("universe_ohlcv", "archive/futures_um", "live_hl"),
         ("factor_hedge.json", "paper", "hl_kalman_statarb.json", "p14_hl_maker_residual.json"),
         "PCA stat-arb, Kalman pairs, a factor zoo and residual hedging are all built, with a shadow book; 900 wide-universe files provide the "
@@ -1729,7 +1908,8 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         STATUS_PARTIAL_OFFLINE_ONLY, "1.30",
         ("apex/venue_measurement_recorders.py", "apex/strategies/peg_and_yield_arb.py", "apex/alpha/lst_peg_yield_arb.py",
          "apex/oracle_lag_and_rebase_arb_engine.py", "apex/detective_file_h1_h16_engine.py", "apex/live_public_recorders_frontier.py",
-         "stablecoin_depeg_bot/redemption_par_arb_gate.mjs", "apex/twap_depeg_engines.py", "apex/frontiers/f03_kimchi_arb.py"),
+         "stablecoin_depeg_bot/redemption_par_arb_gate.mjs", "apex/twap_depeg_engines.py", "apex/frontiers/f03_kimchi_arb.py",
+         "apex/fund/lake_full_utilization_suite.py", "apex/fund/public_pillar_recorders.py"),
         ("stablecoin_depeg_bot/",), (),
         ("venue_measurements.json", "usd_rate_map.json", "detective_file_h1_h16.json", "stable_depeg_kimchi_live.json"),
         "A live public recorder measures the Hyperliquid stable peg and the Upbit kimchi premium, and a disarmed depeg bot and peg-yield arb "
@@ -1743,7 +1923,8 @@ _PILLARS: Tuple[Dict[str, Any], ...] = (
         ("apex/fsutil.py", "apex/ratelimit.py", "apex/risk_guardrails.py", "apex/security_audit.py", "apex/fund/ledger.py", "apex/fund/ledger_verify.py",
          "apex/live/oms_switches.py", "apex/live/restart_on_boot.py", "apex/live/dynamic.py", "apex/live/fast_watch.py", "rust/apex-core/src/lib.rs",
          "apex/sweep_14c_closure_engine.py", "deploy/multiregion_vps_orchestrator.mjs", "apex/tomorrow_launch_orchestrator.py",
-         "apex/ops/telegram_kill_bridge.py", "apex/data/public_archive_fetcher.py"),
+         "apex/ops/telegram_kill_bridge.py", "apex/data/public_archive_fetcher.py",
+         "apex/fund/live_rail_promotion_matrix.py", "apex/app/w50_truth_patches.py"),
         _LIVE_CORE, (),
         ("fleet_live_audit.json", "paper_book_health_audit.json", "ledger", "sweep_14c_closure.json", "tomorrow_launch_manifest.json"),
         "Idempotent orders, exchange-side stops, durable fsync writes, a hash-chained tamper-evident ledger, a 7-check security audit, rate "
@@ -2017,7 +2198,15 @@ def _audit_lake(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         total_bytes += size
         wired_files = sorted(rel for rel, keys in consumers.items() if key in keys)
         assigned_ok = [_logical_name(e) for e in spec["engines"] if _engine_verified(_inspect_engine(root, e))]
-        evidence_present = [f"state/{e}" for e in spec["evidence"] if _state_exists(state_path, e)]
+        evidence_present = [
+            f"state/{e}"
+            for e in spec["evidence"]
+            if (
+                _wave50_pillar_book_sealed(state_path, e)
+                if e in _WAVE50_PILLAR_BOOK_SCHEMAS
+                else _state_exists(state_path, e)
+            )
+        ]
         status, reason = _classify_domain(exists, files, len(wired_files), bool(spec["exploited_claim"]), len(evidence_present),
                                           bool(ctx["data_supplied"]))
         domains.append({
@@ -2440,7 +2629,10 @@ def _summarize(lake: Mapping[str, Any], pillars: Sequence[Mapping[str, Any]], fr
                gates_44a: Optional[Sequence[Mapping[str, Any]]] = None,
                napi_w49: Optional[Sequence[Mapping[str, Any]]] = None,
                v2_suite: Optional[Mapping[str, Any]] = None,
-               wave49_frontier_mods_verified: int = 0) -> Dict[str, Any]:
+               wave49_frontier_mods_verified: int = 0,
+               wave50_51_suites: Optional[Mapping[str, Mapping[str, Any]]] = None,
+               wave50_51_mods_verified: int = 0,
+               wave50_pillar_books_sealed: int = 0) -> Dict[str, Any]:
     counts = {s: sum(1 for p in pillars if p["coverage_status"] == s) for s in ALL_COVERAGE_STATUSES}
     sealed = sealed or {}
     recorded = recorded or {}
@@ -2448,6 +2640,7 @@ def _summarize(lake: Mapping[str, Any], pillars: Sequence[Mapping[str, Any]], fr
     gates_44a = gates_44a or []
     napi_w49 = napi_w49 or []
     v2_suite = v2_suite or {}
+    wave50_51_suites = wave50_51_suites or {}
     v2_sum = v2_suite.get("summary") if isinstance(v2_suite.get("summary"), Mapping) else {}
     credited = [f for f in frontiers if f.get("engine_built_and_causal_proofed")]
     real_bt = sum(1 for f in credited if (f.get("wave_40b_evidence") or {}).get("real_data_backtested"))
@@ -2535,6 +2728,13 @@ def _summarize(lake: Mapping[str, Any], pillars: Sequence[Mapping[str, Any]], fr
                                                      if e.get("credit_basis") == "REAL_DATA_REGISTERED_RUN_RECORDED_FAILURE"),
         "wave44a_hot_path_gates_total": len(_HOT_PATH_GATES_44A),
         "wave44a_hot_path_gates_wired": sum(1 for g in gates_44a if g.get("wired")),
+        "wave50_51_modules_verified": wave50_51_mods_verified,
+        "wave50_51_modules_total": len(_WAVE50_51_MODULES),
+        "wave50_pillar_books_sealed": wave50_pillar_books_sealed,
+        "wave50_pillar_books_total": len(_WAVE50_PILLAR_BOOK_SCHEMAS),
+        "wave50_lake_suite_sealed": bool((wave50_51_suites.get("lake_full_utilization_suite") or {}).get("seal_verified")),
+        "wave51_live_rail_matrix_sealed": bool((wave50_51_suites.get("live_rail_promotion_matrix") or {}).get("seal_verified")),
+        "wave51_forward_books_sealed": bool((wave50_51_suites.get("forward_books_universal_ledger") or {}).get("seal_verified")),
         "plain_english_executive_verdict": redact_viewer_text(verdict),
     }
 
@@ -2558,7 +2758,15 @@ def build_estate_verticals_gap_audit_snapshot(data_dir: Any = None, state_dir: A
     napi_w49 = audit_rust_napi_fleet_wiring_w49(ctx["root"])
     v2_suite = load_frontiers_v2_suite_snapshot(ctx["state_path"])
     w49_mods_ok = sum(1 for _fid, rel in _WAVE49_FRONTIER_MODULES if _engine_verified(_inspect_engine(ctx["root"], rel)))
-    summary = _summarize(lake, pillars, frontiers, arts, sealed, recorded, wave43_46, gates_44a, napi_w49, v2_suite, w49_mods_ok)
+    w50_51_suites = load_wave50_51_suite_snapshots(ctx["state_path"])
+    w50_51_mods_ok = sum(1 for rel in _WAVE50_51_MODULES if _engine_verified(_inspect_engine(ctx["root"], rel)))
+    w50_books_ok = sum(1 for fname in _WAVE50_PILLAR_BOOK_SCHEMAS if _wave50_pillar_book_sealed(ctx["state_path"], fname))
+    summary = _summarize(
+        lake, pillars, frontiers, arts, sealed, recorded, wave43_46, gates_44a, napi_w49, v2_suite, w49_mods_ok,
+        wave50_51_suites=w50_51_suites,
+        wave50_51_mods_verified=w50_51_mods_ok,
+        wave50_pillar_books_sealed=w50_books_ok,
+    )
     degraded = not (lake["data_lake_verified"] or summary["state_artifacts_readable"] > 0)
     payload: Dict[str, Any] = {
         "schema": SCHEMA,
@@ -2584,6 +2792,7 @@ def build_estate_verticals_gap_audit_snapshot(data_dir: Any = None, state_dir: A
         "wave44a_hot_path_gates": gates_44a,
         "wave49_napi_fleet_wiring": napi_w49,
         "wave49_frontiers_v2_suite": v2_suite,
+        "wave50_51_suites": [w50_51_suites[key] for key, *_rest in _WAVE50_51_SUITES],
         "summary": summary,
     }
     _assert_viewer_safe(payload)
@@ -2619,10 +2828,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 __all__ = [
     "ALL_COVERAGE_STATUSES", "ALL_UTILIZATION_STATUSES", "EXECUTION_MODE", "LIVE_ORDER_CAPABLE", "PAPER_SHADOW_ONLY", "SCHEMA",
-    "TARGET_CONTROL_CENTER_VERSION", "WAVE", "WAVE49_CAPSTONE_TAG", "audit_data_lake_utilization", "audit_missed_frontiers", "audit_pillars",
+    "TARGET_CONTROL_CENTER_VERSION", "WAVE", "WAVE49_CAPSTONE_TAG", "WAVE50_DOMAIN_EVIDENCE_MAP", "WAVE51_CAPSTONE_TAG",
+    "audit_data_lake_utilization", "audit_missed_frontiers", "audit_pillars",
     "audit_hot_path_gates_44a", "audit_rust_napi_fleet_wiring_w49", "build_estate_verticals_gap_audit_snapshot", "canonical_json",
     "compute_snapshot_sha256", "load_frontier_engine_snapshots", "load_frontier_recorder_snapshots", "load_frontiers_v2_suite_snapshot",
-    "load_state_artifacts", "load_wave43_46_snapshots", "main", "redact_viewer_text", "verify_snapshot_integrity",
+    "load_state_artifacts", "load_wave43_46_snapshots", "load_wave50_51_suite_snapshots", "main", "redact_viewer_text", "verify_snapshot_integrity",
 ]
 
 if __name__ == "__main__":  # pragma: no cover

@@ -1,4 +1,4 @@
-"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C + Wave 41-F + Wave 42-F + Wave 46-C + Wave 49 Capstone (v23.0.0) — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
+"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C + Wave 41-F + Wave 42-F + Wave 46-C + Wave 49 + Wave 51 Capstone (v23.1.0) — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
 
 Strictly read-only public HTTPS + local disk lake/state orchestrator that refreshes
 all 38 institutional/Master Strategy/Solana feeds plus all 20 live cross-desk,
@@ -7,7 +7,7 @@ Wave 34–35 Max-Profit/Resurrection/Performance/Gap/Zero-Collateral Go-Live, an
 Wave 38 Pre-Account Verification / 4-Chain Preflight / Live Funding Readiness / 14-Venue
 Global Execution Connector artifacts, plus the 13 Wave 40–41 frontier research/desk engines (v22.1.0
 capstone), the 4 Wave 42-B zero-key public frontier recorders (v22.2.0 capstone) and the 8 sealed Wave 43–46
-snapshots (v22.3.0 capstone; v22.3.1 UI truth & test hygiene; v22.3.2 max-profit turn-on order; v23.0.0 Wave 49 capstone + F01-F08 frontiers v2 suite & 11/11 N-API wiring), into ``STATE_DIR`` without ever placing orders, reading keys, importing
+snapshots (v22.3.0 capstone; v22.3.1 UI truth & test hygiene; v22.3.2 max-profit turn-on order; v23.0.0 Wave 49 capstone; v23.1.0 Wave 51 capstone + crash-isolated 20/20 lake utilization, 7-venue live-rail matrix & 86/86 forward books ledger), into ``STATE_DIR`` without ever placing orders, reading keys, importing
 ``apex.live.*``, or touching ``state/mainnet/ARMED``.
 
 Outputs written atomically to ``STATE_DIR`` (51 stages):
@@ -243,7 +243,7 @@ ZERO_CAP_4CHAIN_PREFLIGHT_SCHEMA: str = "apex.zero_cap_4chain_preflight.v1"
 LIVE_FUNDING_READINESS_SCHEMA: str = "apex.live_funding_readiness.v1"
 MULTI_VENUE_GOLIVE_CONNECTOR_SCHEMA: str = "apex.multi_venue_golive_connector.v1"
 REFRESH_REPORT_SCHEMA: str = "apex.live_master_refresh_report.v1"
-CONTROL_CENTER_VERSION: str = "23.0.0"
+CONTROL_CENTER_VERSION: str = "23.1.0"
 CORE_STAGES_TOTAL: int = 26
 
 # Wave 41-F: Stages 27–39 — (stage, state name, module, expected schema, module verifier, evidence class).
@@ -331,6 +331,18 @@ HEAVY_ISOLATED_STAGE_NAMES: frozenset[str] = frozenset({
     "master_couplings_real_data_lab",
 })
 HEAVY_ISOLATED_STAGE_NUMBERS: tuple[int, ...] = (19, 45, 46, 47, 48, 49, 50)
+# Wave 51 Capstone: crash-isolated Wave 50+51 additive stages executed BEFORE Stage 21 EVGA
+# using the same CPython 3.13 (-B -X specialize=0) subprocess isolation & temp-dir staging.
+WAVE50_51_ISOLATED_STAGES: tuple[str, ...] = (
+    "lake_full_utilization_suite",
+    "live_rail_promotion_matrix",
+    "forward_books_universal_scorer",
+)
+WAVE50_51_STAGE_FILES: dict[str, str] = {
+    "lake_full_utilization_suite": "lake_full_utilization_suite.json",
+    "live_rail_promotion_matrix": "live_rail_promotion_matrix.json",
+    "forward_books_universal_scorer": "forward_books_universal_ledger.json",
+}
 HEAVY_STAGE_SUBPROCESS_TIMEOUT_S: int = 300
 WINDOWS_ACCESS_VIOLATION_EXIT_CODE: int = 3221225477  # 0xC0000005
 WINDOWS_ACCESS_VIOLATION_SIGNED: int = -1073741819    # signed 32-bit view of 0xC0000005
@@ -3892,6 +3904,252 @@ def _execute_isolated_stage_worker(
     return 0
 
 
+def _build_wave51_stage_to_dir(
+    stage_name: str,
+    *,
+    stage_dir: Path,
+    state_dir: Path,
+    data_dir: Path | None,
+    repo_root: Path,
+    now_ms: int,
+    offline_only: bool,
+) -> None:
+    """Build one Wave 50+51 suite into a parent-owned temp staging directory (never directly into STATE_DIR)."""
+    if stage_name not in WAVE50_51_ISOLATED_STAGES:
+        raise KeyError(stage_name)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    eff_data = Path(data_dir) if data_dir is not None else ((state_dir / "__offline_no_data__") if offline_only else (repo_root / "data"))
+    if stage_name == "lake_full_utilization_suite":
+        mod = importlib.import_module("apex.fund.lake_full_utilization_suite")
+        mod.run_lake_full_utilization_suite(
+            repo_root,
+            data_root=eff_data,
+            state_root=stage_dir,
+            allow_network=not offline_only,
+            now_ms=int(now_ms),
+            write_files=True,
+        )
+    elif stage_name == "live_rail_promotion_matrix":
+        mod = importlib.import_module("apex.fund.live_rail_promotion_matrix")
+        mod.write_live_rail_promotion_matrix_snapshot(
+            stage_dir / "live_rail_promotion_matrix.json",
+            repo_root=repo_root,
+            as_of_ms=int(now_ms),
+        )
+    elif stage_name == "forward_books_universal_scorer":
+        mod = importlib.import_module("apex.fund.forward_books_universal_scorer")
+        as_of_utc = _utc_from_ms(int(now_ms)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ledger = mod.build_forward_books_universal_ledger(
+            root=repo_root,
+            state_dir=state_dir,
+            data_dir=eff_data,
+            as_of_utc=as_of_utc,
+        )
+        mod.write_forward_books_ledger(ledger, stage_dir / "forward_books_universal_ledger.json")
+
+
+def _execute_wave51_isolated_worker(
+    stage_name: str,
+    *,
+    stage_out: Path,
+    state_dir: Path,
+    data_dir: Path | None,
+    repo_root: Path,
+    now_ms: int | None,
+    offline_only: bool,
+) -> int:
+    """Child-process entrypoint for ``--run-wave51-stage`` (CPython 3.13 crash isolation)."""
+    if stage_name not in WAVE50_51_ISOLATED_STAGES:
+        print("UNKNOWN_WAVE51_STAGE", file=sys.stderr)
+        return 2
+    out_dir = Path(stage_out)
+    if out_dir.is_symlink():
+        print("INVALID_STAGE_OUT", file=sys.stderr)
+        return 2
+    eff_now_ms = _wall_ms() if now_ms is None else int(now_ms)
+    try:
+        _build_wave51_stage_to_dir(
+            stage_name,
+            stage_dir=out_dir,
+            state_dir=Path(state_dir),
+            data_dir=Path(data_dir) if data_dir is not None else None,
+            repo_root=Path(repo_root).resolve(),
+            now_ms=eff_now_ms,
+            offline_only=bool(offline_only),
+        )
+    except Exception as exc:  # noqa: BLE001 - sanitized error code only, zero secrets/paths
+        print(_safe_err_code(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
+def _verify_wave51_file(stage_name: str, wire: Any) -> bool:
+    if not isinstance(wire, dict) or _contains_raw_float(wire):
+        return False
+    if stage_name == "lake_full_utilization_suite":
+        mod = importlib.import_module("apex.fund.lake_full_utilization_suite")
+        return bool(mod.verify_lake_suite_snapshot(wire))
+    if stage_name == "live_rail_promotion_matrix":
+        mod = importlib.import_module("apex.fund.live_rail_promotion_matrix")
+        return bool(mod.verify_live_rail_matrix_snapshot(wire))
+    if stage_name == "forward_books_universal_scorer":
+        mod = importlib.import_module("apex.fund.forward_books_universal_scorer")
+        return bool(mod.verify_forward_books_ledger(wire))
+    return False
+
+
+def _verify_and_publish_wave51_stage(stage_name: str, *, stage_dir: Path, out_dir: Path) -> dict[str, Any]:
+    main_fname = WAVE50_51_STAGE_FILES[stage_name]
+    main_src = stage_dir / main_fname
+    if main_src.is_symlink() or not main_src.is_file():
+        raise IsolatedStageCrashError("WAVE51_MISSING_OUTPUT", returncode=0)
+    wire = recorders.decode_json_strict(main_src.read_bytes())
+    if not _verify_wave51_file(stage_name, wire):
+        raise IsolatedStageCrashError("WAVE51_UNVERIFIED_OUTPUT", returncode=0)
+
+    to_publish: list[tuple[str, str]] = [(main_fname, json.dumps(wire, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + "\n")]
+    if stage_name == "lake_full_utilization_suite":
+        mod = importlib.import_module("apex.fund.lake_full_utilization_suite")
+        for _pid, (child_fname, expected_schema) in mod.WAVE50_PILLAR_BOOK_FILES.items():
+            csrc = stage_dir / child_fname
+            if csrc.is_symlink() or not csrc.is_file():
+                raise IsolatedStageCrashError("WAVE51_MISSING_PILLAR_BOOK", returncode=0)
+            cwire = recorders.decode_json_strict(csrc.read_bytes())
+            if not isinstance(cwire, dict) or _contains_raw_float(cwire) or not mod.verify_pillar_book_snapshot(cwire, expected_schema=expected_schema):
+                raise IsolatedStageCrashError("WAVE51_UNVERIFIED_PILLAR_BOOK", returncode=0)
+            to_publish.append((child_fname, json.dumps(cwire, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + "\n"))
+
+    for fname, payload_text in to_publish:
+        write_atomic(out_dir / fname, payload_text)
+
+    res: dict[str, Any] = {
+        "status": "SEALED_VERIFIED",
+        "artifact": f"state/{main_fname}",
+        "files_published": len(to_publish),
+        "sha12": str(wire.get("snapshot_sha256") or "")[:12],
+    }
+    if stage_name == "lake_full_utilization_suite":
+        res["domains_covered_count"] = int(wire.get("domains_covered_count") or 0)
+        res["projected_evga_utilization_pct"] = str(wire.get("projected_evga_utilization_pct") or "0.00")
+    elif stage_name == "live_rail_promotion_matrix":
+        s = wire.get("summary") if isinstance(wire.get("summary"), Mapping) else {}
+        res["active_with_live_rail_count"] = int(s.get("active_with_live_rail_count") or 0)
+        res["active_strategies_count"] = int(s.get("active_strategies_count") or 0)
+        res["live_rails_disarmed_count"] = int(s.get("live_rails_disarmed_count") or 0)
+    elif stage_name == "forward_books_universal_scorer":
+        s = wire.get("summary") if isinstance(wire.get("summary"), Mapping) else {}
+        res["active_books_total"] = int(s.get("active_books_total") or 0)
+        res["books_missing_forward_record"] = int(s.get("books_missing_forward_record") or 0)
+    return res
+
+
+def _run_wave51_stage_isolated(
+    stage_name: str,
+    *,
+    out_dir: Path,
+    data_dir: Path | None,
+    repo_root: Path,
+    now_ms: int,
+    offline_only: bool,
+    isolate_subprocess: bool,
+    timeout_s: int | float = HEAVY_STAGE_SUBPROCESS_TIMEOUT_S,
+    crash_retries: int = 1,
+) -> dict[str, Any]:
+    """Run one Wave 50+51 stage with CPython 3.13 subprocess crash isolation and PRESERVED_LAST_VALID fallback."""
+    root_resolved = Path(repo_root).resolve()
+    main_fname = WAVE50_51_STAGE_FILES[stage_name]
+    existing_path = out_dir / main_fname
+
+    def _prior_valid_sha12() -> str | None:
+        try:
+            if existing_path.is_file() and not existing_path.is_symlink():
+                prior = recorders.decode_json_strict(existing_path.read_bytes())
+                if _verify_wave51_file(stage_name, prior):
+                    return str(prior.get("snapshot_sha256") or "")[:12]
+        except Exception:
+            return None
+        return None
+
+    attempts_allowed = 1 + max(0, int(crash_retries)) if isolate_subprocess else 1
+    retry_events: list[dict[str, Any]] = []
+    last_exc: Exception | None = None
+
+    for attempt in range(1, attempts_allowed + 1):
+        with tempfile.TemporaryDirectory(prefix=f"apex-w51-{stage_name[:12]}-") as tmp_dir:
+            stage_dir = Path(tmp_dir)
+            try:
+                if isolate_subprocess:
+                    cmd = [
+                        sys.executable, "-B", "-X", "specialize=0",
+                        "-m", "scripts.refresh_live_master_app",
+                        "--run-wave51-stage", stage_name,
+                        "--stage-out", str(stage_dir),
+                        "--state-dir", str(out_dir),
+                        "--root", str(root_resolved),
+                        "--now-ms", str(int(now_ms)),
+                    ]
+                    if data_dir is not None:
+                        cmd.extend(["--data-dir", str(Path(data_dir))])
+                    if offline_only:
+                        cmd.append("--offline-only")
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(root_resolved),
+                        env=_child_env_python_isolated(root_resolved),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=max(1.0, float(timeout_s)),
+                    )
+                    rc = int(proc.returncode)
+                    if rc != 0:
+                        native = is_native_crash_exit_code(rc)
+                        code = _format_subprocess_failure_code(rc)
+                        if native and attempt < attempts_allowed:
+                            retry_events.append({
+                                "attempt": attempt, "returncode": rc, "native_crash": True, "error_code": code, "action": "RETRY",
+                            })
+                            continue
+                        raise IsolatedStageCrashError(code, returncode=rc, native_crash=native, attempts=attempt, retry_events=tuple(retry_events))
+                else:
+                    _build_wave51_stage_to_dir(
+                        stage_name,
+                        stage_dir=stage_dir,
+                        state_dir=out_dir,
+                        data_dir=data_dir,
+                        repo_root=root_resolved,
+                        now_ms=now_ms,
+                        offline_only=offline_only,
+                    )
+                published = _verify_and_publish_wave51_stage(stage_name, stage_dir=stage_dir, out_dir=out_dir)
+                published["isolated_subprocess"] = bool(isolate_subprocess)
+                published["attempts"] = attempt
+                if retry_events:
+                    published["crash_events"] = retry_events
+                return published
+            except subprocess.TimeoutExpired:
+                last_exc = IsolatedStageCrashError(
+                    _format_subprocess_failure_code(None, timed_out=True), timed_out=True, attempts=attempt, retry_events=tuple(retry_events)
+                )
+                break
+            except Exception as exc:  # noqa: BLE001 - fault-isolated additive stage
+                last_exc = exc
+                break
+
+    prior_sha12 = _prior_valid_sha12()
+    return {
+        "status": "PRESERVED_LAST_VALID" if prior_sha12 else "ERROR",
+        "artifact": f"state/{main_fname}",
+        "sha12": prior_sha12,
+        "isolated_subprocess": bool(isolate_subprocess),
+        "error_code": _safe_err_code(last_exc) if last_exc is not None else "WAVE51_STAGE_ERROR",
+        "native_crash": bool(isinstance(last_exc, IsolatedStageCrashError) and last_exc.native_crash),
+        "timed_out": bool(isinstance(last_exc, IsolatedStageCrashError) and last_exc.timed_out),
+        "crash_events": retry_events,
+    }
+
+
 # --------------------------------------------------------------------------- Main Orchestrator
 def run_live_master_refresh(
     *,
@@ -4569,6 +4827,40 @@ def run_live_master_refresh(
     except Exception as exc:  # noqa: BLE001 - fault-isolated additive sidecar
         wave49_frontiers_v2 = {"status": "ERROR", "error_code": _safe_err_code(exc), "sha12": None}
 
+    # Wave 50+51 crash-isolated additive stages (CPython 3.13 subprocess isolation) ->
+    # state/lake_full_utilization_suite.json (+ 9 pillar books), state/live_rail_promotion_matrix.json,
+    # and state/forward_books_universal_ledger.json. Runs BEFORE Stage 21 EVGA so EVGA hits 20/20 (100.0%).
+    # Never bypass injected test transports with raw network egress when recorder_transport/venue_transport is stubbed.
+    w51_offline = bool(offline_only or recorder_transport is not None or venue_transport is not None)
+    wave50_51_suites: dict[str, Any] = {}
+    for w51_name in WAVE50_51_ISOLATED_STAGES:
+        w51_res = _run_wave51_stage_isolated(
+            w51_name,
+            out_dir=out_dir,
+            data_dir=eff_data_dir,
+            repo_root=root_path,
+            now_ms=_readiness_now_ms(),
+            offline_only=w51_offline,
+            isolate_subprocess=eff_isolate_heavy_stages,
+            timeout_s=eff_stage_timeout_s,
+            crash_retries=eff_stage_crash_retries,
+        )
+        wave50_51_suites[w51_name] = w51_res
+        for ev in w51_res.get("crash_events") or ():
+            stage_isolation_events.append({"stage": 51, "name": w51_name, **ev})
+        if w51_res.get("status") in ("PRESERVED_LAST_VALID", "ERROR"):
+            stage_isolation_events.append({
+                "stage": 51,
+                "name": w51_name,
+                "status": w51_res["status"],
+                "isolated_subprocess": bool(w51_res.get("isolated_subprocess", False)),
+                "native_crash": bool(w51_res.get("native_crash", False)),
+                "timed_out": bool(w51_res.get("timed_out", False)),
+                "error_code": w51_res.get("error_code"),
+                "sha12": w51_res.get("sha12"),
+                "action": w51_res["status"],
+            })
+
     # Stage 21: Wave 35-A 16-Pillar Estate, Data Lake & Missed Verticals Auditor -> state/estate_verticals_gap_audit.json
     # (executed last so its pillar/frontier credit reads the freshly sealed Stage 27–39, 40–43 and 44–51 snapshots)
     try:
@@ -4599,6 +4891,7 @@ def run_live_master_refresh(
         "stages_total": STAGES_TOTAL,
         "control_center_version": CONTROL_CENTER_VERSION,
         "wave49_frontiers_v2_suite": wave49_frontiers_v2,
+        "wave50_51_suites": wave50_51_suites,
         "overall_data_origin": (
             ORIGIN_OFFLINE_SAMPLE
             if offline_only
@@ -5247,6 +5540,13 @@ def main(argv: list[str] | None = None) -> int:
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
+        "--run-wave51-stage",
+        type=str,
+        default=None,
+        choices=list(WAVE50_51_ISOLATED_STAGES),
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
         "--stage-out",
         type=Path,
         default=None,
@@ -5260,6 +5560,21 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--stage-timeout-s must be >= 1")
     if args.stage_crash_retries < 0:
         parser.error("--stage-crash-retries must be >= 0")
+
+    if args.run_wave51_stage is not None:
+        if args.stage_out is None:
+            parser.error("--run-wave51-stage requires --stage-out")
+        if args.fast_public_only:
+            parser.error("--run-wave51-stage cannot be combined with --fast-public-only")
+        return _execute_wave51_isolated_worker(
+            args.run_wave51_stage,
+            stage_out=args.stage_out,
+            state_dir=args.state_dir,
+            data_dir=args.data_dir,
+            repo_root=args.root,
+            now_ms=args.now_ms,
+            offline_only=bool(args.offline_only),
+        )
 
     if args.run_isolated_stage is not None:
         if args.stage_out is None:
