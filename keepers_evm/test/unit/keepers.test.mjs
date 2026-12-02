@@ -62,16 +62,24 @@ import {
   scanAvantisBase,
 } from "../../avantis_base_keeper.mjs";
 import {
+  FLEET_KERNELS_CONTRACT,
   LIVE_BROADCAST_CAPABLE,
   PGA_ADVISORY_SCHEMA,
   appendRotatedEvent,
   attemptBroadcastGuard,
   createCoalescedLoop,
   createWsNewHeadsTrigger,
+  loadNativeKeeperKernels,
   loadRunnerConfig,
   main as runKeeperMain,
+  mcErc4626PendleQuoteTwin,
+  mcPgaNashTipWeiTwin,
+  nativeKeeperKernelsStatus,
+  quoteKeeperVaultErc4626,
   readPgaFeeAdvisory,
   runKeeperCycle,
+  sizeKeeperVaultAndPgaBid,
+  solveKeeperPgaNashTipWei,
   validateWsUrl,
 } from "../../keeper_runner.mjs";
 
@@ -1400,4 +1408,102 @@ test("PR #8: WS newHeads trigger, PGA fee_advisory.json consumer, and KEEPER_LIV
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Wave 49 S2-A: keepers_evm native_fleet_kernels (mc_erc4626_pendle_quote + mc_pga_nash_tip_wei) auto-load, fail-closed fallback & bit-exact parity", async () => {
+  const E18 = 10n ** 18n;
+  const vaultIn = { total_assets: 1_000_000n, total_supply: 999_000n, decimals_offset: 3n, assets_in: 12_345n, shares_in: 12_345n };
+
+  // 1. APEX_NAPI_DISABLE=1 forces exact JS twins with NAPI_DISABLED
+  const dis = await loadNativeKeeperKernels({ env: { KEEPER_LIVE_ARMED: "0", APEX_NAPI_DISABLE: "1" }, force: true });
+  assert.equal(dis.nativeLoaded, false);
+  assert.equal(dis.reason, "NAPI_DISABLED");
+
+  const jsVault = quoteKeeperVaultErc4626(vaultIn);
+  assert.equal(jsVault.engine, "js_twin");
+  assert.equal(jsVault.preview_deposit, 12_344n);
+  assert.equal(jsVault.preview_mint, 12_346n);
+
+  const jsPga = solveKeeperPgaNashTipWei(E18, E18 / 100n, 3n, 10_000n, 9_000n);
+  assert.equal(jsPga.engine, "js_twin");
+  assert.equal(jsPga.tip_wei, 185_625_000_000_000_000n);
+  assert.equal(jsPga.should_bid, true);
+  assert.equal(jsPga.capped, false);
+
+  // Negative EV fails closed with should_bid=false and tip_wei=0
+  const negPga = solveKeeperPgaNashTipWei(100n, 1_001n, 5n, 5_000n, 9_000n);
+  assert.equal(negPga.should_bid, false);
+  assert.equal(negPga.tip_wei, 0n);
+  assert.equal(negPga.net_ev_wei, -451n);
+
+  // 2. Pre-PR-#438 missing exports -> NAPI_API_MISSING
+  const pre = await loadNativeKeeperKernels({
+    env: { KEEPER_LIVE_ARMED: "0" },
+    importFn: async () => ({ nativeLoaded: true }),
+    force: true,
+  });
+  assert.equal(pre.reason, "NAPI_API_MISSING");
+
+  // 3. Unloaded post-PR-#438 -> NAPI_NATIVE_UNLOADED
+  const unl = await loadNativeKeeperKernels({
+    env: { KEEPER_LIVE_ARMED: "0" },
+    importFn: async () => ({
+      nativeLoaded: false,
+      fleet_kernels_contract: () => null,
+      mc_erc4626_pendle_quote: () => {},
+      mc_pga_nash_tip_wei: () => {},
+    }),
+    force: true,
+  });
+  assert.equal(unl.reason, "NAPI_NATIVE_UNLOADED");
+
+  // 4. Buggy native PGA failing startup self-parity -> NAPI_PARITY_MISMATCH
+  const bad = await loadNativeKeeperKernels({
+    env: { KEEPER_LIVE_ARMED: "0" },
+    importFn: async () => ({
+      nativeLoaded: true,
+      fleet_kernels_contract: () => FLEET_KERNELS_CONTRACT,
+      mc_erc4626_pendle_quote: (inp) => mcErc4626PendleQuoteTwin(inp),
+      mc_pga_nash_tip_wei: (...args) => ({ ...mcPgaNashTipWeiTwin(...args), tip_wei: 123n }),
+    }),
+    force: true,
+  });
+  assert.equal(bad.nativeLoaded, false);
+  assert.equal(bad.reason, "NAPI_PARITY_MISMATCH");
+
+  // 5. Verified mock PR-#438 native addon -> both kernels active with 0 mismatches
+  const good = await loadNativeKeeperKernels({
+    env: { KEEPER_LIVE_ARMED: "0" },
+    importFn: async () => ({
+      nativeLoaded: true,
+      fleet_kernels_contract: () => FLEET_KERNELS_CONTRACT,
+      mc_erc4626_pendle_quote: (inp) => mcErc4626PendleQuoteTwin(inp),
+      mc_pga_nash_tip_wei: (...args) => mcPgaNashTipWeiTwin(...args),
+    }),
+    crossCheck: true,
+    force: true,
+  });
+  assert.equal(good.nativeLoaded, true);
+  assert.equal(good.startupParityVerified, true);
+  const sized = sizeKeeperVaultAndPgaBid({
+    vaultInput: vaultIn,
+    grossEvWei: E18,
+    baseGasCostWei: E18 / 100n,
+    competitorCount: 3n,
+    inclusionProbBps: 10_000n,
+    maxTipShareBps: 9_000n,
+    env: { KEEPER_LIVE_ARMED: "0" },
+  });
+  assert.equal(sized.vaultQuote.engine, "rust_napi");
+  assert.equal(sized.pgaBid.engine, "rust_napi");
+  assert.equal(sized.recommendedTipWei, jsPga.tip_wei);
+  assert.equal(sized.liveBroadcastCapable, false);
+  assert.equal(nativeKeeperKernelsStatus().stats.parityMismatches, 0);
+
+  // 6. Float refusal & armed refusal
+  assert.throws(() => solveKeeperPgaNashTipWei(1e18, 0n, 1n, 10_000n, 5_000n), TypeError);
+  await assert.rejects(() => loadNativeKeeperKernels({ env: { KEEPER_LIVE_ARMED: "1" }, force: true }), /LIVE_ARMED_REFUSED/);
+
+  // Restore default loader state
+  await loadNativeKeeperKernels({ env: { KEEPER_LIVE_ARMED: "0" }, force: true });
 });

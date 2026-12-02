@@ -41,6 +41,11 @@ const FLASHBLOCKS_CALIBRATOR = fs.existsSync(path.join(HERE, "flashblocks_timebo
   ? await import("./flashblocks_timeboost_calibrator.mjs")
   : null;
 
+// Load sibling Wave 49 S2-A Rust N-API (`fleet_kernels/1`) PGA kernel when present alongside pga_runner.mjs.
+const NATIVE_PGA_KERNEL = fs.existsSync(path.join(HERE, "native_pga_kernel.mjs"))
+  ? await import("./native_pga_kernel.mjs")
+  : null;
+
 /** Pure-PGA, zero-SVR chains. blockTimeMs / maxGasGwei are DEFAULTS: override per chain via env, verify before relying. */
 export const CHAINS = Object.freeze({
   999: { name: "HyperEVM", blockTimeMs: 1_000, maxGasGwei: "5000" },
@@ -411,6 +416,59 @@ export function evaluateArbitrumTimeboostEvCurve(params = {}) {
   }
   return FLASHBLOCKS_CALIBRATOR.evaluateArbitrumTimeboostEvCurve(params);
 }
+
+/**
+ * Wave 49 S2-A: Runner-wired deterministic all-pay Tullock lottery Nash tip solver
+ * (`mc_pga_nash_tip_wei`) via Release Rust N-API (`fleet_kernels/1`) with bit-exact JS twin fallback.
+ */
+export function solvePgaTullockNashTipWei(
+  grossEvWei,
+  baseGasCostWei,
+  competitorCount,
+  inclusionProbBps,
+  maxTipShareBps,
+  { env = process.env } = {},
+) {
+  assertDisarmed(env);
+  if (!NATIVE_PGA_KERNEL) {
+    throw new ConfigError("native_pga_kernel.mjs is not present alongside pga_runner.mjs");
+  }
+  const quote = NATIVE_PGA_KERNEL.solvePgaNashTipWei(
+    grossEvWei,
+    baseGasCostWei,
+    competitorCount,
+    inclusionProbBps,
+    maxTipShareBps,
+  );
+  return {
+    ...quote,
+    runnerWired: true,
+    liveArmed: false,
+    liveBroadcastCapable: PGA_LIVE_CAPABLE,
+    broadcastsAttempted: 0,
+  };
+}
+
+export function loadNativePgaKernel(opts = {}) {
+  if (!NATIVE_PGA_KERNEL) {
+    throw new ConfigError("native_pga_kernel.mjs is not present alongside pga_runner.mjs");
+  }
+  return NATIVE_PGA_KERNEL.loadNativePgaKernel(opts);
+}
+
+export function nativePgaKernelStatus() {
+  if (!NATIVE_PGA_KERNEL) return null;
+  return NATIVE_PGA_KERNEL.nativePgaKernelStatus();
+}
+
+export function mcPgaNashTipWeiTwin(...args) {
+  if (!NATIVE_PGA_KERNEL) {
+    throw new ConfigError("native_pga_kernel.mjs is not present alongside pga_runner.mjs");
+  }
+  return NATIVE_PGA_KERNEL.mcPgaNashTipWeiTwin(...args);
+}
+
+export const FLEET_KERNELS_CONTRACT = NATIVE_PGA_KERNEL?.FLEET_KERNELS_CONTRACT ?? null;
 
 /**
  * Builds the fast-readable, schema-stamped per-chain fee lookup table consumed by zero-collateral

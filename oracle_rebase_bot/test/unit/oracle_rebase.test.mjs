@@ -93,7 +93,13 @@ import {
 } from "../../pendle_arb_scanner.mjs";
 
 import {
+  FLEET_KERNELS_CONTRACT,
+  evaluateOracleRebaseFleetKernel,
+  loadNativeFleetKernel,
+  mcErc4626PendleQuoteTwin,
+  nativeFleetStatus,
   parseArgs,
+  quoteErc4626Pendle,
   createCoalescedRunner,
   main,
 } from "../../oracle_rebase_runner.mjs";
@@ -1278,4 +1284,124 @@ test("PR #8: continuous runner wakes immediately on live WS allMids price push a
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Wave 49 S2-A: oracle_rebase_bot native_fleet_kernel (mc_erc4626_pendle_quote) auto-load, fail-closed fallback & bit-exact parity", async () => {
+  const E18 = 10n ** 18n;
+  const goldenInput = {
+    total_assets: 1_000_000n,
+    total_supply: 999_000n,
+    decimals_offset: 3n,
+    assets_in: 12_345n,
+    shares_in: 12_345n,
+    pendle: {
+      pt_to_sy_rate_e18: (95n * E18) / 100n,
+      sy_exchange_rate_e18: E18,
+      expiry_ts: 15_768_000n,
+      now_ts: 0n,
+      reference_apr_bps: 800n,
+    },
+    oracle: {
+      fast_price_e18: 2_010n * E18,
+      fast_publish_ts: 1_700_000_000n,
+      slow_price_e18: 2_000n * E18,
+      slow_updated_ts: 1_699_999_000n,
+      now_ts: 1_700_000_005n,
+      max_fast_age_secs: 10n,
+      max_slow_age_secs: 3_600n,
+      cost_bps: 10n,
+      min_edge_bps: 20n,
+    },
+  };
+
+  // 1. APEX_NAPI_DISABLE=1 forces exact JS twin with NAPI_DISABLED
+  const dis = await loadNativeFleetKernel({ env: { ORACLE_REBASE_LIVE_ARMED: "0", APEX_NAPI_DISABLE: "1" }, force: true });
+  assert.equal(dis.nativeLoaded, false);
+  assert.equal(dis.reason, "NAPI_DISABLED");
+  assert.equal(dis.engine, "js_twin");
+  const jsOut = quoteErc4626Pendle(goldenInput);
+  assert.equal(jsOut.engine, "js_twin");
+  assert.equal(jsOut.preview_deposit, 12_344n);
+  assert.equal(jsOut.preview_mint, 12_346n);
+  assert.equal(jsOut.preview_withdraw, 12_345n);
+  assert.equal(jsOut.preview_redeem, 12_345n);
+  assert.equal(jsOut.pendle.discount_to_par_bps, 500n);
+  assert.equal(jsOut.pendle.implied_apr_bps, 1_052n);
+  assert.equal(jsOut.pendle.yield_spread_bps, 252n);
+  assert.equal(jsOut.oracle.gap_bps, 50n);
+  assert.equal(jsOut.oracle.edge_bps, 40n);
+  assert.equal(jsOut.oracle.direction, 1n);
+  assert.equal(jsOut.oracle.edge_ok, true);
+
+  // 2. Pre-PR-#438 addon missing fleet_kernels/1 exports -> NAPI_API_MISSING
+  const pre438 = await loadNativeFleetKernel({
+    env: { ORACLE_REBASE_LIVE_ARMED: "0" },
+    importFn: async () => ({ nativeLoaded: true, loadReason: "loaded" }),
+    force: true,
+  });
+  assert.equal(pre438.nativeLoaded, false);
+  assert.equal(pre438.reason, "NAPI_API_MISSING");
+
+  // 3. Unloaded post-PR-#438 addon -> NAPI_NATIVE_UNLOADED
+  const unloaded = await loadNativeFleetKernel({
+    env: { ORACLE_REBASE_LIVE_ARMED: "0" },
+    importFn: async () => ({
+      nativeLoaded: false,
+      loadReason: "binary missing",
+      fleet_kernels_contract: () => null,
+      mc_erc4626_pendle_quote: () => { throw new Error("unavailable"); },
+    }),
+    force: true,
+  });
+  assert.equal(unloaded.nativeLoaded, false);
+  assert.equal(unloaded.reason, "NAPI_NATIVE_UNLOADED");
+
+  // 4. Buggy native addon failing startup self-parity -> NAPI_PARITY_MISMATCH
+  const badParity = await loadNativeFleetKernel({
+    env: { ORACLE_REBASE_LIVE_ARMED: "0" },
+    importFn: async () => ({
+      nativeLoaded: true,
+      fleet_kernels_contract: () => FLEET_KERNELS_CONTRACT,
+      mc_erc4626_pendle_quote: (inp) => ({ ...mcErc4626PendleQuoteTwin(inp), preview_deposit: 999_999n }),
+    }),
+    force: true,
+  });
+  assert.equal(badParity.nativeLoaded, false);
+  assert.equal(badParity.reason, "NAPI_PARITY_MISMATCH");
+
+  // 5. Verified mock PR-#438 native addon -> nativeLoaded=true, bit-exact 0 mismatches
+  const goodNative = await loadNativeFleetKernel({
+    env: { ORACLE_REBASE_LIVE_ARMED: "0" },
+    importFn: async () => ({
+      nativeLoaded: true,
+      fleet_kernels_contract: () => FLEET_KERNELS_CONTRACT,
+      mc_erc4626_pendle_quote: (inp) => mcErc4626PendleQuoteTwin(inp),
+    }),
+    crossCheck: true,
+    force: true,
+  });
+  assert.equal(goodNative.nativeLoaded, true);
+  assert.equal(goodNative.startupParityVerified, true);
+  assert.equal(goodNative.reason, null);
+  const natOut = evaluateOracleRebaseFleetKernel(goldenInput, { env: { ORACLE_REBASE_LIVE_ARMED: "0" } });
+  assert.equal(natOut.engine, "rust_napi");
+  assert.equal(natOut.parityChecked, true);
+  assert.equal(natOut.preview_deposit, jsOut.preview_deposit);
+  assert.equal(natOut.pendle.implied_apr_bps, jsOut.pendle.implied_apr_bps);
+  assert.equal(natOut.oracle.edge_bps, jsOut.oracle.edge_bps);
+  assert.equal(nativeFleetStatus().stats.parityMismatches, 0);
+
+  // 6. Refuses JS float & expired Pendle & stale oracle & armed mode
+  assert.throws(() => quoteErc4626Pendle({ total_assets: 1.5, total_supply: 1n }), TypeError);
+  assert.throws(
+    () => quoteErc4626Pendle({ total_assets: 10n, total_supply: 10n, pendle: { pt_to_sy_rate_e18: E18, sy_exchange_rate_e18: E18, expiry_ts: 100n, now_ts: 100n } }),
+    RangeError,
+  );
+  await assert.rejects(
+    () => loadNativeFleetKernel({ env: { ORACLE_REBASE_LIVE_ARMED: "1" }, force: true }),
+    (e) => e instanceof SafetyError && e.code === "LIVE_ARMED_REFUSED",
+  );
+
+  // Restore default loader state
+  await loadNativeFleetKernel({ env: { ORACLE_REBASE_LIVE_ARMED: "0" }, force: true });
 });

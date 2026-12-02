@@ -1403,3 +1403,102 @@ describe("PR #8: WS newHeads trigger, PGA fee advisory consumer & cached chain/g
     assert.equal(chain.methods.filter((m) => m === "eth_getBlockByNumber").length, 1, "Cycle 2 must use seeded WS head without HTTP eth_getBlockByNumber");
   });
 });
+
+describe("Wave 49 S2-A: evm_hidden_edges_bot native_pga_kernel (mc_pga_nash_tip_wei)", () => {
+  it("auto-loads fail-closed, honors APEX_NAPI_DISABLE=1, verifies startup parity, and enforces EV gate for Firepit/Morpho/Euler", async () => {
+    const E18 = 10n ** 18n;
+    const dis = await R.loadNativePgaKernel({ env: { HIDDEN_EDGES_LIVE_ARMED: "0", APEX_NAPI_DISABLE: "1" }, force: true });
+    assert.equal(dis.nativeLoaded, false);
+    assert.equal(dis.reason, "NAPI_DISABLED");
+
+    const jsGate = R.evaluateHiddenEdgePgaGate({
+      protocol: "euler_evc",
+      grossEvWei: E18,
+      baseGasCostWei: E18 / 100n,
+      competitorCount: 3n,
+      inclusionProbBps: 10_000n,
+      maxTipShareBps: 9_000n,
+      env: { HIDDEN_EDGES_LIVE_ARMED: "0" },
+    });
+    assert.equal(jsGate.accepted, true);
+    assert.equal(jsGate.quote.engine, "js_twin");
+    assert.equal(jsGate.recommendedTipWei, 185_625_000_000_000_000n);
+    assert.equal(jsGate.liveBroadcastCapable, false);
+
+    // Negative EV refuses bid
+    const negGate = R.evaluateHiddenEdgePgaGate({
+      protocol: "firepit",
+      grossEvWei: 100n,
+      baseGasCostWei: 1_001n,
+      competitorCount: 5n,
+      inclusionProbBps: 5_000n,
+      maxTipShareBps: 9_000n,
+      env: { HIDDEN_EDGES_LIVE_ARMED: "0" },
+    });
+    assert.equal(negGate.accepted, false);
+    assert.equal(negGate.failClosed, true);
+    assert.equal(negGate.recommendedTipWei, 0n);
+
+    // Pre-PR-#438 missing export -> NAPI_API_MISSING
+    const pre = await R.loadNativePgaKernel({
+      env: { HIDDEN_EDGES_LIVE_ARMED: "0" },
+      importFn: async () => ({ nativeLoaded: true }),
+      force: true,
+    });
+    assert.equal(pre.reason, "NAPI_API_MISSING");
+
+    // Unloaded post-PR-#438 -> NAPI_NATIVE_UNLOADED
+    const unl = await R.loadNativePgaKernel({
+      env: { HIDDEN_EDGES_LIVE_ARMED: "0" },
+      importFn: async () => ({ nativeLoaded: false, fleet_kernels_contract: () => null, mc_pga_nash_tip_wei: () => {} }),
+      force: true,
+    });
+    assert.equal(unl.reason, "NAPI_NATIVE_UNLOADED");
+
+    // Buggy native failing parity -> NAPI_PARITY_MISMATCH
+    const bad = await R.loadNativePgaKernel({
+      env: { HIDDEN_EDGES_LIVE_ARMED: "0" },
+      importFn: async () => ({
+        nativeLoaded: true,
+        fleet_kernels_contract: () => R.FLEET_KERNELS_CONTRACT,
+        mc_pga_nash_tip_wei: (...args) => ({ ...R.mcPgaNashTipWeiTwin(...args), tip_wei: 7n }),
+      }),
+      force: true,
+    });
+    assert.equal(bad.nativeLoaded, false);
+    assert.equal(bad.reason, "NAPI_PARITY_MISMATCH");
+
+    // Valid mock PR-#438 native addon -> nativeLoaded=true, 0 mismatches
+    const good = await R.loadNativePgaKernel({
+      env: { HIDDEN_EDGES_LIVE_ARMED: "0" },
+      importFn: async () => ({
+        nativeLoaded: true,
+        fleet_kernels_contract: () => R.FLEET_KERNELS_CONTRACT,
+        mc_pga_nash_tip_wei: (...args) => R.mcPgaNashTipWeiTwin(...args),
+      }),
+      crossCheck: true,
+      force: true,
+    });
+    assert.equal(good.nativeLoaded, true);
+    assert.equal(good.startupParityVerified, true);
+    const natGate = R.evaluateHiddenEdgePgaGate({
+      protocol: "morpho_preliq",
+      grossEvWei: E18,
+      baseGasCostWei: E18 / 100n,
+      competitorCount: 3n,
+      inclusionProbBps: 10_000n,
+      maxTipShareBps: 9_000n,
+      env: { HIDDEN_EDGES_LIVE_ARMED: "0" },
+    });
+    assert.equal(natGate.quote.engine, "rust_napi");
+    assert.equal(natGate.recommendedTipWei, jsGate.recommendedTipWei);
+    assert.equal(R.nativePgaKernelStatus().stats.parityMismatches, 0);
+
+    // Float refusal & armed refusal
+    assert.throws(() => R.solveHiddenEdgePgaTipWei(1.5, 0n, 1n, 10_000n, 5_000n), TypeError);
+    await assert.rejects(() => R.loadNativePgaKernel({ env: { HIDDEN_EDGES_LIVE_ARMED: "1" }, force: true }), /LIVE_ARMED_REFUSED/);
+
+    // Restore default loader state
+    await R.loadNativePgaKernel({ env: { HIDDEN_EDGES_LIVE_ARMED: "0" }, force: true });
+  });
+});

@@ -1170,3 +1170,93 @@ describe("PR #8: WS newHeads racing + fleetFastRead / readFeeAdvisory contract",
     assert.equal(missing.reason, "ADVISORY_NOT_FOUND");
   });
 });
+
+describe("Wave 49 S2-A: pga_gas_optimizer native_pga_kernel (mc_pga_nash_tip_wei)", () => {
+  test("auto-loads fail-closed, honors APEX_NAPI_DISABLE=1, verifies Tullock-Nash exact formula & startup parity", async () => {
+    const E18 = 10n ** 18n;
+    const I128_MAX = (1n << 127n) - 1n;
+
+    // 1. APEX_NAPI_DISABLE=1 -> NAPI_DISABLED & bit-exact JS twin
+    const dis = await RUN.loadNativePgaKernel({ env: { PGA_LIVE_ARMED: "0", APEX_NAPI_DISABLE: "1" }, force: true });
+    assert.equal(dis.nativeLoaded, false);
+    assert.equal(dis.reason, "NAPI_DISABLED");
+
+    const k4 = RUN.solvePgaTullockNashTipWei(E18, E18 / 100n, 3n, 10_000n, 9_000n, { env: { PGA_LIVE_ARMED: "0" } });
+    assert.equal(k4.engine, "js_twin");
+    assert.equal(k4.runnerWired, true);
+    assert.equal(k4.liveBroadcastCapable, false);
+    assert.equal(k4.tip_wei, 185_625_000_000_000_000n);
+    assert.equal(k4.should_bid, true);
+    assert.equal(k4.capped, false);
+
+    // Zero rivals -> zero tip, 100% win prob, positive EV
+    const solo = RUN.solvePgaTullockNashTipWei(1_000_000n, 100_000n, 0n, 5_000n, 5_000n, { env: { PGA_LIVE_ARMED: "0" } });
+    assert.equal(solo.tip_wei, 0n);
+    assert.equal(solo.win_prob_bps, 10_000n);
+    assert.equal(solo.should_bid, true);
+
+    // Share cap binding
+    const capped = RUN.solvePgaTullockNashTipWei(1_000_000_000n, 0n, 1n, 10_000n, 100n, { env: { PGA_LIVE_ARMED: "0" } });
+    assert.equal(capped.capped, true);
+    assert.equal(capped.tip_wei, 10_000_000n);
+
+    // Negative EV fails closed
+    const neg = RUN.solvePgaTullockNashTipWei(100n, 1_001n, 5n, 5_000n, 9_000n, { env: { PGA_LIVE_ARMED: "0" } });
+    assert.equal(neg.should_bid, false);
+    assert.equal(neg.tip_wei, 0n);
+    assert.equal(neg.net_ev_wei, -451n);
+
+    // Large boundary (i128::MAX, 10,000 rivals)
+    const huge = RUN.solvePgaTullockNashTipWei(I128_MAX, 0n, 10_000n, 10_000n, 10_000n, { env: { PGA_LIVE_ARMED: "0" } });
+    assert.equal(huge.should_bid, true);
+
+    // 2. Fallback reason codes
+    const pre = await RUN.loadNativePgaKernel({ env: { PGA_LIVE_ARMED: "0" }, importFn: async () => ({ nativeLoaded: true }), force: true });
+    assert.equal(pre.reason, "NAPI_API_MISSING");
+
+    const unl = await RUN.loadNativePgaKernel({
+      env: { PGA_LIVE_ARMED: "0" },
+      importFn: async () => ({ nativeLoaded: false, fleet_kernels_contract: () => null, mc_pga_nash_tip_wei: () => {} }),
+      force: true,
+    });
+    assert.equal(unl.reason, "NAPI_NATIVE_UNLOADED");
+
+    const bad = await RUN.loadNativePgaKernel({
+      env: { PGA_LIVE_ARMED: "0" },
+      importFn: async () => ({
+        nativeLoaded: true,
+        fleet_kernels_contract: () => RUN.FLEET_KERNELS_CONTRACT,
+        mc_pga_nash_tip_wei: (...args) => ({ ...RUN.mcPgaNashTipWeiTwin(...args), nash_tip_wei: 0n }),
+      }),
+      force: true,
+    });
+    assert.equal(bad.nativeLoaded, false);
+    assert.equal(bad.reason, "NAPI_PARITY_MISMATCH");
+
+    // 3. Verified mock PR-#438 native addon -> nativeLoaded=true, 0 mismatches
+    const good = await RUN.loadNativePgaKernel({
+      env: { PGA_LIVE_ARMED: "0" },
+      importFn: async () => ({
+        nativeLoaded: true,
+        fleet_kernels_contract: () => RUN.FLEET_KERNELS_CONTRACT,
+        mc_pga_nash_tip_wei: (...args) => RUN.mcPgaNashTipWeiTwin(...args),
+      }),
+      crossCheck: true,
+      force: true,
+    });
+    assert.equal(good.nativeLoaded, true);
+    assert.equal(good.startupParityVerified, true);
+    const nat = RUN.solvePgaTullockNashTipWei(E18, E18 / 100n, 3n, 10_000n, 9_000n, { env: { PGA_LIVE_ARMED: "0" } });
+    assert.equal(nat.engine, "rust_napi");
+    assert.equal(nat.tip_wei, k4.tip_wei);
+    assert.equal(RUN.nativePgaKernelStatus().stats.parityMismatches, 0);
+
+    // 4. Float, out-of-range, and armed refusals
+    assert.throws(() => RUN.solvePgaTullockNashTipWei(1e18, 0n, 1n, 10_000n, 5_000n, { env: { PGA_LIVE_ARMED: "0" } }), TypeError);
+    assert.throws(() => RUN.solvePgaTullockNashTipWei(E18, 0n, 1n, 10_001n, 5_000n, { env: { PGA_LIVE_ARMED: "0" } }), RangeError);
+    await assert.rejects(() => RUN.loadNativePgaKernel({ env: { PGA_LIVE_ARMED: "1" }, force: true }), MON.ArmedRefusedError);
+
+    // Restore default loader state
+    await RUN.loadNativePgaKernel({ env: { PGA_LIVE_ARMED: "0" }, force: true });
+  });
+});
