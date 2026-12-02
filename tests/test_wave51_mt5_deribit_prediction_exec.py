@@ -8,8 +8,12 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import pathlib
 import random
-from datetime import date
+import threading
+import time
+from datetime import date, datetime, timezone
 from decimal import Decimal as D
 from pathlib import Path
 
@@ -36,10 +40,11 @@ class Clock:
 
 
 class FakeVenue:
-    """In-memory venue: remembers every accepted order by cloid (as a real venue's open orders + history would)."""
+    """In-memory venue: remembers every accepted order by cloid (as a real venue's open orders + history would). fill is the share of
+    each accepted order that fills at once (below 1 the order rests "open"); delay_s widens race windows for the thread tests."""
 
-    def __init__(self, accept: bool = True, remember: bool = True) -> None:
-        self.accept, self.remember = accept, remember
+    def __init__(self, accept: bool = True, remember: bool = True, fill: D = D(1), delay_s: float = 0.0) -> None:
+        self.accept, self.remember, self.fill, self.delay_s = accept, remember, fill, delay_s
         self.book: dict = {}
         self.sent: list = []
         self.calls: list = []
@@ -48,21 +53,41 @@ class FakeVenue:
 
     def lookup(self, cloid):
         self.calls.append(("lookup", cloid))
+        if self.delay_s:
+            time.sleep(self.delay_s)
         if self.lookup_error is not None:
             raise self.lookup_error
         return self.book.get(cloid)
 
     def send(self, payload):
         self.calls.append(("send", payload["cloid"]))
+        if self.delay_s:
+            time.sleep(self.delay_s)
         if self.send_error is not None:
             raise self.send_error
         self.sent.append(dict(payload))
+        amount = D(payload.get("amount", payload.get("volume", payload.get("size"))))
+        filled = str(amount * self.fill) if self.accept else "0"
+        status = ("filled" if self.fill >= 1 else "open") if self.accept else "rejected_by_venue"
         if self.accept and self.remember:
-            amount = payload.get("amount", payload.get("volume", payload.get("size")))
-            self.book[payload["cloid"]] = {"status": "filled", "instrument_name": payload.get("instrument_name"),
-                                           "direction": payload.get("side"), "filled_amount": str(amount)}
-        return {"accepted": self.accept, "status": "filled" if self.accept else "rejected_by_venue",
-                "api_secret": SECRET, "auth": {"bearer": SECRET}}
+            self.book[payload["cloid"]] = {"status": status, "instrument_name": payload.get("instrument_name"),
+                                           "direction": payload.get("side"), "filled_amount": filled,
+                                           "reduce_only": payload.get("reduce_only")}
+        return {"accepted": self.accept, "status": status, "filled_amount": filled, "api_secret": SECRET, "auth": {"bearer": SECRET}}
+
+
+class PositionVenue(FakeVenue):
+    """A venue that also reports the live position of an instrument (transport.position)."""
+
+    def __init__(self, pos, **kw) -> None:
+        super().__init__(**kw)
+        self.pos = pos
+        self.position_error: Exception | None = None
+
+    def position(self, instrument):
+        if self.position_error is not None:
+            raise self.position_error
+        return self.pos
 
 
 def _env(module, armed: bool) -> dict:
@@ -141,7 +166,8 @@ def test_arming_flag_must_be_exactly_one(module, tmp_path):
 
 FORBIDDEN_IMPORTS = {"socket", "ssl", "requests", "urllib", "http", "httpx", "aiohttp", "websocket", "websockets", "ccxt",
                      "MetaTrader5", "web3", "eth_account", "py_clob_client", "subprocess", "asyncio", "pickle"}
-ALLOWED_IMPORTS = {"__future__", "hashlib", "json", "os", "re", "time", "dataclasses", "datetime", "decimal", "pathlib", "typing"}
+ALLOWED_IMPORTS = {"__future__", "hashlib", "json", "os", "re", "threading", "time", "dataclasses", "datetime", "decimal", "pathlib",
+                   "typing"}
 
 
 @pytest.mark.parametrize("module", RAILS, ids=lambda m: m.__name__.rsplit(".", 1)[-1])
@@ -201,7 +227,7 @@ def test_step_rounding_property(module):
 def test_journal_chain_verifies_and_detects_every_tamper(module, tmp_path):
     path = tmp_path / "j.json"
     j = module.HashChainJournal(path, "schema.v1")
-    assert j.verify() == (True, "ok") and j.head() == module.GENESIS
+    assert j.verify() == (True, "ok") and j.head() == f"{module.GENESIS}:schema.v1"
     recs = [j.append("INTENT", f"c{i}", NOW + i, {"n": i, "px": D("1.25")}) for i in range(4)]
     assert j.verify() == (True, "ok")
     assert j.head() == recs[-1]["hash"]
@@ -814,3 +840,348 @@ def test_prediction_lookup_first_idempotency_and_tamper(tmp_path):
     _tamper(r.journal.path, lambda rs: rs[1]["data"].__setitem__("accepted", False))
     assert r.submit(pm_order(cycle="2027-01-15T09")).reasons == ("JOURNAL_TAMPERED",)
     assert r.submit(pm_order(side="SELL", reduce_only=True)).status == pm.ACCEPTED
+
+
+# ------------------------------------------------------------------------------------------------ PR #453 review regressions
+# One block per finding (P0-1 .. P2-5) of the external review of 37bc0c10. Each fails on 37bc0c10 and passes after the fix.
+SHORT_90K = dict(limit_price="0.0200", mark_price="0.0200")
+
+
+def test_p0_1_a_reduce_only_buy_is_never_a_wing(tmp_path):
+    venue = FakeVenue()
+    r = drb_rail(tmp_path, venue)
+    back = r.submit(drb_order(PUT_85K, "BUY", reduce_only=True))         # a short's buy-back: filled, BUY, the wing's instrument
+    assert back.status == drb.ACCEPTED
+    short = drb_order(PUT_90K, "SELL", wing=PUT_85K, defined_risk_wing_id=back.cloid, **SHORT_90K)
+    assert r.submit(short).reasons == ("NAKED_SHORT_BLOCKED", "WING_IS_A_REDUCTION")     # the venue says reduce-only
+    venue.book[back.cloid].pop("reduce_only")
+    assert r.submit(short).reasons == ("NAKED_SHORT_BLOCKED", "WING_IS_A_REDUCTION")     # the journal says so too
+    assert [s["side"] for s in venue.sent] == ["BUY"]
+
+
+def test_p0_1_b_wing_closes_and_the_live_position_shrink_the_cover(tmp_path):
+    venue = FakeVenue()
+    r = drb_rail(tmp_path, venue)
+    wing = r.submit(drb_order(PUT_85K, "BUY", amount="1", limit_price="0.0090", mark_price="0.0090"))
+    assert wing.status == drb.ACCEPTED
+    assert r.submit(drb_order(PUT_85K, "SELL", amount="0.6", reduce_only=True)).status == drb.ACCEPTED   # 0.6 of the wing sold
+    short = dict(wing=PUT_85K, defined_risk_wing_id=wing.cloid, **SHORT_90K)
+    assert r.submit(drb_order(PUT_90K, "SELL", **short)).reasons == ("NAKED_SHORT_BLOCKED", "WING_UNDERSIZED")   # 0.5 > 1 - 0.6
+    assert r.submit(drb_order(PUT_90K, "SELL", amount="0.4", tag="s4", **short)).status == drb.ACCEPTED
+    # The venue's live position overrides the order record: the long was sold elsewhere.
+    pv = PositionVenue({"net_long_amount": "0.3"})
+    r2 = drb_rail(tmp_path, pv, name="pos.json")
+    w2 = r2.submit(drb_order(PUT_85K, "BUY", amount="1", limit_price="0.0090", mark_price="0.0090"))
+    short2 = drb_order(PUT_90K, "SELL", wing=PUT_85K, defined_risk_wing_id=w2.cloid, **SHORT_90K)
+    assert r2.submit(short2).reasons == ("NAKED_SHORT_BLOCKED", "WING_POSITION_TOO_SMALL")
+    pv.pos = {"net_long_amount": 0.9}
+    assert r2.submit(short2).reasons == ("NAKED_SHORT_BLOCKED", "WING_POSITION_INVALID")
+    pv.pos = None
+    assert r2.submit(short2).reasons == ("NAKED_SHORT_BLOCKED", "WING_POSITION_INVALID")
+    pv.position_error = ConnectionError("down")
+    assert r2.submit(short2).reasons == ("NAKED_SHORT_BLOCKED", "WING_POSITION_UNAVAILABLE")
+    pv.position_error, pv.pos = None, {"net_long_amount": "1"}
+    assert r2.submit(short2).status == drb.ACCEPTED and pv.sent[-1]["side"] == "SELL"
+
+
+def test_p0_1_c_a_short_found_at_the_venue_still_pledges_its_wing(tmp_path):
+    venue = FakeVenue()
+    r = drb_rail(tmp_path, venue)
+    venue.book["apxwing1"] = {"instrument_name": drb.instrument_name(PUT_85K), "direction": "buy", "filled_amount": "0.7",
+                              "status": "filled"}
+    short = drb_order(PUT_90K, "SELL", wing=PUT_85K, defined_risk_wing_id="apxwing1", **SHORT_90K)
+    venue.book[r.cloid(short)] = {"status": "open", "filled_amount": "0"}   # already working (sent under an earlier journal)
+    dup = r.submit(short)
+    assert dup.status == drb.DUPLICATE and venue.sent == []
+    rec = [x for x in r.journal.records() if x["event"] == "DUPLICATE"][-1]
+    assert rec["data"]["payload"]["wing_id"] == "apxwing1" and rec["data"]["payload"]["amount"] == "0.5"
+    assert r.pledged("apxwing1") == D("0.5")
+    again = r.submit(drb_order(PUT_90K, "SELL", cycle="2027-01-15T09", wing=PUT_85K, defined_risk_wing_id="apxwing1", **SHORT_90K))
+    assert again.reasons == ("NAKED_SHORT_BLOCKED", "WING_UNDERSIZED")
+
+
+def test_p0_2_a_datetime_expiry_still_links_a_short_to_its_wing(tmp_path):
+    short_leg = drb.OptionLeg("BTC", datetime(2027, 3, 26, 8, 0, tzinfo=timezone.utc), "90000", "P")
+    assert drb.structure_key(short_leg) == drb.structure_key(PUT_85K)
+    venue = FakeVenue(accept=False)
+    r = drb_rail(tmp_path, venue, armed=False, proof=False)
+    out = r.flatten([drb.OptionPosition(PUT_85K, "BUY", "0.5"), drb.OptionPosition(short_leg, "SELL", "0.5")], cycle=CYCLE)
+    assert [x.status for x in out] == [drb.NOT_ACCEPTED, drb.DEFERRED]
+    assert [s["side"] for s in venue.sent] == ["BUY"]
+
+
+def test_p0_2_b_a_partial_or_resting_buy_back_keeps_the_wing(tmp_path):
+    venue = FakeVenue(fill=D("0.5"))                                     # the buy-back fills half and rests
+    r = drb_rail(tmp_path, venue, armed=False, proof=False)
+    book = [drb.OptionPosition(PUT_85K, "BUY", "0.5"), drb.OptionPosition(PUT_90K, "SELL", "0.5")]
+    out = r.flatten(book, cycle=CYCLE)
+    assert [x.status for x in out] == [drb.ACCEPTED, drb.DEFERRED]
+    assert [s["side"] for s in venue.sent] == ["BUY"]
+    venue.book[out[0].cloid].update(status="filled", filled_amount="0.5")     # the buy-back completes
+    out2 = r.flatten(book, cycle=CYCLE)                                  # same cycle, same ids: the venue is asked first
+    assert [x.status for x in out2] == [drb.DUPLICATE, drb.ACCEPTED]
+    assert [s["side"] for s in venue.sent] == ["BUY", "SELL"]
+    amt = {"amount": D("0.5")}
+    assert not drb.closed_in_full(drb.ExecResult(drb.ACCEPTED, "c", payload=amt, venue={"accepted": True}))   # no fill reported
+    assert not drb.closed_in_full(drb.ExecResult(drb.ACCEPTED, "c", payload=amt, venue={"status": "open", "filled_amount": "0.5"}))
+    assert not drb.closed_in_full(drb.ExecResult(drb.DUPLICATE, "c", payload=amt, venue={"status": "cancelled", "filled_amount": "0.5"}))
+    assert not drb.closed_in_full(drb.ExecResult(drb.SEND_UNKNOWN, "c", payload=amt))
+    assert drb.closed_in_full(drb.ExecResult(drb.ACCEPTED, "c", payload=amt, venue={"status": "filled", "filled_amount": "0.5"}))
+    assert drb.closed_in_full(drb.ExecResult(drb.NOTHING_TO_REDUCE))
+
+
+@pytest.mark.parametrize("status", ["rejected", "cancelled", "CANCELED", "expired"])
+def test_p0_2_c_a_dead_venue_record_is_not_a_duplicate(tmp_path, status):
+    venue = FakeVenue()
+    r = mt5_rail(tmp_path, venue)
+    close = mt5_order(side="SELL", reduce_only=True, position_ticket=41)
+    venue.book[r.cloid(close)] = {"status": status, "filled_amount": "0"}
+    assert r.submit(close).status == mt5.ACCEPTED and len(venue.sent) == 1           # the dead close goes again
+    first = r.submit(mt5_order())
+    assert first.status == mt5.ACCEPTED
+    venue.book[first.cloid] = {"status": status, "filled_amount": "0"}              # accepted, then died unfilled
+    assert r.submit(mt5_order()).status == mt5.ACCEPTED and len(venue.sent) == 3     # not RECONCILE_REQUIRED, not DUPLICATE
+    venue.book[first.cloid] = {"status": status, "filled_amount": "0.02"}           # it traded before it died
+    assert r.submit(mt5_order()).status == mt5.DUPLICATE
+    venue.book[first.cloid] = {"status": status}                                    # fill unknown: treated as live
+    assert r.submit(mt5_order()).status == mt5.DUPLICATE and len(venue.sent) == 3
+    assert any(x["event"] == "VENUE_DEAD" for x in r.journal.records())
+
+
+@pytest.mark.parametrize("module", RAILS, ids=lambda m: m.__name__.rsplit(".", 1)[-1])
+def test_p0_2_c_dead_record_rule_is_the_same_in_every_rail(module):
+    assert module.venue_record_dead({"status": "Rejected", "filled_amount": "0"})
+    assert module.venue_record_dead({"order_state": "cancelled", "filled_amount": 0})
+    for live in ({"status": "filled", "filled_amount": "0"}, {"status": "open", "filled_amount": "0"},
+                 {"status": "cancelled", "filled_amount": "0.1"}, {"status": "expired"}, {"status": "cancelled", "filled_amount": 0.0}):
+        assert not module.venue_record_dead(live), live
+
+
+def test_p0_3_a_reduce_only_buy_cannot_bypass_the_binary_gates(tmp_path):
+    venue = FakeVenue()
+    r = pm_rail(tmp_path, venue, armed=False, proof=False)
+    r.halt()
+    for i, kw in enumerate(({"reduce_only": True}, {"risk_action": "HALT"}, {"risk_action": "FLATTEN"})):
+        res = r.submit(pm_order(side="BUY", brier_ece_calibrated=False, model_prob=None, time_to_expiry_s=1, market_exposure_usd=None,
+                                tag=f"b{i}", **kw))
+        assert res.status == pm.REJECTED and res.reasons == ("REDUCE_MUST_BE_SELL",), kw
+    assert venue.sent == []
+    assert r.submit(pm_order(side="SELL", reduce_only=True)).status == pm.ACCEPTED
+
+
+def _run_threads(fn, n):
+    threads = [threading.Thread(target=fn, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert not any(t.is_alive() for t in threads)
+
+
+def test_p0_4_concurrent_submits_send_once_and_keep_one_chain(tmp_path):
+    venue = FakeVenue(delay_s=0.02)
+    rails = [mt5_rail(tmp_path, venue), mt5_rail(tmp_path, venue)]      # two rail objects, ONE journal: they share its lock
+    assert rails[0]._lock is rails[1]._lock is rails[0].journal.lock
+    results: list = []
+    _run_threads(lambda i: results.append(rails[i % 2].submit(mt5_order())), 8)
+    assert len(venue.sent) == 1
+    assert sorted(x.status for x in results) == sorted([mt5.ACCEPTED] + [mt5.DUPLICATE] * 7)
+    assert rails[0].journal.verify() == (True, "ok") and len(rails[0].journal.records()) == 9
+
+
+@pytest.mark.parametrize("module", RAILS, ids=lambda m: m.__name__.rsplit(".", 1)[-1])
+def test_p0_4_journal_appends_from_many_threads_keep_one_chain(module, tmp_path):
+    path = tmp_path / "j.json"
+    journals = [module.HashChainJournal(path, "schema.v1") for _ in range(4)]
+
+    def go(k):
+        for i in range(8):
+            journals[k].append("INTENT", f"c{k}-{i}", NOW, {"i": i})
+
+    _run_threads(go, 4)
+    assert journals[0].verify() == (True, "ok") and len(journals[0].records()) == 32
+
+
+def test_p0_4_two_threads_cannot_pledge_one_wing_twice(tmp_path):
+    venue = FakeVenue(delay_s=0.02)
+    r = drb_rail(tmp_path, venue)
+    venue.book["apxwing1"] = {"instrument_name": drb.instrument_name(PUT_85K), "direction": "buy", "filled_amount": "0.5",
+                              "status": "filled"}
+    shorts = [drb_order(PUT_90K, "SELL", cycle=f"c{i}", wing=PUT_85K, defined_risk_wing_id="apxwing1", **SHORT_90K) for i in range(4)]
+    results: list = []
+    _run_threads(lambda i: results.append(r.submit(shorts[i])), 4)
+    assert sorted(x.status for x in results) == sorted([drb.ACCEPTED] + [drb.REJECTED] * 3)
+    assert len(venue.sent) == 1 and r.pledged("apxwing1") == D("0.5")
+
+
+def test_p1_1_closing_two_tickets_of_one_symbol_in_one_cycle_sends_both(tmp_path):
+    venue = FakeVenue()
+    r = mt5_rail(tmp_path, venue)
+    a = r.submit(mt5_order(side="SELL", reduce_only=True, position_ticket=101))
+    b = r.submit(mt5_order(side="SELL", reduce_only=True, position_ticket=102))
+    assert (a.status, b.status) == (mt5.ACCEPTED, mt5.ACCEPTED) and a.cloid != b.cloid
+    assert [s["position_ticket"] for s in venue.sent] == [101, 102]
+
+
+@pytest.mark.parametrize("which", ["journal", "bak", "corrupt", "folder"])
+@pytest.mark.parametrize("module", RAILS, ids=lambda m: m.__name__.rsplit(".", 1)[-1])
+def test_p1_2_symlinked_journal_paths_are_refused(module, which, tmp_path, monkeypatch):
+    path = tmp_path / "dir" / "j.json"
+    j = module.HashChainJournal(path, "schema.v1")
+    j.append("INTENT", "c0", NOW, {})
+    target = {"journal": path, "bak": path.with_name("j.json.bak"), "corrupt": path.with_name("j.json.corrupt"),
+              "folder": path.parent}[which]
+    real = pathlib.Path.is_symlink
+    monkeypatch.setattr(pathlib.Path, "is_symlink", lambda self: self == target or real(self))
+    ok, why = j.verify()
+    assert not ok and why.startswith("JOURNAL_TAMPERED") and "symlink" in why
+    with pytest.raises(module.JournalTampered):
+        j.append("INTENT", "c1", NOW, {})
+
+
+def test_p1_2_symlinked_journal_blocks_openings_and_a_symlinked_halt_file_halts(tmp_path, monkeypatch):
+    halt = tmp_path / "HALT"                                             # does not exist: a dangling symlink there must still halt
+    real = pathlib.Path.is_symlink
+    monkeypatch.setattr(pathlib.Path, "is_symlink", lambda self: self == halt or real(self))
+    r = mt5_rail(tmp_path, FakeVenue(), halt_file=halt)
+    assert r.halted() and "HALTED" in r.submit(mt5_order()).reasons
+    monkeypatch.setattr(pathlib.Path, "is_symlink", real)
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text("{}")
+    try:
+        os.symlink(elsewhere, tmp_path / "linked.json")
+    except (OSError, NotImplementedError):
+        return                                                           # this PC refuses symlinks: the monkeypatched cases cover it
+    linked = mt5_rail(tmp_path, FakeVenue(), name="linked.json")
+    assert linked.submit(mt5_order()).reasons == ("JOURNAL_TAMPERED",)
+
+
+@pytest.mark.parametrize("module", RAILS, ids=lambda m: m.__name__.rsplit(".", 1)[-1])
+def test_p1_3_journal_behind_or_diverging_from_its_bak_is_tampered(module, tmp_path):
+    path = tmp_path / "j.json"
+    j = module.HashChainJournal(path, "schema.v1")
+    for i in range(3):
+        j.append("INTENT", f"c{i}", NOW, {"i": i})
+    good = path.read_bytes()
+    _tamper(path, lambda rs: rs.pop())                                   # newest record cut off: verifies alone, behind its .bak
+    ok, why = j.verify()
+    assert not ok and why.startswith("JOURNAL_TAMPERED") and "behind its .bak" in why
+    forged = module.HashChainJournal(tmp_path / "forged.json", "schema.v1")
+    for i in range(3):
+        forged.append("INTENT", f"x{i}", NOW, {"i": i})
+    path.write_bytes(forged.path.read_bytes())                           # a re-hashed history of its own: diverges from the .bak
+    ok, why = j.verify()
+    assert not ok and "diverges from its .bak" in why
+    path.write_bytes(good)
+    j.bak.write_bytes(b"{torn")
+    ok, why = j.verify()
+    assert not ok and why.startswith("JOURNAL_TAMPERED")
+    j.bak.write_bytes(good)
+    assert j.verify() == (True, "ok")
+
+
+@pytest.mark.parametrize("module", RAILS, ids=lambda m: m.__name__.rsplit(".", 1)[-1])
+def test_p1_4_numbers_too_large_or_too_fine_are_refused_not_raised(module):
+    for bad in ("1e999999", "1E+25", "1e-25", "9" * 35, "0." + "1" * 35, D("1E+30")):
+        with pytest.raises(module.RailInputError):
+            module.dec(bad, "x")
+    assert module.dec("1E+24", "x") == D("1E+24")
+    with pytest.raises(module.RailInputError):
+        module.floor_to_step(D("1"), D("0"))
+    for fn in (module.floor_to_step, module.ceil_to_step):
+        with pytest.raises(module.RailInputError):
+            fn(D("1E+24"), D("1E-24"))
+
+
+def test_p1_4_rails_turn_out_of_range_numbers_into_rejections(tmp_path):
+    assert mt5_rail(tmp_path, FakeVenue()).submit(mt5_order(lots="1e999999")).reasons == ("LOTS_INVALID",)
+    zero_step = mt5_rail(tmp_path, FakeVenue(), symbols={"XAUUSD": mt5.SymbolSpec("XAUUSD", D("0.01"), lot_step=D("0"))}, name="z.json")
+    assert zero_step.submit(mt5_order()).reasons == ("NUMBER_OUT_OF_RANGE",)
+    assert zero_step.submit(mt5_order(side="SELL", reduce_only=True, position_ticket=3)).reasons == ("NUMBER_OUT_OF_RANGE",)
+    assert drb_rail(tmp_path, FakeVenue(), name="d.json").submit(drb_order(amount="1E+30")).reasons == ("AMOUNT_INVALID",)
+    fine_tick = drb_rail(tmp_path, FakeVenue(), name="t.json",
+                         currencies={"BTC": drb.CurrencySpec("BTC", D("0.1"), D("0.1"), D("5"), D("1E-24"))})
+    assert fine_tick.submit(drb_order(limit_price="1E+20")).reasons == ("NUMBER_OUT_OF_RANGE",)
+    assert pm_rail(tmp_path, FakeVenue(), name="p.json").submit(pm_order(shares="9" * 40)).reasons == ("SHARES_INVALID",)
+
+
+def test_p2_1_a_halt_or_flatten_order_halts_its_rail(tmp_path):
+    m = mt5_rail(tmp_path, FakeVenue())
+    assert not m.halted()
+    assert m.submit(mt5_order(side="SELL", risk_action="HALT", position_ticket=5)).status == mt5.ACCEPTED
+    assert m.halted() and "HALTED" in m.submit(mt5_order(leg="after")).reasons
+    d = drb_rail(tmp_path, FakeVenue(), name="d.json")
+    assert d.submit(drb_order(PUT_85K, "SELL", risk_action="FLATTEN")).status == drb.ACCEPTED and d.halted()
+    p = pm_rail(tmp_path, FakeVenue(), name="p.json")
+    assert p.submit(pm_order(side="SELL", risk_action="HALT")).status == pm.ACCEPTED and p.halted()
+    malformed = mt5_rail(tmp_path, FakeVenue(), name="m2.json")
+    assert malformed.submit(mt5_order(risk_action="FLATTEN")).reasons == ("REDUCE_NEEDS_POSITION_TICKET",)
+    assert malformed.halted()                                           # the order failed, the halt it asked for still holds
+    plain = mt5_rail(tmp_path, FakeVenue(), name="m3.json")
+    plain.submit(mt5_order(side="SELL", reduce_only=True, position_ticket=9))
+    assert not plain.halted()                                           # a plain reduce-only close does not halt
+
+
+SECRET_SPELLINGS = ("refresh_token", "Refresh-Token", "X-API-KEY", "x_api_key", "KALSHI-ACCESS-KEY", "KALSHI-ACCESS-SIGNATURE",
+                    "POLY_PASSPHRASE", "Session Token", "Set-Cookie", "jwt", "id_jwt", "AccessKey", "api key")
+
+
+@pytest.mark.parametrize("module", RAILS, ids=lambda m: m.__name__.rsplit(".", 1)[-1])
+def test_p2_2_secret_header_spellings_are_dropped(module, tmp_path):
+    for k in SECRET_SPELLINGS:
+        assert module.secret_key(k), k
+    for k in ("price", "amount", "cloid", "salt", "instrument_name", "status", "filled_amount", "market_id", "venue_order_id",
+              "reduce_only", "audit", "net_edge_bp", "client_order_id"):
+        assert not module.secret_key(k), k
+    j = module.HashChainJournal(tmp_path / "j.json", "schema.v1")
+    j.append("ACK", "c0", NOW, {**{k: SECRET for k in SECRET_SPELLINGS}, "ok": 1, "headers": {"X-API-KEY": SECRET}})
+    assert SECRET not in (tmp_path / "j.json").read_text(encoding="utf-8")
+    assert j.records()[0]["data"] == {"ok": 1, "headers": {}}
+
+
+@pytest.mark.parametrize("module", RAILS, ids=lambda m: m.__name__.rsplit(".", 1)[-1])
+def test_p2_3_one_rails_journal_cannot_pass_as_anothers(module, tmp_path):
+    path = tmp_path / "j.json"
+    a = module.HashChainJournal(path, "apex.live.a.journal.v1")
+    a.append("INTENT", "c0", NOW, {})
+    a.append("ACK", "c0", NOW, {"accepted": True})
+    assert a.records()[0]["prev"] == "GENESIS:apex.live.a.journal.v1"
+    for p in (path, a.bak):                                              # relabel both copies as rail B's
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        doc["schema"] = "apex.live.b.journal.v1"
+        p.write_text(json.dumps(doc), encoding="utf-8")
+    ok, why = module.HashChainJournal(path, "apex.live.b.journal.v1").verify()
+    assert not ok and "chain broken at record 0" in why
+
+
+def test_p2_3_an_mt5_journal_copied_into_the_deribit_rail_is_refused(tmp_path):
+    m = mt5_rail(tmp_path, FakeVenue(), name="m.json")
+    assert m.submit(mt5_order()).status == mt5.ACCEPTED
+    for src, dst in ((m.journal.path, tmp_path / "d.json"), (m.journal.bak, tmp_path / "d.json.bak")):
+        doc = json.loads(src.read_text(encoding="utf-8"))
+        doc["schema"] = drb.JOURNAL_SCHEMA
+        dst.write_text(json.dumps(doc), encoding="utf-8")
+    assert drb_rail(tmp_path, FakeVenue(), name="d.json").submit(drb_order()).reasons == ("JOURNAL_TAMPERED",)
+
+
+def test_p2_4_take_profit_must_clear_the_live_quote(tmp_path):
+    r = mt5_rail(tmp_path, FakeVenue())
+    buy = r.submit(mt5_order(entry_price="2650.00", stop_loss="2640", take_profit="2650.05"))      # above entry, inside the ask
+    assert buy.reasons == ("TAKE_PROFIT_INSIDE_SPREAD",)
+    sell = r.submit(mt5_order(side="SELL", entry_price="2650.10", stop_loss="2660", take_profit="2650.05"))   # inside the bid
+    assert sell.reasons == ("TAKE_PROFIT_INSIDE_SPREAD",)
+    assert r.submit(mt5_order(take_profit="2650.11", leg="ok")).status == mt5.ACCEPTED
+
+
+def test_p2_5_edge_is_on_capital_at_risk_and_the_salt_fits_52_bits(tmp_path):
+    r = pm_rail(tmp_path, FakeVenue())
+    k = r.submit(pm_order(venue="kalshi", market_id="KXRAIN-27JAN16", shares="10", limit_price="0.40", model_prob="0.60"))
+    assert k.status == pm.ACCEPTED and k.payload["audit"]["net_edge_bp"] == D("4388.49")      # (6 - 4 - 0.17) / (4 + 0.17)
+    # 254 bp on the price alone, 245 bp once the fee is counted as capital at risk: refused.
+    tight = r.submit(pm_order(venue="kalshi", market_id="KXRAIN-27JAN16", shares="100", limit_price="0.50", model_prob="0.5302",
+                              tag="t"))
+    assert tight.reasons == ("EDGE_BELOW_MIN",) and tight.payload["audit"]["net_edge_bp"] == D("245.41")
+    for i in range(300):
+        c = r.cloid(pm_order(cycle=f"c{i}"))
+        s = pm.PredictionMarketsRail.salt(c)
+        assert 0 <= s < 2 ** 52 and s <= 2 ** 53 - 1 and s == int(c[3:16], 16)
