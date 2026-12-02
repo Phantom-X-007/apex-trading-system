@@ -58,10 +58,9 @@ OWNER_ONLY = (
     "/api/doc",
     "/api/services",
     "/api/admin/control-plane",
-    "/api/controls/telegram-halt",
 )   # raw logs, log/doc listings, host service diagnostics, the control audit trail, the exchange's raw answer,
-    # owner-only super-admin multi-tenant control plane, exchange probes and the Telegram halt relay: never for view-only/licensee links
-TELEGRAM_HALT_PATH = "/api/controls/telegram-halt"     # POST only (controls.telegram_halt); a GET of it is 403 for links, 404 for the owner
+    # owner-only super-admin multi-tenant control plane and exchange probes: never for view-only/licensee links
+TELEGRAM_HALT_PATH = "/api/controls/telegram-halt"     # POST only, so owner only by _post's guard (controls.telegram_halt); no GET route
 MAX_CONCURRENT_REQUESTS = 64
 # Red-team finding #2 (slowloris on the kill switch): of those 64, a request without the owner's token keeps at most 48 once its headers are
 # in, so 16 stay the owner's; a connection still sending its request line and headers holds a slot for at most PREAUTH_DEADLINE_S and is

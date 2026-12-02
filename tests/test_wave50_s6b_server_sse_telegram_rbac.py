@@ -28,7 +28,7 @@ CHAT = 424242
 FAKE_BOT_TOKEN = "123456789:AAfakefakefakefakefakefakefakefake1"
 FAKE_SECRET = "relay-secret-for-tests-only-0001"
 OWNER_POST = {"X-APEX-Token": TOKEN, "Content-Type": "application/json"}
-OWNER_ONLY_GETS = ("/api/audit", "/api/log", "/api/logs", "/api/latency", "/api/services", "/api/admin/control-plane", S.TELEGRAM_HALT_PATH)
+OWNER_ONLY_GETS = ("/api/audit", "/api/log", "/api/logs", "/api/latency", "/api/services", "/api/admin/control-plane")
 
 
 def _env(**over):
@@ -359,6 +359,7 @@ def test_viewer_and_licensed_links_get_403_on_owner_only_and_telegram_halt_in_ev
         for path in OWNER_ONLY_GETS:
             code, out, _ = _req(server, path + q, headers={"X-APEX-Token": tok, **ed})
             assert code == 403, (tok == ltok, path, edition)
+        assert _req(server, S.TELEGRAM_HALT_PATH + q, headers={"X-APEX-Token": tok, **ed})[0] in (403, 404)   # no GET route at all
         code, out, _ = _req(server, S.TELEGRAM_HALT_PATH + q, "POST", _upd(30, "/halt"),
                             {"X-APEX-Token": tok, "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": FAKE_SECRET, **ed})
         assert code == 403 and json.loads(out)["ok"] is False
@@ -419,7 +420,8 @@ def test_kill_switch_overflow_slot_is_given_to_the_telegram_halt_and_answers_hal
 def test_wave50_s6b_security_audit_seven_of_seven_and_pure_lane_b():
     report = SA.run_audit(REPO)
     assert report["ok"] is True and len(report["findings"]) == 0, report["findings"][:5]
-    assert S.TELEGRAM_HALT_PATH in S.OWNER_ONLY and "/api/log" in S.OWNER_ONLY and "/api/audit" in S.OWNER_ONLY
+    assert "/api/log" in S.OWNER_ONLY and "/api/audit" in S.OWNER_ONLY
+    assert S.TELEGRAM_HALT_PATH not in S.routes()                            # POST only: owner only through _post's top-level guard
     owned = ["apex/app/server.py", "apex/app/controls.py", "tests/test_wave50_s6b_server_sse_telegram_rbac.py"]
     verdict = LG.evaluate_paths(owned)
     assert verdict["verdict"] == "PASS_LANE_B" and verdict["lane_a_files"] == []
