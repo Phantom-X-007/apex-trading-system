@@ -671,6 +671,9 @@ const keyOfSection = (id) => Object.keys(GO_KEYS).find((k) => GO_KEYS[k] === id)
 function route() {
   const parts = (location.hash || "#/home").replace(/^#\/?/, "").split("/").map((x) => decodeURIComponent(x));
   if (parts[0] === "coin" && parts[1]) return { sec: "coin", tab: null, coin: parts[1] };
+  // Wave 55: two short addresses for the launch hub and the war room (#/go-live, #/war-room); the page and its firewall are the canonical ones.
+  const SHORT = { "go-live": ["treasury", "golive"], "war-room": ["risk", "warroom"] }[parts[0]];
+  if (SHORT) parts.splice(0, 1, SHORT[0], SHORT[1]);
   // The two edition workspaces (Wave 39-C) are pages of their own, outside SECTIONS: the classic help and parity contracts stay as they were.
   if (parts[0] === "intafaced") return { sec: "intafaced", tab: null, rest: [] };
   if (parts[0] === "licensed") return { sec: "licensed", tab: LICENSED_PAGES.some((t) => t[0] === parts[1]) ? parts[1] : "overview", rest: [] };
@@ -686,7 +689,7 @@ const VIEWER_HIDDEN_TABS = {
 };
 const WORKSPACES = [
   { ws: "home", label: "Home", href: "#/home", icon: "home", q: "Capital & alpha command", group: "FUND PLATFORM", sections: ["home"] },
-  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v24.0 Atelier Obsidian · Paper + Live Mainnet Only, 13/13 Rust, 11/11 Fleet, 7 Live Rails, 20/20 Lake & F01–F08 Frontiers", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
+  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v25.0 Atelier Design System · Paper + Live Mainnet Only, 13/13 Rust, 11/11 Fleet, 7 Live Rails, 20/20 Lake & F01–F08 Frontiers", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
   { ws: "trading", label: "Trading", href: "#/trade/positions", icon: "trade", q: "Live positions & performance", group: "FUND PLATFORM", sections: ["trade", "terminal", "markets", "coin"],
     primary: [["#/trade/positions", "Positions", "trade", "positions"], ["#/trade/performance", "Performance", "trade", "performance"], ["#/terminal", "Pro terminal", "terminal", null, true], ["#/markets/moving", "Markets", "markets", "moving", true]],
     lab: [["#/trade/closed", "Closed trades", "trade", "closed"], ["#/trade/models", "Model books", "trade", "models"], ["#/markets/arb", "Venue arbitrage", "markets", "arb"], ["#/markets/options", "Options", "markets", "options"], ["#/markets/outcomes", "Outcome markets", "markets", "outcomes"], ["#/markets/memes", "Memes", "markets", "memes"]] },
@@ -708,10 +711,13 @@ function drawChrome(R) {
     : (w.sections.includes(R.sec) && !visWorkspaces.some((o) => o.activeTab && o.sections.includes(R.sec) && R.tab === o.activeTab))) || visWorkspaces[0];
   const S = fosStudio();
   if (S) drawEditionNav(S, R);                              // Wave 39-C: the edition's own focused rail, switcher and phone tab bar
-  const atNav = $("#at-pill-nav");
-  if (atNav && typeof window !== "undefined" && window.ApexAtelier && typeof window.ApexAtelier.renderTopPillNavHtml === "function") {
-    setHtml(atNav, window.ApexAtelier.renderTopPillNavHtml(R, { viewer: VIEWER, edition: UI.edition }));
+  const atNav = $("#at-pill-nav"), AT = typeof window !== "undefined" ? window.ApexAtelier : null;
+  if (atNav && AT && typeof AT.renderTopPillNavHtml === "function") {
+    setHtml(atNav, AT.renderTopPillNavHtml(R, { viewer: VIEWER, edition: UI.edition, items: S ? pillNavItems(S, R) : null }));
   }
+  // Wave 55: the AURIX vault card at the foot of the rail (the owner's Go-Live hub, a viewer's investor room; nothing in the licensed edition).
+  const vaultSlot = $("#at-rail-vault-slot");
+  if (vaultSlot && AT && typeof AT.renderRailVaultHtml === "function") setHtml(vaultSlot, AT.renderRailVaultHtml(atelierOpts()));
   let lastGroup = "";
   if (!S) setHtml($("#rail-links"), visWorkspaces.map((w) => {
     const proCls = w.proOnly ? " pro-only" : "";
@@ -892,14 +898,37 @@ function navActive(items, R) {
   const grp = (sec) => (UI.edition === "prime" ? NAV_GROUP[sec] || sec : sec);
   return items.find((i) => i.href === cur) || items.find((i) => cur.indexOf(i.href + "/") === 0) || items.find((i) => grp(secOf(i.href)) === grp(R.sec)) || null;
 }
+// Wave 55: the top capsule carries the edition's primary workspaces (plus Go-Live for the PRIME owner); the rail carries the desks, so
+// no destination is listed twice on a desktop. A phone has no rail: its dock carries the primary workspaces.
+const RAIL_DESK_ICON = { neural: "neural", terminal: "terminal", markets: "markets", options: "markets", outcomes: "markets", costs: "trade", warroom: "risk",
+  golive: "treasury", venues_custody: "treasury", system: "system", admin: "admin", intafaced: "neural", licensed: "terminal", home: "home" };
+const RAIL_DESK_GROUP = { neural: "Intelligence", terminal: "Intelligence", markets: "Intelligence", options: "Intelligence", outcomes: "Intelligence", costs: "Intelligence",
+  warroom: "Operations", golive: "Operations", venues_custody: "Operations", system: "Operations", admin: "Operations", home: "Operations", intafaced: "Editions", licensed: "Editions" };
+function pillNavItems(S, R) {
+  const nav = S.getEditionNav(UI.edition, { viewer: VIEWER });
+  const cur = canonicalHash(R), golive = UI.edition === "prime" && !VIEWER;
+  const onGo = golive && cur === "#/treasury/golive";
+  const on = onGo ? null : navActive(nav.primary, R);
+  const items = nav.primary.map((i) => ({ label: NAV_SHORT[i.label] || i.label, href: i.href, on: on === i, title: i.q }));
+  if (golive) items.push({ label: "Go-Live", href: "#/treasury/golive", on: onGo, title: "New account setup & Go-Live launch checklist" });
+  return items;
+}
 function drawEditionNav(S, R) {
   const nav = S.getEditionNav(UI.edition, { viewer: VIEWER });
-  setHtml($("#fos-edition-slot"), S.renderEditionSwitcherHtml(UI.edition, { viewer: VIEWER }));
-  const on = navActive(nav.primary, R);
-  const quick = nav.quickJump.filter((q) => !nav.primary.some((p) => p.href === q.href));
-  setHtml($("#rail-links"), nav.primary.map((i) => `<a class="nav ${on === i ? "on" : ""}" href="${esc(i.href)}" ${on === i ? 'aria-current="page"' : ""} title="${esc(i.q)}">${icon(i.icon)}<span>${esc(i.label)}</span></a>`).join("")
-    + (quick.length ? `<div class="rail-group fos-rail-quick-h">Quick jump</div>${quick.map((q) => `<a class="nav fos-rail-quick${canonicalHash(R) === q.href ? " on" : ""}" href="${esc(q.href)}">${esc(q.label)}</a>`).join("")}` : "")
-    + `<button type="button" class="nav fos-rail-allpages" data-fos-all-pages="1" title="Every page and command (Ctrl+K)">All pages · Ctrl+K</button>`);
+  const AT = typeof window !== "undefined" ? window.ApexAtelier : null;
+  setHtml($("#fos-edition-slot"), AT && typeof AT.renderRailEditionPillHtml === "function" ? AT.renderRailEditionPillHtml(UI.edition, { viewer: VIEWER }) : S.renderEditionSwitcherHtml(UI.edition, { viewer: VIEWER }));
+  const inPill = pillNavItems(S, R).map((i) => i.href);
+  const cur = canonicalHash(R);
+  const quick = nav.quickJump.filter((q) => !nav.primary.some((p) => p.href === q.href) && !inPill.includes(q.href));
+  let lastGroup = "";
+  setHtml($("#rail-links"), quick.map((q) => {
+    const on = cur === q.href || cur.indexOf(q.href + "/") === 0;
+    const grp = RAIL_DESK_GROUP[q.id] || "Desks";
+    const head = grp !== lastGroup ? `<div class="rail-group at-rail-h">${esc(grp)}</div>` : "";
+    lastGroup = grp;
+    return `${head}<a class="nav fos-rail-quick at-rail-link${on ? " on" : ""}" href="${esc(q.href)}" ${on ? 'aria-current="page"' : ""}>${icon(RAIL_DESK_ICON[q.id] || "home")}<span>${esc(q.label)}</span><i class="at-rail-dot" aria-hidden="true"></i></a>`;
+  }).join("")
+    + `<button type="button" class="nav fos-rail-allpages at-rail-all" data-fos-all-pages="1" title="Every page and command (Ctrl+K)"><span>All pages</span><span class="kbd">Ctrl K</span></button>`);
   const mob = navActive(nav.mobile, R);
   setHtml($("#tabbar"), nav.mobile.map((i) => `<a class="${mob === i ? "on" : ""}" href="${esc(i.href)}" ${mob === i ? 'aria-current="page"' : ""} title="${esc(i.label)}">${icon(i.icon)}<span>${esc(NAV_SHORT[i.label] || i.label)}</span></a>`).join(""));
 }
@@ -978,7 +1007,9 @@ function drawHud() {
   const html = T.renderCommandHudBarHtml(t, ed, { viewer: VIEWER, connection: liveConn() });
   const hud = slot.querySelector("[data-fos-command-hud]");
   if (!hud || hud.getAttribute("data-edition") !== ed.id) {
-    slot.innerHTML = `<div class="fos-hud-mount" data-fos-hud-mount="1">${html}</div><div class="fos-hud-ed-mobile">${S.renderEditionSwitcherHtml(UI.edition, { viewer: VIEWER, compact: true })}</div>`;
+    const AT = typeof window !== "undefined" ? window.ApexAtelier : null;   // Wave 55: the phone's edition switch is the same 3-segment pill as the rail's
+    const edMobile = AT && typeof AT.renderRailEditionPillHtml === "function" ? AT.renderRailEditionPillHtml(UI.edition, { viewer: VIEWER }) : S.renderEditionSwitcherHtml(UI.edition, { viewer: VIEWER, compact: true });
+    slot.innerHTML = `<div class="fos-hud-mount" data-fos-hud-mount="1">${html}</div><div class="fos-hud-ed-mobile">${edMobile}</div>`;
     const cv = slot.querySelector("canvas[data-fos-scope]");
     if (cv) UI.fosScope = T.mountKineticScope(cv);
     return true;
@@ -1501,7 +1532,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v24.0.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v25.0.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -1528,7 +1559,7 @@ PAGES.home = {
       <div class="ember-bracket-row">
         ${venueChipsHtml()}
       </div>
-      <a class="mono small" href="#/treasury/venues" style="color:#ff6a2b">4-Layer Hub &rsaquo;</a>
+      <a class="mono small" href="#/treasury/venues" style="color:var(--acid)">4-Layer Hub &rsaquo;</a>
     </section>`;
     const alertBlock = needList.length
       ? `<section class="card full" aria-labelledby="needs"><h2 id="needs">What needs you <span class="aside">${pill(needList.length + " open", "warn")}</span></h2>${needsHtml()}</section>`
@@ -1537,12 +1568,11 @@ PAGES.home = {
     const upgradeDeck = homeUpgradeDeckHtml({ homeLens: UI.fosHomeLens });
     const lensBar = homeLensHtml(R && R.tab ? R : { sec: "home", tab: VIEWER ? "overview" : "launch" });
     const homeExplainer = pageExplainerHtml("home");
-    const atelierHome = atelierHomeHtml();
+    // Wave 55: the Home hero stage (split hero, equity card, quick actions, bento deck) is drawn above every page by atelierStageHtml().
     if (!VIEWER && R && R.tab === "launch") {
-      return atelierHome + homeExplainer + lensBar + upgradeDeck + `<div id="fv-home-launch-hub" class="fv-panel-host" data-v29-launch-hub="1"></div>`;
+      return homeExplainer + lensBar + upgradeDeck + `<div id="fv-home-launch-hub" class="fv-panel-host" data-v29-launch-hub="1"></div>`;
     }
-    return atelierHome
-      + homeExplainer
+    return homeExplainer
       + acctSnap
       + lensBar
       + upgradeDeck
@@ -1843,7 +1873,7 @@ PAGES.strategies = {
   render(R) {
     if (UI.edition === "terminal") return licensedPageHtml(R, "research");   // Wave 39-C IP firewall: read-only market intelligence only
     const exp = pageExplainerHtml("strategies");
-    if (!R.tab || R.tab === "stacks") return atelierRibbonHtml("strategies") + exp + stacksHtml();
+    if (!R.tab || R.tab === "stacks") return exp + stacksHtml();
     if (R.tab === "arsenal") return exp + arsenalHtml();
     if (R.tab === "predictions") return exp + predictionsHtml();
     if (R.tab === "studio") return exp + simStudioHtml();
@@ -2328,19 +2358,51 @@ function atelierOpts() {
   return { viewer: VIEWER, edition: UI.edition, mainnetArmed };
 }
 
-function atelierHomeHtml() {
-  if (isLicensed() || UI.edition === "terminal") return "";
-  if (typeof window === "undefined" || !window.ApexAtelier) return "";
-  const o = D("/api/overview") || {}, opts = atelierOpts();
-  const hero = typeof window.ApexAtelier.renderHeroHtml === "function" ? window.ApexAtelier.renderHeroHtml(o, opts) : "";
-  const bento = typeof window.ApexAtelier.renderBentoDeckHtml === "function" ? window.ApexAtelier.renderBentoDeckHtml(o, opts) : "";
-  return hero + bento;
+// Wave 55: what each stage shows of the money being watched, read from the same answers the page itself reads (never a new request).
+// Account figures respect Hide balance; a missing reading stays missing (the stage draws an empty ring or a dash, never a made-up value).
+function atelierLive(key) {
+  const out = {};
+  if (key === "home" || key === "trading" || key === "risk") {
+    const A = acc(), Rk = riskOf(A);
+    const lens = UI.money === "live" ? "Live mainnet" : UI.money === "paper" ? `Paper${A.name ? " · " + A.name : ""}` : moneyWord();
+    if (key === "home") {
+      out.equity = { ok: !!A.ok, hide: HIDE, label: UI.money === "live" ? "Live mainnet value" : "Paper book value", src: A.ok ? lens : "",
+        equity: isNum(A.equity) ? A.equity : null, pnl: isNum(A.pnl) ? A.pnl : null, day: isNum(A.day) ? A.day : null,
+        since: A.since ? `Since ${day(A.since)}` : "Since the count began", curve: Array.isArray(A.curve) ? A.curve : [],
+        status: A.loading ? "Reading the account…" : A.notConnected ? "Not connected · add the public address on Go-Live" : (A.error ? "The account could not be read yet" : "Not connected yet"),
+        connectHref: !A.ok && !VIEWER && UI.money === "live" ? "#/treasury/golive" : "", connectLabel: "Connect the live account" };
+    }
+    if (key === "trading") out.trading = { positions: Array.isArray(A.open) ? A.open.length : null, gross: isNum(Rk.gx) ? Rk.gx : null, lens };
+    if (key === "risk") {
+      const mn = D("/api/mainnet") || {};
+      out.risk = { dd: isNum(Rk.dd) ? Rk.dd : null, ddLimit: isNum(Rk.ddLimit) ? Rk.ddLimit : null, gx: isNum(Rk.gx) ? Rk.gx : null, lens,
+        margin: isNum(Rk.margin) ? Rk.margin : null, marginLimit: isNum(Rk.marginTrigger) ? Rk.marginTrigger : (UI.money === "live" ? RULES.mainnet.margin : null),
+        halt: UI.money === "live" ? !!mn.halt : !!((haltTarget() || {}).on), flatten: UI.money === "live" ? !!mn.flatten : false };
+    }
+  }
+  if (key === "capital") {
+    const vc = D("/api/venues/connectivity"), rows = vc && Array.isArray(vc.venues) ? vc.venues.filter((v) => v && typeof v === "object") : null;
+    out.capital = { venues: rows ? rows.length : null, venuesOk: rows ? rows.filter((v) => v.status_tone === "ok").length : null };
+  }
+  if (key === "golive") {
+    const dk = D("/api/desk"), mn = D("/api/mainnet"), rd = (dk && dk.mainnet_readiness) || null;
+    const items = mn && mn.readiness && Array.isArray(mn.readiness.items) && mn.readiness.items.length ? mn.readiness.items : null;   // an empty checklist is no reading
+    const total = items ? items.length : (rd && isNum(rd.total) && rd.total > 0 ? rd.total : null);
+    out.golive = { green: total === null ? null : items ? items.filter((i) => i && i.ok).length : (isNum(rd.green) ? rd.green : null), total };
+  }
+  return out;
 }
 
-function atelierRibbonHtml(ctxKey) {
+// The editorial stage above the page: full on each workspace's primary page, a compact art banner elsewhere. Never in the licensed edition.
+function atelierStageHtml(R) {
   if (isLicensed() || UI.edition === "terminal") return "";
-  if (typeof window === "undefined" || !window.ApexAtelier || typeof window.ApexAtelier.renderAtelierRibbonHtml !== "function") return "";
-  return window.ApexAtelier.renderAtelierRibbonHtml(ctxKey, D("/api/overview") || {}, atelierOpts());
+  const AT = typeof window !== "undefined" ? window.ApexAtelier : null;
+  if (!AT || typeof AT.stageFor !== "function" || typeof AT.renderStageHtml !== "function") return "";
+  const st = AT.stageFor(R, { viewer: VIEWER, edition: UI.edition });
+  if (!st) return "";
+  try {
+    return AT.renderStageHtml(st.key, D("/api/overview") || {}, { ...atelierOpts(), compact: st.compact, live: atelierLive(st.key) });
+  } catch (e) { console.warn("atelier stage", e); return ""; }
 }
 
 function pageExplainerHtml(workspaceKey) {
@@ -2638,7 +2700,7 @@ PAGES.treasury = {
     : [["/api/overview"], ["/api/portfolio"], ["/api/mainnet"], ["/api/runners"], ["/api/apex2"], ["/api/desk"]]),
   render(R) {
     const exp = pageExplainerHtml("capital");
-    if (R.tab === "golive") return atelierRibbonHtml("golive") + exp + preAccountDualMeterHtml() + goliveHtml();
+    if (R.tab === "golive") return exp + preAccountDualMeterHtml() + goliveHtml();
     if (R.tab === "portfolio") return exp + portfolioHtml();
     if (R.tab === "desk") return exp + intafacedDeskHtml();
     if (R.tab === "licensing") return exp + licensingHtml();
@@ -4262,7 +4324,7 @@ function candleChart(rows, fills, o = {}) {
    read with the place it has here. */
 const money = (v, d = 2) => usd(v, d);
 const signed$ = (v, d = 2) => susd(v, d);
-const PALETTE = ["#ff6a2b", "#38e8d6", "#c08cff", "#ffc65c", "#ff7080", "#8fc0ff", "#ff925c", "#34d399", "#9ca3b0", "#ffa83d", "#60a5fa", "#2dd4bf"];
+const PALETTE = ["#b7f0b1", "#38e8d6", "#c08cff", "#ffc65c", "#ff7080", "#8fc0ff", "#ff925c", "#34d399", "#9ca3b0", "#ffa83d", "#60a5fa", "#2dd4bf"];
 const OWNER_ONLY_NOTE = '<div class="muted small">Owner only: a view-only link does not see this, as on the classic page.</div>';
 const hhmmUTC = (ms) => new Date(ms).toISOString().slice(11, 16);
 function niceTicks(lo, hi, n = 4) {
@@ -4675,12 +4737,12 @@ function performanceHtml() {
   if (mode0 === "bench") {
     const B = dk.benchmark || {}, t0 = pts.length ? pts[0][0] : 0, accR = pts.length > 1 ? pts.map((p) => [p[0], p[1] / pts[0][1] - 1]) : [];
     let btc = (B.btc || []).filter((p) => p[0] >= t0); btc = btc.length > 1 ? btc.map((p) => [p[0], p[1] / btc[0][1] - 1]) : [];
-    chart = multiChart([{ name: "Account", pts: accR, color: "#ff6a2b" }, { name: "BTC", pts: btc, color: "#8fc0ff" }], { h: 240, base: 0, fmt: (v) => (v * 100).toFixed(2) + "%", empty: "No history for this period yet.", label: "account against BTC" });
+    chart = multiChart([{ name: "Account", pts: accR, color: "#b7f0b1" }, { name: "BTC", pts: btc, color: "#8fc0ff" }], { h: 240, base: 0, fmt: (v) => (v * 100).toFixed(2) + "%", empty: "No history for this period yet.", label: "account against BTC" });
   } else {
     const C = CP, g = (FS && FS.gear) || 1, base = A.baseline_equity;
     const mline = !real && mode === "pnl" && fsOk && FW.from_reset && C.ok && (C.curve || []).length > 1 && isNum(base) ? [{ name: `Paper at mainnet prices, at the account's size${g !== 1 ? ` and ${num(g, 0)}x` : ""}`, pts: C.curve.map((x) => [x[0], x[1] * base * g]), color: "#8fc0ff" }] : [];
     const fmt = (v) => (mode === "pnl" ? kusd(v) : HIDE ? "$••••" : kusd(v));
-    chart = fsOk ? multiChart([{ name: mode === "pnl" ? "Full stack P&L" : "Full-stack value", pts, color: "#ff6a2b" }, { name: mode === "pnl" ? "Account only" : "Account value", pts: acctPts, color: "#8e96a4" }, ...mline], { h: 240, base: mode === "pnl" ? 0 : undefined, fmt, label: "P&L" })
+    chart = fsOk ? multiChart([{ name: mode === "pnl" ? "Full stack P&L" : "Full-stack value", pts, color: "#b7f0b1" }, { name: mode === "pnl" ? "Account only" : "Account value", pts: acctPts, color: "#8e96a4" }, ...mline], { h: 240, base: mode === "pnl" ? 0 : undefined, fmt, label: "P&L" })
       : lineChart(pts, { zero: mode === "pnl", sign: mode === "pnl", fmt, label: mode === "pnl" ? "P&L" : "account value", empty: "The curve starts with the next reading, within a minute." });
   }
   const fsNotes = FS ? `<span class="small muted">The carried part is a simulation, not money in any account: ${num(FS.legs, 0)} legs the testnet cannot hold (perp and HYPE spot), counted from the same reset${isNum(FS.gear) && FS.gear !== 1 ? ` at the account's ${num(FS.gear, 0)}x` : ""}, priced at ${esc(FS.priced || "mainnet prices")}. Margin is the stack's own model for every leg, a portfolio-margin assumption. Account only shows the real fills alone.${(FS.stale || []).length ? ` <b>${num(FS.stale.length, 0)} leg(s) are at the shadow's last marks</b> (${esc(FS.stale.slice(0, 6).join(", "))}).` : ""}${(FS.notes || []).length ? ` <b>${FS.approximate ? "Approximate" : "Note"}:</b> ${esc(FS.notes.join("; "))}.` : ""}</span>`
@@ -5738,7 +5800,7 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–54 v24.0.0 Atelier Obsidian Liquid-Glass, Paper + Live Mainnet Only, 7 Live Rails, 20/20 Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–55 v25.0.0 Atelier Design System, Paper + Live Mainnet Only, 7 Live Rails, 20/20 Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
   out.push({ mnemonic: "FRONTIERS", label: "F01–F08 Causal Frontiers & Real-Lake Certification Truth Table", hint: "FRONTIERS · F01–F08", go: "#/risk/limits", focusSel: '[data-v23-frontiers-truth="1"]' });
   out.push({ mnemonic: "LIVERAILS", label: "7-Venue Live-Rail Readiness Matrix (74/74 Active -> 7 Disarmed Rails · 31 Retired Locked)", hint: "LIVERAILS · 7 RAILS", go: "#/strategies/stacks", focusSel: '[data-v23-1-live-rail-matrix="1"]' });
   out.push({ mnemonic: "LAKE20", label: "20/20 Data Lake 100% Utilization Suite (Wave 50-5 · 9 Causal Pillar Books)", hint: "LAKE20 · 20/20", go: "#/home/neural", focusSel: '[data-v23-1-lake-20="1"]' });
@@ -6151,7 +6213,8 @@ function render() {
   const s = SECTIONS.find((x) => x.id === R.sec);
   const edPage = { intafaced: ["MM Command", "Quote, skew and hedge our own book · 3-plane isolated", "Intafaced MM desk"], licensed: ["Licensed Terminal", "Markets, execution algos and costs · IP firewall", "Licensed terminal"] }[R.sec];
   const licensed = UI.edition === "terminal";
-  $("#page-title").textContent = R.sec === "coin" ? R.coin : edPage ? edPage[0] : s.title;
+  // Wave 55: the header title names the page the capsule marks (Go-Live has its own capsule entry inside Capital).
+  $("#page-title").textContent = R.sec === "coin" ? R.coin : edPage ? edPage[0] : R.sec === "treasury" && R.tab === "golive" ? "Go-Live" : s.title;
   $("#page-sub").textContent = R.sec === "coin" ? `${moneyWord()} · every venue` : edPage ? `${edPage[1]} · ${EDITION_LABEL[UI.edition]}`
     : licensed ? `${s.q}? · ${EDITION_LABEL.terminal} · public market data` : `${s.q}? · ${moneyWord()}${UI.money === "paper" && paperSel() ? " · " + paperSel() : ""}`;
   document.title = `${R.sec === "coin" ? R.coin : edPage ? edPage[2] : s.label} · APEX`;
@@ -6161,6 +6224,7 @@ function render() {
   else hl.innerHTML = healthLine();
   let html;
   try { html = P.render(R); } catch (e) { html = `<div class="card"><div class="err">This page could not be drawn: ${esc(e.message)}</div></div>`; console.error(e); }
+  html = atelierStageHtml(R) + html;                       // Wave 55: the page's editorial stage (empty in the licensed edition)
   // Compared with the last page drawn, not with view.innerHTML: live.js moves numbers in place, so the DOM differs from it between draws
   // and comparing with the DOM would redraw the whole page on every refresh (2026-11-20).
   // Another page or money is always redrawn, even to the same HTML: Live's Performance and Closed tabs draw the same "not connected" note

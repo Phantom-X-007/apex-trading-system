@@ -14,13 +14,13 @@
    Never kept (2026-11-18 review, hardened 2026-11-22 M-02): /reports/ pages, tokenized (?t=) navigations, and authenticated HTML carrying
    <meta name="apex-token"> are never stored in Cache Storage (offline: the "can't reach the PC" page). A 401 or 403 from the PC (a link
    that was revoked) deletes any kept entry ignoring query parameters so no ?t= variant survives. */
-const SHELL = "apex-shell-v24-0";
+const SHELL = "apex-shell-v25-0";
 const PAGE_WAIT_MS = 6000;               // a PC that has not answered by then is treated as unreachable for this open
 const PAGE_WAIT_UPDATED_MS = 30000;      // ... unless the app was just updated: then the PC's page is worth the wait
 const UPDATE_WINDOW_MS = 10 * 60 * 1000;
 let updatedAt = 0;                       // when this worker took over or saw the PC serve a changed page
 
-// Wave 45-A: the 20 V2 scripts and styles the unified terminal loads besides app.js / app.css. The page names them as /v2/<file>?v=<mtime>,
+// Wave 45-A (art: Wave 54-55, all 18 /static/art artworks): the 20 V2 scripts and styles the unified terminal loads besides app.js / app.css. The page names them as /v2/<file>?v=<mtime>,
 // which only exists in Cache Storage after a first online visit; so a phone that installs the app and then goes offline lacked them. They
 // are kept at install under their plain path (never a query string, never /api/, never a ?t= link), best effort: a file the PC does not
 // answer 200 for is skipped and still arrives on the next online visit. An offline request for /v2/<file>?v=<mtime> with no exact kept copy
@@ -30,8 +30,12 @@ const V2_PRECACHE = [
   "/v2/chart.js", "/v2/cockpit_viz.js", "/v2/depth.js", "/v2/edition_studio.js", "/v2/frontier_os.css", "/v2/frontier_viz.js",
   "/v2/intel_workbench.js", "/v2/live.css", "/v2/live.js", "/v2/predictions_viz.js", "/v2/pro_widgets.js", "/v2/sim_studio.js",
   "/v2/terminal.css", "/v2/ticker_tape.js", "/v2/venue_hub.js", "/v2/war_room_viz.js", "/v2/wow_skin.css",
-  "/static/art/hero-command-obsidian.png", "/static/art/card-top-profit-vault.png", "/static/art/card-mev-flashloan-reactor.png",
-  "/static/art/card-global-venues-orbit.png", "/static/art/card-gold-mt5-monolith.png", "/static/art/card-neural-radar-terrain.png",
+  "/static/art/hero-home-horizon.png", "/static/art/hero-strategies-constellation.png", "/static/art/hero-trading-execution.png",
+  "/static/art/hero-risk-aegis.png", "/static/art/hero-capital-vault.png", "/static/art/hero-golive-launch.png",
+  "/static/art/hero-command-obsidian.png", "/static/art/card-basis-carry.png", "/static/art/card-top-profit-vault.png",
+  "/static/art/card-options-vol.png", "/static/art/card-gold-mt5-monolith.png", "/static/art/card-mev-flashloan-reactor.png",
+  "/static/art/card-defi-clmm.png", "/static/art/card-prediction-weather.png", "/static/art/card-global-venues-orbit.png",
+  "/static/art/card-war-room-radar.png", "/static/art/card-neural-radar-terrain.png", "/static/art/card-intafaced-mm.png",
 ];
 const precacheable = (p) => typeof p === "string" && (/^\/v2\/[a-z0-9_]+\.(js|css)$/.test(p) || /^\/static\/art\/[a-z0-9-]+\.png$/.test(p));       // a plain static path: no query, no /api/
 async function precacheShell() {
