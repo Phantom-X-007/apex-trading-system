@@ -7,6 +7,11 @@ apply_outcome(); replaying the journal through the same two functions rebuilds t
 
 Units: base quantities and USDC values are exact Decimal. imb = spot + perp (perp <= 0): positive means more spot than perp short.
 A Binance price x is USDT; its USDC value is x / fx, fx = USDCUSDT mid (USDT per USDC).
+
+Multi-symbol risk envelope (every coin of the book shares it): each venue's margin <= max_venue_margin_frac on its own (no netting);
+the whole book's gross notional (spot + perp, all coins, both venues) <= portfolio_lev_cap() x its equity (1x in production, always);
+and each coin's own HL funding stop. The envelope is split across coins pro rata to their targets (desired_qty); openings stop at it
+and every clip is sized inside it (_open_clip). Reductions, unwinds and FLATTEN are never blocked by any of it.
 """
 from __future__ import annotations
 
@@ -17,6 +22,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from apex.desk.venue_spine import encode_client_id
 from apex.fund import carry_forward_book as cfb
+
+from .gate import MAX_PORTFOLIO_LEVERAGE
 
 ZERO, ONE, BP = Decimal(0), Decimal(1), Decimal(10000)
 D = cfb.D
@@ -161,6 +168,7 @@ class Config:
     liq_red_trim_frac: Decimal = Decimal("0.5")     # proportional cut in RED state when lev_trim alone isn't tighter
     max_venue_margin_frac: Optional[Decimal] = Decimal("0.80")   # per venue, independent: openings stop at this utilization
     hl_funding_stop_h: Optional[Decimal] = Decimal("0.004")      # 0.40 %/h: a short paying this much an hour is closed
+    max_portfolio_leverage: Optional[Decimal] = None             # gross / equity, all coins, both venues; production: 1x if unset
     bn_fee_bp: Decimal = Decimal("10")
     allow_neutralize: bool = True
     lead_fail_limit: int = 3
@@ -180,7 +188,7 @@ class Config:
             if not hasattr(base, k):
                 raise ValueError(f"unknown config key {k!r}")
             cur = getattr(base, k)
-            if isinstance(cur, Decimal) or (cur is None and k in ("max_spread_bp", "max_entry_abs_basis_bp")):
+            if isinstance(cur, Decimal) or (cur is None and k in ("max_spread_bp", "max_entry_abs_basis_bp", "max_portfolio_leverage")):
                 kw[k] = None if v is None else D(v)
             elif isinstance(cur, bool):
                 if not isinstance(v, bool):
@@ -548,6 +556,62 @@ def margin_blockers(pairs: Mapping[str, Pair], mk: Market, cfg: Config) -> List[
     return why
 
 
+# ------------------------------------------------------------------------------------------------ portfolio leverage envelope (1x prod)
+def portfolio_lev_cap(cfg: Config) -> Optional[Decimal]:
+    """The book's gross / equity cap: the config's, never above MAX_PORTFOLIO_LEVERAGE (1x) in production, 1x there when unset. A cap
+    that is not a finite positive number is 0: nothing opens (it never sizes a reduction, desired_qty)."""
+    cap = cfg.max_portfolio_leverage
+    if cap is not None and (not isinstance(cap, Decimal) or not cap.is_finite() or cap <= 0):
+        cap = ZERO
+    if cfg.env == "production":
+        return MAX_PORTFOLIO_LEVERAGE if cap is None else min(cap, MAX_PORTFOLIO_LEVERAGE)
+    return cap
+
+
+def portfolio_exposure(pairs: Mapping[str, Pair], mk: Market) -> Optional[Tuple[Decimal, Decimal]]:
+    """(gross, equity) of the whole book in USDC: its own spot at the Binance bid plus HL's total perp notional, over free USDT plus that
+    spot plus HL accountValue. None when any part is unread or not finite (NaN, Inf), or fx is not positive."""
+    eq = bn_equity(pairs, mk)
+    fx, av, ntl = mk.fx, mk.hl_account_value, mk.hl_total_ntl
+    if eq is None or fx is None or av is None or ntl is None:
+        return None
+    if not all(isinstance(x, Decimal) and x.is_finite() for x in (fx, av, ntl, *eq)) or fx <= 0:
+        return None
+    usdt, held = eq
+    return held / fx + abs(ntl), (usdt + held) / fx + av
+
+
+def portfolio_leverage(pairs: Mapping[str, Pair], mk: Market) -> Optional[Decimal]:
+    ex = portfolio_exposure(pairs, mk)
+    return None if ex is None or ex[1] <= 0 else ex[0] / ex[1]
+
+
+def portfolio_blockers(pairs: Mapping[str, Pair], mk: Market, cfg: Config) -> List[str]:
+    """Openings stop at the portfolio cap, and whenever a cap applies but the exposure is unread (fail closed)."""
+    cap = portfolio_lev_cap(cfg)
+    if cap is None:
+        return []
+    lev = portfolio_leverage(pairs, mk)
+    if lev is None:
+        return ["portfolio leverage unread"]
+    if lev >= cap:
+        return [f"portfolio leverage {lev.quantize(Decimal('0.001'))}x at or above the {cap}x cap"]
+    return []
+
+
+def _portfolio_room(pairs: Mapping[str, Pair], mk: Market, cfg: Config, cv: CoinView, bn_lim: Decimal, lot: Decimal) -> Optional[Decimal]:
+    """The largest opening clip the portfolio cap allows: the spot bought at its IOC limit plus fee and the perp at the mid plus the
+    hedge band, so gross after the clip stays within cap x the equity left after paying for it. None: no cap; 0: exposure unread."""
+    cap = portfolio_lev_cap(cfg)
+    if cap is None:
+        return None
+    ex = portfolio_exposure(pairs, mk)
+    if ex is None or cv.hl is None:
+        return ZERO
+    per = max(ONE, cap) * bn_lim * (ONE + cfg.bn_fee_bp / BP) / mk.fx + cv.hl.mid * (ONE + cfg.hedge_slip_bp / BP)
+    return floor_to(max(cap * ex[1] - ex[0], ZERO) / per, lot)
+
+
 def margin_per_notional(used: Optional[Decimal], ntl: Optional[Decimal], env: str = "testnet") -> Decimal:
     """Hyperliquid margin per unit of notional: conservative 1 (1x) in production so a single coin clip cannot
     overshoot max_venue_margin_frac using an account-average ratio; elsewhere the account's own ratio when it holds
@@ -650,6 +714,9 @@ def desired_qty(coins: Sequence[str], pairs: Mapping[str, Pair], mk: Market, fl:
         want_val[c] = min(max(D(targets.get(c, ZERO)), ZERO), cfg.pair_cap_usdc)
     tot = sum(want_val.values(), ZERO)
     scale = min(ONE, cfg.total_cap_usdc / tot) if tot > 0 else ONE
+    cap, ex = portfolio_lev_cap(cfg), portfolio_exposure(pairs, mk)
+    if cap is not None and cap > 0 and ex is not None and tot > 0 and ex[1] > 0:
+        scale = min(scale, cap * ex[1] / (2 * tot))          # a hedged pair's gross is twice its spot: the envelope, pro rata to targets
     lev = _lev(mk)
     trim = None
     if lev is not None and lev > cfg.lev_trim:
@@ -700,6 +767,7 @@ def open_blockers(pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config,
     if mk.bn_free is None:
         why.append("binance balances unread")
     why += margin_blockers(pairs, mk, cfg)
+    why += portfolio_blockers(pairs, mk, cfg)
     return why
 
 
@@ -824,11 +892,11 @@ def _open_clip(p: Pair, cv: CoinView, d: Decimal, pairs: Mapping[str, Pair], mk:
     q = min(q, floor_to(usdt / (bn_lim * (ONE + cfg.bn_fee_bp / BP)), lot))
     lev_room = cfg.lev_max_open * mk.hl_account_value - mk.hl_total_ntl
     q = min(q, floor_to(max(lev_room, ZERO) / cv.hl.mid, lot))
-    m_room = _margin_room(pairs, mk, cfg, cv, bn_lim, lot)
-    if m_room is not None:
-        q = min(q, m_room)
+    for room_q in (_margin_room(pairs, mk, cfg, cv, bn_lim, lot), _portfolio_room(pairs, mk, cfg, cv, bn_lim, lot)):
+        if room_q is not None:
+            q = min(q, room_q)
     if q <= 0 or q * px < cfg.min_clip_usdc:
-        return None, "clip below min_clip_usdc after depth, USDT, leverage and the venue margin caps"
+        return None, "clip below min_clip_usdc after depth, USDT, leverage, the venue margin caps and the portfolio cap"
     for v, side in ((BN, BUY), (HL, SELL)):
         bad = _order_ok(v, side, q, cv)
         if bad:

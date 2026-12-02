@@ -178,6 +178,50 @@ def parse_hl_l2(frame: Any, recv_ms: int) -> Optional[Tuple[str, E.Book, int]]:
     return coin, E.make_book(b["bids"], b["asks"], recv_ms, b["t"]), int(b["t"])
 
 
+OKX_SNAPSHOT_CHANNELS = ("books5", "bbo-tbt")      # full books on every push: nothing is merged
+
+
+def _levels(rows: Any, what: str, size_mult: Any = 1) -> List[Tuple[Any, Any]]:
+    """[[px, size, ...]] as the venues send them: decimal strings only (a raw float is refused, never rounded through binary)."""
+    if not isinstance(rows, list) or not all(isinstance(r, list) and len(r) >= 2 and isinstance(r[0], str) and isinstance(r[1], str)
+                                             for r in rows):
+        raise E.DataError(f"{what}: unexpected levels")
+    return [(r[0], E.D(r[1]) * size_mult) for r in rows]
+
+
+def _ms(x: Any, what: str) -> int:
+    if isinstance(x, str) and x.isascii() and x.isdigit():
+        return int(x)
+    return _int(x, what)
+
+
+def parse_okx_books(frame: Any, recv_ms: int, ct_val: Any) -> Optional[Tuple[str, E.Book, int]]:
+    """An OKX {"arg": {"channel": "books5" | "bbo-tbt", "instId"}, "data": [{"asks", "bids", "ts", "seqId"}]} push: (instId, book in BASE
+    units, seqId). Levels are [px, contracts, _, n]; contracts x ct_val (ctVal, exact) is the base size. None for any other channel."""
+    arg = frame.get("arg") if isinstance(frame, Mapping) else None
+    if not isinstance(arg, Mapping) or arg.get("channel") not in OKX_SNAPSHOT_CHANNELS:
+        return None
+    data, inst, ct = frame.get("data"), arg.get("instId"), E.D(ct_val)
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], Mapping) or not isinstance(inst, str) or ct <= 0:
+        raise E.DataError("okx books: unexpected shape")
+    d = data[0]
+    book = E.make_book(_levels(d.get("bids"), "okx bids", ct), _levels(d.get("asks"), "okx asks", ct), recv_ms, _ms(d.get("ts"), "okx ts"))
+    return inst, book, _int(d.get("seqId"), "okx seqId")
+
+
+def parse_bybit_orderbook(frame: Any, recv_ms: int) -> Optional[Tuple[str, E.Book, int]]:
+    """A Bybit v5 {"topic": "orderbook.<depth>.<symbol>", "type": "snapshot", "ts", "data": {"s", "b", "a", "u"}} push: (symbol, book,
+    u). Linear sizes are base units. A "delta" raises DataError: it is never merged into a cached book. None for any other topic."""
+    topic = frame.get("topic") if isinstance(frame, Mapping) else None
+    if not isinstance(topic, str) or not topic.startswith("orderbook."):
+        return None
+    d = frame.get("data")
+    if frame.get("type") != "snapshot" or not isinstance(d, Mapping) or topic.rsplit(".", 1)[-1] != d.get("s"):
+        raise E.DataError("bybit orderbook: only a snapshot for the topic's own symbol is stored")
+    book = E.make_book(_levels(d.get("b"), "bybit bids"), _levels(d.get("a"), "bybit asks"), recv_ms, _ms(frame.get("ts"), "bybit ts"))
+    return str(d["s"]), book, _int(d.get("u"), "bybit u")
+
+
 # ------------------------------------------------------------------------------------------------ feeds
 class _Feed:
     """One WebSocket connection in a daemon thread, reconnecting with backoff. Every exit from a connection marks the venue down."""
