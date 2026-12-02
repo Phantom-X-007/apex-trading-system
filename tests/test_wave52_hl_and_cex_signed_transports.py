@@ -506,17 +506,18 @@ def binance_query_ok(call):
 
 BIN_TIME = {("GET", "/fapi/v1/time"): {"serverTime": NOW + 40}, ("GET", "/api/v3/time"): {"serverTime": NOW - 40}}
 NOT_FOUND_BIN = (400, {"code": -2013, "msg": "Order does not exist."})
+NOT_FOUND_OKX = {"code": "51603", "msg": "Order does not exist", "data": []}
 
 
 # ================================================================================================ Binance
 def test_binance_perp_lookup_first_then_ioc_submit_signed():
     fake = FakeCex({**BIN_TIME, ("GET", "/fapi/v1/order"): [NOT_FOUND_BIN, {"status": "FILLED", "executedQty": "0.012"}],
-                    ("GET", "/api/v3/order"): NOT_FOUND_BIN,
+                    ("GET", "/fapi/v1/algoOrder"): NOT_FOUND_BIN, ("GET", "/api/v3/order"): NOT_FOUND_BIN,
                     ("POST", "/fapi/v1/order"): {"status": "FILLED", "executedQty": "0.012", "clientOrderId": cex_cloid(1)}})
     t = cex(BinanceSignedTransport, BIN, fake)
     assert t.lookup_order_by_cloid("binance", "BTCUSDT", cex_cloid(1)) is None    # lookup first: the venue does not know the cloid
-    assert [c.host for c in fake.to("/fapi/v1/order") + fake.to("/api/v3/order")] == ["fapi.binance.com", "api.binance.com"]
-    assert all(binance_query_ok(c) for c in fake.calls if "time" not in c.path)    # an unsent cloid is asked on perp and spot
+    assert [c.path for c in fake.calls if "time" not in c.path] == ["/fapi/v1/order", "/fapi/v1/algoOrder", "/api/v3/order"]
+    assert all(binance_query_ok(c) for c in fake.calls if "time" not in c.path)    # an unsent cloid: perp, perp stops, spot
     ans = t.submit(cex_order("binance", "BTCUSDT"))
     assert (ans["status"], ans["filled_qty"], ans["sent"]) == ("filled", "0.012", True)
     (post,) = fake.to("/fapi/v1/order", "POST")
@@ -608,6 +609,7 @@ def test_clock_skew_refuses_before_signing():
     assert {c.path for c in fake.calls} == {"/fapi/v1/time"}                       # nothing signed ever left
     fake.routes[("GET", "/fapi/v1/time")] = {"serverTime": NOW + 300}            # the PC's clock is put right (w32tm)
     fake.routes[("GET", "/fapi/v1/order")] = NOT_FOUND_BIN
+    fake.routes[("GET", "/fapi/v1/algoOrder")] = NOT_FOUND_BIN
     fake.routes[("GET", "/api/v3/time")] = {"serverTime": NOW}
     fake.routes[("GET", "/api/v3/order")] = NOT_FOUND_BIN
     assert t.lookup_order_by_cloid("binance", "BTCUSDT", cex_cloid(1)) is None   # a bad read is read again, not held for minutes
@@ -709,9 +711,10 @@ OKX_TIME = {("GET", "/api/v5/public/time"): okx_ok([{"ts": str(NOW + 10)}])}
 
 def test_okx_swap_sizes_in_contracts_and_reports_base():
     fake = FakeCex({**OKX_TIME, ("POST", "/api/v5/trade/order"): okx_ok([{"ordId": "1", "clOrdId": cex_cloid(1), "sCode": "0"}]),
-                    ("GET", "/api/v5/trade/order"): [{"code": "51603", "msg": "Order does not exist", "data": []},
-                                                     okx_ok([{"clOrdId": cex_cloid(1), "state": "filled", "accFillSz": "1.23"}])]})
-    t = cex(OkxV5SignedTransport, OKX, fake)
+                    ("GET", "/api/v5/trade/order"): [NOT_FOUND_OKX,
+                                                     okx_ok([{"clOrdId": cex_cloid(1), "state": "filled", "accFillSz": "1.23"}])],
+                    ("GET", "/api/v5/trade/order-algo"): NOT_FOUND_OKX})
+    t = cex(OkxV5SignedTransport, OKX[:1], fake)
     assert t.lookup_order_by_cloid("okx", "BTC-USDT-SWAP", cex_cloid(1)) is None
     ans = t.submit(cex_order("okx", "BTC-USDT-SWAP"))
     assert (ans["status"], ans["filled_qty"]) == ("filled", "0.0123")                # 1.23 contracts x ctVal 0.01
@@ -860,11 +863,12 @@ def test_no_secret_reaches_an_error_or_an_answer():
 
 
 def test_routing_transport_dispatches_by_venue():
-    fb = FakeCex({**BIN_TIME, ("GET", "/fapi/v1/order"): NOT_FOUND_BIN, ("GET", "/api/v3/order"): NOT_FOUND_BIN})
-    fo = FakeCex({**OKX_TIME, ("GET", "/api/v5/trade/order"): {"code": "51603", "msg": "", "data": []},
+    fb = FakeCex({**BIN_TIME, ("GET", "/fapi/v1/order"): NOT_FOUND_BIN, ("GET", "/fapi/v1/algoOrder"): NOT_FOUND_BIN,
+                  ("GET", "/api/v3/order"): NOT_FOUND_BIN})
+    fo = FakeCex({**OKX_TIME, ("GET", "/api/v5/trade/order"): NOT_FOUND_OKX, ("GET", "/api/v5/trade/order-algo"): NOT_FOUND_OKX,
                   ("GET", "/api/v5/account/balance"): okx_ok([{"adjEq": "100", "imr": "1"}])})
     r = CexRoutingTransport([cex(BinanceSignedTransport, BIN, fb), cex(OkxV5SignedTransport, OKX, fo)])
-    assert r.lookup_order_by_cloid("binance", "BTCUSDT", cex_cloid(1)) is None and len(fb.calls) == 4 and fo.calls == []
+    assert r.lookup_order_by_cloid("binance", "BTCUSDT", cex_cloid(1)) is None and len(fb.calls) == 5 and fo.calls == []
     assert r.lookup_order_by_cloid("okx", "BTC-USDT-SWAP", cex_cloid(1)) is None
     assert r.fetch_margin_snapshot("okx").equity_usd == D("100")
     assert r.submit(cex_order("bybit", "BTCUSDT"))["sent"] is False
@@ -892,7 +896,7 @@ def test_every_status_a_transport_answers_is_one_the_router_reads():
         seen.add(C.okx_order_answer({"state": st, "accFillSz": "0"}, OKX[0])["status"])
     for st in ("live", "pause", "effective", "canceled", "order_failed"):
         seen.add(C.okx_algo_answer({"state": st})["status"])
-    for st in ("NEW", "TRIGGERED", "FINISHED", "CANCELED", "REJECTED"):
+    for st in ("NEW", "WORKING", "TRIGGERED", "FINISHED", "CANCELED", "CANCELLED", "REJECTED", "FAILED", "?"):
         seen.add(C.binance_algo_answer({"algoStatus": st})["status"])
     for st in ("open", "filled", "canceled", "marginCanceled", "rejected", "tickRejected", "triggered", "waitingForTrigger", "scheduledX"):
         seen.add(H.order_status_answer({"order": {"origSz": "1", "sz": "1"}, "status": st})["status"])
@@ -944,6 +948,7 @@ def test_cex_executor_drives_the_binance_transport_end_to_end(tmp_path):
     R = pytest.importorskip("apex.live.hl_universal_router")
     X = pytest.importorskip("apex.live.cex_multi_venue_exec")
     fake = FakeCex({**BIN_TIME, ("GET", "/fapi/v1/order"): NOT_FOUND_BIN, ("GET", "/api/v3/order"): NOT_FOUND_BIN,
+                    ("GET", "/fapi/v1/algoOrder"): NOT_FOUND_BIN,
                     ("POST", "/fapi/v1/order"): {"status": "FILLED", "executedQty": "0.012"},
                     ("POST", "/fapi/v1/algoOrder"): {"algoId": 5, "algoStatus": "NEW"}})
     rail = X.CexMultiVenueExecutor({"s1": _policy(R, "binance")}, tmp_path / "cex.jsonl", universe={"binance": ["BTCUSDT"]},
@@ -953,3 +958,183 @@ def test_cex_executor_drives_the_binance_transport_end_to_end(tmp_path):
                                         stop_loss_trigger=D("95000"), bid=D("96999.9"), ask=D("97000.1"), quote_recv_ms=NOW, venue="binance"))
     assert (res.status, res.filled_qty, res.reasons) == (R.FILLED, D("0.012"), ()) and res.stop_cloid
     assert fake.to("/fapi/v1/algoOrder", "POST")[0].params["clientAlgoId"] == res.stop_cloid
+
+
+# ================================================================================================ review of #461: one regression per finding
+def test_p0_1_okx_code_zero_with_a_refused_item_is_never_success():
+    fake = FakeCex({**OKX_TIME, ("POST", "/api/v5/trade/order"): [
+        okx_ok([{"ordId": "", "clOrdId": cex_cloid(1), "sCode": "51008", "sMsg": "Insufficient balance"}]),
+        okx_ok([{"ordId": "", "clOrdId": cex_cloid(2), "sCode": "50004", "sMsg": "Endpoint request timeout"}]),
+        okx_ok([]), okx_ok([{"ordId": "", "sCode": "50112", "sMsg": "Invalid OK-ACCESS-TIMESTAMP"}])],
+        ("POST", "/api/v5/trade/cancel-order"): okx_ok([{"clOrdId": cex_cloid(5), "sCode": "51400", "sMsg": "Cancellation failed"}]),
+        ("GET", "/api/v5/trade/order"): okx_ok([{"clOrdId": cex_cloid(1), "state": "live", "accFillSz": "0"}])})
+    t = cex(OkxV5SignedTransport, OKX[:1], fake)
+    r = t.submit(cex_order("okx", "BTC-USDT-SWAP"))
+    assert (r["status"], r["sent"], r["reason"]) == ("rejected", True, "VENUE_REFUSED:51008")
+    assert fake.to("/api/v5/trade/order", "GET") == []                            # a refused item is never settled as if it went
+    with pytest.raises(VenueUnknownError):                                           # an item whose outcome is unknown stays unknown
+        t.submit(cex_order("okx", "BTC-USDT-SWAP", cloid=cex_cloid(2)))
+    with pytest.raises(VenueUnknownError):                                           # an empty answer to a write establishes nothing
+        t.submit(cex_order("okx", "BTC-USDT-SWAP", cloid=cex_cloid(3)))
+    r = t.submit(cex_order("okx", "BTC-USDT-SWAP", cloid=cex_cloid(4)))
+    assert r["reason"] == "VENUE_REFUSED:50112" and t._clock == {}                  # an item's timestamp refusal drops the clock read
+    t._cloids[cex_cloid(5)] = ("BTC-USDT-SWAP", "perp", False)
+    assert t.cancel_by_cloid("okx", "BTC-USDT-SWAP", cex_cloid(5)) == {"status": "rejected", "reason": "VENUE_REFUSED:51400"}
+
+
+def test_p0_2_after_a_restart_lookups_and_cancels_still_find_stops():
+    stop = cex_cloid(9)
+    fb = FakeCex({**BIN_TIME, ("GET", "/fapi/v1/order"): NOT_FOUND_BIN, ("DELETE", "/fapi/v1/order"): (400, {"code": -2011, "msg": "Unknown order sent."}),
+                  ("GET", "/fapi/v1/algoOrder"): {"algoStatus": "NEW", "clientAlgoId": stop},
+                  ("DELETE", "/fapi/v1/algoOrder"): {"algoId": 1, "code": "200"}})
+    b = cex(BinanceSignedTransport, BIN, fb)                                        # a fresh process: no cloid registered
+    assert b.lookup_order_by_cloid("binance", "BTCUSDT", stop)["status"] == "open"
+    assert b.cancel_by_cloid("binance", "BTCUSDT", stop) == {"status": "canceled"}
+    assert [c.path for c in fb.calls if c.method == "DELETE"] == ["/fapi/v1/order", "/fapi/v1/algoOrder"]
+    algo = {"algoId": "77", "algoClOrdId": stop, "state": "live"}
+    fo = FakeCex({**OKX_TIME, ("GET", "/api/v5/trade/order"): NOT_FOUND_OKX, ("GET", "/api/v5/trade/order-algo"): okx_ok([algo]),
+                  ("POST", "/api/v5/trade/cancel-order"): {"code": "1", "msg": "", "data": [{"sCode": "51400", "sMsg": "failed"}]},
+                  ("POST", "/api/v5/trade/cancel-algos"): okx_ok([{"algoId": "77", "sCode": "0"}])})
+    for inst, sym in ((OKX[:1], "BTC-USDT-SWAP"), (OKX[1:], "BTC-USDT")):          # OKX stops live apart on SWAP and spot alike
+        o = cex(OkxV5SignedTransport, inst, fo)
+        assert o.lookup_order_by_cloid("okx", sym, stop)["status"] == "open"
+        assert o.cancel_by_cloid("okx", sym, stop) == {"status": "canceled"}
+    fy = FakeCex({**BYBIT_TIME, ("GET", "/v5/order/history"): bybit_ok({"list": []}),
+                  ("GET", "/v5/order/realtime"): lambda c: bybit_ok({"list": [{"orderLinkId": stop, "orderStatus": "Untriggered",
+                                                                               "cumExecQty": "0"}] if c.params.get("orderFilter") else []})})
+    y = cex(BybitV5SignedTransport, BYB[1:], fy)                                    # Bybit spot stops are listed only under StopOrder
+    assert y.lookup_order_by_cloid("bybit", "BTCUSDT", stop)["status"] == "open"
+    assert [c.params.get("orderFilter") for c in fy.to("/v5/order/realtime")] == [None, "StopOrder"]
+    assert cex(BybitV5SignedTransport, BYB[:1], fy)._candidates("BTCUSDT", stop) == [(BYB[0], False)]   # linear: one listing
+
+
+def test_p1_1_a_clock_read_proves_the_clock_or_is_dropped():
+    def make(server, ticks):
+        it = iter(ticks)
+        return cex(BinanceSignedTransport, BIN, FakeCex({("GET", "/fapi/v1/time"): {"serverTime": server}}), clock_ms=lambda: next(it))
+    t = make(NOW, [NOW, NOW - 5])                                                  # the PC clock stepped back during the read
+    with pytest.raises(ClockSkewError):
+        t.sync_server_time("perp")
+    t = make(NOW + 1_100, [NOW, NOW + 600])                                        # 800 ms skew (under 1000 alone) + 300 ms half trip
+    t._clock[t._clock_key("perp")] = (NOW, 0)                                      # a good read from before
+    with pytest.raises(ClockSkewError):
+        t.sync_server_time("perp")
+    assert t._clock == {}                                                          # the failed read invalidates the cached one
+    t = make(NOW + 700, [NOW, NOW + 500])                                          # 450 ms skew + 250 ms: proven
+    assert t.sync_server_time("perp") == 450 and t._clock[t._clock_key("perp")] == (NOW + 500, 450)
+    now = [NOW]
+    fake = FakeCex({("GET", "/fapi/v1/time"): lambda c: {"serverTime": now[0]}, ("GET", "/fapi/v1/order"): NOT_FOUND_BIN,
+                    ("GET", "/fapi/v1/algoOrder"): NOT_FOUND_BIN})
+    t = cex(BinanceSignedTransport, BIN[:1], fake, clock_ms=lambda: now[0])
+    assert t.lookup_order_by_cloid("binance", "BTCUSDT", cex_cloid(1)) is None and len(fake.to("/fapi/v1/time")) == 1
+    now[0] = NOW - 60_000                                                          # NTP steps the clock back a minute
+    with pytest.raises(ClockSkewError):
+        t._assert_clock("perp")                                                    # a read "from the future" is stale, not fresh
+    assert t.lookup_order_by_cloid("binance", "BTCUSDT", cex_cloid(1)) is None and len(fake.to("/fapi/v1/time")) == 2
+    loose = cex(BinanceSignedTransport, BIN[:1], fake, clock_ms=lambda: now[0], require_time_sync=False)
+    loose._clock[loose._clock_key("perp")] = (NOW + 999_999, 5_000)               # opted out: a stale read is ignored, not trusted
+    loose._assert_clock("perp")
+
+
+def test_p1_2_unified_margin_counts_usdc_held_and_needs_the_native_dex():
+    fake = _hl_account("unifiedAccount", "4000", "100", "50", "20000")
+    fake.info["spotClearinghouseState"] = {"balances": [{"coin": "USDC", "total": "20000", "hold": "3500.25"}]}
+    s = hl(fake).fetch_margin_snapshot()
+    assert (s.equity_usd, s.used_margin_usd) == (D("20000"), D("3500.25"))         # max(150 summed, 3500.25 held)
+    fake.info["spotClearinghouseState"] = {"balances": [{"coin": "USDC", "total": "20000", "hold": "NaN"}]}
+    with pytest.raises(MalformedVenueResponse):
+        hl(fake).fetch_margin_snapshot()
+    with pytest.raises(ValueError):
+        hl(FakeHL(), margin_dexes=("xyz",))
+
+
+@pytest.mark.parametrize("status", [408, 301, 302, 307, 101, 199])
+def test_p1_3_timeouts_and_redirects_are_unknown_never_refused(status):
+    with pytest.raises(VenueUnknownError):
+        hl(FakeHL(exchange=[(status, "")])).submit(hl_order())
+    with pytest.raises(VenueUnknownError):
+        hl(FakeHL(info={"orderStatus": (status, "")})).lookup_order_by_cloid("hyperliquid", "BTC", hl_cloid(1))
+    fake = FakeCex({**BIN_TIME, ("POST", "/fapi/v1/order"): (status, {"code": -2010}), ("GET", "/fapi/v1/order"): (status, "")})
+    t = cex(BinanceSignedTransport, BIN[:1], fake)
+    with pytest.raises(VenueUnknownError):
+        t.submit(cex_order("binance", "BTCUSDT"))
+    with pytest.raises(VenueUnknownError):
+        t.lookup_order_by_cloid("binance", "BTCUSDT", cex_cloid(1))
+    assert H.outcome_unknown_status(status) and not H.outcome_unknown_status(400) and not H.outcome_unknown_status(200)
+
+
+def test_p1_4_scrub_catches_python_reprs_long_bodies_and_codes():
+    assert H.scrub(f"{{'api_key': '{KEY}', 'signature': 'abcdef', \"x\": 1}}") == "{'api_key': ***, 'signature': ***, \"x\": 1}"
+    long_msg = "x" * 110 + SECRET                                                 # the secret straddles the old 120-character cut
+    fake = FakeCex({**BIN_TIME, ("GET", "/fapi/v1/order"): (400, {"code": f"-1{SECRET}", "msg": long_msg})})
+    t = cex(BinanceSignedTransport, BIN[:1], fake)
+    with pytest.raises(H.VenueHttpError) as e:
+        t.lookup_order_by_cloid("binance", "BTCUSDT", cex_cloid(1))
+    text = str(e.value) + e.value.code
+    assert SECRET[:10] not in text and len(e.value.code) <= 24
+    hl_body = "y" * 115 + f"'secret': '{SECRET}'"
+    r = hl(FakeHL(exchange=[(400, hl_body)])).submit(hl_order())
+    assert r["sent"] is True and SECRET[:10] not in json.dumps(r)
+    with pytest.raises(H.VenueHttpError) as e:
+        hl(FakeHL(info={"orderStatus": (400, hl_body)})).lookup_order_by_cloid("hyperliquid", "BTC", hl_cloid(1))
+    assert SECRET[:10] not in str(e.value)
+
+
+def test_p2_1_hl_answers_of_the_wrong_shape_are_malformed_not_crashes():
+    for bad in ({"status": "ok", "response": "oops"}, {"status": "ok", "response": {"data": "x"}},
+                {"status": "ok", "response": {"data": {"statuses": []}}}, {"status": "ok"}, {"status": "weird"}, ["ok"]):
+        with pytest.raises(MalformedVenueResponse):
+            H.exchange_order_answer(bad, D("1"))
+        with pytest.raises(VenueUnknownError):                                     # through submit: the order went, outcome unknown
+            hl(FakeHL(exchange=[bad])).submit(hl_order())
+        if isinstance(bad, dict) and bad.get("status") == "ok":
+            with pytest.raises(MalformedVenueResponse):
+                hl(FakeHL(exchange=[bad])).cancel_by_cloid("hyperliquid", "BTC", hl_cloid(1))
+    ans = hl(FakeHL(exchange=[{"status": "ok", "response": {"data": {"statuses": [{"error": "Order was never placed"}]}}}])
+             ).cancel_by_cloid("hyperliquid", "BTC", hl_cloid(1))
+    assert ans == {"status": "rejected", "reason": "Order was never placed"}
+
+
+def test_p2_2_binance_hosts_per_market_and_no_mixed_networks():
+    for perp, spot in (("https://api.binance.com", C.BINANCE_SPOT_URL), (C.BINANCE_PERP_URL, "https://fapi.binance.com"),
+                       (C.BINANCE_PERP_URL, "https://testnet.binance.vision"), ("https://testnet.binancefuture.com", C.BINANCE_SPOT_URL)):
+        with pytest.raises(ValueError):
+            BinanceSignedTransport(BIN, perp_base_url=perp, spot_base_url=spot)
+    t = BinanceSignedTransport(BIN, perp_base_url="https://testnet.binancefuture.com", spot_base_url="https://testnet.binance.vision")
+    assert (t.perp_base, t.spot_base) == ("https://testnet.binancefuture.com", "https://testnet.binance.vision")
+    for url in ("https://:pw@api.hyperliquid.xyz", "https://api.hyperliquid.xyz#frag", "https://api.hyperliquid.xyz:443"):
+        with pytest.raises(ValueError):
+            H.check_base_url(url, H.HL_HOSTS)
+
+
+def test_p2_3_hygiene(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+    fake = FakeCex({})
+    nocreds = BinanceSignedTransport(BIN, http_request=fake, allow_network=True)
+    with pytest.raises(PreSendRefusal):
+        nocreds.lookup_order_by_cloid("binance", "BTCUSDT", cex_cloid(1))
+    assert fake.calls == []                                                        # credentials first: not even a clock read
+    c = creds("bybit")
+    with pytest.raises(AttributeError):
+        del c._api_secret
+    assert c.secret_values() == (KEY, SECRET)
+    stop = {"kind": "stop_loss", "venue": "hyperliquid", "symbol": "BTC", "side": "sell", "qty": D("0.001"), "trigger": D("0.1"),
+            "cloid": hl_cloid(7), "reduce_only": True}
+    o = hl(FakeHL()).order_wire(stop)                                              # szDecimals 5: 1 price decimal; 10 % under 0.1
+    assert (o["p"], o["t"]["trigger"]["triggerPx"]) == ("0.1", "0.1")
+    assert H.hl_price_ok(D("100"), 7) is False and H.hl_price_ok(D("100"), True) is False and H.hl_price_ok(D("100"), 5)
+    body = io.BytesIO(b'{"code": -2013}')
+    err = urllib.error.HTTPError("https://fapi.binance.com/x", 400, "Bad Request", {}, body)
+
+    class Opener:
+        def open(self, req, timeout):
+            raise err
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a: Opener())
+    assert H.urllib_http_client()("GET", "https://fapi.binance.com/x", {}, None) == (400, '{"code": -2013}')
+    assert body.closed                                                             # the error response is closed, not leaked
+    for st, want in (("WORKING", "open"), ("CANCELLED", "canceled"), ("FAILED", "rejected")):
+        a = C.binance_algo_answer({"algoStatus": st})
+        assert a["status"] == want and (a["filled_qty"] == "0") == (want != "open")
+    assert any("STOP_LOSS_LIMIT" in x for x in C.UNVERIFIED_VENUE_SPECS)

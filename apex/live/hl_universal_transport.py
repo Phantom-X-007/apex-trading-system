@@ -22,9 +22,9 @@ State transitions of one submit (the router calls it once per cloid and settles 
   SIGN      sign_action(action, nonce) on the exact action that is posted (key order a, b, p, s, r, t, c as the venue hashes it).
             A signer error is a refusal as above (nothing sent).
   POST      one POST to /exchange, never repeated here.
-            HTTP 5xx, a timeout or any transport error, or an answer that cannot be read -> VenueUnknownError raised: the order may be
-            at the venue, so the router's lookup settles it (UNKNOWN). HTTP 4xx other than 429 is the venue refusing the request:
-            {"status": "rejected", "sent": True}. A 429 is a refusal too (the request was not processed).
+            HTTP 5xx, 408, a 3xx redirect (never followed), a timeout or any transport error, or an answer that cannot be read ->
+            VenueUnknownError raised: the order may be at the venue, so the router's lookup settles it (UNKNOWN). Any other 4xx is
+            the venue refusing the request: {"status": "rejected", "sent": True}. A 429 is a refusal too (not processed).
   ANSWER    {"status": "ok"}: the order's own status -> filled (totalSz) | partially_filled (0 < totalSz < size sent) | resting |
             rejected (its error). {"status": "err"}: the whole action refused -> rejected.
 Invariants
@@ -107,8 +107,8 @@ _SIG_HEX = re.compile(r"0x[0-9a-fA-F]{1,64}")
 SECRET_FIELDS = ("api_key", "apikey", "api-key", "secret", "api_secret", "passphrase", "signature", "x-mbx-apikey",
                  "x-bapi-api-key", "x-bapi-sign", "ok-access-key", "ok-access-sign", "ok-access-passphrase", "private_key")
 _SECRET_KV = re.compile(
-    r"(?i)(\"?(?:api[_-]?key|api[_-]?secret|secret|passphrase|signature|x-mbx-apikey|x-bapi-api-key|x-bapi-sign|ok-access-key|"
-    r"ok-access-sign|ok-access-passphrase|private[_-]?key)\"?\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,&}]+)")
+    r"(?i)(['\"]?(?:api[_-]?key|api[_-]?secret|secret|passphrase|signature|x-mbx-apikey|x-bapi-api-key|x-bapi-sign|ok-access-key|"
+    r"ok-access-sign|ok-access-passphrase|private[_-]?key)['\"]?\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,&}]+)")
 
 
 # ------------------------------------------------------------------------------------------------ errors (all scrubbed)
@@ -258,6 +258,10 @@ def round_hl_price(px: Any, sz_decimals: int, *, is_perp: bool = True, side: str
 
 def hl_price_ok(px: Decimal, sz_decimals: int, *, is_perp: bool = True) -> bool:
     """The venue's rule as a predicate (tests, and a last check before signing)."""
+    try:
+        max_dec = hl_max_price_decimals(sz_decimals, is_perp=is_perp)
+    except ValueError:
+        return False
     if not isinstance(px, Decimal) or not px.is_finite() or px <= 0:
         return False
     if px == px.to_integral_value():
@@ -265,7 +269,7 @@ def hl_price_ok(px: Decimal, sz_decimals: int, *, is_perp: bool = True) -> bool:
     s = wire(px)
     decimals = len(s.split(".", 1)[1]) if "." in s else 0
     sig = len(s.replace(".", "").lstrip("0"))
-    return sig <= PRICE_SIG_FIGS and decimals <= hl_max_price_decimals(sz_decimals, is_perp=is_perp)
+    return sig <= PRICE_SIG_FIGS and decimals <= max_dec
 
 
 def hip3_asset_id(dex_index: int, local_index: int) -> int:
@@ -415,7 +419,8 @@ def urllib_http_client(*, timeout_ms: int = 10_000) -> HttpRequest:
             with opener.open(req, timeout=timeout_ms / 1000) as r:                     # https venue hosts only (check_base_url)
                 return int(r.status), r.read(MAX_RESPONSE_CHARS + 1).decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
-            return int(e.code), e.read(MAX_RESPONSE_CHARS + 1).decode("utf-8", "replace")
+            with e:
+                return int(e.code), e.read(MAX_RESPONSE_CHARS + 1).decode("utf-8", "replace")
     return call
 
 
@@ -479,9 +484,16 @@ def check_base_url(url: Any, hosts: FrozenSet[str]) -> str:
     if not isinstance(url, str):
         raise ValueError("base_url must be a string")
     u = urlsplit(url)
-    if u.scheme != "https" or (u.hostname or "") not in hosts or u.path not in ("", "/") or u.query or u.username or u.port:
+    if (u.scheme != "https" or (u.hostname or "") not in hosts or u.path not in ("", "/") or u.query or u.username or u.password
+            or u.fragment or u.port):
         raise ValueError(f"base_url {url[:80]!r} is not an https venue host this transport knows ({sorted(hosts)})")
     return f"https://{u.hostname}"
+
+
+def outcome_unknown_status(status: int) -> bool:
+    """An HTTP status after which the request may or may not have been carried out: no final answer (< 200), a redirect (3xx: the
+    signed request is never followed elsewhere), 408 Request Timeout, any 5xx. Never read as a refusal."""
+    return status < 200 or 300 <= status < 400 or status == 408 or status >= 500
 
 
 def refused_answer(reason: str, *, sent: bool, venue_status: str = "") -> Dict[str, Any]:
@@ -513,6 +525,8 @@ class HLUniversalTransport(WireGate):
         if isinstance(margin_dexes, (str, bytes)) or any(d != "" and (not isinstance(d, str) or not _DEX.fullmatch(d))
                                                          for d in margin_dexes):
             raise ValueError("margin_dexes must be a collection of dex names ('' is the native dex)")
+        if "" not in margin_dexes:
+            raise ValueError("margin_dexes must include '' (the native dex): its accountValue is the perp value equity is checked against")
         if not (isinstance(min_order_usd, Decimal) and min_order_usd.is_finite() and min_order_usd >= 0):
             raise ValueError("min_order_usd must be a finite Decimal at or above 0")
         if not (isinstance(trigger_slippage, Decimal) and trigger_slippage.is_finite() and 0 < trigger_slippage < 1):
@@ -583,6 +597,8 @@ class HLUniversalTransport(WireGate):
                 trig = round_hl_price(order.get("trigger"), m.sz_decimals, side=side)
                 with localcontext(EXACT):
                     worst = trig * (1 + self.trigger_slippage) if side == BUY else trig * (1 - self.trigger_slippage)
+                    if side == SELL:                     # never below the finest price the venue takes (a tiny trigger's 10 %)
+                        worst = max(worst, Decimal(1).scaleb(-hl_max_price_decimals(m.sz_decimals)))
                 px = round_hl_price(worst, m.sz_decimals, side=side, aggressive=True)
                 t = {"trigger": {"isMarket": True, "triggerPx": wire(trig), "tpsl": "sl"}}
             else:
@@ -624,10 +640,10 @@ class HLUniversalTransport(WireGate):
             raise
         except Exception as e:                       # requests/urllib raise many types: the outcome is not known
             raise VenueUnknownError(scrub(f"{path}: {type(e).__name__}")) from None
-        if status >= 500 or status < 100:
+        if outcome_unknown_status(status):
             raise VenueUnknownError(f"{path}: HTTP {status}")
         if status >= 400:
-            raise VenueHttpError(scrub(f"{path}: HTTP {status}: {str(raw)[:120]}"), status)
+            raise VenueHttpError(f"{path}: HTTP {status}: {scrub(str(raw))[:120]}", status)
         return parse_venue_json(raw)
 
     def _info(self, body: Mapping[str, Any]) -> Any:
@@ -690,7 +706,10 @@ class HLUniversalTransport(WireGate):
             return refused_answer(f"HTTP_{e.http_status}", sent=True)
         except MalformedVenueResponse as e:          # it went: an answer that cannot be read establishes nothing
             raise VenueUnknownError(str(e)) from None
-        return exchange_order_answer(ans, Decimal(action["orders"][0]["s"]))
+        try:
+            return exchange_order_answer(ans, Decimal(action["orders"][0]["s"]))
+        except MalformedVenueResponse as e:
+            raise VenueUnknownError(str(e)) from None
 
     def cancel_by_cloid(self, venue: str, symbol: str, cloid: str) -> Mapping[str, Any]:
         """One cancelByCloid. Never held by arming. The router reads the order back after it; this answer is only a note."""
@@ -701,17 +720,18 @@ class HLUniversalTransport(WireGate):
         if not isinstance(ans, Mapping):
             raise MalformedVenueResponse("cancel answer is not an object")
         if ans.get("status") != "ok":
-            return {"status": "rejected", "reason": scrub(str(ans.get("response"))[:120])}
-        st = (((ans.get("response") or {}).get("data") or {}).get("statuses") or [None])[0]
+            return {"status": "rejected", "reason": scrub(str(ans.get("response")))[:120]}
+        st = answer_statuses(ans)[0]
         if st == "success":
             return {"status": "canceled"}
-        err = st.get("error") if isinstance(st, Mapping) else None
-        return {"status": "rejected", "reason": scrub(str(err)[:120])}
+        err = st.get("error") if isinstance(st, Mapping) else st
+        return {"status": "rejected", "reason": scrub(str(err))[:120]}
 
     def fetch_margin_snapshot(self) -> VenueMarginSnapshot:
         """Equity and margin in use, as mainnet.account_read reads them: the account mode first (userAbstraction; only default, disabled
         and unifiedAccount are read). Plain: equity = native perp accountValue. Unified: equity = spot USDC total, refused when it does
-        not cover the perp value. Used margin = totalMarginUsed summed over margin_dexes. Any missing or non-finite figure raises."""
+        not cover the perp value. Used margin = totalMarginUsed summed over margin_dexes (unified: at least the USDC held). Any missing
+        or non-finite figure raises."""
         mode = self._info({"type": "userAbstraction", "user": self.user_address})
         mode = mode.strip('"') if isinstance(mode, str) else mode
         if mode not in ACCOUNT_MODES:
@@ -737,14 +757,17 @@ class HLUniversalTransport(WireGate):
             bal = spot.get("balances") if isinstance(spot, Mapping) else None
             if not isinstance(bal, list):
                 raise MalformedVenueResponse("spotClearinghouseState carries no balances")
+            rows = [b for b in bal if isinstance(b, Mapping) and b.get("coin") == "USDC"]
             try:
-                usdc = sum((nonneg_dec(b.get("total"), "USDC.total") for b in bal if isinstance(b, Mapping) and b.get("coin") == "USDC"),
-                           Decimal(0))
+                with localcontext(EXACT):
+                    usdc = sum((nonneg_dec(b.get("total"), "USDC.total") for b in rows), Decimal(0))
+                    hold = sum((nonneg_dec(b.get("hold", "0"), "USDC.hold") for b in rows), Decimal(0))
             except ValueError as e:
                 raise MalformedVenueResponse(str(e)) from None
             if usdc + 1 < perp_value:
                 raise MalformedVenueResponse("unified account: spot USDC below the perp value; not reading an equity from it")
-            equity = usdc
+            equity, used = usdc, max(used, hold)         # the margin posted from the one USDC balance, as mainnet.account_read
+            detail.append(("USDC.hold", wire(hold)))
         else:
             equity = perp_value
         if equity <= 0:
@@ -781,23 +804,35 @@ def order_status_answer(inner: Mapping[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def answer_statuses(ans: Mapping[str, Any]) -> List[Any]:
+    """response.data.statuses of an "ok" /exchange answer, each level checked; MalformedVenueResponse when any is missing or empty."""
+    resp = ans.get("response")
+    data = resp.get("data") if isinstance(resp, Mapping) else None
+    sts = data.get("statuses") if isinstance(data, Mapping) else None
+    if not isinstance(sts, list) or not sts:
+        raise MalformedVenueResponse("exchange answer carries no statuses")
+    return sts
+
+
 def exchange_order_answer(ans: Any, sent_sz: Decimal) -> Dict[str, Any]:
-    """The /exchange answer to one order as {"status", "filled_qty", "sent": True}. An answer that establishes nothing raises
-    VenueUnknownError (the router's lookup settles it)."""
+    """The /exchange answer to one order as {"status", "filled_qty", "sent": True}. An answer that is not the venue's shape raises
+    MalformedVenueResponse and one that establishes nothing VenueUnknownError (submit turns both into UNKNOWN for the router's lookup)."""
     if not isinstance(ans, Mapping):
-        raise VenueUnknownError("exchange answer is not an object")
+        raise MalformedVenueResponse("exchange answer is not an object")
     if ans.get("status") == "err":
-        return refused_answer(f"ACTION_REFUSED:{scrub(str(ans.get('response'))[:120])}", sent=True)
-    sts = (((ans.get("response") or {}).get("data") or {}).get("statuses")) if ans.get("status") == "ok" else None
-    if not isinstance(sts, list) or len(sts) != 1 or not isinstance(sts[0], (Mapping, str)):
-        raise VenueUnknownError("exchange answer carries no order status")
+        return refused_answer(f"ACTION_REFUSED:{scrub(str(ans.get('response')))[:120]}", sent=True)
+    if ans.get("status") != "ok":
+        raise MalformedVenueResponse(f"exchange answer status {str(ans.get('status'))[:20]!r}")
+    sts = answer_statuses(ans)
+    if len(sts) != 1 or not isinstance(sts[0], (Mapping, str)):
+        raise MalformedVenueResponse("exchange answer carries no single order status")
     st = sts[0]
     if isinstance(st, str):
         if st in ("waitingForFill", "waitingForTrigger"):
             return {"status": "resting", "filled_qty": None, "sent": True, "venue_status": st}
         raise VenueUnknownError(f"exchange status {st[:40]!r}")
     if "error" in st:
-        return refused_answer(f"ORDER_REFUSED:{scrub(str(st.get('error'))[:120])}", sent=True)
+        return refused_answer(f"ORDER_REFUSED:{scrub(str(st.get('error')))[:120]}", sent=True)
     if isinstance(st.get("filled"), Mapping):
         try:
             tot = nonneg_dec(st["filled"].get("totalSz"), "totalSz")

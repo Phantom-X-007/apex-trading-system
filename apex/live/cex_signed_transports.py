@@ -24,7 +24,8 @@ State transitions of one submit
             openings buy and spot reductions and stops sell, wire, arming, credentials, a fresh clock read. Any refusal ->
             {"status": "rejected", "sent": False}: nothing left this process.
   SEND      one signed create, never repeated here.
-            Transport error, timeout, HTTP 5xx, a venue code that says the outcome is unknown, an unreadable answer ->
+            Transport error, timeout, HTTP 5xx / 408 / 3xx, a venue code (an OKX item's sCode included) that says the outcome is
+            unknown, an unreadable or empty answer to a write ->
             VenueUnknownError raised: the rail's lookup settles it. Any other refusal (a 4xx, a non-zero code) -> {"status":
             "rejected", "sent": True}.
   SETTLE    an answer that is only an acknowledgement (Bybit, OKX, Binance algo orders, an IOC still NEW) is read back by cloid up to
@@ -40,8 +41,9 @@ reduce-only and one-way fields sent here: the order is rejected, never sent on t
 Stops: the rail's {"kind": "stop_loss"} order (reduce-only, market on trigger) becomes Binance USD-M's Algo Service CONDITIONAL
 STOP_MARKET (POST /fapi/v1/algoOrder; plain /fapi/v1/order refuses stop types with -4120 since 2025-12) or a spot STOP_LOSS, a Bybit
 conditional market order (triggerDirection 2 falls / 1 rises, triggered on the mark), an OKX "conditional" algo order (slOrdPx -1).
-The transport remembers which cloids it sent as stops, so a lookup or cancel asks the right endpoint; after a restart the owner's
-reconcile calls register_stop_cloid() for stops it finds in the rail's journal.
+The transport remembers which cloids it sent as stops, so a lookup or cancel asks the right endpoint. A cloid it did not send (after a
+restart) is asked on the plain endpoint AND, where stops live apart (Binance USD-M, OKX, Bybit spot), on the stop endpoint, so a stop
+resting from before the restart is never missed; reconcile may still call register_stop_cloid() to ask only the stop endpoint.
 
 Venue facts used and where they come from are in UNVERIFIED_VENUE_SPECS when they were not read from the venue's own page for this PR.
 """
@@ -62,8 +64,8 @@ from urllib.parse import urlencode
 
 from .hl_universal_transport import (BUY, EXACT, SELL, ClockSkewError, DisarmedHttpBlocked, HttpRequest, MalformedVenueResponse,
                                      PreSendRefusal, TransportError, VenueHttpError, VenueMarginSnapshot, VenueUnknownError, WireGate,
-                                     check_base_url, http_answer, nonneg_dec, parse_venue_json, pos_dec, refused_answer, scrub,
-                                     wire)
+                                     check_base_url, http_answer, nonneg_dec, outcome_unknown_status, parse_venue_json, pos_dec,
+                                     refused_answer, scrub, wire)
 
 LIVE_ORDER_CAPABLE = False            # no live entry point imports this module; flipping it is the owner's Lane B promotion
 EXECUTION_MODE = "DISARMED_UNWIRED"
@@ -87,7 +89,10 @@ CRED_ENV: Dict[str, Tuple[str, str, Optional[str]]] = {
     "okx": ("OKX_API_KEY", "OKX_API_SECRET", "OKX_API_PASSPHRASE"),
 }
 BINANCE_PERP_URL, BINANCE_SPOT_URL = "https://fapi.binance.com", "https://api.binance.com"
-BINANCE_HOSTS = frozenset({"fapi.binance.com", "api.binance.com", "testnet.binancefuture.com", "testnet.binance.vision"})
+BINANCE_PERP_HOSTS = frozenset({"fapi.binance.com", "testnet.binancefuture.com"})
+BINANCE_SPOT_HOSTS = frozenset({"api.binance.com", "testnet.binance.vision"})
+BINANCE_MAINNET_HOSTS = frozenset({"fapi.binance.com", "api.binance.com"})
+BINANCE_HOSTS = BINANCE_PERP_HOSTS | BINANCE_SPOT_HOSTS
 BYBIT_URL = "https://api.bybit.com"
 BYBIT_HOSTS = frozenset({"api.bybit.com", "api-testnet.bybit.com", "api-demo.bybit.com"})
 OKX_URL = "https://www.okx.com"
@@ -99,6 +104,10 @@ UNVERIFIED_VENUE_SPECS = (
     "binance: Algo Service CONDITIONAL STOP_MARKET field names (algoType, triggerPrice, clientAlgoId, algoStatus) and the code for an "
     "unknown clientAlgoId (assumed -2013 or a 'does not exist' message)",
     "binance: newOrderRespType=RESULT on USD-M LIMIT IOC answers its final status; otherwise the settle lookup covers it",
+    "binance spot: the stop is sent as STOP_LOSS (market on trigger); a symbol whose orderTypes lists only STOP_LOSS_LIMIT refuses it "
+    "(the rail then unwinds the opening); confirm each spot symbol's orderTypes before arming",
+    "binance: Algo Service status names beyond NEW/CANCELED/TRIGGERED/FINISHED/EXPIRED/REJECTED (WORKING, CANCELLED, FAILED are mapped "
+    "defensively; anything else reads as unknown)",
     "bybit: spot conditional stop via orderFilter=StopOrder + marketUnit=baseCoin, and realtime/history listing it with that filter",
     "bybit: codes 10002 (timestamp), 10000/10016 (outcome unknown); triggerDirection 1 rises / 2 falls; positionIdx 0 one-way mode",
     "okx: algoClOrdId charset and length (assumed as clOrdId: 1-32 letters and digits) and 51603 for an unknown algo order",
@@ -139,6 +148,9 @@ class CexCredentials:
             object.__setattr__(self, k, v)
 
     def __setattr__(self, k: str, v: Any) -> None:
+        raise AttributeError("credentials are immutable")
+
+    def __delattr__(self, k: str) -> None:
         raise AttributeError("credentials are immutable")
 
     def __repr__(self) -> str:
@@ -369,12 +381,24 @@ class CexSignedTransport(WireGate):
         with self._lock:
             self._cloids[self.cloid_ok(cloid)] = (symbol, market_type, True)
 
+    def _stop_uses_separate_endpoint(self, inst: CexInstrument) -> bool:
+        """True where a stop is NOT found by the plain order lookup (a separate algo endpoint or a filter): Binance USD-M, OKX perp and
+        spot, Bybit spot. A cloid this process did not send is then asked there too, so a stop placed before a restart is never missed."""
+        return False
+
     def _candidates(self, symbol: Any, cloid: str) -> List[Tuple[CexInstrument, bool]]:
+        """(instrument, ask the stop endpoint) pairs to ask about cloid: the one it was sent on when this process sent it, otherwise
+        every market listed under the symbol (perp first), plain order endpoint first, then the stop endpoint where it is separate."""
         with self._lock:
             known = self._cloids.get(cloid)
         if known is not None and known[0] == symbol:
             return [(self.instrument(known[0], known[1]), known[2])]
-        out = [(i, False) for (s, mt), i in sorted(self.instruments.items(), key=lambda kv: kv[0][1] != PERP) if s == symbol]
+        out: List[Tuple[CexInstrument, bool]] = []
+        for (s, mt), i in sorted(self.instruments.items(), key=lambda kv: kv[0][1] != PERP):
+            if s == symbol:
+                out.append((i, False))
+                if self._stop_uses_separate_endpoint(i):
+                    out.append((i, True))
         if not out:
             raise PreSendRefusal(f"UNKNOWN_INSTRUMENT:{str(symbol)[:40]}")
         return out
@@ -387,7 +411,7 @@ class CexSignedTransport(WireGate):
             raise
         except Exception as e:                       # requests/urllib raise many types: the outcome is not known
             raise VenueUnknownError(scrub(f"{self.VENUE}: {type(e).__name__}", self._secrets())) from None
-        if status >= 500 or status < 100:
+        if outcome_unknown_status(status):
             raise VenueUnknownError(f"{self.VENUE}: HTTP {status}")
         return status, text
 
@@ -395,8 +419,9 @@ class CexSignedTransport(WireGate):
         return parse_venue_json(text, self._secrets())
 
     def _refusal(self, path: str, status: int, code: Any, msg: Any) -> VenueHttpError:
-        return VenueHttpError(scrub(f"{self.VENUE} {path}: HTTP {status} code {str(code)[:12]}: {str(msg)[:120]}", self._secrets()),
-                              status, str(code))
+        sec = self._secrets()
+        c = scrub(str(code), sec)[:24]
+        return VenueHttpError(f"{self.VENUE} {path}: HTTP {status} code {c}: {scrub(str(msg), sec)[:120]}", status, c)
 
     # ------------------------------------------------------------------ clock
     def _clock_key(self, market_type: str) -> str:
@@ -405,21 +430,32 @@ class CexSignedTransport(WireGate):
     def sync_server_time(self, market_type: str = PERP) -> int:
         """One read of the venue's public time. Returns the skew (venue - this PC, ms, against the read's midpoint) and raises
         ClockSkewError when it, or the read's round trip, is too large. Never used to correct a timestamp: only to refuse one."""
-        t0 = int(self.clock_ms())
-        server = self._server_time_ms(market_type)
-        t1 = int(self.clock_ms())
-        skew = server - (t0 + t1) // 2
+        key = self._clock_key(market_type)
+        try:
+            t0 = int(self.clock_ms())
+            server = self._server_time_ms(market_type)
+            t1 = int(self.clock_ms())
+            rtt, skew = t1 - t0, server - (t0 + t1) // 2
+            if rtt < 0 or rtt > self.recv_window_ms or abs(skew) + (rtt + 1) // 2 > self.max_clock_skew_ms:
+                raise ClockSkewError(f"CLOCK_SKEW:{skew}ms, round trip {rtt}ms (max skew {self.max_clock_skew_ms}ms "
+                                     f"including half the round trip, max round trip {self.recv_window_ms}ms)")
+        except BaseException:
+            with self._lock:                         # a failed read leaves no read: the one before it proves nothing now
+                self._clock.pop(key, None)
+            raise
         with self._lock:
-            self._clock[self._clock_key(market_type)] = (t1, skew)
-        if abs(skew) > self.max_clock_skew_ms or t1 - t0 > self.recv_window_ms:
-            raise ClockSkewError(f"CLOCK_SKEW:{skew}ms (max {self.max_clock_skew_ms}), round trip {t1 - t0}ms")
+            self._clock[key] = (t1, skew)
         return skew
+
+    def _fresh(self, read: Tuple[int, int]) -> bool:
+        """A read taken 0..time_sync_max_age_ms ago on this PC's clock: a clock stepped back (NTP) makes it stale, never fresher."""
+        return 0 <= int(self.clock_ms()) - read[0] <= self.time_sync_max_age_ms
 
     def _ensure_clock(self, market_type: str) -> None:
         with self._lock:
             read = self._clock.get(self._clock_key(market_type))
-        if read is None or int(self.clock_ms()) - read[0] > self.time_sync_max_age_ms or abs(read[1]) > self.max_clock_skew_ms:
-            if self.require_time_sync:                   # a bad read is read again, so a clock put right is seen at once
+        if read is None or not self._fresh(read) or abs(read[1]) > self.max_clock_skew_ms:
+            if self.require_time_sync:                   # a bad or stale read is read again, so a clock put right is seen at once
                 self.sync_server_time(market_type)
                 return
         self._assert_clock(market_type)
@@ -427,14 +463,16 @@ class CexSignedTransport(WireGate):
     def _assert_clock(self, market_type: str) -> None:
         with self._lock:
             read = self._clock.get(self._clock_key(market_type))
+        if read is not None and not self._fresh(read):
+            if self.require_time_sync:
+                raise ClockSkewError("CLOCK_READ_STALE")
+            read = None                                  # opted out of syncs: a stale read is not used as proof either way
         if read is None:
             if self.require_time_sync:
                 raise ClockSkewError("CLOCK_NOT_READ: no venue time read yet")
             return
         if abs(read[1]) > self.max_clock_skew_ms:
             raise ClockSkewError(f"CLOCK_SKEW:{read[1]}ms")
-        if self.require_time_sync and int(self.clock_ms()) - read[0] > self.time_sync_max_age_ms:
-            raise ClockSkewError("CLOCK_READ_STALE")
 
     def _drop_clock(self, market_type: str) -> None:
         with self._lock:
@@ -492,6 +530,7 @@ class CexSignedTransport(WireGate):
         """{"status", "filled_qty" (base)} for an order the venue knows under cloid; None when it does not; raises when it cannot be asked."""
         self._venue_ok(venue)
         self._require_wire()
+        self._need_creds()
         c = self.cloid_ok(cloid)
         for inst, is_stop in self._candidates(symbol, c):
             self._ensure_clock(inst.market_type)
@@ -619,8 +658,10 @@ def _answer(status: str, filled: Optional[Decimal], venue_status: Any) -> Dict[s
 # ------------------------------------------------------------------------------------------------ Binance (USD-M perps and spot)
 _BINANCE_STATES = {"NEW": "open", "PARTIALLY_FILLED": "partially_filled", "FILLED": "filled", "CANCELED": "canceled",
                    "EXPIRED": "expired", "EXPIRED_IN_MATCH": "expired", "REJECTED": "rejected"}
-_BINANCE_ALGO_STATES = {"NEW": "open", "TRIGGERING": "open", "TRIGGERED": "filled", "FINISHED": "filled", "CANCELED": "canceled",
-                        "EXPIRED": "canceled", "REJECTED": "rejected"}
+_BINANCE_ALGO_STATES = {"NEW": "open", "WORKING": "open", "TRIGGERING": "open", "TRIGGERED": "filled", "FINISHED": "filled",
+                        "CANCELED": "canceled", "CANCELLED": "canceled", "EXPIRED": "canceled", "REJECTED": "rejected",
+                        "FAILED": "rejected"}
+_BINANCE_ALGO_DEAD = frozenset({"CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "FAILED"})
 
 
 def binance_order_answer(d: Any) -> Dict[str, Any]:
@@ -635,7 +676,7 @@ def binance_algo_answer(d: Any) -> Optional[Dict[str, Any]]:
     st = d.get("algoStatus")
     if not isinstance(st, str):
         return None
-    return _answer(_BINANCE_ALGO_STATES.get(st, "unknown"), Decimal(0) if st in ("CANCELED", "EXPIRED", "REJECTED") else None, st)
+    return _answer(_BINANCE_ALGO_STATES.get(st, "unknown"), Decimal(0) if st in _BINANCE_ALGO_DEAD else None, st)
 
 
 class BinanceSignedTransport(CexSignedTransport):
@@ -645,8 +686,14 @@ class BinanceSignedTransport(CexSignedTransport):
 
     def __init__(self, instruments: Iterable[CexInstrument], *, perp_base_url: str = BINANCE_PERP_URL,
                  spot_base_url: str = BINANCE_SPOT_URL, **kw: Any):
-        self.perp_base, self.spot_base = check_base_url(perp_base_url, BINANCE_HOSTS), check_base_url(spot_base_url, BINANCE_HOSTS)
+        self.perp_base = check_base_url(perp_base_url, BINANCE_PERP_HOSTS)
+        self.spot_base = check_base_url(spot_base_url, BINANCE_SPOT_HOSTS)
+        if (self.perp_base[8:] in BINANCE_MAINNET_HOSTS) != (self.spot_base[8:] in BINANCE_MAINNET_HOSTS):
+            raise ValueError("binance perp and spot base URLs must both be mainnet or both be testnet")
         super().__init__(instruments, **kw)
+
+    def _stop_uses_separate_endpoint(self, inst: CexInstrument) -> bool:
+        return inst.market_type == PERP              # USD-M stops live on the Algo Service; spot STOP_LOSS on the plain endpoint
 
     def _clock_key(self, market_type: str) -> str:
         return self.perp_base if market_type == PERP else self.spot_base
@@ -785,6 +832,9 @@ class BybitV5SignedTransport(CexSignedTransport):
             return int(nano) // 1_000_000
         return _int_ms(d.get("time"), "time")
 
+    def _stop_uses_separate_endpoint(self, inst: CexInstrument) -> bool:
+        return inst.market_type == SPOT              # linear conditional orders are listed with plain orders; spot needs StopOrder
+
     @staticmethod
     def _cat(inst: CexInstrument) -> str:
         return "linear" if inst.market_type == PERP else "spot"
@@ -899,14 +949,17 @@ class OkxV5SignedTransport(CexSignedTransport):
                 raise self._refusal(path, status, "", "") from None
             raise
         code = str(d.get("code", "")) if isinstance(d, Mapping) else ""
-        if status < 400 and code == "0":
-            data = d.get("data")
-            if not isinstance(data, list):
-                raise MalformedVenueResponse(f"okx {path} has no data list")
-            return data
         items = d.get("data") if isinstance(d, Mapping) else None
-        if code in ("1", "2") and isinstance(items, list) and items and isinstance(items[0], Mapping) and items[0].get("sCode"):
-            code, msg = str(items[0]["sCode"]), items[0].get("sMsg", "")
+        bad = next((r for r in items if isinstance(r, Mapping) and str(r.get("sCode") or "0") != "0"), None) \
+            if isinstance(items, list) else None
+        if status < 400 and code == "0" and bad is None:
+            if not isinstance(items, list):
+                raise MalformedVenueResponse(f"okx {path} has no data list")
+            if method == "POST" and not items:
+                raise MalformedVenueResponse(f"okx {path}: an empty answer to a write establishes nothing")
+            return items
+        if bad is not None:                          # code "0", "1" or "2" with an item refused: that item's own code decides
+            code, msg = str(bad["sCode"]), bad.get("sMsg", "")
         else:
             msg = d.get("msg", "") if isinstance(d, Mapping) else ""
         if code in _OKX_UNKNOWN:
@@ -918,6 +971,9 @@ class OkxV5SignedTransport(CexSignedTransport):
     def _server_time_ms(self, market_type: str) -> int:
         data = self._call("GET", "/api/v5/public/time", signed=False)
         return _int_ms(data[0].get("ts") if data and isinstance(data[0], Mapping) else None, "ts")
+
+    def _stop_uses_separate_endpoint(self, inst: CexInstrument) -> bool:
+        return True                                  # conditional orders live on /api/v5/trade/order-algo for SWAP and spot alike
 
     @staticmethod
     def _td(inst: CexInstrument) -> str:
