@@ -191,6 +191,7 @@ _CANCEL_SKIP_STATES = frozenset({"SEND_FAILED", "SIMULATION_FAILED"})
 # CEX pairs whose qty x price is a USD notional: linear, USDT- or USDC-quoted. "ETHBTC", "BTC-USD-SWAP" (inverse) and the like need
 # the owner's USD estimator (review P0-4).
 _CEX_USD_LINEAR_RE = re.compile(r"[A-Z0-9]{2,20}(?:USDT|USDC)|[A-Z0-9]{2,20}-(?:USDT|USDC)(?:-SWAP)?")
+_MT5_USD_QUOTED_RE = re.compile(r"[A-Z0-9]{3,16}USD")
 _CEX_VENUES = frozenset({"binance", "bybit", "okx"})
 _CLIENT_ID_RE = re.compile(r"0x[0-9a-f]{32}")
 _BUNDLE_ID_RE = re.compile(r"[0-9a-f]{64}")
@@ -600,15 +601,22 @@ def _default_payload_notional(rail_id: str, payload: Any, *, spec: Any = None) -
         return _EXACT.multiply(_money(payload.get("size"), "size"), _money(payload.get("price"), "price"))
     if rail_id == "MT5_GOLD_FX_BRIDGE":
         symbol = payload.get("symbol")
-        contract_size = payload.get("contract_size")
-        if contract_size is None and spec is not None:
-            contract_size = getattr(spec, "contract_size", None)
-        if not isinstance(symbol, str) or not symbol.endswith("USD") or contract_size is None \
-                or payload.get("price") is None or payload.get("volume") is None:
+        if not isinstance(symbol, str) or not _MT5_USD_QUOTED_RE.fullmatch(symbol) or symbol[:-3] == "USD":
             return None
-        return _EXACT.multiply(_EXACT.multiply(_money(payload.get("volume"), "volume"),
-                                               _money(contract_size, "contract_size")),
-                               _money(payload.get("price"), "price"))
+        spec_cs = getattr(spec, "contract_size", None) if spec is not None else None
+        pay_cs = payload.get("contract_size")
+        if spec_cs is not None and pay_cs is not None:
+            if _money(pay_cs, "contract_size") != _money(spec_cs, "contract_size"):
+                raise MainnetWiringError("CONTRACT_SIZE_MISMATCH", rail_id)
+        raw_cs = spec_cs if spec_cs is not None else pay_cs
+        if raw_cs is None or payload.get("price") is None or payload.get("volume") is None:
+            return None
+        vol = _money(payload.get("volume"), "volume")
+        cs = _money(raw_cs, "contract_size")
+        px = _money(payload.get("price"), "price")
+        if vol <= 0 or cs <= 0 or px <= 0:
+            return None
+        return _EXACT.multiply(_EXACT.multiply(vol, cs), px)
     return None
 
 
@@ -1018,7 +1026,10 @@ class MainnetRailHandler:
         if self.mode not in LIVE_MODES:
             raise PaperModeNeverSends("PAPER_SHADOW_NEVER_SENDS")
         with self._lock:
-            o = self._check_order(order)
+            try:
+                o = self._check_order(order)
+            except MainnetWiringError as exc:
+                return {"sent": False, "rail_outcome": OUTCOME_BLOCKED, "detail": [exc.code]}
             if not o["reduce_only"]:
                 raise MainnetWiringError("REDUCE_PATH_TAKES_REDUCE_ONLY_ONLY", self.rail_id)
             return self._send(o, path="REDUCE_ONLY")
@@ -1299,10 +1310,15 @@ class MainnetFleetRuntime:
                 "rail_detail": [], "payload_notional_usd": None}
 
     def _reduce(self, it: fleet.StrategyIntent, ts: str) -> Dict[str, Any]:
-        """W3: a reduction goes whatever the arming, caps or halts; only a proven earlier dispatch of the same id stops it."""
+        """W3: a reduction goes whatever the arming, caps or halts; only a proven earlier dispatch, LIVE_LOCKED_RAILS or unwired
+        rail stops it."""
+        if it.rail_id in fleet.LIVE_LOCKED_RAILS:
+            return self._blocked(it, [f"RAIL_LIVE_LOCKED:{fleet.LIVE_LOCKED_RAILS[it.rail_id]}"])
         h = self.handlers.get(it.rail_id)
         if h is None:
             return self._blocked(it, ["RAIL_NOT_WIRED"])
+        if self.launcher.journal.was_dispatched(it.intent_id) or it.intent_id in self.launcher._fallback_dispatched:
+            return self._blocked(it, ["DUPLICATE_INTENT_ID_ALREADY_DISPATCHED"])
         order = _order_of(it)
         write_ahead = "OK"
         try:
@@ -1312,6 +1328,7 @@ class MainnetFleetRuntime:
             if exc.code == "DUPLICATE_INTENT_ID_ALREADY_DISPATCHED":
                 return self._blocked(it, [exc.code])
             write_ahead = f"WRITE_AHEAD_FAILED:{exc.code}"
+            self.launcher._fallback_dispatched.add(it.intent_id)
         rec = h.reduce(order)
         try:
             self.launcher.journal.append("LIVE_DISPATCH_RESULT", {"intent_id": it.intent_id, "client_id": it.client_id,
@@ -1319,9 +1336,11 @@ class MainnetFleetRuntime:
                                          lock_timeout_s=fleet.JOURNAL_LOCK_TIMEOUT_S)
         except fleet.FleetJournalError:
             pass
+        status = ("DISPATCH_ERROR_UNCONFIRMED" if rec["rail_outcome"] == OUTCOME_UNCONFIRMED
+                  else ("DISPATCHED" if rec["sent"] else "BLOCKED"))
         return {"intent_id": it.intent_id, "rail_id": it.rail_id, "strategy_id": it.strategy_id, "symbol": it.symbol, "side": it.side,
                 "notional_usd": _dstr(it.notional_usd), "reduce_only": True, "client_id": it.client_id, "path": "REDUCE_ONLY",
-                "status": "DISPATCHED" if rec["sent"] else "BLOCKED", "live_block_reasons": [] if rec["sent"] else rec["detail"],
+                "status": status, "live_block_reasons": [] if rec["sent"] else rec["detail"],
                 "would_dispatch_live": rec["sent"], "rail_outcome": rec["rail_outcome"], "rail_detail": rec["detail"],
                 "payload_notional_usd": None, "write_ahead": write_ahead}
 
@@ -1349,12 +1368,24 @@ class MainnetFleetRuntime:
         rep["flatten_reports"] = {r: h.last_flatten for r, h in self.handlers.items()}
         rep["runtime_mode"] = self.mode
         rails_rep = rep.get("rails") if isinstance(rep.get("rails"), Mapping) else {}
-        reduced = bool(wired) and all(
-            isinstance(rails_rep.get(r), Mapping) and rails_rep[r].get("flatten") == "DISPATCHED" for r in wired
-        )
+
+        def _rail_reduced(r: str) -> bool:
+            row = rails_rep.get(r)
+            fl_rep = rep["flatten_reports"].get(r)
+            if not (isinstance(row, Mapping) and row.get("flatten") == "DISPATCHED" and isinstance(fl_rep, Mapping)):
+                return False
+            if fl_rep.get("errors"):
+                return False
+            unwind = fl_rep.get("unwind", ())
+            return isinstance(unwind, (list, tuple)) and all(
+                isinstance(u, Mapping) and u.get("rail_outcome") == OUTCOME_ACCEPTED for u in unwind
+            )
+
+        reduced = self.mode in LIVE_MODES and bool(wired) and all(_rail_reduced(r) for r in wired)
         rep["positions_reduced"] = reduced
         if not reduced:
-            rep["flatten_warning"] = "NO RAIL FLATTENED" if not wired else "NO RAIL FLATTENED: WIRED RAIL FLATTEN FAILED OR MISSING"
+            rep["flatten_warning"] = ("NO RAIL FLATTENED" if not wired or self.mode not in LIVE_MODES
+                                      else "NO RAIL FLATTENED: WIRED RAIL FLATTEN FAILED OR MISSING")
         return rep
 
     def status(self) -> Dict[str, Any]:

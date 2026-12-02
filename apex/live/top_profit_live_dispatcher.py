@@ -94,7 +94,7 @@ from .flashloan_mev_coordinator import (
     STANDALONE_BOTS,
 )
 from .hl_universal_router import HIP3_DEXES, MAX_CLOCK_SKEW_MS, MAX_QUOTE_AGE_MS, PRICE_BAND, STOP_MAX_DIST
-from .mainnet_fleet_wiring import MainnetFleetRuntime
+from .mainnet_fleet_wiring import MODE_PAPER_SHADOW, MainnetFleetRuntime
 from .universal_fleet_launcher import (
     LIVE_LOCKED_RAILS,
     MODE_LIVE_OWNER_ARMED,
@@ -1023,7 +1023,7 @@ class TopProfitLiveDispatcher:
         halt_reports = [launcher.emergency_global_halt(
             f"TOP_PROFIT_HALT:{_clean(h.get('strategy_id', 'unspecified'))}:{_clean(h.get('reason', 'unspecified'))}")
             for h in batch.halt_requests]
-        keep, omitted = self._preflight(fl, batch)
+        keep, omitted = self._preflight(launcher, batch)
         all_envelopes = batch.execution_envelopes
         envelopes = {e.intent.intent_id: all_envelopes[e.intent.intent_id] for e in keep}
         bound, bind_error = False, None
@@ -1062,26 +1062,31 @@ class TopProfitLiveDispatcher:
     @classmethod
     def _preflight(cls, launcher: Union[UniversalFleetLauncher, MainnetFleetRuntime],
                    batch: DispatchBatch) -> Tuple[List[ExecutableIntent], List[Dict[str, Any]]]:
-        """Simulates the launcher's and handlers' per-leg gates, same-rail crosses and cumulative per-rail caps/reservations in
-        admission order, dropping every multi-leg opening group with any blocked leg so no group is ever split across the cycle."""
+        """Fixed-point two-stage simulation matching MainnetFleetRuntime / UniversalFleetLauncher execution order; drops every
+        multi-leg opening group with any blocked leg until convergence so no group is ever split across the cycle."""
+        runtime_live = isinstance(launcher, MainnetFleetRuntime) and launcher.mode != MODE_PAPER_SHADOW
         fl = launcher.launcher if isinstance(launcher, MainnetFleetRuntime) else launcher
+        fl.journal.refresh()                                      # see cross-process dispatches before preflighting groups
         status = fl.status()
         caps = {r: Decimal(c) for r, c in status.get("caps_usd", {}).items()}
-        handlers = getattr(fl, "_handlers", {})                  # the launcher's registered rail handlers (Lane B sibling)
+        fl_handlers = getattr(fl, "_handlers", {})
+        handlers = launcher.handlers if runtime_live else fl_handlers
 
         def check_handler(rail_id: str, notional: Decimal, n: int, amt: Decimal) -> List[str]:
             h = handlers.get(rail_id)
-            if h is None or (fl.mode != MODE_LIVE_OWNER_ARMED and getattr(h, "mode", None) == "PAPER_SHADOW"):
+            if h is None:
+                return ["RAIL_NOT_WIRED"] if runtime_live else []
+            if fl.mode != MODE_LIVE_OWNER_ARMED and getattr(h, "mode", None) == MODE_PAPER_SHADOW:
                 return []
             return cls._handler_opening_refusals(h, notional, n, amt)
 
-        def static_reasons(it: StrategyIntent) -> List[str]:
+        def launcher_static(it: StrategyIntent) -> List[str]:
             r: List[str] = []
             if not fl.venue_armed(it.rail_id):
                 r.append("VENUE_NOT_ARMED")
             if it.rail_id in LIVE_LOCKED_RAILS:
                 r.append(f"RAIL_LIVE_LOCKED:{LIVE_LOCKED_RAILS[it.rail_id]}")
-            if not callable(getattr(handlers.get(it.rail_id), "submit", None)):
+            if not callable(getattr(fl_handlers.get(it.rail_id), "submit", None)):
                 r.append("NO_RAIL_HANDLER")
             cap = caps.get(it.rail_id)
             if cap is None or cap <= 0:
@@ -1092,77 +1097,79 @@ class TopProfitLiveDispatcher:
                 r.append("SLIPPAGE_ABOVE_LIMIT")
             if fl.journal.was_dispatched(it.intent_id):
                 r.append("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED")
-            r.extend(check_handler(it.rail_id, it.notional_usd, 0, Decimal(0)))
             return r
 
+        def sim_launcher(items: List[ExecutableIntent]) -> Tuple[List[ExecutableIntent], Dict[str, List[str]]]:
+            sides: Dict[Tuple[str, str], Set[str]] = {}
+            for e in items:
+                sides.setdefault((e.intent.rail_id, e.intent.symbol), set()).add(e.intent.side)
+            crossed = {k for k, v in sides.items() if len(v) == 2}
+            used: Dict[str, Decimal] = {r: Decimal(0) for r in VENUE_RAILS}
+            survivors: List[ExecutableIntent] = []
+            blocked: Dict[str, List[str]] = {}
+            for e in items:
+                it = e.intent
+                rs = launcher_static(it)
+                if (it.rail_id, it.symbol) in crossed:
+                    rs.append("CENTER_BOOK_CROSS_SAME_RAIL")
+                cap = caps.get(it.rail_id)
+                if cap is not None and cap > 0 and _EXACT.add(used[it.rail_id], it.notional_usd) > cap:
+                    rs.append("VENUE_CAP_EXCEEDED")
+                if rs:
+                    blocked[it.intent_id] = rs
+                else:
+                    used[it.rail_id] = _EXACT.add(used[it.rail_id], it.notional_usd)
+                    survivors.append(e)
+            return survivors, blocked
+
+        def sim_handler(items: List[ExecutableIntent]) -> Tuple[List[ExecutableIntent], Dict[str, List[str]]]:
+            res_orders: Dict[str, int] = {r: 0 for r in VENUE_RAILS}
+            res_notional: Dict[str, Decimal] = {r: Decimal(0) for r in VENUE_RAILS}
+            survivors: List[ExecutableIntent] = []
+            blocked: Dict[str, List[str]] = {}
+            for e in items:
+                it = e.intent
+                r = it.rail_id
+                rs = check_handler(r, it.notional_usd, res_orders[r], res_notional[r])
+                if rs:
+                    blocked[it.intent_id] = rs
+                else:
+                    res_orders[r] += 1
+                    res_notional[r] = _EXACT.add(res_notional[r], it.notional_usd)
+                    survivors.append(e)
+            return survivors, blocked
+
+        openings = sorted(
+            (e for e in batch.executables if not e.intent.reduce_only),
+            key=lambda e: (VENUE_RAILS.index(e.intent.rail_id), e.intent.intent_id),
+        )
         groups: Dict[str, List[ExecutableIntent]] = {}
         for e in batch.executables:
             if not e.intent.reduce_only:
                 groups.setdefault(e.group_id, []).append(e)
-        order = sorted(groups, key=lambda g: min(x.intent.intent_id for x in groups[g]))
-        static = {e.intent.intent_id: static_reasons(e.intent) for g in order for e in groups[g]}
+        order = sorted(groups, key=lambda g: min(e.intent.intent_id for e in groups[g]))
         dropped: Dict[str, Dict[str, List[str]]] = {}
-        for g in order:
-            if len(groups[g]) > 1 and any(static[e.intent.intent_id] for e in groups[g]):
-                dropped[g] = {e.intent.intent_id: static[e.intent.intent_id] for e in groups[g] if static[e.intent.intent_id]}
-        crossed: Set[Tuple[str, str]] = set()
-        while True:                                               # same-rail crosses, to a fixed point
-            sides: Dict[Tuple[str, str], Set[str]] = {}
-            for g in order:
-                if g not in dropped:
-                    for e in groups[g]:
-                        sides.setdefault((e.intent.rail_id, e.intent.symbol), set()).add(e.intent.side)
-            crossed = {k for k, v in sides.items() if len(v) == 2}
-            new = [g for g in order if g not in dropped and len(groups[g]) > 1
-                   and any((e.intent.rail_id, e.intent.symbol) in crossed for e in groups[g])]
-            if not new:
+        while True:
+            cur = [e for e in openings if e.group_id not in dropped]
+            if runtime_live:
+                stage2_in, b1 = sim_handler(cur)
+                _final, b2 = sim_launcher(stage2_in)
+            else:
+                stage2_in, b1 = sim_launcher(cur)
+                _final, b2 = sim_handler(stage2_in)
+            blocked: Dict[str, List[str]] = {iid: list(rs) for iid, rs in b1.items()}
+            for iid, rs in b2.items():
+                blocked.setdefault(iid, []).extend(rs)
+            failing = [g for g in order if g not in dropped and len(groups[g]) > 1
+                       and any(e.intent.intent_id in blocked for e in groups[g])]
+            if not failing:
                 break
-            for g in new:
-                dropped[g] = {e.intent.intent_id: ["CENTER_BOOK_CROSS_SAME_RAIL"] for e in groups[g]
-                              if (e.intent.rail_id, e.intent.symbol) in crossed}
-        used: Dict[str, Decimal] = {r: Decimal(0) for r in VENUE_RAILS}
-        res_orders: Dict[str, int] = {r: 0 for r in VENUE_RAILS}
-        res_notional: Dict[str, Decimal] = {r: Decimal(0) for r in VENUE_RAILS}
-        for g in order:                                            # caps + handler reservations, greedy in admission order
-            if g in dropped:
-                continue
-            legs = sorted(groups[g], key=lambda x: (VENUE_RAILS.index(x.intent.rail_id), x.intent.intent_id))
-            if any(static[e.intent.intent_id] or (e.intent.rail_id, e.intent.symbol) in crossed for e in legs):
-                continue                                           # a lone leg the launcher will block: it uses no cap
-            need: Dict[str, Decimal] = {}
-            for e in legs:
-                need[e.intent.rail_id] = _EXACT.add(need.get(e.intent.rail_id, Decimal(0)), e.intent.notional_usd)
-            cap_ok = all(_EXACT.add(used[r], n) <= caps[r] for r, n in need.items())
-            tent_orders: Dict[str, int] = {}
-            tent_notional: Dict[str, Decimal] = {}
-            h_refusals: Dict[str, List[str]] = {}
-            for e in legs:
-                r = e.intent.rail_id
-                cur_n = res_orders[r] + tent_orders.get(r, 0)
-                cur_amt = _EXACT.add(res_notional[r], tent_notional.get(r, Decimal(0)))
-                if cur_n > 0 or cur_amt > 0:
-                    why = check_handler(r, e.intent.notional_usd, cur_n, cur_amt)
-                    if why:
-                        h_refusals[e.intent.intent_id] = why
-                tent_orders[r] = tent_orders.get(r, 0) + 1
-                tent_notional[r] = _EXACT.add(tent_notional.get(r, Decimal(0)), e.intent.notional_usd)
-            if cap_ok and not h_refusals:
-                for r, n in need.items():
-                    used[r] = _EXACT.add(used[r], n)
-                for r, cnt in tent_orders.items():
-                    res_orders[r] += cnt
-                    res_notional[r] = _EXACT.add(res_notional[r], tent_notional[r])
-            elif len(legs) > 1:
-                reasons_map: Dict[str, List[str]] = {}
-                for e in legs:
-                    rs: List[str] = []
-                    if not cap_ok and _EXACT.add(used[e.intent.rail_id], need[e.intent.rail_id]) > caps[e.intent.rail_id]:
-                        rs.append("VENUE_CAP_EXCEEDED")
-                    if e.intent.intent_id in h_refusals:
-                        rs.extend(h_refusals[e.intent.intent_id])
-                    if rs:
-                        reasons_map[e.intent.intent_id] = rs
-                dropped[g] = reasons_map or {e.intent.intent_id: ["VENUE_CAP_EXCEEDED"] for e in legs}
+            non_cross = [g for g in failing if any(
+                r != "CENTER_BOOK_CROSS_SAME_RAIL" for e in groups[g] for r in blocked.get(e.intent.intent_id, ())
+            )]
+            to_drop = non_cross[:1] if non_cross else failing
+            for g in to_drop:
+                dropped[g] = {e.intent.intent_id: blocked[e.intent.intent_id] for e in groups[g] if e.intent.intent_id in blocked}
         keep = [e for e in batch.executables if e.intent.reduce_only or e.group_id not in dropped]
         omitted = [{"group_id": g, "signal_id": groups[g][0].signal_id, "strategy_id": groups[g][0].intent.strategy_id,
                     "intent_ids": [e.intent.intent_id for e in groups[g]], "reasons": reasons}

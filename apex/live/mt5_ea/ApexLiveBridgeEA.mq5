@@ -809,6 +809,7 @@ double DealsOfOrder(const ulong order, ApexAck &ack)
   {
    double vol = 0.0;
    double notional = 0.0;
+   bool all_priced = true;
    int n = HistoryDealsTotal();
    for(int i = 0; i < n; i++)
      {
@@ -825,14 +826,18 @@ double DealsOfOrder(const ulong order, ApexAck &ack)
          vol += deal_vol;
          if(MathIsValidNumber(deal_px) && deal_px > 0.0)
             notional += deal_vol * deal_px;
+         else
+            all_priced = false;
         }
       ack.deal = d;
       ack.position_ticket = (ulong)HistoryDealGetInteger(d, DEAL_POSITION_ID);
       ack.symbol = HistoryDealGetString(d, DEAL_SYMBOL);
       ack.side = t == DEAL_TYPE_BUY ? "BUY" : "SELL";
      }
-   if(vol > 0.0 && notional > 0.0)
+   if(vol > 0.0 && notional > 0.0 && all_priced)
       ack.price = notional / vol;
+   else
+      ack.price = 0.0;
    return vol;
   }
 

@@ -382,7 +382,7 @@ def verify_mql5_ea_source(source: str) -> Dict[str, Any]:
         and bool(re.search(r'if\(st == ORDER_STATE_FILLED \|\| st == ORDER_STATE_PARTIAL\)\s*ack\.status = "unknown";', fb)) \
         and _ordered(fb, "if(filled > 0.0)", '"cancelled"') \
         and bool(re.search(r"\(ulong\)HistoryDealGetInteger\(d, DEAL_ORDER\) != order", dob)) and "DEAL_COMMENT" not in dob \
-        and _has_all(dob, "DEAL_VOLUME", "DEAL_PRICE", "notional / vol")
+        and _has_all(dob, "DEAL_VOLUME", "DEAL_PRICE", "all_priced = false", "&& all_priced", "notional / vol")
     c["journal_before_ordersend"] = _ordered(sd, 'WriteJournal(c.comment, "SENDING"', "OrderSend(req, res)") \
         and _has_all(sd, "R_JOURNAL_WRITE_FAILED")
     c["single_ordersend_site"] = len(re.findall(r"\bOrderSend(?:Async)?\s*\(", code)) == 1 and "OrderSend(" in sd \
@@ -969,6 +969,7 @@ def _deals_of_order(s: Mt5SimState, order: int, ack: Dict[str, Any]) -> Decimal:
     """Volume and VWAP of the deals of ONE order: a later close carrying a rewritten copy of the comment is never added."""
     vol = Decimal(0)
     notional = Decimal(0)
+    all_priced = True
     for x in s.deals:
         if x.order != order:
             continue
@@ -976,9 +977,13 @@ def _deals_of_order(s: Mt5SimState, order: int, ack: Dict[str, Any]) -> Decimal:
             vol += x.volume
             if x.price > 0:
                 notional += x.volume * x.price
+            else:
+                all_priced = False
         ack.update(deal=x.ticket, position_ticket=x.position_id, symbol=x.symbol, side=x.side)
-    if vol > 0 and notional > 0:
+    if vol > 0 and notional > 0 and all_priced:
         ack["price"] = notional / vol
+    else:
+        ack["price"] = None
     return vol
 
 

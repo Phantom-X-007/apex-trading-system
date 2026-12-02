@@ -408,8 +408,10 @@ def _read_chain(path: Path) -> Dict[str, Any]:
     out: Dict[str, Any] = {"ok": True, "entries": 0, "tip": GENESIS, "first_bad_seq": None, "reason": None,
                            "_lines": [], "_dispatched": set()}
 
+    dispatched: Set[str] = set()
+
     def bad(seq: Optional[int], reason: str) -> Dict[str, Any]:
-        out.update(ok=False, first_bad_seq=seq, reason=reason, _lines=[], _dispatched=set())
+        out.update(ok=False, first_bad_seq=seq, reason=reason, _lines=[], _dispatched=set(dispatched))
         return out
 
     try:
@@ -437,11 +439,9 @@ def _read_chain(path: Path) -> Dict[str, Any]:
         return bad(None, "JOURNAL_UNREADABLE")
     if not raw:
         return bad(0, "EMPTY_OR_WIPED_JOURNAL")
-    if not raw.endswith(b"\n"):
-        return bad(raw.count(b"\n"), "TORN_OR_TRUNCATED_TAIL")
-    lines = [ln + b"\n" for ln in raw[:-1].split(b"\n")]
+    torn = not raw.endswith(b"\n")
+    lines = [ln + b"\n" for ln in raw.split(b"\n")[:-1]]
     prev = GENESIS
-    dispatched: Set[str] = set()
     for i, line in enumerate(lines):
         try:
             entry = json.loads(line.decode("ascii"), parse_float=_refuse_float, parse_constant=_refuse_constant)
@@ -463,6 +463,8 @@ def _read_chain(path: Path) -> Dict[str, Any]:
             if isinstance(iid, str):
                 dispatched.add(iid)
         prev = entry["hash"]
+    if torn:
+        return bad(len(lines), "TORN_OR_TRUNCATED_TAIL")
     out.update(entries=len(lines), tip=prev, _lines=lines, _dispatched=dispatched)
     return out
 
@@ -535,6 +537,7 @@ class FleetJournal:
 
     def _adopt(self, res: Dict[str, Any]) -> None:
         """Takes the chain read from disk, which must verify and extend the chain already seen. Otherwise marks the journal broken."""
+        self._dispatched.update(res.get("_dispatched", ()))
         if not res["ok"]:
             self.broken = f"{res['reason']}@{res['first_bad_seq']}"
             raise FleetJournalError("JOURNAL_CHAIN_BROKEN")
@@ -542,7 +545,7 @@ class FleetJournal:
         if disk[:len(self._lines)] != self._lines:
             self.broken = "JOURNAL_ROLLED_BACK" if len(disk) < len(self._lines) else "JOURNAL_DIVERGED"
             raise FleetJournalError("JOURNAL_CHAIN_BROKEN")
-        self._lines, self._tip, self._dispatched = list(disk), res["tip"], set(res["_dispatched"])
+        self._lines, self._tip = list(disk), res["tip"]
 
     def refresh(self, lock_timeout_s: Optional[int] = None) -> Optional[str]:
         """Best-effort sync for evaluation (None, or an error code). The authoritative duplicate check is inside append()."""
@@ -570,10 +573,17 @@ class FleetJournal:
         if not self._lock.acquire(timeout=timeout):
             raise FleetJournalError("JOURNAL_BUSY")
         try:
+            if require_new_intent is not None and require_new_intent in self._dispatched:
+                raise FleetJournalError("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED")
             if self.broken:
                 raise FleetJournalError("JOURNAL_CHAIN_BROKEN")
             with self._os_lock(deadline):
-                self._adopt(_read_chain(self.path))                 # another process may have appended since
+                try:
+                    self._adopt(_read_chain(self.path))             # another process may have appended since
+                except FleetJournalError:
+                    if require_new_intent is not None and require_new_intent in self._dispatched:
+                        raise FleetJournalError("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED") from None
+                    raise
                 if require_new_intent is not None and require_new_intent in self._dispatched:
                     raise FleetJournalError("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED")
                 if len(self._lines) >= MAX_JOURNAL_ENTRIES:
@@ -852,6 +862,8 @@ class UniversalFleetLauncher:
                         why = [_clean(r, 120) for r in detail if isinstance(r, str)] if isinstance(detail, (list, tuple)) else []
                         self._block(d, ["BLOCKED_AT_HANDLER"] + why)
                         d["ack_type"] = type(ack).__name__
+                    elif isinstance(ack, Mapping) and ack.get("rail_outcome") == "SEND_UNCONFIRMED":
+                        d.update(status="DISPATCH_ERROR_UNCONFIRMED", error="SendUnconfirmed", ack_type=type(ack).__name__)
                     else:
                         d.update(status="DISPATCHED", ack_type=type(ack).__name__)
                 except Exception as exc:                       # outcome unknown: journaled, never resent (L2)

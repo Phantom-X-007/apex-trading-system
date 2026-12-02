@@ -463,3 +463,207 @@ def test_p2_8_mt5_readme_require_real_default_and_terminal_ack_runbook():
     assert "ships demo-only" not in text
     assert 'res["filled_amount"]' in text and 'res["position_ticket"]' in text
     assert '("queued", "in_flight", "placed", "unknown")' in text
+
+
+# ===================================================================================================== PR #475 review regressions
+def test_review_p0_1_preflight_two_stage_fixed_point_and_cross_process_refresh(tmp_path):
+    # (a) Stage 1 (MainnetFleetRuntime opening_refusals) runs BEFORE Stage 2 (launcher proof gate):
+    #     Single-leg HL opening with proof_gate_passed=False consumes HL's 1 canary slot in Stage 1,
+    #     so a following 2-leg CEX+HL pair MUST be omitted atomically before CEX leg is sent!
+    policy = W.MicroCanaryPolicy(max_order_notional_usd=D("25"), max_session_notional_usd=D("100"), max_orders_per_rail=1)
+    fx = w53_wire.wire(tmp_path / "stage_order", w53_wire.live_env(), policy=policy, rails=(w53_wire.CEX, w53_wire.HL))
+    book = w53_disp.Book()
+    s_hl = w53_disp.make_signal(Disp.CATALOG["HLP_WHALE_TWAP_FLOW"], 1, book, sid="u_hl_0")
+    s_hl["proof_gate_passed"] = False
+    s_pair = w53_disp.make_signal(Disp.CATALOG["SPOT_PERP_BASIS_CARRY_DN"], 2, book, sid="u_pair")
+    batch = w53_disp.build([s_hl, s_pair], book, cap="20")
+    hl_id = next(e.intent.intent_id for e in batch.executables if e.signal_id == s_hl["signal_id"])
+    pair_hl_id = next(e.intent.intent_id for e in batch.executables if e.signal_id == "u_pair" and e.intent.rail_id == Disp.RAIL_HL)
+    k = 0
+    while hl_id >= pair_hl_id:
+        k += 1
+        s_hl["signal_id"] = f"u_hl_{k}"
+        batch = w53_disp.build([s_hl, s_pair], book, cap="20")
+        hl_id = next(e.intent.intent_id for e in batch.executables if e.signal_id == s_hl["signal_id"])
+        pair_hl_id = next(e.intent.intent_id for e in batch.executables if e.signal_id == "u_pair" and e.intent.rail_id == Disp.RAIL_HL)
+
+    out = Disp.TopProfitLiveDispatcher().dispatch_batch(fx.rt, batch, envelope_sink=ACCEPT)
+    assert fx.cex.to("/api/v3/order", "POST") == []  # CEX leg never leaked!
+    assert fx.hl.posts == []                         # lone HL leg blocked at Stage 2 PROOF_GATE_NOT_PASSED
+    assert [g["strategy_id"] for g in out["omitted_groups"]] == ["SPOT_PERP_BASIS_CARRY_DN"]
+    assert any("CANARY_ORDER_COUNT_EXCEEDED" in rs for rs in out["omitted_groups"][0]["reasons"].values())
+
+    # (b) Cross-process journal refresh in _preflight prevents splitting a 2-leg pair when another process already sent leg 2
+    env = {F.MASTER_ARM_ENV: "1", F.venue_arm_env(Disp.RAIL_CEX): "1", F.venue_arm_env(Disp.RAIL_HL): "1"}
+    shared = tmp_path / "shared_state"
+    fl_a = F.UniversalFleetLauncher(shared, mode=F.MODE_LIVE_OWNER_ARMED,
+                                    venue_caps_usd={Disp.RAIL_CEX: 1000, Disp.RAIL_HL: 1000}, env=env, clock=CLOCK)
+    fl_b = F.UniversalFleetLauncher(shared, mode=F.MODE_LIVE_OWNER_ARMED,
+                                    venue_caps_usd={Disp.RAIL_CEX: 1000, Disp.RAIL_HL: 1000}, env=env, clock=CLOCK)
+    r_cex_a, r_hl_a = RecordingRail(), RecordingRail()
+    r_cex_b, r_hl_b = RecordingRail(), RecordingRail()
+    fl_a.register_rail(Disp.RAIL_CEX, r_cex_a)
+    fl_a.register_rail(Disp.RAIL_HL, r_hl_a)
+    fl_b.register_rail(Disp.RAIL_CEX, r_cex_b)
+    fl_b.register_rail(Disp.RAIL_HL, r_hl_b)
+
+    pair = w53_disp.one("SPOT_PERP_BASIS_CARRY_DN", cap="20")
+    hl_leg = next(e.intent for e in pair.executables if e.intent.rail_id == Disp.RAIL_HL)
+    assert fl_a.run_cycle([hl_leg])["decisions"][0]["status"] == "DISPATCHED"
+
+    out_b = Disp.TopProfitLiveDispatcher().dispatch_batch(fl_b, pair, envelope_sink=ACCEPT)
+    assert out_b["cycle"] is None and r_cex_b.submitted == [] and r_hl_b.submitted == []
+    assert any("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED" in rs for rs in out_b["omitted_groups"][0]["reasons"].values())
+
+    # (c) Fixed-point convergence: Pair 1 drops (HL unwired), freeing CEX's 1 canary slot for Pair 2
+    policy_fp = W.MicroCanaryPolicy(max_order_notional_usd=D("25"), max_session_notional_usd=D("100"), max_orders_per_rail=1)
+    fx_fp = w53_wire.wire(tmp_path / "fixed_pt", w53_wire.live_env(), policy=policy_fp, rails=(w53_wire.CEX, w53_wire.HL))
+    book_fp = w53_disp.Book()
+    # Pair 1 uses CEX + HL where HL fails Stage 2 (VENUE_NOT_ARMED on HL? No, both use HL; use CEX+MT5 vs CEX+HL!)
+    # Better: Pair 1 is SPOT_PERP_BASIS_CARRY_DN with proof_gate_passed=False (passes Stage 1 CEX+HL, fails Stage 2),
+    #         Pair 2 is XARB_DELTA_NEUTRAL with proof_gate_passed=True!
+    #         Without fixed-point re-simulation, Pair 1 would eat CEX & HL slots in Stage 1 and wrongly drop Pair 2!
+    p1 = w53_disp.make_signal(Disp.CATALOG["SPOT_PERP_BASIS_CARRY_DN"], 11, book_fp, sid="fp_bad")
+    p1["proof_gate_passed"] = False
+    p2 = w53_disp.make_signal(Disp.CATALOG["XARB_DELTA_NEUTRAL"], 12, book_fp, sid="fp_good")
+    batch_fp = w53_disp.build([p1, p2], book_fp, cap="20")
+    out_fp = Disp.TopProfitLiveDispatcher().dispatch_batch(fx_fp.rt, batch_fp, envelope_sink=ACCEPT)
+    assert [g["strategy_id"] for g in out_fp["omitted_groups"]] == ["SPOT_PERP_BASIS_CARRY_DN"]
+    assert len(fx_fp.cex.to("/api/v3/order", "POST")) == 1 and len(fx_fp.hl.posts) == 1
+
+
+def test_review_p0_2_torn_journal_tail_never_double_executes_reduction(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    env = w53_wire.live_env()
+    fl1 = F.UniversalFleetLauncher(state, mode=F.MODE_LIVE_OWNER_ARMED, venue_caps_usd={Disp.RAIL_HL: 1000}, env=env, clock=CLOCK)
+    r1 = RecordingRail()
+    fl1.register_rail(Disp.RAIL_HL, r1)
+    red_old = w53_wire.intent(w53_wire.HL, 0, side="SELL", reduce_only=True, iid="red-before-crash")
+    assert fl1.run_cycle([red_old])["decisions"][0]["status"] == "DISPATCHED"
+    assert len(r1.reduced) == 1
+
+    # Tear the tail of the journal (truncate final 5 bytes after complete LIVE_DISPATCH_INTENT prefix)
+    jpath = state / F.JOURNAL_NAME
+    jpath.write_bytes(jpath.read_bytes()[:-5])
+    assert F.verify_fleet_journal(jpath)["reason"] == "TORN_OR_TRUNCATED_TAIL"
+
+    # Restarted UniversalFleetLauncher MUST block red_old as duplicate, while allowing a fresh reduction once
+    fl2 = F.UniversalFleetLauncher(state, mode=F.MODE_LIVE_OWNER_ARMED, venue_caps_usd={Disp.RAIL_HL: 1000}, env=env, clock=CLOCK)
+    r2 = RecordingRail()
+    fl2.register_rail(Disp.RAIL_HL, r2)
+    assert fl2.journal.broken and fl2.journal.was_dispatched("red-before-crash")
+    rep_dup = fl2.run_cycle([red_old])
+    assert rep_dup["decisions"][0]["status"] == "BLOCKED"
+    assert "DUPLICATE_INTENT_ID_ALREADY_DISPATCHED" in rep_dup["decisions"][0]["live_block_reasons"]
+    assert r2.reduced == []
+
+    # Restarted MainnetFleetRuntime on the SAME torn journal MUST also block red_old, allow fresh once, and respect LIVE_LOCKED_RAILS
+    fx_rt = w53_wire.wire(tmp_path, env, rails=(w53_wire.HL,))  # uses tmp_path / "state"!
+    assert fx_rt.rt.launcher.journal.broken and fx_rt.rt.launcher.journal.was_dispatched("red-before-crash")
+    rep_rt_dup = fx_rt.rt.run_cycle([red_old])
+    assert rep_rt_dup["decisions"][0]["status"] == "BLOCKED"
+    assert rep_rt_dup["decisions"][0]["live_block_reasons"] == ["DUPLICATE_INTENT_ID_ALREADY_DISPATCHED"]
+    assert fx_rt.hl.posts == []
+
+    red_fresh = w53_wire.intent(w53_wire.HL, 1, side="SELL", reduce_only=True, iid="red-after-crash")
+    rep_fresh = fx_rt.rt.run_cycle([red_fresh])
+    assert rep_fresh["decisions"][0]["status"] == "DISPATCHED" and len(fx_rt.hl.posts) == 1
+    rep_fresh_dup = fx_rt.rt.run_cycle([red_fresh])
+    assert rep_fresh_dup["decisions"][0]["status"] == "BLOCKED"
+    assert rep_fresh_dup["decisions"][0]["live_block_reasons"] == ["DUPLICATE_INTENT_ID_ALREADY_DISPATCHED"]
+    assert len(fx_rt.hl.posts) == 1
+
+    monkeypatch.setattr(F, "LIVE_LOCKED_RAILS", {w53_wire.HL: "LOCK_DRILL"})
+    red_locked = w53_wire.intent(w53_wire.HL, 2, side="SELL", reduce_only=True, iid="red-locked")
+    rep_locked = fx_rt.rt.run_cycle([red_locked])
+    assert rep_locked["decisions"][0]["status"] == "BLOCKED"
+    assert rep_locked["decisions"][0]["live_block_reasons"] == ["RAIL_LIVE_LOCKED:LOCK_DRILL"]
+
+
+def test_review_p1_3_reduction_timeout_preserves_dispatch_error_unconfirmed_and_checks_order(tmp_path):
+    # (a) MainnetFleetRuntime._reduce() preserves DISPATCH_ERROR_UNCONFIRMED on transport timeout
+    fx = w53_wire.wire(tmp_path / "rt", w53_wire.live_env(), hl_answers=[TimeoutError("venue timeout")], rails=(w53_wire.HL,))
+    d = fx.rt.run_cycle([w53_wire.intent(w53_wire.HL, 0, side="SELL", reduce_only=True)])["decisions"][0]
+    assert d["path"] == "REDUCE_ONLY" and d["rail_outcome"] == W.OUTCOME_UNCONFIRMED
+    assert d["status"] == "DISPATCH_ERROR_UNCONFIRMED"
+
+    # (b) UniversalFleetLauncher._dispatch() routing to MainnetRailHandler.reduce() also preserves DISPATCH_ERROR_UNCONFIRMED
+    fx2 = w53_wire.wire(tmp_path / "fl", w53_wire.live_env(), hl_answers=[TimeoutError("venue timeout")], rails=(w53_wire.HL,))
+    rep = fx2.rt.launcher.run_cycle([w53_wire.intent(w53_wire.HL, 1, side="SELL", reduce_only=True)])
+    assert rep["decisions"][0]["status"] == "DISPATCH_ERROR_UNCONFIRMED"
+    assert rep["decisions"][0]["error"] == "SendUnconfirmed"
+
+    # (c) MainnetRailHandler.reduce() guards _check_order just like submit() (returns BLOCKED, never raises MainnetWiringError)
+    bad = fx2.rt.handlers[w53_wire.HL].reduce({"rail_id": w53_wire.HL, "reduce_only": True, "side": "SELL",
+                                               "intent_id": "x", "client_id": "not-a-valid-cloid"})
+    assert bad == {"sent": False, "rail_outcome": W.OUTCOME_BLOCKED, "detail": ["ORDER_INVALID"]}
+
+
+def test_review_p1_4_emergency_global_halt_positions_reduced_is_strictly_honest(tmp_path):
+    # (a) PAPER_SHADOW with wired rails -> positions_reduced MUST be False (nothing sent to venues)
+    fx_paper = w53_wire.wire(tmp_path / "paper", w53_wire.live_env(), mode=W.MODE_PAPER_SHADOW, unwind=True, rails=(w53_wire.HL,))
+    rep_paper = fx_paper.rt.emergency_global_halt("paper drill")
+    assert rep_paper["positions_reduced"] is False and "NO RAIL FLATTENED" in rep_paper["flatten_warning"]
+
+    # (b) LIVE_MAINNET_CANARY where unwind order is VENUE_REJECTED -> positions_reduced MUST be False
+    rejected = w53_wire.hl_ok({"error": "Order could not immediately match."})
+    fx_rej = w53_wire.wire(tmp_path / "rej", w53_wire.live_env(), hl_answers=[rejected], unwind=True, rails=(w53_wire.HL,))
+    rep_rej = fx_rej.rt.emergency_global_halt("rejected unwind")
+    assert rep_rej["rails"][w53_wire.HL]["flatten"] == "DISPATCHED"
+    assert rep_rej["positions_reduced"] is False and "NO RAIL FLATTENED" in rep_rej["flatten_warning"]
+
+    # (c) LIVE_MAINNET_CANARY where unwind provider raises -> flatten report has errors -> positions_reduced MUST be False
+    def boom(_reason):
+        raise RuntimeError("position lookup down")
+
+    fx_err = w53_wire.wire(tmp_path / "err", w53_wire.live_env(), unwind_override=boom, rails=(w53_wire.HL,))
+    rep_err = fx_err.rt.emergency_global_halt("provider raised")
+    assert rep_err["flatten_reports"][w53_wire.HL]["errors"] == ["UNWIND_PROVIDER_RAISED:RuntimeError"]
+    assert rep_err["positions_reduced"] is False
+
+    # (d) LIVE_MAINNET_CANARY where every wired rail flattens with VENUE_ACCEPTED & no errors -> positions_reduced is True
+    fx_ok = w53_wire.wire(tmp_path / "ok", w53_wire.live_env(), unwind=True, rails=(w53_wire.HL, w53_wire.MEV))
+    rep_ok = fx_ok.rt.emergency_global_halt("clean live halt")
+    assert rep_ok["positions_reduced"] is True and "flatten_warning" not in rep_ok
+
+
+def test_review_p2_5_mt5_contract_size_precedence_and_all_priced_deal_guard(tmp_path):
+    # (a) spec.contract_size mismatch raises CONTRACT_SIZE_MISMATCH; matching uses spec_cs; invalid symbols/zeroes return None
+    spec = SimpleNamespace(contract_size=D("100"))
+    with pytest.raises(W.MainnetWiringError) as exc:
+        W._default_payload_notional(
+            w53_wire.MT5,
+            {"symbol": "XAUUSD", "volume": D("0.01"), "contract_size": D("10"), "price": D("2500")},
+            spec=spec,
+        )
+    assert exc.value.code == "CONTRACT_SIZE_MISMATCH"
+    assert W._default_payload_notional(
+        w53_wire.MT5,
+        {"symbol": "XAUUSD", "volume": D("0.01"), "contract_size": D("100"), "price": D("2500")},
+        spec=spec,
+    ) == D("2500.00")
+    for bad_sym in ("USD", "USDUSD", "xauusd", "USDJPY", "EU"):
+        assert W._default_payload_notional(
+            w53_wire.MT5, {"symbol": bad_sym, "volume": D("0.01"), "contract_size": D("100"), "price": D("2500")}
+        ) is None
+    for zero_kw in ({"volume": D("0")}, {"contract_size": D("0")}, {"price": D("0")}):
+        payload = {"symbol": "XAUUSD", "volume": D("0.01"), "contract_size": D("100"), "price": D("2500"), **zero_kw}
+        assert W._default_payload_notional(w53_wire.MT5, payload) is None
+
+    # (b) MT5 multi-deal order with one unpriced deal (price=0) refuses to emit depressed VWAP (ack.price stays None)
+    desk = w53_mt5.Desk(tmp_path, armed=True)
+    cl = w53_mt5.cloid("unpriced-deal")
+    desk.s.history_orders.append(V.SimOrder(881_001, "XAUUSD", cl, 530001, "FILLED", "BUY", D("1.00"), D("0")))
+    desk.s.deals += [
+        V.SimDeal(881_010, 881_001, 881_001, "XAUUSD", "BUY", D("0.90"), D("2500.00"), cl, 530001),
+        V.SimDeal(881_011, 881_001, 881_001, "XAUUSD", "BUY", D("0.10"), D("0"), cl, 530001),
+    ]
+    desk.signed(cl)
+    desk.cycle()
+    ack = desk.ack(cl)
+    assert ack["status"] == "filled" and ack["volume_filled"] == "1" and ack["price"] is None
+
+    ea_src = (ROOT / "apex" / "live" / "mt5_ea" / "ApexLiveBridgeEA.mq5").read_text(encoding="ascii")
+    assert V.verify_mql5_ea_source(ea_src)["ok"] is True
+    no_guard = ea_src.replace("all_priced = false;", "", 1).replace(" && all_priced", "", 1)
+    assert "find_by_comment_order_exact" in V.verify_mql5_ea_source(no_guard)["failed"]
