@@ -3871,13 +3871,31 @@
         const hkRows = (hk.closest_to_liquidation || []).slice(0, 5).map(function (r) {
           const hf = toNum(r.health_factor, NaN);
           const clr = !isFiniteNum(hf) ? "#9ca3b0" : hf < 1.0 ? "#34d399" : (hf <= 1.08 ? "#ff6a2b" : "#9ca3b0");
+          const instP = toNum(r.instant_est_net_profit_usd, NaN);
+          const trigP = toNum(
+            r.projected_trigger_net_profit_usd != null ? r.projected_trigger_net_profit_usd : r.trigger_net_profit_usd,
+            NaN
+          );
+          let profitCellHtml;
+          if (isFiniteNum(instP) && instP === 0 && isFiniteNum(trigP) && trigP > 0) {
+            profitCellHtml =
+              '<span class="muted">$0 now</span> · <b class="up">' +
+              esc(fmtUsd(trigP, { signed: true, decimals: 0 })) +
+              '</b> <span class="mono small muted">@ HF 0.99</span>';
+          } else if (isFiniteNum(instP) && instP > 0) {
+            profitCellHtml = '<b class="up">' + esc(fmtUsd(instP, { signed: true, decimals: 0 })) + '</b> <span class="mono small muted">instant</span>';
+          } else if (isFiniteNum(trigP) && trigP > 0) {
+            profitCellHtml = '<b class="up">' + esc(fmtUsd(trigP, { signed: true, decimals: 0 })) + '</b> <span class="mono small muted">@ HF 0.99</span>';
+          } else {
+            profitCellHtml = esc(fmtUsd(r.est_net_profit_usd, { signed: true, decimals: 0 }));
+          }
           return (
             '<tr>' +
               '<td class="mono small">' + esc(r.borrower_masked) + ' <span style="color:' + clr + '">' + esc(String(r.tier || "").replace(/_/g, " ")) + '</span></td>' +
               '<td class="n">' + esc(fmtUsd(r.debt_usd, { decimals: 0 })) + '</td>' +
               '<td class="n mono small" style="color:' + clr + ';font-weight:700">' + esc(isFiniteNum(hf) ? hf.toFixed(4) : "—") + '</td>' +
               '<td class="n mono small muted">-' + esc(toNum(r.drop_to_liq_pct, 0).toFixed(1)) + '%</td>' +
-              '<td class="n up">' + esc(fmtUsd(r.est_net_profit_usd, { signed: true, decimals: 0 })) + '</td>' +
+              '<td class="n up" data-hyperlend-profit="1">' + profitCellHtml + '</td>' +
             '</tr>'
           );
         }).join("");
@@ -3918,7 +3936,7 @@
               '<span class="mono small muted">DRY_RUN · SIMULATED/PAPER · $0 Live Risk · Ready for Owner Keys/Deploy</span>' +
             '</div>' +
             '<div class="ax-roi-grid" style="margin-top:8px">' +
-              '<div class="ax-roi-kpi"><span class="lbl">HyperLend Borrowers Indexed</span><b class="val" style="color:#ff6a2b">' + esc(String(hkc.cached_borrowers_total || 0)) + '</b><span class="sub">' + esc(fmtUsd(hkc.total_monitored_debt_usd, { decimals: 0 })) + ' debt · ' + esc(String(hkc.liquidatable_now || 0)) + ' liq now / ' + esc(String(hkc.critical_watch_hf_le_108 || 0)) + ' crit</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">HyperLend Borrowers Indexed</span><b class="val" style="color:#ff6a2b">' + esc(String(hkc.cached_borrowers_total || 0)) + '</b><span class="sub">' + esc(fmtUsd(hkc.total_monitored_debt_usd, { decimals: 0 })) + ' debt · ' + esc(String(hkc.liquidatable_now || 0)) + ' liq now / ' + esc(String(hkc.critical_watch_hf_le_108 || 0)) + ' crit' + (toNum(hkc.projected_watchlist_net_profit_usd, 0) > 0 ? ' · ' + esc(fmtUsd(hkc.projected_watchlist_net_profit_usd, { signed: true, decimals: 0 })) + ' @ HF 0.99' : '') + '</span></div>' +
               '<div class="ax-roi-kpi"><span class="lbl">Delta-Neutral XArb Cash Flow</span><b class="val up">' + esc(fmtUsd(xas.est_monthly_funding_usd, { signed: true, decimals: 0 })) + '/mo</b><span class="sub">' + esc(String(xas.active_delta_neutral_pairs || 0)) + ' matched pairs · $0.00 net delta · ' + esc(toNum(xas.est_haircutted_ann_yield_pct, 0).toFixed(1)) + '%/yr</span></div>' +
               '<div class="ax-roi-kpi"><span class="lbl">Solana Jito Tip Floor (p95)</span><b class="val">$' + esc(toNum(sjt.p95_usd, 0).toFixed(4)) + '</b><span class="sub">$0 revert burn · ' + esc(String(sjc.jupiter_cycles_quoted || 0)) + ' Jup quotes · ' + esc(String(sjc.executable_atomic_bundles || 0)) + ' exec</span></div>' +
               '<div class="ax-roi-kpi"><span class="lbl">Bubloo 3-Tranche Ladders</span><b class="val up">' + esc(String(sjc.bubloo_extraction_ladders || 0)) + '</b><span class="sub">Renounced auth only · +15%/+35%/Trail -8%</span></div>' +
@@ -4001,7 +4019,7 @@
           '<div class="ax-prop-lab-card" style="margin-bottom:12px;border:1px solid rgba(255,106,43,.65);background:linear-gradient(180deg,rgba(255,106,43,.07),rgba(10,12,16,.92))" data-v26-max-profit-blueprint="1">' +
             '<div class="ax-section-head">' +
               '<span class="ax-section-title" style="color:#ff6a2b;font-size:13px">MAXED-OUT LIVE PROFIT MASTER STACK · CONCENTRATED TOP-2 VENUES + $0-CAPITAL MEV</span>' +
-              '<span class="mono small muted">Testnet stack_omni ' + esc(isFiniteNum(toNum(mpb.testnet_gear, NaN)) ? String(mpb.testnet_gear) + "x" : "gear —") + ' · Mainnet ' + esc(mpb.mainnet_armed === true ? "ARMED" : mpb.mainnet_armed === false ? "DISARMED" : "—") + ' · ' + esc(isFiniteNum(toNum(bps.total_master_engines, NaN)) ? String(bps.total_master_engines) : "—") + ' Engines</span>' +
+              '<span class="mono small muted" data-mpb-testnet-runner="1">Testnet ' + esc(mpb.testnet_runner || "stack_core") + ' ' + esc(isFiniteNum(toNum(mpb.testnet_gear, NaN)) ? String(mpb.testnet_gear) + "x" : "gear —") + ' · Mainnet ' + esc(mpb.mainnet_armed === true ? "ARMED" : mpb.mainnet_armed === false ? "DISARMED" : "—") + ' · ' + esc(isFiniteNum(toNum(bps.total_master_engines, NaN)) ? String(bps.total_master_engines) : "—") + ' Engines</span>' +
             '</div>' +
             concHtml +
             '<div class="ax-roi-grid" style="margin-top:8px">' +
@@ -4301,6 +4319,8 @@
         hyperevm_block: toNum((omv.hyperevm_chain || {}).block_number, 0),
         hyperevm_gas_gwei: toNum((omv.hyperevm_chain || {}).gas_gwei, NaN),
         hyperlend_debt_usd: toNum((hlk.summary || {}).total_monitored_debt_usd, 0),
+        hyperlend_instant_est_net_profit_usd: toNum((hlk.summary || {}).instant_liq_net_profit_usd, 0),
+        hyperlend_projected_trigger_net_profit_usd: toNum((hlk.summary || {}).projected_watchlist_net_profit_usd != null ? (hlk.summary || {}).projected_watchlist_net_profit_usd : (hlk.summary || {}).projected_trigger_net_profit_usd, 0),
         closest_hf: toNum((hlk.summary || {}).closest_hf, NaN),
         solana_jito_p50_usd: toNum((sje.jito_tip_floor || {}).p50_usd, NaN),
         real_captured_profit_usd: 0, live_tx_sent: 0, live_tx_succeeded: 0, pair_spreads: [],
@@ -4316,7 +4336,7 @@
             haircut_daily_usd: toNum(r.est_daily_funding_usd || r.haircut_daily_usd, 0),
           };
         }),
-        testnet_runner: "stack_omni", testnet_gear: toNum(mpb.testnet_gear, NaN),
+        testnet_runner: mpb.testnet_runner || "stack_core", testnet_gear: toNum(mpb.testnet_gear, NaN),
         vault_extracted_usd: toNum(leb.extracted_profit_vault_usd, 0),
         partial_harvests_count: toNum(leb.partial_harvests_count, 0),
         shizu_d1_positions: (leb.open_positions || []).filter(function (p) { return String((p && p.vector) || "").indexOf("SHIZU_") === 0; }).length,
@@ -4429,7 +4449,7 @@
             '<div class="lh-sub-card">' +
               '<div class="lh-sub-head"><b>On-Chain Radar (HyperEVM + Solana)</b><span class="lh-tag is-info">Live Read</span></div>' +
               '<div class="lh-radar-metrics">' +
-                '<div class="lh-rm"><span>HyperLend Debt Watched</span><b>' + esc(fmtUsd(mev.hyperlend_debt_usd || 0, { decimals: 0 })) + '</b></div>' +
+                '<div class="lh-rm"><span>HyperLend Debt Watched</span><b>' + esc(fmtUsd(mev.hyperlend_debt_usd || 0, { decimals: 0 })) + (toNum(mev.hyperlend_projected_trigger_net_profit_usd, 0) > 0 ? ' <small class="up">(' + esc(fmtUsd(mev.hyperlend_projected_trigger_net_profit_usd, { signed: true, decimals: 0 })) + ' @ HF 0.99)</small>' : '') + '</b></div>' +
                 '<div class="lh-rm"><span>Closest Liquidation Score</span><b class="' + (isFiniteNum(hf) && hf < 1.1 ? "down" : "up") + '">' + (isFiniteNum(hf) ? esc(hf.toFixed(2)) : "—") + ' <small>(triggers &lt; 1.00)</small></b></div>' +
                 '<div class="lh-gauge-track"><div class="lh-gauge-fill ' + hfTone + '" style="width:' + hfPct.toFixed(0) + '%"></div></div>' +
                 '<div class="lh-rm"><span>Solana Jito Tip (Median)</span><b>' + (isFiniteNum(toNum(mev.solana_jito_p50_usd, NaN)) ? '$' + esc(toNum(mev.solana_jito_p50_usd, 0).toFixed(5)) : '—') + ' <small>($0 on revert)</small></b></div>' +
@@ -4881,7 +4901,7 @@
 
   /* ------------------------------------------------------------------ Public Export */
   const ApexFrontier = Object.freeze({
-    version: "23.0.0",
+    version: "23.1.0",
     SLEEVE_DIRECTORY: SLEEVE_DIRECTORY,
     esc: esc,
     escapeHtml: esc,

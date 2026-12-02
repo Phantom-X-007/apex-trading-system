@@ -682,7 +682,7 @@ const VIEWER_HIDDEN_TABS = {
 };
 const WORKSPACES = [
   { ws: "home", label: "Home", href: "#/home", icon: "home", q: "Capital & alpha command", group: "FUND PLATFORM", sections: ["home"] },
-  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v23.0 Neural Command, 13/13 Rust, 11/11 Fleet, F01–F08 Frontiers & 15-Venue Matrix", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
+  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v23.1 Neural Command, 13/13 Rust, 11/11 Fleet, 7 Live Rails, 20/20 Lake & F01–F08 Frontiers", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
   { ws: "trading", label: "Trading", href: "#/trade/positions", icon: "trade", q: "Live positions & performance", group: "FUND PLATFORM", sections: ["trade", "terminal", "markets", "coin"],
     primary: [["#/trade/positions", "Positions", "trade", "positions"], ["#/trade/performance", "Performance", "trade", "performance"], ["#/terminal", "Pro terminal", "terminal", null, true], ["#/markets/moving", "Markets", "markets", "moving", true]],
     lab: [["#/trade/closed", "Closed trades", "trade", "closed"], ["#/trade/models", "Model books", "trade", "models"], ["#/markets/arb", "Venue arbitrage", "markets", "arb"], ["#/markets/options", "Options", "markets", "options"], ["#/markets/outcomes", "Outcome markets", "markets", "outcomes"], ["#/markets/memes", "Memes", "markets", "memes"]] },
@@ -1493,7 +1493,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v23.0.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`);
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v23.1.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -2303,6 +2303,13 @@ function homeUpgradeDeckHtml(extraOpts) {
     edition: UI.edition,
     frontierEngines: frontierEnginesForEdition(),
   });
+}
+
+function wave51ReadinessHtml() {
+  if (isLicensed() || UI.edition === "terminal") return "";
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderWave51ReadinessSummaryHtml !== "function") return "";
+  const o = D("/api/overview") || {};
+  return window.ApexIntelWorkbench.renderWave51ReadinessSummaryHtml(o, { edition: UI.edition });
 }
 
 function pageExplainerHtml(workspaceKey) {
@@ -5119,12 +5126,13 @@ function turnOnLadderHtml() {
 
 function stacksHtml() {
   const ladder = turnOnLadderHtml();
+  const w51 = wave51ReadinessHtml();
   const organizer = strategyOrganizerHtml();
   const cherryPick = cherryPickDashboardHtml();
   const perfLedger = unifiedPerfLedgerHtml();
   const pillarsMap = pillarsGapMapHtml();
   const s = D("/api/strategies"), sm = M("/api/strategies");
-  if (!s) return `${ladder}${organizer}${cherryPick}${perfLedger}${pillarsMap}<div class="card">${failNote("/api/strategies", null, "the strategies")}</div>`;
+  if (!s) return `${ladder}${w51}${organizer}${cherryPick}${perfLedger}${pillarsMap}<div class="card">${failNote("/api/strategies", null, "the strategies")}</div>`;
   const R = s.rows || {}, Dy = s.dynamic || {}, rev = Object.fromEntries(Object.entries(Dy.alias || {}).map(([k, v]) => [v, k]));
   const switchCell = (n) => {
     const k = rev[n] || n;
@@ -5148,16 +5156,17 @@ function stacksHtml() {
       ${line("<b>Waiting for you</b>", `<span class="small soft">${(s.notices || []).filter((x) => x.kind !== "change").map((x) => esc(x.text)).join("<br>") || "Nothing yet. A strategy reaches this list after 28 days of forward record at Sharpe 1+ with a gain (sleeves), or 4 weeks with a gain and a tested-or-promising label (paper books)."}</span>`)}
       ${line("<b>Changed today</b>", `<span class="small soft">${(Dy.changes || []).map((c) => `${esc(c.sleeve)} ${num(c.from, 3)} → ${num(c.to, 3)}: ${esc(c.why)}`).join("<br>") || "No share changed today: every sleeve is still on its starting share until its record is long enough to count."}</span>`)}
       ${line("<b>ML allocator</b>", `<span class="small soft">${esc((Dy.ml || {}).status || "not run yet")}${(Dy.ml || {}).switch ? ` · ${esc(Dy.ml.switch)}` : ""}. In shadow until its own record earns it.</span>`)}</section>`;
-  return `${ladder}${organizer}${cherryPick}${perfLedger}${pillarsMap}<div class="row">${grandMainHeroHtml()}</div>
+  const activeTnRunner = s.testnet_runner || (D("/api/overview") || {}).active_testnet_runner || "stack_core";
+  return `${ladder}${w51}${organizer}${cherryPick}${perfLedger}${pillarsMap}<div class="row">${grandMainHeroHtml()}</div>
     <div class="pro-only">
-    <section class="card full"><h2>Every strategy, stack by stack <span class="aside">${src("Strategy records", sm.at, sm.cached)}</span></h2><span class="small soft">Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One to three weeks of forward data says very little: verdicts come at 12 or 26 weeks.</span></section>
+    <section class="card full"><h2>Every strategy, stack by stack <span class="aside">${src("Strategy records", sm.at, sm.cached)}</span></h2><span class="small soft">Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(activeTnRunner)}</b>. One to three weeks of forward data says very little: verdicts come at 12 or 26 weeks.</span></section>
     <div class="row"><section class="card wide"><h2>How APEX works <span class="aside small muted">the words used on this page</span></h2>${(s.overview || []).map((r) => line(`<b>${esc(r[0])}</b>`, `<span class="small soft">${esc(r[1])}</span>`)).join("") || '<div class="muted small">No glossary in this read.</div>'}</section>
       <section class="card"><h2>What the labels mean</h2>${Object.keys(TESTED).map((k) => line(testedPill(k), `<span class="small soft">${esc(TESTED[k][2])}</span>`)).join("")}</section></div>
     <div class="row"><section class="card wide"><h2>Stacks side by side <span class="aside small muted">they started on different days: compare the last 24 h, not the totals</span></h2>${tbl([
       { h: "Stack", f: (st) => `<b>${esc(st.name)}</b> ${st.testnet ? moneyPill("testnet") : ""}` }, { h: "Started", f: (st) => esc(st.started || "–") }, { h: "Since start", n: 1, f: (st) => pct(st.return) },
       { h: "Last 24 h", n: 1, f: (st) => pct(st.last_24h) }, { h: "Proven strategies", n: 1, f: (st) => `${st.fully_tested} of ${st.n}` }, { h: "Curve", f: (st) => spark(paperCurve(st.name)) }], (s.stacks || []).filter((st) => !["fund", "crypto_book"].includes(st.name)))}</section>
       <section class="card"><h2>Best forward records so far <span class="aside small muted">a ranking to watch, not a verdict</span></h2>${tbl([{ h: "Strategy", f: (r) => `<b>${esc(r.name)}</b><div class="small muted">${esc(r.kind)}</div>` }, { h: "Forward", f: (r) => fwdCell(r.forward) },
-        { h: "In the testnet stack", f: (r) => ((r.stacks || []).includes(s.testnet_runner) ? `${pill("yes", "ok")}${r.note ? `<div class="small muted">${esc(r.note)}</div>` : ""}` : `<span class="small muted">${esc(LEAD_WHY[r.name] || (r.kind === "Combined" ? "a combined variant: its parts are in the stack at other sizes" : "paper only"))}</span>`) }], top, { click: (r) => `data-strategy="${esc(r.name)}"` })}</section></div>
+        { h: "In the testnet stack", f: (r) => ((r.stacks || []).includes(activeTnRunner) ? `${pill("yes", "ok")}${r.note ? `<div class="small muted">${esc(r.note)}</div>` : ""}` : `<span class="small muted">${esc(LEAD_WHY[r.name] || (r.kind === "Combined" ? "a combined variant: its parts are in the stack at other sizes" : "paper only"))}</span>`) }], top, { click: (r) => `data-strategy="${esc(r.name)}"` })}</section></div>
     <div class="row">${dyn}</div>${stacks}
     <section class="card full"><h2>Research desk: the newest signals <span class="aside small muted">forward only, no orders · first formal look at 28 days</span></h2>
       <span class="small soft">Tradable books built from the order-flow, wallet, TWAP, learner and Kronos signals, and the raw signals ranked by their t statistic against the bar of ${esc(String((cells[0] || {}).bar || 3.9))}. A signal must clear the bar at its look and its book must hold up before it can join a stack.</span>
@@ -5167,8 +5176,8 @@ function stacksHtml() {
         { h: "Against the bar", f: (c) => (isNum(c.bar) ? (c.t >= c.bar ? pill("above, look at 28 days", "ok") : pill("below")) : pill("timing only")) }], cells, { empty: "No signals scored yet." })}
       <span class="small muted">${K.orb ? `xyz opening range: ${K.orb.days} day scored, longs ${num(K.orb.long_bp, 0)} bp over ${K.orb.long_trades} trades, shorts ${num(K.orb.short_bp, 0)} bp over ${K.orb.short_trades}. ` : ""}${K.kronos ? `Kronos price model: on since ${esc(K.kronos.since)}, ${K.kronos.days} days of forecasts, scored in the forward desk as k4 and k24.` : ""}</span></section>
     <section class="card full"><h2>Scored on paper, in no stack <span class="aside small muted">${(s.forward_only || []).length} books: no orders, scored daily so their record builds before any of them is given money</span></h2>${partRows(s.forward_only)}</section>
-    <section class="card full"><details><summary><b>Retired: tested and dropped (${(s.retired || []).length})</b></summary>${partRows(s.retired)}</details></section>
-    </div>`;
+    </div>
+    <section class="card full" data-v23-1-retired-details="1"><details><summary><b>Retired: tested and dropped (${(s.retired || []).length})</b></summary>${partRows(s.retired)}</details></section>`;
 }
 
 /* ---- Strategies › Research and registry: the classic Research page (registry, cluster verdicts, studies, ledgers) plus the idea mill */
@@ -5698,8 +5707,11 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–49 v23.0.0 Live All-Desks Tracking, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder, Profit Waterfall & Pre-Account Connector
+  // Wave 27–51 v23.1.0 Live All-Desks Tracking, 7 Live Rails, 20/20 Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
   out.push({ mnemonic: "FRONTIERS", label: "F01–F08 Causal Frontiers & Real-Lake Certification Truth Table", hint: "FRONTIERS · F01–F08", go: "#/risk/limits", focusSel: '[data-v23-frontiers-truth="1"]' });
+  out.push({ mnemonic: "LIVERAILS", label: "7-Venue Live-Rail Readiness Matrix (74/74 Active -> 7 Disarmed Rails · 31 Retired Locked)", hint: "LIVERAILS · 7 RAILS", go: "#/strategies/stacks", focusSel: '[data-v23-1-live-rail-matrix="1"]' });
+  out.push({ mnemonic: "LAKE20", label: "20/20 Data Lake 100% Utilization Suite (Wave 50-5 · 9 Causal Pillar Books)", hint: "LAKE20 · 20/20", go: "#/home/neural", focusSel: '[data-v23-1-lake-20="1"]' });
+  out.push({ mnemonic: "FWDBOOKS", label: "86/86 Active Forward Books Universal Ledger (0 Missing · Anomaly-Guarded)", hint: "FWDBOOKS · 86/86", go: "#/strategies/stacks", focusSel: '[data-v23-1-fwd-books="1"]' });
   out.push({ mnemonic: "RATEMAP", label: "Live R1–R3 USD Rate Map & European Box Financing Benchmark", hint: "RATEMAP · R1–R3", go: "#/risk/limits", focusSel: '[data-md-rate-map="1"]' });
   if (!VIEWER && !isLicensed()) out.push({ mnemonic: "LADDER", label: "Max-Profit Turn-On Ladder (Rungs 0–4, 11/11 Zero-Cap First, Owner-Only)", hint: "LADDER · RUNGS 0–4", go: "#/strategies/stacks", focusSel: '[data-turn-on-ladder="1"]' });
   out.push({ mnemonic: "WATERFALL", label: "Unified 8-Component Profit Waterfall & Multi-Chain Gas-Floor Watchdog", hint: "WATERFALL · GAS FLOORS", go: "#/risk/warroom", focusSel: '[data-v23-profit-gas-card="1"]' });

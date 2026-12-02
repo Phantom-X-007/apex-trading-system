@@ -184,7 +184,7 @@ def test_constitutional_flags_schema_and_version() -> None:
     assert aud.LIVE_ORDER_CAPABLE is False
     assert aud.EXECUTION_MODE == "PAPER_SHADOW_ONLY"
     assert aud.SCHEMA == "apex.estate_verticals_gap_audit.v1"
-    assert aud.TARGET_CONTROL_CENTER_VERSION == "23.0.0"
+    assert aud.TARGET_CONTROL_CENTER_VERSION == "23.1.0"
     assert aud.ALL_COVERAGE_STATUSES == (
         "LIVE_CAPABLE_DISARMED", "COVERED_REAL_DATA_VERIFIED", "BUILT_BUT_UNDER_EXPLOITED",
         "PARTIAL_OFFLINE_ONLY", "MISSED_UNBUILT_OPPORTUNITY")
@@ -701,14 +701,15 @@ def test_strictly_read_only_and_never_opens_forbidden_or_data_files(tmp_path: Pa
     state_opened = sorted({o[len(state_prefix) + 1:] for o in norm if o.startswith(state_prefix)})
     # Wave 41-F: the 13 sealed Wave 40-41 snapshots are a second, explicit whitelist (read only to verify their seals); Wave 42-F adds
     # the 4 sealed Wave 42-B public recorder snapshots as a third (their data/recorders tapes are never opened, only stat'ed); Wave 46-C
-    # adds the 8 sealed Wave 43-46 snapshots as a fourth.
+    # adds the 8 sealed Wave 43-46 snapshots as a fourth; Wave 51 Capstone adds the 9 Wave 50 sealed pillar-book evidence files + 3 Wave 50-51 suites.
     whitelist = ([f for _k, f in aud._STATE_ARTIFACTS] + [f for _k, f, *_rest in aud._FRONTIER_ENGINE_SNAPSHOTS]
-                 + [f for _k, f, *_rest in aud._FRONTIER_RECORDER_SNAPSHOTS] + [f for _k, f, *_rest in aud._WAVE43_46_SNAPSHOTS])
+                 + [f for _k, f, *_rest in aud._FRONTIER_RECORDER_SNAPSHOTS] + [f for _k, f, *_rest in aud._WAVE43_46_SNAPSHOTS]
+                 + sorted(aud._WAVE50_PILLAR_BOOK_SCHEMAS.keys()) + [f for _k, f, *_rest in aud._WAVE50_51_SUITES])
     whitelisted_present = sorted(f for f in whitelist if (state / f).is_file())
     # The synthetic state has no performance ledger and no Wave 40-B frontier snapshot (that one is frontier, not pillar,
-    # evidence), so neither may be "opened"; it does carry the 4 Wave 42-B recorder evidence names (P04/P10/P11/P15) and the 8 Wave
-    # 43-46 evidence names (P02/P05/P08/P09/P12/P13/P14/P16).
-    assert len(whitelisted_present) == 8 + 12 + 4 + 8
+    # evidence), so neither may be "opened"; it carries the 4 Wave 42-B recorder evidence names (P04/P10/P11/P15), the 8 Wave
+    # 43-46 evidence names (P02/P05/P08/P09/P12/P13/P14/P16), and the 7 Wave 50 dataset pillar-book evidence files.
+    assert len(whitelisted_present) == 8 + 12 + 4 + 8 + 7
     assert state_opened == whitelisted_present, state_opened     # nothing but the whitelisted artifacts that exist
     repo_opened = [o for o in norm if not o.startswith((data_prefix, state_prefix))]
     assert repo_opened and all(o.endswith((".py", ".rs", ".mjs")) for o in repo_opened), "only source files may be read from the repo"
@@ -902,7 +903,7 @@ def test_cli_text_and_json(capsys: pytest.CaptureFixture[str], full_env: Dict[st
     assert aud.SCHEMA in out and "gap #1:" in out and "snapshot_sha256=" in out
     assert aud.main(["--json", "--now-ms", str(NOW_MS), "--data-dir", str(full_env["data"]), "--state-dir", str(full_env["state"])]) == 0
     snap = json.loads(capsys.readouterr().out)
-    assert snap["schema"] == aud.SCHEMA and snap["target_control_center_version"] == "23.0.0"
+    assert snap["schema"] == aud.SCHEMA and snap["target_control_center_version"] == "23.1.0"
     assert aud.verify_snapshot_integrity(snap) is True
     assert snap["data_lake"]["domains_present_count"] == 20
 
