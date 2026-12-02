@@ -298,7 +298,11 @@ def test_lept_bug1_xarb_strict_hedged_pair_no_triple_leg_no_same_side_and_exact_
     }), encoding="utf-8")
     b_leg = LEPT.run_live_edge_book_tick(leg_dir, edge_scan=scan, router_plan={"tickets": []}, live_marks=marks, fetch_live_prices=False, now_utc=t1)
     assert Decimal(b_leg["accrued_funding_usd"]) <= Decimal("10.98")
-    assert all(p["live_funding_ann_pct"] == pytest.approx(13.33, abs=0.02) for p in b_leg["open_positions"])
+    # W53: a 3-leg stack is not a delta-neutral pair: it accrues $0.00 (no 1/3 split) and every leg is flattened
+    assert Decimal(b_leg["accrued_funding_usd"]) == Decimal("0.00")
+    assert b_leg["open_positions"] == []
+    assert {c["exit_reason"] for c in b_leg["closed_trades"]} == {"XARB_STACKED_LEGS_3_FLATTENED"}
+    assert b_leg["exact_conservation_residual_usd"] == "0.00"
 
 
 def test_lept_bug2_missing_xarb_spread_zeros_funding_and_fires_convergence_exit(tmp_path: Path):

@@ -10,6 +10,12 @@ binance_carry  rank by Binance funding, trade here. The live feed for Binance fu
 
 Each run re-simulates from the cached prices, so nothing stored can drift and a missed day is filled in later. Paper only: this module
 places no orders of any kind.
+
+W53 truth fixes at the producer: refresh_pairs() requires canonical spot tokens by default (an explicit require_canonical_spot=False
+with the switch off is the only legacy path) and, whenever it does, refuses a pair whose refreshed spot/perp closes break the basis cap
+(a spliced or depegged spot leg). The hedged-carry verdicts quarantine single-day glitches: a delta-hedged carry book cannot move more
+than HEDGED_CARRY_MAX_ABS_DAILY_RET in one day, so such a record is POISONED_GLITCH_QUARANTINED, its compounded raw return is never
+reported as clean carry, and a CANDIDATE on it is held at COLLECTING.
 """
 from __future__ import annotations
 
@@ -76,6 +82,12 @@ ARCHIVED_NOISY_FULL_STACK_VARIANTS = frozenset({
     "full_stack_n", "full_stack_m", "full_stack_b", "full_stack_90", "full_stack_max", "stack_guard",
 })
 ROTATION_RESTATEMENT = "rotation_calm_restatement_seen_dates_NOT_EVIDENCE.parquet"
+# W53: a long-spot / short-perp hedged carry book has no single day beyond this; one that does is a data glitch, not carry
+HEDGED_CARRY_MAX_ABS_DAILY_RET = 0.10
+HEDGED_CARRY_SUSPECT_ABS_DAILY_RET = 0.05     # above this (and at most the max) a day is a suspect spike, excluded from the clean return
+DATA_INTEGRITY_CLEAN = "CLEAN"
+DATA_INTEGRITY_SUSPECT = "SUSPECT_SPIKES_FLAGGED"
+DATA_INTEGRITY_POISONED = "POISONED_GLITCH_QUARANTINED"
 
 
 def select_full_stack_variants(results: dict, *, canonical_only: bool = False) -> dict:
@@ -407,9 +419,29 @@ def canonical_spot_filter(
     return accepted, rejected, market
 
 
+def spot_series_break(frame: pd.DataFrame, since: pd.Timestamp, max_basis_abs: float) -> Optional[str]:
+    """Pure. Why a pair's spot leg cannot be trusted over the rows from `since`: a missing, non-finite or non-positive close, or a close
+    whose spot/perp basis exceeds max_basis_abs (a spliced instrument or a depeg: XMR1 at 0.5 against a 350 perp). None when every row holds."""
+    w = frame[frame.index >= since] if len(frame) else frame
+    for t, sp, pp in zip(w.index, w["spot"], w["perp"]):
+        try:
+            s, p = float(sp), float(pp)
+        except (TypeError, ValueError):
+            return f"unreadable close on {pd.Timestamp(t).date()}"
+        if not (math.isfinite(s) and math.isfinite(p)) or s <= 0 or p <= 0:
+            return f"missing or non-positive close on {pd.Timestamp(t).date()}"
+        if abs(s / p - 1.0) > max_basis_abs:
+            return f"spot/perp basis {s / p - 1.0:+.2%} on {pd.Timestamp(t).date()} breaks the {max_basis_abs:.0%} cap"
+    return None
+
+
 def refresh_pairs(now_ms: int, fetch: Callable, root: Path = LIVE / "pairs", *,
-                  require_canonical_spot: bool = False) -> Dict[str, pd.DataFrame]:
-    """The research files extended with recent days, so positions on the first forward day are what the rules would really hold."""
+                  require_canonical_spot: bool = True, rejected: Optional[Dict[str, str]] = None) -> Dict[str, pd.DataFrame]:
+    """The research files extended with recent days, so positions on the first forward day are what the rules would really hold.
+
+    W53: canonical spot is required by default (require_canonical_spot=False is honoured only while the CANONICAL_SPOT_ONLY switch is off).
+    When it is required, a pair whose refreshed spot/perp closes break the basis cap is not priced either. `rejected`, when given, is filled
+    with {perp: reason} for every pair refused here (identity, canonical filter or series break)."""
     from ..live import oms_switches as sw
     base = load_pairs(quiet=True)
     meta: dict = {}
@@ -424,17 +456,24 @@ def refresh_pairs(now_ms: int, fetch: Callable, root: Path = LIVE / "pairs", *,
     pair_map = {perp: PAIRS[perp] for perp in base if perp in PAIRS}
     spot_meta, spot_ctx = once({"type": "spotMetaAndAssetCtxs"})
     blocking, _ = verify_spot_pairs(pair_map, spot_meta, spot_ctx, root, now_ms)     # audit S10, any switch: a changed or unresolvable instrument is not priced
-    if sw.CANONICAL_SPOT_ONLY or require_canonical_spot:
-        accepted, _, market = canonical_spot_filter(pair_map, once, base)
+    canonical = bool(sw.CANONICAL_SPOT_ONLY or require_canonical_spot)
+    why: Dict[str, str] = {}
+    if canonical:
+        accepted, refused, market = canonical_spot_filter(pair_map, once, base)
         allowed = set(accepted)
+        why.update(refused)
     else:
         market = spot_markets(once)
         allowed = set(base)
+    for perp, reasons in blocking.items():
+        why[perp] = "; ".join(reasons)
     allowed -= set(blocking)
-    start = int((pd.Timestamp(now_ms, unit="ms") - pd.Timedelta(days=30)).timestamp() * 1000)
+    window = pd.Timestamp(now_ms, unit="ms") - pd.Timedelta(days=30)
+    start = int(window.timestamp() * 1000)
     out = {}
     for perp, old in base.items():
         if perp not in allowed:
+            why.setdefault(perp, "not a priced pair")
             continue
         tok = PAIRS[perp]
         sp = _merge(root / f"{tok}_spot.parquet", _candles(market[tok], start, now_ms, fetch))
@@ -445,7 +484,14 @@ def refresh_pairs(now_ms: int, fetch: Callable, root: Path = LIVE / "pairs", *,
         d = d[~d.index.duplicated(keep="last")].sort_index()
         f = pd.concat([old.attrs["funding"], fu])
         d.attrs["funding"] = f[~f.index.duplicated(keep="last")].sort_index()
+        if canonical:                                      # W53: identity continuity of the series that will be scored, not only of today's meta
+            broke = spot_series_break(d, window.floor("D"), float(sw.SPOT_MAX_BASIS_ABS))
+            if broke:
+                why[perp] = f"{tok}: {broke}"
+                continue
         out[perp] = d
+    if rejected is not None:
+        rejected.update({p: r for p, r in why.items() if p not in out})
     return out
 
 
@@ -617,13 +663,76 @@ def refresh_carry(now: pd.Timestamp, fetch: Callable, get: Callable = requests.g
 
 
 # ------------------------------------------------------------------------------------------------ verdicts
+def _as_daily_series(daily) -> pd.Series:
+    """A daily record as a float Series: a one-column (or `net`) DataFrame is reduced to that column, so every reduction below is a
+    scalar (float() on a one-element Series is deprecated in pandas and was the FutureWarning in _floor)."""
+    if isinstance(daily, pd.DataFrame):
+        daily = daily["net"] if "net" in daily.columns else daily.iloc[:, 0]
+    if not isinstance(daily, pd.Series):
+        daily = pd.Series(daily, dtype=float)
+    return pd.to_numeric(daily, errors="coerce").astype(float)
+
+
+def _day_label(t) -> str:
+    try:
+        return str(pd.Timestamp(t).date())
+    except (TypeError, ValueError):
+        return str(t)
+
+
+def hedged_carry_glitch_guard(daily) -> dict:
+    """Pure. Quarantines single-day glitches in a hedged-carry record. A day beyond HEDGED_CARRY_MAX_ABS_DAILY_RET makes the record
+    POISONED_GLITCH_QUARANTINED; a day beyond HEDGED_CARRY_SUSPECT_ABS_DAILY_RET (and within the max) is a suspect spike
+    (SUSPECT_SPIKES_FLAGGED when there is no poisoned day). Every flagged day is left out of clean_return_excluding_glitches; the stored
+    record itself is never changed."""
+    r = _as_daily_series(daily).dropna()
+    hard = r[r.abs() > HEDGED_CARRY_MAX_ABS_DAILY_RET]
+    soft = r[(r.abs() > HEDGED_CARRY_SUSPECT_ABS_DAILY_RET) & (r.abs() <= HEDGED_CARRY_MAX_ABS_DAILY_RET)]
+    clean = r[r.abs() <= HEDGED_CARRY_SUSPECT_ABS_DAILY_RET]
+    status = DATA_INTEGRITY_POISONED if len(hard) else (DATA_INTEGRITY_SUSPECT if len(soft) else DATA_INTEGRITY_CLEAN)
+    return {"data_integrity": status,
+            "flagged_glitch_days": [_day_label(t) for t in hard.index],
+            "flagged_suspect_days": [_day_label(t) for t in soft.index],
+            "flagged_day_returns": {_day_label(t): round(float(v), 6) for t, v in pd.concat([hard, soft]).sort_index().items()},
+            "clean_return_excluding_glitches": round(float((1 + clean).prod() - 1), 5) if len(clean) else 0.0,
+            "clean_days": int(len(clean)),
+            "glitch_max_abs_daily_ret": HEDGED_CARRY_MAX_ABS_DAILY_RET,
+            "glitch_suspect_abs_daily_ret": HEDGED_CARRY_SUSPECT_ABS_DAILY_RET}
+
+
+def _quarantine(out: dict, daily: pd.Series, hurdle: Optional[float] = None) -> dict:
+    """Attach the glitch guard to a hedged-carry verdict. A non-clean record reports its clean return as total_return (the raw compounded
+    figure is kept only as total_return_raw_unquarantined) and a CANDIDATE on it is held at COLLECTING. Never upgrades a verdict: the
+    registered rule's verdict stands, and `verdict_excluding_glitches` (the same rule on the clean days only) is advisory."""
+    g = hedged_carry_glitch_guard(daily)
+    out.update(g)
+    if g["data_integrity"] == DATA_INTEGRITY_CLEAN:
+        return out
+    r = _as_daily_series(daily).dropna()
+    adv = _floor(r[r.abs() <= HEDGED_CARRY_SUSPECT_ABS_DAILY_RET])
+    if hurdle is not None and adv["verdict"] == "CANDIDATE" and adv["ann_return"] < hurdle:
+        adv["verdict"] = "FAILED"
+    out["verdict_excluding_glitches"] = adv["verdict"]
+    out["total_return_raw_unquarantined"] = out["total_return"]
+    out["total_return"] = g["clean_return_excluding_glitches"]
+    out["ann_return"] = round((1 + g["clean_return_excluding_glitches"]) ** (365 / g["clean_days"]) - 1, 4) if g["clean_days"] else 0.0
+    out["integrity_note"] = (f"{len(g['flagged_glitch_days'])} glitch day(s) beyond {HEDGED_CARRY_MAX_ABS_DAILY_RET:.0%} and "
+                             f"{len(g['flagged_suspect_days'])} suspect day(s) beyond {HEDGED_CARRY_SUSPECT_ABS_DAILY_RET:.0%} quarantined; "
+                             "the compounded raw return is not carry evidence")
+    if out.get("verdict") == "CANDIDATE":
+        out["verdict"] = "COLLECTING"
+    return out
+
+
 def verdict_floor(daily: pd.Series) -> dict:
     """12 weeks, positive net return, and no book day worse than -1 %: the point is to see whether the yield and the hedge hold.
-    A CANDIDATE also needs apex/forward_bars.py's added bar (audit S07)."""
-    return forward_bars.gate(_floor(daily), daily)
+    A CANDIDATE also needs apex/forward_bars.py's added bar (audit S07). W53: single-day glitches are quarantined (hedged_carry_glitch_guard)."""
+    daily = _as_daily_series(daily)
+    return forward_bars.gate(_quarantine(_floor(daily), daily), daily)
 
 
 def _floor(daily: pd.Series) -> dict:
+    daily = _as_daily_series(daily)
     n = int(len(daily) // 7)
     total = float((1 + daily).prod() - 1) if len(daily) else 0.0
     worst = float(daily.min()) if len(daily) else 0.0
@@ -636,11 +745,13 @@ def _floor(daily: pd.Series) -> dict:
 
 
 def verdict_yield(daily: pd.Series) -> dict:
-    """12 weeks, annualised net return of at least the cash-like 4 %, and no book day worse than -1 %."""
+    """12 weeks, annualised net return of at least the cash-like 4 %, and no book day worse than -1 %.
+    W53: single-day glitches are quarantined (hedged_carry_glitch_guard): rotation_calm's +61.31 % is never clean carry evidence."""
+    daily = _as_daily_series(daily)
     out = _floor(daily)
     if out["verdict"] == "CANDIDATE" and out["ann_return"] < CASH_HURDLE:
         out["verdict"] = "FAILED"
-    return forward_bars.gate(out, daily)
+    return forward_bars.gate(_quarantine(out, daily, hurdle=CASH_HURDLE), daily)
 
 
 def verdict_carry(daily: pd.Series) -> dict:
@@ -1024,7 +1135,9 @@ def restate_rotation_calm(now: Optional[pd.Timestamp] = None, fetch: Optional[Ca
 
 def _run(state: Path, now: pd.Timestamp, fetch: Callable, get: Callable) -> dict:
     out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(START.date()), "capital": 0}
-    data = refresh_pairs(int(now.timestamp() * 1000), fetch)
+    refused: Dict[str, str] = {}
+    data = refresh_pairs(int(now.timestamp() * 1000), fetch, require_canonical_spot=True, rejected=refused)   # W53: canonical spot, always
+    out["spot_pairs_refused"] = dict(sorted(refused.items()))
     books = {"floor_carry": (fixed_with_margin(data, sorted(CORE))[0], verdict_floor), "hype_carry": (fixed_with_margin(data, ["HYPE"])[0], verdict_yield),
              "rotation_calm": (rotation_book(data, margin=True, max_rise=MAX_RISE, live=True)[0], verdict_yield)}
     for name, (r, verdict) in books.items():

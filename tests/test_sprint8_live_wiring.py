@@ -791,7 +791,8 @@ def test_s10_refresh_pairs_filters_non_canonical_and_depegged_spot_pairs(tmp_pat
         raise AssertionError(typ)
 
     now_ms = int(pd.Timestamp("2026-11-20 12:00").timestamp() * 1000)
-    out = hs.refresh_pairs(now_ms, fake_fetch, root=tmp_path / "pairs")
+    # W53: canonical spot is the default; the switch-off parity path is the explicit legacy opt-out only
+    out = hs.refresh_pairs(now_ms, fake_fetch, root=tmp_path / "pairs", require_canonical_spot=enabled)
     if enabled:
         assert set(out.keys()) == {"HYPE"}
         acc, rej, _ = hs.canonical_spot_filter({"HYPE": "HYPE", "XMR": "XMR1", "PURR": "PURR"}, fake_fetch, base)

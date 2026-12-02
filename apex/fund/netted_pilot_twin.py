@@ -12,6 +12,9 @@ What it runs (PAPER ONLY — OFF by default until `python -m apex.fund.paper_ide
     `hl_shadow.score_blend`), falling back to `state/fund/hl_shadow/full_stack_n_targets.json` if `stack_b_targets.json` is absent.
   - Isolated state in `state/hl_core_exec/netted_pilot_twin` and `state/fund/paper_ideas/netted_pilot_twin_*`; never touches `pilot_twin`,
     `state/mainnet`, keys, or live orders.
+  - Base equity (W53 truth fix): daily closes are measured against `pilot_twin.resolve_initial_equity` (persisted start equity, else the
+    earliest mark when cap_usd moved after the start), never today's cap_usd. Repair: `python -m apex.fund.pilot_twin --recompute-daily
+    --book netted_pilot_twin [--write]`.
 """
 from __future__ import annotations
 
@@ -82,6 +85,7 @@ def tick(now: Optional[pd.Timestamp] = None, ideas: Path = pi.STATE, state: Path
     tp = Path(targets) if targets is not None else targets_path()
     if not tp.exists():
         return {**start, "status": "waiting", "why": f"netted targets missing ({tp})"}
+    start = pt.persist_initial_equity(ideas, NAME, start, pt._lines(Path(ideas) / f"{NAME}_marks.jsonl"), cfg["cap_usd"])   # once; never moved
     with se.state_lock(wait_s=pt.LOCK_WAIT_S, path=state / ".lock"):
         venue = (make or pt.build)(state, now, cfg)
         released = release_trip(venue, state, ideas, now)
@@ -105,11 +109,16 @@ def tick(now: Optional[pd.Timestamp] = None, ideas: Path = pi.STATE, state: Path
         pt._append(Path(ideas) / f"{NAME}_trips.jsonl", {"at": now.isoformat(), "why": st["tripped"], "equity": round(eq, 2)})
         trips = pt._lines(Path(ideas) / f"{NAME}_trips.jsonl")
     marks = pt._lines(Path(ideas) / f"{NAME}_marks.jsonl")
-    days = pt.daily_closes(marks, first, float(cfg["cap_usd"]), now)
+    days = pt.daily_closes(marks, first, pt.resolve_initial_equity(marks, start, cfg["cap_usd"]), now)   # the book's own base, never today's cap
     stored = pi._store(ideas, NAME, days)
     return {**start, **pt.summarise(stored, marks, trips, first, now), "status": rec.get("status"), "released": released,
             "targets": tp.name, "gross": shape["gross"], "net": shape["net"], "legs_at_cap": shape["legs_at_cap"], "legs": shape["legs"]}
 
 
 if __name__ == "__main__":
+    import sys
+
+    argv = sys.argv[1:]
+    if "--recompute-daily" in argv:                          # the repair lives in pilot_twin; this book is the default here
+        raise SystemExit(pt.main(argv if "--book" in argv else argv + ["--book", NAME]))
     print(json.dumps(tick(), indent=1, default=str))

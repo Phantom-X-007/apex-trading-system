@@ -295,7 +295,8 @@ def _refresh(tmp_path, monkeypatch, enabled, spot_meta, sctx, calls):
             return [{"time": t, "fundingRate": "0.0001"}]
         raise AssertionError(body["type"])
     now = int(pd.Timestamp("2026-11-20 12:00").timestamp() * 1000)
-    return hs.refresh_pairs(now, fetch, root=tmp_path / "pairs")
+    # W53: canonical spot is the default; the switch-off parity path is the explicit legacy opt-out only
+    return hs.refresh_pairs(now, fetch, root=tmp_path / "pairs", require_canonical_spot=enabled)
 
 
 def _ctx_mid(**mid):
