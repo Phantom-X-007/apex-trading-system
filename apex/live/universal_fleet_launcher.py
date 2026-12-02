@@ -18,8 +18,9 @@ MODES
                             plus: the journal chain verifies, the rail has a handler, the intent id was never dispatched before,
                             expected slippage <= the intent's limit, and no opposite-side opening on the same rail and symbol
                             (Center Book: net internally instead of crossing on a venue, which risks a self-trade).
-                            Reduce-only intents skip the proof gate, cap consumption, slippage limit and cross check, but still
-                            need (a), (b), (c) and a configured cap: after a halt, reductions belong to the rails' FLATTEN.
+                            Reduce-only intents are never blocked by arming flags, halts, caps, proof gates, slippage limits,
+                            cross checks or journal write failures: only a duplicate intent id, missing handler or
+                            LIVE_LOCKED_RAILS stops them, and they route to handler.reduce(order) when callable.
   No rail is live-locked (LIVE_LOCKED_RAILS is empty): by the owner directive of 2026-12-02 MT5_GOLD_FX_BRIDGE is eligible for real
   IC Markets money like the other six rails, and like them it dispatches only when the owner arms it (everything ships disarmed).
   MAINNET ONLY (TESTNET_ALLOWED is False; owner directive 2026-12-02: nothing is testnet apart from PAPER): an intent whose id, strategy
@@ -407,8 +408,10 @@ def _read_chain(path: Path) -> Dict[str, Any]:
     out: Dict[str, Any] = {"ok": True, "entries": 0, "tip": GENESIS, "first_bad_seq": None, "reason": None,
                            "_lines": [], "_dispatched": set()}
 
+    dispatched: Set[str] = set()
+
     def bad(seq: Optional[int], reason: str) -> Dict[str, Any]:
-        out.update(ok=False, first_bad_seq=seq, reason=reason, _lines=[], _dispatched=set())
+        out.update(ok=False, first_bad_seq=seq, reason=reason, _lines=[], _dispatched=set(dispatched))
         return out
 
     try:
@@ -436,11 +439,9 @@ def _read_chain(path: Path) -> Dict[str, Any]:
         return bad(None, "JOURNAL_UNREADABLE")
     if not raw:
         return bad(0, "EMPTY_OR_WIPED_JOURNAL")
-    if not raw.endswith(b"\n"):
-        return bad(raw.count(b"\n"), "TORN_OR_TRUNCATED_TAIL")
-    lines = [ln + b"\n" for ln in raw[:-1].split(b"\n")]
+    torn = not raw.endswith(b"\n")
+    lines = [ln + b"\n" for ln in raw.split(b"\n")[:-1]]
     prev = GENESIS
-    dispatched: Set[str] = set()
     for i, line in enumerate(lines):
         try:
             entry = json.loads(line.decode("ascii"), parse_float=_refuse_float, parse_constant=_refuse_constant)
@@ -462,6 +463,8 @@ def _read_chain(path: Path) -> Dict[str, Any]:
             if isinstance(iid, str):
                 dispatched.add(iid)
         prev = entry["hash"]
+    if torn:
+        return bad(len(lines), "TORN_OR_TRUNCATED_TAIL")
     out.update(entries=len(lines), tip=prev, _lines=lines, _dispatched=dispatched)
     return out
 
@@ -534,6 +537,7 @@ class FleetJournal:
 
     def _adopt(self, res: Dict[str, Any]) -> None:
         """Takes the chain read from disk, which must verify and extend the chain already seen. Otherwise marks the journal broken."""
+        self._dispatched.update(res.get("_dispatched", ()))
         if not res["ok"]:
             self.broken = f"{res['reason']}@{res['first_bad_seq']}"
             raise FleetJournalError("JOURNAL_CHAIN_BROKEN")
@@ -541,7 +545,7 @@ class FleetJournal:
         if disk[:len(self._lines)] != self._lines:
             self.broken = "JOURNAL_ROLLED_BACK" if len(disk) < len(self._lines) else "JOURNAL_DIVERGED"
             raise FleetJournalError("JOURNAL_CHAIN_BROKEN")
-        self._lines, self._tip, self._dispatched = list(disk), res["tip"], set(res["_dispatched"])
+        self._lines, self._tip = list(disk), res["tip"]
 
     def refresh(self, lock_timeout_s: Optional[int] = None) -> Optional[str]:
         """Best-effort sync for evaluation (None, or an error code). The authoritative duplicate check is inside append()."""
@@ -569,10 +573,17 @@ class FleetJournal:
         if not self._lock.acquire(timeout=timeout):
             raise FleetJournalError("JOURNAL_BUSY")
         try:
+            if require_new_intent is not None and require_new_intent in self._dispatched:
+                raise FleetJournalError("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED")
             if self.broken:
                 raise FleetJournalError("JOURNAL_CHAIN_BROKEN")
             with self._os_lock(deadline):
-                self._adopt(_read_chain(self.path))                 # another process may have appended since
+                try:
+                    self._adopt(_read_chain(self.path))             # another process may have appended since
+                except FleetJournalError:
+                    if require_new_intent is not None and require_new_intent in self._dispatched:
+                        raise FleetJournalError("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED") from None
+                    raise
                 if require_new_intent is not None and require_new_intent in self._dispatched:
                     raise FleetJournalError("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED")
                 if len(self._lines) >= MAX_JOURNAL_ENTRIES:
@@ -616,6 +627,7 @@ class UniversalFleetLauncher:
                 raise ValueError(f"cap for unknown rail {_clean(rail)}")
             self._caps[rail] = _strict_decimal(cap, f"cap[{rail}]", lo=Decimal(0), hi=MAX_NOTIONAL_USD)
         self._handlers: Dict[str, Any] = {}
+        self._fallback_dispatched: Set[str] = set()
         self._halt_latch = threading.Event()
         self._halt_reason: Optional[str] = None
         self._cycle_lock = threading.Lock()
@@ -736,23 +748,25 @@ class UniversalFleetLauncher:
             seen: Set[str] = set()
             decisions: List[Dict[str, Any]] = []
             for it in ordered:
-                reasons = list(fleet_reasons)
+                reasons = [] if it.reduce_only else list(fleet_reasons)
                 if it.intent_id in seen:
                     reasons.append("DUPLICATE_INTENT_ID_IN_BATCH")
-                elif self.journal.was_dispatched(it.intent_id):
+                elif self.journal.was_dispatched(it.intent_id) or it.intent_id in self._fallback_dispatched:
                     reasons.append("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED")
                 seen.add(it.intent_id)
-                if not self.venue_armed(it.rail_id):
-                    reasons.append("VENUE_NOT_ARMED")
                 if it.rail_id in LIVE_LOCKED_RAILS:
                     reasons.append(f"RAIL_LIVE_LOCKED:{LIVE_LOCKED_RAILS[it.rail_id]}")
                 handler = self._handlers.get(it.rail_id)
-                if handler is None or not callable(getattr(handler, "submit", None)):
+                has_fn = (callable(getattr(handler, "reduce", None)) or callable(getattr(handler, "submit", None))
+                          if it.reduce_only else callable(getattr(handler, "submit", None)))
+                if handler is None or not has_fn:
                     reasons.append("NO_RAIL_HANDLER")
-                cap = self._caps.get(it.rail_id)
-                if cap is None or cap <= 0:
-                    reasons.append("VENUE_CAP_NOT_SET")
                 if not it.reduce_only:
+                    if not self.venue_armed(it.rail_id):
+                        reasons.append("VENUE_NOT_ARMED")
+                    cap = self._caps.get(it.rail_id)
+                    if cap is None or cap <= 0:
+                        reasons.append("VENUE_CAP_NOT_SET")
                     if it.proof_gate_passed is not True:
                         reasons.append("PROOF_GATE_NOT_PASSED")
                     if it.expected_slippage_bps > it.max_slippage_bps:
@@ -808,38 +822,48 @@ class UniversalFleetLauncher:
         for it, d in zip(ordered, decisions):
             if d["status"] != "DISPATCH_PENDING":
                 continue
-            if stop is not None:
+            if stop is not None and not it.reduce_only:
                 self._block(d, [stop])
                 continue
-            halt = self._halt_check()                         # latch and GLOBAL_HALT, before the write-ahead record
-            if halt:
-                self._block(d, ["HALTED_BEFORE_WRITE_AHEAD", halt])
-                continue
+            if not it.reduce_only:
+                halt = self._halt_check()                         # latch and GLOBAL_HALT, before the write-ahead record
+                if halt:
+                    self._block(d, ["HALTED_BEFORE_WRITE_AHEAD", halt])
+                    continue
             order = {"rail_id": it.rail_id, "intent_id": it.intent_id, "client_id": it.client_id,
                      "strategy_id": it.strategy_id, "symbol": it.symbol, "side": it.side, "notional_usd": it.notional_usd,
                      "reduce_only": it.reduce_only, "max_slippage_bps": it.max_slippage_bps}
+            lock_s = JOURNAL_LOCK_TIMEOUT_S if it.reduce_only else JOURNAL_LOCK_WAIT_S
             try:
-                self.journal.append("LIVE_DISPATCH_INTENT", dict(order), ts, require_new_intent=it.intent_id)
+                self.journal.append("LIVE_DISPATCH_INTENT", dict(order), ts, lock_timeout_s=lock_s,
+                                    require_new_intent=it.intent_id)
             except FleetJournalError as exc:
                 if exc.code == "DUPLICATE_INTENT_ID_ALREADY_DISPATCHED":   # another process/instance got there first
                     self._block(d, [exc.code])
                     continue
-                stop = f"JOURNAL_WRITE_FAILED:{exc.code}"
                 journal_errors.append(exc.code)
-                self._block(d, [stop])
-                continue
-            halt = self._halt_check()                         # and again immediately before submit
+                if not it.reduce_only:
+                    stop = f"JOURNAL_WRITE_FAILED:{exc.code}"
+                    self._block(d, [stop])
+                    continue
+                d["write_ahead_error"] = exc.code
+                self._fallback_dispatched.add(it.intent_id)
+            halt = None if it.reduce_only else self._halt_check()          # and again immediately before submit
             if halt:
                 self._block(d, ["HALT_LATCHED_BEFORE_SUBMIT", halt])
                 result_status = "BLOCKED_HALT_BEFORE_SUBMIT"
             else:
                 try:
-                    ack = self._handlers[it.rail_id].submit(dict(order))
+                    handler = self._handlers[it.rail_id]
+                    reduce_fn = getattr(handler, "reduce", None) if it.reduce_only else None
+                    ack = reduce_fn(dict(order)) if callable(reduce_fn) else handler.submit(dict(order))
                     if isinstance(ack, Mapping) and ack.get("sent") is False:   # the handler refused it: nothing left (review P1-3)
                         detail = ack.get("detail") or ack.get("reasons") or []
                         why = [_clean(r, 120) for r in detail if isinstance(r, str)] if isinstance(detail, (list, tuple)) else []
                         self._block(d, ["BLOCKED_AT_HANDLER"] + why)
                         d["ack_type"] = type(ack).__name__
+                    elif isinstance(ack, Mapping) and ack.get("rail_outcome") == "SEND_UNCONFIRMED":
+                        d.update(status="DISPATCH_ERROR_UNCONFIRMED", error="SendUnconfirmed", ack_type=type(ack).__name__)
                     else:
                         d.update(status="DISPATCHED", ack_type=type(ack).__name__)
                 except Exception as exc:                       # outcome unknown: journaled, never resent (L2)
@@ -847,7 +871,7 @@ class UniversalFleetLauncher:
                 result_status = "BLOCKED_AT_HANDLER" if d["status"] == "BLOCKED" else d["status"]
             try:
                 self.journal.append("LIVE_DISPATCH_RESULT", {"intent_id": it.intent_id, "client_id": it.client_id,
-                                                             "status": result_status}, ts)
+                                                             "status": result_status}, ts, lock_timeout_s=lock_s)
             except FleetJournalError as exc:
                 journal_errors.append(exc.code)
 

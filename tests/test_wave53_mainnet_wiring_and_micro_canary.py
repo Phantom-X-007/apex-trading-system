@@ -1242,10 +1242,13 @@ def test_cli_probe_is_offline_by_default_and_exits_nonzero(tmp_path, capsys):
 
 
 def test_cli_emergency_halt_and_no_testnet_mode(tmp_path, capsys):
-    assert W.main(["--emergency-halt", "cli drill", "--state-dir", str(tmp_path / "cli")]) == 0
-    out = json.loads(capsys.readouterr().out)
+    assert W.main(["--emergency-halt", "cli drill", "--state-dir", str(tmp_path / "cli")]) == 2
+    cap = capsys.readouterr()
+    out = json.loads(cap.out)
     assert out["emergency_halt"]["halt_latched"] is True and (tmp_path / "cli" / F.GLOBAL_HALT_NAME).is_file()
     assert out["emergency_halt"]["unwired_rails"] == list(F.VENUE_RAILS)
+    assert out["emergency_halt"]["positions_reduced"] is False and "NO RAIL FLATTENED" in out["emergency_halt"]["flatten_warning"]
+    assert "NO RAIL FLATTENED" in cap.err
     for bad in (["--mode", "testnet"], ["--mode", "demo"]):
         with pytest.raises(SystemExit) as e:
             W.main(bad)

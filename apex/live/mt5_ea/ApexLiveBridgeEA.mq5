@@ -803,11 +803,13 @@ ulong EarliestDealOrderByComment(const string cmt)
    return best;
   }
 
-// volume of the trade deals of ONE order (DEAL_ORDER == order): a later stop-loss close carrying a rewritten copy of the
+// volume and VWAP of the trade deals of ONE order (DEAL_ORDER == order): a later stop-loss close carrying a rewritten copy of the
 // comment belongs to another order and is never added, so neither the volume nor the side can be inverted
 double DealsOfOrder(const ulong order, ApexAck &ack)
   {
    double vol = 0.0;
+   double notional = 0.0;
+   bool all_priced = true;
    int n = HistoryDealsTotal();
    for(int i = 0; i < n; i++)
      {
@@ -817,13 +819,25 @@ double DealsOfOrder(const ulong order, ApexAck &ack)
       ENUM_DEAL_TYPE t = (ENUM_DEAL_TYPE)HistoryDealGetInteger(d, DEAL_TYPE);
       if(t != DEAL_TYPE_BUY && t != DEAL_TYPE_SELL)
          continue;
-      vol += HistoryDealGetDouble(d, DEAL_VOLUME);
+      double deal_vol = HistoryDealGetDouble(d, DEAL_VOLUME);
+      double deal_px = HistoryDealGetDouble(d, DEAL_PRICE);
+      if(MathIsValidNumber(deal_vol) && deal_vol > 0.0)
+        {
+         vol += deal_vol;
+         if(MathIsValidNumber(deal_px) && deal_px > 0.0)
+            notional += deal_vol * deal_px;
+         else
+            all_priced = false;
+        }
       ack.deal = d;
       ack.position_ticket = (ulong)HistoryDealGetInteger(d, DEAL_POSITION_ID);
-      ack.price = HistoryDealGetDouble(d, DEAL_PRICE);
       ack.symbol = HistoryDealGetString(d, DEAL_SYMBOL);
       ack.side = t == DEAL_TYPE_BUY ? "BUY" : "SELL";
      }
+   if(vol > 0.0 && notional > 0.0 && all_priced)
+      ack.price = notional / vol;
+   else
+      ack.price = 0.0;
    return vol;
   }
 

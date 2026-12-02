@@ -810,14 +810,17 @@ def test_per_venue_cap_must_be_set_and_is_enforced(tmp_path):
         F.UniversalFleetLauncher(tmp_path / "bad2", venue_caps_usd={"NOT_A_RAIL": 1})
 
 
-def test_reduce_only_skips_proof_gate_and_cap_but_not_arming(tmp_path):
+def test_reduce_only_skips_proof_gate_cap_arming_and_halts(tmp_path):
     rail = "HL_UNIVERSAL_PERP_HIP3"
     fl, handlers = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(rail), caps={rail: "1"})
     rep = fl.run_cycle([intent(1, rail, notional="5000", proof=False, reduce_only=True, slip="900")])
     assert rep["decisions"][0]["status"] == "DISPATCHED" and handlers[rail].submitted[0]["reduce_only"] is True
     assert rep["live_capital_at_risk_usd"] == "0"
-    fl2, h2 = launcher(tmp_path / "off", mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(), caps={rail: "1"})
-    assert "VENUE_NOT_ARMED" in fl2.run_cycle([intent(1, rail, reduce_only=True)])["decisions"][0]["live_block_reasons"]
+    fl2, h2 = launcher(tmp_path / "off", mode=F.MODE_LIVE_OWNER_ARMED, env={}, caps={})
+    fl2.emergency_global_halt("drill")
+    rep2 = fl2.run_cycle([intent(1, rail, reduce_only=True)])
+    assert rep2["decisions"][0]["status"] == "DISPATCHED" and rep2["decisions"][0]["live_block_reasons"] == []
+    assert len(h2[rail].submitted) == 1 and h2[rail].submitted[0]["reduce_only"] is True
 
 
 def test_center_book_netting_and_same_rail_cross_block(tmp_path):

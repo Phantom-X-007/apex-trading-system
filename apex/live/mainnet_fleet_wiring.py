@@ -191,6 +191,7 @@ _CANCEL_SKIP_STATES = frozenset({"SEND_FAILED", "SIMULATION_FAILED"})
 # CEX pairs whose qty x price is a USD notional: linear, USDT- or USDC-quoted. "ETHBTC", "BTC-USD-SWAP" (inverse) and the like need
 # the owner's USD estimator (review P0-4).
 _CEX_USD_LINEAR_RE = re.compile(r"[A-Z0-9]{2,20}(?:USDT|USDC)|[A-Z0-9]{2,20}-(?:USDT|USDC)(?:-SWAP)?")
+_MT5_USD_QUOTED_RE = re.compile(r"[A-Z0-9]{3,16}USD")
 _CEX_VENUES = frozenset({"binance", "bybit", "okx"})
 _CLIENT_ID_RE = re.compile(r"0x[0-9a-f]{32}")
 _BUNDLE_ID_RE = re.compile(r"[0-9a-f]{64}")
@@ -579,9 +580,11 @@ class RailBinding:
             raise MainnetWiringError("TRANSPORT_ARM_ENV_UNKNOWN", self.rail_id)
 
 
-def _default_payload_notional(rail_id: str, payload: Any) -> Optional[Decimal]:
+def _default_payload_notional(rail_id: str, payload: Any, *, spec: Any = None) -> Optional[Decimal]:
     """Exact USD notional where the payload states it in USD: HL perps (USDC) qty x price, USDT / USDC-quoted linear CEX pairs
-    qty x price, prediction markets size x price (USDC / dollars). Anything else is None: the owner's estimator decides (P0-4)."""
+    qty x price, prediction markets size x price (USDC / dollars), and USD-quoted MT5 pairs volume x contract_size x price when
+    contract_size (on payload or spec) and price are supplied (owner risk-to-stop estimators still override via RailBinding for
+    MT5 micro-canary sizing). Anything else is None: the owner's estimator decides (P0-4)."""
     if not isinstance(payload, Mapping):
         return None
     if rail_id == "HL_UNIVERSAL_PERP_HIP3":
@@ -596,6 +599,24 @@ def _default_payload_notional(rail_id: str, payload: Any) -> Optional[Decimal]:
         return _EXACT.multiply(_money(payload.get("qty"), "qty"), _money(payload.get("price"), "price"))
     if rail_id == "PREDICTION_MARKETS_WEATHER":
         return _EXACT.multiply(_money(payload.get("size"), "size"), _money(payload.get("price"), "price"))
+    if rail_id == "MT5_GOLD_FX_BRIDGE":
+        symbol = payload.get("symbol")
+        if not isinstance(symbol, str) or not _MT5_USD_QUOTED_RE.fullmatch(symbol) or symbol[:-3] == "USD":
+            return None
+        spec_cs = getattr(spec, "contract_size", None) if spec is not None else None
+        pay_cs = payload.get("contract_size")
+        if spec_cs is not None and pay_cs is not None:
+            if _money(pay_cs, "contract_size") != _money(spec_cs, "contract_size"):
+                raise MainnetWiringError("CONTRACT_SIZE_MISMATCH", rail_id)
+        raw_cs = spec_cs if spec_cs is not None else pay_cs
+        if raw_cs is None or payload.get("price") is None or payload.get("volume") is None:
+            return None
+        vol = _money(payload.get("volume"), "volume")
+        cs = _money(raw_cs, "contract_size")
+        px = _money(payload.get("price"), "price")
+        if vol <= 0 or cs <= 0 or px <= 0:
+            return None
+        return _EXACT.multiply(_EXACT.multiply(vol, cs), px)
     return None
 
 
@@ -845,7 +866,11 @@ class MainnetRailHandler:
 
     def _payload_notional(self, payload: Any) -> Optional[Decimal]:
         fn = self.binding.payload_notional_usd
-        value = _default_payload_notional(self.rail_id, payload) if fn is None else fn(payload)
+        spec = None
+        if fn is None and self.rail_id == "MT5_GOLD_FX_BRIDGE" and isinstance(payload, Mapping):
+            specs = getattr(self.transport, "specs", None)
+            spec = specs.get(payload.get("symbol")) if isinstance(specs, Mapping) else None
+        value = _default_payload_notional(self.rail_id, payload, spec=spec) if fn is None else fn(payload)
         if value is None and fn is None:
             return None
         if type(value) is not Decimal or not _in_range(value) or value <= 0:
@@ -991,7 +1016,7 @@ class MainnetRailHandler:
                 reasons = self.opening_refusals(o["notional_usd"])
                 if reasons:
                     return self._record(o, OUTCOME_BLOCKED, reasons, sent=False, path="LAUNCHER")
-            rec = self._send(o, path="LAUNCHER")
+            rec = self._send(o, path="REDUCE_ONLY" if o["reduce_only"] else "LAUNCHER")
         if rec["rail_outcome"] == OUTCOME_UNCONFIRMED:
             raise SendUnconfirmed(rec["detail"][0] if rec["detail"] else OUTCOME_UNCONFIRMED)
         return dict(rec)
@@ -1001,7 +1026,10 @@ class MainnetRailHandler:
         if self.mode not in LIVE_MODES:
             raise PaperModeNeverSends("PAPER_SHADOW_NEVER_SENDS")
         with self._lock:
-            o = self._check_order(order)
+            try:
+                o = self._check_order(order)
+            except MainnetWiringError as exc:
+                return {"sent": False, "rail_outcome": OUTCOME_BLOCKED, "detail": [exc.code]}
             if not o["reduce_only"]:
                 raise MainnetWiringError("REDUCE_PATH_TAKES_REDUCE_ONLY_ONLY", self.rail_id)
             return self._send(o, path="REDUCE_ONLY")
@@ -1282,10 +1310,15 @@ class MainnetFleetRuntime:
                 "rail_detail": [], "payload_notional_usd": None}
 
     def _reduce(self, it: fleet.StrategyIntent, ts: str) -> Dict[str, Any]:
-        """W3: a reduction goes whatever the arming, caps or halts; only a proven earlier dispatch of the same id stops it."""
+        """W3: a reduction goes whatever the arming, caps or halts; only a proven earlier dispatch, LIVE_LOCKED_RAILS or unwired
+        rail stops it."""
+        if it.rail_id in fleet.LIVE_LOCKED_RAILS:
+            return self._blocked(it, [f"RAIL_LIVE_LOCKED:{fleet.LIVE_LOCKED_RAILS[it.rail_id]}"])
         h = self.handlers.get(it.rail_id)
         if h is None:
             return self._blocked(it, ["RAIL_NOT_WIRED"])
+        if self.launcher.journal.was_dispatched(it.intent_id) or it.intent_id in self.launcher._fallback_dispatched:
+            return self._blocked(it, ["DUPLICATE_INTENT_ID_ALREADY_DISPATCHED"])
         order = _order_of(it)
         write_ahead = "OK"
         try:
@@ -1295,6 +1328,7 @@ class MainnetFleetRuntime:
             if exc.code == "DUPLICATE_INTENT_ID_ALREADY_DISPATCHED":
                 return self._blocked(it, [exc.code])
             write_ahead = f"WRITE_AHEAD_FAILED:{exc.code}"
+            self.launcher._fallback_dispatched.add(it.intent_id)
         rec = h.reduce(order)
         try:
             self.launcher.journal.append("LIVE_DISPATCH_RESULT", {"intent_id": it.intent_id, "client_id": it.client_id,
@@ -1302,9 +1336,11 @@ class MainnetFleetRuntime:
                                          lock_timeout_s=fleet.JOURNAL_LOCK_TIMEOUT_S)
         except fleet.FleetJournalError:
             pass
+        status = ("DISPATCH_ERROR_UNCONFIRMED" if rec["rail_outcome"] == OUTCOME_UNCONFIRMED
+                  else ("DISPATCHED" if rec["sent"] else "BLOCKED"))
         return {"intent_id": it.intent_id, "rail_id": it.rail_id, "strategy_id": it.strategy_id, "symbol": it.symbol, "side": it.side,
                 "notional_usd": _dstr(it.notional_usd), "reduce_only": True, "client_id": it.client_id, "path": "REDUCE_ONLY",
-                "status": "DISPATCHED" if rec["sent"] else "BLOCKED", "live_block_reasons": [] if rec["sent"] else rec["detail"],
+                "status": status, "live_block_reasons": [] if rec["sent"] else rec["detail"],
                 "would_dispatch_live": rec["sent"], "rail_outcome": rec["rail_outcome"], "rail_detail": rec["detail"],
                 "payload_notional_usd": None, "write_ahead": write_ahead}
 
@@ -1326,10 +1362,30 @@ class MainnetFleetRuntime:
                 except Exception as e:
                     row["flatten"] = f"HANDLER_ERROR:{type(e).__name__}"
                 rep["rails"][rail] = row
-        rep["wired_rails"] = [r for r in fleet.VENUE_RAILS if r in self.handlers]
+        wired = [r for r in fleet.VENUE_RAILS if r in self.handlers]
+        rep["wired_rails"] = wired
         rep["unwired_rails"] = [r for r in fleet.VENUE_RAILS if r not in self.handlers]
         rep["flatten_reports"] = {r: h.last_flatten for r, h in self.handlers.items()}
         rep["runtime_mode"] = self.mode
+        rails_rep = rep.get("rails") if isinstance(rep.get("rails"), Mapping) else {}
+
+        def _rail_reduced(r: str) -> bool:
+            row = rails_rep.get(r)
+            fl_rep = rep["flatten_reports"].get(r)
+            if not (isinstance(row, Mapping) and row.get("flatten") == "DISPATCHED" and isinstance(fl_rep, Mapping)):
+                return False
+            if fl_rep.get("errors"):
+                return False
+            unwind = fl_rep.get("unwind", ())
+            return isinstance(unwind, (list, tuple)) and all(
+                isinstance(u, Mapping) and u.get("rail_outcome") == OUTCOME_ACCEPTED for u in unwind
+            )
+
+        reduced = self.mode in LIVE_MODES and bool(wired) and all(_rail_reduced(r) for r in wired)
+        rep["positions_reduced"] = reduced
+        if not reduced:
+            rep["flatten_warning"] = ("NO RAIL FLATTENED" if not wired or self.mode not in LIVE_MODES
+                                      else "NO RAIL FLATTENED: WIRED RAIL FLATTEN FAILED OR MISSING")
         return rep
 
     def status(self) -> Dict[str, Any]:
@@ -1369,12 +1425,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         halt_file = halt.get("global_halt_file") if isinstance(halt, Mapping) else None
         if not (isinstance(halt_file, Mapping) and halt_file.get("written") is True):
             code = 1                                      # the latch is in memory only: the owner must know (review P1-6)
+        elif not halt.get("positions_reduced"):
+            sys.stderr.write(f"WARNING: {halt.get('flatten_warning', 'NO RAIL FLATTENED')}\n")
+            code = 2                                      # GLOBAL_HALT written, but wired_rails empty or flatten failed
     if args.probe_mainnet_specs:
         probe = MainnetSpecProbe(StrictMainnetHttpClient(allow_network=bool(args.allow_network)),
                                  polymarket_token_ids=tuple(args.polymarket_token_id))
         report = probe.probe_all()
         out["probe"] = report.to_dict()
-        if not report.ok:
+        if not report.ok and code == 0:
             code = 1
     if args.status or (args.emergency_halt is None and not args.probe_mainnet_specs):
         out["status"] = MainnetFleetRuntime(args.state_dir, mode=mode).status()
