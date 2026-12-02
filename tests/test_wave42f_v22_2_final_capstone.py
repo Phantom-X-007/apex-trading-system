@@ -189,10 +189,10 @@ def recorded(capstone, tmp_path_factory: pytest.TempPathFactory) -> dict[str, An
 
 # ------------------------------------------------------------------------------------------ 1. lockstep version
 def test_lockstep_v22_2_0_across_version_shell_modules_banner_auditor_and_data():
-    # Wave 47's max-profit turn-on order owns the current lockstep bump (v23.0.0 / apex-shell-v23-0-0); the Wave 42-F refresh banner line is kept.
-    assert V.VERSION == "23.0.0" and V.SHELL == "apex-shell-v23-0-0"
+    # Wave 47's max-profit turn-on order owns the current lockstep bump (v23.0.0 / apex-shell-v23-0); the Wave 42-F refresh banner line is kept.
+    assert V.VERSION == "23.0.0" and V.SHELL == "apex-shell-v23-0"
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v23-0-0";' in sw and "apex-shell-v22-1" not in sw and "apex-shell-v22-2" not in sw
+    assert 'const SHELL = "apex-shell-v23-0";' in sw and "apex-shell-v22-1" not in sw and "apex-shell-v22-2" not in sw
     for name in ("intel_workbench.js", "edition_studio.js", "alert_triage.js"):
         assert 'const VERSION = "23.0.0";' in (V2 / name).read_text(encoding="utf-8"), name
     assert 'version: "23.0.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")

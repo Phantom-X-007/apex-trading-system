@@ -175,9 +175,9 @@ def manifest_base(capstone, tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 # ------------------------------------------------------------------------------------------ 1. lockstep version
 def test_lockstep_v22_3_0_across_version_shell_modules_banner_auditor_and_data():
-    assert V.VERSION == "23.0.0" and V.SHELL == "apex-shell-v23-0-0"
+    assert V.VERSION == "23.0.0" and V.SHELL == "apex-shell-v23-0"
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v23-0-0";' in sw and "apex-shell-v22-2" not in sw
+    assert 'const SHELL = "apex-shell-v23-0";' in sw and "apex-shell-v22-2" not in sw
     for name in ("intel_workbench.js", "edition_studio.js", "alert_triage.js"):
         assert 'const VERSION = "23.0.0";' in (V2 / name).read_text(encoding="utf-8"), name
     assert 'version: "23.0.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")

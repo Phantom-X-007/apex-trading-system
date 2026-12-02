@@ -604,7 +604,7 @@ def test_sanitizer_only_trusts_feed_backed_true_for_engine_rows():
 # ------------------------------------------------------------------ 8. Version sync, CSP 'self', JS syntax
 def test_version_shell_csp_self_security_audit_and_js_syntax():
     assert V.VERSION == "23.0.0"
-    assert V.SHELL == "apex-shell-v23-0-0"
+    assert V.SHELL == "apex-shell-v23-0"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
     assert 'const VERSION = "23.0.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
     assert f'version: "{V.VERSION}"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")

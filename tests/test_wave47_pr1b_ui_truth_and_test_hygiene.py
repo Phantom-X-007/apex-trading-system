@@ -9,7 +9,7 @@ Covers:
    cards and tables visibly render unambiguous ``SIMULATED`` badges + callout notice and never present modeled
    ``$k/d`` fixture sums (such as ``$20.5k/d``) as live realized yield; strict XSS escaping & CSP ``'self'``;
    owner-only vs viewer / APEX TERMINAL RBAC preserved untouched.
-3. Static asset cache-bust lockstep: ``VERSION = "23.0.0"`` / ``SHELL = "apex-shell-v23-0-0"`` across
+3. Static asset cache-bust lockstep: ``VERSION = "23.0.0"`` / ``SHELL = "apex-shell-v23-0"`` across
    ``version.py``, ``sw.js``, and v2 modules.
 4. Hermetic isolation proofs for the two previously-failing base-branch tests (``test_wave23`` ``_link_role`` RBAC
    and ``test_app.root`` / ``test_wave40k`` ``D.CACHE`` + ``arsenal_data`` cache isolation).
@@ -102,9 +102,9 @@ def test_zero_stale_labels_in_intel_workbench_and_warroom_producers():
 
 def test_v22_3_1_shell_cache_bust_lockstep_and_csp_self():
     assert V.VERSION == "23.0.0"
-    assert V.SHELL == "apex-shell-v23-0-0"
+    assert V.SHELL == "apex-shell-v23-0"
     sw = SW_JS.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v23-0-0";' in sw
+    assert 'const SHELL = "apex-shell-v23-0";' in sw
     for name in ("intel_workbench.js", "edition_studio.js", "alert_triage.js"):
         assert 'const VERSION = "23.0.0";' in (V2 / name).read_text(encoding="utf-8"), name
     assert 'version: "23.0.0",' in FV_JS.read_text(encoding="utf-8")

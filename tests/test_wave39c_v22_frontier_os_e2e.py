@@ -64,7 +64,7 @@ CHANGED_FILES = (
 # ------------------------------------------------------------------------------------------ 1. versions, assets, syntax
 def test_v22_version_lockstep_across_every_shell_module():
     assert V.VERSION == "23.0.0"
-    assert V.SHELL == "apex-shell-v23-0-0"
+    assert V.SHELL == "apex-shell-v23-0"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
     assert 'const VERSION = "23.0.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
     assert 'version: "23.0.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")

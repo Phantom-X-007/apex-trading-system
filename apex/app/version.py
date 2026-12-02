@@ -5,4 +5,4 @@ version bumps stay cleanly in Lane A without touching security-critical code.
 """
 
 VERSION = "23.0.0"
-SHELL = "apex-shell-v23-0-0"
+SHELL = "apex-shell-v23-0"

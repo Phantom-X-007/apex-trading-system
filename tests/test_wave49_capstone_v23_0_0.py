@@ -1,7 +1,7 @@
-"""Wave 49 Sequential Capstone Integrator (v23.0.0 / apex-shell-v23-0-0 — Pure Lane A) — Gate 8 Verification.
+"""Wave 49 Sequential Capstone Integrator (v23.0.0 / apex-shell-v23-0 — Pure Lane A) — Gate 8 Verification.
 
 Verifies offline (no network, no private key, zero live orders):
-  1. Lockstep v23.0.0 / apex-shell-v23-0-0 across version.py, sw.js, V2 assets, data.py, EVGA, and refresh_live_master_app.py,
+  1. Lockstep v23.0.0 / apex-shell-v23-0 across version.py, sw.js, V2 assets, data.py, EVGA, and refresh_live_master_app.py,
      plus `node --check` on sw.js and every V2 JS file.
   2. Eradication of residual stale strings (`676-module`, `v21.14`, `v21.16.0`, `138-Module`, `167+ Rows`) in `app.js`,
      preservation of all `data-v21-*` Playwright hooks, strict `esc()` discipline, and Wave 49 `Ctrl+K` mnemonics
@@ -144,9 +144,9 @@ def w49_frontier_state(tmp_path_factory: pytest.TempPathFactory) -> dict[str, An
 # ------------------------------------------------------------------------------------------ 1. Lockstep v23.0.0 & JS syntax
 def test_lockstep_v23_0_0_and_shell_across_every_hub_file():
     assert V.VERSION == "23.0.0"
-    assert V.SHELL == "apex-shell-v23-0-0"
+    assert V.SHELL == "apex-shell-v23-0"
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v23-0-0";' in sw
+    assert 'const SHELL = "apex-shell-v23-0";' in sw
     assert "apex-shell-v22-3-2" not in sw
     for name in ("intel_workbench.js", "edition_studio.js", "alert_triage.js"):
         txt = (V2 / name).read_text(encoding="utf-8")

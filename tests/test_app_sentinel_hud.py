@@ -773,7 +773,7 @@ def test_v2_hud_escapes_hostile_xss_payloads_with_zero_unsafe_tags_or_handlers(t
 
 def test_version_and_sw_shell_are_bumped_together():
     assert V.VERSION == "23.0.0"
-    assert V.SHELL == "apex-shell-v23-0-0"
+    assert V.SHELL == "apex-shell-v23-0"
     sw_txt = SW_JS.read_text(encoding="utf-8")
     assert f'const SHELL = "{V.SHELL}";' in sw_txt
     assert "intel_workbench" in sw_txt

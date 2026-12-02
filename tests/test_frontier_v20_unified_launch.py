@@ -227,7 +227,7 @@ def _seed_v20_state(base: Path) -> Path:
 # ------------------------------------------------------------------------------------------------ 1. Version & Shell
 def test_v20_version_shell_and_assets():
     assert V.VERSION == "23.0.0"
-    assert V.SHELL == "apex-shell-v23-0-0"
+    assert V.SHELL == "apex-shell-v23-0"
     assert ST._app_version() == S.VERSION      # the stream reports the version the server runs
     sw = SW_JS.read_text(encoding="utf-8")
     assert f'const SHELL = "{V.SHELL}";' in sw

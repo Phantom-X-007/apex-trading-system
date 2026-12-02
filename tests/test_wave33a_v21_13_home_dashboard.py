@@ -995,7 +995,7 @@ def test_playwright_desktop_and_mobile_zero_overflow_and_zero_console_errors():
 # ------------------------------------------------------------------ 4. Version, SW, CSP 'self', JS syntax & Security Audit
 def test_v21_13_version_sw_csp_self_js_syntax_and_security_audit():
     assert V.VERSION == "23.0.0"
-    assert V.SHELL == "apex-shell-v23-0-0"
+    assert V.SHELL == "apex-shell-v23-0"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
     assert 'const VERSION = "23.0.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
     assert 'version: "23.0.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")

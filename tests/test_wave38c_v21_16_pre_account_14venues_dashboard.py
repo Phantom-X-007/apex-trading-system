@@ -757,7 +757,7 @@ def test_playwright_v21_16_desktop_mobile_dual_meter_14venues_and_viewer_isolati
 # ------------------------------------------------------------------ 5. Version, SW, Mnemonics, CSP 'self' & Security Audit
 def test_v21_16_version_sw_mnemonics_csp_and_security_audit():
     assert V.VERSION == "23.0.0"
-    assert V.SHELL == "apex-shell-v23-0-0"
+    assert V.SHELL == "apex-shell-v23-0"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
     assert 'const VERSION = "23.0.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
     assert 'version: "23.0.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")

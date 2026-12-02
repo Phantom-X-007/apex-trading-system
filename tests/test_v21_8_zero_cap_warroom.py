@@ -331,7 +331,7 @@ def test_refresh_sample_cli_and_data_loader_roundtrip(tmp_path):
 # ------------------------------------------------------------------ 3. Version sync, CSP 'self', JS syntax
 def test_version_sync_csp_self_and_js_syntax():
     assert V.VERSION == "23.0.0"
-    assert V.SHELL == "apex-shell-v23-0-0"
+    assert V.SHELL == "apex-shell-v23-0"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
     assert 'const VERSION = "23.0.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
     assert 'version: "23.0.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
