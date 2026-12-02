@@ -10970,7 +10970,7 @@ def doc(name: str) -> dict:
 # the UI never hands this payload to the APEX TERMINAL edition, and nothing here carries a path, address, URL or secret.
 FRONTIER_ENGINES_V22_1_SCHEMA = "apex.frontier_engines_v22_1.v1"
 # The roll-up keeps its v22.1 key and schema (backward compatible); "version" is the Control Center release that built it.
-FRONTIER_ENGINES_V22_1_VERSION = "22.3.2"
+FRONTIER_ENGINES_V22_1_VERSION = "23.0.0"
 # (key, file, schema, wave, label, evidence class) in refresh-stage order (27..39).
 _FRONTIER_ENGINE_SNAPSHOTS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
     ("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1", "36-A",
@@ -11009,7 +11009,12 @@ def _fe_seal_ok(raw: dict) -> bool:
     claimed = raw.get("snapshot_sha256")
     if not isinstance(claimed, str) or not _HEX64_RE.fullmatch(claimed):
         return False
-    body = {k: v for k, v in raw.items() if k != "snapshot_sha256"}
+    skip = {"snapshot_sha256"}
+    if "content_sha256" in raw:
+        c_claimed = raw.get("content_sha256")
+        if isinstance(c_claimed, str) and _HEX64_RE.fullmatch(c_claimed) and hmac.compare_digest(c_claimed.lower(), claimed.lower()):
+            skip.add("content_sha256")
+    body = {k: v for k, v in raw.items() if k not in skip}
     for ascii_only in (True, False):
         try:
             digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=ascii_only,
@@ -11665,11 +11670,298 @@ def _build_wave43_46_snapshots(base: Path) -> dict:
     }
 
 
+# ------------------------------------------------------------------------------------------------ Wave 49 Capstone: v23.0.0 F01-F08 Suite, 11/11 Rust N-API & 11-Bot Kill Summary
+# Strictly read-only stdlib disk readers (zero apex.frontiers / apex.strategies / apex.options / apex.alpha imports
+# so scripts/fund_tick.py -> apex/app/data.py live reachability stays 100% clean).
+FRONTIERS_V2_SUITE_SCHEMA = "apex.frontiers.suite.v2"
+RUST_NAPI_TELEMETRY_SCHEMA = "apex.rust_napi_telemetry.v1"
+_NAPI_11_KERNEL_FILES: Tuple[Tuple[str, str, str], ...] = (
+    ("mev_bot", "mev_bot/v3/v3_local_sizer.mjs", "core_13"),
+    ("sui_mev_bot", "sui_mev_bot/deepbook_v3_prescreen.mjs", "core_13"),
+    ("sol_jito_bot", "sol_jito_bot/native_speed_kernels.mjs", "core_13"),
+    ("meme_jito_bot", "meme_jito_bot/native_shield_kernel.mjs", "core_13"),
+    ("stablecoin_depeg_bot", "stablecoin_depeg_bot/psm_depeg_scanner.mjs", "core_13"),
+    ("univ4_fluid_bot", "univ4_fluid_bot/univ4_fluid_runner.mjs", "core_13"),
+    ("oracle_rebase_bot", "oracle_rebase_bot/native_fleet_kernel.mjs", "fleet_kernels_1"),
+    ("keepers_evm", "keepers_evm/native_fleet_kernels.mjs", "fleet_kernels_1"),
+    ("evm_hidden_edges_bot", "evm_hidden_edges_bot/native_pga_kernel.mjs", "fleet_kernels_1"),
+    ("pga_gas_optimizer", "pga_gas_optimizer/native_pga_kernel.mjs", "fleet_kernels_1"),
+    ("hypercore_evm_arb", "hypercore_evm_arb/native_hypercore_kernel.mjs", "fleet_kernels_1"),
+)
+_FRONTIERS_V2_META: Dict[str, Tuple[str, str, str]] = {
+    "F01": ("Portfolio-Margin Cross-Venue Capital Efficiency", "P10", "OKX / Bybit / Deribit / HL"),
+    "F02": ("Intraday 1m/5m L2 Microstructure & Funding-Reset Micro-Edge", "P07", "Hyperliquid / Binance"),
+    "F03": ("KRW/USD Regulated Institutional Rail for Upbit Kimchi", "P15", "Upbit / Global Perps"),
+    "F04": ("CME-to-Crypto Perp Weekend Gap & Monday Basis Convergence", "P06", "CME / HL xyz"),
+    "F05": ("Pendle PT/YT Fixed-Rate & Implied-Yield Auto-Rotator", "P10", "Pendle / Hyperliquid"),
+    "F06": ("CEX Launchpool / Pre-Market Perp-to-Spot Convergence", "P05", "Binance / Hyperliquid"),
+    "F07": ("Deribit & IBIT Options Skew, Calendar & Gamma-Scalping", "P04", "Deribit / IBIT"),
+    "F08": ("L2 / Cross-Chain Bridge Imbalance & Intent-Solver Capture", "P09", "Across / CoW / UniswapX"),
+}
+
+
+def _fe_content_seal_ok(raw: dict) -> bool:
+    """Verify canonical SHA-256 over body without ``content_sha256`` equals ``content_sha256``."""
+    claimed = raw.get("content_sha256")
+    if not isinstance(claimed, str) or not _HEX64_RE.fullmatch(claimed):
+        return False
+    body = {k: v for k, v in raw.items() if k != "content_sha256"}
+    for ascii_only in (True, False):
+        try:
+            digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=ascii_only,
+                                               allow_nan=False).encode("utf-8")).hexdigest()
+        except (TypeError, ValueError):
+            continue
+        if hmac.compare_digest(digest, claimed.lower()):
+            return True
+    return False
+
+
+def _build_frontiers_v2_suite_summary(base: Path, fallback_frontiers: Optional[dict] = None) -> dict:
+    """Fail-closed viewer-safe summary of ``state/frontiers_v2_suite.json`` (``apex.frontiers.suite.v2``)."""
+    kind, parsed = _snapshot(base / "frontiers_v2_suite.json")
+    raw = parsed.raw if (kind == "ok" and parsed is not None) else None
+    if isinstance(raw, dict):
+        posture_ok = (
+            raw.get("schema") == FRONTIERS_V2_SUITE_SCHEMA
+            and raw.get("paper_shadow_only") is True
+            and raw.get("live_order_capable") is False
+            and raw.get("viewer_safe") is True
+            and raw.get("hard_lines_1_5_clean") is True
+        )
+        if not (posture_ok and _fe_content_seal_ok(raw) and _lpr_viewer_safe(raw)):
+            return {
+                "schema": FRONTIERS_V2_SUITE_SCHEMA, "version": FRONTIER_ENGINES_V22_1_VERSION,
+                "available": False, "status": "tampered", "paper_shadow_only": True, "live_order_capable": False,
+                "frontiers_total": 8, "frontiers_built": 0, "causal_proofs_passed": 0, "frontiers": [],
+            }
+        rows = []
+        for rec in (raw.get("frontiers") or [])[:8]:
+            if not isinstance(rec, dict):
+                continue
+            fid = _fe_tok(rec.get("frontier_id"))
+            if not fid:
+                continue
+            fid_u = fid.upper()
+            meta = _FRONTIERS_V2_META.get(fid_u, (fid_u, "P09", "Multi-Venue"))
+            honest = _fe_tok(rec.get("honest_status")) or "AWAITING_EXTERNAL_VENUE_DATA"
+            res = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+            real_cert = honest == "REAL_DATA_VERIFIED"
+            real_bt = honest in ("REAL_DATA_VERIFIED", "REAL_DATA_RECORDED_FAILURE")
+            rows.append({
+                "id": fid_u,
+                "frontier_id": fid_u,
+                "title": _fe_text(rec.get("title"), 140) or meta[0],
+                "pillar": _fe_tok(rec.get("pillar")) or meta[1],
+                "venue": _fe_text(rec.get("venue"), 80) or meta[2],
+                "built": True,
+                "causal_proof_passed": rec.get("causal_proof_passed") is True,
+                "real_data_backtested": real_bt,
+                "real_lake_certified": real_cert,
+                "honest_status": honest,
+                "edge_status": honest,
+                "oos_net_sharpe": _fe_num(res.get("oos_net_sharpe"), 2),
+                "dsr": _fe_num(res.get("dsr"), 3),
+                "pbo": _fe_num(res.get("pbo"), 3),
+                "blocker": _fe_text(rec.get("blocker") or rec.get("owner_prerequisite"), 140) or "Owner venue/account gate",
+            })
+        summ = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+        return {
+            "schema": FRONTIERS_V2_SUITE_SCHEMA,
+            "version": FRONTIER_ENGINES_V22_1_VERSION,
+            "available": len(rows) > 0,
+            "status": "verified",
+            "sha12": str(raw.get("content_sha256") or "")[:12].lower(),
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "frontiers_total": _fe_int(summ.get("frontiers_total")) or 8,
+            "frontiers_built": _fe_int(summ.get("frontiers_built")) or len(rows),
+            "causal_proofs_passed": _fe_int(summ.get("causal_proofs_passed")) or sum(1 for r in rows if r["causal_proof_passed"]),
+            "by_honest_status": _fe_map(summ.get("by_honest_status")),
+            "real_lake_certified_count": sum(1 for r in rows if r["real_lake_certified"]),
+            "frontiers": rows,
+        }
+    if isinstance(fallback_frontiers, dict) and fallback_frontiers.get("status") == "verified":
+        return {
+            "schema": FRONTIERS_V2_SUITE_SCHEMA,
+            "version": FRONTIER_ENGINES_V22_1_VERSION,
+            "available": bool(fallback_frontiers.get("frontiers")),
+            "status": "fallback_wave40b",
+            "sha12": fallback_frontiers.get("sha12"),
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "frontiers_total": fallback_frontiers.get("frontiers_total") or 8,
+            "frontiers_built": fallback_frontiers.get("frontiers_built") or 0,
+            "causal_proofs_passed": fallback_frontiers.get("causal_proofs_passed") or 0,
+            "real_lake_certified_count": fallback_frontiers.get("real_data_backtested_count") or 0,
+            "frontiers": list(fallback_frontiers.get("frontiers") or []),
+        }
+    return {
+        "schema": FRONTIERS_V2_SUITE_SCHEMA,
+        "version": FRONTIER_ENGINES_V22_1_VERSION,
+        "available": False,
+        "status": "not_built" if kind == "missing" else "tampered",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "frontiers_total": 8,
+        "frontiers_built": 0,
+        "causal_proofs_passed": 0,
+        "real_lake_certified_count": 0,
+        "frontiers": [],
+    }
+
+
+def _build_rust_napi_telemetry(base: Path, repo_root: Optional[Path] = None) -> dict:
+    """Fail-closed viewer-safe 11/11 zero-cap fleet Rust N-API telemetry digest."""
+    root = Path(repo_root) if repo_root is not None else ROOT
+    wired_bots = 0
+    core_13_wired = 0
+    fk1_wired = 0
+    for _bid, rel, grp in _NAPI_11_KERNEL_FILES:
+        try:
+            p = root / rel
+            if p.is_file() and not p.is_symlink():
+                wired_bots += 1
+                if grp == "core_13":
+                    core_13_wired += 1
+                else:
+                    fk1_wired += 1
+        except OSError:
+            continue
+
+    active_kernels: Optional[int] = None
+    total_kernels: int = 13
+    p50_us: Optional[float] = None
+    p95_us: Optional[float] = None
+    p99_us: Optional[float] = None
+    parity_verified: bool = False
+    per_bot_p50_us: Dict[str, float] = {}
+    data_origin = "local_verified"
+
+    # Optional benchmark snapshot written by deploy/benchmark_rust_napi_fleet.mjs --json
+    bkind, bparsed = _snapshot(base / "rust_napi_fleet_benchmark.json")
+    braw = bparsed.raw if (bkind == "ok" and bparsed is not None) else None
+    if isinstance(braw, dict) and braw.get("schema") == "apex.rust_napi_fleet_benchmark.v1" and _lpr_viewer_safe(braw):
+        bsum = braw.get("summary") if isinstance(braw.get("summary"), dict) else {}
+        parity_verified = bsum.get("mismatches_total") == 0 or braw.get("all_parity_ok") is True
+        for k_dst, k_src in (("p50", "p50_us"), ("p95", "p95_us"), ("p99", "p99_us")):
+            val = bsum.get(k_src) if k_src in bsum else braw.get(k_src)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) >= 0:
+                if k_dst == "p50":
+                    p50_us = round(float(val), 2)
+                elif k_dst == "p95":
+                    p95_us = round(float(val), 2)
+                else:
+                    p99_us = round(float(val), 2)
+        for row in (braw.get("bots") or braw.get("entries") or [])[:32]:
+            if not isinstance(row, dict):
+                continue
+            bid = _fe_tok(row.get("bot_id") or row.get("bot"))
+            lat = row.get("p50_us")
+            if bid and isinstance(lat, (int, float)) and not isinstance(lat, bool) and math.isfinite(float(lat)) and float(lat) >= 0:
+                per_bot_p50_us[bid] = round(float(lat), 2)
+
+    # Also read active_rust_kernels_count from fleet_live_audit.json when present
+    fkind, fparsed = _snapshot(base / "fleet_live_audit.json")
+    fraw = fparsed.raw if (fkind == "ok" and fparsed is not None) else None
+    if isinstance(fraw, dict):
+        rhp = fraw.get("rust_hot_path") if isinstance(fraw.get("rust_hot_path"), dict) else {}
+        ak = _fe_int(rhp.get("active_rust_kernels_count"))
+        tk = _fe_int(rhp.get("total_kernels_count"))
+        if ak is not None:
+            active_kernels = ak
+        if tk is not None and tk > 0:
+            total_kernels = tk
+
+    return {
+        "schema": RUST_NAPI_TELEMETRY_SCHEMA,
+        "version": FRONTIER_ENGINES_V22_1_VERSION,
+        "available": wired_bots > 0 or active_kernels is not None,
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "data_origin": data_origin,
+        "total_bots": len(_NAPI_11_KERNEL_FILES),
+        "wired_bots": wired_bots,
+        "core_13_bots": core_13_wired,
+        "fleet_kernels_1_bots": fk1_wired,
+        "all_11_wired": wired_bots == len(_NAPI_11_KERNEL_FILES),
+        "active_kernels": active_kernels,
+        "total_kernels": total_kernels,
+        "p50_us": p50_us,
+        "p95_us": p95_us,
+        "p99_us": p99_us,
+        "parity_verified": parity_verified,
+        "per_bot_p50_us": per_bot_p50_us,
+    }
+
+
+def _kill_status_zero_cap_brief(root_dir: Optional[Path] = None) -> dict:
+    """Viewer-safe 11/11 zero-cap fleet & unified kill-switch summary (zero hostnames, PIDs, or paths)."""
+    from . import kill_status as _ks
+
+    snap = _ks.snapshot(Path(root_dir) if root_dir is not None else ROOT)
+    zc = snap.get("zero_cap_bots") if isinstance(snap.get("zero_cap_bots"), dict) else {}
+    ce = snap.get("carry_exec") if isinstance(snap.get("carry_exec"), dict) else {}
+    uni = snap.get("unified") if isinstance(snap.get("unified"), dict) else {}
+    bots_clean = {}
+    for bid, row in (zc.get("bots") or {}).items():
+        if not isinstance(row, dict):
+            continue
+        bots_clean[str(bid)] = {
+            "bot_id": str(row.get("bot_id") or bid),
+            "label": _safe_telemetry_str(row.get("label") or bid, 80),
+            "family": _fe_tok(row.get("family")) or "standalone",
+            "host_profile": _fe_tok(row.get("host_profile")) or "tokyo",
+            "halt_active": bool(row.get("halt_active")),
+            "own_halt_active": bool(row.get("own_halt_active")),
+            "global_halt_propagated": bool(row.get("global_halt_propagated")),
+            "heartbeat_age_s": row.get("heartbeat_age_s") if isinstance(row.get("heartbeat_age_s"), (int, float)) else None,
+            "state": _fe_tok(row.get("state")) or "idle",
+            "fail_closed_unknown": bool(row.get("fail_closed_unknown")),
+        }
+    return {
+        "as_of_utc": snap.get("as_of_utc"),
+        "zero_cap_bots": {
+            "total": int(zc.get("total") or 11),
+            "halted_count": int(zc.get("halted_count") or 0),
+            "running_count": int(zc.get("running_count") or 0),
+            "stale_count": int(zc.get("stale_count") or 0),
+            "idle_count": int(zc.get("idle_count") or 0),
+            "unknown_count": int(zc.get("unknown_count") or 0),
+            "all_halted": bool(zc.get("all_halted")),
+            "global_halt_active": bool(zc.get("global_halt_active")),
+            "global_halt_at": zc.get("global_halt_at"),
+            "fail_closed_unknown": bool(zc.get("fail_closed_unknown")),
+            "severity": _fe_tok(zc.get("severity")) or "ok",
+            "summary": _safe_telemetry_str(zc.get("summary") or "", 180),
+            "bots": bots_clean,
+        },
+        "carry_exec": {
+            "state": _fe_tok(ce.get("state")) or "disarmed",
+            "armed": bool(ce.get("armed")),
+            "halt_active": bool(ce.get("halt_active")),
+            "flatten_active": bool(ce.get("flatten_active")),
+            "fail_closed_unknown": bool(ce.get("fail_closed_unknown")),
+            "severity": _fe_tok(ce.get("severity")) or "ok",
+        },
+        "unified": {
+            "schema": uni.get("schema") or "apex.kill_status.unified.v2",
+            "overall_severity": _fe_tok(uni.get("overall_severity")) or "ok",
+            "fail_closed_unknown": bool(uni.get("fail_closed_unknown")),
+            "global_halt_active": bool(uni.get("global_halt_active")),
+            "zero_cap_bots_total": int(uni.get("zero_cap_bots_total") or 11),
+            "zero_cap_bots_halted": int(uni.get("zero_cap_bots_halted") or 0),
+            "zero_cap_bots_unknown": int(uni.get("zero_cap_bots_unknown") or 0),
+        },
+    }
+
+
 def _frontier_rollup_files() -> Tuple[str, ...]:
-    """Every file the cached roll-up reads: the 13 Wave 40-41 engine snapshots, the 4 Wave 42-B recorder snapshots, then the 8
-    Wave 43-46 snapshots (Wave 46-C)."""
+    """Every file the cached roll-up reads: the 13 Wave 40-41 engine snapshots, the 4 Wave 42-B recorder snapshots, the 8
+    Wave 43-46 snapshots (Wave 46-C), and the Wave 49 F01-F08 suite + Rust N-API benchmark + fleet audit files."""
     return (tuple(spec[1] for spec in _FRONTIER_ENGINE_SNAPSHOTS) + tuple(spec[1] for spec in _LIVE_PUBLIC_RECORDERS)
-            + tuple(spec[1] for spec in _WAVE43_46_SNAPSHOTS))
+            + tuple(spec[1] for spec in _WAVE43_46_SNAPSHOTS)
+            + ("frontiers_v2_suite.json", "rust_napi_fleet_benchmark.json", "fleet_live_audit.json"))
 
 
 def _build_frontier_engines_summary(base: Path) -> dict:
@@ -11709,6 +12001,8 @@ def _build_frontier_engines_summary(base: Path) -> dict:
         "intafaced_mm_desk": mm,
         "live_public_recorders": _build_live_public_recorders(base),
         "wave43_46_snapshots": _build_wave43_46_snapshots(base),
+        "frontiers_v2_suite": _build_frontiers_v2_suite_summary(base, fallback_frontiers=frontiers),
+        "rust_napi_telemetry": _build_rust_napi_telemetry(base),
     }
 
 
@@ -11803,10 +12097,19 @@ def overview() -> dict:
     out.update(ops_telemetry(_overview=out))
     out["alert_triage"] = out["intel_workbench"]["alert_triage"]
     try:
-        out["frontier_engines_v22_1"] = frontier_wave40_41_engines_summary()
+        fe = frontier_wave40_41_engines_summary()
+        out["frontier_engines_v22_1"] = fe
+        out["missed_frontiers_f01_f08"] = fe.get("frontiers_v2_suite") or (fe.get("structural_edges") or {}).get("missed_frontiers") or {}
+        out["rust_napi_telemetry"] = fe.get("rust_napi_telemetry") or {}
     except Exception as e:  # noqa: BLE001 - the front page never fails on one roll-up
         out["frontier_engines_v22_1"] = {"schema": FRONTIER_ENGINES_V22_1_SCHEMA, "available": False,
                                          "error": _safe_telemetry_str(type(e).__name__)}
+        out["missed_frontiers_f01_f08"] = {"schema": FRONTIERS_V2_SUITE_SCHEMA, "available": False, "frontiers": []}
+        out["rust_napi_telemetry"] = {"schema": RUST_NAPI_TELEMETRY_SCHEMA, "available": False}
+    try:
+        out["kill_status"] = _kill_status_zero_cap_brief(ROOT)
+    except Exception:  # noqa: BLE001 - never fail overview on kill_status summary
+        out["kill_status"] = {"zero_cap_bots": {"total": 11, "halted_count": 0, "unknown_count": 0, "bots": {}}}
     return out
 
 

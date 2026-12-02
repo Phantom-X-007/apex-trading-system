@@ -682,11 +682,11 @@ const VIEWER_HIDDEN_TABS = {
 };
 const WORKSPACES = [
   { ws: "home", label: "Home", href: "#/home", icon: "home", q: "Capital & alpha command", group: "FUND PLATFORM", sections: ["home"] },
-  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v21.14 Neural Command, 13/13 Rust, 676 Estate & 15-Venue Matrix", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
+  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v23.0 Neural Command, 13/13 Rust, 11/11 Fleet, F01–F08 Frontiers & 15-Venue Matrix", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
   { ws: "trading", label: "Trading", href: "#/trade/positions", icon: "trade", q: "Live positions & performance", group: "FUND PLATFORM", sections: ["trade", "terminal", "markets", "coin"],
     primary: [["#/trade/positions", "Positions", "trade", "positions"], ["#/trade/performance", "Performance", "trade", "performance"], ["#/terminal", "Pro terminal", "terminal", null, true], ["#/markets/moving", "Markets", "markets", "moving", true]],
     lab: [["#/trade/closed", "Closed trades", "trade", "closed"], ["#/trade/models", "Model books", "trade", "models"], ["#/markets/arb", "Venue arbitrage", "markets", "arb"], ["#/markets/options", "Options", "markets", "options"], ["#/markets/outcomes", "Outcome markets", "markets", "outcomes"], ["#/markets/memes", "Memes", "markets", "memes"]] },
-  { ws: "strategies", label: "Strategies", href: "#/strategies/stacks", icon: "strategies", q: "676-module estate, 10 desks, Neural Meshes & live signals", group: "FUND PLATFORM", sections: ["strategies"] },
+  { ws: "strategies", label: "Strategies", href: "#/strategies/stacks", icon: "strategies", q: "Full module estate, 10 desks, Neural Meshes & live signals", group: "FUND PLATFORM", sections: ["strategies"] },
   { ws: "risk", label: "Risk", href: "#/risk/limits", icon: "risk", q: "Kill switches, limits & crisis proof", group: "FUND PLATFORM", sections: ["risk"] },
   { ws: "money", label: "Capital", href: "#/treasury/venues", viewerHref: "#/treasury/licensing", icon: "treasury", q: "Venues, go-live & investor room", group: "FUND PLATFORM", sections: ["treasury"] },
   { ws: "admin", label: "Admin", href: "#/admin", icon: "admin", q: "Internal operator console: licensees, MRR & audit", group: "INTERNAL OPS", ownerOnly: true, sections: ["admin"] },
@@ -1493,7 +1493,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v21.16.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`);
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v23.0.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`);
     }
     const A = acc();
     let acctSnap;
@@ -2237,9 +2237,14 @@ function ensureCardVisibleInLayout(cardKey) {
 
 function intelWorkbenchHtml(srcObj, metaObj) {
   if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderWorkbenchHtml !== "function") return "";
-  return window.ApexIntelWorkbench.renderWorkbenchHtml(srcObj, {
+  const ksLive = D("/api/kill_status");
+  const merged = srcObj && typeof srcObj === "object"
+    ? { ...srcObj, kill_status: ksLive || srcObj.kill_status }
+    : (ksLive ? { kill_status: ksLive } : {});
+  return window.ApexIntelWorkbench.renderWorkbenchHtml(merged, {
     meta: metaObj,
     themeId: UI.themeId || "apex-ember",
+    edition: UI.edition,
     filter: UI.intelFilter || "ALL",
     deskLayout: validDeskLayout(UI.deskLayout),
     zcTab: UI.zcTab || "all",
@@ -2531,6 +2536,20 @@ function killStatusHtml() {
   parts.push(line(isLive ? "Mainnet loop heartbeat" : "Testnet loop heartbeat", `${lpPill} <span class="small muted">${esc(ageTxt)}</span>`));
   if (hl.active) parts.push(line("HALT acknowledgement", `${hl.acknowledged ? pill("acknowledged", "ok") : hl.status === "unacknowledged_alarm" ? pill("UNACKNOWLEDGED >10m", "bad") : pill("pending", "warn")} <span class="small muted">${esc(hl.set_at || "")}</span>`));
   if (fl.active) parts.push(line("FLATTEN acknowledgement", `${fl.status === "flattened" ? pill("flattened", "ok") : (fl.status === "unacknowledged_alarm" || fl.status === "incomplete") ? pill(fl.status === "incomplete" ? "INCOMPLETE" : "UNACKNOWLEDGED >10m", "bad") : pill("pending", "warn")} <span class="small muted">${esc((fl.unclosed && fl.unclosed.length) ? "still open: " + fl.unclosed.join(", ") : (fl.set_at || ""))}</span>`));
+  const zc = ks.zero_cap_bots && typeof ks.zero_cap_bots === "object" ? ks.zero_cap_bots : null;
+  if (zc) {
+    const zcTot = isNum(zc.total) ? zc.total : 11;
+    const zcHalt = isNum(zc.halted_count) ? zc.halted_count : 0;
+    const zcUnk = isNum(zc.unknown_count) ? zc.unknown_count : 0;
+    const zcTone = zcUnk > 0 ? "bad" : (zc.global_halt_active ? "warn" : "ok");
+    const zcLbl = zc.global_halt_active ? `GLOBAL_HALT · ${zcHalt}/${zcTot} halted` : (zcUnk > 0 ? `${zcUnk}/${zcTot} UNKNOWN` : `${zcHalt}/${zcTot} halted · disarmed`);
+    parts.push(line("Zero-cap 11/11 fleet kill switch", `${pill(zcLbl, zcTone)} <span class="small muted">${esc(zc.summary || "")}</span>`));
+  }
+  const ce = ks.carry_exec && typeof ks.carry_exec === "object" ? ks.carry_exec : null;
+  if (ce && ce.state) {
+    const ceTone = ce.fail_closed_unknown ? "bad" : (ce.halt_active || ce.flatten_active ? "warn" : "ok");
+    parts.push(line("Carry executor kill path", `${pill(String(ce.state).toUpperCase(), ceTone)} <span class="small muted">${esc(ce.summary || "")}</span>`));
+  }
   const steps = Array.isArray(ks.emergency_runbook) ? ks.emergency_runbook : [];
   if (steps.length) {
     parts.push(`<details class="small"><summary><b>Emergency off-machine kill path (if PC or app is down)</b></summary><ol class="small muted">${steps.map((st) => `<li>${esc(st)}</li>`).join("")}</ol></details>`);
@@ -3533,6 +3552,9 @@ function warRoomHtml() {
   const goLiveHtml = hasWR && typeof window.ApexWarRoom.renderGoLiveMissionControl === "function"
     ? window.ApexWarRoom.renderGoLiveMissionControl(gl, { theme: UI.themeId })
     : `<section class="card full"><h2>Go-Live 10-Gate Mission Control</h2><div class="small muted">Verdict: ${esc(gl.verdict || "PENDING")}</div></section>`;
+  const profitGasHtml = hasWR && typeof window.ApexWarRoom.renderProfitWaterfallGasWatchdogHtml === "function"
+    ? window.ApexWarRoom.renderProfitWaterfallGasWatchdogHtml(wr, { theme: UI.themeId, edition: UI.edition })
+    : "";
 
   const tab = UI.wrTab || "radar";
   const orient = UI.wrOrient === "horizontal" ? "horizontal" : "vertical";
@@ -3633,6 +3655,7 @@ function warRoomHtml() {
           <small>${esc(secTxt)} · Owner Sign-Off Lock</small>
         </div>
       </section>
+      ${profitGasHtml}
     </div>
 
     <div class="wr-panel" data-wr-panel="council"${tab !== "council" ? " hidden" : ""}>
@@ -5068,10 +5091,28 @@ function turnOnLadderHtml() {
     </details>` : "";
   const off = [S.failing_oos_strategies_not_placed ? `${esc(String(S.failing_oos_strategies_not_placed))} scored strategies fail the out-of-sample bar` : "",
     S.auto_blocked_bleeders_not_placed ? `${esc(String(S.auto_blocked_bleeders_not_placed))} auto-blocked bleeder` : ""].filter(Boolean).join(" and ");
+  const rungs = Array.isArray(L.complete_trade_plan_rungs) ? L.complete_trade_plan_rungs : [];
+  const wfPlan = L.profit_waterfall && typeof L.profit_waterfall === "object" ? L.profit_waterfall : null;
+  const wfPriorities = wfPlan && Array.isArray(wfPlan.priorities) ? wfPlan.priorities : [];
+  const tradePlanHtml = (rungs.length || wfPriorities.length) ? `<details class="ladder-stage" data-ladder-rungs="1">
+      <summary><b>Complete Trade Plan (Rungs 0–4) &amp; Profit Waterfall</b> <span class="small muted">${esc(String(rungs.length))} rungs · 11/11 zero-cap fleet first · exact Decimal waterfall</span></summary>
+      ${rungs.length ? tbl([
+        { h: "Rung", f: (rg) => `<b>${esc(rg.rung_id)}</b><div class="small muted">${esc(rg.primary_region || "")}</div>` },
+        { h: "Band", f: (rg) => `<span class="mono">$${esc(rg.collateral_min_usd || "0.00")}–$${esc(rg.collateral_max_usd || "0.00")}</span><div class="small muted">${esc(words(rg.collateral_kind))}</div>` },
+        { h: "Active sleeves / bots", f: (rg) => `<span class="small">${esc((rg.bots_and_sleeves || []).join(", "))}</span>` },
+        { h: "Entry gate &amp; risk cap", f: (rg) => `<div class="small soft">${esc(rg.entry_gate || "")}</div><div class="small muted">${esc(rg.risk_cap || "")}</div>` },
+      ], rungs) : ""}
+      ${wfPriorities.length ? `<div class="small" style="margin-top:8px"><b>Profit Waterfall (Priority 1–4 · ${esc(wfPlan.net_surplus_allocation_sum_pct || "100.00")}% net surplus)</b></div>` + tbl([
+        { h: "P#", n: 1, f: (p) => esc(String(p.priority)) },
+        { h: "Priority", f: (p) => `<b>${esc(p.label)}</b>` },
+        { h: "Share", n: 1, f: (p) => (p.allocation_pct ? `<b>${esc(p.allocation_pct)}%</b>` : "2.00x floor") },
+        { h: "Deterministic rule", f: (p) => `<span class="small soft">${esc(p.rule)}</span>` },
+      ], wfPriorities) : ""}
+    </details>` : "";
   return `<section class="card full" data-turn-on-ladder="1">${head}
     <div class="small"><b>Realized live profit so far: ${L.realized_live_profit_usd != null ? `$${esc(L.realized_live_profit_usd)}` : "read the live ledger"}</b> <span class="soft">${esc(L.realized_live_profit_note || "")}</span></div>
     <div class="small soft" style="margin:4px 0 8px">${esc(L.owner_rule || "")} ${counts ? `Now: ${counts}.` : ""}${off ? ` Off the ladder: ${off}.` : ""}</div>
-    ${(L.stages || []).map(stage).join("")}${unmeasured}
+    ${(L.stages || []).map(stage).join("")}${tradePlanHtml}${unmeasured}
     <div class="small muted" style="margin-top:6px">Read from the verified launch manifest, the out-of-sample cherry-pick and the performance ledger; ${(Object.values(L.sources || {}).filter((x) => x && x.verified).length)} of 3 seals verified.</div>
   </section>`;
 }
@@ -5657,20 +5698,24 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27 PR 13 + Wave 30-D + Wave 33-A + Wave 33-E + Wave 35-D + Wave 38-C v21.16.0 Live All-Desks Tracking, Pre-Account Dual-Meter, 14-Venue Connector, Zero-Cap Go-Live, Cherry-Pick Charts, Perf Ledger, Resurrection Lab & 16-Pillar Gap Map
-  out.push({ mnemonic: "VENUES14", label: "v21.16 Universal 14-Venue Global Execution Connector + Drift/MT5 Hard Guards (Tier 1–3)", hint: "VENUES14 · 14 ACTIVE", go: "#/home/neural", focusSel: '[data-v21-16-multi-venue-connector="1"]' });
-  out.push({ mnemonic: "PREACCT", label: "v21.16 Dual-Meter Pre-Account Engineering Readiness vs Real Account Connection", hint: "PREACCT · 100% ENG", go: "#/home/neural", focusSel: '[data-v21-16-pre-account-banner="1"]' });
-  out.push({ mnemonic: "ZEROCAP", label: "v21.16 Zero-Collateral-First 3-Stage Go-Live Command (Stage 1 Atomic -> Stage 2 -> Stage 3 + Anti-Sabotage)", hint: "ZEROCAP · STAGE 1 FIRST", go: "#/home/neural", focusSel: '[data-v21-15-zero-cap-rollout="1"]' });
-  out.push({ mnemonic: "CHERRYPICK", label: "v21.16 Causal OOS Cherry-Picked Max-Profit Meta-Portfolio (P1–P6, Dual SVG Charts, +602bp Overlay & Top 25)", hint: "CHERRYPICK · OOS SVG", go: "#/home/neural", focusSel: '[data-v21-15-cherry-pick-chart="1"]' });
-  out.push({ mnemonic: "PERFLOG", label: "v21.16 Unified All-Strategies Performance Ledger (167+ Rows: Old, New, Retired, Paper & Meta + 10 Verticals)", hint: "PERFLOG · 167 ROWS", go: "#/strategies/stacks", focusSel: '[data-v21-15-perf-ledger="1"]' });
-  out.push({ mnemonic: "RESURRECT", label: "v21.16 23-Strategy Retired & Archived Resurrection Before-vs-After Lab", hint: "RESURRECT · 23 RETIRED", go: "#/strategies/arsenal", focusSel: '[data-v21-15-resurrection-lab="1"]' });
-  out.push({ mnemonic: "PILLARS", label: "v21.16 16-Pillar Estate, 20-Domain Data Lake & Top 8 Missed Legal Profit Frontiers", hint: "PILLARS · 16 / 8", go: "#/home/neural", focusSel: '[data-v21-15-pillars-gap="1"]' });
-  out.push({ mnemonic: "ORGANIZER", label: "v21.16 138-Module Strategy Organizer (10 Desks · 15 Venues · 9-Upgrade Coverage)", hint: "ORGANIZER · 138 MODS", go: "#/strategies/stacks", focusSel: '[data-v21-14-strategy-organizer="1"]' });
+  // Wave 27–49 v23.0.0 Live All-Desks Tracking, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder, Profit Waterfall & Pre-Account Connector
+  out.push({ mnemonic: "FRONTIERS", label: "F01–F08 Causal Frontiers & Real-Lake Certification Truth Table", hint: "FRONTIERS · F01–F08", go: "#/risk/limits", focusSel: '[data-v23-frontiers-truth="1"]' });
+  out.push({ mnemonic: "RATEMAP", label: "Live R1–R3 USD Rate Map & European Box Financing Benchmark", hint: "RATEMAP · R1–R3", go: "#/risk/limits", focusSel: '[data-md-rate-map="1"]' });
+  if (!VIEWER && !isLicensed()) out.push({ mnemonic: "LADDER", label: "Max-Profit Turn-On Ladder (Rungs 0–4, 11/11 Zero-Cap First, Owner-Only)", hint: "LADDER · RUNGS 0–4", go: "#/strategies/stacks", focusSel: '[data-turn-on-ladder="1"]' });
+  out.push({ mnemonic: "WATERFALL", label: "Unified 8-Component Profit Waterfall & Multi-Chain Gas-Floor Watchdog", hint: "WATERFALL · GAS FLOORS", go: "#/risk/warroom", focusSel: '[data-v23-profit-gas-card="1"]' });
+  out.push({ mnemonic: "VENUES14", label: "Universal 14-Venue Global Execution Connector + Drift/MT5 Hard Guards (Tier 1–3)", hint: "VENUES14 · 14 ACTIVE", go: "#/home/neural", focusSel: '[data-v21-16-multi-venue-connector="1"]' });
+  out.push({ mnemonic: "PREACCT", label: "Dual-Meter Pre-Account Engineering Readiness vs Real Account Connection", hint: "PREACCT · 100% ENG", go: "#/home/neural", focusSel: '[data-v21-16-pre-account-banner="1"]' });
+  out.push({ mnemonic: "ZEROCAP", label: "Zero-Collateral-First 3-Stage Go-Live Command (Stage 1 Atomic -> Stage 2 -> Stage 3 + Anti-Sabotage)", hint: "ZEROCAP · STAGE 1 FIRST", go: "#/home/neural", focusSel: '[data-v21-15-zero-cap-rollout="1"]' });
+  out.push({ mnemonic: "CHERRYPICK", label: "Causal OOS Cherry-Picked Max-Profit Meta-Portfolio (P1–P6, Dual SVG Charts, +602bp Overlay & Top 25)", hint: "CHERRYPICK · OOS SVG", go: "#/home/neural", focusSel: '[data-v21-15-cherry-pick-chart="1"]' });
+  out.push({ mnemonic: "PERFLOG", label: "Unified All-Strategies Performance Ledger (Old, New, Retired, Paper & Meta + 10 Verticals)", hint: "PERFLOG · LEDGER", go: "#/strategies/stacks", focusSel: '[data-v21-15-perf-ledger="1"]' });
+  out.push({ mnemonic: "RESURRECT", label: "23-Strategy Retired & Archived Resurrection Before-vs-After Lab", hint: "RESURRECT · 23 RETIRED", go: "#/strategies/arsenal", focusSel: '[data-v21-15-resurrection-lab="1"]' });
+  out.push({ mnemonic: "PILLARS", label: "16-Pillar Estate, 20-Domain Data Lake & F01–F08 Legal Profit Frontiers", hint: "PILLARS · 16 / 8", go: "#/home/neural", focusSel: '[data-v21-15-pillars-gap="1"]' });
+  out.push({ mnemonic: "ORGANIZER", label: "Universal Strategy Organizer (10 Desks · 15 Venues · 9-Upgrade Coverage)", hint: "ORGANIZER · REGISTRY", go: "#/strategies/stacks", focusSel: '[data-v21-14-strategy-organizer="1"]' });
   out.push({ mnemonic: "COUPLINGS", label: "All 15 Cross-Desk Couplings (§8/§14), Vetoes & carry_sameday Phase-A Gate", hint: "COUPLINGS · 15 RULES", go: "#/home/neural", focusSel: '[data-lt-couplings="1"]' });
-  out.push({ mnemonic: "FLEET11", label: "11-Bot Disarmed Fleet, 18/18 Sealed MEV Lock & 13/13 Rust Hot-Path Audit", hint: "FLEET11 · 18/18 LOCK", go: "#/home/neural", focusSel: '[data-lt-fleet="1"]' });
+  out.push({ mnemonic: "FLEET11", label: "11/11 Zero-Cap Bot Fleet, 18/18 Sealed MEV Lock & Rust N-API µs Telemetry", hint: "FLEET11 · 11/11 BOTS", go: "#/risk/limits", focusSel: '[data-v23-fleet-rust-panel="1"], [data-lt-fleet="1"]' });
   out.push({ mnemonic: "KIMCHI", label: "Live Venue Recorders (Upbit KRW Kimchi, HL USDT0/USDC Peg, 2026-12-09 Countdown)", hint: "KIMCHI · VENUES", go: "#/home/neural", focusSel: '[data-lt-venues="1"]' });
-  out.push({ mnemonic: "NEURAL", label: "v21.16 Neural Command: 5 Cross-Domain Meshes, Master Fund A/B & Unified Radar", hint: "NEURAL · 5 MESHES", go: "#/home/neural", focusSel: '[data-lt-neural="1"]' });
-  out.push({ mnemonic: "ESTATE", label: "676-Module AST Estate Catalog & Live 24 Paper Books Explorer", hint: "ESTATE · 676 / 24", go: "#/home/neural", focusSel: '[data-lt-estate="1"]' });
+  out.push({ mnemonic: "NEURAL", label: "Neural Command: 5 Cross-Domain Meshes, Master Fund A/B & Unified Radar", hint: "NEURAL · 5 MESHES", go: "#/home/neural", focusSel: '[data-lt-neural="1"]' });
+  out.push({ mnemonic: "ESTATE", label: "Full AST Estate Catalog & Live Paper Books Explorer", hint: "ESTATE · CATALOG", go: "#/home/neural", focusSel: '[data-lt-estate="1"]' });
   out.push({ mnemonic: "SECRETS", label: "Wave 31 Secrets of the Secret Cockpit (BOCPD, Center Book, VPIN, BAM/OFA, Alpha-Genesis, +602bp Collateral)", hint: "SECRETS · WAVE 31", go: "#/home/neural", focusSel: '[data-lt-secrets="1"]' });
   out.push({ mnemonic: "PODS", label: "Wave 32-A Autonomous STANDALONE vs STACKED_FEDERATED Pod Composer (6 Presets)", hint: "PODS · WAVE 32-A", go: "#/home/neural", focusSel: '[data-lt-pods="1"]' });
   out.push({ mnemonic: "EXCHANGES", label: "Wave 32-B 15-Venue Global Matrix, 12 Legal Loopholes & 3-Phase Co-Location Blueprint", hint: "EXCHANGES · 15 VENUES", go: "#/home/neural", focusSel: '[data-lt-exchanges="1"]' });
@@ -6521,6 +6566,34 @@ document.addEventListener("click", (e) => {
   if (e.target.closest("#drawer-close") || e.target.closest("#scrim")) { closeDrawer(); return; }
   if (e.target.closest("#btn-cmdk")) { cmdOpen(); return; }
   if (e.target.closest("#btn-help")) { openHelp(); return; }
+  const v23Exp = e.target.closest("[data-v23-export]");
+  if (v23Exp) {
+    e.preventDefault();
+    const kind = String(v23Exp.dataset.v23Export || "").trim().toLowerCase();
+    const [panel, fmt] = kind.split("-");
+    let exp = null;
+    if (panel === "waterfall" && window.ApexWarRoom) {
+      const wr = D("/api/war-room") || {};
+      const content = fmt === "csv" ? window.ApexWarRoom.exportProfitWaterfallCsv(wr) : window.ApexWarRoom.exportProfitWaterfallJson(wr);
+      exp = { filename: `apex_profit_waterfall.${fmt === "csv" ? "csv" : "json"}`, mime: fmt === "csv" ? "text/csv;charset=utf-8" : "application/json;charset=utf-8", content };
+    } else if (window.ApexIntelWorkbench && typeof window.ApexIntelWorkbench.exportPanelData === "function") {
+      const ov = D("/api/overview") || {};
+      const ks = D("/api/kill_status");
+      exp = window.ApexIntelWorkbench.exportPanelData(panel, ks ? { ...ov, kill_status: ks } : ov, fmt || "json");
+    }
+    if (exp && typeof exp.content === "string" && typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      const blob = new Blob([exp.content], { type: exp.mime || "application/octet-stream" });
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = exp.filename || "apex_export.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => { try { URL.revokeObjectURL(href); } catch (_) { } }, 1000);
+    }
+    return;
+  }
   const li = e.target.closest("#cmdk-list li[data-i]");
   if (li) { cmdRun(CMD.items[+li.dataset.i]); return; }
 });

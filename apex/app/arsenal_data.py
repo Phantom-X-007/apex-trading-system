@@ -4071,6 +4071,93 @@ def _load_grand_main_stack_payload(root_path: Path) -> Dict[str, Any]:
         return empty
 
 
+_WAVE49_FRONTIER_FILES: Tuple[Tuple[str, str], ...] = (
+    ("F01", "apex/frontiers/f01_portfolio_margin.py"),
+    ("F02", "apex/frontiers/f02_microstructure_l2.py"),
+    ("F03", "apex/frontiers/f03_kimchi_arb.py"),
+    ("F04", "apex/frontiers/f04_cme_weekend_gap.py"),
+    ("F05", "apex/frontiers/f05_pendle_yield_rotator.py"),
+    ("F06", "apex/frontiers/f06_launchpool_premarket.py"),
+    ("F07", "apex/frontiers/f07_options_skew_gex.py"),
+    ("F08", "apex/frontiers/f08_bridge_intent_solver.py"),
+)
+
+
+def _load_wave49_frontiers_suite_payload(root: Path) -> Dict[str, Any]:
+    """Lazy-loaded, mtime-cached, fail-closed Wave 49 F01-F08 Frontiers v2 Suite & on-disk module check."""
+    suite_p = root / "state" / "frontiers_v2_suite.json"
+    mod_flags: List[Tuple[str, bool]] = []
+    for fid, rel in _WAVE49_FRONTIER_FILES:
+        p = root / rel
+        ok = False
+        try:
+            ok = p.is_file() and not p.is_symlink()
+        except OSError:
+            ok = False
+        mod_flags.append((fid, ok))
+    mods_verified = sum(1 for _fid, ok in mod_flags if ok)
+
+    sig = (_path_stat_sig(suite_p),)
+    ckey = ("wave49_frontiers_v2_suite", str(root))
+    full_sig = (sig, tuple(mod_flags))
+    with _BRIDGE_LOCK:
+        hit = _DISK_SUMMARY_CACHE.get(ckey)
+        if hit is not None and hit[0] == full_sig:
+            return copy.deepcopy(hit[1])
+
+    out: Dict[str, Any] = {
+        "schema": "apex.frontiers.suite.v2",
+        "available": False,
+        "status": "not_built",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "modules_total": len(_WAVE49_FRONTIER_FILES),
+        "modules_verified_on_disk": mods_verified,
+        "frontiers_total": 8,
+        "frontiers_built": 0,
+        "causal_proofs_passed": 0,
+        "by_honest_status": {},
+        "frontiers": [],
+        "content_sha256": None,
+    }
+    if sig[0] is not None and suite_p.is_file() and not suite_p.is_symlink():
+        try:
+            raw = json.loads(
+                suite_p.read_text(encoding="utf-8"),
+                parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
+            )
+            suite_mod = importlib.import_module("apex.frontiers.suite")
+            verify_fn = getattr(suite_mod, "verify_frontiers_v2_suite_snapshot", None)
+            if isinstance(raw, Mapping) and callable(verify_fn) and verify_fn(raw) is True:
+                summ = raw.get("summary") if isinstance(raw.get("summary"), Mapping) else {}
+                rows = []
+                for rec in (raw.get("frontiers") or [])[:8]:
+                    if not isinstance(rec, Mapping):
+                        continue
+                    rows.append({
+                        "frontier_id": str(rec.get("frontier_id") or ""),
+                        "causal_proof_passed": rec.get("causal_proof_passed") is True,
+                        "honest_status": str(rec.get("honest_status") or ""),
+                    })
+                out.update({
+                    "available": True,
+                    "status": "verified",
+                    "frontiers_built": int(summ.get("frontiers_built") or len(rows)),
+                    "causal_proofs_passed": int(summ.get("causal_proofs_passed") or 0),
+                    "by_honest_status": dict(summ.get("by_honest_status") or {}),
+                    "frontiers": rows,
+                    "content_sha256": str(raw.get("content_sha256") or "")[:16],
+                })
+            else:
+                out["status"] = "seal_not_verified"
+        except Exception:
+            out["status"] = "unreadable"
+
+    with _BRIDGE_LOCK:
+        _DISK_SUMMARY_CACHE[ckey] = (full_sig, copy.deepcopy(out))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Public Builder 1: Complete APEX Strategy Arsenal Payload
 # ---------------------------------------------------------------------------
@@ -4096,6 +4183,7 @@ def build_arsenal_payload(
     omni_market_stack = _load_omni_market_payload(root_path)
     unified_real_stack = _load_unified_real_stack_payload(root_path)
     grand_main_stack = _load_grand_main_stack_payload(root_path)
+    wave49_frontiers_suite = _load_wave49_frontiers_suite_payload(root_path)
 
     # Attach real on-disk PC shadow performance onto matching frontier_catalog rows
     eng_perf_map = dict(omni_market_stack.get("engine_perf_by_id") or {}) if isinstance(omni_market_stack.get("engine_perf_by_id"), Mapping) else {}
@@ -4162,6 +4250,8 @@ def build_arsenal_payload(
         "omni_market_stack_available": bool(omni_market_stack.get("available")),
         "unified_real_stack_available": bool(unified_real_stack.get("available")),
         "grand_main_stack_available": bool(grand_main_stack.get("available")),
+        "wave49_frontiers_suite_available": bool(wave49_frontiers_suite.get("available")),
+        "wave49_frontiers_modules_verified": int(wave49_frontiers_suite.get("modules_verified_on_disk") or 0),
     }
 
     payload: Dict[str, Any] = {
@@ -4182,6 +4272,7 @@ def build_arsenal_payload(
         "omni_market_stack": omni_market_stack,
         "unified_real_stack": unified_real_stack,
         "grand_main_stack": grand_main_stack,
+        "wave49_frontiers_suite": wave49_frontiers_suite,
         "summary": summary,
         "disclosures": [
             "Proven core strategies & stacks reflect apex.app.data.strategies() on-disk forward records.",

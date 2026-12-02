@@ -3418,6 +3418,113 @@ def _load_tomorrow_launch_manifest_view(base: Path) -> Dict[str, Any]:
 _MPL_SOURCES = ("tomorrow_launch_manifest.json", "max_profit_cherry_pick.json", "strategy_performance_ledger.json")
 _MPL_LOCK = threading.Lock()
 _MPL_CACHE: Dict[str, Any] = {}
+_F2_LOCK = threading.Lock()
+_F2_CACHE: Dict[str, Any] = {}
+
+
+def _load_frontiers_v2_suite_view(base: Path) -> Dict[str, Any]:
+    """Read & verify Wave 49-S5 ``state/frontiers_v2_suite.json`` lazily via ``apex.frontiers.suite``, mtime-cached & fail-closed."""
+    p = base / "state" / "frontiers_v2_suite.json"
+    try:
+        st = p.stat() if (p.is_file() and not p.is_symlink()) else None
+    except OSError:
+        st = None
+    key = (str(p.absolute()), st.st_mtime_ns if st is not None else None, st.st_size if st is not None else None)
+    with _F2_LOCK:
+        hit = _F2_CACHE.get("entry")
+        if hit is not None and hit[0] == key:
+            return json.loads(hit[1])
+    if st is None:
+        view: Dict[str, Any] = {
+            "schema": "apex.frontiers.suite.v2",
+            "available": False,
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": "not_built",
+            "frontiers_total": 8,
+            "frontiers_built": 0,
+            "causal_proofs_passed": 0,
+            "frontiers": [],
+        }
+    else:
+        try:
+            raw = _lh_strict_loads(p.read_text(encoding="utf-8"))
+            from apex.frontiers.suite import verify_frontiers_v2_suite_snapshot
+            if isinstance(raw, dict) and verify_frontiers_v2_suite_snapshot(raw):
+                summ = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+                view = {
+                    "schema": "apex.frontiers.suite.v2",
+                    "available": True,
+                    "paper_shadow_only": True,
+                    "live_order_capable": False,
+                    "status": "verified",
+                    "sha12": str(raw.get("content_sha256") or "")[:12].lower(),
+                    "frontiers_total": int(summ.get("frontiers_total") or 8),
+                    "frontiers_built": int(summ.get("frontiers_built") or 0),
+                    "causal_proofs_passed": int(summ.get("causal_proofs_passed") or 0),
+                    "by_honest_status": dict(summ.get("by_honest_status") or {}),
+                    "frontiers": [
+                        {
+                            "frontier_id": str(r.get("frontier_id") or ""),
+                            "causal_proof_passed": r.get("causal_proof_passed") is True,
+                            "honest_status": str(r.get("honest_status") or ""),
+                        }
+                        for r in (raw.get("frontiers") or [])[:8]
+                        if isinstance(r, dict)
+                    ],
+                }
+            else:
+                view = {
+                    "schema": "apex.frontiers.suite.v2",
+                    "available": False,
+                    "paper_shadow_only": True,
+                    "live_order_capable": False,
+                    "status": "seal_not_verified",
+                    "frontiers_total": 8,
+                    "frontiers_built": 0,
+                    "causal_proofs_passed": 0,
+                    "frontiers": [],
+                }
+        except Exception:  # noqa: BLE001 - fail closed
+            view = {
+                "schema": "apex.frontiers.suite.v2",
+                "available": False,
+                "paper_shadow_only": True,
+                "live_order_capable": False,
+                "status": "unreadable",
+                "frontiers_total": 8,
+                "frontiers_built": 0,
+                "causal_proofs_passed": 0,
+                "frontiers": [],
+            }
+    wire = json.dumps(view, allow_nan=False)
+    with _F2_LOCK:
+        _F2_CACHE["entry"] = (key, wire)
+    return json.loads(wire)
+
+
+def _load_kill_status_11bot_view(base: Path) -> Dict[str, Any]:
+    """Owner-only 11/11 zero-cap fleet & carry_exec kill-switch summary inside live_launch_hub."""
+    try:
+        from . import kill_status as _ks
+        snap = _ks.snapshot(base)
+        zc = snap.get("zero_cap_bots") if isinstance(snap.get("zero_cap_bots"), dict) else {}
+        uni = snap.get("unified") if isinstance(snap.get("unified"), dict) else {}
+        return {
+            "available": True,
+            "as_of_utc": snap.get("as_of_utc"),
+            "overall_severity": str(uni.get("overall_severity") or "ok"),
+            "global_halt_active": bool(zc.get("global_halt_active")),
+            "total_bots": int(zc.get("total") or 11),
+            "halted_count": int(zc.get("halted_count") or 0),
+            "running_count": int(zc.get("running_count") or 0),
+            "idle_count": int(zc.get("idle_count") or 0),
+            "unknown_count": int(zc.get("unknown_count") or 0),
+            "all_halted": bool(zc.get("all_halted")),
+            "summary": str(zc.get("summary") or "")[:180],
+        }
+    except Exception:  # noqa: BLE001
+        return {"available": False, "total_bots": 11, "halted_count": 0, "unknown_count": 0}
 
 
 def _load_turn_on_ladder_view(base: Path) -> Dict[str, Any]:
@@ -3647,6 +3754,9 @@ def _load_live_launch_hub(
         "tomorrow_launch_manifest": _load_tomorrow_launch_manifest_view(base),
         # Wave 47: the owner's Max-Profit Turn-On Ladder for the Strategy page (same owner-only hub, same rule).
         "max_profit_turn_on_ladder": _load_turn_on_ladder_view(base),
+        # Wave 49 Capstone (v23.0.0): F01-F08 causal frontiers v2 suite + 11/11 zero-cap kill status (owner-only hub).
+        "wave49_frontiers_v2_suite": _load_frontiers_v2_suite_view(base),
+        "kill_status_11bot": _load_kill_status_11bot_view(base),
     }
 
 
