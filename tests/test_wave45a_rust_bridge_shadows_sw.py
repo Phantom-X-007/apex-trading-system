@@ -789,13 +789,25 @@ SW = STATIC / "sw.js"
 REQUIRED_V2 = ["admin_console.js", "alert_triage.js", "arsenal_viz.js", "atelier_gallery.js", "atelier_os.css", "chart.js", "cockpit_viz.js", "depth.js",
                "edition_studio.js", "frontier_os.css", "frontier_viz.js", "intel_workbench.js", "live.css", "live.js", "predictions_viz.js", "pro_widgets.js",
                "sim_studio.js", "terminal.css", "ticker_tape.js", "venue_hub.js", "war_room_viz.js", "wow_skin.css"]
-REQUIRED_ART = [
+REQUIRED_ART = [                                                    # Wave 55: all 18 self-hosted artworks (7 heroes + 11 cards)
+    "/static/art/hero-home-horizon.png",
+    "/static/art/hero-strategies-constellation.png",
+    "/static/art/hero-trading-execution.png",
+    "/static/art/hero-risk-aegis.png",
+    "/static/art/hero-capital-vault.png",
+    "/static/art/hero-golive-launch.png",
     "/static/art/hero-command-obsidian.png",
+    "/static/art/card-basis-carry.png",
     "/static/art/card-top-profit-vault.png",
-    "/static/art/card-mev-flashloan-reactor.png",
-    "/static/art/card-global-venues-orbit.png",
+    "/static/art/card-options-vol.png",
     "/static/art/card-gold-mt5-monolith.png",
+    "/static/art/card-mev-flashloan-reactor.png",
+    "/static/art/card-defi-clmm.png",
+    "/static/art/card-prediction-weather.png",
+    "/static/art/card-global-venues-orbit.png",
+    "/static/art/card-war-room-radar.png",
     "/static/art/card-neural-radar-terrain.png",
+    "/static/art/card-intafaced-mm.png",
 ]
 
 
@@ -807,7 +819,7 @@ def sw_precache_list() -> list:
 
 def test_the_shell_name_is_untouched_and_the_precache_is_exactly_the_twenty_v2_assets():
     text = SW.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v24-0";' in text
+    assert 'const SHELL = "apex-shell-v25-0";' in text
     listed = sw_precache_list()
     expected_all = sorted([f"/v2/{n}" for n in REQUIRED_V2] + REQUIRED_ART)
     assert sorted(listed) == expected_all and len(listed) == len(set(listed)) == len(REQUIRED_V2) + len(REQUIRED_ART)
@@ -839,7 +851,7 @@ let net = async () => new R("net");
 const fetched = [];
 const listeners = {};
 const ctx = { URL, Response: R, location: { origin: ORIGIN },
-  caches: { async open() { return cache; }, async keys() { return ["apex-shell-v24-0"]; }, async delete() { return true; } },
+  caches: { async open() { return cache; }, async keys() { return ["apex-shell-v25-0"]; }, async delete() { return true; } },
   fetch: async (req) => { fetched.push(typeof req === "string" ? req : req.url); return net(req); },
   self: { addEventListener(n, f) { listeners[n] = f; }, skipWaiting() { ctx.skipped = true; }, clients: { async claim() {}, async matchAll() { return []; } } },
   setTimeout, clearTimeout, Date, Promise };

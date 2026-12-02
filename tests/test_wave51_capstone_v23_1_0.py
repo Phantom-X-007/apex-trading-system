@@ -1,8 +1,8 @@
 """Wave 51 Final Sequential Capstone Integrator (v23.1.0 / apex-shell-v23-1 — Pure Lane A) — Gate 8 Verification.
 
 Verifies offline (no network, no private key, zero live orders):
-  1. Lockstep v24.0.0 / apex-shell-v24-0 across version.py, sw.js, V2 assets, data.py, EVGA, and refresh_live_master_app.py
-     (strictly matching tests/test_phone_app.py patch=='0' rule: apex-shell-v24-0, NOT apex-shell-v24-0-0),
+  1. Lockstep v25.0.0 / apex-shell-v25-0 across version.py, sw.js, V2 assets, data.py, EVGA, and refresh_live_master_app.py
+     (strictly matching tests/test_phone_app.py patch=='0' rule: apex-shell-v25-0, NOT apex-shell-v25-0-0),
      plus `node --check` on sw.js and every V2 JS script.
   2. Truth patches & Wave 50+51 backend loaders (`apex/app/data.py` & `apex/app/apex2_data.py`):
      - `SAFE_PROSE_SECRET_STRIP_RE` & `SAFE_LIVE_TRACK_SECRET_RE` preserve "(risk-reducing and legal)" verbatim
@@ -265,23 +265,23 @@ def w51_sealed_state(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]
     }
 
 
-# ------------------------------------------------------------------------------------------ 1. Lockstep v24.0.0 & SHELL
+# ------------------------------------------------------------------------------------------ 1. Lockstep v25.0.0 & SHELL
 def test_lockstep_v23_1_0_and_canonical_shell_apex_shell_v23_1():
-    assert V.VERSION == "24.0.0"
-    assert V.SHELL == "apex-shell-v24-0"
-    assert V.SHELL != "apex-shell-v24-0-0"
+    assert V.VERSION == "25.0.0"
+    assert V.SHELL == "apex-shell-v25-0"
+    assert V.SHELL != "apex-shell-v25-0-0"
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v24-0";' in sw
+    assert 'const SHELL = "apex-shell-v25-0";' in sw
     assert "apex-shell-v23-0" not in sw
     for name in ("intel_workbench.js", "edition_studio.js", "alert_triage.js"):
         txt = (V2 / name).read_text(encoding="utf-8")
-        assert 'const VERSION = "24.0.0";' in txt, name
+        assert 'const VERSION = "25.0.0";' in txt, name
         assert 'const VERSION = "23.0.0";' not in txt, name
-    assert 'version: "24.0.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v24.0.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert D.FRONTIER_ENGINES_V22_1_VERSION == "24.0.0"
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "24.0.0"
-    assert RLM.CONTROL_CENTER_VERSION == "24.0.0"
+    assert 'version: "25.0.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v25.0.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert D.FRONTIER_ENGINES_V22_1_VERSION == "25.0.0"
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "25.0.0"
+    assert RLM.CONTROL_CENTER_VERSION == "25.0.0"
     assert RLM.STAGES_TOTAL == 51
 
 
@@ -874,7 +874,7 @@ def test_gate8_playwright_wave51_all_8_workspaces_3_editions_3_roles_3_viewports
                     )
                     _go(page, stub.url, "#/home")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
-                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v24.0.0')", timeout=15000)
+                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v25.0.0')", timeout=15000)
                     _assert_clean_w51_page(page, errors, f"{vp_name} owner prime #/home")
 
                     for ws_name, route_hash in ALL_8_WORKSPACES_OWNER[1:]:
@@ -935,7 +935,7 @@ def test_gate8_playwright_wave51_all_8_workspaces_3_editions_3_roles_3_viewports
                     _go(page, stub.url, "#/intafaced")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
                     page.wait_for_timeout(300)
-                    assert page.locator("#brand-edition").text_content().startswith("APEX INTAFACED · v24.0.0")
+                    assert page.locator("#brand-edition").text_content().startswith("APEX INTAFACED · v25.0.0")
                     _assert_clean_w51_page(page, errors, f"{vp_name} owner intafaced #/intafaced")
                     ctx.close()
 
@@ -962,7 +962,7 @@ def test_gate8_playwright_wave51_all_8_workspaces_3_editions_3_roles_3_viewports
                     _go(page, stub.url, "#/licensed")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
                     page.wait_for_timeout(300)
-                    assert page.locator("#brand-edition").text_content().startswith("APEX TERMINAL · v24.0.0")
+                    assert page.locator("#brand-edition").text_content().startswith("APEX TERMINAL · v25.0.0")
                     for lic_route in ("#/licensed", "#/licensed/markets", "#/licensed/algos", "#/licensed/costs"):
                         page.evaluate("(h) => { location.hash = h; }", lic_route)
                         page.wait_for_timeout(200)

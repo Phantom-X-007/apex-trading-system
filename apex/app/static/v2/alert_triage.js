@@ -1,4 +1,4 @@
-/* APEX Frontier Command OS: Kinetic Command HUD + Alert Triage (window.ApexAlertTriage), Wave 39-B, v24.0.0.
+/* APEX Frontier Command OS: Kinetic Command HUD + Alert Triage (window.ApexAlertTriage), Wave 39-B, v25.0.0.
 
    Splits every alert into three buckets so stale feeds and stress fixtures stop looking like outages:
      actionable_live     real, fresh alerts (counted by relevance to the money view being watched)
@@ -23,7 +23,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "24.0.0";
+  const VERSION = "25.0.0";
   const SAFE_HASH_ROUTE_RE = /^#\/[a-z0-9/_-]*$/i;
   const SAFE_ID_RE = /^[A-Za-z0-9:_.-]{1,96}$/;
   const SEEN_KEY = "apex.fos.seenAlerts.v1";
@@ -345,7 +345,9 @@
     const c = String(conn === null || conn === undefined ? "" : conn).trim().toLowerCase();
     if (c === "live" || c === "stream") return { cls: "", label: "LIVE STREAM" };
     if (c === "poll" || c === "polling") return { cls: " is-warn", label: "POLLING" };
-    if (c === "reconnecting" || c === "connecting") return { cls: " is-warn", label: "RECONNECTING" };
+    // Wave 55: no stream frame yet is a calm standby, not an alarm; a stream that was live and dropped still says RECONNECTING.
+    if (c === "connecting") return { cls: " is-idle", label: "LIVE STREAM · STANDBY" };
+    if (c === "reconnecting") return { cls: " is-warn", label: "RECONNECTING" };
     return { cls: " is-off", label: "OFFLINE" };
   }
 
