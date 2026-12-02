@@ -206,9 +206,10 @@ class Control:
         return done
 
     def save(self):
+        from ..fsutil import replace_retry
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.state.to_json(), indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        replace_retry(tmp, self.path)
 
     # ------------------------------------------------------------------ optional local HTTP
     def serve(self, status: Callable[[], dict], port: int = 8799, journal=None):

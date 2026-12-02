@@ -97,14 +97,19 @@ def test_readiness_reads_the_account_publicly_and_names_each_gap(monkeypatch):
     assert not items["account"]["ok"] and "mode" not in items
 
 
-def test_arming_needs_the_exact_phrase_and_everything_else_green():
+def test_arming_needs_the_exact_phrase_and_everything_else_green(monkeypatch):
     ready_cfg()
     green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
-    red = lambda now=None, post=None, cfg=None: {"items": [{"key": "testnet", "ok": False, "label": "testnet copy"}]}
+    red = lambda now=None, post=None, cfg=None: {"items": [{"key": "approved", "ok": False, "label": "Owner-approved shares"}]}
+    red_testnet = lambda now=None, post=None, cfg=None: {"items": [{"key": "testnet", "ok": False, "label": "testnet copy"}]}
     with pytest.raises(ValueError, match="type ARM MAINNET"):
         M.arm("ARM MAINNET", check=green)
     with pytest.raises(ValueError, match="not ready"):
         M.arm(M.arm_phrase(), check=red)
+    monkeypatch.setenv(M.REQUIRE_TESTNET_ENV, "1")
+    with pytest.raises(ValueError, match="not ready"):
+        M.arm(M.arm_phrase(), check=red_testnet)
+    monkeypatch.delenv(M.REQUIRE_TESTNET_ENV, raising=False)
     assert M.armed() is None
     rec = M.arm(M.arm_phrase(), now=NOW, check=green)
     assert M.armed()["cap_usd"] == 5000.0 and rec["runner"] == "stack_combo"
@@ -233,7 +238,7 @@ def test_a_passing_fault_holds_with_the_stops_running_and_does_not_disarm(monkey
     monkeypatch.setattr(M, "MainnetVenue", lambda ex, addr, cap, post, builder=None: object())
     from apex.live import stack_exec as se
     monkeypatch.setattr(se, "run", lambda **k: runs.append(k["limits_only"]) or {"status": "watched"})
-    env = {"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "k"}
+    env = {"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "k", M.REQUIRE_TESTNET_ENV: "1"}
     monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "testnet", "ok": False, "label": "stack_dyn healthy on the testnet", "detail": "testnet copy fallback_paper 2.4 h ago"}]})
     r = M.one_pass(env=env, exchange=object())
     assert r["status"] == "watched" and "testnet" in r["held"] and runs == [True] and M.armed()       # a full pass became a stops-only pass
@@ -612,17 +617,20 @@ def test_the_stop_switch_and_distance_are_settable_and_bounded():
 def test_the_readiness_line_for_the_stops_informs_and_never_blocks():
     ready_cfg()
     line = lambda: {i["key"]: i for i in M.readiness(NOW, fake_post(), save=False)["items"]}["exch_stops"]
-    assert line()["ok"] and line()["detail"].startswith("off")
+    assert not line()["ok"] and line()["detail"].startswith("off")
+    check_stops = lambda now=None, post=None, cfg=None: {"items": [i for i in M.readiness(NOW, fake_post(), save=False)["items"] if i["key"] in ("limits", "exch_stops")]}
+    with pytest.raises(ValueError, match="not ready"):
+        M.arm(M.arm_phrase(), now=NOW, check=check_stops)               # exch_stops=False blocks arming
     M.set_config({"exch_stops": True})
     assert line()["ok"] and "20%" in line()["detail"] and "none placed yet" in line()["detail"]
     xs.remember(M.STATE, ran="2026-11-17T12:25:00", resting={"BTC": {}, "ETH": {}}, failed={"SOL": "InvalidOrder"}, error="")
     assert line()["ok"] and "2 resting" in line()["detail"] and "SOL" in line()["detail"]
-    M._save(M.CONFIG, {**M.config(), "exch_stop_pct": 0.01})            # a hand-edited config out of range: said, still not a blocker
-    assert line()["ok"] and "outside" in line()["detail"]
-    M.set_config({"exch_stops": False})
-    assert line()["ok"] and "2 still recorded as resting" in line()["detail"]
-    green = lambda now=None, post=None, cfg=None: {"items": [i for i in M.readiness(NOW, fake_post(), save=False)["items"] if i["key"] in ("limits", "exch_stops")]}
-    assert M.arm(M.arm_phrase(), now=NOW, check=green)                  # arming never waits on it
+    M._save(M.CONFIG, {**M.config(), "exch_stop_pct": 0.01})            # a hand-edited config out of range: fails closed at arming
+    assert not line()["ok"] and "outside" in line()["detail"]
+    M.set_config({"exch_stops": False, "exch_stop_pct": 0.20})
+    assert not line()["ok"] and "2 still recorded as resting" in line()["detail"]
+    M.set_config({"exch_stops": True})
+    assert M.arm(M.arm_phrase(), now=NOW, check=check_stops)            # arming succeeds once exch_stops is on and valid
 
 
 def test_the_dry_run_lists_the_stops_it_would_place(monkeypatch):

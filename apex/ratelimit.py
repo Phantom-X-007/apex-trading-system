@@ -162,7 +162,7 @@ def _state(bucket: str, wait_s: float) -> Iterator[dict]:
                 st = {"tokens": min(CAPACITY, tokens + (now - at) * PER_MIN / 60.0), "at": now}
                 yield st
                 tmp = data.with_suffix(f".{os.getpid()}.tmp")
-                tmp.write_text(json.dumps({"tokens": round(st["tokens"], 3), "at": st["at"]}), encoding="utf-8")
+                tmp.write_text(json.dumps({"tokens": round(st["tokens"], 3), "at": st["at"]}, allow_nan=False), encoding="utf-8")
                 replace_retry(tmp, data, tries=10)
             except OSError as e:
                 _BROKEN[str(lock)] = time.monotonic() + BROKEN_HOLD_S
@@ -184,11 +184,18 @@ def acquire(weight: float, priority: str = "research", bucket: str = "mainnet", 
             sleep=None) -> bool:
     """Takes `weight` from the shared budget before a request. True: go ahead. False: research only, when block=False and the budget is
     short (yield: try later), or when it waited max_wait (it goes ahead anyway, the caller may). priority="trade" always returns True at once."""
-    if weight <= 0 or off():
-        return True
-    sleep = sleep or time.sleep
     trade = priority == "trade"
-    need = min(float(weight), CAPACITY - RESERVE)          # a request larger than the spare budget still gets through once it is all there
+    try:
+        w = float("nan") if isinstance(weight, bool) else float(weight)
+    except (TypeError, ValueError):
+        w = float("nan")
+    if not math.isfinite(w):
+        return trade
+    if w <= 0 or off():
+        return True
+    weight = w
+    sleep = sleep or time.sleep
+    need = min(weight, CAPACITY - RESERVE)          # a request larger than the spare budget still gets through once it is all there
     deadline = time.monotonic() + max_wait
     while True:
         try:
@@ -215,11 +222,15 @@ def acquire(weight: float, priority: str = "research", bucket: str = "mainnet", 
 
 def charge(weight: float, priority: str = "research", bucket: str = "mainnet") -> None:
     """Records weight already spent (the per-item weight the venue counts after it answers). Never waits; a broken file is ignored."""
-    if weight <= 0 or off():
+    try:
+        w = float("nan") if isinstance(weight, bool) else float(weight)
+    except (TypeError, ValueError):
+        return
+    if not math.isfinite(w) or w <= 0 or off():
         return
     try:
         with _state(bucket, LOCK_WAIT_S["trade"]) as st:
-            st["tokens"] = max(st["tokens"] - weight, DEBT_FLOOR)
+            st["tokens"] = max(st["tokens"] - w, DEBT_FLOOR)
     except Broken:
         pass
 

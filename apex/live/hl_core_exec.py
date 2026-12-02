@@ -198,6 +198,16 @@ def perp_targets(t: dict, spot_held_frac: float) -> Dict[str, float]:
     return out
 
 
+def _pos_baseline(v) -> Optional[float]:
+    if isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) and f > 0 else None
+
+
 def check_halt(equity: float, st: dict, day: str, max_dd: Optional[float] = None, max_day: Optional[float] = None,
                at: Optional[pd.Timestamp] = None) -> Optional[str]:
     """Updates peak and day start in st. The reason to flatten, if any. Once tripped it stays tripped until cleared by hand. Another book may set its own limits.
@@ -206,14 +216,28 @@ def check_halt(equity: float, st: dict, day: str, max_dd: Optional[float] = None
     max_dd, max_day = MAX_DD if max_dd is None else max_dd, MAX_DAY_LOSS if max_day is None else max_day
     if st.get("tripped"):
         return st["tripped"]
-    gap = _gap_loss(equity, st, day, at) if sw.DAY_STOP_ACROSS_GAP and at is not None else None
-    if sw.DAY_STOP_ACROSS_GAP and at is not None:
-        st["last"], st["last_at"] = equity, pd.Timestamp(at).isoformat()
-    st["peak"] = max(float(st.get("peak", equity)), equity)
-    if st.get("day") != day:
-        st["day"], st["day_start"] = day, equity
-    dd = 1 - equity / st["peak"]
-    day_loss = 1 - equity / float(st["day_start"])
+    try:
+        eq_num = None if isinstance(equity, bool) else float(equity)
+    except (TypeError, ValueError, OverflowError):
+        eq_num = None
+    if eq_num is not None and not math.isfinite(eq_num):
+        eq_num = None
+    eq_pos = eq_num if (eq_num is not None and eq_num > 0) else None
+    gap = _gap_loss(eq_num, st, day, at) if sw.DAY_STOP_ACROSS_GAP and at is not None and eq_num is not None else None
+    if sw.DAY_STOP_ACROSS_GAP and at is not None and eq_pos is not None:
+        st["last"], st["last_at"] = eq_pos, pd.Timestamp(at).isoformat()
+    peak = _pos_baseline(st.get("peak"))
+    if peak is None:
+        if eq_pos is not None:
+            peak = st["peak"] = eq_pos
+    elif eq_pos is not None:
+        peak = st["peak"] = max(peak, eq_pos)
+    ds = _pos_baseline(st.get("day_start")) if st.get("day") == day else None
+    if ds is None and eq_pos is not None:
+        st["day"], st["day_start"] = day, eq_pos
+        ds = eq_pos
+    dd = (1 - eq_num / peak) if (eq_num is not None and peak is not None) else 0.0
+    day_loss = (1 - eq_num / ds) if (eq_num is not None and ds is not None) else 0.0
     why = f"drawdown {dd:.1%}" if dd >= max_dd else (f"day loss {day_loss:.1%}" if day_loss >= max_day else None)
     if not why and gap is not None and gap[0] >= max_day:
         why = f"day loss {gap[0]:.1%} across a {gap[1]:.1f} h gap"
@@ -329,7 +353,7 @@ def _load(path: Path) -> dict:
         d = dict(d) if isinstance(d, dict) else {}         # lane E1): a trip must never be erased by a damaged file, whatever the .bak holds
         d["tripped"] = d.get("tripped") or (RISK_UNREADABLE_TRIP + (" (its backup was read)" if st["source"] == "bak" else " (no readable backup)"))
         d["risk_unreadable"] = True
-    elif sw.BAK_TRIP_STICKY and st.get("source") == "main" and isinstance(d, dict) and not d.get("tripped"):
+    elif sw.BAK_TRIP_STICKY and st.get("source") in ("main", "default") and isinstance(d, dict) and not d.get("tripped"):
         # OMS L7: write_durable writes .bak before the main file; a crash or locked replace leaves a new trip in .bak only.
         try:
             bak = json.loads(p.with_name(p.name + ".bak").read_text(encoding="utf-8"))
@@ -667,10 +691,16 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
         px_val = float(px)
     perp_equity, pos = venue.account()
     equity = perp_equity + (spot.net_value(px_val) if px_val > 0 or spot.holding() == 0 else 0.0)
-    st = _load(state / "risk.json")
-    was_tripped = bool(st.get("tripped"))
-    why = confirmed_halt(venue, spot, px_val, st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now)
-    _save(state / "risk.json", st)
+    flat_flag = (state / "FLATTEN").exists()
+    try:
+        st = _load(state / "risk.json")
+        was_tripped = bool(st.get("tripped"))
+        why = confirmed_halt(venue, spot, px_val, st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now)
+        _save(state / "risk.json", st)
+    except Exception:
+        if not flat_flag:
+            raise
+        st, was_tripped, why = {}, False, None
     if why and not was_tripped:
         # OMS review 2026-11-20 (H1): a new trip is confirmed on a second read CONFIRM_S later, after venue.refresh(), but the flatten was
         # priced from `mids`, the read before that pause. In a fast fall a reduce-only IOC sell at that mid less MAX_SLIPPAGE sits above
@@ -679,7 +709,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
             mids = {**mids, **venue.mids()}
         except Exception:                                   # requests and ccxt raise many types: the flatten still goes, at the first read
             pass
-    if (state / "FLATTEN").exists():
+    if flat_flag:
         why = "operator flatten"
     if why or tag.startswith("-limit"):                     # retried every few minutes: one set of ids a minute, not one an hour
         cycle_id = f"{hour_id}{tag or '-flatten'}-{now.strftime('%M')}"
@@ -833,34 +863,31 @@ def watch(venue: Venue, spot, state: Path, now: pd.Timestamp, max_dd: Optional[f
     """The hourly look. A reason to run a cycle now, if any, and HYPE's price. Limits are checked here too, or a fall between daily cycles goes unseen."""
     from . import oms_switches as sw
     px = venue.mids().get(HEDGE_COIN)
-    if not px:
-        if not sw.FLATTEN_WITHOUT_HYPE:
-            return None, 0.0
-        perp_equity, pos = venue.account()
+    if not px and not sw.FLATTEN_WITHOUT_HYPE:
+        return None, 0.0
+    px_val = float(px) if px else 0.0
+    perp_equity, pos = venue.account()
+    flat_flag = (state / "FLATTEN").exists()
+    has_pos = bool(pos or spot.holding() > 0)
+    try:
         st = _load(state / "risk.json")
-        flat_flag = (state / "FLATTEN").exists()
-        if not st and not pos and not spot.holding():
-            return None, 0.0
-        if spot.holding() > 0:
+        if not st and not has_pos:
+            return None, px_val                             # nothing held and never run: the schedule decides
+        if not px and spot.holding() > 0:
             why = st.get("tripped")
         else:
-            why = confirmed_halt(venue, spot, 0.0, st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now)
+            why = confirmed_halt(venue, spot, px_val, st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now)
             _save(state / "risk.json", st)
-        if (why or flat_flag) and (pos or spot.holding() > 0):
-            return why or "operator flatten", 0.0
-        return None, 0.0
-    perp_equity, pos = venue.account()
-    st = _load(state / "risk.json")
-    if not st and not pos and not spot.holding():
-        return None, px                                     # nothing held and never run: the schedule decides
-    why = confirmed_halt(venue, spot, px, st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now)
-    _save(state / "risk.json", st)
-    if (why or (state / "FLATTEN").exists()) and (pos or spot.holding() > 0):
-        return why or "operator flatten", px
+    except Exception:                                       # FLATTEN can never be blocked by a risk-math or risk-file exception
+        if flat_flag and has_pos:
+            return "operator flatten", px_val
+        raise
+    if (why or flat_flag) and has_pos:
+        return why or "operator flatten", px_val
     ref = st.get("hedge_ref")
-    if ref and spot.holding() > 0 and abs(px / float(ref) - 1) >= RESIZE_MOVE:
-        return f"{MOVE_PREFIX} {px / float(ref) - 1:+.0%} from its reference", px
-    return None, px
+    if px and ref and spot.holding() > 0 and abs(px_val / float(ref) - 1) >= RESIZE_MOVE:
+        return f"{MOVE_PREFIX} {px_val / float(ref) - 1:+.0%} from its reference", px_val
+    return None, px_val
 
 
 def due(state: Path, now: pd.Timestamp) -> bool:
