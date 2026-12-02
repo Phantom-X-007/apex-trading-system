@@ -706,12 +706,322 @@ def simulate_causal_netted_series(
 # ---------------------------------------------------------------------------
 # 3. Smart Edge-Case, Flashloan & MEV Opportunity Radar (10 Asymmetric Vectors)
 # ---------------------------------------------------------------------------
+# Pure declarative string metadata for the 7 Lane B execution rails (ZERO `apex.live` imports).
+# Every rail ships 100% DISARMED by default (`*=0`).
+_RADAR_LIVE_RAIL_STATUS_BUILT_DISARMED: str = "LIVE_RAIL_BUILT_DISARMED"
+_RADAR_ARMING_STATE_DISARMED: str = "DISARMED_BY_DEFAULT"
+_RADAR_LIVE_RAILS: Dict[str, Dict[str, str]] = {
+    "HL_UNIVERSAL_PERP_HIP3": {
+        "live_rail_id": "HL_UNIVERSAL_PERP_HIP3",
+        "live_rail_module": "apex/live/hl_universal_router.py",
+        "live_rail_arming_env": "APEX_HL_UNIVERSAL_LIVE_ARMED=0",
+        "live_rail_status": _RADAR_LIVE_RAIL_STATUS_BUILT_DISARMED,
+        "arming_state": _RADAR_ARMING_STATE_DISARMED,
+    },
+    "ZERO_CAP_MEV_FLASHLOAN_11BOTS": {
+        "live_rail_id": "ZERO_CAP_MEV_FLASHLOAN_11BOTS",
+        "live_rail_module": "apex/live/flashloan_mev_coordinator.py",
+        "live_rail_arming_env": "APEX_FLASHLOAN_MEV_LIVE_ARMED=0",
+        "live_rail_status": _RADAR_LIVE_RAIL_STATUS_BUILT_DISARMED,
+        "arming_state": _RADAR_ARMING_STATE_DISARMED,
+    },
+    "CEX_MULTI_VENUE_PERP_SPOT": {
+        "live_rail_id": "CEX_MULTI_VENUE_PERP_SPOT",
+        "live_rail_module": "apex/live/cex_multi_venue_exec.py",
+        "live_rail_arming_env": "APEX_CEX_MULTI_VENUE_LIVE_ARMED=0",
+        "live_rail_status": _RADAR_LIVE_RAIL_STATUS_BUILT_DISARMED,
+        "arming_state": _RADAR_ARMING_STATE_DISARMED,
+    },
+    "MT5_GOLD_FX_BRIDGE": {
+        "live_rail_id": "MT5_GOLD_FX_BRIDGE",
+        "live_rail_module": "apex/live/mt5_gold_fx_exec.py",
+        "live_rail_arming_env": "APEX_MT5_LIVE_ARMED=0",
+        "live_rail_status": _RADAR_LIVE_RAIL_STATUS_BUILT_DISARMED,
+        "arming_state": _RADAR_ARMING_STATE_DISARMED,
+    },
+    "DERIBIT_OPTIONS_VOL_SURFACE": {
+        "live_rail_id": "DERIBIT_OPTIONS_VOL_SURFACE",
+        "live_rail_module": "apex/live/deribit_options_exec.py",
+        "live_rail_arming_env": "APEX_DERIBIT_LIVE_ARMED=0",
+        "live_rail_status": _RADAR_LIVE_RAIL_STATUS_BUILT_DISARMED,
+        "arming_state": _RADAR_ARMING_STATE_DISARMED,
+    },
+    "PREDICTION_MARKETS_WEATHER": {
+        "live_rail_id": "PREDICTION_MARKETS_WEATHER",
+        "live_rail_module": "apex/live/prediction_markets_exec.py",
+        "live_rail_arming_env": "APEX_PREDICTION_LIVE_ARMED=0",
+        "live_rail_status": _RADAR_LIVE_RAIL_STATUS_BUILT_DISARMED,
+        "arming_state": _RADAR_ARMING_STATE_DISARMED,
+    },
+    "DEFI_YIELD_ACTIVE_CLMM_LP": {
+        "live_rail_id": "DEFI_YIELD_ACTIVE_CLMM_LP",
+        "live_rail_module": "apex/live/defi_yield_clmm_exec.py",
+        "live_rail_arming_env": "APEX_DEFI_CLMM_LIVE_ARMED=0",
+        "live_rail_status": _RADAR_LIVE_RAIL_STATUS_BUILT_DISARMED,
+        "arming_state": _RADAR_ARMING_STATE_DISARMED,
+    },
+}
+
+_RADAR_REAL_PC_OR_SCANNER_READINESS = frozenset({
+    "REAL_PC_VERIFIED_ACTIVE",
+    "REAL_PC_LIVE_SCANNER_READY",
+    "LIVE_SCANNER_ACTIVE_DISARMED",
+})
+_RADAR_ACTIVE_READINESS = _RADAR_REAL_PC_OR_SCANNER_READINESS | frozenset({"PAPER_FORWARD_ACTIVE"})
+_RADAR_SIM_OFFLINE_READINESS = frozenset({"SIM_VERIFIED_AWAITING_RPC", "OFFLINE_CERTIFIED_A_PLUS"})
+
+
+def _resolve_radar_state_root(
+    root: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+) -> Path:
+    if state_dir is not None:
+        return Path(state_dir)
+    if root is not None:
+        p = Path(root)
+        if p.name.lower() == "state" and not (p / "state").is_dir():
+            return p
+        return p / "state"
+    return Path(__file__).resolve().parents[2] / "state"
+
+
+def _read_radar_json(
+    state_root: Path,
+    rel_candidates: Sequence[Tuple[str, ...]],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Fail-closed read-only loader for paper/research state artifacts (never reads mainnet)."""
+    if not state_root.exists() or not state_root.is_dir() or state_root.is_symlink():
+        return None, None
+    resolved_root = state_root.resolve()
+    for parts in rel_candidates:
+        if any(seg.lower() == "mainnet" for seg in parts):
+            continue
+        p = resolved_root.joinpath(*parts)
+        if not p.is_file() or p.is_symlink():
+            continue
+        try:
+            resolved_p = p.resolve()
+            rel = resolved_p.relative_to(resolved_root)
+            if any(seg.lower() == "mainnet" for seg in rel.parts):
+                continue
+            obj = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(obj, dict) or not obj:
+            continue
+        if obj.get("live_order_capable") is True:
+            continue
+        return obj, rel.as_posix()
+    return None, None
+
+
+def _is_valid_onchain_mev_doc(doc: Optional[Mapping[str, Any]]) -> bool:
+    if not isinstance(doc, Mapping) or not doc:
+        return False
+    return bool(
+        isinstance(doc.get("flashloan_6_vectors"), list) and len(doc["flashloan_6_vectors"]) > 0
+        or isinstance(doc.get("counts"), Mapping)
+        or isinstance(doc.get("hyperevm_chain"), Mapping)
+        or str(doc.get("schema_version") or "").startswith("APEX_ONCHAIN_MEV")
+    )
+
+
+def _is_valid_hyperlend_doc(doc: Optional[Mapping[str, Any]]) -> bool:
+    if not isinstance(doc, Mapping) or not doc:
+        return False
+    return bool(
+        isinstance(doc.get("counts"), Mapping)
+        or isinstance(doc.get("summary"), Mapping)
+        or isinstance(doc.get("liquidatable_now"), list)
+        or isinstance(doc.get("critical_watch"), list)
+        or isinstance(doc.get("closest_to_liquidation"), list)
+        or isinstance(doc.get("borrowers"), list)
+        or str(doc.get("schema_version") or "").startswith("APEX_HYPERLEND")
+    )
+
+
+def _is_valid_solana_jito_doc(doc: Optional[Mapping[str, Any]]) -> bool:
+    if not isinstance(doc, Mapping) or not doc:
+        return False
+    return bool(
+        isinstance(doc.get("counts"), Mapping)
+        or isinstance(doc.get("jito_tip_floor"), Mapping)
+        or isinstance(doc.get("jupiter_atomic_cycles"), list)
+        or isinstance(doc.get("bubloo_extraction_ladders"), list)
+        or str(doc.get("schema_version") or "").startswith("APEX_SOLANA_JITO")
+    )
+
+
+def _is_valid_pillar_or_suite_doc(doc: Optional[Mapping[str, Any]]) -> bool:
+    if not isinstance(doc, Mapping) or not doc:
+        return False
+    st = str(doc.get("status") or "").strip().upper()
+    if st in ("ERROR", "FAILED", "CORRUPT"):
+        return False
+    return bool(
+        doc.get("schema")
+        or doc.get("schema_version")
+        or doc.get("pillar_id")
+        or isinstance(doc.get("books"), Mapping)
+        or isinstance(doc.get("pillars"), (list, Mapping))
+        or isinstance(doc.get("bvol_history"), Mapping)
+        or isinstance(doc.get("deribit_recorder"), Mapping)
+        or isinstance(doc.get("surfaces"), (list, Mapping))
+        or isinstance(doc.get("summary"), Mapping)
+        or doc.get("ok") is True
+    )
+
+
+def _is_valid_live_rail_matrix_doc(doc: Optional[Mapping[str, Any]]) -> bool:
+    if not isinstance(doc, Mapping) or not doc:
+        return False
+    if doc.get("live_order_capable") is True:
+        return False
+    arm = doc.get("arming_state")
+    if arm is not None and str(arm).strip() != _RADAR_ARMING_STATE_DISARMED:
+        return False
+    return bool(
+        doc.get("schema") == "apex.live_rail_promotion_matrix.v1"
+        or isinstance(doc.get("live_rails"), list)
+        or isinstance(doc.get("rails"), list)
+    )
+
+
+def _radar_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        if isinstance(val, float) and not math.isfinite(val):
+            return 0
+        iv = int(val)
+        return iv if iv >= 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _load_radar_state_evidence(
+    root: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read-only scan of verified on-disk state evidence for the 10-vector opportunity radar."""
+    state_root = _resolve_radar_state_root(root=root, state_dir=state_dir)
+    specs: Dict[str, Tuple[Sequence[Tuple[str, ...]], Any]] = {
+        "onchain_mev": (
+            (("paper", "onchain_mev", "latest.json"), ("onchain_mev", "latest.json")),
+            _is_valid_onchain_mev_doc,
+        ),
+        "hyperlend_indexer": (
+            (
+                ("paper", "hyperlend_keeper", "latest.json"),
+                ("paper", "hyperlend_indexer", "latest.json"),
+                ("hyperlend_keeper", "latest.json"),
+                ("hyperlend_indexer", "latest.json"),
+            ),
+            _is_valid_hyperlend_doc,
+        ),
+        "solana_jito": (
+            (
+                ("paper", "solana_jito_extractor", "latest.json"),
+                ("paper", "solana_jito", "latest.json"),
+                ("solana_jito_extractor", "latest.json"),
+                ("solana_jito", "latest.json"),
+            ),
+            _is_valid_solana_jito_doc,
+        ),
+        "p04_deribit": (
+            (
+                ("p04_deribit_vol_surface.json",),
+                ("paper", "p04_deribit_vol_surface.json"),
+                ("deribit_options_live.json",),
+            ),
+            _is_valid_pillar_or_suite_doc,
+        ),
+        "p11_weather": (
+            (
+                ("p11_weather_resolution_journal.json",),
+                ("paper", "p11_weather_resolution_journal.json"),
+                ("prediction_weather_calibration.json",),
+                ("prediction_weather_live_edge.json",),
+            ),
+            _is_valid_pillar_or_suite_doc,
+        ),
+        "lake_suite": (
+            (
+                ("lake_full_utilization_suite.json",),
+                ("paper", "lake_full_utilization_suite.json"),
+            ),
+            _is_valid_pillar_or_suite_doc,
+        ),
+        "live_rail_matrix": (
+            (
+                ("live_rail_promotion_matrix.json",),
+                ("paper", "live_rail_promotion_matrix.json"),
+            ),
+            _is_valid_live_rail_matrix_doc,
+        ),
+        "grand_main_summary": (
+            (("paper", "grand_main_stack", "grand_main_summary.json"),),
+            _is_valid_pillar_or_suite_doc,
+        ),
+        "edge_scanner": (
+            (("paper", "edge_scanner", "latest.json"),),
+            _is_valid_pillar_or_suite_doc,
+        ),
+        "live_edge_book": (
+            (("paper", "live_edge_book", "book_state.json"),),
+            _is_valid_pillar_or_suite_doc,
+        ),
+        "xarb_engine": (
+            (("paper", "xarb_engine", "latest.json"),),
+            _is_valid_pillar_or_suite_doc,
+        ),
+        "max_profit_blueprint": (
+            (("paper", "max_profit_blueprint", "latest.json"),),
+            _is_valid_pillar_or_suite_doc,
+        ),
+        "bubblemap": (
+            (("paper", "bubblemap_alpha", "latest.json"),),
+            _is_valid_pillar_or_suite_doc,
+        ),
+        "defi_yields": (
+            (("defi_yields_pendle_live.json",), ("usd_rate_map.json",)),
+            _is_valid_pillar_or_suite_doc,
+        ),
+    }
+    docs: Dict[str, Optional[Dict[str, Any]]] = {}
+    paths: Dict[str, Optional[str]] = {}
+    detected: List[str] = []
+    for key, (rel_cands, validator) in specs.items():
+        doc, rel_path = _read_radar_json(state_root, rel_cands)
+        if doc is not None and validator(doc):
+            docs[key] = doc
+            paths[key] = rel_path
+            if rel_path is not None:
+                detected.append(rel_path)
+        else:
+            docs[key] = None
+            paths[key] = None
+    return {"docs": docs, "paths": paths, "detected": sorted(set(detected))}
+
+
 def build_edge_case_opportunity_radar(
     flashloan_suite: Optional[Mapping[str, Any]] = None,
     summary_data: Optional[Mapping[str, Any]] = None,
+    *,
+    root: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Audit all 10 high-conviction asymmetric / zero-capital / structural edge vectors on disk."""
+    """Audit all 10 high-conviction asymmetric / zero-capital / structural edge vectors on disk.
+
+    Dynamically inspects real on-disk state evidence (`onchain_mev/latest.json`,
+    `hyperlend_indexer/latest.json`, `solana_jito/latest.json`, `p04_deribit_vol_surface.json`,
+    `p11_weather_resolution_journal.json`, `lake_full_utilization_suite.json`,
+    `live_rail_promotion_matrix.json`, and Real-PC stack snapshots) and fails closed to
+    `SIM_VERIFIED_AWAITING_RPC` whenever evidence is absent. Strictly read-only,
+    `LIVE_ORDER_CAPABLE = False`, ZERO `apex.live` imports.
+    """
     fl = flashloan_suite if isinstance(flashloan_suite, Mapping) else {}
+    sum_d = summary_data if isinstance(summary_data, Mapping) else {}
     vecs_by_id: Dict[str, Mapping[str, Any]] = {}
     for v in (fl.get("vectors") or []):
         if isinstance(v, Mapping):
@@ -723,10 +1033,206 @@ def build_edge_case_opportunity_radar(
     gates_passed = int(safety.get("gates_passed") or 8)
     gates_total = int(safety.get("gates_total") or 8)
 
+    ev = _load_radar_state_evidence(root=root, state_dir=state_dir)
+    docs = ev["docs"]
+    paths = ev["paths"]
+
+    mev_doc = docs["onchain_mev"]
+    hl_doc = docs["hyperlend_indexer"]
+    sj_doc = docs["solana_jito"]
+    p04_doc = docs["p04_deribit"]
+    p11_doc = docs["p11_weather"]
+    lake_doc = docs["lake_suite"]
+    rail_matrix_doc = docs["live_rail_matrix"]
+    gm_doc = docs["grand_main_summary"]
+    edge_doc = docs["edge_scanner"]
+    leb_doc = docs["live_edge_book"]
+    xarb_doc = docs["xarb_engine"]
+    mpb_doc = docs["max_profit_blueprint"]
+    bm_doc = docs["bubblemap"]
+    defi_doc = docs["defi_yields"]
+
+    # Index live V1..V6 rows from onchain_mev/latest.json if available
+    mev_v_by_id: Dict[str, Mapping[str, Any]] = {}
+    if isinstance(mev_doc, Mapping) and isinstance(mev_doc.get("flashloan_6_vectors"), list):
+        for row in mev_doc["flashloan_6_vectors"]:
+            if isinstance(row, Mapping):
+                vk = str(row.get("vector") or "").strip()
+                if vk:
+                    mev_v_by_id[vk] = row
+
+    # Index verified Lane B rails from live_rail_promotion_matrix.json (metadata strings only)
+    matrix_rails_by_id: Dict[str, Mapping[str, Any]] = {}
+    if isinstance(rail_matrix_doc, Mapping):
+        raw_rails = rail_matrix_doc.get("live_rails") or rail_matrix_doc.get("rails") or []
+        if isinstance(raw_rails, list):
+            for rr in raw_rails:
+                if isinstance(rr, Mapping):
+                    rid = str(rr.get("rail_id") or "").strip()
+                    if rid:
+                        matrix_rails_by_id[rid] = rr
+
+    has_summary_real_pc = bool(
+        isinstance(sum_d.get("flagship_grand_stack"), Mapping) and sum_d.get("flagship_grand_stack")
+        or isinstance(sum_d.get("sleeve_hygiene_summary"), Mapping) and sum_d.get("sleeve_hygiene_summary")
+    )
+    lake_books = lake_doc.get("books") if isinstance(lake_doc, Mapping) and isinstance(lake_doc.get("books"), Mapping) else {}
+
     def _v_net(vid: str, fallback: float) -> float:
+        live_row = mev_v_by_id.get(vid, {})
+        live_val = _fnum(live_row.get("est_net_profit_usd"), 2)
+        if live_val is not None:
+            return live_val
         row = vecs_by_id.get(vid, {})
         val = _fnum(row.get("expected_net_profit_usd"), 2)
         return val if val is not None else fallback
+
+    def _rail_meta(rail_id: str) -> Dict[str, Any]:
+        base = dict(_RADAR_LIVE_RAILS[rail_id])
+        mat = matrix_rails_by_id.get(rail_id)
+        if isinstance(mat, Mapping):
+            st = str(mat.get("live_rail_status") or "").strip()
+            if st == _RADAR_LIVE_RAIL_STATUS_BUILT_DISARMED:
+                base["live_rail_status"] = st
+            arm = str(mat.get("arming_state") or "").strip()
+            if arm:
+                base["arming_state"] = arm
+            mod_p = str(mat.get("target_live_rail_module") or "").strip()
+            if mod_p:
+                base["live_rail_module"] = mod_p
+            env_a = str(mat.get("default_arming_assignment") or "").strip()
+            if env_a:
+                base["live_rail_arming_env"] = env_a
+        base["live_rail_matrix_verified"] = bool(rail_matrix_doc is not None)
+        return base
+
+    def _sources(*keys: str) -> List[str]:
+        out_s: List[str] = []
+        for k in keys:
+            p = paths.get(k)
+            if p and p not in out_s:
+                out_s.append(p)
+        if paths.get("live_rail_matrix") and paths["live_rail_matrix"] not in out_s:
+            out_s.append(paths["live_rail_matrix"])
+        return out_s
+
+    # Vector 1: 0-bp Multi-DEX & Peg Mint-Redeem Flash-Arb (V1 + V3)
+    e1_ev = mev_doc is not None
+    e1_readiness = "REAL_PC_LIVE_SCANNER_READY" if e1_ev else "SIM_VERIFIED_AWAITING_RPC"
+    e1_v1 = mev_v_by_id.get("V1_ATOMIC_DEX_ARB", {})
+    e1_v3 = mev_v_by_id.get("V3_PEG_MINT_REDEEM", {})
+    e1_note = (
+        f"Live scanner: V1 {_radar_int(e1_v1.get('executable_now'))}/{_radar_int(e1_v1.get('live_candidates'))} exec (${_v_net('V1_ATOMIC_DEX_ARB', 0.0):.2f}) · "
+        f"V3 {_radar_int(e1_v3.get('executable_now'))}/{_radar_int(e1_v3.get('live_candidates'))} exec (${_v_net('V3_PEG_MINT_REDEEM', 0.0):.2f})"
+        if e1_ev and (e1_v1 or e1_v3)
+        else f"${_v_net('V1_ATOMIC_DEX_ARB', 33.76):.2f}/bundle V1 + ${_v_net('V3_PEG_MINT_REDEEM', 1.16):.2f} V3"
+    )
+
+    # Vector 2: Zero-Capital DeFi Liquidation & OEV Bidding (V2)
+    e2_has_hl = hl_doc is not None
+    e2_has_mev = bool(
+        isinstance(mev_doc, Mapping)
+        and (
+            isinstance(mev_doc.get("v2_oev_liquidation_eval"), Mapping)
+            or isinstance(mev_doc.get("defi_liquidation_oev_radar"), list) and len(mev_doc["defi_liquidation_oev_radar"]) > 0
+        )
+    )
+    e2_ev = e2_has_hl or e2_has_mev
+    e2_readiness = (
+        "REAL_PC_LIVE_SCANNER_READY"
+        if e2_has_hl
+        else ("LIVE_SCANNER_ACTIVE_DISARMED" if e2_has_mev else "SIM_VERIFIED_AWAITING_RPC")
+    )
+    if e2_has_hl:
+        hl_c = hl_doc.get("counts") if isinstance(hl_doc.get("counts"), Mapping) else (hl_doc.get("summary") if isinstance(hl_doc.get("summary"), Mapping) else {})
+        hl_liq = _radar_int(hl_c.get("liquidatable_now"))
+        hl_staged = _radar_int(hl_c.get("critical_watch_hf_le_108")) + _radar_int(hl_c.get("at_risk_hf_le_125"))
+        hl_proj = _fnum(hl_c.get("projected_watchlist_net_profit_usd"), 2) or 0.0
+        e2_note = f"HyperLend live indexer: {hl_liq} HF<1.0 instant · {hl_staged} trigger-staged (${hl_proj:,.2f} projected @ HF=0.99)"
+    else:
+        e2_note = f"${_v_net('V2_OEV_LIQUIDATION', 98.71):.2f}/liq · anti-correlated crisis alpha"
+
+    # Vector 3: Atomic Debt Refi, JIT UniV4 LP & Intent/RFQ Solver (V4 + V5 + CLMM)
+    e3_has_mev = bool(
+        isinstance(mev_doc, Mapping)
+        and (
+            isinstance(mev_doc.get("v4_atomic_refi_eval"), Mapping)
+            or isinstance(mev_doc.get("v5_jit_clmm_eval"), Mapping)
+            or ("V4_ATOMIC_REFI_LOOP" in mev_v_by_id or "V5_JIT_LIQUIDITY" in mev_v_by_id)
+        )
+    )
+    e3_ev = e3_has_mev or (mpb_doc is not None) or (defi_doc is not None) or (lake_doc is not None)
+    e3_readiness = (
+        "REAL_PC_LIVE_SCANNER_READY"
+        if e3_has_mev
+        else ("LIVE_SCANNER_ACTIVE_DISARMED" if e3_ev else "SIM_VERIFIED_AWAITING_RPC")
+    )
+    if e3_has_mev:
+        v4r = mev_v_by_id.get("V4_ATOMIC_REFI_LOOP", {})
+        v5r = mev_v_by_id.get("V5_JIT_LIQUIDITY", {})
+        e3_note = (
+            f"Live V4 {_radar_int(v4r.get('executable_now'))}/{_radar_int(v4r.get('live_candidates'))} exec (${_v_net('V4_ATOMIC_REFI_LOOP', 0.0):,.2f}) · "
+            f"V5 {_radar_int(v5r.get('executable_now'))}/{_radar_int(v5r.get('live_candidates'))} exec (${_v_net('V5_JIT_LIQUIDITY', 0.0):,.2f})"
+        )
+    else:
+        e3_note = f"V4 ${_v_net('V4_ATOMIC_REFI_LOOP', 5464.63):,.0f} · V5 ${_v_net('V5_JIT_LIQUIDITY', 669.82):.0f} · V6 ${_v_net('V6_CROSS_DOMAIN_SOLVER', 883.04):.0f}"
+
+    # Vector 4: HyperEVM <-> HyperCore Precompile Atomic Arb (V6)
+    e4_has_mev = bool(isinstance(mev_doc, Mapping) and (isinstance(mev_doc.get("hyperevm_chain"), Mapping) or "V6_CROSS_DOMAIN_SOLVER" in mev_v_by_id))
+    e4_has_edge = bool(isinstance(edge_doc, Mapping) and isinstance(edge_doc.get("hyperevm_rpc"), Mapping))
+    e4_ev = e4_has_mev or e4_has_edge
+    e4_readiness = "REAL_PC_LIVE_SCANNER_READY" if e4_ev else "SIM_VERIFIED_AWAITING_RPC"
+    if e4_has_mev:
+        hevm_blk = (mev_doc.get("hyperevm_chain") or {}).get("block_number")
+        v6r = mev_v_by_id.get("V6_CROSS_DOMAIN_SOLVER", {})
+        e4_note = f"HyperEVM #999 scanner active (block {hevm_blk or 'live'}): {_radar_int(v6r.get('executable_now'))}/{_radar_int(v6r.get('live_candidates'))} cross-domain routes"
+    else:
+        e4_note = "Captures AMM vs L2 orderbook basis dislocations on HYPE/spot pairs"
+
+    # Vector 5: Solana Jito Atomic Bundle & PumpFun Bonding-Curve Edge
+    e5_has_sj = sj_doc is not None
+    e5_has_aux = (bm_doc is not None) or bool(isinstance(mev_doc, Mapping) and isinstance(mev_doc.get("solana_kamino_jito_arbs"), list))
+    e5_ev = e5_has_sj or e5_has_aux
+    e5_readiness = (
+        "REAL_PC_LIVE_SCANNER_READY"
+        if e5_has_sj
+        else ("LIVE_SCANNER_ACTIVE_DISARMED" if e5_has_aux else "SIM_VERIFIED_AWAITING_RPC")
+    )
+    if e5_has_sj:
+        sj_c = sj_doc.get("counts") if isinstance(sj_doc.get("counts"), Mapping) else {}
+        e5_note = (
+            f"Solana Jito live scanner: {_radar_int(sj_c.get('jupiter_cycles_quoted'))} cycles · "
+            f"{_radar_int(sj_c.get('executable_atomic_bundles'))} bundles · "
+            f"{_radar_int(sj_c.get('bubloo_extraction_ladders'))} Bubloo ladders"
+        )
+    else:
+        e5_note = "Captures cross-AMM migration & pool dispersion without directional bag-holding"
+
+    # Vector 6: Polymarket / Kalshi / HL Outcomes Dutch-Book Parity & P11 Weather
+    e6_has_p11 = p11_doc is not None or ("P11" in lake_books) or (lake_doc is not None)
+    e6_has_edge = bool(isinstance(edge_doc, Mapping) and isinstance(edge_doc.get("polymarket_dutch_book"), list))
+    e6_ev = e6_has_p11 or e6_has_edge
+    e6_readiness = "PAPER_FORWARD_ACTIVE" if e6_ev else "SIM_VERIFIED_AWAITING_RPC"
+
+    # Vectors 7, 8, 9: Real-PC Verified Core Diamonds
+    e7_ev = has_summary_real_pc or (gm_doc is not None) or (leb_doc is not None) or (edge_doc is not None) or (lake_doc is not None)
+    e8_ev = has_summary_real_pc or (gm_doc is not None) or (leb_doc is not None) or (xarb_doc is not None) or (lake_doc is not None)
+    e9_ev = has_summary_real_pc or (gm_doc is not None) or (leb_doc is not None) or (edge_doc is not None) or (lake_doc is not None)
+    e7_readiness = "REAL_PC_VERIFIED_ACTIVE" if e7_ev else "SIM_VERIFIED_AWAITING_RPC"
+    e8_readiness = "REAL_PC_VERIFIED_ACTIVE" if e8_ev else "SIM_VERIFIED_AWAITING_RPC"
+    e9_readiness = "REAL_PC_VERIFIED_ACTIVE" if e9_ev else "SIM_VERIFIED_AWAITING_RPC"
+
+    # Vector 10: SVI Funding-Financed OTM Crash Put Insurance (P04 Deribit Vol Surface)
+    e10_ev = (p04_doc is not None) or ("P04" in lake_books) or (lake_doc is not None)
+    e10_readiness = "REAL_PC_LIVE_SCANNER_READY" if e10_ev else "SIM_VERIFIED_AWAITING_RPC"
+    if isinstance(p04_doc, Mapping) and isinstance(p04_doc.get("bvol_history"), Mapping):
+        bh = p04_doc["bvol_history"]
+        e10_note = (
+            f"P04 Deribit/BVOL live surface: IV {bh.get('latest_iv_pct', '—')}% vs RV {bh.get('latest_rv_pct', '—')}% "
+            f"(VRP {bh.get('latest_vrp_points', '—')} pts) · arb-free SVI tail shield"
+        )
+    else:
+        e10_note = "Gatheral-Jacquier arb-free SVI; convex -30%/-50% crash payoff enables higher safe core vol"
 
     opportunities: List[Dict[str, Any]] = [
         {
@@ -736,12 +1242,16 @@ def build_edge_case_opportunity_radar(
             "module": "apex/strategies/flashloan_master_engine.py",
             "venues": ["UniV4", "BalancerV3", "Morpho", "HyperEVM"],
             "capital_efficiency": "Zero principal · EIP-1153 flash accounting (0 bp)",
-            "expected_edge_note": f"${_v_net('V1_ATOMIC_DEX_ARB', 33.76):.2f}/bundle V1 + ${_v_net('V3_PEG_MINT_REDEEM', 1.16):.2f} V3",
+            "expected_edge_note": e1_note,
             "directional_margin_used_pct": 0.0,
-            "readiness": "SIM_VERIFIED_AWAITING_RPC",
+            "readiness": e1_readiness,
             "safety_gates": f"{gates_passed}/{gates_total} PASS",
-            "unlock_requirement": "Private RPC + Flashbots/builder bundle relay + audited executor contract",
-            "provenance_tier": "DRY_RUN_PLAN_ONLY",
+            "unlock_requirement": "Live scanner active (disarmed); live gated on private WS RPC + APEX_FLASHLOAN_MEV_LIVE_ARMED=1" if e1_ev else "Private RPC + Flashbots/builder bundle relay + audited executor contract",
+            "provenance_tier": "LIVE_ONCHAIN_READONLY_RPC" if e1_ev else "DRY_RUN_PLAN_ONLY",
+            "evidence_verified": e1_ev,
+            "evidence_sources": _sources("onchain_mev"),
+            "live_order_capable": False,
+            **_rail_meta("ZERO_CAP_MEV_FLASHLOAN_11BOTS"),
         },
         {
             "id": "EDGE_02_OEV_LIQUIDATION",
@@ -750,12 +1260,16 @@ def build_edge_case_opportunity_radar(
             "module": "apex/strategies/defi_liquidation_keeper.py",
             "venues": ["Aave", "Morpho", "HyperLend", "OEV Auction"],
             "capital_efficiency": "Zero balance-sheet risk · atomic repay+seize",
-            "expected_edge_note": f"${_v_net('V2_OEV_LIQUIDATION', 98.71):.2f}/liq · anti-correlated crisis alpha",
+            "expected_edge_note": e2_note,
             "directional_margin_used_pct": 0.0,
-            "readiness": "SIM_VERIFIED_AWAITING_RPC",
+            "readiness": e2_readiness,
             "safety_gates": f"{gates_passed}/{gates_total} PASS",
-            "unlock_requirement": "Sub-second oracle mempool watcher + OEV auction bidder key",
-            "provenance_tier": "DRY_RUN_PLAN_ONLY",
+            "unlock_requirement": "Live keeper indexer active (disarmed); live gated on private RPC + APEX_FLASHLOAN_MEV_LIVE_ARMED=1" if e2_ev else "Sub-second oracle mempool watcher + OEV auction bidder key",
+            "provenance_tier": "LIVE_ONCHAIN_HYPEREVM_KEEPER" if e2_has_hl else ("LIVE_ONCHAIN_READONLY_RPC" if e2_has_mev else "DRY_RUN_PLAN_ONLY"),
+            "evidence_verified": e2_ev,
+            "evidence_sources": _sources("hyperlend_indexer", "onchain_mev"),
+            "live_order_capable": False,
+            **_rail_meta("ZERO_CAP_MEV_FLASHLOAN_11BOTS"),
         },
         {
             "id": "EDGE_03_REFI_JIT_SOLVER",
@@ -764,12 +1278,16 @@ def build_edge_case_opportunity_radar(
             "module": "apex/strategies/intent_rfq_solver.py",
             "venues": ["CoW Swap", "UniswapX", "UniV4 Hooks", "Euler V2"],
             "capital_efficiency": "Single-block liquidity · zero overnight inventory",
-            "expected_edge_note": f"V4 ${_v_net('V4_ATOMIC_REFI_LOOP', 5464.63):,.0f} · V5 ${_v_net('V5_JIT_LIQUIDITY', 669.82):.0f} · V6 ${_v_net('V6_CROSS_DOMAIN_SOLVER', 883.04):.0f}",
+            "expected_edge_note": e3_note,
             "directional_margin_used_pct": 0.0,
-            "readiness": "SIM_VERIFIED_AWAITING_RPC",
+            "readiness": e3_readiness,
             "safety_gates": f"{gates_passed}/{gates_total} PASS",
-            "unlock_requirement": "Solver bond + private orderflow auction endpoint",
-            "provenance_tier": "DRY_RUN_PLAN_ONLY",
+            "unlock_requirement": "Live V4/V5 evaluator active (disarmed); live gated on APEX_DEFI_CLMM_LIVE_ARMED=1" if e3_ev else "Solver bond + private orderflow auction endpoint",
+            "provenance_tier": "LIVE_ONCHAIN_READONLY_RPC" if e3_has_mev else "DRY_RUN_PLAN_ONLY",
+            "evidence_verified": e3_ev,
+            "evidence_sources": _sources("onchain_mev", "max_profit_blueprint", "defi_yields", "lake_suite"),
+            "live_order_capable": False,
+            **_rail_meta("DEFI_YIELD_ACTIVE_CLMM_LP"),
         },
         {
             "id": "EDGE_04_HYPEREVM_HYPERCORE",
@@ -778,12 +1296,16 @@ def build_edge_case_opportunity_radar(
             "module": "apex/strategies/hyperevm_arb.py",
             "venues": ["Hyperliquid", "HyperEVM"],
             "capital_efficiency": "Native dual-domain settlement inside HL ecosystem",
-            "expected_edge_note": "Captures AMM vs L2 orderbook basis dislocations on HYPE/spot pairs",
+            "expected_edge_note": e4_note,
             "directional_margin_used_pct": 4.0,
-            "readiness": "SIM_VERIFIED_AWAITING_RPC",
+            "readiness": e4_readiness,
             "safety_gates": "Lookahead PASS",
-            "unlock_requirement": "HyperEVM RPC node + precompile bridge read/write approval",
-            "provenance_tier": "PAPER_SHADOW_ONLY",
+            "unlock_requirement": "HyperEVM #999 scanner live (disarmed); live gated on APEX_FLASHLOAN_MEV_LIVE_ARMED=1" if e4_ev else "HyperEVM RPC node + precompile bridge read/write approval",
+            "provenance_tier": "LIVE_ONCHAIN_READONLY_RPC" if e4_ev else "PAPER_SHADOW_ONLY",
+            "evidence_verified": e4_ev,
+            "evidence_sources": _sources("onchain_mev", "edge_scanner"),
+            "live_order_capable": False,
+            **_rail_meta("ZERO_CAP_MEV_FLASHLOAN_11BOTS"),
         },
         {
             "id": "EDGE_05_SOLANA_JITO_PUMPFUN",
@@ -791,13 +1313,17 @@ def build_edge_case_opportunity_radar(
             "name": "Solana Jito Atomic Bundle & PumpFun Bonding-Curve Edge",
             "module": "apex/strategies/solana_atomic_arb.py",
             "venues": ["Solana Jito", "PumpFun", "Raydium", "Kamino"],
-            "capital_efficiency": "0-bp Kamino/Marginfi flashloan + atomic Jito tip",
-            "expected_edge_note": "Captures cross-AMM migration & pool dispersion without directional bag-holding",
+            "capital_efficiency": "Kamino (>=1bp) / MarginFi V2 (0bp) flashloan + atomic Jito tip",
+            "expected_edge_note": e5_note,
             "directional_margin_used_pct": 0.0,
-            "readiness": "SIM_VERIFIED_AWAITING_RPC",
+            "readiness": e5_readiness,
             "safety_gates": "Atomic revert-on-loss",
-            "unlock_requirement": "Dedicated Solana Geyser gRPC + Jito block-engine endpoint",
-            "provenance_tier": "DRY_RUN_PLAN_ONLY",
+            "unlock_requirement": "Solana Jito/Bubloo scanner active (disarmed); live gated on dedicated RPC + APEX_FLASHLOAN_MEV_LIVE_ARMED=1" if e5_ev else "Dedicated Solana Geyser gRPC + Jito block-engine endpoint",
+            "provenance_tier": "LIVE_ONCHAIN_READONLY_RPC" if e5_ev else "DRY_RUN_PLAN_ONLY",
+            "evidence_verified": e5_ev,
+            "evidence_sources": _sources("solana_jito", "bubblemap", "onchain_mev"),
+            "live_order_capable": False,
+            **_rail_meta("ZERO_CAP_MEV_FLASHLOAN_11BOTS"),
         },
         {
             "id": "EDGE_06_POLYMARKET_DUTCH_BOOK",
@@ -806,12 +1332,16 @@ def build_edge_case_opportunity_radar(
             "module": "apex/strategies/prediction_outcome_super_engine.py",
             "venues": ["Polymarket", "Kalshi", "HL Outcomes"],
             "capital_efficiency": "Binary probability sum < 1.00 risk-free lock",
-            "expected_edge_note": "Exploits mutually-exclusive outcome mispricings & cross-venue binary spreads",
+            "expected_edge_note": "P11 weather & outcome resolution journal active · cross-venue binary parity" if e6_has_p11 else "Exploits mutually-exclusive outcome mispricings & cross-venue binary spreads",
             "directional_margin_used_pct": 6.0,
-            "readiness": "PAPER_FORWARD_ACTIVE",
-            "safety_gates": "Real HL Outcomes tape",
-            "unlock_requirement": "Polygon CLOB API + Kalshi feed for full 3-venue execution",
+            "readiness": e6_readiness,
+            "safety_gates": "Real HL Outcomes + P11 tape" if e6_ev else "Awaiting P11/Outcomes feed",
+            "unlock_requirement": "P11 paper forward active (disarmed); live gated on jurisdiction sign-off + APEX_PREDICTION_LIVE_ARMED=1" if e6_ev else "Polygon CLOB API + Kalshi feed for full 3-venue execution",
             "provenance_tier": "PAPER_SHADOW_ONLY",
+            "evidence_verified": e6_ev,
+            "evidence_sources": _sources("p11_weather", "lake_suite", "edge_scanner"),
+            "live_order_capable": False,
+            **_rail_meta("PREDICTION_MARKETS_WEATHER"),
         },
         {
             "id": "EDGE_07_SPOT_PERP_NOTICES",
@@ -822,10 +1352,14 @@ def build_edge_case_opportunity_radar(
             "capital_efficiency": "Delta-hedged carry + structural squeeze capture",
             "expected_edge_note": "Real-PC #1 Diamond: SR +2.65 · +$150k cumulative attribution",
             "directional_margin_used_pct": 12.0,
-            "readiness": "REAL_PC_VERIFIED_ACTIVE",
+            "readiness": e7_readiness,
             "safety_gates": "Lookahead PASS · 0.00 residual",
-            "unlock_requirement": "Active in Real-PC paper shadow; live gated on owner mainnet arming",
-            "provenance_tier": "REAL_PC_DATA_ONLY",
+            "unlock_requirement": "Active in Real-PC paper shadow; live gated on APEX_CEX_MULTI_VENUE_LIVE_ARMED=1",
+            "provenance_tier": "REAL_PC_DATA_ONLY" if e7_ev else "DRY_RUN_PLAN_ONLY",
+            "evidence_verified": e7_ev,
+            "evidence_sources": _sources("grand_main_summary", "live_edge_book", "edge_scanner", "lake_suite"),
+            "live_order_capable": False,
+            **_rail_meta("CEX_MULTI_VENUE_PERP_SPOT"),
         },
         {
             "id": "EDGE_08_HYPE_NATIVE_CARRY",
@@ -836,10 +1370,14 @@ def build_edge_case_opportunity_radar(
             "capital_efficiency": "Single-venue unified collateral · zero bridge lag",
             "expected_edge_note": "Real-PC Native HL Diamond: SR +5.73 (HYPE) & SR +1.58 (Carry+Unlock)",
             "directional_margin_used_pct": 14.0,
-            "readiness": "REAL_PC_VERIFIED_ACTIVE",
+            "readiness": e8_readiness,
             "safety_gates": "Strict 5% coin cap",
-            "unlock_requirement": "Active on real PC data; same-account eligible on Hyperliquid",
-            "provenance_tier": "REAL_PC_DATA_ONLY",
+            "unlock_requirement": "Active on real PC data; live gated on APEX_HL_UNIVERSAL_LIVE_ARMED=1 + ARM MAINNET",
+            "provenance_tier": "REAL_PC_DATA_ONLY" if e8_ev else "DRY_RUN_PLAN_ONLY",
+            "evidence_verified": e8_ev,
+            "evidence_sources": _sources("grand_main_summary", "live_edge_book", "xarb_engine", "lake_suite"),
+            "live_order_capable": False,
+            **_rail_meta("HL_UNIVERSAL_PERP_HIP3"),
         },
         {
             "id": "EDGE_09_ORACLE_MARK_BACKSTOP",
@@ -850,10 +1388,14 @@ def build_edge_case_opportunity_radar(
             "capital_efficiency": "Convex mean-reversion during forced liquidations & weekend closes",
             "expected_edge_note": "Negative crisis correlation (-0.48 rho) offsets directional drawdowns",
             "directional_margin_used_pct": 8.0,
-            "readiness": "REAL_PC_VERIFIED_ACTIVE",
+            "readiness": e9_readiness,
             "safety_gates": "Corporate-action guard",
-            "unlock_requirement": "Active in Wave 21 panel; 24/7 XYZ tape live",
-            "provenance_tier": "REAL_PC_DATA_ONLY",
+            "unlock_requirement": "Active in Wave 21 panel; live gated on APEX_HL_UNIVERSAL_LIVE_ARMED=1",
+            "provenance_tier": "REAL_PC_DATA_ONLY" if e9_ev else "DRY_RUN_PLAN_ONLY",
+            "evidence_verified": e9_ev,
+            "evidence_sources": _sources("grand_main_summary", "live_edge_book", "edge_scanner", "lake_suite"),
+            "live_order_capable": False,
+            **_rail_meta("HL_UNIVERSAL_PERP_HIP3"),
         },
         {
             "id": "EDGE_10_SVI_FUNDED_PUTS",
@@ -862,27 +1404,45 @@ def build_edge_case_opportunity_radar(
             "module": "apex/options/vol_surface_tail_hedge.py",
             "venues": ["Deribit", "OKX Options"],
             "capital_efficiency": "<=25% realized funding surplus · $0 principal borrowed",
-            "expected_edge_note": "Gatheral-Jacquier arb-free SVI; convex -30%/-50% crash payoff enables higher safe core vol",
+            "expected_edge_note": e10_note,
             "directional_margin_used_pct": 0.0,
-            "readiness": "OFFLINE_CERTIFIED_A_PLUS",
+            "readiness": e10_readiness,
             "safety_gates": "Arbitrage-free SVI PASS",
-            "unlock_requirement": "Deribit/OKX verified fee schedule & options account",
-            "provenance_tier": "OFFLINE_CERTIFICATION_PREVIEW",
+            "unlock_requirement": "P04 Deribit vol-surface scanner active (disarmed); live gated on APEX_DERIBIT_LIVE_ARMED=1" if e10_ev else "Deribit/OKX verified fee schedule & options account",
+            "provenance_tier": "LIVE_PUBLIC_RECORDER" if e10_ev else "OFFLINE_CERTIFICATION_PREVIEW",
+            "evidence_verified": e10_ev,
+            "evidence_sources": _sources("p04_deribit", "lake_suite"),
+            "live_order_capable": False,
+            **_rail_meta("DERIBIT_OPTIONS_VOL_SURFACE"),
         },
     ]
 
-    active_real = sum(1 for o in opportunities if o["readiness"] == "REAL_PC_VERIFIED_ACTIVE")
+    real_pc_verified_count = sum(1 for o in opportunities if o["readiness"] == "REAL_PC_VERIFIED_ACTIVE")
+    live_scanner_active_count = sum(
+        1 for o in opportunities if o["readiness"] in ("REAL_PC_LIVE_SCANNER_READY", "LIVE_SCANNER_ACTIVE_DISARMED")
+    )
+    active_real = sum(1 for o in opportunities if o["readiness"] in _RADAR_REAL_PC_OR_SCANNER_READINESS)
     paper_active = sum(1 for o in opportunities if o["readiness"] == "PAPER_FORWARD_ACTIVE")
-    sim_ready = sum(1 for o in opportunities if o["readiness"] in ("SIM_VERIFIED_AWAITING_RPC", "OFFLINE_CERTIFIED_A_PLUS"))
+    active_vectors_count = sum(1 for o in opportunities if o["readiness"] in _RADAR_ACTIVE_READINESS)
+    sim_ready = sum(1 for o in opportunities if o["readiness"] in _RADAR_SIM_OFFLINE_READINESS)
+    live_rail_built_count = sum(
+        1 for o in opportunities if o["live_rail_status"] == _RADAR_LIVE_RAIL_STATUS_BUILT_DISARMED
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,
         "execution_mode": EXECUTION_MODE,
         "live_order_capable": False,
         "total_vectors": len(opportunities),
+        "active_vectors_count": active_vectors_count,
         "real_pc_active_count": active_real,
+        "real_pc_verified_count": real_pc_verified_count,
+        "live_scanner_active_count": live_scanner_active_count,
         "paper_forward_count": paper_active,
         "sim_verified_count": sim_ready,
+        "live_rail_built_disarmed_count": live_rail_built_count,
+        "live_rail_matrix_verified": bool(rail_matrix_doc is not None),
+        "evidence_artifacts_detected": ev["detected"],
         "safety_gates_passed": gates_passed,
         "safety_gates_total": gates_total,
         "opportunities": opportunities,
@@ -1053,6 +1613,8 @@ def build_independent_multi_stack_payload(
     *,
     equity_usd: Decimal = Decimal("200000.00"),
     live: bool = False,
+    root: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Build the complete UI & telemetry payload for all 6 independent stacks,
     same-account pre-execution netting, 10-vector edge-case radar, and 200-300% frontier.
@@ -1198,6 +1760,8 @@ def build_independent_multi_stack_payload(
     radar = build_edge_case_opportunity_radar(
         flashloan_suite=flashloan_suite or (sum_d.get("flashloan_mev_suite") if isinstance(sum_d.get("flashloan_mev_suite"), Mapping) else None),
         summary_data=sum_d,
+        root=root,
+        state_dir=state_dir,
     )
 
     return {
@@ -1235,7 +1799,7 @@ def load_from_disk_summary(root: Path) -> Dict[str, Any]:
                         fwd_d = obj
             except (OSError, ValueError):
                 pass
-    return build_independent_multi_stack_payload(summary_data=sum_d, forward_data=fwd_d, live=False)
+    return build_independent_multi_stack_payload(summary_data=sum_d, forward_data=fwd_d, live=False, root=base)
 
 
 # ======================================================================================================
