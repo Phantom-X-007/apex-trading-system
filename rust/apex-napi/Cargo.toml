@@ -3,7 +3,7 @@ name = "apex-napi"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Zero-dep Node-API v8 native addon exposing all 13 apex-core hot-path kernels to Node.js with exact BigInt/string precision"
+description = "Zero-dep Node-API v8 native addon exposing all 16 apex-core hot-path kernels (13 AMM/speed-stack + 3 fleet) to Node.js with exact BigInt/string precision"
 publish = false
 
 [lib]

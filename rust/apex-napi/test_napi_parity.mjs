@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /**
  * Comprehensive parity, adversarial type-safety, fail-closed, and hrtime.bigint() latency
- * verification suite for `rust/apex-napi` across all 13 `apex-core` hot-path kernels.
+ * verification suite for `rust/apex-napi` across all 16 `apex-core` hot-path kernels
+ * (13 AMM/speed-stack kernels + 3 fleet kernels, the latter also cross-checked against the
+ * exact JS BigInt twins in `fleet_twins.mjs`).
  *
  * Usage:
  *   node rust/apex-napi/test_napi_parity.mjs           # human-readable report + assertions
@@ -21,6 +23,7 @@ import bridge, {
   KERNELS,
   createBridge,
 } from "./index.mjs";
+import * as fleetTwins from "./fleet_twins.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -230,6 +233,17 @@ def mc_hop(h):
     if k == "sui_deepbook_clob": return {"kind": k, **deepbook_kw(h)}
     return {"kind": k}
 
+def ints(d):
+    return {k: (v if isinstance(v, bool) else int(v)) for k, v in d.items()}
+
+def fk_erc4626_kw(p):
+    kw = ints({k: v for k, v in p.items() if k not in ("pendle", "oracle")})
+    if p.get("pendle") is not None:
+        kw["pendle"] = ints(p["pendle"])
+    if p.get("oracle") is not None:
+        kw["oracle"] = ints(p["oracle"])
+    return kw
+
 payload = json.load(sys.stdin)
 results = []
 for vec in payload:
@@ -269,6 +283,12 @@ for vec in payload:
         elif k == "mc_optimal_multichain_cycle_borrow":
             hops = [mc_hop(h) for h in a[0]]
             val = CB.fast_optimal_multichain_cycle_borrow(hops, int(a[1]), int(a[2]), int(a[4]), borrow_min=int(a[3]))
+        elif k == "mc_erc4626_pendle_quote":
+            val = CB.fast_erc4626_pendle_quote(**fk_erc4626_kw(a[0]))
+        elif k == "mc_pga_nash_tip_wei":
+            val = CB.fast_pga_nash_tip_wei(*[int(x) for x in a])
+        elif k == "mc_hypercore_evm_arb_quote":
+            val = CB.fast_hypercore_evm_arb_quote(**ints(a[0]))
         else:
             raise ValueError(f"unknown kernel {k}")
         results.append({"ok": True, "value": norm(val)})
@@ -280,6 +300,7 @@ print(json.dumps({
         "speed_stack": CB.speed_stack_contract(),
         "solana_amm": CB.solana_amm_contract(),
         "multichain_amm": CB.multichain_amm_contract(),
+        "fleet_kernels": CB.fleet_kernels_contract(),
     },
     "results": results,
 }))
@@ -306,6 +327,7 @@ function testFailClosedWhenAbsent() {
   assert.equal(absent.speed_stack_contract(), null);
   assert.equal(absent.solana_amm_contract(), null);
   assert.equal(absent.multichain_amm_contract(), null);
+  assert.equal(absent.fleet_kernels_contract(), null);
   assert.equal(absent.status().nativeLoaded, false);
 
   const ms = absent.eval_meme_shield_bitmask(true, true, true, 0n, 0n, 0n, 10_000_000n, 0n, false, false);
@@ -852,7 +874,155 @@ function buildParityVectors() {
         U64_MAX,
       ],
     },
+
+    // ---------------------------------------------------------------------------------------- 14-16. fleet_kernels
+    {
+      label: "fk_erc4626/oz_offset3_pendle_oracle_golden",
+      kernel: "mc_erc4626_pendle_quote",
+      args: [
+        {
+          total_assets: 1_000_000n,
+          total_supply: 999_000n,
+          decimals_offset: 3n,
+          assets_in: 12_345n,
+          shares_in: 12_345n,
+          pendle: { pt_to_sy_rate_e18: (95n * E18) / 100n, sy_exchange_rate_e18: E18, expiry_ts: 15_768_000n, now_ts: 0n, reference_apr_bps: 800n },
+          oracle: {
+            fast_price_e18: 2_010n * E18,
+            fast_publish_ts: 1_700_000_000n,
+            slow_price_e18: 2_000n * E18,
+            slow_updated_ts: 1_699_999_000n,
+            now_ts: 1_700_000_005n,
+            max_fast_age_secs: 10n,
+            max_slow_age_secs: 3_600n,
+            cost_bps: 10n,
+            min_edge_bps: 20n,
+          },
+        },
+      ],
+    },
+    {
+      label: "fk_erc4626/empty_vault_only",
+      kernel: "mc_erc4626_pendle_quote",
+      args: [{ total_assets: 0n, total_supply: 0n, assets_in: E18, shares_in: E18, pendle: null }],
+    },
+    {
+      label: "fk_erc4626/pendle_above_par_conf_oracle_strings",
+      kernel: "mc_erc4626_pendle_quote",
+      args: [
+        {
+          total_assets: "123456789012345678901234",
+          total_supply: "120000000000000000000000000",
+          decimals_offset: "6",
+          assets_in: "999999999999999999",
+          shares_in: "1000000000000000000000",
+          pendle: { pt_to_sy_rate_e18: "920000000000000000", sy_exchange_rate_e18: "1100000000000000000", expiry_ts: "1800000000", now_ts: "1700000000", reference_apr_bps: "-50" },
+          oracle: {
+            fast_price_e18: "1990000000000000000000",
+            fast_conf_e18: "4000000000000000000",
+            fast_publish_ts: "1700000000",
+            slow_price_e18: "2000000000000000000000",
+            slow_updated_ts: "1699996400",
+            now_ts: "1700000000",
+            max_fast_age_secs: "5",
+            max_slow_age_secs: "3600",
+            min_edge_bps: "25",
+          },
+        },
+      ],
+    },
+    {
+      label: "fk_erc4626/u128_boundary_previews",
+      kernel: "mc_erc4626_pendle_quote",
+      args: [{ total_assets: U128_MAX - 1n, total_supply: (1n << 127n), decimals_offset: 0n, assets_in: 1n, shares_in: 1n }],
+    },
+    {
+      label: "fk_erc4626/share_price_overflow_refusal",
+      kernel: "mc_erc4626_pendle_quote",
+      args: [{ total_assets: U128_MAX - 1n, total_supply: 0n, assets_in: 1n, shares_in: 1n }],
+    },
+    {
+      label: "fk_erc4626/expired_pendle_refusal",
+      kernel: "mc_erc4626_pendle_quote",
+      args: [{ total_assets: 10n, total_supply: 10n, pendle: { pt_to_sy_rate_e18: E18, sy_exchange_rate_e18: E18, expiry_ts: 100n, now_ts: 100n } }],
+    },
+    {
+      label: "fk_erc4626/stale_chainlink_refusal",
+      kernel: "mc_erc4626_pendle_quote",
+      args: [
+        {
+          total_assets: 10n,
+          total_supply: 10n,
+          oracle: {
+            fast_price_e18: E18,
+            fast_publish_ts: 1_000n,
+            slow_price_e18: E18,
+            slow_updated_ts: 0n,
+            now_ts: 1_000n,
+            max_fast_age_secs: 5n,
+            max_slow_age_secs: 999n,
+            min_edge_bps: 1n,
+          },
+        },
+      ],
+    },
+    {
+      label: "fk_erc4626/offset19_refusal",
+      kernel: "mc_erc4626_pendle_quote",
+      args: [{ total_assets: 10n, total_supply: 10n, decimals_offset: 19n }],
+    },
+    { label: "fk_pga/golden_k4", kernel: "mc_pga_nash_tip_wei", args: [E18, E18 / 100n, 3n, 10_000n, 9_000n] },
+    { label: "fk_pga/no_rivals_zero_tip", kernel: "mc_pga_nash_tip_wei", args: [1_000_000n, 100_000n, 0n, 5_000n, 5_000n] },
+    { label: "fk_pga/cap_binds", kernel: "mc_pga_nash_tip_wei", args: [1_000_000_000n, 0n, 1n, 10_000n, 100n] },
+    { label: "fk_pga/negative_ev_fail_closed", kernel: "mc_pga_nash_tip_wei", args: [100n, 1_001n, 5n, 5_000n, 9_000n] },
+    { label: "fk_pga/i128_max_10000_rivals", kernel: "mc_pga_nash_tip_wei", args: [I128_MAX, 0n, 10_000n, 10_000n, 10_000n] },
+    { label: "fk_pga/string_args", kernel: "mc_pga_nash_tip_wei", args: ["1000000000000000000", "0", "1", "7500", "5000"] },
+    { label: "fk_pga/inclusion_over_bps_refusal", kernel: "mc_pga_nash_tip_wei", args: [E18, 0n, 1n, 10_001n, 5_000n] },
+    { label: "fk_pga/gross_over_i128_refusal", kernel: "mc_pga_nash_tip_wei", args: [I128_MAX + 1n, 0n, 1n, 10_000n, 5_000n] },
+    { label: "fk_arb/golden_buy_evm_sell_core", kernel: "mc_hypercore_evm_arb_quote", args: [fleetArb()] },
+    { label: "fk_arb/reverse_buy_core_unprofitable", kernel: "mc_hypercore_evm_arb_quote", args: [fleetArb({ buy_on_evm: false })] },
+    {
+      label: "fk_arb/hl_fee_tiers_strings",
+      kernel: "mc_hypercore_evm_arb_quote",
+      args: [
+        fleetArb({
+          size_e18: "123456789000000000000",
+          core_px_e18: "38912345678901234567",
+          evm_px_e18: "39012345678901234567",
+          buy_on_evm: false,
+          core_fee_ppm: "405",
+          evm_fee_ppm: "3000",
+          slippage_bps: "3",
+          gas_cost_wei: "12345678901234567",
+          min_profit_usd_e6: "0",
+        }),
+      ],
+    },
+    { label: "fk_arb/stale_hype_refusal", kernel: "mc_hypercore_evm_arb_quote", args: [fleetArb({ hype_px_ms: 1_700_000_000_500n - 1_001n })] },
+    { label: "fk_arb/clock_skew_refusal", kernel: "mc_hypercore_evm_arb_quote", args: [fleetArb({ evm_quote_ms: 1_700_000_000_501n })] },
+    { label: "fk_arb/overflow_refusal", kernel: "mc_hypercore_evm_arb_quote", args: [fleetArb({ size_e18: U128_MAX, evm_px_e18: U128_MAX / 2n })] },
+    { label: "fk_arb/zero_size_refusal", kernel: "mc_hypercore_evm_arb_quote", args: [fleetArb({ size_e18: 0n })] },
   ];
+}
+
+function fleetArb(over = {}) {
+  return {
+    size_e18: 1_000n * E18,
+    core_px_e18: 25n * E18 + E18 / 10n,
+    evm_px_e18: 25n * E18,
+    buy_on_evm: true,
+    core_fee_ppm: 450n,
+    slippage_bps: 5n,
+    gas_cost_wei: 600_000_000_000_000n,
+    hype_px_e18: 25n * E18,
+    min_profit_usd_e6: 5_000_000n,
+    now_ms: 1_700_000_000_500n,
+    core_quote_ms: 1_700_000_000_400n,
+    evm_quote_ms: 1_700_000_000_300n,
+    hype_px_ms: 1_700_000_000_000n,
+    max_quote_age_ms: 1_000n,
+    ...over,
+  };
 }
 
 // ------------------------------------------------------------------------------------------------ 3. Adversarial type & float-loss refusal tests
@@ -989,6 +1159,46 @@ function testAdversarialTypeAndFloatRefusals() {
   const hugeHops = new Array(5);
   assert.throws(() => bridge.solana_cycle_prescreen(hugeHops), RangeError);
   assert.throws(() => bridge.mc_optimal_multichain_cycle_borrow(hugeHops, 1n, 10_000n, 0n, 100n), RangeError);
+
+  // Fleet kernels: native and JS twin refuse the same inputs with the same error class (floats, NaN, Infinity, negatives,
+  // wrong arity, arrays, missing fields); `pendle: null` equals an absent section.
+  const vaultIn = { total_assets: 1_000n, total_supply: 1_000n, assets_in: 7n, shares_in: 7n };
+  const arbIn = fleetArb();
+  const cases = [
+    [TypeError, (k) => k.mc_pga_nash_tip_wei(1e18, 0n, 1n, 10_000n, 5_000n)],
+    [TypeError, (k) => k.mc_pga_nash_tip_wei(NaN, 0n, 1n, 10_000n, 5_000n)],
+    [TypeError, (k) => k.mc_pga_nash_tip_wei(Infinity, 0n, 1n, 10_000n, 5_000n)],
+    [TypeError, (k) => k.mc_pga_nash_tip_wei(1n, 0n, 1n, 10_000n)],
+    [TypeError, (k) => k.mc_pga_nash_tip_wei(1n, 0n, 1n, 10_000n, "5000.5")],
+    [RangeError, (k) => k.mc_pga_nash_tip_wei(-1n, 0n, 1n, 10_000n, 5_000n)],
+    [RangeError, (k) => k.mc_pga_nash_tip_wei(1n, 0n, 1n << 32n, 10_000n, 5_000n)],
+    [RangeError, (k) => k.mc_pga_nash_tip_wei(U128_MAX + 1n, 0n, 1n, 10_000n, 5_000n)],
+    [RangeError, (k) => k.mc_pga_nash_tip_wei("", 0n, 1n, 10_000n, 5_000n)],
+    [TypeError, (k) => k.mc_erc4626_pendle_quote([1n, 1n])],
+    [TypeError, (k) => k.mc_erc4626_pendle_quote(null)],
+    [TypeError, (k) => k.mc_erc4626_pendle_quote({ total_assets: 1n })],
+    [TypeError, (k) => k.mc_erc4626_pendle_quote({ ...vaultIn, assets_in: 7.5 })],
+    [TypeError, (k) => k.mc_erc4626_pendle_quote({ ...vaultIn, decimals_offset: null })],
+    [TypeError, (k) => k.mc_erc4626_pendle_quote({ ...vaultIn, pendle: [] })],
+    [TypeError, (k) => k.mc_erc4626_pendle_quote({ ...vaultIn, pendle: { pt_to_sy_rate_e18: E18, sy_exchange_rate_e18: E18, expiry_ts: 10n } })],
+    [RangeError, (k) => k.mc_erc4626_pendle_quote({ ...vaultIn, pendle: { pt_to_sy_rate_e18: E18, sy_exchange_rate_e18: E18, expiry_ts: 1n << 63n, now_ts: 0n } })],
+    [TypeError, (k) => k.mc_hypercore_evm_arb_quote({ ...arbIn, core_px_e18: 25.1 })],
+    [TypeError, (k) => k.mc_hypercore_evm_arb_quote({ ...arbIn, buy_on_evm: 1n })],
+    [TypeError, (k) => k.mc_hypercore_evm_arb_quote({ ...arbIn, now_ms: Date.now() })],
+    [TypeError, (k) => k.mc_hypercore_evm_arb_quote(arbIn, arbIn)],
+    [RangeError, (k) => k.mc_hypercore_evm_arb_quote({ ...arbIn, slippage_bps: 10_000n })],
+    [RangeError, (k) => k.mc_hypercore_evm_arb_quote({ ...arbIn, core_fee_ppm: 1n << 32n })],
+  ];
+  for (const [cls, call] of cases) {
+    assert.throws(() => call(bridge), cls, `native: ${call}`);
+    assert.throws(() => call(fleetTwins), cls, `JS twin: ${call}`);
+  }
+  assert.deepEqual(
+    bridge.mc_erc4626_pendle_quote({ ...vaultIn, pendle: null, oracle: undefined }),
+    bridge.mc_erc4626_pendle_quote(vaultIn),
+  );
+  assert.deepEqual(fleetTwins.mc_erc4626_pendle_quote({ ...vaultIn, pendle: null }), bridge.mc_erc4626_pendle_quote(vaultIn));
+  assert.equal(bridge.mc_erc4626_pendle_quote(vaultIn).pendle, null);
 }
 
 // ------------------------------------------------------------------------------------------------ 4. Microsecond latency benchmark (all 13 kernels)
@@ -1040,12 +1250,14 @@ function main() {
   assert.equal(bridge.speed_stack_contract(), EXPECTED_CONTRACTS.speed_stack);
   assert.equal(bridge.solana_amm_contract(), EXPECTED_CONTRACTS.solana_amm);
   assert.equal(bridge.multichain_amm_contract(), EXPECTED_CONTRACTS.multichain_amm);
+  assert.equal(bridge.fleet_kernels_contract(), EXPECTED_CONTRACTS.fleet_kernels);
+  assert.equal(bridge.fleet_kernels_contract(), fleetTwins.FLEET_KERNELS_CONTRACT);
 
   testAdversarialTypeAndFloatRefusals();
 
   const vectors = buildParityVectors();
   const coveredKernels = new Set(vectors.map((v) => v.kernel));
-  assert.equal(coveredKernels.size, 13, "Parity vectors must cover all 13 kernels");
+  assert.equal(coveredKernels.size, KERNELS.length, `Parity vectors must cover all ${KERNELS.length} kernels`);
 
   const pythonBin = detectPython();
   const pyTwin = runPythonReference(pythonBin, vectors, 0);
@@ -1054,6 +1266,7 @@ function main() {
   assert.equal(bridge.speed_stack_contract(), pyTwin.contracts.speed_stack);
   assert.equal(bridge.solana_amm_contract(), pyTwin.contracts.solana_amm);
   assert.equal(bridge.multichain_amm_contract(), pyTwin.contracts.multichain_amm);
+  assert.equal(bridge.fleet_kernels_contract(), pyTwin.contracts.fleet_kernels);
 
   let passedCount = 0;
   let refusalCount = 0;
@@ -1078,6 +1291,23 @@ function main() {
       refTwin.ok,
       `${vec.label}: ok mismatch (node=${JSON.stringify(nodeRes)}, python=${JSON.stringify(refTwin)})`,
     );
+    if (fleetTwins.FLEET_KERNELS.includes(vec.kernel)) {
+      // Third leg: the exact JS BigInt twin must agree with the native build bit for bit (values AND refusal text).
+      let jsRes;
+      try {
+        jsRes = { ok: true, value: serializeExact(fleetTwins[vec.kernel](...vec.args)) };
+      } catch (err) {
+        jsRes = { ok: false, error: `${err.name}: ${err.message}` };
+      }
+      assert.deepEqual(jsRes, nodeRes, `${vec.label}: JS BigInt twin vs native mismatch`);
+      if (!refTwin.ok) {
+        assert.equal(
+          refTwin.error.replace(/^ValueError: /, ""),
+          nodeRes.error.replace(/^RangeError: /, ""),
+          `${vec.label}: Python vs native refusal text`,
+        );
+      }
+    }
     if (nodeRes.ok) {
       assert.deepEqual(
         nodeRes.value,
@@ -1114,14 +1344,14 @@ function main() {
   if (JSON_MODE) {
     console.log(JSON.stringify(summary, null, 2));
   } else {
-    console.log(`[APEX-NAPI PARITY PASS] ${summary.kernelsVerified}/13 kernels, ${summary.vectorsTotal} vectors (${passedCount} value parity, ${refusalCount} refusal parity), 0 mismatches`);
+    console.log(`[APEX-NAPI PARITY PASS] ${summary.kernelsVerified}/${KERNELS.length} kernels, ${summary.vectorsTotal} vectors (${passedCount} value parity, ${refusalCount} refusal parity), 0 mismatches`);
     console.log(`  binary:  ${summary.binaryPath}`);
     console.log(`  version: ${summary.version}`);
     console.log("  latency (hrtime.bigint, warmup=500, samples=2000):");
     for (const [k, r] of Object.entries(latency)) {
       console.log(`    ${k.padEnd(36)} p50=${String(r.p50_us).padStart(6)} us  p95=${String(r.p95_us).padStart(6)} us  p99=${String(r.p99_us).padStart(6)} us`);
     }
-    console.log(`  max p99 across all 13 kernels: ${summary.maxP99Us} us`);
+    console.log(`  max p99 across all ${KERNELS.length} kernels: ${summary.maxP99Us} us`);
   }
 }
 

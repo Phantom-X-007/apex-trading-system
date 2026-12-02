@@ -1,17 +1,19 @@
 /**
  * Zero-dependency ESM loader for `rust/apex-napi` (Node-API v8 native addon).
  *
- * Exposes all 13 `apex-core` Rust hot-path kernels to Node.js with exact BigInt/string
+ * Exposes all 16 `apex-core` Rust hot-path kernels (13 AMM/speed-stack + 3 fleet kernels) to Node.js with exact BigInt/string
  * inputs & outputs (JS `number` floats are unconditionally refused at the native boundary).
  *
  * Fail-closed guarantee:
  *   - If the compiled native binary is absent, disabled (`APEX_NAPI_DISABLE=1`), fails to
- *     load, misses any kernel export, or fails any of the 3 contract checks, `nativeLoaded`
+ *     load, misses any kernel export, or fails any of the 4 contract checks, `nativeLoaded`
  *     is `false` (never crashes on import, safe for CI without prebuilt binaries).
  *   - When `nativeLoaded === false`:
  *       * `eval_meme_shield_bitmask` returns `{ passed: false, fail_bitmask: FAIL_INVALID_INPUT }`.
  *       * `eval_jito_ev_lamports` returns `{ passed: false, net_lamports: JITO_EV_INVALID }`.
- *       * All 11 quote/pricing/borrow kernels throw `ApexNapiUnavailableError`.
+ *       * All 14 quote/pricing/borrow/fleet kernels throw `ApexNapiUnavailableError`.
+ *   - Exact JS BigInt twins of the 3 fleet kernels live in `./fleet_twins.mjs` (pure, no native code) for callers
+ *     that want a bit-identical fallback instead of the fail-closed throw.
  *
  * Build locally:
  *   cargo build --release --manifest-path rust/apex-napi/Cargo.toml
@@ -20,6 +22,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { FLEET_KERNELS, FLEET_KERNELS_CONSTS, FLEET_KERNELS_CONTRACT_VERSION } from "./fleet_twins.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -111,7 +115,10 @@ export const EXPECTED_CONTRACTS = Object.freeze({
   speed_stack: buildContract("speed_stack/2", SPEED_STACK_CONSTS),
   solana_amm: buildContract("solana_amm/1", SOLANA_AMM_CONSTS),
   multichain_amm: buildContract("multichain_amm/2", MULTICHAIN_AMM_CONSTS),
+  fleet_kernels: buildContract(`fleet_kernels/${FLEET_KERNELS_CONTRACT_VERSION}`, FLEET_KERNELS_CONSTS),
 });
+
+export { FLEET_KERNELS };
 
 export const KERNELS = Object.freeze([
   "eval_meme_shield_bitmask",
@@ -127,6 +134,7 @@ export const KERNELS = Object.freeze([
   "mc_woofi_pmm_quote",
   "mc_sui_deepbook_clob_quote",
   "mc_optimal_multichain_cycle_borrow",
+  ...FLEET_KERNELS,
 ]);
 
 const REQUIRED_EXPORTS = Object.freeze([
@@ -134,6 +142,7 @@ const REQUIRED_EXPORTS = Object.freeze([
   "speed_stack_contract",
   "solana_amm_contract",
   "multichain_amm_contract",
+  "fleet_kernels_contract",
   ...KERNELS,
 ]);
 
@@ -214,6 +223,7 @@ function tryLoadNative(options = {}) {
         speed_stack: raw.speed_stack_contract(),
         solana_amm: raw.solana_amm_contract(),
         multichain_amm: raw.multichain_amm_contract(),
+        fleet_kernels: raw.fleet_kernels_contract(),
       };
       for (const [group, expected] of Object.entries(EXPECTED_CONTRACTS)) {
         if (actualContracts[group] !== expected) {
@@ -275,6 +285,7 @@ export function createBridge(options = {}) {
               speed_stack: raw.speed_stack_contract(),
               solana_amm: raw.solana_amm_contract(),
               multichain_amm: raw.multichain_amm_contract(),
+              fleet_kernels: raw.fleet_kernels_contract(),
             }
           : null,
         kernels: [...KERNELS],
@@ -285,6 +296,7 @@ export function createBridge(options = {}) {
     speed_stack_contract: loaded.nativeLoaded ? raw.speed_stack_contract : () => null,
     solana_amm_contract: loaded.nativeLoaded ? raw.solana_amm_contract : () => null,
     multichain_amm_contract: loaded.nativeLoaded ? raw.multichain_amm_contract : () => null,
+    fleet_kernels_contract: loaded.nativeLoaded ? raw.fleet_kernels_contract : () => null,
 
     // Group 1: speed_stack (fail closed cleanly with refusal values when unloaded)
     eval_meme_shield_bitmask: loaded.nativeLoaded
@@ -330,6 +342,17 @@ export function createBridge(options = {}) {
     mc_optimal_multichain_cycle_borrow: loaded.nativeLoaded
       ? raw.mc_optimal_multichain_cycle_borrow
       : unavailableThrow("mc_optimal_multichain_cycle_borrow"),
+
+    // Group 4: fleet_kernels (fail closed: throw when unloaded; exact JS twins live in ./fleet_twins.mjs)
+    mc_erc4626_pendle_quote: loaded.nativeLoaded
+      ? raw.mc_erc4626_pendle_quote
+      : unavailableThrow("mc_erc4626_pendle_quote"),
+    mc_pga_nash_tip_wei: loaded.nativeLoaded
+      ? raw.mc_pga_nash_tip_wei
+      : unavailableThrow("mc_pga_nash_tip_wei"),
+    mc_hypercore_evm_arb_quote: loaded.nativeLoaded
+      ? raw.mc_hypercore_evm_arb_quote
+      : unavailableThrow("mc_hypercore_evm_arb_quote"),
   };
 
   return Object.freeze(api);
@@ -346,6 +369,7 @@ export const {
   speed_stack_contract,
   solana_amm_contract,
   multichain_amm_contract,
+  fleet_kernels_contract,
   eval_meme_shield_bitmask,
   eval_jito_ev_lamports,
   hl_alo_maker_price_str,
@@ -359,6 +383,9 @@ export const {
   mc_woofi_pmm_quote,
   mc_sui_deepbook_clob_quote,
   mc_optimal_multichain_cycle_borrow,
+  mc_erc4626_pendle_quote,
+  mc_pga_nash_tip_wei,
+  mc_hypercore_evm_arb_quote,
 } = defaultBridge;
 
 export default defaultBridge;

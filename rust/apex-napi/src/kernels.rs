@@ -1,4 +1,4 @@
-//! Safe Node-API kernel wrappers for all 13 `apex_core` hot-path kernels.
+//! Safe Node-API kernel wrappers for all 16 `apex_core` hot-path kernels (13 AMM/speed-stack + 3 fleet kernels).
 //!
 //! Zero `unsafe` code, zero floating-point types (`f32`/`f64`), zero wall clocks, zero I/O,
 //! zero secret/key handling. Every integer input is decoded strictly from JS `BigInt` or exact
@@ -9,6 +9,7 @@
 
 use std::ffi::CStr;
 
+use apex_core::fleet_kernels::{self, Erc4626Vault, HyperArbInput, OracleLag, PendlePt};
 use apex_core::multichain_amm::{
     self, ClobLevel, CurveStableSwapPool, DeepBookClobPool, EvmTick, EvmV3V4Pool, MultiChainHop,
     WoofiPmmPool, MC_CURVE_MAX_ITERATIONS, MC_MAX_COINS, MC_MAX_HOPS, MC_MAX_LEVELS, MC_MAX_TICKS,
@@ -66,6 +67,13 @@ fn opt_u128(env: &Env, obj: JsVal, key: &CStr, what: &str, default: u128) -> Nap
     }
 }
 
+fn opt_i64(env: &Env, obj: JsVal, key: &CStr, what: &str, default: i64) -> NapiResult<i64> {
+    match env.get_prop_opt(obj, key)? {
+        None => Ok(default),
+        Some(v) => env.get_i64(v, what),
+    }
+}
+
 fn req_bool(env: &Env, obj: JsVal, key: &CStr, what: &str) -> NapiResult<bool> {
     env.get_bool(env.get_prop_req(obj, key, what)?, what)
 }
@@ -109,6 +117,10 @@ pub fn solana_amm_contract(env: &Env, _info: CbInfo) -> NapiResult<JsVal> {
 
 pub fn multichain_amm_contract(env: &Env, _info: CbInfo) -> NapiResult<JsVal> {
     env.create_string(&multichain_amm::contract())
+}
+
+pub fn fleet_kernels_contract(env: &Env, _info: CbInfo) -> NapiResult<JsVal> {
+    env.create_string(&fleet_kernels::contract())
 }
 
 // ------------------------------------------------------------------------------------------------ 1-3. speed_stack
@@ -734,5 +746,161 @@ pub fn mc_optimal_multichain_cycle_borrow(env: &Env, info: CbInfo) -> NapiResult
     env.set_prop(out, c"profit", env.create_bigint_i128(r.profit)?)?;
     env.set_prop(out, c"evaluations", env.create_bigint_u32(r.evaluations)?)?;
     env.set_prop(out, c"profitable", env.create_bool(r.profit > 0)?)?;
+    Ok(out)
+}
+
+// ------------------------------------------------------------------------------------------------ 14-16. fleet_kernels
+/// An optional section: absent, `undefined` or `null` means "not requested".
+fn opt_section(env: &Env, obj: JsVal, key: &CStr) -> NapiResult<Option<JsVal>> {
+    match env.get_prop_opt(obj, key)? {
+        None => Ok(None),
+        Some(v) if env.is_null(v)? => Ok(None),
+        Some(v) => Ok(Some(v)),
+    }
+}
+
+fn parse_pendle_section(env: &Env, val: JsVal) -> NapiResult<PendlePt> {
+    let obj = env.expect_object(val, "Pendle PT section")?;
+    Ok(PendlePt {
+        pt_to_sy_rate_e18: req_u128(env, obj, c"pt_to_sy_rate_e18", "pt_to_sy_rate_e18")?,
+        sy_exchange_rate_e18: req_u128(env, obj, c"sy_exchange_rate_e18", "sy_exchange_rate_e18")?,
+        expiry_ts: req_i64(env, obj, c"expiry_ts", "expiry_ts")?,
+        now_ts: req_i64(env, obj, c"now_ts", "now_ts")?,
+        reference_apr_bps: opt_i64(env, obj, c"reference_apr_bps", "reference_apr_bps", 0)?,
+    })
+}
+
+fn parse_oracle_section(env: &Env, val: JsVal) -> NapiResult<OracleLag> {
+    let obj = env.expect_object(val, "oracle-lag section")?;
+    Ok(OracleLag {
+        fast_price_e18: req_u128(env, obj, c"fast_price_e18", "fast_price_e18")?,
+        fast_conf_e18: opt_u128(env, obj, c"fast_conf_e18", "fast_conf_e18", 0)?,
+        fast_publish_ts: req_i64(env, obj, c"fast_publish_ts", "fast_publish_ts")?,
+        slow_price_e18: req_u128(env, obj, c"slow_price_e18", "slow_price_e18")?,
+        slow_updated_ts: req_i64(env, obj, c"slow_updated_ts", "slow_updated_ts")?,
+        now_ts: req_i64(env, obj, c"now_ts", "now_ts")?,
+        max_fast_age_secs: req_u64(env, obj, c"max_fast_age_secs", "max_fast_age_secs")?,
+        max_slow_age_secs: req_u64(env, obj, c"max_slow_age_secs", "max_slow_age_secs")?,
+        cost_bps: opt_u32(env, obj, c"cost_bps", "cost_bps", 0)?,
+        min_edge_bps: req_u32(env, obj, c"min_edge_bps", "min_edge_bps")?,
+    })
+}
+
+/// Kernel 14: OpenZeppelin ERC-4626 previews (+ optional Pendle PT implied APR and Pyth/Chainlink oracle-lag edge).
+pub fn mc_erc4626_pendle_quote(env: &Env, info: CbInfo) -> NapiResult<JsVal> {
+    let [in_v] = expect_argc::<1>(env, info, "mc_erc4626_pendle_quote")?;
+    let obj = env.expect_object(in_v, "ERC-4626 input")?;
+    let vault = Erc4626Vault {
+        total_assets: req_u128(env, obj, c"total_assets", "total_assets")?,
+        total_supply: req_u128(env, obj, c"total_supply", "total_supply")?,
+        decimals_offset: opt_u32(env, obj, c"decimals_offset", "decimals_offset", 0)?,
+    };
+    let assets_in = opt_u128(env, obj, c"assets_in", "assets_in", 0)?;
+    let shares_in = opt_u128(env, obj, c"shares_in", "shares_in", 0)?;
+    let pendle = match opt_section(env, obj, c"pendle")? {
+        None => None,
+        Some(v) => Some(parse_pendle_section(env, v)?),
+    };
+    let oracle = match opt_section(env, obj, c"oracle")? {
+        None => None,
+        Some(v) => Some(parse_oracle_section(env, v)?),
+    };
+    let q = fleet_kernels::erc4626_pendle_quote(&vault, assets_in, shares_in, pendle.as_ref(), oracle.as_ref())
+        .map_err(|e| NapiErr::range_err(e.to_string()))?;
+    let out = env.create_object()?;
+    env.set_prop(out, c"preview_deposit", env.create_bigint_u128(q.vault.preview_deposit)?)?;
+    env.set_prop(out, c"preview_mint", env.create_bigint_u128(q.vault.preview_mint)?)?;
+    env.set_prop(out, c"preview_withdraw", env.create_bigint_u128(q.vault.preview_withdraw)?)?;
+    env.set_prop(out, c"preview_redeem", env.create_bigint_u128(q.vault.preview_redeem)?)?;
+    env.set_prop(out, c"assets_per_share_e18", env.create_bigint_u128(q.vault.assets_per_share_e18)?)?;
+    let pendle_v = match q.pendle {
+        None => env.create_null()?,
+        Some(p) => {
+            let o = env.create_object()?;
+            env.set_prop(o, c"pt_to_asset_e18", env.create_bigint_u128(p.pt_to_asset_e18)?)?;
+            env.set_prop(o, c"seconds_to_expiry", env.create_bigint_u64(p.seconds_to_expiry)?)?;
+            env.set_prop(o, c"discount_to_par_e18", env.create_bigint_i128(p.discount_to_par_e18)?)?;
+            env.set_prop(o, c"discount_to_par_bps", env.create_bigint_i128(p.discount_to_par_bps)?)?;
+            env.set_prop(o, c"implied_apr_bps", env.create_bigint_i128(p.implied_apr_bps)?)?;
+            env.set_prop(o, c"yield_spread_bps", env.create_bigint_i128(p.yield_spread_bps)?)?;
+            o
+        }
+    };
+    env.set_prop(out, c"pendle", pendle_v)?;
+    let oracle_v = match q.oracle {
+        None => env.create_null()?,
+        Some(e) => {
+            let o = env.create_object()?;
+            env.set_prop(o, c"gap_bps", env.create_bigint_u128(e.gap_bps)?)?;
+            env.set_prop(o, c"conf_adjusted_gap_bps", env.create_bigint_u128(e.conf_adjusted_gap_bps)?)?;
+            env.set_prop(o, c"edge_bps", env.create_bigint_i128(e.edge_bps)?)?;
+            env.set_prop(o, c"direction", env.create_bigint_i32(e.direction)?)?;
+            env.set_prop(o, c"fast_age_secs", env.create_bigint_u64(e.fast_age_secs)?)?;
+            env.set_prop(o, c"slow_age_secs", env.create_bigint_u64(e.slow_age_secs)?)?;
+            env.set_prop(o, c"edge_ok", env.create_bool(e.edge_ok)?)?;
+            o
+        }
+    };
+    env.set_prop(out, c"oracle", oracle_v)?;
+    Ok(out)
+}
+
+/// Kernel 15: Priority Gas Auction Tullock-Nash tip (fails closed: should_bid false, tip 0 on zero/negative EV).
+pub fn mc_pga_nash_tip_wei(env: &Env, info: CbInfo) -> NapiResult<JsVal> {
+    let [gross_v, gas_v, n_v, p_v, share_v] = expect_argc::<5>(env, info, "mc_pga_nash_tip_wei")?;
+    let r = fleet_kernels::pga_nash_tip_wei(
+        env.get_u128(gross_v, "gross_ev_wei")?,
+        env.get_u128(gas_v, "base_gas_cost_wei")?,
+        env.get_u32(n_v, "competitor_count")?,
+        env.get_u32(p_v, "inclusion_prob_bps")?,
+        env.get_u32(share_v, "max_tip_share_bps")?,
+    )
+    .map_err(|e| NapiErr::range_err(e.to_string()))?;
+    let out = env.create_object()?;
+    env.set_prop(out, c"tip_wei", env.create_bigint_u128(r.tip_wei)?)?;
+    env.set_prop(out, c"net_ev_wei", env.create_bigint_i128(r.net_ev_wei)?)?;
+    env.set_prop(out, c"should_bid", env.create_bool(r.should_bid)?)?;
+    env.set_prop(out, c"prize_wei", env.create_bigint_u128(r.prize_wei)?)?;
+    env.set_prop(out, c"nash_tip_wei", env.create_bigint_u128(r.nash_tip_wei)?)?;
+    env.set_prop(out, c"tip_cap_wei", env.create_bigint_u128(r.tip_cap_wei)?)?;
+    env.set_prop(out, c"win_prob_bps", env.create_bigint_u32(r.win_prob_bps)?)?;
+    env.set_prop(out, c"capped", env.create_bool(r.capped)?)?;
+    Ok(out)
+}
+
+/// Kernel 16: HyperCore perp/spot vs HyperEVM pool two-leg basis net-EV pricer (USD e6).
+pub fn mc_hypercore_evm_arb_quote(env: &Env, info: CbInfo) -> NapiResult<JsVal> {
+    let [in_v] = expect_argc::<1>(env, info, "mc_hypercore_evm_arb_quote")?;
+    let obj = env.expect_object(in_v, "HyperCore/HyperEVM arb input")?;
+    let a = HyperArbInput {
+        size_e18: req_u128(env, obj, c"size_e18", "size_e18")?,
+        core_px_e18: req_u128(env, obj, c"core_px_e18", "core_px_e18")?,
+        evm_px_e18: req_u128(env, obj, c"evm_px_e18", "evm_px_e18")?,
+        buy_on_evm: req_bool(env, obj, c"buy_on_evm", "buy_on_evm")?,
+        core_fee_ppm: req_u32(env, obj, c"core_fee_ppm", "core_fee_ppm")?,
+        evm_fee_ppm: opt_u32(env, obj, c"evm_fee_ppm", "evm_fee_ppm", 0)?,
+        slippage_bps: req_u32(env, obj, c"slippage_bps", "slippage_bps")?,
+        gas_cost_wei: req_u128(env, obj, c"gas_cost_wei", "gas_cost_wei")?,
+        hype_px_e18: req_u128(env, obj, c"hype_px_e18", "hype_px_e18")?,
+        min_profit_usd_e6: opt_u128(env, obj, c"min_profit_usd_e6", "min_profit_usd_e6", 0)?,
+        now_ms: req_i64(env, obj, c"now_ms", "now_ms")?,
+        core_quote_ms: req_i64(env, obj, c"core_quote_ms", "core_quote_ms")?,
+        evm_quote_ms: req_i64(env, obj, c"evm_quote_ms", "evm_quote_ms")?,
+        hype_px_ms: req_i64(env, obj, c"hype_px_ms", "hype_px_ms")?,
+        max_quote_age_ms: req_u64(env, obj, c"max_quote_age_ms", "max_quote_age_ms")?,
+    };
+    let q = fleet_kernels::hypercore_evm_arb_quote(&a).map_err(|e| NapiErr::range_err(e.to_string()))?;
+    let out = env.create_object()?;
+    env.set_prop(out, c"buy_px_e18", env.create_bigint_u128(q.buy_px_e18)?)?;
+    env.set_prop(out, c"sell_px_e18", env.create_bigint_u128(q.sell_px_e18)?)?;
+    env.set_prop(out, c"buy_notional_usd_e6", env.create_bigint_u128(q.buy_notional_usd_e6)?)?;
+    env.set_prop(out, c"sell_notional_usd_e6", env.create_bigint_u128(q.sell_notional_usd_e6)?)?;
+    env.set_prop(out, c"fees_usd_e6", env.create_bigint_u128(q.fees_usd_e6)?)?;
+    env.set_prop(out, c"gas_usd_e6", env.create_bigint_u128(q.gas_usd_e6)?)?;
+    env.set_prop(out, c"gross_pnl_usd_e6", env.create_bigint_i128(q.gross_pnl_usd_e6)?)?;
+    env.set_prop(out, c"net_ev_usd_e6", env.create_bigint_i128(q.net_ev_usd_e6)?)?;
+    env.set_prop(out, c"basis_bps", env.create_bigint_i128(q.basis_bps)?)?;
+    env.set_prop(out, c"edge_bps", env.create_bigint_i128(q.edge_bps)?)?;
+    env.set_prop(out, c"profitable", env.create_bool(q.profitable)?)?;
     Ok(out)
 }

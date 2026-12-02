@@ -20,6 +20,10 @@ same either way. They fail closed and send nothing.
 The Solana AMM kernels (fast_clmm_multi_tick_quote, fast_dlmm_bin_quote, fast_cpmm_quote, fast_cycle_fee_prescreen,
 fast_optimal_cycle_borrow) follow the same rule with their own contract (solana_amm_contract): exact integer quotes and a cycle's
 best flash borrow, bit for bit the same from the Rust and from the plain-int Python twin. They quote; they send nothing.
+
+The fleet kernels (fast_erc4626_pendle_quote, fast_pga_nash_tip_wei, fast_hypercore_evm_arb_quote) follow the same rule with
+their own contract (fleet_kernels_contract): OpenZeppelin ERC-4626 previews with Pendle PT yield and Pyth/Chainlink lag edge, a
+Priority Gas Auction Tullock-Nash tip, and a HyperCore vs HyperEVM basis pricer. They decide nothing and send nothing.
 """
 from __future__ import annotations
 
@@ -272,8 +276,8 @@ def _safe_version() -> Optional[str]:
 
 
 def hot_path_status() -> Dict[str, object]:
-    """Which engine decides each speed-stack kernel right now, and why not the Rust where it is not; the Solana AMM and
-    multi-chain AMM kernels likewise, under "solana_amm" and "multichain_amm". Reports facts, decides nothing."""
+    """Which engine decides each speed-stack kernel right now, and why not the Rust where it is not; the Solana AMM, multi-chain
+    AMM and fleet kernels likewise, under "solana_amm", "multichain_amm" and "fleet_kernels". Reports facts, decides nothing."""
     routes = {k: _speed_route(k) for k in SPEED_STACK_KERNELS}
     return {
         "rust_built": _core is not None,
@@ -284,6 +288,7 @@ def hot_path_status() -> Dict[str, object]:
         "contract": speed_stack_contract(),
         "solana_amm": _solana_amm_status(),
         "multichain_amm": _multichain_amm_status(),
+        "fleet_kernels": _fleet_kernels_status(),
     }
 
 
@@ -1955,6 +1960,391 @@ def fast_optimal_multichain_cycle_borrow(hops, flash_fee_num, flash_fee_den, bor
     out = _mc_call("cycle_borrow", _MC_BORROW_FIELDS, _mc_optimal_borrow_py, *args)
     out["profitable"] = out["profit"] > 0
     return out
+
+
+# ------------------------------------------------------------------------------------------------ fleet kernels (Wave 49 S2-B)
+# Exact integer decision kernels for the 11-bot fleet's EVM keepers: OpenZeppelin ERC-4626 previews (+ Pendle PT implied APR and
+# a Pyth vs Chainlink oracle-lag edge), a Priority Gas Auction Tullock-Nash tip, and a HyperCore vs HyperEVM two-leg basis
+# pricer. Each kernel has a compiled Rust implementation (rust/apex-core/src/fleet_kernels.rs), the plain-int Python twin below
+# and a JS BigInt twin (rust/apex-napi/fleet_twins.mjs); Rust is dispatched only when registered AND its contract() matches
+# fleet_kernels_contract() verbatim. Every clock reading is an argument. Nothing here sends a transaction.
+FK_BPS_DENOM = 10_000
+FK_PPM_DENOM = 1_000_000
+FK_E18 = 1_000_000_000_000_000_000
+FK_USD_E6 = 1_000_000
+FK_NOTIONAL_DIVISOR = 1_000_000_000_000_000_000_000_000_000_000   # size_e18 * px_e18 / 1e30 = USD e6
+FK_SECONDS_PER_YEAR = 31_536_000                                  # Pendle annualises over 365 days
+FK_ERC4626_MAX_DECIMALS_OFFSET = 18
+FK_PGA_MAX_COMPETITORS = 10_000
+FK_PGA_MODEL_TULLOCK = 1                                          # the PGA rule: Tullock lottery contest, symmetric pure NE
+FLEET_KERNELS_CONTRACT_VERSION = 1
+_FK_CONTRACT_FIELDS = (
+    "FK_BPS_DENOM", "FK_PPM_DENOM", "FK_E18", "FK_USD_E6", "FK_NOTIONAL_DIVISOR", "FK_SECONDS_PER_YEAR",
+    "FK_ERC4626_MAX_DECIMALS_OFFSET", "FK_PGA_MAX_COMPETITORS", "FK_PGA_MODEL_TULLOCK",
+)
+FLEET_KERNELS = {
+    "erc4626_pendle": "mc_erc4626_pendle_quote",
+    "pga_nash_tip": "mc_pga_nash_tip_wei",
+    "hypercore_evm_arb": "mc_hypercore_evm_arb_quote",
+}
+_FK_VAULT_FIELDS = ("preview_deposit", "preview_mint", "preview_withdraw", "preview_redeem", "assets_per_share_e18")
+_FK_PENDLE_FIELDS = ("pt_to_asset_e18", "seconds_to_expiry", "discount_to_par_e18", "discount_to_par_bps", "implied_apr_bps",
+                     "yield_spread_bps")
+_FK_ORACLE_FIELDS = ("gap_bps", "conf_adjusted_gap_bps", "edge_bps", "direction", "fast_age_secs", "slow_age_secs", "edge_ok")
+_FK_PGA_FIELDS = ("tip_wei", "net_ev_wei", "should_bid", "prize_wei", "nash_tip_wei", "tip_cap_wei", "win_prob_bps", "capped")
+_FK_ARB_FIELDS = ("buy_px_e18", "sell_px_e18", "buy_notional_usd_e6", "sell_notional_usd_e6", "fees_usd_e6", "gas_usd_e6",
+                  "gross_pnl_usd_e6", "net_ev_usd_e6", "basis_bps", "edge_bps", "profitable")
+_FK_OVERFLOW = "overflow: a value does not fit its integer type"
+_fk_contract_seen: list = [None, None, False]
+
+
+def fleet_kernels_contract() -> str:
+    """Every rule the fleet Rust kernels and the Python/JS twins must share, as one line (fleet_kernels.rs `contract()`)."""
+    values = globals()
+    return f"fleet_kernels/{FLEET_KERNELS_CONTRACT_VERSION}" + "".join(f";{name}={values[name]}" for name in _FK_CONTRACT_FIELDS)
+
+
+def _fk_contract_matches(core) -> bool:
+    rules = (FLEET_KERNELS_CONTRACT_VERSION, *map(globals().__getitem__, _FK_CONTRACT_FIELDS))
+    if _fk_contract_seen[0] is core and _fk_contract_seen[1] == rules:
+        return _fk_contract_seen[2]
+    try:
+        contract = getattr(core, "fleet_kernels_contract", None)
+        ok = contract is not None and contract() == fleet_kernels_contract()
+    except Exception:
+        ok = False
+    _fk_contract_seen[:] = [core, rules, ok]
+    return ok
+
+
+def _fk_route(kernel: str):
+    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides)."""
+    if _core is None:
+        return None, "python: the Rust core is not built"
+    if os.environ.get(SWITCH, "1") == "0":
+        return None, f"python: switched off ({SWITCH}=0)"
+    fn = getattr(_core, FLEET_KERNELS[kernel], None)
+    if fn is None:
+        return None, "python: this build does not register the kernel"
+    if not _fk_contract_matches(_core):
+        return None, "python: this build's rules differ from the Python's (stale wheel, or a rule changed here)"
+    return fn, "rust"
+
+
+def _fleet_kernels_status() -> Dict[str, object]:
+    """The same report for the fleet kernels (Wave 49 S2-B), checked against their own contract."""
+    routes = {k: _fk_route(k) for k in FLEET_KERNELS}
+    return {
+        "kernels": {k: ("rust" if r[0] is not None else "python") for k, r in routes.items()},
+        "reasons": {k: r[1] for k, r in routes.items()},
+        "contract": fleet_kernels_contract(),
+    }
+
+
+def _fk_call(kernel: str, twin, *args) -> tuple:
+    fn, _ = _fk_route(kernel)
+    if fn is not None:
+        try:
+            return tuple(fn(*args))
+        except Exception:
+            pass                                      # the twin decides, and raises its own ValueError for a real refusal
+    return twin(*args)
+
+
+# exact plain-int Python twins (line for line with fleet_kernels.rs)
+def _fk_floor(a: int, b: int, d: int) -> int:
+    q = a * b // d
+    if q > _U128_MAX:
+        raise ValueError(_FK_OVERFLOW)
+    return q
+
+
+def _fk_ceil(a: int, b: int, d: int) -> int:
+    q = -(-(a * b) // d)
+    if q > _U128_MAX:
+        raise ValueError(_FK_OVERFLOW)
+    return q
+
+
+def _fk_pos(mag: int) -> int:
+    if mag > _I128_MAX:
+        raise ValueError(_FK_OVERFLOW)
+    return mag
+
+
+def _fk_neg(mag: int) -> int:
+    if mag > 1 << 127:
+        raise ValueError(_FK_OVERFLOW)
+    return -mag
+
+
+def _fk_signed(negative: bool, mag: int) -> int:
+    return _fk_neg(mag) if negative else _fk_pos(mag)
+
+
+def _fk_i128(v: int) -> int:
+    if not _I128_MIN <= v <= _I128_MAX:
+        raise ValueError(_FK_OVERFLOW)
+    return v
+
+
+def _fk_age(ts: int, now: int, max_age: int, future: str, stale: str) -> int:
+    if ts > now:
+        raise ValueError(future)
+    a = now - ts
+    if a > max_age:
+        raise ValueError(f"stale: {stale}")
+    return a
+
+
+def _fk_pendle_py(p: tuple) -> tuple:
+    pt, sy, expiry, now, reference = p
+    if pt == 0:
+        raise ValueError("pt_to_sy_rate_e18 must be positive")
+    if sy == 0:
+        raise ValueError("sy_exchange_rate_e18 must be positive")
+    if now >= expiry:
+        raise ValueError("expired: the Pendle market is at or past expiry")
+    tte = expiry - now
+    x = _fk_floor(pt, sy, FK_E18)
+    if x == 0:
+        raise ValueError("pt_to_asset rate floors to zero")
+    if x > _I128_MAX:
+        raise ValueError(_FK_OVERFLOW)
+    negative = x > FK_E18
+    mag = x - FK_E18 if negative else FK_E18 - x
+    discount_e18 = _fk_signed(negative, mag)
+    discount_bps = _fk_signed(negative, mag // (FK_E18 // FK_BPS_DENOM))
+    implied = _fk_signed(negative, _fk_floor(mag, FK_BPS_DENOM * FK_SECONDS_PER_YEAR, x) // tte)
+    return x, tte, discount_e18, discount_bps, implied, _fk_i128(implied - reference)
+
+
+def _fk_oracle_py(o: tuple) -> tuple:
+    fast, conf, fast_ts, slow, slow_ts, now, max_fast, max_slow, cost, min_edge = o
+    if fast == 0 or slow == 0:
+        raise ValueError("oracle prices must be positive")
+    if conf >= fast:
+        raise ValueError("fast_conf_e18 must be below fast_price_e18")
+    if cost > FK_BPS_DENOM:
+        raise ValueError("cost_bps must be at most 10000")
+    if min_edge > FK_BPS_DENOM:
+        raise ValueError("min_edge_bps must be at most 10000")
+    fast_age = _fk_age(fast_ts, now, max_fast, "fast_publish_ts is after now_ts (clock skew)",
+                       "fast oracle (Pyth) is older than max_fast_age_secs")
+    slow_age = _fk_age(slow_ts, now, max_slow, "slow_updated_ts is after now_ts (clock skew)",
+                       "slow oracle (Chainlink) is older than max_slow_age_secs")
+    direction = (fast > slow) - (fast < slow)
+    gap = abs(fast - slow)
+    gap_bps = _fk_floor(gap, FK_BPS_DENOM, slow)
+    conf_adj = _fk_floor(max(gap - conf, 0), FK_BPS_DENOM, slow)
+    edge = _fk_pos(conf_adj) - cost
+    return gap_bps, conf_adj, edge, direction, fast_age, slow_age, direction != 0 and edge > 0 and edge >= min_edge
+
+
+def _fk_erc4626_pendle_py(vault: tuple, pendle: Optional[tuple], oracle: Optional[tuple]) -> tuple:
+    total_assets, total_supply, offset, assets_in, shares_in = vault
+    if offset > FK_ERC4626_MAX_DECIMALS_OFFSET:
+        raise ValueError("decimals_offset must be at most 18")
+    va = total_assets + 1
+    if va > _U128_MAX:
+        raise ValueError(_FK_OVERFLOW)
+    vs = total_supply + 10 ** offset
+    if vs > _U128_MAX:
+        raise ValueError(_FK_OVERFLOW)
+    preview = (
+        _fk_floor(assets_in, vs, va),
+        _fk_ceil(shares_in, va, vs),
+        _fk_ceil(assets_in, vs, va),
+        _fk_floor(shares_in, va, vs),
+        _fk_floor(FK_E18, va, vs),
+    )
+    p_out = None if pendle is None else _fk_pendle_py(pendle)
+    o_out = None if oracle is None else _fk_oracle_py(oracle)
+    return (*preview, p_out, o_out)
+
+
+def _fk_pga_py(gross: int, gas: int, n: int, p: int, share: int) -> tuple:
+    if gross > _I128_MAX:
+        raise ValueError("gross_ev_wei must be at most 2^127 - 1")
+    if gas > _I128_MAX:
+        raise ValueError("base_gas_cost_wei must be at most 2^127 - 1")
+    if n > FK_PGA_MAX_COMPETITORS:
+        raise ValueError("competitor_count must be at most 10000")
+    if p > FK_BPS_DENOM:
+        raise ValueError("inclusion_prob_bps must be at most 10000")
+    if share > FK_BPS_DENOM:
+        raise ValueError("max_tip_share_bps must be at most 10000")
+    tip_cap = _fk_floor(gross, share, FK_BPS_DENOM)
+    if gross <= gas:
+        return 0, _fk_neg(_fk_ceil(gas - gross, p, FK_BPS_DENOM)), False, 0, 0, tip_cap, 0, False
+    prize = _fk_floor(gross - gas, p, FK_BPS_DENOM)
+    k = n + 1
+    nash = _fk_floor(prize, k - 1, k * k)
+    tip = min(nash, tip_cap)
+    rivals = (k - 1) * nash
+    den = tip + rivals
+    if rivals > _U128_MAX or den > _U128_MAX:
+        raise ValueError(_FK_OVERFLOW)
+    if den == 0:
+        win_value, win_bps = prize // k, FK_BPS_DENOM // k
+    else:
+        win_value, win_bps = _fk_floor(prize, tip, den), _fk_floor(FK_BPS_DENOM, tip, den)
+    net = _fk_pos(win_value) - _fk_pos(tip)
+    should_bid = net > 0
+    return (tip if should_bid else 0), net, should_bid, prize, nash, tip_cap, win_bps, tip < nash
+
+
+def _fk_arb_py(a: tuple) -> tuple:
+    (size, core_px, evm_px, buy_on_evm, core_fee, evm_fee, slip, gas_wei, hype_px, min_profit, now_ms, core_ms, evm_ms, hype_ms,
+     max_age) = a
+    for value, what in ((size, "size_e18"), (core_px, "core_px_e18"), (evm_px, "evm_px_e18"), (hype_px, "hype_px_e18")):
+        if value == 0:
+            raise ValueError(f"{what} must be positive")
+    if core_fee >= FK_PPM_DENOM or evm_fee >= FK_PPM_DENOM:
+        raise ValueError("fees must be below 1000000 ppm")
+    if slip >= FK_BPS_DENOM:
+        raise ValueError("slippage_bps must be below 10000")
+    if min_profit > _I128_MAX:
+        raise ValueError("min_profit_usd_e6 must be at most 2^127 - 1")
+    _fk_age(core_ms, now_ms, max_age, "core_quote_ms is after now_ms (clock skew)", "HyperCore quote is older than max_quote_age_ms")
+    _fk_age(evm_ms, now_ms, max_age, "evm_quote_ms is after now_ms (clock skew)", "HyperEVM quote is older than max_quote_age_ms")
+    _fk_age(hype_ms, now_ms, max_age, "hype_px_ms is after now_ms (clock skew)", "HYPE price is older than max_quote_age_ms")
+    buy_raw, sell_raw, buy_fee_ppm, sell_fee_ppm = (
+        (evm_px, core_px, evm_fee, core_fee) if buy_on_evm else (core_px, evm_px, core_fee, evm_fee))
+    buy_px = _fk_ceil(buy_raw, FK_BPS_DENOM + slip, FK_BPS_DENOM)
+    sell_px = _fk_floor(sell_raw, FK_BPS_DENOM - slip, FK_BPS_DENOM)
+    buy_notional = _fk_ceil(size, buy_px, FK_NOTIONAL_DIVISOR)
+    sell_notional = _fk_floor(size, sell_px, FK_NOTIONAL_DIVISOR)
+    fees = _fk_ceil(buy_notional, buy_fee_ppm, FK_PPM_DENOM) + _fk_ceil(sell_notional, sell_fee_ppm, FK_PPM_DENOM)
+    if fees > _U128_MAX:
+        raise ValueError(_FK_OVERFLOW)
+    gas_usd = _fk_ceil(gas_wei, hype_px, FK_NOTIONAL_DIVISOR)
+    gross = _fk_pos(sell_notional) - _fk_pos(buy_notional)
+    if fees + gas_usd > _U128_MAX:
+        raise ValueError(_FK_OVERFLOW)
+    net = _fk_i128(gross - _fk_pos(fees + gas_usd))
+    if sell_raw >= buy_raw:
+        basis = _fk_pos(_fk_floor(sell_raw - buy_raw, FK_BPS_DENOM, buy_raw))
+    else:
+        basis = _fk_neg(_fk_ceil(buy_raw - sell_raw, FK_BPS_DENOM, buy_raw))
+    if net >= 0:
+        edge = _fk_pos(_fk_floor(net, FK_BPS_DENOM, buy_notional))
+    else:
+        edge = _fk_neg(_fk_ceil(-net, FK_BPS_DENOM, buy_notional))
+    return (buy_px, sell_px, buy_notional, sell_notional, fees, gas_usd, gross, net, basis, edge,
+            net > 0 and net >= min_profit)
+
+
+def _fk_section(value, what: str, required: Tuple[str, ...], optional: Dict[str, int]) -> dict:
+    """A dict section with exactly the known keys: every required key present, unknown keys refused (a typo never defaults)."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{what} must be a dict")
+    unknown = sorted(set(value) - set(required) - set(optional))
+    if unknown:
+        raise ValueError(f"{what}: unknown field(s) {', '.join(map(str, unknown))}")
+    missing = [k for k in required if k not in value]
+    if missing:
+        raise ValueError(f"{what}: missing required field(s) {', '.join(missing)}")
+    return {**optional, **value}
+
+
+# public fleet bridge wrappers
+def fast_erc4626_pendle_quote(total_assets, total_supply, *, decimals_offset=0, assets_in=0, shares_in=0, pendle=None,
+                              oracle=None) -> Dict[str, object]:
+    """OpenZeppelin ERC-4626 (v4.9 / v5) previews with virtual shares (totalSupply + 10^decimals_offset, totalAssets + 1):
+    previewDeposit & previewRedeem round down, previewMint & previewWithdraw round up, plus `assets_per_share_e18`.
+
+    `pendle` (optional dict): pt_to_sy_rate_e18, sy_exchange_rate_e18 (assets per SY, 1e18), expiry_ts, now_ts,
+    reference_apr_bps=0 -> PT price in assets, discount to par, simple (non-compounded) implied APR to expiry and its spread
+    over the reference, signed values rounded toward zero; refused at or after expiry.
+
+    `oracle` (optional dict): fast_price_e18 (Pyth), fast_conf_e18=0, fast_publish_ts, slow_price_e18 (Chainlink),
+    slow_updated_ts, now_ts, max_fast_age_secs, max_slow_age_secs, cost_bps=0, min_edge_bps -> gap bps vs the slow oracle,
+    confidence-adjusted gap, edge net of cost, direction (+1 the slow oracle should rise), ages and `edge_ok`. A stale or
+    future-dated reading is refused. Any section's refusal refuses the call (ValueError)."""
+    vault = (
+        _amm_int(total_assets, "total_assets", 0, _U128_MAX),
+        _amm_int(total_supply, "total_supply", 0, _U128_MAX),
+        _amm_int(decimals_offset, "decimals_offset", 0, _U32_MAX),
+        _amm_int(assets_in, "assets_in", 0, _U128_MAX),
+        _amm_int(shares_in, "shares_in", 0, _U128_MAX),
+    )
+    p_tuple = None
+    if pendle is not None:
+        p = _fk_section(pendle, "pendle", ("pt_to_sy_rate_e18", "sy_exchange_rate_e18", "expiry_ts", "now_ts"),
+                        {"reference_apr_bps": 0})
+        p_tuple = (
+            _amm_int(p["pt_to_sy_rate_e18"], "pt_to_sy_rate_e18", 0, _U128_MAX),
+            _amm_int(p["sy_exchange_rate_e18"], "sy_exchange_rate_e18", 0, _U128_MAX),
+            _amm_int(p["expiry_ts"], "expiry_ts", _I64_MIN, _I64_MAX),
+            _amm_int(p["now_ts"], "now_ts", _I64_MIN, _I64_MAX),
+            _amm_int(p["reference_apr_bps"], "reference_apr_bps", _I64_MIN, _I64_MAX),
+        )
+    o_tuple = None
+    if oracle is not None:
+        o = _fk_section(oracle, "oracle", ("fast_price_e18", "fast_publish_ts", "slow_price_e18", "slow_updated_ts", "now_ts",
+                                            "max_fast_age_secs", "max_slow_age_secs", "min_edge_bps"),
+                        {"fast_conf_e18": 0, "cost_bps": 0})
+        o_tuple = (
+            _amm_int(o["fast_price_e18"], "fast_price_e18", 0, _U128_MAX),
+            _amm_int(o["fast_conf_e18"], "fast_conf_e18", 0, _U128_MAX),
+            _amm_int(o["fast_publish_ts"], "fast_publish_ts", _I64_MIN, _I64_MAX),
+            _amm_int(o["slow_price_e18"], "slow_price_e18", 0, _U128_MAX),
+            _amm_int(o["slow_updated_ts"], "slow_updated_ts", _I64_MIN, _I64_MAX),
+            _amm_int(o["now_ts"], "now_ts", _I64_MIN, _I64_MAX),
+            _amm_int(o["max_fast_age_secs"], "max_fast_age_secs", 0, _U64_MAX),
+            _amm_int(o["max_slow_age_secs"], "max_slow_age_secs", 0, _U64_MAX),
+            _amm_int(o["cost_bps"], "cost_bps", 0, _U32_MAX),
+            _amm_int(o["min_edge_bps"], "min_edge_bps", 0, _U32_MAX),
+        )
+    r = _fk_call("erc4626_pendle", _fk_erc4626_pendle_py, vault, p_tuple, o_tuple)
+    out: Dict[str, object] = dict(zip(_FK_VAULT_FIELDS, r[:5]))
+    out["pendle"] = None if r[5] is None else dict(zip(_FK_PENDLE_FIELDS, r[5]))
+    out["oracle"] = None if r[6] is None else dict(zip(_FK_ORACLE_FIELDS, r[6]))
+    return out
+
+
+def fast_pga_nash_tip_wei(gross_ev_wei, base_gas_cost_wei, competitor_count, inclusion_prob_bps,
+                          max_tip_share_bps) -> Dict[str, object]:
+    """Priority Gas Auction tip from the symmetric pure-strategy Nash equilibrium of a Tullock lottery contest among
+    k = competitor_count + 1 searchers: prize E = floor((gross - base gas) * inclusion_prob_bps / 1e4), every rival tips
+    floor(E * (k - 1) / k^2), our tip is that capped at floor(gross * max_tip_share_bps / 1e4), and the expected net EV is
+    floor(E * tip / (tip + (k - 1) * nash)) - tip. Fails closed: `should_bid` False and `tip_wei` 0 on zero or negative EV."""
+    args = (
+        _amm_int(gross_ev_wei, "gross_ev_wei", 0, _U128_MAX),
+        _amm_int(base_gas_cost_wei, "base_gas_cost_wei", 0, _U128_MAX),
+        _amm_int(competitor_count, "competitor_count", 0, _U32_MAX),
+        _amm_int(inclusion_prob_bps, "inclusion_prob_bps", 0, _U32_MAX),
+        _amm_int(max_tip_share_bps, "max_tip_share_bps", 0, _U32_MAX),
+    )
+    return dict(zip(_FK_PGA_FIELDS, _fk_call("pga_nash_tip", _fk_pga_py, *args)))
+
+
+def fast_hypercore_evm_arb_quote(*, size_e18, core_px_e18, evm_px_e18, buy_on_evm, core_fee_ppm, slippage_bps, gas_cost_wei,
+                                 hype_px_e18, now_ms, core_quote_ms, evm_quote_ms, hype_px_ms, max_quote_age_ms, evm_fee_ppm=0,
+                                 min_profit_usd_e6=0) -> Dict[str, object]:
+    """HyperCore perp/spot vs HyperEVM pool two-leg basis net EV in USD e6 (prices USD per whole base unit at 1e18, size at
+    1e18). Buy leg ceil(px * (1e4 + slippage) / 1e4), sell leg floor(px * (1e4 - slippage) / 1e4); per-leg taker fees in ppm
+    rounded up (HyperCore 4.5 bps = 450 ppm); HyperEVM gas wei converted at hype_px_e18 and rounded up; `profitable` needs
+    net > 0 and net >= min_profit_usd_e6. Every *_ms timestamp is on ONE clock; a future-dated or stale input is refused."""
+    arb = (
+        _amm_int(size_e18, "size_e18", 0, _U128_MAX),
+        _amm_int(core_px_e18, "core_px_e18", 0, _U128_MAX),
+        _amm_int(evm_px_e18, "evm_px_e18", 0, _U128_MAX),
+        _amm_flag(buy_on_evm, "buy_on_evm"),
+        _amm_int(core_fee_ppm, "core_fee_ppm", 0, _U32_MAX),
+        _amm_int(evm_fee_ppm, "evm_fee_ppm", 0, _U32_MAX),
+        _amm_int(slippage_bps, "slippage_bps", 0, _U32_MAX),
+        _amm_int(gas_cost_wei, "gas_cost_wei", 0, _U128_MAX),
+        _amm_int(hype_px_e18, "hype_px_e18", 0, _U128_MAX),
+        _amm_int(min_profit_usd_e6, "min_profit_usd_e6", 0, _U128_MAX),
+        _amm_int(now_ms, "now_ms", _I64_MIN, _I64_MAX),
+        _amm_int(core_quote_ms, "core_quote_ms", _I64_MIN, _I64_MAX),
+        _amm_int(evm_quote_ms, "evm_quote_ms", _I64_MIN, _I64_MAX),
+        _amm_int(hype_px_ms, "hype_px_ms", _I64_MIN, _I64_MAX),
+        _amm_int(max_quote_age_ms, "max_quote_age_ms", 0, _U64_MAX),
+    )
+    return dict(zip(_FK_ARB_FIELDS, _fk_call("hypercore_evm_arb", _fk_arb_py, arb)))
 
 
 # ------------------------------------------------------------------------------------------------ flow_mm (HL_EDGE 97, xyz_mm 102)

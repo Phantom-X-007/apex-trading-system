@@ -473,7 +473,7 @@ impl U512 {
 }
 
 /// floor(a * b / d), or None when d is zero or the result exceeds u128.
-fn mul_div_floor(a: u128, b: u128, d: u128) -> Option<u128> {
+pub(crate) fn mul_div_floor(a: u128, b: u128, d: u128) -> Option<u128> {
     if d == 0 {
         return None;
     }
@@ -485,7 +485,7 @@ fn mul_div_floor(a: u128, b: u128, d: u128) -> Option<u128> {
 }
 
 /// ceil(a * b / d), or None when d is zero or the result exceeds u128.
-fn mul_div_ceil(a: u128, b: u128, d: u128) -> Option<u128> {
+pub(crate) fn mul_div_ceil(a: u128, b: u128, d: u128) -> Option<u128> {
     if d == 0 {
         return None;
     }
