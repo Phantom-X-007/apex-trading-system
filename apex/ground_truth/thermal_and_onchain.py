@@ -234,7 +234,7 @@ def _canonicalize(obj: Any) -> Any:
 
 
 def _sha256_canonical(payload: Mapping[str, Any]) -> str:
-    body = {k: v for k, v in payload.items() if k != "snapshot_sha256"}
+    body = {k: v for k, v in payload.items() if k not in {"snapshot_sha256", "content_sha256"}}
     encoded = json.dumps(
         _canonicalize(body),
         sort_keys=True,
@@ -1236,15 +1236,22 @@ def evaluate_ground_truth_snapshot(
 
 
 def verify_ground_truth_snapshot(report: Mapping[str, Any]) -> bool:
-    """Verify snapshot_sha256 in constant time."""
+    """Verify snapshot_sha256 (and content_sha256 when present) in constant time."""
     expected = report.get("snapshot_sha256")
     if not isinstance(expected, str) or len(expected) != 64:
+        return False
+    content = report.get("content_sha256")
+    if content is not None and (not isinstance(content, str) or len(content) != 64):
         return False
     try:
         actual = _sha256_canonical(report)
     except GroundTruthValidationError:
         return False
-    return hmac.compare_digest(expected, actual)
+    if not hmac.compare_digest(expected, actual):
+        return False
+    if content is not None and not hmac.compare_digest(content, actual):
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------

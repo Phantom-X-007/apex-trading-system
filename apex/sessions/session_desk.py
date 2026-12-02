@@ -214,8 +214,100 @@ def _validate_price_series(s: pd.Series, *, name: str = "price") -> pd.Series:
 
 
 def _canonical_sha256(obj: Any) -> str:
+    if isinstance(obj, Mapping):
+        obj = {k: v for k, v in obj.items() if k not in {"snapshot_sha256", "content_sha256"}}
     raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _to_decimal_wire(obj: Any) -> Any:
+    """Convert numeric values into exact fixed-point decimal strings so sealed snapshots carry zero raw floats."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
+        return obj
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise SessionDeskValidationError("NON_FINITE_DECIMAL", "non-finite Decimal in session snapshot")
+        return format(obj.quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN), "f")
+    if isinstance(obj, (float, np.floating)):
+        v = float(obj)
+        if not math.isfinite(v):
+            return None
+        return format(Decimal(str(v)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN), "f")
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, Mapping):
+        return {str(k): _to_decimal_wire(v) for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(obj, (list, tuple)):
+        return [_to_decimal_wire(item) for item in obj]
+    return str(obj)
+
+
+def _has_raw_float(obj: Any) -> bool:
+    if isinstance(obj, float):
+        return True
+    if isinstance(obj, Mapping):
+        return any(_has_raw_float(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_has_raw_float(v) for v in obj)
+    return False
+
+
+def build_session_desk_sealed_snapshot(
+    *,
+    as_of_ms: int,
+    s1_xyz_overnight: Optional[Mapping[str, Any]] = None,
+    s2_tug_of_war: Optional[Mapping[str, Any]] = None,
+    s3_crypto_decomposition: Optional[Mapping[str, Any]] = None,
+    hour_season_maker: Optional[Mapping[str, Any]] = None,
+    metadata: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a canonically sealed zero-float S1–S3 Session Desk snapshot with content_sha256 & snapshot_sha256."""
+    if type(as_of_ms) is not int or as_of_ms <= 0:
+        raise SessionDeskValidationError("INVALID_AS_OF_MS", "as_of_ms must be a positive int")
+    doc: Dict[str, Any] = _to_decimal_wire({
+        "schema": SCHEMA,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+        "as_of_ms": as_of_ms,
+        "s1_xyz_overnight": dict(s1_xyz_overnight) if s1_xyz_overnight is not None else None,
+        "s2_tug_of_war": dict(s2_tug_of_war) if s2_tug_of_war is not None else None,
+        "s3_crypto_decomposition": dict(s3_crypto_decomposition) if s3_crypto_decomposition is not None else None,
+        "hour_season_maker": dict(hour_season_maker) if hour_season_maker is not None else None,
+        "metadata": dict(metadata) if metadata is not None else {},
+    })
+    digest = _canonical_sha256(doc)
+    doc["snapshot_sha256"] = digest
+    doc["content_sha256"] = digest
+    return doc
+
+
+def verify_session_desk_snapshot(snapshot: Any) -> bool:
+    """Verify Session Desk snapshot flags, zero raw floats, and SHA-256 digests in constant time."""
+    if not isinstance(snapshot, Mapping):
+        return False
+    if snapshot.get("schema") != SCHEMA:
+        return False
+    if (
+        snapshot.get("paper_shadow_only") is not True
+        or snapshot.get("live_order_capable") is not False
+        or snapshot.get("execution_mode") != EXECUTION_MODE
+    ):
+        return False
+    if _has_raw_float(snapshot):
+        return False
+    snap = snapshot.get("snapshot_sha256")
+    cont = snapshot.get("content_sha256")
+    if not isinstance(snap, str) or len(snap) != 64:
+        return False
+    if cont is not None and (not isinstance(cont, str) or len(cont) != 64):
+        return False
+    expected = _canonical_sha256(snapshot)
+    if not hmac.compare_digest(snap, expected):
+        return False
+    if cont is not None and not hmac.compare_digest(cont, expected):
+        return False
+    return True
 
 
 # --------------------------------------------------------------------------- NYSE / ET calendar
@@ -2230,7 +2322,9 @@ def run_real_local_session_study(
                 control_draws=control_draws,
             )
 
-    results["snapshot_sha256"] = _canonical_sha256(results)
+    digest = _canonical_sha256(results)
+    results["snapshot_sha256"] = digest
+    results["content_sha256"] = digest
     return results
 
 

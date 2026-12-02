@@ -93,9 +93,19 @@ G1_G3_PUBLIC_HOST_ALLOWLIST: frozenset[str] = frozenset({
 })
 G1_STAC_POST_URLS: frozenset[str] = frozenset({PLANETARY_COMPUTER_STAC_SEARCH_URL})
 G1_STAC_COLLECTIONS: tuple[str, ...] = ("landsat-c2-l2",)
+G1_MULTI_SENSOR_STAC_COLLECTIONS: tuple[str, ...] = (
+    "landsat-c2-l2",
+    "sentinel-2-l2a",
+    "ecostress-l2-lste",
+)
 G1_STAC_PLATFORMS: Mapping[str, str] = {
     "landsat-8": "LANDSAT_8_TIRS",
     "landsat-9": "LANDSAT_9_TIRS",
+    "ecostress": "ECOSTRESS",
+    "iss-ecostress": "ECOSTRESS",
+    "sentinel-2a": "SENTINEL_2",
+    "sentinel-2b": "SENTINEL_2",
+    "sentinel-2c": "SENTINEL_2",
 }
 
 DEFAULT_G3_QUEUE_FEEDS: tuple[dict[str, str], ...] = (
@@ -1211,10 +1221,14 @@ def _build_stac_search_payload(
     max_cloud_cover_pct: Decimal,
     lookback_days: int,
     limit: int,
+    collections: Sequence[str] = G1_STAC_COLLECTIONS,
 ) -> dict[str, Any]:
     start_ts_ms = max(1, decision_ts_ms - lookback_days * _MS_PER_DAY)
+    cols = [str(c).strip() for c in collections if str(c).strip()]
+    if not cols:
+        raise gto.GroundTruthValidationError("STAC collections must be non-empty")
     return {
-        "collections": list(G1_STAC_COLLECTIONS),
+        "collections": cols,
         "bbox": [site.bbox[0], site.bbox[1], site.bbox[2], site.bbox[3]],
         "datetime": f"{_ms_to_iso_utc(start_ts_ms)}/{_ms_to_iso_utc(decision_ts_ms)}",
         "limit": limit,
@@ -1539,8 +1553,9 @@ def query_g1_stac_thermal_scenes(
     max_cloud_cover_pct: Decimal = _DEFAULT_MAX_CLOUD_COVER_PCT,
     lookback_days: int = _DEFAULT_LOOKBACK_DAYS,
     limit_per_site: int = _DEFAULT_LIMIT_PER_SITE,
+    collections: Sequence[str] = G1_STAC_COLLECTIONS,
 ) -> dict[str, Any]:
-    """Query Microsoft Planetary Computer public STAC for Landsat-8/9 C2 L2 thermal scenes.
+    """Query Microsoft Planetary Computer public STAC for Landsat-8/9, ECOSTRESS & Sentinel-2 scenes.
 
     Strict point-in-time causality and NaN/Inf/schema validation fail closed on direct invocation.
     """
@@ -1570,6 +1585,7 @@ def query_g1_stac_thermal_scenes(
             max_cloud_cover_pct=max_cloud,
             lookback_days=lb_days,
             limit=lim,
+            collections=collections,
         )
         _validate_g1_g3_endpoint(PLANETARY_COMPUTER_STAC_SEARCH_URL, payload)
         raw = transport(PLANETARY_COMPUTER_STAC_SEARCH_URL, payload, timeout)
@@ -2804,7 +2820,9 @@ def prove_g1_g3_causality(
 def _seal_snapshot(body: Mapping[str, Any]) -> dict[str, Any]:
     merged = {**_FLAGS, **body}
     doc = json.loads(suite.canonical_json_str(merged))
-    doc["snapshot_sha256"] = suite.sha256_canonical(doc)
+    digest = suite.sha256_canonical(doc)
+    doc["snapshot_sha256"] = digest
+    doc["content_sha256"] = digest
     _assert_viewer_safe(doc)
     return doc
 
@@ -2813,7 +2831,7 @@ def _hash_matches(doc: Mapping[str, Any], field: str) -> bool:
     stored = doc.get(field)
     if not isinstance(stored, str) or _HEX64_RE.fullmatch(stored) is None:
         return False
-    expected = suite.sha256_canonical({k: v for k, v in doc.items() if k != field})
+    expected = suite.sha256_canonical({k: v for k, v in doc.items() if k not in {"snapshot_sha256", "content_sha256"}})
     return hmac.compare_digest(stored, expected)
 
 
@@ -2835,6 +2853,8 @@ def verify_g1_g3_snapshot(doc: Any) -> bool:
         # canonical_json_str fails closed on any raw float or non-finite value
         suite.canonical_json_str(doc)
         if not _hash_matches(doc, "snapshot_sha256"):
+            return False
+        if "content_sha256" in doc and not _hash_matches(doc, "content_sha256"):
             return False
         _assert_viewer_safe(doc)
         return True
