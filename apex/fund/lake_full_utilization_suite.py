@@ -545,6 +545,19 @@ def verify_pillar_book_snapshot(payload: Any, *, expected_schema: str | None = N
         return False
 
 
+_SYNTHETIC_ORIGIN_TOKENS: tuple[str, ...] = ("SYNTHETIC", "FIXTURE", "SAMPLE", "OFFLINE")
+
+
+def _is_real_book_origin(origin: Any, verdict: Any = "") -> bool:
+    orig = str(origin or "").strip().upper()
+    verd = str(verdict or "").strip().upper()
+    if not orig or any(tok in orig for tok in _SYNTHETIC_ORIGIN_TOKENS):
+        return False
+    if VERDICT_SYNTHETIC in verd:
+        return False
+    return True
+
+
 def verify_lake_suite_snapshot(payload: Any) -> bool:
     """Fail-closed verifier for the master `state/lake_full_utilization_suite.json` snapshot."""
     try:
@@ -573,11 +586,11 @@ def verify_lake_suite_snapshot(payload: Any) -> bool:
             return False
         assert_viewer_safe(payload)
 
-        # Verify all 13 target domains mapped
+        # Verify all 13 target domains mapped and real-origin coverage / EVGA projection math is exact
         dmap = payload.get("domain_evidence_map")
         if not isinstance(dmap, Mapping) or set(dmap.keys()) != set(WAVE50_TARGET_DOMAIN_KEYS):
             return False
-        if payload.get("domains_targeted_count") != 13 or payload.get("domains_covered_count") != 13:
+        if payload.get("domains_targeted_count") != 13:
             return False
 
         # Verify all 9 pillar books present with valid seals & causal proofs
@@ -608,6 +621,32 @@ def verify_lake_suite_snapshot(payload: Any) -> bool:
                 return False
             if not allow_net and b.get("is_live_data") is True:
                 return False
+
+        expected_covered = 0
+        for dkey in WAVE50_TARGET_DOMAIN_KEYS:
+            entry = dmap.get(dkey)
+            if not isinstance(entry, Mapping):
+                return False
+            pid = str(entry.get("pillar_id") or "")
+            child = books.get(pid)
+            if not isinstance(child, Mapping):
+                return False
+            is_real = bool(
+                entry.get("disk_present") is True
+                and _is_real_book_origin(entry.get("book_data_origin"), child.get("overall_verdict"))
+                and _is_real_book_origin(child.get("data_origin"), child.get("overall_verdict"))
+            )
+            if is_real:
+                expected_covered += 1
+        if payload.get("domains_covered_count") != expected_covered:
+            return False
+        baseline_present = payload.get("baseline_domains_present_count")
+        total_evga = payload.get("total_lake_domains_with_evga_baseline")
+        if type(baseline_present) is not int or not (0 <= baseline_present <= 7) or total_evga != 20:
+            return False
+        expected_proj = dec_str((Decimal(baseline_present + expected_covered) / Decimal(20)) * _HUNDRED, _Q2)
+        if payload.get("projected_evga_utilization_pct") != expected_proj:
+            return False
 
         cps = payload.get("causal_proofs_summary")
         if not isinstance(cps, Mapping):
@@ -2720,9 +2759,38 @@ def build_p10_defi_yield_router_book(
                     except Exception:  # noqa: BLE001
                         continue
 
+    # Load dated historical protocol yield series on disk (strictly <= DEV_END) if present — NEVER leak today's live quotes!
+    hist_yield_map: dict[str, pd.Series] = {}
+    if data_root is not None:
+        llama_dir = _safe_join(data_root, "llama")
+        yields_dir = _safe_join(llama_dir, "yields")
+        if yields_dir.is_dir() and not yields_dir.is_symlink():
+            for token in ("AAVE", "PENDLE", "MKR", "UNI", "LDO", "CRV", "ENA", "COMP"):
+                fp = _safe_join(yields_dir, f"{token}.parquet")
+                if not fp.is_file() or fp.is_symlink():
+                    continue
+                try:
+                    ydf = _extract_datetime_index(pd.read_parquet(fp))
+                    ydf = ydf.loc[ydf.index <= DEV_END]
+                    ycol = next((c for c in ("net_yield_bps", "yield_bps", "apy_bps", "apy") if c in ydf.columns), None)
+                    if ycol is not None and len(ydf) >= 60:
+                        ys = pd.to_numeric(ydf[ycol], errors="coerce").astype(np.float64)
+                        if np.any(np.isinf(ys.to_numpy())):
+                            raise LakeSuiteError(f"data/llama/yields/{token}.parquet {ycol}: Inf detected")
+                        if ycol == "apy":
+                            ys = ys * 100.0
+                        hist_yield_map[token] = ys.dropna()
+                except LakeSuiteError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    continue
+
     using_real_llama = stable_s is not None and len(tvl_map) >= 3
     ranked = yield_rec["ranked_net_yields"]
-    base_yields = [float(Decimal(r["net_yield_bps"])) for r in ranked[:6]] or [495.0, 550.0, 870.0, 985.0, 1070.0]
+    # Neutral fixed baseline for historical utilization proxy (strictly independent of today's live yield_rec quotes!)
+    _HISTORICAL_NEUTRAL_BASE_BPS = 500.0
+    _SYNTHETIC_FIXED_BASES = (495.0, 550.0, 680.0, 740.0, 820.0, 900.0)
+    dated_yields_used: list[str] = []
 
     if using_real_llama and stable_s is not None:
         prots = tuple(sorted(tvl_map.keys())[:6])
@@ -2730,14 +2798,24 @@ def build_p10_defi_yield_router_book(
         sup_arr = stable_s.reindex(idx).ffill().to_numpy(dtype=np.float64)
         tvl_arr = np.column_stack([tvl_map[p].reindex(idx).ffill().fillna(0.0).to_numpy(dtype=np.float64) for p in prots])
         t_len, n = tvl_arr.shape
-        # Construct causal yield panel driven by measured net yields scaled by protocol utilization proxy
+        # Causal historical yield panel: use dated on-disk historical yield observations aligned by t <= DEV_END,
+        # or a strictly causal TVL-utilization proxy anchored to a neutral constant (ZERO leakage from current quotes!)
         ny_arr = np.zeros((t_len, n), dtype=np.float64)
-        for j in range(n):
-            base_bp = base_yields[j % len(base_yields)]
-            roll_med = pd.Series(tvl_arr[:, j]).rolling(30, min_periods=1).median().to_numpy(dtype=np.float64)
-            tvl_rel = np.where((tvl_arr[:, j] > 0.0) & (roll_med > 0.0), tvl_arr[:, j] / np.maximum(1.0, roll_med), 1.0)
-            ny_arr[:, j] = np.clip(base_bp * (0.75 + 0.25 / np.clip(tvl_rel, 0.5, 2.0)), -200.0, 2500.0)
+        for j, prot_name in enumerate(prots):
+            if prot_name in hist_yield_map:
+                aligned_y = hist_yield_map[prot_name].reindex(idx).ffill().fillna(_HISTORICAL_NEUTRAL_BASE_BPS).to_numpy(dtype=np.float64)
+                ny_arr[:, j] = np.clip(aligned_y, -200.0, 2500.0)
+                dated_yields_used.append(prot_name)
+            else:
+                roll_med = pd.Series(tvl_arr[:, j]).rolling(30, min_periods=1).median().to_numpy(dtype=np.float64)
+                tvl_rel = np.where((tvl_arr[:, j] > 0.0) & (roll_med > 0.0), tvl_arr[:, j] / np.maximum(1.0, roll_med), 1.0)
+                ny_arr[:, j] = np.clip(_HISTORICAL_NEUTRAL_BASE_BPS * (0.75 + 0.25 / np.clip(tvl_rel, 0.5, 2.0)), -200.0, 2500.0)
         local_origin = ORIGIN_REAL_PRE_HOLDOUT
+        yield_panel_source = (
+            "DATED_HISTORICAL_YIELDS"
+            if len(dated_yields_used) == n
+            else ("HYBRID_DATED_AND_CAUSAL_TVL_PROXY" if dated_yields_used else "CAUSAL_TVL_UTILIZATION_PROXY")
+        )
     else:
         rng = np.random.default_rng(50_101)
         prots = ("AAVE", "SKY", "MORPHO", "PENDLE_PT", "ETHENA", "HLP")
@@ -2746,8 +2824,9 @@ def build_p10_defi_yield_router_book(
         tvl_arr = 5.0e8 * np.exp(np.cumsum(rng.normal(0.0002, 0.015, size=(t_len, n)), axis=0))
         ny_arr = np.zeros((t_len, n), dtype=np.float64)
         for j in range(n):
-            ny_arr[:, j] = np.clip(base_yields[j % len(base_yields)] + np.cumsum(rng.normal(0.0, 12.0, size=t_len)), -100.0, 2000.0)
+            ny_arr[:, j] = np.clip(_SYNTHETIC_FIXED_BASES[j % len(_SYNTHETIC_FIXED_BASES)] + np.cumsum(rng.normal(0.0, 12.0, size=t_len)), -100.0, 2000.0)
         local_origin = ORIGIN_SYNTHETIC_FALLBACK
+        yield_panel_source = "SYNTHETIC_FIXED_BASELINE"
 
     w = signal_p10_defi_yield_router(sup_arr, tvl_arr, ny_arr)
     daily_carry = np.zeros(t_len, dtype=np.float64)
@@ -2759,6 +2838,28 @@ def build_p10_defi_yield_router_book(
     stats = compute_return_stats_decimal(daily_carry[31:], periods_per_year=ANN_DAYS, grid_trials=1, wf_folds=4, wf_embargo=5)
     weighted_net_bps = float(np.sum(w[-1] * ny_arr[-1]))
     latest_alloc = {prots[j]: _fd_req(w[-1, j], _Q4) for j in range(len(prots)) if float(w[-1, j]) > 1e-6}
+
+    # Current-quote allocation ONLY at as_of_ms = now_ms (strictly segregated from historical backtest!)
+    cur_quote_rows = [r for r in ranked[:6] if isinstance(r, Mapping) and Decimal(str(r.get("net_yield_bps") or "0")) > _ZERO]
+    cur_quote_sum = sum((Decimal(str(r["net_yield_bps"])) for r in cur_quote_rows), _ZERO)
+    current_quote_weights: dict[str, str] = {}
+    current_quote_weighted_bps = _ZERO
+    if cur_quote_sum > _ZERO:
+        for r in cur_quote_rows:
+            pkey = str(r.get("protocol") or r.get("pool") or "pool")
+            nbps = Decimal(str(r["net_yield_bps"]))
+            wt = min(Decimal("0.35"), nbps / cur_quote_sum)
+            current_quote_weights[pkey] = dec_str(wt, _Q4)
+        wsum = sum((Decimal(v) for v in current_quote_weights.values()), _ZERO)
+        if wsum > _ZERO:
+            current_quote_weights = {
+                k: dec_str(Decimal(v) / wsum, _Q4) for k, v in current_quote_weights.items()
+            }
+            bps_by_k = {str(r.get("protocol") or r.get("pool") or "pool"): Decimal(str(r["net_yield_bps"])) for r in cur_quote_rows}
+            current_quote_weighted_bps = sum(
+                (Decimal(wt_s) * bps_by_k.get(k, _ZERO) for k, wt_s in current_quote_weights.items()),
+                _ZERO,
+            )
 
     proof = prove_signal_causality(
         signal_p10_defi_yield_router,
@@ -2794,6 +2895,8 @@ def build_p10_defi_yield_router_book(
         "llama_flow_context": {
             "stable_supply_bars": int(len(stable_s)) if stable_s is not None else 0,
             "protocols_tvl_loaded": sorted(tvl_map.keys()),
+            "dated_yield_protocols_loaded": sorted(dated_yields_used),
+            "yield_panel_source": yield_panel_source,
             "latest_stable_supply_usd": _fd_req(sup_arr[-1], _Q2),
             "local_data_origin": local_origin,
         },
@@ -2809,6 +2912,12 @@ def build_p10_defi_yield_router_book(
         "router_allocation": {
             "weighted_net_yield_bps": _fd_req(weighted_net_bps, _Q2),
             "target_weights": latest_alloc,
+            "current_quote_allocation": {
+                "as_of_ms": now_ms,
+                "used_in_historical_backtest": False,
+                "weighted_net_yield_bps": dec_str(current_quote_weighted_bps, _Q2),
+                "target_weights": current_quote_weights,
+            },
             "stats": stats,
             "risk_disclosure": "Paper collateral router only; no wallet/vault funded; gross of tail smart-contract and queue risk.",
         },
@@ -3221,30 +3330,30 @@ def run_lake_full_utilization_suite(
     # Enrich domain evidence map with live disk inventory and child seals
     domain_map_out: dict[str, dict[str, Any]] = {}
     domains_with_disk = 0
+    real_origin_domains_covered = 0
     for dkey, spec in WAVE50_DOMAIN_EVIDENCE_MAP.items():
         disk_present, file_count = _count_domain_files(resolved_data, dkey)
         if disk_present:
             domains_with_disk += 1
         pid = str(spec["pillar_id"])
         child = books_full[pid]
+        real_covered = bool(disk_present and _is_real_book_origin(child["data_origin"], child["overall_verdict"]))
+        if real_covered:
+            real_origin_domains_covered += 1
         domain_map_out[dkey] = {
             **dict(spec),
             "disk_present": disk_present,
             "file_count": file_count,
+            "real_origin_covered": real_covered,
             "book_data_origin": child["data_origin"],
             "is_live_data": child["is_live_data"],
             "evidence_sha256": child["snapshot_sha256"],
         }
 
-    # Count baseline 7 already-exploited EVGA domains on disk for honest 20/20 projection
+    # Count baseline 7 already-exploited EVGA domains on disk for honest /20 projection (never tautological x/x!)
     baseline_7 = ("archive/futures_um", "live_hl", "funding", "funding_raw", "binance_spot", "etf_live", "xyz")
     baseline_present = sum(1 for rel in baseline_7 if _count_domain_files(resolved_data, rel)[0])
-    total_present = baseline_present + domains_with_disk
-    proj_util_pct = (
-        dec_str((Decimal(total_present) / Decimal(total_present)) * _HUNDRED, _Q2)
-        if total_present > 0
-        else dec_str(_ZERO, _Q2)
-    )
+    proj_util_pct = dec_str((Decimal(baseline_present + real_origin_domains_covered) / Decimal(20)) * _HUNDRED, _Q2)
 
     books_summary: dict[str, dict[str, Any]] = {}
     sources_live: dict[str, dict[str, Any]] = {}
@@ -3293,7 +3402,7 @@ def run_lake_full_utilization_suite(
         "allow_network": effective_allow_network,
         "registry_trials": int(REGISTRY_TRIALS),
         "domains_targeted_count": len(WAVE50_TARGET_DOMAIN_KEYS),
-        "domains_covered_count": len(domain_map_out),
+        "domains_covered_count": real_origin_domains_covered,
         "domains_with_real_disk_data_count": domains_with_disk,
         "baseline_domains_present_count": baseline_present,
         "total_lake_domains_with_evga_baseline": 20,

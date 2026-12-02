@@ -427,7 +427,6 @@ CURATED_STRATEGY_LIVE_RAIL_MAP: Mapping[str, str] = MappingProxyType({
     # Rail 3: CEX_MULTI_VENUE_PERP_SPOT (Binance/Bybit/OKX multi-venue carry, basis, funding, lead-lag, maker rebates)
     "alpha.basis_term_structure_alpha": LIVE_RAIL_CEX_MULTI_VENUE,
     "carry_exec.engine": LIVE_RAIL_CEX_MULTI_VENUE,
-    "carry_exec.ws_book_cache": LIVE_RAIL_CEX_MULTI_VENUE,
     "micro.maker_rebate_queue_engine": LIVE_RAIL_CEX_MULTI_VENUE,
     "strategies.basis_term_structure": LIVE_RAIL_CEX_MULTI_VENUE,
     "strategies.cross_venue_arb": LIVE_RAIL_CEX_MULTI_VENUE,
@@ -461,19 +460,18 @@ CURATED_STRATEGY_LIVE_RAIL_MAP: Mapping[str, str] = MappingProxyType({
     "strategies.peg_and_yield_arb": LIVE_RAIL_DEFI_CLMM_YIELD,
 })
 
-# Strictly conservative, honest quant proof set: only verified live-core / sealed-kit / runbook-verified sleeves
-# report PROVEN_READY_FOR_OWNER_ARMING; all other active sleeves honestly report COLLECTING_FORWARD_PROOF.
+# Strictly conservative, honest quant proof set (Wave 57 research-integrity-02):
+# killed/unregistered/helper IDs (`alpha.frama_regime`, `alpha.asia_breakout`,
+# `carry_exec.ws_book_cache`, `strategies.hip3_weekend_gap_arb`) are excluded;
+# only verified live-core / sealed-kit / runbook-verified active sleeves report
+# PROVEN_READY_FOR_OWNER_ARMING, while all other active sleeves report COLLECTING_FORWARD_PROOF.
 PROVEN_READY_STRATEGY_IDS: frozenset[str] = frozenset({
-    "alpha.asia_breakout",
     "alpha.fast_hull",
-    "alpha.frama_regime",
     "alpha.trend_vt",
     "carry_exec.engine",
-    "carry_exec.ws_book_cache",
     "strategies.cross_venue_arb",
     "strategies.defi_liquidation_keeper",
     "strategies.flashloan_arb",
-    "strategies.hip3_weekend_gap_arb",
     "strategies.hyperevm_arb",
 })
 
@@ -1195,6 +1193,8 @@ _CATALOG_ROWS: tuple[CatalogSpec, ...] = (
        "Deterministic simulator of both venues for the pair executor's tests; it trades nothing itself.", helper_role="SIMULATOR"),
     _c("carry_exec/venue_adapters", "Pair Executor OKX and Bybit Venue Adapters", DESK_CARRY, (_OKX, _BY), AC_CRYPTO_PERP, STATUS_HELPER,
        "OKX and Bybit linear-perp leg parity adapters and read-only transfer advisory for the Lane B pair executor; catalogued only, never imported here.", helper_role="VENUE_CLIENT"),
+    _c("carry_exec/ws_book_cache", "Pair Executor WebSocket Orderbook Cache", DESK_CARRY, (_BN, _HL), AC_BASIS, STATUS_HELPER,
+       "Low-latency WebSocket L1/L2 orderbook snapshot cache helper for the Lane B carry pair executor; trades nothing itself and is never imported here.", helper_role="SUPPORT_HELPER"),
 )
 
 CURATED_CATALOG: Mapping[str, CatalogSpec] = MappingProxyType({row.key: row for row in _CATALOG_ROWS})

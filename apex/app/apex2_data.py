@@ -1041,10 +1041,16 @@ _SUITE_LOCK = threading.Lock()
 _TOTAL_SYSTEM_CACHE: Dict[str, Any] = {"fn_id": None, "payload": None}
 _TOTAL_SYSTEM_WARM_EVENT: Optional[threading.Event] = None
 _TOTAL_SYSTEM_WARM_FN_ID: Optional[int] = None
+_TOTAL_SYSTEM_ASYNC_WAIT_CAP_S: float = 0.05
+_TOTAL_SYSTEM_BG_HEADSTART_S: float = 0.25
 _FLASHLOAN_MEV_CACHE: Dict[str, Any] = {"fn_key": None, "payload": None}
 _FLASHLOAN_COMPUTE_LOCK = threading.Lock()
 _FLASHLOAN_WARM_THREAD: Optional[threading.Thread] = None
 _FLASHLOAN_RETRY_AT = 0.0
+_MOD_IMSN: Any = None
+_MOD_PG: Any = None
+_MOD_EROI: Any = None
+_MOD_KS: Any = None
 
 _FLASH_VECTOR_LABELS: Dict[str, str] = {
     "V1_ATOMIC_DEX_ARB": "V1 · Atomic Multi-Hop DEX Arb",
@@ -1375,39 +1381,12 @@ def _load_total_system_12pillar_suite(sum_d: Dict[str, Any], *, wait_s: Optional
                 _TOTAL_SYSTEM_CACHE["payload"] = norm
         return json.loads(json.dumps(norm, allow_nan=False))
 
-    # Bounded async warmup so HTTP/SSE callers never block past socket timeouts
-    with _SUITE_LOCK:
-        if _TOTAL_SYSTEM_WARM_EVENT is None or _TOTAL_SYSTEM_WARM_FN_ID != fn_id or _TOTAL_SYSTEM_WARM_EVENT.is_set():
-            ev = threading.Event()
-            _TOTAL_SYSTEM_WARM_EVENT = ev
-            _TOTAL_SYSTEM_WARM_FN_ID = fn_id
-
-            def _bg_compute(target_fn=fn, target_id=fn_id, done_ev=ev) -> None:
-                try:
-                    raw_bg = target_fn()
-                    norm_bg = _normalize_total_system_12pillar_suite(raw_bg, source="apex_total_system_orchestrator")
-                    if norm_bg.get("available"):
-                        with _SUITE_LOCK:
-                            _TOTAL_SYSTEM_CACHE["fn_id"] = target_id
-                            _TOTAL_SYSTEM_CACHE["payload"] = norm_bg
-                except Exception:
-                    pass
-                finally:
-                    done_ev.set()
-
-            threading.Thread(target=_bg_compute, daemon=True, name="apex-v20-total12-warm").start()
-        else:
-            ev = _TOTAL_SYSTEM_WARM_EVENT
-
-    if wait_s > 0:
-        ev.wait(timeout=float(wait_s))
-
-    with _SUITE_LOCK:
-        if _TOTAL_SYSTEM_CACHE.get("fn_id") == fn_id and isinstance(_TOTAL_SYSTEM_CACHE.get("payload"), dict):
-            return json.loads(json.dumps(_TOTAL_SYSTEM_CACHE["payload"], allow_nan=False))
+    # Non-blocking request path: never spawn a multi-second pure-Python Jacobi/replay simulation inside HTTP/SSE
+    # request threads (it starves the GIL and delays concurrent cockpit/kill-switch requests). Serve disk snapshot
+    # (`grand_main_summary.json`) or warm in-memory cache immediately; otherwise report honest NOT_INITIALIZED.
     return _unavailable_total_system_suite(
-        "COMPUTING_CACHE",
-        "Warming deterministic 12-pillar total-system orchestrator cache in background (offline model; zero live orders).",
+        "NOT_INITIALIZED",
+        "Offline 12-pillar total-system orchestrator summary not on disk yet (zero live orders; build state/paper/grand_main_stack/grand_main_summary.json offline).",
     )
 
 
@@ -2720,22 +2699,28 @@ def _load_grand_main_live_cockpit(
     days_src = dr.get("sim_days") if dr.get("sim_days") is not None else dr.get("days")
 
     # ---------------------------------------------------------------- v20.0.0 4-Mode Unified Provenance-Separated Suites
+    # Perform fast local imports & owner/paper JSON reads BEFORE triggering async background warmers
+    # so cold /api/cockpit never contends with scipy.optimize import locks or pure-Python Jacobi GIL loops.
+    global _MOD_IMSN, _MOD_PG, _MOD_EROI
+    if _MOD_IMSN is None:
+        from apex.fund import independent_multi_stack_netter as _imsn
+        _MOD_IMSN = _imsn
+    if _MOD_PG is None:
+        try:
+            from apex.fund import pod_governance as _pg
+            _MOD_PG = _pg
+        except Exception:
+            _MOD_PG = False
+    if _MOD_EROI is None:
+        try:
+            from apex.fund import execution_roi_monitor as _eroi
+            _MOD_EROI = _eroi
+        except Exception:
+            _MOD_EROI = False
+
     full_omnibus = _parse_full_system_omnibus(sum_d)
-    total_system_suite = _load_total_system_12pillar_suite(sum_d, wait_s=total_system_wait_s)
-    flashloan_suite = _build_flashloan_mev_suite(sum_d, direct=total_system_wait_s is None)
     forward_paper_book = _parse_forward_paper_book(base, fwd_d, sum_d)
     venue_freshness = _parse_venue_freshness(fwd_d, sum_d)
-    unified_engines_status = _build_unified_engines_status(
-        base,
-        fwd_d,
-        sum_d,
-        forward_paper_book,
-        total_system_suite,
-        flashloan_suite,
-        fwd_active=fwd_active,
-        sum_present=sum_present,
-        enabled=enabled,
-    )
 
     hl_only_dd_pct = _fnum_scaled(hl_only_m.get("max_drawdown"), 100.0, 2, abs_val=True)
     flagship_mode1 = {
@@ -2772,34 +2757,6 @@ def _load_grand_main_live_cockpit(
         "active_sleeves_count": len(hl_weights_list),
         "target_sleeves": hl_weights_list[:8],
     }
-
-    # ---------------------------------------------------------------- v21.0.0 Wave 22 Independent Multi-Stack & Pre-Execution Netting
-    from apex.fund import independent_multi_stack_netter as IMSN
-
-    independent_multi_stack = IMSN.build_independent_multi_stack_payload(
-        summary_data=sum_d,
-        forward_data=fwd_d,
-        flashloan_suite=flashloan_suite,
-        live=False,
-    )
-    try:
-        from apex.fund import pod_governance as PG
-        pod_ctrls = PG.load_pod_controls(state_dir)
-        independent_multi_stack = PG.apply_pod_controls_to_payload(independent_multi_stack, pod_ctrls)
-    except Exception:
-        pod_ctrls = {"pods": {}, "halted_pods": [], "halted_count": 0}
-
-    execution_roi_monitor: Dict[str, Any] = {"available": False, "live_order_capable": False}
-    try:
-        from apex.fund import execution_roi_monitor as EROI
-        execution_roi_monitor = EROI.build_execution_roi_monitor(
-            base,
-            independent_multi_stack=independent_multi_stack,
-            mainnet_armed=mainnet_armed,
-        )
-        execution_roi_monitor["available"] = True
-    except Exception:
-        execution_roi_monitor = {"available": False, "live_order_capable": False}
 
     multi_venue_router: Dict[str, Any] = {"available": False, "live_order_capable": False}
     mvr_p = base / "state" / "paper" / "multi_venue_router" / "latest_plan.json"
@@ -2902,6 +2859,49 @@ def _load_grand_main_live_cockpit(
             live_edge_book=live_edge_book,
             max_profit_blueprint=max_profit_blueprint,
         )
+
+    # Trigger suite loaders last (after all fast imports & disk reads) so background warmers never stall request imports
+    total_system_suite = _load_total_system_12pillar_suite(sum_d, wait_s=total_system_wait_s)
+    flashloan_suite = _build_flashloan_mev_suite(sum_d, direct=total_system_wait_s is None)
+    unified_engines_status = _build_unified_engines_status(
+        base,
+        fwd_d,
+        sum_d,
+        forward_paper_book,
+        total_system_suite,
+        flashloan_suite,
+        fwd_active=fwd_active,
+        sum_present=sum_present,
+        enabled=enabled,
+    )
+
+    # ---------------------------------------------------------------- v21.0.0 Wave 22 Independent Multi-Stack & Pre-Execution Netting
+    independent_multi_stack = _MOD_IMSN.build_independent_multi_stack_payload(
+        summary_data=sum_d,
+        forward_data=fwd_d,
+        flashloan_suite=flashloan_suite,
+        live=False,
+    )
+    try:
+        if _MOD_PG:
+            pod_ctrls = _MOD_PG.load_pod_controls(state_dir)
+            independent_multi_stack = _MOD_PG.apply_pod_controls_to_payload(independent_multi_stack, pod_ctrls)
+        else:
+            pod_ctrls = {"pods": {}, "halted_pods": [], "halted_count": 0}
+    except Exception:
+        pod_ctrls = {"pods": {}, "halted_pods": [], "halted_count": 0}
+
+    execution_roi_monitor: Dict[str, Any] = {"available": False, "live_order_capable": False}
+    try:
+        if _MOD_EROI:
+            execution_roi_monitor = _MOD_EROI.build_execution_roi_monitor(
+                base,
+                independent_multi_stack=independent_multi_stack,
+                mainnet_armed=mainnet_armed,
+            )
+            execution_roi_monitor["available"] = True
+    except Exception:
+        execution_roi_monitor = {"available": False, "live_order_capable": False}
 
     internal_prop_lab: Optional[Dict[str, Any]] = None
     if is_owner:
@@ -3396,9 +3396,12 @@ def _load_frontiers_v2_suite_view(base: Path) -> Dict[str, Any]:
 
 def _load_kill_status_11bot_view(base: Path) -> Dict[str, Any]:
     """Owner-only 11/11 zero-cap fleet & carry_exec kill-switch summary inside live_launch_hub."""
+    global _MOD_KS
     try:
-        from . import kill_status as _ks
-        snap = _ks.snapshot(base)
+        if _MOD_KS is None:
+            from . import kill_status as _ks
+            _MOD_KS = _ks
+        snap = _MOD_KS.snapshot(base)
         zc = snap.get("zero_cap_bots") if isinstance(snap.get("zero_cap_bots"), dict) else {}
         uni = snap.get("unified") if isinstance(snap.get("unified"), dict) else {}
         return {
@@ -3540,10 +3543,11 @@ def _enrich_hyperlend_keeper_payload(raw: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _enrich_max_profit_blueprint(raw: Dict[str, Any], base: Path) -> Dict[str, Any]:
-    """Sync active testnet runner & compute honest 12/12 Master Engine readiness (including Engine #5 LIVE_SCANNER_ACTIVE)."""
+    """Sync active testnet runner & compute honest 12/12 Master Engine readiness without false live-ready claims."""
     out = dict(raw)
     tn_runner = read_active_testnet_runner(base, default="stack_core")
     out["testnet_runner"] = tn_runner
+    unwired_status = "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT"
 
     groups = out.get("groups") if isinstance(out.get("groups"), list) else []
     all_engines: List[Dict[str, Any]] = []
@@ -3555,8 +3559,9 @@ def _enrich_max_profit_blueprint(raw: Dict[str, Any], base: Path) -> Dict[str, A
             if not isinstance(eng, dict):
                 continue
             all_engines.append(eng)
-            eng["display_status"] = "LIVE MAINNET READY (DISARMED)"
-            eng["mainnet_ready_disarmed"] = True
+            eng["display_status"] = unwired_status
+            eng["mainnet_ready_disarmed"] = False
+            eng["wired_to_live_entry_point"] = False
             if eng.get("rank") == 5 or eng.get("id") == "V4_V5_CLMM_JIT_REFI":
                 engine_5_status = _lh_sval(eng.get("status"), 48)
 
@@ -3569,7 +3574,7 @@ def _enrich_max_profit_blueprint(raw: Dict[str, Any], base: Path) -> Dict[str, A
         live_tn = sc.get("LIVE_TESTNET_ACTIVE", 0)
         live_ps = sc.get("LIVE_PAPER_TRACKED", 0) + sc.get("LIVE_SCANNER_ACTIVE", 0)
         dry_rk = sc.get("DRY_RUN_READY", 0)
-        off_rd = sc.get("OFFLINE_ENGINE_READY", 0)
+        off_rd = sc.get("OFFLINE_ENGINE_READY", 0) + sc.get("OFFLINE", 0)
         total_e = len(all_engines)
         ready_e = live_tn + live_ps + dry_rk
         summ["total_master_engines"] = total_e
@@ -3589,13 +3594,19 @@ def _enrich_max_profit_blueprint(raw: Dict[str, Any], base: Path) -> Dict[str, A
     if engine_5_status:
         summ["engine_5_clmm_status"] = engine_5_status
     summ["testnet_runner"] = tn_runner
-    summ["live_mainnet_ready_disarmed"] = total_e
+    summ["live_mainnet_ready_disarmed"] = 0
+    summ["built_disarmed_unwired_count"] = total_e
     summ["strict_paper_and_mainnet_only"] = True
-    summ["testnet_retired"] = True
+    summ["testnet_retired"] = not (base / "state" / "testnet" / "runner.txt").is_file()
     summ["mt5_live_authorized"] = True
+    summ["micro_canary_scope"] = "UNWIRED_7_RAIL_FLEET_RUNTIME_ONLY"
+    summ["hl_mainnet_per_coin_cap_rule"] = "cap_usd * MAX_COIN"
     summ["micro_canary_default_usd"] = 25
     summ["micro_canary_max_usd"] = 50
-    summ["top_profit_status"] = "TOP-PROFIT LIVE MAINNET READY (DISARMED · $15-$50 CANARY READY)"
+    summ["top_profit_status"] = (
+        f"{unwired_status} ($15-$50 fleet runtime micro-canary; "
+        "active HL mainnet loop per-coin cap is cap_usd * MAX_COIN)"
+    )
     out["summary"] = summ
     return out
 

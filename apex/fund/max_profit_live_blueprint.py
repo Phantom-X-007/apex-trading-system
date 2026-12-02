@@ -393,10 +393,43 @@ def build_max_profit_live_blueprint(
     hlp = mev.get("hlp_vault_counter_flow") or {}
     lsts = mev.get("lst_peg_dislocations") or []
 
+    has_hk = bool(hk)
+    has_sj = bool(sj)
+    has_mev = bool(mev)
+    has_xa = bool(xa)
+    has_book = bool(book)
+    has_edge = bool(edge)
+    has_bm = bool(bm)
+    has_hlp = bool(hlp)
+
+    # Derive live Shizu D1 & carry counts directly from loaded live_edge_book state (never hardcoded symbols/PnL)
+    book_open_pos = book.get("open_positions") if isinstance(book.get("open_positions"), list) else []
+    shizu_open = [
+        p for p in book_open_pos
+        if isinstance(p, Mapping) and str(p.get("vector") or "").startswith("SHIZU_D1_")
+    ]
+    shizu_syms = sorted({str(p.get("symbol") or "").upper() for p in shizu_open if p.get("symbol")})
+    carry_open = [
+        p for p in book_open_pos
+        if isinstance(p, Mapping) and "CARRY" in str(p.get("vector") or "").upper()
+    ]
+    xa_pairs_raw = xa.get("opportunities") or xa.get("top_pairs") or xa.get("pairs") or []
+    xa_top_labels: List[str] = []
+    if isinstance(xa_pairs_raw, list):
+        for row in xa_pairs_raw[:4]:
+            if isinstance(row, Mapping):
+                sym_lbl = str(row.get("coin") or row.get("symbol") or "").strip().upper()
+                spr_val = row.get("annualized_spread_pct") or row.get("spread_ann_pct")
+                if sym_lbl and spr_val is not None:
+                    xa_top_labels.append(f"{sym_lbl} {spr_val}%")
+                elif sym_lbl:
+                    xa_top_labels.append(sym_lbl)
+
     # Engine #5: live-pool CLMM LVR vs fee-capture scanner (DRY_RUN_PLAN_ONLY, live_order_capable=False)
     clmm_scan = scan_clmm_live_pools(mev)
     best_clmm = clmm_scan.get("best_pool") or {}
-    if best_clmm:
+    clmm_live_data = has_mev and clmm_scan.get("snapshot_source") == "LIVE_ONCHAIN_MEV_SNAPSHOT"
+    if clmm_live_data and best_clmm:
         clmm_live_proof = (
             f"{clmm_scan['pools_scored']} CLMM pools scored ({clmm_scan['viable_pools_count']} viable · "
             f"best {best_clmm['pool_id']}: {best_clmm['net_expected_apr_pct']:+.1f}% net APR "
@@ -404,9 +437,9 @@ def build_max_profit_live_blueprint(
             f"{clmm_scan['snapshot_source']})"
         )
     else:
-        clmm_live_proof = f"CLMM LVR scanner active ({clmm_scan['snapshot_source']})"
+        clmm_live_proof = "NO DATA (offline baseline fallback only — no live onchain_mev snapshot)"
 
-    # Unified 12 Highest-Profit Live Engines grouped cleanly into 3 Tiers
+    # Unified 12 Highest-Profit Live Engines grouped cleanly into 3 Tiers (honest snapshot-backed status/proof)
     groups: List[Dict[str, Any]] = [
         {
             "tier_id": "TIER_1_ZERO_CAPITAL_FLASHLOAN_MEV",
@@ -419,10 +452,16 @@ def build_max_profit_live_blueprint(
                     "id": "V2_HYPERLEND_LIQ_KEEPER",
                     "name": "HyperLend / Morpho HyperEVM Flash-Liquidation & OEV Keeper",
                     "vector": "V2_OEV_LIQUIDATION",
-                    "status": "DRY_RUN_READY",
+                    "status": "DRY_RUN_READY" if has_hk else "OFFLINE",
                     "capital_req": "$0 (Morpho 0-bp Flashloan · $0.08 gas)",
                     "expected_edge": "$3,500–$12,000/mo · +$3,048 net per $100k liq (650bp bonus)",
-                    "live_proof": f"{hk_c.get('cached_borrowers_total', 0)} live borrowers · ${hk_c.get('total_monitored_debt_usd', 0):,.0f} debt · {hk_c.get('at_risk_hf_le_125', 0)} AT_RISK (HF~1.16)",
+                    "live_proof": (
+                        f"{hk_c.get('cached_borrowers_total', 0)} live borrowers · "
+                        f"${hk_c.get('total_monitored_debt_usd', 0):,.0f} debt · "
+                        f"{hk_c.get('at_risk_hf_le_125', 0)} AT_RISK"
+                        if has_hk
+                        else "NO DATA (hyperlend_keeper snapshot missing)"
+                    ),
                     "activation_step": "Deploy contracts/ApexAtomicFlashExecutor.sol on HyperEVM #999 + run run_hyperlend_keeper.py --watch on private RPC",
                     "module": "apex/fund/hyperlend_liquidation_indexer.py",
                 },
@@ -431,10 +470,18 @@ def build_max_profit_live_blueprint(
                     "id": "V1_SOLANA_KAMINO_JITO_ARB",
                     "name": "Solana Kamino 0-bp Flash-Borrow + Jito Atomic Multi-AMM Bundles",
                     "vector": "V1_ATOMIC_DEX_ARB",
-                    "status": "DRY_RUN_READY",
+                    "status": "DRY_RUN_READY" if has_sj else "OFFLINE",
                     "capital_req": "$0 (Kamino 0-bp · $0 failed-bundle burn on Jito)",
-                    "expected_edge": "$1,500–$4,000/mo · Live Jito p50 $" + str(sj_t.get("p50_usd", 0.0002)),
-                    "live_proof": f"{sj_c.get('jupiter_cycles_quoted', 0)} live 2-leg Jupiter quotes · SOL book verified 8/8 safety gates",
+                    "expected_edge": (
+                        "$1,500–$4,000/mo · Live Jito p50 $" + str(sj_t.get("p50_usd", 0.0002))
+                        if has_sj
+                        else "$1,500–$4,000/mo (Jito tip telemetry offline)"
+                    ),
+                    "live_proof": (
+                        f"{sj_c.get('jupiter_cycles_quoted', 0)} live 2-leg Jupiter quotes · SOL book snapshot loaded"
+                        if has_sj
+                        else "NO DATA (solana_jito_extractor snapshot missing)"
+                    ),
                     "activation_step": "Fund dedicated searcher wallet (0.5 SOL) + private Helius/Triton RPC + Jito gRPC bundle sender",
                     "module": "apex/fund/solana_jito_bubloo_extractor.py",
                 },
@@ -443,10 +490,14 @@ def build_max_profit_live_blueprint(
                     "id": "V3_LST_PEG_FLASH_ARB",
                     "name": "HyperEVM kHYPE ($560M) / stHYPE ($133M) & Stablecoin Peg Flash-Arb",
                     "vector": "V3_PEG_MINT_REDEEM",
-                    "status": "LIVE_SCANNER_ACTIVE",
+                    "status": "LIVE_SCANNER_ACTIVE" if has_mev else "OFFLINE",
                     "capital_req": "$0 (Morpho Blue 0-bp Flashloan on HyperEVM)",
                     "expected_edge": "$1,000–$5,000/mo (spikes to +40–150bp during cascade depegs)",
-                    "live_proof": f"{len(lsts)} live HyperEVM LST tokens tracked · $4.05M+ deep kHYPE/WHYPE nest+prjx liquidity",
+                    "live_proof": (
+                        f"{len(lsts)} live HyperEVM LST tokens tracked from onchain_mev snapshot"
+                        if has_mev
+                        else "NO DATA (onchain_mev snapshot missing)"
+                    ),
                     "activation_step": "Whitelist kHYPE/stHYPE pools in ApexAtomicFlashExecutor.sol",
                     "module": "apex/strategies/peg_and_yield_arb.py",
                 },
@@ -455,10 +506,14 @@ def build_max_profit_live_blueprint(
                     "id": "V6_HYPEREVM_CORE_SOLVER",
                     "name": "HyperEVM AMM <-> HyperCore Precompile Arb & Intent/Bridge Solver",
                     "vector": "V6_CROSS_DOMAIN_SOLVER",
-                    "status": "LIVE_SCANNER_ACTIVE",
+                    "status": "LIVE_SCANNER_ACTIVE" if has_mev else "OFFLINE",
                     "capital_req": "$5k–$25k HYPE/USDC inventory or Flashloan + HL Perp hedge",
-                    "expected_edge": "$800–$3,000/mo · Live UETH prjx +60–69bp vs HyperCore",
-                    "live_proof": f"{mev_c.get('hyperevm_pools_scanned', 0)} HyperEVM pools vs HyperCore mids scanned live",
+                    "expected_edge": "$800–$3,000/mo · HyperEVM AMM vs HyperCore basis capture",
+                    "live_proof": (
+                        f"{mev_c.get('hyperevm_pools_scanned', 0)} HyperEVM pools vs HyperCore mids scanned live"
+                        if has_mev
+                        else "NO DATA (onchain_mev snapshot missing)"
+                    ),
                     "activation_step": "Wire HyperEVM CoreWriter precompile + HL Perp hedge key",
                     "module": "apex/strategies/hyperevm_arb.py",
                 },
@@ -467,7 +522,7 @@ def build_max_profit_live_blueprint(
                     "id": "V4_V5_CLMM_JIT_REFI",
                     "name": "Delta-Hedged Active CLMM LP, Single-Block JIT & One-Tx Debt Refi Loop",
                     "vector": "V4_V5_CLMM_JIT_REFI",
-                    "status": "LIVE_SCANNER_ACTIVE",
+                    "status": "LIVE_SCANNER_ACTIVE" if clmm_live_data else "OFFLINE",
                     "capital_req": "Delta-hedged LP slice (or 0-bp flash refi)",
                     "expected_edge": "+25%–55%/yr fee capture on hedged CLMM pools (Meteora DLMM / HyperSwap V3)",
                     "live_proof": clmm_live_proof,
@@ -499,10 +554,22 @@ def build_max_profit_live_blueprint(
                     "id": "XARB_DELTA_NEUTRAL",
                     "name": "Synchronized Delta-Neutral Cross-Venue Funding Arb (HL <-> Bybit/Binance)",
                     "vector": "CROSS_VENUE_FUNDING_ARB",
-                    "status": "DRY_RUN_READY",
+                    "status": "DRY_RUN_READY" if has_xa else "OFFLINE",
                     "capital_req": "50% Hyperliquid + 50% Bybit/Binance (independent margin)",
-                    "expected_edge": f"Live today: +${xa_s.get('est_daily_funding_usd', '0')}/day (+${xa_s.get('est_monthly_funding_usd', '0')}/mo = {xa_s.get('est_haircutted_ann_yield_pct', 0)}%/yr haircutted on $100k)",
-                    "live_proof": f"{xa_s.get('active_delta_neutral_pairs', 0)} matched pairs (ACE +4939%, ETHFI +247%, FARTCOIN +174%, JUP +152%) · $0.00 delta",
+                    "expected_edge": (
+                        f"Snapshot est: +${xa_s.get('est_daily_funding_usd', '0')}/day "
+                        f"(+${xa_s.get('est_monthly_funding_usd', '0')}/mo = "
+                        f"{xa_s.get('est_haircutted_ann_yield_pct', 0)}%/yr haircutted on $100k)"
+                        if has_xa
+                        else "NO DATA (xarb_engine snapshot missing)"
+                    ),
+                    "live_proof": (
+                        f"{xa_s.get('active_delta_neutral_pairs', 0)} matched pairs"
+                        + (f" ({', '.join(xa_top_labels)})" if xa_top_labels else "")
+                        + " · $0.00 delta"
+                        if has_xa
+                        else "NO DATA (xarb_engine snapshot missing)"
+                    ),
                     "activation_step": "Set BYBIT_API_KEY/SECRET (or BINANCE) + APEX_XARB_LIVE_ARMED=1",
                     "module": "apex/fund/cross_venue_funding_arb_engine.py",
                 },
@@ -511,10 +578,15 @@ def build_max_profit_live_blueprint(
                     "id": "NATIVE_CARRY_ALO_MAKER",
                     "name": "Hyperliquid Native Carry + Persistence + Bounded 24h Post-Only ALO Maker",
                     "vector": "CARRY_MAKER_BOUNDED",
-                    "status": "LIVE_TESTNET_ACTIVE",
-                    "capital_req": f"Hyperliquid Perp Margin (3x netted inside {tn_runner})",
+                    "status": "LIVE_PAPER_TRACKED" if has_book else "OFFLINE",
+                    "capital_req": "Hyperliquid Perp Margin (Paper -> Live Mainnet disarmed)",
                     "expected_edge": "+35%–75%/yr + saves 6–10bp/RT (+15–25%/yr pure maker fee alpha!)",
-                    "live_proof": f"Live on Testnet {tn_runner} (gear={tn_gear}x) + HL_EXTREME_FUNDING_CARRY OUTPERFORMING (1.4x bandit)",
+                    "live_proof": (
+                        f"Paper book tracked ({len(carry_open)} open carry positions · "
+                        f"runner={tn_runner}, mainnet_armed={mainnet_armed})"
+                        if has_book
+                        else "NO DATA (offline — no live_edge_book carry snapshot)"
+                    ),
                     "activation_step": "Promote ALO post-only maker flag in hl_core_exec for non-urgent rebalances",
                     "module": "apex/strategies/carry_maker_bounded.py",
                 },
@@ -523,10 +595,15 @@ def build_max_profit_live_blueprint(
                     "id": "HLP_WHALE_TWAP_FLOW",
                     "name": "Hyperliquid HLP Vault Counter-Position + Declared TWAP Metaorder Flow",
                     "vector": "HLP_TWAP_FLOW_ALPHA",
-                    "status": "LIVE_SCANNER_ACTIVE",
-                    "capital_req": f"Hyperliquid Perp Margin (overlay inside {tn_runner})",
+                    "status": "LIVE_SCANNER_ACTIVE" if has_hlp else "OFFLINE",
+                    "capital_req": "Hyperliquid Perp Margin (overlay inside HL core runner)",
                     "expected_edge": "+20%–45%/yr uncorrelated liquidation-absorption & TWAP reversion alpha",
-                    "live_proof": f"HLP live equity ${hlp.get('vault_equity_usd', 0):,.0f} ({hlp.get('child_vaults_checked', 0)} vaults probed) + OI_CROWDING_SQUEEZE +$121 (1.4x bandit)",
+                    "live_proof": (
+                        f"HLP snapshot equity ${hlp.get('vault_equity_usd', 0):,.0f} "
+                        f"({hlp.get('child_vaults_checked', 0)} vaults probed)"
+                        if has_hlp
+                        else "NO DATA (HLP vault counter-flow snapshot missing)"
+                    ),
                     "activation_step": "Wire live HLP child-vault skew + HL TWAP feed into live_edge_paper_trader",
                     "module": "apex/strategies/hlp_liquidation_oi_flow_alpha.py",
                 },
@@ -535,10 +612,14 @@ def build_max_profit_live_blueprint(
                     "id": "POLYMARKET_DUTCH_BOOK",
                     "name": "Polymarket Binary Dutch-Book Parity (sum < 1.0) & Event Catalyst Arb",
                     "vector": "PREDICTION_MARKET_ARB",
-                    "status": "LIVE_PAPER_TRACKED",
+                    "status": "LIVE_PAPER_TRACKED" if has_edge else "OFFLINE",
                     "capital_req": "Polygon USDC (uncorrelated to crypto beta)",
                     "expected_edge": "+15%–40%/yr locked parity & event mispricing",
-                    "live_proof": f"{(edge.get('counts') or {}).get('polymarket_scanned', 0)} live markets scanned · active inside live_edge_book",
+                    "live_proof": (
+                        f"{(edge.get('counts') or {}).get('polymarket_scanned', 0)} markets scanned from edge_scanner snapshot"
+                        if has_edge
+                        else "NO DATA (edge_scanner snapshot missing)"
+                    ),
                     "activation_step": "Connect Polymarket CLOB API key on Polygon USDC",
                     "module": "apex/strategies/prediction_market_arb.py",
                 },
@@ -555,11 +636,24 @@ def build_max_profit_live_blueprint(
                     "id": "STACK_OMNI_ALL_PILLARS",
                     "name": f"All-Pillars Combined `{tn_runner}` (13 Sleeves + 20-Family Bandit + Gold + HIP-3 xyz: Stocks)",
                     "vector": "OMNI_ALL_PILLARS",
-                    "status": "LIVE_TESTNET_ACTIVE",
-                    "capital_req": f"Hyperliquid Margin (Testnet {tn_runner} gear={tn_gear}x active; Mainnet disarmed)",
+                    "status": (
+                        "LIVE_MAINNET_ARMED"
+                        if mainnet_armed
+                        else ("LIVE_PAPER_TRACKED" if has_book else "OFFLINE")
+                    ),
+                    "capital_req": f"Hyperliquid Margin (PAPER -> LIVE MAINNET {'ARMED' if mainnet_armed else 'DISARMED'}; Zero-Testnet policy)",
                     "expected_edge": "+80%–175%/yr (includes 0.9bp/0.3bp HIP-3 24/7 TradFi weekend gap & clientele alpha)",
-                    "live_proof": f"LIVE on HL Testnet {tn_runner} gear={tn_gear}x ({tn.get('status') or 'active'}) · {book.get('active_families_count', 0)} families live-marked",
-                    "activation_step": "Validate 14–30d Testnet forward proof before owner arms Mainnet",
+                    "live_proof": (
+                        f"Paper book tracked ({book.get('active_families_count', 0)} active families · "
+                        f"{len(book_open_pos)} open positions · mainnet_armed={mainnet_armed})"
+                        if has_book
+                        else (
+                            f"Mainnet ARMED ({tn_runner})"
+                            if mainnet_armed
+                            else "NO DATA (offline — mainnet disarmed and live_edge_book snapshot missing)"
+                        )
+                    ),
+                    "activation_step": "Validate paper forward proof + dry-run readiness before owner arms Mainnet",
                     "module": "apex/live/stack_exec.py",
                 },
                 {
@@ -567,10 +661,17 @@ def build_max_profit_live_blueprint(
                     "id": "SHIZU_D1_SMART_EXTRACTOR",
                     "name": "Shizu Dev-Proven Daily Gems (`WICK_CONT` SR +0.69 · `ET_5D` SR +0.53) + 4-Stage Profit Extractor",
                     "vector": "SHIZU_D1_SMART_HARVEST",
-                    "status": "LIVE_PAPER_TRACKED",
+                    "status": "LIVE_PAPER_TRACKED" if has_book else "OFFLINE",
                     "capital_req": "Hyperliquid Margin (-0.14 BTC corr diversifier; 50% partial harvest + Chandelier trail)",
                     "expected_edge": "+10%–22%/yr incremental + slashes giveback via 30% Locked Profit Vault",
-                    "live_proof": f"LIVE: 3 Shizu D1 shorts open (APT/BCH/BNB) · {book.get('partial_harvests_count', 0)} partial harvests · ${book.get('extracted_profit_vault_usd', '0.00')} vaulted",
+                    "live_proof": (
+                        f"{len(shizu_open)} Shizu D1 positions open"
+                        + (f" ({'/'.join(shizu_syms[:6])})" if shizu_syms else "")
+                        + f" · {book.get('partial_harvests_count', 0)} partial harvests · "
+                        + f"${book.get('extracted_profit_vault_usd', '0.00')} vaulted"
+                        if has_book
+                        else "NO DATA (live_edge_book snapshot missing)"
+                    ),
                     "activation_step": f"Automatically flows into {tn_runner} via live_edge_book bandit weights",
                     "module": "apex/fund/live_edge_paper_trader.py",
                 },
@@ -579,10 +680,15 @@ def build_max_profit_live_blueprint(
                     "id": "BUBLOO_CLUSTER_AND_TAIL_PUTS",
                     "name": "Bubloo Bubblemap 3-Tranche Launch Extractor + Rug-Shield + Funding-Financed OTM Put Tail Hedge",
                     "vector": "BUBBLEMAP_AND_TAIL_HEDGE",
-                    "status": "LIVE_PAPER_TRACKED",
+                    "status": "LIVE_PAPER_TRACKED" if (has_bm or has_sj) else "OFFLINE",
                     "capital_req": "Solana scalp budget (<=4% pool liq) + <=25% of realized funding buys crash puts ($0 carry drag)",
                     "expected_edge": "+5%–20%/yr launch scalps + blocks rug blowups + convex -30%/-50% crash payoff",
-                    "live_proof": f"{bm_c.get('launches_scanned', 0)} Bubloo launches · {sj_c.get('bubloo_extraction_ladders', 0)} 3-tranche ladders · 6 HL-Solana tokens rug-checked",
+                    "live_proof": (
+                        f"{bm_c.get('launches_scanned', 0)} Bubloo launches · "
+                        f"{sj_c.get('bubloo_extraction_ladders', 0)} 3-tranche ladders"
+                        if (has_bm or has_sj)
+                        else "NO DATA (bubblemap_alpha & solana_jito snapshots missing)"
+                    ),
                     "activation_step": "Connect Deribit/Lyra options leg funded strictly by <=25% positive perp funding surplus",
                     "module": "apex/fund/bubblemap_cluster_alpha.py",
                 },
@@ -637,8 +743,10 @@ def build_max_profit_live_blueprint(
         "summary": {
             "total_master_engines": len(all_engines),
             "live_testnet_active": status_counts.get("LIVE_TESTNET_ACTIVE", 0),
+            "live_mainnet_armed_count": status_counts.get("LIVE_MAINNET_ARMED", 0),
             "live_paper_or_scanner_active": status_counts.get("LIVE_PAPER_TRACKED", 0) + status_counts.get("LIVE_SCANNER_ACTIVE", 0),
             "dry_run_ready_for_keys": status_counts.get("DRY_RUN_READY", 0),
+            "offline_engines": status_counts.get("OFFLINE", 0),
             "offline_engine_ready": status_counts.get("OFFLINE_ENGINE_READY", 0),
             "shelved_high_value_backlog": len(shelved_backlog),
             "live_xarb_monthly_est_usd": str(xa_s.get("est_monthly_funding_usd", "0.00")),

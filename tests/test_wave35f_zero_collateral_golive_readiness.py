@@ -111,14 +111,23 @@ def test_nonfinite_or_invalid_measurements_never_pass(tmp_path, bad_value):
 
 
 def test_sol_benchmark_and_locally_active_rust_are_not_production_wiring(tmp_path):
+    # Without Node N-API loaded, Python core_bridge alone reports 0 active Solana AMM kernels
     _write(tmp_path, "fleet_live_audit", "apex.fleet_live_audit.v1", "snapshot_sha256",
            now_ms=NOW_MS, data_origin="local_verified",
            rust_hot_path={"active_rust_kernels_count": 13, "total_kernels_count": 13,
-                          "solana_amm_active_count": 5, "hot_path_wired": False},
+                          "solana_amm_active_count": 5, "node_napi_loaded": False, "hot_path_wired": False},
            operating_stance_summary={"hard_lines_all_enforced": True})
     _write(tmp_path, "solana_speed_stack", "apex.solana_speed_stack.v1", "content_sha256", now_ms=NOW_MS,
            drift_blocked_count=20, drift_executed_count=0, golden_replay_mismatches=0,
            kamino_real_flash_fee_bps="1", thirty_min_benchmark_gate={"verdict": "GO", "blockers": []})
+    assert _build(tmp_path)["stage_1_zero_collateral"][1]["evidence"]["solana_amm_active_kernels"] == 0
+
+    # Even with Node N-API loaded locally, hot_path_wired=False still blocks production readiness
+    _write(tmp_path, "fleet_live_audit", "apex.fleet_live_audit.v1", "snapshot_sha256",
+           now_ms=NOW_MS, data_origin="local_verified",
+           rust_hot_path={"active_rust_kernels_count": 13, "total_kernels_count": 13,
+                          "solana_amm_active_count": 5, "node_napi_loaded": True, "hot_path_wired": False},
+           operating_stance_summary={"hard_lines_all_enforced": True})
     sol = _build(tmp_path)["stage_1_zero_collateral"][1]
     assert sol["evidence"]["active_rust_kernels"] == 13
     assert sol["evidence"]["solana_amm_active_kernels"] == 5

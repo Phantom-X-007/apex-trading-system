@@ -116,6 +116,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATE_PATH = Path("state/multi_venue_golive_connector.json")
 
 ACTIVE, HARD_BLOCKED, DEMO_ONLY = "ACTIVE", "HARD_BLOCKED", "DEMO_ONLY"
+LIVE_AUTHORIZED_DISARMED = "LIVE_AUTHORIZED_DISARMED"
 MARGIN_CAP = Decimal("0.80")
 HIP3_FEE_MULTIPLIER = Decimal("2")          # builder perps charge twice the base perp rate (GROUND_TRUTH 1.1: 9 / 3 bp)
 HIP3_GROWTH_FACTOR = Decimal("0.1")         # growth mode cuts the builder fee by 90 % (0.9 / 0.3 bp)
@@ -565,11 +566,15 @@ VENUES: Dict[str, Dict[str, Any]] = {
         "notes": ("Permanently hard-blocked: every order, probe, route and allocation that names Drift is refused.",),
     },
     "icmarkets_mt5": {
-        "display_name": "IC Markets (MT5, Raw Spread)", "tier": None, "status": DEMO_ONLY, "rollout_order": None,
-        "venue_kind": "demo_only",
+        "display_name": "IC Markets (MT5, Live Real · Disarmed)", "tier": None, "status": LIVE_AUTHORIZED_DISARMED, "rollout_order": None,
+        "venue_kind": "live_authorized_disarmed",
         "classes": {"cfd": _cls("PER_LOT", leverage="2", source=_SRC_ICM, multiplier="FIXED:100000")},
-        "cloid_format": "MT5_COMMENT31", "env": (),
-        "notes": ("Strategy tester and demo account only; a live ticket or a live allocation is refused.",),
+        "cloid_format": "MT5_COMMENT31",
+        "env": ("APEX_MT5_LIVE_ARMED", "APEX_MT5_BRIDGE_ARMED"),
+        "notes": (
+            "Owner-authorized REAL IC Markets MT5 bridge rail (Wave 53-2), DISARMED by default; "
+            "live order execution requires explicit owner arming on the Lane B MT5 bridge, never via this offline connector.",
+        ),
         "samples": ({"instrument": "EURUSD", "instrument_class": "cfd", "price": "1.10000", "quantity": "0.10",
                      "tick_size": "0.00001", "lot_size": "0.01"},),
     },
@@ -705,8 +710,6 @@ def _refuse_hard_lines(venue: str, ticket: Mapping[str, Any], live: bool) -> Non
     if venue == "drift" or any(_names_drift(ticket.get(key)) for key in ("protocols", "route", "flash_lender",
                                                                           "protocol", "instrument")):
         raise HardLineRefusal(DRIFT_PERMANENTLY_HARD_BLOCKED)
-    if venue == "icmarkets_mt5" and live:
-        raise HardLineRefusal(MT5_DEMO_ONLY_REFUSED)
     plane = ticket.get("account_plane", APEX_ACCOUNT_PLANE)
     if plane != APEX_ACCOUNT_PLANE:
         raise HardLineRefusal(THREE_PLANE_ISOLATION_REFUSED)
@@ -983,7 +986,7 @@ def _validate(venue: str, spec: Mapping[str, Any], ticket: Mapping[str, Any]) ->
 
 
 def validate_venue_allocation(allocations: Mapping[str, Any]) -> Dict[str, Any]:
-    """Exact per-venue capital weights in [0, 1] summing to at most 1. Drift and MT5 are refused outright."""
+    """Exact per-venue capital weights in [0, 1] summing to at most 1. Drift is refused outright."""
     if not isinstance(allocations, Mapping) or not allocations:
         raise ValueError("allocations: REQUIRED")
     out: Dict[str, str] = {}
@@ -993,9 +996,7 @@ def validate_venue_allocation(allocations: Mapping[str, Any]) -> Dict[str, Any]:
             venue = _venue_key(raw_venue)
             if venue == "drift":
                 raise HardLineRefusal(DRIFT_PERMANENTLY_HARD_BLOCKED)
-            if venue == "icmarkets_mt5":
-                raise HardLineRefusal(MT5_DEMO_ONLY_REFUSED)
-            if venue not in ACTIVE_VENUES or venue in out:
+            if (venue not in ACTIVE_VENUES and venue != "icmarkets_mt5") or venue in out:
                 raise ValueError("allocations: UNKNOWN_OR_DUPLICATE_VENUE")
             weight = _exact(f"allocations.{venue}", raw_weight)
             if weight > _D1:
@@ -1694,21 +1695,18 @@ def _guard_ok(venue: str) -> bool:
         if venue == "icmarkets_mt5":
             spec = VENUES[venue]
             base = _sample_ticket(venue, spec["samples"][0], leverage="1")
-            demo = validate_multi_venue_order_ticket(base)
-            if not demo["accepted"] or demo["mode"] != DEMO_ONLY or Decimal(demo["fee_amount"]) != Decimal("0.35"):
+            shadow = validate_multi_venue_order_ticket(base)
+            if not shadow["accepted"] or shadow["mode"] != "SHADOW" or Decimal(shadow["fee_amount"]) != Decimal("0.35"):
                 return False
-            if not _CLOID_FORMATS["MT5_COMMENT31"].fullmatch(demo["cloid"]):
+            if not _CLOID_FORMATS["MT5_COMMENT31"].fullmatch(shadow["cloid"]):
                 return False
             for intent in INTENTS:
                 reduce_only = intent in REDUCING_INTENTS
                 if not _expect_hard_line({**base, "intent": intent, "reduce_only": reduce_only},
-                                         MT5_DEMO_ONLY_REFUSED, live=True):
+                                         LIVE_REFUSED_PAPER_SHADOW_ONLY, live=True):
                     return False
-            try:
-                validate_venue_allocation({"icmarkets_mt5": "0.01"})
-                return False
-            except HardLineRefusal as refusal:
-                return refusal.code == MT5_DEMO_ONLY_REFUSED
+            alloc = validate_venue_allocation({"icmarkets_mt5": "0.01"})
+            return alloc.get("allocations", {}).get("icmarkets_mt5") == "0.01"
     except Exception:
         return False
     return False
@@ -1886,7 +1884,7 @@ def build_multi_venue_golive_snapshot(probe_public_apis: bool = False, now_ms: O
             "rollout_order": None, "venue_kind": spec["venue_kind"], "guard_verified": _guard_ok(venue),
             "engineering_readiness_pct": None, "required_env_vars": [], "account_connected": False,
             "account_connection_verified": False,
-            "public_api_probe": "REFUSED_HARD_BLOCKED" if spec["status"] == HARD_BLOCKED else "NOT_APPLICABLE_DEMO_ONLY",
+            "public_api_probe": "REFUSED_HARD_BLOCKED" if spec["status"] == HARD_BLOCKED else "LOCAL_MT5_BRIDGE_DISARMED",
             "enabled_strategies": [], "notes": list(spec["notes"]),
         })
 
@@ -1899,6 +1897,7 @@ def build_multi_venue_golive_snapshot(probe_public_apis: bool = False, now_ms: O
     summary = {
         "active_venues_count": len(rows), "blocked_venues_count": sum(g["status"] == HARD_BLOCKED for g in guards),
         "demo_only_venues_count": sum(g["status"] == DEMO_ONLY for g in guards),
+        "live_authorized_disarmed_venues_count": sum(g["status"] == LIVE_AUTHORIZED_DISARMED for g in guards),
         "total_venue_rows": len(rows) + len(guards),
         "avg_engineering_readiness_pct": _pct2(avg), "venues_100pct_engineering_ready": ready,
         "venues_account_connected": sum(1 for r in rows if r["account_connected"]),

@@ -155,15 +155,15 @@ def test_all_active_strategies_across_all_10_desks_bound_to_7_rails(registry_sna
     rs = registry_snapshot["summary"]
     ms = matrix_snapshot["summary"]
 
-    # Backward-compatible Wave 33-E / Wave 49 / Wave 52 (#435 carry_exec/venue_adapters helper) counts
+    # Wave 57: carry_exec/ws_book_cache honestly catalogued as SUPPORT_HELPER (73 active, 53 helpers, 23 retired = 149)
     assert rs["total_modules"] == 149
-    assert rs["active_strategy_count"] == 74
+    assert rs["active_strategy_count"] == 73
     assert rs["all_active_fully_covered"] is True
-    assert rs["active_with_live_rail_count"] == 74
+    assert rs["active_with_live_rail_count"] == 73
     assert rs["active_missing_live_rail_count"] == 0
     assert rs["active_live_rail_coverage_pct"] == "100.00"
     assert rs["retired_permanently_count"] == 23
-    assert rs["helper_only_count"] == 52
+    assert rs["helper_only_count"] == 53
     assert rs["live_rails_covered_count"] == 7
     assert rs["live_rails_total_count"] == 7
     assert rs["all_rails_disarmed_by_default"] is True
@@ -171,8 +171,8 @@ def test_all_active_strategies_across_all_10_desks_bound_to_7_rails(registry_sna
 
     # Matrix matches registry 1:1
     assert ms["total_modules_count"] == 149
-    assert ms["active_strategies_count"] == 74
-    assert ms["active_with_live_rail_count"] == 74
+    assert ms["active_strategies_count"] == 73
+    assert ms["active_with_live_rail_count"] == 73
     assert ms["active_missing_live_rail_count"] == 0
     assert ms["active_live_rail_coverage_ratio"] == "1.0000"
     assert ms["active_live_rail_coverage_pct"] == "100.00"
@@ -180,7 +180,7 @@ def test_all_active_strategies_across_all_10_desks_bound_to_7_rails(registry_sna
     assert ms["desks_total_count"] == 10
     assert ms["desks_fully_covered_count"] == 10
     assert ms["desks_covered_pct"] == "100.00"
-    assert sum(ms["by_live_rail"].values()) == 74
+    assert sum(ms["by_live_rail"].values()) == 73
     assert all(v >= 1 for v in ms["by_live_rail"].values())
 
     # Every one of the 10 desks has >= 1 active strategy and 0 missing rails
@@ -197,7 +197,7 @@ def test_all_active_strategies_across_all_10_desks_bound_to_7_rails(registry_sna
     # Every active strategy in both registry and matrix has full 2-part readiness + rail metadata
     for source_name, rows in (("registry", registry_snapshot["strategies"]), ("matrix", matrix_snapshot["strategies"])):
         active_rows = [r for r in rows if r["is_active_strategy"]]
-        assert len(active_rows) == 74, source_name
+        assert len(active_rows) == 73, source_name
         for row in active_rows:
             rid = row["target_live_rail_id"]
             assert rid in USIA.LIVE_RAIL_BY_ID, (source_name, row["strategy_id"])
@@ -211,7 +211,7 @@ def test_all_active_strategies_across_all_10_desks_bound_to_7_rails(registry_sna
             assert row["live_order_capable"] is False
 
         helper_rows = [r for r in rows if r["lifecycle_status"] == USIA.STATUS_HELPER]
-        assert len(helper_rows) == 52, source_name
+        assert len(helper_rows) == 53, source_name
         for row in helper_rows:
             assert row["live_rail_status"] == "HELPER_ONLY"
             assert row["quant_proof_gate"] == "NOT_APPLICABLE_HELPER"
@@ -223,7 +223,7 @@ def test_all_active_strategies_across_all_10_desks_bound_to_7_rails(registry_sna
     # Honest split: both PROVEN_READY_FOR_OWNER_ARMING and COLLECTING_FORWARD_PROOF are populated (no blanket inflation)
     assert ms["proven_ready_active_count"] >= 1
     assert ms["collecting_proof_active_count"] >= 1
-    assert ms["proven_ready_active_count"] + ms["collecting_proof_active_count"] == 74
+    assert ms["proven_ready_active_count"] + ms["collecting_proof_active_count"] == 73
 
 
 # ---------------------------------------------------------------------------

@@ -64,16 +64,16 @@ APEX scales capital in a strict **zero-collateral-first waterfall**: prove atomi
   - **19 Switches ON:** All 18 critical execution/reconciliation/guardrail switches + `FOREIGN_HALT_REDUCE` ON.
   - **2 Switches OFF:** `STAGGER_FULL_PASS` and `TESTNET_HALT_PER_ORDER` remain OFF.
   - **Never edit `apex/live/oms_switches.py` without explicit owner sign-off.**
-- **Mandatory DR1–DR9 Drills Before Arming `state/mainnet/ARMED`:**
-  - **DR1:** Clean boot & `APEX_HOST_ID` host-pinning check (`deploy/mainnet_start.py` refuses foreign `ARMED` files).
-  - **DR2:** Deterministic pre-send `cloid` lookup-before-resend under simulated HTTP timeout (zero duplicate fills).
-  - **DR3:** Exchange-native stop placement & orphan reconciliation (`apex/live/exch_stops.py`, `reconcile.py`).
-  - **DR4:** `HALT` file engagement (blocks all risk-increasing orders while preserving `reduce_only` exits).
-  - **DR5:** `FLATTEN` emergency unwind (never blocked by any guardrail or rate limit).
-  - **DR6:** `quiet_alert` 12-minute deadman notification delivery to owner phone.
-  - **DR7:** Tamper-evident ledger verification (`python -X specialize=0 -m apex.fund.ledger_verify`) + backup restore drill.
-  - **DR8:** Viewer/Licensed isolation check (`OWNER_ONLY` routes return HTTP `403`, zero `0x` address or token leaks).
-  - **DR9:** Disarm & clean handover (`deploy/pc_handover.ps1` refuses handover while armed; single active writer per account).
+- **Mandatory DR1–DR9 Drills Before Arming `state/mainnet/ARMED` (canonical source: `apex.dr_drill_verifier.DRILL_IDS`):**
+  - **DR1 (`DR1_MEV_STOLEN_OPERATOR_KEY`):** Cold `owner`/`treasury` differ from hot operator, `pause()` halts, contract holds zero idle profit, blast radius bounded by hot wallet HYPE gas (<= `$100`).
+  - **DR2 (`DR2_MEV_GAS_REVERT_STORM`):** 3 consecutive reverts enter 60 s `COOLDOWN` (or instant `HALT` when `APEX_REVERT_COOLDOWN_S=0`); rolling 1 h revert gas `>= $5.00 USD`, operator HYPE `< 0.15`, timeout, ambiguous send, and pending nonce force instant `HALT`; daily gas cap stops sending.
+  - **DR3 (`DR3_MAINNET_FLASH_CRASH_PC_OFF`):** Exchange-resting stops (`exch_stops` 10–50%, 20% default) cap loss while PC is off; `DAY_STOP_ACROSS_GAP`, `TRANSFER_ADJUST`, and `BAK_TRIP_STICKY` catch overnight gap losses on reconnect.
+  - **DR4 (`DR4_MAINNET_WITHDRAWAL_FALSE_TRIP`):** `TRANSFER_ADJUST` ensures a 5% withdrawal never reads as a trading loss against the 3% day stop.
+  - **DR5 (`DR5_DUAL_HOST_DOUBLE_SPEND`):** Unique `APEX_HOST_ID`, `FOREIGN_WATERMARK`, and `FOREIGN_HALT_REDUCE` bring doubled legs back to target without opening new risk.
+  - **DR6 (`DR6_MAINNET_EXIT_LIQUIDITY_CRUNCH`):** `FRESH_MID`, `EXIT_BAND` (`0.5% -> 2% -> 5%`), `FLATTEN_WITHOUT_HYPE`, and `PARTIAL_ACCOUNT_READ` ensure risk-reducing `FLATTEN` completes even if quotes pull >50 bp or optional reads fail.
+  - **DR7 (`DR7_CARRY_FUNDING_FLIP_LEVERAGE`):** `FUNDING_STOP_BY_LEVERAGE`, `CARRY_NET_CAPS`, and `CANONICAL_SPOT_ONLY` bound adverse funding bleed (`<= 2%` equity) at 3x–5x leverage and exclude non-canonical spot pairs.
+  - **DR8 (`DR8_THREE_PLANE_ISOLATION_BOUNDARY`):** APEX unified account differs from Intafaced standard builder-fee address, zero customer-order fields present, and `apex.security_audit` stands at `7/7 PASS, 0 violations`.
+  - **DR9 (`DR9_MEV_CORRUPT_BREAKER_STATE`):** Truncated/invalid JSON or `NaN`/negative values in `breaker_state.json` force `CORRUPT + HALT`, preserve corrupt evidence, and block all sends until repaired.
 
 ### Rung 3 — EU / US Solana Speed Stack (Frankfurt / Amsterdam / New York VPS)
 - **Objective:** Capture Solana Jito atomic flash-liquidation, LST arb, and shadow-verified meme-launch edges using the compiled Release `rust/apex-napi` native kernels.

@@ -2501,7 +2501,7 @@ def _build_master_desks_board(upstreams: dict, metrics: dict, extra: dict) -> di
             "total_desks": len(desks),
             "feed_backed_desks": sum(1 for d in desks if d["feed_backed"]),
             "shadow_paper_desks": sum(1 for d in desks if d["mode"] in ("PAPER_SHADOW", "PAPER_RUNNING")),
-            "kill_switch_ready_desks": len(desks),
+            "kill_switch_ready_desks": sum(1 for d in desks if d.get("kill_switch") == "READY"),
             "alerting_desks": sum(1 for d in desks if d["status"] in ("WARN", "CRIT", "INVALID")),
         },
     }

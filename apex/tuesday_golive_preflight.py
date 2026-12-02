@@ -43,6 +43,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import platform
 import re
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
@@ -86,7 +87,36 @@ DEFAULT_DRY_RUN_MAX_AGE_MS: int = 24 * 3_600 * 1000     # 24 hours
 DEFAULT_TESTNET_MAX_AGE_MS: int = 2 * 3_600 * 1000      # 2 hours
 DEFAULT_TESTNET_CLEAN_WINDOW_MS: int = 24 * 3_600 * 1000
 DEFAULT_CLOCK_MAX_AGE_MS: int = 3 * 3_600 * 1000        # 3 hours
+DEFAULT_DR_DRILL_MAX_AGE_MS: int = 24 * 3_600 * 1000    # 24 hours
 DEFAULT_FUTURE_TOLERANCE_MS: int = 60 * 1000            # 60 seconds
+
+# Pure-stdlib DR drill verifier constants (mirrors apex/dr_drill_verifier.py without importing apex.*)
+DR_DRILL_SCHEMA: str = "apex.dr_drill.v1"
+DR_DRILL_SAMPLE_NOW_MS: int = 1_796_083_200_000
+DR_DRILL_IDS: tuple[str, ...] = (
+    "DR1_MEV_STOLEN_OPERATOR_KEY",
+    "DR2_MEV_GAS_REVERT_STORM",
+    "DR3_MAINNET_FLASH_CRASH_PC_OFF",
+    "DR4_MAINNET_WITHDRAWAL_FALSE_TRIP",
+    "DR5_DUAL_HOST_DOUBLE_SPEND",
+    "DR6_MAINNET_EXIT_LIQUIDITY_CRUNCH",
+    "DR7_CARRY_FUNDING_FLIP_LEVERAGE",
+    "DR8_THREE_PLANE_ISOLATION_BOUNDARY",
+    "DR9_MEV_CORRUPT_BREAKER_STATE",
+)
+_DR_SNAPSHOT_FIELDS: frozenset[str] = frozenset({
+    "schema",
+    "paper_shadow_only",
+    "live_order_capable",
+    "launch_date",
+    "now_ms",
+    "drill_count",
+    "passed_count",
+    "all_drills_passed",
+    "failed_drills",
+    "drills",
+    "content_sha256",
+})
 
 # Statuses a testnet copy's last_run.json may carry for a healthy pass. "flattened" is a pass that closed the demo book.
 ACTIVE_TESTNET_PASS_STATUSES: tuple[str, ...] = ("traded", "resized", "ok", "flattened")
@@ -744,6 +774,222 @@ def _check_launcher_ps1_booleans(launcher_path: Path) -> dict[str, bool]:
     return result
 
 
+def _current_host_id() -> str:
+    """Resolve host id matching apex/live/mainnet.py host_id() without importing socket or apex.*."""
+    return str(os.environ.get("APEX_HOST_ID") or "").strip() or platform.node()
+
+
+def _check_server_key_receipt(
+    server_key_path: Path,
+    cfg_data: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Validate state/mainnet/server_key.json booleans & host/agent binding (NEVER reads secrets)."""
+    out: dict[str, Any] = {
+        "exists": server_key_path.is_file(),
+        "valid": False,
+        "ok_flag": False,
+        "agent_matches": False,
+        "host_matches": False,
+        "error": None,
+    }
+    if not out["exists"]:
+        return out
+    kdata, kerr = _read_json_strict(server_key_path)
+    if kerr is not None or not isinstance(kdata, dict):
+        out["error"] = f"state/mainnet/server_key.json {kerr or 'is not a JSON object'}"
+        return out
+    if kdata.get("ok") is not True:
+        out["error"] = "state/mainnet/server_key.json ok is not true"
+        return out
+    out["ok_flag"] = True
+
+    cfg_agent = str((cfg_data or {}).get("agent_address") or "").strip().lower()
+    raw_rec_agent = kdata.get("agent_address")
+    rec_agent = raw_rec_agent.strip().lower() if isinstance(raw_rec_agent, str) else ""
+    if not cfg_agent or not rec_agent or not _is_non_zero_eth_addr(rec_agent) or rec_agent != cfg_agent:
+        out["error"] = "state/mainnet/server_key.json agent_address does not match state/mainnet/config.json"
+        return out
+    out["agent_matches"] = True
+
+    raw_host = kdata.get("host")
+    rec_host = raw_host.strip() if isinstance(raw_host, str) else ""
+    cur_host = _current_host_id()
+    if not rec_host or not cur_host or rec_host != cur_host:
+        out["error"] = (
+            f"state/mainnet/server_key.json host {sanitize_text(rec_host or 'missing', max_len=64)!r} "
+            f"does not match this host {sanitize_text(cur_host or 'unknown', max_len=64)!r}"
+        )
+        return out
+    out["host_matches"] = True
+    out["valid"] = True
+    return out
+
+
+def _validate_armed_receipt(
+    armed_path: Path,
+    *,
+    now_ms: int,
+    cfg_cap_dec: Decimal | None = None,
+) -> dict[str, Any]:
+    """Strictly validate state/mainnet/ARMED JSON receipt (rejects garbage, missing MAC/host/at; never leaks contents)."""
+    present = armed_path.is_file()
+    out: dict[str, Any] = {
+        "present": present,
+        "valid": False,
+        "has_host": False,
+        "has_mac": False,
+        "error": None,
+    }
+    if not present:
+        return out
+    data, err = _read_json_strict(armed_path)
+    if err is not None or not isinstance(data, dict):
+        out["error"] = f"state/mainnet/ARMED is not a valid JSON arming receipt ({err or 'not a JSON object'})"
+        return out
+
+    raw_host = data.get("host")
+    host_ok = isinstance(raw_host, str) and bool(raw_host.strip()) and len(raw_host.strip()) <= 128
+    out["has_host"] = host_ok
+
+    raw_mac = data.get("mac")
+    mac_ok = isinstance(raw_mac, str) and bool(_SHA256_HEX_RE.fullmatch(raw_mac.strip().lower()))
+    out["has_mac"] = mac_ok
+
+    at_ms = _parse_iso_to_ms(data.get("at"))
+    at_ok = at_ms is not None and at_ms <= now_ms + DEFAULT_FUTURE_TOLERANCE_MS
+
+    errors: list[str] = []
+    if not host_ok:
+        errors.append("missing or invalid host field")
+    if not mac_ok:
+        errors.append("missing or invalid 64-hex mac field")
+    if not at_ok:
+        errors.append("missing or invalid/future at timestamp")
+
+    if "cap_usd" in data and data.get("cap_usd") is not None:
+        cap_dec = _to_finite_decimal(data.get("cap_usd"))
+        if cap_dec is None or cap_dec < MIN_CAP_USD or cap_dec > HARD_CAP_USD:
+            errors.append("cap_usd out of bounds or non-finite")
+        elif cfg_cap_dec is not None and abs(cap_dec - cfg_cap_dec) > CAP_MATCH_TOL:
+            errors.append("cap_usd does not match state/mainnet/config.json")
+
+    if errors:
+        out["error"] = f"state/mainnet/ARMED invalid receipt: {'; '.join(errors)}"
+        return out
+    out["valid"] = True
+    return out
+
+
+def _dr_no_address(value: object) -> bool:
+    if type(value) is dict:
+        return all(type(k) is str and not _ETH_ADDR_ANY_RE.search(k) and _dr_no_address(v) for k, v in value.items())
+    if type(value) is list:
+        return all(_dr_no_address(v) for v in value)
+    if type(value) is str:
+        return not _ETH_ADDR_ANY_RE.search(value)
+    return value is None or type(value) in (bool, int)
+
+
+def _verify_dr_drill_snapshot_pure(snapshot: object) -> bool:
+    """Pure-stdlib replica of apex.dr_drill_verifier.verify_dr_drill_snapshot (zero apex.* imports)."""
+    try:
+        if not isinstance(snapshot, Mapping) or set(snapshot.keys()) != _DR_SNAPSHOT_FIELDS:
+            return False
+        payload = dict(snapshot)
+        claimed = payload.pop("content_sha256")
+        if not isinstance(claimed, str) or not _SHA256_HEX_RE.fullmatch(claimed):
+            return False
+        if (
+            payload["schema"] != DR_DRILL_SCHEMA
+            or payload["paper_shadow_only"] is not True
+            or payload["live_order_capable"] is not False
+            or not _dr_no_address(payload)
+        ):
+            return False
+        drills = payload["drills"]
+        if type(drills) is not list or [d.get("drill_id") for d in drills if isinstance(d, Mapping)] != list(DR_DRILL_IDS):
+            return False
+        failed = [d["drill_id"] for d in drills if d.get("passed") is not True or d.get("status") != "PASS"]
+        if (
+            payload["failed_drills"] != failed
+            or payload["all_drills_passed"] is not (not failed)
+            or payload["drill_count"] != len(DR_DRILL_IDS)
+            or payload["passed_count"] != len(drills) - len(failed)
+        ):
+            return False
+        recomputed = hashlib.sha256(_canonical_json(payload)).hexdigest()
+        return hmac.compare_digest(claimed, recomputed)
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return False
+
+
+def _evaluate_dr_drill_file(
+    dr_path: Path,
+    *,
+    now_ms: int,
+    dr_max_age_ms: int = DEFAULT_DR_DRILL_MAX_AGE_MS,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Verify state/dr_drill.json: valid seal, fresh (<24h), live (not sample), all 9 drills PASS."""
+    summary: dict[str, Any] = {
+        "present": dr_path.is_file(),
+        "verified": False,
+        "fresh": False,
+        "is_sample": False,
+        "drill_count": 0,
+        "passed_count": 0,
+        "all_drills_passed": False,
+        "age_h": None,
+        "ok": False,
+    }
+    if not summary["present"]:
+        return (
+            False,
+            "state/dr_drill.json missing (run `python -m apex.dr_drill_verifier --fixtures ... --now-ms <live_ms> --out state/dr_drill.json`)",
+            summary,
+        )
+    data, err = _read_json_strict(dr_path)
+    if err is not None or not isinstance(data, dict):
+        return False, f"state/dr_drill.json {err or 'is not a JSON object'}", summary
+    if not _verify_dr_drill_snapshot_pure(data):
+        return False, "state/dr_drill.json failed schema, 9-drill, address-safety, or SHA-256 verification", summary
+    summary["verified"] = True
+    summary["drill_count"] = int(data["drill_count"])
+    summary["passed_count"] = int(data["passed_count"])
+    summary["all_drills_passed"] = bool(data["all_drills_passed"])
+
+    snap_now = data.get("now_ms")
+    if type(snap_now) is not int or snap_now < 0 or snap_now > _MAX_TIMESTAMP_MS:
+        return False, "state/dr_drill.json has invalid now_ms", summary
+    if snap_now == DR_DRILL_SAMPLE_NOW_MS:
+        summary["is_sample"] = True
+        return False, "state/dr_drill.json is an offline sample snapshot (now_ms == SAMPLE_NOW_MS); run live DR drills", summary
+    if snap_now > now_ms + DEFAULT_FUTURE_TOLERANCE_MS:
+        return False, "state/dr_drill.json timestamp is in the future", summary
+    age_ms = max(0, now_ms - snap_now)
+    age_h = Decimal(age_ms) / Decimal("3600000")
+    summary["age_h"] = _dec_str(age_h, 2)
+    if age_ms > dr_max_age_ms:
+        return (
+            False,
+            f"state/dr_drill.json stale ({summary['age_h']}h > {_dec_str(Decimal(dr_max_age_ms) / Decimal('3600000'), 2)}h)",
+            summary,
+        )
+    summary["fresh"] = True
+    if summary["drill_count"] != len(DR_DRILL_IDS) or not summary["all_drills_passed"]:
+        failed = [sanitize_text(str(x), max_len=48) for x in (data.get("failed_drills") or [])[:9]]
+        return (
+            False,
+            f"DR drills incomplete/failed ({summary['passed_count']}/{len(DR_DRILL_IDS)} passed; failed={','.join(failed) or 'unknown'})",
+            summary,
+        )
+    summary["ok"] = True
+    return (
+        True,
+        f"All {summary['passed_count']}/{len(DR_DRILL_IDS)} DR drills verified ({summary['age_h']}h old, live fixture)",
+        summary,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Pure AST OMS Switches Auditor (ZERO Runtime Import of apex.live)
 # ---------------------------------------------------------------------------
@@ -891,10 +1137,13 @@ def _check_unpinned_mev_deps(pkg_path: Path) -> list[str]:
     return bad
 
 
+_DEFAULT_SEALED_BYTECODE: Any = object()
+
+
 def check_mev_launch_lock(
     repo_root: Path | str,
     *,
-    expected_sealed_bytecode_sha256: str | None = SEALED_EXECUTOR_BYTECODE_SHA256,
+    expected_sealed_bytecode_sha256: Any = _DEFAULT_SEALED_BYTECODE,
 ) -> dict[str, Any]:
     """Independently verify mev_bot/launch_lock.json integrity and expectedBytecodeSha256 seal.
 
@@ -904,6 +1153,8 @@ def check_mev_launch_lock(
     placeholder bytecode; `matches_sealed_bytecode` always reports equality against the
     sealed production hash.
     """
+    if expected_sealed_bytecode_sha256 is _DEFAULT_SEALED_BYTECODE:
+        expected_sealed_bytecode_sha256 = SEALED_EXECUTOR_BYTECODE_SHA256
     root = Path(repo_root).resolve()
     lock_path = root / "mev_bot" / "launch_lock.json"
 
@@ -1010,9 +1261,11 @@ def evaluate_mev_track(
     *,
     now_ms: int,
     keeper_max_age_ms: int = DEFAULT_KEEPER_MAX_AGE_MS,
-    expected_sealed_bytecode_sha256: str | None = None,
+    expected_sealed_bytecode_sha256: Any = _DEFAULT_SEALED_BYTECODE,
 ) -> dict[str, Any]:
     """Evaluate Track 1 (Zero-Capital Flash-Loan MEV Kit) readiness fail-closed."""
+    if expected_sealed_bytecode_sha256 is _DEFAULT_SEALED_BYTECODE:
+        expected_sealed_bytecode_sha256 = SEALED_EXECUTOR_BYTECODE_SHA256
     root = Path(repo_root).resolve()
     now_ms = _validate_clock(now_ms, "now_ms")
     keeper_max_age_ms = _validate_clock(keeper_max_age_ms, "keeper_max_age_ms", minimum=1)
@@ -1759,6 +2012,7 @@ def evaluate_live_account_track(
     dry_run_max_age_ms: int = DEFAULT_DRY_RUN_MAX_AGE_MS,
     testnet_max_age_ms: int = DEFAULT_TESTNET_MAX_AGE_MS,
     clock_max_age_ms: int = DEFAULT_CLOCK_MAX_AGE_MS,
+    dr_drill_max_age_ms: int = DEFAULT_DR_DRILL_MAX_AGE_MS,
 ) -> dict[str, Any]:
     """Evaluate Track 2 (Funded Live Account & OMS Readiness) fail-closed."""
     root = Path(repo_root).resolve()
@@ -1767,6 +2021,7 @@ def evaluate_live_account_track(
     dry_run_max_age_ms = _validate_clock(dry_run_max_age_ms, "dry_run_max_age_ms", minimum=1)
     testnet_max_age_ms = _validate_clock(testnet_max_age_ms, "testnet_max_age_ms", minimum=1)
     clock_max_age_ms = _validate_clock(clock_max_age_ms, "clock_max_age_ms", minimum=1)
+    dr_drill_max_age_ms = _validate_clock(dr_drill_max_age_ms, "dr_drill_max_age_ms", minimum=1)
 
     mainnet_dir = root / "state" / "mainnet"
     readiness_path = mainnet_dir / "readiness.json"
@@ -1778,13 +2033,16 @@ def evaluate_live_account_track(
     flatten_book_path = mainnet_dir / "book" / "FLATTEN"
     risk_path = mainnet_dir / "book" / "risk.json"
     launcher_path = mainnet_dir / "run.ps1"
+    server_key_path = mainnet_dir / "server_key.json"
     health_path = root / "state" / "fund" / "health.json"
+    dr_drill_path = root / "state" / "dr_drill.json"
     oms_switches_path = root / "apex" / "live" / "oms_switches.py"
 
     gates: list[dict[str, Any]] = []
 
     # 1. Pure AST audit of apex/live/oms_switches.py (ZERO runtime import)
     oms_audit = audit_oms_switches_ast(oms_switches_path)
+    launch_posture = oms_audit.get("launch_posture") or launch_posture_drift(oms_audit.get("switches") or {})
     if not oms_audit["ok"]:
         err_bits: list[str] = []
         if oms_audit["parse_error"]:
@@ -1807,24 +2065,33 @@ def evaluate_live_account_track(
                 remediation="Fix apex/live/oms_switches.py integrity or switch dependency violation under Lane B review.",
             )
         )
-    elif oms_audit["critical_disabled"]:
-        n_en = len(oms_audit["critical_enabled"])
-        n_tot = len(CRITICAL_OMS_SWITCHES)
+    elif oms_audit["critical_disabled"] or not launch_posture.get("matches"):
+        drift_parts: list[str] = []
+        if oms_audit["critical_disabled"]:
+            n_en = len(oms_audit["critical_enabled"])
+            n_tot = len(CRITICAL_OMS_SWITCHES)
+            drift_parts.append(f"{n_en}/{n_tot} critical OMS switches enabled ({len(oms_audit['critical_disabled'])} disabled)")
+        unexp_on = list(launch_posture.get("unexpected_on") or [])
+        unexp_off = list(launch_posture.get("unexpected_off") or [])
+        if unexp_on:
+            drift_parts.append(f"unexpected_on=[{','.join(unexp_on)}]")
+        if unexp_off:
+            drift_parts.append(f"unexpected_off=[{','.join(unexp_off)}]")
         gates.append(
             _make_gate(
                 gate_id="mainnet_oms_switches",
                 track="track2_funded_mainnet",
-                title="OMS critical production switches sign-off",
+                title="OMS launch-posture switches sign-off (19/21 ON)",
                 category=CATEGORY_OWNER_ACTION,
                 severity=SEVERITY_WARN,
                 ok=False,
                 detail=(
-                    f"{n_en}/{n_tot} critical OMS switches enabled ({len(oms_audit['critical_disabled'])} disabled). "
+                    f"OMS launch-posture drift (requires explicit owner sign-off): {'; '.join(drift_parts)}. "
                     f"{PROTECTED_SWITCHES_NOTICE}"
                 ),
                 remediation=(
-                    "Owner explicit sign-off required before enabling protected critical switches in "
-                    "apex/live/oms_switches.py via a dedicated Lane B PR."
+                    "Owner explicit sign-off required to align apex/live/oms_switches.py with the signed "
+                    "19/21 launch posture (LAUNCH_POSTURE_ON / LAUNCH_POSTURE_OFF) via a dedicated Lane B PR."
                 ),
             )
         )
@@ -1833,13 +2100,13 @@ def evaluate_live_account_track(
             _make_gate(
                 gate_id="mainnet_oms_switches",
                 track="track2_funded_mainnet",
-                title="OMS critical production switches sign-off",
+                title="OMS launch-posture switches sign-off (19/21 ON)",
                 category=CATEGORY_SYSTEM_OK,
                 severity=SEVERITY_OK,
                 ok=True,
                 detail=(
-                    f"All {len(CRITICAL_OMS_SWITCHES)}/{len(CRITICAL_OMS_SWITCHES)} critical OMS switches enabled "
-                    f"({oms_audit['total_found']}/{oms_audit['total_expected']} total switches parsed via AST)"
+                    f"OMS switches match signed launch posture ({len(LAUNCH_POSTURE_ON)}/{len(ALL_OMS_SWITCHES)} ON, "
+                    f"{len(LAUNCH_POSTURE_OFF)} OFF; {oms_audit['total_found']}/{oms_audit['total_expected']} parsed via AST)"
                 ),
             )
         )
@@ -2317,35 +2584,30 @@ def evaluate_live_account_track(
         testnet_detail = "Missing fresh testnet soak telemetry (no testnet_status.json and no fresh readiness testnet item)"
 
     tn_summary["ok"] = testnet_ok
-    gates.append(
-        _make_gate(
-            gate_id="mainnet_testnet_soak",
-            track="track2_funded_mainnet",
-            title="Testnet soak healthy",
-            category=CATEGORY_SYSTEM_OK if testnet_ok else CATEGORY_SYSTEM_BLOCKER,
-            severity=SEVERITY_OK if testnet_ok else SEVERITY_CRIT,
-            ok=testnet_ok,
-            detail=testnet_detail,
-            remediation="" if testnet_ok else "Ensure testnet runner completes clean hourly passes with 0 non-thin failed orders in 24h.",
-        )
-    )
+    tn_summary["retired"] = True
+    tn_summary["blocking"] = False
+    tn_summary["policy"] = "ZERO_TESTNET_RETIRED"
+    tn_summary["detail"] = testnet_detail
+    # Zero-Testnet policy (Wave 53/57): testnet soak is RETIRED and is no longer a mandatory blocker.
+    # Historical/legacy testnet telemetry is retained in track2["testnet_soak"] while paper evidence &
+    # mainnet dry-run / readiness / DR-drill checks govern readiness.
     if cfg_valid and config_matches_active is False:
         safe_cfg_runner = runner_name if _RUNNER_NAME_RE.fullmatch(runner_name) else "the configured runner"
         gates.append(
             _make_gate(
                 gate_id="mainnet_runner_alignment",
                 track="track2_funded_mainnet",
-                title="Mainnet config runner is the active testnet runner",
+                title="Mainnet config runner is the active runner",
                 category=CATEGORY_OWNER_ACTION,
                 severity=SEVERITY_WARN,
                 ok=False,
                 detail=(
-                    f"state/mainnet/config.json runner {safe_cfg_runner!r} is not the active testnet runner "
+                    f"state/mainnet/config.json runner {safe_cfg_runner!r} is not the active runner "
                     f"{active_runner!r} (state/testnet/runner.txt)"
                 ),
                 remediation=(
-                    "Owner sets runner in state/mainnet/config.json to the active testnet runner before arming: mainnet's own "
-                    "readiness check reads the config's runner and rejects a copy that handed over."
+                    "Owner sets runner in state/mainnet/config.json to match the active runner (or removes stale "
+                    "state/testnet/runner.txt under Zero-Testnet policy) before arming."
                 ),
             )
         )
@@ -2396,43 +2658,75 @@ def evaluate_live_account_track(
         )
     )
 
-    # 8. state/mainnet/run.ps1 existence & placeholder check (booleans only, NEVER reading key material)
-    launcher_status = _check_launcher_ps1_booleans(launcher_path)
-    if not launcher_status["exists"]:
-        launcher_detail = "state/mainnet/run.ps1 not found"
+    # 8. state/mainnet/run.ps1 OR server launcher receipt state/mainnet/server_key.json
+    #    (booleans/strings only, NEVER imports apex.live or reads secret values)
+    launcher_status: dict[str, Any] = dict(_check_launcher_ps1_booleans(launcher_path))
+    server_key_status = _check_server_key_receipt(server_key_path, cfg_data if cfg_valid else None)
+    launcher_status["server_key_exists"] = bool(server_key_status["exists"])
+    launcher_status["server_key_valid"] = bool(server_key_status["valid"])
+    launcher_ok = bool(launcher_status["configured"] or server_key_status["valid"])
+    launcher_status["configured"] = launcher_ok
+    if launcher_status["exists"] and not launcher_status["has_placeholder"] and launcher_status["agent_key_configured"] and launcher_ok:
+        launcher_detail = "state/mainnet/run.ps1 present with non-placeholder assignments"
+    elif server_key_status["valid"]:
+        launcher_detail = (
+            "state/mainnet/server_key.json valid (ok=true, agent_address and host verified for this machine)"
+        )
+    elif server_key_status["exists"] and server_key_status["error"]:
+        launcher_detail = str(server_key_status["error"])
+    elif not launcher_status["exists"]:
+        launcher_detail = "state/mainnet/run.ps1 not found (and no valid state/mainnet/server_key.json receipt)"
     elif launcher_status["has_placeholder"]:
         launcher_detail = "state/mainnet/run.ps1 still contains placeholder text"
-    elif not launcher_status["configured"]:
-        launcher_detail = "state/mainnet/run.ps1 missing required non-placeholder environment assignments"
     else:
-        launcher_detail = "state/mainnet/run.ps1 present with non-placeholder assignments"
+        launcher_detail = "state/mainnet/run.ps1 missing required non-placeholder environment assignments"
     gates.append(
         _make_gate(
             gate_id="mainnet_launcher_ps1",
             track="track2_funded_mainnet",
-            title="Mainnet launcher state/mainnet/run.ps1 configured",
-            category=CATEGORY_SYSTEM_OK if launcher_status["configured"] else CATEGORY_OWNER_ACTION,
-            severity=SEVERITY_OK if launcher_status["configured"] else SEVERITY_WARN,
-            ok=launcher_status["configured"],
+            title="Mainnet launcher (run.ps1 or server_key.json) configured",
+            category=CATEGORY_SYSTEM_OK if launcher_ok else CATEGORY_OWNER_ACTION,
+            severity=SEVERITY_OK if launcher_ok else SEVERITY_WARN,
+            ok=launcher_ok,
             detail=launcher_detail,
             remediation=(
                 ""
-                if launcher_status["configured"]
-                else "Copy scripts/mainnet_run.ps1.template to state/mainnet/run.ps1 and fill in owner address + API wallet key."
+                if launcher_ok
+                else "Copy scripts/mainnet_run.ps1.template to state/mainnet/run.ps1 and fill in owner address + API wallet key, or verify server env via state/mainnet/server_key.json."
             ),
         )
     )
 
-    # 9. state/mainnet/ARMED presence & non-empty integrity (never emits raw file contents)
-    armed_present = armed_path.is_file()
-    armed_non_empty = False
-    if armed_present:
-        try:
-            armed_non_empty = bool(armed_path.read_text(encoding="utf-8", errors="replace").strip())
-        except OSError:
-            armed_non_empty = False
+    # 9. Disaster Recovery Drills DR1-DR9 (state/dr_drill.json verified, <24h, live non-sample, 9/9 PASS)
+    dr_ok, dr_detail, dr_summary = _evaluate_dr_drill_file(
+        dr_drill_path,
+        now_ms=now_ms,
+        dr_max_age_ms=dr_drill_max_age_ms,
+    )
+    gates.append(
+        _make_gate(
+            gate_id="dr_drill",
+            track="track2_funded_mainnet",
+            title="Disaster recovery drills DR1-DR9 verified (<24h, live)",
+            category=CATEGORY_SYSTEM_OK if dr_ok else CATEGORY_OWNER_ACTION,
+            severity=SEVERITY_OK if dr_ok else SEVERITY_WARN,
+            ok=dr_ok,
+            detail=dr_detail,
+            remediation=(
+                ""
+                if dr_ok
+                else "Run live DR drill verification (`python -m apex.dr_drill_verifier --fixtures <live_fixtures.json> --now-ms <utc_ms> --out state/dr_drill.json`) with all 9 drills passing."
+            ),
+        )
+    )
 
-    if armed_present and not armed_non_empty:
+    # 10. state/mainnet/ARMED strict JSON receipt integrity (rejects garbage, missing host/mac/at; never leaks contents)
+    armed_check = _validate_armed_receipt(armed_path, now_ms=now_ms, cfg_cap_dec=cfg_cap_dec)
+    armed_present = bool(armed_check["present"])
+    armed_valid = bool(armed_check["valid"])
+    armed_non_empty = armed_valid
+
+    if armed_present and not armed_valid:
         gates.append(
             _make_gate(
                 gate_id="mainnet_armed",
@@ -2441,8 +2735,8 @@ def evaluate_live_account_track(
                 category=CATEGORY_SYSTEM_BLOCKER,
                 severity=SEVERITY_CRIT,
                 ok=False,
-                detail="state/mainnet/ARMED exists but is empty (invalid arming record)",
-                remediation="Remove empty state/mainnet/ARMED and arm via explicit owner command (`ARM MAINNET $<cap>`).",
+                detail=str(armed_check["error"] or "state/mainnet/ARMED invalid arming receipt"),
+                remediation="Remove invalid/corrupt state/mainnet/ARMED and arm via explicit owner command (`ARM MAINNET $<cap>`).",
             )
         )
     else:
@@ -2451,15 +2745,15 @@ def evaluate_live_account_track(
                 gate_id="mainnet_armed",
                 track="track2_funded_mainnet",
                 title="Mainnet explicitly ARMED by owner",
-                category=CATEGORY_SYSTEM_OK if armed_non_empty else CATEGORY_OWNER_ACTION,
-                severity=SEVERITY_OK if armed_non_empty else SEVERITY_WARN,
-                ok=armed_non_empty,
+                category=CATEGORY_SYSTEM_OK if armed_valid else CATEGORY_OWNER_ACTION,
+                severity=SEVERITY_OK if armed_valid else SEVERITY_WARN,
+                ok=armed_valid,
                 detail=(
-                    "state/mainnet/ARMED present and non-empty (mainnet ARMED)"
-                    if armed_non_empty
+                    "state/mainnet/ARMED receipt valid (non-empty; host, 64-hex mac, and timestamp verified; mainnet ARMED)"
+                    if armed_valid
                     else "state/mainnet/ARMED absent (mainnet ships disarmed)"
                 ),
-                remediation="" if armed_non_empty else "Owner explicitly arms last (`ARM MAINNET $<cap>`) once all other gates are green.",
+                remediation="" if armed_valid else "Owner explicitly arms last (`ARM MAINNET $<cap>`) once all other gates are green.",
             )
         )
 
@@ -2468,6 +2762,7 @@ def evaluate_live_account_track(
         "verdict": _verdict_from_gates(gates),
         "flags": {
             "armed_present": armed_present,
+            "armed_valid": armed_valid,
             "armed_non_empty": armed_non_empty,
             "halt_present": halt_present,
             "flatten_present": flatten_present,
@@ -2479,6 +2774,7 @@ def evaluate_live_account_track(
         "testnet_soak": tn_summary,
         "clock_health": clk_summary,
         "launcher_ps1": launcher_status,
+        "dr_drill": dr_summary,
         "oms_switches": oms_audit,
         "gates": gates,
     }
@@ -2539,10 +2835,19 @@ def build_tuesday_golive_snapshot(
     dry_run_max_age_ms: int = DEFAULT_DRY_RUN_MAX_AGE_MS,
     testnet_max_age_ms: int = DEFAULT_TESTNET_MAX_AGE_MS,
     clock_max_age_ms: int = DEFAULT_CLOCK_MAX_AGE_MS,
+    dr_drill_max_age_ms: int = DEFAULT_DR_DRILL_MAX_AGE_MS,
+    expected_sealed_bytecode_sha256: Any = _DEFAULT_SEALED_BYTECODE,
 ) -> dict[str, Any]:
     """Build canonical dual-track Monday/Tuesday Go-Live preflight snapshot sealed with SHA-256."""
+    if expected_sealed_bytecode_sha256 is _DEFAULT_SEALED_BYTECODE:
+        expected_sealed_bytecode_sha256 = SEALED_EXECUTOR_BYTECODE_SHA256
     now_ms = _validate_clock(now_ms, "now_ms")
-    track1 = evaluate_mev_track(repo_root, now_ms=now_ms, keeper_max_age_ms=keeper_max_age_ms)
+    track1 = evaluate_mev_track(
+        repo_root,
+        now_ms=now_ms,
+        keeper_max_age_ms=keeper_max_age_ms,
+        expected_sealed_bytecode_sha256=expected_sealed_bytecode_sha256,
+    )
     track2 = evaluate_live_account_track(
         repo_root,
         now_ms=now_ms,
@@ -2550,6 +2855,7 @@ def build_tuesday_golive_snapshot(
         dry_run_max_age_ms=dry_run_max_age_ms,
         testnet_max_age_ms=testnet_max_age_ms,
         clock_max_age_ms=clock_max_age_ms,
+        dr_drill_max_age_ms=dr_drill_max_age_ms,
     )
 
     all_gates = list(track1["gates"]) + list(track2["gates"])
@@ -2877,7 +3183,11 @@ def build_offline_sample_snapshot(*, now_ms: int = OFFLINE_SAMPLE_NOW_MS) -> dic
             encoding="utf-8",
         )
 
-        snap = build_tuesday_golive_snapshot(root, now_ms=now_ms)
+        snap = build_tuesday_golive_snapshot(
+            root,
+            now_ms=now_ms,
+            expected_sealed_bytecode_sha256=None,
+        )
         if not verify_tuesday_golive_snapshot(snap):
             raise RuntimeError("offline sample snapshot failed self-verification")
         return snap

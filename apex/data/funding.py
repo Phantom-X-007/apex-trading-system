@@ -83,12 +83,19 @@ def binance_funding(symbol: str, months: Iterable[str], cache_dir: str = "data/f
     if out.exists():
         return pd.read_parquet(out)["rate"]
     parts = []
+    incomplete = False
     for m in months:
         url = f"https://data.binance.vision/data/futures/um/monthly/fundingRate/{symbol}/{symbol}-fundingRate-{m}.zip"
         try:
             z = zipfile.ZipFile(io.BytesIO(_get(url)))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                continue                               # symbol not listed that month
+            incomplete = True                          # transient HTTP error (e.g. 503/500/429): never cache partial
+            continue
         except Exception:
-            continue                                   # symbol not listed that month
+            incomplete = True                          # transient network/IO/zip error: never cache partial
+            continue
         df = pd.read_csv(z.open(z.namelist()[0]))
         tcol = "calc_time" if "calc_time" in df.columns else df.columns[0]
         rcol = "last_funding_rate" if "last_funding_rate" in df.columns else df.columns[-1]
@@ -97,8 +104,11 @@ def binance_funding(symbol: str, months: Iterable[str], cache_dir: str = "data/f
         return pd.Series(dtype=float, name="rate")
     s = pd.concat(parts).sort_index()
     s = s[~s.index.duplicated()].rename("rate")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    s.to_frame().to_parquet(out)
+    if not incomplete:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(".parquet.tmp")
+        s.to_frame().to_parquet(tmp)
+        tmp.replace(out)
     return s
 
 

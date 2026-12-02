@@ -92,11 +92,13 @@ VALID_DATA_ORIGINS: frozenset[str] = frozenset({
 })
 
 VERDICT_COLLECTING: str = "COLLECTING"
+VERDICT_COLLECTING_FORWARD_PROOF: str = "COLLECTING_FORWARD_PROOF"
 VERDICT_PROVEN_POSITIVE: str = "PROVEN_POSITIVE"
 VERDICT_UNDERPERFORMING: str = "UNDERPERFORMING"
 VERDICT_ANOMALY_FLAGGED: str = "ANOMALY_FLAGGED"
 VALID_VERDICTS: frozenset[str] = frozenset({
     VERDICT_COLLECTING,
+    VERDICT_COLLECTING_FORWARD_PROOF,
     VERDICT_PROVEN_POSITIVE,
     VERDICT_UNDERPERFORMING,
     VERDICT_ANOMALY_FLAGGED,
@@ -117,11 +119,13 @@ TRUTH_FLAG_CLEAN: str = "CLEAN"
 TRUTH_FLAG_FLAT_OR_NO_SIGNALS: str = "FLAT_OR_NO_SIGNALS"
 TRUTH_FLAG_BASE_EQUITY_DRIFT: str = "BASE_EQUITY_DRIFT_CAP_CHANGE"
 TRUTH_FLAG_SCALE_ANOMALY: str = "SCALE_ANOMALY_FLAGGED"
+TRUTH_FLAG_BACKTEST_PROXY: str = "BACKTEST_PROXY_NOT_FORWARD"
 VALID_TRUTH_FLAGS: frozenset[str] = frozenset({
     TRUTH_FLAG_CLEAN,
     TRUTH_FLAG_FLAT_OR_NO_SIGNALS,
     TRUTH_FLAG_BASE_EQUITY_DRIFT,
     TRUTH_FLAG_SCALE_ANOMALY,
+    TRUTH_FLAG_BACKTEST_PROXY,
 })
 # Verdict evidence thresholds (applied strictly on real data; synthetic stays COLLECTING)
 MIN_VERDICT_SCORED_DAYS: int = 28
@@ -1310,10 +1314,67 @@ def _symbol_from_filename(path: Path) -> str:
     return re.sub(r"[^A-Za-z0-9:_-]", "", stem).upper() or "ASSET"
 
 
+def _parse_as_of_cutoff_day(as_of_utc: Optional[str]) -> Optional[str]:
+    """Extract strictly validated YYYY-MM-DD cutoff day from an ISO-8601 `as_of_utc` string."""
+    if not isinstance(as_of_utc, str) or not as_of_utc.strip():
+        return None
+    head = as_of_utc.strip()[:10]
+    try:
+        return date.fromisoformat(head).isoformat()
+    except ValueError:
+        return None
+
+
+def _load_nested_binance_futures_um(
+    folder: Path,
+    data_dir: Path,
+    asset_prices: Dict[str, Dict[str, Tuple[Decimal, Decimal]]],
+    *,
+    cutoff_day: Optional[str] = None,
+) -> int:
+    """Traverse nested Binance `archive/futures_um/<SYM>/1h/*.zip` (and `<SYM>/*.zip`) directories."""
+    added = 0
+    try:
+        sym_dirs = sorted(
+            p for p in folder.iterdir()
+            if p.is_dir() and not p.is_symlink() and p.name.lower() not in _FORBIDDEN_DIRS
+        )
+    except OSError:
+        return 0
+    for sym_dir in sym_dirs:
+        if len(asset_prices) >= MAX_LOCAL_ASSETS_PER_DOMAIN:
+            break
+        sym = _symbol_from_filename(sym_dir)
+        if not sym or sym in asset_prices:
+            continue
+        search_dir = sym_dir / "1h" if (sym_dir / "1h").is_dir() and not (sym_dir / "1h").is_symlink() else sym_dir
+        try:
+            zips = sorted(
+                p for p in search_dir.iterdir()
+                if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".zip"
+            )
+        except OSError:
+            continue
+        if not zips:
+            continue
+        merged: Dict[str, Tuple[Decimal, Decimal]] = {}
+        for zp in zips[-12:]:
+            zmap = _load_daily_close_vol_from_zip(zp, data_dir)
+            for d, val in zmap.items():
+                if cutoff_day is not None and d > cutoff_day:
+                    continue
+                merged[d] = val
+        if len(merged) >= MIN_LOCAL_BARS:
+            asset_prices[sym] = merged
+            added += 1
+    return added
+
+
 def load_real_local_market_panel(
     data_dir: Path,
     *,
     domain_hint: str = "crypto",
+    cutoff_day: Optional[str] = None,
 ) -> Optional[MarketPanel]:
     """Read-only loader for local ``data/`` caches (``live_hl``, ``archive/futures_um``, ``funding``, ``etf_live``, ``xyz``).
 
@@ -1379,9 +1440,16 @@ def load_real_local_market_panel(
                 pmap = _load_daily_close_vol_from_csv(p, data_dir)
             else:
                 pmap = _load_daily_close_vol_from_zip(p, data_dir)
+            if cutoff_day is not None:
+                pmap = {d: v for d, v in pmap.items() if d <= cutoff_day}
             if len(pmap) >= MIN_LOCAL_BARS:
                 asset_prices[sym] = pmap
                 added_here += 1
+        # Also traverse nested Binance archive/futures_um/<SYM>/1h/*.zip directories
+        if len(asset_prices) < MAX_LOCAL_ASSETS_PER_DOMAIN and label == "data/archive/futures_um":
+            added_here += _load_nested_binance_futures_um(
+                folder, data_dir, asset_prices, cutoff_day=cutoff_day,
+            )
         if added_here > 0:
             used_domains.append(label)
             if len(asset_prices) >= 4:
@@ -1429,7 +1497,7 @@ def load_real_local_market_panel(
         sorted_assets = tuple(sorted(chosen))
         common_days = cur_days
 
-    days_list = sorted(common_days)[-MAX_LOCAL_DAYS:]
+    days_list = [d for d in sorted(common_days) if cutoff_day is None or d <= cutoff_day][-MAX_LOCAL_DAYS:]
     if len(days_list) < MIN_LOCAL_BARS:
         return None
 
@@ -1441,7 +1509,8 @@ def load_real_local_market_panel(
         prev_px: Optional[Decimal] = None
         for d in days_list:
             px, vol = pmap[d]
-            fr = fmap.get(d, _D("0.0001"))
+            # Never invent synthetic +0.0001 daily funding when funding history is missing!
+            fr = fmap.get(d, _ZERO)
             # Purely causal flow proxy from same-day return * normalized volume sign (reads only <= t)
             if prev_px is not None and prev_px > _ZERO:
                 with localcontext(_DEC_CTX):
@@ -1465,6 +1534,7 @@ def build_offline_synthetic_panel(
     *,
     num_days: int = SYNTHETIC_PANEL_DAYS,
     start_date: date = SYNTHETIC_START_DATE,
+    cutoff_day: Optional[str] = None,
 ) -> MarketPanel:
     """Deterministic, pure-Decimal synthetic multi-asset panel for CI when ``data/`` is absent.
 
@@ -1474,6 +1544,10 @@ def build_offline_synthetic_panel(
     """
     if num_days < MIN_LOCAL_BARS:
         raise ValueError(f"num_days must be >= {MIN_LOCAL_BARS}, got {num_days}")
+    if cutoff_day is not None:
+        cut_dt = date.fromisoformat(cutoff_day)
+        if start_date + timedelta(days=num_days - 1) > cut_dt:
+            start_date = cut_dt - timedelta(days=num_days - 1)
 
     asset_specs: Tuple[Tuple[str, Decimal, Decimal, Decimal, int], ...] = (
         # (symbol, start_price, base_drift_bp, base_funding_bp, phase)
@@ -1676,8 +1750,14 @@ def base_equity_drift_guard(
     return {"base_equity_drift_flagged": bool(days), "base_equity_drift_days": days}
 
 
-def classify_truth_flags(*, base_drift: bool, scale_anomaly: bool, stale_zero: bool) -> Tuple[str, List[str]]:
-    """(primary truth_flag, every flag that applies). Precedence: base-equity drift > scale anomaly > flat/no signals > clean."""
+def classify_truth_flags(
+    *,
+    base_drift: bool,
+    scale_anomaly: bool,
+    stale_zero: bool,
+    backtest_proxy: bool = False,
+) -> Tuple[str, List[str]]:
+    """(primary truth_flag, every flag that applies). Precedence: base-equity drift > scale anomaly > flat/no signals > backtest proxy > clean."""
     flags: List[str] = []
     if base_drift:
         flags.append(TRUTH_FLAG_BASE_EQUITY_DRIFT)
@@ -1685,6 +1765,8 @@ def classify_truth_flags(*, base_drift: bool, scale_anomaly: bool, stale_zero: b
         flags.append(TRUTH_FLAG_SCALE_ANOMALY)
     if stale_zero:
         flags.append(TRUTH_FLAG_FLAT_OR_NO_SIGNALS)
+    if backtest_proxy:
+        flags.append(TRUTH_FLAG_BACKTEST_PROXY)
     return (flags[0] if flags else TRUTH_FLAG_CLEAN), flags
 
 
@@ -2358,6 +2440,9 @@ def _classify_forward_verdict(
     """Honest, deterministic forward verdict classification."""
     if anomaly_detected:
         return VERDICT_ANOMALY_FLAGGED
+    # Local walk-forward proxy NEVER claims live PROVEN_POSITIVE or UNDERPERFORMING forward proof
+    if data_origin == ORIGIN_REAL_LOCAL_DATA:
+        return VERDICT_COLLECTING_FORWARD_PROOF
     # Offline synthetic fixture NEVER falsely claims PROVEN_POSITIVE or UNDERPERFORMING live edge
     if data_origin == ORIGIN_OFFLINE_SYNTHETIC:
         return VERDICT_COLLECTING
@@ -2427,6 +2512,7 @@ def score_single_book(
         base_drift=drift["base_equity_drift_flagged"],
         scale_anomaly=anomaly_detected,
         stale_zero=stale["stale_zero_feed_flagged"],
+        backtest_proxy=(data_origin == ORIGIN_REAL_LOCAL_DATA),
     )
     if stale["stale_zero_feed_flagged"] and verdict == VERDICT_PROVEN_POSITIVE:
         verdict = VERDICT_COLLECTING                         # a flat / no-signal record never proves an edge (never upgrades)
@@ -2464,7 +2550,7 @@ def score_single_book(
         "causal_cutoff_day": cutoff_day,
         "causal_prefix_sha256": prefix_sha,
         "forward_verdict": verdict,
-        "has_forward_record": scored_days_int > 0,
+        "has_forward_record": bool(data_origin == ORIGIN_REAL_STATE and scored_days_int > 0),
         "truth_flag": truth_flag,
         "truth_flags": truth_flags,
         **stale,
@@ -2613,6 +2699,9 @@ def build_forward_books_universal_ledger(
     resolved_data = Path(data_dir).resolve() if data_dir is not None else (repo_root / "data")
 
     discovery = discover_active_and_retired_books(repo_root)
+    as_of_cutoff_day = _parse_as_of_cutoff_day(as_of_utc)
+    if as_of_utc is not None and as_of_utc.strip() and as_of_cutoff_day is None:
+        raise ValueError(f"Invalid as_of_utc timestamp (expected ISO-8601 date prefix): {as_of_utc!r}")
 
     # Cache loaded real panels by domain_hint (read-only) + shared deterministic synthetic fallback
     real_panels: Dict[str, Optional[MarketPanel]] = {}
@@ -2622,12 +2711,16 @@ def build_forward_books_universal_ledger(
         nonlocal synthetic_panel
         if prefer_real_local_data:
             if domain_hint not in real_panels:
-                real_panels[domain_hint] = load_real_local_market_panel(resolved_data, domain_hint=domain_hint)
+                real_panels[domain_hint] = load_real_local_market_panel(
+                    resolved_data,
+                    domain_hint=domain_hint,
+                    cutoff_day=as_of_cutoff_day,
+                )
             rp = real_panels[domain_hint]
             if rp is not None:
                 return rp
         if synthetic_panel is None:
-            synthetic_panel = build_offline_synthetic_panel()
+            synthetic_panel = build_offline_synthetic_panel(cutoff_day=as_of_cutoff_day)
         return synthetic_panel
 
     scored_books: List[Dict[str, Any]] = []
@@ -2638,6 +2731,7 @@ def build_forward_books_universal_ledger(
     }
     verdict_counts: Dict[str, int] = {
         VERDICT_COLLECTING: 0,
+        VERDICT_COLLECTING_FORWARD_PROOF: 0,
         VERDICT_PROVEN_POSITIVE: 0,
         VERDICT_UNDERPERFORMING: 0,
         VERDICT_ANOMALY_FLAGGED: 0,
@@ -2649,8 +2743,17 @@ def build_forward_books_universal_ledger(
             continue
 
         existing = load_existing_state_ledger(spec.name, resolved_state)
+        filtered_existing: Optional[List[DailyReturnPoint]] = None
+        state_domain = ""
         if existing is not None and len(existing[0]) > 0:
-            daily_pts, state_domain = existing
+            raw_pts, state_domain = existing
+            if as_of_cutoff_day is not None:
+                filtered_existing = [p for p in raw_pts if p.day <= as_of_cutoff_day]
+            else:
+                filtered_existing = list(raw_pts)
+
+        if filtered_existing:
+            daily_pts = filtered_existing
             data_origin = ORIGIN_REAL_STATE
             data_domains: Tuple[str, ...] = (state_domain,)
         else:
@@ -2685,7 +2788,8 @@ def build_forward_books_universal_ledger(
     desk14_total = sum(1 for r in scored_books if r["book_group"] == "desk_forward_14")
     stack21_total = sum(1 for r in scored_books if r["book_group"] == "stack_sleeve_21")
     books_scored_total = sum(1 for r in scored_books if r["scored_days_int"] > 0)
-    books_missing = sum(1 for r in scored_books if r["scored_days_int"] <= 0)
+    books_with_live_forward = [r for r in scored_books if r["has_forward_record"] is True]
+    books_missing = sum(1 for r in scored_books if not r["has_forward_record"])
     anomaly_flagged = sum(1 for r in scored_books if r["anomaly_detected"])
     stale_zero_flagged = sum(1 for r in scored_books if r.get("stale_zero_feed_flagged") is True)
     base_drift_flagged = sum(1 for r in scored_books if r.get("base_equity_drift_flagged") is True)
@@ -2693,8 +2797,9 @@ def build_forward_books_universal_ledger(
     for r in scored_books:
         truth_flag_counts[r["truth_flag"]] = truth_flag_counts.get(r["truth_flag"], 0) + 1
 
-    raw_returns_dec = [_D(r["cum_return_pct"]) for r in scored_books]
-    guarded_returns_dec = [_D(r["anomaly_guarded_return_pct"]) for r in scored_books]
+    # Live forward median computed EXCLUSIVELY over ORIGIN_REAL_STATE forward records (never proxy/synthetic books!)
+    live_raw_returns_dec = [_D(r["cum_return_pct"]) for r in books_with_live_forward]
+    live_guarded_returns_dec = [_D(r["anomaly_guarded_return_pct"]) for r in books_with_live_forward]
 
     # Honest overall data_origin classification
     nonzero_origins = {k for k, v in origin_counts.items() if v > 0}
@@ -2731,7 +2836,9 @@ def build_forward_books_universal_ledger(
             "desk_forward_books_total": desk14_total,
             "stack_sleeves_total": stack21_total,
             "books_scored_total": books_scored_total,
+            "books_with_live_forward_record": len(books_with_live_forward),
             "books_missing_forward_record": books_missing,
+            "proxy_backtest_books_count": origin_counts[ORIGIN_REAL_LOCAL_DATA],
             "retired_excluded_count": len(discovery.retired_excluded),
             "retired_controls_excluded_count": len(discovery.retired_controls_excluded),
             "anomaly_flagged_count": anomaly_flagged,
@@ -2740,8 +2847,9 @@ def build_forward_books_universal_ledger(
             "truth_flag_counts": truth_flag_counts,
             "origin_counts": origin_counts,
             "verdict_counts": verdict_counts,
-            "median_cum_return_pct": _dec_str(_median_decimal(raw_returns_dec), _Q4),
-            "median_guarded_return_pct": _dec_str(_median_decimal(guarded_returns_dec), _Q4),
+            "median_cum_return_pct": _dec_str(_median_decimal(live_raw_returns_dec), _Q4),
+            "median_guarded_return_pct": _dec_str(_median_decimal(live_guarded_returns_dec), _Q4),
+            "live_forward_median_book_count": len(books_with_live_forward),
             "all_causal_prefixes_present": all(bool(_HEX64_RE.match(r["causal_prefix_sha256"])) for r in scored_books),
         },
         "retired_excluded": list(discovery.retired_excluded),
@@ -2831,10 +2939,16 @@ def verify_forward_books_ledger(payload: Any) -> bool:
             "net_sharpe_est",
         )
 
+        as_of_cutoff_day = _parse_as_of_cutoff_day(payload.get("as_of_utc"))
+        if as_of_cutoff_day is None:
+            return False
+
         missing_count = 0
         anomaly_count = 0
         stale_count = 0
         drift_count = 0
+        live_raw_rets: List[Decimal] = []
+        live_guarded_rets: List[Decimal] = []
         seen_names: Set[str] = set()
         for row in books:
             if not isinstance(row, Mapping):
@@ -2847,9 +2961,14 @@ def verify_forward_books_ledger(payload: Any) -> bool:
                 return False
             if books_by_name.get(bname) != row:
                 return False
-            if row.get("data_origin") not in VALID_DATA_ORIGINS:
+            row_origin = row.get("data_origin")
+            if row_origin not in VALID_DATA_ORIGINS:
                 return False
             if row.get("forward_verdict") not in VALID_VERDICTS:
+                return False
+            first_day = _parse_as_of_cutoff_day(row.get("first_day"))
+            last_day = _parse_as_of_cutoff_day(row.get("last_day"))
+            if first_day is None or last_day is None or first_day > last_day or last_day > as_of_cutoff_day:
                 return False
             c_sha = row.get("causal_prefix_sha256")
             if not isinstance(c_sha, str) or not _HEX64_RE.fullmatch(c_sha):
@@ -2868,8 +2987,19 @@ def verify_forward_books_ledger(payload: Any) -> bool:
                 return False
             if Decimal(row["max_drawdown_pct"]) < _ZERO:
                 return False
-            if s_int <= 0:
+            expected_has_fwd = bool(row_origin == ORIGIN_REAL_STATE and s_int > 0)
+            if row.get("has_forward_record") is not expected_has_fwd:
+                return False
+            if expected_has_fwd:
+                live_raw_rets.append(_D(row["cum_return_pct"]))
+                live_guarded_rets.append(_D(row["anomaly_guarded_return_pct"]))
+            else:
                 missing_count += 1
+            if row_origin == ORIGIN_REAL_LOCAL_DATA:
+                if row.get("forward_verdict") not in (VERDICT_COLLECTING_FORWARD_PROOF, VERDICT_ANOMALY_FLAGGED):
+                    return False
+                if TRUTH_FLAG_BACKTEST_PROXY not in (row.get("truth_flags") or ()):
+                    return False
             if row.get("anomaly_detected") is True:
                 anomaly_count += 1
                 if row.get("forward_verdict") != VERDICT_ANOMALY_FLAGGED:
@@ -2897,6 +3027,10 @@ def verify_forward_books_ledger(payload: Any) -> bool:
         if summary.get("retired_excluded_count") != len(retired_list):
             return False
         if summary.get("anomaly_flagged_count") != anomaly_count:
+            return False
+        if summary.get("median_cum_return_pct") != _dec_str(_median_decimal(live_raw_rets), _Q4):
+            return False
+        if summary.get("median_guarded_return_pct") != _dec_str(_median_decimal(live_guarded_rets), _Q4):
             return False
 
         return True

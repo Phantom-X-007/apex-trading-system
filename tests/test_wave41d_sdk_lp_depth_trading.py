@@ -576,7 +576,8 @@ def test_lp_scrubber_masks_addresses_and_withholds_paths():
         assert leak not in s
     assert s.count(LP.PATH_WITHHELD) == 4 and "estate/zz" in s              # `estate/` is not `state/`
     assert LP.scrub_text(None) == "" and LP.scrub_text(float("nan")) == "nan"
-    assert LP.scrub_text("12/34 font:14px/1.5 https://example.com/a") == "12/34 font:14px/1.5 https://example.com/a"
+    # URLs are intentionally withheld by LP.scrub_text while non-URL slash ratios / CSS tokens stay intact
+    assert LP.scrub_text("12/34 font:14px/1.5 https://example.com/a") == "12/34 font:14px/1.5 [url withheld]"
 
 
 def test_lp_statement_and_csv_leak_no_address_secret_or_internal_path(tmp_path, lp_cockpit):

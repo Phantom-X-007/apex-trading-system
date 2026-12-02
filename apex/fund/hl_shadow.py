@@ -86,6 +86,7 @@ ROTATION_RESTATEMENT = "rotation_calm_restatement_seen_dates_NOT_EVIDENCE.parque
 HEDGED_CARRY_MAX_ABS_DAILY_RET = 0.10
 HEDGED_CARRY_SUSPECT_ABS_DAILY_RET = 0.05     # above this (and at most the max) a day is a suspect spike, excluded from the clean return
 DATA_INTEGRITY_CLEAN = "CLEAN"
+DATA_INTEGRITY_MISSING = "MISSING_DAYS_FLAGGED"
 DATA_INTEGRITY_SUSPECT = "SUSPECT_SPIKES_FLAGGED"
 DATA_INTEGRITY_POISONED = "POISONED_GLITCH_QUARANTINED"
 
@@ -681,19 +682,43 @@ def _day_label(t) -> str:
 
 
 def hedged_carry_glitch_guard(daily) -> dict:
-    """Pure. Quarantines single-day glitches in a hedged-carry record. A day beyond HEDGED_CARRY_MAX_ABS_DAILY_RET makes the record
-    POISONED_GLITCH_QUARANTINED; a day beyond HEDGED_CARRY_SUSPECT_ABS_DAILY_RET (and within the max) is a suspect spike
-    (SUSPECT_SPIKES_FLAGGED when there is no poisoned day). Every flagged day is left out of clean_return_excluding_glitches; the stored
-    record itself is never changed."""
-    r = _as_daily_series(daily).dropna()
-    hard = r[r.abs() > HEDGED_CARRY_MAX_ABS_DAILY_RET]
-    soft = r[(r.abs() > HEDGED_CARRY_SUSPECT_ABS_DAILY_RET) & (r.abs() <= HEDGED_CARRY_MAX_ABS_DAILY_RET)]
-    clean = r[r.abs() <= HEDGED_CARRY_SUSPECT_ABS_DAILY_RET]
-    status = DATA_INTEGRITY_POISONED if len(hard) else (DATA_INTEGRITY_SUSPECT if len(soft) else DATA_INTEGRITY_CLEAN)
+    """Pure. Quarantines single-day glitches and preserves missing/non-finite day integrity metadata.
+    A day beyond HEDGED_CARRY_MAX_ABS_DAILY_RET or non-finite (+/-Inf) makes the record POISONED_GLITCH_QUARANTINED;
+    a day beyond HEDGED_CARRY_SUSPECT_ABS_DAILY_RET (and within the max) is a suspect spike (SUSPECT_SPIKES_FLAGGED);
+    missing (NaN) days are preserved in missing_days / missing_days_count and flag MISSING_DAYS_FLAGGED when no
+    glitch/suspect day is present. Every flagged or missing day is left out of clean_return_excluding_glitches;
+    the stored record itself is never changed."""
+    raw = _as_daily_series(daily)
+    missing = raw[raw.isna()]
+    nonfinite = raw[~raw.isna() & ~np.isfinite(raw)]
+    finite = raw[np.isfinite(raw)]
+    hard = finite[finite.abs() > HEDGED_CARRY_MAX_ABS_DAILY_RET]
+    soft = finite[(finite.abs() > HEDGED_CARRY_SUSPECT_ABS_DAILY_RET) & (finite.abs() <= HEDGED_CARRY_MAX_ABS_DAILY_RET)]
+    clean = finite[finite.abs() <= HEDGED_CARRY_SUSPECT_ABS_DAILY_RET]
+    hard_all = pd.concat([hard, nonfinite]).sort_index()
+    missing_days = [_day_label(t) for t in missing.index]
+    nonfinite_days = [_day_label(t) for t in nonfinite.index]
+    flagged_returns: Dict[str, object] = {
+        _day_label(t): round(float(v), 6) for t, v in pd.concat([hard, soft]).sort_index().items()
+    }
+    for t in nonfinite.index:
+        flagged_returns[_day_label(t)] = "NON_FINITE"
+    if len(hard_all):
+        status = DATA_INTEGRITY_POISONED
+    elif len(soft):
+        status = DATA_INTEGRITY_SUSPECT
+    elif len(missing):
+        status = DATA_INTEGRITY_MISSING
+    else:
+        status = DATA_INTEGRITY_CLEAN
     return {"data_integrity": status,
-            "flagged_glitch_days": [_day_label(t) for t in hard.index],
+            "flagged_glitch_days": [_day_label(t) for t in hard_all.index],
             "flagged_suspect_days": [_day_label(t) for t in soft.index],
-            "flagged_day_returns": {_day_label(t): round(float(v), 6) for t, v in pd.concat([hard, soft]).sort_index().items()},
+            "flagged_day_returns": flagged_returns,
+            "missing_days": missing_days,
+            "missing_days_count": int(len(missing)),
+            "nonfinite_days": nonfinite_days,
+            "observed_days": int(len(raw)),
             "clean_return_excluding_glitches": round(float((1 + clean).prod() - 1), 5) if len(clean) else 0.0,
             "clean_days": int(len(clean)),
             "glitch_max_abs_daily_ret": HEDGED_CARRY_MAX_ABS_DAILY_RET,
@@ -708,17 +733,19 @@ def _quarantine(out: dict, daily: pd.Series, hurdle: Optional[float] = None) -> 
     out.update(g)
     if g["data_integrity"] == DATA_INTEGRITY_CLEAN:
         return out
-    r = _as_daily_series(daily).dropna()
-    adv = _floor(r[r.abs() <= HEDGED_CARRY_SUSPECT_ABS_DAILY_RET])
+    raw = _as_daily_series(daily)
+    finite = raw[np.isfinite(raw)]
+    adv = _floor(finite[finite.abs() <= HEDGED_CARRY_SUSPECT_ABS_DAILY_RET])
     if hurdle is not None and adv["verdict"] == "CANDIDATE" and adv["ann_return"] < hurdle:
         adv["verdict"] = "FAILED"
     out["verdict_excluding_glitches"] = adv["verdict"]
     out["total_return_raw_unquarantined"] = out["total_return"]
     out["total_return"] = g["clean_return_excluding_glitches"]
     out["ann_return"] = round((1 + g["clean_return_excluding_glitches"]) ** (365 / g["clean_days"]) - 1, 4) if g["clean_days"] else 0.0
-    out["integrity_note"] = (f"{len(g['flagged_glitch_days'])} glitch day(s) beyond {HEDGED_CARRY_MAX_ABS_DAILY_RET:.0%} and "
-                             f"{len(g['flagged_suspect_days'])} suspect day(s) beyond {HEDGED_CARRY_SUSPECT_ABS_DAILY_RET:.0%} quarantined; "
-                             "the compounded raw return is not carry evidence")
+    out["integrity_note"] = (f"{len(g['flagged_glitch_days'])} glitch day(s) beyond {HEDGED_CARRY_MAX_ABS_DAILY_RET:.0%}, "
+                             f"{len(g['flagged_suspect_days'])} suspect day(s) beyond {HEDGED_CARRY_SUSPECT_ABS_DAILY_RET:.0%}, "
+                             f"and {g['missing_days_count']} missing day(s) flagged/quarantined; "
+                             "the compounded raw return is not clean carry evidence")
     if out.get("verdict") == "CANDIDATE":
         out["verdict"] = "COLLECTING"
     return out

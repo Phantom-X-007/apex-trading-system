@@ -393,7 +393,9 @@ def test_master_suite_offline_determinism_dual_seal_and_tamper_rejection(tmp_pat
     assert res_a["snapshot_sha256"] == res_a["content_sha256"]
     assert res_a["snapshot_sha256"] == res_b["snapshot_sha256"]
     assert rec.has_raw_float(res_a) is False
-    assert res_a["domains_covered_count"] == 13
+    # Wave 57: empty data_root -> 0 real-origin domains covered (no synthetic inflation)
+    assert res_a["domains_covered_count"] == 0
+    assert res_a["projected_evga_utilization_pct"] == "0.00"
     assert res_a["causal_proofs_summary"]["all_passed"] is True
     assert res_a["causal_proofs_summary"]["all_negative_controls_detected"] is True
 
@@ -632,7 +634,8 @@ def test_full_13_domain_fixture_holdout_invariance_and_zero_warnings(tmp_path: P
     assert suite.verify_lake_suite_snapshot(res_clean) is True
     assert res_clean["domains_with_real_disk_data_count"] == 13
     assert res_clean["domains_covered_count"] == 13
-    assert res_clean["projected_evga_utilization_pct"] == "100.00"
+    # Wave 57: fixture builds 13 Wave-50 domains + 1 baseline (archive/futures_um) = 14/20 = 70.00% (never tautological 100%)
+    assert res_clean["projected_evga_utilization_pct"] == "70.00"
     assert res_clean["causal_proofs_summary"]["all_passed"] is True
 
     # Locked holdout poison (> 2024-12-31) MUST leave pre-holdout book hashes bit-identical!

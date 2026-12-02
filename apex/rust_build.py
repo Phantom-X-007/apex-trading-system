@@ -23,7 +23,7 @@ from typing import Callable, Dict, List, Optional
 ROOT = Path(__file__).resolve().parent.parent
 CRATE = ROOT / "rust" / "apex-core"
 REPORT = ROOT / "reports" / "rust_build.json"
-MIN_RUST = (1, 80)                     # rust/apex-core/Cargo.toml rust-version
+MIN_RUST = (1, 88)                     # rust/apex-core/Cargo.toml rust-version
 STEP_TIMEOUT_S = 1800                  # the first build downloads and compiles every dependency
 VC_COMPONENT = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
 MSVC_HELP = ("The Microsoft C++ build tools are missing, and Rust needs their linker on Windows. Install \"Build Tools for Visual "

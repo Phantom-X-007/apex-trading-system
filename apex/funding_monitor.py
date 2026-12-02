@@ -10,8 +10,12 @@ Pure, read-only, deterministic module (zero I/O side effects, zero keys, zero or
 """
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+import json
+from pathlib import Path
+import sys
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -110,3 +114,96 @@ def status_lines(expected_daily: pd.Series, realized_daily: pd.Series, cfg: Fund
     line = f"Funding capture ({rep['days']}d): realized {rep['realized_bp']:+.1f} bp vs model {rep['expected_bp']:+.1f} bp (ratio {cap_txt})"
     bad = [rep["alert"]] if rep["alert"] else []
     return [line], bad
+
+
+def _load_daily_series_pair(
+    input_path: Optional[Path],
+    expected_path: Optional[Path],
+    realized_path: Optional[Path],
+) -> Tuple[pd.Series, pd.Series]:
+    """Load `(expected_daily, realized_daily)` from CSV, JSON, or Parquet fail-closed."""
+    def _read_table(path: Path) -> pd.DataFrame:
+        if not path.is_file():
+            raise FileNotFoundError(f"funding monitor input not found: {path}")
+        suf = path.suffix.lower()
+        if suf == ".json":
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if "expected" in raw and "realized" in raw:
+                    return pd.DataFrame({"expected": raw["expected"], "realized": raw["realized"]})
+                if "rows" in raw and isinstance(raw["rows"], list):
+                    return pd.DataFrame(raw["rows"])
+            if isinstance(raw, list):
+                return pd.DataFrame(raw)
+            raise ValueError(f"unsupported JSON structure in {path}")
+        if suf == ".parquet":
+            return pd.read_parquet(path)
+        return pd.read_csv(path)
+
+    def _pick_col(df: pd.DataFrame, candidates: Sequence[str], label: str) -> pd.Series:
+        for col in candidates:
+            if col in df.columns:
+                return pd.to_numeric(df[col], errors="coerce")
+        raise ValueError(f"missing required {label} column (expected one of {list(candidates)})")
+
+    if input_path is not None:
+        df = _read_table(input_path)
+        exp = _pick_col(df, ("expected", "expected_daily", "exp", "model_expected"), "expected")
+        real = _pick_col(df, ("realized", "realized_daily", "real", "captured"), "realized")
+        return exp, real
+    if expected_path is not None and realized_path is not None:
+        edf = _read_table(expected_path)
+        rdf = _read_table(realized_path)
+        exp = _pick_col(edf, ("expected", "expected_daily", "exp", "rate", "funding"), "expected")
+        real = _pick_col(rdf, ("realized", "realized_daily", "real", "rate", "funding"), "realized")
+        return exp, real
+    raise FileNotFoundError("no funding monitor input supplied (pass --input <file> or --expected + --realized)")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Fail-closed CLI printing `status_lines()` and exiting nonzero on missing inputs or shortfall breach."""
+    parser = argparse.ArgumentParser(
+        prog="python -m apex.funding_monitor",
+        description="Weekly funding-capture vs model-expected decay monitor (fail-closed).",
+    )
+    parser.add_argument("--input", type=Path, default=None, help="CSV/JSON/Parquet with expected and realized columns.")
+    parser.add_argument("--expected", type=Path, default=None, help="CSV/JSON/Parquet with expected daily funding.")
+    parser.add_argument("--realized", type=Path, default=None, help="CSV/JSON/Parquet with realized daily funding.")
+    parser.add_argument("--window-days", type=int, default=FundingMonitorConfig.window_days)
+    parser.add_argument("--min-obs-days", type=int, default=FundingMonitorConfig.min_obs_days)
+    parser.add_argument("--capture-ratio-warn", type=float, default=FundingMonitorConfig.capture_ratio_warn)
+    parser.add_argument("--min-expected-bp-week", type=float, default=FundingMonitorConfig.min_expected_bp_week)
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report.")
+    args = parser.parse_args(argv)
+
+    cfg = FundingMonitorConfig(
+        window_days=int(args.window_days),
+        min_obs_days=int(args.min_obs_days),
+        capture_ratio_warn=float(args.capture_ratio_warn),
+        min_expected_bp_week=float(args.min_expected_bp_week),
+    )
+
+    try:
+        exp_s, real_s = _load_daily_series_pair(args.input, args.expected, args.realized)
+    except Exception as exc:
+        msg = f"FUNDING_MONITOR_FAIL_CLOSED: {exc}"
+        if args.as_json:
+            print(json.dumps({"status": "missing_input", "ok": False, "error": msg}, allow_nan=False))
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+
+    rep = evaluate_funding_capture(exp_s, real_s, cfg)
+    lines, problems = status_lines(exp_s, real_s, cfg)
+    if args.as_json:
+        print(json.dumps({**rep, "ok": rep["status"] == "ok", "lines": lines, "problems": problems}, allow_nan=False))
+    else:
+        for ln in lines:
+            print(ln)
+        for prob in problems:
+            print(f"ALERT: {prob}", file=sys.stderr)
+    return 0 if rep["status"] == "ok" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

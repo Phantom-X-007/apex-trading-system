@@ -200,6 +200,12 @@ def _ensure_bool(value: Any, name: str) -> bool:
     return value
 
 
+def _ensure_optional_bool(value: Any, name: str) -> Optional[bool]:
+    if value is None:
+        return None
+    return _ensure_bool(value, name)
+
+
 def _ensure_finite_sequence(values: Sequence[Any], name: str, min_len: int = 1) -> Tuple[float, ...]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
         raise ValueError(f"{name} must be a sequence of finite numbers")
@@ -343,14 +349,14 @@ class StrategyBenchmarkInput:
     cost_multipliers: Tuple[float, ...] = DEFAULT_COST_MULTIPLIERS
     target_sharpe_breakeven: float = DEFAULT_TARGET_SHARPE_BREAKEVEN
 
-    # Pillar 1: Causal Integrity
-    lookahead_shuffle_passed: bool = True
-    future_perturbation_passed: bool = True
-    arrival_latency_modeled: bool = True
+    # Pillar 1: Causal Integrity (None = unprovided -> CONDITIONAL / UNVERIFIED_ATTESTATION)
+    lookahead_shuffle_passed: Optional[bool] = None
+    future_perturbation_passed: Optional[bool] = None
+    arrival_latency_modeled: Optional[bool] = None
     day_late_sharpe: Optional[float] = None
 
     # Pillar 2: Execution Realism
-    no_mid_fills_verified: bool = True
+    no_mid_fills_verified: Optional[bool] = None
 
     # Pillar 5: 7-Crisis Shock Survival (positive fractional loss in [0.0, 1.0] per canonical crisis)
     crisis_drawdowns: Mapping[str, float] = field(default_factory=dict)
@@ -365,32 +371,32 @@ class StrategyBenchmarkInput:
     # Pillar 7: DSR & PBO Discipline
     n_trials: int = DEFAULT_FIRM_TRIALS
     firm_sr_sd: float = DEFAULT_FIRM_SR_SD
-    pbo: float = 0.15
-    purged_cv_embargo_verified: bool = True
+    pbo: Optional[float] = None
+    purged_cv_embargo_verified: Optional[bool] = None
     holdout_sharpe: Optional[float] = None
     trade_count: int = 200
 
     # Pillar 8: OMS Kill-Switch & Reconciliation Safety
-    live_order_path_verified: bool = True
-    idempotent_cloid_verified: bool = True
-    reconciliation_verified: bool = True
-    kill_switch_verified: bool = True
-    reductions_never_blocked: bool = True
-    paper_live_separation_verified: bool = True
+    live_order_path_verified: Optional[bool] = None
+    idempotent_cloid_verified: Optional[bool] = None
+    reconciliation_verified: Optional[bool] = None
+    kill_switch_verified: Optional[bool] = None
+    reductions_never_blocked: Optional[bool] = None
+    paper_live_separation_verified: Optional[bool] = None
 
     # Pillar 9: Data Freshness / Fail-Closed Discipline
     data_age_hours: float = 1.0
     max_data_age_hours: float = 48.0
     clock_skew_seconds: float = 0.2
     max_clock_skew_seconds: float = 5.0
-    nan_inf_guard_verified: bool = True
-    closed_bar_only_verified: bool = True
-    schema_hash_verified: bool = True
+    nan_inf_guard_verified: Optional[bool] = None
+    closed_bar_only_verified: Optional[bool] = None
+    schema_hash_verified: Optional[bool] = None
 
     # Pillar 10: Cryptographic Auditability
-    hash_chain_ledger_verified: bool = True
-    deterministic_replay_verified: bool = True
-    registry_trial_logged: bool = True
+    hash_chain_ledger_verified: Optional[bool] = None
+    deterministic_replay_verified: Optional[bool] = None
+    registry_trial_logged: Optional[bool] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.strategy_id, str) or not self.strategy_id.strip():
@@ -457,7 +463,7 @@ class StrategyBenchmarkInput:
             "deterministic_replay_verified",
             "registry_trial_logged",
         ):
-            object.__setattr__(self, bool_field, _ensure_bool(getattr(self, bool_field), bool_field))
+            object.__setattr__(self, bool_field, _ensure_optional_bool(getattr(self, bool_field), bool_field))
 
         if self.day_late_sharpe is not None:
             object.__setattr__(self, "day_late_sharpe", _ensure_finite_float(self.day_late_sharpe, "day_late_sharpe"))
@@ -508,7 +514,8 @@ class StrategyBenchmarkInput:
 
         object.__setattr__(self, "n_trials", _ensure_positive_int(self.n_trials, "n_trials"))
         object.__setattr__(self, "firm_sr_sd", _ensure_non_negative_float(self.firm_sr_sd, "firm_sr_sd"))
-        object.__setattr__(self, "pbo", _ensure_unit_interval(self.pbo, "pbo"))
+        if self.pbo is not None:
+            object.__setattr__(self, "pbo", _ensure_unit_interval(self.pbo, "pbo"))
         object.__setattr__(self, "trade_count", _ensure_non_negative_int(self.trade_count, "trade_count"))
 
         object.__setattr__(self, "data_age_hours", _ensure_non_negative_float(self.data_age_hours, "data_age_hours"))
@@ -746,7 +753,7 @@ class CertificationReport:
     psr: float
     dsr: float
     expected_max_sharpe_ann: float
-    pbo: float
+    pbo: Optional[float]
     effective_num_bets: float
     max_pairwise_corr: float
     capacity_curve: Tuple[CapacityPoint, ...]
@@ -780,7 +787,7 @@ class CertificationReport:
                 "psr": _clean_round(self.psr, 6),
                 "dsr": _clean_round(self.dsr, 6),
                 "expected_max_sharpe_ann": _clean_round(self.expected_max_sharpe_ann, 6),
-                "pbo": _clean_round(self.pbo, 6),
+                "pbo": None if self.pbo is None else _clean_round(self.pbo, 6),
                 "effective_num_bets": _clean_round(self.effective_num_bets, 6),
                 "max_pairwise_corr": _clean_round(self.max_pairwise_corr, 6),
                 "capacity_curve": [pt.to_dict() for pt in self.capacity_curve],
@@ -1629,23 +1636,41 @@ def certify_strategy_or_stack(
     # ---- Pillar 1: Causal Integrity (12%) ----
     p1_findings: List[str] = []
     p1_hard_fail = False
-    if not inp.lookahead_shuffle_passed:
+    p1_cond_cap = False
+    if inp.lookahead_shuffle_passed is False:
         p1_hard_fail = True
         msg = "Lookahead label-shuffling test FAILED (GROUND_TRUTH.md §6.5 mandatory gate)"
         p1_findings.append(msg)
         hard_fail_reasons.append(msg)
-    if not inp.future_perturbation_passed:
+    elif inp.lookahead_shuffle_passed is None:
+        p1_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: lookahead_shuffle_passed not provided"
+        p1_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+
+    if inp.future_perturbation_passed is False:
         p1_hard_fail = True
         msg = "Future-perturbation causal invariance test FAILED (GROUND_TRUTH.md §0.2)"
         p1_findings.append(msg)
         hard_fail_reasons.append(msg)
+    elif inp.future_perturbation_passed is None:
+        p1_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: future_perturbation_passed not provided"
+        p1_findings.append(msg)
+        conditional_cap_reasons.append(msg)
 
     if p1_hard_fail:
         p1_score = 0.0
     else:
         p1_score = 70.0
-        if inp.arrival_latency_modeled:
+        if inp.arrival_latency_modeled is True:
             p1_score += 15.0
+        elif inp.arrival_latency_modeled is None:
+            p1_cond_cap = True
+            msg = "UNVERIFIED_ATTESTATION: arrival_latency_modeled not provided"
+            p1_findings.append(msg)
+            conditional_cap_reasons.append(msg)
+            p1_score += 7.5
         else:
             p1_findings.append("Data arrival latency not explicitly modeled (GROUND_TRUTH.md §6.1)")
             warnings.append("Arrival latency unmodeled")
@@ -1657,11 +1682,14 @@ def certify_strategy_or_stack(
         else:
             p1_score += 7.5
             p1_findings.append("1-day-late Sharpe not supplied (partial credit applied)")
+        if p1_cond_cap:
+            p1_score = min(max(p1_score, 55.0), 65.0)
 
     p1 = _build_pillar(
         "causal_integrity",
         p1_score,
         hard_fail=p1_hard_fail,
+        conditional_cap=p1_cond_cap,
         metrics={
             "lookahead_shuffle_passed": inp.lookahead_shuffle_passed,
             "future_perturbation_passed": inp.future_perturbation_passed,
@@ -1685,9 +1713,14 @@ def certify_strategy_or_stack(
         p2_findings.append(msg)
         hard_fail_reasons.append(msg)
 
-    if not inp.no_mid_fills_verified:
+    if inp.no_mid_fills_verified is False:
         p2_cond_cap = True
         msg = "Execution realism gap: no-mid-fills invariant unverified (GROUND_TRUTH.md §6.2)"
+        p2_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+    elif inp.no_mid_fills_verified is None:
+        p2_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: no_mid_fills_verified not provided"
         p2_findings.append(msg)
         conditional_cap_reasons.append(msg)
 
@@ -1703,8 +1736,10 @@ def certify_strategy_or_stack(
     )
     if p2_hard_fail:
         p2_score = min(p2_score, 20.0)
-    if not inp.no_mid_fills_verified:
+    if inp.no_mid_fills_verified is False:
         p2_score = min(p2_score, 25.0)
+    elif inp.no_mid_fills_verified is None and not p2_hard_fail:
+        p2_score = min(p2_score, 65.0)
 
     p2 = _build_pillar(
         "execution_cost_resilience",
@@ -1935,12 +1970,30 @@ def certify_strategy_or_stack(
         _linear_scale(dsr_val, 0.0, 0.90, 0.0, 30.0)
         + _linear_scale(dsr_val, 0.90, 0.95, 0.0, 5.0)
     )
-    pbo_pts = (
-        _linear_scale(inp.pbo, 0.60, 0.25, 0.0, 24.0)
-        + _linear_scale(inp.pbo, 0.25, 0.10, 0.0, 6.0)
-    )
-    cv_pts = 15.0 if inp.purged_cv_embargo_verified else 0.0
-    if not inp.purged_cv_embargo_verified:
+    p7_unverified = False
+    if inp.pbo is None:
+        pbo_pts = 15.0
+        p7_cond_cap = True
+        p7_unverified = True
+        msg = "UNVERIFIED_ATTESTATION: pbo not provided"
+        p7_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+    else:
+        pbo_pts = (
+            _linear_scale(inp.pbo, 0.60, 0.25, 0.0, 24.0)
+            + _linear_scale(inp.pbo, 0.25, 0.10, 0.0, 6.0)
+        )
+    if inp.purged_cv_embargo_verified is True:
+        cv_pts = 15.0
+    elif inp.purged_cv_embargo_verified is None:
+        cv_pts = 7.5
+        p7_cond_cap = True
+        p7_unverified = True
+        msg = "UNVERIFIED_ATTESTATION: purged_cv_embargo_verified not provided"
+        p7_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+    else:
+        cv_pts = 0.0
         p7_findings.append("Purged K-fold CV with embargo not verified (GROUND_TRUTH.md §6.3)")
 
     if inp.holdout_sharpe is not None:
@@ -1962,11 +2015,13 @@ def certify_strategy_or_stack(
         unproven_reasons: List[str] = []
         if dsr_val < 0.90:
             unproven_reasons.append(f"DSR={dsr_val:.3f} < 0.90")
-        if inp.pbo > 0.25:
+        if inp.pbo is None:
+            unproven_reasons.append("PBO unverified")
+        elif inp.pbo > 0.25:
             unproven_reasons.append(f"PBO={inp.pbo:.3f} > 0.25")
         if stress_2x.net_sharpe < 1.0:
             unproven_reasons.append(f"2x-cost Sharpe={stress_2x.net_sharpe:.3f} < 1.0")
-        if not inp.purged_cv_embargo_verified:
+        if inp.purged_cv_embargo_verified is not True:
             unproven_reasons.append("purged CV unverified")
         if inp.holdout_sharpe is None or inp.holdout_sharpe < 0.50:
             unproven_reasons.append("holdout Sharpe unverified or < 0.50")
@@ -1980,18 +2035,21 @@ def certify_strategy_or_stack(
                 f"without full anti-overfit proof: {detail})"
             )
             p7_findings.append(msg)
-            if dsr_val < 0.50 or inp.pbo > 0.50:
+            if dsr_val < 0.50 or (inp.pbo is not None and inp.pbo > 0.50):
                 p7_hard_fail = True
                 hard_fail_reasons.append(msg)
             else:
                 p7_cond_cap = True
                 conditional_cap_reasons.append(msg)
 
-    if not p7_hard_fail and (dsr_val < 0.50 or inp.pbo > 0.50):
+    if not p7_hard_fail and (dsr_val < 0.50 or (inp.pbo is not None and inp.pbo > 0.50)):
         p7_cond_cap = True
-        msg = f"Statistical overfit risk: DSR={dsr_val:.3f} (N={inp.n_trials}), PBO={inp.pbo:.3f}"
+        pbo_lbl = "unverified" if inp.pbo is None else f"{inp.pbo:.3f}"
+        msg = f"Statistical overfit risk: DSR={dsr_val:.3f} (N={inp.n_trials}), PBO={pbo_lbl}"
         p7_findings.append(msg)
         conditional_cap_reasons.append(msg)
+    elif p7_unverified and not p7_hard_fail and not high_sharpe_skepticism:
+        p7_score = min(max(p7_score, 55.0), 68.0)
 
     p7 = _build_pillar(
         "dsr_pbo_discipline",
@@ -2016,48 +2074,87 @@ def certify_strategy_or_stack(
     # ---- Pillar 8: OMS Kill-Switch & Reconciliation Safety (10%) ----
     p8_findings: List[str] = []
     p8_hard_fail = False
+    p8_cond_cap = False
     if inp.execution_mode != EXECUTION_MODE_GUARD:
         p8_hard_fail = True
         msg = f"Invalid execution_mode {inp.execution_mode!r}: offline certifier requires {EXECUTION_MODE_GUARD!r}"
         p8_findings.append(msg)
         hard_fail_reasons.append(msg)
-    if not inp.live_order_path_verified:
+    if inp.live_order_path_verified is False:
         p8_hard_fail = True
         msg = "Unverified live-order path isolation (GROUND_TRUTH.md §0.1, §4)"
         p8_findings.append(msg)
         hard_fail_reasons.append(msg)
-    if not inp.kill_switch_verified:
+    elif inp.live_order_path_verified is None:
+        p8_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: live_order_path_verified not provided"
+        p8_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+    if inp.kill_switch_verified is False:
         p8_hard_fail = True
         msg = "HALT/FLATTEN kill-switch safety unverified (GROUND_TRUTH.md §4, §6.4)"
         p8_findings.append(msg)
         hard_fail_reasons.append(msg)
-    if not inp.reductions_never_blocked:
+    elif inp.kill_switch_verified is None:
+        p8_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: kill_switch_verified not provided"
+        p8_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+    if inp.reductions_never_blocked is False:
         p8_hard_fail = True
         msg = "Reductions-never-blocked invariant unverified (order_gate.py:6)"
         p8_findings.append(msg)
         hard_fail_reasons.append(msg)
+    elif inp.reductions_never_blocked is None:
+        p8_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: reductions_never_blocked not provided"
+        p8_findings.append(msg)
+        conditional_cap_reasons.append(msg)
 
     if p8_hard_fail:
         p8_score = 0.0
     else:
-        p8_score = (
-            20.0
-            + (20.0 if inp.idempotent_cloid_verified else 0.0)
-            + (20.0 if inp.reconciliation_verified else 0.0)
-            + 20.0
-            + (20.0 if inp.paper_live_separation_verified else 0.0)
-        )
-        if not inp.idempotent_cloid_verified:
+        def _att_pts(v: Optional[bool], full: float, neutral: float) -> float:
+            return full if v is True else (neutral if v is None else 0.0)
+
+        if inp.idempotent_cloid_verified is None:
+            p8_cond_cap = True
+            msg = "UNVERIFIED_ATTESTATION: idempotent_cloid_verified not provided"
+            p8_findings.append(msg)
+            conditional_cap_reasons.append(msg)
+        elif inp.idempotent_cloid_verified is False:
             p8_findings.append("Idempotent client order ID lifecycle unverified")
-        if not inp.reconciliation_verified:
+        if inp.reconciliation_verified is None:
+            p8_cond_cap = True
+            msg = "UNVERIFIED_ATTESTATION: reconciliation_verified not provided"
+            p8_findings.append(msg)
+            conditional_cap_reasons.append(msg)
+        elif inp.reconciliation_verified is False:
             p8_findings.append("Journal-vs-exchange fill reconciliation unverified")
-        if not inp.paper_live_separation_verified:
+        if inp.paper_live_separation_verified is None:
+            p8_cond_cap = True
+            msg = "UNVERIFIED_ATTESTATION: paper_live_separation_verified not provided"
+            p8_findings.append(msg)
+            conditional_cap_reasons.append(msg)
+        elif inp.paper_live_separation_verified is False:
             p8_findings.append("Paper/live account separation unverified")
+
+        p8_score = (
+            _att_pts(inp.live_order_path_verified, 20.0, 12.0)
+            + _att_pts(inp.idempotent_cloid_verified, 20.0, 11.0)
+            + _att_pts(inp.reconciliation_verified, 20.0, 11.0)
+            + _att_pts(inp.kill_switch_verified, 10.0, 6.0)
+            + _att_pts(inp.reductions_never_blocked, 10.0, 6.0)
+            + _att_pts(inp.paper_live_separation_verified, 20.0, 11.0)
+        )
+        if p8_cond_cap:
+            p8_score = min(p8_score, 68.0)
 
     p8 = _build_pillar(
         "oms_kill_switch_safety",
         p8_score,
         hard_fail=p8_hard_fail,
+        conditional_cap=p8_cond_cap,
         metrics={
             "execution_mode": inp.execution_mode,
             "live_order_path_verified": inp.live_order_path_verified,
@@ -2075,11 +2172,26 @@ def certify_strategy_or_stack(
     p9_hard_fail = False
     p9_cond_cap = False
 
-    if not inp.nan_inf_guard_verified:
+    if inp.nan_inf_guard_verified is False:
         p9_hard_fail = True
         msg = "NaN/Inf fail-closed input guard unverified"
         p9_findings.append(msg)
         hard_fail_reasons.append(msg)
+    elif inp.nan_inf_guard_verified is None:
+        p9_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: nan_inf_guard_verified not provided"
+        p9_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+    if inp.closed_bar_only_verified is None:
+        p9_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: closed_bar_only_verified not provided"
+        p9_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+    if inp.schema_hash_verified is None:
+        p9_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: schema_hash_verified not provided"
+        p9_findings.append(msg)
+        conditional_cap_reasons.append(msg)
 
     if inp.data_age_hours > 2.0 * inp.max_data_age_hours:
         p9_hard_fail = True
@@ -2109,12 +2221,14 @@ def certify_strategy_or_stack(
     p9_score = (
         fresh_pts
         + skew_pts
-        + (20.0 if inp.nan_inf_guard_verified else 0.0)
-        + (15.0 if inp.closed_bar_only_verified else 0.0)
-        + (10.0 if inp.schema_hash_verified else 0.0)
+        + (20.0 if inp.nan_inf_guard_verified is True else (10.0 if inp.nan_inf_guard_verified is None else 0.0))
+        + (15.0 if inp.closed_bar_only_verified is True else (7.5 if inp.closed_bar_only_verified is None else 0.0))
+        + (10.0 if inp.schema_hash_verified is True else (5.0 if inp.schema_hash_verified is None else 0.0))
     )
     if p9_hard_fail:
         p9_score = min(p9_score, 20.0)
+    elif p9_cond_cap:
+        p9_score = min(p9_score, 68.0)
 
     p9 = _build_pillar(
         "data_freshness_fail_closed",
@@ -2135,6 +2249,7 @@ def certify_strategy_or_stack(
 
     # ---- Pillar 10: Cryptographic Auditability (8%) ----
     p10_findings: List[str] = []
+    p10_cond_cap = False
     # Runtime RFC-8259 JSON verification check
     rfc8259_strict_ok = True
     try:
@@ -2153,22 +2268,40 @@ def certify_strategy_or_stack(
         hard_fail_reasons.append(msg)
 
     p10_score = (
-        (25.0 if inp.hash_chain_ledger_verified else 0.0)
-        + (25.0 if inp.deterministic_replay_verified else 0.0)
+        (25.0 if inp.hash_chain_ledger_verified is True else (12.5 if inp.hash_chain_ledger_verified is None else 0.0))
+        + (25.0 if inp.deterministic_replay_verified is True else (12.5 if inp.deterministic_replay_verified is None else 0.0))
         + (25.0 if rfc8259_strict_ok else 0.0)
-        + (25.0 if inp.registry_trial_logged else 0.0)
+        + (25.0 if inp.registry_trial_logged is True else (12.5 if inp.registry_trial_logged is None else 0.0))
     )
-    if not inp.hash_chain_ledger_verified:
+    if inp.hash_chain_ledger_verified is None:
+        p10_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: hash_chain_ledger_verified not provided"
+        p10_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+    elif inp.hash_chain_ledger_verified is False:
         p10_findings.append("Append-only hash-chain ledger verification not attested")
-    if not inp.deterministic_replay_verified:
+    if inp.deterministic_replay_verified is None:
+        p10_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: deterministic_replay_verified not provided"
+        p10_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+    elif inp.deterministic_replay_verified is False:
         p10_findings.append("Bit-for-bit deterministic replay not attested")
-    if not inp.registry_trial_logged:
+    if inp.registry_trial_logged is None:
+        p10_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: registry_trial_logged not provided"
+        p10_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+    elif inp.registry_trial_logged is False:
         p10_findings.append("Pre-run HL_EDGE trial registration not attested (GROUND_TRUTH.md §5)")
+    if p10_cond_cap and rfc8259_strict_ok:
+        p10_score = min(p10_score, 68.0)
 
     p10 = _build_pillar(
         "cryptographic_auditability",
         p10_score,
         hard_fail=not rfc8259_strict_ok,
+        conditional_cap=p10_cond_cap,
         metrics={
             "hash_chain_ledger_verified": inp.hash_chain_ledger_verified,
             "deterministic_replay_verified": inp.deterministic_replay_verified,
@@ -2328,6 +2461,25 @@ def _deterministic_preview_returns(
 def _flagship_preview_inputs(as_of_utc: str) -> Tuple[StrategyBenchmarkInput, ...]:
     """Construct honest, transparently simulated offline preview profiles for APEX's 5 flagship stacks."""
     n_bars = 730  # 2 full UTC crypto calendar years
+    preview_attestations: Dict[str, bool] = {
+        "lookahead_shuffle_passed": True,
+        "future_perturbation_passed": True,
+        "arrival_latency_modeled": True,
+        "no_mid_fills_verified": True,
+        "purged_cv_embargo_verified": True,
+        "live_order_path_verified": True,
+        "idempotent_cloid_verified": True,
+        "reconciliation_verified": True,
+        "kill_switch_verified": True,
+        "reductions_never_blocked": True,
+        "paper_live_separation_verified": True,
+        "nan_inf_guard_verified": True,
+        "closed_bar_only_verified": True,
+        "schema_hash_verified": True,
+        "hash_chain_ledger_verified": True,
+        "deterministic_replay_verified": True,
+        "registry_trial_logged": True,
+    }
 
     hl_core_inp = StrategyBenchmarkInput(
         strategy_id="hl_core",
@@ -2360,6 +2512,7 @@ def _flagship_preview_inputs(as_of_utc: str) -> Tuple[StrategyBenchmarkInput, ..
         pbo=0.14,
         holdout_sharpe=1.35,
         trade_count=320,
+        **preview_attestations,
     )
 
     stack_core_inp = StrategyBenchmarkInput(
@@ -2393,6 +2546,7 @@ def _flagship_preview_inputs(as_of_utc: str) -> Tuple[StrategyBenchmarkInput, ..
         pbo=0.17,
         holdout_sharpe=1.42,
         trade_count=480,
+        **preview_attestations,
     )
 
     stack_combo_inp = StrategyBenchmarkInput(
@@ -2426,6 +2580,7 @@ def _flagship_preview_inputs(as_of_utc: str) -> Tuple[StrategyBenchmarkInput, ..
         pbo=0.13,
         holdout_sharpe=1.62,
         trade_count=640,
+        **preview_attestations,
     )
 
     all_weather_inp = StrategyBenchmarkInput(
@@ -2459,6 +2614,7 @@ def _flagship_preview_inputs(as_of_utc: str) -> Tuple[StrategyBenchmarkInput, ..
         pbo=0.11,
         holdout_sharpe=1.88,
         trade_count=890,
+        **preview_attestations,
     )
 
     prime_v3_inp = StrategyBenchmarkInput(
@@ -2492,6 +2648,7 @@ def _flagship_preview_inputs(as_of_utc: str) -> Tuple[StrategyBenchmarkInput, ..
         pbo=0.09,
         holdout_sharpe=2.05,
         trade_count=1120,
+        **preview_attestations,
     )
 
     return (hl_core_inp, stack_core_inp, stack_combo_inp, all_weather_inp, prime_v3_inp)
@@ -2560,7 +2717,7 @@ def build_benchmark_dashboard_payload(as_of_utc: str = "2026-11-22T00:00:00Z") -
             "max_drawdown": _clean_round(report.tail_metrics.max_drawdown, 6),
             "cvar_99": _clean_round(report.tail_metrics.cvar_99, 6),
             "dsr": _clean_round(report.dsr, 6),
-            "pbo": _clean_round(report.pbo, 6),
+            "pbo": None if report.pbo is None else _clean_round(report.pbo, 6),
             "effective_num_bets": _clean_round(report.effective_num_bets, 4),
             "crisis_survival": f"{report.crisis_survival_count}/{report.crisis_total_scenarios}",
         }
