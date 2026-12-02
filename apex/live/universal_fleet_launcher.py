@@ -20,8 +20,11 @@ MODES
                             (Center Book: net internally instead of crossing on a venue, which risks a self-trade).
                             Reduce-only intents skip the proof gate, cap consumption, slippage limit and cross check, but still
                             need (a), (b), (c) and a configured cap: after a halt, reductions belong to the rails' FLATTEN.
-  MT5_GOLD_FX_BRIDGE is LIVE-LOCKED: the owner's standing rule is that MT5 is read-only (Strategy Tester or demo only, never a live
-  account), so arming its env flag never dispatches; it stays evaluated in shadow.
+  No rail is live-locked (LIVE_LOCKED_RAILS is empty): by the owner directive of 2026-12-02 MT5_GOLD_FX_BRIDGE is eligible for real
+  IC Markets money like the other six rails, and like them it dispatches only when the owner arms it (everything ships disarmed).
+  MAINNET ONLY (TESTNET_ALLOWED is False; owner directive 2026-12-02: nothing is testnet apart from PAPER): an intent whose id, strategy
+  id or symbol names a testnet, a state dir with a testnet path component, and a handler that declares targets_testnet or holds a
+  testnet endpoint are all refused.
 
 STATE TRANSITIONS
   per cycle:  sync journal -> EVALUATE (pure: gates, netting, caps) -> for each admitted intent, in deterministic rail/intent order:
@@ -77,6 +80,7 @@ from apex.compact import _try_lock, _unlock
 from apex.fsutil import BAK, write_durable
 
 LIVE_ORDER_CAPABLE = False
+TESTNET_ALLOWED = False            # owner directive 2026-12-02: nothing is testnet apart from PAPER (SHADOW_DRY_RUN here)
 MODULE_ID = "apex.live.universal_fleet_launcher"
 
 VENUE_RAILS: Tuple[str, ...] = (
@@ -94,7 +98,7 @@ FLEET_MODES: Tuple[str, ...] = (MODE_SHADOW_DRY_RUN, MODE_LIVE_OWNER_ARMED)
 MASTER_ARM_ENV = "APEX_UNIVERSAL_FLEET_MASTER_ARMED"
 GLOBAL_HALT_NAME = "GLOBAL_HALT"
 JOURNAL_NAME = "universal_fleet_journal.jsonl"
-LIVE_LOCKED_RAILS: Dict[str, str] = {"MT5_GOLD_FX_BRIDGE": "MT5_READ_ONLY_TESTER_DEMO_ONLY"}
+LIVE_LOCKED_RAILS: Dict[str, str] = {}          # 2026-12-02: all 7 rails eligible once the owner arms them (MT5 unlocked)
 DEFAULT_MAX_SLIPPAGE_BPS = Decimal(50)        # desk.execution.MAX_SLIPPAGE is 0.5 % of mid
 MAX_NOTIONAL_USD = Decimal(10) ** 12
 MAX_JOURNAL_ENTRIES = 20000                   # each append rewrites the file; the owner archives and starts a new chain past this
@@ -117,6 +121,12 @@ _USD_MAX_DP = 8
 _BPS_QUANTUM = Decimal("0.0001")
 _MAX_ABS_EXPONENT = 40
 _LIVE_RISK_STATES = ("DISPATCHED", "DISPATCH_ERROR_UNCONFIRMED")
+# Words that only ever name a test network. "demo" and city / chain names such as "fuji" or "mumbai" are left out for intents on
+# purpose: they can be part of a real market symbol (a weather or election ticker). Endpoints are checked with the full URL list.
+_TESTNET_ID_RE = re.compile(r"(?i)testnet|sandbox|devnet|goerli|sepolia|holesky")
+_TESTNET_URL_RE = re.compile(r"(?i)testnet|sandbox|demo-api|demo\.|staging|goerli|sepolia|devnet|fuji|mumbai|amoy|holesky|hoodi"
+                             r"|//test\.|//api-demo\.")
+_TESTNET_PATH_PARTS = frozenset({"testnet", "sandbox", "devnet"})
 _LINK_REPARSE_TAGS = frozenset(t for t in (getattr(stat, "IO_REPARSE_TAG_SYMLINK", None),
                                            getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)) if t is not None)
 
@@ -200,6 +210,9 @@ class StrategyIntent:
             raise ValueError(f"unknown rail_id {_clean(self.rail_id)}")
         if not isinstance(self.symbol, str) or not _SYMBOL_RE.fullmatch(self.symbol):
             raise ValueError("symbol invalid")
+        for name in ("intent_id", "strategy_id", "symbol"):
+            if _TESTNET_ID_RE.search(getattr(self, name)):
+                raise ValueError(f"{name} targets a testnet: TESTNET_ALLOWED is False")
         if self.side not in ("BUY", "SELL"):
             raise ValueError("side must be BUY or SELL")
         if type(self.proof_gate_passed) is not bool:
@@ -565,6 +578,8 @@ class UniversalFleetLauncher:
                  env: Optional[Mapping[str, str]] = None, clock: Optional[Callable[[], datetime]] = None) -> None:
         if mode not in FLEET_MODES:
             raise ValueError(f"mode must be one of {FLEET_MODES}")
+        if any(part.lower() in _TESTNET_PATH_PARTS for part in Path(state_dir).parts):
+            raise ValueError("state_dir targets a testnet: TESTNET_ALLOWED is False")
         self.state_dir = Path(state_dir)
         self.mode = mode
         self._env: Mapping[str, str] = os.environ if env is None else env
@@ -589,6 +604,12 @@ class UniversalFleetLauncher:
         for name in ("halt", "flatten"):
             if not callable(getattr(handler, name, None)):
                 raise ValueError(f"handler for {rail_id} must provide callable {name}(reason): every rail must be haltable")
+        if getattr(handler, "targets_testnet", False) is not False:
+            raise ValueError(f"handler for {rail_id} targets a testnet: TESTNET_ALLOWED is False")
+        endpoints = getattr(handler, "endpoints", ())
+        if isinstance(endpoints, str) or not isinstance(endpoints, (list, tuple, frozenset, set)) \
+                or any(not isinstance(u, str) or _TESTNET_URL_RE.search(u) for u in endpoints):
+            raise ValueError(f"handler for {rail_id} holds a testnet or unreadable endpoint: TESTNET_ALLOWED is False")
         self._handlers[rail_id] = handler
 
     def master_armed(self) -> bool:
@@ -877,7 +898,7 @@ class UniversalFleetLauncher:
 
 
 __all__ = [
-    "LIVE_ORDER_CAPABLE", "VENUE_RAILS", "MODE_SHADOW_DRY_RUN", "MODE_LIVE_OWNER_ARMED", "MASTER_ARM_ENV", "GLOBAL_HALT_NAME",
+    "LIVE_ORDER_CAPABLE", "TESTNET_ALLOWED", "VENUE_RAILS", "MODE_SHADOW_DRY_RUN", "MODE_LIVE_OWNER_ARMED", "MASTER_ARM_ENV", "GLOBAL_HALT_NAME",
     "JOURNAL_NAME", "LIVE_LOCKED_RAILS", "venue_arm_env", "StrategyIntent", "UniversalFleetLauncher", "FleetJournal",
     "FleetJournalError", "verify_fleet_journal", "probe_flag",
 ]

@@ -406,7 +406,11 @@ def test_mt5_opening_gates_and_hedging_ticket_close(tmp_path):
     write_heartbeat(bridge, mtime_ms=NOW_MS - 60_000)
     assert t.send(mt5_open())["status"] == "BRIDGE_HEARTBEAT_STALE"
     write_heartbeat(bridge, trade_mode="REAL")
-    assert t.send(mt5_open())["status"] == "MT5_OWNER_POLICY_DEMO_ONLY"
+    assert t.require_demo_account is False and t.require_real_account is False      # 2026-12-02: real IC Markets money allowed
+    demo_only = mt5_transport(bridge, require_demo_account=True)
+    assert demo_only.send(mt5_open())["status"] == "MT5_OWNER_POLICY_DEMO_ONLY"
+    write_heartbeat(bridge, trade_mode="CONTEST")
+    assert t.send(mt5_open())["status"] == "MT5_CONTEST_ACCOUNT_REFUSED"            # never, whatever the flags
     write_heartbeat(bridge, margin_mode="NETTING")
     assert t.send(mt5_open())["status"] == "MT5_MARGIN_MODE_MISMATCH"
     write_heartbeat(bridge)
