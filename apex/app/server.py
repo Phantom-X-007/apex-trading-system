@@ -84,6 +84,7 @@ VIEWER_DROP = ("raw", "closed_all", "transfers", "history")
 GM_OWNER_ONLY = ("owner_mainnet_cap_usd", "internal_prop_lab", "live_edge_book", "onchain_mev", "bubblemap_alpha", "wave25_extraction",
                  "max_profit_blueprint", "live_launch_hub")
 _ADDR = re.compile(r"0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")      # an address, not the start of a 64-digit hash
+_ARM_PHRASE = re.compile(r"ARM MAINNET \$[\d,]+(?:\.\d+)?")
 # Wave 42-A: the commercial APEX TERMINAL edition on the wire. A licensed link (a team link whose viewers.json record has role "licensed"
 # or edition "terminal"), or any link asking for the edition (?edition=terminal or X-APEX-Edition: terminal), is answered only these GET
 # routes, each through for_licensed(); a licensed link's POSTs are refused. The edition never touches a POST, and the owner's requests
@@ -142,7 +143,7 @@ def mask_addresses(o):
     if isinstance(o, str):
         return _ADDR.sub(lambda m: m.group(0)[:6] + "…" + m.group(0)[-4:], o)
     if isinstance(o, dict):
-        return {k: mask_addresses(v) for k, v in o.items()}
+        return {(mask_addresses(k) if isinstance(k, str) else k): mask_addresses(v) for k, v in o.items()}
     if isinstance(o, (list, tuple)):
         return [mask_addresses(v) for v in o]
     return o
@@ -311,6 +312,38 @@ def for_viewer(path: str, obj):
         out = _drop_key(out, "history")
     elif path == "/api/apex2":                                 # 2026-11-20 security review: the treasury ledger is the owner's, and
         out.pop("ledger", None)                                # exchange error text in the stops record can carry an address
+    elif path == "/api/mainnet":                               # Wave 57 B3: strip owner-only cap_usd, arm_phrase, HMAC mac, dry_run sizing & journal rows
+        phrase = out.pop("arm_phrase", None)
+        out = _drop_keys(out, frozenset({"cap_usd", "arm_phrase"}))
+        if isinstance(out.get("armed"), dict):
+            out["armed"] = {k: v for k, v in out["armed"].items() if k != "mac"}
+        if isinstance(out.get("dry_run"), dict):
+            out["dry_run"] = {
+                k: v for k, v in out["dry_run"].items()
+                if k in ("ran", "ok", "preview", "status", "orders", "gross", "failed")
+            }
+        if isinstance(out.get("book"), dict):
+            out["book"] = {k: v for k, v in out["book"].items() if k != "journal"}
+        if isinstance(out.get("readiness"), dict) and isinstance(out["readiness"].get("items"), list):
+            items = []
+            for item in out["readiness"]["items"]:
+                if not isinstance(item, dict):
+                    items.append(item)
+                    continue
+                it = dict(item)
+                if it.get("key") in ("armed", "limits", "funds", "within_cap", "dry_run"):
+                    it.pop("todo", None)
+                    it["detail"] = ""
+                else:
+                    for fld in ("detail", "todo"):
+                        val = it.get(fld)
+                        if isinstance(val, str):
+                            if isinstance(phrase, str) and phrase and phrase in val:
+                                val = val.replace(phrase, "[owner-only]")
+                            val = _ARM_PHRASE.sub("[owner-only]", val)
+                            it[fld] = val
+                items.append(it)
+            out["readiness"] = {**out["readiness"], "items": items}
     elif path == "/api/cockpit":                               # Sprint 13: viewer always gets read-only workspace preset posture
         out["role"] = "viewer"
         out["default_workspace"] = "family_office_lp"
@@ -965,12 +998,32 @@ class Handler(BaseHTTPRequestHandler):
     def _host(self) -> str:
         return (self.headers.get("Host") or "").lower()
 
-    def _local(self) -> bool:
+    def _local_host(self) -> bool:
         return self._host() in (f"127.0.0.1:{self.server.port}", f"localhost:{self.server.port}")
+
+    def _proxied_public(self) -> bool:
+        """True when a reverse proxy (Caddy/public TLS edge) forwards an HTTPS or commercial terminal request to loopback."""
+        xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if xfp == "https":
+            return True
+        fwd = self.headers.get("Forwarded") or ""
+        if re.search(r'(?:^|[;,\s])proto="?https"?(?=$|[;,\s])', fwd, re.IGNORECASE):
+            return True
+        if (self.headers.get("X-APEX-Edition") or "").strip().lower() == "terminal":
+            return True
+        xfh = (self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip().lower()
+        if xfh and xfp != "http":
+            host_only = xfh.rsplit(":", 1)[0] if (":" in xfh and not xfh.endswith("]")) else xfh
+            if host_only not in ("", "127.0.0.1", "localhost", "[::1]"):
+                return True
+        return False
+
+    def _local(self) -> bool:
+        return self._local_host() and not self._proxied_public()
 
     def _host_ok(self) -> bool:
         h = self._host()
-        return self._local() or h in R.hosts() or h.removesuffix(":443") in R.hosts()
+        return self._local_host() or h in R.hosts() or h.removesuffix(":443") in R.hosts()
 
     def _role(self, tok: str):
         """'owner', 'viewer', 'licensed' (a team link issued for the APEX TERMINAL licence) or None."""
@@ -988,7 +1041,7 @@ class Handler(BaseHTTPRequestHandler):
         login = re.sub(r"[^\w.@+-]", "?", (self.headers.get("Tailscale-User-Login") or "").strip())[:120]
         if not login:
             return ip
-        return f"{ip} {login}" if (self._host_ok() and not self._local()) else f"{ip} unverified:{login}"
+        return f"{ip} {login}" if (self._host_ok() and not self._local_host()) else f"{ip} unverified:{login}"
 
     def _cookie_token(self) -> str:
         for part in (self.headers.get("Cookie") or "").split(";"):
@@ -1050,7 +1103,10 @@ class Handler(BaseHTTPRequestHandler):
                 # session, which would leave HALT/FLATTEN refused. The owner sees that link's read-only view as the investor preview.
                 C.audit({"action": "viewer_link.owner_session_kept", "ok": True, "client": self._who()})
                 loc = "/v2/" if url.path in ("/v2", "/v2/") else ("/?classic=1" if want_classic else "/")
-                return self._send(303, b"", "text/plain", {"Location": loc + ("&" if "?" in loc else "?") + "preview=investor"})
+                loc += ("&" if "?" in loc else "?") + "preview=investor"
+                if role == "licensed" or self._terminal_edition_requested(q):
+                    loc += "&edition=terminal"
+                return self._send(303, b"", "text/plain", {"Location": loc})
             want_preview = role == "owner" and self._view_as_viewer_requested(q)
             eff_role = "viewer" if want_preview else role
             # Desktop keeps SameSite=Strict; remote phones over Tailscale HTTPS use SameSite=Lax so iOS top-level links from Telegram/Notes/QR keep the session (every API/POST also requires X-APEX-Token).
@@ -1059,21 +1115,25 @@ class Handler(BaseHTTPRequestHandler):
                 loc = "/v2/" if url.path in ("/v2", "/v2/") else ("/?classic=1" if want_classic else "/")
                 if want_preview:
                     loc += ("&preview=investor" if "?" in loc else "?preview=investor")
+                if (q.get("edition") or [""])[0].strip().lower() == "terminal":
+                    loc += ("&edition=terminal" if "?" in loc else "?edition=terminal")
                 return self._send(303, b"", "text/plain", {"Location": loc, "Set-Cookie": cookie})
-            return self._page(t, eff_role, {"Set-Cookie": cookie}, v2=is_v2)   # on a phone: keep the link, so Add to Home Screen saves one that opens
+            ed_lock = "terminal" if (eff_role == "licensed" or self._terminal_edition_requested(q)) else None
+            return self._page(t, eff_role, {"Set-Cookie": cookie}, v2=is_v2, edition_lock=ed_lock)   # on a phone: keep the link, so Add to Home Screen saves one that opens
         tok = self._cookie_token() or self.headers.get("X-APEX-Token", "")
         real_role = self._role(tok)
         authed = real_role is not None
         role = "viewer" if (real_role == "owner" and self._view_as_viewer_requested(q)) else real_role
+        ed_lock = "terminal" if (real_role == "licensed" or self._terminal_edition_requested(q)) else None
         if url.path in ("/", "/index.html"):
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
             want_classic = (q.get("classic") or [""])[0] == "1"
-            return self._page(tok, role, v2=(not want_classic))
+            return self._page(tok, role, v2=(not want_classic), edition_lock=ed_lock)
         if url.path in ("/v2", "/v2/", "/v2/index.html"):      # alias to the same unified APEX Terminal
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
-            return self._page(tok, role, v2=True)
+            return self._page(tok, role, v2=True, edition_lock=ed_lock)
         if url.path.startswith("/v2/"):                      # its script, style and bundled fonts, and nothing else in that folder
             p = (STATIC / "v2" / url.path[len("/v2/"):]).resolve()
             # .woff2 (2026-11-21): the type faces ship with the page (static/v2/fonts), since Inter and JetBrains Mono are not installed on
@@ -1206,7 +1266,13 @@ class Handler(BaseHTTPRequestHandler):
                 sse = _SSEClient(self, topics, terminal=terminal)
                 try:
                     if hrole == "owner":
-                        return ST.serve(sse, role="owner", topics=topics, last_event_id=lei)
+                        return ST.serve(
+                            sse,
+                            still_ok=lambda: self._role(hdr_tok) == "owner",
+                            role="owner",
+                            topics=topics,
+                            last_event_id=lei,
+                        )
                     # Team link, licensed link, or owner previewing: masked by view, ended if the underlying token loses its role
                     return ST.serve(
                         sse,
@@ -1276,7 +1342,7 @@ class Handler(BaseHTTPRequestHandler):
             if prole == "licensed":                          # Wave 42-A: the APEX TERMINAL licence has no execution authority at all
                 C.audit({"action": "licensed.refused", "path": self.path[:200], "ok": False, "error": "licensed edition is read-only", "client": self._who()})
                 return self._json(403, {"ok": False, "error": "licensed edition is read-only"})
-            C.audit({"action": "view_only.refused", "path": self.path, "ok": False, "error": "view-only link", "client": self._who()})
+            C.audit({"action": "view_only.refused", "path": self.path[:200], "ok": False, "error": "view-only link", "client": self._who()})
             return self._json(403, {"ok": False, "error": "This is a view-only link: only the owner can change anything."})
         if (self.headers.get("X-APEX-View-As") or "").strip().lower() == "viewer":
             C.audit({"action": "investor_preview.refused", "path": self.path[:200], "ok": False, "error": "investor preview mode is read-only", "client": self._who()})
@@ -1352,28 +1418,41 @@ class Handler(BaseHTTPRequestHandler):
         C.audit({"action": "viewer.add", **seat, "ok": True, "client": self._who()})
         return self._json(200, {"ok": True, **seat})
 
-    def _page(self, tok: str, role: str, extra: dict = None, v2: bool = False):
+    def _page(self, tok: str, role: str, extra: dict = None, v2: bool = False, edition_lock: str = None):
         name = R.viewer_name(tok) if role != "owner" else "owner"
         shown = "viewer" if role == "licensed" else role     # the page knows owner and viewer only: a licensed link gets the read-only one
+        lock = edition_lock or ("terminal" if role == "licensed" else None)
         folder, prefix = (STATIC / "v2", "/v2/") if v2 else (STATIC, "/static/")
+        base = folder.resolve()
+        esc_ver = html.escape(VERSION, quote=True)
+
+        def _ver_asset(m: re.Match) -> str:
+            attr, rel = m.group(1), m.group(2)
+            p = (folder / rel).resolve()
+            try:
+                ver = str(int(p.stat().st_mtime)) if (base in p.parents and p.is_file()) else esc_ver
+            except OSError:
+                ver = esc_ver
+            return f'{attr}="{prefix}{rel}?v={ver}"'
+
+        page = (folder / "index.html").read_text(encoding="utf-8")
+        page = re.sub(rf'(?<![\w-])(src|href)="{re.escape(prefix)}([^"?#<>]+\.(?:js|css))"', _ver_asset, page)
         page = (
-            (folder / "index.html")
-            .read_text(encoding="utf-8")
+            page
             .replace("{{TOKEN}}", html.escape(tok, quote=True))
-            .replace("{{VERSION}}", html.escape(VERSION, quote=True))
+            .replace("{{VERSION}}", esc_ver)
             .replace("{{ROLE}}", html.escape(shown, quote=True))
             .replace("{{WHO}}", html.escape(name or "team", quote=True))
         )
-        for asset in (
-            "app.js", "app.css", "live.js", "live.css", "chart.js", "depth.js", "terminal.css",
-            "wow_skin.css", "ticker_tape.js", "pro_widgets.js", "cockpit_viz.js", "sim_studio.js", "war_room_viz.js",
-            "admin_console.js", "arsenal_viz.js", "venue_hub.js", "predictions_viz.js", "frontier_viz.js",
-            "intel_workbench.js", "frontier_os.css", "edition_studio.js", "alert_triage.js",
-        ):   # a new version reaches every browser and phone at once
-            try:
-                page = page.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")
-            except OSError:
-                pass
+        if lock:
+            esc_lock = html.escape(lock, quote=True)
+            role_meta = f'<meta name="apex-role" content="{html.escape(shown, quote=True)}">'
+            page = page.replace(
+                role_meta,
+                f'{role_meta}\n<meta name="apex-edition-lock" content="{esc_lock}">',
+                1,
+            )
+            page = page.replace("<body>", f'<body data-edition="{esc_lock}" data-edition-lock="{esc_lock}">', 1)
         return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8", extra)
 
 
