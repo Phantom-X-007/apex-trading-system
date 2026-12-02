@@ -60,6 +60,17 @@ import {
   readMonotonicNs,
   stripSensitiveWorkerEnv,
 } from "../deploy/multichain_route_cache_engine.mjs";
+import {
+  FLEET_KERNELS_CONTRACT,
+  fleetKernelsContract,
+  loadNativeKeeperKernels,
+  mcErc4626PendleQuoteTwin,
+  mcPgaNashTipWeiTwin,
+  nativeKeeperKernelsStatus,
+  quoteKeeperVaultErc4626,
+  resetNativeKeeperKernels,
+  solveKeeperPgaNashTipWei,
+} from "./native_fleet_kernels.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -899,6 +910,7 @@ export async function runKeeperCycle({
     scanConcurrency: "parallel_allSettled",
     ...(pgaAdvisorySummary ? { pgaAdvisory: pgaAdvisorySummary } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
+    nativeFleetKernels: nativeKeeperKernelsStatus(),
   });
 
   // Persist atomic status & rotated redacted events log
@@ -1089,7 +1101,54 @@ export function planKeeperBundleWithNextgenRouter({
   };
 }
 
-export { FOUR_PRIVATE_BUILDERS, verifyRevmPreGate };
+/**
+ * Wave 49 S2-A: Runner-wired vault preview (`mc_erc4626_pendle_quote`) + keeper PGA Tullock-Nash
+ * bid sizer (`mc_pga_nash_tip_wei`), strictly disarmed (`KEEPER_LIVE_ARMED=0`).
+ */
+export function sizeKeeperVaultAndPgaBid({
+  vaultInput = null,
+  grossEvWei,
+  baseGasCostWei,
+  competitorCount = 3n,
+  inclusionProbBps = 10_000n,
+  maxTipShareBps = 5_000n,
+  env = process.env,
+} = {}) {
+  assertKeeperDisarmed(env);
+  const vaultQuote = vaultInput !== null && vaultInput !== undefined ? quoteKeeperVaultErc4626(vaultInput) : null;
+  const pgaBid = solveKeeperPgaNashTipWei(
+    grossEvWei,
+    baseGasCostWei,
+    competitorCount,
+    inclusionProbBps,
+    maxTipShareBps,
+  );
+  return {
+    runnerWired: true,
+    liveArmed: false,
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    broadcastsAttempted: 0,
+    vaultQuote,
+    pgaBid,
+    shouldBid: pgaBid.should_bid === true,
+    recommendedTipWei: pgaBid.tip_wei,
+    netEvWei: pgaBid.net_ev_wei,
+  };
+}
+
+export {
+  FLEET_KERNELS_CONTRACT,
+  FOUR_PRIVATE_BUILDERS,
+  fleetKernelsContract,
+  loadNativeKeeperKernels,
+  mcErc4626PendleQuoteTwin,
+  mcPgaNashTipWeiTwin,
+  nativeKeeperKernelsStatus,
+  quoteKeeperVaultErc4626,
+  resetNativeKeeperKernels,
+  solveKeeperPgaNashTipWei,
+  verifyRevmPreGate,
+};
 
 // -----------------------------------------------------------------------------
 // Wave 27 PR 12: EVM Keeper State-Decode Cache, Selective Invalidation & Monotonic Latency Accelerator

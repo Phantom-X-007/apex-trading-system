@@ -80,12 +80,19 @@ import {
   scanDislocations,
 } from "../../dislocation_scanner.mjs";
 import {
+  DEFAULT_HYPERCORE_PERP_FEE_PPM,
+  FLEET_KERNELS_CONTRACT,
   PGA_ADVISORY_SCHEMA,
   TRACK2_COREWRITER_ATOMIC_STATUS,
   createHyperEvmWsNewHeadsTrigger,
   createSampleRpc,
   evaluateDislocationWithCoreWriterBuffer,
+  evaluateHypercoreEvmArbQuote,
+  loadNativeHypercoreKernel,
   main,
+  mcHypercoreEvmArbQuoteTwin,
+  nativeHypercoreKernelStatus,
+  quoteHypercoreEvmArb,
   readPgaFeeAdvisory,
   validateHyperEvmWsUrl,
 } from "../../hypercore_arb_runner.mjs";
@@ -1004,5 +1011,108 @@ describe("PR #8: HyperEVM WS newHeads trigger, Track 2 BLOCKED_ASYNC_SETTLEMENT 
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Wave 49 S2-A: hypercore_evm_arb native_hypercore_kernel (mc_hypercore_evm_arb_quote)", () => {
+  it("auto-loads fail-closed, models 4.5bp=450ppm exact USD e6 net EV, refuses stale/skew/floats, and verifies startup parity", async () => {
+    const E18 = 10n ** 18n;
+    const baseInput = {
+      size_e18: 1_000n * E18,
+      core_px_e18: 25n * E18 + E18 / 10n,
+      evm_px_e18: 25n * E18,
+      buy_on_evm: true,
+      core_fee_ppm: DEFAULT_HYPERCORE_PERP_FEE_PPM, // 450n = 4.5 bp
+      slippage_bps: 5n,
+      gas_cost_wei: 600_000_000_000_000n,
+      hype_px_e18: 25n * E18,
+      min_profit_usd_e6: 5_000_000n,
+      now_ms: 1_700_000_000_500n,
+      core_quote_ms: 1_700_000_000_400n,
+      evm_quote_ms: 1_700_000_000_300n,
+      hype_px_ms: 1_700_000_000_000n,
+      max_quote_age_ms: 1_000n,
+    };
+    assert.equal(DEFAULT_HYPERCORE_PERP_FEE_PPM, 450n);
+
+    // 1. APEX_NAPI_DISABLE=1 -> NAPI_DISABLED & bit-exact JS twin
+    const dis = await loadNativeHypercoreKernel({ env: { HYPERCORE_ARB_LIVE_ARMED: "0", APEX_NAPI_DISABLE: "1" }, force: true });
+    assert.equal(dis.nativeLoaded, false);
+    assert.equal(dis.reason, "NAPI_DISABLED");
+
+    const jsOut = evaluateHypercoreEvmArbQuote(baseInput, { env: { HYPERCORE_ARB_LIVE_ARMED: "0" } });
+    assert.equal(jsOut.engine, "js_twin");
+    assert.equal(jsOut.runnerWired, true);
+    assert.equal(jsOut.liveBroadcastCapable, false);
+    assert.equal(jsOut.basis_bps, 40n);
+    assert.equal(jsOut.gas_usd_e6, 15_000n);
+    assert.equal(jsOut.profitable, true);
+    assert.ok(jsOut.net_ev_usd_e6 > 5_000_000n);
+
+    // Reverse direction is unprofitable
+    const revOut = quoteHypercoreEvmArb({ ...baseInput, buy_on_evm: false });
+    assert.equal(revOut.profitable, false);
+    assert.ok(revOut.net_ev_usd_e6 < 0n);
+
+    // 2. Stale quote & future clock skew & float refusals
+    assert.throws(() => quoteHypercoreEvmArb({ ...baseInput, hype_px_ms: 1_700_000_000_500n - 1_001n }), RangeError);
+    assert.throws(() => quoteHypercoreEvmArb({ ...baseInput, evm_quote_ms: 1_700_000_000_501n }), RangeError);
+    assert.throws(() => quoteHypercoreEvmArb({ ...baseInput, core_px_e18: 25.1 }), TypeError);
+    assert.throws(() => quoteHypercoreEvmArb({ ...baseInput, now_ms: Date.now() }), TypeError);
+
+    // 3. Fallback reason codes
+    const pre = await loadNativeHypercoreKernel({
+      env: { HYPERCORE_ARB_LIVE_ARMED: "0" },
+      importFn: async () => ({ nativeLoaded: true }),
+      force: true,
+    });
+    assert.equal(pre.reason, "NAPI_API_MISSING");
+
+    const unl = await loadNativeHypercoreKernel({
+      env: { HYPERCORE_ARB_LIVE_ARMED: "0" },
+      importFn: async () => ({ nativeLoaded: false, fleet_kernels_contract: () => null, mc_hypercore_evm_arb_quote: () => {} }),
+      force: true,
+    });
+    assert.equal(unl.reason, "NAPI_NATIVE_UNLOADED");
+
+    const bad = await loadNativeHypercoreKernel({
+      env: { HYPERCORE_ARB_LIVE_ARMED: "0" },
+      importFn: async () => ({
+        nativeLoaded: true,
+        fleet_kernels_contract: () => FLEET_KERNELS_CONTRACT,
+        mc_hypercore_evm_arb_quote: (inp) => ({ ...mcHypercoreEvmArbQuoteTwin(inp), fees_usd_e6: 0n }),
+      }),
+      force: true,
+    });
+    assert.equal(bad.nativeLoaded, false);
+    assert.equal(bad.reason, "NAPI_PARITY_MISMATCH");
+
+    // 4. Verified mock PR-#438 native addon -> nativeLoaded=true, 0 mismatches
+    const good = await loadNativeHypercoreKernel({
+      env: { HYPERCORE_ARB_LIVE_ARMED: "0" },
+      importFn: async () => ({
+        nativeLoaded: true,
+        fleet_kernels_contract: () => FLEET_KERNELS_CONTRACT,
+        mc_hypercore_evm_arb_quote: (inp) => mcHypercoreEvmArbQuoteTwin(inp),
+      }),
+      crossCheck: true,
+      force: true,
+    });
+    assert.equal(good.nativeLoaded, true);
+    assert.equal(good.startupParityVerified, true);
+    const natOut = evaluateHypercoreEvmArbQuote(baseInput, { env: { HYPERCORE_ARB_LIVE_ARMED: "0" } });
+    assert.equal(natOut.engine, "rust_napi");
+    assert.equal(natOut.net_ev_usd_e6, jsOut.net_ev_usd_e6);
+    assert.equal(natOut.fees_usd_e6, jsOut.fees_usd_e6);
+    assert.equal(nativeHypercoreKernelStatus().stats.parityMismatches, 0);
+
+    // 5. Armed refusal
+    await assert.rejects(
+      () => loadNativeHypercoreKernel({ env: { HYPERCORE_ARB_LIVE_ARMED: "1" }, force: true }),
+      (e) => e instanceof SafetyError && e.code === "LIVE_ARMED_REFUSED",
+    );
+
+    // Restore default loader state
+    await loadNativeHypercoreKernel({ env: { HYPERCORE_ARB_LIVE_ARMED: "0" }, force: true });
   });
 });

@@ -65,6 +65,15 @@ import {
   readMonotonicNs,
   stripSensitiveWorkerEnv,
 } from "../deploy/multichain_route_cache_engine.mjs";
+import {
+  FLEET_KERNELS_CONTRACT,
+  fleetKernelsContract,
+  loadNativeFleetKernel,
+  mcErc4626PendleQuoteTwin,
+  nativeFleetStatus,
+  quoteErc4626Pendle,
+  resetNativeFleetKernel,
+} from "./native_fleet_kernel.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REALERT_EVERY_CYCLES = 30;
@@ -175,11 +184,34 @@ export function evaluateOracleRebaseWithLatencyGate(params = {}) {
   };
 }
 
+/**
+ * Wave 49 S2-A: Runner-wired `fleet_kernels/1` (`mc_erc4626_pendle_quote`) evaluator
+ * with fail-closed Rust N-API auto-load and bit-exact BigInt twin fallback.
+ */
+export function evaluateOracleRebaseFleetKernel(input, { env = process.env } = {}) {
+  assertDisarmed(env);
+  const quote = quoteErc4626Pendle(input);
+  return {
+    ...quote,
+    runnerWired: true,
+    liveArmed: false,
+    liveBroadcastCapable: BROADCAST_CAPABLE,
+    broadcastsAttempted: 0,
+  };
+}
+
 export {
+  FLEET_KERNELS_CONTRACT,
   SUPPORTED_WS_REF_PROTOCOLS,
   createLiveRefPriceStreamAdapter,
   evaluatePendlePtYtImpliedYieldSpread,
+  fleetKernelsContract,
+  loadNativeFleetKernel,
   loadVerifiedPendleLiveState,
+  mcErc4626PendleQuoteTwin,
+  nativeFleetStatus,
+  quoteErc4626Pendle,
+  resetNativeFleetKernel,
   validateWsUrl,
   verifyOracleFreshnessAndConfidence,
   verifyOracleRebaseRevmPreGate,
@@ -380,6 +412,7 @@ export async function runCycle(ctx) {
     breaker: brk,
     scanners,
     nextgenPendlePythGate,
+    nativeFleetKernel: nativeFleetStatus(),
     alerts,
     ...(refStream && typeof refStream.stats === "function" ? { refStream: refStream.stats() } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),

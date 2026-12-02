@@ -96,6 +96,17 @@ import {
   readMonotonicNs,
   searchLiquidityAwareRoute,
 } from "../deploy/multichain_route_cache_engine.mjs";
+import {
+  DEFAULT_HYPERCORE_PERP_FEE_PPM,
+  DEFAULT_HYPERCORE_SPOT_FEE_PPM,
+  FLEET_KERNELS_CONTRACT,
+  fleetKernelsContract,
+  loadNativeHypercoreKernel,
+  mcHypercoreEvmArbQuoteTwin,
+  nativeHypercoreKernelStatus,
+  quoteHypercoreEvmArb,
+  resetNativeHypercoreKernel,
+} from "./native_hypercore_kernel.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLL_MS = 1_000;
@@ -641,10 +652,29 @@ export function evaluateDislocationWithCoreWriterBuffer(params = {}) {
   };
 }
 
+/**
+ * Wave 49 S2-A: Runner-wired `fleet_kernels/1` (`mc_hypercore_evm_arb_quote`) two-leg basis pricer
+ * with exact ppm fees (4.5 bp = 450 ppm), exact USD e6 net EV, and stale/clock-skew refusal.
+ */
+export function evaluateHypercoreEvmArbQuote(input, { env = process.env } = {}) {
+  assertDisarmed(env);
+  const quote = quoteHypercoreEvmArb(input);
+  return {
+    ...quote,
+    runnerWired: true,
+    liveArmed: false,
+    liveBroadcastCapable: BROADCAST_CAPABLE,
+    broadcastsAttempted: 0,
+  };
+}
+
 export {
   COREWRITER_SETTLEMENT_MODE,
   COREWRITER_SINGLE_TX_ATOMIC,
   COREWRITER_REPAYS_FLASH,
+  DEFAULT_HYPERCORE_PERP_FEE_PPM,
+  DEFAULT_HYPERCORE_SPOT_FEE_PPM,
+  FLEET_KERNELS_CONTRACT,
   HYPEREVM_SMALL_BLOCK_GAS_CAP,
   MAX_COREWRITER_DELAY_MS,
   DEFAULT_MIN_HYPE_GAS_RESERVE_WEI,
@@ -652,7 +682,13 @@ export {
   DEFAULT_BUFFER_Z_SCALE100,
   computeAdverseMoveBuffer,
   createHyperEvmWsNewHeadsTrigger,
+  fleetKernelsContract,
+  loadNativeHypercoreKernel,
+  mcHypercoreEvmArbQuoteTwin,
+  nativeHypercoreKernelStatus,
   parseWsNewHeadNotification,
+  quoteHypercoreEvmArb,
+  resetNativeHypercoreKernel,
   validateHyperEvmWsUrl,
 };
 
@@ -944,6 +980,7 @@ export async function runCycle({
       rejectedAssets: scan.rejectedAssets,
       rejectedPools: scan.rejectedPools,
     },
+    nativeHypercoreKernel: nativeHypercoreKernelStatus(),
     alerts,
   };
 

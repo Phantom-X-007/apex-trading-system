@@ -35,6 +35,16 @@ import {
   planMultiBuilderPrivateFanout,
   verifyRevmSimulationGate,
 } from "./revm_multibuilder_gate.mjs";
+import {
+  FLEET_KERNELS_CONTRACT,
+  evaluateHiddenEdgePgaGate,
+  fleetKernelsContract,
+  loadNativePgaKernel,
+  mcPgaNashTipWeiTwin,
+  nativePgaKernelStatus,
+  resetNativePgaKernel,
+  solveHiddenEdgePgaTipWei,
+} from "./native_pga_kernel.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REALERT_EVERY_CYCLES = 30;
@@ -583,7 +593,19 @@ export function evaluateHiddenEdgeWithRevmGate(params = {}) {
   };
 }
 
-export { FOUR_PRIVATE_BUILDERS, planMultiBuilderPrivateFanout, verifyRevmSimulationGate };
+export {
+  FLEET_KERNELS_CONTRACT,
+  FOUR_PRIVATE_BUILDERS,
+  evaluateHiddenEdgePgaGate,
+  fleetKernelsContract,
+  loadNativePgaKernel,
+  mcPgaNashTipWeiTwin,
+  nativePgaKernelStatus,
+  planMultiBuilderPrivateFanout,
+  resetNativePgaKernel,
+  solveHiddenEdgePgaTipWei,
+  verifyRevmSimulationGate,
+};
 
 /** One cycle. Returns the status document that was (atomically) written. */
 export async function runCycle(ctx) {
@@ -789,6 +811,7 @@ export async function runCycle(ctx) {
     breaker: brk,
     scanners,
     nextgenRevmMultiBuilder,
+    nativePgaKernel: nativePgaKernelStatus(),
     alerts,
     ...(pgaAdvisorySummary ? { pgaAdvisory: pgaAdvisorySummary } : {}),
     ...(contextCache ? { contextCache: contextCache.stats() } : {}),
