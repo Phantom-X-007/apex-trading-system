@@ -14,8 +14,10 @@ import logging
 import math
 import os
 import pickle
+import re
 import socket
 import sys
+import threading
 from datetime import date, datetime
 from decimal import Decimal as D
 from fractions import Fraction
@@ -104,6 +106,7 @@ class DeribitVenue:
         self.position: Dict[str, Any] = {}
         self.auth_calls = 0
         self.error: Any = None
+        self.token = DRB_TOKEN
 
     def __call__(self, req):
         doc = _body(req)
@@ -114,7 +117,7 @@ class DeribitVenue:
             assert params == {"grant_type": "client_credentials", "client_id": DRB_ID, "client_secret": DRB_SECRET}
             assert "Authorization" not in req.headers
             return 200, T.dumps_exact({"jsonrpc": "2.0", "id": rid, "result": {
-                "access_token": DRB_TOKEN, "refresh_token": DRB_REFRESH, "expires_in": 900, "token_type": "bearer"}})
+                "access_token": self.token, "refresh_token": DRB_REFRESH, "expires_in": 900, "token_type": "bearer"}})
         assert req.headers["Authorization"] == "Bearer " + DRB_TOKEN
         if self.error is not None:
             return 400, T.dumps_exact({"jsonrpc": "2.0", "id": rid, "error": self.error})
@@ -435,7 +438,9 @@ def test_mt5_heartbeat_age_on_this_pc_clock(tmp_path):
     write_heartbeat(bridge, mtime_ms=NOW_MS - 2_500, extra={"password": "hb-not-real"})
     assert t.heartbeat_age_ms() == 2_500 and t.heartbeat_recv_ms() == NOW_MS - 2_500
     assert t.heartbeat() == {"trade_mode": "DEMO", "margin_mode": "HEDGING"}           # secret-looking keys never come back
-    off = T.Mt5BridgeTransport(bridge_dir=bridge, allow_network=True, env={}, clock_ms=lambda: NOW_MS)
+    disarmed = T.Mt5BridgeTransport(bridge_dir=bridge, allow_network=True, env={}, clock_ms=lambda: NOW_MS)
+    assert disarmed.heartbeat_age_ms() == 2_500                        # arming never blocks a read
+    off = T.Mt5BridgeTransport(bridge_dir=bridge, allow_network=False, env=dict(ENV["mt5"]), clock_ms=lambda: NOW_MS)
     assert off.heartbeat_age_ms() is None and off.heartbeat() is None
 
 
@@ -516,6 +521,9 @@ class PolyVenue:
         self.orders: Dict[str, Dict[str, Any]] = {}
         self.posts = 0
         self.post_status = 200
+        self.post_answer: Any = None          # a fixed (status, body) for POST /order, when set
+        self.get_answer: Any = None           # a fixed (status, body) for GET /data/order/..., when set
+        self.cancel_answer: Any = None
 
     def __call__(self, req):
         ts = req.headers["POLY_TIMESTAMP"]
@@ -523,8 +531,14 @@ class PolyVenue:
         want = base64.urlsafe_b64encode(hmac.new(base64.urlsafe_b64decode(POLY_SECRET), msg.encode("utf-8"), hashlib.sha256).digest())
         assert req.headers["POLY_SIGNATURE"] == want.decode() and req.headers["POLY_API_KEY"] == POLY_KEY
         assert req.headers["POLY_PASSPHRASE"] == POLY_PASS and req.headers["POLY_ADDRESS"] == POLY_ADDR
+        if req.method == "GET" and self.get_answer is not None:
+            return self.get_answer
+        if req.method == "DELETE" and self.cancel_answer is not None:
+            return self.cancel_answer
         if req.method == "POST" and req.path == "/order":
             self.posts += 1
+            if self.post_answer is not None:
+                return self.post_answer
             if self.post_status != 200:
                 return self.post_status, '{"error":"invalid order"}'
             body = json.loads(req.body)
@@ -802,51 +816,86 @@ def _all_transports(tmp_path, env_for, allow_network=True, with_client=True):
     http = recorder if with_client else None
     bridge = tmp_path / "bridge"
     out = {
-        "deribit": (T.DeribitV2SignedTransport(client_id=DRB_ID, client_secret=DRB_SECRET, http=http, allow_network=allow_network,
-                                               env=env_for("deribit")), drb_open()),
-        "mt5": (T.Mt5BridgeTransport(bridge_dir=bridge if with_client else None, allow_network=allow_network, env=env_for("mt5"),
-                                     clock_ms=lambda: NOW_MS), mt5_reduce(MT5_CLOID)),
-        "polymarket": (T.PolymarketClobTransport(address=POLY_ADDR, api_key=POLY_KEY, api_secret=POLY_SECRET, api_passphrase=POLY_PASS,
-                                                 markets={PM_MARKET.market_id: PM_MARKET}, http=http, order_signer=pm_signer,
-                                                 index_path=tmp_path / "pm.json", allow_network=allow_network,
-                                                 env=env_for("polymarket")), pm_open()),
-        "kalshi": (T.KalshiRestTransport(key_id=KALSHI_KEY, signer=lambda m: "c2ln", http=http, allow_network=allow_network,
-                                         env=env_for("kalshi")), ks_open()),
+        "deribit": T.DeribitV2SignedTransport(client_id=DRB_ID, client_secret=DRB_SECRET, http=http, allow_network=allow_network,
+                                              env=env_for("deribit")),
+        "mt5": T.Mt5BridgeTransport(bridge_dir=bridge if with_client else None, allow_network=allow_network, env=env_for("mt5"),
+                                    clock_ms=lambda: NOW_MS),
+        "polymarket": T.PolymarketClobTransport(address=POLY_ADDR, api_key=POLY_KEY, api_secret=POLY_SECRET, api_passphrase=POLY_PASS,
+                                                markets={PM_MARKET.market_id: PM_MARKET}, http=http, order_signer=pm_signer,
+                                                index_path=tmp_path / "pm.json", allow_network=allow_network, env=env_for("polymarket")),
+        "kalshi": T.KalshiRestTransport(key_id=KALSHI_KEY, signer=lambda m: "c2ln", http=http, allow_network=allow_network,
+                                        env=env_for("kalshi")),
     }
     return out, calls, bridge
 
 
+def _openings() -> Dict[str, Dict[str, Any]]:
+    return {"deribit": drb_open(), "mt5": mt5_open(), "polymarket": pm_open(), "kalshi": ks_open()}
+
+
+def _reductions() -> Dict[str, Dict[str, Any]]:
+    return {"deribit": drb_open(side="SELL", method="private/sell", type="market", price=None, reduce_only=True, risk_action="FLATTEN",
+                                amount=D("0.1")),
+            "mt5": mt5_reduce(MT5_CLOID),
+            "polymarket": pm_open(reduce_only=True, side="SELL", price=D("0.57"), risk_action="FLATTEN"),
+            "kalshi": ks_open(side="SELL", reduce_only=True, risk_action="FLATTEN")}
+
+
 @pytest.mark.parametrize("env_value", [None, "", "0", "true", "yes", "1 ", " 1", "01", "TRUE"])
 def test_disarmed_unless_flag_is_exactly_one(tmp_path, env_value):
+    """P0-1: arming gates OPENINGS only, after the payload validates. Reductions, lookups, cancels, positions and heartbeats still
+    reach the injected client while disarmed (a risk reduction is never blocked)."""
     def env_for(venue):
         flag = next(iter(ENV[venue]))
         return {} if env_value is None else {flag: env_value}
     transports, calls, bridge = _all_transports(tmp_path, env_for)
-    for name, (t, payload) in transports.items():
-        assert t.armed is False
-        assert t.send(payload) == {"accepted": False, "status": "TRANSPORT_DISARMED", "reasons": ["TRANSPORT_DISARMED"]}, name
-        with pytest.raises(T.TransportBlocked) as e:
-            t.lookup(payload["cloid"])
-        assert _reason(e) == "TRANSPORT_DISARMED"
-    with pytest.raises(T.TransportBlocked):
-        transports["deribit"][0].position("BTC-26MAR27-90000-P")
-    assert transports["mt5"][0].heartbeat_age_ms() is None
-    assert calls == [] and not bridge.exists() and not (tmp_path / "pm.json").exists()
+    for name, t in transports.items():
+        assert t.armed is False and t.block_reason() is None and t.block_reason("lookup") is None
+        assert t.send(_openings()[name]) == {"accepted": False, "status": "TRANSPORT_DISARMED", "reasons": ["TRANSPORT_DISARMED"]}, name
+    assert calls == [] and not (bridge / "inbox").exists() and not (tmp_path / "pm.json").exists()
+    assert transports["deribit"].send(drb_open(price=D("0.0053")))["status"] == "PRICE_OFF_TICK"    # validation comes first
+    assert transports["kalshi"].send(ks_open(side="SELL"))["status"] == "OPENING_MUST_BE_BUY"
+    for name, t in transports.items():                                   # reductions go out
+        before = len(calls)
+        try:
+            ack = t.send(_reductions()[name])
+        except T.TransportError as e:
+            assert not isinstance(e, T.TransportBlocked) and e.reason == "HTTP_500", (name, e.reason)   # reached the client
+            assert len(calls) > before, name
+        else:
+            assert name == "mt5" and ack["accepted"] is True and (bridge / "inbox" / f"{MT5_CLOID}.json").exists()
+    for name, t in transports.items():                                   # and so do reads
+        if name == "mt5":
+            assert t.lookup(MT5_CLOID)["status"] == "queued" and t.block_reason("heartbeat") is None
+            continue
+        with pytest.raises(T.TransportError) as e:
+            t.lookup(_reductions()[name]["cloid"])
+        assert not isinstance(e.value, T.TransportBlocked) and _reason(e) == "HTTP_500", name
+    for call in (lambda: transports["deribit"].position("BTC-26MAR27-90000-P"), lambda: transports["deribit"].cancel(DRB_CLOID),
+                 lambda: transports["kalshi"].cancel(KS_CLOID)):
+        with pytest.raises(T.TransportError) as e:
+            call()
+        assert not isinstance(e.value, T.TransportBlocked) and _reason(e) == "HTTP_500"
+    write_heartbeat(bridge, mtime_ms=NOW_MS - 1_500)
+    assert transports["mt5"].heartbeat_age_ms() == 1_500
 
 
 def test_network_not_allowed_and_no_client_hard_blocks(tmp_path):
     transports, calls, bridge = _all_transports(tmp_path, lambda v: dict(ENV[v]), allow_network=False)
-    for name, (t, payload) in transports.items():
-        assert t.armed is True and t.send(payload)["status"] == "NETWORK_NOT_ALLOWED", name
+    for name, t in transports.items():                                   # the offline gate blocks everything, reductions too
+        assert t.armed is True
+        for payload in (_openings()[name], _reductions()[name]):
+            assert t.send(payload)["status"] == "NETWORK_NOT_ALLOWED", name
         with pytest.raises(T.TransportBlocked):
-            t.lookup(payload["cloid"])
+            t.lookup(_openings()[name]["cloid"])
+    assert transports["mt5"].heartbeat_age_ms() is None
     transports, calls2, bridge2 = _all_transports(tmp_path / "b", lambda v: dict(ENV[v]), with_client=False)
-    for name, (t, payload) in transports.items():
-        assert t.send(payload)["status"] == "NO_CLIENT_INJECTED", name
+    for name, t in transports.items():
+        assert t.send(_reductions()[name])["status"] == "NO_CLIENT_INJECTED", name
     assert calls == calls2 == [] and not bridge.exists() and not bridge2.exists()
     for cls in (T.DeribitV2SignedTransport, T.Mt5BridgeTransport, T.PolymarketClobTransport, T.KalshiRestTransport):
         t = cls()                                                       # the defaults: disarmed, offline, no client
-        assert t.allow_network is False and t.armed is False and t.block_reason() == "TRANSPORT_DISARMED"
+        assert t.allow_network is False and t.armed is False and t.block_reason() == "NETWORK_NOT_ALLOWED"
         with pytest.raises(T.TransportInputError):
             cls(allow_network="yes")
     env = dict(ENV["kalshi"])
@@ -857,6 +906,328 @@ def test_network_not_allowed_and_no_client_hard_blocks(tmp_path):
     assert T.PolymarketClobTransport(address=POLY_ADDR, api_key=POLY_KEY, api_secret=POLY_SECRET, api_passphrase=POLY_PASS,
                                      http=lambda r: (500, ""), index_path=tmp_path / "i.json", allow_network=True,
                                      env=dict(ENV["polymarket"])).block_reason() == "NO_ORDER_SIGNER"
+
+
+# ===================================================================================================== external review of #462: one test a finding
+# (P0-1 is test_disarmed_unless_flag_is_exactly_one and test_network_not_allowed_and_no_client_hard_blocks above.)
+
+def test_p0_2_polymarket_non_404_errors_are_never_not_found(tmp_path):
+    t, venue, _http = pm_transport(tmp_path)
+    assert t.send(pm_open())["accepted"] is True
+    for status, body in ((429, "rate limited"), (403, "<html>forbidden</html>"), (401, ""), (302, ""), (400, '{"error":"x"}')):
+        venue.get_answer = (status, body)
+        with pytest.raises(T.TransportError) as e:                    # an error page is never "the order is not there"
+            t.lookup(PM_CLOID)
+        assert _reason(e) == f"HTTP_{status}"
+        assert t.send(pm_open())["status"] == f"HTTP_{status}" and venue.posts == 1
+    for status in (408, 425, 499, 503):
+        venue.get_answer = (status, "")
+        with pytest.raises(T.TransportError) as e:
+            t.lookup(PM_CLOID)
+        assert _reason(e) == f"HTTP_{status}"
+    venue.get_answer = (404, "")
+    with pytest.raises(T.LookupUnresolved):                            # acknowledged once, now a 404: unresolved
+        t.lookup(PM_CLOID)
+
+
+def test_p0_3_polymarket_acked_order_missing_is_never_resent(tmp_path):
+    t, venue, _http = pm_transport(tmp_path)
+    assert t.send(pm_open())["accepted"] is True
+    venue.orders.clear()                                               # the CLOB no longer shows the acknowledged order
+    assert t.send(pm_open()) == {"accepted": False, "status": "POLY_ACKED_ORDER_NOT_FOUND", "reasons": ["POLY_ACKED_ORDER_NOT_FOUND"]}
+    assert venue.posts == 1
+    with pytest.raises(T.LookupUnresolved):
+        t.lookup(PM_CLOID)
+
+
+@pytest.mark.parametrize("status", [408, 425, 499])
+def test_p0_4_ambiguous_4xx_raise_and_never_mark_rejected(tmp_path, status):
+    t, venue, _http = pm_transport(tmp_path)
+    venue.post_answer = (status, '{"error":"request timeout"}')
+    with pytest.raises(T.TransportError) as e:
+        t.send(pm_open())
+    assert _reason(e) == f"HTTP_{status}"
+    index = json.loads((tmp_path / "pm" / "index.json").read_text(encoding="utf-8"))
+    assert index["entries"][PM_CLOID]["state"] == "INTENT"            # never REJECTED: it may be resting on the book
+    venue.post_answer = None
+    venue.get_answer = (200, "null")
+    assert t.lookup(PM_CLOID) is None and t.send(pm_open())["accepted"] is True     # resolved by the hash, then sent once
+    k = T.KalshiRestTransport(key_id=KALSHI_KEY, signer=lambda m: "c2ln", allow_network=True, env=dict(ENV["kalshi"]),
+                              http=FakeHttp(lambda req: (status, '{"error":{"code":"timeout"}}')))
+    with pytest.raises(T.TransportError) as e:
+        k.send(ks_open())
+    assert _reason(e) == f"HTTP_{status}"
+    d = T.DeribitV2SignedTransport(client_id=DRB_ID, client_secret=DRB_SECRET, allow_network=True, env=dict(ENV["deribit"]),
+                                   http=FakeHttp(lambda req: (status, "")))
+    with pytest.raises(T.TransportError) as e:
+        d.send(drb_open())
+    assert _reason(e) == f"HTTP_{status}"
+
+
+def test_p0_4_polymarket_success_must_be_a_bool_and_consistent(tmp_path):
+    oid = "0x" + "ab" * 32
+    answers = ('{"success":"true","errorMsg":"","orderID":"%s","status":"live"}' % oid,
+               '{"success":true,"errorMsg":"not enough balance","orderID":"%s","status":"live"}' % oid,
+               '{"errorMsg":"","orderID":"%s"}' % oid, '{"success":1,"errorMsg":"","orderID":"%s"}' % oid,
+               '{"success":false,"success":true,"orderID":"%s"}' % oid)
+    for i, answer in enumerate(answers):
+        t, venue, _http = pm_transport(tmp_path / str(i))
+        venue.post_answer = (200, answer)
+        with pytest.raises(T.TransportError) as e:
+            t.send(pm_open())
+        assert _reason(e) in ("POLY_RESPONSE_MALFORMED", "RESPONSE_DUPLICATE_KEY"), answer
+        index = json.loads((tmp_path / str(i) / "pm" / "index.json").read_text(encoding="utf-8"))
+        assert index["entries"][PM_CLOID]["state"] == "INTENT"
+
+
+def test_p1_1_fullmatch_and_control_characters(tmp_path):
+    nl = "\n"
+    for call in (lambda: T._label(PM_CLOID + nl), lambda: T.parse_deribit_instrument_name("BTC-5JUN26-90000-P" + nl),
+                 lambda: T.validate_mt5_comment(MT5_CLOID + nl), lambda: T.mt5_comment(MT5_CLOID + nl),
+                 lambda: T.deribit_instrument_name("BTC" + nl, date(2026, 6, 5), 1, "P"),
+                 lambda: T.PolymarketClobTransport(address=POLY_ADDR + nl),
+                 lambda: T.PolymarketMarket(market_id="m", yes_token_id="1" * 20 + nl, no_token_id="2" * 20),
+                 lambda: T.PolymarketMarket(market_id="m" + nl, yes_token_id="1" * 20, no_token_id="2" * 20),
+                 lambda: T.build_kalshi_order_body(ks_open(market_id="KXHIGHNY" + nl)),
+                 lambda: T.build_kalshi_order_body(ks_open(cloid="apx1" + nl, client_order_id="apx1" + nl)),
+                 lambda: T.build_deribit_order_params(drb_open(cloid=DRB_CLOID + nl, label=DRB_CLOID + nl)),
+                 lambda: T._Secret("abc" + nl + "def", "X"), lambda: T._Secret("abc\x7f", "X"),
+                 lambda: T.DeribitV2SignedTransport(client_secret="s\r\nx"), lambda: T.KalshiRestTransport(key_id="k\nX-Evil: 1"),
+                 lambda: T.PolymarketClobTransport(api_passphrase="p\x00q"),
+                 lambda: T.kalshi_auth_headers(key_id="k\r\nX: 1", timestamp_ms=1, method="GET", path="/x", signer=lambda m: "s")):
+        with pytest.raises(T.TransportInputError):
+            call()
+    http = FakeHttp(lambda req: (201, "{}"))
+    k = T.KalshiRestTransport(key_id=KALSHI_KEY, signer=lambda m: "c2ln\r\nX-Evil: 1", http=http, allow_network=True,
+                              env=dict(ENV["kalshi"]))
+    assert k.send(ks_open())["status"] == "SIGNATURE_INVALID" and http.requests == []
+    with pytest.raises(T.TransportInputError):
+        k.lookup(KS_CLOID + nl)
+    for signer in (lambda o, n: {"signature": "0x" + "1b" * 65, "order_hash": pm_order_hash(o) + nl},
+                   lambda o, n: {"signature": "0x" + "1b" * 65 + nl, "order_hash": pm_order_hash(o)}):
+        t, venue, _http = pm_transport(tmp_path, order_signer=signer)
+        assert t.send(pm_open())["status"] == "ORDER_SIGNATURE_INVALID" and venue.posts == 0
+
+
+def test_p1_2_venue_error_text_scrubbed_before_formatting(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    k = T.KalshiRestTransport(key_id=KALSHI_KEY, signer=lambda m: "c2ln", allow_network=True, env=dict(ENV["kalshi"]),
+                              http=FakeHttp(lambda req: (400, json.dumps({"error": {"code": "bad_key_" + KALSHI_KEY.upper()}}))))
+    ack = k.send(ks_open())
+    assert ack["status"] == "VENUE_REJECTED" and ack["reasons"][0].startswith("VENUE_REJECTED_BAD_KEY_")
+    text = json.dumps(ack) + caplog.text
+    for form in (KALSHI_KEY, KALSHI_KEY.upper(), re.sub(r"[^A-Za-z0-9_]+", "_", KALSHI_KEY).upper(), "W52TWO"):
+        assert form not in text, form
+    t, venue, _http = pm_transport(tmp_path)
+    venue.post_answer = (200, json.dumps({"success": False, "errorMsg": "x" * 190 + POLY_KEY + " / " + POLY_PASS.upper(),
+                                          "orderID": ""}))
+    ack = t.send(pm_open())
+    assert ack["accepted"] is False and ack["error"] == "x" * 190 + "*** / ***"     # scrubbed whole, then cut
+    assert "poly" not in ack["error"].lower() and len(ack["error"]) <= 200
+
+
+def test_p1_3_index_entries_and_duplicate_keys_fail_closed(tmp_path):
+    for raw in ('{"a":1,"a":2}', '{"x":{"b":1,"b":1}}'):
+        with pytest.raises(T.TransportError) as e:
+            T.parse_json_exact(raw)
+        assert _reason(e) == "RESPONSE_DUPLICATE_KEY"
+    t, venue, _http = pm_transport(tmp_path)
+    idx = tmp_path / "pm" / "index.json"
+    idx.parent.mkdir(parents=True)
+    idx.write_text(json.dumps({"schema": T.POLY_INDEX_SCHEMA, "entries": {PM_CLOID: "junk"}}), encoding="utf-8")
+    assert t.send(pm_open())["status"] == "POLY_INDEX_UNREADABLE" and venue.posts == 0     # an entry is never dropped
+    with pytest.raises(T.TransportError) as e:
+        t.lookup(PM_CLOID)
+    assert _reason(e) == "POLY_INDEX_UNREADABLE"
+    (idx.parent / "index.json.bak").write_text(json.dumps({"schema": T.POLY_INDEX_SCHEMA, "entries": {PM_CLOID: {
+        "token_id": "1" * 20, "order_id": None, "state": "INTENT", "ts_ms": 1}}}), encoding="utf-8")
+    with pytest.raises(T.LookupUnresolved):                            # read from the .bak: the INTENT is still there
+        t.lookup(PM_CLOID)
+    assert t.send(pm_open())["status"] == "SEND_UNRESOLVED" and venue.posts == 0
+
+
+def test_p1_3_one_lock_per_path_sends_once_under_threads(tmp_path):
+    venue = PolyVenue()
+    ts = [pm_transport(tmp_path, venue=venue)[0] for _ in range(4)]
+    assert all(t._lock is ts[0]._lock for t in ts)
+    assert T._path_lock(tmp_path / "pm" / ".." / "pm" / "index.json") is ts[0]._lock
+    assert pm_transport(tmp_path / "other")[0]._lock is not ts[0]._lock
+    assert mt5_transport(tmp_path / "bridge")._lock is mt5_transport(tmp_path / "bridge")._lock
+    results: List[Dict[str, Any]] = []
+    barrier = threading.Barrier(8)
+
+    def go(t):
+        barrier.wait()
+        results.append(t.send(pm_open()))
+    threads = [threading.Thread(target=go, args=(ts[i % 4],)) for i in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(20)
+    assert venue.posts == 1 and len(results) == 8
+    assert sum(r["accepted"] is True for r in results) == 1
+    assert {r["status"] for r in results if r["accepted"] is not True} == {"ALREADY_AT_VENUE"}
+
+
+def test_p1_4_deribit_trades_only_its_own_currencies():
+    t, _venue, http = drb_transport(currencies=("BTC",))
+    assert set(t.specs) == {"BTC"} and t.currencies == ("BTC",)
+    eth = drb_open(instrument_name="ETH-26MAR27-3500-P", amount=D("1"))
+    assert t.send(eth)["status"] == "DERIBIT_CURRENCY_NOT_SUPPORTED"
+    for call in (lambda: t.build_order_request(eth), lambda: t.position("ETH-26MAR27-3500-P"),
+                 lambda: t.cancel(DRB_CLOID, currency="ETH")):
+        with pytest.raises(T.TransportInputError) as e:
+            call()
+        assert _reason(e) == "DERIBIT_CURRENCY_NOT_SUPPORTED"
+    assert http.requests == []
+    assert t.lookup(DRB_CLOID) is None
+    assert [_body(r)["params"].get("currency") for r in http.requests if _body(r)["method"] != "public/auth"] == ["BTC"]
+    for kw in ({"currencies": "BTC"}, {"currencies": ("SOL",)}, {"currencies": ()}, {"specs": {"BTC": T.DERIBIT_OPTION_SPECS["ETH"]},
+                                                                                         "currencies": ("BTC",)}):
+        with pytest.raises(T.TransportInputError):
+            T.DeribitV2SignedTransport(**kw)
+
+
+def test_p1_5_mt5_heartbeat_unreadable_or_future_reads_as_stale(tmp_path, monkeypatch):
+    bridge = tmp_path / "bridge"
+    write_heartbeat(bridge, mtime_ms=NOW_MS + 5_000)                   # stamped in the future: clock skew, never fresh
+    t = mt5_transport(bridge)
+    assert t.heartbeat_recv_ms() is None and t.heartbeat_age_ms() is None
+    assert t.send(mt5_open())["status"] == "BRIDGE_HEARTBEAT_CLOCK"
+    write_heartbeat(bridge)
+    real_stat = Path.stat
+
+    def stat(self, *, follow_symlinks=True):
+        if self.name == "heartbeat.json" and follow_symlinks:
+            raise PermissionError("held open by the EA")
+        return real_stat(self, follow_symlinks=follow_symlinks)
+    monkeypatch.setattr(Path, "stat", stat)
+    assert t.heartbeat_recv_ms() is None and t.heartbeat_age_ms() is None
+    assert t.send(mt5_open())["status"] == "BRIDGE_HEARTBEAT_UNREADABLE"
+    assert t.send(mt5_reduce("apx" + "2" * 21))["accepted"] is True     # a reduction never needs the heartbeat
+
+
+def test_p1_6_kalshi_fee_refuses_absurd_contract_counts():
+    for c in (10 ** 25, 10 ** 34, 10 ** 150, 10 ** 1000):             # dec() bounds: |exponent| <= 24, <= 34 digits
+        with pytest.raises(T.TransportInputError):
+            T.kalshi_fee_cents(c, 50)
+        with pytest.raises(T.TransportInputError):
+            T.kalshi_fee(c, "0.50")
+    assert T.kalshi_fee_cents(10 ** 24, 50) == 175 * 10 ** 22
+
+
+def test_p1_7_kalshi_wrong_ticker_cannot_hide_a_live_order():
+    orders: List[Dict[str, Any]] = []
+
+    def venue(req):
+        if req.method == "POST":
+            b = _body(req)
+            if any(o["client_order_id"] == b["client_order_id"] for o in orders):
+                return 409, '{"error":{"code":"order_already_exists"}}'
+            orders.append({"order_id": f"o-{len(orders)}", "client_order_id": b["client_order_id"], "ticker": b["ticker"],
+                           "status": "resting", "fill_count": 0})
+            return 201, json.dumps({"order": orders[-1]})
+        q = dict(kv.split("=", 1) for kv in req.path.split("?", 1)[1].split("&"))
+        return 200, json.dumps({"orders": [o for o in orders if "ticker" not in q or o["ticker"] == q["ticker"]], "cursor": ""})
+    http = FakeHttp(venue)
+    t = T.KalshiRestTransport(key_id=KALSHI_KEY, signer=lambda m: "c2ln", http=http, allow_network=True, env=dict(ENV["kalshi"]),
+                              clock_ms=lambda: NOW_MS)
+    assert t.send(ks_open())["accepted"] is True
+    assert t.send(ks_open(market_id="KXOTHER-26DEC03"))["reasons"] == ["DUPLICATE_CLIENT_ORDER_ID"]   # a bad retry
+    assert t._tickers[KS_CLOID] == "KXHIGHNY-26DEC03-B45.5"           # the first ticker is kept
+    assert t.lookup(KS_CLOID)["order_id"] == "o-0"
+    t._tickers[KS_CLOID] = "KXWRONG"                                   # even a wrong hint falls back to every ticker
+    assert t.lookup(KS_CLOID)["order_id"] == "o-0"
+    gets = [r.path for r in http.requests if r.method == "GET"]
+    assert "ticker=KXWRONG" in gets[-2] and "ticker" not in gets[-1]
+
+
+def test_p2_1_polymarket_order_ids_and_cancel_shape(tmp_path):
+    t, venue, _http = pm_transport(tmp_path)
+    venue.post_answer = (200, json.dumps({"success": True, "errorMsg": "", "orderID": "../../admin", "status": "live"}))
+    with pytest.raises(T.TransportError) as e:
+        t.send(pm_open())
+    assert _reason(e) == "POLY_ORDER_ID_INVALID"
+    c2 = "apx" + "d" * 29
+    t._index_put(c2, {"token_id": "1" * 20, "order_id": "a/b?x=1", "state": "ACKED", "ts_ms": 1})
+    for call in (lambda: t.lookup(c2), lambda: t.cancel(c2)):
+        with pytest.raises(T.TransportError) as e:
+            call()
+        assert _reason(e) == "POLY_ORDER_ID_INVALID"
+    t2, v2, _h2 = pm_transport(tmp_path / "c")
+    oid = t2.send(pm_open())["order_id"]
+    v2.cancel_answer = (200, json.dumps({"canceled": oid, "not_canceled": {}}))     # text, not a list: never a substring test
+    with pytest.raises(T.TransportError) as e:
+        t2.cancel(PM_CLOID)
+    assert _reason(e) == "POLY_RESPONSE_MALFORMED"
+    v2.cancel_answer = (200, json.dumps({"canceled": [oid[:-1]], "not_canceled": {oid: "matched"}}))
+    assert t2.cancel(PM_CLOID)["accepted"] is False
+
+
+def test_p2_2_kalshi_order_records_strict():
+    good = {"order_id": "o-1", "status": "resting", "fill_count": 0}
+    assert T.normalize_kalshi_order(good)["filled_amount"] == D(0)
+    assert T.normalize_kalshi_order({"order_id": "o", "status": "executed", "initial_count": 10, "remaining_count": 4}
+                                    )["filled_amount"] == D(6)
+    for bad in ({**good, "order_id": ""}, {**good, "order_id": None}, {**good, "order_id": "a/b"}, {**good, "status": ""},
+                {**good, "status": "   "}, {**good, "status": None}, {**good, "fill_count": -1}, {**good, "fill_count": 0.5},
+                {"order_id": "o", "status": "resting"}, {"order_id": "o", "status": "x", "initial_count": 1, "remaining_count": 2}):
+        with pytest.raises(T.TransportError) as e:
+            T.normalize_kalshi_order(bad)
+        assert _reason(e) == "KALSHI_ORDER_INVALID", bad
+
+
+def test_p2_3_deribit_ambiguous_errors_and_strict_records():
+    for code in (-32603, 13888, "x"):
+        t, venue, _http = drb_transport()
+        venue.error = {"code": code, "message": "internal"}
+        with pytest.raises(T.TransportError) as e:
+            t.send(drb_open())
+        assert not isinstance(e.value, T.VenueRejected)
+        assert _reason(e) == f"DERIBIT_ERROR_{code if isinstance(code, int) else 'UNKNOWN'}"
+    base = {"order_id": "1", "label": "x", "instrument_name": "BTC-26MAR27-90000-P", "direction": "buy", "order_state": "open",
+            "amount": D("0.3"), "filled_amount": D("0.1"), "price": D("0.0055")}
+    assert T.normalize_deribit_order(base)["filled_amount"] == D("0.1")
+    for bad in ({**base, "order_state": "weird"}, {**base, "price": D("1E+999")}, {**base, "filled_amount": D("-0.1")},
+                {**base, "amount": D("0")}, {**base, "filled_amount": D("0.4")}, {**base, "amount": 0.3}):
+        with pytest.raises(T.TransportError) as e:
+            T.normalize_deribit_order(bad)
+        assert _reason(e) == "DERIBIT_ORDER_INVALID", bad
+    for token in ("   ", "tok\r\nX-Evil: 1", ""):
+        t, venue, _http = drb_transport()
+        venue.token = token
+        with pytest.raises(T.TransportError) as e:
+            t.send(drb_open())
+        assert _reason(e) == "DERIBIT_AUTH_MALFORMED"
+
+
+def test_p2_4_polymarket_secret_strict_base64():
+    for bad in ("not base64!", "abc", "abc+/A==", "====", "YWJj\n", "YW Jj", ""):
+        with pytest.raises(T.TransportInputError) as e:
+            T.PolymarketClobTransport(address=POLY_ADDR, api_key=POLY_KEY, api_secret=bad, api_passphrase=POLY_PASS)
+        assert _reason(e) == "POLY_SECRET_NOT_BASE64", bad
+    assert T.polymarket_secret_key(POLY_SECRET) == b"poly-hmac-secret-w52two-not-real"
+    assert T.PolymarketClobTransport(address=POLY_ADDR, api_key=POLY_KEY, api_secret=POLY_SECRET, api_passphrase=POLY_PASS)
+
+
+def test_p2_5_specs_are_exact_decimals_and_steps_ascend():
+    spec = T.DeribitOptionSpec("BTC", D("0.1"), D("0.1"), D("0.0001"), ((D("0.005"), D("0.0005")), (D("0.05"), D("0.001"))))
+    assert T.deribit_tick_for(D("0.06"), spec) == D("0.001") and T.deribit_tick_for(D("0.01"), spec) == D("0.0005")
+    one = (D("0.1"), D("0.1"), D("0.0001"))
+    for args in (("BTC", *one, ((D("0.05"), D("0.001")), (D("0.005"), D("0.0005")))),      # descending bands
+                 ("BTC", *one, ((D("0.005"), D("0.0005")), (D("0.005"), D("0.001")))),     # one band twice
+                 ("BTC", 0.1, D("0.1"), D("0.0001")), ("BTC", D("0.1"), D("0.1"), D("NaN")),
+                 ("BTC", *one, [(D("0.005"), D("0.0005"))]), ("btc", *one), ("BTC", *one, ((0.005, D("0.0005")),))):
+        with pytest.raises(T.TransportInputError):
+            T.DeribitOptionSpec(*args)
+    for args in (("XAUUSD", 2, 0.01), ("XAUUSD", 2, D("NaN")), ("XAUUSD", True, D("0.01")), ("XAUUSD", 2, D("0.01"), 0.01),
+                 ("XAU USD", 2, D("0.01")), ("XAUUSD", 2, D("0.01"), D("0.01"), D("0.01"), D("Infinity"))):
+        with pytest.raises(T.TransportInputError):
+            T.Mt5SymbolSpec(*args)
+    for kw in ({"min_size": D("NaN")}, {"min_size": 5.0}, {"tick_size": 0.01}, {"min_size": D("Infinity")}, {"fee_rate_bps": True},
+               {"no_token_id": "1" * 20}):
+        with pytest.raises(T.TransportInputError):
+            T.PolymarketMarket(market_id="m", yes_token_id="1" * 20, **{"no_token_id": "2" * 20, **kw})
 
 
 # ===================================================================================================== secrets

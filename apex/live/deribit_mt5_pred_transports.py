@@ -6,19 +6,22 @@ Deribit's position(instrument_name) -> {"net_long_amount": ...} and the MT5 brid
 rules (ticks, steps, names, comment limit, fee) and signs requests the venue's way. No live entry point imports this module, so
 LIVE_ORDER_CAPABLE is False; wiring a transport into a rail is a separate Lane B promotion with owner sign-off.
 
-I/O gate, checked on every call (nothing cached):
-  1. armed: the transport's own env flag is exactly "1" (APEX_DERIBIT_TRANSPORT_ARMED, APEX_MT5_BRIDGE_ARMED,
-     APEX_POLYMARKET_TRANSPORT_ARMED, APEX_KALSHI_TRANSPORT_ARMED; unset by default);
-  2. allow_network=True given to the constructor (default False; a non-bool is refused);
-  3. a client the caller injects: an HTTP callable (Deribit, Polymarket, Kalshi) or a bridge folder / IPC callable (MT5), plus the
-     credentials or signer the venue needs.
-  This module opens no socket and imports no network library: the injected callable is the only way out. A blocked send returns
-  {"accepted": False, "status": <reason>} and touches nothing; a blocked lookup / position raises TransportBlocked, so a rail fails
-  closed (an opening is refused; a reduction goes on to send, which refuses too).
+Gates, checked on every call (nothing cached):
+  1. Any I/O at all needs allow_network=True given to the constructor (default False; a non-bool is refused) AND a client the caller
+     injects (an HTTP callable for Deribit, Polymarket and Kalshi; a bridge folder / IPC callable for MT5) with the credentials or
+     signer the venue needs. Without both nothing is read or sent: send returns {"accepted": False, "status": <reason>}; lookup,
+     position and cancel raise TransportBlocked and the heartbeat readers return None, so a rail fails closed.
+  2. New risk also needs arming: an OPENING (reduce_only False, checked after the payload validates) is refused TRANSPORT_DISARMED
+     unless the transport's own env flag is exactly "1" (APEX_DERIBIT_TRANSPORT_ARMED, APEX_MT5_BRIDGE_ARMED,
+     APEX_POLYMARKET_TRANSPORT_ARMED, APEX_KALSHI_TRANSPORT_ARMED; unset by default). Lookups, cancels, positions, heartbeats and
+     validated reduce-only orders are never blocked by arming: a risk reduction must always be able to go.
+  This module opens no socket and imports no network library: the injected callable is the only way out.
 
 Outcomes. send returns accepted False only when the order certainly did not reach the venue (blocked, invalid, a definite venue
-refusal). Anything ambiguous (the client raised, a 5xx, a malformed answer) raises TransportError, which the rails record as
-SEND_UNKNOWN and resolve by lookup before any retry: lookup first, never resend blind.
+refusal). Anything ambiguous (the client raised, a 5xx, a 408 / 425 / 499, a venue timeout or internal error, a malformed or
+contradictory answer) raises TransportError, which the rails record as SEND_UNKNOWN and resolve by lookup before any retry: lookup
+first, never resend blind. Every text pattern is matched whole (fullmatch: no trailing newline slips through), credentials and
+signatures with control characters are refused, and a JSON answer with a repeated key is refused.
 
 Numbers. Exact Decimal in and out: float and bool are refused, as are NaN / Inf, more than 34 digits and an exponent beyond +-24. Venue
 answers are parsed with parse_float=Decimal, so no float ever exists. Sizes and prices are checked on the venue's own grid. send never
@@ -48,7 +51,9 @@ Venue facts (checked 2026-12-02 against the venues' documentation; CONFIRM = rea
 MT5 bridge contract (the EA side). bridge_dir/inbox/<comment>.json: one command per order, written with fsutil.write_durable (an
 own-named *.tmp first, then an atomic replace, so the EA only ever sees a whole *.json). <comment>.claim beside it is this side's
 exclusive "ever sent" marker. The EA executes a command once (it checks orders, positions and history for the comment), drops an
-opening past expires_ms, verifies digest, and writes bridge_dir/outbox/<comment>.json {"comment", "retcode", "status"?,
+opening past expires_ms, verifies digest, never lets a reduce_only command open or flip a position (it closes at most the named
+ticket's volume, or on a netting account the symbol's opposite position: reductions flow even while disarmed), and writes
+bridge_dir/outbox/<comment>.json {"comment", "retcode", "status"?,
 "volume_filled", "order", "deal", "position_ticket"}. bridge_dir/heartbeat.json is rewritten every second with {"trade_mode":
 "DEMO" | "REAL" | "CONTEST", "margin_mode": "HEDGING" | "NETTING"}; its age is its mtime on this PC's clock, never the server's.
 
@@ -88,9 +93,13 @@ MAX_DIGITS = 34
 MAX_EXPONENT = 24
 REDACTED = "***"
 SIDES = ("BUY", "SELL")
-_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
-_LABEL_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+# Every pattern below is used with fullmatch: an anchored match() would let "$" accept a trailing newline.
+_NUM_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+_LABEL_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+_CURRENCY_RE = re.compile(r"[A-Z]{2,10}")
 _KEY_NOISE_RE = re.compile(r"[\s_-]+")
+# An HTTP answer with one of these statuses may or may not have been acted on: unknown (raise), never a refusal.
+AMBIGUOUS_HTTP_STATUSES = (408, 425, 499)
 # Keys dropped from everything returned, at any depth, compared after lower-casing and removing "-", "_" and spaces, so "POLY_API_KEY",
 # "KALSHI-ACCESS-SIGNATURE", "client_secret" and "refresh_token" are all caught. "owner" is Polymarket's API key echoed in an order.
 _SECRET_KEY_PARTS = ("secret", "passw", "passphrase", "private", "apikey", "accesstoken", "accesskey", "refreshtoken", "sessiontoken",
@@ -131,7 +140,7 @@ def dec(value: Any, name: str = "number") -> Decimal:
         raise TransportInputError(f"{tag}_INVALID")
     if isinstance(value, str):
         text = value.strip()
-        if not _NUM_RE.match(text):
+        if not _NUM_RE.fullmatch(text):
             raise TransportInputError(f"{tag}_INVALID")
         if len(text) > 64:
             raise TransportInputError(f"{tag}_OUT_OF_RANGE")
@@ -146,6 +155,22 @@ def dec(value: Any, name: str = "number") -> Decimal:
     if len(t.digits) > MAX_DIGITS or int(t.exponent) < -MAX_EXPONENT or d.adjusted() > MAX_EXPONENT:
         raise TransportInputError(f"{tag}_OUT_OF_RANGE")
     return d
+
+
+def _exact(v: Any) -> bool:
+    """v is already a Decimal that dec() accepts (finite, bounded): for spec fields, which must never be floats."""
+    if not isinstance(v, Decimal):
+        return False
+    try:
+        dec(v)
+    except TransportInputError:
+        return False
+    return True
+
+
+def _has_ctl(s: str) -> bool:
+    """A control character (header / log injection): below 0x20 or DEL."""
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in s)
 
 
 def plain(d: Decimal) -> str:
@@ -202,8 +227,18 @@ def _refuse_constant(_name: str) -> Any:
     raise TransportError("RESPONSE_NOT_FINITE")
 
 
+def _unique_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:                            # two values for one key: which one the venue meant is unknown
+            raise TransportError("RESPONSE_DUPLICATE_KEY")
+        out[k] = v
+    return out
+
+
 def parse_json_exact(raw: Any) -> Any:
-    """A venue or bridge answer as JSON with every non-integer number a Decimal. NaN / Infinity tokens are refused."""
+    """A venue or bridge answer as JSON with every non-integer number a Decimal. NaN / Infinity tokens and repeated keys are
+    refused."""
     if isinstance(raw, (bytes, bytearray)):
         try:
             text = bytes(raw).decode("utf-8")
@@ -214,7 +249,7 @@ def parse_json_exact(raw: Any) -> Any:
     else:
         raise TransportError("RESPONSE_NOT_TEXT")
     try:
-        return json.loads(text, parse_float=Decimal, parse_constant=_refuse_constant)
+        return json.loads(text, parse_float=Decimal, parse_constant=_refuse_constant, object_pairs_hook=_unique_keys)
     except ValueError:
         raise TransportError("RESPONSE_NOT_JSON") from None
 
@@ -225,8 +260,8 @@ class _Secret:
     __slots__ = ("_value",)
 
     def __init__(self, value: Optional[str], name: str) -> None:
-        if value is not None and (not isinstance(value, str) or not value.strip()):
-            raise TransportInputError(f"{name}_INVALID")
+        if value is not None and (not isinstance(value, str) or not value.strip() or _has_ctl(value)):
+            raise TransportInputError(f"{name}_INVALID")      # a control character could split a header or a log line
         self._value = value
 
     @property
@@ -253,8 +288,10 @@ def is_secret_key(key: Any) -> bool:
 
 
 def scrub(obj: Any, secret_values: Iterable[str] = ()) -> Any:
-    """obj as plain data with every secret-looking key dropped and every known secret value replaced by "***" inside text."""
-    values = tuple(sorted({s for s in secret_values if isinstance(s, str) and len(s) >= 4}, key=len, reverse=True))
+    """obj as plain data with every secret-looking key dropped and every known secret value replaced by "***" inside text, in any
+    letter case (a venue may echo a key upper-cased)."""
+    values = sorted({s for s in secret_values if isinstance(s, str) and len(s) >= 4}, key=len, reverse=True)
+    pattern = re.compile("|".join(re.escape(s) for s in values), re.IGNORECASE) if values else None
 
     def walk(o: Any) -> Any:
         if isinstance(o, Mapping):
@@ -262,9 +299,7 @@ def scrub(obj: Any, secret_values: Iterable[str] = ()) -> Any:
         if isinstance(o, (list, tuple)):
             return [walk(v) for v in o]
         if isinstance(o, str):
-            for s in values:
-                o = o.replace(s, REDACTED)
-            return o
+            return pattern.sub(REDACTED, o) if pattern is not None else o
         if o is None or isinstance(o, (bool, int, Decimal)):
             return o
         return type(o).__name__
@@ -282,7 +317,7 @@ def _mapping(payload: Any) -> Mapping[str, Any]:
 
 
 def _label(cloid: Any) -> str:
-    if not isinstance(cloid, str) or not _LABEL_RE.match(cloid):
+    if not isinstance(cloid, str) or not _LABEL_RE.fullmatch(cloid):
         raise TransportInputError("CLOID_INVALID")
     return cloid
 
@@ -326,6 +361,18 @@ def _read_json_file(p: Path) -> Any:
 
 def _now_ms() -> int:
     return time.time_ns() // 1_000_000
+
+
+# One lock per durable path in this process (Polymarket cloid index, MT5 bridge folder): two transports built on the same path
+# serialise their check-then-write, so neither can send what the other is sending.
+_LOCKS: Dict[Path, Any] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _path_lock(p: Path) -> Any:
+    key = Path(os.path.abspath(p)).resolve()
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(key, threading.RLock())
 
 
 # ===================================================================================================== HTTP plumbing and the I/O gate
@@ -379,7 +426,7 @@ class _GatedTransport:
 
     @property
     def armed(self) -> bool:
-        """The env flag is exactly "1", read on every call: unsetting it disarms the next call."""
+        """The env flag is exactly "1", read on every call: unsetting it disarms the next opening. Gates openings only."""
         env = os.environ if self._env is None else self._env
         try:
             return env.get(self.FLAG_ENV) == "1"
@@ -390,11 +437,15 @@ class _GatedTransport:
         raise NotImplementedError
 
     def block_reason(self, op: str = "send") -> Optional[str]:
-        if not self.armed:
-            return "TRANSPORT_DISARMED"
+        """Why no I/O may happen at all (network not allowed, no client or credentials), or None. Arming is not part of it: it
+        gates openings only (_disarmed_opening), so lookups, cancels, positions, heartbeats and reductions always go."""
         if self.allow_network is not True:
             return "NETWORK_NOT_ALLOWED"
         return self._client_missing(op)
+
+    def _disarmed_opening(self, reduce_only: Any) -> Optional[Dict[str, Any]]:
+        """TRANSPORT_DISARMED for an opening while the flag is not exactly "1"; None for a validated reduction or when armed."""
+        return None if reduce_only is True or self.armed else _refusal("TRANSPORT_DISARMED")
 
     def _require_io(self, op: str) -> None:
         reason = self.block_reason(op)
@@ -431,8 +482,9 @@ DERIBIT_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP",
 DERIBIT_ORDER_STATES = ("open", "filled", "rejected", "cancelled", "untriggered")
 DERIBIT_DEAD_STATES = ("rejected", "cancelled")
 DERIBIT_AUTH_ERRORS = (13004, 13009)        # invalid_credentials, unauthorized: the cached token is dropped
-_DERIBIT_NAME_RE = re.compile(r"^([A-Z]{2,10})-([1-9]|[12][0-9]|3[01])(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)([0-9]{2})"
-                              r"-([1-9][0-9]{0,9})-([CP])$")
+DERIBIT_AMBIGUOUS_ERRORS = (-32603, 13888)  # internal_error, timed_out: the order may exist, so unknown, never a refusal
+_DERIBIT_NAME_RE = re.compile(r"([A-Z]{2,10})-([1-9]|[12][0-9]|3[01])(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)([0-9]{2})"
+                              r"-([1-9][0-9]{0,9})-([CP])")
 
 
 @dataclass(frozen=True)
@@ -444,11 +496,17 @@ class DeribitOptionSpec:
     tick_size_steps: Tuple[Tuple[Decimal, Decimal], ...] = ()   # (above_price, tick_size), ascending
 
     def __post_init__(self) -> None:
-        if self.contract_step <= 0 or self.min_amount < self.contract_step or self.tick_size <= 0:
+        ok = isinstance(self.currency, str) and bool(_CURRENCY_RE.fullmatch(self.currency)) \
+            and all(_exact(v) for v in (self.contract_step, self.min_amount, self.tick_size)) \
+            and isinstance(self.tick_size_steps, tuple) \
+            and all(isinstance(s, tuple) and len(s) == 2 and _exact(s[0]) and _exact(s[1]) for s in self.tick_size_steps)
+        if ok:
+            ok = self.contract_step > 0 and self.min_amount >= self.contract_step and self.tick_size > 0 \
+                and all(above > 0 and tick > 0 and _on_step(tick, self.tick_size) for above, tick in self.tick_size_steps)
+            aboves = [above for above, _tick in self.tick_size_steps]
+            ok = ok and all(b > a for a, b in zip(aboves, aboves[1:]))      # strictly ascending, one tick per band
+        if not ok:
             raise TransportInputError("DERIBIT_SPEC_INVALID")
-        for above, tick in self.tick_size_steps:
-            if above <= 0 or tick <= 0 or not _on_step(tick, self.tick_size):
-                raise TransportInputError("DERIBIT_SPEC_INVALID")
 
 
 DERIBIT_OPTION_SPECS: Dict[str, DeribitOptionSpec] = {
@@ -462,7 +520,7 @@ def deribit_spec_from_instrument(rec: Mapping[str, Any]) -> DeribitOptionSpec:
     if not isinstance(rec, Mapping) or rec.get("kind") != "option":
         raise TransportInputError("DERIBIT_INSTRUMENT_NOT_OPTION")
     cur = rec.get("base_currency")
-    if not isinstance(cur, str) or not re.match(r"^[A-Z]{2,10}$", cur):
+    if not isinstance(cur, str) or not _CURRENCY_RE.fullmatch(cur):
         raise TransportInputError("DERIBIT_INSTRUMENT_CURRENCY_INVALID")
     step = dec(rec.get("min_trade_amount"), "min_trade_amount")
     steps = []
@@ -530,7 +588,7 @@ def round_deribit_option_amount(amount: Any, *, currency: str = "BTC", spec: Opt
 
 def deribit_instrument_name(currency: str, expiry: date, strike: Any, option_type: str) -> str:
     """BTC-5JUN26-90000-P: day without a leading zero, upper-case month, two-digit year, integer strike, C or P."""
-    if not isinstance(currency, str) or not re.match(r"^[A-Z]{2,10}$", currency):
+    if not isinstance(currency, str) or not _CURRENCY_RE.fullmatch(currency):
         raise TransportInputError("CURRENCY_INVALID")
     if not isinstance(expiry, date):
         raise TransportInputError("EXPIRY_INVALID")
@@ -546,7 +604,7 @@ def deribit_instrument_name(currency: str, expiry: date, strike: Any, option_typ
 
 
 def parse_deribit_instrument_name(name: Any) -> Tuple[str, date, Decimal, str]:
-    m = _DERIBIT_NAME_RE.match(name) if isinstance(name, str) else None
+    m = _DERIBIT_NAME_RE.fullmatch(name) if isinstance(name, str) else None
     if not m:
         raise TransportInputError("INSTRUMENT_NAME_INVALID")
     cur, day, mon, yy, strike, kind = m.groups()
@@ -614,15 +672,17 @@ def normalize_deribit_order(o: Any) -> Dict[str, Any]:
         raise TransportError("DERIBIT_ORDER_INVALID")
     state = str(o.get("order_state", "")).strip().lower()
     direction = str(o.get("direction", "")).strip().upper()
-    if not state or direction not in SIDES:
+    if state not in DERIBIT_ORDER_STATES or direction not in SIDES:
         raise TransportError("DERIBIT_ORDER_INVALID")
+    raw_price = o.get("price")                  # a number, or the text "market_price" for a market order
     try:
         amount = dec(o.get("amount"), "amount")
         filled = dec(o.get("filled_amount"), "filled_amount")
+        price = dec(raw_price, "price") if isinstance(raw_price, (int, Decimal)) and not isinstance(raw_price, bool) else None
     except TransportInputError:
         raise TransportError("DERIBIT_ORDER_INVALID") from None
-    raw_price = o.get("price")
-    price = dec(raw_price, "price") if isinstance(raw_price, (int, Decimal)) and not isinstance(raw_price, bool) else None
+    if amount <= 0 or filled < 0 or filled > amount:
+        raise TransportError("DERIBIT_ORDER_INVALID")
     return {"venue": DERIBIT_VENUE, "order_id": str(o.get("order_id", "")), "label": o.get("label"),
             "instrument_name": o.get("instrument_name"), "direction": direction, "side": direction, "order_state": state,
             "status": state, "amount": amount, "filled_amount": filled, "price": price, "reduce_only": o.get("reduce_only") is True,
@@ -666,10 +726,12 @@ class DeribitV2SignedTransport(_GatedTransport):
             raise TransportInputError("BASE_URL_NOT_HTTPS")
         self.base_url = base_url.rstrip("/")
         self._base_path = urlsplit(self.base_url).path
-        self.specs = dict(specs if specs is not None else DERIBIT_OPTION_SPECS)
-        if not currencies or any(c not in self.specs for c in currencies):
+        offered = dict(specs if specs is not None else DERIBIT_OPTION_SPECS)
+        if isinstance(currencies, str) or not currencies or any(not isinstance(c, str) or c not in offered for c in currencies) \
+                or any(not isinstance(offered[c], DeribitOptionSpec) or offered[c].currency != c for c in currencies):
             raise TransportInputError("DERIBIT_CURRENCY_NOT_SUPPORTED")
-        self.currencies = tuple(currencies)
+        self.currencies = tuple(dict.fromkeys(currencies))
+        self.specs = {c: offered[c] for c in self.currencies}      # only what this transport trades: nothing else can be sent
         self._monotonic = monotonic or time.monotonic
         self._token = _Secret(None, "ACCESS_TOKEN")
         self._token_expiry = 0.0
@@ -698,14 +760,16 @@ class DeribitV2SignedTransport(_GatedTransport):
         body = dumps_exact(deribit_rpc(method, params, rid)).encode("utf-8")
         status, doc = _http_call(self._http, HttpRequest("POST", f"{self.base_url}/{method}", f"{self._base_path}/{method}",
                                                          headers, body))
-        if status >= 500:
+        if status >= 500 or status in AMBIGUOUS_HTTP_STATUSES:
             raise TransportError(f"HTTP_{status}")
         err = doc.get("error") if isinstance(doc, Mapping) else None
         if err is not None:
             code = err.get("code") if isinstance(err, Mapping) else None
+            if type(code) is not int or code in DERIBIT_AMBIGUOUS_ERRORS:
+                raise TransportError(f"DERIBIT_ERROR_{code if type(code) is int else 'UNKNOWN'}")   # may have been acted on
             if code in DERIBIT_AUTH_ERRORS:
                 self._token, self._token_expiry = _Secret(None, "ACCESS_TOKEN"), 0.0
-            raise VenueRejected(f"DERIBIT_ERROR_{code if type(code) is int else 'UNKNOWN'}")
+            raise VenueRejected(f"DERIBIT_ERROR_{code}")
         if status >= 300 or not isinstance(doc, Mapping):
             raise TransportError(f"HTTP_{status}" if status >= 300 else "DERIBIT_RESPONSE_MALFORMED")
         if doc.get("id") != rid or "result" not in doc:
@@ -720,7 +784,7 @@ class DeribitV2SignedTransport(_GatedTransport):
                                             "client_secret": self._client_secret.reveal()}, private=False)
             token = res.get("access_token") if isinstance(res, Mapping) else None
             expires = res.get("expires_in") if isinstance(res, Mapping) else None
-            if not isinstance(token, str) or not token or type(expires) is not int or expires <= 0:
+            if not isinstance(token, str) or not token.strip() or _has_ctl(token) or type(expires) is not int or expires <= 0:
                 raise TransportError("DERIBIT_AUTH_MALFORMED")
             self._token = _Secret(token, "ACCESS_TOKEN")
             self._token_expiry = self._monotonic() + max(0, expires - 60)
@@ -735,6 +799,9 @@ class DeribitV2SignedTransport(_GatedTransport):
                 method, params = build_deribit_order_params(payload, self.specs)
             except TransportInputError as e:
                 return _refusal(e.reason)
+            disarmed = self._disarmed_opening(params["reduce_only"])
+            if disarmed:
+                return disarmed
             try:
                 res = self._rpc(method, params)
             except VenueRejected as e:
@@ -769,7 +836,7 @@ class DeribitV2SignedTransport(_GatedTransport):
             self._require_io("cancel")
             label = _label(cloid)
             curs = (currency,) if currency is not None else self.currencies
-            if any(c not in self.specs for c in curs):
+            if any(c not in self.currencies for c in curs):
                 raise TransportInputError("DERIBIT_CURRENCY_NOT_SUPPORTED")
             total = 0
             for cur in curs:
@@ -784,7 +851,8 @@ class DeribitV2SignedTransport(_GatedTransport):
         with self._lock:
             self._require_io("position")
             cur = parse_deribit_instrument_name(instrument_name)[0]
-            _deribit_spec(cur, None, self.specs)
+            if cur not in self.currencies:
+                raise TransportInputError("DERIBIT_CURRENCY_NOT_SUPPORTED")
             res = self._rpc("private/get_position", {"instrument_name": instrument_name})
             return self._clean(parse_deribit_position(res, instrument_name))
 
@@ -797,7 +865,8 @@ MT5_COMMENT_LEN = 24
 MT5_COMMENT_MAX = 31
 MT5_RETCODES = {10008: "placed", 10009: "filled", 10010: "partially_filled"}   # anything else is a refusal of the request
 # The comment is also the bridge file name, so no ":" (an NTFS alternate data stream) and no "." (a second extension).
-_MT5_COMMENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,31}$")
+_MT5_COMMENT_RE = re.compile(r"[A-Za-z0-9_-]{1,31}")
+_MT5_SYMBOL_RE = re.compile(r"[A-Za-z0-9_.#+-]{1,32}")
 
 
 @dataclass(frozen=True)
@@ -810,6 +879,9 @@ class Mt5SymbolSpec:
     max_lot: Decimal = Decimal("10")    # this transport's fat-finger ceiling per opening, below the broker's own
 
     def __post_init__(self) -> None:
+        if not isinstance(self.symbol, str) or not _MT5_SYMBOL_RE.fullmatch(self.symbol) or type(self.digits) is not int \
+                or not 0 <= self.digits <= 10 or not all(_exact(v) for v in (self.point, self.lot_step, self.min_lot, self.max_lot)):
+            raise TransportInputError("MT5_SPEC_INVALID")
         if self.point != Decimal(1).scaleb(-self.digits) or self.lot_step <= 0 or self.min_lot < self.lot_step \
                 or self.max_lot < self.min_lot:
             raise TransportInputError("MT5_SPEC_INVALID")
@@ -831,7 +903,7 @@ def _mt5_spec(symbol: Any, specs: Optional[Mapping[str, Mt5SymbolSpec]]) -> Mt5S
 
 
 def validate_mt5_comment(comment: Any) -> str:
-    if not isinstance(comment, str) or not comment.isascii() or len(comment) > MT5_COMMENT_MAX or not _MT5_COMMENT_RE.match(comment):
+    if not isinstance(comment, str) or not comment.isascii() or len(comment) > MT5_COMMENT_MAX or not _MT5_COMMENT_RE.fullmatch(comment):
         raise TransportInputError("MT5_COMMENT_INVALID")
     return comment
 
@@ -842,7 +914,7 @@ def mt5_comment(cloid: Any) -> str:
     if not isinstance(cloid, str) or not cloid.isascii():
         raise TransportInputError("CLOID_INVALID")
     _label(cloid)
-    if len(cloid) == MT5_COMMENT_LEN and _MT5_COMMENT_RE.match(cloid):
+    if len(cloid) == MT5_COMMENT_LEN and _MT5_COMMENT_RE.fullmatch(cloid):
         return cloid
     return "apx" + hashlib.sha256(cloid.encode("ascii")).hexdigest()[:MT5_COMMENT_LEN - 3]
 
@@ -981,6 +1053,8 @@ class Mt5BridgeTransport(_GatedTransport):
         self.max_heartbeat_age_ms = max_heartbeat_age_ms
         self.open_ttl_ms = open_ttl_ms
         self._clock_ms = clock_ms or _now_ms
+        if self.bridge_dir is not None:
+            self._lock = _path_lock(self.bridge_dir)          # every transport on this bridge folder shares one lock
 
     def _client_missing(self, op: str) -> Optional[str]:
         if self.bridge_dir is None and not callable(self._ipc_send):
@@ -1005,21 +1079,34 @@ class Mt5BridgeTransport(_GatedTransport):
         return p
 
     def _heartbeat_recv_ms(self) -> Optional[int]:
-        p = self._heartbeat_path()
+        p = self._heartbeat_path()                      # a symlink raises SYMLINK_REFUSED here
         try:
             return p.stat().st_mtime_ns // 1_000_000
         except FileNotFoundError:
             return None
+        except OSError:
+            raise TransportError("BRIDGE_HEARTBEAT_UNREADABLE") from None
 
     def heartbeat_recv_ms(self) -> Optional[int]:
-        """When the EA last rewrote heartbeat.json, on this PC's clock (file mtime). None when blocked or missing."""
+        """When the EA last rewrote heartbeat.json, on this PC's clock (file mtime). None (read as stale) when no I/O is allowed, the
+        file is missing or unreadable, or it is stamped more than a second in the future (clock skew is never "fresh"). A symlink
+        raises SYMLINK_REFUSED."""
         with self._lock:
             if self.block_reason("heartbeat"):
                 return None
-            return self._heartbeat_recv_ms()
+            try:
+                recv = self._heartbeat_recv_ms()
+            except TransportError as e:
+                if e.reason == "SYMLINK_REFUSED":
+                    raise
+                return None
+            if recv is not None and recv - self._clock_ms() > 1_000:
+                return None
+            return recv
 
     def heartbeat_age_ms(self) -> Optional[int]:
-        """Milliseconds since the EA's last heartbeat, both ends on this PC's clock. None (read as stale) when blocked or missing."""
+        """Milliseconds since the EA's last heartbeat, both ends on this PC's clock. None (read as stale) whenever
+        heartbeat_recv_ms is None."""
         with self._lock:
             recv = self.heartbeat_recv_ms()
             return None if recv is None else self._clock_ms() - recv
@@ -1066,6 +1153,9 @@ class Mt5BridgeTransport(_GatedTransport):
             except TransportInputError as e:
                 return _refusal(e.reason)
             if not cmd["reduce_only"]:
+                disarmed = self._disarmed_opening(False)
+                if disarmed:
+                    return disarmed
                 gate = self._opening_gate()
                 if gate:
                     return _refusal(gate)
@@ -1145,10 +1235,13 @@ POLY_ZERO_ADDRESS = "0x" + "0" * 40
 POLY_SIGNATURE_TYPES = (0, 1, 2)            # EOA, POLY_PROXY, POLY_GNOSIS_SAFE
 POLY_ORDER_TYPES = ("GTC", "FOK", "FAK")
 POLY_INDEX_SCHEMA = "apex.polymarket.cloid_index.v1"
-_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
-_TOKEN_ID_RE = re.compile(r"^[0-9]{1,80}$")
-_HEX_RE = re.compile(r"^0x[0-9a-fA-F]{2,1024}$")
-_ORDER_HASH_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}")
+_TOKEN_ID_RE = re.compile(r"[0-9]{1,80}")
+_HEX_RE = re.compile(r"0x[0-9a-fA-F]{2,1024}")
+_ORDER_HASH_RE = re.compile(r"0x[0-9a-fA-F]{64}")
+_CONDITION_ID_RE = re.compile(r"0x[0-9a-fA-F]{1,64}")
+_POLY_ORDER_ID_RE = re.compile(r"0x[0-9a-fA-F]{64}|[A-Za-z0-9_-]{1,128}")    # saved to the index and put into a URL path
+_B64URL_RE = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 
 
 @dataclass(frozen=True)
@@ -1166,12 +1259,13 @@ class PolymarketMarket:
     neg_risk: bool = False
 
     def __post_init__(self) -> None:
-        if not _LABEL_RE.match(str(self.market_id)) and not re.match(r"^0x[0-9a-fA-F]{1,64}$", str(self.market_id)):
+        if not isinstance(self.market_id, str) or not (_LABEL_RE.fullmatch(self.market_id) or _CONDITION_ID_RE.fullmatch(self.market_id)):
             raise TransportInputError("POLY_MARKET_ID_INVALID")
-        if not (_TOKEN_ID_RE.match(str(self.yes_token_id)) and _TOKEN_ID_RE.match(str(self.no_token_id))):
+        if not all(isinstance(t, str) and _TOKEN_ID_RE.fullmatch(t) for t in (self.yes_token_id, self.no_token_id)) \
+                or self.yes_token_id == self.no_token_id:
             raise TransportInputError("POLY_TOKEN_ID_INVALID")
-        if self.tick_size not in POLY_TICK_SIZES or self.min_size <= 0 or type(self.fee_rate_bps) is not int \
-                or not 0 <= self.fee_rate_bps <= 10_000 or not isinstance(self.neg_risk, bool):
+        if not (_exact(self.tick_size) and _exact(self.min_size)) or self.tick_size not in POLY_TICK_SIZES or self.min_size <= 0 \
+                or type(self.fee_rate_bps) is not int or not 0 <= self.fee_rate_bps <= 10_000 or not isinstance(self.neg_risk, bool):
             raise TransportInputError("POLY_MARKET_SPEC_INVALID")
 
 
@@ -1205,12 +1299,22 @@ def polymarket_order_amounts(side: str, price: Decimal, size: Decimal) -> Tuple[
     return (int(usdc), int(shares)) if _side(side) == "BUY" else (int(shares), int(usdc))
 
 
+def polymarket_secret_key(secret: Any) -> bytes:
+    """The HMAC key from the L2 secret: strict url-safe base64 (its alphabet only, padded to a multiple of 4, non-empty)."""
+    if not isinstance(secret, str) or not secret or len(secret) % 4 or not _B64URL_RE.fullmatch(secret):
+        raise TransportInputError("POLY_SECRET_NOT_BASE64")
+    try:
+        key = base64.b64decode(secret.encode("ascii"), altchars=b"-_", validate=True)
+    except ValueError:
+        raise TransportInputError("POLY_SECRET_NOT_BASE64") from None
+    if not key:
+        raise TransportInputError("POLY_SECRET_NOT_BASE64")
+    return key
+
+
 def polymarket_hmac_signature(secret: str, timestamp: Union[int, str], method: str, request_path: str, body: str = "") -> str:
     """Polymarket L2: url-safe base64 of HMAC-SHA256(key = url-safe-base64-decoded secret, timestamp + METHOD + path + body)."""
-    try:
-        key = base64.urlsafe_b64decode(secret.encode("ascii"))
-    except (ValueError, UnicodeEncodeError, AttributeError):
-        raise TransportInputError("POLY_SECRET_NOT_BASE64") from None
+    key = polymarket_secret_key(secret)
     message = f"{timestamp}{method}{request_path}{body or ''}"
     return base64.urlsafe_b64encode(hmac.new(key, message.encode("utf-8"), hashlib.sha256).digest()).decode("ascii")
 
@@ -1257,8 +1361,10 @@ class PolymarketClobTransport(_GatedTransport):
                  clock_ms: Optional[Callable[[], int]] = None) -> None:
         super().__init__(allow_network=allow_network, env=env)
         for a in (address, funder):
-            if a is not None and (not isinstance(a, str) or not _ADDR_RE.match(a)):
+            if a is not None and (not isinstance(a, str) or not _ADDR_RE.fullmatch(a)):
                 raise TransportInputError("POLY_ADDRESS_INVALID")
+        if api_secret is not None:
+            polymarket_secret_key(api_secret)                 # a bad secret fails here, before any index write or send
         if signature_type not in POLY_SIGNATURE_TYPES or isinstance(signature_type, bool):
             raise TransportInputError("POLY_SIGNATURE_TYPE_INVALID")
         if not isinstance(base_url, str) or not base_url.startswith("https://"):
@@ -1276,6 +1382,8 @@ class PolymarketClobTransport(_GatedTransport):
         self.base_url = base_url.rstrip("/")
         self._clock_s = clock_s or (lambda: int(time.time()))
         self._clock_ms = clock_ms or _now_ms
+        if self.index_path is not None:
+            self._lock = _path_lock(self.index_path)          # every transport on this index shares one lock
 
     def _client_missing(self, op: str) -> Optional[str]:
         if not callable(self._http):
@@ -1360,18 +1468,25 @@ class PolymarketClobTransport(_GatedTransport):
                 raise
             return None
 
+    @staticmethod
+    def _index_doc_ok(doc: Any) -> bool:
+        entries = doc.get("entries") if isinstance(doc, Mapping) else None
+        return isinstance(entries, Mapping) and doc.get("schema") == POLY_INDEX_SCHEMA \
+            and all(isinstance(k, str) and isinstance(v, Mapping) for k, v in entries.items())
+
     def _index_load(self) -> Dict[str, Dict[str, Any]]:
-        """Every entry. No index at all is an empty one; a damaged index falls back to its .bak (written first by write_durable,
-        so never older), and with both damaged it fails closed: it never reads as "nothing sent"."""
+        """Every entry. No index at all is an empty one; a damaged index (or any entry in it that is not a record) falls back to its
+        .bak (written first by write_durable, so never older), and with both damaged it fails closed: an entry is never dropped, so
+        the index never reads as "nothing sent"."""
         main, bak = self._index_paths()
         doc = self._index_read(main)
         if doc is _MISSING and not bak.exists():
             return {}
-        if not isinstance(doc, Mapping):
+        if not self._index_doc_ok(doc):
             doc = self._index_read(bak)
-        if not isinstance(doc, Mapping) or doc.get("schema") != POLY_INDEX_SCHEMA or not isinstance(doc.get("entries"), Mapping):
+        if not self._index_doc_ok(doc):
             raise TransportError("POLY_INDEX_UNREADABLE")
-        return {str(k): dict(v) for k, v in doc["entries"].items() if isinstance(v, Mapping)}
+        return {k: dict(v) for k, v in doc["entries"].items()}
 
     def _index_put(self, cloid: str, entry: Mapping[str, Any]) -> None:
         entries = self._index_load()
@@ -1388,16 +1503,22 @@ class PolymarketClobTransport(_GatedTransport):
         if body_text:
             headers["Content-Type"] = "application/json"
         status, doc = _http_call(self._http, HttpRequest(method, self.base_url + path, path, headers, body_text.encode("utf-8")))
-        if status >= 500:
+        if status >= 500 or status in AMBIGUOUS_HTTP_STATUSES:
             raise TransportError(f"HTTP_{status}")
         return status, doc
 
-    def _venue_order(self, order_id: str) -> Optional[Dict[str, Any]]:
+    def _venue_order(self, order_id: Any) -> Optional[Dict[str, Any]]:
+        """The CLOB's record of an order id, or None only on a 404 or an empty 2xx answer: any other non-2xx (401, 403, 429, a
+        redirect) is an error, never "not there"."""
+        if not isinstance(order_id, str) or not _POLY_ORDER_ID_RE.fullmatch(order_id):
+            raise TransportError("POLY_ORDER_ID_INVALID")
         status, doc = self._request("GET", f"/data/order/{order_id}")
-        if status == 404 or doc is None or doc == {}:
+        if status == 404:
             return None
         if status >= 300:
             raise TransportError(f"HTTP_{status}")
+        if doc is None or doc == {}:
+            return None
         return normalize_polymarket_order(doc, order_id)
 
     # ------------------------------------------------------------------ send / lookup / cancel
@@ -1410,6 +1531,9 @@ class PolymarketClobTransport(_GatedTransport):
                 order, market, cloid, order_type = self.build_order(payload)
             except TransportInputError as e:
                 return _refusal(e.reason)
+            disarmed = self._disarmed_opening(_mapping(payload).get("reduce_only"))
+            if disarmed:
+                return disarmed
             try:
                 prior = self._index_load().get(cloid)
             except TransportError as e:
@@ -1424,14 +1548,17 @@ class PolymarketClobTransport(_GatedTransport):
                     return _refusal(e.reason)
                 if at_venue is not None:
                     return _refusal("ALREADY_AT_VENUE")
+                if prior.get("state") != "INTENT":
+                    # The CLOB acknowledged this cloid once and no longer shows it: never re-sign and re-post blind.
+                    return _refusal("POLY_ACKED_ORDER_NOT_FOUND")
             try:
                 signed = self._order_signer(dict(order), market.neg_risk)
             except Exception as e:
                 return _refusal(f"ORDER_SIGNER_RAISED_{type(e).__name__}")
             sig = signed.get("signature") if isinstance(signed, Mapping) else None
             ohash = signed.get("order_hash") if isinstance(signed, Mapping) else None
-            if not isinstance(sig, str) or not _HEX_RE.match(sig) or (ohash is not None and
-                                                                       (not isinstance(ohash, str) or not _ORDER_HASH_RE.match(ohash))):
+            if not isinstance(sig, str) or not _HEX_RE.fullmatch(sig) or (ohash is not None and (
+                    not isinstance(ohash, str) or not _ORDER_HASH_RE.fullmatch(ohash))):
                 return _refusal("ORDER_SIGNATURE_INVALID")
             body_text = dumps_exact({"order": {**order, "signature": sig}, "owner": self._api_key.reveal(), "orderType": order_type})
             entry = {"token_id": order["tokenId"], "order_id": ohash, "state": "INTENT", "ts_ms": self._clock_ms()}
@@ -1439,7 +1566,7 @@ class PolymarketClobTransport(_GatedTransport):
                 self._index_put(cloid, entry)
             except (OSError, TransportError):
                 return _refusal("INDEX_WRITE_FAILED")
-            status, doc = self._request("POST", "/order", body_text)
+            status, doc = self._request("POST", "/order", body_text)   # 5xx / 408 / 425 / 499 raise: the INTENT entry stays
             reasons: List[str] = []
             if 400 <= status < 500:
                 self._index_update(cloid, {**entry, "state": "REJECTED"}, reasons)
@@ -1447,19 +1574,21 @@ class PolymarketClobTransport(_GatedTransport):
                 return _refusal(f"VENUE_REJECTED_HTTP_{status}", status="VENUE_REJECTED")
             if status >= 300 or not isinstance(doc, Mapping):
                 raise TransportError("POLY_RESPONSE_MALFORMED")
-            success = doc.get("success") is True and not doc.get("errorMsg")
+            success = doc.get("success")
+            if type(success) is not bool or (success and doc.get("errorMsg")):
+                raise TransportError("POLY_RESPONSE_MALFORMED")      # missing or contradictory: placed or not is unknown
+            error = self._clean(str(doc.get("errorMsg") or ""))[:200]   # scrubbed whole, then cut: no secret is half kept
             oid = doc.get("orderID", doc.get("orderId"))
             if success:
-                if not isinstance(oid, str) or not oid:
-                    raise TransportError("POLY_ORDER_ID_MISSING")
+                if not isinstance(oid, str) or not _POLY_ORDER_ID_RE.fullmatch(oid):
+                    raise TransportError("POLY_ORDER_ID_INVALID")
                 if ohash and oid.lower() != ohash.lower():
                     reasons.append("ORDER_HASH_MISMATCH")
                 self._index_update(cloid, {**entry, "order_id": oid, "state": "ACKED"}, reasons)
             else:
                 self._index_update(cloid, {**entry, "state": "REJECTED"}, reasons)
             return self._clean({"accepted": success, "status": str(doc.get("status") or ("live" if success else "rejected")).lower(),
-                                "order_id": oid if success else None, "cloid": cloid, "reasons": reasons,
-                                "error": str(doc.get("errorMsg") or "")[:200]})
+                                "order_id": oid if success else None, "cloid": cloid, "reasons": reasons, "error": error})
 
     def _index_update(self, cloid: str, entry: Mapping[str, Any], reasons: List[str]) -> None:
         """After the venue answered: a failed write must not hide the answer. The INTENT entry stays (lookup then resolves it by
@@ -1495,10 +1624,13 @@ class PolymarketClobTransport(_GatedTransport):
             oid = entry.get("order_id") if entry else None
             if not isinstance(oid, str) or not oid:
                 raise LookupUnresolved("POLY_ORDER_ID_UNKNOWN")
+            if not _POLY_ORDER_ID_RE.fullmatch(oid):
+                raise TransportError("POLY_ORDER_ID_INVALID")
             status, doc = self._request("DELETE", "/order", dumps_exact({"orderID": oid}))
-            if status >= 300 or not isinstance(doc, Mapping):
+            canceled = doc.get("canceled") if isinstance(doc, Mapping) else None
+            if status >= 300 or not isinstance(canceled, list):
                 raise TransportError(f"HTTP_{status}" if status >= 300 else "POLY_RESPONSE_MALFORMED")
-            done = oid in (doc.get("canceled") or ())
+            done = oid in canceled                                        # a list: never a substring test on text
             return self._clean({"accepted": done, "status": "canceled" if done else "not_canceled", "order_id": oid})
 
 
@@ -1509,8 +1641,9 @@ KALSHI_API_URL = "https://api.elections.kalshi.com"
 KALSHI_DEMO_URL = "https://demo-api.kalshi.co"
 KALSHI_ORDERS_PATH = "/trade-api/v2/portfolio/orders"
 KALSHI_FEE_RATE = Decimal("0.07")           # general taker fee rate; some series charge less or a maker fee: CONFIRM per series
-_KALSHI_COID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_KALSHI_TICKER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_KALSHI_COID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_KALSHI_TICKER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_KALSHI_OID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")                  # also put into the DELETE path
 
 
 class SignerError(TransportError):
@@ -1530,13 +1663,18 @@ def kalshi_price_cents(price: Any) -> int:
 
 def kalshi_fee_cents(contracts: int, price_cents: int, *, rate: Decimal = KALSHI_FEE_RATE) -> int:
     """Kalshi's fee for one order in whole cents: ceil(rate x C x P x (1 - P)) dollars rounded UP to the cent, computed exactly
-    (rate x C x p x (100 - p) / 100 cents for p in cents). Never a fraction of a cent; at most ceil(rate x C x 25) cents."""
+    (rate x C x p x (100 - p) / 100 cents for p in cents). Never a fraction of a cent; at most ceil(rate x C x 25) cents. contracts
+    goes through dec() like every other number, so an absurd count is refused instead of overflowing the exact context."""
     if type(contracts) is not int or contracts < 1 or type(price_cents) is not int or not 1 <= price_cents <= 99:
         raise TransportInputError("KALSHI_FEE_INPUT_INVALID")
+    c = dec(contracts, "contracts")
     r = dec(rate, "fee_rate")
     if not Decimal(0) <= r <= Decimal(1):
         raise TransportInputError("KALSHI_FEE_INPUT_INVALID")
-    raw = _CTX.divide(_CTX.multiply(_CTX.multiply(r, Decimal(contracts)), Decimal(price_cents * (100 - price_cents))), Decimal(100))
+    try:
+        raw = _CTX.divide(_CTX.multiply(_CTX.multiply(r, c), Decimal(price_cents * (100 - price_cents))), Decimal(100))
+    except (Inexact, Overflow, InvalidOperation):
+        raise TransportInputError("KALSHI_FEE_INPUT_INVALID") from None
     return int(raw.to_integral_value(rounding=ROUND_CEILING))
 
 
@@ -1553,6 +1691,9 @@ def kalshi_signing_message(timestamp_ms: int, method: str, path: str) -> bytes:
 
 
 def kalshi_auth_headers(*, key_id: str, timestamp_ms: int, method: str, path: str, signer: Callable[[bytes], Any]) -> Dict[str, str]:
+    """The three KALSHI-ACCESS-* headers. A key id or signature with a control character is refused: it could split a header."""
+    if not isinstance(key_id, str) or not key_id.strip() or not key_id.isascii() or _has_ctl(key_id):
+        raise TransportInputError("KEY_ID_INVALID")
     msg = kalshi_signing_message(timestamp_ms, method, path)
     try:
         sig = signer(msg)
@@ -1560,7 +1701,7 @@ def kalshi_auth_headers(*, key_id: str, timestamp_ms: int, method: str, path: st
         raise SignerError(f"SIGNER_RAISED_{type(e).__name__}") from None
     if isinstance(sig, (bytes, bytearray)):
         sig = bytes(sig).decode("ascii", errors="replace")
-    if not isinstance(sig, str) or not sig or not sig.isascii():
+    if not isinstance(sig, str) or not sig.strip() or not sig.isascii() or _has_ctl(sig):
         raise SignerError("SIGNATURE_INVALID")
     return {"KALSHI-ACCESS-KEY": key_id, "KALSHI-ACCESS-TIMESTAMP": str(timestamp_ms), "KALSHI-ACCESS-SIGNATURE": sig}
 
@@ -1572,10 +1713,10 @@ def build_kalshi_order_body(payload: Any) -> Dict[str, Any]:
     if p.get("venue", KALSHI_VENUE) != KALSHI_VENUE:
         raise TransportInputError("VENUE_MISMATCH")
     cloid = p.get("cloid")
-    if p.get("client_order_id", cloid) != cloid or not isinstance(cloid, str) or not _KALSHI_COID_RE.match(cloid):
+    if p.get("client_order_id", cloid) != cloid or not isinstance(cloid, str) or not _KALSHI_COID_RE.fullmatch(cloid):
         raise TransportInputError("CLIENT_ORDER_ID_INVALID")
     ticker = p.get("market_id")
-    if not isinstance(ticker, str) or not _KALSHI_TICKER_RE.match(ticker):
+    if not isinstance(ticker, str) or not _KALSHI_TICKER_RE.fullmatch(ticker):
         raise TransportInputError("TICKER_INVALID")
     outcome = p.get("outcome")
     if outcome not in ("YES", "NO"):
@@ -1601,7 +1742,12 @@ def build_kalshi_order_body(payload: Any) -> Dict[str, Any]:
 
 
 def normalize_kalshi_order(o: Any) -> Dict[str, Any]:
+    """A Kalshi order as the rails read it. order_id (safe for a URL path), status and a fill count >= 0 are required: a record
+    without them cannot say whether the order is working."""
     if not isinstance(o, Mapping):
+        raise TransportError("KALSHI_ORDER_INVALID")
+    oid, status = o.get("order_id"), o.get("status")
+    if not isinstance(oid, str) or not _KALSHI_OID_RE.fullmatch(oid) or not isinstance(status, str) or not status.strip():
         raise TransportError("KALSHI_ORDER_INVALID")
     filled: Optional[Decimal] = None
     try:
@@ -1613,9 +1759,10 @@ def normalize_kalshi_order(o: Any) -> Dict[str, Any]:
             filled = _CTX.subtract(dec(o.get("initial_count"), "initial_count"), dec(o.get("remaining_count"), "remaining_count"))
     except TransportInputError:
         raise TransportError("KALSHI_ORDER_INVALID") from None
-    return {"venue": KALSHI_VENUE, "order_id": str(o.get("order_id", "")), "client_order_id": o.get("client_order_id"),
-            "ticker": o.get("ticker"), "status": str(o.get("status", "")).strip().lower(), "side": o.get("side"),
-            "action": o.get("action"), "filled_amount": filled}
+    if filled is None or filled < 0:
+        raise TransportError("KALSHI_ORDER_INVALID")
+    return {"venue": KALSHI_VENUE, "order_id": oid, "client_order_id": o.get("client_order_id"), "ticker": o.get("ticker"),
+            "status": status.strip().lower(), "side": o.get("side"), "action": o.get("action"), "filled_amount": filled}
 
 
 class KalshiRestTransport(_GatedTransport):
@@ -1642,7 +1789,7 @@ class KalshiRestTransport(_GatedTransport):
         self._clock_ms = clock_ms or _now_ms
         self.max_lookup_pages = max_lookup_pages
         self.page_limit = page_limit
-        self._tickers: Dict[str, str] = {}
+        self._tickers: Dict[str, str] = {}      # the FIRST ticker a cloid was sent under; a later bad retry cannot replace it
 
     def _client_missing(self, op: str) -> Optional[str]:
         if not callable(self._http):
@@ -1666,7 +1813,7 @@ class KalshiRestTransport(_GatedTransport):
             raw = dumps_exact(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         status, doc = _http_call(self._http, HttpRequest(method, self.base_url + full, full, headers, raw))
-        if status >= 500:
+        if status >= 500 or status in AMBIGUOUS_HTTP_STATUSES:
             raise TransportError(f"HTTP_{status}")
         return status, doc
 
@@ -1679,18 +1826,22 @@ class KalshiRestTransport(_GatedTransport):
                 body = build_kalshi_order_body(payload)
             except TransportInputError as e:
                 return _refusal(e.reason)
-            self._tickers[body["client_order_id"]] = body["ticker"]
+            disarmed = self._disarmed_opening(body["reduce_only"])
+            if disarmed:
+                return disarmed
+            self._tickers.setdefault(body["client_order_id"], body["ticker"])
             try:
-                status, doc = self._request("POST", KALSHI_ORDERS_PATH, body=body)
+                status, doc = self._request("POST", KALSHI_ORDERS_PATH, body=body)   # 5xx / 408 / 425 / 499 raise: unknown
             except SignerError as e:
                 return _refusal(e.reason)
             if status == 409:
                 return _refusal("DUPLICATE_CLIENT_ORDER_ID", status="VENUE_REJECTED")
             if 400 <= status < 500:
                 err = doc.get("error") if isinstance(doc, Mapping) else None
-                code = err.get("code") if isinstance(err, Mapping) and isinstance(err.get("code"), str) else f"HTTP_{status}"
+                raw_code = err.get("code") if isinstance(err, Mapping) and isinstance(err.get("code"), str) else f"HTTP_{status}"
+                code = re.sub(r"[^A-Za-z0-9_]+", "_", self._clean(raw_code))[:64].upper()   # scrubbed before anything else
                 _LOG.warning("kalshi order refused: %s", code)
-                return _refusal(f"VENUE_REJECTED_{re.sub(r'[^A-Za-z0-9_]+', '_', code)[:64].upper()}", status="VENUE_REJECTED")
+                return _refusal(f"VENUE_REJECTED_{code}", status="VENUE_REJECTED")
             order = doc.get("order") if isinstance(doc, Mapping) else None
             if status >= 300 or not isinstance(order, Mapping):
                 raise TransportError("KALSHI_RESPONSE_MALFORMED")
@@ -1699,43 +1850,51 @@ class KalshiRestTransport(_GatedTransport):
                 raise TransportError("KALSHI_CLIENT_ORDER_ID_MISMATCH")
             return self._clean({"accepted": rec["status"] not in ("canceled", "cancelled", "rejected"), **rec})
 
+    def _scan(self, cloid: str, ticker: Optional[str]) -> Optional[Dict[str, Any]]:
+        cursor: Optional[str] = None
+        for _ in range(self.max_lookup_pages):
+            query: Dict[str, Any] = {"limit": self.page_limit}
+            if ticker:
+                query["ticker"] = ticker
+            if cursor:
+                query["cursor"] = cursor
+            status, doc = self._request("GET", KALSHI_ORDERS_PATH, query=query)
+            orders = doc.get("orders") if isinstance(doc, Mapping) else None
+            if status >= 300 or not isinstance(orders, list):
+                raise TransportError(f"HTTP_{status}" if status >= 300 else "KALSHI_RESPONSE_MALFORMED")
+            for o in orders:
+                if isinstance(o, Mapping) and o.get("client_order_id") == cloid:
+                    return self._clean(normalize_kalshi_order(o))
+            cursor = doc.get("cursor")
+            if not cursor:
+                return None
+            if not isinstance(cursor, str):
+                raise TransportError("KALSHI_RESPONSE_MALFORMED")
+        raise LookupUnresolved("KALSHI_LOOKUP_PAGES_EXHAUSTED")
+
     def lookup(self, cloid: str) -> Optional[Dict[str, Any]]:
-        """GET /portfolio/orders (narrowed to the ticker when this process sent it), every page until the client_order_id is found or
-        the list ends. Running out of pages first is unresolved, never "not there"."""
+        """GET /portfolio/orders, every page until the client_order_id is found or the list ends: first narrowed to the ticker this
+        process sent it under, then (not found there) across every ticker, so a wrong ticker can never hide a live order. Running
+        out of pages first is unresolved, never "not there"."""
         with self._lock:
             self._require_io("lookup")
-            if not isinstance(cloid, str) or not _KALSHI_COID_RE.match(cloid):
+            if not isinstance(cloid, str) or not _KALSHI_COID_RE.fullmatch(cloid):
                 raise TransportInputError("CLIENT_ORDER_ID_INVALID")
             ticker = self._tickers.get(cloid)
-            cursor: Optional[str] = None
-            for _ in range(self.max_lookup_pages):
-                query: Dict[str, Any] = {"limit": self.page_limit}
-                if ticker:
-                    query["ticker"] = ticker
-                if cursor:
-                    query["cursor"] = cursor
-                status, doc = self._request("GET", KALSHI_ORDERS_PATH, query=query)
-                orders = doc.get("orders") if isinstance(doc, Mapping) else None
-                if status >= 300 or not isinstance(orders, list):
-                    raise TransportError(f"HTTP_{status}" if status >= 300 else "KALSHI_RESPONSE_MALFORMED")
-                for o in orders:
-                    if isinstance(o, Mapping) and o.get("client_order_id") == cloid:
-                        return self._clean(normalize_kalshi_order(o))
-                cursor = doc.get("cursor")
-                if not cursor:
-                    return None
-                if not isinstance(cursor, str):
-                    raise TransportError("KALSHI_RESPONSE_MALFORMED")
-            raise LookupUnresolved("KALSHI_LOOKUP_PAGES_EXHAUSTED")
+            if ticker:
+                rec = self._scan(cloid, ticker)
+                if rec is not None:
+                    return rec
+            return self._scan(cloid, None)
 
     def cancel(self, cloid: str) -> Dict[str, Any]:
         """DELETE /portfolio/orders/{order_id} for the order carrying this client_order_id."""
         with self._lock:
             rec = self.lookup(cloid)
-            if rec is None or not rec.get("order_id"):
+            if rec is None:
                 return _refusal("ORDER_NOT_FOUND")
-            oid = rec["order_id"]
-            if not re.match(r"^[A-Za-z0-9_-]{1,128}$", oid):
+            oid = rec.get("order_id")
+            if not isinstance(oid, str) or not _KALSHI_OID_RE.fullmatch(oid):
                 raise TransportError("KALSHI_ORDER_ID_INVALID")
             status, doc = self._request("DELETE", f"{KALSHI_ORDERS_PATH}/{oid}")
             order = doc.get("order") if isinstance(doc, Mapping) else None
