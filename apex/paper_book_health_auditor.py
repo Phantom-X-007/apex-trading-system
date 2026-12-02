@@ -59,6 +59,9 @@ TARGET_CONTROL_CENTER_VERSION: str = "21.14.0"
 DEFAULT_ACTIVE_MAX_AGE_MINUTES: Decimal = Decimal("120.00")   # <= 2 hours
 DEFAULT_PAUSED_MAX_AGE_MINUTES: Decimal = Decimal("2880.00")  # <= 48 hours
 MAX_FUTURE_SKEW_MINUTES: Decimal = Decimal("5.00")
+DEFAULT_SCALE_ANOMALY_JUMP_PCT: Decimal = Decimal("25.00")    # single-day |ret| > 25% spot-identity / scale jump guard
+DEFAULT_ADVERSE_DEPEG_DROP_PCT: Decimal = Decimal("-10.00")   # single-day <= -10% depeg / dislocation guard (e.g. XMR1 -12.25%)
+FRESH_FADE_DEFINED_FROM_UTC: str = "2026-12-04T00:00:00Z"     # HL_EDGE §56: fresh_flow 28-day tape warm-up gate
 MAX_TELEMETRY_FILE_BYTES: int = 16 * 1024 * 1024
 
 _Q1 = Decimal("0.1")
@@ -192,7 +195,7 @@ KNOWN_PAPER_BOOK_CATALOG: Dict[str, BookProfile] = {
     # Active ~15m live forward paper books, planners & scanners
     "live_edge_book": BookProfile(
         human_title="Live Edge Paper Book",
-        what_it_tests="Forward paper portfolio executing 11 live public-signal alpha families with exact Decimal NAV tracking.",
+        what_it_tests="Forward paper portfolio executing 22 live public-signal alpha families with exact Decimal NAV tracking.",
         expected_cadence=CADENCE_CONTINUOUS_15M,
         book_kind="paper_nav_book",
     ),
@@ -909,6 +912,8 @@ class PaperBookCard:
     source_file: Optional[str]
     source_format: Optional[str]
     notes: Tuple[str, ...]
+    scale_anomaly_flagged: bool = False
+    scale_anomaly_detail: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -1639,6 +1644,10 @@ def _audit_single_book(
     if halted:
         notes.append("HALT_FLAG_PRESENT")
 
+    scale_flagged, scale_detail = _check_record_scale_anomaly(rec)
+    if scale_flagged and scale_detail:
+        notes.append(f"SCALE_ANOMALY:{scale_detail}"[:140])
+
     return PaperBookCard(
         book_name=book_name,
         human_title=profile.human_title,
@@ -1662,8 +1671,550 @@ def _audit_single_book(
         issue_detail=issue_detail_out,
         source_file=safe_source,
         source_format=fmt,
-        notes=tuple(notes),
+        notes=tuple(notes[:8]),
+        scale_anomaly_flagged=scale_flagged,
+        scale_anomaly_detail=scale_detail,
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave 50-4 Forward-Book Scale-Anomaly & Eligibility Audit (Strictly Read-Only)
+# ---------------------------------------------------------------------------
+def detect_daily_return_scale_anomalies(
+    dates: Sequence[Any],
+    daily_returns: Sequence[Any],
+    *,
+    scale_jump_threshold_pct: Decimal | int | str = DEFAULT_SCALE_ANOMALY_JUMP_PCT,
+    adverse_drop_threshold_pct: Decimal | int | str = DEFAULT_ADVERSE_DEPEG_DROP_PCT,
+) -> Dict[str, Any]:
+    """Deterministic exact-Decimal single-day outlier / spot-identity scale-jump detector.
+
+    Inputs:
+      - `dates`: sequence of day labels (ISO date strings or timestamps)
+      - `daily_returns`: sequence of fractional daily returns (e.g. `0.6131` = `+61.31%`, `-0.1225` = `-12.25%`)
+
+    Flags `scale_anomaly_flagged=True` whenever any single day exhibits `|return_pct| > 25.00%`
+    (default `DEFAULT_SCALE_ANOMALY_JUMP_PCT`) or contains non-finite/unreadable values.
+    Also records severe single-day adverse depeg drops (`<= -10.00%`, e.g. XMR1 `-12.25%` on 2026-11-20).
+    Returns strictly viewer-safe JSON primitives with ZERO raw floats (all rates formatted as exact Decimal strings).
+    """
+    jump_lim = _parse_decimal_strict(scale_jump_threshold_pct)
+    drop_lim = _parse_decimal_strict(adverse_drop_threshold_pct)
+    if jump_lim is None or jump_lim <= _ZERO:
+        raise ValueError("scale_jump_threshold_pct must be a positive finite Decimal")
+    if drop_lim is None or drop_lim >= _ZERO:
+        raise ValueError("adverse_drop_threshold_pct must be a negative finite Decimal")
+
+    valid_rows: List[Tuple[str, Decimal, Decimal]] = []
+    unreadable_days: List[str] = []
+    scale_jump_days: List[Dict[str, str]] = []
+    adverse_drop_days: List[Dict[str, str]] = []
+    flagged_day_keys: Set[str] = set()
+
+    for idx, (raw_day, raw_ret) in enumerate(zip(dates, daily_returns)):
+        day_lbl = redact_viewer_text(str(raw_day if raw_day is not None else f"day_{idx}")).strip()[:24]
+        if not day_lbl:
+            day_lbl = f"day_{idx}"
+        try:
+            ret_frac = _parse_decimal_strict(raw_ret)
+        except ValueError:
+            unreadable_days.append(day_lbl)
+            continue
+        if ret_frac is None:
+            unreadable_days.append(day_lbl)
+            continue
+        ret_pct = ret_frac * _HUNDRED
+        valid_rows.append((day_lbl, ret_frac, ret_pct))
+        if abs(ret_pct) > jump_lim:
+            scale_jump_days.append({
+                "day": day_lbl,
+                "return_pct": _decimal_str(ret_pct, places=_Q2),
+                "direction": "POSITIVE_SPIKE" if ret_pct > _ZERO else "NEGATIVE_CRASH",
+            })
+            flagged_day_keys.add(day_lbl)
+        if ret_pct <= drop_lim:
+            adverse_drop_days.append({
+                "day": day_lbl,
+                "return_pct": _decimal_str(ret_pct, places=_Q2),
+            })
+            flagged_day_keys.add(day_lbl)
+
+    def _compound_pct(rows: Sequence[Tuple[str, Decimal, Decimal]]) -> Decimal:
+        eq = Decimal("1")
+        for _d, rf, _rp in rows:
+            eq *= (Decimal("1") + rf)
+            if eq < _ZERO:
+                eq = _ZERO
+        return (eq - Decimal("1")) * _HUNDRED
+
+    comp_raw_pct = _compound_pct(valid_rows) if valid_rows else _ZERO
+    clean_rows = [r for r in valid_rows if r[0] not in flagged_day_keys]
+    comp_clean_pct = _compound_pct(clean_rows) if clean_rows else _ZERO
+
+    max_abs_pct: Optional[Decimal] = max((abs(r[2]) for r in valid_rows), default=None)
+    worst_pct: Optional[Decimal] = min((r[2] for r in valid_rows), default=None)
+    best_pct: Optional[Decimal] = max((r[2] for r in valid_rows), default=None)
+
+    scale_flagged = bool(scale_jump_days or unreadable_days)
+    adverse_flagged = bool(adverse_drop_days)
+    return {
+        "days_observed": len(valid_rows),
+        "scale_jump_threshold_pct": _decimal_str(jump_lim, places=_Q2),
+        "adverse_drop_threshold_pct": _decimal_str(drop_lim, places=_Q2),
+        "scale_anomaly_flagged": scale_flagged,
+        "adverse_depeg_flagged": adverse_flagged,
+        "restatement_recommended": bool(scale_flagged or adverse_flagged),
+        "scale_jump_days": scale_jump_days[:12],
+        "adverse_drop_days": adverse_drop_days[:12],
+        "unreadable_days": unreadable_days[:12],
+        "max_abs_daily_return_pct": _decimal_str(max_abs_pct, places=_Q2) if max_abs_pct is not None else None,
+        "worst_day_return_pct": _decimal_str(worst_pct, places=_Q2) if worst_pct is not None else None,
+        "best_day_return_pct": _decimal_str(best_pct, places=_Q2) if best_pct is not None else None,
+        "compounded_raw_return_pct": _decimal_str(comp_raw_pct, places=_Q2),
+        "compounded_excluding_anomalies_pct": _decimal_str(comp_clean_pct, places=_Q2),
+    }
+
+
+def _check_record_scale_anomaly(
+    rec: Mapping[str, Any],
+    *,
+    scale_jump_threshold_pct: Decimal = DEFAULT_SCALE_ANOMALY_JUMP_PCT,
+) -> Tuple[bool, Optional[str]]:
+    """Inspect embedded `equity_curve` or `daily_returns` inside an already-read telemetry record for >25% single-step jumps."""
+    dates: List[str] = []
+    rets: List[Decimal] = []
+
+    raw_dr = rec.get("daily_returns")
+    if isinstance(raw_dr, list) and raw_dr:
+        for i, item in enumerate(raw_dr[-120:]):
+            if isinstance(item, Mapping):
+                d_lbl = str(item.get("day") or item.get("date") or item.get("t") or f"d{i}")
+                val = item.get("net") if item.get("net") is not None else item.get("return")
+            else:
+                d_lbl, val = f"d{i}", item
+            try:
+                rv = _parse_decimal_strict(val)
+            except ValueError:
+                return True, f"UNREADABLE_DAILY_RETURN:{redact_viewer_text(d_lbl)[:20]}"
+            if rv is not None:
+                dates.append(d_lbl)
+                rets.append(rv)
+
+    if not rets:
+        curve = rec.get("equity_curve")
+        if isinstance(curve, list) and len(curve) >= 2:
+            prev_nav: Optional[Decimal] = None
+            for i, pt in enumerate(curve[-120:]):
+                if not isinstance(pt, Mapping):
+                    continue
+                nav_raw = pt.get("nav_usd") if pt.get("nav_usd") is not None else pt.get("equity_usd")
+                try:
+                    nav = _parse_decimal_strict(nav_raw)
+                except ValueError:
+                    return True, f"UNREADABLE_CURVE_POINT:{i}"
+                if nav is None or nav <= _ZERO:
+                    continue
+                if prev_nav is not None and prev_nav > _ZERO:
+                    step_frac = (nav - prev_nav) / prev_nav
+                    dates.append(str(pt.get("t") or pt.get("day") or f"pt_{i}")[:20])
+                    rets.append(step_frac)
+                prev_nav = nav
+
+    if not rets:
+        return False, None
+    res = detect_daily_return_scale_anomalies(dates, rets, scale_jump_threshold_pct=scale_jump_threshold_pct)
+    if res["scale_anomaly_flagged"]:
+        if res["scale_jump_days"]:
+            top = res["scale_jump_days"][0]
+            return True, f"SINGLE_STEP_JUMP_{top['return_pct']}PCT_ON_{top['day']}"
+        return True, "UNREADABLE_RETURN_SERIES"
+    return False, None
+
+
+def _safe_read_daily_series_file(path: Path) -> Optional[Tuple[List[str], List[Any]]]:
+    """Read a strictly read-only daily return series from `.parquet`, `.json`, or `.csv` without ever modifying it."""
+    if not path.is_file() or path.is_symlink() or _is_inside_forbidden_state(path):
+        return None
+    suf = path.suffix.lower()
+    if suf == ".parquet":
+        try:
+            import pandas as pd  # optional local import
+            df = pd.read_parquet(path)
+        except Exception:
+            return None
+        if df is None or len(df) == 0:
+            return [], []
+        col = "net" if "net" in df.columns else df.columns[0]
+        day_list: List[str] = []
+        ret_list: List[Any] = []
+        for idx_val, val in zip(df.index, df[col]):
+            day_list.append(str(getattr(idx_val, "date", lambda: idx_val)())[:10])
+            try:
+                if val is None or (isinstance(val, float) and not math.isfinite(val)) or pd.isna(val):
+                    ret_list.append(None)
+                else:
+                    ret_list.append(val)
+            except Exception:
+                ret_list.append(None)
+        return day_list, ret_list
+    if suf == ".json":
+        try:
+            obj = _strict_json_loads(_read_bounded_text(path, MAX_TELEMETRY_FILE_BYTES))
+        except Exception:
+            return None
+        if isinstance(obj, list):
+            days_j: List[str] = []
+            rets_j: List[Any] = []
+            for i, row in enumerate(obj):
+                if isinstance(row, Mapping):
+                    days_j.append(str(row.get("day") or row.get("date") or f"d{i}")[:10])
+                    rets_j.append(row.get("net") if row.get("net") is not None else row.get("return"))
+            return days_j, rets_j
+        if isinstance(obj, Mapping) and isinstance(obj.get("daily"), list):
+            days_j = []
+            rets_j = []
+            for i, row in enumerate(obj["daily"]):
+                if isinstance(row, Mapping):
+                    days_j.append(str(row.get("day") or row.get("date") or f"d{i}")[:10])
+                    rets_j.append(row.get("net") if row.get("net") is not None else row.get("return"))
+            return days_j, rets_j
+        return None
+    if suf == ".csv":
+        try:
+            raw_text = _read_bounded_text(path, MAX_TELEMETRY_FILE_BYTES)
+            reader = csv.DictReader(io.StringIO(raw_text))
+            days_c: List[str] = []
+            rets_c: List[Any] = []
+            for i, row in enumerate(reader):
+                if not row:
+                    continue
+                d_val = row.get("day") or row.get("date") or row.get("ts") or f"d{i}"
+                r_val = row.get("net") if row.get("net") is not None else row.get("return")
+                days_c.append(str(d_val)[:10])
+                rets_c.append(r_val)
+            return days_c, rets_c
+        except Exception:
+            return None
+    return None
+
+
+def _safe_read_json_mapping(path: Path) -> Optional[Mapping[str, Any]]:
+    if not path.is_file() or path.is_symlink() or _is_inside_forbidden_state(path):
+        return None
+    try:
+        obj = _strict_json_loads(_read_bounded_text(path, MAX_TELEMETRY_FILE_BYTES))
+    except Exception:
+        return None
+    return obj if isinstance(obj, Mapping) else None
+
+
+def _resolve_state_root_from(state_dir: Optional[Path | str]) -> Path:
+    if state_dir is None:
+        return Path(__file__).resolve().parents[1] / "state"
+    p = Path(state_dir)
+    if p.name.lower() == "paper":
+        return p.parent
+    return p
+
+
+def audit_forward_books(
+    state_dir: Optional[Path | str] = None,
+    now_utc: Optional[datetime | str | int | float | Decimal] = None,
+    *,
+    scale_jump_threshold_pct: Decimal | int | str = DEFAULT_SCALE_ANOMALY_JUMP_PCT,
+    adverse_drop_threshold_pct: Decimal | int | str = DEFAULT_ADVERSE_DEPEG_DROP_PCT,
+) -> Dict[str, Any]:
+    """Strictly read-only deterministic audit of forward-scored books (`rotation_calm`, `ts_trend`, `fresh_fade`).
+
+    Never modifies or overwrites any historical parquet/JSON/JSONL file. Produces viewer-safe,
+    zero-raw-float diagnostics explaining:
+      1. `rotation_calm` single-day >25% spot-identity scale jumps & XMR1 depeg (`scale_anomaly_flagged`).
+      2. `ts_trend` exact forward-record & summary-mapping status (why UI may show `"no forward record yet"`
+         when `hl_shadow.score_multi()` writes `trend_daily.parquet` without a `summary["ts_trend"]` key).
+      3. `fresh_fade` exact HL_EDGE §56 `DEFINED_FROM = 2026-12-04T00:00:00Z` 28-day warm-up eligibility status.
+    """
+    now_dt = _coerce_utc_datetime(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+    jump_lim = _parse_decimal_strict(scale_jump_threshold_pct)
+    drop_lim = _parse_decimal_strict(adverse_drop_threshold_pct)
+    if jump_lim is None or jump_lim <= _ZERO:
+        raise ValueError("scale_jump_threshold_pct must be positive")
+    if drop_lim is None or drop_lim >= _ZERO:
+        raise ValueError("adverse_drop_threshold_pct must be negative")
+
+    state_root = _resolve_state_root_from(state_dir)
+    if _is_inside_forbidden_state(state_root):
+        raise PermissionError("Refusing to read state/mainnet or state/testnet in forward book auditor")
+
+    hl_shadow_dir = state_root / "fund" / "hl_shadow"
+    hl_summary = _safe_read_json_mapping(hl_shadow_dir / "summary.json") if hl_shadow_dir.is_dir() else None
+
+    # ---- 1. rotation_calm spot-identity & >25% single-day scale-jump anomaly audit ----
+    rc_series: Optional[Tuple[List[str], List[Any]]] = None
+    rc_source = None
+    if hl_shadow_dir.is_dir():
+        for fname in ("rotation_calm_daily.parquet", "rotation_calm_daily.json", "rotation_calm_daily.csv"):
+            cand = hl_shadow_dir / fname
+            if cand.is_file() and not cand.is_symlink():
+                rc_series = _safe_read_daily_series_file(cand)
+                if rc_series is not None:
+                    rc_source = f"state/fund/hl_shadow/{fname}"
+                    break
+
+    rc_summary_raw = hl_summary.get("rotation_calm") if isinstance(hl_summary, Mapping) and isinstance(hl_summary.get("rotation_calm"), Mapping) else None
+    rc_verdict = str(rc_summary_raw.get("verdict") or "UNKNOWN").upper() if rc_summary_raw else "UNRECORDED"
+    rc_weeks = int(rc_summary_raw.get("weeks") or 0) if rc_summary_raw and not isinstance(rc_summary_raw.get("weeks"), bool) else 0
+    rc_sum_total_pct: Optional[Decimal] = None
+    rc_sum_worst_pct: Optional[Decimal] = None
+    if rc_summary_raw is not None:
+        try:
+            tr = _parse_decimal_strict(rc_summary_raw.get("total_return"))
+            wd = _parse_decimal_strict(rc_summary_raw.get("worst_day"))
+            rc_sum_total_pct = (tr * _HUNDRED) if tr is not None else None
+            rc_sum_worst_pct = (wd * _HUNDRED) if wd is not None else None
+        except ValueError:
+            pass
+
+    if rc_series is not None:
+        rc_anomaly = detect_daily_return_scale_anomalies(
+            rc_series[0],
+            rc_series[1],
+            scale_jump_threshold_pct=jump_lim,
+            adverse_drop_threshold_pct=drop_lim,
+        )
+    else:
+        rc_anomaly = detect_daily_return_scale_anomalies(
+            (),
+            (),
+            scale_jump_threshold_pct=jump_lim,
+            adverse_drop_threshold_pct=drop_lim,
+        )
+
+    # Also catch summary-level contradiction (e.g. +61.31% week 3 FAILED with worst_day <= -1% when daily file is absent)
+    summary_contradiction = bool(
+        rc_verdict == "FAILED"
+        and rc_sum_total_pct is not None
+        and rc_sum_total_pct > jump_lim
+        and rc_sum_worst_pct is not None
+        and rc_sum_worst_pct <= Decimal("-1.00")
+    )
+    rc_scale_flagged = bool(rc_anomaly["scale_anomaly_flagged"] or summary_contradiction)
+    if summary_contradiction and not rc_anomaly["scale_anomaly_flagged"]:
+        rc_anomaly["scale_anomaly_flagged"] = True
+        rc_anomaly["restatement_recommended"] = True
+
+    spot_pin_doc = _safe_read_json_mapping(hl_shadow_dir / "spot_identity.json") if hl_shadow_dir.is_dir() else None
+    spot_pin_present = spot_pin_doc is not None
+    spot_pin_blocking = 0
+    if isinstance(spot_pin_doc, Mapping) and isinstance(spot_pin_doc.get("last"), Mapping):
+        blk = spot_pin_doc["last"].get("blocking")
+        if isinstance(blk, Mapping):
+            spot_pin_blocking = len(blk)
+    restatement_present = (
+        (hl_shadow_dir / "rotation_calm_restatement_seen_dates_NOT_EVIDENCE.parquet").is_file()
+        if hl_shadow_dir.is_dir()
+        else False
+    )
+
+    if rc_scale_flagged:
+        rc_status = "SCALE_ANOMALY_FLAGGED_RESTATEMENT_NEEDED"
+        rc_diag = (
+            "rotation_calm daily record contains an anomalous single-day >25% spot-identity scale jump "
+            "or failed/outlier contradiction (historical append-only series kept strictly read-only & untampered; "
+            "owner action: enable CANONICAL_SPOT_ONLY and run hl_shadow.restate_rotation_calm)."
+        )
+    elif rc_anomaly["adverse_depeg_flagged"]:
+        rc_status = "ADVERSE_DEPEG_FLAGGED_RESTATEMENT_NEEDED"
+        rc_diag = (
+            "rotation_calm daily record contains a severe single-day adverse depeg drop (<= -10%, e.g. XMR1 non-canonical "
+            "spot depeg); historical file kept read-only & untampered."
+        )
+    elif rc_series is not None or rc_summary_raw is not None:
+        rc_status = "CLEAN_RECORD"
+        rc_diag = "rotation_calm forward record has no single-day >25% scale jumps or <= -10% depeg outliers."
+    else:
+        rc_status = "DATA_ABSENT_CLEAN_CI"
+        rc_diag = "No local state/fund/hl_shadow/rotation_calm record present in this checkout."
+
+    rotation_calm_diag: Dict[str, Any] = {
+        "book": "rotation_calm",
+        "status": rc_status,
+        "scale_anomaly_flagged": rc_scale_flagged,
+        "adverse_depeg_flagged": bool(rc_anomaly["adverse_depeg_flagged"]),
+        "summary_contradiction_flagged": summary_contradiction,
+        "recorded_verdict": rc_verdict,
+        "recorded_weeks": rc_weeks,
+        "recorded_total_return_pct": _decimal_str(rc_sum_total_pct, places=_Q2) if rc_sum_total_pct is not None else None,
+        "recorded_worst_day_pct": _decimal_str(rc_sum_worst_pct, places=_Q2) if rc_sum_worst_pct is not None else None,
+        "source_file": rc_source,
+        "spot_identity_pin_present": spot_pin_present,
+        "spot_identity_blocking_count": spot_pin_blocking,
+        "restatement_file_present": restatement_present,
+        "historical_files_untampered": True,
+        "anomaly_audit": rc_anomaly,
+        "plain_english_diagnosis": rc_diag,
+    }
+
+    # ---- 2. ts_trend forward-record & summary-mapping eligibility diagnostics ----
+    trend_series: Optional[Tuple[List[str], List[Any]]] = None
+    trend_source = None
+    if hl_shadow_dir.is_dir():
+        for fname in ("trend_daily.parquet", "trend_daily.json", "trend_daily.csv", "ts_trend_daily.parquet"):
+            cand = hl_shadow_dir / fname
+            if cand.is_file() and not cand.is_symlink():
+                trend_series = _safe_read_daily_series_file(cand)
+                if trend_series is not None:
+                    trend_source = f"state/fund/hl_shadow/{fname}"
+                    break
+    trend_targets_doc = _safe_read_json_mapping(hl_shadow_dir / "trend_targets.json") if hl_shadow_dir.is_dir() else None
+    trend_targets_as_of = redact_viewer_text(str(trend_targets_doc.get("as_of") or "")).strip()[:20] if isinstance(trend_targets_doc, Mapping) else None
+    if not trend_targets_as_of:
+        trend_targets_as_of = None
+    summary_has_ts_trend = isinstance(hl_summary, Mapping) and isinstance(hl_summary.get("ts_trend"), Mapping)
+    summary_has_trend = isinstance(hl_summary, Mapping) and isinstance(hl_summary.get("trend"), Mapping)
+
+    alloc_dir = state_root / "fund" / "dynamic"
+    alloc_doc = _safe_read_json_mapping(alloc_dir / "allocation.json") if alloc_dir.is_dir() else None
+    dyn_sleeves = alloc_doc.get("sleeves") if isinstance(alloc_doc, Mapping) and isinstance(alloc_doc.get("sleeves"), Mapping) else {}
+    dyn_alias_present = "trend" in dyn_sleeves or "ts_trend" in dyn_sleeves
+
+    trend_days = len(trend_series[0]) if trend_series is not None else 0
+    trend_weeks = trend_days // 7
+    trend_first = trend_series[0][0] if (trend_series is not None and trend_series[0]) else None
+    trend_last = trend_series[0][-1] if (trend_series is not None and trend_series[0]) else None
+    trend_anomaly = (
+        detect_daily_return_scale_anomalies(trend_series[0], trend_series[1], scale_jump_threshold_pct=jump_lim, adverse_drop_threshold_pct=drop_lim)
+        if trend_series is not None
+        else None
+    )
+
+    if summary_has_ts_trend:
+        ts_status = "SUMMARY_RECORDED"
+        ts_diag = f"ts_trend forward record is present in hl_shadow/summary.json ({trend_days} daily rows, {trend_weeks} weeks)."
+    elif trend_days > 0:
+        ts_status = "DAILY_PARQUET_PRESENT_UNMAPPED_IN_SUMMARY"
+        ts_diag = (
+            f"ts_trend has {trend_days} scored daily rows ({trend_weeks} weeks, {trend_first}..{trend_last}) in "
+            f"{trend_source}, but hl_shadow/summary.json and hl_status.BOOKS omit the 'ts_trend' key (it is stored "
+            "under alias 'trend' for multi_10/20/30 and dynamic allocation), causing UI 'no forward record yet'."
+        )
+    elif trend_targets_doc is not None or dyn_alias_present:
+        ts_status = "TARGETS_ACTIVE_AWAITING_DAILY_RECORD"
+        ts_diag = "ts_trend targets/allocation exist under alias 'trend', awaiting scored daily returns in trend_daily.parquet."
+    else:
+        ts_status = "NO_FORWARD_RECORD_YET"
+        ts_diag = (
+            "No local state/fund/hl_shadow/trend_daily.parquet or summary['ts_trend'] record found yet "
+            "(hl_shadow.score_multi requires >=120d history warmup before emitting trend_daily.parquet)."
+        )
+
+    ts_trend_diag: Dict[str, Any] = {
+        "book": "ts_trend",
+        "eligibility_status": ts_status,
+        "trend_daily_present": trend_series is not None and trend_days > 0,
+        "trend_daily_days": trend_days,
+        "trend_daily_weeks": trend_weeks,
+        "trend_daily_first_day": trend_first,
+        "trend_daily_last_day": trend_last,
+        "source_file": trend_source,
+        "trend_targets_present": trend_targets_doc is not None,
+        "trend_targets_as_of": trend_targets_as_of,
+        "summary_has_ts_trend_key": summary_has_ts_trend,
+        "summary_has_trend_key": summary_has_trend,
+        "dynamic_allocation_alias_present": dyn_alias_present,
+        "scale_anomaly_flagged": bool(trend_anomaly["scale_anomaly_flagged"]) if trend_anomaly else False,
+        "plain_english_diagnosis": ts_diag,
+    }
+
+    # ---- 3. fresh_fade HL_EDGE §56 DEFINED_FROM warm-up & desk_books eligibility diagnostics ----
+    defined_from_dt = _coerce_utc_datetime(FRESH_FADE_DEFINED_FROM_UTC)
+    assert defined_from_dt is not None
+    rem_sec = max(Decimal("0"), Decimal(str((defined_from_dt - now_dt).total_seconds())))
+    days_until_defined = (rem_sec / Decimal("86400")).quantize(_Q2, rounding=ROUND_HALF_UP)
+    is_past_defined = now_dt >= defined_from_dt
+
+    ff_done_doc = _safe_read_json_mapping(state_root / "fresh_flow" / "done.json") if (state_root / "fresh_flow").is_dir() else None
+    ff_done_hour = redact_viewer_text(str(ff_done_doc.get("hour") or "")).strip()[:25] if isinstance(ff_done_doc, Mapping) else None
+    if not ff_done_hour:
+        ff_done_hour = None
+
+    ff_journal_entries = 0
+    ff_scored_days = 0
+    ff_nonzero_weight_days = 0
+    ff_last_day: Optional[str] = None
+    db_journal = state_root / "desk_books" / "journal.jsonl"
+    if db_journal.is_file() and not db_journal.is_symlink() and not _is_inside_forbidden_state(db_journal):
+        try:
+            raw_j = _read_bounded_text(db_journal, MAX_TELEMETRY_FILE_BYTES)
+            for ln in raw_j.splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    row = _strict_json_loads(s)
+                except ValueError:
+                    continue
+                if isinstance(row, Mapping) and str(row.get("book") or "") == "fresh_fade":
+                    ff_journal_entries += 1
+                    if row.get("scored") is True:
+                        ff_scored_days += 1
+                    w = row.get("weights")
+                    if isinstance(w, Mapping) and len(w) > 0:
+                        ff_nonzero_weight_days += 1
+                    d_str = str(row.get("day") or "").strip()[:10]
+                    if d_str:
+                        ff_last_day = d_str
+        except (OSError, ValueError):
+            pass
+
+    if ff_scored_days > 0:
+        ff_status = "ACTIVE_SCORING"
+        ff_diag = f"fresh_fade is actively scoring ({ff_scored_days} scored day(s) recorded through {ff_last_day or 'latest'})."
+    elif not is_past_defined:
+        ff_status = "WAITING_FOR_DEFINED_FROM_WARMUP"
+        ff_diag = (
+            f"0 scored days is expected by design (HL_EDGE s56): fresh_flow requires a 28-day tape baseline and is "
+            f"undefined before {FRESH_FADE_DEFINED_FROM_UTC} ({_decimal_str(days_until_defined, places=_Q2)} day(s) remaining; "
+            "first scored day occurs the UTC day after the first non-empty post-gate decision)."
+        )
+    else:
+        ff_status = "ELIGIBLE_AWAITING_FIRST_SCORED_DAY"
+        ff_diag = (
+            f"fresh_fade passed DEFINED_FROM ({FRESH_FADE_DEFINED_FROM_UTC}) with {ff_nonzero_weight_days} non-empty decision day(s) "
+            "and 0 scored days yet; requires >=12 fresh_flow hours and >=12 eligible crypto coins at the 23:00 UTC reading."
+        )
+
+    fresh_fade_diag: Dict[str, Any] = {
+        "book": "fresh_fade",
+        "eligibility_status": ff_status,
+        "defined_from_utc": FRESH_FADE_DEFINED_FROM_UTC,
+        "is_past_defined_from": is_past_defined,
+        "days_until_defined": _decimal_str(days_until_defined, places=_Q2),
+        "fresh_flow_done_hour_utc": ff_done_hour,
+        "journal_entries_count": ff_journal_entries,
+        "scored_days": ff_scored_days,
+        "nonzero_weight_days": ff_nonzero_weight_days,
+        "last_journal_day": ff_last_day,
+        "plain_english_diagnosis": ff_diag,
+    }
+
+    flagged_forward_books = [
+        name
+        for name, item in (("rotation_calm", rotation_calm_diag), ("ts_trend", ts_trend_diag))
+        if item.get("scale_anomaly_flagged") is True
+    ]
+    return {
+        "as_of_utc": _iso_utc(now_dt),
+        "read_only": True,
+        "historical_files_untampered": True,
+        "scale_jump_threshold_pct": _decimal_str(jump_lim, places=_Q2),
+        "scale_anomalies_flagged_count": len(flagged_forward_books),
+        "scale_anomaly_books": flagged_forward_books,
+        "rotation_calm": rotation_calm_diag,
+        "ts_trend": ts_trend_diag,
+        "fresh_fade": fresh_fade_diag,
+    }
 
 
 def _compute_fleet_health_and_bullets(
@@ -1828,6 +2379,8 @@ def audit_paper_books(
     if _is_inside_forbidden_state(paper_dir):
         raise PermissionError("Refusing to read state/mainnet or state/testnet — paper auditor is state/paper only")
 
+    forward_books_audit = audit_forward_books(state_dir=paper_dir, now_utc=now_dt)
+
     bucket_counts: Dict[str, int] = {b: 0 for b in ALL_BUCKETS}
     buckets: Dict[str, List[str]] = {b: [] for b in ALL_BUCKETS}
 
@@ -1860,6 +2413,7 @@ def audit_paper_books(
                 "active_max_age_minutes": _decimal_str(active_limit, places=_Q2),
                 "paused_max_age_minutes": _decimal_str(paused_limit, places=_Q2),
                 "max_future_skew_minutes": _decimal_str(MAX_FUTURE_SKEW_MINUTES, places=_Q2),
+                "scale_anomaly_jump_pct": _decimal_str(DEFAULT_SCALE_ANOMALY_JUMP_PCT, places=_Q2),
             },
             "summary": {
                 "total_books_discovered": 0,
@@ -1872,6 +2426,7 @@ def audit_paper_books(
                 "halted_books_count": 0,
                 "stale_continuous_active_count": 0,
                 "stale_continuous_active_books": [],
+                "scale_anomalies_flagged_count": int(forward_books_audit["scale_anomalies_flagged_count"]),
                 "skipped_secret_or_script_files": 0,
                 "active_equity_usd": "0.00",
                 "active_pnl_usd": "0.00",
@@ -1887,6 +2442,7 @@ def audit_paper_books(
             "buckets": buckets,
             "summary_bullets": bullets,
             "book_cards": [],
+            "forward_books_audit": forward_books_audit,
         }
 
     resolved_root = paper_dir.resolve()
@@ -2030,6 +2586,9 @@ def audit_paper_books(
         paused_max_age_minutes=paused_limit,
     )
 
+    card_scale_anomalies = sum(1 for c in cards if c.scale_anomaly_flagged)
+    total_scale_anomalies = card_scale_anomalies + int(forward_books_audit["scale_anomalies_flagged_count"])
+
     return {
         "as_of_utc": _iso_utc(now_dt),
         "now_ms": int(now_dt.timestamp() * 1000),
@@ -2042,6 +2601,7 @@ def audit_paper_books(
             "active_max_age_minutes": _decimal_str(active_limit, places=_Q2),
             "paused_max_age_minutes": _decimal_str(paused_limit, places=_Q2),
             "max_future_skew_minutes": _decimal_str(MAX_FUTURE_SKEW_MINUTES, places=_Q2),
+            "scale_anomaly_jump_pct": _decimal_str(DEFAULT_SCALE_ANOMALY_JUMP_PCT, places=_Q2),
         },
         "summary": {
             "total_books_discovered": len(cards),
@@ -2054,6 +2614,7 @@ def audit_paper_books(
             "halted_books_count": len(halted_books),
             "stale_continuous_active_count": len(stale_continuous_books),
             "stale_continuous_active_books": stale_continuous_books,
+            "scale_anomalies_flagged_count": total_scale_anomalies,
             "skipped_secret_or_script_files": skipped_secret_files,
             "active_equity_usd": _decimal_str(active_equity, places=_Q2),
             "active_pnl_usd": _decimal_str(active_pnl, places=_Q2),
@@ -2069,6 +2630,7 @@ def audit_paper_books(
         "buckets": buckets,
         "summary_bullets": bullets,
         "book_cards": [card.to_dict() for card in cards],
+        "forward_books_audit": forward_books_audit,
     }
 
 
@@ -2118,6 +2680,7 @@ def build_paper_book_health_snapshot(
         "buckets": audit["buckets"],
         "summary_bullets": audit["summary_bullets"],
         "book_cards": audit["book_cards"],
+        "forward_books_audit": audit["forward_books_audit"],
     }
 
     _assert_viewer_safe_payload(payload)
@@ -2177,12 +2740,15 @@ __all__ = [
     "CADENCE_HISTORICAL_STUDY",
     "CADENCE_SCHEDULED_DAILY_WEEKLY",
     "DEFAULT_ACTIVE_MAX_AGE_MINUTES",
+    "DEFAULT_ADVERSE_DEPEG_DROP_PCT",
     "DEFAULT_PAUSED_MAX_AGE_MINUTES",
+    "DEFAULT_SCALE_ANOMALY_JUMP_PCT",
     "EXECUTION_MODE",
     "FLEET_HEALTH_CORRUPT_BOOK_DETECTED",
     "FLEET_HEALTH_HEALTHY_LIVE",
     "FLEET_HEALTH_OFFLINE_NO_BOOKS",
     "FLEET_HEALTH_WARNING_STALE_ACTIVE",
+    "FRESH_FADE_DEFINED_FROM_UTC",
     "KNOWN_PAPER_BOOK_CATALOG",
     "LIVE_ORDER_CAPABLE",
     "MAX_FUTURE_SKEW_MINUTES",
@@ -2190,12 +2756,14 @@ __all__ = [
     "PaperBookCard",
     "SCHEMA",
     "TARGET_CONTROL_CENTER_VERSION",
+    "audit_forward_books",
     "audit_paper_books",
     "build_paper_book_health_snapshot",
     "canonical_json",
     "classify_paper_book_bucket",
     "compute_snapshot_sha256",
     "describe_paper_book",
+    "detect_daily_return_scale_anomalies",
     "main",
     "redact_viewer_text",
     "sanitize_viewer_payload",
