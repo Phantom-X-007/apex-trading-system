@@ -1,4 +1,4 @@
-/* APEX Frontier Command OS: design system layer (frontier_os.css, Wave 39-B, v23.1.0).
+/* APEX Frontier Command OS: design system layer (frontier_os.css, Wave 39-B, v23.2.0).
    Sits on top of app.css + wow_skin.css. Every selector is namespaced .fos-* or keyed by
    [data-edition], so loading this file changes nothing until the shell opts in.
 
@@ -2361,4 +2361,85 @@ body[data-edition="terminal"] #btn-hide,
     padding: 0 12px;
   }
 }
+
+/* Wave 53 v23.2.0: PAPER + LIVE MAINNET ONLY · ZERO TESTNET policy badge & 7-Rail Micro-Canary strip */
+.w53-policy-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: var(--fos-r-sm, 8px);
+  border: 1px solid rgba(52, 211, 153, 0.38);
+  background: linear-gradient(90deg, rgba(52, 211, 153, 0.09), rgba(255, 106, 43, 0.06));
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.w53-policy-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.w53-policy-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-family: var(--fos-font-mono, monospace);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #34d399;
+  background: rgba(52, 211, 153, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  overflow-wrap: anywhere;
+}
+.w53-canary-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-family: var(--fos-font-mono, monospace);
+  font-size: 11px;
+  font-weight: 600;
+  color: #ff9b6b;
+  background: rgba(255, 106, 43, 0.12);
+  border: 1px solid rgba(255, 106, 43, 0.36);
+  overflow-wrap: anywhere;
+}
+.w53-policy-meta {
+  font-size: 12px;
+  color: var(--fos-text2, #cfd4dc);
+  line-height: 1.4;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.v15-pillar-card,
+.v23-panel,
+.v15-panel {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.v15-pillar-card .lt-bot-head,
+.v23-panel .zc-title-row {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.v15-pillar-card .pill,
+.v23-panel .pill,
+.v15-panel .pill,
+.w53-policy-badge,
+.w53-canary-chip {
+  white-space: normal;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+
 

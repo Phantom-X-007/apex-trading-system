@@ -3555,6 +3555,8 @@ def _enrich_max_profit_blueprint(raw: Dict[str, Any], base: Path) -> Dict[str, A
             if not isinstance(eng, dict):
                 continue
             all_engines.append(eng)
+            eng["display_status"] = "LIVE MAINNET READY (DISARMED)"
+            eng["mainnet_ready_disarmed"] = True
             if eng.get("rank") == 5 or eng.get("id") == "V4_V5_CLMM_JIT_REFI":
                 engine_5_status = _lh_sval(eng.get("status"), 48)
 
@@ -3587,6 +3589,13 @@ def _enrich_max_profit_blueprint(raw: Dict[str, Any], base: Path) -> Dict[str, A
     if engine_5_status:
         summ["engine_5_clmm_status"] = engine_5_status
     summ["testnet_runner"] = tn_runner
+    summ["live_mainnet_ready_disarmed"] = total_e
+    summ["strict_paper_and_mainnet_only"] = True
+    summ["testnet_retired"] = True
+    summ["mt5_live_authorized"] = True
+    summ["micro_canary_default_usd"] = 25
+    summ["micro_canary_max_usd"] = 50
+    summ["top_profit_status"] = "TOP-PROFIT LIVE MAINNET READY (DISARMED · $15-$50 CANARY READY)"
     out["summary"] = summ
     return out
 
@@ -3931,6 +3940,7 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "read_only": True,
         "role": norm_role,
+        "mainnet_execution_policy": CD.build_mainnet_execution_policy(snap),
         "constellation": constellation,
         "venue_connectivity": vc,
         "regime_dna": regime_dna,

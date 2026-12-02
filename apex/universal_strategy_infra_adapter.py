@@ -109,6 +109,13 @@ from apex.cross_exchange_edge_loophole_matrix import (
 PAPER_SHADOW_ONLY: bool = True
 LIVE_ORDER_CAPABLE: bool = False
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+# Wave 53 Owner Directive (2026-12-02): strictly 2 modes — PAPER ($0) + LIVE MAINNET ($15-$50/order micro-canary -> full);
+# zero testnet detours; IC Markets MT5 authorized for real live money (all 7 rails ship disarmed by default).
+EXECUTION_MODES: tuple[str, ...] = ("PAPER", "LIVE_MAINNET")
+TESTNET_RETIRED: bool = True
+MT5_LIVE_AUTHORIZED: bool = True
+MICRO_CANARY_DEFAULT_USD: str = "25.00"
+MICRO_CANARY_MAX_USD: str = "50.00"
 SCHEMA: str = "apex.universal_strategy_registry.v1"
 CONTROL_CENTER_TARGET_VERSION: str = "21.14.0"
 WAVE: str = "33-B"
@@ -251,6 +258,12 @@ VALID_QUANT_PROOF_GATES: tuple[str, ...] = (
 ARMING_STATE_DISARMED = "DISARMED_BY_DEFAULT"
 
 
+def display_venue_tag(venue_id: str) -> str:
+    """Display tag for venues (maps legacy matrix id ``icmarkets_mt5_demo`` to live ``icmarkets_mt5``)."""
+    v = str(venue_id or "").strip()
+    return "icmarkets_mt5" if v == "icmarkets_mt5_demo" else v
+
+
 @dataclass(frozen=True)
 class LiveExecutionRailSpec:
     """Declarative metadata for one Lane B live execution rail (never imported here)."""
@@ -265,6 +278,7 @@ class LiveExecutionRailSpec:
     description: str
 
     def to_dict(self) -> dict[str, Any]:
+        disp_venues = [display_venue_tag(v) for v in self.venues]
         return {
             "rail_index": self.rail_index,
             "rail_id": self.rail_id,
@@ -276,6 +290,12 @@ class LiveExecutionRailSpec:
             "live_rail_status": LIVE_RAIL_STATUS_BUILT_DISARMED,
             "lane": LANE_B,
             "venues": list(self.venues),
+            "display_venues": disp_venues,
+            "venue_display_label": (
+                "IC Markets MT5 (Live Real · Disarmed)"
+                if self.rail_id == LIVE_RAIL_MT5_GOLD_FX
+                else ", ".join(disp_venues)
+            ),
             "description": self.description,
         }
 
@@ -319,7 +339,7 @@ LIVE_EXECUTION_RAILS: tuple[LiveExecutionRailSpec, ...] = (
         default_arming_value="0",
         arming_state=ARMING_STATE_DISARMED,
         venues=("icmarkets_mt5_demo",),
-        description="IC Markets MT5 Gold, FX, commodities, and index CFD bridge (demo-guarded and disarmed by default).",
+        description="IC Markets MT5 Gold, FX, commodities, and index CFD bridge (live real-money authorized under 2026-12-02 owner directive; disarmed by default; PAPER -> $15-$50 micro-canary -> LIVE MAINNET).",
     ),
     LiveExecutionRailSpec(
         rail_index=5,
@@ -940,8 +960,8 @@ _CATALOG_ROWS: tuple[CatalogSpec, ...] = (
        helper_role="SIGNAL_FILTER"),
     _c("strategies/microstructure_alpha", "Order-Flow Imbalance Maker Alpha", DESK_FLOW, (_HL, _BN), AC_CRYPTO_PERP, _AUTO,
        "Uses order-flow imbalance and VPIN toxicity to quote on the right side of short-term flow and step away from informed traders."),
-    _c("strategies/mt5_macro_fx_commodities_engine", "MT5 Macro FX and Commodities (Demo)", DESK_TREND, (_MT5,), AC_FX_CFD, _AUTO,
-       "Trades FX, metals, energy and index CFDs on the IC Markets MT5 demo account only, following macro trends that slower discretionary traders feed."),
+    _c("strategies/mt5_macro_fx_commodities_engine", "IC Markets MT5 Macro FX and Commodities (Live Real · Disarmed)", DESK_TREND, (_MT5,), AC_FX_CFD, _AUTO,
+       "Trades FX, metals, energy and index CFDs on IC Markets MT5 (real live money authorized under 2026-12-02 owner directive; disarmed by default; PAPER -> $15-$50 micro-canary -> LIVE MAINNET)."),
     _c("strategies/onchain_defi_vrp_events_engine", "Options VRP and On-Chain Event Engine", DESK_RATE, (_DER, _HL, _EVM), AC_OPTIONS, _AUTO,
        "Sells capped-wing option variance when implied volatility is rich and trades on-chain stablecoin flows and macro event days, collecting premium that hedgers overpay."),
     _c("strategies/options_vol_surface", "Options Volatility Surface Engine", DESK_RATE, (_DER,), AC_OPTIONS, _AUTO,
@@ -1173,6 +1193,8 @@ _CATALOG_ROWS: tuple[CatalogSpec, ...] = (
        "The Hyperliquid perp leg of the pair on the existing desk order path; catalogued only, never imported here.", helper_role="VENUE_CLIENT"),
     _c("carry_exec/sim", "Pair Executor Venue Simulator", DESK_CARRY, (_BN, _HL), AC_BASIS, STATUS_HELPER,
        "Deterministic simulator of both venues for the pair executor's tests; it trades nothing itself.", helper_role="SIMULATOR"),
+    _c("carry_exec/venue_adapters", "Pair Executor OKX and Bybit Venue Adapters", DESK_CARRY, (_OKX, _BY), AC_CRYPTO_PERP, STATUS_HELPER,
+       "OKX and Bybit linear-perp leg parity adapters and read-only transfer advisory for the Lane B pair executor; catalogued only, never imported here.", helper_role="VENUE_CLIENT"),
 )
 
 CURATED_CATALOG: Mapping[str, CatalogSpec] = MappingProxyType({row.key: row for row in _CATALOG_ROWS})
@@ -1598,6 +1620,7 @@ def _build_entry(spec: CatalogSpec, facts: ModuleFacts, *, curated: bool) -> dic
         "desk": spec.desk,
         "desk_name": MASTER_DESKS[spec.desk],
         "primary_venues": list(spec.venues),
+        "display_venues": [display_venue_tag(v) for v in spec.venues],
         "asset_class": spec.asset_class,
         "lifecycle_status": status,
         "is_active_strategy": active,
@@ -1746,6 +1769,11 @@ def summarize_registry(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "all_rails_disarmed_by_default": all(
             e.get("arming_state", ARMING_STATE_DISARMED) == ARMING_STATE_DISARMED for e in entries
         ),
+        "execution_modes": list(EXECUTION_MODES),
+        "testnet_retired": TESTNET_RETIRED,
+        "mt5_live_authorized": MT5_LIVE_AUTHORIZED,
+        "micro_canary_default_usd": MICRO_CANARY_DEFAULT_USD,
+        "micro_canary_max_usd": MICRO_CANARY_MAX_USD,
     }
 
 
@@ -2570,6 +2598,11 @@ def build_universal_strategy_registry_snapshot(
         "wave": WAVE,
         "control_center_target_version": CONTROL_CENTER_TARGET_VERSION,
         "execution_mode": EXECUTION_MODE,
+        "execution_modes": list(EXECUTION_MODES),
+        "testnet_retired": TESTNET_RETIRED,
+        "mt5_live_authorized": MT5_LIVE_AUTHORIZED,
+        "micro_canary_default_usd": MICRO_CANARY_DEFAULT_USD,
+        "micro_canary_max_usd": MICRO_CANARY_MAX_USD,
         "paper_shadow_only": True,
         "live_order_capable": False,
         "as_of_ms": as_of,
@@ -2647,6 +2680,11 @@ __all__ = [
     "PAPER_SHADOW_ONLY",
     "LIVE_ORDER_CAPABLE",
     "EXECUTION_MODE",
+    "EXECUTION_MODES",
+    "TESTNET_RETIRED",
+    "MT5_LIVE_AUTHORIZED",
+    "MICRO_CANARY_DEFAULT_USD",
+    "MICRO_CANARY_MAX_USD",
     "SCHEMA",
     "UPGRADE_FLAGS",
     "WAVE33_OVERLAY_CONSTANTS",

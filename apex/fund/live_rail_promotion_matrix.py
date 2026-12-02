@@ -60,6 +60,7 @@ from apex.universal_strategy_infra_adapter import (
     ARMING_STATE_DISARMED,
     CLOSED_STRATEGY_IDS,
     DESK_IDS,
+    EXECUTION_MODES,
     LIVE_EXECUTION_RAILS,
     LIVE_RAIL_BY_ID,
     LIVE_RAIL_CEX_MULTI_VENUE,
@@ -74,6 +75,9 @@ from apex.universal_strategy_infra_adapter import (
     LIVE_RAIL_STATUS_HELPER_ONLY,
     LIVE_RAIL_STATUS_RETIRED_PERMANENTLY,
     MASTER_DESKS,
+    MICRO_CANARY_DEFAULT_USD,
+    MICRO_CANARY_MAX_USD,
+    MT5_LIVE_AUTHORIZED,
     QUANT_PROOF_COLLECTING,
     QUANT_PROOF_HELPER_NA,
     QUANT_PROOF_PROVEN_READY,
@@ -81,6 +85,7 @@ from apex.universal_strategy_infra_adapter import (
     RADAR_CLOSED_FAILED_FAMILIES,
     STATUS_CLOSED,
     STATUS_HELPER,
+    TESTNET_RETIRED,
     VALID_LIVE_RAIL_STATUSES,
     VALID_QUANT_PROOF_GATES,
     LiveExecutionRailSpec,
@@ -120,15 +125,38 @@ ESTATE_RETIRED_KINDS: frozenset[str] = frozenset({
     "concept",
 })
 
-# Owner arming gates per rail (declarative plain English, zero secrets / host paths).
+# Owner arming gates per rail (2026-12-02 Owner Policy: strictly PAPER ($0) -> LIVE MAINNET MICRO-CANARY
+# ($15-$50/order hard cap) -> LIVE MAINNET FULL; zero testnet detours; IC Markets MT5 authorized for real live money;
+# all 7 rails ship DISARMED_BY_DEFAULT; zero secrets / host paths).
 RAIL_OWNER_ARMING_GATES: Mapping[str, str] = MappingProxyType({
-    LIVE_RAIL_HL_UNIVERSAL: "Owner sets APEX_HL_UNIVERSAL_LIVE_ARMED=1 + ARM MAINNET + clean 24h testnet soak + exch_stops=true.",
-    LIVE_RAIL_MEV_FLASHLOAN: "Owner sets APEX_FLASHLOAN_MEV_LIVE_ARMED=1 + private WS RPC + verified 18-file MEV lock + gas float.",
-    LIVE_RAIL_CEX_MULTI_VENUE: "Owner sets APEX_CEX_MULTI_VENUE_LIVE_ARMED=1 + withdrawals-disabled CEX API key + independent margin cap.",
-    LIVE_RAIL_MT5_GOLD_FX: "Owner sets APEX_MT5_LIVE_ARMED=1 + explicit IC Markets demo-to-live sign-off (demo-guarded by default).",
-    LIVE_RAIL_DERIBIT_OPTIONS: "Owner sets APEX_DERIBIT_LIVE_ARMED=1 + Deribit options margin approval + capped-wing tail limits.",
-    LIVE_RAIL_PREDICTION_WEATHER: "Owner sets APEX_PREDICTION_LIVE_ARMED=1 + jurisdiction eligibility sign-off + Polygon USDC / Kalshi key.",
-    LIVE_RAIL_DEFI_CLMM_YIELD: "Owner sets APEX_DEFI_CLMM_LIVE_ARMED=1 + audited pool whitelist + delta-hedge perp margin.",
+    LIVE_RAIL_HL_UNIVERSAL: (
+        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order hard cap) -> LIVE MAINNET FULL: "
+        "Owner sets APEX_HL_UNIVERSAL_LIVE_ARMED=1 + ARM MAINNET + exch_stops=true (zero testnet detours)."
+    ),
+    LIVE_RAIL_MEV_FLASHLOAN: (
+        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order gas/tip cap) -> LIVE MAINNET FULL: "
+        "Owner sets APEX_FLASHLOAN_MEV_LIVE_ARMED=1 + private WS RPC + verified 18-file MEV lock + gas float."
+    ),
+    LIVE_RAIL_CEX_MULTI_VENUE: (
+        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order hard cap) -> LIVE MAINNET FULL: "
+        "Owner sets APEX_CEX_MULTI_VENUE_LIVE_ARMED=1 + withdrawals-disabled CEX API key + independent margin cap."
+    ),
+    LIVE_RAIL_MT5_GOLD_FX: (
+        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order hard cap) -> LIVE MAINNET FULL: "
+        "Owner sets APEX_MT5_LIVE_ARMED=1 for authorized real-money IC Markets MT5 live execution (disarmed by default; zero testnet detours)."
+    ),
+    LIVE_RAIL_DERIBIT_OPTIONS: (
+        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order hard cap) -> LIVE MAINNET FULL: "
+        "Owner sets APEX_DERIBIT_LIVE_ARMED=1 + Deribit options margin approval + capped-wing tail limits."
+    ),
+    LIVE_RAIL_PREDICTION_WEATHER: (
+        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order hard cap) -> LIVE MAINNET FULL: "
+        "Owner sets APEX_PREDICTION_LIVE_ARMED=1 + jurisdiction eligibility sign-off + Polygon USDC / Kalshi key."
+    ),
+    LIVE_RAIL_DEFI_CLMM_YIELD: (
+        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order hard cap) -> LIVE MAINNET FULL: "
+        "Owner sets APEX_DEFI_CLMM_LIVE_ARMED=1 + audited pool whitelist + delta-hedge perp margin."
+    ),
 })
 
 
@@ -364,14 +392,15 @@ FAMILY_LIVE_RAIL_IDS: tuple[str, ...] = tuple(f.family_id for f in FAMILY_LIVE_R
 ROUTER_ONLY_COMPANION_FAMILIES: tuple[dict[str, Any], ...] = (
     {
         "family_id": "MACRO_GOLD_SUPERATR",
-        "venue": "icmarkets_mt5_demo",
+        "venue": "icmarkets_mt5",
+        "display_venue": "IC Markets MT5 (Live Real · Disarmed)",
         "target_live_rail_id": LIVE_RAIL_MT5_GOLD_FX,
         "target_live_rail_module": LIVE_RAIL_BY_ID[LIVE_RAIL_MT5_GOLD_FX].module_path,
         "target_arming_env": LIVE_RAIL_BY_ID[LIVE_RAIL_MT5_GOLD_FX].arming_env,
         "live_rail_status": LIVE_RAIL_STATUS_BUILT_DISARMED,
         "quant_proof_gate": QUANT_PROOF_COLLECTING,
         "arming_state": ARMING_STATE_DISARMED,
-        "honesty_note": "Router-only XAUUSD MT5 demo sleeve (demo/tester guarded by default).",
+        "honesty_note": "Router-only XAUUSD IC Markets MT5 sleeve (live real-money authorized under 2026-12-02 owner directive; disarmed by default; PAPER -> $15-$50 micro-canary -> LIVE MAINNET).",
         "live_order_capable": False,
     },
 )
@@ -476,7 +505,7 @@ MASTER_ENGINE_LIVE_RAIL_SPECS: tuple[MasterEngineLiveRailSpec, ...] = (
         source_module="apex/fund/hl_shadow.py",
         target_live_rail_id=LIVE_RAIL_HL_UNIVERSAL,
         quant_proof_gate=QUANT_PROOF_COLLECTING,
-        honesty_note="Native HL carry runs forward on testnet stack_omni; archived carry_maker24/carry_maker_bounded remain RETIRED_PERMANENTLY.",
+        honesty_note="Native HL carry runs PAPER ($0) -> LIVE MAINNET micro-canary ($15-$50/order) -> LIVE MAINNET FULL; archived carry_maker24/carry_maker_bounded remain RETIRED_PERMANENTLY.",
     ),
     MasterEngineLiveRailSpec(
         rank=8,
@@ -509,7 +538,7 @@ MASTER_ENGINE_LIVE_RAIL_SPECS: tuple[MasterEngineLiveRailSpec, ...] = (
         source_module="apex/live/stack_exec.py",
         target_live_rail_id=LIVE_RAIL_HL_UNIVERSAL,
         quant_proof_gate=QUANT_PROOF_PROVEN_READY,
-        honesty_note="Active on HL Testnet with exchange stops; Mainnet strictly disarmed pending owner soak & ARM MAINNET.",
+        honesty_note="PAPER ($0) -> LIVE MAINNET micro-canary ($15-$50/order) -> LIVE MAINNET FULL with exchange stops; zero testnet detours; Mainnet strictly disarmed until owner arms.",
     ),
     MasterEngineLiveRailSpec(
         rank=11,
@@ -690,6 +719,7 @@ def _build_strategy_rows(registry_entries: Sequence[Mapping[str, Any]]) -> list[
             "desk": entry["desk"],
             "desk_name": entry["desk_name"],
             "primary_venues": list(entry["primary_venues"]),
+            "display_venues": list(entry.get("display_venues") or ["icmarkets_mt5" if v == "icmarkets_mt5_demo" else v for v in entry["primary_venues"]]),
             "asset_class": entry["asset_class"],
             "lifecycle_status": entry["lifecycle_status"],
             "is_active_strategy": bool(entry["is_active_strategy"]),
@@ -953,6 +983,11 @@ def build_live_rail_promotion_matrix_snapshot(
         "all_rails_disarmed_by_default": all_disarmed,
         "zero_active_missing_live_rail": active_missing == 0 and fam_missing == 0 and eng_missing == 0,
         "retired_never_resurrected": retired_mapped == 0,
+        "execution_modes": list(EXECUTION_MODES),
+        "testnet_retired": TESTNET_RETIRED,
+        "mt5_live_authorized": MT5_LIVE_AUTHORIZED,
+        "micro_canary_default_usd": MICRO_CANARY_DEFAULT_USD,
+        "micro_canary_max_usd": MICRO_CANARY_MAX_USD,
         "decimal_counts_and_ratios": decimal_counts_and_ratios,
     }
 
@@ -960,6 +995,11 @@ def build_live_rail_promotion_matrix_snapshot(
         "schema": SCHEMA,
         "wave": WAVE,
         "execution_mode": EXECUTION_MODE,
+        "execution_modes": list(EXECUTION_MODES),
+        "testnet_retired": TESTNET_RETIRED,
+        "mt5_live_authorized": MT5_LIVE_AUTHORIZED,
+        "micro_canary_default_usd": MICRO_CANARY_DEFAULT_USD,
+        "micro_canary_max_usd": MICRO_CANARY_MAX_USD,
         "paper_shadow_only": True,
         "live_order_capable": False,
         "arming_state": ARMING_STATE_DISARMED,
@@ -1018,6 +1058,11 @@ def verify_live_rail_matrix_snapshot(snapshot: Mapping[str, Any]) -> bool:
         or snapshot.get("live_order_capable") is not False
         or snapshot.get("execution_mode") != EXECUTION_MODE
         or snapshot.get("arming_state") != ARMING_STATE_DISARMED
+        or snapshot.get("execution_modes") != list(EXECUTION_MODES)
+        or snapshot.get("testnet_retired") is not True
+        or snapshot.get("mt5_live_authorized") is not True
+        or snapshot.get("micro_canary_default_usd") != MICRO_CANARY_DEFAULT_USD
+        or snapshot.get("micro_canary_max_usd") != MICRO_CANARY_MAX_USD
     ):
         return False
     if _has_raw_float(snapshot) or find_viewer_safety_violations(snapshot):
@@ -1312,6 +1357,11 @@ __all__ = [
     "PAPER_SHADOW_ONLY",
     "LIVE_ORDER_CAPABLE",
     "EXECUTION_MODE",
+    "EXECUTION_MODES",
+    "TESTNET_RETIRED",
+    "MT5_LIVE_AUTHORIZED",
+    "MICRO_CANARY_DEFAULT_USD",
+    "MICRO_CANARY_MAX_USD",
     "SCHEMA",
     "WAVE",
     "DEFAULT_OUTPUT_RELPATH",

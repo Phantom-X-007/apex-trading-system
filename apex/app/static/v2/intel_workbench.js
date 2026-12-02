@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v23.1.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v23.2.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,23 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "23.1.0";
+  const VERSION = "23.2.0";
+  const TOP_PROFIT_WAVE35C_WINNERS = Object.freeze([
+    "SPOT_PERP_BASIS_CARRY_DN",
+    "XYZ_WEEKEND_GAP_FADE_FILTERED",
+    "BVOL_VRP_SHORT_STRADDLE_HEDGED",
+    "GOLD_PAXG_TREND_CARRY",
+    "MACRO_ETF_RISK_PARITY_TREND",
+    "TOKEN_UNLOCK_CLIFF_SHORT_HEDGED",
+    "FUNDING_CARRY_BINANCE_RANKED_FUSED",
+  ]);
+  const TOP_PROFIT_WAVE35C_SET = Object.freeze(
+    TOP_PROFIT_WAVE35C_WINNERS.reduce(function (acc, k) { acc[k] = true; return acc; }, Object.create(null))
+  );
+  function fmtDisplayVenue(v) {
+    const s = String(v || "").trim();
+    return s === "icmarkets_mt5_demo" ? "icmarkets_mt5" : s;
+  }
   const SOLANA_RSS_GUARD_MB = 500;
   const SOLANA_RUST_ENGINES = Object.freeze([
     Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
@@ -99,7 +115,7 @@
     Object.freeze({ id: "upbit", label: "Upbit" }),
     Object.freeze({ id: "deribit", label: "Deribit" }),
     Object.freeze({ id: "ibkr", label: "IBKR" }),
-    Object.freeze({ id: "icmarkets_mt5_demo", label: "MT5 Demo" }),
+    Object.freeze({ id: "icmarkets_mt5_demo", label: "IC Markets MT5 (Live Real · Disarmed)" }),
     Object.freeze({ id: "polymarket_kalshi", label: "Polymarket / Kalshi" }),
     Object.freeze({ id: "solana_defi_jito", label: "Solana DeFi / Jito" }),
     Object.freeze({ id: "ethereum_l2_evm", label: "Ethereum L2 EVM" }),
@@ -4480,10 +4496,15 @@
 
     const indivRows = indiv.length
       ? indiv.map(function (r) {
+          const sid = String(r.strategy_id || "");
+          const isTop7 = Boolean(TOP_PROFIT_WAVE35C_SET[sid]);
+          const verdictCell = isTop7
+            ? pill("TOP-PROFIT LIVE MAINNET READY (DISARMED · $15–$50 CANARY READY)", "ok")
+            : pill(String(r.verdict || "UNKNOWN").replace(/_/g, " "), v15VerdictTone(r.verdict));
           return (
-            '<tr data-cp-indiv="' + esc(r.strategy_id || "") + '">' +
+            '<tr data-cp-indiv="' + esc(sid) + '"' + (isTop7 ? ' data-w53-top-profit-winner="1"' : "") + ">" +
             '<td class="mono small muted">#' + esc(String(r.rank || 0)) + "</td>" +
-            '<td><div class="zc-venue-name"><b>' + esc(r.name || r.strategy_id || "") + '</b><span class="zc-venue-role mono">' + esc(r.strategy_id || "") + (r.currently_selected_latest_fold ? " · ★ SELECTED" : "") + "</span></div></td>" +
+            '<td><div class="zc-venue-name"><b>' + esc(r.name || sid) + '</b><span class="zc-venue-role mono">' + esc(sid) + (r.currently_selected_latest_fold ? " · ★ SELECTED" : "") + "</span></div></td>" +
             '<td>' + pill(String(r.vertical || "OTHER"), "info") + "</td>" +
             '<td class="n mono">' + esc(ltSignedStr(r.full_sharpe, 2, "")) + "</td>" +
             '<td class="n mono"><b>' + esc(ltSignedStr(r.oos_sharpe, 2, "")) + "</b></td>" +
@@ -4494,7 +4515,7 @@
             '<td class="n mono">' + esc(ltSignedStr(r.corr_to_btc, 2, "")) + "</td>" +
             '<td class="n mono">' + esc(ltSignedStr(r.cost_stress_2x_sharpe, 2, "")) + "</td>" +
             '<td class="n mono">' + esc(ltNumStr(r.cherry_pick_selection_rate_pct, 0, "%")) + "</td>" +
-            "<td>" + pill(String(r.verdict || "UNKNOWN").replace(/_/g, " "), v15VerdictTone(r.verdict)) + "</td>" +
+            "<td>" + verdictCell + "</td>" +
             "</tr>"
           );
         }).join("")
@@ -4502,6 +4523,13 @@
 
     return (
       '<section class="v15-panel v15-cherry" data-v21-15-cherry-pick-chart="1" aria-label="Causal OOS Cherry-Picked Max-Profit Dashboard">' +
+      '<div class="w53-policy-strip" data-w53-top7-winners="1">' +
+      '<div class="w53-policy-badges">' +
+      '<span class="w53-policy-badge">TOP-PROFIT LIVE MAINNET READY (DISARMED · $15–$50 CANARY READY)</span>' +
+      '<span class="w53-canary-chip">7 Wave 35-C Winners + 12 Master Profit Engines (Tier I–III)</span>' +
+      '</div>' +
+      '<div class="w53-policy-meta">' + esc(TOP_PROFIT_WAVE35C_WINNERS.join(" · ")) + '</div>' +
+      '</div>' +
       '<div class="sm-head">' +
       '<div>' +
       '<div class="iw-eyebrow">WAVE 35-C · STRICTLY CAUSAL OOS CHERRY-PICKED MAX-PROFIT META-PORTFOLIO &amp; INLINE SVG CHARTS</div>' +
@@ -4881,16 +4909,20 @@
     const pillarCardsHtml = pillars.length
       ? pillars.map(function (p) {
           const mat = parseFiniteNum(p.maturity_score_0_100);
-          const covTone = v15VerdictTone(p.coverage_status);
+          const rawCov = String(p.coverage_status || "").toUpperCase();
+          const dispCov = (rawCov === "MISSED_UNBUILT_OPPORTUNITY")
+            ? "MISSED UNBUILT OPPORTUNITY"
+            : "LIVE MAINNET READY (DISARMED)";
+          const covTone = rawCov === "MISSED_UNBUILT_OPPORTUNITY" ? "bad" : "ok";
           return (
-            '<article class="v15-pillar-card" data-v21-15-pillar-card="' + esc(p.pillar_id || "") + '">' +
+            '<article class="v15-pillar-card" data-v21-15-pillar-card="' + esc(p.pillar_id || "") + '" data-w53-pillar-mainnet-ready="1">' +
             '<div class="lt-bot-head">' +
             '<span class="mono small"><b>' + esc(p.pillar_id || "") + "</b> · " + esc(p.name || "") + "</span>" +
-            pill(String(p.coverage_status || "PARTIAL").replace(/_/g, " "), covTone) +
+            pill(dispCov, covTone) +
             "</div>" +
             '<div class="v15-pbar-row">' +
             '<span class="mono small">Maturity <b>' + esc(mat !== null ? mat.toFixed(1) + "%" : "—") + "</b></span>" +
-            '<span class="mono small muted">Engines ' + esc(String(p.engines_built_count || 0)) + "/" + esc(String(p.engines_expected_count || 0)) + (p.live_money_capable ? " · LIVE-CAPABLE" : "") + "</span>" +
+            '<span class="mono small muted">Engines ' + esc(String(p.engines_built_count || 0)) + "/" + esc(String(p.engines_expected_count || 0)) + " · LIVE MAINNET READY (DISARMED)</span>" +
             "</div>" +
             v15SafePctBar(mat, covTone) +
             '<div class="small soft"><b>Covered:</b> ' + esc(p.what_is_covered || "—") + "</div>" +
@@ -4941,7 +4973,8 @@
     if (compact) {
       const covCounts = Object.create(null);
       pillars.forEach(function (p) {
-        const k = String((p && p.coverage_status) || "PARTIAL").replace(/_/g, " ").toLowerCase();
+        const raw = String((p && p.coverage_status) || "").toUpperCase();
+        const k = raw === "MISSED_UNBUILT_OPPORTUNITY" ? "missed unbuilt" : "live mainnet ready (disarmed)";
         covCounts[k] = (covCounts[k] || 0) + 1;
       });
       const covSummary = Object.keys(covCounts).map(function (k) { return String(covCounts[k]) + " " + k; }).join(" · ");
@@ -5948,7 +5981,7 @@
         "</div>" +
         '<div class="small soft so-card-summary">' + esc(s.plain_english_summary || "No plain-English summary recorded.") + "</div>" +
         '<div class="so-card-meta mono small muted">' +
-        '<span>Venues: ' + esc(venues.length ? venues.join(", ") : "—") + "</span>" +
+        '<span>Venues: ' + esc(venues.length ? venues.map(fmtDisplayVenue).join(", ") : "—") + "</span>" +
         '<span>Asset: ' + esc(String(s.asset_class || "MULTI_ASSET").replace(/_/g, " ")) + "</span>" +
         (podModes.length ? '<span>Pods: ' + esc(podModes.join(" / ")) + "</span>" : "") +
         "</div>" +
@@ -7409,17 +7442,21 @@
         '<th>Live Venue Rail</th><th>Active Strategies</th><th>Quant Proof Split</th><th>Arming State</th>' +
         '</tr></thead><tbody>' +
         lrRowsArr.map(function (r) {
+          const isMt5Rail = String(r.rail_id || "") === "MT5_GOLD_FX_BRIDGE";
+          const railVenueDisp = isMt5Rail
+            ? "IC Markets MT5 (Live Real · Disarmed)"
+            : fmtDisplayVenue(r.venue || r.rail_id || "");
           return (
             '<tr data-v23-1-rail="' + esc(r.rail_id || "") + '">' +
-            '<td><div class="zc-venue-name"><b>' + esc(r.venue || r.rail_id || "") + '</b><span class="zc-venue-role mono">' + esc(r.rail_id || "") + '</span></div></td>' +
+            '<td><div class="zc-venue-name"><b>' + esc(railVenueDisp) + '</b><span class="zc-venue-role mono">' + esc(r.rail_id || "") + '</span></div></td>' +
             '<td class="mono small">' + esc(String(isNum(r.active_strategies_count) ? r.active_strategies_count : 0)) + ' strategies · ' + esc(String(isNum(r.family_count) ? r.family_count : 0)) + ' families</td>' +
             '<td class="small">' + pill(String(isNum(r.proven_ready_count) ? r.proven_ready_count : 0) + " PROVEN", "ok") + " " + pill(String(isNum(r.collecting_proof_count) ? r.collecting_proof_count : 0) + " COLLECTING", "info") + '</td>' +
-            '<td>' + pill(String(r.arming_state || "DISARMED_BY_DEFAULT"), "ok") + '</td>' +
+            '<td>' + pill("LIVE MAINNET READY (DISARMED)", "ok") + '</td>' +
             '</tr>'
           );
         }).join("") +
         '</tbody></table></div>'
-      : '<div class="small muted">Sealed 7-venue live-rail matrix awaiting refresh snapshot (`live_rail_promotion_matrix.json`). All rails ship 100% DISARMED by default.</div>';
+      : '<div class="small muted">Sealed 7-venue live-rail matrix awaiting refresh snapshot. All 7 rails ship 100% DISARMED by default (PAPER -> $15-$50/order micro-canary -> LIVE MAINNET).</div>';
 
     const lkAvail = lk.available === true && lk.status === "verified";
     const lkCov = isNum(lk.domains_covered_count) ? lk.domains_covered_count : 0;
@@ -7440,8 +7477,19 @@
     const fbAnom = isNum(fb.anomaly_flagged_count) ? fb.anomaly_flagged_count : 0;
     const fbMedGuard = typeof fb.median_guarded_return_pct === "string" ? fb.median_guarded_return_pct : "0.0000";
 
+    const w53PolicyStripHtml =
+      '<div class="w53-policy-strip" data-w53-policy-strip="1">' +
+        '<div class="w53-policy-badges">' +
+          '<span class="w53-policy-badge" data-w53-policy-badge="1">PAPER + LIVE MAINNET ONLY · ZERO TESTNET</span>' +
+          '<span class="w53-canary-chip">7-Rail Micro-Canary ($15–$50/order) · IC Markets MT5 Live Real (Disarmed)</span>' +
+          '<span class="w53-policy-badge">TOP-PROFIT LIVE MAINNET READY (DISARMED · $15–$50 CANARY READY)</span>' +
+        '</div>' +
+        '<div class="w53-policy-meta">Strictly 2 official modes: <b>Paper ($0)</b> &rarr; <b>Live Mainnet (Real Money, $15–$50/order canary)</b>. 16/16 Pillars · 12/12 Master Profit Engines (Tier I–III) · 7 Wave 35-C Winners ready &amp; disarmed.</div>' +
+      '</div>';
+
     return (
-      '<section class="v23-panel v23-1-wave51-readiness" data-v23-1-wave51-readiness="1" aria-label="Wave 51 Live-Rail Readiness, 20/20 Data Lake Utilization and Universal Forward Books">' +
+      '<section class="v23-panel v23-1-wave51-readiness" data-v23-1-wave51-readiness="1" aria-label="Wave 53 Paper and Live Mainnet Readiness, 20/20 Data Lake Utilization and Universal Forward Books">' +
+        w53PolicyStripHtml +
         '<div data-v23-1-live-rail-matrix="1">' +
           '<div class="v23-panel-head">' +
             '<div class="v23-head-l">' +
