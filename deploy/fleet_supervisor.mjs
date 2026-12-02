@@ -62,6 +62,7 @@ export const STATUS_SCHEMA = "apex.fleet_supervisor.status.v1";
 export const EVENT_SCHEMA = "apex.fleet_supervisor.event.v1";
 export const FLEET_ARM_ENV = "APEX_FLEET_LIVE_ARMED";
 export const HALT_MARKER = "APEX_FLEET_GLOBAL_HALT";
+export const GAS_FLOOR_HALT_MARKER = "APEX_FLEET_GAS_FLOOR_HALT";
 export const EXIT = Object.freeze({ OK: 0, FAILED: 1, USAGE: 2, GLOBAL_HALT: 3 });
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -1011,14 +1012,41 @@ export class FleetSupervisor {
     return path.relative(this.cfg.root, file).split(path.sep).join("/");
   }
 
+  hasGasTelemetrySource() {
+    if (this.gasBalances && typeof this.gasBalances === "object" && Object.keys(this.gasBalances).length > 0) {
+      return true;
+    }
+    if (this.paths.gasBalances) {
+      try {
+        if (fs.statSync(this.paths.gasBalances).isFile()) return true;
+      } catch {
+        /* optional gas_balances.json absent */
+      }
+    }
+    for (const b of this.bots.values()) {
+      const st = b.gasWatchdog && b.gasWatchdog.status;
+      if (st === "OK" || st === "GAS_FLOOR_BREACHED" || st === "INVALID_TELEMETRY_FAIL_CLOSED") {
+        return true;
+      }
+    }
+    return false;
+  }
+
   snapshot(now = this.clock()) {
     const counts = {};
     const bots = {};
     const breachedBots = [];
+    const missingTelemetryBots = [];
     for (const [id, b] of this.bots) {
       counts[b.state] = (counts[b.state] ?? 0) + 1;
       const crashes = b.crashTimes.filter((ts) => now - ts <= this.t.crashWindowMs).length;
-      if (b.gasWatchdog && b.gasWatchdog.breached) breachedBots.push(id);
+      if (b.gasWatchdog) {
+        if (b.gasWatchdog.status === "MISSING_TELEMETRY_FAIL_CLOSED") {
+          missingTelemetryBots.push(id);
+        } else if (b.gasWatchdog.breached) {
+          breachedBots.push(id);
+        }
+      }
       bots[id] = {
         state: b.state,
         enabled: b.spec.enabled,
@@ -1051,6 +1079,7 @@ export class FleetSupervisor {
       const f = resolveGasFloorSpec(asset, this.gasFloors);
       floors[asset] = { min_balance: f.minBalance, min_base_units: f.minBaseUnits.toString(), decimals: f.decimals };
     }
+    const telemetryPresent = this.hasGasTelemetrySource();
     return scrubDeep({
       schema: STATUS_SCHEMA,
       version: SUPERVISOR_VERSION,
@@ -1075,7 +1104,11 @@ export class FleetSupervisor {
       },
       gas_watchdog: {
         ok: breachedBots.length === 0,
+        advisory: !telemetryPresent,
+        mode: telemetryPresent ? "enforcing" : "advisory",
+        telemetry_present: telemetryPresent,
         breached_bots: breachedBots.sort(),
+        missing_telemetry_bots: missingTelemetryBots.sort(),
         floors,
       },
       summary: counts,
@@ -1312,14 +1345,14 @@ export class FleetSupervisor {
     return [...this.bots.values()].filter((b) => b.spec.enabled);
   }
 
-  haltText(now, reason) {
-    return `${HALT_MARKER} ${new Date(now).toISOString()} pid=${process.pid} reason=${reason}\n`;
+  haltText(now, reason, marker = HALT_MARKER) {
+    return `${marker} ${new Date(now).toISOString()} pid=${process.pid} reason=${reason}\n`;
   }
 
-  writeBotHalt(bot, now, reason) {
+  writeBotHalt(bot, now, reason, marker = HALT_MARKER) {
     try {
-      const r = writeFileExclusiveSync(bot.spec.haltFile, this.haltText(now, reason));
-      this.emit(r === "WROTE" ? "BOT_HALT_WRITTEN" : "BOT_HALT_PRESERVED", { bot: bot.spec.id });
+      const r = writeFileExclusiveSync(bot.spec.haltFile, this.haltText(now, reason, marker));
+      this.emit(r === "WROTE" ? "BOT_HALT_WRITTEN" : "BOT_HALT_PRESERVED", { bot: bot.spec.id, marker });
     } catch (e) {
       this.emit("BOT_HALT_WRITE_FAILED", { bot: bot.spec.id, error: scrubSecrets((e && e.code) || "EIO") });
     }
@@ -1454,16 +1487,18 @@ export class FleetSupervisor {
     return null;
   }
 
-  /** Evaluate native gas floor for one bot; emit alerts and fail closed on breach when armed or halt-on-breach is enabled. */
+  /** Evaluate native gas floor for one bot; emit alerts and fail closed on real breach when armed or halt-on-breach is enabled. */
   checkGasFloor(bot, now) {
-    const prevBreached = Boolean(bot.gasWatchdog && bot.gasWatchdog.breached);
+    const isRealBreach = (gw) => Boolean(gw && gw.breached && gw.status !== "MISSING_TELEMETRY_FAIL_CLOSED");
+    const prevBreached = isRealBreach(bot.gasWatchdog);
     const telemetry = this.readGasTelemetry(bot);
     const result = evaluateGasFloor(bot.spec, telemetry, {
       liveArmed: bot.liveEffective === "1",
       floors: this.gasFloors,
     });
     bot.gasWatchdog = result;
-    if (result.breached && !prevBreached) {
+    const nowBreached = isRealBreach(result);
+    if (nowBreached && !prevBreached) {
       this.emit("GAS_FLOOR_BREACHED", {
         bot: bot.spec.id,
         asset: result.asset,
@@ -1471,7 +1506,7 @@ export class FleetSupervisor {
         observed: result.observed,
         status: result.status,
       });
-    } else if (!result.breached && prevBreached) {
+    } else if (!nowBreached && prevBreached) {
       this.emit("GAS_FLOOR_RECOVERED", {
         bot: bot.spec.id,
         asset: result.asset,
@@ -1479,12 +1514,9 @@ export class FleetSupervisor {
         observed: result.observed,
       });
     }
-    const shouldHalt =
-      result.breached &&
-      (this.gasFloorHaltOnBreach ||
-        (bot.liveEffective === "1" && result.status !== "MISSING_TELEMETRY_FAIL_CLOSED"));
+    const shouldHalt = nowBreached && (this.gasFloorHaltOnBreach || bot.liveEffective === "1");
     if (shouldHalt) {
-      this.writeBotHalt(bot, now, `GAS_FLOOR_BREACHED:${result.asset}:${result.status}`);
+      this.writeBotHalt(bot, now, `GAS_FLOOR_BREACHED:${result.asset}:${result.status}`, GAS_FLOOR_HALT_MARKER);
       if (bot.alive()) this.requestStop(bot, "GAS_FLOOR_BREACHED", now);
       else if (["PENDING", "BACKOFF"].includes(bot.state)) bot.state = "BOT_HALTED";
       return false;
@@ -1954,6 +1986,8 @@ export function buildHealthSnapshot(snapshot) {
     quarantined,
     bot_halted: botHalted,
     gas_floor_breached: breached,
+    gas_watchdog_advisory: Boolean(gw.advisory),
+    gas_telemetry_missing: Array.isArray(gw.missing_telemetry_bots) ? gw.missing_telemetry_bots : [],
     bots: botSummary,
   });
 }

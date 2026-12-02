@@ -11,6 +11,9 @@ import gzip
 import hashlib
 import io
 import json
+import os
+import time
+import zlib
 from pathlib import Path
 
 import pandas as pd
@@ -148,3 +151,79 @@ def frame_digest(frame):
                    type(frame.index).__name__, frame.index.names, str(frame.index.dtype))).encode())
     h.update(pd.util.hash_pandas_object(frame, index=True).values.tobytes())
     return h.hexdigest()
+
+
+def ensure_clean_gzip_tail(path: Path, *, chunk_size: int = 65536) -> str:
+    """Verify an existing `.gz` file ends on a complete, CRC-verified gzip member.
+
+    Appending a fresh gzip member after a truncated or corrupt tail poisons all
+    subsequent members of the hour/day file for streaming readers (`gzip.open`).
+    Returns:
+      - 'absent'   if `path` does not exist;
+      - 'clean'    if every byte of `path` belongs to complete gzip members;
+      - 'salvaged' if a valid prefix of complete members existed before a corrupt/truncated
+                   tail (atomically rewrites `path` to retain only the clean prefix);
+      - 'rotated'  if zero complete members existed (0-byte file unlinked; non-empty
+                   corrupt file moved aside to `<name>.corrupt.<ts>.<pid>`).
+    """
+    p = Path(path)
+    if not p.exists():
+        return "absent"
+    raw = p.read_bytes()
+    total = len(raw)
+    if total == 0:
+        p.unlink(missing_ok=True)
+        return "rotated"
+
+    mv = memoryview(raw)
+    pos = 0
+    good_end = 0
+    while pos < total:
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        cursor = pos
+        failed = False
+        while cursor < total and not decomp.eof:
+            end = min(cursor + chunk_size, total)
+            try:
+                decomp.decompress(mv[cursor:end])
+            except (zlib.error, EOFError):
+                failed = True
+                break
+            cursor = end
+        if failed:
+            break
+        try:
+            decomp.flush()
+        except (zlib.error, EOFError):
+            break
+        if not decomp.eof:
+            break
+        member_end = cursor - len(decomp.unused_data)
+        if member_end <= pos:
+            break
+        pos = member_end
+        good_end = pos
+
+    if good_end == total:
+        return "clean"
+
+    if good_end > 0:
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.{time.time_ns()}.salvage.tmp")
+        try:
+            with open(tmp, "wb") as f:
+                f.write(mv[:good_end])
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return "salvaged"
+
+    corrupt = p.with_name(f"{p.name}.corrupt.{int(time.time())}.{os.getpid()}")
+    if corrupt.exists():
+        corrupt = p.with_name(f"{p.name}.corrupt.{time.time_ns()}.{os.getpid()}")
+    os.replace(p, corrupt)
+    return "rotated"

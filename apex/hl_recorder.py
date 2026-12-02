@@ -52,7 +52,7 @@ REFRESH_S = 3600             # targets change daily, and a coin not on tape cann
 # this long, logs it, and the look is tried again at the next refresh; the thread is left to finish on its own.
 IDLE_S = 30.0
 REFRESH_TIMEOUT_S = 60.0
-MAX_COINS = 200              # four subscriptions each, well inside the venue's limit per address
+MAX_COINS = 200              # four subscriptions each, well inside the venue's limit per IP
 BUILDER_TOP = 80             # stock, index and commodity perps: weekend_fade trades thin ones too, and those are where its cost is in doubt
 LOG = Path("logs/hl_recorder.log")
 LOG_MAX_BYTES = 5_000_000
@@ -137,6 +137,10 @@ class Tape:
                     if not held:
                         continue
                     path.parent.mkdir(parents=True, exist_ok=True)
+                    from .tape_io import ensure_clean_gzip_tail
+                    tail_state = ensure_clean_gzip_tail(path)
+                    if tail_state in ("salvaged", "rotated"):
+                        note(f"repaired truncated gzip tail on {path} ({tail_state}) before append")
                     new = not path.exists()
                     data = io.StringIO(newline="")
                     w = csv.writer(data)
@@ -191,6 +195,8 @@ class Recorder:
             t = now_ms if now_ms is not None else int(time.time() * 1000)
             if self.ctx.ok(d["coin"], t):
                 self.tape.add("ctx", [t, d["coin"], c.get("markPx", ""), c.get("oraclePx", ""), c.get("midPx", ""), c.get("funding", ""), c.get("premium", ""), c.get("openInterest", ""), c.get("dayNtlVlm", "")])
+        elif ch == "error":
+            raise ValueError(f"venue error: {str(d)[:120]}")
 
 
 def subscriptions(coins: Iterable[str]) -> List[dict]:

@@ -84,10 +84,16 @@ node deploy/tomorrow_golive_launch.mjs --dry-run-manifest
    - **Verify `deployed_executor.json`** (contract address, owner == cold owner address, treasury == cold treasury address, operator == hot operator address, bytecode hash matches pinned artifact).
    - **IMMEDIATELY delete `APEX_DEPLOYER_KEY` from `mev_bot/.env` (and scrub shell history) and reset `APEX_DEPLOY_ARMED=0`.** Never leave a deployer key on a live VPS!
 
-5. **Arm `mev_bot` v2.5 (Explicit Owner Sign-Off Only):**
+5. **Arm `mev_bot` v2.5 via the Canonical Fleet Supervisor Procedure (Explicit Owner Sign-Off Only):**
    - Verify `mev_bot/verify_launch_lock.mjs --require-artifact` still passes 18/18.
-   - Verify `state/paper/GLOBAL_HALT` and `mev_bot` `HALT` are absent.
-   - Set `APEX_MEV_LIVE_ARMED=1` in the owner's `mev_bot/.env` (`chmod 600`) and allow-list `mev_bot` explicitly (never arm any Lane A bot).
+   - Verify `state/paper/GLOBAL_HALT` and `state/paper/mev_bot/HALT` are absent.
+   - **Important (`buildChildEnv` invariant):** Under `deploy/fleet_supervisor.mjs`, `buildChildEnv()` strips and zeros every child `*_ARMED` flag (`=0`) unless **all three** gates are explicitly set:
+     1. **Supervisor systemd drop-in (`sudo systemctl edit apex-mev-fleet`):** set `Environment="APEX_FLEET_LIVE_ARMED=1"` and pass `--config /etc/apex/fleet.json` on `ExecStart`, then run `sudo systemctl daemon-reload`.
+     2. **Supervisor bot allow-list (`/etc/apex/fleet.json`):** opt in ONLY `mev_bot` with `"enabled": true` and `"allowLive": true` (never arm any Lane A bot):
+        ```json
+        {"bots": {"mev_bot": {"enabled": true, "allowLive": true}}}
+        ```
+     3. **Per-bot armed flag (`/etc/apex/fleet.env`, `chmod 600`):** set `APEX_MEV_LIVE_ARMED=1` (keeping all other `*_LIVE_ARMED=0`), then restart `apex-mev-fleet` (`sudo systemctl restart apex-mev-fleet`) and confirm `live_armed_effective: "1"` ONLY for `mev_bot` in fleet status.
    - Monitor the first 2 hours live: confirm revert-gas breaker thresholds, positive realized profit net of HYPE gas, and `0.15 HYPE` gas floor alerting.
 
 ---
@@ -195,7 +201,7 @@ Run alongside `pga_gas_optimizer` on the Tokyo VPS (`*_LIVE_ARMED=0` strictly en
 Run from an EU/US probe host (Frankfurt, Amsterdam, or New York — **never Tokyo**, where cross-Pacific RTT to Jito leaders destroys inclusion probability):
 
 ```bash
-node sol_jito_bot/benchmark_solana_relay.mjs --mode live-shadow --emit-intel-snapshot
+node deploy/benchmark_solana_relay.mjs --mode live-shadow --region eu --duration-sec 1800 --emit-intel-snapshot state/intel/solana_speed_stack.json
 ```
 
 **ALL 5 criteria MUST pass before spending `+$350–$600/mo` on VPS #2:**

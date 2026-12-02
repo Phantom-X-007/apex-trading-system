@@ -246,7 +246,15 @@ def status_line(state: Path = STATE) -> str:
     hours = snap_hours(state)
     if not hours:
         return ""
-    d = pd.read_parquet(snap_path(state, hours[-1]))
+    latest = snap_path(state, hours[-1])
+    try:
+        if not latest.is_file() or latest.stat().st_size == 0:
+            return (f"Vault book: {len(hours)} hourly snapshots since {hours[0]:%Y-%m-%d %H:%M}, "
+                    f"newest {hours[-1]:%m-%d %H:%M} UTC unreadable (empty snapshot file).")
+        d = pd.read_parquet(latest)
+    except Exception as e:
+        return (f"Vault book: {len(hours)} hourly snapshots since {hours[0]:%Y-%m-%d %H:%M}, "
+                f"newest {hours[-1]:%m-%d %H:%M} UTC unreadable ({type(e).__name__}).")
     held = d[d["coin"] != ""]
     return (f"Vault book: {len(hours)} hourly snapshots since {hours[0]:%Y-%m-%d %H:%M}, newest {hours[-1]:%m-%d %H:%M} UTC with "
             f"{d['vault'].nunique()} vaults ({d.loc[d['group'] == 'hlp', 'vault'].nunique()} HLP) and {len(held)} positions; "

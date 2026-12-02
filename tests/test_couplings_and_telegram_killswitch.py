@@ -1323,11 +1323,28 @@ def test_73_edited_message_and_channel_post_rejected(tmp_path: Path):
 
 def test_74_stale_and_future_messages_rejected(tmp_path: Path):
     bot = tg.TelegramKillSwitchBot(tg.KillSwitchConfig(root=tmp_path, owner_chat_id=OWNER_CHAT, max_message_age_s=120))
-    stale = bot.handle_update(_make_update(1, "/halt all", date_s=T0_S - 121), now_s=T0_S)
-    future = bot.handle_update(_make_update(2, "/halt all", date_s=T0_S + 45), now_s=T0_S)
-    assert stale.code == "STALE_MESSAGE" and stale.ok is False
-    assert future.code == "FUTURE_MESSAGE" and future.ok is False
+    # Non-/halt commands still fail closed on stale / future message dates
+    stale_status = bot.handle_update(_make_update(1, "/status", date_s=T0_S - 121), now_s=T0_S)
+    future_status = bot.handle_update(_make_update(2, "/status", date_s=T0_S + 45), now_s=T0_S)
+    assert stale_status.code == "STALE_MESSAGE" and stale_status.ok is False
+    assert future_status.code == "FUTURE_MESSAGE" and future_status.ok is False
     assert not (tmp_path / "state" / "paper" / "GLOBAL_HALT").exists()
+
+    # Authenticated owner /halt bypasses freshness refusal (risk reduction never blocked by clock skew/queue delay)
+    # while recording age_s and preserving update_id replay protection.
+    stale_halt = bot.handle_update(_make_update(3, "/halt all", date_s=T0_S - 121), now_s=T0_S)
+    assert stale_halt.ok is True and stale_halt.code == "GLOBAL_HALT_WRITTEN"
+    assert stale_halt.details["age_s"] == 121
+    assert "121s" in (stale_halt.reply_text or "")
+    assert (tmp_path / "state" / "paper" / "GLOBAL_HALT").is_file()
+
+    # Replay protection still holds for /halt
+    replay_halt = bot.handle_update(_make_update(3, "/halt all", date_s=T0_S - 121), now_s=T0_S)
+    assert replay_halt.ok is False and replay_halt.code == "REPLAY_UPDATE_ID"
+
+    future_halt = bot.handle_update(_make_update(4, "/halt all", date_s=T0_S + 45), now_s=T0_S)
+    assert future_halt.ok is True and future_halt.code == "GLOBAL_HALT_WRITTEN"
+    assert future_halt.details["age_s"] == -45
 
 
 def test_75_anti_replay_rejects_duplicate_and_lower_update_ids_durably(tmp_path: Path):

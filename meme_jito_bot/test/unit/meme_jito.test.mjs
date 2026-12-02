@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import net from 'node:net';
 import test from 'node:test';
-import { mkdtempSync, readFileSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   assertDisarmed, redactUrl, scrubSecrets, ReadOnlyRpc, normalizeEventFrame,
@@ -9,7 +12,7 @@ import {
 } from '../../meme_rpc_jito.mjs';
 import { fastShield, exitTriggers, washVolumeRadar, bundlerOverhang } from '../../fast_shield.mjs';
 import { planStrategies, exitLadder, rankWallets } from '../../snipe_and_copy.mjs';
-import { main, runOnce, sampleFrames } from '../../meme_jito_runner.mjs';
+import { acquireRunnerLock, main, runOnce, sampleFrames } from '../../meme_jito_runner.mjs';
 
 const EPOCH = 1_800_000_000_000;
 const SOL = 1_000_000_000n;
@@ -402,4 +405,90 @@ test('runner recovers a partial tape append once and fails closed on a replaced 
   assert.equal(readState(checkpoint).book.outbox, null);
   writeFileSync(feed, json({ ...frame, complete: false }) + '\n');
   await assert.rejects(() => runOnce({ stateDir: dir, feedPath: feed, env: {} }), /replaced|changed/i);
+});
+
+test('runner.lock stores pid+startedAt, refuses live PID, and reclaims stale dead-PID lock', async (t) => {
+  const dir = temp(t);
+  const lockPath = join(dir, 'runner.lock');
+
+  // 1) Active lock held by current live PID is refused
+  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + '\n');
+  assert.throws(() => acquireRunnerLock(lockPath), /Cannot acquire runner state lock/);
+  await assert.rejects(() => runOnce({ stateDir: dir, env: {} }), /Cannot acquire runner state lock/);
+
+  // 2) Stale lock from an exited dead PID is reclaimed and runOnce writes fresh lock then unlinks it
+  const exited = spawnSync(process.execPath, ['-e', '']);
+  assert.ok(Number.isInteger(exited.pid) && exited.pid > 0);
+  writeFileSync(lockPath, JSON.stringify({ pid: exited.pid, startedAt: '2026-12-01T00:00:00.000Z' }) + '\n');
+
+  const res = await runOnce({ stateDir: dir, env: {} });
+  assert.equal(res.mode, 'shadow');
+  assert.equal(existsSync(lockPath), false, 'runner.lock unlinked after runOnce');
+
+  // 3) Direct acquireRunnerLock writes valid { pid, startedAt } JSON
+  const fd = acquireRunnerLock(lockPath);
+  try {
+    const meta = JSON.parse(readFileSync(lockPath, 'utf8'));
+    assert.equal(meta.pid, process.pid);
+    assert.match(meta.startedAt, /^\d{4}-\d{2}-\d{2}T/);
+  } finally {
+    const { closeSync, unlinkSync } = await import('node:fs');
+    closeSync(fd);
+    unlinkSync(lockPath);
+  }
+});
+
+test('main() handles SIGTERM and SIGINT cleanly in poll mode and unlinks runner.lock', async (t) => {
+  for (const sig of ['SIGTERM', 'SIGINT']) {
+    const dir = temp(t);
+    const signals = new EventEmitter();
+    const logs = [];
+    const runPromise = main(['--state-dir', dir, '--poll-ms', '5000'], {
+      env: {},
+      log: (m) => logs.push(m),
+      signals,
+    });
+    // Wait briefly until first poll finishes and loop enters sleep
+    await new Promise((r) => setTimeout(r, 80));
+    signals.emit(sig);
+    const code = await runPromise;
+    assert.equal(code, 0, `${sig} should exit cleanly with code 0`);
+    assert.equal(existsSync(join(dir, 'runner.lock')), false, `runner.lock unlinked after ${sig}`);
+    assert.equal(signals.listenerCount('SIGTERM'), 0);
+    assert.equal(signals.listenerCount('SIGINT'), 0);
+  }
+});
+
+test('main() handles SIGTERM cleanly in bus mode, closing session and unlinking runner.lock', async (t) => {
+  const dir = temp(t);
+  const server = net.createServer((socket) => {
+    socket.on('error', () => {});
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  t.after(() => new Promise((resolve) => server.close(() => resolve())));
+
+  const signals = new EventEmitter();
+  const logs = [];
+  const runPromise = main(['--state-dir', dir, '--bus-port', String(port)], {
+    env: {},
+    log: (m) => logs.push(m),
+    signals,
+  });
+
+  // Wait until bus session has created runner.lock
+  const lockPath = join(dir, 'runner.lock');
+  for (let i = 0; i < 40 && !existsSync(lockPath); i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(existsSync(lockPath), true, 'bus session acquired runner.lock');
+  const meta = JSON.parse(readFileSync(lockPath, 'utf8'));
+  assert.equal(meta.pid, process.pid);
+
+  signals.emit('SIGTERM');
+  const code = await runPromise;
+  assert.equal(code, 0);
+  assert.equal(existsSync(lockPath), false, 'runner.lock unlinked on bus SIGTERM');
+  assert.equal(signals.listenerCount('SIGTERM'), 0);
+  assert.equal(signals.listenerCount('SIGINT'), 0);
 });

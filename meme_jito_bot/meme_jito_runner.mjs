@@ -617,6 +617,79 @@ export function sampleFrames() {
   ];
 }
 
+function isPidDead(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return Boolean(err && err.code === 'ESRCH');
+  }
+}
+
+function writeLockMetadata(fd) {
+  const payload = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + '\n';
+  writeSync(fd, payload, null, 'utf8');
+  fsyncSync(fd);
+}
+
+export function acquireRunnerLock(lockPath) {
+  const tryCreate = () => {
+    const fd = openSync(lockPath, 'wx', 0o600);
+    try {
+      writeLockMetadata(fd);
+      return fd;
+    } catch (err) {
+      try { closeSync(fd); } catch { /* ignore */ }
+      try { unlinkSync(lockPath); } catch { /* ignore */ }
+      throw err;
+    }
+  };
+  try {
+    return tryCreate();
+  } catch (err) {
+    if (err && err.code === 'EEXIST') {
+      let stalePid = null;
+      try {
+        const raw = readFileSync(lockPath, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (parsed && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+          stalePid = parsed.pid;
+        }
+      } catch {
+        stalePid = null;
+      }
+      if (stalePid !== null && isPidDead(stalePid)) {
+        try {
+          unlinkSync(lockPath);
+        } catch (unlinkErr) {
+          if (!unlinkErr || unlinkErr.code !== 'ENOENT') {
+            throw new Error('Cannot acquire runner state lock');
+          }
+        }
+        try {
+          return tryCreate();
+        } catch {
+          throw new Error('Cannot acquire runner state lock');
+        }
+      }
+    }
+    throw new Error('Cannot acquire runner state lock');
+  }
+}
+
+function releaseRunnerLock(fd, lockPath) {
+  try {
+    closeSync(fd);
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+  }
+}
+
 export async function runOnce({
   stateDir = DEFAULT_DIR, feedPath, sample = false, env = process.env, fetcher = fetch, probe = false,
 } = {}) {
@@ -639,12 +712,7 @@ export async function runOnce({
 
   const lock = join(stateDir, 'runner.lock');
   const path = join(stateDir, 'checkpoint.json');
-  let fd;
-  try {
-    fd = openSync(lock, 'wx', 0o600);
-  } catch {
-    throw new Error('Cannot acquire runner state lock');
-  }
+  const fd = acquireRunnerLock(lock);
   try {
     const book = load(stateDir, path);
     if (book.source !== undefined) throw new Error('Runner state belongs to a bus session');
@@ -678,8 +746,7 @@ export async function runOnce({
     publishStatus(join(stateDir, 'keeper_status.json'), result);
     return result;
   } finally {
-    closeSync(fd);
-    unlinkSync(lock);
+    releaseRunnerLock(fd, lock);
   }
 }
 
@@ -718,12 +785,7 @@ export function createMemeBusSession({
   mkdirSync(stateDir, { recursive: true });
   const lock = join(stateDir, 'runner.lock');
   const path = join(stateDir, 'checkpoint.json');
-  let lockFd;
-  try {
-    lockFd = openSync(lock, 'wx', 0o600);
-  } catch {
-    throw new Error('Cannot acquire runner state lock');
-  }
+  const lockFd = acquireRunnerLock(lock);
   let book;
   try {
     book = load(stateDir, path);
@@ -736,8 +798,7 @@ export function createMemeBusSession({
     }
     flush(stateDir, path, book);
   } catch (error) {
-    closeSync(lockFd);
-    unlinkSync(lock);
+    releaseRunnerLock(lockFd, lock);
     throw error;
   }
 
@@ -880,8 +941,7 @@ export function createMemeBusSession({
         closed = true;
         if (timer) clearTimeout(timer);
         timer = null;
-        closeSync(lockFd);
-        unlinkSync(lock);
+        releaseRunnerLock(lockFd, lock);
       }
       return result;
     },
@@ -893,20 +953,29 @@ export function createMemeBusSession({
  * --event-bus-socket`). Loopback only: any non-loopback host is refused before a socket opens. Each line is
  * `{"seq":N,"topic":"meme_frame","line":"<exact feed JSON>"}`; other topics are ignored. Resolves when the connection closes.
  */
-export function connectMemeBus(session, { port = null, host = '127.0.0.1', socketPath = null, connectImpl = net.connect } = {}) {
+export function connectMemeBus(session, { port = null, host = '127.0.0.1', socketPath = null, connectImpl = net.connect, signal = null } = {}) {
   if (socketPath === null && !LOOPBACK_HOSTS.has(String(host))) {
     return Promise.reject(new Error('Meme bus host must be loopback'));
   }
   if (socketPath === null && (!Number.isSafeInteger(port) || port < 1 || port > 65_535)) {
     return Promise.reject(new Error('Meme bus port must be 1-65535'));
   }
+  if (signal?.aborted) {
+    return Promise.resolve();
+  }
   return new Promise((resolveDone, rejectDone) => {
     const socket = socketPath !== null ? connectImpl({ path: socketPath }) : connectImpl({ port, host });
     let buffer = '';
     let failed = null;
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      socket.destroy();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     socket.setEncoding?.('utf8');
     socket.on('data', (chunk) => {
-      if (failed) return;
+      if (failed || aborted) return;
       buffer += chunk;
       if (buffer.length > MAX_BUS_LINE_BYTES && !buffer.includes('\n')) {
         failed = new Error('Meme bus line exceeds byte limit');
@@ -936,9 +1005,16 @@ export function connectMemeBus(session, { port = null, host = '127.0.0.1', socke
       }
     });
     socket.once('error', (error) => {
-      failed ??= error;
+      if (!aborted) failed ??= error;
     });
-    socket.once('close', () => (failed ? rejectDone(new Error('Meme bus stopped: ' + scrubSecrets(failed.message ?? 'error'))) : resolveDone()));
+    socket.once('close', () => {
+      signal?.removeEventListener('abort', onAbort);
+      if (failed && !aborted) {
+        rejectDone(new Error('Meme bus stopped: ' + scrubSecrets(failed.message ?? 'error')));
+      } else {
+        resolveDone();
+      }
+    });
   });
 }
 
@@ -974,13 +1050,36 @@ function argumentsFor(args) {
   return options;
 }
 
-export async function main(args, { env = process.env, log = console.log } = {}) {
+export async function main(args, { env = process.env, log = console.log, signals = process } = {}) {
   const print = (message) => log(scrubSecrets(message));
   try {
     assertDisarmed(env);
   } catch (error) {
     print(error.message);
     return 2;
+  }
+  let stopping = false;
+  let wakeSleep = null;
+  let busAbort = null;
+  const onStop = () => {
+    stopping = true;
+    busAbort?.abort();
+    const wake = wakeSleep;
+    wakeSleep = null;
+    if (wake) wake();
+  };
+  const detachSignals = () => {
+    if (typeof signals?.off === 'function') {
+      signals.off('SIGTERM', onStop);
+      signals.off('SIGINT', onStop);
+    } else if (typeof signals?.removeListener === 'function') {
+      signals.removeListener('SIGTERM', onStop);
+      signals.removeListener('SIGINT', onStop);
+    }
+  };
+  if (typeof signals?.once === 'function') {
+    signals.once('SIGTERM', onStop);
+    signals.once('SIGINT', onStop);
   }
   try {
     const { pollMs, once, sample, stateDir, busPort, busSocket, flushMs, batch } = argumentsFor(args);
@@ -990,6 +1089,8 @@ export async function main(args, { env = process.env, log = console.log } = {}) 
       const session = createMemeBusSession({
         stateDir: stateDir ?? DEFAULT_BUS_DIR, env, flushIntervalMs: flushMs ?? 250, maxBatchFrames: batch ?? 64,
       });
+      busAbort = new AbortController();
+      if (stopping) busAbort.abort();
       const stop = () => {
         try {
           print(cleanJson(session.close()));
@@ -998,7 +1099,12 @@ export async function main(args, { env = process.env, log = console.log } = {}) 
         }
       };
       try {
-        await connectMemeBus(session, busSocket !== undefined ? { socketPath: busSocket } : { port: busPort });
+        await connectMemeBus(
+          session,
+          busSocket !== undefined
+            ? { socketPath: busSocket, signal: busAbort.signal }
+            : { port: busPort, signal: busAbort.signal },
+        );
       } finally {
         stop();
       }
@@ -1007,17 +1113,31 @@ export async function main(args, { env = process.env, log = console.log } = {}) 
     let probe = true;
     let lastSequence = null;
     do {
+      if (stopping) break;
       const result = await runOnce({ stateDir, sample, env, probe });
       if (result.sequence !== lastSequence || once || sample) print(cleanJson(result));
       probe = false;
       lastSequence = result.sequence;
-      if (once || sample) break;
-      await new Promise((wake) => setTimeout(wake, pollMs));
-    } while (true);
+      if (once || sample || stopping) break;
+      await new Promise((resolveWake) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (wakeSleep === finish) wakeSleep = null;
+          resolveWake();
+        };
+        wakeSleep = finish;
+        const timer = setTimeout(finish, pollMs);
+      });
+    } while (!stopping);
     return 0;
   } catch (error) {
     print('Meme Jito runner stopped. ' + error.message);
     return 1;
+  } finally {
+    detachSignals();
   }
 }
 
