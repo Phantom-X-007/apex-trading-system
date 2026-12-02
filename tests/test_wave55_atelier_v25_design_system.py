@@ -1,8 +1,8 @@
-"""Wave 55 W55-ATELIER (Pure Lane A, shipped v25.0.0; kept current for v26.0.0 / apex-shell-v26-0) — Ground-up Obsidian x Liquid-Glass
+"""Wave 55 W55-ATELIER (Pure Lane A, shipped v25.0.0; kept current for v26.1.0 / apex-shell-v26-1) — Ground-up Obsidian x Liquid-Glass
 Atelier Design System. Wave 56 (tests/test_wave56_liquid_glass_atelier_v26.py) added 12 artworks (30 in all) and swapped five card plates.
 
 Verifies offline (zero network beyond 127.0.0.1, zero live orders, zero Lane B files):
-  1. Lockstep v26.0.0 / apex-shell-v26-0 across version.py, sw.js (all 30 artworks + atelier_os.css + atelier_gallery.js precached),
+  1. Lockstep v26.1.0 / apex-shell-v26-1 across version.py, sw.js (all 30 artworks + atelier_os.css + atelier_gallery.js precached),
      the V2 modules, data.py, EVGA and refresh_live_master_app.py.
   2. All 18 self-hosted `/static/art/*.png` artworks (7 heroes 16:9 + 11 cards 4:3) exist with valid PNG headers and are served
      HTTP 200 `image/png` natively by the real `apex.app.server.App` (no server.py change).
@@ -108,13 +108,13 @@ def test_lockstep_v25_0_0_and_shell_apex_shell_v25_0_precaches_all_18_artworks()
     for name in ("atelier_gallery.js", "intel_workbench.js"):
         assert 'const VERSION = "26.1.0";' in (V2 / name).read_text(encoding="utf-8"), name
     for name in ("edition_studio.js", "alert_triage.js"):
-        assert 'const VERSION = "26.0.0";' in (V2 / name).read_text(encoding="utf-8"), name
+        assert 'const VERSION = "26.1.0";' in (V2 / name).read_text(encoding="utf-8"), name
     assert 'version: "26.1.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v26.0.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert "v26.1.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
     assert "v26.1.0" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.0.0"
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.0.0"
-    assert RLM.CONTROL_CENTER_VERSION == "26.0.0"
+    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.1.0"
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.1.0"
+    assert RLM.CONTROL_CENTER_VERSION == "26.1.0"
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")

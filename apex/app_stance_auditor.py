@@ -98,8 +98,9 @@ ALL_LEVERS: Tuple[str, ...] = (
     LEVER_7,
 )
 
-# --------------------------------------------------------------------------- Lane B mirror (check_lane_guard.py)
-LANE_B_EXACT: frozenset[str] = frozenset({
+# --------------------------------------------------------------------------- Lane B source of truth (check_lane_guard.py)
+# Bundled fallback used ONLY when scripts/check_lane_guard.py is absent (e.g. installed wheel).
+_FALLBACK_LANE_B_EXACT: frozenset[str] = frozenset({
     # 16 core live money, execution, risk, durable I/O & ledger files
     "apex/live/mainnet.py",
     "apex/live/stack_testnet.py",
@@ -142,7 +143,7 @@ LANE_B_EXACT: frozenset[str] = frozenset({
     "tests/test_evidence_laneD.py",
 })
 
-LANE_B_PREFIXES: Tuple[str, ...] = (
+_FALLBACK_LANE_B_PREFIXES: Tuple[str, ...] = (
     "apex/live/",
     "apex/carry_exec/",
     "rust/",
@@ -150,6 +151,88 @@ LANE_B_PREFIXES: Tuple[str, ...] = (
     "mev_bot/",
     "contracts/",
 )
+
+
+def _eval_guard_str_frozenset(node: ast.AST) -> frozenset[str]:
+    """Safely evaluate a static frozenset/set-of-strings AST expression."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"frozenset", "set"}:
+        if node.keywords or len(node.args) > 1:
+            raise ValueError("Unsupported frozenset/set call in check_lane_guard.py")
+        if not node.args:
+            return frozenset()
+        return _eval_guard_str_frozenset(node.args[0])
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _eval_guard_str_frozenset(node.left) | _eval_guard_str_frozenset(node.right)
+    raw = ast.literal_eval(node)
+    if not isinstance(raw, (set, frozenset, list, tuple)) or not all(isinstance(x, str) for x in raw):
+        raise ValueError("Expected collection of strings for LANE_B_EXACT")
+    return frozenset(raw)
+
+
+def _eval_guard_str_tuple(node: ast.AST) -> Tuple[str, ...]:
+    """Safely evaluate a static tuple/list-of-strings AST expression."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "tuple":
+        if node.keywords or len(node.args) > 1:
+            raise ValueError("Unsupported tuple call in check_lane_guard.py")
+        if not node.args:
+            return ()
+        return _eval_guard_str_tuple(node.args[0])
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _eval_guard_str_tuple(node.left) + _eval_guard_str_tuple(node.right)
+    raw = ast.literal_eval(node)
+    if not isinstance(raw, (tuple, list)) or not all(isinstance(x, str) for x in raw):
+        raise ValueError("Expected sequence of strings for LANE_B_PREFIXES")
+    return tuple(raw)
+
+
+def _load_lane_b_from_guard(
+    guard_path: Optional[Path] = None,
+) -> Tuple[frozenset[str], Tuple[str, ...]]:
+    """Derive LANE_B_EXACT and LANE_B_PREFIXES from scripts/check_lane_guard.py via pure stdlib AST.
+
+    Falls back to `_FALLBACK_LANE_B_EXACT` / `_FALLBACK_LANE_B_PREFIXES` only when
+    `scripts/check_lane_guard.py` is absent (e.g. in an installed wheel).
+    """
+    path = (
+        guard_path
+        if guard_path is not None
+        else Path(__file__).resolve().parents[1] / "scripts" / "check_lane_guard.py"
+    )
+    if not path.is_file():
+        return _FALLBACK_LANE_B_EXACT, _FALLBACK_LANE_B_PREFIXES
+    try:
+        src = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return _FALLBACK_LANE_B_EXACT, _FALLBACK_LANE_B_PREFIXES
+
+    tree = ast.parse(src, filename=path.name)
+    exact: Optional[frozenset[str]] = None
+    prefixes: Optional[Tuple[str, ...]] = None
+    for stmt in tree.body:
+        targets: List[str] = []
+        val: Optional[ast.AST] = None
+        if isinstance(stmt, ast.Assign):
+            targets = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+            val = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            targets = [stmt.target.id]
+            val = stmt.value
+        if val is None:
+            continue
+        for name in targets:
+            if name == "LANE_B_EXACT":
+                exact = _eval_guard_str_frozenset(val)
+            elif name == "LANE_B_PREFIXES":
+                prefixes = _eval_guard_str_tuple(val)
+
+    if exact is None or prefixes is None:
+        raise ValueError(f"Could not extract LANE_B_EXACT and LANE_B_PREFIXES from {path.name}")
+    return exact, prefixes
+
+
+LANE_B_EXACT: frozenset[str]
+LANE_B_PREFIXES: Tuple[str, ...]
+LANE_B_EXACT, LANE_B_PREFIXES = _load_lane_b_from_guard()
 
 CORE_LIVE_16_FILES: frozenset[str] = frozenset({
     "apex/live/mainnet.py",

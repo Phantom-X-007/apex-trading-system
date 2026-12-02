@@ -1,7 +1,7 @@
-"""Wave 53 W53-3 (Pure Lane A, v26.0.0 / apex-shell-v26-0) — Strictly PAPER ($0) + LIVE MAINNET ONLY Verification.
+"""Wave 53 W53-3 (Pure Lane A, v26.1.0 / apex-shell-v26-1) — Strictly PAPER ($0) + LIVE MAINNET ONLY Verification.
 
 Verifies offline (zero network, zero live orders, zero Lane B files):
-  1. Lockstep v26.0.0 / apex-shell-v26-0 across version.py, sw.js, V2 assets, data.py, EVGA, and refresh_live_master_app.py
+  1. Lockstep v26.1.0 / apex-shell-v26-1 across version.py, sw.js, V2 assets, data.py, EVGA, and refresh_live_master_app.py
      plus `node --check` on sw.js and every V2 script.
   2. Strict 2-Mode Owner Directive (2026-12-02): PAPER ($0) + LIVE MAINNET ($15-$50/order micro-canary -> full),
      zero testnet detours, IC Markets MT5 live real-money authorized (disarmed by default):
@@ -84,12 +84,12 @@ def test_lockstep_v23_2_0_and_canonical_shell_apex_shell_v23_2():
     assert 'const VERSION = "26.1.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
     for name in ("edition_studio.js", "alert_triage.js"):
         txt = (V2 / name).read_text(encoding="utf-8")
-        assert 'const VERSION = "26.0.0";' in txt, name
+        assert 'const VERSION = "26.1.0";' in txt, name
     assert 'version: "26.1.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v26.0.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.0.0"
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.0.0"
-    assert RLM.CONTROL_CENTER_VERSION == "26.0.0"
+    assert "v26.1.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.1.0"
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.1.0"
+    assert RLM.CONTROL_CENTER_VERSION == "26.1.0"
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")

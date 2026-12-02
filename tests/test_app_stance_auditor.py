@@ -194,8 +194,36 @@ def test_lane_b_definitions_match_check_lane_guard():
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    assert isinstance(asa.LANE_B_EXACT, frozenset)
+    assert all(isinstance(p, str) for p in asa.LANE_B_EXACT)
+    assert isinstance(asa.LANE_B_PREFIXES, tuple)
+    assert all(isinstance(p, str) for p in asa.LANE_B_PREFIXES)
     assert asa.LANE_B_EXACT == mod.LANE_B_EXACT
     assert asa.LANE_B_PREFIXES == mod.LANE_B_PREFIXES
+
+
+def test_load_lane_b_from_guard_tracks_source_and_falls_back_when_absent(tmp_path: Path):
+    custom_guard = _write(
+        tmp_path,
+        "scripts/check_lane_guard.py",
+        (
+            'LANE_B_EXACT: frozenset[str] = frozenset({"apex/live/mainnet.py", "apex/new_protected.py"})\n'
+            'LANE_B_PREFIXES: tuple[str, ...] = ("apex/live/", "new_protected_dir/")\n'
+        ),
+    )
+    exact, prefixes = asa._load_lane_b_from_guard(custom_guard)
+    assert isinstance(exact, frozenset)
+    assert isinstance(prefixes, tuple)
+    assert exact == frozenset({"apex/live/mainnet.py", "apex/new_protected.py"})
+    assert prefixes == ("apex/live/", "new_protected_dir/")
+
+    fb_exact, fb_prefixes = asa._load_lane_b_from_guard(tmp_path / "absent" / "check_lane_guard.py")
+    assert fb_exact == asa._FALLBACK_LANE_B_EXACT
+    assert fb_prefixes == asa._FALLBACK_LANE_B_PREFIXES
+
+    broken_guard = _write(tmp_path, "scripts/broken_guard.py", "OTHER = 1\n")
+    with pytest.raises(ValueError, match="LANE_B_EXACT"):
+        asa._load_lane_b_from_guard(broken_guard)
 
 
 def test_classify_lane_exact_and_prefix_rules():

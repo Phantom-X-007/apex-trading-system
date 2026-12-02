@@ -1,11 +1,11 @@
-"""Wave 54 W54-ATELIER (Pure Lane A, shipped v24.0.0; kept current for v26.0.0 / apex-shell-v26-0) — Obsidian x Luminous Sage UI.
+"""Wave 54 W54-ATELIER (Pure Lane A, shipped v24.0.0; kept current for v26.1.0 / apex-shell-v26-1) — Obsidian x Luminous Sage UI.
 
 Wave 55 rebuilt the atelier as a full design system (tests/test_wave55_atelier_v25_design_system.py): the Wave 54 contracts below
 still hold (the six original artworks, the six bento card ids, the radar, the orbital ring, viewer and TERMINAL firewalls); the
 Strategies and Go-Live ribbons became full hero stages, and the release lockstep follows the current version.
 
 Verifies offline (zero network, zero live orders, zero Lane B files):
-  1. Lockstep v26.0.0 / apex-shell-v26-0 across version.py, sw.js, V2 assets (incl. atelier_os.css & atelier_gallery.js),
+  1. Lockstep v26.1.0 / apex-shell-v26-1 across version.py, sw.js, V2 assets (incl. atelier_os.css & atelier_gallery.js),
      data.py, EVGA, and refresh_live_master_app.py + `node --check` on sw.js and every V2 script.
   2. Static CSP / zero-external-URL / balanced-braces / reduced-motion / zero-inline-on*= invariants for
      `atelier_os.css` and `atelier_gallery.js`, plus Node VM XSS escaping & viewer/TERMINAL firewall checks.
@@ -119,13 +119,13 @@ def test_lockstep_v24_0_0_and_canonical_shell_apex_shell_v24_0():
         assert 'const VERSION = "26.1.0";' in txt, name
     for name in ("edition_studio.js", "alert_triage.js"):
         txt = (V2 / name).read_text(encoding="utf-8")
-        assert 'const VERSION = "26.0.0";' in txt, name
+        assert 'const VERSION = "26.1.0";' in txt, name
     assert 'version: "26.1.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v26.0.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert "v26.1.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
     assert "v26.1.0" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.0.0"
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.0.0"
-    assert RLM.CONTROL_CENTER_VERSION == "26.0.0"
+    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.1.0"
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.1.0"
+    assert RLM.CONTROL_CENTER_VERSION == "26.1.0"
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
