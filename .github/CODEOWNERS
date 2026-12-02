@@ -14,6 +14,7 @@
 /requirements.lock                              @Phantom-X-007
 /rust/                                          @Phantom-X-007
 /apex/desk/execution.py                         @Phantom-X-007
+/apex/desk/risk.py                              @Phantom-X-007
 /apex/risk_guardrails.py                        @Phantom-X-007
 /apex/ratelimit.py                              @Phantom-X-007
 /apex/fsutil.py                                 @Phantom-X-007
@@ -42,6 +43,15 @@
 /scripts/fund_tick.py                           @Phantom-X-007
 /scripts/keepalive.ps1                          @Phantom-X-007
 /scripts/install_all_tasks.ps1                  @Phantom-X-007
+# Production/mainnet deployment artifacts & desktop launcher
+/deploy/mainnet_start.py                        @Phantom-X-007
+/deploy/compose.yml                             @Phantom-X-007
+/deploy/Dockerfile                              @Phantom-X-007
+/.dockerignore                                  @Phantom-X-007
+/deploy/caddy_apex_terminal.Caddyfile           @Phantom-X-007
+/deploy/systemd/                                @Phantom-X-007
+/APEX\ Mainnet.bat                              @Phantom-X-007
+/tests/conftest.py                              @Phantom-X-007
 /tests/test_evidence_laneD.py                   @Phantom-X-007
 /tests/test_lane_guard.py                       @Phantom-X-007
 /tests/test_live_reachability.py                @Phantom-X-007
