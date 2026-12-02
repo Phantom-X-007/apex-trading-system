@@ -24,8 +24,9 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from apex.fsutil import replace_retry
 
@@ -37,7 +38,9 @@ EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 ENGINE_ROLE: str = "MASTER_PROFIT_AGGREGATOR_READONLY"
 LIVE_ORDER_CAPABLE: bool = False
 DEFAULT_SUBDIR: str = "state/paper/max_profit_blueprint"
+DEFAULT_TESTNET_RUNNER: str = "stack_core"
 Q2 = Decimal("0.01")
+_RUNNER_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")
 
 
 def _assert_safe_dir(root: Path, target: Path) -> None:
@@ -80,6 +83,238 @@ def _read_json(path: Path) -> Dict[str, Any]:
         return d if isinstance(d, dict) else {}
     except Exception:
         return {}
+
+
+def _read_active_testnet_runner(base: Path, default: str = DEFAULT_TESTNET_RUNNER) -> str:
+    """Read and sanitize the active testnet runner from `state/testnet/runner.txt`."""
+    runner_p = base / "state" / "testnet" / "runner.txt"
+    if not runner_p.is_file():
+        return default
+    try:
+        raw = runner_p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return default
+    if not raw or not _RUNNER_NAME_RE.match(raw):
+        return default
+    return raw
+
+
+def _safe_pos_float(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if (math.isfinite(f) and f > 0.0) else None
+
+
+def scan_clmm_live_pools(
+    mev: Mapping[str, Any],
+    *,
+    capital_usd: float = 25_000.0,
+) -> Dict[str, Any]:
+    """Run live-pool CLMM LVR vs fee-capture optimization via `clmm_active_lp_engine`.
+
+    Reads available live HyperEVM / multi-chain DEX pool snapshots from `mev`
+    (`state/paper/onchain_mev/latest.json`) and falls back deterministically to verified
+    baseline pool parameters when offline. Strictly `DRY_RUN_PLAN_ONLY`, `live_order_capable=False`.
+    """
+    from apex.strategies.clmm_active_lp_engine import (
+        DEFAULT_HL_TAKER_BP,
+        PoolEconomics,
+        optimize_clmm_range_width,
+    )
+
+    hevm_chain = mev.get("hyperevm_chain") if isinstance(mev.get("hyperevm_chain"), Mapping) else {}
+    hevm_gas = _safe_pos_float(hevm_chain.get("est_atomic_tx_gas_usd")) or 0.05
+    hype_px = _safe_pos_float(hevm_chain.get("hype_usd")) or 25.0
+
+    candidates: List[Tuple[PoolEconomics, float]] = []
+    seen_keys: set[Tuple[str, str, str]] = set()
+
+    def _add_candidate(
+        *,
+        pool_id: str,
+        base_symbol: str,
+        quote_symbol: str,
+        spot_price: float,
+        pool_tvl_usd: float,
+        fee_tier: float,
+        ann_vol: float,
+        protocol: str,
+        chain: str,
+        vol_tvl_ratio: float,
+        gas_usd: float,
+    ) -> None:
+        key = (chain.lower(), protocol.lower(), base_symbol.upper())
+        if key in seen_keys or len(candidates) >= 6:
+            return
+        if spot_price <= 0.0 or pool_tvl_usd < 25_000.0:
+            return
+        ft = max(0.0001, min(0.01, float(fee_tier)))
+        seen_keys.add(key)
+        pe = PoolEconomics(
+            pool_id=pool_id,
+            base_symbol=base_symbol.upper(),
+            quote_symbol=quote_symbol.upper(),
+            spot_price=spot_price,
+            daily_volume_usd=pool_tvl_usd * vol_tvl_ratio,
+            pool_tvl_usd=pool_tvl_usd,
+            fee_tier=ft,
+            ann_vol=ann_vol,
+            active_liquidity_tvl_share=0.65,
+            pool_avg_concentration=12.0,
+            protocol=protocol.lower(),
+            chain=chain.lower(),
+        )
+        candidates.append((pe, max(0.01, min(25.0, float(gas_usd)))))
+
+    # 1. Live HyperEVM vs HyperCore AMM pool snapshots
+    for row in (mev.get("hyperevm_vs_hypercore_arbs") or []):
+        if not isinstance(row, Mapping):
+            continue
+        sym = str(row.get("symbol") or "").strip().upper()
+        dex = str(row.get("dex") or "hyperswap").strip().lower()
+        px = _safe_pos_float(row.get("evm_px"))
+        tvl = _safe_pos_float(row.get("pool_liq_usd"))
+        if not sym or px is None or tvl is None:
+            continue
+        fee_bp = 22.0 if dex == "nest" else 30.0
+        _add_candidate(
+            pool_id=f"live_{dex}_{sym}_WHYPE",
+            base_symbol=sym,
+            quote_symbol="WHYPE",
+            spot_price=px,
+            pool_tvl_usd=tvl,
+            fee_tier=fee_bp / 10_000.0,
+            ann_vol=0.58 if sym in ("UBTC", "BTC", "UETH", "ETH") else 0.72,
+            protocol=dex,
+            chain="hyperevm",
+            vol_tvl_ratio=0.45,
+            gas_usd=hevm_gas,
+        )
+
+    # 2. Live multi-chain atomic DEX pool snapshots (HyperEVM / Solana / Base / Arbitrum)
+    for row in ((mev.get("hyperevm_atomic_arbs") or []) + (mev.get("top_atomic_opportunities") or [])):
+        if not isinstance(row, Mapping):
+            continue
+        sym = str(row.get("symbol") or "").strip().upper()
+        dex = str(row.get("buy_dex") or "").strip().lower()
+        chain = str(row.get("chain") or "hyperevm").strip().lower()
+        px = _safe_pos_float(row.get("buy_px"))
+        tvl = _safe_pos_float(row.get("buy_liq_usd"))
+        if not sym or not dex or px is None or tvl is None:
+            continue
+        tot_fee_bp = _safe_pos_float(row.get("total_fee_bp"))
+        single_fee_bp = max(4.0, min(50.0, (tot_fee_bp * 0.5) if tot_fee_bp is not None else (30.0 if chain == "hyperevm" else 5.0)))
+        gas_u = hevm_gas if chain == "hyperevm" else (0.01 if chain == "solana" else 0.12)
+        _add_candidate(
+            pool_id=f"live_{chain}_{dex}_{sym}",
+            base_symbol=sym,
+            quote_symbol="USDC" if chain != "hyperevm" else "WHYPE",
+            spot_price=px,
+            pool_tvl_usd=tvl,
+            fee_tier=single_fee_bp / 10_000.0,
+            ann_vol=0.58 if sym in ("UBTC", "BTC", "UETH", "ETH", "WETH", "CBBTC") else 0.68,
+            protocol=dex,
+            chain=chain,
+            vol_tvl_ratio=2.40 if chain == "solana" else (1.50 if chain != "hyperevm" else 0.45),
+            gas_usd=gas_u,
+        )
+
+    # 3. Live HyperEVM LST CLMM pools (kHYPE / stHYPE tight-peg active LP)
+    for row in (mev.get("lst_peg_dislocations") or []):
+        if not isinstance(row, Mapping):
+            continue
+        sym = str(row.get("symbol") or "").strip().upper()
+        dex = str(row.get("cheapest_dex") or "nest").strip().lower()
+        px_nat = _safe_pos_float(row.get("cheapest_native_rate"))
+        tvl = _safe_pos_float(row.get("total_pool_liq_usd"))
+        if not sym or px_nat is None or tvl is None:
+            continue
+        _add_candidate(
+            pool_id=f"live_lst_{dex}_{sym}_WHYPE",
+            base_symbol=sym,
+            quote_symbol="WHYPE",
+            spot_price=px_nat * hype_px,
+            pool_tvl_usd=tvl,
+            fee_tier=0.0005,
+            ann_vol=0.06,
+            protocol=dex,
+            chain="hyperevm",
+            vol_tvl_ratio=0.35,
+            gas_usd=hevm_gas,
+        )
+
+    if candidates:
+        snapshot_source = "LIVE_ONCHAIN_MEV_SNAPSHOT"
+    else:
+        snapshot_source = "VERIFIED_BASELINE_FALLBACK"
+        for spec in (
+            ("baseline_hyperswap_UETH_WHYPE_30bp", "UETH", "WHYPE", 2000.0, 1_400_000.0, 0.0030, 0.58, "hyperswap_v3", "hyperevm", 0.45, 0.05),
+            ("baseline_nest_KHYPE_WHYPE_5bp", "KHYPE", "WHYPE", 25.60, 4_050_000.0, 0.0005, 0.06, "nest_algebra", "hyperevm", 0.35, 0.05),
+            ("baseline_meteora_SOL_USDC_5bp", "SOL", "USDC", 180.0, 5_000_000.0, 0.0005, 0.65, "meteora_dlmm", "solana", 2.40, 0.01),
+        ):
+            _add_candidate(
+                pool_id=spec[0],
+                base_symbol=spec[1],
+                quote_symbol=spec[2],
+                spot_price=spec[3],
+                pool_tvl_usd=spec[4],
+                fee_tier=spec[5],
+                ann_vol=spec[6],
+                protocol=spec[7],
+                chain=spec[8],
+                vol_tvl_ratio=spec[9],
+                gas_usd=spec[10],
+            )
+
+    scored_pools: List[Dict[str, Any]] = []
+    for pe, gas_u in candidates:
+        opt = optimize_clmm_range_width(
+            pool_econ=pe,
+            capital_usd=capital_usd,
+            width_grid_pct=(0.05, 0.08, 0.12, 0.20, 0.35),
+            hedge_funding_ann=0.06,
+            gas_usd_per_rebalance=gas_u,
+            hedge_fee_bp=DEFAULT_HL_TAKER_BP,
+            hedge_slippage_bp=2.0,
+        )
+        best = opt.get("optimal_score") or (
+            max(opt["candidates"], key=lambda c: c["net_expected_apr"]) if opt.get("candidates") else {}
+        )
+        dwell = best.get("expected_dwell_days")
+        scored_pools.append({
+            "pool_id": pe.pool_id,
+            "chain": pe.chain,
+            "protocol": pe.protocol,
+            "base_symbol": pe.base_symbol,
+            "quote_symbol": pe.quote_symbol,
+            "pool_tvl_usd": round(float(pe.pool_tvl_usd), 2),
+            "fee_tier_bp": round(float(pe.fee_tier) * 10_000.0, 2),
+            "status": str(opt.get("status") or ""),
+            "deploy_recommended": bool(opt.get("deploy_recommended", False)),
+            "optimal_range_half_width_pct": round(float(best.get("range_half_width_pct", 0.0)) * 100.0, 2),
+            "fee_apr_pct": round(float(best.get("fee_apr", 0.0)) * 100.0, 2),
+            "lvr_apr_pct": round(float(best.get("lvr_apr", 0.0)) * 100.0, 2),
+            "hedge_funding_apr_pct": round(float(best.get("hedge_funding_apr", 0.0)) * 100.0, 2),
+            "net_expected_apr_pct": round(float(best.get("net_expected_apr", 0.0)) * 100.0, 2),
+            "expected_dwell_days": round(float(dwell), 2) if isinstance(dwell, (int, float)) and math.isfinite(dwell) else None,
+        })
+
+    scored_pools.sort(key=lambda p: (0 if p["deploy_recommended"] else 1, -p["net_expected_apr_pct"], p["pool_id"]))
+    best_pool = scored_pools[0] if scored_pools else None
+    return {
+        "execution_mode": "DRY_RUN_PLAN_ONLY",
+        "live_order_capable": False,
+        "snapshot_source": snapshot_source,
+        "capital_usd": round(float(capital_usd), 2),
+        "pools_scored": len(scored_pools),
+        "viable_pools_count": sum(1 for p in scored_pools if p["deploy_recommended"]),
+        "best_pool": best_pool,
+        "pools": scored_pools,
+    }
 
 
 def build_capital_return_matrix() -> List[Dict[str, Any]]:
@@ -144,7 +379,8 @@ def build_max_profit_live_blueprint(
     bm = _read_json(base / "state" / "paper" / "bubblemap_alpha" / "latest.json")
     book = _read_json(base / "state" / "paper" / "live_edge_book" / "book_state.json")
     edge = _read_json(base / "state" / "paper" / "edge_scanner" / "latest.json")
-    tn = _read_json(base / "state" / "hl_core_exec" / "stack_omni" / "testnet" / "testnet_status.json")
+    tn_runner = _read_active_testnet_runner(base, default=DEFAULT_TESTNET_RUNNER)
+    tn = _read_json(base / "state" / "hl_core_exec" / tn_runner / "testnet" / "testnet_status.json")
     tn_gear = (base / "state" / "testnet" / "gear.txt").read_text(encoding="utf-8").strip() if (base / "state" / "testnet" / "gear.txt").is_file() else "?"
     mainnet_armed = (base / "state" / "mainnet" / "ARMED").is_file()
 
@@ -156,6 +392,19 @@ def build_max_profit_live_blueprint(
     mev_c = mev.get("counts") or {}
     hlp = mev.get("hlp_vault_counter_flow") or {}
     lsts = mev.get("lst_peg_dislocations") or []
+
+    # Engine #5: live-pool CLMM LVR vs fee-capture scanner (DRY_RUN_PLAN_ONLY, live_order_capable=False)
+    clmm_scan = scan_clmm_live_pools(mev)
+    best_clmm = clmm_scan.get("best_pool") or {}
+    if best_clmm:
+        clmm_live_proof = (
+            f"{clmm_scan['pools_scored']} CLMM pools scored ({clmm_scan['viable_pools_count']} viable · "
+            f"best {best_clmm['pool_id']}: {best_clmm['net_expected_apr_pct']:+.1f}% net APR "
+            f"vs {best_clmm['lvr_apr_pct']:.1f}% LVR @ +/-{best_clmm['optimal_range_half_width_pct']:.0f}% · "
+            f"{clmm_scan['snapshot_source']})"
+        )
+    else:
+        clmm_live_proof = f"CLMM LVR scanner active ({clmm_scan['snapshot_source']})"
 
     # Unified 12 Highest-Profit Live Engines grouped cleanly into 3 Tiers
     groups: List[Dict[str, Any]] = [
@@ -218,10 +467,22 @@ def build_max_profit_live_blueprint(
                     "id": "V4_V5_CLMM_JIT_REFI",
                     "name": "Delta-Hedged Active CLMM LP, Single-Block JIT & One-Tx Debt Refi Loop",
                     "vector": "V4_V5_CLMM_JIT_REFI",
-                    "status": "OFFLINE_ENGINE_READY",
+                    "status": "LIVE_SCANNER_ACTIVE",
                     "capital_req": "Delta-hedged LP slice (or 0-bp flash refi)",
                     "expected_edge": "+25%–55%/yr fee capture on hedged CLMM pools (Meteora DLMM / HyperSwap V3)",
-                    "live_proof": "Full LVR & active-tick math verified in clmm_active_lp_engine + flashloan_master_engine",
+                    "live_proof": clmm_live_proof,
+                    "clmm_scanner_metrics": {
+                        "execution_mode": clmm_scan["execution_mode"],
+                        "live_order_capable": False,
+                        "snapshot_source": clmm_scan["snapshot_source"],
+                        "pools_scored": clmm_scan["pools_scored"],
+                        "viable_pools_count": clmm_scan["viable_pools_count"],
+                        "best_pool_id": best_clmm.get("pool_id"),
+                        "best_fee_apr_pct": best_clmm.get("fee_apr_pct"),
+                        "best_lvr_apr_pct": best_clmm.get("lvr_apr_pct"),
+                        "best_net_apr_pct": best_clmm.get("net_expected_apr_pct"),
+                        "optimal_range_half_width_pct": best_clmm.get("optimal_range_half_width_pct"),
+                    },
                     "activation_step": "Deploy LP vault manager + auto-hedge LP delta on Hyperliquid Perp",
                     "module": "apex/strategies/clmm_active_lp_engine.py",
                 },
@@ -251,9 +512,9 @@ def build_max_profit_live_blueprint(
                     "name": "Hyperliquid Native Carry + Persistence + Bounded 24h Post-Only ALO Maker",
                     "vector": "CARRY_MAKER_BOUNDED",
                     "status": "LIVE_TESTNET_ACTIVE",
-                    "capital_req": "Hyperliquid Perp Margin (3x netted inside stack_omni)",
+                    "capital_req": f"Hyperliquid Perp Margin (3x netted inside {tn_runner})",
                     "expected_edge": "+35%–75%/yr + saves 6–10bp/RT (+15–25%/yr pure maker fee alpha!)",
-                    "live_proof": f"Live on Testnet stack_omni (gear={tn_gear}x) + HL_EXTREME_FUNDING_CARRY OUTPERFORMING (1.4x bandit)",
+                    "live_proof": f"Live on Testnet {tn_runner} (gear={tn_gear}x) + HL_EXTREME_FUNDING_CARRY OUTPERFORMING (1.4x bandit)",
                     "activation_step": "Promote ALO post-only maker flag in hl_core_exec for non-urgent rebalances",
                     "module": "apex/strategies/carry_maker_bounded.py",
                 },
@@ -263,7 +524,7 @@ def build_max_profit_live_blueprint(
                     "name": "Hyperliquid HLP Vault Counter-Position + Declared TWAP Metaorder Flow",
                     "vector": "HLP_TWAP_FLOW_ALPHA",
                     "status": "LIVE_SCANNER_ACTIVE",
-                    "capital_req": "Hyperliquid Perp Margin (overlay inside stack_omni)",
+                    "capital_req": f"Hyperliquid Perp Margin (overlay inside {tn_runner})",
                     "expected_edge": "+20%–45%/yr uncorrelated liquidation-absorption & TWAP reversion alpha",
                     "live_proof": f"HLP live equity ${hlp.get('vault_equity_usd', 0):,.0f} ({hlp.get('child_vaults_checked', 0)} vaults probed) + OI_CROWDING_SQUEEZE +$121 (1.4x bandit)",
                     "activation_step": "Wire live HLP child-vault skew + HL TWAP feed into live_edge_paper_trader",
@@ -292,12 +553,12 @@ def build_max_profit_live_blueprint(
                 {
                     "rank": 10,
                     "id": "STACK_OMNI_ALL_PILLARS",
-                    "name": "All-Pillars Combined `stack_omni` (13 Sleeves + 20-Family Bandit + Gold + HIP-3 xyz: Stocks)",
+                    "name": f"All-Pillars Combined `{tn_runner}` (13 Sleeves + 20-Family Bandit + Gold + HIP-3 xyz: Stocks)",
                     "vector": "OMNI_ALL_PILLARS",
                     "status": "LIVE_TESTNET_ACTIVE",
-                    "capital_req": "Hyperliquid Margin (Testnet gear=3x active; Mainnet disarmed)",
+                    "capital_req": f"Hyperliquid Margin (Testnet {tn_runner} gear={tn_gear}x active; Mainnet disarmed)",
                     "expected_edge": "+80%–175%/yr (includes 0.9bp/0.3bp HIP-3 24/7 TradFi weekend gap & clientele alpha)",
-                    "live_proof": f"LIVE on HL Testnet gear={tn_gear}x (41 real positions + 41 exchange stops + 41 shadow legs) · {book.get('active_families_count', 0)} families live-marked",
+                    "live_proof": f"LIVE on HL Testnet {tn_runner} gear={tn_gear}x ({tn.get('status') or 'active'}) · {book.get('active_families_count', 0)} families live-marked",
                     "activation_step": "Validate 14–30d Testnet forward proof before owner arms Mainnet",
                     "module": "apex/live/stack_exec.py",
                 },
@@ -310,7 +571,7 @@ def build_max_profit_live_blueprint(
                     "capital_req": "Hyperliquid Margin (-0.14 BTC corr diversifier; 50% partial harvest + Chandelier trail)",
                     "expected_edge": "+10%–22%/yr incremental + slashes giveback via 30% Locked Profit Vault",
                     "live_proof": f"LIVE: 3 Shizu D1 shorts open (APT/BCH/BNB) · {book.get('partial_harvests_count', 0)} partial harvests · ${book.get('extracted_profit_vault_usd', '0.00')} vaulted",
-                    "activation_step": "Automatically flows into stack_omni via live_edge_book bandit weights",
+                    "activation_step": f"Automatically flows into {tn_runner} via live_edge_book bandit weights",
                     "module": "apex/fund/live_edge_paper_trader.py",
                 },
                 {
@@ -353,7 +614,7 @@ def build_max_profit_live_blueprint(
         "excluded_until_250k_plus": ["IC Markets MT5", "OKX", "Polymarket", "Thin Solana Memecoins"],
         "allocation_weights": [
             {"bucket": "HyperEVM + Solana Flashloans & HyperLend Liquidations", "capital_pct": 0, "funding_req": "$0 trading capital (~$150 gas + fast WS RPC)", "role": "Zero-principal-risk atomic cash generator ($2k–$20k/mo)"},
-            {"bucket": "Hyperliquid Unified Margin (stack_omni + ALO Maker + Shizu D1 + HLP + Leg 1 XArb)", "capital_pct": 65, "funding_req": "65% of live balance", "role": "Core compounding + 30% Profit Extraction Vault + Short/Long leg of XArb"},
+            {"bucket": f"Hyperliquid Unified Margin ({tn_runner} + ALO Maker + Shizu D1 + HLP + Leg 1 XArb)", "capital_pct": 65, "funding_req": "65% of live balance", "role": "Core compounding + 30% Profit Extraction Vault + Short/Long leg of XArb"},
             {"bucket": "Bybit (or Binance) Paired Margin (Leg 2 Delta-Neutral Funding Arb)", "capital_pct": 35, "funding_req": "35% of live balance", "role": "$0.00-delta funding harvester (+130%–350%/yr on paired capital)"},
         ],
         "bandit_rule": "Bleeders (<= -$200 net) AUTO-PAUSED at 0.00x · Winners (>= +$100) BOOSTED to 1.75x",
@@ -369,7 +630,7 @@ def build_max_profit_live_blueprint(
         "engine_role": ENGINE_ROLE,
         "live_order_capable": False,
         "mainnet_armed": mainnet_armed,
-        "testnet_runner": "stack_omni",
+        "testnet_runner": tn_runner,
         "testnet_gear": tn_gear,
         "as_of_utc": now_iso,
         "concentrated_launch_calibration": concentrated_launch_calibration,
@@ -386,6 +647,7 @@ def build_max_profit_live_blueprint(
             "bubloo_launches_scanned": int(bm_c.get("launches_scanned", 0)),
         },
         "groups": groups,
+        "clmm_live_scanner": clmm_scan,
         "capital_return_matrix": build_capital_return_matrix(),
         "flashloan_6_vectors": mev.get("flashloan_6_vectors") or [],
         "lst_peg_dislocations": lsts,

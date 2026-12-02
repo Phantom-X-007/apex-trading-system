@@ -3229,31 +3229,56 @@ def _build_flashloan_mev_suite() -> Dict[str, Any]:
         ),
     )
 
+    all_cands = [res_obj for _, res_obj, _ in vector_specs]
+    alloc_plan = fme.rank_flashloan_opportunities(
+        all_cands,
+        total_margin_budget_usd=200_000.0,
+        max_gas_budget_usd=500.0,
+        max_stress_loss_budget_usd=25_000.0,
+    )
+    selected_ids = {
+        str(row.get("opportunity_id") or "")
+        for row in (alloc_plan.get("selected_plan") or [])
+        if isinstance(row, Mapping)
+    }
+    ps = alloc_plan.get("portfolio_summary") if isinstance(alloc_plan.get("portfolio_summary"), Mapping) else {}
+
     vectors_out: List[Dict[str, Any]] = []
     for display_name, res_obj, prereqs in vector_specs:
         opp = res_obj.to_opportunity()
+        opp_id = str(opp.opportunity_id)
+        is_allocated = opp_id in selected_ids
+        romc_raw = float(opp.annualized_romc) if math.isfinite(float(opp.annualized_romc)) else None
+        romc_pct = round(romc_raw * 100.0, 1) if romc_raw is not None else None
         vectors_out.append({
             "vector_id": str(opp.vector),
+            "label": display_name,
             "display_name": display_name,
+            "opportunity_id": opp_id,
             "chain": str(opp.chain),
             "provider": str(opp.provider_name),
             "provider_fee_bp": round(float(opp.provider_fee_bp), 2),
             "channel": str(opp.channel),
             "executable": bool(opp.executable),
+            "allocated": bool(is_allocated),
             "reject_reason": opp.reject_reason,
             "flashloan_notional_usd": round(float(opp.flashloan_notional_usd), 2),
             "required_margin_usd": round(float(opp.required_margin_usd), 2),
+            "posted_margin_usd": round(float(opp.required_margin_usd), 2),
             "gross_profit_usd": round(float(opp.gross_profit_usd), 2),
             "gas_cost_usd": round(float(opp.gas_cost_usd), 2),
             "builder_tip_usd": round(float(opp.builder_tip_usd), 2),
             "expected_net_profit_usd": round(float(opp.expected_net_profit_usd), 2),
             "stress_adjusted_ev_usd": round(float(opp.stress_adjusted_ev_usd), 2),
             "daily_expected_net_profit_usd": round(float(opp.daily_expected_net_profit_usd), 2),
+            "annualized_romc": round(romc_raw, 4) if romc_raw is not None else None,
+            "annualized_romc_pct": romc_pct,
             "capital_velocity_multiplier": round(float(opp.capital_velocity_multiplier), 2),
             "prerequisites": list(prereqs),
         })
 
     # Run all 8 institutional adversarial pre-flight safety gates on a reference 0-bp private bundle
+    # plus a matched adversarial control (public mempool + 5% slippage + no revert protection).
     usdc = fsv.TokenSecurityProfile(
         symbol="USDC",
         address="erc20:usdc:ethereum",
@@ -3273,65 +3298,131 @@ def _build_flashloan_mev_suite() -> Dict[str, Any]:
     dy = fsv.cpmm_amount_out(borrow_usd, x1, y1, f1)
     x2, y2, f2 = 2_120_000.0, 1_000.0, 5.0
     dx_out = fsv.cpmm_amount_out(dy, y2, x2, f2)
-    ref_bundle = fsv.FlashloanBundleSpec(
-        bundle_id="apex_w21_preflight_ref_balv3_arb",
-        chain="ethereum",
-        route_type="arb",
-        flashloan_provider="balancer_v3",
-        borrow_token="USDC",
-        borrow_amount_usd=borrow_usd,
-        execution_channel="private_bundle",
-        relay_name="flashbots_buildernet",
-        hops=(
-            fsv.RouteHop(
-                hop_id="leg1_buy_weth",
-                venue="balancer_v3",
-                pool_type="cpmm",
-                token_in="USDC",
-                token_out="WETH",
-                amount_in=borrow_usd,
-                expected_amount_out=dy,
-                min_amount_out=dy,
-                token_in_price_usd=1.0,
-                token_out_price_usd=2_000.0,
-                fee_bp=f1,
-                reserve_in=x1,
-                reserve_out=y1,
+
+    def _make_ref_bundle(
+        bundle_id: str,
+        *,
+        channel: str,
+        slip_frac: float,
+        revert_protection: bool,
+    ) -> Any:
+        return fsv.FlashloanBundleSpec(
+            bundle_id=bundle_id,
+            chain="ethereum",
+            route_type="arb",
+            flashloan_provider="balancer_v3",
+            borrow_token="USDC",
+            borrow_amount_usd=borrow_usd,
+            execution_channel=channel,
+            relay_name="flashbots_buildernet",
+            hops=(
+                fsv.RouteHop(
+                    hop_id="leg1_buy_weth",
+                    venue="balancer_v3",
+                    pool_type="cpmm",
+                    token_in="USDC",
+                    token_out="WETH",
+                    amount_in=borrow_usd,
+                    expected_amount_out=dy,
+                    min_amount_out=dy * (1.0 - slip_frac),
+                    token_in_price_usd=1.0,
+                    token_out_price_usd=2_000.0,
+                    fee_bp=f1,
+                    reserve_in=x1,
+                    reserve_out=y1,
+                ),
+                fsv.RouteHop(
+                    hop_id="leg2_sell_weth",
+                    venue="sushiswap_v2",
+                    pool_type="cpmm",
+                    token_in="WETH",
+                    token_out="USDC",
+                    amount_in=dy,
+                    expected_amount_out=dx_out,
+                    min_amount_out=dx_out * (1.0 - slip_frac),
+                    token_in_price_usd=2_000.0,
+                    token_out_price_usd=1.0,
+                    fee_bp=f2,
+                    reserve_in=y2,
+                    reserve_out=x2,
+                ),
             ),
-            fsv.RouteHop(
-                hop_id="leg2_sell_weth",
-                venue="sushiswap_v2",
-                pool_type="cpmm",
-                token_in="WETH",
-                token_out="USDC",
-                amount_in=dy,
-                expected_amount_out=dx_out,
-                min_amount_out=dx_out,
-                token_in_price_usd=2_000.0,
-                token_out_price_usd=1.0,
-                fee_bp=f2,
-                reserve_in=y2,
-                reserve_out=x2,
-            ),
-        ),
-        tokens=(usdc, weth),
-        base_gas_usd=12.0,
-        l1_blob_fee_usd=0.0,
-        builder_tip_frac=0.20,
-        pre_balance_usd=1_000.0,
-        min_net_profit_usd=50.0,
+            tokens=(usdc, weth),
+            base_gas_usd=12.0,
+            l1_blob_fee_usd=0.0,
+            builder_tip_frac=0.20,
+            pre_balance_usd=1_000.0,
+            min_net_profit_usd=50.0,
+            revert_protection=revert_protection,
+            onchain_profit_check=True,
+            bundle_deadline_blocks=1,
+            lender_callback_reentrancy_guard=True,
+        )
+
+    ref_bundle = _make_ref_bundle(
+        "apex_w21_preflight_ref_balv3_arb",
+        channel="private_bundle",
+        slip_frac=0.0,
         revert_protection=True,
-        onchain_profit_check=True,
-        bundle_deadline_blocks=1,
-        lender_callback_reentrancy_guard=True,
+    )
+    adv_bundle = _make_ref_bundle(
+        "apex_w21_adv_public_5pct_slip",
+        channel="public_mempool",
+        slip_frac=0.05,
+        revert_protection=False,
     )
     preflight = fsv.verify_flashloan_bundle_preflight(ref_bundle)
+    adv_preflight = fsv.verify_flashloan_bundle_preflight(adv_bundle)
     gates_passed = sum(1 for g in preflight.gates if g.status == fsv.GATE_PASS)
+    gates_blocked = sum(1 for g in preflight.gates if g.status == fsv.GATE_BLOCK)
+    gates_warned = sum(1 for g in preflight.gates if g.status == fsv.GATE_WARN)
+    gates_rows = [
+        {
+            "gate_number": int(g.gate_number),
+            "gate_name": str(g.gate_name),
+            "status": str(g.status),
+            "summary": str(g.summary),
+            "blocker_codes": list(g.blocker_codes),
+            "warning_codes": list(g.warning_codes),
+        }
+        for g in preflight.gates
+    ]
+
+    allocator_summary = {
+        "total_candidates": int(ps.get("total_candidates", len(vectors_out))),
+        "executable_count": int(sum(1 for v in vectors_out if v["executable"])),
+        "allocated_count": int(ps.get("selected_count", sum(1 for v in vectors_out if v["allocated"]))),
+        "total_expected_net_profit_usd": round(float(ps.get("total_expected_net_profit_usd", 0.0)), 2),
+        "total_daily_expected_net_profit_usd": round(float(ps.get("total_daily_expected_net_profit_usd", 0.0)), 2),
+        "total_flashloan_notional_usd": round(float(ps.get("total_flashloan_notional_usd", 0.0)), 2),
+        "total_margin_allocated_usd": round(float(ps.get("total_margin_allocated_usd", 0.0)), 2),
+        "total_gas_allocated_usd": round(float(ps.get("total_gas_allocated_usd", 0.0)), 2),
+        "portfolio_capital_velocity_multiplier": round(float(ps.get("portfolio_capital_velocity_multiplier", 0.0)), 2),
+    }
+
+    safety_verifier = {
+        "verifier_mode": str(preflight.mode),
+        "bundle_id": str(preflight.bundle_id),
+        "verdict": str(preflight.verdict),
+        "approved_for_private_sim": bool(preflight.approved_for_private_sim),
+        "gates_passed": int(gates_passed),
+        "gates_total": int(len(preflight.gates)),
+        "gates_blocked": int(gates_blocked),
+        "gates_warned": int(gates_warned),
+        "expected_net_profit_usd": round(float(preflight.expected_net_profit_usd), 2),
+        "sandwich_extractable_usd": round(float(preflight.sandwich_extractable_usd), 2),
+        "max_worst_case_loss_usd": round(float(preflight.max_worst_case_loss_usd), 2),
+        "adversarial_control_blocked": bool(adv_preflight.verdict == fsv.VERDICT_BLOCKED),
+        "adversarial_blocker_codes": list(adv_preflight.blocker_codes)[:8],
+        "gates": gates_rows,
+    }
 
     suite: Dict[str, Any] = to_json_safe({
         "provenance_tier": "DRY_RUN_PLAN_ONLY_FLASHLOAN_MEV",
+        "mode": "DRY_RUN_PLAN_ONLY",
         "execution_mode": EXECUTION_MODE,
         "live_order_capable": LIVE_ORDER_CAPABLE,
+        "live_execution_enabled": False,
         "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
         "advisory_only": ADVISORY_ONLY,
         "is_live_data": False,
@@ -3339,21 +3430,15 @@ def _build_flashloan_mev_suite() -> Dict[str, Any]:
         "real_historical_market_data": False,
         "vectors_count": len(vectors_out),
         "vectors": vectors_out,
-        "safety_gates_total": 8,
+        "allocator_summary": allocator_summary,
+        "safety_verifier": safety_verifier,
+        "safety_gates_total": int(len(preflight.gates)),
         "safety_gates_passed": int(gates_passed),
         "verdict": str(preflight.verdict),
         "approved_for_private_sim": bool(preflight.approved_for_private_sim),
         "reference_bundle_expected_net_profit_usd": round(float(preflight.expected_net_profit_usd), 2),
         "reference_bundle_sandwich_extractable_usd": round(float(preflight.sandwich_extractable_usd), 2),
-        "safety_gates": [
-            {
-                "gate_number": int(g.gate_number),
-                "gate_name": str(g.gate_name),
-                "status": str(g.status),
-                "summary": str(g.summary),
-            }
-            for g in preflight.gates
-        ],
+        "safety_gates": gates_rows,
         "disclosure": (
             "DRY_RUN_PLAN_ONLY_FLASHLOAN_MEV: offline mathematical planning and 8-gate adversarial pre-flight "
             "verification only (live_order_capable=False, is_live_data=False, live_claims=False). "

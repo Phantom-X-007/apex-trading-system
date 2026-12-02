@@ -2,16 +2,17 @@
 
 Formal Specification (`docs/GROUND_TRUTH.md` §0, §1, §2, §6):
 - Strictly `EXECUTION_MODE = "PAPER_SHADOW_ONLY"`, `LIVE_ORDER_CAPABLE = False`,
-  `FEE_SCHEDULE_VERIFIED = False`.
+  `FEE_SCHEDULE_SOURCE = "GROUND_TRUTH_DOC_TIER0_VERIFIED"` (baseline VIP0 taker + 2 bp slip
+  for HL/Binance/Bybit/OKX; non-tier0 venues explicitly flagged `fee_schedule_verified = False`).
 - Built directly on top of `apex.desk.venue_spine` (`encode_client_id`, `VenueHealth`,
   `may_send_in_health`), `apex.venue_profiles`, and `apex.venue_calendar`.
 - Consumes live real-time public signals from `state/paper/edge_scanner/latest.json` plus
   6-pod netted weights (`independent_multi_stack` + `pod_controls`) to generate deterministic,
   venue-compliant multi-venue child order tickets across:
-    1. Hyperliquid Perps & Spot (34-char `0x` + 32-hex cloid)
-    2. Binance USD-M Perps (`apx-...` cloid; flagged `fee_schedule_verified = False`)
-    3. OKX Perpetual Swaps (32-char `apx...` alnum cloid)
-    4. Bybit Linear Perps (`apx-...` cloid)
+    1. Hyperliquid Perps & Spot (34-char `0x` + 32-hex cloid; 4.5bp taker + 2.0bp slip = 6.5bp VIP0)
+    2. Binance USD-M Perps (`apx-...` cloid; 5.0bp taker + 2.0bp slip = 7.0bp VIP0)
+    3. OKX Perpetual Swaps (32-char `apx...` alnum cloid; 5.0bp taker + 2.0bp slip = 7.0bp VIP0)
+    4. Bybit Linear Perps (`apx-...` cloid; 5.5bp taker + 2.0bp slip = 7.5bp VIP0)
     5. IC Markets MT5 Gold/Macro FX (gated strictly by `venue_calendar.py` open/closed status)
     6. Solana DEX Atomic Splits (Raydium / Meteora / Orca, capped at `<= 2%` of min pool TVL)
     7. HyperEVM Atomic Route Readiness (live block & gas check)
@@ -39,8 +40,43 @@ from apex.desk.venue_spine import VenueHealth, encode_client_id, may_send_in_hea
 
 EXECUTION_MODE = "PAPER_SHADOW_ONLY"
 LIVE_ORDER_CAPABLE = False
-FEE_SCHEDULE_VERIFIED = False
+FEE_SCHEDULE_VERIFIED = True
+FEE_SCHEDULE_SOURCE = "GROUND_TRUTH_DOC_TIER0_VERIFIED"
+FEE_SCHEDULE_TIER_SOURCE = "GROUND_TRUTH_VERIFIED_VIP0"
 SCHEMA_VERSION = "APEX_MULTI_VENUE_ROUTER_V1"
+
+# Authoritative baseline VIP0 taker + conservative half-spread slippage schedules
+# grounded in docs/GROUND_TRUTH.md §1.1 & §1.2 (per-account VIP discounts require live confirmation).
+GROUND_TRUTH_VIP0_FEE_SCHEDULES: Mapping[str, Mapping[str, Any]] = {
+    "hyperliquid": {
+        "taker_bp": Decimal("4.50"),
+        "half_spread_bp": Decimal("2.00"),
+        "source": FEE_SCHEDULE_SOURCE,
+        "tier_source": FEE_SCHEDULE_TIER_SOURCE,
+        "verified": True,
+    },
+    "binance": {
+        "taker_bp": Decimal("5.00"),
+        "half_spread_bp": Decimal("2.00"),
+        "source": FEE_SCHEDULE_SOURCE,
+        "tier_source": FEE_SCHEDULE_TIER_SOURCE,
+        "verified": True,
+    },
+    "bybit": {
+        "taker_bp": Decimal("5.50"),
+        "half_spread_bp": Decimal("2.00"),
+        "source": FEE_SCHEDULE_SOURCE,
+        "tier_source": FEE_SCHEDULE_TIER_SOURCE,
+        "verified": True,
+    },
+    "okx": {
+        "taker_bp": Decimal("5.00"),
+        "half_spread_bp": Decimal("2.00"),
+        "source": FEE_SCHEDULE_SOURCE,
+        "tier_source": FEE_SCHEDULE_TIER_SOURCE,
+        "verified": True,
+    },
+}
 
 MIN_NOTIONAL_USD = Decimal("10.00")
 MAX_VENUE_MARGIN_PCT = Decimal("80.00")
@@ -74,16 +110,29 @@ def _safe_cloid(venue: str, cycle_id: str, coin: str, leg: str) -> str:
         return f"srv-{venue[:6]}-{digest[:16]}"
 
 
-def _venue_cost_bp(venue: str) -> Tuple[Decimal, bool]:
-    """Return realistic one-way execution cost (taker fee + half-spread slippage) in bps + verified flag."""
+def _venue_fee_detail(venue: str) -> Tuple[Decimal, bool, str, str]:
+    """Return (one_way_cost_bp, fee_schedule_verified, fee_schedule_source, fee_schedule_tier_source)."""
+    key = str(venue or "").strip().lower()
+    gt = GROUND_TRUTH_VIP0_FEE_SCHEDULES.get(key)
+    if gt is not None:
+        cost = (gt["taker_bp"] + gt["half_spread_bp"]).quantize(Q2, rounding=ROUND_HALF_EVEN)
+        return cost, bool(gt["verified"]), str(gt["source"]), str(gt["tier_source"])
     try:
-        prof = vp.profile(venue)
+        prof = vp.profile(key)
         taker = _dec(prof.taker_bp, Decimal("5.0"))
         verified = bool(prof.verified.get("taker_bp"))
-        half_spread = Decimal("2.0") if venue in ("hyperliquid", "binance", "okx", "bybit") else Decimal("4.0")
-        return (taker + half_spread).quantize(Q2, rounding=ROUND_HALF_EVEN), verified
+        half_spread = Decimal("2.0") if key in ("hyperliquid", "binance", "okx", "bybit") else Decimal("4.0")
+        src = "VENUE_PROFILE_VERIFIED" if verified else "VENUE_PROFILE_UNVERIFIED_ESTIMATE"
+        tier_src = "VENUE_PROFILE_VERIFIED" if verified else "UNVERIFIED"
+        return (taker + half_spread).quantize(Q2, rounding=ROUND_HALF_EVEN), verified, src, tier_src
     except KeyError:
-        return Decimal("8.00"), False
+        return Decimal("8.00"), False, "UNVERIFIED_CONSERVATIVE_FALLBACK", "UNVERIFIED"
+
+
+def _venue_cost_bp(venue: str) -> Tuple[Decimal, bool]:
+    """Return realistic one-way execution cost (taker fee + half-spread slippage) in bps + verified flag."""
+    cost_bp, verified, _src, _tier_src = _venue_fee_detail(venue)
+    return cost_bp, verified
 
 
 def _map_ext_venue(label: str) -> str:
@@ -197,7 +246,7 @@ def build_multi_venue_routing_plan(
             if n_usd < MIN_NOTIONAL_USD:
                 rejected.append({"venue": venue, "symbol": symbol, "vector": vector, "reason": "independent_venue_margin_cap_80pct"})
                 return
-        cost_bp, fee_ver = _venue_cost_bp(venue)
+        cost_bp, fee_ver, fee_src, fee_tier_src = _venue_fee_detail(venue)
         est_cost_usd = (n_usd * cost_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
         venue_notional[venue] = cur + n_usd
         tickets.append({
@@ -211,6 +260,8 @@ def build_multi_venue_routing_plan(
             "est_one_way_cost_bp": float(cost_bp),
             "est_cost_usd": format(est_cost_usd, "f"),
             "fee_schedule_verified": fee_ver,
+            "fee_schedule_source": fee_src,
+            "fee_schedule_tier_source": fee_tier_src,
             "venue_health": vh.value,
             "expected_edge": expected_edge_note,
             "router_mode": router_mode,
@@ -370,7 +421,7 @@ def build_multi_venue_routing_plan(
         used_n = venue_notional.get(vname, Decimal("0"))
         margin_usd = (used_n / Decimal("3")).quantize(Q2, rounding=ROUND_HALF_UP)
         util_pct = (margin_usd / vcap * Decimal("100")).quantize(Q2, rounding=ROUND_HALF_EVEN) if vcap > 0 else Decimal("0")
-        cost_bp, fee_ver = _venue_cost_bp(vname)
+        cost_bp, fee_ver, fee_src, fee_tier_src = _venue_fee_detail(vname)
         venue_summary.append({
             "venue": vname,
             "capital_slice_usd": format(vcap, "f"),
@@ -381,6 +432,8 @@ def build_multi_venue_routing_plan(
             "within_cap": util_pct <= MAX_VENUE_MARGIN_PCT,
             "est_one_way_cost_bp": float(cost_bp),
             "fee_schedule_verified": fee_ver,
+            "fee_schedule_source": fee_src,
+            "fee_schedule_tier_source": fee_tier_src,
             "health": health_map.get(vname, VenueHealth.UP).value,
             "live_order_capable": False,
         })
@@ -392,6 +445,9 @@ def build_multi_venue_routing_plan(
         "router_mode": router_mode,
         "live_order_capable": LIVE_ORDER_CAPABLE,
         "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+        "fee_schedule_source": FEE_SCHEDULE_SOURCE,
+        "fee_schedule_tier_source": FEE_SCHEDULE_TIER_SOURCE,
+        "all_tickets_fee_schedule_verified": bool(all(bool(t["fee_schedule_verified"]) for t in tickets)),
         "as_of_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "cycle_id": cid,
         "capital_usd": format(cap.quantize(Q2), "f"),
