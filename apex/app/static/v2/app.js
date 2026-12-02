@@ -15,11 +15,27 @@ const TOKEN = meta("apex-token");
 const ROLE = meta("apex-role") || "owner";
 const IS_PREVIEW = ROLE === "owner" && (() => { try { return typeof sessionStorage !== "undefined" && sessionStorage.getItem("apexPreview") === "investor"; } catch (_) { return false; } })();
 const VIEWER = ROLE === "viewer" || IS_PREVIEW, WHO = IS_PREVIEW ? "Investor preview" : meta("apex-who");
+// Wave 57: Honor server-injected licensed-seat bootstrap lock (<meta name="apex-edition-lock" content="terminal">
+// and <body data-edition-lock="terminal">) BEFORE first render, cache hydration, or any internal API fetch.
+const EDITION_LOCK = (() => {
+  const m = String(meta("apex-edition-lock") || "").trim().toLowerCase();
+  if (m) return m;
+  try {
+    const b = typeof document !== "undefined" ? document.body : null;
+    const d = (b && b.dataset && b.dataset.editionLock) || (b && b.getAttribute && b.getAttribute("data-edition-lock")) || "";
+    return String(d).trim().toLowerCase();
+  } catch (_) { return ""; }
+})();
+const EDITION_LOCKED_TERMINAL = EDITION_LOCK === "terminal";
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
 const view = $("#view");
 if (VIEWER) document.body.classList.add("viewer");
 if (IS_PREVIEW) document.body.classList.add("investor-preview");
+if (EDITION_LOCKED_TERMINAL && typeof document !== "undefined" && document.body) {
+  if (document.body.dataset) document.body.dataset.edition = "terminal";
+  if (document.body.hasAttribute && document.body.hasAttribute("data-at-env")) document.body.removeAttribute("data-at-env");
+}
 
 /* ------------------------------------------------------------------------------------------ formatting */
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -129,8 +145,9 @@ function purgeCache(keep) {                               // every kept answer (
   } catch (e) { }
 }
 function loadCache() {
-  purgeCache(VIEWER ? null : CACHE_NS);
-  if (VIEWER) return;
+  const lockedTerm = typeof EDITION_LOCKED_TERMINAL !== "undefined" && EDITION_LOCKED_TERMINAL;
+  purgeCache(VIEWER || lockedTerm ? null : CACHE_NS);
+  if (VIEWER || lockedTerm || wireIsTerminal()) return;
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const name = localStorage.key(i);
@@ -150,21 +167,55 @@ const keyOf = (path, params) => path + (params ? "?" + new URLSearchParams(param
    ?edition=terminal. A POST never carries the header: HALT, FLATTEN and every other risk reduction are exactly as they were. */
 const WIRE_EDITION_HEADER = "X-APEX-Edition", WIRE_TERMINAL = "terminal", WIRE_FULL = "full";
 const LICENSED_WIRE_PATHS = new Set(["/api/ping", "/api/candles", "/api/depth", "/api/options", "/api/stream", "/api/apex2", "/api/overview"]);
-let WIRE_ED = WIRE_FULL;                                   // what DATA holds now (loadCache fills it with the owner's full answers)
-function wireEdition() { return typeof UI === "object" && UI && UI.edition === "terminal" ? WIRE_TERMINAL : WIRE_FULL; }
+let WIRE_ED = EDITION_LOCKED_TERMINAL ? WIRE_TERMINAL : WIRE_FULL;   // what DATA holds now (loadCache fills it with the owner's full answers)
+function wireEdition() {
+  if (typeof EDITION_LOCKED_TERMINAL !== "undefined" && EDITION_LOCKED_TERMINAL) return WIRE_TERMINAL;
+  return typeof UI === "object" && UI && UI.edition === "terminal" ? WIRE_TERMINAL : WIRE_FULL;
+}
 function wireHeaders(base) {
   const h = Object.assign({}, base || {});
   if (wireEdition() === WIRE_TERMINAL) h[WIRE_EDITION_HEADER] = WIRE_TERMINAL;
   return h;
 }
+function clearEditionTransientUi() {
+  if (typeof document === "undefined") return;
+  const toastsEl = $("#toasts");
+  if (toastsEl) {
+    Array.from(toastsEl.children || []).forEach((t) => { try { clearTimeout(t.__t); } catch (_) { } });
+    toastsEl.innerHTML = "";
+  }
+  const cmdk = $("#cmdk");
+  if (cmdk && cmdk.open && typeof cmdk.close === "function") { try { cmdk.close(); } catch (_) { } }
+  const cmdkIn = $("#cmdk-input");
+  if (cmdkIn) cmdkIn.value = "";
+  const cmdkList = $("#cmdk-list");
+  if (cmdkList) cmdkList.innerHTML = "";
+  if (typeof CMD === "object" && CMD) { CMD.items = []; CMD.sel = 0; }
+  if (typeof UI === "object" && UI) {
+    UI.pendingDrawer = null;
+    if (UI.drawer) {
+      UI.drawer = null;
+      if (typeof renderDrawer === "function") { try { renderDrawer(); } catch (_) { } }
+    }
+  }
+}
+function notifySwEdition(edition) {
+  try {
+    if (typeof navigator !== "undefined" && navigator.serviceWorker && navigator.serviceWorker.controller && typeof navigator.serviceWorker.controller.postMessage === "function") {
+      navigator.serviceWorker.controller.postMessage({ type: "apex-edition", edition: String(edition || "") });
+    }
+  } catch (_) { }
+}
 // The edition changed since DATA was filled: drop every answer (and every read still in flight) of the other edition, refill the owner's
-// kept copies when going back to the full edition, and reconnect the live stream under the new edition. True when it switched.
+// kept copies when going back to the full edition, clear transient toasts/palette DOM, and reconnect the live stream under the new edition. True when it switched.
 function syncWireEdition() {
   const ed = wireEdition();
   if (ed === WIRE_ED) return false;
   WIRE_ED = ed;
   for (const k of Object.keys(DATA)) delete DATA[k];
   for (const k of Object.keys(INFLIGHT)) delete INFLIGHT[k];
+  clearEditionTransientUi();
+  notifySwEdition(ed === WIRE_TERMINAL ? "terminal" : (typeof UI === "object" && UI ? UI.edition : "prime"));
   if (ed === WIRE_FULL) loadCache();
   const LV = typeof window !== "undefined" ? window.ApexLive : null;
   if (LV && typeof LV.reconnect === "function") { try { LV.reconnect(); } catch (e) { } }
@@ -200,7 +251,19 @@ function load(path, params) {
     .then((body) => {
       if (ed !== WIRE_ED) return null;                    // read under the other edition: never shown in this one
       DATA[k] = { body, at: Date.now() };
+      if (typeof UI === "object" && UI && UI.haltUnconfirmed) {
+        if (path === "/api/mainnet" && body && (body.halt || body.flatten)) UI.haltUnconfirmed = null;
+        else if (path === "/api/runners" && body && Array.isArray(body.runners)) {
+          const curName = typeof paperSel === "function" ? paperSel() : null;
+          const r = curName ? body.runners.find((x) => x && x.name === curName) : null;
+          if (r && r.flags && (r.flags.HALT || r.flags.FLATTEN)) UI.haltUnconfirmed = null;
+        }
+      }
       saveCache(k, body);
+      if (typeof document !== "undefined" && (path === "/api/strategies" || path === "/api/controls")) {
+        const dlg = $("#cmdk");
+        if (dlg && dlg.open && typeof cmdFilter === "function") cmdFilter();
+      }
       return body;
     })
     .catch((e) => { if (ed === WIRE_ED) DATA[k] = { ...(DATA[k] || {}), err: e.message, errAt: Date.now() }; return null; })
@@ -359,22 +422,57 @@ function confirmDialog(d, phrase) {
     (phrase ? input : okBtn).focus();
   });
 }
+function recheckSafetyStatus() {
+  // Immediately bypass errAt cooldown and re-fetch authoritative halt/runner/kill status.
+  const paths = UI.money === "live"
+    ? ["/api/mainnet", "/api/kill_status", "/api/overview"]
+    : ["/api/runners", "/api/kill_status", "/api/overview"];
+  for (const p of paths) {
+    if (DATA[p]) { DATA[p].errAt = 0; DATA[p].at = 0; }
+    if (!wireIsTerminal()) load(p);
+  }
+}
 async function control(action, params) {
   if (VIEWER) { toast("View only", "This link can look but not change anything.", true); return { ok: false }; }
   if (!V2_ACTIONS.includes(action)) { toast("Not available here", "Use the classic view for this control.", true); return { ok: false }; }
   const d = { ...describe(action, params), real: /^mainnet\.(arm|approve|flatten|halt)$/.test(action) };
+  const isSafetyAction = /^(mainnet|runner)\.(halt|flatten)$/.test(action);
   const phrase = PHRASE[action] ? PHRASE[action](params) : null;
   const typed = await confirmDialog(d, phrase);
   if (typed === null) return null;
   const clean = Object.fromEntries(Object.entries(params).filter(([k]) => !k.startsWith("_")));
   if (phrase) clean.confirm = typed;
-  const res = await post("/api/control", { action, params: clean });
-  if (res.ok) {
+  let res;
+  try {
+    res = await post("/api/control", { action, params: clean });
+  } catch (err) {
+    const errMsg = (err && err.message) ? err.message : String(err || "network error");
+    if (isSafetyAction) {
+      UI.haltUnconfirmed = { action, at: Date.now(), error: errMsg };
+      toast(`${d.title}: UNCONFIRMED`, `Transport error (${errMsg}) — HALT outcome is UNCONFIRMED. Re-fetching status; click HALT to retry.`, true);
+    } else {
+      toast(`${d.title}: UNCONFIRMED`, `Transport error (${errMsg}) — outcome not confirmed. Refreshing status.`, true);
+    }
+    recheckSafetyStatus();
+    refreshNow();
+    return { ok: false, unconfirmed: true, transportError: true, error: errMsg };
+  }
+  if (res && res.ok) {
+    if (isSafetyAction) UI.haltUnconfirmed = null;
     const r = res.result || {};
     toast(d.title, r.note || (r.file ? `${r.file}: done` : "done"));
-  } else toast(`${d.title}: not done`, res.error, true);
+  } else {
+    const errTxt = (res && res.error) ? String(res.error) : "request failed";
+    if (isSafetyAction && /^HTTP 5\d\d/i.test(errTxt)) {
+      UI.haltUnconfirmed = { action, at: Date.now(), error: errTxt };
+      toast(`${d.title}: UNCONFIRMED`, `${errTxt} — HALT outcome is UNCONFIRMED. Re-fetching status; retry remains available.`, true);
+    } else {
+      toast(`${d.title}: not done`, errTxt, true);
+    }
+  }
+  if (isSafetyAction) recheckSafetyStatus();
   refreshNow();
-  return res;
+  return res || { ok: false, error: "empty response" };
 }
 // A control button, or nothing: never for a view-only link, never in the licensed APEX TERMINAL edition (Wave 39-C IP firewall).
 const act = (action, params, label, cls = "ghost", extra = "") => VIEWER || UI.edition === "terminal" || !V2_ACTIONS.includes(action) ? "" : `<button class="${cls}" data-act="${action}" data-params='${esc(JSON.stringify(params))}' ${extra}>${label}</button>`;
@@ -462,7 +560,8 @@ if (store.get("brandLock") !== BRAND_LOCK_VER) {
   store.set("density", "simple");
   store.set("brandLock", BRAND_LOCK_VER);
 }
-const UI = { money: MONEY[store.get("money")] ? store.get("money") : (VIEWER ? "paper" : "live"), paper: store.get("paper", null), stage: store.get("stage", "all"), drawer: null, healthOpen: false,
+const _savedMoney = store.get("money");
+const UI = { money: (_savedMoney === "live" || _savedMoney === "paper") ? _savedMoney : (VIEWER ? "paper" : "live"), paper: store.get("paper", null), stage: store.get("stage", "all"), drawer: null, pendingDrawer: null, haltUnconfirmed: null, healthOpen: false,
   logName: null, logGrep: "", logN: 400, logFollow: true, docName: null, showInactive: false, interval: ["15m", "1h", "4h", "1d"].includes(store.get("interval")) ? store.get("interval") : "1h",
   termCoin: store.get("termCoin", "BTC"), termTab: store.get("termTab", "positions"), themeId: store.get("themeId", "apex-ember") || "apex-ember",
   workspace: store.get("workspace", VIEWER ? "family_office_lp" : "executive"),
@@ -510,13 +609,15 @@ function frontierEnginesForEdition() {
   return fe && typeof fe === "object" && !Array.isArray(fe) ? fe : {};
 }
 function normEdition(raw) {
+  if (EDITION_LOCKED_TERMINAL) return "terminal";
   const S = fosStudio();
   if (S) return S.normalizeEdition(raw, { viewer: VIEWER });
   const id = String(raw == null ? "" : raw).trim().toLowerCase();
   if (VIEWER) return id === "terminal" ? "terminal" : "prime";
   return EDITION_IDS.includes(id) ? id : "prime";
 }
-UI.edition = normEdition(store.get("edition", "prime"));
+UI.edition = EDITION_LOCKED_TERMINAL ? "terminal" : normEdition(store.get("edition", "prime"));
+WIRE_ED = wireEdition();
 // The Home deck opens on the full stack ("all") until a lens is picked: the full deck is what every earlier Home contract draws.
 UI.fosHomeLens = HOME_LENS_IDS.includes(store.get("fosHomeLens", "all")) ? store.get("fosHomeLens", "all") : "all";
 UI.hideSimulated = store.get("hideSimulated", true) !== false;
@@ -668,8 +769,11 @@ function oldHash(hash) {
 }
 const GO_KEYS = { h: "home", p: "terminal", t: "trade", m: "markets", s: "strategies", r: "risk", y: "treasury", x: "system", a: "admin" };    // g then one of these
 const keyOfSection = (id) => Object.keys(GO_KEYS).find((k) => GO_KEYS[k] === id);
+function safeDecode(s) {
+  try { return decodeURIComponent(s); } catch (_) { return String(s || ""); }
+}
 function route() {
-  const parts = (location.hash || "#/home").replace(/^#\/?/, "").split("/").map((x) => decodeURIComponent(x));
+  const parts = (location.hash || "#/home").replace(/^#\/?/, "").split("/").map(safeDecode);
   if (parts[0] === "coin" && parts[1]) return { sec: "coin", tab: null, coin: parts[1] };
   // Wave 55: two short addresses for the launch hub and the war room (#/go-live, #/war-room); the page and its firewall are the canonical ones.
   const SHORT = { "go-live": ["treasury", "golive"], "war-room": ["risk", "warroom"] }[parts[0]];
@@ -689,7 +793,7 @@ const VIEWER_HIDDEN_TABS = {
 };
 const WORKSPACES = [
   { ws: "home", label: "Home", href: "#/home", icon: "home", q: "Capital & alpha command", group: "FUND PLATFORM", sections: ["home"] },
-  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v26.0 Liquid-Glass Atelier · Paper + Live Mainnet Only, 13/13 Rust, 11/11 Fleet, 7 Live Rails, 20/20 Lake & F01–F08 Frontiers", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
+  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v26.1 Liquid-Glass Atelier · Paper + Live Mainnet Only, 13/13 Rust, 11/11 Fleet, 7 Live Rails, Data Lake & F01–F08 Frontiers", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
   { ws: "trading", label: "Trading", href: "#/trade/positions", icon: "trade", q: "Live positions & performance", group: "FUND PLATFORM", sections: ["trade", "terminal", "markets", "coin"],
     primary: [["#/trade/positions", "Positions", "trade", "positions"], ["#/trade/performance", "Performance", "trade", "performance"], ["#/terminal", "Pro terminal", "terminal", null, true], ["#/markets/moving", "Markets", "markets", "moving", true]],
     lab: [["#/trade/closed", "Closed trades", "trade", "closed"], ["#/trade/models", "Model books", "trade", "models"], ["#/markets/arb", "Venue arbitrage", "markets", "arb"], ["#/markets/options", "Options", "markets", "options"], ["#/markets/outcomes", "Outcome markets", "markets", "outcomes"], ["#/markets/memes", "Memes", "markets", "memes"]] },
@@ -836,27 +940,65 @@ function goLivePill() {
   return `<a class="top-golive" href="#/treasury/golive" title="Open New Account Setup & Go-Live launch checklist">Go live ›</a>`;
 }
 function haltTarget() {                                   // which HALT the switch at the top means: the runner (or mainnet copy) of the money chosen
-  if (UI.money === "live") { const mn = D("/api/mainnet"), mm = M("/api/mainnet"); return mn ? { action: "mainnet.halt", on: !!mn.halt, cached: !!mm.cached, params: { value: !mn.halt }, fl: { action: "mainnet.flatten", on: !!mn.flatten, params: { value: !mn.flatten } } } : null; }
+  if (UI.money === "live") {
+    const mn = D("/api/mainnet"), mm = M("/api/mainnet");
+    if (mn && typeof mn === "object") {
+      return { action: "mainnet.halt", on: !!mn.halt, cached: !!mm.cached, unknown: false, params: { value: !mn.halt }, fl: { action: "mainnet.flatten", on: !!mn.flatten, params: { value: !mn.flatten } } };
+    }
+    // Fail-safe on /api/mainnet 503 or telemetry outage: keep owner's one-way set-HALT / set-FLATTEN clickable!
+    return {
+      action: "mainnet.halt",
+      on: false,
+      cached: false,
+      unknown: true,
+      err: mm && mm.err ? String(mm.err) : "",
+      params: { value: true },
+      fl: { action: "mainnet.flatten", on: false, params: { value: true } },
+    };
+  }
   const name = UI.money === "testnet" ? (tnName() ? `${tnName()}/testnet` : null) : paperSel();
   const r = name && runnerRow(name), rm = M("/api/runners");
   if (!r) return null;
   const f = r.flags || {};
-  return { action: "runner.halt", on: !!f.HALT, cached: !!rm.cached, params: { target: name, value: !f.HALT }, fl: { action: "runner.flatten", on: !!f.FLATTEN, params: { target: name, value: !f.FLATTEN } }, name };
+  return { action: "runner.halt", on: !!f.HALT, cached: !!rm.cached, unknown: false, params: { target: name, value: !f.HALT }, fl: { action: "runner.flatten", on: !!f.FLATTEN, params: { target: name, value: !f.FLATTEN } }, name };
 }
 function haltButton(cls) {
   const h = haltTarget();
-  if (!h || VIEWER) return "";
+  if (!h || VIEWER || UI.edition === "terminal") return "";
   const what = h.action === "mainnet.halt" ? "no new orders, reductions still go" : "no orders at all from this runner, its own limit flattens still fire";   // audit A5: a runner's HALT holds every order
   const stale = h.cached ? " (saved copy)" : "";
   // Audit A8: top button is never a blind toggle that lifts HALT on a stray tap; lifting lives on Risk (with typed phrase on mainnet).
   if (h.on) return `<a class="ghost ${cls} on" href="#/risk" title="Halted: ${what}. Open Risk to review or lift the halt.">HALTED${stale} · Risk ›</a>`;
   const setParams = h.action === "mainnet.halt" ? { value: true } : { target: h.name, value: true };
-  return act(h.action, setParams, `HALT${stale}`, cls, `title="HALT: ${what}, from the next pass. Asks you first."`);
+  const unconfirmed = !!(UI.haltUnconfirmed && UI.haltUnconfirmed.action === h.action);
+  const label = unconfirmed ? "HALT · RETRY" : `HALT${stale}`;
+  const titleTxt = unconfirmed
+    ? "Previous HALT outcome UNCONFIRMED (transport error). Click to retry HALT immediately."
+    : h.unknown
+      ? "Mainnet status unavailable — one-way emergency HALT remains clickable. Asks you first."
+      : `HALT: ${what}, from the next pass. Asks you first.`;
+  const extra = (h.unknown ? 'data-halt-unverified="1" ' : "")
+    + (unconfirmed ? 'data-halt-unconfirmed="1" ' : "")
+    + `title="${esc(titleTxt)}"`;
+  return act(h.action, setParams, label, cls + (unconfirmed ? " on" : ""), extra);
 }
 
 /* ------------------------------------------------------------------------------------------ Wave 39-C: edition shell, firewall, Command HUD */
 // The page a route names, as "#/section/tab" (the coin page is "#/coin"): what the edition firewall is asked about.
 function canonicalHash(R) { return R.sec === "coin" ? "#/coin" : `#/${R.sec}${R.tab ? "/" + R.tab : ""}`; }
+const OWNER_ONLY_ROUTE_RX = /^#\/(?:admin(?:\/|$)|intafaced(?:\/|$)|treasury\/(?:golive|desk)(?:\/|$)|system\/(?:status|jobs|phones|logs|control|docs)(?:\/|$))/i;
+function isRouteAllowedNow(href) {
+  const h = String(href || "");
+  if (!h.startsWith("#/")) return true;
+  const S = fosStudio();
+  if (S && typeof S.isRouteAllowed === "function") return S.isRouteAllowed(UI.edition, h, { viewer: VIEWER });
+  if (UI.edition === "terminal") return /^#\/(?:licensed|terminal|markets|system\/guide)(?:\/|$)/i.test(h);
+  if (VIEWER) return !OWNER_ONLY_ROUTE_RX.test(h);
+  return true;
+}
+function guardedLink(href, labelHtml, extraAttrs = "") {
+  return isRouteAllowedNow(href) ? `<a href="${esc(href)}"${extraAttrs ? " " + extraAttrs : ""}>${labelHtml}</a>` : "";
+}
 // A tab link is shown only when the active edition lets that page open (the licensed edition hides everything behind its IP firewall).
 function tabInEdition(href) {
   const S = fosStudio();
@@ -865,9 +1007,12 @@ function tabInEdition(href) {
 // Where to go instead of this route, or null. A view-only link never opens the MM desk (it is sent to the licensed edition), and never an
 // owner page; the licensed edition opens only its own pages. Asked before anything is drawn, so nothing behind the firewall flashes.
 function editionGuard() {
-  const S = fosStudio();
-  if (!S) return null;
   const R = route();
+  const S = fosStudio();
+  if (!S) {
+    if (UI.edition === "terminal" && !["licensed", "terminal", "markets", "system"].includes(R.sec)) return "#/licensed";
+    return null;
+  }
   if (VIEWER && R.sec === "intafaced") {
     // For this visit only: the stored edition (the viewer's own choice) is never overwritten by a link they were sent.
     UI.edition = UI.fosState.edition = "terminal";
@@ -881,6 +1026,8 @@ function editionHome(S) {
   const ed = S.getEdition(UI.edition, { viewer: VIEWER });
   return VIEWER ? ed.viewerDefaultRoute : ed.defaultRoute;
 }
+const CMDK_PLACEHOLDER_INTERNAL = "Jump to a desk, coin, strategy or mnemonic (e.g. OEV, HIP3, SQUEEZE, CRISIS, LAYOUT RISK, AMBER)…";
+const CMDK_PLACEHOLDER_TERMINAL = "Search licensed pages, symbols, algos, or commands (: / Ctrl+K)…";
 function applyEditionChrome() {
   if (typeof document === "undefined") return;
   if (document.body && document.body.dataset && document.body.dataset.edition !== UI.edition) document.body.dataset.edition = UI.edition;
@@ -888,6 +1035,18 @@ function applyEditionChrome() {
   const beText = `${EDITION_LABEL[UI.edition] || "APEX"}${ver && !/[{}]/.test(ver) ? " · v" + ver : ""}`, btText = EDITION_TAG[UI.edition] || "SYSTEMATIC TRADING";
   if (be && be.textContent !== beText) be.textContent = beText;
   if (bt && bt.textContent !== btText) bt.textContent = btText;
+  const cmdIn = $("#cmdk-input");
+  if (cmdIn) {
+    const wantPh = UI.edition === "terminal" ? CMDK_PLACEHOLDER_TERMINAL : CMDK_PLACEHOLDER_INTERNAL;
+    if (cmdIn.placeholder !== wantPh) cmdIn.placeholder = wantPh;
+  }
+  const cmdFoot = document.querySelector(".cmdk-foot");
+  if (cmdFoot) {
+    const wantFoot = UI.edition === "terminal"
+      ? "Enter opens · Esc closes · : or Ctrl+K search · ? help"
+      : "Enter opens · Esc closes · g then h p t m s r y x · ? help";
+    if (cmdFoot.textContent !== wantFoot) cmdFoot.textContent = wantFoot;
+  }
 }
 const NAV_SHORT = { "Pro Charts & Depth": "Charts", "Execution Algos & TCA": "Algos", "Markets & Rates": "Markets", "Data & Research": "Research", "Terminal Hub": "Hub",
   "MM Command": "MM desk", "14-Venue & Arb": "Venues", "Risk & Guardrails": "Risk", "Capital & Desk": "Capital", "Investor Room": "Investor", "Pro Terminal": "Terminal" };
@@ -916,7 +1075,12 @@ function pillNavItems(S, R) {
 function drawEditionNav(S, R) {
   const nav = S.getEditionNav(UI.edition, { viewer: VIEWER });
   const AT = typeof window !== "undefined" ? window.ApexAtelier : null;
-  setHtml($("#fos-edition-slot"), AT && typeof AT.renderRailEditionPillHtml === "function" ? AT.renderRailEditionPillHtml(UI.edition, { viewer: VIEWER }) : S.renderEditionSwitcherHtml(UI.edition, { viewer: VIEWER }));
+  const edPillHtml = AT && typeof AT.renderRailEditionPillHtml === "function"
+    ? AT.renderRailEditionPillHtml(UI.edition, { viewer: VIEWER, editionLock: EDITION_LOCK })
+    : (EDITION_LOCKED_TERMINAL
+      ? '<div class="at-ed-pill at-ed-pill-locked" data-edition-locked="terminal"><span class="at-ed-seg is-on" aria-current="true">TERMINAL</span></div>'
+      : S.renderEditionSwitcherHtml(UI.edition, { viewer: VIEWER }));
+  setHtml($("#fos-edition-slot"), edPillHtml);
   const inPill = pillNavItems(S, R).map((i) => i.href);
   const cur = canonicalHash(R);
   const quick = nav.quickJump.filter((q) => !nav.primary.some((p) => p.href === q.href) && !inPill.includes(q.href));
@@ -934,12 +1098,18 @@ function drawEditionNav(S, R) {
 }
 // Switch edition: remembered on this device, the shell re-themed at once, then the edition's own home page opens (or `target`, if given).
 function setEdition(id, target) {
-  const S = fosStudio(), next = normEdition(id);
+  const S = fosStudio(), next = EDITION_LOCKED_TERMINAL ? "terminal" : normEdition(id);
+  const changed = next !== UI.edition;
   UI.edition = UI.fosState.edition = next;
-  store.set("edition", next);
+  if (!EDITION_LOCKED_TERMINAL) store.set("edition", next);
+  if (changed) {
+    clearEditionTransientUi();
+    syncWireEdition();
+    notifySwEdition(next);
+  }
   applyEditionChrome();
   const ed = S ? S.getEdition(next, { viewer: VIEWER }) : null;
-  const dest = target && (!S || S.isRouteAllowed(next, target, { viewer: VIEWER })) ? target : ed ? (VIEWER ? ed.viewerDefaultRoute : ed.defaultRoute) : "#/home";
+  const dest = target && (!S || S.isRouteAllowed(next, target, { viewer: VIEWER })) ? target : ed ? (VIEWER ? ed.viewerDefaultRoute : ed.defaultRoute) : (next === "terminal" ? "#/licensed" : "#/home");
   if (location.hash !== dest) location.hash = dest;
   else render();
 }
@@ -1008,7 +1178,11 @@ function drawHud() {
   const hud = slot.querySelector("[data-fos-command-hud]");
   if (!hud || hud.getAttribute("data-edition") !== ed.id) {
     const AT = typeof window !== "undefined" ? window.ApexAtelier : null;   // Wave 55: the phone's edition switch is the same 3-segment pill as the rail's
-    const edMobile = AT && typeof AT.renderRailEditionPillHtml === "function" ? AT.renderRailEditionPillHtml(UI.edition, { viewer: VIEWER }) : S.renderEditionSwitcherHtml(UI.edition, { viewer: VIEWER, compact: true });
+    const edMobile = AT && typeof AT.renderRailEditionPillHtml === "function"
+      ? AT.renderRailEditionPillHtml(UI.edition, { viewer: VIEWER, editionLock: EDITION_LOCK })
+      : (EDITION_LOCKED_TERMINAL
+        ? '<div class="at-ed-pill at-ed-pill-locked" data-edition-locked="terminal"><span class="at-ed-seg is-on" aria-current="true">TERMINAL</span></div>'
+        : S.renderEditionSwitcherHtml(UI.edition, { viewer: VIEWER, compact: true }));
     slot.innerHTML = `<div class="fos-hud-mount" data-fos-hud-mount="1">${html}</div><div class="fos-hud-ed-mobile">${edMobile}</div>`;
     const cv = slot.querySelector("canvas[data-fos-scope]");
     if (cv) UI.fosScope = T.mountKineticScope(cv);
@@ -1138,23 +1312,23 @@ function healthLine0() {
   const d = new Date(), clk = `<span class="clock num">${d.toISOString().slice(11, 16)} UTC · ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })} here</span>`;
   if (!items.length) return `<span class="hl-quiet-ok"><span class="dot ok"></span>All running · status check ${ago(at)}${om.cached ? " · saved copy" : ""} ${clk}</span>`;
   return `<span class="dot warn"></span><b>${items.length} thing${items.length === 1 ? "" : "s"} to look at</b> · status check ${ago(at)}
-    <button class="ghost" data-health-toggle aria-expanded="${UI.healthOpen}">${UI.healthOpen ? "Hide" : "Show"}</button><a href="#/system/status">System ›</a> ${clk}
+    <button class="ghost" data-health-toggle aria-expanded="${UI.healthOpen}">${UI.healthOpen ? "Hide" : "Show"}</button>${guardedLink("#/system/status", "System ›")} ${clk}
     ${UI.healthOpen ? `<div class="health-detail">${items.map((x) => `<div>${x}</div>`).join("")}</div>` : ""}`;
 }
 
 /* ------------------------------------------------------------------------------------------ pages */
 const PAGES = {};
 const accNote = (A) => A.loading ? `<div class="card empty">Reading the ${esc(A.venue || "account")}…</div>`
-  : A.notConnected && A.money === "testnet" ? `<div class="card">${nc(A.venue + " account", "The app finds the testnet account's address in the testnet copy's startup check (state/testnet_check/log.jsonl), and has none: the copy has not started on this PC, or its log is gone. Restart the testnet copy (System) and look again.")}</div>`   // audit A7: this used to send the owner to the mainnet setup
+  : A.notConnected && A.money === "testnet" ? `<div class="card">${nc(A.venue + " account", "Testnet execution is retired under the Paper ($0) + Live Mainnet policy. Historical testnet archive logs (state/testnet_check/log.jsonl) remain read-only on #/trade/testnet.")}</div>`
   : A.notConnected ? `<section class="card full wr-empty-cta">
       <div class="wr-empty-cta-body">
         <div>
           <div class="wr-eyebrow">LIVE MAINNET PLUGIN · READ-ONLY WATCH READY</div>
           <h3>Ready for Your Live Hyperliquid Account</h3>
-          <p class="small soft">Paste your public wallet address on <b>Capital › Go live</b> to track live balances, open positions, and real P&amp;L here automatically. No private key is needed to view.</p>
+          <p class="small soft">${VIEWER ? "Live Hyperliquid account telemetry is not connected yet. Switch to Paper ($0) to inspect simulated shadow books." : "Paste your public wallet address on <b>Capital › Go live</b> to track live balances, open positions, and real P&amp;L here automatically. No private key is needed to view."}</p>
         </div>
         <div class="wr-empty-cta-actions">
-          <a class="lh-btn-primary" href="#/treasury/golive">Plug In Live Account &rsaquo;</a>
+          ${guardedLink("#/treasury/golive", "Plug In Live Account &rsaquo;", 'class="lh-btn-primary"')}
           <button type="button" class="lh-btn-ghost" data-money="paper">View Paper Book Instead</button>
         </div>
       </div>
@@ -1532,7 +1706,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.0.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.1.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -2019,7 +2193,7 @@ PAGES.risk = {
     // stop everything
     const h = haltTarget();
     const stopAll = VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : h ? `<div class="toolbar">${act(h.action, h.params, h.on ? "Lift HALT" : h.action === "mainnet.halt" ? "HALT: reductions only" : "HALT: no orders", `halt ${h.on ? "on" : ""}`)}${act(h.fl.action, h.fl.params, h.fl.on ? "Lift FLATTEN" : "FLATTEN: close everything", h.fl.on ? "danger on" : "danger solid")}</div>
-      <span class="small muted">For ${esc(UI.money === "live" ? "the mainnet copy" : runnerLabel(h.name || ""))}. Each asks you first; Flatten asks you to type a phrase. ${h.on ? pill("HALT is on", "warn") : ""} ${h.fl.on ? pill("FLATTEN is on", "bad") : ""}</span>`
+      <span class="small muted">For ${esc(UI.money === "live" ? "the mainnet copy" : runnerLabel(h.name || ""))}. Each asks you first; Flatten asks you to type a phrase. ${h.unknown ? pill(h.err ? "Status unavailable (" + h.err + ") · one-way HALT stays ready" : "Status unverified · one-way HALT stays ready", "bad") : ""} ${UI.haltUnconfirmed && UI.haltUnconfirmed.action === h.action ? pill("Last HALT UNCONFIRMED · retry available", "bad") : ""} ${h.on ? pill("HALT is on", "warn") : ""} ${h.fl.on ? pill("FLATTEN is on", "bad") : ""}</span>`
       : `<div class="muted small">Reading which runner this money trades…</div>`;
     const activeFlags = (o.flags || []).filter((f) => UI.money === "testnet" || !/testnet/i.test(String((f && f.runner) || "")));
     const flags = activeFlags.length ? `<div class="small">In force now: ${activeFlags.map((f) => pill(`${f.flag} · ${runnerLabel(f.runner)}`, "warn")).join(" ")}</div>` : "";
@@ -2353,9 +2527,10 @@ function wave51ReadinessHtml() {
 }
 
 function atelierOpts() {
-  const mn = D("/api/mainnet") || {}, dk = D("/api/desk") || {};
-  const mainnetArmed = Object.prototype.hasOwnProperty.call(mn, "armed") ? Boolean(mn.armed) : Boolean(dk && dk.mainnet_armed);
-  return { viewer: VIEWER, edition: UI.edition, mainnetArmed };
+  const mn = D("/api/mainnet"), mm = M("/api/mainnet"), dk = D("/api/desk") || {};
+  const mainnetStatusKnown = Boolean(mn && typeof mn === "object" && Object.prototype.hasOwnProperty.call(mn, "armed"));
+  const mainnetArmed = mainnetStatusKnown ? Boolean(mn.armed) : Boolean(dk && dk.mainnet_armed);
+  return { viewer: VIEWER, edition: UI.edition, editionLock: EDITION_LOCK, mainnetArmed, mainnetStatusKnown, mainnetStatusErr: mm && mm.err ? String(mm.err) : "" };
 }
 
 // Wave 55: what each stage shows of the money being watched, read from the same answers the page itself reads (never a new request).
@@ -2375,10 +2550,17 @@ function atelierLive(key) {
     }
     if (key === "trading") out.trading = { positions: Array.isArray(A.open) ? A.open.length : null, gross: isNum(Rk.gx) ? Rk.gx : null, lens };
     if (key === "risk") {
-      const mn = D("/api/mainnet") || {};
+      const mn = D("/api/mainnet"), mm = M("/api/mainnet");
+      const h = haltTarget();
+      const statusKnown = UI.money === "live"
+        ? Boolean(mn && typeof mn === "object" && (Object.prototype.hasOwnProperty.call(mn, "halt") || Object.prototype.hasOwnProperty.call(mn, "armed")))
+        : Boolean(h && !h.unknown);
+      const statusErr = UI.money === "live" ? (mm && mm.err ? String(mm.err) : "") : (M("/api/runners").err ? String(M("/api/runners").err) : "");
       out.risk = { dd: isNum(Rk.dd) ? Rk.dd : null, ddLimit: isNum(Rk.ddLimit) ? Rk.ddLimit : null, gx: isNum(Rk.gx) ? Rk.gx : null, lens,
         margin: isNum(Rk.margin) ? Rk.margin : null, marginLimit: isNum(Rk.marginTrigger) ? Rk.marginTrigger : (UI.money === "live" ? RULES.mainnet.margin : null),
-        halt: UI.money === "live" ? !!mn.halt : !!((haltTarget() || {}).on), flatten: UI.money === "live" ? !!mn.flatten : false };
+        statusKnown, statusErr,
+        halt: statusKnown ? (UI.money === "live" ? !!mn.halt : !!(h && h.on)) : null,
+        flatten: statusKnown ? (UI.money === "live" ? !!mn.flatten : !!(h && h.fl && h.fl.on)) : null };
     }
   }
   if (key === "capital") {
@@ -2737,7 +2919,7 @@ PAGES.treasury = {
     const who = { owner: pill("you", "warn"), system: pill("automatic") };
     const golive = !mn ? failNote("/api/mainnet", null, "the mainnet readiness") : `${line("State", mn.armed ? pill("Armed: real money trades", "bad") : pill("Not armed", "warn"))}
       ${items.length ? items.map((i) => line(`${esc(i.label || i.key)}${!i.ok && i.todo ? `<div class="small muted">${esc(i.todo)}</div>` : i.detail ? `<div class="small muted">${esc(i.detail)}</div>` : ""}`, i.ok ? pill("green", "ok") : who[i.who] || pill("red", "bad"))).join("") : '<div class="muted small">No readiness check saved yet: run "Check mainnet readiness" from System › Jobs.</div>'}
-      ${rd && rd.ran ? src("Last readiness check", tms(rd.ran)) : ""}<span class="small muted">Only you arm a venue, on Treasury › Go live, with the arming phrase. APEX's keys trade but never withdraw.</span><a href="#/treasury/golive">Open Go live: address, cap, arming, approvals ›</a>`;
+      ${rd && rd.ran ? src("Last readiness check", tms(rd.ran)) : ""}<span class="small muted">Only you arm a venue, on Treasury › Go live, with the arming phrase. APEX's keys trade but never withdraw.</span>${guardedLink("#/treasury/golive", "Open Go live: address, cap, arming, approvals ›")}`;
     const al = mn && mn.allocation;
     const rot = !mn ? "" : al ? tbl([{ h: "Sleeve", f: (r) => `<b>${esc(r[0])}</b>` }, { h: "Testnet share", n: 1, tip: "The share the allocator gives it on the testnet now", f: (r) => num(r[1].share, 3) },
       { h: "Mainnet share", n: 1, tip: "The share real money is allowed, as you approved it", f: (r) => num(r[1].mainnet, 3) }, { h: "Why", f: (r) => `<span class="small soft">${esc(r[1].why || "")}</span>` }],
@@ -3408,7 +3590,7 @@ function grandMainHeroHtml() {
       <div><h3 class="small" style="margin:0 0 8px;color:#cfd4dc">Active Deployed Engines (click any row for details)</h3>${tTbl}${hlLine}</div>
       <div><h3 class="small" style="margin:0 0 8px;color:#cfd4dc">Capital Allocation by Venue</h3>${vTbl}</div>
     </div>
-    <div class="toolbar" style="margin-top:10px"><a class="button ghost small" href="#/strategies/predictions">Live Signals &amp; Spreads ›</a> <a class="button ghost small" href="#/strategies/arsenal">${arsenalBtnLabel}</a> <a class="button ghost small" href="#/treasury/venues">4-Layer Venue Hub ›</a> <a class="button ghost small" href="#/treasury/golive">Go Live Setup ›</a></div>
+    <div class="toolbar" style="margin-top:10px"><a class="button ghost small" href="#/strategies/predictions">Live Signals &amp; Spreads ›</a> <a class="button ghost small" href="#/strategies/arsenal">${arsenalBtnLabel}</a> <a class="button ghost small" href="#/treasury/venues">4-Layer Venue Hub ›</a> ${guardedLink("#/treasury/golive", "Go Live Setup ›", 'class="button ghost small"')}</div>
   </section>`;
 }
 
@@ -3782,7 +3964,7 @@ function warRoomHtml() {
         <button type="button" class="wr-gchip${gf === "PASS" ? " is-on" : ""}" data-wr-gfilter="PASS">Passed (${passN})</button>
         <button type="button" class="wr-gchip${gf === "WARN" ? " is-on" : ""}" data-wr-gfilter="WARN">Attention (${warnN})</button>
         <button type="button" class="wr-gchip${gf === "BLOCK" ? " is-on" : ""}" data-wr-gfilter="BLOCK">Blocked (${blockN})</button>
-        <a class="lh-btn-ghost" href="#/treasury/golive" style="margin-left:auto">Open Go-Live Setup &rsaquo;</a>
+        ${guardedLink("#/treasury/golive", "Open Go-Live Setup &rsaquo;", 'class="lh-btn-ghost" style="margin-left:auto"')}
       </div>
       <div class="row">${goLiveHtml}</div>
     </div>
@@ -4521,7 +4703,7 @@ function tidyHealth(b) {           // "… had 9 failed orders (CHIP: reason, 1 
 const growthNeeded = () => (((D("/api/overview") || {}).health || {}).bad || []).some((b) => /growth mode/i.test(b));
 function attentionItem(b) {
   const e = explain(b), place = e.link && FIX_AT[e.link] ? OLD_PAGES[FIX_AT[e.link]] : null;
-  let action = place ? `<a href="${place[0]}">Open ${esc(place[1])} ›</a>` : "";
+  let action = place && isRouteAllowedNow(place[0]) ? `<a href="${place[0]}">Open ${esc(place[1])} ›</a>` : "";
   const G = (D("/api/attention") || {}).growth_lost;
   if (e.link === "growth") action = (G || []).map((g) => g.used_by_books ? pill(`${g.market} is traded: keep`, "warn") : act("alert.ack_growth", { target: g.market }, `Clear ${esc(g.market)}`, "ghost small", `title="${esc(g.why)}"`)).join(" ") || (G ? "" : failNote("/api/attention", null, "the fee watch"));
   const extra = e.link === "growth" && G ? " " + G.map((g) => `${esc(g.market)}: ${esc(g.why)}.`).join(" ") : "";
@@ -4541,12 +4723,16 @@ function readySum(items) { const c = readyCount(items); return `${c.green} of ${
 /* ---- Home › All accounts: the classic Overview's figures, its account board and the growth of 1 of every account */
 function moneyBanner() {
   const mn = (D("/api/overview") || {}).mainnet;
-  if (mn && mn.armed) return `<div class="banner bad v14-ribbon"><span class="v14-ribbon-dot bad"></span><b>Real money armed</b> · cap ${usd(mn.cap)} since ${when(mn.since)} · 80% margin / 2x gross limit <a href="#/treasury/golive">Go live ›</a></div>`;
-  return `<div class="banner v14-ribbon"><span class="v14-ribbon-dot ok"></span><b>No real money trading</b> · Paper &amp; Testnet active · Mainnet disarmed <a href="#/treasury/golive">Go live ›</a> <a href="#/system/guide">Guide ›</a></div>`;
+  if (mn && mn.armed) return `<div class="banner bad v14-ribbon"><span class="v14-ribbon-dot bad"></span><b>Real money armed</b> · cap ${usd(mn.cap)} since ${when(mn.since)} · 80% margin / 2x gross limit ${guardedLink("#/treasury/golive", "Go live ›")}</div>`;
+  return `<div class="banner v14-ribbon"><span class="v14-ribbon-dot ok"></span><b>No real money trading</b> · Paper ($0) active · Mainnet disarmed · Zero testnet ${guardedLink("#/treasury/golive", "Go live ›")} <a href="#/system/guide">Guide ›</a></div>`;
 }
 function sectionsHtml() {
   const list = SECTIONS.filter((s) => !(VIEWER && s.ownerOnly));
-  return `<section class="card full"><h2>Every section, and the question it answers</h2><div class="sections">${list.map((s) => `<a class="need" href="#/${s.id}"><span class="txt"><b>${esc(s.q)}?</b><span class="small muted"> ${esc(s.label)}${tabsOf(s).length > 1 ? ": " + tabsOf(s).map((t) => t[1]).join(", ") : ""}</span></span><span class="go">${esc(s.label)} ›</span></a>`).join("")}</div></section>`;
+  return `<section class="card full"><h2>Every section, and the question it answers</h2><div class="sections">${list.map((s) => {
+    const tabs = tabsOf(s), seen = VIEWER ? tabs.filter(([k]) => !(VIEWER_HIDDEN_TABS[s.id] || []).includes(k)) : tabs;
+    const href = VIEWER && seen.length && tabs.length && seen[0][0] !== tabs[0][0] ? `#/${s.id}/${seen[0][0]}` : `#/${s.id}`;
+    return `<a class="need" href="${href}"><span class="txt"><b>${esc(s.q)}?</b><span class="small muted"> ${esc(s.label)}${seen.length > 1 ? ": " + seen.map((t) => t[1]).join(", ") : ""}</span></span><span class="go">${esc(s.label)} ›</span></a>`;
+  }).join("")}</div></section>`;
 }
 function boardTable(runners, books, tn) {
   const rows = [];
@@ -4891,14 +5077,17 @@ function fillResult(x) {
   return `${pill(skip ? "skipped" : "failed", skip ? "warn" : "bad")} <span class="small" title="${esc(e)}">${esc(why.length > 110 ? why.slice(0, 108) + "…" : why)}</span>`;
 }
 
+const TESTNET_ARCHIVE_READONLY = true;
 function testnetHtml() {
   const t = D("/api/testnet"), tm = M("/api/testnet");
-  if (!t) return `<div class="card">${failNote("/api/testnet", null, "the testnet account")}</div>`;
+  if (!t) return `<div class="card">${failNote("/api/testnet", null, "the historical testnet archive")}</div>`;
   const s = t.summary || {}, st = t.status || {}, gap = t.gap || {}, fl = t.flags || {}, sub = t.runner ? `state/hl_core_exec/${t.runner}/testnet` : "";
   const gearPick = UI.gearPick ?? t.gear, tnPick = UI.tnPick || t.runner;
   const A = acc("testnet"), L = A.ok ? A.a : null, Wt = L ? (L.windows || {}).track || {} : {}, v = L ? (((L.curves || {}).track || {}).value || []) : [];
   const ctl = (title, text, btn) => `<div class="ctl"><div><b>${title}</b><div class="small soft">${text}</div></div><div class="toolbar">${btn}</div></div>`;
-  const ctrl = VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : [
+  const ctrl = VIEWER ? '<div class="muted small">View-only link: no controls.</div>'
+    : TESTNET_ARCHIVE_READONLY ? '<div class="muted small" data-testnet-readonly="1"><b>Retired · Read-only historical archive.</b> Testnet execution is retired under the Paper ($0) + Live Mainnet policy; no testnet controls are active here.</div>'
+    : [
     ctl("Gear", `Real legs at gear × the runner's size. Read every pass; 1 to 5.${isNum(t.gear_target) && t.gear_target !== t.gear ? ` <b class="warn-t">Moving to ${num(t.gear_target, 1)}×, one step an hour${t.gear_wait ? `; next step waits: ${esc(t.gear_wait)}` : ""}.</b> Set stops it here.` : " Set jumps at once; Glide moves one step an hour, which costs less on thin books."}`,
       `<input type="range" id="gear" min="1" max="5" step="0.5" value="${gearPick}" aria-label="Gear"><span class="num" id="gear-v">${num(gearPick, 1)}×</span><button class="caution small" id="gear-set" ${gearPick === t.gear && !isNum(t.gear_target) ? "disabled" : ""}>Set</button><button class="ghost small" id="gear-glide" ${gearPick === t.gear ? "disabled" : ""}>Glide</button>`),
     ctl("Force one pass", fl.FORCE ? "Pending: the next loop pass trades to targets, then removes the flag." : "Trade to targets on the next loop pass (after a gear or balance change).", fl.FORCE ? act("testnet.cancel_flag", { value: "FORCE" }, "Cancel", "ghost small") : act("testnet.force", {}, "Force", "caution")),
@@ -4910,7 +5099,7 @@ function testnetHtml() {
       `<select class="field" id="tn-runner" aria-label="Runner to follow">${(t.runners || []).map((r) => `<option ${r === tnPick ? "selected" : ""}>${esc(r)}</option>`).join("")}</select><button class="danger small" id="tn-switch" ${tnPick === t.runner ? "disabled" : ""}>Switch</button>`),
     t.runner ? ctl("Halt / flatten this account", `Per-account flags in ${esc(sub)}.`, `<a href="#/strategies/runners/${encodeURIComponent(t.runner + "/testnet")}">Open the account ›</a>`) : "",
   ].join("");
-  const refused = t.refused ? `<section class="card full bad"><h2 class="down">The testnet copy is holding after a refusal</h2><pre class="block">${esc(t.refused)}</pre><div class="toolbar">${act("testnet.clear_refused", { target: t.runner }, "Clear refusal", "danger")}</div></section>` : "";
+  const refused = t.refused ? `<section class="card full bad"><h2 class="down">${TESTNET_ARCHIVE_READONLY ? "Historical testnet refusal record (read-only archive)" : "The testnet copy is holding after a refusal"}</h2><pre class="block">${esc(t.refused)}</pre>${TESTNET_ARCHIVE_READONLY ? '<div class="muted small">Archive only — testnet execution is retired.</div>' : `<div class="toolbar">${act("testnet.clear_refused", { target: t.runner }, "Clear refusal", "danger")}</div>`}</section>` : "";
   const fs = t.fill_stats || {};
   const tmk = D("/api/testnet/markets");
   const live = UI.tnLive ? D("/api/testnet/live") : null;
@@ -4943,8 +5132,8 @@ function testnetHtml() {
     : tab === "keepalive" ? `<pre class="block">${hlLog((t.keepalive || []).slice().reverse().join("\n"))}</pre>`
     : tab === "loop" ? `<pre class="block">${hlLog((t.loop_log || []).slice().reverse().join("\n"))}</pre>`
     : t.profitability ? `<span class="small muted">${esc(t.profitability.file)}</span><pre class="block">${esc(JSON.stringify(t.profitability.data, null, 1))}</pre>` : '<div class="muted small">No profitability report yet.</div>';
-  return `${UI.money !== "testnet" ? `<div class="banner">This tab is always the <b>testnet account</b> (demo money), whatever the switch at the top shows.</div>` : ""}${refused}
-    <section class="card full"><h2>Testnet account ${moneyPill("testnet")} ${flagPills(s.flags)} <span class="aside">${src("Testnet copy files", tm.at, tm.cached)}</span></h2>
+  return `<div class="banner" data-testnet-archive="1"><b>Historical Testnet Archive (Read-Only)</b> · Testnet execution is retired under the Paper ($0) + Live Mainnet policy. Historical records below are read-only.</div>${refused}
+    <section class="card full"><h2>Testnet historical archive ${moneyPill("testnet")} ${flagPills(s.flags)} <span class="aside">${src("Testnet archive files", tm.at, tm.cached)}</span></h2>
       <span class="soft">Real orders on Hyperliquid's practice exchange with demo money that cannot be withdrawn. It copies one paper runner, each real position sized at the runner's size times the gear. Markets the testnet cannot fill are carried on paper as shadow legs.</span>
       <span>Following <b>${esc(t.runner || "nothing")}</b> at <b>${num(t.gear, 1)}×</b>. ${t.configured ? "Identity file present (never read here)." : '<span class="down">state/testnet/run.ps1 is missing: the copy cannot start.</span>'} ${t.address ? `Account <span class="mono">${esc(t.address.slice(0, 8))}…${esc(t.address.slice(-4))}</span>.` : ""}</span></section>
     <section class="kpis">
@@ -5074,7 +5263,7 @@ function statarbHtml() {
       <span class="small soft">Spread trades across Hyperliquid's builder markets: commodities, indices, an index against its biggest stocks, currencies, sector peers, and assets listed twice. Every book here runs forward on paper from ${esc(s.start || "2026-11-16")}, with no capital and no orders, and none is in a trading stack. The first four failed their backtests; the three order-book twin books passed their first 11-day read and now have to hold up forward. None can trade on the testnet, which lists no builder markets. Last scored ${agoS(s.ran_age_s)}.</span>
       ${s.missing ? '<div class="warn-t small">Not scored yet: the hourly tick scores these every 4 hours, or press Score now.</div>' : ""}${src("Stat-arb scoring", sm.at, sm.cached)}</section>
     <section class="card full"><h2>What the tests found</h2><div class="md small">
-      <p>The 15 cross-asset spreads did not come back often enough: they lost even before costs (Sharpe −1.37), so these markets drifted further apart more than they reverted over five days. <b>Assets listed twice do converge</b>: before costs the gated twin trade made Sharpe <b class="up">1.80</b>, far above random. Taker fees and spread take all of it (−0.20 after costs). The next step is to trade those gaps with resting orders instead of paying the spread, measured on the recorded order book once it holds four weeks. Rules and full results: <a href="#/system/docs/docs%2FHL_EDGE.md">docs/HL_EDGE.md</a> sections 72 to 75.</p>
+      <p>The 15 cross-asset spreads did not come back often enough: they lost even before costs (Sharpe −1.37), so these markets drifted further apart more than they reverted over five days. <b>Assets listed twice do converge</b>: before costs the gated twin trade made Sharpe <b class="up">1.80</b>, far above random. Taker fees and spread take all of it (−0.20 after costs). The next step is to trade those gaps with resting orders instead of paying the spread, measured on the recorded order book once it holds four weeks. Rules and full results: ${guardedLink("#/system/docs/docs%2FHL_EDGE.md", "docs/HL_EDGE.md") || "<code>docs/HL_EDGE.md</code>"} sections 72 to 75.</p>
       <p><b>Then the twins were rebuilt on the recorded order book</b>, at the real bid and ask every 5 minutes instead of a 4-hour cost estimate. Real costs are about 10 bp per leg, a fraction of what the backtest charged, and over 11 days every 1 % trade made money (8 of 8, +1.1 % on $10,000). The tighter version won 19 of 20 (+1.2 %), stayed positive 5 minutes late and at double cost, and beat random sides: <b class="up">promising</b>. Eleven days is too short for a verdict, so all three run forward on paper from the live recorder, verdict at 12 weeks. They trade builder markets, which the testnet does not list, so running them for real would mean mainnet: your decision once the forward record is in.</p>
       <p class="muted">Crypto pairs on Hyperliquid were tested before these and failed too: cointegrated pairs picked from the data (<code>pairs_arb</code>, cluster 245), every coin's leftover move after the market's (<code>pca_statarb</code>, cluster 76: Sharpe 1.21 before costs, 0.30 after), the same traded slowly (<code>statarb_slow</code>, cluster 87: 0.75, just short of a pass with its holdout still unopened) and on Hyperliquid's own top 50 (<code>hl_statarb</code>: −0.80). The pattern repeats: the effect is real before costs and too small to pay a taker.</p></div></section>
     <div class="multiples">${(s.books || []).map((b) => `<section class="card"><h2>${esc(b.name)} <span class="aside">${verdictPill(b.verdict || "COLLECTING")}</span></h2><span class="small soft">${esc(b.what)}</span>
@@ -5311,7 +5500,7 @@ function researchHtml() {
     <div class="row"><section class="card full"><h2>Studies from the research queue <span class="aside">${job ? jobButton(job) : ""}</span></h2>
       <span class="small muted">reports/research · rules fixed before each ran (docs/HL_EDGE.md). A study that passes opens its locked period once; one that passes that gets a paper book, and the self-adjusting stack admits it only on its own forward record.</span>
       ${(R.studies || []).length ? R.studies.map((x) => `<details${x.verdict === "passes" ? " open" : ""}><summary>${vp(x.verdict)} <b>${esc(x.study)}</b> <span class="small muted">${x.section ? "section " + esc(x.section) + " · " : ""}${when(x.ran)}${x.note ? " · " + esc(x.note) : ""}</span></summary><pre class="block">${esc((x.lines || []).join("\n"))}</pre></details>`).join("") : '<div class="muted small">No research runs on record.</div>'}</section></div>
-    <div class="row"><section class="card full"><h2>Cluster verdicts <a class="aside" href="#/system/docs/docs%2FESTATE_LEDGER.md">docs/ESTATE_LEDGER.md ›</a></h2>${tbl([{ h: "Cluster", n: 1, f: (x) => esc(x.clusters) }, { h: "Test", f: (x) => esc(x.title) },
+    <div class="row"><section class="card full"><h2>Cluster verdicts ${guardedLink("#/system/docs/docs%2FESTATE_LEDGER.md", "docs/ESTATE_LEDGER.md ›", 'class="aside"')}</h2>${tbl([{ h: "Cluster", n: 1, f: (x) => esc(x.clusters) }, { h: "Test", f: (x) => esc(x.title) },
       { h: "", f: (x) => pill(x.tag, { pass: "ok", fail: "bad" }[x.tag] || "") }, { h: "Verdict", f: (x) => `<span class="small">${esc(x.verdict)}</span>` }], R.clusters || [], { empty: "No clusters recorded." })}
       ${R.ledger ? src(`Tamper-evident ledger: ${R.ledger.entries ?? "?"} entries, last`, tms(R.ledger.last)) : ""}</section></div>
     ${lo.tail ? `<div class="row"><section class="card full"><h2>Online ledger check, last lines</h2><pre class="block">${esc(lo.tail.join("\n"))}</pre></section></div>` : ""}
@@ -5813,7 +6002,7 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–56 v26.0.0 Liquid-Glass Atelier, Paper + Live Mainnet Only, 7 Live Rails, 20/20 Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–57 v26.1.0 Liquid-Glass Atelier, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
   out.push({ mnemonic: "FRONTIERS", label: "F01–F08 Causal Frontiers & Real-Lake Certification Truth Table", hint: "FRONTIERS · F01–F08", go: "#/risk/limits", focusSel: '[data-v23-frontiers-truth="1"]' });
   out.push({ mnemonic: "LIVERAILS", label: "7-Venue Live-Rail Readiness Matrix (74/74 Active -> 7 Disarmed Rails · 31 Retired Locked)", hint: "LIVERAILS · 7 RAILS", go: "#/strategies/stacks", focusSel: '[data-v23-1-live-rail-matrix="1"]' });
   out.push({ mnemonic: "LAKE20", label: "20/20 Data Lake 100% Utilization Suite (Wave 50-5 · 9 Causal Pillar Books)", hint: "LAKE20 · 20/20", go: "#/home/neural", focusSel: '[data-v23-1-lake-20="1"]' });
@@ -5878,14 +6067,14 @@ function cmdItems() {
   out.push({ label: "PRO TERMINAL (Chart + Watchlist + Arb)", hint: "TERM · g p", go: "#/terminal" });
   out.push({ label: "VISUAL INTELLIGENCE COCKPIT (Constellation + Regime DNA)", hint: "COCKPIT · 5s brief", go: "#/home/cockpit" });
   out.push({ label: "CROSS-VENUE ARB MATRIX", hint: "ARB · funding spreads", go: "#/markets/arb" });
-  out.push({ label: "INTAFACED MARKET-MAKER DESK", hint: "MM · house liquidity", go: "#/treasury/desk" });
+  if (!VIEWER) out.push({ label: "INTAFACED MARKET-MAKER DESK", hint: "MM · house liquidity", go: "#/treasury/desk" });
   // "Where is…?": every page of the classic Control Center by the name its menu gave it, and its place here
   for (const [name, key] of OLD_NAMES) if (!(VIEWER && key === "phones")) out.push({ label: `Where is ${name}?`, hint: `classic page → ${OLD_PAGES[key][1]}`, go: OLD_PAGES[key][0] });
   for (const r of runnerRows()) if (!r.error) out.push({ label: `Runner ${runnerLabel(r.name)}`, hint: "Strategies › Runners", go: `#/strategies/runners/${encodeURIComponent(r.name)}` });
   if (UI.edition === "terminal") for (const c of TERM_DEFAULT_COINS) out.push({ label: `${c} · Pro chart`, hint: "SYMBOL · licensed chart", go: "#/terminal", termCoin: c });
   out.push({ label: "Help for this page", hint: "?", help: true });
   out.push({ label: "Keyboard shortcuts", hint: UI.edition === "terminal" ? ": / Ctrl+K · ? · Esc" : ": / Ctrl+K · g h t m s r y x · ? · Esc", keys: true });
-  for (const [k, t] of Object.entries(MONEY)) out.push({ label: `Show ${t} money`, hint: "switch", money: k });
+  for (const [k, t] of Object.entries(MONEY)) if (k !== "testnet") out.push({ label: `Show ${t} money`, hint: "switch", money: k });
   for (const b of paperBooks()) out.push({ label: `Paper book ${b}`, hint: "switch", money: "paper", paper: b });
   const coins = new Set(["BTC", "ETH", "SOL", "HYPE"]), A = acc(), dk = D("/api/desk"), tm = D("/api/testnet/markets"), ov = D("/api/overview");
   for (const p of (A.ok && A.open) || []) coins.add(String(p.coin).replace(/ spot$/, ""));
@@ -5933,13 +6122,13 @@ function cmdItems() {
 // that would only bounce back to Home).
 function editionCmdItems(items) {
   const S = fosStudio();
-  if (!S) return items;
+  const edAllowed = (x) => !EDITION_LOCKED_TERMINAL || !x.edition || x.edition === "terminal";
   if (UI.edition === "terminal") {
-    return items.filter((x) => x.edition || x.alerts || x.theme || x.help || x.keys
-      || (x.go && !x.strategy && !x.job && !x.deskLayout && !x.money && !x.focusSel && S.isRouteAllowed("terminal", x.go, { viewer: VIEWER })));
+    return items.filter((x) => edAllowed(x) && (x.edition || x.alerts || x.theme || x.help || x.keys
+      || (x.go && !x.strategy && !x.job && !x.deskLayout && !x.money && !x.focusSel && isRouteAllowedNow(x.go))));
   }
-  if (VIEWER) return items.filter((x) => !x.job && (!x.go || x.edition || S.isRouteAllowed(UI.edition, x.go, { viewer: true })));
-  return items;
+  if (VIEWER) return items.filter((x) => edAllowed(x) && !x.job && (!x.go || x.edition || (S ? S.isRouteAllowed(UI.edition, x.go, { viewer: true }) : isRouteAllowedNow(x.go))));
+  return items.filter(edAllowed);
 }
 let CMD = { items: [], sel: 0 };
 function cmdOpen() {
@@ -5947,9 +6136,11 @@ function cmdOpen() {
   if (UI.edition !== "terminal") { ensure("/api/controls"); ensure("/api/strategies"); ensure("/api/guide"); }
   const dlg = $("#cmdk");
   if (!dlg.open) dlg.showModal();
-  $("#cmdk-input").value = "";
+  const inp = $("#cmdk-input");
+  inp.placeholder = UI.edition === "terminal" ? CMDK_PLACEHOLDER_TERMINAL : CMDK_PLACEHOLDER_INTERNAL;
+  inp.value = "";
   cmdFilter();
-  $("#cmdk-input").focus();
+  inp.focus();
 }
 function cmdFilter() {
   const q = $("#cmdk-input").value.trim().replace(/^[:/]+/, "").trim().toLowerCase();
@@ -6017,16 +6208,18 @@ function cmdRun(x) {
     layoutExpanded = true;
   }
   if (x.focusSel) UI.pendingFocusSel = x.focusSel;
+  const navChanging = Boolean(x.go && location.hash !== x.go);
+  if (x.strategy && navChanging) UI.pendingDrawer = { kind: "strategy", name: x.strategy };
   if (x.go) {
     if (location.hash === x.go && x.focusSel) {
       UI.pendingFocusSel = null;
       if (layoutExpanded) render();
       focusIntelTarget(x.focusSel);
-    } else {
+    } else if (navChanging) {
       location.hash = x.go;
     }
   }
-  if (x.strategy) openDrawer("strategy", x.strategy);
+  if (x.strategy && !navChanging) openDrawer("strategy", x.strategy);
   if (x.job && !VIEWER && UI.edition !== "terminal" && x.job.available && !x.job.running) control("job.run", { target: x.job.id, _title: x.job.title, _desc: x.job.desc, _level: x.job.level });
 }
 
@@ -6270,6 +6463,11 @@ function render() {
     UI.pendingFocusSel = null;
     focusIntelTarget(sel);
   }
+  if (UI.pendingDrawer) {
+    const pd = UI.pendingDrawer;
+    UI.pendingDrawer = null;
+    openDrawer(pd.kind, pd.name);
+  }
   if (UI.drawer) { if (UI.drawer.kind === "help" && UI.edition !== "terminal") ensure("/api/guide"); renderDrawer(); }
   try { if (typeof CustomEvent === "function" && document.dispatchEvent) document.dispatchEvent(new CustomEvent("apex:render", { detail: { section: R.sec, tab: R.tab, money: UI.money } })); } catch (e) { }
   if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(markScrollers);
@@ -6307,14 +6505,14 @@ async function checkBuild() {
   } catch (e) { }
 }
 function refreshNow() { for (const k of Object.keys(DATA)) if (DATA[k]) DATA[k].at = 0; scheduleRender(); }
-function setMoney(m) { if (!MONEY[m]) return; UI.money = m; store.set("money", m); scheduleRender(); }
+function setMoney(m) { if (m !== "live" && m !== "paper") return; UI.money = m; store.set("money", m); scheduleRender(); }
 
 /* ------------------------------------------------------------------------------------------ events */
 // Plain buttons whose flow is the classic page's own: they read their box, then ask through control() like every other control.
 const CLICKS = {
-  "gear-set": async () => { const r = await control("testnet.gear", { value: +$("#gear").value }); if (r && r.ok) UI.gearPick = null; },
-  "gear-glide": async () => { const r = await control("testnet.gear_glide", { value: +$("#gear").value }); if (r && r.ok) UI.gearPick = null; },
-  "tn-switch": async () => { const r = await control("testnet.runner", { value: $("#tn-runner").value }); if (r && r.ok) UI.tnPick = null; },
+  "gear-set": async () => { if (TESTNET_ARCHIVE_READONLY) { toast("Testnet retired", "Historical testnet archive is read-only.", true); return; } const r = await control("testnet.gear", { value: +$("#gear").value }); if (r && r.ok) UI.gearPick = null; },
+  "gear-glide": async () => { if (TESTNET_ARCHIVE_READONLY) { toast("Testnet retired", "Historical testnet archive is read-only.", true); return; } const r = await control("testnet.gear_glide", { value: +$("#gear").value }); if (r && r.ok) UI.gearPick = null; },
+  "tn-switch": async () => { if (TESTNET_ARCHIVE_READONLY) { toast("Testnet retired", "Historical testnet archive is read-only.", true); return; } const r = await control("testnet.runner", { value: $("#tn-runner").value }); if (r && r.ok) UI.tnPick = null; },
   "mn-save": async () => { const r = await control("mainnet.config", { value: { address: $("#mn-addr").value.trim(), agent_address: $("#mn-agent").value.trim(), cap_usd: Number($("#mn-cap").value) } }); if (r && r.ok) UI.mn = {}; },
   "bk-size-set": async () => { const r = await control("book.command", { target: UI.bookTab, value: { cmd: "size_multiplier", value: +$("#bk-size").value } }); if (r && r.ok) UI.bkSize = null; },
   "bk-lvl-set": async () => { const r = await control("book.command", { target: UI.bookTab, value: { cmd: "circuit_level", level: +$("#bk-lvl").value } }); if (r && r.ok) UI.bkLvl = null; },
@@ -6341,6 +6539,15 @@ const UI_SET = {
   regFilter: (v) => { UI.regFilter = v; }, pfMethod: (v) => { UI.pf.method = v; }, logFollow: (v) => { UI.logFollow = v === "1"; },
 };
 document.addEventListener("click", (e) => {
+  const skipEl = e.target.closest('a.skip[href="#view"], [data-skip-view]');
+  if (skipEl) {
+    e.preventDefault();
+    if (view) {
+      if (!view.hasAttribute("tabindex")) view.setAttribute("tabindex", "-1");
+      try { view.focus({ preventScroll: false }); } catch (_) { try { view.focus(); } catch (__) { } }
+    }
+    return;
+  }
   const cl = e.target.closest("button[id]");
   if (cl && CLICKS[cl.id] && !cl.disabled) { e.preventDefault(); CLICKS[cl.id](); return; }
   const cp = e.target.closest("[data-copy]");
@@ -6821,7 +7028,12 @@ if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
     if (!RR.done && RR.kept) location.reload();
   });
   if (typeof location !== "undefined" && location.protocol === "https:") {
-    window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {}));
+    window.addEventListener("load", () => {
+      const reg = (isLicensed() || EDITION_LOCKED_TERMINAL)
+        ? navigator.serviceWorker.register("/sw.js?edition=terminal", { scope: "/" })
+        : navigator.serviceWorker.register("/sw.js", { scope: "/" });
+      reg.then(() => notifySwEdition(UI.edition)).catch(() => {});
+    });
   }
 }
 

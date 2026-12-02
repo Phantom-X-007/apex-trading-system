@@ -120,9 +120,12 @@
   // internal loop, pass or fund-tick status, and every coin link opens the licensed Pro chart (#/terminal), never the blocked coin page.
   const isLicensed = () => { try { return (typeof UI === "object" && UI && UI.edition === "terminal") || (doc.body && doc.body.dataset && doc.body.dataset.edition === "terminal"); } catch (e) { return false; } };
   const coinHref = (c) => (isLicensed() ? "#/terminal" : "#/coin/" + encodeURIComponent(c));
+  function safeDecode(s) {
+    try { return decodeURIComponent(s); } catch (_) { return String(s || ""); }
+  }
   function page() {
     const p = String((W.location && W.location.hash) || "#/home").replace(/^#\/?/, "").split("/");
-    return { sec: p[0] || "home", tab: p[1] || "", coin: p[0] === "coin" ? decodeURIComponent(p[1] || "") : null };
+    return { sec: p[0] || "home", tab: p[1] || "", coin: p[0] === "coin" ? safeDecode(p[1] || "") : null };
   }
   function paperHeld() {
     try { if (typeof acc === "function") { const A = acc(); return A && A.ok && Array.isArray(A.open) ? A.open.map((p) => String(p.coin)).filter((c) => !isSpot(c)) : []; } } catch (e) { }

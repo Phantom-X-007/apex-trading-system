@@ -2138,8 +2138,9 @@
     const T = resolveTheme(null, o);
     const p = payload && typeof payload === "object" ? payload : {};
     const rawWf = p.pnl_waterfall && typeof p.pnl_waterfall === "object" ? p.pnl_waterfall : null;
-    const wf = rawWf ? normalizeWaterfall(rawWf) : null;
-    const wfProv = classifyProvenanceTier(rawWf || p, rawWf ? "PAPER" : "OFFLINE");
+    const wfNorm = rawWf ? normalizeWaterfall(rawWf) : null;
+    const wf = wfNorm && wfNorm.hasData ? wfNorm : null;
+    const wfProv = classifyProvenanceTier(rawWf || p, wf ? "PAPER" : "OFFLINE");
     const gasRows = _normalizeGasRows(p.gas_watchdog || p.gas_floors);
     const belowCount = gasRows.filter(function (g) { return g.status === "BELOW_FLOOR"; }).length;
     const lowCount = gasRows.filter(function (g) { return g.status === "LOW_GAS"; }).length;
@@ -2151,6 +2152,12 @@
       const s = v > 0 ? "+" : (v < 0 ? "-" : "");
       return s + "$" + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     };
+
+    const wfSubheadNote = !wf
+      ? "Awaiting realized ledger attribution"
+      : wf.isSample
+        ? "Sample model · not a realized result"
+        : (wf.reconciled ? "Exact Decimal · reconciled bridge" : "Residual drift flagged");
 
     const wfBodyHtml = wf
       ? '<div class="v23-wf-rows">' +
@@ -2177,13 +2184,13 @@
           );
         }).join("") +
         '<div class="v23-wf-foot">' +
-          '<span class="pill ' + (wf.reconciled ? "ok" : "bad") + '">' +
-            escapeHtml(wf.reconciled ? "Residual $0.00 Verified" : ("Residual Mismatch " + fmtUsdSigned(wf.residualUsd))) +
+          '<span class="pill ' + (wf.isSample ? "warn" : (wf.reconciled ? "ok" : "bad")) + '">' +
+            escapeHtml(wf.isSample ? "Sample Model · Not Verified" : (wf.reconciled ? "Residual $0.00 Verified" : ("Residual Mismatch " + fmtUsdSigned(wf.residualUsd)))) +
           '</span>' +
-          '<span class="small muted">' + escapeHtml(wfProv.tier === "SIMULATED" ? "Sample / simulated attribution" : "Reconciled attribution bridge") + '</span>' +
+          '<span class="small muted">' + escapeHtml(wf.isSample || wfProv.tier === "SIMULATED" ? "Sample / simulated attribution" : "Reconciled attribution bridge") + '</span>' +
         '</div>' +
         '</div>'
-      : '<div class="v23-empty-banner" data-v23-empty-state="waterfall"><b>Zero-Account / Offline Waterfall</b><span class="small muted">No realized account ledger loaded yet. Attribution components stay honest dashes until paper or live fills arrive.</span></div>';
+      : '<div class="v23-empty-banner" data-v23-empty-state="waterfall"><b>Awaiting Attribution Data</b><span class="small muted">No realized account ledger loaded yet. Attribution components stay honest dashes until paper or live fills arrive.</span></div>';
 
     const gasRowsHtml = gasRows.map(function (g) {
       const stCls = g.status === "OK" ? "pill ok" : (g.status === "LOW_GAS" ? "pill warn" : (g.status === "BELOW_FLOOR" ? "pill bad" : "pill"));
@@ -2223,7 +2230,7 @@
         '</header>' +
         '<div class="v23-split-grid">' +
           '<div class="v23-subpanel">' +
-            '<div class="v23-subhead"><b>8-Component Profit Waterfall</b><span class="small muted">Exact Decimal / $0.00 Residual Contract</span></div>' +
+            '<div class="v23-subhead"><b>8-Component Profit Waterfall</b><span class="small muted">' + escapeHtml(wfSubheadNote) + '</span></div>' +
             wfBodyHtml +
           '</div>' +
           '<div class="v23-subpanel">' +

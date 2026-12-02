@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v26.0.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v26.1.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "26.0.0";
+  const VERSION = "26.1.0";
   const TOP_PROFIT_WAVE35C_WINNERS = Object.freeze([
     "SPOT_PERP_BASIS_CARRY_DN",
     "XYZ_WEEKEND_GAP_FADE_FILTERED",
@@ -4499,7 +4499,7 @@
           const sid = String(r.strategy_id || "");
           const isTop7 = Boolean(TOP_PROFIT_WAVE35C_SET[sid]);
           const verdictCell = isTop7
-            ? pill("TOP-PROFIT LIVE MAINNET READY (DISARMED · $15–$50 CANARY READY)", "ok")
+            ? pill("BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT", "info")
             : pill(String(r.verdict || "UNKNOWN").replace(/_/g, " "), v15VerdictTone(r.verdict));
           return (
             '<tr data-cp-indiv="' + esc(sid) + '"' + (isTop7 ? ' data-w53-top-profit-winner="1"' : "") + ">" +
@@ -4525,8 +4525,8 @@
       '<section class="v15-panel v15-cherry" data-v21-15-cherry-pick-chart="1" aria-label="Causal OOS Cherry-Picked Max-Profit Dashboard">' +
       '<div class="w53-policy-strip" data-w53-top7-winners="1">' +
       '<div class="w53-policy-badges">' +
-      '<span class="w53-policy-badge">TOP-PROFIT LIVE MAINNET READY (DISARMED · $15–$50 CANARY READY)</span>' +
-      '<span class="w53-canary-chip">7 Wave 35-C Winners + 12 Master Profit Engines (Tier I–III)</span>' +
+      '<span class="w53-policy-badge">BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT</span>' +
+      '<span class="w53-canary-chip">7 Wave 35-C Winners + 12 Master Profit Engines (Tier I–III · Canary spec $15–$50)</span>' +
       '</div>' +
       '<div class="w53-policy-meta">' + esc(TOP_PROFIT_WAVE35C_WINNERS.join(" · ")) + '</div>' +
       '</div>' +
@@ -4912,8 +4912,10 @@
           const rawCov = String(p.coverage_status || "").toUpperCase();
           const dispCov = (rawCov === "MISSED_UNBUILT_OPPORTUNITY")
             ? "MISSED UNBUILT OPPORTUNITY"
-            : "LIVE MAINNET READY (DISARMED)";
-          const covTone = rawCov === "MISSED_UNBUILT_OPPORTUNITY" ? "bad" : "ok";
+            : (rawCov === "PARTIAL_COVERAGE" || rawCov === "PARTIAL_OFFLINE_ONLY")
+              ? "PARTIAL COVERAGE · BUILT · DISARMED"
+              : "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT";
+          const covTone = rawCov === "MISSED_UNBUILT_OPPORTUNITY" ? "bad" : (rawCov === "PARTIAL_COVERAGE" || rawCov === "PARTIAL_OFFLINE_ONLY") ? "warn" : "info";
           return (
             '<article class="v15-pillar-card" data-v21-15-pillar-card="' + esc(p.pillar_id || "") + '" data-w53-pillar-mainnet-ready="1">' +
             '<div class="lt-bot-head">' +
@@ -4922,7 +4924,7 @@
             "</div>" +
             '<div class="v15-pbar-row">' +
             '<span class="mono small">Maturity <b>' + esc(mat !== null ? mat.toFixed(1) + "%" : "—") + "</b></span>" +
-            '<span class="mono small muted">Engines ' + esc(String(p.engines_built_count || 0)) + "/" + esc(String(p.engines_expected_count || 0)) + " · LIVE MAINNET READY (DISARMED)</span>" +
+            '<span class="mono small muted">Engines ' + esc(String(p.engines_built_count || 0)) + "/" + esc(String(p.engines_expected_count || 0)) + " · BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT</span>" +
             "</div>" +
             v15SafePctBar(mat, covTone) +
             '<div class="small soft"><b>Covered:</b> ' + esc(p.what_is_covered || "—") + "</div>" +
@@ -4974,7 +4976,13 @@
       const covCounts = Object.create(null);
       pillars.forEach(function (p) {
         const raw = String((p && p.coverage_status) || "").toUpperCase();
-        const k = raw === "MISSED_UNBUILT_OPPORTUNITY" ? "missed unbuilt" : "live mainnet ready (disarmed)";
+        const k = raw === "FULLY_COVERED"
+          ? "fully covered"
+          : (raw === "PARTIAL_COVERAGE" || raw === "PARTIAL_OFFLINE_ONLY")
+            ? "partial coverage"
+            : raw === "MISSED_UNBUILT_OPPORTUNITY"
+              ? "missed unbuilt"
+              : (raw ? raw.toLowerCase().replace(/_/g, " ") : "unknown");
         covCounts[k] = (covCounts[k] || 0) + 1;
       });
       const covSummary = Object.keys(covCounts).map(function (k) { return String(covCounts[k]) + " " + k; }).join(" · ");
@@ -7451,7 +7459,7 @@
             '<td><div class="zc-venue-name"><b>' + esc(railVenueDisp) + '</b><span class="zc-venue-role mono">' + esc(r.rail_id || "") + '</span></div></td>' +
             '<td class="mono small">' + esc(String(isNum(r.active_strategies_count) ? r.active_strategies_count : 0)) + ' strategies · ' + esc(String(isNum(r.family_count) ? r.family_count : 0)) + ' families</td>' +
             '<td class="small">' + pill(String(isNum(r.proven_ready_count) ? r.proven_ready_count : 0) + " PROVEN", "ok") + " " + pill(String(isNum(r.collecting_proof_count) ? r.collecting_proof_count : 0) + " COLLECTING", "info") + '</td>' +
-            '<td>' + pill("LIVE MAINNET READY (DISARMED)", "ok") + '</td>' +
+            '<td>' + pill("BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT", "info") + '</td>' +
             '</tr>'
           );
         }).join("") +
@@ -7461,8 +7469,12 @@
     const lkAvail = lk.available === true && lk.status === "verified";
     const lkCov = isNum(lk.domains_covered_count) ? lk.domains_covered_count : 0;
     const lkTgt = isNum(lk.domains_targeted_count) ? lk.domains_targeted_count : 13;
+    const lkRealDisk = isNum(lk.domains_with_real_disk_data_count) ? lk.domains_with_real_disk_data_count : 0;
+    const lkBaseReal = isNum(lk.baseline_domains_present_count) ? lk.baseline_domains_present_count : 0;
     const lkTot = isNum(lk.total_lake_domains_with_evga_baseline) ? lk.total_lake_domains_with_evga_baseline : 20;
-    const lkPct = typeof lk.projected_evga_utilization_pct === "string" ? lk.projected_evga_utilization_pct : "0.00";
+    const lkTotalReal = Math.min(lkTot, lkRealDisk + lkBaseReal);
+    const lkRealPct = lkTot > 0 ? ((lkTotalReal * 100) / lkTot).toFixed(2) : "0.00";
+    const lkSyntheticCount = Math.max(0, lkCov - lkRealDisk);
     const lkCpPass = isNum(lk.causal_proofs_passed) ? lk.causal_proofs_passed : 0;
     const lkCpTot = isNum(lk.causal_proofs_total) ? lk.causal_proofs_total : 9;
     const lkPillars = Array.isArray(lk.pillars_upgraded) ? lk.pillars_upgraded.slice(0, 12) : [];
@@ -7482,13 +7494,13 @@
         '<div class="w53-policy-badges">' +
           '<span class="w53-policy-badge" data-w53-policy-badge="1">PAPER + LIVE MAINNET ONLY · ZERO TESTNET</span>' +
           '<span class="w53-canary-chip">7-Rail Micro-Canary ($15–$50/order) · IC Markets MT5 Live Real (Disarmed)</span>' +
-          '<span class="w53-policy-badge">TOP-PROFIT LIVE MAINNET READY (DISARMED · $15–$50 CANARY READY)</span>' +
+          '<span class="w53-policy-badge">BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT</span>' +
         '</div>' +
-        '<div class="w53-policy-meta">Strictly 2 official modes: <b>Paper ($0)</b> &rarr; <b>Live Mainnet (Real Money, $15–$50/order canary)</b>. 16/16 Pillars · 12/12 Master Profit Engines (Tier I–III) · 7 Wave 35-C Winners ready &amp; disarmed.</div>' +
+        '<div class="w53-policy-meta">Strictly 2 official modes: <b>Paper ($0)</b> &rarr; <b>Live Mainnet (Real Money, $15–$50/order canary)</b>. 16/16 Pillars · 12/12 Master Profit Engines (Tier I–III) · 7 Wave 35-C Winners built &amp; disarmed (not wired to a live entry point).</div>' +
       '</div>';
 
     return (
-      '<section class="v23-panel v23-1-wave51-readiness" data-v23-1-wave51-readiness="1" aria-label="Wave 53 Paper and Live Mainnet Readiness, 20/20 Data Lake Utilization and Universal Forward Books">' +
+      '<section class="v23-panel v23-1-wave51-readiness" data-v23-1-wave51-readiness="1" aria-label="Wave 53 Paper and Live Mainnet Readiness, Data Lake Utilization and Universal Forward Books">' +
         w53PolicyStripHtml +
         '<div data-v23-1-live-rail-matrix="1">' +
           '<div class="v23-panel-head">' +
@@ -7511,9 +7523,9 @@
         '</div>' +
         '<div class="v23-kpi-grid" style="margin-top:12px" data-v23-1-lake-forward-books="1">' +
           '<div class="md-kpi-card" data-v23-1-lake-20="1">' +
-            '<span class="iw-k">20/20 Data Lake Utilization (Wave 50-5)</span>' +
-            '<span class="md-kpi-val num up">' + esc(lkAvail ? (String(lkTot) + "/" + String(lkTot) + " · " + lkPct + "%") : ("0/" + String(lkTot) + " · Awaiting Seal")) + '</span>' +
-            '<span class="small muted">' + esc(String(lkCov)) + '/' + esc(String(lkTgt)) + ' Wave 50 domains wired · ' + esc(String(lkCpPass)) + '/' + esc(String(lkCpTot)) + ' causal prefix proofs passed' + (lkPillars.length ? ' · ' + esc(lkPillars.join(", ")) : '') + '</span>' +
+            '<span class="iw-k">Data Lake Utilization — Real Disk vs Covered (Wave 50-5)</span>' +
+            '<span class="md-kpi-val num ' + (lkAvail && lkTotalReal >= lkTot ? "up" : "warn") + '">' + esc(lkAvail ? (String(lkTotalReal) + "/" + String(lkTot) + " · " + lkRealPct + "% Real Disk") : ("0/" + String(lkTot) + " · Awaiting Seal")) + '</span>' +
+            '<span class="small muted">' + esc(String(lkRealDisk)) + '/' + esc(String(lkTgt)) + ' real disk' + (lkSyntheticCount > 0 ? ' (' + esc(String(lkSyntheticCount)) + ' synthetic fallback)' : '') + ' · ' + esc(String(lkCov)) + '/' + esc(String(lkTgt)) + ' Wave 50 domains covered · ' + esc(String(lkCpPass)) + '/' + esc(String(lkCpTot)) + ' causal prefix proofs passed' + (lkPillars.length ? ' · ' + esc(lkPillars.join(", ")) : '') + '</span>' +
           '</div>' +
           '<div class="md-kpi-card" data-v23-1-fwd-books="1">' +
             '<span class="iw-k">Active Forward Books Universal Ledger (Wave 51-5)</span>' +

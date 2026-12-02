@@ -1,4 +1,4 @@
-/* APEX Atelier Obsidian x Liquid-Glass Design System & Full-Estate Art Direction (window.ApexAtelier), Wave 56, v26.0.0.
+/* APEX Atelier Obsidian x Liquid-Glass Design System & Full-Estate Art Direction (window.ApexAtelier), Wave 57, v26.1.0.
    One renderer per workspace: a full-bleed editorial hero stage on every major page (Home, Strategies, Trading, Risk, Capital,
    Go-Live) and a compact art banner on the rest (War Room, Markets, System, Intafaced, Neural, Investor, Admin), the AURIX Home split
    hero (live equity sparkline + 2x2 art-backed quick actions), the full-bleed bento deck, the NOVA system-scan radar and mission
@@ -16,7 +16,7 @@
 })(typeof window !== "undefined" ? window : (typeof globalThis !== "undefined" ? globalThis : this), function () {
   "use strict";
 
-  const VERSION = "26.0.0";
+  const VERSION = "26.1.0";
 
   // 30 self-hosted artworks served at /static/art/*.png: 7 widescreen heroes (16:9), 11 editorial cards (4:3), 6 full-viewport
   // architectural environments (16:9, Wave 56) and 6 high-depth glass and scene plates (4:3, Wave 56).
@@ -108,59 +108,88 @@
     return isFiniteNum(v) ? (v * 100).toFixed(d === undefined ? 1 : d) + "%" : "—";
   }
 
+  function pickCount() {
+    for (let i = 0; i < arguments.length; i++) {
+      const v = arguments[i];
+      if (isFiniteNum(v) && v >= 0) return Math.round(v);
+    }
+    return null;
+  }
+
   function extractMetrics(srcObj, opts) {
     const o = srcObj && typeof srcObj === "object" ? srcObj : {};
+    const fe = o.frontier_engines_v22_1 && typeof o.frontier_engines_v22_1 === "object" ? o.frontier_engines_v22_1 : {};
     const iw = o.intel_workbench && typeof o.intel_workbench === "object" ? o.intel_workbench : {};
     const isum = (o.intel_summary && typeof o.intel_summary === "object")
       ? o.intel_summary
       : (iw.intel_summary && typeof iw.intel_summary === "object" ? iw.intel_summary : {});
 
-    const lr = o.live_rail_promotion_matrix || isum.live_rail_promotion_matrix || {};
-    const lrSum = lr && typeof lr.summary === "object" ? lr.summary : {};
+    const lr = o.live_rail_promotion_matrix || fe.live_rail_promotion_matrix || isum.live_rail_promotion_matrix || {};
+    const lrSum = lr && typeof lr.summary === "object" ? lr.summary : lr;
+    const lrAvail = lr && (lr.available === true || typeof lr.summary === "object" || isFiniteNum(lr.active_strategies_count));
 
-    const lake = o.lake_full_utilization_suite || isum.lake_full_utilization_suite || {};
-    const lakeSum = lake && typeof lake.summary === "object" ? lake.summary : {};
+    const lake = o.lake_full_utilization_suite || fe.lake_full_utilization_suite || isum.lake_full_utilization_suite || {};
+    const lakeSum = lake && typeof lake.summary === "object" ? lake.summary : lake;
+    const lakeAvail = lake && (lake.available === true || typeof lake.summary === "object" || isFiniteNum(lake.wired_domains_count) || isFiniteNum(lake.domains_covered_count));
 
-    const fwd = o.forward_books_universal_ledger || isum.forward_books_universal_ledger || {};
-    const fwdSum = fwd && typeof fwd.summary === "object" ? fwd.summary : {};
+    const fwd = o.forward_books_universal_ledger || fe.forward_books_universal_ledger || isum.forward_books_universal_ledger || {};
+    const fwdSum = fwd && typeof fwd.summary === "object" ? fwd.summary : fwd;
+    const fwdAvail = fwd && (fwd.available === true || typeof fwd.summary === "object" || isFiniteNum(fwd.scored_books_count) || isFiniteNum(fwd.books_scored_total));
+
+    const fleet = o.fleet_live_audit || fe.fleet_live_audit || iw.fleet_live_audit || isum.fleet_live_audit || {};
+    const rhp = fleet && typeof fleet.rust_hot_path === "object" ? fleet.rust_hot_path : {};
 
     const fl = o.flashloan_mev_suite || iw.flashloan_mev_suite || isum.flashloan_mev_suite || {};
     const radar = o.opportunity_radar_v2 || iw.opportunity_radar_v2 || isum.opportunity_radar_v2 || {};
 
-    const activeStrategies = isFiniteNum(lrSum.active_strategies_count) && lrSum.active_strategies_count > 0
-      ? lrSum.active_strategies_count
-      : 74;
-    const liveRails = isFiniteNum(lrSum.live_rails_count) && lrSum.live_rails_count > 0
-      ? lrSum.live_rails_count
-      : 7;
-    const lakeWired = isFiniteNum(lakeSum.wired_domains_count) && lakeSum.wired_domains_count > 0
-      ? lakeSum.wired_domains_count
-      : 20;
-    const lakeTotal = isFiniteNum(lakeSum.total_domains_count) && lakeSum.total_domains_count > 0
-      ? lakeSum.total_domains_count
-      : 20;
-    const lakePct = lakeTotal > 0 ? Math.min(100, Math.round((lakeWired / lakeTotal) * 100)) : 100;
+    // Wave 57 honesty: preserve real 0 and return null (never invent 74/20/86) when telemetry is missing;
+    // keep strategy count strictly separate from Rust N-API kernel count.
+    const activeStrategies = lrAvail
+      ? pickCount(lrSum.active_strategies_count, lr.active_strategies_count)
+      : pickCount(o.active_strategies_count);
+    const rustKernelsActive = pickCount(rhp.active_rust_kernels_count, fe.active_rust_kernels_count, o.active_rust_kernels_count, o.fleet_bots_count);
+    const rustKernelsTotal = pickCount(rhp.total_kernels_count, fe.total_kernels_count, o.total_kernels_count, o.fleet_bots_total);
 
-    const fwdScored = isFiniteNum(fwdSum.scored_books_count) && fwdSum.scored_books_count > 0
-      ? fwdSum.scored_books_count
-      : 86;
-    const fwdTotal = isFiniteNum(fwdSum.total_active_books_count) && fwdSum.total_active_books_count > 0
-      ? fwdSum.total_active_books_count
-      : 86;
+    const liveRails = lrAvail
+      ? pickCount(lrSum.live_rails_total_count, lrSum.live_rails_count, lr.live_rails_total_count, lr.live_rails_count)
+      : pickCount(o.live_rails_total);
 
-    const vectorsCount = isFiniteNum(fl.vectors_count) && fl.vectors_count > 0 ? fl.vectors_count : 6;
-    const gatesPassed = isFiniteNum(fl.safety_gates_passed) ? fl.safety_gates_passed : 8;
-    const gatesTotal = isFiniteNum(fl.safety_gates_total) && fl.safety_gates_total > 0 ? fl.safety_gates_total : 8;
+    const lakeWired = lakeAvail
+      ? pickCount(lakeSum.wired_domains_count, lakeSum.domains_covered_count, lake.domains_covered_count)
+      : null;
+    const lakeRealDisk = lakeAvail
+      ? pickCount(lakeSum.domains_with_real_disk_data_count, lake.domains_with_real_disk_data_count)
+      : null;
+    const lakeTotal = lakeAvail
+      ? pickCount(lakeSum.total_domains_count, lakeSum.total_lake_domains_with_evga_baseline, lake.total_lake_domains_with_evga_baseline)
+      : null;
+    const lakePct = (lakeWired !== null && lakeTotal !== null && lakeTotal > 0)
+      ? Math.min(100, Math.round((lakeWired / lakeTotal) * 100))
+      : null;
 
-    const radarVectors = Array.isArray(radar.vectors) && radar.vectors.length > 0
+    const fwdScored = fwdAvail
+      ? pickCount(fwdSum.scored_books_count, fwdSum.books_scored_total, fwd.books_scored_total)
+      : null;
+    const fwdTotal = fwdAvail
+      ? pickCount(fwdSum.total_active_books_count, fwdSum.active_books_total, fwd.active_books_total)
+      : null;
+
+    const vectorsCount = pickCount(fl.vectors_count);
+    const gatesPassed = pickCount(fl.safety_gates_passed);
+    const gatesTotal = pickCount(fl.safety_gates_total);
+
+    const radarVectors = Array.isArray(radar.vectors)
       ? radar.vectors.length
-      : (isFiniteNum(radar.vector_count) && radar.vector_count > 0 ? radar.vector_count : 10);
+      : pickCount(radar.vector_count);
 
     const opt = opts && typeof opts === "object" ? opts : {};
     return {
       activeStrategies,
+      rustKernelsActive,
+      rustKernelsTotal,
       liveRails,
       lakeWired,
+      lakeRealDisk,
       lakeTotal,
       lakePct,
       fwdScored,
@@ -170,6 +199,7 @@
       gatesTotal,
       radarVectors,
       mainnetArmed: Boolean(opt.mainnetArmed),
+      mainnetStatusKnown: opt.mainnetStatusKnown !== false,
       viewer: Boolean(opt.viewer),
       edition: String(opt.edition || "prime").toLowerCase(),
     };
@@ -260,7 +290,7 @@
   }
 
   function renderOrbitalRingSvg(pctVal) {
-    const pct = Math.max(0, Math.min(100, Math.round(Number(pctVal) || 100)));
+    const pct = isFiniteNum(pctVal) ? Math.max(0, Math.min(100, Math.round(pctVal))) : 0;
     const r = 13;
     const c = 2 * Math.PI * r;
     const offset = c * (1 - pct / 100);
@@ -397,17 +427,24 @@
     return items.map(function (it) { return link(it, "#/home"); }).join("");
   }
 
-  // The rail's edition switch: one 36px three-segment liquid-glass pill. A view-only link sees PRIME and TERMINAL only.
+  // The rail's edition switch: one 36px three-segment liquid-glass pill. A view-only link sees PRIME and TERMINAL only;
+  // a server-locked TERMINAL seat sees TERM only.
   function renderRailEditionPillHtml(activeId, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     const viewer = Boolean(o.viewer);
+    const lockedTerminal = String(o.editionLock || "").toLowerCase() === "terminal";
     const raw = String(activeId || "prime").toLowerCase();
-    const active = viewer ? (raw === "prime" ? "prime" : "terminal") : (["prime", "intafaced", "terminal"].indexOf(raw) >= 0 ? raw : "prime");
+    const active = lockedTerminal ? "terminal" : (viewer ? (raw === "prime" ? "prime" : "terminal") : (["prime", "intafaced", "terminal"].indexOf(raw) >= 0 ? raw : "prime"));
     const all = [
       { id: "prime", label: "PRIME", title: "APEX PRIME · full internal fund OS" },
       { id: "intafaced", label: "MM", title: "APEX INTAFACED · in-house MM & Intafaced desk" },
       { id: "terminal", label: "TERM", title: "APEX TERMINAL · commercial licensed terminal" },
     ];
+    if (lockedTerminal) {
+      return '<div class="at-rail-ed" role="group" aria-label="APEX edition (licensed seat)" data-at-edition-pill="1" data-edition="terminal" data-edition-locked="terminal" style="--at-ed-n:1">'
+        + '<span class="at-rail-ed-opt is-on" data-edition="terminal" aria-current="true" title="APEX TERMINAL · commercial licensed terminal">TERM</span>'
+        + "</div>";
+    }
     const ids = viewer ? all.filter(function (e) { return e.id !== "intafaced"; }) : all;
     return '<div class="at-rail-ed" role="group" aria-label="APEX edition" data-at-edition-pill="1" data-edition="' + esc(active) + '" style="--at-ed-n:' + ids.length + '">'
       + ids.map(function (e) {
@@ -424,9 +461,9 @@
     const viewer = Boolean(o.viewer);
     const armed = Boolean(o.mainnetArmed);
     const href = safeRoute(viewer ? "#/treasury/licensing" : "#/treasury/golive", "#/home");
-    const kicker = viewer ? "APEX PRIME" : "APEX MAINNET";
-    const title = viewer ? "Investor Room" : "7 Rails Ready";
-    const state = viewer ? "READ-ONLY" : (armed ? "ARMED · LIVE" : "DISARMED");
+    const kicker = viewer ? "APEX PRIME" : "HL MAINNET";
+    const title = viewer ? "Investor Room" : (armed ? "HL Armed · 7 Rails Off" : "7 Fleet Rails Disarmed");
+    const state = viewer ? "READ-ONLY" : (armed ? "HL ARMED · FLEET DISARMED" : "DISARMED");
     return '<a class="at-vault' + (armed && !viewer ? " is-armed" : "") + '" href="' + esc(href) + '" data-w55-rail-vault="1" aria-label="' + esc(kicker + " · " + title + " · " + state) + '">'
       + artImg(ART.custodyMonolith, "", "at-vault-art")
       + '<span class="at-vault-scrim" aria-hidden="true"></span>'
@@ -514,7 +551,7 @@
       { id: "mev_fleet", icon: "bolt", label: "MEV Fleet", sub: "$0 principal", href: "#/home/neural", art: ART.mevCore, tag: "Zero-cap" },
       viewer
         ? { id: "investor_room", icon: "investor", label: "Investor Room", sub: "Read-only pack", href: "#/treasury/licensing", art: ART.heroCapital, tag: "Read-only" }
-        : { id: "mainnet_probe", icon: "probe", label: "Mainnet Probe", sub: "7 rails · " + (armed ? "armed" : "disarmed"), href: "#/treasury/golive", art: ART.globalOrbit,
+        : { id: "mainnet_probe", icon: "probe", label: "Mainnet Probe", sub: armed ? "HL armed · 7 fleet rails disarmed" : "HL disarmed · 7 fleet rails disarmed", href: "#/treasury/golive", art: ART.globalOrbit,
           tag: armed ? "Armed" : "Disarmed", tone: armed ? "coral" : "" },
       { id: "risk_aegis", icon: "shield", label: "Risk Aegis", sub: "HALT · FLATTEN", href: "#/risk/limits", art: ART.aegisChamber, tag: "Fail-closed" },
     ];
@@ -541,12 +578,14 @@
     const titlePrefix = m.edition === "intafaced" ? "APEX INTAFACED" : "APEX PRIME";
     const secondary = m.viewer ? btn("#/treasury/licensing", "Investor Room", "glass") : btn("#/treasury/golive", "Live Launch Hub", "glass");
     const kpis = [
-      [String(m.activeStrategies), "Active Rust"],
-      [pad2(m.liveRails), "Mainnet Rails"],
-      [m.lakeWired + "/" + m.lakeTotal, "Data Lake"],
-      [m.fwdScored + "/" + m.fwdTotal, "Forward Books"],
+      [m.activeStrategies !== null ? String(m.activeStrategies) : "—", "Active Strategies"],
+      [m.rustKernelsActive !== null && m.rustKernelsTotal !== null ? (m.rustKernelsActive + "/" + m.rustKernelsTotal) : (m.liveRails !== null ? pad2(m.liveRails) : "—"), m.rustKernelsActive !== null && m.rustKernelsTotal !== null ? "Rust Kernels" : "Fleet Rails (Off)"],
+      [m.lakeWired !== null && m.lakeTotal !== null ? (m.lakeWired + "/" + m.lakeTotal) : "—", "Data Lake"],
+      [m.fwdScored !== null && m.fwdTotal !== null ? (m.fwdScored + "/" + m.fwdTotal) : "—", "Forward Books"],
     ];
-    const posture = m.mainnetArmed ? "MAINNET ARMED · LIVE CAPITAL" : "MAINNET DISARMED · ZERO TESTNET";
+    const posture = !m.mainnetStatusKnown
+      ? "HL STATUS UNVERIFIED · 7 FLEET RAILS DISARMED"
+      : (m.mainnetArmed ? "HL MAINNET ARMED · 7 FLEET RAILS DISARMED" : "HL MAINNET DISARMED · ZERO TESTNET");
     const hero = stage({
       key: "home",
       attrs: ' data-w54-atelier-hero="1"',
@@ -607,12 +646,20 @@
   }
 
   function renderTimelineHtml(m) {
+    const rustVal = m.rustKernelsActive !== null && m.rustKernelsTotal !== null
+      ? (m.rustKernelsActive + "/" + m.rustKernelsTotal)
+      : "—";
+    const stratVal = m.activeStrategies !== null ? String(m.activeStrategies) : "—";
+    const railsVal = m.liveRails !== null ? ("0/" + pad2(m.liveRails)) : "—";
+    const lakeVal = m.lakeWired !== null && m.lakeTotal !== null ? (m.lakeWired + "/" + m.lakeTotal) : "—";
+    const fwdVal = m.fwdScored !== null && m.fwdTotal !== null ? (m.fwdScored + "/" + m.fwdTotal) : "—";
     const steps = [
-      { k: "Rust kernels", v: m.activeStrategies + "/" + m.activeStrategies, s: "N-API wired · 12 master engines", st: "done" },
-      { k: "Mainnet rails", v: pad2(m.liveRails) + "/" + pad2(m.liveRails), s: m.mainnetArmed ? "Armed · live capital" : "Ready · disarmed by default", st: "done" },
-      { k: "Data lake", v: m.lakeWired + "/" + m.lakeTotal, s: "Dual-sealed zero-copy domains", st: "done" },
-      { k: "Forward books", v: m.fwdScored + "/" + m.fwdTotal, s: "Causal scoring, no missing book", st: "done" },
-      { k: "Micro-canary", v: "$15–$50", s: m.mainnetArmed ? "Owner armed" : "Waits on the owner's arm", st: m.mainnetArmed ? "done" : "next" },
+      { k: "Rust kernels", v: rustVal, s: m.rustKernelsActive !== null ? "N-API kernels active · distinct from strategies" : "Telemetry unavailable · awaiting fleet audit", st: m.rustKernelsActive !== null && m.rustKernelsActive > 0 ? "done" : "next" },
+      { k: "Strategies", v: stratVal, s: m.activeStrategies !== null ? "Mapped across built fleet rails" : "Telemetry unavailable · awaiting rail matrix", st: m.activeStrategies !== null && m.activeStrategies > 0 ? "done" : "next" },
+      { k: "Fleet rails", v: railsVal, s: m.mainnetArmed ? "HL mainnet armed · 7 fleet rails disarmed/unwired" : "Built · disarmed · not wired to live entry point", st: "next" },
+      { k: "Data lake", v: lakeVal, s: m.lakeWired !== null ? (m.lakeRealDisk !== null ? (m.lakeRealDisk + " with real disk data") : "Dual-sealed zero-copy domains") : "Telemetry unavailable", st: m.lakeWired !== null && m.lakeWired > 0 ? "done" : "next" },
+      { k: "Forward books", v: fwdVal, s: m.fwdScored !== null ? "Causal scoring ledger" : "Telemetry unavailable", st: m.fwdScored !== null && m.fwdScored > 0 ? "done" : "next" },
+      { k: "Micro-canary", v: "$15–$50", s: m.mainnetArmed ? "HL mainnet armed (fleet rails stay disarmed)" : "Waits on the owner's arm", st: m.mainnetArmed ? "done" : "next" },
     ];
     return '<section class="at-glass-card at-timeline" data-w55-timeline="1" aria-label="Mission timeline">'
       + '<div class="at-card-head">' + eyebrow("Mission timeline", false) + '<span class="at-card-cap">Execution pipeline</span></div>'
@@ -629,29 +676,37 @@
     const m = extractMetrics(srcObj, opts);
     if (m.edition === "terminal") return "";
     const goLiveHref = m.viewer ? "#/treasury/venues" : "#/treasury/golive";
+    const radarLabel = m.radarVectors !== null ? ("System scan · " + m.radarVectors + " vectors") : "System scan · telemetry pending";
     const radarCard = '<a class="at-glass-card at-radar-card" href="#/home/neural" data-at-route="#/home/neural" data-w54-bento-card="system_radar">'
-      + '<span class="at-card-head">' + eyebrow("System scan · " + m.radarVectors + " vectors", true) + "</span>"
-      + '<span class="at-radar-stage">' + renderRadarSvg(m.radarVectors) + "</span>"
+      + '<span class="at-card-head">' + eyebrow(radarLabel, m.radarVectors !== null) + "</span>"
+      + '<span class="at-radar-stage">' + renderRadarSvg(m.radarVectors || 0) + "</span>"
       + '<span class="at-radar-foot"><span class="at-art-card-title">Live Opportunity Radar</span><span class="at-art-card-metric">V1–V6 evaluators · fail-closed telemetry</span></span>'
       + "</a>";
+    const rustBotsTxt = m.rustKernelsActive !== null ? (m.rustKernelsActive + " Rust bots") : "Rust telemetry —";
+    const mevVecTxt = m.vectorsCount !== null ? (m.vectorsCount + " vectors") : "vectors —";
+    const mevGateTxt = m.gatesPassed !== null && m.gatesTotal !== null ? (m.gatesPassed + "/" + m.gatesTotal + " gates") : "gates —";
+    const railsMetric = (m.liveRails !== null ? (pad2(m.liveRails) + " built rails · disarmed") : "Fleet rails · telemetry unavailable")
+      + " · HL " + (!m.mainnetStatusKnown ? "unverified" : (m.mainnetArmed ? "armed" : "disarmed"));
+    const lakeMetric = (m.lakeWired !== null && m.lakeTotal !== null ? (m.lakeWired + "/" + m.lakeTotal + " lake domains") : "Lake telemetry unavailable")
+      + " · " + (m.fwdScored !== null && m.fwdTotal !== null ? (m.fwdScored + "/" + m.fwdTotal + " causal books") : "Books telemetry unavailable");
     const cards = [
       artCard({ cls: "is-tall", attrs: ' data-w54-bento-card="top_profit_vault"', href: "#/strategies/stacks", art: ART.envTreasury,
         alt: "Basalt vault gallery of thick crystal arches bathed in champagne-gold and pale-sage light shafts", badge: "01 · Alpha vault", title: "Top-Profit Vault",
-        metric: "7 OOS winners · $15–$50 micro-canary ready" }),
+        metric: "7 OOS winners · built & disarmed" }),
       artCard({ attrs: ' data-w54-bento-card="mev_reactor"', href: "#/home/neural", art: ART.mevCore,
         alt: "Brushed-titanium photonic reactor core of nested crystal-glass rings with a sage laser prism", badge: "02 · Zero principal", title: "Zero-Cap MEV Reactor",
-        metric: "11 Rust bots · " + m.vectorsCount + " vectors · " + m.gatesPassed + "/" + m.gatesTotal + " gates" }),
+        metric: rustBotsTxt + " · " + mevVecTxt + " · " + mevGateTxt }),
       radarCard,
       artCard({ attrs: ' data-w54-bento-card="mainnet_orbit"', href: goLiveHref, art: ART.globalOrbit,
-        alt: "Geodesic obsidian globe surrounded by seven luminous sage orbital venue rings", badge: "03 · 7-rail orbit", title: "7-Rail Mainnet Orbit",
-        metric: pad2(m.liveRails) + "/" + pad2(m.liveRails) + " rails · " + (m.mainnetArmed ? "armed" : "disarmed by default") }),
+        alt: "Geodesic obsidian globe surrounded by seven luminous sage orbital venue rings", badge: "03 · 7-rail orbit", title: "7-Rail Fleet Orbit",
+        metric: railsMetric }),
       artCard({ cls: "is-gold", attrs: ' data-w54-bento-card="gold_mt5"', href: "#/trade/positions", art: ART.custodyMonolith,
         alt: "Obsidian and champagne-gold custody monolith framed by crystal-glass security arches", badge: "04 · Gold & FX bridge", title: "Gold & Macro Monolith",
-        metric: "IC Markets MT5 · 0.01-lot canary · disarmed" }),
+        metric: "IC Markets MT5 · built · disarmed · unwired" }),
       artCard({ cls: "is-wide", attrs: ' data-w54-bento-card="frontier_horizon"', href: "#/home/neural", art: ART.neuralTerrain,
-        alt: "Dark obsidian alpine ridge beneath a luminous pale sage horizon", badge: "05 · Frontier horizon", title: "20-Domain Frontier Horizon",
-        metric: m.lakeWired + "/" + m.lakeTotal + " lake domains · " + m.fwdScored + "/" + m.fwdTotal + " causal books",
-        overlay: '<span class="at-orbit-overlay">' + renderOrbitalRingSvg(m.lakePct) + '<span class="at-orbit-meta"><strong>' + esc(m.lakePct + "%") + "</strong><span>Readiness</span></span></span>" }),
+        alt: "Dark obsidian alpine ridge beneath a luminous pale sage horizon", badge: "05 · Frontier horizon", title: "Data Lake & Frontier Horizon",
+        metric: lakeMetric,
+        overlay: '<span class="at-orbit-overlay">' + renderOrbitalRingSvg(m.lakePct) + '<span class="at-orbit-meta"><strong>' + esc(m.lakePct !== null ? (m.lakePct + "%") : "—") + "</strong><span>" + esc(m.lakePct !== null ? "Lake wired" : "Unavailable") + "</span></span></span>" }),
       renderTimelineHtml(m),
     ];
     return '<section class="at-deck-section" data-w54-atelier-bento="1" aria-label="APEX atelier command pillars">'
@@ -663,15 +718,18 @@
   /* ------------------------------------------------------------------------------------------ Strategies */
   function renderStrategyShowcaseHtml(m) {
     const viewer = m.viewer;
+    const lakeTitle = (m.lakeWired !== null && m.lakeTotal !== null ? (m.lakeWired + "/" + m.lakeTotal + " Data Lake") : "Data Lake")
+      + " & " + (m.fwdScored !== null && m.fwdTotal !== null ? (m.fwdScored + "/" + m.fwdTotal + " Books") : "Forward Books");
+    const lakeMetric = m.lakePct !== null ? (m.lakePct + "% lake wired · causal proofs") : "Telemetry unavailable · awaiting seal";
     const cards = [
       { id: "basis_carry", art: ART.basisPrism, alt: "Twin faceted crystal monoliths over mirror water joined by a glowing sage equilibrium beam", badge: "#1 · Spot/perp carry", title: "Spot/Perp Basis Carry", metric: "OOS SR +9.88 · 0.2% DD", href: "#/strategies/stacks" },
       { id: "weekend_fade_vault", art: ART.venueMesh, alt: "Suspended smoked-glass orderbook terraces with pale-sage optical-fiber veins", badge: "#2 · HIP-3 weekend fade", title: "Weekend Fade & Alpha Vault", metric: "OOS SR +2.61 · 26.7% CAGR", href: "#/strategies/forward" },
       { id: "bvol_vrp", art: ART.glassCaustics, alt: "Curved smoked-crystal liquid-glass waves with pale-sage refraction caustics", badge: "#3 · BVOL VRP", title: "BVOL Variance Risk Premium", metric: "OOS SR +1.91 · hedged wing", href: "#/markets/options" },
       { id: "gold_mt5", art: ART.custodyMonolith, alt: "Obsidian and champagne-gold custody monolith framed by crystal-glass arches", badge: "#4 · Gold / IC Markets MT5", title: "Gold PAXG & MT5 Bridge", metric: "OOS SR +1.58 · live bridge EA", href: viewer ? "#/strategies/stacks" : "#/treasury/golive", gold: true },
-      { id: "mev_flashloan", art: ART.mevCore, alt: "Nested crystal-glass photonic reactor core with champagne micro-calipers", badge: "Tier I · Zero-cap MEV", title: "Zero-Cap MEV & 6 Flashloans", metric: "11 Rust bots · $0 principal", href: "#/home/neural" },
+      { id: "mev_flashloan", art: ART.mevCore, alt: "Nested crystal-glass photonic reactor core with champagne micro-calipers", badge: "Tier I · Zero-cap MEV", title: "Zero-Cap MEV & 6 Flashloans", metric: (m.rustKernelsActive !== null ? (m.rustKernelsActive + " Rust bots") : "Rust telemetry —") + " · $0 principal", href: "#/home/neural" },
       { id: "defi_clmm", art: ART.defiClmm, alt: "Interlocking glass, mercury and titanium rings", badge: "DeFi yield · active CLMM", title: "Delta-Hedged CLMM & Yield", metric: "HF ≥ 1.50 · Pendle / Aave / Meteora", href: "#/strategies/arsenal" },
       { id: "prediction_weather", art: ART.predictionWeather, alt: "Monochrome orbital cyclone eye", badge: "Polymarket · Kalshi", title: "Prediction & Weather Markets", metric: "Brier / ECE calibrated", href: "#/markets/outcomes" },
-      { id: "data_lake_books", art: ART.neuralTerrain, alt: "Lunar crescent rising over an obsidian ridge", badge: "20-domain lake", title: m.lakeWired + "/" + m.lakeTotal + " Data Lake & " + m.fwdTotal + " Books", metric: "100% causal verified", href: "#/home/neural" },
+      { id: "data_lake_books", art: ART.neuralTerrain, alt: "Lunar crescent rising over an obsidian ridge", badge: "Data lake", title: lakeTitle, metric: lakeMetric, href: "#/home/neural" },
     ];
     return '<section class="at-showcase" data-w55-showcase="strategies" aria-label="Top-profit desk domains">'
       + '<div class="at-section-head"><span class="at-section-k">Top-profit desk domains</span><span class="at-section-cap">Out-of-sample leaders across eight desks · open a card for its book</span></div>'
@@ -683,6 +741,16 @@
   }
 
   /* ------------------------------------------------------------------------------------------ Risk & Go-Live instruments */
+  function riskBreakerState(riskIn) {
+    const r = riskIn && typeof riskIn === "object" ? riskIn : {};
+    const hasErr = Boolean(r.statusErr);
+    const explicitUnknown = r.statusKnown === false;
+    const hasBool = typeof r.halt === "boolean" || typeof r.flatten === "boolean";
+    if (hasErr) return { known: false, unavailable: true, halted: false, flatten: false };
+    if (explicitUnknown || !hasBool) return { known: false, unavailable: false, halted: false, flatten: false };
+    return { known: true, unavailable: false, halted: Boolean(r.halt) || Boolean(r.flatten), flatten: Boolean(r.flatten) };
+  }
+
   function renderRiskGaugesHtml(riskIn) {
     const r = riskIn && typeof riskIn === "object" ? riskIn : {};
     const dd = isFiniteNum(r.dd) ? Math.abs(r.dd) : null;
@@ -691,15 +759,19 @@
     const mg = isFiniteNum(r.margin) ? r.margin : null;
     const mgLim = isFiniteNum(r.marginLimit) && r.marginLimit > 0 ? r.marginLimit : null;
     const mgPct = mg !== null && mgLim !== null ? (mg / mgLim) * 100 : null;
-    const halted = Boolean(r.halt) || Boolean(r.flatten);
+    const brk = riskBreakerState(r);
     const toneOf = function (p) { return p === null ? "sage" : p >= 85 ? "coral" : p >= 60 ? "gold" : "sage"; };
+    const ksGauge = !brk.known
+      ? { key: "killswitch", pct: null, tone: brk.unavailable ? "coral" : "gold", value: brk.unavailable ? "UNAVAIL" : "UNVERIFIED", unit: "",
+          label: "Kill switch", sub: brk.unavailable ? "Status read failed · emergency HALT stays open" : "Status unverified · emergency HALT stays open" }
+      : { key: "killswitch", pct: 100, tone: brk.halted ? "coral" : "sage", value: brk.halted ? (brk.flatten ? "FLAT" : "HALT") : "READY", unit: "",
+          label: "Kill switch", sub: brk.halted ? "In force · reductions still go" : "HALT / FLATTEN never blocked" };
     const gauges = [
       { key: "drawdown", pct: ddPct, tone: toneOf(ddPct), value: dd !== null ? fmtPct(dd) : "—", unit: ddLim !== null ? "of " + fmtPct(ddLim, 0) : "",
         label: "Drawdown", sub: dd === null ? "No reading yet · fail-closed" : ddLim === null ? "Limit not served as a number" : Math.round(ddPct) + "% of the stop used" },
       { key: "margin", pct: mgPct, tone: toneOf(mgPct), value: mg !== null ? fmtPct(mg, 0) : "—", unit: mgLim !== null ? "of " + fmtPct(mgLim, 0) : "",
         label: "Margin use", sub: mg === null ? "No reading yet · fail-closed" : "Cap " + (mgLim !== null ? fmtPct(mgLim, 0) : "rule") + " of margin" },
-      { key: "killswitch", pct: 100, tone: halted ? "coral" : "sage", value: halted ? (r.flatten ? "FLAT" : "HALT") : "READY", unit: "",
-        label: "Kill switch", sub: halted ? "In force · reductions still go" : "HALT / FLATTEN never blocked" },
+      ksGauge,
     ];
     return '<section class="at-gauges" data-w55-gauges="risk" aria-label="Risk gauges">' + gauges.map(gaugeCard).join("") + "</section>";
   }
@@ -712,19 +784,22 @@
     const armed = m.mainnetArmed;
     const rails = ["HL + HIP-3", "CEX", "Deribit", "IC Markets MT5", "Prediction", "DeFi", "MEV relays"];
     const goHref = m.viewer ? "#/treasury/venues" : "#/treasury/venues";
+    const orbitTitle = (m.liveRails !== null ? (pad2(m.liveRails) + " built rails · disarmed") : "7 fleet rails · disarmed")
+      + " · HL mainnet " + (!m.mainnetStatusKnown ? "unverified" : (armed ? "armed" : "disarmed"));
     const orbit = '<a class="at-art-card at-orbit-card" href="' + esc(goHref) + '" data-at-route="' + esc(goHref) + '" data-w55-orbit="1" data-w56-art-card="1">'
       + artImg(ART.globalOrbit, "Seven-ring geodesic obsidian sphere", "at-art-card-img")
       + '<span class="at-art-card-scrim" aria-hidden="true"></span>'
-      + artEyebrow("7-rail real mainnet orbit")
-      + '<span class="at-art-dock" data-w56-dock="1"><span class="at-art-card-foot"><span class="at-art-card-title">' + esc(pad2(m.liveRails)) + " real rails · " + (armed ? "armed" : "disarmed") + '</span>'
+      + artEyebrow("7-rail fleet · unwired · disarmed")
+      + '<span class="at-art-dock" data-w56-dock="1"><span class="at-art-card-foot"><span class="at-art-card-title">' + esc(orbitTitle) + "</span>"
       + '<span class="at-rail-chips">' + rails.map(function (r, i) { return '<span class="at-rail-chip" style="--i:' + i + '">' + esc(r) + "</span>"; }).join("") + "</span></span>"
       + '<span class="at-art-card-arrow" aria-hidden="true">' + svgIcon("arrow", "at-ico") + "</span></span>"
       + "</a>";
+    const railsCountLabel = m.liveRails !== null ? ("0/" + pad2(m.liveRails)) : "—";
     const gauges = [
       { key: "engineering", pct: engPct, tone: engPct !== null && engPct >= 90 ? "sage" : "gold", value: engPct !== null ? Math.round(engPct) + "%" : "—", unit: green !== null && total !== null ? green + "/" + total + " green" : "",
         label: "Engineering", sub: engPct === null ? "Checklist not read yet" : "Go-live checklist" },
-      { key: "rails", pct: 100, tone: armed ? "coral" : "sage", value: pad2(m.liveRails) + "/" + pad2(m.liveRails), unit: "",
-        label: "Rails " + (armed ? "armed" : "disarmed"), sub: armed ? "Live capital · check rail caps" : "Ships disarmed · owner arms" },
+      { key: "rails", pct: m.liveRails !== null ? (armed ? 14 : 0) : null, tone: armed ? "coral" : "sage", value: armed ? ("HL / " + (m.liveRails !== null ? pad2(m.liveRails) : "07")) : railsCountLabel, unit: "",
+        label: armed ? "HL armed · fleet disarmed" : "Fleet rails disarmed", sub: armed ? "Only HL mainnet armed · 7 fleet rails unwired" : "Built · disarmed · not wired to live entry point" },
       { key: "testnet", pct: 0, tone: "sage", value: "0", unit: "",
         label: "Testnet detours", sub: "Paper ($0) + Live Mainnet only" },
     ];
@@ -743,14 +818,15 @@
 
   // Trading: the execution intelligence deck between the hero and the positions page.
   function renderTradingDeckHtml(m) {
-    const armedTxt = m.mainnetArmed ? "Armed" : "Disarmed by default";
+    const hlTxt = !m.mainnetStatusKnown ? "HL unverified" : (m.mainnetArmed ? "HL armed" : "HL disarmed");
+    const railMetric = (m.liveRails !== null ? (pad2(m.liveRails) + " fleet rails disarmed") : "Fleet rails · telemetry unavailable") + " · " + hlTxt;
     return deckSection("trading", "Execution intelligence", "Depth, routing and the guards every order passes", [
       artCard({ attrs: ' data-w56-deck-card="venue_mesh"', href: "#/terminal", art: ART.venueMesh,
         alt: "Suspended smoked-glass orderbook terraces with pale-sage optical-fiber veins", badge: "Orderbook depth", title: "Venue Liquidity Mesh",
         metric: "Depth ladder · Spread · Public books" }),
       artCard({ attrs: ' data-w56-deck-card="rail_routing"', href: m.viewer ? "#/treasury/venues" : "#/treasury/golive", art: ART.globalOrbit,
-        alt: "Geodesic obsidian globe circled by seven luminous sage venue rings", badge: pad2(m.liveRails) + "-rail mainnet", title: pad2(m.liveRails) + "-Rail Mainnet Routing",
-        metric: pad2(m.liveRails) + "/" + pad2(m.liveRails) + " rails · " + armedTxt,
+        alt: "Geodesic obsidian globe circled by seven luminous sage venue rings", badge: (m.liveRails !== null ? pad2(m.liveRails) : "07") + "-rail fleet", title: (m.liveRails !== null ? pad2(m.liveRails) : "07") + "-Rail Fleet Routing",
+        metric: railMetric,
         chips: ["HL", "CEX", "Deribit", "MT5", "Prediction", "DeFi", "MEV"] }),
       artCard({ attrs: ' data-w56-deck-card="pretrade_guards"', href: "#/risk/limits", art: ART.aegisChamber,
         alt: "Concentric beveled optical-glass and titanium gyroscope rings in a sunlit obsidian dome", badge: "Fail-closed", title: "Fail-Closed Pre-Trade Guards",
@@ -778,12 +854,14 @@
 
   // Risk: the Aegis defence deck under the three radial gauges.
   function renderRiskDeckHtml(m, rIn) {
-    const r = rIn && typeof rIn === "object" ? rIn : {};
-    const halted = Boolean(r.halt) || Boolean(r.flatten);
+    const brk = riskBreakerState(rIn);
+    const badge = !brk.known
+      ? (brk.unavailable ? "Breakers unavailable" : "Breakers unverified")
+      : (brk.halted ? "Breaker in force" : "Breakers ready");
     return deckSection("risk", "Aegis defence", "Breakers that always let a reduction through", [
       artCard({ attrs: ' data-w56-deck-card="aegis_breakers"', href: m.viewer ? "#/trade/positions" : "#/system/control", art: ART.aegisChamber,
-        alt: "Concentric beveled optical-glass and titanium gyroscope rings in a sunlit obsidian dome", badge: halted ? "Breaker in force" : "Breakers ready", title: "Aegis Circuit Breakers",
-        metric: "Exchange stops · Drawdown halt · Unblockable FLATTEN" }),
+        alt: "Concentric beveled optical-glass and titanium gyroscope rings in a sunlit obsidian dome", badge: badge, title: "Aegis Circuit Breakers",
+        metric: !brk.known ? "Telemetry unverified · emergency HALT stays open" : "Exchange stops · Drawdown halt · Unblockable FLATTEN" }),
       artCard({ attrs: ' data-w56-deck-card="war_room"', href: "#/risk/warroom", art: ART.warRoomRadar,
         alt: "Luminous contour topography", badge: "Forensics", title: "War Room Forensics",
         metric: "10 launch gates · 3-model council · Read-only telemetry" }),
@@ -846,17 +924,21 @@
     if (key === "home") return renderHeroHtml(srcObj, o) + renderBentoDeckHtml(srcObj, o);
 
     if (key === "strategies") {
+      const stratNum = m.activeStrategies !== null ? String(m.activeStrategies) : "—";
+      const rustSub = m.rustKernelsActive !== null && m.rustKernelsTotal !== null
+        ? (m.rustKernelsActive + "/" + m.rustKernelsTotal + " Rust N-API kernels")
+        : "Separate from Rust kernels";
       const s = stage({
         key: "strategies", compact, art: ART.heroStrategies, alt: "Smoked-glass orbital constellation of strategy nodes",
         eyebrow: "Strategies · alpha architecture", live: true, title: "Alpha", accent: "architecture.",
-        lede: compact ? "" : "Seventy-four Rust strategies, twelve master engines and seven out-of-sample winners, each causally verified before it earns a rail.",
+        lede: compact ? "" : "Multi-venue alpha strategies, twelve master engines and seven out-of-sample winners — causally verified on paper and disarmed until wired and owner-armed.",
         tiles: [
-          teleTile(String(m.activeStrategies), "Active Rust", "N-API kernel wired"),
+          teleTile(stratNum, "Active strategies", rustSub),
           teleTile("07", "Top-profit OOS winners", "Cherry-picked out of sample"),
           teleTile("12", "Master engines", "Unified alpha stack"),
           teleTile("0", "Testnet detours", "Paper + live mainnet only"),
         ],
-        chips: compact ? [chip(m.activeStrategies + " active Rust"), chip("07 OOS winners"), chip("12 engines")] : [],
+        chips: compact ? [chip((m.activeStrategies !== null ? m.activeStrategies + " strategies" : "Strategies —")), chip("07 OOS winners"), chip("12 engines")] : [],
         actions: compact ? [] : [btn("#/strategies/stacks", "Alpha engines", "sage"), btn("#/strategies/predictions", "Live signals", "glass")],
       });
       return s + (compact ? "" : renderStrategyShowcaseHtml(m));
@@ -874,7 +956,7 @@
         tiles: [
           teleTile(pos, "Open positions", String(t.lens || "")),
           teleTile(gross, "Gross exposure", "Long + short vs account"),
-          teleTile(m.mainnetArmed ? "ARMED" : "SAFE", "Mainnet posture", armedTxt, m.mainnetArmed ? "coral" : ""),
+          teleTile(!m.mainnetStatusKnown ? "UNVERIFIED" : (m.mainnetArmed ? "HL ARMED" : "SAFE"), "HL mainnet posture", !m.mainnetStatusKnown ? "Status unavailable" : (m.mainnetArmed ? "HL armed · 7 fleet rails disarmed" : "Mainnet disarmed"), m.mainnetArmed ? "coral" : (!m.mainnetStatusKnown ? "gold" : "")),
         ],
         chips: compact ? [chip(String(t.lens || "Lens")), chip(pos + " positions"), chip(gross + " gross")] : [],
       }) + deck;
@@ -882,6 +964,10 @@
 
     if (key === "risk") {
       const r = live.risk && typeof live.risk === "object" ? live.risk : {};
+      const brk = riskBreakerState(r);
+      const ksTile = !brk.known
+        ? teleTile(brk.unavailable ? "UNAVAIL" : "UNVERIFIED", "Kill switch", brk.unavailable ? "Status read failed · HALT open" : "Status unverified · HALT open", brk.unavailable ? "coral" : "gold")
+        : teleTile(brk.halted ? "ON" : "READY", "Kill switch", "Reductions never blocked", brk.halted ? "coral" : "");
       const s = stage({
         key: "risk", compact, art: ART.heroRisk, alt: "Concentric smoked-glass Aegis shield rings",
         eyebrow: "Risk · Aegis", live: true, title: "Fail-closed", accent: "by design.",
@@ -889,7 +975,7 @@
         tiles: [
           teleTile(isFiniteNum(r.dd) ? fmtPct(Math.abs(r.dd)) : "—", "Drawdown", isFiniteNum(r.ddLimit) ? "Stop at " + fmtPct(Math.abs(r.ddLimit), 0) : "Limit as a rule"),
           teleTile(isFiniteNum(r.gx) ? r.gx.toFixed(2) + "x" : "—", "Gross leverage", String(r.lens || "")),
-          teleTile(r.halt || r.flatten ? "ON" : "READY", "Kill switch", "Reductions never blocked", r.halt || r.flatten ? "coral" : ""),
+          ksTile,
         ],
       });
       return s + (compact ? "" : renderRiskGaugesHtml(r) + renderRiskDeckHtml(m, r));
@@ -906,7 +992,7 @@
         tiles: [
           teleTile(vn, "Venues watched", "Connectivity check"),
           teleTile(vok, "Answering now", "Status green"),
-          teleTile(pad2(m.liveRails), "Mainnet rails", armedTxt),
+          teleTile(m.liveRails !== null ? pad2(m.liveRails) : "—", "Fleet rails (disarmed)", m.mainnetArmed ? "HL armed · fleet disarmed" : armedTxt),
         ],
         chips: compact ? [chip(vn + " venues"), chip(vok + " green"), chip(armedTxt)] : [],
         actions: compact || viewer ? [] : [btn("#/treasury/golive", "Go-Live hub", "sage"), btn("#/treasury/balances", "Balances", "glass")],
@@ -919,10 +1005,10 @@
       const s = stage({
         key: "golive", compact, art: ART.heroGoLive, alt: "Planetary eclipse corona with a lone satellite",
         eyebrow: "Go-Live · launch hub", live: true, title: "Ready when", accent: "you arm it.",
-        lede: "Every rail ships disarmed. The micro-canary ($15–$50 an order) starts only after the owner arms mainnet.",
+        lede: "Every rail ships disarmed. Only Hyperliquid mainnet has a wired live entry point; the 7-rail fleet stays built and disarmed.",
         tiles: [
           teleTile(gs, "Checklist green", "New-account setup"),
-          teleTile(pad2(m.liveRails) + "/" + pad2(m.liveRails), "Real rails", m.mainnetArmed ? "Armed" : "Disarmed"),
+          teleTile(m.liveRails !== null ? ("0/" + pad2(m.liveRails)) : "—", "Fleet rails armed", m.mainnetArmed ? "HL armed · 7 fleet disarmed" : "Built · disarmed · unwired"),
           teleTile("0", "Testnet", "No testnet detours"),
         ],
       });
@@ -941,7 +1027,7 @@
       intafaced: { art: ART.intafacedMm, alt: "Dark optical beam split by an obsidian prism", eyebrow: "Intafaced · MM command", title: "Market making,", accent: "three planes apart.",
         chips: [chip("Quote · skew · hedge"), chip("3-plane isolated"), chip("No customer funds")] },
       neural: { art: ART.mevReactor, alt: "Faceted obsidian crystalline reactor with internal pale sage prism beams", eyebrow: "Neural command", title: "Neural", accent: "command.",
-        chips: [chip(m.lakeWired + "/" + m.lakeTotal + " lake"), chip(m.fwdScored + "/" + m.fwdTotal + " books"), chip("F01–F08 frontiers")] },
+        chips: [chip(m.lakeWired !== null && m.lakeTotal !== null ? (m.lakeWired + "/" + m.lakeTotal + " lake") : "Lake —"), chip(m.fwdScored !== null && m.fwdTotal !== null ? (m.fwdScored + "/" + m.fwdTotal + " books") : "Books —"), chip("F01–F08 frontiers")] },
       command: { art: ART.hero, alt: "Obsidian orbital command horizon", eyebrow: "Home · cockpit", title: "Fund", accent: "cockpit.",
         chips: [chip("All accounts"), chip("Paper + live mainnet"), chip(armedTxt)] },
       investor: { art: ART.goldMonolith, alt: "Obsidian ribbon with a champagne gold seam", eyebrow: "Capital · investor room", title: "Investor", accent: "room.",
