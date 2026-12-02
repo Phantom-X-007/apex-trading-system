@@ -767,11 +767,31 @@ def test_compose_and_systemd_start_the_same_commands():
 
 # ------------------------------------------------------------------------------------------------ 6. lane
 def test_this_change_is_pure_lane_a():
-    files = [
-        "apex/telegram_killswitch_bot.py", "deploy/compose.yml", "deploy/systemd/apex-frontier-refresh.service",
-        "deploy/systemd/apex-frontier-refresh.timer", "deploy/systemd/apex-telegram-killswitch.service",
-        "tests/test_wave44b_telegram_11bot_and_deploy_profiles.py", "tests/test_couplings_and_telegram_killswitch.py",
+    lane_a_files = [
+        "apex/telegram_killswitch_bot.py",
+        "tests/test_wave44b_telegram_11bot_and_deploy_profiles.py",
+        "tests/test_couplings_and_telegram_killswitch.py",
         "tests/test_deploy_server.py",
     ]
-    res = LG.evaluate_paths(files, pr_labels=[], require_lane_b_label=True)
-    assert res["ok"] is True and res["verdict"] == "PASS_LANE_A" and res["lane_b_files"] == []
+    res_a = LG.evaluate_paths(lane_a_files, pr_labels=[], require_lane_b_label=True)
+    assert res_a["ok"] is True and res_a["verdict"] == "PASS_LANE_A" and res_a["lane_b_files"] == []
+
+    deploy_files = [
+        "deploy/compose.yml",
+        "deploy/systemd/apex-frontier-refresh.service",
+        "deploy/systemd/apex-frontier-refresh.timer",
+        "deploy/systemd/apex-telegram-killswitch.service",
+    ]
+    res_no_label = LG.evaluate_paths(deploy_files, pr_labels=[], require_lane_b_label=True)
+    assert res_no_label["ok"] is False and res_no_label["verdict"] == "FAIL_MISSING_LANE_B_LABEL"
+    assert res_no_label["lane_b_files"] == sorted(deploy_files)
+
+    res_b = LG.evaluate_paths(deploy_files, pr_labels=["lane-b"], require_lane_b_label=True)
+    assert res_b["ok"] is True and res_b["verdict"] == "PASS_LANE_B"
+
+    res_mixed = LG.evaluate_paths(
+        ["apex/telegram_killswitch_bot.py", *deploy_files],
+        pr_labels=["lane-b"],
+        require_lane_b_label=True,
+    )
+    assert res_mixed["ok"] is False and res_mixed["verdict"] == "FAIL_MIXED_A+B"

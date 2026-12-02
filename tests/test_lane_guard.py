@@ -1,6 +1,7 @@
 """Unit tests for the mechanical Two-Lane CI path guard (`scripts/check_lane_guard.py`)."""
 from __future__ import annotations
 
+import ast
 import json
 import shutil
 import subprocess
@@ -220,13 +221,37 @@ def test_rename_and_non_ascii_paths_cannot_hide_lane_b(tmp_path: Path):
     assert any(p.startswith(".github/workflows/") for p in working["lane_b_files"]), working
 
 
+def _split_codeowners_line(line: str) -> list[str]:
+    """Split a CODEOWNERS rule on unescaped whitespace, preserving `\\ ` inside patterns."""
+    tokens: list[str] = []
+    cur: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n and line[i + 1] == " ":
+            cur.append("\\ ")
+            i += 2
+        elif ch.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+            i += 1
+        else:
+            cur.append(ch)
+            i += 1
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
 def _codeowners_rules() -> list[tuple[str, list[str]]]:
     rules = []
     for raw in CODEOWNERS.read_text(encoding="utf-8").splitlines():
         line = raw.split("#", 1)[0].strip()
         if line:
-            pattern, *owners = line.split()
-            rules.append((pattern, owners))
+            pattern, *owners = _split_codeowners_line(line)
+            rules.append((pattern.replace(r"\ ", " "), owners))
     return rules
 
 
@@ -245,8 +270,105 @@ def test_codeowners_covers_every_lane_b_path():
     assert rules, "CODEOWNERS has no rules"
     for pattern, owners in rules:
         # Keep the coverage proof exact: only anchored literal paths, each with an owner.
-        assert pattern.startswith("/") and not any(c in pattern for c in "*?[!"), f"unsupported CODEOWNERS pattern {pattern}"
+        assert pattern.startswith("/") and not any(c in pattern for c in "*?[!\\"), f"unsupported CODEOWNERS pattern {pattern}"
         assert owners and all(o.startswith("@") for o in owners), f"CODEOWNERS rule without owner: {pattern}"
     probes = sorted(LG.LANE_B_EXACT) + [prefix + "codeowners_probe/new_file.py" for prefix in LG.LANE_B_PREFIXES]
     uncovered = [p for p in probes if not _codeowners_last_match(rules, p)]
     assert uncovered == [], f"Lane B paths not covered by .github/CODEOWNERS: {uncovered}"
+    assert _codeowners_last_match(rules, "APEX Mainnet.bat") is not None
+    assert _codeowners_last_match(rules, "deploy/systemd/apex-mev-fleet.service") is not None
+
+
+def test_w57_promoted_deploy_risk_and_conftest_paths_are_lane_b():
+    promoted = (
+        "apex/desk/risk.py",
+        "deploy/mainnet_start.py",
+        "deploy/compose.yml",
+        "deploy/Dockerfile",
+        ".dockerignore",
+        "deploy/caddy_apex_terminal.Caddyfile",
+        "APEX Mainnet.bat",
+        "deploy/systemd/apex-mev-fleet.service",
+        "tests/conftest.py",
+    )
+    for path in promoted:
+        assert LG.is_lane_b(path) is True, path
+        assert LG.is_neutral(path) is False, path
+        assert LG.is_lane_a_code(path) is False, path
+
+        no_label = LG.evaluate_paths([path], pr_labels=[], require_lane_b_label=True)
+        assert no_label["ok"] is False and no_label["verdict"] == "FAIL_MISSING_LANE_B_LABEL", (path, no_label)
+
+        with_label = LG.evaluate_paths([path], pr_labels=["lane-b"], require_lane_b_label=True)
+        assert with_label["ok"] is True and with_label["verdict"] == "PASS_LANE_B", (path, with_label)
+
+        mixed = LG.evaluate_paths([path, "apex/app/static/v2/app.js"], pr_labels=["lane-b"], require_lane_b_label=True)
+        assert mixed["ok"] is False and mixed["verdict"] == "FAIL_MIXED_A+B", (path, mixed)
+
+    # Offline fleet supervisor stays Lane A; ordinary test modules stay neutral.
+    assert LG.is_lane_b("deploy/fleet_supervisor.mjs") is False
+    assert LG.is_neutral("deploy/fleet_supervisor.mjs") is False
+    assert LG.is_lane_a_code("deploy/fleet_supervisor.mjs") is True
+
+    assert LG.is_lane_b("tests/test_mainnet.py") is False
+    assert LG.is_neutral("tests/test_mainnet.py") is True
+    assert LG.is_lane_a_code("tests/test_mainnet.py") is False
+
+
+def _resolve_apex_module_path(mod_name: str) -> str | None:
+    parts = [p for p in mod_name.split(".") if p]
+    if not parts or parts[0] != "apex":
+        return None
+    py_path = ROOT.joinpath(*parts).with_suffix(".py")
+    if py_path.is_file():
+        return py_path.relative_to(ROOT).as_posix()
+    pkg_init = ROOT.joinpath(*parts, "__init__.py")
+    if pkg_init.is_file():
+        return pkg_init.relative_to(ROOT).as_posix()
+    return None
+
+
+def _direct_apex_imports(rel_path: str) -> set[str]:
+    tree = ast.parse((ROOT / rel_path).read_text(encoding="utf-8"), filename=rel_path)
+    pkg = rel_path[:-3].split("/")[:-1]
+    found: set[str] = set()
+
+    def add(mod_name: str) -> None:
+        resolved = _resolve_apex_module_path(mod_name)
+        if resolved is not None:
+            found.add(resolved)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("apex"):
+                    add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level and node.level > 0:
+                base = pkg[: max(0, len(pkg) - node.level + 1)]
+                mod = ".".join(base + ([node.module] if node.module else []))
+            else:
+                mod = node.module or ""
+            if mod.startswith("apex"):
+                add(mod)
+                for alias in node.names:
+                    add(f"{mod}.{alias.name}")
+    return found
+
+
+def test_live_core_desk_and_risk_imports_are_all_lane_b():
+    """ci-hygiene-01: direct apex/desk/*.py (excl. __init__.py) and apex/risk*.py imports from live core must be Lane B."""
+    sources = (
+        "apex/live/hl_core_exec.py",
+        "apex/live/mainnet.py",
+        "apex/desk/execution.py",
+    )
+    checked: set[str] = set()
+    for src in sources:
+        for mod in sorted(_direct_apex_imports(src)):
+            is_desk_mod = mod.startswith("apex/desk/") and mod != "apex/desk/__init__.py"
+            is_risk_mod = mod.startswith("apex/risk") and mod.endswith(".py")
+            if is_desk_mod or is_risk_mod:
+                checked.add(mod)
+                assert LG.is_lane_b(mod), f"{src} directly imports {mod}, which must be Lane B"
+    assert {"apex/desk/execution.py", "apex/desk/risk.py", "apex/risk_guardrails.py"} <= checked

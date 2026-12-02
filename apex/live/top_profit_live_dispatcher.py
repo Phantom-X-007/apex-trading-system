@@ -376,7 +376,7 @@ _ACTIVE_ROWS: Tuple[str, ...] = (
     "alpha.frama_regime|TREND|HL", "alpha.intraday_breadth_engine|TREND|HL",
     "alpha.liquidation_cascade_rebound|LIQUIDATION_ORACLE|HL", "alpha.lst_peg_yield_arb|FLOW_DISTRESS|DEFI", "alpha.smc|TREND|HL",
     "alpha.trend_vt|TREND|HL", "carry_exec.engine|CARRY|CEX",
-    "carry_exec.ws_book_cache|CARRY|CEX", "ground_truth.g1_g3_public_recorders|GROUND_TRUTH|HL",
+    "ground_truth.g1_g3_public_recorders|GROUND_TRUTH|HL",
     "ground_truth.thermal_and_onchain|GROUND_TRUTH|HL", "liq_desk.cascade_and_radar|LIQUIDATION_ORACLE|HL",
     "liq_desk.o1_liquidator_shadow|LIQUIDATION_ORACLE|MEV", "liq_desk.o2_o4_cascade_and_radar|LIQUIDATION_ORACLE|HL",
     "liq_desk.o3_oracle_lag_analyzer|LIQUIDATION_ORACLE|MEV", "meme_desk.copy_grad_rot|MEME|MEV", "meme_desk.deployer_graph|MEME|MEV",

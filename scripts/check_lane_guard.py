@@ -40,6 +40,7 @@ LANE_B_EXACT: frozenset[str] = frozenset({
     "apex/live/dynamic.py",
     "apex/live/restart_on_boot.py",
     "apex/desk/execution.py",
+    "apex/desk/risk.py",               # imported directly by hl_core_exec.py, mainnet.py & desk/execution.py
     "apex/ratelimit.py",
     "apex/risk_guardrails.py",
     "apex/fsutil.py",
@@ -64,8 +65,16 @@ LANE_B_EXACT: frozenset[str] = frozenset({
     "scripts/keepalive.ps1",
     "scripts/install_all_tasks.ps1",
     "apex/research_jobs.py",
-    # The lane guard and the tests that ARE the gates cannot be weakened in a Lane A PR
+    # Production/mainnet deployment artifacts & desktop launcher
+    "deploy/mainnet_start.py",
+    "deploy/compose.yml",
+    "deploy/Dockerfile",
+    ".dockerignore",
+    "deploy/caddy_apex_terminal.Caddyfile",
+    "APEX Mainnet.bat",
+    # The lane guard, global pytest hooks, and the tests that ARE the gates cannot be weakened in a Lane A PR
     "scripts/check_lane_guard.py",
+    "tests/conftest.py",
     "tests/test_lane_guard.py",
     "tests/test_live_reachability.py",
     "tests/test_runner_names.py",
@@ -79,6 +88,7 @@ LANE_B_PREFIXES: tuple[str, ...] = (
     ".github/",        # workflows, actions, CODEOWNERS, dependabot, ...
     "mev_bot/",
     "contracts/",
+    "deploy/systemd/", # production systemd service/timer units
 )
 
 NEUTRAL_PREFIXES: tuple[str, ...] = (
