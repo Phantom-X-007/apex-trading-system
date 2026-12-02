@@ -2224,3 +2224,716 @@ def apply_wave33_infra_overlay(
             "bypassed_vetoes": bypassed_vetoes,
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave 52-5: Fail-Closed Rust-Kernel Fast-Path (apex_core / core_bridge) +
+#            Startup Self-Parity Canary + Exact Python Fallback +
+#            Native Wave 33 Interoperability Metadata & Causal prefix_sha256 Proof
+# ---------------------------------------------------------------------------
+WAVE33_OVERLAY_MODULE: str = "rough_vol_variance_arb"
+WAVE33_OVERLAY_SCHEMA: str = "apex.wave33.rough_vol_variance_arb.v1"
+WAVE33_OVERLAY_EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+WAVE33_OVERLAY_LIVE_ORDER_CAPABLE: bool = False
+RUST_KERNELS: Tuple[str, ...] = ("hl_alo", "jito_ev")
+
+_RV_I64_MAX: int = (1 << 63) - 1
+_RV_I128_MIN: int = -(1 << 127)
+_RV_I128_MAX: int = (1 << 127) - 1
+_RV_MAX_SIG_FIGS: int = 36
+_RV_MAX_PRICE_DECIMALS: int = 8
+_RV_I64_DIGITS: int = 19
+
+_RV_BOUND_RUST_BRIDGE: List[Any] = [None]
+_RV_RUST_PARITY_CACHE: Dict[int, Tuple[Any, bool, str]] = {}
+
+_RV_SHA256_K: Tuple[int, ...] = (
+    0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+    0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+    0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+    0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+    0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+    0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+    0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+    0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
+)
+
+
+def _rv_pure_sha256_hex(data: bytes) -> str:
+    """Pure-Python FIPS 180-4 SHA-256 (bit-exact with hashlib.sha256, zero extra imports)."""
+    mask = 0xFFFFFFFF
+    h0, h1, h2, h3 = 0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A
+    h4, h5, h6, h7 = 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+    bit_len = len(data) * 8
+    msg = bytearray(data)
+    msg.append(0x80)
+    while (len(msg) % 64) != 56:
+        msg.append(0)
+    msg.extend(bit_len.to_bytes(8, "big"))
+    for offset in range(0, len(msg), 64):
+        w = [int.from_bytes(msg[offset + 4 * i : offset + 4 * (i + 1)], "big") for i in range(16)]
+        for i in range(16, 64):
+            x0 = w[i - 15]
+            s0 = ((x0 >> 7) | ((x0 << 25) & mask)) ^ ((x0 >> 18) | ((x0 << 14) & mask)) ^ (x0 >> 3)
+            x1 = w[i - 2]
+            s1 = ((x1 >> 17) | ((x1 << 15) & mask)) ^ ((x1 >> 19) | ((x1 << 13) & mask)) ^ (x1 >> 10)
+            w.append((w[i - 16] + s0 + w[i - 7] + s1) & mask)
+        a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
+        for i in range(64):
+            s1 = ((e >> 6) | ((e << 26) & mask)) ^ ((e >> 11) | ((e << 21) & mask)) ^ ((e >> 25) | ((e << 7) & mask))
+            ch = (e & f) ^ ((~e & mask) & g)
+            t1 = (h + s1 + ch + _RV_SHA256_K[i] + w[i]) & mask
+            s0 = ((a >> 2) | ((a << 30) & mask)) ^ ((a >> 13) | ((a << 19) & mask)) ^ ((a >> 22) | ((a << 10) & mask))
+            maj = (a & b) ^ (a & c) ^ (b & c)
+            t2 = (s0 + maj) & mask
+            h, g, f, e = g, f, e, (d + t1) & mask
+            d, c, b, a = c, b, a, (t1 + t2) & mask
+        h0, h1, h2, h3 = (h0 + a) & mask, (h1 + b) & mask, (h2 + c) & mask, (h3 + d) & mask
+        h4, h5, h6, h7 = (h4 + e) & mask, (h5 + f) & mask, (h6 + g) & mask, (h7 + h) & mask
+    return f"{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}{h5:08x}{h6:08x}{h7:08x}"
+
+
+def _rv_canonical_str(obj: Any) -> str:
+    if obj is None:
+        return "null"
+    if isinstance(obj, bool):
+        return "true" if obj else "false"
+    if isinstance(obj, (int, np.integer)):
+        return str(int(obj))
+    if isinstance(obj, (float, np.floating)):
+        fv = float(obj)
+        if not math.isfinite(fv):
+            raise ValueError(f"Non-finite float in canonical encoding: {fv!r}")
+        return repr(0.0 if fv == 0.0 else fv)
+    if isinstance(obj, str):
+        return repr(obj)
+    if isinstance(obj, Mapping):
+        items = ",".join(f"{repr(str(k))}:{_rv_canonical_str(obj[k])}" for k in sorted(obj, key=str))
+        return "{" + items + "}"
+    if isinstance(obj, (list, tuple)):
+        return "[" + ",".join(_rv_canonical_str(v) for v in obj) + "]"
+    return repr(str(obj))
+
+
+def _rv_py_pairwise_sum(values: Sequence[float]) -> float:
+    """Bit-for-bit Python twin of rust/apex-core/src/pynum.rs::pairwise_sum."""
+    n = len(values)
+    if n < 8:
+        res = 0.0
+        for x in values:
+            res += x
+        return res
+    if n <= 128:
+        r0, r1, r2, r3, r4, r5, r6, r7 = (
+            values[0], values[1], values[2], values[3],
+            values[4], values[5], values[6], values[7],
+        )
+        limit = n - (n % 8)
+        i = 8
+        while i < limit:
+            r0 += values[i]
+            r1 += values[i + 1]
+            r2 += values[i + 2]
+            r3 += values[i + 3]
+            r4 += values[i + 4]
+            r5 += values[i + 5]
+            r6 += values[i + 6]
+            r7 += values[i + 7]
+            i += 8
+        res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
+        while i < n:
+            res += values[i]
+            i += 1
+        return res
+    n2 = n // 2
+    n2 -= n2 % 8
+    return _rv_py_pairwise_sum(values[:n2]) + _rv_py_pairwise_sum(values[n2:])
+
+
+def _rv_parse_scaled_int(value: Any, name: str, decimals: int, *, allow_negative: bool = False) -> int:
+    if isinstance(value, bool) or value is None or isinstance(value, (float, np.floating)):
+        raise ValueError(f"{name} must be exact Decimal, int, or decimal string")
+    cls = type(value)
+    if isinstance(value, (int, np.integer)):
+        s = str(int(value))
+    elif (cls.__module__, cls.__name__) == ("decimal", "Decimal"):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite")
+        s = format(value, "f")
+    elif isinstance(value, str):
+        s = value.strip()
+    else:
+        raise ValueError(f"{name} has unsupported exact numeric type {cls.__name__}")
+    if not s:
+        raise ValueError(f"{name} is empty")
+    neg = False
+    if s[0] in "+-":
+        neg = s[0] == "-"
+        s = s[1:]
+    if not s:
+        raise ValueError(f"{name} is invalid decimal text")
+    exp = 0
+    if "e" in s or "E" in s:
+        idx = s.lower().find("e")
+        mant, exp_s = s[:idx], s[idx + 1 :]
+        exp = int(exp_s)
+    else:
+        mant = s
+    if mant.count(".") > 1:
+        raise ValueError(f"{name} has multiple decimal points")
+    int_p, frac_p = mant.split(".", 1) if "." in mant else (mant, "")
+    digits = int_p + frac_p
+    if not digits or not digits.isdigit():
+        raise ValueError(f"{name} is not valid decimal text")
+    shift = decimals + exp - len(frac_p)
+    raw = int(digits)
+    if shift >= 0:
+        scaled = raw * (10**shift)
+    else:
+        denom = 10 ** (-shift)
+        if raw % denom != 0:
+            raise ValueError(f"{name} has more than {decimals} fractional decimals")
+        scaled = raw // denom
+    out = -scaled if neg else scaled
+    if not allow_negative and out < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return out
+
+
+def _rv_format_scaled_int(units: int, decimals: int) -> str:
+    neg = units < 0
+    mag = abs(units)
+    scale = 10**decimals
+    whole, frac = divmod(mag, scale)
+    prefix = "-" if (neg and mag != 0) else ""
+    if frac == 0:
+        return f"{prefix}{whole}"
+    return f"{prefix}{whole}.{frac:0{decimals}d}".rstrip("0")
+
+
+def _rv_py_jito_ev(gross: int, c1: int, c2: int, c3: int, floor: int) -> Tuple[bool, int]:
+    """Exact i128 Python twin of apex_core.eval_jito_ev_lamports."""
+    for v in (gross, c1, c2, c3, floor):
+        if isinstance(v, bool) or not isinstance(v, int) or v < _RV_I128_MIN or v > _RV_I128_MAX:
+            return False, _RV_I128_MIN
+    if min(c1, c2, c3, floor) < 0:
+        return False, _RV_I128_MIN
+    net = gross - c1 - c2 - c3
+    if net <= _RV_I128_MIN:
+        return False, _RV_I128_MIN
+    return net > floor, net
+
+
+def _rv_py_hl_alo_maker_price(
+    best_bid: Any,
+    best_ask: Any,
+    is_buy: bool,
+    tick: Any,
+    sig_figs: int,
+    max_decimals: int,
+) -> str:
+    """Bit-for-bit Python twin of apex_core.hl_alo_maker_price_str."""
+    if not isinstance(is_buy, bool):
+        raise ValueError("is_buy must be bool")
+    if isinstance(sig_figs, bool) or not isinstance(sig_figs, int) or not (1 <= sig_figs <= _RV_MAX_SIG_FIGS):
+        raise ValueError(f"sig_figs must be int in 1..{_RV_MAX_SIG_FIGS}")
+    if (
+        isinstance(max_decimals, bool)
+        or not isinstance(max_decimals, int)
+        or not (0 <= max_decimals <= _RV_MAX_PRICE_DECIMALS)
+    ):
+        raise ValueError(f"max_decimals must be int in 0..{_RV_MAX_PRICE_DECIMALS}")
+    bid = _rv_parse_scaled_int(best_bid, "best_bid", _RV_MAX_PRICE_DECIMALS)
+    ask = _rv_parse_scaled_int(best_ask, "best_ask", _RV_MAX_PRICE_DECIMALS)
+    step_tick = _rv_parse_scaled_int(tick, "tick", _RV_MAX_PRICE_DECIMALS)
+    if min(bid, ask, step_tick) <= 0 or max(bid, ask, step_tick) > _RV_I64_MAX:
+        raise ValueError("prices and tick must be positive within i64 price bounds")
+    if ask <= bid:
+        raise ValueError("best_ask must be strictly greater than best_bid")
+    decimals_step = 10 ** (_RV_MAX_PRICE_DECIMALS - max_decimals)
+
+    def _class_step(digits: int) -> int:
+        fig_step = 10 ** min(max(digits - sig_figs, 0), _RV_MAX_PRICE_DECIMALS)
+        return math.lcm(step_tick, max(decimals_step, fig_step))
+
+    snapped: Optional[int] = None
+    if is_buy:
+        for digits in range(len(str(bid)), 0, -1):
+            top = min(bid, 10**digits - 1)
+            q = top - (top % _class_step(digits))
+            if q >= 10 ** (digits - 1):
+                snapped = q
+                break
+        if snapped is None:
+            raise ValueError("snapped price must be positive")
+    else:
+        for digits in range(len(str(ask)), _RV_I64_DIGITS + 1):
+            bottom = max(ask, 10 ** (digits - 1))
+            st = _class_step(digits)
+            q = bottom + ((-bottom) % st)
+            if q < 10**digits:
+                if q > _RV_I64_MAX:
+                    raise ValueError("snapped price out of range")
+                snapped = q
+                break
+        if snapped is None:
+            raise ValueError("snapped price out of range")
+    return _rv_format_scaled_int(snapped, _RV_MAX_PRICE_DECIMALS)
+
+
+def _rv_extract_rust_handles(bridge: Any) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Inspect a bound apex.core_bridge object; return compiled Rust callables or reason."""
+    if bridge is None:
+        return None, "python: rust bridge not bound (call bind_rust_kernel_bridge(core_bridge))"
+    try:
+        avail_fn = getattr(bridge, "available", None)
+        if not callable(avail_fn) or not avail_fn():
+            return None, "python: apex_core not built or switched off (APEX_RUST_CORE=0)"
+        core = getattr(bridge, "_core", None)
+        speed_route = getattr(bridge, "_speed_route", None)
+        if core is None or not callable(speed_route):
+            return None, "python: bridge missing required apex_core routing interface"
+        hl_alo_fn, hl_why = speed_route("hl_alo")
+        if hl_alo_fn is None:
+            return None, f"python: hl_alo route inactive ({hl_why})"
+        jito_ev_fn, jito_why = speed_route("jito_ev")
+        if jito_ev_fn is None:
+            return None, f"python: jito_ev route inactive ({jito_why})"
+        pw_sum_fn = getattr(core, "pairwise_sum", None)
+        if not callable(pw_sum_fn):
+            return None, "python: apex_core.pairwise_sum missing"
+        ver_fn = getattr(bridge, "version", None)
+        ver = ver_fn() if callable(ver_fn) else None
+        return {
+            "core": core,
+            "pairwise_sum": pw_sum_fn,
+            "hl_alo": hl_alo_fn,
+            "jito_ev": jito_ev_fn,
+            "rust_version": ver,
+        }, "rust"
+    except Exception as exc:
+        return None, f"python: rust bridge inspection error ({type(exc).__name__})"
+
+
+def verify_rust_kernel_parity(bridge: Any) -> Dict[str, Any]:
+    """Run deterministic 0-tolerance startup self-parity canary across rough_vol_variance_arb Rust kernels."""
+    handles, why = _rv_extract_rust_handles(bridge)
+    if handles is None:
+        return {
+            "parity_verified": False,
+            "rust_kernel_used": False,
+            "engine": "python",
+            "kernels": list(RUST_KERNELS),
+            "reason": why,
+            "vectors_checked": 0,
+        }
+    vectors_checked = 0
+    try:
+        pw_vectors = (
+            [],
+            [0.36],
+            [abs(math.sin(i * 0.41)) ** 1.5 for i in range(7)],
+            [abs(math.log(0.5 + 0.05 * math.sin(i * 0.3))) ** 2.0 for i in range(64)],
+            [abs(math.cos(i * 0.17)) ** 1.5 + 0.01 for i in range(192)],
+        )
+        for vec in pw_vectors:
+            buf = np.ascontiguousarray(np.asarray(vec, dtype=np.float64), dtype="<f8").tobytes()
+            got = float(handles["pairwise_sum"](buf))
+            exp = _rv_py_pairwise_sum(vec)
+            vectors_checked += 1
+            if got != exp:
+                return {
+                    "parity_verified": False,
+                    "rust_kernel_used": False,
+                    "engine": "python",
+                    "kernels": list(RUST_KERNELS),
+                    "reason": "python: parity canary mismatch on pairwise_sum",
+                    "vectors_checked": vectors_checked,
+                }
+
+        alo_vectors = (
+            ("0.0125", "0.0135", True, "0.0005", 5, 4),
+            ("0.0125", "0.0135", False, "0.0005", 5, 4),
+            ("1280.25", "1284.75", True, "0.25", 5, 2),
+            ("1280.25", "1284.75", False, "0.25", 5, 2),
+        )
+        for bid_s, ask_s, is_buy, tick_s, sig_f, max_d in alo_vectors:
+            got_s = str(handles["hl_alo"](bid_s, ask_s, is_buy, tick_s, sig_f, max_d))
+            exp_s = _rv_py_hl_alo_maker_price(bid_s, ask_s, is_buy, tick_s, sig_f, max_d)
+            vectors_checked += 1
+            if got_s != exp_s:
+                return {
+                    "parity_verified": False,
+                    "rust_kernel_used": False,
+                    "engine": "python",
+                    "kernels": list(RUST_KERNELS),
+                    "reason": "python: parity canary mismatch on hl_alo",
+                    "vectors_checked": vectors_checked,
+                }
+
+        ev_vectors = (
+            (45_000_000, 12_000_000, 8_000_000, 3_000_000, 0),
+            (23_000_000, 12_000_000, 8_000_000, 3_000_000, 0),
+            (20_000_000, 12_000_000, 8_000_000, 3_000_000, 0),
+        )
+        for gross, c1, c2, c3, floor in ev_vectors:
+            got_p, got_n = handles["jito_ev"](gross, c1, c2, c3, floor)
+            exp_p, exp_n = _rv_py_jito_ev(gross, c1, c2, c3, floor)
+            vectors_checked += 1
+            if (bool(got_p), int(got_n)) != (exp_p, exp_n):
+                return {
+                    "parity_verified": False,
+                    "rust_kernel_used": False,
+                    "engine": "python",
+                    "kernels": list(RUST_KERNELS),
+                    "reason": "python: parity canary mismatch on jito_ev",
+                    "vectors_checked": vectors_checked,
+                }
+    except Exception as exc:
+        return {
+            "parity_verified": False,
+            "rust_kernel_used": False,
+            "engine": "python",
+            "kernels": list(RUST_KERNELS),
+            "reason": f"python: parity canary exception ({type(exc).__name__})",
+            "vectors_checked": vectors_checked,
+        }
+
+    return {
+        "parity_verified": True,
+        "rust_kernel_used": True,
+        "engine": "rust",
+        "rust_version": handles["rust_version"],
+        "kernels": list(RUST_KERNELS),
+        "reason": "rust",
+        "vectors_checked": vectors_checked,
+    }
+
+
+def _rv_resolve_active_rust(
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    if not isinstance(use_rust, bool):
+        raise ValueError(f"use_rust must be bool, got {type(use_rust).__name__}")
+    if not use_rust:
+        return None, "python: exact fallback forced (use_rust=False)"
+    bridge = rust_bridge if rust_bridge is not None else _RV_BOUND_RUST_BRIDGE[0]
+    handles, why = _rv_extract_rust_handles(bridge)
+    if handles is None:
+        return None, why
+    core = handles["core"]
+    cached = _RV_RUST_PARITY_CACHE.get(id(core))
+    if cached is not None and cached[0] is core:
+        ok, reason = cached[1], cached[2]
+    else:
+        report = verify_rust_kernel_parity(bridge)
+        ok = bool(report["parity_verified"])
+        reason = str(report["reason"])
+        _RV_RUST_PARITY_CACHE[id(core)] = (core, ok, reason)
+    if not ok:
+        return None, reason
+    return handles, "rust"
+
+
+def bind_rust_kernel_bridge(bridge: Any) -> Dict[str, Any]:
+    """Bind apex.core_bridge and execute mandatory startup self-parity check (fail-closed)."""
+    if bridge is None:
+        _RV_BOUND_RUST_BRIDGE[0] = None
+        return rust_kernel_status()
+    report = verify_rust_kernel_parity(bridge)
+    core = getattr(bridge, "_core", None)
+    if core is not None:
+        _RV_RUST_PARITY_CACHE[id(core)] = (core, bool(report["parity_verified"]), str(report["reason"]))
+    if report["parity_verified"]:
+        _RV_BOUND_RUST_BRIDGE[0] = bridge
+    else:
+        _RV_BOUND_RUST_BRIDGE[0] = None
+    return report
+
+
+def unbind_rust_kernel_bridge() -> Dict[str, Any]:
+    """Clear bound Rust bridge and parity cache (restoring exact Python fallback)."""
+    _RV_BOUND_RUST_BRIDGE[0] = None
+    _RV_RUST_PARITY_CACHE.clear()
+    return rust_kernel_status()
+
+
+def rust_kernel_status(rust_bridge: Any = None) -> Dict[str, Any]:
+    """Report current rough_vol_variance_arb Rust-kernel fast-path availability and parity status."""
+    handles, reason = _rv_resolve_active_rust(rust_bridge=rust_bridge, use_rust=True)
+    used = handles is not None
+    return {
+        "module": WAVE33_OVERLAY_MODULE,
+        "engine": "rust" if used else "python",
+        "rust_kernel_used": used,
+        "rust_version": handles["rust_version"] if used else None,
+        "kernels": list(RUST_KERNELS),
+        "reason": reason,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+
+
+def fast_realized_variance_and_rough_vol_scaling(
+    rv_series: Sequence[float] | np.ndarray,
+    *,
+    lags: Sequence[int] = (1, 2, 4, 8),
+    q_orders: Sequence[float] = (1.0, 2.0),
+    front_tte_yr: float = 7.0 / DAYS_PER_YEAR,
+    back_tte_yr: float = 30.0 / DAYS_PER_YEAR,
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+) -> Dict[str, Any]:
+    """Rust-accelerated realized-variance & multi-lag rough-volatility Hurst/skew scaling kernel.
+
+    Uses compiled ``apex_core.pairwise_sum`` with a bit-for-bit (0-tolerance) Python fallback.
+    """
+    arr = np.asarray(rv_series, dtype=np.float64)
+    if arr.ndim != 1 or arr.size < 4 or not np.all(np.isfinite(arr)) or not np.all(arr > 0.0):
+        raise ValueError("rv_series must be a 1D sequence of >= 4 strictly positive finite vols")
+    ftte = _require_positive(front_tte_yr, "front_tte_yr")
+    btte = _require_positive(back_tte_yr, "back_tte_yr")
+    lag_list = sorted({int(lg) for lg in lags if isinstance(lg, (int, np.integer)) and not isinstance(lg, bool) and int(lg) >= 1 and int(lg) < arr.size})
+    q_list = [_require_positive(q, "q_order") for q in q_orders]
+    if len(lag_list) < 2 or not q_list:
+        raise ValueError("Need at least 2 valid lags (< len(rv_series)) and >= 1 positive q_order")
+
+    handles, reason = _rv_resolve_active_rust(rust_bridge=rust_bridge, use_rust=use_rust)
+    used_rust = False
+
+    def _sum(seq: Sequence[float]) -> float:
+        nonlocal used_rust
+        if handles is not None:
+            try:
+                buf = np.ascontiguousarray(np.asarray(seq, dtype=np.float64), dtype="<f8").tobytes()
+                val = float(handles["pairwise_sum"](buf))
+                used_rust = True
+                return val
+            except Exception:
+                pass
+        return _rv_py_pairwise_sum(seq)
+
+    rv_vals = arr.tolist()
+    rv_sq = [v * v for v in rv_vals]
+    mean_realized_var = _sum(rv_sq) / float(len(rv_sq))
+    mean_realized_vol = math.sqrt(max(0.0, mean_realized_var))
+    log_rv = [math.log(v) for v in rv_vals]
+    n_obs = len(log_rv)
+
+    log_lags = [math.log(float(lg)) for lg in lag_list]
+    mean_x = _sum(log_lags) / float(len(log_lags))
+    denom_x = _sum([(x - mean_x) * (x - mean_x) for x in log_lags])
+    if denom_x <= 1.0e-15:
+        raise ValueError("Degenerate lag grid for Hurst regression")
+
+    h_by_q: Dict[str, float] = {}
+    h_vals: List[float] = []
+    for q in q_list:
+        log_mq: List[float] = []
+        valid_q = True
+        for lg in lag_list:
+            diffs_q = [abs(log_rv[i] - log_rv[i - lg]) ** q for i in range(lg, n_obs)]
+            mq = _sum(diffs_q) / float(len(diffs_q))
+            if mq <= 1.0e-30:
+                valid_q = False
+                break
+            log_mq.append(math.log(mq))
+        if not valid_q:
+            continue
+        mean_y = _sum(log_mq) / float(len(log_mq))
+        cov_xy = _sum([(log_lags[j] - mean_x) * (log_mq[j] - mean_y) for j in range(len(lag_list))])
+        slope_q = cov_xy / denom_x
+        h_q = max(0.01, min(0.99, slope_q / q))
+        h_by_q[f"q={q:g}"] = h_q
+        h_vals.append(h_q)
+
+    hurst_h = (_sum(h_vals) / float(len(h_vals))) if h_vals else 0.5
+    if hurst_h < 0.35:
+        regime = "ROUGH"
+    elif hurst_h <= 0.65:
+        regime = "BROWNIAN"
+    else:
+        regime = "PERSISTENT"
+
+    skew_power_exponent = hurst_h - 0.5
+    calendar_skew_hedge_ratio = (ftte / btte) ** skew_power_exponent
+
+    return _to_json_safe(
+        {
+            "module": WAVE33_OVERLAY_MODULE,
+            "schema": WAVE33_OVERLAY_SCHEMA,
+            "engine": "rust" if used_rust else "python",
+            "rust_kernel_used": used_rust,
+            "rust_kernels_invoked": ["pairwise_sum"] if used_rust else [],
+            "engine_reason": "rust" if used_rust else reason,
+            "n_obs": n_obs,
+            "mean_realized_var": mean_realized_var,
+            "mean_realized_vol": mean_realized_vol,
+            "hurst_h": hurst_h,
+            "hurst_by_q": h_by_q,
+            "regime": regime,
+            "skew_power_exponent": skew_power_exponent,
+            "calendar_skew_hedge_ratio": calendar_skew_hedge_ratio,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+        }
+    )
+
+
+def fast_variance_swap_ev_and_tick_gate(
+    *,
+    best_bid: Any,
+    best_ask: Any,
+    is_buy: bool,
+    tick: Any,
+    gross_var_edge_bp: Any,
+    replication_spread_bp: Any,
+    wing_cap_cost_bp: Any,
+    fee_drag_bp: Any,
+    min_net_edge_bp: Any = "0",
+    sig_figs: int = 5,
+    max_decimals: int = 6,
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+) -> Dict[str, Any]:
+    """Snap passive variance-strip quote via Rust ``hl_alo`` and gate net EV via Rust ``jito_ev``."""
+    bid_u = _rv_parse_scaled_int(best_bid, "best_bid", _RV_MAX_PRICE_DECIMALS)
+    ask_u = _rv_parse_scaled_int(best_ask, "best_ask", _RV_MAX_PRICE_DECIMALS)
+    tick_u = _rv_parse_scaled_int(tick, "tick", _RV_MAX_PRICE_DECIMALS)
+    bid_s = _rv_format_scaled_int(bid_u, _RV_MAX_PRICE_DECIMALS)
+    ask_s = _rv_format_scaled_int(ask_u, _RV_MAX_PRICE_DECIMALS)
+    tick_s = _rv_format_scaled_int(tick_u, _RV_MAX_PRICE_DECIMALS)
+
+    gross_u = _rv_parse_scaled_int(gross_var_edge_bp, "gross_var_edge_bp", 6, allow_negative=True)
+    rep_u = _rv_parse_scaled_int(replication_spread_bp, "replication_spread_bp", 6, allow_negative=False)
+    wing_u = _rv_parse_scaled_int(wing_cap_cost_bp, "wing_cap_cost_bp", 6, allow_negative=False)
+    fee_u = _rv_parse_scaled_int(fee_drag_bp, "fee_drag_bp", 6, allow_negative=False)
+    floor_u = _rv_parse_scaled_int(min_net_edge_bp, "min_net_edge_bp", 6, allow_negative=False)
+
+    handles, reason = _rv_resolve_active_rust(rust_bridge=rust_bridge, use_rust=use_rust)
+    invoked: List[str] = []
+
+    passive_price: Optional[str] = None
+    if handles is not None:
+        try:
+            passive_price = str(handles["hl_alo"](bid_s, ask_s, bool(is_buy), tick_s, int(sig_figs), int(max_decimals)))
+            invoked.append("hl_alo")
+        except Exception:
+            passive_price = None
+    if passive_price is None:
+        passive_price = _rv_py_hl_alo_maker_price(bid_s, ask_s, bool(is_buy), tick_s, int(sig_figs), int(max_decimals))
+
+    ev_passed: Optional[bool] = None
+    net_u: Optional[int] = None
+    if handles is not None:
+        try:
+            p_raw, n_raw = handles["jito_ev"](gross_u, rep_u, wing_u, fee_u, floor_u)
+            ev_passed, net_u = bool(p_raw), int(n_raw)
+            invoked.append("jito_ev")
+        except Exception:
+            ev_passed = None
+    if ev_passed is None or net_u is None:
+        ev_passed, net_u = _rv_py_jito_ev(gross_u, rep_u, wing_u, fee_u, floor_u)
+
+    used_rust = len(invoked) == 2
+    return {
+        "module": WAVE33_OVERLAY_MODULE,
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "engine": "rust" if used_rust else "python",
+        "rust_kernel_used": used_rust,
+        "rust_kernels_invoked": invoked,
+        "engine_reason": "rust" if used_rust else reason,
+        "passive_price": passive_price,
+        "ev_passed": bool(ev_passed),
+        "net_edge_ubp": int(net_u),
+        "net_edge_bp": _rv_format_scaled_int(int(net_u), 6),
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+
+
+def prove_wave33_causality(
+    rv_series: Optional[Sequence[float]] = None,
+    *,
+    cutoff_index: Optional[int] = None,
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+) -> Dict[str, Any]:
+    """Causal lookahead-shuffling ``prefix_sha256`` proof + leaky negative control."""
+    if rv_series is None:
+        series = [0.45 + 0.12 * math.sin(i * 0.55) + 0.04 * math.cos(i * 1.13) for i in range(28)]
+    else:
+        series = [_require_positive(v, f"rv_series[{i}]") for i, v in enumerate(rv_series)]
+    if len(series) < 16:
+        raise ValueError("prove_wave33_causality requires at least 16 positive RV points")
+    cut = len(series) // 2 if cutoff_index is None else int(cutoff_index)
+    if not (10 <= cut <= len(series) - 2):
+        raise ValueError(f"cutoff_index must lie in [10, {len(series) - 2}], got {cut}")
+
+    mutated = list(series)
+    tail = list(reversed(mutated[cut + 1 :]))
+    for idx_off, val in enumerate(tail):
+        mutated[cut + 1 + idx_off] = val * 1.65 + 0.09
+
+    def _causal_trace(seq: Sequence[float]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for idx in range(10, len(seq)):
+            res = fast_realized_variance_and_rough_vol_scaling(
+                seq[: idx + 1],
+                lags=(1, 2, 4),
+                rust_bridge=rust_bridge,
+                use_rust=use_rust,
+            )
+            ov = apply_wave33_infra_overlay(
+                exposure_mode="SHORT_VARIANCE",
+                has_long_wing_hedge=True,
+                box_spread_over_tbill_bp="35",
+                macro_event_entropy="0.20",
+                weather_ensemble_entropy="0.15",
+            )
+            out.append({
+                "idx": idx,
+                "hurst_h": res["hurst_h"],
+                "mean_realized_var": res["mean_realized_var"],
+                "calendar_skew_hedge_ratio": res["calendar_skew_hedge_ratio"],
+                "allowed": ov["allowed"],
+            })
+        return out
+
+    base_trace = _causal_trace(series)
+    mut_trace = _causal_trace(mutated)
+    prefix_len = (cut - 10) + 1
+    prefix_base = _rv_pure_sha256_hex(_rv_canonical_str(base_trace[:prefix_len]).encode("utf-8"))
+    prefix_mut = _rv_pure_sha256_hex(_rv_canonical_str(mut_trace[:prefix_len]).encode("utf-8"))
+    full_base = _rv_pure_sha256_hex(_rv_canonical_str(base_trace).encode("utf-8"))
+    full_mut = _rv_pure_sha256_hex(_rv_canonical_str(mut_trace).encode("utf-8"))
+
+    def _leaky_prefix(seq: Sequence[float]) -> str:
+        peak = max(seq)
+        scaled = [round(v / peak, 8) for v in seq[: cut + 1]]
+        return _rv_pure_sha256_hex(_rv_canonical_str(scaled).encode("utf-8"))
+
+    leaky_base = _leaky_prefix(series)
+    leaky_mut = _leaky_prefix(mutated)
+    prefix_identical = prefix_base == prefix_mut
+    full_changed = full_base != full_mut
+    leak_detected = leaky_base != leaky_mut
+    return _to_json_safe(
+        {
+            "schema": WAVE33_OVERLAY_SCHEMA,
+            "module": WAVE33_OVERLAY_MODULE,
+            "causal_invariant_holds": prefix_identical and full_changed,
+            "prefix_identical": prefix_identical,
+            "full_changed": full_changed,
+            "negative_control_detects_lookahead": leak_detected,
+            "proof_has_power": prefix_identical and full_changed and leak_detected,
+            "cutoff_index": cut,
+            "frame_count": len(series),
+            "prefix_sha256": prefix_base,
+            "full_base_sha256": full_base,
+            "full_mutated_sha256": full_mut,
+            "leaky_prefix_base_sha256": leaky_base,
+            "leaky_prefix_mutated_sha256": leaky_mut,
+        }
+    )
