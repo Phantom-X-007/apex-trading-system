@@ -933,22 +933,51 @@ class Mt5SymbolSpec:
     lot_step: Decimal = Decimal("0.01")
     min_lot: Decimal = Decimal("0.01")
     max_lot: Decimal = Decimal("10")    # this transport's fat-finger ceiling per opening, below the broker's own
+    contract_size: Decimal = Decimal("100000")   # SYMBOL_TRADE_CONTRACT_SIZE (100 oz XAUUSD, 100k FX; CONFIRM with SymbolInfo)
 
     def __post_init__(self) -> None:
         if not isinstance(self.symbol, str) or not _MT5_SYMBOL_RE.fullmatch(self.symbol) or type(self.digits) is not int \
-                or not 0 <= self.digits <= 10 or not all(_exact(v) for v in (self.point, self.lot_step, self.min_lot, self.max_lot)):
+                or not 0 <= self.digits <= 10 \
+                or not all(_exact(v) for v in (self.point, self.lot_step, self.min_lot, self.max_lot, self.contract_size)):
             raise TransportInputError("MT5_SPEC_INVALID")
         if self.point != Decimal(1).scaleb(-self.digits) or self.lot_step <= 0 or self.min_lot < self.lot_step \
-                or self.max_lot < self.min_lot:
+                or self.max_lot < self.min_lot or self.contract_size <= 0:
             raise TransportInputError("MT5_SPEC_INVALID")
 
 
 MT5_SYMBOL_SPECS: Dict[str, Mt5SymbolSpec] = {s.symbol: s for s in (
-    Mt5SymbolSpec("XAUUSD", 2, Decimal("0.01")),
-    Mt5SymbolSpec("EURUSD", 5, Decimal("0.00001")),
-    Mt5SymbolSpec("GBPUSD", 5, Decimal("0.00001")),
-    Mt5SymbolSpec("USDJPY", 3, Decimal("0.001")),
+    Mt5SymbolSpec("XAUUSD", 2, Decimal("0.01"), contract_size=Decimal("100")),
+    Mt5SymbolSpec("EURUSD", 5, Decimal("0.00001"), contract_size=Decimal("100000")),
+    Mt5SymbolSpec("GBPUSD", 5, Decimal("0.00001"), contract_size=Decimal("100000")),
+    Mt5SymbolSpec("USDJPY", 3, Decimal("0.001"), contract_size=Decimal("100000")),
 )}
+
+
+def mt5_spec_from_symbol_info(info: Any, *, max_lot: Decimal = Decimal("10")) -> Mt5SymbolSpec:
+    """Build a validated Mt5SymbolSpec from an MT5 SymbolInfo mapping or object (populating contract_size)."""
+    if info is None or isinstance(info, (str, bytes, int, float, bool)):
+        raise TransportInputError("MT5_SPEC_INVALID")
+    get = (lambda *ks: next((info[k] for k in ks if k in info and info[k] is not None), None)) if isinstance(info, Mapping) \
+        else (lambda *ks: next((getattr(info, k) for k in ks if getattr(info, k, None) is not None), None))
+    sym, digits = get("symbol", "name"), get("digits")
+    if not isinstance(sym, str) or type(digits) is not int or not 0 <= digits <= 10:
+        raise TransportInputError("MT5_SPEC_INVALID")
+    raw_pt, raw_step, raw_min, raw_max = get("point"), get("lot_step", "volume_step"), get("min_lot", "volume_min"), get("max_lot", "volume_max")
+    point = Decimal(1).scaleb(-digits) if raw_pt is None else dec(raw_pt, "point")
+    lot_step = Decimal("0.01") if raw_step is None else dec(raw_step, "lot_step")
+    min_lot = lot_step if raw_min is None else dec(raw_min, "min_lot")
+    cap = dec(max_lot, "max_lot")
+    if raw_max is not None:
+        cap = min(cap, dec(raw_max, "max_lot"))
+    raw_cs = get("contract_size", "trade_contract_size", "SYMBOL_TRADE_CONTRACT_SIZE")
+    if raw_cs is None:
+        fb = MT5_SYMBOL_SPECS.get(sym)
+        if fb is None:
+            raise TransportInputError("MT5_CONTRACT_SIZE_MISSING")
+        cs = fb.contract_size
+    else:
+        cs = dec(raw_cs, "contract_size")
+    return Mt5SymbolSpec(sym, digits, point, lot_step=lot_step, min_lot=min_lot, max_lot=cap, contract_size=cs)
 
 
 def _mt5_spec(symbol: Any, specs: Optional[Mapping[str, Mt5SymbolSpec]]) -> Mt5SymbolSpec:

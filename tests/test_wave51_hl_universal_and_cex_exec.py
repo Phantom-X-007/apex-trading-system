@@ -233,13 +233,22 @@ def test_lookup_down_blocks_openings_but_not_reductions(tmp_path):
 
 
 def test_timeout_is_unknown_settled_by_lookup_and_never_resent(tmp_path):
-    def answer(order):
-        if order["kind"] == "order":
-            raise TimeoutError("no answer")
-    v = FakeVenue(answer)
+    class TimeoutThenLookupError(FakeVenue):
+        def submit(self, order):
+            if order["kind"] == "order":
+                self.sent.append(dict(order))
+                raise TimeoutError("no answer")
+            return super().submit(order)
+
+        def lookup_order_by_cloid(self, venue, symbol, cloid):
+            if self.sent and cloid == self.sent[0]["cloid"]:
+                raise TimeoutError("lookup timed out")
+            return super().lookup_order_by_cloid(venue, symbol, cloid)
+
+    v = TimeoutThenLookupError()
     r = hl_router(tmp_path, v)
     res = r.execute(hl_open())
-    assert res.status == hl.UNKNOWN and res.stop_cloid                    # may hold a position, so its stop went too
+    assert res.status == hl.UNKNOWN and res.stop_cloid                    # lookup failed: may hold a position, so its stop went too
     assert r.execute(hl_open()).status == hl.DUPLICATE_SUPPRESSED
     assert len(v.orders()) == 1 and len(v.orders("stop_loss")) == 1
 
@@ -382,7 +391,7 @@ def test_pair_compensation_goes_even_after_both_rails_are_disarmed(tmp_path):
 def test_pair_leg2_unknown_unwinds_both_legs(tmp_path):
     def answer(order):
         if order["kind"] == "order" and not order["reduce_only"]:
-            raise TimeoutError("no answer")
+            return {"status": "canceled"}                                 # terminal without filled_qty: exposure truly unknown
     hv, cv = FakeVenue(), FakeVenue(answer)
     _, e = pair_rails(tmp_path, hv, cv)
     res = e.execute_paired_legs(hl_short(), cex_open())
@@ -598,7 +607,7 @@ def test_p0_5_journal_held_by_another_writer_holds_openings_not_reductions(tmp_p
 
 
 class LateStopVenue(FakeVenue):
-    """The stop's submit times out and nothing shows; asked again after the cancel (which is lost), the stop is resting."""
+    """The stop's submit and immediate lookup time out; asked again after the cancel (which is lost), the stop is resting."""
     late = None
 
     def submit(self, order):
@@ -607,6 +616,11 @@ class LateStopVenue(FakeVenue):
             self.late = order["cloid"]
             raise TimeoutError("no answer")
         return super().submit(order)
+
+    def lookup_order_by_cloid(self, venue, symbol, cloid):
+        if cloid == self.late and cloid not in self.known:
+            raise TimeoutError("lookup timed out")
+        return super().lookup_order_by_cloid(venue, symbol, cloid)
 
     def cancel_by_cloid(self, venue, symbol, cloid):
         if cloid != self.late:

@@ -496,7 +496,7 @@ class StrictMainnetHttpClient:
 
     # ---- the request
     def request(self, method: str, url: str, *, headers: Optional[Mapping[str, Any]] = None, body: Any = None) -> HttpResult:
-        if method not in ("GET", "POST"):
+        if method not in ("GET", "POST", "DELETE"):
             raise MainnetHttpError("METHOD_REFUSED", str(method)[:8])
         parts, host = check_mainnet_url(url, extra_hosts=self.extra_mainnet_hosts)
         send_headers, header_secrets = self._headers(headers)

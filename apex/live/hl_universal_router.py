@@ -887,9 +887,11 @@ class DualGateRail:
             status, filled = UNKNOWN, None
         if status == UNKNOWN:
             try:
-                status, filled = _answer(self.transport.lookup_order_by_cloid(order["venue"], order["symbol"], order["cloid"]))
+                looked = self.transport.lookup_order_by_cloid(order["venue"], order["symbol"], order["cloid"])
             except Exception:
                 pass
+            else:
+                status, filled = (REJECTED, Decimal(0)) if looked is None else _answer(looked)
         return status, filled
 
     def _place_stop(self, order: Mapping[str, Any]) -> str:
@@ -897,7 +899,8 @@ class DualGateRail:
         c, venue, symbol = order["cloid"], order["venue"], order["symbol"]
         if not self._claim(c):
             try:
-                return _answer(self.transport.lookup_order_by_cloid(venue, symbol, c))[0]
+                looked = self.transport.lookup_order_by_cloid(venue, symbol, c)
+                return REJECTED if looked is None else _answer(looked)[0]
             except Exception:
                 return UNKNOWN
         try:
@@ -943,7 +946,7 @@ class DualGateRail:
             self._note("cancel_failed", {"cloid": cloid, "venue": venue, "error": err or type(e).__name__, "after": "unread"})
             return False, UNKNOWN, None
         gone = raw is None or (isinstance(raw, Mapping) and str(raw.get("status", "")).strip().lower() in _TERMINAL)
-        status, filled = (UNKNOWN, None) if raw is None else _answer(raw)
+        status, filled = (REJECTED, Decimal(0)) if raw is None else _answer(raw)
         self._note("cancel" if gone else "cancel_failed", {"cloid": cloid, "venue": venue, "error": err, "after": status})
         return gone, status, filled
 

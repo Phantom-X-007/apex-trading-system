@@ -678,7 +678,7 @@ def test_deribit_reduce_only_closes_bypass_every_gate_and_the_short_block(tmp_pa
     cover = r.submit(drb_order(PUT_90K, "BUY", risk_action="FLATTEN", limit_price=None, mark_price=None, quote_recv_ms=None))
     assert cover.status == drb.ACCEPTED and venue.sent[-1]["type"] == "market" and venue.sent[-1]["reduce_only"] is True
     halt_close = r.submit(drb_order(PUT_90K, "BUY", risk_action="HALT", limit_price="0.01001", tag="h"))
-    assert halt_close.status == drb.ACCEPTED and venue.sent[-1]["price"] == D("0.0101")         # BUY moved UP toward a fill
+    assert halt_close.status == drb.ACCEPTED and venue.sent[-1]["price"] == D("0.0105")         # BUY moved UP onto 0.0005 tick (>= 0.005)
     assert r.submit(drb_order(PUT_85K, "SELL", reduce_only=True, limit_price="-1", tag="neg")).reasons == ("LIMIT_PRICE_NOT_POSITIVE",)
     assert r.submit(drb_order(PUT_85K, "SELL", reduce_only=True, amount="0.04", tag="dust")).status == drb.NOTHING_TO_REDUCE
     assert r.submit(drb_order()).status == drb.REJECTED                 # openings stay blocked

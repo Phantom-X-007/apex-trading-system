@@ -12,6 +12,7 @@ given this executor's OWN account (APEX_PAIR_HL_TESTNET_*), never the testnet co
 """
 from __future__ import annotations
 
+import decimal
 import time
 from decimal import Decimal
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
@@ -168,10 +169,12 @@ class HlPerp:
     # -- orders
     def _leg(self, it: E.Intent) -> X.BatchLeg:
         sym = X._symbol(it.coin)
-        amount = Decimal(str(self.ex.amount_to_precision(sym, float(it.qty))))
+        with decimal.localcontext():
+            amount = Decimal(str(self.ex.amount_to_precision(sym, float(it.qty))))
         if amount != it.qty:
             raise E.DataError(f"{it.coin}: ccxt rounds {it.qty} to {amount}; the steps disagree")
-        price = float(self.ex.price_to_precision(sym, float(it.ref_px)))
+        with decimal.localcontext():
+            price = float(self.ex.price_to_precision(sym, float(it.ref_px)))
         order = X.Order(it.coin, 1 if it.side == E.BUY else -1, float(it.qty), it.reduce_only, float(it.ref_px), it.cloid)
         return X.BatchLeg(order, sym, float(it.qty), price, slippage=str(it.slip_bp / E.BP))
 
