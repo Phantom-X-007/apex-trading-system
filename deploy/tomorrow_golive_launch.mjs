@@ -111,7 +111,7 @@ export const LEAN_PRO_PHASES = Object.freeze([
     monthly_budget_usd: "+$350-$600/mo (gated — do NOT rent before live-shadow GO)",
     gas_float_note: "~0.5 SOL searcher float (meme cap 0.2 SOL/trade, 1.0 SOL/day loss cap)",
     bot_ids: Object.freeze(["sol_jito_bot", "meme_jito_bot"]),
-    benchmark_command: "node sol_jito_bot/benchmark_solana_relay.mjs --mode live-shadow --emit-intel-snapshot",
+    benchmark_command: "node deploy/benchmark_solana_relay.mjs --mode live-shadow --region eu --duration-sec 1800 --emit-intel-snapshot state/intel/solana_speed_stack.json",
     supervisor_command: "APEX_FLEET_ONLY=sol_jito_bot,meme_jito_bot node deploy/fleet_supervisor.mjs --run",
     gate: "HARD BUDGET GATE: do NOT rent EU/US VPS #2 until 30-min live-shadow benchmark returns GO (positive net-of-tip EV, 0 Kamino mulDivUp mismatches, 0 Drift executions) + dedicated Lane B promotion PR.",
   }),

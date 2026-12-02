@@ -68,7 +68,7 @@ x86_64 rather than ARM because the image installs wheels only (`--only-binary :a
 
 Check first that Hyperliquid may be used from the server's country. This was not checked for Japan.
 
-Network: no inbound port needs to be open to the internet. Nothing in the compose file publishes a port. Reach the server over Tailscale (below) and close public SSH once that works.
+Network: no inbound port needs to be open to the internet for the default, `mainnet`, `app`, `fleet`, `frontier-refresh`, or `telegram-killswitch` profiles — nothing in those profiles publishes a port; reach the server over Tailscale (below) and close public SSH once that works. **Exception (`commercial-terminal` profile only):** when running the public commercial APEX TERMINAL edge (`caddy-terminal`), open inbound HTTP/HTTPS only with `sudo ufw allow 80,443/tcp` while keeping port `8766` (and `8765`) strictly loopback-only.
 
 ## Set it up
 
@@ -89,15 +89,15 @@ Stop the PC's loops first when the testnet copy or a real-money loop is running 
 `state/` on the PC holds things that must not travel. Pack it without them:
 
 ```
-tar -czf state.tgz --exclude=state/HANDED_OVER.json --exclude=state/mainnet/run.ps1 --exclude=state/testnet/run.ps1 --exclude=state/mainnet/ARMED --exclude=state/mainnet/ARMED.host --exclude=state/mainnet/server_key.json --exclude=state/locks --exclude=state/app/token --exclude=state/app/remote.json state
-tar -tzf state.tgz | findstr run.ps1
+tar -czf state.tgz --exclude=state/HANDED_OVER.json --exclude=state/mainnet/run.ps1 --exclude=state/testnet/run.ps1 --exclude=state/mainnet/ARMED --exclude=state/mainnet/ARMED.host --exclude=state/mainnet/arm.key --exclude=state/mainnet/server_key.json --exclude=state/locks --exclude=state/app/token --exclude=state/app/remote.json state
+tar -tzf state.tgz | findstr /R "run\.ps1 arm\.key"
 ```
 
 The second line must print nothing. What is left out, and why:
 
 - `run.ps1` (both): the PC's launchers, which hold keys. Every container sees `state/`, so a launcher copied there would put a key in all of them.
 - `ARMED`, `ARMED.host`: arming never travels. A server is armed on the server.
-- `server_key.json`, `locks`, `app/token`, `app/remote.json`: each machine's own.
+- `state/mainnet/arm.key`, `server_key.json`, `locks`, `app/token`, `app/remote.json`: per-machine secrets and runtime state (each machine generates its own).
 
 Then:
 
@@ -143,16 +143,29 @@ Those alerts run on the server, so they cannot say the server itself has stopped
 and no testnet lines (the compose default), and with `APEX_TICK_MESSAGES=0` (also the default): the PC still trades the testnet account
 and sends the owner's notices and daily summary, and one account must never have two machines, nor the owner two copies of each message.
 
-Then, in `deploy/.env` on the server, never in the repo or in chat. Use a wallet made only for testnet:
+Then, create a root-owned mode-600 testnet credential file **outside the repo and `deploy/.env`** (matching `/etc/apex/mainnet.env`), using a wallet made only for testnet:
+
+```
+sudo install -d -m 700 -o root -g root /etc/apex
+sudo install -m 600 -o root -g root /dev/null /etc/apex/testnet.env
+sudoedit /etc/apex/testnet.env
+```
+
+Put the two testnet credential lines inside `/etc/apex/testnet.env`:
+
+```
+HL_TESTNET_ADDRESS=...
+HL_TESTNET_KEY=...
+```
+
+And in `deploy/.env` on the server (never in the repo or in chat):
 
 ```
 APEX_HL_CORE_TESTNET=1
-HL_TESTNET_ADDRESS=...
-HL_TESTNET_KEY=...
 APEX_TICK_MESSAGES=1        # the server is now the primary: it sends the notices and the daily summary and writes the forward ledger
 ```
 
-and `docker compose -f deploy/compose.yml up -d` to apply it.
+and `sudo docker compose -f deploy/compose.yml up -d` to apply it. (`tick` and `watch` read `/etc/apex/testnet.env` via optional `env_file:` so paper-only servers do not need the file.)
 
 **The forward ledger has one writer** (audit Y03, 2026-11-21). Until `APEX_TICK_MESSAGES=1` the server's tick does not append to
 `state/ledger` (its `ledger` step reads "off: not the primary machine"; the status view says the ledger has not written, which is true).
@@ -290,31 +303,57 @@ docker compose -f deploy/compose.yml --profile fullrate up -d fullrate
 
 Both are public data only and hold no key. `twin` is paper: it has no testnet or mainnet venue. Each fails to start (and restarts in a loop, harmlessly) until its module is in the image, so start them only after those lanes are merged and the image is rebuilt.
 
-## Wave 44-B opt-in operations profiles
+## Wave 44-B / Wave 57 opt-in operations profiles
 
-Four more services sit in `deploy/compose.yml` behind their own profiles. None starts unless its profile is named, none takes a trading key and none places an order. The three that mount `state/` mount `state/mainnet` read-only on top (Audit Y07 / H-03), so none can forge `ARMED`. None uses a required `${VAR:?}`, because one would block `up` for the six default services; each fails closed at its own start instead.
+Four more services sit in `deploy/compose.yml` behind their own profiles. None starts unless its profile is named, none takes a trading key and none places an order. `frontier-refresh` and `telegram-killswitch` mount `state/mainnet` read-only on top (Audit Y07 / H-03), `fleet-supervisor` mounts ONLY the 11 bot folders, required `deploy/` scripts, `contracts/`, and `rust/apex-napi` read-only plus `../state/paper` read-write (never `deploy/.env`, `state/mainnet`, or `state/app`), and `caddy-terminal` mounts no APEX state at all. None uses a required `${VAR:?}`, because one would block `up` for the six default services; each fails closed at its own start instead.
 
 | Profile | Service | What it is | Needs |
 |---|---|---|---|
 | `frontier-refresh` | `frontier-refresh` | `python -m scripts.refresh_live_master_app --fast-public-only` every 30 minutes: public feeds, couplings and the intel roll-up only. The full 51-stage refresh is not run here. | Nothing |
-| `telegram-killswitch` | `telegram-killswitch` | The owner's phone halts the fleet (`/halt all`, `/halt <desk or bot>`) and reads `/status`. It never arms, never orders and never clears a HALT. | `APEX_TELEGRAM_BOT_TOKEN`, `APEX_TELEGRAM_OWNER_CHAT_ID` (the bot exits 2 without them) |
-| `fleet` | `fleet-supervisor` | The eleven zero-capital bots under `deploy/fleet_supervisor.mjs`, with `APEX_FLEET_LIVE_ARMED=0`. `APEX_FLEET_ONLY` picks this host's bots (Tokyo 9, Solana 2). | RPC endpoints in a compose override, never in this file |
-| `commercial-terminal` | `caddy-terminal` | Caddy in front of the app's loopback listener, serving only the licensed read-only routes (`deploy/COMMERCIAL_TERMINAL_DEPLOYMENT.md`). It mounts no APEX state. | The public domain (Caddy refuses an empty one) |
+| `telegram-killswitch` | `telegram-killswitch` | The owner's phone halts the fleet (`/halt all`, `/halt <desk or bot>`) and reads `/status`. It never arms, never orders and never clears a HALT. | Root-owned chmod 600 `/etc/apex/telegram.env` (`APEX_TELEGRAM_BOT_TOKEN`, `APEX_TELEGRAM_OWNER_CHAT_ID`; compose refuses to start without it) |
+| `fleet` | `fleet-supervisor` | The eleven zero-capital bots under `deploy/fleet_supervisor.mjs`, with all 12 `*_ARMED` flags pinned to `0`. `APEX_FLEET_ONLY` picks this host's bots (Tokyo 9, Solana 2). | Run `npm --prefix mev_bot ci --omit=dev` first so the Tokyo keeper finds `ethers`; set approved read-only RPC vars in `deploy/.env` |
+| `commercial-terminal` | `app` + `caddy-terminal` | Caddy in front of the `app` loopback listener (`127.0.0.1:${APEX_APP_PORT:-8766}`), serving only the licensed read-only routes (`deploy/COMMERCIAL_TERMINAL_DEPLOYMENT.md`). It mounts no APEX state. | `APEX_TERMINAL_DOMAIN`, non-loopback `APEX_TERMINAL_ORIGIN_HOST` (private Tailscale DNS name; refuses empty or `127.0.0.1`/`localhost`), and `sudo ufw allow 80,443/tcp` (all other profiles need zero inbound ports) |
+
+Before starting `--profile fleet` on Tokyo, install `mev_bot`'s production runtime dependencies (so the HyperEVM keeper finds `ethers`):
+
+```
+npm --prefix mev_bot ci --omit=dev
+```
+
+For `--profile telegram-killswitch` (Docker or systemd), create the root-owned mode-600 env file outside the repo:
+
+```
+sudo install -d -m 700 -o root -g root /etc/apex
+sudo install -m 600 -o root -g root /dev/null /etc/apex/telegram.env
+sudoedit /etc/apex/telegram.env   # APEX_TELEGRAM_BOT_TOKEN=... and APEX_TELEGRAM_OWNER_CHAT_ID=...
+```
+
+For `--profile commercial-terminal`, open inbound TLS ports (strictly for this profile; all other profiles require zero inbound ports), set `APEX_TERMINAL_DOMAIN` and a non-loopback `APEX_TERMINAL_ORIGIN_HOST` in `deploy/.env`, and start `app` + `caddy-terminal`:
+
+```
+sudo ufw allow 80,443/tcp
+docker compose -f deploy/compose.yml --profile commercial-terminal up -d app caddy-terminal
+```
+
+Individual opt-in profile commands:
 
 ```
 docker compose -f deploy/compose.yml --profile frontier-refresh up -d frontier-refresh
-docker compose -f deploy/compose.yml --profile telegram-killswitch up -d telegram-killswitch
+sudo docker compose -f deploy/compose.yml --profile telegram-killswitch up -d telegram-killswitch
 docker compose -f deploy/compose.yml --profile fleet up -d fleet-supervisor
 docker compose -f deploy/compose.yml --profile commercial-terminal up -d caddy-terminal
 ```
 
-The same three long-running jobs also ship as hardened systemd units in `deploy/systemd/`, for a host without Docker. Each runs as the `apex` user with `NoNewPrivileges` and `ProtectSystem=strict`, keeps `state/mainnet` read-only, and is changed only through a drop-in (`sudo systemctl edit <unit>`), never by editing the file:
+The same three long-running jobs also ship as hardened systemd units in `deploy/systemd/`, for a host without Docker. Each runs as the `apex` user with `NoNewPrivileges` and `ProtectSystem=strict`, keeps `state/mainnet` read-only (`ReadOnlyPaths=-/home/apex/apex-trading-system/state/mainnet`), and is changed only through a drop-in (`sudo systemctl edit <unit>`), never by editing the file:
 
 - `apex-frontier-refresh.service` and `apex-frontier-refresh.timer`: the same fast public refresh, one pass every 30 minutes. Enable the timer, not the service.
-- `apex-telegram-killswitch.service`: the phone kill switch, with the same two required variables.
+- `apex-telegram-killswitch.service`: the phone kill switch, reading `/etc/apex/telegram.env`.
 - `apex-mev-fleet.service`: the fleet supervisor with `APEX_FLEET_LIVE_ARMED=0`.
 
+Both Python systemd units verify `.venv/bin/python` via `ExecStartPre=/usr/bin/test -x /home/apex/apex-trading-system/.venv/bin/python`. Create the virtualenv as `apex` before enabling them:
+
 ```
+python3.13 -m venv .venv && .venv/bin/pip install --only-binary :all: -r deploy/requirements.txt -c requirements.lock
 sudo install -m 644 deploy/systemd/apex-*.service deploy/systemd/apex-*.timer /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now apex-frontier-refresh.timer
 ```

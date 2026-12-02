@@ -32,16 +32,18 @@ RestartPreventExitStatus=2 3
 # The supervisor SIGTERMs its children and force-kills them after 10 s; leave room for that.
 TimeoutStopSec=30
 KillSignal=SIGTERM
-SendSIGKILL=yes
+SendSIGKILL=true
 KillMode=control-group
 
-# Hardening. State (state/paper: status, events, HALT, GLOBAL_HALT, bot telemetry) is the only writable path.
+# Hardening. state/paper is the writable area; state/mainnet and state/app are read-only on top (Audit Y07 / H-03).
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/home/apex/apex-trading-system/state
+ReadOnlyPaths=-/home/apex/apex-trading-system/state/mainnet
+ReadOnlyPaths=-/home/apex/apex-trading-system/state/app
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true
@@ -56,8 +58,8 @@ LockPersonality=true
 SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
-# V8 maps writable+executable memory for its JIT: MemoryDenyWriteExecute=yes would crash Node.
-MemoryDenyWriteExecute=no
+# V8 maps writable+executable memory for its JIT: MemoryDenyWriteExecute=true would crash Node.
+MemoryDenyWriteExecute=false
 UMask=0077
 LimitNOFILE=65536
 TasksMax=512

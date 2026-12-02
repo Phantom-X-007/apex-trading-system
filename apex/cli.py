@@ -12,6 +12,7 @@
   apex book      --venue futures                  trend book + factor sleeves, net of financing, gated, with the vol frontier
   apex record    --symbols BTCUSDT ETHUSDT        record L2 books + trades (public streams) to parquet
   apex mm        --symbol BTCUSDT                 OFI-vs-AR(1) test, markouts and Avellaneda-Stoikov sim on recordings
+  apex app       [--open] [--port 8765]           start the local APEX Control Center dashboard (alias: apex --open)
 """
 from __future__ import annotations
 
@@ -370,8 +371,16 @@ def cmd_mm(args):
 
 
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0].split("=", 1)[0] in ("--open", "--port", "--no-health"):
+        from .app.server import main as app_main
+        return app_main(raw_argv)
     ap = argparse.ArgumentParser("apex", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    app_p = sub.add_parser("app", help="start the local APEX Control Center dashboard")
+    app_p.add_argument("--port", type=int, default=None, help="loopback HTTP port (default: APEX_APP_PORT or 8765)")
+    app_p.add_argument("--open", action="store_true", help="open the dashboard in the browser")
+    app_p.add_argument("--no-health", action="store_true", help="do not run the background status check")
     for name in ("backtest", "wfo", "meta", "research", "paper", "live"):
         p = sub.add_parser(name)
         p.add_argument("-c", "--config", required=True)
@@ -426,7 +435,17 @@ def main(argv=None):
     cp.add_argument("--cache", default="data/live_hl")
     cp.add_argument("--port", type=int, default=None, help="serve the local control API (needs APEX_CONTROL_TOKEN)")
     cp.add_argument("--once", action="store_true")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(raw_argv)
+    if args.cmd == "app":
+        from .app.server import main as app_main
+        app_argv = []
+        if args.port is not None:
+            app_argv.extend(["--port", str(args.port)])
+        if args.open:
+            app_argv.append("--open")
+        if args.no_health:
+            app_argv.append("--no-health")
+        return app_main(app_argv)
     if args.cmd == "fetch":
         return cmd_fetch(args)
     if args.cmd == "portfolio":

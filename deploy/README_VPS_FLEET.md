@@ -56,13 +56,20 @@ sudo systemctl edit apex-mev-fleet      # add: [Service]  Environment=APEX_FLEET
 ## Install (systemd)
 
 1. Bootstrap the host as in `mev_bot/README_DEPLOY.md` (tailnet SSH only, non-root `apex` user, pinned Node). Check out the repository to `/home/apex/apex-trading-system`; if yours lives elsewhere, set `WorkingDirectory` and `ReadWritePaths` in a drop-in.
-2. Tokyo only: `npm --prefix mev_bot ci`. Only `mev_bot` has npm dependencies; the other ten bots are dependency-free, so the Solana host needs no `npm ci`.
+2. Tokyo only: `npm --prefix mev_bot ci --omit=dev` (or `npm --prefix mev_bot ci` if you also run `mev_bot`'s local test suite). Run this before starting either `apex-mev-fleet.service` or `docker compose -f deploy/compose.yml --profile fleet up -d fleet-supervisor` so the Tokyo keeper finds `ethers`. Only `mev_bot` has npm dependencies; the other ten bots are dependency-free, so the Solana host needs no `npm ci`.
 3. The bootstrap links Node at `/usr/local/bin/node`; the unit runs `/usr/bin/node`: `sudo ln -sf /usr/local/bin/node /usr/bin/node`.
-4. As `apex`: `mkdir -p state/paper`. The unit makes `state/` the only writable path, so the directory must exist before the service starts.
-5. Rehearse: `node deploy/soak_all_bots.mjs --run-tests` (all ten Lane A suites green and every bot disarmed), `node deploy/fleet_supervisor.mjs --dry-run-plan`, then `node deploy/fleet_supervisor.mjs --once` (every bot runs one cycle in its own one-shot mode; exit `0` all good, `1` a bot failed, `3` `GLOBAL_HALT`).
-6. Optional RPC settings go in `/etc/apex/fleet.env` (root-owned, mode 600). Put **no arming flags** in it, and keep every RPC URL inside the [HTTPS-only policy](#operator-runbook-orphaned-pending_txjson-recovery--https-only-armed-rpc-policy).
-7. `sudo install -m 644 deploy/systemd/apex-mev-fleet.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now apex-mev-fleet`.
-8. Watch it: `journalctl -u apex-mev-fleet -f` (one scrubbed JSON event per line) and `state/paper/fleet_supervisor_status.json` (atomic; `supervisor.heartbeat_ms` should move every few seconds, alert if it stops). Events are in `state/paper/fleet_supervisor_events.jsonl`, rotated at 5 MiB.
+4. As `apex`: `mkdir -p state/paper`. The unit keeps `state/mainnet` read-only (`ReadOnlyPaths=-/home/apex/apex-trading-system/state/mainnet`), so `state/paper` is the writable area and must exist before the service starts.
+5. Python systemd units (`apex-telegram-killswitch.service` and `apex-frontier-refresh.service`) require the repository `.venv` (verified via `ExecStartPre=/usr/bin/test -x /home/apex/apex-trading-system/.venv/bin/python`) and a root-owned mode-600 `/etc/apex/telegram.env`:
+   ```bash
+   python3.13 -m venv .venv && .venv/bin/pip install --only-binary :all: -r deploy/requirements.txt -c requirements.lock
+   sudo install -d -m 700 -o root -g root /etc/apex
+   sudo install -m 600 -o root -g root /dev/null /etc/apex/telegram.env
+   sudoedit /etc/apex/telegram.env   # APEX_TELEGRAM_BOT_TOKEN=... and APEX_TELEGRAM_OWNER_CHAT_ID=...
+   ```
+6. Rehearse: `node deploy/soak_all_bots.mjs --run-tests` (all ten Lane A suites green and every bot disarmed), `node deploy/fleet_supervisor.mjs --dry-run-plan`, then `node deploy/fleet_supervisor.mjs --once` (every bot runs one cycle in its own one-shot mode; exit `0` all good, `1` a bot failed, `3` `GLOBAL_HALT`).
+7. Optional RPC settings go in `/etc/apex/fleet.env` (root-owned, mode 600). Put **no arming flags** in it, and keep every RPC URL inside the [HTTPS-only policy](#operator-runbook-orphaned-pending_txjson-recovery--https-only-armed-rpc-policy).
+8. `sudo install -m 644 deploy/systemd/apex-mev-fleet.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now apex-mev-fleet`.
+9. Watch it: `journalctl -u apex-mev-fleet -f` (one scrubbed JSON event per line) and `state/paper/fleet_supervisor_status.json` (atomic; `supervisor.heartbeat_ms` should move every few seconds, alert if it stops). Events are in `state/paper/fleet_supervisor_events.jsonl`, rotated at 5 MiB.
 
 ## Emergency stop: `GLOBAL_HALT`
 
@@ -88,7 +95,13 @@ Recover:
 
 ## Arming
 
-Do not. Arming needs all three of: `APEX_FLEET_LIVE_ARMED=1` in the service environment, `{"bots": {"<id>": {"allowLive": true}}}` in a `--config` file, and that bot's own key (for example `APEX_MEV_LIVE_ARMED=1`) set to exactly `1`. Only that bot then sees `1`; every sibling stays `0`, and the supervisor logs `LIVE_ARMED_PASSTHROUGH`. Follow the owner sign-off steps in `docs/ZERO_CAPITAL_FLEET_RUNBOOK.md` first. The Lane-A sibling bots refuse any non-`0` value on their own, so for them the supervisor flag alone changes nothing.
+Do not. `deploy/systemd/apex-mev-fleet.service` and `deploy/compose.yml` ship permanently disarmed (`APEX_FLEET_LIVE_ARMED=0`). Canonical arming under `deploy/fleet_supervisor.mjs` requires **all three** gates simultaneously (never edit the checked-in unit file; use a root-owned systemd drop-in and external config):
+
+1. Master supervisor switch: `APEX_FLEET_LIVE_ARMED=1` in the service environment (drop-in or root-owned `/etc/apex/fleet.env`).
+2. Per-bot armed flag: that bot's own key set to exactly `1` (for example `APEX_MEV_LIVE_ARMED=1` for `mev_bot`).
+3. Explicit allowlist config file: pass `--config /etc/apex/fleet.json` (`ExecStart=/usr/bin/node deploy/fleet_supervisor.mjs --run --config /etc/apex/fleet.json`) containing `{"bots": {"mev_bot": {"allowLive": true}}}`.
+
+Only the explicitly allowlisted bot then sees `1`; every sibling stays `0`, and the supervisor logs `LIVE_ARMED_PASSTHROUGH`. Follow the owner sign-off steps in `docs/ZERO_CAPITAL_FLEET_RUNBOOK.md` first. The Lane-A sibling bots refuse any non-`0` value on their own, so for them the supervisor flag alone changes nothing.
 
 ## Readiness soak harness (`deploy/soak_all_bots.mjs`)
 

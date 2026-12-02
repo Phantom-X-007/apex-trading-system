@@ -40,6 +40,7 @@ COPY configs ./configs
 COPY scripts/hl_tick.py ./scripts/hl_tick.py
 COPY scripts/prune_data.py ./scripts/prune_data.py
 COPY --from=rust-builder /build/rust/apex-napi/index.mjs ./rust/apex-napi/index.mjs
+COPY --from=rust-builder /build/rust/apex-napi/fleet_twins.mjs ./rust/apex-napi/fleet_twins.mjs
 COPY --from=rust-builder /build/rust/apex-napi/apex_napi.linux-x64.node ./rust/apex-napi/apex_napi.linux-x64.node
 COPY --from=rust-builder /build/rust/apex-napi/apex_napi.node ./rust/apex-napi/apex_napi.node
 

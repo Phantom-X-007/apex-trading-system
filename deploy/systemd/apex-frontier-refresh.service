@@ -16,6 +16,7 @@ Type=oneshot
 User=apex
 Group=apex
 WorkingDirectory=/home/apex/apex-trading-system
+ExecStartPre=/usr/bin/test -x /home/apex/apex-trading-system/.venv/bin/python
 ExecStart=/home/apex/apex-trading-system/.venv/bin/python -m scripts.refresh_live_master_app --fast-public-only --state-dir state --timeout-s 8
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
