@@ -143,7 +143,9 @@ def test_the_hedge_short_against_spot_held_is_a_reduction_and_nothing_past_it_is
     ok, blocked, _ = run(gate(tmp_path, spot=None, **loss), [hedge], {"HYPE": -0.33})                # spot unknown: not a reduction
     assert ok == [] and "no new risk" in blocked["HYPE"]
     ok, blocked, _ = run(gate(tmp_path, spot=10.0, **loss), [o("HYPE", -1, 10.0, mid=33.0)], {"HYPE": -0.10})
-    assert ok == [] and "past its target" in blocked["HYPE"]                                          # a reduction still keeps to its target
+    assert ok == [o("HYPE", -1, 10.0, mid=33.0)] and blocked == {}                                    # risk-reducing hedge sell never blocked by target
+    ok, blocked, _ = run(gate(tmp_path, spot=10.0), [o("HYPE", -1, 11.0, mid=33.0)], {"HYPE": -0.10})
+    assert ok == [] and "past its target" in blocked["HYPE"]                                          # past spot is non-reducing and still keeps to target
 
 
 # ---------------------------------------------------------------- in the Executioner

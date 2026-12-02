@@ -97,9 +97,10 @@ class LiveRunner:
 
     # ------------------------------------------------------------------ helpers
     def _save(self, r: SymbolRunner):
+        from ..fsutil import replace_retry
         tmp = self.dir / f"{r.symbol}.json.tmp"
         tmp.write_text(json.dumps(r.state(), default=str))
-        os.replace(tmp, self.dir / f"{r.symbol}.json")
+        replace_retry(tmp, self.dir / f"{r.symbol}.json")
 
     def _close(self, r: SymbolRunner, lots: float, reason: str):
         res = self.broker.close(r.symbol, r.ticket, lots)

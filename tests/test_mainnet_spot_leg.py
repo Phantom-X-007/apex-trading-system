@@ -331,12 +331,21 @@ def test_the_venue_refuses_a_hype_short_past_the_spot_held_plus_the_coin_cap(her
 
 
 def test_the_gate_judges_the_hedge_coins_cap_net_of_its_spot_only_when_asked(here):
-    d = RiskDecision(True, {"HYPE": -0.2}, cycle_id="c")
+    # Purely risk-reducing hedge short (qty <= spot_qty) always passes regardless of net_spot
+    d_red = RiskDecision(True, {"HYPE": -0.2}, cycle_id="c")
+    for net in (False, True):
+        (Path("g_red") / str(net)).mkdir(parents=True, exist_ok=True)
+        g = OrderGate(Path("g_red") / str(net), pd.Timestamp("2026-11-26 10:00"), 0.05, 1000.0, 0.03)
+        g.spot_qty, g.net_spot = 5.0, net
+        passed, blocked, _ = g.check([Order("HYPE", -1, 5.0, False, 40.0, "c1")], d_red, 1000.0, {})
+        assert bool(passed) and blocked == {}
+    # Non-reducing short past spot (6 > 5: net -0.04 <= 0.05, gross -0.24 > 0.05) still respects net_spot
+    d = RiskDecision(True, {"HYPE": -0.25}, cycle_id="c")
     for net, ok in ((False, False), (True, True)):
         (Path("g") / str(net)).mkdir(parents=True, exist_ok=True)
         g = OrderGate(Path("g") / str(net), pd.Timestamp("2026-11-26 10:00"), 0.05, 1000.0, 0.03)
         g.spot_qty, g.net_spot = 5.0, net
-        passed, blocked, _ = g.check([Order("HYPE", -1, 5.0, False, 40.0, "c1")], d, 1000.0, {})
+        passed, blocked, _ = g.check([Order("HYPE", -1, 6.0, False, 40.0, "c1")], d, 1000.0, {})
         assert bool(passed) is ok and (net or "coin cap" in blocked["HYPE"])
 
 

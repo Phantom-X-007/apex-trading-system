@@ -336,7 +336,7 @@ def risk_tripped(path: Optional[Path] = None) -> str:
     if not isinstance(d, dict):
         return RISK_UNREADABLE
     tripped = str(d.get("tripped") or "")
-    if not tripped and sw.BAK_TRIP_STICKY and p.exists():
+    if not tripped and sw.BAK_TRIP_STICKY:
         try:
             bak = json.loads(p.with_name(p.name + ".bak").read_text(encoding="utf-8"))
             if isinstance(bak, dict) and bak.get("tripped"):
@@ -528,12 +528,51 @@ def armed_elsewhere(rec: Optional[dict] = None, env: Mapping[str, str] = os.envi
     return host if host and host != host_id(env) else None
 
 
+REQUIRE_TESTNET_ENV = "APEX_REQUIRE_TESTNET_GATE"
+_LAUNCHER_TEMPLATE = Path(__file__).resolve().parents[2] / "scripts" / "mainnet_run.ps1.template"
+_LAUNCHER_PLACEHOLDER_RE = re.compile(
+    r"""(?im)^\s*\$env:HL_MAINNET_(?:ADDRESS|AGENT_KEY)\s*=\s*["']\s*(?:|[^"']*(?:YOUR_|REPLACE_ME|PLACEHOLDER|CHANGEME)[^"']*)\s*["']"""
+)
+
+
+def require_testnet_gate(env: Mapping[str, str] = os.environ) -> bool:
+    """Zero-Testnet posture (2026-12-02): retired testnet never blocks arm() or holds one_pass() unless opted in via APEX_REQUIRE_TESTNET_GATE=1."""
+    return str(env.get(REQUIRE_TESTNET_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _launcher_is_unfilled(path: Path) -> Optional[str]:
+    """Non-secret reason if run.ps1 is still an unfilled template or empty; None if filled. Never prints or returns secret values."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return "state/mainnet/run.ps1 could not be read"
+    enc = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    text = raw.decode(enc, errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return "state/mainnet/run.ps1 is empty: fill in your account address and API wallet key"
+    norm = text.encode("utf-8")
+    for tpl in (Path("scripts/mainnet_run.ps1.template"), _LAUNCHER_TEMPLATE):
+        try:
+            if tpl.is_file():
+                tpl_text = tpl.read_bytes().decode("utf-8-sig", errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
+                if hashlib.sha256(norm).digest() == hashlib.sha256(tpl_text.encode("utf-8")).digest():
+                    return "state/mainnet/run.ps1 still matches the unfilled template: fill in your account address and API wallet key"
+                break
+        except OSError:
+            pass
+    if "0xYOUR_ACCOUNT_ADDRESS" in text or "0xYOUR_API_WALLET_PRIVATE_KEY" in text or _LAUNCHER_PLACEHOLDER_RE.search(text):
+        return "state/mainnet/run.ps1 still has unfilled template placeholders: fill in your account address and API wallet key"
+    return None
+
+
 def key_in_place(cfg: Optional[dict] = None, env: Mapping[str, str] = os.environ) -> Tuple[bool, str]:
-    """(whether the key step is done, what to show). No key is read here. On the PC the step is the owner's launcher file. A server has
-    no launcher: its key sits in an env file, and the start of its mainnet service (deploy/mainnet_start.py) writes SERVER_KEY while that
-    key is the API wallet this config names. It counts only for that wallet and on the machine that checked it, so a copy of another
-    machine's state cannot stand in for a key that is not here."""
+    """(whether the key step is done, what to show). No key value leaves here. On the PC the step is the owner's launcher file
+    (checked against the unfilled template). A server has no launcher: its key sits in an env file, and deploy/mainnet_start.py
+    writes SERVER_KEY while that key is the API wallet this config names, on the machine that checked it."""
     if LAUNCHER.exists():
+        unfilled = _launcher_is_unfilled(LAUNCHER)
+        if unfilled:
+            return False, unfilled
         return True, "state/mainnet/run.ps1 (from scripts/mainnet_run.ps1.template, filled in by the owner)"
     k = _load(SERVER_KEY)
     if k.get("ok") is True:
@@ -559,7 +598,8 @@ def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post
     if phrase.strip() != arm_phrase(cfg):
         raise ValueError(f"type {arm_phrase(cfg)} to arm")
     r = (check or readiness)(now=now, post=post, cfg=cfg)
-    blocking = [i for i in r["items"] if not i["ok"] and i["key"] != "armed"]
+    ignored = {"armed"} if require_testnet_gate() else {"armed", "testnet"}
+    blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ignored]
     if blocking:
         raise ValueError("not ready: " + "; ".join(i["label"] for i in blocking))
     # Re-verify config under the config lock before writing ARMED so a concurrent cap/account save cannot race with arming.
@@ -1342,7 +1382,10 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
     except Exception as e:                           # the shares could not be read: hold, as for an unread account; never disarm on it
         items.append(_item("approved", False, "Owner-approved shares", f"could not be read ({type(e).__name__})", soft=True))
     d = _load(DRY)
-    dage = (now - pd.Timestamp(d["ran"])) / pd.Timedelta(hours=1) if d.get("ran") else None
+    try:
+        dage = _age_h(now, d["ran"]) if d.get("ran") else None
+    except (ValueError, TypeError):
+        dage = float("nan")
     raw_dcap = d.get("cap_usd") if d.get("cap_usd") is not None else d.get("equity")
     try:
         dcap = float(raw_dcap) if raw_dcap is not None and not isinstance(raw_dcap, bool) else None
@@ -1350,14 +1393,17 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
         dcap = None
     cfg_cap = float(cfg["cap_usd"])
     cap_ok = dcap is not None and math.isfinite(dcap) and abs(dcap - cfg_cap) <= 1e-6
-    dry_ok = bool(d.get("ok")) and dage is not None and dage <= DRY_MAX_AGE_H and cap_ok
+    dage_ok = dage is not None and math.isfinite(dage) and 0.0 <= dage <= DRY_MAX_AGE_H
+    dry_ok = bool(d.get("ok")) and dage_ok and cap_ok
     if not d.get("ran"):
         dry_detail = "run the dry run"
     elif d.get("preview"):
         dry_detail = f"preview only, nothing approved yet: {d.get('orders', 0)} orders, gross {d.get('gross', 0):.2f}x. Approve shares, then run it again"
     else:
         dry_detail = f"{d.get('orders', 0)} orders, gross {d.get('gross', 0):.2f}x"
-        if dage is not None and dage > DRY_MAX_AGE_H:
+        if dage is None or not math.isfinite(dage) or dage < 0.0:
+            dry_detail += ", timestamp invalid or in the future: run it again"
+        elif dage > DRY_MAX_AGE_H:
             dry_detail += f", {dage:.0f} h old: run it again"
         elif not cap_ok:
             if dcap is None or not math.isfinite(dcap):
@@ -1373,7 +1419,15 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
     items.append(_item("halt", not HALT.exists() and not FLATTEN.exists(), "No HALT or FLATTEN", "HALT or FLATTEN is in place" if HALT.exists() or FLATTEN.exists() else ""))
     hp = host_problem()
     items.append(_item("host", hp is None, "This machine has a name of its own", hp or f"{host_id()}: its orders and stops carry this name"))
-    items.append(_item("exch_stops", True, "Stops resting on the exchange", stops_line(cfg)))      # for information: always green, never blocks arming or a pass
+    stops_ok = xs.switched_on(cfg)
+    if stops_ok:
+        try:
+            xs.pct_of(cfg)
+            if xs.by_weight_on(cfg):
+                xs.leg_loss_of(cfg)
+        except ValueError:
+            stops_ok = False
+    items.append(_item("exch_stops", stops_ok, "Stops resting on the exchange", stops_line(cfg)))
     lev = None                                       # disarmed only (the hourly tick, the app): LEV_CACHE warm for the first live pass's
     if save and a is None and acct is not None and not acct.get("unread"):     # openings. Armed, the venue warms after its reductions
         legs = [x["coin"] for x in d["legs"] if isinstance(x, dict) and x.get("coin")] if isinstance(d.get("legs"), list) else []
@@ -1410,7 +1464,8 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
                     clip_audit = {**pilot_cap_clipping_audit(raw_targets, per_coin_cap=cap_d, scale=scale_d),
                                   "clip_mode": "renorm" if renorm else "clip", "scale": scale_d, "targets": tpath.name}
     c_path, c_why = carry_targets(cfg, now)          # for information: which carry signal the book trades (carry_sameday); never an item
-    out ={"ran": now.isoformat(timespec="seconds"), "ready": all(i["ok"] for i in items), "items": items, "account": acct, "cap_usd": cfg["cap_usd"],
+    ready_all = all(i["ok"] for i in items if i["key"] != "testnet" or require_testnet_gate())
+    out = {"ran": now.isoformat(timespec="seconds"), "ready": ready_all, "items": items, "account": acct, "cap_usd": cfg["cap_usd"],
           "carry_signal": {"sameday": c_path == CARRY_SAMEDAY_TARGETS, "targets": c_path.as_posix(), "detail": c_why},
           **({"leverage_reads": lev} if lev else {}),
           **({"pilot_clipping_audit": clip_audit} if clip_audit else {})}
@@ -1465,6 +1520,8 @@ def stops_line(cfg: dict) -> str:
                 + (f". {n} still recorded as resting: the next pass cancels them" if n else ""))
     try:
         head = f"on: a reduce-only stop {xs.pct_of(cfg):.0%} from the mid for every position, working while this PC is off"
+        if xs.by_weight_on(cfg):
+            xs.leg_loss_of(cfg)
     except ValueError as e:
         return f"on, but {e}: no stop is placed"
     if not st.get("ran"):
@@ -1737,8 +1794,20 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None, ex
             raise RuntimeError("refusing: mainnet arm record changed mid-pass")
         if getattr(ex, "_apex_close_only", False) and kind == "order":
             orders_in = action.get("orders") if isinstance(action.get("orders"), list) else []
-            if not orders_in or not all(isinstance(o, dict) and o.get("r") is True for o in orders_in):
-                raise RuntimeError("refusing: close-only cap-mismatch pass cannot send opening orders")
+            spot_mkt = (getattr(ex, "markets", None) or {}).get(hx.SPOT_SYMBOL)
+            spot_aid = None
+            if isinstance(spot_mkt, dict) and spot_mkt.get("spot") is True and not isinstance(spot_mkt.get("baseId"), bool):
+                try:
+                    aid = int(spot_mkt["baseId"])
+                    spot_aid = aid if 10000 <= aid < 100000 else None
+                except (KeyError, TypeError, ValueError):
+                    pass
+            ok = lambda o: isinstance(o, dict) and (
+                o.get("r") is True or (spot_aid is not None and o.get("b") is False and xs.plain_order(o)
+                                       and not isinstance(o.get("a"), bool) and o.get("a") == spot_aid)
+            )
+            if not orders_in or not all(ok(o) for o in orders_in):
+                raise RuntimeError("refusing: close-only pass cannot send opening orders")
 
     def only_orders(request, *a, **k):
         check(request)
@@ -2712,8 +2781,7 @@ class MainnetSpot:
     def trade(self, side: int, qty: float, px: float, cloid: str) -> Tuple[bool, str]:
         """One IOC spot order. A buy is new risk: refused under HALT, close-only or a partial read, priced from a mid read now and held to
         the price band around the decision's. A sale is a reduction: never more than the leg holds, and it goes under HALT. Lookup first: an
-        id already in SENT is never sent again. The order's in-flight record is on disk before it goes."""
-        from .reconcile import sent_ids
+        id already in SENT is never sent again, and corrupt/unreadable SENT blocks buys. The order's in-flight record is on disk before it goes."""
         v, sym, recorded = self.venue, hx.SPOT_SYMBOL, False
         try:
             require_mainnet(v.ex)
@@ -2730,17 +2798,20 @@ class MainnetSpot:
                     return False, "reductions only: no spot buy under HALT, close-only or a partial account read"
                 v.refresh()
                 fresh = v.mids().get(hx.HEDGE_COIN)
-                band = price_band_breach(px, sent_price(v.ex, sym, fresh, side)) if fresh else "stale: no new HYPE mid for the spot buy"
+                with localcontext():
+                    band = price_band_breach(px, sent_price(v.ex, sym, fresh, side)) if fresh else "stale: no new HYPE mid for the spot buy"
                 if band:
                     return False, band
                 px_d = _finite_dec(fresh, "fresh HYPE mid")
-            amount_d = _finite_dec(v.ex.amount_to_precision(sym, qty_d if side > 0 else min(qty_d, held)), "rounded quantity")
+            with localcontext():
+                amount_d = _finite_dec(v.ex.amount_to_precision(sym, qty_d if side > 0 else min(qty_d, held)), "rounded quantity")
             amount = float(amount_d)
             if amount <= 0 or (side > 0 and amount_d * px_d < Decimal(MIN_ORDER_USD)):
                 return False, "below venue minimum 10" if amount > 0 else "quantity rounds to zero"
             cid = order_cloid(cloid)
-            if cid.lower() in sent_ids(SENT):
-                return False, f"already sent under {cid}: reconcile before retry"
+            held_why = lookup_first(sym, cid, reduce_only=side < 0)
+            if held_why:
+                return False, (f"already sent under {cid}: reconcile before retry" if held_why == DUPLICATE_SKIP else held_why)
             self._floor = max(Decimal(0), held - amount_d) if side < 0 else held
             try:
                 record_sent(cid, order={"coin": sym, "side": side, "qty": amount, "pass": getattr(v, "pass_id", None)})
@@ -2748,14 +2819,18 @@ class MainnetSpot:
             except OSError:                          # as MainnetVenue.submit: a buy is refused, a sale (a reduction) still goes
                 if side > 0:
                     raise
-            r = v.ex.create_order(sym, "market", "buy" if side > 0 else "sell", amount, float(v.ex.price_to_precision(sym, float(px_d))),
-                                  {"clientOrderId": cid, "slippage": MAX_SLIPPAGE})
+            with localcontext():
+                price = float(v.ex.price_to_precision(sym, float(px_d)))
+                r = v.ex.create_order(sym, "market", "buy" if side > 0 else "sell", amount, price,
+                                      {"clientOrderId": cid, "slippage": MAX_SLIPPAGE})
         except Exception as e:                       # ccxt raises many types; a failed spot order must not stop the cycle's checks
             drop = getattr(v, "_drop_if_stale_markets", None)
             if callable(drop):
                 drop(e)
             if recorded and refused_by_exchange(e):
                 inflight.record_close(SENT, cid, inflight.REJECT, detail=f"{type(e).__name__}: {str(e)[:120]}")
+            elif recorded and isinstance(e, RuntimeError) and str(e).startswith("refusing"):
+                inflight.record_close(SENT, cid, inflight.UNSENT, detail=f"{type(e).__name__}: {str(e)[:120]}")
             return False, f"{type(e).__name__}: {str(e)[:200]}"
         if recorded:
             inflight.record_close(SENT, cid, inflight.outcome_of(r))
@@ -2787,6 +2862,30 @@ def spot_on() -> bool:
 def spot_leg(venue, mode: Optional[str], state: Path = BOOK):
     """The pass's spot leg: MainnetSpot with the switch on and a unified account (design note section 1), NoSpot otherwise, as before."""
     return MainnetSpot(venue, state) if spot_on() and mode == UNIFIED else NoSpot(state)
+
+
+def _would_trip_pre(acct: Optional[dict], cfg: dict, cap: float, now: pd.Timestamp) -> bool:
+    """True when account equity already breaches drawdown/day limits against prior risk.json (in-memory only, never writes)."""
+    if not isinstance(acct, dict) or not RISK.exists():
+        return False
+    raw_eq = acct.get("equity")
+    try:
+        eq = float("nan") if isinstance(raw_eq, bool) else float(raw_eq)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(eq):
+        return False
+    try:
+        st = json.loads(RISK.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(st, dict) or not st:
+        return False
+    day, dd, dl = str(now.date()), float(cfg["max_dd"]), float(cfg["max_day"])
+    if hx.check_halt(min(eq, cap), dict(st), day, max_dd=dd, max_day=dl, at=now):
+        return True
+    real_st = st.get("real")
+    return bool(isinstance(real_st, dict) and real_st and hx.check_halt(eq, dict(real_st), day, max_dd=dd, max_day=dl, at=now))
 
 
 def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, post: Callable = requests.post, exchange=None,
@@ -2845,13 +2944,17 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     if not cur_a_after_rd or _arm_token(cur_a_after_rd) != _arm_token(a):
         return {"status": "held", "reason": "arm record changed during pass; re-reading on next pass"}
 
-    def _disarm_with_stops(why_short: str, why_label: str) -> dict:
+    tripped_pre = risk_tripped()
+    would_trip_pre = tripped_pre != RISK_UNREADABLE and _would_trip_pre(r.get("account"), cfg, effective_cap, now)
+    closing_pre = FLATTEN.exists() or (bool(tripped_pre) and tripped_pre != RISK_UNREADABLE) or would_trip_pre
+
+    def _disarm_with_stops(why_short: str, why_label: str, *, preserve_stops: bool = False) -> dict:
         cur_before = armed()
         if not cur_before or _arm_token(cur_before) != _arm_token(a):
             return {"status": "held", "reason": "arm record changed before disarm; leaving newer arm intact"}
         acct = r.get("account")
         held = sorted(acct.get("positions") or {}) if isinstance(acct, dict) else None       # None: the account was not read
-        keep_stops = switch_on("flatten_keeps_stops", cfg) and held != []
+        keep_stops = (switch_on("flatten_keeps_stops", cfg) or closing_pre or preserve_stops) and held != []
         if keep_stops:
             # Audit E04 (2026-11-21): with positions open, or none known, the reduce-only stops are all that is left protecting them once
             # the loop disarms, so they stay. Only an account read as flat has its stops cancelled first, as before.
@@ -2879,10 +2982,19 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     if cap_mismatch_reason and not FLATTEN.exists():
         return _disarm_with_stops(cap_mismatch_reason, cap_mismatch_reason)
     blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ("halt", "flat_start", "dry_run", "within_cap", "host", "foreign_stops", "open_orders", "clock")]      # host: checked above
+    blocking = [i for i in blocking if i["key"] != "exch_stops" and (i["key"] != "testnet" or require_testnet_gate(env))]
     hard = [i for i in blocking if not is_soft(i)]
+    hard_close_reason: Optional[str] = None
+    hard_close_short: Optional[str] = None
     if hard:
-        why = "; ".join(i["label"] for i in hard)
-        return _disarm_with_stops("readiness failed: " + "; ".join(i["key"] for i in hard), "readiness failed: " + why)
+        why_short = "readiness failed: " + "; ".join(i["key"] for i in hard)
+        why_label = "readiness failed: " + "; ".join(i["label"] for i in hard)
+        identity_bad = any(i["key"] in ("address", "agent", "launcher", "agent_approved", "mode", "armed") for i in hard)
+        if not closing_pre or identity_bad:
+            return _disarm_with_stops(why_short, why_label, preserve_stops=any(i["key"] == "funds" for i in hard))
+        hard_close_reason, hard_close_short = why_label, why_short
+    close_only_reason = cap_mismatch_reason or hard_close_reason
+    close_only_short = cap_mismatch_reason or hard_close_short
     soft = [i for i in blocking if is_soft(i)]
     hold = _hold(now, soft)
     fs = next((i for i in r["items"] if i.get("key") == "foreign_stops" and not i.get("ok") and not i.get("soft")), None)
@@ -2906,7 +3018,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     cur_a, cur_cfg = armed(), config()
     if not cur_a or _arm_token(cur_a) != _arm_token(a):
         return {"status": "held", "reason": "arm record changed during pass; re-reading on next pass"}
-    if not cap_mismatch_reason and abs(float(cur_cfg["cap_usd"]) - effective_cap) > 1e-6:
+    if not close_only_reason and abs(float(cur_cfg["cap_usd"]) - effective_cap) > 1e-6:
         return {"status": "held", "reason": "capital cap changed during pass; re-reading on next pass"}
     addr, key = env.get("HL_MAINNET_ADDRESS", "").strip(), env.get("HL_MAINNET_AGENT_KEY", "").strip()
     if not key or addr.lower() != cfg["address"].lower():
@@ -2926,14 +3038,14 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     ex = exchange if exchange is not None else (shared_exchange(addr, key)[0] if reuse_exchange else make_exchange(addr, key))
     try:
         setattr(ex, "_apex_expected_arm", a)
-        if cap_mismatch_reason or exchange is None:  # set at every pass: a kept object never carries an earlier pass's flag
-            setattr(ex, "_apex_close_only", bool(cap_mismatch_reason))
+        if close_only_reason or exchange is None:  # set at every pass: a kept object never carries an earlier pass's flag
+            setattr(ex, "_apex_close_only", bool(close_only_reason))
     except (AttributeError, TypeError):
         pass
     del key
     _tell_once("key", "", "")
     venue = MainnetVenue(ex, addr, effective_cap, post, builder_markets((r.get("account") or {}).get("mode"), cfg))
-    if cap_mismatch_reason:
+    if close_only_reason:
         venue.close_only = True
     try:
         venue.pass_id = now.isoformat(timespec="seconds")  # in each order's in-flight record (inflight.py); a record only
@@ -2956,11 +3068,11 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         if not _load(TOLD).get("risk_unreadable", "").startswith("restored"):
             _tell_once("risk_unreadable", "", "")
     halted, flat = HALT.exists(), FLATTEN.exists()
-    if cap_mismatch_reason and not flat:
-        return _disarm_with_stops(cap_mismatch_reason, cap_mismatch_reason)
     closing = flat or (bool(tripped) and tripped != RISK_UNREADABLE)
+    if close_only_reason and not (flat if cap_mismatch_reason and not hard_close_reason else (closing or would_trip_pre)):
+        return _disarm_with_stops(close_only_short, close_only_reason)
     t_open = time.monotonic()
-    if closing and not switch_on("flatten_keeps_stops", cfg) and "builder_dex" not in unread:     # the stops come off first, under HALT too
+    if closing and not (switch_on("flatten_keeps_stops", cfg) or bool(hard_close_reason)) and "builder_dex" not in unread:     # the stops come off first, under HALT too
         _exch_stops(venue, cfg, now, flatten=True)
     # With flatten_keeps_stops on (audit E03, 2026-11-21) they are not cancelled first. Reduce-only, they cannot add to what the closes
     # take off, and the sync after the run (it runs whenever the book is being closed) cancels the stop of every position the pass closed
@@ -2968,8 +3080,9 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     foreign_fail_hold = sw.FOREIGN_WATERMARK and not foreign_ok
     foreign_reduce = (sw.FOREIGN_HALT_REDUCE and halted and not flat and not closing and not hold
                       and not foreign_fail_hold and _is_foreign_halt(foreign))
-    lo = True if cap_mismatch_reason else ((limits_only or hold or halted or foreign_fail_hold) and not flat)      # cap-mismatch pass stays strictly close-only (FLATTEN runs via hx.watch; lifting FLATTEN mid-pass never opens)
+    lo = True if close_only_reason else ((limits_only or hold or halted or foreign_fail_hold) and not flat)      # close-only pass stays strictly close-only (FLATTEN/trip runs via hx.watch; lifting FLATTEN mid-pass never opens)
     transfer_delta = 0.0
+    spot = None
     try:
         with se.state_lock(wait_s=LOCK_WAIT_S, path=LOCK):     # the mainnet book's own lock: a testnet pass never holds this pass up
             _tell_once("locked", "", "")
@@ -2996,40 +3109,48 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     if reuse_exchange and isinstance(out, dict):
         # Belt-and-suspenders: drop cached shared_exchange if any order or stop in the pass hit a market-metadata refusal
         # so the very next pass reloads fresh market tables (protecting FLATTEN closes from up to EX_MAX_AGE_H stale tables).
-        order_errs = [entry.get("error") for entry in (out.get("orders") or []) if isinstance(entry, dict) and not entry.get("ok")]
-        stop_errs = [e for e in (stops.get("errors") or [])] if isinstance(stops, dict) else []
-        if any(_is_market_metadata_refusal(err) for err in (*order_errs, *stop_errs, out.get("error"))):
+        fill_errs = [entry.get("error") for entry in (out.get("fills") or []) if isinstance(entry, dict) and not entry.get("ok")]
+        stop_errs = (
+            [stops.get("error"), *((stops.get("failed") or {}).values() if isinstance(stops.get("failed"), Mapping) else ())]
+            if isinstance(stops, dict) else []
+        )
+        if any(_is_market_metadata_refusal(err) for err in (*fill_errs, *stop_errs, out.get("error"))):
             drop_exchange()
-    if cap_mismatch_reason:
-        # Pending FLATTEN ran close-only first so risk reduction was never blocked.
-        # Keep close-only retries active while FLATTEN is still set and positions remain open (e.g., flatten_incomplete)
+    if close_only_reason:
+        # Pending FLATTEN / drawdown close ran close-only first so risk reduction was never blocked.
+        # Keep close-only retries active while FLATTEN/trip is still active and positions remain open (e.g., flatten_incomplete)
         # or any venue sub-dex (e.g. builder_dex under PARTIAL_ACCOUNT_READ) was unread so flatness is not proven.
         try:
             rem_pos = venue.account()[1]
             rem_unread = set(unread) | set(getattr(venue, "unread", None) or [])
             if rem_unread:
                 rem_pos = None
+            elif isinstance(spot, MainnetSpot) and spot.holding() > 0:
+                rem_pos = {**(rem_pos or {}), hx.SPOT_SYMBOL: spot.holding()}
         except Exception:
             rem_pos = None
-        still_closing = FLATTEN.exists() and (
+        tripped_end = risk_tripped()
+        active_close = FLATTEN.exists() or (bool(hard_close_reason) and bool(tripped_end) and tripped_end != RISK_UNREADABLE)
+        still_closing = active_close and (
             (isinstance(out, dict) and out.get("status") == "flatten_incomplete")
             or bool(rem_pos)
             or rem_pos is None
         )
         if still_closing:
             _tell_once(
-                "cap_mismatch_flatten",
-                cap_mismatch_reason,
-                f"APEX MAINNET: {cap_mismatch_reason}, but FLATTEN has not closed every position yet. Staying armed in close-only mode (zero openings allowed) to retry closes until flat.",
+                "cap_mismatch_flatten" if cap_mismatch_reason else "hard_readiness_flatten",
+                close_only_reason,
+                f"APEX MAINNET: {close_only_reason}, but close-only flatten has not closed every position yet. Staying armed in close-only mode (zero openings allowed) to retry closes until flat.",
             )
             if isinstance(out, dict):
-                out["close_only_retry"] = cap_mismatch_reason
+                out["close_only_retry"] = close_only_reason
         else:
             cur_end = armed()
             if cur_end and _arm_token(cur_end) == _arm_token(a):
-                keep_end = switch_on("flatten_keeps_stops", cfg)
+                held_end = rem_pos is None or bool(rem_pos)
+                keep_end = switch_on("flatten_keeps_stops", cfg) or (bool(hard_close_reason) and held_end)
                 rem_left = _stops_left(xs.status(STATE)) if keep_end else _stops_before_disarm(env, cfg, now, exchange, expected_arm=a)
-                if disarm(cap_mismatch_reason, expected_arm=a):
+                if disarm(close_only_short, expected_arm=a):
                     if rem_left and keep_end:
                         try:
                             with se.state_lock(wait_s=10.0, path=CONFIG.parent / ".cfg.lock"):
@@ -3038,10 +3159,10 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
                         except Exception:
                             pass  # never let stop-bookkeeping lock contention suppress the disarm alert below
                     did_flat = isinstance(out, dict) and out.get("status") == "flattened"
-                    prefix = "APEX MAINNET DISARMED after FLATTEN pass" if did_flat else "APEX MAINNET DISARMED (cap mismatch; no openings allowed)"
-                    _alert(f"{prefix}: {cap_mismatch_reason}.{rem_left}")
+                    prefix = "APEX MAINNET DISARMED after FLATTEN pass" if did_flat else f"APEX MAINNET DISARMED ({'cap mismatch; ' if cap_mismatch_reason else ''}no openings allowed)"
+                    _alert(f"{prefix}: {close_only_reason}.{rem_left}")
                     if isinstance(out, dict):
-                        out["disarmed_after_flatten"] = cap_mismatch_reason
+                        out["disarmed_after_flatten"] = close_only_reason
     if isinstance(out, dict):                        # how long the pass took, for the record: before the venue was ready, and the run itself
         out["full"] = not lo
         out["timing"] = {"ready_s": round(t_open - t_start, 1), "run_s": round(t_run - t_open, 1), "orders": len(out.get("orders") or [])}
@@ -3158,10 +3279,25 @@ def _day_start_ms(day_str, fallback_now: pd.Timestamp) -> int:
     return int(t.normalize().timestamp() * 1000)
 
 
+def _real_equity_now(venue) -> Optional[float]:
+    for attr in ("limit_equity", "real_account"):
+        fn = getattr(venue, attr, None)
+        if not callable(fn):
+            continue
+        try:
+            res = fn()
+            v = float(res[0] if attr == "real_account" else res)
+        except Exception:
+            continue
+        if math.isfinite(v) and v >= 0.0:
+            return v
+    return None
+
+
 def _adjust_risk_for_transfers(venue, cfg: dict, now: pd.Timestamp, *, mode: Optional[str] = None) -> float:
     """Audit E09 (oms_switches.TRANSFER_ADJUST): adjust peak and day_start in risk.json (both capped and real sub-record)
-    for external deposits/withdrawals via apex.risk_guardrails.adjust_risk_for_transfers so withdrawals never cause false
-    drawdown flattens and deposits never mask real trading losses. Sticky tripped is never cleared. Never raises."""
+    for external deposits/withdrawals via apex.risk_guardrails so withdrawals never cause false drawdown flattens and
+    deposits never mask real trading losses. Sticky tripped (including .bak) is never cleared. Never raises."""
     from . import oms_switches as sw
     if not sw.TRANSFER_ADJUST:
         return 0.0
@@ -3174,13 +3310,14 @@ def _adjust_risk_for_transfers(venue, cfg: dict, now: pd.Timestamp, *, mode: Opt
         except Exception:
             pass
         return 0.0
-    if risk_tripped() == RISK_UNREADABLE:
+    trip = risk_tripped()
+    if trip == RISK_UNREADABLE:
         return 0.0
     fn = getattr(venue, "non_funding_ledger", None)
     if not callable(fn):
         return 0.0
     try:
-        from ..risk_guardrails import adjust_risk_for_transfers
+        from ..risk_guardrails import _finite, _iso_utc_ms, _shift_baseline, _transfer_window_deltas, adjust_risk_for_transfers
         wm = _load(TRANSFER_WATERMARK)
         last_ms = int(wm.get("last_ms") or 0)
         if last_ms <= 0:
@@ -3190,27 +3327,58 @@ def _adjust_risk_for_transfers(venue, cfg: dict, now: pd.Timestamp, *, mode: Opt
         st = _load(RISK)
         if not isinstance(st, dict) or not st or st.get("tripped") == RISK_UNREADABLE:
             return 0.0
-        transfer_args = {"last_transfer_ms": last_ms, "account_address": getattr(venue, "address", None) or cfg.get("address"),
-                         "unified": mode == UNIFIED}
-        new_st, delta_cap, newest_ms = adjust_risk_for_transfers(
-            st, transfers, day_start_ms=_day_start_ms(st.get("day"), now), **transfer_args
-        )
+        addr = getattr(venue, "address", None) or cfg.get("address")
+        addr_l = addr.lower() if addr else None
+        unified = mode == UNIFIED
+        transfer_args = {"last_transfer_ms": last_ms, "account_address": addr, "unified": unified}
         cap = float(cfg.get("cap_usd") or 0.0)
-        if cap > 0 and newest_ms > last_ms:
-            if new_st.get("peak") is not None:
-                new_st["peak"] = min(float(new_st["peak"]), cap)
-            if new_st.get("day_start") is not None:
-                new_st["day_start"] = min(float(new_st["day_start"]), cap)
-            if new_st.get("last") is not None:   # oms_switches.DAY_STOP_ACROSS_GAP: the book's last reading, capped as it was read
-                new_st["last"] = min(float(new_st["last"]), cap)
+        eq_after = _real_equity_now(venue) if cap > 0.0 else None
+        eq_before_ref = None
+        if cap > 0.0 and eq_after is None and isinstance(st.get("real"), dict):
+            for k in ("last", "day_start", "peak"):
+                v = _finite(st["real"].get(k))
+                if v is not None and v >= 0.0:
+                    eq_before_ref = v
+                    break
+        new_st = dict(st)
+        net_all, net_today, net_since_last, newest_ms, hashes, applied = _transfer_window_deltas(
+            new_st.get("transfer_hashes") or [],
+            transfers,
+            last_transfer_ms=last_ms,
+            day_start_ms=_day_start_ms(new_st.get("day"), now),
+            last_at_ms=_iso_utc_ms(new_st.get("last_at")) if "last" in new_st else None,
+            address=addr_l,
+            unified=unified,
+        )
+        if cap > 0.0 and (eq_after is not None or eq_before_ref is not None):
+            def _cap_d(raw_d: float) -> float:
+                if raw_d == 0.0:
+                    return 0.0
+                if eq_after is not None:
+                    return min(eq_after, cap) - min(max(0.0, eq_after - raw_d), cap)
+                return min(max(0.0, eq_before_ref + raw_d), cap) - min(eq_before_ref, cap)
+            d_all, d_today, d_last = _cap_d(net_all), _cap_d(net_today), _cap_d(net_since_last)
+        else:
+            d_all, d_today, d_last = net_all, net_today, net_since_last
+        cap_lim = cap if cap > 0.0 else None
+        _shift_baseline(new_st, "peak", d_all, cap=cap_lim)
+        _shift_baseline(new_st, "day_start", d_today, drop_extra="day", cap=cap_lim)
+        _shift_baseline(new_st, "last", d_last, drop_extra="last_at", cap=cap_lim)
+        new_st["transfer_hashes"] = hashes
+        delta_cap = d_all
         delta_real = 0.0
+        real_applied = False
         if isinstance(st.get("real"), dict):
+            old_r_hashes = set(st["real"].get("transfer_hashes") or [])
             new_real, delta_real, newest_real_ms = adjust_risk_for_transfers(
                 st["real"], transfers, day_start_ms=_day_start_ms(st["real"].get("day"), now), **transfer_args
             )
             new_st["real"] = new_real
             newest_ms = max(newest_ms, newest_real_ms)
-        if newest_ms > last_ms:
+            real_applied = bool(set(new_real.get("transfer_hashes") or []) - old_r_hashes)
+        if trip and not new_st.get("tripped"):
+            new_st["tripped"] = trip
+        if newest_ms > last_ms or applied or real_applied:
             _save(RISK, new_st)
         _save(TRANSFER_WATERMARK, {"last_ms": int(newest_ms), "at": now.isoformat(timespec="seconds")})
         return float(delta_real if isinstance(st.get("real"), dict) else delta_cap)

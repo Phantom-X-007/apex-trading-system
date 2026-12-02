@@ -22,6 +22,8 @@ MAJORS: AbstractSet[str] = frozenset({"BTC", "ETH"})
 
 
 def _finite(x: Any) -> Optional[float]:
+    if isinstance(x, bool):
+        return None
     try:
         v = float(x)
     except (TypeError, ValueError):
@@ -199,7 +201,10 @@ def stepped_reentry_weights(
 
 
 # ------------------------------------------------------------------------------------------------ E09: Transfer-adjusted risk baseline
-_TRANSFER_TYPES = frozenset({"deposit", "withdraw", "accountClassTransfer", "spotTransfer", "internalTransfer", "subAccountTransfer"})
+_TRANSFER_TYPES = frozenset({
+    "deposit", "withdraw", "accountClassTransfer", "spotTransfer", "internalTransfer",
+    "subAccountTransfer", "send", "vaultDeposit", "vaultCreate", "vaultWithdraw",
+})
 
 
 def _transfer_delta_usd(ev: Mapping[str, Any], address: Optional[str], unified: bool) -> Optional[float]:
@@ -208,28 +213,109 @@ def _transfer_delta_usd(ev: Mapping[str, Any], address: Optional[str], unified: 
     kind = str(delta.get("type") or "")
     if kind not in _TRANSFER_TYPES:
         return None
-    raw = delta.get("usdc") if delta.get("usdc") is not None else delta.get("usdcValue")
+    tok_s = ""
+    if kind in ("send", "spotTransfer"):
+        tok = delta.get("token")
+        tok_s = str(tok).strip() if tok is not None else ""
+        if tok_s and tok_s.split(":")[0].strip().upper() != "USDC":
+            return None
+    if kind == "vaultWithdraw":
+        raw = delta.get("netWithdrawnUsd")
+        if raw is None:
+            raw = delta.get("usdc") if delta.get("usdc") is not None else delta.get("usdcValue")
+    else:
+        raw = delta.get("usdc") if delta.get("usdc") is not None else delta.get("usdcValue")
+        if raw is None and kind in ("send", "spotTransfer"):
+            raw = delta.get("amount")
     amt = _finite(raw)
     if amt is None:
         return None
-    if kind == "withdraw":
+    if kind in ("withdraw", "vaultDeposit", "vaultCreate"):
         return -abs(amt)
-    if kind == "deposit":
+    if kind in ("deposit", "vaultWithdraw"):
         return abs(amt)
     if kind == "accountClassTransfer":
         to_perp = delta.get("toPerp")
         if unified or not isinstance(to_perp, bool):
             return None
         return abs(amt) if to_perp else -abs(amt)
-    if address:
-        user, destination = delta.get("user"), delta.get("destination")
-        if not isinstance(user, str) or not user or not isinstance(destination, str) or not destination:
+    user, destination = delta.get("user"), delta.get("destination")
+    if kind == "send" and isinstance(user, str) and user and isinstance(destination, str) and destination and user.lower() == destination.lower():
+        if address and user.lower() != address:
             return None
-        sent, received = user.lower() == address, destination.lower() == address
-        if sent == received:
-            return None
-        return -abs(amt) if sent else abs(amt)
-    return amt
+        if not unified and ("sourceDex" in delta or "destinationDex" in delta):
+            src = str(delta.get("sourceDex") or "").strip().lower()
+            dst = str(delta.get("destinationDex") or "").strip().lower()
+            if dst == "" and src != "":
+                return abs(amt)
+            if src == "" and dst != "":
+                return -abs(amt)
+        return 0.0
+    if not address or not isinstance(user, str) or not user or not isinstance(destination, str) or not destination:
+        return None
+    sent, received = user.lower() == address, destination.lower() == address
+    if sent == received:
+        return None
+    return -abs(amt) if sent else abs(amt)
+
+
+def _transfer_window_deltas(
+    seen_in: Sequence[Any],
+    transfers: Sequence[Mapping[str, Any]],
+    *,
+    last_transfer_ms: int,
+    day_start_ms: int,
+    last_at_ms: Optional[int],
+    address: Optional[str],
+    unified: bool,
+) -> Tuple[float, float, float, int, List[str], bool]:
+    """Sum unseen capital flows in chronological order, keeping hash insertion order and deduping boundary-ms events."""
+    seen_list: List[str] = []
+    seen_hashes: set[str] = set()
+    for item in seen_in:
+        s = str(item)
+        if s not in seen_hashes:
+            seen_hashes.add(s)
+            seen_list.append(s)
+    net_all = net_today = net_since_last = 0.0
+    newest_ms = int(last_transfer_ms)
+    applied = False
+    for ev in sorted((x for x in transfers if isinstance(x, Mapping)), key=lambda x: int(_finite(x.get("time")) or 0)):
+        t = int(_finite(ev.get("time")) or 0)
+        if t < last_transfer_ms:
+            continue
+        amt = _transfer_delta_usd(ev, address, unified)
+        if amt is None or amt == 0.0:
+            continue
+        h = str(ev.get("hash") or f"{t}:{amt}")
+        if h in seen_hashes:
+            continue
+        seen_hashes.add(h)
+        seen_list.append(h)
+        applied = True
+        net_all += amt
+        if t >= day_start_ms:
+            net_today += amt
+        if last_at_ms is not None and t > last_at_ms:
+            net_since_last += amt
+        if t > newest_ms:
+            newest_ms = t
+    return net_all, net_today, net_since_last, newest_ms, seen_list[-200:], applied
+
+
+def _shift_baseline(out: dict, key: str, delta: float, *, drop_extra: Optional[str] = None, cap: Optional[float] = None) -> None:
+    if delta == 0.0:
+        return
+    val = _finite(out.get(key))
+    if val is None:
+        return
+    nxt = val + delta
+    if nxt > 0.0:
+        out[key] = min(nxt, cap) if cap is not None and cap > 0.0 else nxt
+    else:
+        out.pop(key, None)
+        if drop_extra:
+            out.pop(drop_extra, None)
 
 
 def adjust_risk_for_transfers(
@@ -252,43 +338,20 @@ def adjust_risk_for_transfers(
     """
     out = dict(risk_state)
     address = account_address.lower() if account_address else None
-    seen_hashes = set(out.get("transfer_hashes") or [])
-    net_all = 0.0
-    net_today = 0.0
-    net_since_last = 0.0                     # oms_switches.DAY_STOP_ACROSS_GAP: transfers after the last reading move it ("last")
     last_at_ms = _iso_utc_ms(out.get("last_at")) if "last" in out else None
-    newest_ms = int(last_transfer_ms)
-    for ev in sorted((x for x in transfers if isinstance(x, Mapping)), key=lambda x: int(_finite(x.get("time")) or 0)):
-        t = int(_finite(ev.get("time")) or 0)
-        if t <= last_transfer_ms:
-            continue
-        amt = _transfer_delta_usd(ev, address, unified)
-        if amt is None or amt == 0.0:
-            continue
-        h = str(ev.get("hash") or f"{t}:{amt}")
-        if h in seen_hashes:
-            continue
-        seen_hashes.add(h)
-        net_all += amt
-        if t >= day_start_ms:
-            net_today += amt
-        if last_at_ms is not None and t > last_at_ms:
-            net_since_last += amt
-        if t > newest_ms:
-            newest_ms = t
-    if net_all != 0.0:
-        peak = _finite(out.get("peak"))
-        if peak is not None:
-            out["peak"] = max(0.0, peak + net_all)
-    if net_today != 0.0:
-        ds = _finite(out.get("day_start"))
-        if ds is not None:
-            out["day_start"] = max(0.0, ds + net_today)
-    if net_since_last != 0.0:
-        last = _finite(out.get("last"))
-        if last is not None:
-            out["last"] = max(0.0, last + net_since_last)
-    out["transfer_hashes"] = sorted(seen_hashes)[-200:]
+    net_all, net_today, net_since_last, newest_ms, hashes, _ = _transfer_window_deltas(
+        out.get("transfer_hashes") or [],
+        transfers,
+        last_transfer_ms=last_transfer_ms,
+        day_start_ms=day_start_ms,
+        last_at_ms=last_at_ms,
+        address=address,
+        unified=unified,
+    )
+    _shift_baseline(out, "peak", net_all)
+    _shift_baseline(out, "day_start", net_today, drop_extra="day")
+    _shift_baseline(out, "last", net_since_last, drop_extra="last_at")
+    out["transfer_hashes"] = hashes
     return out, net_all, newest_ms
 
 

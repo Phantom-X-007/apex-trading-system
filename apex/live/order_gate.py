@@ -267,7 +267,7 @@ class OrderGate:
 
     def check_manipulation_veto(self, order, pos: Mapping[str, float], passed: List,
                                 tokens: frozenset[str] | None) -> Optional[str]:
-        if order.reduce_only:
+        if order.reduce_only or self._reduces(order, pos, passed):
             return None
         if tokens is not None and order.coin.upper() not in tokens:
             return None
@@ -292,13 +292,27 @@ class OrderGate:
             pass
         return APEX_MANIPULATION_ALERT_INVALID if tokens is None else APEX_SELF_DEFENCE_NO_HOLD
 
-    def _reduces(self, o, pos: Mapping[str, float]) -> bool:
+    def _reduces(self, o, pos: Mapping[str, float], passed: List = ()) -> bool:
         if o.reduce_only:
             return True
-        if o.coin != self.hedge_coin or o.side != -1 or self.spot_qty is None or not math.isfinite(float(self.spot_qty)):
+        if o.coin != self.hedge_coin or o.side != -1 or self.spot_qty is None:
             return False
-        net = float(self.spot_qty) + float(pos.get(o.coin, 0.0))
-        return net > 0 and net - o.qty >= -TOL * max(net, 1.0)
+        raw_cur = pos.get(o.coin, 0.0)
+        if any(isinstance(v, bool) for v in (self.spot_qty, o.qty, raw_cur)):
+            return False
+        try:
+            spot, qty, cur, already = float(self.spot_qty), float(o.qty), float(raw_cur), 0.0
+            for p in passed:
+                if p.coin == o.coin and p.side == o.side:
+                    if isinstance(p.qty, bool):
+                        return False
+                    already += float(p.qty)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not (math.isfinite(spot) and spot >= 0 and math.isfinite(qty) and qty > 0 and math.isfinite(cur) and math.isfinite(already)):
+            return False
+        net = spot + cur - already
+        return net > 0 and net - qty >= -TOL * max(net, 1.0)
 
     def day_loss(self, equity: float) -> Optional[float]:
         if not _finite_pos(self.day_start) or not _finite_pos(equity):
@@ -352,19 +366,19 @@ class OrderGate:
                 why.append(f"format: coin {o.coin!r}, side {o.side!r}, qty {o.qty!r}, price {o.mid!r}")
             if o.cloid in cloids:
                 why.append(f"duplicate: client id {o.cloid} already in this cycle")
-            reduces = fmt_ok and self._reduces(o, pos)
+            reduces = fmt_ok and self._reduces(o, pos, passed)
             if fmt_ok and not o.reduce_only:
-                if alert_pending:
-                    alert_tokens = self._read_manipulation_alert()
-                    alert_pending = False
-                if alert_tokens is None or alert_tokens:
-                    code = self.check_manipulation_veto(o, pos, passed, alert_tokens)
-                    if code is not None:
-                        why.append(code)
-                        blocked_codes[o.coin] = code
                 cur = float(pos.get(o.coin, 0.0))
                 usd = o.qty * o.mid
                 if not reduces:
+                    if alert_pending:
+                        alert_tokens = self._read_manipulation_alert()
+                        alert_pending = False
+                    if alert_tokens is None or alert_tokens:
+                        code = self.check_manipulation_veto(o, pos, passed, alert_tokens)
+                        if code is not None:
+                            why.append(code)
+                            blocked_codes[o.coin] = code
                     why.extend(whole)
                     if not math.isfinite(cur):          # NaN failed `cur * side >= 0`, so the position check measured from flat
                         why.append(f"position: {o.coin} held {cur!r}, not a finite number")
@@ -378,20 +392,20 @@ class OrderGate:
                         why.append(f"duplicate: a second opening order on {o.coin} in this cycle")
                     if o.coin != self.hedge_coin and eq_ok and usd > self.max_order_equity * equity * (1 + TOL):
                         why.append(f"size: ${usd:,.2f} is {usd / equity:.1%} of equity, over the {self.max_order_equity:.0%} an order")
-                w = targets.get(o.coin)
-                if w is None or isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w) or w == 0:
-                    why.append(f"target: {o.coin} has no approved target to open toward")
-                elif (w > 0) != (o.side > 0):
-                    why.append(f"target: a {'buy' if o.side > 0 else 'sell'} against the target {w:+.4f}")
-                elif eq_ok:
-                    base = cur if cur * o.side >= 0 else 0.0     # a flip's close goes first, as a reduce-only order of its own
-                    after = abs(base + o.side * o.qty) * o.mid / equity
-                    if after > abs(w) * (1 + TOL) + 1e-9:
-                        why.append(f"position: {o.coin} would be {after:.4f} of equity, past its target {abs(w):.4f}")
-                    if self.net_spot and o.coin == self.hedge_coin and _finite_pos(self.spot_qty):
-                        after = abs(base + o.side * o.qty + float(self.spot_qty)) * o.mid / equity     # the pair's net exposure
-                    if after > self.max_coin * (1 + TOL) + 1e-9:
-                        why.append(f"position: {o.coin} would be {after:.4f} of equity, past the coin cap {self.max_coin:.2f}")
+                    w = targets.get(o.coin)
+                    if w is None or isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w) or w == 0:
+                        why.append(f"target: {o.coin} has no approved target to open toward")
+                    elif (w > 0) != (o.side > 0):
+                        why.append(f"target: a {'buy' if o.side > 0 else 'sell'} against the target {w:+.4f}")
+                    elif eq_ok:
+                        base = cur if cur * o.side >= 0 else 0.0     # a flip's close goes first, as a reduce-only order of its own
+                        after = abs(base + o.side * o.qty) * o.mid / equity
+                        if after > abs(w) * (1 + TOL) + 1e-9:
+                            why.append(f"position: {o.coin} would be {after:.4f} of equity, past its target {abs(w):.4f}")
+                        if self.net_spot and o.coin == self.hedge_coin and _finite_pos(self.spot_qty):
+                            after = abs(base + o.side * o.qty + float(self.spot_qty)) * o.mid / equity     # the pair's net exposure
+                        if after > self.max_coin * (1 + TOL) + 1e-9:
+                            why.append(f"position: {o.coin} would be {after:.4f} of equity, past the coin cap {self.max_coin:.2f}")
             ok = not why
             if ok:
                 passed.append(o)

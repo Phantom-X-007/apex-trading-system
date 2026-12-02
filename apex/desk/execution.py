@@ -877,13 +877,13 @@ class Executioner:
         cur_mids: Dict[str, float] = dict(mids)
         refreshed_once = False
 
-        def ensure_fresh(o: Order) -> Tuple[Optional[Order], Optional[Fill]]:
-            """OMS M1: refresh mids when older than max_mid_age_s. Reductions never block; openings without a fresh quote skip."""
+        def ensure_fresh(o: Order, force: bool = False) -> Tuple[Optional[Order], Optional[Fill]]:
+            """OMS M1: refresh mids when older than max_mid_age_s (or forced after a slice pause). Reductions never block; openings without a fresh quote skip."""
             nonlocal mid_at, cur_mids, refreshed_once
-            if self.max_mid_age_s is None:
+            if not force and self.max_mid_age_s is None:
                 return o, None
             age = self.clock() - mid_at
-            if age > self.max_mid_age_s:
+            if force or (refreshed_once and not cur_mids) or age > self.max_mid_age_s:
                 try:
                     self.venue.refresh()
                     got_mids = self.venue.mids()
@@ -930,22 +930,12 @@ class Executioner:
             for k, o in enumerate(kids):
                 if k:
                     self.pause(SLICE_PAUSE_S)
-                    self.venue.refresh()
-                    got_mids = self.venue.mids()
-                    if isinstance(got_mids, Mapping) and got_mids:
-                        cur_mids = {str(c): float(v) for c, v in got_mids.items() if _num(v) is not None}
-                        mid_at = self.clock()
-                        refreshed_once = True
-                    fresh = cur_mids.get(o.coin)
-                    if fresh and math.isfinite(fresh) and fresh > 0:
-                        o = Order(o.coin, o.side, o.qty, o.reduce_only, fresh, o.cloid)
-                else:
-                    fresh_o, skip_f = ensure_fresh(o)
-                    if skip_f is not None:
-                        sent.append(o)
-                        fills.append(skip_f)
-                        continue
-                    o = fresh_o
+                fresh_o, skip_f = ensure_fresh(o, force=bool(k))
+                if skip_f is not None:
+                    sent.append(o)
+                    fills.append(skip_f)
+                    continue
+                o = fresh_o
                 sent.append(o)
                 fills.append(self.venue.submit(o))
         flush()
