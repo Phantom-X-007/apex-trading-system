@@ -689,7 +689,7 @@ const VIEWER_HIDDEN_TABS = {
 };
 const WORKSPACES = [
   { ws: "home", label: "Home", href: "#/home", icon: "home", q: "Capital & alpha command", group: "FUND PLATFORM", sections: ["home"] },
-  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v25.0 Atelier Design System · Paper + Live Mainnet Only, 13/13 Rust, 11/11 Fleet, 7 Live Rails, 20/20 Lake & F01–F08 Frontiers", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
+  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v26.0 Liquid-Glass Atelier · Paper + Live Mainnet Only, 13/13 Rust, 11/11 Fleet, 7 Live Rails, 20/20 Lake & F01–F08 Frontiers", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
   { ws: "trading", label: "Trading", href: "#/trade/positions", icon: "trade", q: "Live positions & performance", group: "FUND PLATFORM", sections: ["trade", "terminal", "markets", "coin"],
     primary: [["#/trade/positions", "Positions", "trade", "positions"], ["#/trade/performance", "Performance", "trade", "performance"], ["#/terminal", "Pro terminal", "terminal", null, true], ["#/markets/moving", "Markets", "markets", "moving", true]],
     lab: [["#/trade/closed", "Closed trades", "trade", "closed"], ["#/trade/models", "Model books", "trade", "models"], ["#/markets/arb", "Venue arbitrage", "markets", "arb"], ["#/markets/options", "Options", "markets", "options"], ["#/markets/outcomes", "Outcome markets", "markets", "outcomes"], ["#/markets/memes", "Memes", "markets", "memes"]] },
@@ -1532,7 +1532,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v25.0.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.0.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -2367,6 +2367,7 @@ function atelierLive(key) {
     const lens = UI.money === "live" ? "Live mainnet" : UI.money === "paper" ? `Paper${A.name ? " · " + A.name : ""}` : moneyWord();
     if (key === "home") {
       out.equity = { ok: !!A.ok, hide: HIDE, label: UI.money === "live" ? "Live mainnet value" : "Paper book value", src: A.ok ? lens : "",
+        badge: UI.money === "live" ? "Live mainnet" : UI.money === "paper" ? "Paper" : moneyWord(),
         equity: isNum(A.equity) ? A.equity : null, pnl: isNum(A.pnl) ? A.pnl : null, day: isNum(A.day) ? A.day : null,
         since: A.since ? `Since ${day(A.since)}` : "Since the count began", curve: Array.isArray(A.curve) ? A.curve : [],
         status: A.loading ? "Reading the account…" : A.notConnected ? "Not connected · add the public address on Go-Live" : (A.error ? "The account could not be read yet" : "Not connected yet"),
@@ -2391,6 +2392,18 @@ function atelierLive(key) {
     out.golive = { green: total === null ? null : items ? items.filter((i) => i && i.ok).length : (isNum(rd.green) ? rd.green : null), total };
   }
   return out;
+}
+
+// Wave 56: the full-viewport architectural environment behind every glass pane (body[data-at-env], drawn by atelier_os.css). One room per
+// workspace; the licensed TERMINAL edition has none, so the attribute is removed there and its ground stays plain obsidian.
+function applyAtelierEnv(R) {
+  const b = typeof document !== "undefined" ? document.body : null;
+  if (!b || !b.dataset) return;
+  const AT = typeof window !== "undefined" ? window.ApexAtelier : null;
+  let env = "";
+  if (!isLicensed() && AT && typeof AT.envFor === "function") { try { env = AT.envFor(R, { edition: UI.edition, viewer: VIEWER }) || ""; } catch (e) { env = ""; } }
+  if (env) { if (b.dataset.atEnv !== env) b.dataset.atEnv = env; }
+  else if (b.hasAttribute && b.hasAttribute("data-at-env")) b.removeAttribute("data-at-env");
 }
 
 // The editorial stage above the page: full on each workspace's primary page, a compact art banner elsewhere. Never in the licensed edition.
@@ -5800,7 +5813,7 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–55 v25.0.0 Atelier Design System, Paper + Live Mainnet Only, 7 Live Rails, 20/20 Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–56 v26.0.0 Liquid-Glass Atelier, Paper + Live Mainnet Only, 7 Live Rails, 20/20 Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
   out.push({ mnemonic: "FRONTIERS", label: "F01–F08 Causal Frontiers & Real-Lake Certification Truth Table", hint: "FRONTIERS · F01–F08", go: "#/risk/limits", focusSel: '[data-v23-frontiers-truth="1"]' });
   out.push({ mnemonic: "LIVERAILS", label: "7-Venue Live-Rail Readiness Matrix (74/74 Active -> 7 Disarmed Rails · 31 Retired Locked)", hint: "LIVERAILS · 7 RAILS", go: "#/strategies/stacks", focusSel: '[data-v23-1-live-rail-matrix="1"]' });
   out.push({ mnemonic: "LAKE20", label: "20/20 Data Lake 100% Utilization Suite (Wave 50-5 · 9 Causal Pillar Books)", hint: "LAKE20 · 20/20", go: "#/home/neural", focusSel: '[data-v23-1-lake-20="1"]' });
@@ -6210,6 +6223,7 @@ function render() {
   document.body.dataset.section = { home: "trading", terminal: "trading", trade: "trading", markets: "trading", coin: "trading", strategies: "research", intafaced: "trading", licensed: "trading" }[R.sec] || "system";
   applyBrand();
   applyEditionChrome();
+  applyAtelierEnv(R);                                      // Wave 56: the page's architectural environment (none in the licensed edition)
   const s = SECTIONS.find((x) => x.id === R.sec);
   const edPage = { intafaced: ["MM Command", "Quote, skew and hedge our own book · 3-plane isolated", "Intafaced MM desk"], licensed: ["Licensed Terminal", "Markets, execution algos and costs · IP firewall", "Licensed terminal"] }[R.sec];
   const licensed = UI.edition === "terminal";

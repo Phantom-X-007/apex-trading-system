@@ -1,11 +1,14 @@
-/* APEX Atelier Obsidian x Liquid-Glass Design System & Full-Estate Art Direction (window.ApexAtelier), Wave 55, v25.0.0.
+/* APEX Atelier Obsidian x Liquid-Glass Design System & Full-Estate Art Direction (window.ApexAtelier), Wave 56, v26.0.0.
    One renderer per workspace: a full-bleed editorial hero stage on every major page (Home, Strategies, Trading, Risk, Capital,
    Go-Live) and a compact art banner on the rest (War Room, Markets, System, Intafaced, Neural, Investor, Admin), the AURIX Home split
-   hero (live equity sparkline + 2x2 quick actions), the full-bleed bento deck, the NOVA system-scan radar and mission timeline,
-   MARATHON radial gauges, the rail edition pill and the rail vault card.
+   hero (live equity sparkline + 2x2 art-backed quick actions), the full-bleed bento deck, the NOVA system-scan radar and mission
+   timeline, MARATHON radial gauges, the rail edition pill and the rail vault card.
+   Wave 56: the page's full-viewport architectural environment (envFor: command, alpha, execution, aegis, treasury, orbital) that every
+   liquid-glass pane refracts, a floating frosted-glass dock with structured stat pills inside every art card, and the Trading
+   execution, Capital custody and Risk Aegis art decks.
    Zero external dependencies, zero network fetches, zero external URLs, esc() on every dynamic value, zero inline on*= handlers,
    deterministic markup (no random ids, so an unchanged page never redraws), viewer-safe links, and strictly firewalled out of the
-   APEX TERMINAL (licensed) edition: every renderer returns "" there. */
+   APEX TERMINAL (licensed) edition: every renderer, and envFor, returns "" there. */
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
@@ -13,10 +16,23 @@
 })(typeof window !== "undefined" ? window : (typeof globalThis !== "undefined" ? globalThis : this), function () {
   "use strict";
 
-  const VERSION = "25.0.0";
+  const VERSION = "26.0.0";
 
-  // 18 self-hosted artworks served at /static/art/*.png: 7 widescreen heroes (16:9) and 11 editorial cards (4:3).
+  // 30 self-hosted artworks served at /static/art/*.png: 7 widescreen heroes (16:9), 11 editorial cards (4:3), 6 full-viewport
+  // architectural environments (16:9, Wave 56) and 6 high-depth glass and scene plates (4:3, Wave 56).
   const ART = Object.freeze({
+    envCommand: "/static/art/bg-env-command.png",
+    envAlpha: "/static/art/bg-env-alpha.png",
+    envExecution: "/static/art/bg-env-execution.png",
+    envAegis: "/static/art/bg-env-aegis.png",
+    envTreasury: "/static/art/bg-env-treasury.png",
+    envOrbital: "/static/art/bg-env-orbital.png",
+    glassCaustics: "/static/art/art-glass-caustics-card.png",
+    venueMesh: "/static/art/art-venue-liquidity-mesh.png",
+    custodyMonolith: "/static/art/art-capital-custody-monolith.png",
+    basisPrism: "/static/art/art-alpha-basis-prism.png",
+    mevCore: "/static/art/art-mev-quantum-core.png",
+    aegisChamber: "/static/art/art-risk-aegis-chamber.png",
     heroHome: "/static/art/hero-home-horizon.png",
     heroStrategies: "/static/art/hero-strategies-constellation.png",
     heroTrading: "/static/art/hero-trading-execution.png",
@@ -38,6 +54,16 @@
   });
 
   const ART_ASSETS = Object.freeze(Object.values(ART));
+
+  // Wave 56: the six full-viewport environments (atelier_os.css draws body[data-at-env="<key>"]::before from these files).
+  const ENVS = Object.freeze({
+    command: ART.envCommand,
+    alpha: ART.envAlpha,
+    execution: ART.envExecution,
+    aegis: ART.envAegis,
+    treasury: ART.envTreasury,
+    orbital: ART.envOrbital,
+  });
 
   const RANGES = Object.freeze(["1D", "1W", "1M", "1Y", "ALL"]);
   const RANGE_MS = Object.freeze({ "1D": 864e5, "1W": 7 * 864e5, "1M": 30 * 864e5, "1Y": 365 * 864e5 });
@@ -161,6 +187,7 @@
     shield: '<path d="M12 2.5 4.5 5.5v6c0 4.9 3.2 8.8 7.5 10 4.3-1.2 7.5-5.1 7.5-10v-6Z"/><path d="m8.8 12 2.3 2.3 4.2-4.6"/>',
     investor: '<rect x="3.5" y="6" width="17" height="13" rx="2"/><path d="M8.5 6V4.5h7V6M3.5 11.5h17"/>',
     arrow: '<path d="M7 17 17 7M9 7h8v8"/>',
+    lens: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.2"/><path d="M12 3.5v3M12 17.5v3M3.5 12h3M17.5 12h3"/>',
   });
 
   function svgIcon(name, cls) {
@@ -401,7 +428,7 @@
     const title = viewer ? "Investor Room" : "7 Rails Ready";
     const state = viewer ? "READ-ONLY" : (armed ? "ARMED · LIVE" : "DISARMED");
     return '<a class="at-vault' + (armed && !viewer ? " is-armed" : "") + '" href="' + esc(href) + '" data-w55-rail-vault="1" aria-label="' + esc(kicker + " · " + title + " · " + state) + '">'
-      + artImg(ART.topProfitVault, "", "at-vault-art")
+      + artImg(ART.custodyMonolith, "", "at-vault-art")
       + '<span class="at-vault-scrim" aria-hidden="true"></span>'
       + '<span class="at-vault-copy"><span class="at-vault-k">' + esc(kicker) + "</span>"
       + '<strong class="at-vault-t">' + esc(title) + "</strong>"
@@ -451,8 +478,12 @@
     const day = isFiniteNum(eq.day) ? eq.day : null;
     const label = String(eq.label || "Account");
     const status = !ok ? String(eq.status || "Not connected yet") : String(eq.since || "Since the count began");
-    return '<section class="at-equity" data-w55-equity="1" aria-label="' + esc(label) + ' value and P&amp;L">'
-      + '<div class="at-equity-head">' + eyebrow(label, ok) + '<span class="at-equity-src">' + esc(String(eq.src || "")) + "</span></div>"
+    // Wave 56: the lens badge names the money being watched (the book when known); a hollow dot until the account answers.
+    const lens = String(eq.src || eq.badge || "Account");
+    return '<section class="at-equity" data-w55-equity="1" data-w56-glass="equity" aria-label="' + esc(label) + ' value and P&amp;L">'
+      + '<div class="at-equity-head">' + eyebrow(label, ok)
+      + '<span class="at-equity-src at-equity-lens' + (ok ? " is-live" : "") + '" data-w56-lens="1" title="' + esc(lens) + '">'
+      + svgIcon("lens", "at-ico") + "<span>" + esc(lens) + "</span></span></div>"
       + (ok
         ? '<div class="at-equity-val' + (hide ? " is-hidden" : "") + '">' + esc(val) + "</div>"
           + '<div class="at-equity-delta">'
@@ -463,7 +494,7 @@
         : '<div class="at-equity-val is-empty">No reading yet</div>'
           + '<div class="at-equity-delta"><span class="at-equity-note">' + esc(status) + "</span></div>"
           + (eq.connectHref ? '<a class="at-equity-link" href="' + esc(safeRoute(eq.connectHref, "#/home")) + '">' + esc(String(eq.connectLabel || "Connect the account")) + " &#8250;</a>" : ""))
-      + '<div class="at-spark" data-at-spark="1">' + sparkSvg(STATE.curve, range) + "</div>"
+      + '<div class="at-spark at-spark-well" data-at-spark="1">' + sparkSvg(STATE.curve, range) + "</div>"
       + '<div class="at-range" role="group" aria-label="Curve window">'
       + RANGES.map(function (r) {
         return '<button type="button" class="at-range-opt" data-at-range="' + r + '" aria-pressed="' + (r === range ? "true" : "false") + '">' + r + "</button>";
@@ -475,19 +506,26 @@
   function renderQuickPadHtml(opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     const viewer = Boolean(o.viewer);
+    const armed = Boolean(o.mainnetArmed);
+    // Wave 56: every quick action carries its own atmospheric artwork behind a frosted smoked-glass veil, a thick-glass icon lens
+    // and a micro status tag (the posture tag reads the same armed flag as the rest of the page; nothing is invented).
     const items = [
-      { icon: "vault", label: "Top Profit", sub: "7 OOS winners", href: "#/strategies/stacks" },
-      { icon: "bolt", label: "MEV Fleet", sub: "$0 principal", href: "#/home/neural" },
+      { id: "top_profit", icon: "vault", label: "Top Profit", sub: "7 OOS winners", href: "#/strategies/stacks", art: ART.topProfitVault, tag: "Alpha" },
+      { id: "mev_fleet", icon: "bolt", label: "MEV Fleet", sub: "$0 principal", href: "#/home/neural", art: ART.mevCore, tag: "Zero-cap" },
       viewer
-        ? { icon: "investor", label: "Investor Room", sub: "Read-only pack", href: "#/treasury/licensing" }
-        : { icon: "probe", label: "Mainnet Probe", sub: "7 rails · disarmed", href: "#/treasury/golive" },
-      { icon: "shield", label: "Risk Aegis", sub: "HALT · FLATTEN", href: "#/risk/limits" },
+        ? { id: "investor_room", icon: "investor", label: "Investor Room", sub: "Read-only pack", href: "#/treasury/licensing", art: ART.heroCapital, tag: "Read-only" }
+        : { id: "mainnet_probe", icon: "probe", label: "Mainnet Probe", sub: "7 rails · " + (armed ? "armed" : "disarmed"), href: "#/treasury/golive", art: ART.globalOrbit,
+          tag: armed ? "Armed" : "Disarmed", tone: armed ? "coral" : "" },
+      { id: "risk_aegis", icon: "shield", label: "Risk Aegis", sub: "HALT · FLATTEN", href: "#/risk/limits", art: ART.aegisChamber, tag: "Fail-closed" },
     ];
     return '<nav class="at-quick" aria-label="Quick actions" data-w55-quick="1">'
       + items.map(function (it) {
         const h = safeRoute(it.href, "#/home");
-        return '<a class="at-quick-btn" href="' + esc(h) + '" data-at-route="' + esc(h) + '">'
-          + '<span class="at-quick-ico">' + svgIcon(it.icon, "at-ico") + "</span>"
+        return '<a class="at-quick-btn' + (it.tone ? " is-" + esc(it.tone) : "") + '" href="' + esc(h) + '" data-at-route="' + esc(h) + '" data-w56-quick="' + esc(it.id) + '">'
+          + artImg(it.art, "", "at-quick-art")
+          + '<span class="at-quick-veil" aria-hidden="true"></span>'
+          + '<span class="at-quick-top"><span class="at-quick-ico">' + svgIcon(it.icon, "at-ico") + "</span>"
+          + '<span class="at-quick-tag"><span class="at-quick-tag-dot" aria-hidden="true"></span>' + esc(it.tag) + "</span></span>"
           + '<span class="at-quick-l">' + esc(it.label) + "</span>"
           + '<span class="at-quick-s">' + esc(it.sub) + "</span>"
           + "</a>";
@@ -532,18 +570,39 @@
       + "</div>";
   }
 
+  // Wave 56: a metric line ("OOS SR +9.88 · 0.2% DD") becomes structured stat pills; the first one leads. The pills carry the same
+  // facts as the line (space-separated for a screen reader), never new ones.
+  function statPills(metric) {
+    const parts = String(metric === undefined || metric === null ? "" : metric).split(" · ").map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 4);
+    return parts.map(function (p, i) { return '<span class="at-dock-pill' + (i === 0 ? " is-lead" : "") + '">' + esc(p) + "</span>"; }).join(" ");
+  }
+
+  // The floating liquid-glass dock: title, stat pills, optional micro chips and the glowing circular action arrow.
+  function artDock(title, metric, chips) {
+    return '<span class="at-art-dock" data-w56-dock="1">'
+      +   '<span class="at-art-card-foot">'
+      +     '<span class="at-art-card-title">' + esc(title) + "</span>"
+      +     '<span class="at-art-card-metric at-dock-pills">' + statPills(metric) + "</span>"
+      +     (chips && chips.length
+        ? '<span class="at-dock-chips">' + chips.map(function (x, i) { return '<span class="at-dock-chip" style="--i:' + i + '">' + esc(x) + "</span>"; }).join(" ") + "</span>"
+        : "")
+      +   "</span>"
+      +   '<span class="at-art-card-arrow" aria-hidden="true">' + svgIcon("arrow", "at-ico") + "</span>"
+      + "</span>";
+  }
+
+  function artEyebrow(text) {
+    return '<span class="at-art-card-eyebrow at-art-eyebrow-pill"><span class="at-pulse-dot" aria-hidden="true"></span>' + esc(text) + "</span>";
+  }
+
   function artCard(c) {
     const h = safeRoute(c.href, "#/home");
-    return '<a class="at-art-card' + (c.cls ? " " + c.cls : "") + '" href="' + esc(h) + '" data-at-route="' + esc(h) + '"' + (c.attrs || "") + ">"
+    return '<a class="at-art-card' + (c.cls ? " " + c.cls : "") + '" href="' + esc(h) + '" data-at-route="' + esc(h) + '" data-w56-art-card="1"' + (c.attrs || "") + ">"
       + artImg(c.art, c.alt, "at-art-card-img")
       + '<span class="at-art-card-scrim" aria-hidden="true"></span>'
-      + '<span class="at-art-card-eyebrow">' + esc(c.badge) + "</span>"
+      + artEyebrow(c.badge)
       + (c.overlay || "")
-      + '<span class="at-art-card-foot">'
-      +   '<span class="at-art-card-title">' + esc(c.title) + "</span>"
-      +   '<span class="at-art-card-metric">' + esc(c.metric) + "</span>"
-      + "</span>"
-      + '<span class="at-art-card-arrow" aria-hidden="true">' + svgIcon("arrow", "at-ico") + "</span>"
+      + artDock(c.title, c.metric, c.chips)
       + "</a>";
   }
 
@@ -576,18 +635,18 @@
       + '<span class="at-radar-foot"><span class="at-art-card-title">Live Opportunity Radar</span><span class="at-art-card-metric">V1–V6 evaluators · fail-closed telemetry</span></span>'
       + "</a>";
     const cards = [
-      artCard({ cls: "is-tall", attrs: ' data-w54-bento-card="top_profit_vault"', href: "#/strategies/stacks", art: ART.topProfitVault,
-        alt: "Obsidian bullion vault encircled by a luminous sage glass halo", badge: "01 · Alpha vault", title: "Top-Profit Vault",
+      artCard({ cls: "is-tall", attrs: ' data-w54-bento-card="top_profit_vault"', href: "#/strategies/stacks", art: ART.envTreasury,
+        alt: "Basalt vault gallery of thick crystal arches bathed in champagne-gold and pale-sage light shafts", badge: "01 · Alpha vault", title: "Top-Profit Vault",
         metric: "7 OOS winners · $15–$50 micro-canary ready" }),
-      artCard({ attrs: ' data-w54-bento-card="mev_reactor"', href: "#/home/neural", art: ART.mevReactor,
-        alt: "Faceted obsidian crystalline reactor with internal pale sage prism beams", badge: "02 · Zero principal", title: "Zero-Cap MEV Reactor",
+      artCard({ attrs: ' data-w54-bento-card="mev_reactor"', href: "#/home/neural", art: ART.mevCore,
+        alt: "Brushed-titanium photonic reactor core of nested crystal-glass rings with a sage laser prism", badge: "02 · Zero principal", title: "Zero-Cap MEV Reactor",
         metric: "11 Rust bots · " + m.vectorsCount + " vectors · " + m.gatesPassed + "/" + m.gatesTotal + " gates" }),
       radarCard,
       artCard({ attrs: ' data-w54-bento-card="mainnet_orbit"', href: goLiveHref, art: ART.globalOrbit,
         alt: "Geodesic obsidian globe surrounded by seven luminous sage orbital venue rings", badge: "03 · 7-rail orbit", title: "7-Rail Mainnet Orbit",
         metric: pad2(m.liveRails) + "/" + pad2(m.liveRails) + " rails · " + (m.mainnetArmed ? "armed" : "disarmed by default") }),
-      artCard({ cls: "is-gold", attrs: ' data-w54-bento-card="gold_mt5"', href: "#/trade/positions", art: ART.goldMonolith,
-        alt: "Brushed obsidian and warm champagne gold sculptural liquid-metal ribbons", badge: "04 · Gold & FX bridge", title: "Gold & Macro Monolith",
+      artCard({ cls: "is-gold", attrs: ' data-w54-bento-card="gold_mt5"', href: "#/trade/positions", art: ART.custodyMonolith,
+        alt: "Obsidian and champagne-gold custody monolith framed by crystal-glass security arches", badge: "04 · Gold & FX bridge", title: "Gold & Macro Monolith",
         metric: "IC Markets MT5 · 0.01-lot canary · disarmed" }),
       artCard({ cls: "is-wide", attrs: ' data-w54-bento-card="frontier_horizon"', href: "#/home/neural", art: ART.neuralTerrain,
         alt: "Dark obsidian alpine ridge beneath a luminous pale sage horizon", badge: "05 · Frontier horizon", title: "20-Domain Frontier Horizon",
@@ -605,11 +664,11 @@
   function renderStrategyShowcaseHtml(m) {
     const viewer = m.viewer;
     const cards = [
-      { id: "basis_carry", art: ART.basisCarry, alt: "Two obsidian monoliths held in equilibrium by a sage light seam", badge: "#1 · Spot/perp carry", title: "Spot/Perp Basis Carry", metric: "OOS SR +9.88 · 0.2% DD", href: "#/strategies/stacks" },
-      { id: "weekend_fade_vault", art: ART.topProfitVault, alt: "Obsidian vault ingot on a glowing glass ring", badge: "#2 · HIP-3 weekend fade", title: "Weekend Fade & Alpha Vault", metric: "OOS SR +2.61 · 26.7% CAGR", href: "#/strategies/forward" },
-      { id: "bvol_vrp", art: ART.optionsVol, alt: "Fluid smoked-glass volatility surface", badge: "#3 · BVOL VRP", title: "BVOL Variance Risk Premium", metric: "OOS SR +1.91 · hedged wing", href: "#/markets/options" },
-      { id: "gold_mt5", art: ART.goldMonolith, alt: "Obsidian ribbon with a champagne gold seam", badge: "#4 · Gold / IC Markets MT5", title: "Gold PAXG & MT5 Bridge", metric: "OOS SR +1.58 · live bridge EA", href: viewer ? "#/strategies/stacks" : "#/treasury/golive", gold: true },
-      { id: "mev_flashloan", art: ART.mevReactor, alt: "Optical obsidian prism reactor", badge: "Tier I · Zero-cap MEV", title: "Zero-Cap MEV & 6 Flashloans", metric: "11 Rust bots · $0 principal", href: "#/home/neural" },
+      { id: "basis_carry", art: ART.basisPrism, alt: "Twin faceted crystal monoliths over mirror water joined by a glowing sage equilibrium beam", badge: "#1 · Spot/perp carry", title: "Spot/Perp Basis Carry", metric: "OOS SR +9.88 · 0.2% DD", href: "#/strategies/stacks" },
+      { id: "weekend_fade_vault", art: ART.venueMesh, alt: "Suspended smoked-glass orderbook terraces with pale-sage optical-fiber veins", badge: "#2 · HIP-3 weekend fade", title: "Weekend Fade & Alpha Vault", metric: "OOS SR +2.61 · 26.7% CAGR", href: "#/strategies/forward" },
+      { id: "bvol_vrp", art: ART.glassCaustics, alt: "Curved smoked-crystal liquid-glass waves with pale-sage refraction caustics", badge: "#3 · BVOL VRP", title: "BVOL Variance Risk Premium", metric: "OOS SR +1.91 · hedged wing", href: "#/markets/options" },
+      { id: "gold_mt5", art: ART.custodyMonolith, alt: "Obsidian and champagne-gold custody monolith framed by crystal-glass arches", badge: "#4 · Gold / IC Markets MT5", title: "Gold PAXG & MT5 Bridge", metric: "OOS SR +1.58 · live bridge EA", href: viewer ? "#/strategies/stacks" : "#/treasury/golive", gold: true },
+      { id: "mev_flashloan", art: ART.mevCore, alt: "Nested crystal-glass photonic reactor core with champagne micro-calipers", badge: "Tier I · Zero-cap MEV", title: "Zero-Cap MEV & 6 Flashloans", metric: "11 Rust bots · $0 principal", href: "#/home/neural" },
       { id: "defi_clmm", art: ART.defiClmm, alt: "Interlocking glass, mercury and titanium rings", badge: "DeFi yield · active CLMM", title: "Delta-Hedged CLMM & Yield", metric: "HF ≥ 1.50 · Pendle / Aave / Meteora", href: "#/strategies/arsenal" },
       { id: "prediction_weather", art: ART.predictionWeather, alt: "Monochrome orbital cyclone eye", badge: "Polymarket · Kalshi", title: "Prediction & Weather Markets", metric: "Brier / ECE calibrated", href: "#/markets/outcomes" },
       { id: "data_lake_books", art: ART.neuralTerrain, alt: "Lunar crescent rising over an obsidian ridge", badge: "20-domain lake", title: m.lakeWired + "/" + m.lakeTotal + " Data Lake & " + m.fwdTotal + " Books", metric: "100% causal verified", href: "#/home/neural" },
@@ -653,13 +712,13 @@
     const armed = m.mainnetArmed;
     const rails = ["HL + HIP-3", "CEX", "Deribit", "IC Markets MT5", "Prediction", "DeFi", "MEV relays"];
     const goHref = m.viewer ? "#/treasury/venues" : "#/treasury/venues";
-    const orbit = '<a class="at-art-card at-orbit-card" href="' + esc(goHref) + '" data-at-route="' + esc(goHref) + '" data-w55-orbit="1">'
+    const orbit = '<a class="at-art-card at-orbit-card" href="' + esc(goHref) + '" data-at-route="' + esc(goHref) + '" data-w55-orbit="1" data-w56-art-card="1">'
       + artImg(ART.globalOrbit, "Seven-ring geodesic obsidian sphere", "at-art-card-img")
       + '<span class="at-art-card-scrim" aria-hidden="true"></span>'
-      + '<span class="at-art-card-eyebrow">7-rail real mainnet orbit</span>'
-      + '<span class="at-art-card-foot"><span class="at-art-card-title">' + esc(pad2(m.liveRails)) + " real rails · " + (armed ? "armed" : "disarmed") + '</span>'
+      + artEyebrow("7-rail real mainnet orbit")
+      + '<span class="at-art-dock" data-w56-dock="1"><span class="at-art-card-foot"><span class="at-art-card-title">' + esc(pad2(m.liveRails)) + " real rails · " + (armed ? "armed" : "disarmed") + '</span>'
       + '<span class="at-rail-chips">' + rails.map(function (r, i) { return '<span class="at-rail-chip" style="--i:' + i + '">' + esc(r) + "</span>"; }).join("") + "</span></span>"
-      + '<span class="at-art-card-arrow" aria-hidden="true">' + svgIcon("arrow", "at-ico") + "</span>"
+      + '<span class="at-art-card-arrow" aria-hidden="true">' + svgIcon("arrow", "at-ico") + "</span></span>"
       + "</a>";
     const gauges = [
       { key: "engineering", pct: engPct, tone: engPct !== null && engPct >= 90 ? "sage" : "gold", value: engPct !== null ? Math.round(engPct) + "%" : "—", unit: green !== null && total !== null ? green + "/" + total + " green" : "",
@@ -672,6 +731,63 @@
     return '<div class="at-launch-row" data-w55-launch="1">' + orbit
       + '<section class="at-gauges at-gauges--stack" data-w55-gauges="golive" aria-label="Readiness rings">' + gauges.map(gaugeCard).join("") + "</section>"
       + "</div>";
+  }
+
+  /* ------------------------------------------------------------------------------------------ Wave 56 art decks */
+  function deckSection(kind, head, cap, cards) {
+    return '<section class="at-w56-deck at-w56-deck--' + esc(kind) + '" data-w56-deck="' + esc(kind) + '" aria-label="' + esc(head) + '">'
+      + '<div class="at-section-head"><span class="at-section-k">' + esc(head) + '</span><span class="at-section-cap">' + esc(cap) + "</span></div>"
+      + '<div class="at-w56-deck-grid">' + cards.join("") + "</div>"
+      + "</section>";
+  }
+
+  // Trading: the execution intelligence deck between the hero and the positions page.
+  function renderTradingDeckHtml(m) {
+    const armedTxt = m.mainnetArmed ? "Armed" : "Disarmed by default";
+    return deckSection("trading", "Execution intelligence", "Depth, routing and the guards every order passes", [
+      artCard({ attrs: ' data-w56-deck-card="venue_mesh"', href: "#/terminal", art: ART.venueMesh,
+        alt: "Suspended smoked-glass orderbook terraces with pale-sage optical-fiber veins", badge: "Orderbook depth", title: "Venue Liquidity Mesh",
+        metric: "Depth ladder · Spread · Public books" }),
+      artCard({ attrs: ' data-w56-deck-card="rail_routing"', href: m.viewer ? "#/treasury/venues" : "#/treasury/golive", art: ART.globalOrbit,
+        alt: "Geodesic obsidian globe circled by seven luminous sage venue rings", badge: pad2(m.liveRails) + "-rail mainnet", title: pad2(m.liveRails) + "-Rail Mainnet Routing",
+        metric: pad2(m.liveRails) + "/" + pad2(m.liveRails) + " rails · " + armedTxt,
+        chips: ["HL", "CEX", "Deribit", "MT5", "Prediction", "DeFi", "MEV"] }),
+      artCard({ attrs: ' data-w56-deck-card="pretrade_guards"', href: "#/risk/limits", art: ART.aegisChamber,
+        alt: "Concentric beveled optical-glass and titanium gyroscope rings in a sunlit obsidian dome", badge: "Fail-closed", title: "Fail-Closed Pre-Trade Guards",
+        metric: "Deterministic cloid · $15–$50 canary · HALT / FLATTEN" }),
+    ]);
+  }
+
+  // Capital: the custody and treasury deck under the hero. A view-only link is never pointed at the owner's desk page.
+  function renderCapitalDeckHtml(m, cIn) {
+    const c = cIn && typeof cIn === "object" ? cIn : {};
+    const hasVenues = isFiniteNum(c.venues);
+    const venuesTxt = hasVenues ? pad2(c.venues) + " venues watched · " + (isFiniteNum(c.venuesOk) ? pad2(c.venuesOk) : "—") + " answering · Read-only" : "Connectivity check pending · Read-only";
+    return deckSection("capital", "Custody & treasury", "Three planes kept apart · APEX never holds a customer's funds", [
+      artCard({ cls: "is-gold", attrs: ' data-w56-deck-card="custody_vault"', href: "#/treasury/balances", art: ART.custodyMonolith,
+        alt: "Obsidian and champagne-gold custody monolith framed by crystal-glass security arches", badge: "Custody", title: "Institutional Custody Vault",
+        metric: "3-plane isolation · Zero customer funds" }),
+      artCard({ attrs: ' data-w56-deck-card="venue_connectivity"', href: "#/markets/arb", art: ART.venueMesh,
+        alt: "Smoked-glass orderbook terraces suspended in a basalt hall", badge: "Venue health", title: "Live Venue Connectivity",
+        metric: venuesTxt }),
+      artCard({ attrs: ' data-w56-deck-card="intafaced_plane"', href: m.viewer ? "#/treasury/licensing" : "#/treasury/desk", art: ART.intafacedMm,
+        alt: "Dark optical beam split by an obsidian prism", badge: "Three planes", title: "Intafaced Three-Plane Desk",
+        metric: "Separate builder-fee plane · Strict boundary" }),
+    ]);
+  }
+
+  // Risk: the Aegis defence deck under the three radial gauges.
+  function renderRiskDeckHtml(m, rIn) {
+    const r = rIn && typeof rIn === "object" ? rIn : {};
+    const halted = Boolean(r.halt) || Boolean(r.flatten);
+    return deckSection("risk", "Aegis defence", "Breakers that always let a reduction through", [
+      artCard({ attrs: ' data-w56-deck-card="aegis_breakers"', href: m.viewer ? "#/trade/positions" : "#/system/control", art: ART.aegisChamber,
+        alt: "Concentric beveled optical-glass and titanium gyroscope rings in a sunlit obsidian dome", badge: halted ? "Breaker in force" : "Breakers ready", title: "Aegis Circuit Breakers",
+        metric: "Exchange stops · Drawdown halt · Unblockable FLATTEN" }),
+      artCard({ attrs: ' data-w56-deck-card="war_room"', href: "#/risk/warroom", art: ART.warRoomRadar,
+        alt: "Luminous contour topography", badge: "Forensics", title: "War Room Forensics",
+        metric: "10 launch gates · 3-model council · Read-only telemetry" }),
+    ]);
   }
 
   /* ------------------------------------------------------------------------------------------ the route -> stage map */
@@ -700,6 +816,22 @@
     if (sec === "admin") return { key: "admin", compact: true };
     if (sec === "intafaced") return { key: "intafaced", compact: true };
     return null;
+  }
+
+  // Wave 56: the full-viewport architectural environment a page sits in (body[data-at-env]). Every page of a workspace shares one,
+  // so moving between its tabs never swaps the room. The licensed TERMINAL edition gets none ("" — its own clean obsidian ground),
+  // and so does the licensed page itself under any edition.
+  function envFor(routeObj, opts) {
+    if (isTerminal(opts)) return "";
+    const R = routeObj && typeof routeObj === "object" ? routeObj : {};
+    const sec = String(R.sec || ""), tab = R.tab === null || R.tab === undefined ? "" : String(R.tab);
+    if (sec === "licensed") return "";
+    if (sec === "strategies" || sec === "markets") return "alpha";
+    if (sec === "trade" || sec === "terminal" || sec === "coin") return "execution";
+    if (sec === "risk") return "aegis";
+    if (sec === "treasury") return tab === "golive" ? "orbital" : "treasury";
+    if (sec === "intafaced") return "treasury";
+    return "command";                                         // home (every tab), neural, system, admin and anything new
   }
 
   function renderStageHtml(key, srcObj, opts) {
@@ -734,6 +866,7 @@
       const t = live.trading && typeof live.trading === "object" ? live.trading : {};
       const pos = isFiniteNum(t.positions) ? String(t.positions) : "—";
       const gross = isFiniteNum(t.gross) ? t.gross.toFixed(2) + "x" : "—";
+      const deck = compact ? "" : renderTradingDeckHtml(m);
       return stage({
         key: "trading", compact, art: ART.heroTrading, alt: "Brutalist obsidian monolith canyon with a sage light aperture",
         eyebrow: "Trading · execution canyon", live: true, title: "Execution,", accent: "without theatre.",
@@ -744,7 +877,7 @@
           teleTile(m.mainnetArmed ? "ARMED" : "SAFE", "Mainnet posture", armedTxt, m.mainnetArmed ? "coral" : ""),
         ],
         chips: compact ? [chip(String(t.lens || "Lens")), chip(pos + " positions"), chip(gross + " gross")] : [],
-      });
+      }) + deck;
     }
 
     if (key === "risk") {
@@ -759,7 +892,7 @@
           teleTile(r.halt || r.flatten ? "ON" : "READY", "Kill switch", "Reductions never blocked", r.halt || r.flatten ? "coral" : ""),
         ],
       });
-      return s + (compact ? "" : renderRiskGaugesHtml(r));
+      return s + (compact ? "" : renderRiskGaugesHtml(r) + renderRiskDeckHtml(m, r));
     }
 
     if (key === "capital") {
@@ -777,7 +910,7 @@
         ],
         chips: compact ? [chip(vn + " venues"), chip(vok + " green"), chip(armedTxt)] : [],
         actions: compact || viewer ? [] : [btn("#/treasury/golive", "Go-Live hub", "sage"), btn("#/treasury/balances", "Balances", "glass")],
-      });
+      }) + (compact ? "" : renderCapitalDeckHtml(m, c));
     }
 
     if (key === "golive") {
@@ -799,19 +932,19 @@
     const BANNERS = {
       warroom: { art: ART.warRoomRadar, alt: "Luminous contour topography", eyebrow: "Risk · war room", title: "War room,", accent: "read-only forensics.",
         chips: [chip("10 launch gates"), chip("3-model council"), chip(armedTxt)] },
-      markets: { art: ART.hero, alt: "Obsidian orbital command horizon", eyebrow: "Markets · what is moving", title: "Markets", accent: "in motion.",
+      markets: { art: ART.optionsVol, alt: "Fluid smoked-glass volatility surface", eyebrow: "Markets · what is moving", title: "Markets", accent: "in motion.",
         chips: [chip("Public market data"), chip("Movers · arb · options"), chip("Live mids")] },
       system: { art: ART.hero, alt: "Obsidian orbital command horizon", eyebrow: "System · operations", title: "System", accent: "in steady state.",
         chips: [chip("Services · jobs"), chip("Logs · control log"), chip("Security audit 7/7")] },
-      admin: { art: ART.hero, alt: "Obsidian orbital command horizon", eyebrow: "Internal ops · super-admin", title: "Governance", accent: "console.",
+      admin: { art: ART.basisCarry, alt: "Two obsidian monoliths held in equilibrium by a sage light seam", eyebrow: "Internal ops · super-admin", title: "Governance", accent: "console.",
         chips: [chip("Licensees"), chip("Audit chain"), chip("Owner only")] },
       intafaced: { art: ART.intafacedMm, alt: "Dark optical beam split by an obsidian prism", eyebrow: "Intafaced · MM command", title: "Market making,", accent: "three planes apart.",
         chips: [chip("Quote · skew · hedge"), chip("3-plane isolated"), chip("No customer funds")] },
-      neural: { art: ART.hero, alt: "Obsidian orbital command horizon", eyebrow: "Neural command", title: "Neural", accent: "command.",
+      neural: { art: ART.mevReactor, alt: "Faceted obsidian crystalline reactor with internal pale sage prism beams", eyebrow: "Neural command", title: "Neural", accent: "command.",
         chips: [chip(m.lakeWired + "/" + m.lakeTotal + " lake"), chip(m.fwdScored + "/" + m.fwdTotal + " books"), chip("F01–F08 frontiers")] },
       command: { art: ART.hero, alt: "Obsidian orbital command horizon", eyebrow: "Home · cockpit", title: "Fund", accent: "cockpit.",
         chips: [chip("All accounts"), chip("Paper + live mainnet"), chip(armedTxt)] },
-      investor: { art: ART.heroCapital, alt: "Basalt treasury lit by a volumetric shaft", eyebrow: "Capital · investor room", title: "Investor", accent: "room.",
+      investor: { art: ART.goldMonolith, alt: "Obsidian ribbon with a champagne gold seam", eyebrow: "Capital · investor room", title: "Investor", accent: "room.",
         chips: [chip("Read-only pack"), chip("Track record"), chip("Tear sheet")] },
     };
     const b = BANNERS[key];
@@ -866,8 +999,10 @@
     version: VERSION,
     ART,
     ART_ASSETS,
+    ENVS,
     RANGES,
     stageFor,
+    envFor,
     renderStageHtml,
     renderTopPillNavHtml,
     renderRailEditionPillHtml,
@@ -879,6 +1014,9 @@
     renderStrategyShowcaseHtml,
     renderRiskGaugesHtml,
     renderGoLiveInstrumentsHtml,
+    renderTradingDeckHtml,
+    renderCapitalDeckHtml,
+    renderRiskDeckHtml,
     renderAtelierRibbonHtml,
     sparkSvg,
     wire,

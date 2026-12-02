@@ -1,11 +1,11 @@
-"""Wave 54 W54-ATELIER (Pure Lane A, shipped v24.0.0; kept current for v25.0.0 / apex-shell-v25-0) — Obsidian x Luminous Sage UI.
+"""Wave 54 W54-ATELIER (Pure Lane A, shipped v24.0.0; kept current for v26.0.0 / apex-shell-v26-0) — Obsidian x Luminous Sage UI.
 
 Wave 55 rebuilt the atelier as a full design system (tests/test_wave55_atelier_v25_design_system.py): the Wave 54 contracts below
 still hold (the six original artworks, the six bento card ids, the radar, the orbital ring, viewer and TERMINAL firewalls); the
 Strategies and Go-Live ribbons became full hero stages, and the release lockstep follows the current version.
 
 Verifies offline (zero network, zero live orders, zero Lane B files):
-  1. Lockstep v25.0.0 / apex-shell-v25-0 across version.py, sw.js, V2 assets (incl. atelier_os.css & atelier_gallery.js),
+  1. Lockstep v26.0.0 / apex-shell-v26-0 across version.py, sw.js, V2 assets (incl. atelier_os.css & atelier_gallery.js),
      data.py, EVGA, and refresh_live_master_app.py + `node --check` on sw.js and every V2 script.
   2. Static CSP / zero-external-URL / balanced-braces / reduced-motion / zero-inline-on*= invariants for
      `atelier_os.css` and `atelier_gallery.js`, plus Node VM XSS escaping & viewer/TERMINAL firewall checks.
@@ -103,12 +103,12 @@ def _balanced_braces(css: str) -> bool:
 
 # ------------------------------------------------------------------------------------------ 1. Lockstep v24.0.0 & SHELL
 def test_lockstep_v24_0_0_and_canonical_shell_apex_shell_v24_0():
-    assert V.VERSION == "25.0.0"
-    assert V.SHELL == "apex-shell-v25-0"
-    assert V.SHELL != "apex-shell-v25-0-0"
+    assert V.VERSION == "26.0.0"
+    assert V.SHELL == "apex-shell-v26-0"
+    assert V.SHELL != "apex-shell-v26-0-0"
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v25-0";' in sw
+    assert 'const SHELL = "apex-shell-v26-0";' in sw
     assert "/v2/atelier_os.css" in sw
     assert "/v2/atelier_gallery.js" in sw
     for art_name in ART_FILES:
@@ -116,13 +116,13 @@ def test_lockstep_v24_0_0_and_canonical_shell_apex_shell_v24_0():
 
     for name in ("atelier_gallery.js", "intel_workbench.js", "edition_studio.js", "alert_triage.js"):
         txt = (V2 / name).read_text(encoding="utf-8")
-        assert 'const VERSION = "25.0.0";' in txt, name
-    assert 'version: "25.0.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v25.0.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert "v25.0.0" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert D.FRONTIER_ENGINES_V22_1_VERSION == "25.0.0"
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "25.0.0"
-    assert RLM.CONTROL_CENTER_VERSION == "25.0.0"
+        assert 'const VERSION = "26.0.0";' in txt, name
+    assert 'version: "26.0.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v26.0.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert "v26.0.0" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.0.0"
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.0.0"
+    assert RLM.CONTROL_CENTER_VERSION == "26.0.0"
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
@@ -184,8 +184,8 @@ process.stdout.write(JSON.stringify(out));
     r = subprocess.run([NODE, "-e", harness, str(V2 / "atelier_gallery.js")], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert r.returncode == 0, r.stderr
     res = json.loads(r.stdout)
-    assert res["version"] == "25.0.0"
-    assert res["artCount"] == 18                                           # Wave 55: 6 originals + 12 new artworks
+    assert res["version"] == "26.0.0"
+    assert res["artCount"] == 30                                           # Wave 55: 6 originals + 12; Wave 56: + 6 environments + 6 glass plates
     assert "APEX PRIME" in res["heroPrime"] and "Rewriting institutional execution." in res["heroPrime"]
     assert "Live Launch Hub" in res["heroPrime"]
     assert "Investor Room" in res["heroViewer"] and "#/treasury/golive" not in res["heroViewer"]
@@ -228,7 +228,7 @@ def test_real_server_serves_all_six_art_pngs_and_atelier_assets():
                 body = resp.read().decode("utf-8")
                 assert resp.status == 200
                 assert expected_ct in (resp.headers.get("Content-Type") or "").lower()
-                assert "25.0.0" in body
+                assert "26.0.0" in body
     finally:
         srv.shutdown()
         srv.server_close()
@@ -261,7 +261,7 @@ def test_playwright_wave54_atelier_desktop_laptop_mobile_csp_and_images(tmp_path
                     ctx, page, errors = _ctx(browser, vp, "localStorage.setItem('apex2.edition', JSON.stringify('prime'));")
                     _go(page, stub.url, "#/home")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
-                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v25.0.0')", timeout=15000)
+                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.0.0')", timeout=15000)
 
                     for route_hash, wait_sel in owner_routes:
                         if route_hash != "#/home":
@@ -279,8 +279,8 @@ def test_playwright_wave54_atelier_desktop_laptop_mobile_csp_and_images(tmp_path
                             }))"""
                         )
                         if route_hash == "#/home":
-                            # Wave 55: the Home hero, the five art bento cards and the rail vault card
-                            assert len(img_report) == 7, f"{vp_name} expected 7 art imgs on Home, got {img_report}"
+                            # Wave 55: the Home hero, the five art bento cards and the rail vault card; Wave 56: + the four quick-action plates
+                            assert len(img_report) == 11, f"{vp_name} expected 11 art imgs on Home, got {img_report}"
                             for bid in BENTO_IDS:
                                 assert page.locator(f'[data-w54-bento-card="{bid}"]').count() == 1
                             assert page.locator(".at-radar-svg").count() == 1
@@ -324,7 +324,7 @@ def test_playwright_wave54_atelier_desktop_laptop_mobile_csp_and_images(tmp_path
                     _go(page, stub.url, "#/licensed")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
                     page.wait_for_timeout(200)
-                    assert page.locator("#brand-edition").text_content().startswith("APEX TERMINAL · v25.0.0")
+                    assert page.locator("#brand-edition").text_content().startswith("APEX TERMINAL · v26.0.0")
                     assert page.locator('[data-w54-atelier-hero="1"]').count() == 0
                     assert page.locator('[data-w54-atelier-bento="1"]').count() == 0
                     assert page.locator('[data-w54-atelier-ribbon]').count() == 0
