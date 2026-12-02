@@ -11,12 +11,24 @@ Formal Specification (`docs/GROUND_TRUTH.md` §0, §1, §2, §6):
        `HL_SPOT_PERP_BASIS`, `HL_EXTREME_FUNDING_CARRY`, `SOLANA_DEX_ATOMIC_ARB`, `MACRO_GOLD_SUPERATR`),
        respecting per-position notional caps, total gross cap (`<= 3.0x`), and max open positions (`<= 24`).
      - Marks every open position to live observed Hyperliquid `markPx` / `oraclePx` and live funding rates
-       on every tick, accruing exact time-weighted funding (`dt_hours / 8760 * ann_rate * notional`).
+       on every tick, accruing funding at whole hourly settlements crossed (`settlements / 8760 * ann_rate * notional`).
      - Executes real exit rules (take-profit on convergence, stop-loss on adverse move, signal reversal,
        max hold timeout), moving closed positions into `closed_trades` and appending immutable fill records
        to `state/paper/live_edge_book/trades_ledger.jsonl`.
   3. **Exact `Decimal` Conservation (`$0.00` residual):**
      `nav_usd == starting_capital_usd + realized_pnl_usd + accrued_funding_usd + unrealized_pnl_usd - total_fees_usd`.
+
+W53 truth fixes at the source (the owner's book showed +21.4 % in 7 days while realized P&L was -$16,783: $49.6k of "funding" from
+45 stacked, unbalanced cross-venue legs at 4x gross and a 2500 %/yr accrual cap):
+  - Hard book ceilings before EVERY opening: open legs <= MAX_OPEN_POSITIONS (24) and gross <= MAX_GROSS_LEVERAGE (3.0x) of
+    min(NAV, starting capital), so paper profit can never lever the book up.
+  - CROSS_VENUE_FUNDING_ARB opens exactly one Hyperliquid leg and one external leg, opposite sides, EQUAL notional, in the direction
+    the live spread pays, only when both venues' rates are live, and never on a coin or (venue, coin) already held. A coin whose open
+    xarb legs are not exactly such a pair (3 stacked legs, an orphan leg, same side, unequal notional) accrues $0.00 and is flattened.
+  - Funding accrues only at whole hourly settlements crossed (Hyperliquid's schedule), at most MAX_FUNDING_ACCRUAL_GAP_H per tick, at a
+    rate capped at MAX_REALISTIC_FUNDING_ANN_PCT (200 %/yr; `funding_capped` marks a capped leg), and only from a live rate.
+  - audit_book_state_integrity() is persisted as `integrity_audit`: a book that ever showed an unbalanced stack, > 24 legs, > 3.0x gross,
+    or implausible funding stays PRE_FIX_INFLATED_NEEDS_CLEAN_RESET until it is reset (a new started_utc).
 """
 from __future__ import annotations
 
@@ -36,11 +48,19 @@ EXECUTION_MODE = "PAPER_SHADOW_ONLY"
 LIVE_ORDER_CAPABLE = False
 SCHEMA_VERSION = "APEX_LIVE_EDGE_BOOK_V4"
 STARTING_CAPITAL_USD = Decimal("200000.00")
-MAX_OPEN_POSITIONS = 80
-INCUMBENT_MAX_OPEN_POSITIONS = 56
-MAX_GROSS_LEVERAGE = Decimal("4.50")
-INCUMBENT_MAX_GROSS_LEVERAGE = Decimal("4.00")
-MAX_POSITIONS_PER_INCUMBENT_FAMILY = 14
+MAX_OPEN_POSITIONS = 24                          # the documented hard ceiling (was 80: the owner's book reached 58 legs)
+INCUMBENT_MAX_OPEN_POSITIONS = 16                # incumbents leave 8 slots for unvisited families while any remain
+MAX_GROSS_LEVERAGE = Decimal("3.0")              # the documented hard ceiling, of min(NAV, starting capital) (was 4.50)
+INCUMBENT_MAX_GROSS_LEVERAGE = Decimal("2.50")
+MAX_POSITIONS_PER_INCUMBENT_FAMILY = 6
+MAX_REALISTIC_FUNDING_ANN_PCT = Decimal("200")   # realistic settled carry ceiling per leg (was 2500 %/yr on fleeting snapshots)
+FUNDING_SETTLEMENT_INTERVAL_H = 1                # Hyperliquid settles funding every hour: accrue only whole settlements crossed
+MAX_FUNDING_ACCRUAL_GAP_H = 24                   # never more settlements than this in one tick (a snapshot rate is not a day's history)
+XARB_NOTIONAL_BALANCE_TOL = Decimal("0.01")      # the two legs of a cross-venue pair differ by at most 1 % of notional
+INTEGRITY_FUNDING_SHARE_MAX = Decimal("0.25")    # accrued funding above 25 % of starting equity ...
+INTEGRITY_FUNDING_WINDOW_DAYS = 14               # ... within 14 days is not a realistic carry record
+INTEGRITY_STATUS_CLEAN = "TRUTHFUL_CLEAN"
+INTEGRITY_STATUS_INFLATED = "PRE_FIX_INFLATED_NEEDS_CLEAN_RESET"
 Q2 = Decimal("0.01")
 Q6 = Decimal("0.000001")
 
@@ -1075,6 +1095,152 @@ def _xarb_leg_sign(venue: str, side: str) -> Decimal:
     return Decimal("1") if s == "long" else Decimal("-1")
 
 
+def _xarb_spread_legs_live(sp: Mapping[str, Any]) -> bool:
+    """Both venues' own annualised rates are present and finite in the scanner row (a bare spread is not a live two-leg rate)."""
+    def _finite_num(v: Any) -> bool:
+        if v is None or isinstance(v, bool):
+            return False
+        try:
+            d = Decimal(str(v).strip())
+        except (InvalidOperation, ValueError):
+            return False
+        return d.is_finite()
+    ext = sp.get("ext_ann_pct") if sp.get("ext_ann_pct") is not None else sp.get("bybit_ann_pct")
+    return _finite_num(sp.get("hl_ann_pct")) and _finite_num(ext)
+
+
+def _floor_hour(t: dt.datetime) -> dt.datetime:
+    return t.replace(minute=0, second=0, microsecond=0)
+
+
+def _ceil_hour(t: dt.datetime) -> dt.datetime:
+    f = _floor_hour(t)
+    return f if f == t else f + dt.timedelta(hours=1)
+
+
+def funding_settlements_due(settled_through: Optional[dt.datetime], now: dt.datetime) -> Tuple[int, dt.datetime]:
+    """Pure. (whole hourly settlements crossed after `settled_through` up to `now`, capped at MAX_FUNDING_ACCRUAL_GAP_H; the new
+    settled-through boundary). A leg is paid only at the settlements it held through, never for the minutes between ticks."""
+    last_boundary = _floor_hour(now)
+    if settled_through is None or settled_through >= last_boundary:
+        return 0, (settled_through if settled_through is not None else last_boundary)
+    hours = int((last_boundary - settled_through).total_seconds() // 3600) // FUNDING_SETTLEMENT_INTERVAL_H * FUNDING_SETTLEMENT_INTERVAL_H
+    return min(hours, MAX_FUNDING_ACCRUAL_GAP_H), last_boundary
+
+
+def cap_funding_ann_pct(ann_pct: Decimal) -> Tuple[Decimal, bool]:
+    """Pure. (rate clamped to +/-MAX_REALISTIC_FUNDING_ANN_PCT, whether it had to be clamped)."""
+    capped = max(-MAX_REALISTIC_FUNDING_ANN_PCT, min(MAX_REALISTIC_FUNDING_ANN_PCT, ann_pct))
+    return capped, capped != ann_pct
+
+
+def xarb_pair_problem(coin: str, legs: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """Pure. None when `legs` (every open CROSS_VENUE_FUNDING_ARB leg on `coin`) are exactly one delta-neutral pair: one Hyperliquid leg
+    and one external leg, one long and one short, equal notional within XARB_NOTIONAL_BALANCE_TOL, sharing the pair's own xarb_key.
+    Otherwise the reason (ORPHAN_LEG, STACKED_LEGS, SAME_SIDE, NO_HYPERLIQUID_LEG, UNEQUAL_NOTIONAL, KEY_MISMATCH)."""
+    if len(legs) == 1:
+        return "ORPHAN_LEG"
+    if len(legs) != 2:
+        return f"STACKED_LEGS_{len(legs)}"
+    sides = sorted(str(p.get("side") or "").lower() for p in legs)
+    if sides != ["long", "short"]:
+        return "SAME_SIDE"
+    venues = [str(p.get("venue") or "").strip().lower() for p in legs]
+    if venues.count("hyperliquid") != 1 or len(set(venues)) != 2:
+        return "NO_HYPERLIQUID_LEG"
+    na, nb = (_dec(p.get("notional_usd")) for p in legs)
+    if na <= 0 or nb <= 0 or abs(na - nb) > max(na, nb) * XARB_NOTIONAL_BALANCE_TOL:
+        return "UNEQUAL_NOTIONAL"
+    ext = next(v for v in venues if v != "hyperliquid")
+    want = f"{_norm_coin(coin)}:{ext.upper()}"
+    keys = {str(p.get("xarb_key") or "") or want for p in legs}
+    if keys != {want}:
+        return "KEY_MISMATCH"
+    return None
+
+
+def audit_book_state_integrity(book_state: Mapping[str, Any]) -> Dict[str, Any]:
+    """Pure, read-only truth audit of a live_edge_book state. PRE_FIX_INFLATED_NEEDS_CLEAN_RESET when the book holds an unbalanced
+    cross-venue stack, more than MAX_OPEN_POSITIONS legs, gross above MAX_GROSS_LEVERAGE of NAV, legs accruing above the realistic
+    funding cap, accrued funding above INTEGRITY_FUNDING_SHARE_MAX of starting equity within INTEGRITY_FUNDING_WINDOW_DAYS, or a funding
+    yield beyond what the capped rate at full gross could pay; and it STAYS flagged (sticky, from the prior `integrity_audit`) until the
+    book is reset with a new started_utc, because funding already booked stays in NAV. Otherwise TRUTHFUL_CLEAN."""
+    bs = book_state if isinstance(book_state, Mapping) else {}
+    positions = [p for p in (bs.get("open_positions") or []) if isinstance(p, Mapping)]
+    start = _dec(bs.get("starting_capital_usd"), STARTING_CAPITAL_USD)
+    if start <= 0:
+        start = STARTING_CAPITAL_USD
+    nav = _dec(bs.get("nav_usd"), start)
+    accrued = _dec(bs.get("accrued_funding_usd"))
+    gross = sum((_dec(p.get("notional_usd")) for p in positions), Decimal("0")).quantize(Q2)
+    gross_lev = (gross / nav).quantize(Q2) if nav > 0 else None
+    started = _parse_iso(bs.get("started_utc"))
+    as_of = _parse_iso(bs.get("as_of_utc")) or started
+    age_days = Decimal(str(max(0.0, (as_of - started).total_seconds()) / 86400.0)).quantize(Q2) if (started and as_of) else Decimal("0")
+    funding_share = (accrued / start) if start > 0 else Decimal("0")
+    funding_yield_ann_pct = (funding_share * Decimal("365") / max(age_days, Decimal("1")) * Decimal("100")).quantize(Q2)
+    physical_bound_pct = MAX_REALISTIC_FUNDING_ANN_PCT * MAX_GROSS_LEVERAGE
+
+    groups: Dict[str, List[Mapping[str, Any]]] = {}
+    for p in positions:
+        if str(p.get("vector") or "") == "CROSS_VENUE_FUNDING_ARB":
+            groups.setdefault(_norm_coin(str(p.get("coin") or p.get("symbol") or "")), []).append(p)
+    unbalanced = {c: why for c, legs in sorted(groups.items()) if (why := xarb_pair_problem(c, legs)) is not None}
+    over_cap_rate = sorted({_norm_coin(str(p.get("coin") or p.get("symbol") or "")) for p in positions
+                            if abs(_dec(p.get("live_funding_ann_pct"))) > MAX_REALISTIC_FUNDING_ANN_PCT})
+
+    issues: List[Dict[str, str]] = []
+    if unbalanced:
+        issues.append({"code": "UNBALANCED_XARB_STACK", "detail": ", ".join(f"{c}:{w}" for c, w in unbalanced.items())})
+    if len(positions) > MAX_OPEN_POSITIONS:
+        issues.append({"code": "OPEN_POSITIONS_ABOVE_CAP", "detail": f"{len(positions)} > {MAX_OPEN_POSITIONS}"})
+    if gross_lev is not None and gross_lev > MAX_GROSS_LEVERAGE:
+        issues.append({"code": "GROSS_LEVERAGE_ABOVE_CAP", "detail": f"{gross_lev}x > {MAX_GROSS_LEVERAGE}x"})
+    if over_cap_rate:
+        issues.append({"code": "FUNDING_RATE_ABOVE_REALISTIC_CAP", "detail": ", ".join(over_cap_rate[:12])})
+    if accrued > start * INTEGRITY_FUNDING_SHARE_MAX and age_days < INTEGRITY_FUNDING_WINDOW_DAYS:
+        issues.append({"code": "ANOMALOUS_FUNDING_ACCRUAL",
+                       "detail": f"${accrued.quantize(Q2)} = {(funding_share * 100).quantize(Q2)}% of start in {age_days} days"})
+    if accrued > 0 and funding_yield_ann_pct > physical_bound_pct:
+        issues.append({"code": "FUNDING_YIELD_ABOVE_PHYSICAL_BOUND",
+                       "detail": f"{funding_yield_ann_pct}%/yr of start > {physical_bound_pct}% (capped rate x max gross)"})
+    prior = bs.get("integrity_audit") if isinstance(bs.get("integrity_audit"), Mapping) else {}
+    first_flagged = None
+    if prior.get("integrity_status") == INTEGRITY_STATUS_INFLATED and str(prior.get("started_utc") or "") == str(bs.get("started_utc") or ""):
+        first_flagged = prior.get("first_flagged_utc") or prior.get("as_of_utc")
+        if not issues:
+            issues.append({"code": "PRIOR_INFLATION_UNRESOLVED",
+                           "detail": "funding booked while the book was inflated stays in NAV until a clean reset"})
+    status = INTEGRITY_STATUS_INFLATED if issues else INTEGRITY_STATUS_CLEAN
+    if status == INTEGRITY_STATUS_INFLATED and first_flagged is None:
+        first_flagged = bs.get("as_of_utc")
+    ret_ex_funding = ((nav - accrued - start) / start * Decimal("100")).quantize(Q2) if start > 0 else Decimal("0")
+    return {
+        "integrity_status": status,
+        "issue_codes": [i["code"] for i in issues],
+        "issues": issues,
+        "started_utc": bs.get("started_utc"),
+        "as_of_utc": bs.get("as_of_utc"),
+        "first_flagged_utc": first_flagged,
+        "book_age_days": format(age_days, "f"),
+        "open_positions_count": len(positions),
+        "max_open_positions": MAX_OPEN_POSITIONS,
+        "gross_notional_usd": format(gross, "f"),
+        "gross_leverage": format(gross_lev, "f") if gross_lev is not None else None,
+        "max_gross_leverage": format(MAX_GROSS_LEVERAGE, "f"),
+        "accrued_funding_usd": format(accrued.quantize(Q2), "f"),
+        "accrued_funding_pct_of_start": format((funding_share * 100).quantize(Q2), "f"),
+        "funding_annualized_yield_pct_of_start": format(funding_yield_ann_pct, "f"),
+        "unbalanced_xarb_coins": unbalanced,
+        "return_pct_reported": format(((nav - start) / start * Decimal("100")).quantize(Q2), "f") if start > 0 else "0.00",
+        "return_pct_excluding_accrued_funding": format(ret_ex_funding, "f"),
+        "honest_summary": ("TRUTHFUL_CLEAN: within ceilings, balanced pairs, realistic funding."
+                           if status == INTEGRITY_STATUS_CLEAN else
+                           f"NOT real profit: {', '.join(i['code'] for i in issues)}; return excluding booked funding is {ret_ex_funding}%. "
+                           "Reset the book (new started_utc) to start a clean record."),
+    }
+
+
 def _is_partial_harvest_rec(rec: Mapping[str, Any]) -> bool:
     return (
         bool(rec.get("is_partial_harvest"))
@@ -1282,11 +1448,7 @@ def run_live_edge_book_tick(
     now_iso = _iso_utc(now)
     book = _load_book(book_path, now_iso)
 
-    prev_dt = _parse_iso(book.get("as_of_utc"))
-    dt_hours = Decimal("0")
-    if prev_dt is not None and now > prev_dt:
-        elapsed_s = min(86400.0, max(0.0, (now - prev_dt).total_seconds()))
-        dt_hours = (Decimal(str(elapsed_s)) / Decimal("3600")).quantize(Q6, rounding=ROUND_HALF_EVEN)
+    prev_dt = _parse_iso(book.get("as_of_utc"))     # legacy legs were paid continuously up to here (see funding_settlements_due)
 
     # Merge live price & funding lookup (scanner embedded + fresh public HL marks)
     marks: Dict[str, Dict[str, Decimal]] = _extract_prices_from_scan(edge_scan)
@@ -1300,11 +1462,13 @@ def run_live_edge_book_tick(
 
     # Map current active cross-venue funding spreads (signed hl_ann - ext_ann) by (symbol, ext_venue)
     xarb_signed_map: Dict[str, Decimal] = {}
+    xarb_live_map: Dict[str, bool] = {}          # W53: both venues' own rates present in the row (else the pair accrues $0.00)
     for sp in (edge_scan.get("cross_venue_funding_spreads") or []):
         if isinstance(sp, Mapping) and sp.get("symbol"):
             ext_v = _xarb_ext_venue_upper(sp)
             key = f"{_norm_coin(str(sp['symbol']))}:{ext_v}"
             xarb_signed_map[key] = _signed_xarb_spread_ann(sp)
+            xarb_live_map[key] = _xarb_spread_legs_live(sp)
     xarb_ext_px = _extract_xarb_ext_prices(edge_scan)
 
     # Index oracle-mark basis bps by symbol
@@ -1326,16 +1490,17 @@ def run_live_edge_book_tick(
     family_closed_totals, total_closed_trades_count = _load_family_closed_totals(book, closed_trades)
     new_ledger_events: List[Dict[str, Any]] = []
 
-    # Count open CROSS_VENUE_FUNDING_ARB legs per xkey and coin so pair funding is never > 1.0x
-    xarb_legs_by_key: Dict[str, int] = {}
-    xarb_legs_by_coin: Dict[str, int] = {}
+    # W53: a coin's open CROSS_VENUE_FUNDING_ARB legs must be exactly one delta-neutral pair; anything else (3 stacked legs, an orphan,
+    # same side, unequal notional, no Hyperliquid leg) accrues $0.00 funding and is flattened this tick (a risk reduction, never blocked)
+    xarb_groups: Dict[str, List[Dict[str, Any]]] = {}
     for _p in open_positions:
         if str(_p.get("vector") or "") == "CROSS_VENUE_FUNDING_ARB":
-            _xk = str(_p.get("xarb_key") or "")
-            _cn = _norm_coin(_p.get("symbol", ""))
-            if _xk:
-                xarb_legs_by_key[_xk] = xarb_legs_by_key.get(_xk, 0) + 1
-            xarb_legs_by_coin[_cn] = xarb_legs_by_coin.get(_cn, 0) + 1
+            xarb_groups.setdefault(_norm_coin(_p.get("symbol", "")), []).append(_p)
+    xarb_problems: Dict[str, str] = {}
+    for _cn, _legs in xarb_groups.items():
+        _why = xarb_pair_problem(_cn, _legs)
+        if _why is not None:
+            xarb_problems[_cn] = _why
 
     # ------------------------------------------------------------------ 1. Mark-to-market & evaluate exits on open positions
     still_open: List[Dict[str, Any]] = []
@@ -1431,25 +1596,28 @@ def run_live_edge_book_tick(
             raw_diff = (cur_px - entry_px) if side == "long" else (entry_px - cur_px)
             price_pnl = (raw_diff * qty).quantize(Q2, rounding=ROUND_HALF_UP)
 
-        # Live Funding Carry Accrual over elapsed dt_hours (strictly signed, pair-split, never frozen when missing)
+        # Live Funding Carry Accrual at whole hourly settlements crossed (strictly signed, pair-split, never frozen when missing)
         ann_rate_pct = Decimal("0.00")
         pair_legs = 2
+        xarb_problem = xarb_problems.get(coin) if vec == "CROSS_VENUE_FUNDING_ARB" else None
         if vec == "CROSS_VENUE_FUNDING_ARB":
             xkey = str(pos.get("xarb_key") or "")
             if not xkey and venue_l != "hyperliquid":
                 xkey = f"{coin}:{venue_l.upper()}"
-            pair_legs = max(2, xarb_legs_by_key.get(xkey, 0), xarb_legs_by_coin.get(coin, 0))
-            if xkey and xkey in xarb_signed_map:
+            if xarb_problem is None and xkey and xkey in xarb_signed_map and xarb_live_map.get(xkey, False):
                 signed_spread = xarb_signed_map[xkey]
                 leg_sign = _xarb_leg_sign(venue_l, side)
                 ann_rate_pct = (leg_sign * signed_spread) / Decimal(pair_legs)
                 pos["funding_rate_stale"] = False
                 pos["funding_stale_ticks"] = 0
             else:
-                # Spread dropped off top list or missing: zero rate & mark stale so convergence exits fire
+                # Spread dropped off the top list, either venue's own rate is missing, or the legs are not one balanced pair:
+                # zero rate & mark stale so convergence exits fire (and an unbalanced stack is flattened below)
                 ann_rate_pct = Decimal("0.00")
                 pos["funding_rate_stale"] = True
                 pos["funding_stale_ticks"] = int(pos.get("funding_stale_ticks") or 0) + 1
+            if xarb_problem is not None:
+                pos["xarb_pair_problem"] = xarb_problem
         elif vec in ("HL_EXTREME_FUNDING_CARRY", "FUNDING_PERSISTENCE_CARRY"):
             if mrec is not None:
                 hl_f = mrec.get("funding_ann_pct", Decimal("0"))
@@ -1464,9 +1632,17 @@ def run_live_edge_book_tick(
         else:
             ann_rate_pct = _dec(pos.get("live_funding_ann_pct"))
 
-        # Cap per-tick accrual strictly for realistic extreme funding spikes (max 2500%/yr realistic settlement cap)
-        capped_ann = max(Decimal("-2500"), min(Decimal("2500"), ann_rate_pct))
-        tick_funding = (notional * (capped_ann / Decimal("100")) * (dt_hours / Decimal("8760"))).quantize(Q2, rounding=ROUND_HALF_UP)
+        # W53: realistic settled carry only: the rate is capped at MAX_REALISTIC_FUNDING_ANN_PCT, and a leg is paid for the whole hourly
+        # settlements it held through since its last paid one (at most MAX_FUNDING_ACCRUAL_GAP_H), never for minutes between ticks.
+        capped_ann, funding_capped = cap_funding_ann_pct(ann_rate_pct)
+        pos["funding_capped"] = funding_capped
+        settled_through = _parse_iso(pos.get("funding_settled_through_utc"))
+        if settled_through is None:
+            # a leg from before settlement accrual was paid continuously up to the previous tick: its next settlement is the next hour
+            settled_through = _ceil_hour(prev_dt) if prev_dt is not None else _floor_hour(_parse_iso(pos.get("opened_utc")) or now)
+        settlements, settled_through = funding_settlements_due(settled_through, now)
+        pos["funding_settled_through_utc"] = _iso_utc(settled_through)
+        tick_funding = (notional * (capped_ann / Decimal("100")) * (Decimal(settlements) / Decimal("8760"))).quantize(Q2, rounding=ROUND_HALF_UP)
         pos_funding = (_dec(pos.get("funding_earned_usd")) + tick_funding).quantize(Q2, rounding=ROUND_HALF_UP)
         accrued_funding = (accrued_funding + tick_funding).quantize(Q2, rounding=ROUND_HALF_UP)
 
@@ -1650,6 +1826,9 @@ def run_live_edge_book_tick(
                 close_reason = "SHIZU_ET5D_HOLD_5D"
         elif pnl_bp <= Decimal("-300.0"):
             close_reason = "HARD_STOP_300BP"
+        if xarb_problem is not None:
+            # W53: not one delta-neutral pair (stacked / orphan / same-side / unequal legs): flatten every leg of the coin now
+            close_reason = f"XARB_{xarb_problem}_FLATTENED"
 
         pos["mark_px"] = format(cur_px, "f")
         pos["live_funding_ann_pct"] = float(capped_ann.quantize(Q2, rounding=ROUND_HALF_EVEN))
@@ -1744,8 +1923,16 @@ def run_live_edge_book_tick(
         if str(p.get("vector") or "") in _DIR_FAMILIES
     }
     gross_open = sum((_dec(p.get("notional_usd")) for p in open_positions), Decimal("0"))
-    max_gross_usd = (STARTING_CAPITAL_USD * MAX_GROSS_LEVERAGE).quantize(Q2, rounding=ROUND_DOWN)
-    incumbent_max_gross_usd = (STARTING_CAPITAL_USD * INCUMBENT_MAX_GROSS_LEVERAGE).quantize(Q2, rounding=ROUND_DOWN)
+    # W53 hard ceilings: gross is capped on min(NAV now, starting capital), so booked paper profit can never lever the book up
+    nav_pre_open = (STARTING_CAPITAL_USD + realized_pnl + accrued_funding
+                    + sum((_dec(p.get("unrealized_pnl_usd")) for p in open_positions), Decimal("0")) - total_fees)
+    gross_cap_base = min(nav_pre_open, STARTING_CAPITAL_USD) if nav_pre_open > 0 else Decimal("0")
+    max_gross_usd = (gross_cap_base * MAX_GROSS_LEVERAGE).quantize(Q2, rounding=ROUND_DOWN)
+    incumbent_max_gross_usd = (gross_cap_base * INCUMBENT_MAX_GROSS_LEVERAGE).quantize(Q2, rounding=ROUND_DOWN)
+
+    def _within_hard_ceilings(legs_to_add: int, added_notional: Decimal) -> bool:
+        """Checked before EVERY opening: open legs <= MAX_OPEN_POSITIONS and gross <= MAX_GROSS_LEVERAGE x min(NAV, start)."""
+        return (len(open_positions) + legs_to_add) <= MAX_OPEN_POSITIONS and (gross_open + added_notional) <= max_gross_usd
 
     # Track historical family visits (closed + currently open) for deterministic UCB unvisited exploration reservation
     fam_visits: Dict[str, int] = {}
@@ -1959,16 +2146,25 @@ def run_live_edge_book_tick(
         xarb_b_mult = bandit_scales.get("CROSS_VENUE_FUNDING_ARB", Decimal("1.00"))
         if xarb_b_mult <= Decimal("0"):
             return False
+        # W53: exactly one Hyperliquid leg + one external leg, opposite sides, in the direction the live spread pays, both venues'
+        # rates live, and neither (venue, coin) leg already held: never a third leg, an orphan or a same-side pair
         chosen_pair: Optional[Tuple[Mapping[str, Any], Mapping[str, Any]]] = None
-        for i, ta in enumerate(c_tickets):
+        for ta in c_tickets:
             va = str(ta.get("venue") or "").strip().lower()
             sa = str(ta.get("side") or "").strip().lower()
-            if not va or sa not in ("long", "short"):
+            if va != "hyperliquid" or sa not in ("long", "short"):
                 continue
-            for tb in c_tickets[i + 1:]:
+            for tb in c_tickets:
                 vb = str(tb.get("venue") or "").strip().lower()
                 sb = str(tb.get("side") or "").strip().lower()
-                if not vb or vb == va or sb not in ("long", "short") or sb == sa:
+                if not vb or vb == "hyperliquid" or sb not in ("long", "short") or sb == sa:
+                    continue
+                xk = f"{coin}:{vb.upper()}"
+                if xk not in xarb_signed_map or not xarb_live_map.get(xk, False):
+                    continue
+                if ("CROSS_VENUE_FUNDING_ARB", "hyperliquid", coin) in open_keys or ("CROSS_VENUE_FUNDING_ARB", vb, coin) in open_keys:
+                    continue
+                if _xarb_leg_sign("hyperliquid", sa) * xarb_signed_map[xk] <= Decimal("0"):
                     continue
                 chosen_pair = (ta, tb)
                 break
@@ -1980,22 +2176,23 @@ def run_live_edge_book_tick(
         ta, tb = chosen_pair
         na = (_dec(ta.get("notional_usd")) * xarb_b_mult).quantize(Q2, rounding=ROUND_DOWN)
         nb = (_dec(tb.get("notional_usd")) * xarb_b_mult).quantize(Q2, rounding=ROUND_DOWN)
-        if na < Decimal("10.00") or nb < Decimal("10.00"):
+        leg_n_eq = min(na, nb)                       # strict delta neutrality: both legs carry the same notional
+        if leg_n_eq < Decimal("10.00"):
             return False
         if (len(open_positions) + 2) > pos_cap:
             return False
-        if (gross_open + na + nb) > gross_cap:
+        if (gross_open + leg_n_eq + leg_n_eq) > gross_cap:
             if not allow_scale_down:
                 return False
             avail_each = ((gross_cap - gross_open) / Decimal("2")).quantize(Q2, rounding=ROUND_DOWN)
             if avail_each < Decimal("10.00"):
                 return False
-            na = min(na, avail_each)
-            nb = min(nb, avail_each)
+            leg_n_eq = min(leg_n_eq, avail_each)
+        if not _within_hard_ceilings(2, leg_n_eq + leg_n_eq):
+            return False
+        na = nb = leg_n_eq
 
-        va = str(ta.get("venue") or "").strip().lower()
-        vb = str(tb.get("venue") or "").strip().lower()
-        ext_v = vb if va == "hyperliquid" else (va if vb == "hyperliquid" else vb)
+        ext_v = str(tb.get("venue") or "").strip().lower()
         xkey = f"{coin}:{ext_v.upper()}"
         signed_spread = xarb_signed_map.get(xkey, Decimal("0.00"))
 
@@ -2025,7 +2222,7 @@ def run_live_edge_book_tick(
             l_entry_fee = (leg_n * l_cost_bp / Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_UP)
             total_fees = (total_fees + l_entry_fee).quantize(Q2, rounding=ROUND_HALF_UP)
             fills_total += 1
-            l_init_ann = (_xarb_leg_sign(lv, ls) * signed_spread) / Decimal("2")
+            l_init_ann, l_capped = cap_funding_ann_pct((_xarb_leg_sign(lv, ls) * signed_spread) / Decimal("2"))
             l_entry_basis_bp = (
                 ((lm - lo) / lo * Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_EVEN)
                 if (l_has_basis and lo > 0)
@@ -2050,6 +2247,8 @@ def run_live_edge_book_tick(
                 "unrealized_pnl_usd": "0.00",
                 "total_pos_pnl_usd": format((-l_entry_fee).quantize(Q2), "f"),
                 "live_funding_ann_pct": float(l_init_ann.quantize(Q2, rounding=ROUND_HALF_EVEN)),
+                "funding_capped": l_capped,
+                "funding_settled_through_utc": _iso_utc(_floor_hour(now)),
                 "xarb_key": xkey,
                 "funding_rate_stale": False,
                 "funding_stale_ticks": 0,
@@ -2099,6 +2298,8 @@ def run_live_edge_book_tick(
             if avail < Decimal("10.00"):
                 return False
             notional = min(notional, avail)
+        if not _within_hard_ceilings(1, notional):
+            return False
         okey = (vec, venue, coin)
         if okey in open_keys:
             return False
@@ -2123,6 +2324,7 @@ def run_live_edge_book_tick(
         if vec in ("HL_EXTREME_FUNDING_CARRY", "FUNDING_PERSISTENCE_CARRY") and mrec is not None:
             hl_f = mrec.get("funding_ann_pct", Decimal("0"))
             init_ann = hl_f if side == "short" else (-hl_f)
+        init_ann, init_capped = cap_funding_ann_pct(init_ann)
         entry_basis_bp = (
             ((mid_px - ora_px) / ora_px * Decimal("10000")).quantize(Q2, rounding=ROUND_HALF_EVEN)
             if (has_own_basis and ora_px > 0)
@@ -2146,6 +2348,8 @@ def run_live_edge_book_tick(
             "unrealized_pnl_usd": "0.00",
             "total_pos_pnl_usd": format((-entry_fee).quantize(Q2), "f"),
             "live_funding_ann_pct": float(init_ann.quantize(Q2, rounding=ROUND_HALF_EVEN)),
+            "funding_capped": init_capped,
+            "funding_settled_through_utc": _iso_utc(_floor_hour(now)),
             "xarb_key": "",
             "expected_edge": str(t.get("expected_edge") or ""),
             "opened_utc": now_iso,
@@ -2194,6 +2398,8 @@ def run_live_edge_book_tick(
                 return False
             na = min(na, avail_each)
             nb = min(nb, avail_each)
+        if not _within_hard_ceilings(2, na + nb):
+            return False
 
         prepped: List[Tuple[Mapping[str, Any], str, str, str, str, Decimal, Decimal, Decimal, bool]] = []
         seen_okeys: set[Tuple[str, str, str]] = set()
@@ -2251,6 +2457,8 @@ def run_live_edge_book_tick(
                 "unrealized_pnl_usd": "0.00",
                 "total_pos_pnl_usd": format((-l_entry_fee).quantize(Q2), "f"),
                 "live_funding_ann_pct": 0.0,
+                "funding_capped": False,
+                "funding_settled_through_utc": _iso_utc(_floor_hour(now)),
                 "xarb_key": "",
                 "expected_edge": str(leg_t.get("expected_edge") or ""),
                 "opened_utc": now_iso,
@@ -2439,6 +2647,8 @@ def run_live_edge_book_tick(
         "closed_trades": closed_trades[:40],
         "equity_curve": eq_curve,
     }
+    # W53: persisted truth audit (sticky until a clean reset) so inflated legacy paper state can never masquerade as real profit
+    out["integrity_audit"] = audit_book_state_integrity({**out, "integrity_audit": book.get("integrity_audit")})
     digest = hashlib.sha256(
         json.dumps(out, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     ).hexdigest()

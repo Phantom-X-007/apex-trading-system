@@ -26,6 +26,10 @@ Design guarantees:
      ``causal_prefix_sha256`` over strictly causal prefix decisions & returns up to
      ``cutoff``, plus ``verify_causal_lookahead_invariance(...)`` proving bit-for-bit
      invariance when future bars after ``cutoff`` are mutated, shuffled, or truncated.
+  4b. **W53 truth guards:** ``STALE_ZERO_FEED_GUARD`` (``trailing_zero_days >= 5`` or
+     ``zero_day_share > 50%`` -> ``truth_flag = "FLAT_OR_NO_SIGNALS"``, never ``PROVEN_POSITIVE``)
+     and ``BASE_EQUITY_DRIFT_GUARD`` (a single day ``<= -50%`` is a cap-change base drift, e.g.
+     ``pilot_twin``'s ``-82.66%``) are reported per book and counted in the summary.
   5. **Exact Decimal accounting & dual-sealed ledger:** Zero Python ``float`` values
      in any accounting metric or output payload; viewer-safe relative paths only;
      canonical SHA-256 dual seal (``snapshot_sha256 == content_sha256``) verified by
@@ -100,6 +104,25 @@ VALID_VERDICTS: frozenset[str] = frozenset({
 
 # Spot-identity / scale-anomaly threshold: > 25.00% single-bar jump
 ANOMALY_SINGLE_BAR_THRESHOLD: Decimal = Decimal("0.25")
+# W53 truth guards (pure, on the daily record itself):
+#   STALE_ZERO_FEED_GUARD   - a book whose last STALE_ZERO_TRAILING_DAYS days are exactly 0.0, or more than STALE_ZERO_MAX_SHARE of
+#                             whose days are 0.0, is not trading (flat feed or no signals): truth_flag FLAT_OR_NO_SIGNALS, never
+#                             PROVEN_POSITIVE (lab_super_volume, ma50_trend, superatr_stop_1h, twin_maker, twin_tape).
+#   BASE_EQUITY_DRIFT_GUARD - a single day <= BASE_EQUITY_DRIFT_MAX_DROP is a base-equity change (a cap_usd raised under a running
+#                             book: pilot_twin -82.66 %, netted_pilot_twin -82.20 %), not a market move: BASE_EQUITY_DRIFT_CAP_CHANGE.
+STALE_ZERO_TRAILING_DAYS: int = 5
+STALE_ZERO_MAX_SHARE: Decimal = Decimal("0.50")
+BASE_EQUITY_DRIFT_MAX_DROP: Decimal = Decimal("-0.50")
+TRUTH_FLAG_CLEAN: str = "CLEAN"
+TRUTH_FLAG_FLAT_OR_NO_SIGNALS: str = "FLAT_OR_NO_SIGNALS"
+TRUTH_FLAG_BASE_EQUITY_DRIFT: str = "BASE_EQUITY_DRIFT_CAP_CHANGE"
+TRUTH_FLAG_SCALE_ANOMALY: str = "SCALE_ANOMALY_FLAGGED"
+VALID_TRUTH_FLAGS: frozenset[str] = frozenset({
+    TRUTH_FLAG_CLEAN,
+    TRUTH_FLAG_FLAT_OR_NO_SIGNALS,
+    TRUTH_FLAG_BASE_EQUITY_DRIFT,
+    TRUTH_FLAG_SCALE_ANOMALY,
+})
 # Verdict evidence thresholds (applied strictly on real data; synthetic stays COLLECTING)
 MIN_VERDICT_SCORED_DAYS: int = 28
 PROVEN_POSITIVE_MIN_SHARPE: Decimal = Decimal("0.50")
@@ -360,12 +383,14 @@ def _dec_parse(value: Any) -> Optional[Decimal]:
         if not math.isfinite(value):
             return None
         try:
-            d = Decimal(repr(value))
+            # W53: repr(float(...)) — numpy 2 reprs np.float64 as "np.float64(x)", which made every parquet state ledger
+            # unparseable, so real forward records were silently replaced by walk-forward / synthetic panels
+            d = Decimal(repr(float(value)))
         except InvalidOperation:
             return None
         return d if d.is_finite() else None
     if isinstance(value, int):
-        return Decimal(value)
+        return Decimal(int(value))
     if isinstance(value, str):
         raw = value.strip()
         if not raw:
@@ -1611,6 +1636,58 @@ def apply_scale_anomaly_guard(
     return raw_rets, guarded_rets, anomalies, max_abs_bar * _HUNDRED
 
 
+def stale_zero_feed_guard(
+    returns: Sequence[Decimal],
+    *,
+    trailing_days: int = STALE_ZERO_TRAILING_DAYS,
+    max_zero_share: Decimal = STALE_ZERO_MAX_SHARE,
+) -> Dict[str, Any]:
+    """STALE_ZERO_FEED_GUARD (pure). Counts exact-zero days: trailing run and share of the record. Flagged when the trailing run is
+    >= ``trailing_days`` or the share exceeds ``max_zero_share``: a flat feed or a book that emits no signals is not a forward record."""
+    n = len(returns)
+    zero_days = sum(1 for r in returns if r == _ZERO)
+    trailing = 0
+    for r in reversed(returns):
+        if r != _ZERO:
+            break
+        trailing += 1
+    share = (_D(zero_days) / _D(n)) if n else _ZERO
+    flagged = n > 0 and (trailing >= trailing_days or share > max_zero_share)
+    return {
+        "trailing_zero_days": trailing,
+        "zero_days": zero_days,
+        "zero_day_share_pct": _dec_str(share * _HUNDRED, _Q2),
+        "stale_zero_feed_flagged": bool(flagged),
+    }
+
+
+def base_equity_drift_guard(
+    daily_points: Sequence[DailyReturnPoint],
+    *,
+    max_drop: Decimal = BASE_EQUITY_DRIFT_MAX_DROP,
+) -> Dict[str, Any]:
+    """BASE_EQUITY_DRIFT_GUARD (pure). Single days at or below ``max_drop`` (-50 %): a base-equity change such as a cap_usd raised under
+    a running book (pilot_twin's -82.66 % first close on a +4 % book), never a market move. Raw days are reported, never altered."""
+    days = [
+        {"day": pt.day, "raw_bar_return_pct": _dec_str(pt.raw_return * _HUNDRED, _Q4)}
+        for pt in daily_points
+        if pt.raw_return.is_finite() and pt.raw_return <= max_drop
+    ]
+    return {"base_equity_drift_flagged": bool(days), "base_equity_drift_days": days}
+
+
+def classify_truth_flags(*, base_drift: bool, scale_anomaly: bool, stale_zero: bool) -> Tuple[str, List[str]]:
+    """(primary truth_flag, every flag that applies). Precedence: base-equity drift > scale anomaly > flat/no signals > clean."""
+    flags: List[str] = []
+    if base_drift:
+        flags.append(TRUTH_FLAG_BASE_EQUITY_DRIFT)
+    if scale_anomaly:
+        flags.append(TRUTH_FLAG_SCALE_ANOMALY)
+    if stale_zero:
+        flags.append(TRUTH_FLAG_FLAT_OR_NO_SIGNALS)
+    return (flags[0] if flags else TRUTH_FLAG_CLEAN), flags
+
+
 # ---------------------------------------------------------------------------
 # Pure, strictly causal signal kernels (reads ONLY bars 0..t, NEVER t+1..N-1)
 # ---------------------------------------------------------------------------
@@ -2344,6 +2421,15 @@ def score_single_book(
         anomaly_detected=anomaly_detected,
         min_verdict_days=min_verdict_days,
     )
+    stale = stale_zero_feed_guard(raw_rets)
+    drift = base_equity_drift_guard(daily_points)
+    truth_flag, truth_flags = classify_truth_flags(
+        base_drift=drift["base_equity_drift_flagged"],
+        scale_anomaly=anomaly_detected,
+        stale_zero=stale["stale_zero_feed_flagged"],
+    )
+    if stale["stale_zero_feed_flagged"] and verdict == VERDICT_PROVEN_POSITIVE:
+        verdict = VERDICT_COLLECTING                         # a flat / no-signal record never proves an edge (never upgrades)
 
     return {
         "book": spec.name,
@@ -2379,6 +2465,10 @@ def score_single_book(
         "causal_prefix_sha256": prefix_sha,
         "forward_verdict": verdict,
         "has_forward_record": scored_days_int > 0,
+        "truth_flag": truth_flag,
+        "truth_flags": truth_flags,
+        **stale,
+        **drift,
     }
 
 
@@ -2597,6 +2687,11 @@ def build_forward_books_universal_ledger(
     books_scored_total = sum(1 for r in scored_books if r["scored_days_int"] > 0)
     books_missing = sum(1 for r in scored_books if r["scored_days_int"] <= 0)
     anomaly_flagged = sum(1 for r in scored_books if r["anomaly_detected"])
+    stale_zero_flagged = sum(1 for r in scored_books if r.get("stale_zero_feed_flagged") is True)
+    base_drift_flagged = sum(1 for r in scored_books if r.get("base_equity_drift_flagged") is True)
+    truth_flag_counts: Dict[str, int] = {f: 0 for f in sorted(VALID_TRUTH_FLAGS)}
+    for r in scored_books:
+        truth_flag_counts[r["truth_flag"]] = truth_flag_counts.get(r["truth_flag"], 0) + 1
 
     raw_returns_dec = [_D(r["cum_return_pct"]) for r in scored_books]
     guarded_returns_dec = [_D(r["anomaly_guarded_return_pct"]) for r in scored_books]
@@ -2640,6 +2735,9 @@ def build_forward_books_universal_ledger(
             "retired_excluded_count": len(discovery.retired_excluded),
             "retired_controls_excluded_count": len(discovery.retired_controls_excluded),
             "anomaly_flagged_count": anomaly_flagged,
+            "stale_zero_feed_flagged_count": stale_zero_flagged,
+            "base_equity_drift_flagged_count": base_drift_flagged,
+            "truth_flag_counts": truth_flag_counts,
             "origin_counts": origin_counts,
             "verdict_counts": verdict_counts,
             "median_cum_return_pct": _dec_str(_median_decimal(raw_returns_dec), _Q4),
@@ -2735,6 +2833,8 @@ def verify_forward_books_ledger(payload: Any) -> bool:
 
         missing_count = 0
         anomaly_count = 0
+        stale_count = 0
+        drift_count = 0
         seen_names: Set[str] = set()
         for row in books:
             if not isinstance(row, Mapping):
@@ -2774,7 +2874,22 @@ def verify_forward_books_ledger(payload: Any) -> bool:
                 anomaly_count += 1
                 if row.get("forward_verdict") != VERDICT_ANOMALY_FLAGGED:
                     return False
+            if "truth_flag" in row:                      # W53 guards (absent only on pre-W53 ledgers)
+                if row.get("truth_flag") not in VALID_TRUTH_FLAGS:
+                    return False
+                if row.get("stale_zero_feed_flagged") is True:
+                    stale_count += 1
+                    if row.get("forward_verdict") == VERDICT_PROVEN_POSITIVE:
+                        return False
+                if row.get("base_equity_drift_flagged") is True:
+                    drift_count += 1
+                    if row.get("truth_flag") != TRUTH_FLAG_BASE_EQUITY_DRIFT:
+                        return False
 
+        if "stale_zero_feed_flagged_count" in summary and summary.get("stale_zero_feed_flagged_count") != stale_count:
+            return False
+        if "base_equity_drift_flagged_count" in summary and summary.get("base_equity_drift_flagged_count") != drift_count:
+            return False
         if summary.get("active_books_total") != len(books):
             return False
         if summary.get("books_missing_forward_record") != missing_count:

@@ -633,7 +633,7 @@ def _parse_decimal_strict(val: Any) -> Optional[Decimal]:
     if isinstance(val, float):
         if not math.isfinite(val):
             raise ValueError("Non-finite float")
-        d = Decimal(repr(val))
+        d = Decimal(repr(float(val)))      # W53: numpy 2 reprs np.float64 as "np.float64(x)" (InvalidOperation on parquet values)
         return _ZERO if d == _ZERO else d
     if isinstance(val, str):
         s = val.strip()
@@ -2215,6 +2215,340 @@ def audit_forward_books(
         "ts_trend": ts_trend_diag,
         "fresh_fade": fresh_fade_diag,
     }
+
+
+# ---------------------------------------------------------------------------
+# W53: whole-estate strategy truth audit (deterministic, read-only, one pass)
+# ---------------------------------------------------------------------------
+TRUTH_AUDIT_SCHEMA: str = "apex.strategy_truth_audit.v1"
+TRUTH_TRUTHFUL: str = "TRUTHFUL"
+TRUTH_FLAT_OR_NO_SIGNALS: str = "FLAT_OR_NO_SIGNALS"
+TRUTH_BASE_EQUITY_DRIFT: str = "BASE_EQUITY_DRIFT_CAP_CHANGE"
+TRUTH_POISONED_GLITCH: str = "POISONED_GLITCH_QUARANTINED"
+TRUTH_SUSPECT_SPIKES: str = "SUSPECT_SPIKES_FLAGGED"
+TRUTH_SCALE_ANOMALY: str = "SCALE_ANOMALY_FLAGGED"
+TRUTH_INFLATED_BOOK: str = "PRE_FIX_INFLATED_NEEDS_CLEAN_RESET"
+TRUTH_BACKTEST_NOT_PROMOTABLE: str = "BACKTEST_NOT_PROMOTABLE"
+TRUTH_BACKTEST_PASSES: str = "BACKTEST_PASSES_OVERFIT_AUDIT"
+TRUTH_UNREADABLE: str = "UNREADABLE"
+TRUTH_NO_RECORD: str = "NO_RECORD"
+# Mirrors hl_shadow's hedged-carry quarantine (HEDGED_CARRY_MAX_ABS_DAILY_RET / _SUSPECT_ABS_DAILY_RET) without importing it
+HEDGED_CARRY_TRUTH_BOOKS: frozenset[str] = frozenset({"rotation_calm", "hype_carry", "floor_carry"})
+HEDGED_CARRY_GLITCH_ABS_PCT: Decimal = Decimal("10.00")
+HEDGED_CARRY_SUSPECT_ABS_PCT: Decimal = Decimal("5.00")
+BASE_EQUITY_DRIFT_DROP_PCT: Decimal = Decimal("-50.00")
+TRUTH_HIGH_SHARPE_UNPROVEN: Decimal = Decimal("3.0")     # "high Sharpe is a bug until proven" (GROUND_TRUTH section 6)
+TRUTH_DSR_PROMOTION_MIN: Decimal = Decimal("0.95")
+_TRUTH_SEVERITY: Dict[str, int] = {
+    TRUTH_UNREADABLE: 0,
+    TRUTH_INFLATED_BOOK: 1,
+    TRUTH_BASE_EQUITY_DRIFT: 2,
+    TRUTH_POISONED_GLITCH: 3,
+    TRUTH_SCALE_ANOMALY: 4,
+    TRUTH_SUSPECT_SPIKES: 5,
+    TRUTH_FLAT_OR_NO_SIGNALS: 6,
+    TRUTH_BACKTEST_NOT_PROMOTABLE: 7,
+    TRUTH_NO_RECORD: 8,
+    TRUTH_BACKTEST_PASSES: 9,
+    TRUTH_TRUTHFUL: 10,
+}
+
+
+def _compound_return_pct(rets: Sequence[Decimal]) -> Decimal:
+    eq = Decimal("1")
+    for r in rets:
+        eq *= (Decimal("1") + r)
+        if eq < _ZERO:
+            eq = _ZERO
+    return (eq - Decimal("1")) * _HUNDRED
+
+
+def _read_parquet_last_equity(path: Path) -> Optional[Decimal]:
+    """The last finite positive `equity` of a daily parquet (pilot_twin's record keeps one), else None. Read only."""
+    try:
+        import pandas as pd  # optional local import
+        df = pd.read_parquet(path)
+    except Exception:
+        return None
+    if df is None or "equity" not in df.columns or not len(df):
+        return None
+    for val in reversed(list(df["equity"])):
+        try:
+            d = _parse_decimal_strict(val)
+        except (ValueError, ArithmeticError):
+            continue
+        if d is not None and d > _ZERO:
+            return d
+    return None
+
+
+def _earliest_mark_equity(marks_path: Path) -> Optional[Decimal]:
+    """The earliest finite positive mark equity in a `<book>_marks.jsonl` (bounded read, read only)."""
+    if not marks_path.is_file() or marks_path.is_symlink() or _is_inside_forbidden_state(marks_path):
+        return None
+    try:
+        text = _read_bounded_text(marks_path, MAX_TELEMETRY_FILE_BYTES)
+    except Exception:
+        return None
+    best: Optional[Tuple[str, Decimal]] = None
+    for line in text.splitlines():
+        try:
+            rec = json.loads(line)
+            eq = _parse_decimal_strict(rec.get("equity")) if isinstance(rec, dict) else None
+        except (ValueError, ArithmeticError):
+            continue
+        at = str(rec.get("at") or "")
+        if eq is None or eq <= _ZERO or not at:
+            continue
+        if best is None or at < best[0]:
+            best = (at, eq)
+    return best[1] if best else None
+
+
+def audit_daily_series_truth(
+    book: str,
+    dates: Sequence[Any],
+    daily_returns: Sequence[Any],
+    *,
+    hedged_carry: bool = False,
+    rebase_equity: Optional[Tuple[Decimal, Decimal]] = None,
+) -> Dict[str, Any]:
+    """Pure truth verdict on one daily return record. Precedence: UNREADABLE > BASE_EQUITY_DRIFT_CAP_CHANGE (a single day <= -50 %) >
+    POISONED_GLITCH_QUARANTINED (hedged carry, |day| > 10 %) / SCALE_ANOMALY_FLAGGED (other books, |day| > 25 %) > SUSPECT_SPIKES_FLAGGED
+    (hedged carry, 5-10 %) > FLAT_OR_NO_SIGNALS (STALE_ZERO_FEED_GUARD) > TRUTHFUL. `clean_return_pct` compounds the record without its
+    flagged days; with a base-equity drift and `rebase_equity` = (earliest mark equity, last equity) it is the equity path instead."""
+    from apex.fund import forward_books_universal_scorer as fbu   # stdlib-only module: the same stale-zero thresholds
+
+    days_lbl: List[str] = []
+    rets: List[Decimal] = []
+    unreadable: List[str] = []
+    for idx, (raw_day, raw_ret) in enumerate(zip(dates, daily_returns)):
+        lbl = redact_viewer_text(str(raw_day if raw_day is not None else f"day_{idx}")).strip()[:24] or f"day_{idx}"
+        try:
+            r = _parse_decimal_strict(raw_ret)
+        except (ValueError, ArithmeticError):
+            unreadable.append(lbl)
+            continue
+        if r is None:
+            unreadable.append(lbl)
+            continue
+        days_lbl.append(lbl)
+        rets.append(r)
+
+    drift = [i for i, r in enumerate(rets) if r * _HUNDRED <= BASE_EQUITY_DRIFT_DROP_PCT]
+    glitch_lim = HEDGED_CARRY_GLITCH_ABS_PCT if hedged_carry else DEFAULT_SCALE_ANOMALY_JUMP_PCT
+    glitch = [i for i, r in enumerate(rets) if abs(r * _HUNDRED) > glitch_lim and i not in drift]
+    suspect = ([i for i, r in enumerate(rets) if HEDGED_CARRY_SUSPECT_ABS_PCT < abs(r * _HUNDRED) <= HEDGED_CARRY_GLITCH_ABS_PCT]
+               if hedged_carry else [])
+    flagged = set(drift) | set(glitch) | set(suspect)
+
+    zeros = sum(1 for r in rets if r == _ZERO)
+    trailing = 0
+    for r in reversed(rets):
+        if r != _ZERO:
+            break
+        trailing += 1
+    share = (Decimal(zeros) / Decimal(len(rets))) if rets else _ZERO
+    stale = bool(rets) and (trailing >= fbu.STALE_ZERO_TRAILING_DAYS or share > fbu.STALE_ZERO_MAX_SHARE)
+
+    issues: List[str] = []
+    if unreadable:
+        issues.append(f"UNREADABLE_DAYS:{len(unreadable)}")
+    if drift:
+        issues.append("BASE_EQUITY_DRIFT:" + ",".join(f"{days_lbl[i]}={_decimal_str(rets[i] * _HUNDRED, places=_Q2)}%" for i in drift))
+    if glitch:
+        tag = "HEDGED_CARRY_GLITCH" if hedged_carry else "SCALE_JUMP"
+        issues.append(f"{tag}:" + ",".join(f"{days_lbl[i]}={_decimal_str(rets[i] * _HUNDRED, places=_Q2)}%" for i in glitch))
+    if suspect:
+        issues.append("SUSPECT_SPIKE:" + ",".join(f"{days_lbl[i]}={_decimal_str(rets[i] * _HUNDRED, places=_Q2)}%" for i in suspect))
+    if stale:
+        issues.append(f"STALE_ZERO_FEED:trailing={trailing},zero_share={_decimal_str(share * _HUNDRED, places=_Q2)}%")
+
+    if not rets and not unreadable:
+        status = TRUTH_NO_RECORD
+    elif unreadable:
+        status = TRUTH_UNREADABLE
+    elif drift:
+        status = TRUTH_BASE_EQUITY_DRIFT
+    elif glitch:
+        status = TRUTH_POISONED_GLITCH if hedged_carry else TRUTH_SCALE_ANOMALY
+    elif suspect:
+        status = TRUTH_SUSPECT_SPIKES
+    elif stale:
+        status = TRUTH_FLAT_OR_NO_SIGNALS
+    else:
+        status = TRUTH_TRUTHFUL
+
+    raw_pct = _compound_return_pct(rets)
+    clean_basis = "EXCLUDING_FLAGGED_DAYS" if flagged else "FULL_RECORD"
+    clean_pct = _compound_return_pct([r for i, r in enumerate(rets) if i not in flagged])
+    if drift and rebase_equity is not None and rebase_equity[0] > _ZERO and rebase_equity[1] > _ZERO:
+        clean_pct = (rebase_equity[1] / rebase_equity[0] - Decimal("1")) * _HUNDRED
+        clean_basis = "EQUITY_PATH_FROM_EARLIEST_MARK"
+    summary_map = {
+        TRUTH_TRUTHFUL: "clean record",
+        TRUTH_NO_RECORD: "no scored days yet",
+        TRUTH_UNREADABLE: "unreadable values: the record cannot be scored",
+        TRUTH_BASE_EQUITY_DRIFT: "a cap/base-equity change was booked as a loss; repair with python -m apex.fund.pilot_twin --recompute-daily",
+        TRUTH_POISONED_GLITCH: "single-day glitch(es) a hedged carry book cannot make: raw compounded return is not carry evidence",
+        TRUTH_SCALE_ANOMALY: "single-day scale jump(s) above 25 %: raw compounded return is not evidence",
+        TRUTH_SUSPECT_SPIKES: "suspect single-day spike(s) for a hedged carry book: excluded from the clean return",
+        TRUTH_FLAT_OR_NO_SIGNALS: "flat feed or no signals: zero days dominate the record, nothing is being tested",
+    }
+    return {
+        "book": book,
+        "truth_status": status,
+        "days": len(rets),
+        "raw_return_pct": _decimal_str(raw_pct, places=_Q2),
+        "clean_return_pct": _decimal_str(clean_pct, places=_Q2),
+        "clean_return_basis": clean_basis,
+        "flagged_issues": issues,
+        "flagged_days": sorted(days_lbl[i] for i in flagged),
+        "trailing_zero_days": trailing,
+        "zero_day_share_pct": _decimal_str(share * _HUNDRED, places=_Q2),
+        "honest_summary": f"{book}: {summary_map[status]} (raw {_decimal_str(raw_pct, places=_Q2)}%, "
+                          f"clean {_decimal_str(clean_pct, places=_Q2)}% [{clean_basis}]).",
+    }
+
+
+def _audit_live_edge_book_truth(path: Path, rel: str) -> Dict[str, Any]:
+    rec = _safe_read_json_mapping(path)
+    if rec is None:
+        return {"book": "live_edge_book", "source": rel, "kind": "paper_book_state", "truth_status": TRUTH_UNREADABLE,
+                "days": 0, "raw_return_pct": None, "clean_return_pct": None, "clean_return_basis": None,
+                "flagged_issues": ["UNREADABLE_BOOK_STATE"], "flagged_days": [],
+                "honest_summary": "live_edge_book: book_state.json unreadable."}
+    from apex.fund import live_edge_paper_trader as lept      # read-only pure audit (no network, no writes)
+    a = lept.audit_book_state_integrity(rec)
+    inflated = a["integrity_status"] != lept.INTEGRITY_STATUS_CLEAN
+    return {
+        "book": "live_edge_book",
+        "source": rel,
+        "kind": "paper_book_state",
+        "truth_status": TRUTH_INFLATED_BOOK if inflated else TRUTH_TRUTHFUL,
+        "days": None,
+        "raw_return_pct": a["return_pct_reported"],
+        "clean_return_pct": a["return_pct_excluding_accrued_funding"] if inflated else a["return_pct_reported"],
+        "clean_return_basis": "EXCLUDING_BOOKED_FUNDING" if inflated else "FULL_RECORD",
+        "flagged_issues": [f"{i['code']}:{redact_viewer_text(str(i['detail']))[:240]}" for i in a["issues"]],
+        "flagged_days": [],
+        "open_positions_count": a["open_positions_count"],
+        "gross_leverage": a["gross_leverage"],
+        "accrued_funding_usd": a["accrued_funding_usd"],
+        "honest_summary": "live_edge_book: " + redact_viewer_text(a["honest_summary"])[:400],
+    }
+
+
+def _audit_cherry_pick_truth(path: Path, rel: str) -> Dict[str, Any]:
+    rec = _safe_read_json_mapping(path)
+    base = {"book": "max_profit_cherry_pick", "source": rel, "kind": "backtest_snapshot", "days": None, "flagged_days": []}
+    if rec is None:
+        return {**base, "truth_status": TRUTH_UNREADABLE, "raw_return_pct": None, "clean_return_pct": None, "clean_return_basis": None,
+                "flagged_issues": ["UNREADABLE_SNAPSHOT"], "honest_summary": "max_profit_cherry_pick: snapshot unreadable."}
+    oa = rec.get("overfit_audit") if isinstance(rec.get("overfit_audit"), Mapping) else {}
+    issues: List[str] = ["BACKTEST_NOT_FORWARD_EVIDENCE"]
+    verdict = str(oa.get("honest_promotion_verdict") or "UNKNOWN")
+    if "NOT" in verdict.upper() or verdict == "UNKNOWN":
+        issues.append(f"PROMOTION_VERDICT:{redact_viewer_text(verdict)[:80]}")
+    if oa.get("cost_stress_2x_survives") is False:
+        issues.append("FAILS_2X_COST_STRESS")
+    try:
+        dsr = _parse_decimal_strict(oa.get("firm_trial_dsr"))
+    except (ValueError, ArithmeticError):
+        dsr = None
+    if dsr is None or dsr < TRUTH_DSR_PROMOTION_MIN:
+        issues.append(f"FIRM_TRIAL_DSR_BELOW_{_decimal_str(TRUTH_DSR_PROMOTION_MIN, places=_Q2)}:"
+                      f"{_decimal_str(dsr, places=_Q4) if dsr is not None else 'MISSING'}")
+    high = []
+    for s in rec.get("individual_strategies") or []:
+        if not isinstance(s, Mapping):
+            continue
+        try:
+            sh = _parse_decimal_strict(s.get("oos_sharpe"))
+        except (ValueError, ArithmeticError):
+            continue
+        if sh is not None and sh > TRUTH_HIGH_SHARPE_UNPROVEN:
+            high.append(f"{redact_viewer_text(str(s.get('strategy_id') or '?'))[:48]}={_decimal_str(sh, places=_Q2)}")
+    if high:
+        issues.append("HIGH_SHARPE_UNPROVEN:" + ",".join(sorted(high)))
+    p2 = (rec.get("portfolios") or {}).get("P2_OOS_CHERRY_PICKED_ALPHA_1X") if isinstance(rec.get("portfolios"), Mapping) else None
+    try:
+        p2_ret = _parse_decimal_strict(p2.get("total_return_pct")) if isinstance(p2, Mapping) else None
+    except (ValueError, ArithmeticError):
+        p2_ret = None
+    promotable = len(issues) == 1
+    return {
+        **base,
+        "truth_status": TRUTH_BACKTEST_PASSES if promotable else TRUTH_BACKTEST_NOT_PROMOTABLE,
+        "raw_return_pct": _decimal_str(p2_ret, places=_Q2) if p2_ret is not None else None,
+        "clean_return_pct": None,
+        "clean_return_basis": "BACKTEST_ONLY_NO_FORWARD_RETURN",
+        "flagged_issues": issues,
+        "honest_summary": (f"max_profit_cherry_pick: a backtest (P2 {(_decimal_str(p2_ret, places=_Q2) + '%') if p2_ret is not None else 'n/a'}), "
+                           f"not forward evidence; verdict {redact_viewer_text(verdict)[:80]}."),
+    }
+
+
+def audit_all_strategy_truth(root: Path | str) -> Dict[str, Any]:
+    """W53 whole-estate truth audit in one deterministic, strictly read-only pass over ``<root>/state``:
+    every ``*_daily.parquet`` under ``state/fund/`` (stale-zero feeds, base-equity drift, hedged-carry glitches, scale jumps),
+    ``state/paper/live_edge_book/book_state.json`` (live_edge_paper_trader.audit_book_state_integrity) and
+    ``state/max_profit_cherry_pick.json`` (overfit audit). Returns per-book ``truth_status``, exact ``clean_return_pct``,
+    ``flagged_issues`` and ``honest_summary``. Never writes, never reads state/mainnet or state/testnet, no clock."""
+    base = Path(root)
+    state = base / "state"
+    books: List[Dict[str, Any]] = []
+    fund = state / "fund"
+    if fund.is_dir() and not fund.is_symlink():
+        for p in sorted(fund.rglob("*_daily.parquet"), key=lambda x: x.as_posix()):
+            if p.is_symlink() or _is_inside_forbidden_state(p):
+                continue
+            rel = p.relative_to(base).as_posix()
+            name = p.name[: -len("_daily.parquet")]
+            series = _safe_read_daily_series_file(p)
+            if series is None:
+                rec = audit_daily_series_truth(name, ["file"], ["unreadable-file"])     # parquet could not be read: UNREADABLE
+            else:
+                rebase = None
+                eq_last = _read_parquet_last_equity(p)
+                if eq_last is not None:
+                    eq_first = _earliest_mark_equity(p.parent / f"{name}_marks.jsonl")
+                    rebase = (eq_first, eq_last) if eq_first is not None else None
+                rec = audit_daily_series_truth(name, series[0], series[1], hedged_carry=name in HEDGED_CARRY_TRUTH_BOOKS,
+                                               rebase_equity=rebase)
+            books.append({**rec, "source": rel, "kind": "daily_parquet"})
+    le = state / "paper" / "live_edge_book" / "book_state.json"
+    if le.is_file():
+        books.append(_audit_live_edge_book_truth(le, le.relative_to(base).as_posix()))
+    cp = state / "max_profit_cherry_pick.json"
+    if cp.is_file():
+        books.append(_audit_cherry_pick_truth(cp, cp.relative_to(base).as_posix()))
+
+    books.sort(key=lambda b: (_TRUTH_SEVERITY.get(b["truth_status"], 99), b["source"]))
+    counts: Dict[str, int] = {}
+    for b in books:
+        counts[b["truth_status"]] = counts.get(b["truth_status"], 0) + 1
+    truthful = counts.get(TRUTH_TRUTHFUL, 0)
+    flagged = [b["book"] for b in books if b["truth_status"] not in (TRUTH_TRUTHFUL, TRUTH_NO_RECORD, TRUTH_BACKTEST_PASSES)]
+    payload: Dict[str, Any] = {
+        "schema": TRUTH_AUDIT_SCHEMA,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+        "read_only": True,
+        "state_dir_exists": state.is_dir(),
+        "books_total": len(books),
+        "truthful_count": truthful,
+        "flagged_count": len(flagged),
+        "truth_status_counts": dict(sorted(counts.items())),
+        "flagged_books": flagged,
+        "books": books,
+        "honest_summary": (f"{len(books)} strategy records audited: {truthful} truthful, {len(flagged)} flagged "
+                           f"({', '.join(f'{k}={v}' for k, v in sorted(counts.items()) if k != TRUTH_TRUTHFUL) or 'none'})."),
+    }
+    payload = sanitize_viewer_payload(payload)
+    payload["snapshot_sha256"] = compute_snapshot_sha256(payload)
+    return payload
 
 
 def _compute_fleet_health_and_bullets(

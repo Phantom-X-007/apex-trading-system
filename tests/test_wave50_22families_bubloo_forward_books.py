@@ -25,7 +25,7 @@ import json
 from datetime import timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
@@ -256,27 +256,33 @@ def test_all_22_families_emit_causal_entries_and_exits_with_exact_conservation(t
     json.dumps(b1, allow_nan=False)
 
 
-def test_tick407_starvation_fix_admits_all_11_silent_families_while_keeping_bleeders_blocked(tmp_path: Path) -> None:
-    """Reproduce live Tick #407 (58 open incumbent positions near $850k gross) and prove UCB exploration
-    unblocks the 11 silent families immediately without unblocking proven bleeders (0.00x)."""
-    t0 = dt.datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc)
-    st_dir = tmp_path / "state" / "paper" / "live_edge_book"
-    st_dir.mkdir(parents=True, exist_ok=True)
+SILENT_11 = frozenset({
+    "MOMENTUM_BREAKOUT",
+    "MACRO_GOLD_TREND",
+    "VOL_TAIL_OVERLAY",
+    "KALMAN_ECOSYSTEM_PAIRS",
+    "LEAD_LAG_CATCHUP",
+    "INTRADAY_BREADTH_THRUST",
+    "SMC_LIQUIDITY_SWEEP",
+    "FUNDING_PERSISTENCE_CARRY",
+    "VOL_DISPERSION_RV",
+    "SHIZU_D1_WICK_CONT",
+    "SHIZU_D1_EFFICIENT_TREND_5D",
+})
 
-    # 58 pre-existing open positions held exclusively by 4 incumbent families (~$812,000 gross!)
-    incumbent_open: List[Dict[str, Any]] = []
-    inc_fams = ("CROSS_VENUE_FUNDING_ARB", "HL_EXTREME_FUNDING_CARRY", "HL_SPOT_PERP_BASIS", "HL_ORACLE_MARK_MEANREV")
-    for i in range(58):
-        fam = inc_fams[i % len(inc_fams)]
+
+def _incumbent_wall(n: int, fams: Tuple[str, ...], notional: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for i in range(n):
         coin = f"INC{i}"
-        incumbent_open.append({
+        out.append({
             "position_id": f"inc-{i}",
-            "vector": fam,
+            "vector": fams[i % len(fams)],
             "venue": "hyperliquid",
             "symbol": coin,
             "coin": coin,
             "side": "short" if i % 2 == 0 else "long",
-            "notional_usd": "14000.00",
+            "notional_usd": notional,
             "qty": "140.000000",
             "entry_fill_px": "100.000000",
             "mark_px": "100.000000",
@@ -292,7 +298,13 @@ def test_tick407_starvation_fix_admits_all_11_silent_families_while_keeping_blee
             "hold_hours": 0.5,
             "execution_mode": "PAPER_SHADOW_ONLY",
         })
+    return out
 
+
+def _run_tick407(tmp_path: Path, incumbent_open: List[Dict[str, Any]]) -> Dict[str, Any]:
+    t0 = dt.datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc)
+    st_dir = tmp_path / "state" / "paper" / "live_edge_book"
+    st_dir.mkdir(parents=True, exist_ok=True)
     # LIQUIDATION_REBOUND is a proven bleeder (-$350.00 -> 0.00x) and MUST stay blocked!
     (st_dir / "book_state.json").write_text(
         json.dumps({
@@ -328,9 +340,9 @@ def test_tick407_starvation_fix_admits_all_11_silent_families_while_keeping_blee
     )
 
     scan, marks, shizu_d1 = _realistic_22_family_universe()
-    # Add marks for existing INC0..INC57 so they hold cleanly
-    for i in range(58):
-        marks[f"INC{i}"] = {
+    # Add marks for existing incumbents so they hold cleanly
+    for p in incumbent_open:
+        marks[p["coin"]] = {
             "mark_px": Decimal("100.00"),
             "oracle_px": Decimal("100.00"),
             "ret_24h_pct": Decimal("0.0"),
@@ -339,7 +351,7 @@ def test_tick407_starvation_fix_admits_all_11_silent_families_while_keeping_blee
             "funding_ann_pct": Decimal("12.0"),
         }
 
-    b = LEPT.run_live_edge_book_tick(
+    return LEPT.run_live_edge_book_tick(
         tmp_path,
         edge_scan=scan,
         router_plan={"tickets": []},
@@ -348,25 +360,40 @@ def test_tick407_starvation_fix_admits_all_11_silent_families_while_keeping_blee
         fetch_live_prices=False,
         now_utc=t0,
     )
+
+
+def test_tick407_legacy_58_leg_book_opens_nothing_flattens_orphans_and_is_flagged(tmp_path: Path) -> None:
+    """W53: live Tick #407 (58 open incumbent legs, ~$812k gross = 4.06x) is ABOVE the hard ceilings (24 legs, 3.0x).
+    The book must open nothing new, flatten its orphan single-leg CROSS_VENUE_FUNDING_ARB legs (a pair needs both legs),
+    and persist an integrity audit that refuses to call it a clean record. (Before W53 this test admitted 11 more families
+    on top of the 58-leg wall: exactly the over-stacking that inflated the owner's book.)"""
+    inc_fams = ("CROSS_VENUE_FUNDING_ARB", "HL_EXTREME_FUNDING_CARRY", "HL_SPOT_PERP_BASIS", "HL_ORACLE_MARK_MEANREV")
+    incumbent_open = _incumbent_wall(58, inc_fams, "14000.00")
+    b = _run_tick407(tmp_path, incumbent_open)
+    assert b["exact_conservation_residual_usd"] == "0.00"
+    opened_now = [p for p in b["open_positions"] if not str(p["position_id"]).startswith("inc-")]
+    assert opened_now == []
+    assert not any(p["vector"] == "CROSS_VENUE_FUNDING_ARB" for p in b["open_positions"])
+    flattened = [c for c in b["closed_trades"] if c["exit_reason"] == "XARB_ORPHAN_LEG_FLATTENED"]
+    assert len(flattened) == sum(1 for p in incumbent_open if p["vector"] == "CROSS_VENUE_FUNDING_ARB")
+    assert b["integrity_audit"]["integrity_status"] == LEPT.INTEGRITY_STATUS_INFLATED
+    assert "OPEN_POSITIONS_ABOVE_CAP" in b["integrity_audit"]["issue_codes"]
+    # flattening the 15 orphan legs took gross from 4.06x to under the 3.0x ceiling; the 43-leg count is still flagged
+    assert Decimal(b["gross_notional_usd"]) < Decimal("58") * Decimal("14000")
+
+
+def test_tick407_starvation_fix_admits_all_11_silent_families_within_hard_ceilings(tmp_path: Path) -> None:
+    """UCB exploration still unblocks the 11 silent families past a heavy incumbent gross wall (4 legs x $100k = 2.0x),
+    never unblocks the proven bleeder (0.00x), and the book ends inside 24 legs and 3.0x gross of NAV."""
+    incumbent_open = _incumbent_wall(4, ("HL_EXTREME_FUNDING_CARRY", "HL_SPOT_PERP_BASIS", "HL_ORACLE_MARK_MEANREV"), "100000.00")
+    b = _run_tick407(tmp_path, incumbent_open)
     assert b["exact_conservation_residual_usd"] == "0.00"
     opened_vectors = {p["vector"] for p in b["open_positions"]}
-    # All 11 previously silent families must break through the 58-position incumbent wall via exploration reserve!
-    silent_11 = {
-        "MOMENTUM_BREAKOUT",
-        "MACRO_GOLD_TREND",
-        "VOL_TAIL_OVERLAY",
-        "KALMAN_ECOSYSTEM_PAIRS",
-        "LEAD_LAG_CATCHUP",
-        "INTRADAY_BREADTH_THRUST",
-        "SMC_LIQUIDITY_SWEEP",
-        "FUNDING_PERSISTENCE_CARRY",
-        "VOL_DISPERSION_RV",
-        "SHIZU_D1_WICK_CONT",
-        "SHIZU_D1_EFFICIENT_TREND_5D",
-    }
-    assert silent_11.issubset(opened_vectors), f"Still starved: {sorted(silent_11 - opened_vectors)}"
+    assert SILENT_11.issubset(opened_vectors), f"Still starved: {sorted(SILENT_11 - opened_vectors)}"
     # Proven bleeder LIQUIDATION_REBOUND MUST remain blocked (0 open)!
     assert "LIQUIDATION_REBOUND" not in opened_vectors
+    assert b["open_positions_count"] <= LEPT.MAX_OPEN_POSITIONS
+    assert Decimal(b["gross_notional_usd"]) <= LEPT.MAX_GROSS_LEVERAGE * Decimal(b["nav_usd"])
 
 
 def test_shizu_d1_reads_hl_live_d1_short_columns_and_preserves_causal_prefix_invariance(tmp_path: Path) -> None:

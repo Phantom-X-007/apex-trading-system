@@ -27,12 +27,23 @@ the same prices). A finished UTC day's close is the last mark before 00:00 UTC, 
 previous close (span > 1 when a close is missing, so no move is lost and none is invented). pilot_twin_daily.parquet, never rewritten.
 
 PAPER ONLY: no exchange object exists here, nothing signs, no key is read, and the real pilot's files (state/mainnet) are read, never written.
+
+Base equity (W53 truth fix): the first close is measured against the book's OWN starting equity, never against whatever cap_usd the config
+holds today. On 2026-11-22 the twin started at $5,000; cap_usd was later raised to $30,000 and every first close then read $5,201.89 /
+$30,000 - 1 = -82.66 % on a book that had made +4 %. resolve_initial_equity() picks the persisted start equity (written once into the
+start record), else the earliest mark when it is more than INITIAL_EQUITY_DRIFT away from today's cap (the cap moved after the start),
+else the cap. `python -m apex.fund.pilot_twin --recompute-daily` re-derives the stored daily record from the marks (dry run unless
+--write, which keeps a .pre_recompute backup); nothing does that on import or in a tick.
 """
 from __future__ import annotations
 
+import argparse
 import json
+import math
+import os
+import shutil
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 import pandas as pd
 
@@ -51,6 +62,8 @@ MARK_MAX_LAG_H = 3.0             # a day's close is its last mark before midnigh
 READ_WEEKS = 8                   # the draft: the owner reads at least 8 weeks before arming
 MIN_COVER = 0.90                 # fewer scored days than this share of calendar days is a short record (copy_book's S05 rule)
 LOCK_WAIT_S = 60.0
+INITIAL_EQUITY_DRIFT = 0.25      # earliest mark this far from today's cap_usd proves the cap changed after the book started
+RECOMPUTE_BACKUP_SUFFIX = ".pre_recompute"
 
 
 class TwinVenue(se.FundedPaperVenue):
@@ -164,6 +177,165 @@ def daily_closes(marks: List[dict], first_day: pd.Timestamp, base: float, now: p
     return pd.DataFrame.from_dict(rows, orient="index", columns=["net", "equity", "span"]) if rows else pd.DataFrame(columns=["net", "equity", "span"])
 
 
+# ------------------------------------------------------------------------------------------------ base equity (W53 truth fix)
+def _finite_positive(x: Any) -> Optional[float]:
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def earliest_mark_equity(marks: List[dict]) -> Optional[float]:
+    """Pure. The equity of the earliest mark with a readable time and a finite positive equity; None when there is none."""
+    best: Optional[tuple] = None
+    for m in marks or ():
+        if not isinstance(m, Mapping):
+            continue
+        eq = _finite_positive(m.get("equity"))
+        if eq is None:
+            continue
+        try:
+            t = pi._naive(m.get("at"))
+        except (TypeError, ValueError):
+            continue
+        if pd.isna(t):
+            continue
+        if best is None or t < best[0]:
+            best = (t, eq)
+    return best[1] if best else None
+
+
+def resolve_initial_equity(marks: List[dict], start_rec: Mapping[str, Any], cfg_cap_usd: float) -> float:
+    """Pure. The equity the record's first close is measured against:
+      1. the start record's persisted `initial_equity` (finite, positive), written once on the first run;
+      2. else the earliest valid mark's equity when it differs from today's cap_usd by more than INITIAL_EQUITY_DRIFT
+         (the cap was changed after the book started: a raised cap must never rewrite the book's historical base);
+      3. else cap_usd (the venue starts at the cap)."""
+    if isinstance(start_rec, Mapping):
+        persisted = _finite_positive(start_rec.get("initial_equity"))
+        if persisted is not None:
+            return persisted
+    cap = _finite_positive(cfg_cap_usd)
+    first = earliest_mark_equity(marks)
+    if first is not None and (cap is None or abs(first / cap - 1.0) > INITIAL_EQUITY_DRIFT):
+        return first
+    if cap is not None:
+        return cap
+    raise ValueError("no usable initial equity: start record, marks and cap_usd are all missing or not finite and positive")
+
+
+def initial_equity_source(marks: List[dict], start_rec: Mapping[str, Any], cfg_cap_usd: float) -> str:
+    """Which branch of resolve_initial_equity applies (for the record and the repair report)."""
+    if isinstance(start_rec, Mapping) and _finite_positive(start_rec.get("initial_equity")) is not None:
+        return "persisted_start_record"
+    cap = _finite_positive(cfg_cap_usd)
+    first = earliest_mark_equity(marks)
+    if first is not None and (cap is None or abs(first / cap - 1.0) > INITIAL_EQUITY_DRIFT):
+        return "earliest_mark_cap_changed_after_start"
+    return "cfg_cap_usd"
+
+
+def persist_initial_equity(ideas: Path, name: str, start: Mapping[str, Any], marks: List[dict], cfg_cap_usd: float) -> dict:
+    """Adds `initial_equity` to <name>_start.json once (the first run, or the first run after this fix) and never moves it again, so a
+    later cap_usd change cannot rewrite the base of the record. Returns the start record as stored."""
+    if _finite_positive(start.get("initial_equity")) is not None:
+        return dict(start)
+    base = resolve_initial_equity(marks, start, cfg_cap_usd)
+    rec = {**dict(start), "initial_equity": round(base, 2), "initial_equity_source": initial_equity_source(marks, start, cfg_cap_usd)}
+    pi.write_durable(Path(ideas) / f"{name}_start.json", rec)
+    return rec
+
+
+class _DailyLock:
+    """The same OS lock hl_shadow.save_daily holds on <folder>/daily.lock, so a repair never interleaves with a tick's append."""
+
+    def __init__(self, folder: Path):
+        self.path = Path(folder) / "daily.lock"
+        self.fh = None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fh = self.path.open("a+b")
+        if self.fh.tell() == 0:
+            self.fh.write(b"0")
+            self.fh.flush()
+        self.fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(self.fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            self.fh.close()
+        return False
+
+
+def _total(net: pd.Series) -> Optional[float]:
+    r = pd.to_numeric(net, errors="coerce").dropna()
+    return round(float((1 + r).prod() - 1), 6) if len(r) else None
+
+
+def recompute_daily_from_marks(ideas_dir: Path, name: str, cfg_cap_usd: float, *, now: Optional[pd.Timestamp] = None,
+                               write: bool = False) -> dict:
+    """Owner repair: re-derive <name>_daily.parquet from <name>_marks.jsonl against the book's own initial equity (resolve_initial_equity).
+    Dry run unless write=True; then the old parquet is kept once as <file>.pre_recompute, the start record gains `initial_equity` if it
+    lacks it, and the rebuilt record replaces the old one under the daily lock. Imports and ticks never call this."""
+    ideas = Path(ideas_dir)
+    start_p = ideas / f"{name}_start.json"
+    if not start_p.exists():
+        return {"book": name, "status": "no_start_record"}
+    start = json.loads(start_p.read_text(encoding="utf-8"))
+    marks = _lines(ideas / f"{name}_marks.jsonl")
+    if not marks:
+        return {"book": name, "status": "no_marks"}
+    now = pi._naive(now) if now is not None else pi._now()
+    first = pd.Timestamp(start["first_day"])
+    base = resolve_initial_equity(marks, start, cfg_cap_usd)
+    source = initial_equity_source(marks, start, cfg_cap_usd)
+    days = daily_closes(marks, first, base, now)
+    path = ideas / f"{name}_daily.parquet"
+    old = pd.read_parquet(path) if path.exists() else pd.DataFrame(columns=["net", "equity", "span"])
+    out = {"book": name, "status": "dry_run", "initial_equity": round(base, 2), "initial_equity_source": source, "cfg_cap_usd": cfg_cap_usd,
+           "old_days": int(len(old)), "new_days": int(len(days)),
+           "old_total_return": _total(old["net"]) if len(old) else None, "new_total_return": _total(days["net"]) if len(days) else None,
+           "old_first_net": round(float(old["net"].iloc[0]), 6) if len(old) else None,
+           "new_first_net": round(float(days["net"].iloc[0]), 6) if len(days) else None,
+           "last_equity": round(float(days["equity"].iloc[-1]), 2) if len(days) else None}
+    out["changed"] = (out["old_days"] != out["new_days"]) or (out["old_total_return"] != out["new_total_return"])
+    if not write:
+        return out
+    if _finite_positive(start.get("initial_equity")) is None:
+        persist_initial_equity(ideas, name, start, marks, cfg_cap_usd)
+    with _DailyLock(ideas):
+        backup = path.with_name(path.name + RECOMPUTE_BACKUP_SUFFIX)
+        if path.exists() and not backup.exists():
+            shutil.copy2(path, backup)
+        tmp = path.with_name(path.name + ".tmp_recompute")
+        try:
+            days.to_parquet(tmp)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    out["status"] = "written"
+    out["backup"] = (path.name + RECOMPUTE_BACKUP_SUFFIX) if path.exists() else None
+    return out
+
+
 def release_trip(venue: TwinVenue, state: Path, ideas: Path, now: pd.Timestamp) -> Optional[dict]:
     """A trip held TRIP_HOLD_H: cleared, with a fresh peak and day start at the book's value now. The trip's record says when."""
     trips = _lines(Path(ideas) / f"{NAME}_trips.jsonl")
@@ -239,6 +411,7 @@ def tick(now: Optional[pd.Timestamp] = None, ideas: Path = pi.STATE, state: Path
     if now < first:
         return {"status": "waiting", "first_day": start["first_day"]}
     cfg = cfg or mn.config()
+    start = persist_initial_equity(ideas, NAME, start, _lines(Path(ideas) / f"{NAME}_marks.jsonl"), cfg["cap_usd"])   # once; never moved
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True)
     with se.state_lock(wait_s=LOCK_WAIT_S, path=state / ".lock"):      # its own lock: never the testnet runners' or the pilot's
@@ -262,7 +435,7 @@ def tick(now: Optional[pd.Timestamp] = None, ideas: Path = pi.STATE, state: Path
         _append(Path(ideas) / f"{NAME}_trips.jsonl", {"at": now.isoformat(), "why": st["tripped"], "equity": round(eq, 2)})
         trips = _lines(Path(ideas) / f"{NAME}_trips.jsonl")
     marks = _lines(Path(ideas) / f"{NAME}_marks.jsonl")
-    days = daily_closes(marks, first, float(cfg["cap_usd"]), now)
+    days = daily_closes(marks, first, resolve_initial_equity(marks, start, cfg["cap_usd"]), now)   # the book's own base, never today's cap
     stored = pi._store(ideas, NAME, days)
     return {**start, **summarise(stored, marks, trips, first, now), "status": rec.get("status"), "released": released,
             "gross": shape["gross"], "net": shape["net"], "legs_at_cap": shape["legs_at_cap"], "legs": shape["legs"]}
@@ -294,5 +467,26 @@ def summarise(daily: pd.Series, marks: List[dict], trips: List[dict], first: pd.
     return out
 
 
+REPAIRABLE_BOOKS = (NAME, "netted_pilot_twin")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m apex.fund.pilot_twin", description=__doc__.splitlines()[0])
+    ap.add_argument("--recompute-daily", action="store_true",
+                    help="Owner repair: rebuild <book>_daily.parquet from <book>_marks.jsonl against the book's own initial equity.")
+    ap.add_argument("--write", action="store_true", help="With --recompute-daily: write the rebuilt record (default: dry run).")
+    ap.add_argument("--book", choices=REPAIRABLE_BOOKS + ("both",), default="both")
+    ap.add_argument("--ideas", default=str(pi.STATE), help="paper_ideas folder (default: state/fund/paper_ideas)")
+    args = ap.parse_args(argv)
+    if not args.recompute_daily:
+        print(json.dumps(tick(), indent=1, default=str))
+        return 0
+    cap = float(mn.config()["cap_usd"])
+    names = REPAIRABLE_BOOKS if args.book == "both" else (args.book,)
+    out = [recompute_daily_from_marks(Path(args.ideas), n, cap, write=args.write) for n in names]
+    print(json.dumps(out, indent=1, default=str))
+    return 0
+
+
 if __name__ == "__main__":
-    print(json.dumps(tick(), indent=1, default=str))
+    raise SystemExit(main())
