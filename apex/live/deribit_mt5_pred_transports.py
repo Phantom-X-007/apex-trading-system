@@ -57,15 +57,24 @@ bridge_dir/outbox/<comment>.json {"comment", "retcode", "status"?,
 "volume_filled", "order", "deal", "position_ticket"}. bridge_dir/heartbeat.json is rewritten every second with {"trade_mode":
 "DEMO" | "REAL" | "CONTEST", "margin_mode": "HEDGING" | "NETTING"}; its age is its mtime on this PC's clock, never the server's.
 
-Owner decisions this module does not take: MT5 stays disarmed (OWNER_MT5_POLICY_DISARMED_DEFAULT; an opening also needs a DEMO account
-heartbeat unless require_demo_account=False is set by the owner); Polymarket / Kalshi eligibility needs counsel
+Owner decisions this module does not take: MT5 stays disarmed (OWNER_MT5_POLICY_DISARMED_DEFAULT; APEX_MT5_BRIDGE_ARMED unset and
+allow_network False by default). By the owner directive of 2026-12-02 the bridge may carry real IC Markets money once the owner arms it:
+require_demo_account defaults to False and require_real_account to True, so an opening needs a REAL account (DEMO and CONTEST refused;
+a demo-only bridge passes require_demo_account=True, require_real_account=False), and a CONTEST account is refused for every opening
+whatever the flags. Polymarket / Kalshi eligibility needs counsel
 (COUNSEL_ELIGIBILITY_REQUIRED); the geoblock is never worked around.
+
+Mainnet only (owner directive 2026-12-02: nothing is testnet apart from PAPER). The URL transports (Deribit, Polymarket, Kalshi) take
+strict_mainnet_only=True by default and then refuse DERIBIT_TESTNET_URL, KALSHI_DEMO_URL and any URL carrying a testnet / demo / staging
+marker or host label (TESTNET_URL_REFUSED), userinfo, a query or fragment, a port other than 443 or an IP literal, and pin the host to
+the venue's production host (www.deribit.com, clob.polymarket.com, api.elections.kalshi.com) when they are built.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
+import ipaddress
 import itertools
 import json
 import logging
@@ -85,7 +94,13 @@ from apex import fsutil
 EXECUTION_MODE = "DISARMED_TRANSPORT"
 LIVE_ORDER_CAPABLE = False                 # no live entry point imports this module (tests/test_live_reachability.py)
 COUNSEL_ELIGIBILITY_REQUIRED = True        # Polymarket / Kalshi: venue eligibility is counsel's call (V11)
-OWNER_MT5_POLICY_DISARMED_DEFAULT = True   # owner rule: MT5 tester / demo only; the bridge ships disarmed
+OWNER_MT5_POLICY_DISARMED_DEFAULT = True   # the bridge ships disarmed (2026-12-02: real IC Markets money only once the owner arms it)
+STRICT_MAINNET_ONLY_DEFAULT = True         # owner directive 2026-12-02: nothing is testnet apart from PAPER
+MT5_TRADE_MODES = ("DEMO", "REAL", "CONTEST")
+# Matched (any letter case) against a transport's base URL when strict_mainnet_only is True.
+_TESTNET_URL_MARKERS = ("testnet", "sandbox", "demo-api", "demo.", "staging", "goerli", "sepolia", "devnet", "fuji", "mumbai", "amoy",
+                        "holesky", "hoodi", "//test.", "//api-demo.")
+_TESTNET_HOST_LABELS = frozenset({"test", "testnet", "sandbox", "demo", "staging", "stage", "devnet", "uat", "qa"})
 
 _LOG = logging.getLogger(__name__)
 _CTX = Context(prec=100, Emin=-999, Emax=999, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])
@@ -334,6 +349,44 @@ def _flag(value: Any, name: str) -> bool:
     return value
 
 
+def refuse_testnet_url(url: Any, strict_mainnet_only: Any = True, *, production_host: Optional[str] = None) -> None:
+    """While strict_mainnet_only is True (the default) the base URL must be plain ASCII https on port 443 with no userinfo, query or
+    fragment, no IP literal, no testnet marker and no testnet host label (test, testnet, sandbox, demo, staging, stage, devnet, uat,
+    qa), and its host must be exactly production_host when one is given (review P0-3). Raises TransportInputError."""
+    if not _flag(strict_mainnet_only, "STRICT_MAINNET_ONLY"):
+        return
+    if not isinstance(url, str) or not url.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in url) or len(url) > 2048:
+        raise TransportInputError("BASE_URL_INVALID")
+    low = url.lower()
+    if url in (DERIBIT_TESTNET_URL, KALSHI_DEMO_URL) or any(m in low for m in _TESTNET_URL_MARKERS):
+        raise TransportInputError("TESTNET_URL_REFUSED")
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise TransportInputError("BASE_URL_INVALID") from None
+    if parts.scheme != "https":
+        raise TransportInputError("BASE_URL_NOT_HTTPS")
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
+        raise TransportInputError("BASE_URL_USERINFO_REFUSED")
+    if parts.fragment or "#" in url or parts.query or "?" in url:
+        raise TransportInputError("BASE_URL_QUERY_OR_FRAGMENT_REFUSED")
+    if port not in (None, 443):
+        raise TransportInputError("BASE_URL_PORT_REFUSED")
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise TransportInputError("BASE_URL_INVALID")
+    try:
+        ipaddress.ip_address(host)
+        raise TransportInputError("BASE_URL_IP_LITERAL_REFUSED")
+    except ValueError:
+        pass
+    if any(label in _TESTNET_HOST_LABELS for label in host.split(".")):
+        raise TransportInputError("TESTNET_URL_REFUSED")
+    if production_host is not None and host != production_host:
+        raise TransportInputError("BASE_URL_NOT_PRODUCTION_HOST")
+
+
 def _is_link(p: Path) -> bool:
     is_junction = getattr(p, "is_junction", None)
     return p.is_symlink() or bool(callable(is_junction) and is_junction())
@@ -478,6 +531,7 @@ def _values(*secrets: _Secret) -> Tuple[str, ...]:
 DERIBIT_VENUE = "deribit"
 DERIBIT_URL = "https://www.deribit.com/api/v2"
 DERIBIT_TESTNET_URL = "https://test.deribit.com/api/v2"
+DERIBIT_PRODUCTION_HOST = "www.deribit.com"
 DERIBIT_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
 DERIBIT_ORDER_STATES = ("open", "filled", "rejected", "cancelled", "untriggered")
 DERIBIT_DEAD_STATES = ("rejected", "cancelled")
@@ -717,13 +771,15 @@ class DeribitV2SignedTransport(_GatedTransport):
     def __init__(self, *, client_id: Optional[str] = None, client_secret: Optional[str] = None, http: Optional[HttpClient] = None,
                  allow_network: bool = False, env: Optional[Mapping[str, str]] = None, base_url: str = DERIBIT_URL,
                  specs: Optional[Mapping[str, DeribitOptionSpec]] = None, currencies: Tuple[str, ...] = ("BTC", "ETH"),
-                 monotonic: Optional[Callable[[], float]] = None) -> None:
+                 monotonic: Optional[Callable[[], float]] = None, strict_mainnet_only: bool = STRICT_MAINNET_ONLY_DEFAULT) -> None:
         super().__init__(allow_network=allow_network, env=env)
         self._client_id = _Secret(client_id, "CLIENT_ID")
         self._client_secret = _Secret(client_secret, "CLIENT_SECRET")
         self._http = http
         if not isinstance(base_url, str) or not base_url.startswith("https://"):
             raise TransportInputError("BASE_URL_NOT_HTTPS")
+        refuse_testnet_url(base_url, strict_mainnet_only, production_host=DERIBIT_PRODUCTION_HOST)
+        self.strict_mainnet_only = strict_mainnet_only
         self.base_url = base_url.rstrip("/")
         self._base_path = urlsplit(self.base_url).path
         offered = dict(specs if specs is not None else DERIBIT_OPTION_SPECS)
@@ -1032,15 +1088,17 @@ def normalize_mt5_result(rec: Any, comment: str) -> Dict[str, Any]:
 class Mt5BridgeTransport(_GatedTransport):
     """The IC Markets MT5 bridge: command files into bridge_dir/inbox (or an injected ipc_send), results from bridge_dir/outbox (or
     ipc_lookup), heartbeat from bridge_dir/heartbeat.json. Every folder and file it touches is refused when it is a symlink or a
-    junction. Openings also need a fresh heartbeat and, by the owner's MT5 rule, a DEMO account; reductions need neither."""
+    junction. Openings also need a fresh heartbeat whose trade_mode is DEMO, REAL or CONTEST and never CONTEST; require_real_account
+    pins openings to REAL (real IC Markets money, owner directive 2026-12-02), require_demo_account to DEMO. Reductions need neither."""
 
     FLAG_ENV = "APEX_MT5_BRIDGE_ARMED"
     VENUE = MT5_VENUE
 
     def __init__(self, *, bridge_dir: Union[str, Path, None] = None, ipc_send: Optional[Callable[[bytes], Any]] = None,
                  ipc_lookup: Optional[Callable[[str], Any]] = None, allow_network: bool = False, env: Optional[Mapping[str, str]] = None,
-                 specs: Optional[Mapping[str, Mt5SymbolSpec]] = None, hedging_account: bool = True, require_demo_account: bool = True,
-                 max_heartbeat_age_ms: int = 5_000, open_ttl_ms: int = 10_000, clock_ms: Optional[Callable[[], int]] = None) -> None:
+                 specs: Optional[Mapping[str, Mt5SymbolSpec]] = None, hedging_account: bool = True, require_demo_account: bool = False,
+                 require_real_account: bool = True, max_heartbeat_age_ms: int = 5_000, open_ttl_ms: int = 10_000,
+                 clock_ms: Optional[Callable[[], int]] = None) -> None:
         super().__init__(allow_network=allow_network, env=env)
         self.bridge_dir = Path(bridge_dir) if bridge_dir is not None else None
         self._ipc_send = ipc_send
@@ -1048,6 +1106,9 @@ class Mt5BridgeTransport(_GatedTransport):
         self.specs = dict(specs if specs is not None else MT5_SYMBOL_SPECS)
         self.hedging_account = _flag(hedging_account, "HEDGING_ACCOUNT")
         self.require_demo_account = _flag(require_demo_account, "REQUIRE_DEMO_ACCOUNT")
+        self.require_real_account = _flag(require_real_account, "REQUIRE_REAL_ACCOUNT")
+        if self.require_demo_account and self.require_real_account:
+            raise TransportInputError("MT5_ACCOUNT_POLICY_CONFLICT")
         if type(max_heartbeat_age_ms) is not int or max_heartbeat_age_ms <= 0 or type(open_ttl_ms) is not int or open_ttl_ms <= 0:
             raise TransportInputError("MT5_TIMING_INVALID")
         self.max_heartbeat_age_ms = max_heartbeat_age_ms
@@ -1135,8 +1196,15 @@ class Mt5BridgeTransport(_GatedTransport):
             return "BRIDGE_HEARTBEAT_CLOCK"
         if not isinstance(doc, Mapping):
             return "BRIDGE_HEARTBEAT_INVALID"
-        if self.require_demo_account and doc.get("trade_mode") != "DEMO":
+        trade_mode = doc.get("trade_mode")
+        if trade_mode == "CONTEST":                     # never, whatever the flags: a contest account is not real money
+            return "MT5_CONTEST_ACCOUNT_REFUSED"
+        if trade_mode not in MT5_TRADE_MODES:
+            return "MT5_TRADE_MODE_UNKNOWN"
+        if self.require_demo_account and trade_mode != "DEMO":
             return "MT5_OWNER_POLICY_DEMO_ONLY"
+        if self.require_real_account and trade_mode != "REAL":
+            return "MT5_REAL_ACCOUNT_REQUIRED"
         if doc.get("margin_mode") != ("HEDGING" if self.hedging_account else "NETTING"):
             return "MT5_MARGIN_MODE_MISMATCH"
         return None
@@ -1226,6 +1294,7 @@ class Mt5BridgeTransport(_GatedTransport):
 
 POLYMARKET_VENUE = "polymarket"
 POLYMARKET_CLOB_URL = "https://clob.polymarket.com"
+POLYMARKET_PRODUCTION_HOST = "clob.polymarket.com"
 POLY_TICK_SIZES = (Decimal("0.01"), Decimal("0.001"))
 POLY_PRICE_MIN, POLY_PRICE_MAX = Decimal("0.01"), Decimal("0.99")
 POLY_SIZE_STEP = Decimal("0.01")
@@ -1358,8 +1427,10 @@ class PolymarketClobTransport(_GatedTransport):
                  order_signer: Optional[Callable[[Dict[str, Any], bool], Any]] = None, index_path: Union[str, Path, None] = None,
                  signature_type: int = 0, allow_network: bool = False, env: Optional[Mapping[str, str]] = None,
                  base_url: str = POLYMARKET_CLOB_URL, clock_s: Optional[Callable[[], int]] = None,
-                 clock_ms: Optional[Callable[[], int]] = None) -> None:
+                 clock_ms: Optional[Callable[[], int]] = None, strict_mainnet_only: bool = STRICT_MAINNET_ONLY_DEFAULT) -> None:
         super().__init__(allow_network=allow_network, env=env)
+        refuse_testnet_url(base_url, strict_mainnet_only, production_host=POLYMARKET_PRODUCTION_HOST)
+        self.strict_mainnet_only = strict_mainnet_only
         for a in (address, funder):
             if a is not None and (not isinstance(a, str) or not _ADDR_RE.fullmatch(a)):
                 raise TransportInputError("POLY_ADDRESS_INVALID")
@@ -1639,6 +1710,7 @@ class PolymarketClobTransport(_GatedTransport):
 KALSHI_VENUE = "kalshi"
 KALSHI_API_URL = "https://api.elections.kalshi.com"
 KALSHI_DEMO_URL = "https://demo-api.kalshi.co"
+KALSHI_PRODUCTION_HOST = "api.elections.kalshi.com"
 KALSHI_ORDERS_PATH = "/trade-api/v2/portfolio/orders"
 KALSHI_FEE_RATE = Decimal("0.07")           # general taker fee rate; some series charge less or a maker fee: CONFIRM per series
 _KALSHI_COID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -1776,10 +1848,12 @@ class KalshiRestTransport(_GatedTransport):
     def __init__(self, *, key_id: Optional[str] = None, signer: Optional[Callable[[bytes], Any]] = None,
                  http: Optional[HttpClient] = None, allow_network: bool = False, env: Optional[Mapping[str, str]] = None,
                  base_url: str = KALSHI_API_URL, clock_ms: Optional[Callable[[], int]] = None, max_lookup_pages: int = 20,
-                 page_limit: int = 200) -> None:
+                 page_limit: int = 200, strict_mainnet_only: bool = STRICT_MAINNET_ONLY_DEFAULT) -> None:
         super().__init__(allow_network=allow_network, env=env)
         if not isinstance(base_url, str) or not base_url.startswith("https://"):
             raise TransportInputError("BASE_URL_NOT_HTTPS")
+        refuse_testnet_url(base_url, strict_mainnet_only, production_host=KALSHI_PRODUCTION_HOST)
+        self.strict_mainnet_only = strict_mainnet_only
         if type(max_lookup_pages) is not int or max_lookup_pages < 1 or type(page_limit) is not int or not 1 <= page_limit <= 1000:
             raise TransportInputError("KALSHI_PAGING_INVALID")
         self._key_id = _Secret(key_id, "KEY_ID")

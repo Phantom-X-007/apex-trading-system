@@ -35,7 +35,11 @@ INVARIANTS
       NaN/Infinity and duplicate keys are refused. Simulations must prove execution: every transaction row present, no error /
       revert value of any kind (even ""), and for EVM the simulated gasFees is added to the balance floor.
       No private key is accepted, stored or logged: only already-signed bytes, public addresses and an injected header signer.
-  I8  halt() and cancel() take no arming, simulation or proof precondition, and halt() never waits for an in-flight request.
+  I8  halt() and cancel() take no arming, simulation or proof precondition, and halt() never waits for an in-flight request. A remote
+      cancel (EVM) needs only allow_network: never arming.
+  I9  simulate(..., risk_reducing=True) / send(..., risk_reducing=True) is the caller's statement that the bundle only REDUCES exposure
+      (an unwind): it skips arming and the halt latch and needs only allow_network=True. It never skips the simulation gate, the gas
+      floor, the never-resend rule (I3), the preflight (auth signer) or the public-mempool block (I5).
 
 FAILURE MODES
   crash mid-send       the in-memory registry is lost. bundle_id is deterministic, so a restarted caller rebuilds the same id and
@@ -637,17 +641,23 @@ class _RelayTransportBase:
     def build_send_payload(self, bundle_id: str) -> Dict[str, Any]:
         return self._send(self._get(bundle_id))[1]
 
-    def simulate(self, bundle_id: str) -> TransportResult:
+    def _may_call(self, risk_reducing: bool) -> bool:
+        """I1 for an opening; for a risk reduction only allow_network (I9)."""
+        return self._allow_network is True if risk_reducing else self.network_enabled
+
+    def simulate(self, bundle_id: str, *, risk_reducing: bool = False) -> TransportResult:
+        if risk_reducing is not True and risk_reducing is not False:
+            raise TransportBlocked("RISK_REDUCING_NOT_BOOL")
         rec = self._get(bundle_id)
         endpoint, payload = self._simulation(rec)
         method = payload["method"]
-        if self._halted.is_set():
+        if self._halted.is_set() and not risk_reducing:
             return TransportResult("BLOCKED", "HALTED", rec.bundle_id, method, payload, False, {"reason": self._halt_reason})
         if rec.state in (STATE_CANCELLED, STATE_SIMULATION_FAILED) or rec.state in _NEVER_RESEND:
             return TransportResult("BLOCKED", f"STATE_{rec.state}", rec.bundle_id, method, payload, False)
-        if not self.network_enabled:
-            return TransportResult("DRY_RUN", self._offline_code(), rec.bundle_id, method, payload, False,
-                                   {"relay_host": endpoint.host})
+        if not self._may_call(risk_reducing):
+            return TransportResult("DRY_RUN", "NETWORK_NOT_ALLOWED" if risk_reducing else self._offline_code(), rec.bundle_id, method,
+                                   payload, False, {"relay_host": endpoint.host})
         pre = self._preflight()
         if pre:
             return TransportResult("BLOCKED", pre, rec.bundle_id, method, payload, False)
@@ -667,11 +677,13 @@ class _RelayTransportBase:
         self._set_state(rec, STATE_SIMULATION_FAILED, expect=frozenset({STATE_BUILT, STATE_SIMULATED_OK}))
         return TransportResult(STATE_SIMULATION_FAILED, code, rec.bundle_id, method, payload, True, detail)
 
-    def send(self, bundle_id: str) -> TransportResult:
+    def send(self, bundle_id: str, *, risk_reducing: bool = False) -> TransportResult:
+        if risk_reducing is not True and risk_reducing is not False:
+            raise TransportBlocked("RISK_REDUCING_NOT_BOOL")
         rec = self._get(bundle_id)
         endpoint, payload = self._send(rec)
         method = payload["method"]
-        if self._halted.is_set():
+        if self._halted.is_set() and not risk_reducing:
             return TransportResult("BLOCKED", "HALTED", rec.bundle_id, method, payload, False, {"reason": self._halt_reason})
         if rec.state in _NEVER_RESEND:
             return TransportResult("BLOCKED", "DUPLICATE_SEND_REFUSED", rec.bundle_id, method, payload, False,
@@ -681,8 +693,9 @@ class _RelayTransportBase:
         if rec.state != STATE_SIMULATED_OK:
             return TransportResult("BLOCKED", "SIMULATION_REQUIRED", rec.bundle_id, method, payload, False,
                                    {"state": rec.state})
-        if not self.network_enabled:
-            return TransportResult("BLOCKED", self._offline_code(), rec.bundle_id, method, payload, False)
+        if not self._may_call(risk_reducing):
+            return TransportResult("BLOCKED", "NETWORK_NOT_ALLOWED" if risk_reducing else self._offline_code(), rec.bundle_id, method,
+                                   payload, False)
         pre = self._preflight()
         if pre:
             return TransportResult("BLOCKED", pre, rec.bundle_id, method, payload, False)
@@ -696,7 +709,7 @@ class _RelayTransportBase:
         if not floor_ok:
             return TransportResult("BLOCKED", "GAS_FLOOR_BREACH" if "code" not in floor_detail else "GAS_FLOOR_UNVERIFIED",
                                    rec.bundle_id, method, payload, True, {"gas_floor": floor_detail})
-        if self._halted.is_set():                           # a halt during the balance read wins
+        if self._halted.is_set() and not risk_reducing:     # a halt during the balance read wins (over openings)
             return TransportResult("BLOCKED", "HALTED", rec.bundle_id, method, payload, True, {"reason": self._halt_reason})
         if not self._set_state(rec, STATE_SENDING, expect=frozenset({STATE_SIMULATED_OK})):
             return TransportResult("BLOCKED", "DUPLICATE_SEND_REFUSED", rec.bundle_id, method, payload, True,
@@ -706,7 +719,7 @@ class _RelayTransportBase:
             with self._lock:
                 if rec.state != STATE_SENDING:
                     raise TransportBlocked("CANCELLED_BEFORE_WIRE")
-                if self._halted.is_set():
+                if self._halted.is_set() and not risk_reducing:
                     raise TransportBlocked("HALTED_BEFORE_WIRE")
                 rec.remote_submitted = True
 
@@ -980,8 +993,8 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
         if not rec.remote_submitted or rec.remote_cancel_acked:
             return None
         payload = self.build_cancel_payload(rec.bundle_id)
-        # Cancel is a risk reduction: it ignores the halt latch, but still needs arming and allow_network (I1).
-        if not (self.armed and self._allow_network is True) or self._preflight():
+        # Cancel is a risk reduction: it ignores the halt latch and arming, and needs only allow_network (I8, I9; review P0-2).
+        if self._allow_network is not True or self._preflight():
             return TransportResult("DRY_RUN", "REMOTE_CANCEL_NOT_SENT", rec.bundle_id, payload["method"], payload, False)
         try:
             self._post(self.relay, payload)

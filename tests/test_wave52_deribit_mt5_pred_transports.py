@@ -331,6 +331,7 @@ def write_heartbeat(bridge: Path, *, trade_mode="DEMO", margin_mode="HEDGING", m
 
 
 def mt5_transport(bridge: Path, **kw):
+    kw.setdefault("require_real_account", False)          # these bridge tests run on a DEMO heartbeat (W53-1: REAL is the default)
     return T.Mt5BridgeTransport(bridge_dir=bridge, allow_network=True, env=dict(ENV["mt5"]), clock_ms=lambda: NOW_MS, **kw)
 
 
@@ -406,7 +407,12 @@ def test_mt5_opening_gates_and_hedging_ticket_close(tmp_path):
     write_heartbeat(bridge, mtime_ms=NOW_MS - 60_000)
     assert t.send(mt5_open())["status"] == "BRIDGE_HEARTBEAT_STALE"
     write_heartbeat(bridge, trade_mode="REAL")
-    assert t.send(mt5_open())["status"] == "MT5_OWNER_POLICY_DEMO_ONLY"
+    assert T.Mt5BridgeTransport().require_real_account is True and T.Mt5BridgeTransport().require_demo_account is False
+    assert t.require_real_account is False                                         # this helper opts out explicitly
+    demo_only = mt5_transport(bridge, require_demo_account=True)
+    assert demo_only.send(mt5_open())["status"] == "MT5_OWNER_POLICY_DEMO_ONLY"
+    write_heartbeat(bridge, trade_mode="CONTEST")
+    assert t.send(mt5_open())["status"] == "MT5_CONTEST_ACCOUNT_REFUSED"            # never, whatever the flags
     write_heartbeat(bridge, margin_mode="NETTING")
     assert t.send(mt5_open())["status"] == "MT5_MARGIN_MODE_MISMATCH"
     write_heartbeat(bridge)

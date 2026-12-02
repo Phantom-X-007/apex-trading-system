@@ -737,7 +737,7 @@ def test_launcher_defaults_to_shadow_dry_run_with_zero_live_capital(tmp_path):
     assert rep["live_capital_at_risk_usd"] == "0"
     assert all(h.submitted == [] for h in handlers.values())
     would = {d["rail_id"] for d in rep["decisions"] if d["would_dispatch_live"]}
-    assert would == set(F.VENUE_RAILS) - {"MT5_GOLD_FX_BRIDGE"}          # shadow shows what live would do
+    assert would == set(F.VENUE_RAILS)            # shadow shows what live would do (MT5 unlocked 2026-12-02, still owner-armed)
     assert rep["journal"]["ok"] and F.verify_fleet_journal(tmp_path / F.JOURNAL_NAME)["ok"]
 
 
@@ -757,17 +757,18 @@ def test_live_mode_arms_only_the_selected_venue(tmp_path):
     assert rep["live_capital_at_risk_usd"] == "1000" and rep["armed_rails"] == ["HL_UNIVERSAL_PERP_HIP3"]
 
 
-def test_live_mode_three_venues_and_mt5_stays_read_only(tmp_path):
+def test_live_mode_three_venues_and_mt5_dispatches_only_when_owner_armed(tmp_path):
     three = ("HL_UNIVERSAL_PERP_HIP3", "CEX_MULTI_VENUE_PERP_SPOT", "DEFI_YIELD_ACTIVE_CLMM_LP")
-    fl, _ = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(*three))
+    fl, h1 = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(*three))
     assert {d["rail_id"] for d in fl.run_cycle(one_per_rail())["decisions"] if d["status"] == "DISPATCHED"} == set(three)
+    assert h1["MT5_GOLD_FX_BRIDGE"].submitted == []                   # MT5 not armed: nothing goes
     fl2, h2 = launcher(tmp_path / "all", mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(*F.VENUE_RAILS))
     rep = fl2.run_cycle(one_per_rail())
     dispatched = {d["rail_id"] for d in rep["decisions"] if d["status"] == "DISPATCHED"}
-    assert dispatched == set(F.VENUE_RAILS) - {"MT5_GOLD_FX_BRIDGE"}
+    assert dispatched == set(F.VENUE_RAILS)                           # owner directive 2026-12-02: MT5 unlocked for real money
     mt5 = next(d for d in rep["decisions"] if d["rail_id"] == "MT5_GOLD_FX_BRIDGE")
-    assert "RAIL_LIVE_LOCKED:MT5_READ_ONLY_TESTER_DEMO_ONLY" in mt5["live_block_reasons"]
-    assert h2["MT5_GOLD_FX_BRIDGE"].submitted == []
+    assert mt5["live_block_reasons"] == [] and F.LIVE_LOCKED_RAILS == {}
+    assert len(h2["MT5_GOLD_FX_BRIDGE"].submitted) == 1
 
 
 @pytest.mark.parametrize("master_value", [None, "true", "1 ", "yes", "0"])
@@ -1076,7 +1077,7 @@ def test_no_handler_blocks_live_but_shadow_still_evaluates(tmp_path):
     rep = fl.run_cycle(one_per_rail())
     assert all("NO_RAIL_HANDLER" in d["live_block_reasons"] for d in rep["decisions"])
     st = fl.status()
-    assert st["mode"] == "LIVE_OWNER_ARMED" and st["live_locked_rails"] == {"MT5_GOLD_FX_BRIDGE": "MT5_READ_ONLY_TESTER_DEMO_ONLY"}
+    assert st["mode"] == "LIVE_OWNER_ARMED" and st["live_locked_rails"] == {}
     assert st["live_order_capable"] is False
 
 
