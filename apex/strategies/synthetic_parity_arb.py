@@ -2516,3 +2516,881 @@ def apply_wave33_infra_overlay(
         }
     except (ArithmeticError, KeyError, TypeError, ValueError):
         return {"allowed": False, "reason": "INVALID_TELEMETRY"}
+
+
+# ---------------------------------------------------------------------------
+# Wave 52-5: Fail-Closed Rust-Kernel Fast-Path (apex_core / core_bridge) +
+#            Startup Self-Parity Canary + Exact Python Fallback +
+#            Native Wave 33 Interoperability Metadata & Causal prefix_sha256 Proof
+# ---------------------------------------------------------------------------
+live_order_capable: bool = False
+WAVE33_OVERLAY_MODULE: str = "synthetic_parity_arb"
+WAVE33_OVERLAY_SCHEMA: str = "apex.wave33.synthetic_parity_arb.v1"
+WAVE33_OVERLAY_EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+WAVE33_OVERLAY_LIVE_ORDER_CAPABLE: bool = False
+RUST_KERNELS: Tuple[str, ...] = ("hl_alo", "jito_ev", "mc_sui_deepbook_clob")
+
+_SPA_I64_MAX: int = (1 << 63) - 1
+_SPA_I128_MIN: int = -(1 << 127)
+_SPA_I128_MAX: int = (1 << 127) - 1
+_SPA_U32_MAX: int = (1 << 32) - 1
+_SPA_U128_MAX: int = (1 << 128) - 1
+_SPA_MAX_SIG_FIGS: int = 36
+_SPA_MAX_PRICE_DECIMALS: int = 8
+_SPA_I64_DIGITS: int = 19
+_SPA_MC_Q64_SHIFT: int = 64
+_SPA_MC_FEE_PPM_DENOM: int = 1_000_000
+_SPA_MC_MAX_LEVELS: int = 1_024
+
+_SPA_BOUND_RUST_BRIDGE: List[Any] = [None]
+_SPA_RUST_PARITY_CACHE: Dict[int, Tuple[Any, bool, str]] = {}
+
+_SPA_SHA256_K: Tuple[int, ...] = (
+    0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+    0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+    0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+    0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+    0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+    0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+    0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+    0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
+)
+
+
+def _spa_pure_sha256_hex(raw_bytes: bytes) -> str:
+    """Pure-Python FIPS 180-4 SHA-256 (bit-exact with stdlib sha256, zero extra imports)."""
+    mask = 0xFFFFFFFF
+    h0, h1, h2, h3 = 0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A
+    h4, h5, h6, h7 = 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+    bit_len = len(raw_bytes) * 8
+    msg = bytearray(raw_bytes)
+    msg.append(0x80)
+    while (len(msg) % 64) != 56:
+        msg.append(0)
+    msg.extend(bit_len.to_bytes(8, "big"))
+    for offset in range(0, len(msg), 64):
+        w = [int.from_bytes(msg[offset + 4 * i : offset + 4 * (i + 1)], "big") for i in range(16)]
+        for i in range(16, 64):
+            x0 = w[i - 15]
+            s0 = ((x0 >> 7) | ((x0 << 25) & mask)) ^ ((x0 >> 18) | ((x0 << 14) & mask)) ^ (x0 >> 3)
+            x1 = w[i - 2]
+            s1 = ((x1 >> 17) | ((x1 << 15) & mask)) ^ ((x1 >> 19) | ((x1 << 13) & mask)) ^ (x1 >> 10)
+            w.append((w[i - 16] + s0 + w[i - 7] + s1) & mask)
+        a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
+        for i in range(64):
+            s1 = ((e >> 6) | ((e << 26) & mask)) ^ ((e >> 11) | ((e << 21) & mask)) ^ ((e >> 25) | ((e << 7) & mask))
+            ch = (e & f) ^ ((~e & mask) & g)
+            t1 = (h + s1 + ch + _SPA_SHA256_K[i] + w[i]) & mask
+            s0 = ((a >> 2) | ((a << 30) & mask)) ^ ((a >> 13) | ((a << 19) & mask)) ^ ((a >> 22) | ((a << 10) & mask))
+            maj = (a & b) ^ (a & c) ^ (b & c)
+            t2 = (s0 + maj) & mask
+            h, g, f, e = g, f, e, (d + t1) & mask
+            d, c, b, a = c, b, a, (t1 + t2) & mask
+        h0, h1, h2, h3 = (h0 + a) & mask, (h1 + b) & mask, (h2 + c) & mask, (h3 + d) & mask
+        h4, h5, h6, h7 = (h4 + e) & mask, (h5 + f) & mask, (h6 + g) & mask, (h7 + h) & mask
+    return f"{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}{h5:08x}{h6:08x}{h7:08x}"
+
+
+def _spa_canonical_str(obj: Any) -> str:
+    if obj is None:
+        return "null"
+    if isinstance(obj, bool):
+        return "true" if obj else "false"
+    if isinstance(obj, (int, np.integer)):
+        return str(int(obj))
+    if isinstance(obj, (float, np.floating)):
+        fv = float(obj)
+        if not math.isfinite(fv):
+            raise ValueError(f"Non-finite float in canonical encoding: {fv!r}")
+        return repr(0.0 if fv == 0.0 else fv)
+    if isinstance(obj, str):
+        return repr(obj)
+    if isinstance(obj, Mapping):
+        items = ",".join(f"{repr(str(k))}:{_spa_canonical_str(obj[k])}" for k in sorted(obj, key=str))
+        return "{" + items + "}"
+    if isinstance(obj, (list, tuple)):
+        return "[" + ",".join(_spa_canonical_str(v) for v in obj) + "]"
+    return repr(str(obj))
+
+
+def _spa_ceil_div(a: int, d: int) -> int:
+    return -(-a // d)
+
+
+def _spa_py_pairwise_sum(values: Sequence[float]) -> float:
+    """Bit-for-bit Python twin of rust/apex-core/src/pynum.rs::pairwise_sum."""
+    n = len(values)
+    if n < 8:
+        res = 0.0
+        for x in values:
+            res += x
+        return res
+    if n <= 128:
+        r0, r1, r2, r3, r4, r5, r6, r7 = (
+            values[0], values[1], values[2], values[3],
+            values[4], values[5], values[6], values[7],
+        )
+        limit = n - (n % 8)
+        i = 8
+        while i < limit:
+            r0 += values[i]
+            r1 += values[i + 1]
+            r2 += values[i + 2]
+            r3 += values[i + 3]
+            r4 += values[i + 4]
+            r5 += values[i + 5]
+            r6 += values[i + 6]
+            r7 += values[i + 7]
+            i += 8
+        res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
+        while i < n:
+            res += values[i]
+            i += 1
+        return res
+    n2 = n // 2
+    n2 -= n2 % 8
+    return _spa_py_pairwise_sum(values[:n2]) + _spa_py_pairwise_sum(values[n2:])
+
+
+def _spa_parse_scaled_int(value: Any, name: str, decimals: int, *, allow_negative: bool = False) -> int:
+    if isinstance(value, bool) or value is None or isinstance(value, (float, np.floating)):
+        raise ValueError(f"{name} must be exact Decimal, int, or decimal string")
+    cls = type(value)
+    if isinstance(value, (int, np.integer)):
+        s = str(int(value))
+    elif (cls.__module__, cls.__name__) == ("decimal", "Decimal"):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite")
+        s = format(value, "f")
+    elif isinstance(value, str):
+        s = value.strip()
+    else:
+        raise ValueError(f"{name} has unsupported exact numeric type {cls.__name__}")
+    if not s:
+        raise ValueError(f"{name} is empty")
+    neg = False
+    if s[0] in "+-":
+        neg = s[0] == "-"
+        s = s[1:]
+    if not s:
+        raise ValueError(f"{name} is invalid decimal text")
+    exp = 0
+    if "e" in s or "E" in s:
+        idx = s.lower().find("e")
+        mant, exp_s = s[:idx], s[idx + 1 :]
+        exp = int(exp_s)
+    else:
+        mant = s
+    if mant.count(".") > 1:
+        raise ValueError(f"{name} has multiple decimal points")
+    int_p, frac_p = mant.split(".", 1) if "." in mant else (mant, "")
+    digits = int_p + frac_p
+    if not digits or not digits.isdigit():
+        raise ValueError(f"{name} is not valid decimal text")
+    shift = decimals + exp - len(frac_p)
+    raw = int(digits)
+    if shift >= 0:
+        scaled = raw * (10**shift)
+    else:
+        denom = 10 ** (-shift)
+        if raw % denom != 0:
+            raise ValueError(f"{name} has more than {decimals} fractional decimals")
+        scaled = raw // denom
+    out = -scaled if neg else scaled
+    if not allow_negative and out < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return out
+
+
+def _spa_format_scaled_int(units: int, decimals: int) -> str:
+    neg = units < 0
+    mag = abs(units)
+    scale = 10**decimals
+    whole, frac = divmod(mag, scale)
+    prefix = "-" if (neg and mag != 0) else ""
+    if frac == 0:
+        return f"{prefix}{whole}"
+    return f"{prefix}{whole}.{frac:0{decimals}d}".rstrip("0")
+
+
+def _spa_py_jito_ev(gross: int, c1: int, c2: int, c3: int, floor: int) -> Tuple[bool, int]:
+    """Exact i128 Python twin of apex_core.eval_jito_ev_lamports."""
+    for v in (gross, c1, c2, c3, floor):
+        if isinstance(v, bool) or not isinstance(v, int) or v < _SPA_I128_MIN or v > _SPA_I128_MAX:
+            return False, _SPA_I128_MIN
+    if min(c1, c2, c3, floor) < 0:
+        return False, _SPA_I128_MIN
+    net = gross - c1 - c2 - c3
+    if net <= _SPA_I128_MIN:
+        return False, _SPA_I128_MIN
+    return net > floor, net
+
+
+def _spa_py_hl_alo_maker_price(
+    best_bid: Any,
+    best_ask: Any,
+    is_buy: bool,
+    tick: Any,
+    sig_figs: int,
+    max_decimals: int,
+) -> str:
+    """Bit-for-bit Python twin of apex_core.hl_alo_maker_price_str."""
+    if not isinstance(is_buy, bool):
+        raise ValueError("is_buy must be bool")
+    if isinstance(sig_figs, bool) or not isinstance(sig_figs, int) or not (1 <= sig_figs <= _SPA_MAX_SIG_FIGS):
+        raise ValueError(f"sig_figs must be int in 1..{_SPA_MAX_SIG_FIGS}")
+    if (
+        isinstance(max_decimals, bool)
+        or not isinstance(max_decimals, int)
+        or not (0 <= max_decimals <= _SPA_MAX_PRICE_DECIMALS)
+    ):
+        raise ValueError(f"max_decimals must be int in 0..{_SPA_MAX_PRICE_DECIMALS}")
+    bid = _spa_parse_scaled_int(best_bid, "best_bid", _SPA_MAX_PRICE_DECIMALS)
+    ask = _spa_parse_scaled_int(best_ask, "best_ask", _SPA_MAX_PRICE_DECIMALS)
+    step_tick = _spa_parse_scaled_int(tick, "tick", _SPA_MAX_PRICE_DECIMALS)
+    if min(bid, ask, step_tick) <= 0 or max(bid, ask, step_tick) > _SPA_I64_MAX:
+        raise ValueError("prices and tick must be positive within i64 price bounds")
+    if ask <= bid:
+        raise ValueError("best_ask must be strictly greater than best_bid")
+    decimals_step = 10 ** (_SPA_MAX_PRICE_DECIMALS - max_decimals)
+
+    def _class_step(digits: int) -> int:
+        fig_step = 10 ** min(max(digits - sig_figs, 0), _SPA_MAX_PRICE_DECIMALS)
+        return math.lcm(step_tick, max(decimals_step, fig_step))
+
+    snapped: Optional[int] = None
+    if is_buy:
+        for digits in range(len(str(bid)), 0, -1):
+            top = min(bid, 10**digits - 1)
+            q = top - (top % _class_step(digits))
+            if q >= 10 ** (digits - 1):
+                snapped = q
+                break
+        if snapped is None:
+            raise ValueError("snapped price must be positive")
+    else:
+        for digits in range(len(str(ask)), _SPA_I64_DIGITS + 1):
+            bottom = max(ask, 10 ** (digits - 1))
+            st = _class_step(digits)
+            q = bottom + ((-bottom) % st)
+            if q < 10**digits:
+                if q > _SPA_I64_MAX:
+                    raise ValueError("snapped price out of range")
+                snapped = q
+                break
+        if snapped is None:
+            raise ValueError("snapped price out of range")
+    return _spa_format_scaled_int(snapped, _SPA_MAX_PRICE_DECIMALS)
+
+
+def _spa_req_uint(val: Any, name: str, hi: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer")
+    v = int(val)
+    if not (0 <= v <= hi):
+        raise ValueError(f"{name} out of range [0, {hi}]")
+    return v
+
+
+def _spa_normalize_clob_pool(
+    levels: Sequence[Tuple[int, int]],
+    sell_base: bool,
+    taker_fee_ppm: int,
+    lot_size: int,
+    min_size: int,
+) -> Tuple[Tuple[Tuple[int, int], ...], bool, int, int, int]:
+    if not isinstance(sell_base, bool):
+        raise ValueError("sell_base must be bool")
+    if not isinstance(levels, (list, tuple)) or len(levels) > _SPA_MC_MAX_LEVELS:
+        raise ValueError(f"levels must be sequence of <= {_SPA_MC_MAX_LEVELS} (price_q64, qty) pairs")
+    norm_lvls: List[Tuple[int, int]] = []
+    for item in levels:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError("each CLOB level must be a (price_q64, qty) pair")
+        norm_lvls.append((_spa_req_uint(item[0], "price_q64", _SPA_U128_MAX), _spa_req_uint(item[1], "qty", _SPA_U128_MAX)))
+    fee_u = _spa_req_uint(taker_fee_ppm, "taker_fee_ppm", _SPA_U32_MAX)
+    lot_u = _spa_req_uint(lot_size, "lot_size", _SPA_U128_MAX)
+    min_u = _spa_req_uint(min_size, "min_size", _SPA_U128_MAX)
+    return tuple(norm_lvls), sell_base, fee_u, lot_u, min_u
+
+
+def _spa_py_deepbook_clob_quote(
+    amount: int,
+    pool: Tuple[Tuple[Tuple[int, int], ...], bool, int, int, int],
+) -> Tuple[int, int, int, int, int, bool]:
+    """Bit-for-bit Python twin of apex_core.mc_sui_deepbook_clob_quote."""
+    levels, sell_base, fee_rate, lot_size, min_size = pool
+    if fee_rate >= _SPA_MC_FEE_PPM_DENOM:
+        raise ValueError("taker_fee_ppm must be below 1,000,000")
+    if lot_size == 0:
+        raise ValueError("lot_size must be positive")
+    if min_size == 0 or min_size < lot_size or min_size % lot_size != 0:
+        raise ValueError("min_size must be a positive multiple of lot_size")
+    prev: Optional[int] = None
+    for price, qty in levels:
+        if price == 0:
+            raise ValueError("level price_q64 must be positive")
+        if qty == 0 or qty % lot_size != 0:
+            raise ValueError("level qty must be a positive multiple of lot_size")
+        if prev is not None:
+            ordered = price < prev if sell_base else price > prev
+            if not ordered:
+                raise ValueError("levels must be strictly monotonic in price for the swap direction")
+        prev = price
+
+    one = 1 << _SPA_MC_Q64_SHIFT
+    if amount == 0:
+        return 0, 0, 0, 0, 0, False
+    if sell_base:
+        total_raw_fee = _spa_ceil_div(amount * fee_rate, _SPA_MC_FEE_PPM_DENOM)
+        if total_raw_fee > _SPA_U128_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
+        total_raw_base = amount - total_raw_fee
+        if (total_raw_base // lot_size) * lot_size < min_size:
+            raise ValueError("below min_size: order cannot fill DeepBook V3 minimum base size")
+    remaining, used, fee, out, levels_used, last_price, base_filled_total = amount, 0, 0, 0, 0, 0, 0
+    stopped_on_partial = False
+    for price, qty in levels:
+        max_in_net = qty if sell_base else _spa_ceil_div(qty * price, one)
+        if max_in_net > _SPA_U128_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
+        max_fee = _spa_ceil_div(max_in_net * fee_rate, _SPA_MC_FEE_PPM_DENOM - fee_rate)
+        if max_fee > _SPA_U128_MAX or max_in_net + max_fee > _SPA_U128_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
+        with_fee = max_in_net + max_fee
+        if remaining >= with_fee:
+            step_out = (qty * price) >> _SPA_MC_Q64_SHIFT if sell_base else qty
+            if step_out > _SPA_U128_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            remaining -= with_fee
+            used += with_fee
+            fee += max_fee
+            out += step_out
+            base_filled_total += qty
+            if out > _SPA_U128_MAX or base_filled_total > _SPA_U128_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            levels_used += 1
+            last_price = price
+            if remaining == 0:
+                break
+        else:
+            raw_fee = _spa_ceil_div(remaining * fee_rate, _SPA_MC_FEE_PPM_DENOM)
+            if raw_fee > _SPA_U128_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            net_in = remaining - raw_fee
+            if sell_base:
+                raw_base = min(net_in, qty)
+            else:
+                q_base = (net_in << _SPA_MC_Q64_SHIFT) // price
+                if q_base > _SPA_U128_MAX:
+                    raise ValueError("overflow: a value does not fit its integer type")
+                raw_base = min(q_base, qty)
+            base_filled = (raw_base // lot_size) * lot_size
+            stopped_on_partial = True
+            if base_filled == 0:
+                break
+            req_net = base_filled if sell_base else _spa_ceil_div(base_filled * price, one)
+            if req_net > _SPA_U128_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            step_fee = _spa_ceil_div(req_net * fee_rate, _SPA_MC_FEE_PPM_DENOM - fee_rate)
+            if step_fee > _SPA_U128_MAX or req_net + step_fee > _SPA_U128_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            step_used = req_net + step_fee
+            if step_used > remaining:
+                raise ValueError("internal: a proved invariant failed")
+            step_out = (base_filled * price) >> _SPA_MC_Q64_SHIFT if sell_base else base_filled
+            if step_out > _SPA_U128_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            remaining -= step_used
+            used += step_used
+            fee += step_fee
+            out += step_out
+            base_filled_total += base_filled
+            if out > _SPA_U128_MAX or base_filled_total > _SPA_U128_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            levels_used += 1
+            last_price = price
+            break
+    book_exhausted = (not stopped_on_partial) and remaining > 0
+    if base_filled_total < min_size and (not book_exhausted or not sell_base):
+        raise ValueError("DeepBook fill below min_size")
+    return used, fee, out, levels_used, last_price, book_exhausted
+
+
+def _spa_extract_rust_handles(bridge: Any) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Inspect a bound apex.core_bridge object; return compiled Rust callables or reason."""
+    if bridge is None:
+        return None, "python: rust bridge not bound (call bind_rust_kernel_bridge(core_bridge))"
+    try:
+        avail_fn = getattr(bridge, "available", None)
+        if not callable(avail_fn) or not avail_fn():
+            return None, "python: apex_core not built or switched off (APEX_RUST_CORE=0)"
+        core = getattr(bridge, "_core", None)
+        speed_route = getattr(bridge, "_speed_route", None)
+        mc_route = getattr(bridge, "_mc_route", None)
+        if core is None or not callable(speed_route) or not callable(mc_route):
+            return None, "python: bridge missing required apex_core routing interface"
+        hl_alo_fn, hl_why = speed_route("hl_alo")
+        if hl_alo_fn is None:
+            return None, f"python: hl_alo route inactive ({hl_why})"
+        jito_ev_fn, jito_why = speed_route("jito_ev")
+        if jito_ev_fn is None:
+            return None, f"python: jito_ev route inactive ({jito_why})"
+        clob_fn, clob_why = mc_route("sui_deepbook_clob")
+        if clob_fn is None:
+            return None, f"python: mc_sui_deepbook_clob route inactive ({clob_why})"
+        pw_sum_fn = getattr(core, "pairwise_sum", None)
+        if not callable(pw_sum_fn):
+            return None, "python: apex_core.pairwise_sum missing"
+        ver_fn = getattr(bridge, "version", None)
+        ver = ver_fn() if callable(ver_fn) else None
+        return {
+            "core": core,
+            "pairwise_sum": pw_sum_fn,
+            "hl_alo": hl_alo_fn,
+            "jito_ev": jito_ev_fn,
+            "clob": clob_fn,
+            "rust_version": ver,
+        }, "rust"
+    except Exception as exc:
+        return None, f"python: rust bridge inspection error ({type(exc).__name__})"
+
+
+def verify_rust_kernel_parity(bridge: Any) -> Dict[str, Any]:
+    """Run deterministic 0-tolerance startup self-parity canary across synthetic_parity_arb Rust kernels."""
+    handles, why = _spa_extract_rust_handles(bridge)
+    if handles is None:
+        return {
+            "parity_verified": False,
+            "rust_kernel_used": False,
+            "engine": "python",
+            "kernels": list(RUST_KERNELS),
+            "reason": why,
+            "vectors_checked": 0,
+        }
+    vectors_checked = 0
+    try:
+        pw_vectors = (
+            [],
+            [25.1],
+            [125.1, -100.0, -23.0, -0.2, -0.3],
+            [10.0 * math.sin(i * 0.29) for i in range(40)],
+            [1.0 + 0.001 * i for i in range(160)],
+        )
+        for vec in pw_vectors:
+            buf = np.ascontiguousarray(np.asarray(vec, dtype=np.float64), dtype="<f8").tobytes()
+            got = float(handles["pairwise_sum"](buf))
+            exp = _spa_py_pairwise_sum(vec)
+            vectors_checked += 1
+            if got != exp:
+                return {
+                    "parity_verified": False,
+                    "rust_kernel_used": False,
+                    "engine": "python",
+                    "kernels": list(RUST_KERNELS),
+                    "reason": "python: parity canary mismatch on pairwise_sum",
+                    "vectors_checked": vectors_checked,
+                }
+
+        alo_vectors = (
+            ("2495.5", "2500.5", True, "0.5", 5, 2),
+            ("2495.5", "2500.5", False, "0.5", 5, 2),
+            ("99990.5", "100005.5", True, "0.5", 5, 1),
+        )
+        for bid_s, ask_s, is_buy, tick_s, sig_f, max_d in alo_vectors:
+            got_s = str(handles["hl_alo"](bid_s, ask_s, is_buy, tick_s, sig_f, max_d))
+            exp_s = _spa_py_hl_alo_maker_price(bid_s, ask_s, is_buy, tick_s, sig_f, max_d)
+            vectors_checked += 1
+            if got_s != exp_s:
+                return {
+                    "parity_verified": False,
+                    "rust_kernel_used": False,
+                    "engine": "python",
+                    "kernels": list(RUST_KERNELS),
+                    "reason": "python: parity canary mismatch on hl_alo",
+                    "vectors_checked": vectors_checked,
+                }
+
+        ev_vectors = (
+            (2_100_000, 200_000, 300_000, 0, 0),
+            (500_000, 200_000, 300_000, 0, 0),
+            (400_000, 200_000, 300_000, 50_000, 0),
+        )
+        for gross, c1, c2, c3, floor in ev_vectors:
+            got_p, got_n = handles["jito_ev"](gross, c1, c2, c3, floor)
+            exp_p, exp_n = _spa_py_jito_ev(gross, c1, c2, c3, floor)
+            vectors_checked += 1
+            if (bool(got_p), int(got_n)) != (exp_p, exp_n):
+                return {
+                    "parity_verified": False,
+                    "rust_kernel_used": False,
+                    "engine": "python",
+                    "kernels": list(RUST_KERNELS),
+                    "reason": "python: parity canary mismatch on jito_ev",
+                    "vectors_checked": vectors_checked,
+                }
+
+        # 4. mc_sui_deepbook_clob Q64.64 level-walking parity
+        q_one = 1 << _SPA_MC_Q64_SHIFT
+        clob_vectors = (
+            (500, ((2 * q_one, 300), (q_one, 400)), True, 500, 10, 10),
+            (1_500, ((q_one, 500), (2 * q_one, 500)), False, 1_000, 10, 10),
+        )
+        for amt, lvls, sell_b, fee_ppm, lot_s, min_s in clob_vectors:
+            pool = _spa_normalize_clob_pool(lvls, sell_b, fee_ppm, lot_s, min_s)
+            got_t = tuple(handles["clob"](amt, pool))
+            exp_t = _spa_py_deepbook_clob_quote(amt, pool)
+            vectors_checked += 1
+            if got_t != exp_t:
+                return {
+                    "parity_verified": False,
+                    "rust_kernel_used": False,
+                    "engine": "python",
+                    "kernels": list(RUST_KERNELS),
+                    "reason": "python: parity canary mismatch on mc_sui_deepbook_clob",
+                    "vectors_checked": vectors_checked,
+                }
+    except Exception as exc:
+        return {
+            "parity_verified": False,
+            "rust_kernel_used": False,
+            "engine": "python",
+            "kernels": list(RUST_KERNELS),
+            "reason": f"python: parity canary exception ({type(exc).__name__})",
+            "vectors_checked": vectors_checked,
+        }
+
+    return {
+        "parity_verified": True,
+        "rust_kernel_used": True,
+        "engine": "rust",
+        "rust_version": handles["rust_version"],
+        "kernels": list(RUST_KERNELS),
+        "reason": "rust",
+        "vectors_checked": vectors_checked,
+    }
+
+
+def _spa_resolve_active_rust(
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    if not isinstance(use_rust, bool):
+        raise ValueError(f"use_rust must be bool, got {type(use_rust).__name__}")
+    if not use_rust:
+        return None, "python: exact fallback forced (use_rust=False)"
+    bridge = rust_bridge if rust_bridge is not None else _SPA_BOUND_RUST_BRIDGE[0]
+    handles, why = _spa_extract_rust_handles(bridge)
+    if handles is None:
+        return None, why
+    core = handles["core"]
+    cached = _SPA_RUST_PARITY_CACHE.get(id(core))
+    if cached is not None and cached[0] is core:
+        ok, reason = cached[1], cached[2]
+    else:
+        report = verify_rust_kernel_parity(bridge)
+        ok = bool(report["parity_verified"])
+        reason = str(report["reason"])
+        _SPA_RUST_PARITY_CACHE[id(core)] = (core, ok, reason)
+    if not ok:
+        return None, reason
+    return handles, "rust"
+
+
+def bind_rust_kernel_bridge(bridge: Any) -> Dict[str, Any]:
+    """Bind apex.core_bridge and execute mandatory startup self-parity check (fail-closed)."""
+    if bridge is None:
+        _SPA_BOUND_RUST_BRIDGE[0] = None
+        return rust_kernel_status()
+    report = verify_rust_kernel_parity(bridge)
+    core = getattr(bridge, "_core", None)
+    if core is not None:
+        _SPA_RUST_PARITY_CACHE[id(core)] = (core, bool(report["parity_verified"]), str(report["reason"]))
+    if report["parity_verified"]:
+        _SPA_BOUND_RUST_BRIDGE[0] = bridge
+    else:
+        _SPA_BOUND_RUST_BRIDGE[0] = None
+    return report
+
+
+def unbind_rust_kernel_bridge() -> Dict[str, Any]:
+    """Clear bound Rust bridge and parity cache (restoring exact Python fallback)."""
+    _SPA_BOUND_RUST_BRIDGE[0] = None
+    _SPA_RUST_PARITY_CACHE.clear()
+    return rust_kernel_status()
+
+
+def rust_kernel_status(rust_bridge: Any = None) -> Dict[str, Any]:
+    """Report current synthetic_parity_arb Rust-kernel fast-path availability and parity status."""
+    handles, reason = _spa_resolve_active_rust(rust_bridge=rust_bridge, use_rust=True)
+    used = handles is not None
+    return {
+        "module": WAVE33_OVERLAY_MODULE,
+        "engine": "rust" if used else "python",
+        "rust_kernel_used": used,
+        "rust_version": handles["rust_version"] if used else None,
+        "kernels": list(RUST_KERNELS),
+        "reason": reason,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+
+
+def fast_parity_and_box_spread_kernel(
+    *,
+    best_bid: Any,
+    best_ask: Any,
+    is_buy: bool,
+    tick: Any,
+    strike_low: Any,
+    strike_high: Any,
+    box_premium_usd: Any,
+    box_side: str = "BUY",
+    option_fees_usd: Any = "0",
+    financing_cost_usd: Any = "0",
+    unwind_cost_usd: Any = "0",
+    min_net_usd: Any = "0",
+    tte_years: float = 0.25,
+    sig_figs: int = 5,
+    max_decimals: int = 6,
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+) -> Dict[str, Any]:
+    """Rust-accelerated put-call-forward parity / box-rate spread EV & tick-snap kernel."""
+    side_norm = str(box_side or "").strip().upper()
+    if side_norm not in ("BUY", "SELL"):
+        raise ValueError(f"box_side must be 'BUY' or 'SELL', got {box_side!r}")
+    tte_f = _require_pos(tte_years, "tte_years")
+
+    bid_u = _spa_parse_scaled_int(best_bid, "best_bid", _SPA_MAX_PRICE_DECIMALS)
+    ask_u = _spa_parse_scaled_int(best_ask, "best_ask", _SPA_MAX_PRICE_DECIMALS)
+    tick_u = _spa_parse_scaled_int(tick, "tick", _SPA_MAX_PRICE_DECIMALS)
+    bid_s = _spa_format_scaled_int(bid_u, _SPA_MAX_PRICE_DECIMALS)
+    ask_s = _spa_format_scaled_int(ask_u, _SPA_MAX_PRICE_DECIMALS)
+    tick_s = _spa_format_scaled_int(tick_u, _SPA_MAX_PRICE_DECIMALS)
+
+    low_u = _spa_parse_scaled_int(strike_low, "strike_low", 6, allow_negative=False)
+    high_u = _spa_parse_scaled_int(strike_high, "strike_high", 6, allow_negative=False)
+    prem_u = _spa_parse_scaled_int(box_premium_usd, "box_premium_usd", 6, allow_negative=False)
+    if low_u <= 0 or high_u <= low_u or prem_u <= 0:
+        raise ValueError("Require 0 < strike_low < strike_high and box_premium_usd > 0")
+    fee_u = _spa_parse_scaled_int(option_fees_usd, "option_fees_usd", 6, allow_negative=False)
+    fin_u = _spa_parse_scaled_int(financing_cost_usd, "financing_cost_usd", 6, allow_negative=False)
+    unw_u = _spa_parse_scaled_int(unwind_cost_usd, "unwind_cost_usd", 6, allow_negative=False)
+    floor_u = _spa_parse_scaled_int(min_net_usd, "min_net_usd", 6, allow_negative=False)
+
+    payoff_u = high_u - low_u
+    gross_u = (payoff_u - prem_u) if side_norm == "BUY" else (prem_u - payoff_u)
+
+    handles, reason = _spa_resolve_active_rust(rust_bridge=rust_bridge, use_rust=use_rust)
+    invoked: List[str] = []
+
+    passive_price: Optional[str] = None
+    if handles is not None:
+        try:
+            passive_price = str(handles["hl_alo"](bid_s, ask_s, bool(is_buy), tick_s, int(sig_figs), int(max_decimals)))
+            invoked.append("hl_alo")
+        except Exception:
+            passive_price = None
+    if passive_price is None:
+        passive_price = _spa_py_hl_alo_maker_price(bid_s, ask_s, bool(is_buy), tick_s, int(sig_figs), int(max_decimals))
+
+    parity_passed: Optional[bool] = None
+    net_u: Optional[int] = None
+    if handles is not None:
+        try:
+            p_raw, n_raw = handles["jito_ev"](gross_u, fee_u, fin_u, unw_u, floor_u)
+            parity_passed, net_u = bool(p_raw), int(n_raw)
+            invoked.append("jito_ev")
+        except Exception:
+            parity_passed = None
+    if parity_passed is None or net_u is None:
+        parity_passed, net_u = _spa_py_jito_ev(gross_u, fee_u, fin_u, unw_u, floor_u)
+
+    leg_cashflows = [
+        float(high_u) * 1e-6,
+        -float(low_u) * 1e-6,
+        -float(prem_u) * 1e-6 if side_norm == "BUY" else float(prem_u) * 1e-6,
+    ]
+    if side_norm == "SELL":
+        leg_cashflows = [float(prem_u) * 1e-6, -float(high_u) * 1e-6, float(low_u) * 1e-6]
+    gross_float_sum: Optional[float] = None
+    if handles is not None:
+        try:
+            buf = np.ascontiguousarray(np.asarray(leg_cashflows, dtype=np.float64), dtype="<f8").tobytes()
+            gross_float_sum = float(handles["pairwise_sum"](buf))
+            invoked.append("pairwise_sum")
+        except Exception:
+            gross_float_sum = None
+    if gross_float_sum is None:
+        gross_float_sum = _spa_py_pairwise_sum(leg_cashflows)
+
+    implied_box_rate_apr = math.log((float(payoff_u) * 1e-6) / (float(prem_u) * 1e-6)) / tte_f
+    used_rust = "hl_alo" in invoked and "jito_ev" in invoked
+    return {
+        "module": WAVE33_OVERLAY_MODULE,
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "engine": "rust" if used_rust else "python",
+        "rust_kernel_used": used_rust,
+        "rust_kernels_invoked": invoked,
+        "engine_reason": "rust" if used_rust else reason,
+        "box_side": side_norm,
+        "passive_price": passive_price,
+        "box_payoff_usd": _spa_format_scaled_int(payoff_u, 6),
+        "gross_parity_usd": _spa_format_scaled_int(gross_u, 6),
+        "gross_cashflow_sum": gross_float_sum,
+        "net_parity_uusd": int(net_u),
+        "net_parity_usd": _spa_format_scaled_int(int(net_u), 6),
+        "parity_passed": bool(parity_passed),
+        "implied_box_rate_apr": float(implied_box_rate_apr),
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+
+
+def fast_clob_level_walk_kernel(
+    *,
+    amount_in: int,
+    levels: Sequence[Tuple[int, int]],
+    sell_base: bool,
+    taker_fee_ppm: int,
+    lot_size: int = 1,
+    min_size: int = 1,
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+) -> Dict[str, Any]:
+    """Rust-accelerated Q64.64 CLOB L2 level-walk kernel (mc_sui_deepbook_clob) with exact Python twin."""
+    amt_u = _spa_req_uint(amount_in, "amount_in", _SPA_U128_MAX)
+    pool = _spa_normalize_clob_pool(levels, sell_base, taker_fee_ppm, lot_size, min_size)
+    handles, reason = _spa_resolve_active_rust(rust_bridge=rust_bridge, use_rust=use_rust)
+
+    used_rust = False
+    raw_tuple: Optional[Tuple[int, int, int, int, int, bool]] = None
+    if handles is not None:
+        try:
+            raw_tuple = tuple(handles["clob"](amt_u, pool))
+            used_rust = True
+        except Exception:
+            raw_tuple = None
+    if raw_tuple is None:
+        raw_tuple = _spa_py_deepbook_clob_quote(amt_u, pool)
+
+    used_in, fee_amt, out_amt, lvls_used, last_px, exhausted = raw_tuple
+    return {
+        "module": WAVE33_OVERLAY_MODULE,
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "engine": "rust" if used_rust else "python",
+        "rust_kernel_used": used_rust,
+        "rust_kernels_invoked": ["mc_sui_deepbook_clob"] if used_rust else [],
+        "engine_reason": "rust" if used_rust else reason,
+        "amount_in_used": int(used_in),
+        "fee": int(fee_amt),
+        "amount_out": int(out_amt),
+        "levels_used": int(lvls_used),
+        "last_price_q64": int(last_px),
+        "book_exhausted": bool(exhausted),
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+
+
+def prove_wave33_causality(
+    frames: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    cutoff_index: Optional[int] = None,
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+) -> Dict[str, Any]:
+    """Causal lookahead-shuffling ``prefix_sha256`` proof + leaky negative control."""
+    base_ms = 1_796_000_000_000
+    if frames is None:
+        series: List[Dict[str, Any]] = [
+            {
+                "timestamp_ms": base_ms + i * 1_000,
+                "best_bid": f"{2495 + i}.5",
+                "best_ask": f"{2500 + i}.5",
+                "strike_low": "100",
+                "strike_high": f"{125 + (i % 4)}.1",
+                "box_premium_usd": f"{23 + (i % 3)}",
+                "option_fees_usd": "0.2",
+                "financing_cost_usd": "0.3",
+            }
+            for i in range(10)
+        ]
+    else:
+        series = [dict(f) for f in frames]
+    if len(series) < 3:
+        raise ValueError("prove_wave33_causality requires at least 3 frames")
+    cut = len(series) // 2 if cutoff_index is None else int(cutoff_index)
+    if not (0 <= cut <= len(series) - 2):
+        raise ValueError(f"cutoff_index out of range: {cut}")
+
+    mutated = [dict(f) for f in series]
+    for idx_off, item in enumerate(reversed(mutated[cut + 1 :])):
+        orig = series[cut + 1 + idx_off]
+        shocked = dict(item)
+        shocked["timestamp_ms"] = orig["timestamp_ms"]
+        shocked["strike_high"] = "160.5"
+        shocked["box_premium_usd"] = "21"
+        mutated[cut + 1 + idx_off] = shocked
+
+    _runtime_meta = {"engine", "rust_kernel_used", "rust_kernels_invoked", "engine_reason"}
+
+    def _eval_series(seq: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+        return [
+            {
+                k: v
+                for k, v in fast_parity_and_box_spread_kernel(
+                    best_bid=frame["best_bid"],
+                    best_ask=frame["best_ask"],
+                    is_buy=True,
+                    tick="0.5",
+                    strike_low=frame["strike_low"],
+                    strike_high=frame["strike_high"],
+                    box_premium_usd=frame["box_premium_usd"],
+                    option_fees_usd=frame["option_fees_usd"],
+                    financing_cost_usd=frame["financing_cost_usd"],
+                    rust_bridge=rust_bridge,
+                    use_rust=use_rust,
+                ).items()
+                if k not in _runtime_meta
+            }
+            for frame in seq
+        ]
+
+    base_out = _eval_series(series)
+    mut_out = _eval_series(mutated)
+    prefix_base = _spa_pure_sha256_hex(_spa_canonical_str(base_out[: cut + 1]).encode("utf-8"))
+    prefix_mut = _spa_pure_sha256_hex(_spa_canonical_str(mut_out[: cut + 1]).encode("utf-8"))
+    full_base = _spa_pure_sha256_hex(_spa_canonical_str(base_out).encode("utf-8"))
+    full_mut = _spa_pure_sha256_hex(_spa_canonical_str(mut_out).encode("utf-8"))
+
+    def _leaky_prefix(seq: Sequence[Mapping[str, Any]]) -> str:
+        peak = max(_spa_parse_scaled_int(f["strike_high"], "strike_high", 6) for f in seq)
+        scaled = [
+            round(_spa_parse_scaled_int(f["strike_high"], "strike_high", 6) / max(peak, 1), 8)
+            for f in seq[: cut + 1]
+        ]
+        return _spa_pure_sha256_hex(_spa_canonical_str(scaled).encode("utf-8"))
+
+    leaky_base = _leaky_prefix(series)
+    leaky_mut = _leaky_prefix(mutated)
+    prefix_identical = prefix_base == prefix_mut
+    full_changed = full_base != full_mut
+    leak_detected = leaky_base != leaky_mut
+    return {
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "module": WAVE33_OVERLAY_MODULE,
+        "causal_invariant_holds": prefix_identical and full_changed,
+        "prefix_identical": prefix_identical,
+        "full_changed": full_changed,
+        "negative_control_detects_lookahead": leak_detected,
+        "proof_has_power": prefix_identical and full_changed and leak_detected,
+        "cutoff_index": cut,
+        "frame_count": len(series),
+        "prefix_sha256": prefix_base,
+        "full_base_sha256": full_base,
+        "full_mutated_sha256": full_mut,
+        "leaky_prefix_base_sha256": leaky_base,
+        "leaky_prefix_mutated_sha256": leaky_mut,
+    }

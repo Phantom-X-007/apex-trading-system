@@ -604,6 +604,15 @@ VENUE_RUST_KERNELS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "hyperevm": ("mc_evm_v3_v4", "mc_cycle_borrow"),
     "sui_defi": ("mc_sui_deepbook_clob", "mc_cycle_borrow"),
 })
+# Wave 52-5: Additive module-level Rust-kernel bindings for strategies whose own AST
+# declares compiled apex_core / apex.core_bridge fast-paths with startup parity verification
+# and bit-exact Python fallbacks (every ID is strictly a member of RUST_KERNEL_IDS).
+STRATEGY_RUST_KERNELS: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "strategies/mt5_macro_fx_commodities_engine": ("hl_alo", "jito_ev"),
+    "strategies/options_vol_surface": ("hl_alo", "jito_ev"),
+    "strategies/rough_vol_variance_arb": ("hl_alo", "jito_ev"),
+    "strategies/synthetic_parity_arb": ("hl_alo", "jito_ev", "mc_sui_deepbook_clob"),
+})
 PYTHON_REFERENCE_PATH = "PYTHON_DECIMAL_REFERENCE"
 
 # ---------------------------------------------------------------------------
@@ -1220,6 +1229,7 @@ class ModuleFacts:
     source_fingerprint: str
     doc_first_sentence: str
     wave33_overlay_markers: tuple[str, ...] = ()
+    declared_rust_kernels: tuple[str, ...] = ()
 
 
 _FACTS_CACHE: dict[tuple[str, str], ModuleFacts] = {}
@@ -1288,6 +1298,24 @@ def _detect_wave33_overlay_markers(tree: ast.Module) -> tuple[str, ...]:
     return tuple(found)
 
 
+def _detect_declared_rust_kernels(tree: ast.Module) -> tuple[str, ...]:
+    """Detect module-level ``RUST_KERNELS = (...)`` string literals filtered strictly to ``RUST_KERNEL_IDS``."""
+    valid = frozenset(RUST_KERNEL_IDS)
+    found: set[str] = set()
+    for node in tree.body:
+        target: ast.AST | None = None
+        value: ast.AST | None = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign):
+            target, value = node.target, node.value
+        if isinstance(target, ast.Name) and target.id == "RUST_KERNELS" and isinstance(value, (ast.Tuple, ast.List)):
+            for elt in value.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value in valid:
+                    found.add(elt.value)
+    return tuple(k for k in RUST_KERNEL_IDS if k in found)
+
+
 def _first_sentence(doc: str) -> str:
     text = " ".join(doc.split())
     if not text:
@@ -1329,6 +1357,7 @@ def _scan_module(path: Path, rel_key: str, module_path: str) -> ModuleFacts | No
         source_fingerprint=digest[:16],
         doc_first_sentence=_first_sentence(ast.get_docstring(tree) or ""),
         wave33_overlay_markers=_detect_wave33_overlay_markers(tree),
+        declared_rust_kernels=_detect_declared_rust_kernels(tree),
     )
     _FACTS_CACHE[(module_path, digest)] = facts
     return facts
@@ -1502,12 +1531,22 @@ def _lane_for(rel_key: str) -> str:
     return LANE_A
 
 
-def _rust_kernels_for(venues: Iterable[str], desk: str) -> list[str]:
+def _rust_kernels_for(
+    venues: Iterable[str],
+    desk: str,
+    *,
+    rel_key: str = "",
+    declared_kernels: Iterable[str] = (),
+) -> list[str]:
     kernels: set[str] = set()
     for venue in venues:
         kernels.update(VENUE_RUST_KERNELS.get(venue, ()))
     if desk == DESK_MEME:
         kernels.add("meme_shield")
+    declared_valid = [k for k in declared_kernels if k in RUST_KERNEL_IDS]
+    if declared_valid:
+        kernels.update(declared_valid)
+        kernels.update(STRATEGY_RUST_KERNELS.get(rel_key, ()))
     return [k for k in RUST_KERNEL_IDS if k in kernels]
 
 
@@ -1531,7 +1570,12 @@ def _build_entry(spec: CatalogSpec, facts: ModuleFacts, *, curated: bool) -> dic
         sources = {flag: (SRC_NATIVE if flag in native else SRC_WRAPPER) for flag in UPGRADE_FLAGS}
     else:
         sources = {flag: SRC_NA for flag in UPGRADE_FLAGS}
-    kernels = _rust_kernels_for(spec.venues, spec.desk)
+    kernels = _rust_kernels_for(
+        spec.venues,
+        spec.desk,
+        rel_key=spec.key,
+        declared_kernels=facts.declared_rust_kernels,
+    )
     if status == STATUS_LIVE_CORE:
         wrapper_scope = "SHADOW_TWIN_ONLY"
     elif active:
@@ -1664,6 +1708,9 @@ def summarize_registry(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     active_missing_live_rail = len(active) - active_with_live_rail
     live_rails_covered = sum(1 for c in by_live_rail.values() if c > 0)
     active_rail_pct = _ZERO if not active else (_D(active_with_live_rail) * _HUNDRED / _D(len(active)))
+    rust_backed_active = sum(1 for e in active if e["rust_kernel_ids"])
+    py_ref_active = sum(1 for e in active if not e["rust_kernel_ids"])
+    rust_backed_pct = _ZERO if not active else (_D(rust_backed_active) * _HUNDRED / _D(len(active)))
     return {
         "total_modules": len(entries),
         "active_strategy_count": len(active),
@@ -1676,8 +1723,10 @@ def summarize_registry(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "all_active_fully_covered": fully_covered,
         "native_flag_total": native_total,
         "wrapper_flag_total": wrapper_total,
-        "rust_kernel_backed_active_count": sum(1 for e in active if e["rust_kernel_ids"]),
-        "python_reference_active_count": sum(1 for e in active if not e["rust_kernel_ids"]),
+        "rust_kernel_backed_active_count": rust_backed_active,
+        "python_reference_active_count": py_ref_active,
+        "rust_kernel_backed_active_pct": _ds(rust_backed_pct, _Q2),
+        "all_active_rust_kernel_backed": bool(active) and py_ref_active == 0,
         "curated_count": sum(1 for e in entries if e["catalog_source"] == "CURATED"),
         "heuristic_count": sum(1 for e in entries if e["catalog_source"] == "AST_HEURISTIC"),
         "parse_error_count": sum(1 for e in entries if not e["parse_ok"]),
@@ -2136,7 +2185,10 @@ def apply_universal_infra_to_signal(
                 crossing["crossing_tag"] = "CENTER_BOOK_INPUT_INVALID_EXTERNAL_ONLY"
         stages[UPG_CENTER] = STAGE_APPLIED
         stages[UPG_CAUSAL] = STAGE_APPLIED
-        kernels = VENUE_RUST_KERNELS.get(venue, ())
+        kernels_set = set(VENUE_RUST_KERNELS.get(venue, ()))
+        if sid:
+            kernels_set.update(STRATEGY_RUST_KERNELS.get(sid.replace(".", "/"), ()))
+        kernels = tuple(k for k in RUST_KERNEL_IDS if k in kernels_set)
         ticket.update({
             "decision": decision,
             "reject_codes": list(reject_codes),
@@ -2599,6 +2651,7 @@ __all__ = [
     "UPGRADE_FLAGS",
     "WAVE33_OVERLAY_CONSTANTS",
     "WAVE33_OVERLAY_FUNCTIONS",
+    "STRATEGY_RUST_KERNELS",
     "MASTER_DESKS",
     "GLOBAL_VENUE_IDS",
     "LIFECYCLE_STATUSES",

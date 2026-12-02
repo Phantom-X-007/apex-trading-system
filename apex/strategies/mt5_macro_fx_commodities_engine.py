@@ -4094,3 +4094,822 @@ def condition_mt5_demo_sessions_and_triple_swap(
         "reduce_only_exempt": True,
         "regime_tag": regime_tag,
     }
+
+
+# ---------------------------------------------------------------------------
+# Wave 52-5: Fail-Closed Rust-Kernel Fast-Path (apex_core / core_bridge) +
+#            Startup Self-Parity Canary + Exact Python Fallback +
+#            Native Wave 33 Interoperability Overlay & Causal prefix_sha256 Proof
+# ---------------------------------------------------------------------------
+WAVE33_INFRA_UPGRADED: bool = True
+WAVE33_OVERLAY_MODULE: str = "mt5_macro_fx_commodities_engine"
+WAVE33_OVERLAY_SCHEMA: str = "apex.wave33.mt5_macro_fx_commodities_engine.v1"
+WAVE33_OVERLAY_EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+WAVE33_OVERLAY_LIVE_ORDER_CAPABLE: bool = False
+RUST_KERNELS: Tuple[str, ...] = ("hl_alo", "jito_ev")
+
+_RUST_I64_MAX: int = (1 << 63) - 1
+_RUST_I128_MIN: int = -(1 << 127)
+_RUST_I128_MAX: int = (1 << 127) - 1
+_RUST_MAX_SIG_FIGS: int = 36
+_RUST_MAX_PRICE_DECIMALS: int = 8
+_RUST_I64_DIGITS: int = 19
+_RUST_MICRO_BP_SCALE: Decimal = Decimal("1000000")
+
+_BOUND_RUST_BRIDGE: List[Any] = [None]
+_RUST_PARITY_CACHE: Dict[int, Tuple[Any, bool, str]] = {}
+
+_MT5_W33_ATR_MULT: Decimal = Decimal("4.0")
+_MT5_W33_MIN_STOP_PCT: Decimal = Decimal("0.05")
+_MT5_W33_MAX_STOP_PCT: Decimal = Decimal("0.60")
+_MT5_W33_REDUCTION_ACTIONS: Tuple[str, ...] = ("REDUCE_ONLY", "HALT", "FLATTEN")
+_MT5_W33_OPEN_ACTIONS: Tuple[str, ...] = ("OPEN", "ADD", "REBALANCE", "NORMAL")
+
+
+def _mt5_py_pairwise_sum(values: Sequence[float]) -> float:
+    """Bit-for-bit Python twin of rust/apex-core/src/pynum.rs::pairwise_sum."""
+    n = len(values)
+    if n < 8:
+        res = 0.0
+        for x in values:
+            res += x
+        return res
+    if n <= 128:
+        r0, r1, r2, r3, r4, r5, r6, r7 = (
+            values[0], values[1], values[2], values[3],
+            values[4], values[5], values[6], values[7],
+        )
+        limit = n - (n % 8)
+        i = 8
+        while i < limit:
+            r0 += values[i]
+            r1 += values[i + 1]
+            r2 += values[i + 2]
+            r3 += values[i + 3]
+            r4 += values[i + 4]
+            r5 += values[i + 5]
+            r6 += values[i + 6]
+            r7 += values[i + 7]
+            i += 8
+        res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
+        while i < n:
+            res += values[i]
+            i += 1
+        return res
+    n2 = n // 2
+    n2 -= n2 % 8
+    return _mt5_py_pairwise_sum(values[:n2]) + _mt5_py_pairwise_sum(values[n2:])
+
+
+def _mt5_py_jito_ev(gross: int, c1: int, c2: int, c3: int, floor: int) -> Tuple[bool, int]:
+    """Exact i128 Python twin of apex_core.eval_jito_ev_lamports."""
+    for v in (gross, c1, c2, c3, floor):
+        if isinstance(v, bool) or not isinstance(v, int) or v < _RUST_I128_MIN or v > _RUST_I128_MAX:
+            return False, _RUST_I128_MIN
+    if min(c1, c2, c3, floor) < 0:
+        return False, _RUST_I128_MIN
+    net = gross - c1 - c2 - c3
+    if net <= _RUST_I128_MIN:
+        return False, _RUST_I128_MIN
+    return net > floor, net
+
+
+def _mt5_price_units_exact(value: Any, what: str) -> int:
+    """Parse exact positive decimal value to integer 10^-8 price units (matching hl.rs Price::parse)."""
+    if isinstance(value, bool) or isinstance(value, float) or value is None:
+        raise ValueError(f"{what} must be exact Decimal, int, or decimal string")
+    dec = _to_decimal(value, what)
+    scaled = dec * Decimal(10**_RUST_MAX_PRICE_DECIMALS)
+    if scaled != scaled.to_integral_value():
+        raise ValueError(f"{what} has more than {_RUST_MAX_PRICE_DECIMALS} decimals")
+    units = int(scaled)
+    if units <= 0 or units > _RUST_I64_MAX:
+        raise ValueError(f"{what} must be positive and within i64 price bounds")
+    return units
+
+
+def _mt5_py_hl_alo_maker_price(
+    best_bid: Any,
+    best_ask: Any,
+    is_buy: bool,
+    tick: Any,
+    sig_figs: int,
+    max_decimals: int,
+) -> str:
+    """Bit-for-bit Python twin of apex_core.hl_alo_maker_price_str."""
+    if not isinstance(is_buy, bool):
+        raise ValueError("is_buy must be bool")
+    if isinstance(sig_figs, bool) or not isinstance(sig_figs, int) or not (1 <= sig_figs <= _RUST_MAX_SIG_FIGS):
+        raise ValueError(f"sig_figs must be int in 1..{_RUST_MAX_SIG_FIGS}")
+    if (
+        isinstance(max_decimals, bool)
+        or not isinstance(max_decimals, int)
+        or not (0 <= max_decimals <= _RUST_MAX_PRICE_DECIMALS)
+    ):
+        raise ValueError(f"max_decimals must be int in 0..{_RUST_MAX_PRICE_DECIMALS}")
+    bid = _mt5_price_units_exact(best_bid, "best_bid")
+    ask = _mt5_price_units_exact(best_ask, "best_ask")
+    step_tick = _mt5_price_units_exact(tick, "tick")
+    if ask <= bid:
+        raise ValueError("best_ask must be strictly greater than best_bid")
+    decimals_step = 10 ** (_RUST_MAX_PRICE_DECIMALS - max_decimals)
+
+    def _class_step(digits: int) -> int:
+        fig_step = 10 ** min(max(digits - sig_figs, 0), _RUST_MAX_PRICE_DECIMALS)
+        return math.lcm(step_tick, max(decimals_step, fig_step))
+
+    snapped: Optional[int] = None
+    if is_buy:
+        for digits in range(len(str(bid)), 0, -1):
+            top = min(bid, 10**digits - 1)
+            q = top - (top % _class_step(digits))
+            if q >= 10 ** (digits - 1):
+                snapped = q
+                break
+        if snapped is None:
+            raise ValueError("snapped price must be positive")
+    else:
+        for digits in range(len(str(ask)), _RUST_I64_DIGITS + 1):
+            bottom = max(ask, 10 ** (digits - 1))
+            st = _class_step(digits)
+            q = bottom + ((-bottom) % st)
+            if q < 10**digits:
+                if q > _RUST_I64_MAX:
+                    raise ValueError("snapped price is out of range")
+                snapped = q
+                break
+        if snapped is None:
+            raise ValueError("snapped price is out of range")
+    whole, frac = divmod(snapped, 10**_RUST_MAX_PRICE_DECIMALS)
+    return str(whole) if not frac else f"{whole}.{frac:0{_RUST_MAX_PRICE_DECIMALS}d}".rstrip("0")
+
+
+def _mt5_decimal_to_text(value: Any, name: str) -> str:
+    """Format exact Decimal/int/str into plain decimal text for apex_core."""
+    if isinstance(value, bool) or isinstance(value, float) or value is None:
+        raise ValueError(f"{name} must be exact Decimal, int, or decimal string")
+    dec = _to_decimal(value, name)
+    if dec == 0:
+        return "0"
+    txt = format(dec, "f")
+    return txt.rstrip("0").rstrip(".") if "." in txt else txt
+
+
+def _mt5_decimal_to_micro_bp(value: Any, name: str, *, allow_negative: bool = False) -> int:
+    """Convert exact Decimal/int/str basis points into exact integer micro-bps (1e-6 bp)."""
+    dec = _strict_mesh_decimal(value, name)
+    if not allow_negative and dec < Decimal("0"):
+        raise ValueError(f"{name} must be >= 0, got {dec}")
+    scaled = (dec * _RUST_MICRO_BP_SCALE).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    out = int(scaled)
+    if out < _RUST_I128_MIN or out > _RUST_I128_MAX:
+        raise ValueError(f"{name} exceeds i128 micro-bp range")
+    return out
+
+
+def _mt5_extract_rust_handles(bridge: Any) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Inspect a bound apex.core_bridge object; return compiled Rust callables or reason."""
+    if bridge is None:
+        return None, "python: rust bridge not bound (call bind_rust_kernel_bridge(core_bridge))"
+    try:
+        avail_fn = getattr(bridge, "available", None)
+        if not callable(avail_fn) or not avail_fn():
+            return None, "python: apex_core not built or switched off (APEX_RUST_CORE=0)"
+        core = getattr(bridge, "_core", None)
+        speed_route = getattr(bridge, "_speed_route", None)
+        f8_fn = getattr(bridge, "_f8", None)
+        if core is None or not callable(speed_route) or not callable(f8_fn):
+            return None, "python: bridge missing required apex_core routing interface"
+        hl_alo_fn, hl_why = speed_route("hl_alo")
+        if hl_alo_fn is None:
+            return None, f"python: hl_alo route inactive ({hl_why})"
+        jito_ev_fn, jito_why = speed_route("jito_ev")
+        if jito_ev_fn is None:
+            return None, f"python: jito_ev route inactive ({jito_why})"
+        pw_sum_fn = getattr(core, "pairwise_sum", None)
+        if not callable(pw_sum_fn):
+            return None, "python: apex_core.pairwise_sum missing"
+        ver_fn = getattr(bridge, "version", None)
+        ver = ver_fn() if callable(ver_fn) else None
+        return {
+            "core": core,
+            "f8": f8_fn,
+            "pairwise_sum": pw_sum_fn,
+            "hl_alo": hl_alo_fn,
+            "jito_ev": jito_ev_fn,
+            "rust_version": ver,
+        }, "rust"
+    except Exception as exc:
+        return None, f"python: rust bridge inspection error ({type(exc).__name__})"
+
+
+def verify_rust_kernel_parity(bridge: Any) -> Dict[str, Any]:
+    """Run deterministic 0-tolerance startup self-parity canary across all MT5 Rust kernels."""
+    handles, why = _mt5_extract_rust_handles(bridge)
+    if handles is None:
+        return {
+            "parity_verified": False,
+            "rust_kernel_used": False,
+            "engine": "python",
+            "kernels": list(RUST_KERNELS),
+            "reason": why,
+            "vectors_checked": 0,
+        }
+    vectors_checked = 0
+    try:
+        # 1. pairwise_sum parity across small, block-8, block-128, and recursive >128 lengths
+        pw_vectors = (
+            [],
+            [1.25],
+            [0.1 * (i + 1) for i in range(7)],
+            [math.sin(i * 0.37) * 10.0 for i in range(16)],
+            [(-1.0 if i % 3 == 0 else 1.0) * (0.013 * (i + 1)) for i in range(128)],
+            [math.cos(i * 0.19) * 100.0 + 1e-5 * i for i in range(265)],
+        )
+        for vec in pw_vectors:
+            got = float(handles["pairwise_sum"](handles["f8"](vec)))
+            exp = _mt5_py_pairwise_sum(vec)
+            vectors_checked += 1
+            if got != exp:
+                return {
+                    "parity_verified": False,
+                    "rust_kernel_used": False,
+                    "engine": "python",
+                    "kernels": list(RUST_KERNELS),
+                    "reason": "python: parity canary mismatch on pairwise_sum",
+                    "vectors_checked": vectors_checked,
+                }
+
+        # 2. hl_alo passive tick-snapping parity
+        alo_vectors = (
+            ("2650.123", "2650.456", True, "0.01", 5, 2),
+            ("2650.123", "2650.456", False, "0.01", 5, 2),
+            ("1.08421", "1.08439", True, "0.00001", 5, 5),
+            ("1.08421", "1.08439", False, "0.00001", 5, 5),
+            ("154.321", "154.389", True, "0.001", 5, 3),
+        )
+        for bid_s, ask_s, is_buy, tick_s, sig_f, max_d in alo_vectors:
+            got_s = str(handles["hl_alo"](bid_s, ask_s, is_buy, tick_s, sig_f, max_d))
+            exp_s = _mt5_py_hl_alo_maker_price(bid_s, ask_s, is_buy, tick_s, sig_f, max_d)
+            vectors_checked += 1
+            if got_s != exp_s:
+                return {
+                    "parity_verified": False,
+                    "rust_kernel_used": False,
+                    "engine": "python",
+                    "kernels": list(RUST_KERNELS),
+                    "reason": "python: parity canary mismatch on hl_alo",
+                    "vectors_checked": vectors_checked,
+                }
+
+        # 3. jito_ev i128 integer net-edge gate parity
+        ev_vectors = (
+            (15_000_000, 800_000, 350_000, 600_000, 0),
+            (1_750_000, 800_000, 350_000, 600_000, 0),
+            (1_749_999, 800_000, 350_000, 600_000, 0),
+            (-500_000, 100_000, 100_000, 100_000, 0),
+            (10**18, 10**12, 10**12, 10**12, 10**15),
+        )
+        for gross, c1, c2, c3, floor in ev_vectors:
+            got_p, got_n = handles["jito_ev"](gross, c1, c2, c3, floor)
+            exp_p, exp_n = _mt5_py_jito_ev(gross, c1, c2, c3, floor)
+            vectors_checked += 1
+            if (bool(got_p), int(got_n)) != (exp_p, exp_n):
+                return {
+                    "parity_verified": False,
+                    "rust_kernel_used": False,
+                    "engine": "python",
+                    "kernels": list(RUST_KERNELS),
+                    "reason": "python: parity canary mismatch on jito_ev",
+                    "vectors_checked": vectors_checked,
+                }
+    except Exception as exc:
+        return {
+            "parity_verified": False,
+            "rust_kernel_used": False,
+            "engine": "python",
+            "kernels": list(RUST_KERNELS),
+            "reason": f"python: parity canary exception ({type(exc).__name__})",
+            "vectors_checked": vectors_checked,
+        }
+
+    return {
+        "parity_verified": True,
+        "rust_kernel_used": True,
+        "engine": "rust",
+        "rust_version": handles["rust_version"],
+        "kernels": list(RUST_KERNELS),
+        "reason": "rust",
+        "vectors_checked": vectors_checked,
+    }
+
+
+def _mt5_resolve_active_rust(
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Fail-closed resolver returning verified Rust kernel handles or (None, reason)."""
+    if not isinstance(use_rust, bool):
+        raise ValueError(f"use_rust must be bool, got {type(use_rust).__name__}")
+    if not use_rust:
+        return None, "python: exact fallback forced (use_rust=False)"
+    bridge = rust_bridge if rust_bridge is not None else _BOUND_RUST_BRIDGE[0]
+    handles, why = _mt5_extract_rust_handles(bridge)
+    if handles is None:
+        return None, why
+    core = handles["core"]
+    cached = _RUST_PARITY_CACHE.get(id(core))
+    if cached is not None and cached[0] is core:
+        ok, reason = cached[1], cached[2]
+    else:
+        report = verify_rust_kernel_parity(bridge)
+        ok = bool(report["parity_verified"])
+        reason = str(report["reason"])
+        _RUST_PARITY_CACHE[id(core)] = (core, ok, reason)
+    if not ok:
+        return None, reason
+    return handles, "rust"
+
+
+def bind_rust_kernel_bridge(bridge: Any) -> Dict[str, Any]:
+    """Bind apex.core_bridge and execute mandatory startup self-parity check (fail-closed)."""
+    if bridge is None:
+        _BOUND_RUST_BRIDGE[0] = None
+        return rust_kernel_status()
+    report = verify_rust_kernel_parity(bridge)
+    core = getattr(bridge, "_core", None)
+    if core is not None:
+        _RUST_PARITY_CACHE[id(core)] = (core, bool(report["parity_verified"]), str(report["reason"]))
+    if report["parity_verified"]:
+        _BOUND_RUST_BRIDGE[0] = bridge
+    else:
+        _BOUND_RUST_BRIDGE[0] = None
+    return report
+
+
+def unbind_rust_kernel_bridge() -> Dict[str, Any]:
+    """Clear bound Rust bridge and parity cache (returns exact Python fallback status)."""
+    _BOUND_RUST_BRIDGE[0] = None
+    _RUST_PARITY_CACHE.clear()
+    return rust_kernel_status()
+
+
+def rust_kernel_status(rust_bridge: Any = None) -> Dict[str, Any]:
+    """Report current MT5 Rust-kernel fast-path availability and parity status."""
+    handles, reason = _mt5_resolve_active_rust(rust_bridge=rust_bridge, use_rust=True)
+    used = handles is not None
+    return {
+        "module": WAVE33_OVERLAY_MODULE,
+        "engine": "rust" if used else "python",
+        "rust_kernel_used": used,
+        "rust_version": handles["rust_version"] if used else None,
+        "kernels": list(RUST_KERNELS),
+        "reason": reason,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+
+
+def compute_mt5_atr_superatr_trend_zscore_fast(
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+    *,
+    atr_window: int = 20,
+    super_atr_fast: int = 7,
+    super_atr_slow: int = 28,
+    trend_window: int = 20,
+    zscore_window: int = 20,
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Strictly causal ATR / SuperATR / rolling trend & z-score kernel with Rust fast-path.
+
+    Executes pairwise summations via compiled ``apex_core.pairwise_sum`` when bound and
+    parity-verified, with a bit-for-bit identical (0-tolerance) Python fallback.
+    """
+    assert_paper_shadow_only(live=live)
+    n = len(closes)
+    if len(highs) != n or len(lows) != n:
+        raise ValueError("highs, lows, and closes must have equal length")
+    min_bars = max(
+        _ensure_positive_int(atr_window, "atr_window"),
+        _ensure_positive_int(super_atr_fast, "super_atr_fast"),
+        _ensure_positive_int(super_atr_slow, "super_atr_slow"),
+        _ensure_positive_int(trend_window, "trend_window"),
+        _ensure_positive_int(zscore_window, "zscore_window"),
+    ) + 1
+    if n < min_bars:
+        raise ValueError(f"Need at least {min_bars} bars, got {n}")
+
+    h_list = [_ensure_positive_float(v, f"highs[{i}]") for i, v in enumerate(highs)]
+    l_list = [_ensure_positive_float(v, f"lows[{i}]") for i, v in enumerate(lows)]
+    c_list = [_ensure_positive_float(v, f"closes[{i}]") for i, v in enumerate(closes)]
+    for i in range(n):
+        if h_list[i] < l_list[i]:
+            raise ValueError(f"highs[{i}] ({h_list[i]}) < lows[{i}] ({l_list[i]})")
+
+    tr_vals: List[float] = []
+    log_rets: List[float] = []
+    for i in range(1, n):
+        prev_c = c_list[i - 1]
+        tr = max(h_list[i] - l_list[i], abs(h_list[i] - prev_c), abs(l_list[i] - prev_c))
+        tr_vals.append(tr)
+        log_rets.append(math.log(c_list[i] / prev_c))
+
+    handles, reason = _mt5_resolve_active_rust(rust_bridge=rust_bridge, use_rust=use_rust)
+    used_rust = False
+
+    def _sum(seq: Sequence[float]) -> float:
+        nonlocal used_rust
+        if handles is not None:
+            try:
+                val = float(handles["pairwise_sum"](handles["f8"](seq)))
+                used_rust = True
+                return val
+            except Exception:
+                pass
+        return _mt5_py_pairwise_sum(seq)
+
+    atr = _sum(tr_vals[-atr_window:]) / float(atr_window)
+    atr_fast = _sum(tr_vals[-super_atr_fast:]) / float(super_atr_fast)
+    atr_slow = _sum(tr_vals[-super_atr_slow:]) / float(super_atr_slow)
+    super_atr = max(atr_fast, atr_slow)
+    last_close = c_list[-1]
+    atr_pct = atr / last_close
+    super_atr_pct = super_atr / last_close
+    atr4x_stop_pct = _clamp(4.0 * atr_pct, 0.05, 0.60)
+
+    trend_log_ret = math.log(last_close / c_list[-1 - trend_window])
+    z_slice = log_rets[-zscore_window:]
+    z_mean = _sum(z_slice) / float(zscore_window)
+    sq_devs = [(r - z_mean) * (r - z_mean) for r in z_slice]
+    z_var = _sum(sq_devs) / float(max(1, zscore_window - 1))
+    z_std = math.sqrt(max(0.0, z_var))
+    latest_ret = z_slice[-1]
+    ret_zscore = (latest_ret - z_mean) / z_std if z_std > _EPS else 0.0
+    trend_vol_z = trend_log_ret / (z_std * math.sqrt(float(trend_window))) if z_std > _EPS else 0.0
+    trend_signal = math.tanh(trend_vol_z / 1.5)
+
+    return to_json_safe({
+        "module": WAVE33_OVERLAY_MODULE,
+        "engine": "rust" if used_rust else "python",
+        "rust_kernel_used": used_rust,
+        "rust_kernels_invoked": ["pairwise_sum"] if used_rust else [],
+        "engine_reason": "rust" if used_rust else reason,
+        "n_bars": n,
+        "last_close": last_close,
+        "atr": atr,
+        "atr_fast": atr_fast,
+        "atr_slow": atr_slow,
+        "super_atr": super_atr,
+        "atr_pct": atr_pct,
+        "super_atr_pct": super_atr_pct,
+        "atr4x_stop_pct": atr4x_stop_pct,
+        "trend_log_ret": trend_log_ret,
+        "rolling_mean_ret": z_mean,
+        "rolling_std_ret": z_std,
+        "ret_zscore": ret_zscore,
+        "trend_vol_z": trend_vol_z,
+        "trend_signal": trend_signal,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    })
+
+
+def evaluate_mt5_passive_quote_and_edge_fast(
+    *,
+    best_bid: Union[Decimal, int, str],
+    best_ask: Union[Decimal, int, str],
+    is_buy: bool,
+    tick: Union[Decimal, int, str],
+    gross_edge_bp: Union[Decimal, int, str],
+    half_spread_bp: Union[Decimal, int, str],
+    commission_side_bp: Union[Decimal, int, str],
+    slippage_bp: Union[Decimal, int, str],
+    min_net_edge_bp: Union[Decimal, int, str] = Decimal("0"),
+    sig_figs: int = 5,
+    max_decimals: int = 5,
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Snap passive MT5 quote via Rust ``hl_alo`` and gate net edge via Rust ``jito_ev``."""
+    assert_paper_shadow_only(live=live)
+    bid_s = _mt5_decimal_to_text(best_bid, "best_bid")
+    ask_s = _mt5_decimal_to_text(best_ask, "best_ask")
+    tick_s = _mt5_decimal_to_text(tick, "tick")
+    gross_u = _mt5_decimal_to_micro_bp(gross_edge_bp, "gross_edge_bp", allow_negative=True)
+    hs_u = _mt5_decimal_to_micro_bp(half_spread_bp, "half_spread_bp", allow_negative=False)
+    comm_u = _mt5_decimal_to_micro_bp(commission_side_bp, "commission_side_bp", allow_negative=False)
+    slip_u = _mt5_decimal_to_micro_bp(slippage_bp, "slippage_bp", allow_negative=False)
+    floor_u = _mt5_decimal_to_micro_bp(min_net_edge_bp, "min_net_edge_bp", allow_negative=False)
+
+    handles, reason = _mt5_resolve_active_rust(rust_bridge=rust_bridge, use_rust=use_rust)
+    invoked: List[str] = []
+
+    passive_price: Optional[str] = None
+    if handles is not None:
+        try:
+            passive_price = str(handles["hl_alo"](bid_s, ask_s, bool(is_buy), tick_s, int(sig_figs), int(max_decimals)))
+            invoked.append("hl_alo")
+        except Exception:
+            passive_price = None
+    if passive_price is None:
+        passive_price = _mt5_py_hl_alo_maker_price(bid_s, ask_s, bool(is_buy), tick_s, int(sig_figs), int(max_decimals))
+
+    edge_passed: Optional[bool] = None
+    net_u: Optional[int] = None
+    if handles is not None:
+        try:
+            p_raw, n_raw = handles["jito_ev"](gross_u, hs_u, comm_u, slip_u, floor_u)
+            edge_passed, net_u = bool(p_raw), int(n_raw)
+            invoked.append("jito_ev")
+        except Exception:
+            edge_passed = None
+    if edge_passed is None or net_u is None:
+        edge_passed, net_u = _mt5_py_jito_ev(gross_u, hs_u, comm_u, slip_u, floor_u)
+
+    net_bp = Decimal(net_u) / _RUST_MICRO_BP_SCALE
+    used_rust = len(invoked) == 2
+    return {
+        "module": WAVE33_OVERLAY_MODULE,
+        "engine": "rust" if used_rust else "python",
+        "rust_kernel_used": used_rust,
+        "rust_kernels_invoked": invoked,
+        "engine_reason": "rust" if used_rust else reason,
+        "passive_price": passive_price,
+        "edge_passed": bool(edge_passed),
+        "net_edge_ubp": int(net_u),
+        "net_edge_bp": format(net_bp.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP), "f"),
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Optional[Mapping[str, Any]] = None,
+    *,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Native Wave 33 infrastructure overlay for ``mt5_macro_fx_commodities_engine``.
+
+    Enforces:
+      - Constitutional ``PAPER_SHADOW_ONLY`` / ``live_order_capable = False``
+      - MT5 DEMO-ONLY / LIVE MT5 HARD-BLOCKED governance
+      - Adaptive 4x ATR(20) stop clamped to [5%, 60%] in exact Decimal
+      - BTC-MA200 + R2 box-stress regime throttle (1.00 / 0.75 / 0.50 / 0.25)
+      - O4 manipulation self-defence veto, Drift hard-block & weekend entry freeze
+      - Exact net-edge cost gate accelerated via Rust ``jito_ev`` with exact Python fallback
+      - Unconditional risk-reduction immunity (``reduce_only=True``, ``HALT``, ``FLATTEN``)
+    """
+    assert_paper_shadow_only(live=live)
+    if not isinstance(reduce_only, bool):
+        return {"allowed": False, "reason": "INVALID_INTENT", "schema": WAVE33_OVERLAY_SCHEMA}
+    if not isinstance(action, str):
+        return {"allowed": False, "reason": "INVALID_INTENT", "schema": WAVE33_OVERLAY_SCHEMA}
+    act = action.strip().upper()
+    if reduce_only or act in _MT5_W33_REDUCTION_ACTIONS:
+        return {
+            "allowed": True,
+            "reason": "RISK_REDUCTION",
+            "schema": WAVE33_OVERLAY_SCHEMA,
+            "module": WAVE33_OVERLAY_MODULE,
+            "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+            "execution_mode": WAVE33_OVERLAY_EXECUTION_MODE,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "reduce_only": True,
+            "risk_reduction_bypass": True,
+            "size_multiplier": "1.00",
+            "rust_kernels": list(RUST_KERNELS),
+        }
+    if act not in _MT5_W33_OPEN_ACTIONS:
+        return {"allowed": False, "reason": "INVALID_INTENT", "schema": WAVE33_OVERLAY_SCHEMA}
+
+    if not isinstance(telemetry, Mapping):
+        return {"allowed": False, "reason": "STALE_TELEMETRY", "schema": WAVE33_OVERLAY_SCHEMA}
+    observed = telemetry.get("observed_at_ms")
+    if (
+        isinstance(observed, bool)
+        or not isinstance(observed, int)
+        or isinstance(now_ms, bool)
+        or not isinstance(now_ms, int)
+        or isinstance(max_age_ms, bool)
+        or not isinstance(max_age_ms, int)
+        or observed < 0
+        or max_age_ms < 0
+        or not (0 <= now_ms - observed <= max_age_ms)
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY", "schema": WAVE33_OVERLAY_SCHEMA}
+
+    try:
+        account_mode = telemetry.get("account_mode", "DEMO")
+        server = telemetry.get("server", "ICMarketsSC-Demo01")
+        price = _strict_mesh_decimal(telemetry["price"], "price")
+        atr_pct = _strict_mesh_decimal(telemetry["atr_pct"], "atr_pct")
+        side_raw = telemetry.get("side", 1)
+        if isinstance(side_raw, bool) or not isinstance(side_raw, int) or side_raw not in (-1, 1):
+            raise ValueError("side must be -1 or 1")
+        btc_px = _strict_mesh_decimal(telemetry.get("btc_price", Decimal("100000")), "btc_price")
+        btc_ma200 = _strict_mesh_decimal(telemetry.get("btc_ma200", Decimal("90000")), "btc_ma200")
+        box_bp = _strict_mesh_decimal(telemetry.get("box_stress_bp", Decimal("30")), "box_stress_bp")
+        gross_bp = _strict_mesh_decimal(telemetry["gross_edge_bp"], "gross_edge_bp")
+        hs_bp = _strict_mesh_decimal(telemetry.get("half_spread_bp", Decimal("0.80")), "half_spread_bp")
+        comm_bp = _strict_mesh_decimal(telemetry.get("commission_side_bp", Decimal("0.35")), "commission_side_bp")
+        slip_bp = _strict_mesh_decimal(telemetry.get("slippage_bp", Decimal("0.60")), "slippage_bp")
+        o4_veto = telemetry.get("o4_veto", False)
+        drift_veto = telemetry.get("drift_veto", False)
+        is_weekend = telemetry.get("is_weekend", False)
+        if not all(isinstance(flag, bool) for flag in (o4_veto, drift_veto, is_weekend)):
+            raise ValueError("boolean veto flags required")
+        if price <= Decimal("0") or atr_pct < Decimal("0") or atr_pct > Decimal("1") or btc_px <= Decimal("0") or btc_ma200 <= Decimal("0"):
+            raise ValueError("numeric bounds violated")
+        if min(hs_bp, comm_bp, slip_bp) < Decimal("0"):
+            raise ValueError("cost bps must be non-negative")
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY", "schema": WAVE33_OVERLAY_SCHEMA}
+
+    vetoes: List[str] = []
+    if not ((isinstance(account_mode, str) and account_mode.strip().upper() == "DEMO") and _is_icmarkets_demo_server(server)):
+        vetoes.append("MT5_DEMO_REQUIRED")
+    if drift_veto:
+        vetoes.append("DRIFT_BLOCKED")
+    if o4_veto:
+        vetoes.append("O4_VETO")
+    if is_weekend:
+        vetoes.append("WEEKEND_ENTRY_FREEZE")
+
+    # 4x ATR(20) stop clamped to [5%, 60%]
+    stop_dist = atr_pct * _MT5_W33_ATR_MULT
+    if stop_dist < _MT5_W33_MIN_STOP_PCT:
+        stop_dist = _MT5_W33_MIN_STOP_PCT
+    elif stop_dist > _MT5_W33_MAX_STOP_PCT:
+        stop_dist = _MT5_W33_MAX_STOP_PCT
+    stop_px = price * (Decimal("1") - stop_dist) if side_raw > 0 else price * (Decimal("1") + stop_dist)
+
+    # BTC-MA200 + R2 box-stress regime throttle
+    btc_below = btc_px < btc_ma200
+    if box_bp >= Decimal("130") or (btc_below and box_bp >= Decimal("100")):
+        size_mult = Decimal("0.25")
+        regime = "CRISIS"
+    elif box_bp >= Decimal("100") or btc_below:
+        size_mult = Decimal("0.50")
+        regime = "STRESS"
+    elif box_bp >= Decimal("60"):
+        size_mult = Decimal("0.75")
+        regime = "ELEVATED"
+    else:
+        size_mult = Decimal("1.00")
+        regime = "NORMAL"
+
+    # Net-edge cost gate via compiled Rust jito_ev fast-path (or exact Python twin)
+    gross_u = _mt5_decimal_to_micro_bp(gross_bp, "gross_edge_bp", allow_negative=True)
+    hs_u = _mt5_decimal_to_micro_bp(hs_bp * Decimal("2"), "rt_half_spread_bp", allow_negative=False)
+    comm_u = _mt5_decimal_to_micro_bp(comm_bp * Decimal("2"), "rt_commission_bp", allow_negative=False)
+    slip_u = _mt5_decimal_to_micro_bp(slip_bp * Decimal("2"), "rt_slippage_bp", allow_negative=False)
+    handles, eng_reason = _mt5_resolve_active_rust(rust_bridge=rust_bridge, use_rust=use_rust)
+    rust_used = False
+    net_ok: Optional[bool] = None
+    net_u: Optional[int] = None
+    if handles is not None:
+        try:
+            p_raw, n_raw = handles["jito_ev"](gross_u, hs_u, comm_u, slip_u, 0)
+            net_ok, net_u = bool(p_raw), int(n_raw)
+            rust_used = True
+        except Exception:
+            net_ok = None
+    if net_ok is None or net_u is None:
+        net_ok, net_u = _mt5_py_jito_ev(gross_u, hs_u, comm_u, slip_u, 0)
+    if not net_ok:
+        vetoes.append("NONPOSITIVE_NET_EDGE")
+
+    allowed = len(vetoes) == 0
+    net_bp_dec = (Decimal(net_u) / _RUST_MICRO_BP_SCALE).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    return {
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "module": WAVE33_OVERLAY_MODULE,
+        "wave33_infra_upgraded": WAVE33_INFRA_UPGRADED,
+        "execution_mode": WAVE33_OVERLAY_EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "allowed": allowed,
+        "reason": "PASS" if allowed else vetoes[0],
+        "veto_reasons": vetoes,
+        "regime": regime,
+        "size_multiplier": format((size_mult if allowed else Decimal("0.00")).quantize(Decimal("0.01")), "f"),
+        "stop_distance_pct": format(stop_dist.quantize(Decimal("0.00000001")), "f"),
+        "stop_price_reference": format(stop_px.quantize(Decimal("0.00000001")), "f"),
+        "net_edge_bp": format(net_bp_dec, "f"),
+        "engine": "rust" if rust_used else "python",
+        "rust_kernel_used": rust_used,
+        "rust_kernels": list(RUST_KERNELS),
+        "engine_reason": "rust" if rust_used else eng_reason,
+    }
+
+
+def prove_wave33_causality(
+    frames: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    cutoff_index: Optional[int] = None,
+    rust_bridge: Any = None,
+    use_rust: bool = True,
+) -> Dict[str, Any]:
+    """Causal lookahead-shuffling ``prefix_sha256`` proof + leaky negative control."""
+    base_ms = 1_796_000_000_000
+    if frames is None:
+        series: List[Dict[str, Any]] = [
+            {
+                "now_ms": base_ms + i * 60_000,
+                "observed_at_ms": base_ms + i * 60_000 - 1_000,
+                "account_mode": "DEMO",
+                "server": "ICMarketsSC-Demo01",
+                "price": Decimal("2650") + Decimal(i * 3),
+                "atr_pct": Decimal("0.018") + Decimal(i % 4) * Decimal("0.002"),
+                "side": 1 if i % 2 == 0 else -1,
+                "btc_price": Decimal("96000"),
+                "btc_ma200": Decimal("90000"),
+                "box_stress_bp": Decimal(30 + 10 * (i % 5)),
+                "gross_edge_bp": Decimal(10 + 2 * (i % 6)),
+            }
+            for i in range(10)
+        ]
+    else:
+        series = [dict(f) for f in frames]
+    if len(series) < 3:
+        raise ValueError("prove_wave33_causality requires at least 3 frames")
+    cut = len(series) // 2 if cutoff_index is None else int(cutoff_index)
+    if not (0 <= cut <= len(series) - 2):
+        raise ValueError(f"cutoff_index out of range: {cut}")
+
+    mutated = [dict(f) for f in series]
+    tail = list(reversed(mutated[cut + 1 :]))
+    for idx_off, item in enumerate(tail):
+        orig = series[cut + 1 + idx_off]
+        item["now_ms"] = orig["now_ms"]
+        item["observed_at_ms"] = orig["observed_at_ms"]
+        item["gross_edge_bp"] = _strict_mesh_decimal(item["gross_edge_bp"], "gross_edge_bp") + Decimal("45")
+        item["box_stress_bp"] = Decimal("135")
+        mutated[cut + 1 + idx_off] = item
+
+    _runtime_meta = {"engine", "rust_kernel_used", "rust_kernels_invoked", "engine_reason"}
+
+    def _eval_series(seq: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+        return [
+            {
+                k: v
+                for k, v in apply_wave33_infra_overlay(
+                    frame,
+                    now_ms=int(frame["now_ms"]),
+                    rust_bridge=rust_bridge,
+                    use_rust=use_rust,
+                ).items()
+                if k not in _runtime_meta
+            }
+            for frame in seq
+        ]
+
+    base_out = _eval_series(series)
+    mut_out = _eval_series(mutated)
+    prefix_base = hashlib.sha256(dumps_strict_json(base_out[: cut + 1]).encode("utf-8")).hexdigest()
+    prefix_mut = hashlib.sha256(dumps_strict_json(mut_out[: cut + 1]).encode("utf-8")).hexdigest()
+    full_base = hashlib.sha256(dumps_strict_json(base_out).encode("utf-8")).hexdigest()
+    full_mut = hashlib.sha256(dumps_strict_json(mut_out).encode("utf-8")).hexdigest()
+
+    # Deliberately leaky negative control: normalizes prefix by full-series maximum edge
+    def _leaky_prefix(seq: Sequence[Mapping[str, Any]]) -> str:
+        peak = max(_strict_mesh_decimal(f["gross_edge_bp"], "gross_edge_bp") for f in seq)
+        rows = [
+            format((_strict_mesh_decimal(f["gross_edge_bp"], "gross_edge_bp") / peak).quantize(Decimal("0.000001")), "f")
+            for f in seq[: cut + 1]
+        ]
+        return hashlib.sha256(dumps_strict_json(rows).encode("utf-8")).hexdigest()
+
+    leaky_base = _leaky_prefix(series)
+    leaky_mut = _leaky_prefix(mutated)
+    prefix_identical = prefix_base == prefix_mut
+    full_changed = full_base != full_mut
+    leak_detected = leaky_base != leaky_mut
+    return {
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "module": WAVE33_OVERLAY_MODULE,
+        "causal_invariant_holds": prefix_identical and full_changed,
+        "prefix_identical": prefix_identical,
+        "full_changed": full_changed,
+        "negative_control_detects_lookahead": leak_detected,
+        "proof_has_power": prefix_identical and full_changed and leak_detected,
+        "cutoff_index": cut,
+        "frame_count": len(series),
+        "prefix_sha256": prefix_base,
+        "full_base_sha256": full_base,
+        "full_mutated_sha256": full_mut,
+        "leaky_prefix_base_sha256": leaky_base,
+        "leaky_prefix_mutated_sha256": leaky_mut,
+    }
