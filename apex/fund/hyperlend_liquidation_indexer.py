@@ -34,6 +34,7 @@ Formal Specification (`docs/GROUND_TRUTH.md` §0, §1, §2, §4, §6):
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import json
 import math
@@ -98,6 +99,11 @@ def _assert_safe_dir(root: Path, target: Path) -> None:
 def _to_json_safe(obj: Any) -> Any:
     if obj is None or isinstance(obj, (bool, str, int)):
         return obj
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise ValueError(f"Non-finite Decimal: {obj!r}")
+        f = float(obj)
+        return 0.0 if f == 0.0 else f
     if isinstance(obj, float):
         if not math.isfinite(obj):
             raise ValueError(f"Non-finite float: {obj!r}")
@@ -107,6 +113,57 @@ def _to_json_safe(obj: Any) -> Any:
     if isinstance(obj, (list, tuple)):
         return [_to_json_safe(v) for v in obj]
     raise TypeError(f"Unsupported type: {type(obj).__name__}")
+
+
+_Q2 = Decimal("0.01")
+_ZERO = Decimal("0.00")
+_TRIGGER_HF = Decimal("0.99")
+_TRIGGER_CLOSE_FACTOR = Decimal("0.50")
+_TRIGGER_NET_BONUS_RATE = Decimal("0.060")  # 6.5% HyperLend bonus less 0.5% swap/slippage
+_TRIGGER_GROSS_BONUS_MULT = Decimal("1.065")
+_OEV_BUILDER_HAIRCUT = Decimal("0.15")      # 15% OEV / builder tip share
+_OEV_KEEPER_SHARE = Decimal("1.00") - _OEV_BUILDER_HAIRCUT
+
+
+def _dec(val: Any, default: Decimal = _ZERO) -> Decimal:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, Decimal):
+        return val if val.is_finite() else default
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
+    try:
+        d = Decimal(str(val).strip())
+        return d if d.is_finite() else default
+    except (InvalidOperation, ValueError):
+        return default
+
+
+def compute_projected_trigger_liquidation_profit(
+    debt_usd: float,
+    liquidation_threshold: float,
+    gas_usd: float = 0.08,
+) -> Tuple[Decimal, Decimal]:
+    """Exact Decimal repay and net liquidation profit at HF = 0.99 trigger.
+
+    Applies Aave V3 / HyperLend standard 50% close factor at HF = 0.99 (capped by collateral
+    available at trigger), 6.0% net liquidation bonus (6.5% bonus less 0.5% DEX swap/slippage),
+    15% OEV/builder haircut, and HyperEVM gas.
+    """
+    debt_d = _dec(debt_usd)
+    lt_d = max(Decimal("0.05"), min(Decimal("0.98"), _dec(liquidation_threshold, Decimal("0.80"))))
+    gas_d = max(_ZERO, _dec(gas_usd))
+    if debt_d < Decimal("50"):
+        return _ZERO, _ZERO
+    col_at_trigger = (_TRIGGER_HF * debt_d) / lt_d
+    max_col_repay = col_at_trigger / _TRIGGER_GROSS_BONUS_MULT
+    repay_d = min(debt_d * _TRIGGER_CLOSE_FACTOR, max_col_repay).quantize(_Q2, rounding=ROUND_HALF_UP)
+    gross_bonus_d = repay_d * _TRIGGER_NET_BONUS_RATE
+    post_oev_d = gross_bonus_d * _OEV_KEEPER_SHARE
+    net_d = (post_oev_d - gas_d).quantize(_Q2, rounding=ROUND_HALF_UP)
+    if net_d < _ZERO:
+        net_d = _ZERO
+    return repay_d, net_d
 
 
 def dumps_strict_json(obj: Any, *, indent: Optional[int] = None) -> str:
@@ -236,9 +293,12 @@ def evaluate_borrower_liquidation(
     # Exact % collateral drop required for HF to breach 1.00
     drop_to_liq_pct = 0.0 if hf <= 1.0 else (round((1.0 - 1.0 / hf) * 100.0, 2) if hf < 999.0 else 100.0)
 
+    instant_est_net_profit_usd = 0.0
+    projected_trigger_net_profit_usd = 0.0
     est_net_profit_usd = 0.0
     est_repay_usd = 0.0
     plan_status = "HEALTHY_SKIP"
+    profit_basis = "HEALTHY_SKIP"
     close_factor = 0.0
     if debt >= 50.0 and col > 0.0 and hf < 1.0:
         prof = PROTOCOL_PROFILES["hyperlend_hyperevm"]
@@ -259,17 +319,34 @@ def evaluate_borrower_liquidation(
             tip_share=prof.default_tip_share,
             market_prices={"COLL": 1000.0, "DEBT": 1.0},
         )
-        est_net_profit_usd = round(float(res.net_profit_usd), 2)
-        est_repay_usd = round(float(res.optimal_repay_usd), 2)
+        instant_d = _dec(res.net_profit_usd).quantize(_Q2, rounding=ROUND_HALF_UP)
+        instant_est_net_profit_usd = float(instant_d)
+        projected_trigger_net_profit_usd = float(max(_ZERO, instant_d))
+        est_net_profit_usd = float(instant_d)
+        est_repay_usd = float(_dec(res.optimal_repay_usd).quantize(_Q2, rounding=ROUND_HALF_UP))
         plan_status = res.status
+        profit_basis = "INSTANT_LIQUIDATABLE_NOW"
         close_factor = float(res.close_factor_applied)
     elif debt >= 50.0 and hf <= 1.08:
-        # Projected profit if collateral drops by drop_to_liq_pct + 1%
-        close_factor = 0.50
-        est_repay_usd = round(debt * 0.50, 2)
-        # 6.5% bonus - 0.5% swap/slippage - 15% tip - gas
-        est_net_profit_usd = round(max(0.0, est_repay_usd * 0.060 * 0.85 - gas_usd), 2)
+        # Strictly 0.0 instant profit when HF >= 1.0; exact Decimal projected trigger profit at HF = 0.99
+        repay_d, trig_net_d = compute_projected_trigger_liquidation_profit(debt, lt, gas_usd=gas_usd)
+        close_factor = float(_TRIGGER_CLOSE_FACTOR)
+        est_repay_usd = float(repay_d)
+        instant_est_net_profit_usd = 0.0
+        projected_trigger_net_profit_usd = float(trig_net_d)
+        est_net_profit_usd = float(trig_net_d)
         plan_status = "PRE_STAGED_OEV_TRIGGER"
+        profit_basis = "PROJECTED_AT_HF_099_TRIGGER"
+    elif debt >= 50.0 and hf <= 1.25:
+        # Strictly 0.0 instant profit when HF >= 1.0; exact Decimal projected trigger profit at HF = 0.99
+        repay_d, trig_net_d = compute_projected_trigger_liquidation_profit(debt, lt, gas_usd=gas_usd)
+        close_factor = float(_TRIGGER_CLOSE_FACTOR)
+        est_repay_usd = float(repay_d)
+        instant_est_net_profit_usd = 0.0
+        projected_trigger_net_profit_usd = float(trig_net_d)
+        est_net_profit_usd = float(trig_net_d)
+        plan_status = "AT_RISK_WATCH_TRIGGER"
+        profit_basis = "PROJECTED_AT_HF_099_TRIGGER"
 
     return {
         "borrower": address,
@@ -282,7 +359,11 @@ def evaluate_borrower_liquidation(
         "drop_to_liq_pct": drop_to_liq_pct,
         "close_factor": close_factor,
         "est_repay_usd": est_repay_usd,
+        "instant_est_net_profit_usd": instant_est_net_profit_usd,
+        "projected_trigger_net_profit_usd": projected_trigger_net_profit_usd,
+        "trigger_net_profit_usd": projected_trigger_net_profit_usd,
         "est_net_profit_usd": est_net_profit_usd,
+        "profit_basis": profit_basis,
         "plan_status": plan_status,
         "executor_contract": "contracts/ApexAtomicFlashExecutor.sol",
         "executor_function": "executeAaveLiquidation",
@@ -478,10 +559,32 @@ def run_hyperlend_liquidation_scan(
     critical = [e for e in active_debt if e["tier"] == "CRITICAL_WATCH"]
     at_risk = [e for e in active_debt if e["tier"] == "AT_RISK"]
 
-    total_monitored_debt_usd = round(sum(e["debt_usd"] for e in active_debt), 2)
-    total_monitored_col_usd = round(sum(e["collateral_usd"] for e in active_debt), 2)
-    instant_liq_profit_usd = round(sum(max(0.0, e["est_net_profit_usd"]) for e in liquidatable), 2)
-    critical_staged_profit_usd = round(sum(max(0.0, e["est_net_profit_usd"]) for e in critical), 2)
+    total_monitored_debt_usd = float(
+        sum((_dec(e["debt_usd"]) for e in active_debt), _ZERO).quantize(_Q2, rounding=ROUND_HALF_UP)
+    )
+    total_monitored_col_usd = float(
+        sum((_dec(e["collateral_usd"]) for e in active_debt), _ZERO).quantize(_Q2, rounding=ROUND_HALF_UP)
+    )
+    instant_liq_profit_d = sum(
+        (max(_ZERO, _dec(e["instant_est_net_profit_usd"])) for e in liquidatable),
+        _ZERO,
+    ).quantize(_Q2, rounding=ROUND_HALF_UP)
+    critical_staged_profit_d = sum(
+        (max(_ZERO, _dec(e["projected_trigger_net_profit_usd"])) for e in critical),
+        _ZERO,
+    ).quantize(_Q2, rounding=ROUND_HALF_UP)
+    projected_at_risk_profit_d = sum(
+        (max(_ZERO, _dec(e["projected_trigger_net_profit_usd"])) for e in at_risk),
+        _ZERO,
+    ).quantize(_Q2, rounding=ROUND_HALF_UP)
+    projected_watchlist_profit_d = (critical_staged_profit_d + projected_at_risk_profit_d).quantize(
+        _Q2, rounding=ROUND_HALF_UP
+    )
+    instant_liq_profit_usd = float(instant_liq_profit_d)
+    critical_staged_profit_usd = float(critical_staged_profit_d)
+    projected_at_risk_profit_usd = float(projected_at_risk_profit_d)
+    projected_watchlist_profit_usd = float(projected_watchlist_profit_d)
+    closest_hf = active_debt[0]["health_factor"] if active_debt else None
 
     out: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -515,6 +618,21 @@ def run_hyperlend_liquidation_scan(
             "total_monitored_debt_usd": total_monitored_debt_usd,
             "instant_liq_net_profit_usd": instant_liq_profit_usd,
             "critical_staged_net_profit_usd": critical_staged_profit_usd,
+            "projected_at_risk_profit_usd": projected_at_risk_profit_usd,
+            "projected_watchlist_net_profit_usd": projected_watchlist_profit_usd,
+        },
+        "summary": {
+            "active_debt_borrowers": len(active_debt),
+            "liquidatable_now": len(liquidatable),
+            "critical_watch_hf_le_108": len(critical),
+            "at_risk_hf_le_125": len(at_risk),
+            "closest_hf": closest_hf,
+            "total_monitored_collateral_usd": total_monitored_col_usd,
+            "total_monitored_debt_usd": total_monitored_debt_usd,
+            "instant_liq_net_profit_usd": instant_liq_profit_usd,
+            "critical_staged_net_profit_usd": critical_staged_profit_usd,
+            "projected_at_risk_profit_usd": projected_at_risk_profit_usd,
+            "projected_watchlist_net_profit_usd": projected_watchlist_profit_usd,
         },
         "liquidatable_now": liquidatable[:20],
         "critical_watch": critical[:20],
