@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from . import data as D
 
@@ -827,6 +827,77 @@ ACTIONS: Dict[str, dict] = {
 
 def catalog() -> dict:
     return {"actions": sorted(ACTIONS), "book_commands": sorted(BOOK_CMDS), "strategies": list(BOOK_STRATEGIES), "jobs": jobs_state()}
+
+
+# ------------------------------------------------------------------------------------------------ Telegram emergency halt (Wave 50 S6-B)
+TELEGRAM_HALT_ENABLE_ENV = "APEX_TELEGRAM_HALT_ENABLED"
+TELEGRAM_HALT_COMMANDS = frozenset({"/halt", "/flatten", "/status"})      # risk reductions and a read; never /arm, /order, /unhalt, config
+TELEGRAM_KILL_ONLY_COMMANDS = frozenset({"/halt", "/flatten"})            # all a kill-switch overflow slot answers
+_TG_COMMAND = re.compile(r"^(/[a-z0-9_]+)(?:@[A-Za-z0-9_]{3,64})?$", re.IGNORECASE)   # the bridge's own command token
+_TG_HTTP = {"TELEGRAM_HALT_DISABLED": 503, "BRIDGE_DISARMED": 503, "BRIDGE_UNAVAILABLE": 503, "SERVER_BUSY": 503,
+            "REPLAY_STATE_CORRUPT": 503, "REPLAY_PERSIST_ERROR": 503, "INVALID_SECRET_TOKEN": 403, "AUTH_DENIED": 403,
+            "COMMAND_NOT_ALLOWED": 403, "STALE_MESSAGE": 403, "FUTURE_MESSAGE": 403, "INVALID_MESSAGE_DATE": 403,
+            "REPLAY_UPDATE_ID": 409, "RATE_LIMITED": 429, "HALT_WRITE_FAILED": 500}
+_TG = {"config": None, "bridge": None}
+_tg_lock = threading.Lock()
+
+
+def _telegram_bridge(TKB, cfg):
+    """One bridge per configuration, so its /status rate limit holds from one request to the next."""
+    with _tg_lock:
+        if _TG["config"] != cfg:
+            _TG.update(config=cfg, bridge=TKB.TelegramKillBridge(cfg))
+        return _TG["bridge"]
+
+
+def _telegram_decide(update: Any, secret_token: Any, root: Path, env: Mapping[str, str], now_s: Optional[int], kill_only: bool) -> dict:
+    if str(env.get(TELEGRAM_HALT_ENABLE_ENV, "")).strip().lower() not in ("1", "true", "yes"):
+        return {"code": "TELEGRAM_HALT_DISABLED", "error": f"disarmed: {TELEGRAM_HALT_ENABLE_ENV} is not set"}
+    from apex.ops import telegram_kill_bridge as TKB
+    try:
+        cfg = TKB.BridgeConfig.from_env(root, env, require_webhook_secret=True)
+        if not cfg.armed:
+            return {"code": "BRIDGE_DISARMED", "error": f"disarmed: {cfg.disarmed_reason}"}       # reason codes only, never a value
+        bridge = _telegram_bridge(TKB, cfg)
+    except Exception as e:                                 # a symlinked state folder or a malformed setting: fail closed
+        return {"code": "BRIDGE_UNAVAILABLE", "error": type(e).__name__}
+    if not isinstance(secret_token, str) or not secret_token or not bridge.verify_secret_token(secret_token):
+        return {"code": "INVALID_SECRET_TOKEN", "error": "the X-Telegram-Bot-Api-Secret-Token header is missing or wrong"}
+    msg = update.get("message") if isinstance(update, Mapping) else None
+    if isinstance(msg, Mapping):                           # the only shape the bridge acts on: checked here before it can act
+        if not bridge.verify_owner_message(msg):
+            return {"code": "AUTH_DENIED", "error": "not the owner's chat"}
+        words = msg.get("text").split() if isinstance(msg.get("text"), str) else []
+        m = _TG_COMMAND.fullmatch(words[0]) if words else None
+        cmd = m.group(1).lower() if m else None
+        if cmd not in TELEGRAM_HALT_COMMANDS:
+            return {"code": "COMMAND_NOT_ALLOWED", "command": cmd,
+                    "error": "only /halt, /flatten and /status: nothing here arms, orders, lifts a halt or changes a setting"}
+        if kill_only and cmd not in TELEGRAM_KILL_ONLY_COMMANDS:
+            return {"code": "SERVER_BUSY", "command": cmd, "error": "server busy: only HALT and FLATTEN get through right now"}
+    try:                                                   # freshness, update_id replay and the paper/ops flag writes: the bridge's
+        r = bridge.handle_update(update, secret_token=secret_token, now_s=now_s)
+    except Exception as e:                                 # a flag write failed: said loudly, never reported as a halt that happened
+        return {"code": "HALT_WRITE_FAILED", "error": type(e).__name__}
+    return {"ok": r.ok, "code": r.code, "command": r.command, "update_id": r.update_id, "written_count": len(r.written_paths),
+            "reply_text": r.reply_text}
+
+
+def telegram_halt(update: Any, secret_token: Any, *, root: Optional[Path] = None, env: Optional[Mapping[str, str]] = None,
+                  now_s: Optional[int] = None, kill_only: bool = False, client: str = "") -> Tuple[int, dict]:
+    """POST /api/controls/telegram-halt (server.py checks the owner's token first): one Telegram Update, forwarded verbatim by the owner's
+    relay, run through apex.ops.telegram_kill_bridge. Ships disarmed. Refused in this order, audited, nothing written:
+      1. APEX_TELEGRAM_HALT_ENABLED is not 1/true/yes (503 TELEGRAM_HALT_DISABLED);
+      2. the bridge is not armed with its bot token, owner chat id and webhook secret, all from the environment (503 BRIDGE_DISARMED);
+      3. X-Telegram-Bot-Api-Secret-Token is missing or not TELEGRAM_WEBHOOK_SECRET (hmac.compare_digest; 403 INVALID_SECRET_TOKEN);
+      4. the message is not from TELEGRAM_OWNER_CHAT_ID (403 AUTH_DENIED);
+      5. the command is not /halt, /flatten or /status (403 COMMAND_NOT_ALLOWED: /arm, /order, /unhalt, /kill_bots, any setting);
+    then the bridge refuses a stale or future message (403) and a replayed update_id (409), and writes only HALT and FLATTEN flags under
+    state/paper (never ARMED, never an order, never a lift). A repeated HALT under a new update_id is answered 200 and keeps every flag."""
+    res = _telegram_decide(update, secret_token, root or D.ROOT, os.environ if env is None else env, now_s, kill_only)
+    res = {**res, "ok": res.get("ok") is True, "risk_reducing_only": True, "live_order_capable": False}
+    audit({"action": "telegram.halt", **{k: res.get(k) for k in ("ok", "code", "command", "update_id", "written_count")}, "client": client})
+    return (200 if res["ok"] else _TG_HTTP.get(res["code"], 400)), res
 
 
 def execute(action: str, params: dict, client: str = "") -> dict:

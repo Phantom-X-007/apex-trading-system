@@ -27,6 +27,7 @@ import traceback
 import urllib.parse
 import urllib.request
 import webbrowser
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -57,8 +58,10 @@ OWNER_ONLY = (
     "/api/doc",
     "/api/services",
     "/api/admin/control-plane",
+    "/api/controls/telegram-halt",
 )   # raw logs, log/doc listings, host service diagnostics, the control audit trail, the exchange's raw answer,
-    # owner-only super-admin multi-tenant control plane and exchange probes: never for view-only/licensee links
+    # owner-only super-admin multi-tenant control plane, exchange probes and the Telegram halt relay: never for view-only/licensee links
+TELEGRAM_HALT_PATH = "/api/controls/telegram-halt"     # POST only (controls.telegram_halt); a GET of it is 403 for links, 404 for the owner
 MAX_CONCURRENT_REQUESTS = 64
 # Red-team finding #2 (slowloris on the kill switch): of those 64, a request without the owner's token keeps at most 48 once its headers are
 # in, so 16 stay the owner's; a connection still sending its request line and headers holds a slot for at most PREAUTH_DEADLINE_S and is
@@ -114,6 +117,21 @@ _LICENSED_RATE_MAP_KEEP = ("status", "feed_backed", "cheapest_borrow_venue", "ch
 _LICENSED_RATE_ROW_KEEP = ("rank", "category", "venue", "instrument", "tenor", "mid_apr_pct", "borrow_apr_pct", "lend_carry_apr_pct",
                            "available_liquidity_usd", "is_offshore")
 _LICENSED_SAFETY_KEEP = ("paper_shadow_only", "live_order_capable", "no_mid_fills", "zero_network_io")
+# Wave 50 S6-B: which /api/stream topics (?topics=a,b) a link may ask for, default deny per role. stream.py builds the envelopes and
+# redacts them again per role; this decides which names reach it at all, so a topic stream.py adds later is the owner's until listed
+# here. A licensed link gets the public funding rates only (before this, a licensed link without the edition header was handed the
+# viewer's pnl, risk and alerts envelopes). Owner-only names never reach a team or licensed link whatever the lists say.
+SSE_TOPIC_MAX = 8
+SSE_TOPIC_ALIASES = {"waterfall": "pnl"}                # the War Room's P&L waterfall reads the pnl envelope
+SSE_TOPICS_FOR = {"owner": frozenset(ST.TOPICS),
+                  "viewer": frozenset({"pnl", "fleet", "risk", "alerts", "carry", "meme_shield"}),
+                  "licensed": frozenset({"carry"})}
+SSE_OWNER_ONLY_TOPICS = frozenset({"live", "live_launch_hub", "tomorrow_launch_manifest", "owner_controls", "vault_secrets", "private_rpc",
+                                   "signer_key", "bot_token", "webhook_secret"})
+_SSE_TOPIC_NAME = re.compile(r"[a-z0-9_]{1,32}")
+SSE_CLIENT_MAX_FRAMES = 256                             # one SSE client's unsent frames at most, and their bytes at most (BoundedFrames)
+SSE_CLIENT_MAX_BYTES = 1 << 20
+LATENCY_RING_SIZE = 512
 _STATE_PATH = re.compile(r"(?<![\w-])state[\\/][^\s\"'<>|,;]*")
 _ABS_PATH = re.compile(r"(?:\b[A-Za-z]:[\\/]|\\\\[\w.$-]+\\|(?<![\w.:/~-])/(?:home|Users|root|var|tmp|opt|etc|usr|mnt|srv|private|Volumes|Library|media)/)"
                        r"[^\s\"'<>|,;]*")      # any other absolute path on a PC or server: a Windows drive, a share, a Unix home or system folder
@@ -514,12 +532,127 @@ def _clean(o):
     return o
 
 
+# ------------------------------------------------------------------------------------------------ Wave 50 S6-B: stream topics, backpressure, latency
+def stream_topics(raw, role: str) -> tuple:
+    """The /api/stream topics a link gets for ?topics=raw: lower-cased, aliases resolved, deduplicated in order, at most SSE_TOPIC_MAX,
+    and only those SSE_TOPICS_FOR[role] lists (an unknown role gets the licensed list). Never raises."""
+    vals = raw if isinstance(raw, (list, tuple)) else ([] if raw is None else [raw])
+    allowed = SSE_TOPICS_FOR.get(role, SSE_TOPICS_FOR["licensed"])
+    out = []
+    for part in ",".join(str(v) for v in vals)[:256].split(","):
+        name = SSE_TOPIC_ALIASES.get(part.strip().lower(), part.strip().lower())
+        if (_SSE_TOPIC_NAME.fullmatch(name) and name in allowed and name not in out
+                and not (role != "owner" and name in SSE_OWNER_ONLY_TOPICS)):
+            out.append(name)
+    return tuple(out[:SSE_TOPIC_MAX])
+
+
+class LatencyRing:
+    """This process's last answer times in ms (end of a request's headers to its answer's headers), for the P50/P95 on /api/health.
+    Numbers only: no path, client or token is kept."""
+
+    def __init__(self, size: int = LATENCY_RING_SIZE):
+        self._ms, self._lock, self.total = deque(maxlen=max(1, int(size))), threading.Lock(), 0
+
+    def record(self, ms) -> None:
+        if _finite_num(ms) and ms >= 0:
+            with self._lock:
+                self._ms.append(float(ms))
+                self.total += 1
+
+    def summary(self) -> dict:
+        with self._lock:
+            xs, total = sorted(self._ms), self.total
+        rank = lambda p: round(xs[max(0, math.ceil(p * len(xs)) - 1)], 3) if xs else None      # nearest rank
+        return {"window": self._ms.maxlen, "samples": len(xs), "total": total, "p50_ms": rank(0.50), "p95_ms": rank(0.95), "max_ms": rank(1.0)}
+
+
+LATENCY = LatencyRing()
+_SSE_LOCK = threading.Lock()
+SSE_BACKPRESSURE = {"dropped_frames": 0}
+
+
+def sse_backpressure() -> dict:
+    with _SSE_LOCK:
+        return {**SSE_BACKPRESSURE, "max_frames": SSE_CLIENT_MAX_FRAMES, "max_bytes": SSE_CLIENT_MAX_BYTES}
+
+
+class BoundedFrames:
+    """One SSE client's write queue, between stream.serve and the socket. stream.serve hands it whole frames (write) and sends them
+    (flush); a burst past max_frames or max_bytes before a flush (a Last-Event-ID replay of up to 128 ticks and their topic envelopes)
+    loses its oldest frames first. Every tick and topic envelope carries the full current state, so the newest still bring the page up
+    to date (stream.py already hands a live stream that fell behind the latest tick only). The newest frame, the retry hint and the
+    replay_gap notice are never dropped; the count dropped goes out as an SSE comment (EventSource and live.js ignore it) and into
+    /api/health. A stalled reader holds at most this bound here, until the socket's 30 s write timeout ends its stream."""
+
+    def __init__(self, raw, max_frames: int = None, max_bytes: int = None):
+        self.raw = raw
+        self.max_frames = max(1, int(SSE_CLIENT_MAX_FRAMES if max_frames is None else max_frames))
+        self.max_bytes = max(1, int(SSE_CLIENT_MAX_BYTES if max_bytes is None else max_bytes))
+        self.q, self.size, self.dropped = deque(), 0, 0
+
+    def write(self, frame) -> int:
+        b = bytes(frame)
+        self.q.append((b, b.startswith(b"retry:") or b"\nevent: replay_gap\n" in b[:96]))
+        self.size += len(b)
+        while len(self.q) > self.max_frames or self.size > self.max_bytes:
+            i = next((k for k in range(len(self.q) - 1) if not self.q[k][1]), None)
+            if i is None:
+                break
+            self.size -= len(self.q[i][0])
+            del self.q[i]
+            self.dropped += 1
+            with _SSE_LOCK:
+                SSE_BACKPRESSURE["dropped_frames"] += 1
+        return len(b)
+
+    def flush(self) -> None:
+        note, self.dropped = self.dropped, 0
+        while self.q:
+            b, keep = self.q.popleft()
+            if note and not keep:                         # where the gap is: after the retry hint, before the frames kept
+                self.raw.write(b": backpressure: %d older frame(s) dropped\n\n" % note)
+                note = 0
+            self.size -= len(b)
+            self.raw.write(b)
+        self.raw.flush()
+
+    def close(self) -> None:
+        try:
+            self.flush()
+        except (OSError, ValueError):                     # the client went away: what was left is dropped with it
+            self.q.clear()
+
+
+class _SSEClient:
+    """The handler as stream.serve sees it: the handler itself, but writing through a BoundedFrames queue, and with the topics granted
+    (X-Apex-Topics) and the time to headers (X-Apex-Latency-Ms) added to the stream's headers."""
+
+    def __init__(self, h, topics: tuple):
+        object.__setattr__(self, "_h", h)
+        object.__setattr__(self, "_topics", topics)
+        object.__setattr__(self, "wfile", BoundedFrames(h.wfile))
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_h"), name)
+
+    def __setattr__(self, name, value):
+        setattr(self._h, name, value)
+
+    def end_headers(self):
+        if self._topics:
+            self._h.send_header("X-Apex-Topics", ",".join(self._topics))
+        self._h._latency_header()
+        self._h.end_headers()
+
+
 def routes():
     q1 = lambda q, k, d="": (q.get(k) or [d])[0]
     return {
         "/api/ping": lambda q: ping(),
         "/api/overview": lambda q: _overview(),
-        "/api/health": lambda q: {**D.HEALTH.get(), "blocks": D.health_blocks(D.HEALTH.get().get("lines") or [])},
+        "/api/health": lambda q: {**D.HEALTH.get(), "blocks": D.health_blocks(D.HEALTH.get().get("lines") or []),
+                                  "server_latency": LATENCY.summary(), "sse_backpressure": sse_backpressure()},
         "/api/runners": lambda q: {"runners": D.runners_overview()},
         "/api/runner": lambda q: D.runner_detail(q1(q, "name")),
         "/api/testnet": lambda q: D.testnet(),
@@ -722,6 +855,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "APEX-CC/" + VERSION
     timeout = 15
     _kill_only = False                                        # on a kill-switch overflow slot: /api/control answers risk reductions only
+    _t0 = None                                                # when this request's headers were in (X-Apex-Latency-Ms)
 
     # ------------------------------------------------------------------ plumbing
     def log_message(self, fmt, *args):
@@ -736,11 +870,12 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
             return False
+        self._t0 = time.perf_counter()
         if not hasattr(self.server, "after_headers"):
             return True
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         owner = any(self._ok(t) for t in (self.headers.get("X-APEX-Token", ""), self._cookie_token(), (q.get("t") or [""])[0]))
-        kill_ok = owner and self.command == "POST" and urllib.parse.urlparse(self.path).path == "/api/control"
+        kill_ok = owner and self.command == "POST" and urllib.parse.urlparse(self.path).path in ("/api/control", TELEGRAM_HALT_PATH)
         slot = self.server.after_headers(self.connection, owner, kill_ok)
         self.close_connection = self.close_connection or slot != "ok"
         if slot == "gone":                                    # cut while its headers came in
@@ -784,11 +919,19 @@ class Handler(BaseHTTPRequestHandler):
             "Content-Security-Policy",
             "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'",
         )
+        self._latency_header()
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def _latency_header(self):
+        """X-Apex-Latency-Ms: milliseconds (3 decimals) from this request's headers to its answer's, also kept in LATENCY for the P95."""
+        if self._t0 is not None:
+            ms = (time.perf_counter() - self._t0) * 1000.0
+            LATENCY.record(ms)
+            self.send_header("X-Apex-Latency-Ms", f"{ms:.3f}")
 
     def _json(self, code: int, obj):
         self._send(code, json.dumps(_clean(obj), default=_json_default).encode("utf-8"), "application/json; charset=utf-8")
@@ -1025,15 +1168,25 @@ class Handler(BaseHTTPRequestHandler):
                 res = A2.depth((q.get("coin") or [""])[0], role=hrole)
                 return self._json(200, for_licensed(url.path, res) if terminal else res)
             if url.path == "/api/stream" and "once" not in q:  # the live page's event stream: one thread per stream, capped (stream.py)
-                if hrole == "owner":
-                    return ST.serve(self, role="owner")
-                # Team link, licensed link, or owner previewing: masked by view, ended if the underlying token loses its role
-                return ST.serve(
-                    self,
-                    view=lambda snap: view("/api/stream", snap),
-                    still_ok=lambda: self._role(hdr_tok) == real_hrole,
-                    role="owner" if real_hrole == "owner" else "viewer",
-                )
+                # Wave 50 S6-B: the topics this link may have, Last-Event-ID read once here, a bounded write queue per client; stream.py
+                # replays, filters and redacts again per role (a licensed link as TERMINAL, with or without the edition header).
+                topics = stream_topics(q.get("topics"), "licensed" if terminal else hrole)
+                lei = ST.parse_last_event_id(self.headers.get("Last-Event-ID"))
+                sse = _SSEClient(self, topics)
+                try:
+                    if hrole == "owner":
+                        return ST.serve(sse, role="owner", topics=topics, last_event_id=lei)
+                    # Team link, licensed link, or owner previewing: masked by view, ended if the underlying token loses its role
+                    return ST.serve(
+                        sse,
+                        view=lambda snap: view("/api/stream", snap),
+                        still_ok=lambda: self._role(hdr_tok) == real_hrole,
+                        role=real_hrole,
+                        topics=topics,
+                        last_event_id=lei,
+                    )
+                finally:
+                    sse.wfile.close()
             fn = self.server.routes.get(url.path)
             if fn is None:
                 return self._json(404, {"error": "not found"})
@@ -1112,6 +1265,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(503, {"ok": False, "error": "server busy: only HALT, FLATTEN and disarm get through right now"})
             res = C.execute(str(body.get("action", "")), {} if params is None else params, client=self._who())
             return self._json(200 if res.get("ok") else 400, res)
+        if url.path == TELEGRAM_HALT_PATH:                   # Wave 50 S6-B: the owner's Telegram relay; HALT/FLATTEN/STATUS only, ships disarmed
+            code, res = C.telegram_halt(body, self.headers.get("X-Telegram-Bot-Api-Secret-Token"), kill_only=self._kill_only, client=self._who())
+            return self._json(code, res)
         if url.path == "/api/viewer/add":                    # Wave 44-E: the Seat Manager issues a team link or a licensed APEX TERMINAL seat
             if self._kill_only:                              # an overflow slot is for risk reductions only
                 return self._json(503, {"ok": False, "error": "server busy: only HALT, FLATTEN and disarm get through right now"})
