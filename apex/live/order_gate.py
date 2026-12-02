@@ -297,16 +297,22 @@ class OrderGate:
             return True
         if o.coin != self.hedge_coin or o.side != -1 or self.spot_qty is None:
             return False
-        try:
-            spot = float(self.spot_qty)
-            cur = float(pos.get(o.coin, 0.0))
-            already = sum(float(p.qty) for p in passed if p.coin == o.coin and p.side == o.side)
-        except (TypeError, ValueError):
+        raw_cur = pos.get(o.coin, 0.0)
+        if any(isinstance(v, bool) for v in (self.spot_qty, o.qty, raw_cur)):
             return False
-        if not (math.isfinite(spot) and spot >= 0 and math.isfinite(cur) and math.isfinite(already)):
+        try:
+            spot, qty, cur, already = float(self.spot_qty), float(o.qty), float(raw_cur), 0.0
+            for p in passed:
+                if p.coin == o.coin and p.side == o.side:
+                    if isinstance(p.qty, bool):
+                        return False
+                    already += float(p.qty)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not (math.isfinite(spot) and spot >= 0 and math.isfinite(qty) and qty > 0 and math.isfinite(cur) and math.isfinite(already)):
             return False
         net = spot + cur - already
-        return net > 0 and net - o.qty >= -TOL * max(net, 1.0)
+        return net > 0 and net - qty >= -TOL * max(net, 1.0)
 
     def day_loss(self, equity: float) -> Optional[float]:
         if not _finite_pos(self.day_start) or not _finite_pos(equity):

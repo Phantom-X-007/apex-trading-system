@@ -674,24 +674,25 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     cycle_id = hour_id + tag
     mids = venue.mids()
     px = mids.get(HEDGE_COIN)
+    flat_flag = (state / "FLATTEN").exists()
     if not px:
         if not sw.FLATTEN_WITHOUT_HYPE:
             return {"cycle": cycle_id, "status": "held", "reason": "no HYPE price"}
-        st_peek = _load(state / "risk.json")
-        flat_flag = (state / "FLATTEN").exists()
-        if not flat_flag and not st_peek.get("tripped"):
-            if spot.holding() > 0:
-                return {"cycle": cycle_id, "status": "held", "reason": "no HYPE price"}
-            perp_eq_peek, _ = venue.account()
-            trial_st = dict(st_peek)
-            if not check_halt(perp_eq_peek + spot.net_value(0.0), trial_st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now):
-                return {"cycle": cycle_id, "status": "held", "reason": "no HYPE price"}
+        if not flat_flag:
+            st_peek = _load(state / "risk.json")
+            if not st_peek.get("tripped"):
+                if spot.holding() > 0:
+                    return {"cycle": cycle_id, "status": "held", "reason": "no HYPE price"}
+                perp_eq_peek, _ = venue.account()
+                trial_st = dict(st_peek)
+                if not check_halt(perp_eq_peek + spot.net_value(0.0), trial_st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now):
+                    return {"cycle": cycle_id, "status": "held", "reason": "no HYPE price"}
         px_val = 0.0
     else:
         px_val = float(px)
     perp_equity, pos = venue.account()
     equity = perp_equity + (spot.net_value(px_val) if px_val > 0 or spot.holding() == 0 else 0.0)
-    flat_flag = (state / "FLATTEN").exists()
+    flat_flag = flat_flag or (state / "FLATTEN").exists()
     try:
         st = _load(state / "risk.json")
         was_tripped = bool(st.get("tripped"))
@@ -715,7 +716,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
         cycle_id = f"{hour_id}{tag or '-flatten'}-{now.strftime('%M')}"
     cycle_id = _next_cycle_id(cycle_id, set(targets.get("binance_sleeve_perps") or {}) | set(pos) | {HEDGE_COIN}, state, venue, flatten=bool(why))
     today = str(now.date())
-    gate = OrderGate(state, now, limits.max_coin, float(st["day_start"]) if st.get("day") == today and st.get("day_start") is not None else None,
+    gate = OrderGate(state, now, limits.max_coin, _pos_baseline(st.get("day_start")) if st.get("day") == today else None,
                      MAX_DAY_LOSS if max_day is None else max_day, HEDGE_COIN, label=str(state), venue=venue.name)     # can only take orders away
     ex = Executioner(venue, band=BAND, min_notional=planner_min(venue), max_order_frac=max_order_frac,
                      slice_usd=SLICE_USD if venue.name != "paper" else None, gate=gate)          # paper fills at the mid, so slicing would only add time
@@ -884,9 +885,9 @@ def watch(venue: Venue, spot, state: Path, now: pd.Timestamp, max_dd: Optional[f
         raise
     if (why or flat_flag) and has_pos:
         return why or "operator flatten", px_val
-    ref = st.get("hedge_ref")
-    if px and ref and spot.holding() > 0 and abs(px_val / float(ref) - 1) >= RESIZE_MOVE:
-        return f"{MOVE_PREFIX} {px_val / float(ref) - 1:+.0%} from its reference", px_val
+    ref_val = _pos_baseline(st.get("hedge_ref"))
+    if px and ref_val is not None and spot.holding() > 0 and abs(px_val / ref_val - 1) >= RESIZE_MOVE:
+        return f"{MOVE_PREFIX} {px_val / ref_val - 1:+.0%} from its reference", px_val
     return None, px_val
 
 

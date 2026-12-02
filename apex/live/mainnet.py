@@ -546,18 +546,20 @@ def _launcher_is_unfilled(path: Path) -> Optional[str]:
         raw = path.read_bytes()
     except OSError:
         return "state/mainnet/run.ps1 could not be read"
-    norm = raw.replace(b"\r\n", b"\n")
-    if not norm.strip():
+    enc = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    text = raw.decode(enc, errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
         return "state/mainnet/run.ps1 is empty: fill in your account address and API wallet key"
+    norm = text.encode("utf-8")
     for tpl in (Path("scripts/mainnet_run.ps1.template"), _LAUNCHER_TEMPLATE):
         try:
             if tpl.is_file():
-                if hashlib.sha256(norm).digest() == hashlib.sha256(tpl.read_bytes().replace(b"\r\n", b"\n")).digest():
+                tpl_text = tpl.read_bytes().decode("utf-8-sig", errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
+                if hashlib.sha256(norm).digest() == hashlib.sha256(tpl_text.encode("utf-8")).digest():
                     return "state/mainnet/run.ps1 still matches the unfilled template: fill in your account address and API wallet key"
                 break
         except OSError:
             pass
-    text = norm.decode("utf-8", errors="ignore")
     if "0xYOUR_ACCOUNT_ADDRESS" in text or "0xYOUR_API_WALLET_PRIVATE_KEY" in text or _LAUNCHER_PLACEHOLDER_RE.search(text):
         return "state/mainnet/run.ps1 still has unfilled template placeholders: fill in your account address and API wallet key"
     return None
@@ -1421,6 +1423,8 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
     if stops_ok:
         try:
             xs.pct_of(cfg)
+            if xs.by_weight_on(cfg):
+                xs.leg_loss_of(cfg)
         except ValueError:
             stops_ok = False
     items.append(_item("exch_stops", stops_ok, "Stops resting on the exchange", stops_line(cfg)))
@@ -1516,6 +1520,8 @@ def stops_line(cfg: dict) -> str:
                 + (f". {n} still recorded as resting: the next pass cancels them" if n else ""))
     try:
         head = f"on: a reduce-only stop {xs.pct_of(cfg):.0%} from the mid for every position, working while this PC is off"
+        if xs.by_weight_on(cfg):
+            xs.leg_loss_of(cfg)
     except ValueError as e:
         return f"on, but {e}: no stop is placed"
     if not st.get("ran"):
@@ -1788,8 +1794,20 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None, ex
             raise RuntimeError("refusing: mainnet arm record changed mid-pass")
         if getattr(ex, "_apex_close_only", False) and kind == "order":
             orders_in = action.get("orders") if isinstance(action.get("orders"), list) else []
-            if not orders_in or not all(isinstance(o, dict) and o.get("r") is True for o in orders_in):
-                raise RuntimeError("refusing: close-only cap-mismatch pass cannot send opening orders")
+            spot_mkt = (getattr(ex, "markets", None) or {}).get(hx.SPOT_SYMBOL)
+            spot_aid = None
+            if isinstance(spot_mkt, dict) and spot_mkt.get("spot") is True and not isinstance(spot_mkt.get("baseId"), bool):
+                try:
+                    aid = int(spot_mkt["baseId"])
+                    spot_aid = aid if 10000 <= aid < 100000 else None
+                except (KeyError, TypeError, ValueError):
+                    pass
+            ok = lambda o: isinstance(o, dict) and (
+                o.get("r") is True or (spot_aid is not None and o.get("b") is False and xs.plain_order(o)
+                                       and not isinstance(o.get("a"), bool) and o.get("a") == spot_aid)
+            )
+            if not orders_in or not all(ok(o) for o in orders_in):
+                raise RuntimeError("refusing: close-only pass cannot send opening orders")
 
     def only_orders(request, *a, **k):
         check(request)
@@ -2811,6 +2829,8 @@ class MainnetSpot:
                 drop(e)
             if recorded and refused_by_exchange(e):
                 inflight.record_close(SENT, cid, inflight.REJECT, detail=f"{type(e).__name__}: {str(e)[:120]}")
+            elif recorded and isinstance(e, RuntimeError) and str(e).startswith("refusing"):
+                inflight.record_close(SENT, cid, inflight.UNSENT, detail=f"{type(e).__name__}: {str(e)[:120]}")
             return False, f"{type(e).__name__}: {str(e)[:200]}"
         if recorded:
             inflight.record_close(SENT, cid, inflight.outcome_of(r))
@@ -2842,6 +2862,30 @@ def spot_on() -> bool:
 def spot_leg(venue, mode: Optional[str], state: Path = BOOK):
     """The pass's spot leg: MainnetSpot with the switch on and a unified account (design note section 1), NoSpot otherwise, as before."""
     return MainnetSpot(venue, state) if spot_on() and mode == UNIFIED else NoSpot(state)
+
+
+def _would_trip_pre(acct: Optional[dict], cfg: dict, cap: float, now: pd.Timestamp) -> bool:
+    """True when account equity already breaches drawdown/day limits against prior risk.json (in-memory only, never writes)."""
+    if not isinstance(acct, dict) or not RISK.exists():
+        return False
+    raw_eq = acct.get("equity")
+    try:
+        eq = float("nan") if isinstance(raw_eq, bool) else float(raw_eq)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(eq):
+        return False
+    try:
+        st = json.loads(RISK.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(st, dict) or not st:
+        return False
+    day, dd, dl = str(now.date()), float(cfg["max_dd"]), float(cfg["max_day"])
+    if hx.check_halt(min(eq, cap), dict(st), day, max_dd=dd, max_day=dl, at=now):
+        return True
+    real_st = st.get("real")
+    return bool(isinstance(real_st, dict) and real_st and hx.check_halt(eq, dict(real_st), day, max_dd=dd, max_day=dl, at=now))
 
 
 def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, post: Callable = requests.post, exchange=None,
@@ -2901,15 +2945,16 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         return {"status": "held", "reason": "arm record changed during pass; re-reading on next pass"}
 
     tripped_pre = risk_tripped()
-    closing_pre = FLATTEN.exists() or (bool(tripped_pre) and tripped_pre != RISK_UNREADABLE)
+    would_trip_pre = tripped_pre != RISK_UNREADABLE and _would_trip_pre(r.get("account"), cfg, effective_cap, now)
+    closing_pre = FLATTEN.exists() or (bool(tripped_pre) and tripped_pre != RISK_UNREADABLE) or would_trip_pre
 
-    def _disarm_with_stops(why_short: str, why_label: str) -> dict:
+    def _disarm_with_stops(why_short: str, why_label: str, *, preserve_stops: bool = False) -> dict:
         cur_before = armed()
         if not cur_before or _arm_token(cur_before) != _arm_token(a):
             return {"status": "held", "reason": "arm record changed before disarm; leaving newer arm intact"}
         acct = r.get("account")
         held = sorted(acct.get("positions") or {}) if isinstance(acct, dict) else None       # None: the account was not read
-        keep_stops = (switch_on("flatten_keeps_stops", cfg) or closing_pre) and held != []
+        keep_stops = (switch_on("flatten_keeps_stops", cfg) or closing_pre or preserve_stops) and held != []
         if keep_stops:
             # Audit E04 (2026-11-21): with positions open, or none known, the reduce-only stops are all that is left protecting them once
             # the loop disarms, so they stay. Only an account read as flat has its stops cancelled first, as before.
@@ -2946,7 +2991,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         why_label = "readiness failed: " + "; ".join(i["label"] for i in hard)
         identity_bad = any(i["key"] in ("address", "agent", "launcher", "agent_approved", "mode", "armed") for i in hard)
         if not closing_pre or identity_bad:
-            return _disarm_with_stops(why_short, why_label)
+            return _disarm_with_stops(why_short, why_label, preserve_stops=any(i["key"] == "funds" for i in hard))
         hard_close_reason, hard_close_short = why_label, why_short
     close_only_reason = cap_mismatch_reason or hard_close_reason
     close_only_short = cap_mismatch_reason or hard_close_short
@@ -3024,7 +3069,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
             _tell_once("risk_unreadable", "", "")
     halted, flat = HALT.exists(), FLATTEN.exists()
     closing = flat or (bool(tripped) and tripped != RISK_UNREADABLE)
-    if close_only_reason and not (flat if cap_mismatch_reason and not hard_close_reason else closing):
+    if close_only_reason and not (flat if cap_mismatch_reason and not hard_close_reason else (closing or would_trip_pre)):
         return _disarm_with_stops(close_only_short, close_only_reason)
     t_open = time.monotonic()
     if closing and not (switch_on("flatten_keeps_stops", cfg) or bool(hard_close_reason)) and "builder_dex" not in unread:     # the stops come off first, under HALT too

@@ -883,7 +883,7 @@ class Executioner:
             if not force and self.max_mid_age_s is None:
                 return o, None
             age = self.clock() - mid_at
-            if force or age > self.max_mid_age_s:
+            if force or (refreshed_once and not cur_mids) or age > self.max_mid_age_s:
                 try:
                     self.venue.refresh()
                     got_mids = self.venue.mids()

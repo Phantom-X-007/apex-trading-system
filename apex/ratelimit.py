@@ -187,7 +187,7 @@ def acquire(weight: float, priority: str = "research", bucket: str = "mainnet", 
     trade = priority == "trade"
     try:
         w = float("nan") if isinstance(weight, bool) else float(weight)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         w = float("nan")
     if not math.isfinite(w):
         return trade
@@ -215,7 +215,7 @@ def acquire(weight: float, priority: str = "research", bucket: str = "mainnet", 
         if not block:
             return False
         left = deadline - time.monotonic()
-        if left <= 0:
+        if not (left > 0):
             return False
         sleep(min(short * 60.0 / PER_MIN, SLEEP_CAP_S, left))
 
@@ -224,7 +224,7 @@ def charge(weight: float, priority: str = "research", bucket: str = "mainnet") -
     """Records weight already spent (the per-item weight the venue counts after it answers). Never waits; a broken file is ignored."""
     try:
         w = float("nan") if isinstance(weight, bool) else float(weight)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return
     if not math.isfinite(w) or w <= 0 or off():
         return

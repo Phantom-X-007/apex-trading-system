@@ -213,13 +213,19 @@ def _transfer_delta_usd(ev: Mapping[str, Any], address: Optional[str], unified: 
     kind = str(delta.get("type") or "")
     if kind not in _TRANSFER_TYPES:
         return None
+    tok_s = ""
+    if kind in ("send", "spotTransfer"):
+        tok = delta.get("token")
+        tok_s = str(tok).strip() if tok is not None else ""
+        if tok_s and tok_s.split(":")[0].strip().upper() != "USDC":
+            return None
     if kind == "vaultWithdraw":
         raw = delta.get("netWithdrawnUsd")
         if raw is None:
             raw = delta.get("usdc") if delta.get("usdc") is not None else delta.get("usdcValue")
     else:
         raw = delta.get("usdc") if delta.get("usdc") is not None else delta.get("usdcValue")
-        if raw is None and kind == "send" and str(delta.get("token") or "").upper() == "USDC":
+        if raw is None and kind in ("send", "spotTransfer"):
             raw = delta.get("amount")
     amt = _finite(raw)
     if amt is None:
@@ -235,15 +241,22 @@ def _transfer_delta_usd(ev: Mapping[str, Any], address: Optional[str], unified: 
         return abs(amt) if to_perp else -abs(amt)
     user, destination = delta.get("user"), delta.get("destination")
     if kind == "send" and isinstance(user, str) and user and isinstance(destination, str) and destination and user.lower() == destination.lower():
+        if address and user.lower() != address:
+            return None
+        if not unified and ("sourceDex" in delta or "destinationDex" in delta):
+            src = str(delta.get("sourceDex") or "").strip().lower()
+            dst = str(delta.get("destinationDex") or "").strip().lower()
+            if dst == "" and src != "":
+                return abs(amt)
+            if src == "" and dst != "":
+                return -abs(amt)
         return 0.0
-    if address:
-        if not isinstance(user, str) or not user or not isinstance(destination, str) or not destination:
-            return None
-        sent, received = user.lower() == address, destination.lower() == address
-        if sent == received:
-            return None
-        return -abs(amt) if sent else abs(amt)
-    return amt
+    if not address or not isinstance(user, str) or not user or not isinstance(destination, str) or not destination:
+        return None
+    sent, received = user.lower() == address, destination.lower() == address
+    if sent == received:
+        return None
+    return -abs(amt) if sent else abs(amt)
 
 
 def _transfer_window_deltas(

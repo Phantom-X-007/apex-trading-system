@@ -6,6 +6,7 @@ Reproduces and verifies all 9 P0/P1/P2 fixes plus boundary, reduction, and idemp
 from __future__ import annotations
 
 import decimal
+from decimal import Decimal
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from apex import risk_guardrails as rg
 from apex.desk import execution as exe
 from apex.desk.execution import Executioner, Fill, Order, Venue
 from apex.desk.risk import RiskDecision, flatten_decision
+from apex.live import exch_stops as xs
 from apex.live import hl_core_exec as hx
 from apex.live import inflight
 from apex.live import mainnet as M
@@ -563,3 +565,274 @@ def test_b1_optional_control_and_runner_use_replace_retry():
         src = (root / rel).read_text(encoding="utf-8")
         assert "os.replace(" not in src, rel
         assert "replace_retry(" in src, rel
+
+
+# ============================================================================== Carbon Adversarial Review Fixes (1..6)
+def test_carbon_r1_1_close_only_signer_allows_spot_hype_sell_and_closes_unsent(monkeypatch):
+    ready_cfg()
+    green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "a"}, {"key": "limits", "ok": True, "label": "l"}]}
+    M.arm(M.arm_phrase(), now=NOW, check=green)
+
+    class StubEx:
+        def __init__(self):
+            self.urls = {"api": {"public": M.MAINNET_API, "private": M.MAINNET_API}}
+            self.options = {}
+            self.markets = {
+                hx.SPOT_SYMBOL: {"spot": True, "baseId": "10107"},
+                "BTC/USDC:USDC": {"spot": False, "baseId": "3"},
+            }
+            self.sent = []
+
+        def privatePostExchange(self, req):
+            self.sent.append(req)
+            return {"status": "ok"}
+
+    stub = StubEx()
+    ex = M.make_exchange(ADDR, "0x" + "1" * 64, factory=lambda cfg: stub)
+    ex._apex_close_only = True
+    cid = M.order_cloid("c-spot-close")
+
+    # Plain HYPE/USDC spot sell (r=False, b=False, a=10107) MUST pass under close-only
+    spot_sell = {"type": "order", "grouping": "na", "orders": [{"a": 10107, "b": False, "p": "40", "s": "5", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": cid}]}
+    assert ex.privatePostExchange({"action": spot_sell}) == {"status": "ok"}
+    assert len(stub.sent) == 1
+
+    # Reduce-only perp close still passes
+    perp_close = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": False, "p": "100000", "s": "0.1", "r": True, "t": {"limit": {"tif": "Ioc"}}, "c": cid}]}
+    assert ex.privatePostExchange({"action": perp_close}) == {"status": "ok"}
+
+    # Spot BUY, trigger order on spot, wrong spot asset, and non-reduceOnly perp sell MUST be refused
+    for bad_ord in (
+        {"a": 10107, "b": True, "p": "40", "s": "5", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": cid},
+        {"a": 10107, "b": False, "p": "40", "s": "5", "r": False, "t": {"trigger": {"triggerPx": "35", "isMarket": True, "tpsl": "sl"}}, "c": xs.stop_cloid("HYPE", -1, 5.0, 35.0)},
+        {"a": 10005, "b": False, "p": "40", "s": "5", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": cid},
+        {"a": 3, "b": False, "p": "100000", "s": "0.1", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": cid},
+    ):
+        with pytest.raises(RuntimeError, match="refusing"):
+            ex.privatePostExchange({"action": {"type": "order", "grouping": "na", "orders": [bad_ord]}})
+
+    # Local signer refusal in MainnetSpot.trade closes SENT with UNSENT (no orphan OPEN record)
+    class RefusingSpotEx:
+        urls = {"api": {"public": M.MAINNET_API}}
+        options = {}
+        def amount_to_precision(self, sym, q): return str(q)
+        def price_to_precision(self, sym, p): return str(p)
+        def create_order(self, *a, **k): raise RuntimeError("refusing: close-only pass cannot send opening orders")
+
+    M._save(M.BOOK / M.HEDGE_FILE, {"outside": 0.0})
+    venue = SpotV(ex=RefusingSpotEx(), hype=5.0)
+    venue.close_only = True
+    spot = M.MainnetSpot(venue, M.BOOK)
+    ok, msg = spot.trade(-1, 2.0, 40.0, "c-local-refuse")
+    assert ok is False and "refusing" in msg
+    assert inflight.pending(M.SENT) == []
+    recs = inflight.read(M.SENT)
+    assert recs[M.order_cloid("c-local-refuse")]["outcome"] == inflight.UNSENT
+
+
+def test_carbon_r1_2_flash_drawdown_below_min_equity_trips_flattens_and_keeps_stops(monkeypatch):
+    ready_cfg()
+    M.set_config({"flatten_keeps_stops": False, "exch_stops": True})
+    green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "a"}, {"key": "limits", "ok": True, "label": "l"}]}
+    M.arm(M.arm_phrase(), now=NOW, check=green)
+    today = str(pd.Timestamp.now(tz="UTC").tz_localize(None).date())
+    # Prior pass was healthy and UNTRIPPED; equity now flash-crashed from $5000 to $45 (< MIN_EQUITY_USD)
+    M._save(M.RISK, {"peak": 5_000.0, "day": today, "day_start": 5_000.0,
+                     "real": {"peak": 5_000.0, "day": today, "day_start": 5_000.0}})
+    assert M.risk_tripped() == "" and not M.FLATTEN.exists()
+
+    stops_cancelled = []
+    se_calls = []
+    monkeypatch.setattr(M, "_stops_before_disarm", lambda *a, **k: stops_cancelled.append(True) or "")
+    monkeypatch.setattr(M, "_exch_stops", lambda *a, **k: {"placed": {}, "cancelled": {}})
+    monkeypatch.setattr(M, "_foreign_fills_checked", lambda venue, now: ([], True))
+    monkeypatch.setattr(M, "_adjust_risk_for_transfers", lambda *a, **k: 0.0)
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {
+        "items": [{"key": "funds", "ok": False, "label": "Account funded ($45 < $100)"}],
+        "account": {"equity": 45.0, "positions": {"BTC": 0.1}, "mode": "default", "unread": []},
+    })
+    monkeypatch.setattr(M, "MainnetVenue", lambda ex, addr, cap, post, builder=None: SimpleNamespace(
+        ex=ex, close_only=False, unread=[], account=lambda: (45.0, {}),
+    ))
+
+    def fake_se_run(**kwargs):
+        se_calls.append(kwargs["limits_only"])
+        assert kwargs["built"][0].close_only is True
+        assert getattr(kwargs["built"][0].ex, "_apex_close_only", False) is True
+        M._save(M.RISK, {"peak": 5_000.0, "day": today, "day_start": 5_000.0, "tripped": "drawdown 99.1%"})
+        return {"status": "flattened", "fills": []}
+
+    monkeypatch.setattr(se, "run", fake_se_run)
+    res = M.one_pass(env=ENV_OK, exchange=SimpleNamespace())
+    assert se_calls == [True]
+    assert res["status"] == "flattened"
+    assert M.armed() is None  # disarmed only AFTER flattening cleanly
+
+    # If identity_bad ALSO fails alongside funds while positions are held, disarm immediately WITHOUT cancelling stops!
+    M.arm(M.arm_phrase(), now=NOW, check=green)
+    xs.remember(M.STATE, ran="2026-12-02T12:00:00", resting={"BTC": {"c": "0x1"}}, failed={}, error="")
+    se_calls.clear()
+    stops_cancelled.clear()
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {
+        "items": [
+            {"key": "funds", "ok": False, "label": "Account funded ($45 < $100)"},
+            {"key": "agent_approved", "ok": False, "label": "Agent revoked"},
+        ],
+        "account": {"equity": 45.0, "positions": {"BTC": 0.1}, "mode": "default", "unread": []},
+    })
+    res2 = M.one_pass(env=ENV_OK, exchange=SimpleNamespace())
+    assert res2["status"] == "disarmed" and se_calls == [] and stops_cancelled == []
+
+
+def test_carbon_r1_3_hx_cycle_and_watch_survive_malformed_fields_and_load_oserror(tmp_path, monkeypatch):
+    class FlattenVenue(Venue):
+        name = "test"
+        def __init__(self, mids_d):
+            self._mids = mids_d
+            self.pos = {"BTC": 1.0}
+            self.submitted = []
+        def tradable(self): return set(self._mids)
+        def mids(self): return dict(self._mids)
+        def account(self): return 1_000.0, dict(self.pos)
+        def submit(self, o):
+            self.submitted.append(o)
+            self.pos.pop(o.coin, None)
+            return Fill(o.coin, True, o.qty, o.mid)
+
+    targets = {"as_of": "2026-12-02", "binance_sleeve_perps": {"BTC": 0.5}, "hype_sleeve": {"spot_HYPE": 0.0}}
+
+    # 1. cycle() with not px + FLATTEN + _load raising PermissionError MUST still flatten
+    s1 = tmp_path / "s1"
+    s1.mkdir()
+    (s1 / "FLATTEN").write_text("now\n", encoding="utf-8")
+    monkeypatch.setattr(hx, "_load", lambda p: (_ for _ in ()).throw(PermissionError("locked")))
+    v1 = FlattenVenue({"BTC": 100.0})  # HYPE missing -> not px
+    rec1 = hx.cycle(v1, hx.PaperSpot(s1), targets, s1, NOW)
+    assert rec1["status"] == "flattened" and len(v1.submitted) == 1 and v1.submitted[0].reduce_only is True
+    monkeypatch.undo()
+
+    # 2. cycle() with malformed non-numeric day_start in risk.json + FLATTEN MUST not crash on OrderGate
+    s2 = tmp_path / "s2"
+    s2.mkdir()
+    (s2 / "FLATTEN").write_text("now\n", encoding="utf-8")
+    (s2 / "risk.json").write_text(json.dumps({"day": str(NOW.date()), "day_start": "corrupt", "peak": 1000.0}), encoding="utf-8")
+    v2 = FlattenVenue({"BTC": 100.0, "HYPE": 40.0})
+    rec2 = hx.cycle(v2, hx.PaperSpot(s2), targets, s2, NOW)
+    assert rec2["status"] == "flattened" and len(v2.submitted) == 1
+
+    # 3. watch() with malformed hedge_ref ("0", "bad", True) and spot held MUST not raise ZeroDivisionError/ValueError
+    for bad_ref in ("0", "bad", True, -5.0, float("nan")):
+        sw_dir = tmp_path / f"w_{abs(hash(str(bad_ref)))}"
+        sw_dir.mkdir(exist_ok=True)
+        (sw_dir / "risk.json").write_text(json.dumps({"peak": 1_000.0, "day": str(NOW.date()), "day_start": 1_000.0, "hedge_ref": bad_ref}), encoding="utf-8")
+        v_w = SimpleNamespace(mids=lambda: {"HYPE": 40.0}, account=lambda: (800.0, {}), refresh=lambda: None)
+        sp_w = SimpleNamespace(holding=lambda: 5.0, net_value=lambda px: 200.0)
+        why, px_out = hx.watch(v_w, sp_w, sw_dir, NOW)
+        assert why is None and px_out == 40.0
+
+
+def test_carbon_r1_4_transfer_delta_usd_token_filter_self_send_dex_and_missing_address():
+    me, peer = ADDR.lower(), "0x" + "b" * 40
+
+    # Non-USDC spot tokens with usdcValue MUST be ignored (None)
+    for kind in ("spotTransfer", "send"):
+        for tok in ("PURR:0xc1fb593aeffbeb02f85e0308e9956a90", "HYPE", "UBTC:0x1234"):
+            assert rg._transfer_delta_usd({"delta": {"type": kind, "token": tok, "amount": "9", "usdcValue": "400", "user": peer, "destination": me}}, me, True) is None
+
+    # USDC:0x... token format accepted with amount fallback
+    assert rg._transfer_delta_usd({"delta": {"type": "spotTransfer", "token": "USDC:0x6d1e7cde53ba9467b783cb7c530ce054", "amount": "125", "user": me, "destination": peer}}, me, True) == -125.0
+    assert rg._transfer_delta_usd({"delta": {"type": "send", "token": "USDC:0x6d1e7cde53ba9467b783cb7c530ce054", "amount": "125", "user": peer, "destination": me}}, me, True) == 125.0
+
+    # Self-send with sourceDex/destinationDex on non-unified vs unified
+    assert rg._transfer_delta_usd({"delta": {"type": "send", "token": "USDC", "amount": "200", "user": me, "destination": me.upper(), "sourceDex": "spot", "destinationDex": ""}}, me, False) == 200.0
+    assert rg._transfer_delta_usd({"delta": {"type": "send", "token": "USDC", "amount": "200", "user": me, "destination": me.upper(), "sourceDex": "", "destinationDex": "spot"}}, me, False) == -200.0
+    assert rg._transfer_delta_usd({"delta": {"type": "send", "token": "USDC", "amount": "200", "user": me, "destination": me.upper(), "sourceDex": "spot", "destinationDex": "xyz"}}, me, False) == 0.0
+    assert rg._transfer_delta_usd({"delta": {"type": "send", "token": "USDC", "amount": "200", "user": me, "destination": me.upper(), "sourceDex": "spot", "destinationDex": ""}}, me, True) == 0.0
+    assert rg._transfer_delta_usd({"delta": {"type": "send", "token": "USDC", "amount": "200", "user": me, "destination": me.upper()}}, me, False) == 0.0
+
+    # Addressed transfers with missing/empty address MUST return None (never unsigned amt)
+    for kind in ("spotTransfer", "internalTransfer", "subAccountTransfer", "send"):
+        assert rg._transfer_delta_usd({"delta": {"type": kind, "usdc": "50", "user": me, "destination": peer}}, None, True) is None
+        assert rg._transfer_delta_usd({"delta": {"type": kind, "usdc": "50", "user": me, "destination": peer}}, "", False) is None
+
+
+def test_carbon_r1_5_order_gate_reduces_rejects_bad_qty_bools_and_accepts_decimal(tmp_path):
+    g = og.OrderGate(tmp_path, NOW, 0.15, 10_000.0, 0.03)
+    g.spot_qty = 5.0
+
+    # qty <= 0, NaN, bool rejected
+    for bad_qty in (0.0, -1.0, float("nan"), float("inf"), True, False):
+        assert g._reduces(Order("HYPE", -1, bad_qty, False, 40.0, "c1"), {}) is False
+
+    # Decimal qty handled without TypeError
+    assert g._reduces(Order("HYPE", -1, Decimal("5.0"), False, 40.0, "c2"), {}) is True
+    assert g._reduces(Order("HYPE", -1, Decimal("5.5"), False, 40.0, "c3"), {}) is False
+
+    # bool spot_qty / pos / passed qty rejected
+    g.spot_qty = True
+    assert g._reduces(Order("HYPE", -1, 1.0, False, 40.0, "c4"), {}) is False
+    g.spot_qty = 5.0
+    assert g._reduces(Order("HYPE", -1, 1.0, False, 40.0, "c5"), {"HYPE": True}) is False
+    assert g._reduces(Order("HYPE", -1, 1.0, False, 40.0, "c6"), {}, passed=[Order("HYPE", -1, True, False, 40.0, "c0")]) is False
+
+
+def test_carbon_r1_6_utf16_launcher_by_weight_readiness_exec_retry_and_ratelimit_edge(tmp_path, monkeypatch):
+    # 1. UTF-16LE BOM run.ps1 template / placeholder detection vs filled
+    tpl = Path(__file__).resolve().parents[1] / "scripts" / "mainnet_run.ps1.template"
+    M.LAUNCHER.parent.mkdir(parents=True, exist_ok=True)
+    M.LAUNCHER.write_bytes(tpl.read_text(encoding="utf-8").encode("utf-16"))
+    ok, msg = M.key_in_place()
+    assert ok is False and "template" in msg and "0xYOUR_" not in msg
+
+    M.LAUNCHER.write_bytes(('$env:HL_MAINNET_ADDRESS = "0x' + 'a' * 40 + '"\n$env:HL_MAINNET_AGENT_KEY = "0x' + '9' * 64 + '"\n').encode("utf-16"))
+    ok2, msg2 = M.key_in_place()
+    assert ok2 is True and ("9" * 16) not in msg2
+
+    # 2. exch_stop_by_weight with invalid exch_stop_leg_loss fails closed in readiness/stops_line/arm
+    ready_cfg()
+    M.set_config({"exch_stops": True, "exch_stop_by_weight": True})
+    M._save(M.CONFIG, {**M.config(), "exch_stop_leg_loss": 0.05})  # outside [0.001, 0.01]
+    assert M.stops_line(M.config()).startswith("on, but")
+    r_items = {i["key"]: i for i in M.readiness(NOW, fake_post(), save=False)["items"]}
+    assert r_items["exch_stops"]["ok"] is False
+    with pytest.raises(ValueError, match="not ready"):
+        M.arm(M.arm_phrase(), now=NOW, check=lambda **_: {"items": [r_items["exch_stops"]]})
+
+    # 3. execution.py: failed forced refresh on slice k=2 does not strand next parent order k=0
+    class RecoveringVenue(Venue):
+        name = "test"
+        def __init__(self):
+            self.refreshes = 0
+            self.submitted = []
+        def tradable(self): return {"BTC", "ETH"}
+        def mids(self):
+            if self.refreshes == 2:
+                raise ConnectionError("transient mids outage")
+            return {"BTC": 100.0, "ETH": 50.0}
+        def refresh(self):
+            self.refreshes += 1
+        def account(self):
+            return 10_000.0, {}
+        def submit(self, o):
+            self.submitted.append(o)
+            return Fill(o.coin, True, o.qty, o.mid)
+
+    v_rec = RecoveringVenue()
+    ex_rec = Executioner(v_rec, band=0.0, min_notional=1.0, slice_usd=100.0, pause=lambda _: None, max_mid_age_s=60.0)
+    # BTC takes 3 slices (k=0 no refresh, k=1 refresh#1 OK -> refreshed_once=True, k=2 refresh#2 raises -> cur_mids={}),
+    # then ETH (k=0, age < 60s) MUST retry refresh#3 because (refreshed_once and not cur_mids) and succeed!
+    out_rec = ex_rec.execute(RiskDecision(True, {"BTC": 0.03, "ETH": 0.005}, cycle_id="c_rec"), 10_000.0, {}, {"BTC": 100.0, "ETH": 50.0})
+    assert [o.coin for o in v_rec.submitted] == ["BTC", "BTC", "ETH"]
+    assert v_rec.refreshes == 3 and out_rec["venue_skipped"] == 1
+
+    # 4. ratelimit.py: huge int OverflowError & max_wait=NaN never spin
+    monkeypatch.setattr(rl, "DIR", tmp_path)
+    monkeypatch.delenv("APEX_RATELIMIT", raising=False)
+    slept = []
+    assert rl.acquire(10 ** 400, priority="research", bucket="b_ovf", sleep=slept.append) is False
+    assert rl.acquire(10 ** 400, priority="trade", bucket="b_ovf", sleep=slept.append) is True
+    rl.charge(10 ** 400, bucket="b_ovf")
+    # Drain tokens below reserve, then verify max_wait=NaN returns False immediately without sleeping
+    assert rl.acquire(rl.CAPACITY, priority="trade", bucket="b_nan", sleep=slept.append) is True
+    assert rl.acquire(50.0, priority="research", bucket="b_nan", block=True, max_wait=float("nan"), sleep=slept.append) is False
+    assert slept == []
