@@ -17,15 +17,18 @@ INVARIANTS
   M2  SSRF: https only, port 443 only, no userinfo, no fragment, no IP literal (canonical or not), no local host name, and the host
       must be on MAINNET_HOST_ALLOWLIST or be an owner-added host that passed validate_owner_mainnet_host().
   M3  Every DNS answer must be a public address (no loopback / private / link-local / reserved / multicast / unspecified / site-local,
-      IPv4-mapped IPv6 unwrapped) before any connect. The TCP socket goes to the checked address and TLS is verified against the host
+      zone-scoped IPv6, IPv4-mapped IPv6 unwrapped) before any connect. The TCP socket goes to the checked address and TLS is verified against the host
       name (server_hostname = SNI): no DNS rebinding between check and connect. IPv4 answers are tried first and the next answer only
       while nothing has been written.
   M4  No proxy (trust_env is False: no environment proxy variable is ever read), no redirect (a 3xx comes back as its status from
       request(); get_json / post_json raise REDIRECT_REFUSED), bounded reply size, strict connect and read timeout.
-  M5  JSON is parsed with parse_float=Decimal: no float ever exists; NaN / Infinity and repeated keys are refused. Outgoing JSON refuses
-      floats.
-  M6  Errors carry a reason code and a scrubbed detail only (host, path without query, status, exception type name): never a query
-      string, header value, body or credential.
+  M5  JSON numbers become bounded Decimals (no float ever exists): a number token over MAX_NUMBER_CHARS, an exponent beyond
+      +-MAX_ABS_EXPONENT, NaN / Infinity and repeated keys are refused (so "1e999999999" can never expand); text and bytes are both
+      size-bounded. Outgoing JSON refuses floats and out-of-range Decimals. Header names are unique in any letter case and header
+      values are printable ASCII.
+  M6  Errors carry a reason code and a scrubbed detail only (host, status, exception type name): never a path (RPC providers put API
+      keys in it), query string, header value, body or credential.
+  M7  EVM chain ids are judged by allowlist (MAINNET_EVM_CHAIN_IDS), never by a testnet denylist.
 
 FAILURE MODES
   DNS failure or empty answer -> DNS_FAILED / DNS_EMPTY; private answer -> SSRF_DNS_PRIVATE_ADDRESS (nothing connected).
@@ -97,8 +100,14 @@ KNOWN_TESTNET_HOSTS = frozenset({
     "api-testnet.bybit.com", "api-demo.bybit.com", "clob-staging.polymarket.com",
 })
 _TESTNET_LABELS = frozenset({"test", "testnet", "sandbox", "demo", "staging", "stage", "devnet", "uat", "qa"})
-# Goerli, BSC testnet, HyperEVM testnet, Holesky, Fuji, Mumbai, Amoy, Base Sepolia, Arbitrum Sepolia, Hoodi, Sepolia, OP Sepolia.
+# EVM chains are judged by ALLOWLIST (review P2-1): Ethereum, Optimism, BNB Chain, Polygon PoS, Base, Arbitrum One, Avalanche C-Chain,
+# HyperEVM. Anything else (31337 / 1337 dev chains, 0, retired 3 / 4 / 42, every testnet) is refused.
+MAINNET_EVM_CHAIN_IDS = frozenset({1, 10, 56, 137, 8453, 42161, 43114, 999})
+# Known testnets, kept only to give the refusal a precise code: Goerli, BSC testnet, HyperEVM testnet, Holesky, Fuji, Mumbai, Amoy,
+# Base Sepolia, Arbitrum Sepolia, Hoodi, Sepolia, OP Sepolia.
 TESTNET_CHAIN_IDS = frozenset({5, 97, 998, 17000, 43113, 80001, 80002, 84532, 421614, 560048, 11155111, 11155420})
+MAX_NUMBER_CHARS = 64                         # a JSON number token longer than this is refused before Decimal sees it
+MAX_ABS_EXPONENT = 40                         # |Decimal.adjusted()| bound for every number read or written here
 PUBLIC_MEMPOOL_ALIASES = frozenset({"public_mempool", "public-mempool", "mempool", "public", "public_rpc"})
 _LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".intranet", ".corp")
 _HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
@@ -108,8 +117,9 @@ _FORBIDDEN_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "
 _SECRET_HEADER_RE = re.compile(r"(?i)(auth|token|secret|passphrase|passw|api-?key|apikey|signature|sign$|cookie|access-key|bearer"
                                r"|credential|session|x-mbx-apikey|ok-access|x-bapi|kalshi-access|poly)")
 _SECRET_TEXT_RE = re.compile(
-    r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{6,}|\b0x[0-9a-f]{64}\b|\bsk-[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
-    r"|(?:signature|apikey|api_key|api-key|access_token|token|secret|passphrase|password|sign)=[^&\s]+")
+    r"(?i)(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}|\b0x[0-9a-f]{64}\b|\bsk-[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.?[A-Za-z0-9_-]*"
+    r"|(?:client_secret|signature|apikey|api_key|api-key|access_token|token|secret|passphrase|password|sign)=[^&\s]+")
 
 
 class MainnetHttpError(RuntimeError):
@@ -181,6 +191,8 @@ def is_testnet_url(url: Any) -> bool:
 
 
 def _ip_is_public(ip: Any) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and getattr(ip, "scope_id", None) is not None:
+        return False                                 # a zone-scoped address ("fe80::1%eth0") names a local interface
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return bool(ip.is_global) and not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
@@ -250,7 +262,7 @@ def check_mainnet_url(url: Any, *, extra_hosts: Iterable[str] = ()) -> Tuple[Spl
         raise MainnetUrlRefused("SSRF_NONCANONICAL_IP_LITERAL", host)
     if host == "localhost" or host.endswith(_LOCAL_SUFFIXES) or "." not in host:
         raise MainnetUrlRefused("SSRF_LOCAL_HOSTNAME_REFUSED", host)
-    if host not in MAINNET_HOST_ALLOWLIST and host not in frozenset(extra_hosts):
+    if host not in MAINNET_HOST_ALLOWLIST and host not in owner_hosts(extra_hosts):
         raise MainnetUrlRefused("HOST_NOT_ON_MAINNET_ALLOWLIST", host)
     return parts, host
 
@@ -269,8 +281,34 @@ def _no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return out
 
 
+def _decimal_in_range(d: Decimal) -> bool:
+    """Finite, and either zero or within +-MAX_ABS_EXPONENT orders of magnitude (format(d, "f") stays small)."""
+    return d.is_finite() and (d.is_zero() or abs(d.adjusted()) <= MAX_ABS_EXPONENT)
+
+
+def _bounded_float(token: str) -> Decimal:
+    """parse_float for venue JSON: a bounded token, an exact Decimal, a bounded exponent. "1e999999999" (27 bytes that would
+    expand to a gigabyte of digits) and anything Decimal cannot hold are refused (review P0-5)."""
+    if len(token) > MAX_NUMBER_CHARS:
+        raise MainnetResponseError("RESPONSE_NUMBER_OUT_OF_RANGE")
+    try:
+        d = Decimal(token)
+    except (InvalidOperation, ValueError):
+        raise MainnetResponseError("RESPONSE_NUMBER_OUT_OF_RANGE") from None
+    if not _decimal_in_range(d):
+        raise MainnetResponseError("RESPONSE_NUMBER_OUT_OF_RANGE")
+    return d
+
+
+def _bounded_int(token: str) -> int:
+    if len(token) > MAX_NUMBER_CHARS:
+        raise MainnetResponseError("RESPONSE_NUMBER_OUT_OF_RANGE")
+    return int(token)
+
+
 def parse_json_strict(raw: Any) -> Any:
-    """A venue answer as JSON with every non-integer number a Decimal; NaN / Infinity and repeated keys refused."""
+    """A venue answer as JSON with every non-integer number a bounded Decimal; NaN / Infinity, repeated keys, number tokens over
+    MAX_NUMBER_CHARS and exponents beyond MAX_ABS_EXPONENT refused; bytes and text are both bounded by MAX_RESPONSE_BYTES."""
     if isinstance(raw, (bytes, bytearray)):
         if len(raw) > MAX_RESPONSE_BYTES:
             raise MainnetResponseError("REPLY_TOO_LARGE")
@@ -279,14 +317,17 @@ def parse_json_strict(raw: Any) -> Any:
         except UnicodeDecodeError:
             raise MainnetResponseError("RESPONSE_NOT_UTF8") from None
     elif isinstance(raw, str):
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise MainnetResponseError("REPLY_TOO_LARGE")
         text = raw
     else:
         raise MainnetResponseError("RESPONSE_NOT_TEXT")
     try:
-        return json.loads(text, parse_float=Decimal, parse_constant=_refuse_constant, object_pairs_hook=_no_duplicate_keys)
+        return json.loads(text, parse_float=_bounded_float, parse_int=_bounded_int, parse_constant=_refuse_constant,
+                          object_pairs_hook=_no_duplicate_keys)
     except MainnetHttpError:
         raise
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError, InvalidOperation):
         raise MainnetResponseError("RESPONSE_NOT_JSON") from None
 
 
@@ -301,6 +342,8 @@ def _json_safe(obj: Any, depth: int = 0) -> Any:
     if isinstance(obj, Decimal):
         if not obj.is_finite():
             raise MainnetHttpError("NON_FINITE_REFUSED")
+        if not _decimal_in_range(obj):               # bounded BEFORE format(): "1E+999999999" never expands
+            raise MainnetHttpError("NUMBER_OUT_OF_RANGE")
         return format(obj, "f")                      # plain digits, never "1E-8"
     if isinstance(obj, (list, tuple)):
         return [_json_safe(v, depth + 1) for v in obj]
@@ -414,19 +457,22 @@ class StrictMainnetHttpClient:
         return cls(code, scrub_text(detail, self._secrets + tuple(extra)))
 
     def _headers(self, headers: Optional[Mapping[str, Any]]) -> Tuple[Dict[str, str], Tuple[str, ...]]:
+        """Caller headers keyed by lower-case name (a name given twice in any letter case is refused), values printable ASCII."""
         out: Dict[str, str] = {}
         secrets: List[str] = []
         for k, v in dict(headers or {}).items():
             if not isinstance(k, str) or not _HEADER_NAME_RE.fullmatch(k):
                 raise MainnetHttpError("HEADER_NAME_INVALID")
-            if not isinstance(v, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+            if not isinstance(v, str) or any(ord(ch) < 32 or ord(ch) >= 127 for ch in v):
                 raise MainnetHttpError("HEADER_VALUE_INVALID", k)
             low = k.lower()
             if low in _FORBIDDEN_HEADERS or low.startswith("proxy-"):
                 raise MainnetHttpError("HEADER_FORBIDDEN", k)
+            if low in out:
+                raise MainnetHttpError("HEADER_DUPLICATE", k)
             if _SECRET_HEADER_RE.search(low):
                 secrets.append(v)
-            out[k] = v
+            out[low] = v
         return out, tuple(secrets)
 
     def _resolve(self, host: str) -> List[str]:
@@ -472,11 +518,11 @@ class StrictMainnetHttpClient:
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         except (AttributeError, ValueError):         # pragma: no cover - every supported Python has TLSVersion
             pass
-        send_headers.setdefault("Accept", "application/json")
-        send_headers.update({"Host": host, "Accept-Encoding": "identity", "Connection": "close",
-                             "User-Agent": "apex-mainnet-readonly/1"})
+        send_headers.setdefault("accept", "application/json")
+        send_headers.setdefault("user-agent", "apex-mainnet-readonly/1")
+        send_headers.update({"host": host, "accept-encoding": "identity", "connection": "close"})
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-        where = f"{host}{parts.path or '/'}"
+        where = host                                 # never the path: RPC providers put API keys in it (review P1-5)
         last_error = "none"
         for addr in addrs:
             conn = self._factory(host, addr, timeout=self.timeout_s, context=ctx)
@@ -523,7 +569,8 @@ class StrictMainnetHttpClient:
 
     def post_json(self, url: str, payload: Any, *, headers: Optional[Mapping[str, Any]] = None) -> Any:
         hdrs = dict(headers or {})
-        hdrs.setdefault("Content-Type", "application/json")
+        if not any(isinstance(k, str) and k.lower() == "content-type" for k in hdrs):
+            hdrs["Content-Type"] = "application/json"
         return self._json(self.request("POST", url, headers=hdrs, body=canonical_json(payload)))
 
 
@@ -599,11 +646,13 @@ def _dec(value: Any, name: str, *, positive: bool = False, allow_empty: bool = F
         return None
     if isinstance(value, bool) or not isinstance(value, (str, int, Decimal)):
         raise MainnetResponseError("SPEC_NUMBER_INVALID", name)
+    if isinstance(value, str) and len(value) > MAX_NUMBER_CHARS:
+        raise MainnetResponseError("SPEC_NUMBER_OUT_OF_RANGE", name)
     try:
         d = Decimal(value.strip()) if isinstance(value, str) else Decimal(value)
-    except InvalidOperation:
+    except (InvalidOperation, ValueError):
         raise MainnetResponseError("SPEC_NUMBER_INVALID", name) from None
-    if not d.is_finite() or (positive and d <= 0) or d < 0:
+    if not _decimal_in_range(d) or (positive and d <= 0) or d < 0:
         raise MainnetResponseError("SPEC_NUMBER_OUT_OF_RANGE", name)
     return d
 
@@ -614,7 +663,7 @@ def _ms(value: Any, name: str) -> int:
         raise MainnetResponseError("CLOCK_INVALID", name)
     if isinstance(value, int) and value > 0:
         return value
-    if isinstance(value, str) and value.isdigit() and 0 < len(value) <= 24:
+    if isinstance(value, str) and value.isascii() and value.isdigit() and 0 < len(value) <= 24:     # no "٣" digits
         return int(value)
     raise MainnetResponseError("CLOCK_INVALID", name)
 
@@ -902,6 +951,8 @@ class MainnetSpecProbe:
                     raise MainnetResponseError("POLYMARKET_FEE_RATE_MALFORMED")
                 specs["polymarket"][tid] = {"tick_size": tick, "tick_supported_by_transport": tick in POLY_TICK_SIZES,
                                             "neg_risk": neg, "fee_rate_bps": fee}
+                if tick not in POLY_TICK_SIZES:                       # the transport could not price this market: fail closed
+                    errors.append(f"POLYMARKET_TICK_NOT_SUPPORTED_BY_TRANSPORT:{tid[:12]}")
             except Exception as exc:
                 errors.append(_code(f"POLYMARKET:{tid[:12]}", exc))
         try:
@@ -949,6 +1000,8 @@ class MainnetSpecProbe:
                     chain_id = int(raw, 16)
                     if chain_id in TESTNET_CHAIN_IDS:
                         raise TestnetRejectedError("TESTNET_CHAIN_ID_REFUSED", str(chain_id))
+                    if chain_id not in MAINNET_EVM_CHAIN_IDS:
+                        raise TestnetRejectedError("CHAIN_ID_NOT_ON_MAINNET_ALLOWLIST", str(chain_id))
                     specs[host] = {"kind": "owner_rpc", "live": True, "chain_id": chain_id}
             except Exception as exc:
                 errors.append(_code(f"RELAY:{host}", exc))
@@ -965,13 +1018,14 @@ class MainnetSpecProbe:
             except Exception as exc:                                   # pragma: no cover - every probe catches its own errors
                 venues[name] = _venue_result(name, {}, None, [_code("PROBE_CRASHED", exc)], ())
         ok = all(v.ok for v in venues.values())
-        digest = _sha256({k: v.sha256 for k, v in venues.items()})
+        digest = _sha256({"module": MODULE_ID, "ok": ok, "network_allowed": self.network_allowed,
+                          "venues": {k: v.sha256 for k, v in venues.items()}})
         return MainnetProbeReport(venues, ok, self.network_allowed, digest)
 
 
 __all__ = [
     "LIVE_ORDER_CAPABLE", "STRICT_MAINNET_ONLY", "TESTNET_ALLOWED", "MAINNET_HOSTS", "MAINNET_HOST_ALLOWLIST", "TESTNET_MARKERS",
-    "KNOWN_TESTNET_HOSTS", "TESTNET_CHAIN_IDS", "MainnetHttpError", "MainnetNetworkBlocked", "TestnetRejectedError",
+    "KNOWN_TESTNET_HOSTS", "TESTNET_CHAIN_IDS", "MAINNET_EVM_CHAIN_IDS", "MainnetHttpError", "MainnetNetworkBlocked", "TestnetRejectedError",
     "MainnetUrlRefused", "MainnetResponseError", "scrub_text", "testnet_marker", "is_testnet_url", "validate_owner_mainnet_host",
     "check_mainnet_url", "parse_json_strict", "canonical_json", "HttpResult", "StrictMainnetHttpClient", "VENUE_GROUPS",
     "VenueProbeResult", "MainnetProbeReport", "MainnetSpecProbe",

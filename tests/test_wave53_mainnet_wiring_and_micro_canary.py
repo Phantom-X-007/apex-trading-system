@@ -16,6 +16,7 @@ import os
 import pickle
 import socket
 import ssl
+import stat
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -117,12 +118,16 @@ HL_FILLED = hl_ok({"filled": {"totalSz": "0.08", "avgPx": "250", "oid": 7}})
 
 class FakeHL:
     def __init__(self, answers=()):
-        self.answers, self.posts = list(answers), []
+        self.answers, self.posts, self.cancels = list(answers), [], []
 
     def __call__(self, url, headers, body):
         u = urlsplit(url)
         assert u.hostname == "api.hyperliquid.xyz" and u.path == "/exchange"
-        self.posts.append(json.loads(body, parse_float=D))
+        doc = json.loads(body, parse_float=D)
+        if doc["action"].get("type") != "order":                         # cancelByCloid from flatten
+            self.cancels.append(doc["action"])
+            return 200, json.dumps({"status": "ok", "response": {"type": "cancel", "data": {"statuses": ["success"]}}})
+        self.posts.append(doc)
         ans = self.answers.pop(0) if self.answers else HL_FILLED
         if isinstance(ans, Exception):
             raise ans
@@ -167,6 +172,7 @@ BIN_SPOT = [C.CexInstrument("binance", "BTCUSDT", "spot", D("0.01"), D("0.00001"
 
 def bin_fake():
     return FakeCex({("GET", "/api/v3/time"): {"serverTime": NOW_MS},
+                    ("DELETE", "/api/v3/order"): (400, {"code": -2011, "msg": "Unknown order sent."}),
                     ("POST", "/api/v3/order"): lambda c: {"status": "FILLED", "executedQty": c.params["quantity"],
                                                           "clientOrderId": c.params["newClientOrderId"]}})
 
@@ -188,6 +194,8 @@ class DeribitVenue:
         if method == "public/auth":
             return 200, T.dumps_exact({"jsonrpc": "2.0", "id": rid, "result": {"access_token": DRB_TOKEN, "expires_in": 900}})
         assert req.headers["Authorization"] == "Bearer " + DRB_TOKEN
+        if method == "private/cancel_by_label":
+            return 200, T.dumps_exact({"jsonrpc": "2.0", "id": rid, "result": 0})
         assert method in ("private/buy", "private/sell")
         order = {"order_id": f"BTC-{len(self.orders) + 1}", "label": params["label"], "instrument_name": params["instrument_name"],
                  "direction": "buy" if method == "private/buy" else "sell", "order_state": "open", "amount": params["amount"],
@@ -243,6 +251,12 @@ class KalshiVenue:
         if self.fail:
             self.fail -= 1
             raise TimeoutError("timed out talking to the venue")
+        if req.method == "GET":
+            return 200, json.dumps({"orders": self.orders, "cursor": ""})
+        if req.method == "DELETE":
+            mine = next(o for o in self.orders if o["order_id"] == req.path.rsplit("/", 1)[1])
+            mine["status"] = "canceled"
+            return 200, json.dumps({"order": mine})
         assert req.method == "POST"
         b = json.loads(req.body.decode("utf-8"))
         if any(o["client_order_id"] == b["client_order_id"] for o in self.orders):
@@ -321,7 +335,7 @@ def jito_builder(t):
 
 def wire(tmp_path, env, *, mode=W.MODE_LIVE_MAINNET_CANARY, unwind=True, policy=None, caps=None, hl_answers=(), ks_fail=0,
          hl_qty=D("0.08"), drb_price=D("0.0022"), mt5_trade_mode="REAL", mt5_estimator=mt5_risk_to_stop_usd, drb_estimator=True,
-         hl_flip=False, rails=F.VENUE_RAILS, unwind_override=None):
+         hl_flip=False, rails=F.VENUE_RAILS, unwind_override=None, defi_notional=D("20"), mev_notional=D("1")):
     fx = SimpleNamespace(env=env, unwind_calls=[])
     fx.hl = FakeHL(hl_answers)
     fx.hl_t = H.HLUniversalTransport(HL_MARKETS, user_address=ADDR, sign_action=hl_signer, http_post=fx.hl, allow_network=True, env=env,
@@ -364,8 +378,9 @@ def wire(tmp_path, env, *, mode=W.MODE_LIVE_MAINNET_CANARY, unwind=True, policy=
                            unwind_orders=unwinder(DRB)),
         MT5: W.RailBinding(MT5, fx.mt5_t, mt5_builder, payload_notional_usd=mt5_estimator, unwind_orders=unwinder(MT5)),
         PRED: W.RailBinding(PRED, fx.ks_t, ks_builder, unwind_orders=unwinder(PRED)),
-        DEFI: W.RailBinding(DEFI, fx.evm_t, evm_builder(fx.evm_t), payload_notional_usd=lambda bid: D("20"), unwind_orders=unwinder(DEFI)),
-        MEV: W.RailBinding(MEV, fx.jito_t, jito_builder(fx.jito_t), payload_notional_usd=lambda bid: D("0")),
+        DEFI: W.RailBinding(DEFI, fx.evm_t, evm_builder(fx.evm_t), payload_notional_usd=lambda bid: defi_notional,
+                            unwind_orders=unwinder(DEFI)),
+        MEV: W.RailBinding(MEV, fx.jito_t, jito_builder(fx.jito_t), payload_notional_usd=lambda bid: mev_notional),
     }
     fx.rt = W.MainnetFleetRuntime(tmp_path / "state", mode=mode, bindings=[bindings[r] for r in rails], canary_policy=policy,
                                   owner_caps_usd=caps, env=env, clock=CLOCK, extra_mainnet_hosts=OWNER_HOSTS)
@@ -609,7 +624,7 @@ def test_canary_unconfirmed_send_is_capital_at_risk_halts_unwinds_and_is_never_r
     assert rep["live_capital_at_risk_usd"] == "20" and fx.rt.handlers[PRED].halted
     assert [(o["action"], o["reduce_only"]) for o in fx.ks.orders] == [("sell", True)]   # the unwind went after the timeout
     again = fx.rt.run_cycle([intent(PRED)])["decisions"][0]
-    assert again["status"] == "BLOCKED" and len(fx.ks.requests) == 2
+    assert again["status"] == "BLOCKED" and [m for m, _p in fx.ks.requests].count("POST") == 2
 
 
 # ===================================================================================================== reductions, HALT, FLATTEN
@@ -667,7 +682,8 @@ def test_emergency_global_halt_fans_out_halt_and_flatten_to_all_seven_rails(tmp_
     assert mt5_unwind["rail_outcome"] == "VENUE_ACCEPTED" and mt5_unwind["path"] == "FLATTEN" and mt5_unwind["reduce_only"] is True
     cmd = T.parse_json_exact((fx.bridge / "inbox" / f"{mt5_unwind['venue_cloid']}.json").read_bytes())
     assert cmd["position_ticket"] == 777 and cmd["reduce_only"] is True and cmd["side"] == "SELL"
-    assert fx.evm.methods().count("eth_sendBundle") == 2 and fx.evm_t.halted and fx.jito_t.halted
+    assert fx.evm.methods().count("eth_sendBundle") == 2 and "eth_cancelBundle" in fx.evm.methods()
+    assert not fx.evm_t.halted and fx.jito_t.halted                     # a position rail's relay stays usable for reductions
     assert fx.hl_t.owner_armed is False and fx.bin_t.owner_armed is False
     blocked = fx.rt.run_cycle(one_per_rail(1))
     assert all(d["status"] == "BLOCKED" for d in blocked["decisions"]) and blocked["live_capital_at_risk_usd"] == "0"
@@ -684,7 +700,7 @@ def test_emergency_halt_without_unwinders_still_halts_everything_and_says_so(tmp
 
 
 # ===================================================================================================== zero testnet
-def test_testnet_transports_are_refused_for_every_venue(tmp_path):
+def test_non_mainnet_transports_are_refused_for_every_venue(tmp_path):
     env = live_env()
 
     def runtime(rail, transport, mode=W.MODE_PAPER_SHADOW, builder=lambda o: {}):
@@ -744,15 +760,15 @@ def test_testnet_transports_are_refused_for_every_venue(tmp_path):
         W.MainnetFleetRuntime(tmp_path / "x", mode="TESTNET")
 
 
-def test_mt5_demo_and_contest_accounts_are_refused_in_live_and_real_is_required(tmp_path):
-    demo = wire(tmp_path / "demo", live_env(), mt5_trade_mode="DEMO", rails=(MT5,))
+def test_mt5_practice_and_contest_accounts_refused_in_live_real_required(tmp_path):
+    demo = wire(tmp_path / "practice", live_env(), mt5_trade_mode="DEMO", rails=(MT5,))
     d = demo.rt.run_cycle([intent(MT5)])["decisions"][0]
     assert "MT5_DEMO_ACCOUNT_REFUSED_IN_LIVE" in d["live_block_reasons"] and not (demo.bridge / "inbox").exists()
     contest = wire(tmp_path / "contest", live_env(), mt5_trade_mode="CONTEST", rails=(MT5,))
     assert "MT5_CONTEST_ACCOUNT_REFUSED" in contest.rt.run_cycle([intent(MT5)])["decisions"][0]["live_block_reasons"]
     real = wire(tmp_path / "real", live_env(), rails=(MT5,))
     assert real.rt.run_cycle([intent(MT5)])["decisions"][0]["rail_outcome"] == "VENUE_ACCEPTED"
-    loose = T.Mt5BridgeTransport(bridge_dir=tmp_path / "loose", allow_network=True)              # require_real_account False
+    loose = T.Mt5BridgeTransport(bridge_dir=tmp_path / "loose", allow_network=True, require_real_account=False)
     for mode in W.LIVE_MODES:
         with pytest.raises(W.MainnetWiringError) as e:
             W.MainnetFleetRuntime(tmp_path / "loose-state", mode=mode, bindings=[W.RailBinding(MT5, loose, mt5_builder)])
@@ -765,7 +781,7 @@ def test_mt5_transport_real_money_unlocked_but_disarmed_by_default(tmp_path):
     bridge = tmp_path / "bridge"
     write_heartbeat(bridge, "REAL")
     plain = T.Mt5BridgeTransport(bridge_dir=bridge)
-    assert plain.require_demo_account is False and plain.require_real_account is False and plain.allow_network is False
+    assert plain.require_demo_account is False and plain.require_real_account is True and plain.allow_network is False
     assert plain.send(mt5_builder({"side": "BUY", "reduce_only": False, "venue_cloid": "apx" + "1" * 21}))["status"] == "NETWORK_NOT_ALLOWED"
     unarmed = T.Mt5BridgeTransport(bridge_dir=bridge, allow_network=True, env={}, clock_ms=lambda: NOW_MS, require_real_account=True)
     assert unarmed.send(mt5_builder({"side": "BUY", "reduce_only": False, "venue_cloid": "apx" + "2" * 21}))["status"] == "TRANSPORT_DISARMED"
@@ -785,7 +801,7 @@ def test_mt5_transport_real_money_unlocked_but_disarmed_by_default(tmp_path):
         T.Mt5BridgeTransport(require_real_account="yes")
 
 
-def test_launcher_refuses_testnet_intents_state_dirs_and_handlers(tmp_path):
+def test_launcher_refuses_non_mainnet_intents_state_dirs_and_handlers(tmp_path):
     for kw in ({"symbol": "BTC-TESTNET"}, {"strategy_id": "sepolia-arb"}, {"intent_id": "devnet-1"}):
         base = dict(intent_id="i1", rail_id=HL, strategy_id="s1", symbol="BTC", side="BUY", notional_usd="10", proof_gate_passed=True)
         base.update(kw)
@@ -945,7 +961,7 @@ def test_connection_is_pinned_ipv4_first_without_retry_after_write():
     assert res.status == 200 and res.pinned_ip == "8.8.8.8" and res.host == "fapi.binance.com"
     method, target, body, headers = conns.requests[0]
     assert (method, target, body) == ("GET", "/fapi/v1/time?x=1", None)
-    assert headers["Host"] == "fapi.binance.com" and headers["Accept-Encoding"] == "identity" and headers["Connection"] == "close"
+    assert headers["host"] == "fapi.binance.com" and headers["accept-encoding"] == "identity" and headers["connection"] == "close"
     broken = ConnLog(fail_request=ConnectionResetError("reset"))
     c2 = P.StrictMainnetHttpClient(allow_network=True, resolver=resolver("1.1.1.1", "8.8.8.8"), connection_factory=broken)
     with pytest.raises(P.MainnetResponseError) as e:
@@ -1242,3 +1258,327 @@ def test_transport_testnet_markers_match_the_probe_list():
     for marker in P.TESTNET_MARKERS:
         assert P.testnet_marker(f"https://x.{marker}example.com") == marker or P.testnet_marker(f"https://x.{marker}example.com")
     assert P.testnet_marker("https://api.hyperliquid.xyz/info") is None and not P.is_testnet_url("https://www.deribit.com/api/v2")
+
+
+# ===================================================================================================== review of 67dee5f0 (5 P0, 6 P1, 3 P2)
+# Every test below fails on 67dee5f0 and passes on the fix: each pins one finding of the external security review of PR #466.
+class _Rail:
+    endpoints = ()
+
+    def submit(self, order):
+        return {}
+
+    def halt(self, reason):
+        pass
+
+    def flatten(self, reason):
+        pass
+
+
+def _evm(env=None, poster=None, allow_network=False, **kw):
+    params = dict(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=EVM_RPC, sender_address=ADDR, min_gas_balance_wei=10 ** 17,
+                  balance_rpc_allowed_hosts=[EVM_RPC_HOST], auth_signer=lambda body: FB_SIG, env={} if env is None else env,
+                  allow_network=allow_network, poster=poster)
+    params.update(kw)
+    return R.EvmPrivateRelayTransport(**params)
+
+
+def test_review_p0_1_canary_budget_and_rail_halt_survive_a_restart(tmp_path):
+    policy = W.MicroCanaryPolicy(max_order_notional_usd=D("25"), max_session_notional_usd=D("40"), max_orders_per_rail=2)
+    env = live_env()
+    first = wire(tmp_path, env, policy=policy, rails=(HL,))
+    assert [d["rail_outcome"] for d in first.rt.run_cycle([intent(HL, 0), intent(HL, 1)])["decisions"]] == ["VENUE_ACCEPTED"] * 2
+    restarted = wire(tmp_path, env, policy=policy, rails=(HL,))         # a new process on the same state_dir
+    d = restarted.rt.run_cycle([intent(HL, 2, notional="1")])["decisions"][0]
+    assert {"CANARY_ORDER_COUNT_EXCEEDED", "CANARY_SESSION_CAP_EXCEEDED"} <= set(d["live_block_reasons"]) and restarted.hl.posts == []
+    assert restarted.rt.handlers[HL].orders_sent == 2
+    doc = json.loads((tmp_path / "state" / "mainnet_canary" / f"{HL}.json").read_text(encoding="ascii"))
+    assert doc["schema"] == W.CANARY_STATE_SCHEMA and doc["orders_sent"] == 2 and D(doc["session_notional_usd"]) == D("40")
+    rejected = hl_ok({"error": "Order could not immediately match against any resting orders."})
+    other = tmp_path / "halt"
+    crashed = wire(other, live_env(), hl_answers=[rejected], rails=(HL,))
+    crashed.rt.run_cycle([intent(HL, 0)])
+    marker = other / "state" / f"RAIL_HALT_{HL}"
+    assert "VENUE_REJECTED" in json.loads(marker.read_text(encoding="ascii"))["reason"]
+    again = wire(other, live_env(), rails=(HL,))
+    h = again.rt.handlers[HL]
+    assert h.halted and h.halt_reason.startswith("PERSISTED:AUTO_HALT_FIRST_MISMATCH")
+    d = again.rt.run_cycle([intent(HL, 5)])["decisions"][0]
+    assert d["live_block_reasons"][0].startswith("RAIL_HALTED:PERSISTED") and again.hl.posts == []
+    red = again.rt.run_cycle([intent(HL, 6, side="SELL", reduce_only=True)])["decisions"][0]
+    assert red["rail_outcome"] == "VENUE_ACCEPTED"                           # a persisted halt still lets reductions out
+
+
+def test_review_p0_1_untrustworthy_canary_state_or_halt_marker_fails_closed(tmp_path, monkeypatch):
+    fx = wire(tmp_path, live_env(), rails=(HL, CEX, PRED))
+    base = tmp_path / "state"
+    (base / "mainnet_canary").mkdir(parents=True, exist_ok=True)
+    (base / "mainnet_canary" / f"{HL}.json").write_text('{"orders_sent": 0.0}', encoding="ascii")
+    (base / f"RAIL_HALT_{CEX}").mkdir()                         # a folder where the marker file goes
+    linked = base / "mainnet_canary" / f"{PRED}.json"
+    linked.write_text("{}", encoding="ascii")
+    real_lstat = F._os_lstat
+
+    def fake_lstat(path):                                                 # a symlink without needing OS privileges
+        if os.path.abspath(path) == os.path.abspath(linked):
+            return os.stat_result((stat.S_IFLNK | 0o777,) + (0,) * 9)
+        return real_lstat(path)
+
+    monkeypatch.setattr(F, "_os_lstat", fake_lstat)
+    rows = {d["rail_id"]: d for d in fx.rt.run_cycle([intent(HL), intent(CEX), intent(PRED)])["decisions"]}
+    assert rows[HL]["live_block_reasons"] == ["CANARY_STATE_UNAVAILABLE:CANARY_STATE_MALFORMED"]
+    assert rows[CEX]["live_block_reasons"][0] == "RAIL_HALTED:FAIL_CLOSED:RAIL_HALT_MARKER_NON_REGULAR_FLAG"
+    assert rows[PRED]["live_block_reasons"] == ["CANARY_STATE_UNAVAILABLE:STATE_FILE_SYMLINK_FORBIDDEN"]
+    assert fx.hl.posts == [] and fx.cex.to("/api/v3/order", "POST") == [] and fx.ks.orders == []
+
+
+def test_review_p0_2_flatten_remote_cancels_sent_bundles_and_unwinds_after_disarm(tmp_path):
+    env = live_env()
+    fx = wire(tmp_path, env, rails=(DEFI,))
+    assert fx.rt.run_cycle([intent(DEFI)])["decisions"][0]["rail_outcome"] == "VENUE_ACCEPTED"
+    del env["APEX_EVM_PRIVATE_RELAY_LIVE_ARMED"]                          # the relay is disarmed before the emergency
+    rep = fx.rt.emergency_global_halt("drill")
+    assert rep["rails"][DEFI] == {"halt": "DISPATCHED", "flatten": "DISPATCHED"}
+    flat = fx.rt.handlers[DEFI].last_flatten
+    assert flat["cancelled_bundles"][0]["code"] == "CANCELLED_LOCAL_AND_REMOTE"
+    assert fx.evm.methods() == ["eth_callBundle", "eth_getBalance", "eth_sendBundle", "eth_cancelBundle",
+                                "eth_callBundle", "eth_getBalance", "eth_sendBundle"]
+    assert flat["unwind"][0]["rail_outcome"] == "VENUE_ACCEPTED" and not fx.evm_t.halted
+    retry = fx.rt.handlers[DEFI].flatten("retry")                         # never locked out: a second flatten still unwinds
+    assert retry["unwind"][0]["rail_outcome"] == "VENUE_ACCEPTED"
+
+
+def test_review_p0_2_relay_risk_reduction_needs_only_allow_network():
+    relay = FakeRelay(EVM_OK)
+    t = _evm(env={}, poster=relay, allow_network=True)                    # disarmed
+    t.halt("drill")
+    opening = t.build_bundle(["0x02" + "ab" * 100], target_block=100, min_timestamp=0, max_timestamp=60)
+    assert t.simulate(opening.bundle_id).code == "HALTED" and relay.calls == []
+    unwind = t.build_bundle(["0x02" + "cd" * 100], target_block=101, min_timestamp=0, max_timestamp=60)
+    assert t.simulate(unwind.bundle_id, risk_reducing=True).status == "SIMULATED_OK"
+    assert t.send(unwind.bundle_id, risk_reducing=True).status == "SENT"
+    assert t.cancel(unwind.bundle_id, "drill").code == "CANCELLED_LOCAL_AND_REMOTE"      # remote cancel without arming
+    assert relay.methods() == ["eth_callBundle", "eth_getBalance", "eth_sendBundle", "eth_cancelBundle"]
+    offline = _evm(env={}, poster=FakeRelay(EVM_OK), allow_network=False)
+    b = offline.build_bundle(["0x02" + "ef" * 100], target_block=102, min_timestamp=0, max_timestamp=60)
+    assert offline.simulate(b.bundle_id, risk_reducing=True).code == "NETWORK_NOT_ALLOWED"
+    with pytest.raises(R.TransportBlocked):
+        t.simulate(unwind.bundle_id, risk_reducing="yes")
+
+
+@pytest.mark.parametrize("cls,url", [
+    (T.KalshiRestTransport, "https://evil.example"), (T.KalshiRestTransport, "https://api.elections.kalshi.com:8443"),
+    (T.KalshiRestTransport, "https://api.elections.kalshi.com@evil.example"), (T.KalshiRestTransport, "https://uat.kalshi.com"),
+    (T.DeribitV2SignedTransport, "https://www.deribit.com.evil.example/api/v2"), (T.DeribitV2SignedTransport, "https://qa.deribit.com/api/v2"),
+    (T.DeribitV2SignedTransport, "https://1.2.3.4/api/v2"), (T.DeribitV2SignedTransport, "https://www.deribit.com/api/v2?x=1"),
+    (T.PolymarketClobTransport, "https://stage.polymarket.com"), (T.PolymarketClobTransport, "https://clob.polymarket.com#frag"),
+    (T.PolymarketClobTransport, "https://clob.polymarket.comé"),
+])
+def test_review_p0_3_url_tricks_never_reach_a_testnet_or_a_foreign_host(cls, url):
+    with pytest.raises(T.TransportInputError):
+        cls(base_url=url)
+
+
+def test_review_p0_3_launcher_matches_testnet_words_in_paths_and_parses_endpoints(tmp_path):
+    for sub in ("state-testnet-01", "Demo_Fleet", "sandbox.v2", "STAGING"):
+        with pytest.raises(ValueError):
+            F.UniversalFleetLauncher(tmp_path / sub)
+    fl = F.UniversalFleetLauncher(tmp_path / "mainnet_fleet")
+    for eps in (("https://user@test.deribit.com/api/v2",), ("https://qa.kalshi.com",), ("https://UAT.binance.com",), ("not a url ::",),
+                ("https://api.hyperliquid.xyz:bad",)):
+        h = _Rail()
+        h.endpoints = eps
+        with pytest.raises(ValueError):
+            fl.register_rail(HL, h)
+    ok = _Rail()
+    ok.endpoints = ("https://api.hyperliquid.xyz",)
+    fl.register_rail(HL, ok)
+
+
+def test_review_p0_4_non_usd_quotes_need_an_owner_usd_estimator_and_zero_is_refused(tmp_path):
+    env = live_env()
+    fake = FakeCex({("GET", "/api/v3/time"): {"serverTime": NOW_MS},
+                    ("POST", "/api/v3/order"): lambda c: {"status": "FILLED", "executedQty": c.params["quantity"]}})
+    eth_btc = C.BinanceSignedTransport([C.CexInstrument("binance", "ETHBTC", "spot", D("0.00001"), D("0.0001"), D("0.0001"), D("0.0001"))],
+                                       creds=C.CexCredentials("binance", CEX_KEY, CEX_SECRET), http_request=fake, allow_network=True,
+                                       env=env, clock_ms=lambda: NOW_MS, sleep_ms=lambda ms: None)
+
+    def build(o):                                                         # 0.5 ETH at 0.03 BTC: "0.015" is BTC, not dollars
+        return {"kind": "order", "venue": "binance", "symbol": "ETHBTC", "market_type": "spot", "side": "buy", "qty": D("0.5"),
+                "price": D("0.03"), "cloid": o["venue_cloid"], "reduce_only": False, "tif": "Ioc"}
+
+    rt = W.MainnetFleetRuntime(tmp_path / "state", mode=W.MODE_LIVE_MAINNET_CANARY, env=env, clock=CLOCK,
+                               bindings=[W.RailBinding(CEX, C.CexRoutingTransport([eth_btc]), build)])
+    d = rt.run_cycle([intent(CEX)])["decisions"][0]
+    assert d["status"] == "BLOCKED" and d["rail_detail"] == ["PAYLOAD_NOTIONAL_UNVERIFIABLE"] and fake.to("/api/v3/order", "POST") == []
+    zero = wire(tmp_path / "zero", live_env(), rails=(DEFI,), defi_notional=D("0"))
+    d = zero.rt.run_cycle([intent(DEFI)])["decisions"][0]
+    assert d["rail_detail"] == ["PAYLOAD_NOTIONAL_UNREADABLE:PAYLOAD_NOTIONAL_NOT_POSITIVE_DECIMAL"] and zero.evm.calls == []
+    ans = zero.rt.handlers[DEFI].submit({**W._order_of(intent(DEFI, 9)), "notional_usd": D("0")})
+    assert ans["sent"] is False and ans["detail"] == ["OPENING_NOTIONAL_NOT_POSITIVE"] and zero.evm.calls == []
+
+
+def test_review_p0_5_number_bombs_and_unbounded_decimals_are_refused(monkeypatch):
+    for text in ('{"a": 1e999999999}', '{"a": 1e999999999999999999999}', '{"a": 1e-41}', '{"a": 1' + "0" * 70 + "}",
+                 '{"a": 1.' + "5" * 70 + "}"):
+        with pytest.raises(P.MainnetResponseError) as e:
+            P.parse_json_strict(text)
+        assert e.value.code == "RESPONSE_NUMBER_OUT_OF_RANGE", text[:24]
+    assert P.parse_json_strict('{"a": 1e40, "b": 12345678901234567890}') == {"a": D("1E+40"), "b": 12345678901234567890}
+    for bad in ("1E+60", "9" * 100, "1e999999999999999999999"):
+        with pytest.raises(P.MainnetResponseError):
+            P._dec(bad, "tickSize")
+    with pytest.raises(P.MainnetHttpError) as e:
+        P.canonical_json({"px": D("1E+60")})
+    assert e.value.code == "NUMBER_OUT_OF_RANGE"
+    monkeypatch.setattr(P, "MAX_RESPONSE_BYTES", 16)
+    with pytest.raises(P.MainnetResponseError) as e:
+        P.parse_json_strict('{"a": "' + "x" * 32 + '"}')                 # text is bounded like bytes
+    assert e.value.code == "REPLY_TOO_LARGE"
+
+
+def test_review_p1_1_dead_orders_that_filled_and_part_filled_opens_are_partial(tmp_path):
+    fx = wire(tmp_path, live_env(), rails=(CEX,))
+    fx.cex.routes[("POST", "/api/v3/order")] = lambda c: {"status": "EXPIRED", "executedQty": "0.00012"}
+    rep = fx.rt.run_cycle([intent(CEX)])                                  # an IOC that EXPIRED after a part fill is capital at risk
+    assert rep["decisions"][0]["rail_outcome"] == "PARTIAL_FILL_ANOMALY" and rep["live_capital_at_risk_usd"] == "20"
+    assert fx.rt.handlers[CEX].halted
+    cls = W._classify_ack
+    assert cls({"status": "expired", "filled_qty": "0.00012"}, W.STYLE_SUBMIT, D("0.0002"))[0] == "PARTIAL_FILL_ANOMALY"
+    assert cls({"accepted": True, "status": "canceled", "filled_amount": D("1")}, W.STYLE_SEND, D("10"))[0] == "PARTIAL_FILL_ANOMALY"
+    assert cls({"accepted": True, "status": "open", "filled_amount": D("0.05")}, W.STYLE_SEND, D("0.1"))[0] == "PARTIAL_FILL_ANOMALY"
+    assert cls({"status": "filled", "filled_qty": "2"}, W.STYLE_SUBMIT, D("1"))[0] == "PARTIAL_FILL_ANOMALY"        # an over-fill
+    assert cls({"status": "resting", "filled_qty": None}, W.STYLE_SUBMIT, D("1"))[0] == "VENUE_ACCEPTED"
+    assert cls({"status": "rejected", "filled_qty": "0"}, W.STYLE_SUBMIT, D("1"))[0] == "VENUE_REJECTED"
+    assert cls({"status": "open", "filled_qty": 0.5}, W.STYLE_SUBMIT, D("1"))[0] == "SEND_UNCONFIRMED"              # a float fill
+
+
+def test_review_p1_2_a_reduction_mismatch_halts_without_reflattening_and_keeps_the_first_reason(tmp_path):
+    fx = wire(tmp_path, live_env(), hl_answers=[TimeoutError("venue timeout")], rails=(HL,))
+    d = fx.rt.run_cycle([intent(HL, 0, side="SELL", reduce_only=True)])["decisions"][0]
+    assert d["path"] == "REDUCE_ONLY" and d["rail_outcome"] == "SEND_UNCONFIRMED"
+    h = fx.rt.handlers[HL]
+    assert h.halted and fx.unwind_calls == [] and h.last_flatten is None
+    first = h.halt_reason
+    h.halt("a later, different reason")
+    assert h.halt_reason == first
+    assert json.loads((tmp_path / "state" / f"RAIL_HALT_{HL}").read_text(encoding="ascii"))["reason"] == first
+
+
+def test_review_p1_2_flatten_cancels_tracked_openings_before_the_unwind(tmp_path):
+    fx = wire(tmp_path, live_env(), rails=(HL, DRB, PRED))
+    assert all(d["rail_outcome"] == "VENUE_ACCEPTED" for d in fx.rt.run_cycle([intent(HL), intent(DRB), intent(PRED)])["decisions"])
+    fx.rt.emergency_global_halt("drill")
+    m = fx.drb.methods
+    assert "private/cancel_by_label" in m and max(i for i, x in enumerate(m) if x == "private/cancel_by_label") < m.index("private/sell")
+    assert fx.ks.orders[0]["status"] == "canceled" and fx.ks.orders[-1]["action"] == "sell"
+    assert [c["type"] for c in fx.hl.cancels] == ["cancelByCloid"] and fx.hl.orders()[-1]["r"] is True
+    assert fx.rt.handlers[DRB].last_flatten["cancelled_orders"][0]["status"] == "cancel_requested"
+
+
+def test_review_p1_3_handler_refusals_are_blocked_not_dispatched_and_reductions_go_first(tmp_path):
+    big = wire(tmp_path, live_env(), hl_qty=D("0.12"), rails=(HL,))
+    d = big.rt.run_cycle([intent(HL, 0, notional="20")])["decisions"][0]
+    assert d["status"] == "BLOCKED" and d["live_block_reasons"][:2] == ["BLOCKED_AT_HANDLER", "PAYLOAD_NOTIONAL_EXCEEDS_INTENT"]
+    rows = [json.loads(line) for line in (tmp_path / "state" / F.JOURNAL_NAME).read_text(encoding="ascii").splitlines()]
+    assert [r["payload"]["status"] for r in rows if r["kind"] == "LIVE_DISPATCH_RESULT"] == ["BLOCKED_AT_HANDLER"]
+    fl = F.UniversalFleetLauncher(tmp_path / "plain", mode=F.MODE_LIVE_OWNER_ARMED, env=live_env(rails=(HL,)),
+                                  venue_caps_usd={HL: 1000}, clock=CLOCK)
+    refuser = _Rail()
+    refuser.submit = lambda order: {"sent": False, "detail": ["NOPE"]}
+    fl.register_rail(HL, refuser)
+    rep = fl.run_cycle([intent(HL, 1)])
+    assert rep["decisions"][0]["status"] == "BLOCKED" and rep["live_capital_at_risk_usd"] == "0"
+    fx = wire(tmp_path / "order", live_env(), hl_answers=[TimeoutError("venue timeout")], rails=(HL,))
+    rows = {d["intent_id"]: d for d in fx.rt.run_cycle([intent(HL, 0), intent(HL, 1, side="SELL", reduce_only=True)])["decisions"]}
+    assert rows["w53-hl-1"]["rail_outcome"] == "SEND_UNCONFIRMED"
+    assert rows["w53-hl-0"]["path"] == "RUNTIME_GATE" and rows["w53-hl-0"]["live_block_reasons"][0].startswith("RAIL_HALTED")
+    assert len(fx.hl.posts) == 1
+
+
+def test_review_p1_4_mt5_defaults_to_real_and_checks_heartbeat_age_and_margin_mode(tmp_path):
+    assert T.Mt5BridgeTransport().require_real_account is True
+    stale = wire(tmp_path / "stale", live_env(), rails=(MT5,))
+    write_heartbeat(stale.bridge, "REAL", mtime_ms=NOW_MS - 60_000)
+    assert "MT5_HEARTBEAT_STALE" in stale.rt.run_cycle([intent(MT5)])["decisions"][0]["live_block_reasons"]
+    netting = wire(tmp_path / "netting", live_env(), rails=(MT5,))
+    write_heartbeat(netting.bridge, "REAL", margin_mode="NETTING")
+    assert "MT5_MARGIN_MODE_MISMATCH" in netting.rt.run_cycle([intent(MT5)])["decisions"][0]["live_block_reasons"]
+    assert not (stale.bridge / "inbox").exists() and not (netting.bridge / "inbox").exists()
+
+
+def test_review_p1_5_errors_never_carry_the_url_path_and_more_tokens_are_scrubbed():
+    key = "abcdef0123456789-provider-api-key"
+    c = P.StrictMainnetHttpClient(allow_network=True, resolver=resolver("1.1.1.1"), connection_factory=ConnLog(fail_request=OSError("reset")),
+                                  extra_mainnet_hosts=[EVM_RPC_HOST])
+    with pytest.raises(P.MainnetResponseError) as e:
+        c.request("POST", f"https://{EVM_RPC_HOST}/v2/{key}", body=b"{}")
+    assert key not in str(e.value) and "/v2" not in str(e.value) and EVM_RPC_HOST in str(e.value)
+    for text, secret in (("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA"),
+                         ("client_secret=s3cr3t-value", "s3cr3t"),
+                         ("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl", "eyJzdWIiOiIxMjMifQ")):
+        assert secret not in P.scrub_text(text), text
+
+
+def test_review_p1_6_cli_emergency_halt_exits_nonzero_without_a_halt_file(tmp_path, capsys):
+    state = tmp_path / "cli"
+    (state / F.GLOBAL_HALT_NAME).mkdir(parents=True)                      # a folder where the halt file must go
+    assert W.main(["--emergency-halt", "drill", "--state-dir", str(state)]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["emergency_halt"]["global_halt_file"]["written"] is False and out["emergency_halt"]["halt_latched"] is True
+
+
+def test_review_p2_1_evm_chain_ids_are_allowlisted():
+    for cid in (31337, 1337, 0, 3, 4, 42):
+        evm = _evm()
+        evm.chain_id = cid
+        with pytest.raises(P.TestnetRejectedError) as e:
+            W.assert_mainnet_transport(DEFI, evm, mode=W.MODE_PAPER_SHADOW, extra_hosts=OWNER_HOSTS)
+        assert e.value.code == "CHAIN_ID_NOT_ON_MAINNET_ALLOWLIST", cid
+    owner = probe(ProbeVenue({(EVM_RPC_HOST, "/v1"): _ok({"jsonrpc": "2.0", "id": 1, "result": hex(31337)})}),
+                  relay_urls=(EVM_RPC,), extra_mainnet_hosts=OWNER_HOSTS).probe_onchain_relays()
+    assert owner.errors == (f"RELAY:{EVM_RPC_HOST}:CHAIN_ID_NOT_ON_MAINNET_ALLOWLIST",)
+    assert P.MAINNET_EVM_CHAIN_IDS == frozenset({1, 10, 56, 137, 8453, 42161, 43114, 999})
+
+
+def test_review_p2_2_headers_zone_scoped_ips_and_owner_hosts_are_strict():
+    log = ConnLog()
+    c = P.StrictMainnetHttpClient(allow_network=True, resolver=resolver("1.1.1.1"), connection_factory=log)
+    for headers, code in (({"X-Note": "café"}, "HEADER_VALUE_INVALID"), ({"Accept": "a", "accept": "b"}, "HEADER_DUPLICATE")):
+        with pytest.raises(P.MainnetHttpError) as e:
+            c.request("GET", "https://api.binance.com/api/v3/time", headers=headers)
+        assert e.value.code == code
+    c.request("GET", "https://api.binance.com/api/v3/time", headers={"accept": "text/plain", "USER-AGENT": "x"})
+    sent = log.requests[-1][3]
+    assert [k for k in sent if k.lower() == "accept"] == ["accept"] and sent["accept"] == "text/plain" and sent["user-agent"] == "x"
+    zoned = ConnLog()
+    with pytest.raises(P.MainnetUrlRefused) as e:
+        P.StrictMainnetHttpClient(allow_network=True, resolver=resolver("2606:4700::1111%1"), connection_factory=zoned).request(
+            "GET", "https://api.binance.com/api/v3/time")
+    assert e.value.code == "SSRF_DNS_PRIVATE_ADDRESS" and zoned.made == []
+    assert P.check_mainnet_url("https://rpc.provider.example/", extra_hosts={"RPC.Provider.Example"})[1] == "rpc.provider.example"
+    with pytest.raises(P.TestnetRejectedError):
+        P.check_mainnet_url("https://rpc.provider.example/", extra_hosts={"rpc.sandbox.example"})
+
+
+def test_review_p2_3_probe_policy_scrub_and_at_risk_details_fail_closed(tmp_path):
+    with pytest.raises(P.MainnetResponseError):
+        P._ms("١٢٣", "ts")                                  # Arabic-Indic digits are not a venue clock
+    tick = probe(ProbeVenue({("clob.polymarket.com", "/tick-size"): _ok({"minimum_tick_size": 0.0001})})).probe_prediction_markets()
+    assert not tick.ok and any(e.startswith("POLYMARKET_TICK_NOT_SUPPORTED_BY_TRANSPORT") for e in tick.errors)
+    on, off = ProbeVenue(), ProbeVenue()
+    on.allow_network, off.allow_network = True, False
+    assert probe(on).probe_all().sha256 != probe(off).probe_all().sha256
+    with pytest.raises(W.MainnetWiringError):
+        W.MicroCanaryPolicy(max_order_notional_usd=D("1E-50"))
+
+    def leaky(o):
+        return {**hl_builder()(o), "symbol": "token=supersecretvalue"}
+
+    rt = W.MainnetFleetRuntime(tmp_path / "scrub", bindings=[W.RailBinding(HL, H.HLUniversalTransport(HL_MARKETS, user_address=ADDR), leaky)])
+    reason = rt.run_cycle([intent(HL)])["spec_checks"][intent(HL).intent_id]["reasons"][0]
+    assert reason.startswith("VENUE_SPEC_REFUSED:") and "supersecretvalue" not in reason
+    full = wire(tmp_path / "full", live_env(W.MODE_LIVE_MAINNET_FULL), mode=W.MODE_LIVE_MAINNET_FULL, caps={HL: "1000"},
+                hl_qty=D("0.12"), hl_answers=[hl_ok({"filled": {"totalSz": "0.12", "avgPx": "250", "oid": 9}})], rails=(HL,))
+    rep = full.rt.run_cycle([intent(HL, 0, notional="20", max_slip="5000")])
+    assert rep["decisions"][0]["rail_outcome"] == "VENUE_ACCEPTED" and rep["live_capital_at_risk_usd"] == "30.00"

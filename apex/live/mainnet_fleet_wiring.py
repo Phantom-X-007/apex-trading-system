@@ -4,11 +4,13 @@ Owner directive 2026-12-02: NOTHING IS TESTNET APART FROM PAPER; everything else
 three runtime modes, and no testnet mode at all:
 
   PAPER_SHADOW (default)   tier PAPER. $0.00 live capital at risk. Every intent runs through the same spec checks (the rail's payload
-                           builder and payload checks), the launcher's Center Book netting, slippage metering and hash-chained journal.
-                           No transport send path is ever called: submit() raises PaperModeNeverSends even if something calls it.
+                           builder, payload checks and the transport's own pure venue validator), the launcher's Center Book netting,
+                           slippage metering and hash-chained journal. No transport send path is ever called: submit() raises
+                           PaperModeNeverSends even if something calls it.
   LIVE_MAINNET_CANARY      tier LIVE_MAINNET. Real money under MicroCanaryPolicy: <= $25 per order by default (hard ceiling $50),
-                           <= $100 per rail per session, <= 2 openings per rail, and the first surprise (a venue refusal, a partial
-                           fill, an unsettled or unconfirmed send) latches that rail's halt and starts its reduce-only unwind.
+                           <= $100 per rail per session, <= 2 openings per rail (counted DURABLY under state_dir), and the first
+                           surprise (a venue refusal, a partial fill, an unsettled or unconfirmed send) latches that rail's halt
+                           (DURABLY: RAIL_HALT_<rail>) and starts its reduce-only unwind.
   LIVE_MAINNET_FULL        tier LIVE_MAINNET. Real money under the owner's per-rail caps (UniversalFleetLauncher venue caps).
 
 What it wires. MainnetFleetRuntime owns one UniversalFleetLauncher and registers one MainnetRailHandler per wired rail. A RailBinding
@@ -26,44 +28,61 @@ ARMING (live modes; exact values, read on every cycle; any other value is "not a
                         APEX_EVM_PRIVATE_RELAY_LIVE_ARMED / APEX_SOLANA_JITO_LIVE_ARMED / APEX_SUI_PTB_LIVE_ARMED).
   Nothing in this module sets any of them.
 
+DURABLE STATE (under state_dir, beside the launcher's journal and GLOBAL_HALT)
+  mainnet_canary/<RAIL>.json   {"schema", "rail_id", "orders_sent", "session_notional_usd"}: re-read under the OS lock
+                               mainnet_canary/<RAIL>.lock and rewritten with fsutil.write_durable BEFORE every opening is sent. A new
+                               canary session is the owner archiving these files by hand (or a new state_dir).
+  RAIL_HALT_<RAIL>             the rail's halt latch: written on the first halt (its reason is kept), read on start and on every
+                               opening. The owner removes it by hand and restarts to re-arm the rail.
+  A state file or marker that is a symlink / junction, sits under a linked folder, is not a regular file, or cannot be read or parsed
+  fails closed: openings on that rail are refused (reductions still go).
+
 STATE TRANSITIONS (per live cycle)
-  intents -> duplicate check -> reductions split off and sent FIRST (risk comes down before new risk goes on) -> openings: runtime
-  gates (mode env, wired rail, transport flag, rail halt, MT5 REAL account, canary caps reserved in rail / intent order) ->
-  UniversalFleetLauncher.run_cycle (master / rail flags, proof gate,
-  caps, Center Book, write-ahead journal, halt re-checks) -> handler.submit: payload built and checked (cloid, side, reduce_only,
-  payload notional) -> canary counters reserved -> transport -> outcome VENUE_ACCEPTED | VENUE_REJECTED | PARTIAL_FILL_ANOMALY |
-  UNSETTLED | SEND_UNCONFIRMED -> a mismatch latches RAIL_HALTED and runs flatten -> outcomes journaled (MAINNET_RUNTIME_CYCLE).
-  reductions: write-ahead journal (bounded wait) -> handler.reduce -> transport, whatever the arming, caps or halts.
+  intents -> duplicate check -> reductions split off and sent FIRST, before any opening is admitted (risk comes down before new risk
+  goes on, and a reduction's surprise halts the rail before its openings are judged) -> openings: runtime gates (mode env, wired rail,
+  transport flag, durable rail halt, MT5 REAL account / fresh heartbeat / margin mode, durable canary caps reserved in rail / intent
+  order) -> UniversalFleetLauncher.run_cycle (master / rail flags, proof gate, caps, Center Book, write-ahead journal, halt re-checks)
+  -> handler.submit: payload built and checked (cloid, side, reduce_only, venue validator, payload notional) -> durable canary
+  reservation under the OS lock -> transport -> outcome VENUE_ACCEPTED | VENUE_REJECTED | PARTIAL_FILL_ANOMALY | UNSETTLED |
+  SEND_UNCONFIRMED -> a canary opening's mismatch latches RAIL_HALTED and runs flatten -> outcomes journaled (MAINNET_RUNTIME_CYCLE).
+  reductions: write-ahead journal (bounded wait) -> handler.reduce -> transport, whatever the arming, caps or halts; a mismatch here
+  latches the rail but never re-runs flatten.
+  flatten: cancel this rail's tracked openings (cancel_by_cloid / cancel) and every bundle that may be live (remote cancel retried) ->
+  the unwind provider's reduce-only orders (bundles with risk_reducing=True) -> a positionless bundle rail latches its transport.
   emergency_global_halt: launcher latch + GLOBAL_HALT file -> halt() + flatten() on every wired rail -> journal.
 
 INVARIANTS
   W1  PAPER_SHADOW never calls a transport's submit / send / simulate.
   W2  An opening reaches a transport only in a live mode with every gate above true, a payload whose cloid is the deterministic
       venue_cloid(rail, client_id), whose side and reduce_only match the intent, which passes the transport's own pure venue
-      validator (order_wire / prepare / build_*: tick, lot, min size, cloid form), and whose notional was VERIFIED (an exact default
-      estimator for HL / CEX / prediction markets, the owner's estimator otherwise; none -> PAYLOAD_NOTIONAL_UNVERIFIABLE) to be within
-      the intent's notional plus its slippage allowance and, in the canary, within the canary caps.
-  W3  Reductions (reduce_only True), HALT and FLATTEN are never blocked by canary caps, order counts, arming flags or halt latches.
-      A payload builder can never turn a reduction into an opening (reduce_only must match) and an unwind provider can only send
-      reduce-only orders.
-  W4  The canary counts every opening that reached a transport (refused or not) against its order count and session notional, so a
-      refusal cannot be retried past the caps. MicroCanaryPolicy refuses a per-order cap above $50 or at / below $0, any non-Decimal,
-      NaN or Infinity, and auto_halt_on_first_mismatch False.
+      validator (order_wire / prepare / build_*: tick, lot, min size, cloid form), and whose notional was VERIFIED > 0 (an exact default
+      estimator for HL perps, USDT / USDC-quoted CEX pairs and prediction markets, the owner's USD estimator otherwise; none ->
+      PAYLOAD_NOTIONAL_UNVERIFIABLE) to be within the intent's notional plus its slippage allowance and, in the canary, the caps.
+  W3  Reductions (reduce_only True), HALT and FLATTEN are never blocked by canary caps, order counts, arming flags or halt latches, and
+      a position-holding bundle rail's transport is never latched by a halt (its unwind uses risk_reducing=True). A payload builder can
+      never turn a reduction into an opening and an unwind provider can only send reduce-only orders.
+  W4  The canary counts every opening that reached a transport (refused or not) against its DURABLE order count and session notional
+      (the larger of the intent's and the payload's notional), reserved under the OS lock before the send, so neither a refusal nor a
+      restart can retry past the caps. MicroCanaryPolicy refuses a per-order cap above $50 or at / below $0, any non-Decimal, NaN,
+      Infinity or out-of-range exponent, and auto_halt_on_first_mismatch False.
   W5  Mainnet only: every URL a transport holds must be a production host (MAINNET_HOST_ALLOWLIST or an owner-validated host) with no
-      testnet marker; OKX simulated trading, testnet chain ids and MT5 CONTEST accounts are refused in every mode, MT5 DEMO accounts in
-      both live modes (a live MT5 transport must have require_real_account=True). TESTNET_ALLOWED is False.
+      testnet marker; OKX simulated trading, any EVM chain id off MAINNET_EVM_CHAIN_IDS and MT5 CONTEST accounts are refused in every
+      mode, MT5 DEMO accounts in both live modes (a live MT5 transport must have require_real_account=True). TESTNET_ALLOWED is False.
   W6  Money is exact Decimal (no float, no bool); every order carries the intent's deterministic client id.
+  W7  A rail halt is durable and keeps its first reason; a second halt never overwrites it.
 
 FAILURE MODES
-  transport raises / times out / answers unknown -> SEND_UNCONFIRMED: rail halted, flatten started, the launcher records
+  transport raises / times out / answers unknown -> SEND_UNCONFIRMED: rail halted, flatten started (canary), the launcher records
       DISPATCH_ERROR_UNCONFIRMED (capital at risk) and the intent id is never sent again (journal + in-process cloid set).
-  venue refusal or partial fill in the canary -> rail halted + reduce-only unwind; the cycle's later openings on that rail are blocked.
+  venue refusal, partial fill (including a dead order that filled some) or unsettled IOC in the canary -> rail halted + cancels +
+      reduce-only unwind; the cycle's later openings on that rail are blocked.
   LIVE_MAINNET_FULL -> only an unconfirmed send latches the rail (openings); no automatic flatten: the owner decides.
-  a bundle rail's unwind still needs its relay transport's own arm flag and network permission (onchain_relay_transports I1).
   no unwind provider on a rail that holds positions -> flatten still halts and cancels, then raises FlattenUnwinderMissing so the halt
       report shows HANDLER_ERROR for that rail (the owner unwinds by hand).
+  canary state or rail-halt marker unreadable / symlinked / malformed, or its lock busy -> openings refused on that rail.
   journal busy or broken -> openings blocked by the launcher; reductions still go after at most JOURNAL_LOCK_TIMEOUT_S.
-  crash mid-cycle -> the launcher's write-ahead record survives: an intent id is never resent after a restart.
+  crash mid-cycle -> the launcher's write-ahead record and the durable canary reservation survive: an intent id is never resent and the
+      canary budget it took stays spent after a restart.
 """
 from __future__ import annotations
 
@@ -71,23 +90,28 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow, Rounded
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
+from apex.compact import _try_lock, _unlock
+from apex.fsutil import write_durable
 from apex.live import universal_fleet_launcher as fleet
 from apex.live.cex_signed_transports import CexRoutingTransport, CexSignedTransport
 from apex.live.deribit_mt5_pred_transports import (DeribitV2SignedTransport, KalshiRestTransport, Mt5BridgeTransport,
                                                    PolymarketClobTransport, build_deribit_order_params, build_kalshi_order_body,
                                                    build_mt5_command)
-from apex.live.hl_universal_transport import HLUniversalTransport
-from apex.live.mainnet_http_and_probe import (TESTNET_CHAIN_IDS, MainnetSpecProbe, StrictMainnetHttpClient, TestnetRejectedError,
-                                              check_mainnet_url, is_testnet_url, owner_hosts)
+from apex.live.hl_universal_transport import VENUE_HL, HLUniversalTransport
+from apex.live.mainnet_http_and_probe import (MAINNET_EVM_CHAIN_IDS, TESTNET_CHAIN_IDS, MainnetSpecProbe, StrictMainnetHttpClient,
+                                              TestnetRejectedError, check_mainnet_url, is_testnet_url, owner_hosts, scrub_text)
 from apex.live.onchain_relay_transports import EvmPrivateRelayTransport, SolanaJitoBundleTransport, SuiPtbTransport
 
 LIVE_ORDER_CAPABLE = False
@@ -114,7 +138,13 @@ DEFAULT_CANARY_SESSION_USD = Decimal("100")
 DEFAULT_CANARY_ORDERS_PER_RAIL = 2
 MAX_CANARY_ORDERS_PER_RAIL = 20
 MAX_CANARY_SESSION_USD = HARD_MAX_CANARY_ORDER_USD * MAX_CANARY_ORDERS_PER_RAIL
-FLATTEN_LOCK_TIMEOUT_S = 5
+
+CANARY_STATE_SUBDIR = "mainnet_canary"
+CANARY_STATE_SCHEMA = "apex.mainnet.rail_canary_state.v1"
+RAIL_HALT_PREFIX = "RAIL_HALT_"
+MAX_STATE_BYTES = 64 * 1024
+STATE_LOCK_TIMEOUT_S = 5
+_LOCK_POLL_S = 0.02                       # timing only, not money
 
 STYLE_SUBMIT = "SUBMIT"        # transport.submit(order) -> {"status": ...}          (HL, CEX)
 STYLE_SEND = "SEND"            # transport.send(payload) -> {"accepted": ..., ...}   (Deribit, MT5 bridge, Polymarket, Kalshi)
@@ -138,6 +168,11 @@ RAIL_TRANSPORT_TYPES: Dict[str, Tuple[type, ...]] = {
     "DEFI_YIELD_ACTIVE_CLMM_LP": _BUNDLE_TYPES,
     "ZERO_CAP_MEV_FLASHLOAN_11BOTS": _BUNDLE_TYPES,
 }
+# The payload field that carries each rail's ordered size (compared with the venue's reported fill).
+RAIL_SIZE_FIELDS: Dict[str, str] = {
+    "HL_UNIVERSAL_PERP_HIP3": "qty", "CEX_MULTI_VENUE_PERP_SPOT": "qty", "DERIBIT_OPTIONS_VOL_SURFACE": "amount",
+    "MT5_GOLD_FX_BRIDGE": "volume", "PREDICTION_MARKETS_WEATHER": "size",
+}
 POSITIONLESS_RAILS = frozenset({"ZERO_CAP_MEV_FLASHLOAN_11BOTS"})     # atomic flash-loan bundles hold nothing to unwind
 assert set(RAIL_STYLES) == set(fleet.VENUE_RAILS) == set(RAIL_TRANSPORT_TYPES)
 
@@ -149,12 +184,20 @@ OUTCOME_UNCONFIRMED = "SEND_UNCONFIRMED"
 OUTCOME_BLOCKED = "BLOCKED_AT_HANDLER"
 _AT_RISK_OUTCOMES = frozenset({OUTCOME_ACCEPTED, OUTCOME_PARTIAL, OUTCOME_UNSETTLED, OUTCOME_UNCONFIRMED})
 _REJECT_STATUSES = frozenset({"rejected", "canceled", "cancelled", "expired", "error", "err", "refused", "dry_run"})
-_TERMINAL_BUNDLE_STATES = frozenset({"SENT", "SEND_FAILED", "CANCELLED", "SIMULATION_FAILED"})
+_OPEN_STATUSES = frozenset({"open", "resting", "live", "new", "untriggered"})
+# A bundle in these states never reached a venue: nothing to cancel. Every other state (SENT, SENDING, SEND_UNCONFIRMED, CANCELLED
+# with a remote cancel still unacknowledged, ...) is cancelled again on every flatten (review P0-2).
+_CANCEL_SKIP_STATES = frozenset({"SEND_FAILED", "SIMULATION_FAILED"})
+# CEX pairs whose qty x price is a USD notional: linear, USDT- or USDC-quoted. "ETHBTC", "BTC-USD-SWAP" (inverse) and the like need
+# the owner's USD estimator (review P0-4).
+_CEX_USD_LINEAR_RE = re.compile(r"[A-Z0-9]{2,20}(?:USDT|USDC)|[A-Z0-9]{2,20}-(?:USDT|USDC)(?:-SWAP)?")
+_CEX_VENUES = frozenset({"binance", "bybit", "okx"})
 _CLIENT_ID_RE = re.compile(r"0x[0-9a-f]{32}")
 _BUNDLE_ID_RE = re.compile(r"[0-9a-f]{64}")
 _ENV_NAME_RE = re.compile(r"APEX_[A-Z0-9_]{1,80}")
 _EXACT = Context(prec=80, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact, Rounded])
 _BPS = Decimal(10000)
+_MAX_ABS_EXPONENT = 40
 
 
 class MainnetWiringError(ValueError):
@@ -163,6 +206,14 @@ class MainnetWiringError(ValueError):
     def __init__(self, code: str, detail: str = "") -> None:
         self.code = code
         super().__init__(f"{code}: {detail}" if detail else code)
+
+
+class RailStateError(RuntimeError):
+    """The durable canary state or rail-halt marker cannot be trusted (missing lock, symlink, unreadable, malformed)."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
 
 
 class PaperModeNeverSends(RuntimeError):
@@ -186,21 +237,29 @@ def _clean(value: Any, limit: int = 160) -> str:
     return "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in txt)[:limit]
 
 
+def _in_range(d: Decimal) -> bool:
+    return d.is_finite() and (d.is_zero() or abs(d.adjusted()) <= _MAX_ABS_EXPONENT)
+
+
 def _money(value: Any, name: str) -> Decimal:
-    """An exact, finite Decimal >= 0 from int / str / Decimal (never float, never bool)."""
+    """An exact, finite Decimal >= 0 with a bounded exponent from int / str / Decimal (never float, never bool)."""
     if isinstance(value, bool) or isinstance(value, float) or not isinstance(value, (int, str, Decimal)):
         raise MainnetWiringError("NON_DECIMAL_AMOUNT", name)
+    if isinstance(value, str) and len(value) > 96:
+        raise MainnetWiringError("AMOUNT_OUT_OF_RANGE", name)
     try:
         d = Decimal(value.strip()) if isinstance(value, str) else Decimal(value)
-    except InvalidOperation:
+    except (InvalidOperation, ValueError):
         raise MainnetWiringError("NON_DECIMAL_AMOUNT", name) from None
-    if not d.is_finite() or d < 0 or abs(d.adjusted()) > 40:
+    if not _in_range(d) or d < 0:
         raise MainnetWiringError("AMOUNT_OUT_OF_RANGE", name)
     return d
 
 
 def _dstr(d: Decimal) -> str:
-    """Plain fixed-point text of an exact Decimal (never "1E-8")."""
+    """Plain fixed-point text of an exact, range-checked Decimal (never "1E-8", never a runaway expansion)."""
+    if not _in_range(d):
+        raise MainnetWiringError("AMOUNT_OUT_OF_RANGE")
     return format(d, "f")
 
 
@@ -250,13 +309,13 @@ def transport_urls(transport: Any) -> List[str]:
 
 
 def assert_mainnet_transport(rail_id: str, transport: Any, *, mode: str, extra_hosts: Iterable[str] = ()) -> Dict[str, Any]:
-    """W5: refuses a transport of the wrong type, any testnet / demo URL, a URL off the mainnet allowlist, OKX simulated trading, a
-    testnet chain id, and (live modes) an MT5 bridge that is not pinned to a REAL account. Returns the transport's posture."""
+    """W5: refuses a transport of the wrong type, any testnet / demo URL, a URL off the mainnet allowlist, OKX simulated trading, an
+    EVM chain id off MAINNET_EVM_CHAIN_IDS, and (live modes) an MT5 bridge that is not pinned to a REAL account."""
     if rail_id not in RAIL_TRANSPORT_TYPES:
         raise MainnetWiringError("UNKNOWN_RAIL", _clean(rail_id))
     if not isinstance(transport, RAIL_TRANSPORT_TYPES[rail_id]):
         raise MainnetWiringError("TRANSPORT_TYPE_NOT_FOR_RAIL", f"{rail_id} <- {type(transport).__name__}")
-    hosts = frozenset(extra_hosts)
+    hosts = owner_hosts(extra_hosts)
     urls = transport_urls(transport)
     for url in urls:
         if is_testnet_url(url):
@@ -266,13 +325,186 @@ def assert_mainnet_transport(rail_id: str, transport: Any, *, mode: str, extra_h
         if getattr(leaf, "simulated", False) is True:
             raise TestnetRejectedError("OKX_SIMULATED_TRADING_REFUSED", rail_id)
         chain_id = getattr(leaf, "chain_id", None)
-        if isinstance(chain_id, int) and chain_id in TESTNET_CHAIN_IDS:
-            raise TestnetRejectedError("TESTNET_CHAIN_ID_REFUSED", f"{rail_id}:{chain_id}")
+        if chain_id is not None:
+            if isinstance(chain_id, bool) or not isinstance(chain_id, int):
+                raise MainnetWiringError("CHAIN_ID_INVALID", rail_id)
+            if chain_id in TESTNET_CHAIN_IDS:
+                raise TestnetRejectedError("TESTNET_CHAIN_ID_REFUSED", f"{rail_id}:{chain_id}")
+            if chain_id not in MAINNET_EVM_CHAIN_IDS:
+                raise TestnetRejectedError("CHAIN_ID_NOT_ON_MAINNET_ALLOWLIST", f"{rail_id}:{chain_id}")
     if isinstance(transport, Mt5BridgeTransport) and mode in LIVE_MODES:
         if getattr(transport, "require_real_account", False) is not True or getattr(transport, "require_demo_account", True):
             raise MainnetWiringError("MT5_LIVE_REQUIRES_REAL_ACCOUNT_POLICY", "require_real_account=True, require_demo_account=False")
     return {"rail_id": rail_id, "transport": type(transport).__name__, "endpoints": sorted({u.split("/")[2] for u in urls}),
             "arm_env": transport_arm_env(transport)}
+
+
+# --------------------------------------------------------------------------------------------------------- durable rail state
+def _refuse_json_float(token: str) -> Any:
+    raise ValueError("no float or constant in canary state")
+
+
+def _read_regular(path: Path, limit: int) -> Optional[bytes]:
+    """None when cleanly absent (ENOENT); the bytes of a regular, non-linked file under no linked folder; RailStateError otherwise."""
+    state, err = fleet.probe_flag(path)
+    if state == "absent":
+        return None
+    if state != "active":
+        raise RailStateError(f"STATE_FILE_{err or 'UNKNOWN'}")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    except OSError as exc:
+        raise RailStateError(f"STATE_FILE_UNREADABLE:{type(exc).__name__}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            raise RailStateError("STATE_FILE_NOT_REGULAR_OR_TOO_LARGE")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise RailStateError("STATE_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as exc:
+        raise RailStateError(f"STATE_FILE_UNREADABLE:{type(exc).__name__}") from None
+    finally:
+        os.close(fd)
+
+
+class DurableRailState:
+    """One rail's canary counters and halt latch on disk (review P0-1). Counters change only under the in-process lock AND the OS lock
+    on mainnet_canary/<RAIL>.lock, after re-reading the file, so two runtimes on one state_dir share one budget."""
+
+    def __init__(self, state_dir: Any, rail_id: str) -> None:
+        base = Path(state_dir)
+        self.rail_id = rail_id
+        self.counter_path = base / CANARY_STATE_SUBDIR / f"{rail_id}.json"
+        self.lock_path = base / CANARY_STATE_SUBDIR / f"{rail_id}.lock"
+        self.halt_path = base / f"{RAIL_HALT_PREFIX}{rail_id}"
+        self._tlock = threading.Lock()
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        lock_state, err = fleet.probe_flag(self.lock_path)
+        if lock_state == "unknown":
+            raise RailStateError(f"STATE_LOCK_{err}")
+        if not self._tlock.acquire(timeout=STATE_LOCK_TIMEOUT_S):
+            raise RailStateError("STATE_LOCK_BUSY")
+        try:
+            try:
+                self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+            except OSError as exc:
+                raise RailStateError(f"STATE_LOCK_OPEN_FAILED:{type(exc).__name__}") from None
+            held = False
+            try:
+                deadline = time.monotonic() + STATE_LOCK_TIMEOUT_S
+                while True:
+                    try:
+                        _try_lock(fd)
+                        held = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise RailStateError("STATE_LOCK_BUSY") from None
+                        time.sleep(_LOCK_POLL_S)
+                yield
+            finally:
+                if held:
+                    try:
+                        _unlock(fd)
+                    except OSError:
+                        pass
+                os.close(fd)
+        finally:
+            self._tlock.release()
+
+    def _read_unlocked(self) -> Tuple[int, Decimal]:
+        raw = _read_regular(self.counter_path, MAX_STATE_BYTES)
+        if raw is None:
+            return 0, Decimal(0)
+        try:
+            doc = json.loads(raw.decode("ascii"), parse_float=_refuse_json_float, parse_constant=_refuse_json_float)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            raise RailStateError("CANARY_STATE_MALFORMED") from None
+        if not isinstance(doc, dict) or set(doc) != {"schema", "rail_id", "orders_sent", "session_notional_usd"} \
+                or doc["schema"] != CANARY_STATE_SCHEMA or doc["rail_id"] != self.rail_id:
+            raise RailStateError("CANARY_STATE_MALFORMED")
+        orders, session = doc["orders_sent"], doc["session_notional_usd"]
+        if type(orders) is not int or not 0 <= orders <= 1_000_000 or not isinstance(session, str):
+            raise RailStateError("CANARY_STATE_MALFORMED")
+        try:
+            return orders, _money(session, "session_notional_usd")
+        except MainnetWiringError:
+            raise RailStateError("CANARY_STATE_MALFORMED") from None
+
+    def _write_unlocked(self, orders: int, session: Decimal) -> None:
+        state, err = fleet.probe_flag(self.counter_path)
+        if state == "unknown":
+            raise RailStateError(f"STATE_FILE_{err}")
+        doc = {"schema": CANARY_STATE_SCHEMA, "rail_id": self.rail_id, "orders_sent": orders, "session_notional_usd": _dstr(session)}
+        try:
+            write_durable(self.counter_path, json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("ascii"), backup=False)
+        except OSError as exc:
+            raise RailStateError(f"STATE_WRITE_FAILED:{type(exc).__name__}") from None
+
+    def read(self) -> Tuple[int, Decimal]:
+        """(orders_sent, session_notional_usd) re-read under the locks; RailStateError when it cannot be trusted."""
+        with self._locked():
+            return self._read_unlocked()
+
+    def reserve(self, check: Callable[[int, Decimal], Optional[str]], add_notional: Decimal) -> Optional[str]:
+        """Under the locks: re-read, ask check(orders, session) for a refusal, then durably write orders + 1 and session + add_notional
+        BEFORE the caller sends (W4). Returns a refusal code, or None when the budget is reserved."""
+        try:
+            with self._locked():
+                orders, session = self._read_unlocked()
+                refusal = check(orders, session)
+                if refusal:
+                    return refusal
+                self._write_unlocked(orders + 1, _EXACT.add(session, add_notional))
+                return None
+        except RailStateError as exc:
+            return f"CANARY_STATE_UNAVAILABLE:{exc.code}"
+
+    def halt_marker(self) -> Tuple[str, Optional[str]]:
+        """('absent', None) | ('active', reason) | ('unknown', code). Unknown is a halt (fail closed)."""
+        state, err = fleet.probe_flag(self.halt_path)
+        if state == "absent":
+            return "absent", None
+        if state != "active":
+            return "unknown", f"RAIL_HALT_MARKER_{err}"
+        try:
+            raw = _read_regular(self.halt_path, 4096)
+            doc = json.loads((raw or b"").decode("ascii"), parse_float=_refuse_json_float, parse_constant=_refuse_json_float)
+            reason = doc.get("reason") if isinstance(doc, dict) else None
+            return "active", _clean(reason) if isinstance(reason, str) and reason else "RAIL_HALT_MARKER_PRESENT"
+        except Exception:
+            return "active", "RAIL_HALT_MARKER_UNREADABLE"
+
+    def write_halt(self, reason: str, ts_utc: str) -> str:
+        """Writes RAIL_HALT_<rail> once (the first reason is kept). Never raises; returns what happened."""
+        try:
+            state, err = fleet.probe_flag(self.halt_path)
+            if state == "active":
+                return "RAIL_HALT_MARKER_ALREADY_PRESENT"
+            if state != "absent":
+                return f"RAIL_HALT_MARKER_REFUSED:{err}"
+            doc = {"rail_id": self.rail_id, "reason": _clean(reason), "triggered_at_utc": _clean(ts_utc, 40),
+                   "source": MODULE_ID}
+            write_durable(self.halt_path, json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("ascii"), backup=False)
+            return "RAIL_HALT_MARKER_WRITTEN"
+        except Exception as exc:
+            return f"RAIL_HALT_MARKER_WRITE_FAILED:{type(exc).__name__}"
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="microseconds")
 
 
 # --------------------------------------------------------------------------------------------------------- policy and bindings
@@ -292,6 +524,8 @@ class MicroCanaryPolicy:
                 raise MainnetWiringError("CANARY_POLICY_NOT_DECIMAL", name)
             if v <= 0:
                 raise MainnetWiringError("CANARY_POLICY_NOT_POSITIVE", name)
+            if not _in_range(v):
+                raise MainnetWiringError("CANARY_POLICY_OUT_OF_RANGE", name)
         if self.max_order_notional_usd > HARD_MAX_CANARY_ORDER_USD:
             raise MainnetWiringError("CANARY_ORDER_ABOVE_HARD_CEILING", f"> {HARD_MAX_CANARY_ORDER_USD}")
         if not self.max_order_notional_usd <= self.max_session_notional_usd <= MAX_CANARY_SESSION_USD:
@@ -304,9 +538,10 @@ class MicroCanaryPolicy:
             raise MainnetWiringError("CANARY_FLAG_NOT_BOOL", "halt_on_partial_fill")
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"max_order_notional_usd": str(self.max_order_notional_usd), "max_session_notional_usd": str(self.max_session_notional_usd),
-                "max_orders_per_rail": self.max_orders_per_rail, "auto_halt_on_first_mismatch": self.auto_halt_on_first_mismatch,
-                "halt_on_partial_fill": self.halt_on_partial_fill, "hard_max_order_usd": str(HARD_MAX_CANARY_ORDER_USD)}
+        return {"max_order_notional_usd": _dstr(self.max_order_notional_usd),
+                "max_session_notional_usd": _dstr(self.max_session_notional_usd), "max_orders_per_rail": self.max_orders_per_rail,
+                "auto_halt_on_first_mismatch": self.auto_halt_on_first_mismatch, "halt_on_partial_fill": self.halt_on_partial_fill,
+                "hard_max_order_usd": _dstr(HARD_MAX_CANARY_ORDER_USD)}
 
 
 @dataclass(frozen=True)
@@ -315,7 +550,9 @@ class RailBinding:
 
     payload_builder(order) -> venue payload (a mapping; for a bundle rail the bundle_id the transport already built). The order is a
         read-only mapping of the launcher's order fields plus "venue_cloid", which the payload must carry as "cloid".
-    payload_notional_usd(payload) -> Decimal USD notional of the payload (exact defaults exist for HL, CEX and prediction markets).
+    payload_notional_usd(payload) -> Decimal USD notional (> 0) of the payload. Exact defaults exist for HL perps, USDT / USDC-quoted
+        linear CEX pairs and prediction markets; every other payload (a BTC-quoted pair, an inverse contract, an option premium in coin,
+        MT5 lots, a bundle) needs the owner's USD estimator or its openings are refused.
     unwind_orders(reason) -> reduce-only fleet orders (intent_id, symbol, side, reduce_only True, notional_usd optional) for flatten.
     arm_env: override for the transport's own arm flag name (default: read from the transport class)."""
     rail_id: str
@@ -343,12 +580,18 @@ class RailBinding:
 
 
 def _default_payload_notional(rail_id: str, payload: Any) -> Optional[Decimal]:
-    """Exact USD notional where the payload states it: HL / CEX qty x price (a limit price is always present), prediction markets
-    size x price (USDC / dollars). Other rails need the owner's estimator."""
+    """Exact USD notional where the payload states it in USD: HL perps (USDC) qty x price, USDT / USDC-quoted linear CEX pairs
+    qty x price, prediction markets size x price (USDC / dollars). Anything else is None: the owner's estimator decides (P0-4)."""
     if not isinstance(payload, Mapping):
         return None
-    if rail_id in ("HL_UNIVERSAL_PERP_HIP3", "CEX_MULTI_VENUE_PERP_SPOT"):
+    if rail_id == "HL_UNIVERSAL_PERP_HIP3":
         if payload.get("price") is None:
+            return None
+        return _EXACT.multiply(_money(payload.get("qty"), "qty"), _money(payload.get("price"), "price"))
+    if rail_id == "CEX_MULTI_VENUE_PERP_SPOT":
+        symbol = payload.get("symbol")
+        if payload.get("venue") not in _CEX_VENUES or not isinstance(symbol, str) or not _CEX_USD_LINEAR_RE.fullmatch(symbol) \
+                or payload.get("price") is None:
             return None
         return _EXACT.multiply(_money(payload.get("qty"), "qty"), _money(payload.get("price"), "price"))
     if rail_id == "PREDICTION_MARKETS_WEATHER":
@@ -356,17 +599,38 @@ def _default_payload_notional(rail_id: str, payload: Any) -> Optional[Decimal]:
     return None
 
 
-def _classify_ack(ack: Any, style: str) -> Tuple[str, str]:
-    """(outcome, venue status) for a SUBMIT / SEND answer."""
+def _ack_filled(ack: Mapping[str, Any]) -> Optional[Decimal]:
+    """The fill a venue answer reports (filled_qty / filled_amount), or None when it reports none."""
+    for key in ("filled_qty", "filled_amount"):
+        v = ack.get(key)
+        if v is not None:
+            return _money(v, key)
+    return None
+
+
+def _classify_ack(ack: Any, style: str, ordered: Optional[Decimal] = None) -> Tuple[str, str]:
+    """(outcome, venue status) for a SUBMIT / SEND answer. A dead order (refused, cancelled, expired) that filled anything, an open
+    order filled part-way, and any fill above the ordered size are PARTIAL_FILL_ANOMALY: capital at risk (review P1-1)."""
     if not isinstance(ack, Mapping):
         return OUTCOME_UNCONFIRMED, "ACK_MALFORMED"
     status = _clean(str(ack.get("status", "")).strip().lower(), 48)
-    if ack.get("accepted") is False or status in _REJECT_STATUSES:
+    try:
+        filled = _ack_filled(ack)
+    except MainnetWiringError:
+        return OUTCOME_UNCONFIRMED, _clean(f"{status}:FILL_UNREADABLE", 96)
+    dead = ack.get("accepted") is False or status in _REJECT_STATUSES
+    if dead:
+        if filled is not None and filled > 0:
+            return OUTCOME_PARTIAL, _clean(f"{status}:DEAD_WITH_FILL:{_dstr(filled)}", 96)
         reasons = ack.get("reasons")
         first = reasons[0] if isinstance(reasons, list) and reasons and isinstance(reasons[0], str) else ""
         return OUTCOME_REJECTED, _clean(f"{status}:{first}" if first else status or "refused", 96)
+    if filled is not None and ordered is not None and filled > ordered:
+        return OUTCOME_PARTIAL, _clean(f"{status}:OVERFILL:{_dstr(filled)}", 96)
     if "partial" in status:
         return OUTCOME_PARTIAL, status
+    if status in _OPEN_STATUSES and filled is not None and ordered is not None and 0 < filled < ordered:
+        return OUTCOME_PARTIAL, _clean(f"{status}:PART_FILLED:{_dstr(filled)}", 96)
     if status in ("", "unknown"):
         return OUTCOME_UNCONFIRMED, status or "no_status"
     if status == "accepted" and style == STYLE_SUBMIT:          # an IOC still NEW after the settle lookups: fill unknown
@@ -381,7 +645,8 @@ class MainnetRailHandler:
 
     targets_testnet = False                      # read by UniversalFleetLauncher.register_rail (TESTNET_ALLOWED is False)
 
-    def __init__(self, binding: RailBinding, *, mode: str, policy: MicroCanaryPolicy, env: Mapping[str, str]) -> None:
+    def __init__(self, binding: RailBinding, *, mode: str, policy: MicroCanaryPolicy, env: Mapping[str, str], state_dir: Any,
+                 clock: Optional[Callable[[], Any]] = None) -> None:
         self.binding = binding
         self.rail_id = binding.rail_id
         self.style = RAIL_STYLES[binding.rail_id]
@@ -389,21 +654,24 @@ class MainnetRailHandler:
         self.mode = mode
         self.policy = policy
         self._env = env
+        self._clock = clock
         self.arm_env: str = binding.arm_env or transport_arm_env(binding.transport) or ""
         self.endpoints: Tuple[str, ...] = tuple(transport_urls(binding.transport))
-        self._lock = threading.RLock()
+        self.state = DurableRailState(state_dir, binding.rail_id)
+        self._lock = threading.RLock()            # serialises this rail's sends (openings and reductions)
+        self._state_lock = threading.Lock()       # short, never held across network I/O
         self._halted = threading.Event()
         self.halt_reason: Optional[str] = None
         self._flattening = False
-        self.orders_sent = 0
-        self.session_notional_usd = Decimal(0)
         self.outcomes: Dict[str, Dict[str, Any]] = {}
         self._sent_cloids: Set[str] = set()
+        self._open_orders: Dict[str, Dict[str, Any]] = {}   # opening cloid -> venue, symbol, intent (cancelled by flatten)
         self._bundles: Dict[str, str] = {}
         self.last_flatten: Optional[Dict[str, Any]] = None
         self._mismatch = (frozenset({OUTCOME_REJECTED, OUTCOME_UNCONFIRMED, OUTCOME_UNSETTLED}
                                     | ({OUTCOME_PARTIAL} if policy.halt_on_partial_fill else set()))
                           if mode == MODE_LIVE_MAINNET_CANARY else frozenset({OUTCOME_UNCONFIRMED}))
+        self._adopt_disk_halt()
 
     def __repr__(self) -> str:
         return f"MainnetRailHandler({self.rail_id}, mode={self.mode}, transport={type(self.transport).__name__}, halted={self.halted})"
@@ -416,13 +684,42 @@ class MainnetRailHandler:
             return None
         return v if isinstance(v, str) else None
 
+    def _ts(self) -> str:
+        try:
+            dt = self._clock() if self._clock is not None else None
+            if isinstance(dt, datetime) and dt.tzinfo is not None:
+                return dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat(timespec="microseconds")
+        except Exception:
+            pass
+        return _utc_now()
+
+    def _adopt_disk_halt(self) -> None:
+        """A RAIL_HALT_<rail> marker (or one that cannot be read) latches this rail in memory too, keeping the first reason."""
+        state, why = self.state.halt_marker()
+        if state == "absent":
+            return
+        with self._state_lock:
+            if not self._halted.is_set():
+                self.halt_reason = f"PERSISTED:{why}" if state == "active" else f"FAIL_CLOSED:{why}"
+                self._halted.set()
+
     @property
     def halted(self) -> bool:
+        if not self._halted.is_set():
+            self._adopt_disk_halt()
         return self._halted.is_set()
 
     @property
     def transport_armed(self) -> bool:
         return bool(self.arm_env) and self._env_get(self.arm_env) == "1"
+
+    @property
+    def orders_sent(self) -> int:
+        return self.state.read()[0]
+
+    @property
+    def session_notional_usd(self) -> Decimal:
+        return self.state.read()[1]
 
     def _mt5_account_refusal(self) -> Optional[str]:
         if self.rail_id != "MT5_GOLD_FX_BRIDGE":
@@ -444,6 +741,14 @@ class MainnetRailHandler:
                 return "MT5_DEMO_ACCOUNT_REFUSED_IN_LIVE"
             if trade_mode != "REAL":
                 return "MT5_TRADE_MODE_UNKNOWN"
+            try:
+                age = t.heartbeat_age_ms()
+            except Exception:
+                return "MT5_HEARTBEAT_UNREADABLE"
+            if age is None or type(age) is not int or age > t.max_heartbeat_age_ms or age < -1_000:
+                return "MT5_HEARTBEAT_STALE"
+            if hb.get("margin_mode") != ("HEDGING" if t.hedging_account else "NETTING"):
+                return "MT5_MARGIN_MODE_MISMATCH"
         return None
 
     def opening_refusals(self, notional_usd: Decimal, *, reserved_orders: int = 0,
@@ -452,7 +757,7 @@ class MainnetRailHandler:
         reasons: List[str] = []
         if self.mode not in LIVE_MODES:
             reasons.append("PAPER_MODE_NEVER_SENDS")
-        if self._halted.is_set():
+        if self.halted:
             reasons.append(f"RAIL_HALTED:{self.halt_reason}")
         if self._env_get(MAINNET_MODE_ENV) != self.mode:
             reasons.append("MAINNET_MODE_ENV_MISMATCH")
@@ -461,14 +766,19 @@ class MainnetRailHandler:
         mt5 = self._mt5_account_refusal()
         if mt5:
             reasons.append(mt5)
-        if self.mode == MODE_LIVE_MAINNET_CANARY:
-            if notional_usd > self.policy.max_order_notional_usd:
-                reasons.append("CANARY_ORDER_NOTIONAL_ABOVE_CAP")
-            session = _EXACT.add(_EXACT.add(self.session_notional_usd, reserved_notional), notional_usd)
-            if session > self.policy.max_session_notional_usd:
-                reasons.append("CANARY_SESSION_CAP_EXCEEDED")
-            if self.orders_sent + reserved_orders >= self.policy.max_orders_per_rail:
-                reasons.append("CANARY_ORDER_COUNT_EXCEEDED")
+        if self.mode in LIVE_MODES:
+            try:
+                orders, session = self.state.read()
+            except RailStateError as exc:
+                reasons.append(f"CANARY_STATE_UNAVAILABLE:{exc.code}")
+                return reasons
+            if self.mode == MODE_LIVE_MAINNET_CANARY:
+                if notional_usd > self.policy.max_order_notional_usd:
+                    reasons.append("CANARY_ORDER_NOTIONAL_ABOVE_CAP")
+                if _EXACT.add(_EXACT.add(session, reserved_notional), notional_usd) > self.policy.max_session_notional_usd:
+                    reasons.append("CANARY_SESSION_CAP_EXCEEDED")
+                if orders + reserved_orders >= self.policy.max_orders_per_rail:
+                    reasons.append("CANARY_ORDER_COUNT_EXCEEDED")
         return reasons
 
     # ---- orders and payloads
@@ -481,6 +791,8 @@ class MainnetRailHandler:
         if not isinstance(o["intent_id"], str) or not isinstance(o["client_id"], str) or not _CLIENT_ID_RE.fullmatch(o["client_id"]):
             raise MainnetWiringError("ORDER_INVALID", self.rail_id)
         o["notional_usd"] = _money(order.get("notional_usd", "0"), "notional_usd")
+        if not o["reduce_only"] and o["notional_usd"] <= 0:
+            raise MainnetWiringError("OPENING_NOTIONAL_NOT_POSITIVE", self.rail_id)
         o["max_slippage_bps"] = _money(order.get("max_slippage_bps", fleet.DEFAULT_MAX_SLIPPAGE_BPS), "max_slippage_bps")
         return o
 
@@ -528,20 +840,29 @@ class MainnetRailHandler:
                 t.build_order(payload)
         except Exception as exc:
             code = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
-            return _clean(f"VENUE_SPEC_REFUSED:{code}", 120)
+            return _clean(scrub_text(f"VENUE_SPEC_REFUSED:{code}"), 120)
         return None
 
     def _payload_notional(self, payload: Any) -> Optional[Decimal]:
         fn = self.binding.payload_notional_usd
-        if fn is None:
-            return _default_payload_notional(self.rail_id, payload)
-        value = fn(payload)
-        if type(value) is not Decimal or not value.is_finite() or value < 0:
-            raise MainnetWiringError("PAYLOAD_NOTIONAL_NOT_DECIMAL", self.rail_id)
+        value = _default_payload_notional(self.rail_id, payload) if fn is None else fn(payload)
+        if value is None and fn is None:
+            return None
+        if type(value) is not Decimal or not _in_range(value) or value <= 0:
+            raise MainnetWiringError("PAYLOAD_NOTIONAL_NOT_POSITIVE_DECIMAL", self.rail_id)
         return value
 
+    def _ordered_size(self, payload: Any) -> Optional[Decimal]:
+        key = RAIL_SIZE_FIELDS.get(self.rail_id)
+        if key is None or not isinstance(payload, Mapping):
+            return None
+        try:
+            return _money(payload.get(key), key)
+        except MainnetWiringError:
+            return None
+
     def _prepare(self, o: Dict[str, Any]) -> Tuple[Any, str, Optional[Decimal], Optional[str]]:
-        """(payload, venue cloid, verified payload notional, refusal). Pure: no transport send path is touched."""
+        """(payload, venue cloid, verified payload notional, refusal). Pure: no transport send path and no durable state touched."""
         cloid = venue_cloid(self.rail_id, o["client_id"])
         try:
             payload = self.binding.payload_builder(MappingProxyType({**o, "venue_cloid": cloid}))
@@ -559,24 +880,29 @@ class MainnetRailHandler:
         try:
             notional = self._payload_notional(payload)
         except Exception as exc:
-            return payload, cloid, None, f"PAYLOAD_NOTIONAL_UNREADABLE:{type(exc).__name__}"
+            return payload, cloid, None, f"PAYLOAD_NOTIONAL_UNREADABLE:{getattr(exc, 'code', type(exc).__name__)}"
         if notional is None:
             return payload, cloid, None, "PAYLOAD_NOTIONAL_UNVERIFIABLE"
         allowance = _EXACT.add(Decimal(1), _EXACT.divide(o["max_slippage_bps"], _BPS))
         if notional > _EXACT.multiply(o["notional_usd"], allowance):
             return payload, cloid, notional, "PAYLOAD_NOTIONAL_EXCEEDS_INTENT"
-        if self.mode == MODE_LIVE_MAINNET_CANARY:
-            if notional > self.policy.max_order_notional_usd:
-                return payload, cloid, notional, "CANARY_PAYLOAD_NOTIONAL_ABOVE_CAP"
-            counted = max(notional, o["notional_usd"])
-            if _EXACT.add(self.session_notional_usd, counted) > self.policy.max_session_notional_usd:
-                return payload, cloid, notional, "CANARY_SESSION_CAP_EXCEEDED"
-            if self.orders_sent >= self.policy.max_orders_per_rail:
-                return payload, cloid, notional, "CANARY_ORDER_COUNT_EXCEEDED"
+        if self.mode == MODE_LIVE_MAINNET_CANARY and notional > self.policy.max_order_notional_usd:
+            return payload, cloid, notional, "CANARY_PAYLOAD_NOTIONAL_ABOVE_CAP"
         return payload, cloid, notional, None
 
+    def _canary_check(self, counted: Decimal) -> Callable[[int, Decimal], Optional[str]]:
+        def check(orders: int, session: Decimal) -> Optional[str]:
+            if self.mode != MODE_LIVE_MAINNET_CANARY:
+                return None
+            if orders >= self.policy.max_orders_per_rail:
+                return "CANARY_ORDER_COUNT_EXCEEDED"
+            if _EXACT.add(session, counted) > self.policy.max_session_notional_usd:
+                return "CANARY_SESSION_CAP_EXCEEDED"
+            return None
+        return check
+
     def dry_spec_check(self, order: Mapping[str, Any]) -> Dict[str, Any]:
-        """PAPER_SHADOW: build and check the payload exactly as live would, never touching a send path (W1)."""
+        """PAPER_SHADOW: build and check the payload exactly as live would, never touching a send path or durable state (W1)."""
         try:
             o = self._check_order(order)
             _payload, cloid, notional, refusal = self._prepare(o)
@@ -591,21 +917,23 @@ class MainnetRailHandler:
                "reduce_only": o["reduce_only"], "rail_outcome": outcome, "detail": [_clean(d, 120) for d in detail], "sent": sent,
                "path": path, "notional_usd": _dstr(o["notional_usd"]),
                "payload_notional_usd": _dstr(payload_notional) if payload_notional is not None else None}
-        self.outcomes[o["intent_id"]] = rec
+        with self._state_lock:
+            self.outcomes[o["intent_id"]] = rec
         return rec
 
-    def _dispatch(self, payload: Any, intent_id: str) -> Tuple[str, str]:
+    def _dispatch(self, payload: Any, intent_id: str, *, reduce_only: bool, ordered: Optional[Decimal]) -> Tuple[str, str]:
         """The one place a transport's send path is called. Never raises."""
         try:
             if self.style == STYLE_SUBMIT:
-                return _classify_ack(self.transport.submit(dict(payload)), self.style)
+                return _classify_ack(self.transport.submit(dict(payload)), self.style, ordered)
             if self.style == STYLE_SEND:
-                return _classify_ack(self.transport.send(dict(payload)), self.style)
-            self._bundles[intent_id] = payload
-            sim = self.transport.simulate(payload)
+                return _classify_ack(self.transport.send(dict(payload)), self.style, ordered)
+            with self._state_lock:
+                self._bundles[intent_id] = payload
+            sim = self.transport.simulate(payload, risk_reducing=reduce_only)
             if not sim.ok:
                 return OUTCOME_REJECTED, _clean(f"SIMULATION:{sim.status}:{sim.code}", 96)
-            res = self.transport.send(payload)
+            res = self.transport.send(payload, risk_reducing=reduce_only)
             if res.status == "SENT":
                 return OUTCOME_ACCEPTED, _clean(f"SENT:{res.code}", 96)
             if res.status == "SEND_UNCONFIRMED":
@@ -615,30 +943,38 @@ class MainnetRailHandler:
             return OUTCOME_UNCONFIRMED, f"TRANSPORT_RAISED:{type(exc).__name__}"
 
     def _send(self, o: Dict[str, Any], *, path: str) -> Dict[str, Any]:
-        """Prepare, reserve the canary counters (openings), dispatch once, classify, react to a mismatch. Never raises."""
+        """Prepare, durably reserve the canary budget (openings), dispatch once, classify, react to a mismatch. Never raises."""
         payload, cloid, notional, refusal = self._prepare(o)
         if refusal:
             return self._record(o, OUTCOME_BLOCKED, [refusal], sent=False, path=path, payload_notional=notional, cloid=cloid)
-        if cloid in self._sent_cloids:
+        with self._state_lock:
+            duplicate = cloid in self._sent_cloids
+        if duplicate:
             return self._record(o, OUTCOME_BLOCKED, ["CLOID_ALREADY_SENT_IN_PROCESS"], sent=False, path=path, cloid=cloid)
-        self._sent_cloids.add(cloid)
         if not o["reduce_only"]:
             assert notional is not None
-            self.orders_sent += 1                         # W4: counted before the send, whatever comes back
-            self.session_notional_usd = _EXACT.add(self.session_notional_usd, max(notional, o["notional_usd"]))
-        outcome, status = self._dispatch(payload, o["intent_id"])
+            counted = max(notional, o["notional_usd"])
+            refusal = self.state.reserve(self._canary_check(counted), counted)     # W4: durable, before the send
+            if refusal:
+                return self._record(o, OUTCOME_BLOCKED, [refusal], sent=False, path=path, payload_notional=notional, cloid=cloid)
+        with self._state_lock:
+            self._sent_cloids.add(cloid)
+            if not o["reduce_only"] and self.style != STYLE_BUNDLE and isinstance(payload, Mapping):
+                self._open_orders[cloid] = {"venue": payload.get("venue"), "symbol": payload.get("symbol"), "intent_id": o["intent_id"]}
+        outcome, status = self._dispatch(payload, o["intent_id"], reduce_only=o["reduce_only"], ordered=self._ordered_size(payload))
         rec = self._record(o, outcome, [status], sent=True, path=path, payload_notional=notional, cloid=cloid)
-        if outcome in self._mismatch:
-            self._on_mismatch(f"{outcome}:{status}")
+        self._react(outcome, status, path)
         return rec
 
-    def _on_mismatch(self, reason: str) -> None:
-        """Canary: latch the rail and start its reduce-only unwind. FULL: latch the rail's openings only (an unconfirmed send is
-        resolved by lookup; the owner decides on a flatten)."""
-        self.halt(f"AUTO_HALT_FIRST_MISMATCH:{reason}")
-        if self.mode == MODE_LIVE_MAINNET_CANARY and not self._flattening:
+    def _react(self, outcome: str, status: str, path: str) -> None:
+        """A mismatch latches the rail. Only a canary OPENING's mismatch also starts flatten: never an unwind's own (path FLATTEN), never
+        a reduction's (path REDUCE_ONLY), never in FULL mode (review P1-2)."""
+        if outcome not in self._mismatch or path == "FLATTEN":
+            return
+        self.halt(f"AUTO_HALT_FIRST_MISMATCH:{outcome}:{status}")
+        if path == "LAUNCHER" and self.mode == MODE_LIVE_MAINNET_CANARY:
             try:
-                self.flatten(f"AUTO_HALT_FIRST_MISMATCH:{reason}")
+                self.flatten(f"AUTO_HALT_FIRST_MISMATCH:{outcome}:{status}")
             except Exception:                             # recorded in last_flatten; the halt latch already holds
                 pass
 
@@ -647,7 +983,10 @@ class MainnetRailHandler:
         if self.mode not in LIVE_MODES:
             raise PaperModeNeverSends("PAPER_SHADOW_NEVER_SENDS")
         with self._lock:
-            o = self._check_order(order)
+            try:
+                o = self._check_order(order)
+            except MainnetWiringError as exc:
+                return {"sent": False, "rail_outcome": OUTCOME_BLOCKED, "detail": [exc.code]}
             if not o["reduce_only"]:
                 reasons = self.opening_refusals(o["notional_usd"])
                 if reasons:
@@ -668,10 +1007,14 @@ class MainnetRailHandler:
             return self._send(o, path="REDUCE_ONLY")
 
     def halt(self, reason: str) -> Dict[str, Any]:
-        """Latches this rail (openings stop) and disarms the transport's openings. No lock, no precondition, never raises."""
-        self.halt_reason = _clean(reason) or "unspecified"
-        self._halted.set()
-        actions: List[str] = []
+        """Latches this rail in memory and on disk (RAIL_HALT_<rail>, first reason kept, W7) and disarms the transport's openings. A
+        position-holding bundle rail's transport is NOT latched (its unwind must still go, W3). No send lock, never raises."""
+        clean = _clean(reason) or "unspecified"
+        with self._state_lock:
+            if not self._halted.is_set():
+                self.halt_reason = clean
+                self._halted.set()
+        actions: List[str] = [self.state.write_halt(self.halt_reason or clean, self._ts())]
         for leaf in _leaf_transports(self.transport):
             disarm = getattr(leaf, "disarm", None)
             if callable(disarm):
@@ -680,9 +1023,9 @@ class MainnetRailHandler:
                     actions.append("TRANSPORT_OPENINGS_DISARMED")
                 except Exception as exc:
                     actions.append(f"DISARM_ERROR:{type(exc).__name__}")
-        if self.style == STYLE_BUNDLE and self.binding.unwind_orders is None:
+        if self.style == STYLE_BUNDLE and self.rail_id in POSITIONLESS_RAILS:
             try:
-                self.transport.halt(self.halt_reason)
+                self.transport.halt(self.halt_reason or clean)
                 actions.append("TRANSPORT_HALTED")
             except Exception as exc:
                 actions.append(f"TRANSPORT_HALT_ERROR:{type(exc).__name__}")
@@ -696,25 +1039,47 @@ class MainnetRailHandler:
                                   proof_gate_passed=False, reduce_only=True)
         return self._check_order(_order_of(it))
 
+    def _cancel_open_order(self, cloid: str, info: Mapping[str, Any]) -> Dict[str, Any]:
+        t = self.transport
+        if isinstance(t, HLUniversalTransport):
+            ans = t.cancel_by_cloid(info.get("venue") or VENUE_HL, info.get("symbol"), cloid)
+        elif isinstance(t, (CexRoutingTransport, CexSignedTransport)):
+            ans = t.cancel_by_cloid(info.get("venue"), info.get("symbol"), cloid)
+        elif isinstance(t, (DeribitV2SignedTransport, KalshiRestTransport, PolymarketClobTransport)):
+            ans = t.cancel(cloid)
+        else:
+            return {"intent_id": info.get("intent_id"), "status": "NO_CANCEL_FOR_MARKET_DEAL"}
+        status = ans.get("status") if isinstance(ans, Mapping) else type(ans).__name__
+        return {"intent_id": info.get("intent_id"), "status": _clean(str(status), 48)}
+
     def flatten(self, reason: str) -> Dict[str, Any]:
-        """Cancels this rail's open bundles, sends its unwind provider's reduce-only orders (never blocked, W3) and, for a bundle
-        rail, latches the transport's own halt. Raises FlattenUnwinderMissing at the end when a position-holding rail has no
-        unwind provider (the launcher then reports HANDLER_ERROR for it)."""
+        """Cancels this rail's tracked openings and every bundle that may be live (remote cancels retried), sends the unwind provider's
+        reduce-only orders (never blocked, W3) and, for a positionless bundle rail only, latches the transport. Raises
+        FlattenUnwinderMissing at the end when a position-holding rail has no unwind provider (the launcher reports HANDLER_ERROR)."""
         clean = _clean(reason) or "unspecified"
-        report: Dict[str, Any] = {"rail_id": self.rail_id, "reason": clean, "cancelled_bundles": [], "unwind": [], "errors": []}
-        if self._flattening:
-            report["errors"].append("FLATTEN_ALREADY_RUNNING")
-            return report
-        got_lock = self._lock.acquire(timeout=FLATTEN_LOCK_TIMEOUT_S)
-        if not got_lock:
-            report["errors"].append("FLATTEN_PROCEEDED_WITHOUT_HANDLER_LOCK")
-        self._flattening = True
+        report: Dict[str, Any] = {"rail_id": self.rail_id, "reason": clean, "cancelled_orders": [], "cancelled_bundles": [],
+                                  "unwind": [], "errors": []}
+        with self._state_lock:                            # atomic check-and-set, released before any network I/O
+            if self._flattening:
+                report["errors"].append("FLATTEN_ALREADY_RUNNING")
+                return report
+            self._flattening = True
         missing = False
         try:
+            with self._state_lock:
+                open_orders = list(self._open_orders.items())
+                bundles = list(self._bundles.items())
+            for cloid, info in open_orders:
+                try:
+                    report["cancelled_orders"].append(self._cancel_open_order(cloid, info))
+                    with self._state_lock:
+                        self._open_orders.pop(cloid, None)
+                except Exception as exc:                  # kept: the next flatten tries again
+                    report["errors"].append(f"CANCEL_ERROR:{type(exc).__name__}")
             if self.style == STYLE_BUNDLE:
-                for iid, bid in list(self._bundles.items()):
+                for iid, bid in bundles:
                     try:
-                        if self.transport.bundle_state(bid) not in _TERMINAL_BUNDLE_STATES:
+                        if self.transport.bundle_state(bid) not in _CANCEL_SKIP_STATES:
                             res = self.transport.cancel(bid, clean)
                             report["cancelled_bundles"].append({"intent_id": iid, "status": res.status, "code": res.code})
                     except Exception as exc:
@@ -738,24 +1103,27 @@ class MainnetRailHandler:
             elif self.rail_id not in POSITIONLESS_RAILS:
                 missing = True
                 report["errors"].append("NO_UNWIND_PROVIDER_OWNER_UNWINDS_BY_HAND")
-            if self.style == STYLE_BUNDLE:
+            if self.style == STYLE_BUNDLE and self.rail_id in POSITIONLESS_RAILS:
                 try:
                     self.transport.halt(clean)
                 except Exception as exc:
                     report["errors"].append(f"TRANSPORT_HALT_ERROR:{type(exc).__name__}")
         finally:
-            self._flattening = False
-            if got_lock:
-                self._lock.release()
+            with self._state_lock:
+                self._flattening = False
         self.last_flatten = report
         if missing:
             raise FlattenUnwinderMissing(self.rail_id)
         return report
 
     def posture(self) -> Dict[str, Any]:
+        try:
+            orders, session = self.state.read()
+            budget: Dict[str, Any] = {"orders_sent": orders, "session_notional_usd": _dstr(session), "state_error": None}
+        except RailStateError as exc:
+            budget = {"orders_sent": None, "session_notional_usd": None, "state_error": exc.code}
         return {"wired": True, "style": self.style, "transport": type(self.transport).__name__, "transport_arm_env": self.arm_env,
-                "transport_armed": self.transport_armed, "halted": self.halted, "halt_reason": self.halt_reason,
-                "orders_sent": self.orders_sent, "session_notional_usd": _dstr(self.session_notional_usd),
+                "transport_armed": self.transport_armed, "halted": self.halted, "halt_reason": self.halt_reason, **budget,
                 "endpoint_hosts": sorted({u.split("/")[2] for u in self.endpoints if u.count("/") >= 2}),
                 "unwind_provider": self.binding.unwind_orders is not None}
 
@@ -785,7 +1153,17 @@ class MainnetFleetRuntime:
         self.tier = MODE_TIERS[mode]
         self.policy = policy
         self._env: Mapping[str, str] = os.environ if env is None else env
+        self._clock = clock
         self.extra_mainnet_hosts = owner_hosts(extra_mainnet_hosts)
+        caps: Dict[str, Any] = {}
+        for rail, cap in dict(owner_caps_usd or {}).items():
+            if rail not in RAIL_STYLES:
+                raise MainnetWiringError("CAP_FOR_UNKNOWN_RAIL", _clean(rail))
+            caps[rail] = _money(cap, f"cap[{rail}]")
+        if mode != MODE_LIVE_MAINNET_FULL:                       # canary (and its paper preview): the canary session cap per rail
+            caps = {r: min(caps.get(r, policy.max_session_notional_usd), policy.max_session_notional_usd) for r in RAIL_STYLES}
+        launcher_mode = fleet.MODE_SHADOW_DRY_RUN if mode == MODE_PAPER_SHADOW else fleet.MODE_LIVE_OWNER_ARMED
+        self.launcher = fleet.UniversalFleetLauncher(state_dir, mode=launcher_mode, venue_caps_usd=caps, env=self._env, clock=clock)
         self.handlers: Dict[str, MainnetRailHandler] = {}
         self.wiring: Dict[str, Dict[str, Any]] = {}
         for b in bindings:
@@ -794,18 +1172,8 @@ class MainnetFleetRuntime:
             if b.rail_id in self.handlers:
                 raise MainnetWiringError("RAIL_WIRED_TWICE", b.rail_id)
             self.wiring[b.rail_id] = assert_mainnet_transport(b.rail_id, b.transport, mode=mode, extra_hosts=self.extra_mainnet_hosts)
-            self.handlers[b.rail_id] = MainnetRailHandler(b, mode=mode, policy=policy, env=self._env)
-        caps: Dict[str, Any] = {}
-        owner = dict(owner_caps_usd or {})
-        for rail, cap in owner.items():
-            if rail not in RAIL_STYLES:
-                raise MainnetWiringError("CAP_FOR_UNKNOWN_RAIL", _clean(rail))
-            caps[rail] = _money(cap, f"cap[{rail}]")
-        if mode != MODE_LIVE_MAINNET_FULL:                       # canary (and its paper preview): the canary session cap per rail
-            caps = {r: min(caps.get(r, policy.max_session_notional_usd), policy.max_session_notional_usd) for r in RAIL_STYLES}
-        launcher_mode = fleet.MODE_SHADOW_DRY_RUN if mode == MODE_PAPER_SHADOW else fleet.MODE_LIVE_OWNER_ARMED
-        self._clock = clock
-        self.launcher = fleet.UniversalFleetLauncher(state_dir, mode=launcher_mode, venue_caps_usd=caps, env=self._env, clock=clock)
+            self.handlers[b.rail_id] = MainnetRailHandler(b, mode=mode, policy=policy, env=self._env, state_dir=state_dir,
+                                                          clock=clock)
         for rail in fleet.VENUE_RAILS:
             if rail in self.handlers:
                 self.launcher.register_rail(rail, self.handlers[rail])
@@ -827,6 +1195,16 @@ class MainnetFleetRuntime:
         return {"module": MODULE_ID, "mode": self.mode, "tier": self.tier, "live_order_capable": LIVE_ORDER_CAPABLE,
                 "strict_mainnet_only": STRICT_MAINNET_ONLY, "testnet_allowed": TESTNET_ALLOWED, "canary_policy": self.policy.to_dict()}
 
+    def _ts(self) -> str:
+        """UTC timestamp for the runtime's own journal records, from the same clock the launcher uses (naive ISO, microseconds)."""
+        try:
+            dt = self._clock() if self._clock is not None else datetime.now(timezone.utc)
+            if not isinstance(dt, datetime) or dt.tzinfo is None:
+                raise ValueError("clock must return an aware datetime")
+        except Exception:
+            dt = datetime.now(timezone.utc)
+        return dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat(timespec="microseconds")
+
     def _paper_cycle(self, intents: List[fleet.StrategyIntent]) -> Dict[str, Any]:
         launcher_rep = self.launcher.run_cycle(intents)                     # SHADOW_DRY_RUN: no handler is ever called
         spec_checks: Dict[str, Any] = {}
@@ -840,17 +1218,18 @@ class MainnetFleetRuntime:
         ordered = sorted(intents, key=lambda i: (fleet.VENUE_RAILS.index(i.rail_id), i.intent_id))
         seen: Set[str] = set()
         pre_blocked: List[Dict[str, Any]] = []
-        admitted: List[fleet.StrategyIntent] = []
+        openings: List[fleet.StrategyIntent] = []
         reductions: List[fleet.StrategyIntent] = []
-        reserved: Dict[str, Tuple[int, Decimal]] = {}
         for it in ordered:
             if it.intent_id in seen:
                 pre_blocked.append(self._blocked(it, ["DUPLICATE_INTENT_ID_IN_BATCH"]))
                 continue
             seen.add(it.intent_id)
-            if it.reduce_only:
-                reductions.append(it)
-                continue
+            (reductions if it.reduce_only else openings).append(it)
+        reduced = [self._reduce(it, self._ts()) for it in reductions]   # BEFORE any opening is admitted (review P1-3)
+        admitted: List[fleet.StrategyIntent] = []
+        reserved: Dict[str, Tuple[int, Decimal]] = {}
+        for it in openings:
             h = self.handlers.get(it.rail_id)
             if h is None:
                 pre_blocked.append(self._blocked(it, ["RAIL_NOT_WIRED"]))
@@ -862,21 +1241,24 @@ class MainnetFleetRuntime:
                 continue
             reserved[it.rail_id] = (n + 1, _EXACT.add(amt, it.notional_usd))
             admitted.append(it)
-        ts = self._ts()
-        reduced = [self._reduce(it, ts) for it in reductions]           # risk comes down before any new risk goes on
         launcher_rep = self.launcher.run_cycle(admitted)
         decisions: List[Dict[str, Any]] = []
         for d in launcher_rep["decisions"]:
             h = self.handlers.get(d["rail_id"])
-            rec = h.outcomes.get(d["intent_id"]) if h and d["status"] in ("DISPATCHED", "DISPATCH_ERROR_UNCONFIRMED") else None
+            handled = d["status"] in ("DISPATCHED", "DISPATCH_ERROR_UNCONFIRMED") or "BLOCKED_AT_HANDLER" in d["live_block_reasons"]
+            rec = h.outcomes.get(d["intent_id"]) if h and handled else None
             decisions.append({**d, "path": "LAUNCHER", "rail_outcome": rec["rail_outcome"] if rec else None,
-                              "rail_detail": rec["detail"] if rec else []})
+                              "rail_detail": rec["detail"] if rec else [],
+                              "payload_notional_usd": rec["payload_notional_usd"] if rec else None})
         decisions += pre_blocked
         decisions += reduced
         at_risk = Decimal(0)
         for d in decisions:
             if not d.get("reduce_only") and d.get("rail_outcome") in _AT_RISK_OUTCOMES:
-                at_risk = _EXACT.add(at_risk, _money(d["notional_usd"], "notional_usd"))
+                amount = _money(d["notional_usd"], "notional_usd")
+                if d.get("payload_notional_usd") is not None:
+                    amount = max(amount, _money(d["payload_notional_usd"], "payload_notional_usd"))
+                at_risk = _EXACT.add(at_risk, amount)
         journal_error = None
         try:
             self.launcher.journal.append("MAINNET_RUNTIME_CYCLE", {
@@ -892,22 +1274,12 @@ class MainnetFleetRuntime:
         return {**self._base_report(), "launcher": launcher_rep, "decisions": decisions, "rails": rails,
                 "live_capital_at_risk_usd": _dstr(at_risk), "runtime_journal_error": journal_error}
 
-    def _ts(self) -> str:
-        """UTC timestamp for the runtime's own journal records, from the same clock the launcher uses (naive ISO, microseconds)."""
-        try:
-            dt = self._clock() if self._clock is not None else datetime.now(timezone.utc)
-            if not isinstance(dt, datetime) or dt.tzinfo is None:
-                raise ValueError("clock must return an aware datetime")
-        except Exception:
-            dt = datetime.now(timezone.utc)
-        return dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat(timespec="microseconds")
-
     @staticmethod
     def _blocked(it: fleet.StrategyIntent, reasons: List[str]) -> Dict[str, Any]:
         return {"intent_id": it.intent_id, "rail_id": it.rail_id, "strategy_id": it.strategy_id, "symbol": it.symbol, "side": it.side,
                 "notional_usd": _dstr(it.notional_usd), "reduce_only": it.reduce_only, "client_id": it.client_id, "path": "RUNTIME_GATE",
                 "status": "BLOCKED", "live_block_reasons": list(reasons), "would_dispatch_live": False, "rail_outcome": None,
-                "rail_detail": []}
+                "rail_detail": [], "payload_notional_usd": None}
 
     def _reduce(self, it: fleet.StrategyIntent, ts: str) -> Dict[str, Any]:
         """W3: a reduction goes whatever the arming, caps or halts; only a proven earlier dispatch of the same id stops it."""
@@ -934,7 +1306,7 @@ class MainnetFleetRuntime:
                 "notional_usd": _dstr(it.notional_usd), "reduce_only": True, "client_id": it.client_id, "path": "REDUCE_ONLY",
                 "status": "DISPATCHED" if rec["sent"] else "BLOCKED", "live_block_reasons": [] if rec["sent"] else rec["detail"],
                 "would_dispatch_live": rec["sent"], "rail_outcome": rec["rail_outcome"], "rail_detail": rec["detail"],
-                "write_ahead": write_ahead}
+                "payload_notional_usd": None, "write_ahead": write_ahead}
 
     # ---- halt and status
     def emergency_global_halt(self, reason: str) -> Dict[str, Any]:
@@ -992,13 +1364,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out: Dict[str, Any] = {"module": MODULE_ID, "mode": mode, "allow_network": bool(args.allow_network)}
     code = 0
     if args.emergency_halt is not None:
-        out["emergency_halt"] = MainnetFleetRuntime(args.state_dir, mode=mode).emergency_global_halt(args.emergency_halt)
+        halt = MainnetFleetRuntime(args.state_dir, mode=mode).emergency_global_halt(args.emergency_halt)
+        out["emergency_halt"] = halt
+        halt_file = halt.get("global_halt_file") if isinstance(halt, Mapping) else None
+        if not (isinstance(halt_file, Mapping) and halt_file.get("written") is True):
+            code = 1                                      # the latch is in memory only: the owner must know (review P1-6)
     if args.probe_mainnet_specs:
         probe = MainnetSpecProbe(StrictMainnetHttpClient(allow_network=bool(args.allow_network)),
                                  polymarket_token_ids=tuple(args.polymarket_token_id))
         report = probe.probe_all()
         out["probe"] = report.to_dict()
-        code = 0 if report.ok else 1
+        if not report.ok:
+            code = 1
     if args.status or (args.emergency_halt is None and not args.probe_mainnet_specs):
         out["status"] = MainnetFleetRuntime(args.state_dir, mode=mode).status()
     sys.stdout.write(json.dumps(out, sort_keys=True, indent=2, default=str) + "\n")
@@ -1008,8 +1385,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 __all__ = [
     "LIVE_ORDER_CAPABLE", "STRICT_MAINNET_ONLY", "TESTNET_ALLOWED", "MODE_PAPER_SHADOW", "MODE_LIVE_MAINNET_CANARY",
     "MODE_LIVE_MAINNET_FULL", "RUNTIME_MODES", "MAINNET_MODE_ENV", "HARD_MAX_CANARY_ORDER_USD", "MicroCanaryPolicy", "RailBinding",
-    "MainnetRailHandler", "MainnetFleetRuntime", "MainnetWiringError", "PaperModeNeverSends", "SendUnconfirmed",
-    "FlattenUnwinderMissing", "venue_cloid", "transport_arm_env", "transport_urls", "assert_mainnet_transport", "main",
+    "MainnetRailHandler", "MainnetFleetRuntime", "MainnetWiringError", "RailStateError", "DurableRailState", "PaperModeNeverSends",
+    "SendUnconfirmed", "FlattenUnwinderMissing", "venue_cloid", "transport_arm_env", "transport_urls", "assert_mainnet_transport",
+    "main",
 ]
 
 
