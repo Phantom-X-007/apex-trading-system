@@ -1231,9 +1231,7 @@ def evaluate_ground_truth_snapshot(
         },
         "coupling_12_g2_x_m5_high_conviction_shorts": g2_x_m5_confluence,
     }
-    digest = _sha256_canonical(report)
-    report["snapshot_sha256"] = digest
-    report["content_sha256"] = digest
+    report["snapshot_sha256"] = _sha256_canonical(report)
     return report
 
 

@@ -1118,9 +1118,7 @@ def build_usd_rate_map(
         "stress_gate": stress_gate.to_dict(),
         "rejected_inputs": rejected,
     }
-    digest = _sha256_canonical(payload)
-    payload["snapshot_sha256"] = digest
-    payload["content_sha256"] = digest
+    payload["snapshot_sha256"] = _sha256_canonical(payload)
     return payload
 
 

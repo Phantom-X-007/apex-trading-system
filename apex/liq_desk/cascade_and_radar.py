@@ -1449,9 +1449,7 @@ def evaluate_liq_desk_snapshot(
         "o4_manipulation_radar": o4_reports,
         "o4_vetoed_tokens": vetoed_tokens,
     }
-    digest = _sha256_canonical(report)
-    report["snapshot_sha256"] = digest
-    report["content_sha256"] = digest
+    report["snapshot_sha256"] = _sha256_canonical(report)
     return report
 
 

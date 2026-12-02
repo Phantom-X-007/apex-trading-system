@@ -601,7 +601,7 @@ def test_o2_o4_two_registered_trials_and_immediate_self_defence_veto():
     tl = build_offline_sample_timeline()
     frame0 = tl[0]
     base_snap = evaluate_liq_desk_snapshot(**frame0)
-    assert base_snap["content_sha256"] == base_snap["snapshot_sha256"]
+    assert len(base_snap["snapshot_sha256"]) == 64 and "content_sha256" not in base_snap
     assert verify_liq_desk_snapshot(base_snap) is True
 
     sealed = evaluate_o2_o4_sealed_snapshot(**frame0)
@@ -736,7 +736,7 @@ def test_v1_roc_reset_all_3_universes_mt5_demo_correlations_and_sealed_snapshot(
 def test_r1_r3_rate_desk_full_sealed_snapshot_and_invariants():
     rm = build_rates_sample()
     _assert_zero_floats(rm)
-    assert rm["content_sha256"] == rm["snapshot_sha256"]
+    assert len(rm["snapshot_sha256"]) == 64 and "content_sha256" not in rm
     assert verify_usd_rate_map_snapshot(rm) is True
     # Must cover SPX box, Deribit linear USDC box, Aave/Morpho/Kamino, sUSDe/T-Bill, HL/Binance/Bybit/OKX
     venues = {q["venue"] for q in rm["rate_quotes"]} | {b["venue"] for b in rm["box_spreads"]}
@@ -846,7 +846,7 @@ def test_s1_s3_session_desk_and_g1_g3_ground_truth_sealed_content_sha256():
     g2_frame = gto.build_offline_sample_timeline()[0]
     g2_snap = gto.evaluate_ground_truth_snapshot(**g2_frame)
     _assert_zero_floats(g2_snap)
-    assert g2_snap["content_sha256"] == g2_snap["snapshot_sha256"]
+    assert len(g2_snap["snapshot_sha256"]) == 64 and "content_sha256" not in g2_snap
     assert gto.verify_ground_truth_snapshot(g2_snap) is True
 
 
