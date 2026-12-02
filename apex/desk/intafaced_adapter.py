@@ -2388,3 +2388,187 @@ def load_r1_usd_rate_map(state_dir: Optional[Union[str, Path]] = None) -> Tuple[
     if not _verify_r1_snapshot(doc):
         return None, R1_STATUS_SHA_MISMATCH
     return doc, R1_STATUS_LOADED
+
+
+# ------------------------------------------------------------------------------------------------ Wave 49: Three-Plane Isolation Verifier
+THREE_PLANE_AUDIT_SCHEMA = "apex.intafaced_three_plane_audit.v1"
+
+
+def _plane_fingerprint(identifier: Optional[str]) -> Optional[str]:
+    """Return a 16-hex SHA-256 fingerprint of a plane identifier without echoing any raw address or secret."""
+    if identifier is None:
+        return None
+    norm = str(identifier).strip().lower()
+    if not norm:
+        return None
+    return hashlib.sha256(f"apex-plane-v1:{norm}".encode("utf-8")).hexdigest()[:16]
+
+
+def _to_exact_decimal(value: Any) -> Optional[Decimal]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, (int, str)):
+        try:
+            d = Decimal(str(value).strip())
+            return d if d.is_finite() else None
+        except Exception:
+            return None
+    return None
+
+
+def audit_three_plane_isolation(
+    *,
+    apex_account_mode: str = "unified",
+    builder_address_mode: str = "standard",
+    apex_plane_id: Optional[str] = "apex-unified-prop-plane",
+    builder_plane_id: Optional[str] = "intafaced-standard-builder-plane",
+    customer_plane_id: Optional[str] = "intafaced-turnkey-self-custody-plane",
+    builder_fee_accrues_to_apex: bool = False,
+    apex_reads_customer_orders: bool = False,
+    apex_holds_customer_funds: bool = False,
+    customer_custody_model: str = "turnkey_self_custody",
+    risk_limits_source: str = "trader_questionnaire",
+    sanctions_list_count: int = 4,
+    spec_overrides: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Mechanical fail-closed audit of APEX <-> Intafaced Three-Plane Isolation & Locked 2026-11-23 Split.
+
+    Returns a float-free, address-free dictionary sealed with canonical ``audit_sha256``.
+    Any breach of plane separation, customer-order/fund access, unified-vs-standard mode isolation,
+    or drift from ``INTAFACED_LOCKED_SPEC`` sets ``ok = False`` and records explicit violation codes.
+    """
+    violations: List[str] = []
+
+    if str(apex_account_mode).strip().lower() != INTAFACED_LOCKED_SPEC["apex_account_mode"]:
+        violations.append(f"APEX_ACCOUNT_MODE_MISMATCH:{apex_account_mode}")
+    if str(builder_address_mode).strip().lower() != INTAFACED_LOCKED_SPEC["builder_address_mode"]:
+        violations.append(f"BUILDER_ADDRESS_MODE_MISMATCH:{builder_address_mode}")
+    if builder_fee_accrues_to_apex is not False:
+        violations.append("BUILDER_FEE_MUST_NOT_ACCRUE_TO_APEX")
+    if apex_reads_customer_orders is not False:
+        violations.append("APEX_MUST_NEVER_READ_CUSTOMER_ORDERS")
+    if apex_holds_customer_funds is not False:
+        violations.append("APEX_MUST_NEVER_HOLD_CUSTOMER_FUNDS")
+    if str(customer_custody_model).strip().lower() != "turnkey_self_custody":
+        violations.append(f"CUSTOMER_CUSTODY_MODEL_DRIFT:{customer_custody_model}")
+    if str(risk_limits_source).strip().lower() != "trader_questionnaire":
+        violations.append(f"RISK_LIMITS_SOURCE_FORBIDDEN:{risk_limits_source}")
+    if type(sanctions_list_count) is not int or sanctions_list_count != 4:
+        violations.append("OPENSANCTIONS_LIST_COUNT_MUST_BE_4")
+
+    p1 = _plane_fingerprint(apex_plane_id)
+    p2 = _plane_fingerprint(builder_plane_id)
+    p3 = _plane_fingerprint(customer_plane_id)
+    if not p1 or not p2 or not p3:
+        violations.append("MISSING_PLANE_IDENTIFIER")
+    elif len({p1, p2, p3}) != 3:
+        violations.append("PLANE_IDENTIFIER_COLLISION_ISOLATION_BREACH")
+
+    # Verify locked 2026-11-23 economic & risk parameters with exact Decimal arithmetic
+    ov = dict(spec_overrides or {})
+    decimal_checks = (
+        ("perp_builder_fee_frac", INTAFACED_LOCKED_SPEC["perp_builder_fee_frac"]),
+        ("all_in_taker_frac", INTAFACED_LOCKED_SPEC["all_in_taker_frac"]),
+        ("spot_builder_fee_frac", INTAFACED_LOCKED_SPEC["spot_builder_fee_frac"]),
+        ("default_slippage_frac", INTAFACED_LOCKED_SPEC["default_slippage_frac"]),
+        ("stop_loss_slippage_frac", INTAFACED_LOCKED_SPEC["stop_loss_slippage_frac"]),
+        ("one_click_cap_usd", INTAFACED_LOCKED_SPEC["one_click_cap_usd"]),
+        ("margin_warning_frac", INTAFACED_LOCKED_SPEC["margin_warning_frac"]),
+        ("transfer_card_fx_markup_frac", INTAFACED_LOCKED_SPEC["transfer_card_fx_markup_frac"]),
+    )
+    checked_decimals: Dict[str, str] = {}
+    for key, expected in decimal_checks:
+        raw = ov.get(key, expected)
+        actual = _to_exact_decimal(raw)
+        if actual is None or actual != expected:
+            violations.append(f"LOCKED_SPEC_DRIFT:{key}")
+            checked_decimals[key] = "INVALID"
+        else:
+            checked_decimals[key] = _wire_decimal(actual)
+
+    ref_t1 = _to_exact_decimal(ov.get("referral_tier1_frac", INTAFACED_LOCKED_SPEC["referral_share_frac"]["tier_1"]))
+    ref_t2 = _to_exact_decimal(ov.get("referral_tier2_frac", INTAFACED_LOCKED_SPEC["referral_share_frac"]["tier_2"]))
+    if ref_t1 != INTAFACED_LOCKED_SPEC["referral_share_frac"]["tier_1"]:
+        violations.append("LOCKED_SPEC_DRIFT:referral_tier1_frac")
+    if ref_t2 != INTAFACED_LOCKED_SPEC["referral_share_frac"]["tier_2"]:
+        violations.append("LOCKED_SPEC_DRIFT:referral_tier2_frac")
+    if ov.get("referral_lifetime_volume_capped", True) is not True:
+        violations.append("LOCKED_SPEC_DRIFT:referral_lifetime_volume_capped")
+    if ov.get("stop_loss_reduce_only", True) is not True:
+        violations.append("LOCKED_SPEC_DRIFT:stop_loss_reduce_only")
+    if str(ov.get("copy_trading_v1_scope", INTAFACED_LOCKED_SPEC["copy_trading_v1_scope"])) != "TRADING_FEE_SHARE_ONLY":
+        violations.append("LOCKED_SPEC_DRIFT:copy_trading_v1_scope")
+
+    routing = build_hedge_routing_descriptor()
+    if routing.get("drift_status") != ROUTE_STATUS_PERMANENTLY_BLOCKED:
+        violations.append("DRIFT_NOT_PERMANENTLY_BLOCKED")
+    if routing.get("mt5_status") != ROUTE_STATUS_DEMO_ONLY:
+        violations.append("MT5_NOT_DEMO_ONLY")
+    if PAPER_SHADOW_ONLY is not True or LIVE_ORDER_CAPABLE is not False:
+        violations.append("ADAPTER_NOT_PAPER_SHADOW_ONLY")
+
+    doc: Dict[str, Any] = {
+        "schema": THREE_PLANE_AUDIT_SCHEMA,
+        "locked_on": INTAFACED_LOCKED_SPEC["locked_on"],
+        "ok": len(violations) == 0,
+        "three_plane_isolated": len(violations) == 0,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "planes": {
+            "plane_1_apex_proprietary": {
+                "account_mode": str(apex_account_mode).strip().lower(),
+                "fingerprint16": p1,
+                "reads_customer_orders": bool(apex_reads_customer_orders),
+                "holds_customer_funds": bool(apex_holds_customer_funds),
+                "receives_builder_fee": bool(builder_fee_accrues_to_apex),
+            },
+            "plane_2_intafaced_builder": {
+                "account_mode": str(builder_address_mode).strip().lower(),
+                "fingerprint16": p2,
+                "perp_builder_fee_frac": checked_decimals["perp_builder_fee_frac"],
+                "all_in_taker_frac": checked_decimals["all_in_taker_frac"],
+                "spot_builder_fee_frac": checked_decimals["spot_builder_fee_frac"],
+                "copy_trading_v1_scope": INTAFACED_LOCKED_SPEC["copy_trading_v1_scope"],
+            },
+            "plane_3_customer_self_custody": {
+                "fingerprint16": p3,
+                "custody_model": str(customer_custody_model).strip().lower(),
+                "risk_limits_source": str(risk_limits_source).strip().lower(),
+                "sanctions_list_count": sanctions_list_count if type(sanctions_list_count) is int else -1,
+                "default_slippage_frac": checked_decimals["default_slippage_frac"],
+                "stop_loss_slippage_frac": checked_decimals["stop_loss_slippage_frac"],
+                "stop_loss_reduce_only": bool(ov.get("stop_loss_reduce_only", True)),
+                "one_click_cap_usd": checked_decimals["one_click_cap_usd"],
+                "margin_warning_frac": checked_decimals["margin_warning_frac"],
+                "transfer_card_fx_markup_frac": checked_decimals["transfer_card_fx_markup_frac"],
+                "referral_tier1_frac": _wire_decimal(ref_t1) if ref_t1 is not None else "INVALID",
+                "referral_tier2_frac": _wire_decimal(ref_t2) if ref_t2 is not None else "INVALID",
+                "referral_lifetime_volume_capped": bool(ov.get("referral_lifetime_volume_capped", True)),
+            },
+        },
+        "routing_guards": {
+            "hedge_routing_sha256": routing["routing_sha256"],
+            "drift_status": routing["drift_status"],
+            "mt5_status": routing["mt5_status"],
+        },
+        "violations": sorted(set(violations)),
+    }
+    doc["audit_sha256"] = _canonical_json_sha256(doc)
+    return doc
+
+
+def verify_three_plane_audit_certificate(doc: Mapping[str, Any]) -> Tuple[bool, str]:
+    """Fail-closed SHA-256 and invariant verifier for an ``audit_three_plane_isolation`` certificate."""
+    if not isinstance(doc, Mapping) or doc.get("schema") != THREE_PLANE_AUDIT_SCHEMA:
+        return False, "invalid_schema"
+    digest = doc.get("audit_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return False, "invalid_digest"
+    body = {k: v for k, v in doc.items() if k != "audit_sha256"}
+    if _canonical_json_sha256(body) != digest:
+        return False, "digest_mismatch"
+    if doc.get("ok") is not True or doc.get("three_plane_isolated") is not True or doc.get("violations"):
+        return False, "isolation_failed"
+    return True, "ok"

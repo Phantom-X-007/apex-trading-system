@@ -1247,6 +1247,208 @@ class AdminRegistryStore:
         self._persist_if_configured()
         return rec
 
+    # ------------------------------------------------------------------ Wave 49: Seat lifecycle (issue/rotate/revoke/expire)
+    def _seat_store(self) -> Dict[str, Dict[str, Any]]:
+        if not hasattr(self, "_managed_seats"):
+            self._managed_seats: Dict[str, Dict[str, Any]] = {}
+        return self._managed_seats
+
+    @staticmethod
+    def _seat_token_hash(tenant_id: str, seat_id: str, raw_token: str) -> str:
+        if not isinstance(raw_token, str) or len(raw_token.strip()) < 12 or len(raw_token) > 256:
+            raise ValueError("raw_token must be 12..256 chars")
+        return hashlib.sha256(f"apex-acp-seat-v1:{tenant_id}:{seat_id}:{raw_token}".encode("utf-8")).hexdigest()
+
+    def issue_seat(
+        self,
+        tenant_id: str,
+        *,
+        seat_id: str,
+        user_id: str,
+        role: str,
+        raw_token: str,
+        expires_at: Optional[str] = None,
+        actor_role: str = "SUPER_ADMIN",
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Issue a commercial seat (stores ONLY hashed digest + 16-hex fingerprint, never the raw token)."""
+        for_viewer_guard(actor_role)
+        tenant = self.get_tenant(tenant_id)
+        if tenant.status not in {"ACTIVE", "TRIAL"}:
+            raise ValueError(f"Cannot issue seat for {tenant.status} tenant {tenant_id!r}")
+        if role not in {"LICENSED_TENANT_ADMIN", "LICENSED_PRO_TRADER", "VIEWER"}:
+            raise ValueError(f"Unsupported commercial seat role: {role!r}")
+        if not isinstance(seat_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,63}", seat_id):
+            raise ValueError(f"Invalid seat_id: {seat_id!r}")
+        assert_no_secrets({"user_id": user_id})
+        now = _utc_now(now_utc)
+        self.expire_seats(now_utc=now, actor_role=actor_role)
+        seats = self._seat_store()
+        key = f"{tenant_id}:{seat_id}"
+        if key in seats:
+            raise ValueError(f"Seat already exists: {seat_id!r}")
+        active_count = sum(1 for s in seats.values() if s["tenant_id"] == tenant_id and s["status"] == "ACTIVE")
+        if active_count >= tenant.max_seats:
+            raise ValueError(f"SEAT_CAP_EXCEEDED: tenant {tenant_id!r} at {tenant.max_seats} active seats")
+        if expires_at is not None:
+            exp_dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if exp_dt <= now:
+                raise ValueError("expires_at must be in the future")
+        token_hash = self._seat_token_hash(tenant_id, seat_id, raw_token)
+        fp = fingerprint_session_token(raw_token)
+        rec = {
+            "seat_id": seat_id,
+            "tenant_id": tenant_id,
+            "tier": tenant.tier,
+            "masked_user_id": mask_user_identifier(user_id),
+            "role": role,
+            "token_fingerprint": fp,
+            "token_hash": token_hash,
+            "status": "ACTIVE",
+            "issued_at": _iso_utc(now),
+            "expires_at": expires_at,
+            "rotation_count": 0,
+            "rotated_at": None,
+            "revoked_at": None,
+            "revocation_reason": None,
+        }
+        seats[key] = rec
+        self._append_audit(
+            action="SEAT_ISSUED",
+            tenant_id=tenant_id,
+            summary=f"Issued seat {seat_id} ({role}) fp={fp}",
+            details={"seat_id": seat_id, "role": role, "token_fingerprint": fp, "expires_at": expires_at},
+            now_utc=now,
+        )
+        return {k: v for k, v in rec.items() if k != "token_hash"}
+
+    def rotate_seat(
+        self,
+        tenant_id: str,
+        *,
+        seat_id: str,
+        new_raw_token: str,
+        expires_at: Optional[str] = None,
+        actor_role: str = "SUPER_ADMIN",
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        for_viewer_guard(actor_role)
+        now = _utc_now(now_utc)
+        self.expire_seats(now_utc=now, actor_role=actor_role)
+        seats = self._seat_store()
+        key = f"{tenant_id}:{seat_id}"
+        rec = seats.get(key)
+        if rec is None:
+            raise KeyError(f"Unknown seat: {seat_id!r}")
+        if rec["status"] != "ACTIVE":
+            raise ValueError(f"Cannot rotate {rec['status']} seat {seat_id!r}")
+        new_hash = self._seat_token_hash(tenant_id, seat_id, new_raw_token)
+        if hmac.compare_digest(rec["token_hash"], new_hash):
+            raise ValueError("Rotated seat token must differ from active token")
+        new_fp = fingerprint_session_token(new_raw_token)
+        if expires_at is not None:
+            exp_dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if exp_dt <= now:
+                raise ValueError("expires_at must be in the future")
+            rec["expires_at"] = expires_at
+        rec["token_hash"] = new_hash
+        rec["token_fingerprint"] = new_fp
+        rec["rotation_count"] += 1
+        rec["rotated_at"] = _iso_utc(now)
+        self._append_audit(
+            action="SEAT_ROTATED",
+            tenant_id=tenant_id,
+            summary=f"Rotated seat {seat_id} (rotation #{rec['rotation_count']}) fp={new_fp}",
+            details={"seat_id": seat_id, "rotation_count": rec["rotation_count"], "token_fingerprint": new_fp},
+            now_utc=now,
+        )
+        return {k: v for k, v in rec.items() if k != "token_hash"}
+
+    def revoke_seat(
+        self,
+        tenant_id: str,
+        *,
+        seat_id: str,
+        reason: str = "admin_revoked",
+        actor_role: str = "SUPER_ADMIN",
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        for_viewer_guard(actor_role)
+        assert_no_secrets({"reason": reason})
+        now = _utc_now(now_utc)
+        seats = self._seat_store()
+        key = f"{tenant_id}:{seat_id}"
+        rec = seats.get(key)
+        if rec is None:
+            raise KeyError(f"Unknown seat: {seat_id!r}")
+        rec["status"] = "REVOKED"
+        rec["revoked_at"] = _iso_utc(now)
+        rec["revocation_reason"] = reason.strip()[:120]
+        self._append_audit(
+            action="SEAT_REVOKED",
+            tenant_id=tenant_id,
+            summary=f"Revoked seat {seat_id} ({rec['revocation_reason']})",
+            details={"seat_id": seat_id, "reason": rec["revocation_reason"], "token_fingerprint": rec["token_fingerprint"]},
+            now_utc=now,
+        )
+        return {k: v for k, v in rec.items() if k != "token_hash"}
+
+    def expire_seats(
+        self,
+        *,
+        now_utc: Optional[datetime] = None,
+        actor_role: str = "SUPER_ADMIN",
+    ) -> List[str]:
+        for_viewer_guard(actor_role)
+        now = _utc_now(now_utc)
+        expired: List[str] = []
+        for rec in self._seat_store().values():
+            if rec["status"] != "ACTIVE" or not rec.get("expires_at"):
+                continue
+            exp_dt = datetime.fromisoformat(str(rec["expires_at"]).replace("Z", "+00:00"))
+            if now >= exp_dt:
+                rec["status"] = "EXPIRED"
+                expired.append(rec["seat_id"])
+                self._append_audit(
+                    action="SEAT_EXPIRED",
+                    tenant_id=rec["tenant_id"],
+                    summary=f"Expired seat {rec['seat_id']} (ttl reached)",
+                    details={"seat_id": rec["seat_id"], "expires_at": rec["expires_at"]},
+                    now_utc=now,
+                )
+        return sorted(expired)
+
+    def verify_seat_token(
+        self,
+        tenant_id: str,
+        *,
+        seat_id: str,
+        raw_token: str,
+        now_utc: Optional[datetime] = None,
+    ) -> Tuple[bool, str]:
+        tenant = self._tenants.get(tenant_id)
+        if tenant is None or tenant.status not in {"ACTIVE", "TRIAL"}:
+            return False, "tenant_inactive"
+        rec = self._seat_store().get(f"{tenant_id}:{seat_id}")
+        if rec is None:
+            return False, "seat_unknown"
+        if rec["status"] == "REVOKED":
+            return False, "seat_revoked"
+        now = _utc_now(now_utc)
+        if rec["status"] == "EXPIRED":
+            return False, "seat_expired"
+        if rec.get("expires_at"):
+            exp_dt = datetime.fromisoformat(str(rec["expires_at"]).replace("Z", "+00:00"))
+            if now >= exp_dt:
+                return False, "seat_expired"
+        try:
+            cand = self._seat_token_hash(tenant_id, seat_id, raw_token)
+        except ValueError:
+            return False, "invalid_token"
+        if not hmac.compare_digest(rec["token_hash"], cand):
+            return False, "token_mismatch"
+        return True, "ok"
+
     def update_tenant_status(
         self,
         tenant_id: str,

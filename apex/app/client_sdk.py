@@ -1938,6 +1938,97 @@ def generate_tenant_bundle(
     }
 
 
+_HTTP_MUTATING_METHODS = frozenset({"post", "put", "patch", "delete", "options", "trace"})
+
+
+def verify_openapi_contract(spec: Mapping[str, Any]) -> Dict[str, Any]:
+    """Fail-closed verifier for the APEX TERMINAL OpenAPI 3.1 contract against the licensed read-only surface.
+
+    Checks:
+      1. ``openapi`` starts with ``"3.1."`` and ``info.version`` matches ``SDK_VERSION``.
+      2. ``paths`` matches ``LICENSED_TERMINAL_ENDPOINTS`` exactly (no missing or unauthorized routes).
+      3. Every path exposes strictly HTTP ``get`` only (zero mutating methods).
+      4. ``/api/ping`` permits unauthenticated access (``security == []``); all other routes require ``ApexTokenAuth``.
+      5. ``/api/stream`` declares ``text/event-stream`` and ``application/json`` 200 responses.
+      6. ``components.securitySchemes.ApexTokenAuth`` uses header ``X-APEX-Token`` and
+         ``components.parameters.ApexEditionHeader`` defines header ``X-APEX-Edition``.
+    """
+    violations: List[str] = []
+    if not isinstance(spec, Mapping):
+        return {
+            "ok": False,
+            "openapi_version": None,
+            "sdk_version": SDK_VERSION,
+            "endpoint_count": 0,
+            "endpoints": [],
+            "violations": ["SPEC_NOT_MAPPING"],
+        }
+
+    oa_ver = str(spec.get("openapi") or "")
+    if not oa_ver.startswith("3.1."):
+        violations.append(f"OPENAPI_VERSION_UNSUPPORTED:{oa_ver or 'missing'}")
+
+    info = spec.get("info") if isinstance(spec.get("info"), Mapping) else {}
+    spec_ver = str(info.get("version") or "")
+    if spec_ver != SDK_VERSION:
+        violations.append(f"SDK_VERSION_MISMATCH:{spec_ver or 'missing'}!={SDK_VERSION}")
+
+    paths = spec.get("paths") if isinstance(spec.get("paths"), Mapping) else {}
+    expected_paths = set(LICENSED_TERMINAL_ENDPOINTS)
+    actual_paths = set(paths.keys())
+    for missing in sorted(expected_paths - actual_paths):
+        violations.append(f"MISSING_ENDPOINT:{missing}")
+    for extra in sorted(actual_paths - expected_paths):
+        violations.append(f"UNAUTHORIZED_ENDPOINT:{extra}")
+
+    for ep in sorted(actual_paths & expected_paths):
+        item = paths.get(ep)
+        if not isinstance(item, Mapping):
+            violations.append(f"INVALID_PATH_ITEM:{ep}")
+            continue
+        methods = {k.lower() for k in item.keys() if k.lower() in (_HTTP_MUTATING_METHODS | {"get", "head"})}
+        if "get" not in methods:
+            violations.append(f"MISSING_GET_OPERATION:{ep}")
+        for bad_m in sorted(methods & _HTTP_MUTATING_METHODS):
+            violations.append(f"MUTATING_METHOD_FORBIDDEN:{ep}:{bad_m}")
+        op = item.get("get") if isinstance(item.get("get"), Mapping) else {}
+        sec = op.get("security")
+        if ep == "/api/ping":
+            if sec != []:
+                violations.append("PING_MUST_ALLOW_UNAUTHENTICATED")
+        else:
+            if not (isinstance(sec, list) and any(isinstance(s, Mapping) and "ApexTokenAuth" in s for s in sec)):
+                violations.append(f"ENDPOINT_MISSING_TOKEN_AUTH:{ep}")
+        if ep == "/api/stream":
+            res200 = (op.get("responses") or {}).get("200") if isinstance(op.get("responses"), Mapping) else {}
+            content = res200.get("content") if isinstance(res200, Mapping) and isinstance(res200.get("content"), Mapping) else {}
+            if "text/event-stream" not in content:
+                violations.append("STREAM_MISSING_SSE_CONTENT_TYPE")
+            if "application/json" not in content:
+                violations.append("STREAM_MISSING_JSON_SNAPSHOT_CONTENT_TYPE")
+
+    comps = spec.get("components") if isinstance(spec.get("components"), Mapping) else {}
+    schemes = comps.get("securitySchemes") if isinstance(comps.get("securitySchemes"), Mapping) else {}
+    auth = schemes.get("ApexTokenAuth") if isinstance(schemes.get("ApexTokenAuth"), Mapping) else {}
+    if auth.get("type") != "apiKey" or auth.get("in") != "header" or auth.get("name") != "X-APEX-Token":
+        violations.append("INVALID_APEX_TOKEN_SECURITY_SCHEME")
+
+    params = comps.get("parameters") if isinstance(comps.get("parameters"), Mapping) else {}
+    ed_hdr = params.get("ApexEditionHeader") if isinstance(params.get("ApexEditionHeader"), Mapping) else {}
+    if ed_hdr.get("in") != "header" or ed_hdr.get("name") != "X-APEX-Edition":
+        violations.append("INVALID_APEX_EDITION_HEADER_PARAM")
+
+    return {
+        "ok": len(violations) == 0,
+        "openapi_version": oa_ver or None,
+        "spec_version": spec_ver or None,
+        "sdk_version": SDK_VERSION,
+        "endpoint_count": len(actual_paths & expected_paths),
+        "endpoints": sorted(actual_paths & expected_paths),
+        "violations": violations,
+    }
+
+
 __all__ = [
     "ALGO_IDS",
     "ALLOWED_INTERVALS",
@@ -1957,4 +2048,5 @@ __all__ = [
     "generate_tenant_bundle",
     "redact_token",
     "validate_base_url",
+    "verify_openapi_contract",
 ]

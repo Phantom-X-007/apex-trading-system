@@ -299,6 +299,79 @@ def render_theme_css(preset_name: str = DEFAULT_THEME, overrides: Optional[Mappi
     return f":root {{\n{decls}\n  color-scheme: {theme['color_scheme']};\n}}"
 
 
+_WHITE_LABEL_UNSAFE_RE = re.compile(
+    r"<\s*/?\s*script|[<>\\;{}]|url\s*\(|https?\s*:|//|javascript\s*:|data\s*:|expression\s*\(|@import|"
+    r"on[a-z]+\s*=|0x[0-9a-fA-F]{40}",
+    re.IGNORECASE,
+)
+
+
+def validate_white_label_theme(theme_cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    """Strict CSP-safe white-label theme validator (Wave 49 / S7-A).
+
+    Rejects any ``url(http...)``, ``url(...)``, ``<script>``, ``javascript:``, ``expression(``,
+    ``@import``, CSS delimiter injection, raw ``0x`` address, unknown CSS variable, or non-hex color.
+    Returns a clean validated dict including rendered ``theme_css`` safe under strict ``CSP 'self'``.
+    """
+    if not isinstance(theme_cfg, Mapping):
+        raise ValueError("white-label theme config must be a mapping")
+
+    preset_name = str(theme_cfg.get("theme") or theme_cfg.get("preset") or DEFAULT_THEME).strip().lower()
+    if preset_name not in THEME_PRESETS:
+        raise ValueError(f"unknown white-label theme preset: {preset_name!r}")
+
+    clean_labels: Dict[str, str] = {}
+    for field in ("brand_name", "firm_name", "product_name", "tagline", "logo_text"):
+        if field not in theme_cfg or theme_cfg[field] is None:
+            continue
+        raw = theme_cfg[field]
+        if not isinstance(raw, str):
+            raise ValueError(f"{field} must be a string")
+        trimmed = raw.strip()
+        if not trimmed or len(trimmed) > 120 or not trimmed.isprintable():
+            raise ValueError(f"{field} must be printable text (1..120 chars)")
+        if _WHITE_LABEL_UNSAFE_RE.search(trimmed):
+            raise ValueError(f"{field} rejected by CSP white-label policy (unsafe markup, URL, or CSS injection)")
+        clean_labels[field] = trimmed
+
+    raw_overrides: Dict[str, Any] = {}
+    if "css_vars" in theme_cfg and theme_cfg["css_vars"] is not None:
+        if not isinstance(theme_cfg["css_vars"], Mapping):
+            raise ValueError("css_vars must be a mapping")
+        raw_overrides.update(theme_cfg["css_vars"])
+
+    shorthand_map = {
+        "accent": "--accent",
+        "accent_hex": "--accent",
+        "accent_alt": "--accent2",
+        "bg_hex": "--bg",
+        "surface_hex": "--panel",
+    }
+    for key, css_var in shorthand_map.items():
+        if key in theme_cfg and theme_cfg[key] is not None:
+            val = theme_cfg[key]
+            if not isinstance(val, str) or not _HEX_COLOR_RE.fullmatch(val):
+                raise ValueError(f"{key} must be a strict #RGB or #RRGGBB hex color")
+            raw_overrides[css_var] = val
+
+    validated_overrides = validate_theme_vars(raw_overrides) if raw_overrides else {}
+    resolved = get_theme_preset(preset_name, overrides=validated_overrides or None)
+    rendered_css = render_theme_css(preset_name, overrides=validated_overrides or None)
+    # Defense-in-depth post-render CSP check
+    if re.search(r"url\s*\(|<\s*script|https?://|@import|expression\s*\(", rendered_css, re.IGNORECASE):
+        raise ValueError("rendered CSS failed post-render CSP safety check")
+
+    return {
+        "preset": resolved["id"],
+        "label": resolved["label"],
+        "color_scheme": resolved["color_scheme"],
+        "labels": clean_labels,
+        "css_vars": dict(resolved["css_vars"]),
+        "theme_css": rendered_css,
+        "csp_safe": True,
+    }
+
+
 # Self-verify built-in presets at import time.
 for _preset_key, _preset_obj in THEME_PRESETS.items():
     validate_theme_vars(_preset_obj["css_vars"])

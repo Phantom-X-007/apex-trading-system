@@ -10,6 +10,39 @@
 # Wave 44-B added four more opt-in ones, each behind its own profile and each disarmed (LIVE_ARMED stays 0, nothing writes state/mainnet):
 # frontier-refresh, telegram-killswitch, fleet (service fleet-supervisor) and commercial-terminal (service caddy-terminal). Their notes sit
 # above them at the end of this file.
+# Wave 49 (S7-A) adds `x-vps-profiles` mapping the 5 multi-region VPS deployment profiles (tokyo-mev, tokyo-hl-core, tokyo-sui,
+# eu-solana-meme, commercial-terminal), hardens opt-in containers with read_only rootfs + tmpfs + cap_drop ALL + no-new-privileges,
+# and explicitly pins all 11 zero-capital bot *_LIVE_ARMED flags to "0" on fleet-supervisor.
+x-vps-profiles:
+  tokyo-mev:
+    region: ap-northeast-1
+    compose_profiles: ["fleet", "telegram-killswitch"]
+    fleet_profile: tokyo-mev
+    fleet_only: "mev_bot,hypercore_evm_arb,keepers_evm,evm_hidden_edges_bot,univ4_fluid_bot,oracle_rebase_bot,pga_gas_optimizer,stablecoin_depeg_bot"
+    live_armed_default: "0"
+  tokyo-hl-core:
+    region: ap-northeast-1
+    compose_profiles: ["app", "frontier-refresh", "telegram-killswitch"]
+    default_services: ["owner", "recorder", "tick", "watch", "outcome-trades", "outcome-books", "quiet-alert"]
+    live_armed_default: "0"
+  tokyo-sui:
+    region: ap-northeast-1
+    compose_profiles: ["fleet", "telegram-killswitch"]
+    fleet_profile: tokyo-sui
+    fleet_only: "sui_mev_bot"
+    live_armed_default: "0"
+  eu-solana-meme:
+    region: eu-central-1
+    compose_profiles: ["fleet", "telegram-killswitch"]
+    fleet_profile: eu-solana-meme
+    fleet_only: "sol_jito_bot,meme_jito_bot"
+    live_armed_default: "0"
+  commercial-terminal:
+    region: edge-tls
+    compose_profiles: ["app", "commercial-terminal"]
+    read_only_licensed_only: true
+    live_armed_default: "0"
+
 x-health: &health
   interval: 5m
   timeout: 60s
@@ -217,6 +250,10 @@ services:
   frontier-refresh:         # the fast public refresh (scripts/refresh_live_master_app.py --fast-public-only) every 30 minutes: public feeds only, no key, no order
     <<: *apex
     profiles: ["frontier-refresh"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp"]
     depends_on:
       owner:
         condition: service_completed_successfully
@@ -239,6 +276,10 @@ services:
   telegram-killswitch:      # Audit A9: the owner's phone halts the fleet (/halt all, /halt <desk or bot>) and reads /status. It never arms, never orders, never clears a HALT
     <<: *apex
     profiles: ["telegram-killswitch"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp"]
     depends_on:
       owner:
         condition: service_completed_successfully
@@ -262,14 +303,30 @@ services:
     init: true              # signals reach the supervisor, which stops its children itself
     stop_grace_period: 30s
     user: "1000:1000"       # the node image's own user, the same uid the owner step hands state/ to
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp"]
     working_dir: /app
     depends_on:
       owner:
         condition: service_completed_successfully
     command: ["node", "deploy/fleet_supervisor.mjs", "--run"]
     environment:
-      APEX_FLEET_LIVE_ARMED: "0"   # the only arming line here and it stays 0 (arming needs this flag, the bot's allowLive in a config file and the bot's own key; never this file)
+      APEX_FLEET_LIVE_ARMED: "0"   # every arming flag is pinned to 0 here (arming needs this flag, allowLive in a config file, and the bot's own key; never this file)
+      APEX_MEV_LIVE_ARMED: "0"
+      SUI_MEV_LIVE_ARMED: "0"
+      KEEPER_LIVE_ARMED: "0"
+      HIDDEN_EDGES_LIVE_ARMED: "0"
+      UNIV4_FLUID_LIVE_ARMED: "0"
+      ORACLE_REBASE_LIVE_ARMED: "0"
+      PGA_LIVE_ARMED: "0"
+      SOL_JITO_LIVE_ARMED: "0"
+      STABLE_DEPEG_LIVE_ARMED: "0"
+      HYPERCORE_ARB_LIVE_ARMED: "0"
+      MEME_JITO_LIVE_ARMED: "0"
       NODE_ENV: production
+      APEX_FLEET_PROFILE: ${APEX_FLEET_PROFILE:-}   # optional preset: tokyo-mev, tokyo-sui, eu-solana-meme, tokyo, solana
       APEX_FLEET_ONLY: ${APEX_FLEET_ONLY:-}   # which of the eleven this host runs (Tokyo 9, Solana 2); empty means all
     volumes:                # the repo read-only (the bots import across folders) with state/ writable: the supervisor writes only state/paper. RPC endpoints go in a compose override, never here
       - ..:/app:ro

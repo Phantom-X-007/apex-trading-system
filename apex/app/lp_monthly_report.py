@@ -23,9 +23,11 @@ Wave 41-D additions:
 """
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import hashlib
 import html
+import io
 import json
 import math
 import re
@@ -36,6 +38,10 @@ from . import brand as BR
 
 
 _ADDR_KEY_RE = re.compile(r"0[xX][0-9a-fA-F]{40,}")
+_URL_RE = re.compile(r"https?://[^\s<>\"']+|javascript\s*:[^\s<>\"']*", re.IGNORECASE)
+_SECRET_TOK_RE = re.compile(r"\b(?:Bearer\s+\S+|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b", re.IGNORECASE)
+_HEX_ACCENT_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+_CSV_NUMERIC_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?%?$")
 _PATH_TAIL = r"[^\s<>\"']*"
 _WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]" + _PATH_TAIL)
 _STATE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])(?:\.{0,2}[\\/])?(?i:state)[\\/]" + _PATH_TAIL)
@@ -44,12 +50,28 @@ _APEX_ROOT_RE = re.compile(r"<apex>" + _PATH_TAIL)
 PATH_WITHHELD = "[path withheld]"
 
 
+def _safe_hex_accent(raw: Any, fallback: str = "#ff6a2b") -> str:
+    """Validate CSS accent hex strictly so untrusted brand config cannot inject CSS/URLs."""
+    text = str(raw or "").strip()
+    return text.lower() if _HEX_ACCENT_RE.fullmatch(text) else fallback
+
+
 def scrub_text(val: Any) -> str:
-    """Text safe for an LP document: 0x addresses/keys masked, internal file paths withheld. Never raises."""
+    """Text safe for an LP document: 0x addresses/keys masked, secrets/URLs and internal paths withheld."""
     text = "" if val is None else str(val)
     text = _ADDR_KEY_RE.sub(lambda m: m.group(0)[:6] + "…" + m.group(0)[-4:], text)
+    text = _SECRET_TOK_RE.sub("[redacted]", text)
+    text = _URL_RE.sub("[url withheld]", text)
     for rx in (_APEX_ROOT_RE, _WIN_PATH_RE, _STATE_PATH_RE, _UNIX_PATH_RE):
         text = rx.sub(PATH_WITHHELD, text)
+    return text
+
+
+def sanitize_csv_cell(val: Any) -> str:
+    """Scrub secrets/paths/addresses and neutralize spreadsheet formula injection (=, +, -, @, TAB, CR)."""
+    text = scrub_text(val).replace("\r", " ").replace("\n", " ")
+    if text and text[0] in ("=", "+", "-", "@", "\t") and not _CSV_NUMERIC_RE.fullmatch(text):
+        text = "'" + text
     return text
 
 
@@ -425,7 +447,7 @@ def render_monthly_lp_html(root: Optional[Path] = None) -> str:
     mvr = gm.get("multi_venue_router") or {}
 
     org = _esc(br.get("organization") or "APEX Systematic Trading")
-    accent = _esc(br.get("accent") or "#ff6a2b")
+    accent = _safe_hex_accent(br.get("accent"), fallback="#ff6a2b")
     period = _esc(snap["statement_period"])
     gen_utc = _esc(snap["generated_utc"])
     stmt_hash = _esc(snap["statement_sha256"])
@@ -608,3 +630,17 @@ def render_monthly_lp_html(root: Optional[Path] = None) -> str:
 </div>
 </body>
 </html>"""
+
+
+CSV_COLUMNS = ("section", "item", "metric", "value", "provenance", "audit_hash")
+
+
+def render_monthly_lp_csv(root: Optional[Path] = None) -> str:
+    """Render RFC-4180 CSV of Monthly LP accounting rows with formula-injection & zero-leakage sanitization."""
+    rows = build_monthly_lp_csv_rows(root)
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(CSV_COLUMNS)
+    for row in rows:
+        writer.writerow([sanitize_csv_cell(row.get(col, "")) for col in CSV_COLUMNS])
+    return buf.getvalue()
