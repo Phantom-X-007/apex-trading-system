@@ -318,6 +318,22 @@ WAVE43_46_FILES: dict[str, str] = {name: f"{name}.json" for _, name, *_rest in W
 G1_G3_STAGE_MIN_BUDGET_S: float = 45.0
 G1_G3_TAPE_NAME: str = "g1_g3_ground_truth.jsonl"
 STAGES_TOTAL: int = CORE_STAGES_TOTAL + len(FRONTIER_ENGINE_STAGES) + len(FRONTIER_RECORDER_STAGES) + len(WAVE43_46_STAGES)
+# Wave 49-W0: CPython 3.13 native-crash (0xC0000005 / SIGSEGV) subprocess isolation for heavy stages
+# (Stage 19 performance ledger + Stages 45-50 real-lake labs). Child workers never write directly to
+# STATE_DIR: they write to a parent-owned temp staging path, and the parent verifies + atomically publishes.
+HEAVY_ISOLATED_STAGE_NAMES: frozenset[str] = frozenset({
+    "strategy_performance_ledger",
+    "coupled_alpha_discovery_lab",
+    "shadow_wallet_runners",
+    "p02_intraday_1h_grid",
+    "p14_hl_maker_residual",
+    "p05_unified_event_book",
+    "master_couplings_real_data_lab",
+})
+HEAVY_ISOLATED_STAGE_NUMBERS: tuple[int, ...] = (19, 45, 46, 47, 48, 49, 50)
+HEAVY_STAGE_SUBPROCESS_TIMEOUT_S: int = 300
+WINDOWS_ACCESS_VIOLATION_EXIT_CODE: int = 3221225477  # 0xC0000005
+WINDOWS_ACCESS_VIOLATION_SIGNED: int = -1073741819    # signed 32-bit view of 0xC0000005
 # The disarmed sol_jito_bot shadow telemetry step (before Stage 16): bounded, zero network, never armed.
 SOL_JITO_TELEMETRY_TIMEOUT_S: float = 10.0
 SOL_JITO_TELEMETRY_SCHEMA: str = "apex.sol_jito_bot.shadow_replay_summary.v1"
@@ -2665,8 +2681,26 @@ def build_strategy_performance_ledger_live(
     state_dir: Path,
     repo_root: Path,
     now_ms: int,
+    isolate_subprocess: bool = False,
+    subprocess_timeout_s: int | float = HEAVY_STAGE_SUBPROCESS_TIMEOUT_S,
+    crash_retries: int = 1,
+    isolation_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build verified apex.strategy_performance_ledger.v1 (167 unified rows + SVG equity curve)."""
+    if isolate_subprocess:
+        _text, wire, meta = _run_isolated_stage_subprocess(
+            "strategy_performance_ledger",
+            state_dir=Path(state_dir),
+            data_dir=Path(data_dir),
+            repo_root=Path(repo_root).resolve(),
+            now_ms=int(now_ms),
+            offline_only=False,
+            timeout_s=subprocess_timeout_s,
+            crash_retries=crash_retries,
+        )
+        if isolation_events is not None and meta.get("crash_events"):
+            isolation_events.extend(meta["crash_events"])
+        return wire
     snap = spl.build_strategy_performance_ledger_snapshot(
         data_dir=Path(data_dir),
         state_dir=Path(state_dir),
@@ -3246,19 +3280,41 @@ def run_wave43_46_snapshot_stage(
     repo_root: Path,
     now_ms: int,
     offline_only: bool,
+    isolate_subprocess: bool = False,
+    subprocess_timeout_s: int | float = HEAVY_STAGE_SUBPROCESS_TIMEOUT_S,
+    crash_retries: int = 1,
 ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
     """Run one Stage 45–51 builder: verify, write atomically, read the bytes back and verify the seal again from disk.
+
+    When ``isolate_subprocess`` is True for a heavy stage (Stages 45–50), the builder executes in an isolated
+    ``python -B -X specialize=0`` child process writing only to a parent-owned temp staging path, so a native
+    interpreter crash (e.g. Windows ``0xC0000005`` / ``3221225477`` or POSIX ``-11``) cannot corrupt ``STATE_DIR``
+    or abort the 51-stage pipeline.
 
     Returns ``(report row, provenance row, isolated error code or None)``. A failure writes nothing, so an earlier sealed file
     is kept exactly as it was (reported as ``PRESERVED_LAST_VALID``)."""
     stage_no, _name, _module, _builder, _schema, _verifier, evidence_class, served = _wave43_46_spec(name)
     out_dir = Path(state_dir)
     path = out_dir / WAVE43_46_FILES[name]
+    use_subprocess = bool(isolate_subprocess and name in HEAVY_ISOLATED_STAGE_NAMES)
     row: dict[str, Any] = {"stage": stage_no, "evidence_class": evidence_class, "serves": list(served), "live_public_feed": False,
                            "network_calls_made": 0, "stale_alert_eligible": False}
+    iso_meta: dict[str, Any] | None = None
     try:
-        text, wire = build_wave43_46_snapshot_live(name, state_dir=out_dir, data_dir=data_dir, repo_root=Path(repo_root),
-                                                   now_ms=int(now_ms), offline_only=offline_only)
+        if use_subprocess:
+            text, wire, iso_meta = _run_isolated_stage_subprocess(
+                name,
+                state_dir=out_dir,
+                data_dir=data_dir,
+                repo_root=Path(repo_root),
+                now_ms=int(now_ms),
+                offline_only=offline_only,
+                timeout_s=subprocess_timeout_s,
+                crash_retries=crash_retries,
+            )
+        else:
+            text, wire = build_wave43_46_snapshot_live(name, state_dir=out_dir, data_dir=data_dir, repo_root=Path(repo_root),
+                                                       now_ms=int(now_ms), offline_only=offline_only)
         payload = text + "\n"
         write_atomic(path, payload)
         on_disk = _verified_wave43_46_file(name, path) if path.read_bytes() == payload.encode("utf-8") else None
@@ -3269,6 +3325,16 @@ def run_wave43_46_snapshot_stage(
         row.update(status="PRESERVED_LAST_VALID" if prior is not None else "FAILED_NO_SNAPSHOT",
                    snapshot_on_disk=_snapshot_on_disk_state(prior, path),
                    sha12=str(prior["snapshot_sha256"])[:12] if prior is not None else None)
+        if use_subprocess:
+            row["execution_isolation"] = "subprocess"
+        if isinstance(exc, IsolatedStageCrashError):
+            row["subprocess_returncode"] = exc.returncode
+            row["native_crash"] = exc.native_crash
+            row["timed_out"] = exc.timed_out
+            row["subprocess_attempts"] = exc.attempts
+            row["error_code"] = exc.code
+            if exc.retry_events:
+                row["crash_events"] = list(exc.retry_events)
         prior_origin = (frontier_snapshot_origin(evidence_class, prior, offline_only=offline_only) if prior is not None
                         else ORIGIN_OFFLINE_SAMPLE)
         return row, _wave43_46_provenance(path, prior, stage=stage_no, evidence_class=evidence_class, origin=prior_origin,
@@ -3276,6 +3342,12 @@ def run_wave43_46_snapshot_stage(
     origin = frontier_snapshot_origin(evidence_class, wire, offline_only=offline_only)
     row.update(status="SEALED_VERIFIED", data_origin=origin, declared_data_origin=_declared_origin_token(wire), snapshot_on_disk="sealed",
                sha12=str(wire["snapshot_sha256"])[:12])
+    if iso_meta is not None:
+        row["execution_isolation"] = "subprocess"
+        row["subprocess_attempts"] = int(iso_meta["attempts"])
+        row["native_crash_retries"] = int(iso_meta["native_crash_retries"])
+        if iso_meta.get("crash_events"):
+            row["crash_events"] = list(iso_meta["crash_events"])
     return row, _wave43_46_provenance(path, on_disk, stage=stage_no, evidence_class=evidence_class, origin=origin,
                                       offline=offline_only), None
 
@@ -3448,6 +3520,358 @@ def emit_sol_jito_shadow_telemetry(*, state_dir: Path, repo_root: Path, skip_sub
     return {"status": "EMITTED", "live_armed": False, "broadcasts_attempted": 0, "file": "shadow_replay_summary.json"}, None
 
 
+# --------------------------------------------------------------------------- Wave 49-W0: CPython 3.13 Heavy-Stage Crash Isolation
+class IsolatedStageCrashError(RuntimeError):
+    """Raised when an isolated heavy-stage child process crashes natively, exits non-zero, times out, or emits unverified JSON."""
+
+    def __init__(
+        self,
+        code: str,
+        *,
+        returncode: int | None = None,
+        native_crash: bool = False,
+        timed_out: bool = False,
+        attempts: int = 1,
+        retry_events: tuple[dict[str, Any], ...] = (),
+    ) -> None:
+        super().__init__(code)
+        self.code = code
+        self.returncode = returncode
+        self.native_crash = native_crash
+        self.timed_out = timed_out
+        self.attempts = attempts
+        self.retry_events = retry_events
+
+
+def is_native_crash_exit_code(returncode: int) -> bool:
+    """True for native interpreter crashes: POSIX negative signals (-11 SIGSEGV), 128+sig (129..255),
+    and Windows NTSTATUS / access violation exit codes (e.g. 3221225477 == 0xC0000005 or signed -1073741819)."""
+    if type(returncode) is not int or returncode == 0:
+        return False
+    if returncode < 0:
+        return True
+    if returncode >= 0xC0000000:
+        return True
+    if 128 < returncode < 256:
+        return True
+    return False
+
+
+def _format_subprocess_failure_code(returncode: int | None, *, timed_out: bool = False) -> str:
+    """Return a short ASCII-alphanumeric-underscore error code (zero paths, zero secrets)."""
+    if timed_out:
+        return "SUBPROCESS_TIMEOUT"
+    if returncode is None:
+        return "SUBPROCESS_FAILED"
+    if returncode in (WINDOWS_ACCESS_VIOLATION_EXIT_CODE, WINDOWS_ACCESS_VIOLATION_SIGNED):
+        return "SUBPROCESS_NATIVE_CRASH_0XC0000005"
+    if is_native_crash_exit_code(returncode):
+        if returncode < 0:
+            return f"SUBPROCESS_NATIVE_CRASH_SIG_{abs(returncode)}"
+        if returncode >= 0x80000000:
+            return f"SUBPROCESS_NATIVE_CRASH_0X{returncode:08X}"
+        return f"SUBPROCESS_NATIVE_CRASH_RC_{returncode}"
+    return f"SUBPROCESS_EXIT_{returncode}"
+
+
+def _child_env_python_isolated(repo_root: Path) -> dict[str, str]:
+    """Minimal allowlisted environment for isolated Python stage workers: zero keys/tokens/RPC URLs, forced disarmed."""
+    keep = (
+        "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
+        "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+        "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL", "VIRTUAL_ENV", "CONDA_PREFIX",
+        "PYTHONHOME", "PYTHONPATH", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
+    )
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    root_str = str(Path(repo_root).resolve())
+    prior_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{root_str}{os.pathsep}{prior_pp}" if prior_pp else root_str
+    env["SOL_JITO_LIVE_ARMED"] = "0"
+    env["APEX_DEPLOY_ARMED"] = "0"
+    env["APEX_MEV_LIVE_ARMED"] = "0"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env.pop("PYTHONMALLOC", None)
+    return env
+
+
+def _resolve_isolate_heavy_stages(
+    *,
+    isolate_heavy_stages: bool | None,
+    offline_only: bool,
+    mocked_transports: bool,
+    skip_subprocesses: bool,
+) -> bool:
+    """Explicit True/False always wins; default (None) isolates Stage 19 and Stages 45-50 automatically on live runs."""
+    if isolate_heavy_stages is not None:
+        return bool(isolate_heavy_stages)
+    return not (offline_only or mocked_transports or skip_subprocesses)
+
+
+def _verified_strategy_performance_ledger_doc(doc: Any) -> bool:
+    """True when doc is a zero-float, paper-shadow, verified apex.strategy_performance_ledger.v1 snapshot."""
+    if (
+        not isinstance(doc, Mapping)
+        or doc.get("schema") != STRATEGY_PERFORMANCE_LEDGER_SCHEMA
+        or doc.get("paper_shadow_only") is not True
+        or doc.get("live_order_capable") is not False
+        or _contains_raw_float(doc)
+    ):
+        return False
+    try:
+        return spl.verify_ledger_snapshot(dict(doc)) is True
+    except Exception:  # noqa: BLE001 - unverifiable snapshot fails closed
+        return False
+
+
+def _verified_strategy_performance_ledger_file(path: Path) -> dict[str, Any] | None:
+    """Read and strictly verify state/strategy_performance_ledger.json (no NaN, no duplicate key, valid SHA-256)."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        doc = recorders.decode_json_strict(path.read_bytes())
+    except (OSError, ValueError, RecursionError, recorders.RecorderError):
+        return None
+    return doc if isinstance(doc, dict) and _verified_strategy_performance_ledger_doc(doc) else None
+
+
+def _record_stage_isolation_event(
+    events: list[dict[str, Any]],
+    *,
+    stage: int,
+    name: str,
+    status: str,
+    error_code: str,
+    exc: BaseException,
+    isolated: bool,
+    sha12: str | None,
+) -> None:
+    """Append a viewer-safe, zero-float crash/fallback event for Stage 19 or Stages 45-50."""
+    if isinstance(exc, IsolatedStageCrashError):
+        for rev in exc.retry_events:
+            events.append({"stage": int(stage), "name": name, **rev})
+    events.append({
+        "stage": int(stage),
+        "name": name,
+        "status": status,
+        "isolated_subprocess": bool(isolated),
+        "returncode": exc.returncode if isinstance(exc, IsolatedStageCrashError) else None,
+        "native_crash": bool(exc.native_crash) if isinstance(exc, IsolatedStageCrashError) else False,
+        "timed_out": bool(exc.timed_out) if isinstance(exc, IsolatedStageCrashError) else False,
+        "attempts": int(exc.attempts) if isinstance(exc, IsolatedStageCrashError) else 1,
+        "error_code": error_code,
+        "sha12": sha12,
+        "action": status,
+    })
+
+
+def _run_isolated_stage_subprocess(
+    stage_name: str,
+    *,
+    state_dir: Path,
+    data_dir: Path | None,
+    repo_root: Path,
+    now_ms: int,
+    offline_only: bool,
+    timeout_s: int | float = HEAVY_STAGE_SUBPROCESS_TIMEOUT_S,
+    crash_retries: int = 1,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Run one heavy stage (Stage 19 or Stages 45-50) inside an isolated child ``python -B -X specialize=0`` process.
+
+    The child writes ONLY to a parent-owned temp staging path (never directly to ``STATE_DIR``). On a native
+    crash (e.g. Windows ``0xC0000005`` / ``3221225477`` or POSIX ``-11``), retries up to ``crash_retries`` times
+    and then raises :class:`IsolatedStageCrashError` so the parent atomically preserves the last valid sealed file
+    (``PRESERVED_LAST_VALID``) without corrupting any artifact or aborting the 51-stage pipeline.
+    """
+    if stage_name not in HEAVY_ISOLATED_STAGE_NAMES:
+        raise KeyError(stage_name)
+    root_resolved = Path(repo_root).resolve()
+    eff_timeout = max(1.0, float(timeout_s))
+    attempts_allowed = 1 + max(0, int(crash_retries))
+    retry_events: list[dict[str, Any]] = []
+
+    for attempt in range(1, attempts_allowed + 1):
+        with tempfile.TemporaryDirectory(prefix="apex-stage-iso-") as tmp_dir:
+            stage_out = Path(tmp_dir) / f"{stage_name}.json"
+            cmd = [
+                sys.executable,
+                "-B",
+                "-X",
+                "specialize=0",
+                "-m",
+                "scripts.refresh_live_master_app",
+                "--run-isolated-stage",
+                stage_name,
+                "--stage-out",
+                str(stage_out),
+                "--state-dir",
+                str(Path(state_dir)),
+                "--root",
+                str(root_resolved),
+                "--now-ms",
+                str(int(now_ms)),
+            ]
+            if data_dir is not None:
+                cmd.extend(["--data-dir", str(Path(data_dir))])
+            if offline_only:
+                cmd.append("--offline-only")
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(root_resolved),
+                    env=_child_env_python_isolated(root_resolved),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=eff_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                raise IsolatedStageCrashError(
+                    _format_subprocess_failure_code(None, timed_out=True),
+                    returncode=None,
+                    native_crash=False,
+                    timed_out=True,
+                    attempts=attempt,
+                    retry_events=tuple(retry_events),
+                ) from None
+            except OSError:
+                raise IsolatedStageCrashError(
+                    "SUBPROCESS_SPAWN_ERROR",
+                    returncode=None,
+                    native_crash=False,
+                    timed_out=False,
+                    attempts=attempt,
+                    retry_events=tuple(retry_events),
+                ) from None
+
+            rc = int(proc.returncode)
+            if rc != 0:
+                native = is_native_crash_exit_code(rc)
+                code = _format_subprocess_failure_code(rc)
+                if native and attempt < attempts_allowed:
+                    retry_events.append({
+                        "attempt": attempt,
+                        "returncode": rc,
+                        "native_crash": True,
+                        "error_code": code,
+                        "action": "RETRY",
+                    })
+                    continue
+                raise IsolatedStageCrashError(
+                    code,
+                    returncode=rc,
+                    native_crash=native,
+                    timed_out=False,
+                    attempts=attempt,
+                    retry_events=tuple(retry_events),
+                )
+
+            if stage_out.is_symlink() or not stage_out.is_file():
+                raise IsolatedStageCrashError(
+                    "SUBPROCESS_MISSING_OUTPUT",
+                    returncode=0,
+                    native_crash=False,
+                    timed_out=False,
+                    attempts=attempt,
+                    retry_events=tuple(retry_events),
+                )
+            try:
+                wire = recorders.decode_json_strict(stage_out.read_bytes())
+            except (OSError, ValueError, RecursionError, recorders.RecorderError):
+                raise IsolatedStageCrashError(
+                    "SUBPROCESS_CORRUPT_OUTPUT",
+                    returncode=0,
+                    native_crash=False,
+                    timed_out=False,
+                    attempts=attempt,
+                    retry_events=tuple(retry_events),
+                ) from None
+
+            if stage_name == "strategy_performance_ledger":
+                valid = isinstance(wire, dict) and _verified_strategy_performance_ledger_doc(wire)
+            else:
+                valid = isinstance(wire, dict) and wave43_46_snapshot_ok(stage_name, wire)
+            if not valid:
+                raise IsolatedStageCrashError(
+                    "SUBPROCESS_UNVERIFIED_OUTPUT",
+                    returncode=0,
+                    native_crash=False,
+                    timed_out=False,
+                    attempts=attempt,
+                    retry_events=tuple(retry_events),
+                )
+            meta = {
+                "isolated_subprocess": True,
+                "attempts": attempt,
+                "native_crash_retries": len(retry_events),
+                "crash_events": list(retry_events),
+            }
+            return canonical_json(wire), wire, meta
+
+    raise IsolatedStageCrashError(
+        "SUBPROCESS_FAILED",
+        returncode=None,
+        native_crash=False,
+        attempts=attempts_allowed,
+        retry_events=tuple(retry_events),
+    )
+
+
+def _execute_isolated_stage_worker(
+    stage_name: str,
+    *,
+    stage_out: Path,
+    state_dir: Path,
+    data_dir: Path | None,
+    repo_root: Path,
+    now_ms: int | None,
+    offline_only: bool,
+) -> int:
+    """Child-process entrypoint for ``--run-isolated-stage``: builds one heavy stage and writes ONLY to ``stage_out``."""
+    if stage_name not in HEAVY_ISOLATED_STAGE_NAMES:
+        print("UNKNOWN_ISOLATED_STAGE", file=sys.stderr)
+        return 2
+    out_path = Path(stage_out)
+    if out_path.is_symlink():
+        print("INVALID_STAGE_OUT", file=sys.stderr)
+        return 2
+    eff_now_ms = _wall_ms() if now_ms is None else int(now_ms)
+    root_resolved = Path(repo_root).resolve()
+    state_path = Path(state_dir)
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if stage_name == "strategy_performance_ledger":
+            eff_data_dir = (
+                Path(data_dir)
+                if data_dir is not None
+                else ((state_path / "__offline_no_data__") if offline_only else (root_resolved / "data"))
+            )
+            doc = build_strategy_performance_ledger_live(
+                data_dir=eff_data_dir,
+                state_dir=state_path,
+                repo_root=root_resolved,
+                now_ms=eff_now_ms,
+                isolate_subprocess=False,
+            )
+            write_atomic(out_path, canonical_json(doc) + "\n")
+        else:
+            text, _wire = build_wave43_46_snapshot_live(
+                stage_name,
+                state_dir=state_path,
+                data_dir=Path(data_dir) if data_dir is not None else None,
+                repo_root=root_resolved,
+                now_ms=eff_now_ms,
+                offline_only=bool(offline_only),
+            )
+            write_atomic(out_path, text + "\n")
+    except Exception as exc:  # noqa: BLE001 - sanitized error code only, zero paths/secrets
+        print(_safe_err_code(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
 # --------------------------------------------------------------------------- Main Orchestrator
 def run_live_master_refresh(
     *,
@@ -3462,6 +3886,9 @@ def run_live_master_refresh(
     run_solana_bench: bool = True,
     run_full_ab_study: bool = False,
     skip_subprocesses: bool = False,
+    isolate_heavy_stages: bool | None = None,
+    heavy_stage_timeout_s: int = HEAVY_STAGE_SUBPROCESS_TIMEOUT_S,
+    stage_crash_retries: int = 1,
 ) -> dict[str, Any]:
     """Run all 51 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
     if now_ms is not None and (type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS):
@@ -3476,6 +3903,19 @@ def run_live_master_refresh(
         eff_data_dir = out_dir / "__offline_no_data__"
     else:
         eff_data_dir = root_path / "data"
+
+    mocked_transports = (recorder_transport is not None) or (venue_transport is not None)
+    eff_offline_probes = bool(offline_only or mocked_transports)
+    eff_skip_subprocesses = bool(skip_subprocesses or eff_offline_probes)
+    eff_isolate_heavy_stages = _resolve_isolate_heavy_stages(
+        isolate_heavy_stages=isolate_heavy_stages,
+        offline_only=bool(offline_only),
+        mocked_transports=mocked_transports,
+        skip_subprocesses=bool(skip_subprocesses),
+    )
+    eff_stage_timeout_s = max(1, int(heavy_stage_timeout_s))
+    eff_stage_crash_retries = max(0, int(stage_crash_retries))
+    stage_isolation_events: list[dict[str, Any]] = []
 
     errors: dict[str, str] = {}
     venue_observed: dict[str, Any] = {}
@@ -3731,17 +4171,54 @@ def run_live_master_refresh(
         errors["max_profit_verticals"] = _safe_err_code(exc)
 
     # Stage 19: Wave 34-C Unified All-Strategies Performance Ledger -> state/strategy_performance_ledger.json
+    perf_ledger_path = out_dir / "strategy_performance_ledger.json"
+    perf_ledger_status = "FAILED_NO_SNAPSHOT"
+    stage19_retry_events: list[dict[str, Any]] = []
     try:
         perf_ledger_doc = build_strategy_performance_ledger_live(
             data_dir=eff_data_dir,
             state_dir=out_dir,
             repo_root=root_path,
             now_ms=final_now_ms,
+            isolate_subprocess=eff_isolate_heavy_stages,
+            subprocess_timeout_s=eff_stage_timeout_s,
+            crash_retries=eff_stage_crash_retries,
+            isolation_events=stage19_retry_events,
         )
-        write_atomic(out_dir / "strategy_performance_ledger.json", canonical_json(perf_ledger_doc) + "\n")
+        for ev in stage19_retry_events:
+            stage_isolation_events.append({"stage": 19, "name": "strategy_performance_ledger", **ev})
+        perf_payload = canonical_json(perf_ledger_doc) + "\n"
+        write_atomic(perf_ledger_path, perf_payload)
+        on_disk_ledger = (
+            _verified_strategy_performance_ledger_file(perf_ledger_path)
+            if perf_ledger_path.read_bytes() == perf_payload.encode("utf-8")
+            else None
+        )
+        if on_disk_ledger is None or on_disk_ledger.get("snapshot_sha256") != perf_ledger_doc.get("snapshot_sha256"):
+            raise RuntimeError("strategy_performance_ledger.json failed its seal when read back from disk")
+        perf_ledger_doc = on_disk_ledger
+        perf_ledger_status = "SEALED_VERIFIED"
         stages_completed += 1
     except Exception as exc:
-        errors["strategy_performance_ledger"] = _safe_err_code(exc)
+        err_code = _safe_err_code(exc)
+        errors["strategy_performance_ledger"] = err_code
+        prior_ledger = _verified_strategy_performance_ledger_file(perf_ledger_path)
+        if prior_ledger is not None:
+            perf_ledger_doc = prior_ledger
+            perf_ledger_status = "PRESERVED_LAST_VALID"
+        else:
+            perf_ledger_doc = None
+            perf_ledger_status = "FAILED_NO_SNAPSHOT"
+        _record_stage_isolation_event(
+            stage_isolation_events,
+            stage=19,
+            name="strategy_performance_ledger",
+            status=perf_ledger_status,
+            error_code=err_code,
+            exc=exc,
+            isolated=eff_isolate_heavy_stages,
+            sha12=str(prior_ledger["snapshot_sha256"])[:12] if prior_ledger is not None else None,
+        )
 
     # Stage 20: Wave 35-C Causal OOS Cherry-Picked Max-Profit Meta-Portfolio -> state/max_profit_cherry_pick.json
     try:
@@ -3769,9 +4246,6 @@ def run_live_master_refresh(
             return final_now_ms
         return max(final_now_ms, _wall_ms())
 
-    mocked_transports = (recorder_transport is not None) or (venue_transport is not None)
-    eff_offline_probes = bool(offline_only or mocked_transports)
-    eff_skip_subprocesses = bool(skip_subprocesses or eff_offline_probes)
     try:
         pre_account_receipt_doc = build_pre_account_verification_receipt_live(
             repo_root=root_path,
@@ -3950,6 +4424,7 @@ def run_live_master_refresh(
                     offline=recorders_offline,
                 )
             else:
+                w_iso = bool(eff_isolate_heavy_stages and w_name in HEAVY_ISOLATED_STAGE_NAMES)
                 w_row, w_prov, w_err = run_wave43_46_snapshot_stage(
                     w_name,
                     state_dir=out_dir,
@@ -3957,7 +4432,26 @@ def run_live_master_refresh(
                     repo_root=root_path,
                     now_ms=_readiness_now_ms(),
                     offline_only=eff_offline_probes,
+                    isolate_subprocess=w_iso,
+                    subprocess_timeout_s=eff_stage_timeout_s,
+                    crash_retries=eff_stage_crash_retries,
                 )
+                for ev in w_row.get("crash_events") or ():
+                    stage_isolation_events.append({"stage": int(_w_stage), "name": w_name, **ev})
+                if w_row.get("status") in ("PRESERVED_LAST_VALID", "FAILED_NO_SNAPSHOT") and w_name in HEAVY_ISOLATED_STAGE_NAMES:
+                    stage_isolation_events.append({
+                        "stage": int(_w_stage),
+                        "name": w_name,
+                        "status": w_row["status"],
+                        "isolated_subprocess": w_iso,
+                        "returncode": w_row.get("subprocess_returncode"),
+                        "native_crash": bool(w_row.get("native_crash", False)),
+                        "timed_out": bool(w_row.get("timed_out", False)),
+                        "attempts": int(w_row.get("subprocess_attempts") or 1),
+                        "error_code": w_err or w_row.get("error_code"),
+                        "sha12": w_row.get("sha12"),
+                        "action": w_row["status"],
+                    })
             w46_rows[w_name] = w_row
             w46_updates[w_name] = w_prov
             if w_err:
@@ -3973,24 +4467,61 @@ def run_live_master_refresh(
     # Stage 19 Strategy Tab re-seal (Wave 46-C): Stage 19 ran before Stage 22 (which reads it); rebuild the ledger now so the
     # Strategy Tab and the Stage 21 audit consume every Stage 27–51 snapshot sealed in this run. Not a new stage (counted once).
     strategy_tab_reseal: dict[str, Any] = {"status": "SKIPPED_STAGE_19_FAILED"}
-    if perf_ledger_doc is not None:
+    if perf_ledger_status == "PRESERVED_LAST_VALID" and perf_ledger_doc is not None:
+        strategy_tab_reseal = {
+            "status": "PRESERVED_LAST_VALID",
+            "sha12": str(perf_ledger_doc["snapshot_sha256"])[:12],
+        }
+    elif perf_ledger_doc is not None:
+        reseal_retry_events: list[dict[str, Any]] = []
         try:
             resealed = build_strategy_performance_ledger_live(
                 data_dir=eff_data_dir,
                 state_dir=out_dir,
                 repo_root=root_path,
                 now_ms=_readiness_now_ms(),
+                isolate_subprocess=eff_isolate_heavy_stages,
+                subprocess_timeout_s=eff_stage_timeout_s,
+                crash_retries=eff_stage_crash_retries,
+                isolation_events=reseal_retry_events,
             )
-            write_atomic(out_dir / "strategy_performance_ledger.json", canonical_json(resealed) + "\n")
-            perf_ledger_doc = resealed
-            evidence = resealed.get("engine_snapshot_evidence")
+            for ev in reseal_retry_events:
+                stage_isolation_events.append({"stage": 19, "name": "strategy_performance_ledger_reseal", **ev})
+            reseal_payload = canonical_json(resealed) + "\n"
+            write_atomic(perf_ledger_path, reseal_payload)
+            on_disk_reseal = (
+                _verified_strategy_performance_ledger_file(perf_ledger_path)
+                if perf_ledger_path.read_bytes() == reseal_payload.encode("utf-8")
+                else None
+            )
+            if on_disk_reseal is None or on_disk_reseal.get("snapshot_sha256") != resealed.get("snapshot_sha256"):
+                raise RuntimeError("strategy_performance_ledger.json reseal failed verification on disk")
+            perf_ledger_doc = on_disk_reseal
+            evidence = on_disk_reseal.get("engine_snapshot_evidence")
             loaded = (sum(1 for r in evidence if isinstance(r, Mapping) and r.get("status") == "LOADED_SEAL_VERIFIED")
                       if isinstance(evidence, list) else None)
             strategy_tab_reseal = {"status": "RESEALED_AFTER_STAGE_51", "engine_snapshots_loaded": loaded,
-                                   "sha12": resealed["snapshot_sha256"][:12]}
+                                   "sha12": on_disk_reseal["snapshot_sha256"][:12]}
         except Exception as exc:  # noqa: BLE001 - the Stage 19 file written earlier in this run stays as it is
-            strategy_tab_reseal = {"status": "FAILED_KEPT_STAGE_19"}
-            errors["strategy_performance_ledger_reseal"] = _safe_err_code(exc)
+            err_code = _safe_err_code(exc)
+            prior_after = _verified_strategy_performance_ledger_file(perf_ledger_path)
+            reseal_status = "PRESERVED_LAST_VALID" if prior_after is not None else "FAILED_KEPT_STAGE_19"
+            strategy_tab_reseal = {
+                "status": reseal_status,
+                "sha12": str(prior_after["snapshot_sha256"])[:12] if prior_after is not None else None,
+                "error_code": err_code,
+            }
+            errors["strategy_performance_ledger_reseal"] = err_code
+            _record_stage_isolation_event(
+                stage_isolation_events,
+                stage=19,
+                name="strategy_performance_ledger_reseal",
+                status=reseal_status,
+                error_code=err_code,
+                exc=exc,
+                isolated=eff_isolate_heavy_stages,
+                sha12=str(prior_after["snapshot_sha256"])[:12] if prior_after is not None else None,
+            )
 
     # Stage 21: Wave 35-A 16-Pillar Estate, Data Lake & Missed Verticals Auditor -> state/estate_verticals_gap_audit.json
     # (executed last so its pillar/frontier credit reads the freshly sealed Stage 27–39, 40–43 and 44–51 snapshots)
@@ -4223,6 +4754,7 @@ def run_live_master_refresh(
                 "equity_curve_points": len(perf_ledger_doc.get("equity_curve") or []),
                 "data_origin": perf_ledger_doc.get("data_origin"),
                 "sha12": perf_ledger_doc["snapshot_sha256"][:12],
+                "status": perf_ledger_status,
             }
             if perf_ledger_doc
             else None
@@ -4334,6 +4866,27 @@ def run_live_master_refresh(
         "frontier_public_recorders_v22_2": _frontier_recorders_report(recorder_rows),
         "wave43_46_snapshots_v22_3": _wave43_46_report(w46_rows),
         "strategy_tab_reseal": strategy_tab_reseal,
+        "stage_crash_isolation": {
+            "enabled": bool(eff_isolate_heavy_stages),
+            "mode": (
+                "forced_subprocess"
+                if isolate_heavy_stages is True
+                else (
+                    "disabled"
+                    if isolate_heavy_stages is False
+                    else ("auto_live_subprocess" if eff_isolate_heavy_stages else "auto_in_process_offline")
+                )
+            ),
+            "isolated_stage_numbers": list(HEAVY_ISOLATED_STAGE_NUMBERS),
+            "isolated_stage_names": sorted(HEAVY_ISOLATED_STAGE_NAMES),
+            "subprocess_timeout_s": int(eff_stage_timeout_s),
+            "crash_retries": int(eff_stage_crash_retries),
+            "native_crash_events": stage_isolation_events,
+            "preserved_last_valid_count": sum(1 for ev in stage_isolation_events if ev.get("status") == "PRESERVED_LAST_VALID"),
+            "failed_no_snapshot_count": sum(1 for ev in stage_isolation_events if ev.get("status") == "FAILED_NO_SNAPSHOT"),
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+        },
         "sol_jito_shadow_telemetry": sol_jito_telemetry,
         "recorders_provenance": venue_live["recorders_provenance"],
         "intel_summary_sha12": summary["snapshot_sha256"][:12],
@@ -4610,10 +5163,71 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fast-public-only", action="store_true",
                         help="Refresh only the fast live public feeds (sentinel, spine, OEV, rate map, weather, ground truth, venues) "
                              "plus couplings and the intel roll-up; every other state file is left as it is")
+    iso_group = parser.add_mutually_exclusive_group()
+    iso_group.add_argument(
+        "--isolate-heavy-stages",
+        dest="isolate_heavy_stages",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Run Stage 19 and Stages 45-50 in isolated child Python (-X specialize=0) subprocesses "
+             "(default: automatic on live runs, off for --offline-only / --skip-subprocesses)",
+    )
+    iso_group.add_argument(
+        "--no-isolate-heavy-stages",
+        dest="isolate_heavy_stages",
+        action="store_const",
+        const=False,
+        help="Run Stage 19 and Stages 45-50 in-process even on live runs",
+    )
+    parser.add_argument(
+        "--stage-timeout-s",
+        type=int,
+        default=HEAVY_STAGE_SUBPROCESS_TIMEOUT_S,
+        help=f"Per-stage timeout in seconds for isolated heavy-stage subprocesses (default: {HEAVY_STAGE_SUBPROCESS_TIMEOUT_S})",
+    )
+    parser.add_argument(
+        "--stage-crash-retries",
+        type=int,
+        default=1,
+        help="Retries on native crash exit codes (e.g. 0xC0000005 / SIGSEGV) before PRESERVED_LAST_VALID fallback (default: 1)",
+    )
+    parser.add_argument(
+        "--run-isolated-stage",
+        type=str,
+        default=None,
+        choices=sorted(HEAVY_ISOLATED_STAGE_NAMES),
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--stage-out",
+        type=Path,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args(argv)
 
     if args.now_ms is not None and not 0 <= args.now_ms <= MAX_NOW_MS:
         parser.error("--now-ms must be a supported nonnegative epoch millisecond")
+    if args.stage_timeout_s < 1:
+        parser.error("--stage-timeout-s must be >= 1")
+    if args.stage_crash_retries < 0:
+        parser.error("--stage-crash-retries must be >= 0")
+
+    if args.run_isolated_stage is not None:
+        if args.stage_out is None:
+            parser.error("--run-isolated-stage requires --stage-out")
+        if args.fast_public_only:
+            parser.error("--run-isolated-stage cannot be combined with --fast-public-only")
+        return _execute_isolated_stage_worker(
+            args.run_isolated_stage,
+            stage_out=args.stage_out,
+            state_dir=args.state_dir,
+            data_dir=args.data_dir,
+            repo_root=args.root,
+            now_ms=args.now_ms,
+            offline_only=bool(args.offline_only),
+        )
 
     if args.fast_public_only:
         if args.offline_only:
@@ -4644,6 +5258,9 @@ def main(argv: list[str] | None = None) -> int:
         run_solana_bench=not args.no_solana_bench,
         run_full_ab_study=bool(args.run_master_ab_full),
         skip_subprocesses=bool(args.skip_subprocesses),
+        isolate_heavy_stages=args.isolate_heavy_stages,
+        heavy_stage_timeout_s=int(args.stage_timeout_s),
+        stage_crash_retries=int(args.stage_crash_retries),
     )
 
     if args.as_json:
