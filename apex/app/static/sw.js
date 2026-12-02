@@ -14,13 +14,13 @@
    Never kept (2026-11-18 review, hardened 2026-11-22 M-02): /reports/ pages, tokenized (?t=) navigations, and authenticated HTML carrying
    <meta name="apex-token"> are never stored in Cache Storage (offline: the "can't reach the PC" page). A 401 or 403 from the PC (a link
    that was revoked) deletes any kept entry ignoring query parameters so no ?t= variant survives. */
-const SHELL = "apex-shell-v25-0";
+const SHELL = "apex-shell-v26-0";
 const PAGE_WAIT_MS = 6000;               // a PC that has not answered by then is treated as unreachable for this open
 const PAGE_WAIT_UPDATED_MS = 30000;      // ... unless the app was just updated: then the PC's page is worth the wait
 const UPDATE_WINDOW_MS = 10 * 60 * 1000;
 let updatedAt = 0;                       // when this worker took over or saw the PC serve a changed page
 
-// Wave 45-A (art: Wave 54-55, all 18 /static/art artworks): the 20 V2 scripts and styles the unified terminal loads besides app.js / app.css. The page names them as /v2/<file>?v=<mtime>,
+// Wave 45-A (art: Wave 54-56, all 30 /static/art artworks: 7 heroes, 11 cards, 6 Wave 56 environments, 6 Wave 56 glass plates): the 20 V2 scripts and styles the unified terminal loads besides app.js / app.css. The page names them as /v2/<file>?v=<mtime>,
 // which only exists in Cache Storage after a first online visit; so a phone that installs the app and then goes offline lacked them. They
 // are kept at install under their plain path (never a query string, never /api/, never a ?t= link), best effort: a file the PC does not
 // answer 200 for is skipped and still arrives on the next online visit. An offline request for /v2/<file>?v=<mtime> with no exact kept copy
@@ -36,6 +36,10 @@ const V2_PRECACHE = [
   "/static/art/card-options-vol.png", "/static/art/card-gold-mt5-monolith.png", "/static/art/card-mev-flashloan-reactor.png",
   "/static/art/card-defi-clmm.png", "/static/art/card-prediction-weather.png", "/static/art/card-global-venues-orbit.png",
   "/static/art/card-war-room-radar.png", "/static/art/card-neural-radar-terrain.png", "/static/art/card-intafaced-mm.png",
+  "/static/art/bg-env-command.png", "/static/art/bg-env-alpha.png", "/static/art/bg-env-execution.png",
+  "/static/art/bg-env-aegis.png", "/static/art/bg-env-treasury.png", "/static/art/bg-env-orbital.png",
+  "/static/art/art-glass-caustics-card.png", "/static/art/art-venue-liquidity-mesh.png", "/static/art/art-capital-custody-monolith.png",
+  "/static/art/art-alpha-basis-prism.png", "/static/art/art-mev-quantum-core.png", "/static/art/art-risk-aegis-chamber.png",
 ];
 const precacheable = (p) => typeof p === "string" && (/^\/v2\/[a-z0-9_]+\.(js|css)$/.test(p) || /^\/static\/art\/[a-z0-9-]+\.png$/.test(p));       // a plain static path: no query, no /api/
 async function precacheShell() {

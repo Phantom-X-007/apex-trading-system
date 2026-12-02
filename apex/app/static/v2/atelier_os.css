@@ -1,9 +1,11 @@
-/* APEX Atelier Design System (atelier_os.css, Wave 55, v25.0.0): Obsidian x Liquid-Glass x pale sage, full-estate art direction.
+/* APEX Atelier Design System (atelier_os.css, Wave 55-56, v26.0.0): Obsidian x Liquid-Glass x pale sage, full-estate art direction.
    Aurevia obsidian void and vertical light beams, MARATHON sculpted frosted glass and radial gauges, AURIX floating capsule nav,
    slim rail and vault card, NOVA light architectural display type, full-bleed editorial heroes, system-scan radar and timeline.
    One calm 64px command header, one whisper-thin sub-bar, a 212px rail, and the same glass material below the fold on every page.
    Pure local CSS: zero external URLs, zero stylesheet imports, strict CSP self compliance, WCAG >= 4.5:1 body text,
-   0px horizontal overflow (1440px / 1280px / 390px), complete prefers-reduced-motion support. Loaded last: it wins the cascade. */
+   0px horizontal overflow (1440px / 1280px / 390px), complete prefers-reduced-motion support. Loaded last: it wins the cascade.
+   Wave 56 (section 14): a full-viewport architectural environment per workspace behind physical liquid glass; the only image references are
+   the self-hosted /static/art/*.png plates (CSP img-src 'self'). */
 
 /* ========================================================================== 1. Tokens */
 :root {
@@ -3465,5 +3467,998 @@ html body .tabbar a.on .ico {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     background: var(--at-elevated) !important;
+  }
+}
+
+/* ========================================================================== 14. Wave 56 Liquid-Glass Atelier (v26.0.0)
+   The owner's v25 critique: a flat black void gives frosted glass nothing to refract, so every pane read as matte grey plastic.
+   Wave 56 puts a calibrated full-viewport architectural environment behind the whole shell (body[data-at-env]::before, one room
+   per workspace, never in the licensed TERMINAL edition), and rebuilds every pane as physical liquid glass: a truly translucent
+   smoked-crystal fill, a 26px refracting blur, a bright top catch-light, a soft left bevel, a curved inner glaze, a dark bottom
+   crystal edge, a floating shadow, a diagonal specular sheen and a masked Fresnel rim. Cards below the fold keep Wave 40-E's
+   unblurred contract (backdrop-filter: none) and become translucent smoked crystal over the same environment instead. */
+:root {
+  --at-lg-blur: blur(26px) saturate(185%) brightness(1.07);
+  --at-lg-fill: linear-gradient(148deg, rgba(255, 255, 255, 0.12) 0%, rgba(190, 240, 210, 0.05) 28%, rgba(10, 17, 15, 0.4) 68%, rgba(6, 10, 9, 0.56) 100%);
+  --at-lg-sheen: linear-gradient(126deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.03) 22%, rgba(255, 255, 255, 0) 46%);
+  --at-lg-edge: inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 1px 0 0 rgba(214, 248, 210, 0.16), inset 0 22px 44px -22px rgba(214, 248, 210, 0.16), inset 0 -1px 0 rgba(0, 0, 0, 0.58);
+  --at-lg-float: 0 28px 68px -14px rgba(0, 0, 0, 0.72), 0 6px 20px -4px rgba(0, 0, 0, 0.45);
+  --at-lg-rim: linear-gradient(150deg, rgba(255, 255, 255, 0.5) 0%, rgba(214, 248, 210, 0.18) 22%, rgba(255, 255, 255, 0.04) 48%, rgba(214, 248, 210, 0.08) 74%, rgba(255, 255, 255, 0.26) 100%);
+  --at-lg-line: rgba(214, 248, 210, 0.16);
+  --at-veil: linear-gradient(180deg, rgba(4, 7, 6, 0.46) 0%, rgba(4, 7, 6, 0.5) 52%, rgba(4, 7, 6, 0.7) 100%);
+  --at-vignette: radial-gradient(ellipse 125% 100% at 50% 36%, rgba(4, 7, 6, 0) 46%, rgba(3, 5, 4, 0.62) 100%);
+  --at-env-art: none;
+  --at-faint: #8a958e;
+  --at-muted: #9da9a2;
+}
+
+/* ---------------------------------------------------------------- the full-viewport architectural environment */
+body[data-at-env="command"] { --at-env-art: url("/static/art/bg-env-command.png"); }
+body[data-at-env="alpha"] { --at-env-art: url("/static/art/bg-env-alpha.png"); }
+body[data-at-env="execution"] { --at-env-art: url("/static/art/bg-env-execution.png"); }
+body[data-at-env="aegis"] { --at-env-art: url("/static/art/bg-env-aegis.png"); }
+body[data-at-env="treasury"] { --at-env-art: url("/static/art/bg-env-treasury.png"); }
+body[data-at-env="orbital"] { --at-env-art: url("/static/art/bg-env-orbital.png"); }
+
+body[data-edition][data-at-env]::before {
+  background-color: #040706 !important;
+  background-image: var(--at-vignette), var(--at-veil), var(--at-env-art) !important;
+  background-size: 100% 100%, 100% 100%, cover !important;
+  background-position: 0 0, 0 0, center 42% !important;
+  background-repeat: no-repeat, no-repeat, no-repeat !important;
+}
+
+/* the licensed TERMINAL edition: never an internal environment, whatever the attribute says */
+body[data-edition="terminal"][data-at-env]::before {
+  background-color: var(--at-void) !important;
+  background-image:
+    linear-gradient(90deg, transparent calc(78% - 1px), rgba(214, 248, 210, 0.045) 78%, transparent calc(78% + 1px)),
+    radial-gradient(ellipse 30% 70% at 78% -10%, rgba(183, 240, 177, 0.07), transparent 70%),
+    radial-gradient(ellipse 60% 40% at 12% 110%, rgba(227, 200, 150, 0.025), transparent 70%) !important;
+  background-size: 100% 100%, 100% 100%, 100% 100% !important;
+}
+
+/* text that sits straight on the environment keeps a soft dark halo */
+body[data-at-env] .at-section-head,
+body[data-at-env] .at-subbar,
+body[data-at-env] header.top .titles {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6), 0 0 18px rgba(0, 0, 0, 0.55);
+}
+
+body[data-at-env] .at-section-cap {
+  color: var(--at-ink-soft);
+}
+
+/* the sub-bar (section chips, stream state, clock, alerts) rides one frosted-glass ribbon instead of raw architecture */
+html body .at-subbar {
+  padding: 5px 8px 5px 5px;
+  box-sizing: border-box;
+  border-radius: 20px;
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.07) 0%, rgba(7, 12, 10, 0.62) 36%, rgba(6, 10, 9, 0.7) 100%);
+  backdrop-filter: var(--at-lg-blur);
+  -webkit-backdrop-filter: var(--at-lg-blur);
+  border: 1px solid rgba(214, 248, 210, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), inset 0 -1px 0 rgba(0, 0, 0, 0.45), 0 14px 34px -16px rgba(0, 0, 0, 0.7);
+}
+
+html body .at-subbar #tabs > a:not(.on) {
+  color: var(--at-ink-soft) !important;
+}
+
+/* ---------------------------------------------------------------- one physical liquid-glass material */
+html body .at-equity,
+html body .at-quick-btn,
+html body .at-glass-card,
+html body .at-gauge-card,
+html body .at-tele {
+  background: var(--at-lg-sheen), var(--at-lg-fill);
+  backdrop-filter: var(--at-lg-blur);
+  -webkit-backdrop-filter: var(--at-lg-blur);
+  border: 1px solid var(--at-lg-line);
+  box-shadow: var(--at-lg-edge), var(--at-lg-float);
+}
+
+html body .at-equity::after,
+html body .at-glass-card::after,
+html body .at-gauge-card::after,
+html body .at-quick-btn::after {
+  background: var(--at-lg-rim);
+  opacity: 0.85;
+}
+
+/* fixed chrome: the rail, the command header, the capsule nav and the phone dock */
+html body .rail {
+  background: linear-gradient(180deg, rgba(7, 12, 10, 0.66) 0%, rgba(6, 10, 9, 0.62) 50%, rgba(6, 10, 9, 0.66) 100%), var(--at-lg-sheen) !important;
+  backdrop-filter: var(--at-lg-blur) !important;
+  -webkit-backdrop-filter: var(--at-lg-blur) !important;
+  box-shadow: inset -1px 0 0 rgba(214, 248, 210, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.22), inset -22px 0 44px -30px rgba(214, 248, 210, 0.12), 18px 0 50px -24px rgba(0, 0, 0, 0.7) !important;
+}
+
+html body header.top {
+  background: linear-gradient(180deg, rgba(6, 10, 9, 0.56) 0%, rgba(6, 10, 9, 0.42) 100%), linear-gradient(126deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0) 40%) !important;
+  backdrop-filter: var(--at-lg-blur);
+  -webkit-backdrop-filter: var(--at-lg-blur);
+  border-bottom: 1px solid rgba(214, 248, 210, 0.12);
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.4), 0 18px 40px -24px rgba(0, 0, 0, 0.7);
+}
+
+html body .at-pill-nav {
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.1) 0%, rgba(10, 17, 15, 0.44) 60%, rgba(6, 10, 9, 0.56) 100%);
+  backdrop-filter: var(--at-lg-blur);
+  -webkit-backdrop-filter: var(--at-lg-blur);
+  border: 1px solid var(--at-lg-line);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), inset 0 -1px 0 rgba(0, 0, 0, 0.5), 0 14px 34px -10px rgba(0, 0, 0, 0.6);
+}
+
+html body .at-vault {
+  backdrop-filter: var(--at-lg-blur);
+  -webkit-backdrop-filter: var(--at-lg-blur);
+  border-color: var(--at-lg-line) !important;
+  box-shadow: var(--at-lg-float), inset 0 1px 0 rgba(255, 255, 255, 0.3) !important;
+}
+
+html body .at-vault-k {
+  color: var(--at-ink-soft) !important;
+}
+
+/* the rail's small type over translucent glass */
+html body .rail .rail-group,
+html body .rail .at-rail-h,
+html body .rail .mark .tagline {
+  color: var(--at-muted) !important;
+}
+
+/* overlays: the drawer, the command bar, dialogs and toasts */
+html body .drawer,
+html body .cmdk,
+html body dialog,
+html body #toasts .toast,
+html body .toast {
+  background: linear-gradient(148deg, rgba(255, 255, 255, 0.09) 0%, rgba(12, 19, 17, 0.72) 32%, rgba(6, 10, 9, 0.84) 100%) !important;
+  backdrop-filter: var(--at-lg-blur) !important;
+  -webkit-backdrop-filter: var(--at-lg-blur) !important;
+  border: 1px solid var(--at-lg-line) !important;
+  box-shadow: var(--at-lg-edge), 0 40px 100px rgba(0, 0, 0, 0.7) !important;
+}
+
+/* the page's own hero panels (never a .card: Wave 40-E keeps cards unblurred) */
+html body #view :is(.wr-hero, .ic-hero, .fv-hero, .wow-hero, .fos-console, .v23-panel, .ax-stage, .pe-bar, .w53-policy-strip):not(.card) {
+  background: linear-gradient(126deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.015) 22%, rgba(255, 255, 255, 0) 46%), linear-gradient(148deg, rgba(255, 255, 255, 0.04) 0%, rgba(12, 20, 17, 0.58) 26%, rgba(8, 13, 12, 0.66) 100%) !important;
+  backdrop-filter: var(--at-lg-blur) !important;
+  -webkit-backdrop-filter: var(--at-lg-blur) !important;
+  border: 1px solid var(--at-lg-line) !important;
+  box-shadow: var(--at-lg-edge), 0 24px 58px -14px rgba(0, 0, 0, 0.7) !important;
+}
+
+/* ---------------------------------------------------------------- hero stages: open scrims, glass telemetry */
+html body .at-stage {
+  background: rgba(4, 7, 6, 0.32);
+  backdrop-filter: var(--at-lg-blur);
+  -webkit-backdrop-filter: var(--at-lg-blur);
+  border: 1px solid var(--at-lg-line);
+  box-shadow: 0 34px 90px -18px rgba(0, 0, 0, 0.8), 0 8px 24px -6px rgba(0, 0, 0, 0.5);
+}
+
+html body .at-stage::after {
+  background: var(--at-lg-rim);
+  opacity: 0.9;
+}
+
+/* the scrim sits above the art, so it carries the glass edge optics and the diagonal sheen */
+html body .at-stage-scrim {
+  border-radius: inherit;
+  box-shadow: var(--at-lg-edge);
+  background:
+    var(--at-lg-sheen),
+    linear-gradient(90deg, rgba(5, 8, 7, 0.58) 0%, rgba(5, 8, 7, 0.44) 28%, rgba(5, 8, 7, 0.18) 54%, rgba(5, 8, 7, 0.05) 74%, rgba(5, 8, 7, 0.14) 100%),
+    linear-gradient(180deg, rgba(5, 8, 7, 0.12) 0%, rgba(5, 8, 7, 0) 32%, rgba(5, 8, 7, 0.24) 72%, rgba(5, 8, 7, 0.66) 100%);
+}
+
+html body .at-stage--home .at-stage-scrim {
+  background:
+    var(--at-lg-sheen),
+    linear-gradient(90deg, rgba(5, 8, 7, 0.6) 0%, rgba(5, 8, 7, 0.48) 30%, rgba(5, 8, 7, 0.2) 54%, rgba(5, 8, 7, 0.05) 74%, rgba(5, 8, 7, 0.14) 100%),
+    linear-gradient(180deg, rgba(5, 8, 7, 0.1) 0%, rgba(5, 8, 7, 0) 32%, rgba(5, 8, 7, 0.3) 70%, rgba(5, 8, 7, 0.74) 100%);
+}
+
+@media (min-width: 769px) {
+  html body .at-stage:not(.at-stage--home):not(.at-stage--warroom):not(.at-stage--intafaced) .at-stage-art {
+    -webkit-mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.16) 0%, rgba(0, 0, 0, 0.42) 26%, #000 56%);
+    mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.16) 0%, rgba(0, 0, 0, 0.42) 26%, #000 56%);
+  }
+  html body .at-stage--home .at-stage-art {
+    -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 16%, #000 84%, transparent 100%), linear-gradient(90deg, rgba(0, 0, 0, 0.16) 0%, rgba(0, 0, 0, 0.42) 26%, #000 56%);
+    -webkit-mask-composite: source-in;
+    mask-image: linear-gradient(180deg, transparent 0%, #000 16%, #000 84%, transparent 100%), linear-gradient(90deg, rgba(0, 0, 0, 0.16) 0%, rgba(0, 0, 0, 0.42) 26%, #000 56%);
+    mask-composite: intersect;
+  }
+}
+
+html body .at-stage.is-compact .at-stage-scrim {
+  background:
+    var(--at-lg-sheen),
+    linear-gradient(90deg, rgba(5, 8, 7, 0.8) 0%, rgba(5, 8, 7, 0.6) 36%, rgba(5, 8, 7, 0.14) 70%, rgba(5, 8, 7, 0.22) 100%),
+    linear-gradient(180deg, rgba(5, 8, 7, 0.06), rgba(5, 8, 7, 0.36));
+}
+
+html body .at-tele {
+  padding-left: 20px;
+  border-radius: 18px;
+  overflow: hidden;
+  box-shadow: var(--at-lg-edge), 0 18px 40px -12px rgba(0, 0, 0, 0.6);
+  background: var(--at-lg-sheen), linear-gradient(148deg, rgba(255, 255, 255, 0.1) 0%, rgba(14, 23, 20, 0.44) 34%, rgba(6, 10, 9, 0.56) 100%);
+}
+
+/* a crisp vertical accent filament on every telemetry card */
+html body .at-tele::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 2px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, rgba(214, 248, 210, 0) 0%, var(--at-sage-bright) 30%, var(--at-sage-deep) 70%, rgba(142, 232, 156, 0) 100%);
+  box-shadow: 0 0 10px rgba(183, 240, 177, 0.6);
+}
+
+html body .at-stage-side .at-tele:nth-child(2)::before {
+  background: linear-gradient(180deg, rgba(245, 226, 186, 0) 0%, #f5e2ba 30%, var(--at-gold) 70%, rgba(227, 200, 150, 0) 100%);
+  box-shadow: 0 0 10px rgba(227, 200, 150, 0.55);
+}
+
+html body .at-tele.is-coral::before {
+  background: linear-gradient(180deg, rgba(255, 179, 167, 0) 0%, #ffb3a7 30%, var(--at-coral) 70%, rgba(255, 107, 107, 0) 100%);
+  box-shadow: 0 0 10px rgba(255, 107, 107, 0.55);
+}
+
+html body .at-tele-num {
+  text-shadow: 0 0 18px rgba(183, 240, 177, 0.35);
+}
+
+/* ---------------------------------------------------------------- Home: equity card */
+html body .at-equity {
+  overflow: hidden;
+}
+
+/* the caustic optical backing under the frosted glass */
+html body .at-equity::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(115deg, rgba(5, 8, 7, 0.7) 0%, rgba(5, 8, 7, 0.42) 46%, rgba(5, 8, 7, 0.22) 100%), url("/static/art/art-glass-caustics-card.png") 60% 40% / cover no-repeat;
+  opacity: 0.55;
+}
+
+html body .at-equity-note,
+html body .at-equity-day,
+html body .at-equity-val.is-empty {
+  color: var(--at-ink-soft);
+}
+
+html body .at-equity-lens {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  max-width: 58%;
+  min-height: 24px;
+  padding: 0 10px 0 7px;
+  box-sizing: border-box;
+  border-radius: var(--at-r-pill);
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.13) 0%, rgba(6, 10, 9, 0.52) 100%);
+  border: 1px solid rgba(214, 248, 210, 0.2);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 6px 16px -6px rgba(0, 0, 0, 0.6);
+  font: 500 10px/1.1 var(--at-text);
+  letter-spacing: 0.08em;
+  color: var(--at-ink-soft);
+}
+
+html body .at-equity-lens > span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+html body .at-equity-lens .at-ico {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--at-muted);
+}
+
+html body .at-equity-lens.is-live {
+  border-color: rgba(183, 240, 177, 0.32);
+  color: var(--at-ink);
+}
+
+html body .at-equity-lens.is-live .at-ico {
+  color: var(--at-sage);
+  filter: drop-shadow(0 0 4px rgba(183, 240, 177, 0.7));
+}
+
+/* a sculpted, recessed sparkline well with fine horizontal grid hairlines */
+html body .at-spark-well {
+  margin: 6px 0 0;
+  border-radius: 14px;
+  background:
+    repeating-linear-gradient(180deg, rgba(214, 248, 210, 0.07) 0 1px, rgba(214, 248, 210, 0) 1px 24px),
+    linear-gradient(180deg, rgba(2, 4, 3, 0.58) 0%, rgba(6, 10, 9, 0.34) 100%);
+  box-shadow: inset 0 3px 10px rgba(0, 0, 0, 0.6), inset 0 -1px 0 rgba(255, 255, 255, 0.1), inset 0 0 0 1px rgba(214, 248, 210, 0.07);
+}
+
+html body .at-range {
+  background: rgba(3, 5, 4, 0.5);
+  border-color: rgba(214, 248, 210, 0.12);
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.5), 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+html body .at-range-opt[aria-pressed="true"] {
+  background: linear-gradient(180deg, rgba(214, 248, 210, 0.3) 0%, rgba(142, 232, 156, 0.16) 100%) !important;
+  color: #f4fff2 !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 0 16px rgba(183, 240, 177, 0.3) !important;
+}
+
+/* ---------------------------------------------------------------- Home: art-backed 2x2 quick actions */
+html body .at-quick-btn {
+  overflow: hidden;
+  isolation: isolate;
+  min-height: 124px;
+  padding: 14px 14px 13px;
+  gap: 3px;
+}
+
+html body .at-quick-art {
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 45%;
+  opacity: 0.44;
+  transform: scale(1.02);
+  pointer-events: none;
+  user-select: none;
+  transition: transform 900ms var(--at-ease), opacity 400ms var(--at-ease);
+}
+
+html body .at-quick-btn:hover .at-quick-art {
+  transform: scale(1.08);
+  opacity: 0.56;
+}
+
+html body .at-quick-veil {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    var(--at-lg-sheen),
+    linear-gradient(180deg, rgba(5, 8, 7, 0.04) 0%, rgba(5, 8, 7, 0.18) 38%, rgba(5, 8, 7, 0.74) 100%);
+}
+
+html body .at-quick-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  margin-bottom: auto;
+  min-width: 0;
+}
+
+/* a sculpted thick-glass circular icon lens */
+html body .at-quick-ico {
+  width: 40px;
+  height: 40px;
+  margin: 0;
+  flex: none;
+  background: radial-gradient(circle at 32% 26%, rgba(255, 255, 255, 0.36) 0%, rgba(214, 248, 210, 0.12) 40%, rgba(8, 13, 11, 0.5) 100%);
+  border: 1px solid rgba(214, 248, 210, 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), inset 0 -3px 8px rgba(0, 0, 0, 0.45), 0 8px 18px -6px rgba(0, 0, 0, 0.7), 0 0 20px rgba(183, 240, 177, 0.16);
+}
+
+html body .at-quick-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 62%;
+  padding: 4px 8px;
+  border-radius: var(--at-r-pill);
+  background: rgba(5, 8, 7, 0.56);
+  border: 1px solid rgba(214, 248, 210, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  font: 500 9px/1.1 var(--at-text);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--at-ink-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+html body .at-quick-tag-dot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--at-sage);
+  box-shadow: 0 0 6px var(--at-sage);
+}
+
+html body .at-quick-btn.is-coral .at-quick-tag-dot {
+  background: var(--at-coral);
+  box-shadow: 0 0 6px var(--at-coral);
+}
+
+html body .at-quick-l {
+  font: 500 14.5px/1.2 var(--at-text);
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.7);
+}
+
+html body .at-quick-s {
+  color: var(--at-ink-soft);
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.7);
+}
+
+/* ---------------------------------------------------------------- art cards: open plates, eyebrow capsule, floating glass dock */
+html body .at-art-card {
+  border: 1px solid var(--at-lg-line);
+  box-shadow: var(--at-lg-float);
+}
+
+html body .at-art-card::after {
+  background: var(--at-lg-rim);
+  opacity: 0.85;
+}
+
+html body .at-art-card:hover {
+  box-shadow: 0 34px 80px -16px rgba(0, 0, 0, 0.78), 0 0 34px rgba(183, 240, 177, 0.1);
+}
+
+html body .at-art-card:hover::after {
+  opacity: 1;
+}
+
+/* the plate breathes: a light top veil for the capsule, the dock carries the legibility */
+html body .at-art-card-scrim {
+  border-radius: inherit;
+  box-shadow: var(--at-lg-edge);
+  background:
+    var(--at-lg-sheen),
+    linear-gradient(180deg, rgba(5, 8, 7, 0.42) 0%, rgba(5, 8, 7, 0) 26%, rgba(5, 8, 7, 0) 50%, rgba(5, 8, 7, 0.46) 100%);
+}
+
+/* the custody plate's dark marble edge column stays outside the frame */
+html body .at-art-card-img[src$="/art-capital-custody-monolith.png"] {
+  width: 112%;
+  max-width: none;
+  object-position: 0% 50%;
+}
+
+html body .at-art-eyebrow-pill {
+  top: 14px;
+  left: 14px;
+  right: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: calc(100% - 28px);
+  box-sizing: border-box;
+  padding: 6px 12px 6px 9px;
+  border-radius: var(--at-r-pill);
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.07) 0%, rgba(5, 9, 8, 0.76) 36%, rgba(5, 9, 8, 0.8) 100%);
+  backdrop-filter: blur(16px) saturate(170%);
+  -webkit-backdrop-filter: blur(16px) saturate(170%);
+  border: 1px solid rgba(214, 248, 210, 0.2);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 8px 22px -8px rgba(0, 0, 0, 0.7);
+  font: 500 9.5px/1.15 var(--at-text);
+  font-variant: normal;
+  letter-spacing: 0.14em;
+  color: var(--at-ink);
+}
+
+html body .at-art-eyebrow-pill .at-pulse-dot {
+  flex: none;
+  margin: 0;
+}
+
+html body .at-art-card.is-gold .at-art-eyebrow-pill {
+  color: #f5e2ba;
+  border-color: rgba(227, 200, 150, 0.32);
+}
+
+html body .at-art-card.is-gold .at-art-eyebrow-pill .at-pulse-dot {
+  background: var(--at-gold);
+  box-shadow: 0 0 8px var(--at-gold);
+}
+
+/* the sculpted frosted-glass tray: title, stat pills and the glowing circular action arrow */
+html body .at-art-dock {
+  position: absolute;
+  inset: auto 12px 12px 12px;
+  z-index: 3;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px 12px;
+  min-width: 0;
+  padding: 14px 12px 12px 16px;
+  box-sizing: border-box;
+  border-radius: 16px;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.11) 0%, rgba(14, 22, 19, 0.5) 40%, rgba(8, 14, 12, 0.62) 100%);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid rgba(214, 248, 210, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), inset 1px 0 0 rgba(214, 248, 210, 0.1), inset 0 -1px 0 rgba(0, 0, 0, 0.5), 0 18px 40px -12px rgba(0, 0, 0, 0.7);
+  transition: border-color 280ms var(--at-ease), box-shadow 280ms var(--at-ease);
+}
+
+html body .at-art-card:hover .at-art-dock {
+  border-color: rgba(214, 248, 210, 0.3);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.38), inset 1px 0 0 rgba(214, 248, 210, 0.14), inset 0 -1px 0 rgba(0, 0, 0, 0.5), 0 22px 48px -12px rgba(0, 0, 0, 0.78);
+}
+
+html body .at-art-card.is-gold .at-art-dock {
+  border-color: rgba(227, 200, 150, 0.24);
+}
+
+html body .at-art-dock .at-art-card-foot {
+  display: contents;
+}
+
+html body .at-art-dock .at-art-card-title {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+}
+
+html body .at-art-dock .at-dock-pills,
+html body .at-art-dock .at-dock-chips,
+html body .at-art-dock .at-rail-chips {
+  grid-column: 1 / -1;
+}
+
+html body .at-art-dock .at-art-card-title {
+  font-size: 19px;
+  line-height: 1.18;
+}
+
+html body .at-art-card.is-tall .at-art-dock .at-art-card-title {
+  font-size: 28px;
+}
+
+html body .at-art-card-metric.at-dock-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  font: inherit;
+  letter-spacing: 0;
+}
+
+html body .at-dock-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 21px;
+  max-width: 100%;
+  padding: 0 9px;
+  box-sizing: border-box;
+  border-radius: var(--at-r-pill);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.1) 0%, rgba(255, 255, 255, 0.03) 100%);
+  border: 1px solid rgba(214, 248, 210, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  font: 500 10.5px/1 var(--at-text);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: var(--at-ink-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+html body .at-dock-pill.is-lead {
+  color: #e8fde4;
+  background: linear-gradient(180deg, rgba(183, 240, 177, 0.24) 0%, rgba(142, 232, 156, 0.1) 100%);
+  border-color: rgba(183, 240, 177, 0.38);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 0 12px rgba(183, 240, 177, 0.14);
+}
+
+html body .at-art-card.is-gold .at-dock-pill.is-lead {
+  color: #fbf0da;
+  background: linear-gradient(180deg, rgba(227, 200, 150, 0.26) 0%, rgba(227, 200, 150, 0.1) 100%);
+  border-color: rgba(227, 200, 150, 0.4);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 0 12px rgba(227, 200, 150, 0.14);
+}
+
+html body .at-dock-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+html body .at-dock-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 19px;
+  padding: 0 7px;
+  border-radius: var(--at-r-pill);
+  background: rgba(4, 7, 6, 0.46);
+  border: 1px solid rgba(214, 248, 210, 0.12);
+  font: 500 9.5px/1 var(--at-text);
+  letter-spacing: 0.04em;
+  color: var(--at-ink-soft);
+  white-space: nowrap;
+}
+
+html body .at-dock-chip::before {
+  content: "";
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--at-sage);
+  box-shadow: 0 0 5px var(--at-sage);
+}
+
+/* the glowing circular liquid-glass action arrow inside the dock */
+html body .at-art-dock .at-art-card-arrow {
+  position: relative;
+  right: auto;
+  bottom: auto;
+  grid-column: 2;
+  grid-row: 1;
+  align-self: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  background: radial-gradient(circle at 32% 26%, rgba(255, 255, 255, 0.3) 0%, rgba(183, 240, 177, 0.14) 46%, rgba(8, 13, 11, 0.5) 100%);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid rgba(183, 240, 177, 0.36);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), inset 0 -3px 8px rgba(0, 0, 0, 0.4), 0 0 18px rgba(183, 240, 177, 0.22);
+}
+
+html body .at-art-card:hover .at-art-dock .at-art-card-arrow {
+  transform: translate(2px, -2px);
+  background: radial-gradient(circle at 32% 26%, rgba(255, 255, 255, 0.42) 0%, rgba(183, 240, 177, 0.3) 46%, rgba(8, 13, 11, 0.4) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 0 26px rgba(183, 240, 177, 0.38);
+}
+
+html body .at-art-card.is-gold .at-art-dock .at-art-card-arrow {
+  border-color: var(--at-gold-line);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), inset 0 -3px 8px rgba(0, 0, 0, 0.4), 0 0 18px rgba(227, 200, 150, 0.22);
+}
+
+/* the orbit card's seven rail chips ride inside the dock without a second blur */
+html body .at-art-dock .at-rail-chip {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: rgba(4, 7, 6, 0.46);
+}
+
+html body .at-orbit-overlay {
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.13) 0%, rgba(8, 13, 11, 0.56) 100%);
+  border-color: rgba(183, 240, 177, 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 8px 22px -8px rgba(0, 0, 0, 0.7);
+}
+
+/* ---------------------------------------------------------------- the Wave 56 art decks (Trading, Capital, Risk) */
+html body #view > [data-w56-deck] {
+  order: -1;
+}
+
+.at-w56-deck {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.at-w56-deck-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  min-width: 0;
+}
+
+.at-w56-deck--risk .at-w56-deck-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.at-w56-deck-grid > .at-art-card {
+  min-height: 268px;
+}
+
+.at-w56-deck--risk .at-w56-deck-grid > .at-art-card {
+  min-height: 236px;
+}
+
+/* ---------------------------------------------------------------- MARATHON gauges: refraction plate, recessed bezel, glowing readout */
+html body .at-gauge-card {
+  overflow: hidden;
+}
+
+html body .at-gauge-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(100deg, rgba(5, 8, 7, 0.1) 0%, rgba(5, 8, 7, 0.5) 34%, rgba(5, 8, 7, 0.72) 100%), url("/static/art/art-glass-caustics-card.png") 30% 45% / cover no-repeat;
+  opacity: 0.5;
+}
+
+html body .at-gauge-sub {
+  color: var(--at-ink-soft);
+}
+
+html body .at-gauge-wrap::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 50%, rgba(2, 4, 3, 0.78) 0%, rgba(2, 4, 3, 0.62) 58%, rgba(214, 248, 210, 0.07) 59%, rgba(4, 7, 6, 0.5) 64%, rgba(214, 248, 210, 0.1) 69%, rgba(4, 7, 6, 0.35) 72%, rgba(4, 7, 6, 0) 73%);
+  box-shadow: inset 0 4px 12px rgba(0, 0, 0, 0.7), inset 0 -1px 1px rgba(255, 255, 255, 0.14), 0 0 0 1px rgba(214, 248, 210, 0.08), 0 10px 24px -10px rgba(0, 0, 0, 0.8);
+}
+
+html body .at-gauge-wrap > .at-gauge {
+  position: relative;
+  z-index: 1;
+}
+
+html body .at-gauge-center {
+  z-index: 2;
+}
+
+html body .at-gauge-val {
+  color: #ffffff;
+  text-shadow: 0 0 16px rgba(183, 240, 177, 0.5), 0 0 2px rgba(214, 248, 210, 0.6);
+}
+
+html body .at-gauge--coral + .at-gauge-center .at-gauge-val {
+  text-shadow: 0 0 16px rgba(255, 107, 107, 0.5);
+}
+
+html body .at-gauge--gold + .at-gauge-center .at-gauge-val {
+  text-shadow: 0 0 16px rgba(227, 200, 150, 0.5);
+}
+
+html body .at-gauge-track {
+  stroke: rgba(214, 248, 210, 0.16);
+}
+
+/* ---------------------------------------------------------------- the NOVA radar and timeline cards on glass */
+html body .at-radar-card .at-radar-svg {
+  filter: drop-shadow(0 0 12px rgba(183, 240, 177, 0.18));
+}
+
+html body .at-tl-node {
+  box-shadow: 0 0 10px rgba(183, 240, 177, 0.45);
+}
+
+/* ---------------------------------------------------------------- below the fold: translucent smoked-crystal cards (Wave 40-E: no blur) */
+html body #view .card,
+html body #view .wow-card,
+html body #view .v15-panel {
+  position: relative;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0) 72px),
+    linear-gradient(152deg, rgba(18, 29, 25, 0.54) 0%, rgba(11, 18, 16, 0.62) 46%, rgba(7, 12, 11, 0.68) 100%) !important;
+  backdrop-filter: none !important;                 /* Wave 40-E: cards never blur (one blur per card made scrolling heavy) */
+  -webkit-backdrop-filter: none !important;
+  border: 1px solid rgba(214, 248, 210, 0.13) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 1px 0 0 rgba(214, 248, 210, 0.13),
+    inset 0 22px 44px -22px rgba(183, 240, 177, 0.13),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.58),
+    0 24px 58px -14px rgba(0, 0, 0, 0.7) !important;
+}
+
+/* the caustic optical sheen, strongest along the card's head and gone before its tables */
+html body #view .card::before,
+html body #view .wow-card::before {
+  display: block !important;
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  height: auto;
+  border-radius: inherit;
+  pointer-events: none;
+  background: url("/static/art/art-glass-caustics-card.png") 62% 38% / cover no-repeat;
+  opacity: 0.2;
+  -webkit-mask-image: linear-gradient(172deg, #000 0%, rgba(0, 0, 0, 0.42) 110px, rgba(0, 0, 0, 0) 260px);
+  mask-image: linear-gradient(172deg, #000 0%, rgba(0, 0, 0, 0.42) 110px, rgba(0, 0, 0, 0) 260px);
+}
+
+html body #view .card .card::before,
+html body #view .card .wow-card::before {
+  display: none !important;
+}
+
+/* the licensed TERMINAL edition never paints an internal artwork, not even the ambient caustic sheen */
+html body[data-edition="terminal"] #view .card::before,
+html body[data-edition="terminal"] #view .wow-card::before {
+  display: none !important;
+  background: none !important;
+}
+
+/* the crisp masked Fresnel rim */
+html body #view .card::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--at-lg-rim);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  opacity: 0.55;
+  transition: opacity 260ms var(--at-ease);
+}
+
+html body #view .card:hover {
+  border-color: rgba(214, 248, 210, 0.2) !important;
+}
+
+html body #view .card:hover::after {
+  opacity: 0.9;
+}
+
+/* a refined glass header divider */
+html body #view .card > h2:first-child {
+  padding-bottom: 10px;
+  background-image: linear-gradient(90deg, rgba(214, 248, 210, 0.22) 0%, rgba(214, 248, 210, 0.06) 55%, rgba(214, 248, 210, 0) 100%);
+  background-size: 100% 1px;
+  background-position: left bottom;
+  background-repeat: no-repeat;
+}
+
+/* small print that sits between cards rides a smoked-glass ribbon, never raw on the architecture (no blur: Wave 40-E) */
+html body #view .fos-home-lenses-foot,
+html body #view .fos-floor-head {
+  padding: 8px 14px;
+  border-radius: 14px;
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.05) 0%, rgba(6, 10, 9, 0.78) 34%, rgba(6, 10, 9, 0.82) 100%);
+  border: 1px solid rgba(214, 248, 210, 0.1);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 12px 30px -16px rgba(0, 0, 0, 0.7);
+}
+
+html body #view .fos-home-lenses-foot > span,
+html body #view .fos-floor-head .small.muted {
+  color: var(--at-ink-soft) !important;
+}
+
+/* the Wave 53 policy badges keep their tint under a smoked layer, so their type holds 4.5:1 on translucent glass */
+html body #view .w53-policy-badge {
+  background-image: linear-gradient(rgba(3, 7, 6, 0.62), rgba(3, 7, 6, 0.62)) !important;
+}
+
+/* calm frosted-glass status capsules with a micro status dot */
+html body #view .pill,
+html body #view .badge,
+html body #view .fos-pill {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.025) 100%) !important;
+  border: 1px solid rgba(214, 248, 210, 0.14) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
+}
+
+html body #view .pill.ok,
+html body #view .fos-pill.is-ok,
+html body #view .fos-pill.is-accent {
+  background: linear-gradient(180deg, rgba(183, 240, 177, 0.14) 0%, rgba(183, 240, 177, 0.05) 100%) !important;
+  border-color: rgba(183, 240, 177, 0.3) !important;
+}
+
+html body #view .pill.warn,
+html body #view .fos-pill.is-warn {
+  background: linear-gradient(180deg, rgba(227, 200, 150, 0.16) 0%, rgba(227, 200, 150, 0.05) 100%) !important;
+}
+
+html body #view .pill.bad,
+html body #view .fos-pill.is-crit {
+  background: linear-gradient(180deg, rgba(255, 107, 107, 0.16) 0%, rgba(255, 107, 107, 0.05) 100%) !important;
+}
+
+html body #view :is(.pill.ok, .pill.warn, .pill.bad)::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin: 0 6px 1px 0;
+  border-radius: 50%;
+  vertical-align: middle;
+  background: currentColor;
+  box-shadow: 0 0 6px currentColor;
+}
+
+/* ---------------------------------------------------------------- Wave 56 responsive */
+@media (max-width: 1200px) {
+  .at-w56-deck-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .at-w56-deck-grid > .at-art-card:nth-child(3):last-child {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 768px) {
+  html body .at-stage-scrim {
+    background:
+      var(--at-lg-sheen),
+      linear-gradient(180deg, rgba(5, 8, 7, 0.06) 0%, rgba(5, 8, 7, 0.34) 26%, rgba(5, 8, 7, 0.78) 46%, rgba(5, 8, 7, 0.88) 100%) !important;
+  }
+  html body .at-art-dock {
+    inset: auto 10px 10px 10px;
+    padding: 12px 10px 10px 14px;
+  }
+  html body .at-art-dock .at-art-card-title,
+  html body .at-art-card.is-tall .at-art-dock .at-art-card-title {
+    font-size: 18px;
+  }
+  html body .at-art-dock .at-art-card-arrow {
+    width: 36px;
+    height: 36px;
+  }
+  .at-w56-deck-grid,
+  .at-w56-deck--risk .at-w56-deck-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .at-w56-deck-grid > .at-art-card {
+    min-height: 248px;
+  }
+  html body .at-quick-btn {
+    min-height: 116px;
+  }
+  html body .tabbar {
+    background: linear-gradient(150deg, rgba(255, 255, 255, 0.08) 0%, rgba(9, 15, 13, 0.76) 36%, rgba(6, 10, 9, 0.84) 100%) !important;
+    backdrop-filter: var(--at-lg-blur) !important;
+    -webkit-backdrop-filter: var(--at-lg-blur) !important;
+    border: 1px solid var(--at-lg-line) !important;
+    box-shadow: var(--at-lg-edge), 0 24px 50px -12px rgba(0, 0, 0, 0.75) !important;
+  }
+}
+
+/* ---------------------------------------------------------------- Wave 56 reduced motion & reduced transparency */
+@media (prefers-reduced-motion: reduce) {
+  html body .at-quick-art,
+  html body .at-art-dock,
+  html body .at-art-dock .at-art-card-arrow,
+  html body #view .card::after {
+    transition: none !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  body[data-edition][data-at-env]::before {
+    background-image: none !important;
+  }
+  html body .at-art-dock,
+  html body .at-art-eyebrow-pill,
+  html body .at-stage,
+  html body .at-vault,
+  html body .rail,
+  html body .tabbar,
+  html body .drawer,
+  html body .cmdk,
+  html body .toast {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  html body .at-art-dock {
+    background: rgba(8, 12, 11, 0.94) !important;
   }
 }
