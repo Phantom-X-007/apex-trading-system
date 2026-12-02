@@ -84,6 +84,7 @@ VIEWER_DROP = ("raw", "closed_all", "transfers", "history")
 GM_OWNER_ONLY = ("owner_mainnet_cap_usd", "internal_prop_lab", "live_edge_book", "onchain_mev", "bubblemap_alpha", "wave25_extraction",
                  "max_profit_blueprint", "live_launch_hub")
 _ADDR = re.compile(r"0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")      # an address, not the start of a 64-digit hash
+_ARM_PHRASE = re.compile(r"ARM MAINNET \$[\d,]+(?:\.\d+)?")
 # Wave 42-A: the commercial APEX TERMINAL edition on the wire. A licensed link (a team link whose viewers.json record has role "licensed"
 # or edition "terminal"), or any link asking for the edition (?edition=terminal or X-APEX-Edition: terminal), is answered only these GET
 # routes, each through for_licensed(); a licensed link's POSTs are refused. The edition never touches a POST, and the owner's requests
@@ -142,7 +143,7 @@ def mask_addresses(o):
     if isinstance(o, str):
         return _ADDR.sub(lambda m: m.group(0)[:6] + "…" + m.group(0)[-4:], o)
     if isinstance(o, dict):
-        return {k: mask_addresses(v) for k, v in o.items()}
+        return {(mask_addresses(k) if isinstance(k, str) else k): mask_addresses(v) for k, v in o.items()}
     if isinstance(o, (list, tuple)):
         return [mask_addresses(v) for v in o]
     return o
@@ -311,11 +312,16 @@ def for_viewer(path: str, obj):
         out = _drop_key(out, "history")
     elif path == "/api/apex2":                                 # 2026-11-20 security review: the treasury ledger is the owner's, and
         out.pop("ledger", None)                                # exchange error text in the stops record can carry an address
-    elif path == "/api/mainnet":                               # Wave 57 B3: strip owner-only cap_usd, arm_phrase, HMAC mac & journal rows
+    elif path == "/api/mainnet":                               # Wave 57 B3: strip owner-only cap_usd, arm_phrase, HMAC mac, dry_run sizing & journal rows
         phrase = out.pop("arm_phrase", None)
         out = _drop_keys(out, frozenset({"cap_usd", "arm_phrase"}))
         if isinstance(out.get("armed"), dict):
             out["armed"] = {k: v for k, v in out["armed"].items() if k != "mac"}
+        if isinstance(out.get("dry_run"), dict):
+            out["dry_run"] = {
+                k: v for k, v in out["dry_run"].items()
+                if k in ("ran", "ok", "preview", "status", "orders", "gross", "failed")
+            }
         if isinstance(out.get("book"), dict):
             out["book"] = {k: v for k, v in out["book"].items() if k != "journal"}
         if isinstance(out.get("readiness"), dict) and isinstance(out["readiness"].get("items"), list):
@@ -325,13 +331,17 @@ def for_viewer(path: str, obj):
                     items.append(item)
                     continue
                 it = dict(item)
-                if it.get("key") in ("armed", "limits", "funds", "within_cap"):
+                if it.get("key") in ("armed", "limits", "funds", "within_cap", "dry_run"):
                     it.pop("todo", None)
                     it["detail"] = ""
-                elif isinstance(phrase, str) and phrase:
+                else:
                     for fld in ("detail", "todo"):
-                        if isinstance(it.get(fld), str) and phrase in it[fld]:
-                            it[fld] = it[fld].replace(phrase, "[owner-only]")
+                        val = it.get(fld)
+                        if isinstance(val, str):
+                            if isinstance(phrase, str) and phrase and phrase in val:
+                                val = val.replace(phrase, "[owner-only]")
+                            val = _ARM_PHRASE.sub("[owner-only]", val)
+                            it[fld] = val
                 items.append(it)
             out["readiness"] = {**out["readiness"], "items": items}
     elif path == "/api/cockpit":                               # Sprint 13: viewer always gets read-only workspace preset posture
@@ -1093,7 +1103,10 @@ class Handler(BaseHTTPRequestHandler):
                 # session, which would leave HALT/FLATTEN refused. The owner sees that link's read-only view as the investor preview.
                 C.audit({"action": "viewer_link.owner_session_kept", "ok": True, "client": self._who()})
                 loc = "/v2/" if url.path in ("/v2", "/v2/") else ("/?classic=1" if want_classic else "/")
-                return self._send(303, b"", "text/plain", {"Location": loc + ("&" if "?" in loc else "?") + "preview=investor"})
+                loc += ("&" if "?" in loc else "?") + "preview=investor"
+                if role == "licensed" or self._terminal_edition_requested(q):
+                    loc += "&edition=terminal"
+                return self._send(303, b"", "text/plain", {"Location": loc})
             want_preview = role == "owner" and self._view_as_viewer_requested(q)
             eff_role = "viewer" if want_preview else role
             # Desktop keeps SameSite=Strict; remote phones over Tailscale HTTPS use SameSite=Lax so iOS top-level links from Telegram/Notes/QR keep the session (every API/POST also requires X-APEX-Token).
@@ -1102,6 +1115,8 @@ class Handler(BaseHTTPRequestHandler):
                 loc = "/v2/" if url.path in ("/v2", "/v2/") else ("/?classic=1" if want_classic else "/")
                 if want_preview:
                     loc += ("&preview=investor" if "?" in loc else "?preview=investor")
+                if (q.get("edition") or [""])[0].strip().lower() == "terminal":
+                    loc += ("&edition=terminal" if "?" in loc else "?edition=terminal")
                 return self._send(303, b"", "text/plain", {"Location": loc, "Set-Cookie": cookie})
             ed_lock = "terminal" if (eff_role == "licensed" or self._terminal_edition_requested(q)) else None
             return self._page(t, eff_role, {"Set-Cookie": cookie}, v2=is_v2, edition_lock=ed_lock)   # on a phone: keep the link, so Add to Home Screen saves one that opens
@@ -1421,7 +1436,7 @@ class Handler(BaseHTTPRequestHandler):
             return f'{attr}="{prefix}{rel}?v={ver}"'
 
         page = (folder / "index.html").read_text(encoding="utf-8")
-        page = re.sub(rf'\b(src|href)="{re.escape(prefix)}([^"?#<>]+\.(?:js|css))"', _ver_asset, page)
+        page = re.sub(rf'(?<![\w-])(src|href)="{re.escape(prefix)}([^"?#<>]+\.(?:js|css))"', _ver_asset, page)
         page = (
             page
             .replace("{{TOKEN}}", html.escape(tok, quote=True))

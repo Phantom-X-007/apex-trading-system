@@ -76,15 +76,34 @@ def _sample_mainnet_payload() -> dict:
         "readiness": {
             "ran": "2026-12-01T00:00:00",
             "ready": False,
+            "account": {
+                "agent_valid_until": {ADDR_AGENT: 1_799_999_999},
+            },
             "items": [
                 {"key": "limits", "ok": True, "label": "Limits set", "detail": "cap $30,000, flatten at 10% drawdown", "who": "owner", "todo": "Set cap"},
                 {"key": "funds", "ok": True, "label": "Funds in the account", "detail": "$25,000; uses up to $30,000", "who": "owner", "todo": "Send up to $30,000"},
                 {"key": "within_cap", "ok": True, "label": "No more than the cap", "detail": "$25,000 against a $30,000 cap", "who": "owner", "todo": "Move above $30,000"},
+                {"key": "dry_run", "ok": False, "label": "Recent dry run", "detail": "ran without recorded cap (current cap $30,000): run it again", "who": "owner", "todo": "Press Dry run"},
                 {"key": "armed", "ok": False, "label": "Armed by the owner", "detail": "type ARM MAINNET $30,000 once green", "who": "owner", "todo": "type ARM MAINNET $30,000 in the Arm box"},
+                {"key": "stale_note", "ok": True, "label": "Stale note", "detail": "old phrase ARM MAINNET $5,000 stays scrubbed", "todo": "never leak ARM MAINNET $5,000.50"},
                 {"key": "clock", "ok": True, "label": "PC clock agrees with Hyperliquid's", "detail": "offset 12 ms", "who": "system"},
             ],
         },
-        "dry_run": {"ran": "2026-12-01T00:00:00", "ok": True, "cap_usd": 30_000.0, "orders": 4},
+        "dry_run": {
+            "ran": "2026-12-01T00:00:00",
+            "ok": True,
+            "preview": False,
+            "status": "traded",
+            "orders": 4,
+            "gross": 1.42,
+            "failed": 0,
+            "equity": 30_000.0,
+            "cap_usd": 30_000.0,
+            "legs": [{"coin": "BTC", "side": 1, "usd": 1_500.0}],
+            "exch_stops": {"on": True, "stops": [{"coin": "BTC", "usd": 1_500.0, "trigger": 54_000.0}]},
+            "spot_leg": {"share": 0.1, "spot_orders": [{"coin": "HYPE", "usd": 3_000.0}]},
+            "notes": ["internal note"],
+        },
         "book": {
             "last_run": {"ran": "2026-12-01T00:25:00", "status": "traded"},
             "journal": [
@@ -115,21 +134,42 @@ def test_for_viewer_mainnet_strips_owner_only_fields_without_mutating_source(roo
 
     wire = json.dumps(out, ensure_ascii=False)
     assert "ARM MAINNET" not in wire
-    assert "30,000" not in wire
+    assert "30,000" not in wire and "30000" not in wire
+    assert "1500" not in wire and "54000" not in wire
     assert "30123.45" not in wire
     assert "deadbeef" not in wire
     assert ADDR_MAIN not in wire and ADDR_AGENT not in wire
     assert ADDR_MAIN[:6] + "…" + ADDR_MAIN[-4:] in wire
+    # Dict-key 0x addresses (e.g. readiness.account.agent_valid_until) are masked too
+    short_agent = ADDR_AGENT[:6] + "…" + ADDR_AGENT[-4:]
+    assert out["readiness"]["account"]["agent_valid_until"] == {short_agent: 1_799_999_999}
+    assert S.mask_addresses({ADDR_MAIN: {ADDR_AGENT: "ok"}}) == {ADDR_MAIN[:6] + "…" + ADDR_MAIN[-4:]: {short_agent: "ok"}}
 
     # Viewer-safe read-only status stays intact
     assert out["armed"]["runner"] == "stack_combo" and out["armed"]["at"] == "2026-12-01T00:00:00+00:00"
     assert out["halt"] is False and out["flatten"] is False and out["hard_cap"] == 250_000.0
     assert out["config"]["max_dd"] == 0.10 and out["config"]["max_day"] == 0.03 and out["config"]["runner"] == "stack_combo"
     assert out["book"] == {"last_run": {"ran": "2026-12-01T00:25:00", "status": "traded"}}
-    assert out["dry_run"]["ok"] is True and out["dry_run"]["orders"] == 4
+    # dry_run keeps only viewer-safe summary keys (no equity, legs, exch_stops, spot_leg, cap_usd)
+    assert out["dry_run"] == {
+        "ran": "2026-12-01T00:00:00",
+        "ok": True,
+        "preview": False,
+        "status": "traded",
+        "orders": 4,
+        "gross": 1.42,
+        "failed": 0,
+    }
     by_key = {i["key"]: i for i in out["readiness"]["items"]}
     assert by_key["clock"]["detail"] == "offset 12 ms" and by_key["armed"]["ok"] is False
     assert by_key["armed"]["detail"] == "" and "todo" not in by_key["armed"]
+    assert by_key["dry_run"]["detail"] == "" and "todo" not in by_key["dry_run"]
+    assert by_key["stale_note"]["detail"] == "old phrase [owner-only] stays scrubbed"
+    assert by_key["stale_note"]["todo"] == "never leak [owner-only]"
+    # Stale ARM MAINNET $... is still scrubbed even if arm_phrase key is absent
+    no_phrase = {**src, "arm_phrase": None}
+    np_out = S.for_viewer("/api/mainnet", no_phrase)
+    assert "ARM MAINNET" not in json.dumps(np_out)
     # Idempotent
     assert S.for_viewer("/api/mainnet", out) == out
 
@@ -157,6 +197,7 @@ def test_http_mainnet_redacts_for_team_and_preview_but_keeps_owner_full(server, 
     owner_data = json.loads(body)
     assert owner_data["config"]["cap_usd"] == 30_000.0
     assert owner_data["arm_phrase"] == "ARM MAINNET $30,000"
+    assert owner_data["dry_run"]["equity"] == 30_000.0 and len(owner_data["dry_run"]["legs"]) == 1
     assert len(owner_data["book"]["journal"]) == 1
 
     # Licensed seat remains 403; OWNER_ONLY stays 403 for team viewer
@@ -312,6 +353,36 @@ def test_direct_loopback_http_stays_non_secure_and_tailscale_header_cannot_be_sp
         assert code == 303
         assert "HttpOnly" in cookie and "SameSite=Strict" in cookie and "Secure" not in cookie
 
+    # Loopback 303 link redemption preserves ?edition=terminal
+    for path, want_loc in (
+        (f"/?t={TOKEN}&edition=terminal", "/?edition=terminal"),
+        (f"/v2/?t={vtok}&edition=terminal", "/v2/?edition=terminal"),
+        (f"/v2/?t={TOKEN}&preview=investor&edition=terminal", "/v2/?preview=investor&edition=terminal"),
+        (f"/?classic=1&t={TOKEN}&edition=terminal", "/?classic=1&edition=terminal"),
+    ):
+        code, _, hdrs = _req(server, path)
+        cookie = hdrs.get("Set-Cookie", "")
+        assert code == 303 and hdrs.get("Location") == want_loc
+        assert "SameSite=Strict" in cookie and "Secure" not in cookie
+
+    # Owner opening a licensed link (or ?edition=terminal viewer link) keeps owner cookie and preserves edition=terminal
+    R, _, _ = phones
+    ltok = _issue_licensed(R, "Owner Opened Lic")
+    owner_ck = {"Cookie": f"{S.COOKIE}={TOKEN}"}
+    for path, want_loc in (
+        (f"/?t={vtok}", "/?preview=investor"),
+        (f"/?t={ltok}", "/?preview=investor&edition=terminal"),
+        (f"/v2/?t={ltok}", "/v2/?preview=investor&edition=terminal"),
+        (f"/v2/?t={vtok}&edition=terminal", "/v2/?preview=investor&edition=terminal"),
+    ):
+        code, _, hdrs = _req(server, path, headers=owner_ck)
+        assert code == 303 and hdrs.get("Set-Cookie") is None and hdrs.get("Location") == want_loc
+    code, body, _ = _req(server, "/v2/?preview=investor&edition=terminal", headers=owner_ck)
+    html_doc = body.decode("utf-8")
+    assert code == 200 and '<meta name="apex-role" content="viewer">' in html_doc
+    assert '<meta name="apex-edition-lock" content="terminal">' in html_doc
+    assert '<body data-edition="terminal" data-edition-lock="terminal">' in html_doc
+
     # Explicit plain HTTP proxy header on loopback stays local (no Secure)
     code, _, hdrs = _req(server, f"/v2/?t={TOKEN}", headers={"X-Forwarded-Proto": "http", "X-Forwarded-Host": "localhost:8765"})
     assert code == 303 and "Secure" not in hdrs.get("Set-Cookie", "")
@@ -352,7 +423,7 @@ def test_dynamic_asset_versioning_covers_atelier_and_future_or_missing_assets(se
         '<link rel="stylesheet" href="/v2/missing_future.css">'
         '<link rel="stylesheet" href="/v2/already.css?v=99">'
         '<script src="/v2/present_future.js"></script>'
-        '</head><body></body></html>',
+        '</head><body><div data-src="/v2/present_future.js" data-href="/v2/missing_future.css"></div></body></html>',
         encoding="utf-8",
     )
     R.add_viewer("/v2/present_future.js")
@@ -365,6 +436,8 @@ def test_dynamic_asset_versioning_covers_atelier_and_future_or_missing_assets(se
     assert f'src="/v2/present_future.js?v={present_mtime}"' in html_doc
     assert f'href="/v2/missing_future.css?v={S.VERSION}"' in html_doc
     assert 'href="/v2/already.css?v=99"' in html_doc and "?v=99?v=" not in html_doc
+    assert 'data-src="/v2/present_future.js"' in html_doc
+    assert 'data-href="/v2/missing_future.css"' in html_doc
     assert '<meta name="apex-who" content="/v2/present_future.js">' in html_doc
 
 
