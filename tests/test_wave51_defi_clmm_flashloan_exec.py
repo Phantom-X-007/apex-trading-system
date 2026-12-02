@@ -8,8 +8,13 @@ from __future__ import annotations
 import ast
 import itertools
 import json
+import os
 import random
 import re
+import sys
+import threading
+import time
+import types
 from decimal import Decimal
 from pathlib import Path
 
@@ -151,8 +156,8 @@ def test_float_money_fields_fail_closed_on_both_rails(tmp_path):
 
 
 def test_modules_hold_no_float_literals_no_network_and_no_key_code():
-    allowed_roots = {"__future__", "hashlib", "json", "os", "re", "threading", "time", "dataclasses", "decimal",
-                     "pathlib", "typing"}
+    allowed_roots = {"__future__", "hashlib", "itertools", "json", "os", "re", "stat", "threading", "time",
+                     "dataclasses", "decimal", "pathlib", "typing"}
     for rel in ("apex/live/defi_yield_clmm_exec.py", "apex/live/flashloan_mev_coordinator.py"):
         src = (ROOT / rel).read_text(encoding="utf-8")
         tree = ast.parse(src)
@@ -197,9 +202,9 @@ def test_defi_disarmed_by_default_blocks_every_opening(tmp_path, monkeypatch, ma
 
 
 def test_defi_arm_flag_requires_exactly_one(tmp_path, monkeypatch):
-    for raw in ("", "0", "true", "TRUE", "yes", "on", "2", "1.0", "01"):
-        assert not dx.arm_flag_on(dx.ARM_ENV, {dx.ARM_ENV: raw}), raw
-    assert dx.arm_flag_on(dx.ARM_ENV, {dx.ARM_ENV: " 1 "})
+    for raw in ("", "0", "true", "TRUE", "yes", "on", "2", "1.0", "01", " 1 ", "1\n", "\t1"):
+        assert not dx.arm_flag_on(dx.ARM_ENV, {dx.ARM_ENV: raw}), repr(raw)
+    assert dx.arm_flag_on(dx.ARM_ENV, {dx.ARM_ENV: "1"})
     assert not dx.arm_flag_on(dx.ARM_ENV, {})
     monkeypatch.setenv(dx.ARM_ENV, "1")
     rail = DefiYieldClmmRail(tmp_path / "j.json", halt_path=tmp_path / "GLOBAL_HALT", max_action_notional_usd="10000",
@@ -495,7 +500,7 @@ def test_unreadable_journal_blocks_openings_and_bak_recovers(tmp_path):
     rec = _rail(tmp_path)
     assert rec.journal.state == "OK" and rec.journal.detail == "RECOVERED_FROM_BAK"
     assert rec.execute(pendle()).handed_to_transport                 # the write repairs the main file
-    assert verify_journal_file(path)[0]
+    assert verify_journal_file(path)[0] and rec.journal.detail == "OK"
     path.write_bytes(b"\x00" * 64)
     path.with_name(path.name + ".bak").write_bytes(b"{torn")
     t = RecordingTransport()
@@ -687,17 +692,21 @@ def test_halt_latch_holds_when_flag_cannot_be_written(tmp_path):
     assert not coord.evaluate(bundle()).allowed
 
 
-def test_halt_landing_after_write_ahead_aborts_the_bundle(tmp_path, monkeypatch):
-    coord = _coord(tmp_path)
-    orig = coord.journal.append
+def _halt_on_journal_write(flag: Path):
+    """A clock that raises GLOBAL_HALT the moment the journal stamps its first entry (the write-ahead INTENT)."""
+    tick = itertools.count(1_764_633_600_000)
 
-    def append_then_halt(kind, ref, payload):
-        entry = orig(kind, ref, payload)
-        if kind == "INTENT":
-            (tmp_path / "GLOBAL_HALT").write_text("{}", encoding="utf-8")
-        return entry
+    def clock() -> int:
+        flag.write_text("{}", encoding="utf-8")
+        return next(tick)
 
-    monkeypatch.setattr(coord.journal, "append", append_then_halt)
+    return clock
+
+
+def test_halt_landing_after_write_ahead_aborts_the_bundle(tmp_path):
+    coord = FlashloanMevCoordinator(tmp_path / "j.json", transport=RecordingTransport(), env=MEV_ARMED,
+                                    halt_path=tmp_path / "GLOBAL_HALT", notify=lambda _m: None,
+                                    clock_ms=_halt_on_journal_write(tmp_path / "GLOBAL_HALT"))
     d = coord.submit_bundle(bundle())
     assert d.verdict == "ABORTED_HALT" and not d.handed_to_transport and coord.transport.calls == []
     assert [e["kind"] for e in coord.journal.entries] == ["INTENT", "RESULT"]
@@ -818,3 +827,338 @@ def test_property_defi_allowed_iff_every_gate_holds(tmp_path):
         red = rail.evaluate({"action": rnd.choice(REDUCTIONS), "protocol": proto, "post_hf": hf,
                              "max_slippage_bp": slip, "deadline_s": deadline})
         assert red.allowed and red.risk_reducing and red.reasons == ()
+
+
+# ============================================================ external review of PR #450 (f72ce9ef): one test per finding
+def _widen_race_windows(journal, monkeypatch, delay: float = 0.05) -> None:
+    """Model a preemption right after a lookup returns (the TOCTOU gap between a separate lookup and the write-ahead)
+    and a slow disk inside the locked write. A send path whose lookup is not under the same lock as its write-ahead
+    double-sends under this; append_if_absent does not call lookup() at all, so it is unaffected."""
+    orig_lookup, orig_disk = journal.lookup, journal._disk_matches_memory
+
+    def slow_lookup(*a, **k):
+        out = orig_lookup(*a, **k)
+        time.sleep(delay)
+        return out
+
+    def slow_disk():
+        time.sleep(delay / 5)
+        return orig_disk()
+
+    monkeypatch.setattr(journal, "lookup", slow_lookup)
+    monkeypatch.setattr(journal, "_disk_matches_memory", slow_disk)
+
+
+def _run_threads(n: int, fn):
+    barrier = threading.Barrier(n)
+    out: list = [None] * n
+
+    def worker(i: int) -> None:
+        barrier.wait()
+        out[i] = fn(i)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(30)
+    assert all(o is not None for o in out)
+    return out
+
+
+def _link_or_skip(target: Path, link: Path, is_dir: bool) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=is_dir)
+        return
+    except (OSError, NotImplementedError):
+        pass
+    if is_dir and os.name == "nt":
+        import _winapi
+        try:
+            _winapi.CreateJunction(str(target), str(link))
+            return
+        except OSError:
+            pass
+    pytest.skip("this machine cannot create a symlink or junction here")
+
+
+def _repay(**over):
+    req = {"action": "REPAY", "protocol": "aave_v3", "contract": EVM_ADDR, "amount_usd": "100"}
+    req.update(over)
+    return req
+
+
+# ---------------------------------------------------------------------------------------------------------- P0-1
+@pytest.mark.parametrize("body", [b"null", b"[]", b"0", b'"x"', b"{}"])
+def test_p0_1_null_or_non_journal_json_is_tampered_never_a_fresh_journal(tmp_path, body):
+    path = tmp_path / "defi_journal.json"
+    path.write_bytes(body)
+    t = RecordingTransport()
+    rail = _rail(tmp_path, transport=t)
+    assert rail.journal.state == "TAMPERED", rail.journal.detail
+    d = rail.execute(lending())
+    assert not d.allowed and "JOURNAL_TAMPERED" in d.reasons and t.calls == []
+    assert rail.execute(_repay(intent_key="r-1")).handed_to_transport          # reductions still go
+    assert path.read_bytes() == body                                            # never overwritten
+    assert not verify_journal_file(path)[0]
+
+
+def test_p0_1_null_written_under_a_fresh_running_rail_is_never_overwritten(tmp_path):
+    t = RecordingTransport()
+    rail = _rail(tmp_path, transport=t)                                         # NEW: no file, no entries yet
+    rail.journal.path.write_bytes(b"null")
+    d = rail.execute(lending())
+    assert not d.allowed and "JOURNAL_TAMPERED" in d.reasons and t.calls == []
+    assert rail.journal.path.read_bytes() == b"null" and rail.journal.state == "TAMPERED"
+
+
+def test_p0_1_null_bak_with_main_missing_is_tampered(tmp_path):
+    (tmp_path / "defi_journal.json.bak").write_bytes(b"null")
+    rail = _rail(tmp_path)
+    assert rail.journal.state == "TAMPERED" and rail.journal.detail == "NOT_A_JOURNAL"
+
+
+# ---------------------------------------------------------------------------------------------------------- P0-2
+def test_p0_2_trailing_newline_never_passes_address_or_ref_checks(tmp_path):
+    zero_nl = "0x" + "0" * 40 + "\n"
+    for proto, addr in (("aave_v3", zero_nl), ("aave_v3", EVM_ADDR + "\n"), ("aave_v3", EVM_ADDR + "\r"),
+                        ("meteora_dlmm", SOL_ADDR + "\n"), ("aave_v3", "\n" + EVM_ADDR)):
+        assert not dx.valid_contract_address(proto, addr), repr(addr)
+    for key in ("w51-aave-0001\n", "k\r", "\tk", "k\x00", "k\n\n"):
+        with pytest.raises(FieldError, match="BAD_REF"):
+            dx.check_ref(key, "intent_key")
+    rail = _rail(tmp_path)
+    d = rail.evaluate(lending(contract=zero_nl))
+    assert not d.allowed and "BAD_CONTRACT_ADDRESS" in d.reasons
+    d = rail.evaluate(lending(intent_key="w51-aave-0001\n"))
+    assert not d.allowed and "intent_key:BAD_REF" in d.reasons
+    b = _coord(tmp_path).evaluate(bundle(intent_key="opp-hevm-0001\n"))
+    assert not b.allowed and "intent_key:BAD_REF" in b.reasons
+
+
+def test_p0_2_newline_variant_of_a_reduction_dedups_instead_of_double_sending(tmp_path):
+    t = RecordingTransport()
+    rail = _rail(tmp_path, transport=t)
+    a = rail.execute(_repay(intent_key="r-1"))
+    b = rail.execute(_repay(intent_key="r-1\n", contract=EVM_ADDR + "\n"))
+    assert a.handed_to_transport and a.cloid == b.cloid
+    assert b.verdict == "DUPLICATE_LOOKUP_REQUIRED" and len(t.calls) == 1
+
+
+# ---------------------------------------------------------------------------------------------------------- P1-1
+@pytest.mark.parametrize("raw", [" 1 ", "1\n", "\t1", "1 ", " 1", "\n1"])
+def test_p1_1_arm_flag_must_be_exactly_the_string_1(tmp_path, raw):
+    assert not dx.arm_flag_on(dx.ARM_ENV, {dx.ARM_ENV: raw})
+    rail = _rail(tmp_path, env={dx.ARM_ENV: raw})
+    assert not rail.armed() and f"DISARMED:{dx.ARM_ENV}!=1" in rail.evaluate(lending()).reasons
+    coord = _coord(tmp_path, env={fm.ARM_ENV: raw})
+    assert not coord.armed() and f"DISARMED:{fm.ARM_ENV}!=1" in coord.evaluate(bundle()).reasons
+
+
+# ---------------------------------------------------------------------------------------------------------- P1-2
+def test_p1_2_decimal_and_int_inputs_are_bounded():
+    for bad in ("1e19", "-1e19", "1e-19", "1e999999", "-9e999999", "1e999999999", Decimal("1" * 41), 10 ** 40,
+                10 ** 5000, "0.0000000000000000001", "0.1234567890123456789"):
+        with pytest.raises(FieldError, match="OUT_OF_RANGE|TOO_PRECISE"):
+            to_decimal(bad, "x")
+    assert to_decimal("1e18", "x") == Decimal("1e18")
+    assert to_decimal("0.000000000000000001", "x") == Decimal("1e-18")
+    assert to_decimal("1.000000000000000000000", "x") == Decimal(1)           # trailing zeros normalised, not refused
+    assert to_decimal("0E-100000", "x") == 0
+    for bad in (10 ** 19, -(10 ** 19), 10 ** 5000, "1e5000", "1e19", Decimal("1e19")):
+        with pytest.raises(FieldError, match="OUT_OF_RANGE"):
+            to_int(bad, "t")
+    assert to_int(10 ** 18, "t") == 10 ** 18 and to_int("-1e18", "t") == -(10 ** 18)
+
+
+def test_p1_2_huge_inputs_reject_instead_of_raising_or_hanging(tmp_path):
+    coord = _coord(tmp_path)
+    d = coord.evaluate(bundle(safety_gates_passed=10 ** 5000))              # was a 5000-digit int in an f-string
+    assert not d.allowed and "SAFETY_GATES:safety_gates_passed:OUT_OF_RANGE" in d.reasons
+    d = coord.evaluate(bundle(gross_profit_usd="-9e999999", gas_cost_usd="9e999999"))   # was decimal.Overflow
+    assert not d.allowed and "gross_profit_usd:OUT_OF_RANGE" in d.reasons
+    d = coord.evaluate(bundle(target_block="1e5000"))
+    assert not d.allowed and "target_block:OUT_OF_RANGE" in d.reasons
+    d = _rail(tmp_path).evaluate(clmm(tick_lower="-1e5000"))
+    assert not d.allowed and "tick_lower:OUT_OF_RANGE" in d.reasons
+
+
+def test_p1_2_gas_floor_after_bundle_is_exact_beyond_28_digits(tmp_path):
+    coord = _coord(tmp_path)
+    x = "123456789012345678"                       # 18 integer digits + 18 decimals: 36 digits, past the default 28
+    d = coord.evaluate(bundle(gas_wallet_balance_usd=x + ".000000000000000002", gas_cost_usd="0.000000000000000003",
+                              min_gas_floor_usd=x))
+    assert not d.allowed and any(r.startswith("GAS_FLOOR_BREACH_AFTER_BUNDLE") for r in d.reasons)
+    ok = coord.evaluate(bundle(gas_wallet_balance_usd=x + ".000000000000000003", gas_cost_usd="0.000000000000000003",
+                               min_gas_floor_usd=x))
+    assert ok.allowed and ok.intent["expected_net_profit_usd"] == "33.999999999999999997"
+
+
+# ---------------------------------------------------------------------------------------------------------- P1-3
+def test_p1_3_concurrent_same_opening_is_handed_over_exactly_once(tmp_path, monkeypatch):
+    t = RecordingTransport()
+    rail = _rail(tmp_path, transport=t)
+    _widen_race_windows(rail.journal, monkeypatch)
+    out = _run_threads(6, lambda _i: rail.execute(lending()))
+    assert sorted(d.verdict for d in out) == ["DUPLICATE_LOOKUP_REQUIRED"] * 5 + ["HANDED_TO_TRANSPORT"]
+    assert len(t.calls) == 1
+    assert [e["kind"] for e in rail.journal.entries] == ["INTENT", "RESULT"]
+
+
+def test_p1_3_concurrent_same_bundle_is_handed_over_exactly_once(tmp_path, monkeypatch):
+    t = RecordingTransport()
+    coord = _coord(tmp_path, transport=t)
+    _widen_race_windows(coord.journal, monkeypatch)
+    out = _run_threads(6, lambda _i: coord.submit_bundle(bundle()))
+    assert sorted(d.verdict for d in out) == ["DUPLICATE_LOOKUP_REQUIRED"] * 5 + ["HANDED_TO_TRANSPORT"]
+    assert len(t.calls) == 1
+
+
+def test_p1_3_cancel_racing_a_submit_never_lets_a_cancelled_id_out(tmp_path, monkeypatch):
+    t = RecordingTransport()
+    coord = _coord(tmp_path, transport=t)
+    _widen_race_windows(coord.journal, monkeypatch)
+
+    def cancel_a_moment_later(bid):
+        time.sleep(0.01)                             # lands inside a separate lookup's gap, if the send path has one
+        return coord.cancel_bundle(bid)
+
+    for k in range(4):
+        req = bundle(intent_key=f"race-{k}")
+        bid = coord.evaluate(req).bundle_id
+        out = _run_threads(2, lambda i: cancel_a_moment_later(bid) if i == 0 else coord.submit_bundle(req))
+        kinds = [e["kind"] for e in coord.journal.entries if e["ref"] == bid]
+        sent = [c for c in t.calls if c.get("bundle_id") == bid and c["kind"] == "BUNDLE"]
+        if kinds[0] == "CANCEL_INTENT":                 # cancel won the lock: the submit must see it
+            assert "INTENT" not in kinds and out[1].verdict == "DUPLICATE_LOOKUP_REQUIRED" and sent == []
+        else:                                          # submit won: it was sent before the cancel existed
+            assert kinds[0] == "INTENT" and len(sent) == 1
+
+
+# ---------------------------------------------------------------------------------------------------------- P1-4
+def test_p1_4_same_ms_auto_keys_on_the_same_pool_never_collide(tmp_path):
+    t = RecordingTransport()
+    rail = DefiYieldClmmRail(tmp_path / "j.json", transport=t, env={}, halt_path=tmp_path / "GLOBAL_HALT",
+                             clock_ms=lambda: 1_764_633_600_000, notify=lambda _m: None)   # frozen clock
+    a, b = rail.execute(_repay()), rail.execute(_repay())
+    assert a.handed_to_transport and b.handed_to_transport and a.cloid != b.cloid and len(t.calls) == 2
+    assert a.intent["intent_key"] == "auto-REPAY-1764633600000-1"
+    assert b.intent["intent_key"] == "auto-REPAY-1764633600000-2"
+    out = _run_threads(4, lambda _i: rail.execute(_repay(action="DELEVERAGE")))
+    assert len({d.cloid for d in out}) == 4 and all(d.handed_to_transport for d in out)
+
+
+# ---------------------------------------------------------------------------------------------------------- P1-5
+def test_p1_5_corrupt_journal_never_calls_the_blocking_popup(tmp_path, monkeypatch):
+    popups: list = []
+    fake = types.ModuleType("apex.hl_status")
+    fake.popup = lambda msg, *a, **k: popups.append(msg)
+    monkeypatch.setitem(sys.modules, "apex.hl_status", fake)
+    path = tmp_path / "j.json"
+    path.write_bytes(b"\x00" * 16)
+    path.with_name("j.json.bak").write_bytes(b"{torn")
+    t = RecordingTransport()
+    rail = DefiYieldClmmRail(path, transport=t, env={}, halt_path=tmp_path / "GLOBAL_HALT")     # no notify given
+    assert rail.journal.state == "UNREADABLE"
+    assert rail.execute(_repay()).handed_to_transport
+    coord = FlashloanMevCoordinator(path, transport=t, env={}, halt_path=tmp_path / "GLOBAL_HALT")
+    assert coord.halt_all("corrupt journal").handed_to_transport
+    assert popups == []
+    told: list = []
+    dx.HashChainJournal(path, notify=told.append)                          # an explicit notifier is still told
+    assert len(told) == 1 and "UNREADABLE" in told[0]
+
+
+# ---------------------------------------------------------------------------------------------------------- P1-6
+def test_p1_6_journal_or_bak_that_is_not_a_regular_file_is_tampered(tmp_path):
+    (tmp_path / "defi_journal.json").mkdir()
+    t = RecordingTransport()
+    rail = _rail(tmp_path, transport=t)
+    assert rail.journal.state == "TAMPERED" and rail.journal.detail == "NON_REGULAR_FILE"
+    assert not rail.execute(lending()).allowed and rail.execute(_repay()).handed_to_transport
+    assert verify_journal_file(tmp_path / "defi_journal.json") == (False, None, "NON_REGULAR_FILE")
+    other = tmp_path / "b"
+    (other / "defi_journal.json.bak").mkdir(parents=True)
+    assert _rail(other).journal.detail == "NON_REGULAR_FILE"
+
+
+@pytest.mark.parametrize("which", ["main", "bak"])
+def test_p1_6_symlinked_journal_or_bak_is_tampered(tmp_path, which):
+    src = _rail(tmp_path / "src")
+    src.execute(lending())
+    real = src.journal.path
+    target = tmp_path / ("defi_journal.json" if which == "main" else "defi_journal.json.bak")
+    _link_or_skip(real, target, False)
+    rail = _rail(tmp_path)
+    assert rail.journal.state == "TAMPERED" and rail.journal.detail == "SYMLINK_FORBIDDEN"
+    assert not rail.execute(lending()).allowed
+
+
+def test_p1_6_parent_swapped_for_a_link_after_start_is_tampered(tmp_path):
+    jdir = tmp_path / "jdir"
+    rail = _rail(jdir)
+    assert rail.execute(lending()).handed_to_transport
+    real = tmp_path / "jdir_real"
+    jdir.rename(real)
+    _link_or_skip(real, jdir, True)
+    d = rail.execute(pendle())
+    assert not d.allowed and "JOURNAL_TAMPERED" in d.reasons
+    assert verify_journal_file(rail.journal.path) == (False, None, "SYMLINK_PARENT_FORBIDDEN")
+
+
+def test_p1_6_main_damaged_or_deleted_while_running_is_tampered_not_overwritten(tmp_path):
+    rail = _rail(tmp_path)
+    rail.execute(lending())
+    path = rail.journal.path
+    path.write_bytes(b"\x00" * 32)                 # .bak still good: a silent fallback would overwrite the evidence
+    d = rail.execute(pendle())
+    assert not d.allowed and "JOURNAL_TAMPERED" in d.reasons and path.read_bytes() == b"\x00" * 32
+    other = _rail(tmp_path / "o")
+    other.execute(lending())
+    other.journal.path.unlink()
+    d = other.execute(pendle())
+    assert not d.allowed and "JOURNAL_TAMPERED" in d.reasons and not other.journal.path.exists()
+
+
+# ---------------------------------------------------------------------------------------------------------- P2-1
+def test_p2_1_cancel_strips_whitespace_so_the_cancelled_id_still_dedups(tmp_path):
+    t = RecordingTransport()
+    coord = _coord(tmp_path, transport=t)
+    bid = coord.evaluate(bundle(intent_key="ws")).bundle_id
+    c = coord.cancel_bundle(f"  {bid}\n", "padded id")
+    assert c.bundle_id == bid and c.handed_to_transport
+    d = coord.submit_bundle(bundle(intent_key="ws"))
+    assert d.verdict == "DUPLICATE_LOOKUP_REQUIRED" and [x["kind"] for x in t.calls] == ["CANCEL"]
+
+
+# ---------------------------------------------------------------------------------------------------------- P2-2
+def test_p2_2_defi_halt_landing_after_write_ahead_aborts_the_opening(tmp_path):
+    t = RecordingTransport()
+    rail = DefiYieldClmmRail(tmp_path / "j.json", transport=t, env=DEFI_ARMED, halt_path=tmp_path / "GLOBAL_HALT",
+                             max_action_notional_usd="10000", notify=lambda _m: None,
+                             clock_ms=_halt_on_journal_write(tmp_path / "GLOBAL_HALT"))
+    d = rail.execute(lending())
+    assert d.verdict == "ABORTED_HALT" and not d.allowed and not d.handed_to_transport and t.calls == []
+    assert [e["kind"] for e in rail.journal.entries] == ["INTENT", "RESULT"]
+    assert rail.journal.entries[-1]["payload"]["status"] == "ABORTED_HALT"
+    r = rail.execute(_repay(intent_key="after-halt"))               # reductions are never aborted by the halt
+    assert r.handed_to_transport and len(t.calls) == 1
+
+
+# ---------------------------------------------------------------------------------------------------------- P2-3
+def test_p2_3_duplicate_keys_and_non_finite_constants_are_refused(tmp_path):
+    rail = _rail(tmp_path)
+    rail.execute(lending())
+    path = rail.journal.path
+    raw = path.read_text(encoding="utf-8")
+    dup = raw.replace('"kind": "INTENT"', '"kind": "RESULT", "kind": "INTENT"', 1)
+    assert dup != raw
+    assert dx.verify_chain(json.loads(dup)["entries"])[0]               # last-wins json hides the edit from the hash
+    path.write_text(dup, encoding="utf-8")
+    assert verify_journal_file(path) == (False, None, "NOT_STRICT_JSON")
+    fresh = _rail(tmp_path)
+    assert fresh.journal.state == "TAMPERED" and fresh.journal.detail == "NOT_STRICT_JSON"
+    assert not fresh.execute(pendle()).allowed
+    for const in ("NaN", "Infinity", "-Infinity"):
+        path.write_text(raw.replace('{"journal"', '{"x": ' + const + ', "journal"', 1), encoding="utf-8")
+        assert verify_journal_file(path) == (False, None, "NOT_STRICT_JSON"), const

@@ -8,8 +8,9 @@ nothing in the live entry points imports it today.
 
 State transitions:
     submit_bundle: RECEIVED -> gates (all must pass, fail closed) -> REJECTED (journaled best effort, nothing sent)
-                   | bundle_id lookup -> DUPLICATE_LOOKUP_REQUIRED (nothing sent)
-                   | INTENT journaled write-ahead (a failed write rejects) -> halt re-checked -> transport -> RESULT
+                   | atomic bundle_id lookup + INTENT write-ahead under one lock (append_if_absent)
+                     -> DUPLICATE_LOOKUP_REQUIRED (nothing sent) | a failed write rejects
+                     | halt re-checked -> ABORTED_HALT | transport -> RESULT
     cancel_bundle / halt_all: never gated. halt_all latches in-process first, then writes the GLOBAL_HALT flag file,
                    journals best effort and hands HALT to the transport; a failure in any later step never undoes the latch.
 
@@ -24,8 +25,8 @@ Pre-broadcast gates (every one must pass):
 Invariants:
     I1  no bundle is handed over unless armed and every gate passes; public_mempool never is
     I2  every money number is decimal.Decimal; float input is refused and NaN/Inf/missing fail closed
-    I3  the same (source, chain, intent_key, target block) always yields the same bundle_id, and a journaled bundle_id is
-        never handed over again (lookup first, never blindly resend)
+    I3  the same (source, chain, intent_key, target block) always yields the same bundle_id, and a journaled (or
+        cancelled) bundle_id is never handed over again, even by concurrent threads (lookup first, never blindly resend)
     I4  cancel and halt are never blocked: not by arming, gates, GLOBAL_HALT, or a tampered/unreadable journal
     I5  the journal is hash-chained and never written over a file it cannot verify
 
@@ -39,13 +40,14 @@ Failure modes:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from decimal import Decimal
+from decimal import Decimal, DecimalException, localcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ..fsutil import write_durable
 from .defi_yield_clmm_exec import (
     DEFAULT_GLOBAL_HALT_PATH,
+    EXACT_CONTEXT,
     DisarmedNoopTransport,
     FieldError,
     HashChainJournal,
@@ -195,6 +197,14 @@ class FlashloanMevCoordinator:
 
     # -- evaluation
     def evaluate(self, req: Mapping[str, Any]) -> BundleDecision:
+        try:
+            with localcontext(EXACT_CONTEXT):                # net = gross - gas - fee - tip, bal - gas: exact or reject
+                return self._evaluate(req)
+        except DecimalException as exc:                      # unreachable within the input bounds; fail closed
+            return BundleDecision(False, "REJECTED", "BUNDLE", "", (f"ARITHMETIC_NOT_EXACT:{type(exc).__name__}",),
+                                  (), {"exact_arithmetic": False})
+
+    def _evaluate(self, req: Mapping[str, Any]) -> BundleDecision:
         reasons: List[str] = []
         gates: Dict[str, bool] = {}
 
@@ -308,13 +318,15 @@ class FlashloanMevCoordinator:
         if not d.allowed:
             self._journal_try("REJECTED", d.bundle_id or "NO_BUNDLE_ID", {"reasons": list(d.reasons), "intent": d.intent})
             return d
-        prior = self.journal.lookup(d.bundle_id, BUNDLE_LOOKUP_KINDS)   # a cancelled id is never sent either
-        if prior:
-            return replace(d, verdict="DUPLICATE_LOOKUP_REQUIRED",
-                           reasons=(f"BUNDLE_ID_ALREADY_JOURNALED:seq={prior[0]['seq']}",))
-        err = self._journal_try("INTENT", d.bundle_id, d.intent)
-        if err is not None:
+        try:                     # lookup + write-ahead under one journal lock; a cancelled id is never sent either
+            fresh, prior = self.journal.append_if_absent("INTENT", d.bundle_id, d.intent,
+                                                         lookup_kinds=BUNDLE_LOOKUP_KINDS)
+        except (JournalError, TypeError, ValueError) as exc:
+            err = f"{exc}" if isinstance(exc, JournalError) else f"JOURNAL_WRITE_FAILED:{type(exc).__name__}"
             return replace(d, allowed=False, verdict="REJECTED", reasons=(err,))
+        if not fresh:
+            return replace(d, verdict="DUPLICATE_LOOKUP_REQUIRED",
+                           reasons=(f"BUNDLE_ID_ALREADY_JOURNALED:seq={prior.get('seq')}",))
         halted, why = self.halted()
         if halted:                                   # a halt that landed after evaluate() still stops this bundle
             self._journal_try("RESULT", d.bundle_id, {"status": "ABORTED_HALT", "broadcast": False, "why": why})
@@ -329,7 +341,7 @@ class FlashloanMevCoordinator:
 
     def cancel_bundle(self, bundle_id: Any, reason: str = "") -> BundleDecision:
         """Never blocked: not by arming, gates, GLOBAL_HALT or the journal state."""
-        ref = bundle_id if isinstance(bundle_id, str) and bundle_id.strip() else "UNKNOWN_BUNDLE"
+        ref = bundle_id.strip() if isinstance(bundle_id, str) and bundle_id.strip() else "UNKNOWN_BUNDLE"
         intent = {"rail": RAIL_ID, "kind": "CANCEL", "bundle_id": ref, "reason": str(reason)[:200]}
         return self._always_send("CANCEL", ref, intent, [])
 
