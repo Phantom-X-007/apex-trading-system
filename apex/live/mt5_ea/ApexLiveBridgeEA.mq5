@@ -94,6 +94,11 @@ input ulong  InpMagicNumber        = 530001;                          // magic s
 #define APEX_HISTORY_LOOKBACK_SEC  2592000       // 30 days of history searched by comment
 #define APEX_TIMER_MIN_MS          50
 #define APEX_TIMER_MAX_MS          5000
+#define APEX_JOURNAL_PENDING       "pending"     // journal\pending\: only the markers still being reconciled
+#define APEX_MAX_REDUCTIONS_PER_TICK 256         // reductions per tick; openings wait while any is left
+#define APEX_MAX_INBOX_SCAN        65536         // names listed per tick (no reduction is lost behind a cap of openings)
+#define APEX_RECONCILE_PER_TICK    8             // reconcile markers per pass, round robin
+#define APEX_FILEMOVE_RETRIES      5             // FileMove tries, Sleep(5) apart (a reader may hold the target)
 
 //+------------------------------------------------------------------+
 //| Reason codes (tests/test_wave53_mt5_ea_contract.py pins this set  |
@@ -122,6 +127,7 @@ input ulong  InpMagicNumber        = 530001;                          // magic s
 #define R_GLOBAL_HALT                     "GLOBAL_HALT"
 #define R_ACCOUNT_CONTEST_REFUSED         "ACCOUNT_CONTEST_REFUSED"
 #define R_ACCOUNT_NOT_REAL                "ACCOUNT_NOT_REAL"
+#define R_ACCOUNT_TRADE_MODE_UNKNOWN      "ACCOUNT_TRADE_MODE_UNKNOWN"
 #define R_MARGIN_MODE_UNSUPPORTED         "MARGIN_MODE_UNSUPPORTED"
 #define R_TRADING_NOT_ALLOWED             "TRADING_NOT_ALLOWED"
 #define R_SYMBOL_NOT_ALLOWED              "SYMBOL_NOT_ALLOWED"
@@ -196,6 +202,7 @@ struct ApexAck
    int               reduce_only;      // -1 unknown, 0 false, 1 true
    bool              idempotent;
    bool              sent;             // handed to OrderSend by this EA (the journal holds the marker)
+   bool              needs_reconcile;  // the venue's answer is not complete yet (no deal ticket / price)
   };
 
 //+------------------------------------------------------------------+
@@ -207,6 +214,7 @@ string   g_inbox      = "";
 string   g_outbox     = "";
 string   g_journal    = "";
 string   g_quarantine = "";
+string   g_pending    = "";
 string   g_allowed[];
 int      g_lock_handle = INVALID_HANDLE;
 bool     g_inputs_ok   = false;
@@ -214,7 +222,9 @@ bool     g_halt        = false;
 long     g_last_reconcile_ms = 0;
 long     g_last_warn_ms      = 0;
 ulong    g_quarantine_seq    = 0;
+ulong    g_reconcile_index   = 0;
 int      g_inbox_pending     = 0;
+int      g_inbox_unreadable  = 0;
 
 //+------------------------------------------------------------------+
 //| Clock: the PC clock only (the transport stamps created_ms /       |
@@ -478,7 +488,14 @@ bool WriteAtomic(const string path, const string text)
       FileDelete(tmp, FILE_COMMON);
       return false;
      }
-   if(!FileMove(tmp, FILE_COMMON, path, FILE_REWRITE | FILE_COMMON))
+   bool moved = false;
+   for(int attempt = 0; attempt < APEX_FILEMOVE_RETRIES && !moved; attempt++)
+     {
+      if(attempt > 0)
+         Sleep(5);                                   // a reader (the transport) may hold the target open for a moment
+      moved = FileMove(tmp, FILE_COMMON, path, FILE_REWRITE | FILE_COMMON);
+     }
+   if(!moved)
      {
       FileDelete(tmp, FILE_COMMON);
       return false;
@@ -538,13 +555,21 @@ void WarnThrottled(const string msg)
    Print("APEX bridge: ", msg);
   }
 
-// a file whose name is not <comment>.json with a valid comment is moved aside, never read
+// a file whose name is not exactly <comment>.json with a valid comment ("X.JSON" included) is moved aside, never read;
+// the tick counter keeps names unique across restarts and FILE_REWRITE never lets a collision wedge the inbox
 void Quarantine(const string name)
   {
    g_quarantine_seq++;
-   string dst = g_quarantine + "\\" + StringFormat("q%I64d_%I64u.bad", NowMsFloor(), g_quarantine_seq);
-   if(!FileMove(g_inbox + "\\" + name, FILE_COMMON, dst, FILE_COMMON))
+   string dst = g_quarantine + "\\" + StringFormat("q%I64d_%I64u_%I64u.bad", NowMsFloor(), GetTickCount64(), g_quarantine_seq);
+   if(!FileMove(g_inbox + "\\" + name, FILE_COMMON, dst, FILE_COMMON | FILE_REWRITE))
       WarnThrottled("inbox file with an invalid name could not be quarantined");
+  }
+
+// exactly <comment>.json: a lower-case ".json" and a valid comment (Windows lists "*.json" case-insensitively)
+bool InboxNameValid(const string name)
+  {
+   int n = StringLen(name);
+   return n > 5 && StringSubstr(name, n - 5) == ".json" && ValidComment(StringSubstr(name, 0, n - 5));
   }
 
 //+------------------------------------------------------------------+
@@ -586,9 +611,14 @@ string MaskedLogin()
    return m + StringSubstr(s, n - 3);
   }
 
+bool TerminalConnected()
+  {
+   return TerminalInfoInteger(TERMINAL_CONNECTED) != 0;
+  }
+
 bool TradingAllowed()
   {
-   return TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) != 0 && MQLInfoInteger(MQL_TRADE_ALLOWED) != 0
+   return TerminalConnected() && TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) != 0 && MQLInfoInteger(MQL_TRADE_ALLOWED) != 0
           && AccountInfoInteger(ACCOUNT_TRADE_ALLOWED) != 0 && AccountInfoInteger(ACCOUNT_TRADE_EXPERT) != 0;
   }
 
@@ -634,34 +664,64 @@ int StepDigits(const double step)
    return d;
   }
 
-// rounds DOWN onto the lot step: a reduction never closes more than asked
+// rounds DOWN onto the lot step and never above v: a reduction never closes more than asked
 double FloorToStep(const double v, const double step)
   {
-   if(step <= 0.0)
+   if(step <= 0.0 || !MathIsValidNumber(step) || !MathIsValidNumber(v) || v <= 0.0)
       return 0.0;
-   double q = MathFloor(v / step + 1e-9);
-   return NormalizeDouble(q * step, StepDigits(step));
+   int d = StepDigits(step);
+   double q = MathFloor(v / step + 1e-12);
+   double res = NormalizeDouble(q * step, d);
+   if(res > v)
+      res = NormalizeDouble(res - step, d);
+   return res < 0.0 ? 0.0 : res;
   }
 
-ENUM_ORDER_TYPE_FILLING FillingFor(const string sym)
+// a reduction takes what liquidity there is (IOC before FOK) and never rests (no RETURN); an opening is all or nothing (FOK
+// before IOC) and rests only where the venue allows it (never under Market Execution)
+ENUM_ORDER_TYPE_FILLING FillingFor(const string sym, const bool reduce_only)
   {
    long modes = SymbolInfoInteger(sym, SYMBOL_FILLING_MODE);
-   if((modes & SYMBOL_FILLING_FOK) == SYMBOL_FILLING_FOK)
+   bool fok = (modes & SYMBOL_FILLING_FOK) == SYMBOL_FILLING_FOK;
+   bool ioc = (modes & SYMBOL_FILLING_IOC) == SYMBOL_FILLING_IOC;
+   if(reduce_only)
+     {
+      if(ioc)
+         return ORDER_FILLING_IOC;
+      return ORDER_FILLING_FOK;                      // request / instant execution always accept FOK for market orders
+     }
+   if(fok)
       return ORDER_FILLING_FOK;
-   if((modes & SYMBOL_FILLING_IOC) == SYMBOL_FILLING_IOC)
+   if(ioc)
       return ORDER_FILLING_IOC;
+   ENUM_SYMBOL_TRADE_EXECUTION ex = (ENUM_SYMBOL_TRADE_EXECUTION)SymbolInfoInteger(sym, SYMBOL_TRADE_EXEMODE);
+   if(ex == SYMBOL_TRADE_EXECUTION_MARKET)
+      return ORDER_FILLING_FOK;
    return ORDER_FILLING_RETURN;
   }
 
-// realized P&L of today's trade deals (server day) + floating P&L of every open position, in account currency
+bool IsChargeDeal(const ENUM_DEAL_TYPE t)
+  {
+   return t == DEAL_TYPE_COMMISSION || t == DEAL_TYPE_COMMISSION_DAILY || t == DEAL_TYPE_COMMISSION_MONTHLY
+          || t == DEAL_TYPE_COMMISSION_AGENT_DAILY || t == DEAL_TYPE_COMMISSION_AGENT_MONTHLY || t == DEAL_TYPE_CHARGE;
+  }
+
+// realized P&L since UTC midnight (trade deals plus commission / charge deals) + floating P&L of every open position, in
+// account currency. History is selected in server time: UTC midnight is moved by the server's offset (to the quarter hour).
 bool DailyPnl(double &pnl)
   {
    pnl = 0.0;
    datetime now = TimeTradeServer();
    if(now <= 0)
       now = TimeCurrent();
-   datetime day0 = (datetime)(((long)now / 86400) * 86400);
-   if(!HistorySelect(day0, now + 86400))
+   if(now <= 0)
+      return false;                                  // no server clock: fail closed
+   datetime gmt = TimeGMT();
+   if(gmt <= 0)
+      return false;
+   long offset = (long)MathRound((double)((long)now - (long)gmt) / 900.0) * 900;
+   long day0_utc = ((long)gmt / 86400) * 86400;
+   if(!HistorySelect((datetime)(day0_utc + offset), now + 86400))
       return false;
    int n = HistoryDealsTotal();
    for(int i = 0; i < n; i++)
@@ -670,7 +730,7 @@ bool DailyPnl(double &pnl)
       if(d == 0)
          continue;
       ENUM_DEAL_TYPE t = (ENUM_DEAL_TYPE)HistoryDealGetInteger(d, DEAL_TYPE);
-      if(t != DEAL_TYPE_BUY && t != DEAL_TYPE_SELL)
+      if(t != DEAL_TYPE_BUY && t != DEAL_TYPE_SELL && !IsChargeDeal(t))
          continue;
       pnl += HistoryDealGetDouble(d, DEAL_PROFIT) + HistoryDealGetDouble(d, DEAL_SWAP)
              + HistoryDealGetDouble(d, DEAL_COMMISSION) + HistoryDealGetDouble(d, DEAL_FEE);
@@ -699,41 +759,131 @@ bool CommentMatches(const string stored, const string cmt)
    return n == APEX_COMMENT_MAX && StringLen(stored) > n && StringSubstr(stored, 0, n) == cmt;
   }
 
+// digits of a symbol the ack names; 0 when it cannot be selected (the ack then prints the price unrounded)
+int SymbolDigits(const string sym)
+  {
+   if(sym == "" || !SymbolSelect(sym, true))
+      return 0;
+   return (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+  }
+
+// the history order that carried the comment (the lowest ticket when several did); 0 when none is in the selected history
+ulong HistoryOrderByComment(const string cmt)
+  {
+   ulong best = 0;
+   int m = HistoryOrdersTotal();
+   for(int i = 0; i < m; i++)
+     {
+      ulong o = HistoryOrderGetTicket(i);
+      if(o == 0 || !CommentMatches(HistoryOrderGetString(o, ORDER_COMMENT), cmt))
+         continue;
+      if(best == 0 || o < best)
+         best = o;
+     }
+   return best;
+  }
+
+// no history order: the DEAL_ORDER of the earliest trade deal carrying the comment (one order only, never several)
+ulong EarliestDealOrderByComment(const string cmt)
+  {
+   ulong best = 0;
+   int n = HistoryDealsTotal();
+   for(int i = 0; i < n; i++)
+     {
+      ulong d = HistoryDealGetTicket(i);
+      if(d == 0 || !CommentMatches(HistoryDealGetString(d, DEAL_COMMENT), cmt))
+         continue;
+      ENUM_DEAL_TYPE t = (ENUM_DEAL_TYPE)HistoryDealGetInteger(d, DEAL_TYPE);
+      if(t != DEAL_TYPE_BUY && t != DEAL_TYPE_SELL)
+         continue;
+      ulong o = (ulong)HistoryDealGetInteger(d, DEAL_ORDER);
+      if(o > 0 && (best == 0 || o < best))
+         best = o;
+     }
+   return best;
+  }
+
+// volume of the trade deals of ONE order (DEAL_ORDER == order): a later stop-loss close carrying a rewritten copy of the
+// comment belongs to another order and is never added, so neither the volume nor the side can be inverted
+double DealsOfOrder(const ulong order, ApexAck &ack)
+  {
+   double vol = 0.0;
+   int n = HistoryDealsTotal();
+   for(int i = 0; i < n; i++)
+     {
+      ulong d = HistoryDealGetTicket(i);
+      if(d == 0 || (ulong)HistoryDealGetInteger(d, DEAL_ORDER) != order)
+         continue;
+      ENUM_DEAL_TYPE t = (ENUM_DEAL_TYPE)HistoryDealGetInteger(d, DEAL_TYPE);
+      if(t != DEAL_TYPE_BUY && t != DEAL_TYPE_SELL)
+         continue;
+      vol += HistoryDealGetDouble(d, DEAL_VOLUME);
+      ack.deal = d;
+      ack.position_ticket = (ulong)HistoryDealGetInteger(d, DEAL_POSITION_ID);
+      ack.price = HistoryDealGetDouble(d, DEAL_PRICE);
+      ack.symbol = HistoryDealGetString(d, DEAL_SYMBOL);
+      ack.side = t == DEAL_TYPE_BUY ? "BUY" : "SELL";
+     }
+   return vol;
+  }
+
 int FindByComment(const string cmt, ApexAck &ack)
   {
    datetime now = TimeTradeServer();
    if(now <= 0)
       now = TimeCurrent();
+   if(now <= 0)
+      return -1;                                     // no server clock: nothing can be proven, fail closed
    bool history_ok = HistorySelect(now - APEX_HISTORY_LOOKBACK_SEC, now + 86400);
    if(history_ok)
      {
-      double vol = 0.0;
-      ulong last_deal = 0;
-      int n = HistoryDealsTotal();
-      for(int i = 0; i < n; i++)
+      ulong o = HistoryOrderByComment(cmt);
+      ulong order = o > 0 ? o : EarliestDealOrderByComment(cmt);
+      if(order > 0)
         {
-         ulong d = HistoryDealGetTicket(i);
-         if(d == 0 || !CommentMatches(HistoryDealGetString(d, DEAL_COMMENT), cmt))
-            continue;
-         ENUM_DEAL_TYPE t = (ENUM_DEAL_TYPE)HistoryDealGetInteger(d, DEAL_TYPE);
-         if(t != DEAL_TYPE_BUY && t != DEAL_TYPE_SELL)
-            continue;
-         vol += HistoryDealGetDouble(d, DEAL_VOLUME);
-         last_deal = d;
-         ack.order = (ulong)HistoryDealGetInteger(d, DEAL_ORDER);
-         ack.position_ticket = (ulong)HistoryDealGetInteger(d, DEAL_POSITION_ID);
-         ack.price = HistoryDealGetDouble(d, DEAL_PRICE);
-         ack.symbol = HistoryDealGetString(d, DEAL_SYMBOL);
-         ack.side = t == DEAL_TYPE_BUY ? "BUY" : "SELL";
-        }
-      if(last_deal > 0)
-        {
-         ack.deal = last_deal;
-         ack.volume_filled = vol;
-         ack.price_digits = (int)SymbolInfoInteger(ack.symbol, SYMBOL_DIGITS);
-         ack.retcode = TRADE_RETCODE_DONE;
-         ack.status = "filled";
+         ack.order = order;
+         ack.deal = 0;
+         double filled = DealsOfOrder(order, ack);
+         double initial = 0.0;
+         ENUM_ORDER_STATE st = ORDER_STATE_FILLED;
+         if(o > 0)
+           {
+            st = (ENUM_ORDER_STATE)HistoryOrderGetInteger(o, ORDER_STATE);
+            initial = HistoryOrderGetDouble(o, ORDER_VOLUME_INITIAL);
+            double by_order = initial - HistoryOrderGetDouble(o, ORDER_VOLUME_CURRENT);
+            if(filled <= 0.0 && MathIsValidNumber(by_order) && by_order > 0.0)
+               filled = by_order;                    // the deals have not synced yet: the order says what traded
+            if(ack.symbol == "")
+               ack.symbol = HistoryOrderGetString(o, ORDER_SYMBOL);
+            ENUM_ORDER_TYPE ot = (ENUM_ORDER_TYPE)HistoryOrderGetInteger(o, ORDER_TYPE);
+            if(ot == ORDER_TYPE_BUY || ot == ORDER_TYPE_SELL)
+               ack.side = ot == ORDER_TYPE_BUY ? "BUY" : "SELL";
+           }
+         ack.price_digits = SymbolDigits(ack.symbol);
          ack.reason = R_ALREADY_EXECUTED;
+         if(filled > 0.0)
+           {
+            // an IOC remainder cancelled after a partial fill is still a fill: never "cancelled" with nothing filled
+            bool full = o == 0 || initial <= 0.0 || filled >= initial - 1e-9;
+            ack.volume_filled = filled;
+            ack.status = full ? "filled" : "partially_filled";
+            ack.retcode = full ? TRADE_RETCODE_DONE : TRADE_RETCODE_DONE_PARTIAL;
+            return 1;
+           }
+         ack.retcode = 0;
+         if(st == ORDER_STATE_FILLED || st == ORDER_STATE_PARTIAL)
+            ack.status = "unknown";                  // it traded but nothing says how much yet: never read as dead
+         else
+            if(st == ORDER_STATE_CANCELED)
+               ack.status = "cancelled";
+            else
+               if(st == ORDER_STATE_REJECTED)
+                  ack.status = "rejected";
+               else
+                  if(st == ORDER_STATE_EXPIRED)
+                     ack.status = "expired";
+                  else
+                     ack.status = "placed";
          return 1;
         }
      }
@@ -746,7 +896,7 @@ int FindByComment(const string cmt, ApexAck &ack)
       ack.volume_filled = PositionGetDouble(POSITION_VOLUME);
       ack.price = PositionGetDouble(POSITION_PRICE_OPEN);
       ack.symbol = PositionGetString(POSITION_SYMBOL);
-      ack.price_digits = (int)SymbolInfoInteger(ack.symbol, SYMBOL_DIGITS);
+      ack.price_digits = SymbolDigits(ack.symbol);
       ack.side = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? "BUY" : "SELL";
       ack.retcode = TRADE_RETCODE_DONE;
       ack.status = "filled";
@@ -767,29 +917,6 @@ int FindByComment(const string cmt, ApexAck &ack)
      }
    if(!history_ok)
       return -1;
-   int m = HistoryOrdersTotal();
-   for(int i = 0; i < m; i++)
-     {
-      ulong o = HistoryOrderGetTicket(i);
-      if(o == 0 || !CommentMatches(HistoryOrderGetString(o, ORDER_COMMENT), cmt))
-         continue;
-      ENUM_ORDER_STATE st = (ENUM_ORDER_STATE)HistoryOrderGetInteger(o, ORDER_STATE);
-      ack.order = o;
-      ack.symbol = HistoryOrderGetString(o, ORDER_SYMBOL);
-      ack.retcode = 0;
-      ack.reason = R_ALREADY_EXECUTED;
-      if(st == ORDER_STATE_CANCELED)
-         ack.status = "cancelled";
-      else
-         if(st == ORDER_STATE_REJECTED)
-            ack.status = "rejected";
-         else
-            if(st == ORDER_STATE_EXPIRED)
-               ack.status = "expired";
-            else
-               ack.status = "placed";
-      return 1;
-     }
    return 0;
   }
 
@@ -1059,6 +1186,12 @@ void AckInit(ApexAck &a, const string comment)
    a.reduce_only = -1;
    a.idempotent = false;
    a.sent = false;
+   a.needs_reconcile = false;
+  }
+
+string PriceText(const double price, const int digits)
+  {
+   return digits > 0 ? DoubleToString(price, digits) : DecText(price);
   }
 
 string AckJson(const ApexAck &a)
@@ -1074,7 +1207,7 @@ string AckJson(const ApexAck &a)
    j += "," + KV("order", JTicket(a.order));
    j += "," + KV("deal", JTicket(a.deal));
    j += "," + KV("position_ticket", JTicket(a.position_ticket));
-   j += "," + KV("price", a.price > 0.0 ? Q(DoubleToString(a.price, a.price_digits)) : "null");
+   j += "," + KV("price", (MathIsValidNumber(a.price) && a.price > 0.0) ? Q(PriceText(a.price, a.price_digits)) : "null");
    j += "," + KV("symbol", a.symbol == "" ? "null" : Q(a.symbol));
    j += "," + KV("side", a.side == "" ? "null" : Q(a.side));
    j += "," + KV("reduce_only", a.reduce_only < 0 ? "null" : JBool(a.reduce_only == 1));
@@ -1084,11 +1217,47 @@ string AckJson(const ApexAck &a)
    return j;
   }
 
-bool WriteJournal(const string comment, const string phase, const long ts_ms)
+// journal\<comment>.json is the permanent "handed to OrderSend" marker; journal\pending\<comment>.json exists only while the
+// comment is still being reconciled (SENDING / RECONCILE) and is removed on FINAL / ABANDONED, so ReconcilePass scans only
+// live markers. cloid and reduce_only ride along so a reconciled ack keeps them.
+bool WriteJournal(const string comment, const string phase, const long ts_ms, const string cloid, const int reduce_only)
   {
    string j = "{" + KV("schema", Q(APEX_JOURNAL_SCHEMA)) + "," + KV("comment", Q(comment)) + "," + KV("phase", Q(phase))
-              + "," + KV("ts_ms", IntegerToString(ts_ms)) + "}";
-   return WriteAtomic(g_journal + "\\" + comment + ".json", j);
+              + "," + KV("ts_ms", IntegerToString(ts_ms)) + "," + KV("cloid", cloid == "" ? "null" : Q(cloid))
+              + "," + KV("reduce_only", reduce_only < 0 ? "null" : JBool(reduce_only == 1)) + "}";
+   if(!WriteAtomic(g_journal + "\\" + comment + ".json", j))
+      return false;
+   string pending = g_pending + "\\" + comment + ".json";
+   if(phase == "SENDING" || phase == "RECONCILE")
+     {
+      if(!WriteAtomic(pending, j))
+         WarnThrottled("reconcile marker could not be written");
+     }
+   else
+      FileDelete(pending, FILE_COMMON);
+   return true;
+  }
+
+string JournalCloid(const string text)
+  {
+   string key = "\"cloid\":";
+   int p = StringFind(text, key);
+   if(p < 0)
+      return "";
+   int pos = p + StringLen(key);
+   string v = "";
+   if(!ReadStr(text, pos, v, APEX_CLOID_MAX) || !ValidCloid(v))
+      return "";
+   return v;
+  }
+
+int JournalReduceOnly(const string text)
+  {
+   if(StringFind(text, "\"reduce_only\":true") >= 0)
+      return 1;
+   if(StringFind(text, "\"reduce_only\":false") >= 0)
+      return 0;
+   return -1;
   }
 
 long JournalTs(const string text)
@@ -1113,7 +1282,7 @@ bool FinishCommand(const string comment, ApexAck &ack, const string journal_phas
       return false;
      }
    if(journal_phase != "")
-      WriteJournal(comment, journal_phase, NowMsFloor());
+      WriteJournal(comment, journal_phase, NowMsFloor(), ack.cloid, ack.reduce_only);
    FileDelete(g_inbox + "\\" + comment + ".json", FILE_COMMON);
    return true;
   }
@@ -1127,11 +1296,18 @@ void Refuse(const string comment, ApexAck &ack, const string why)
    PrintFormat("APEX bridge: %s refused %s", comment, why);
   }
 
+// still open to the venue: no definite answer, a resting order, or a fill without its deal ticket / price yet
+bool NeedsReconcile(const ApexAck &ack)
+  {
+   return ack.needs_reconcile || ack.status == "unknown" || ack.status == "placed"
+          || ((ack.status == "filled" || ack.status == "partially_filled") && ack.deal == 0);
+  }
+
 string JournalPhaseFor(const ApexAck &ack)
   {
    if(!ack.sent)
       return "";
-   return (ack.status == "unknown" || ack.status == "placed") ? "RECONCILE" : "FINAL";
+   return NeedsReconcile(ack) ? "RECONCILE" : "FINAL";
   }
 
 //+------------------------------------------------------------------+
@@ -1139,7 +1315,33 @@ string JournalPhaseFor(const ApexAck &ack)
 //+------------------------------------------------------------------+
 bool RetcodeAmbiguous(const uint rc)
   {
-   return rc == 0 || rc == TRADE_RETCODE_TIMEOUT || rc == TRADE_RETCODE_CONNECTION || rc == TRADE_RETCODE_ERROR;
+   return rc == 0 || rc == TRADE_RETCODE_TIMEOUT || rc == TRADE_RETCODE_CONNECTION || rc == TRADE_RETCODE_ERROR
+          || rc == TRADE_RETCODE_LOCKED;
+  }
+
+// a DONE answer without its deal ticket or price (some ECN servers): read the order's deals; on netting the position
+// ticket comes from the symbol's position. false = still incomplete, the ack stays under reconcile
+bool FillFromOrderDeals(const ulong order, const ApexCommand &c, ApexAck &ack)
+  {
+   datetime now = TimeTradeServer();
+   if(now <= 0)
+      now = TimeCurrent();
+   bool found = false;
+   if(order > 0 && now > 0 && HistorySelect(now - 86400, now + 86400))
+     {
+      ulong before = ack.deal;
+      ack.deal = 0;
+      double vol = DealsOfOrder(order, ack);
+      found = vol > 0.0 && ack.deal > 0;
+      if(found && ack.volume_filled <= 0.0)
+         ack.volume_filled = vol;
+      if(!found)
+         ack.deal = before;
+     }
+   if(ack.position_ticket == 0 && (ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING
+      && PositionSelect(c.symbol))
+      ack.position_ticket = (ulong)PositionGetInteger(POSITION_TICKET);
+   return found && MathIsValidNumber(ack.price) && ack.price > 0.0;
   }
 
 ulong PositionOfDeal(const ulong deal, const ulong fallback)
@@ -1155,7 +1357,7 @@ ulong PositionOfDeal(const ulong deal, const ulong fallback)
 
 void SendDeal(const ApexCommand &c, MqlTradeRequest &req, ApexAck &ack, const ulong fallback_position)
   {
-   if(!WriteJournal(c.comment, "SENDING", NowMsFloor()))
+   if(!WriteJournal(c.comment, "SENDING", NowMsFloor(), c.cloid, c.reduce_only ? 1 : 0))
      {
       if(!c.reduce_only)
         {
@@ -1182,6 +1384,8 @@ void SendDeal(const ApexCommand &c, MqlTradeRequest &req, ApexAck &ack, const ul
       ack.volume_filled = res.volume;
       ack.price = res.price;
       ack.position_ticket = PositionOfDeal(res.deal, fallback_position > 0 ? fallback_position : res.order);
+      if(res.deal == 0 || !MathIsValidNumber(res.price) || res.price <= 0.0)
+         ack.needs_reconcile = !FillFromOrderDeals(res.order, c, ack);   // complete it from the order's deals, or keep looking
       return;
      }
    if(res.retcode == TRADE_RETCODE_PLACED)
@@ -1217,6 +1421,8 @@ string OpeningRefusal(const ApexCommand &c, double &vol, double &sl, double &tp,
    ENUM_ACCOUNT_TRADE_MODE tm = (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE);
    if(tm == ACCOUNT_TRADE_MODE_CONTEST)
       return R_ACCOUNT_CONTEST_REFUSED;                // always, whatever the inputs say
+   if(tm != ACCOUNT_TRADE_MODE_REAL && tm != ACCOUNT_TRADE_MODE_DEMO)
+      return R_ACCOUNT_TRADE_MODE_UNKNOWN;             // a mode this EA does not know is never assumed to be safe
    if(InpRequireRealAccount && tm != ACCOUNT_TRADE_MODE_REAL)
       return R_ACCOUNT_NOT_REAL;
    ENUM_ACCOUNT_MARGIN_MODE mm = (ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE);
@@ -1239,7 +1445,7 @@ string OpeningRefusal(const ApexCommand &c, double &vol, double &sl, double &tp,
    ask = tick.ask;
    double point = SymbolInfoDouble(c.symbol, SYMBOL_POINT);
    int digits = (int)SymbolInfoInteger(c.symbol, SYMBOL_DIGITS);
-   if(!MathIsValidNumber(bid) || !MathIsValidNumber(ask) || bid <= 0.0 || ask < bid || point <= 0.0)
+   if(!MathIsValidNumber(bid) || !MathIsValidNumber(ask) || !MathIsValidNumber(point) || bid <= 0.0 || ask < bid || point <= 0.0)
       return R_QUOTE_INVALID;
    double spread_points = (ask - bid) / point;
    if(spread_points > InpMaxSpreadPoints + 1e-9)
@@ -1255,8 +1461,10 @@ string OpeningRefusal(const ApexCommand &c, double &vol, double &sl, double &tp,
    double step = SymbolInfoDouble(c.symbol, SYMBOL_VOLUME_STEP);
    double vmin = SymbolInfoDouble(c.symbol, SYMBOL_VOLUME_MIN);
    double vmax = SymbolInfoDouble(c.symbol, SYMBOL_VOLUME_MAX);
-   if(step <= 0.0 || vmin <= 0.0 || vmax <= 0.0)
+   if(!MathIsValidNumber(step) || !MathIsValidNumber(vmin) || !MathIsValidNumber(vmax) || step <= 0.0 || vmin <= 0.0 || vmax <= 0.0)
       return R_SYMBOL_UNAVAILABLE;
+   if(DecimalPlaces(c.volume_text) > StepDigits(step))
+      return R_VOLUME_OFF_STEP;                        // "0.0100000001" is not on a 0.01 grid, whatever OnStep's tolerance says
    vol = StringToDouble(c.volume_text);
    if(!OnStep(vol, step))
       return R_VOLUME_OFF_STEP;
@@ -1345,7 +1553,7 @@ void ExecuteOpen(const ApexCommand &c, ApexAck &ack)
    req.deviation = (ulong)dev;
    req.magic = InpMagicNumber;
    req.comment = c.comment;
-   req.type_filling = FillingFor(c.symbol);
+   req.type_filling = FillingFor(c.symbol, false);
    req.type_time = ORDER_TIME_GTC;
    MqlTradeCheckResult chk;
    ZeroMemory(chk);
@@ -1420,9 +1628,15 @@ void ExecuteReduce(const ApexCommand &c, ApexAck &ack)
      }
    double step = SymbolInfoDouble(c.symbol, SYMBOL_VOLUME_STEP);
    double vmax = SymbolInfoDouble(c.symbol, SYMBOL_VOLUME_MAX);
+   if(step <= 0.0 || !MathIsValidNumber(step))
+     {
+      ack.status = "rejected";
+      ack.reason = R_SYMBOL_UNAVAILABLE;
+      return;
+     }
    double want = StringToDouble(c.volume_text);
    double vol = MathMin(want, PositionGetDouble(POSITION_VOLUME));   // never more than the position: cannot open or flip
-   if(vmax > 0.0)
+   if(vmax > 0.0 && MathIsValidNumber(vmax))
       vol = MathMin(vol, vmax);
    vol = FloorToStep(vol, step);
    if(vol <= 0.0)
@@ -1464,24 +1678,29 @@ void ExecuteReduce(const ApexCommand &c, ApexAck &ack)
    req.deviation = (ulong)dev;
    req.magic = InpMagicNumber;
    req.comment = c.comment;
-   req.type_filling = FillingFor(c.symbol);
+   req.type_filling = FillingFor(c.symbol, true);
    req.type_time = ORDER_TIME_GTC;
    SendDeal(c, req, ack, ticket);
   }
 
 //+------------------------------------------------------------------+
-//| One inbox command                                                 |
+//| One inbox command. true = handled (acked, refused, quarantined or |
+//| dropped); false = only skipped for now (unreadable this tick), so |
+//| it does not use up the tick's budget.                             |
 //+------------------------------------------------------------------+
-void ProcessCommandFile(const string name)
+bool ProcessCommandFile(const string name)
   {
    int n = StringLen(name);
-   if(n <= 5 || StringSubstr(name, n - 5) != ".json")
-      return;
-   string stem = StringSubstr(name, 0, n - 5);
-   if(!ValidComment(stem))
+   string ext = n > 5 ? StringSubstr(name, n - 5) : "";
+   string ext_lower = ext;
+   StringToLower(ext_lower);
+   string stem = n > 5 ? StringSubstr(name, 0, n - 5) : "";
+   if(ext != ".json" || !ValidComment(stem))
      {
-      Quarantine(name);
-      return;
+      if(ext_lower == ".json" && ext != ".json")
+         WarnThrottled("an inbox file with an upper-case .JSON extension was quarantined");
+      Quarantine(name);                              // never read, and never left behind to wedge the inbox
+      return true;
      }
    string inbox_path = g_inbox + "\\" + name;
    ApexAck ack;
@@ -1490,11 +1709,14 @@ void ProcessCommandFile(const string name)
    if(FileIsExist(g_outbox + "\\" + name, FILE_COMMON))
      {
       FileDelete(inbox_path, FILE_COMMON);
-      return;
+      return true;
      }
 //--- (2) the journal says it was handed to OrderSend (crash before the ack): reconcile, never resend
    if(FileIsExist(g_journal + "\\" + name, FILE_COMMON))
      {
+      string jt = ReadText(g_journal + "\\" + name, 1024);
+      ack.cloid = JournalCloid(jt);
+      ack.reduce_only = JournalReduceOnly(jt);
       if(FindByComment(stem, ack) != 1)
         {
          ack.status = "unknown";
@@ -1502,45 +1724,45 @@ void ProcessCommandFile(const string name)
          ack.retcode = 0;
         }
       ack.idempotent = true;
-      FinishCommand(stem, ack, (ack.status == "unknown" || ack.status == "placed") ? "RECONCILE" : "FINAL");
-      return;
+      FinishCommand(stem, ack, NeedsReconcile(ack) ? "RECONCILE" : "FINAL");
+      return true;
      }
 //--- (3) integrity: size, SHA-256, strict parse
    uchar raw[];
    int size = ReadAllBytes(inbox_path, raw, APEX_CMD_MAX_BYTES);
    if(size == -1)
-      return;                                        // not readable this tick
+      return false;                                  // not readable this tick: skipped, not handled
    ApexCommand cmd;
    CommandInit(cmd);
    string why = size < 0 ? R_BAD_COMMAND_SIZE : VerifyAndParse(raw, size, stem, cmd);
    if(why != "")
      {
       Refuse(stem, ack, why);
-      return;
+      return true;
      }
    ack.cloid = cmd.cloid;
    ack.symbol = cmd.symbol;
    ack.side = cmd.side;
    ack.reduce_only = cmd.reduce_only ? 1 : 0;
-//--- (4) idempotency against the venue BEFORE any OrderSend: positions, working orders, history
+//--- (4) idempotency against the venue BEFORE any OrderSend: history order + its deals, positions, working orders
    int seen = FindByComment(stem, ack);
    if(seen == 1)
      {
       ack.idempotent = true;
-      FinishCommand(stem, ack, "");
-      return;
+      FinishCommand(stem, ack, NeedsReconcile(ack) ? "RECONCILE" : "FINAL");
+      return true;
      }
    if(seen < 0 && !cmd.reduce_only)
      {
       Refuse(stem, ack, R_HISTORY_UNAVAILABLE);      // cannot prove it never went: an opening fails closed
-      return;
+      return true;
      }
 //--- (5) expiry
    why = TimeRefusal(cmd);
    if(why != "")
      {
       Refuse(stem, ack, why);
-      return;
+      return true;
      }
 //--- (6) route
    if(cmd.reduce_only)
@@ -1550,10 +1772,27 @@ void ProcessCommandFile(const string name)
    FinishCommand(stem, ack, JournalPhaseFor(ack));
    if(ack.status != "filled")
       PrintFormat("APEX bridge: %s %s %s retcode %I64d", stem, ack.status, ack.reason, ack.retcode);
+   return true;
   }
 
+// 1 = says reduce_only, 0 = anything else, -1 = unreadable this tick. A peek for ORDERING only: the digest and every
+// rule are checked when the command runs, so a forged "reduce_only":true only gets refused sooner.
+int PeekReduceOnly(const string name)
+  {
+   uchar raw[];
+   int size = ReadAllBytes(g_inbox + "\\" + name, raw, APEX_CMD_MAX_BYTES);
+   if(size == -1)
+      return -1;
+   if(size <= 0)
+      return 0;
+   return StringFind(CharArrayToString(raw, 0, size, CP_UTF8), "\"reduce_only\":true") >= 0 ? 1 : 0;
+  }
+
+// every reduction before any opening: reductions are never queued behind a burst of openings, never cut off by the
+// listing cap, and no opening runs in a tick that still has a reduction (or an unreadable command) waiting
 void ProcessInbox()
   {
+   g_inbox_unreadable = 0;
    string name = "";
    long h = FileFindFirst(g_inbox + "\\*.json", name, FILE_COMMON);
    if(h == INVALID_HANDLE)
@@ -1568,27 +1807,125 @@ void ProcessInbox()
       int len = StringLen(name);
       if(len > 0 && StringGetCharacter(name, len - 1) != '\\')
         {
-         ArrayResize(names, count + 1);
+         ArrayResize(names, count + 1, 256);
          names[count] = name;
          count++;
         }
      }
-   while(count < 1024 && FileFindNext(h, name));
+   while(count < APEX_MAX_INBOX_SCAN && FileFindNext(h, name));
    FileFindClose(h);
    g_inbox_pending = count;
-   int done = 0;
-   for(int i = 0; i < count && done < APEX_MAX_CMDS_PER_TICK; i++)
+   string reduces[];
+   string opens[];
+   int nr = 0;
+   int no = 0;
+   for(int i = 0; i < count; i++)
      {
-      ProcessCommandFile(names[i]);
-      done++;
+      if(!InboxNameValid(names[i]))
+        {
+         ProcessCommandFile(names[i]);               // quarantined, never read
+         continue;
+        }
+      int kind = PeekReduceOnly(names[i]);
+      if(kind < 0)
+        {
+         g_inbox_unreadable++;
+         continue;
+        }
+      if(kind == 1)
+        {
+         ArrayResize(reduces, nr + 1, 64);
+         reduces[nr] = names[i];
+         nr++;
+        }
+      else
+        {
+         ArrayResize(opens, no + 1, 64);
+         opens[no] = names[i];
+         no++;
+        }
      }
+   int reductions_left = nr;
+   for(int i = 0; i < nr && i < APEX_MAX_REDUCTIONS_PER_TICK; i++)
+      if(ProcessCommandFile(reduces[i]))
+         reductions_left--;
+   if(reductions_left > 0 || g_inbox_unreadable > 0)
+      return;                                        // no opening while a reduction is still waiting
+   int done = 0;
+   for(int i = 0; i < no && done < APEX_MAX_CMDS_PER_TICK; i++)
+      if(ProcessCommandFile(opens[i]))
+         done++;                                     // a skipped file does not use up the budget
   }
 
 //+------------------------------------------------------------------+
-//| Reconcile: commands sent with no definite answer ("placed",       |
-//| "unknown", or a crash before the ack) are looked up again by      |
-//| comment and their ack upgraded once the venue shows them.         |
+//| Reconcile: commands sent with no complete answer ("placed",       |
+//| "unknown", a fill without its deal, or a crash before the ack)    |
+//| are looked up again by comment and their ack upgraded once the    |
+//| venue shows them. Only journal\pending\ is scanned (live markers  |
+//| only), round robin, so no marker can starve the others.           |
 //+------------------------------------------------------------------+
+// an ack that needs nothing more from the venue
+bool OutboxTerminal(const string text)
+  {
+   if(StringFind(text, "\"status\":\"rejected\"") >= 0 || StringFind(text, "\"status\":\"cancelled\"") >= 0
+      || StringFind(text, "\"status\":\"expired\"") >= 0)
+      return true;
+   bool fill = StringFind(text, "\"status\":\"filled\"") >= 0 || StringFind(text, "\"status\":\"partially_filled\"") >= 0;
+   return fill && StringFind(text, "\"deal\":null") < 0;
+  }
+
+void ReconcileOne(const string name, const long now)
+  {
+   int len = StringLen(name);
+   string pending = g_pending + "\\" + name;
+   if(!InboxNameValid(name))
+     {
+      FileDelete(pending, FILE_COMMON);
+      return;
+     }
+   string stem = StringSubstr(name, 0, len - 5);
+   if(FileIsExist(g_inbox + "\\" + name, FILE_COMMON))
+      return;                                        // ProcessCommandFile step (2) owns it
+   string text = ReadText(pending, 1024);
+   if(text == "")
+      return;                                        // unreadable now: next pass
+   long ts = JournalTs(text);
+   string cloid = JournalCloid(text);
+   int reduce_only = JournalReduceOnly(text);
+   if(ts <= 0 || now - ts > APEX_RECONCILE_MAX_AGE_MS)
+     {
+      WriteJournal(stem, "ABANDONED", ts, cloid, reduce_only);   // retired; its last ack stands
+      return;
+     }
+   string out_path = g_outbox + "\\" + name;
+   bool has_out = FileIsExist(out_path, FILE_COMMON);
+   if(StringFind(text, "\"phase\":\"SENDING\"") >= 0 && has_out && OutboxTerminal(ReadText(out_path, APEX_CMD_MAX_BYTES)))
+     {
+      WriteJournal(stem, "FINAL", ts, cloid, reduce_only);       // the ack landed before a crash: retire the marker
+      return;
+     }
+   ApexAck ack;
+   AckInit(ack, stem);
+   ack.cloid = cloid;
+   ack.reduce_only = reduce_only;
+   ack.idempotent = true;
+   int seen = FindByComment(stem, ack);
+   if(seen == 1)
+     {
+      if((ack.status != "placed" || !has_out) && WriteAtomic(out_path, AckJson(ack)))
+         WriteJournal(stem, NeedsReconcile(ack) ? "RECONCILE" : "FINAL", ts, cloid, reduce_only);
+      return;
+     }
+   if(!has_out)
+     {
+      ack.status = "unknown";
+      ack.reason = R_SEND_INTERRUPTED;
+      ack.retcode = 0;
+      if(WriteAtomic(out_path, AckJson(ack)))
+         WriteJournal(stem, "RECONCILE", ts, cloid, reduce_only);
+     }
+  }
+
 void ReconcilePass()
   {
    long now = NowMsFloor();
@@ -1596,51 +1933,30 @@ void ReconcilePass()
       return;
    g_last_reconcile_ms = now;
    string name = "";
-   long h = FileFindFirst(g_journal + "\\*.json", name, FILE_COMMON);
+   long h = FileFindFirst(g_pending + "\\*.json", name, FILE_COMMON);
    if(h == INVALID_HANDLE)
       return;
-   int checked = 0;
+   string names[];
+   int count = 0;
    do
      {
       int len = StringLen(name);
-      if(len <= 5 || StringSubstr(name, len - 5) != ".json")
-         continue;
-      string stem = StringSubstr(name, 0, len - 5);
-      if(!ValidComment(stem))
-         continue;
-      string text = ReadText(g_journal + "\\" + name, 1024);
-      bool sending = StringFind(text, "\"phase\":\"SENDING\"") >= 0;
-      bool recon = StringFind(text, "\"phase\":\"RECONCILE\"") >= 0;
-      if(!sending && !recon)
-         continue;
-      long ts = JournalTs(text);
-      if(ts <= 0 || now - ts > APEX_RECONCILE_MAX_AGE_MS)
-         continue;
-      if(FileIsExist(g_inbox + "\\" + name, FILE_COMMON))
-         continue;                                   // ProcessCommandFile step (2) owns it
-      checked++;
-      bool has_out = FileIsExist(g_outbox + "\\" + name, FILE_COMMON);
-      ApexAck ack;
-      AckInit(ack, stem);
-      ack.idempotent = true;
-      int seen = FindByComment(stem, ack);
-      if(seen == 1 && ack.status != "placed")
+      if(len > 0 && StringGetCharacter(name, len - 1) != '\\')
         {
-         if(WriteAtomic(g_outbox + "\\" + name, AckJson(ack)))
-            WriteJournal(stem, "FINAL", ts);
+         ArrayResize(names, count + 1, 64);
+         names[count] = name;
+         count++;
         }
-      else
-         if(!has_out)
-           {
-            ack.status = "unknown";
-            ack.reason = R_SEND_INTERRUPTED;
-            ack.retcode = 0;
-            if(WriteAtomic(g_outbox + "\\" + name, AckJson(ack)))
-               WriteJournal(stem, "RECONCILE", ts);
-           }
      }
-   while(checked < 8 && FileFindNext(h, name));
+   while(count < APEX_MAX_INBOX_SCAN && FileFindNext(h, name));
    FileFindClose(h);
+   if(count == 0)
+      return;
+   int start = (int)(g_reconcile_index % (ulong)count);
+   int todo = count < APEX_RECONCILE_PER_TICK ? count : APEX_RECONCILE_PER_TICK;
+   for(int k = 0; k < todo; k++)
+      ReconcileOne(names[(start + k) % count], now);
+   g_reconcile_index = (ulong)(start + todo);        // the next pass starts where this one stopped
   }
 
 //+------------------------------------------------------------------+
@@ -1671,12 +1987,14 @@ string SymbolSpecJson(const string sym)
    bool has_tick = SymbolInfoTick(sym, tick);
    double bid = has_tick ? tick.bid : 0.0;
    double ask = has_tick ? tick.ask : 0.0;
-   string spread = (point > 0.0 && bid > 0.0 && ask >= bid) ? IntegerToString((long)MathRound((ask - bid) / point)) : "null";
+   bool quote_ok = MathIsValidNumber(point) && MathIsValidNumber(bid) && MathIsValidNumber(ask) && point > 0.0 && bid > 0.0
+                   && ask >= bid;
+   string spread = quote_ok ? IntegerToString((long)MathRound((ask - bid) / point)) : "null";
    string j = "{";
    j += KV("available", "true");
    j += "," + KV("point", JNum(point, digits));
    j += "," + KV("digits", IntegerToString(digits));
-   j += "," + KV("tick_size", JNum(SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE), digits));
+   j += "," + KV("tick_size", JDec(SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE)));
    j += "," + KV("volume_min", JDec(SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN)));
    j += "," + KV("volume_step", JDec(SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP)));
    j += "," + KV("volume_max", JDec(SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX)));
@@ -1715,6 +2033,7 @@ string HeartbeatJson()
    j += "," + KV("require_real_account", JBool(InpRequireRealAccount));
    j += "," + KV("inputs_ok", JBool(g_inputs_ok));
    j += "," + KV("global_halt", JBool(g_halt));
+   j += "," + KV("connected", JBool(TerminalConnected()));
    j += "," + KV("trade_allowed", JBool(TradingAllowed()));
    j += "," + KV("equity", JNum(AccountInfoDouble(ACCOUNT_EQUITY), 2));
    j += "," + KV("balance", JNum(AccountInfoDouble(ACCOUNT_BALANCE), 2));
@@ -1727,6 +2046,7 @@ string HeartbeatJson()
    j += "," + KV("max_daily_loss_usd", JDec(InpMaxDailyLossUsd));
    j += "," + KV("magic", StringFormat("%I64u", InpMagicNumber));
    j += "," + KV("inbox_pending", IntegerToString(g_inbox_pending));
+   j += "," + KV("inbox_unreadable", IntegerToString(g_inbox_unreadable));
    j += "," + KV("symbol_specs", specs);
    j += "}";
    return j;
@@ -1783,10 +2103,12 @@ int OnInit()
    g_outbox = g_dir + "\\" + APEX_OUTBOX;
    g_journal = g_dir + "\\" + APEX_JOURNAL;
    g_quarantine = g_dir + "\\" + APEX_QUARANTINE;
+   g_pending = g_journal + "\\" + APEX_JOURNAL_PENDING;
    FolderCreate(g_dir, FILE_COMMON);
    FolderCreate(g_inbox, FILE_COMMON);
    FolderCreate(g_outbox, FILE_COMMON);
    FolderCreate(g_journal, FILE_COMMON);
+   FolderCreate(g_pending, FILE_COMMON);
    FolderCreate(g_quarantine, FILE_COMMON);
 //--- one EA per bridge folder: the lock is held open without FILE_SHARE_* for the EA's lifetime
    g_lock_handle = FileOpen(g_dir + "\\" + APEX_LOCK_FILE, FILE_WRITE | FILE_BIN | FILE_COMMON);

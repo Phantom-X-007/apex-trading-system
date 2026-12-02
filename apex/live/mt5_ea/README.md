@@ -3,33 +3,46 @@
 `ApexLiveBridgeEA.mq5` is the MetaTrader 5 side of `Mt5BridgeTransport` in
 `apex/live/deribit_mt5_pred_transports.py`. The transport writes one command file per order; the EA checks it, sends it to
 IC Markets with `OrderSend`, and writes the result back. Files are the only link between the two: the EA has no
-`WebRequest`, no sockets, no DLL imports and no credentials.
+`WebRequest`, no sockets, no notifications, no DLL imports and no credentials.
 
 **It ships disarmed.** With the default `InpLiveArmed = false` every opening is refused (`EA_DISARMED`). Only the owner
 changes that, in the EA's properties on the chart. Closing risk is never blocked: `reduce_only` commands go through while
-disarmed, during `GLOBAL_HALT`, outside the spread and daily-loss limits and above the lot cap.
+disarmed, during `GLOBAL_HALT`, outside the spread and daily-loss limits and above the lot cap, and every reduction in the
+inbox runs before any opening.
 
 Arming the EA, sending real-money orders and changing these limits need the owner's explicit approval (AGENTS.md).
 Nothing in APEX sends commands to this bridge yet: no live entry point imports the transport, and wiring it into
 `apex/live/mt5_gold_fx_exec.py` is a separate Lane B change with owner sign-off.
 
+**Use a HEDGING account.** On a hedging account a close names its position ticket and the server refuses it if that
+position is gone. A netting server may ignore the ticket: if a stop loss closes the position in the instant between the
+EA's last check and its send, the close can open a position the other way. On a netting account, never close the same
+symbol from anywhere else (by hand, another EA) while the bridge runs.
+
 ## What the EA checks
 
 | Step | Rule | Refusal |
 |---|---|---|
-| File name | `inbox/<comment>.json`, comment 1..24 of `[A-Za-z0-9_-]` | moved to `quarantine/`, never read |
-| Already handled | `outbox/<comment>.json` exists, or the `journal/` marker says it was sent | never sent again; ack rebuilt from the venue |
+| File name | `inbox/<comment>.json`, comment 1..24 of `[A-Za-z0-9_-]`, extension exactly lower-case `.json` | moved to `quarantine/` (`X.JSON` included), never read |
+| Order of work | every `reduce_only` command first; openings only once no reduction (and no unreadable command) is waiting; at most 16 openings per tick, and a file that cannot be read yet does not use up that budget | - |
+| Already handled | `outbox/<comment>.json` exists, or `journal/<comment>.json` says it was sent | never sent again; ack rebuilt from the venue |
 | Integrity | printable ASCII, at most 4096 bytes, SHA-256 of the exact bytes (`CryptEncode(CRYPT_HASH_SHA256)`) | `SHA256_MISMATCH`, `BAD_COMMAND_JSON`, `BAD_COMMAND_SIZE` |
 | Shape | the transport's key order and types, schema `apex.mt5.bridge.cmd.v1`, comment = `mt5_comment(cloid)` | `BAD_COMMAND_*`, `COMMENT_*_MISMATCH` |
-| Idempotency | the comment in open positions, working orders, history deals and orders (30 days) | ack `ALREADY_EXECUTED`, nothing sent |
+| Idempotency | the history order that carried the comment and only that order's deals (a stop-loss close whose comment the server rewrote is never added), then open positions and working orders (30 days of history) | ack `ALREADY_EXECUTED`, nothing sent |
 | Expiry | openings must carry `expires_ms` and be unexpired on this PC's clock; reductions carry none | `COMMAND_EXPIRED`, `COMMAND_EXPIRY_MISSING` |
-| Openings | armed, no `GLOBAL_HALT`, not a contest account (`InpRequireRealAccount`: REAL only), symbol in `InpAllowedSymbols`, spread, USD daily loss, lot step / broker minimum / `InpMaxLotPerOrder` / broker maximum, protective SL (BUY: SL below bid, SELL: SL above ask, outside the stops level), TP on the far side, `OrderCheck` | `EA_DISARMED`, `GLOBAL_HALT`, `ACCOUNT_CONTEST_REFUSED`, ... |
+| Openings | armed, no `GLOBAL_HALT`, never a contest account and never an unknown trade mode (`InpRequireRealAccount`: REAL only), terminal connected and trading allowed, symbol in `InpAllowedSymbols`, spread, USD day loss, lot step (text precision too) / broker minimum / `InpMaxLotPerOrder` / broker maximum, protective SL (BUY: SL below bid, SELL: SL above ask, outside the stops level), TP on the far side, `OrderCheck` | `EA_DISARMED`, `GLOBAL_HALT`, `ACCOUNT_CONTEST_REFUSED`, `ACCOUNT_TRADE_MODE_UNKNOWN`, ... |
 | Reductions, hedging account | names an open `position_ticket` on this symbol, closes from the opposite side, at most that ticket's volume | `REDUCE_ONLY_POSITION_NOT_FOUND`, `REDUCE_ONLY_WRONG_SIDE` |
-| Reductions, netting account | the symbol's net position must exist and be on the other side; volume clamped to it, so it can never flip | `REDUCE_ONLY_WOULD_OPEN_OR_FLIP` |
+| Reductions, netting account | the symbol's net position must exist and be on the other side; volume clamped to it | `REDUCE_ONLY_WOULD_OPEN_OR_FLIP` |
+| Fill policy | a reduction is sent IOC (FOK where IOC is not offered) and never as a resting order; an opening FOK, then IOC | - |
 
-Every file the EA writes (`heartbeat.json`, the ack, the journal marker) is written as `<name>.ea.tmp` and then moved over
-the target with `FileMove(..., FILE_REWRITE | FILE_COMMON)`. The ack is written before the inbox command is deleted, and
-the journal marker is written before `OrderSend`. A crash between the two is reconciled by comment on restart.
+Every file the EA writes (`heartbeat.json`, the ack, the journal markers) is written as `<name>.ea.tmp` and then moved
+over the target with `FileMove(..., FILE_REWRITE | FILE_COMMON)`, retried up to 5 times 5 ms apart while a reader holds
+the target. The ack is written before the inbox command is deleted, and the journal marker is written before `OrderSend`.
+A crash between the two is reconciled by comment on restart.
+
+Sends without a complete answer (a timeout, `TRADE_RETCODE_LOCKED`, a resting order, or a fill reported without its
+deal ticket or price) keep a marker in `journal\pending\` and are looked up again every 5 seconds, 8 markers per pass in
+turn, until the venue shows them; a marker older than 7 days is retired and its last ack stands.
 
 ## 1. Check the file before installing it
 
@@ -61,10 +74,10 @@ It prints `"ok": true`, every safety check, and the file's `sha256`. Do not inst
 |---|---|---|
 | `InpBridgeSubdir` | `apex_mt5_bridge` | bridge folder in the terminal's common folder |
 | `InpLiveArmed` | `false` | owner only: `true` lets openings through |
-| `InpRequireRealAccount` | `false` | `true`: openings only on an `ACCOUNT_TRADE_MODE_REAL` account (contest accounts are always refused) |
+| `InpRequireRealAccount` | `false` | `true`: openings only on an `ACCOUNT_TRADE_MODE_REAL` account (contest accounts and unknown modes are always refused) |
 | `InpMaxLotPerOrder` | `0.01` | opening lot cap per order (micro canary) |
 | `InpMaxSpreadPoints` | `50.0` | openings refused above this spread |
-| `InpMaxDailyLossUsd` | `100.0` | openings stop once today's realized + floating P&L reaches -100 USD |
+| `InpMaxDailyLossUsd` | `100.0` | openings stop once the P&L since UTC midnight (trade deals, commissions and charges, plus floating) reaches -100 USD |
 | `InpAllowedSymbols` | `XAUUSD,EURUSD,GBPUSD,USDJPY` | openings only on these |
 | `InpTimerMs` | `250` | heartbeat and inbox period |
 | `InpDeviationPoints` | `20` | max slippage for openings |
@@ -77,23 +90,28 @@ It prints `"ok": true`, every safety check, and the file's `sha256`. Do not inst
 
 Open `%APPDATA%\MetaQuotes\Terminal\Common\Files\apex_mt5_bridge\heartbeat.json`. It is rewritten every 250 ms and must show:
 
-* `trade_mode` `"REAL"`, `margin_mode` `"HEDGING"` or `"NETTING"`, `currency` `"USD"`, `live_armed` `false`, `global_halt` `false`;
+* `trade_mode` `"REAL"`, `margin_mode` `"HEDGING"`, `currency` `"USD"`, `connected` `true`, `trade_allowed` `true`,
+  `live_armed` `false`, `global_halt` `false`, `inbox_unreadable` `0`;
 * `account_login_masked` with only the last three digits of the login;
-* `symbol_specs.XAUUSD`, read live from IC Markets: `point` `0.01`, `digits` `2`, `volume_min` `0.01`, `volume_step` `0.01`,
-  `volume_max`, `stops_level`, `spread_points`, `bid`, `ask`. Check EURUSD / GBPUSD (`digits` 5) and USDJPY (`digits` 3)
-  against `MT5_SYMBOL_SPECS` in the transport; any difference must be fixed there before arming.
+* `symbol_specs.XAUUSD`, read live from IC Markets: `point` `0.01`, `digits` `2`, `tick_size`, `volume_min` `0.01`,
+  `volume_step` `0.01`, `volume_max`, `stops_level`, `spread_points`, `bid`, `ask`. Check EURUSD / GBPUSD (`digits` 5) and
+  USDJPY (`digits` 3) against `MT5_SYMBOL_SPECS` in the transport; any difference must be fixed there before arming.
 
 From Python (reading only, nothing is sent):
 
 ```python
 from apex.live.deribit_mt5_pred_transports import Mt5BridgeTransport
 t = Mt5BridgeTransport(bridge_dir=r"C:\Users\<you>\AppData\Roaming\MetaQuotes\Terminal\Common\Files\apex_mt5_bridge",
-                       allow_network=True, require_demo_account=False, hedging_account=True)   # NETTING account: False
+                       allow_network=True, require_real_account=True, hedging_account=True)
 print(t.heartbeat_age_ms(), t.heartbeat()["trade_mode"], t.heartbeat()["symbol_specs"]["XAUUSD"])
 ```
 
-`heartbeat_age_ms()` must stay under 5000. When the EA stops it deletes `heartbeat.json`, so the transport refuses
-openings at once.
+`require_real_account=True` is the W53-1 transport's switch: openings only against a REAL heartbeat, DEMO and CONTEST
+refused. A transport build without that keyword ships demo-only and must instead be built with
+`require_demo_account=False` (otherwise a REAL heartbeat refuses every opening with `MT5_OWNER_POLICY_DEMO_ONLY`).
+
+`heartbeat_age_ms()` must stay under 5000. When the EA is removed from the chart it deletes `heartbeat.json`, so the
+transport refuses openings at once.
 
 ## 5. GLOBAL_HALT drill (before arming)
 
@@ -107,8 +125,7 @@ openings at once.
 
 1. EA properties > **Inputs**: `InpLiveArmed = true`, `InpRequireRealAccount = true`, keep `InpMaxLotPerOrder = 0.01`.
 2. Python side, same session: the owner sets `APEX_MT5_BRIDGE_ARMED=1` and builds the transport with
-   `require_demo_account=False` (the transport ships demo-only: without it a REAL heartbeat refuses every opening with
-   `MT5_OWNER_POLICY_DEMO_ONLY`). `hedging_account` must match the heartbeat's `margin_mode`.
+   `require_real_account=True` and `hedging_account=True` (it must match the heartbeat's `margin_mode`).
 3. One 0.01-lot XAUUSD opening with a protective stop below the bid:
 
 ```python
@@ -121,7 +138,7 @@ print(t.lookup("<rail cloid>"))  # status "filled", filled_amount Decimal("0.01"
 
 4. In MT5 **Toolbox > Trade**: one 0.01 XAUUSD position, comment = the cloid's 24-character comment, magic 530001,
    stop loss set. `outbox/<comment>.json` holds the same ticket.
-5. Close it with a reduction naming that ticket (on a netting account the ticket is optional):
+5. Close it with a reduction naming that ticket:
 
 ```python
 t.send({"venue": "icmarkets_mt5", "symbol": "XAUUSD", "side": "SELL", "volume": Decimal("0.01"),
@@ -135,22 +152,37 @@ t.send({"venue": "icmarkets_mt5", "symbol": "XAUUSD", "side": "SELL", "volume": 
 
 * `GLOBAL_HALT` file: no new risk, own pending orders cancelled, reductions still flow.
 * To flatten: reduce-only commands for every position (`Mt5GoldFxRail.flatten`), or close them by hand in MT5.
-* Removing the EA from the chart, or switching **Algo Trading** off, stops everything; the heartbeat file is deleted.
+* Switching **Algo Trading** off stops every send, reductions included; the EA keeps running and its heartbeat shows
+  `trade_allowed` `false` (it is not deleted). Switch it back on to let queued reductions go.
+* Removing the EA from the chart stops it and deletes `heartbeat.json`.
+
+## Security: who can write to the bridge folder
+
+The bridge folder lives in the Windows user's MetaTrader common folder. Any process running as that user, and any other
+EA or script in any MetaTrader terminal on this PC, can write a command file there. The SHA-256 digest proves a command
+was not damaged in transit; it does not prove who wrote it.
+
+* Run the bridge under a dedicated Windows account, and limit the folder to that account and SYSTEM, for example:
+  `icacls "%APPDATA%\MetaQuotes\Terminal\Common\Files\apex_mt5_bridge" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)M" "SYSTEM:(OI)(CI)F"`.
+* Run no other EA, script or indicator from an untrusted source in any terminal on that account.
+* Keep `InpLiveArmed = false` whenever the folder or the PC is shared.
 
 ## Ack fields (`outbox/<comment>.json`)
 
 `comment`, `retcode` (0 = the EA never sent it), `status` (`filled`, `partially_filled`, `placed`, `rejected`,
 `unknown`, `cancelled`, `expired`), `reason` (one code from the table above, or `OK`), `volume_filled` (exact text),
 `order`, `deal`, `position_ticket`, plus `cloid`, `price`, `symbol`, `side`, `reduce_only`, `idempotent`, `ts_ms`.
-`unknown` means `OrderSend` gave no definite answer and the comment was not found yet: it is never resent, and the EA
-upgrades the ack once the deal appears in history.
+`unknown` means there is no definite answer yet (no reply, `TRADE_RETCODE_LOCKED`, or an order that traded but whose
+deals have not synced): it is never resent and never read as a refusal, and the EA upgrades the ack once the venue
+shows the deal. An IOC order that filled part and was cancelled for the rest is `partially_filled`, never `cancelled`.
 
 ## Known limits
 
-* MT5 has no reduce-only flag. The EA checks the position immediately before sending and names its ticket, so the
-  server refuses a close of a position that has meanwhile closed; a stop that fires in the same instant is the residual
-  case, and the netting clamp still caps the volume at what was open.
+* MT5 has no reduce-only flag. On a HEDGING account the server enforces the named ticket. On NETTING the EA checks the
+  position immediately before sending and caps the volume at what was open, but a stop that fires in that instant can
+  still turn the close into an opening: use HEDGING.
 * `FileFlush` hands the bytes to Windows; it is not an fsync.
 * `TimeGMT()` has one-second resolution; an opening is treated as expired from the start of the second it expires in.
-* The daily loss limit counts the whole account in USD; on an account in another currency every opening is refused
+* The day starts at UTC midnight (the server's offset is applied to its history, to the quarter hour). The daily loss
+  limit counts the whole account in USD; on an account in another currency every opening is refused
   (`ACCOUNT_CURRENCY_NOT_USD`).

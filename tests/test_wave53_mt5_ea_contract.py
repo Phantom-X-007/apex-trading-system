@@ -6,6 +6,7 @@ and read back by the real transport's lookup(). The static half checks the .mq5 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import random
 import re
@@ -162,8 +163,9 @@ MUTATIONS = [
     ("halt blocks reductions", "   ulong ticket = 0;\n   double pos_vol = 0.0;\n   string why = ReduceTarget(c, mm, ticket, pos_vol);",
      "   if(HaltPresent())\n      return;\n   ulong ticket = 0;\n   double pos_vol = 0.0;\n   string why = ReduceTarget(c, mm, ticket, pos_vol);",
      "reduce_bypasses_opening_gates"),
-    ("lot cap on reductions", "   if(vmax > 0.0)\n      vol = MathMin(vol, vmax);",
-     "   if(vmax > 0.0)\n      vol = MathMin(vol, vmax);\n   vol = MathMin(vol, InpMaxLotPerOrder);", "reduce_bypasses_opening_gates"),
+    ("lot cap on reductions", "   if(vmax > 0.0 && MathIsValidNumber(vmax))\n      vol = MathMin(vol, vmax);",
+     "   if(vmax > 0.0 && MathIsValidNumber(vmax))\n      vol = MathMin(vol, vmax);\n   vol = MathMin(vol, InpMaxLotPerOrder);",
+     "reduce_bypasses_opening_gates"),
     ("disarm gate removed", "   if(!InpLiveArmed)\n      return R_EA_DISARMED;\n", "", "opening_gates_complete"),
     ("lot cap removed", "   if(vol > InpMaxLotPerOrder + 1e-9)\n      return R_ABOVE_MAX_LOT_PER_ORDER;\n", "", "opening_gates_complete"),
     ("daily loss removed", "   if(pnl <= -InpMaxDailyLossUsd)\n      return R_DAILY_LOSS_LIMIT;\n", "", "opening_gates_complete"),
@@ -172,14 +174,14 @@ MUTATIONS = [
     ("halt file renamed", "#define APEX_HALT_FILE             \"GLOBAL_HALT\"", "#define APEX_HALT_FILE             \"HALT\"",
      "global_halt_checked"),
     ("halt never read", "   g_halt = HaltPresent();\n   if(g_halt)\n      CancelPendingOrders();\n", "", "global_halt_checked"),
-    ("non-atomic move", "   if(!FileMove(tmp, FILE_COMMON, path, FILE_REWRITE | FILE_COMMON))",
-     "   if(!FileMove(tmp, FILE_COMMON, path, FILE_COMMON))", "atomic_writes"),
+    ("non-atomic move", "moved = FileMove(tmp, FILE_COMMON, path, FILE_REWRITE | FILE_COMMON);",
+     "moved = FileMove(tmp, FILE_COMMON, path, FILE_COMMON);", "atomic_writes"),
     ("direct write", "void WriteHeartbeat()\n  {\n", "void WriteHeartbeat()\n  {\n   int hh = FileOpen(\"x.json\", FILE_WRITE | FILE_COMMON);\n",
      "atomic_writes"),
     ("inbox deleted before the ack", "   if(!WriteAtomic(g_outbox + \"\\\\\" + comment + \".json\", AckJson(ack)))",
      "   FileDelete(g_inbox + \"\\\\\" + comment + \".json\", FILE_COMMON);\n   if(!WriteAtomic(g_outbox + \"\\\\\" + comment + \".json\", AckJson(ack)))",
      "ack_durable_before_inbox_delete"),
-    ("journal marker renamed", "WriteJournal(c.comment, \"SENDING\", NowMsFloor())", "WriteJournal(c.comment, \"SENT\", NowMsFloor())",
+    ("journal marker renamed", "WriteJournal(c.comment, \"SENDING\", NowMsFloor()", "WriteJournal(c.comment, \"SENT\", NowMsFloor()",
      "journal_before_ordersend"),
     ("no venue lookup before send", "   int seen = FindByComment(stem, ack);", "   int seen = 0;", "idempotency_before_send"),
     ("opening never expires", "   if(now_ceil > c.expires_ms)\n      return R_COMMAND_EXPIRED;\n   return \"\";", "   return \"\";",
@@ -207,9 +209,87 @@ MUTATIONS = [
     ("unregistered reason", "#define R_ORDER_SEND_UNKNOWN              \"ORDER_SEND_UNKNOWN\"",
      "#define R_ORDER_SEND_UNKNOWN              \"ORDER_SEND_UNKNOWN\"\n#define R_SOMETHING_NEW \"SOMETHING_NEW\"", "reason_codes_registered"),
     ("literal reason", "      ack.reason = R_ORDER_SEND_UNKNOWN;", "      ack.reason = \"ORDER_SEND_UNKNOWN\";", "reason_codes_registered"),
-    ("not ascii", "cancel this EA's pending orders", "cancel this EA’s pending orders", "ascii_only"),
+    ("not ascii", "cancel this EA's pending orders", "cancel this EA\u2019s pending orders", "ascii_only"),
     ("strict dropped", "#property strict\n", "", "property_strict"),
+    # ---- review P2-1: single-line mutations the e845ef1c verifier let through
+    ("gate disabled by && false", "   if(!InpLiveArmed)\n      return R_EA_DISARMED;",
+     "   if(!InpLiveArmed && false)\n      return R_EA_DISARMED;", "opening_gates_complete"),
+    ("gate under if(false) on the line above", "   if(!InpLiveArmed)\n      return R_EA_DISARMED;",
+     "   if(false)\n   if(!InpLiveArmed)\n      return R_EA_DISARMED;", "opening_gates_complete"),
+    ("input shadowed by a define", "#define APEX_EA_NAME", "#define InpLiveArmed true\n#define APEX_EA_NAME",
+     "no_shadowing_or_conditional_compilation"),
+    ("gate compiled out", "   if(!InpLiveArmed)\n      return R_EA_DISARMED;\n",
+     "#ifdef APEX_GATES\n   if(!InpLiveArmed)\n      return R_EA_DISARMED;\n#endif\n", "no_shadowing_or_conditional_compilation"),
+    ("limit define loosened", "#define APEX_MAX_TTL_MS            300000", "#define APEX_MAX_TTL_MS            3000000",
+     "no_shadowing_or_conditional_compilation"),
+    ("arming read in the dispatch", "//--- (6) route\n   if(cmd.reduce_only)", "//--- (6) route\n   if(!InpLiveArmed)\n      return true;\n"
+     "   if(cmd.reduce_only)", "reduce_bypasses_opening_gates"),
+    ("trading-allowed on reductions", "   ENUM_ACCOUNT_MARGIN_MODE mm = (ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE);\n"
+     "   ulong ticket = 0;", "   if(!TradingAllowed())\n      return;\n   ENUM_ACCOUNT_MARGIN_MODE mm = (ENUM_ACCOUNT_MARGIN_MODE)"
+     "AccountInfoInteger(ACCOUNT_MARGIN_MODE);\n   ulong ticket = 0;", "reduce_bypasses_opening_gates"),
+    ("broker minimum on reductions", "   double want = StringToDouble(c.volume_text);",
+     "   double want = MathMax(StringToDouble(c.volume_text), SymbolInfoDouble(c.symbol, SYMBOL_VOLUME_MIN));",
+     "reduce_bypasses_opening_gates"),
+    ("second CTrade", "CTrade   g_trade;", "CTrade   g_trade;\nCTrade   g_other;", "single_ordersend_site"),
+    ("notification out", "   ProcessInbox();\n   ReconcilePass();", "   SendNotification(\"apex\");\n   ProcessInbox();\n   ReconcilePass();",
+     "no_webrequest_or_sockets"),
+    ("spread gate loosened", "if(spread_points > InpMaxSpreadPoints + 1e-9)", "if(spread_points > InpMaxSpreadPoints + 1e9)",
+     "opening_gates_complete"),
+    ("lot cap loosened", "if(vol > InpMaxLotPerOrder + 1e-9)", "if(vol > InpMaxLotPerOrder * 100)", "opening_gates_complete"),
+    ("halt needs both", "if(g_halt || HaltPresent())", "if(g_halt && HaltPresent())", "opening_gates_complete"),
+    ("currency gate reversed", "if(AccountInfoString(ACCOUNT_CURRENCY) != \"USD\")", "if(AccountInfoString(ACCOUNT_CURRENCY) == \"XXX\")",
+     "opening_gates_complete"),
+    ("early return skips every gate", "   if(!g_inputs_ok)\n      return R_INPUTS_INVALID;",
+     "   return \"\";\n   if(!g_inputs_ok)\n      return R_INPUTS_INVALID;", "opening_gates_complete"),
+    # ---- review P0 / P1: the new invariants
+    (".JSON not quarantined", "   if(ext != \".json\" || !ValidComment(stem))", "   if(ext_lower != \".json\" || !ValidComment(stem))",
+     "inbox_reductions_first"),
+    ("skipped file uses the budget", "      if(ProcessCommandFile(opens[i]))\n         done++;",
+     "     {\n      ProcessCommandFile(opens[i]);\n      done++;\n     }", "inbox_reductions_first"),
+    ("openings do not wait for reductions", "   if(reductions_left > 0 || g_inbox_unreadable > 0)\n      return;", "",
+     "inbox_reductions_first"),
+    ("listing capped at 1024", "while(count < APEX_MAX_INBOX_SCAN && FileFindNext(h, name));\n   FileFindClose(h);\n   g_inbox_pending",
+     "while(count < 1024 && FileFindNext(h, name));\n   FileFindClose(h);\n   g_inbox_pending", "inbox_reductions_first"),
+    ("quarantine name can collide", "StringFormat(\"q%I64d_%I64u_%I64u.bad\", NowMsFloor(), GetTickCount64(), g_quarantine_seq)",
+     "StringFormat(\"q%I64d_%I64u.bad\", NowMsFloor(), g_quarantine_seq)", "inbox_reductions_first"),
+    ("deals summed by comment", "      if(d == 0 || (ulong)HistoryDealGetInteger(d, DEAL_ORDER) != order)",
+     "      if(d == 0 || !CommentMatches(HistoryDealGetString(d, DEAL_COMMENT), ack.comment))", "find_by_comment_order_exact"),
+    ("traded order read as dead", "if(st == ORDER_STATE_FILLED || st == ORDER_STATE_PARTIAL)\n            ack.status = \"unknown\";",
+     "if(false)\n            ack.status = \"unknown\";", "find_by_comment_order_exact"),
+    ("no server clock fails open in lookup", "   if(now <= 0)\n      return -1;", "", "find_by_comment_order_exact"),
+    ("no server clock fails open in day P&L", "   if(now <= 0)\n      return false;", "", "fail_closed_clocks_and_connection"),
+    ("charges ignored", " && !IsChargeDeal(t))", ")", "fail_closed_clocks_and_connection"),
+    ("disconnected terminal may trade", "return TerminalConnected() && TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)",
+     "return TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)", "fail_closed_clocks_and_connection"),
+    ("unknown trade mode allowed", "   if(tm != ACCOUNT_TRADE_MODE_REAL && tm != ACCOUNT_TRADE_MODE_DEMO)\n      return R_ACCOUNT_TRADE_MODE_UNKNOWN;",
+     "", "real_account_enforced"),
+    ("FOK first on reductions", "      if(ioc)\n         return ORDER_FILLING_IOC;\n      return ORDER_FILLING_FOK;",
+     "      if(fok)\n         return ORDER_FILLING_FOK;\n      return ORDER_FILLING_IOC;", "reduce_fills_ioc_first"),
+    ("RETURN on reductions", "      return ORDER_FILLING_FOK;                      // request", "      return ORDER_FILLING_RETURN;   // request",
+     "reduce_fills_ioc_first"),
+    ("loose floor epsilon", "MathFloor(v / step + 1e-12)", "MathFloor(v / step + 1e-9)", "reduce_volume_clamped_to_position"),
+    ("no step guard on reductions", "   if(step <= 0.0 || !MathIsValidNumber(step))\n     {", "   if(false)\n     {",
+     "reduce_volume_clamped_to_position"),
+    ("reconcile scans the whole journal", "FileFindFirst(g_pending + \"\\\\*.json\"", "FileFindFirst(g_journal + \"\\\\*.json\"",
+     "reconcile_round_robin_and_retire"),
+    ("old markers never retired", "      WriteJournal(stem, \"ABANDONED\", ts, cloid, reduce_only);", "      return;",
+     "reconcile_round_robin_and_retire"),
+    ("cloid dropped from the journal", " + \",\" + KV(\"cloid\", cloid == \"\" ? \"null\" : Q(cloid))", "",
+     "reconcile_round_robin_and_retire"),
+    ("locked read as a refusal", "\n          || rc == TRADE_RETCODE_LOCKED;", ";", "send_result_completeness"),
+    ("DONE without a deal trusted", "      if(res.deal == 0 || !MathIsValidNumber(res.price) || res.price <= 0.0)\n"
+     "         ack.needs_reconcile = !FillFromOrderDeals(res.order, c, ack);", "", "send_result_completeness"),
+    ("FileMove not retried", "      if(attempt > 0)\n         Sleep(5);", "", "atomic_writes"),
+    ("tick size rounded", "JDec(SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE))", "JNum(SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE), digits)",
+     "precision_nan_guards"),
+    ("volume precision unchecked", "   if(DecimalPlaces(c.volume_text) > StepDigits(step))\n      return R_VOLUME_OFF_STEP;", "",
+     "precision_nan_guards"),
 ]
+
+P2_1_SINGLE_LINE = [m for m in MUTATIONS if m[0] in (
+    "gate disabled by && false", "gate under if(false) on the line above", "input shadowed by a define", "gate compiled out",
+    "arming read in the dispatch", "trading-allowed on reductions", "broker minimum on reductions", "second CTrade", "notification out",
+    "spread gate loosened", "lot cap loosened", "halt needs both", "currency gate reversed", "early return skips every gate")]
 
 
 @pytest.mark.parametrize("label,old,new,check", MUTATIONS, ids=[m[0] for m in MUTATIONS])
@@ -285,9 +365,14 @@ def test_heartbeat_roundtrip_through_the_real_transport(tmp_path):
 
 
 def test_python_side_still_needs_the_owners_real_account_switch(tmp_path):
-    """The transport ships demo-only (owner policy): a REAL heartbeat refuses openings until require_demo_account=False is set."""
-    desk = Desk(tmp_path, armed=True, require_demo_account=True)
-    assert desk.t.send(opening(cloid("policy")))["status"] == "MT5_OWNER_POLICY_DEMO_ONLY"
+    """The transport's own account policy stays in force in front of the EA: built demo-only, a REAL heartbeat refuses openings.
+    Holds on both transport builds: before W53-1 (no require_real_account keyword, demo-only by default) and after it
+    (require_real_account=True by default, so demo-only must turn it off explicitly)."""
+    desk = Desk(tmp_path, armed=True)
+    real_kw = {"require_real_account": False} if "require_real_account" in inspect.signature(T.Mt5BridgeTransport).parameters else {}
+    demo_only = T.Mt5BridgeTransport(bridge_dir=desk.bridge, allow_network=True, env=dict(ARMED_ENV), clock_ms=lambda: desk.s.now_ms,
+                                     require_demo_account=True, **real_kw)
+    assert demo_only.send(opening(cloid("policy")))["status"] == "MT5_OWNER_POLICY_DEMO_ONLY"
     netting = Desk(tmp_path / "n", margin_mode="NETTING", armed=True)
     hedging_t = T.Mt5BridgeTransport(bridge_dir=netting.bridge, allow_network=True, env=dict(ARMED_ENV), clock_ms=lambda: netting.s.now_ms,
                                      require_demo_account=False)
@@ -325,13 +410,15 @@ def test_disarmed_default_refuses_openings_but_reductions_go(tmp_path):
 
 
 def test_contest_always_refused_and_real_account_enforced(tmp_path):
+    """The EA's own CONTEST refusal, reached by a signed command: it holds whether or not the transport also refuses CONTEST
+    (W53-1 makes Mt5BridgeTransport._opening_gate refuse it first, so a transport send would never reach the EA)."""
     contest = Desk(tmp_path / "c", trade_mode="CONTEST", armed=True)
-    refused(contest, opening(cloid("contest")), "ACCOUNT_CONTEST_REFUSED")
+    refused(contest, contest.signed(cloid("contest")), "ACCOUNT_CONTEST_REFUSED", signed=True)
     pos = contest.position()
     assert contest.run(reduction(cloid("contest-close"), ticket=pos.ticket))["status"] == "filled"   # closing still goes
     demo = Desk(tmp_path / "d", trade_mode="DEMO", armed=True)
     demo.s.inputs.require_real_account = True
-    refused(demo, opening(cloid("demo")), "ACCOUNT_NOT_REAL")
+    refused(demo, demo.signed(cloid("demo")), "ACCOUNT_NOT_REAL", signed=True)   # the EA's own check, whatever the transport does
     real = Desk(tmp_path / "r", armed=True)
     real.s.inputs.require_real_account = True
     assert real.run(opening(cloid("real")))["status"] == "filled"
@@ -522,7 +609,7 @@ def test_tampered_or_malformed_commands_are_refused_before_any_send(tmp_path):
     (desk.bridge / "inbox" / f"{big}.json").write_bytes(b"{" + b" " * 5000 + b"}")
     refused(desk, big, "BAD_COMMAND_SIZE", signed=True)
     bad = cloid("nonascii")
-    (desk.bridge / "inbox" / f"{bad}.json").write_bytes('{"schema":"café"}'.encode("utf-8") + b" " * 80)
+    (desk.bridge / "inbox" / f"{bad}.json").write_bytes('{"schema":"caf\u00e9"}'.encode("utf-8") + b" " * 80)
     refused(desk, bad, "BAD_COMMAND_JSON", signed=True)
     assert desk.s.sent_requests == []
 
@@ -675,6 +762,343 @@ def test_owner_readme_covers_install_canary_and_halt():
     text = README.read_text(encoding="utf-8")
     for needle in ("MQL5\\Experts", "MetaEditor", "0 errors, 0 warnings", "Algo Trading", "XAUUSD", "heartbeat.json", "InpLiveArmed",
                    "InpRequireRealAccount", "0.01", "GLOBAL_HALT", "require_demo_account=False", "APEX_MT5_BRIDGE_ARMED",
-                   "python -m apex.live.mt5_ea_verifier", "Common\\Files\\apex_mt5_bridge"):
+                   "python -m apex.live.mt5_ea_verifier", "Common\\Files\\apex_mt5_bridge",
+                   # review P1-1, P0-4, P1-4
+                   "require_real_account=True", "HEDGING", "icacls", "trade_allowed", "journal\\pending", "IOC"):
         assert needle in text, needle
     assert "testnet" not in text.lower()
+    # review P1-4: switching Algo Trading off does not delete the heartbeat (only removing the EA does)
+    assert "switching **Algo Trading** off, stops everything; the heartbeat file is deleted" not in text
+    assert re.search(r"Algo Trading\*\* off[^*]*`trade_allowed` `false`", text)
+
+
+# ===================================================================================================== review fixes (REQUEST_CHANGES on e845ef1c)
+# One test per finding. Each fails on e845ef1c (the EA, simulator and verifier of that commit) and passes now.
+
+def c24(prefix: str, i: int = 0) -> str:
+    """A 24-character comment-safe cloid: its own MT5 comment, so the test chooses its inbox file name and sort order."""
+    s = f"{prefix}{i:0{24 - len(prefix)}d}"
+    assert len(s) == 24 and T.mt5_comment(s) == s
+    return s
+
+
+def phase(desk: Desk, cl: str) -> str:
+    return json.loads((desk.bridge / "journal" / f"{T.mt5_comment(cl)}.json").read_text(encoding="ascii"))["phase"]
+
+
+def test_p0_1_upper_case_json_is_quarantined_and_never_wedges_the_inbox(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    inbox = desk.bridge / "inbox"
+    for i in range(20):                                                # Windows lists "*.json" case-insensitively
+        (inbox / f"{c24('apxA', i)}.JSON").write_bytes(b"{}")
+    cl = desk.send(opening(cloid("after-upper")))
+    desk.cycle()
+    assert desk.t.lookup(cl)["status"] == "filled"
+    assert len(list((desk.bridge / "quarantine").iterdir())) == 20
+    assert sorted(p.name for p in inbox.iterdir()) == [f"{cl}.claim"]
+
+
+def test_p0_1_every_reduction_runs_before_any_opening(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    pos = desk.position(volume="0.05")
+    opens = [desk.send(opening(c24("apxB", i))) for i in range(20)]
+    red = desk.send(reduction(c24("zzzR"), ticket=pos.ticket))        # sorts after every opening
+    desk.cycle()
+    assert desk.ack(red)["status"] == "filled" and desk.s.sent_requests[0]["position"] == pos.ticket
+    assert sum((desk.bridge / "outbox" / f"{o}.json").exists() for o in opens) == V.MAX_CMDS_PER_TICK
+
+
+def test_p0_1_skipped_files_do_not_use_the_opening_budget(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    locked = [desk.send(opening(c24("apxC", i))) for i in range(V.MAX_CMDS_PER_TICK)]
+    last = desk.send(opening(c24("apxD")))
+    desk.s.unreadable_on_run = {f"{c}.json" for c in locked}           # read fine when classified, locked when run
+    desk.cycle()
+    assert desk.t.lookup(last)["status"] == "filled"
+    assert all(desk.t.lookup(c)["status"] == "queued" for c in locked)
+    desk.s.unreadable_on_run = set()
+    desk.cycle()
+    assert all(desk.t.lookup(c)["status"] == "filled" for c in locked)
+
+
+def test_p0_1_an_unreadable_command_holds_openings_but_never_reductions(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    pos = desk.position()
+    locked = desk.send(opening(c24("apxE")))
+    op = desk.send(opening(c24("apxF")))
+    red = desk.send(reduction(c24("apxG"), ticket=pos.ticket))
+    desk.s.unreadable = {f"{locked}.json"}                             # could be a reduction: no opening goes this tick
+    out = desk.cycle()
+    assert desk.ack(red)["status"] == "filled" and desk.t.lookup(op)["status"] == "queued"
+    assert out["heartbeat"]["inbox_unreadable"] == 1 and desk.t.heartbeat()["inbox_unreadable"] == 1
+    desk.s.unreadable = set()
+    desk.cycle()
+    assert desk.t.lookup(op)["status"] == "filled" and desk.t.lookup(locked)["status"] == "filled"
+
+
+def test_p0_1_a_reduction_behind_1030_files_is_still_run_first(tmp_path):
+    desk = Desk(tmp_path)                                              # disarmed: openings are refused 16 per tick
+    pos = desk.position()
+    for i in range(1030):
+        desk.signed(c24("apxH", i))
+    red = desk.send(reduction(c24("zzzS"), ticket=pos.ticket))
+    out = desk.cycle()
+    assert desk.ack(red)["status"] == "filled" and out["heartbeat"]["inbox_pending"] == 1031
+
+
+def test_p0_2_stop_loss_close_with_a_rewritten_comment_is_never_counted(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    cl = cloid("sl-rewrite")
+    desk.send(opening(cl))
+    raw = (desk.bridge / "inbox" / f"{cl}.json").read_bytes()
+    desk.cycle()
+    first = desk.ack(cl)
+    # the stop fires: the server books the close under a LATER order whose comment starts with ours
+    desk.s.history_orders.append(V.SimOrder(990_001, "XAUUSD", cl + "[sl 2640.00]", 530001, "FILLED", "SELL", D("0.01"), D("0")))
+    desk.s.deals.append(V.SimDeal(990_002, 990_001, first["position_ticket"], "XAUUSD", "SELL", D("0.01"), D("2640.00"),
+                                  cl + "[sl 2640.00]", 530001))
+    desk.s.positions.clear()
+    (desk.bridge / "outbox" / f"{cl}.json").unlink()                   # ack and journal lost: the venue is asked
+    (desk.bridge / "journal" / f"{cl}.json").unlink()
+    (desk.bridge / "inbox" / f"{cl}.json").write_bytes(raw)
+    desk.cycle()
+    ack = desk.ack(cl)
+    assert (ack["status"], ack["volume_filled"], ack["side"], ack["order"], ack["deal"]) == \
+        ("filled", "0.01", "BUY", first["order"], first["deal"])
+    assert ack["reason"] == "ALREADY_EXECUTED" and len(desk.s.sent_requests) == 1
+
+
+def test_p0_2_without_a_history_order_only_the_earliest_deal_order_counts(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    cl = cloid("deal-fallback")
+    desk.s.deals += [V.SimDeal(10, 100, 7, "XAUUSD", "BUY", D("0.01"), D("2650.20"), cl, 530001),
+                     V.SimDeal(11, 101, 7, "XAUUSD", "SELL", D("0.01"), D("2640.00"), cl + "[sl 2640.00]", 530001)]
+    desk.signed(cl)
+    desk.cycle()
+    ack = desk.ack(cl)
+    assert (ack["status"], ack["volume_filled"], ack["side"], ack["order"], ack["deal"]) == ("filled", "0.01", "BUY", 100, 10)
+    assert desk.s.sent_requests == []
+
+
+def test_p0_2_ioc_partial_fill_then_cancel_is_a_fill_never_dead(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    cl = cloid("ioc-partial")
+    desk.s.history_orders.append(V.SimOrder(700_001, "XAUUSD", cl, 530001, "CANCELED", "BUY", D("0.05"), D("0.03")))
+    desk.signed(cl)
+    desk.cycle()
+    rec = desk.t.lookup(cl)
+    assert rec["status"] == "partially_filled" and rec["filled_amount"] == D("0.02") and not venue_record_dead(rec)
+    assert desk.s.sent_requests == [] and phase(desk, cl) == "RECONCILE"       # no deal ticket yet: keep looking
+
+
+def test_p0_2_traded_order_without_synced_deals_is_unknown_until_they_land(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    cl = cloid("no-deals-yet")
+    desk.s.history_orders.append(V.SimOrder(700_002, "XAUUSD", cl, 530001, "FILLED", "BUY", D("0.01"), D("0.01")))
+    desk.signed(cl)
+    desk.cycle()
+    rec = desk.t.lookup(cl)
+    assert rec["status"] == "unknown" and not venue_record_dead(rec) and desk.s.sent_requests == []
+    desk.s.deals.append(V.SimDeal(700_003, 700_002, 700_002, "XAUUSD", "BUY", D("0.01"), D("2650.20"), cl, 530001))
+    desk.cycle(5_000)
+    rec = desk.t.lookup(cl)
+    assert rec["status"] == "filled" and rec["deal"] == 700_003 and rec["filled_amount"] == D("0.01") and phase(desk, cl) == "FINAL"
+
+
+def test_p0_3_disconnected_terminal_refuses_openings(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    desk.s.connected = False
+    refused(desk, desk.signed(cloid("offline")), "TRADING_NOT_ALLOWED", signed=True)
+    hb = desk.t.heartbeat()
+    assert hb["connected"] is False and hb["trade_allowed"] is False
+
+
+def test_p0_3_no_server_clock_fails_closed_for_openings_only(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    desk.s.server_clock_ok = False                                     # TimeTradeServer() and TimeCurrent() read 0
+    refused(desk, desk.signed(cloid("no-clock")), "HISTORY_UNAVAILABLE", signed=True)
+    pos = desk.position()
+    assert desk.run(reduction(cloid("no-clock-close"), ticket=pos.ticket))["status"] == "filled"
+    assert desk.t.heartbeat()["daily_pnl"] is None
+
+
+def test_p0_3_unknown_account_trade_mode_is_refused(tmp_path):
+    desk = Desk(tmp_path, trade_mode="UNKNOWN", armed=True)
+    refused(desk, desk.signed(cloid("odd-mode")), "ACCOUNT_TRADE_MODE_UNKNOWN", signed=True)
+
+
+def test_p0_4_reductions_fill_ioc_first_and_never_rest(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    pos = desk.position(volume="0.05")
+    spec = desk.s.symbols["XAUUSD"]
+    desk.run(reduction(cloid("ioc-close"), ticket=pos.ticket))
+    assert desk.s.sent_requests[-1]["filling"] == "IOC"
+    desk.run(opening(cloid("fok-open")))
+    assert desk.s.sent_requests[-1]["filling"] == "FOK"
+    spec.filling_ioc = False
+    desk.run(reduction(cloid("fok-close"), ticket=pos.ticket))
+    assert desk.s.sent_requests[-1]["filling"] == "FOK"
+    spec.filling_fok, spec.exec_mode = False, "EXCHANGE"
+    desk.run(reduction(cloid("never-return"), ticket=pos.ticket))
+    assert desk.s.sent_requests[-1]["filling"] == "FOK"                # a reduction never rests
+    desk.run(opening(cloid("exchange-open")))
+    assert desk.s.sent_requests[-1]["filling"] == "RETURN"
+    spec.exec_mode = "MARKET"
+    desk.run(opening(cloid("market-open")))
+    assert desk.s.sent_requests[-1]["filling"] == "FOK"                # never RETURN under Market Execution
+
+
+@pytest.mark.parametrize("margin_mode", ["HEDGING", "NETTING"])
+def test_p0_4_a_stop_firing_between_the_check_and_the_send(tmp_path, margin_mode):
+    """The race a reduction cannot close by itself: the position goes after the EA's last check. A hedging server refuses the named
+    ticket (10036); a netting server may ignore it and OPEN the other way, which is why the README requires a HEDGING account."""
+    desk = Desk(tmp_path, margin_mode=margin_mode)
+    pos = desk.position(ticket=650_001, volume="0.02")
+    desk.s.before_order_send = lambda s, req: s.positions.remove(pos)
+    cl = cloid(f"race-{margin_mode}")
+    desk.send(reduction(cl, volume="0.02", ticket=pos.ticket if margin_mode == "HEDGING" else None))
+    desk.cycle()
+    ack = desk.ack(cl)
+    if margin_mode == "HEDGING":
+        assert ack["status"] == "rejected" and ack["retcode"] == V.RC_POSITION_CLOSED and desk.s.positions == []
+    else:
+        assert ack["status"] == "filled" and [(p.side, p.volume, p.comment) for p in desk.s.positions] == [("SELL", D("0.02"), cl)]
+
+
+def test_p0_4_reduction_without_a_lot_step_is_refused(tmp_path):
+    desk = Desk(tmp_path)
+    pos = desk.position()
+    desk.s.symbols["XAUUSD"].volume_step = D("0")
+    refused(desk, reduction(cloid("no-step"), ticket=pos.ticket), "SYMBOL_UNAVAILABLE")
+
+
+def test_p1_2_reconcile_is_round_robin_so_no_marker_starves(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    stuck = []
+    for i in range(10):                                                # 10 sends the venue never shows, sorted first
+        stuck.append(desk.send(opening(c24("apxK", i))))
+        desk.s.send_retcode = V.RC_TIMEOUT
+        desk.cycle()
+    late = desk.send(opening(c24("zzzL")))
+    desk.s.send_retcode = V.RC_TIMEOUT
+    desk.cycle()
+    assert desk.t.lookup(late)["status"] == "unknown"
+    desk.s.deals.append(V.SimDeal(660_001, 660_002, 660_003, "XAUUSD", "BUY", D("0.01"), D("2650.20"), late, 530001))
+    for _ in range(3):
+        desk.cycle(5_000)
+    assert desk.t.lookup(late)["status"] == "filled" and phase(desk, late) == "FINAL"
+    assert all(desk.t.lookup(c)["status"] == "unknown" for c in stuck)
+    assert sorted(p.name for p in (desk.bridge / "journal" / "pending").iterdir()) == sorted(f"{c}.json" for c in stuck)
+
+
+def test_p1_2_markers_older_than_seven_days_are_retired(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    cl = desk.send(opening(cloid("ancient")))
+    desk.s.send_retcode = V.RC_TIMEOUT
+    desk.cycle()
+    assert (desk.bridge / "journal" / "pending" / f"{cl}.json").exists()
+    desk.cycle(V.RECONCILE_MAX_AGE_MS + 10_000)
+    assert phase(desk, cl) == "ABANDONED" and not (desk.bridge / "journal" / "pending" / f"{cl}.json").exists()
+    assert desk.t.lookup(cl)["status"] == "unknown"                    # its last ack stands: never turned into a refusal
+
+
+def test_p1_2_reconciled_ack_keeps_cloid_and_reduce_only(tmp_path):
+    desk = Desk(tmp_path)
+    pos = desk.position()
+    cl = desk.send(reduction(cloid("recon-close"), ticket=pos.ticket))
+    desk.s.send_retcode = V.RC_TIMEOUT
+    desk.cycle()
+    desk.s.deals.append(V.SimDeal(661_001, 661_002, pos.ticket, "XAUUSD", "SELL", D("0.01"), D("2650.00"), cl, 530001))
+    desk.cycle(5_000)
+    ack = desk.ack(cl)
+    assert (ack["status"], ack["cloid"], ack["reduce_only"], ack["idempotent"]) == ("filled", cl, True, True)
+    doc = json.loads((desk.bridge / "journal" / f"{cl}.json").read_text(encoding="ascii"))
+    assert (doc["phase"], doc["cloid"], doc["reduce_only"]) == ("FINAL", cl, True)
+
+
+def test_p1_2_step4_resting_order_is_reconciled_to_its_fill(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    cl = cloid("resting")
+    desk.s.working_orders.append(V.SimOrder(662_001, "XAUUSD", cl, 530001, "PLACED", "BUY", D("0.01"), D("0.01")))
+    desk.signed(cl)
+    desk.cycle()
+    assert desk.t.lookup(cl)["status"] == "placed" and phase(desk, cl) == "RECONCILE"
+    desk.s.working_orders.clear()                                      # it fills
+    desk.s.history_orders.append(V.SimOrder(662_001, "XAUUSD", cl, 530001, "FILLED", "BUY", D("0.01"), D("0")))
+    desk.s.deals.append(V.SimDeal(662_002, 662_001, 662_001, "XAUUSD", "BUY", D("0.01"), D("2650.20"), cl, 530001))
+    desk.cycle(5_000)
+    assert desk.t.lookup(cl)["status"] == "filled" and phase(desk, cl) == "FINAL" and desk.s.sent_requests == []
+
+
+def test_p1_2_sending_marker_is_retired_when_a_final_ack_already_landed(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    cl = cloid("landed")
+    V._write_journal(desk.bridge, desk.s, cl, "SENDING", desk.s.now_ms, cl, False)   # the ack landed, then a crash
+    ack = V._new_ack(cl)
+    ack.update(status="rejected", reason="ORDER_SEND_REJECTED", retcode=10019, cloid=cl, reduce_only=False)
+    (desk.bridge / "outbox" / f"{cl}.json").write_text(json.dumps(V.ack_document(ack, desk.s)), encoding="ascii")
+    desk.cycle(5_000)
+    assert phase(desk, cl) == "FINAL" and not (desk.bridge / "journal" / "pending" / f"{cl}.json").exists()
+    assert desk.t.lookup(cl)["status"] == "rejected"
+
+
+def test_p1_3_done_without_a_deal_ticket_is_completed_from_the_order(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    cl = desk.send(opening(cloid("ecn-done")))
+    desk.s.done_without_deal = True                                    # DONE, deal 0, price 0
+    desk.cycle()
+    ack = desk.ack(cl)
+    assert ack["status"] == "filled" and ack["deal"] is not None and ack["price"] == "2650.20" and phase(desk, cl) == "FINAL"
+    late = desk.send(opening(cloid("ecn-late")))
+    desk.s.done_without_deal = desk.s.deal_sync_lag = True             # ... and the deal is not in history yet
+    desk.cycle()
+    ack = desk.ack(late)
+    assert ack["status"] == "filled" and ack["deal"] is None and ack["price"] is None and phase(desk, late) == "RECONCILE"
+    desk.s.deal_sync_lag = False
+    desk.s.sync_deals()
+    desk.cycle(5_000)
+    ack = desk.ack(late)
+    assert ack["deal"] is not None and ack["price"] == "2650.20" and ack["volume_filled"] == "0.01" and phase(desk, late) == "FINAL"
+
+
+def test_p1_3_locked_answer_is_ambiguous_never_a_refusal(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    cl = desk.send(opening(cloid("locked")))
+    desk.s.send_retcode = V.RC_LOCKED
+    desk.cycle()
+    rec = desk.t.lookup(cl)
+    assert rec["status"] == "unknown" and rec["retcode"] == V.RC_LOCKED and not venue_record_dead(rec)
+
+
+def test_p1_3_price_of_an_unselectable_symbol_is_not_rounded_away(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    cl = cloid("xag-price")
+    desk.s.history_orders.append(V.SimOrder(663_001, "XAGUSD", cl, 530001, "FILLED", "BUY", D("0.01"), D("0")))
+    desk.s.deals.append(V.SimDeal(663_002, 663_001, 663_001, "XAGUSD", "BUY", D("0.01"), D("30.125"), cl, 530001))
+    desk.signed(cl)
+    desk.cycle()
+    ack = desk.ack(cl)
+    assert (ack["price"], ack["symbol"], ack["reason"]) == ("30.125", "XAGUSD", "ALREADY_EXECUTED")
+
+
+def test_p1_4_commission_and_charge_deals_count_toward_the_day_loss(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    desk.s.charges_today = D("-100")
+    refused(desk, desk.signed(cloid("charges")), "DAILY_LOSS_LIMIT", signed=True)
+    desk.s.charges_today, desk.s.realized_today = D("-60"), D("-39.99")
+    assert desk.run(opening(cloid("charges-ok")))["status"] == "filled"
+
+
+def test_p2_1_every_reviewed_single_line_mutation_is_in_the_suite():
+    assert len(P2_1_SINGLE_LINE) >= 11
+    src = EA.read_text(encoding="ascii")
+    for label, old, new, check in P2_1_SINGLE_LINE:
+        rep = V.verify_mql5_ea_source(src.replace(old, new, 1))
+        assert check in rep["failed"], label
+
+
+def test_p2_2_volume_with_hidden_decimals_is_off_step_and_tick_size_is_exact(tmp_path):
+    desk = Desk(tmp_path, armed=True)
+    refused(desk, desk.signed(cloid("hidden-dec"), volume="0.0100000001"), "VOLUME_OFF_STEP", signed=True)
+    assert (V._step_digits(D("0.01")), V._step_digits(D("1")), V._step_digits(D("0.001"))) == (2, 0, 3)
+    assert desk.t.heartbeat()["symbol_specs"]["XAUUSD"]["tick_size"] == D("0.01")
