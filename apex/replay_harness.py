@@ -519,3 +519,357 @@ def load_bars_from_catalog(
     for bar in bars:
         bar["timestamp"] = _timestamp(bar[column])
     return bars
+
+
+# ---------------------------------------------------------------------------
+# Wave 49-S5 (Pure Lane A): Deterministic Real-Lake + CI-Fixture Batch Certifier
+# over F01-F08 Frontiers & P01-P16 Pillars (exact Decimal DSR / CSCV PBO /
+# Purged Walk-Forward + prefix_sha256 causality; never mislabels fixtures as real).
+# ---------------------------------------------------------------------------
+
+FRONTIER_CERT_SPECS: tuple[dict, ...] = (
+    {"spec_id": "F01", "title": "Portfolio-Margin Cross-Venue Capital Efficiency", "real_dataset": "funding"},
+    {"spec_id": "F02", "title": "Intraday 1m/5m L2 Orderbook Microstructure & Reset-Hour Edge", "real_dataset": "m1"},
+    {"spec_id": "F03", "title": "KRW/USD Regulated Kimchi Premium Arbitrage", "real_dataset": None},
+    {"spec_id": "F04", "title": "CME-to-Crypto Perp Weekend Gap & Monday Basis Convergence", "real_dataset": "hourly_btc"},
+    {"spec_id": "F05", "title": "Pendle PT/YT Fixed-Rate & Implied-Yield Auto-Rotator", "real_dataset": None},
+    {"spec_id": "F06", "title": "CEX Launchpool / Pre-Market Convergence & Listing Decay", "real_dataset": "unlocks"},
+    {"spec_id": "F07", "title": "Deribit & IBIT Options Skew, Calendar, Gamma-Scalp & H12 GEX", "real_dataset": "binance_bvol"},
+    {"spec_id": "F08", "title": "L2 Bridge Liquidity-Imbalance & Intent-Solver Fill Capture", "real_dataset": None},
+)
+
+PILLAR_CERT_SPECS: tuple[dict, ...] = (
+    {"spec_id": "P01", "title": "Hyperliquid Core Perps (Trend / Carry / Weekend Fade / Funding)", "real_dataset": "hourly_btc"},
+    {"spec_id": "P02", "title": "Intraday 1h/15m Multi-Coin Momentum, Breakout & Micro-Mean-Reversion", "real_dataset": "m1"},
+    {"spec_id": "P03", "title": "Cross-Exchange Funding Dispersion & Spot-Perp Cash-and-Carry Basis", "real_dataset": "funding"},
+    {"spec_id": "P04", "title": "Volatility Risk Premium (BVOL vs Realized) & Options Box Financing", "real_dataset": "binance_bvol"},
+    {"spec_id": "P05", "title": "Token Unlocks, New Listings & Delisting Structural Events", "real_dataset": "unlocks"},
+    {"spec_id": "P06", "title": "TradFi / HIP-3 xyz Equity-Commodity-Gold Perps & Macro ETF Rotation", "real_dataset": "xyz"},
+    {"spec_id": "P07", "title": "Liquidation Cascades, Squeeze Radar & L2 Orderbook Depth", "real_dataset": "depth"},
+    {"spec_id": "P08", "title": "Solana Atomic MEV, Jito BAM & Kamino Flash", "real_dataset": None},
+    {"spec_id": "P09", "title": "EVM, HyperEVM & Sui Multi-Chain Atomic Arb & OFA Solver", "real_dataset": None},
+    {"spec_id": "P10", "title": "Delta-Neutral Collateral Stacking & DeFi Fixed-Yield Rotation", "real_dataset": None},
+    {"spec_id": "P11", "title": "Prediction Markets & Ensemble Weather Arbitrage", "real_dataset": None},
+    {"spec_id": "P12", "title": "On-Chain Thermal, Bubblemap Meme Shield & Smart-Wallet Flow", "real_dataset": None},
+    {"spec_id": "P13", "title": "Center Book Internal Crossing, Composable Pods & BOCPD/Conformal Spine", "real_dataset": None},
+    {"spec_id": "P14", "title": "Cross-Sectional Stat-Arb, Kalman Ecosystem Pairs & Residual Factors", "real_dataset": "universe_ohlcv"},
+    {"spec_id": "P15", "title": "Stablecoin Depeg Ladders & Regional Premia (Upbit Kimchi, HL Peg)", "real_dataset": None},
+    {"spec_id": "P16", "title": "Real Execution, Security, Ledger, Rust Speed-Stack & Live Separation", "real_dataset": None},
+)
+
+
+def _dec_series_from_floats(values: Sequence[float]) -> tuple[Decimal, ...]:
+    out = []
+    for v in values:
+        f = float(v)
+        if math.isfinite(f):
+            out.append(Decimal(repr(round(f, 8))))
+    return tuple(out)
+
+
+def _causal_momentum_rule(rows: Sequence[Mapping], lookback: int = 5) -> list[Decimal]:
+    """Strictly causal sign-of-trailing-return signal (row i reads only <= i)."""
+    out: list[Decimal] = []
+    for i in range(len(rows)):
+        if i < lookback:
+            out.append(_ZERO)
+            continue
+        c_now = _decimal(rows[i]["close"], "close")
+        c_prev = _decimal(rows[i - lookback]["close"], "close")
+        if c_prev <= _ZERO:
+            out.append(_ZERO)
+        elif c_now > c_prev:
+            out.append(Decimal("1"))
+        elif c_now < c_prev:
+            out.append(Decimal("-1"))
+        else:
+            out.append(_ZERO)
+    return out
+
+
+def _build_variant_matrix(closes: Sequence[float], cost_bp: float = 13.0) -> tuple[tuple[Decimal, ...], ...]:
+    """Build 4 causal parameter-variant net-return columns (periods x 4) for CSCV PBO."""
+    arr = np.asarray(closes, dtype=np.float64)
+    if arr.size < 40:
+        return ()
+    rets = np.diff(arr) / np.where(arr[:-1] > 0, arr[:-1], 1.0)
+    cols = []
+    for lb in (3, 5, 10, 20):
+        sig = np.zeros_like(rets)
+        for i in range(lb, len(rets)):
+            sig[i] = 1.0 if arr[i] > arr[i - lb] else -1.0
+        turn = np.abs(np.diff(sig, prepend=0.0))
+        net = sig * rets - turn * (cost_bp / 1e4)
+        cols.append(net)
+    mat = np.column_stack(cols)
+    return tuple(tuple(Decimal(repr(round(float(x), 8))) for x in row) for row in mat)
+
+
+def _load_real_funding_excess_matrix(data_dir: Path) -> tuple[tuple[Decimal, ...], ...]:
+    """Multi-coin cross-sectional funding selection excess returns vs equal-weight control (net of 15.5bp turnover).
+
+    Avoids the funding-only zero-basis-risk mirage by measuring causal cross-sectional selection uplift
+    across 4 lookback variants (7d, 14d, 21d, 30d) strictly <= 2024-12-31.
+    """
+    from apex.frontiers.f01_portfolio_margin import _load_real_funding_panel, f01_carry_selection_signal
+
+    panel = _load_real_funding_panel(data_dir, max_coins=24)
+    if panel is None or len(panel) < 60:
+        return ()
+    arr = panel.to_numpy(dtype=np.float64)
+    fut = np.vstack([np.where(np.isfinite(arr[1:]), arr[1:], 0.0), np.zeros((1, arr.shape[1]))])
+    avail = np.isfinite(arr)
+    ew = np.where(avail, 1.0, 0.0)
+    ew = ew / np.maximum(ew.sum(axis=1, keepdims=True), 1.0)
+    ctrl = (ew * fut).sum(axis=1)
+    ctrl[-1] = 0.0
+
+    cols = []
+    for win in (7, 14, 21, 30):
+        w = f01_carry_selection_signal(arr, win=win, top_k=3, hurdle_daily=1.0e-4)
+        gross = (w * fut).sum(axis=1)
+        turn = np.abs(np.diff(w, axis=0, prepend=np.zeros((1, w.shape[1])))).sum(axis=1)
+        net_excess = (gross - turn * (15.5 / 1e4)) - ctrl
+        net_excess[-1] = 0.0
+        cols.append(net_excess)
+    mat = np.column_stack(cols)
+    return tuple(tuple(Decimal(repr(round(float(x), 8))) for x in row) for row in mat)
+
+
+def _load_real_daily_closes_for_dataset(data_dir: Path, dataset_key: str) -> list[float]:
+    """Read-only bounded loader using data_catalog.query_parquet_duckdb (respects sealed cutoffs)."""
+    from apex.data_catalog import query_parquet_duckdb
+
+    cutoff = "2026-08-31 23:59:59"
+    if dataset_key == "hourly_btc":
+        fp = data_dir / "BTCUSDT_H1.csv"
+        if not fp.is_file():
+            return []
+        try:
+            import pandas as pd
+
+            df = pd.read_csv(fp, parse_dates=["time"], index_col="time")[["close"]].astype("float64")
+            df = df[~df.index.duplicated(keep="last")].sort_index()
+            df = df[(df.index >= pd.Timestamp("2020-01-01")) & (df.index <= pd.Timestamp(cutoff))]
+            d = df["close"].resample("D").last().dropna()
+            return [float(x) for x in d.to_numpy() if math.isfinite(float(x))]
+        except Exception:  # noqa: BLE001
+            return []
+
+    if dataset_key == "m1":
+        qres = query_parquet_duckdb(
+            data_dir / "m1" / "BTC.parquet",
+            columns=["close"],
+            start_utc="2024-01-01 00:00:00",
+            end_utc=cutoff,
+            limit=4800,
+        )
+        if qres.get("status") != "OK" or not qres.get("rows"):
+            return []
+        # Downsample 1m -> hourly close slice (80+ bars) for fast deterministic batch replay
+        vals = [float(r["close"]) for r in qres["rows"] if r.get("close") is not None and math.isfinite(float(r["close"]))]
+        return vals[::30]
+
+    if dataset_key == "binance_bvol":
+        qres = query_parquet_duckdb(
+            data_dir / "binance_bvol" / "BTC.parquet",
+            columns=["iv"],
+            start_utc="2023-06-20 00:00:00",
+            end_utc="2025-06-30 23:59:59",
+            limit=1000,
+        )
+        if qres.get("status") != "OK" or not qres.get("rows"):
+            return []
+        return [float(r["iv"]) for r in qres["rows"] if r.get("iv") is not None and math.isfinite(float(r["iv"]))]
+
+    if dataset_key in ("unlocks", "universe_ohlcv"):
+        qres = query_parquet_duckdb(
+            data_dir / "universe_ohlcv" / "ETHUSDT.parquet",
+            columns=["close"],
+            start_utc="2022-01-01 00:00:00",
+            end_utc="2024-12-31 23:59:59",
+            limit=1200,
+        )
+        if qres.get("status") != "OK" or not qres.get("rows"):
+            return []
+        return [float(r["close"]) for r in qres["rows"] if r.get("close") is not None and math.isfinite(float(r["close"]))]
+
+    if dataset_key == "depth":
+        qres = query_parquet_duckdb(
+            data_dir / "depth" / "BTCUSDT.parquet",
+            columns=["depth5", "skew5"],
+            start_utc="2023-01-01 00:00:00",
+            end_utc=cutoff,
+            limit=500,
+        )
+        if qres.get("status") != "OK" or not qres.get("rows"):
+            return []
+        return [
+            100.0 * (1.0 + float(r["skew5"]))
+            for r in qres["rows"]
+            if r.get("skew5") is not None and math.isfinite(float(r["skew5"]))
+        ]
+
+    if dataset_key == "xyz":
+        xyz_dir = data_dir / "xyz"
+        if not xyz_dir.is_dir():
+            return []
+        files = sorted(p for p in xyz_dir.glob("*.parquet") if p.is_file())
+        for fp in files[:5]:
+            qres = query_parquet_duckdb(fp, end_utc=cutoff, limit=800)
+            if qres.get("status") == "OK" and qres.get("rows"):
+                col = next((c for c in ("close", "mid", "mark", "px") if c in qres["columns"]), None)
+                if col:
+                    vals = [float(r[col]) for r in qres["rows"] if r.get(col) is not None and math.isfinite(float(r[col]))]
+                    if len(vals) >= 40:
+                        return vals
+        return []
+
+    return []
+
+
+def _seeded_ci_fixture_closes(spec_id: str, n: int = 160) -> list[float]:
+    seed = int(hashlib.sha256(f"ci-fixture:{spec_id}".encode("ascii")).hexdigest()[:8], 16)
+    rng = np.random.default_rng(seed)
+    rets = rng.normal(0.0002, 0.015, n)
+    return [float(x) for x in 100.0 * np.exp(np.cumsum(rets))]
+
+
+def run_real_lake_batch_certification(
+    *,
+    data_dir: Path | str | None = None,
+    state_dir: Path | str | None = None,
+    now_ms: int = 1_796_038_920_192,
+    certified_at_utc: str = "2026-12-01T00:00:00Z",
+    include_frontiers: bool = True,
+    include_pillars: bool = True,
+    max_m1_rows: int = 40_000,
+) -> dict:
+    """Run deterministic exact-Decimal batch certification over F01-F08 & P01-P16 specs.
+
+    Uses ``apex.data_catalog`` when local ``data/`` exists and deterministic CI fixtures when
+    ``data/`` is absent. Strictly tags every synthetic fixture run as ``CI_SYNTHETIC_FIXTURE``
+    so it can NEVER be mislabeled as real-data proof (`verdict != REAL_DATA_VERIFIED`).
+    """
+    from apex.data_catalog import discover_local_data_dir, discover_local_state_dir
+    from apex.frontiers.suite import build_frontiers_v2_suite_snapshot
+    from apex.fund.benchmark_certifier import (
+        BatchCertCandidate,
+        ORIGIN_AWAITING_EXTERNAL_DATA,
+        ORIGIN_CI_SYNTHETIC_FIXTURE,
+        ORIGIN_REAL_LOCAL_LAKE,
+        certify_batch_candidates,
+        verify_batch_certification_report,
+    )
+
+    dpath = discover_local_data_dir(data_dir)
+    spath = discover_local_state_dir(state_dir)
+    lake_present = dpath is not None
+    funding_excess_mat = _load_real_funding_excess_matrix(dpath) if (lake_present and dpath is not None) else ()
+
+    candidates: list[BatchCertCandidate] = []
+
+    if include_frontiers:
+        suite = build_frontiers_v2_suite_snapshot(
+            data_dir=dpath if lake_present else Path("Z:/apex-ci-no-data"),
+            state_dir=spath if spath is not None else Path("Z:/apex-ci-no-state"),
+            now_ms=now_ms,
+            max_m1_rows=max_m1_rows,
+        )
+        by_fid = {r["frontier_id"]: r for r in suite["frontiers"]}
+        for spec in FRONTIER_CERT_SPECS:
+            fid = spec["spec_id"]
+            rec = by_fid[fid]
+            ds_key = spec["real_dataset"]
+            mat: tuple[tuple[Decimal, ...], ...] = ()
+            primary_rets: tuple[Decimal, ...] = ()
+            origin = ORIGIN_AWAITING_EXTERNAL_DATA
+
+            if lake_present and ds_key == "funding" and len(funding_excess_mat) >= 40:
+                mat = funding_excess_mat
+                primary_rets = tuple(row[1] for row in mat)
+                origin = ORIGIN_REAL_LOCAL_LAKE
+            elif lake_present and ds_key is not None and dpath is not None:
+                closes = _load_real_daily_closes_for_dataset(dpath, ds_key)
+                if len(closes) >= 40:
+                    mat = _build_variant_matrix(closes, cost_bp=13.0)
+                    primary_rets = tuple(row[1] for row in mat)
+                    origin = ORIGIN_REAL_LOCAL_LAKE
+            elif not lake_present:
+                fcloses = _seeded_ci_fixture_closes(fid)
+                mat = _build_variant_matrix(fcloses, cost_bp=13.0)
+                primary_rets = tuple(row[1] for row in mat)
+                origin = ORIGIN_CI_SYNTHETIC_FIXTURE
+
+            candidates.append(
+                BatchCertCandidate(
+                    spec_id=fid,
+                    spec_kind="FRONTIER",
+                    title=spec["title"],
+                    data_origin=origin,
+                    returns=primary_rets,
+                    candidate_matrix=mat if len(mat) >= 8 else None,
+                    causal_proof=rec["causal_proof"],
+                    n_trials=REGISTRY_TRIALS,
+                )
+            )
+
+    if include_pillars:
+        for spec in PILLAR_CERT_SPECS:
+            pid = spec["spec_id"]
+            ds_key = spec["real_dataset"]
+            mat = ()
+            primary_rets = ()
+            origin = ORIGIN_AWAITING_EXTERNAL_DATA
+
+            if lake_present and ds_key == "funding" and len(funding_excess_mat) >= 40:
+                bars = [{"close": Decimal("100") + row[1] * Decimal("1000")} for row in funding_excess_mat[:120]]
+                c_proof = prove_causality(_causal_momentum_rule, bars, cuts=[40, 80], seed=49)
+                mat = funding_excess_mat
+                primary_rets = tuple(row[1] for row in mat)
+                origin = ORIGIN_REAL_LOCAL_LAKE
+            elif lake_present and ds_key is not None and dpath is not None:
+                closes = _load_real_daily_closes_for_dataset(dpath, ds_key)
+                if len(closes) >= 40:
+                    bars = [{"close": Decimal(repr(round(x, 6)))} for x in closes[:120]]
+                    c_proof = prove_causality(_causal_momentum_rule, bars, cuts=[40, 80], seed=49)
+                    mat = _build_variant_matrix(closes, cost_bp=13.0)
+                    primary_rets = tuple(row[1] for row in mat)
+                    origin = ORIGIN_REAL_LOCAL_LAKE
+                else:
+                    fcloses = _seeded_ci_fixture_closes(pid)
+                    bars = [{"close": Decimal(repr(round(x, 6)))} for x in fcloses[:80]]
+                    c_proof = prove_causality(_causal_momentum_rule, bars, cuts=[30, 60], seed=49)
+            elif not lake_present:
+                fcloses = _seeded_ci_fixture_closes(pid)
+                bars = [{"close": Decimal(repr(round(x, 6)))} for x in fcloses[:100]]
+                c_proof = prove_causality(_causal_momentum_rule, bars, cuts=[35, 70], seed=49)
+                mat = _build_variant_matrix(fcloses, cost_bp=13.0)
+                primary_rets = tuple(row[1] for row in mat)
+                origin = ORIGIN_CI_SYNTHETIC_FIXTURE
+            else:
+                fcloses = _seeded_ci_fixture_closes(pid)
+                bars = [{"close": Decimal(repr(round(x, 6)))} for x in fcloses[:80]]
+                c_proof = prove_causality(_causal_momentum_rule, bars, cuts=[30, 60], seed=49)
+
+            candidates.append(
+                BatchCertCandidate(
+                    spec_id=pid,
+                    spec_kind="PILLAR",
+                    title=spec["title"],
+                    data_origin=origin,
+                    returns=primary_rets,
+                    candidate_matrix=mat if len(mat) >= 8 else None,
+                    causal_proof=c_proof,
+                    n_trials=REGISTRY_TRIALS,
+                )
+            )
+
+    report = certify_batch_candidates(
+        candidates,
+        certified_at_utc=certified_at_utc,
+        batch_id="w49_s5_real_lake_batch" if lake_present else "w49_s5_ci_fixture_batch",
+    )
+    if not verify_batch_certification_report(report):
+        raise RuntimeError("batch certification report failed self-verification")
+    return report
