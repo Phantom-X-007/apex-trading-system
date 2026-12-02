@@ -6,9 +6,14 @@ from __future__ import annotations
 
 import ast
 import base64
+import errno
+import io
 import json
 import os
 import socket
+import ssl
+import stat
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -30,6 +35,7 @@ TX_1559 = "0x02" + "ab" * 100
 TX_LEGACY = "0xf8" + "cd" * 90
 FB_SIG = "0x" + "34" * 20 + ":0x" + "56" * 65
 EVM_ARMED = {"APEX_EVM_PRIVATE_RELAY_LIVE_ARMED": "1"}
+GAS_FEES_WEI = "1000000000000000"                                      # 0.001 ETH of simulated gas
 
 JITO_FRA = "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles"
 SOL_RPC_HOST = "jito-rpc.solana-provider.example"
@@ -90,7 +96,8 @@ class FakeRelay:
 
 def evm_ok_answers(balance_wei=10 ** 18):
     return {
-        "eth_callBundle": {"results": [{"txHash": "0x" + "01" * 32, "gasUsed": 21000}], "totalGasUsed": 21000},
+        "eth_callBundle": {"results": [{"txHash": "0x" + "01" * 32, "gasUsed": 21000}], "totalGasUsed": 21000,
+                           "gasFees": GAS_FEES_WEI},
         "eth_getBalance": hex(balance_wei),
         "eth_sendBundle": {"bundleHash": "0x" + "ef" * 32},
         "eth_cancelBundle": None,
@@ -572,11 +579,12 @@ SUI_TX = base64.b64encode(b"\x00\x01" + b"\x42" * 120).decode()
 SUI_SIG = base64.b64encode(b"\x00" + b"\x11" * 96).decode()
 
 
-def sui_dry_run(status="success", budget="10000000", comp="1000000", storage="2000000", rebate="500000", owner=SUI_SENDER):
+def sui_dry_run(status="success", budget="10000000", comp="1000000", storage="2000000", rebate="500000", owner=SUI_SENDER,
+                sender=SUI_SENDER):
     return {"effects": {"status": {"status": status, **({"error": "MoveAbort(...)"} if status != "success" else {})},
                         "gasUsed": {"computationCost": comp, "storageCost": storage, "storageRebate": rebate,
                                     "nonRefundableStorageFee": "0"}},
-            "input": {"gasData": {"budget": budget, "owner": owner, "price": "750"}}}
+            "input": {"sender": sender, "gasData": {"budget": budget, "owner": owner, "price": "750"}}}
 
 
 def sui_answers(**kw):
@@ -878,6 +886,27 @@ def test_global_halt_file_blocks_live(tmp_path):
     assert all(h.submitted == [] for h in handlers.values())
 
 
+_REAL_LSTAT = os.lstat
+_LINK_STAT = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+
+def fake_link_lstat(monkeypatch, *links: Path) -> None:
+    """Makes the launcher's lstat seam report `links` as symlinks (for hosts where creating one needs OS privileges)."""
+    targets = {os.path.abspath(p) for p in links}
+    monkeypatch.setattr(F, "_os_lstat", lambda p: _LINK_STAT if os.path.abspath(p) in targets else _REAL_LSTAT(p))
+
+
+def raising_lstat(monkeypatch, path: Path, exc: BaseException) -> None:
+    target = os.path.abspath(path)
+
+    def fake(p):
+        if os.path.abspath(p) == target:
+            raise exc
+        return _REAL_LSTAT(p)
+
+    monkeypatch.setattr(F, "_os_lstat", fake)
+
+
 def _make_symlink_or_fake(monkeypatch, link: Path, target: Path) -> bool:
     """Real symlink where the OS allows it; otherwise a regular file that the module's symlink seam reports as a link."""
     try:
@@ -885,8 +914,7 @@ def _make_symlink_or_fake(monkeypatch, link: Path, target: Path) -> bool:
         return True
     except (OSError, NotImplementedError):
         link.write_text("placeholder", encoding="utf-8")
-        real = F._is_symlink
-        monkeypatch.setattr(F, "_is_symlink", lambda p: Path(p) == link or real(p))
+        fake_link_lstat(monkeypatch, link)
         return False
 
 
@@ -1036,7 +1064,9 @@ def test_submit_error_is_unconfirmed_and_not_resent(tmp_path):
     flaky = Rail(fail_on={"submit"})
     fl.register_rail(rail, flaky)
     rep = fl.run_cycle([intent(1, rail)])
-    assert rep["decisions"][0]["status"] == "DISPATCH_ERROR_UNCONFIRMED" and rep["live_capital_at_risk_usd"] == "0"
+    # P2-6: an unconfirmed dispatch may be live at the venue, so it counts as capital at risk and as admitted notional
+    assert rep["decisions"][0]["status"] == "DISPATCH_ERROR_UNCONFIRMED" and rep["live_capital_at_risk_usd"] == "1000"
+    assert rep["rails"][rail]["admitted_notional_usd"] == "1000" and rep["rails"][rail]["unconfirmed"] == 1
     again = fl.run_cycle([intent(1, rail)])
     assert again["decisions"][0]["live_block_reasons"] == ["DUPLICATE_INTENT_ID_ALREADY_DISPATCHED"]
 
@@ -1055,3 +1085,607 @@ def test_client_id_is_deterministic():
     b = intent(7, "HL_UNIVERSAL_PERP_HIP3", notional="5")
     c = intent(7, "CEX_MULTI_VENUE_PERP_SPOT")
     assert a.client_id == b.client_id != c.client_id
+
+
+# ===================================================================================================== review regressions (3795827a)
+# One or more tests per finding of the external review of PR #457; each name carries the finding id.
+
+def _journal_kinds(path: Path):
+    return [json.loads(line)["kind"] for line in path.read_text(encoding="ascii").splitlines()]
+
+
+def _journal_payloads(path: Path, kind: str):
+    return [json.loads(line)["payload"] for line in path.read_text(encoding="ascii").splitlines()
+            if json.loads(line)["kind"] == kind]
+
+
+# ---- P0-1: only ENOENT is "absent"; every other lstat error fails closed
+@pytest.mark.parametrize("exc", [
+    PermissionError(errno.EACCES, "denied"),
+    OSError(getattr(errno, "ELOOP", 40), "too many levels of symbolic links"),
+    NotADirectoryError(errno.ENOTDIR, "not a directory"),
+    OSError(errno.EIO, "I/O error"),
+])
+def test_p0_1_flag_probe_fails_closed_on_any_non_enoent_error(tmp_path, monkeypatch, exc):
+    fl, handlers = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(*F.VENUE_RAILS))
+    raising_lstat(monkeypatch, tmp_path / F.GLOBAL_HALT_NAME, exc)
+    assert F.probe_flag(tmp_path / F.GLOBAL_HALT_NAME) == ("unknown", "FLAG_PROBE_ERROR")
+    assert F._symlink_refusal(tmp_path / F.GLOBAL_HALT_NAME) == "PROBE_ERROR"
+    rep = fl.run_cycle(one_per_rail())
+    assert all("GLOBAL_HALT_UNKNOWN_FAIL_CLOSED:FLAG_PROBE_ERROR" in d["live_block_reasons"] for d in rep["decisions"])
+    assert all(h.submitted == [] for h in handlers.values())
+    halt = fl.emergency_global_halt("probe error")                       # file not written through an unknown entry, rails flattened
+    assert halt["global_halt_file"] == {"written": False, "code": "GLOBAL_HALT_PROBE_ERROR_REFUSED"}
+    assert all(h.flattens == ["probe error"] for h in handlers.values())
+
+
+def test_p0_1_enoent_alone_is_absent_and_ancestor_errors_fail_closed(tmp_path, monkeypatch):
+    assert F.probe_flag(tmp_path / "missing" / F.GLOBAL_HALT_NAME) == ("absent", None)
+    raising_lstat(monkeypatch, tmp_path, PermissionError(errno.EACCES, "denied"))
+    assert F.probe_flag(tmp_path / F.GLOBAL_HALT_NAME) == ("unknown", "FLAG_PROBE_ERROR")
+    assert F.verify_fleet_journal(tmp_path / F.JOURNAL_NAME)["reason"] == "JOURNAL_UNREADABLE"
+
+
+def test_p0_1_journal_read_error_is_unreadable_not_empty(tmp_path, monkeypatch):
+    rail = "HL_UNIVERSAL_PERP_HIP3"
+    launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(rail))[0].run_cycle([intent(1, rail)])
+    raising_lstat(monkeypatch, tmp_path / F.JOURNAL_NAME, PermissionError(errno.EACCES, "denied"))
+    res = F.verify_fleet_journal(tmp_path / F.JOURNAL_NAME)
+    assert not res["ok"] and res["reason"] == "JOURNAL_UNREADABLE"
+    fl2, h2 = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(rail))
+    rep = fl2.run_cycle([intent(1, rail)])                               # an unreadable journal must not look like "never dispatched"
+    assert "JOURNAL_CHAIN_BROKEN" in rep["decisions"][0]["live_block_reasons"] and h2[rail].submitted == []
+
+
+# ---- P0-2: a wiped journal or a missing main beside a .bak fails closed
+def test_p0_2_empty_journal_fails_closed(tmp_path):
+    rail = "HL_UNIVERSAL_PERP_HIP3"
+    fl, _ = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(rail))
+    assert fl.run_cycle([intent(1, rail)])["decisions"][0]["status"] == "DISPATCHED"
+    (tmp_path / F.JOURNAL_NAME).write_bytes(b"")
+    assert F.verify_fleet_journal(tmp_path / F.JOURNAL_NAME)["reason"] == "EMPTY_OR_WIPED_JOURNAL"
+    fl2, h2 = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(rail))
+    assert fl2.journal.broken.startswith("EMPTY_OR_WIPED_JOURNAL")
+    rep = fl2.run_cycle([intent(1, rail)])
+    assert "JOURNAL_CHAIN_BROKEN" in rep["decisions"][0]["live_block_reasons"] and h2[rail].submitted == []
+    assert fl2.emergency_global_halt("wiped")["rails"][rail]["flatten"] == "DISPATCHED"
+
+
+def test_p0_2_missing_main_with_surviving_backup_fails_closed(tmp_path):
+    rail = "HL_UNIVERSAL_PERP_HIP3"
+    fl, _ = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(rail))
+    fl.run_cycle([intent(1, rail)])
+    assert (tmp_path / (F.JOURNAL_NAME + ".bak")).exists()
+    (tmp_path / F.JOURNAL_NAME).unlink()
+    assert F.verify_fleet_journal(tmp_path / F.JOURNAL_NAME)["reason"] == "MISSING_MAIN_WITH_BACKUP"
+    fl2, h2 = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(rail))
+    rep = fl2.run_cycle([intent(1, rail)])
+    assert "JOURNAL_CHAIN_BROKEN" in rep["decisions"][0]["live_block_reasons"] and h2[rail].submitted == []
+
+
+# ---- P0-3: the halt latch and GLOBAL_HALT are re-checked before the write-ahead record and again before submit()
+@pytest.mark.parametrize("how,code", [("latch", "HALT_LATCHED"), ("file", "GLOBAL_HALT_ACTIVE")])
+def test_p0_3_halt_after_write_ahead_skips_submit(tmp_path, how, code):
+    rail = "HL_UNIVERSAL_PERP_HIP3"
+    fl, handlers = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(rail))
+    real_append = fl.journal.append
+
+    def append_then_halt(kind, payload, ts, **kw):
+        out = real_append(kind, payload, ts, **kw)
+        if kind == "LIVE_DISPATCH_INTENT":
+            if how == "latch":
+                fl._halt_latch.set()
+            else:                                                        # another process raises GLOBAL_HALT
+                (tmp_path / F.GLOBAL_HALT_NAME).write_text("{}", encoding="utf-8")
+        return out
+
+    fl.journal.append = append_then_halt
+    rep = fl.run_cycle([intent(1, rail)])
+    d = rep["decisions"][0]
+    assert d["status"] == "BLOCKED" and d["live_block_reasons"] == ["HALT_LATCHED_BEFORE_SUBMIT", code]
+    assert handlers[rail].submitted == []
+    results = _journal_payloads(tmp_path / F.JOURNAL_NAME, "LIVE_DISPATCH_RESULT")
+    assert results == [{"intent_id": "i001", "client_id": d["client_id"], "status": "BLOCKED_HALT_BEFORE_SUBMIT"}]
+    assert rep["live_capital_at_risk_usd"] == "0" and rep["rails"][rail]["admitted_notional_usd"] == "0"
+    assert fl.journal.was_dispatched("i001")                             # write-ahead stands: never re-sent under this id
+
+
+def test_p0_3_global_halt_raised_mid_cycle_blocks_before_write_ahead(tmp_path):
+    hl, cex = "HL_UNIVERSAL_PERP_HIP3", "CEX_MULTI_VENUE_PERP_SPOT"
+    fl = F.UniversalFleetLauncher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(hl, cex), venue_caps_usd=ALL_CAPS,
+                                  clock=CLOCK)
+
+    class HaltingRail(Rail):
+        def submit(self, order):
+            (tmp_path / F.GLOBAL_HALT_NAME).write_text("{}", encoding="utf-8")   # another process halts the fleet
+            return super().submit(order)
+
+    first, second = HaltingRail(), Rail()
+    fl.register_rail(hl, first)
+    fl.register_rail(cex, second)
+    rep = fl.run_cycle([intent(1, hl), intent(2, cex, symbol="ETH")])
+    st = {d["intent_id"]: d for d in rep["decisions"]}
+    assert st["i001"]["status"] == "DISPATCHED"
+    assert st["i002"]["live_block_reasons"] == ["HALTED_BEFORE_WRITE_AHEAD", "GLOBAL_HALT_ACTIVE"]
+    assert second.submitted == []
+    intents = [p["intent_id"] for p in _journal_payloads(tmp_path / F.JOURNAL_NAME, "LIVE_DISPATCH_INTENT")]
+    assert intents == ["i001"]
+
+
+# ---- P0-4: simulations must prove execution of every transaction
+def test_p0_4_solana_simulation_requires_one_clean_row_per_transaction():
+    for value, code in (
+        ({"summary": "succeeded", "transactionResults": []}, "MALFORMED_SIMULATION"),
+        ({"summary": "succeeded"}, "MALFORMED_SIMULATION"),
+        ({"summary": "succeeded", "transactionResults": [{"err": None}]}, "MALFORMED_SIMULATION"),   # 2 txs, 1 row
+        ({"summary": "succeeded", "transactionResults": [{"err": None}, "x"]}, "MALFORMED_SIMULATION"),
+        ({"summary": "succeeded", "transactionResults": [{"err": None}, {"err": {"InstructionError": [0, "Custom"]}}]},
+         "SIMULATION_TX_ERROR"),
+    ):
+        relay = FakeRelay({**jito_ok_answers(), "simulateBundle": {"context": {"slot": 1}, "value": value}})
+        t = jito(env=JITO_ARMED, poster=relay, allow_network=True)
+        b = t.build_bundle([sol_b64(1), sol_b64(2)], tip_lamports=10_000)
+        r = t.simulate(b.bundle_id)
+        assert (r.status, r.code) == ("SIMULATION_FAILED", code), value
+        assert t.send(b.bundle_id).code == "SIMULATION_REQUIRED"
+    ok = FakeRelay({**jito_ok_answers(), "simulateBundle": {"value": {"summary": "succeeded",
+                                                                      "transactionResults": [{"err": None}, {"err": None}]}}})
+    t = jito(env=JITO_ARMED, poster=ok, allow_network=True)
+    b = t.build_bundle([sol_b64(1), sol_b64(2)], tip_lamports=10_000)
+    assert t.simulate(b.bundle_id).status == "SIMULATED_OK"
+
+
+@pytest.mark.parametrize("sim,code", [
+    ({"results": [{"txHash": "0x" + "01" * 32, "gasUsed": 21000, "revert": ""}], "gasFees": "1"}, "SIMULATION_REVERTED"),
+    ({"results": [{"txHash": "0x" + "01" * 32, "gasUsed": 21000, "error": ""}], "gasFees": "1"}, "SIMULATION_REVERTED"),
+    ({"results": [{"txHash": "0x" + "01" * 32, "gasUsed": 21000, "error": False}], "gasFees": "1"}, "SIMULATION_REVERTED"),
+    ({"error": "", "results": [{"txHash": "0x" + "01" * 32, "gasUsed": 21000}], "gasFees": "1"}, "SIMULATION_ERROR"),
+    ({"results": [{}], "gasFees": "1"}, "MALFORMED_SIMULATION"),
+    ({"results": [{"value": "0x0"}], "gasFees": "1"}, "MALFORMED_SIMULATION"),
+])
+def test_p0_4_evm_simulation_catches_empty_reverts_and_rows_without_execution_markers(sim, code):
+    relay = FakeRelay({**evm_ok_answers(), "eth_callBundle": sim})
+    t = evm(env=EVM_ARMED, poster=relay, allow_network=True)
+    b = t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
+    assert t.simulate(b.bundle_id).code == code
+    assert t.send(b.bundle_id).code == "SIMULATION_REQUIRED" and "eth_sendBundle" not in relay.methods()
+
+
+# ---- P1-1: a journal that is not a regular file, is too large, or nests too deep never crashes init or blocks the halt
+def test_p1_1_journal_must_be_a_bounded_regular_file(tmp_path, monkeypatch):
+    (tmp_path / F.JOURNAL_NAME).mkdir()
+    assert F.verify_fleet_journal(tmp_path / F.JOURNAL_NAME)["reason"] == "JOURNAL_NOT_REGULAR"
+    fl, h = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env("HL_UNIVERSAL_PERP_HIP3"))
+    assert fl.journal.broken and fl.emergency_global_halt("dir")["rails"]["HL_UNIVERSAL_PERP_HIP3"]["flatten"] == "DISPATCHED"
+
+    other = tmp_path / "big"
+    big, _ = launcher(other, env={})
+    big.run_cycle(one_per_rail())
+    monkeypatch.setattr(F, "MAX_JOURNAL_BYTES", 64)
+    assert F.verify_fleet_journal(other / F.JOURNAL_NAME)["reason"] == "JOURNAL_TOO_LARGE"
+    assert F.UniversalFleetLauncher(other).journal.broken.startswith("JOURNAL_TOO_LARGE")
+
+
+def test_p1_1_deeply_nested_journal_line_does_not_crash(tmp_path):
+    depth = 100_000
+    (tmp_path / F.JOURNAL_NAME).write_bytes(b"[" * depth + b"]" * depth + b"\n")
+    res = F.verify_fleet_journal(tmp_path / F.JOURNAL_NAME)
+    assert not res["ok"] and res["reason"] == "UNPARSEABLE_ENTRY"
+    fl, handlers = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(*F.VENUE_RAILS))   # no crash
+    assert fl.journal.broken
+    rep = fl.emergency_global_halt("deep")
+    assert rep["global_halt_file"]["written"] and all(h.flattens == ["deep"] for h in handlers.values())
+
+
+# ---- P1-2: one OS lock + disk re-read around check-and-append: no double dispatch, no lost entries across instances
+def test_p1_2_second_instance_cannot_double_dispatch_or_overwrite(tmp_path):
+    rail = "HL_UNIVERSAL_PERP_HIP3"
+    fa, ha = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(rail))
+    fb, hb = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(rail))     # same state dir, loaded before A acts
+    fb.journal.refresh = lambda *a, **k: None                           # B evaluates from its stale view (worst-case race)
+    assert fa.run_cycle([intent(1, rail)])["decisions"][0]["status"] == "DISPATCHED"
+    rep = fb.run_cycle([intent(1, rail), intent(2, rail, symbol="ETH")])
+    st = {d["intent_id"]: d for d in rep["decisions"]}
+    assert st["i001"]["live_block_reasons"] == ["DUPLICATE_INTENT_ID_ALREADY_DISPATCHED"]
+    assert st["i002"]["status"] == "DISPATCHED"
+    assert [o["intent_id"] for o in ha[rail].submitted] == ["i001"] and [o["intent_id"] for o in hb[rail].submitted] == ["i002"]
+    res = F.verify_fleet_journal(tmp_path / F.JOURNAL_NAME)
+    assert res["ok"] and res["entries"] == 6                            # A: intent, result, cycle; B: intent, result, cycle
+    assert [p["intent_id"] for p in _journal_payloads(tmp_path / F.JOURNAL_NAME, "LIVE_DISPATCH_INTENT")] == ["i001", "i002"]
+
+
+def test_p1_2_journal_lock_held_elsewhere_blocks_dispatch_but_not_the_halt(tmp_path, monkeypatch):
+    from apex.compact import _try_lock, _unlock
+
+    rail = "HL_UNIVERSAL_PERP_HIP3"
+    fl, handlers = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(rail))
+    monkeypatch.setattr(F, "JOURNAL_LOCK_WAIT_S", 1)
+    monkeypatch.setattr(F, "JOURNAL_LOCK_TIMEOUT_S", 1)
+    fd = os.open(fl.journal.lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))
+    try:
+        _try_lock(fd)                                                    # another process holds the journal lock
+        rep = fl.run_cycle([intent(1, rail)])
+        assert rep["decisions"][0]["live_block_reasons"] == ["JOURNAL_WRITE_FAILED:JOURNAL_LOCK_BUSY"]
+        assert handlers[rail].submitted == []
+        started = time.monotonic()
+        halt = fl.emergency_global_halt("lock held")
+        assert time.monotonic() - started < 10
+        assert halt["rails"][rail] == {"halt": "DISPATCHED", "flatten": "DISPATCHED"}
+        assert halt["journal"] == {"ok": False, "error": "JOURNAL_LOCK_BUSY"}
+    finally:
+        _unlock(fd)
+        os.close(fd)
+
+
+def test_p1_2_rolled_back_journal_is_detected(tmp_path):
+    rail = "HL_UNIVERSAL_PERP_HIP3"
+    fl, _ = launcher(tmp_path, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(rail))
+    fl.run_cycle([intent(1, rail)])
+    jpath = tmp_path / F.JOURNAL_NAME
+    first = jpath.read_bytes().splitlines(keepends=True)[0]
+    jpath.write_bytes(first)                                            # an older (valid) copy put back behind the launcher's back
+    assert F.verify_fleet_journal(jpath)["ok"]
+    rep = fl.run_cycle([intent(2, rail, symbol="ETH")])
+    assert "JOURNAL_CHAIN_BROKEN" in rep["decisions"][0]["live_block_reasons"]
+    assert fl.journal.broken == "JOURNAL_ROLLED_BACK"
+
+
+# ---- P1-3: the Solana bundle id is the signed bytes, never the declared tip
+def test_p1_3_jito_bundle_id_ignores_declared_tip():
+    t = jito()
+    a = t.build_bundle([sol_b64(4)], tip_lamports=10_000)
+    expected = T._bundle_id("jito_bundle", {"txs_sha256": [T._sha256_hex(sol_tx(4))]})
+    assert a.bundle_id == expected
+    assert t.build_bundle([sol_b64(4)], tip_lamports="10000") is a
+    with pytest.raises(T.TransportBlocked) as e:
+        t.build_bundle([sol_b64(4)], tip_lamports=20_000)
+    assert code_of(e) == "JITO_TIP_DECLARATION_CONFLICT"
+    assert jito().build_bundle([sol_b64(4)], tip_lamports=50_000).bundle_id == a.bundle_id   # same bytes, same id anywhere
+
+
+def test_p1_3_sui_id_is_the_signed_bytes_and_conflicts_are_refused():
+    t = sui()
+    p = t.build_transaction(SUI_TX, [SUI_SIG], gas_budget_mist=10_000_000)
+    assert p.bundle_id == T._bundle_id("sui_ptb", {"tx_sha256": T._sha256_hex(base64.b64decode(SUI_TX))})
+    with pytest.raises(T.TransportBlocked) as e:
+        t.build_transaction(SUI_TX, [SUI_SIG], gas_budget_mist=9_000_000)
+    assert code_of(e) == "SUI_GAS_BUDGET_DECLARATION_CONFLICT"
+    with pytest.raises(T.TransportBlocked) as e:
+        t.build_transaction(SUI_TX, [base64.b64encode(b"\x00" + b"\x22" * 96).decode()], gas_budget_mist=10_000_000)
+    assert code_of(e) == "SUI_SIGNATURE_CONFLICT"
+
+
+# ---- P1-4: post-wire 5xx is unconfirmed; remote cancel is retried until acknowledged
+@pytest.mark.parametrize("status,expected", [(500, "SEND_UNCONFIRMED"), (502, "SEND_UNCONFIRMED"), (503, "SEND_UNCONFIRMED"),
+                                             (504, "SEND_UNCONFIRMED"), (400, "SEND_FAILED"), (429, "SEND_FAILED")])
+def test_p1_4_http_status_after_the_wire_is_classified(status, expected):
+    relay = FakeRelay({**evm_ok_answers(), "eth_sendBundle": lambda req: (status, b"")})
+    t = evm(env=EVM_ARMED, poster=relay, allow_network=True)
+    b = t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
+    t.simulate(b.bundle_id)
+    r = t.send(b.bundle_id)
+    assert (r.status, r.code) == (expected, "HTTP_STATUS") and r.detail["remote_submitted"] is True
+    assert t.send(b.bundle_id).code == "DUPLICATE_SEND_REFUSED"
+
+
+def test_p1_4_pre_wire_failure_is_failed_and_not_submitted():
+    relay = FakeRelay({**evm_ok_answers(), "eth_sendBundle": T.TransportBlocked("CONNECT_FAILED", "ConnectionRefusedError")})
+    t = evm(env=EVM_ARMED, poster=relay, allow_network=True)
+    b = t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
+    t.simulate(b.bundle_id)
+    r = t.send(b.bundle_id)
+    assert (r.status, r.code, r.detail["remote_submitted"]) == ("SEND_FAILED", "CONNECT_FAILED", False)
+    assert t.cancel(b.bundle_id).code == "CANCELLED_LOCAL"             # nothing reached the relay: no remote cancel needed
+    assert "eth_cancelBundle" not in relay.methods()
+
+
+def test_p1_4_remote_cancel_retries_until_acknowledged():
+    calls = {"n": 0}
+
+    def flaky_cancel(req):
+        calls["n"] += 1
+        return (500, b"") if calls["n"] == 1 else (200, b'{"jsonrpc":"2.0","id":1,"result":null}')
+
+    relay = FakeRelay({**evm_ok_answers(), "eth_sendBundle": lambda req: (503, b""), "eth_cancelBundle": flaky_cancel})
+    t = evm(env=EVM_ARMED, poster=relay, allow_network=True)
+    b = t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
+    t.simulate(b.bundle_id)
+    assert t.send(b.bundle_id).status == "SEND_UNCONFIRMED"
+    first = t.cancel(b.bundle_id, "risk")
+    assert first.code == "CANCELLED_LOCAL_REMOTE_PENDING" and first.detail["remote_cancel"]["code"] == "HTTP_STATUS"
+    second = t.cancel(b.bundle_id, "retry")                             # state is already CANCELLED: the remote cancel is retried
+    assert second.code == "CANCELLED_LOCAL_AND_REMOTE" and second.detail["remote_cancel_acked"] is True
+    third = t.cancel(b.bundle_id, "again")
+    assert third.code == "CANCELLED_LOCAL" and relay.methods().count("eth_cancelBundle") == 2
+
+
+# ---- P1-5: Sui dry run must be paid and sent by our own address
+@pytest.mark.parametrize("kw,code", [({"owner": None}, "GAS_OWNER_MISMATCH"), ({"sender": None}, "SENDER_MISMATCH"),
+                                     ({"sender": "0x" + "cd" * 32}, "SENDER_MISMATCH")])
+def test_p1_5_sui_owner_and_sender_must_be_ours(kw, code):
+    relay = FakeRelay(sui_answers(**kw))
+    t = sui(env=SUI_ARMED, poster=relay, allow_network=True)
+    p = t.build_transaction(SUI_TX, [SUI_SIG], gas_budget_mist=10_000_000)
+    assert t.simulate(p.bundle_id).code == code
+    no_gas_owner = FakeRelay(sui_answers())
+    del no_gas_owner.answers["sui_dryRunTransactionBlock"]["input"]["gasData"]["owner"]
+    t2 = sui(env=SUI_ARMED, poster=no_gas_owner, allow_network=True)
+    p2 = t2.build_transaction(SUI_TX, [SUI_SIG], gas_budget_mist=10_000_000)
+    assert t2.simulate(p2.bundle_id).code == "GAS_OWNER_MISMATCH"
+
+
+# ---- P1-6 / P2-3: the pinned poster checks every answer, keeps order (IPv4 first), retries only before writing, closes sockets
+class _FakeSock:
+    def __init__(self, addr, response=b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", fail_send=False):
+        self.addr, self.response, self.fail_send = addr, response, fail_send
+        self.sent, self.closed = b"", False
+
+    def sendall(self, data):
+        if self.fail_send:
+            raise ConnectionResetError("reset after the request started")
+        self.sent += bytes(data)
+
+    def makefile(self, mode, *a, **k):
+        return io.BytesIO(self.response)
+
+    def settimeout(self, value):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def _pinned_env(monkeypatch, answers, *, refuse=(), bad_tls=(), fail_send=()):
+    tried, socks = [], []
+
+    def fake_getaddrinfo(host, port, *a, **k):
+        return [(socket.AF_INET6 if ":" in a_ else socket.AF_INET, socket.SOCK_STREAM, 6, "", (a_, 443)) for a_ in answers]
+
+    def fake_connect(addr, timeout=None, *a, **k):
+        tried.append(addr[0])
+        if addr[0] in refuse:
+            raise ConnectionRefusedError("refused")
+        s = _FakeSock(addr[0], fail_send=addr[0] in fail_send)
+        socks.append(s)
+        return s
+
+    class Ctx:
+        def wrap_socket(self, sock, server_hostname=None):
+            if sock.addr in bad_tls:
+                raise ssl.SSLError("handshake failed")
+            sock.server_hostname = server_hostname
+            return sock
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket, "create_connection", fake_connect)
+    monkeypatch.setattr(ssl, "create_default_context", lambda *a, **k: Ctx())
+    return tried, socks
+
+
+def test_p1_6_every_dns_answer_is_checked_before_any_connect(monkeypatch):
+    tried, _ = _pinned_env(monkeypatch, ["2606:4700::1111", "1.1.1.1", "10.0.0.9"])
+    with pytest.raises(T.TransportBlocked) as e:
+        T.https_post_pinned(FLASHBOTS, b"{}", {})
+    assert code_of(e) == "SSRF_DNS_PRIVATE_ADDRESS" and tried == []
+    tried, _ = _pinned_env(monkeypatch, ["1.1.1.1", "fec0::1"])                # site-local IPv6 answer
+    with pytest.raises(T.TransportBlocked) as e:
+        T.https_post_pinned(FLASHBOTS, b"{}", {})
+    assert code_of(e) == "SSRF_DNS_PRIVATE_ADDRESS" and tried == []
+
+
+def test_p1_6_ipv4_first_fallback_only_before_write_and_sockets_closed(monkeypatch):
+    tried, socks = _pinned_env(monkeypatch, ["2606:4700::1111", "1.1.1.1", "8.8.8.8"], refuse={"1.1.1.1"}, bad_tls={"8.8.8.8"})
+    status, raw = T.https_post_pinned(FLASHBOTS + "/", b'{"a":1}', {"host": "evil.example", "HOST": "x", "X-Test": "1"})
+    assert (status, raw) == (200, b"{}")
+    assert tried == ["1.1.1.1", "8.8.8.8", "2606:4700::1111"]          # resolver order, IPv4 first, then IPv6
+    tls_failed = next(s for s in socks if s.addr == "8.8.8.8")
+    assert tls_failed.closed and tls_failed.sent == b""                # failed handshake: socket closed, nothing written
+    used = next(s for s in socks if s.addr == "2606:4700::1111")
+    head = used.sent.split(b"\r\n\r\n", 1)[0].decode().lower().splitlines()
+    assert [h for h in head if h.startswith("host:")] == ["host: relay.flashbots.net"]
+    assert used.server_hostname == "relay.flashbots.net" and used.closed
+
+    tried, socks = _pinned_env(monkeypatch, ["1.1.1.1", "8.8.8.8"], fail_send={"1.1.1.1"})
+    with pytest.raises(ConnectionResetError):                          # failure after writing started: never retried
+        T.https_post_pinned(FLASHBOTS, b"{}", {})
+    assert tried == ["1.1.1.1"] and socks[0].closed
+
+    tried, socks = _pinned_env(monkeypatch, ["1.1.1.1"], refuse={"1.1.1.1"})
+    with pytest.raises(T.TransportBlocked) as e:
+        T.https_post_pinned(FLASHBOTS, b"{}", {})
+    assert code_of(e) == "CONNECT_FAILED"
+
+
+@pytest.mark.parametrize("url,code", [
+    ("http://relay.flashbots.net", "RELAY_URL_NOT_HTTPS"), ("https://relay.flashbots.net:8443", "RELAY_PORT_FORBIDDEN"),
+    ("https://u:p@relay.flashbots.net", "RELAY_URL_USERINFO_FORBIDDEN"), ("https://relay.flashbots.net/#x", "RELAY_URL_FRAGMENT_FORBIDDEN"),
+])
+def test_p2_3_pinned_poster_enforces_https_443_no_userinfo_no_fragment(monkeypatch, url, code):
+    tried, _ = _pinned_env(monkeypatch, ["1.1.1.1"])
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no DNS")))
+    with pytest.raises(T.TransportBlocked) as e:
+        T.https_post_pinned(url, b"{}", {})
+    assert code_of(e) == code and tried == []
+
+
+@pytest.mark.parametrize("url,code", [
+    ("https://[fec0::1]/", "SSRF_PRIVATE_ADDRESS"),
+    ("https://0177.0.0.1/", "SSRF_NONCANONICAL_IP_LITERAL"),
+    ("https://0x7f.0.0.1/", "SSRF_NONCANONICAL_IP_LITERAL"),
+    ("https://127.1/", "SSRF_NONCANONICAL_IP_LITERAL"),
+    ("https://2130706433/", "SSRF_NONCANONICAL_IP_LITERAL"),
+    ("https://127.000.000.001/", "SSRF_NONCANONICAL_IP_LITERAL"),
+    ("https://relay.example.0x10/", "SSRF_NONCANONICAL_IP_LITERAL"),
+])
+def test_p2_3_site_local_and_non_canonical_numeric_hosts_refused(url, code):
+    hosts = frozenset({"fec0::1", "0177.0.0.1", "0x7f.0.0.1", "127.1", "2130706433", "127.000.000.001", "relay.example.0x10"})
+    with pytest.raises(T.TransportBlocked) as e:
+        T.validate_relay_url(url, hosts)
+    assert code_of(e) == code
+    if code == "SSRF_NONCANONICAL_IP_LITERAL":                         # not even a test mock may use these
+        with pytest.raises(T.TransportBlocked):
+            T.validate_relay_url(url, hosts, allow_private_for_tests=True)
+
+
+# ---- P2-1: symlinked ancestors of the state dir fail closed
+def test_p2_1_symlinked_state_dir_ancestor_fails_closed(tmp_path, monkeypatch):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    try:
+        os.symlink(real, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        link.mkdir()
+        fake_link_lstat(monkeypatch, link)
+    state = link / "state"
+    assert F.probe_flag(state / F.GLOBAL_HALT_NAME) == ("unknown", "ANCESTOR_SYMLINK")
+    assert F._symlink_refusal(state / F.GLOBAL_HALT_NAME) == "ANCESTOR_SYMLINK"
+    assert F.verify_fleet_journal(state / F.JOURNAL_NAME)["reason"] == "JOURNAL_ANCESTOR_SYMLINK"
+    fl, handlers = launcher(state, mode=F.MODE_LIVE_OWNER_ARMED, env=armed_env(*F.VENUE_RAILS))
+    rep = fl.run_cycle(one_per_rail())
+    assert all("GLOBAL_HALT_UNKNOWN_FAIL_CLOSED:ANCESTOR_SYMLINK" in d["live_block_reasons"] for d in rep["decisions"])
+    assert all(h.submitted == [] for h in handlers.values())
+    halt = fl.emergency_global_halt("ancestor")
+    assert halt["global_halt_file"] == {"written": False, "code": "GLOBAL_HALT_ANCESTOR_SYMLINK_REFUSED"}
+    assert all(h.flattens == ["ancestor"] for h in handlers.values())
+    assert not (real / "state" / F.GLOBAL_HALT_NAME).exists()
+
+
+# ---- P2-2: simulated gasFees are part of the EVM floor; full uint256 balances are exact
+def test_p2_2_evm_floor_includes_simulated_gas_fees():
+    floor, fees = 10 ** 17, int(GAS_FEES_WEI)
+    relay = FakeRelay(evm_ok_answers(balance_wei=floor + fees - 1))
+    t = evm(env=EVM_ARMED, poster=relay, allow_network=True)
+    b = t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
+    t.simulate(b.bundle_id)
+    r = t.send(b.bundle_id)
+    assert r.code == "GAS_FLOOR_BREACH" and r.detail["gas_floor"]["required_wei"] == str(floor + fees)
+    assert r.detail["gas_floor"]["required_eth"] == "0.101" and "eth_sendBundle" not in relay.methods()
+    no_fees = FakeRelay({**evm_ok_answers(), "eth_callBundle": {"results": [{"txHash": "0x" + "01" * 32, "gasUsed": 1}]}})
+    t2 = evm(env=EVM_ARMED, poster=no_fees, allow_network=True)
+    b2 = t2.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
+    assert t2.simulate(b2.bundle_id).code == "SIMULATION_GAS_FEES_MISSING"
+
+
+def test_p2_2_uint256_hex_balance_is_exact():
+    relay = FakeRelay(evm_ok_answers())
+    relay.answers["eth_getBalance"] = "0x" + "f" * 64
+    t = evm(env=EVM_ARMED, poster=relay, allow_network=True)
+    b = t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
+    t.simulate(b.bundle_id)
+    r = t.send(b.bundle_id)
+    assert r.status == "SENT" and r.detail["gas_floor"]["balance_wei"] == str(2 ** 256 - 1)
+    assert Decimal(r.detail["gas_floor"]["balance_eth"]).scaleb(18, T._EXACT) == Decimal(2 ** 256 - 1)   # exact, no rounding
+    with pytest.raises(T.TransportBlocked):
+        T._amount_from_reply("0x1" + "0" * 64, "too big", allow_hex=True)
+
+
+# ---- P2-4: replies with duplicate keys or deep nesting; sorted canonical payloads; bounded payload depth
+def test_p2_4_reply_and_payload_hardening():
+    with pytest.raises(T.TransportBlocked) as e:
+        T.parse_reply(b'{"result":{"bundleHash":"0x1","bundleHash":"0x2"}}')
+    assert code_of(e) == "DUPLICATE_JSON_KEY"
+    with pytest.raises(T.TransportBlocked) as e:
+        T.parse_reply(b"[" * 100_000 + b"]" * 100_000)
+    assert code_of(e) == "MALFORMED_REPLY"
+    assert T.canonical_json({"b": 1, "a": {"d": 2, "c": 3}}) == b'{"a":{"c":3,"d":2},"b":1}'
+    deep: object = 1
+    for _ in range(T.MAX_JSON_DEPTH + 2):
+        deep = [deep]
+    with pytest.raises(T.TransportBlocked) as e:
+        T.canonical_json(deep)
+    assert code_of(e) == "PAYLOAD_TOO_DEEP"
+    relay = FakeRelay({**evm_ok_answers(),
+                       "eth_sendBundle": lambda req: (200, b'{"jsonrpc":"2.0","id":1,"result":{},"result":{}}')})
+    t = evm(env=EVM_ARMED, poster=relay, allow_network=True)
+    b = t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
+    t.simulate(b.bundle_id)
+    assert (lambda r: (r.status, r.code))(t.send(b.bundle_id)) == ("SEND_UNCONFIRMED", "DUPLICATE_JSON_KEY")
+
+
+# ---- P2-5: secret-looking keys (any spelling) and secret-looking values never reach the journal
+def test_p2_5_journal_redacts_secret_keys_and_values(tmp_path):
+    j = F.FleetJournal(tmp_path / "j.jsonl")
+    secrets_in = {
+        "x-api-key": "k-one-value", "privkey": "k-two-value", "priv_key": "k-three-value", "Private-Key": "k-four-value",
+        "note1": "Bearer abcdefghijklmnopqrstuvwxyz", "note2": "0x" + "ab" * 32, "note3": "sk-" + "a" * 24,
+        "note4": "ghp_" + "b" * 24, "note5": "AKIA" + "C" * 16, "nested": [{"memo": "token is sk-" + "z" * 30}],
+    }
+    j.append("X", secrets_in, "t")
+    text = (tmp_path / "j.jsonl").read_text(encoding="ascii")
+    for leaked in ("k-one-value", "k-two-value", "k-three-value", "k-four-value", "abcdefghijklmnop", "ab" * 32, "a" * 24,
+                   "b" * 24, "C" * 16, "z" * 30):
+        assert leaked not in text, leaked
+    assert F.verify_fleet_journal(tmp_path / "j.jsonl")["ok"]
+
+
+# ---- P2-6: protected records are never evicted; a cancel racing a send is reported and chased
+def test_p2_6_registry_never_evicts_sent_sending_or_cancelled(monkeypatch):
+    monkeypatch.setattr(T, "MAX_TRACKED_BUNDLES", 2)
+    relay = FakeRelay(evm_ok_answers())
+    t = evm(env=EVM_ARMED, poster=relay, allow_network=True)
+    b1 = t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
+    t.simulate(b1.bundle_id)
+    assert t.send(b1.bundle_id).status == "SENT"
+    b2 = t.build_bundle([TX_1559], target_block=101, min_timestamp=0, max_timestamp=60)
+    t.cancel(b2.bundle_id)
+    with pytest.raises(T.TransportBlocked) as e:
+        t.build_bundle([TX_1559], target_block=102, min_timestamp=0, max_timestamp=60)
+    assert code_of(e) == "BUNDLE_REGISTRY_FULL"
+    assert t.bundle_state(b1.bundle_id) == "SENT" and t.bundle_state(b2.bundle_id) == "CANCELLED"
+
+    t2 = evm(env=EVM_ARMED, poster=FakeRelay(evm_ok_answers()), allow_network=True)
+    s1 = t2.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
+    t2.simulate(s1.bundle_id)
+    t2.send(s1.bundle_id)
+    built = t2.build_bundle([TX_1559], target_block=101, min_timestamp=0, max_timestamp=60)
+    t2.build_bundle([TX_1559], target_block=102, min_timestamp=0, max_timestamp=60)      # evicts the BUILT one, never the SENT
+    assert t2.bundle_state(s1.bundle_id) == "SENT" and t2.bundle_state(built.bundle_id) is None
+
+
+def test_p2_6_cancel_during_send_is_reported_and_remote_cancel_chased():
+    holder = {}
+
+    def send_while_cancelled(req):
+        holder["cancel"] = holder["t"].cancel(holder["id"], "racing cancel")       # arrives while the send is on the wire
+        return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"bundleHash": "0x" + "ef" * 32}}).encode()
+
+    relay = FakeRelay({**evm_ok_answers(), "eth_sendBundle": send_while_cancelled})
+    t = evm(env=EVM_ARMED, poster=relay, allow_network=True)
+    b = t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
+    holder.update(t=t, id=b.bundle_id)
+    t.simulate(b.bundle_id)
+    r = t.send(b.bundle_id)
+    assert r.status == "SENT" and r.detail["cancelled_during_send"] is True and r.detail["remote_cancel_needed"] is False
+    assert holder["cancel"].code == "CANCELLED_LOCAL_AND_REMOTE"
+    assert t.bundle_state(b.bundle_id) == "CANCELLED" and relay.methods().count("eth_cancelBundle") == 1
+
+    def cancelling_signer(body):
+        if b'"eth_sendBundle"' in body:
+            t2.cancel(b2.bundle_id, "before wire")
+        return FB_SIG
+
+    relay2 = FakeRelay(evm_ok_answers())
+    t2 = evm(env=EVM_ARMED, poster=relay2, allow_network=True, auth_signer=cancelling_signer)
+    b2 = t2.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
+    t2.simulate(b2.bundle_id)
+    r2 = t2.send(b2.bundle_id)
+    assert (r2.status, r2.code, r2.network_called) == ("CANCELLED", "CANCELLED_BEFORE_WIRE", False)
+    assert "eth_sendBundle" not in relay2.methods() and t2.bundle_state(b2.bundle_id) == "CANCELLED"
+
+
+def test_p2_6_jito_cancel_during_send_reports_no_remote_recall():
+    holder = {}
+
+    def send_while_cancelled(req):
+        holder["t"].cancel(holder["id"])
+        return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": "ab" * 32}).encode()
+
+    relay = FakeRelay({**jito_ok_answers(), "sendBundle": send_while_cancelled})
+    t = jito(env=JITO_ARMED, poster=relay, allow_network=True)
+    b = t.build_bundle([sol_b64(1)], tip_lamports=10_000)
+    holder.update(t=t, id=b.bundle_id)
+    t.simulate(b.bundle_id)
+    r = t.send(b.bundle_id)
+    assert r.status == "SENT" and r.detail["cancelled_during_send"] and r.detail["remote_cancel_unavailable"] is True
+    assert r.detail["remote_cancel_needed"] is False
