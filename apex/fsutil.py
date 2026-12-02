@@ -90,9 +90,8 @@ def _write_replace(path: Path, raw: bytes) -> None:
             pass
 
 
-# Ephemeral lifecycle markers that live loops intentionally clear via Path.unlink() without removing .bak;
-# a missing file for these names means "cleared" and must not be resurrected from a stale .bak.
-_EPHEMERAL_UNLINKED = frozenset({"returning.json", "risk_check.json", "held.json", "shadow_only_trip.json", "exit_band.json"})
+# Sensitive/ephemeral unlinked markers: never write a .bak copy so arming/key flags cannot leak into recovery bundles or resurrect on unlink.
+_NO_BAK_NAMES = frozenset({"ARMED", "ARMED.host", "server_key.json", "HALT", "FLATTEN", "RESUME", "RESTART"})
 
 
 def _is_sticky_risk_trip(p: Path, raw: bytes) -> bool:
@@ -109,25 +108,35 @@ def _is_sticky_risk_trip(p: Path, raw: bytes) -> bool:
 def write_durable(path: Union[str, Path], data, indent: Optional[int] = 1, default=None, backup: bool = True) -> None:
     """Writes data (bytes, str, or anything json.dumps takes) to path so that a power cut leaves either the old file or the new one:
     a temporary name of this write's own, flushed and fsync'd, then replace_retry. Path is replaced FIRST and only once that succeeds is
-    path + '.bak' updated atomically the same way: a failed/blocked replace (e.g. Windows sharing violation) never overwrites or loses the
-    prior known-good .bak. Exception: a tripped risk.json persists to .bak first (OMS L7 BAK_TRIP_STICKY) so a locked replace never drops
-    a live risk trip. Raises OSError as open() does."""
+    path + '.bak' refreshed atomically (best-effort so a .bak lock never raises after p is committed, and a failed p replace never
+    overwrites or loses the prior known-good .bak). Exception: a tripped risk.json persists to .bak first (OMS L7 BAK_TRIP_STICKY),
+    still committing p even if .bak is locked before propagating any .bak error. Sensitive/ephemeral markers (_NO_BAK_NAMES) never
+    write a .bak copy. Raises OSError as open() does."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     raw = _encode(data, indent, default)
     as_json = not isinstance(data, (bytes, bytearray, memoryview, str)) or p.suffix == ".json"
-    want_bak = backup and _good(raw, as_json)
+    want_bak = backup and p.name not in _NO_BAK_NAMES and _good(raw, as_json)
     if want_bak and _is_sticky_risk_trip(p, raw):
-        _write_replace(p.with_name(p.name + BAK), raw)
-        _fsync_dir(p.parent)
+        bak_err: Optional[OSError] = None
+        try:
+            _write_replace(p.with_name(p.name + BAK), raw)
+            _fsync_dir(p.parent)
+        except OSError as exc:
+            bak_err = exc
         _write_replace(p, raw)
         _fsync_dir(p.parent)
+        if bak_err is not None:
+            raise bak_err
         return
     _write_replace(p, raw)
     _fsync_dir(p.parent)
     if want_bak:
-        _write_replace(p.with_name(p.name + BAK), raw)
-        _fsync_dir(p.parent)
+        try:
+            _write_replace(p.with_name(p.name + BAK), raw)
+            _fsync_dir(p.parent)
+        except OSError:
+            pass
 
 
 def _tell_corrupt(p: Path, used_bak: bool, notify: Optional[Callable[[str], object]]) -> None:
@@ -173,18 +182,19 @@ def _read_bytes_retry(p: Path, tries: int = 4, wait_s: float = 0.05) -> bytes:
 
 
 def read_json_safe(path: Union[str, Path], default=None, strict: bool = False, notify: Optional[Callable[[str], object]] = None,
-                   status: Optional[dict] = None):
-    """The JSON in path; a copy of default when neither path nor its .bak exists. Retries brief PermissionError on Windows. A missing or
-    unreadable file falls back to path + '.bak' and tells the owner once. With neither readable: strict raises CorruptFile (for a caller
-    that must not run on a guess), otherwise default. OSError other than a missing file is raised as before. status, when given, gets
-    "source": "main", "bak", "default" (no file or .bak) or "unreadable" (neither file read: the default returned, or CorruptFile)."""
+                   status: Optional[dict] = None, recover_missing: bool = False):
+    """The JSON in path; a copy of default when there is no file (unless recover_missing=True and path + '.bak' exists). Retries brief
+    PermissionError on Windows. A file that cannot be read as JSON (zeros after a power cut, half a document, bad bytes) falls back to
+    path + '.bak' and tells the owner once. With neither readable: strict raises CorruptFile (for a caller that must not run on a guess),
+    otherwise default. OSError other than a missing file is raised as before (including OSError on .bak when recover_missing=True and
+    path is missing). status, when given, gets "source": "main", "bak", "default" (no file) or "unreadable" (neither file read)."""
     p = Path(path)
     st = status if status is not None else {}
     missing = False
     try:
         raw = _read_bytes_retry(p)
     except FileNotFoundError:
-        if p.name in _EPHEMERAL_UNLINKED:
+        if not recover_missing:
             st["source"] = "default"
             return copy.deepcopy(default)
         missing = True
@@ -208,7 +218,8 @@ def read_json_safe(path: Union[str, Path], default=None, strict: bool = False, n
             st["source"] = "default"
             return copy.deepcopy(default)
     except OSError:
-        pass
+        if missing:
+            raise
     else:
         try:
             out = json.loads(bak_raw.decode("utf-8"))

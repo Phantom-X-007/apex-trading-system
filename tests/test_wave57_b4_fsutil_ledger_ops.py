@@ -115,20 +115,19 @@ def test_b4_1_write_durable_permission_error_preserves_prior_good_bak(tmp_path, 
     assert json.loads(bak.read_text(encoding="utf-8")) == {"peak": 100.0, "version": 1}
     assert not list(tmp_path.glob("*.tmp"))
 
-    # Case B: main succeeds, but .bak replace fails with PermissionError -> .bak still retains prior good content
+    # Case B: normal write commits p and does NOT raise when .bak replace fails (best-effort .bak keeps prior good copy)
     def block_bak(src, dst):
         if Path(dst) == bak:
             raise PermissionError(13, "Access is denied")
         return real_replace(src, dst)
 
     monkeypatch.setattr(fsutil.os, "replace", block_bak)
-    with pytest.raises(PermissionError):
-        fsutil.write_durable(p, {"peak": 200.0, "version": 3})
+    fsutil.write_durable(p, {"peak": 200.0, "version": 3})
     assert json.loads(p.read_text(encoding="utf-8")) == {"peak": 200.0, "version": 3}
     assert json.loads(bak.read_text(encoding="utf-8")) == {"peak": 100.0, "version": 1}
     assert not list(tmp_path.glob("*.tmp"))
 
-    # Case C: untripped risk.json write also preserves prior .bak on PermissionError (never drops an existing trip in .bak)
+    # Case C: untripped risk.json write failing on main also preserves existing tripped .bak
     risk = tmp_path / "risk.json"
     risk_bak = tmp_path / "risk.json.bak"
     monkeypatch.setattr(fsutil.os, "replace", real_replace)
@@ -137,6 +136,21 @@ def test_b4_1_write_durable_permission_error_preserves_prior_good_bak(tmp_path, 
     with pytest.raises(PermissionError):
         fsutil.write_durable(risk, {"peak": 500.0, "tripped": ""})
     assert json.loads(risk_bak.read_text(encoding="utf-8"))["tripped"] == "drawdown 10%"
+
+    # Case D: sticky risk trip still durably commits risk.json even when risk.json.bak raises PermissionError (then propagates bak_err)
+    monkeypatch.setattr(fsutil.os, "replace", real_replace)
+    fsutil.write_durable(risk, {"peak": 500.0, "tripped": ""})
+    monkeypatch.setattr(fsutil.os, "replace", lambda s, d: (_ for _ in ()).throw(PermissionError(13, "bak locked")) if Path(d) == risk_bak else real_replace(s, d))
+    with pytest.raises(PermissionError, match="bak locked"):
+        fsutil.write_durable(risk, {"peak": 500.0, "tripped": "daily loss 3.2%"})
+    assert json.loads(risk.read_text(encoding="utf-8"))["tripped"] == "daily loss 3.2%"
+
+    # Case E: sensitive/ephemeral markers NEVER write a .bak file
+    monkeypatch.setattr(fsutil.os, "replace", real_replace)
+    for marker in ("ARMED", "ARMED.host", "server_key.json", "HALT", "FLATTEN", "RESUME", "RESTART"):
+        mp = tmp_path / marker
+        fsutil.write_durable(mp, {"flag": marker} if marker.endswith(".json") else "1")
+        assert mp.exists() and not tmp_path.joinpath(marker + ".bak").exists(), marker
 
 
 # ------------------------------------------------------------------------------------------------ 2. read_json_safe retry & .bak fallback
@@ -173,17 +187,28 @@ def test_b4_2_read_json_safe_retries_permission_error_and_raises_persistent(tmp_
     assert calls["n"] == 4
 
 
-def test_b4_2_read_json_safe_falls_back_to_bak_when_main_file_missing(tmp_path, monkeypatch):
+def test_b4_2_read_json_safe_missing_file_is_opt_in_and_never_swallows_bak_permission_error(tmp_path, monkeypatch):
+    # Default recover_missing=False: unlinked files NEVER resurrect from stale .bak
+    for name in ("testnet_status.json", "leverage_cache.json", "server_key.json", "returning.json"):
+        fp = tmp_path / name
+        fsutil.write_durable(fp, {"ok": True})
+        if not tmp_path.joinpath(name + ".bak").exists():
+            tmp_path.joinpath(name + ".bak").write_text('{"ok": true}', encoding="utf-8")
+        fp.unlink()
+        st: dict = {}
+        assert fsutil.read_json_safe(fp, default={"absent": True}, strict=True, status=st) == {"absent": True}
+        assert st["source"] == "default", name
+
     p = tmp_path / "risk.json"
     bak = tmp_path / "risk.json.bak"
 
-    # Neither file exists -> default silently, even with strict=True
-    st: dict = {}
+    # Neither file exists with recover_missing=True -> default silently, even with strict=True
+    st = {}
     told: list[str] = []
-    assert fsutil.read_json_safe(p, default={"empty": True}, strict=True, notify=told.append, status=st) == {"empty": True}
+    assert fsutil.read_json_safe(p, default={"empty": True}, strict=True, notify=told.append, status=st, recover_missing=True) == {"empty": True}
     assert st["source"] == "default" and told == []
 
-    # Main file missing while .bak exists -> read .bak, set source="bak", notify once (also retrying transient PermissionError on .bak)
+    # Opt-in recover_missing=True: missing main falls back to .bak, retrying transient PermissionError on .bak
     fsutil.write_durable(p, {"tripped": "dd 10%"})
     p.unlink()
     assert not p.exists() and bak.exists()
@@ -201,25 +226,26 @@ def test_b4_2_read_json_safe_falls_back_to_bak_when_main_file_missing(tmp_path, 
 
     monkeypatch.setattr(Path, "read_bytes", flaky_bak)
     st = {}
-    assert fsutil.read_json_safe(p, default={}, notify=told.append, status=st) == {"tripped": "dd 10%"}
+    assert fsutil.read_json_safe(p, default={}, notify=told.append, status=st, recover_missing=True) == {"tripped": "dd 10%"}
     assert st["source"] == "bak" and bak_tries["n"] == 2 and len(told) == 1
 
-    # Main missing and .bak corrupt -> source="unreadable", raises CorruptFile when strict=True
+    # Persistent PermissionError on .bak when main is missing and recover_missing=True MUST re-raise (not silently swallowed)
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda self: (_ for _ in ()).throw(PermissionError(13, "bak denied")) if self == bak else real_read_bytes(self),
+    )
+    with pytest.raises(PermissionError, match="bak denied"):
+        fsutil.read_json_safe(p, default={}, recover_missing=True)
+
+    # Missing main and corrupt .bak with recover_missing=True -> source="unreadable", raises CorruptFile when strict=True
     monkeypatch.setattr(Path, "read_bytes", real_read_bytes)
     bak.write_bytes(b"{broken")
     st = {}
     with pytest.raises(fsutil.CorruptFile):
-        fsutil.read_json_safe(p, default={"d": 1}, strict=True, notify=told.append, status=st)
+        fsutil.read_json_safe(p, default={"d": 1}, strict=True, notify=told.append, status=st, recover_missing=True)
     assert st["source"] == "unreadable"
-    assert fsutil.read_json_safe(p, default={"d": 1}, strict=False, notify=told.append, status=st) == {"d": 1}
-
-    # Intentionally unlinked ephemeral lifecycle flag (e.g. returning.json) MUST NOT resurrect from stale .bak
-    ret = tmp_path / "returning.json"
-    fsutil.write_durable(ret, {"ETH": {"qty": -5.0}})
-    ret.unlink()
-    st_ret: dict = {}
-    assert fsutil.read_json_safe(ret, default={}, strict=True, status=st_ret) == {}
-    assert st_ret["source"] == "default"
+    assert fsutil.read_json_safe(p, default={"d": 1}, strict=False, notify=told.append, status=st, recover_missing=True) == {"d": 1}
 
 
 # ------------------------------------------------------------------------------------------------ 3. write_parquet_atomic fsync
@@ -490,9 +516,11 @@ def test_b4_6c_tsa_time_parses_cms_tstinfo_and_ignores_spoofed_unauthenticated_b
     assert lv.tsa_time(_cms_tsr(digest, real_iso, gen_time_raw=b"20261108100635+0000"), digest) is None
     assert lv.tsa_time(_cms_tsr(digest, real_iso, gen_time_raw=b"20261108100635.Z"), digest) is None
 
-    # Wrong eContentType (id-data instead of id-ct-TSTInfo) or bare non-CMS TSTInfo MUST be rejected
+    # Wrong eContentType (id-data instead of id-ct-TSTInfo), empty 02 00 status INTEGER, or bare non-CMS TSTInfo MUST be rejected
     wrong_oid_tok = _cms_tsr(digest, real_iso, econtent_oid=bytes.fromhex("2a864886f70d010701"))
     assert lv.tsa_time(wrong_oid_tok, digest) is None
+    empty_status_tok = _der(0x30, _der(0x30, b"\x02\x00") + _cms_tsr(digest, real_iso)[2:])
+    assert lv.tsa_time(empty_status_tok, digest) is None
     bare_tok = _der(0x30, _der(0x30, _der(0x02, b"\x00")) + spoof_tst)
     assert lv.tsa_time(bare_tok, digest) is None
 
@@ -566,16 +594,17 @@ def test_b4_6d_fills_problems_rejects_negative_and_inverted_byte_offsets():
 # ------------------------------------------------------------------------------------------------ 7. keepalive.ps1 PID identity check
 def test_b4_7_keepalive_restart_verifies_pid_identity_and_rejects_reused_or_foreign_pid(tmp_path):
     ka = (ROOT / "scripts" / "keepalive.ps1").read_text(encoding="utf-8")
-    assert "function Test-ManagedApexProcess(" in ka
+    assert "function Get-ApexLockState(" in ka and "function Test-ManagedApexProcess(" in ka
     restart_block = ka[ka.index("$restartFlag = "):ka.index("# Paper limits work without keys")]
     assert "Test-ManagedApexProcess $root $python $n $procId $pidFile" in restart_block
     assert restart_block.index("Test-ManagedApexProcess") < restart_block.index("Stop-Process")
+    assert "Get-ApexLockState $root $python $n" in restart_block and "if ($lockState -ne 1)" in restart_block
 
     shell = shutil.which("pwsh") or shutil.which("powershell.exe")
     if not shell or os.name != "nt":
         pytest.skip("Windows PowerShell required for live Test-ManagedApexProcess behavioral check")
 
-    fn_src = ka[ka.index("function Test-ManagedApexProcess("):ka.index("\n# A restart the owner asked for:")]
+    fn_src = ka[ka.index("function Get-ApexLockState("):ka.index("\n# A restart the owner asked for:")]
 
     # Build an isolated fake checkout root with a controllable apex.singleton module
     fake_root = tmp_path / "checkout_a"
@@ -631,15 +660,46 @@ def test_b4_7_keepalive_restart_verifies_pid_identity_and_rejects_reused_or_fore
         os.utime(pid_file, (old_ts, old_ts))
         assert run_check(managed.pid, "stack_testnet") == "False"
 
-        # 5) Process with matching module name running in a DIFFERENT checkout -> MUST return False
+        # 5) Foreign checkout CWD MUST return False directly WITHOUT falling through even if CommandLine mentions fake_root
         foreign = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)", "apex.live.stack_testnet", "--loop"],
+            [sys.executable, "-c", "import time; time.sleep(60)", "apex.live.stack_testnet", str(fake_root)],
             cwd=str(other_root),
         )
         procs.append(foreign)
         time.sleep(0.2)
         pid_file.write_text(f"{foreign.pid}\n", encoding="utf-8")
         assert run_check(foreign.pid, "stack_testnet") == "False"
+
+        # 6) Cross-session RESTART deferral: held singleton lock with failed identity check preserves RESTART flag
+        (fake_root / "state" / "testnet").mkdir(parents=True, exist_ok=True)
+        (fake_root / "state" / "locks").mkdir(parents=True, exist_ok=True)
+        (fake_root / "state" / "hl_core_exec").mkdir(parents=True, exist_ok=True)
+        restart_flag = fake_root / "state" / "testnet" / "RESTART"
+        restart_flag.write_text("owner", encoding="utf-8")
+        (fake_root / "state" / "locks" / "stack_testnet.pid").write_text(f"{unrelated.pid}\n", encoding="utf-8")
+        held_flag.write_text("1", encoding="utf-8")
+        restart_loop = ka[ka.index("$restartFlag = "):ka.index("\n# One machine per account")]
+        ops_path = ROOT / "scripts" / "apex_ops.ps1"
+        ps_cmd = (
+            f"$root = '{fake_root}'\n"
+            f"$python = '{sys.executable}'\n"
+            f"$log = '{fake_root / 'state' / 'testnet' / 'keepalive.log'}'\n"
+            f"function Note($t) {{ Add-Content -Path $log -Value $t }}\n"
+            f". '{ops_path}'\n"
+            f"{fn_src}\n"
+            f"{restart_loop}\n"
+        )
+        r_defer = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", ps_cmd], capture_output=True, text=True, timeout=20)
+        assert r_defer.returncode == 0, r_defer.stdout + r_defer.stderr
+        assert restart_flag.exists(), "RESTART flag must stay when singleton lock is still held in another session"
+        assert unrelated.poll() is None, "unrelated python process must not be killed"
+
+        # When singleton lock is free (exit 1), stale PID is skipped without killing unrelated proc and RESTART is cleared
+        held_flag.unlink()
+        r_clear = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", ps_cmd], capture_output=True, text=True, timeout=20)
+        assert r_clear.returncode == 0, r_clear.stdout + r_clear.stderr
+        assert not restart_flag.exists(), "RESTART flag should clear once all loop locks are free"
+        assert unrelated.poll() is None
     finally:
         for proc in procs:
             proc.terminate()

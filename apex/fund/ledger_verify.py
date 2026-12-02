@@ -687,7 +687,7 @@ def tsa_time(token: bytes, digest: bytes) -> Optional[float]:
     if pki_tag != 0x30:
         return None
     st_tag, st_s, st_e = _tlv(token, pki_s, pki_e)
-    if st_tag != 0x02 or int.from_bytes(token[st_s:st_e], "big") not in (0, 1) or pki_e >= e:
+    if st_tag != 0x02 or st_s >= st_e or int.from_bytes(token[st_s:st_e], "big") not in (0, 1) or pki_e >= e:
         return None
     ci_tag, ci_s, ci_e = _tlv(token, pki_e, e)                  # ContentInfo
     if ci_tag != 0x30:
