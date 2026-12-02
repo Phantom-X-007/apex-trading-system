@@ -279,8 +279,8 @@ def test_playwright_wave54_atelier_desktop_laptop_mobile_csp_and_images(tmp_path
                             }))"""
                         )
                         if route_hash == "#/home":
-                            # Wave 55: the Home hero, the five art bento cards and the rail vault card
-                            assert len(img_report) == 7, f"{vp_name} expected 7 art imgs on Home, got {img_report}"
+                            # Wave 55: the Home hero, the five art bento cards and the rail vault card; Wave 56: + the four quick-action plates
+                            assert len(img_report) == 11, f"{vp_name} expected 11 art imgs on Home, got {img_report}"
                             for bid in BENTO_IDS:
                                 assert page.locator(f'[data-w54-bento-card="{bid}"]').count() == 1
                             assert page.locator(".at-radar-svg").count() == 1
