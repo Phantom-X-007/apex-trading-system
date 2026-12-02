@@ -1043,6 +1043,95 @@ def _live_probe_for(connector: Mapping[str, Any], matrix_id: str) -> Dict[str, A
     return {"present": False, "status": "NO_CONNECTOR_ROW"}
 
 
+def _build_setup_readiness_breakdown(
+    desk_readiness: Mapping[str, Any],
+    global_connector: Mapping[str, Any],
+    mainnet_armed: bool,
+) -> Dict[str, Any]:
+    """Honest pre-account vs owner-account breakdown for Setup N/M & 14-venue readiness (viewer-safe)."""
+    rd = desk_readiness if isinstance(desk_readiness, Mapping) else {}
+    gc = global_connector if isinstance(global_connector, Mapping) else {}
+
+    owner_keys = frozenset({
+        "address", "agent", "launcher", "mode", "agent_approved", "agent_expiry",
+        "funds", "within_cap", "flat_start", "approved", "dry_run", "armed", "foreign_stops",
+    })
+    raw_items = rd.get("items")
+    setup_green = 0
+    setup_total = 0
+    setup_owner_pending = 0
+    setup_eng_passed = 0
+    setup_eng_total = 0
+
+    if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
+        valid = [it for it in raw_items if isinstance(it, Mapping)]
+        setup_total = len(valid)
+        for it in valid:
+            key = str(it.get("key") or "").strip().lower()
+            who = str(it.get("who") or "").strip().lower()
+            ok = it.get("ok") is True
+            is_owner = (who == "owner") or (key in owner_keys)
+            if ok:
+                setup_green += 1
+                if not is_owner or key not in owner_keys:
+                    setup_eng_total += 1
+                    setup_eng_passed += 1
+            elif is_owner:
+                setup_owner_pending += 1
+            else:
+                setup_eng_total += 1
+    else:
+        g = _safe_int(rd.get("green"), 0)
+        t = _safe_int(rd.get("total"), 0)
+        ny = _safe_int(rd.get("need_you"), 0)
+        if t > 0 and 0 <= g <= t:
+            setup_green = g
+            setup_total = t
+            red = t - g
+            setup_owner_pending = min(red, max(0, ny))
+            eng_red = max(0, red - setup_owner_pending)
+            setup_eng_total = max(0, t - setup_owner_pending)
+            setup_eng_passed = max(0, setup_eng_total - eng_red)
+
+    gc_ok = gc.get("present") is True and gc.get("hash_verified") is True and gc.get("status") != "GUARD_BREACH"
+    v_total = max(0, _safe_int(gc.get("active_venues_count"), 0)) if gc_ok else 0
+    v_ready = min(v_total, max(0, _safe_int(gc.get("venues_100pct_engineering_ready"), 0))) if gc_ok else 0
+    v_conn = min(v_total, max(0, _safe_int(gc.get("venues_account_connected"), 0))) if gc_ok else 0
+    v_owner_pending = max(0, v_total - v_conn) if gc_ok else 0
+
+    eng_ok = (setup_eng_total == 0 or setup_eng_passed == setup_eng_total) and (v_total == 0 or v_ready == v_total)
+    has_pending_owner = setup_owner_pending > 0 or v_owner_pending > 0
+    only_owner_left = bool(eng_ok and has_pending_owner and (setup_total > 0 or v_total > 0))
+
+    if setup_total > 0:
+        plain = (
+            f"Setup {setup_green}/{setup_total}: {setup_eng_passed}/{setup_eng_total} engineering checks green; "
+            f"{setup_owner_pending} owner-only setup step(s) pending."
+        )
+    elif v_total > 0:
+        plain = (
+            f"{v_ready}/{v_total} active venues are 100% engineering-ready; "
+            f"{v_owner_pending} await owner account connection."
+        )
+    else:
+        plain = "Mainnet setup checklist and 14-venue connector snapshot not supplied."
+
+    return {
+        "setup_green": setup_green,
+        "setup_total": setup_total,
+        "setup_engineering_passed": setup_eng_passed,
+        "setup_engineering_total": setup_eng_total,
+        "setup_owner_pending": setup_owner_pending,
+        "venues_engineering_ready": v_ready,
+        "venues_engineering_total": v_total,
+        "venues_account_connected": v_conn,
+        "venues_owner_account_pending": v_owner_pending,
+        "mainnet_armed": bool(mainnet_armed),
+        "only_owner_account_actions_remaining": only_owner_left,
+        "plain_english": _scrub_str(plain),
+    }
+
+
 def build_venue_connectivity_payload(
     root: Optional[Path] = None,
     cross_venue_matrix: Optional[Mapping[str, Any]] = None,
@@ -1574,6 +1663,8 @@ def build_venue_connectivity_payload(
         "active_spread_routes": active_spread_routes,
     }
 
+    setup_breakdown = _build_setup_readiness_breakdown(desk_readiness, global_connector, mainnet_armed)
+
     payload: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "at": now_dt.isoformat(timespec="seconds"),
@@ -1582,5 +1673,6 @@ def build_venue_connectivity_payload(
         "summary": summary,
         "constellation_overlay": constellation_overlay,
         "global_14_venue_connector": global_connector,
+        "setup_readiness_breakdown": setup_breakdown,
     }
     return _scrub_value(payload)

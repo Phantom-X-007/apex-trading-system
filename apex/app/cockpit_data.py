@@ -1142,6 +1142,18 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
             if not ok:
                 unmeasured.append(name)
 
+    data_origin_raw = _brief_text(snap.get("data_origin"), 48)
+    data_origin_norm = data_origin_raw.lower() if data_origin_raw else None
+    is_stale_snap = snap.get("is_stale") is True or snap.get("stale") is True
+    stale_feed_v = _finite_float(snap.get("stale_feed_count"))
+    stale_feed_count = max(0, int(stale_feed_v)) if stale_feed_v is not None else 0
+    is_simulated_snap = (
+        snap.get("is_simulated") is True
+        or (data_origin_norm in ("offline_sample", "offline_fixture", "simulated", "sample", "fixture"))
+    )
+    sim_fix_v = _finite_float(snap.get("simulated_fixture_count"))
+    simulated_fixture_count = max(0, int(sim_fix_v)) if sim_fix_v is not None else 0
+
     flags: List[str] = []
     if carry_clamped:
         flags.append("CARRY_CLAMPED_AT_DISPLAY_CEILING")
@@ -1153,6 +1165,10 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
         flags.append("SHARPE_UNVERIFIED_HIGH_SHARPE_IS_A_BUG")
     if sharpe_short_window:
         flags.append("SHARPE_SHORT_WINDOW")
+    if is_stale_snap or stale_feed_count > 0:
+        flags.append("STALE_FEED_SNAPSHOT")
+    if is_simulated_snap:
+        flags.append("SIMULATED_FIXTURE_SOURCE")
 
     # In honest mode an absent gauge earns no bonus and no penalty (it is not silently treated as "perfect").
     use_margin = margin_measured or not honest
@@ -1504,6 +1520,17 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
         "next_action": next_action,
         "book_status": book_status or "LEGACY_SNAPSHOT",
         "data_quality_flags": flags,
+        "telemetry_health": {
+            "data_origin": data_origin_norm or ("offline_sample" if is_simulated_snap else "unknown"),
+            "is_stale": bool(is_stale_snap or stale_feed_count > 0),
+            "stale_feed_count": stale_feed_count,
+            "is_simulated": is_simulated_snap,
+            "simulated_fixture_count": simulated_fixture_count,
+            "quarantined_fixtures_separated": bool(simulated_fixture_count > 0 and not is_simulated_snap),
+            "live_telemetry_verified": bool(
+                not is_stale_snap and stale_feed_count == 0 and not is_simulated_snap and not book_unmeasured
+            ),
+        },
         "metrics": {
             "gross": _m(gross, 2, gross_measured),
             "net": _m(net, 3, net_measured),
