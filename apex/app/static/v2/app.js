@@ -686,7 +686,7 @@ const VIEWER_HIDDEN_TABS = {
 };
 const WORKSPACES = [
   { ws: "home", label: "Home", href: "#/home", icon: "home", q: "Capital & alpha command", group: "FUND PLATFORM", sections: ["home"] },
-  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v23.2 Paper + Live Mainnet Only, 13/13 Rust, 11/11 Fleet, 7 Live Rails, 20/20 Lake & F01–F08 Frontiers", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
+  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v24.0 Atelier Obsidian · Paper + Live Mainnet Only, 13/13 Rust, 11/11 Fleet, 7 Live Rails, 20/20 Lake & F01–F08 Frontiers", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
   { ws: "trading", label: "Trading", href: "#/trade/positions", icon: "trade", q: "Live positions & performance", group: "FUND PLATFORM", sections: ["trade", "terminal", "markets", "coin"],
     primary: [["#/trade/positions", "Positions", "trade", "positions"], ["#/trade/performance", "Performance", "trade", "performance"], ["#/terminal", "Pro terminal", "terminal", null, true], ["#/markets/moving", "Markets", "markets", "moving", true]],
     lab: [["#/trade/closed", "Closed trades", "trade", "closed"], ["#/trade/models", "Model books", "trade", "models"], ["#/markets/arb", "Venue arbitrage", "markets", "arb"], ["#/markets/options", "Options", "markets", "options"], ["#/markets/outcomes", "Outcome markets", "markets", "outcomes"], ["#/markets/memes", "Memes", "markets", "memes"]] },
@@ -708,6 +708,10 @@ function drawChrome(R) {
     : (w.sections.includes(R.sec) && !visWorkspaces.some((o) => o.activeTab && o.sections.includes(R.sec) && R.tab === o.activeTab))) || visWorkspaces[0];
   const S = fosStudio();
   if (S) drawEditionNav(S, R);                              // Wave 39-C: the edition's own focused rail, switcher and phone tab bar
+  const atNav = $("#at-pill-nav");
+  if (atNav && typeof window !== "undefined" && window.ApexAtelier && typeof window.ApexAtelier.renderTopPillNavHtml === "function") {
+    setHtml(atNav, window.ApexAtelier.renderTopPillNavHtml(R, { viewer: VIEWER, edition: UI.edition }));
+  }
   let lastGroup = "";
   if (!S) setHtml($("#rail-links"), visWorkspaces.map((w) => {
     const proCls = w.proOnly ? " pro-only" : "";
@@ -1497,7 +1501,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v23.2.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v24.0.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -1533,10 +1537,12 @@ PAGES.home = {
     const upgradeDeck = homeUpgradeDeckHtml({ homeLens: UI.fosHomeLens });
     const lensBar = homeLensHtml(R && R.tab ? R : { sec: "home", tab: VIEWER ? "overview" : "launch" });
     const homeExplainer = pageExplainerHtml("home");
+    const atelierHome = atelierHomeHtml();
     if (!VIEWER && R && R.tab === "launch") {
-      return homeExplainer + lensBar + upgradeDeck + `<div id="fv-home-launch-hub" class="fv-panel-host" data-v29-launch-hub="1"></div>`;
+      return atelierHome + homeExplainer + lensBar + upgradeDeck + `<div id="fv-home-launch-hub" class="fv-panel-host" data-v29-launch-hub="1"></div>`;
     }
-    return homeExplainer
+    return atelierHome
+      + homeExplainer
       + acctSnap
       + lensBar
       + upgradeDeck
@@ -1837,7 +1843,7 @@ PAGES.strategies = {
   render(R) {
     if (UI.edition === "terminal") return licensedPageHtml(R, "research");   // Wave 39-C IP firewall: read-only market intelligence only
     const exp = pageExplainerHtml("strategies");
-    if (!R.tab || R.tab === "stacks") return exp + stacksHtml();
+    if (!R.tab || R.tab === "stacks") return atelierRibbonHtml("strategies") + exp + stacksHtml();
     if (R.tab === "arsenal") return exp + arsenalHtml();
     if (R.tab === "predictions") return exp + predictionsHtml();
     if (R.tab === "studio") return exp + simStudioHtml();
@@ -2316,6 +2322,27 @@ function wave51ReadinessHtml() {
   return window.ApexIntelWorkbench.renderWave51ReadinessSummaryHtml(o, { edition: UI.edition });
 }
 
+function atelierOpts() {
+  const mn = D("/api/mainnet") || {}, dk = D("/api/desk") || {};
+  const mainnetArmed = Object.prototype.hasOwnProperty.call(mn, "armed") ? Boolean(mn.armed) : Boolean(dk && dk.mainnet_armed);
+  return { viewer: VIEWER, edition: UI.edition, mainnetArmed };
+}
+
+function atelierHomeHtml() {
+  if (isLicensed() || UI.edition === "terminal") return "";
+  if (typeof window === "undefined" || !window.ApexAtelier) return "";
+  const o = D("/api/overview") || {}, opts = atelierOpts();
+  const hero = typeof window.ApexAtelier.renderHeroHtml === "function" ? window.ApexAtelier.renderHeroHtml(o, opts) : "";
+  const bento = typeof window.ApexAtelier.renderBentoDeckHtml === "function" ? window.ApexAtelier.renderBentoDeckHtml(o, opts) : "";
+  return hero + bento;
+}
+
+function atelierRibbonHtml(ctxKey) {
+  if (isLicensed() || UI.edition === "terminal") return "";
+  if (typeof window === "undefined" || !window.ApexAtelier || typeof window.ApexAtelier.renderAtelierRibbonHtml !== "function") return "";
+  return window.ApexAtelier.renderAtelierRibbonHtml(ctxKey, D("/api/overview") || {}, atelierOpts());
+}
+
 function pageExplainerHtml(workspaceKey) {
   if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderPageExplainerHtml !== "function") return "";
   const mn = D("/api/mainnet") || {};
@@ -2611,7 +2638,7 @@ PAGES.treasury = {
     : [["/api/overview"], ["/api/portfolio"], ["/api/mainnet"], ["/api/runners"], ["/api/apex2"], ["/api/desk"]]),
   render(R) {
     const exp = pageExplainerHtml("capital");
-    if (R.tab === "golive") return exp + preAccountDualMeterHtml() + goliveHtml();
+    if (R.tab === "golive") return atelierRibbonHtml("golive") + exp + preAccountDualMeterHtml() + goliveHtml();
     if (R.tab === "portfolio") return exp + portfolioHtml();
     if (R.tab === "desk") return exp + intafacedDeskHtml();
     if (R.tab === "licensing") return exp + licensingHtml();
@@ -5711,7 +5738,7 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–53 v23.2.0 Live All-Desks Tracking, Paper + Live Mainnet Only, 7 Live Rails, 20/20 Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–54 v24.0.0 Atelier Obsidian Liquid-Glass, Paper + Live Mainnet Only, 7 Live Rails, 20/20 Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
   out.push({ mnemonic: "FRONTIERS", label: "F01–F08 Causal Frontiers & Real-Lake Certification Truth Table", hint: "FRONTIERS · F01–F08", go: "#/risk/limits", focusSel: '[data-v23-frontiers-truth="1"]' });
   out.push({ mnemonic: "LIVERAILS", label: "7-Venue Live-Rail Readiness Matrix (74/74 Active -> 7 Disarmed Rails · 31 Retired Locked)", hint: "LIVERAILS · 7 RAILS", go: "#/strategies/stacks", focusSel: '[data-v23-1-live-rail-matrix="1"]' });
   out.push({ mnemonic: "LAKE20", label: "20/20 Data Lake 100% Utilization Suite (Wave 50-5 · 9 Causal Pillar Books)", hint: "LAKE20 · 20/20", go: "#/home/neural", focusSel: '[data-v23-1-lake-20="1"]' });
@@ -6159,6 +6186,7 @@ function render() {
   mountCharts();
   refreshTermWatchlist();
   mountWowWidgets(R);
+  if (typeof window !== "undefined" && window.ApexAtelier && typeof window.ApexAtelier.wire === "function") window.ApexAtelier.wire(view);
   if (UI.pendingFocusSel) {
     const sel = UI.pendingFocusSel;
     UI.pendingFocusSel = null;

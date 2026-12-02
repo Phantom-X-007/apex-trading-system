@@ -161,7 +161,7 @@ def test_no_order_or_money_moving_path():
     "index.html", "chart.js", "depth.js", "app.js", "app.css", "live.js", "live.css", "terminal.css",
     "wow_skin.css", "ticker_tape.js", "pro_widgets.js", "cockpit_viz.js", "sim_studio.js", "war_room_viz.js",
     "admin_console.js", "arsenal_viz.js", "venue_hub.js", "predictions_viz.js", "intel_workbench.js",
-    "alert_triage.js", "edition_studio.js", "frontier_os.css",
+    "alert_triage.js", "edition_studio.js", "frontier_os.css", "atelier_gallery.js", "atelier_os.css",
 ])
 def test_nothing_is_loaded_from_another_host(name):
     text = (V2 / name).read_text(encoding="utf-8")
@@ -178,7 +178,8 @@ def test_nothing_is_loaded_from_another_host(name):
             "/v2/chart.js", "/v2/depth.js", "/v2/ticker_tape.js", "/v2/pro_widgets.js",
             "/v2/cockpit_viz.js", "/v2/sim_studio.js", "/v2/war_room_viz.js", "/v2/admin_console.js",
             "/v2/arsenal_viz.js", "/v2/venue_hub.js", "/v2/predictions_viz.js", "/v2/frontier_viz.js",
-            "/v2/intel_workbench.js", "/v2/alert_triage.js", "/v2/edition_studio.js", "/v2/app.js", "/v2/live.js",
+            "/v2/intel_workbench.js", "/v2/alert_triage.js", "/v2/edition_studio.js", "/v2/atelier_gallery.js",
+            "/v2/app.js", "/v2/live.js",
         ]
         assert "<script>" not in text                                          # the server's policy allows no inline script
 

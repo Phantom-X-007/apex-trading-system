@@ -530,7 +530,7 @@ console.log(JSON.stringify({
     )
     out = json.loads(proc.stdout)
 
-    assert out["version"] == "23.2.0"
+    assert out["version"] == "24.0.0"
     assert out["hasExport"] is True
 
     od = out["ownerDisarmed"]
@@ -538,7 +538,7 @@ console.log(JSON.stringify({
     assert 'data-v21-13-live-money-matrix="1"' in od
     assert 'data-live-tracking-panel="1"' in od
     # Live command banner badges & telemetry strip
-    assert "v23.2.0" in od
+    assert "v24.0.0" in od
     assert "13/13 Native Rust Kernels" in od
     assert "6/6 Public Recorders LIVE" in od
     assert "Upbit Kimchi +142.5 bp" in od
@@ -994,11 +994,11 @@ def test_playwright_desktop_and_mobile_zero_overflow_and_zero_console_errors():
 
 # ------------------------------------------------------------------ 4. Version, SW, CSP 'self', JS syntax & Security Audit
 def test_v21_13_version_sw_csp_self_js_syntax_and_security_audit():
-    assert V.VERSION == "23.2.0"
-    assert V.SHELL == "apex-shell-v23-2"
+    assert V.VERSION == "24.0.0"
+    assert V.SHELL == "apex-shell-v24-0"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "23.2.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "23.2.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "24.0.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "24.0.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):
         text = path.read_text(encoding="utf-8")

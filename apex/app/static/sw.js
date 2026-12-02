@@ -14,7 +14,7 @@
    Never kept (2026-11-18 review, hardened 2026-11-22 M-02): /reports/ pages, tokenized (?t=) navigations, and authenticated HTML carrying
    <meta name="apex-token"> are never stored in Cache Storage (offline: the "can't reach the PC" page). A 401 or 403 from the PC (a link
    that was revoked) deletes any kept entry ignoring query parameters so no ?t= variant survives. */
-const SHELL = "apex-shell-v23-2";
+const SHELL = "apex-shell-v24-0";
 const PAGE_WAIT_MS = 6000;               // a PC that has not answered by then is treated as unreachable for this open
 const PAGE_WAIT_UPDATED_MS = 30000;      // ... unless the app was just updated: then the PC's page is worth the wait
 const UPDATE_WINDOW_MS = 10 * 60 * 1000;
@@ -26,12 +26,14 @@ let updatedAt = 0;                       // when this worker took over or saw th
 // answer 200 for is skipped and still arrives on the next online visit. An offline request for /v2/<file>?v=<mtime> with no exact kept copy
 // falls back to the plain-path copy below. The list is the same 20 stems the code check in the fetch handler already treats as the app's code.
 const V2_PRECACHE = [
-  "/v2/admin_console.js", "/v2/alert_triage.js", "/v2/arsenal_viz.js", "/v2/chart.js", "/v2/cockpit_viz.js", "/v2/depth.js",
-  "/v2/edition_studio.js", "/v2/frontier_os.css", "/v2/frontier_viz.js", "/v2/intel_workbench.js", "/v2/live.css", "/v2/live.js",
-  "/v2/predictions_viz.js", "/v2/pro_widgets.js", "/v2/sim_studio.js", "/v2/terminal.css", "/v2/ticker_tape.js", "/v2/venue_hub.js",
-  "/v2/war_room_viz.js", "/v2/wow_skin.css",
+  "/v2/admin_console.js", "/v2/alert_triage.js", "/v2/arsenal_viz.js", "/v2/atelier_gallery.js", "/v2/atelier_os.css",
+  "/v2/chart.js", "/v2/cockpit_viz.js", "/v2/depth.js", "/v2/edition_studio.js", "/v2/frontier_os.css", "/v2/frontier_viz.js",
+  "/v2/intel_workbench.js", "/v2/live.css", "/v2/live.js", "/v2/predictions_viz.js", "/v2/pro_widgets.js", "/v2/sim_studio.js",
+  "/v2/terminal.css", "/v2/ticker_tape.js", "/v2/venue_hub.js", "/v2/war_room_viz.js", "/v2/wow_skin.css",
+  "/static/art/hero-command-obsidian.png", "/static/art/card-top-profit-vault.png", "/static/art/card-mev-flashloan-reactor.png",
+  "/static/art/card-global-venues-orbit.png", "/static/art/card-gold-mt5-monolith.png", "/static/art/card-neural-radar-terrain.png",
 ];
-const precacheable = (p) => typeof p === "string" && /^\/v2\/[a-z0-9_]+\.(js|css)$/.test(p);       // a plain static path: no query, no folder, no /api/
+const precacheable = (p) => typeof p === "string" && (/^\/v2\/[a-z0-9_]+\.(js|css)$/.test(p) || /^\/static\/art\/[a-z0-9-]+\.png$/.test(p));       // a plain static path: no query, no /api/
 async function precacheShell() {
   try {
     const cache = await caches.open(SHELL);
@@ -120,7 +122,7 @@ self.addEventListener("fetch", (e) => {
     return;
   }
   if (url.pathname.startsWith("/static/") || url.pathname.startsWith("/v2/")) {
-    const code = (/^\/static\/app\.(js|css)$/.test(url.pathname) || /^\/v2\/(app|live|chart|depth|terminal|wow_skin|ticker_tape|pro_widgets|cockpit_viz|sim_studio|war_room_viz|admin_console|arsenal_viz|venue_hub|predictions_viz|frontier_viz|intel_workbench|alert_triage|edition_studio|frontier_os)\.(js|css)$/.test(url.pathname)) && !url.searchParams.has("v");
+    const code = (/^\/static\/app\.(js|css)$/.test(url.pathname) || /^\/v2\/(app|live|chart|depth|terminal|wow_skin|ticker_tape|pro_widgets|cockpit_viz|sim_studio|war_room_viz|admin_console|arsenal_viz|atelier_gallery|atelier_os|venue_hub|predictions_viz|frontier_viz|intel_workbench|alert_triage|edition_studio|frontier_os)\.(js|css)$/.test(url.pathname)) && !url.searchParams.has("v");
     e.respondWith((async () => {
       const cache = await caches.open(SHELL);
       if (code) {                                                  // the app's own code at an address that can change: the PC first
