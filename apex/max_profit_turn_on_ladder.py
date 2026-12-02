@@ -96,6 +96,193 @@ UNFINISHED_LEDGER_VERDICTS: dict[str, str] = {
     "UNINITIALIZED_NO_TELEMETRY_YET": "Start its telemetry job so it reports anything at all.",
 }
 
+# Wave 49 Capstone (v23.0.0): docs/APEX_COMPLETE_TRADE_PLAN.md Rungs 0-4, Profit Waterfall Priorities 1-4,
+# and 11/11 Zero-Cap Bot Fleet gas-floor & Rust N-API kernel mapping (exact Decimal strings, zero floats).
+ZERO_CAP_FLEET_11_SPEC: tuple[dict[str, Any], ...] = (
+    {"bot_id": "mev_bot", "rung": "RUNG_0", "vps_profile": "tokyo-mev", "region": "ap-northeast-1",
+     "chain": "hyperevm", "gas_symbol": "HYPE", "gas_floor_native": Decimal("0.50"), "gas_target_native": Decimal("1.00"),
+     "napi_group": "core_13", "rollout_stage": S1},
+    {"bot_id": "hypercore_evm_arb", "rung": "RUNG_0", "vps_profile": "tokyo-mev", "region": "ap-northeast-1",
+     "chain": "hyperevm", "gas_symbol": "HYPE", "gas_floor_native": Decimal("0.50"), "gas_target_native": Decimal("1.00"),
+     "napi_group": "fleet_kernels_1", "rollout_stage": S1},
+    {"bot_id": "pga_gas_optimizer", "rung": "RUNG_0", "vps_profile": "tokyo-mev", "region": "ap-northeast-1",
+     "chain": "hyperevm", "gas_symbol": "HYPE", "gas_floor_native": Decimal("0.50"), "gas_target_native": Decimal("1.00"),
+     "napi_group": "fleet_kernels_1", "rollout_stage": S1},
+    {"bot_id": "sui_mev_bot", "rung": "RUNG_1", "vps_profile": "tokyo-sui", "region": "ap-northeast-1",
+     "chain": "sui", "gas_symbol": "SUI", "gas_floor_native": Decimal("2.00"), "gas_target_native": Decimal("4.00"),
+     "napi_group": "core_13", "rollout_stage": S3},
+    {"bot_id": "keepers_evm", "rung": "RUNG_1", "vps_profile": "tokyo-mev", "region": "ap-northeast-1",
+     "chain": "evm", "gas_symbol": "ETH", "gas_floor_native": Decimal("0.05"), "gas_target_native": Decimal("0.10"),
+     "napi_group": "fleet_kernels_1", "rollout_stage": S3},
+    {"bot_id": "univ4_fluid_bot", "rung": "RUNG_1", "vps_profile": "tokyo-mev", "region": "ap-northeast-1",
+     "chain": "evm", "gas_symbol": "ETH", "gas_floor_native": Decimal("0.05"), "gas_target_native": Decimal("0.10"),
+     "napi_group": "core_13", "rollout_stage": S3},
+    {"bot_id": "oracle_rebase_bot", "rung": "RUNG_1", "vps_profile": "tokyo-mev", "region": "ap-northeast-1",
+     "chain": "evm", "gas_symbol": "ETH", "gas_floor_native": Decimal("0.05"), "gas_target_native": Decimal("0.10"),
+     "napi_group": "fleet_kernels_1", "rollout_stage": S3},
+    {"bot_id": "stablecoin_depeg_bot", "rung": "RUNG_1", "vps_profile": "tokyo-mev", "region": "ap-northeast-1",
+     "chain": "evm", "gas_symbol": "ETH", "gas_floor_native": Decimal("0.05"), "gas_target_native": Decimal("0.10"),
+     "napi_group": "core_13", "rollout_stage": S3},
+    {"bot_id": "evm_hidden_edges_bot", "rung": "RUNG_1", "vps_profile": "tokyo-mev", "region": "ap-northeast-1",
+     "chain": "evm", "gas_symbol": "ETH", "gas_floor_native": Decimal("0.05"), "gas_target_native": Decimal("0.10"),
+     "napi_group": "fleet_kernels_1", "rollout_stage": S3},
+    {"bot_id": "sol_jito_bot", "rung": "RUNG_3", "vps_profile": "eu-solana-meme", "region": "eu-central-1",
+     "chain": "solana", "gas_symbol": "SOL", "gas_floor_native": Decimal("0.50"), "gas_target_native": Decimal("1.00"),
+     "napi_group": "core_13", "rollout_stage": S2},
+    {"bot_id": "meme_jito_bot", "rung": "RUNG_3", "vps_profile": "eu-solana-meme", "region": "eu-central-1",
+     "chain": "solana", "gas_symbol": "SOL", "gas_floor_native": Decimal("0.50"), "gas_target_native": Decimal("1.00"),
+     "napi_group": "core_13", "rollout_stage": S2},
+)
+ZERO_CAP_BOT_RUNG_BY_ID: dict[str, dict[str, Any]] = {b["bot_id"]: b for b in ZERO_CAP_FLEET_11_SPEC}
+
+TRADE_PLAN_RUNGS_SPEC: tuple[dict[str, Any], ...] = (
+    {
+        "rung_id": "RUNG_0", "rung_index": 0, "title": "Rung 0 — $0 Collateral HyperEVM Foundation (Tokyo VPS)",
+        "collateral_min_usd": Decimal("0.00"), "collateral_max_usd": Decimal("0.00"), "collateral_kind": "GAS_ONLY",
+        "primary_region": "Tokyo (ap-northeast-1, profile tokyo-mev)",
+        "bots_and_sleeves": ("mev_bot", "hypercore_evm_arb", "pga_gas_optimizer"),
+        "linked_stages": (S1,),
+        "entry_gate": "verify_launch_lock.mjs 18/18 PASS, HTTPS-only RPC audit, HYPE >= 0.50 gas floor (target 1.00), shadow parity green.",
+        "risk_cap": "Atomic tx revert only (gas-only exposure); rolling revert gas breaker; never run v2.5 and v3 on the same nonce.",
+    },
+    {
+        "rung_id": "RUNG_1", "rung_index": 1, "title": "Rung 1 — Multi-Chain Zero-Collateral Fleet (Tokyo VPS)",
+        "collateral_min_usd": Decimal("0.00"), "collateral_max_usd": Decimal("0.00"), "collateral_kind": "GAS_ONLY",
+        "primary_region": "Tokyo (ap-northeast-1, profiles tokyo-sui, tokyo-mev)",
+        "bots_and_sleeves": ("sui_mev_bot", "keepers_evm", "univ4_fluid_bot", "oracle_rebase_bot", "stablecoin_depeg_bot", "evm_hidden_edges_bot"),
+        "linked_stages": (S3,),
+        "entry_gate": "11/11 bot soak report green, SUI >= 2.00 & ETH >= 0.05 gas floors, per-bot allowLive opt-in.",
+        "risk_cap": "Atomic revert / zero principal at risk; isolated crash-loop quarantine (5 crashes in 5m).",
+    },
+    {
+        "rung_id": "RUNG_2", "rung_index": 2, "title": "Rung 2 — Funded Hyperliquid Mainnet Pilot ($5k-$10k -> $30k, Tokyo VPS)",
+        "collateral_min_usd": Decimal("5000.00"), "collateral_max_usd": Decimal("30000.00"), "collateral_kind": "FUNDED_PILOT",
+        "primary_region": "Tokyo (ap-northeast-1, profile tokyo-hl-core)",
+        "bots_and_sleeves": ("stack_core (trend_vt, frama_regime, fast_hull, asia_breakout)", "carry_sameday", "weekend_fade Step-1 (25% cap)"),
+        "linked_stages": (S4, S5, S6),
+        "entry_gate": "19/21 signed OMS switches ON, DR1-DR9 drills passed, HL_MAINNET_* in external mode-600 env file, owner arming.",
+        "risk_cap": "Pilot cap $5,000-$30,000 (hard ceiling $250,000), max_day 3.00%, max_dd 10.00%, gross lev <= 2.00x, single coin <= 5.00%.",
+    },
+    {
+        "rung_id": "RUNG_3", "rung_index": 3, "title": "Rung 3 — EU / US Solana Speed Stack (Shadow -> Gated Small Pilot)",
+        "collateral_min_usd": Decimal("0.00"), "collateral_max_usd": Decimal("5000.00"), "collateral_kind": "SURPLUS_FUNDED_SHADOW_FIRST",
+        "primary_region": "Frankfurt / Amsterdam / New York (eu-central-1, profile eu-solana-meme)",
+        "bots_and_sleeves": ("sol_jito_bot", "meme_jito_bot (M1-M4, M7-M9 shadow-gated)"),
+        "linked_stages": (S2,),
+        "entry_gate": "Shadow proof + Rust apex-napi 13-kernel parity green + eval_meme_shield_bitmask & eval_jito_ev_lamports + SOL >= 0.50.",
+        "risk_cap": "Strict per-bundle net EV > 0 lamports; Meme Shield 10-bit hard refusal; meme_jito_bot stays shadow-only until owner unlock.",
+    },
+    {
+        "rung_id": "RUNG_4", "rung_index": 4, "title": "Rung 4 — Multi-Venue Institutional Expansion ($30k+ Funded)",
+        "collateral_min_usd": Decimal("30000.00"), "collateral_max_usd": Decimal("250000.00"), "collateral_kind": "INSTITUTIONAL_MULTI_VENUE",
+        "primary_region": "Multi-Region (Tokyo + EU/US + Commercial TLS Edge)",
+        "bots_and_sleeves": ("carry_exec", "M5/M10 (post-shadow)", "Options O2/O4 + Deribit vol_premium", "R1-R3 box financing", "Weather/Physical I2", "MT5 DEMO_ONLY"),
+        "linked_stages": (S7, S8),
+        "entry_gate": "10-pillar DSR/PBO/purged walk-forward certification (benchmark_certifier.py), real-data evidence seal, explicit owner promotion.",
+        "risk_cap": "Portfolio max_dd 10.00%, cross-venue reconciliation, Drift PERMANENTLY_BLOCKED, MT5 DEMO_ONLY, three-plane Intafaced isolation.",
+    },
+)
+
+GAS_FLOOR_WATERFALL_TARGETS: tuple[dict[str, Any], ...] = (
+    {"chain": "hyperevm", "symbol": "HYPE", "floor_native": Decimal("0.50"), "target_2x_native": Decimal("1.00"), "bots": ("mev_bot", "hypercore_evm_arb", "pga_gas_optimizer")},
+    {"chain": "sui", "symbol": "SUI", "floor_native": Decimal("2.00"), "target_2x_native": Decimal("4.00"), "bots": ("sui_mev_bot",)},
+    {"chain": "evm", "symbol": "ETH", "floor_native": Decimal("0.05"), "target_2x_native": Decimal("0.10"), "bots": ("keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot", "oracle_rebase_bot", "stablecoin_depeg_bot")},
+    {"chain": "solana", "symbol": "SOL", "floor_native": Decimal("0.50"), "target_2x_native": Decimal("1.00"), "bots": ("sol_jito_bot", "meme_jito_bot")},
+)
+
+PROFIT_WATERFALL_SPEC: tuple[dict[str, Any], ...] = (
+    {"priority": 1, "id": "GAS_RESERVE_AUTO_TOP_UP", "label": "Gas Reserve Auto-Top-Up (Target 2.00x Watchdog Floor)",
+     "allocation_pct": None, "rule": "First claim on Rung 0/1 atomic surplus: refill HYPE >= 1.00, SUI >= 4.00, ETH >= 0.10, SOL >= 1.00 before net distribution."},
+    {"priority": 2, "id": "VPS_RPC_TAX_ESCROW", "label": "VPS Infrastructure, Private HTTPS RPC & Tax Escrow",
+     "allocation_pct": Decimal("25.00"), "rule": "25.00% of net post-gas surplus funds dedicated Tokyo + EU VPS compute, private HTTPS RPCs, and tax escrow."},
+    {"priority": 3, "id": "RUNG_2_HL_MAINNET_PILOT", "label": "Rung 2 Hyperliquid Mainnet Pilot Capitalization",
+     "allocation_pct": Decimal("50.00"), "rule": "50.00% of net post-gas surplus seeds $5,000 -> $10,000 -> $30,000 HL pilot (requires DR1-DR9 + 14d clean pilot)."},
+    {"priority": 4, "id": "RUNG_3_4_AND_COLD_TREASURY", "label": "Rung 3/4 Multi-Venue Margin & Cold-Storage Treasury",
+     "allocation_pct": Decimal("25.00"), "rule": "25.00% of net post-gas surplus unlocks Rung 3/4 only after Rung 2 is funded & audited; excess swept to owner cold storage."},
+)
+
+
+def _build_trade_plan_and_waterfall(fleet_bots: Sequence[Mapping[str, Any]], *, disarmed: bool) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+    """Build exact-Decimal Rungs 0-4, Profit Waterfall Priorities 1-4, and 11/11 fleet coverage (zero floats)."""
+    manifest_by_id = {str(b.get("bot_id") or ""): b for b in fleet_bots if isinstance(b, Mapping) and b.get("bot_id")}
+    rungs_out: list[dict[str, Any]] = []
+    for rg in TRADE_PLAN_RUNGS_SPEC:
+        rungs_out.append({
+            "rung_id": rg["rung_id"],
+            "rung_index": rg["rung_index"],
+            "title": rg["title"],
+            "collateral_min_usd": _dstr(rg["collateral_min_usd"], 2),
+            "collateral_max_usd": _dstr(rg["collateral_max_usd"], 2),
+            "collateral_kind": rg["collateral_kind"],
+            "primary_region": rg["primary_region"],
+            "bots_and_sleeves": list(rg["bots_and_sleeves"]),
+            "linked_stages": list(rg["linked_stages"]),
+            "entry_gate": rg["entry_gate"],
+            "risk_cap": rg["risk_cap"],
+            "status": "READY_FIRST_DISARMED" if (rg["rung_index"] == 0 and disarmed) else ("DISARMED_LOCKED" if disarmed else "CHECK_LIVE_LEDGER"),
+        })
+
+    surplus_pct_total = sum((p["allocation_pct"] for p in PROFIT_WATERFALL_SPEC if p["allocation_pct"] is not None), Decimal("0"))
+    waterfall_out = {
+        "source_doc": "docs/APEX_COMPLETE_TRADE_PLAN.md",
+        "accounting_mode": "EXACT_DECIMAL_ZERO_FLOAT",
+        "realized_net_surplus_usd": "0.00" if disarmed else None,
+        "net_surplus_allocation_sum_pct": _dstr(surplus_pct_total, 2),
+        "priorities": [
+            {
+                "priority": p["priority"],
+                "id": p["id"],
+                "label": p["label"],
+                "allocation_pct": _dstr(p["allocation_pct"], 2) if p["allocation_pct"] is not None else None,
+                "rule": p["rule"],
+            }
+            for p in PROFIT_WATERFALL_SPEC
+        ],
+        "gas_floor_targets": [
+            {
+                "chain": g["chain"],
+                "symbol": g["symbol"],
+                "floor_native": _dstr(g["floor_native"], 2),
+                "target_2x_native": _dstr(g["target_2x_native"], 2),
+                "bots": list(g["bots"]),
+            }
+            for g in GAS_FLOOR_WATERFALL_TARGETS
+        ],
+        "saas_mrr_plane_isolated": True,
+    }
+
+    fleet_rows: list[dict[str, Any]] = []
+    matched = 0
+    for spec in ZERO_CAP_FLEET_11_SPEC:
+        bid = spec["bot_id"]
+        mb = manifest_by_id.get(bid)
+        in_manifest = mb is not None
+        if in_manifest:
+            matched += 1
+        fleet_rows.append({
+            "bot_id": bid,
+            "rung": spec["rung"],
+            "vps_profile": spec["vps_profile"],
+            "region": spec["region"],
+            "chain": spec["chain"],
+            "gas_symbol": spec["gas_symbol"],
+            "gas_floor_native": _dstr(spec["gas_floor_native"], 2),
+            "gas_target_native": _dstr(spec["gas_target_native"], 2),
+            "napi_group": spec["napi_group"],
+            "rollout_stage": spec["rollout_stage"],
+            "present_in_manifest": in_manifest,
+            "default_armed_all_zero": bool(mb.get("default_armed_all_zero", True)) if in_manifest else True,
+        })
+    fleet_summary = {
+        "total_bots": len(ZERO_CAP_FLEET_11_SPEC),
+        "manifest_bots_matched": matched,
+        "core_13_napi_bots": sum(1 for b in ZERO_CAP_FLEET_11_SPEC if b["napi_group"] == "core_13"),
+        "fleet_kernels_1_napi_bots": sum(1 for b in ZERO_CAP_FLEET_11_SPEC if b["napi_group"] == "fleet_kernels_1"),
+        "all_disarmed_default": all(r["default_armed_all_zero"] for r in fleet_rows),
+        "bots": fleet_rows,
+    }
+    return rungs_out, waterfall_out, fleet_summary
+
 
 # ------------------------------------------------------------------------------------------------ small strict helpers
 def _dec(v: Any) -> Optional[Decimal]:
@@ -310,6 +497,7 @@ def build_turn_on_ladder(manifest: Mapping[str, Any], cherry: Optional[Mapping[s
             if n is not None and n > 0:
                 unmeasured.append({"verdict": v, "rows": format(n, "f"), "plain": _words(v, 60), "to_finish": how})
     failing = [s for s in strategies if isinstance(s, Mapping) and s.get("verdict") not in POSITIVE_OOS_VERDICTS]
+    rungs_out, waterfall_out, fleet_11 = _build_trade_plan_and_waterfall(fleet.get("bots") or [], disarmed=disarmed)
     return {
         "schema": SCHEMA, "execution_mode": EXECUTION_MODE, "paper_shadow_only": PAPER_SHADOW_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE,
         "available": True, "owner_rule": "Zero-collateral engines first (gas only); each capital stage turns on only once the stages "
@@ -320,7 +508,11 @@ def build_turn_on_ladder(manifest: Mapping[str, Any], cherry: Optional[Mapping[s
                                       "A live path is armed: read the realized profit from the live ledger, not from this ladder."),
         "current_stage": next((st["stage_id"] for st in stages if st["state"] != "LIVE"), None),
         "stages": stages,
+        "complete_trade_plan_rungs": rungs_out,
+        "profit_waterfall": waterfall_out,
+        "zero_cap_fleet_11_bots": fleet_11,
         "summary": {"rows": len(rows_all), "by_status": dict(sorted(by_status.items())), "stage_count": len(stages),
+                    "trade_plan_rung_count": len(rungs_out), "zero_cap_bots_total": fleet_11["total_bots"],
                     "positive_oos_max_profit_strategies": len(positive), "failing_oos_strategies_not_placed": len(failing),
                     "auto_blocked_bleeders_not_placed": bleeders, "ready_now": by_status.get("READY_TO_ARM_AFTER_SOAK", 0)
                     + by_status.get("READY_TO_ARM", 0)},

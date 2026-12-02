@@ -1,4 +1,4 @@
-"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C + Wave 41-F + Wave 42-F + Wave 46-C — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
+"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C + Wave 41-F + Wave 42-F + Wave 46-C + Wave 49 Capstone (v23.0.0) — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
 
 Strictly read-only public HTTPS + local disk lake/state orchestrator that refreshes
 all 38 institutional/Master Strategy/Solana feeds plus all 20 live cross-desk,
@@ -7,7 +7,7 @@ Wave 34–35 Max-Profit/Resurrection/Performance/Gap/Zero-Collateral Go-Live, an
 Wave 38 Pre-Account Verification / 4-Chain Preflight / Live Funding Readiness / 14-Venue
 Global Execution Connector artifacts, plus the 13 Wave 40–41 frontier research/desk engines (v22.1.0
 capstone), the 4 Wave 42-B zero-key public frontier recorders (v22.2.0 capstone) and the 8 sealed Wave 43–46
-snapshots (v22.3.0 capstone; v22.3.1 UI truth & test hygiene; v22.3.2 max-profit turn-on order), into ``STATE_DIR`` without ever placing orders, reading keys, importing
+snapshots (v22.3.0 capstone; v22.3.1 UI truth & test hygiene; v22.3.2 max-profit turn-on order; v23.0.0 Wave 49 capstone + F01-F08 frontiers v2 suite & 11/11 N-API wiring), into ``STATE_DIR`` without ever placing orders, reading keys, importing
 ``apex.live.*``, or touching ``state/mainnet/ARMED``.
 
 Outputs written atomically to ``STATE_DIR`` (51 stages):
@@ -243,7 +243,7 @@ ZERO_CAP_4CHAIN_PREFLIGHT_SCHEMA: str = "apex.zero_cap_4chain_preflight.v1"
 LIVE_FUNDING_READINESS_SCHEMA: str = "apex.live_funding_readiness.v1"
 MULTI_VENUE_GOLIVE_CONNECTOR_SCHEMA: str = "apex.multi_venue_golive_connector.v1"
 REFRESH_REPORT_SCHEMA: str = "apex.live_master_refresh_report.v1"
-CONTROL_CENTER_VERSION: str = "22.3.2"
+CONTROL_CENTER_VERSION: str = "23.0.0"
 CORE_STAGES_TOTAL: int = 26
 
 # Wave 41-F: Stages 27–39 — (stage, state name, module, expected schema, module verifier, evidence class).
@@ -659,6 +659,20 @@ def _max_live_snapshot_ts_ms(snapshots: Mapping[str, Any]) -> int:
 
 
 # --------------------------------------------------------------------------- Step 3: Local Repo Fleet & Rust Audit
+def _build_napi_fleet_wiring_summary(repo_root: Path) -> dict[str, Any]:
+    """Read-only 11/11 zero-cap bot N-API kernel wiring digest (text check only, zero floats)."""
+    rows = evga.audit_rust_napi_fleet_wiring_w49(repo_root)
+    wired = [r for r in rows if r.get("wired")]
+    return {
+        "total_bots": len(rows),
+        "wired_bots": len(wired),
+        "core_13_wired": sum(1 for r in wired if r.get("napi_group") == "core_13"),
+        "fleet_kernels_1_wired": sum(1 for r in wired if r.get("napi_group") == "fleet_kernels_1"),
+        "all_11_wired": len(rows) == 11 and len(wired) == 11,
+        "benchmark_script_present": (repo_root / "deploy" / "benchmark_rust_napi_fleet.mjs").is_file(),
+    }
+
+
 def build_fleet_live_audit(*, repo_root: Path, now_ms: int) -> dict[str, Any]:
     """Audit 18/18 sealed MEV lock, 11/11 standalone bots, Rust hot-path status, and operating stance."""
     root_resolved = Path(repo_root).resolve()
@@ -818,6 +832,7 @@ def build_fleet_live_audit(*, repo_root: Path, now_ms: int) -> dict[str, Any]:
             "speed_stack_registered": bool(rust_sub.get("speed_stack_registered", False)),
             "speed_stack_wheel_active": bool(rust_sub.get("speed_stack_wheel_active", False)),
             "hot_path_wired": bool(rust_sub.get("hot_path_wired", False)),
+            "napi_fleet_wiring": _build_napi_fleet_wiring_summary(root_resolved),
         },
         "operating_stance_summary": {
             "total_modules_scanned": int(repo_sum.get("total_modules_scanned") or 0),
@@ -2898,7 +2913,12 @@ def frontier_snapshot_seal_ok(doc: Any) -> bool:
     claimed = doc.get("snapshot_sha256")
     if not isinstance(claimed, str) or len(claimed) != 64:
         return False
-    body = {k: v for k, v in doc.items() if k != "snapshot_sha256"}
+    skip = {"snapshot_sha256"}
+    if "content_sha256" in doc:
+        c_claimed = doc.get("content_sha256")
+        if isinstance(c_claimed, str) and len(c_claimed) == 64 and hmac.compare_digest(c_claimed.lower(), claimed.lower()):
+            skip.add("content_sha256")
+    body = {k: v for k, v in doc.items() if k not in skip}
     for ascii_only in (True, False):
         try:
             digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=ascii_only,
@@ -4523,6 +4543,32 @@ def run_live_master_refresh(
                 sha12=str(prior_after["snapshot_sha256"])[:12] if prior_after is not None else None,
             )
 
+    # Wave 49-S5 additive F01-F08 causal frontiers v2 suite sidecar -> state/frontiers_v2_suite.json
+    # (runs before Stage 21 EVGA so EVGA and the v23 Frontiers Truth Table read the verified sealed suite)
+    wave49_frontiers_v2: dict[str, Any] = {"status": "SKIPPED", "sha12": None}
+    try:
+        f2_mod = importlib.import_module("apex.frontiers.suite")
+        f2_doc = f2_mod.build_frontiers_v2_suite_snapshot(
+            data_dir=eff_data_dir,
+            state_dir=out_dir,
+            now_ms=_readiness_now_ms(),
+        )
+        f2_wire_text = f2_mod.canonical_json(f2_doc)
+        f2_wire = json.loads(f2_wire_text)
+        if f2_mod.verify_frontiers_v2_suite_snapshot(f2_wire) and not _contains_raw_float(f2_wire):
+            write_atomic(out_dir / "frontiers_v2_suite.json", f2_wire_text + "\n")
+            f2_sum = f2_wire.get("summary") if isinstance(f2_wire.get("summary"), Mapping) else {}
+            wave49_frontiers_v2 = {
+                "status": "SEALED_VERIFIED",
+                "sha12": str(f2_wire.get("content_sha256") or "")[:12],
+                "frontiers_built": int(f2_sum.get("frontiers_built") or 0),
+                "causal_proofs_passed": int(f2_sum.get("causal_proofs_passed") or 0),
+            }
+        else:
+            wave49_frontiers_v2 = {"status": "VERIFY_FAILED", "sha12": None}
+    except Exception as exc:  # noqa: BLE001 - fault-isolated additive sidecar
+        wave49_frontiers_v2 = {"status": "ERROR", "error_code": _safe_err_code(exc), "sha12": None}
+
     # Stage 21: Wave 35-A 16-Pillar Estate, Data Lake & Missed Verticals Auditor -> state/estate_verticals_gap_audit.json
     # (executed last so its pillar/frontier credit reads the freshly sealed Stage 27–39, 40–43 and 44–51 snapshots)
     try:
@@ -4552,6 +4598,7 @@ def run_live_master_refresh(
         "stages_completed": stages_completed,
         "stages_total": STAGES_TOTAL,
         "control_center_version": CONTROL_CENTER_VERSION,
+        "wave49_frontiers_v2_suite": wave49_frontiers_v2,
         "overall_data_origin": (
             ORIGIN_OFFLINE_SAMPLE
             if offline_only
