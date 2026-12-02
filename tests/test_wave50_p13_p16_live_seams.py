@@ -5,16 +5,22 @@ Pure fixtures only: no network, no keys, no orders."""
 from __future__ import annotations
 
 import ast
+import dataclasses
+import hashlib
 import json
+import os
 import random
 import subprocess
 import sys
+import threading
+from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_DOWN, ROUND_HALF_UP, ROUND_UP, Context
 from decimal import Decimal as D
 from decimal import localcontext
 from pathlib import Path
 
 import pytest
 
+from apex.compact import _try_lock, _unlock
 from apex.live import center_book_netting_seam as cb
 from apex.live import execution_slippage_meter as sm
 from apex.live import seam_store as ss
@@ -453,7 +459,8 @@ def test_hotpath_rejects_unsound_inputs(args):
 
 # ------------------------------------------------------------------------------------------------------------------ boundaries
 SEAMS = ("apex/live/center_book_netting_seam.py", "apex/live/execution_slippage_meter.py", "apex/live/seam_store.py")
-ALLOWED_IMPORTS = {"__future__", "hashlib", "json", "os", "dataclasses", "decimal", "pathlib", "typing", "fsutil", "seam_store"}
+ALLOWED_IMPORTS = {"__future__", "hashlib", "json", "os", "dataclasses", "decimal", "pathlib", "typing", "fsutil", "seam_store",
+                   "contextlib", "time", "compact"}   # compact: its OS lock helpers, already live-reachable via mainnet/quiet_alert
 
 
 @pytest.mark.parametrize("rel", SEAMS)
@@ -480,3 +487,326 @@ def test_package_exports_are_lazy_and_submodules_still_import():
     import apex.live as live
     with pytest.raises(AttributeError):
         live.no_such_name
+
+
+# ====================================================================================================== external review of 0a486029
+# One regression block per finding (P1-1 .. P1-7, P2-1 .. P2-4).
+REVIEW_CASES = ((1, "10000", "10000.0000005"), (1, "10000", "10000.0000015"), (-1, "10000", "10000.0000005"),
+                (-1, "10000", "10000.0000015"), (1, "3", "3.0000002"), (-1, "3", "3.0000002"), (1, "0.0000001", "0.00000010005"))
+ORIGINAL_CASES = sm.PARITY_CASES[:9]
+
+
+def rounding_native(mode):
+    def native(side, ref_px, fill_px):
+        with localcontext(Context(prec=60, rounding=mode)):
+            r = (side * (D(fill_px) - D(ref_px)) * 10000 / D(ref_px)).quantize(D("0.000001"))
+        return str(r if r else abs(r))                                   # only the rounding mode differs from the Python
+    return native
+
+
+def f64_native(side, ref_px, fill_px):
+    return f"{side * (float(fill_px) - float(ref_px)) * 10000 / float(ref_px):.6f}"
+
+
+# ---------------------------------------------------------------------------------------------------- P1-1: parity vectors
+def test_p1_1_parity_cases_carry_the_review_vectors():
+    assert set(REVIEW_CASES) <= set(sm.PARITY_CASES)
+    assert str(D("0.0000001")) == "1E-7"                                  # the scientific-notation input really reaches the native
+    assert sm.slip_bp_python(1, D("10000"), D("10000.0000005")) == D("0.000000")      # tie to even (0)
+    assert sm.slip_bp_python(1, D("10000"), D("10000.0000015")) == D("0.000002")      # tie to even (2), not 1
+    assert str(sm.slip_bp_python(-1, D("10000"), D("10000.0000005"))) == "0.000000"   # never "-0.000000"
+
+
+@pytest.mark.parametrize("mode", [ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_DOWN, ROUND_FLOOR, ROUND_UP, ROUND_CEILING])
+def test_p1_1_every_wrong_rounding_mode_fails_parity(mode):
+    native = rounding_native(mode)
+    assert not all(sm._matches(native, *c) for c in sm.PARITY_CASES)
+    r = sm.evaluate_hotpath_math(sm.RustHotpathBridgeConfig(enabled=True, native=native), 1, D("100"), D("100.05"))
+    assert (r.backend, r.parity_verified, r.reason) == (sm.PYTHON, False, "parity_failed")
+
+
+@pytest.mark.parametrize("mode", [ROUND_HALF_UP, ROUND_HALF_DOWN])
+def test_p1_1_half_modes_slipped_past_the_original_cases(mode):
+    native = rounding_native(mode)
+    assert all(sm._matches(native, *c) for c in ORIGINAL_CASES)            # the gap the review found
+    assert not all(sm._matches(native, *c) for c in REVIEW_CASES)
+
+
+def test_p1_1_f64_and_plain_decimal_only_parsers_fail_parity():
+    assert not sm.RustHotpathBridgeConfig(enabled=True, native=f64_native).parity_verified()
+    seen = []
+
+    def no_scientific(side, ref_px, fill_px):
+        seen.append(ref_px)
+        if "E" in ref_px.upper():
+            raise ValueError("plain decimals only")
+        return str(sm.slip_bp_python(side, D(ref_px), D(fill_px)))
+    assert not sm.RustHotpathBridgeConfig(enabled=True, native=no_scientific).parity_verified()
+    assert "1E-7" in seen
+
+
+# ---------------------------------------------------------------------------------------------------- P1-2: no parity bypass
+def test_p1_2_config_is_frozen_and_a_swapped_native_runs_parity_again():
+    good = exact_native()
+    cfg = sm.RustHotpathBridgeConfig(enabled=True, native=good)
+    assert sm.evaluate_hotpath_math(cfg, 1, D("100"), D("100.05")).backend == sm.NATIVE
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        cfg.native = f64_native
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        cfg.enabled = False
+
+    def evil(side, ref_px, fill_px):
+        return "999.000000"
+    object.__setattr__(cfg, "native", evil)                              # a swap that gets past frozen
+    r = sm.evaluate_hotpath_math(cfg, 1, D("100"), D("100.05"))
+    assert (r.value, r.backend, r.parity_verified, r.reason) == (D("5.000000"), sm.PYTHON, False, "parity_failed")
+    object.__setattr__(cfg, "native", good)
+    assert sm.evaluate_hotpath_math(cfg, 1, D("100"), D("100.05")).backend == sm.NATIVE
+    object.__setattr__(cfg, "enabled", "1")
+    assert sm.evaluate_hotpath_math(cfg, 1, D("100"), D("100.05")).reason == "off"
+
+
+# ---------------------------------------------------------------------------------------------------- P1-3: reduction symbols
+@pytest.mark.parametrize("sym", [" BTC ", "BTC ", "", "BTC\n", 7, None])
+def test_p1_3_unclean_reduction_symbol_fails_closed(sym):
+    red = intent("r", "risk", "BTC", "3", -1, reduce_only=True)
+    red["symbol"] = sym
+    batch = [intent("a", "p1", "BTC", "1", 1), red, intent("b", "p2", "BTC", "1", -1)]
+    assert_passthrough(net(batch), batch, "malformed_reduction[1]")
+
+
+@pytest.mark.parametrize("sym", ["btc", "Btc", "BTC"])
+def test_p1_3_reduction_protects_its_symbol_case_insensitively(sym):
+    red = intent("r", "risk", sym, "3", -1, reduce_only=True)
+    batch = [intent("a", "p1", "BTC", "1", 1), red, intent("b", "p2", "BTC", "1", -1),
+             intent("e1", "p1", "ETH", "1", 1), intent("e2", "p2", "ETH", "1", -1)]
+    res = net(batch)
+    assert res.netting_active and "BTC" not in res.symbols and "ETH" in res.symbols
+    assert [o["cloid"] for o in res.intents_out] == ["r", "a", "b"]
+
+
+# ---------------------------------------------------------------------------------------------------- P1-4: cloid keys, collisions
+@pytest.mark.parametrize("first, second", [("0xABCDEF", "0xabcdef"), ("0XAB", "0xab"), ("Pod-A", "pod-a")])
+def test_p1_4_cloids_differing_only_by_case_are_duplicates(first, second):
+    batch = [intent(first, "p1", "BTC", "1", 1), intent(second, "p2", "BTC", "1", -1)]
+    assert_passthrough(net(batch), batch, "duplicate_cloid[1]")
+
+
+def test_p1_4_padded_reduction_cloid_duplicates_an_opening():
+    batch = [intent("0xab", "p1", "BTC", "1", 1), intent(" 0xAB ", "risk", "ETH", "1", -1, reduce_only=True),
+             intent("0xcd", "p2", "BTC", "1", -1)]
+    assert_passthrough(net(batch), batch, "duplicate_cloid[1]")
+
+
+@pytest.mark.parametrize("case", [str.lower, str.upper])
+def test_p1_4_residual_colliding_with_a_batch_cloid_fails_closed(case):
+    made = cb.residual_cloid("ETH", D("0.5"), ["e1", "e2"])
+    clash = "0x" + case(made[2:])
+    batch = [intent("e1", "p1", "ETH", "1.5", 1), intent("e2", "p2", "ETH", "1", -1), intent(clash, "p3", "SOL", "1", 1)]
+    assert net([*batch[:2], intent("s", "p3", "SOL", "1", 1)]).intents_out[0]["cloid"] == made          # the clash is real
+    assert_passthrough(net(batch), batch, "residual_cloid_collision")
+
+
+def test_p1_4_two_residuals_with_one_cloid_fail_closed(monkeypatch):
+    monkeypatch.setattr(cb, "residual_cloid", lambda symbol, net_qty, sources: "0x" + "1" * 32)
+    batch = [intent("a", "p1", "BTC", "2", 1), intent("b", "p2", "BTC", "1", -1),
+             intent("c", "p1", "ETH", "2", 1), intent("d", "p2", "ETH", "1", -1)]
+    assert_passthrough(net(batch), batch, "residual_cloid_collision")
+
+
+# ---------------------------------------------------------------------------------------------------- P1-5: strict store shape
+def sealed_store(tmp_path, n=2):
+    path = tmp_path / "s.json"
+    for k in range(n):
+        ss.append_sealed(path, {"k": k})
+    return path, path.read_text(encoding="utf-8")
+
+
+def resealed(records, base=ss.GENESIS):
+    """A doc whose chain is internally valid, so only the shape rule can reject it."""
+    prev, out = base, []
+    for body in records:
+        prev = ss._seal(body, prev)
+        out.append({**body, "sha256": prev})
+    return out, prev
+
+
+@pytest.mark.parametrize("make", [
+    lambda good: good.replace('"version": 1,', '"version": 1, "version": 1,', 1),                     # duplicate top-level key
+    lambda good: good.replace('"k": 0,', '"k": 0, "k": 0,', 1),                                        # duplicate record key
+    lambda good: good.replace('"version": 1', '"version": true', 1),
+    lambda good: good.replace('"version": 1', '"version": "1"', 1),
+    lambda good: good.replace('"version": 1', '"version": 1.0', 1),                                    # a float anywhere
+    lambda good: good.replace('"version": 1', '"version": 1, "extra": 0', 1),
+    lambda good: b"[" * 200_000 + b"]" * 200_000])                                                      # RecursionError
+def test_p1_5_store_shape_violations_are_malformed(tmp_path, make):
+    path, good = sealed_store(tmp_path)
+    bad = make(good)
+    assert bad != good
+    path.write_bytes(bad if isinstance(bad, bytes) else bad.encode("utf-8"))
+    assert ss.verify_sealed(path)[:2] == (False, "malformed")
+    with pytest.raises(ss.SealBroken):
+        ss.append_sealed(path, {"k": 9})
+
+
+def test_p1_5_float_value_in_an_otherwise_valid_chain_is_malformed(tmp_path):
+    path = tmp_path / "s.json"
+    sha = hashlib.sha256(ss.GENESIS.encode() + b'{"px":100.05}').hexdigest()
+    path.write_text(json.dumps({"version": 1, "base_prev": ss.GENESIS, "records": [{"px": 100.05, "sha256": sha}], "head": sha}),
+                    encoding="utf-8")
+    assert ss.verify_sealed(path)[:2] == (False, "malformed")
+
+
+def test_p1_5_zero_record_wipe_and_missing_keys_are_malformed(tmp_path):
+    path, _ = sealed_store(tmp_path)
+    path.write_text(json.dumps({"version": 1, "base_prev": "a" * 64, "records": [], "head": "a" * 64}), encoding="utf-8")
+    assert ss.verify_sealed(path)[:2] == (False, "malformed")
+    recs, head = resealed([{"k": 0}])
+    path.write_text(json.dumps({"version": 1, "base_prev": ss.GENESIS, "records": recs}), encoding="utf-8")
+    assert ss.verify_sealed(path)[:2] == (False, "malformed")
+    path.write_text(json.dumps({"version": 1, "base_prev": ss.GENESIS, "records": recs, "head": head}), encoding="utf-8")
+    assert ss.verify_sealed(path)[:2] == (True, "ok")                                                 # the control reads
+
+
+# ---------------------------------------------------------------------------------------------------- P1-6: symlinks
+@pytest.mark.parametrize("which", ["path", "bak", "lock", "parent", "grandparent"])
+def test_p1_6_any_symlink_on_the_path_is_refused(tmp_path, monkeypatch, which):
+    path = tmp_path / "a" / "b" / "s.json"
+    ss.append_sealed(path, {"k": 0})
+    before = path.read_bytes()
+    target = {"path": path, "bak": path.with_name(path.name + ".bak"), "lock": path.with_name(path.name + ".lock"),
+              "parent": path.parent, "grandparent": path.parent.parent}[which].absolute()
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == target)
+    assert ss.verify_sealed(path)[:2] == (False, "symlink")
+    with pytest.raises(ss.SealBroken):
+        ss.append_sealed(path, {"k": 1})
+    assert sm.summarize_slippage_file(path)["reason"] == "symlink"
+    assert path.read_bytes() == before
+
+
+def _try_symlink(src, dst, **kw):
+    try:
+        os.symlink(src, dst, **kw)
+    except (OSError, NotImplementedError) as e:
+        pytest.skip(f"symlinks not permitted here: {e}")
+
+
+def test_p1_6_real_dangling_and_directory_symlinks_are_refused(tmp_path):
+    dangling = tmp_path / "s.json"
+    _try_symlink(tmp_path / "nowhere.json", dangling)
+    assert ss.verify_sealed(dangling)[:2] == (False, "symlink")
+    with pytest.raises(ss.SealBroken):
+        ss.append_sealed(dangling, {"k": 0})
+    assert not (tmp_path / "nowhere.json").exists()
+    real = tmp_path / "real"
+    real.mkdir()
+    _try_symlink(real, tmp_path / "link", target_is_directory=True)
+    with pytest.raises(ss.SealBroken):
+        ss.append_sealed(tmp_path / "link" / "s.json", {"k": 0})
+    assert list(real.iterdir()) == []
+    ss.append_sealed(real / "t.json", {"k": 0})
+    _try_symlink(tmp_path / "elsewhere", real / "t.json.bak.link")
+    os.replace(real / "t.json.bak.link", real / "t.json.bak")
+    with pytest.raises(ss.SealBroken):
+        ss.append_sealed(real / "t.json", {"k": 1})
+
+
+# ---------------------------------------------------------------------------------------------------- P1-7: aggregation range
+def test_p1_7_aggregation_overflow_fails_closed():
+    row = {"ok": True, "realised_slip_bp": "1.000000", "modelled_slip_bp": "0", "gap_bp": "1.000000", "notional_usd": "9E+999999"}
+    assert sm.summarize_slippage_gap([row, dict(row), {"ok": False}]) == {
+        "status": "fail_closed", "reason": "decimal_range", "fills": 0, "rejected": 1}
+
+
+# ---------------------------------------------------------------------------------------------------- P2-1: native answer shape
+class DecSub(D):
+    pass
+
+
+@pytest.mark.parametrize("shape", [
+    lambda s: "-0.000000" if s == "0.000000" else s,                                 # negative zero
+    lambda s: D(s),                                                                  # a Decimal object, not a str
+    lambda s: DecSub(s),                                                             # a Decimal subclass
+    lambda s: " " + s, lambda s: s + "\n",                                           # padding
+    lambda s: s.replace(".", "_0.", 1) if s.startswith("5") else s,                  # "_" separator
+    lambda s: str(D(s).normalize()) if s.startswith("5") else s])                    # unquantised scale ("5")
+def test_p2_1_native_answer_must_be_the_exact_python_string(shape):
+    def native(side, ref_px, fill_px):
+        return shape(str(sm.slip_bp_python(side, D(ref_px), D(fill_px))))
+    r = sm.evaluate_hotpath_math(sm.RustHotpathBridgeConfig(enabled=True, native=native), 1, D("100"), D("100.05"))
+    assert (r.backend, r.reason) == (sm.PYTHON, "parity_failed")
+
+
+def test_p2_1_worst_gap_is_quantised():
+    row = {"ok": True, "realised_slip_bp": "5.000000", "modelled_slip_bp": "2", "gap_bp": "3.0000000", "notional_usd": "10"}
+    assert str(sm.summarize_slippage_gap([row])["worst_gap_bp"]) == "3.000000"
+
+
+# ---------------------------------------------------------------------------------------------------- P2-2: reserved keys
+@pytest.mark.parametrize("record", [[("k", 1)], "k=1", None, {"k": 1, "sha256": "0" * 64}])
+def test_p2_2_append_sealed_rejects_non_mappings_and_reserved_sha(tmp_path, record):
+    with pytest.raises(ValueError):
+        ss.append_sealed(tmp_path / "s.json", record)
+    assert not (tmp_path / "s.json").exists()
+
+
+@pytest.mark.parametrize("record", [{"ok": True, "kind": "p13_netting"}, {"ok": "yes"}, {"ok": 1}, {"ok": None}, {}, ["ok"]])
+def test_p2_2_persist_slippage_rejects_kind_and_non_bool_ok(tmp_path, record):
+    with pytest.raises(ValueError):
+        sm.persist_slippage_record(tmp_path / "s.json", record)
+    assert not (tmp_path / "s.json").exists()
+    assert sm.persist_slippage_record(tmp_path / "t.json", fill("BUY", "100.05"))["kind"] == "p16_slippage"
+
+
+# ---------------------------------------------------------------------------------------------------- P2-3: writer lock
+def test_p2_3_a_held_lock_times_out_and_leaves_the_store_untouched(tmp_path):
+    path = tmp_path / "s.json"
+    ss.append_sealed(path, {"k": 0})
+    before = path.read_bytes()
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        _try_lock(fd)
+        with pytest.raises(TimeoutError):
+            ss.append_sealed(path, {"k": 1}, lock_wait_s=0.1)
+        assert path.read_bytes() == before
+        _unlock(fd)
+        ss.append_sealed(path, {"k": 1}, lock_wait_s=0.1)
+    finally:
+        os.close(fd)
+    assert [r["k"] for r in ss.verify_sealed(path)[2]] == [0, 1]
+
+
+def test_p2_3_concurrent_writers_lose_nothing(tmp_path):
+    path, errors = tmp_path / "s.json", []
+
+    def writer(w):
+        try:
+            for k in range(8):
+                ss.append_sealed(path, {"w": w, "k": k}, lock_wait_s=60.0)
+        except Exception as e:                                           # surfaced below
+            errors.append(e)
+    threads = [threading.Thread(target=writer, args=(w,)) for w in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    assert errors == []
+    ok, reason, records = ss.verify_sealed(path)
+    assert ok and len(records) == 32 and {(r["w"], r["k"]) for r in records} == {(w, k) for w in range(4) for k in range(8)}
+
+
+# ---------------------------------------------------------------------------------------------------- P2-4: strict strings and ids
+@pytest.mark.parametrize("kw, reason", [
+    ({"fill_px": " 100.05"}, "bad_price"), ({"fill_px": "100.05 "}, "bad_price"), ({"decision_mid": "1_00"}, "bad_price"),
+    ({"fill_px": ""}, "bad_price"), ({"qty": "1_0"}, "bad_qty"), ({"qty": "\t2"}, "bad_qty"), ({"modelled_slip_bp": "2 "}, "bad_model"),
+    ({"venue": ""}, "bad_id"), ({"venue": " testnet"}, "bad_id"), ({"cloid": None}, "bad_id"), ({"cloid": ""}, "bad_id"),
+    ({"cloid": " 0xab"}, "bad_id")])
+def test_p2_4_padded_underscored_or_missing_values_fail_closed(kw, reason):
+    r = fill("BUY", "100.05", **kw)
+    assert r["ok"] is False and r["reason"] == reason
+
+
+def test_p2_4_padded_strings_in_a_summary_fail_closed():
+    row = {"ok": True, "realised_slip_bp": " 5.000000", "modelled_slip_bp": "2", "gap_bp": "3.000000", "notional_usd": "10"}
+    assert sm.summarize_slippage_gap([row])["status"] == "fail_closed"
+    assert sm._dec("1_000") is None and sm._dec(" 1") is None and sm._dec("") is None and sm._dec("1.5") == D("1.5")

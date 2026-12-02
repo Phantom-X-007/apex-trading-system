@@ -8,10 +8,12 @@ saves (both crossed legs: taker basis as measured on testnet, maker basis as the
 Invariants
   - Risk reductions (reduce_only, is_risk_reduction, action HALT/FLATTEN; any truthy sign counts) are never held, netted or dropped.
     Off or failed closed they keep their place; netted, they go first. A HALT or FLATTEN in the batch suspends netting; a reduction
-    on a symbol keeps that symbol's openings gross.
-  - Off, or on with anything unsound (non-Decimal, NaN/Inf, <= 0, stale or future intent, missing/duplicate cloid, bad side or flag,
-    ref_px differing on a symbol, bad fee rates or clock, an inexact Decimal step), the intents come back exactly as given and
-    fail_closed_reason says why.
+    on a symbol keeps that symbol's openings gross (matched case-insensitively; a reduction whose symbol is not a clean str fails
+    the batch closed).
+  - Off, or on with anything unsound (non-Decimal, NaN/Inf, <= 0, stale or future intent, missing or duplicate cloid, compared
+    case-insensitively, bad side or flag, ref_px differing on a symbol, bad fee rates or clock, an inexact Decimal step, a residual
+    cloid equal to any cloid in the batch or another residual's), the intents come back exactly as given and fail_closed_reason
+    says why.
   - Per symbol, signed quantity in == signed quantity out, exactly; a miss fails the batch closed.
   - A residual's cloid hashes its symbol, net quantity and source cloids: a re-run cycle makes the same cloid, so the executor's
     lookup-first rule sees a resend, not a new order. Netting its own output changes nothing.
@@ -80,6 +82,15 @@ def _pos(x) -> bool:
     return isinstance(x, Decimal) and x.is_finite() and x > 0
 
 
+def _clean(s) -> bool:
+    return isinstance(s, str) and bool(s) and s == s.strip()
+
+
+def _cloid_key(cloid: str) -> str:
+    """Venue cloids are hex (0x...), so case and padding never make two ids different."""
+    return cloid.strip().lower()
+
+
 def _fault(gross, taker, maker, now_ms, max_age_ms) -> Optional[str]:
     if not (isinstance(taker, Decimal) and isinstance(maker, Decimal) and taker.is_finite() and maker.is_finite()
             and ZERO <= maker <= taker <= MAX_FEE_BP):
@@ -97,14 +108,14 @@ def _fault(gross, taker, maker, now_ms, max_age_ms) -> Optional[str]:
             return "halt_or_flatten_in_batch"
         cloid, sym = i.get("cloid"), i.get("symbol")
         if isinstance(cloid, str):
-            if cloid in seen:
+            if _cloid_key(cloid) in seen:
                 return f"duplicate_cloid[{k}]"
-            seen.add(cloid)
+            seen.add(_cloid_key(cloid))
+        if not _clean(sym):                           # a reduction's too: which symbol it protects must be known
+            return f"malformed_reduction[{k}]" if is_risk_reduction(i) else f"missing_id[{k}]"
         if is_risk_reduction(i):
-            if not isinstance(sym, str):              # which symbol it protects is unknown: everything stays gross
-                return f"malformed_reduction[{k}]"
             continue
-        if not (isinstance(cloid, str) and cloid and cloid == cloid.strip()) or not (isinstance(sym, str) and sym and sym == sym.strip()):
+        if not _clean(cloid):
             return f"missing_id[{k}]"
         if type(i.get("side")) is not int or i["side"] not in (1, -1) or not (_pos(i.get("qty")) and _pos(i.get("ref_px"))):
             return f"bad_side_qty_or_px[{k}]"
@@ -132,7 +143,7 @@ def net_pod_intents(intents: Iterable, *, enabled: bool = False, taker_fee_bp: D
     reason = _fault(gross, taker_fee_bp, maker_fee_bp, now_ms, max_age_ms)
     if reason:
         return NettingResult(gross, enabled=True, fail_closed_reason=reason, risk_reductions=n_red)
-    protected = {i.get("symbol") for i in gross if is_risk_reduction(i)}
+    protected = {i["symbol"].upper() for i in gross if is_risk_reduction(i)}      # "btc" protects "BTC": over-protect, never under
     rows = {}
     for i in gross:
         if not is_risk_reduction(i):
@@ -141,7 +152,7 @@ def net_pod_intents(intents: Iterable, *, enabled: bool = False, taker_fee_bp: D
     try:
         with localcontext(_EXACT):
             for sym, rs in rows.items():
-                if sym in protected or len({r["side"] for r in rs}) < 2:
+                if sym.upper() in protected or len({r["side"] for r in rs}) < 2:
                     continue
                 if len({r["ref_px"] for r in rs}) != 1:
                     return NettingResult(gross, enabled=True, fail_closed_reason=f"ref_px_mismatch:{sym}", risk_reductions=n_red)
@@ -163,6 +174,10 @@ def net_pod_intents(intents: Iterable, *, enabled: bool = False, taker_fee_bp: D
         return NettingResult(gross, enabled=True, fail_closed_reason="inexact_decimal", risk_reductions=n_red)
     if not symbols:                                   # nothing crossed: the batch goes exactly as given
         return NettingResult(gross, enabled=True, risk_reductions=n_red)
+    taken = [_cloid_key(i["cloid"]) for i in gross if isinstance(i.get("cloid"), str)]
+    made = [_cloid_key(o["cloid"]) for out in residuals.values() for o in out]
+    if len(set(made)) != len(made) or set(made) & set(taken):    # a residual id must be new to this batch and to each other
+        return NettingResult(gross, enabled=True, fail_closed_reason="residual_cloid_collision", risk_reductions=n_red)
     routed, placed = [i for i in gross if is_risk_reduction(i)], set()
     for i in gross:
         sym = None if is_risk_reduction(i) else i["symbol"]
