@@ -57,6 +57,10 @@ WEBHOOK_SECRET_ENV_VARS: Tuple[str, ...] = ("TELEGRAM_WEBHOOK_SECRET", "APEX_TEL
 
 HALT_MARKER: str = "APEX_TELEGRAM_KILL_BRIDGE_HALT"
 FLATTEN_MARKER: str = "APEX_TELEGRAM_KILL_BRIDGE_FLATTEN"
+HALT_SCOPE_DISCLAIMER: str = (
+    "NOT halted: HL mainnet loop, hl_core_exec runners, bn_hl_pair carry executor. "
+    "Use Control Center HALT/FLATTEN or state/mainnet/HALT."
+)
 
 DEFAULT_MAX_MESSAGE_AGE_S: int = 120
 DEFAULT_MAX_FUTURE_SKEW_S: int = 30
@@ -764,7 +768,8 @@ class TelegramKillBridge:
                 f"- GLOBAL_HALT: WRITTEN\n"
                 f"- Desks halted: {len(APEX_DESKS)}/{len(APEX_DESKS)} + carry_exec\n"
                 f"- Zero-cap bots halted: {len(ZERO_CAP_BOTS)}/{len(ZERO_CAP_BOTS)} (incl. mev_bot v2.5/v3)\n"
-                f"- Newly written: {wrote}, existing preserved: {preserved}"
+                f"- Newly written: {wrote}, existing preserved: {preserved}\n"
+                f"- {HALT_SCOPE_DISCLAIMER}"
             )
             return BridgeResult(
                 ok=True,
@@ -802,7 +807,10 @@ class TelegramKillBridge:
             authorized=True,
             command=f"/halt {cand}",
             update_id=update_id,
-            reply_text=self._scrub(f"APEX TARGET HALT ACTIVE ({_utc_iso(now_s)}): {cand} -> HALTED"),
+            reply_text=self._scrub(
+                f"APEX TARGET HALT ACTIVE ({_utc_iso(now_s)}): {cand} -> HALTED\n"
+                f"- {HALT_SCOPE_DISCLAIMER}"
+            ),
             written_paths=tuple(written),
             details={"target": cand, "halted": True},
         )

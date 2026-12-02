@@ -339,3 +339,98 @@ describe("Wave 49 multi-region VPS --profile & unified SIGUSR2 kill switch", () 
     assert.equal(signals.listenerCount("SIGUSR2"), 0);
   });
 });
+
+describe("Wave 57 gas-floor watchdog honesty & distinct marker isolation (bot-fleet-05)", () => {
+  it("excludes MISSING_TELEMETRY_FAIL_CLOSED from breached_bots and marks gas_watchdog advisory when no telemetry exists", async (t) => {
+    const root = mkTmp();
+    const noGasScript = `
+const fs = require("fs"), path = require("path");
+const dir = process.env.APEX_FLEET_STATE_DIR;
+fs.mkdirSync(dir, { recursive: true });
+const st = path.join(dir, "keeper_status.json");
+const beat = () => fs.writeFileSync(st, JSON.stringify({ heartbeat_ms: Date.now() }));
+beat();
+setInterval(() => { beat(); if (fs.existsSync(path.join(dir, "HALT"))) process.exit(3); }, 30);
+`;
+    const cfg = fleet.resolveConfig({
+      root,
+      fleet: [fakeBot("alpha", "HYPE", noGasScript)],
+      bots: { alpha: { enabled: true, allowLive: true } },
+      tunables: FAST,
+    });
+    const sup = new fleet.FleetSupervisor({
+      cfg,
+      env: cleanEnv({ APEX_FLEET_LIVE_ARMED: "1", ALPHA_LIVE_ARMED: "1" }),
+      lock: false,
+      gasFloorHaltOnBreach: true,
+    });
+    supervisors.push(sup);
+    t.after(() => sup.shutdown("test"));
+
+    sup.start();
+    await waitFor(() => sup.bots.get("alpha").state === "RUNNING", { what: "alpha running without gas telemetry" });
+    sup.checkGasFloor(sup.bots.get("alpha"), sup.clock());
+
+    const snap = sup.snapshot();
+    assert.equal(snap.bots.alpha.live_armed_effective, "1");
+    assert.equal(snap.bots.alpha.gas_watchdog.status, "MISSING_TELEMETRY_FAIL_CLOSED");
+    assert.equal(snap.gas_watchdog.ok, true);
+    assert.equal(snap.gas_watchdog.advisory, true);
+    assert.equal(snap.gas_watchdog.mode, "advisory");
+    assert.deepEqual(snap.gas_watchdog.breached_bots, []);
+    assert.deepEqual(snap.gas_watchdog.missing_telemetry_bots, ["alpha"]);
+    assert.equal(fs.existsSync(path.join(cfg.stateRoot, "alpha", "HALT")), false);
+
+    const health = fleet.buildHealthSnapshot(snap);
+    assert.equal(health.ok, true);
+    assert.equal(health.gas_watchdog_advisory, true);
+    assert.deepEqual(health.gas_floor_breached, []);
+    assert.deepEqual(health.gas_telemetry_missing, ["alpha"]);
+    await sup.shutdown("done");
+  });
+
+  it("writes distinct APEX_FLEET_GAS_FLOOR_HALT marker that survives GLOBAL_HALT clear and supervisor restart", async (t) => {
+    const root = mkTmp();
+    const balances = { alpha: "1.0" };
+    const cfg = fleet.resolveConfig({ root, fleet: [fakeBot("alpha", "HYPE")], tunables: FAST });
+    const sup = new fleet.FleetSupervisor({
+      cfg,
+      env: cleanEnv({ TEST_GAS_BALANCE: "1.0" }),
+      lock: false,
+      gasBalances: balances,
+      gasFloorHaltOnBreach: true,
+    });
+    supervisors.push(sup);
+    t.after(() => sup.shutdown("test"));
+
+    sup.start();
+    await waitFor(() => sup.bots.get("alpha").state === "RUNNING", { what: "alpha running" });
+
+    balances.alpha = "0.10";
+    await waitFor(() => sup.bots.get("alpha").state === "BOT_HALTED", { what: "alpha halted on gas breach" });
+    const haltPath = path.join(cfg.stateRoot, "alpha", "HALT");
+    const markerText = fs.readFileSync(haltPath, "utf8");
+    assert.ok(markerText.startsWith(fleet.GAS_FLOOR_HALT_MARKER), `expected ${fleet.GAS_FLOOR_HALT_MARKER}, got: ${markerText}`);
+    assert.equal(markerText.startsWith(fleet.HALT_MARKER), false);
+
+    // releaseOwnHaltMarkers() (used on GLOBAL_HALT clear and service restart) MUST NOT delete gas-floor HALT
+    sup.releaseOwnHaltMarkers();
+    assert.equal(fs.existsSync(haltPath), true);
+    await sup.shutdown("done");
+
+    // Simulate supervisor restart with fresh instance: gas-floor HALT still preserved and bot stays BOT_HALTED
+    const sup2 = new fleet.FleetSupervisor({
+      cfg,
+      env: cleanEnv({ TEST_GAS_BALANCE: "5.0" }),
+      lock: false,
+      gasBalances: { alpha: "5.0" },
+    });
+    supervisors.push(sup2);
+    t.after(() => sup2.shutdown("test"));
+    sup2.start();
+    await waitFor(() => sup2.bots.get("alpha").state === "BOT_HALTED", { what: "alpha remains halted after restart" });
+    assert.equal(fs.existsSync(haltPath), true);
+    assert.ok(fs.readFileSync(haltPath, "utf8").startsWith(fleet.GAS_FLOOR_HALT_MARKER));
+    await sup2.shutdown("done");
+  });
+});

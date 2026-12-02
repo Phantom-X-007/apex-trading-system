@@ -338,8 +338,7 @@ def _testnet_block(root: Path, now: pd.Timestamp) -> dict:
     }
 
 
-def _carry_exec_env_block(env_dir: Path, env_name: str, now: pd.Timestamp, *, paper_halt_state: Tuple[str, Optional[pd.Timestamp], Optional[dict], Optional[str]],
-                          paper_flatten_state: Tuple[str, Optional[pd.Timestamp], Optional[dict], Optional[str]]) -> dict:
+def _carry_exec_env_block(env_dir: Path, env_name: str, now: pd.Timestamp) -> dict:
     """Fail-closed kill-switch status for one carry_exec environment (`production` or `testnet`)."""
     armed_state, armed_ts, armed_meta, armed_err = _probe_flag_strict(env_dir / "ARMED")
     halt_state, halt_ts, _halt_meta, halt_err = _probe_flag_strict(env_dir / "HALT")
@@ -355,10 +354,6 @@ def _carry_exec_env_block(env_dir: Path, env_name: str, now: pd.Timestamp, *, pa
         unknown_errors.append(f"FLATTEN:{flat_err or 'UNKNOWN'}")
     if st_kind == "corrupt":
         unknown_errors.append(f"STATUS:{st_err or 'CORRUPT'}")
-    if env_name == "testnet" and paper_halt_state[0] == "unknown":
-        unknown_errors.append(f"PAPER_HALT:{paper_halt_state[3] or 'UNKNOWN'}")
-    if env_name == "testnet" and paper_flatten_state[0] == "unknown":
-        unknown_errors.append(f"PAPER_FLATTEN:{paper_flatten_state[3] or 'UNKNOWN'}")
 
     last_pass = _latest_journal_pass(env_dir / "journal.jsonl")
     st_ts_raw = None if st_doc is None else (st_doc.get("wall_ms") or st_doc.get("updated_at_ms") or st_doc.get("as_of_utc") or st_doc.get("ran") or st_doc.get("at"))
@@ -367,12 +362,9 @@ def _carry_exec_env_block(env_dir: Path, env_name: str, now: pd.Timestamp, *, pa
         unknown_errors.append("STATUS:FUTURE_TIMESTAMP")
         st_at = None
 
+    # Compute HALT / FLATTEN strictly from bn_hl_pair/<env> executor flags (never fall back to state/paper/carry_exec).
     effective_halt_ts = halt_ts
-    if effective_halt_ts is None and env_name == "testnet" and paper_halt_state[0] == "active":
-        effective_halt_ts = paper_halt_state[1]
     effective_flat_ts = flat_ts
-    if effective_flat_ts is None and env_name == "testnet" and paper_flatten_state[0] == "active":
-        effective_flat_ts = paper_flatten_state[1]
 
     # Combine status.json timestamp into pass evaluation if newer than journal
     pass_for_eval = dict(last_pass)
@@ -449,14 +441,16 @@ def _carry_exec_block(root: Path, now: pd.Timestamp) -> dict:
     paper_base = root / "state" / "paper" / "carry_exec"
     paper_halt = _probe_flag_strict(paper_base / "HALT")
     paper_flatten = _probe_flag_strict(paper_base / "FLATTEN")
-    prod = _carry_exec_env_block(base / "production", "production", now, paper_halt_state=paper_halt, paper_flatten_state=paper_flatten)
-    test = _carry_exec_env_block(base / "testnet", "testnet", now, paper_halt_state=paper_halt, paper_flatten_state=paper_flatten)
+    prod = _carry_exec_env_block(base / "production", "production", now)
+    test = _carry_exec_env_block(base / "testnet", "testnet", now)
     unknown = prod["fail_closed_unknown"] or test["fail_closed_unknown"]
     sev_rank = {"ok": 0, "warn": 1, "critical": 2}
     severity = prod["severity"] if sev_rank[prod["severity"]] >= sev_rank[test["severity"]] else test["severity"]
     if unknown and severity == "ok":
         severity = "warn"
-    state = "unknown" if unknown else ("halted" if (prod["halt"]["active"] or test["halt"]["active"]) else ("flattening" if (prod["flatten"]["active"] or test["flatten"]["active"]) else ("armed" if (prod["armed"] or test["armed"]) else "disarmed")))
+    exec_halt_active = bool(prod["halt"]["active"] or test["halt"]["active"])
+    exec_flatten_active = bool(prod["flatten"]["active"] or test["flatten"]["active"])
+    state = "unknown" if unknown else ("halted" if exec_halt_active else ("flattening" if exec_flatten_active else ("armed" if (prod["armed"] or test["armed"]) else "disarmed")))
     return {
         "production": prod,
         "testnet": test,
@@ -465,8 +459,8 @@ def _carry_exec_block(root: Path, now: pd.Timestamp) -> dict:
         "paper_flatten_active": paper_flatten[0] == "active",
         "paper_flatten_at": _iso_utc(paper_flatten[1]) if paper_flatten[0] == "active" else None,
         "armed": bool(prod["armed"]),
-        "halt_active": bool(prod["halt"]["active"] or test["halt"]["active"] or paper_halt[0] == "active"),
-        "flatten_active": bool(prod["flatten"]["active"] or test["flatten"]["active"] or paper_flatten[0] == "active"),
+        "halt_active": exec_halt_active,
+        "flatten_active": exec_flatten_active,
         "state": state,
         "fail_closed_unknown": unknown,
         "severity": severity,

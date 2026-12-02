@@ -4,6 +4,7 @@ Says what is healthy and what is not, from what is on disk. Reads only. The exit
 """
 from __future__ import annotations
 
+import gzip
 import json
 from . import runner_names as _runner_names  # one runner list (apex/runner_names.py)
 import math
@@ -12,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -145,7 +147,7 @@ def untaped_targets(shadow: Path, tape: Path, now: pd.Timestamp) -> List[str]:
         return []
     try:
         seen = set(read_path(f, usecols=["coin"])["coin"])
-    except (OSError, EOFError, ValueError):
+    except (OSError, EOFError, gzip.BadGzipFile, zlib.error, UnicodeDecodeError, ValueError):
         return []
     from .hl_recorder import HYPE_SPOT                    # here because the recorder imports this module
     return sorted((set(t.get("binance_sleeve_perps", {})) | {"HYPE", HYPE_SPOT}) - seen)
@@ -534,6 +536,187 @@ def pending_flag_lines(folder: Path, now: pd.Timestamp) -> Tuple[List[str], List
 
 BACKUP_STATUS = Path("state/app/backup_status.json")
 BACKUP_STALE_H = 36
+GATES_DIR = Path("state/gates")
+WALLET_SNAPS_DIR = Path("state/wallet_book/snaps")
+VAULT_SNAPS_DIR = Path("state/vault_book/snaps")
+VENUE_FUNDING_RUNS = Path("data/venues/funding/_runs")
+VENUE_FUNDING_FAIL_STREAK = 2
+TELEGRAM_HEARTBEAT = Path("state/paper/telegram_killswitch/heartbeat.json")
+TELEGRAM_HEARTBEAT_STALE_S = 300.0
+TELEGRAM_CONSECUTIVE_FAIL_ALERT = 5
+
+
+def _naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
+    t = pd.Timestamp(ts)
+    return t.tz_convert("UTC").tz_localize(None) if t.tzinfo is not None else t
+
+
+def recorder_freshness_lines(now: pd.Timestamp, root: Path = Path(".")) -> Tuple[List[str], List[str]]:
+    """Alert when newest hour file under state/gates/<kind>, state/wallet_book/snaps, or state/vault_book/snaps
+    exceeds stale_s from apex.data_contracts. Only checks directories that exist on disk."""
+    from . import data_contracts as dc
+
+    now_naive = _naive_utc(now)
+    root_p = Path(root)
+    lines: List[str] = []
+    bad: List[str] = []
+
+    def _newest_stamp(folder: Path) -> Optional[pd.Timestamp]:
+        stamps: List[pd.Timestamp] = []
+        for p in folder.rglob("*.parquet"):
+            if not p.is_file():
+                continue
+            try:
+                rel_parts = p.relative_to(folder).parts
+            except ValueError:
+                rel_parts = p.parts
+            if any(part.startswith("_") for part in rel_parts):
+                continue
+            st = dc.stamp_of(p)
+            if st is None:
+                try:
+                    st = pd.Timestamp(p.stat().st_mtime, unit="s")
+                except OSError:
+                    continue
+            stamps.append(st)
+        return max(stamps) if stamps else None
+
+    gates_dir = root_p / GATES_DIR
+    if gates_dir.is_dir():
+        gate_stale_s = float(dc.BY_NAME["gate_recorder"].stale_s or 14400.0)
+        for kind_dir in sorted(gates_dir.iterdir()):
+            if not kind_dir.is_dir() or kind_dir.name.startswith("_"):
+                continue
+            newest = _newest_stamp(kind_dir)
+            if newest is None:
+                continue
+            age_s = (now_naive - newest).total_seconds()
+            if age_s > gate_stale_s:
+                bad.append(
+                    f"gate_recorder ({kind_dir.name}) is stale: newest hour {newest:%Y-%m-%d %H:%M} UTC "
+                    f"is {age_s / 3600:.1f} h old (limit {gate_stale_s / 3600:.0f} h)"
+                )
+
+    for label, contract_name, rel_dir in (
+        ("wallet_book", "wallet_book", WALLET_SNAPS_DIR),
+        ("vault_book", "vault_book", VAULT_SNAPS_DIR),
+    ):
+        snap_dir = root_p / rel_dir
+        if not snap_dir.is_dir():
+            continue
+        stale_s = float(dc.BY_NAME[contract_name].stale_s or 14400.0)
+        newest = _newest_stamp(snap_dir)
+        if newest is None:
+            continue
+        age_s = (now_naive - newest).total_seconds()
+        if age_s > stale_s:
+            bad.append(
+                f"{label} is stale: newest hour {newest:%Y-%m-%d %H:%M} UTC "
+                f"is {age_s / 3600:.1f} h old (limit {stale_s / 3600:.0f} h)"
+            )
+    return lines, bad
+
+
+def venue_funding_run_lines(
+    now: pd.Timestamp,
+    runs_dir: Path = VENUE_FUNDING_RUNS,
+    min_consecutive: int = VENUE_FUNDING_FAIL_STREAK,
+) -> Tuple[List[str], List[str]]:
+    """Alert when data/venues/funding/_runs/<day>.jsonl.gz records consecutive runs where every venue failed."""
+    _ = now
+    d = Path(runs_dir)
+    if not d.is_dir():
+        return [], []
+    files = sorted(d.glob("????-??-??.jsonl.gz"))[-2:]
+    if not files:
+        return [], []
+
+    by_run: dict[str, List[dict]] = {}
+    for f in files:
+        try:
+            with gzip.open(f, "rt", encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    read_at = str(rec.get("read_at") or "").strip()
+                    if not read_at:
+                        continue
+                    by_run.setdefault(read_at, []).append(rec)
+        except (EOFError, OSError, gzip.BadGzipFile, zlib.error, UnicodeDecodeError):
+            continue
+
+    if not by_run:
+        return [], []
+
+    ordered = sorted(by_run.items(), key=lambda kv: kv[0])
+    streak = 0
+    latest_at = ""
+    for read_at, entries in reversed(ordered):
+        if entries and all(not bool(e.get("ok")) for e in entries):
+            if not latest_at:
+                latest_at = read_at
+            streak += 1
+        else:
+            break
+
+    if streak >= min_consecutive:
+        return (
+            [f"Venue funding recorder: every venue failed for {streak} consecutive runs (latest {latest_at[:16]} UTC)"],
+            [f"venue funding recorder: every venue failed for {streak} consecutive runs (latest {latest_at[:16]} UTC)"],
+        )
+    return [], []
+
+
+def telegram_heartbeat_lines(
+    now: pd.Timestamp,
+    path: Path = TELEGRAM_HEARTBEAT,
+    stale_s: float = TELEGRAM_HEARTBEAT_STALE_S,
+    max_failures: int = TELEGRAM_CONSECUTIVE_FAIL_ALERT,
+) -> Tuple[List[str], List[str]]:
+    """Alert when state/paper/telegram_killswitch/heartbeat.json is stale or failing polls consecutively."""
+    p = Path(path)
+    if not p.exists():
+        return [], []
+    hb = _json(p)
+    if not hb:
+        return (
+            ["Telegram kill-switch: heartbeat unreadable"],
+            [f"telegram kill-switch heartbeat ({p}) is unreadable or malformed"],
+        )
+
+    age_s: Optional[float] = None
+    upd_s = hb.get("updated_at_s")
+    if isinstance(upd_s, (int, float)) and not isinstance(upd_s, bool) and math.isfinite(float(upd_s)):
+        now_utc = pd.Timestamp(now)
+        now_utc = now_utc.tz_localize("UTC") if now_utc.tzinfo is None else now_utc.tz_convert("UTC")
+        age_s = now_utc.timestamp() - float(upd_s)
+    else:
+        age_h = _age_h(hb.get("updated_at_utc"), now)
+        if age_h is not None:
+            age_s = age_h * 3600.0
+
+    last_ok = hb.get("last_poll_ok")
+    try:
+        failures = int(hb.get("consecutive_failures") or 0)
+    except (TypeError, ValueError):
+        failures = 0
+
+    age_txt = f"{age_s:.0f} s ago" if age_s is not None else "unknown age"
+    lines = [
+        f"Telegram kill-switch: {'ok' if last_ok is True else 'degraded'}, last poll {age_txt}, consecutive failures {failures}"
+    ]
+    bad: List[str] = []
+    if age_s is None:
+        bad.append(f"telegram kill-switch heartbeat ({p}) has no readable timestamp")
+    elif age_s > stale_s:
+        bad.append(f"telegram kill-switch heartbeat is stale: last poll {age_s:.0f} s ago (limit {stale_s:.0f} s)")
+    if last_ok is False and failures >= max_failures:
+        bad.append(f"telegram kill-switch poll failing: last_poll_ok=False with {failures} consecutive failures")
+    return lines, bad
 
 
 def backup_lines(path: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
@@ -1020,6 +1203,9 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
                  lambda: clock_lines(Path(shadow).parent / "health.json", now), lambda: mainnet_lines(now),
                  lambda: api_wallet_expiry_lines(now), lambda: _adl_lines(),
                  lambda: backup_lines(BACKUP_STATUS, now),
+                 lambda: recorder_freshness_lines(now),
+                 lambda: venue_funding_run_lines(now),
+                 lambda: telegram_heartbeat_lines(now),
                  lambda: __import__("apex.app.kill_status", fromlist=["status_lines"]).status_lines(Path("."), now)):
         try:
             l, b = part()

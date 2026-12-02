@@ -36,6 +36,7 @@ import argparse
 import gzip
 import json
 import math
+import zlib
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -298,7 +299,7 @@ def _parse_day(f: Path) -> pd.DataFrame:
                 if isinstance(r, dict) and r.get("bin_rate") is not None and r.get("bin_next_ms"):
                     h = r.get("bin_interval_h")
                     rows.append((r["read_at"], str(r["symbol"]), float(r["bin_rate"]), int(r["bin_next_ms"]), float(h) if h is not None else np.nan))
-    except (EOFError, OSError):                              # a member cut short at the end: what was read before it stands
+    except (EOFError, OSError, gzip.BadGzipFile, zlib.error, UnicodeDecodeError):  # a member cut short or corrupted at the end: what was read before it stands
         pass
     out = pd.DataFrame(rows, columns=PRED_COLS)
     if len(out):

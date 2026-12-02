@@ -40,9 +40,12 @@ import json
 import threading
 import time
 import urllib.error
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
+
+from .tape_io import ensure_clean_gzip_tail
 
 ROOT = Path("data/venues/funding")
 TIMEOUT_S = 6.0            # per HTTP call: a dead network is a few seconds a venue, not minutes (scripts/fund_tick.py adds a process limit on top)
@@ -255,10 +258,12 @@ def _utc_now() -> datetime:
 
 def _append(path: Path, rows: List[dict]) -> None:
     """Appended as one gzip member per read: about 10 MB a day as plain text across four venues (review, 2026-11-20), about a tenth gzipped.
-    Concatenated members are one valid gzip file, and a member cut by a power cut is skipped on reading."""
+    Concatenated members are one valid gzip file, and a truncated tail is salvaged/rotated before appending so new members are never poisoned."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(path, "at", encoding="utf-8", newline="\n") as f:
-        f.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+    ensure_clean_gzip_tail(path)
+    payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode("utf-8")
+    with open(path, "ab") as f:
+        f.write(gzip.compress(payload))
 
 
 def record(root: Path = ROOT, now: Optional[datetime] = None, get: Get = _get, post: Post = _post, venues: Optional[Dict[str, Callable]] = None,
@@ -329,7 +334,7 @@ def latest(venue: str, root: Path = ROOT) -> Dict[str, dict]:
                     continue
                 if isinstance(r, dict) and "symbol" in r:
                     out[r["symbol"]] = r
-    except (EOFError, OSError):                                        # a member cut short at the end: keep what was read before it
+    except (EOFError, OSError, gzip.BadGzipFile, zlib.error, UnicodeDecodeError):  # a member cut short or corrupted at the end: keep what was read before it
         pass
     return out
 

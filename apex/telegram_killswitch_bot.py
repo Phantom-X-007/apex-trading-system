@@ -73,6 +73,11 @@ SCHEMA: str = "apex.telegram_killswitch_bot.v1"
 PER_TRADE_APPROVAL_DEFAULT: bool = False
 
 HALT_MARKER: str = "APEX_TELEGRAM_KILLSWITCH_HALT"
+FLEET_SUPERVISOR_GLOBAL_HALT_MARKER: str = "APEX_FLEET_GLOBAL_HALT"
+HALT_SCOPE_DISCLAIMER: str = (
+    "NOT halted: HL mainnet loop, hl_core_exec runners, bn_hl_pair carry executor. "
+    "Use Control Center HALT/FLATTEN or state/mainnet/HALT."
+)
 BOT_TOKEN_ENV_VAR: str = "APEX_TELEGRAM_BOT_TOKEN"
 OWNER_CHAT_ID_ENV_VAR: str = "APEX_TELEGRAM_OWNER_CHAT_ID"
 
@@ -389,12 +394,28 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
+def _is_fleet_global_halt_mirror(path: Path) -> bool:
+    """True when `path` is a fleet-supervisor GLOBAL_HALT mirror marker that Telegram may atomically upgrade."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(256).decode("utf-8", errors="replace")
+        first_line = head.splitlines()[0] if head else ""
+        return first_line.startswith(FLEET_SUPERVISOR_GLOBAL_HALT_MARKER)
+    except OSError:
+        return False
+
+
 def _write_halt_preserve_existing(path: Path, payload: Mapping[str, Any]) -> str:
-    """Create HALT atomically if absent without clobbering an existing breaker/owner HALT."""
+    """Create HALT atomically if absent, upgrade fleet mirror markers, and preserve existing breaker/owner HALTs."""
     if path.is_symlink():
         raise KillSwitchError("SYMLINK_FORBIDDEN", "Refusing symlink HALT target")
-    if path.exists():
+    if path.is_file():
+        if _is_fleet_global_halt_mirror(path):
+            _atomic_write_json(path, payload)
+            return "WROTE"
         return "ALREADY_HALTED"
+    if os.path.lexists(path):
+        raise KillSwitchError("NON_REGULAR_HALT_PATH", f"Non-regular path blocks HALT target: {path.name}")
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
@@ -409,6 +430,13 @@ def _write_halt_preserve_existing(path: Path, payload: Mapping[str, Any]) -> str
             os.link(str(tmp), str(path))
             return "WROTE"
         except FileExistsError:
+            if path.is_symlink():
+                raise KillSwitchError("SYMLINK_FORBIDDEN", "Refusing symlink HALT target") from None
+            if not path.is_file():
+                raise KillSwitchError("NON_REGULAR_HALT_PATH", f"Non-regular path blocks HALT target: {path.name}") from None
+            if _is_fleet_global_halt_mirror(path):
+                _atomic_write_json(path, payload)
+                return "WROTE"
             return "ALREADY_HALTED"
         except OSError:
             # Filesystem without hardlink support: fallback to exclusive create
@@ -421,6 +449,13 @@ def _write_halt_preserve_existing(path: Path, payload: Mapping[str, Any]) -> str
                     os.close(fd2)
                 return "WROTE"
             except FileExistsError:
+                if path.is_symlink():
+                    raise KillSwitchError("SYMLINK_FORBIDDEN", "Refusing symlink HALT target") from None
+                if not path.is_file():
+                    raise KillSwitchError("NON_REGULAR_HALT_PATH", f"Non-regular path blocks HALT target: {path.name}") from None
+                if _is_fleet_global_halt_mirror(path):
+                    _atomic_write_json(path, payload)
+                    return "WROTE"
                 return "ALREADY_HALTED"
     finally:
         if fd is not None:
@@ -592,10 +627,12 @@ class TelegramKillSwitchBot:
         self._transport = transport
         self._extra_secrets: tuple[str, ...] = (config.bot_token,) if config.bot_token else ()
         self._replay_path = _safe_paper_path(config.root, "telegram_killswitch/replay_state.json")
+        self._poll_offset_path = _safe_paper_path(config.root, "telegram_killswitch/poll_offset.json")
         self._tap_path = _safe_paper_path(config.root, "telegram_killswitch/tap_requests.json")
         self._audit_path = _safe_paper_path(config.root, "telegram_killswitch/audit.jsonl")
         self._global_halt_path = _safe_paper_path(config.root, "GLOBAL_HALT")
         self._heartbeat_path = _safe_paper_path(config.root, "telegram_killswitch/heartbeat.json")
+        self._poll_offset: int = self._load_poll_offset()
 
     def _scrub(self, text: Any) -> str:
         return scrub_sensitive_text(text, extra_secrets=self._extra_secrets)
@@ -634,6 +671,30 @@ class TelegramKillSwitchBot:
                 "updated_at_utc": _utc_iso(now_s),
             },
         )
+
+    def _load_poll_offset(self) -> int:
+        """Read durable getUpdates poll offset (separate from authenticated anti-replay watermark)."""
+        if not self._poll_offset_path.exists():
+            return 0
+        try:
+            data = _read_regular_json(self._poll_offset_path)
+            val = data.get("next_offset")
+            return val if (type(val) is int and val >= 0) else 0
+        except Exception:
+            return 0
+
+    def _save_poll_offset(self, next_offset: int, now_s: int) -> None:
+        try:
+            _atomic_write_json(
+                self._poll_offset_path,
+                {
+                    "schema": "apex.telegram_killswitch.poll_offset.v1",
+                    "next_offset": next_offset,
+                    "updated_at_utc": _utc_iso(now_s),
+                },
+            )
+        except OSError:
+            pass
 
     # --- tap approval store (high-size optional tap, TTL fail-closed) ---
     def _load_taps(self) -> dict[str, dict[str, Any]]:
@@ -726,16 +787,20 @@ class TelegramKillSwitchBot:
             "update_id": update_id,
         }
 
-    def _exec_halt_all(self, *, update_id: int, now_s: int) -> CommandResult:
-        """Atomically assert GLOBAL_HALT AND propagate per-bot/per-desk HALTs (never blocked)."""
-        global_payload = self._halt_payload(scope="GLOBAL_ALL", update_id=update_id, now_s=now_s)
-        _atomic_write_json(self._global_halt_path, global_payload)
-
-        halted: list[str] = ["state/paper/GLOBAL_HALT"]
-        wrote_count = 1
+    def _exec_halt_all(self, *, update_id: int, now_s: int, age_s: int | None = None) -> CommandResult:
+        """Atomically propagate per-bot/per-desk HALTs BEFORE GLOBAL_HALT (never blocked)."""
+        halted: list[str] = []
+        wrote_count = 0
         preserved_count = 0
+        desks_halted_ok = 0
+        bots_halted_ok = 0
+        desk_set = frozenset(APEX_DESKS)
+        bot_set = frozenset(ZERO_CAP_BOTS)
+        failed_targets: list[str] = []
         errors: list[str] = []
 
+        # Write per-target HALTs BEFORE GLOBAL_HALT so fleet_supervisor cannot race to write
+        # mirror markers ahead of Telegram's durable per-bot HALT payloads.
         for target_id, rel in MANAGED_HALT_TARGETS.items():
             try:
                 p = _safe_paper_path(self.config.root, rel)
@@ -743,25 +808,50 @@ class TelegramKillSwitchBot:
                     p,
                     self._halt_payload(scope=f"PROPAGATED:{target_id}", update_id=update_id, now_s=now_s),
                 )
-                halted.append(f"state/paper/{rel}")
-                if outcome == "WROTE":
-                    wrote_count += 1
+                if outcome in {"WROTE", "ALREADY_HALTED"}:
+                    halted.append(f"state/paper/{rel}")
+                    if target_id in desk_set:
+                        desks_halted_ok += 1
+                    elif target_id in bot_set:
+                        bots_halted_ok += 1
+                    if outcome == "WROTE":
+                        wrote_count += 1
+                    else:
+                        preserved_count += 1
                 else:
-                    preserved_count += 1
+                    failed_targets.append(target_id)
+                    errors.append(f"{target_id}:unexpected_outcome:{outcome}")
             except Exception as exc:
+                failed_targets.append(target_id)
                 errors.append(f"{target_id}:{self._scrub(exc)}")
 
-        reply = self._scrub(
-            f"APEX GLOBAL HALT ACTIVE ({_utc_iso(now_s)})\n"
-            f"- GLOBAL_HALT: WRITTEN\n"
-            f"- Desks halted: {len(APEX_DESKS)}/{len(APEX_DESKS)}\n"
-            f"- Zero-cap bots halted: {len(ZERO_CAP_BOTS)}/{len(ZERO_CAP_BOTS)}\n"
-            f"- Files newly written: {wrote_count}, existing preserved: {preserved_count}"
-            + (f"\n- Warnings: {len(errors)}" if errors else "")
+        global_payload = self._halt_payload(scope="GLOBAL_ALL", update_id=update_id, now_s=now_s)
+        _atomic_write_json(self._global_halt_path, global_payload)
+        halted.insert(0, "state/paper/GLOBAL_HALT")
+        wrote_count += 1
+
+        partial = bool(failed_targets)
+        header = (
+            f"APEX GLOBAL HALT PARTIAL ({_utc_iso(now_s)})"
+            if partial
+            else f"APEX GLOBAL HALT ACTIVE ({_utc_iso(now_s)})"
         )
+        lines = [
+            header,
+            "- GLOBAL_HALT: WRITTEN",
+            f"- Desks halted: {desks_halted_ok}/{len(APEX_DESKS)}",
+            f"- Zero-cap bots halted: {bots_halted_ok}/{len(ZERO_CAP_BOTS)}",
+            f"- Files newly written: {wrote_count}, existing preserved: {preserved_count}",
+        ]
+        if age_s is not None:
+            lines.append(f"- Message age: {age_s}s")
+        for tid in failed_targets:
+            lines.append(f"- FAILED: {tid}")
+        lines.append(f"- {HALT_SCOPE_DISCLAIMER}")
+        reply = self._scrub("\n".join(lines))
         return CommandResult(
-            ok=True,
-            code="GLOBAL_HALT_WRITTEN",
+            ok=not partial,
+            code="GLOBAL_HALT_PARTIAL" if partial else "GLOBAL_HALT_WRITTEN",
             authorized=True,
             command="/halt all",
             update_id=update_id,
@@ -769,14 +859,20 @@ class TelegramKillSwitchBot:
             halted_paths=tuple(halted),
             details={
                 "global_halt_active": True,
+                "desks_halted": desks_halted_ok,
+                "desks_total": len(APEX_DESKS),
+                "bots_halted": bots_halted_ok,
+                "bots_total": len(ZERO_CAP_BOTS),
                 "wrote_count": wrote_count,
                 "preserved_count": preserved_count,
+                "failed_targets": list(failed_targets),
                 "error_count": len(errors),
+                **({"age_s": age_s} if age_s is not None else {}),
             },
         )
 
-    def _exec_halt_target(self, target_raw: str, *, update_id: int, now_s: int) -> CommandResult:
-        """Atomically halt ONE strictly allowlisted desk or zero-cap bot (blocks path traversal)."""
+    def _exec_halt_target(self, target_raw: str, *, update_id: int, now_s: int, age_s: int | None = None) -> CommandResult:
+        """Atomically halt ONE strictly allowlisted desk or zero-cap bot without overwriting breaker HALTs."""
         candidate = target_raw.strip().lower()
         if (
             not candidate
@@ -800,21 +896,34 @@ class TelegramKillSwitchBot:
 
         rel = MANAGED_HALT_TARGETS[candidate]
         p = _safe_paper_path(self.config.root, rel)
-        _atomic_write_json(p, self._halt_payload(scope=f"TARGET:{candidate}", update_id=update_id, now_s=now_s))
-        reply = self._scrub(
-            f"APEX TARGET HALT ACTIVE ({_utc_iso(now_s)})\n"
-            f"- Target: {candidate}\n"
-            f"- Status: HALTED"
+        outcome = _write_halt_preserve_existing(
+            p,
+            self._halt_payload(scope=f"TARGET:{candidate}", update_id=update_id, now_s=now_s),
         )
+        already = outcome == "ALREADY_HALTED"
+        lines = [
+            f"APEX TARGET HALT ACTIVE ({_utc_iso(now_s)})",
+            f"- Target: {candidate}",
+            "- Status: ALREADY HALTED (existing HALT preserved)" if already else "- Status: HALTED",
+        ]
+        if age_s is not None:
+            lines.append(f"- Message age: {age_s}s")
+        lines.append(f"- {HALT_SCOPE_DISCLAIMER}")
+        reply = self._scrub("\n".join(lines))
         return CommandResult(
             ok=True,
-            code="DESK_HALT_WRITTEN",
+            code="DESK_HALT_ALREADY_PRESENT" if already else "DESK_HALT_WRITTEN",
             authorized=True,
             command=f"/halt {candidate}",
             update_id=update_id,
             reply_text=reply,
             halted_paths=(f"state/paper/{rel}",),
-            details={"target": candidate, "halted": True},
+            details={
+                "target": candidate,
+                "halted": True,
+                "existing_preserved": already,
+                **({"age_s": age_s} if age_s is not None else {}),
+            },
         )
 
     def _read_optional_decimal(self, obj: Mapping[str, Any], *keys: str) -> Decimal | None:
@@ -1248,35 +1357,7 @@ class TelegramKillSwitchBot:
             self._append_audit({"at": _utc_iso(now), "code": "AUTH_DENIED", "update_id": update_id})
             return CommandResult(ok=False, code="AUTH_DENIED", authorized=False, command=None, update_id=update_id, reply_text=None)
 
-        # Step 2: Message timestamp freshness & future-skew guard
-        msg_date = message.get("date")
-        if type(msg_date) is not int or msg_date <= 0:
-            self._append_audit({"at": _utc_iso(now), "code": "INVALID_MESSAGE_DATE", "update_id": update_id})
-            return CommandResult(ok=False, code="INVALID_MESSAGE_DATE", authorized=True, command=None, update_id=update_id, reply_text=None)
-
-        if now - msg_date > self.config.max_message_age_s:
-            self._append_audit({"at": _utc_iso(now), "code": "STALE_MESSAGE", "update_id": update_id, "age_s": now - msg_date})
-            return CommandResult(
-                ok=False,
-                code="STALE_MESSAGE",
-                authorized=True,
-                command=None,
-                update_id=update_id,
-                reply_text=f"REJECTED: stale message (age {now - msg_date}s > {self.config.max_message_age_s}s).",
-            )
-
-        if msg_date - now > self.config.max_future_skew_s:
-            self._append_audit({"at": _utc_iso(now), "code": "FUTURE_MESSAGE", "update_id": update_id})
-            return CommandResult(
-                ok=False,
-                code="FUTURE_MESSAGE",
-                authorized=True,
-                command=None,
-                update_id=update_id,
-                reply_text="REJECTED: future-dated message outside clock skew tolerance.",
-            )
-
-        # Step 3: Parse command early so we know if it is pure risk-reduction (/halt)
+        # Step 2: Parse command BEFORE freshness checks so authenticated /halt can bypass stale/future rejection
         raw_text = message.get("text")
         if not isinstance(raw_text, str) or not raw_text.strip():
             return CommandResult(ok=False, code="EMPTY_COMMAND", authorized=True, command=None, update_id=update_id, reply_text=None)
@@ -1294,6 +1375,36 @@ class TelegramKillSwitchBot:
         cmd = m_cmd.group(1).lower()
         args = parts[1:]
 
+        # Step 3: Message timestamp freshness & future-skew guard (bypassed for pure risk-reduction /halt)
+        msg_date = message.get("date")
+        if type(msg_date) is not int or msg_date <= 0:
+            self._append_audit({"at": _utc_iso(now), "code": "INVALID_MESSAGE_DATE", "update_id": update_id})
+            return CommandResult(ok=False, code="INVALID_MESSAGE_DATE", authorized=True, command=cmd, update_id=update_id, reply_text=None)
+
+        age_s = now - msg_date
+        if cmd != "/halt":
+            if age_s > self.config.max_message_age_s:
+                self._append_audit({"at": _utc_iso(now), "code": "STALE_MESSAGE", "update_id": update_id, "age_s": age_s})
+                return CommandResult(
+                    ok=False,
+                    code="STALE_MESSAGE",
+                    authorized=True,
+                    command=cmd,
+                    update_id=update_id,
+                    reply_text=f"REJECTED: stale message (age {age_s}s > {self.config.max_message_age_s}s).",
+                )
+
+            if msg_date - now > self.config.max_future_skew_s:
+                self._append_audit({"at": _utc_iso(now), "code": "FUTURE_MESSAGE", "update_id": update_id, "age_s": age_s})
+                return CommandResult(
+                    ok=False,
+                    code="FUTURE_MESSAGE",
+                    authorized=True,
+                    command=cmd,
+                    update_id=update_id,
+                    reply_text="REJECTED: future-dated message outside clock skew tolerance.",
+                )
+
         # Step 4: Durable monotonically increasing update_id anti-replay guard
         last_uid, replay_healthy = self._load_last_update_id()
         if not replay_healthy:
@@ -1307,7 +1418,7 @@ class TelegramKillSwitchBot:
                     update_id=update_id,
                     reply_text="FAILED CLOSED: anti-replay state file unreadable.",
                 )
-            # Risk reduction (/halt) is never blocked by corrupt replay metadata once auth+freshness pass
+            # Risk reduction (/halt) is never blocked by corrupt replay metadata once owner auth passes
         elif update_id <= last_uid:
             self._append_audit({"at": _utc_iso(now), "code": "REPLAY_UPDATE_ID", "update_id": update_id, "last_update_id": last_uid})
             return CommandResult(
@@ -1319,11 +1430,12 @@ class TelegramKillSwitchBot:
                 reply_text="REJECTED: replayed update_id.",
             )
 
-        # Persist anti-replay high-watermark for accepted authenticated update
-        try:
-            self._save_last_update_id(max(update_id, last_uid), now)
-        except OSError:
-            if cmd != "/halt":
+        # For non-/halt commands, persist anti-replay watermark BEFORE dispatch (fail closed on write error).
+        # For /halt, persist AFTER dispatch succeeds so an unhandled OSError writing GLOBAL_HALT retries cleanly.
+        if cmd != "/halt":
+            try:
+                self._save_last_update_id(max(update_id, last_uid), now)
+            except OSError:
                 return CommandResult(
                     ok=False,
                     code="REPLAY_PERSIST_ERROR",
@@ -1354,9 +1466,9 @@ class TelegramKillSwitchBot:
             )
         elif cmd == "/halt":
             if not args or (len(args) == 1 and args[0].strip().lower() == "all"):
-                res = self._exec_halt_all(update_id=update_id, now_s=now)
+                res = self._exec_halt_all(update_id=update_id, now_s=now, age_s=age_s)
             elif len(args) == 1:
-                res = self._exec_halt_target(args[0], update_id=update_id, now_s=now)
+                res = self._exec_halt_target(args[0], update_id=update_id, now_s=now, age_s=age_s)
             else:
                 res = CommandResult(
                     ok=False,
@@ -1366,6 +1478,10 @@ class TelegramKillSwitchBot:
                     update_id=update_id,
                     reply_text="HALT REJECTED: usage /halt | /halt all | /halt <desk_id>.",
                 )
+            try:
+                self._save_last_update_id(max(update_id, last_uid), now)
+            except OSError:
+                pass
         elif cmd == "/status":
             res = self._exec_status(update_id=update_id, now_s=now)
         elif cmd == "/approve_tap":
@@ -1392,14 +1508,17 @@ class TelegramKillSwitchBot:
                 reply_text="Unknown command. Supported: /halt [all|<desk_id>], /status, /approve_tap <id>, /reject_tap <id>.",
             )
 
-        self._append_audit({
+        audit_rec: dict[str, Any] = {
             "at": _utc_iso(now),
             "code": res.code,
             "ok": res.ok,
             "command": res.command,
             "update_id": update_id,
             "halted_count": len(res.halted_paths),
-        })
+        }
+        if cmd == "/halt":
+            audit_rec["age_s"] = age_s
+        self._append_audit(audit_rec)
         return res
 
     # --- polling loop using injectable transport ---
@@ -1419,7 +1538,8 @@ class TelegramKillSwitchBot:
         now = _validate_positive_int(now_s, "now_s")
         call = self._require_transport()
         last_uid, healthy = self._load_last_update_id()
-        offset = (last_uid + 1) if (healthy and last_uid >= 0) else 0
+        replay_offset = (last_uid + 1) if (healthy and last_uid >= 0) else 0
+        offset = max(self._poll_offset, self._load_poll_offset(), replay_offset)
         try:
             resp = call("getUpdates", {"offset": offset, "timeout": 0, "allowed_updates": ["message"]}, timeout_s)
         except Exception as exc:
@@ -1431,7 +1551,13 @@ class TelegramKillSwitchBot:
 
         results: list[CommandResult] = []
         for upd in updates:
+            # Advance poll offset per update ONLY AFTER handle_update returns cleanly so denied/stale/malformed
+            # updates never stall polling, while an unhandled exception (e.g. OSError writing GLOBAL_HALT) retries.
             res = self.handle_update(upd, now_s=now)
+            upd_id = upd.get("update_id") if isinstance(upd, Mapping) else None
+            if type(upd_id) is int and upd_id >= 0 and upd_id + 1 > self._poll_offset:
+                self._poll_offset = upd_id + 1
+                self._save_poll_offset(self._poll_offset, now)
             results.append(res)
             # NEVER send a reply to an unauthorized sender!
             if res.authorized and res.reply_text:
@@ -1527,8 +1653,8 @@ def run_dry_run_simulation() -> dict[str, Any]:
         updates_queue = [
             # 1. Unauthorized sender -> AUTH_DENIED (no reply, no last_update_id poison)
             {"update_id": 999, "message": {"chat": {"id": 666_666}, "date": now_s - 2, "text": "/status"}},
-            # 2. Stale owner message -> STALE_MESSAGE
-            {"update_id": 100, "message": {"chat": {"id": owner_chat_id}, "date": now_s - 300, "text": "/halt all"}},
+            # 2. Stale owner non-halt message -> STALE_MESSAGE
+            {"update_id": 100, "message": {"chat": {"id": owner_chat_id}, "date": now_s - 300, "text": "/status"}},
             # 3. Valid /status
             {"update_id": 101, "message": {"chat": {"id": owner_chat_id}, "date": now_s - 5, "text": "/status"}},
             # 4. Path traversal attempt -> INVALID_DESK_ID
