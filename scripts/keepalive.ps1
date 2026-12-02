@@ -97,14 +97,64 @@ if ($lines.Count -eq 3) {
     }
 }
 
+function Get-ApexLockState($root, $python, $loopName) {
+    if (-not (Test-Path -LiteralPath (Join-Path $root "apex\singleton.py"))) { return 2 }
+    $before = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { Push-Location $root; & $python -m apex.singleton held $loopName 2>$null | Out-Null; $code = $LASTEXITCODE }
+    finally { Pop-Location; $ErrorActionPreference = $before }
+    return $code
+}
+
+function Test-ManagedApexProcess($root, $python, $loopName, [int]$procId, $pidFile) {
+    # Verify PID still belongs to our managed APEX loop before Stop-Process:
+    # lock held, python process, started before/at pidfile write, expected module, and checkout path.
+    $expectedModules = @{ "stack_testnet" = "apex.live.stack_testnet"; "fast_watch" = "apex.live.fast_watch" }
+    $expectedMod = $expectedModules[$loopName]
+    if (-not $expectedMod -or $procId -le 0 -or -not (Test-Path -LiteralPath $pidFile)) { return $false }
+    if ((Get-ApexLockState $root $python $loopName) -ne 0) { return $false }
+    $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    if (-not $p -or $p.ProcessName -notmatch '^pythonw?$') { return $false }
+    try {
+        $pidWriteUtc = (Get-Item -LiteralPath $pidFile -ErrorAction Stop).LastWriteTimeUtc
+        if ($p.StartTime.ToUniversalTime() -gt $pidWriteUtc.AddSeconds(5)) { return $false }
+    } catch { return $false }
+    $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $procId" -ErrorAction SilentlyContinue
+    if (-not $cim -or -not $cim.CommandLine) { return $false }
+    $modPat = "(?<![^\s\\/])" + [regex]::Escape($expectedMod) + "(?!\S)"
+    if ($cim.CommandLine -notmatch $modPat) { return $false }
+    $normRoot = [IO.Path]::GetFullPath($root).TrimEnd('\')
+    $before = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $cwd = & $python -c "import psutil,sys; print(psutil.Process(int(sys.argv[1])).cwd())" $procId 2>$null
+        $cwdCode = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $before }
+    if ($cwdCode -eq 0 -and $cwd) {
+        $firstCwd = ([string]($cwd | Select-Object -First 1)).Trim()
+        if ($firstCwd) {
+            return [string]::Equals([IO.Path]::GetFullPath($firstCwd).TrimEnd('\'), $normRoot, [StringComparison]::OrdinalIgnoreCase)
+        }
+    }
+    $cmdArgs = $cim.CommandLine.TrimStart()
+    if ($cmdArgs.StartsWith('"')) {
+        $endQ = $cmdArgs.IndexOf('"', 1)
+        $cmdArgs = if ($endQ -gt 0) { $cmdArgs.Substring($endQ + 1) } else { "" }
+    } else {
+        $cmdArgs = $cmdArgs -replace '^\S+', ''
+    }
+    $rootPat = '(?<![^\s\x22\x27])' + [regex]::Escape($normRoot) + '(?=[\\/\s\x22\x27]|$)'
+    return [bool]($cmdArgs.Replace('/', '\') -match $rootPat)
+}
+
 # A restart the owner asked for: state\testnet\RESTART makes this run stop the testnet copy and the fast watch
-# (the PIDs their locks name, only if they are python) so they start again below on the current code, runner.txt and gear.txt. The loops run in the task's
+# (the PIDs their locks name, only after verifying lock, creation time, module and checkout path) so they start again below on the current code, runner.txt and gear.txt. The loops run in the task's
 # own session, where an ordinary window cannot stop them (2026-11-15). Never while a pass holds the runners' state lock, so no order
 # is cut off mid-cycle; the flag then waits for the next run.
 $restartFlag = Join-Path $root "state\testnet\RESTART"
 $stateLock = Join-Path $root "state\hl_core_exec\.lock"
-if (Test-Path $restartFlag) {
-    if (Test-Path $stateLock) {
+if (Test-Path -LiteralPath $restartFlag) {
+    if (Test-Path -LiteralPath $stateLock) {
         Note "restart requested, waiting: a runner pass holds state\hl_core_exec\.lock"
     } else {
       # The engine's own lock (byte 0 of state\hl_core_exec\.lock.os.lock, fix/laneA fd17cce): a pass on the new code holds it for its
@@ -119,19 +169,37 @@ if (Test-Path $restartFlag) {
         $deferred = $false
         foreach ($n in @("stack_testnet", "fast_watch")) {
             $pidFile = Join-Path $root "state\locks\$n.pid"
-            if (-not (Test-Path $pidFile)) { continue }
             $procId = 0
-            if (-not [int]::TryParse((Get-Content $pidFile -Raw).Trim(), [ref]$procId)) { continue }
-            $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
-            if ($p -and $p.ProcessName -match '^pythonw?$') {
+            $havePid = (Test-Path -LiteralPath $pidFile) -and [int]::TryParse((Get-Content -LiteralPath $pidFile -Raw).Trim(), [ref]$procId)
+            $stopped = $false
+            if ($havePid -and (Test-ManagedApexProcess $root $python $n $procId $pidFile)) {
                 # Looked at again just before each stop: a pass may have taken the lock since the look above (review, 2026-11-18).
                 if (Test-Path $stateLock) {
                     $deferred = $true
                     Note "restart requested, waiting: a runner pass took state\hl_core_exec\.lock before $n was stopped"
                     break
                 }
-                Stop-Process -Id $procId -Force
-                Note "stopped $n PID $procId on the owner's restart request"
+                try {
+                    Stop-Process -Id $procId -Force -ErrorAction Stop
+                    $stopped = $true
+                    Note "stopped $n PID $procId on the owner's restart request"
+                } catch {
+                    if (-not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) {
+                        $stopped = $true
+                        Note "$n PID $procId exited before Stop-Process on the owner's restart request"
+                    } else {
+                        Note "restart could not stop $n PID ${procId}: $($_.Exception.Message)"
+                    }
+                }
+            } elseif ($havePid -and (Get-Process -Id $procId -ErrorAction SilentlyContinue)) {
+                Note "restart skipped $n PID ${procId}: process failed managed APEX identity check"
+            }
+            if (-not $stopped) {
+                $lockState = Get-ApexLockState $root $python $n
+                if ($lockState -ne 1) {
+                    $deferred = $true
+                    Note "restart deferred: $n singleton lock still not free (exit $lockState); keeping RESTART for the owning session"
+                }
             }
         }
         if (-not $deferred) {

@@ -46,8 +46,10 @@ function Finish($code) {
     Write-Host "==================== SUMMARY ===================="
     $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
     $bad = @($rows | Where-Object { $_.Result -like "FAILED*" }).Count
-    if ($bad) { Write-Host "$bad item(s) FAILED. Send logs\install_tasks.txt to whoever looks after APEX." -ForegroundColor Red }
-    else { Write-Host "All done. APEX will now start by itself after a restart, without anyone logging in." -ForegroundColor Green }
+    if ($bad) {
+        Write-Host "$bad item(s) FAILED. Send logs\install_tasks.txt to whoever looks after APEX." -ForegroundColor Red
+        if ($code -eq 0) { $code = 1 }
+    } else { Write-Host "All done. APEX will now start by itself after a restart, without anyone logging in." -ForegroundColor Green }
     Write-Host "Not done by this script, on purpose: the real-money loop is never started automatically. After a power cut, open the"
     Write-Host "Control Center and, only if you had it running, start it again yourself with 'APEX Mainnet.bat' (docs\RUNBOOK.md)."
     Write-Host "Saved to logs\install_tasks.txt."
@@ -240,4 +242,5 @@ try {
 
 Row "APEX Mainnet" "NOT scheduled, on purpose: after a restart it stays off until you start it (docs\RUNBOOK.md)"
 Row "BIOS" "check once by hand: 'Restore on AC power loss' = Power On (docs\RUNBOOK.md)"
-Finish 0
+$failedCount = @($rows | Where-Object { $_.Result -like "FAILED*" }).Count
+Finish $(if ($failedCount -gt 0) { 1 } else { 0 })

@@ -90,20 +90,53 @@ def _write_replace(path: Path, raw: bytes) -> None:
             pass
 
 
+# Sensitive/ephemeral unlinked markers: never write a .bak copy so arming/key flags cannot leak into recovery bundles or resurrect on unlink.
+_NO_BAK_NAMES = frozenset({"ARMED", "ARMED.host", "server_key.json", "HALT", "FLATTEN", "RESUME", "RESTART"})
+
+
+def _is_sticky_risk_trip(p: Path, raw: bytes) -> bool:
+    """OMS L7 (BAK_TRIP_STICKY): a tripped risk.json persists to .bak first so a locked replace never drops a live risk trip."""
+    if p.name != "risk.json":
+        return False
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return False
+    return isinstance(obj, dict) and bool(obj.get("tripped"))
+
+
 def write_durable(path: Union[str, Path], data, indent: Optional[int] = 1, default=None, backup: bool = True) -> None:
     """Writes data (bytes, str, or anything json.dumps takes) to path so that a power cut leaves either the old file or the new one:
-    a temporary name of this write's own, flushed and fsync'd, then replace_retry. With backup, the NEW bytes are written first to
-    path + '.bak' the same way, then to path: a reader falling back to the .bak never gets a version older than the last one written
-    (review of lane E1: keeping the previous version as .bak let a damaged, newly tripped risk.json fall back to the untripped state
-    before it). A torn .bak write leaves path, the version before, intact. Raises OSError as open() does."""
+    a temporary name of this write's own, flushed and fsync'd, then replace_retry. Path is replaced FIRST and only once that succeeds is
+    path + '.bak' refreshed atomically (best-effort so a .bak lock never raises after p is committed, and a failed p replace never
+    overwrites or loses the prior known-good .bak). Exception: a tripped risk.json persists to .bak first (OMS L7 BAK_TRIP_STICKY),
+    still committing p even if .bak is locked before propagating any .bak error. Sensitive/ephemeral markers (_NO_BAK_NAMES) never
+    write a .bak copy. Raises OSError as open() does."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     raw = _encode(data, indent, default)
     as_json = not isinstance(data, (bytes, bytearray, memoryview, str)) or p.suffix == ".json"
-    if backup and _good(raw, as_json):
-        _write_replace(p.with_name(p.name + BAK), raw)
+    want_bak = backup and p.name not in _NO_BAK_NAMES and _good(raw, as_json)
+    if want_bak and _is_sticky_risk_trip(p, raw):
+        bak_err: Optional[OSError] = None
+        try:
+            _write_replace(p.with_name(p.name + BAK), raw)
+            _fsync_dir(p.parent)
+        except OSError as exc:
+            bak_err = exc
+        _write_replace(p, raw)
+        _fsync_dir(p.parent)
+        if bak_err is not None:
+            raise bak_err
+        return
     _write_replace(p, raw)
     _fsync_dir(p.parent)
+    if want_bak:
+        try:
+            _write_replace(p.with_name(p.name + BAK), raw)
+            _fsync_dir(p.parent)
+        except OSError:
+            pass
 
 
 def _tell_corrupt(p: Path, used_bak: bool, notify: Optional[Callable[[str], object]]) -> None:
@@ -135,38 +168,66 @@ def _tell_corrupt(p: Path, used_bak: bool, notify: Optional[Callable[[str], obje
         pass
 
 
+def _read_bytes_retry(p: Path, tries: int = 4, wait_s: float = 0.05) -> bytes:
+    """Read raw bytes, retrying brief Windows PermissionError sharing violations."""
+    attempts = max(tries, 1)
+    for i in range(attempts):
+        try:
+            return p.read_bytes()
+        except PermissionError:
+            if i == attempts - 1:
+                raise
+            time.sleep(wait_s)
+    raise AssertionError("unreachable")
+
+
 def read_json_safe(path: Union[str, Path], default=None, strict: bool = False, notify: Optional[Callable[[str], object]] = None,
-                   status: Optional[dict] = None):
-    """The JSON in path; a copy of default when there is no file. A file that cannot be read as JSON (zeros after a power cut, half a
-    document, bad bytes) falls back to path + '.bak' and tells the owner once. With neither readable: strict raises CorruptFile (for a
-    caller that must not run on a guess), otherwise default. OSError other than a missing file is raised as before. status, when given,
-    gets "source": "main", "bak", "default" (no file) or "unreadable" (neither file read: the default returned, or CorruptFile)."""
+                   status: Optional[dict] = None, recover_missing: bool = False):
+    """The JSON in path; a copy of default when there is no file (unless recover_missing=True and path + '.bak' exists). Retries brief
+    PermissionError on Windows. A file that cannot be read as JSON (zeros after a power cut, half a document, bad bytes) falls back to
+    path + '.bak' and tells the owner once. With neither readable: strict raises CorruptFile (for a caller that must not run on a guess),
+    otherwise default. OSError other than a missing file is raised as before (including OSError on .bak when recover_missing=True and
+    path is missing). status, when given, gets "source": "main", "bak", "default" (no file) or "unreadable" (neither file read)."""
     p = Path(path)
     st = status if status is not None else {}
+    missing = False
     try:
-        raw = p.read_bytes()
+        raw = _read_bytes_retry(p)
     except FileNotFoundError:
-        st["source"] = "default"
-        return copy.deepcopy(default)
+        if not recover_missing:
+            st["source"] = "default"
+            return copy.deepcopy(default)
+        missing = True
+    if not missing:
+        try:
+            out = json.loads(raw.decode("utf-8"))
+            st["source"] = "main"
+            mark = p.with_name(p.name + CORRUPT_MARK)
+            if mark.exists():
+                try:
+                    mark.unlink()
+                except OSError:
+                    pass
+            return out
+        except ValueError:
+            pass
     try:
-        out = json.loads(raw.decode("utf-8"))
-        st["source"] = "main"
-        mark = p.with_name(p.name + CORRUPT_MARK)
-        if mark.exists():
-            try:
-                mark.unlink()
-            except OSError:
-                pass
-        return out
-    except ValueError:
-        pass
-    try:
-        out = json.loads(p.with_name(p.name + BAK).read_bytes().decode("utf-8"))
-        st["source"] = "bak"
-        _tell_corrupt(p, True, notify)
-        return out
-    except (OSError, ValueError):
-        pass
+        bak_raw = _read_bytes_retry(p.with_name(p.name + BAK))
+    except FileNotFoundError:
+        if missing:
+            st["source"] = "default"
+            return copy.deepcopy(default)
+    except OSError:
+        if missing:
+            raise
+    else:
+        try:
+            out = json.loads(bak_raw.decode("utf-8"))
+            st["source"] = "bak"
+            _tell_corrupt(p, True, notify)
+            return out
+        except ValueError:
+            pass
     st["source"] = "unreadable"
     _tell_corrupt(p, False, notify)
     if strict:
@@ -246,26 +307,40 @@ def write_csv(df, path: Union[str, Path], **kw) -> None:
     _write_frame(path, lambda tmp: df.to_csv(tmp, **kw))
 
 
+def _is_parquet_parse_error(exc: BaseException) -> bool:
+    """True for ValueError (ArrowInvalid) or pyarrow 23+ thrift/snappy/footer OSError with errno is None.
+    PermissionError, FileNotFoundError, and any OSError with a real OS errno/winerror stay False so callers fail closed."""
+    if isinstance(exc, ValueError):
+        return True
+    if isinstance(exc, OSError):
+        return (
+            not isinstance(exc, (PermissionError, FileNotFoundError))
+            and exc.errno is None
+            and getattr(exc, "winerror", None) is None
+        )
+    return False
+
+
 def read_parquet_or_aside(path: Union[str, Path], notes: Optional[list] = None, retry_s: float = 0.2):
     """For a cache this process owns and rewrites: the frame, or None when there is none (fetch it whole). A file that does not parse
-    (ValueError, which pyarrow's ArrowInvalid is) on a second read too is moved aside to <name>.bad-<time> and None returned, so the caller
-    fetches again instead of failing every hour. An OSError (PermissionError while another process holds it, a disk fault) is raised: this
-    pass skips the file and must not write it. If the move aside fails, the parse error is raised, so the file is never overwritten."""
+    (ValueError / ArrowInvalid, or pyarrow 23+ OSError with errno is None) on a second read too is moved aside to <name>.bad-<time> and
+    None returned, so the caller fetches again instead of failing every hour. PermissionError, FileNotFoundError, and any OSError with a
+    non-None errno are raised: this pass skips the file and must not write it. If the move aside fails, the error is raised."""
     import pandas as pd
     path = Path(path)
     if not path.exists():
         return None
     try:
         return pd.read_parquet(path)
-    except OSError:
-        raise
-    except ValueError:
+    except (OSError, ValueError) as e:
+        if not _is_parquet_parse_error(e):
+            raise
         time.sleep(retry_s)                                    # a writer from before F-3 may have been mid-write: read once more
     try:
         return pd.read_parquet(path)
-    except OSError:
-        raise
-    except ValueError as e:
+    except (OSError, ValueError) as e:
+        if not _is_parquet_parse_error(e):
+            raise
         aside = path.with_name(f"{path.name}.bad-{time.strftime('%Y%m%dT%H%M%S')}")
         os.replace(path, aside)                                # raises if it cannot be moved: nothing then overwrites it
         if notes is not None:
@@ -288,18 +363,6 @@ def read_parquet_safe(path: Union[str, Path], notes: Optional[list] = None):
 
 
 def write_parquet_atomic(df, path: Union[str, Path], **kwargs) -> None:
-    """df.to_parquet(path) that cannot leave a half file at path: written beside it under a name of this write's own, then replace_retry.
-    Added 2026-11-20 (data-layer review): wallet_book.snap, gate_recorder.record and tape_lab.update wrote straight to the final name and
-    then treated "the file exists" as "this hour is done", so a kill mid-write left a truncated hour that was never retaken and that
-    failed every later read. A failed write leaves no file at path and removes its temporary."""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    try:
-        df.to_parquet(tmp, **kwargs)
-        replace_retry(tmp, p)
-    finally:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    """df.to_parquet(path) that cannot leave a half file at path: written beside it under a name of this write's own, fsync'd, then
+    replace_retry. A failed write leaves no file at path and removes its temporary."""
+    _write_frame(path, lambda tmp: df.to_parquet(tmp, **kwargs))
