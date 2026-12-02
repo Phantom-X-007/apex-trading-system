@@ -35,6 +35,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import (
+    ROUND_CEILING,
     ROUND_HALF_EVEN,
     Context,
     Decimal,
@@ -1324,3 +1325,417 @@ def prove_causality(
         "cuts_checked": len(prefix_hashes),
         "perturbations_checked": perturbation_names,
     }
+
+
+# ---------------------------------------------------------------------------
+# Wave 49-W2B additive extensions: Polymarket + Kalshi public API parsers,
+# NOAA GFS / NOAA NBM / ECMWF temperature + precipitation ensemble adapters,
+# venue fee & spread models, and optional pluggable public fetch orchestrator
+# (zero network imports inside this module — pure dependency-injected transport)
+# ---------------------------------------------------------------------------
+PUBLIC_WEATHER_API_ENDPOINTS: Mapping[str, str] = {
+    "polymarket_gamma_markets": "https://gamma-api.polymarket.com/markets",
+    "polymarket_clob_book": "https://clob.polymarket.com/book",
+    "kalshi_public_markets": "https://api.elections.kalshi.com/trade-api/v2/markets",
+    "noaa_gfs_open_meteo": "https://ensemble-api.open-meteo.com/v1/ensemble?models=gfs_seamless",
+    "noaa_nbm_open_meteo": "https://ensemble-api.open-meteo.com/v1/ensemble?models=ncep_nbm_conus",
+    "ecmwf_ifs_open_meteo": "https://ensemble-api.open-meteo.com/v1/ensemble?models=ecmwf_ifs025",
+}
+
+SUPPORTED_ENSEMBLE_MODELS: frozenset[str] = frozenset({
+    "NOAA_GFS",
+    "NOAA_NBM",
+    "ECMWF_ENS",
+    "ECMWF_IFS",
+})
+
+KALSHI_TAKER_FEE_MULT: Decimal = _D("0.07")
+KALSHI_MAKER_FEE_MULT: Decimal = _D("0.0175")
+_CENT: Decimal = _D("0.01")
+_HUNDRED: Decimal = _D("100")
+_BPS: Decimal = _D("10000")
+
+
+def compute_kalshi_fee_per_contract(price: Decimal, *, is_maker: bool = False) -> Decimal:
+    """Exact Decimal Kalshi fee schedule per $1 binary contract:
+    ``ceil(mult * P * (1 - P) * 100) / 100`` (taker mult 0.07, maker mult 0.0175)."""
+    p = _strict_open_unit(price, "kalshi.price")
+    if type(is_maker) is not bool:
+        raise WeatherMarketValidationError("is_maker must be a strict bool")
+    mult = KALSHI_MAKER_FEE_MULT if is_maker else KALSHI_TAKER_FEE_MULT
+    with localcontext(_CTX):
+        raw = mult * p * (_ONE - p)
+        return raw.quantize(_CENT, rounding=ROUND_CEILING)
+
+
+def compute_polymarket_spread_and_fee(
+    yes_bid: Decimal,
+    yes_ask: Decimal,
+    *,
+    taker_fee_bp: Decimal = _ZERO,
+) -> dict[str, Decimal]:
+    """Exact Decimal executable ask, bid-ask spread, and per-share fee for Polymarket CLOB."""
+    bid = _strict_open_unit(yes_bid, "polymarket.yes_bid")
+    ask = _strict_open_unit(yes_ask, "polymarket.yes_ask")
+    if bid >= ask:
+        raise WeatherMarketValidationError("polymarket requires yes_bid < yes_ask")
+    fee_bp = _strict_nonneg(taker_fee_bp, "polymarket.taker_fee_bp")
+    if fee_bp >= _BPS:
+        raise WeatherMarketValidationError("polymarket taker_fee_bp must be < 10000")
+    with localcontext(_CTX):
+        spread = ask - bid
+        mid = (ask + bid) / _D("2")
+        fee_per_share = ask * (fee_bp / _BPS)
+        no_ask = _ONE - bid
+        no_fee = no_ask * (fee_bp / _BPS)
+        return {
+            "yes_bid": bid,
+            "yes_ask": ask,
+            "yes_mid": mid,
+            "spread": spread,
+            "half_spread": spread / _D("2"),
+            "yes_fee": fee_per_share,
+            "no_ask": no_ask,
+            "no_fee": no_fee,
+        }
+
+
+def parse_polymarket_weather_payload(
+    payload: Mapping[str, Any],
+    *,
+    decision_ts_ms: int,
+    cfg: WeatherPricerConfig | None = None,
+) -> WeatherMarketSpec:
+    """Normalize a public Polymarket Gamma/CLOB weather market JSON dict into ``WeatherMarketSpec``."""
+    if not isinstance(payload, Mapping):
+        raise WeatherMarketValidationError("polymarket payload must be a mapping")
+    c = _validate_cfg(cfg)
+    raw_buckets = payload.get("buckets")
+    if not isinstance(raw_buckets, (list, tuple)) or len(raw_buckets) < 2:
+        raise WeatherMarketValidationError("polymarket payload requires >= 2 buckets")
+    taker_fee_bp = _strict_nonneg(payload.get("taker_fee_bp", _ZERO), "polymarket.taker_fee_bp")
+    parsed_buckets: list[WeatherBucketQuote] = []
+    for item in raw_buckets:
+        if not isinstance(item, Mapping):
+            raise WeatherMarketValidationError("polymarket bucket entry must be a mapping")
+        bid = _strict_open_unit(item["yes_bid"], "polymarket.yes_bid")
+        ask = _strict_open_unit(item["yes_ask"], "polymarket.yes_ask")
+        spread_info = compute_polymarket_spread_and_fee(bid, ask, taker_fee_bp=taker_fee_bp)
+        no_ask = _strict_open_unit(item.get("no_ask", spread_info["no_ask"]), "polymarket.no_ask")
+        parsed_buckets.append(
+            WeatherBucketQuote(
+                bucket_id=_strict_str(item["bucket_id"], "polymarket.bucket_id"),
+                venue="polymarket",
+                lower_bound=None if item.get("lower_bound") is None else _strict_decimal(item["lower_bound"], "lower_bound"),
+                upper_bound=None if item.get("upper_bound") is None else _strict_decimal(item["upper_bound"], "upper_bound"),
+                yes_ask=ask,
+                no_ask=no_ask,
+                yes_liquidity_usd=_strict_nonneg(item["yes_liquidity_usd"], "yes_liquidity_usd"),
+                no_liquidity_usd=_strict_nonneg(item["no_liquidity_usd"], "no_liquidity_usd"),
+                yes_fee=_strict_nonneg(item.get("yes_fee", spread_info["yes_fee"]), "yes_fee"),
+                no_fee=_strict_nonneg(item.get("no_fee", spread_info["no_fee"]), "no_fee"),
+                quote_ts_ms=_strict_int(item["quote_ts_ms"], "quote_ts_ms"),
+            )
+        )
+    spec = WeatherMarketSpec(
+        market_id=_strict_str(payload["market_id"], "market_id"),
+        station_id=_strict_str(payload["station_id"], "station_id").upper(),
+        metric=_strict_str(payload["metric"], "metric").upper(),
+        venue="polymarket",
+        target_date_utc=_strict_str(payload["target_date_utc"], "target_date_utc"),
+        settlement_ts_ms=_strict_int(payload["settlement_ts_ms"], "settlement_ts_ms", 1),
+        buckets=tuple(parsed_buckets),
+    )
+    return _coerce_market(spec, decision_ts_ms, c)
+
+
+def parse_kalshi_weather_payload(
+    payload: Mapping[str, Any],
+    *,
+    decision_ts_ms: int,
+    cfg: WeatherPricerConfig | None = None,
+) -> WeatherMarketSpec:
+    """Normalize a public Kalshi v2 weather series payload (prices in cents 1..99) into ``WeatherMarketSpec``."""
+    if not isinstance(payload, Mapping):
+        raise WeatherMarketValidationError("kalshi payload must be a mapping")
+    c = _validate_cfg(cfg)
+    raw_markets = payload.get("markets")
+    if not isinstance(raw_markets, (list, tuple)) or len(raw_markets) < 2:
+        raise WeatherMarketValidationError("kalshi payload requires >= 2 bucket markets")
+    is_maker = bool(payload.get("is_maker", False))
+    parsed_buckets: list[WeatherBucketQuote] = []
+    with localcontext(_CTX):
+        for item in raw_markets:
+            if not isinstance(item, Mapping):
+                raise WeatherMarketValidationError("kalshi bucket entry must be a mapping")
+            yes_ask_cents = _strict_int(item["yes_ask_cents"], "kalshi.yes_ask_cents", 1, 99)
+            no_ask_cents = _strict_int(item["no_ask_cents"], "kalshi.no_ask_cents", 1, 99)
+            yes_bid_cents = _strict_int(item.get("yes_bid_cents", max(1, yes_ask_cents - 1)), "kalshi.yes_bid_cents", 0, 99)
+            if yes_bid_cents >= yes_ask_cents:
+                raise WeatherMarketValidationError("kalshi requires yes_bid_cents < yes_ask_cents")
+            yes_ask = _D(yes_ask_cents) / _HUNDRED
+            no_ask = _D(no_ask_cents) / _HUNDRED
+            yes_fee = compute_kalshi_fee_per_contract(yes_ask, is_maker=is_maker)
+            no_fee = compute_kalshi_fee_per_contract(no_ask, is_maker=is_maker)
+            parsed_buckets.append(
+                WeatherBucketQuote(
+                    bucket_id=_strict_str(item["ticker"], "kalshi.ticker"),
+                    venue="kalshi",
+                    lower_bound=None if item.get("lower_bound") is None else _strict_decimal(item["lower_bound"], "lower_bound"),
+                    upper_bound=None if item.get("upper_bound") is None else _strict_decimal(item["upper_bound"], "upper_bound"),
+                    yes_ask=yes_ask,
+                    no_ask=no_ask,
+                    yes_liquidity_usd=_strict_nonneg(item["yes_liquidity_usd"], "yes_liquidity_usd"),
+                    no_liquidity_usd=_strict_nonneg(item["no_liquidity_usd"], "no_liquidity_usd"),
+                    yes_fee=yes_fee,
+                    no_fee=no_fee,
+                    quote_ts_ms=_strict_int(item["quote_ts_ms"], "quote_ts_ms"),
+                )
+            )
+    spec = WeatherMarketSpec(
+        market_id=_strict_str(payload["event_ticker"], "event_ticker"),
+        station_id=_strict_str(payload["station_id"], "station_id").upper(),
+        metric=_strict_str(payload["metric"], "metric").upper(),
+        venue="kalshi",
+        target_date_utc=_strict_str(payload["target_date_utc"], "target_date_utc"),
+        settlement_ts_ms=_strict_int(payload["settlement_ts_ms"], "settlement_ts_ms", 1),
+        buckets=tuple(parsed_buckets),
+    )
+    return _coerce_market(spec, decision_ts_ms, c)
+
+
+def parse_ensemble_forecast_payload(
+    payload: Mapping[str, Any],
+    *,
+    decision_ts_ms: int,
+    cfg: WeatherPricerConfig | None = None,
+) -> EnsembleModelForecast:
+    """Normalize a NOAA GFS / NOAA NBM / ECMWF open ensemble JSON dict into ``EnsembleModelForecast``."""
+    if not isinstance(payload, Mapping):
+        raise WeatherMarketValidationError("ensemble payload must be a mapping")
+    c = _validate_cfg(cfg)
+    model_name = _strict_str(payload["model_name"], "model_name").upper()
+    if model_name not in SUPPORTED_ENSEMBLE_MODELS:
+        raise WeatherMarketValidationError(f"unsupported ensemble model: {model_name!r}")
+    raw_members = payload.get("member_values")
+    if not isinstance(raw_members, (list, tuple)) or not raw_members:
+        raise WeatherMarketValidationError("ensemble payload requires non-empty member_values")
+    fc = EnsembleModelForecast(
+        model_name=model_name,
+        station_id=_strict_str(payload["station_id"], "station_id").upper(),
+        metric=_strict_str(payload["metric"], "metric").upper(),
+        forecast_run_utc=_strict_str(payload["forecast_run_utc"], "forecast_run_utc"),
+        target_date_utc=_strict_str(payload["target_date_utc"], "target_date_utc"),
+        member_values=tuple(_strict_decimal(v, f"member_values[{i}]") for i, v in enumerate(raw_members)),
+        weight=_strict_positive(payload.get("weight", _ONE), "weight"),
+        forecast_available_ts_ms=(
+            None
+            if payload.get("forecast_available_ts_ms") is None
+            else _strict_int(payload["forecast_available_ts_ms"], "forecast_available_ts_ms")
+        ),
+    )
+    clean, _, _ = _coerce_forecast(fc, decision_ts_ms, c)
+    return clean
+
+
+def build_multi_venue_weather_fixtures(
+    decision_ts_ms: int = SAMPLE_DECISION_TS_MS,
+) -> list[tuple[WeatherMarketSpec, tuple[EnsembleModelForecast, ...]]]:
+    """Deterministic multi-venue (Polymarket + Kalshi) & multi-metric (temperature + precipitation)
+    offline fixtures pairing NOAA GFS, NOAA NBM, and ECMWF open ensembles."""
+    t = _strict_int(decision_ts_ms, "decision_ts_ms")
+    run_ts = t - 4 * 3_600_000
+    run_iso = _ms_to_utc_iso(run_ts)
+    avail_ts = run_ts + 3 * 3_600_000
+    settlement_ts = t + 12 * 3_600_000
+
+    # 1. Polymarket KNYC Daily Max Temperature (F)
+    poly_nyc = parse_polymarket_weather_payload(
+        {
+            "market_id": "POLY_KNYC_TMAX_20261129",
+            "station_id": "KNYC",
+            "metric": "TMAX_F",
+            "target_date_utc": "2026-11-29",
+            "settlement_ts_ms": settlement_ts,
+            "taker_fee_bp": _D("20"),
+            "buckets": [
+                {"bucket_id": "lt_70", "lower_bound": None, "upper_bound": "70", "yes_bid": "0.14", "yes_ask": "0.16", "no_ask": "0.86", "yes_liquidity_usd": "900", "no_liquidity_usd": "900", "quote_ts_ms": t - 5_000},
+                {"bucket_id": "70_to_74", "lower_bound": "70", "upper_bound": "74", "yes_bid": "0.35", "yes_ask": "0.37", "no_ask": "0.65", "yes_liquidity_usd": "1400", "no_liquidity_usd": "1400", "quote_ts_ms": t - 5_000},
+                {"bucket_id": "ge_74", "lower_bound": "74", "upper_bound": None, "yes_bid": "0.45", "yes_ask": "0.47", "no_ask": "0.55", "yes_liquidity_usd": "1100", "no_liquidity_usd": "1100", "quote_ts_ms": t - 5_000},
+            ],
+        },
+        decision_ts_ms=t,
+    )
+    nyc_fcs = (
+        parse_ensemble_forecast_payload(
+            {"model_name": "NOAA_GFS", "station_id": "KNYC", "metric": "TMAX_F", "forecast_run_utc": run_iso, "target_date_utc": "2026-11-29", "forecast_available_ts_ms": avail_ts, "weight": "0.35", "member_values": [str(71 + (k % 3)) for k in range(31)]},
+            decision_ts_ms=t,
+        ),
+        parse_ensemble_forecast_payload(
+            {"model_name": "NOAA_NBM", "station_id": "KNYC", "metric": "TMAX_F", "forecast_run_utc": run_iso, "target_date_utc": "2026-11-29", "forecast_available_ts_ms": avail_ts, "weight": "0.30", "member_values": [str(71 + (k % 3)) for k in range(31)]},
+            decision_ts_ms=t,
+        ),
+        parse_ensemble_forecast_payload(
+            {"model_name": "ECMWF_ENS", "station_id": "KNYC", "metric": "TMAX_F", "forecast_run_utc": run_iso, "target_date_utc": "2026-11-29", "forecast_available_ts_ms": avail_ts, "weight": "0.35", "member_values": [str(70 + (k % 4)) for k in range(51)]},
+            decision_ts_ms=t,
+        ),
+    )
+
+    # 2. Kalshi KORD Daily Max Temperature (F) with exact parabolic Kalshi fees
+    kalshi_ord = parse_kalshi_weather_payload(
+        {
+            "event_ticker": "KXHIGHCHI-26NOV29",
+            "station_id": "KORD",
+            "metric": "TMAX_F",
+            "target_date_utc": "2026-11-29",
+            "settlement_ts_ms": settlement_ts,
+            "markets": [
+                {"ticker": "KXHIGHCHI-B55", "lower_bound": None, "upper_bound": "55", "yes_bid_cents": 20, "yes_ask_cents": 22, "no_ask_cents": 80, "yes_liquidity_usd": "800", "no_liquidity_usd": "800", "quote_ts_ms": t - 4_000},
+                {"ticker": "KXHIGHCHI-55T60", "lower_bound": "55", "upper_bound": "60", "yes_bid_cents": 38, "yes_ask_cents": 40, "no_ask_cents": 62, "yes_liquidity_usd": "1000", "no_liquidity_usd": "1000", "quote_ts_ms": t - 4_000},
+                {"ticker": "KXHIGHCHI-A60", "lower_bound": "60", "upper_bound": None, "yes_bid_cents": 36, "yes_ask_cents": 38, "no_ask_cents": 64, "yes_liquidity_usd": "900", "no_liquidity_usd": "900", "quote_ts_ms": t - 4_000},
+            ],
+        },
+        decision_ts_ms=t,
+    )
+    ord_fcs = (
+        parse_ensemble_forecast_payload(
+            {"model_name": "NOAA_GFS", "station_id": "KORD", "metric": "TMAX_F", "forecast_run_utc": run_iso, "target_date_utc": "2026-11-29", "forecast_available_ts_ms": avail_ts, "weight": "0.40", "member_values": [str(56 + (k % 3)) for k in range(31)]},
+            decision_ts_ms=t,
+        ),
+        parse_ensemble_forecast_payload(
+            {"model_name": "NOAA_NBM", "station_id": "KORD", "metric": "TMAX_F", "forecast_run_utc": run_iso, "target_date_utc": "2026-11-29", "forecast_available_ts_ms": avail_ts, "weight": "0.30", "member_values": [str(57 + (k % 2)) for k in range(31)]},
+            decision_ts_ms=t,
+        ),
+        parse_ensemble_forecast_payload(
+            {"model_name": "ECMWF_ENS", "station_id": "KORD", "metric": "TMAX_F", "forecast_run_utc": run_iso, "target_date_utc": "2026-11-29", "forecast_available_ts_ms": avail_ts, "weight": "0.30", "member_values": [str(56 + (k % 4)) for k in range(51)]},
+            decision_ts_ms=t,
+        ),
+    )
+
+    # 3. Polymarket KSEA Daily Precipitation (inches)
+    poly_sea_precip = parse_polymarket_weather_payload(
+        {
+            "market_id": "POLY_KSEA_PRECIP_20261129",
+            "station_id": "KSEA",
+            "metric": "PRECIP_IN",
+            "target_date_utc": "2026-11-29",
+            "settlement_ts_ms": settlement_ts,
+            "taker_fee_bp": _D("15"),
+            "buckets": [
+                {"bucket_id": "dry_lt_0_10", "lower_bound": None, "upper_bound": "0.10", "yes_bid": "0.34", "yes_ask": "0.36", "no_ask": "0.66", "yes_liquidity_usd": "700", "no_liquidity_usd": "700", "quote_ts_ms": t - 3_000},
+                {"bucket_id": "light_0_10_to_0_50", "lower_bound": "0.10", "upper_bound": "0.50", "yes_bid": "0.30", "yes_ask": "0.32", "no_ask": "0.70", "yes_liquidity_usd": "900", "no_liquidity_usd": "900", "quote_ts_ms": t - 3_000},
+                {"bucket_id": "heavy_ge_0_50", "lower_bound": "0.50", "upper_bound": None, "yes_bid": "0.30", "yes_ask": "0.32", "no_ask": "0.70", "yes_liquidity_usd": "850", "no_liquidity_usd": "850", "quote_ts_ms": t - 3_000},
+            ],
+        },
+        decision_ts_ms=t,
+    )
+    sea_fcs = (
+        parse_ensemble_forecast_payload(
+            {"model_name": "NOAA_GFS", "station_id": "KSEA", "metric": "PRECIP_IN", "forecast_run_utc": run_iso, "target_date_utc": "2026-11-29", "forecast_available_ts_ms": avail_ts, "weight": "0.35", "member_values": [str(_D("0.55") + _D(k % 5) * _D("0.08")) for k in range(31)]},
+            decision_ts_ms=t,
+        ),
+        parse_ensemble_forecast_payload(
+            {"model_name": "NOAA_NBM", "station_id": "KSEA", "metric": "PRECIP_IN", "forecast_run_utc": run_iso, "target_date_utc": "2026-11-29", "forecast_available_ts_ms": avail_ts, "weight": "0.30", "member_values": [str(_D("0.52") + _D(k % 4) * _D("0.07")) for k in range(31)]},
+            decision_ts_ms=t,
+        ),
+        parse_ensemble_forecast_payload(
+            {"model_name": "ECMWF_ENS", "station_id": "KSEA", "metric": "PRECIP_IN", "forecast_run_utc": run_iso, "target_date_utc": "2026-11-29", "forecast_available_ts_ms": avail_ts, "weight": "0.35", "member_values": [str(_D("0.58") + _D(k % 6) * _D("0.05")) for k in range(51)]},
+            decision_ts_ms=t,
+        ),
+    )
+
+    return [
+        (poly_nyc, nyc_fcs),
+        (kalshi_ord, ord_fcs),
+        (poly_sea_precip, sea_fcs),
+    ]
+
+
+def fetch_and_price_public_weather_slate(
+    *,
+    decision_ts_ms: int = SAMPLE_DECISION_TS_MS,
+    fetcher: Callable[[str], Mapping[str, Any]] | None = None,
+    public_specs: Sequence[Mapping[str, Any]] | None = None,
+    offline_fallback: bool = True,
+    cfg: WeatherPricerConfig | None = None,
+) -> dict[str, Any]:
+    """Optional public-API weather fetcher + exact-Decimal ensemble slate pricer.
+
+    Uses a dependency-injected read-only ``fetcher(url)`` (keeping this module 100%
+    zero-network-import and deterministic by default). When ``fetcher is None`` and
+    ``offline_fallback=True``, prices the multi-venue Polymarket + Kalshi temperature
+    and precipitation fixtures against NOAA GFS + NOAA NBM + ECMWF ensembles.
+    """
+    t = _strict_int(decision_ts_ms, "decision_ts_ms")
+    c = _validate_cfg(cfg)
+    data_origin = "offline_deterministic_fixture"
+    pairs: list[tuple[WeatherMarketSpec, tuple[EnsembleModelForecast, ...]]] = []
+
+    if fetcher is not None:
+        if not callable(fetcher):
+            raise WeatherMarketValidationError("fetcher must be callable when provided")
+        if not public_specs:
+            raise WeatherMarketValidationError("public_specs required when using custom fetcher")
+        data_origin = "public_api_injected_fetcher"
+        for spec_req in public_specs:
+            venue = _strict_str(spec_req["venue"], "public_spec.venue").lower()
+            mkt_payload = fetcher(_strict_str(spec_req["market_url"], "public_spec.market_url"))
+            if venue == "polymarket":
+                mkt = parse_polymarket_weather_payload(mkt_payload, decision_ts_ms=t, cfg=c)
+            elif venue == "kalshi":
+                mkt = parse_kalshi_weather_payload(mkt_payload, decision_ts_ms=t, cfg=c)
+            else:
+                raise WeatherMarketValidationError(f"unsupported public venue: {venue!r}")
+            fc_urls = spec_req.get("forecast_urls")
+            if not isinstance(fc_urls, (list, tuple)) or not fc_urls:
+                raise WeatherMarketValidationError("public_spec.forecast_urls must be a non-empty sequence")
+            fcs = tuple(
+                parse_ensemble_forecast_payload(fetcher(_strict_str(u, "forecast_url")), decision_ts_ms=t, cfg=c)
+                for u in fc_urls
+            )
+            pairs.append((mkt, fcs))
+    elif offline_fallback:
+        pairs = build_multi_venue_weather_fixtures(t)
+    else:
+        raise WeatherMarketValidationError("no fetcher provided and offline_fallback is False")
+
+    slate = evaluate_daily_weather_slate(pairs, t, cfg=c)
+    contents = _canonicalize({
+        "schema": "apex.weather_markets.public_slate.v1",
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+        "data_origin": data_origin,
+        "decision_ts_ms": t,
+        "venues_covered": sorted({m.venue for m, _ in pairs}),
+        "metrics_covered": sorted({m.metric for m, _ in pairs}),
+        "models_covered": sorted({fc.model_name for _, fcs in pairs for fc in fcs}),
+        "endpoints": dict(PUBLIC_WEATHER_API_ENDPOINTS),
+        "slate": slate,
+    })
+    content_sha = _sha256_canonical(contents)
+    envelope = {**contents, "content_sha256": content_sha}
+    return {**envelope, "snapshot_sha256": _sha256_canonical(envelope)}
+
+
+def verify_public_weather_slate_snapshot(doc: Mapping[str, Any]) -> bool:
+    """Verify both ``content_sha256`` and ``snapshot_sha256`` in constant time."""
+    if not isinstance(doc, Mapping) or doc.get("schema") != "apex.weather_markets.public_slate.v1":
+        return False
+    if doc.get("paper_shadow_only") is not True or doc.get("live_order_capable") is not False:
+        return False
+    cont_sha = doc.get("content_sha256")
+    snap_sha = doc.get("snapshot_sha256")
+    if not (isinstance(cont_sha, str) and len(cont_sha) == 64 and isinstance(snap_sha, str) and len(snap_sha) == 64):
+        return False
+    try:
+        envelope = {k: v for k, v in doc.items() if k != "snapshot_sha256"}
+        contents = {k: v for k, v in envelope.items() if k != "content_sha256"}
+        if _canonicalize(envelope) != envelope:
+            return False
+        return (
+            hmac.compare_digest(_sha256_canonical(contents), cont_sha)
+            and hmac.compare_digest(_sha256_canonical(envelope), snap_sha)
+        )
+    except WeatherMarketValidationError:
+        return False

@@ -775,3 +775,358 @@ def track_bundler_overhang(
         projection.estimated_exit_ms if projection else None,
         digest((shield.snapshot_sha256, projection, perp_listed)),
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave 49-W2B additive extensions: <50 ms timed gatekeeper, exact Decimal
+# Solana/bonding-curve cost model, and $KIMCHI / V2 Factory / $LIBRA calibration
+# ---------------------------------------------------------------------------
+FAST_GATE_BUDGET_MS: Decimal = D("50")
+DEFAULT_PUMPFUN_FEE_BP: Decimal = D("100")  # 1.00% pump.fun bonding-curve trading fee
+POST_ENTRY_EXIT_THRESHOLDS: dict[str, Decimal] = {
+    "cluster_share": D("0.30"),
+    "concentration_top10": D("0.30"),
+    "supply_handoff": D("0.25"),
+    "fdv_to_real_liq": D("15"),
+    "dump_clock_ms": D("60000"),
+}
+
+
+@dataclass(frozen=True)
+class FastGateDecision:
+    """Instant <50 ms gatekeeper output combining TokenScore with metadata/dev-buy filters."""
+
+    token_score: TokenScore
+    instant_allowed: bool
+    instant_reject_reasons: tuple[str, ...]
+    elapsed_ms: Decimal
+    within_50ms_budget: bool
+    paper_shadow_only: bool = PAPER_SHADOW_ONLY
+    live_order_capable: bool = LIVE_ORDER_CAPABLE
+
+    @property
+    def report(self) -> ShieldReport:
+        return self.token_score.report
+
+    @property
+    def snapshot_sha256(self) -> str:
+        return self.token_score.snapshot_sha256
+
+    def to_dict(self) -> dict:
+        return {
+            **self.token_score.to_dict(),
+            "instant_allowed": self.instant_allowed,
+            "instant_reject_reasons": list(self.instant_reject_reasons),
+            "elapsed_ms": str(self.elapsed_ms),
+            "within_50ms_budget": self.within_50ms_budget,
+        }
+
+
+def evaluate_fast_gate_timed(
+    view: ShieldSnapshot,
+    *,
+    min_metadata_quality: Decimal = D("0.70"),
+    max_dev_buy_share: Decimal = D("0.08"),
+    require_socials: bool = True,
+) -> FastGateDecision:
+    """Run the instant entry gate (<50 ms budget) over deployer history, funding parent,
+    dev buy size, authorities, and metadata quality. Timing is informational only and
+    never enters ``snapshot_sha256``."""
+    from time import perf_counter_ns
+
+    number(min_metadata_quality)
+    number(max_dev_buy_share)
+    if type(require_socials) is not bool:
+        raise ValueError("require_socials must be a strict bool")
+
+    # Warm the one-time engine route / parity canary outside the per-launch decision timer
+    # so cold-process imports (e.g. apex.core_bridge -> numpy/pandas) do not skew hot-path SLA.
+    _resolve_route()
+    t0_ns = perf_counter_ns()
+    ts = score_token_fast(view, continuous=False)
+    reasons: list[str] = []
+    if not ts.report.allowed:
+        if not view.complete:
+            reasons.append("INCOMPLETE_SNAPSHOT")
+        if not any(isinstance(ev, Authority) for ev in view.events):
+            reasons.append("MISSING_AUTHORITY_STATE")
+        for flag_name in ts.report.flags:
+            if flag_name != "social_timing":
+                reasons.append(f"SHIELD_FLAG:{flag_name}")
+    dev_share = ts.report.metrics.get("deployer_self_buy", ZERO)
+    if dev_share > max_dev_buy_share:
+        reasons.append("DEV_BUY_ABOVE_INSTANT_CAP")
+    if number(view.launch.metadata_quality) < min_metadata_quality:
+        reasons.append("METADATA_QUALITY_BELOW_MIN")
+    if require_socials and not view.launch.socials_present:
+        reasons.append("MISSING_SOCIALS")
+    elapsed_ms = D(perf_counter_ns() - t0_ns) / D("1000000")
+    return FastGateDecision(
+        token_score=ts,
+        instant_allowed=not reasons,
+        instant_reject_reasons=tuple(reasons),
+        elapsed_ms=elapsed_ms,
+        within_50ms_budget=elapsed_ms < FAST_GATE_BUDGET_MS,
+    )
+
+
+@dataclass(frozen=True)
+class SolanaMemeCostBreakdown:
+    """Exact Decimal Solana/bonding-curve execution cost model (priority fee, Jito tip,
+    constant-product curve price impact, and launchpad fee)."""
+
+    side: str
+    order_sol: Decimal
+    launchpad_fee_sol: Decimal
+    priority_fee_sol: Decimal
+    jito_tip_sol: Decimal
+    curve_impact_sol: Decimal
+    curve_impact_bp: Decimal
+    launchpad_fee_bp: Decimal
+    total_cost_sol: Decimal
+    total_cost_bp: Decimal
+    tokens_received_or_sold: Decimal
+    spot_price_sol_per_token: Decimal
+    effective_price_sol_per_token: Decimal
+    cost_sha256: str
+
+
+def compute_solana_meme_cost(
+    *,
+    side: str,
+    order_sol: Decimal,
+    virtual_sol_reserves: Decimal,
+    virtual_token_reserves: Decimal,
+    priority_fee_sol: Decimal = D("0.0005"),
+    jito_tip_sol: Decimal = D("0.005"),
+    launchpad_fee_bp: Decimal = DEFAULT_PUMPFUN_FEE_BP,
+) -> SolanaMemeCostBreakdown:
+    """Exact Decimal constant-product bonding-curve + Solana fee/tip cost model."""
+    side_norm = str(side).strip().lower()
+    if side_norm not in ("buy", "sell"):
+        raise ValueError("side must be 'buy' or 'sell'")
+    notional = number(order_sol, positive=True)
+    v_sol = number(virtual_sol_reserves, positive=True)
+    v_tok = number(virtual_token_reserves, positive=True)
+    prio = number(priority_fee_sol)
+    tip = number(jito_tip_sol)
+    fee_bp = number(launchpad_fee_bp)
+    if fee_bp >= D("10000"):
+        raise ValueError("launchpad_fee_bp must be < 10000")
+
+    fee_frac = fee_bp / D("10000")
+    spot_px = v_sol / v_tok
+    lp_fee_sol = notional * fee_frac
+
+    if side_norm == "buy":
+        sol_into_curve = notional - lp_fee_sol
+        if sol_into_curve <= ZERO:
+            raise ValueError("order_sol exhausted by launchpad fee")
+        # Constant product k = v_sol * v_tok => tokens_out = v_tok * sol_in / (v_sol + sol_in)
+        tokens_qty = (v_tok * sol_into_curve) / (v_sol + sol_into_curve)
+        ideal_tokens = sol_into_curve / spot_px
+        impact_sol = max(ZERO, (ideal_tokens - tokens_qty) * spot_px)
+        effective_px = (notional + prio + tip) / tokens_qty
+    else:
+        # Selling `tokens_qty` worth `notional` at current spot price into the curve
+        tokens_qty = notional / spot_px
+        gross_sol_out = (v_sol * tokens_qty) / (v_tok + tokens_qty)
+        impact_sol = max(ZERO, notional - gross_sol_out)
+        lp_fee_sol = gross_sol_out * fee_frac
+        net_sol_out = gross_sol_out - lp_fee_sol - prio - tip
+        effective_px = max(ZERO, net_sol_out) / tokens_qty
+
+    impact_bp = (impact_sol / notional) * D("10000")
+    total_cost_sol = lp_fee_sol + prio + tip + impact_sol
+    total_cost_bp = (total_cost_sol / notional) * D("10000")
+    payload = {
+        "side": side_norm,
+        "order_sol": notional,
+        "launchpad_fee_sol": lp_fee_sol,
+        "priority_fee_sol": prio,
+        "jito_tip_sol": tip,
+        "curve_impact_sol": impact_sol,
+        "curve_impact_bp": impact_bp,
+        "launchpad_fee_bp": fee_bp,
+        "total_cost_sol": total_cost_sol,
+        "total_cost_bp": total_cost_bp,
+        "tokens_received_or_sold": tokens_qty,
+        "spot_price_sol_per_token": spot_px,
+        "effective_price_sol_per_token": effective_px,
+    }
+    return SolanaMemeCostBreakdown(**payload, cost_sha256=digest(payload))
+
+
+def build_kimchi_fixture(*, base_ms: int = 1_792_537_215_000, base_slot: int = 300_000_000) -> ShieldSnapshot:
+    """Canonical V4 $KIMCHI fixture (79% same-sec self-buy, 75% 57s handoff, $21.5M vs $1.3M liq)."""
+    t0 = Stamp(base_slot, base_ms, 0)
+    launch = Launch(t0, "kimchi_create", "KIMCHI", "v4_kimchi_deployer_3h", D("1000000000"),
+                    venue="pump.fun", chain="solana", metadata_quality=D("0.50"), socials_present=True)
+    events = (
+        Authority(Stamp(base_slot, base_ms, 1), "kimchi_auth", False, False, True),
+        Buy(Stamp(base_slot, base_ms + 200, 2), "kimchi_self_buy", "v4_kimchi_deployer_3h", D("790000000")),
+        Social(Stamp(base_slot + 15, base_ms + 6_000, 0), "kimchi_influencer_post", "influencer"),
+        Transfer(Stamp(base_slot + 142, base_ms + 57_000, 0), "kimchi_handoff_75pct",
+                 "v4_kimchi_deployer_3h", "v4_kimchi_recipient_75pct", D("750000000")),
+        Liquidity(Stamp(base_slot + 142, base_ms + 57_000, 1), "kimchi_pool_liq", D("21500000"), D("1300000")),
+        Holders(Stamp(base_slot + 142, base_ms + 57_000, 2), "kimchi_holders",
+                (("v4_kimchi_recipient_75pct", D("750000000")), ("v4_kimchi_deployer_3h", D("40000000")))),
+    )
+    decision = Stamp(base_slot + 142, base_ms + 57_000, 2)
+    return ShieldSnapshot(launch, decision, events, ("v4_kimchi_deployer_3h",), complete=True)
+
+
+def build_v2_factory_fixture(
+    *, base_ms: int = 1_793_145_600_000, base_slot: int = 301_000_000, include_3s_dump: bool = False
+) -> ShieldSnapshot:
+    """Canonical V2 43-wallet factory fixture (30 creates/day, 3 same-block bundle buys, 3 s dump)."""
+    t0 = Stamp(base_slot, base_ms, 0)
+    issuer = "v2_factory_issuer_01"
+    launch = Launch(t0, "v2_create", "V2FACTORYCOIN", issuer, D("1000000000"),
+                    venue="pump.fun", chain="solana", bundle="v2_bundle_01",
+                    metadata_quality=D("0.40"), socials_present=False)
+    events: list[ShieldEvent] = [
+        Authority(Stamp(base_slot, base_ms, 1), "v2_auth", False, False, True),
+        FundingLink(Stamp(base_slot - 100, base_ms - 40_000, 0), "v2_edge_vault_relay", "v2_factory_vault_01", "v2_factory_relay_01"),
+        FundingLink(Stamp(base_slot - 50, base_ms - 20_000, 0), "v2_edge_relay_issuer", "v2_factory_relay_01", issuer),
+        *(LaunchHistory(Stamp(base_slot - 10_000 + i, base_ms - 86_400_000 + i * 1_000, 0), f"v2_hist_{i}", issuer) for i in range(30)),
+        Buy(Stamp(base_slot, base_ms + 100, 2), "v2_bundle_buy_1", "v2_factory_bundler_01", D("60000000"), bundle="v2_bundle_01"),
+        Buy(Stamp(base_slot, base_ms + 100, 3), "v2_bundle_buy_2", "v2_factory_bundler_02", D("60000000"), bundle="v2_bundle_01"),
+        Buy(Stamp(base_slot, base_ms + 100, 4), "v2_bundle_buy_3", "v2_factory_bundler_03", D("60000000"), bundle="v2_bundle_01"),
+        Social(Stamp(base_slot - 20, base_ms - 8_000, 0), "v2_viral_tweet", "matching_viral"),
+    ]
+    decision = Stamp(base_slot, base_ms + 200, 5)
+    if include_3s_dump:
+        dump = Sell(Stamp(base_slot + 7, base_ms + 3_000, 0), "v2_dump_3s", issuer, D("150000000"))
+        events.append(dump)
+        decision = dump.at
+    return ShieldSnapshot(launch, decision, tuple(events), ("v2_factory_vault_01",), complete=True)
+
+
+def build_libra_fixture(*, base_ms: int = 1_793_500_000_000, base_slot: int = 302_000_000) -> ShieldSnapshot:
+    """Canonical $LIBRA fixture (same-block insider bundle + >30% linked cluster + sniper share)."""
+    t0 = Stamp(base_slot, base_ms, 0)
+    launch = Launch(t0, "libra_create", "LIBRA", "libra_deployer", D("1000000000"),
+                    venue="pump.fun", chain="solana", bundle="libra_bundle_01",
+                    metadata_quality=D("0.80"), socials_present=True)
+    events = (
+        Authority(Stamp(base_slot, base_ms, 1), "libra_auth", False, False, True),
+        FundingLink(Stamp(base_slot - 20, base_ms - 8_000, 0), "libra_f1", "v3_libra_funding_root", "v3_libra_insider_01"),
+        FundingLink(Stamp(base_slot - 20, base_ms - 8_000, 1), "libra_f2", "v3_libra_funding_root", "v3_libra_insider_02"),
+        Buy(Stamp(base_slot, base_ms + 150, 2), "libra_bundle_buy", "v3_libra_insider_01", D("180000000"), bundle="libra_bundle_01"),
+        Buy(Stamp(base_slot + 1, base_ms + 450, 0), "libra_sniper_buy", "banana_gun_router", D("130000000"), sniper=True),
+        Holders(Stamp(base_slot + 2, base_ms + 900, 0), "libra_holders",
+                (("v3_libra_insider_01", D("180000000")), ("v3_libra_insider_02", D("170000000")))),
+    )
+    return ShieldSnapshot(launch, Stamp(base_slot + 2, base_ms + 900, 1), events, ("v3_libra_funding_root",), complete=True)
+
+
+def build_clean_launch_fixture(*, base_ms: int = 1_794_000_000_000, base_slot: int = 303_000_000) -> ShieldSnapshot:
+    """Clean control launch passing both <50 ms instant gate and continuous exit checks."""
+    t0 = Stamp(base_slot, base_ms, 0)
+    launch = Launch(t0, "clean_create", "CLEANMEME", "clean_deployer_01", D("1000000000"),
+                    venue="pump.fun", chain="solana", earlier_success=True,
+                    metadata_quality=D("0.92"), socials_present=True)
+    events = (
+        Authority(Stamp(base_slot, base_ms, 1), "clean_auth", False, False, True),
+        Buy(Stamp(base_slot, base_ms + 100, 2), "clean_dev_buy", "clean_deployer_01", D("40000000")),
+        Liquidity(Stamp(base_slot + 1, base_ms + 450, 0), "clean_liq", D("450000"), D("60000")),
+        Holders(Stamp(base_slot + 1, base_ms + 450, 1), "clean_holders",
+                (("clean_deployer_01", D("40000000")), ("organic_1", D("25000000")), ("organic_2", D("20000000")))),
+    )
+    return ShieldSnapshot(launch, Stamp(base_slot + 1, base_ms + 450, 2), events, (), complete=True)
+
+
+def run_shield_calibration_suite() -> dict:
+    """Verify Meme Shield catches $KIMCHI, V2 43-wallet factory (pre-dump + 3s dump),
+    and $LIBRA while passing clean launches within the <50 ms instant gate budget."""
+    kimchi_view = build_kimchi_fixture()
+    v2_pre_view = build_v2_factory_fixture(include_3s_dump=False)
+    v2_dump_view = build_v2_factory_fixture(include_3s_dump=True)
+    libra_view = build_libra_fixture()
+    clean_view = build_clean_launch_fixture()
+
+    kimchi_fast = evaluate_fast_gate_timed(kimchi_view)
+    kimchi_exit = evaluate_exit_triggers(kimchi_view)
+    v2_fast = evaluate_fast_gate_timed(v2_pre_view)
+    v2_dump_exit = evaluate_exit_triggers(v2_dump_view)
+    libra_fast = evaluate_fast_gate_timed(libra_view)
+    libra_exit = evaluate_exit_triggers(libra_view)
+    clean_fast = evaluate_fast_gate_timed(clean_view)
+    clean_exit = evaluate_exit_triggers(clean_view)
+
+    checks = {
+        "kimchi_caught_before_dump": (
+            not kimchi_fast.instant_allowed
+            and {"deployer_self_buy", "supply_handoff", "fdv_to_real_liq"} <= set(kimchi_exit.flags)
+            and "dump_clock" not in kimchi_exit.flags
+            and kimchi_exit.exit_required
+        ),
+        "v2_factory_caught_before_3s_dump": (
+            not v2_fast.instant_allowed
+            and {"deployer_history", "network_membership", "same_block_bundle"} <= set(v2_fast.report.flags)
+            and "dump_clock" in v2_dump_exit.flags
+        ),
+        "libra_caught_before_dump": (
+            not libra_fast.instant_allowed
+            and {"same_block_bundle", "sniper_share", "cluster_share"} <= set(libra_exit.flags)
+            and libra_exit.exit_required
+        ),
+        "clean_control_allowed": clean_fast.instant_allowed and clean_exit.allowed and not clean_exit.exit_required,
+        "all_fast_gates_under_50ms": all(
+            d.within_50ms_budget for d in (kimchi_fast, v2_fast, libra_fast, clean_fast)
+        ),
+    }
+    return {
+        "schema": "apex.meme_shield.calibration.v1",
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "all_passed": all(checks.values()),
+        "checks": checks,
+        "fixtures": {
+            "kimchi": {"flags": list(kimchi_exit.flags), "score": kimchi_exit.score, "snapshot_sha256": kimchi_exit.snapshot_sha256},
+            "v2_factory_pre_dump": {"flags": list(v2_fast.report.flags), "score": v2_fast.report.score, "snapshot_sha256": v2_fast.snapshot_sha256},
+            "v2_factory_at_dump": {"flags": list(v2_dump_exit.flags), "score": v2_dump_exit.score, "snapshot_sha256": v2_dump_exit.snapshot_sha256},
+            "libra": {"flags": list(libra_exit.flags), "score": libra_exit.score, "snapshot_sha256": libra_exit.snapshot_sha256},
+            "clean_control": {"flags": list(clean_exit.flags), "score": clean_exit.score, "snapshot_sha256": clean_exit.snapshot_sha256},
+        },
+    }
+
+
+def calibrate_survival_monotonicity(recorded_outcomes: tuple[tuple[int, bool], ...] | list[tuple[int, bool]]) -> dict:
+    """Verify Master Strategy §2 calibration: 24h death share falls as Meme Shield score rises.
+
+    Input items are ``(shield_score_0_12, dead_at_24h_bool)``. Groups into three bands
+    (low: 0..7, mid: 8..10, high: 11..12) and checks strict non-increasing death rates.
+    """
+    if not recorded_outcomes:
+        raise ValueError("recorded_outcomes must be non-empty")
+    bands: dict[str, list[bool]] = {"low_0_7": [], "mid_8_10": [], "high_11_12": []}
+    for score, dead in recorded_outcomes:
+        if type(score) is not int or not 0 <= score <= 12 or type(dead) is not bool:
+            raise ValueError("each outcome must be (int score in 0..12, bool dead_at_24h)")
+        if score <= 7:
+            bands["low_0_7"].append(dead)
+        elif score <= 10:
+            bands["mid_8_10"].append(dead)
+        else:
+            bands["high_11_12"].append(dead)
+    death_rates: dict[str, str | None] = {}
+    ordered_rates: list[Decimal] = []
+    for name in ("low_0_7", "mid_8_10", "high_11_12"):
+        vals = bands[name]
+        if vals:
+            rate = D(sum(1 for x in vals if x)) / D(len(vals))
+            death_rates[name] = str(rate)
+            ordered_rates.append(rate)
+        else:
+            death_rates[name] = None
+    monotonic = all(ordered_rates[i] >= ordered_rates[i + 1] for i in range(len(ordered_rates) - 1)) and (
+        len(ordered_rates) >= 2 and ordered_rates[0] > ordered_rates[-1]
+    )
+    return {
+        "sample_count": len(recorded_outcomes),
+        "band_counts": {k: len(v) for k, v in bands.items()},
+        "death_rate_by_band": death_rates,
+        "monotonic_death_fall": monotonic,
+    }
