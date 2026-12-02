@@ -57,9 +57,10 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal, localcontext
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import urlencode
 
 from .hl_universal_transport import (BUY, EXACT, SELL, ClockSkewError, DisarmedHttpBlocked, HttpRequest, MalformedVenueResponse,
@@ -74,6 +75,7 @@ CEX_ARMED_ENV = "APEX_CEX_MULTI_VENUE_LIVE_ARMED"     # the CEX rail's own switc
 PERP, SPOT = "perp", "spot"
 RECV_WINDOW_MS = 5_000
 MAX_CLOCK_SKEW_MS = 1_000             # hl_universal_router.MAX_CLOCK_SKEW_MS
+MAX_FALLBACK_SKEW_MS = 86_400_000     # plausibility ceiling for emergency reduce/stop/cancel/lookup clock offset
 TIME_SYNC_MAX_AGE_MS = 300_000
 SETTLE_LOOKUPS, SETTLE_WAIT_MS = 3, 150
 
@@ -341,7 +343,10 @@ class CexSignedTransport(WireGate):
         self._sleep: Callable[[int], None] = sleep_ms or (lambda ms: time.sleep(ms / 1000))
         self._lock = threading.Lock()
         self._clock: Dict[str, Tuple[int, int]] = {}               # clock key -> (read at, skew ms)
+        self._last_skew: Dict[str, int] = {}                       # clock key -> last measured (venue - pc) ms
+        self._clock_ctx = threading.local()                        # per-thread fallback offset for reduce/stop/cancel/lookup
         self._cloids: Dict[str, Tuple[str, str, bool]] = {}        # cloid -> (symbol, market type, is a stop)
+        self._canceled_cloids: Set[str] = set()                    # cloids canceled by this process (post-cancel lookup fallback)
 
     def __repr__(self) -> str:
         return (f"{type(self).__name__}(venue={self.VENUE!r}, instruments={len(self.instruments)}, wired={self.wired}, "
@@ -436,6 +441,12 @@ class CexSignedTransport(WireGate):
             server = self._server_time_ms(market_type)
             t1 = int(self.clock_ms())
             rtt, skew = t1 - t0, server - (t0 + t1) // 2
+            if 0 <= rtt <= self.recv_window_ms:
+                with self._lock:
+                    if abs(skew) <= MAX_FALLBACK_SKEW_MS:
+                        self._last_skew[key] = skew
+                    else:
+                        self._last_skew.pop(key, None)
             if rtt < 0 or rtt > self.recv_window_ms or abs(skew) + (rtt + 1) // 2 > self.max_clock_skew_ms:
                 raise ClockSkewError(f"CLOCK_SKEW:{skew}ms, round trip {rtt}ms (max skew {self.max_clock_skew_ms}ms "
                                      f"including half the round trip, max round trip {self.recv_window_ms}ms)")
@@ -451,14 +462,52 @@ class CexSignedTransport(WireGate):
         """A read taken 0..time_sync_max_age_ms ago on this PC's clock: a clock stepped back (NTP) makes it stale, never fresher."""
         return 0 <= int(self.clock_ms()) - read[0] <= self.time_sync_max_age_ms
 
-    def _ensure_clock(self, market_type: str) -> None:
+    def _fallback_offset(self, key: str) -> int:
         with self._lock:
-            read = self._clock.get(self._clock_key(market_type))
+            off = self._last_skew.get(key, 0)
+        return off if abs(off) <= MAX_FALLBACK_SKEW_MS else 0
+
+    def _ensure_clock(self, market_type: str, *, allow_fallback: bool = False) -> Optional[int]:
+        key = self._clock_key(market_type)
+        with self._lock:
+            read = self._clock.get(key)
         if read is None or not self._fresh(read) or abs(read[1]) > self.max_clock_skew_ms:
             if self.require_time_sync:                   # a bad or stale read is read again, so a clock put right is seen at once
-                self.sync_server_time(market_type)
-                return
+                try:
+                    self.sync_server_time(market_type)
+                    return None
+                except DisarmedHttpBlocked:
+                    raise
+                except TransportError:
+                    if not allow_fallback:
+                        raise
+                    return self._fallback_offset(key)
+        try:
+            self._assert_clock(market_type)
+        except ClockSkewError:
+            if not allow_fallback:
+                raise
+            return self._fallback_offset(key)
+        return None
+
+    @contextmanager
+    def _clock_fallback(self, market_type: str, offset_ms: Optional[int]) -> Iterator[None]:
+        if offset_ms is None:
+            yield
+            return
+        prev = getattr(self._clock_ctx, "fallback", None)
+        self._clock_ctx.fallback = (self._clock_key(market_type), offset_ms)
+        try:
+            yield
+        finally:
+            self._clock_ctx.fallback = prev
+
+    def _signing_ts_ms(self, market_type: str) -> int:
+        fb = getattr(self._clock_ctx, "fallback", None)
+        if fb is not None and fb[0] == self._clock_key(market_type):
+            return max(0, int(self.clock_ms()) + fb[1])
         self._assert_clock(market_type)
+        return int(self.clock_ms())
 
     def _assert_clock(self, market_type: str) -> None:
         with self._lock:
@@ -475,8 +524,10 @@ class CexSignedTransport(WireGate):
             raise ClockSkewError(f"CLOCK_SKEW:{read[1]}ms")
 
     def _drop_clock(self, market_type: str) -> None:
+        key = self._clock_key(market_type)
         with self._lock:
-            self._clock.pop(self._clock_key(market_type), None)
+            self._clock.pop(key, None)
+            self._last_skew.pop(key, None)
 
     # ------------------------------------------------------------------ checks and rounding
     def prepare(self, order: Mapping[str, Any]) -> PreparedOrder:
@@ -532,9 +583,12 @@ class CexSignedTransport(WireGate):
         self._require_wire()
         self._need_creds()
         c = self.cloid_ok(cloid)
+        with self._lock:
+            allow_fb = c in self._cloids or c in self._canceled_cloids
         for inst, is_stop in self._candidates(symbol, c):
-            self._ensure_clock(inst.market_type)
-            ans = self._lookup_one(inst, c, is_stop)
+            clock_offset = self._ensure_clock(inst.market_type, allow_fallback=allow_fb)
+            with self._clock_fallback(inst.market_type, clock_offset):
+                ans = self._lookup_one(inst, c, is_stop)
             if ans is not None:
                 return ans
         return None
@@ -551,22 +605,23 @@ class CexSignedTransport(WireGate):
         except (DisarmedHttpBlocked, PreSendRefusal) as e:
             return refused_answer(f"{type(e).__name__}:{e}", sent=False)
         try:
-            self._ensure_clock(p.inst.market_type)
+            clock_offset = self._ensure_clock(p.inst.market_type, allow_fallback=p.reduce_only)
         except TransportError as e:                  # the time read failed or is out of bounds: the order was never sent
             return refused_answer(f"CLOCK_UNVERIFIED:{type(e).__name__}", sent=False)
         with self._lock:
             self._cloids[p.cloid] = (p.inst.symbol, p.inst.market_type, p.is_stop)
-        try:
-            first = self._create(p)
-        except (DisarmedHttpBlocked, PreSendRefusal, ClockSkewError) as e:
-            return refused_answer(f"{type(e).__name__}:{e}", sent=False)
-        except VenueHttpError as e:
-            return refused_answer(f"VENUE_REFUSED:{e.code or e.http_status}", sent=True)
-        except MalformedVenueResponse as e:          # it went: an answer that cannot be read establishes nothing
-            raise VenueUnknownError(str(e)) from None
-        if first is not None and self._settled(first, p):
-            return {**first, "sent": True}
-        return self._settle(p)
+        with self._clock_fallback(p.inst.market_type, clock_offset):
+            try:
+                first = self._create(p)
+            except (DisarmedHttpBlocked, PreSendRefusal, ClockSkewError) as e:
+                return refused_answer(f"{type(e).__name__}:{e}", sent=False)
+            except VenueHttpError as e:
+                return refused_answer(f"VENUE_REFUSED:{e.code or e.http_status}", sent=True)
+            except MalformedVenueResponse as e:          # it went: an answer that cannot be read establishes nothing
+                raise VenueUnknownError(str(e)) from None
+            if first is not None and self._settled(first, p):
+                return {**first, "sent": True}
+            return self._settle(p)
 
     def place_stop_trigger(self, order: Mapping[str, Any]) -> Mapping[str, Any]:
         if not isinstance(order, Mapping) or order.get("kind", "stop_loss") != "stop_loss":
@@ -579,14 +634,18 @@ class CexSignedTransport(WireGate):
         self._require_wire()
         self._need_creds()
         c = self.cloid_ok(cloid)
+        candidates = self._candidates(symbol, c)
+        with self._lock:
+            self._canceled_cloids.add(c)
         out: Dict[str, Any] = {"status": "rejected", "reason": "NOT_FOUND"}
-        for inst, is_stop in self._candidates(symbol, c):
-            self._ensure_clock(inst.market_type)
-            try:
-                self._cancel_one(inst, c, is_stop)
-                return {"status": "canceled"}
-            except VenueHttpError as e:
-                out = {"status": "rejected", "reason": f"VENUE_REFUSED:{e.code or e.http_status}"}
+        for inst, is_stop in candidates:
+            clock_offset = self._ensure_clock(inst.market_type, allow_fallback=True)
+            with self._clock_fallback(inst.market_type, clock_offset):
+                try:
+                    self._cancel_one(inst, c, is_stop)
+                    return {"status": "canceled"}
+                except VenueHttpError as e:
+                    out = {"status": "rejected", "reason": f"VENUE_REFUSED:{e.code or e.http_status}"}
         return out
 
     def fetch_margin_snapshot(self) -> VenueMarginSnapshot:
@@ -703,8 +762,7 @@ class BinanceSignedTransport(CexSignedTransport):
         headers: Dict[str, str] = {}
         if signed:
             creds = self._need_creds()
-            self._assert_clock(market_type)
-            query = binance_signed_query(params, creds._api_secret, int(self.clock_ms()), self.recv_window_ms)
+            query = binance_signed_query(params, creds._api_secret, self._signing_ts_ms(market_type), self.recv_window_ms)
             headers["X-MBX-APIKEY"] = creds._api_key
         else:
             query = urlencode(list(params))
@@ -803,8 +861,7 @@ class BybitV5SignedTransport(CexSignedTransport):
         headers = {"Content-Type": "application/json"}
         if signed:
             creds = self._need_creds()
-            self._assert_clock(PERP)
-            ts = int(self.clock_ms())
+            ts = self._signing_ts_ms(PERP)
             headers.update({"X-BAPI-API-KEY": creds._api_key, "X-BAPI-TIMESTAMP": str(ts), "X-BAPI-RECV-WINDOW": str(self.recv_window_ms),
                             "X-BAPI-SIGN": bybit_v5_sign(creds._api_secret, ts, creds._api_key, self.recv_window_ms,
                                                          query if method == "GET" else text or ""),
@@ -937,8 +994,7 @@ class OkxV5SignedTransport(CexSignedTransport):
             headers["x-simulated-trading"] = "1"
         if signed:
             creds = self._need_creds()
-            self._assert_clock(PERP)
-            ts = okx_iso_timestamp(int(self.clock_ms()))
+            ts = okx_iso_timestamp(self._signing_ts_ms(PERP))
             headers.update({"OK-ACCESS-KEY": creds._api_key, "OK-ACCESS-SIGN": okx_v5_sign(creds._api_secret, ts, method, request_path, text),
                             "OK-ACCESS-TIMESTAMP": ts, "OK-ACCESS-PASSPHRASE": creds._passphrase or ""})
         status, raw = self._http(method, f"{self.base_url}{request_path}", headers, text or None)

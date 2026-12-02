@@ -29,6 +29,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from apex import fsutil
 from apex.fund import carry_forward_book as cfb
 from apex.live import inflight
 
@@ -231,9 +232,15 @@ class StateLock:
 
     def beat(self) -> None:
         if self.held:
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(json.dumps({"token": self.token, "pid": os.getpid(), "beat_ms": self.wall_ms()}), encoding="utf-8")
-            os.replace(tmp, self.path)
+            tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                tmp.write_text(json.dumps({"token": self.token, "pid": os.getpid(), "beat_ms": self.wall_ms()}), encoding="utf-8")
+                fsutil.replace_retry(tmp, self.path)
+            finally:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
     def release(self) -> None:
         if self.held:

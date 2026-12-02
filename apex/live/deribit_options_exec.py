@@ -198,7 +198,7 @@ def make_cloid(parts: Sequence[str], n: int) -> str:
 
 
 def label_ok(s: Any) -> bool:
-    return isinstance(s, str) and bool(_LABEL_RE.match(s))
+    return isinstance(s, str) and bool(_LABEL_RE.fullmatch(s))
 
 
 def venue_record_dead(rec: Mapping[str, Any]) -> bool:
@@ -491,13 +491,37 @@ class CurrencySpec:
     amount_step: Decimal
     min_amount: Decimal
     max_amount: Decimal          # this rail's opening cap per order, in contracts
-    price_tick: Decimal          # premium grid in the coin (UNVERIFIED, see the module docstring)
+    price_tick: Decimal          # finest premium tick in the coin
+    tick_size_steps: Tuple[Tuple[Decimal, Decimal], ...] = ()   # (above_price, tick_size), ascending
 
 
 DEFAULT_CURRENCIES: Dict[str, CurrencySpec] = {
-    "BTC": CurrencySpec("BTC", Decimal("0.1"), Decimal("0.1"), Decimal("5"), Decimal("0.0001")),
-    "ETH": CurrencySpec("ETH", Decimal("1"), Decimal("1"), Decimal("50"), Decimal("0.0001")),
+    "BTC": CurrencySpec("BTC", Decimal("0.1"), Decimal("0.1"), Decimal("5"), Decimal("0.0001"),
+                        ((Decimal("0.005"), Decimal("0.0005")),)),
+    "ETH": CurrencySpec("ETH", Decimal("1"), Decimal("1"), Decimal("50"), Decimal("0.0001"),
+                        ((Decimal("0.005"), Decimal("0.0005")),)),
 }
+
+
+def tick_for_price(price: Decimal, spec: CurrencySpec) -> Decimal:
+    """Deribit tiered premium tick: price_tick below above_price, step_tick at >= above_price."""
+    tick = spec.price_tick
+    for above, step_tick in spec.tick_size_steps:
+        if price >= above:
+            tick = step_tick
+    return tick
+
+
+def round_option_price(price: Decimal, spec: CurrencySpec, *, down: bool) -> Decimal:
+    """Round price onto spec's tiered tick grid (converging across step boundaries)."""
+    out = price
+    for _ in range(8):
+        tick = tick_for_price(out, spec)
+        nxt = floor_to_step(out, tick) if down else ceil_to_step(out, tick)
+        if nxt == out:
+            return out
+        out = nxt
+    raise RailInputError("price grid unstable")
 
 
 @dataclass(frozen=True)
@@ -540,7 +564,7 @@ class OptionOrder:
 def instrument_name(leg: OptionLeg) -> str:
     """BTC-27DEC26-100000-P. Raises RailInputError for a leg that is not a valid inverse option."""
     cur = leg.currency
-    if not (isinstance(cur, str) and _CURRENCY_RE.match(cur)):
+    if not (isinstance(cur, str) and _CURRENCY_RE.fullmatch(cur)):
         raise RailInputError("currency")
     d = leg.expiry
     if not isinstance(d, date):
@@ -725,7 +749,7 @@ class DeribitOptionsRail(_RailBase):
                 return self._reject(cloid, rs or ["LIMIT_PRICE_NOT_POSITIVE"], reducing=True)
             price = p
             if spec is not None:                                       # toward a fill: getting out must always be possible
-                price = floor_to_step(p, spec.price_tick) if order.side == "SELL" else ceil_to_step(p, spec.price_tick)
+                price = round_option_price(p, spec, down=(order.side == "SELL"))
                 if price <= 0:
                     price = spec.price_tick
         payload = {"venue": VENUE, "method": "private/buy" if order.side == "BUY" else "private/sell", "instrument_name": name,
@@ -778,7 +802,7 @@ class DeribitOptionsRail(_RailBase):
             if limit <= 0:
                 reasons.append("LIMIT_PRICE_NOT_POSITIVE")
             elif spec is not None:                                     # conservative: pay less, receive more
-                price = floor_to_step(limit, spec.price_tick) if buy else ceil_to_step(limit, spec.price_tick)
+                price = round_option_price(limit, spec, down=buy)
                 if price <= 0:
                     reasons.append("LIMIT_PRICE_BELOW_TICK")
                     price = None

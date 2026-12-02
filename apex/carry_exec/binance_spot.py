@@ -196,13 +196,14 @@ class RateTracker:
     def allows(self, weight: int, order: bool, reduce: bool, server_ms: int) -> Optional[str]:
         if server_ms < self.blocked_until_ms:
             return f"rate limited until {self.blocked_until_ms}"
-        share = self.REDUCE_SHARE if reduce else self.OPEN_SHARE
+        if reduce:
+            return None
         checks = [("weight_1m", weight)] + ([("orders_10s", 1), ("orders_1d", 1)] if order else [])
         for name, add in checks:
             val, win = self.used.get(name, (0, -1))
             if win != self._window(name, server_ms):
                 val = 0
-            if Decimal(val + add) > share * self.limits[name]:
+            if Decimal(val + add) > self.OPEN_SHARE * self.limits[name]:
                 return f"{name} at {val}/{self.limits[name]}"
         return None
 
@@ -412,7 +413,8 @@ class BinanceSpot:
             return None
         if not self.__api_key or self.__signer is None:
             raise gate.GateRefused("signed Binance request without a key")
-        why = self.rate.allows(1, True, it.role != E.LEAD, self.server_now_ms())
+        reduce = it.role != E.LEAD or it.kind == E.CLOSE or it.reduce_only
+        why = self.rate.allows(1, True, reduce, self.server_now_ms())
         if why:
             return E.Outcome(E.UNSENT, reason=f"not sent: rate limited ({why})", via="local")
         params: Dict[str, Any] = {"symbol": it.symbol, "side": it.side, "type": "LIMIT", "timeInForce": "IOC", "quantity": fmt(it.qty),
@@ -454,8 +456,9 @@ class BinanceSpot:
     def _send_rest(self, it: E.Intent) -> E.Outcome:
         params = [("symbol", it.symbol), ("side", it.side), ("type", "LIMIT"), ("timeInForce", "IOC"), ("quantity", fmt(it.qty)),
                   ("price", fmt(it.limit_px)), ("newClientOrderId", it.cloid), ("newOrderRespType", "FULL"), ("__ts", it.ts_ms)]
+        reduce = it.role != E.LEAD or it.kind == E.CLOSE or it.reduce_only
         try:
-            ans = self._request("POST", "/api/v3/order", params, signed=True, weight=1, order=True, reduce=it.role != E.LEAD)
+            ans = self._request("POST", "/api/v3/order", params, signed=True, weight=1, order=True, reduce=reduce)
         except RateLimited as e:
             return E.Outcome(E.UNSENT, reason=f"not sent: {e}", via="local")
         except TransportError as e:

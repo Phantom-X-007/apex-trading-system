@@ -189,7 +189,7 @@ def make_cloid(parts: Sequence[str], n: int) -> str:
 
 
 def label_ok(s: Any) -> bool:
-    return isinstance(s, str) and bool(_LABEL_RE.match(s))
+    return isinstance(s, str) and bool(_LABEL_RE.fullmatch(s))
 
 
 def venue_record_dead(rec: Mapping[str, Any]) -> bool:
@@ -576,7 +576,7 @@ class PredictionMarketsRail(_RailBase):
             reasons.append("VENUE_NOT_ALLOWLISTED")
         if order.outcome not in OUTCOMES:
             reasons.append("OUTCOME_INVALID")
-        if not (isinstance(order.market_id, str) and _MARKET_RE.match(order.market_id)):
+        if not (isinstance(order.market_id, str) and _MARKET_RE.fullmatch(order.market_id)):
             reasons.append("MARKET_INVALID")
         if not (label_ok(order.cycle) and label_ok(order.tag) and label_ok(order.strategy_id)):
             reasons.append("LABEL_INVALID")

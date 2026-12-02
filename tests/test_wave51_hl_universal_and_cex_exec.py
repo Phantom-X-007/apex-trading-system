@@ -385,7 +385,7 @@ def test_pair_leg2_unknown_unwinds_both_legs(tmp_path):
             raise TimeoutError("no answer")
     hv, cv = FakeVenue(), FakeVenue(answer)
     _, e = pair_rails(tmp_path, hv, cv)
-    res = e.execute_paired_legs(hl_short(), cex_open())
+    res = e.execute_paired_legs(hl_short(), cex_open(market_type="perp"))
     assert res.status == cx.LEG2_FAILED and res.leg2.status == hl.UNKNOWN
     assert [(c.venue, c.side, c.risk_reducing) for c in res.compensation] == [("binance", "sell", True), ("hyperliquid", "buy", True)]
     assert res.leg2.cloid in cv.cancels and res.leg2.stop_cloid in cv.cancels
@@ -522,7 +522,7 @@ def test_p0_2_a_fill_without_a_size_is_never_hedged_or_compared(tmp_path):
     assert res.compensation[0].risk_reducing and res.compensation[0].side == "buy"
     hv2, cv2 = FakeVenue(), FakeVenue(no_size)
     _, e2 = pair_rails(tmp_path, hv2, cv2, sub="b")
-    res2 = e2.execute_paired_legs(hl_short(), cex_open())
+    res2 = e2.execute_paired_legs(hl_short(), cex_open(market_type="perp"))
     assert res2.status == cx.LEG2_FAILED and [c.venue for c in res2.compensation] == ["binance", "hyperliquid"]
 
 

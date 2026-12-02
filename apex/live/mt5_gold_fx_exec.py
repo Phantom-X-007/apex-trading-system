@@ -188,7 +188,7 @@ def make_cloid(parts: Sequence[str], n: int) -> str:
 
 
 def label_ok(s: Any) -> bool:
-    return isinstance(s, str) and bool(_LABEL_RE.match(s))
+    return isinstance(s, str) and bool(_LABEL_RE.fullmatch(s))
 
 
 def venue_record_dead(rec: Mapping[str, Any]) -> bool:
@@ -552,7 +552,7 @@ class Mt5GoldFxRail(_RailBase):
             reasons.append("RISK_ACTION_INVALID")
         if order.side not in SIDES:
             reasons.append("SIDE_INVALID")
-        if not (isinstance(order.symbol, str) and _SYMBOL_RE.match(order.symbol)):
+        if not (isinstance(order.symbol, str) and _SYMBOL_RE.fullmatch(order.symbol)):
             reasons.append("SYMBOL_INVALID")
         if not (label_ok(order.cycle) and label_ok(order.leg) and label_ok(order.strategy_id)):
             reasons.append("LABEL_INVALID")
