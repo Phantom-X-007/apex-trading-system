@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 import urllib.request
 from pathlib import Path
 
@@ -228,12 +230,16 @@ def test_sse_server_parses_last_event_id_once_and_passes_role_and_topics(server,
     seen = []
 
     def fake_serve(h, poller=None, view=None, still_ok=None, role="owner", *, topics=None, last_event_id=None):
-        seen.append({"role": role, "topics": topics, "lei": last_event_id, "view": view is not None})
+        seen.append({"role": role, "topics": topics, "lei": last_event_id, "view": view is not None,
+                     "edition": h.headers.get("X-APEX-Edition")})
         h.send_response(200)
         h.send_header("Content-Length", "0")
         h.end_headers()
 
     monkeypatch.setattr(ST, "serve", fake_serve)
+    p = _poller(Fake(), Clock())
+    p.seq = 100                                                              # this process has sent 100 events
+    monkeypatch.setattr(ST, "POLLER", p)
     cases = ((TOKEN, "7", 7), (TOKEN, "../../etc/passwd", None), (TOKEN, "-5", None), (TOKEN, "9" * 20, None), (vtok, "12", 12),
              (ltok, "3", 3))
     for tok, raw, want in cases:
@@ -244,6 +250,22 @@ def test_sse_server_parses_last_event_id_once_and_passes_role_and_topics(server,
     assert [s["view"] for s in seen] == [False] * 4 + [True, True]             # every link's tick is masked by for_viewer / for_licensed
     assert [s["topics"] for s in seen] == [("pnl", "carry")] * 5 + [("carry",)]
     assert all(isinstance(s["topics"], tuple) for s in seen)               # never None: stream.py never re-reads the raw query
+
+    # P1-2: an id past this process's counter (the server restarted) starts fresh with 0, never None (stream.py re-reads the header)
+    seen.clear()
+    for raw, want in (("100", 100), ("99", 99), ("101", 0), ("999999", 0)):
+        assert _req(server, "/api/stream", headers={"X-APEX-Token": TOKEN, "Last-Event-ID": raw})[0] == 200
+        assert seen[-1]["lei"] == want, (raw, seen[-1])
+    p.seq = 0                                                                # before this process's first event: any id is stale
+    assert _req(server, "/api/stream", headers={"X-APEX-Token": TOKEN, "Last-Event-ID": "5"})[0] == 200 and seen[-1]["lei"] == 0
+
+    # P2-1: whenever the server chose the TERMINAL edition, stream.py is told so in the headers and a link is passed as licensed,
+    # however the query spelled it (percent-encoded, or a second edition= that stream.py's own parser would read instead)
+    seen.clear()
+    for tok, query in ((TOKEN, "?edition=%74erminal&topics=carry"), (vtok, "?edition=terminal&edition=x&topics=carry"),
+                       (vtok, "?topics=carry")):
+        assert _req(server, "/api/stream" + query, headers={"X-APEX-Token": tok})[0] == 200
+    assert [(s["role"], s["edition"]) for s in seen] == [("owner", "terminal"), ("licensed", "terminal"), ("viewer", None)]
 
 
 def test_sse_replay_burst_is_bounded_drop_oldest_and_keeps_the_newest(server, monkeypatch):
@@ -280,8 +302,9 @@ def test_telegram_halt_ships_disarmed_and_fails_closed_without_settings(root, mo
         code, res = _tg(root, _upd(1, "/halt"), env=env)
         assert code == 503 and res["code"] == "BRIDGE_DISARMED" and reason in res["error"]
         assert FAKE_BOT_TOKEN not in json.dumps(res) and FAKE_SECRET not in json.dumps(res)
-    for flag in ("0", "false", "", "on"):
-        assert _tg(root, _upd(1, "/halt"), env=_env(APEX_TELEGRAM_HALT_ENABLED=flag))[0] == 503
+    for flag in ("0", "false", "", "on", "true", "yes", "TRUE", " 1", "1 ", "01", "1\n"):      # exactly "1" or disarmed (P2-2)
+        code, res = _tg(root, _upd(1, "/halt"), env=_env(APEX_TELEGRAM_HALT_ENABLED=flag))
+        assert code == 503 and res["code"] == "TELEGRAM_HALT_DISABLED", repr(flag)
     assert not (_paper(root) / "GLOBAL_HALT").exists()
     audit = _audit_lines()
     assert audit and all(a["action"] == "telegram.halt" and a["ok"] is False for a in audit)
@@ -425,3 +448,114 @@ def test_wave50_s6b_security_audit_seven_of_seven_and_pure_lane_b():
     owned = ["apex/app/server.py", "apex/app/controls.py", "tests/test_wave50_s6b_server_sse_telegram_rbac.py"]
     verdict = LG.evaluate_paths(owned)
     assert verdict["verdict"] == "PASS_LANE_B" and verdict["lane_a_files"] == []
+
+
+# ===================================================================================== 8. external review fixes (PR #454)
+def _race(fn, args_list):
+    """Run fn(*args) for every args at once (a barrier lines the threads up); return the results in order."""
+    gate, out = threading.Barrier(len(args_list)), [None] * len(args_list)
+
+    def run(i, args):
+        gate.wait()
+        out[i] = fn(*args)
+
+    ths = [threading.Thread(target=run, args=(i, a)) for i, a in enumerate(args_list)]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join(30)
+    return out
+
+
+def test_p1_1_concurrent_telegram_halts_keep_replay_single_use_and_never_roll_back(root):
+    same = _race(lambda: _tg(root, _upd(60, "/halt")), [()] * 12)          # one update delivered 12 times at once
+    codes = sorted(code for code, _ in same)
+    assert codes == [200] + [409] * 11, codes
+    assert sorted(r["code"] for _, r in same) == ["GLOBAL_HALT_WRITTEN"] + ["REPLAY_UPDATE_ID"] * 11
+    many = _race(lambda uid: _tg(root, _upd(uid, "/halt" if uid % 2 else "/flatten")), [(u,) for u in range(61, 81)])
+    assert all(code in (200, 409) for code, _ in many) and not any(code == 500 for code, _ in many), many
+    replay = json.loads((_paper(root) / "telegram_kill_bridge" / "replay_state.json").read_text(encoding="utf-8"))
+    assert replay["last_update_id"] == 80                                    # never rolled back below the newest accepted id
+    assert _tg(root, _upd(80, "/halt"))[0] == 409 and _tg(root, _upd(79, "/halt"))[0] == 409
+    assert (_paper(root) / "GLOBAL_HALT").exists() and list(root.rglob("ARMED")) == []
+
+
+def test_p1_2_a_stale_last_event_id_after_restart_streams_at_once(server, live_poller):
+    code, h, body = _stream(server, "?topics=pnl", TOKEN, {"Last-Event-ID": "999999"})
+    assert code == 200
+    ticks = [int(x) for x in re.findall(r"^id: (\d+)\nevent: tick$", body, re.M)]
+    assert ticks and max(ticks) < 999999 and "event: pnl" in body            # not held silent until the counter reached 999999
+
+
+class _FailAt:
+    def __init__(self, n: int, exc: BaseException):
+        self.n, self.exc, self.writes, self.flushes = n, exc, [], 0
+
+    def write(self, b):
+        if len(self.writes) + 1 >= self.n:
+            raise self.exc
+        self.writes.append(bytes(b))
+
+    def flush(self):
+        self.flushes += 1
+
+
+class _Stop(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("exc", [TimeoutError("timed out"), ConnectionAbortedError("gone"), _Stop()])
+def test_p1_3_a_failed_flush_drops_the_queue_and_close_never_writes_again(exc):
+    sink = _FailAt(3, exc)
+    bf = S.BoundedFrames(sink, max_frames=4, max_bytes=1 << 20)
+    for i in range(1, 9):
+        bf.write(ST.sse("tick", {"seq": i}, i))
+    assert bf.dropped == 4
+    with pytest.raises(type(exc)):
+        bf.flush()
+    assert not bf.q and bf.size == 0 and bf.dropped == 0
+    sent = list(sink.writes)
+    bf.close()                                                               # the stream's finally: nothing re-sent to that socket
+    assert sink.writes == sent and not bf.q and bf.size == 0 and bf.dropped == 0
+    bf2 = S.BoundedFrames(_FailAt(1, OSError("closed")), max_frames=2, max_bytes=1 << 20)
+    for i in range(5):
+        bf2.write(ST.sse("tick", {"seq": i}, i))
+    bf2.close()
+    assert not bf2.q and bf2.size == 0 and bf2.dropped == 0
+
+
+def test_p2_1_terminal_edition_reaches_stream_py_however_the_query_spells_it(server, phones, live_poller):
+    R, v, vtok = phones
+    for tok, query in ((TOKEN, "?edition=%74erminal&topics=carry,pnl"), (vtok, "?edition=terminal&edition=x&topics=carry,pnl")):
+        code, h, body = _stream(server, query, tok)
+        assert code == 200 and h["X-Apex-Topics"] == "carry"
+        assert "event: carry" in body and "carry_exec_state" not in body and "carry_halt_active" not in body   # TERMINAL, not VIEWER
+        assert "public_funding_rates" in body
+
+
+def test_p2_2_command_token_capped_latency_one_shot_503_without_topics_and_gap_match(root, server, monkeypatch):
+    huge = "/" + "a" * 5000
+    for text in (huge, huge + " all", "/" + "h" * 33):
+        code, res = _tg(root, _upd(70, text))
+        assert code == 403 and res["code"] == "COMMAND_NOT_ALLOWED" and res["command"] is None
+    assert max(len(x) for x in Path(C.AUDIT).read_text(encoding="utf-8").splitlines()) < 400
+    assert _tg(root, _upd(70, "/halt@" + "B" * 64))[0] == 200                 # the longest bot suffix Telegram allows still works
+
+    sent, before = [], S.LATENCY.summary()["total"]
+    stub = S.Handler.__new__(S.Handler)
+    stub.send_header = lambda k, v: sent.append((k, v))
+    stub._t0 = time.perf_counter()
+    stub._latency_header()
+    stub._latency_header()                                                   # a second answer attempt: not timed or counted again
+    assert [k for k, _ in sent] == ["X-Apex-Latency-Ms"] and S.LATENCY.summary()["total"] - before == 1
+
+    monkeypatch.setattr(ST, "POLLER", _poller(Fake(), Clock(), max_streams=0))     # every stream slot taken
+    code, out, h = _req(server, "/api/stream?topics=pnl,alerts", headers={"X-APEX-Token": TOKEN})
+    assert code == 503 and h.get("X-Apex-Topics") is None and LAT_RE.fullmatch(h.get("X-Apex-Latency-Ms") or "")
+
+    bf = S.BoundedFrames(_Sink(), max_frames=1, max_bytes=1 << 20)
+    bf.write(ST.sse("replay_gap", {"v": 1}, 7))                              # stream.py's own gap frame (id line first): kept
+    bf.write(b"data: x\nevent: replay_gap\n\n")                              # the name further in: an ordinary frame
+    bf.write(b"event: replay_gap\ndata: {}\n\n")                             # no id line: still the gap notice
+    bf.write(ST.sse("tick", {"seq": 8}, 8))
+    assert [keep for _, keep in bf.q] == [True, True, False]

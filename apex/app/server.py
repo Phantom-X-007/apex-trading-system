@@ -128,6 +128,7 @@ SSE_TOPICS_FOR = {"owner": frozenset(ST.TOPICS),
 SSE_OWNER_ONLY_TOPICS = frozenset({"live", "live_launch_hub", "tomorrow_launch_manifest", "owner_controls", "vault_secrets", "private_rpc",
                                    "signer_key", "bot_token", "webhook_secret"})
 _SSE_TOPIC_NAME = re.compile(r"[a-z0-9_]{1,32}")
+_SSE_GAP_HEAD = re.compile(rb"(?:id: \d{1,20}\n)?event: replay_gap\n")     # stream.py's replay_gap frame, which carries an id line
 SSE_CLIENT_MAX_FRAMES = 256                             # one SSE client's unsent frames at most, and their bytes at most (BoundedFrames)
 SSE_CLIENT_MAX_BYTES = 1 << 20
 LATENCY_RING_SIZE = 512
@@ -592,7 +593,7 @@ class BoundedFrames:
 
     def write(self, frame) -> int:
         b = bytes(frame)
-        self.q.append((b, b.startswith(b"retry:") or b"\nevent: replay_gap\n" in b[:96]))
+        self.q.append((b, b.startswith(b"retry:") or _SSE_GAP_HEAD.match(b) is not None))
         self.size += len(b)
         while len(self.q) > self.max_frames or self.size > self.max_bytes:
             i = next((k for k in range(len(self.q) - 1) if not self.q[k][1]), None)
@@ -607,30 +608,50 @@ class BoundedFrames:
 
     def flush(self) -> None:
         note, self.dropped = self.dropped, 0
-        while self.q:
-            b, keep = self.q.popleft()
-            if note and not keep:                         # where the gap is: after the retry hint, before the frames kept
-                self.raw.write(b": backpressure: %d older frame(s) dropped\n\n" % note)
-                note = 0
-            self.size -= len(b)
-            self.raw.write(b)
-        self.raw.flush()
+        try:
+            while self.q:
+                b, keep = self.q.popleft()
+                if note and not keep:                     # where the gap is: after the retry hint, before the frames kept
+                    self.raw.write(b": backpressure: %d older frame(s) dropped\n\n" % note)
+                    note = 0
+                self.size -= len(b)
+                self.raw.write(b)
+            self.raw.flush()
+        except BaseException:                             # a timed-out or vanished socket: nothing is kept to write to it again
+            self.q.clear()
+            self.size = self.dropped = 0
+            raise
 
     def close(self) -> None:
         try:
             self.flush()
         except (OSError, ValueError):                     # the client went away: what was left is dropped with it
             self.q.clear()
+            self.size = self.dropped = 0
+
+
+class _EditionHeaders:
+    """A request's headers that also say X-APEX-Edition: terminal, with http.client's case-insensitive get()."""
+
+    def __init__(self, base):
+        self._base = base
+
+    def get(self, name, default=None):
+        return "terminal" if str(name).lower() == "x-apex-edition" else self._base.get(name, default)
 
 
 class _SSEClient:
-    """The handler as stream.serve sees it: the handler itself, but writing through a BoundedFrames queue, and with the topics granted
-    (X-Apex-Topics) and the time to headers (X-Apex-Latency-Ms) added to the stream's headers."""
+    """The handler as stream.serve sees it: the handler itself, but writing through a BoundedFrames queue, with the topics granted
+    (X-Apex-Topics, on a 200 only) and the time to headers (X-Apex-Latency-Ms) added to the stream's headers, and, when the server
+    chose the APEX TERMINAL edition, headers that say so (stream.py reads only the raw query and header, which can differ)."""
 
-    def __init__(self, h, topics: tuple):
+    def __init__(self, h, topics: tuple, terminal: bool = False):
         object.__setattr__(self, "_h", h)
         object.__setattr__(self, "_topics", topics)
+        object.__setattr__(self, "_code", None)
         object.__setattr__(self, "wfile", BoundedFrames(h.wfile))
+        if terminal:
+            object.__setattr__(self, "headers", _EditionHeaders(h.headers))
 
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "_h"), name)
@@ -638,8 +659,12 @@ class _SSEClient:
     def __setattr__(self, name, value):
         setattr(self._h, name, value)
 
+    def send_response(self, code, message=None):
+        object.__setattr__(self, "_code", code)
+        self._h.send_response(code, message)
+
     def end_headers(self):
-        if self._topics:
+        if self._topics and self._code == 200:
             self._h.send_header("X-Apex-Topics", ",".join(self._topics))
         self._h._latency_header()
         self._h.end_headers()
@@ -926,9 +951,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _latency_header(self):
-        """X-Apex-Latency-Ms: milliseconds (3 decimals) from this request's headers to its answer's, also kept in LATENCY for the P95."""
-        if self._t0 is not None:
-            ms = (time.perf_counter() - self._t0) * 1000.0
+        """X-Apex-Latency-Ms: milliseconds (3 decimals) from this request's headers to its answer's, also kept in LATENCY for the P95.
+        Once per request: a second answer attempt (an error after a part-sent one) is neither timed nor counted again."""
+        t0, self._t0 = self._t0, None
+        if t0 is not None:
+            ms = (time.perf_counter() - t0) * 1000.0
             LATENCY.record(ms)
             self.send_header("X-Apex-Latency-Ms", f"{ms:.3f}")
 
@@ -1171,7 +1198,12 @@ class Handler(BaseHTTPRequestHandler):
                 # replays, filters and redacts again per role (a licensed link as TERMINAL, with or without the edition header).
                 topics = stream_topics(q.get("topics"), "licensed" if terminal else hrole)
                 lei = ST.parse_last_event_id(self.headers.get("Last-Event-ID"))
-                sse = _SSEClient(self, topics)
+                if lei is not None:                           # an id past this process's last event (the server restarted): start
+                    with ST.POLLER.cond:                      # fresh, or the stream would wait for the counter to catch up. 0, not
+                        cur_seq = ST.POLLER.seq               # None: stream.py would re-read the raw header on None
+                    if lei > cur_seq:
+                        lei = 0
+                sse = _SSEClient(self, topics, terminal=terminal)
                 try:
                     if hrole == "owner":
                         return ST.serve(sse, role="owner", topics=topics, last_event_id=lei)
@@ -1180,7 +1212,7 @@ class Handler(BaseHTTPRequestHandler):
                         sse,
                         view=lambda snap: view("/api/stream", snap),
                         still_ok=lambda: self._role(hdr_tok) == real_hrole,
-                        role=real_hrole,
+                        role="licensed" if (terminal and real_hrole != "owner") else real_hrole,
                         topics=topics,
                         last_event_id=lei,
                     )
