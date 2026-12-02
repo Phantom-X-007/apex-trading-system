@@ -508,10 +508,16 @@ def test_no_new_service_can_write_state_mainnet():
             if target == "/app/state/mainnet" or target.startswith("/app/state/mainnet/"):
                 assert ro, (name, source, target)                                       # never read-write
             assert "/mainnet" not in source.replace("\\", "/") or ro, (name, source)
-    for name in ("frontier-refresh", "telegram-killswitch", "fleet-supervisor"):
+    for name in ("frontier-refresh", "telegram-killswitch"):
         assert MAINNET_RO in volumes_of(s[name]), name                                  # Audit Y07 / H-03: the read-only shield is repeated
         assert s[name]["volumes"].count("../state/mainnet:/app/state/mainnet:ro") == 1
-    assert ("..", "/app", True) in volumes_of(s["fleet-supervisor"])                    # the repo itself is read-only inside the fleet container
+    # Wave 57 (deploy-kit-05): fleet-supervisor mounts ONLY ../state/paper (rw) and explicit read-only bot/fleet dirs — never .., ../state, state/mainnet, state/app, or deploy/.env
+    fleet_vols = volumes_of(s["fleet-supervisor"])
+    assert ("..", "/app", True) not in fleet_vols
+    assert not any(src in ("..", "../state", "../deploy") or "/mainnet" in src or "/app" in src for src, _tgt, _ro in fleet_vols)
+    assert ("../state/paper", "/app/state/paper", False) in fleet_vols
+    assert ("./fleet_supervisor.mjs", "/app/deploy/fleet_supervisor.mjs", True) in fleet_vols
+    assert all(ro for _src, tgt, ro in fleet_vols if tgt != "/app/state/paper")
     # Caddy is internet-facing, so it mounts no APEX state at all (not even read-only): nothing to read, nothing to forge.
     caddy = volumes_of(s["caddy-terminal"])
     assert not [v for v in caddy if v[0].startswith("..") or v[1].startswith("/app")]
@@ -544,7 +550,11 @@ def test_new_services_are_disarmed_keyless_and_secret_free():
         assert not re.search(pattern, raw), pattern
     for name in NEW_PROFILES:
         c = s[name]
-        assert "env_file" not in c and "ports" not in c and "expose" not in c, name
+        assert "ports" not in c and "expose" not in c, name
+        if name == "telegram-killswitch":
+            assert c["env_file"] == [{"path": "${APEX_TELEGRAM_ENV_FILE:-/etc/apex/telegram.env}", "required": True}]
+        else:
+            assert "env_file" not in c, name
         env = c.get("environment") or {}
         for key, value in env.items():
             assert not key.startswith(("HL_", "HL_MAINNET", "HL_TESTNET")), (name, key)
@@ -573,9 +583,12 @@ def test_frontier_refresh_loops_the_public_only_refresh_with_scripts_read_only()
 def test_telegram_killswitch_reads_its_two_settings_from_the_environment_and_has_a_heartbeat_probe():
     c = services()["telegram-killswitch"]
     assert c["command"] == "python -m apex.telegram_killswitch_bot --run --root /app"
-    assert c["environment"] == {"APEX_TELEGRAM_BOT_TOKEN": "${APEX_TELEGRAM_BOT_TOKEN:-}", "APEX_TELEGRAM_OWNER_CHAT_ID": "${APEX_TELEGRAM_OWNER_CHAT_ID:-}"}
-    assert c["environment"].keys() == {tg.BOT_TOKEN_ENV_VAR, tg.OWNER_CHAT_ID_ENV_VAR}
-    assert "telegram_killswitch/heartbeat.json" in c["healthcheck"]["test"][-1]
+    # Wave 57: telegram secrets come strictly from external root-owned /etc/apex/telegram.env, never deploy/.env
+    assert c["env_file"] == [{"path": "${APEX_TELEGRAM_ENV_FILE:-/etc/apex/telegram.env}", "required": True}]
+    env = c.get("environment") or {}
+    assert tg.BOT_TOKEN_ENV_VAR not in env and tg.OWNER_CHAT_ID_ENV_VAR not in env
+    hc = c["healthcheck"]["test"][-1]
+    assert "telegram_killswitch/heartbeat.json" in hc and "last_poll_ok" in hc and "consecutive_failures" in hc
     assert c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
 
 
@@ -592,12 +605,15 @@ def test_caddy_terminal_needs_its_domain_at_start_and_mounts_the_caddyfile_read_
     c = services()["caddy-terminal"]
     assert re.fullmatch(r"caddy:\d+\.\d+\.\d+-alpine", c["image"]), c["image"]
     assert c["environment"] == {
-        "APEX_TERMINAL_DOMAIN": "${APEX_TERMINAL_DOMAIN:-}", "APEX_TERMINAL_UPSTREAM": "${APEX_TERMINAL_UPSTREAM:-127.0.0.1:8766}",
-        "APEX_TERMINAL_ORIGIN_HOST": "${APEX_TERMINAL_ORIGIN_HOST:-127.0.0.1:8766}",
+        "APEX_TERMINAL_DOMAIN": "${APEX_TERMINAL_DOMAIN:-}",
+        "APEX_TERMINAL_UPSTREAM": "${APEX_TERMINAL_UPSTREAM:-127.0.0.1:${APEX_APP_PORT:-8766}}",
+        "APEX_TERMINAL_ORIGIN_HOST": "${APEX_TERMINAL_ORIGIN_HOST:-}",
     }
+    assert "app" in (c.get("depends_on") or {})
+    assert "commercial-terminal" in services()["app"]["profiles"]
     guard = c["command"][-1]
-    assert c["command"][:2] == ["sh", "-c"] and 'test -n "$$APEX_TERMINAL_DOMAIN"' in guard and "exit 2" in guard
-    assert guard.index("exit 2") < guard.index("exec caddy run")                       # an empty domain stops before Caddy ever starts
+    assert c["command"][:2] == ["sh", "-c"] and 'test -n "$$APEX_TERMINAL_DOMAIN"' in guard and 'test -n "$$APEX_TERMINAL_ORIGIN_HOST"' in guard and "exit 2" in guard
+    assert guard.index("exit 2") < guard.index("exec caddy run")                       # empty domain or empty/loopback origin host stops before Caddy ever starts
     mount = next(v for v in c["volumes"] if isinstance(v, dict) and v["target"] == "/etc/caddy/Caddyfile")
     assert mount["read_only"] is True and mount["source"] == "./caddy_apex_terminal.Caddyfile" and mount["bind"]["create_host_path"] is False
     assert {v.split(":")[1] for v in c["volumes"] if isinstance(v, str)} == {"/data", "/config"}   # certificates survive a recreate
@@ -632,21 +648,35 @@ def _config(*args: str, env: dict[str, str] | None = None) -> subprocess.Complet
 
 
 @pytest.mark.skipif(not _docker_compose(), reason="docker compose is not installed here")
-def test_docker_compose_still_starts_the_default_six_with_none_of_the_new_variables_set():
-    clean = {k: "" for k in ("APEX_TELEGRAM_BOT_TOKEN", "APEX_TELEGRAM_OWNER_CHAT_ID", "APEX_TERMINAL_DOMAIN", "APEX_FLEET_ONLY")}
+def test_docker_compose_still_starts_the_default_six_with_none_of_the_new_variables_set(tmp_path):
+    tg_env = tmp_path / "telegram.env"
+    tg_env.write_text("APEX_TELEGRAM_BOT_TOKEN=placeholder\nAPEX_TELEGRAM_OWNER_CHAT_ID=123456\n", encoding="utf-8")
+    clean = {
+        "APEX_TELEGRAM_ENV_FILE": str(tg_env),
+        "APEX_TESTNET_ENV_FILE": str(tmp_path / "absent_testnet.env"),
+        "APEX_TERMINAL_DOMAIN": "",
+        "APEX_TERMINAL_ORIGIN_HOST": "",
+        "APEX_FLEET_ONLY": "",
+    }
     r = _config("config", "--services", env=clean)
     assert r.returncode == 0, r.stderr
     assert set(r.stdout.split()) == set(DEFAULT_SIX) | {"owner"}
     for service, profile in NEW_PROFILES.items():
         r = _config("--profile", profile, "config", "--services", env=clean)
         assert r.returncode == 0, (profile, r.stderr)
-        assert set(r.stdout.split()) == set(DEFAULT_SIX) | {"owner", service}, profile
+        expected = set(DEFAULT_SIX) | {"owner", service}
+        if profile == "commercial-terminal":
+            expected |= {"app"}
+        assert set(r.stdout.split()) == expected, profile
         assert _config("--profile", profile, "config", "--quiet", env=clean).returncode == 0, profile
+    # telegram-killswitch refuses to start without its external env file
+    missing = _config("--profile", "telegram-killswitch", "config", "--quiet", env={**clean, "APEX_TELEGRAM_ENV_FILE": str(tmp_path / "absent_tg.env")})
+    assert missing.returncode != 0
 
 
 # ------------------------------------------------------------------------------------------------ 5. deploy/systemd/
 UNITS = ("apex-frontier-refresh.service", "apex-frontier-refresh.timer", "apex-telegram-killswitch.service")
-EXEC_UNITS = ("apex-frontier-refresh.service", "apex-telegram-killswitch.service")
+EXEC_UNITS = ("apex-frontier-refresh.service", "apex-telegram-killswitch.service", "apex-mev-fleet.service")
 
 
 def unit(name: str) -> dict[str, dict[str, list[str]]]:
@@ -679,7 +709,8 @@ def test_the_three_new_unit_files_exist_next_to_the_fleet_unit():
 def test_service_units_are_sandboxed_with_mainnet_read_only_and_no_secret_or_arming(name):
     u = unit(name)
     svc = u["Service"]
-    assert svc["NoNewPrivileges"] == ["yes"] and svc["PrivateTmp"] == ["yes"] and svc["PrivateDevices"] == ["yes"]
+    for key in ("NoNewPrivileges", "PrivateTmp", "PrivateDevices"):
+        assert svc[key] in (["yes"], ["true"]), (name, key, svc[key])
     assert svc["ProtectSystem"] == ["strict"] and svc["User"] == ["apex"] and svc["CapabilityBoundingSet"] == [""]
     read_only = [p.lstrip("-") for p in svc["ReadOnlyPaths"]]
     assert "/home/apex/apex-trading-system/state/mainnet" in read_only
@@ -693,6 +724,8 @@ def test_service_units_are_sandboxed_with_mainnet_read_only_and_no_secret_or_arm
     for pattern in (r"\b[0-9]{6,14}:[A-Za-z0-9_-]{20,}\b", r"(?<![0-9a-fA-F])(0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])", r"\bsk-[A-Za-z0-9_-]{16,}"):
         assert not re.search(pattern, text), pattern
     assert not any(k.startswith(("HL_", "APEX_MEV")) for v in env_lines for k in [v.split("=")[0]])
+    if name in ("apex-frontier-refresh.service", "apex-telegram-killswitch.service"):
+        assert svc["ExecStartPre"] == ["/usr/bin/test -x /home/apex/apex-trading-system/.venv/bin/python"]
 
 
 def test_frontier_refresh_service_is_a_oneshot_timed_public_only_pass():

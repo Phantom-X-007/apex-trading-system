@@ -140,9 +140,10 @@ if (-not $SkipSubprocessChecks) {
                 $checks.Add((New-CheckResult -Name "dockerfile_image_pins" -Ok $pinOk -Status $(if ($pinOk) { "PASS" } else { "FAIL" }) -Detail $pinOut))
             }
 
-            $ledgerPath = Join-Path $ResolvedRoot "state\ledger\ledger.jsonl"
+            $ledgerDir = Join-Path $ResolvedRoot "state\ledger"
+            $ledgerPath = Join-Path $ledgerDir "ledger.jsonl"
             if (Test-Path -LiteralPath $ledgerPath) {
-                $ledOut = (& python -X specialize=0 -m apex.fund.ledger_verify --ledger $ledgerPath 2>&1 | Out-String).Trim()
+                $ledOut = (& python -X specialize=0 -m apex.fund.ledger_verify $ledgerDir 2>&1 | Out-String).Trim()
                 $ledOk = ($LASTEXITCODE -eq 0)
                 $checks.Add((New-CheckResult -Name "ledger_verify" -Ok $ledOk -Status $(if ($ledOk) { "PASS" } else { "FAIL" }) -Detail $ledOut))
             } else {

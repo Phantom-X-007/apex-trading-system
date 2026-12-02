@@ -16,13 +16,20 @@ research = ["statsmodels>=0.14"]            # apex/pairs_arb.py (Engle-Granger c
 
 [project.scripts]
 apex = "apex.cli:main"
+apex-app = "apex.app.server:main"
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 include = ["apex*"]
+
+[tool.setuptools.package-data]
+"apex.app" = ["static/*", "static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

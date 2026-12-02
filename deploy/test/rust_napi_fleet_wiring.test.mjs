@@ -158,14 +158,14 @@ test("fresh-process auto-load probes all 5 bots cleanly (native when built, JS t
   });
 });
 
-test("deploy/benchmark_rust_napi_fleet.mjs proves 0 bit-level mismatches across all 5 bots / 10 kernels and reports hrtime.bigint() percentiles", async () => {
+test("deploy/benchmark_rust_napi_fleet.mjs proves 0 bit-level mismatches across all 11 bots / 17 kernels and reports hrtime.bigint() percentiles", async () => {
   // 1. Programmatic run in current environment
   const report = await runRustNapiFleetBenchmark({ iterations: 50, warmup: 10 });
   assert.equal(report.schema, BENCH_SCHEMA);
   assert.equal(report.ok, true);
   assert.equal(report.disarmedOnly, true);
-  assert.equal(report.summary.botsTotal, 5);
-  assert.equal(report.summary.kernelsTotal, 10);
+  assert.equal(report.summary.botsTotal, 11);
+  assert.equal(report.summary.kernelsTotal, 17);
   assert.equal(report.summary.totalMismatches, 0);
   assert.ok(report.summary.totalVectorsChecked >= 110);
 

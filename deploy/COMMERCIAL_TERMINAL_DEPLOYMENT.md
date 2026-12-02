@@ -41,6 +41,28 @@ Run Caddy on the APEX Control Center host. Public customers use the Caddy HTTPS 
    ```
 
    The template disables Caddy's admin API. For updates, validate with the same environment and restart Caddy in a maintenance window. Keep request logging disabled or strip full request URIs, cookies, and auth headers at every layer. Seat redemption puts a credential in the URL query string.
+
+### Docker Compose quickstart (`commercial-terminal` profile)
+
+On a Docker host, the `commercial-terminal` profile starts **both** the loopback `app` container and `caddy-terminal` together (deriving `APEX_TERMINAL_UPSTREAM` automatically from `${APEX_APP_PORT:-8766}`). Open inbound ports 80 and 443 **only** for this profile (all other APEX profiles require zero inbound ports):
+
+```bash
+sudo ufw allow 80,443/tcp
+```
+
+Set the host identity, loopback port, public Terminal domain, and **non-loopback** private Tailscale DNS hostname in `deploy/.env` (`caddy-terminal` refuses to start with exit `2` if `APEX_TERMINAL_DOMAIN` is empty or if `APEX_TERMINAL_ORIGIN_HOST` is empty, `127.0.0.1*`, or `localhost*`):
+
+```bash
+cat >> deploy/.env <<'EOF'
+APEX_HOST_ID=tokyo-1
+APEX_APP_PORT=8766
+APEX_TERMINAL_DOMAIN=terminal.example.com
+APEX_TERMINAL_ORIGIN_HOST=tokyo-1.tailnet.ts.net
+EOF
+
+docker compose -f deploy/compose.yml --profile commercial-terminal up -d app caddy-terminal
+```
+
 4. From outside the tailnet, set `APEX_TERMINAL_DOMAIN` to the same public hostname and run these probes after the certificate is issued.
 
    ```bash

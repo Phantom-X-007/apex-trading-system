@@ -22,6 +22,7 @@ Type=simple
 User=apex
 Group=apex
 WorkingDirectory=/home/apex/apex-trading-system
+ExecStartPre=/usr/bin/test -x /home/apex/apex-trading-system/.venv/bin/python
 ExecStart=/home/apex/apex-trading-system/.venv/bin/python -m apex.telegram_killswitch_bot --run --root /home/apex/apex-trading-system
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1

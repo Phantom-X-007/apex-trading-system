@@ -64,7 +64,10 @@ def test_no_profile_starts_exactly_todays_services_and_every_new_one_is_behind_i
     assert all(s[n]["profiles"] == [p] for n, p in OPT_IN_44B.items())            # Wave 44-B: each of its four has one explicit profile and never starts by default
     for name, command in PROFILED.items():
         c = s[name]
-        assert c["profiles"] == [name] and c["command"] == command
+        if name == "app":
+            assert c["profiles"] == ["app", "commercial-terminal"] and c["command"] == command
+        else:
+            assert c["profiles"] == [name] and c["command"] == command
         assert c["restart"] == "always" and c["init"] is True                      # the same restart policy as the five
         assert c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
     assert not any("mainnet" in str(c.get("command")) for n, c in s.items() if n != "mainnet")
@@ -73,13 +76,16 @@ def test_no_profile_starts_exactly_todays_services_and_every_new_one_is_behind_i
 def test_the_mainnet_key_comes_only_from_an_env_file_outside_the_repo():
     s = services()
     assert s["mainnet"]["env_file"] == [{"path": "${APEX_MAINNET_ENV_FILE:-/etc/apex/mainnet.env}", "required": True}]
-    assert [n for n, c in s.items() if "env_file" in c] == ["mainnet"]
+    assert [n for n, c in s.items() if "env_file" in c and any("mainnet.env" in str(e) for e in c["env_file"])] == ["mainnet"]
+    assert s["tick"]["env_file"] == [{"path": "${APEX_TESTNET_ENV_FILE:-/etc/apex/testnet.env}", "required": False}]
+    assert s["watch"]["env_file"] == [{"path": "${APEX_TESTNET_ENV_FILE:-/etc/apex/testnet.env}", "required": False}]
+    assert s["telegram-killswitch"]["env_file"] == [{"path": "${APEX_TELEGRAM_ENV_FILE:-/etc/apex/telegram.env}", "required": True}]
+    assert set(n for n, c in s.items() if "env_file" in c) == {"tick", "watch", "mainnet", "telegram-killswitch"}
     for name, c in s.items():                                                      # never through `environment:`, which reads deploy/.env and the shell
         assert not any(str(k).startswith("HL_MAINNET") for k in c.get("environment", {})), name
+        assert not any(str(k).startswith("HL_TESTNET") for k in c.get("environment", {})), name
     text = COMPOSE.read_text(encoding="utf-8")
     assert "HL_MAINNET_AGENT_KEY" not in text and "HL_MAINNET_ADDRESS" not in text
-    for name in PROFILED:                                                          # and the testnet key stays with tick and watch
-        assert not any(str(k).startswith("HL_TESTNET") for k in s[name].get("environment", {})), name
 
 
 def test_mainnet_starts_through_the_guard_and_shares_the_same_state():

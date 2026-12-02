@@ -6,4 +6,14 @@
 !requirements.lock
 !deploy/requirements.txt
 !pyproject.toml
+!rust
+rust/*
+!rust/apex-core
+!rust/apex-napi
+rust/**/target
+rust/apex-napi/*.node
 **/__pycache__
+**/.env
+**/.env.*
+**/*.key
+**/*.pem

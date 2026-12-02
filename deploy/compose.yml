@@ -80,7 +80,8 @@ services:
       - ../logs:/app/logs
       - ../reports:/app/reports
     command: >
-      sh -c 'chown -R 1000:1000 /app/state /app/logs /app/reports &&
+      sh -c 'mkdir -p /app/state/paper &&
+      chown -R 1000:1000 /app/state /app/logs /app/reports &&
       find /app/data -maxdepth 3 \( ! -user 1000 -o ! -group 1000 \) -exec chown 1000:1000 {} +'
 
   recorder:
@@ -116,8 +117,10 @@ services:
       APEX_TICK_MESSAGES: ${APEX_TICK_MESSAGES:-0}    # 1 only after the PC's handover: until then the PC sends the notices and the daily summary
       APEX_HL_CORE_TESTNET: ${APEX_HL_CORE_TESTNET:-0}  # 0 until the PC's handover (deploy/README.md): one machine per account
       APEX_STACK_TESTNET: ${APEX_STACK_TESTNET:-}
-      HL_TESTNET_ADDRESS: ${HL_TESTNET_ADDRESS:-}
-      HL_TESTNET_KEY: ${HL_TESTNET_KEY:-}
+    # Testnet credentials (HL_TESTNET_ADDRESS, HL_TESTNET_KEY) live outside deploy/.env in root-owned chmod 600 /etc/apex/testnet.env (optional for paper-only hosts).
+    env_file:
+      - path: ${APEX_TESTNET_ENV_FILE:-/etc/apex/testnet.env}
+        required: false
 
   watch:
     <<: *apex
@@ -128,10 +131,11 @@ services:
     healthcheck:              # the loop holds its lock while it lives (apex/singleton.py)
       <<: *health
       test: ["CMD", "python", "-m", "apex.singleton", "held", "fast_watch"]
+    env_file:
+      - path: ${APEX_TESTNET_ENV_FILE:-/etc/apex/testnet.env}
+        required: false
     environment:
       APEX_STACK_TESTNET: ${APEX_STACK_TESTNET:-}
-      HL_TESTNET_ADDRESS: ${HL_TESTNET_ADDRESS:-}
-      HL_TESTNET_KEY: ${HL_TESTNET_KEY:-}
 
   outcome-trades:
     <<: *apex
@@ -196,7 +200,7 @@ services:
 
   app:                      # the Control Center on the server's state: where the owner arms, disarms, halts and flattens the server's loop. No key
     <<: *apex
-    profiles: ["app"]
+    profiles: ["app", "commercial-terminal"]
     depends_on:
       owner:
         condition: service_completed_successfully
@@ -209,9 +213,9 @@ services:
     # `tailscale serve` or an SSH tunnel forwards from inside the owner's tailnet. No port is published to the internet.
     network_mode: host
     command: python -m apex.app
-    healthcheck:              # anything that answers on its loopback port, a refusal for want of the token included, is alive
+    healthcheck:              # requires HTTP 200 and verified apex-control-center identifier on /api/ping
       <<: *health
-      test: ["CMD", "python", "-c", "import os,sys,urllib.request as u,urllib.error as e\ntry: u.urlopen('http://127.0.0.1:%s/' % os.environ.get('APEX_APP_PORT', '8766'), timeout=20)\nexcept e.HTTPError: pass\nexcept Exception: sys.exit(1)"]
+      test: ["CMD", "python", "-c", "import json,os,sys,urllib.request as u\ntry:\n with u.urlopen('http://127.0.0.1:%s/api/ping' % os.environ.get('APEX_APP_PORT', '8766'), timeout=10) as r:\n  d=json.loads(r.read(65536))\n  sys.exit(0 if r.status==200 and isinstance(d,dict) and d.get('app')=='apex-control-center' else 1)\nexcept Exception:\n sys.exit(1)"]
     environment:
       APEX_APP_PORT: ${APEX_APP_PORT:-8766}           # not the PC app's 8765, so both can be open on the PC through a tunnel
       APEX_HOST_ID: ${APEX_HOST_ID:?set APEX_HOST_ID in deploy/.env to this server's own name}
@@ -239,13 +243,15 @@ services:
       <<: *health
       test: ["CMD", "python", "-m", "apex.singleton", "held", "fullrate"]
 
-  # ------------------------------------------------------------------------------------------------ Wave 44-B: opt-in operations profiles
+  # ------------------------------------------------------------------------------------------------ Wave 44-B / Wave 57: opt-in operations profiles
   # Four more, each behind its own profile and each disarmed: docker compose -f deploy/compose.yml --profile <name> up -d <service>.
-  # None of them takes a key and none places an order. None of them can write state/mainnet: the three that mount ../state repeat the
-  # read-only mainnet shield (Audit Y07 / H-03); Caddy mounts no APEX state at all.
+  # None of them takes a trading key and none places an order. None of them can write state/mainnet: frontier-refresh and telegram-killswitch
+  # repeat the read-only mainnet shield (Audit Y07 / H-03), fleet-supervisor mounts ONLY ../state/paper (rw) and explicit read-only bot/fleet
+  # paths (never exposing deploy/.env, state/mainnet, or state/app), and Caddy mounts no APEX state at all.
   # None of them uses `${VAR:?}`. Compose interpolates every service in the file whether its profile is on or not (measured on compose
   # v2.39, 2026-12-01), so one required variable here would stop `up` of the six default services too. Each one fails closed at its own
-  # start instead: the bot refuses an empty token or chat id (exit 2), Caddy an empty domain.
+  # start instead: telegram-killswitch requires external /etc/apex/telegram.env (and exits 2 without token/chat id), Caddy refuses an empty
+  # domain or an empty/loopback APEX_TERMINAL_ORIGIN_HOST.
 
   frontier-refresh:         # the fast public refresh (scripts/refresh_live_master_app.py --fast-public-only) every 30 minutes: public feeds only, no key, no order
     <<: *apex
@@ -287,14 +293,15 @@ services:
       - ../state:/app/state
       - ../state/mainnet:/app/state/mainnet:ro   # Audit Y07 / H-03: a phone command cannot forge ARMED either
     command: python -m apex.telegram_killswitch_bot --run --root /app
-    healthcheck:              # the loop stamps state/paper/telegram_killswitch/heartbeat.json after every poll, a failed poll included
+    # Root-owned chmod 600 env file outside repo/deploy/.env holding APEX_TELEGRAM_BOT_TOKEN and APEX_TELEGRAM_OWNER_CHAT_ID.
+    env_file:
+      - path: ${APEX_TELEGRAM_ENV_FILE:-/etc/apex/telegram.env}
+        required: true
+    healthcheck:              # fails if heartbeat is missing, stale (>180s), malformed, or stuck failing (last_poll_ok false and consecutive_failures >= 5)
       <<: *health
       interval: 1m
       start_period: 1m
-      test: ["CMD", "python", "-c", "import pathlib,sys,time; p=pathlib.Path('state/paper/telegram_killswitch/heartbeat.json'); sys.exit(0 if p.is_file() and time.time()-p.stat().st_mtime < 180 else 1)"]
-    environment:            # both are required: the bot exits 2 without them. The token only talks to this bot and cannot trade; the owner chat id is the authority
-      APEX_TELEGRAM_BOT_TOKEN: ${APEX_TELEGRAM_BOT_TOKEN:-}
-      APEX_TELEGRAM_OWNER_CHAT_ID: ${APEX_TELEGRAM_OWNER_CHAT_ID:-}
+      test: ["CMD", "python", "-c", "import json,pathlib,sys,time\np=pathlib.Path('state/paper/telegram_killswitch/heartbeat.json')\ntry:\n if not p.is_file() or time.time()-p.stat().st_mtime>=180: sys.exit(1)\n d=json.loads(p.read_text(encoding='utf-8'))\n ok=isinstance(d,dict) and isinstance(d.get('last_poll_ok'),bool) and isinstance(d.get('consecutive_failures'),int) and not isinstance(d.get('consecutive_failures'),bool)\n sys.exit(0 if ok and not (d['last_poll_ok'] is False and d['consecutive_failures']>=5) else 1)\nexcept Exception:\n sys.exit(1)"]
 
   fleet-supervisor:         # the eleven zero-capital bots under deploy/fleet_supervisor.mjs, DISARMED. README_VPS_FLEET.md has the systemd route; this is the same supervisor in a container
     profiles: ["fleet"]
@@ -328,10 +335,64 @@ services:
       NODE_ENV: production
       APEX_FLEET_PROFILE: ${APEX_FLEET_PROFILE:-}   # optional preset: tokyo-mev, tokyo-sui, eu-solana-meme, tokyo, solana
       APEX_FLEET_ONLY: ${APEX_FLEET_ONLY:-}   # which of the eleven this host runs (Tokyo 9, Solana 2); empty means all
-    volumes:                # the repo read-only (the bots import across folders) with state/ writable: the supervisor writes only state/paper. RPC endpoints go in a compose override, never here
-      - ..:/app:ro
-      - ../state:/app/state
-      - ../state/mainnet:/app/state/mainnet:ro   # Audit Y07 / H-03
+      # Approved read-only / RPC env vars from deploy/.env.example (zero keys/secrets, all *_ARMED flags stay pinned to 0)
+      APEX_HYPEREVM_RPC_URL: ${APEX_HYPEREVM_RPC_URL:-}
+      APEX_HYPEREVM_RPC_URLS: ${APEX_HYPEREVM_RPC_URLS:-}
+      APEX_HYPEREVM_WS_URL: ${APEX_HYPEREVM_WS_URL:-}
+      APEX_HYPEREVM_INDEX_RPC_URL: ${APEX_HYPEREVM_INDEX_RPC_URL:-}
+      PGA_CHAINS: ${PGA_CHAINS:-}
+      PGA_RPC_URLS_999: ${PGA_RPC_URLS_999:-}
+      PGA_WS_ENABLED: ${PGA_WS_ENABLED:-}
+      PGA_WS_URLS_999: ${PGA_WS_URLS_999:-}
+      PGA_RPC_URLS_1: ${PGA_RPC_URLS_1:-}
+      PGA_WS_URLS_1: ${PGA_WS_URLS_1:-}
+      PGA_RPC_URLS_8453: ${PGA_RPC_URLS_8453:-}
+      PGA_WS_URLS_8453: ${PGA_WS_URLS_8453:-}
+      PGA_STATE_DIR: ${PGA_STATE_DIR:-state/paper/pga_gas_optimizer}
+      HYPERCORE_ARB_RPC_URLS: ${HYPERCORE_ARB_RPC_URLS:-}
+      HYPERCORE_ARB_WS_URLS: ${HYPERCORE_ARB_WS_URLS:-}
+      HYPERCORE_ARB_PGA_ADVISORY_FILE: ${HYPERCORE_ARB_PGA_ADVISORY_FILE:-state/paper/pga_gas_optimizer/fee_advisory.json}
+      APEX_SUI_GRPC_URL: ${APEX_SUI_GRPC_URL:-}
+      APEX_SUI_RPC_URLS: ${APEX_SUI_RPC_URLS:-}
+      KEEPER_ETH_RPC_URLS: ${KEEPER_ETH_RPC_URLS:-}
+      KEEPER_ETH_WS_URLS: ${KEEPER_ETH_WS_URLS:-}
+      KEEPER_BASE_RPC_URLS: ${KEEPER_BASE_RPC_URLS:-}
+      KEEPER_BASE_WS_URLS: ${KEEPER_BASE_WS_URLS:-}
+      KEEPER_PGA_ADVISORY_FILE: ${KEEPER_PGA_ADVISORY_FILE:-state/paper/pga_gas_optimizer/fee_advisory.json}
+      STABLE_DEPEG_RPC_URLS: ${STABLE_DEPEG_RPC_URLS:-}
+      STABLE_DEPEG_ETH_WS_URLS: ${STABLE_DEPEG_ETH_WS_URLS:-}
+      STABLE_DEPEG_BASE_WS_URLS: ${STABLE_DEPEG_BASE_WS_URLS:-}
+      STABLE_DEPEG_HYPEREVM_WS_URLS: ${STABLE_DEPEG_HYPEREVM_WS_URLS:-}
+      HIDDEN_EDGES_RPC_URLS: ${HIDDEN_EDGES_RPC_URLS:-}
+      HIDDEN_EDGES_WS_URLS: ${HIDDEN_EDGES_WS_URLS:-}
+      HIDDEN_EDGES_PGA_ADVISORY_FILE: ${HIDDEN_EDGES_PGA_ADVISORY_FILE:-state/paper/pga_gas_optimizer/fee_advisory.json}
+      UNIV4_FLUID_RPC_URLS: ${UNIV4_FLUID_RPC_URLS:-}
+      UNIV4_FLUID_WS_URLS: ${UNIV4_FLUID_WS_URLS:-}
+      ORACLE_REBASE_RPC_URLS: ${ORACLE_REBASE_RPC_URLS:-}
+      ORACLE_LAG_WS_URL: ${ORACLE_LAG_WS_URL:-}
+      ORACLE_LAG_HL_INFO_URL: ${ORACLE_LAG_HL_INFO_URL:-}
+      SOL_RPC_PRIMARY_URL: ${SOL_RPC_PRIMARY_URL:-}
+      SOL_RPC_FALLBACK_URL: ${SOL_RPC_FALLBACK_URL:-}
+      JITO_BLOCK_ENGINE_URL: ${JITO_BLOCK_ENGINE_URL:-}
+      MEME_JITO_RPC_URLS: ${MEME_JITO_RPC_URLS:-}
+    volumes:                # Strict mount isolation (deploy-kit-05): mount ONLY the 11 bots, supervisor/shared deploy files, contracts, rust/apex-napi (all :ro), and state/paper (rw). Never expose deploy/.env, state/mainnet, or state/app.
+      - ./fleet_supervisor.mjs:/app/deploy/fleet_supervisor.mjs:ro
+      - ./multichain_route_cache_engine.mjs:/app/deploy/multichain_route_cache_engine.mjs:ro
+      - ./multiregion_vps_orchestrator.mjs:/app/deploy/multiregion_vps_orchestrator.mjs:ro
+      - ../rust/apex-napi:/app/rust/apex-napi:ro
+      - ../contracts:/app/contracts:ro
+      - ../mev_bot:/app/mev_bot:ro
+      - ../sui_mev_bot:/app/sui_mev_bot:ro
+      - ../keepers_evm:/app/keepers_evm:ro
+      - ../evm_hidden_edges_bot:/app/evm_hidden_edges_bot:ro
+      - ../univ4_fluid_bot:/app/univ4_fluid_bot:ro
+      - ../oracle_rebase_bot:/app/oracle_rebase_bot:ro
+      - ../pga_gas_optimizer:/app/pga_gas_optimizer:ro
+      - ../sol_jito_bot:/app/sol_jito_bot:ro
+      - ../stablecoin_depeg_bot:/app/stablecoin_depeg_bot:ro
+      - ../hypercore_evm_arb:/app/hypercore_evm_arb:ro
+      - ../meme_jito_bot:/app/meme_jito_bot:ro
+      - ../state/paper:/app/state/paper
     healthcheck:              # fleet_supervisor_status.json carries supervisor.heartbeat_ms, rewritten every few seconds
       <<: *health
       interval: 1m
@@ -348,6 +409,9 @@ services:
     image: caddy:2.8.4-alpine
     restart: always
     init: true
+    depends_on:
+      app:
+        condition: service_started
     # Host network, because the app listens on 127.0.0.1 and nowhere else (apex/app/server.py): Caddy binds 80 and 443 itself and proxies to the app's port. The
     # only service besides `app` on the host's network, and the only one that is reachable from the internet; it mounts no APEX state, so it cannot read or write state/mainnet.
     network_mode: host
@@ -356,14 +420,14 @@ services:
     security_opt: ["no-new-privileges:true"]
     read_only: true
     tmpfs: ["/tmp"]
-    command:                # refuses to start with an empty domain: an empty site address would serve plain HTTP for every host name
+    command:                # refuses to start with an empty domain or an empty/loopback APEX_TERMINAL_ORIGIN_HOST
       - sh
       - -c
-      - 'test -n "$$APEX_TERMINAL_DOMAIN" || { echo "APEX_TERMINAL_DOMAIN is empty: set it in deploy/.env"; exit 2; }; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile'
-    environment:            # the Caddyfile reads these as {$NAME}; the upstream and Host default to the app's loopback address
+      - 'test -n "$$APEX_TERMINAL_DOMAIN" || { echo "APEX_TERMINAL_DOMAIN is empty: set it in deploy/.env"; exit 2; }; test -n "$$APEX_TERMINAL_ORIGIN_HOST" || { echo "APEX_TERMINAL_ORIGIN_HOST is empty: set it to the private Tailscale DNS hostname"; exit 2; }; h=$$(printf "%s" "$$APEX_TERMINAL_ORIGIN_HOST" | tr "[:upper:]" "[:lower:]"); case "$$h" in ""|*[[:space:]]*|127.*|localhost|localhost:*|"[::1]"|"[::1]:"*|::1|0.0.0.0|0.0.0.0:*) echo "APEX_TERMINAL_ORIGIN_HOST must not be loopback: set it to the private Tailscale DNS hostname"; exit 2 ;; esac; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile'
+    environment:            # the Caddyfile reads these as {$NAME}; upstream derives from APEX_APP_PORT, origin Host must be set explicitly to non-loopback
       APEX_TERMINAL_DOMAIN: ${APEX_TERMINAL_DOMAIN:-}
-      APEX_TERMINAL_UPSTREAM: ${APEX_TERMINAL_UPSTREAM:-127.0.0.1:8766}
-      APEX_TERMINAL_ORIGIN_HOST: ${APEX_TERMINAL_ORIGIN_HOST:-127.0.0.1:8766}
+      APEX_TERMINAL_UPSTREAM: ${APEX_TERMINAL_UPSTREAM:-127.0.0.1:${APEX_APP_PORT:-8766}}
+      APEX_TERMINAL_ORIGIN_HOST: ${APEX_TERMINAL_ORIGIN_HOST:-}
     volumes:
       - type: bind
         source: ./caddy_apex_terminal.Caddyfile
