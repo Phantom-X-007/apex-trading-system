@@ -1,10 +1,10 @@
-"""Wave 56 W56-LIQUID-GLASS-ATELIER (Pure Lane A, v26.0.0 / apex-shell-v26-0) — environments, physical liquid glass and art decks.
+"""Wave 56 W56-LIQUID-GLASS-ATELIER (Pure Lane A, shipped v26.0.0; kept current for v26.1.0 / apex-shell-v26-1) — environments, physical liquid glass and art decks.
 
 The owner's v25 critique: a flat black void gives frosted glass nothing to refract, so every pane read as matte SaaS plastic, hero
 scrims smothered the art, quick actions were empty tiles and Trading / Capital / Risk opened onto flat gaps.
 
 Verifies offline (zero network beyond 127.0.0.1, zero live orders, zero Lane B files, no server.py change):
-  1. Lockstep v26.0.0 / apex-shell-v26-0; all 30 `/static/art/*.png` artworks (18 earlier + 6 full-viewport environments at 16:9 +
+  1. Lockstep v26.1.0 / apex-shell-v26-1; all 30 `/static/art/*.png` artworks (18 earlier + 6 full-viewport environments at 16:9 +
      6 high-depth glass plates at 4:3) have valid PNG headers, are precached by sw.js and are served HTTP 200 `image/png` by the real
      `apex.app.server.App`.
   2. Static CSS/JS invariants: one environment rule per workspace room, the TERMINAL ground and card sheen guards, Wave 40-E's
@@ -100,11 +100,11 @@ def test_lockstep_v26_0_0_and_all_30_artworks_precached():
     for name in ("atelier_gallery.js", "intel_workbench.js"):
         assert 'const VERSION = "26.1.0";' in (V2 / name).read_text(encoding="utf-8"), name
     for name in ("edition_studio.js", "alert_triage.js"):
-        assert 'const VERSION = "26.0.0";' in (V2 / name).read_text(encoding="utf-8"), name
+        assert 'const VERSION = "26.1.0";' in (V2 / name).read_text(encoding="utf-8"), name
     assert 'version: "26.1.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v26.0.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert "v26.1.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
     assert "v26.1.0" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert D.FRONTIER_ENGINES_V22_1_VERSION == EVGA.TARGET_CONTROL_CENTER_VERSION == RLM.CONTROL_CENTER_VERSION == "26.0.0"
+    assert D.FRONTIER_ENGINES_V22_1_VERSION == EVGA.TARGET_CONTROL_CENTER_VERSION == RLM.CONTROL_CENTER_VERSION == "26.1.0"
 
 
 def test_the_12_new_artworks_are_valid_pngs_and_all_30_are_served_http_200_image_png():

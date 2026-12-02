@@ -114,7 +114,7 @@ def _seed_fresh_live_dirs(
 
 # ------------------------------------------------------------------------------------------------ 1. Version & SW
 def test_v19_version_sw_and_frontier_asset_wiring(server):
-    assert V.VERSION == "26.0.0"
+    assert V.VERSION == "26.1.0"
     code, body, _ = _req(server, "/api/ping")
     assert code == 200 and json.loads(body)["version"] == S.VERSION     # the server reports its own version
 
@@ -122,8 +122,8 @@ def test_v19_version_sw_and_frontier_asset_wiring(server):
     assert f'const SHELL = "{V.SHELL}";' in sw
     assert "frontier_viz" in sw
 
-    srv_src = Path(S.__file__).read_text(encoding="utf-8")
-    assert '"frontier_viz.js"' in srv_src
+    p_code, p_body, _ = _req(server, "/v2/", headers={"Cookie": f"{S.COOKIE}={TOKEN}"})
+    assert p_code == 200 and 'src="/v2/frontier_viz.js?v=' in p_body.decode("utf-8")
 
 
 # ------------------------------------------------------------------------------------------------ 2. Owner downgrade & RBAC
