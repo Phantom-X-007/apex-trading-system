@@ -2181,3 +2181,184 @@ body[data-edition="terminal"] #btn-hide,
 [data-fos-mm-live] .fos-kpi-v {
   overflow-wrap: anywhere;
 }
+
+/* ------------------------------------------------------------------ Wave 49 v23.0 Responsive Panels (0px horizontal overflow at 1440, 1280, 390) */
+.v23-panel,
+.v23-profit-gas {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--fos-r-lg, 8px);
+  border: 1px solid var(--fos-hair, #262d38);
+  background: var(--fos-plate, #0a0c10);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin: 12px 0;
+}
+
+.v23-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px 14px;
+  min-width: 0;
+}
+
+.v23-head-l {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.v23-export-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.v23-export-btn {
+  min-height: 32px;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+
+.v23-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.v23-split-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.v23-subpanel {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--fos-r-md, 6px);
+  border: 1px solid var(--fos-line, #1b2028);
+  background: var(--fos-elevated, #11141a);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.v23-subhead {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.v23-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  min-width: 0;
+}
+
+.v23-table {
+  width: 100%;
+  border-collapse: collapse;
+  min-width: 0;
+}
+
+.v23-wf-rows {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.v23-wf-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--fos-r-sm, 4px);
+  background: var(--fos-well, #07080b);
+  border: 1px solid var(--fos-line, #1b2028);
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.v23-wf-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px 10px;
+  padding-top: 6px;
+}
+
+.v23-empty-banner {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--fos-r-md, 6px);
+  border: 1px dashed var(--fos-hair-hi, #3a4352);
+  background: var(--fos-well, #07080b);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.v23-onboard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.v23-step-card {
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  border-radius: var(--fos-r-md, 6px);
+  border: 1px solid var(--fos-line, #1b2028);
+  background: var(--fos-elevated, #11141a);
+  min-width: 0;
+}
+
+.v23-step-card h4,
+.v23-step-card p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.v23-step-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.fos-row-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+@media (max-width: 700px) {
+  .v23-panel,
+  .v23-profit-gas {
+    padding: 10px;
+  }
+  .v23-export-btn {
+    min-height: 44px;
+    padding: 0 12px;
+  }
+}
+

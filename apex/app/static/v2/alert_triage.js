@@ -403,13 +403,20 @@
     return '<span class="fos-pill' + (tone ? " is-" + esc(tone) : "") + '">' + esc(text) + "</span>";
   }
 
+  function provBadge(tier) {
+    const t = (tier === "LIVE" || tier === "PAPER" || tier === "SIMULATED" || tier === "OFFLINE") ? tier : "OFFLINE";
+    const tone = t === "LIVE" ? "ok" : (t === "PAPER" ? "info" : (t === "SIMULATED" ? "sim" : ""));
+    return '<span class="fos-pill' + (tone ? " is-" + esc(tone) : "") + ' v23-prov v23-prov-' + esc(t.toLowerCase()) + '" data-provenance-badge="' + esc(t) + '">' + esc(t) + "</span>";
+  }
+
   function liveRow(a, mode) {
     const relevant = isRelevant(a, mode);
+    const tier = a.scope === "paper" ? "PAPER" : "LIVE";
     return (
       '<li class="fos-alert-row is-' + esc(a.severity) + '" data-fos-alert-id="' + esc(a.id) + '" data-fos-scope="' + esc(a.scope) + '">' +
       '<span class="fos-alert-sev" aria-hidden="true"></span>' +
       '<div class="fos-alert-main">' +
-      '<div class="fos-alert-meta">' + pill(a.severity === "crit" ? "CRITICAL" : a.severity === "warn" ? "WARNING" : "INFO", a.severity === "info" ? "info" : a.severity) + pill(a.scope.toUpperCase(), SCOPE_TONE[a.scope] || "") +
+      '<div class="fos-alert-meta">' + provBadge(tier) + pill(a.severity === "crit" ? "CRITICAL" : a.severity === "warn" ? "WARNING" : "INFO", a.severity === "info" ? "info" : a.severity) + pill(a.scope.toUpperCase(), SCOPE_TONE[a.scope] || "") +
       '<span class="fos-prov">' + esc(fmtAge(a.age_s)) + "</span>" +
       (relevant ? "" : pill("OTHER MONEY VIEW", "")) +
       "</div>" +
@@ -425,7 +432,7 @@
       '<li class="fos-alert-row is-stale" data-fos-alert-id="' + esc(a.id) + '" data-fos-scope="' + esc(a.scope) + '">' +
       '<span class="fos-alert-sev" aria-hidden="true"></span>' +
       '<div class="fos-alert-main">' +
-      '<div class="fos-alert-meta">' + pill("STALE", "") + pill(a.scope.toUpperCase(), "") +
+      '<div class="fos-alert-meta">' + provBadge("OFFLINE") + pill("STALE", "") + pill(a.scope.toUpperCase(), "") +
       '<span class="fos-prov">' + esc("age " + fmtDur(a.age_s) + " vs TTL " + fmtDur(a.ttl_s)) + "</span></div>" +
       '<span class="fos-alert-text">' + esc(a.text) + "</span>" +
       (a.source ? '<span class="fos-prov">' + esc(a.source) + "</span>" : "") +
@@ -440,7 +447,7 @@
       '<li class="fos-alert-row is-sim" data-fos-alert-id="' + esc(a.id) + '">' +
       '<span class="fos-alert-sev" aria-hidden="true"></span>' +
       '<div class="fos-alert-main">' +
-      '<div class="fos-alert-meta">' + pill("SIMULATED", "sim") + '<span class="fos-prov">Quarantined offline stress fixture · not a real emergency</span></div>' +
+      '<div class="fos-alert-meta">' + provBadge("SIMULATED") + '<span class="fos-prov">Quarantined offline stress fixture · not a real emergency</span></div>' +
       '<span class="fos-alert-text">' + esc(a.text) + "</span>" +
       (a.source ? '<span class="fos-prov">' + esc(a.source) + "</span>" : "") +
       "</div>" +

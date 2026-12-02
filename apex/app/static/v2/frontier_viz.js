@@ -1,4 +1,4 @@
-/* APEX Frontier v20.0.0 — Cohesive Interactive Visual Engine (window.ApexFrontier).
+/* APEX Frontier — Cohesive Interactive Visual Engine (window.ApexFrontier).
    Obsidian-Glass institutional components for Wave 21 Grand Super-Stack, 82-Engine Omnibus,
    12-Pillar Total-System (144.73% Max-Prop), 6-Vector Flashloans & MEV + 8-Gate Safety Verifier,
    interactive equity telemetry, capital allocation simulation, causal sleeve pruning funnel & proof strip.
@@ -410,6 +410,53 @@
     }),
   });
 
+  const PROVENANCE_TIERS = Object.freeze(["LIVE", "PAPER", "SIMULATED", "OFFLINE"]);
+  const PROVENANCE_TONE_MAP = Object.freeze({ LIVE: "ok", PAPER: "info", SIMULATED: "warn", OFFLINE: "" });
+
+  function classifyProvenanceTier(input, fallbackTier) {
+    const fb = PROVENANCE_TIERS.indexOf(String(fallbackTier || "").toUpperCase()) >= 0
+      ? String(fallbackTier).toUpperCase()
+      : "OFFLINE";
+    if (typeof input === "string") {
+      const up = input.trim().toUpperCase();
+      if (PROVENANCE_TIERS.indexOf(up) >= 0) return { tier: up, tone: PROVENANCE_TONE_MAP[up], label: up };
+      if (/SIMULATED|FIXTURE|SYNTHETIC|SAMPLE|OFFLINE_SAMPLE|BENCHMARK/.test(up)) return { tier: "SIMULATED", tone: "warn", label: "SIMULATED" };
+      if (/PAPER|SHADOW|DRY_RUN|DEMO/.test(up)) return { tier: "PAPER", tone: "info", label: "PAPER" };
+      if (/^(?:LIVE|LIVE_PUBLIC|LIVE_REALIZED|REAL_PC_DATA)$/.test(up)) return { tier: "LIVE", tone: "ok", label: "LIVE" };
+      return { tier: fb, tone: PROVENANCE_TONE_MAP[fb], label: fb };
+    }
+    if (!input || typeof input !== "object") return { tier: fb, tone: PROVENANCE_TONE_MAP[fb], label: fb };
+    if (input.available === false || input.status === "not_built" || input.status === "absent") {
+      return { tier: "OFFLINE", tone: "", label: "OFFLINE" };
+    }
+    const o = String(input.data_origin || input.origin || input.mode || input.execution_mode || "").trim().toUpperCase();
+    if (input.is_simulated === true || input.simulated === true || /SIMULATED|FIXTURE|SYNTHETIC|SAMPLE|BENCHMARK/.test(o)) {
+      return { tier: "SIMULATED", tone: "warn", label: "SIMULATED" };
+    }
+    if (input.paper_shadow_only === true || input.live_order_capable === false || /PAPER|SHADOW|DRY_RUN/.test(o)) {
+      return { tier: "PAPER", tone: "info", label: "PAPER" };
+    }
+    if (input.live === true || /^(?:LIVE|LIVE_PUBLIC|LIVE_REALIZED)$/.test(o)) {
+      return { tier: "LIVE", tone: "ok", label: "LIVE" };
+    }
+    return { tier: fb, tone: PROVENANCE_TONE_MAP[fb], label: fb };
+  }
+
+  function renderProvenanceBadgeHtml(tierOrObj, fallbackTier) {
+    const info = classifyProvenanceTier(tierOrObj, fallbackTier || "OFFLINE");
+    return (
+      '<span class="pill ' +
+      esc(info.tone) +
+      " v23-prov v23-prov-" +
+      esc(info.tier.toLowerCase()) +
+      '" data-provenance-badge="' +
+      esc(info.tier) +
+      '">' +
+      esc(info.label) +
+      "</span>"
+    );
+  }
+
   function renderProvenanceExplainerHtml(panelKey, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     const key = typeof panelKey === "string" ? panelKey.trim().toLowerCase() : "";
@@ -421,6 +468,9 @@
     const active = PROVENANCE_LANES
       .map(function (ln) { return ln.id; })
       .filter(function (id) { return requested.indexOf(id) >= 0; });
+    const laneTier = active.indexOf("offline_model") >= 0
+      ? "SIMULATED"
+      : (active.indexOf("real_pc") >= 0 ? "PAPER" : (active.indexOf("zero_cap") >= 0 ? "PAPER" : "OFFLINE"));
     const chips = PROVENANCE_LANES.map(function (ln, i) {
       const on = active.indexOf(ln.id) >= 0;
       return (
@@ -434,6 +484,7 @@
       '<div class="fos-explainer fv-explainer" data-fv-explainer="' + esc(key || "generic") + '" data-fv-provenance-active="' + esc(active.join(",")) + '" role="note" ' +
       'style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:8px 10px;margin:0 0 8px;border-radius:10px;border:1px solid var(--line, #1f241d);background:var(--raise, #111410);">' +
         '<span class="fv-section-kicker">In plain English</span>' +
+        renderProvenanceBadgeHtml(o.provenance || laneTier) +
         '<span style="font-size:12.5px;line-height:1.45;color:var(--soft, #a3ad9b);flex:1 1 260px;min-width:0;">' + esc(copy.plain) + "</span>" +
         '<span class="fv-prov-line" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">' + chips + "</span>" +
       "</div>"
@@ -2485,7 +2536,7 @@
     return controller;
   }
 
-  /* ------------------------------------------------------------------ 7. APEX Studio v21.1: Capital-in-Motion Optical Fiber Flow Canvas */
+  /* ------------------------------------------------------------------ 7. APEX Studio: Capital-in-Motion Optical Fiber Flow Canvas */
   function mountCapitalInMotionCanvas(canvasEl, gmPayload, options) {
     if (!canvasEl || typeof canvasEl !== "object") return null;
     const prev = MOTION_MOUNTS.get(canvasEl);
@@ -4859,7 +4910,10 @@
     LAUNCH_BADGES: LAUNCH_BADGES,
     mountInstitutionalClientSuite: mountInstitutionalClientSuite,
     renderProvenanceExplainerHtml: renderProvenanceExplainerHtml,
+    classifyProvenanceTier: classifyProvenanceTier,
+    renderProvenanceBadgeHtml: renderProvenanceBadgeHtml,
     renderDeepDrawerHtml: renderDeepDrawerHtml,
+    PROVENANCE_TIERS: PROVENANCE_TIERS,
     PROVENANCE_LANES: PROVENANCE_LANES,
   });
 

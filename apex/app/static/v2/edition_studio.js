@@ -1634,8 +1634,12 @@
     const fw = EDITIONS.terminal.firewallHides;
     const tab = normalizeLicensedTab(o.tab);
     const pub = publicMarketPayload(payload);           // the IP firewall: nothing internal is read below this line
-    const ratesPanel = '<div class="fos-plate" data-fos-rates-panel="1"><div class="fos-head"><h4 class="fos-title">USD Borrow / Lend &amp; Public Funding</h4>' + pill("LIVE PUBLIC MARKET", "ok") + "</div>" + renderRatesTableHtml(pub) + "</div>";
-    const tcaPanel = '<div class="fos-plate" data-fos-cost-model-panel="1"><div class="fos-head"><h4 class="fos-title">Pre-Trade Cost Model &amp; Toxicity Guard</h4>' + pill("COMMERCIAL MODEL", "info") + '</div><div data-fos-cost-model-body="1">' + renderCostModelHtml(o.algo) + "</div></div>";
+    const rmLive = !!(pub.usd_rate_map && pub.usd_rate_map.feed_backed);
+    const ratesProv = rmLive ? "LIVE" : "OFFLINE";
+    const ratesPanel = '<div class="fos-plate" data-fos-rates-panel="1"><div class="fos-head"><h4 class="fos-title">USD Borrow / Lend &amp; Public Funding (R1–R3)</h4><span class="fos-row-badges">' +
+      renderProvenanceBadgeHtml(ratesProv) + pill(rmLive ? "LIVE PUBLIC MARKET" : "OFFLINE STANDBY", rmLive ? "ok" : "") + "</span></div>" + renderRatesTableHtml(pub) + "</div>";
+    const tcaPanel = '<div class="fos-plate" data-fos-cost-model-panel="1"><div class="fos-head"><h4 class="fos-title">Pre-Trade Cost Model &amp; Toxicity Guard</h4><span class="fos-row-badges">' +
+      renderProvenanceBadgeHtml("SIMULATED") + pill("COMMERCIAL MODEL", "info") + '</span></div><div data-fos-cost-model-body="1">' + renderCostModelHtml(o.algo) + "</div></div>";
     const costToolkit =
       '<section class="fos-plate" data-fos-cost-toolkit="1" aria-label="Cost-saving and capital-efficiency toolkit">' +
       '<div class="fos-head"><h3 class="fos-title"><span class="fos-idx">03 //</span> Cost-Saving &amp; Capital-Efficiency Toolkit</h3></div>' +
@@ -1871,6 +1875,64 @@
     return unbind;
   }
 
+  function renderProvenanceBadgeHtml(tier) {
+    const up = String(tier || "OFFLINE").trim().toUpperCase();
+    const t = (up === "LIVE" || up === "PAPER" || up === "SIMULATED" || up === "OFFLINE") ? up : "OFFLINE";
+    const tone = t === "LIVE" ? "ok" : (t === "PAPER" ? "info" : (t === "SIMULATED" ? "warn" : ""));
+    return (
+      '<span class="fos-pill' +
+      (tone ? " is-" + esc(tone) : "") +
+      " v23-prov v23-prov-" +
+      esc(t.toLowerCase()) +
+      '" data-provenance-badge="' +
+      esc(t) +
+      '">' +
+      esc(t) +
+      "</span>"
+    );
+  }
+
+  function _esCsvCell(v) {
+    if (v === null || v === undefined) return "";
+    let s = typeof v === "number" ? (Number.isFinite(v) ? String(v) : "") : String(v);
+    s = s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ");
+    if (/^[=+\-@\t\r]/.test(s) && !/^[+-]?\d+(?:\.\d+)?%?$/.test(s)) s = "'" + s;
+    return /[",\r\n]/.test(s) ? ('"' + s.replace(/"/g, '""') + '"') : s;
+  }
+
+  function exportPublicRates(payload, format) {
+    const pub = publicMarketPayload(payload);
+    const rm = pub.usd_rate_map;
+    const rows = rm && rm.feed_backed ? arr(rm.rows).filter(isObj) : [];
+    const fmt = String(format || "json").trim().toLowerCase() === "csv" ? "csv" : "json";
+    if (fmt === "csv") {
+      const hdr = ["venue", "instrument", "tenor", "borrow_apr_pct", "lend_carry_apr_pct"];
+      const lines = [hdr.map(_esCsvCell).join(",")];
+      rows.forEach(function (r) {
+        lines.push([r.venue || "", r.instrument || "", r.tenor || "", isNum(r.borrow_apr_pct) ? r.borrow_apr_pct : "", isNum(r.lend_carry_apr_pct) ? r.lend_carry_apr_pct : ""].map(_esCsvCell).join(","));
+      });
+      return { filename: "apex_public_rates.csv", mime: "text/csv;charset=utf-8", content: lines.join("\n") };
+    }
+    return {
+      filename: "apex_public_rates.json",
+      mime: "application/json;charset=utf-8",
+      content: JSON.stringify({
+        edition: "terminal_public",
+        provenance: rows.length ? "LIVE" : "OFFLINE",
+        rows: rows.map(function (r) {
+          return {
+            borrow_apr_pct: isNum(r.borrow_apr_pct) ? r.borrow_apr_pct : null,
+            instrument: String(r.instrument || ""),
+            lend_carry_apr_pct: isNum(r.lend_carry_apr_pct) ? r.lend_carry_apr_pct : null,
+            tenor: String(r.tenor || ""),
+            venue: String(r.venue || ""),
+          };
+        }),
+        schema: "apex.export.public_rates.v1",
+      }, null, 2),
+    };
+  }
+
   /* ------------------------------------------------------------------ export */
   root.ApexEditionStudio = Object.freeze({
     VERSION: VERSION,
@@ -1886,6 +1948,8 @@
     LICENSED_TABS: LICENSED_TABS,
     normalizeLicensedTab: normalizeLicensedTab,
     esc: esc,
+    renderProvenanceBadgeHtml: renderProvenanceBadgeHtml,
+    exportPublicRates: exportPublicRates,
     normalizeEdition: normalizeEdition,
     getEdition: getEdition,
     getEditionNav: getEditionNav,
