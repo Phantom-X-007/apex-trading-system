@@ -96,6 +96,23 @@ def _make_healthy_input(**overrides) -> StrategyBenchmarkInput:
         pbo=0.10,
         holdout_sharpe=1.7,
         trade_count=500,
+        lookahead_shuffle_passed=True,
+        future_perturbation_passed=True,
+        arrival_latency_modeled=True,
+        no_mid_fills_verified=True,
+        purged_cv_embargo_verified=True,
+        live_order_path_verified=True,
+        idempotent_cloid_verified=True,
+        reconciliation_verified=True,
+        kill_switch_verified=True,
+        reductions_never_blocked=True,
+        paper_live_separation_verified=True,
+        nan_inf_guard_verified=True,
+        closed_bar_only_verified=True,
+        schema_hash_verified=True,
+        hash_chain_ledger_verified=True,
+        deterministic_replay_verified=True,
+        registry_trial_logged=True,
     )
     kwargs.update(overrides)
     return StrategyBenchmarkInput(**kwargs)

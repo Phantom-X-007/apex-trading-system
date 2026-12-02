@@ -671,10 +671,88 @@ def _max_live_snapshot_ts_ms(snapshots: Mapping[str, Any]) -> int:
 
 
 # --------------------------------------------------------------------------- Step 3: Local Repo Fleet & Rust Audit
+_NODE_NAPI_PROBE_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], dict[str, Any]] = {}
+
+
+def _probe_node_napi_addon(repo_root: Path) -> dict[str, Any]:
+    """Check whether the Node `rust/apex-napi` native addon binary exists AND actually loads (viewer-safe, zero OS paths)."""
+    napi_dir = Path(repo_root).resolve() / "rust" / "apex-napi"
+    rel_candidates: list[str] = []
+    found_sigs: list[tuple[str, int, int]] = []
+    if napi_dir.is_dir():
+        for p in sorted(napi_dir.glob("apex_napi*.node")):
+            if p.is_file() and not p.is_symlink():
+                try:
+                    st = p.stat()
+                    rel = p.name
+                    rel_candidates.append(rel)
+                    found_sigs.append((rel, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    continue
+        rel_dir = napi_dir / "target" / "release"
+        if rel_dir.is_dir():
+            for fname in ("apex_napi.node", "apex_napi.dll", "libapex_napi.so", "libapex_napi.dylib"):
+                p = rel_dir / fname
+                if p.is_file() and not p.is_symlink():
+                    try:
+                        st = p.stat()
+                        rel = f"target/release/{fname}"
+                        rel_candidates.append(rel)
+                        found_sigs.append((rel, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        continue
+
+    cache_key = (str(napi_dir), tuple(found_sigs))
+    cached = _NODE_NAPI_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
+    binary_present = bool(rel_candidates)
+    addon_loaded = False
+    backend = "unbuilt"
+    index_mjs = napi_dir / "index.mjs"
+    if binary_present and index_mjs.is_file():
+        backend = "js-fallback"
+        node_bin = shutil.which("node")
+        if node_bin:
+            try:
+                proc = subprocess.run(
+                    [
+                        node_bin,
+                        "--input-type=module",
+                        "-e",
+                        "import b from './rust/apex-napi/index.mjs'; console.log(JSON.stringify({nativeLoaded: Boolean(b.nativeLoaded)}));",
+                    ],
+                    cwd=str(Path(repo_root).resolve()),
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    last_line = proc.stdout.strip().splitlines()[-1]
+                    parsed = json.loads(last_line)
+                    if isinstance(parsed, dict) and parsed.get("nativeLoaded") is True:
+                        addon_loaded = True
+                        backend = "rust-napi"
+            except Exception:
+                addon_loaded = False
+
+    res = {
+        "addon_binary_present": binary_present,
+        "node_napi_loaded": addon_loaded,
+        "node_napi_backend": backend,
+        "binary_files": rel_candidates,
+    }
+    _NODE_NAPI_PROBE_CACHE[cache_key] = dict(res)
+    return res
+
+
 def _build_napi_fleet_wiring_summary(repo_root: Path) -> dict[str, Any]:
-    """Read-only 11/11 zero-cap bot N-API kernel wiring digest (text check only, zero floats)."""
+    """Read-only 11/11 zero-cap bot N-API kernel wiring + native addon load digest (zero floats)."""
     rows = evga.audit_rust_napi_fleet_wiring_w49(repo_root)
     wired = [r for r in rows if r.get("wired")]
+    napi_probe = _probe_node_napi_addon(repo_root)
     return {
         "total_bots": len(rows),
         "wired_bots": len(wired),
@@ -682,6 +760,10 @@ def _build_napi_fleet_wiring_summary(repo_root: Path) -> dict[str, Any]:
         "fleet_kernels_1_wired": sum(1 for r in wired if r.get("napi_group") == "fleet_kernels_1"),
         "all_11_wired": len(rows) == 11 and len(wired) == 11,
         "benchmark_script_present": (repo_root / "deploy" / "benchmark_rust_napi_fleet.mjs").is_file(),
+        "addon_binary_present": napi_probe["addon_binary_present"],
+        "node_napi_loaded": napi_probe["node_napi_loaded"],
+        "node_napi_backend": napi_probe["node_napi_backend"],
+        "binary_files": napi_probe["binary_files"],
     }
 
 
@@ -797,6 +879,7 @@ def build_fleet_live_audit(*, repo_root: Path, now_ms: int) -> dict[str, Any]:
     hard_lines = stance.get("hard_lines_compliance") if isinstance(stance.get("hard_lines_compliance"), Mapping) else {}
     hard_lines_ok = bool(hard_lines) and all(v == "ENFORCED" for v in hard_lines.values())
     oms = repo_sum.get("oms_switches_status") if isinstance(repo_sum.get("oms_switches_status"), Mapping) else {}
+    napi_wiring = _build_napi_fleet_wiring_summary(root_resolved)
 
     body: dict[str, Any] = {
         "schema": FLEET_LIVE_AUDIT_SCHEMA,
@@ -844,7 +927,10 @@ def build_fleet_live_audit(*, repo_root: Path, now_ms: int) -> dict[str, Any]:
             "speed_stack_registered": bool(rust_sub.get("speed_stack_registered", False)),
             "speed_stack_wheel_active": bool(rust_sub.get("speed_stack_wheel_active", False)),
             "hot_path_wired": bool(rust_sub.get("hot_path_wired", False)),
-            "napi_fleet_wiring": _build_napi_fleet_wiring_summary(root_resolved),
+            "node_napi_addon_present": bool(napi_wiring["addon_binary_present"]),
+            "node_napi_loaded": bool(napi_wiring["node_napi_loaded"]),
+            "node_napi_backend": str(napi_wiring["node_napi_backend"]),
+            "napi_fleet_wiring": napi_wiring,
         },
         "operating_stance_summary": {
             "total_modules_scanned": int(repo_sum.get("total_modules_scanned") or 0),
@@ -5485,6 +5571,15 @@ def _publish_fast_refresh(out_dir, now_ms, overlays, live_origins, rec_origins, 
     _merge_provenance_sidecar(out_dir, updates)
     report["provenance_updated"] = bool(updates)
     report["feeds_refreshed"] = [name for name in FAST_PUBLIC_FEEDS if name in refreshed]
+    refreshed_count = len(report["feeds_refreshed"])
+    report["refreshed_count"] = refreshed_count
+    report["total_feeds_count"] = len(FAST_PUBLIC_FEEDS)
+    report["ok"] = refreshed_count > 0
+    report["status"] = "OK" if refreshed_count > 0 else "TOTAL_OUTAGE"
+    try:
+        write_atomic(out_dir / "fast_public_refresh_status.json", canonical_json(report) + "\n")
+    except Exception:
+        pass
     return report
 
 
@@ -5604,11 +5699,12 @@ def main(argv: list[str] | None = None) -> int:
             print(canonical_json(fast))
         else:
             print(
-                f"APEX Fast Public Refresh | refreshed {len(fast['feeds_refreshed'])}/{len(FAST_PUBLIC_FEEDS)} "
+                f"APEX Fast Public Refresh | status={fast.get('status', 'OK')} | "
+                f"refreshed {len(fast['feeds_refreshed'])}/{len(FAST_PUBLIC_FEEDS)} "
                 f"({', '.join(fast['feeds_refreshed']) or 'none'}) | errors={len(fast['isolated_errors'])} | "
                 f"summary #{fast['intel_summary_sha12'] or '-'}"
             )
-        return 0
+        return 0 if fast.get("feeds_refreshed") else 2
 
     report = run_live_master_refresh(
         state_dir=args.state_dir,

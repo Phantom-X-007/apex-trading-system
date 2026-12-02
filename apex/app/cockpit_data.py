@@ -1061,41 +1061,56 @@ TOP_PROFIT_WAVE35C_WINNERS: Tuple[str, ...] = (
 
 
 def build_mainnet_execution_policy(snapshot: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """Viewer-safe 2026-12-02 Owner Directive policy block: strictly PAPER ($0) + LIVE MAINNET ONLY.
+    """Viewer-safe 2026-12-02 Owner Directive policy block with honest wiring & cap truth.
 
     Exposes zero secret paths, zero filenames, zero wallet addresses, and zero external URLs.
+    Distinguishes the active wired Hyperliquid mainnet loop (per-coin cap ``cap_usd * MAX_COIN``)
+    from the 7 unwired Wave 51-53 multi-venue fleet rails (``BUILT · DISARMED · NOT WIRED TO A
+    LIVE ENTRY POINT``, where the ``$15-$50`` micro-canary cap applies).
     """
-    _ = snapshot  # deterministic policy independent of any unverified caller fields
+    snap = snapshot if isinstance(snapshot, Mapping) else {}
+    testnet_retired = bool(snap.get("testnet_retired", False))
+    zero_testnet_detours = bool(snap.get("zero_testnet_detours", False))
+    unwired_status = "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT"
     return {
         "schema": MAINNET_EXECUTION_POLICY_SCHEMA,
         "policy_date": "2026-12-02",
         "execution_modes": ["PAPER", "LIVE_MAINNET"],
         "strict_paper_and_mainnet_only": True,
-        "testnet_retired": True,
-        "all_7_rails_mainnet_ready": True,
+        "testnet_retired": testnet_retired,
+        "zero_testnet_detours": zero_testnet_detours,
+        "all_7_rails_mainnet_ready": False,
+        "seven_rail_fleet_status": unwired_status,
         "live_rails_total": 7,
-        "all_16_pillars_mainnet_ready": True,
+        "live_rails_wired_to_entry_point": 0,
+        "all_16_pillars_mainnet_ready": False,
         "pillars_total": 16,
-        "all_12_master_engines_mainnet_ready": True,
+        "all_12_master_engines_mainnet_ready": False,
         "master_engines_total": 12,
+        "active_wired_live_entry_points": ["hyperliquid_mainnet_loop"],
+        "hl_mainnet_per_coin_cap_rule": "cap_usd * MAX_COIN",
+        "micro_canary_scope": "UNWIRED_7_RAIL_FLEET_RUNTIME_ONLY",
         "mt5_live_authorized": True,
         "mt5_display_venue": "icmarkets_mt5",
-        "mt5_display_label": "IC Markets MT5 (Live Real · Disarmed)",
+        "mt5_display_label": "IC Markets MT5 (Live Real · Disarmed · Unwired)",
         "micro_canary_min_usd": 15,
         "micro_canary_default_usd": 25,
         "micro_canary_max_usd": 50,
         "all_rails_disarmed_by_default": True,
-        "zero_testnet_detours": True,
         "viewer_safe": True,
-        "label": "PAPER + LIVE MAINNET ONLY · ZERO TESTNET",
+        "label": f"PAPER + LIVE MAINNET POLICY · 7 FLEET RAILS {unwired_status}",
         "top_profit_wave35c_winners": list(TOP_PROFIT_WAVE35C_WINNERS),
         "top_profit_wave35c_count": len(TOP_PROFIT_WAVE35C_WINNERS),
-        "top_profit_status": "TOP-PROFIT LIVE MAINNET READY (DISARMED · $15-$50 CANARY READY)",
+        "top_profit_status": (
+            f"{unwired_status} ($15-$50 fleet runtime micro-canary; "
+            "active HL mainnet loop per-coin cap is cap_usd * MAX_COIN)"
+        ),
         "plain_english": (
-            "Strictly 2 modes: PAPER ($0 shadow dry-run) and LIVE MAINNET (real money starting with "
-            "$15-$50/order micro-canary). Zero testnet detours. All 7 venue rails (including IC Markets MT5), "
-            "all 16/16 pillars, all 12/12 Master Profit Engines (Tier I-III), and all 7 Top-Profit Wave 35-C "
-            "winners are LIVE MAINNET READY (DISARMED)."
+            "Owner policy targets PAPER ($0 shadow dry-run) and LIVE MAINNET. All 7 multi-venue fleet rails "
+            "(including IC Markets MT5), 16 pillars, 12 Master Profit Engines, and 7 Top-Profit Wave 35-C "
+            f"winners are {unwired_status}. The $15-$50/order micro-canary applies only to the unwired "
+            "7-rail fleet runtime; the active wired Hyperliquid mainnet loop caps each coin at "
+            "cap_usd * MAX_COIN and ships disarmed."
         ),
     }
 

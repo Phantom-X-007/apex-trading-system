@@ -184,9 +184,9 @@ def test_wave33_native_overlay_detector_ast_and_repo_snapshot():
     # Wave 40-H (#388) added apex/meme_desk/m7_m10_expansion_engine.py, an active module under a scanned desk: 138 -> 139, 65 -> 66.
     # Wave 43-A (#403) added apex/ground_truth/g1_g3_public_recorders.py, an active module under the scanned GROUND_TRUTH desk: 139 -> 140, 66 -> 67.
     # Wave 48-C (#431) added apex/fund/hl_sameday_writer.py, an active causal module under the scanned CARRY desk: 140 -> 141, 67 -> 68.
-    # Wave 49 (#437/#441) + Wave 52 (#435 carry_exec/venue_adapters helper): 141 -> 149 total modules, 74 active strategies.
+    # Wave 57: carry_exec/ws_book_cache honestly catalogued as SUPPORT_HELPER (149 total modules, 73 active strategies).
     assert snap["summary"]["total_modules"] == 149
-    assert snap["summary"]["active_strategy_count"] == 74
+    assert snap["summary"]["active_strategy_count"] == 73
     assert snap["summary"]["all_active_fully_covered"] is True
     assert snap["summary"]["wave33_native_overlay_count"] >= 16
 
@@ -223,7 +223,7 @@ def test_16_stage_offline_refresh_emits_registry_and_paper_health(w33e_refresh_b
     assert reg_doc["paper_shadow_only"] is True
     assert reg_doc["live_order_capable"] is False
     assert reg_doc["summary"]["total_modules"] == 149
-    assert reg_doc["summary"]["active_strategy_count"] == 74
+    assert reg_doc["summary"]["active_strategy_count"] == 73
     assert reg_doc["summary"]["wave33_native_overlay_count"] >= 16
     _assert_no_raw_floats(reg_doc, "universal_strategy_registry.json")
     assert _verify_canonical_sha256(reg_doc)

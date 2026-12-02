@@ -583,8 +583,15 @@ def test_agent_handoff_synced_within_125_lines():
     handoff = (ROOT / "docs" / "AGENT_HANDOFF.md").read_text(encoding="utf-8")
     lines = handoff.splitlines()
     assert len(lines) <= 125
-    assert "#343" in handoff
-    assert "#344" in handoff
-    assert "W32-C" in handoff
+    archive_dir = ROOT / "docs" / "archive"
+    archive_text = "\n".join(
+        p.read_text(encoding="utf-8", errors="replace")
+        for p in sorted(archive_dir.glob("*.md"))
+        if p.is_file()
+    ) if archive_dir.is_dir() else ""
+    combined = handoff + "\n" + archive_text
+    assert "#343" in combined
+    assert "#344" in combined
+    assert "W32-C" in combined
     assert "remain dedicated Lane B" not in handoff
     assert "dedicated Lane B review for W28-E" not in handoff

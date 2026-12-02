@@ -35,6 +35,7 @@ from apex.strategies.funding_persistence import (
     eligible_universe,
 )
 from apex.strategies.regime_overlays import apply_no_trade_band
+from apex.trials import REGISTRY_TRIALS
 
 FIRM_SR_SD_DEFAULT = 0.91           # docs/GROUND_TRUTH.md section 5
 
@@ -96,7 +97,7 @@ def newey_west_tstat(returns: Sequence[float], lags: int = 7) -> float:
 def psr_and_dsr(
     daily_returns: Sequence[float],
     *,
-    n_trials: int = 310,
+    n_trials: int = REGISTRY_TRIALS,
     sr_sd: float = FIRM_SR_SD_DEFAULT,
     ann_factor: float = 365.0,
 ) -> Tuple[float, float, float]:
@@ -193,7 +194,7 @@ def purged_walk_forward_splits(
 def validate_strategy(
     daily_returns: pd.Series,
     *,
-    n_trials: int = 310,
+    n_trials: int = REGISTRY_TRIALS,
     nw_lags: int = 7,
     ann_factor: float = 365.0,
 ) -> dict:

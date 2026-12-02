@@ -84,12 +84,13 @@ def test_all_active_forward_books_scored_with_zero_missing_records():
     summary = ledger["summary"]
     assert summary["forward_only_51_total"] == 51
     assert summary["forward_only_51_scored"] == 51
-    assert summary["forward_only_51_missing"] == 0
     assert summary["desk_forward_books_total"] == len(desk_books.BOOKS) == 14
     assert summary["stack_sleeves_total"] == 21
     assert summary["active_books_total"] == 86
     assert summary["books_scored_total"] == 86
-    assert summary["books_missing_forward_record"] == 0
+    # Wave 57: has_forward_record is True ONLY for ORIGIN_REAL_STATE books (proxy/synthetic books are honestly excluded)
+    real_state_count = sum(1 for r in ledger["books"] if r["data_origin"] == fbu.ORIGIN_REAL_STATE and r["scored_days_int"] > 0)
+    assert summary["books_missing_forward_record"] == 86 - real_state_count
     assert summary["all_causal_prefixes_present"] is True
 
     # Must include ts_trend, fresh_fade, rotation_calm, desk_blend, and all 51 forward_only books
@@ -111,7 +112,7 @@ def test_all_active_forward_books_scored_with_zero_missing_records():
     ):
         assert must_have in books_by_name, f"Missing active book: {must_have}"
         row = books_by_name[must_have]
-        assert row["has_forward_record"] is True
+        assert row["has_forward_record"] is (row["data_origin"] == fbu.ORIGIN_REAL_STATE and row["scored_days_int"] > 0)
         assert row["scored_days_int"] > 0
         assert Decimal(row["scored_days"]) == Decimal(row["scored_days_int"])
         for dec_field in (
@@ -402,20 +403,27 @@ def test_real_local_data_and_state_verdicts_and_readonly_guards(tmp_path: Path):
         data_dir=tmp_path / "data",
     )
     assert fbu.verify_forward_books_ledger(ledger) is True
-    assert ledger["summary"]["books_missing_forward_record"] == 0
+    # 3 real state books (ts_trend, ma50_trend, desk_blend) have live forward records; remaining 83 are walk-forward proxies
+    assert ledger["summary"]["books_scored_total"] == 86
+    assert ledger["summary"]["books_missing_forward_record"] == 83
 
     # Verify real state verdicts
     assert ledger["books_by_name"]["ts_trend"]["data_origin"] == fbu.ORIGIN_REAL_STATE
+    assert ledger["books_by_name"]["ts_trend"]["has_forward_record"] is True
     assert ledger["books_by_name"]["ts_trend"]["forward_verdict"] == fbu.VERDICT_PROVEN_POSITIVE
     assert ledger["books_by_name"]["ma50_trend"]["data_origin"] == fbu.ORIGIN_REAL_STATE
+    assert ledger["books_by_name"]["ma50_trend"]["has_forward_record"] is True
     assert ledger["books_by_name"]["ma50_trend"]["forward_verdict"] == fbu.VERDICT_UNDERPERFORMING
     assert ledger["books_by_name"]["desk_blend"]["data_origin"] == fbu.ORIGIN_REAL_STATE
+    assert ledger["books_by_name"]["desk_blend"]["has_forward_record"] is True
     assert ledger["books_by_name"]["desk_blend"]["scored_days"] == "10"
     assert ledger["books_by_name"]["desk_blend"]["forward_verdict"] == fbu.VERDICT_COLLECTING
 
-    # fresh_fade had 0 scored days in state/ -> scored causally on REAL local data/!
+    # fresh_fade had 0 scored days in state/ -> scored causally on REAL local data/ as backtest proxy (not forward record)!
     ff = ledger["books_by_name"]["fresh_fade"]
     assert ff["data_origin"] == fbu.ORIGIN_REAL_LOCAL_DATA
+    assert ff["has_forward_record"] is False
+    assert fbu.TRUTH_FLAG_BACKTEST_PROXY in ff["truth_flags"]
     assert ff["scored_days_int"] > 0
     assert "data/live_hl" in ff["data_domains"]
 

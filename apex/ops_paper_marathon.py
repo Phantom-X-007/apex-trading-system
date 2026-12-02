@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from enum import Enum
@@ -1085,6 +1086,47 @@ def _drill_5_flash_crash_margin_and_halt(rec: _DrillRecorder, tmpdir: Path, seed
 
 
 # ------------------------------------------------------------------------------------------------ Drill 6
+_SECURITY_AUDIT_CACHE: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
+_AUDIT_SKIP_DIRS = frozenset({"__pycache__", ".git", "node_modules", ".pytest_cache", ".venv", "venv", "state", "data", "reports", "logs"})
+
+
+def _audit_tree_fingerprint(root: Path) -> str:
+    """Fast mtime+size fingerprint of scannable files so unchanged trees skip redundant full-repo AST re-parses."""
+    import hashlib
+    h = hashlib.sha256()
+    root_res = root.resolve()
+    entries: List[str] = []
+    for base_name in ("apex", "scripts", "mev_bot", "contracts", "deploy", "tests"):
+        sub = root_res / base_name
+        if not sub.is_dir():
+            continue
+        for p in sorted(sub.rglob("*")):
+            if any(part in _AUDIT_SKIP_DIRS for part in p.relative_to(root_res).parts):
+                continue
+            if p.is_file() and p.suffix.lower() in (".py", ".js", ".mjs", ".ts", ".html", ".css", ".sol", ".json", ".ps1", ".sh"):
+                try:
+                    st = p.stat()
+                    entries.append(f"{p.relative_to(root_res).as_posix()}:{st.st_size}:{st.st_mtime_ns}")
+                except OSError:
+                    entries.append(f"{p.relative_to(root_res).as_posix()}:ERR")
+    h.update("\n".join(entries).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _run_security_audit_cached(root: Path) -> Dict[str, Any]:
+    root_res = root.resolve()
+    fn = security_audit.run_audit
+    key = (str(root_res), id(fn), _audit_tree_fingerprint(root_res))
+    hit = _SECURITY_AUDIT_CACHE.get(key)
+    if hit is not None:
+        return copy.deepcopy(hit)
+    res = fn(root_res)
+    if len(_SECURITY_AUDIT_CACHE) > 8:
+        _SECURITY_AUDIT_CACHE.clear()
+    _SECURITY_AUDIT_CACHE[key] = copy.deepcopy(res)
+    return res
+
+
 def _drill_6_zero_withdrawal_and_security_gate(rec: _DrillRecorder, tmpdir: Path, root: Path, seed: int) -> None:
     """Verify WithdrawalForbiddenError, paper_only=True across all adapters, and security_audit 0 critical violations."""
     clock = _LogicalClock(_base_clock_ms(seed) + 500_000)
@@ -1186,7 +1228,7 @@ def _drill_6_zero_withdrawal_and_security_gate(rec: _DrillRecorder, tmpdir: Path
     rec.check(ifx_live_transport_blocked is True, "IntafacedVenueAdapter allowed live transport while order_path='paper'")
 
     # 4. Run apex.security_audit.run_audit(root) -> ZERO critical violations!
-    audit_report = security_audit.run_audit(root)
+    audit_report = _run_security_audit_cached(root)
     counts = audit_report.get("counts", {})
     critical_count = int(counts.get("CRITICAL", 0)) if isinstance(counts, Mapping) else -1
     critical_violations = list(audit_report.get("critical_violations", [])) if isinstance(audit_report.get("critical_violations"), list) else []

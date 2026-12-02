@@ -39,6 +39,9 @@ MODEL_MARGIN_TARGET = 0.80
 MODEL_MARGIN_TRIGGER = 0.90
 from ..runner_names import PAPER_RUNNERS as RUNNER_ORDER  # noqa: E402  (one list, apex/runner_names.py)
 from ..runner_names import STACK_RUNNERS as TESTNET_RUNNERS  # noqa: E402
+from .live_rail_verifier import (  # noqa: E402  (pure stdlib, zero apex.live reachability)
+    verify_live_rail_matrix_snapshot as _verify_live_rail_matrix_snapshot,
+)
 from .w50_truth_patches import (  # noqa: E402  (pure stdlib, zero apex.live reachability)
     SAFE_LIVE_TRACK_SECRET_RE,
     SAFE_PROSE_SECRET_STRIP_RE,
@@ -3395,7 +3398,7 @@ def _sanitize_master_desks_board(raw_md: object) -> Optional[dict]:
             "posture": _safe_telemetry_str(row.get("posture") or "SHADOW_STANDBY", 36),
             "feed_source": _safe_telemetry_str(row.get("feed_source") or "", 32),
             "feed_backed": bool(row.get("feed_backed", False)),
-            "kill_switch": _safe_telemetry_str(row.get("kill_switch") or "READY", 24),
+            "kill_switch": _safe_telemetry_str(row.get("kill_switch") or "UNKNOWN", 24),
             "headline_metric": _safe_telemetry_str(row.get("headline_metric") or "", 120),
         })
 
@@ -3436,7 +3439,7 @@ def _sanitize_master_desks_board(raw_md: object) -> Optional[dict]:
             "total_desks": _safe_int(raw_counts.get("total_desks"), len(desks) or 10),
             "feed_backed_desks": _safe_int(raw_counts.get("feed_backed_desks"), sum(1 for d in desks if d["feed_backed"])),
             "shadow_paper_desks": _safe_int(raw_counts.get("shadow_paper_desks"), len(desks) or 10),
-            "kill_switch_ready_desks": _safe_int(raw_counts.get("kill_switch_ready_desks"), len(desks) or 10),
+            "kill_switch_ready_desks": _safe_int(raw_counts.get("kill_switch_ready_desks"), 0),
             "alerting_desks": _safe_int(raw_counts.get("alerting_desks"), sum(1 for d in desks if d["status"] in ("WARN", "CRIT", "INVALID"))),
         },
     }
@@ -9619,7 +9622,15 @@ def tuesday_golive_snapshot(path: Optional[Path] = None) -> dict:
     ts_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
     hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256") or raw.get("content_sha256"))
 
+    t1 = raw.get("track1_flashloan_mev") if isinstance(raw.get("track1_flashloan_mev"), dict) else {}
+    t2 = raw.get("track2_funded_mainnet") if isinstance(raw.get("track2_funded_mainnet"), dict) else {}
     raw_checks = raw.get("checks") if isinstance(raw.get("checks"), (list, dict)) else (raw.get("gates") if isinstance(raw.get("gates"), (list, dict)) else [])
+    if not raw_checks and (isinstance(t1.get("gates"), list) or isinstance(t2.get("gates"), list)):
+        raw_checks = [
+            g for g in (list(t1.get("gates") or []) + list(t2.get("gates") or []))
+            if isinstance(g, dict)
+        ]
+
     check_items: List[dict] = []
     if isinstance(raw_checks, dict):
         for k, v in sorted(raw_checks.items()):
@@ -9631,11 +9642,27 @@ def tuesday_golive_snapshot(path: Optional[Path] = None) -> dict:
                 detail = ""
             check_items.append({"name": _safe_telemetry_str(k, 48), "status": st, "detail": detail})
     elif isinstance(raw_checks, list):
-        for idx, item in enumerate(raw_checks[:32]):
+        for idx, item in enumerate(raw_checks[:64]):
             if not isinstance(item, dict):
                 continue
-            cname = _safe_telemetry_str(item.get("name") or item.get("check") or item.get("id") or f"check_{idx + 1}", 48)
+            cname = _safe_telemetry_str(item.get("gate_id") or item.get("name") or item.get("check") or item.get("id") or f"check_{idx + 1}", 48)
+            cat_raw = str(item.get("category") or "").strip().upper()
             st_raw = item.get("status")
+            if st_raw is None and cat_raw:
+                if cat_raw == "SYSTEM_BLOCKER":
+                    st_raw = "FAIL"
+                elif cat_raw == "OWNER_ACTION_REQUIRED":
+                    st_raw = "WARN"
+                elif cat_raw == "SYSTEM_OK":
+                    st_raw = "PASS"
+            if st_raw is None and isinstance(item.get("severity"), str):
+                sev_u = item["severity"].strip().upper()
+                if sev_u in ("CRIT", "CRITICAL"):
+                    st_raw = "FAIL"
+                elif sev_u == "WARN":
+                    st_raw = "WARN"
+                elif sev_u == "OK":
+                    st_raw = "PASS"
             if st_raw is None and isinstance(item.get("ok"), bool):
                 st_raw = "PASS" if item.get("ok") else "FAIL"
             elif st_raw is None and isinstance(item.get("passed"), bool):
@@ -9644,20 +9671,76 @@ def tuesday_golive_snapshot(path: Optional[Path] = None) -> dict:
             detail = _safe_telemetry_str(item.get("detail") or item.get("message") or item.get("reason") or "", 120)
             check_items.append({"name": cname, "status": st, "detail": detail})
 
-    pass_states = {"OK", "PASS", "PASSED", "GREEN", "GO", "READY", "CLEAR"}
-    fail_states = {"CRIT", "FAIL", "FAILED", "RED", "NO_GO", "BLOCK", "BLOCKED", "ERROR", "ABORT"}
+    pass_states = {"OK", "PASS", "PASSED", "GREEN", "GO", "READY", "CLEAR", "SYSTEM_OK"}
+    fail_states = {"CRIT", "FAIL", "FAILED", "RED", "NO_GO", "BLOCK", "BLOCKED", "BLOCKED_SYSTEM_FAULTS", "SYSTEM_BLOCKER", "ERROR", "ABORT"}
+    warn_states = {"WARN", "AMBER", "HOLD", "HOLD_OWNER_GATES", "CONDITIONAL", "REVIEW_REQUIRED", "PENDING", "NEEDS_OWNER", "OWNER_ACTION_REQUIRED"}
     checks_pass = sum(1 for c in check_items if c["status"] in pass_states)
     checks_fail = sum(1 for c in check_items if c["status"] in fail_states)
     checks_warn = len(check_items) - checks_pass - checks_fail
     checks_total = len(check_items)
     if checks_total == 0:
-        checks_pass = _safe_int(summary.get("checks_pass") or summary.get("passed_count") or summary.get("pass_count") or summary.get("green_count"), 0)
-        checks_fail = _safe_int(summary.get("checks_fail") or summary.get("failed_count") or summary.get("fail_count") or summary.get("blocker_count"), 0)
-        checks_warn = _safe_int(summary.get("checks_warn") or summary.get("warn_count"), 0)
-        checks_total = _safe_int(summary.get("checks_total") or summary.get("total_count"), checks_pass + checks_fail + checks_warn)
+        checks_pass = _safe_int(
+            summary.get("checks_pass")
+            if summary.get("checks_pass") is not None
+            else (
+                summary.get("system_ok_count")
+                if summary.get("system_ok_count") is not None
+                else (summary.get("passed_count") or summary.get("pass_count") or summary.get("green_count"))
+            ),
+            0,
+        )
+        checks_fail = _safe_int(
+            summary.get("checks_fail")
+            if summary.get("checks_fail") is not None
+            else (
+                summary.get("system_blocker_count")
+                if summary.get("system_blocker_count") is not None
+                else (
+                    summary.get("system_blockers_count")
+                    if summary.get("system_blockers_count") is not None
+                    else (summary.get("failed_count") or summary.get("fail_count") or summary.get("blocker_count"))
+                )
+            ),
+            0,
+        )
+        checks_warn = _safe_int(
+            summary.get("checks_warn")
+            if summary.get("checks_warn") is not None
+            else (
+                summary.get("owner_action_count")
+                if summary.get("owner_action_count") is not None
+                else summary.get("warn_count")
+            ),
+            0,
+        )
+        checks_total = _safe_int(
+            summary.get("checks_total")
+            if summary.get("checks_total") is not None
+            else (
+                summary.get("total_gates")
+                if summary.get("total_gates") is not None
+                else summary.get("total_count")
+            ),
+            checks_pass + checks_fail + checks_warn,
+        )
 
-    raw_blockers = raw.get("blockers") if isinstance(raw.get("blockers"), list) else (summary.get("blockers") if isinstance(summary.get("blockers"), list) else [])
-    blockers: List[str] = [_safe_telemetry_str(b, 120) for b in raw_blockers[:6] if str(b or "").strip()]
+    def _fmt_blocker(item: Any) -> str:
+        if isinstance(item, dict):
+            gid = _safe_telemetry_str(item.get("gate_id") or item.get("name") or item.get("title") or "", 48)
+            det = _safe_telemetry_str(item.get("detail") or item.get("message") or item.get("reason") or "", 100)
+            return _safe_telemetry_str(f"{gid}: {det}" if (gid and det) else (gid or det), 120)
+        return _safe_telemetry_str(item, 120)
+
+    raw_blockers = (
+        raw.get("blockers")
+        if isinstance(raw.get("blockers"), list)
+        else (
+            raw.get("system_blockers")
+            if isinstance(raw.get("system_blockers"), list)
+            else (summary.get("blockers") if isinstance(summary.get("blockers"), list) else [])
+        )
+    )
+    blockers: List[str] = [b for b in (_fmt_blocker(item) for item in raw_blockers[:6]) if b]
     if not blockers:
         for c in check_items:
             if c["status"] in fail_states:
@@ -9666,10 +9749,10 @@ def tuesday_golive_snapshot(path: Optional[Path] = None) -> dict:
                 break
 
     verdict_raw = _safe_telemetry_str(
-        raw.get("verdict")
-        or raw.get("overall_verdict")
-        or summary.get("verdict")
+        raw.get("overall_verdict")
+        or raw.get("verdict")
         or summary.get("overall_verdict")
+        or summary.get("verdict")
         or raw.get("status")
         or summary.get("status")
         or ("NO_GO" if checks_fail > 0 else ("HOLD" if checks_warn > 0 else "GO")),
@@ -9677,7 +9760,7 @@ def tuesday_golive_snapshot(path: Optional[Path] = None) -> dict:
     ).upper()
     if verdict_raw in fail_states or checks_fail > 0 or blockers:
         status = "CRIT"
-    elif verdict_raw in ("WARN", "AMBER", "HOLD", "CONDITIONAL", "REVIEW_REQUIRED", "PENDING", "NEEDS_OWNER") or checks_warn > 0:
+    elif verdict_raw in warn_states or checks_warn > 0:
         status = "WARN"
     elif verdict_raw in pass_states:
         status = "OK"
@@ -9686,7 +9769,17 @@ def tuesday_golive_snapshot(path: Optional[Path] = None) -> dict:
 
     headline = _safe_telemetry_str(raw.get("headline") or summary.get("headline") or raw.get("message") or "", 180)
     target_date = _safe_telemetry_str(raw.get("target_date") or summary.get("target_date") or "", 32) or None
-    mainnet_armed = bool(raw.get("mainnet_armed") if "mainnet_armed" in raw else summary.get("mainnet_armed"))
+    t2_flags = t2.get("flags") if isinstance(t2.get("flags"), dict) else {}
+    if "mainnet_armed" in raw:
+        mainnet_armed = bool(raw.get("mainnet_armed"))
+    elif "mainnet_armed" in summary:
+        mainnet_armed = bool(summary.get("mainnet_armed"))
+    elif "armed_valid" in t2_flags:
+        mainnet_armed = bool(t2_flags.get("armed_valid"))
+    elif "armed_non_empty" in t2_flags:
+        mainnet_armed = bool(t2_flags.get("armed_non_empty"))
+    else:
+        mainnet_armed = False
     readiness_state = _lt_clean_code(summary.get("readiness_state"), max_len=48, upper=True, default="") or None
     pre_acct_eng_ready = (
         summary.get("pre_account_engineering_ready") is True
@@ -12156,7 +12249,13 @@ def _build_live_rail_promotion_matrix_summary(base: Path) -> dict:
         and summ.get("retired_mapped_to_live_rail_count") == 0
         and summ.get("all_rails_disarmed_by_default") is True
     )
-    if not (posture_ok and _fe_dual_seal_ok(raw) and _lpr_viewer_safe(raw) and not _contains_forbidden_key(raw)):
+    if not (
+        posture_ok
+        and _verify_live_rail_matrix_snapshot(raw)
+        and _fe_dual_seal_ok(raw)
+        and _lpr_viewer_safe(raw)
+        and not _contains_forbidden_key(raw)
+    ):
         return _empty_live_rail_promotion_matrix("tampered")
     rails_rows: List[dict] = []
     for r in (raw.get("live_rails") or [])[:12]:

@@ -875,10 +875,9 @@ def _track2(root: Path) -> dict:
 
 def test_pf_active_runner_replaces_the_retired_config_runner_in_the_soak_gate(tmp_path):
     t2 = _track2(_retired_runner_repo(tmp_path))
-    gate = tg._gate_map(t2)["mainnet_testnet_soak"]
-    assert gate["category"] == tgp.CATEGORY_SYSTEM_OK and gate["ok"] is True
-    assert "flattened the demo testnet book" in gate["detail"] and "not a dead runner" in gate["detail"] and "stack_omni" in gate["detail"]
+    assert "mainnet_testnet_soak" not in tg._gate_map(t2)
     soak = t2["testnet_soak"]
+    assert soak["retired"] is True and soak["blocking"] is False
     assert soak["runner"] == "stack_omni" and soak["active_runner_source"] == "runner_txt" and soak["config_runner_matches_active"] is False
     assert soak["readiness_item_ignored"] is True and soak["source"] == "testnet_files+last_run" and soak["ok"] is True
     assert soak["last_run"] == {"present": True, "status": "flattened", "failed": 0, "age_h": "0.95", "flattened": True}
@@ -887,8 +886,9 @@ def test_pf_active_runner_replaces_the_retired_config_runner_in_the_soak_gate(tm
 
 def test_pf_without_runner_txt_the_retired_config_runner_still_blocks(tmp_path):
     t2 = _track2(_retired_runner_repo(tmp_path, runner_txt=None))
-    gate = tg._gate_map(t2)["mainnet_testnet_soak"]
-    assert gate["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
+    assert "mainnet_testnet_soak" not in tg._gate_map(t2)
+    assert t2["testnet_soak"]["retired"] is True and t2["testnet_soak"]["blocking"] is False
+    assert t2["testnet_soak"]["ok"] is False
     assert t2["testnet_soak"]["active_runner_source"] == "config" and t2["testnet_soak"]["runner"] == "stack_core"
     assert "mainnet_runner_alignment" not in tg._gate_map(t2)
 
@@ -904,13 +904,15 @@ def test_pf_a_config_runner_that_is_not_the_active_one_is_an_owner_action(tmp_pa
 def test_pf_when_the_config_runner_is_active_the_readiness_testnet_item_still_counts(tmp_path):
     root = _retired_runner_repo(tmp_path)
     _config_patch(root, runner="stack_omni")
-    gates = tg._gate_map(_track2(root))
+    t2_fail = _track2(root)
+    gates = tg._gate_map(t2_fail)
     assert "mainnet_runner_alignment" not in gates
-    assert gates["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER          # readiness says handed over: still fail closed
-    assert "readiness.json testnet item failed" in gates["mainnet_testnet_soak"]["detail"]
+    assert "mainnet_testnet_soak" not in gates
+    assert t2_fail["testnet_soak"]["retired"] is True and t2_fail["testnet_soak"]["blocking"] is False
+    assert t2_fail["testnet_soak"]["ok"] is False
     _readiness_testnet(root, True, "ran 0.2 h ago, no failed orders in 24 h")
     t2 = _track2(root)
-    assert tg._gate_map(t2)["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_OK
+    assert t2["testnet_soak"]["ok"] is True
     assert t2["testnet_soak"]["source"] == "testnet_files+readiness+last_run" and t2["testnet_soak"]["readiness_item_ignored"] is False
 
 
@@ -928,21 +930,22 @@ def test_pf_when_the_config_runner_is_active_the_readiness_testnet_item_still_co
 ])
 def test_pf_a_stale_or_failing_active_runner_still_blocks(tmp_path, label, kwargs):
     t2 = _track2(_retired_runner_repo(tmp_path, **kwargs))
-    assert tg._gate_map(t2)["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER, label
+    assert "mainnet_testnet_soak" not in tg._gate_map(t2), label
+    assert t2["testnet_soak"]["retired"] is True and t2["testnet_soak"]["blocking"] is False
     assert t2["testnet_soak"]["ok"] is False
 
 
 def test_pf_the_status_doc_age_boundary_is_exactly_two_hours(tmp_path):
     ok = _track2(_retired_runner_repo(tmp_path / "a", status_age_ms=2 * 3_600_000, last_age_ms=2 * 3_600_000))
-    assert tg._gate_map(ok)["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_OK
+    assert ok["testnet_soak"]["ok"] is True and ok["testnet_soak"]["blocking"] is False
     over = _track2(_retired_runner_repo(tmp_path / "b", status_age_ms=2 * 3_600_000 + 1))
-    assert tg._gate_map(over)["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
+    assert over["testnet_soak"]["ok"] is False and over["testnet_soak"]["blocking"] is False
 
 
 @pytest.mark.parametrize("status", ["traded", "resized", "ok", "flattened"])
 def test_pf_every_recognised_pass_status_is_a_healthy_pass(tmp_path, status):
     t2 = _track2(_retired_runner_repo(tmp_path, last={"status": status}))
-    assert tg._gate_map(t2)["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_OK
+    assert t2["testnet_soak"]["ok"] is True and t2["testnet_soak"]["blocking"] is False
     assert t2["testnet_soak"]["last_run"]["flattened"] is (status == "flattened")
 
 
@@ -950,23 +953,23 @@ def test_pf_last_run_alone_evidences_a_fresh_active_runner_and_refused_blocks_it
     root = _retired_runner_repo(tmp_path, status_age_ms=None)
     (root / "state" / "hl_core_exec" / "stack_omni" / "testnet" / "journal.jsonl").unlink()
     t2 = _track2(root)
-    assert tg._gate_map(t2)["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_OK and t2["testnet_soak"]["source"] == "last_run"
+    assert t2["testnet_soak"]["ok"] is True and t2["testnet_soak"]["source"] == "last_run"
     tg._write(root / "state" / "hl_core_exec" / "stack_omni" / "testnet" / "REFUSED", "mismatch\n")
-    assert tg._gate_map(_track2(root))["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
+    assert _track2(root)["testnet_soak"]["ok"] is False
 
 
 def test_pf_non_thin_failed_orders_in_the_active_journal_still_block(tmp_path):
     root = _retired_runner_repo(tmp_path)
     journal = root / "state" / "hl_core_exec" / "stack_omni" / "testnet" / "journal.jsonl"
     tg._write(journal, json.dumps({"ran": _iso_naive(600_000), "failed": 1, "fills": [{"ok": False, "error": "invalid signature"}]}) + "\n")
-    assert tg._gate_map(_track2(root))["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
+    assert _track2(root)["testnet_soak"]["ok"] is False
 
 
 @pytest.mark.parametrize("text", ["../outside", "Stack_Omni", "stack-omni", "", "x" * 41, "stack omni", "stack_omni\nstack_core", "..\\outside"])
 def test_pf_an_unsafe_runner_txt_is_ignored_and_the_config_runner_is_used(tmp_path, text):
     t2 = _track2(_retired_runner_repo(tmp_path, runner_txt=text))
     assert t2["testnet_soak"]["active_runner_source"] == "config" and t2["testnet_soak"]["runner"] == "stack_core"
-    assert tg._gate_map(t2)["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
+    assert t2["testnet_soak"]["ok"] is False
 
 
 def test_pf_an_unsafe_config_runner_is_never_used_as_a_path(tmp_path):
@@ -983,13 +986,13 @@ def test_pf_loop_log_is_reported_but_never_gates(tmp_path):
               "beat off\n" + stamp + ' {"status": "flattened", "trigger": "sleeves", "failed": 0, "testnet": {"ran": "x"}}\nbeat off\n')
     soak = _track2(root)["testnet_soak"]
     assert soak["loop_log"] == {"present": True, "age_h": "0.83", "status": "flattened", "failed": 0}
-    # A failing latest line is reported, and a garbled or absent log changes nothing about the gate.
+    # A failing latest line is reported, and a garbled or absent log changes nothing about the soak telemetry.
     tg._write(root / "state" / "testnet" / "loop.log", stamp + ' {"status": "error", "failed": 4}\n')
     assert _track2(root)["testnet_soak"]["loop_log"]["status"] == "other"
     for garbage in ("\x00\x01 not a log", stamp + " {not json", "no timestamp {}"):
         tg._write(root / "state" / "testnet" / "loop.log", garbage)
         t2 = _track2(root)
-        assert tg._gate_map(t2)["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_OK
+        assert t2["testnet_soak"]["ok"] is True
     (root / "state" / "testnet" / "loop.log").unlink()
     assert _track2(root)["testnet_soak"]["loop_log"] == {"present": False, "age_h": None, "status": None, "failed": None}
 
@@ -1109,14 +1112,14 @@ def test_pf_offline_sample_reports_ready_for_owner_account_connection():
 
 def test_pf_summary_covers_all_green_ready_and_blocked(tmp_path):
     root = tg._build_full_go_repo(tmp_path)
-    green = tgp.build_tuesday_golive_snapshot(root, now_ms=NOW)
+    green = tgp.build_tuesday_golive_snapshot(root, now_ms=NOW, expected_sealed_bytecode_sha256=tg.SAMPLE_BYTECODE_SHA)
     assert green["overall_verdict"] == tgp.VERDICT_GO
     assert (green["summary"]["pre_account_engineering_ready"], green["summary"]["readiness_state"]) == (True, "ALL_GATES_GREEN")
     (root / "state" / "mainnet" / "ARMED").unlink()
-    ready = tgp.build_tuesday_golive_snapshot(root, now_ms=NOW)
+    ready = tgp.build_tuesday_golive_snapshot(root, now_ms=NOW, expected_sealed_bytecode_sha256=tg.SAMPLE_BYTECODE_SHA)
     assert ready["overall_verdict"] == tgp.VERDICT_HOLD_OWNER_GATES and ready["summary"]["readiness_state"] == "READY_FOR_OWNER_ACCOUNT_CONNECTION"
     tg._write(root / "state" / "mainnet" / "HALT", "paused\n")
-    blocked = tgp.build_tuesday_golive_snapshot(root, now_ms=NOW)
+    blocked = tgp.build_tuesday_golive_snapshot(root, now_ms=NOW, expected_sealed_bytecode_sha256=tg.SAMPLE_BYTECODE_SHA)
     s = blocked["summary"]
     assert blocked["overall_verdict"] == tgp.VERDICT_BLOCKED_SYSTEM_FAULTS and s["pre_account_engineering_ready"] is False
     assert s["system_blockers_count"] == s["system_blocker_count"] >= 1 and s["readiness_state"] == "BLOCKED_SYSTEM_FAULTS"
@@ -1132,7 +1135,7 @@ def test_pf_the_real_pre_account_picture_has_no_system_blocker_and_only_owner_it
     tg._write_json(root / "state" / "mainnet" / "dry_run.json", dry)
     _config_patch(root, address="", agent_address="")
     (root / "state" / "mainnet" / "ARMED").unlink()
-    snap = tgp.build_tuesday_golive_snapshot(root, now_ms=NOW)
+    snap = tgp.build_tuesday_golive_snapshot(root, now_ms=NOW, expected_sealed_bytecode_sha256=tg.SAMPLE_BYTECODE_SHA)
     assert snap["system_blockers"] == [] and snap["overall_verdict"] == tgp.VERDICT_HOLD_OWNER_GATES
     assert snap["summary"]["pre_account_engineering_ready"] is True
     owner_ids = [g["gate_id"] for g in snap["owner_checklist"]]

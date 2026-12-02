@@ -392,10 +392,15 @@ def _fleet_evidence(root: Path, fleet: dict[str, Any]) -> dict[str, Any]:
 def _atomic_evidence(root: Path, docs: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], ...]:
     fleet = docs["fleet_live_audit"]
     rust = fleet.get("rust_hot_path")
+    node_napi_loaded = bool(
+        _field(rust, "node_napi_loaded") is True
+        or _field(rust, "napi_fleet_wiring", "node_napi_loaded") is True
+    )
     local_fast = {
         "active_rust_kernels": _count(_field(rust, "active_rust_kernels_count"), 100),
         "total_rust_kernels": _count(_field(rust, "total_kernels_count"), 100),
         "hot_path_wired_in_audit": _field(rust, "hot_path_wired") is True,
+        "node_napi_loaded": node_napi_loaded,
     }
     sol = docs["solana_speed_stack"]
     fee = _decimal(sol.get("kamino_real_flash_fee_bps"))
@@ -425,7 +430,8 @@ def _atomic_evidence(root: Path, docs: dict[str, dict[str, Any]]) -> tuple[dict[
     return (
         _lock_evidence(root, fleet) | {"venue_model_available": bool(docs["multichain_mev_venues"])},
         local_fast | {
-            "solana_amm_active_kernels": _count(_field(rust, "solana_amm_active_count"), 100),
+            "solana_amm_active_kernels": _count(_field(rust, "solana_amm_active_count"), 100) if node_napi_loaded else 0,
+            "python_core_bridge_solana_amm_kernels": _count(_field(rust, "solana_amm_active_count"), 100),
             "kamino_flash_fee_ceiling_bps": Decimal("1"),
             "kamino_reported_flash_fee_bps": fee if fee is not None and 0 < fee <= 1 else None,
             "unverified_zero_bp_refused": True, "drift_hard_block_required": True,
@@ -433,12 +439,15 @@ def _atomic_evidence(root: Path, docs: dict[str, dict[str, Any]]) -> tuple[dict[
             "local_benchmark_verified": sol_bench,
         },
         local_fast | {
-            "deepbook_v3_rust_active": _field(rust, "kernel_groups", "multichain_amm", "mc_sui_deepbook_clob") == "rust",
+            "deepbook_v3_rust_active": bool(
+                node_napi_loaded and _field(rust, "kernel_groups", "multichain_amm", "mc_sui_deepbook_clob") == "rust"
+            ),
             "local_ptb_invariants_pass": sui_pass,
             "custom_contracts_required": 0,
         },
         local_fast | {
-            "multichain_amm_active_kernels": _count(_field(rust, "multichain_amm_active_count"), 100),
+            "multichain_amm_active_kernels": _count(_field(rust, "multichain_amm_active_count"), 100) if node_napi_loaded else 0,
+            "python_core_bridge_multichain_amm_kernels": _count(_field(rust, "multichain_amm_active_count"), 100),
             "reference_kernel_p99_us": Decimal("88"),
             "felix_model_pass": _field(felix, "status") == "OK" and _field(felix, "fail_closed") is False,
             "firepit_model_zero_collateral": _field(firepit, "zero_collateral_verified") is True,

@@ -97,7 +97,7 @@ def test_registry_has_14_active_venues_in_rollout_order_plus_two_guards():
     )
     assert [M.VENUES[v]["rollout_order"] for v in M.ACTIVE_VENUES] == list(range(1, 15))
     assert [M.VENUES[v]["tier"] for v in M.ACTIVE_VENUES] == [1] * 4 + [2] * 5 + [3] * 5
-    assert M.VENUES["drift"]["status"] == M.HARD_BLOCKED and M.VENUES["icmarkets_mt5"]["status"] == M.DEMO_ONLY
+    assert M.VENUES["drift"]["status"] == M.HARD_BLOCKED and M.VENUES["icmarkets_mt5"]["status"] == M.LIVE_AUTHORIZED_DISARMED
     assert M.MARGIN_CAP == Decimal("0.80")
 
 
@@ -107,8 +107,13 @@ def test_registry_has_14_active_venues_in_rollout_order_plus_two_guards():
 def test_offline_snapshot_is_100pct_engineering_ready_with_no_account_connected():
     snap = snapshot()
     s = snap["summary"]
-    assert (s["active_venues_count"], s["blocked_venues_count"], s["demo_only_venues_count"], s["total_venue_rows"]) \
-        == (14, 1, 1, 16)
+    assert (
+        s["active_venues_count"],
+        s["blocked_venues_count"],
+        s["demo_only_venues_count"],
+        s["live_authorized_disarmed_venues_count"],
+        s["total_venue_rows"],
+    ) == (14, 1, 0, 1, 16)
     assert s["avg_engineering_readiness_pct"] == "100.00" and s["venues_100pct_engineering_ready"] == 14
     assert s["venues_account_connected"] == 0 and s["only_real_account_connection_remaining"] is True
     assert s["guards_verified"] == 2 and s["three_plane_isolation_verified"] is True
@@ -233,13 +238,12 @@ def test_mt5_live_is_refused_and_demo_is_shadow_only(intent):
     t = ticket("icmarkets_mt5", intent=intent, reduce_only=intent in M.REDUCING_INTENTS)
     with pytest.raises(M.HardLineRefusal) as error:
         check(t, live=True)
-    assert error.value.code == M.MT5_DEMO_ONLY_REFUSED
-    demo = check(ticket("icmarkets_mt5"))
-    assert demo["accepted"] and demo["mode"] == M.DEMO_ONLY and demo["fee_amount"] == "0.35"
-    assert demo["notional"] == "11000" and len(demo["cloid"]) == 31
-    with pytest.raises(M.HardLineRefusal) as error:
-        M.validate_venue_allocation({"icmarkets_mt5": "0.1"})
-    assert error.value.code == M.MT5_DEMO_ONLY_REFUSED
+    assert error.value.code == M.LIVE_REFUSED_PAPER_SHADOW_ONLY
+    paper = check(ticket("icmarkets_mt5"))
+    assert paper["accepted"] and paper["mode"] == "SHADOW" and paper["fee_amount"] == "0.35"
+    assert paper["notional"] == "11000" and len(paper["cloid"]) == 31
+    alloc = M.validate_venue_allocation({"icmarkets_mt5": "0.1"})
+    assert alloc["allocations"]["icmarkets_mt5"] == "0.1"
 
 
 @pytest.mark.parametrize("venue", M.ACTIVE_VENUES)

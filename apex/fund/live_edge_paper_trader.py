@@ -1582,10 +1582,31 @@ def run_live_edge_book_tick(
         cur_px, ora_px, has_own_basis = _venue_mark_and_oracle(marks, xarb_ext_px, venue_l, coin, fallback_px)
         cost_bp = _dec(pos.get("one_way_cost_bp"), Decimal("6.5"))
 
+        # W57: Quarantine divergent mark vs oracle (>15% divergence or non-positive) before PnL/TP/SL/partial harvest
+        max_mark_div = Decimal("0.15")
+        mark_quarantined = False
+        if cur_px <= Decimal("0") or (
+            ora_px > Decimal("0")
+            and abs(cur_px - ora_px) / ora_px > max_mark_div
+        ):
+            mark_quarantined = True
+            if fallback_px > Decimal("0") and (
+                ora_px <= Decimal("0") or abs(fallback_px - ora_px) / ora_px <= max_mark_div
+            ):
+                cur_px = fallback_px
+            elif ora_px > Decimal("0"):
+                cur_px = ora_px
+            else:
+                cur_px = entry_px
+            pos["mark_quarantined"] = True
+            pos["mark_quarantine_count"] = int(pos.get("mark_quarantine_count") or 0) + 1
+        else:
+            pos["mark_quarantined"] = False
+
         # Price PnL: hedged legs track ONLY their own venue's mark-oracle basis (never credit HL basis to Binance/Bybit!)
         is_hedged = vec in ("CROSS_VENUE_FUNDING_ARB", "HL_SPOT_PERP_BASIS")
         if is_hedged:
-            if venue_l == "hyperliquid" or has_own_basis:
+            if not mark_quarantined and (venue_l == "hyperliquid" or has_own_basis):
                 basis_now_bp = ((cur_px - ora_px) / ora_px * Decimal("10000")) if ora_px > 0 else Decimal("0")
                 entry_basis_bp = _dec(pos.get("entry_basis_bp"))
                 basis_delta_bp = (entry_basis_bp - basis_now_bp) if side == "short" else (basis_now_bp - entry_basis_bp)
@@ -1632,31 +1653,54 @@ def run_live_edge_book_tick(
         else:
             ann_rate_pct = _dec(pos.get("live_funding_ann_pct"))
 
-        # W53: realistic settled carry only: the rate is capped at MAX_REALISTIC_FUNDING_ANN_PCT, and a leg is paid for the whole hourly
-        # settlements it held through since its last paid one (at most MAX_FUNDING_ACCRUAL_GAP_H), never for minutes between ticks.
+        # W53/W57: realistic settled carry only: the rate is capped at MAX_REALISTIC_FUNDING_ANN_PCT, and a leg is paid for the whole
+        # hourly settlements it held through since its last paid one (never anchored earlier than opened_utc, capped at
+        # MAX_FUNDING_ACCRUAL_GAP_H), and every nonzero settlement is booked as a timestamped ledger event.
+        opened_dt = _parse_iso(pos.get("opened_utc")) or now
         capped_ann, funding_capped = cap_funding_ann_pct(ann_rate_pct)
         pos["funding_capped"] = funding_capped
         settled_through = _parse_iso(pos.get("funding_settled_through_utc"))
+        floor_open = _floor_hour(opened_dt)
         if settled_through is None:
-            # a leg from before settlement accrual was paid continuously up to the previous tick: its next settlement is the next hour
-            settled_through = _ceil_hour(prev_dt) if prev_dt is not None else _floor_hour(_parse_iso(pos.get("opened_utc")) or now)
+            if prev_dt is not None and prev_dt >= opened_dt:
+                settled_through = max(floor_open, _ceil_hour(prev_dt))
+            else:
+                settled_through = floor_open
+        elif settled_through < floor_open:
+            settled_through = floor_open
+        prev_settled_through = settled_through
         settlements, settled_through = funding_settlements_due(settled_through, now)
         pos["funding_settled_through_utc"] = _iso_utc(settled_through)
         tick_funding = (notional * (capped_ann / Decimal("100")) * (Decimal(settlements) / Decimal("8760"))).quantize(Q2, rounding=ROUND_HALF_UP)
         pos_funding = (_dec(pos.get("funding_earned_usd")) + tick_funding).quantize(Q2, rounding=ROUND_HALF_UP)
         accrued_funding = (accrued_funding + tick_funding).quantize(Q2, rounding=ROUND_HALF_UP)
+        if settlements > 0 and tick_funding != Decimal("0.00"):
+            new_ledger_events.append({
+                "event": "FUNDING_SETTLEMENT",
+                "position_id": pos.get("position_id"),
+                "vector": vec,
+                "venue": pos.get("venue"),
+                "symbol": pos.get("symbol"),
+                "side": side,
+                "settlements_hours": settlements,
+                "from_utc": _iso_utc(prev_settled_through),
+                "settled_through_utc": _iso_utc(settled_through),
+                "booked_utc": now_iso,
+                "capped_ann_rate_pct": float(capped_ann.quantize(Q2, rounding=ROUND_HALF_EVEN)),
+                "funding_usd": format(tick_funding, "f"),
+            })
 
-        opened_dt = _parse_iso(pos.get("opened_utc")) or now
         hold_hours = max(0.0, (now - opened_dt).total_seconds() / 3600.0)
         pnl_bp = (price_pnl / notional * Decimal("10000")) if notional > 0 else Decimal("0")
         prev_peak_bp = _dec(pos.get("peak_pnl_bp"))
-        peak_pnl_bp = max(prev_peak_bp, pnl_bp)
+        peak_pnl_bp = max(prev_peak_bp, pnl_bp) if not mark_quarantined else prev_peak_bp
         pos["peak_pnl_bp"] = format(peak_pnl_bp.quantize(Q2), "f")
 
         # Smart Profit Extractor Stage 3: 50% Partial Cash Harvest at >= +220 bp (take half off, let runner trail!)
         # Partial harvests realize 50% PnL/fees cleanly WITHOUT incrementing independent closed trade count or wins/losses.
         if (
-            not is_hedged
+            not mark_quarantined
+            and not is_hedged
             and not bool(pos.get("scaled_out_50pct"))
             and pnl_bp >= Decimal("220.0")
             and notional >= Decimal("2000.00")
@@ -1721,8 +1765,11 @@ def run_live_edge_book_tick(
             new_ledger_events.append({"event": "PARTIAL_HARVEST", **harvest_rec})
 
         # Real Exit Triggers (Smart Chandelier Trailing Profit-Lock + Breakeven Lock + Strategy Stops)
+        # Never book fake realized exit P&L off a quarantined divergent mark!
         close_reason: Optional[str] = None
-        if not is_hedged and peak_pnl_bp >= Decimal("150.0") and pnl_bp <= (peak_pnl_bp - Decimal("45.0")):
+        if mark_quarantined:
+            close_reason = None
+        elif not is_hedged and peak_pnl_bp >= Decimal("150.0") and pnl_bp <= (peak_pnl_bp - Decimal("45.0")):
             close_reason = f"CHANDELIER_TRAIL_HARVEST_PK{peak_pnl_bp.quantize(Q2)}bp"
         elif not is_hedged and peak_pnl_bp >= Decimal("75.0") and pnl_bp <= Decimal("15.0"):
             close_reason = f"SMART_BE_LOCK_HARVEST_PK{peak_pnl_bp.quantize(Q2)}bp"

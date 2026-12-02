@@ -1257,8 +1257,28 @@ def _dual_seal_verified(obj: Mapping[str, Any]) -> bool:
     return _seal_verified(obj)
 
 
+def _wave50_pillar_book_is_real_evidence(obj: Mapping[str, Any]) -> bool:
+    """Reject synthetic, fallback, or non-live Wave 50 pillar books from counting as sealed real evidence."""
+    if obj.get("is_live_data") is False:
+        return False
+    origin = str(obj.get("data_origin") or "").strip().upper()
+    if not origin or any(marker in origin for marker in _SYNTHETIC_ORIGIN_MARKERS):
+        return False
+    cp = obj.get("causal_proof")
+    if isinstance(cp, Mapping):
+        for cp_key in ("proof_origin", "proof_input_origin"):
+            cp_origin = str(cp.get(cp_key) or "").strip().upper()
+            if cp_origin and any(marker in cp_origin for marker in _SYNTHETIC_ORIGIN_MARKERS):
+                return False
+    for vkey in ("overall_verdict", "evidence_grade", "verdict"):
+        val = str(obj.get(vkey) or "").strip().upper()
+        if "SYNTHETIC_PLUMBING_ONLY_NOT_EVIDENCE" in val:
+            return False
+    return True
+
+
 def _wave50_pillar_book_sealed(state_dir: Optional[Path], fname: str) -> bool:
-    """Fail-closed check: Wave 50 pillar evidence file exists on disk, parses strictly, matches schema, and verifies dual seal."""
+    """Fail-closed check: Wave 50 pillar evidence file exists on disk, parses strictly, matches schema, verifies dual seal, and is non-synthetic."""
     expected_schema = _WAVE50_PILLAR_BOOK_SCHEMAS.get(fname)
     if expected_schema is None or state_dir is None:
         return False
@@ -1284,6 +1304,7 @@ def _wave50_pillar_book_sealed(state_dir: Optional[Path], fname: str) -> bool:
         and obj.get("paper_shadow_only") is True
         and obj.get("live_order_capable") is False
         and _dual_seal_verified(obj)
+        and _wave50_pillar_book_is_real_evidence(obj)
     )
     if len(_WAVE50_BOOK_CACHE) > 256:
         _WAVE50_BOOK_CACHE.clear()

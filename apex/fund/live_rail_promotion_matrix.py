@@ -54,6 +54,9 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from apex.app.live_rail_verifier import (
+    verify_live_rail_matrix_snapshot as _verify_live_rail_matrix_core,
+)
 from apex.fsutil import replace_retry
 from apex.registry import REGISTRY as ESTATE_REGISTRY, RETIRED as ESTATE_STATUS_RETIRED
 from apex.universal_strategy_infra_adapter import (
@@ -78,6 +81,7 @@ from apex.universal_strategy_infra_adapter import (
     MICRO_CANARY_DEFAULT_USD,
     MICRO_CANARY_MAX_USD,
     MT5_LIVE_AUTHORIZED,
+    PROVEN_READY_STRATEGY_IDS,
     QUANT_PROOF_COLLECTING,
     QUANT_PROOF_HELPER_NA,
     QUANT_PROOF_PROVEN_READY,
@@ -125,37 +129,55 @@ ESTATE_RETIRED_KINDS: frozenset[str] = frozenset({
     "concept",
 })
 
-# Owner arming gates per rail (2026-12-02 Owner Policy: strictly PAPER ($0) -> LIVE MAINNET MICRO-CANARY
-# ($15-$50/order hard cap) -> LIVE MAINNET FULL; zero testnet detours; IC Markets MT5 authorized for real live money;
-# all 7 rails ship DISARMED_BY_DEFAULT; zero secrets / host paths).
+# Owner arming gates per rail (Wave 57 golive-readiness-07: derived from actual env constants in
+# apex/live/mainnet_fleet_wiring.py, universal_fleet_launcher.py, deribit_mt5_pred_transports.py, and
+# onchain_relay_transports.py — declaratively, zero apex.live imports). All 7 Wave 51-53 multi-venue
+# fleet modules are BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT; the $15-$50/order micro-canary
+# applies only to that unwired fleet runtime while the active wired HL mainnet loop uses cap_usd * MAX_COIN.
 RAIL_OWNER_ARMING_GATES: Mapping[str, str] = MappingProxyType({
     LIVE_RAIL_HL_UNIVERSAL: (
-        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order hard cap) -> LIVE MAINNET FULL: "
-        "Owner sets APEX_HL_UNIVERSAL_LIVE_ARMED=1 + ARM MAINNET + exch_stops=true (zero testnet detours)."
+        "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT (Wave 51-1/53-1 fleet rail): "
+        "PAPER ($0) -> LIVE MAINNET fleet runtime micro-canary ($15-$50/order) -> LIVE MAINNET FULL requires "
+        "APEX_MAINNET_MODE=LIVE_MAINNET_CANARY|LIVE_MAINNET_FULL + APEX_UNIVERSAL_FLEET_MASTER_ARMED=1 + "
+        "APEX_HL_UNIVERSAL_LIVE_ARMED=1 (active wired HL mainnet loop separately uses owner ARM MAINNET receipt + cap_usd * MAX_COIN)."
     ),
     LIVE_RAIL_MEV_FLASHLOAN: (
-        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order gas/tip cap) -> LIVE MAINNET FULL: "
-        "Owner sets APEX_FLASHLOAN_MEV_LIVE_ARMED=1 + private WS RPC + verified 18-file MEV lock + gas float."
+        "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT (Wave 51-3/52-3 fleet rail): "
+        "PAPER ($0) -> LIVE MAINNET fleet runtime micro-canary ($15-$50/order) -> LIVE MAINNET FULL requires "
+        "APEX_MAINNET_MODE=LIVE_MAINNET_CANARY|LIVE_MAINNET_FULL + APEX_UNIVERSAL_FLEET_MASTER_ARMED=1 + "
+        "APEX_FLASHLOAN_MEV_LIVE_ARMED=1 + relay transport flag (APEX_EVM_PRIVATE_RELAY_LIVE_ARMED=1 / "
+        "APEX_SOLANA_JITO_LIVE_ARMED=1 / APEX_SUI_PTB_LIVE_ARMED=1); sealed mev_bot separately uses APEX_MEV_LIVE_ARMED=1."
     ),
     LIVE_RAIL_CEX_MULTI_VENUE: (
-        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order hard cap) -> LIVE MAINNET FULL: "
-        "Owner sets APEX_CEX_MULTI_VENUE_LIVE_ARMED=1 + withdrawals-disabled CEX API key + independent margin cap."
+        "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT (Wave 51-1/52-1 fleet rail): "
+        "PAPER ($0) -> LIVE MAINNET fleet runtime micro-canary ($15-$50/order) -> LIVE MAINNET FULL requires "
+        "APEX_MAINNET_MODE=LIVE_MAINNET_CANARY|LIVE_MAINNET_FULL + APEX_UNIVERSAL_FLEET_MASTER_ARMED=1 + "
+        "APEX_CEX_MULTI_VENUE_LIVE_ARMED=1 + withdrawals-disabled CEX API key."
     ),
     LIVE_RAIL_MT5_GOLD_FX: (
-        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order hard cap) -> LIVE MAINNET FULL: "
-        "Owner sets APEX_MT5_LIVE_ARMED=1 for authorized real-money IC Markets MT5 live execution (disarmed by default; zero testnet detours)."
+        "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT (Wave 51-2/52-2/53-2 fleet rail): "
+        "PAPER ($0) -> LIVE MAINNET fleet runtime micro-canary ($15-$50/order) -> LIVE MAINNET FULL requires "
+        "APEX_MAINNET_MODE=LIVE_MAINNET_CANARY|LIVE_MAINNET_FULL + APEX_UNIVERSAL_FLEET_MASTER_ARMED=1 + "
+        "APEX_MT5_LIVE_ARMED=1 + APEX_MT5_BRIDGE_ARMED=1 + require_real_account=True for authorized real-money IC Markets MT5 live execution."
     ),
     LIVE_RAIL_DERIBIT_OPTIONS: (
-        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order hard cap) -> LIVE MAINNET FULL: "
-        "Owner sets APEX_DERIBIT_LIVE_ARMED=1 + Deribit options margin approval + capped-wing tail limits."
+        "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT (Wave 51-2/52-2 fleet rail): "
+        "PAPER ($0) -> LIVE MAINNET fleet runtime micro-canary ($15-$50/order) -> LIVE MAINNET FULL requires "
+        "APEX_MAINNET_MODE=LIVE_MAINNET_CANARY|LIVE_MAINNET_FULL + APEX_UNIVERSAL_FLEET_MASTER_ARMED=1 + "
+        "APEX_DERIBIT_LIVE_ARMED=1 + APEX_DERIBIT_TRANSPORT_ARMED=1."
     ),
     LIVE_RAIL_PREDICTION_WEATHER: (
-        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order hard cap) -> LIVE MAINNET FULL: "
-        "Owner sets APEX_PREDICTION_LIVE_ARMED=1 + jurisdiction eligibility sign-off + Polygon USDC / Kalshi key."
+        "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT (Wave 51-2/52-2 fleet rail): "
+        "PAPER ($0) -> LIVE MAINNET fleet runtime micro-canary ($15-$50/order) -> LIVE MAINNET FULL requires "
+        "APEX_MAINNET_MODE=LIVE_MAINNET_CANARY|LIVE_MAINNET_FULL + APEX_UNIVERSAL_FLEET_MASTER_ARMED=1 + "
+        "APEX_PREDICTION_LIVE_ARMED=1 + APEX_POLYMARKET_TRANSPORT_ARMED=1 / APEX_KALSHI_TRANSPORT_ARMED=1."
     ),
     LIVE_RAIL_DEFI_CLMM_YIELD: (
-        "PAPER ($0 shadow dry-run) -> LIVE MAINNET MICRO-CANARY ($15-$50/order hard cap) -> LIVE MAINNET FULL: "
-        "Owner sets APEX_DEFI_CLMM_LIVE_ARMED=1 + audited pool whitelist + delta-hedge perp margin."
+        "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT (Wave 51-3/52-3 fleet rail): "
+        "PAPER ($0) -> LIVE MAINNET fleet runtime micro-canary ($15-$50/order) -> LIVE MAINNET FULL requires "
+        "APEX_MAINNET_MODE=LIVE_MAINNET_CANARY|LIVE_MAINNET_FULL + APEX_UNIVERSAL_FLEET_MASTER_ARMED=1 + "
+        "APEX_DEFI_CLMM_LIVE_ARMED=1 + relay transport flag (APEX_EVM_PRIVATE_RELAY_LIVE_ARMED=1 / "
+        "APEX_SOLANA_JITO_LIVE_ARMED=1 / APEX_SUI_PTB_LIVE_ARMED=1)."
     ),
 })
 
@@ -1048,225 +1070,30 @@ def build_live_rail_promotion_matrix_snapshot(
 
 
 def verify_live_rail_matrix_snapshot(snapshot: Mapping[str, Any]) -> bool:
-    """Fail-closed constant-time dual-seal (`snapshot_sha256 == content_sha256`) + invariant check."""
+    """Fail-closed constant-time dual-seal (`snapshot_sha256 == content_sha256`) + full semantic cross-check."""
     if not isinstance(snapshot, Mapping):
         return False
-    if snapshot.get("schema") != SCHEMA:
+    if find_viewer_safety_violations(snapshot):
         return False
-    if (
-        snapshot.get("paper_shadow_only") is not True
-        or snapshot.get("live_order_capable") is not False
-        or snapshot.get("execution_mode") != EXECUTION_MODE
-        or snapshot.get("arming_state") != ARMING_STATE_DISARMED
-        or snapshot.get("execution_modes") != list(EXECUTION_MODES)
-        or snapshot.get("testnet_retired") is not True
-        or snapshot.get("mt5_live_authorized") is not True
-        or snapshot.get("micro_canary_default_usd") != MICRO_CANARY_DEFAULT_USD
-        or snapshot.get("micro_canary_max_usd") != MICRO_CANARY_MAX_USD
-    ):
-        return False
-    if _has_raw_float(snapshot) or find_viewer_safety_violations(snapshot):
-        return False
-
-    snap_sha = snapshot.get("snapshot_sha256")
-    cont_sha = snapshot.get("content_sha256")
-    if (
-        not isinstance(snap_sha, str)
-        or not isinstance(cont_sha, str)
-        or not _HEX64_RE.fullmatch(snap_sha)
-        or not _HEX64_RE.fullmatch(cont_sha)
-        or not hmac.compare_digest(snap_sha, cont_sha)
-    ):
-        return False
-
-    unsigned = {k: v for k, v in snapshot.items() if k not in ("snapshot_sha256", "content_sha256")}
-    try:
-        expected = _sha256_canonical(unsigned)
-    except (TypeError, ValueError, LiveRailMatrixError):
-        return False
-    if not hmac.compare_digest(expected, snap_sha):
-        return False
-
-    # Semantic fail-closed guards (even against a maliciously re-signed document).
-    rails = snapshot.get("live_rails")
-    desks = snapshot.get("desks")
-    families = snapshot.get("families")
-    engines = snapshot.get("master_engines")
-    strategies = snapshot.get("strategies")
-    retired_block = snapshot.get("retired_permanently")
-    summary = snapshot.get("summary")
-    if not (
-        isinstance(rails, list)
-        and isinstance(desks, list)
-        and isinstance(families, list)
-        and isinstance(engines, list)
-        and isinstance(strategies, list)
-        and isinstance(retired_block, Mapping)
-        and isinstance(summary, Mapping)
-    ):
-        return False
-
-    if len(rails) != len(LIVE_RAIL_IDS):
-        return False
-    if [r.get("rail_id") for r in rails if isinstance(r, Mapping)] != list(LIVE_RAIL_IDS):
-        return False
-    for r in rails:
-        if not isinstance(r, Mapping):
-            return False
-        spec = LIVE_RAIL_BY_ID.get(str(r.get("rail_id") or ""))
-        if spec is None:
-            return False
-        if (
-            r.get("target_live_rail_module") != spec.module_path
-            or r.get("target_arming_env") != spec.arming_env
-            or r.get("default_arming_value") != "0"
-            or r.get("arming_state") != ARMING_STATE_DISARMED
-            or r.get("live_rail_status") != LIVE_RAIL_STATUS_BUILT_DISARMED
-        ):
-            return False
-
-    if len(desks) != len(DESK_IDS):
-        return False
-    if [d.get("desk_id") for d in desks if isinstance(d, Mapping)] != list(DESK_IDS):
-        return False
-    for d in desks:
-        if (
-            not isinstance(d, Mapping)
-            or d.get("active_missing_live_rail") != 0
-            or d.get("arming_state") != ARMING_STATE_DISARMED
-        ):
-            return False
-
-    companions = snapshot.get("router_only_companion_families")
-    if not isinstance(companions, list):
-        return False
-    for comp in companions:
-        if (
-            not isinstance(comp, Mapping)
-            or comp.get("target_live_rail_id") not in LIVE_RAIL_BY_ID
-            or comp.get("arming_state") != ARMING_STATE_DISARMED
-            or comp.get("live_order_capable") is not False
-        ):
-            return False
-
-    if len(families) != len(FAMILY_LIVE_RAIL_IDS):
-        return False
-    for f in families:
-        if not isinstance(f, Mapping):
-            return False
-        rid = f.get("target_live_rail_id")
-        if (
-            rid not in LIVE_RAIL_BY_ID
-            or f.get("target_live_rail_module") != LIVE_RAIL_BY_ID[rid].module_path
-            or f.get("target_arming_env") != LIVE_RAIL_BY_ID[rid].arming_env
-            or f.get("live_rail_status") != LIVE_RAIL_STATUS_BUILT_DISARMED
-            or f.get("quant_proof_gate") not in VALID_QUANT_PROOF_GATES
-            or f.get("arming_state") != ARMING_STATE_DISARMED
-            or f.get("live_order_capable") is not False
-        ):
-            return False
-
-    if len(engines) != len(MASTER_ENGINE_IDS):
-        return False
-    for e in engines:
-        if not isinstance(e, Mapping):
-            return False
-        rid = e.get("target_live_rail_id")
-        if (
-            rid not in LIVE_RAIL_BY_ID
-            or e.get("target_live_rail_module") != LIVE_RAIL_BY_ID[rid].module_path
-            or e.get("target_arming_env") != LIVE_RAIL_BY_ID[rid].arming_env
-            or e.get("live_rail_status") != LIVE_RAIL_STATUS_BUILT_DISARMED
-            or e.get("quant_proof_gate") not in VALID_QUANT_PROOF_GATES
-            or e.get("arming_state") != ARMING_STATE_DISARMED
-            or e.get("live_order_capable") is not False
-        ):
-            return False
-
-    for s in strategies:
-        if not isinstance(s, Mapping):
-            return False
-        if s.get("live_order_capable") is not False or s.get("arming_state") != ARMING_STATE_DISARMED:
-            return False
-        sid = str(s.get("strategy_id") or "")
-        ls = s.get("lifecycle_status")
-        lrs = s.get("live_rail_status")
-        qpg = s.get("quant_proof_gate")
-        if ls == STATUS_CLOSED or sid in CLOSED_STRATEGY_IDS:
-            if (
-                lrs != LIVE_RAIL_STATUS_RETIRED_PERMANENTLY
-                or qpg != QUANT_PROOF_RETIRED_FAILED
-                or s.get("target_live_rail_id") is not None
-                or s.get("target_live_rail_module") is not None
-                or s.get("target_arming_env") is not None
-            ):
-                return False
-        elif ls == STATUS_HELPER:
-            if (
-                lrs != LIVE_RAIL_STATUS_HELPER_ONLY
-                or qpg != QUANT_PROOF_HELPER_NA
-                or s.get("target_live_rail_id") is not None
-            ):
-                return False
-        elif s.get("is_active_strategy") is True:
-            rid = s.get("target_live_rail_id")
-            if (
-                rid not in LIVE_RAIL_BY_ID
-                or s.get("target_live_rail_module") != LIVE_RAIL_BY_ID[rid].module_path
-                or s.get("target_arming_env") != LIVE_RAIL_BY_ID[rid].arming_env
-                or lrs != LIVE_RAIL_STATUS_BUILT_DISARMED
-                or qpg not in (QUANT_PROOF_PROVEN_READY, QUANT_PROOF_COLLECTING)
-            ):
-                return False
-        else:
-            return False
-
-    if retired_block.get("resurrection_permitted") is not False or retired_block.get("mapped_to_live_rail_count") != 0:
-        return False
-    for bucket in ("universal_registry_retired", "estate_registry_retired"):
-        items = retired_block.get(bucket)
-        if not isinstance(items, list):
-            return False
-        for item in items:
-            if not isinstance(item, Mapping):
-                return False
-            if (
-                item.get("live_rail_status") != LIVE_RAIL_STATUS_RETIRED_PERMANENTLY
-                or item.get("quant_proof_gate") != QUANT_PROOF_RETIRED_FAILED
-                or item.get("target_live_rail_id") is not None
-                or item.get("target_live_rail_module") is not None
-                or item.get("target_arming_env") is not None
-                or item.get("arming_state") != ARMING_STATE_DISARMED
-                or item.get("live_order_capable") is not False
-            ):
-                return False
-
-    actual_active = sum(1 for s in strategies if s.get("is_active_strategy") is True)
-    actual_retired_u = len(retired_block["universal_registry_retired"])
-    actual_retired_e = len(retired_block["estate_registry_retired"])
-    if (
-        summary.get("total_modules_count") != len(strategies)
-        or summary.get("active_strategies_count") != actual_active
-        or summary.get("active_with_live_rail_count") != actual_active
-        or summary.get("active_missing_live_rail_count") != 0
-        or summary.get("families_total_count") != len(families)
-        or summary.get("families_with_live_rail_count") != len(families)
-        or summary.get("families_missing_live_rail_count") != 0
-        or summary.get("master_engines_total_count") != len(engines)
-        or summary.get("master_engines_with_live_rail_count") != len(engines)
-        or summary.get("master_engines_missing_live_rail_count") != 0
-        or summary.get("live_rails_total_count") != len(rails)
-        or summary.get("live_rails_disarmed_count") != len(rails)
-        or summary.get("retired_universal_modules_count") != actual_retired_u
-        or summary.get("retired_estate_registry_count") != actual_retired_e
-        or summary.get("retired_mapped_to_live_rail_count") != 0
-        or summary.get("all_rails_disarmed_by_default") is not True
-        or summary.get("zero_active_missing_live_rail") is not True
-        or summary.get("retired_never_resurrected") is not True
-    ):
-        return False
-
-    return True
+    family_gates = {
+        spec.family_id: (spec.target_live_rail_id, spec.quant_proof_gate, spec.sticky_bleeder_blocked)
+        for spec in FAMILY_LIVE_RAIL_SPECS
+    }
+    engine_gates = {
+        spec.engine_id: (spec.target_live_rail_id, spec.quant_proof_gate)
+        for spec in MASTER_ENGINE_LIVE_RAIL_SPECS
+    }
+    sticky_expected = tuple(spec.family_id for spec in FAMILY_LIVE_RAIL_SPECS if spec.sticky_bleeder_blocked)
+    return _verify_live_rail_matrix_core(
+        snapshot,
+        proven_ready_ids=PROVEN_READY_STRATEGY_IDS,
+        closed_ids=CLOSED_STRATEGY_IDS,
+        family_gates=family_gates,
+        family_ids_order=FAMILY_LIVE_RAIL_IDS,
+        engine_gates=engine_gates,
+        engine_ids_order=MASTER_ENGINE_IDS,
+        sticky_bleeders_expected=sticky_expected,
+    )
 
 
 def _assert_safe_output_path(out_path: Path) -> None:

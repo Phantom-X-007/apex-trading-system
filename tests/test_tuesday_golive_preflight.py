@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import pytest
 
+from apex import dr_drill_verifier as ddv
 from apex import tuesday_golive_preflight as tgp
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -97,9 +98,9 @@ def _build_full_go_repo(root: Path) -> Path:
         ]) + "\n",
     )
 
-    # --- Track 2: OMS switches (all 18 critical ON) + mainnet state + launcher + ARMED ---
+    # --- Track 2: OMS switches (signed 19/21 LAUNCH_POSTURE_ON) + mainnet state + launcher + DR drill + ARMED ---
     oms_lines = [
-        f"{name} = {'True' if name in tgp.CRITICAL_OMS_SWITCHES else 'False'}"
+        f"{name} = {'True' if name in tgp.LAUNCH_POSTURE_ON else 'False'}"
         for name in tgp.ALL_OMS_SWITCHES
     ]
     oms_lines.append("MID_MAX_AGE_S = 10.0")
@@ -178,7 +179,14 @@ def _build_full_go_repo(root: Path) -> Path:
             'if ($env:HL_MAINNET_AGENT_KEY -like "*YOUR_*") { Write-Host "Fill first."; exit 1 }',
         ]) + "\n",
     )
-    _write_json(mainnet / "ARMED", {"at": RECENT_ISO, "host": "apex-tokyo-01"})
+    _write_json(
+        root / "state" / "dr_drill.json",
+        ddv.build_dr_drill_snapshot(ddv.sample_fixtures(now_ms=BASE_NOW_MS), now_ms=BASE_NOW_MS),
+    )
+    _write_json(
+        mainnet / "ARMED",
+        {"at": RECENT_ISO, "host": "apex-tokyo-01", "mac": "a" * 64, "cap_usd": 5000},
+    )
     return root
 
 
@@ -239,8 +247,8 @@ def test_invalid_now_ms_rejected_fail_closed(tmp_path: Path, bad_now):
 
 def test_full_go_fixture_is_deterministic_and_verified(tmp_path: Path):
     root = _build_full_go_repo(tmp_path)
-    snap1 = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
-    snap2 = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    snap1 = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
+    snap2 = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert snap1 == snap2
     assert snap1["content_sha256"] == snap2["content_sha256"]
     assert snap1["overall_verdict"] == tgp.VERDICT_GO
@@ -261,7 +269,7 @@ def test_mev_launch_lock_crlf_normalization_matches(tmp_path: Path):
     sol_path = root / "contracts" / "ApexAtomicFlashExecutor.sol"
     crlf_bytes = sol_path.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8")
     sol_path.write_bytes(crlf_bytes)
-    t1 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    t1 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert t1["launch_lock"]["ok"] is True
     assert _gate_map(t1)["mev_launch_lock_integrity"]["category"] == tgp.CATEGORY_SYSTEM_OK
 
@@ -369,7 +377,7 @@ def test_mev_halt_flag_blocks_system(tmp_path: Path):
 def test_mev_keeper_status_missing_is_graceful_warn(tmp_path: Path):
     root = _build_full_go_repo(tmp_path)
     (root / "state" / "paper" / "mev_bot" / "keeper_status.json").unlink()
-    t1 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    t1 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert t1["keeper_status"]["status"] == "MISSING"
     gate = _gate_map(t1)["mev_keeper_status"]
     assert gate["category"] == tgp.CATEGORY_SYSTEM_OK
@@ -383,7 +391,7 @@ def test_mev_keeper_status_stale_is_warn_and_breaker_tripped_is_blocker(tmp_path
     kdoc = json.loads(kpath.read_text(encoding="utf-8"))
     kdoc["asOfUtc"] = STALE_3H_ISO
     _write_json(kpath, kdoc)
-    t1_stale = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    t1_stale = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert t1_stale["keeper_status"]["status"] == "STALE"
     assert _gate_map(t1_stale)["mev_keeper_status"]["severity"] == tgp.SEVERITY_WARN
     assert t1_stale["verdict"] == tgp.VERDICT_GO
@@ -391,7 +399,7 @@ def test_mev_keeper_status_stale_is_warn_and_breaker_tripped_is_blocker(tmp_path
     kdoc["asOfUtc"] = RECENT_ISO
     kdoc["breaker"] = {"tripped": True}
     _write_json(kpath, kdoc)
-    t1_trip = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    t1_trip = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert t1_trip["keeper_status"]["status"] == "BREAKER_TRIPPED"
     assert _gate_map(t1_trip)["mev_keeper_status"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
 
@@ -399,7 +407,7 @@ def test_mev_keeper_status_stale_is_warn_and_breaker_tripped_is_blocker(tmp_path
 def test_mev_keeper_status_corrupt_or_nan_fails_closed(tmp_path: Path):
     root = _build_full_go_repo(tmp_path)
     _write(root / "state" / "paper" / "mev_bot" / "keeper_status.json", '{"asOfUtc": "2026-11-27T02:35:00Z", "dailyGasHype": NaN}')
-    t1 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    t1 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert t1["keeper_status"]["status"] == "CORRUPT"
     assert _gate_map(t1)["mev_keeper_status"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
 
@@ -407,7 +415,7 @@ def test_mev_keeper_status_corrupt_or_nan_fails_closed(tmp_path: Path):
 def test_mev_env_missing_and_public_rpc_trigger_owner_action(tmp_path: Path):
     root = _build_full_go_repo(tmp_path)
     (root / "mev_bot" / ".env").unlink()
-    t1_missing = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    t1_missing = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert t1_missing["verdict"] == tgp.VERDICT_HOLD_OWNER_GATES
     assert t1_missing["env_checklist"]["env_exists"] is False
     assert t1_missing["env_checklist"]["private_rpc_configured"] is False
@@ -422,7 +430,7 @@ def test_mev_env_missing_and_public_rpc_trigger_owner_action(tmp_path: Path):
             "APEX_MEV_LIVE_ARMED=0",
         ]) + "\n",
     )
-    t1_pub = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    t1_pub = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert t1_pub["env_checklist"]["env_exists"] is True
     assert t1_pub["env_checklist"]["private_rpc_configured"] is False
     assert t1_pub["env_checklist"]["executor_address_configured"] is False
@@ -475,7 +483,7 @@ def test_secret_values_and_raw_addresses_never_leak_into_snapshot(tmp_path: Path
         ]) + "\n",
     )
 
-    snap = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    snap = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert snap["overall_verdict"] == tgp.VERDICT_GO
     assert tgp.verify_tuesday_golive_snapshot(snap) is True
 
@@ -545,7 +553,8 @@ def test_oms_switches_ast_all_critical_enabled_passes(tmp_path: Path):
     oms = t2["oms_switches"]
     assert len(oms["critical_enabled"]) == 18
     assert oms["critical_disabled"] == []
-    assert len(oms["optional_disabled"]) == 3
+    assert len(oms["optional_disabled"]) == 2
+    assert oms["launch_posture"]["matches"] is True
     assert _gate_map(t2)["mainnet_oms_switches"]["category"] == tgp.CATEGORY_SYSTEM_OK
 
 
@@ -720,32 +729,28 @@ def test_mainnet_dry_run_failures_block(tmp_path: Path, mutation: dict):
 
 
 def test_mainnet_testnet_soak_stale_refused_and_failed_orders_block(tmp_path: Path):
+    """Wave 57 Zero-Testnet policy: mainnet_testnet_soak is retired from blocking gates and stays informational."""
     root = _build_full_go_repo(tmp_path)
     tdir = root / "state" / "hl_core_exec" / "stack_combo" / "testnet"
 
-    # Stale > 2h
+    # Even with stale status, rejection error, or REFUSED flag, mainnet_testnet_soak never blocks under Zero-Testnet policy
     _write_json(tdir / "testnet_status.json", {"ran": STALE_3H_ISO, "status": "ok"})
-    assert _gate_map(tgp.evaluate_live_account_track(root, now_ms=BASE_NOW_MS))["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
+    t2_stale = tgp.evaluate_live_account_track(root, now_ms=BASE_NOW_MS)
+    assert "mainnet_testnet_soak" not in _gate_map(t2_stale)
+    assert t2_stale["testnet_soak"]["retired"] is True
+    assert t2_stale["testnet_soak"]["blocking"] is False
+    assert t2_stale["verdict"] == tgp.VERDICT_GO
 
-    # Thin-book error ignored -> stays OK
-    _write_json(tdir / "testnet_status.json", {"ran": RECENT_ISO, "status": "ok"})
-    _write(
-        tdir / "journal.jsonl",
-        json.dumps({"ran": RECENT_ISO, "failed": 1, "fills": [{"ok": False, "error": "could not immediately match"}]}) + "\n",
-    )
-    assert _gate_map(tgp.evaluate_live_account_track(root, now_ms=BASE_NOW_MS))["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_OK
-
-    # Real rejection error -> blocks
     _write(
         tdir / "journal.jsonl",
         json.dumps({"ran": RECENT_ISO, "failed": 1, "fills": [{"ok": False, "error": "invalid signature"}]}) + "\n",
     )
-    assert _gate_map(tgp.evaluate_live_account_track(root, now_ms=BASE_NOW_MS))["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
-
-    # REFUSED flag -> blocks
-    _write(tdir / "journal.jsonl", json.dumps({"ran": RECENT_ISO, "failed": 0, "fills": []}) + "\n")
     _write(tdir / "REFUSED", "mismatch\n")
-    assert _gate_map(tgp.evaluate_live_account_track(root, now_ms=BASE_NOW_MS))["mainnet_testnet_soak"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
+    t2_ref = tgp.evaluate_live_account_track(root, now_ms=BASE_NOW_MS)
+    assert "mainnet_testnet_soak" not in _gate_map(t2_ref)
+    assert t2_ref["testnet_soak"]["retired"] is True
+    assert t2_ref["testnet_soak"]["blocking"] is False
+    assert t2_ref["verdict"] == tgp.VERDICT_GO
 
 
 def test_mainnet_clock_stale_and_skew_block(tmp_path: Path):
@@ -805,12 +810,12 @@ def test_mainnet_armed_absent_triggers_owner_action(tmp_path: Path):
 def test_combined_verdicts_go_vs_hold_vs_blocked(tmp_path: Path):
     root = _build_full_go_repo(tmp_path)
     # GO
-    snap_go = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    snap_go = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert snap_go["overall_verdict"] == tgp.VERDICT_GO
 
     # HOLD_OWNER_GATES (remove ARMED only)
     (root / "state" / "mainnet" / "ARMED").unlink()
-    snap_hold = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    snap_hold = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert snap_hold["overall_verdict"] == tgp.VERDICT_HOLD_OWNER_GATES
     assert len(snap_hold["system_blockers"]) == 0
     assert len(snap_hold["owner_checklist"]) == 1
@@ -818,7 +823,7 @@ def test_combined_verdicts_go_vs_hold_vs_blocked(tmp_path: Path):
 
     # BLOCKED_SYSTEM_FAULTS overrides HOLD_OWNER_GATES
     _write(root / "state" / "mainnet" / "HALT", "paused\n")
-    snap_block = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    snap_block = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert snap_block["overall_verdict"] == tgp.VERDICT_BLOCKED_SYSTEM_FAULTS
     assert len(snap_block["system_blockers"]) >= 1
     assert len(snap_block["owner_checklist"]) == 1
@@ -827,7 +832,7 @@ def test_combined_verdicts_go_vs_hold_vs_blocked(tmp_path: Path):
 
 def test_snapshot_tamper_detection_catches_every_mutation(tmp_path: Path):
     root = _build_full_go_repo(tmp_path)
-    snap = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    snap = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert tgp.verify_tuesday_golive_snapshot(snap) is True
 
     # 1. Tamper verdict
@@ -912,8 +917,9 @@ def test_launch_posture_is_the_18_critical_plus_foreign_halt_reduce_and_drift_is
     assert missing["launch_posture"]["matches"] is False
 
 
-def test_cli_root_writes_atomic_verified_snapshot(tmp_path: Path, capsys):
+def test_cli_root_writes_atomic_verified_snapshot(tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch):
     root = _build_full_go_repo(tmp_path / "repo")
+    monkeypatch.setattr(tgp, "SEALED_EXECUTOR_BYTECODE_SHA256", SAMPLE_BYTECODE_SHA)
     out_file = tmp_path / "out" / "tuesday_golive.json"
     rc = tgp.main(["--root", str(root), "--out", str(out_file), "--now-ms", str(BASE_NOW_MS)])
     assert rc == 0
@@ -989,7 +995,7 @@ def test_mev_env_v22_rpc_urls_failover_overrides_single_url_without_leaking_secr
             "APEX_MEV_LIVE_ARMED=1",
         ]) + "\n",
     )
-    snap = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    snap = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert snap["overall_verdict"] == tgp.VERDICT_GO
     assert tgp.verify_tuesday_golive_snapshot(snap) is True
     env_chk = snap["track1_flashloan_mev"]["env_checklist"]
@@ -1038,7 +1044,7 @@ def test_mev_env_example_supports_both_v21_and_v22_cleanly(tmp_path: Path):
     # 1. Real v2.1 env.example from repo
     v21_example = (REPO_ROOT / "mev_bot" / "env.example").read_text(encoding="utf-8")
     _write(root / "mev_bot" / "env.example", v21_example)
-    t1_v21 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    t1_v21 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert t1_v21["env_example"]["ok"] is True
     assert t1_v21["env_example"]["ships_disarmed"] is True
     assert _gate_map(t1_v21)["mev_env_v22_guardrails"]["category"] == tgp.CATEGORY_SYSTEM_OK
@@ -1065,7 +1071,7 @@ def test_mev_env_example_supports_both_v21_and_v22_cleanly(tmp_path: Path):
         "APEX_LIQ_FULL_EVERY_MS=60000",
     ]) + "\n"
     _write(root / "mev_bot" / "env.example", v22_example)
-    t1_v22 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    t1_v22 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert t1_v22["env_example"]["ok"] is True
     assert t1_v22["env_example"]["version_profile"] == "v2.2"
     assert t1_v22["env_example"]["ships_disarmed"] is True
@@ -1182,7 +1188,7 @@ def test_tracks_breakdown_separates_monday_mev_from_tuesday_funded_and_preserves
     root = _build_full_go_repo(tmp_path)
     # Disarm Tuesday mainnet only -> Monday MEV stays GO, Tuesday funded is HOLD_OWNER_GATES
     (root / "state" / "mainnet" / "ARMED").unlink()
-    snap = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    snap = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert tgp.verify_tuesday_golive_snapshot(snap) is True
 
     # 100% of legacy top-level keys preserved
@@ -1262,8 +1268,8 @@ def test_mainnet_armed_honestly_flags_absent_empty_and_non_empty(tmp_path: Path)
     root = _build_full_go_repo(tmp_path)
     armed_file = root / "state" / "mainnet" / "ARMED"
 
-    # 1. Non-empty ARMED -> honestly flagged as present & non-empty
-    snap_armed = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    # 1. Valid JSON ARMED receipt -> honestly flagged as present, valid & non-empty
+    snap_armed = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert snap_armed["track2_funded_mainnet"]["flags"]["armed_present"] is True
     assert snap_armed["track2_funded_mainnet"]["flags"]["armed_non_empty"] is True
     assert snap_armed["tracks"]["tuesday_funded_hl_strategies"]["mainnet_armed_non_empty"] is True
@@ -1273,7 +1279,7 @@ def test_mainnet_armed_honestly_flags_absent_empty_and_non_empty(tmp_path: Path)
 
     # 2. Empty (0-byte or whitespace) ARMED -> fails closed as SYSTEM_BLOCKER
     _write(armed_file, "   \n")
-    snap_empty = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    snap_empty = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert snap_empty["track2_funded_mainnet"]["flags"]["armed_present"] is True
     assert snap_empty["track2_funded_mainnet"]["flags"]["armed_non_empty"] is False
     assert snap_empty["tracks"]["tuesday_funded_hl_strategies"]["mainnet_armed_non_empty"] is False
@@ -1283,7 +1289,7 @@ def test_mainnet_armed_honestly_flags_absent_empty_and_non_empty(tmp_path: Path)
 
     # 3. Absent ARMED -> OWNER_ACTION (ships disarmed)
     armed_file.unlink()
-    snap_absent = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    snap_absent = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS, expected_sealed_bytecode_sha256=SAMPLE_BYTECODE_SHA)
     assert snap_absent["track2_funded_mainnet"]["flags"]["armed_present"] is False
     assert snap_absent["track2_funded_mainnet"]["flags"]["armed_non_empty"] is False
     assert snap_absent["tracks"]["tuesday_funded_hl_strategies"]["mainnet_armed_non_empty"] is False

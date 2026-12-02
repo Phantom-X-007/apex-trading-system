@@ -116,8 +116,8 @@ def test_live_rail_promotion_matrix_enforces_paper_and_mainnet_only_policy():
     assert snap["micro_canary_max_usd"] == "50.00"
 
     s = snap["summary"]
-    assert s["active_strategies_count"] == 74
-    assert s["active_with_live_rail_count"] == 74
+    assert s["active_strategies_count"] == 73
+    assert s["active_with_live_rail_count"] == 73
     assert s["active_missing_live_rail_count"] == 0
     assert s["live_rails_total_count"] == 7
     assert s["live_rails_disarmed_count"] == 7
@@ -128,14 +128,15 @@ def test_live_rail_promotion_matrix_enforces_paper_and_mainnet_only_policy():
     # Zero testnet soak / MT5 DEMO_ONLY detours anywhere in rail arming gates or engine honesty notes
     for rail in snap["live_rails"]:
         gate = rail["owner_arming_gate"]
-        assert "PAPER" in gate and "LIVE MAINNET" in gate and "$15-$50" in gate, rail["rail_id"]
+        assert "BUILT" in gate and "NOT WIRED TO A LIVE ENTRY POINT" in gate, rail["rail_id"]
+        assert "APEX_MAINNET_MODE" in gate and "APEX_UNIVERSAL_FLEET_MASTER_ARMED=1" in gate, rail["rail_id"]
         assert "24h testnet soak" not in gate.lower(), gate
         assert "hl testnet" not in gate.lower(), gate
         assert "mt5 demo_only" not in gate.lower(), gate
         if rail["rail_id"] == RAILS.LIVE_RAIL_MT5_GOLD_FX:
             assert rail["display_venues"] == ["icmarkets_mt5"]
             assert rail["venue_display_label"] == "IC Markets MT5 (Live Real · Disarmed)"
-            assert "ic markets mt5" in gate.lower() and "live" in gate.lower()
+            assert "apex_mt5" in gate.lower()
 
     for eng in snap["master_engines"]:
         note_l = eng["honesty_note"].lower()
@@ -165,8 +166,8 @@ def test_universal_strategy_infra_adapter_wave53_metadata_and_74_rails():
     assert snap["micro_canary_max_usd"] == "50.00"
 
     summ = snap["summary"]
-    assert summ["active_strategy_count"] == 74
-    assert summ["active_with_live_rail_count"] == 74
+    assert summ["active_strategy_count"] == 73
+    assert summ["active_with_live_rail_count"] == 73
     assert summ["active_missing_live_rail_count"] == 0
     assert summ["all_rails_disarmed_by_default"] is True
 
@@ -220,18 +221,22 @@ def test_w50_truth_patches_unlocks_mt5_and_removes_testnet_readiness_requirement
 def test_cockpit_data_mainnet_execution_policy_viewer_safe_and_top7_winners():
     pol = CD.build_mainnet_execution_policy()
     assert pol["strict_paper_and_mainnet_only"] is True
-    assert pol["testnet_retired"] is True
-    assert pol["all_7_rails_mainnet_ready"] is True
+    assert pol["testnet_retired"] is False  # Wave 57: derived from snapshot, not hardcoded True
+    assert pol["all_7_rails_mainnet_ready"] is False  # Wave 57: unwired fleet rails are NOT live-wired
+    assert "NOT WIRED TO A LIVE ENTRY POINT" in pol["seven_rail_fleet_status"]
+    assert pol["hl_mainnet_per_coin_cap_rule"] == "cap_usd * MAX_COIN"
+    assert pol["micro_canary_scope"] == "UNWIRED_7_RAIL_FLEET_RUNTIME_ONLY"
     assert pol["mt5_live_authorized"] is True
     assert pol["micro_canary_default_usd"] == 25
     assert pol["micro_canary_max_usd"] == 50
     assert pol["all_rails_disarmed_by_default"] is True
-    assert pol["zero_testnet_detours"] is True
-    assert pol["all_16_pillars_mainnet_ready"] is True
-    assert pol["all_12_master_engines_mainnet_ready"] is True
+    assert pol["zero_testnet_detours"] is False
+    assert pol["all_16_pillars_mainnet_ready"] is False
+    assert pol["all_12_master_engines_mainnet_ready"] is False
     assert pol["mt5_display_venue"] == "icmarkets_mt5"
     assert pol["top_profit_wave35c_winners"] == list(TOP_7_WINNERS)
-    assert pol["top_profit_status"] == "TOP-PROFIT LIVE MAINNET READY (DISARMED · $15-$50 CANARY READY)"
+    assert "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT" in pol["top_profit_status"]
+    assert CD.build_mainnet_execution_policy({"testnet_retired": True})["testnet_retired"] is True
 
     # Embedded in explain_portfolio_plain_english() as well
     brief = CD.explain_portfolio_plain_english({"gross": 0.0, "net": 0.0})

@@ -162,10 +162,28 @@ def mark_other(folder: Path, mids: Dict[str, float]) -> Optional[dict]:
 
 
 def daily_closes(marks: List[dict], first_day: pd.Timestamp, base: float, now: pd.Timestamp) -> pd.DataFrame:
-    """One row per finished UTC day from first_day with a close (the last mark before its midnight, within MARK_MAX_LAG_H): net over the
-    previous close, which is `base` (the starting equity, flat) before the first; span is the days that move covers."""
-    m = sorted(((pd.Timestamp(x["at"]), float(x["equity"])) for x in marks if x.get("equity") is not None), key=lambda t: t[0])
-    rows, prev, prev_day = {}, float(base), first_day - pd.Timedelta(days=1)
+    """One row per finished UTC day from first_day with a close (the last finite positive mark before its midnight, within
+    MARK_MAX_LAG_H): net over the previous close, which is `base` (the starting equity, flat) before the first; span is the
+    days that move covers. Non-finite (NaN/Inf), non-positive, or unparseable-timestamp marks are quarantined before selection."""
+    base_val = _finite_positive(base)
+    if base_val is None:
+        raise ValueError(f"base equity must be finite and positive, got {base!r}")
+    clean_marks: List[tuple] = []
+    for x in marks or ():
+        if not isinstance(x, Mapping):
+            continue
+        eq = _finite_positive(x.get("equity"))
+        if eq is None:
+            continue
+        try:
+            t = pd.Timestamp(x.get("at"))
+        except (TypeError, ValueError):
+            continue
+        if pd.isna(t):
+            continue
+        clean_marks.append((t, eq))
+    m = sorted(clean_marks, key=lambda t: t[0])
+    rows, prev, prev_day = {}, base_val, first_day - pd.Timedelta(days=1)
     day = first_day
     while day + pd.Timedelta(days=1) <= now:
         end = day + pd.Timedelta(days=1)
@@ -208,19 +226,40 @@ def earliest_mark_equity(marks: List[dict]) -> Optional[float]:
     return best[1] if best else None
 
 
+def _legacy_start_base(start_rec: Mapping[str, Any]) -> Optional[float]:
+    """Read legacy base fields (`cap_usd`, `start_equity`, `base_equity`) persisted on pre-Wave-53 start records."""
+    if not isinstance(start_rec, Mapping):
+        return None
+    for key in ("cap_usd", "start_equity", "base_equity"):
+        val = _finite_positive(start_rec.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def _cap_drifted_from_first(first: float, cap: float) -> bool:
+    """Symmetric drift check so both cap increases and cap decreases beyond INITIAL_EQUITY_DRIFT preserve historical base."""
+    ratio = max(first / cap, cap / first)
+    return (ratio - 1.0) > INITIAL_EQUITY_DRIFT
+
+
 def resolve_initial_equity(marks: List[dict], start_rec: Mapping[str, Any], cfg_cap_usd: float) -> float:
     """Pure. The equity the record's first close is measured against:
       1. the start record's persisted `initial_equity` (finite, positive), written once on the first run;
-      2. else the earliest valid mark's equity when it differs from today's cap_usd by more than INITIAL_EQUITY_DRIFT
-         (the cap was changed after the book started: a raised cap must never rewrite the book's historical base);
-      3. else cap_usd (the venue starts at the cap)."""
+      2. else a legacy start record base (`cap_usd` / `start_equity` / `base_equity`) when present;
+      3. else the earliest valid mark's equity when it differs from today's cap_usd by more than INITIAL_EQUITY_DRIFT
+         (the cap was changed after the book started: a changed cap must never rewrite the book's historical base);
+      4. else cap_usd (the venue starts at the cap)."""
     if isinstance(start_rec, Mapping):
         persisted = _finite_positive(start_rec.get("initial_equity"))
         if persisted is not None:
             return persisted
+        legacy_base = _legacy_start_base(start_rec)
+        if legacy_base is not None:
+            return legacy_base
     cap = _finite_positive(cfg_cap_usd)
     first = earliest_mark_equity(marks)
-    if first is not None and (cap is None or abs(first / cap - 1.0) > INITIAL_EQUITY_DRIFT):
+    if first is not None and (cap is None or _cap_drifted_from_first(first, cap)):
         return first
     if cap is not None:
         return cap
@@ -231,9 +270,11 @@ def initial_equity_source(marks: List[dict], start_rec: Mapping[str, Any], cfg_c
     """Which branch of resolve_initial_equity applies (for the record and the repair report)."""
     if isinstance(start_rec, Mapping) and _finite_positive(start_rec.get("initial_equity")) is not None:
         return "persisted_start_record"
+    if isinstance(start_rec, Mapping) and _legacy_start_base(start_rec) is not None:
+        return "legacy_start_record_base"
     cap = _finite_positive(cfg_cap_usd)
     first = earliest_mark_equity(marks)
-    if first is not None and (cap is None or abs(first / cap - 1.0) > INITIAL_EQUITY_DRIFT):
+    if first is not None and (cap is None or _cap_drifted_from_first(first, cap)):
         return "earliest_mark_cap_changed_after_start"
     return "cfg_cap_usd"
 
