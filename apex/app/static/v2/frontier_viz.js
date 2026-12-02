@@ -4923,7 +4923,7 @@
 
   /* ------------------------------------------------------------------ Public Export */
   const ApexFrontier = Object.freeze({
-    version: "23.2.0",
+    version: "24.0.0",
     SLEEVE_DIRECTORY: SLEEVE_DIRECTORY,
     esc: esc,
     escapeHtml: esc,

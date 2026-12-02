@@ -786,24 +786,35 @@ def test_the_snapshot_without_state_has_an_empty_honest_ingestion_block():
 # 4. The V2 offline precache in sw.js
 # ===========================================================================================================================
 SW = STATIC / "sw.js"
-REQUIRED_V2 = ["admin_console.js", "alert_triage.js", "arsenal_viz.js", "chart.js", "cockpit_viz.js", "depth.js", "edition_studio.js", "frontier_os.css",
-               "frontier_viz.js", "intel_workbench.js", "live.css", "live.js", "predictions_viz.js", "pro_widgets.js", "sim_studio.js", "terminal.css",
-               "ticker_tape.js", "venue_hub.js", "war_room_viz.js", "wow_skin.css"]
+REQUIRED_V2 = ["admin_console.js", "alert_triage.js", "arsenal_viz.js", "atelier_gallery.js", "atelier_os.css", "chart.js", "cockpit_viz.js", "depth.js",
+               "edition_studio.js", "frontier_os.css", "frontier_viz.js", "intel_workbench.js", "live.css", "live.js", "predictions_viz.js", "pro_widgets.js",
+               "sim_studio.js", "terminal.css", "ticker_tape.js", "venue_hub.js", "war_room_viz.js", "wow_skin.css"]
+REQUIRED_ART = [
+    "/static/art/hero-command-obsidian.png",
+    "/static/art/card-top-profit-vault.png",
+    "/static/art/card-mev-flashloan-reactor.png",
+    "/static/art/card-global-venues-orbit.png",
+    "/static/art/card-gold-mt5-monolith.png",
+    "/static/art/card-neural-radar-terrain.png",
+]
 
 
 def sw_precache_list() -> list:
     text = SW.read_text(encoding="utf-8")
     block = re.search(r"const V2_PRECACHE = \[(.*?)\];", text, re.S).group(1)
-    return re.findall(r'"(/v2/[^"]+)"', block)
+    return re.findall(r'"(/(?:v2|static/art)/[^"]+)"', block)
 
 
 def test_the_shell_name_is_untouched_and_the_precache_is_exactly_the_twenty_v2_assets():
     text = SW.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v23-2";' in text
+    assert 'const SHELL = "apex-shell-v24-0";' in text
     listed = sw_precache_list()
-    assert sorted(listed) == sorted(f"/v2/{n}" for n in REQUIRED_V2) and len(listed) == len(set(listed)) == 20
+    expected_all = sorted([f"/v2/{n}" for n in REQUIRED_V2] + REQUIRED_ART)
+    assert sorted(listed) == expected_all and len(listed) == len(set(listed)) == len(REQUIRED_V2) + len(REQUIRED_ART)
     on_disk = {p.name for p in (STATIC / "v2").iterdir() if p.suffix in (".js", ".css")}
     assert on_disk - set(REQUIRED_V2) == {"app.js", "app.css"} and set(REQUIRED_V2) <= on_disk       # every other V2 script and style, and only those
+    art_on_disk = {f"/static/art/{p.name}" for p in (STATIC / "art").iterdir() if p.suffix == ".png"}
+    assert set(REQUIRED_ART) <= art_on_disk
     assert all("?" not in p and "/api/" not in p and not p.endswith("/") for p in listed)
     for stem in {Path(n).stem for n in REQUIRED_V2}:
         assert stem in text
@@ -828,7 +839,7 @@ let net = async () => new R("net");
 const fetched = [];
 const listeners = {};
 const ctx = { URL, Response: R, location: { origin: ORIGIN },
-  caches: { async open() { return cache; }, async keys() { return ["apex-shell-v23-2"]; }, async delete() { return true; } },
+  caches: { async open() { return cache; }, async keys() { return ["apex-shell-v24-0"]; }, async delete() { return true; } },
   fetch: async (req) => { fetched.push(typeof req === "string" ? req : req.url); return net(req); },
   self: { addEventListener(n, f) { listeners[n] = f; }, skipWaiting() { ctx.skipped = true; }, clients: { async claim() {}, async matchAll() { return []; } } },
   setTimeout, clearTimeout, Date, Promise };
@@ -848,8 +859,9 @@ def test_install_keeps_the_twenty_assets_under_plain_paths_only():
   console.log(JSON.stringify({ puts, fetched, skipped: ctx.skipped === true }));
 })();
 """)
-    expected = sorted(f"https://apex.example.ts.net/v2/{n}" for n in REQUIRED_V2)
-    assert sorted(out["puts"]) == expected and sorted(out["fetched"]) == sorted(f"/v2/{n}" for n in REQUIRED_V2) and out["skipped"] is True
+    all_paths = sorted([f"/v2/{n}" for n in REQUIRED_V2] + REQUIRED_ART)
+    expected = sorted(f"https://apex.example.ts.net{p}" for p in all_paths)
+    assert sorted(out["puts"]) == expected and sorted(out["fetched"]) == all_paths and out["skipped"] is True
     assert not any("?" in u or "/api/" in u or "/export/" in u for u in out["puts"] + out["fetched"])
 
 
@@ -869,7 +881,8 @@ def test_install_is_best_effort_and_keeps_nothing_it_should_not():
 })();
 """)
     skipped = {"/v2/chart.js", "/v2/depth.js", "/v2/live.js", "/v2/live.css", "/v2/terminal.css"}
-    assert set(out["kept"]) == {f"/v2/{n}" for n in REQUIRED_V2} - skipped and len(out["kept"]) == 15       # one failure never blocks the rest
+    all_paths = {f"/v2/{n}" for n in REQUIRED_V2} | set(REQUIRED_ART)
+    assert set(out["kept"]) == all_paths - skipped and len(out["kept"]) == len(all_paths) - len(skipped)       # one failure never blocks the rest
 
 
 def test_an_install_that_cannot_open_the_cache_still_activates():

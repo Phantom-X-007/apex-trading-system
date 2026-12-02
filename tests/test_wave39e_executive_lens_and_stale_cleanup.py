@@ -250,9 +250,9 @@ def test_node_check_and_static_csp_invariants(path: Path):
 
 
 def test_version_strings_untouched_by_this_wave():
-    # Wave 47's max-profit turn-on order owns the current lockstep version bump (v23.2.0); Wave 39-E itself moved no version string.
-    assert 'const VERSION = "23.2.0";' in IW_JS.read_text(encoding="utf-8")
-    assert 'version: "23.2.0"' in FV_JS.read_text(encoding="utf-8")
+    # Wave 47's max-profit turn-on order owns the current lockstep version bump (v24.0.0); Wave 39-E itself moved no version string.
+    assert 'const VERSION = "24.0.0";' in IW_JS.read_text(encoding="utf-8")
+    assert 'version: "24.0.0"' in FV_JS.read_text(encoding="utf-8")
 
 
 # ------------------------------------------------------------------------------------------ 2. home-deck lenses
@@ -864,7 +864,7 @@ process.stdout.write(JSON.stringify({
     lanes = ["Real-PC Local Data", "Offline Model Projection", "Zero-Cap Atomic Live-Ready"]
     assert out["exports"]["explainer"] == "function" and out["exports"]["drawer"] == "function"
     assert out["exports"]["lanes"] == lanes
-    assert out["version"] == "23.2.0"
+    assert out["version"] == "24.0.0"
 
     def one_line_contrast(html: str, panel: str, active: str) -> None:
         m = re.search(r'<div class="fos-explainer fv-explainer" data-fv-explainer="%s" data-fv-provenance-active="([^"]*)"' % panel, html)

@@ -63,22 +63,22 @@ CHANGED_FILES = (
 
 # ------------------------------------------------------------------------------------------ 1. versions, assets, syntax
 def test_v22_version_lockstep_across_every_shell_module():
-    assert V.VERSION == "23.2.0"
-    assert V.SHELL == "apex-shell-v23-2"
+    assert V.VERSION == "24.0.0"
+    assert V.SHELL == "apex-shell-v24-0"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "23.2.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "23.2.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert 'const VERSION = "23.2.0";' in (V2 / "edition_studio.js").read_text(encoding="utf-8")
-    assert 'const VERSION = "23.2.0";' in (V2 / "alert_triage.js").read_text(encoding="utf-8")
-    assert "v23.2.0" in (ROOT / "scripts" / "refresh_live_master_app.py").read_text(encoding="utf-8")
+    assert 'const VERSION = "24.0.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "24.0.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "24.0.0";' in (V2 / "edition_studio.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "24.0.0";' in (V2 / "alert_triage.js").read_text(encoding="utf-8")
+    assert "v24.0.0" in (ROOT / "scripts" / "refresh_live_master_app.py").read_text(encoding="utf-8")
 
 
 def test_index_html_loads_frontier_last_and_the_studio_before_app():
     html = INDEX.read_text(encoding="utf-8")
     css = re.findall(r'<link rel="stylesheet" href="([^"]+)"', html)
-    assert css == ["/v2/app.css", "/v2/live.css", "/v2/terminal.css", "/v2/wow_skin.css", "/v2/frontier_os.css"]
+    assert css == ["/v2/app.css", "/v2/live.css", "/v2/terminal.css", "/v2/wow_skin.css", "/v2/frontier_os.css", "/v2/atelier_os.css"]
     scripts = re.findall(r'<script[^>]*src="([^"]+)"', html)
-    assert scripts[-4:] == ["/v2/alert_triage.js", "/v2/edition_studio.js", "/v2/app.js", "/v2/live.js"]
+    assert scripts[-5:] == ["/v2/alert_triage.js", "/v2/edition_studio.js", "/v2/atelier_gallery.js", "/v2/app.js", "/v2/live.js"]
     for s in ("/v2/chart.js", "/v2/depth.js", "/v2/frontier_viz.js", "/v2/intel_workbench.js"):
         assert scripts.index(s) < scripts.index("/v2/alert_triage.js")
     assert "<script>" not in html
@@ -420,7 +420,7 @@ def _owner_prime(page, url: str, label: str) -> None:
     _go(page, url, "#/home/launch")
     page.wait_for_selector('[data-fos-command-hud="1"]', state="visible", timeout=15000)
     assert page.evaluate("() => document.body.dataset.edition") == "prime"
-    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v23.2.0")
+    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v24.0.0")
     assert page.locator('canvas.fos-scope-canvas[data-fos-scope="1"]').count() == 1
     page.evaluate("() => { window.__cv = document.querySelector('canvas[data-fos-scope]'); }")
     assert page.locator("#health-line").is_hidden(), "with the HUD mounted the health line keeps quiet"

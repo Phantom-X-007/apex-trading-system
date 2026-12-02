@@ -630,7 +630,7 @@ def test_python_and_js_sdk_typed_sse_streaming_and_header_auth_on_loopback() -> 
             ed = self.headers.get("X-APEX-Edition")
             seen_headers.append({"path": self.path, "edition": ed or "", "has_token": str(tok == expected_tok)})
             if self.path == "/api/ping":
-                body = json.dumps({"ok": True, "app": "apex-control-center", "version": "23.2.0"}).encode("utf-8")
+                body = json.dumps({"ok": True, "app": "apex-control-center", "version": "24.0.0"}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))

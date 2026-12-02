@@ -184,7 +184,7 @@ def test_constitutional_flags_schema_and_version() -> None:
     assert aud.LIVE_ORDER_CAPABLE is False
     assert aud.EXECUTION_MODE == "PAPER_SHADOW_ONLY"
     assert aud.SCHEMA == "apex.estate_verticals_gap_audit.v1"
-    assert aud.TARGET_CONTROL_CENTER_VERSION == "23.2.0"
+    assert aud.TARGET_CONTROL_CENTER_VERSION == "24.0.0"
     assert aud.ALL_COVERAGE_STATUSES == (
         "LIVE_CAPABLE_DISARMED", "COVERED_REAL_DATA_VERIFIED", "BUILT_BUT_UNDER_EXPLOITED",
         "PARTIAL_OFFLINE_ONLY", "MISSED_UNBUILT_OPPORTUNITY")
@@ -903,7 +903,7 @@ def test_cli_text_and_json(capsys: pytest.CaptureFixture[str], full_env: Dict[st
     assert aud.SCHEMA in out and "gap #1:" in out and "snapshot_sha256=" in out
     assert aud.main(["--json", "--now-ms", str(NOW_MS), "--data-dir", str(full_env["data"]), "--state-dir", str(full_env["state"])]) == 0
     snap = json.loads(capsys.readouterr().out)
-    assert snap["schema"] == aud.SCHEMA and snap["target_control_center_version"] == "23.2.0"
+    assert snap["schema"] == aud.SCHEMA and snap["target_control_center_version"] == "24.0.0"
     assert aud.verify_snapshot_integrity(snap) is True
     assert snap["data_lake"]["domains_present_count"] == 20
 
