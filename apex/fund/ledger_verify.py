@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import gzip
 import hashlib
 import json
@@ -47,10 +48,12 @@ import importlib.util
 import math
 import os
 import re
+import secrets
 import shutil
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -247,25 +250,64 @@ def same(stored, mine) -> bool:
     return stored == mine
 
 
+def _replace_retry(src: Path, dst: Path, tries: int = 40, wait_s: float = 0.05) -> None:
+    try:
+        from .. import fsutil as _fs
+    except ImportError:
+        _fs = None
+    if _fs is not None:
+        _fs.replace_retry(src, dst, tries=tries, wait_s=wait_s)
+        return
+    for i in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(wait_s * (1 + i // 10))
+
+
+def _write_whole(path: Path, data: bytes) -> None:
+    p = Path(path)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        _replace_retry(tmp, p)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def pin_genesis(folder: Path, hashes: List[str], entries: List[dict], write: bool = True) -> List[str]:
     """The ledger must start from the line 0 pinned in <folder>/genesis.json. With no pin yet, the first verify of a ledger whose line 0 is the
     registration writes it (write=False only reads). Returns the problems."""
     p = Path(folder) / GENESIS
     if not hashes:
         return []
-    if p.exists():
+    try:
+        present = p.exists() or p.is_symlink()
+    except OSError:
+        return [f"{GENESIS} is not readable, so the first line cannot be checked against its pin"]
+    if present:
         try:
             pin = json.loads(p.read_text(encoding="utf-8"))
-        except ValueError:
+            if not isinstance(pin, dict):
+                raise ValueError("not a JSON object")
+        except (OSError, ValueError):
             return [f"{GENESIS} is not readable, so the first line cannot be checked against its pin"]
         if pin.get("hash") != hashes[0]:
             return [f"line 0 is not the genesis pinned in {GENESIS} ({str(pin.get('hash'))[:16]}...): the chain was started again"]
         return []
     if write and entries and entries[0].get("kind") == "genesis":
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"hash": hashes[0], "t": entries[0].get("t"),
-                                   "pinned": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}, indent=1), encoding="utf-8")
-        os.replace(tmp, p)
+        payload = json.dumps({"hash": hashes[0], "t": entries[0].get("t"),
+                              "pinned": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}, indent=1).encode("utf-8")
+        _write_whole(p, payload)
     return []
 
 
@@ -343,10 +385,17 @@ def replay(folder: Path, pin: bool = True) -> dict:
     if entries[0].get("kind") != "genesis":
         problems.append("line 0 is not the registration")
     if pin:
+        genesis_path = Path(folder) / GENESIS
         try:
             problems += pin_genesis(folder, hashes, entries)
-        except OSError:                                       # a read-only copy with no pin: nothing to check against, and none can be written
-            pass
+        except OSError as exc:
+            try:
+                present = genesis_path.exists() or genesis_path.is_symlink()
+            except OSError:
+                present = True
+            read_only = isinstance(exc, PermissionError) or getattr(exc, "errno", None) in (errno.EROFS, errno.EACCES, errno.EPERM)
+            if present or not read_only:
+                problems.append(f"{GENESIS} could not be verified ({type(exc).__name__}): {exc}")
     reg = json.loads(json.dumps(entries[0].get("registry", {})))
     sources: Dict[str, dict] = {}
     books = {b: start_book(reg) for b in reg.get("books", {})}
@@ -441,8 +490,11 @@ def fills_problems(e: dict, sources: Dict[str, dict]) -> List[str]:
             out.append(f"line {seq} {name}: not a record")
             continue
         if "file" in rec:
-            if not all(isinstance(rec.get(k), int) for k in ("from", "to")) or not isinstance(rec.get("text"), str):
+            if not all(isinstance(rec.get(k), int) and not isinstance(rec.get(k), bool) for k in ("from", "to")) or not isinstance(rec.get("text"), str):
                 out.append(f"line {seq} {name}: a file record needs from, to and text")
+                continue
+            if not (0 <= rec["from"] <= rec["to"]):
+                out.append(f"line {seq} {name}: invalid byte range {rec['from']} to {rec['to']}")
                 continue
             try:
                 raw = _text(rec)
@@ -602,37 +654,102 @@ def held_problems(hashes: List[str], held: List[Tuple[int, str]]) -> List[str]:
 
 
 # ------------------------------------------------------------------------------------------------ RFC 3161 time-stamps
-def _tlv(b: bytes, i: int) -> Tuple[int, int, int]:
+_OID_SIGNED_DATA = bytes.fromhex("2a864886f70d010702")          # 1.2.840.113549.1.7.2 (id-signedData)
+_OID_TST_INFO = bytes.fromhex("2a864886f70d0109100104")         # 1.2.840.113549.1.9.16.1.4 (id-ct-TSTInfo)
+_OID_SHA256 = bytes.fromhex("608648016503040201")               # 2.16.840.1.101.3.4.2.1 (sha256)
+
+
+def _tlv(b: bytes, i: int, limit: Optional[int] = None) -> Tuple[int, int, int]:
     """(tag, start of content, end of content) of the DER element at i."""
+    end_lim = len(b) if limit is None else limit
+    if i + 2 > end_lim:
+        raise ValueError("truncated DER header")
     tag, n = b[i], b[i + 1]
     i += 2
     if n & 0x80:
         k = n & 0x7F
+        if k == 0 or i + k > end_lim:
+            raise ValueError("invalid DER length")
         n = int.from_bytes(b[i:i + k], "big")
         i += k
+    if i + n > end_lim:
+        raise ValueError("truncated DER value")
     return tag, i, i + n
 
 
 def tsa_time(token: bytes, digest: bytes) -> Optional[float]:
-    """The time a token gives for this sha256 digest, or None if it is not for this digest or was not granted. Its signature is openssl's to check."""
-    tag, s, _ = _tlv(token, 0)
+    """The time a token gives for this sha256 digest, or None if it is not for this digest or was not granted. Parses CMS
+    SignedData.encapContentInfo.eContent (id-ct-TSTInfo) structurally instead of scanning raw bytes. Its signature is openssl's to check."""
+    tag, s, e = _tlv(token, 0)
     if tag != 0x30:
         return None
-    _, ss, _ = _tlv(token, s)                               # PKIStatusInfo
-    st_tag, st_s, st_e = _tlv(token, ss)
-    if st_tag != 0x02 or int.from_bytes(token[st_s:st_e], "big") not in (0, 1):
+    pki_tag, pki_s, pki_e = _tlv(token, s, e)                   # PKIStatusInfo
+    if pki_tag != 0x30:
         return None
-    imprint = bytes.fromhex("0609608648016503040201")       # the sha256 algorithm identifier, just before the digest
-    at = token.find(b"\x04\x20" + digest)
-    if at < 0 or token.rfind(imprint, 0, at) < 0:
+    st_tag, st_s, st_e = _tlv(token, pki_s, pki_e)
+    if st_tag != 0x02 or int.from_bytes(token[st_s:st_e], "big") not in (0, 1) or pki_e >= e:
         return None
-    i = at + 2 + len(digest)
-    tag, s, e = _tlv(token, i)                              # serial number
-    tag, s, e = _tlv(token, e)                              # genTime
-    if tag != 0x18:
+    ci_tag, ci_s, ci_e = _tlv(token, pki_e, e)                  # ContentInfo
+    if ci_tag != 0x30:
         return None
-    g = token[s:e].decode("ascii").rstrip("Z")
-    whole, _, frac = g.partition(".")
+    ct_tag, ct_s, ct_e = _tlv(token, ci_s, ci_e)
+    if ct_tag != 0x06 or token[ct_s:ct_e] != _OID_SIGNED_DATA or ct_e >= ci_e:
+        return None
+    ex_tag, ex_s, ex_e = _tlv(token, ct_e, ci_e)                # [0] EXPLICIT SignedData
+    if ex_tag != 0xA0:
+        return None
+    sd_tag, sd_s, sd_e = _tlv(token, ex_s, ex_e)                # SignedData
+    if sd_tag != 0x30:
+        return None
+    ver_tag, _, pos = _tlv(token, sd_s, sd_e)                   # version
+    if ver_tag != 0x02:
+        return None
+    da_tag, _, pos = _tlv(token, pos, sd_e)                     # digestAlgorithms SET
+    if da_tag != 0x31:
+        return None
+    ec_tag, ec_s, ec_e = _tlv(token, pos, sd_e)                 # encapContentInfo
+    if ec_tag != 0x30:
+        return None
+    ect_tag, ect_s, ect_e = _tlv(token, ec_s, ec_e)             # eContentType = id-ct-TSTInfo
+    if ect_tag != 0x06 or token[ect_s:ect_e] != _OID_TST_INFO or ect_e >= ec_e:
+        return None
+    ec0_tag, ec0_s, ec0_e = _tlv(token, ect_e, ec_e)            # [0] EXPLICIT eContent
+    if ec0_tag != 0xA0 or ec0_e != ec_e:
+        return None
+    oct_tag, oct_s, oct_e = _tlv(token, ec0_s, ec0_e)           # OCTET STRING (DER TSTInfo)
+    if oct_tag != 0x04 or oct_e != ec0_e:
+        return None
+    tst_tag, pos, tst_e = _tlv(token, oct_s, oct_e)             # TSTInfo
+    if tst_tag != 0x30 or tst_e != oct_e:
+        return None
+    v_tag, _, pos = _tlv(token, pos, tst_e)                     # version
+    pol_tag, _, pos = _tlv(token, pos, tst_e)                   # policy OID
+    mi_tag, mi_s, mi_e = _tlv(token, pos, tst_e)                # messageImprint
+    if v_tag != 0x02 or pol_tag != 0x06 or mi_tag != 0x30:
+        return None
+    alg_tag, alg_s, alg_e = _tlv(token, mi_s, mi_e)             # hashAlgorithm
+    if alg_tag != 0x30:
+        return None
+    oid_tag, oid_s, oid_e = _tlv(token, alg_s, alg_e)
+    if oid_tag != 0x06 or token[oid_s:oid_e] != _OID_SHA256:
+        return None
+    if oid_e < alg_e:
+        par_tag, par_s, par_e = _tlv(token, oid_e, alg_e)
+        if par_tag != 0x05 or par_s != par_e or par_e != alg_e:
+            return None
+    hm_tag, hm_s, hm_e = _tlv(token, alg_e, mi_e)               # hashedMessage
+    if hm_tag != 0x04 or token[hm_s:hm_e] != digest or hm_e != mi_e:
+        return None
+    ser_tag, _, pos = _tlv(token, mi_e, tst_e)                  # serialNumber
+    gt_tag, gt_s, gt_e = _tlv(token, pos, tst_e)                # genTime
+    if ser_tag != 0x02 or gt_tag != 0x18:
+        return None
+    g = token[gt_s:gt_e].decode("ascii")
+    if not g.endswith("Z"):
+        return None
+    whole, dot, frac = g[:-1].partition(".")
+    if len(whole) != 14 or not whole.isdigit() or (dot and not frac.isdigit()):
+        return None
     t = dt.datetime.strptime(whole, "%Y%m%d%H%M%S").replace(tzinfo=dt.timezone.utc).timestamp()
     return t + (float("0." + frac) if frac else 0.0)
 
@@ -899,7 +1016,10 @@ def anchors(folder: Path, hashes: List[str], online: bool = False, get: Callable
     for seq, h in enumerate(hashes):
         digest, best, seen = bytes.fromhex(h), None, None
         for f in sorted(root.glob(f"{seq:06d}.*.tsr")):
-            t = tsa_time(f.read_bytes(), digest)
+            try:
+                t = tsa_time(f.read_bytes(), digest)
+            except (IndexError, ValueError):
+                t = None
             ok = tsa_signed(f, h, bundle) if t is not None else False
             if t is None or ok is False:
                 problems.append(f"{f.name}: not a valid time-stamp of line {seq}")

@@ -16,14 +16,23 @@ H = 3600_000
 
 def der(tag, body):
     n = len(body)
-    return bytes([tag]) + (bytes([n]) if n < 128 else bytes([0x81, n])) + body
+    if n < 128:
+        ln = bytes([n])
+    else:
+        nb = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        ln = bytes([0x80 | len(nb)]) + nb
+    return bytes([tag]) + ln + body
 
 
 def token(digest: bytes, when: pd.Timestamp) -> bytes:
-    """A granted RFC 3161 reply in the shape the services send, unsigned: the tests stub the signature check, which openssl does for real."""
+    """A granted RFC 3161 reply in the CMS SignedData/id-ct-TSTInfo shape the services send, unsigned: the tests stub the signature check, which openssl does for real."""
     alg = der(0x30, der(0x06, bytes.fromhex("608648016503040201")) + b"\x05\x00")
-    tst = der(0x30, der(0x02, b"\x01") + der(0x30, alg + der(0x04, digest)) + der(0x02, b"\x07") + der(0x18, when.strftime("%Y%m%d%H%M%SZ").encode()))
-    return der(0x30, der(0x30, der(0x02, b"\x00")) + tst)
+    policy = der(0x06, bytes.fromhex("2a030401"))
+    tst = der(0x30, der(0x02, b"\x01") + policy + der(0x30, alg + der(0x04, digest)) + der(0x02, b"\x07") + der(0x18, when.strftime("%Y%m%d%H%M%SZ").encode()))
+    encap = der(0x30, der(0x06, bytes.fromhex("2a864886f70d0109100104")) + der(0xA0, der(0x04, tst)))
+    signed_data = der(0x30, der(0x02, b"\x03") + der(0x31, alg) + encap + der(0x31, b""))
+    content_info = der(0x30, der(0x06, bytes.fromhex("2a864886f70d010702")) + der(0xA0, signed_data))
+    return der(0x30, der(0x30, der(0x02, b"\x00")) + content_info)
 
 
 class Outside:

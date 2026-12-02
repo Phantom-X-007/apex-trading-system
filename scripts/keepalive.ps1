@@ -97,8 +97,45 @@ if ($lines.Count -eq 3) {
     }
 }
 
+function Test-ManagedApexProcess($root, $python, $loopName, [int]$procId, $pidFile) {
+    # Verify PID still belongs to our managed APEX loop before Stop-Process:
+    # (1) singleton OS lock held, (2) python/pythonw process, (3) created before/at pidfile write,
+    # (4) CommandLine names the expected APEX module, and (5) CWD or CommandLine matches this checkout.
+    $expectedModules = @{ "stack_testnet" = "apex.live.stack_testnet"; "fast_watch" = "apex.live.fast_watch" }
+    $expectedMod = $expectedModules[$loopName]
+    if (-not $expectedMod -or $procId -le 0 -or -not (Test-Path -LiteralPath $pidFile)) { return $false }
+    if (-not (Test-Path (Join-Path $root "apex\singleton.py"))) { return $false }
+    $before = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { Push-Location $root; & $python -m apex.singleton held $loopName 2>$null | Out-Null; $lockCode = $LASTEXITCODE }
+    finally { Pop-Location; $ErrorActionPreference = $before }
+    if ($lockCode -ne 0) { return $false }
+    $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    if (-not $p -or $p.ProcessName -notmatch '^pythonw?$') { return $false }
+    try {
+        $pidWriteUtc = (Get-Item -LiteralPath $pidFile -ErrorAction Stop).LastWriteTimeUtc
+        if ($p.StartTime.ToUniversalTime() -gt $pidWriteUtc.AddSeconds(5)) { return $false }
+    } catch { return $false }
+    $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $procId" -ErrorAction SilentlyContinue
+    if (-not $cim -or -not $cim.CommandLine) { return $false }
+    $modPat = "(?<![^\s\\/])" + [regex]::Escape($expectedMod) + "(?!\S)"
+    if ($cim.CommandLine -notmatch $modPat) { return $false }
+    $normRoot = [IO.Path]::GetFullPath($root).TrimEnd('\')
+    $before = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $cwd = & $python -c "import psutil,sys; print(psutil.Process(int(sys.argv[1])).cwd())" $procId 2>$null
+        $cwdCode = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $before }
+    if ($cwdCode -eq 0 -and $cwd) {
+        if ([string]::Equals([IO.Path]::GetFullPath(([string]$cwd).Trim()).TrimEnd('\'), $normRoot, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    $rootPat = '(?<![^\s\x22\x27])' + [regex]::Escape($normRoot) + '(?=[\\/\s\x22\x27]|$)'
+    return [bool]($cim.CommandLine.Replace('/', '\') -match $rootPat)
+}
+
 # A restart the owner asked for: state\testnet\RESTART makes this run stop the testnet copy and the fast watch
-# (the PIDs their locks name, only if they are python) so they start again below on the current code, runner.txt and gear.txt. The loops run in the task's
+# (the PIDs their locks name, only after verifying lock, creation time, module and checkout path) so they start again below on the current code, runner.txt and gear.txt. The loops run in the task's
 # own session, where an ordinary window cannot stop them (2026-11-15). Never while a pass holds the runners' state lock, so no order
 # is cut off mid-cycle; the flag then waits for the next run.
 $restartFlag = Join-Path $root "state\testnet\RESTART"
@@ -122,8 +159,7 @@ if (Test-Path $restartFlag) {
             if (-not (Test-Path $pidFile)) { continue }
             $procId = 0
             if (-not [int]::TryParse((Get-Content $pidFile -Raw).Trim(), [ref]$procId)) { continue }
-            $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
-            if ($p -and $p.ProcessName -match '^pythonw?$') {
+            if (Test-ManagedApexProcess $root $python $n $procId $pidFile) {
                 # Looked at again just before each stop: a pass may have taken the lock since the look above (review, 2026-11-18).
                 if (Test-Path $stateLock) {
                     $deferred = $true
@@ -132,6 +168,8 @@ if (Test-Path $restartFlag) {
                 }
                 Stop-Process -Id $procId -Force
                 Note "stopped $n PID $procId on the owner's restart request"
+            } elseif (Get-Process -Id $procId -ErrorAction SilentlyContinue) {
+                Note "restart skipped $n PID ${procId}: process failed managed APEX identity check"
             }
         }
         if (-not $deferred) {

@@ -29,7 +29,9 @@ import hashlib
 import json
 import math
 import os
+import secrets
 import sys
+import threading
 import urllib.request
 from decimal import Decimal, Inexact, localcontext
 from pathlib import Path
@@ -37,6 +39,7 @@ from typing import Callable, Dict, List, Optional
 
 import pandas as pd
 
+from .. import fsutil
 from . import ledger_verify as lv
 
 ROOT = Path("state/ledger")
@@ -214,12 +217,20 @@ def last_line(folder: Path, recover: bool = False) -> Optional[bytes]:
 def write_whole(path: Path, data: bytes) -> None:
     """A blob or anchor appears whole or not at all: archive() skips a blob that exists, so a half-written one would stay and fail the checks
     if the ledger step were killed mid-write."""
-    tmp = Path(str(path) + ".part")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    p = Path(path)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        fsutil.replace_retry(tmp, p)
+        fsutil._fsync_dir(p.parent)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def append(folder: Path, entry: dict) -> bytes:
@@ -297,9 +308,7 @@ def upgrade(folder: Path, hashes: Dict[int, str], now_s: float, send: Callable =
         new = proof[:a["start"]] + more + proof[a["end"]:]
         if proof[a["start"] - 1:a["start"]] == b"\xff" or not any(x["kind"] == lv.OTS_BITCOIN for x in lv.ots_attestations(new, digest)):
             continue                                           # only a promise that ends its branch is replaced, and only by a Bitcoin proof
-        tmp = f.with_suffix(".tmp")
-        tmp.write_bytes(new)
-        tmp.replace(f)
+        write_whole(f, new)
         done += 1
     return done
 
