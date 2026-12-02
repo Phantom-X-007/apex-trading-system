@@ -14,7 +14,7 @@
    Never kept (2026-11-18 review, hardened 2026-11-22 M-02): /reports/ pages, tokenized (?t=) navigations, and authenticated HTML carrying
    <meta name="apex-token"> are never stored in Cache Storage (offline: the "can't reach the PC" page). A 401 or 403 from the PC (a link
    that was revoked) deletes any kept entry ignoring query parameters so no ?t= variant survives. */
-const SHELL = "apex-shell-v26-0";
+const SHELL = "apex-shell-v26-1";
 const PAGE_WAIT_MS = 6000;               // a PC that has not answered by then is treated as unreachable for this open
 const PAGE_WAIT_UPDATED_MS = 30000;      // ... unless the app was just updated: then the PC's page is worth the wait
 const UPDATE_WINDOW_MS = 10 * 60 * 1000;
@@ -41,11 +41,17 @@ const V2_PRECACHE = [
   "/static/art/art-glass-caustics-card.png", "/static/art/art-venue-liquidity-mesh.png", "/static/art/art-capital-custody-monolith.png",
   "/static/art/art-alpha-basis-prism.png", "/static/art/art-mev-quantum-core.png", "/static/art/art-risk-aegis-chamber.png",
 ];
+const INTERNAL_ART_RX = /^\/static\/art\//;
+const STATIC_ASSET_RX = /(?:\.(?:css|js|png|jpe?g|webp|svg|woff2|ico)|\/manifest\.json)$/i;
+const V2_TERMINAL_PRECACHE = V2_PRECACHE.filter((p) => !INTERNAL_ART_RX.test(p));
+let swEdition = /(?:^|[?&])edition=terminal(?:&|$)/i.test(String((typeof location !== "undefined" && location && (location.search || location.href)) || "")) ? "terminal" : "full";
+const isTerminalSw = () => swEdition === "terminal";
 const precacheable = (p) => typeof p === "string" && (/^\/v2\/[a-z0-9_]+\.(js|css)$/.test(p) || /^\/static\/art\/[a-z0-9-]+\.png$/.test(p));       // a plain static path: no query, no /api/
 async function precacheShell() {
   try {
     const cache = await caches.open(SHELL);
-    await Promise.all(V2_PRECACHE.filter(precacheable).map(async (p) => {
+    const list = (isTerminalSw() ? V2_TERMINAL_PRECACHE : V2_PRECACHE).filter(precacheable);
+    await Promise.all(list.map(async (p) => {
       try {
         const res = await fetch(p);
         if (res && res.ok && !res.redirected && res.type === "basic") await cache.put(p, res.clone());
@@ -53,6 +59,38 @@ async function precacheShell() {
     }));
   } catch (e) { }
 }
+async function purgeInternalArtCache() {
+  try {
+    const cache = await caches.open(SHELL);
+    if (typeof cache.keys !== "function") return;
+    for (const k of await cache.keys()) {
+      const ku = new URL(typeof k === "string" ? k : k.url);
+      if (INTERNAL_ART_RX.test(ku.pathname)) await cache.delete(k);
+    }
+  } catch (e) { }
+}
+function headerVal(req, name) {
+  try {
+    const h = req && req.headers;
+    if (!h) return "";
+    const lo = name.toLowerCase();
+    if (typeof h.get === "function") return String(h.get(name) || h.get(lo) || "");
+    if (typeof h === "object") {
+      for (const k of Object.keys(h)) if (String(k).toLowerCase() === lo) return String(h[k] || "");
+    }
+  } catch (e) { }
+  return "";
+}
+const hasAuthHeader = (req) => Boolean(headerVal(req, "X-APEX-Token") || headerVal(req, "Authorization"));
+const isTerminalRequest = (req) => isTerminalSw() || headerVal(req, "X-APEX-Edition").trim().toLowerCase() === "terminal";
+const isHtmlResponse = (res) => {
+  try {
+    const h = res && res.headers;
+    if (!h) return false;
+    const ct = typeof h.get === "function" ? String(h.get("content-type") || "") : String(h["content-type"] || h["Content-Type"] || "");
+    return /text\/html/i.test(ct);
+  } catch (e) { return false; }
+};
 
 const bodyOf = async (r) => { try { if (!r) return null; const c = typeof r.clone === "function" ? r.clone() : r; return typeof c.text === "function" ? await c.text() : (typeof c.body === "string" ? c.body : null); } catch (e) { return null; } };
 const hasAuthTokenMeta = (html) => typeof html === "string" && /<meta\b[^>]*\bname\s*=\s*["']?apex-token["']?/i.test(html);
@@ -89,9 +127,21 @@ async function tellPages(id) {
   try { for (const c of await self.clients.matchAll({ type: "window" })) c.postMessage({ type: "apex-page-updated", id }); } catch (e) { }
 }
 
+self.addEventListener("message", (e) => {
+  const d = e && e.data;
+  if (!d || d.type !== "apex-edition") return;
+  const next = String(d.edition || "").toLowerCase() === "terminal" ? "terminal" : "full";
+  swEdition = next;
+  if (next === "terminal") {
+    const p = purgeInternalArtCache();
+    if (e && typeof e.waitUntil === "function") e.waitUntil(p);
+  }
+});
+
 self.addEventListener("fetch", (e) => {
   const req = e.request;
   if (req.method !== "GET") return;
+  if (hasAuthHeader(req)) return;                                  // Wave 57: bypass SW cache completely for authenticated requests
   const url = new URL(req.url);
   if (url.origin !== location.origin || url.pathname.startsWith("/api/") || url.pathname.startsWith("/export/") || url.pathname === "/track_record.html") return;   // the investor pack: always the PC's newest
   if (url.pathname.startsWith("/reports/")) {                    // never kept; a refusal also clears any old copy of it
@@ -129,14 +179,17 @@ self.addEventListener("fetch", (e) => {
     })());
     return;
   }
-  if (url.pathname.startsWith("/static/") || url.pathname.startsWith("/v2/")) {
+  if ((url.pathname.startsWith("/static/") || url.pathname.startsWith("/v2/")) && STATIC_ASSET_RX.test(url.pathname)) {
+    const termReq = isTerminalRequest(req);
+    if (termReq && INTERNAL_ART_RX.test(url.pathname)) return;     // Wave 57: TERMINAL never reads or caches internal PRIME/MM artworks
     const code = (/^\/static\/app\.(js|css)$/.test(url.pathname) || /^\/v2\/(app|live|chart|depth|terminal|wow_skin|ticker_tape|pro_widgets|cockpit_viz|sim_studio|war_room_viz|admin_console|arsenal_viz|atelier_gallery|atelier_os|venue_hub|predictions_viz|frontier_viz|intel_workbench|alert_triage|edition_studio|frontier_os)\.(js|css)$/.test(url.pathname)) && !url.searchParams.has("v");
+    const allowList = termReq ? V2_TERMINAL_PRECACHE : V2_PRECACHE;
     e.respondWith((async () => {
       const cache = await caches.open(SHELL);
       if (code) {                                                  // the app's own code at an address that can change: the PC first
         try {
           const res = await fetch(req);
-          if (res.ok) cache.put(req, res.clone());
+          if (res.ok && !res.redirected && res.type === "basic" && !isHtmlResponse(res)) cache.put(req, res.clone());
           else if (res.status === 401 || res.status === 403) await forget(req);
           return res;
         } catch (err) {
@@ -149,11 +202,11 @@ self.addEventListener("fetch", (e) => {
       if (kept) return kept;
       let res;
       try { res = await fetch(req); } catch (err) {
-        const pre = V2_PRECACHE.includes(url.pathname) ? await cache.match(url.origin + url.pathname) : null;   // offline: the install-time copy of the same file
+        const pre = allowList.includes(url.pathname) ? await cache.match(url.origin + url.pathname) : null;   // offline: the install-time copy of the same file
         if (pre) return pre;
         throw err;
       }
-      if (res.ok) Promise.resolve(cache.put(req, res.clone())).then(() => pruneOlderVersions(cache, req)).catch(() => {});
+      if (res.ok && !res.redirected && res.type === "basic" && !isHtmlResponse(res)) Promise.resolve(cache.put(req, res.clone())).then(() => pruneOlderVersions(cache, req)).catch(() => {});
       else if (res.status === 401 || res.status === 403) await forget(req);
       return res;
     })());

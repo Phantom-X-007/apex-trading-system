@@ -89,19 +89,21 @@ def _strip_comments(css: str) -> str:
 
 # ------------------------------------------------------------------------------------------ 1. Lockstep, 30 artworks, served
 def test_lockstep_v26_0_0_and_all_30_artworks_precached():
-    assert V.VERSION == "26.0.0"
-    assert V.SHELL == "apex-shell-v26-0" and V.SHELL != "apex-shell-v26-0-0"
+    assert V.VERSION == "26.1.0"
+    assert V.SHELL == "apex-shell-v26-1" and V.SHELL != "apex-shell-v26-1-0"
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v26-0";' in sw and "apex-shell-v25-0" not in sw
+    assert 'const SHELL = "apex-shell-v26-1";' in sw and "apex-shell-v25-0" not in sw
     block = re.search(r"const V2_PRECACHE = \[(.*?)\];", sw, re.S).group(1)
     listed = re.findall(r'"/static/art/([a-z0-9-]+\.png)"', block)
     on_disk = sorted(p.name for p in ART_DIR.glob("*.png"))
     assert sorted(listed) == sorted(ALL_ART) == on_disk and len(listed) == len(set(listed)) == 30
-    for name in ("atelier_gallery.js", "intel_workbench.js", "edition_studio.js", "alert_triage.js"):
+    for name in ("atelier_gallery.js", "intel_workbench.js"):
+        assert 'const VERSION = "26.1.0";' in (V2 / name).read_text(encoding="utf-8"), name
+    for name in ("edition_studio.js", "alert_triage.js"):
         assert 'const VERSION = "26.0.0";' in (V2 / name).read_text(encoding="utf-8"), name
-    assert 'version: "26.0.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    for css in ("frontier_os.css", "atelier_os.css"):
-        assert "v26.0.0" in (V2 / css).read_text(encoding="utf-8").splitlines()[0], css
+    assert 'version: "26.1.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v26.0.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert "v26.1.0" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
     assert D.FRONTIER_ENGINES_V22_1_VERSION == EVGA.TARGET_CONTROL_CENTER_VERSION == RLM.CONTROL_CENTER_VERSION == "26.0.0"
 
 
@@ -130,7 +132,7 @@ def test_the_12_new_artworks_are_valid_pngs_and_all_30_are_served_http_200_image
         for asset, ct in (("/v2/atelier_os.css", "text/css"), ("/v2/atelier_gallery.js", "javascript")):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}{asset}", timeout=5) as resp:
                 assert resp.status == 200 and ct in (resp.headers.get("Content-Type") or "").lower()
-                assert "26.0.0" in resp.read().decode("utf-8")
+                assert "26.1.0" in resp.read().decode("utf-8")
     finally:
         srv.shutdown()
         srv.server_close()
@@ -224,7 +226,10 @@ out.armed.home = A.renderStageHtml("home", {}, armed);
 out.compact = { trading: A.renderStageHtml("trading", {}, { ...prime, compact: true }), capital: A.renderStageHtml("capital", {}, { ...prime, compact: true }) };
 out.capitalLive = A.renderStageHtml("capital", {}, { ...prime, live: { capital: { venues: 14, venuesOk: 11 } } });
 out.capitalNaN = A.renderStageHtml("capital", {}, { ...prime, live: { capital: { venues: NaN, venuesOk: Infinity } } });
-out.riskHalt = A.renderStageHtml("risk", {}, { ...prime, live: { risk: { halt: true } } });
+out.riskHalt = A.renderStageHtml("risk", {}, { ...prime, live: { risk: { statusKnown: true, halt: true } } });
+out.riskReady = A.renderStageHtml("risk", {}, { ...prime, live: { risk: { statusKnown: true, halt: false, flatten: false } } });
+out.riskErr = A.renderStageHtml("risk", {}, { ...prime, live: { risk: { statusKnown: false, statusErr: "HTTP 503", halt: null } } });
+out.homeLive = A.renderStageHtml("home", { fleet_bots_count: 11, fleet_bots_total: 11 }, prime);
 out.hostile = A.renderEquityCardHtml({ ok: true, label: hostile, src: hostile, equity: 10, pnl: 1, curve: [] }, prime);
 out.equityEmpty = A.renderEquityCardHtml({ ok: false, badge: "Live mainnet" }, prime);
 out.decksTerm = [A.renderTradingDeckHtml, A.renderCapitalDeckHtml, A.renderRiskDeckHtml].map((f) => typeof f);
@@ -238,7 +243,7 @@ def test_node_vm_env_map_terminal_firewall_docks_decks_and_viewer_safety():
     r = subprocess.run([NODE, "-e", _HARNESS, str(V2 / "atelier_gallery.js")], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert r.returncode == 0, r.stderr
     o = json.loads(r.stdout)
-    assert o["version"] == "26.0.0"
+    assert o["version"] == "26.1.0"
     assert sorted(a.rsplit("/", 1)[1] for a in o["art"]) == sorted(ALL_ART) and len(o["art"]) == len(set(o["art"])) == 30
     assert {k: v.rsplit("/", 1)[1] for k, v in o["envs"].items()} == ENVS
 
@@ -268,7 +273,8 @@ def test_node_vm_env_map_terminal_firewall_docks_decks_and_viewer_safety():
     assert 'data-w56-glass="equity"' in home and 'class="at-spark at-spark-well"' in home and 'data-w56-lens="1"' in home
     assert re.search(r'data-w54-bento-card="mev_reactor"[^>]*>\s*<img class="at-art-card-img" src="/static/art/art-mev-quantum-core\.png"', home)
     assert re.search(r'data-w54-bento-card="gold_mt5"[^>]*>\s*<img class="at-art-card-img" src="/static/art/art-capital-custody-monolith\.png"', home)
-    assert '<span class="at-dock-pill is-lead">11 Rust bots</span>' in home
+    assert '<span class="at-dock-pill is-lead">Rust telemetry —</span>' in home
+    assert '<span class="at-dock-pill is-lead">11 Rust bots</span>' in o["homeLive"]
 
     strat = o["prime"]["strategies"]
     assert re.search(r'data-w55-strategy-card="basis_carry"[^>]*>\s*<img class="at-art-card-img" src="/static/art/art-alpha-basis-prism\.png"', strat)
@@ -289,7 +295,10 @@ def test_node_vm_env_map_terminal_firewall_docks_decks_and_viewer_safety():
     assert "NaN" not in o["capitalNaN"] and "Infinity" not in o["capitalNaN"] and "Connectivity check pending" in o["capitalNaN"]
     risk = o["prime"]["risk"]
     assert risk.count('data-w56-deck="risk"') == 1 and risk.index('data-w55-gauges="risk"') < risk.index('data-w56-deck="risk"')
-    assert 'data-w56-deck-card="aegis_breakers"' in risk and 'data-w56-deck-card="war_room"' in risk and "Breakers ready" in risk
+    assert 'data-w56-deck-card="aegis_breakers"' in risk and 'data-w56-deck-card="war_room"' in risk
+    assert "Breakers unverified" in risk and "Breakers ready" not in risk
+    assert "Breakers ready" in o["riskReady"]
+    assert "Breakers unavailable" in o["riskErr"] and "Breakers ready" not in o["riskErr"]
     assert "Breaker in force" in o["riskHalt"]
     assert "data-w56-deck" not in o["compact"]["trading"] and "data-w56-deck" not in o["compact"]["capital"]
     assert 'data-w56-dock="1"' in o["prime"]["golive"] and o["prime"]["golive"].count('class="at-rail-chip"') == 7
@@ -356,7 +365,7 @@ def test_playwright_wave56_environments_glass_decks_matrix(tmp_path: Path):
                     stub.role = "owner"
                     ctx, page, errors = _ctx(browser, vp, "localStorage.setItem('apex2.edition', JSON.stringify('prime'));" + CSP_RECORDER)
                     _go(page, stub.url, "#/home")
-                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.0.0')", timeout=20000)
+                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.1.0')", timeout=20000)
                     seen: set[str] = set()
                     for name, route_hash, key, env in ROUTES:
                         if route_hash != "#/home":

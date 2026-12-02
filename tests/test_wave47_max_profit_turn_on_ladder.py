@@ -279,7 +279,8 @@ def test_the_card_is_first_on_the_alpha_engines_tab_escaped_and_owner_only():
     js = APP_JS.read_text(encoding="utf-8")
     body = js[js.index("function turnOnLadderHtml()"):js.index("function stacksHtml()")]
     assert 'if (VIEWER || isLicensed()) return "";' in body and "live_launch_hub" in body and "max_profit_turn_on_ladder" in body
-    assert "${ladder}${organizer}" in js[js.index("function stacksHtml()"):] and js.count("${ladder}${organizer}") == 2
+    stacks_body = js[js.index("function stacksHtml()"):]
+    assert "${ladder}${w51}${organizer}" in stacks_body and stacks_body.count("return `${ladder}${w51}${organizer}") == 2
     for field in ("r.name", "r.venue", "r.capital_note", "r.next_step", "st.title", "st.unlock_rule", "u.to_finish", "L.owner_rule"):
         assert f"esc({field}" in body, field                       # every dynamic field goes through esc() (CSP 'self', no injection)
     assert "innerHTML" not in body and "eval(" not in body

@@ -73,18 +73,19 @@ def _real_failures(errors: Any) -> list[str]:
     return [f for f in errors.failed_requests if not ("/api/stream" in f and "ERR_ABORTED" in f)]
 
 
-# ------------------------------------------------------------------------------------------ 1. Lockstep v26.0.0 & SHELL
+# ------------------------------------------------------------------------------------------ 1. Lockstep v26.1.0 & SHELL
 def test_lockstep_v23_2_0_and_canonical_shell_apex_shell_v23_2():
-    assert V.VERSION == "26.0.0"
-    assert V.SHELL == "apex-shell-v26-0"
-    assert V.SHELL != "apex-shell-v26-0-0"
+    assert V.VERSION == "26.1.0"
+    assert V.SHELL == "apex-shell-v26-1"
+    assert V.SHELL != "apex-shell-v26-1-0"
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v26-0";' in sw
+    assert 'const SHELL = "apex-shell-v26-1";' in sw
     assert "apex-shell-v23-1" not in sw
-    for name in ("intel_workbench.js", "edition_studio.js", "alert_triage.js"):
+    assert 'const VERSION = "26.1.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    for name in ("edition_studio.js", "alert_triage.js"):
         txt = (V2 / name).read_text(encoding="utf-8")
         assert 'const VERSION = "26.0.0";' in txt, name
-    assert 'version: "26.0.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'version: "26.1.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
     assert "v26.0.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
     assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.0.0"
     assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.0.0"
@@ -491,7 +492,7 @@ def test_playwright_wave53_desktop_and_mobile_paper_and_mainnet_only_csp_clean(t
                     ctx, page, errors = _ctx(browser, vp, "localStorage.setItem('apex2.edition', JSON.stringify('prime'));")
                     _go(page, stub.url, "#/home")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
-                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.0.0')", timeout=15000)
+                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.1.0')", timeout=15000)
 
                     # Top money switch shows ONLY Live Mainnet + Paper ($0) — zero testnet switch
                     money_txt = page.locator("#money").inner_text()
@@ -502,7 +503,8 @@ def test_playwright_wave53_desktop_and_mobile_paper_and_mainnet_only_csp_clean(t
                     page.wait_for_selector('[data-w53-launch-hub-policy="1"]', state="visible", timeout=15000)
                     lh_txt = page.locator('[data-w53-launch-hub-policy="1"]').inner_text()
                     assert "PAPER + LIVE MAINNET ONLY · ZERO TESTNET" in lh_txt
-                    assert "TOP-PROFIT LIVE MAINNET READY (DISARMED · $15–$50 CANARY READY)" in lh_txt
+                    assert "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT" in lh_txt
+                    assert "LIVE MAINNET READY" not in lh_txt
                     _no_overflow(page, f"{vp_name} owner #/home")
                     assert errors == [] and _real_failures(errors) == [], f"{vp_name} #/home errors: {errors}"
 
@@ -521,8 +523,8 @@ def test_playwright_wave53_desktop_and_mobile_paper_and_mainnet_only_csp_clean(t
                     assert "PAPER + LIVE MAINNET ONLY · ZERO TESTNET" in stacks_txt
                     assert "IC Markets MT5 (Live Real · Disarmed)" in stacks_txt
                     assert "IC MARKETS MT5 (LIVE REAL · DISARMED)" in stacks_txt
-                    assert "LIVE MAINNET READY (DISARMED)" in stacks_txt
-                    assert "TOP-PROFIT LIVE MAINNET READY (DISARMED · $15–$50 CANARY READY)" in stacks_txt
+                    assert "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT" in stacks_txt
+                    assert "LIVE MAINNET READY (DISARMED)" not in stacks_txt
                     for winner_id in TOP_7_WINNERS:
                         assert winner_id in stacks_txt, f"Missing Top-Profit winner {winner_id}"
 
@@ -543,7 +545,7 @@ def test_playwright_wave53_desktop_and_mobile_paper_and_mainnet_only_csp_clean(t
                     _go(page, stub.url, "#/licensed")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
                     page.wait_for_timeout(250)
-                    assert page.locator("#brand-edition").text_content().startswith("APEX TERMINAL · v26.0.0")
+                    assert page.locator("#brand-edition").text_content().startswith("APEX TERMINAL · v26.1.0")
                     assert page.locator('[data-w53-policy-strip="1"]').count() == 0
                     assert page.locator('[data-live-launch-hub="1"]').count() == 0
                     _no_overflow(page, f"{vp_name} terminal #/licensed")

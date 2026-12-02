@@ -103,23 +103,26 @@ def _balanced_braces(css: str) -> bool:
 
 # ------------------------------------------------------------------------------------------ 1. Lockstep v24.0.0 & SHELL
 def test_lockstep_v24_0_0_and_canonical_shell_apex_shell_v24_0():
-    assert V.VERSION == "26.0.0"
-    assert V.SHELL == "apex-shell-v26-0"
-    assert V.SHELL != "apex-shell-v26-0-0"
+    assert V.VERSION == "26.1.0"
+    assert V.SHELL == "apex-shell-v26-1"
+    assert V.SHELL != "apex-shell-v26-1-0"
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v26-0";' in sw
+    assert 'const SHELL = "apex-shell-v26-1";' in sw
     assert "/v2/atelier_os.css" in sw
     assert "/v2/atelier_gallery.js" in sw
     for art_name in ART_FILES:
         assert f"/static/art/{art_name}" in sw, art_name
 
-    for name in ("atelier_gallery.js", "intel_workbench.js", "edition_studio.js", "alert_triage.js"):
+    for name in ("atelier_gallery.js", "intel_workbench.js"):
+        txt = (V2 / name).read_text(encoding="utf-8")
+        assert 'const VERSION = "26.1.0";' in txt, name
+    for name in ("edition_studio.js", "alert_triage.js"):
         txt = (V2 / name).read_text(encoding="utf-8")
         assert 'const VERSION = "26.0.0";' in txt, name
-    assert 'version: "26.0.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'version: "26.1.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
     assert "v26.0.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert "v26.0.0" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert "v26.1.0" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
     assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.0.0"
     assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.0.0"
     assert RLM.CONTROL_CENTER_VERSION == "26.0.0"
@@ -184,7 +187,7 @@ process.stdout.write(JSON.stringify(out));
     r = subprocess.run([NODE, "-e", harness, str(V2 / "atelier_gallery.js")], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert r.returncode == 0, r.stderr
     res = json.loads(r.stdout)
-    assert res["version"] == "26.0.0"
+    assert res["version"] == "26.1.0"
     assert res["artCount"] == 30                                           # Wave 55: 6 originals + 12; Wave 56: + 6 environments + 6 glass plates
     assert "APEX PRIME" in res["heroPrime"] and "Rewriting institutional execution." in res["heroPrime"]
     assert "Live Launch Hub" in res["heroPrime"]
@@ -228,7 +231,7 @@ def test_real_server_serves_all_six_art_pngs_and_atelier_assets():
                 body = resp.read().decode("utf-8")
                 assert resp.status == 200
                 assert expected_ct in (resp.headers.get("Content-Type") or "").lower()
-                assert "26.0.0" in body
+                assert "26.1.0" in body
     finally:
         srv.shutdown()
         srv.server_close()
@@ -261,7 +264,7 @@ def test_playwright_wave54_atelier_desktop_laptop_mobile_csp_and_images(tmp_path
                     ctx, page, errors = _ctx(browser, vp, "localStorage.setItem('apex2.edition', JSON.stringify('prime'));")
                     _go(page, stub.url, "#/home")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
-                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.0.0')", timeout=15000)
+                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.1.0')", timeout=15000)
 
                     for route_hash, wait_sel in owner_routes:
                         if route_hash != "#/home":
@@ -324,7 +327,7 @@ def test_playwright_wave54_atelier_desktop_laptop_mobile_csp_and_images(tmp_path
                     _go(page, stub.url, "#/licensed")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
                     page.wait_for_timeout(200)
-                    assert page.locator("#brand-edition").text_content().startswith("APEX TERMINAL · v26.0.0")
+                    assert page.locator("#brand-edition").text_content().startswith("APEX TERMINAL · v26.1.0")
                     assert page.locator('[data-w54-atelier-hero="1"]').count() == 0
                     assert page.locator('[data-w54-atelier-bento="1"]').count() == 0
                     assert page.locator('[data-w54-atelier-ribbon]').count() == 0

@@ -1,4 +1,4 @@
-/* APEX Atelier Design System (atelier_os.css, Wave 55-56, v26.0.0): Obsidian x Liquid-Glass x pale sage, full-estate art direction.
+/* APEX Atelier Design System (atelier_os.css, Wave 55-57, v26.1.0): Obsidian x Liquid-Glass x pale sage, full-estate art direction.
    Aurevia obsidian void and vertical light beams, MARATHON sculpted frosted glass and radial gauges, AURIX floating capsule nav,
    slim rail and vault card, NOVA light architectural display type, full-bleed editorial heroes, system-scan radar and timeline.
    One calm 64px command header, one whisper-thin sub-bar, a 212px rail, and the same glass material below the fold on every page.
@@ -868,9 +868,18 @@ html body .book-pick select {
 }
 
 /* glass icon circles: search (Ctrl K), hide balance, help */
+html body header.top .top-actions {
+  position: relative;
+  z-index: 2;
+}
+
 html body header.top .search-btn,
 html body header.top .icon-btn,
-html body header.top .help-btn {
+html body header.top .help-btn,
+html body[data-density] header.top #btn-help {
+  position: relative;
+  z-index: 2;
+  pointer-events: auto;
   display: inline-grid !important;
   place-items: center;
   width: 36px !important;
@@ -3113,7 +3122,8 @@ html body .tabbar a.on .ico {
   }
   html body header.top .search-btn,
   html body header.top .icon-btn,
-  html body header.top .help-btn {
+  html body header.top .help-btn,
+  html body[data-density] header.top #btn-help {
     width: 40px !important;
     min-width: 40px !important;
     height: 40px !important;
@@ -3518,6 +3528,11 @@ body[data-edition="terminal"][data-at-env]::before {
   background-size: 100% 100%, 100% 100%, 100% 100% !important;
 }
 
+body[data-edition-lock="terminal"][data-at-env]::before {
+  background-color: var(--at-void) !important;
+  background-image: none !important;
+}
+
 /* text that sits straight on the environment keeps a soft dark halo */
 body[data-at-env] .at-section-head,
 body[data-at-env] .at-subbar,
@@ -3721,8 +3736,10 @@ html body .at-equity {
   overflow: hidden;
 }
 
-/* the caustic optical backing under the frosted glass */
-html body .at-equity::before {
+/* the caustic optical backing under the frosted glass (internal editions only; never TERMINAL) */
+html body[data-edition="prime"] .at-equity::before,
+html body[data-edition="intafaced"] .at-equity::before,
+html body[data-edition="mm"] .at-equity::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -4187,7 +4204,9 @@ html body .at-gauge-card {
   overflow: hidden;
 }
 
-html body .at-gauge-card::before {
+html body[data-edition="prime"] .at-gauge-card::before,
+html body[data-edition="intafaced"] .at-gauge-card::before,
+html body[data-edition="mm"] .at-gauge-card::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -4265,9 +4284,14 @@ html body #view .v15-panel {
     0 24px 58px -14px rgba(0, 0, 0, 0.7) !important;
 }
 
-/* the caustic optical sheen, strongest along the card's head and gone before its tables */
-html body #view .card::before,
-html body #view .wow-card::before {
+/* the caustic optical sheen, strongest along the card's head and gone before its tables;
+   Wave 57: explicitly gated on internal editions (prime/intafaced/mm), never unscoped body or TERMINAL */
+html body[data-edition="prime"] #view .card::before,
+html body[data-edition="intafaced"] #view .card::before,
+html body[data-edition="mm"] #view .card::before,
+html body[data-edition="prime"] #view .wow-card::before,
+html body[data-edition="intafaced"] #view .wow-card::before,
+html body[data-edition="mm"] #view .wow-card::before {
   display: block !important;
   content: "";
   position: absolute;
@@ -4289,7 +4313,9 @@ html body #view .card .wow-card::before {
 
 /* the licensed TERMINAL edition never paints an internal artwork, not even the ambient caustic sheen */
 html body[data-edition="terminal"] #view .card::before,
-html body[data-edition="terminal"] #view .wow-card::before {
+html body[data-edition="terminal"] #view .wow-card::before,
+html body[data-edition-lock="terminal"] #view .card::before,
+html body[data-edition-lock="terminal"] #view .wow-card::before {
   display: none !important;
   background: none !important;
 }

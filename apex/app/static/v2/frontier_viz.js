@@ -3828,7 +3828,7 @@
           return (
             '<tr>' +
               '<td class="mono small muted">' + esc(String(t.client_id || "").slice(0, 18)) + '</td>' +
-              '<td><b style="color:#fff">' + esc(dispVenue) + '</b> <span class="small muted">' + esc(t.symbol) + '</span> <span class="mono small up">· LIVE MAINNET READY (DISARMED)</span></td>' +
+              '<td><b style="color:#fff">' + esc(dispVenue) + '</b> <span class="small muted">' + esc(t.symbol) + '</span> <span class="mono small muted">· BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT</span></td>' +
               '<td class="mono small" style="color:' + (t.side === "long" ? "#34d399" : t.side === "short" ? "#fb7185" : "#ff6a2b") + '">' + esc(String(t.side || "").toUpperCase()) + '</td>' +
               '<td class="n">' + esc(fmtUsd(t.notional_usd, { decimals: 0 })) + '</td>' +
               '<td class="n mono small">' + esc(toNum(t.est_one_way_cost_bp, 0).toFixed(1)) + ' bp · ' + feeChip + '</td>' +
@@ -3841,9 +3841,9 @@
               '<button type="button" class="' + (state.routerTab !== "prop" ? "on" : "") + '" data-router-tab="client">Client Strict (' + esc(String((state.gm.multi_venue_router || {}).tickets_count || 0)) + ')</button>' +
               '<button type="button" class="' + (state.routerTab === "prop" ? "on" : "") + '" data-router-tab="prop">Internal Prop Unchained (' + esc(String(state.gm.internal_prop_lab.prop_router_plan.tickets_count || 0)) + ')</button>' +
             '</div>'
-          : '<span class="mono small muted">LIVE MAINNET READY (DISARMED · $15–$50 CANARY) · <=80% independent venue caps</span>';
+          : '<span class="mono small muted">BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT · <=80% independent venue caps</span>';
         routerHtml =
-          '<div class="ax-section-head" style="margin-top:12px"><span class="ax-section-title">MULTI-VENUE EXECUTION ROUTER · LIVE MAINNET READY (DISARMED) · ' + esc(String(activePlan.tickets_count || 0)) + ' PAPER TICKETS (' + esc(fmtUsd(activePlan.total_planned_notional_usd, { decimals: 0 })) + ')</span>' + planToggle + '</div>' +
+          '<div class="ax-section-head" style="margin-top:12px"><span class="ax-section-title">MULTI-VENUE EXECUTION ROUTER · BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT · ' + esc(String(activePlan.tickets_count || 0)) + ' PAPER TICKETS (' + esc(fmtUsd(activePlan.total_planned_notional_usd, { decimals: 0 })) + ')</span>' + planToggle + '</div>' +
           '<div class="tw"><table class="ax-table"><thead><tr><th>Client ID</th><th>Venue &amp; Symbol</th><th>Side</th><th class="n">Notional</th><th class="n">1-Way Cost</th><th>Edge Driver</th></tr></thead><tbody>' + tRows + '</tbody></table></div>';
       }
 
@@ -3958,8 +3958,11 @@
         const bps = mpb.summary || {};
         const groupsHtml = (mpb.groups || []).map(function (g) {
           const rows = (g.engines || []).map(function (e) {
-            const dispSt = String(e.display_status || "LIVE MAINNET READY (DISARMED)");
-            const stClr = "#34d399";
+            const rawDispSt = String(e.display_status || "").trim();
+            const dispSt = (!rawDispSt || /LIVE MAINNET READY/i.test(rawDispSt))
+              ? "BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT"
+              : rawDispSt;
+            const stClr = "#93c5fd";
             return (
               '<tr data-w53-master-engine="' + esc(String(e.id || e.rank || "")) + '">' +
                 '<td class="mono small muted">#' + esc(String(e.rank)) + '</td>' +
@@ -4025,18 +4028,18 @@
           '<div class="ax-prop-lab-card" style="margin-bottom:12px;border:1px solid rgba(255,106,43,.65);background:linear-gradient(180deg,rgba(255,106,43,.07),rgba(10,12,16,.92))" data-v26-max-profit-blueprint="1">' +
             '<div class="ax-section-head">' +
               '<span class="ax-section-title" style="color:#ff6a2b;font-size:13px">MAXED-OUT LIVE PROFIT MASTER STACK · 12 MASTER ENGINES (TIER I–III) + $0-CAPITAL MEV</span>' +
-              '<span class="mono small muted" data-mpb-testnet-runner="1">Runner ' + esc(mpb.testnet_runner || "stack_core") + ' · PAPER + LIVE MAINNET ONLY · Mainnet ' + esc(mpb.mainnet_armed === true ? "ARMED" : mpb.mainnet_armed === false ? "DISARMED" : "—") + ' · ' + esc(String(readyEngN)) + '/' + esc(String(totEngN)) + ' LIVE MAINNET READY (DISARMED)</span>' +
+              '<span class="mono small muted" data-mpb-testnet-runner="1">Runner ' + esc(mpb.testnet_runner || "stack_core") + ' · PAPER + LIVE MAINNET ONLY · Mainnet ' + esc(mpb.mainnet_armed === true ? "ARMED" : mpb.mainnet_armed === false ? "DISARMED" : "—") + ' · ' + esc(String(readyEngN)) + '/' + esc(String(totEngN)) + ' BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT</span>' +
             '</div>' +
             '<div class="w53-policy-strip" data-w53-blueprint-policy="1">' +
               '<div class="w53-policy-badges">' +
-                '<span class="w53-policy-badge">TOP-PROFIT LIVE MAINNET READY (DISARMED · $15–$50 CANARY READY)</span>' +
+                '<span class="w53-policy-badge">BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT</span>' +
                 '<span class="w53-canary-chip">PAPER + LIVE MAINNET ONLY · ZERO TESTNET</span>' +
               '</div>' +
-              '<div class="w53-policy-meta">All 12/12 Master Profit Engines (Tier I–III) + 7 Wave 35-C Winners ready for $15–$50/order mainnet micro-canary (IC Markets MT5 Live Real Authorized · All 7 Rails Disarmed).</div>' +
+              '<div class="w53-policy-meta">All 12/12 Master Profit Engines (Tier I–III) + 7 Wave 35-C Winners built &amp; disarmed (not wired to a live entry point; canary spec $15–$50/order · IC Markets MT5 Live Real Disarmed · All 7 Fleet Rails Disarmed).</div>' +
             '</div>' +
             concHtml +
             '<div class="ax-roi-grid" style="margin-top:8px">' +
-              '<div class="ax-roi-kpi"><span class="lbl">Master Stack Readiness</span><b class="val" style="color:#34d399">' + esc(String(readyEngN)) + '/' + esc(String(totEngN)) + '</b><span class="sub">LIVE MAINNET READY (DISARMED) · $15–$50 Canary · Zero Testnet</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">Master Stack Readiness</span><b class="val" style="color:#93c5fd">' + esc(String(readyEngN)) + '/' + esc(String(totEngN)) + '</b><span class="sub">BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT · Zero Testnet</span></div>' +
               '<div class="ax-roi-kpi"><span class="lbl">Delta-Neutral XArb Live</span><b class="val up">' + esc(fmtUsd(bps.live_xarb_monthly_est_usd, { signed: true, decimals: 0 })) + '/mo</b><span class="sub">Matched HL &harr; Bybit/Binance · $0.00 delta</span></div>' +
               '<div class="ax-roi-kpi"><span class="lbl">HyperLend Live Debt Watch</span><b class="val">' + esc(fmtUsd(bps.hyperlend_monitored_debt_usd, { decimals: 0 })) + '</b><span class="sub">Chain #999 · +$3,048 net / $100k liq</span></div>' +
               '<div class="ax-roi-kpi"><span class="lbl">Locked Extraction Vault</span><b class="val up">' + esc(fmtUsd(bps.live_extracted_vault_usd, { decimals: 2 })) + '</b><span class="sub">30% cash sweep · ' + esc(String(bps.bubloo_launches_scanned || 0)) + ' Bubloo launches</span></div>' +
@@ -4505,8 +4508,8 @@
             '<div class="lh-actions">' +
               (alertCount > 0 ? '<a class="lh-btn-ghost" href="#/system/status" style="border-color:rgba(255,198,92,.4);color:#ffc65c">' + esc(String(alertCount)) + ' Alerts &rsaquo;</a>' : "") +
               '<a class="lh-btn-ghost" href="#/risk/warroom" style="border-color:rgba(255,106,43,.45);color:#ff9b6b">War Room &rsaquo;</a>' +
-              '<a class="lh-btn-ghost" href="#/treasury/licensing" style="border-color:rgba(143,192,255,.4);color:#8fc0ff">Client Sales Room &rsaquo;</a>' +
-              '<a class="lh-btn-primary" href="#/treasury/golive">Plug In Live Account</a>' +
+              (isOwnerSession() ? '<a class="lh-btn-ghost" href="#/treasury/licensing" style="border-color:rgba(143,192,255,.4);color:#8fc0ff">Client Sales Room &rsaquo;</a>' : "") +
+              (isOwnerSession() ? '<a class="lh-btn-primary" href="#/treasury/golive">Plug In Live Account</a>' : "") +
               '<a class="lh-btn-ghost" href="#/home/overview">Research Lab &rsaquo;</a>' +
             '</div>' +
           '</div>' +
@@ -4515,9 +4518,9 @@
             '<div class="w53-policy-badges">' +
               '<span class="w53-policy-badge" data-w53-policy-badge="1">PAPER + LIVE MAINNET ONLY · ZERO TESTNET</span>' +
               '<span class="w53-canary-chip">7-Rail Micro-Canary ($15–$50/order) · IC Markets MT5 Live Real (Disarmed)</span>' +
-              '<span class="w53-policy-badge">TOP-PROFIT LIVE MAINNET READY (DISARMED · $15–$50 CANARY READY)</span>' +
+              '<span class="w53-policy-badge">BUILT · DISARMED · NOT WIRED TO A LIVE ENTRY POINT</span>' +
             '</div>' +
-            '<div class="w53-policy-meta">All 16/16 Pillars · All 12/12 Master Profit Engines (Tier I–III) · All 7 Wave 35-C Winners · All 7 Venue Rails ready &amp; disarmed (zero testnet detours).</div>' +
+            '<div class="w53-policy-meta">All 16/16 Pillars · All 12/12 Master Profit Engines (Tier I–III) · All 7 Wave 35-C Winners · All 7 Venue Fleet Rails built &amp; disarmed (not wired to a live entry point; zero testnet detours).</div>' +
           '</div>' +
 
           '<div class="lh-hero-grid">' +
@@ -4923,7 +4926,7 @@
 
   /* ------------------------------------------------------------------ Public Export */
   const ApexFrontier = Object.freeze({
-    version: "26.0.0",
+    version: "26.1.0",
     SLEEVE_DIRECTORY: SLEEVE_DIRECTORY,
     esc: esc,
     escapeHtml: esc,
