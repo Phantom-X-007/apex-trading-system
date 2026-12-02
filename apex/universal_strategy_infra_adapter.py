@@ -216,6 +216,328 @@ LIVE_REACHABLE_ALPHA: frozenset[str] = frozenset({
 })
 
 # ---------------------------------------------------------------------------
+# Wave 51-4: Declarative 7-Rail Live Venue Catalog & 2-Part Readiness Binding
+# (Pure Lane A metadata ONLY — zero `apex.live` imports; every rail ships DISARMED)
+# ---------------------------------------------------------------------------
+
+LIVE_RAIL_HL_UNIVERSAL = "HL_UNIVERSAL_PERP_HIP3"
+LIVE_RAIL_MEV_FLASHLOAN = "ZERO_CAP_MEV_FLASHLOAN_11BOTS"
+LIVE_RAIL_CEX_MULTI_VENUE = "CEX_MULTI_VENUE_PERP_SPOT"
+LIVE_RAIL_MT5_GOLD_FX = "MT5_GOLD_FX_BRIDGE"
+LIVE_RAIL_DERIBIT_OPTIONS = "DERIBIT_OPTIONS_VOL_SURFACE"
+LIVE_RAIL_PREDICTION_WEATHER = "PREDICTION_MARKETS_WEATHER"
+LIVE_RAIL_DEFI_CLMM_YIELD = "DEFI_YIELD_ACTIVE_CLMM_LP"
+
+LIVE_RAIL_STATUS_BUILT_DISARMED = "LIVE_RAIL_BUILT_DISARMED"
+LIVE_RAIL_STATUS_HELPER_ONLY = "HELPER_ONLY"
+LIVE_RAIL_STATUS_RETIRED_PERMANENTLY = "RETIRED_PERMANENTLY"
+VALID_LIVE_RAIL_STATUSES: tuple[str, ...] = (
+    LIVE_RAIL_STATUS_BUILT_DISARMED,
+    LIVE_RAIL_STATUS_HELPER_ONLY,
+    LIVE_RAIL_STATUS_RETIRED_PERMANENTLY,
+)
+
+QUANT_PROOF_PROVEN_READY = "PROVEN_READY_FOR_OWNER_ARMING"
+QUANT_PROOF_COLLECTING = "COLLECTING_FORWARD_PROOF"
+QUANT_PROOF_RETIRED_FAILED = "RETIRED_FAILED_PROOF"
+QUANT_PROOF_HELPER_NA = "NOT_APPLICABLE_HELPER"
+VALID_QUANT_PROOF_GATES: tuple[str, ...] = (
+    QUANT_PROOF_PROVEN_READY,
+    QUANT_PROOF_COLLECTING,
+    QUANT_PROOF_RETIRED_FAILED,
+    QUANT_PROOF_HELPER_NA,
+)
+
+ARMING_STATE_DISARMED = "DISARMED_BY_DEFAULT"
+
+
+@dataclass(frozen=True)
+class LiveExecutionRailSpec:
+    """Declarative metadata for one Lane B live execution rail (never imported here)."""
+
+    rail_index: int
+    rail_id: str
+    module_path: str
+    arming_env: str
+    default_arming_value: str
+    arming_state: str
+    venues: tuple[str, ...]
+    description: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rail_index": self.rail_index,
+            "rail_id": self.rail_id,
+            "target_live_rail_module": self.module_path,
+            "target_arming_env": self.arming_env,
+            "default_arming_value": self.default_arming_value,
+            "default_arming_assignment": f"{self.arming_env}={self.default_arming_value}",
+            "arming_state": self.arming_state,
+            "live_rail_status": LIVE_RAIL_STATUS_BUILT_DISARMED,
+            "lane": LANE_B,
+            "venues": list(self.venues),
+            "description": self.description,
+        }
+
+
+LIVE_EXECUTION_RAILS: tuple[LiveExecutionRailSpec, ...] = (
+    LiveExecutionRailSpec(
+        rail_index=1,
+        rail_id=LIVE_RAIL_HL_UNIVERSAL,
+        module_path="apex/live/hl_universal_router.py",
+        arming_env="APEX_HL_UNIVERSAL_LIVE_ARMED",
+        default_arming_value="0",
+        arming_state=ARMING_STATE_DISARMED,
+        venues=("hyperliquid",),
+        description="Hyperliquid core perps, spot, HIP-3 TradFi perps, HLP/TWAP, cascade, session, and macro execution rail.",
+    ),
+    LiveExecutionRailSpec(
+        rail_index=2,
+        rail_id=LIVE_RAIL_MEV_FLASHLOAN,
+        module_path="apex/live/flashloan_mev_coordinator.py",
+        arming_env="APEX_FLASHLOAN_MEV_LIVE_ARMED",
+        default_arming_value="0",
+        arming_state=ARMING_STATE_DISARMED,
+        venues=("hyperevm", "solana_defi_jito", "ethereum_l2_evm", "sui_defi"),
+        description="Zero-capital 11-bot flashloan, HyperLend/DeFi liquidation keeper, Jito atomic arb, bridge arb, and meme Jito rail.",
+    ),
+    LiveExecutionRailSpec(
+        rail_index=3,
+        rail_id=LIVE_RAIL_CEX_MULTI_VENUE,
+        module_path="apex/live/cex_multi_venue_exec.py",
+        arming_env="APEX_CEX_MULTI_VENUE_LIVE_ARMED",
+        default_arming_value="0",
+        arming_state=ARMING_STATE_DISARMED,
+        venues=("binance", "bybit", "okx", "coinbase", "upbit"),
+        description="Synchronized multi-venue CEX perp/spot/basis/funding carry, lead-lag, and maker-rebate execution rail.",
+    ),
+    LiveExecutionRailSpec(
+        rail_index=4,
+        rail_id=LIVE_RAIL_MT5_GOLD_FX,
+        module_path="apex/live/mt5_gold_fx_exec.py",
+        arming_env="APEX_MT5_LIVE_ARMED",
+        default_arming_value="0",
+        arming_state=ARMING_STATE_DISARMED,
+        venues=("icmarkets_mt5_demo",),
+        description="IC Markets MT5 Gold, FX, commodities, and index CFD bridge (demo-guarded and disarmed by default).",
+    ),
+    LiveExecutionRailSpec(
+        rail_index=5,
+        rail_id=LIVE_RAIL_DERIBIT_OPTIONS,
+        module_path="apex/live/deribit_options_exec.py",
+        arming_env="APEX_DERIBIT_LIVE_ARMED",
+        default_arming_value="0",
+        arming_state=ARMING_STATE_DISARMED,
+        venues=("deribit", "ibkr"),
+        description="Deribit options volatility surface, skew/VRP, parity/box spreads, gamma scalping, and funding-funded tail-hedge rail.",
+    ),
+    LiveExecutionRailSpec(
+        rail_index=6,
+        rail_id=LIVE_RAIL_PREDICTION_WEATHER,
+        module_path="apex/live/prediction_markets_exec.py",
+        arming_env="APEX_PREDICTION_LIVE_ARMED",
+        default_arming_value="0",
+        arming_state=ARMING_STATE_DISARMED,
+        venues=("polymarket_kalshi",),
+        description="Polymarket, Kalshi, and Hyperliquid outcome-contract Dutch-book parity and weather prediction rail.",
+    ),
+    LiveExecutionRailSpec(
+        rail_index=7,
+        rail_id=LIVE_RAIL_DEFI_CLMM_YIELD,
+        module_path="apex/live/defi_yield_clmm_exec.py",
+        arming_env="APEX_DEFI_CLMM_LIVE_ARMED",
+        default_arming_value="0",
+        arming_state=ARMING_STATE_DISARMED,
+        venues=("collateral_yield_rails", "ethereum_l2_evm", "hyperevm", "solana_defi_jito"),
+        description="Delta-hedged active CLMM/DLMM LP, LST/LRT and stablecoin peg-yield arbitrage, funding-swap yield, and RFQ intent solver rail.",
+    ),
+)
+
+LIVE_RAIL_IDS: tuple[str, ...] = tuple(r.rail_id for r in LIVE_EXECUTION_RAILS)
+LIVE_RAIL_BY_ID: Mapping[str, LiveExecutionRailSpec] = MappingProxyType({r.rail_id: r for r in LIVE_EXECUTION_RAILS})
+
+# Explicit curated binding for every active strategy across all 10 desks (100% coverage of all 7 rails).
+CURATED_STRATEGY_LIVE_RAIL_MAP: Mapping[str, str] = MappingProxyType({
+    # Rail 1: HL_UNIVERSAL_PERP_HIP3 (Hyperliquid core perps, HIP-3 xyz: TradFi, HLP/TWAP, cascade, session, macro)
+    "alpha.frama_regime": LIVE_RAIL_HL_UNIVERSAL,
+    "alpha.intraday_breadth_engine": LIVE_RAIL_HL_UNIVERSAL,
+    "alpha.liquidation_cascade_rebound": LIVE_RAIL_HL_UNIVERSAL,
+    "alpha.smc": LIVE_RAIL_HL_UNIVERSAL,
+    "alpha.trend_vt": LIVE_RAIL_HL_UNIVERSAL,
+    "ground_truth.g1_g3_public_recorders": LIVE_RAIL_HL_UNIVERSAL,
+    "ground_truth.thermal_and_onchain": LIVE_RAIL_HL_UNIVERSAL,
+    "liq_desk.cascade_and_radar": LIVE_RAIL_HL_UNIVERSAL,
+    "liq_desk.o2_o4_cascade_and_radar": LIVE_RAIL_HL_UNIVERSAL,
+    "micro.hawkes_contagion_engine": LIVE_RAIL_HL_UNIVERSAL,
+    "micro.mm": LIVE_RAIL_HL_UNIVERSAL,
+    "micro.orderbook_microprice_alpha": LIVE_RAIL_HL_UNIVERSAL,
+    "sessions.session_desk": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.builder_markets_super_engine": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.crypto_factor_model": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.event_structural_alpha": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.execution_revival_challenger": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.hip3_weekend_gap_arb": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.hlp_liquidation_oi_flow_alpha": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.index_rebalance_xyz": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.kalman_ecosystem_pairs_alpha": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.l2_depth_maker_mm_super_engine": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.liquidation_cascade": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.macro_cross_asset_alpha": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.microstructure_alpha": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.oracle_index_mark_arb": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.shock_seasonality_whale_twap_engine": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.stat_arb_pca": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.twap_metaorder": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.w49_14c_closure_suite": LIVE_RAIL_HL_UNIVERSAL,
+    "strategies.whale_vault_flow_alpha": LIVE_RAIL_HL_UNIVERSAL,
+    # Rail 2: ZERO_CAP_MEV_FLASHLOAN_11BOTS (Zero-cap flashloan, HyperEVM/Solana/EVM/Sui arb, liquidators, meme Jito)
+    "liq_desk.o1_liquidator_shadow": LIVE_RAIL_MEV_FLASHLOAN,
+    "liq_desk.o3_oracle_lag_analyzer": LIVE_RAIL_MEV_FLASHLOAN,
+    "meme_desk.copy_grad_rot": LIVE_RAIL_MEV_FLASHLOAN,
+    "meme_desk.deployer_graph": LIVE_RAIL_MEV_FLASHLOAN,
+    "meme_desk.m7_m10_expansion_engine": LIVE_RAIL_MEV_FLASHLOAN,
+    "meme_desk.meme_desk_suite": LIVE_RAIL_MEV_FLASHLOAN,
+    "meme_desk.sniper_engine": LIVE_RAIL_MEV_FLASHLOAN,
+    "strategies.cross_chain_bridge_arb": LIVE_RAIL_MEV_FLASHLOAN,
+    "strategies.defi_liquidation_keeper": LIVE_RAIL_MEV_FLASHLOAN,
+    "strategies.flashloan_arb": LIVE_RAIL_MEV_FLASHLOAN,
+    "strategies.flashloan_master_engine": LIVE_RAIL_MEV_FLASHLOAN,
+    "strategies.hyperevm_arb": LIVE_RAIL_MEV_FLASHLOAN,
+    "strategies.solana_atomic_arb": LIVE_RAIL_MEV_FLASHLOAN,
+    # Rail 3: CEX_MULTI_VENUE_PERP_SPOT (Binance/Bybit/OKX multi-venue carry, basis, funding, lead-lag, maker rebates)
+    "alpha.basis_term_structure_alpha": LIVE_RAIL_CEX_MULTI_VENUE,
+    "carry_exec.engine": LIVE_RAIL_CEX_MULTI_VENUE,
+    "carry_exec.ws_book_cache": LIVE_RAIL_CEX_MULTI_VENUE,
+    "micro.maker_rebate_queue_engine": LIVE_RAIL_CEX_MULTI_VENUE,
+    "strategies.basis_term_structure": LIVE_RAIL_CEX_MULTI_VENUE,
+    "strategies.cross_venue_arb": LIVE_RAIL_CEX_MULTI_VENUE,
+    "strategies.funding_mechanics": LIVE_RAIL_CEX_MULTI_VENUE,
+    "strategies.lead_lag_micro_alpha": LIVE_RAIL_CEX_MULTI_VENUE,
+    "strategies.meme_listing_unlock_alpha": LIVE_RAIL_CEX_MULTI_VENUE,
+    "strategies.spot_basis_notices_delist_alpha": LIVE_RAIL_CEX_MULTI_VENUE,
+    # Rail 4: MT5_GOLD_FX_BRIDGE (IC Markets MT5 Gold / FX / Commodities CFD bridge)
+    "alpha.asia_breakout": LIVE_RAIL_MT5_GOLD_FX,
+    "alpha.fast_hull": LIVE_RAIL_MT5_GOLD_FX,
+    "strategies.founder_chassis_gold_stable_arb_engine": LIVE_RAIL_MT5_GOLD_FX,
+    "strategies.mt5_macro_fx_commodities_engine": LIVE_RAIL_MT5_GOLD_FX,
+    # Rail 5: DERIBIT_OPTIONS_VOL_SURFACE (Deribit options vol surface, VRP, parity, box-spread rates, tail hedge)
+    "options.vol_surface_tail_hedge": LIVE_RAIL_DERIBIT_OPTIONS,
+    "rates.usd_rate_map": LIVE_RAIL_DERIBIT_OPTIONS,
+    "strategies.gamma_scalp_funding_arb": LIVE_RAIL_DERIBIT_OPTIONS,
+    "strategies.onchain_defi_vrp_events_engine": LIVE_RAIL_DERIBIT_OPTIONS,
+    "strategies.options_vol_surface": LIVE_RAIL_DERIBIT_OPTIONS,
+    "strategies.rough_vol_variance_arb": LIVE_RAIL_DERIBIT_OPTIONS,
+    "strategies.synthetic_parity_arb": LIVE_RAIL_DERIBIT_OPTIONS,
+    "strategies.vol_dispersion_rv": LIVE_RAIL_DERIBIT_OPTIONS,
+    "strategies.vol_tail_overlay": LIVE_RAIL_DERIBIT_OPTIONS,
+    # Rail 6: PREDICTION_MARKETS_WEATHER (Polymarket / Kalshi / HL outcome & weather markets)
+    "strategies.prediction_market_arb": LIVE_RAIL_PREDICTION_WEATHER,
+    "strategies.prediction_outcome_super_engine": LIVE_RAIL_PREDICTION_WEATHER,
+    # Rail 7: DEFI_YIELD_ACTIVE_CLMM_LP (Active CLMM LP, LST/stablecoin peg-yield, implied funding swap, RFQ solver)
+    "alpha.lst_peg_yield_arb": LIVE_RAIL_DEFI_CLMM_YIELD,
+    "strategies.clmm_active_lp_engine": LIVE_RAIL_DEFI_CLMM_YIELD,
+    "strategies.implied_funding_swap_arb": LIVE_RAIL_DEFI_CLMM_YIELD,
+    "strategies.intent_rfq_solver": LIVE_RAIL_DEFI_CLMM_YIELD,
+    "strategies.peg_and_yield_arb": LIVE_RAIL_DEFI_CLMM_YIELD,
+})
+
+# Strictly conservative, honest quant proof set: only verified live-core / sealed-kit / runbook-verified sleeves
+# report PROVEN_READY_FOR_OWNER_ARMING; all other active sleeves honestly report COLLECTING_FORWARD_PROOF.
+PROVEN_READY_STRATEGY_IDS: frozenset[str] = frozenset({
+    "alpha.asia_breakout",
+    "alpha.fast_hull",
+    "alpha.frama_regime",
+    "alpha.trend_vt",
+    "carry_exec.engine",
+    "carry_exec.ws_book_cache",
+    "strategies.cross_venue_arb",
+    "strategies.defi_liquidation_keeper",
+    "strategies.flashloan_arb",
+    "strategies.hip3_weekend_gap_arb",
+    "strategies.hyperevm_arb",
+})
+
+
+def _infer_live_rail_id(
+    *,
+    strategy_id: str,
+    desk: str,
+    primary_venues: Sequence[str],
+    asset_class: str,
+) -> str:
+    """Deterministically bind any active strategy (curated or AST-discovered) to one of the 7 Lane B live rails."""
+    curated = CURATED_STRATEGY_LIVE_RAIL_MAP.get(strategy_id)
+    if curated is not None:
+        return curated
+    venue_set = frozenset(primary_venues)
+    first_venue = primary_venues[0] if primary_venues else ""
+    if asset_class == AC_PRED or desk == DESK_PREDICTION or "polymarket_kalshi" in venue_set:
+        return LIVE_RAIL_PREDICTION_WEATHER
+    if asset_class in (AC_OPTIONS, AC_RATES) or desk == DESK_RATE or "deribit" in venue_set:
+        return LIVE_RAIL_DERIBIT_OPTIONS
+    if asset_class == AC_FX_CFD or first_venue == "icmarkets_mt5_demo":
+        return LIVE_RAIL_MT5_GOLD_FX
+    if asset_class == AC_STABLE or "collateral_yield_rails" in venue_set:
+        return LIVE_RAIL_DEFI_CLMM_YIELD
+    if (
+        asset_class in (AC_DEFI, AC_MEME)
+        or desk == DESK_MEME
+        or first_venue in ("hyperevm", "solana_defi_jito", "ethereum_l2_evm", "sui_defi")
+    ):
+        return LIVE_RAIL_MEV_FLASHLOAN
+    if (
+        asset_class in (AC_BASIS, AC_FUTURES_TERM, AC_CRYPTO_SPOT)
+        or first_venue in ("binance", "bybit", "okx", "coinbase", "upbit")
+    ):
+        return LIVE_RAIL_CEX_MULTI_VENUE
+    return LIVE_RAIL_HL_UNIVERSAL
+
+
+def resolve_strategy_live_rail_binding(
+    *,
+    strategy_id: str,
+    lifecycle_status: str,
+    desk: str,
+    primary_venues: Sequence[str],
+    asset_class: str,
+) -> dict[str, Any]:
+    """Return the honest 2-part live-rail readiness & quant-proof binding for one registry module."""
+    if lifecycle_status == STATUS_CLOSED or strategy_id in CLOSED_STRATEGY_IDS:
+        return {
+            "target_live_rail_id": None,
+            "target_live_rail_module": None,
+            "target_arming_env": None,
+            "live_rail_status": LIVE_RAIL_STATUS_RETIRED_PERMANENTLY,
+            "quant_proof_gate": QUANT_PROOF_RETIRED_FAILED,
+            "arming_state": ARMING_STATE_DISARMED,
+        }
+    if lifecycle_status == STATUS_HELPER or lifecycle_status not in ACTIVE_STATUSES:
+        return {
+            "target_live_rail_id": None,
+            "target_live_rail_module": None,
+            "target_arming_env": None,
+            "live_rail_status": LIVE_RAIL_STATUS_HELPER_ONLY,
+            "quant_proof_gate": QUANT_PROOF_HELPER_NA,
+            "arming_state": ARMING_STATE_DISARMED,
+        }
+    rail_id = _infer_live_rail_id(
+        strategy_id=strategy_id,
+        desk=desk,
+        primary_venues=primary_venues,
+        asset_class=asset_class,
+    )
+    rail = LIVE_RAIL_BY_ID[rail_id]
+    gate = QUANT_PROOF_PROVEN_READY if strategy_id in PROVEN_READY_STRATEGY_IDS else QUANT_PROOF_COLLECTING
+    return {
+        "target_live_rail_id": rail.rail_id,
+        "target_live_rail_module": rail.module_path,
+        "target_arming_env": rail.arming_env,
+        "live_rail_status": LIVE_RAIL_STATUS_BUILT_DISARMED,
+        "quant_proof_gate": gate,
+        "arming_state": ARMING_STATE_DISARMED,
+    }
+
+# ---------------------------------------------------------------------------
 # The nine Wave 26-32 infrastructure upgrades
 # ---------------------------------------------------------------------------
 
@@ -1216,8 +1538,16 @@ def _build_entry(spec: CatalogSpec, facts: ModuleFacts, *, curated: bool) -> dic
         wrapper_scope = "FULL_SHADOW_POD"
     else:
         wrapper_scope = "NONE"
+    strategy_id = spec.key.replace("/", ".")
+    rail_binding = resolve_strategy_live_rail_binding(
+        strategy_id=strategy_id,
+        lifecycle_status=status,
+        desk=spec.desk,
+        primary_venues=spec.venues,
+        asset_class=spec.asset_class,
+    )
     return {
-        "strategy_id": spec.key.replace("/", "."),
+        "strategy_id": strategy_id,
         "module_path": facts.module_path,
         "human_name": spec.human_name,
         "plain_english_summary": spec.summary,
@@ -1248,6 +1578,12 @@ def _build_entry(spec: CatalogSpec, facts: ModuleFacts, *, curated: bool) -> dic
         "declares_paper_shadow_only": facts.declares_paper_shadow_only,
         "declares_live_order_capable_false": facts.declares_live_order_capable_false,
         "source_fingerprint": facts.source_fingerprint,
+        "target_live_rail_id": rail_binding["target_live_rail_id"],
+        "target_live_rail_module": rail_binding["target_live_rail_module"],
+        "target_arming_env": rail_binding["target_arming_env"],
+        "live_rail_status": rail_binding["live_rail_status"],
+        "quant_proof_gate": rail_binding["quant_proof_gate"],
+        "arming_state": rail_binding["arming_state"],
         "live_order_capable": False,
     }
 
@@ -1309,6 +1645,25 @@ def summarize_registry(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "coverage_pct": _ds(pct, _Q2),
         }
     fully_covered = bool(active) and all(all(e["infra_upgrades_applied"][f] for f in UPGRADE_FLAGS) for e in active)
+    by_live_rail = {rid: 0 for rid in LIVE_RAIL_IDS}
+    by_live_rail_status = {st: 0 for st in VALID_LIVE_RAIL_STATUSES}
+    by_quant_proof_gate = {g: 0 for g in VALID_QUANT_PROOF_GATES}
+    active_with_live_rail = 0
+    for e in entries:
+        lrs = e.get("live_rail_status")
+        if lrs in by_live_rail_status:
+            by_live_rail_status[lrs] += 1
+        qpg = e.get("quant_proof_gate")
+        if qpg in by_quant_proof_gate:
+            by_quant_proof_gate[qpg] += 1
+        if e["is_active_strategy"]:
+            rid = e.get("target_live_rail_id")
+            if rid in by_live_rail and lrs == LIVE_RAIL_STATUS_BUILT_DISARMED:
+                by_live_rail[rid] += 1
+                active_with_live_rail += 1
+    active_missing_live_rail = len(active) - active_with_live_rail
+    live_rails_covered = sum(1 for c in by_live_rail.values() if c > 0)
+    active_rail_pct = _ZERO if not active else (_D(active_with_live_rail) * _HUNDRED / _D(len(active)))
     return {
         "total_modules": len(entries),
         "active_strategy_count": len(active),
@@ -1329,6 +1684,19 @@ def summarize_registry(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "empty_summary_count": sum(1 for e in entries if not e["plain_english_summary"].strip()),
         "lane_b_catalogued_count": sum(1 for e in entries if e["lane"] == LANE_B),
         "wave33_native_overlay_count": sum(1 for e in entries if e.get("has_wave33_native_overlay") is True),
+        "active_with_live_rail_count": active_with_live_rail,
+        "active_missing_live_rail_count": active_missing_live_rail,
+        "active_live_rail_coverage_pct": _ds(active_rail_pct, _Q2),
+        "retired_permanently_count": by_live_rail_status[LIVE_RAIL_STATUS_RETIRED_PERMANENTLY],
+        "helper_only_count": by_live_rail_status[LIVE_RAIL_STATUS_HELPER_ONLY],
+        "live_rails_covered_count": live_rails_covered,
+        "live_rails_total_count": len(LIVE_RAIL_IDS),
+        "by_live_rail": by_live_rail,
+        "by_live_rail_status": by_live_rail_status,
+        "by_quant_proof_gate": by_quant_proof_gate,
+        "all_rails_disarmed_by_default": all(
+            e.get("arming_state", ARMING_STATE_DISARMED) == ARMING_STATE_DISARMED for e in entries
+        ),
     }
 
 
@@ -2161,6 +2529,7 @@ def build_universal_strategy_registry_snapshot(
         "venues": list(GLOBAL_VENUE_IDS),
         "hard_blocked_venues": [HARD_BLOCKED_VENUE_LABEL],
         "rust_kernel_registry": list(RUST_KERNEL_IDS),
+        "live_execution_rails": [r.to_dict() for r in LIVE_EXECUTION_RAILS],
         "summary": summarize_registry(entries),
         "strategies": entries,
         "wrapper_demo_tickets": _demo_tickets(),
@@ -2234,6 +2603,30 @@ __all__ = [
     "GLOBAL_VENUE_IDS",
     "LIFECYCLE_STATUSES",
     "CURATED_CATALOG",
+    "LIVE_RAIL_HL_UNIVERSAL",
+    "LIVE_RAIL_MEV_FLASHLOAN",
+    "LIVE_RAIL_CEX_MULTI_VENUE",
+    "LIVE_RAIL_MT5_GOLD_FX",
+    "LIVE_RAIL_DERIBIT_OPTIONS",
+    "LIVE_RAIL_PREDICTION_WEATHER",
+    "LIVE_RAIL_DEFI_CLMM_YIELD",
+    "LIVE_RAIL_STATUS_BUILT_DISARMED",
+    "LIVE_RAIL_STATUS_HELPER_ONLY",
+    "LIVE_RAIL_STATUS_RETIRED_PERMANENTLY",
+    "VALID_LIVE_RAIL_STATUSES",
+    "QUANT_PROOF_PROVEN_READY",
+    "QUANT_PROOF_COLLECTING",
+    "QUANT_PROOF_RETIRED_FAILED",
+    "QUANT_PROOF_HELPER_NA",
+    "VALID_QUANT_PROOF_GATES",
+    "ARMING_STATE_DISARMED",
+    "LiveExecutionRailSpec",
+    "LIVE_EXECUTION_RAILS",
+    "LIVE_RAIL_IDS",
+    "LIVE_RAIL_BY_ID",
+    "CURATED_STRATEGY_LIVE_RAIL_MAP",
+    "PROVEN_READY_STRATEGY_IDS",
+    "resolve_strategy_live_rail_binding",
     "UniversalAdapterError",
     "UniversalSignal",
     "InfraTelemetry",
