@@ -31,6 +31,7 @@ import math
 import os
 import sys
 import urllib.request
+from decimal import Decimal, Inexact, localcontext
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
@@ -418,12 +419,12 @@ def run(folder: Path = ROOT, now: Optional[pd.Timestamp] = None, fetch: Callable
     return _locked(folder, wait, lambda: _run(Path(folder), now, fetch, send, account or account_post))
 
 
-def _locked(folder: Path, wait: float, work: Callable) -> dict:
+def _locked(folder: Path, wait: float, work: Callable, lock: str = ".writer.lock") -> dict:
     from ..compact import _try_lock, _unlock
     import time as _time
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    fd = os.open(folder / ".writer.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    fd = os.open(folder / lock, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         stop = _time.monotonic() + wait
         while True:
@@ -473,6 +474,55 @@ def registry_change(folder: Path, add_books: Dict[str, dict], reason: str, now: 
         raw = append(folder, entry)
         return {"seq": entry["seq"], "status": "registered", "anchors": stamp(folder, entry["seq"], lv.line_hash(raw), send)}
     return _locked(folder, wait, work)
+
+
+WATERFALL_LOCK_WAIT_S = 30.0
+
+
+def append_waterfall(folder: Path, kind: str, event_id: str, fields: Dict[str, object], now: Optional[pd.Timestamp] = None,
+                     wait: float = WATERFALL_LOCK_WAIT_S) -> dict:
+    """One profit-waterfall event onto <folder>/waterfall.jsonl (Wave 49 S1-1; ledger_verify.verify_waterfall_reconciliation checks it):
+    bot_mev_realized {bot, realized_usd, gas_usd} (net_usd is worked out here), gas_refill_alert {bot, asset, balance, threshold} or
+    treasury_sweep {amount_usd, to}. Amounts are Decimal or decimal strings, never floats. Idempotent: an event_id already in the chain adds
+    nothing and answers its seq. Refused, with nothing written, when the waterfall does not verify, the time is before its newest line, or the
+    event is bad (a float, NaN or Inf amount, a sweep larger than the pool). Its own lock, so the hourly writer never waits on it. A record
+    only: it moves no funds."""
+    now = pd.Timestamp.now(tz="UTC") if now is None else (now.tz_convert("UTC") if now.tzinfo else now.tz_localize("UTC"))
+    t = now.floor("s").strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def work() -> dict:
+        if not isinstance(event_id, str) or not event_id.strip() or len(event_id) > 128:
+            return {"status": "refused", "problems": ["no event id"]}
+        r = lv.verify_waterfall_reconciliation(folder)
+        if r["problems"]:
+            return {"status": "refused", "problems": r["problems"][:5]}
+        if event_id in r["ids"]:
+            return {"status": "duplicate", "seq": r["ids"][event_id]}
+        if r["entries"] and lv.ts(t) < lv.ts(r["entries"][-1]["t"]):
+            return {"status": "refused", "problems": ["its time is before the newest waterfall line"]}
+        entry = {"seq": len(r["entries"]), "t": t, "prev": r["hashes"][-1] if r["hashes"] else lv.FIRST_PREV, "kind": kind, "id": event_id}
+        try:
+            for k, v in fields.items():
+                if k in {"seq", "t", "prev", "kind", "id", "balances"}:
+                    raise ValueError(f"{k!r} is a reserved waterfall envelope field")
+                if isinstance(v, (float, bool)):
+                    raise ValueError(f"{k} is a {type(v).__name__}, not an exact amount")
+                entry[k] = lv.wf_str(v) if isinstance(v, Decimal) else v
+            if kind == "bot_mev_realized" and "net_usd" not in entry:
+                with localcontext() as ctx:
+                    ctx.prec, ctx.traps[Inexact] = 60, True
+                    entry["net_usd"] = lv.wf_str(lv.wf_dec(entry.get("realized_usd"), "realized_usd") - lv.wf_dec(entry.get("gas_usd"), "gas_usd"))
+            bal = lv.waterfall_apply(r["balances"], entry)
+        except (ValueError, ArithmeticError) as e:
+            return {"status": "refused", "problems": [str(e)[:200]]}
+        entry["balances"] = {k: lv.wf_str(v) for k, v in bal.items()}
+        raw = lv.dumps(entry)
+        with open(Path(folder) / lv.WATERFALL, "ab") as f:
+            f.write(raw + b"\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return {"status": "appended", "seq": entry["seq"], "hash": lv.line_hash(raw), "balances": entry["balances"]}
+    return _locked(folder, wait, work, lock=".waterfall.lock")
 
 
 def _run(folder: Path, now: Optional[pd.Timestamp], fetch: Callable, send: Callable, account: Callable = None) -> dict:

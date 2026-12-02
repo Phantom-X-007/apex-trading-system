@@ -54,6 +54,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from decimal import Decimal, Inexact, localcontext
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -1121,6 +1122,132 @@ def board(r: dict, a: dict) -> List[str]:
     return lines
 
 
+# ------------------------------------------------------------------------------------------------ the profit waterfall (Wave 49 S1-1)
+# A second chain beside ledger.jsonl, in the same folder and the same line format (dumps, line_hash, FIRST_PREV), so the hour lines, their
+# time-stamps and every check above are unchanged. Each line is one event of the zero-cap bots' money: bot_mev_realized (a bot's realized
+# P&L and the gas it spent), gas_refill_alert (a gas wallet under its floor: it moves nothing) and treasury_sweep (pool to treasury). Every
+# amount is a decimal string, never a JSON number, and each line carries the balances after it, which must recompute exactly and conserve
+# pool + treasury == realized - gas. A record only: nothing here moves funds.
+WATERFALL = "waterfall.jsonl"
+WATERFALL_KEYS = {"bot_mev_realized": ("bot", "realized_usd", "gas_usd", "net_usd"), "gas_refill_alert": ("bot", "asset", "balance", "threshold"),
+                  "treasury_sweep": ("amount_usd", "to")}
+WATERFALL_BALANCES = ("realized", "gas", "pool", "treasury")
+_WF_NUM = re.compile(r"-?(0|[1-9]\d{0,14})(\.\d{1,18})?")
+
+
+def wf_dec(v, field: str, low: Optional[Decimal] = None, strict: bool = False) -> Decimal:
+    """A waterfall amount: a plain decimal string under 1e15 with at most 18 places; never a float, int, bool, NaN or Inf. low: its floor
+    (strict: it must be above it)."""
+    if not isinstance(v, str) or not _WF_NUM.fullmatch(v):
+        raise ValueError(f"{field} {v!r} is not a decimal string")
+    d = Decimal(v)
+    if low is not None and (d <= low if strict else d < low):
+        raise ValueError(f"{field} {v} is not {'above' if strict else 'at least'} {low}")
+    return d
+
+
+def wf_str(d: Decimal) -> str:
+    """The one way an amount is written: fixed point, no exponent."""
+    return format(d, "f")
+
+
+def _wf_number(s: str):
+    raise ValueError(f"the JSON number {s} in a waterfall line: amounts are decimal strings")
+
+
+def waterfall_apply(bal: Dict[str, Decimal], e: dict) -> Dict[str, Decimal]:
+    """The balances after one event, exactly (60 digits, any rounding raises). Raises ValueError on an event that is not one of
+    WATERFALL_KEYS with exactly its fields, a bad amount, a net that is not realized - gas, an alert not under its threshold, or a sweep
+    larger than the pool."""
+    kind = e.get("kind")
+    if kind not in WATERFALL_KEYS:
+        raise ValueError(f"kind {kind!r} is not a waterfall event")
+    if set(e) - {"seq", "t", "prev", "kind", "id", "balances"} != set(WATERFALL_KEYS[kind]):
+        raise ValueError(f"a {kind} line holds exactly {', '.join(WATERFALL_KEYS[kind])}")
+    for k in ("bot", "asset", "to"):
+        if k in e and (not isinstance(e[k], str) or not e[k].strip() or e[k] != e[k].strip() or len(e[k]) > 64):
+            raise ValueError(f"{k} {e[k]!r} is not a name")
+    out = dict(bal)
+    with localcontext() as ctx:
+        ctx.prec, ctx.traps[Inexact] = 60, True
+        if kind == "bot_mev_realized":
+            realized, gas, net = wf_dec(e["realized_usd"], "realized_usd"), wf_dec(e["gas_usd"], "gas_usd", Decimal(0)), wf_dec(e["net_usd"], "net_usd")
+            if net != realized - gas:
+                raise ValueError(f"net_usd {net} is not realized_usd - gas_usd ({realized - gas})")
+            out.update(realized=out["realized"] + realized, gas=out["gas"] + gas, pool=out["pool"] + net)
+        elif kind == "gas_refill_alert":
+            if wf_dec(e["balance"], "balance", Decimal(0)) >= wf_dec(e["threshold"], "threshold", Decimal(0), strict=True):
+                raise ValueError("a gas refill alert's balance is not under its threshold")
+        else:
+            amount = wf_dec(e["amount_usd"], "amount_usd", Decimal(0), strict=True)
+            if amount > out["pool"]:
+                raise ValueError(f"sweep {amount} is more than the pool {out['pool']}")
+            out.update(pool=out["pool"] - amount, treasury=out["treasury"] + amount)
+        if out["pool"] + out["treasury"] != out["realized"] - out["gas"]:
+            raise ValueError("the balances do not conserve: pool + treasury != realized - gas")
+    for k, v in out.items():
+        wf_dec(wf_str(v), f"balance {k}")                  # still writable as an amount
+    return out
+
+
+def verify_waterfall_reconciliation(folder: Path, head: Optional[str] = None) -> dict:
+    """Checks <folder>/waterfall.jsonl: the chain (seq, prev, canonical bytes, UTC times never going back), each event id once, no JSON number
+    but seq anywhere, and every line's balances recomputed exactly from the lines before it. head: a newest-line hash kept by someone else,
+    which must be in the chain (it covers the newest line, which no later line names). Returns {"problems", "balances", "hashes", "ids",
+    "entries"}; no file is an empty waterfall that passes."""
+    p = Path(folder) / WATERFALL
+    raw_all = p.read_bytes() if p.exists() else b""
+    problems = ["the waterfall ends in a part-written line"] if raw_all and not raw_all.endswith(b"\n") else []
+    bal = {k: Decimal(0) for k in WATERFALL_BALANCES}
+    hashes: List[str] = []
+    ids: Dict[str, int] = {}
+    entries: List[dict] = []
+    prev, last_t = FIRST_PREV, None
+    lines = (raw_all[:-1] if raw_all.endswith(b"\n") else raw_all).split(b"\n") if raw_all else []
+    for i, raw in enumerate(lines):
+        try:
+            e = json.loads(raw, parse_float=_wf_number, parse_constant=_wf_number)
+            if not isinstance(e, dict) or dumps(e) != raw:
+                raise ValueError("not one canonical JSON object")
+        except ValueError as ex:                              # UnicodeDecodeError included: a flipped byte
+            problems.append(f"waterfall line {i}: {str(ex)[:120]}")
+            break
+        if e.get("seq") != i or isinstance(e.get("seq"), bool):
+            problems.append(f"waterfall line {i}: numbered {e.get('seq')!r}")
+        if e.get("prev") != prev:
+            problems.append(f"waterfall line {i}: does not follow the line before it")
+        try:
+            t = ts(e["t"]) if isinstance(e.get("t"), str) and e["t"].endswith("Z") else None
+        except ValueError:
+            t = None
+        if t is None or (last_t is not None and t < last_t):
+            problems.append(f"waterfall line {i}: its time {e.get('t')!r} is not a UTC time at or after the line before it")
+        last_t = t if t is not None else last_t
+        eid = e.get("id")
+        if not isinstance(eid, str) or not eid.strip() or len(eid) > 128:
+            problems.append(f"waterfall line {i}: no event id")
+        elif eid in ids:
+            problems.append(f"waterfall line {i}: event id {eid!r} is line {ids[eid]}'s")
+        else:
+            ids[eid] = i
+        try:
+            new = waterfall_apply(bal, e)
+            stored = e.get("balances")
+            if not isinstance(stored, dict) or set(stored) != set(WATERFALL_BALANCES):
+                raise ValueError(f"balances are not {', '.join(WATERFALL_BALANCES)}")
+            if {k: wf_dec(stored[k], f"balances.{k}") for k in WATERFALL_BALANCES} != new:
+                raise ValueError("its balances do not recompute")
+            bal = new
+        except (ValueError, ArithmeticError) as ex:
+            problems.append(f"waterfall line {i} ({e.get('kind')}): {str(ex)[:160]}")
+        prev = line_hash(raw)
+        hashes.append(prev)
+        entries.append(e)
+    if head is not None and head not in hashes:
+        problems.append(f"the held head {str(head)[:16]}... is not in the waterfall: it was cut back or rewritten")
+    return {"problems": problems, "balances": bal, "hashes": hashes, "ids": ids, "entries": entries}
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("folder", nargs="?", default="state/ledger")
@@ -1131,6 +1258,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     r = replay(Path(x.folder))
     a = anchors(Path(x.folder), r["hashes"], x.online)
     bad = r["problems"] + a["problems"] + coverage_problems(a) + check_inputs(Path(x.folder), r["entries"])
+    if (Path(x.folder) / WATERFALL).exists():                 # the profit waterfall, where one is kept: its own chain and balances
+        w = verify_waterfall_reconciliation(Path(x.folder))
+        bad += w["problems"]
+        print(f"Profit waterfall: {len(w['entries'])} lines, " + ", ".join(f"{k} {wf_str(v)}" for k, v in w["balances"].items()))
     for f in x.held:
         bad += held_problems(r["hashes"], held_heads(Path(f)))
     if x.files:

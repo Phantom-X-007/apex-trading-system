@@ -164,6 +164,27 @@ def read_targets(path: Path = TARGETS) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def targets_seal(doc: Mapping) -> str:
+    """sha256 over a targets document's canonical compact JSON without its content_sha256, the seal apex/fund/hl_sameday_writer.py writes
+    (rebuilt here, as the live graph must not import that writer). NaN or Inf anywhere raises ValueError."""
+    body = {k: v for k, v in doc.items() if k != "content_sha256"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def check_targets_seal(doc: Mapping) -> bool:
+    """True when the document carries a content_sha256 that matches its content, False when it carries none (an unsealed file: the caller's
+    other checks decide). Raises ValueError on a seal that is present and not a 64-hex digest or does not match, so a torn or edited file
+    never reads as sealed."""
+    digest = doc.get("content_sha256")
+    if digest is None and "content_sha256" not in doc:
+        return False
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError("content_sha256 is not a sha256 hex digest")
+    if digest != targets_seal(doc):
+        raise ValueError("content_sha256 does not match the targets")
+    return True
+
+
 def data_age_hours(as_of: str, now: pd.Timestamp) -> float:
     """as_of labels a daily bar, which closes 24 hours after its label."""
     return (now - (pd.Timestamp(as_of) + pd.Timedelta(days=1))) / pd.Timedelta(hours=1)

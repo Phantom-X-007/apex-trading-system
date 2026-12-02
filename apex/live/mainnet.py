@@ -1098,6 +1098,7 @@ def _audit_target_path(cfg: Mapping) -> Optional[Path]:
 # place of the day-late one. OFF until the owner sets config carry_sameday to true (after the Phase-A gate reads READY_FOR_OWNER_LIVE_SWITCH).
 # On, the stack and stack_core runners read CARRY_SAMEDAY_TARGETS, written in hl_core_targets.json's own format, only while it reads as
 # targets of finite weights no older than the runners' data-age limit; otherwise the day-late file stays in use and readiness says why.
+# Wave 49 S1-1: a content_sha256 seal it carries must match (hx.check_targets_seal), and the Phase-A coverage gate (_sameday_coverage_gate) must pass.
 # stack_combo's netted file has no same-day twin, so it is unchanged.
 CARRY_SAMEDAY_TARGETS = Path("state/fund/hl_shadow/hl_core_sameday_targets.json")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -1170,9 +1171,24 @@ def carry_targets(cfg: Mapping, now: Optional[pd.Timestamp] = None) -> Tuple[Pat
         age, stamp_label = _sameday_age_hours(t, now)
         if not (math.isfinite(age) and 0.0 <= age <= se.LIMITS_MAX.max_data_age_h):
             raise ValueError(f"as_of {stamp_label} is {age:.1f} h old")
+        hx.check_targets_seal(t)                     # a content_sha256 that is there must match: the writer's own seal (Wave 49 S1-1)
+        _sameday_coverage_gate(t, cfg)
     except Exception as e:                           # missing, torn, stale or not targets: the proven day-late file, never no file
         return late, f"carry_sameday is on, but {CARRY_SAMEDAY_TARGETS.name} is not usable ({type(e).__name__}: {str(e)[:80]}): day-late carry in use"
     return CARRY_SAMEDAY_TARGETS, f"same-day carry signal ({CARRY_SAMEDAY_TARGETS.name}, as of {stamp_label})"
+
+
+def _sameday_coverage_gate(t: Mapping, cfg: Mapping) -> None:
+    """The Phase-A coverage gate on the same-day file. A coverage_ok the file states (top level or in provenance) must be the JSON value
+    true; when config carry_sameday_require_coverage is present and anything other than JSON false (fail-closed on malformed values),
+    a file that states no coverage_ok is refused too. Raises."""
+    prov = t.get("provenance")
+    stated = [d["coverage_ok"] for d in (t, prov if isinstance(prov, Mapping) else {}) if "coverage_ok" in d]
+    if any(v is not True for v in stated):
+        raise ValueError(f"Phase-A coverage_ok is {stated!r}, not true")
+    req = cfg.get("carry_sameday_require_coverage", False)
+    if not stated and req is not False:
+        raise ValueError(f"Phase-A coverage gate required (carry_sameday_require_coverage={req!r}), but the file states no coverage_ok")
 
 
 def _renorm_scale(legs: Mapping, scale: Decimal, cap: Decimal) -> Decimal:
@@ -1502,24 +1518,25 @@ def run_kwargs(cfg: dict, preview: bool = False) -> dict:
     if (cfg.get("runner") or "stack_combo") not in MAINNET_RUNNERS:     # 2026-11-20 review: any other name fell through to the combo path
         raise ValueError(f"mainnet runner {cfg.get('runner')!r} is not one of {MAINNET_RUNNERS}")
     path = carry_targets(cfg)[0]                     # the day-late file unless carry_sameday is on and its file is usable
+    ramp = {"fade_ramp_step": 0 if cfg["fade_ramp_step"] is None else cfg["fade_ramp_step"]} if "fade_ramp_step" in cfg else {}     # explicit null fails closed to step 0
     if cfg.get("runner") == "stack_core":
         from ..desk.risk import RiskLimits
         limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
         carry = _renormed(lambda now, state=BOOK, equity=None, book=None: se._core_carry(now, state=state, equity=equity, book=book, mult=MAINNET_CORE_CARRY_MULT), cfg, path)
         return dict(targets_path=path, extras=se._core_extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
-                    net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=False, max_dd=cfg["max_dd"], max_day=cfg["max_day"])
+                    net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=False, max_dd=cfg["max_dd"], max_day=cfg["max_day"], **ramp)
     if cfg.get("runner") == "stack":
         from ..desk.risk import RiskLimits
         limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
         carry = (lambda now: (1.0, "preview: the stack runner's carry at 1x")) if preview else _renormed(mainnet_carry, cfg, path)
         return dict(targets_path=path, extras=no_extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
-                    net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=False, max_dd=cfg["max_dd"], max_day=cfg["max_day"])
+                    net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=False, max_dd=cfg["max_dd"], max_day=cfg["max_day"], **ramp)
     extras = (lambda now: dynamic.combo_extras(now)) if preview else mainnet_extras
     carry = (lambda now: (dynamic.combo_shares(dynamic.allocate(now))[1], "preview: the testnet book's carry lever")) if preview else _renormed(mainnet_carry, cfg, path)
     from ..desk.risk import RiskLimits
     limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
     return dict(targets_path=path, extras=extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
-                net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=False, max_dd=cfg["max_dd"], max_day=cfg["max_day"])
+                net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=False, max_dd=cfg["max_dd"], max_day=cfg["max_day"], **ramp)
 
 
 def sleeve_kwargs(cfg: Mapping, spot) -> dict:
