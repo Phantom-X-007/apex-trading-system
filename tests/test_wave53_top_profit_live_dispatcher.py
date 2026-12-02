@@ -210,7 +210,7 @@ def launcher(tmp_path, mode, *, armed=None, caps=None):
 
 
 BLEEDER_BLOCKED = {"LIQUIDATION_REBOUND", "alpha.liquidation_cascade_rebound"}      # the -222.78 USD sticky seed
-MT5_GROUPS = {"GOLD_PAXG_TREND_CARRY", "MACRO_ETF_RISK_PARITY_TREND"}              # multi-leg groups with an MT5 (live-locked) leg
+MT5_GROUPS = {"GOLD_PAXG_TREND_CARRY", "MACRO_ETF_RISK_PARITY_TREND"}              # multi-leg groups with an MT5 leg
 
 
 def all_signals():
@@ -242,7 +242,8 @@ def test_constants_mainnet_only_and_not_live_capable():
 def test_ast_zero_lane_a_zero_network_zero_float_and_not_live_reachable():
     tree = ast.parse((ROOT / MODULE).read_text(encoding="utf-8"))
     stdlib_ok = {"__future__", "hashlib", "json", "re", "time", "dataclasses", "datetime", "decimal", "types", "typing"}
-    lane_b_ok = {"defi_yield_clmm_exec", "flashloan_mev_coordinator", "hl_universal_router", "universal_fleet_launcher"}
+    lane_b_ok = {"defi_yield_clmm_exec", "flashloan_mev_coordinator", "hl_universal_router",
+                 "mainnet_fleet_wiring", "universal_fleet_launcher"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             assert {a.name.split(".")[0] for a in node.names} <= stdlib_ok, ast.dump(node)
@@ -331,7 +332,7 @@ def test_coverage_inventory_is_complete_and_deterministic():
     assert inv["active_strategies"] == f"{len(D._ACTIVE_ROWS)}/{len(D._ACTIVE_ROWS)}"
     assert inv["testnet_allowed"] is False and inv["strict_mainnet_only"] is True and inv["retired_losers_blocked"] is True
     assert inv["live_order_capable"] is False and inv["auto_blocked_bleeders"] == {"liquidation_rebound": "-222.78"}
-    assert inv["live_locked_rails"] == {"MT5_GOLD_FX_BRIDGE": "MT5_READ_ONLY_TESTER_DEMO_ONLY"}
+    assert inv["live_locked_rails"] == {}
     assert inv["atomic_group_preflight"] is True and inv["execution_envelope_required_live"] is True
     assert inv == D.coverage_inventory() and len(inv["inventory_sha256"]) == 64
     assert D.TopProfitLiveDispatcher().coverage_inventory() == inv
@@ -348,18 +349,17 @@ def test_every_catalog_entry_builds_and_runs_through_the_real_launcher_in_shadow
     fl, rails = launcher(tmp_path, F.MODE_SHADOW_DRY_RUN)
     out = D.TopProfitLiveDispatcher().dispatch_batch(fl, batch)                 # shadow needs no envelope sink
     rep = out["cycle"]
-    assert {g["strategy_id"] for g in out["omitted_groups"]} == MT5_GROUPS      # never half a group, not even in shadow
-    assert all(any("RAIL_LIVE_LOCKED" in r for rs in g["reasons"].values() for r in rs) for g in out["omitted_groups"])
+    assert out["omitted_groups"] == []                                          # all 7 rails armed & unlocked (MT5 authorized)
     assert rep["live_capital_at_risk_usd"] == "0" and all(d["status"] == "SHADOW_EVALUATED" for d in rep["decisions"])
     assert all(h.submitted == [] for h in rails.values())
-    for d in rep["decisions"]:
-        if d["rail_id"] == D.RAIL_MT5:
-            assert not d["would_dispatch_live"] and "RAIL_LIVE_LOCKED:MT5_READ_ONLY_TESTER_DEMO_ONLY" in d["live_block_reasons"]
-        else:
-            assert d["would_dispatch_live"], d
+    assert all(d["would_dispatch_live"] for d in rep["decisions"])
     assert rep["center_book"]["crossed_same_rail"] == []
     assert set(out["execution_envelopes"]) == {d["intent_id"] for d in rep["decisions"]}
     assert F.verify_fleet_journal(tmp_path / F.JOURNAL_NAME)["ok"]
+    fl_no_mt5, _ = launcher(tmp_path / "no_mt5", F.MODE_SHADOW_DRY_RUN, armed=[r for r in F.VENUE_RAILS if r != D.RAIL_MT5])
+    out_no_mt5 = D.TopProfitLiveDispatcher().dispatch_batch(fl_no_mt5, batch)   # disarmed MT5 omits MT5 groups whole
+    assert {g["strategy_id"] for g in out_no_mt5["omitted_groups"]} == MT5_GROUPS
+    assert all(any("VENUE_NOT_ARMED" in r for rs in g["reasons"].values() for r in rs) for g in out_no_mt5["omitted_groups"])
 
 
 def test_every_catalog_entry_dispatches_live_owner_armed_with_fake_rails(tmp_path):
@@ -371,18 +371,12 @@ def test_every_catalog_entry_dispatches_live_owner_armed_with_fake_rails(tmp_pat
     out = D.TopProfitLiveDispatcher().dispatch_batch(fl, batch, envelope_sink=lambda env: bound.append(dict(env)) or True)
     rep = out["cycle"]
     assert out["halt_reports"] == [] and out["envelope_bound"] is True and out["envelope_unbound_refused"] == []
-    assert {g["strategy_id"] for g in out["omitted_groups"]} == MT5_GROUPS
-    by_status = {}
-    for d in rep["decisions"]:
-        by_status.setdefault((d["rail_id"] == D.RAIL_MT5, d["status"]), []).append(d)
-    assert set(by_status) == {(False, "DISPATCHED"), (True, "BLOCKED")}
-    assert all("RAIL_LIVE_LOCKED:MT5_READ_ONLY_TESTER_DEMO_ONLY" in d["live_block_reasons"] for d in by_status[(True, "BLOCKED")])
-    assert rails[D.RAIL_MT5].submitted == []
+    assert out["omitted_groups"] == []
+    assert all(d["status"] == "DISPATCHED" for d in rep["decisions"])
     for r in F.VENUE_RAILS:
-        if r != D.RAIL_MT5:
-            assert rails[r].submitted, r
+        assert rails[r].submitted, r
     sent = {o["intent_id"]: o for h in rails.values() for o in h.submitted}
-    assert len(sent) == len(by_status[(False, "DISPATCHED")]) and set(sent) <= set(bound[0])
+    assert len(sent) == len(rep["decisions"]) and set(sent) <= set(bound[0])
     for e in batch.executables:
         if e.intent.intent_id in sent:
             o = sent[e.intent.intent_id]
@@ -390,8 +384,7 @@ def test_every_catalog_entry_dispatches_live_owner_armed_with_fake_rails(tmp_pat
             assert isinstance(o["notional_usd"], Decimal) and o["reduce_only"] is False
     assert F.verify_fleet_journal(tmp_path / F.JOURNAL_NAME)["ok"]
     again = D.TopProfitLiveDispatcher().dispatch_batch(fl, build(signals, book), envelope_sink=ACCEPT)   # retries never double
-    assert all("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED" in d["live_block_reasons"] for d in again["cycle"]["decisions"]
-               if d["rail_id"] != D.RAIL_MT5)
+    assert all("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED" in d["live_block_reasons"] for d in again["cycle"]["decisions"])
     assert any("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED" in rs for g in again["omitted_groups"] for rs in g["reasons"].values())
     assert len({o["intent_id"] for h in rails.values() for o in h.submitted}) == len(sent)
 
@@ -520,7 +513,7 @@ def test_engine5_clmm_needs_verified_hedge_and_health_factor():
 def test_mt5_and_hl_legs_need_a_protective_stop_on_the_losing_side():
     batch = one("GOLD_PAXG_TREND_CARRY")
     mt5 = [e for e in batch.executables if e.intent.rail_id == D.RAIL_MT5][0]
-    assert mt5.metadata["stop_price"] is not None and mt5.metadata["rail_live_locked"] == "MT5_READ_ONLY_TESTER_DEMO_ONLY"
+    assert mt5.metadata["stop_price"] is not None and mt5.metadata["rail_live_locked"] is None
     assert batch.execution_envelopes[mt5.intent.intent_id]["stop_price"] == mt5.metadata["stop_price"]
     no_sl = lambda s, b: s["legs"][1].pop("stop_price")  # noqa: E731
     assert code(one("GOLD_PAXG_TREND_CARRY", no_sl)) == "MT5_PROTECTIVE_SL_REQUIRED"
@@ -581,9 +574,9 @@ def test_bubloo_tail_puts_funded_by_at_most_25pct_of_realized_funding():
 def test_micro_canary_clips_openings_never_reductions_halt_or_flatten():
     assert one("STACK_OMNI_ALL_PILLARS").intents[0].notional_usd == Decimal("25")
     assert one("STACK_OMNI_ALL_PILLARS", cap="50").intents[0].notional_usd == Decimal("50")
-    for bad in ("50.01", "0", Decimal("50") * 2, 25.0, True, "NaN", "12.345"):
-        with pytest.raises(ValueError):
-            one("STACK_OMNI_ALL_PILLARS", cap=bad)
+    for bad, expect in (("50.01", "CANARY_CAP_TOO_HIGH"), ("0", "NON_POSITIVE_VALUE"), (Decimal("50") * 2, "CANARY_CAP_TOO_HIGH"),
+                        (25.0, "INVALID_NUMBER"), (True, "INVALID_NUMBER"), ("NaN", "INVALID_NUMBER"), ("12.345", "INVALID_NUMBER")):
+        assert code(one("STACK_OMNI_ALL_PILLARS", cap=bad)) == expect
     ids = {one("STACK_OMNI_ALL_PILLARS", cap=c).intents[0].intent_id for c in ("5", "25", "50")}
     assert len(ids) == 1                                                       # the cap never changes the idempotent id
     scaled = D.TopProfitLiveDispatcher(mode=D.MODE_LIVE_MAINNET_SCALED)

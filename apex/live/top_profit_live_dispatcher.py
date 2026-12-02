@@ -6,8 +6,8 @@ apex.live.universal_fleet_launcher.StrategyIntent rows for UniversalFleetLaunche
 entry point imports it (tests/test_live_reachability.py), so LIVE_ORDER_CAPABLE is False. The launcher keeps arming (master and
 per-rail env flags), caps, the proof gate, Center Book netting, the write-ahead journal and the halt path, and every rail module keeps
 its own venue gates. This module adds the gates that need the whole signal (paired legs, wings, ladders, budgets) before any leg
-reaches a rail. MT5_GOLD_FX_BRIDGE intents are built (with their protective SL) but the launcher keeps that rail LIVE-LOCKED under
-the owner's standing MT5 read-only rule; nothing here lifts it.
+reaches a rail. MT5_GOLD_FX_BRIDGE intents are built (with their protective SL) and eligible like all 7 rails (MT5 is live-authorized
+and unlocked in universal_fleet_launcher.LIVE_LOCKED_RAILS == {}, strictly disarmed by default until owner-armed).
 
 MAINNET ONLY. STRICT_MAINNET_ONLY is True and TESTNET_ALLOWED is False: a signal or market state not marked MAINNET, a leg or quote
 marked anything else (any key spelled "network" in any case), a testnet / demo / paper / sandbox / devnet flag (any key case) that
@@ -82,7 +82,7 @@ from decimal import (
     Rounded,
 )
 from types import MappingProxyType
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .defi_yield_clmm_exec import ALLOWED_PROTOCOLS, CLMM_PROTOCOLS, MAX_RESIDUAL_DELTA_FRAC, MIN_POST_HF
 from .flashloan_mev_coordinator import (
@@ -94,6 +94,7 @@ from .flashloan_mev_coordinator import (
     STANDALONE_BOTS,
 )
 from .hl_universal_router import HIP3_DEXES, MAX_CLOCK_SKEW_MS, MAX_QUOTE_AGE_MS, PRICE_BAND, STOP_MAX_DIST
+from .mainnet_fleet_wiring import MainnetFleetRuntime
 from .universal_fleet_launcher import (
     LIVE_LOCKED_RAILS,
     MODE_LIVE_OWNER_ARMED,
@@ -374,7 +375,7 @@ _ACTIVE_ROWS: Tuple[str, ...] = (
     "alpha.asia_breakout|SESSION|MT5", "alpha.basis_term_structure_alpha|CARRY|CEX", "alpha.fast_hull|TREND|MT5",
     "alpha.frama_regime|TREND|HL", "alpha.intraday_breadth_engine|TREND|HL",
     "alpha.liquidation_cascade_rebound|LIQUIDATION_ORACLE|HL", "alpha.lst_peg_yield_arb|FLOW_DISTRESS|DEFI", "alpha.smc|TREND|HL",
-    "alpha.trend_vt|TREND|HL", "carry_exec.engine|CARRY|CEX", "carry_exec.venue_adapters|CARRY|HL",
+    "alpha.trend_vt|TREND|HL", "carry_exec.engine|CARRY|CEX",
     "carry_exec.ws_book_cache|CARRY|CEX", "ground_truth.g1_g3_public_recorders|GROUND_TRUTH|HL",
     "ground_truth.thermal_and_onchain|GROUND_TRUTH|HL", "liq_desk.cascade_and_radar|LIQUIDATION_ORACLE|HL",
     "liq_desk.o1_liquidator_shadow|LIQUIDATION_ORACLE|MEV", "liq_desk.o2_o4_cascade_and_radar|LIQUIDATION_ORACLE|HL",
@@ -935,9 +936,14 @@ class TopProfitLiveDispatcher:
         if isinstance(signals, (str, bytes)) or isinstance(signals, Mapping) or not isinstance(signals, (list, tuple)):
             raise TypeError("signals must be a list of signal mappings")
         now = time.time_ns() // 1_000_000 if now_ms is None else _ms(now_ms, "now_ms")
-        ctx = _Ctx(now=now, cap=self._canary_cap(micro_canary_cap_usd))
         all_err: Optional[DispatchRefusal] = None
         open_err: Optional[DispatchRefusal] = None
+        cap: Optional[Decimal] = None
+        try:
+            cap = self._canary_cap(micro_canary_cap_usd)
+        except DispatchRefusal as exc:
+            open_err = exc
+        ctx = _Ctx(now=now, cap=cap)
         quotes: Mapping[str, Any] = {}
         if not isinstance(market_state, Mapping):
             all_err = DispatchRefusal("MALFORMED_MARKET_STATE", "market_state must be a mapping")
@@ -949,13 +955,14 @@ class TopProfitLiveDispatcher:
             q = market_state.get("quotes", {})
             if isinstance(q, Mapping):
                 quotes = q
-            else:
+            elif open_err is None:
                 open_err = DispatchRefusal("MALFORMED_MARKET_STATE", "quotes must be a mapping")
             if all_err is None:                                    # never learn bleeders or budgets from a non-mainnet state
                 try:
                     self._absorb_bleeders(market_state.get("family_net_pnl_usd"))
                 except DispatchRefusal as exc:
-                    open_err = exc
+                    if open_err is None:
+                        open_err = exc
                 if market_state.get("realized_funding_usd") is not None:
                     try:
                         ctx.tail_anchor = _dec(market_state.get("realized_funding_usd"), "realized_funding_usd", positive=True)
@@ -1002,20 +1009,21 @@ class TopProfitLiveDispatcher:
                              halt_requests=tuple(MappingProxyType(h) for h in halts))
 
     # ---- dispatch
-    def dispatch_batch(self, launcher: UniversalFleetLauncher, batch: DispatchBatch, *,
+    def dispatch_batch(self, launcher: Union[UniversalFleetLauncher, MainnetFleetRuntime], batch: DispatchBatch, *,
                        envelope_sink: Optional[Callable[[Mapping[str, Mapping[str, Any]]], Any]] = None) -> Dict[str, Any]:
-        """HALT requests first (never gated), then atomic group preflight, envelope binding and one launcher cycle. The launcher still
-        applies every arming, cap, proof, netting, journal and halt gate of its own."""
-        if not isinstance(launcher, UniversalFleetLauncher):
-            raise TypeError("launcher must be a UniversalFleetLauncher")
+        """HALT requests first (never gated), then atomic group preflight, envelope binding and one launcher/runtime cycle. The
+        launcher/runtime still applies every arming, cap, proof, netting, journal and halt gate of its own."""
+        if not isinstance(launcher, (UniversalFleetLauncher, MainnetFleetRuntime)):
+            raise TypeError("launcher must be a UniversalFleetLauncher or MainnetFleetRuntime")
         if not isinstance(batch, DispatchBatch):
             raise TypeError("batch must be a DispatchBatch")
         if envelope_sink is not None and not callable(envelope_sink):
             raise TypeError("envelope_sink must be callable")
+        fl = launcher.launcher if isinstance(launcher, MainnetFleetRuntime) else launcher
         halt_reports = [launcher.emergency_global_halt(
             f"TOP_PROFIT_HALT:{_clean(h.get('strategy_id', 'unspecified'))}:{_clean(h.get('reason', 'unspecified'))}")
             for h in batch.halt_requests]
-        keep, omitted = self._preflight(launcher, batch)
+        keep, omitted = self._preflight(fl, batch)
         all_envelopes = batch.execution_envelopes
         envelopes = {e.intent.intent_id: all_envelopes[e.intent.intent_id] for e in keep}
         bound, bind_error = False, None
@@ -1025,7 +1033,7 @@ class TopProfitLiveDispatcher:
             except Exception as exc:                                   # a failing sink binds nothing
                 bind_error = type(exc).__name__
         unbound: List[Dict[str, str]] = []
-        if launcher.mode == MODE_LIVE_OWNER_ARMED and not bound:
+        if fl.mode == MODE_LIVE_OWNER_ARMED and not bound:
             unbound = [{"intent_id": e.intent.intent_id, "group_id": e.group_id, "code": "EXECUTION_ENVELOPE_UNBOUND"}
                        for e in keep if not e.intent.reduce_only]
             keep = [e for e in keep if e.intent.reduce_only]              # reductions are never held back
@@ -1035,16 +1043,41 @@ class TopProfitLiveDispatcher:
                 "execution_envelopes": {e.intent.intent_id: envelopes[e.intent.intent_id] for e in keep}}
 
     @staticmethod
-    def _preflight(launcher: UniversalFleetLauncher, batch: DispatchBatch) -> Tuple[List[ExecutableIntent], List[Dict[str, Any]]]:
-        """Simulates the launcher's per-leg gates, same-rail crosses and cumulative per-rail caps in its own (rail, intent_id) order,
-        and drops every multi-leg opening group with any leg that would be blocked, so no group is ever split across the cycle."""
-        status = launcher.status()
+    def _handler_opening_refusals(handler: Any, notional: Decimal, reserved_orders: int,
+                                  reserved_notional: Decimal) -> List[str]:
+        fn = getattr(handler, "opening_refusals", None)
+        if not callable(fn):
+            return []
+        try:
+            res = fn(notional, reserved_orders=reserved_orders, reserved_notional=reserved_notional)
+        except TypeError:
+            try:
+                res = fn(notional)
+            except Exception as exc:
+                return [f"HANDLER_PREFLIGHT_ERROR:{type(exc).__name__}"]
+        except Exception as exc:
+            return [f"HANDLER_PREFLIGHT_ERROR:{type(exc).__name__}"]
+        return [_clean(str(x), 120) for x in res] if res else []
+
+    @classmethod
+    def _preflight(cls, launcher: Union[UniversalFleetLauncher, MainnetFleetRuntime],
+                   batch: DispatchBatch) -> Tuple[List[ExecutableIntent], List[Dict[str, Any]]]:
+        """Simulates the launcher's and handlers' per-leg gates, same-rail crosses and cumulative per-rail caps/reservations in
+        admission order, dropping every multi-leg opening group with any blocked leg so no group is ever split across the cycle."""
+        fl = launcher.launcher if isinstance(launcher, MainnetFleetRuntime) else launcher
+        status = fl.status()
         caps = {r: Decimal(c) for r, c in status.get("caps_usd", {}).items()}
-        handlers = getattr(launcher, "_handlers", {})            # the launcher's registered rail handlers (Lane B sibling)
+        handlers = getattr(fl, "_handlers", {})                  # the launcher's registered rail handlers (Lane B sibling)
+
+        def check_handler(rail_id: str, notional: Decimal, n: int, amt: Decimal) -> List[str]:
+            h = handlers.get(rail_id)
+            if h is None or (fl.mode != MODE_LIVE_OWNER_ARMED and getattr(h, "mode", None) == "PAPER_SHADOW"):
+                return []
+            return cls._handler_opening_refusals(h, notional, n, amt)
 
         def static_reasons(it: StrategyIntent) -> List[str]:
             r: List[str] = []
-            if not launcher.venue_armed(it.rail_id):
+            if not fl.venue_armed(it.rail_id):
                 r.append("VENUE_NOT_ARMED")
             if it.rail_id in LIVE_LOCKED_RAILS:
                 r.append(f"RAIL_LIVE_LOCKED:{LIVE_LOCKED_RAILS[it.rail_id]}")
@@ -1057,8 +1090,9 @@ class TopProfitLiveDispatcher:
                 r.append("PROOF_GATE_NOT_PASSED")
             if it.expected_slippage_bps > it.max_slippage_bps:
                 r.append("SLIPPAGE_ABOVE_LIMIT")
-            if launcher.journal.was_dispatched(it.intent_id):
+            if fl.journal.was_dispatched(it.intent_id):
                 r.append("DUPLICATE_INTENT_ID_ALREADY_DISPATCHED")
+            r.extend(check_handler(it.rail_id, it.notional_usd, 0, Decimal(0)))
             return r
 
         groups: Dict[str, List[ExecutableIntent]] = {}
@@ -1087,20 +1121,48 @@ class TopProfitLiveDispatcher:
                 dropped[g] = {e.intent.intent_id: ["CENTER_BOOK_CROSS_SAME_RAIL"] for e in groups[g]
                               if (e.intent.rail_id, e.intent.symbol) in crossed}
         used: Dict[str, Decimal] = {r: Decimal(0) for r in VENUE_RAILS}
-        for g in order:                                            # caps, greedy in the launcher's admission order
+        res_orders: Dict[str, int] = {r: 0 for r in VENUE_RAILS}
+        res_notional: Dict[str, Decimal] = {r: Decimal(0) for r in VENUE_RAILS}
+        for g in order:                                            # caps + handler reservations, greedy in admission order
             if g in dropped:
                 continue
-            legs = groups[g]
+            legs = sorted(groups[g], key=lambda x: (VENUE_RAILS.index(x.intent.rail_id), x.intent.intent_id))
             if any(static[e.intent.intent_id] or (e.intent.rail_id, e.intent.symbol) in crossed for e in legs):
                 continue                                           # a lone leg the launcher will block: it uses no cap
             need: Dict[str, Decimal] = {}
             for e in legs:
                 need[e.intent.rail_id] = _EXACT.add(need.get(e.intent.rail_id, Decimal(0)), e.intent.notional_usd)
-            if all(_EXACT.add(used[r], n) <= caps[r] for r, n in need.items()):
+            cap_ok = all(_EXACT.add(used[r], n) <= caps[r] for r, n in need.items())
+            tent_orders: Dict[str, int] = {}
+            tent_notional: Dict[str, Decimal] = {}
+            h_refusals: Dict[str, List[str]] = {}
+            for e in legs:
+                r = e.intent.rail_id
+                cur_n = res_orders[r] + tent_orders.get(r, 0)
+                cur_amt = _EXACT.add(res_notional[r], tent_notional.get(r, Decimal(0)))
+                if cur_n > 0 or cur_amt > 0:
+                    why = check_handler(r, e.intent.notional_usd, cur_n, cur_amt)
+                    if why:
+                        h_refusals[e.intent.intent_id] = why
+                tent_orders[r] = tent_orders.get(r, 0) + 1
+                tent_notional[r] = _EXACT.add(tent_notional.get(r, Decimal(0)), e.intent.notional_usd)
+            if cap_ok and not h_refusals:
                 for r, n in need.items():
                     used[r] = _EXACT.add(used[r], n)
+                for r, cnt in tent_orders.items():
+                    res_orders[r] += cnt
+                    res_notional[r] = _EXACT.add(res_notional[r], tent_notional[r])
             elif len(legs) > 1:
-                dropped[g] = {e.intent.intent_id: ["VENUE_CAP_EXCEEDED"] for e in legs}
+                reasons_map: Dict[str, List[str]] = {}
+                for e in legs:
+                    rs: List[str] = []
+                    if not cap_ok and _EXACT.add(used[e.intent.rail_id], need[e.intent.rail_id]) > caps[e.intent.rail_id]:
+                        rs.append("VENUE_CAP_EXCEEDED")
+                    if e.intent.intent_id in h_refusals:
+                        rs.extend(h_refusals[e.intent.intent_id])
+                    if rs:
+                        reasons_map[e.intent.intent_id] = rs
+                dropped[g] = reasons_map or {e.intent.intent_id: ["VENUE_CAP_EXCEEDED"] for e in legs}
         keep = [e for e in batch.executables if e.intent.reduce_only or e.group_id not in dropped]
         omitted = [{"group_id": g, "signal_id": groups[g][0].signal_id, "strategy_id": groups[g][0].intent.strategy_id,
                     "intent_ids": [e.intent.intent_id for e in groups[g]], "reasons": reasons}

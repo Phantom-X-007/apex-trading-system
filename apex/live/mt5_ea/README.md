@@ -106,9 +106,10 @@ t = Mt5BridgeTransport(bridge_dir=r"C:\Users\<you>\AppData\Roaming\MetaQuotes\Te
 print(t.heartbeat_age_ms(), t.heartbeat()["trade_mode"], t.heartbeat()["symbol_specs"]["XAUUSD"])
 ```
 
-`require_real_account=True` is the W53-1 transport's switch: openings only against a REAL heartbeat, DEMO and CONTEST
-refused. A transport build without that keyword ships demo-only and must instead be built with
-`require_demo_account=False` (otherwise a REAL heartbeat refuses every opening with `MT5_OWNER_POLICY_DEMO_ONLY`).
+`Mt5BridgeTransport` defaults to `require_real_account=True` and `require_demo_account=False` (W53-1): openings are only
+allowed against a REAL heartbeat, while DEMO and CONTEST are refused (and `APEX_MT5_BRIDGE_ARMED` still ships disarmed).
+Passing `require_real_account=True` explicitly keeps that posture self-documenting; never pass `require_demo_account=True`
+against a REAL heartbeat (that refuses every opening with `MT5_OWNER_POLICY_DEMO_ONLY`; keep `require_demo_account=False`).
 
 `heartbeat_age_ms()` must stay under 5000. When the EA is removed from the chart it deletes `heartbeat.json`, so the
 transport refuses openings at once.
@@ -126,26 +127,40 @@ transport refuses openings at once.
 1. EA properties > **Inputs**: `InpLiveArmed = true`, `InpRequireRealAccount = true`, keep `InpMaxLotPerOrder = 0.01`.
 2. Python side, same session: the owner sets `APEX_MT5_BRIDGE_ARMED=1` and builds the transport with
    `require_real_account=True` and `hedging_account=True` (it must match the heartbeat's `margin_mode`).
-3. One 0.01-lot XAUUSD opening with a protective stop below the bid:
+3. One 0.01-lot XAUUSD opening with a protective stop below the bid, then wait for the EA's terminal outbox ack:
 
 ```python
+import time
 from decimal import Decimal
 ack = t.send({"venue": "icmarkets_mt5", "symbol": "XAUUSD", "side": "BUY", "volume": Decimal("0.01"),
               "sl": Decimal("<bid minus your stop distance, 2 decimals>"), "cloid": "<rail cloid>", "reduce_only": False})
 print(ack)                      # {"accepted": True, "status": "queued", ...}
-print(t.lookup("<rail cloid>"))  # status "filled", filled_amount Decimal("0.01"), position_ticket
+res = None
+for _ in range(40):             # wait for the EA to write a terminal outbox ack (past queued/in_flight/placed/unknown)
+    res = t.lookup("<rail cloid>")
+    if res and res.get("status") not in ("queued", "in_flight", "placed", "unknown"):
+        break
+    time.sleep(0.25)
+print(res)                      # status "filled"/"partially_filled", filled_amount, position_ticket
 ```
 
-4. In MT5 **Toolbox > Trade**: one 0.01 XAUUSD position, comment = the cloid's 24-character comment, magic 530001,
-   stop loss set. `outbox/<comment>.json` holds the same ticket.
-5. Close it with a reduction naming that ticket:
+4. In MT5 **Toolbox > Trade**: one position matching `res["filled_amount"]` on XAUUSD, comment = the cloid's 24-character
+   comment, magic 530001, stop loss set. `outbox/<comment>.json` holds the same `position_ticket` and `volume_filled`.
+5. Only after the terminal ack confirms `filled_amount > 0` and a `position_ticket`, close it with a reduction using the
+   actual filled volume and ticket, and wait for the close ack to reach terminal `filled`:
 
 ```python
-t.send({"venue": "icmarkets_mt5", "symbol": "XAUUSD", "side": "SELL", "volume": Decimal("0.01"),
-        "cloid": "<new rail cloid>", "reduce_only": True, "position_ticket": <position_ticket from the ack>})
+if res and res.get("filled_amount", Decimal(0)) > 0 and res.get("position_ticket"):
+    t.send({"venue": "icmarkets_mt5", "symbol": "XAUUSD", "side": "SELL", "volume": res["filled_amount"],
+            "cloid": "<new rail cloid>", "reduce_only": True, "position_ticket": res["position_ticket"]})
+    close_res = None
+    for _ in range(40):
+        close_res = t.lookup("<new rail cloid>")
+        if close_res and close_res.get("status") not in ("queued", "in_flight", "placed", "unknown"):
+            break
+        time.sleep(0.25)
+    print(close_res)            # terminal ack shows "filled"; the position is gone
 ```
-
-   The ack shows `filled`; the position is gone.
 6. Set `InpLiveArmed = false` again until the rail is wired in and approved.
 
 ## 7. Emergency stop
