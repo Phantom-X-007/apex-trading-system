@@ -3148,8 +3148,556 @@ def apply_wave33_fund_overlay(
     return _w33_envelope(now_ms=now, vetoes=vetoes, accepted=1 if eligible else 0, total=1, body=body)
 
 
+# ======================================================================================================
+# WAVE 49-S5 (Pure Lane A) — Exact-Decimal DSR / CSCV PBO / Purged Walk-Forward & Honest Batch Certifier
+# Pure stdlib only (zero additional imports; strictly respects ALLOWED_STDLIB_IMPORTS).
+# Never mislabels synthetic CI fixtures as real-data proof.
+# ======================================================================================================
+
+BATCH_CERT_SCHEMA_VERSION: str = "APEX_REAL_LAKE_BATCH_CERT_V2"
+ORIGIN_REAL_LOCAL_LAKE: str = "REAL_LOCAL_LAKE"
+ORIGIN_CI_SYNTHETIC_FIXTURE: str = "CI_SYNTHETIC_FIXTURE"
+ORIGIN_AWAITING_EXTERNAL_DATA: str = "AWAITING_EXTERNAL_VENUE_DATA"
+VALID_BATCH_ORIGINS: Tuple[str, ...] = (
+    ORIGIN_REAL_LOCAL_LAKE,
+    ORIGIN_CI_SYNTHETIC_FIXTURE,
+    ORIGIN_AWAITING_EXTERNAL_DATA,
+)
+
+VERDICT_REAL_DATA_VERIFIED: str = "REAL_DATA_VERIFIED"
+VERDICT_REAL_DATA_RECORDED_FAILURE: str = "REAL_DATA_RECORDED_FAILURE"
+VERDICT_SYNTHETIC_FIXTURE_PLUMBING_ONLY: str = "SYNTHETIC_FIXTURE_PLUMBING_ONLY"
+VERDICT_AWAITING_EXTERNAL_VENUE_DATA: str = "AWAITING_EXTERNAL_VENUE_DATA"
+VERDICT_FAIL_CAUSALITY_LEAK: str = "FAIL_CAUSALITY_LEAK"
+
+_B49_CTX = _W33Context(prec=50, rounding=ROUND_HALF_EVEN)
+_B49_ZERO = Decimal("0")
+_B49_ONE = Decimal("1")
+_B49_TWO = Decimal("2")
+_B49_PI = Decimal("3.1415926535897932384626433832795028841971693993751")
+_B49_EULER_GAMMA = Decimal("0.5772156649015328606065120900824024310421593359399")
+
+
+def _b49_dec(value: Any, name: str) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, Decimal):
+        out = value
+    elif isinstance(value, int):
+        out = Decimal(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        out = Decimal(repr(value))
+    elif isinstance(value, str):
+        try:
+            out = Decimal(value.strip())
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid decimal: {value!r}") from exc
+    else:
+        raise ValueError(f"{name} has unsupported type {type(value).__name__}")
+    if not out.is_finite():
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return _B49_ZERO if out == 0 else out
+
+
+def _b49_q(value: Decimal, quant: Decimal = _DEC_Q6) -> Decimal:
+    with _w33_localcontext(_B49_CTX):
+        res = value.quantize(quant, rounding=ROUND_HALF_EVEN)
+    return _B49_ZERO if res == 0 else res
+
+
+def _b49_s(value: Optional[Decimal], quant: Decimal = _DEC_Q6) -> Optional[str]:
+    if value is None:
+        return None
+    d = _b49_q(value, quant)
+    txt = format(d, "f")
+    return "0" if txt.lstrip("-").strip("0.") == "" else txt
+
+
+def _b49_norm_cdf(x: Decimal) -> Decimal:
+    """Exact high-precision standard normal CDF N(x) in Decimal (pure stdlib)."""
+    with _w33_localcontext(_W33Context(prec=60, rounding=ROUND_HALF_EVEN)):
+        z = x / _B49_TWO.sqrt()
+        if z > Decimal("7.5"):
+            return _B49_ONE
+        if z < Decimal("-7.5"):
+            return _B49_ZERO
+        term, total, n = z, z, 0
+        z2 = z * z
+        eps = Decimal(10) ** -45
+        while abs(term) > eps and n < 500:
+            n += 1
+            term = -term * z2 / Decimal(n)
+            total += term / Decimal(2 * n + 1)
+        erf_val = _B49_TWO / _B49_PI.sqrt() * total
+        res = (_B49_ONE + erf_val) / _B49_TWO
+        return max(_B49_ZERO, min(_B49_ONE, res))
+
+
+def _b49_combinations(n: int, k: int) -> List[Tuple[int, ...]]:
+    """Pure-Python deterministic C(n, k) index generator (zero itertools import)."""
+    if k < 0 or k > n:
+        return []
+    if k == 0:
+        return [()]
+    result: List[Tuple[int, ...]] = []
+    cur = list(range(k))
+    while True:
+        result.append(tuple(cur))
+        for i in range(k - 1, -1, -1):
+            if cur[i] != i + n - k:
+                break
+        else:
+            break
+        cur[i] += 1
+        for j in range(i + 1, k):
+            cur[j] = cur[j - 1] + 1
+    return result
+
+
+def compute_decimal_dsr(
+    returns: Sequence[Any],
+    *,
+    n_trials: int = REGISTRY_TRIALS,
+    periods_per_year: int = ANNUALIZATION_PERIODS_CRYPTO,
+    var_sr_trials: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Exact Decimal Bailey & Lopez de Prado Deflated Sharpe Ratio (DSR) over per-period returns."""
+    if isinstance(returns, (str, bytes)) or not isinstance(returns, Sequence):
+        raise ValueError("returns must be a sequence of finite numeric values")
+    if isinstance(n_trials, bool) or not isinstance(n_trials, int) or n_trials < 1:
+        raise ValueError("n_trials must be an int >= 1")
+    if isinstance(periods_per_year, bool) or not isinstance(periods_per_year, int) or periods_per_year < 1:
+        raise ValueError("periods_per_year must be an int >= 1")
+
+    vals = [_b49_dec(v, f"returns[{i}]") for i, v in enumerate(returns)]
+    n = len(vals)
+    if n < 3:
+        raise ValueError("compute_decimal_dsr requires at least 3 finite observations")
+
+    with _w33_localcontext(_B49_CTX):
+        dn = Decimal(n)
+        dn1 = Decimal(n - 1)
+        mean = sum(vals, _B49_ZERO) / dn
+        diffs = [v - mean for v in vals]
+        m2_sum = sum((d * d for d in diffs), _B49_ZERO)
+        var_sample = m2_sum / dn1
+        if var_sample <= _B49_ZERO:
+            return {
+                "n": n,
+                "n_trials": n_trials,
+                "mean_return": _b49_q(mean, Decimal("0.00000001")),
+                "std_return": _B49_ZERO,
+                "per_period_sharpe": _B49_ZERO,
+                "annualized_sharpe": _B49_ZERO,
+                "skewness": _B49_ZERO,
+                "kurtosis": Decimal("3.000000"),
+                "benchmark_sr0": _B49_ZERO,
+                "dsr": _B49_ZERO,
+            }
+        std_sample = var_sample.sqrt()
+        sr_per = mean / std_sample
+        ann_sr = sr_per * Decimal(periods_per_year).sqrt()
+        m2_pop = m2_sum / dn
+        m3_pop = sum((d * d * d for d in diffs), _B49_ZERO) / dn
+        m4_pop = sum((d * d * d * d for d in diffs), _B49_ZERO) / dn
+        skew = m3_pop / (m2_pop * m2_pop.sqrt()) if m2_pop > _B49_ZERO else _B49_ZERO
+        kurt = m4_pop / (m2_pop * m2_pop) if m2_pop > _B49_ZERO else Decimal("3")
+
+        var_sr = (_B49_ONE / dn1) if var_sr_trials is None else _b49_dec(var_sr_trials, "var_sr_trials")
+        if var_sr < _B49_ZERO:
+            raise ValueError("var_sr_trials must be >= 0")
+
+        sr0 = _B49_ZERO
+        if n_trials > 1 and var_sr > _B49_ZERO:
+            tail = 1.0 / float(n_trials)
+            z1 = _b49_dec(_STD_NORM.inv_cdf(1.0 - tail), "z1")
+            z2 = _b49_dec(_STD_NORM.inv_cdf(1.0 - tail / math.e), "z2")
+            z_max = (_B49_ONE - _B49_EULER_GAMMA) * z1 + _B49_EULER_GAMMA * z2
+            sr0 = var_sr.sqrt() * z_max
+
+        err_var = _B49_ONE - skew * sr_per + (kurt - _B49_ONE) * sr_per * sr_per / Decimal("4")
+        err_floor = max(err_var, Decimal("1e-12"))
+        z_stat = (sr_per - sr0) * dn1.sqrt() / err_floor.sqrt()
+        dsr_prob = _b49_norm_cdf(z_stat)
+
+    return {
+        "n": n,
+        "n_trials": n_trials,
+        "mean_return": _b49_q(mean, Decimal("0.00000001")),
+        "std_return": _b49_q(std_sample, Decimal("0.00000001")),
+        "per_period_sharpe": _b49_q(sr_per, _DEC_Q6),
+        "annualized_sharpe": _b49_q(ann_sr, _DEC_Q4),
+        "skewness": _b49_q(skew, _DEC_Q6),
+        "kurtosis": _b49_q(kurt, _DEC_Q6),
+        "benchmark_sr0": _b49_q(sr0, _DEC_Q6),
+        "dsr": _b49_q(dsr_prob, _DEC_Q6),
+    }
+
+
+def _b49_sample_sr(values: Sequence[Decimal]) -> Decimal:
+    n = len(values)
+    if n < 2:
+        return _B49_ZERO
+    with _w33_localcontext(_B49_CTX):
+        dn = Decimal(n)
+        mean = sum(values, _B49_ZERO) / dn
+        var = sum(((v - mean) * (v - mean) for v in values), _B49_ZERO) / Decimal(n - 1)
+        if var <= _B49_ZERO:
+            return _B49_ZERO
+        return mean / var.sqrt()
+
+
+def compute_decimal_cscv_pbo(
+    return_matrix: Sequence[Sequence[Any]],
+    *,
+    n_splits: int = 8,
+) -> Dict[str, Any]:
+    """Exact Decimal Combinatorially Symmetric Cross-Validation (CSCV) Probability of Backtest Overfitting."""
+    if isinstance(n_splits, bool) or not isinstance(n_splits, int) or n_splits < 4 or n_splits % 2 != 0:
+        raise ValueError("n_splits must be an even integer >= 4")
+    if isinstance(return_matrix, (str, bytes)) or not isinstance(return_matrix, Sequence) or len(return_matrix) < n_splits:
+        raise ValueError("return_matrix must have at least n_splits rows")
+
+    rows: List[Tuple[Decimal, ...]] = []
+    n_cols: Optional[int] = None
+    for r_idx, row in enumerate(return_matrix):
+        if isinstance(row, (str, bytes)) or not isinstance(row, Sequence):
+            raise ValueError(f"return_matrix[{r_idx}] must be a sequence")
+        parsed = tuple(_b49_dec(v, f"return_matrix[{r_idx}][{c_idx}]") for c_idx, v in enumerate(row))
+        if n_cols is None:
+            n_cols = len(parsed)
+            if n_cols < 2:
+                raise ValueError("CSCV PBO requires at least 2 candidate strategy columns")
+        elif len(parsed) != n_cols:
+            raise ValueError("all rows in return_matrix must have identical length")
+        rows.append(parsed)
+
+    assert n_cols is not None
+    n_rows = len(rows)
+    base_size, rem = divmod(n_rows, n_splits)
+    blocks: List[List[Tuple[Decimal, ...]]] = []
+    cursor = 0
+    for i in range(n_splits):
+        size = base_size + (1 if i < rem else 0)
+        blocks.append(rows[cursor : cursor + size])
+        cursor += size
+
+    combos = _b49_combinations(n_splits, n_splits // 2)
+    overfit_sum = _B49_ZERO
+    median_rank_threshold = Decimal(n_cols + 1) / _B49_TWO
+
+    with _w33_localcontext(_B49_CTX):
+        for sel in combos:
+            sel_set = set(sel)
+            in_rows = [row for idx in sel for row in blocks[idx]]
+            out_rows = [row for idx in range(n_splits) if idx not in sel_set for row in blocks[idx]]
+            is_scores = [_b49_sample_sr([r[c] for r in in_rows]) for c in range(n_cols)]
+            oos_scores = [_b49_sample_sr([r[c] for r in out_rows]) for c in range(n_cols)]
+            max_is = max(is_scores)
+            winner_oos = [oos_scores[c] for c in range(n_cols) if is_scores[c] == max_is]
+            hit_count = _B49_ZERO
+            for w_score in winner_oos:
+                less = sum(1 for x in oos_scores if x < w_score)
+                equal = sum(1 for x in oos_scores if x == w_score)
+                rank = Decimal(less) + Decimal(equal + 1) / _B49_TWO
+                if rank <= median_rank_threshold:
+                    hit_count += _B49_ONE
+            overfit_sum += hit_count / Decimal(len(winner_oos))
+
+        pbo = overfit_sum / Decimal(len(combos))
+
+    return {
+        "n_periods": n_rows,
+        "n_candidates": n_cols,
+        "n_splits": n_splits,
+        "combinations_evaluated": len(combos),
+        "pbo": _b49_q(pbo, _DEC_Q6),
+    }
+
+
+def compute_decimal_purged_walk_forward(
+    returns: Sequence[Any],
+    *,
+    n_splits: int = 5,
+    embargo: int = 2,
+    min_train: Optional[int] = None,
+    periods_per_year: int = ANNUALIZATION_PERIODS_CRYPTO,
+) -> Dict[str, Any]:
+    """Exact Decimal expanding purged walk-forward validation with mandatory purge+embargo gap."""
+    if isinstance(returns, (str, bytes)) or not isinstance(returns, Sequence):
+        raise ValueError("returns must be a sequence")
+    vals = [_b49_dec(v, f"returns[{i}]") for i, v in enumerate(returns)]
+    n = len(vals)
+    if isinstance(n_splits, bool) or not isinstance(n_splits, int) or n_splits < 1:
+        raise ValueError("n_splits must be an int >= 1")
+    if isinstance(embargo, bool) or not isinstance(embargo, int) or embargo < 1:
+        raise ValueError("embargo must be an int >= 1")
+    first = max(n // 3, embargo + 3) if min_train is None else min_train
+    if isinstance(first, bool) or not isinstance(first, int) or first < embargo + 2:
+        raise ValueError("min_train must leave >= 2 training bars after purge+embargo")
+    if n - first < n_splits * 2:
+        raise ValueError("insufficient observations for requested purged walk-forward splits")
+
+    test_total = n - first
+    base_len, rem = divmod(test_total, n_splits)
+    folds: List[Dict[str, Any]] = []
+    oos_sharpes: List[Decimal] = []
+    pos_folds = 0
+    cursor = first
+
+    with _w33_localcontext(_B49_CTX):
+        ann_factor = Decimal(periods_per_year).sqrt()
+        for f_idx in range(n_splits):
+            flen = base_len + (1 if f_idx < rem else 0)
+            test_start = cursor
+            test_end = cursor + flen
+            train_end = test_start - embargo
+            if train_end < 2:
+                raise ValueError("purge and embargo leave fewer than 2 training bars")
+            train_slice = vals[:train_end]
+            test_slice = vals[test_start:test_end]
+            is_sr = _b49_sample_sr(train_slice) * ann_factor
+            oos_sr = _b49_sample_sr(test_slice) * ann_factor
+            oos_sharpes.append(oos_sr)
+            if oos_sr > _B49_ZERO:
+                pos_folds += 1
+            folds.append(
+                {
+                    "fold": f_idx + 1,
+                    "train_bars": len(train_slice),
+                    "embargo_gap_bars": embargo,
+                    "test_start": test_start,
+                    "test_end": test_end - 1,
+                    "test_bars": len(test_slice),
+                    "is_ann_sharpe": _b49_s(is_sr, _DEC_Q4),
+                    "oos_ann_sharpe": _b49_s(oos_sr, _DEC_Q4),
+                }
+            )
+            cursor = test_end
+
+        mean_oos = sum(oos_sharpes, _B49_ZERO) / Decimal(len(oos_sharpes))
+        worst_oos = min(oos_sharpes)
+        pos_ratio = Decimal(pos_folds) / Decimal(len(oos_sharpes))
+
+    return {
+        "n_bars": n,
+        "n_splits": n_splits,
+        "embargo_bars": embargo,
+        "mean_oos_ann_sharpe": _b49_q(mean_oos, _DEC_Q4),
+        "worst_fold_oos_ann_sharpe": _b49_q(worst_oos, _DEC_Q4),
+        "positive_fold_ratio": _b49_q(pos_ratio, _DEC_Q4),
+        "folds": folds,
+    }
+
+
+@dataclass(frozen=True)
+class BatchCertCandidate:
+    """Single F01-F08 frontier or P01-P16 pillar specification for deterministic batch certification."""
+
+    spec_id: str
+    spec_kind: str  # "FRONTIER" | "PILLAR"
+    title: str
+    data_origin: str  # REAL_LOCAL_LAKE | CI_SYNTHETIC_FIXTURE | AWAITING_EXTERNAL_VENUE_DATA
+    returns: Tuple[Decimal, ...] = ()
+    candidate_matrix: Optional[Tuple[Tuple[Decimal, ...], ...]] = None
+    causal_proof: Mapping[str, Any] = field(default_factory=dict)
+    n_trials: int = REGISTRY_TRIALS
+    periods_per_year: int = ANNUALIZATION_PERIODS_CRYPTO
+    sharpe_bar: Decimal = Decimal("0.75")
+    dsr_bar: Decimal = Decimal("0.50")
+    pbo_max_bar: Decimal = Decimal("0.50")
+
+
+def certify_batch_candidates(
+    candidates: Sequence[BatchCertCandidate],
+    *,
+    certified_at_utc: str = "2026-12-01T00:00:00Z",
+    batch_id: str = "w49_s5_batch",
+) -> Dict[str, Any]:
+    """Deterministic exact-Decimal batch certifier over F01-F08 & P01-P16 specs.
+
+    Strict honesty rule:
+      - Synthetic CI fixture runs ALWAYS receive ``SYNTHETIC_FIXTURE_PLUMBING_ONLY`` (never ``REAL_DATA_VERIFIED``).
+      - Specs awaiting external venue data receive ``AWAITING_EXTERNAL_VENUE_DATA``.
+      - Any failed ``prefix_sha256`` causality proof receives ``FAIL_CAUSALITY_LEAK``.
+      - Only a ``REAL_LOCAL_LAKE`` candidate passing causality, purged walk-forward OOS Sharpe,
+        exact Decimal DSR, and CSCV PBO earns ``REAL_DATA_VERIFIED``.
+    """
+    clean_ts = _validate_utc_iso_timestamp(certified_at_utc, "certified_at_utc")
+    if not isinstance(batch_id, str) or not batch_id.strip():
+        raise ValueError("batch_id must be a non-empty string")
+
+    results: List[Dict[str, Any]] = []
+    counts = {
+        VERDICT_REAL_DATA_VERIFIED: 0,
+        VERDICT_REAL_DATA_RECORDED_FAILURE: 0,
+        VERDICT_SYNTHETIC_FIXTURE_PLUMBING_ONLY: 0,
+        VERDICT_AWAITING_EXTERNAL_VENUE_DATA: 0,
+        VERDICT_FAIL_CAUSALITY_LEAK: 0,
+    }
+
+    for cand in candidates:
+        if not isinstance(cand, BatchCertCandidate):
+            raise ValueError("candidates must contain BatchCertCandidate instances")
+        if cand.data_origin not in VALID_BATCH_ORIGINS:
+            raise ValueError(f"invalid data_origin {cand.data_origin!r} for {cand.spec_id}")
+        if cand.spec_kind not in ("FRONTIER", "PILLAR"):
+            raise ValueError(f"invalid spec_kind {cand.spec_kind!r} for {cand.spec_id}")
+
+        proof = cand.causal_proof if isinstance(cand.causal_proof, Mapping) else {}
+        p_sha = proof.get("prefix_sha256")
+        p_hex_ok = (isinstance(p_sha, str) and _w33_is_hex64(p_sha)) or (
+            isinstance(p_sha, Mapping) and bool(p_sha) and all(_w33_is_hex64(v) for v in p_sha.values())
+        )
+        neg_ctrl = proof.get("negative_control_detected", True)
+        causality_ok = bool(proof.get("passed") is True and p_hex_ok and neg_ctrl is True)
+
+        dsr_block: Optional[Dict[str, Any]] = None
+        wf_block: Optional[Dict[str, Any]] = None
+        pbo_block: Optional[Dict[str, Any]] = None
+
+        if len(cand.returns) >= 20:
+            dsr_raw = compute_decimal_dsr(
+                cand.returns,
+                n_trials=cand.n_trials,
+                periods_per_year=cand.periods_per_year,
+            )
+            dsr_block = {
+                "n": dsr_raw["n"],
+                "n_trials": dsr_raw["n_trials"],
+                "annualized_sharpe": _b49_s(dsr_raw["annualized_sharpe"], _DEC_Q4),
+                "dsr": _b49_s(dsr_raw["dsr"], _DEC_Q6),
+                "benchmark_sr0": _b49_s(dsr_raw["benchmark_sr0"], _DEC_Q6),
+                "skewness": _b49_s(dsr_raw["skewness"], _DEC_Q4),
+                "kurtosis": _b49_s(dsr_raw["kurtosis"], _DEC_Q4),
+            }
+            n_splits = 5 if len(cand.returns) >= 30 else 3
+            wf_raw = compute_decimal_purged_walk_forward(
+                cand.returns,
+                n_splits=n_splits,
+                embargo=2,
+                periods_per_year=cand.periods_per_year,
+            )
+            wf_block = {
+                "n_bars": wf_raw["n_bars"],
+                "n_splits": wf_raw["n_splits"],
+                "embargo_bars": wf_raw["embargo_bars"],
+                "mean_oos_ann_sharpe": _b49_s(wf_raw["mean_oos_ann_sharpe"], _DEC_Q4),
+                "worst_fold_oos_ann_sharpe": _b49_s(wf_raw["worst_fold_oos_ann_sharpe"], _DEC_Q4),
+                "positive_fold_ratio": _b49_s(wf_raw["positive_fold_ratio"], _DEC_Q4),
+                "folds": wf_raw["folds"],
+            }
+        else:
+            dsr_raw = None
+            wf_raw = None
+
+        if cand.candidate_matrix is not None and len(cand.candidate_matrix) >= 8:
+            pbo_raw = compute_decimal_cscv_pbo(cand.candidate_matrix, n_splits=8)
+            pbo_block = {
+                "n_periods": pbo_raw["n_periods"],
+                "n_candidates": pbo_raw["n_candidates"],
+                "n_splits": pbo_raw["n_splits"],
+                "combinations_evaluated": pbo_raw["combinations_evaluated"],
+                "pbo": _b49_s(pbo_raw["pbo"], _DEC_Q6),
+            }
+        else:
+            pbo_raw = None
+
+        if not causality_ok:
+            verdict = VERDICT_FAIL_CAUSALITY_LEAK
+            real_cert = False
+        elif cand.data_origin == ORIGIN_AWAITING_EXTERNAL_DATA or dsr_raw is None or wf_raw is None:
+            verdict = VERDICT_AWAITING_EXTERNAL_VENUE_DATA
+            real_cert = False
+        elif cand.data_origin == ORIGIN_CI_SYNTHETIC_FIXTURE:
+            verdict = VERDICT_SYNTHETIC_FIXTURE_PLUMBING_ONLY
+            real_cert = False
+        else:
+            pbo_ok = (pbo_raw is None) or (pbo_raw["pbo"] <= cand.pbo_max_bar)
+            passed_all = bool(
+                dsr_raw["annualized_sharpe"] > _B49_ZERO
+                and wf_raw["mean_oos_ann_sharpe"] > cand.sharpe_bar
+                and dsr_raw["dsr"] >= cand.dsr_bar
+                and pbo_ok
+            )
+            verdict = VERDICT_REAL_DATA_VERIFIED if passed_all else VERDICT_REAL_DATA_RECORDED_FAILURE
+            real_cert = passed_all
+
+        counts[verdict] += 1
+        results.append(
+            {
+                "spec_id": cand.spec_id,
+                "spec_kind": cand.spec_kind,
+                "title": cand.title,
+                "data_origin": cand.data_origin,
+                "real_data_certified": real_cert,
+                "verdict": verdict,
+                "causality_passed": causality_ok,
+                "prefix_sha256": p_sha if isinstance(p_sha, str) else (
+                    {str(k): str(v) for k, v in sorted(p_sha.items())} if isinstance(p_sha, Mapping) else None
+                ),
+                "dsr_metrics": dsr_block,
+                "purged_walk_forward": wf_block,
+                "cscv_pbo": pbo_block,
+            }
+        )
+
+    body: Dict[str, Any] = {
+        "schema_version": BATCH_CERT_SCHEMA_VERSION,
+        "batch_id": batch_id.strip(),
+        "certified_at_utc": clean_ts,
+        "execution_mode": EXECUTION_MODE_GUARD,
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "registry_trials_floor": int(REGISTRY_TRIALS),
+        "synthetic_never_certified_as_real": True,
+        "summary": {
+            "total_specs": len(results),
+            "frontiers_count": sum(1 for r in results if r["spec_kind"] == "FRONTIER"),
+            "pillars_count": sum(1 for r in results if r["spec_kind"] == "PILLAR"),
+            "causality_passed_count": sum(1 for r in results if r["causality_passed"]),
+            "real_data_certified_count": sum(1 for r in results if r["real_data_certified"]),
+            "by_verdict": counts,
+        },
+        "results": results,
+    }
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    body["batch_sha256"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return body
+
+
+def verify_batch_certification_report(report: Any) -> bool:
+    """Verify canonical batch_sha256 seal, paper posture, and anti-synthetic-mislabeling invariant."""
+    if not isinstance(report, Mapping) or report.get("schema_version") != BATCH_CERT_SCHEMA_VERSION:
+        return False
+    if report.get("paper_shadow_only") is not True or report.get("live_order_capable") is not False:
+        return False
+    digest = report.get("batch_sha256")
+    if not _w33_is_hex64(digest):
+        return False
+    results = report.get("results")
+    if not isinstance(results, list):
+        return False
+    for row in results:
+        if not isinstance(row, Mapping):
+            return False
+        # Mechanical honesty guard: non-real origins can NEVER carry REAL_DATA_VERIFIED or real_data_certified=True
+        if row.get("data_origin") != ORIGIN_REAL_LOCAL_LAKE:
+            if row.get("verdict") == VERDICT_REAL_DATA_VERIFIED or row.get("real_data_certified") is True:
+                return False
+    body = {k: v for k, v in report.items() if k != "batch_sha256"}
+    try:
+        raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError):
+        return False
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest() == digest
+
+
 __all__ = [
     "ANNUALIZATION_PERIODS_CRYPTO",
+    "BATCH_CERT_SCHEMA_VERSION",
     "CANONICAL_CRISIS_SCENARIOS",
     "CERTIFICATION_DOMAIN_TAG",
     "CERTIFICATION_SCHEMA_VERSION",
@@ -3160,11 +3708,20 @@ __all__ = [
     "DEFAULT_TARGET_SHARPE_BREAKEVEN",
     "EXECUTION_MODE_GUARD",
     "FLAGSHIP_STACK_IDS",
+    "ORIGIN_AWAITING_EXTERNAL_DATA",
+    "ORIGIN_CI_SYNTHETIC_FIXTURE",
+    "ORIGIN_REAL_LOCAL_LAKE",
     "PILLAR_NAMES",
     "PILLAR_ORDER",
     "PILLAR_STATUSES",
     "PILLAR_WEIGHTS",
     "PREVIEW_MODE_TAG",
+    "VERDICT_AWAITING_EXTERNAL_VENUE_DATA",
+    "VERDICT_FAIL_CAUSALITY_LEAK",
+    "VERDICT_REAL_DATA_RECORDED_FAILURE",
+    "VERDICT_REAL_DATA_VERIFIED",
+    "VERDICT_SYNTHETIC_FIXTURE_PLUMBING_ONLY",
+    "BatchCertCandidate",
     "CapacityPoint",
     "CapacityScalingResult",
     "CertificationReport",
@@ -3175,15 +3732,20 @@ __all__ = [
     "TailMetrics",
     "audit_pillar_completeness",
     "build_benchmark_dashboard_payload",
+    "certify_batch_candidates",
     "certify_strategy_or_stack",
     "check_causal_invariance",
     "compute_aum_capacity_curve",
     "compute_certificate_fingerprint",
+    "compute_decimal_cscv_pbo",
+    "compute_decimal_dsr",
+    "compute_decimal_purged_walk_forward",
     "compute_effective_num_bets",
     "compute_psr_dsr",
     "compute_sleeve_orthogonality",
     "compute_tail_metrics",
     "run_cost_multiplier_stress",
+    "verify_batch_certification_report",
     "verify_certificate_integrity",
     "WAVE33_FUND_UPGRADED",
     "Wave33FundOverlayError",

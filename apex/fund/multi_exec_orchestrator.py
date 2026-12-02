@@ -67,13 +67,19 @@ from decimal import (
 from apex.arb_router import ArbPlan, ArbRouterConfig, route_snapshot
 from apex.fund.portfolio_router import (
     _FORBIDDEN_KEYS,
+    ALL_CENTER_BOOK_SLEEVES,
+    FRONTIER_SLEEVES,
+    BocpdConformalRiskScale,
+    CenterBookCrossingPlan,
     PlaneIsolationConfig,
     PortfolioPlan,
     SleeveBudget,
     SleeveIntent,
     ThreePlaneIsolationError,
     VenueState,
+    _resolve_bocpd_scale,
     assert_three_plane_isolation,
+    route_center_book_cycle,
     route_portfolio_cycle,
 )
 
@@ -478,6 +484,8 @@ def run_multi_exec_cycle(
     sleeve_exposures: Mapping[str, SleeveExposure] | None,
     mm_intents: Sequence[SleeveIntent] = (),
     core_intents: Sequence[SleeveIntent] = (),
+    frontier_intents: Sequence[SleeveIntent] = (),
+    bocpd_conformal_scales: Mapping[str, BocpdConformalRiskScale] | None = None,
     oev_snapshot: Mapping | None = None,
     arb_config: ArbRouterConfig | None = None,
     router_config: MultiExecRouterConfig | None = None,
@@ -493,6 +501,11 @@ def run_multi_exec_cycle(
         raise ValueError("router_config must be a MultiExecRouterConfig")
     if type(demo_simulation) is not bool:
         raise ValueError("demo_simulation must be a bool")
+    if bocpd_conformal_scales is not None and not isinstance(bocpd_conformal_scales, Mapping):
+        raise ValueError("bocpd_conformal_scales must be a mapping")
+    if bocpd_conformal_scales:
+        for bkey, bval in bocpd_conformal_scales.items():
+            assert_three_plane_isolation(isolation, {str(bkey): bval if isinstance(bval, Mapping) else None})
     venues = _index(venue_states, VenueState, "venue")
     budgets = _index(sleeve_budgets, SleeveBudget, "sleeve")
     fee_rates = _fee_rates(fee_bp_by_venue)
@@ -529,6 +542,26 @@ def run_multi_exec_cycle(
                 continue
             caller_intents.append((label, item))
 
+    if frontier_intents is not None:
+        if isinstance(frontier_intents, (str, bytes)) or not isinstance(frontier_intents, Sequence):
+            raise ValueError("frontier_intents must be a sequence")
+        for item in frontier_intents:
+            if not isinstance(item, SleeveIntent):
+                assert_three_plane_isolation(isolation, item if isinstance(item, (Mapping, list, tuple)) else None)
+                rejections.append({"intent_id": None, "sleeve": "frontier_unknown", "stage": "intake", "reason": "invalid_intent"})
+                continue
+            assert_three_plane_isolation(isolation, item.metadata)
+            if not _intent_shape_ok(item):
+                rejections.append({"intent_id": item.intent_id if isinstance(item.intent_id, str) else None,
+                                   "sleeve": item.sleeve if isinstance(item.sleeve, str) else "frontier_unknown",
+                                   "stage": "intake", "reason": "invalid_intent"})
+                continue
+            if item.sleeve not in FRONTIER_SLEEVES:
+                rejections.append({"intent_id": item.intent_id, "sleeve": item.sleeve, "stage": "intake",
+                                   "reason": "frontier_sleeve_not_recognized"})
+                continue
+            caller_intents.append(("frontier", item))
+
     # 2. arb plan
     arb_plan = plan_arb(telemetry_snapshot if telemetry_clean else None, now_ms=now_ms, arb_config=arb_config)
     snapshot_reject = next((item["reason"] for item in arb_plan.rejections if item.get("key") == "snapshot"), None)
@@ -542,7 +575,7 @@ def run_multi_exec_cycle(
     refused_ids = {item["intent_id"] for item in refusals}
     pre_reasons: dict[str, str] = {item["intent_id"]: item["reason"] for item in refusals}
 
-    # 4. pre-route gates: intent ids, OEV opening blocks, reduction mid authority
+    # 4. pre-route gates: intent ids, OEV opening blocks, reduction mid authority, BOCPD/Conformal opening scaling
     block_all, oev_blocks, oev_warnings = parse_oev_blocks(oev_input, now_ms=now_ms, cfg=cfg)
     warnings.extend(oev_warnings)
     submitted: list[SleeveIntent] = []
@@ -559,7 +592,10 @@ def run_multi_exec_cycle(
                                    "reason": "duplicate_intent_id"})
             continue
         seen_ids.add(intent.intent_id)
-        sources[intent.intent_id] = _intent_source(intent, "telemetry_spine" if label == "arb" else "caller")
+        sources[intent.intent_id] = _intent_source(
+            intent,
+            "telemetry_spine" if label == "arb" else ("frontiers" if label == "frontier" else "caller"),
+        )
         submitted.append(intent)
 
     reduction_mids: dict[tuple, set] = {}
@@ -581,6 +617,18 @@ def run_multi_exec_cycle(
                 reason = "oev_risk_block"
             elif mids is not None and len(mids) == 1 and intent.mid_px not in mids:
                 reason = "mid_conflicts_with_reduction"
+            elif bocpd_conformal_scales:
+                mult, regime_lbl, degraded = _resolve_bocpd_scale(bocpd_conformal_scales, intent.sleeve, now_ms)
+                if degraded:
+                    warnings.append({"code": "bocpd_fail_closed_defensive", "sleeve": intent.sleeve, "regime": regime_lbl})
+                if mult == _ZERO:
+                    reason = "bocpd_zero_scale"
+                elif mult < _ONE:
+                    scaled_qty = _mul(intent.qty, mult)
+                    if scaled_qty <= _ZERO:
+                        reason = "bocpd_zero_scale"
+                    else:
+                        intent = replace(intent, qty=scaled_qty)
         if reason is None:
             gated.append(intent)
             continue
@@ -1301,10 +1349,188 @@ def apply_wave33_fund_overlay(
     return _w33_envelope(now_ms=now, vetoes=vetoes, accepted=len(routed), total=len(orders), body=body)
 
 
+CENTER_BOOK_SCHEMA = "apex.portfolio_center_book_multi_exec.v2"
+
+
+def run_center_book_multi_exec_cycle(
+    *,
+    now_ms: int,
+    isolation: PlaneIsolationConfig,
+    venue_states: Sequence[VenueState],
+    sleeve_budgets: Sequence[SleeveBudget],
+    sleeve_exposures: Mapping[str, SleeveExposure] | None,
+    sleeve_intents: Sequence[SleeveIntent] = (),
+    frontier_intents: Sequence[SleeveIntent] = (),
+    bocpd_conformal_scales: Mapping[str, BocpdConformalRiskScale] | None = None,
+    oev_snapshot: Mapping | None = None,
+    router_config: MultiExecRouterConfig | None = None,
+    fee_bp_by_venue: Mapping[str, Decimal] | None = None,
+    payload: object = None,
+) -> dict:
+    """Wave 49-S5 Center Book (P13) internal crossing orchestrator across all active sleeves + F01-F08.
+
+    Mechanically enforces ``assert_three_plane_isolation(isolation, payload)`` (Intafaced Plane 1/2
+    isolation), OEV opening blocks (reductions immune), BOCPD/Conformal opening risk scaling
+    (stale/corrupt telemetry fails closed to 0.15x defensive scaling for openings only), and exact
+    Decimal internal crossing conservation across all standard sleeves + ``frontier_f01``..``frontier_f08``.
+    """
+    if type(now_ms) is not int or now_ms < 0:
+        raise ValueError("now_ms must be a non-negative integer")
+    assert_three_plane_isolation(isolation, payload)
+    cfg = MultiExecRouterConfig() if router_config is None else router_config
+    if not isinstance(cfg, MultiExecRouterConfig):
+        raise ValueError("router_config must be a MultiExecRouterConfig")
+    venues = _index(venue_states, VenueState, "venue")
+    budgets = _index(sleeve_budgets, SleeveBudget, "sleeve")
+    fee_rates = _fee_rates(fee_bp_by_venue)
+    warnings: list[dict] = []
+    pre_rejections: list[dict] = []
+    positions, drawdowns = _exposures(sleeve_exposures, warnings)
+
+    oev_input = oev_snapshot
+    if oev_snapshot is not None and not _scan_untrusted(isolation, oev_snapshot):
+        oev_input = "corrupt"
+    block_all, oev_blocks, oev_warnings = parse_oev_blocks(oev_input, now_ms=now_ms, cfg=cfg)
+    warnings.extend(oev_warnings)
+
+    all_inputs: list[SleeveIntent] = []
+    seen_ids: set[str] = set()
+    for group_name, group in (("sleeve", sleeve_intents), ("frontier", frontier_intents)):
+        if group is None:
+            continue
+        if isinstance(group, (str, bytes)) or not isinstance(group, Sequence):
+            raise ValueError(f"{group_name}_intents must be a sequence")
+        for item in group:
+            if not isinstance(item, SleeveIntent):
+                assert_three_plane_isolation(isolation, item if isinstance(item, (Mapping, list, tuple)) else None)
+                pre_rejections.append({"intent_id": None, "sleeve": None, "stage": "intake", "reason": "invalid_intent"})
+                continue
+            assert_three_plane_isolation(isolation, item.metadata)
+            if not _intent_shape_ok(item):
+                pre_rejections.append({"intent_id": item.intent_id, "sleeve": item.sleeve, "stage": "intake", "reason": "invalid_intent"})
+                continue
+            if group_name == "frontier" and item.sleeve not in FRONTIER_SLEEVES:
+                pre_rejections.append({"intent_id": item.intent_id, "sleeve": item.sleeve, "stage": "intake",
+                                       "reason": "frontier_sleeve_not_recognized"})
+                continue
+            if item.intent_id in seen_ids:
+                pre_rejections.append({"intent_id": item.intent_id, "sleeve": item.sleeve, "stage": "intake",
+                                       "reason": "duplicate_intent_id"})
+                continue
+            seen_ids.add(item.intent_id)
+            if not item.reduce_only:
+                if block_all:
+                    pre_rejections.append({"intent_id": item.intent_id, "sleeve": item.sleeve, "stage": "pre_gate",
+                                           "reason": "oev_risk_block_all"})
+                    continue
+                if oev_blocks and _oev_blocked(item, oev_blocks):
+                    pre_rejections.append({"intent_id": item.intent_id, "sleeve": item.sleeve, "stage": "pre_gate",
+                                           "reason": "oev_risk_block"})
+                    continue
+            all_inputs.append(item)
+
+    cb: CenterBookCrossingPlan = route_center_book_cycle(
+        all_inputs,
+        isolation=isolation,
+        now_ms=now_ms,
+        budgets=budgets,
+        venues=venues,
+        sleeve_positions_usd=positions,
+        sleeve_drawdowns_pct=drawdowns,
+        fee_rates=fee_rates,
+        amber_opening_scale=cfg.amber_opening_scale,
+        bocpd_scales=bocpd_conformal_scales,
+        payload=payload,
+    )
+    by_id = {intent.intent_id: intent for intent in all_inputs}
+    all_rejections = list(pre_rejections)
+    for rej in cb.plan.rejections:
+        all_rejections.append({
+            "intent_id": rej.intent_id,
+            "sleeve": by_id[rej.intent_id].sleeve if rej.intent_id in by_id else None,
+            "stage": "center_book_router",
+            "reason": rej.reason,
+        })
+
+    mids = {(leg.venue, leg.symbol): leg.mid_px for leg in cb.plan.accepted_intents}
+    body = {
+        "schema": CENTER_BOOK_SCHEMA,
+        "now_ms": now_ms,
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "three_plane_isolated": cb.three_plane_isolated,
+        "isolation": {
+            "apex_account_mode": isolation.apex_account_mode,
+            "apex_trading_address": isolation.apex_trading_address.strip(),
+            "intafaced_builder_mode": isolation.intafaced_builder_mode,
+            "intafaced_builder_address": isolation.intafaced_builder_address.strip() or None,
+        },
+        "center_book_sha12": cb.center_book_sha256[:12],
+        "portfolio_plan_sha12": cb.plan.plan_sha256[:12],
+        "supported_sleeves": list(ALL_CENTER_BOOK_SLEEVES),
+        "standard_sleeves_active": list(cb.standard_sleeves_active),
+        "frontier_sleeves_active": list(cb.frontier_sleeves_active),
+        "kpis": {
+            "gross_accepted_notional_usd": _d(cb.gross_accepted_notional_usd),
+            "internal_crossed_notional_usd": _d(cb.internal_crossed_side_notional_usd),
+            "internal_matched_notional_usd": _d(cb.internal_matched_notional_usd),
+            "external_routed_notional_usd": _d(cb.external_routed_notional_usd),
+            "crossing_efficiency_pct": _d(cb.crossing_efficiency_pct),
+            "estimated_fee_savings_usd": _d(cb.estimated_fee_savings_usd),
+            "accepted_intent_count": len(cb.plan.accepted_intents),
+            "internal_cross_count": len(cb.plan.internal_fills),
+            "external_order_count": len(cb.plan.external_orders),
+            "bocpd_adjusted_count": len(cb.bocpd_adjustments),
+            "rejected_count": len(all_rejections),
+        },
+        "bocpd_adjustments": [
+            {
+                "intent_id": a.intent_id,
+                "sleeve": a.sleeve,
+                "original_qty": _d(a.original_qty),
+                "scaled_qty": _d(a.scaled_qty),
+                "trimmed_qty": _d(a.trimmed_qty),
+                "applied_multiplier": _d(a.applied_multiplier),
+                "regime_state": a.regime_state,
+                "degraded_fail_closed": a.degraded_fail_closed,
+            }
+            for a in cb.bocpd_adjustments
+        ],
+        "internal_crosses": [
+            {
+                "venue": fill.venue, "symbol": fill.symbol,
+                "buy_sleeve": fill.buy_sleeve, "sell_sleeve": fill.sell_sleeve,
+                "buy_intent_id": fill.buy_intent_id, "sell_intent_id": fill.sell_intent_id,
+                "qty": _d(fill.qty), "exec_px": _d(fill.exec_px),
+                "notional_usd": _d(fill.notional_usd), "saved_fee_usd": _d(fill.saved_fee_usd),
+            }
+            for fill in cb.plan.internal_fills
+        ],
+        "external_orders": [
+            {
+                "route_id": order.route_id[:24], "venue": order.venue, "symbol": order.symbol,
+                "side": order.side, "qty": _d(order.qty), "limit_px": _d(order.limit_px),
+                "reduce_only": order.reduce_only,
+                "notional_usd": _d(_mul(order.qty, mids[(order.venue, order.symbol)])),
+                "contributing_sleeves": list(order.contributing_sleeves),
+                "source_intent_ids": list(order.source_intent_ids),
+            }
+            for order in sorted(cb.plan.external_orders, key=lambda o: (o.venue, o.symbol, o.side, o.route_id))
+        ],
+        "accepted_reductions": sorted(leg.intent_id for leg in cb.plan.accepted_intents if leg.reduce_only),
+        "rejections": sorted(all_rejections, key=lambda r: (r["stage"] or "", r["intent_id"] or "", r["reason"] or "")),
+        "warnings": sorted(warnings, key=_canonical),
+    }
+    safe = json.loads(_canonical(mask_addresses(body)))
+    safe["snapshot_sha256"] = _sha256(safe)
+    return safe
+
+
 __all__ = [
+    "CENTER_BOOK_SCHEMA",
     "CORE_SLEEVE", "LIVE_ORDER_CAPABLE", "MM_SLEEVE", "MultiExecRouterConfig", "PAPER_SHADOW_ONLY", "SCHEMA",
     "SleeveExposure", "demo_cross_intents", "mask_addresses", "parse_oev_blocks", "plan_arb", "render_snapshot",
-    "run_multi_exec_cycle", "snapshot_body_digest", "translate_arb_plan",
+    "run_center_book_multi_exec_cycle", "run_multi_exec_cycle", "snapshot_body_digest", "translate_arb_plan",
     "WAVE33_FUND_UPGRADED",
     "Wave33FundOverlayError",
     "apply_wave33_fund_overlay",

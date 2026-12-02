@@ -25,14 +25,23 @@ from apex.institutional_exec_fusion import (
 PAPER_SHADOW_ONLY = True
 LIVE_ORDER_CAPABLE = False
 STANDARD_SLEEVES = ("prop_mm", "cross_venue_arb", "hip3_arb", "hedge_fund_core", "mev_evm")
+FRONTIER_SLEEVES = (
+    "frontier_f01", "frontier_f02", "frontier_f03", "frontier_f04",
+    "frontier_f05", "frontier_f06", "frontier_f07", "frontier_f08",
+)
+ALL_CENTER_BOOK_SLEEVES = STANDARD_SLEEVES + FRONTIER_SLEEVES
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
 _TWO = Decimal("2")
 _ADDRESS = re.compile(r"0x[0-9a-f]{40}")
 _FORBIDDEN_KEYS = (
-    "customerorder", "clientorder", "retailorder", "retailflow", "userorder",
-    "customerfund", "clientfund", "retailfund", "userfund",
+    "customerorder", "clientorder", "retailorder", "retailflow", "userorder", "enduserorder",
+    "customerfund", "clientfund", "retailfund", "userfund", "enduserfund",
+    "custodialfund", "custodialwallet", "custodialaccount", "thirdpartyfund",
+    "customeraccount", "clientaccount", "retailaccount", "useraccount",
+    "customerbalance", "clientbalance", "customerdeposit", "clientdeposit",
+    "customerwithdrawal", "clientwithdrawal", "intafacedcustomer", "intafaceduser", "builderclient",
     "privatekey", "privkey", "secret", "seed", "mnemonic", "password", "passphrase",
     "apikey", "accesstoken", "authtoken", "refreshtoken", "credential", "signingkey",
 )
@@ -761,4 +770,243 @@ def route_with_microstructure_fusion(
         sealed, tuple(suppressions), summary, True, digest,
         order_directives=tuple(directives),
         internal_crossed_notional_usd=crossed_notional,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Wave 49-S5 (Pure Lane A): Center Book Internal Crossing (P13) across all
+# active sleeves + F01-F08 frontier signals under BOCPD/Conformal risk scaling.
+# ---------------------------------------------------------------------------
+
+BOCPD_DEFENSIVE_SCALE = Decimal("0.15")
+BOCPD_VALID_REGIMES = frozenset({
+    "STABLE", "TRANSITION_WATCH", "CHANGEPOINT_TRIGGER", "POST_SHOCK_STABILIZING",
+})
+
+
+@dataclass(frozen=True)
+class BocpdConformalRiskScale:
+    """Causal BOCPD + Adaptive Conformal sizing telemetry for one sleeve (or '*' global default)."""
+
+    sleeve: str
+    changepoint_prob: Decimal
+    conformal_uncertainty_ratio: Decimal
+    size_multiplier: Decimal
+    regime_state: str
+    as_of_ms: int
+    max_age_ms: int = 3_600_000
+
+
+@dataclass(frozen=True)
+class BocpdScaleAdjustment:
+    """Exact opening quantity trimmed by BOCPD/Conformal scaling prior to internal crossing."""
+
+    intent_id: str
+    sleeve: str
+    original_qty: Decimal
+    scaled_qty: Decimal
+    trimmed_qty: Decimal
+    applied_multiplier: Decimal
+    regime_state: str
+    degraded_fail_closed: bool
+
+
+@dataclass(frozen=True)
+class CenterBookCrossingPlan:
+    """Sealed Center Book (P13) plan uniting standard sleeves + F01-F08 under BOCPD/Conformal scaling."""
+
+    plan: PortfolioPlan
+    bocpd_adjustments: tuple[BocpdScaleAdjustment, ...]
+    standard_sleeves_active: tuple[str, ...]
+    frontier_sleeves_active: tuple[str, ...]
+    gross_accepted_notional_usd: Decimal
+    internal_crossed_side_notional_usd: Decimal
+    internal_matched_notional_usd: Decimal
+    external_routed_notional_usd: Decimal
+    estimated_fee_savings_usd: Decimal
+    crossing_efficiency_pct: Decimal
+    three_plane_isolated: bool
+    center_book_sha256: str
+
+
+def _resolve_bocpd_scale(
+    scales: Mapping[str, BocpdConformalRiskScale] | None,
+    sleeve: str,
+    now_ms: int,
+) -> tuple[Decimal, str, bool]:
+    """Return (multiplier, regime_label, degraded_fail_closed). Never blocks reductions (caller checks reduce_only)."""
+    if not scales:
+        return (_ONE, "UNSCALED", False)
+    entry = scales.get(sleeve) if sleeve in scales else scales.get("*")
+    if entry is None:
+        return (_ONE, "UNSCALED", False)
+    if not isinstance(entry, BocpdConformalRiskScale):
+        return (BOCPD_DEFENSIVE_SCALE, "BOCPD_FAIL_CLOSED_MALFORMED", True)
+    if (
+        not _finite(entry.changepoint_prob) or entry.changepoint_prob < _ZERO or entry.changepoint_prob > _ONE
+        or not _finite(entry.conformal_uncertainty_ratio) or entry.conformal_uncertainty_ratio < _ZERO
+        or not _finite(entry.size_multiplier) or entry.size_multiplier < _ZERO or entry.size_multiplier > _ONE
+        or entry.regime_state not in BOCPD_VALID_REGIMES
+        or type(entry.as_of_ms) is not int or entry.as_of_ms < 0
+        or type(entry.max_age_ms) is not int or entry.max_age_ms <= 0
+    ):
+        return (BOCPD_DEFENSIVE_SCALE, "BOCPD_FAIL_CLOSED_INVALID", True)
+    age_ms = now_ms - entry.as_of_ms
+    if age_ms < -60_000 or age_ms > entry.max_age_ms:
+        return (BOCPD_DEFENSIVE_SCALE, "BOCPD_FAIL_CLOSED_STALE", True)
+
+    mult = entry.size_multiplier
+    if entry.regime_state == "CHANGEPOINT_TRIGGER" or entry.changepoint_prob >= Decimal("0.70"):
+        mult = min(mult, Decimal("0.25"))
+    elif (
+        entry.regime_state == "TRANSITION_WATCH"
+        or entry.changepoint_prob >= Decimal("0.40")
+        or entry.conformal_uncertainty_ratio >= Decimal("1.50")
+    ):
+        mult = min(mult, Decimal("0.50"))
+    elif entry.regime_state == "POST_SHOCK_STABILIZING":
+        mult = min(mult, Decimal("0.75"))
+    return (max(_ZERO, min(_ONE, mult)), entry.regime_state, False)
+
+
+def _ratio_pct_q4(numerator: Decimal, denominator: Decimal) -> Decimal:
+    if denominator <= _ZERO:
+        return Decimal("0.0000")
+    ctx = Context(prec=50, Emax=MAX_EMAX, Emin=MIN_EMIN)
+    val = ctx.multiply(ctx.divide(numerator, denominator), Decimal("100"))
+    return val.quantize(Decimal("0.0001"))
+
+
+def route_center_book_cycle(
+    intents: Iterable[SleeveIntent],
+    *,
+    isolation: PlaneIsolationConfig,
+    now_ms: int,
+    budgets: Mapping[str, SleeveBudget],
+    venues: Mapping[str, VenueState],
+    sleeve_positions_usd: Mapping[str, Mapping[tuple[str, str], Decimal]] | None = None,
+    sleeve_drawdowns_pct: Mapping[str, Decimal] | None = None,
+    fee_rates: Mapping[str, Decimal] | None = None,
+    amber_opening_scale: Decimal = Decimal("0.50"),
+    bocpd_scales: Mapping[str, BocpdConformalRiskScale] | None = None,
+    payload: object = None,
+) -> CenterBookCrossingPlan:
+    """Plan a Center Book (P13) internal crossing cycle across all active sleeves + F01-F08 under BOCPD/Conformal scaling.
+
+    Invariants:
+      1. Mechanical ``assert_three_plane_isolation(isolation, payload)`` runs first (Intafaced Plane 1/2
+         customer-order and customer-fund keys are unconditionally rejected).
+      2. BOCPD/Conformal risk scaling acts ONLY on opening intents (`reduce_only=False`). Stale or malformed
+         BOCPD telemetry fails closed to defensive ``0.15x`` sizing for openings; risk reductions are 100% immune.
+      3. Opposing intents from any distinct sleeves (standard sleeves + ``frontier_f01``..``frontier_f08``) on
+         the same ``(venue, symbol)`` cross internally at ``mid_px`` with zero fee before any external send.
+      4. Exact Decimal conservation verified on both quantity (`original == scaled + trimmed`,
+         `accepted == crossed + routed`) and notional (`gross == crossed_side + external`).
+    """
+    assert_three_plane_isolation(isolation, payload)
+    if type(now_ms) is not int or now_ms < 0:
+        raise ValueError("invalid now_ms")
+    if bocpd_scales is not None and not isinstance(bocpd_scales, Mapping):
+        raise ValueError("bocpd_scales must be a mapping")
+    if bocpd_scales:
+        for key, val in bocpd_scales.items():
+            if not isinstance(key, str):
+                raise ThreePlaneIsolationError("bocpd_scales")
+            _assert_payload({key: None}, "bocpd_scales")
+            if isinstance(val, Mapping):
+                _assert_payload(val, f"bocpd_scales.{key}")
+
+    scaled_items: list[object] = []
+    adjustments: list[BocpdScaleAdjustment] = []
+    bocpd_zero_rejected: list[RejectedIntent] = []
+
+    for index, item in enumerate(intents):
+        if not isinstance(item, SleeveIntent):
+            scaled_items.append(item)
+            continue
+        _assert_payload(item.metadata, f"intents[{index}].metadata")
+        if _valid_intent(item) and not item.reduce_only and bocpd_scales:
+            mult, regime, degraded = _resolve_bocpd_scale(bocpd_scales, item.sleeve, now_ms)
+            if mult < _ONE:
+                new_qty = _multiply(item.qty, mult)
+                trimmed = _add(item.qty, new_qty.copy_negate())
+                if _add(new_qty, trimmed) != item.qty:
+                    raise RuntimeError("BOCPD scaling quantity is not conserved")
+                adjustments.append(
+                    BocpdScaleAdjustment(
+                        intent_id=item.intent_id,
+                        sleeve=item.sleeve,
+                        original_qty=item.qty,
+                        scaled_qty=new_qty,
+                        trimmed_qty=trimmed,
+                        applied_multiplier=mult,
+                        regime_state=regime,
+                        degraded_fail_closed=degraded,
+                    )
+                )
+                if new_qty == _ZERO:
+                    bocpd_zero_rejected.append(RejectedIntent(item.intent_id, "bocpd_zero_scale"))
+                    continue
+                item = replace(item, qty=new_qty)
+        scaled_items.append(item)
+
+    plan = route_portfolio_cycle(
+        scaled_items,
+        isolation=isolation,
+        now_ms=now_ms,
+        budgets=budgets,
+        venues=venues,
+        sleeve_positions_usd=sleeve_positions_usd,
+        sleeve_drawdowns_pct=sleeve_drawdowns_pct,
+        fee_rates=fee_rates,
+        amber_opening_scale=amber_opening_scale,
+        payload=payload,
+    )
+    if bocpd_zero_rejected:
+        rejections = tuple(sorted([*plan.rejections, *bocpd_zero_rejected], key=lambda r: (r.intent_id or "", r.reason)))
+        plan = replace(plan, rejections=rejections, plan_sha256="")
+        canonical = asdict(plan)
+        del canonical["plan_sha256"]
+        plan = replace(plan, plan_sha256=_hash(canonical))
+
+    mids = {(leg.venue, leg.symbol): leg.mid_px for leg in plan.accepted_intents}
+    gross = _total(_multiply(leg.qty, leg.mid_px) for leg in plan.accepted_intents)
+    matched = _total(fill.notional_usd for fill in plan.internal_fills)
+    crossed_side = _multiply(matched, _TWO)
+    external = _total(_multiply(order.qty, mids[(order.venue, order.symbol)]) for order in plan.external_orders)
+    if _add(crossed_side, external) != gross:
+        raise RuntimeError("center book notional is not conserved")
+    savings = _total(fill.saved_fee_usd for fill in plan.internal_fills)
+    eff_pct = _ratio_pct_q4(crossed_side, gross)
+
+    active_sleeves = {leg.sleeve for leg in plan.accepted_intents}
+    std_active = tuple(sorted(s for s in active_sleeves if s in STANDARD_SLEEVES))
+    fr_active = tuple(sorted(s for s in active_sleeves if s in FRONTIER_SLEEVES))
+    adjustments.sort(key=lambda a: (a.sleeve, a.intent_id))
+
+    digest = _hash({
+        "plan_sha256": plan.plan_sha256,
+        "bocpd_adjustments": [asdict(a) for a in adjustments],
+        "standard_sleeves_active": std_active,
+        "frontier_sleeves_active": fr_active,
+        "gross_accepted_notional_usd": gross,
+        "internal_crossed_side_notional_usd": crossed_side,
+        "external_routed_notional_usd": external,
+        "estimated_fee_savings_usd": savings,
+        "crossing_efficiency_pct": eff_pct,
+        "three_plane_isolated": True,
+    })
+    return CenterBookCrossingPlan(
+        plan=plan,
+        bocpd_adjustments=tuple(adjustments),
+        standard_sleeves_active=std_active,
+        frontier_sleeves_active=fr_active,
+        gross_accepted_notional_usd=gross,
+        internal_crossed_side_notional_usd=crossed_side,
+        internal_matched_notional_usd=matched,
+        external_routed_notional_usd=external,
+        estimated_fee_savings_usd=savings,
+        crossing_efficiency_pct=eff_pct,
+        three_plane_isolated=True,
+        center_book_sha256=digest,
     )
