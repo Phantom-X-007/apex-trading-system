@@ -444,12 +444,16 @@ function lineChart(pts, o = {}) {
 }
 
 /* ------------------------------------------------------------------------------------------ the money switch and the account it picks */
-const MONEY = { live: "Live", testnet: "Testnet", paper: "Paper" };
+const MONEY = { live: "Live Mainnet", testnet: "Testnet (Legacy — Retired)", paper: "Paper ($0)" };
 // Hide balance, as on the classic page: account equity shows as $•••• and nothing else changes. Remembered on this device.
 let HIDE = !!store.get("hide", false);
 const eqv = (v, d = 0) => (HIDE && isNum(v) ? "$••••" : usd(v, d));
 const EYE = (off) => `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>${off ? '<path d="M3 3l18 18"/>' : ""}</svg>`;
-const MONEY_TIP = { live: "Real money: the Hyperliquid mainnet pilot", testnet: "Hyperliquid's practice exchange: real orders, demo money", paper: "Simulated books at real market prices" };
+const MONEY_TIP = {
+  live: "Live Mainnet (Real Money): official mode #2 — starts with $15–$50/order micro-canary across all 7 disarmed rails (IC Markets MT5 Live Real authorized; zero testnet detours)",
+  testnet: "Testnet (Legacy — Retired): retired under 2026-12-02 owner directive; strictly Paper ($0) + Live Mainnet (Real Money)",
+  paper: "Paper ($0): official mode #1 — real-price simulated shadow books with $0 capital at risk",
+};
 const BRAND_LOCK_VER = "apex-ember-v31-no-testnet";
 if (store.get("brandLock") !== BRAND_LOCK_VER) {
   const _savedTheme = store.get("themeId");
@@ -611,7 +615,7 @@ const ICON = {
 const SECTIONS = [
   { id: "home", label: "Home", title: "Fund", q: "How is the fund", group: "COMMAND", tabs: [["launch", "Launch live"], ["overview", "Research lab"], ["neural", "Neural Command"], ["cockpit", "Cockpit"], ["accounts", "All accounts"]] },
   { id: "terminal", label: "Terminal", title: "Pro Terminal", q: "What is live on the terminal", group: "COMMAND" },
-  { id: "trade", label: "Trade", title: "Trade", q: "What do we hold", group: "EXECUTION", tabs: [["positions", "Positions"], ["performance", "Performance"], ["closed", "Closed trades"], ["testnet", "Testnet account"], ["models", "Model books"]] },
+  { id: "trade", label: "Trade", title: "Trade", q: "What do we hold", group: "EXECUTION", tabs: [["positions", "Positions"], ["performance", "Performance"], ["closed", "Closed trades"], ["testnet", "Testnet account legacy retired"], ["models", "Model books"]] },
   { id: "markets", label: "Markets", title: "Markets", q: "What is moving", group: "EXECUTION", tabs: [["moving", "What is moving"], ["arb", "Venue arbitrage"], ["memes", "Memes"], ["options", "Options"], ["outcomes", "Outcome markets"]] },
   { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", group: "ALPHA & RISK", tabs: [["stacks", "Alpha engines"], ["predictions", "Live signals"], ["arsenal", "Full library"], ["pipeline", "Pipeline"], ["studio", "Simulation studio"], ["runners", "Runners"], ["forward", "Forward tests"],
     ["papers", "Paper scoring"], ["statarb", "Stat arb"], ["fund", "Fund and crypto book"], ["research", "Research and registry"], ["copy", "Copy trading"]] },
@@ -682,7 +686,7 @@ const VIEWER_HIDDEN_TABS = {
 };
 const WORKSPACES = [
   { ws: "home", label: "Home", href: "#/home", icon: "home", q: "Capital & alpha command", group: "FUND PLATFORM", sections: ["home"] },
-  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v23.1 Neural Command, 13/13 Rust, 11/11 Fleet, 7 Live Rails, 20/20 Lake & F01–F08 Frontiers", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
+  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v23.2 Paper + Live Mainnet Only, 13/13 Rust, 11/11 Fleet, 7 Live Rails, 20/20 Lake & F01–F08 Frontiers", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
   { ws: "trading", label: "Trading", href: "#/trade/positions", icon: "trade", q: "Live positions & performance", group: "FUND PLATFORM", sections: ["trade", "terminal", "markets", "coin"],
     primary: [["#/trade/positions", "Positions", "trade", "positions"], ["#/trade/performance", "Performance", "trade", "performance"], ["#/terminal", "Pro terminal", "terminal", null, true], ["#/markets/moving", "Markets", "markets", "moving", true]],
     lab: [["#/trade/closed", "Closed trades", "trade", "closed"], ["#/trade/models", "Model books", "trade", "models"], ["#/markets/arb", "Venue arbitrage", "markets", "arb"], ["#/markets/options", "Options", "markets", "options"], ["#/markets/outcomes", "Outcome markets", "markets", "outcomes"], ["#/markets/memes", "Memes", "markets", "memes"]] },
@@ -1493,7 +1497,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v23.1.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v23.2.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -5707,7 +5711,7 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–51 v23.1.0 Live All-Desks Tracking, 7 Live Rails, 20/20 Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–53 v23.2.0 Live All-Desks Tracking, Paper + Live Mainnet Only, 7 Live Rails, 20/20 Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
   out.push({ mnemonic: "FRONTIERS", label: "F01–F08 Causal Frontiers & Real-Lake Certification Truth Table", hint: "FRONTIERS · F01–F08", go: "#/risk/limits", focusSel: '[data-v23-frontiers-truth="1"]' });
   out.push({ mnemonic: "LIVERAILS", label: "7-Venue Live-Rail Readiness Matrix (74/74 Active -> 7 Disarmed Rails · 31 Retired Locked)", hint: "LIVERAILS · 7 RAILS", go: "#/strategies/stacks", focusSel: '[data-v23-1-live-rail-matrix="1"]' });
   out.push({ mnemonic: "LAKE20", label: "20/20 Data Lake 100% Utilization Suite (Wave 50-5 · 9 Causal Pillar Books)", hint: "LAKE20 · 20/20", go: "#/home/neural", focusSel: '[data-v23-1-lake-20="1"]' });

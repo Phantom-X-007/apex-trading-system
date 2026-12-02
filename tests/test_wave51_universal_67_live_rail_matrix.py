@@ -155,22 +155,22 @@ def test_all_active_strategies_across_all_10_desks_bound_to_7_rails(registry_sna
     rs = registry_snapshot["summary"]
     ms = matrix_snapshot["summary"]
 
-    # Backward-compatible Wave 33-E / Wave 49 counts preserved verbatim
-    assert rs["total_modules"] == 148
+    # Backward-compatible Wave 33-E / Wave 49 / Wave 52 (#435 carry_exec/venue_adapters helper) counts
+    assert rs["total_modules"] == 149
     assert rs["active_strategy_count"] == 74
     assert rs["all_active_fully_covered"] is True
     assert rs["active_with_live_rail_count"] == 74
     assert rs["active_missing_live_rail_count"] == 0
     assert rs["active_live_rail_coverage_pct"] == "100.00"
     assert rs["retired_permanently_count"] == 23
-    assert rs["helper_only_count"] == 51
+    assert rs["helper_only_count"] == 52
     assert rs["live_rails_covered_count"] == 7
     assert rs["live_rails_total_count"] == 7
     assert rs["all_rails_disarmed_by_default"] is True
     assert USIA.verify_registry_snapshot(registry_snapshot) is True
 
     # Matrix matches registry 1:1
-    assert ms["total_modules_count"] == 148
+    assert ms["total_modules_count"] == 149
     assert ms["active_strategies_count"] == 74
     assert ms["active_with_live_rail_count"] == 74
     assert ms["active_missing_live_rail_count"] == 0
@@ -211,7 +211,7 @@ def test_all_active_strategies_across_all_10_desks_bound_to_7_rails(registry_sna
             assert row["live_order_capable"] is False
 
         helper_rows = [r for r in rows if r["lifecycle_status"] == USIA.STATUS_HELPER]
-        assert len(helper_rows) == 51, source_name
+        assert len(helper_rows) == 52, source_name
         for row in helper_rows:
             assert row["live_rail_status"] == "HELPER_ONLY"
             assert row["quant_proof_gate"] == "NOT_APPLICABLE_HELPER"

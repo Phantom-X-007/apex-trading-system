@@ -166,7 +166,7 @@ def test_universal_registry_reports_100pct_rust_backed_zero_non_rust_active() ->
     assert USIA.find_viewer_safety_violations(snap) == []
 
     summary = snap["summary"]
-    assert summary["total_modules"] == 148
+    assert summary["total_modules"] == 149
     assert summary["active_strategy_count"] == 74
     assert summary["rust_kernel_backed_active_count"] == 74
     assert summary["python_reference_active_count"] == 0

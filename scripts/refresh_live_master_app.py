@@ -243,7 +243,7 @@ ZERO_CAP_4CHAIN_PREFLIGHT_SCHEMA: str = "apex.zero_cap_4chain_preflight.v1"
 LIVE_FUNDING_READINESS_SCHEMA: str = "apex.live_funding_readiness.v1"
 MULTI_VENUE_GOLIVE_CONNECTOR_SCHEMA: str = "apex.multi_venue_golive_connector.v1"
 REFRESH_REPORT_SCHEMA: str = "apex.live_master_refresh_report.v1"
-CONTROL_CENTER_VERSION: str = "23.1.0"
+CONTROL_CENTER_VERSION: str = "23.2.0"
 CORE_STAGES_TOTAL: int = 26
 
 # Wave 41-F: Stages 27–39 — (stage, state name, module, expected schema, module verifier, evidence class).

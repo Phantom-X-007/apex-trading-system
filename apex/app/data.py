@@ -10968,7 +10968,7 @@ def doc(name: str) -> dict:
 # the UI never hands this payload to the APEX TERMINAL edition, and nothing here carries a path, address, URL or secret.
 FRONTIER_ENGINES_V22_1_SCHEMA = "apex.frontier_engines_v22_1.v1"
 # The roll-up keeps its v22.1 key and schema (backward compatible); "version" is the Control Center release that built it.
-FRONTIER_ENGINES_V22_1_VERSION = "23.1.0"
+FRONTIER_ENGINES_V22_1_VERSION = "23.2.0"
 # (key, file, schema, wave, label, evidence class) in refresh-stage order (27..39).
 _FRONTIER_ENGINE_SNAPSHOTS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
     ("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1", "36-A",
@@ -12131,6 +12131,11 @@ def _empty_live_rail_promotion_matrix(status: str = "not_built") -> dict:
         "retired_mapped_to_live_rail_count": 0,
         "all_rails_disarmed_by_default": True,
         "retired_never_resurrected": True,
+        "execution_modes": ["PAPER", "LIVE_MAINNET"],
+        "testnet_retired": True,
+        "mt5_live_authorized": True,
+        "micro_canary_default_usd": "25.00",
+        "micro_canary_max_usd": "50.00",
         "live_rails": [],
     }
 
@@ -12162,7 +12167,7 @@ def _build_live_rail_promotion_matrix_summary(base: Path) -> dict:
             continue
         rails_rows.append({
             "rail_id": rid,
-            "venue": _fe_text(r.get("display_name") or r.get("venue_group") or r.get("venue") or r.get("label") or rid, 64),
+            "venue": _fe_text(r.get("venue_display_label") or r.get("display_name") or r.get("venue_group") or r.get("venue") or r.get("label") or rid, 64),
             "module_path": _fe_text(r.get("module_path"), 96),
             "arming_env": _fe_tok(r.get("arming_env")) or "",
             "arming_state": _fe_tok(r.get("arming_state")) or "DISARMED_BY_DEFAULT",
@@ -12202,6 +12207,11 @@ def _build_live_rail_promotion_matrix_summary(base: Path) -> dict:
         "retired_mapped_to_live_rail_count": 0,
         "all_rails_disarmed_by_default": True,
         "retired_never_resurrected": True,
+        "execution_modes": ["PAPER", "LIVE_MAINNET"],
+        "testnet_retired": raw.get("testnet_retired") is not False,
+        "mt5_live_authorized": raw.get("mt5_live_authorized") is not False,
+        "micro_canary_default_usd": _clean_dec_pct_str(raw.get("micro_canary_default_usd"), "25.00"),
+        "micro_canary_max_usd": _clean_dec_pct_str(raw.get("micro_canary_max_usd"), "50.00"),
         "live_rails": rails_rows,
     }
 

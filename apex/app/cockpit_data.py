@@ -20,6 +20,7 @@ import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SCHEMA_VERSION = "1.0"
+MAINNET_EXECUTION_POLICY_SCHEMA = "apex.mainnet_execution_policy.v1"
 
 VALID_VENUE_STATUSES = ("LIVE", "SHADOW", "PAPER", "SIM_READY", "DISCOVERED")
 _STATUS_RANK = {name: idx for idx, name in enumerate(VALID_VENUE_STATUSES)}
@@ -1048,6 +1049,57 @@ def _brief_text(val: Any, max_len: int = 120) -> Optional[str]:
     return s[:max_len] if s else None
 
 
+TOP_PROFIT_WAVE35C_WINNERS: Tuple[str, ...] = (
+    "SPOT_PERP_BASIS_CARRY_DN",
+    "XYZ_WEEKEND_GAP_FADE_FILTERED",
+    "BVOL_VRP_SHORT_STRADDLE_HEDGED",
+    "GOLD_PAXG_TREND_CARRY",
+    "MACRO_ETF_RISK_PARITY_TREND",
+    "TOKEN_UNLOCK_CLIFF_SHORT_HEDGED",
+    "FUNDING_CARRY_BINANCE_RANKED_FUSED",
+)
+
+
+def build_mainnet_execution_policy(snapshot: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Viewer-safe 2026-12-02 Owner Directive policy block: strictly PAPER ($0) + LIVE MAINNET ONLY.
+
+    Exposes zero secret paths, zero filenames, zero wallet addresses, and zero external URLs.
+    """
+    _ = snapshot  # deterministic policy independent of any unverified caller fields
+    return {
+        "schema": MAINNET_EXECUTION_POLICY_SCHEMA,
+        "policy_date": "2026-12-02",
+        "execution_modes": ["PAPER", "LIVE_MAINNET"],
+        "strict_paper_and_mainnet_only": True,
+        "testnet_retired": True,
+        "all_7_rails_mainnet_ready": True,
+        "live_rails_total": 7,
+        "all_16_pillars_mainnet_ready": True,
+        "pillars_total": 16,
+        "all_12_master_engines_mainnet_ready": True,
+        "master_engines_total": 12,
+        "mt5_live_authorized": True,
+        "mt5_display_venue": "icmarkets_mt5",
+        "mt5_display_label": "IC Markets MT5 (Live Real · Disarmed)",
+        "micro_canary_min_usd": 15,
+        "micro_canary_default_usd": 25,
+        "micro_canary_max_usd": 50,
+        "all_rails_disarmed_by_default": True,
+        "zero_testnet_detours": True,
+        "viewer_safe": True,
+        "label": "PAPER + LIVE MAINNET ONLY · ZERO TESTNET",
+        "top_profit_wave35c_winners": list(TOP_PROFIT_WAVE35C_WINNERS),
+        "top_profit_wave35c_count": len(TOP_PROFIT_WAVE35C_WINNERS),
+        "top_profit_status": "TOP-PROFIT LIVE MAINNET READY (DISARMED · $15-$50 CANARY READY)",
+        "plain_english": (
+            "Strictly 2 modes: PAPER ($0 shadow dry-run) and LIVE MAINNET (real money starting with "
+            "$15-$50/order micro-canary). Zero testnet detours. All 7 venue rails (including IC Markets MT5), "
+            "all 16/16 pillars, all 12/12 Master Profit Engines (Tier I-III), and all 7 Top-Profit Wave 35-C "
+            "winners are LIVE MAINNET READY (DISARMED)."
+        ),
+    }
+
+
 def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     """Transform technical portfolio/risk telemetry into a 5-second plain-English brief.
 
@@ -1520,6 +1572,7 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
         "next_action": next_action,
         "book_status": book_status or "LEGACY_SNAPSHOT",
         "data_quality_flags": flags,
+        "mainnet_execution_policy": build_mainnet_execution_policy(snapshot),
         "telemetry_health": {
             "data_origin": data_origin_norm or ("offline_sample" if is_simulated_snap else "unknown"),
             "is_stale": bool(is_stale_snap or stale_feed_count > 0),

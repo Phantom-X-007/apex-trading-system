@@ -43,6 +43,11 @@ import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 __all__ = (
+    "EXECUTION_MODES",
+    "TESTNET_RETIRED",
+    "MT5_LIVE_AUTHORIZED",
+    "MICRO_CANARY_DEFAULT_USD",
+    "MICRO_CANARY_MAX_USD",
     "SAFE_PROSE_SECRET_STRIP_RE",
     "SAFE_LIVE_TRACK_SECRET_RE",
     "ACTIVE_TESTNET_RUNNER_RE",
@@ -53,6 +58,14 @@ __all__ = (
     "read_active_testnet_runner",
     "classify_setup_and_header_health",
 )
+
+# Wave 53 Owner Directive (2026-12-02): strictly 2 modes (PAPER $0 + LIVE MAINNET starting $15-$50/order micro-canary),
+# zero testnet detours, and IC Markets MT5 authorized for real live money (ships disarmed by default).
+EXECUTION_MODES: Tuple[str, ...] = ("PAPER", "LIVE_MAINNET")
+TESTNET_RETIRED: bool = True
+MT5_LIVE_AUTHORIZED: bool = True
+MICRO_CANARY_DEFAULT_USD: str = "25.00"
+MICRO_CANARY_MAX_USD: str = "50.00"
 
 # --------------------------------------------------------------------------- 1. Safe prose secret redaction
 SAFE_PROSE_SECRET_STRIP_RE: re.Pattern[str] = re.compile(
@@ -969,7 +982,7 @@ def classify_setup_and_header_health(
                     _add_eng_blocker(
                         "setup:system_checks",
                         f"{eng_red} system readiness check(s) red",
-                        "One or more non-owner system/testnet readiness checks failed.",
+                        "One or more non-owner system readiness checks failed (strict PAPER + LIVE MAINNET policy; zero testnet checks required).",
                         "mainnet_readiness",
                     )
 
@@ -1004,7 +1017,7 @@ def classify_setup_and_header_health(
             _add_eng_blocker(
                 "connector:integrity",
                 f"Global 14-venue connector {gc_status or 'UNVERIFIED'}",
-                "Connector snapshot failed SHA-256 verification or hard guard enforcement (Drift/MT5).",
+                "Connector snapshot failed SHA-256 verification or hard guard enforcement (Drift).",
                 "global_14_venue_connector",
             )
         elif gc.get("present") is not False:
@@ -1037,9 +1050,8 @@ def classify_setup_and_header_health(
             if gc.get("drift_hard_blocked") is False:
                 eng_total += 1
                 _add_eng_blocker("guard:drift", "Drift hard-block guard unverified", "Drift Protocol must remain permanently HARD_BLOCKED.", "global_14_venue_connector")
-            if gc.get("mt5_demo_only") is False:
-                eng_total += 1
-                _add_eng_blocker("guard:mt5", "IC Markets MT5 demo-only guard unverified", "MT5 live execution must remain disabled (DEMO_ONLY).", "global_14_venue_connector")
+            # Wave 53 Owner Directive (2026-12-02): IC Markets MT5 is authorized for real live money (disarmed by default),
+            # so mt5_demo_only=False is NO LONGER flagged as an engineering blocker.
             if gc.get("three_plane_isolation_verified") is False:
                 eng_total += 1
                 _add_eng_blocker("guard:three_plane", "Three-plane isolation unverified", "APEX trading account must stay isolated from Intafaced builder-fee plane.", "global_14_venue_connector")
@@ -1345,9 +1357,10 @@ def classify_setup_and_header_health(
         "only_owner_actions_remaining": bool(eng_all_green and len(owner_actions) > 0),
         "explanation": (
             f"Setup {setup_green}/{setup_total}: {setup_eng_passed}/{setup_eng_total} engineering/host checks green; "
-            f"{setup_owner_pending} remaining item(s) are explicit owner-only actions (account/keys/funding/arming)."
+            f"{setup_owner_pending} remaining item(s) are explicit owner-only actions (account/keys/funding/arming; "
+            f"zero testnet checks required — strictly PAPER + LIVE MAINNET)."
             if setup_total > 0
-            else "No mainnet setup readiness checklist supplied."
+            else "No mainnet setup readiness checklist supplied (strictly PAPER + LIVE MAINNET; zero testnet checks required)."
         ),
     }
 
@@ -1395,6 +1408,12 @@ def classify_setup_and_header_health(
     out: Dict[str, Any] = {
         "schema": "apex.w50.header_health_audit.v1",
         "overall_health_verdict": overall_verdict,
+        "execution_modes": list(EXECUTION_MODES),
+        "testnet_retired": TESTNET_RETIRED,
+        "zero_testnet_detours": True,
+        "mt5_live_authorized": MT5_LIVE_AUTHORIZED,
+        "micro_canary_default_usd": MICRO_CANARY_DEFAULT_USD,
+        "micro_canary_max_usd": MICRO_CANARY_MAX_USD,
         "engineering_ready_count": eng_passed,
         "engineering_ready_total": eng_total,
         "engineering_ready_pct": eng_pct_str,
