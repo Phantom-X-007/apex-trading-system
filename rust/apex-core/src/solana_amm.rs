@@ -1353,6 +1353,11 @@ pub mod pybind {
         super::contract()
     }
 
+    #[pyfunction]
+    pub fn solana_dlmm_fee_power_max() -> u8 {
+        super::DLMM_MAX_BASE_FEE_POWER
+    }
+
     /// Called from py.rs's module initialiser.
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(solana_cpmm_quote, m)?)?;
@@ -1361,6 +1366,7 @@ pub mod pybind {
         m.add_function(wrap_pyfunction!(solana_cycle_prescreen, m)?)?;
         m.add_function(wrap_pyfunction!(solana_optimal_cycle_borrow, m)?)?;
         m.add_function(wrap_pyfunction!(solana_amm_contract, m)?)?;
+        m.add_function(wrap_pyfunction!(solana_dlmm_fee_power_max, m)?)?;
         Ok(())
     }
 }

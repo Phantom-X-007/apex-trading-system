@@ -86,6 +86,42 @@ def test_jito_ev_requires_native_route_in_strict_mode(monkeypatch, mode, require
         CB.fast_jito_ev_lamports(10, 1, 2, 3, 0, require_rust=require_rust)
 
 
+@pytest.mark.parametrize("fn, bad_input", [
+    (CB.fast_meme_shield_eval, (False, True, True, -1, 1, 1, 1, 1, False, False)),
+    (CB.fast_jito_ev_lamports, (10, -1, 2, 3, 0)),
+    (CB.fast_hl_alo_maker_price, ("10", "11", 1, "1", 5, 0)),
+])
+def test_speed_native_policy_checked_before_invalid_input_returns(monkeypatch, fn, bad_input):
+    monkeypatch.setattr(CB, "_core", None)
+    monkeypatch.setenv(CB.SWITCH, "strict")
+    with pytest.raises(CB.RustCoreMissing):
+        fn(*bad_input)
+    with pytest.raises(ValueError, match="require_rust must be a bool"):
+        fn(*bad_input, require_rust=1)
+
+
+@pytest.mark.parametrize("ask, error_type, log_expected", [
+    ("10", ValueError, False),
+    ("11", ValueError, True),
+    ("10", RuntimeError, True),
+])
+def test_alo_logs_unexpected_native_failure_only(monkeypatch, caplog, ask, error_type, log_expected):
+    def fail(*_):
+        raise error_type("native ALO failure")
+
+    monkeypatch.setenv(CB.SWITCH, "auto")
+    monkeypatch.setattr(CB, "_core", SimpleNamespace(
+        speed_stack_contract=CB.speed_stack_contract, hl_alo_maker_price_str=fail,
+    ))
+    if ask == "10":
+        with pytest.raises(ValueError, match="best ask is not above best bid"):
+            CB.fast_hl_alo_maker_price("10", ask, True, "1", 5, 0)
+    else:
+        assert CB.fast_hl_alo_maker_price("10", ask, True, "1", 5, 0) == "10"
+    assert ("hl_alo_maker_price_str failed in Rust" in caplog.text) == log_expected
+    assert ("native ALO failure" in caplog.text) == log_expected
+
+
 def same(a, b) -> bool:
     """Exactly equal, NaN equal to NaN, through dicts and lists."""
     if isinstance(a, dict):
