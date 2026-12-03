@@ -165,16 +165,16 @@ def capstone(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 
 # ------------------------------------------------------------------------------------------ 1. lockstep version
 def test_lockstep_v22_1_0_across_version_shell_modules_banner_and_auditor():
-    # Wave 47's max-profit turn-on order owns the current lockstep bump (v26.1.1 / apex-shell-v26-1-1); the Wave 41-F roll-up keeps its v22_1 key and schema.
-    assert V.VERSION == "26.1.1" and V.SHELL == "apex-shell-v26-1-1"
-    assert 'const SHELL = "apex-shell-v26-1-1";' in (STATIC / "sw.js").read_text(encoding="utf-8")
+    # Wave 47's max-profit turn-on order owns the current lockstep bump (v26.2.0 / apex-shell-v26-2); the Wave 41-F roll-up keeps its v22_1 key and schema.
+    assert V.VERSION == "26.2.0" and V.SHELL == "apex-shell-v26-2"
+    assert 'const SHELL = "apex-shell-v26-2";' in (STATIC / "sw.js").read_text(encoding="utf-8")
     for name in ("intel_workbench.js", "edition_studio.js", "alert_triage.js"):
-        assert 'const VERSION = "26.1.1";' in (V2 / name).read_text(encoding="utf-8"), name
-    assert 'version: "26.1.1",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v26.1.1" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+        assert 'const VERSION = "26.2.0";' in (V2 / name).read_text(encoding="utf-8"), name
+    assert 'version: "26.2.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v26.2.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
     src = Path(RLM.__file__).read_text(encoding="utf-8")
-    assert RLM.CONTROL_CENTER_VERSION == "26.1.1" and "v22.1.0" in src and "v22.0.0" not in src
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.1.1" and D.FRONTIER_ENGINES_V22_1_VERSION == "26.1.1"
+    assert RLM.CONTROL_CENTER_VERSION == "26.2.0" and "v22.1.0" in src and "v22.0.0" not in src
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.2.0" and D.FRONTIER_ENGINES_V22_1_VERSION == "26.2.0"
     assert D.FRONTIER_ENGINES_V22_1_SCHEMA == "apex.frontier_engines_v22_1.v1"
     for path in [STATIC / "sw.js", ROOT / "apex" / "app" / "version.py", V2 / "frontier_os.css", *sorted(V2.glob("*.js"))]:
         text = path.read_text(encoding="utf-8")
@@ -211,7 +211,7 @@ def test_stage_table_is_27_to_39_with_lazy_engine_imports_and_no_fast_path_use()
 
 def test_offline_refresh_runs_39_stages_and_seals_all_13_snapshots(capstone):
     state, rep = capstone["state"], capstone["report"]
-    assert rep["stages_completed"] == rep["stages_total"] == 51 and rep["control_center_version"] == "26.1.1"
+    assert rep["stages_completed"] == rep["stages_total"] == 51 and rep["control_center_version"] == "26.2.0"
     assert {k: v for k, v in rep["isolated_errors"].items() if v != "BENCH_SKIPPED"} == {}
     assert rep["paper_shadow_only"] is True and rep["live_order_capable"] is False
     assert not (state / "mainnet" / "ARMED").exists()
@@ -273,7 +273,7 @@ def test_fast_public_refresh_never_runs_the_frontier_engines_and_keeps_their_row
 # ------------------------------------------------------------------------------------------ 3. honest 16-pillar / 20-domain credit
 def test_gap_audit_runs_last_and_credits_every_new_engine_honestly(capstone):
     gap = json.loads((capstone["state"] / "estate_verticals_gap_audit.json").read_text(encoding="utf-8"))
-    assert EVGA.verify_snapshot_integrity(gap) and gap["target_control_center_version"] == "26.1.1" and gap["capstone_wave"] == "46-C"
+    assert EVGA.verify_snapshot_integrity(gap) and gap["target_control_center_version"] == "26.2.0" and gap["capstone_wave"] == "46-C"
     s = gap["summary"]
     assert s["frontier_engine_snapshots_sealed"] == s["frontier_engine_snapshots_total"] == 13
     assert s["frontiers_built_causal_proofed"] == 8 and s["frontiers_real_data_backtested"] == 0      # offline: nothing inflated
@@ -316,7 +316,7 @@ def test_gap_audit_drops_all_credit_for_a_tampered_or_missing_snapshot(capstone,
 # ------------------------------------------------------------------------------------------ 4. data layer
 def test_frontier_engines_summary_is_verified_viewer_safe_cached_and_fail_closed(capstone, tmp_path, monkeypatch):
     out = D.frontier_wave40_41_engines_summary(capstone["state"])
-    assert out["schema"] == "apex.frontier_engines_v22_1.v1" and out["version"] == "26.1.1"
+    assert out["schema"] == "apex.frontier_engines_v22_1.v1" and out["version"] == "26.2.0"
     assert out["engines_verified"] == out["engines_total"] == 13 and out["engines_tampered"] == out["engines_not_built"] == 0
     assert out["paper_shadow_only"] is True and out["live_order_capable"] is False and out["live_order_count"] == 0
     assert out["terminal_edition_visible"] is False and out["edition_scope"] == "prime_and_intafaced_only"
@@ -436,9 +436,9 @@ out.optLicensed = A.renderOptionsView(op, { licensed: true });
 out.optTerminal = A.renderOptionsView(op, { edition: "terminal" });
 out.optOwner = A.renderOptionsView(op, {});
 """ % (json.dumps(fe), json.dumps(fx), json.dumps(options)), tmp_path)
-    assert out["version"] == ["26.1.1", "26.1.1"]
+    assert out["version"] == ["26.2.0", "26.2.0"]
     floor = out["floor"]
-    assert 'data-fos-frontier-floor="1"' in floor and 'data-fos-floor-version="26.1.1"' in floor and "13/13 engines sealed" in floor
+    assert 'data-fos-frontier-floor="1"' in floor and 'data-fos-floor-version="26.2.0"' in floor and "13/13 engines sealed" in floor
     # Wave 42-F added the fifth (public recorder) drawer, Wave 46-C the sixth (Wave 43-46 snapshots); all six stay closed on first open
     assert floor.count('<details class="fos-deep-drawer" data-fos-drawer="floor-') == 6 and " open>" not in floor
     assert 'data-fos-drawer="floor-fusion" open>' in out["floorOpen"]
@@ -497,8 +497,8 @@ def _view_text(page) -> str:
 def _prime_flow(page, url: str, label: str) -> None:
     _go(page, url, "#/home/overview")
     page.wait_for_selector('[data-fos-frontier-floor="1"]', state="visible", timeout=20000)
-    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v26.1.1")
-    assert page.get_attribute('[data-fos-frontier-floor="1"]', "data-fos-floor-version") == "26.1.1"
+    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v26.2.0")
+    assert page.get_attribute('[data-fos-frontier-floor="1"]', "data-fos-floor-version") == "26.2.0"
     page.wait_for_function("() => /13\\/13/.test((document.querySelector('[data-fos-floor-strip=\"1\"]') || {}).innerText || '')", timeout=15000)
     assert page.locator('[data-fos-frontier-floor="1"] details[open]').count() == 0             # compact first open
     page.locator('[data-fos-drawer="floor-fusion"] > summary').click()

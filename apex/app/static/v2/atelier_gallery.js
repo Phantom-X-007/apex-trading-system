@@ -1,4 +1,4 @@
-/* APEX Atelier Obsidian x Liquid-Glass Design System & Full-Estate Art Direction (window.ApexAtelier), Wave 58, v26.1.1.
+/* APEX Atelier Obsidian x Liquid-Glass Design System & Full-Estate Art Direction (window.ApexAtelier), Wave 59, v26.2.0.
    One renderer per workspace: a full-bleed editorial hero stage on every major page (Home, Strategies, Trading, Risk, Capital,
    Go-Live) and a compact art banner on the rest (War Room, Markets, System, Intafaced, Neural, Investor, Admin), the AURIX Home split
    hero (live equity sparkline + 2x2 art-backed quick actions), the full-bleed bento deck, the NOVA system-scan radar and mission
@@ -16,7 +16,7 @@
 })(typeof window !== "undefined" ? window : (typeof globalThis !== "undefined" ? globalThis : this), function () {
   "use strict";
 
-  const VERSION = "26.1.1";
+  const VERSION = "26.2.0";
 
   // 30 self-hosted artworks served at /static/art/*.png: 7 widescreen heroes (16:9), 11 editorial cards (4:3), 6 full-viewport
   // architectural environments (16:9, Wave 56) and 6 high-depth glass and scene plates (4:3, Wave 56).
