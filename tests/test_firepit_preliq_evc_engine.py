@@ -727,11 +727,11 @@ def test_evc_sub_account_bounds_and_address_validation():
 
 def test_euler_evc_exact_reverse_dutch_nonzero_subaccount_and_conservation():
     # collateral = 40_000, debt = 50_000, lltv = 0.80 => HF = 32_000 / 50_000 = 0.64
-    # max_discount = 0.15 => discount = min(0.15, 0.15 * (1 - 0.64)) = 0.15 * 0.36 = 0.054 (540 bps)
-    # desired_seized = 50_000 / 0.946 > 40_000 => capped at collateral = 40_000!
-    # repay = 40_000 * (1 - 0.054) = 37_840; gross = 40_000 - 37_840 = 2_160 exact!
+    # Euler V2: discount = min(1 - HF, max_discount) = min(0.36, 0.15) = 0.15 (1500 bps)
+    # desired_seized = 50_000 / 0.85 > 40_000 => capped at collateral = 40_000!
+    # repay = 40_000 * (1 - 0.15) = 34_000; gross = 40_000 - 34_000 = 6_000 exact!
     # dex = 20 bps (5+15) of 40_000 = 80; flash = 0 (EVC.batch); gas = 10 => total_cost = 90
-    # raw_net = 2_160 - 90 = 2_070 exact!
+    # raw_net = 6_000 - 90 = 5_910 exact!
     owner = "0x11112222333344445555666677778888999900a0"
     opp = EulerEvcLiquidationOpportunity(
         opportunity_id="eu-exact-sub17",
@@ -762,15 +762,15 @@ def test_euler_evc_exact_reverse_dutch_nonzero_subaccount_and_conservation():
     assert res.cool_off_elapsed_s == D("10")
     assert res.cool_off_remaining_s == D("0")
     assert res.health_factor == D("0.64")
-    assert res.reverse_dutch_discount == D("0.054")
-    assert res.reverse_dutch_discount_bps == D("540")
+    assert res.reverse_dutch_discount == D("0.15")
+    assert res.reverse_dutch_discount_bps == D("1500")
     assert res.seized_collateral_usd == D("40000")
-    assert res.repay_usd == D("37840")
-    assert res.gross_profit_usd == D("2160")
+    assert res.repay_usd == D("34000")
+    assert res.gross_profit_usd == D("6000")
     assert res.dex_swap_cost_usd == D("80")
     assert res.evc_batch_flash_fee_usd == D("0")
     assert res.total_cost_usd == D("90")
-    assert res.raw_net_profit_usd == D("2070")
+    assert res.raw_net_profit_usd == D("5910")
     assert res.gross_profit_usd - res.total_cost_usd == res.raw_net_profit_usd
 
     # Raw 0x addresses strictly masked in result
@@ -862,10 +862,10 @@ def test_euler_evc_healthy_early_dutch_and_zero_collateral_skip_states():
     assert r_healthy.skip_reason == "ACCOUNT_HEALTHY_HF_GE_1"
     assert r_healthy.reverse_dutch_discount == D("0")
 
-    # Early reverse-Dutch: HF = 0.992 -> discount = 12 bps < 20 bps DEX costs -> SKIP + breakeven HF reported
+    # Early reverse-Dutch: HF = 0.9992 -> discount = 1 - HF = 8 bps < 20 bps DEX costs -> SKIP + breakeven HF reported
     r_early = evaluate_euler_evc_liquidation(
         EulerEvcLiquidationOpportunity(
-            opportunity_id="eu-early", collateral_value_usd=D("24800"), debt_value_usd=D("20000"), **common
+            opportunity_id="eu-early", collateral_value_usd=D("24980"), debt_value_usd=D("20000"), **common
         ),
         now_ms=SAMPLE_NOW_MS,
     )
@@ -873,6 +873,7 @@ def test_euler_evc_healthy_early_dutch_and_zero_collateral_skip_states():
     assert r_early.skip_reason == "REVERSE_DUTCH_DISCOUNT_BELOW_COSTS"
     assert r_early.breakeven_health_factor is not None
     assert D("0") < r_early.breakeven_health_factor < r_early.health_factor
+    assert r_early.reverse_dutch_discount == D("1") - r_early.health_factor
 
     # Zero-collateral bad debt
     r_zero = evaluate_euler_evc_liquidation(
@@ -897,7 +898,7 @@ def test_euler_evc_debt_capped_partial_close_factor():
         sub_account_id=5,
         collateral_value_usd=D("100000"),
         debt_value_usd=D("100000"),
-        liquidation_ltv=D("0.80"),  # HF = 0.80 => discount = 0.15 * 0.20 = 0.03 exact!
+        liquidation_ltv=D("0.80"),  # HF = 0.80 => discount = min(1 - 0.80, 0.15) = 0.15 (capped)
         max_discount=D("0.15"),
         liquidation_cool_off_s=D("1"),
         last_status_check_ms=SAMPLE_NOW_MS - 5_000,
@@ -909,7 +910,7 @@ def test_euler_evc_debt_capped_partial_close_factor():
     )
     res = evaluate_euler_evc_liquidation(opp, now_ms=SAMPLE_NOW_MS)
     assert res.executable is True
-    assert res.reverse_dutch_discount == D("0.03")
+    assert res.reverse_dutch_discount == D("0.15")
     assert res.seized_collateral_usd < D("100000")
     assert res.gross_profit_usd - res.total_cost_usd == res.raw_net_profit_usd
 
@@ -1649,10 +1650,12 @@ def test_morpho_preliq_nonzero_flash_fee_min_hurdle_and_config_guards():
 @pytest.mark.parametrize(
     ("hf", "max_d", "expected_d"),
     [
-        (D("0.99"), D("0.15"), D("0.0015")),
-        (D("0.90"), D("0.15"), D("0.015")),
-        (D("0.50"), D("0.15"), D("0.075")),
-        (D("0.10"), D("0.20"), D("0.18")),
+        # Euler V2 (EVK): discount = min(1 - HF, max_discount) — Wave 58 fix of max_discount * (1 - HF)
+        (D("0.99"), D("0.15"), D("0.01")),
+        (D("0.90"), D("0.15"), D("0.10")),
+        (D("0.95"), D("0.15"), D("0.05")),
+        (D("0.50"), D("0.15"), D("0.15")),
+        (D("0.10"), D("0.20"), D("0.20")),
         (D("0.00"), D("0.15"), D("0.15")),
     ],
 )

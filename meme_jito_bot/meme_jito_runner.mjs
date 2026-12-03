@@ -284,57 +284,12 @@ function prune(book, atMs) {
   }
 }
 
-function buildH1H2InputsFromTick(view, fast, wash, washBlocked, now) {
-  if (view.h1H2 !== undefined || view.h1 !== undefined || view.h2 !== undefined) {
-    const src = view.h1H2 && typeof view.h1H2 === 'object' ? view.h1H2 : view;
-    return { h1: src.h1, h2: src.h2 };
-  }
-  const supply = exact(view.launch.supply, 'supply', 1n);
-  const elapsedMs = Math.min(DAY_MS, Math.max(1, now.ms - view.launch.at.ms));
-  const previousMs = Math.max(1, now.ms - elapsedMs);
-  let clusterBalance = 0n;
-  let largestWalletBalance = 0n;
-  if (fast.bundlerWallets.size > 0) {
-    const byWallet = new Map();
-    for (const item of view.events) {
-      if (item.kind === 'buy' && fast.bundlerWallets.has(item.buyer)) {
-        const qty = exact(item.quantity, 'buy quantity', 0n);
-        byWallet.set(item.buyer, (byWallet.get(item.buyer) ?? 0n) + qty);
-      }
-    }
-    for (const bal of byWallet.values()) {
-      clusterBalance += bal;
-      if (bal > largestWalletBalance) largestWalletBalance = bal;
-    }
-    if (clusterBalance > supply) clusterBalance = supply;
-    if (largestWalletBalance > clusterBalance) largestWalletBalance = clusterBalance;
-  }
+function buildH1H2InputsFromTick(view, authority, now) {
+  const source = view.h1H2 && typeof view.h1H2 === 'object' ? view.h1H2 : view;
   return {
-    h1: {
-      nowMs: now.ms,
-      observedMs: now.ms,
-      volumeUsd: '1000',
-      uniqueTraders: 10,
-      baselineVolumePerTraderUsd: '100',
-      circularFlowRatio: '0',
-      sharedFunderRatio: '0',
-      volumeMultiple: '1',
-      holderGrowthRatio: '0.10',
-      roundRepeatRatio: '0',
-      perpListed: Boolean(view.perpListed),
-      bustedMarketMaker: Boolean(wash?.blacklist || washBlocked),
-    },
-    h2: {
-      nowMs: now.ms,
-      observedMs: now.ms,
-      previousMs,
-      totalSupply: supply.toString(),
-      prevClusterBalance: clusterBalance.toString(),
-      clusterBalance: clusterBalance.toString(),
-      largestWalletBalance: largestWalletBalance.toString(),
-      perpListed: Boolean(view.perpListed),
-      shortOpen: false,
-    },
+    h1: source.h1 ? { ...source.h1, nowMs: now.ms } : undefined,
+    h2: source.h2 ? { ...source.h2, nowMs: now.ms } : undefined,
+    authority: authority ? { ...authority, observedMs: authority.at.ms } : null,
   };
 }
 
@@ -452,12 +407,15 @@ function tick(book, input, limits, halted) {
   if (wash?.blacklist && !book.washBlacklist.includes(key)) book.washBlacklist.push(key);
   const washBlocked = book.washBlacklist.includes(key);
   // Wave 42-C: run <1ms H1 wash-volume & H2 bundler-overhang shield ahead of snipe acceptance
-  const h1h2Inputs = buildH1H2InputsFromTick(view, fast, wash, washBlocked, now);
+  const authority = fast.risks.includes('authority_check_failed') ? null : fast.authority;
+  const h1h2Inputs = buildH1H2InputsFromTick(view, authority, now);
   const h1h2Gate = evaluateH1H2MemeSnipeGate({
-    h1: h1h2Inputs.h1,
-    h2: h1h2Inputs.h2,
+    ...h1h2Inputs,
+    requireAuthority: true,
     env: { MEME_JITO_LIVE_ARMED: '0' },
   });
+  const h1h2Unverified = !h1h2Inputs.h1 || !h1h2Inputs.h2;
+  if (h1h2Unverified) h1h2Gate.decision = 'UNVERIFIED';
   const h1h2BlocksLong = !h1h2Gate.snipeAllowed || h1h2Gate.decision !== H1H2_DECISIONS.CLEAN;
   if (view.migration && ['pumpswap', 'raydium'].includes(String(view.migration.pool).toLowerCase()) &&
       availableBy(view.launch.at, stamp(view.migration.at)) && market.chain === 'solana') row.graduated = true;
@@ -501,11 +459,11 @@ function tick(book, input, limits, halted) {
     const blocked = capReason(book, now.ms, limits, halted, signal.budgetLamports);
     const risk = !report.ready || washBlocked || h1h2BlocksLong || bitmaskBlocks || view.liquidityDrained === true ||
       report.risks.some((name) => !signal.shieldExemptions?.includes(name));
-    row.fired.push(key);
+    if (!h1h2Unverified) row.fired.push(key);
     if (blocked || risk) {
       const h1h2Reason = h1h2Gate.decision === H1H2_DECISIONS.SHORT_PERP_CANDIDATE
         ? 'h1_h2_short_perp_candidate'
-        : 'h1_h2_veto_long';
+        : h1h2Unverified ? 'h1_h2_unverified' : 'h1_h2_veto_long';
       actions.push({
         kind: 'entry_blocked',
         strategy: signal.strategy,
@@ -603,7 +561,20 @@ export function sampleFrames() {
   const launch = { kind: 'launch', ref: 'sample-launch', at: at(100, 0), chain: 'solana', venue: 'pump.fun',
     asset: 'sample-mint', deployer: 'sample-dev', supply: 1_000_000_000n, earlierSuccess: true, socialsPresent: true, metadataBps: 9200n };
   const auth = { kind: 'authority', ref: 'sample-auth', at: at(100, 0, 1), mintLive: false, freezeLive: false, lpLocked: true };
-  const frame = (decision, options = {}) => ({ launch, decision, events: [auth], complete: true, ...options });
+  const frame = (decision, options = {}) => ({
+    launch, decision, events: [auth], complete: true,
+    h1H2: {
+      h1: {
+        observedMs: decision.ms, volumeUsd: '1000', uniqueTraders: 10, baselineVolumePerTraderUsd: '100', perpListed: false,
+        circularFlowRatio: '0', sharedFunderRatio: '0', volumeMultiple: '1', holderGrowthRatio: '0.10', roundRepeatRatio: '0',
+      },
+      h2: {
+        observedMs: decision.ms, previousMs: decision.ms - 60_000, totalSupply: launch.supply, perpListed: false,
+        prevClusterBalance: 0n, clusterBalance: 0n, largestWalletBalance: 0n,
+      },
+    },
+    ...options,
+  });
   const quote = (observed, ask, bid) => ({ ref: 'quote-' + observed.slot, at: observed, askLamports: ask,
     bidLamports: bid, priceUnits: 1n, lotUnits: 1n, askDepthUnits: 1_000_000_000n, bidDepthUnits: 1_000_000_000n,
     feeBps: 30n, networkFeeLamports: 5000n, tipLamports: 1000n });
@@ -1082,7 +1053,7 @@ export async function main(args, { env = process.env, log = console.log, signals
     signals.once('SIGINT', onStop);
   }
   try {
-    const { pollMs, once, sample, stateDir, busPort, busSocket, flushMs, batch } = argumentsFor(args);
+    const { pollMs, once, sample, stateDir = env.APEX_FLEET_STATE_DIR, busPort, busSocket, flushMs, batch } = argumentsFor(args);
     if (busPort !== undefined || busSocket !== undefined) {
       // Low-latency bus mode: decisions in memory per frame, journal in batches (see createMemeBusSession).
       await loadNativeShieldKernel({ env });

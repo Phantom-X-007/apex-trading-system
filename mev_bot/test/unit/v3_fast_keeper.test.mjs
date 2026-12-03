@@ -11,12 +11,16 @@ import os from "node:os";
 import path from "node:path";
 import { ethers } from "ethers";
 import { executorArtifact } from "../helpers.mjs";
-import { Breaker, loadConfig, createKeeper, virtualExecutorOverrides, v3ArbCall, WOOFI_REVERIFY_MS } from "../../keeper_engine.mjs";
+import { Breaker, loadConfig, createKeeper, virtualExecutorOverrides, v3ArbCall, WOOFI_REVERIFY_MS, priorityBid, usdToRaw, usdToRawCeil } from "../../keeper_engine.mjs";
 import { TOKENS, IFACE, WOOFI, MORPHO_BLUE, MULTICALL3, makeRpc, hasMulticall3, loadArtifact } from "../../hyperevm_common.mjs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   loadV3Config, effectiveArmedEnv, v3ArmPreflight, BreakerMirror, FastBreaker, createFastKeeper, gasContextV3, assertSameBreakerPolicy,
-  arbBreakerOptions, V3_MODE_DRY_VIRTUAL, V3_MODE_ARMED,
+  arbBreakerOptions, V3_MODE_DRY_VIRTUAL, V3_MODE_ARMED, DEFAULT_EXTRA_HALT_FILES, GLOBAL_HALT_FILE, SIGNER_LOCK_DIR, DEFAULT_GAS_FLOOR_WEI,
+  acquireSignerLock, signerLockPath, createGasTelemetry, buildCancelNonceTx, scopedConfig, fullCloseCalls, registerExtraTokens,
+  v25ArmedConflict, isChecksumHexAddr, extraTokenProblem, verifyExtraTokenDecimals,
 } from "../../v3/v3_fast_keeper.mjs";
+import { evaluateGasFloor } from "../../../deploy/fleet_supervisor.mjs";
 import { createHeadTracker, headFromBlock, makeFastRpc, createFastBroadcastProvider, createTxJournal, createNonceCache, createSnapshotRefresher } from "../../v3/v3_fast_rpc.mjs";
 import { Q96, swapExactIn, twoHopProfit } from "../../v3/v3_local_sizer.mjs";
 
@@ -238,7 +242,7 @@ describe("the sealed v2.5 kit stays sealed and self-contained", () => {
     const kit = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "..");
     const rootModules = fs.readdirSync(kit).filter((x) => x.endsWith(".mjs"));
     assert.deepEqual(rootModules.filter((f) => !SEALED_FILES.includes(`mev_bot/${f}`)), [], "v3 lives in mev_bot/v3/, never at the sealed root");
-    assert.deepEqual(fs.readdirSync(path.join(kit, "v3")).sort(), ["v3_fast_keeper.mjs", "v3_fast_rpc.mjs", "v3_felix_ws_keeper.mjs", "v3_local_sizer.mjs"]);
+    assert.deepEqual(fs.readdirSync(path.join(kit, "v3")).sort(), ["atom_oev_solver.mjs", "v3_fast_keeper.mjs", "v3_fast_rpc.mjs", "v3_felix_ws_keeper.mjs", "v3_local_sizer.mjs"]);
     for (const f of SEALED_FILES.filter((x) => x.endsWith(".mjs"))) {
       const src = fs.readFileSync(path.join(kit, "..", f), "utf-8");
       assert.doesNotMatch(src, /v3\/v3_|v3_fast_|v3_felix_|v3_local_sizer/, `${f} must not depend on v3`);
@@ -695,6 +699,7 @@ describe("ARMED end to end through the fast broadcast provider (audit items 5, 6
     const fk = createFastKeeper({
       rpc: makeFastRpc("https://scan.example/KEY-S", { fetchImpl: scan.fetchImpl }), headTracker: tracker, config, artifact: ART, signer: me, provider, journal,
       mids: { value: () => ({ HYPE: 40 }) }, stateDir: d, extraHaltFiles: [], watchImpl: fakeWatch, timers: manualTimers, log: quiet, poolsList: [],
+      v25StatusFile: path.join(d, "no_v25_keeper_status.json"),
     });
     prime(fk.state, chain, { exec: { address: EXEC, from: me.address, overrides: null, virtual: false } });
     fk.state.armed = true;
@@ -823,5 +828,518 @@ describe("ARMED end to end through the fast broadcast provider (audit items 5, 6
 
     fs.writeFileSync(statusFile, JSON.stringify({ mode: "LIVE_ARMED_ATOMIC", asOfUtc: new Date(t0 - 10 * 60_000).toISOString() }));
     assert.equal(v3ArmPreflight(common).ok, true, "stale (>5m) v2.5 status does not block armed v3");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 58 PR-B1: v3 hardening (unsealed v3 files only; the launch lock stays 18/18)
+// ---------------------------------------------------------------------------------------------------------------
+describe("W58 [P0] fleet GLOBAL_HALT and per-send v2.5 mutual exclusion", () => {
+  test("state/paper/GLOBAL_HALT is a default extra HALT of v3 (beside the v2.5 kill switch) and blocks a send", () => {
+    assert.ok(DEFAULT_EXTRA_HALT_FILES.includes(GLOBAL_HALT_FILE));
+    assert.ok(DEFAULT_EXTRA_HALT_FILES.includes(path.join(SIGNER_LOCK_DIR, "GLOBAL_HALT")), "the fleet supervisor / Telegram /halt all file");
+    const d = tmp("fleet-halt");
+    const B = new FastBreaker({ maxConsecutiveReverts: 3, maxDailyGasWei: 10n ** 18n, haltFile: path.join(d, "HALT"), stateFile: path.join(d, "breaker_state.json") });
+    B.extraHaltFiles = [path.join(d, "GLOBAL_HALT")];
+    assert.equal(B.canBroadcast().ok, true);
+    fs.writeFileSync(path.join(d, "GLOBAL_HALT"), "halt all\n");
+    assert.match(B.canBroadcast().reason, /^GLOBAL_HALT_FILE_PRESENT: .*GLOBAL_HALT/);
+  });
+
+  test("armed: an armed v2.5 that (re)starts AFTER v3 armed refuses the very next send; disarmed v3 never reads it", () => {
+    const d = tmp("v25-per-send");
+    const statusFile = path.join(d, "keeper_status.json");
+    let t = 1_700_000_000_000;
+    const armedCfg = loadConfig(effectiveArmedEnv(benchEnv({ APEX_MEV_LIVE_ARMED: "1", APEX_MEV_V3_LIVE_ARMED: "1", APEX_EXECUTOR_ADDRESS: ethers.Wallet.createRandom().address })));
+    const mk = (config, tag) => createFastKeeper({ rpc: { call: async () => null, batch: async () => [] }, config, artifact: ART, stateDir: tmp(tag), extraHaltFiles: [], mirrorEnabled: false, log: quiet, poolsList: [], v25StatusFile: statusFile, now: () => t });
+    const armed = mk(armedCfg, "a");
+    const dry = mk(loadConfig(benchEnv()), "d");
+    assert.equal(armed.breaker.canBroadcast().ok, true, "no v2.5 status: allowed");
+    fs.writeFileSync(statusFile, JSON.stringify({ mode: "LIVE_ARMED_ATOMIC", asOfUtc: new Date(t - 2_000).toISOString() }));   // PM2 restarted v2.5
+    const r = armed.breaker.canBroadcast();
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /^V25_ARMED_CONFLICT: v2\.5 armed keeper appears active/);
+    assert.equal(dry.breaker.v25Conflict, null, "the dry run does not gate on v2.5");
+    fs.writeFileSync(statusFile, "{corrupt");
+    assert.match(armed.breaker.canBroadcast().reason, /unreadable\/corrupt/, "unreadable v2.5 status: fail closed");
+    fs.writeFileSync(statusFile, JSON.stringify({ mode: "LIVE_ARMED_ATOMIC", asOfUtc: new Date(t).toISOString() }));
+    t += 6 * 60_000;                                                                     // v2.5 stopped > 5 min ago
+    assert.equal(armed.breaker.canBroadcast().ok, true);
+  });
+});
+
+describe("W58 [P0] one signer per (chain, key): the exclusive OS lock", () => {
+  const A = "0x00000000000000000000000000000000000000aA";
+  test("atomic acquire, live holder refused, re-entrant for its own pid, released only by its owner", () => {
+    const dir = tmp("lock");
+    const a = acquireSignerLock({ address: A, dir, pid: 111, isAlive: () => true });
+    assert.equal(a.ok, true);
+    assert.equal(a.file, signerLockPath(999, A, dir));
+    assert.match(path.basename(a.file), /^\.signer_lock_999_0x0{38}aa\.lock$/);
+    assert.equal(JSON.parse(fs.readFileSync(a.file, "utf-8")).pid, 111);
+    const b = acquireSignerLock({ address: A.toLowerCase(), dir, pid: 222, isAlive: () => true });
+    assert.equal(b.ok, false);
+    assert.match(b.reason, /^SIGNER_LOCK_HELD: pid 111/);
+    assert.equal(acquireSignerLock({ address: A, dir, pid: 111, isAlive: () => true }).ok, true, "re-entrant");
+    assert.equal(acquireSignerLock({ chainId: 1, address: A, dir, pid: 222, isAlive: () => true }).ok, true, "another chain is another lock");
+    b.release?.();
+    assert.equal(fs.existsSync(a.file), true, "a non-owner cannot release it");
+    a.release();
+    assert.equal(fs.existsSync(a.file), false);
+    assert.deepEqual(fs.readdirSync(dir).filter((f) => f.includes(".tmp") || f.includes(".stale")), [], "no temp or stale files left");
+  });
+
+  test("a dead holder's lock is taken over; a corrupt lock fails closed; the real pid check sees this process alive", () => {
+    const dir = tmp("lock-stale");
+    acquireSignerLock({ address: A, dir, pid: 333, isAlive: () => true });
+    const c = acquireSignerLock({ address: A, dir, pid: 444, isAlive: (p) => p !== 333 });
+    assert.equal(c.ok, true);
+    assert.equal(JSON.parse(fs.readFileSync(c.file, "utf-8")).pid, 444);
+    fs.writeFileSync(c.file, "not json");
+    const d = acquireSignerLock({ address: A, dir, pid: 555, isAlive: () => false });
+    assert.equal(d.ok, false);
+    assert.match(d.reason, /^SIGNER_LOCK_CORRUPT/);
+    fs.rmSync(c.file);
+    const mine = acquireSignerLock({ address: A, dir, pid: process.pid });
+    assert.equal(mine.ok, true);
+    const other = acquireSignerLock({ address: A, dir, pid: process.pid + 1 });
+    assert.equal(other.ok, false, "this test process is alive: refused");
+    mine.release();
+  });
+
+  test("armed init takes the lock before the sealed gates, refuses while another live signer holds it, and frees it on failure", async () => {
+    const me = new ethers.Wallet(ethers.Wallet.createRandom().privateKey);
+    const config = loadConfig(effectiveArmedEnv(benchEnv({
+      APEX_MEV_LIVE_ARMED: "1", APEX_MEV_V3_LIVE_ARMED: "1", APEX_EXECUTOR_ADDRESS: ethers.Wallet.createRandom().address, APEX_TREASURY_ADDRESS: ethers.Wallet.createRandom().address,
+    })));
+    const d = tmp("lock-init");
+    const mk = () => createFastKeeper({
+      rpc: { call: async () => { throw new Error("sealed gate: rpc down"); }, batch: async () => [] }, config, artifact: ART, signer: me, provider: { broadcastTransaction() {} },
+      journal: createTxJournal(path.join(d, "v3_pending_tx.json")), stateDir: d, extraHaltFiles: [], watchImpl: fakeWatch, timers: manualTimers, log: quiet, poolsList: [],
+      v25StatusFile: null,
+    });
+    const lockFile = signerLockPath(999, me.address, d);
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.ppid }));                // a live sibling keeper (the test runner's parent)
+    await assert.rejects(mk().init(), /SIGNER_LOCK_HELD/);
+    fs.rmSync(lockFile);
+    const fk = mk();
+    await assert.rejects(fk.init());                                                      // the sealed gates fail on the dead rpc
+    assert.equal(fs.existsSync(lockFile), false, "the lock is released when init fails");
+  });
+});
+
+describe("W58 [P0] operator gas telemetry for the fleet supervisor's gas-floor watchdog", () => {
+  test("exact wei, fresh timestamp, floor; the supervisor reads it exactly; stale or malformed is no reading (fail closed armed)", async () => {
+    const A = ethers.Wallet.createRandom().address;
+    let t = 5_000;
+    let reply = hex(6n * 10n ** 17n);
+    const g = createGasTelemetry({ rpc: { call: async (m, p) => (m === "eth_getBalance" && p[1] === "latest" ? reply : null) }, address: A, now: () => t });
+    // the supervisor sees exactly what keeper_status.json carries (JSON round trip: undefined keys are absent), on our clock
+    const sup = (f) => evaluateGasFloor({ gasAsset: "HYPE" }, JSON.parse(JSON.stringify(f)), { liveArmed: true, now: t });
+    assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(g.fields())), "operatorBalanceWei"), false, "no reading yet: no balance key at all");
+    assert.equal(sup(g.fields()).status, "MISSING_TELEMETRY_FAIL_CLOSED");
+    assert.equal(await g.refresh(), true);
+    let f = g.fields();
+    assert.equal(f.gasAsset, "HYPE");
+    assert.equal(f.operatorBalanceWei, "600000000000000000");
+    assert.equal(f.gasObservedAtMs, 5_000);
+    assert.equal(f.gasFloorWei, DEFAULT_GAS_FLOOR_WEI.toString());
+    assert.equal(f.gasFloorBreached, false);
+    assert.equal(sup(f).status, "OK");
+    assert.equal(sup(f).observed_base_units, "600000000000000000", "exact BigInt, no float rounding");
+    reply = hex(4n * 10n ** 17n + 1n);
+    await g.refresh();
+    f = g.fields();
+    assert.equal(f.gasFloorBreached, true);
+    assert.equal(sup(f).status, "GAS_FLOOR_BREACHED");
+    t += 31_000;
+    f = g.fields();
+    assert.equal(f.lastOperatorBalanceWei, "400000000000000001", "the last reading stays visible");
+    assert.equal(f.operatorBalanceWei, undefined, "but a stale reading is not served to the supervisor (stricter than its own 180 s)");
+    assert.equal(f.gas_balance_base_units, undefined);
+    assert.equal(sup(f).status, "MISSING_TELEMETRY_FAIL_CLOSED");
+    reply = "0xnot-hex";
+    assert.equal(await g.refresh(), false);
+    assert.equal(g.fields().gasError, "BALANCE_MALFORMED");
+    const thrower = createGasTelemetry({ rpc: { call: () => { throw new Error("sync boom"); } }, address: A });
+    assert.equal(await thrower.refresh(), false, "never rejects (it runs on a timer)");
+    assert.equal(await createGasTelemetry({ rpc: null }).refresh(), false);
+  });
+
+  test("refresh() is single-flight: concurrent calls share one eth_getBalance; a slow read never lands after a fresher one", async () => {
+    const pending = [];
+    const rpc = { call: () => new Promise((resolve) => pending.push(resolve)) };
+    let t = 1;
+    const g = createGasTelemetry({ rpc, address: ethers.Wallet.createRandom().address, now: () => t });
+    const p1 = g.refresh();
+    const p2 = g.refresh();
+    assert.equal(p1, p2, "the same in-flight read");
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pending.length, 1);
+    pending[0](hex(9n * 10n ** 17n));
+    assert.deepEqual(await Promise.all([p1, p2]), [true, true]);
+    t = 2;
+    const p3 = g.refresh();
+    assert.notEqual(p3, p1, "a new read once the first settled");
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pending.length, 2);
+    pending[1](hex(8n * 10n ** 17n));
+    await p3;
+    assert.equal(g.fields().operatorBalanceWei, "800000000000000000");
+    assert.equal(g.fields().gasObservedAtMs, 2);
+  });
+
+  test("every scan writes keeper_status.json (the supervisor's file) with the gas fields", async () => {
+    const chain = makeChain();
+    const wave = waveTransport(chain);
+    const tracker = createHeadTracker();
+    const d = tmp("status-gas");
+    const op = ethers.Wallet.createRandom().address;
+    const fk = createFastKeeper({ rpc: makeFastRpc("https://bench.example", { fetchImpl: wave.fetchImpl }), headTracker: tracker, config: loadConfig(benchEnv()), artifact: ART, mids: { value: () => ({ HYPE: 40 }) }, stateDir: d, extraHaltFiles: [], mirrorEnabled: false, log: quiet, poolsList: [], operatorAddress: op });
+    prime(fk.state, chain);
+    tracker.update(headFromBlock(chain.block()));
+    assert.equal(await fk.gas.refresh(), true);
+    await fk.scanOnce();
+    for (const name of ["keeper_status.json", "v3_keeper_status.json"]) {
+      const st = JSON.parse(fs.readFileSync(path.join(d, name), "utf-8"));
+      assert.equal(st.gasAsset, "HYPE");
+      assert.equal(st.operatorBalanceWei, BigInt(chain.balance).toString());
+      assert.equal(st.gas_balance_base_units, BigInt(chain.balance).toString());
+      assert.equal(typeof st.gasObservedAtMs, "number");
+      assert.equal(st.gasFloorWei, "500000000000000000");
+      const verdict = evaluateGasFloor({ gasAsset: "HYPE" }, st, { liveArmed: true });   // the live supervisor, real clock
+      assert.equal(verdict.observed_base_units, BigInt(chain.balance).toString());
+      assert.ok(["OK", "GAS_FLOOR_BREACHED"].includes(verdict.status), verdict.status);
+    }
+  });
+});
+
+describe("W58 [P1] cross-stage priority, parallel liquidation planning, Aave v3.3+ full close", () => {
+  test("scopedConfig: the floor only rises, only inside its scope; planOff only stops the scoped stage", async () => {
+    const scope = new AsyncLocalStorage();
+    const base = { minProfitUsd: 0.5, liqMaxBorrowers: 5, other: 7 };
+    const c = scopedConfig(base, scope);
+    const scan = { floorUsd: null };
+    assert.equal(c.minProfitUsd, 0.5);
+    await scope.run({ scan }, async () => {
+      assert.equal(c.minProfitUsd, 0.5);
+      scan.floorUsd = 12;
+      await new Promise((r) => setImmediate(r));
+      assert.equal(c.minProfitUsd, 12, "raised across an await");
+      scan.floorUsd = 0.1;
+      assert.equal(c.minProfitUsd, 0.5, "never lowered below the base");
+      assert.equal(c.liqMaxBorrowers, 5);
+      await scope.run({ scan, planOff: true }, async () => assert.equal(c.liqMaxBorrowers, 0));
+    });
+    assert.equal(c.minProfitUsd, 0.5, "nothing leaks outside the scope");
+    assert.equal(c.other, 7);
+    assert.equal(scopedConfig(base, scope, 2).minProfitUsd, 2, "APEX_V3_MIN_PROFIT_USD replaces the base");
+  });
+
+  test("fullCloseCalls: one FULL variant per source/route/pair from the sealed 100% / 50% cover, only for eligible targets", () => {
+    const debt = 1_234_567_891n;
+    const mkCall = (pct, src, cover) => ({ label: `${pct}@${src}`, fn: "executeAaveLiquidation", args: [{ debtAsset: USDC, collateralAsset: W, borrower: "0xb", debtToCover: cover, minProfit: 1n }], profitToken: USDC });
+    const calls = [
+      mkCall("100.0%", "hyperlend/r0", (debt * 1_000_000n * 999n) / 1_000_000_000n),
+      mkCall("50.0%", "hyperlend/r0", (debt * 500_000n * 999n) / 1_000_000_000n),
+      mkCall("50.0%", "morpho/r1", (debt * 500_000n * 999n) / 1_000_000_000n),
+      mkCall("20.0%", "hyperlend/r2", 1n),
+    ];
+    const deep = fullCloseCalls(calls, { healthFactor: 9n * 10n ** 17n, debtBase: 50_000n * 10n ** 8n });
+    assert.deepEqual(deep.map((c) => c.label), ["FULL@hyperlend/r0", "FULL@morpho/r1"]);
+    for (const c of deep) {
+      assert.ok(c.args[0].debtToCover > (debt * 1001n) / 1000n, "covers the whole debt plus accrual margin");
+      assert.ok(c.args[0].debtToCover <= (debt * 1001n) / 1000n + 5n);
+      assert.equal(c.args[0].borrower, "0xb");
+    }
+    assert.equal(fullCloseCalls(calls, { healthFactor: 97n * 10n ** 16n, debtBase: 1_500n * 10n ** 8n }).length, 2, "small position (< $2,000)");
+    assert.equal(fullCloseCalls(calls, { healthFactor: 97n * 10n ** 16n, debtBase: 50_000n * 10n ** 8n }).length, 0, "large and HF >= 0.95: 50% stands");
+    assert.equal(fullCloseCalls([{ label: "100.0%@x", fn: "executeV3FlashArb", args: [{}] }], { healthFactor: 0n, debtBase: 1n }).length, 0);
+  });
+
+  function priorityRig(liqNet) {
+    const chain = makeChain();
+    const wave = waveTransport(chain);
+    const tracker = createHeadTracker();
+    const fk = createFastKeeper({ rpc: makeFastRpc("https://bench.example", { fetchImpl: wave.fetchImpl }), headTracker: tracker, config: loadConfig(benchEnv()), artifact: ART, mids: { value: () => ({ HYPE: 40 }) }, stateDir: tmp("prio"), extraHaltFiles: [], mirrorEnabled: false, log: quiet, poolsList: [] });
+    prime(fk.state, chain);
+    tracker.update(headFromBlock(chain.block()));
+    const borrowers = [1, 2, 3, 4, 5, 6].map(() => ethers.Wallet.createRandom().address);
+    for (const b of borrowers) fk.state.borrowerHealth.set(b, { user: b, healthFactor: 9n * 10n ** 17n, debtBase: 1_500n * 10n ** 8n });
+    const rig = { fk, sends: [], planned: [], inFlight: 0, peak: 0, planFloors: [] };
+    fk.keeper.scanLiquidations = async () => ({ activeBorrowers: 6, liquidatable: borrowers.map((b) => ({ borrower: b, hf: 0.9, debtUsd: 1500 })), closest: null, opportunity: null, execution: null });
+    fk.keeper.planLiquidation = async (t) => {
+      rig.inFlight += 1;
+      rig.peak = Math.max(rig.peak, rig.inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      rig.inFlight -= 1;
+      return { calls: [{ label: "100.0%@hyperlend/r0", fn: "executeAaveLiquidation", args: [{ debtAsset: USDC, collateralAsset: W, borrower: t.user, debtToCover: 1_498_500_000n, minProfit: 1n }], profitToken: USDC }], reason: null };
+    };
+    fk.keeper.chooseBest = async (calls) => {
+      rig.planFloors.push(fk.config.minProfitUsd);                // what the sealed planBid / notExecutableReason would read
+      rig.planned.push(...calls.map((c) => c.label));
+      const i = borrowers.indexOf(calls[0].args[0].borrower);
+      const row = { ...calls.at(-1), profitUsd: liqNet + i + 1, netUsd: liqNet + i, gasUnits: 500_000n, executable: true, notExecutable: null, bid: null };
+      return { best: row, bestExecutable: row, bestPriced: row, tried: [] };
+    };
+    fk.keeper.maybeExecute = async (row) => {
+      const floor = fk.config.minProfitUsd;                    // what the sealed maybeExecute would read right now
+      rig.sends.push({ kind: row.fn === "executeAaveLiquidation" ? "liq" : "arb", floor, net: row.netUsd, label: row.label });
+      if (row.netUsd < floor) return { status: "SKIP_BELOW_MIN_PROFIT", netUsd: row.netUsd };
+      return { status: "EXECUTED_PROFIT_CAPTURED", txHash: `0x${"ab".repeat(32)}` };
+    };
+    return rig;
+  }
+
+  test("a $1,000 liquidation beats a small arb: ranked BEFORE the slot, the arb is outranked; 5 borrowers planned 4 at a time with full-close variants", async () => {
+    const rig = priorityRig(1_000);
+    const ev = await rig.fk.scanOnce();
+    const arbNet = ev.priority.arbFloorUsd;
+    assert.ok(arbNet > 0.5 && arbNet < 1_000, `a verified executable arb exists ($${arbNet})`);
+    assert.equal(ev.arbOpportunity.executable, true);
+    assert.equal(rig.sends.length, 1, "exactly one send: the liquidation (the arb never claimed the slot)");
+    assert.equal(rig.sends[0].kind, "liq");
+    assert.equal(rig.sends[0].floor, arbNet, "the liquidation was checked against the arb's verified net");
+    assert.equal(rig.sends[0].net, 1_004, "the best NET of the APEX_LIQ_MAX_BORROWERS=5 planned (the 6th is beyond the sealed cap), not the first");
+    assert.equal(rig.sends[0].label, "FULL@hyperlend/r0", "HF 0.9: the full-close variant is the planned best");
+    assert.equal(ev.executionResult.status, "EXECUTED_PROFIT_CAPTURED");
+    assert.equal(ev.liquidationOpportunity.fullClose, true);
+    assert.equal(rig.peak, 4, "bounded parallel planning (APEX_V3_PLAN_CONCURRENCY=4)");
+    assert.equal(rig.planned.filter((l) => l.startsWith("FULL@")).length, 5);
+    assert.deepEqual([...new Set(rig.planFloors)], [0.5], "planning (bids, executability) runs at the base floor, never the arb floor");
+  });
+
+  test("a liquidation below the arb's net does not send; the arb is sent afterwards at the base floor", async () => {
+    const rig = priorityRig(0);                                 // liquidation nets $0..$4
+    const ev = await rig.fk.scanOnce();
+    const arbNet = ev.priority.arbFloorUsd;
+    assert.ok(arbNet > 4,`precondition: the arb nets more than every liquidation ($${arbNet})`);
+    assert.deepEqual(rig.sends.map((x) => x.kind), ["liq", "arb"]);
+    assert.equal(rig.sends[0].floor, arbNet);
+    assert.equal(rig.sends[1].floor, 0.5, "the raised floor never leaks into the arb's own send");
+    assert.equal(ev.executionResult.status, "EXECUTED_PROFIT_CAPTURED");
+  });
+});
+
+describe("W58 [P2] stuck-nonce replacement and owner-verified extra tokens / pools", () => {
+  test("buildCancelNonceTx: unsigned 0-value self-transfer, both fees bumped >= 12.5%, never send-allowed by default", async () => {
+    const w = new ethers.Wallet(ethers.Wallet.createRandom().privateKey);
+    const { tx, sendAllowed } = buildCancelNonceTx({ from: w.address, nonce: 7, baseFeeWei: 100n, stuckMaxFeeWei: 10_000n, stuckPriorityWei: 1_000n, env: {} });
+    assert.equal(sendAllowed, false);
+    assert.equal(tx.to, w.address);
+    assert.equal(tx.value, 0n);
+    assert.equal(tx.nonce, 7);
+    assert.equal(tx.gasLimit, 21_000n);
+    assert.equal(tx.maxPriorityFeePerGas, 1_125n);
+    assert.equal(tx.maxFeePerGas, 11_250n);
+    assert.equal(buildCancelNonceTx({ from: w.address, nonce: 0, baseFeeWei: 1_000_000n, env: {} }).tx.maxFeePerGas, 2_000_001n, "2x base + priority when nothing is known");
+    assert.equal(buildCancelNonceTx({ from: w.address, nonce: 0, baseFeeWei: 1n, env: { APEX_MEV_LIVE_ARMED: "1" } }).sendAllowed, false);
+    assert.equal(buildCancelNonceTx({ from: w.address, nonce: 0, baseFeeWei: 1n, env: { APEX_MEV_LIVE_ARMED: "1", APEX_MEV_V3_LIVE_ARMED: "1" } }).sendAllowed, true);
+    const parsed = ethers.Transaction.from(await w.signTransaction(tx));
+    assert.equal(parsed.chainId, 999n);
+    assert.equal(lc(parsed.from), lc(w.address));
+    assert.throws(() => buildCancelNonceTx({ from: "0x1", nonce: 1, baseFeeWei: 1n }), /address/);
+    assert.throws(() => buildCancelNonceTx({ from: w.address, nonce: -1, baseFeeWei: 1n }), /nonce/);
+    const ok = { from: w.address, nonce: 1, baseFeeWei: 1n, env: {} };
+    const bad = {
+      zeroFrom: [{ from: ethers.ZeroAddress }, /from/], icapFrom: [{ from: ethers.getIcapAddress(w.address) }, /from/], lowercaseFrom: [{ from: w.address.toLowerCase() }, /from/],
+      chain0: [{ chainId: 0 }, /chainId/], chainNeg: [{ chainId: -999 }, /chainId/], chainFloat: [{ chainId: 999.5 }, /chainId/], chainString: [{ chainId: "999" }, /chainId/],
+      bumpLow: [{ bumpBps: 1_249 }, /bumpBps/], bumpTiny: [{ bumpBps: 10 }, /bumpBps/], bumpHigh: [{ bumpBps: 100_001 }, /bumpBps/], bumpFloat: [{ bumpBps: 1_250.5 }, /bumpBps/],
+      baseNeg: [{ baseFeeWei: -1n }, /baseFeeWei/], baseFloat: [{ baseFeeWei: 1.5 }, /baseFeeWei/], stuckMaxNeg: [{ stuckMaxFeeWei: -5n }, /stuckMaxFeeWei/],
+      stuckPrioNeg: [{ stuckPriorityWei: -1 }, /stuckPriorityWei/], minPrio0: [{ minPriorityWei: 0n }, /minPriorityWei/], baseString: [{ baseFeeWei: "100" }, /baseFeeWei/],
+    };
+    for (const [why, [o, re]] of Object.entries(bad)) assert.throws(() => buildCancelNonceTx({ ...ok, ...o }), re, why);
+    assert.equal(buildCancelNonceTx({ ...ok, bumpBps: 100_000, stuckPriorityWei: 10n }).tx.maxPriorityFeePerGas, 110n, "the 10x upper bump bound is accepted");
+  });
+
+  test("extra tokens / pools come only from strict validated env JSON (EIP-55, non-zero, decimals 1-18, no clash) and default to none", () => {
+    assert.deepEqual(loadV3Config({}).extraTokens, []);
+    assert.deepEqual(loadV3Config({}).extraPools, []);
+    assert.equal(loadV3Config({}).minProfitUsd, null, "the sealed APEX_MIN_PROFIT_USD stays the default");
+    assert.equal(loadV3Config({}).wsSilentTimeoutMs, 15_000);
+    const a1 = ethers.Wallet.createRandom().address;
+    const a2 = ethers.Wallet.createRandom().address;
+    const c = loadV3Config({
+      APEX_V3_EXTRA_TOKENS: JSON.stringify([{ sym: "feUSD", address: a1, decimals: 18, usdPeg: 1 }, { sym: "wstHYPE", address: a2, decimals: 18 }]),
+      APEX_V3_EXTRA_POOLS: JSON.stringify([{ label: "prjx_wstHYPE_WHYPE", dex: "projectx", address: a2 }]),
+      APEX_V3_MIN_PROFIT_USD: "0.25",
+    });
+    assert.equal(c.extraTokens.length, 2);
+    assert.equal(c.extraPools[0].dex, "projectx");
+    assert.equal(c.minProfitUsd, 0.25);
+    const flipOneLetter = (a) => {
+      const i = [...a].findIndex((ch, j) => j > 1 && /[a-fA-F]/.test(ch));
+      return a.slice(0, i) + (a[i] === a[i].toUpperCase() ? a[i].toLowerCase() : a[i].toUpperCase()) + a.slice(i + 1);
+    };
+    assert.equal(isChecksumHexAddr(flipOneLetter(a1)), false);
+    const tok = (o) => JSON.stringify([{ sym: "NEW", address: a1, decimals: 18, ...o }]);
+    const refused = {
+      icap: tok({ address: ethers.getIcapAddress(a1) }),
+      lowercase: tok({ address: a1.toLowerCase() }),
+      badChecksum: tok({ address: flipOneLetter(a1) }),
+      zero: tok({ address: ethers.ZeroAddress }),
+      sealedSymbolAnyCase: tok({ sym: "whype" }),
+      sealedAddress: tok({ address: TOKENS.WHYPE.address }),
+      decimals0: tok({ decimals: 0 }),
+      decimals19: tok({ decimals: 19 }),
+      decimalsFloat: tok({ decimals: 6.5 }),
+      decimalsString: tok({ decimals: "18" }),
+      peg: tok({ usdPeg: 0.9 }),
+      dupSymbolInList: JSON.stringify([{ sym: "dup", address: a1, decimals: 18 }, { sym: "DUP", address: a2, decimals: 18 }]),
+      dupAddressInList: JSON.stringify([{ sym: "one", address: a1, decimals: 18 }, { sym: "two", address: a1, decimals: 18 }]),
+      array: JSON.stringify([[a1]]),
+      notJson: "{not json",
+    };
+    for (const [why, raw] of Object.entries(refused)) assert.throws(() => loadV3Config({ APEX_V3_EXTRA_TOKENS: raw }), /APEX_V3_EXTRA_TOKENS/, why);
+    assert.equal(isChecksumHexAddr(a1), true);
+    assert.equal(extraTokenProblem({ sym: "whype", address: a1, decimals: 18 }), "SYMBOL_COLLISION");
+    assert.equal(extraTokenProblem({ sym: "X", address: TOKENS.USDC.address.toLowerCase(), decimals: 6 }), "ADDRESS_NOT_EIP55_NONZERO");
+    assert.equal(extraTokenProblem({ sym: "X", address: TOKENS.USDC.address, decimals: 6 }), "ADDRESS_COLLISION");
+    assert.throws(() => loadV3Config({ APEX_V3_EXTRA_POOLS: JSON.stringify([{ label: "x", dex: "projectx", address: a1.toLowerCase() }]) }), /APEX_V3_EXTRA_POOLS/);
+    assert.throws(() => loadV3Config({ APEX_V3_EXTRA_POOLS: '[{"label":"x y","dex":"projectx","address":"' + a1 + '"}]' }), /APEX_V3_EXTRA_POOLS/);
+    assert.throws(() => loadV3Config({ APEX_V3_MIN_PROFIT_USD: "0.001" }), /APEX_V3_MIN_PROFIT_USD/);
+    assert.throws(() => loadV3Config({ APEX_V3_GAS_FLOOR_WEI: "0.5" }), /APEX_V3_GAS_FLOOR_WEI/);
+    // registration re-validates against the live table: a clash throws (fail closed), the same entry twice is a no-op
+    const tokens = { WHYPE: { address: TOKENS.WHYPE.address, decimals: 18, hlCoin: "HYPE" } };
+    assert.deepEqual(registerExtraTokens(c.extraTokens, tokens), ["feUSD", "wstHYPE"]);
+    assert.deepEqual(registerExtraTokens(c.extraTokens, tokens), [], "idempotent");
+    assert.equal(tokens.feUSD.usdPeg, 1);
+    assert.equal(tokens.wstHYPE.usdPeg, undefined, "no peg, no mid: an unpriced 3-hop intermediate");
+    assert.throws(() => registerExtraTokens([{ sym: "Whype", address: ethers.Wallet.createRandom().address, decimals: 18 }], tokens), /SYMBOL_COLLISION/);
+    assert.throws(() => registerExtraTokens([{ sym: "OTHER", address: a1, decimals: 18 }], tokens), /ADDRESS_COLLISION/);
+    assert.throws(() => registerExtraTokens([{ sym: "feUSD", address: a1, decimals: 6 }], tokens), /SYMBOL_COLLISION/, "a changed entry is a clash, not a no-op");
+    assert.equal(tokens.WHYPE.decimals, 18, "a sealed token is never replaced");
+  });
+
+  test("init verifies ERC20.decimals() on chain for every extra token BEFORE registering it: a mismatch refuses to start", async () => {
+    const a1 = ethers.Wallet.createRandom().address;
+    const a2 = ethers.Wallet.createRandom().address;
+    const v3 = loadV3Config({ APEX_V3_EXTRA_TOKENS: JSON.stringify([{ sym: "feUSD", address: a1, decimals: 18, usdPeg: 1 }, { sym: "beHYPE", address: a2, decimals: 18 }]) });
+    const onChain = new Map([[a1, 18], [a2, 6]]);                     // beHYPE misconfigured: 6 on chain, 18 in env
+    const calls = [];
+    const rpc = {
+      call: async () => { throw new Error("sealed gates: offline"); },
+      batch: async (reqs) => reqs.map(([m, [tx]]) => {
+        calls.push(m);
+        const to = ethers.getAddress(tx.to);
+        return onChain.has(to) ? { ok: true, result: IFACE.erc20.encodeFunctionResult("decimals", [onChain.get(to)]) } : { ok: false, error: "no code" };
+      }),
+    };
+    const tokenTable = {};
+    const mk = () => createFastKeeper({ rpc, config: loadConfig(benchEnv()), v3, artifact: ART, stateDir: tmp("dec"), extraHaltFiles: [], mirrorEnabled: false, log: quiet, poolsList: [], tokenTable });
+    await assert.rejects(mk().init(), /beHYPE: on-chain decimals\(\) 6 != configured 18: refusing to start/);
+    assert.deepEqual(Object.keys(tokenTable), [], "nothing registered when any token mismatches");
+    assert.deepEqual(calls, ["eth_call", "eth_call"], "one batch of decimals() reads");
+    onChain.delete(a2);
+    await assert.rejects(mk().init(), /beHYPE: on-chain decimals\(\) unreadable/);
+    await assert.rejects(verifyExtraTokenDecimals({ batch: async () => { throw new Error("down"); } }, v3.extraTokens), /unreadable/);
+    onChain.set(a2, 18);
+    await mk().init().catch((e) => assert.doesNotMatch(e.message, /decimals/, "decimals match: init proceeds to the sealed gates"));
+    assert.deepEqual(Object.keys(tokenTable).sort(), ["beHYPE", "feUSD"]);
+  });
+});
+
+describe("W58 review: signer-lock reaper, v2.5 fail-closed, no leaked watchers", () => {
+  const A = "0x00000000000000000000000000000000000000aA";
+  test("a live reaper holds off a second reclaimer; a dead reaper's leftover is reclaimed; no temp files remain", () => {
+    const dir = tmp("reap");
+    const file = signerLockPath(999, A, dir);
+    fs.writeFileSync(file, JSON.stringify({ pid: 333 }));             // a dead holder
+    fs.writeFileSync(`${file}.reap`, JSON.stringify({ pid: 777 }));   // a live contender is reclaiming it right now
+    const r = acquireSignerLock({ address: A, dir, pid: 444, isAlive: (p) => p === 777 });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /^SIGNER_LOCK_RACE/);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf-8")).pid, 333, "the stale lock is left to the live reaper");
+    const ok = acquireSignerLock({ address: A, dir, pid: 444, isAlive: () => false });   // the reaper died too
+    assert.equal(ok.ok, true);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf-8")).pid, 444);
+    assert.deepEqual(fs.readdirSync(dir).filter((f) => f !== path.basename(file)), [], "no .reap / .tmp / .stale left behind");
+  });
+
+  test("a lock a live contender took between the liveness check and the reap is never deleted", () => {
+    const dir = tmp("reap-race");
+    const file = signerLockPath(999, A, dir);
+    fs.writeFileSync(file, JSON.stringify({ pid: 333 }));
+    const isAlive = (p) => {
+      if (p === 333) {
+        fs.writeFileSync(file, JSON.stringify({ pid: 888 }));         // meanwhile: 333's lock reaped and re-taken by live 888
+        return false;
+      }
+      return p === 888;
+    };
+    const r = acquireSignerLock({ address: A, dir, pid: 444, isAlive });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /^SIGNER_LOCK_HELD: pid 888/);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf-8")).pid, 888, "the live contender's lock survives");
+    assert.equal(fs.existsSync(`${file}.reap`), false);
+  });
+
+  test("no fs error ever escapes acquireSignerLock (a file where the lock dir should be)", () => {
+    const parent = tmp("reap-err");
+    const notDir = path.join(parent, "file");
+    fs.writeFileSync(notDir, "x");
+    const r = acquireSignerLock({ address: A, dir: notDir, pid: 1, isAlive: () => true });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /^SIGNER_LOCK_UNAVAILABLE/);
+  });
+
+  test("v25ArmedConflict fails closed on {}, [], null, a string, an empty mode and any non-ENOENT read error", () => {
+    const d = tmp("v25-strict");
+    const f = path.join(d, "keeper_status.json");
+    assert.equal(v25ArmedConflict({ statusFile: f }), null, "ENOENT: no v2.5 status, nothing to exclude");
+    for (const body of ["{}", "[]", "null", '"LIVE_ARMED_ATOMIC"', '{"mode":""}', '{"mode":7}', "{corrupt"]) {
+      fs.writeFileSync(f, body);
+      assert.match(String(v25ArmedConflict({ statusFile: f })), /unreadable\/corrupt/, body);
+    }
+    fs.writeFileSync(f, JSON.stringify({ mode: "DRY_RUN_WS_KEEPER", asOfUtc: new Date().toISOString() }));
+    assert.equal(v25ArmedConflict({ statusFile: f }), null, "a dry-run v2.5 does not conflict");
+    const asDir = path.join(d, "dir_status.json");
+    fs.mkdirSync(asDir);
+    assert.match(String(v25ArmedConflict({ statusFile: asDir })), /unreadable\/corrupt .*EISDIR/, "EISDIR (like EACCES / EIO) fails closed");
+  });
+
+  test("a failed init stops the BreakerMirror (no leaked FSWatcher; the lock release is covered by the armed lock test)", async () => {
+    const closed = [];
+    const watchImpl = (dir) => ({ close() { closed.push(dir); }, on() {} });
+    const d = tmp("leak");
+    const config = loadConfig(effectiveArmedEnv(benchEnv({ APEX_MEV_LIVE_ARMED: "1", APEX_MEV_V3_LIVE_ARMED: "1", APEX_EXECUTOR_ADDRESS: ethers.Wallet.createRandom().address })));
+    const fk = createFastKeeper({ rpc: { call: async () => { throw new Error("down"); }, batch: async () => [] }, config, artifact: ART, stateDir: d, extraHaltFiles: [], watchImpl, timers: manualTimers, log: quiet, poolsList: [], v25StatusFile: null });
+    await assert.rejects(fk.init(), /APEX_TREASURY_ADDRESS/);
+    assert.ok(closed.length >= 1, "every watcher closed");
+    assert.equal(fk.mirror.started, false);
+    assert.equal(fk.mirror.watchers.length, 0);
+  });
+});
+
+describe("W58 review: the arb floor never cuts a liquidation's bid", () => {
+  // the sealed planBid, field by field in its own read order (maxPrioritySpendUsd, then minProfitUsd)
+  const planBidLike = (cfg, profitUsd, gasLimit = 1_000_000n, hypeUsd = 40) => priorityBid({
+    netProfitWei: usdToRaw(profitUsd, 18, hypeUsd), gasLimit, bidShare: cfg.priorityBidShare, floorWei: 1n,
+    maxPerGasWei: BigInt(cfg.maxPriorityGwei) * 10n ** 9n, maxSpendWei: usdToRaw(cfg.maxPrioritySpendUsd, 18, hypeUsd), budgetWei: null,
+    minProfitWei: usdToRawCeil(cfg.minProfitUsd, 18, hypeUsd),
+  });
+  const netAfter = (bid, hypeUsd = 40) => Number(bid.netAfterWei) / 1e18 * hypeUsd;
+
+  test("an inferior $10.50 gross liquidation keeps its full bid and loses to a $10.01-net arb; a superior one keeps its bid and wins", async () => {
+    const scope = new AsyncLocalStorage();
+    const cfg = scopedConfig(loadConfig({}), scope);
+    const scan = { floorUsd: 10.01 };                                 // the arb: $14.30 gross, $10.01 net, verified
+    const outside = { inferior: planBidLike(cfg, 10.5), superior: planBidLike(cfg, 30) };
+    await scope.run({ scan }, async () => {
+      for (const [k, gross] of [["inferior", 10.5], ["superior", 30]]) {
+        const bid = planBidLike(cfg, gross);
+        assert.equal(bid.ok, true, k);
+        assert.equal(bid.perGasWei, outside[k].perGasWei, `${k}: the bid is the one planned without any arb floor`);
+        assert.equal(bid.limitedBy, "share", `${k}: never limitedBy minProfit because of the arb`);
+      }
+      const gate = cfg.minProfitUsd;                                   // a gate read (notExecutableReason / sendCost / maybeExecute)
+      assert.equal(gate, 10.01);
+      assert.ok(netAfter(planBidLike(cfg, 10.5)) < gate, "the inferior liquidation is NOT executable against the arb");
+      assert.ok(netAfter(planBidLike(cfg, 30)) >= gate, "the superior liquidation wins with its full bid");
+    });
+    // what the fix prevents: a planBid that saw the arb floor slashes the bid to squeeze over it
+    const slashed = priorityBid({ ...{ netProfitWei: usdToRaw(10.5, 18, 40), gasLimit: 1_000_000n, bidShare: 0.3, floorWei: 1n, maxPerGasWei: 10n ** 15n, maxSpendWei: usdToRaw(250, 18, 40) }, minProfitWei: usdToRawCeil(10.01, 18, 40) });
+    assert.equal(slashed.limitedBy, "minProfit");
+    assert.ok(slashed.perGasWei < outside.inferior.perGasWei / 5n, "the arb floor would have cut the bid by > 80%");
   });
 });

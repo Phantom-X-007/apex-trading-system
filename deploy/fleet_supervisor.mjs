@@ -243,7 +243,7 @@ export function atomicWriteFileSync(file, data, mode = 0o644) {
  * (write a temp file, then hard-link it into place; an existing file, e.g. a breaker's HALT, is never overwritten).
  * Returns "WROTE" or "EXISTS".
  */
-export function writeFileExclusiveSync(file, text) {
+export function writeFileExclusiveSync(file, text, { requireLink = false } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
   try {
@@ -259,7 +259,7 @@ export function writeFileExclusiveSync(file, text) {
       return "WROTE";
     } catch (e) {
       if (e && e.code === "EEXIST") return "EXISTS";
-      if (!["EPERM", "ENOSYS", "EXDEV", "ENOTSUP", "EOPNOTSUPP"].includes(e && e.code)) throw e;
+      if (requireLink || !["EPERM", "ENOSYS", "EXDEV", "ENOTSUP", "EOPNOTSUPP"].includes(e && e.code)) throw e;
       // filesystem without hard links: plain exclusive create (the file is a single short write)
       try {
         fs.writeFileSync(file, text, { flag: "wx" });
@@ -452,7 +452,10 @@ function resolveGasFloorSpec(asset, overrides = null) {
  * Evaluate a bot's native gas balance against its minimum floor using exact BigInt base units.
  * Fail-closed when live-armed and telemetry is missing, or whenever telemetry is malformed/NaN/negative.
  */
-export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = null } = {}) {
+const GAS_BALANCE_KEYS = ["nativeBalanceBase", "operatorBalanceWei", "gasBalanceBase", "gas_balance_base_units"];
+const GAS_OBSERVATION_MAX_AGE_MS = 180_000;
+
+export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = null, now = Date.now() } = {}) {
   const asset = String((spec && spec.gasAsset) || "ETH").toUpperCase();
   const floorSpec = resolveGasFloorSpec(asset, floors);
   const base = {
@@ -464,10 +467,11 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
   let rawVal;
   let isBaseUnits = false;
   if (telemetry && typeof telemetry === "object") {
-    if (telemetry.gas_balance_base_units !== undefined && telemetry.gas_balance_base_units !== null) {
-      rawVal = telemetry.gas_balance_base_units;
+    const baseKey = GAS_BALANCE_KEYS.find((key) => Object.hasOwn(telemetry, key));
+    if (baseKey !== undefined) {
+      rawVal = telemetry[baseKey];
       isBaseUnits = true;
-    } else if (telemetry.gas_balance !== undefined && telemetry.gas_balance !== null) {
+    } else if (!liveArmed && telemetry.gas_balance !== undefined && telemetry.gas_balance !== null) {
       rawVal = telemetry.gas_balance;
     } else if (telemetry.native_balance !== undefined && telemetry.native_balance !== null) {
       rawVal = telemetry.native_balance;
@@ -482,7 +486,7 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
     }
   }
 
-  if (rawVal === undefined) {
+  if (rawVal === undefined || (liveArmed && !isBaseUnits)) {
     if (liveArmed) {
       return {
         ...base,
@@ -523,6 +527,16 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
     };
   }
 
+  if (liveArmed) {
+    const observedMs = telemetry.gasObservedAtMs ?? telemetry.gasObservedMs ?? telemetry.gasBalanceObservedAtMs
+      ?? telemetry.gasBalanceObservedMs ?? telemetry.observedAtMs ?? telemetry.observedMs ?? telemetry.observed_ms
+      ?? telemetry.observed_at_ms;
+    const timestamp = typeof observedMs === "string" && /^\d+$/.test(observedMs) ? Number(observedMs) : observedMs;
+    const status = timestamp === undefined ? "MISSING_TELEMETRY_FAIL_CLOSED"
+      : !Number.isSafeInteger(timestamp) || timestamp < 0 || timestamp > now ? "INVALID_TELEMETRY_FAIL_CLOSED"
+        : now - timestamp > GAS_OBSERVATION_MAX_AGE_MS ? "STALE_TELEMETRY_FAIL_CLOSED" : null;
+    if (status) return { ...base, observed: null, observed_base_units: null, status, ok: false, breached: true };
+  }
   const breached = observedUnits < floorSpec.minBaseUnits;
   return {
     ...base,
@@ -603,7 +617,17 @@ export function buildChildEnv(parentEnv, spec, { fleetLiveArmed = false } = {}) 
   if (spec) {
     env.APEX_FLEET_SUPERVISED = "1";
     env.APEX_FLEET_BOT_ID = String(spec.id);
-    if (spec.stateDir) env.APEX_FLEET_STATE_DIR = String(spec.stateDir);
+    if (spec.stateDir) {
+      const stateKeys = ["APEX_FLEET_STATE_DIR", spec.stateDirEnv].filter(Boolean);
+      for (const key of Object.keys(env)) {
+        if (!stateKeys.includes(key.toUpperCase())) continue;
+        if (env[key] && path.relative(spec.stateDir, path.resolve(spec.cwd ?? ".", env[key])) !== "") {
+          throw new ConfigError(key + " conflicts with the supervisor state directory for " + spec.id);
+        }
+        delete env[key];
+      }
+      for (const key of stateKeys) env[key] = String(spec.stateDir);
+    }
   }
   return env;
 }
@@ -686,6 +710,18 @@ function isFile(file) {
   }
 }
 
+const STATE_DIR_ENV = Object.freeze({
+  sui_mev_bot: "SUI_MEV_STATE_DIR",
+  keepers_evm: "KEEPER_STATE_DIR",
+  evm_hidden_edges_bot: "HIDDEN_EDGES_STATE_DIR",
+  univ4_fluid_bot: "UNIV4_FLUID_STATE_DIR",
+  oracle_rebase_bot: "ORACLE_REBASE_STATE_DIR",
+  pga_gas_optimizer: "PGA_STATE_DIR",
+  sol_jito_bot: "SOL_JITO_STATE_DIR",
+  stablecoin_depeg_bot: "STABLE_DEPEG_STATE_DIR",
+  hypercore_evm_arb: "HYPERCORE_ARB_STATE_DIR",
+});
+
 function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
   if (!spec || typeof spec.id !== "string" || !BOT_ID_RE.test(spec.id)) throw new ConfigError(`invalid bot id: ${scrubSecrets(String(spec && spec.id))}`);
   const ov = override ?? {};
@@ -718,6 +754,19 @@ function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
     deployed = isFile(abs);
     if (!deployed) reason = "ENTRY_NOT_FOUND";
   }
+  if (enabled && deployed) {
+    if (spec.id === "mev_bot" && !spec.command && path.relative(path.join(root, "state", "paper", "mev_bot"), stateDir) !== "") {
+      throw new ConfigError("mev_bot requires its fixed keeper state directory");
+    }
+    for (const argv of [runArgv, onceArgv]) {
+      for (let i = spec.command ? 0 : 1; i < argv.length; i++) {
+        const arg = argv[i];
+        if (arg === "--state-dir" || arg.startsWith("--state-dir=") || (spec.id === "pga_gas_optimizer" && arg.startsWith("--out-dir"))) {
+          throw new ConfigError(spec.id + ": child state-directory arguments conflict with supervisor ownership");
+        }
+      }
+    }
+  }
   const heartbeatStaleMs = intInRange(`${spec.id}.heartbeatStaleMs`, ov.heartbeatStaleMs ?? spec.heartbeatStaleMs ?? tunables.heartbeatStaleMs, LIMITS.heartbeatStaleMs);
   return Object.freeze({
     id: spec.id,
@@ -734,6 +783,7 @@ function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
     cwd: root,
     stateDirName: spec.stateDir ?? spec.id,
     stateDir,
+    stateDirEnv: STATE_DIR_ENV[spec.id],
     haltFile: path.join(stateDir, "HALT"),
     statusPath: spec.statusFile ? path.join(stateDir, spec.statusFile) : null,
     liveArmedKey: spec.liveArmedKey ? String(spec.liveArmedKey).toUpperCase() : null,
@@ -773,11 +823,15 @@ export function resolveConfig(input = {}) {
   if (profileOnly && explicitOnly) only = new Set([...explicitOnly].filter((id) => profileOnly.has(id)));
   else if (profileOnly) only = profileOnly;
   const bots = table.map((spec) => resolveBot(spec, Object.hasOwn(overrides, spec.id) ? overrides[spec.id] : undefined, { root, stateRoot, only, tunables }));
+  if (profileOnly && explicitOnly && !bots.some((bot) => bot.enabled && bot.deployed)) {
+    throw new ConfigError("--profile and --only select no enabled, deployed bots");
+  }
   const paths = {
     status: path.join(stateRoot, "fleet_supervisor_status.json"),
     events: path.join(stateRoot, "fleet_supervisor_events.jsonl"),
     globalHalt: path.join(stateRoot, "GLOBAL_HALT"),
     releaseDir: path.join(stateRoot, "fleet_release"),
+    quarantineDir: path.join(stateRoot, "fleet_quarantine"),
     lock: path.join(stateRoot, "fleet_supervisor.lock"),
     gasBalances: path.join(stateRoot, "gas_balances.json"),
     ...(input.paths ?? {}),
@@ -919,7 +973,7 @@ function pidAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (e) {
-    return Boolean(e && e.code === "EPERM");
+    return e?.code !== "ESRCH";
   }
 }
 
@@ -967,6 +1021,8 @@ export class FleetSupervisor {
     this.haltSinceMs = null;
     this.haltNote = null;
     this.haltError = null;
+    this.globalHaltWriteFailed = false;
+    this.pendingGlobalHalt = null;
     this.timer = null;
     this.seq = 0;
     this.recent = [];
@@ -981,7 +1037,7 @@ export class FleetSupervisor {
     this.bots = new Map();
     for (const spec of cfg.bots) {
       const bot = new BotRuntime(spec);
-      bot.liveEffective = buildChildEnv(env, spec, { fleetLiveArmed: this.fleetLiveArmed })[spec.liveArmedKey] ?? "0";
+      if (spec.enabled && spec.deployed) bot.liveEffective = buildChildEnv(env, spec, { fleetLiveArmed: this.fleetLiveArmed })[spec.liveArmedKey] ?? "0";
       bot.gasWatchdog = evaluateGasFloor(spec, null, { liveArmed: false, floors: this.gasFloors });
       this.bots.set(spec.id, bot);
     }
@@ -1041,11 +1097,8 @@ export class FleetSupervisor {
       counts[b.state] = (counts[b.state] ?? 0) + 1;
       const crashes = b.crashTimes.filter((ts) => now - ts <= this.t.crashWindowMs).length;
       if (b.gasWatchdog) {
-        if (b.gasWatchdog.status === "MISSING_TELEMETRY_FAIL_CLOSED") {
-          missingTelemetryBots.push(id);
-        } else if (b.gasWatchdog.breached) {
-          breachedBots.push(id);
-        }
+        if (b.gasWatchdog.status === "MISSING_TELEMETRY_FAIL_CLOSED") missingTelemetryBots.push(id);
+        if (b.gasWatchdog.breached) breachedBots.push(id);
       }
       bots[id] = {
         state: b.state,
@@ -1104,8 +1157,8 @@ export class FleetSupervisor {
       },
       gas_watchdog: {
         ok: breachedBots.length === 0,
-        advisory: !telemetryPresent,
-        mode: telemetryPresent ? "enforcing" : "advisory",
+        advisory: !telemetryPresent && !this.fleetLiveArmed,
+        mode: telemetryPresent || this.fleetLiveArmed ? "enforcing" : "advisory",
         telemetry_present: telemetryPresent,
         breached_bots: breachedBots.sort(),
         missing_telemetry_bots: missingTelemetryBots.sort(),
@@ -1145,44 +1198,47 @@ export class FleetSupervisor {
   acquireLock() {
     if (!this.useLock || this.lockHeld) return;
     const file = this.paths.lock;
-    const body = JSON.stringify({ pid: process.pid, boot_ms: bootMs(), started_ms: this.clock() });
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const body = JSON.stringify({ pid: process.pid, boot_ms: bootMs(), started_ms: this.clock(), nonce: randomBytes(16).toString("hex") });
+    const claim = () => writeFileExclusiveSync(file, body, { requireLink: true }) === "WROTE";
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const recovery = file + ".recovery";
+      fs.mkdirSync(recovery);
       try {
-        const fd = fs.openSync(file, "wx", 0o644);
-        try {
-          fs.writeFileSync(fd, body);
-        } finally {
-          fs.closeSync(fd);
+        if (!claim()) {
+          let held;
+          try {
+            const stat = fs.statSync(file);
+            if (!stat.isFile() || stat.size > 512) throw new LockError("supervisor lock has an invalid file type or size");
+            held = JSON.parse(fs.readFileSync(file, "utf8"));
+          } catch (e) {
+            if (!(e instanceof SyntaxError) && e.code !== "ENOENT") throw e;
+          }
+          const sameBoot = held && (!Number.isFinite(held.boot_ms) || Math.abs(held.boot_ms - bootMs()) <= 120_000);
+          if (sameBoot && pidAlive(held.pid)) throw new LockError("another fleet supervisor is running (pid " + held.pid + ")");
+          try {
+            fs.unlinkSync(file);
+          } catch (e) {
+            if (e.code !== "ENOENT") throw e;
+          }
+          if (!claim()) throw new LockError("supervisor lock is contended");
         }
-        this.lockHeld = true;
-        return;
-      } catch (e) {
-        if (!e || e.code !== "EEXIST") throw new LockError(`cannot create the supervisor lock: ${(e && e.code) || "EIO"}`);
-        let held = null;
-        try {
-          held = JSON.parse(readHead(file, 512));
-        } catch {
-          held = null;
-        }
-        const sameBoot = held && Number.isFinite(held.boot_ms) && Math.abs(held.boot_ms - bootMs()) <= 120_000;
-        if (held && sameBoot && pidAlive(held.pid)) throw new LockError(`another fleet supervisor is running (pid ${held.pid})`);
-        try {
-          fs.unlinkSync(file);
-        } catch {
-          /* raced with the other owner: the retry decides */
-        }
+      } finally {
+        fs.rmdirSync(recovery);
       }
+    } catch (e) {
+      if (e instanceof LockError) throw e;
+      throw new LockError("cannot acquire the supervisor lock: " + (e.code || "EIO"));
     }
-    throw new LockError("supervisor lock is contended");
+    this.lockHeld = true;
+    this.lockBody = body;
   }
 
   releaseLock() {
     if (!this.lockHeld) return;
     this.lockHeld = false;
     try {
-      const held = JSON.parse(readHead(this.paths.lock, 512));
-      if (held && held.pid === process.pid) fs.unlinkSync(this.paths.lock);
+      if (readHead(this.paths.lock, 512) === this.lockBody) fs.unlinkSync(this.paths.lock);
     } catch {
       /* lock already gone */
     }
@@ -1193,6 +1249,7 @@ export class FleetSupervisor {
   start(mode = "run") {
     if (this.state !== "INIT") throw new Error("supervisor already started");
     this.mode = mode;
+    if (mode === "once") this.fleetLiveArmed = false;
     this.acquireLock();
     this.startedMs = this.clock();
     this.state = "RUNNING";
@@ -1209,6 +1266,12 @@ export class FleetSupervisor {
       bots: [...this.bots.keys()],
     });
     for (const b of this.bots.values()) {
+      if (mode === "once") b.liveEffective = "0";
+      if (b.spec.enabled && b.spec.deployed && this.safeProbe(this.quarantineMarker(b)).present) {
+        b.state = "QUARANTINED";
+        const saved = Number(readHead(this.quarantineMarker(b), 64).trim());
+        b.quarantinedSinceMs = Number.isSafeInteger(saved) && saved > 0 ? saved : this.startedMs;
+      }
       if (b.liveEffective === "1") this.emit("LIVE_ARMED_PASSTHROUGH", { bot: b.spec.id, key: b.spec.liveArmedKey });
     }
     if (!this.checkGlobalHalt().present) this.releaseOwnHaltMarkers();
@@ -1222,6 +1285,7 @@ export class FleetSupervisor {
     if (this.finished || this.state === "STOPPING" || this.state === "STOPPED" || this.state === "INIT") return;
     const now = this.clock();
     try {
+      if (this.globalHaltWriteFailed) this.persistGlobalHalt();
       const halt = this.checkGlobalHalt();
       if (halt.present) {
         if (this.state !== "GLOBAL_HALTED") this.enterGlobalHalt(now, halt);
@@ -1337,6 +1401,7 @@ export class FleetSupervisor {
   }
 
   checkGlobalHalt() {
+    if (this.globalHaltWriteFailed) return { present: true, error: "GLOBAL_HALT_WRITE_FAILED" };
     const r = this.safeProbe(this.paths.globalHalt);
     return { present: r.present, error: r.error ? `GLOBAL_HALT_UNREADABLE:${r.error}` : null };
   }
@@ -1389,6 +1454,7 @@ export class FleetSupervisor {
   }
 
   leaveGlobalHalt(now) {
+    if (this.checkGlobalHalt().present) return;
     this.state = "RUNNING";
     this.haltSinceMs = null;
     this.haltNote = null;
@@ -1408,6 +1474,7 @@ export class FleetSupervisor {
 
   /** Remove only the HALT files this supervisor wrote (they start with HALT_MARKER). */
   releaseOwnHaltMarkers() {
+    if (this.checkGlobalHalt().present) return;
     for (const bot of this.managedBots()) {
       if (!readHead(bot.spec.haltFile, 64).startsWith(HALT_MARKER)) continue;
       try {
@@ -1423,13 +1490,31 @@ export class FleetSupervisor {
   triggerGlobalHalt(reason = "SIGNAL_KILLSWITCH") {
     const now = this.clock();
     const safeReason = scrubSecrets(String(reason || "SIGNAL_KILLSWITCH")).slice(0, 160);
+    this.pendingGlobalHalt = this.haltText(now, safeReason);
+    this.persistGlobalHalt();
+    this.enterGlobalHalt(now, { present: true, error: this.globalHaltWriteFailed ? "GLOBAL_HALT_WRITE_FAILED" : null });
+    this.writeStatus(now);
+  }
+
+  persistGlobalHalt() {
     try {
-      writeFileExclusiveSync(this.paths.globalHalt, this.haltText(now, safeReason));
+      const result = writeFileExclusiveSync(this.paths.globalHalt, this.pendingGlobalHalt, { requireLink: true });
+      if (result === "EXISTS" && !fs.lstatSync(this.paths.globalHalt).isFile()) throw new Error("GLOBAL_HALT is not a file");
+      if (process.platform !== "win32") {
+        const directory = fs.openSync(path.dirname(this.paths.globalHalt), "r");
+        try {
+          fs.fsyncSync(directory);
+        } finally {
+          fs.closeSync(directory);
+        }
+      }
+      this.globalHaltWriteFailed = false;
+      this.pendingGlobalHalt = null;
+      this.haltError = null;
     } catch (e) {
+      this.globalHaltWriteFailed = true;
       this.emit("GLOBAL_HALT_WRITE_FAILED", { error: scrubSecrets((e && e.code) || "EIO") });
     }
-    this.enterGlobalHalt(now, { present: true, error: null });
-    this.writeStatus(now);
   }
 
   /** Read optional per-bot gas balance telemetry (bot status file, shared gas_balances.json, or injected map). */
@@ -1454,7 +1539,7 @@ export class FleetSupervisor {
             (parsed.gas_balance !== undefined ||
               parsed.native_balance !== undefined ||
               parsed.wallet_gas_balance !== undefined ||
-              parsed.gas_balance_base_units !== undefined ||
+              GAS_BALANCE_KEYS.some((key) => Object.hasOwn(parsed, key)) ||
               parsed.gas !== undefined ||
               parsed.gas_balances !== undefined)
           ) {
@@ -1489,15 +1574,15 @@ export class FleetSupervisor {
 
   /** Evaluate native gas floor for one bot; emit alerts and fail closed on real breach when armed or halt-on-breach is enabled. */
   checkGasFloor(bot, now) {
-    const isRealBreach = (gw) => Boolean(gw && gw.breached && gw.status !== "MISSING_TELEMETRY_FAIL_CLOSED");
-    const prevBreached = isRealBreach(bot.gasWatchdog);
+    const prevBreached = bot.gasWatchdog?.breached === true;
     const telemetry = this.readGasTelemetry(bot);
     const result = evaluateGasFloor(bot.spec, telemetry, {
       liveArmed: bot.liveEffective === "1",
       floors: this.gasFloors,
+      now,
     });
     bot.gasWatchdog = result;
-    const nowBreached = isRealBreach(result);
+    const nowBreached = result.breached;
     if (nowBreached && !prevBreached) {
       this.emit("GAS_FLOOR_BREACHED", {
         bot: bot.spec.id,
@@ -1516,7 +1601,9 @@ export class FleetSupervisor {
     }
     const shouldHalt = nowBreached && (this.gasFloorHaltOnBreach || bot.liveEffective === "1");
     if (shouldHalt) {
-      this.writeBotHalt(bot, now, `GAS_FLOOR_BREACHED:${result.asset}:${result.status}`, GAS_FLOOR_HALT_MARKER);
+      if (!this.safeProbe(bot.spec.haltFile).present) {
+        this.writeBotHalt(bot, now, `GAS_FLOOR_BREACHED:${result.asset}:${result.status}`, GAS_FLOOR_HALT_MARKER);
+      }
       if (bot.alive()) this.requestStop(bot, "GAS_FLOOR_BREACHED", now);
       else if (["PENDING", "BACKOFF"].includes(bot.state)) bot.state = "BOT_HALTED";
       return false;
@@ -1542,6 +1629,7 @@ export class FleetSupervisor {
         this.checkRelease(bot, now);
         return;
       case "BOT_HALTED":
+        if (bot.gasWatchdog?.breached && !this.checkGasFloor(bot, now)) return;
         if (this.mode === "run" && !this.safeProbe(bot.spec.haltFile).present) {
           bot.state = "PENDING";
           bot.consecutiveFailures = 0;
@@ -1565,14 +1653,28 @@ export class FleetSupervisor {
     }
   }
 
+  quarantineMarker(bot) {
+    return path.join(this.paths.quarantineDir, bot.spec.id);
+  }
+
+  persistQuarantine(bot) {
+    try {
+      writeFileExclusiveSync(this.quarantineMarker(bot), String(bot.quarantinedSinceMs));
+    } catch (e) {
+      this.emit("QUARANTINE_WRITE_FAILED", { bot: bot.spec.id, error: scrubSecrets(e.code || "EIO") });
+    }
+  }
+
   checkRelease(bot, now) {
+    this.persistQuarantine(bot);
     const marker = path.join(this.paths.releaseDir, bot.spec.id);
     const r = this.safeProbe(marker);
     if (!r.present || r.error) return;
     try {
       fs.unlinkSync(marker);
+      fs.rmSync(this.quarantineMarker(bot), { force: true });
     } catch {
-      return; // cannot consume the marker: stay quarantined rather than release on every tick
+      return; // persistence could not be cleared: stay quarantined
     }
     bot.state = "PENDING";
     bot.quarantinedSinceMs = null;
@@ -1610,6 +1712,9 @@ export class FleetSupervisor {
       this.enterGlobalHalt(now, halt);
       return;
     }
+    const env = buildChildEnv(this.env, bot.spec, { fleetLiveArmed: this.fleetLiveArmed });
+    bot.liveEffective = env[bot.spec.liveArmedKey] ?? "0";
+    if (this.mode !== "once" && !this.checkGasFloor(bot, now)) return;
     const ownHalt = this.safeProbe(bot.spec.haltFile);
     if (ownHalt.present) {
       if (bot.state !== "BOT_HALTED") {
@@ -1618,9 +1723,7 @@ export class FleetSupervisor {
       }
       return;
     }
-    if (this.mode !== "once" && !this.checkGasFloor(bot, now)) return;
     const argv = this.mode === "once" ? bot.spec.onceArgv : bot.spec.runArgv;
-    const env = buildChildEnv(this.env, bot.spec, { fleetLiveArmed: this.fleetLiveArmed });
     const gen = ++bot.gen;
     let child;
     try {
@@ -1780,6 +1883,7 @@ export class FleetSupervisor {
     if (bot.crashTimes.length >= this.t.maxCrashesInWindow) {
       bot.state = "QUARANTINED";
       bot.quarantinedSinceMs = now;
+      this.persistQuarantine(bot);
       bot.nextStartMs = 0;
       this.emit("BOT_QUARANTINED", {
         bot: bot.spec.id,
@@ -1809,7 +1913,7 @@ export function buildPlan(cfg, env = process.env) {
   const halt = probeFile(cfg.paths.globalHalt);
   const rel = (f) => path.relative(cfg.root, f).split(path.sep).join("/");
   const bots = cfg.bots.map((b) => {
-    const childEnv = buildChildEnv(env, b, { fleetLiveArmed: arm.armed });
+    const childEnv = buildChildEnv(b.enabled && b.deployed ? env : {}, b, { fleetLiveArmed: arm.armed });
     const armedKeys = Object.keys(childEnv).filter((k) => ARMED_KEY_RE.test(k)).sort();
     const display = (argv) => [path.basename(b.command).replace(/\.exe$/i, ""), ...argv.map((a) => (path.isAbsolute(a) ? rel(a) : a))];
     const gasFloor = resolveGasFloorSpec(b.gasAsset, cfg.gasFloors);
@@ -2262,6 +2366,9 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   let cfg;
   try {
     cfg = buildConfig(args, env, deps);
+    for (const bot of cfg.bots) {
+      if (bot.enabled && bot.deployed) buildChildEnv(env, bot);
+    }
   } catch (e) {
     stderr(`config error: ${scrubSecrets(e && e.message)}\n`);
     return EXIT.USAGE;

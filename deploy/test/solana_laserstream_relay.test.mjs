@@ -717,6 +717,23 @@ describe("Disarmed posture, GLOBAL_HALT shutdown & bounded backpressure", () => 
     assert.equal(eioRelay.checkGlobalHalt().reason, "GLOBAL_HALT_PROBE_EIO");
   });
 
+  it("retains the highest same-slot write version and invalidates an overflowed dependency", () => {
+    const tmp = mkTmp("apex-queue-order-");
+    const relay = new SolanaLaserstreamRelay({ root: tmp, stateRoot: tmp, maxQueueDepth: 1, env: cleanEnv() });
+    const deltas = [];
+    relay.subscribeSolJito((delta) => deltas.push(delta));
+    const pool = { address: pk("overflow-pool"), owner: ORCA_PROGRAM, slot: 100n, writeVersion: 1n, data: Buffer.from([1]) };
+    assert.equal(relay.ingestAccountUpdate(pool).accepted, true);
+    assert.equal(relay.enqueueAccountUpdate({ ...pool, writeVersion: 5n, data: Buffer.from([5]) }).enqueued, true);
+    assert.equal(relay.enqueueAccountUpdate({ ...pool, writeVersion: 4n }).reason, "WRITE_VERSION_REGRESSION");
+    relay.enqueueAccountUpdate({ ...pool, address: pk("another-pool") });
+    assert.equal(relay.cache.get(pool.address), null);
+    assert.equal(deltas.at(-1).reason, "QUEUE_OVERFLOW");
+    assert.equal(relay.ingestAccountUpdate({ ...pool, writeVersion: 4n }).reason, "ACCOUNT_BEFORE_CONTINUITY_GAP");
+    assert.equal(relay.ingestAccountUpdate({ ...pool, writeVersion: 5n, data: Buffer.from([5]) }).accepted, true);
+    assert.equal(relay.cache.get(pool.address).writeVersion, 5n);
+  });
+
   it("enforces bounded queue coalescing and backpressure drop accounting", () => {
     const tmp = mkTmp("apex-bp-");
     const relay = new SolanaLaserstreamRelay({
@@ -1464,15 +1481,17 @@ describe("Live streaming transports (Node 22 WebSocket / node:http2, hermetic)",
     await relay.stop();
     const res = await started;
     assert.equal(res.ok, true);
-    assert.equal(deltas.length, 1);
+    assert.equal(deltas.length, 2);
     assert.equal(deltas[0].address, pool);
     assert.equal(deltas[0].venue, "orca_whirlpool");
+    assert.equal(deltas[1].missing, true);
+    assert.equal(relay.cache.get(pool), null);
     const stats = ws.getStats();
     assert.equal(stats.slotRegressionsDropped, 2);
     assert.equal(stats.driftDropped, 2);
     assert.equal(stats.malformedDropped, 1);
     const topics = relay.eventBus.readSince(0).events.map((e) => e.topic);
-    assert.deepEqual(topics.sort(), ["heartbeat", "logs", "sol_delta"]);
+    assert.deepEqual(topics.sort(), ["heartbeat", "logs", "sol_delta", "sol_delta"]);
     const status = JSON.stringify(relay.getStatus());
     assert.equal(status.includes(token), false);
     assert.ok(sock.closed);
@@ -1564,9 +1583,11 @@ describe("Live streaming transports (Node 22 WebSocket / node:http2, hermetic)",
       assert.equal(seenHeaders[":path"], "/geyser.Geyser/Subscribe");
       assert.equal(seenHeaders["content-type"], "application/grpc");
       assert.ok(requestBody.includes(Buffer.from(base58EncodeBytes(pubkeyBytes))), "subscribe request names the account");
-      assert.equal(deltas.length, 1);
+      assert.equal(deltas.length, 2);
       assert.equal(deltas[0].venue, "orca_whirlpool");
-      assert.equal(relay.cache.checkSlotLiveness({ nowMs: Date.now() }).lastHeartbeatSlot?.toString?.() ?? "310000102", "310000102");
+      assert.equal(deltas[1].missing, true);
+      assert.equal(deltas[1].reason, "STREAM_DISCONNECTED");
+      assert.equal(relay.cache.get(deltas[0].address), null);
       assert.equal(JSON.stringify(relay.getStatus()).includes(token), false);
       assert.throws(() => createYellowstoneGrpcTransport({ endpoint: "http://grpc.example:443" }), /loopback/);
     } finally {

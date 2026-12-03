@@ -489,7 +489,7 @@ test("Jito tip-floor auction calibrator enforces CU cap, tip share cap, min prof
   });
 
   assert.equal(okPlan.executable, true);
-  assert.equal(okPlan.zeroRevertBurnVerified, true);
+  assert.equal(okPlan.zeroRevertBurnVerified, false);
   assert.equal(okPlan.revertTipBurnLamports, 0n);
   assert.equal(okPlan.totalTxFeeLamports, 15_000n);
   assert.equal(okPlan.preTipSurplusLamports, 985_000n);
@@ -831,12 +831,13 @@ test("LST scanner: a decoded Kamino reserve fee is exact, ceiling-rounded, marke
   assert.ok(decoded.flashFeeLamports >= mulDivUp(borrow, 1n, 10_000n));
   assert.equal(decoded.kaminoFlash.referralFee, 0n);
 
-  // A referral share is added on top of the protocol fee, each division a ceiling.
+  // A referral share is layered on a sub-ceiling protocol rate, each division a ceiling.
+  const subCeiling = sf / 2n;
   const referred = evaluateLstClmmArb(
-    { ...kamino, kaminoReserve: { flashLoanFeeSf: sf, referralFeeBps: 2_000n } },
+    { ...kamino, kaminoReserve: { flashLoanFeeSf: subCeiling, referralFeeBps: 2_000n } },
     jito,
   );
-  const protocolFee = mulDivUp(borrow, sf, KAMINO_FRACTION_ONE);
+  const protocolFee = mulDivUp(borrow, subCeiling, KAMINO_FRACTION_ONE);
   const referralFee = mulDivUp(protocolFee, 2_000n, 10_000n);
   assert.equal(referred.kaminoFlash.protocolFee, protocolFee);
   assert.equal(referred.kaminoFlash.referralFee, referralFee);
@@ -934,4 +935,25 @@ test("Unified runner executes --sample cleanly, writes atomic status/sample/even
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+test("read-only RPC honors Retry-After without delaying endpoint failover", async () => {
+  let now = 1_800_000_000_000;
+  const calls = [];
+  const client = createSolanaReadOnlyRpcClient({
+    rpcUrls: ["https://primary.example", "https://backup.example"], nowFn: () => now,
+    fetchImpl: async (endpoint) => {
+      const host = new URL(endpoint).hostname;
+      calls.push(host);
+      if (calls.length === 1) return new Response("", { status: 429, headers: { "Retry-After": "2" } });
+      if (host === "backup.example" && calls.length > 2) throw new Error("backup unavailable");
+      return Response.json({ result: 123 });
+    },
+  });
+  assert.equal(await client.getSlot(), 123n);
+  now += 1999;
+  await assert.rejects(client.getSlot(), /cooldown active/);
+  assert.deepEqual(calls, ["primary.example", "backup.example", "backup.example"]);
+  now++;
+  assert.equal(await client.getSlot(), 123n);
+  assert.equal(calls.at(-1), "primary.example");
 });

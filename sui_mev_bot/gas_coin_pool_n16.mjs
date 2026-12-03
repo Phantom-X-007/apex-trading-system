@@ -203,6 +203,8 @@ export class SuiGasCoinPoolN16 {
     minPoolReserveMist = SUI_MIN_POOL_GAS_RESERVE_MIST,
     finalityLatencyMs = SUI_DEFAULT_FINALITY_MS,
     coins = null,
+    offlineFixture = false,
+    sender = null,
     env = process.env,
   } = {}) {
     assertSuiDisarmed(env);
@@ -210,6 +212,19 @@ export class SuiGasCoinPoolN16 {
     this.minCoinBalanceMist = strictMist(minCoinBalanceMist, "minCoinBalanceMist", 1n, SUI_MAX_GAS_BUDGET_MIST);
     this.minPoolReserveMist = strictMist(minPoolReserveMist, "minPoolReserveMist", SUI_MIN_POOL_GAS_RESERVE_MIST);
     this.finalityLatencyMs = strictSafeInt(finalityLatencyMs, "finalityLatencyMs", 50, 10_000);
+
+    // Wave 58: synthetic `sui_gas_coin_NN` ids exist ONLY in explicit offline fixture mode. A configured sender
+    // must load real coin refs from chain (`SuiGasCoinPoolN16.fromChain`).
+    if ((coins === null || coins === undefined) && (offlineFixture !== true || sender)) {
+      throw new SuiGasPoolError(
+        "LIVE_GAS_COINS_REQUIRED",
+        sender
+          ? "configured sender requires real on-chain gas coin refs (SuiGasCoinPoolN16.fromChain)"
+          : "synthetic gas coins require offlineFixture: true",
+      );
+    }
+    this.source = coins === null || coins === undefined ? "OFFLINE_FIXTURE" : "CONFIGURED_COINS";
+    this.sender = sender ?? null;
 
     this._coins = new Map();
     if (coins !== null && coins !== undefined) {
@@ -222,16 +237,20 @@ export class SuiGasCoinPoolN16 {
         const coinId = strictStr(c.coinId ?? c.coin_id, `coins[${i}].coinId`);
         if (this._coins.has(coinId)) throw new SuiGasPoolError("DUPLICATE_COIN_ID", `duplicate coinId ${coinId}`);
         const balanceMist = strictMist(c.balanceMist ?? c.balance_mist, `coins[${i}].balanceMist`, 0n);
-        const rawVer = c.version ?? 1n;
-        const version = strictMist(typeof rawVer === "number" && Number.isSafeInteger(rawVer) ? BigInt(rawVer) : rawVer, `coins[${i}].version`, 1n);
-        this._coins.set(coinId, { coinId, balanceMist, version, leasedByPtb: null });
+        if (c.version === undefined || c.version === null) {
+          throw new SuiGasPoolError("INVALID_COIN_SPEC", `coins[${i}].version is required (never invented)`);
+        }
+        const rawVer = c.version;
+        const version = strictMist(typeof rawVer === "number" && Number.isSafeInteger(rawVer) ? BigInt(rawVer) : typeof rawVer === "string" ? BigInt(rawVer) : rawVer, `coins[${i}].version`, 1n);
+        const digest = typeof c.digest === "string" && c.digest ? c.digest : null;
+        this._coins.set(coinId, { coinId, balanceMist, version, digest, leasedByPtb: null, needsResync: false });
       }
     } else {
       const count = strictSafeInt(coinCount, "coinCount", 1, 256);
       const bal = strictMist(balancePerCoinMist, "balancePerCoinMist", 0n);
       for (let i = 0; i < count; i++) {
         const coinId = `sui_gas_coin_${String(i).padStart(2, "0")}`;
-        this._coins.set(coinId, { coinId, balanceMist: bal, version: 1n, leasedByPtb: null });
+        this._coins.set(coinId, { coinId, balanceMist: bal, version: 1n, digest: null, leasedByPtb: null, needsResync: false });
       }
     }
 
@@ -243,6 +262,7 @@ export class SuiGasCoinPoolN16 {
     for (const [cid, state] of this._coins.entries()) {
       this._committedOwnedVersions.set(cid, state.version);
     }
+    this._quarantinedObjects = new Set(); // owned objects whose version is unknown until resynced from chain
     this._sharedMutableLocks = new Map(); // objectId -> Set<ptbId>
     this._sharedReadonlyLocks = new Map(); // objectId -> Set<ptbId>
     this._equivocationBlocksPrevented = 0;
@@ -250,6 +270,125 @@ export class SuiGasCoinPoolN16 {
     this._reserveFloorBlocksPrevented = 0;
     this._totalReservations = 0;
     this._totalGasSpentMist = 0n;
+  }
+
+  /**
+   * Load up to `maxCoins` real SUI gas coin refs (`coinObjectId`, `version`, `digest`, `balance`) for `owner` via
+   * `suix_getCoins` (GraphQL `coins` connection or private JSON-RPC). Fails closed on malformed refs or no coins.
+   */
+  static async loadCoinsFromChain(rpc, { owner, coinType = "0x2::sui::SUI", maxCoins = SUI_DEFAULT_POOL_SIZE, minBalanceMist = 0n, maxPages = 8 } = {}) {
+    if (!owner || typeof owner !== "string") throw new SuiGasPoolError("OWNER_REQUIRED", "owner address is required");
+    if (!rpc || typeof rpc.suix_getCoins !== "function") throw new SuiGasPoolError("RPC_COINS_UNSUPPORTED", "rpc.suix_getCoins is required");
+    const limit = strictSafeInt(maxCoins, "maxCoins", 1, 256);
+    const floor = strictMist(minBalanceMist, "minBalanceMist", 0n);
+    const coins = [];
+    let cursor = null;
+    for (let page = 0; page < maxPages && coins.length < limit; page++) {
+      const res = await rpc.suix_getCoins(owner, coinType, cursor, 50);
+      const rows = Array.isArray(res?.data) ? res.data : null;
+      if (!rows) throw new SuiGasPoolError("INVALID_COINS_PAGE", "suix_getCoins returned no data array");
+      for (const row of rows) {
+        const coinId = strictStr(row?.coinObjectId, "coinObjectId");
+        const version = strictMist(typeof row?.version === "string" ? BigInt(row.version) : row?.version, `coin ${coinId} version`, 1n);
+        const balanceMist = strictMist(typeof row?.balance === "string" ? BigInt(row.balance) : row?.balance, `coin ${coinId} balance`, 0n);
+        const digest = strictStr(row?.digest, `coin ${coinId} digest`);
+        if (balanceMist < floor) continue;
+        coins.push({ coinId, version, digest, balanceMist });
+        if (coins.length >= limit) break;
+      }
+      if (!res.hasNextPage || !res.nextCursor) break;
+      cursor = res.nextCursor;
+    }
+    if (coins.length === 0) throw new SuiGasPoolError("NO_GAS_COINS_ON_CHAIN", "owner holds no eligible SUI gas coins");
+    return coins;
+  }
+
+  /** Build a pool from real on-chain gas coin refs for `owner` (never synthetic ids). */
+  static async fromChain(rpc, { owner, coinType, maxCoins, ...opts } = {}) {
+    const coins = await SuiGasCoinPoolN16.loadCoinsFromChain(rpc, {
+      owner,
+      coinType,
+      maxCoins,
+      minBalanceMist: opts.minCoinBalanceMist ?? SUI_DEFAULT_MIN_COIN_BALANCE_MIST,
+    });
+    const pool = new SuiGasCoinPoolN16({ ...opts, coins, sender: null });
+    pool.source = "CHAIN";
+    pool.sender = owner;
+    return pool;
+  }
+
+  /** Re-sync coin refs from chain (clears `needsResync` quarantine on matching coins). */
+  resyncCoins(coins = []) {
+    if (!Array.isArray(coins)) throw new SuiGasPoolError("INVALID_COIN_SPEC", "coins must be an array");
+    let resynced = 0;
+    for (const c of coins) {
+      const coinId = strictStr(c?.coinId ?? c?.coinObjectId, "coinId");
+      const coin = this._coins.get(coinId);
+      if (!coin || coin.leasedByPtb !== null) continue;
+      coin.version = strictMist(typeof c.version === "string" ? BigInt(c.version) : c.version, `coin ${coinId} version`, 1n);
+      coin.digest = typeof c.digest === "string" && c.digest ? c.digest : null;
+      const bal = c.balanceMist ?? c.balance;
+      if (bal !== undefined) coin.balanceMist = strictMist(typeof bal === "string" ? BigInt(bal) : bal, `coin ${coinId} balance`, 0n);
+      coin.needsResync = false;
+      this._committedOwnedVersions.set(coinId, coin.version);
+      resynced++;
+    }
+    return { resynced, needsResync: this.needsResyncCount() };
+  }
+
+  /** Re-sync one owned object's version from chain (clears its quarantine). */
+  resyncOwnedObject(objectId, version) {
+    const oid = strictStr(objectId, "objectId");
+    const ver = strictMist(typeof version === "string" ? BigInt(version) : version, "version", 1n);
+    this._committedOwnedVersions.set(oid, ver);
+    this._quarantinedObjects.delete(oid);
+    return { objectId: oid, version: ver };
+  }
+
+  needsResyncCount() {
+    let n = 0;
+    for (const c of this._coins.values()) if (c.needsResync) n++;
+    return n;
+  }
+
+  /**
+   * Release a lease whose outcome is UNKNOWN (expired ambiguous submission): the gas coin and owned objects are
+   * quarantined (`needsResync`) until re-read from chain, so a possibly-landed tx can never be equivocated.
+   */
+  quarantinePtb({ ptbId, env = process.env } = {}) {
+    assertSuiDisarmed(env);
+    const pid = strictStr(ptbId, "ptbId");
+    const lease = this._activeLeases.get(pid);
+    if (!lease) return { quarantined: false, ptbId: pid, reason: "UNKNOWN_PTB_LEASE" };
+    const coin = this._coins.get(lease.gasCoinId);
+    this._activeLeases.delete(pid);
+    coin.leasedByPtb = null;
+    coin.needsResync = true;
+    for (const [oid, ver] of lease.ownedObjects.entries()) {
+      this._ownedLocks.delete(oid);
+      this._quarantinedObjects.add(oid);
+      const prev = this._committedOwnedVersions.get(oid) ?? 1n;
+      if (ver > prev) this._committedOwnedVersions.set(oid, ver);
+    }
+    this._releaseSharedLocks(pid, lease);
+    return { quarantined: true, ptbId: pid, gasCoinId: coin.coinId, needsResync: this.needsResyncCount() };
+  }
+
+  _releaseSharedLocks(pid, lease) {
+    for (const oid of lease.sharedMutable) {
+      const holders = this._sharedMutableLocks.get(oid);
+      if (holders) {
+        holders.delete(pid);
+        if (holders.size === 0) this._sharedMutableLocks.delete(oid);
+      }
+    }
+    for (const oid of lease.sharedReadonly) {
+      const holders = this._sharedReadonlyLocks.get(oid);
+      if (holders) {
+        holders.delete(pid);
+        if (holders.size === 0) this._sharedReadonlyLocks.delete(oid);
+      }
+    }
   }
 
   totalPoolBalanceMist() {
@@ -267,7 +406,7 @@ export class SuiGasCoinPoolN16 {
   availableCoinCount() {
     let count = 0;
     for (const c of this._coins.values()) {
-      if (c.leasedByPtb === null && c.balanceMist >= this.minCoinBalanceMist) count++;
+      if (c.leasedByPtb === null && !c.needsResync && c.balanceMist >= this.minCoinBalanceMist) count++;
     }
     return count;
   }
@@ -282,7 +421,7 @@ export class SuiGasCoinPoolN16 {
     for (let offset = 0; offset < n; offset++) {
       const idx = (this._rrCursor + offset) % n;
       const coin = this._coins.get(this._coinOrder[idx]);
-      if (coin.leasedByPtb === null && coin.balanceMist >= needed) {
+      if (coin.leasedByPtb === null && !coin.needsResync && coin.balanceMist >= needed) {
         return { coin, nextCursor: (idx + 1) % n };
       }
     }
@@ -358,6 +497,12 @@ export class SuiGasCoinPoolN16 {
         equivocationConflict = true;
         conflictingObjects.push(oid);
         reasons.push("SUI_OWNED_OBJECT_STALE_VERSION");
+        continue;
+      }
+      if (this._quarantinedObjects.has(oid)) {
+        equivocationConflict = true;
+        conflictingObjects.push(oid);
+        reasons.push("SUI_OWNED_OBJECT_QUARANTINED_NEEDS_RESYNC");
       }
     }
 
@@ -463,6 +608,7 @@ export class SuiGasCoinPoolN16 {
       ptbId: pid,
       leasedGasCoinId: coin.coinId,
       leasedGasCoinVersion: coin.version,
+      leasedGasCoinDigest: coin.digest ?? null,
       leasedGasCoinBalanceMist: coin.balanceMist,
       requiredGasBudgetMist: budget,
       lockedOwnedCount: parsedOwned.size,
@@ -477,13 +623,17 @@ export class SuiGasCoinPoolN16 {
   }
 
   /**
-   * Releases a PTB lease, deducts exact BigInt MIST gas spent, and bumps coin & owned object versions.
+   * Releases a PTB lease and deducts exact BigInt MIST gas spent. On settlement every new object version comes
+   * strictly from the transaction `effects` (Wave 58: never `old + 1`): the gas coin takes its version/digest from
+   * `effects.gasObject` (or the mutated list); a coin missing from effects is quarantined (`needsResync`) until
+   * re-read from chain. Owned objects missing from effects are quarantined too (their old version becomes a floor).
    */
   releasePtb({
     ptbId,
     gasSpentMist = 0n,
     settled = true,
     bumpedOwnedVersions = null,
+    effects = null,
     env = process.env,
   } = {}) {
     assertSuiDisarmed(env);
@@ -504,36 +654,44 @@ export class SuiGasCoinPoolN16 {
     coin.leasedByPtb = null;
 
     if (didSettle) {
+      const mutated = extractMutatedVersionsFromEffects(effects);
       coin.balanceMist -= spent;
-      coin.version += 1n;
-      this._committedOwnedVersions.set(coin.coinId, coin.version);
+      const coinRef = mutated.get(coin.coinId.toLowerCase());
+      if (coinRef && coinRef.version > lease.gasCoinVersion) {
+        coin.version = coinRef.version;
+        coin.digest = coinRef.digest;
+        coin.needsResync = false;
+        this._committedOwnedVersions.set(coin.coinId, coin.version);
+      } else {
+        // Version unknown (no effects / coin absent from effects): quarantine until re-read from chain.
+        coin.needsResync = true;
+      }
       this._totalGasSpentMist += spent;
       for (const [oid, ver] of lease.ownedObjects.entries()) {
-        let nextVer = ver + 1n;
-        if (bumpedOwnedVersions && Object.hasOwn(bumpedOwnedVersions, oid)) {
+        const prevCommitted = this._committedOwnedVersions.get(oid) ?? 1n;
+        const ref = mutated.get(oid.toLowerCase());
+        let nextVer = null;
+        if (ref) {
+          nextVer = ref.version;
+        } else if (bumpedOwnedVersions && Object.hasOwn(bumpedOwnedVersions, oid)) {
+          // Caller-provided versions must themselves come from the effects of the executed transaction.
           const rawB = bumpedOwnedVersions[oid];
           nextVer = strictMist(typeof rawB === "number" && Number.isSafeInteger(rawB) ? BigInt(rawB) : rawB, `bumpedOwnedVersions[${oid}]`, ver + 1n);
         }
-        const prevCommitted = this._committedOwnedVersions.get(oid) ?? 1n;
-        this._committedOwnedVersions.set(oid, nextVer > prevCommitted ? nextVer : prevCommitted);
+        if (nextVer !== null && nextVer > ver) {
+          this._committedOwnedVersions.set(oid, nextVer > prevCommitted ? nextVer : prevCommitted);
+          this._quarantinedObjects.delete(oid);
+        } else {
+          // The object was consumed at `ver`; its successor version is unknown -> floor at ver + 1 and quarantine.
+          const floor = ver + 1n;
+          this._committedOwnedVersions.set(oid, floor > prevCommitted ? floor : prevCommitted);
+          this._quarantinedObjects.add(oid);
+        }
       }
     }
 
     for (const oid of lease.ownedObjects.keys()) this._ownedLocks.delete(oid);
-    for (const oid of lease.sharedMutable) {
-      const holders = this._sharedMutableLocks.get(oid);
-      if (holders) {
-        holders.delete(pid);
-        if (holders.size === 0) this._sharedMutableLocks.delete(oid);
-      }
-    }
-    for (const oid of lease.sharedReadonly) {
-      const holders = this._sharedReadonlyLocks.get(oid);
-      if (holders) {
-        holders.delete(pid);
-        if (holders.size === 0) this._sharedReadonlyLocks.delete(oid);
-      }
-    }
+    this._releaseSharedLocks(pid, lease);
 
     return {
       schema: SCHEMA,
@@ -544,13 +702,15 @@ export class SuiGasCoinPoolN16 {
       gasSpentMist: didSettle ? spent : 0n,
       newCoinBalanceMist: coin.balanceMist,
       newCoinVersion: coin.version,
+      newCoinDigest: coin.digest ?? null,
+      coinNeedsResync: coin.needsResync === true,
       activeLeases: this._activeLeases.size,
       availableGasCoins: this.availableCoinCount(),
       totalPoolBalanceMist: this.totalPoolBalanceMist(),
     };
   }
 
-  refillCoin({ coinId, addedMist, env = process.env } = {}) {
+  refillCoin({ coinId, addedMist, effects = null, env = process.env } = {}) {
     assertSuiDisarmed(env);
     const cid = strictStr(coinId, "coinId");
     const add = strictMist(addedMist, "addedMist", 1n);
@@ -558,7 +718,14 @@ export class SuiGasCoinPoolN16 {
     if (!coin) throw new SuiGasPoolError("UNKNOWN_GAS_COIN", `unknown gas coinId ${cid}`);
     if (coin.leasedByPtb !== null) throw new SuiGasPoolError("COIN_CURRENTLY_LEASED", `cannot refill leased coin ${cid}`);
     coin.balanceMist += add;
-    coin.version += 1n;
+    const ref = extractMutatedVersionsFromEffects(effects).get(cid.toLowerCase());
+    if (ref && ref.version > coin.version) {
+      coin.version = ref.version;
+      coin.digest = ref.digest;
+      coin.needsResync = false;
+    } else {
+      coin.needsResync = true; // refill tx version unknown: re-read from chain before reuse
+    }
     this._committedOwnedVersions.set(cid, coin.version);
     return {
       coinId: cid,
@@ -613,6 +780,10 @@ export class SuiGasCoinPoolN16 {
       liveArmed: false,
       liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
       poolSizeN: totalCoins,
+      source: this.source,
+      syntheticFixture: this.source === "OFFLINE_FIXTURE",
+      coinsNeedingResync: this.needsResyncCount(),
+      quarantinedOwnedObjects: this._quarantinedObjects.size,
       availableGasCoins: this.availableCoinCount(),
       activeLeases: this._activeLeases.size,
       finalityLatencyMs: this.finalityLatencyMs,
@@ -634,6 +805,46 @@ export class SuiGasCoinPoolN16 {
 }
 
 // -----------------------------------------------------------------------------
+// Transaction-effects version extraction (Wave 58: never `old + 1`)
+// -----------------------------------------------------------------------------
+
+function effectsVersion(raw, label) {
+  const v = typeof raw === "number" && Number.isSafeInteger(raw) ? BigInt(raw) : raw;
+  return strictMist(typeof v === "string" ? v.trim() : v, label, 1n);
+}
+
+/**
+ * Extract `objectId -> { version, digest }` for every object the transaction effects report as mutated/written.
+ * Accepts the JSON-RPC effects shape (`gasObject.reference`, `mutated[].reference`), a normalized
+ * `{ mutated: [{ objectId, version, digest }] }` list, and the GraphQL shape
+ * (`objectChanges.nodes[{ address, outputState { version digest } }]`). Throws on malformed refs.
+ */
+export function extractMutatedVersionsFromEffects(effects) {
+  const out = new Map();
+  if (!effects || typeof effects !== "object") return out;
+  const put = (ref, label) => {
+    if (!ref || typeof ref !== "object") return;
+    const oid = ref.objectId ?? ref.object_id ?? ref.address;
+    if (typeof oid !== "string" || !oid) return;
+    const version = effectsVersion(ref.version ?? ref.outputState?.version, `${label}.version`);
+    const digest = ref.digest ?? ref.outputState?.digest ?? null;
+    out.set(oid.toLowerCase(), { version, digest: typeof digest === "string" ? digest : null });
+  };
+  if (effects.gasObject) put(effects.gasObject.reference ?? effects.gasObject, "effects.gasObject");
+  for (const key of ["mutated", "created", "unwrapped"]) {
+    if (!Array.isArray(effects[key])) continue;
+    effects[key].forEach((row, i) => put(row?.reference ?? row, `effects.${key}[${i}]`));
+  }
+  const nodes = effects.objectChanges?.nodes;
+  if (Array.isArray(nodes)) {
+    nodes.forEach((row, i) => {
+      if (row?.outputState) put({ address: row.address, outputState: row.outputState }, `effects.objectChanges[${i}]`);
+    });
+  }
+  return out;
+}
+
+// -----------------------------------------------------------------------------
 // Deterministic Self-Check Suite (called by deploy/soak_all_bots.mjs)
 // -----------------------------------------------------------------------------
 
@@ -642,7 +853,7 @@ export function runSelfCheck(env = { SUI_MEV_LIVE_ARMED: "0" }) {
   const add = (id, ok, detail) => checks.push({ id, ok: ok === true, detail });
 
   // 1. N=16 concurrent dry-run PTB scheduling (40.00 PTBs/s @ 400 ms, zero double-spend)
-  const pool = new SuiGasCoinPoolN16({ env });
+  const pool = new SuiGasCoinPoolN16({ offlineFixture: true, env });
   const batchSpecs = Array.from({ length: 16 }, (_, i) => ({
     ptbId: `ptb_concurrent_${String(i).padStart(2, "0")}`,
     requiredGasBudgetMist: 25_000_000n,
@@ -701,6 +912,7 @@ export function runSelfCheck(env = { SUI_MEV_LIVE_ARMED: "0" }) {
 
   // 5. 1.00 SUI (1_000_000_000n MIST) minimum pool gas reserve floor guard
   const lowPool = new SuiGasCoinPoolN16({
+    offlineFixture: true,
     coinCount: 4,
     balancePerCoinMist: 200_000_000n, // 0.80 SUI total < 1.00 SUI floor
     minCoinBalanceMist: 50_000_000n,
@@ -711,6 +923,28 @@ export function runSelfCheck(env = { SUI_MEV_LIVE_ARMED: "0" }) {
     "one_sui_pool_reserve_floor_enforced",
     !lowRes.reserved && lowRes.reserveFloorBreached && lowRes.reasons.includes("SUI_POOL_GAS_RESERVE_BELOW_1_SUI_FLOOR"),
     `totalMist=${lowRes.totalPoolBalanceMist} status=${lowRes.status}`,
+  );
+
+  // 5b. Wave 58: a configured sender never gets invented `sui_gas_coin_NN` ids; versions come only from effects
+  let fakeIdsRefused = false;
+  try {
+    new SuiGasCoinPoolN16({ sender: "0xabc", offlineFixture: true, env });
+  } catch (err) {
+    fakeIdsRefused = err instanceof SuiGasPoolError && err.code === "LIVE_GAS_COINS_REQUIRED";
+  }
+  const fxPool = new SuiGasCoinPoolN16({ coins: [{ coinId: "0xc01", version: 41n, digest: "D41", balanceMist: 2_000_000_000n }], env });
+  fxPool.reservePtb({ ptbId: "ptb_effects_probe", requiredGasBudgetMist: 25_000_000n, env });
+  const fxRel = fxPool.releasePtb({
+    ptbId: "ptb_effects_probe",
+    gasSpentMist: 1_000_000n,
+    settled: true,
+    effects: { gasObject: { reference: { objectId: "0xc01", version: "57", digest: "D57" } } },
+    env,
+  });
+  add(
+    "live_coins_and_effects_versions",
+    fakeIdsRefused && fxRel.newCoinVersion === 57n && fxRel.newCoinDigest === "D57" && !fxRel.coinNeedsResync,
+    `fakeIdsRefused=${fakeIdsRefused} newVersion=${fxRel.newCoinVersion}`,
   );
 
   // 6. Disarmed guard enforced

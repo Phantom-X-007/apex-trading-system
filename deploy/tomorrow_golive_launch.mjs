@@ -86,7 +86,7 @@ export const LEAN_PRO_PHASES = Object.freeze([
     gas_float_note: "Mainnet unified account equity staged $5k-$10k -> $100k; keys ONLY in chmod 600 /etc/apex/mainnet.env",
     bot_ids: Object.freeze([]),
     sameday_writer_command: "python scripts/write_hl_sameday_targets.py --dry-run --offline-fixture --verify-causal",
-    gate: "24h clean stack_core testnet soak + verify 18+ critical oms_switches.py flags active (19/21 ON via owner-approved PR #424) + DR1-DR8 + exch_stops=true + Three-Plane Isolation; keep carry_sameday=false until Phase-A gate READY + explicit owner go.",
+    gate: "Fresh paper evidence + fresh stack_core mainnet dry run + verify the signed OMS posture (19/21 ON) + DR1-DR8 + exch_stops=true + Three-Plane Isolation; keep carry_sameday=false until Phase-A gate READY + explicit owner go.",
   }),
   Object.freeze({
     phase_number: 3,

@@ -104,15 +104,15 @@ node deploy/tomorrow_golive_launch.mjs --dry-run-manifest
 
 | Stage | Account Equity | Gate to Advance |
 |---|---:|---|
-| **Stage 0 — Testnet Soak** | Testnet | **24h clean `stack_core` testnet soak** (aligned runner — **NOT** `stack_omni`, which is paper/testnet only and not in `MAINNET_RUNNERS`), zero reconciliation breaks, zero orphaned orders, `exch_stops=true` verified |
+| **Stage 0 — Paper Verification** | Paper | Fresh paper evidence and mainnet dry run, zero reconciliation breaks and orphaned orders, and `exch_stops=true` verified. Testnet is retired. |
 | **Stage 1 — TCA Pilot** | **`$5,000–$10,000`** | 72h clean live fills verifying realized slippage/TCA vs simulator, exact tamper-evident ledger hash chain (`python -m apex.fund.ledger_verify`), zero missed exchange stops |
 | **Stage 2 — Core Ramp 1** | **`$30,000`** | 7–14 days clean live operation, DR1–DR8 signed off, daily loss & turnover caps never breached unexpectedly |
 | **Stage 3 — Core Ramp 2** | **`$60,000`** | 14+ days clean operation, realized Sharpe/drawdown within live expectation band |
 | **Stage 4 — Lean-Pro Target** | **`$100,000`** | Owner review (`$250,000` absolute hard ceiling for this architecture) |
 
-### Required Owner-Approved Lane B PR: Flip 18 Critical OMS Switches ON (`apex/live/oms_switches.py`)
+### Owner-Signed OMS Launch Posture (`apex/live/oms_switches.py`)
 
-All 21 switches in `apex/live/oms_switches.py` ship `False` by default. Before arming mainnet `stack_core`, open a dedicated, owner-approved **Lane B PR (`< 300` LOC, label `lane-b`, 100% green `Fast Gate`)** enabling the **18 critical switches** below (leaving the 3 optional/testnet switches configured intentionally):
+The owner-signed posture ships **19 of 21 switches ON**. Verify the settings below before arming mainnet `stack_core`.
 
 #### A. 12 DR-Required Safety Switches (MUST BE `True`)
 
@@ -142,15 +142,15 @@ All 21 switches in `apex/live/oms_switches.py` ship `False` by default. Before a
 | 17 | `STEPPED_REENTRY` | Enforce stepped re-entry cooldown after a stop/breaker event |
 | 18 | `OWNED_RETRY` | Retry only verified APEX-owned orders with deterministic `cloid` lookup |
 
-#### C. Remaining 3 Optional / Testnet-Specific Switches (Evaluate Explicitly)
+#### C. Remaining Launch Switches
 
 | # | Switch Constant | Mainnet Guidance |
 |---:|---|---|
-| 19 | `PRUNE_ACCOUNTED_FILLS` | Optional (`True` recommended once ledger archival is verified to bound memory/state size) |
+| 19 | `PRUNE_ACCOUNTED_FILLS` | ON. Prune accounted fills after ledger archival. |
 | 20 | `TESTNET_HALT_PER_ORDER` | Keep `False` on mainnet (strictly a testnet single-order diagnostic gate) |
-| 21 | `STAGGER_FULL_PASS` | Keep `False` on single-host `stack_core`; set `True` only for multi-host staggered polling |
+| 21 | `STAGGER_FULL_PASS` | OFF for the signed launch posture. |
 
-### Pre-Arm `stack_core` Verification Checklist (DR1–DR8)
+### Pre-Arm `stack_core` Verification Checklist (DR1–DR9)
 
 - Confirm **Three-Plane Isolation (Non-Negotiable):** APEX's Hyperliquid unified-mode trading account is completely separate from Intafaced's standard-mode builder-fee address; APEX never reads individual customer orders or holds customer funds.
 - Confirm `exch_stops=true` is active so exchange-native stop orders protect open risk even if the VPS goes dark.
@@ -158,7 +158,7 @@ All 21 switches in `apex/live/oms_switches.py` ship `False` by default. Before a
   - Deterministic pre-send `cloid` enabled.
   - Risk reductions (`HALT` / `FLATTEN`) never blocked by turnover, drawdown, or rate limiters.
   - `python -m apex.fund.ledger_verify` passes with 0 integrity errors.
-- Only after 24h clean `stack_core` testnet soak + green Lane B PR for the 18 OMS switches + DR1–DR8 owner sign-off, create `state/mainnet/ARMED` manually on the host for Stage 1 (`$5k–$10k` TCA pilot).
+- Confirm fresh paper evidence, the signed 19/21 OMS posture, and owner sign-off on the recovery drills before the owner creates `state/mainnet/ARMED` for the Stage 1 TCA pilot.
 
 ---
 
@@ -176,7 +176,7 @@ All 21 switches in `apex/live/oms_switches.py` ship `False` by default. Before a
 ### 4B. Week-2 `sui_mev_bot` (Private Sui gRPC — Public JSON-RPC Retired)
 - **Prerequisite:** Provision private Sui gRPC (`SUI_GRPC_URLS`) — **do not** use retired public Sui JSON-RPC endpoints.
 - **Gas Coin Pool:** Fund `2–5 SUI` split into an `N = 16` owned gas-coin pool with a hard `1.00 SUI` reserve floor so concurrent PTB dry-runs/simulations never hit object-version lock contention.
-- **Launch Posture:** Run 100% disarmed (`APEX_SUI_LIVE_ARMED=0`) in Week-2 telemetry soak; live execution requires a dedicated owner-approved Lane B PR.
+- **Launch Posture:** Run 100% disarmed (`SUI_MEV_LIVE_ARMED=0`) in Week-2 telemetry soak; live execution requires a dedicated owner-approved Lane B PR.
 
 ### 4C. Week-2 Disarmed Zero-Collateral EVM Fleet Sleeves (All PR #8 Upgraded)
 Run alongside `pga_gas_optimizer` on the Tokyo VPS (`*_LIVE_ARMED=0` strictly enforced on every bot; consumes shared `state/paper/pga_gas_optimizer/fee_advisory.json`):
@@ -274,7 +274,7 @@ node deploy/benchmark_solana_relay.mjs --mode live-shadow --region eu --duration
 | `oracle_rebase_bot` | `ORACLE_LAG_WS_PRICE_IDS_JSON` | `{}` | Pyth Hermes feed ID → symbol map |
 | `oracle_rebase_bot` | `ORACLE_LAG_HL_INFO_URL` | `https://api.hyperliquid.xyz/info` | HTTP `allMids` fallback |
 | `oracle_rebase_bot` | `ORACLE_LAG_RPC_CONCURRENCY` / `ORACLE_LAG_RPC_BATCH_SIZE` | `4` / `32` | PR #8 concurrent Multicall3 chunks |
-| `sui_mev_bot` | `APEX_SUI_LIVE_ARMED` | `0` | Strictly `0` (Lane A) |
+| `sui_mev_bot` | `SUI_MEV_LIVE_ARMED` | `0` | Strictly `0` (Lane A) |
 | `sui_mev_bot` | `APEX_SUI_GRPC_URLS` / `APEX_SUI_RPC_URLS` | `https://sui-grpc.example.invalid/<key>` | Private Sui gRPC (public JSON-RPC retired) |
 
 ### 6.4 Phase 4 Optional EU/US Solana VPS (`sol_jito_bot` & `meme_jito_bot`)

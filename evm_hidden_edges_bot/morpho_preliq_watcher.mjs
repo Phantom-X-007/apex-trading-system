@@ -34,6 +34,9 @@ export const VERTICAL = "morpho_preliq_irm";
 export const ACTION_EXECUTE = "EXECUTE";
 export const ACTION_SKIP = "SKIP";
 export const ACTION_WATCH = "WATCH";
+/** Past the hard LLTV the PreLiquidation contract no longer applies: route to a standard Morpho Blue liquidation. */
+export const ACTION_STANDARD_LIQUIDATION = "ROUTE_STANDARD_LIQUIDATION";
+export const ROUTE_STANDARD_MORPHO_LIQUIDATE = "MORPHO_BLUE_STANDARD_LIQUIDATE";
 export const ZONE_SAFE = "SAFE_BELOW_PRE_LLTV";
 export const ZONE_PRELIQ = "PRELIQ_EXCLUSIVE_WINDOW";
 export const ZONE_HARD = "HARD_LLTV_STANDARD_LIQ_ZONE";
@@ -375,6 +378,13 @@ export function evaluatePreLiquidation(rawPos, rawCfg = MORPHO_DEFAULTS, nowMs =
 
   let action = executable ? ACTION_EXECUTE : ACTION_SKIP;
   let level = executable ? "READY" : null;
+  // Wave 58: a position past the full liquidation threshold is never silently dropped; it is tagged for the
+  // standard Morpho Blue `liquidate` path (preLiquidate is not callable there).
+  const standardLiquidationCandidate = staleness === null && zone === ZONE_HARD;
+  if (standardLiquidationCandidate) {
+    action = ACTION_STANDARD_LIQUIDATION;
+    level = "STANDARD_LIQ";
+  }
   // WATCH: a profitable PreLiquidation window will open inside the alert horizon (and it is not open yet).
   if (!executable && staleness === null && pos.optedIn && zone !== ZONE_HARD && profitOpen !== null) {
     if (profitOpen.blocksFromHead > 0n && profitOpen.blocksFromHead <= BigInt(cfg.alertHorizonBlocks)) {
@@ -403,6 +413,8 @@ export function evaluatePreLiquidation(rawPos, rawCfg = MORPHO_DEFAULTS, nowMs =
     optedIn: pos.optedIn,
     firesBeforeStandardHfBreach: firesBeforeStandard,
     standardLiquidatable,
+    standardLiquidationCandidate,
+    routeTo: standardLiquidationCandidate ? ROUTE_STANDARD_MORPHO_LIQUIDATE : null,
     ltvRefWad,
     ltvNowWad,
     healthFactorWad: hfWad,
@@ -450,6 +462,8 @@ export function planPreLiquidation(result, cfg = MORPHO_DEFAULTS) {
     borrower: result.borrower,
     target: result.preLiquidation,
     zone: result.zone,
+    routeTo: result.routeTo ?? null,
+    standardLiquidationCandidate: result.standardLiquidationCandidate === true,
     firesBeforeStandardHfBreach: result.firesBeforeStandardHfBreach,
     minProfitUsdMicro: c.minNetProfitUsdMicro,
     expectedNetUsdMicro: result.executableNetProfitUsdMicro,
@@ -770,7 +784,8 @@ export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readF
     const plans = results.filter((r) => r.level !== null).map((r) => planPreLiquidation(r, cfg.optimizer));
     const ready = results.filter((r) => r.executable).length;
     const watch = results.filter((r) => r.action === ACTION_WATCH).length;
-    return { ...base, status: "OK", results, plans, summary: { ...meta, evaluated: results.length, ready, watch } };
+    const standardLiquidation = results.filter((r) => r.action === ACTION_STANDARD_LIQUIDATION).length;
+    return { ...base, status: "OK", results, plans, summary: { ...meta, evaluated: results.length, ready, watch, standardLiquidation } };
   } catch (e) {
     return { ...base, status: "ERROR", error: e?.code || "SCAN_FAILED", summary: { detail: String(e?.message ?? e).slice(0, 200) } };
   }

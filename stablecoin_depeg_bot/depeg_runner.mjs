@@ -19,6 +19,7 @@ import {
   SCHEMA_VERSION,
   SafetyError,
   USD_MICRO,
+  BPS,
   appendEvent,
   assertDisarmed,
   atomicWriteFileSync,
@@ -463,6 +464,53 @@ export function evaluateDepegWithRedemptionGate(params = {}) {
 
 export { ACTIVE_REDEMPTION_RAILS, VERIFIED_REDEMPTION_RAIL_IDS, loadVerifiedDepegLiveState };
 
+/**
+ * Wave 58: gate inputs for an ATOMIC flash PSM plan, aligned with the scanner's exact hurdle (no double counting):
+ *   - every cost comes from the plan itself: realized gross margin (DEX fee + slippage already inside it), the PSM
+ *     tin/tout and the plan's gas; an atomic single-tx route carries no time value and no counterparty haircut;
+ *   - the minimum net edge equals the scanner's `minNetMarginBps`;
+ *   - only safety facts the scan actually established are passed (a plan exists only when the PSM read live as not
+ *     frozen / not HALTED in that direction with remaining cap); unknowns stay `null` so the gate refuses them.
+ */
+export function atomicPsmGateInputs(plan, inferred, { minNetMarginBps = 0n } = {}) {
+  const flash = typeof plan?.optimalFlashUsdMicro === "bigint" && plan.optimalFlashUsdMicro > 0n ? plan.optimalFlashUsdMicro : null;
+  const parDisc = typeof plan?.depegBp === "bigint" && plan.depegBp > 0n ? plan.depegBp : 0n;
+  const psmFee = typeof plan?.psmFeeBps === "bigint" && plan.psmFeeBps >= 0n ? plan.psmFeeBps : null;
+  const gross = typeof plan?.grossProfitUsdMicro === "bigint" ? plan.grossProfitUsdMicro : null;
+  const gas = typeof plan?.gasCostUsdMicro === "bigint" ? plan.gasCostUsdMicro : null;
+  const atomic = plan?.routeKind === "PSM_DEX_ARB" && flash !== null && psmFee !== null && gross !== null && gas !== null;
+  let gasBps = null;
+  let swapFeeBps = null;
+  if (atomic) {
+    gasBps = (gas * BPS + flash - 1n) / flash; // ceil
+    const grossMarginBps = gross > 0n ? (gross * BPS) / flash : 0n; // floor
+    const implied = parDisc - psmFee - grossMarginBps;
+    swapFeeBps = implied > 0n ? implied : 0n;
+  }
+  const psmLive = atomic && plan.psmCapUsdMicro > 0n;
+  return {
+    asset: inferred.asset,
+    redemptionRail: inferred.rail,
+    isBacked: inferred.backed === true ? true : null,
+    isAlgorithmic: inferred.backed === true ? false : null,
+    railActive: psmLive ? true : null,
+    redemptionPaused: psmLive ? false : null,
+    railFrozen: psmLive ? false : null,
+    redemptionContractVerified: null, // contract identity is not verified by the scan -> gate refuses
+    backingRatioBps: null,
+    redemptionCapacityUsdMicro: typeof plan?.psmCapUsdMicro === "bigint" && plan.psmCapUsdMicro > 0n ? plan.psmCapUsdMicro : null,
+    parDiscountBps: parDisc,
+    gasBps: gasBps ?? 2n,
+    swapFeeBps: swapFeeBps ?? 5n,
+    redemptionFeeBps: psmFee ?? null,
+    timeValueBps: atomic ? 0n : 5n,
+    counterpartyHaircutBps: atomic ? 0n : null,
+    settlementDays: atomic ? 0 : 1,
+    minNetEdgeBps: atomic ? minNetMarginBps : 15n,
+    notionalUsdMicro: flash ?? 50_000n * USD_MICRO,
+  };
+}
+
 function inferRedemptionRailForPlan(item) {
   const stable = String(item?.protocolStable || item?.intermediateToken || item?.pair?.split("/")?.[0] || "")
     .trim()
@@ -545,20 +593,8 @@ export async function runCycle({
   let alerts = 0;
   for (const plan of scan.plans) {
     const inferred = inferRedemptionRailForPlan(plan);
-    const parDisc = typeof plan.depegBp === "bigint" && plan.depegBp > 0n ? plan.depegBp : 0n;
-    const redeemFee = typeof plan.psmFeeBps === "bigint" && plan.psmFeeBps >= 0n ? plan.psmFeeBps : 0n;
     const gated = evaluateDepegWithRedemptionGate({
-      asset: inferred.asset,
-      redemptionRail: inferred.rail,
-      isBacked: inferred.backed,
-      parDiscountBps: parDisc,
-      gasBps: 2n,
-      swapFeeBps: 5n,
-      redemptionFeeBps: redeemFee,
-      timeValueBps: 3n,
-      minNetEdgeBps: 15n,
-      notionalUsdMicro: typeof plan.optimalFlashUsdMicro === "bigint" && plan.optimalFlashUsdMicro > 0n ? plan.optimalFlashUsdMicro : 50_000n * USD_MICRO,
-      redemptionCapacityUsdMicro: typeof plan.psmCapUsdMicro === "bigint" && plan.psmCapUsdMicro > 0n ? plan.psmCapUsdMicro : 1_000_000n * USD_MICRO,
+      ...atomicPsmGateInputs(plan, inferred, { minNetMarginBps: cfg.scanner?.minNetMarginBps ?? 0n }),
       observedMs: evalNowMs,
       nowMs: evalNowMs,
       depegLiveState: liveDepegState,

@@ -890,10 +890,16 @@ def _dr_no_address(value: object) -> bool:
     return value is None or type(value) in (bool, int)
 
 
+_DR_PROVENANCE_FIELDS = frozenset({"provenance", "is_sample", "fixture"})
+# The built-in CLI sample carries no source metadata and allows --now-ms overrides.
+# Its drill outcomes are invariant to that clock and independently identify the sample.
+_DR_BUILTIN_SAMPLE_DRILLS_SHA256 = "71e3c0b5dea3b0f139a9bdf1adc82ed33f5365647b788fa1e720c7f611bfffd5"
+
+
 def _verify_dr_drill_snapshot_pure(snapshot: object) -> bool:
     """Pure-stdlib replica of apex.dr_drill_verifier.verify_dr_drill_snapshot (zero apex.* imports)."""
     try:
-        if not isinstance(snapshot, Mapping) or set(snapshot.keys()) != _DR_SNAPSHOT_FIELDS:
+        if not isinstance(snapshot, Mapping) or set(snapshot) - _DR_PROVENANCE_FIELDS != _DR_SNAPSHOT_FIELDS:
             return False
         payload = dict(snapshot)
         claimed = payload.pop("content_sha256")
@@ -960,9 +966,16 @@ def _evaluate_dr_drill_file(
     snap_now = data.get("now_ms")
     if type(snap_now) is not int or snap_now < 0 or snap_now > _MAX_TIMESTAMP_MS:
         return False, "state/dr_drill.json has invalid now_ms", summary
-    if snap_now == DR_DRILL_SAMPLE_NOW_MS:
+    provenance = data.get("provenance")
+    if (
+        snap_now == DR_DRILL_SAMPLE_NOW_MS
+        or hashlib.sha256(_canonical_json(data["drills"])).hexdigest() == _DR_BUILTIN_SAMPLE_DRILLS_SHA256
+        or ("provenance" in data and provenance != "live")
+        or ("is_sample" in data and data["is_sample"] is not False)
+        or ("fixture" in data and data["fixture"] is not False)
+    ):
         summary["is_sample"] = True
-        return False, "state/dr_drill.json is an offline sample snapshot (now_ms == SAMPLE_NOW_MS); run live DR drills", summary
+        return False, "state/dr_drill.json has sample or unverified fixture provenance; run live DR drills", summary
     if snap_now > now_ms + DEFAULT_FUTURE_TOLERANCE_MS:
         return False, "state/dr_drill.json timestamp is in the future", summary
     age_ms = max(0, now_ms - snap_now)

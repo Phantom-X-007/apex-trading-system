@@ -2,8 +2,9 @@
  * APEX Wave 20-B — HyperCore-to-HyperEVM Lead-Lag & Cross-Pool Backrun Dislocation Scanner (Pure BigInt).
  *
  * Compares HyperCore L1 BBO mid (`(bid + ask) / 2`), BBO touch (`bid`/`ask`), `markPx`, `oraclePx`, and `spotPx`
- * against HyperEVM DEX pools (`HyperSwap`, `PRJX`, `KittenSwap`, `WOOFi`, `Laminar`) across the canonical
- * 6-pair universe (`WHYPE/USDC`, `UBTC/USDC`, `UETH/USDC`, `HYPE/USDT0`, `kHYPE/WHYPE`, `PURR/USDC`):
+ * against HyperEVM DEX pools (`HyperSwap`, `PRJX`, `KittenSwap`, `Nest`, `WOOFi`) across the canonical
+ * core universe (`WHYPE/USDC`, `UBTC/USDC`, `UETH/USDC`, `HYPE/USDT0`, `kHYPE/WHYPE`, `PURR/USDC`) plus the
+ * Core-cross pairs `WHYPE/UETH` and `WHYPE/UBTC` (pool registry aligned with `mev_bot/hyperevm_common.mjs`):
  *
  *   Track 1 — Zero-Capital Cross-Pool Lag Arb (Atomic HyperEVM Flash-Swap):
  *     Detects when Pool A on HyperEVM has already repriced toward HyperCore BBO while Pool B lags behind.
@@ -128,11 +129,45 @@ export const DEFAULT_CORE_ASSETS = Object.freeze([
     szDecimals: 0,
     baseSzDecimals: 0,
   },
+  // Cross pairs priced from two HyperCore BBOs (base USD / quote USD); no direct HyperCore market exists.
+  {
+    assetId: "WHYPE/UETH",
+    pair: "WHYPE/UETH",
+    perpIdx: null,
+    spotIdx: null,
+    bboAssetIdx: null,
+    isCoreCrossPair: true,
+    baseAssetId: "WHYPE/USDC",
+    quoteAssetId: "UETH/USDC",
+  },
+  {
+    assetId: "WHYPE/UBTC",
+    pair: "WHYPE/UBTC",
+    perpIdx: null,
+    spotIdx: null,
+    bboAssetIdx: null,
+    isCoreCrossPair: true,
+    baseAssetId: "WHYPE/USDC",
+    quoteAssetId: "UBTC/USDC",
+  },
 ]);
 
-/** Canonical HyperEVM DEX pools spanning HyperSwap, PRJX, KittenSwap, WOOFi, and Laminar across all 6 pairs. */
+/**
+ * Canonical HyperEVM DEX pools. Every address, DEX, pool kind, fee tier, pair and token0 orientation is aligned with
+ * the chain-verified `mev_bot/hyperevm_common.mjs` POOLS registry (factory round-trip, token0/token1, fee).
+ *
+ * Wave 58 corrections (the previous catalog mislabelled 7 pools):
+ *   - `0xe712...` HyperSwap WHYPE/USDC is the 30 bp (fee 3000) pool, not 5 bp.
+ *   - `0x10e8...` is the Nest (Algebra, dynamic fee) UBTC/USDC pool, not a PRJX V3 5 bp pool.
+ *   - `0x719d...` is HyperSwap WHYPE/UETH and `0xaf80...` is ProjectX V3 WHYPE/UETH (neither is UETH/USDC; no
+ *     Laminar V2 pool exists at `0xaf80...`).
+ *   - kHYPE/WHYPE pools have WHYPE (`0x5555...`) as token0 (`0x5555... < 0xfd73...`), so `baseIsToken0 = false`;
+ *     `0xa83d...` is the Nest Algebra pool, not KittenSwap.
+ *   - `0x0d6e...` (ProjectX V3) and `0x3a36...` (HyperSwap V3) are WHYPE/UBTC pools, not PURR/USDC.
+ * Unpinned V3 fee tiers default to the conservative 30 bp tier (an under-stated fee would fabricate edge).
+ */
 export const DEFAULT_HYPEREVM_POOLS = Object.freeze([
-  // WHYPE/USDC (PRJX V3 5bp, HyperSwap V3 5bp, KittenSwap Algebra, WOOFi PMM)
+  // WHYPE/USDC (PRJX V3 5bp, HyperSwap V3 30bp, KittenSwap Algebra custom pool, WOOFi PMM)
   {
     poolId: "prjx_WHYPE_USDC_5bp",
     pair: "WHYPE/USDC",
@@ -148,7 +183,7 @@ export const DEFAULT_HYPEREVM_POOLS = Object.freeze([
     flashNotionalUsdMicro: 25_000n * USD_MICRO,
   },
   {
-    poolId: "hyperswap_WHYPE_USDC_5bp",
+    poolId: "hyperswap_WHYPE_USDC_30bp",
     pair: "WHYPE/USDC",
     dex: "HyperSwap",
     poolKind: "v3",
@@ -158,7 +193,7 @@ export const DEFAULT_HYPEREVM_POOLS = Object.freeze([
     baseDecimals: 18,
     quoteDecimals: 6,
     baseIsToken0: true,
-    feeBp: 5n,
+    feeBp: 30n, // fee 3000 (hyperevm_common.mjs pin)
     flashNotionalUsdMicro: 20_000n * USD_MICRO,
   },
   {
@@ -190,20 +225,20 @@ export const DEFAULT_HYPEREVM_POOLS = Object.freeze([
     feeBp: 3n,
     flashNotionalUsdMicro: 15_000n * USD_MICRO,
   },
-  // UBTC/USDC (PRJX, HyperSwap, WOOFi)
+  // UBTC/USDC (Nest Algebra dynamic fee, WOOFi PMM). UBTC 0x9fdb... < USDC 0xb883... -> UBTC is token0.
   {
-    poolId: "prjx_UBTC_USDC_5bp",
+    poolId: "nest_UBTC_USDC_alg",
     pair: "UBTC/USDC",
-    dex: "PRJX",
-    poolKind: "v3",
+    dex: "Nest",
+    poolKind: "algebra",
     address: "0x10e8c38bf10f80316603011444d9a1ddc45781f5",
     baseToken: HYPEREVM_TOKENS.UBTC.address,
     quoteToken: HYPEREVM_TOKENS.USDC.address,
     baseDecimals: 8,
     quoteDecimals: 6,
     baseIsToken0: true,
-    feeBp: 5n,
-    flashNotionalUsdMicro: 25_000n * USD_MICRO,
+    feeBp: 16n, // dynamic ~16 bp; globalState() fee overrides when readable
+    flashNotionalUsdMicro: 10_000n * USD_MICRO,
   },
   {
     poolId: "woofi_UBTC_USDC_pmm",
@@ -220,36 +255,36 @@ export const DEFAULT_HYPEREVM_POOLS = Object.freeze([
     feeBp: 3n,
     flashNotionalUsdMicro: 20_000n * USD_MICRO,
   },
-  // UETH/USDC (HyperSwap V3, Laminar V2)
+  // WHYPE/UETH (HyperSwap V3, ProjectX V3). WHYPE 0x5555... < UETH 0xbe67... -> WHYPE is token0.
   {
-    poolId: "hyperswap_UETH_USDC_5bp",
-    pair: "UETH/USDC",
+    poolId: "hyperswap_WHYPE_UETH_v3",
+    pair: "WHYPE/UETH",
     dex: "HyperSwap",
     poolKind: "v3",
     address: "0x719d7f4388cb0efb6a48f3c3266e443edce6588a",
-    baseToken: HYPEREVM_TOKENS.UETH.address,
-    quoteToken: HYPEREVM_TOKENS.USDC.address,
+    baseToken: HYPEREVM_TOKENS.WHYPE.address,
+    quoteToken: HYPEREVM_TOKENS.UETH.address,
     baseDecimals: 18,
-    quoteDecimals: 6,
+    quoteDecimals: 18,
     baseIsToken0: true,
-    feeBp: 5n,
-    flashNotionalUsdMicro: 15_000n * USD_MICRO,
+    feeBp: 30n,
+    flashNotionalUsdMicro: 5_000n * USD_MICRO,
   },
   {
-    poolId: "laminar_UETH_USDC_v2",
-    pair: "UETH/USDC",
-    dex: "Laminar",
-    poolKind: "v2",
+    poolId: "prjx_WHYPE_UETH_v3",
+    pair: "WHYPE/UETH",
+    dex: "PRJX",
+    poolKind: "v3",
     address: "0xaf80230eb13222db743c21762f65a046bb5f5437",
-    baseToken: HYPEREVM_TOKENS.UETH.address,
-    quoteToken: HYPEREVM_TOKENS.USDC.address,
+    baseToken: HYPEREVM_TOKENS.WHYPE.address,
+    quoteToken: HYPEREVM_TOKENS.UETH.address,
     baseDecimals: 18,
-    quoteDecimals: 6,
+    quoteDecimals: 18,
     baseIsToken0: true,
-    feeBp: 25n,
-    flashNotionalUsdMicro: 10_000n * USD_MICRO,
+    feeBp: 30n,
+    flashNotionalUsdMicro: 5_000n * USD_MICRO,
   },
-  // HYPE/USDT0 (PRJX 5bp, HyperSwap 5bp)
+  // HYPE/USDT0 (PRJX 5bp, HyperSwap 5bp). WHYPE 0x5555... < USDT0 0xb8ce... -> WHYPE is token0.
   {
     poolId: "prjx_HYPE_USDT0_5bp",
     pair: "HYPE/USDT0",
@@ -278,7 +313,7 @@ export const DEFAULT_HYPEREVM_POOLS = Object.freeze([
     feeBp: 5n,
     flashNotionalUsdMicro: 15_000n * USD_MICRO,
   },
-  // kHYPE/WHYPE (PRJX 1bp, KittenSwap Algebra)
+  // kHYPE/WHYPE (PRJX 1bp, Nest Algebra 1bp). WHYPE 0x5555... < kHYPE 0xfd73... -> WHYPE is token0 (base is token1).
   {
     poolId: "prjx_kHYPE_WHYPE_1bp",
     pair: "kHYPE/WHYPE",
@@ -289,49 +324,49 @@ export const DEFAULT_HYPEREVM_POOLS = Object.freeze([
     quoteToken: HYPEREVM_TOKENS.WHYPE.address,
     baseDecimals: 18,
     quoteDecimals: 18,
-    baseIsToken0: true,
+    baseIsToken0: false,
     feeBp: 1n,
     flashNotionalUsdMicro: 12_000n * USD_MICRO,
   },
   {
-    poolId: "kittenswap_kHYPE_WHYPE_alg",
+    poolId: "nest_kHYPE_WHYPE_alg",
     pair: "kHYPE/WHYPE",
-    dex: "KittenSwap",
+    dex: "Nest",
     poolKind: "algebra",
     address: "0xa83d60b1a9ca6dd1d0d2d9275c700114f2f3a8d6",
     baseToken: HYPEREVM_TOKENS.kHYPE.address,
     quoteToken: HYPEREVM_TOKENS.WHYPE.address,
     baseDecimals: 18,
     quoteDecimals: 18,
-    baseIsToken0: true,
+    baseIsToken0: false,
     feeBp: 1n,
     flashNotionalUsdMicro: 12_000n * USD_MICRO,
   },
-  // PURR/USDC (HyperSwap V3, Laminar V2)
+  // WHYPE/UBTC (ProjectX V3, HyperSwap V3). WHYPE 0x5555... < UBTC 0x9fdb... -> WHYPE is token0.
   {
-    poolId: "hyperswap_PURR_USDC_30bp",
-    pair: "PURR/USDC",
-    dex: "HyperSwap",
+    poolId: "prjx_WHYPE_UBTC_v3",
+    pair: "WHYPE/UBTC",
+    dex: "PRJX",
     poolKind: "v3",
     address: "0x0d6ecb912b6ee160e95bc198b618acc1bcb92525",
-    baseToken: HYPEREVM_TOKENS.PURR.address,
-    quoteToken: HYPEREVM_TOKENS.USDC.address,
+    baseToken: HYPEREVM_TOKENS.WHYPE.address,
+    quoteToken: HYPEREVM_TOKENS.UBTC.address,
     baseDecimals: 18,
-    quoteDecimals: 6,
+    quoteDecimals: 8,
     baseIsToken0: true,
     feeBp: 30n,
     flashNotionalUsdMicro: 5_000n * USD_MICRO,
   },
   {
-    poolId: "laminar_PURR_USDC_v2",
-    pair: "PURR/USDC",
-    dex: "Laminar",
-    poolKind: "v2",
+    poolId: "hyperswap_WHYPE_UBTC_v3",
+    pair: "WHYPE/UBTC",
+    dex: "HyperSwap",
+    poolKind: "v3",
     address: "0x3a36b04bcc1d5e2e303981ef643d2668e00b43e7",
-    baseToken: HYPEREVM_TOKENS.PURR.address,
-    quoteToken: HYPEREVM_TOKENS.USDC.address,
+    baseToken: HYPEREVM_TOKENS.WHYPE.address,
+    quoteToken: HYPEREVM_TOKENS.UBTC.address,
     baseDecimals: 18,
-    quoteDecimals: 6,
+    quoteDecimals: 8,
     baseIsToken0: true,
     feeBp: 30n,
     flashNotionalUsdMicro: 5_000n * USD_MICRO,
@@ -686,6 +721,34 @@ function resolveCoreRefForPair(pair, coreAssets, assetSpecsByPair, cfg) {
       oraclePxWad: null,
       spotPxWad: null,
       anchorMidWad: anchor.bboMidWad,
+      marketKind: "spot",
+    };
+  }
+
+  // Cross pair (e.g. WHYPE/UETH): conservative synthetic touch from two HyperCore BBOs.
+  //   bid = baseBid / quoteAsk (floor), ask = baseAsk / quoteBid (ceil), mid = baseMid / quoteMid.
+  if (spec?.isCoreCrossPair) {
+    const base = coreAssets[spec.baseAssetId];
+    const quote = coreAssets[spec.quoteAssetId];
+    const usable = (r) => r && r.bboOk && r.bboBidWad > 0n && r.bboAskWad > r.bboBidWad && r.bboMidWad > 0n;
+    if (!usable(base) || !usable(quote)) {
+      return { ok: false, error: "CROSS_PAIR_CORE_UNAVAILABLE" };
+    }
+    const bidWad = (base.bboBidWad * WAD) / quote.bboAskWad;
+    const askWad = ceilDiv(base.bboAskWad * WAD, quote.bboBidWad);
+    const refMidWad = (base.bboMidWad * WAD) / quote.bboMidWad;
+    if (bidWad <= 0n || askWad <= bidWad || refMidWad <= 0n) {
+      return { ok: false, error: "CROSS_PAIR_CORE_UNAVAILABLE" };
+    }
+    return {
+      ok: true,
+      mode: "CORE_CROSS_BBO",
+      refMidWad,
+      bidWad,
+      askWad,
+      markPxWad: null,
+      oraclePxWad: null,
+      spotPxWad: null,
       marketKind: "spot",
     };
   }

@@ -268,7 +268,8 @@ def test_sui_n16_gas_coin_pool_equivocation_and_one_sui_floor() -> None:
         const tp200 = mod.computeConcurrentPtbThroughput({ poolSizeN: 16, finalityLatencyMs: 200 });
 
         // Pool starts with 16 x 0.5 SUI = 8.00 SUI (>= 1.00 SUI floor)
-        const pool = new mod.SuiGasCoinPoolN16({ env: { SUI_MEV_LIVE_ARMED: "0" } });
+        // Wave 58: synthetic gas-coin ids only in explicit offline fixture mode
+        const pool = new mod.SuiGasCoinPoolN16({ offlineFixture: true, env: { SUI_MEV_LIVE_ARMED: "0" } });
         const r1 = pool.reservePtb({
           ptbId: "ptb_1",
           requiredGasBudgetMist: 50_000_000n,
@@ -298,12 +299,23 @@ def test_sui_n16_gas_coin_pool_equivocation_and_one_sui_floor() -> None:
           env: { SUI_MEV_LIVE_ARMED: "0" },
         });
         // Release ptb_1 -> bumps version of obj_vault_a to 6n -> old version 5n blocked, new version 6n succeeds
-        const rel = pool.releasePtb({ ptbId: "ptb_1", gasSpentMist: 7_500_000n, settled: true, env: { SUI_MEV_LIVE_ARMED: "0" } });
+        // Wave 58: new versions come strictly from the tx effects (never old + 1)
+        const rel = pool.releasePtb({
+          ptbId: "ptb_1",
+          gasSpentMist: 7_500_000n,
+          settled: true,
+          effects: {
+            gasObject: { reference: { objectId: r1.leasedGasCoinId, version: "2", digest: "fx" } },
+            mutated: [{ reference: { objectId: "obj_vault_a", version: "6", digest: "fy" } }],
+          },
+          env: { SUI_MEV_LIVE_ARMED: "0" },
+        });
         const stale = pool.reservePtb({ ptbId: "ptb_5_stale", requiredGasBudgetMist: 50_000_000n, ownedObjects: [["obj_vault_a", 5n]], env: { SUI_MEV_LIVE_ARMED: "0" } });
         const fresh = pool.reservePtb({ ptbId: "ptb_6_fresh", requiredGasBudgetMist: 50_000_000n, ownedObjects: [["obj_vault_a", 6n]], env: { SUI_MEV_LIVE_ARMED: "0" } });
 
         // 1.00 SUI floor guard: pool with 1.02 SUI cannot reserve 0.05 SUI (would dip below 1.00 SUI floor)
         const tightPool = new mod.SuiGasCoinPoolN16({
+          offlineFixture: true,
           coinCount: 2,
           balancePerCoinMist: 510_000_000n, // 1.02 SUI total
           minCoinBalanceMist: 10_000_000n,
@@ -315,7 +327,7 @@ def test_sui_n16_gas_coin_pool_equivocation_and_one_sui_floor() -> None:
         // Cannot construct pool with minPoolReserveMist < 1.00 SUI
         let floorOverrideBlocked = false;
         try {
-          new mod.SuiGasCoinPoolN16({ minPoolReserveMist: 500_000_000n, env: { SUI_MEV_LIVE_ARMED: "0" } });
+          new mod.SuiGasCoinPoolN16({ offlineFixture: true, minPoolReserveMist: 500_000_000n, env: { SUI_MEV_LIVE_ARMED: "0" } });
         } catch (e) {
           floorOverrideBlocked = e.code === "INVALID_MIST";
         }

@@ -24,13 +24,15 @@
  *     verified endpoint, and reconciliation of an unresolved record on chain (receipt or nonce) before any other send
  *
  * State (separate from the v2.5 soak): state/paper/mev_bot_v3/ (breaker_state.json, HALT, v3_pending_tx.json,
- * v3_events.jsonl, v3_keeper_status.json). The v2.5 kill switch state/paper/mev_bot/HALT stops v3 too.
+ * v3_events.jsonl, v3_keeper_status.json + keeper_status.json with the live HYPE gas balance). mev_bot/HALT and the fleet's
+ * GLOBAL_HALT stop v3; armed, an active armed v2.5 refuses every send and a signer lock admits one signer per key.
  *
  * Usage:
  *   node mev_bot/v3/v3_fast_keeper.mjs --once
  *   node mev_bot/v3/v3_fast_keeper.mjs                # WS newHeads (APEX_HYPEREVM_WS_URL), heartbeat poll fallback
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -38,7 +40,7 @@ import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 import { assertLaunchLockIntact } from "../verify_launch_lock.mjs";
 import {
-  CHAIN_ID, ROOT, KIT_DIR, TOKENS, makeRpc, makeFailoverRpc, rpcUrlsFromEnv, loadArtifact, fetchHlMids, redactUrl, errText, sanitizeLogText,
+  CHAIN_ID, ROOT, KIT_DIR, TOKENS, POOLS, IFACE, ethCall, decodeResult, makeRpc, makeFailoverRpc, rpcUrlsFromEnv, loadArtifact, fetchHlMids, redactUrl, errText, sanitizeLogText,
   createCoalescedRunner, sleep,
 } from "../hyperevm_common.mjs";
 import {
@@ -50,10 +52,13 @@ import {
   V3_KIT_VERSION, armedUrlProblem, makeFastProvider, makeFastRpc, makeHeaderRpc, makeCountingRpc, makeMicroBatchRpc, createHeadTracker,
   createSnapshotRefresher, createFastBroadcastProvider, createNonceCache, createTxJournal, subscribeNewHeads, receiptAny,
 } from "./v3_fast_rpc.mjs";
-import { createLocalSizer, loadNapiSizer, verificationSizes } from "./v3_local_sizer.mjs";
+import { createLocalSizer, loadNapiSizer, verificationSizes, mapBounded, aaveFullCloseCover, debtUpperFromCover } from "./v3_local_sizer.mjs";
 
 export const V3_STATE_DIR = path.join(ROOT, "state", "paper", "mev_bot_v3");
 export const GLOBAL_HALT_FILE = path.join(ROOT, "state", "paper", "mev_bot", "HALT");   // the v2.5 kill switch stops v3 too
+export const DEFAULT_EXTRA_HALT_FILES = Object.freeze([GLOBAL_HALT_FILE, path.join(ROOT, "state", "paper", "GLOBAL_HALT")]);  // + fleet /halt all
+export const SIGNER_LOCK_DIR = path.join(ROOT, "state", "paper");
+export const DEFAULT_GAS_FLOOR_WEI = 500_000_000_000_000_000n;                          // 0.5 HYPE, the fleet supervisor's floor
 export const V25_STATUS_FILE = path.join(ROOT, "state", "paper", "mev_bot", "keeper_status.json");
 export const V25_FELIX_STATUS_FILE = path.join(ROOT, "state", "paper", "mev_bot", "felix_keeper_status.json");
 export const V25_ACTIVE_WINDOW_MS = 5 * 60_000;
@@ -80,6 +85,8 @@ export function loadV3Config(env = process.env) {
   };
   const points = String(env.APEX_V3_VERIFY_POINTS || "1,0.5").split(",").map((x) => Number(x.trim())).filter((x) => Number.isFinite(x) && x > 0 && x <= 1);
   if (!points.length || points.length > 4) throw new Error("config APEX_V3_VERIFY_POINTS must list 1-4 fractions in (0, 1]");
+  const floorRaw = String(env.APEX_V3_GAS_FLOOR_WEI ?? "").trim();
+  if (floorRaw && !/^\d{1,30}$/.test(floorRaw)) throw new Error("config APEX_V3_GAS_FLOOR_WEI must be an integer wei amount");
   return {
     v3Armed: env.APEX_MEV_V3_LIVE_ARMED === "1",
     maxHeadServeMs: num("APEX_V3_MAX_HEAD_SERVE_MS", 2_000, { min: 200, max: 10_000 }),
@@ -96,7 +103,78 @@ export function loadV3Config(env = process.env) {
     mirrorMaxAgeMs: num("APEX_V3_MIRROR_MAX_AGE_MS", 1_000, { min: 100, max: 60_000 }),
     reconcileEveryMs: num("APEX_V3_RECONCILE_MS", 2_000, { min: 250, max: 60_000 }),
     heartbeatMs: num("APEX_V3_HEARTBEAT_MS", 3_000, { min: 250, max: 60_000 }),
+    wsSilentTimeoutMs: num("APEX_V3_WS_SILENT_TIMEOUT_MS", 15_000, { min: 0, max: 300_000 }),
+    planConcurrency: num("APEX_V3_PLAN_CONCURRENCY", 4, { min: 1, max: 16 }),
+    gasRefreshMs: num("APEX_V3_GAS_REFRESH_MS", 5_000, { min: 1_000, max: 300_000 }),
+    gasMaxAgeMs: num("APEX_V3_GAS_MAX_AGE_MS", 30_000, { min: 2_000, max: 600_000 }),
+    gasFloorWei: floorRaw ? BigInt(floorRaw) : DEFAULT_GAS_FLOOR_WEI,
+    // unset keeps the sealed APEX_MIN_PROFIT_USD (0.5); an explicit value is an owner risk-limit decision
+    minProfitUsd: env.APEX_V3_MIN_PROFIT_USD ? num("APEX_V3_MIN_PROFIT_USD", 0.5, { min: 0.01, max: 1_000_000 }) : null,
+    extraTokens: parseExtraList(env.APEX_V3_EXTRA_TOKENS, "APEX_V3_EXTRA_TOKENS", (t, i, all) => !extraTokenProblem(t, TOKENS, all.slice(0, i))),
+    extraPools: parseExtraList(env.APEX_V3_EXTRA_POOLS, "APEX_V3_EXTRA_POOLS", (p) =>
+      /^[A-Za-z0-9_]{1,48}$/.test(p.label) && /^[a-z0-9_]{1,24}$/.test(p.dex) && isChecksumHexAddr(p.address)),
   };
+}
+
+/** A JSON array of owner-verified entries (no address is built in); one bad entry refuses the whole list. */
+function parseExtraList(raw, key, valid) {
+  if (!String(raw ?? "").trim()) return [];
+  let list = null;
+  try { list = JSON.parse(raw); } catch { /* refused below */ }
+  if (!Array.isArray(list) || list.length > 32 || !list.every((x, i) => x && typeof x === "object" && !Array.isArray(x) && valid(x, i, list))) throw new Error(`config ${key} must be a JSON array of valid entries`);
+  return list;
+}
+
+/** Owner-verified extra tokens (beHYPE, wstHYPE, USDe, feUSD, ...) join this process's token table, never replacing a sealed
+ * entry; without hlCoin or usdPeg 1 a token has no price (3-hop intermediate only). Extra pools still pass inspectPool. */
+export function registerExtraTokens(list, tokens = TOKENS) {
+  const added = [];
+  for (const t of list || []) {
+    const had = tokens[t?.sym];
+    if (had?.v3Extra && had.address === t.address && had.decimals === t.decimals) continue;   // the same entry, registered before
+    const why = extraTokenProblem(t, tokens);
+    if (why) throw new Error(`extra token ${String(t?.sym).slice(0, 16)} refused: ${why}`);
+    tokens[t.sym] = { address: t.address, decimals: t.decimals, hlCoin: t.hlCoin ?? null, ...(t.usdPeg === 1 ? { usdPeg: 1 } : {}), v3Extra: true };
+    added.push(t.sym);
+  }
+  return added;
+}
+
+/** A strict EIP-55 checksummed, non-zero 0x address (no all-lowercase, no ICAP). */
+export function isChecksumHexAddr(a) {
+  try {
+    return typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a) && a !== ethers.ZeroAddress && ethers.getAddress(a) === a;
+  } catch {
+    return false;
+  }
+}
+
+/** Why an extra token entry is refused (null: accepted): shape, decimals 1-18, and no symbol (any case) or address clash. */
+export function extraTokenProblem(t, tokens = TOKENS, earlier = []) {
+  if (!/^[A-Za-z][A-Za-z0-9]{0,15}$/.test(String(t?.sym ?? ""))) return "BAD_SYMBOL";
+  if (!isChecksumHexAddr(t.address)) return "ADDRESS_NOT_EIP55_NONZERO";
+  if (!Number.isSafeInteger(t.decimals) || t.decimals < 1 || t.decimals > 18) return "DECIMALS_NOT_1_TO_18";
+  if (!(t.usdPeg == null || t.usdPeg === 1) || !(t.hlCoin == null || /^[A-Z0-9]{1,12}$/.test(t.hlCoin))) return "BAD_PRICE_SOURCE";
+  const taken = [...Object.entries(tokens).map(([sym, x]) => ({ sym, address: x.address })), ...earlier];
+  if (taken.some((x) => lc(x.sym) === lc(t.sym))) return "SYMBOL_COLLISION";
+  if (taken.some((x) => lc(x.address) === lc(t.address))) return "ADDRESS_COLLISION";
+  return null;
+}
+
+/** ERC20.decimals() of every extra token, read on chain in one batch: throws unless each equals its configured decimals. */
+export async function verifyExtraTokenDecimals(rpc, list) {
+  if (!list?.length) return [];
+  let res;
+  try {
+    res = await rpc.batch(list.map((t) => ethCall(t.address, IFACE.erc20, "decimals")));
+  } catch (err) {
+    throw new Error(`extra token decimals() unreadable (${errText(err, 80)}): refusing to start`);
+  }
+  list.forEach((t, i) => {
+    const d = decodeResult(IFACE.erc20, "decimals", res?.[i])?.[0];
+    if (d == null || Number(d) !== t.decimals) throw new Error(`extra token ${t.sym}: on-chain decimals() ${d == null ? "unreadable" : Number(d)} != configured ${t.decimals}: refusing to start`);
+  });
+  return list.map((t) => t.sym);
 }
 
 /**
@@ -113,16 +191,20 @@ export function effectiveArmedEnv(env = process.env) {
  * Running both armed doubles daily-gas / revert budgets and races nonces. Returns null when safe, or a refusal string.
  */
 export function v25ArmedConflict({ statusFile = V25_STATUS_FILE, armedMode = "LIVE_ARMED_ATOMIC", maxAgeMs = V25_ACTIVE_WINDOW_MS, now = () => Date.now() } = {}) {
-  if (!statusFile || !fs.existsSync(statusFile)) return null;
+  if (!statusFile) return null;
   let doc;
   let st;
   try {
     st = fs.statSync(statusFile);
     doc = JSON.parse(fs.readFileSync(statusFile, "utf8"));
-  } catch {
-    return `v2.5 status file unreadable/corrupt (${path.basename(statusFile)}): stop v2.5 and inspect state/paper/mev_bot before arming v3`;
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;          // no v2.5 status at all; any other error fails closed
+    return `v2.5 status file unreadable/corrupt (${path.basename(statusFile)}, ${err?.code || "invalid JSON"}): stop v2.5 and inspect state/paper/mev_bot before arming v3`;
   }
-  const mode = String(doc?.mode || "");
+  if (!doc || typeof doc !== "object" || Array.isArray(doc) || typeof doc.mode !== "string" || !doc.mode) {
+    return `v2.5 status file unreadable/corrupt (${path.basename(statusFile)}, no mode): stop v2.5 and inspect state/paper/mev_bot before arming v3`;
+  }
+  const mode = doc.mode;
   if (mode !== armedMode && !mode.startsWith("LIVE_ARMED")) return null;
   const ts = Date.parse(String(doc?.asOfUtc || ""));
   const refMs = Number.isFinite(ts) ? ts : st.mtimeMs;
@@ -160,6 +242,118 @@ export function v3ArmPreflight({ env = process.env, urls = [], wsUrl = "", v25St
   }
   const notice = legacy && !v3Armed ? "APEX_MEV_LIVE_ARMED=1 without APEX_MEV_V3_LIVE_ARMED=1: v3 stays DRY_RUN (both flags arm v3)" : null;
   return { armed, v3Armed, legacy, ok: problems.length === 0, problems, notice };
+}
+
+// One signer per (chain, key), operator gas telemetry, stuck-nonce replacement
+export const signerLockPath = (chainId, address, dir = SIGNER_LOCK_DIR) => path.join(dir, `.signer_lock_${chainId}_${lc(address)}.lock`);
+const pidAlive = (pid) => { try { return process.kill(pid, 0); } catch (err) { return err?.code === "EPERM"; } };   // EPERM: alive
+const readLock = (file) => { try { const p = JSON.parse(fs.readFileSync(file, "utf-8"))?.pid; return Number.isSafeInteger(p) && p > 0 ? p : null; } catch { return null; } };
+
+/** The exclusive lock of (chainId, address), hard-linked into place (atomic). A live or unreadable holder refuses; a dead
+ * holder's lock is moved aside atomically and discarded only if it is still that holder's (else it is put back). */
+export function acquireSignerLock({ chainId = CHAIN_ID, address, dir = SIGNER_LOCK_DIR, pid = process.pid, isAlive = pidAlive, now = () => Date.now() }) {
+  const file = signerLockPath(chainId, address, dir);
+  const release = () => readLock(file) === pid && fs.rmSync(file, { force: true });
+  const refuse = (reason) => ({ ok: false, file, reason });
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const tmp = `${file}.${pid}.tmp`;
+      let code = null;
+      try {
+        fs.writeFileSync(tmp, JSON.stringify({ pid, chainId, address: lc(address), acquiredAtUtc: new Date(now()).toISOString() }));
+        fs.linkSync(tmp, file);
+      } catch (e) {
+        code = e?.code || "ERROR";
+      } finally {
+        fs.rmSync(tmp, { force: true });
+      }
+      const holder = code === "EEXIST" ? readLock(file) : null;
+      if (!code || holder === pid) return { ok: true, file, release };
+      if (code !== "EEXIST") return refuse(`SIGNER_LOCK_UNAVAILABLE (${code})`);
+      if (holder == null) return refuse("SIGNER_LOCK_CORRUPT: delete it once no keeper signs with this key");
+      if (isAlive(holder)) return refuse(`SIGNER_LOCK_HELD: pid ${holder} already signs for this key on chain ${chainId}`);
+      if (!reapStaleLock(file, holder, pid, isAlive)) return refuse("SIGNER_LOCK_RACE: another keeper is reclaiming this lock");
+    }
+  } catch (err) {
+    return refuse(`SIGNER_LOCK_UNAVAILABLE (${err?.code || "ERROR"})`);
+  }
+  return refuse("SIGNER_LOCK_RACE: another keeper is taking this lock");
+}
+
+/** Remove a dead holder's lock under the exclusive reaper lock `<lock>.reap` (wx), only while it is still that holder's. */
+function reapStaleLock(file, holder, pid, isAlive) {
+  const reap = `${file}.reap`;
+  const take = () => {
+    try {
+      fs.writeFileSync(reap, JSON.stringify({ pid }), { flag: "wx" });
+      return true;
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e;
+      return false;
+    }
+  };
+  if (!take()) {
+    const rp = readLock(reap);
+    if (rp == null || (rp !== pid && isAlive(rp))) return false;   // a live (or still-writing) reaper: back off
+    fs.rmSync(reap, { force: true });                               // a dead reaper's leftover
+    if (!take()) return false;
+  }
+  try {
+    if (readLock(file) === holder) fs.rmSync(file, { force: true });  // never a lock a live contender took meanwhile
+    return true;
+  } finally {
+    fs.rmSync(reap, { force: true });
+  }
+}
+
+/** The operator's HYPE balance (read off the scan path) for the fleet supervisor's gas-floor watchdog; its key
+ * gas_balance_base_units is set only while fresh (stale = no reading: the supervisor fails closed when armed). */
+export function createGasTelemetry({ rpc, address = null, floorWei = DEFAULT_GAS_FLOOR_WEI, maxAgeMs = 30_000, now = () => Date.now() }) {
+  const s = { address: address ? lc(address) : null, balance: null, at: null, error: null };
+  let inflight = null;                                    // single flight: a slow read never lands after a fresher one
+  const read = async () => {
+    if (!s.address || !rpc) return false;
+    const v = await Promise.resolve().then(() => rpc.call("eth_getBalance", [s.address, "latest"])).catch((err) => ({ err }));   // never rejects
+    if (typeof v === "string" && HEX_QTY.test(v)) return Boolean(Object.assign(s, { balance: BigInt(v), at: now(), error: null }));
+    s.error = v?.err ? errText(v.err?.message || v.err, 80) : "BALANCE_MALFORMED";
+    return false;
+  };
+  return {
+    setAddress: (a) => (s.address = a ? lc(a) : null),
+    refresh() {
+      if (!inflight) inflight = read().finally(() => (inflight = null));
+      return inflight;
+    },
+    fields() {
+      const fresh = s.balance != null && now() - s.at <= maxAgeMs;
+      // the supervisor's balance keys exist ONLY while fresh: absent = MISSING (fail closed armed, not a false breach)
+      const bal = fresh ? s.balance.toString() : undefined;
+      return { gasAsset: "HYPE", operatorAddress: s.address, operatorBalanceWei: bal, gas_balance_base_units: bal, lastOperatorBalanceWei: s.balance?.toString() ?? null,
+        gasObservedAtMs: s.at, gasFloorWei: floorWei.toString(), gasFresh: fresh, gasFloorBreached: fresh ? s.balance < floorWei : null, gasError: s.error };
+    },
+  };
+}
+
+/** An UNSIGNED 0-value self-transfer replacing a stuck nonce (fees bumped >= bumpBps). Nothing signs or sends it here;
+ * sendAllowed is false unless both arm flags are "1". */
+export function buildCancelNonceTx({ from, nonce, baseFeeWei, stuckMaxFeeWei = 0n, stuckPriorityWei = 0n, minPriorityWei = 1n, bumpBps = 1_250, chainId = CHAIN_ID, env = process.env }) {
+  const fail = (what) => {
+    throw new Error(`buildCancelNonceTx: ${what}`);
+  };
+  if (!isChecksumHexAddr(from)) fail("from must be a checksummed non-zero 0x address");
+  if (!Number.isSafeInteger(nonce) || nonce < 0) fail("nonce must be a non-negative integer");
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) fail("chainId must be a positive integer");
+  if (!Number.isSafeInteger(bumpBps) || bumpBps < 1_250 || bumpBps > 100_000) fail("bumpBps must be an integer in [1250, 100000]");
+  const wei = (x, min, name) => ((typeof x === "bigint" || Number.isSafeInteger(x)) && BigInt(x) >= min ? BigInt(x) : fail(`${name} must be an integer >= ${min}`));
+  const [base, stuckMax, stuckPrio, minPrio] = [wei(baseFeeWei, 0n, "baseFeeWei"), wei(stuckMaxFeeWei, 0n, "stuckMaxFeeWei"), wei(stuckPriorityWei, 0n, "stuckPriorityWei"), wei(minPriorityWei, 1n, "minPriorityWei")];
+  const bump = (x) => (x * (10_000n + BigInt(bumpBps)) + 9_999n) / 10_000n;
+  const max = (x, y) => (x > y ? x : y);
+  const priority = max(bump(stuckPrio), minPrio);
+  return {
+    tx: { type: 2, chainId: BigInt(chainId), to: from, value: 0n, data: "0x", nonce, gasLimit: 21_000n, maxPriorityFeePerGas: priority, maxFeePerGas: max(base * 2n + priority, bump(stuckMax)) },
+    sendAllowed: env.APEX_MEV_V3_LIVE_ARMED === "1" && env.APEX_MEV_LIVE_ARMED === "1",
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -390,6 +584,7 @@ export class FastBreaker extends Breaker {
     this.mirror = null;
     this.extraHaltFiles = [];
     this.journal = null;
+    this.v25Conflict = null;                            // armed: re-checked before EVERY send (a restarted v2.5 never dual-signs)
     this.fastStats = { fast: 0, slow: 0, extraBlocked: 0 };
   }
 
@@ -417,6 +612,8 @@ export class FastBreaker extends Breaker {
     }
     const j = this.journal?.blockReason?.();
     if (j) return { ok: false, reason: j };
+    const v25 = this.v25Conflict?.();
+    if (v25) return { ok: false, reason: `V25_ARMED_CONFLICT: ${v25}` };
     return null;
   }
 
@@ -530,6 +727,41 @@ function receiptGasPrice(rc, fallback) {
 
 const jsonSafe = (v, space) => JSON.stringify(v, (k, x) => (typeof x === "bigint" ? x.toString() : x), space);
 
+/** The config the sealed engine reads, with per-stage AsyncLocalStorage scopes (never leaking into a concurrent stage):
+ * scan.floorUsd only RAISES minProfitUsd (a liquidation must beat the best verified arb net) at every GATE read, never at
+ * the sealed planBid's read (it reads maxPrioritySpendUsd, then minProfitUsd, synchronously: that pair gets the base, so
+ * the floor can never cut a bid); planOff stops the sealed HyperLend stage after its health read.
+ * minProfitUsd (APEX_V3_MIN_PROFIT_USD) replaces the base floor. */
+export function scopedConfig(base, scope, minProfitUsd = null) {
+  return new Proxy(base, {
+    get(t, k, r) {
+      const s = scope.getStore();
+      const bidRead = s?.lastKey === "maxPrioritySpendUsd";
+      if (s) s.lastKey = k;
+      if (k === "minProfitUsd") return Math.max(minProfitUsd ?? t.minProfitUsd, bidRead ? -Infinity : s?.scan?.floorUsd ?? -Infinity);
+      if (k === "liqMaxBorrowers" && s?.planOff) return 0;
+      return Reflect.get(t, k, r);
+    },
+  });
+}
+
+/** Full-close variants of a sealed HyperLend plan for a target aaveFullCloseCover() accepts (debt bounded from above). */
+export function fullCloseCalls(calls, target) {
+  const out = [];
+  const seen = new Set();
+  for (const c of calls || []) {
+    const m = /^(100|50)\.0%@(.+)$/.exec(String(c?.label || ""));
+    const a = c?.args?.[0];
+    if (!m || c.fn !== "executeAaveLiquidation" || !a) continue;
+    const key = `${m[2]}|${lc(a.debtAsset)}|${lc(a.collateralAsset)}`;
+    if (seen.has(key) || !seen.add(key)) continue;
+    const debtRaw = debtUpperFromCover(a.debtToCover, m[1] === "100" ? 1_000_000n : 500_000n);
+    const cover = aaveFullCloseCover({ debtRaw, hfWad: target?.healthFactor, debtUsd: Number(target?.debtBase ?? NaN) / 1e8 });
+    if (cover != null) out.push({ ...c, label: `FULL@${m[2]}`, args: [{ ...a, debtToCover: cover }] });
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The keeper
 // ---------------------------------------------------------------------------------------------------------------
@@ -539,11 +771,14 @@ const jsonSafe = (v, space) => JSON.stringify(v, (k, x) => (typeof x === "bigint
  * and Morpho stages are the sealed ones (with the header gas context). Every send is the sealed maybeExecute.
  */
 export function createFastKeeper({
-  rpc, headTracker = createHeadTracker(), config, v3 = loadV3Config({}), artifact, signer = null, provider = null, mids = null,
-  stateDir = V3_STATE_DIR, now = () => Date.now(), log = console.log, sizer = createLocalSizer(), extraHaltFiles = [GLOBAL_HALT_FILE],
+  rpc, headTracker = createHeadTracker(), config: baseConfig, v3 = loadV3Config({}), artifact, signer = null, provider = null, mids = null,
+  stateDir = V3_STATE_DIR, now = () => Date.now(), log = console.log, sizer = createLocalSizer(), extraHaltFiles = DEFAULT_EXTRA_HALT_FILES,
   journal = null, indexRpc = null, poolsList, extraOverrides = null, morphoMarkets, borrowerCachePath, morphoCachePath,
   watchImpl = fs.watch, timers = { setInterval, clearInterval, setTimeout, clearTimeout }, mirrorEnabled = true,
+  v25StatusFile = V25_STATUS_FILE, signerLockDir = null, operatorAddress = null, tokenTable = TOKENS,
 }) {
+  const scope = new AsyncLocalStorage();
+  const config = scopedConfig(baseConfig, scope, v3.minProfitUsd);
   const say = (m) => {
     try {
       log(sanitizeLogText(String(m), { hex64: false }));
@@ -572,14 +807,16 @@ export function createFastKeeper({
   assertSameBreakerPolicy(st.breaker, breaker);
   breaker.extraHaltFiles = [...extraHaltFiles];
   breaker.journal = journal;
+  if (config.liveArmed && v25StatusFile) breaker.v25Conflict = () => v25ArmedConflict({ statusFile: v25StatusFile, armedMode: "LIVE_ARMED_ATOMIC", now });
+  const gas = createGasTelemetry({ rpc, address: operatorAddress, floorWei: v3.gasFloorWei, maxAgeMs: v3.gasMaxAgeMs, now });
   const mirror = mirrorEnabled
     ? new BreakerMirror({ stateFile: breaker.stateFile, haltFiles: [breaker.haltFile, ...extraHaltFiles], debounceMs: v3.mirrorDebounceMs, maxAgeMs: v3.mirrorMaxAgeMs, now, watchImpl, timers })
     : null;
   breaker.attachMirror(mirror);
   st.breaker = breaker;
   const eventsLog = path.join(stateDir, "v3_events.jsonl");
-  const statusPath = path.join(stateDir, "v3_keeper_status.json");
-  const v3state = { scans: 0, lastScan: null, pending: null, woofiBusy: false, reconcileBusy: false, bg: [], started: false };
+  const statusPaths = [path.join(stateDir, "v3_keeper_status.json"), path.join(stateDir, "keeper_status.json")];   // the 2nd: fleet supervisor
+  const v3state = { scans: 0, lastScan: null, pending: null, woofiBusy: false, reconcileBusy: false, bg: [], started: false, lock: null };
 
   // ---- costing: keeper_engine chooseBest's row, per verified size ----------------------------------------------
   function planBid(profitUsd, gasLimit, baseAllowanceWei, hype) {
@@ -666,7 +903,7 @@ export function createFastKeeper({
    * Round trip 2: one batch with the executor simulation AND the gas estimate of every verification size of every
    * route. The best EXECUTABLE row across all routes is sent through the sealed maybeExecute.
    */
-  async function scanArbV3(gctx, px) {
+  async function scanArbV3(gctx, px, { defer = false } = {}) {
     const p0 = performance.now();
     const read = await keeper.readPoolPrices(px, gctx?.blockNumber ?? null);
     const p1 = performance.now();
@@ -790,12 +1027,40 @@ export function createFastKeeper({
     const best = rows.filter((r) => r.executable).sort(byNet)[0] || null;
     if (best) {
       countOpportunity(best);
+      if (defer) return { pairSpreads, woofi, sizing, opportunity: view(best), execution: null, deferredRow: best };   // scanOnce ranks, then sends
       return { pairSpreads, woofi, sizing, opportunity: view(best), execution: await keeper.maybeExecute(best, gctx) };
     }
     const priced = [...rows].sort(byNet)[0] || null;
     if (!priced) return { pairSpreads, woofi, sizing, opportunity: null, execution: null, tried: tried.slice(0, 12) };
     countOpportunity(priced);
     return { pairSpreads, woofi, sizing, opportunity: view(priced), execution: notExecutedView(priced) };
+  }
+
+  /** The v3 HyperLend stage: sealed health read (planOff), then every liquidatable borrower planned in parallel (bounded) with its full-close
+   * variants; the best NET executable row of all of them is sent once this scan's arbitrage floor is known. */
+  async function scanLiqV3(gctx, px, scan) {
+    const out = await scope.run({ planOff: true }, () => keeper.scanLiquidations(gctx, px));   // planning runs at the base floor
+    const targets = (out.liquidatable || []).slice(0, config.liqMaxBorrowers).map((l) => st.borrowerHealth.get(l.borrower)).filter(Boolean);
+    if (!targets.length) return out;
+    const plans = await mapBounded(targets, v3.planConcurrency, (t) => keeper.planLiquidation(t).then(async (plan) => {
+      const calls = [...plan.calls, ...fullCloseCalls(plan.calls, t)];
+      return calls.length ? { t, ...(await keeper.chooseBest(calls, gctx, px)) } : { t, status: plan.reason };
+    }).catch((err) => ({ t, status: errText(err, 120) })));
+    const considered = plans.slice(0, 8).map((p) => ({ borrower: p.t.user, status: p.status ?? (p.bestExecutable ? "EXECUTABLE" : p.bestPriced ? "NOT_EXECUTABLE" : "UNPROFITABLE") }));
+    const view = (p, row) => ({ kind: "AAVE_LIQUIDATION", borrower: p.t.user, choice: row.label, fullClose: String(row.label).startsWith("FULL@"), profitUsd: +row.profitUsd.toFixed(4),
+      netUsd: row.netUsd == null ? null : +row.netUsd.toFixed(4), gas: row.gasUnits.toString(), bid: bidView(row), executable: row.executable, notExecutable: row.notExecutable, considered });
+    const top = (k) => plans.filter((p) => p[k]).sort((a, b) => (b[k].netUsd ?? -Infinity) - (a[k].netUsd ?? -Infinity))[0] || null;
+    const win = top("bestExecutable");
+    if (win) {
+      countOpportunity(win.bestExecutable);
+      await scan?.arbSettled;                            // the cross-stage floor is set before the in-flight slot is claimed
+      const execution = await scope.run({ scan }, () => keeper.maybeExecute(win.bestExecutable, null));   // the floor gates the send only
+      return { ...out, opportunity: view(win, win.bestExecutable), execution };
+    }
+    const priced = top("bestPriced");
+    if (!priced) return { ...out, opportunity: { kind: "AAVE_LIQUIDATION", status: "NONE_PROFITABLE", considered } };
+    countOpportunity(priced.bestPriced);
+    return { ...out, opportunity: { ...view(priced, priced.bestPriced), status: "NONE_EXECUTABLE" }, execution: notExecutedView(priced.bestPriced) };
   }
 
   // ---- one scan ------------------------------------------------------------------------------------------------
@@ -819,13 +1084,26 @@ export function createFastKeeper({
         return { ...fallback, error: errText(err, 160), stageError: name };
       }
     };
+    // Cross-stage priority: the arb stage only PRICES; its best verified net is the floor the HyperLend / Morpho stages
+    // must beat to send, and the arb is sent only if neither did (the slot is never first-come-first-served).
+    const scan = { floorUsd: null };
+    scan.arbSettled = stage("arb", () => scanArbV3(gctx, px, { defer: true }), { pairSpreads: [], opportunity: null, execution: null }).then((a) => {
+      if (a.deferredRow?.netUsd != null) scan.floorUsd = a.deferredRow.netUsd;
+      return a;
+    });
+    const scoped = (fn) => scope.run({ scan }, fn);
     const [arb, liq, mo] = await Promise.all([
-      stage("arb", () => scanArbV3(gctx, px), { pairSpreads: [], opportunity: null, execution: null }),
-      st.scans % config.liqEveryN === 0 ? stage("liq", () => keeper.scanLiquidations(gctx, px), emptyLiq) : emptyLiq,
+      scan.arbSettled,
+      st.scans % config.liqEveryN === 0 ? stage("liq", () => scanLiqV3(gctx, px, scan), emptyLiq) : emptyLiq,
       keeper.morpho && st.scans % config.morphoEveryN === 0
-        ? stage("morpho", () => keeper.scanMorpho(gctx, px), { enabled: true, opportunity: null, execution: null })
+        ? scoped(() => stage("morpho", () => keeper.scanMorpho(gctx, px), { enabled: true, opportunity: null, execution: null }))
         : { enabled: false, opportunity: null, execution: null },
     ]);
+    if (arb.deferredRow) {
+      const won = liq.execution?.txHash ? "liq" : mo.execution?.txHash ? "morpho" : null;
+      arb.execution = won ? { status: "SKIP_OUTRANKED", by: won } : await keeper.maybeExecute(arb.deferredRow, gctx);
+      delete arb.deferredRow;
+    }
     const execution = [arb.execution, liq.execution, mo.execution].find((x) => x?.txHash) || arb.execution || liq.execution || mo.execution;
     const gate = st.breaker.canBroadcast();
     const event = {
@@ -866,6 +1144,7 @@ export function createFastKeeper({
       algebraDecaying: (st.algebraFeesView || []).filter((r) => r.regime === ALGEBRA_REGIMES.DECAYING).map((r) => r.pool),
       pendingTx: journal?.blockReason?.() ?? null,
       transport: typeof provider?.stats === "function" ? provider.stats() : null,
+      priority: { arbFloorUsd: scan.floorUsd },
       warnings: st.warnings,
     };
     v3state.lastScan = { at: event.asOfUtc, block: event.blockNumber, latency: event.latency };
@@ -898,14 +1177,17 @@ export function createFastKeeper({
         verifyPoints: v3.verifyPoints, maxHeadServeMs: v3.maxHeadServeMs, midsMaxAgeMs: v3.midsMaxAgeMs, mirrorMaxAgeMs: v3.mirrorMaxAgeMs,
         arbMinUsd: config.arbMinUsd, arbMaxUsd: config.arbMaxUsd, minProfitUsd: config.minProfitUsd, maxDailyGasHype: config.maxDailyGasHype,
       },
+      ...gas.fields(),
     };
-    try {
-      fs.mkdirSync(stateDir, { recursive: true });
-      const tmp = `${statusPath}.tmp`;
-      fs.writeFileSync(tmp, `${redactUrl(sanitizeLogText(jsonSafe(status, 2), { hex64: false }))}\n`, "utf-8");
-      fs.renameSync(tmp, statusPath);
-    } catch {
-      // status is advisory
+    const text = `${redactUrl(sanitizeLogText(jsonSafe(status, 2), { hex64: false }))}\n`;
+    for (const file of statusPaths) {
+      try {
+        fs.mkdirSync(stateDir, { recursive: true });
+        fs.writeFileSync(`${file}.tmp`, text, "utf-8");
+        fs.renameSync(`${file}.tmp`, file);
+      } catch {
+        // status is advisory
+      }
     }
   }
 
@@ -996,6 +1278,7 @@ export function createFastKeeper({
     if (typeof mids?.start === "function") mids.start();
     every(v3.oracleRefreshMs, () => keeper.refreshTokenOracles(midsNow()));
     every(15_000, prefetchWoofi);
+    every(v3.gasRefreshMs, () => gas.refresh());
     if (journal && provider) every(v3.reconcileEveryMs, reconcileIfNeeded);
   }
 
@@ -1005,10 +1288,26 @@ export function createFastKeeper({
     v3state.started = false;
     if (typeof mids?.stop === "function") mids.stop();
     mirror?.stop();
+    releaseLock();
+  }
+
+  function releaseLock() {
+    v3state.lock?.release();
+    v3state.lock = null;
   }
 
   async function init() {
     mirror?.start();
+    try {
+      return await initGated();
+    } catch (err) {
+      mirror?.stop();                                    // a failed init never leaks FSWatcher handles or the signer lock
+      releaseLock();
+      throw err;
+    }
+  }
+
+  async function initGated() {
     if (journal) journal.loadSync();
     if (config.liveArmed) {
       if (!config.treasury) throw new Error("ARMED v3 requires APEX_TREASURY_ADDRESS (cold treasury verification)");
@@ -1020,8 +1319,17 @@ export function createFastKeeper({
       if (lc(config.treasury) === me) throw new Error("APEX_TREASURY_ADDRESS is the operator hot key: the treasury must be a separate cold wallet");
       if (config.executor && lc(config.treasury) === lc(config.executor)) throw new Error("APEX_TREASURY_ADDRESS is the executor itself");
       if (!provider || typeof provider.broadcastTransaction !== "function" || !journal) throw new Error("ARMED v3 requires the fast broadcast provider and the pending-tx journal");
+      const lock = acquireSignerLock({ address: me, dir: signerLockDir ?? (stateDir === V3_STATE_DIR ? SIGNER_LOCK_DIR : stateDir), now });
+      if (!lock.ok) throw new Error(`ARMED v3 refused: ${lock.reason}`);
+      v3state.lock = lock;
+      gas.setAddress(me);
+    }
+    if (v3.extraTokens?.length) {                        // decimals verified on chain BEFORE any extra token is priced
+      await verifyExtraTokenDecimals(rpc, v3.extraTokens);
+      registerExtraTokens(v3.extraTokens, tokenTable);
     }
     const info = await keeper.init();                    // the sealed startup gates
+    await gas.refresh();
     if (journal) v3state.pending = await reconcileJournal();
     return {
       ...info, kitVersion: V3_KIT_VERSION, sizer: sizer.source, mirror: mirror ? "fs.watch" : "off", stateDir, pending: v3state.pending,
@@ -1031,7 +1339,7 @@ export function createFastKeeper({
 
   return {
     init, scanOnce, scanArbV3, costRow, reconcileJournal, prefetchWoofi, startBackground, stopBackground,
-    keeper, state: st, breaker, mirror, journal, headTracker, scanRpc, counted, v3state,
+    keeper, state: st, breaker, mirror, journal, headTracker, scanRpc, counted, v3state, gas, scanLiqV3, config,
   };
 }
 
@@ -1090,6 +1398,7 @@ async function main() {
   const pollMs = pollIdx >= 0 ? Math.max(250, parseInt(args[pollIdx + 1] || "1000", 10) || 1000) : 1000;
 
   const v3 = loadV3Config(env);
+  if (v3.extraTokens.length || v3.extraPools.length) say(`[keeper v3] ${v3.extraTokens.length} extra token(s) (decimals verified on chain at init), ${v3.extraPools.length} extra pool(s)`);
   const RPC_URLS = rpcUrlsFromEnv(env);
   const WS_URL = String(env.APEX_HYPEREVM_WS_URL || "").trim();
   const pre = v3ArmPreflight({ env, urls: RPC_URLS, wsUrl: WS_URL });
@@ -1131,7 +1440,10 @@ async function main() {
   seedCache(path.join(ROOT, "state", "paper", "morpho_keeper", "positions_cache.json"), path.join(V3_STATE_DIR, "morpho_positions_cache.json"));
   const INDEX_RPC_URL = String(env.APEX_HYPEREVM_INDEX_RPC_URL || "").trim();
   const indexRpc = await makeIndexRpc(INDEX_RPC_URL, { verify: (u) => verifiedEndpoints(u, say) });
-  const fk = createFastKeeper({ rpc, headTracker, config, v3, artifact, signer, provider, mids, sizer, journal, indexRpc, log: say });
+  const poolsList = v3.extraPools.length ? [...POOLS, ...v3.extraPools] : undefined;
+  const fk = createFastKeeper({ rpc, headTracker, config, v3, artifact, signer, provider, mids, sizer, journal, indexRpc, poolsList, log: say });
+  process.once("exit", () => fk.stopBackground());       // releases the signer lock
+  for (const sig of ["SIGINT", "SIGTERM"]) process.once(sig, () => process.exit(0));
   const info = await fk.init();
   say(`[keeper v3] ${config.liveArmed ? V3_MODE_ARMED : info.virtual ? V3_MODE_DRY_VIRTUAL : V3_MODE_DRY} executor=${info.executor} pools=${info.pools} breaker=${info.mirror}`);
   if (info.pending?.pending) say(`[keeper v3] ${info.pending.reason}`);
@@ -1153,6 +1465,7 @@ async function main() {
   if (WS_URL) {
     const sub = subscribeNewHeads({
       url: WS_URL,
+      silentTimeoutMs: v3.wsSilentTimeoutMs,
       onHead: (h) => {
         if (headTracker.update(h)) runner.trigger();
       },

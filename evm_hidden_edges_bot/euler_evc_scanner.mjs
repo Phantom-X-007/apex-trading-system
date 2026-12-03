@@ -4,7 +4,8 @@
  * Math spec (mirrors apex/firepit_preliq_evc_engine.py `evaluate_euler_evc_liquidation`, in exact BigInt):
  *   sub-account(owner, id) = owner XOR id for id in 0..255 (one EOA controls 256 virtual accounts; same 19-byte prefix)
  *   HF        = sum_i(collateral_i * liquidationLTV_i) / liability
- *   discount  = min(maxDiscount, maxDiscount * (1 - HF))   for HF < 1, else 0       (reverse-Dutch)
+ *   discount  = min(1 - HF, maxDiscount)   for HF < 1, else 0   (Euler V2 EVK: discountFactor = HF, floored at
+ *               1 - maxLiquidationDiscount; Wave 58 fix of the former maxDiscount * (1 - HF), 6.7x low at a 15 % cap)
  *   cool-off  = chain_time - lastAccountStatusCheck >= coolOffTime     (chain clock vs chain clock; never the PC clock)
  *   seize s for repay r:  s = r / (1 - discount), capped by the collateral's market value
  *   multi-collateral: legs are filled cheapest-unwind first; a leg whose own net (gross - DEX cost - unwind gas)
@@ -42,7 +43,35 @@ export const ABI = Object.freeze({
   maxLiquidationDiscount: defineFn("maxLiquidationDiscount()", [], ["uint16"]),
   coolOffTime: defineFn("liquidationCoolOffTime()", [], ["uint16"]),
   ltvLiquidation: defineFn("LTVLiquidation(address)", ["address"], ["uint16"]),
+  // EVK view: (maxRepay liability assets, maxYield collateral shares) for liquidator/violator/collateral
+  checkLiquidation: defineFn("checkLiquidation(address,address,address)", ["address", "address", "address"], ["uint256", "uint256"]),
 });
+
+/** Exact Euler V2 reverse-Dutch discount in WAD: `min(1 - HF, maxDiscount)` (0 when HF >= 1). Pure BigInt. */
+export function eulerReverseDutchDiscountWad(hfWad, maxDiscountWad) {
+  if (typeof hfWad !== "bigint" || typeof maxDiscountWad !== "bigint" || hfWad < 0n || maxDiscountWad < 0n) {
+    throw new SafetyError("INVALID_INPUT", "hfWad and maxDiscountWad must be non-negative BigInts");
+  }
+  if (hfWad >= WAD) return 0n;
+  const oneMinusHf = WAD - hfWad;
+  return oneMinusHf < maxDiscountWad ? oneMinusHf : maxDiscountWad;
+}
+
+/**
+ * Read-only `checkLiquidation(liquidator, violator, collateral)` on the controller vault (only when an RPC is
+ * present). Returns `{ ok, maxRepay, maxYield }`; `maxRepay === 0n` means the vault itself says "not liquidatable"
+ * (healthy, cool-off still active, or collateral not enabled). Never throws.
+ */
+export async function readEulerCheckLiquidation(rpc, { vault, liquidator, violator, collateral, blockTag = "latest" } = {}) {
+  try {
+    const [res] = await callMany(rpc, [{ target: reqAddress("vault", vault), fn: ABI.checkLiquidation, args: [reqAddress("liquidator", liquidator), reqAddress("violator", violator), reqAddress("collateral", collateral)] }], { blockTag });
+    if (!res?.ok) return { ok: false, reason: "CHECK_LIQUIDATION_REVERTED", maxRepay: null, maxYield: null };
+    const [maxRepay, maxYield] = res.value;
+    return { ok: true, reason: null, maxRepay, maxYield };
+  } catch (err) {
+    return { ok: false, reason: "CHECK_LIQUIDATION_UNAVAILABLE", maxRepay: null, maxYield: null };
+  }
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // EVC virtual sub-accounts
@@ -131,10 +160,7 @@ export function evaluateEulerBatchLiquidation(rawOpp, rawCfg = EULER_DEFAULTS, n
   const adjusted = opp.collaterals.map((c) => (c.rawValueUsdMicro * c.liquidationLtvWad) / WAD);
   const adjTotal = adjusted.reduce((s, v) => s + v, 0n);
   const hfWad = (adjTotal * WAD) / opp.liabilityUsdMicro;
-  const discountWad = hfWad < WAD ? (() => {
-    const d = (opp.maxDiscountWad * (WAD - hfWad)) / WAD;
-    return d > opp.maxDiscountWad ? opp.maxDiscountWad : d;
-  })() : 0n;
+  const discountWad = eulerReverseDutchDiscountWad(hfWad, opp.maxDiscountWad);
 
   const coolOffFuture = opp.lastStatusCheckS > opp.evalClockS;
   const elapsedS = coolOffFuture ? 0n : opp.evalClockS - opp.lastStatusCheckS;
@@ -185,6 +211,18 @@ export function evaluateEulerBatchLiquidation(rawOpp, rawCfg = EULER_DEFAULTS, n
   const liquidatorLiquidity = proceeds - repayTotal - flashFee;
   const postCheck = { pass: legs.length > 0 && liquidatorLiquidity > 0n, accountLiquidityUsdMicro: liquidatorLiquidity, residualLiabilityUsdMicro: liquidatorLiquidity < 0n ? -liquidatorLiquidity : 0n };
 
+  // Optional on-chain `checkLiquidation` evidence per collateral vault (only when an RPC read was performed):
+  // a leg whose vault reports maxRepay == 0 (or whose read failed) can never execute.
+  const onChain = rawOpp?.checkLiquidation && typeof rawOpp.checkLiquidation === "object" ? rawOpp.checkLiquidation : null;
+  let onChainBlock = null;
+  if (onChain) {
+    for (const l of legs) {
+      const ev = onChain[l.collateralVault] ?? onChain[String(l.collateralVault).toLowerCase()];
+      if (!ev || ev.ok !== true || typeof ev.maxRepay !== "bigint") { onChainBlock = "CHECK_LIQUIDATION_UNVERIFIED"; break; }
+      if (ev.maxRepay === 0n) { onChainBlock = "CHECK_LIQUIDATION_NOT_LIQUIDATABLE"; break; }
+    }
+  }
+
   let skipReason = staleness;
   if (skipReason === null) {
     if (opp.collaterals.length === 0 || adjTotal === 0n) skipReason = "ZERO_COLLATERAL_BAD_DEBT";
@@ -195,6 +233,7 @@ export function evaluateEulerBatchLiquidation(rawOpp, rawCfg = EULER_DEFAULTS, n
     else if (!postCheck.pass) skipReason = "POST_CHECK_FAILED_LIQUIDATOR_UNDERWATER";
     else if (net <= 0n) skipReason = "REVERSE_DUTCH_DISCOUNT_BELOW_COSTS";
     else if (net < cfg.minNetProfitUsdMicro) skipReason = "BELOW_MIN_NET_PROFIT_HURDLE";
+    else if (onChainBlock) skipReason = onChainBlock;
   }
   const executable = skipReason === null;
   return {
