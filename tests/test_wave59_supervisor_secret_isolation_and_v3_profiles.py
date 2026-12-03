@@ -12,6 +12,10 @@ entry points. Every bot id, arming key and env name is read from the code that o
   4. The disarmed Atom solver's exit 0 is IDLE_DISARMED (not a crash loop) and the compose healthcheck accepts it.
   5. deploy/Dockerfile `runtime` opens the code with `chmod -R a+rX` before `USER apex`; compose documents the profiles with the master
      switch pinned; the change set is pure Lane B and the sealed launch kit is untouched.
+Review round 1 (PR #500): Telegram bot tokens are withheld by value, every provider RPC credential shape (query / fragment / matrix
+values, JWT, /api-key/<k>, /v2/<short key>) and key / token value shape (base58 or 128-hex keys, Bearer / Basic / sk- / ghp_ / AKIA) is
+scoped, AUTH_HEADER / _AUTH_ names are secret, a mixed-case master flag never arms, an idle bot obeys HALT and GLOBAL_HALT, and
+mev_bot_atom receives only APEX_ATOM_*.
 """
 from __future__ import annotations
 
@@ -79,6 +83,8 @@ const fleet = await import(pathToFileURL(path.join(ROOT, "deploy", "fleet_superv
 const j = (...p) => p.join("");
 const hex = (b) => j("0x", b.repeat(32));
 const tok = (p, c, n = 24) => j(p, c.repeat(n));
+const TG = j("1234567890", ":", "AAH", "x".repeat(32));                                   // a Telegram bot token shape
+const JWT = j("eyJhbGciOiJIUzI1NiJ9", ".", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", ".", "c2lnbmF0dXJlMDEyMzQ1");
 const SECRETS = Object.freeze({
   APEX_OPERATOR_KEY: hex("a1"), APEX_SEARCHER_KEY: hex("a2"), APEX_DEPLOYER_KEY: hex("a3"), APEX_PRIVATE_KEY: hex("a4"),
   APEX_OPERATOR_PRIVATE_KEY_FILE: "/etc/apex/keys/operator.hex", APEX_FELIX_KEEPER_KEY: hex("a5"),
@@ -105,13 +111,35 @@ const SECRETS = Object.freeze({
   HYPERCORE_ARB_WS_URLS: j("wss://", "hc", ":", "pw".repeat(8), "@hyperevm.example.invalid/ws"),
   APEX_TELEGRAM_BOT_TOKEN: j("123456", ":", "A".repeat(30)), TELEGRAM_BOT_TOKEN: j("654321", ":", "B".repeat(30)),
   APEX_TELEGRAM_OWNER_CHAT_ID: "424242",
-  APEX_ALERT_URL: j("https://", "hooks.example.invalid/services/T0/B0/", "X".repeat(24)),
+  // review #1: a Telegram bot token by VALUE, whatever the name (even under keepers_evm's own KEEPER_ prefix)
+  APEX_ALERT_URL: j("https://", "api.telegram.org/bot", TG, "/sendMessage"), TG_BOT: TG, KEEPER_BOT_TOKEN: TG,
+  APEX_HEARTBEAT_URL: j("https://", "hooks.example.invalid/services/T0/B0/", "X".repeat(24)),
   GITHUB_TOKEN: j("gh", "p_", "G".repeat(36)), APEX_NOTE: hex("c1"),
+  // review #3: provider RPC shapes, under names no bot owns (withheld from every bot) ...
+  APEX_SHARED_RPC_Q: j("https://", "rpc.example.invalid/?k=", "0123456789abcdef0123"),          // opaque query value
+  APEX_SHARED_RPC_U: j("https://", "rpc.example.invalid/?uuid=", "ab12"),                        // uuid query key
+  APEX_SHARED_RPC_F: j("https://", "rpc.example.invalid/#api-key=", "abc123"),                    // fragment
+  APEX_SHARED_RPC_M: j("https://", "rpc.example.invalid/v1;api-key=", "secret123456"),            // matrix parameter
+  APEX_SHARED_RPC_J: j("https://", "rpc.example.invalid/", JWT),                                  // JWT path segment
+  APEX_SHARED_RPC_S: j("https://", "solana-mainnet.api.syndica.io/api-key/", "ab12cd34"),         // Syndica short key
+  APEX_SHARED_RPC_A: j("https://", "eth-mainnet.g.alchemy.com/v2/", "abcdEFGH1234ij"),            // 14-char Alchemy key
+  // ... and under their owners' namespaces (still that bot's)
+  SOL_RPC_FALLBACK_URL: j("https://", "solana-mainnet.api.syndica.io/api-key/", "zz98yy76"),
+  KEEPER_BASE_RPC_URLS: j("https://", "base-mainnet.g.alchemy.com/v2/", "mnopQRST5678uv"),
+  // review #4: key / token VALUES under names that look harmless, AUTH-named variables, and a token inside a header blob
+  SOL_HOT_WALLET: "5".repeat(88), APEX_ED25519_HEX: "ab".repeat(64),
+  APEX_UPSTREAM_HEADER: j("Bear", "er ", "abcdefgh12345678"), APEX_LLM_UPSTREAM: j("sk", "-", "A".repeat(24)),
+  APEX_CI_PAT: j("gh", "p_", "B".repeat(30)), APEX_CLOUD_ID: j("AK", "IA", "C".repeat(16)),
+  X_AUTH_HEADER: "opaque", NPM_CONFIG__AUTH: "opaque", APEX_AUTH_MODE: "strict",
+  PGA_EXTRA_HEADERS_JSON: j('{"Authorization":"', "Bear", "er ", "D".repeat(24), '"}'),
 });
 const PUBLIC = Object.freeze({
   NODE_ENV: "production", PGA_CHAINS: "999,1", KEEPER_POLL_MS: "3000", APEX_FLEET_HOST_ID: "tokyo-1",
   HYPERCORE_ARB_RPC_URLS: j("https://", "rpc.hyperliquid.xyz/evm"), JITO_BLOCK_ENGINE_URL: j("https://", "mainnet.block-engine.jito.wtf"),
   APEX_TREASURY_ADDRESS: j("0x", "12".repeat(20)), APEX_EXECUTOR_V3_ADDRESS_1: j("0x", "34".repeat(20)),
+  SOL_JITO_KLEND_LENDING_MARKET_AUTHORITY: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",      // a 44-char pubkey: public
+  APEX_JITO_TX_URL: j("https://", "mainnet.block-engine.jito.wtf/api/v1/transactions"),
+  APEX_HERMES_URL: j("https://", "hermes.pyth.network/v2/updates/price/latest"),
 });
 const cleanEnv = (extra = {}) => {
   const env = {};
@@ -161,19 +189,26 @@ EXPECTED_SECRETS = {
     "mev_bot": HYPEREVM_OPERATOR | {"APEX_HYPEREVM_RPC_URL"},
     "mev_bot_v3": HYPEREVM_OPERATOR | {"APEX_HYPEREVM_RPC_URL"},
     "mev_bot_felix_v3": {"APEX_FELIX_KEEPER_KEY", "APEX_HYPEREVM_RPC_URL"},
-    "mev_bot_atom": {"APEX_ATOM_SOLVER_KEY", "APEX_ATOM_API_KEY", "APEX_PRIVATE_KEY", "APEX_OPERATOR_PRIVATE_KEY_FILE", "APEX_HYPEREVM_RPC_URL"},
+    "mev_bot_atom": {"APEX_ATOM_SOLVER_KEY", "APEX_ATOM_API_KEY", "APEX_HYPEREVM_RPC_URL"},          # review #6: its own keys only
     "sui_mev_bot": {"APEX_SUI_PRIVATE_KEY", "APEX_SUI_PRIVATE_KEY_FILE", "APEX_SUI_RPC_URLS"},
-    "keepers_evm": EVM_SHARED | {"KEEPER_PRIVATE_KEY_FILE", "KEEPER_RELAY_AUTH_KEY_FILE", "KEEPER_ETH_RPC_URLS"},
+    "keepers_evm": EVM_SHARED | {"KEEPER_PRIVATE_KEY_FILE", "KEEPER_RELAY_AUTH_KEY_FILE", "KEEPER_ETH_RPC_URLS", "KEEPER_BASE_RPC_URLS"},
     "evm_hidden_edges_bot": EVM_SHARED | {"HIDDEN_EDGES_PRIVATE_KEY", "HIDDEN_EDGES_RPC_URLS"},
     "univ4_fluid_bot": EVM_SHARED | {"UNIV4_FLUID_PRIVATE_KEY_FILE"},
     "oracle_rebase_bot": EVM_SHARED | {"ORACLE_REBASE_RELAY_AUTH_KEY", "ORACLE_LAG_WS_URL"},
     "stablecoin_depeg_bot": EVM_SHARED | {"STABLE_DEPEG_PRIVATE_KEY_FILE"},
-    "pga_gas_optimizer": {"PGA_RPC_URLS_1", "PGA_WS_URLS_999"},           # its own credentialed endpoints only: no key, no token
+    "pga_gas_optimizer": {"PGA_RPC_URLS_1", "PGA_WS_URLS_999", "PGA_EXTRA_HEADERS_JSON"},  # its own credentialed values only: no secret name
     "hypercore_evm_arb": {"HYPERCORE_ARB_WS_URLS"},
-    "sol_jito_bot": SOL_SHARED | {"SOL_JITO_AUTH_UUID", "SOL_JITO_JUPITER_API_KEY", "SOL_RPC_PRIMARY_URL"},
+    "sol_jito_bot": SOL_SHARED | {"SOL_JITO_AUTH_UUID", "SOL_JITO_JUPITER_API_KEY", "SOL_RPC_PRIMARY_URL", "SOL_RPC_FALLBACK_URL"},
     "meme_jito_bot": SOL_SHARED | {"MEME_JITO_AUTH_UUID", "MEME_JITO_SWAP_API_KEY", "MEME_JITO_RPC_URLS"},
 }
-NEVER = {"APEX_TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "APEX_TELEGRAM_OWNER_CHAT_ID", "APEX_ALERT_URL", "GITHUB_TOKEN", "APEX_NOTE"}
+TELEGRAM_BY_NAME = {"APEX_TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "APEX_TELEGRAM_OWNER_CHAT_ID"}
+TELEGRAM_BY_VALUE = {"APEX_ALERT_URL", "TG_BOT", "KEEPER_BOT_TOKEN"}
+NEVER = TELEGRAM_BY_NAME | TELEGRAM_BY_VALUE | {
+    "APEX_HEARTBEAT_URL", "GITHUB_TOKEN", "APEX_NOTE",
+    "APEX_SHARED_RPC_Q", "APEX_SHARED_RPC_U", "APEX_SHARED_RPC_F", "APEX_SHARED_RPC_M", "APEX_SHARED_RPC_J", "APEX_SHARED_RPC_S",
+    "APEX_SHARED_RPC_A", "SOL_HOT_WALLET", "APEX_ED25519_HEX", "APEX_UPSTREAM_HEADER", "APEX_LLM_UPSTREAM", "APEX_CI_PAT", "APEX_CLOUD_ID",
+    "X_AUTH_HEADER", "NPM_CONFIG__AUTH", "APEX_AUTH_MODE",
+}
 EVM_BOTS = ("keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot", "oracle_rebase_bot", "stablecoin_depeg_bot")
 MEV_FAMILY = ("mev_bot", "mev_bot_v3", "mev_bot_felix_v3", "mev_bot_atom")
 
@@ -184,12 +219,14 @@ for (const spec of [...fleet.FLEET, ...fleet.V3_EXTENDED_FLEET]) {
   const child = fleet.buildChildEnv(host, spec, { fleetLiveArmed: false });
   out.bots[spec.id] = {
     secrets: Object.keys(SECRETS).filter((k) => Object.hasOwn(child, k)).sort(),
+    secret_named: Object.keys(SECRETS).filter((k) => Object.hasOwn(child, k) && fleet.isSecretEnvName(k)).sort(),
     values_intact: Object.keys(SECRETS).filter((k) => Object.hasOwn(child, k)).every((k) => child[k] === SECRETS[k]),
     public_intact: Object.entries(PUBLIC).every(([k, v]) => child[k] === v),
     armed_values: [...new Set(Object.entries(child).filter(([k]) => /ARMED$/i.test(k)).map(([, v]) => v))],
     allowed_secret_patterns: spec.allowedSecretPatterns.length,
   };
 }
+out.legacy_admits_telegram_value = fleet.childEnvAdmits("APEX_ALERT_URL", SECRETS.APEX_ALERT_URL, null);
 const names = (env) => Object.keys(SECRETS).filter((k) => Object.hasOwn(env, k)).sort();
 out.legacy.null_spec = names(fleet.buildChildEnv(host, null));
 out.legacy.unknown_id = names(fleet.buildChildEnv(host, { id: "alpha", liveArmedKey: "ALPHA_LIVE_ARMED", stateDir: "/x/alpha" }));
@@ -210,10 +247,30 @@ out.classify = {
   keypair: v(SECRETS.APEX_SOL_PRIVATE_KEY), address: v(PUBLIC.APEX_TREASURY_ADDRESS), number: v("3000"), empty: v(""),
   mnemonic: v(Array(12).fill("abandon").join(" ")), pem: v(j("-----BEGIN ", "PRIVATE", " KEY-----\nMIIE")),
 };
+// review #1, #3, #4: every new shape is a credential ...
+out.classify_new = Object.fromEntries([
+  ["telegram_url", SECRETS.APEX_ALERT_URL], ["telegram_bare", SECRETS.TG_BOT], ["query_value", SECRETS.APEX_SHARED_RPC_Q],
+  ["uuid_key", SECRETS.APEX_SHARED_RPC_U], ["fragment", SECRETS.APEX_SHARED_RPC_F], ["matrix", SECRETS.APEX_SHARED_RPC_M],
+  ["jwt_path", SECRETS.APEX_SHARED_RPC_J], ["syndica", SECRETS.APEX_SHARED_RPC_S], ["alchemy14", SECRETS.APEX_SHARED_RPC_A],
+  ["fragment_jwt", j("https://", "rpc.example.invalid/#", JWT)], ["query_uuid_value", j("https://", "rpc.example.invalid/?id=", "1234abcd-0000-1111-2222-333344445555")],
+  ["base58_key", SECRETS.SOL_HOT_WALLET], ["hex128", SECRETS.APEX_ED25519_HEX], ["hex128_0x", j("0x", "cd".repeat(64))],
+  ["bearer", SECRETS.APEX_UPSTREAM_HEADER], ["basic", j("Bas", "ic ", "dXNlcjpwYXNzd29yZA==")], ["sk", SECRETS.APEX_LLM_UPSTREAM],
+  ["ghp", SECRETS.APEX_CI_PAT], ["akia", SECRETS.APEX_CLOUD_ID], ["embedded_bearer", SECRETS.PGA_EXTRA_HEADERS_JSON],
+].map(([k, val]) => [k, v(val)]));
+// ... and the public endpoints and shapes the bots use stay public (they keep reaching every bot)
+out.classify_public = Object.fromEntries([
+  ["jito_bundles", "https://mainnet.block-engine.jito.wtf/api/v1/bundles"], ["jito_transactions", PUBLIC.APEX_JITO_TX_URL],
+  ["hermes", PUBLIC.APEX_HERMES_URL], ["lazer_stream", "wss://pyth-lazer.dourolabs.app/v1/stream"], ["jupiter", "https://quote-api.jup.ag/v6"],
+  ["hl_info", "https://api.hyperliquid.xyz/info"], ["avax", "https://api.avax.network/ext/bc/C/rpc"], ["arbitrum", "https://arb1.arbitrum.io/rpc"],
+  ["sol_pubkey", PUBLIC.SOL_JITO_KLEND_LENDING_MARKET_AUTHORITY], ["wsol_mint", "So11111111111111111111111111111111111111112"],
+  ["iso_time", "2026-12-03T10:20:30Z"], ["host_port", "127.0.0.1:8545"], ["short_colon", "1234:abcdef"], ["chain_ids", "999,43114,196,14"],
+].map(([k, val]) => [k, v(val)]));
+out.telegram_regex = { url: fleet.TELEGRAM_BOT_TOKEN_VALUE_RE.test(SECRETS.APEX_ALERT_URL), iso: fleet.TELEGRAM_BOT_TOKEN_VALUE_RE.test("2026-12-03T10:20:30Z") };
 const n = fleet.isSecretEnvName;
 out.names = Object.fromEntries(["APEX_OPERATOR_KEY", "APEX_SOL_KEYPAIR_FILE", "SOL_JITO_AUTH_UUID", "KEEPER_RELAY_AUTH_KEY_FILE", "GITHUB_TOKEN",
   "APEX_TELEGRAM_OWNER_CHAT_ID", "FLASHBOTS_SIGNER", "APEX_TOKEN_USDE_ADDRESS", "FIREPIT_TOKEN_JAR", "SUI_MEV_SIGNER_LOCK_DIR", "PGA_RPC_URLS_1",
-  "SOL_JITO_KLEND_LENDING_MARKET_AUTHORITY", "APEX_V3_EXTRA_TOKENS"].map((k) => [k, n(k)]));
+  "SOL_JITO_KLEND_LENDING_MARKET_AUTHORITY", "APEX_V3_EXTRA_TOKENS", "X_AUTH_HEADER", "NPM_CONFIG__AUTH", "APEX_AUTH_MODE", "AUTH_TOKEN_HEADER",
+  "APEX_UPSTREAM_HEADER", "SOL_HOT_WALLET"].map((k) => [k, n(k)]));
 console.log(JSON.stringify(out));
 """
 
@@ -239,15 +296,16 @@ def test_build_child_env_hands_each_bot_only_its_own_secrets(tmp_path: Path) -> 
     for bot_id in MEV_FAMILY:                                                             # HyperEVM: never Flashbots or the five EVM bots' keys
         assert not {k for k in bots[bot_id]["secrets"] if k.startswith(("FLASHBOTS_", "APEX_EVM_", "KEEPER_"))}, bot_id
     assert "APEX_OPERATOR_KEY" not in bots["mev_bot_felix_v3"]["secrets"] and "APEX_FELIX_KEEPER_KEY" not in bots["mev_bot"]["secrets"]
-    assert "APEX_OPERATOR_KEY" not in bots["mev_bot_atom"]["secrets"]
+    assert not {"APEX_OPERATOR_KEY", "APEX_PRIVATE_KEY", "APEX_OPERATOR_PRIVATE_KEY_FILE"} & set(bots["mev_bot_atom"]["secrets"])   # review #6
+    assert "KEEPER_BOT_TOKEN" not in bots["keepers_evm"]["secrets"]                      # review #1: a Telegram token even under its own prefix
     for bot_id in ("pga_gas_optimizer", "hypercore_evm_arb"):                             # read-only scanners: zero secret-named variables
-        assert bots[bot_id]["allowed_secret_patterns"] == 0, bot_id
-        assert all(re.search(r"_URLS?(_\d+)?$", k) for k in bots[bot_id]["secrets"]), bot_id
-    # a table without a policy (tests, the soak harness's already-stripped env) keeps the old passthrough, minus Telegram; a plain object
-    # carrying a production id still gets that bot's policy
+        assert bots[bot_id]["allowed_secret_patterns"] == 0 and bots[bot_id]["secret_named"] == [], bot_id
+    # a table without a policy (tests, the soak harness's already-stripped env) keeps the old passthrough, minus Telegram by name AND by
+    # value; a plain object carrying a production id still gets that bot's policy
     every = set().union(*EXPECTED_SECRETS.values()) | NEVER
-    legacy_want = every - {"APEX_TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "APEX_TELEGRAM_OWNER_CHAT_ID"}
+    legacy_want = every - TELEGRAM_BY_NAME - TELEGRAM_BY_VALUE
     assert set(out["legacy"]["null_spec"]) == legacy_want and set(out["legacy"]["unknown_id"]) == legacy_want
+    assert out["legacy_admits_telegram_value"] is False
     assert set(out["legacy"]["production_id_plain_object"]) == EXPECTED_SECRETS["pga_gas_optimizer"]
     # the plan reports names only, never a value, and its isolation report agrees with the matrix
     for profile, report in out["plan"].items():
@@ -259,11 +317,15 @@ def test_build_child_env_hands_each_bot_only_its_own_secrets(tmp_path: Path) -> 
     c = out["classify"]
     assert c["path_key"] and c["query_key"] and c["userinfo"] and c["list_second_private"] and c["hex"] and c["keypair"] and c["mnemonic"]
     assert c["pem"] and not c["public_rpc"] and not c["public_jito"] and not c["address"] and not c["number"] and not c["empty"]
+    assert [k for k, hit in out["classify_new"].items() if not hit] == []                # review #1, #3, #4: each new shape is a credential
+    assert [k for k, hit in out["classify_public"].items() if hit] == []                 # and no public endpoint or shape the bots use is
+    assert out["telegram_regex"] == {"url": True, "iso": False}
     names = out["names"]
     assert all(names[k] for k in ("APEX_OPERATOR_KEY", "APEX_SOL_KEYPAIR_FILE", "SOL_JITO_AUTH_UUID", "KEEPER_RELAY_AUTH_KEY_FILE",
-                                  "GITHUB_TOKEN", "APEX_TELEGRAM_OWNER_CHAT_ID", "FLASHBOTS_SIGNER"))
+                                  "GITHUB_TOKEN", "APEX_TELEGRAM_OWNER_CHAT_ID", "FLASHBOTS_SIGNER", "X_AUTH_HEADER", "NPM_CONFIG__AUTH",
+                                  "APEX_AUTH_MODE", "AUTH_TOKEN_HEADER"))
     assert not any(names[k] for k in ("APEX_TOKEN_USDE_ADDRESS", "FIREPIT_TOKEN_JAR", "SUI_MEV_SIGNER_LOCK_DIR", "PGA_RPC_URLS_1",
-                                      "SOL_JITO_KLEND_LENDING_MARKET_AUTHORITY", "APEX_V3_EXTRA_TOKENS"))
+                                      "SOL_JITO_KLEND_LENDING_MARKET_AUTHORITY", "APEX_V3_EXTRA_TOKENS", "APEX_UPSTREAM_HEADER", "SOL_HOT_WALLET"))
 
 
 READS_HARNESS = r"""
@@ -618,6 +680,45 @@ def test_a_v3_bot_is_armed_only_with_both_of_its_keys_and_alone(tmp_path: Path) 
     assert out["plan"] == {"armed": ["mev_bot_atom", "mev_bot_felix_v3", "mev_bot_v3"], "count": 3}
 
 
+MIXED_CASE_HARNESS = r"""
+// review #2: Linux env names are case-sensitive; an env file's apex_fleet_live_armed=1 must never beat compose's pinned "0"
+const f = fleet.fleetArmedFromEnv;
+const out = { direct: {
+  lower_after: f({ APEX_FLEET_LIVE_ARMED: "0", apex_fleet_live_armed: "1" }),
+  lower_before: f({ apex_fleet_live_armed: "1", APEX_FLEET_LIVE_ARMED: "0" }),
+  three_spellings: f({ APEX_FLEET_LIVE_ARMED: "1", Apex_Fleet_Live_Armed: "1", apex_fleet_live_armed: "true" }),
+  both_one: f({ APEX_FLEET_LIVE_ARMED: "1", apex_fleet_live_armed: "1" }),
+  lower_only_one: f({ apex_fleet_live_armed: "1" }),
+  plain_one: f({ APEX_FLEET_LIVE_ARMED: "1" }), plain_zero: f({ APEX_FLEET_LIVE_ARMED: "0" }), odd: f({ APEX_FLEET_LIVE_ARMED: "yes" }),
+  none: f({}),
+} };
+const cfg = fleet.resolveConfig({ root: ROOT, only: ["keepers_evm"], bots: { keepers_evm: { allowLive: true } } });
+const conflicting = cleanEnv({ APEX_FLEET_LIVE_ARMED: "0", apex_fleet_live_armed: "1", KEEPER_LIVE_ARMED: "1" });
+const plan = fleet.buildPlan(cfg, conflicting);
+out.plan = { armed: plan.fleet_live_armed, note: plan.fleet_arm_note, effective: plan.summary.live_armed_effective };
+const sup = new fleet.FleetSupervisor({ cfg, env: conflicting, lock: false });
+out.supervisor = { armed: sup.fleetLiveArmed, note: sup.fleetArmNote, keepers: sup.bots.get("keepers_evm").liveEffective,
+  child: fleet.buildChildEnv(conflicting, cfg.bots.find((b) => b.id === "keepers_evm"), { fleetLiveArmed: sup.fleetLiveArmed }).KEEPER_LIVE_ARMED };
+const consistent = new fleet.FleetSupervisor({ cfg, env: cleanEnv({ APEX_FLEET_LIVE_ARMED: "1", KEEPER_LIVE_ARMED: "1" }), lock: false });
+out.consistent = consistent.bots.get("keepers_evm").liveEffective;
+console.log(JSON.stringify(out));
+"""
+
+
+@needs_node
+def test_a_mixed_case_master_flag_never_arms_the_fleet(tmp_path: Path) -> None:
+    out = _harness(tmp_path, "mixed_case.mjs", MIXED_CASE_HARNESS)
+    conflict = {"armed": False, "note": "CONFLICTING_CASE_IGNORED"}
+    d = out["direct"]
+    assert d["lower_after"] == conflict and d["lower_before"] == conflict and d["three_spellings"] == conflict   # whatever the order
+    assert d["both_one"] == {"armed": True, "note": None} and d["lower_only_one"] == {"armed": True, "note": None}   # agreeing spellings
+    assert d["plain_one"] == {"armed": True, "note": None} and d["plain_zero"] == {"armed": False, "note": None}
+    assert d["odd"] == {"armed": False, "note": "NON_BINARY_VALUE_IGNORED"} and d["none"] == {"armed": False, "note": None}
+    assert out["plan"] == {"armed": False, "note": "CONFLICTING_CASE_IGNORED", "effective": 0}
+    assert out["supervisor"] == {"armed": False, "note": "CONFLICTING_CASE_IGNORED", "keepers": "0", "child": "0"}
+    assert out["consistent"] == "1"                                                     # the honest route still arms an opted-in bot
+
+
 # ================================================================================== 4. the disarmed Atom solver is idle, not a crash loop
 ATOM_HARNESS = r"""
 const [hcFile] = process.argv.slice(3);
@@ -659,6 +760,24 @@ const out = {};
     out.idle = { state: b.state, starts: b.totalStarts, failures: b.totalFailures, summary: snap.summary, events,
       health: await getHealth(srv.port), healthcheck: await runHealthcheck(hcCode, t.dir, srv.port),
       seen: JSON.parse(fs.readFileSync(path.join(t.stateDir, "env_seen.json"), "utf8")) };
+    // review #5: idle still obeys a stop. Its own HALT (owner, Telegram /halt) makes it BOT_HALTED (the host unhealthy) until deleted ...
+    const atom = () => t.sup.bots.get("mev_bot_atom");
+    const haltFile = path.join(t.stateDir, "HALT");
+    fs.writeFileSync(haltFile, "owner halt");
+    await waitFor(() => atom().state === "BOT_HALTED", "idle atom halted by its HALT");
+    const halted = { healthcheck: (await runHealthcheck(hcCode, t.dir, srv.port)).code, starts: atom().totalStarts };
+    fs.unlinkSync(haltFile);
+    await waitFor(() => atom().state === "IDLE_DISARMED" && atom().totalStarts === 2, "atom idle again after its HALT");
+    // ... and GLOBAL_HALT moves it to GLOBAL_HALTED, then restarts it fresh when lifted
+    fs.writeFileSync(t.cfg.paths.globalHalt, "drill");
+    await waitFor(() => t.sup.state === "GLOBAL_HALTED" && atom().state === "GLOBAL_HALTED", "idle atom globally halted");
+    const gh = { health: await getHealth(srv.port), marker: fs.readFileSync(haltFile, "utf8").split(" ")[0] };
+    fs.unlinkSync(t.cfg.paths.globalHalt);
+    await waitFor(() => t.sup.state === "RUNNING" && atom().state === "IDLE_DISARMED" && atom().totalStarts === 3, "atom idle after GLOBAL_HALT");
+    out.idle_halts = { halted, gh_status: gh.health.status, gh_body: gh.health.body.status, gh_marker: gh.marker,
+      halt_left: fs.existsSync(haltFile), healthcheck_after: (await runHealthcheck(hcCode, t.dir, srv.port)).code,
+      events: readEvents(t.cfg).map((e) => e.type).filter((x) => ["BOT_HALT_PRESENT", "BOT_HALT_CLEARED", "GLOBAL_HALT_ENGAGED",
+        "GLOBAL_HALT_CLEARED", "HALT_MARKER_RELEASED"].includes(x)) };
   } finally {
     await srv.close();
     await t.sup.shutdown("test");
@@ -710,6 +829,11 @@ def test_the_disarmed_atom_solver_is_idle_healthy_and_armed_exit_is_a_crash(tmp_
     assert all(v == "0" for v in idle["seen"]["armed"].values())
     assert EXPECTED_SECRETS["mev_bot_atom"] <= set(idle["seen"]["names"])              # through a real spawn: the Atom keys, nothing else
     assert not set(idle["seen"]["names"]) & ((set().union(*EXPECTED_SECRETS.values()) | NEVER) - EXPECTED_SECRETS["mev_bot_atom"])
+    h = out["idle_halts"]                                                               # review #5: HALT / GLOBAL_HALT reach an idle bot
+    assert h["halted"] == {"healthcheck": 1, "starts": 1}                              # BOT_HALTED: the compose healthcheck fails
+    assert (h["gh_status"], h["gh_body"], h["gh_marker"]) == (503, "GLOBAL_HALTED", "APEX_FLEET_GLOBAL_HALT")
+    assert h["halt_left"] is False and h["healthcheck_after"] == 0                       # the supervisor's own marker is released
+    assert h["events"] == ["BOT_HALT_PRESENT", "BOT_HALT_CLEARED", "GLOBAL_HALT_ENGAGED", "HALT_MARKER_RELEASED", "GLOBAL_HALT_CLEARED"]
     assert out["half"]["live"] == "0" and out["half"]["armed"]["APEX_ATOM_OEV_LIVE_ARMED"] == "0" and out["half"]["armed"]["APEX_MEV_V3_LIVE_ARMED"] == "0"
     armed = out["armed"]
     assert armed["live"] == "1" and armed["backoff"] is True and armed["idle_events"] == 0

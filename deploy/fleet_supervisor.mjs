@@ -32,7 +32,8 @@
  *      passwords, API keys, ...) reaches a child only when that bot's `allowedSecretPatterns` admits the name; a value that
  *      carries a credential (an RPC URL with its key in the userinfo, path or query; a PEM, 32-byte hex, Solana keypair,
  *      suiprivkey or mnemonic) only under the bot's own namespaces (`ownEnvPatterns`). The read-only scanners
- *      (pga_gas_optimizer, hypercore_evm_arb) receive no secret at all, and no bot ever receives a Telegram variable.
+ *      (pga_gas_optimizer, hypercore_evm_arb) receive no secret at all, and no bot ever receives a Telegram variable or a
+ *      Telegram bot token by value. The master flag arms only when every spelling of it is "1" (CONFLICTING_CASE_IGNORED).
  *
  * STATE MACHINE (per bot)
  *   PENDING -> RUNNING -> exit -> BACKOFF -> RUNNING ...      backoff = min(max, base * 2^(consecutiveFailures-1))
@@ -44,7 +45,8 @@
  *                                       resumes only when the HALT file is deleted
  *   RUNNING -> IDLE_DISARMED            exit code 0 of a bot marked `idleExitWhenDisarmed` (mev_bot_atom: disarmed, it
  *                                       writes its status and exits) while it is not armed: idle, never a crash; an armed
- *                                       exit 0 is a crash like any other
+ *                                       exit 0 is a crash like any other. Idle still obeys a stop: its HALT file makes it
+ *                                       BOT_HALTED, GLOBAL_HALT makes it GLOBAL_HALTED (both restart it fresh when lifted)
  *   any live state -> GLOBAL_HALTED     GLOBAL_HALT; QUARANTINED / BOT_HALTED / DISABLED / NOT_DEPLOYED are kept
  *   NOT_DEPLOYED / DISABLED             entry file missing / owner disabled: never spawned, never a crash
  *   Run lasting >= stableRunMs resets the backoff exponent (not the rolling crash window).
@@ -594,7 +596,8 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
 // Per-bot child-environment secret isolation (Wave 59, SAFETY CONTRACT 4). A host's operator environment (the external
 // mev-fleet.env, deploy/.env, a systemd EnvironmentFile) holds the secrets of every bot that host runs; until Wave 59 each
 // child received all of them. Now, per variable, in this order:
-//   1. a Telegram variable (the kill-switch bot's token and chat id) reaches no bot, whatever its policy says;
+//   1. a Telegram variable (the kill-switch bot's token and chat id), or any value holding a Telegram bot token (an alert URL
+//      https://api.telegram.org/bot<token>/..., TG_BOT=<id>:<secret>), reaches no bot, whatever its policy says;
 //   2. a secret-NAMED variable (CHILD_SECRET_KEY_RE) reaches a bot only when its `allowedSecretPatterns` admits the name;
 //   3. a variable whose VALUE carries a credential (isSecretEnvValue: an RPC / WS URL with its key in the userinfo, the
 //      path or the query; a PEM, 32-byte hex, Solana keypair array, suiprivkey or mnemonic) reaches a bot only under an
@@ -607,12 +610,13 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
 // APEX_SEARCHER_KEY / APEX_DEPLOYER_KEY for the v2.5 and v3 HyperEVM keepers; APEX_FELIX_KEEPER_KEY (Felix v3's own
 // gas-only hot wallet) and APEX_ATOM_SOLVER_KEY / APEX_ATOM_API_KEY (Atom). Every production spec carries a policy
 // (asserted at load); a programmatic table without one (tests, the soak harness, whose env is already stripped) keeps the
-// old passthrough minus Telegram. File-based secrets (a *_KEY_FILE target, mev_bot/.env) are guarded by their file mode.
+// old passthrough minus Telegram (by name or bot-token value). File-based secrets (a *_KEY_FILE target, mev_bot/.env) are
+// guarded by their file mode.
 // ------------------------------------------------------------------------------------------------------------------
 export const CHILD_SECRET_KEY_RE = new RegExp(
   [
     "PRIVATE_?KEY", "PRIV_?KEY", "KEY_?PAIR", "KEY_?STORE", "SECRET", "MNEMONIC", "SEED_?PHRASE", "(?:^|_)SEEDS?(?:_|$)",
-    "PASS_?PHRASE", "PASSWORD", "PASSWD", "API_?KEY", "ACCESS_?KEY", "AUTH_?KEY", "AUTH_?UUID", "(?:^|_)AUTH$", "AUTHORIZATION",
+    "PASS_?PHRASE", "PASSWORD", "PASSWD", "API_?KEY", "ACCESS_?KEY", "AUTH_?KEY", "AUTH_?UUID", "AUTH_?HEADER", "(?:^|_)AUTH(?:_|$)", "AUTHORIZATION",
     "(?:AUTH|ACCESS|API|BOT|REFRESH|SESSION)_?TOKEN", "BEARER", "FLASHBOTS_SIGNER", "TELEGRAM", "CREDENTIAL", "SIGN(?:ER|ING)_?KEY",
     "(?:^|_)JWT(?:_|$)", "COOKIE", "(?:^|_)(?:OPERATOR|DEPLOYER|SEARCHER|KEEPER|SOLVER|HOT|WALLET|OWNER|RELAY|BUILDER|ADMIN|MASTER)_KEYS?(?:_|$)",
     "(?:^|_)KEYS?(?:_FILE|_PATH)?$", "(?:^|_)TOKEN$",
@@ -620,20 +624,38 @@ export const CHILD_SECRET_KEY_RE = new RegExp(
   "i",
 );
 export const CHILD_TELEGRAM_KEY_RE = /TELEGRAM/i;
+// A Telegram bot token anywhere in a value: bare (TG_BOT=<id>:<secret>) or inside https://api.telegram.org/bot<token>/...
+export const TELEGRAM_BOT_TOKEN_VALUE_RE = /(?:^|\/|\b)(?:bot)?\d{6,14}:[A-Za-z0-9_-]{20,80}\b/i;
 
 const PEM_PRIVATE_KEY_VALUE_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
-const HEX32_SECRET_VALUE_RE = /^(?:0x)?[0-9a-fA-F]{64}$/;
+const HEX_SECRET_VALUE_RE = /^(?:0x)?[0-9a-fA-F]{64}(?:[0-9a-fA-F]{64})?$/;       // a 32-byte key / seed, or a 64-byte Ed25519 key
 const KEYPAIR_ARRAY_VALUE_RE = /^\[\s*(?:\d{1,3}\s*,\s*){31,63}\d{1,3}\s*\]$/;
+const BASE58_KEYPAIR_VALUE_RE = /^[1-9A-HJ-NP-Za-km-z]{80,92}$/;                   // a 64-byte Solana key (a pubkey / mint is 32-44)
 const SUI_PRIVKEY_VALUE_RE = /suiprivkey1[0-9a-z]{20,}/i;
 const MNEMONIC_VALUE_RE = /^(?:[a-z]{3,10}\s+){11,23}[a-z]{3,10}$/;
+const AUTH_TOKEN_VALUE_RE = /^(?:Bearer\s+\S+|Basic\s+[A-Za-z0-9+/=]{8,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})$/i;
+// the same token shapes scrubSecrets() redacts anywhere in log text, e.g. inside a JSON header blob
+const EMBEDDED_TOKEN_VALUE_RE = /\b[Bb]earer\s+[A-Za-z0-9._~+/=-]{8,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bAKIA[0-9A-Z]{16}\b/;
 const URL_SCAN_RE = new RegExp(URL_TOKEN.source, "gi");
-const CREDENTIAL_QUERY_KEY_RE = /key|token|secret|auth|sig|pass|pwd|cred|session|jwt/i;
-const OPAQUE_PATH_TOKEN_RE = /^[A-Za-z0-9_-]{24,}$/;
-const OPAQUE_PATH_TOKEN_WITH_DIGIT_RE = /^(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}$/;
+const CREDENTIAL_QUERY_KEY_RE = /key|token|secret|auth|sig|pass|pwd|cred|session|jwt|uuid/i;
+const OPAQUE_TOKEN_RE = /^[A-Za-z0-9_-]{24,}$/;
+const OPAQUE_TOKEN_WITH_DIGIT_RE = /^(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}$/;
+const JWT_VALUE_RE = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]{10,}/;
+const PATH_KEY_MARKER_RE = /^(?:api[-_]?key|token|secret|auth|jwt)$/i;               // /api-key/<key> (Syndica), /token/<t>
+const API_VERSION_SEGMENT_RE = /^v\d+$/i;                                             // /v2/<key> (Alchemy), whatever its length
+const PUBLIC_ENDPOINT_NOUN_RE = /^(?:bundles|transactions|blocks|stream|ws|rpc|jsonrpc|graphql|health|info|status)$/i;
 
 /** True when an env variable NAME is secret-shaped (a key, keypair, mnemonic, token, password, API key, Telegram, ...). */
 export function isSecretEnvName(name) {
   return CHILD_SECRET_KEY_RE.test(String(name ?? ""));
+}
+
+const opaqueToken = (text) => OPAQUE_TOKEN_RE.test(text) || OPAQUE_TOKEN_WITH_DIGIT_RE.test(text) || JWT_VALUE_RE.test(text);
+
+/** A key-like parameter name (api-key, token, uuid, ...) or an opaque value (a token, a UUID, a JWT). */
+function paramsCarryCredential(params) {
+  for (const [key, value] of params) if (CREDENTIAL_QUERY_KEY_RE.test(key) || opaqueToken(value)) return true;
+  return false;
 }
 
 function urlCarriesCredential(piece) {
@@ -644,19 +666,35 @@ function urlCarriesCredential(piece) {
     return true; // an endpoint that does not even parse is scoped like a credentialed one (fail closed)
   }
   if (u.username || u.password) return true;
-  for (const key of u.searchParams.keys()) if (CREDENTIAL_QUERY_KEY_RE.test(key)) return true;
-  return u.pathname.split("/").some((seg) => OPAQUE_PATH_TOKEN_RE.test(seg) || OPAQUE_PATH_TOKEN_WITH_DIGIT_RE.test(seg));
+  if (paramsCarryCredential(u.searchParams.entries())) return true;
+  const hash = u.hash.replace(/^#/, "");
+  if (hash && (opaqueToken(hash) || paramsCarryCredential(new URLSearchParams(hash).entries()))) return true;
+  const segments = u.pathname.split("/");
+  let prev = "";
+  for (const raw of segments) {
+    const [seg, ...matrix] = raw.split(";"); // /v1;api-key=<key>: matrix parameters are parameters too
+    if (matrix.length && paramsCarryCredential(matrix.map((p) => [p.split("=")[0], p.split("=").slice(1).join("=")]))) return true;
+    if (opaqueToken(seg)) return true;
+    if (seg && PATH_KEY_MARKER_RE.test(prev)) return true;
+    if (seg.length >= 12 && API_VERSION_SEGMENT_RE.test(prev) && !PUBLIC_ENDPOINT_NOUN_RE.test(seg)) return true;
+    prev = seg;
+  }
+  return false;
 }
 
 /**
- * True when an env VALUE carries a credential: a URL with userinfo, a key-like query parameter (api-key, token, ...) or an
- * opaque path token (Alchemy /v2/<key>, Infura /v3/<id>, QuickNode /<token>/, Triton /<uuid>), or a PEM private key,
- * a bare 32-byte hex secret, a 64-byte Solana keypair array, a suiprivkey, or a 12-24 word mnemonic. Never throws.
+ * True when an env VALUE carries a credential. Not URL-shaped: a Telegram bot token, a PEM private key, a 32- or 64-byte hex
+ * key, a 64-byte Solana key (JSON byte array or base58), a suiprivkey, a 12-24 word mnemonic, a Bearer / Basic / sk- / ghp_ /
+ * AKIA token. URL-shaped: userinfo; a key-like query, fragment or matrix (;) parameter name (api-key, token, uuid, ...) or an
+ * opaque value there (token, UUID, JWT); an opaque path token (Infura /v3/<id>, QuickNode /<token>/, Triton /<uuid>, a JWT); the
+ * segment after /api-key/, /token/, /secret/, /auth/ or /jwt/ (Syndica); a 12+ character non-endpoint segment after a /v<N>/
+ * (Alchemy /v2/<key>). Never throws.
  */
 export function isSecretEnvValue(value) {
   const s = String(value ?? "").trim();
   if (!s) return false;
-  if (PEM_PRIVATE_KEY_VALUE_RE.test(s) || HEX32_SECRET_VALUE_RE.test(s) || KEYPAIR_ARRAY_VALUE_RE.test(s)) return true;
+  if (TELEGRAM_BOT_TOKEN_VALUE_RE.test(s) || PEM_PRIVATE_KEY_VALUE_RE.test(s) || EMBEDDED_TOKEN_VALUE_RE.test(s)) return true;
+  if (HEX_SECRET_VALUE_RE.test(s) || KEYPAIR_ARRAY_VALUE_RE.test(s) || BASE58_KEYPAIR_VALUE_RE.test(s) || AUTH_TOKEN_VALUE_RE.test(s)) return true;
   if (SUI_PRIVKEY_VALUE_RE.test(s) || MNEMONIC_VALUE_RE.test(s)) return true;
   if (!s.includes("://")) return false;
   for (const m of s.matchAll(URL_SCAN_RE)) {
@@ -678,7 +716,7 @@ export const CHILD_SECRET_POLICIES = Object.freeze({
   mev_bot: secretPolicy([...HYPEREVM_OPERATOR_KEYS, /^APEX_HYPEREVM_/, /^APEX_MEV_/], [/^APEX_HYPEREVM_/, /^APEX_MEV_/]),
   mev_bot_v3: secretPolicy([...HYPEREVM_OPERATOR_KEYS, /^APEX_HYPEREVM_/, /^APEX_MEV_/, /^APEX_V3_/], [/^APEX_HYPEREVM_/, /^APEX_MEV_/, /^APEX_V3_/]),
   mev_bot_felix_v3: secretPolicy([/^APEX_FELIX_/, /^APEX_HYPEREVM_/, /^APEX_V3_/]),
-  mev_bot_atom: secretPolicy([/^APEX_ATOM_/, /^APEX_(?:OPERATOR_)?PRIVATE_KEY/], [/^APEX_ATOM_/, /^APEX_HYPEREVM_/]),
+  mev_bot_atom: secretPolicy([/^APEX_ATOM_/], [/^APEX_ATOM_/, /^APEX_HYPEREVM_/]),   // signs only with APEX_ATOM_SOLVER_KEY
   sui_mev_bot: secretPolicy([/^APEX_SUI_/, /^SUI_/]),
   keepers_evm: secretPolicy([/^KEEPER_/, ...EVM_RELAY_SHARED]),
   evm_hidden_edges_bot: secretPolicy([/^HIDDEN_EDGES_/, /^EULER_/, /^FIREPIT_/, /^MORPHO_/, ...EVM_RELAY_SHARED]),
@@ -703,7 +741,8 @@ export function childSecretPolicy(spec) {
 /** Whether a child under `policy` may receive the (non-arming) variable `name` = `value`. */
 export function childEnvAdmits(name, value, policy) {
   const up = String(name).toUpperCase();
-  if (CHILD_TELEGRAM_KEY_RE.test(up)) return false;
+  // never any bot's, policy or not: the kill-switch bot's Telegram variables, or a bot token by value (an alert URL, TG_BOT, ...)
+  if (CHILD_TELEGRAM_KEY_RE.test(up) || TELEGRAM_BOT_TOKEN_VALUE_RE.test(String(value ?? ""))) return false;
   if (!policy) return true;
   const matches = (list) => list.some((re) => re.test(up));
   if (isSecretEnvName(up)) return matches(policy.allowedSecretPatterns);
@@ -790,10 +829,18 @@ if (new Set([...FLEET, ...V3_EXTENDED_FLEET].map((b) => b.id)).size !== FLEET.le
 // ------------------------------------------------------------------------------------------------------------------
 // Environment hardening
 // ------------------------------------------------------------------------------------------------------------------
-/** The fleet-wide arming flag is armed only by exactly "1" (any other non-empty, non-"0" value is flagged, ignored). */
+/**
+ * The fleet-wide arming flag is armed only by exactly "1" in every spelling it appears (any other non-empty, non-"0" value is
+ * flagged, ignored). Linux env names are case-sensitive: an env file's `apex_fleet_live_armed=1` next to compose's pinned
+ * APEX_FLEET_LIVE_ARMED=0 is two spellings that disagree, which never arms (CONFLICTING_CASE_IGNORED), whatever their order.
+ */
 export function fleetArmedFromEnv(env = process.env) {
-  let raw;
-  for (const [k, v] of Object.entries(env ?? {})) if (k.toUpperCase() === FLEET_ARM_ENV) raw = v;
+  const seen = new Set();
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (v !== undefined && v !== null && k.toUpperCase() === FLEET_ARM_ENV) seen.add(v);
+  }
+  if (seen.size > 1) return { armed: false, note: "CONFLICTING_CASE_IGNORED" };
+  const raw = seen.size === 1 ? [...seen][0] : undefined;
   const armed = raw === "1";
   const note = raw === undefined || raw === "" || raw === "0" || armed ? null : "NON_BINARY_VALUE_IGNORED";
   return { armed, note };
@@ -1709,8 +1756,8 @@ export class FleetSupervisor {
       this.requestStop(bot, "GLOBAL_HALT", now);
       return;
     }
-    if (["PENDING", "STARTING", "RUNNING", "BACKOFF", "STOPPING"].includes(bot.state)) {
-      bot.state = "GLOBAL_HALTED";
+    if (["PENDING", "STARTING", "RUNNING", "BACKOFF", "STOPPING", "IDLE_DISARMED"].includes(bot.state)) {
+      bot.state = "GLOBAL_HALTED"; // an idle bot halts too, and restarts fresh when GLOBAL_HALT is lifted
       bot.nextStartMs = 0;
     }
   }
@@ -1895,8 +1942,16 @@ export class FleetSupervisor {
       case "COMPLETED":
       case "FAILED":
       case "STOPPED":
-      case "IDLE_DISARMED":
         return;
+      case "IDLE_DISARMED": {
+        // idle is not exempt from a stop: the bot's own HALT (the owner, Telegram /halt) shows as BOT_HALTED until it is deleted
+        const halt = this.mode === "run" ? this.safeProbe(bot.spec.haltFile) : { present: false, error: null };
+        if (halt.present) {
+          bot.state = "BOT_HALTED";
+          this.emit("BOT_HALT_PRESENT", { bot: bot.spec.id, error: halt.error });
+        }
+        return;
+      }
       case "GLOBAL_HALTED":
         bot.state = "PENDING";
         bot.nextStartMs = now;
