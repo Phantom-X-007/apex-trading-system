@@ -3,8 +3,9 @@ here sends an order, holds a key or opens a connection.
 
 Why a bridge: the maker studies spend their hours in Python loops (xyz_mm ran 12 hours on 2026-11-19 and still timed out at 3 h
 the run before). The Rust kernels are line-for-line ports that give the same floats, fill for fill (tests/test_core_bridge.py), so a
-study's verdict does not depend on which one ran. Every function here falls back to the Python it replaces whenever the module is
-missing, is switched off (APEX_RUST_CORE=0), or meets a case the Python would raise on, so nothing in APEX needs the module.
+study's verdict does not depend on which one ran. The bridge defaults to Python fallback when the native module is missing,
+disabled (APEX_RUST_CORE=0), or raises. The speed-stack wrappers can require native execution with APEX_RUST_CORE=strict or
+require_rust=True.
 
 python -m apex.core_bridge            whether the module is built, and its version
 python -m apex.core_bridge status     which engine decides each speed-stack kernel (Meme Shield, Jito EV, ALO maker price) and each
@@ -268,6 +269,20 @@ def _speed_route(kernel: str):
     return fn, "rust"
 
 
+def _speed_native(kernel: str, require_rust: bool):
+    strict = require_rust or os.environ.get(SWITCH) == "strict"
+    fn, reason = _speed_route(kernel)
+    if strict and fn is None:
+        raise RustCoreMissing(f"{SPEED_STACK_KERNELS[kernel]}: {reason.removeprefix('python: ')}")
+    return fn, strict
+
+
+def _log_speed_fallback(kernel: str) -> None:
+    import logging
+
+    logging.getLogger(__name__).warning("%s failed in Rust; using Python", SPEED_STACK_KERNELS[kernel], exc_info=True)
+
+
 def _safe_version() -> Optional[str]:
     try:
         return version()
@@ -339,11 +354,11 @@ def _meme_shield_py(mint_ok, freeze_ok, lp_ok, top10, dev, bundler, liquidity, t
 
 
 def fast_meme_shield_eval(mint_auth_revoked, freeze_auth_revoked, lp_burned_or_locked, top10_bps, dev_hold_bps, bundler_bps,
-                          liquidity_usd_cents, tax_bps, honeypot_flag, wash_flag) -> Tuple[bool, int]:
+                          liquidity_usd_cents, tax_bps, honeypot_flag, wash_flag, *, require_rust=False) -> Tuple[bool, int]:
     """Meme Shield's instant hard rejections: (passed, fail_bitmask), FAIL_* bits, passed exactly when the mask is 0 and every
     failing check listed. Shares are basis points of supply, liquidity is whole US cents. Fails closed: a flag that is not a bool, an
     amount that is not an int in range (u32 for the bps, u64 for the cents), or a share above 100 % returns (False, ...) with
-    FAIL_INVALID_INPUT set (alone, for a value of the wrong type or range, as nothing else can be trusted then); it never raises."""
+    FAIL_INVALID_INPUT set (alone, for a value of the wrong type or range). Strict mode raises on native failure or unavailability."""
     flags = (mint_auth_revoked, freeze_auth_revoked, lp_burned_or_locked, honeypot_flag, wash_flag)
     amounts = (_as_int(top10_bps, 0, _U32_MAX), _as_int(dev_hold_bps, 0, _U32_MAX), _as_int(bundler_bps, 0, _U32_MAX),
                _as_int(liquidity_usd_cents, 0, _U64_MAX), _as_int(tax_bps, 0, _U32_MAX))
@@ -351,31 +366,36 @@ def fast_meme_shield_eval(mint_auth_revoked, freeze_auth_revoked, lp_burned_or_l
         return False, FAIL_INVALID_INPUT
     mint_ok, freeze_ok, lp_ok, honeypot, wash = map(bool, flags)
     top10, dev, bundler, liquidity, tax = amounts
-    fn, _ = _speed_route("meme_shield")
+    fn, strict = _speed_native("meme_shield", require_rust)
     if fn is not None:
         try:
             passed, mask = fn(mint_ok, freeze_ok, lp_ok, top10, dev, bundler, liquidity, tax, honeypot, wash)
             return bool(passed), int(mask)
         except Exception:
-            pass                                      # the Python decides
+            if strict:
+                raise
+            _log_speed_fallback("meme_shield")
     return _meme_shield_py(mint_ok, freeze_ok, lp_ok, top10, dev, bundler, liquidity, tax, honeypot, wash)
 
 
-def fast_jito_ev_lamports(gross_edge_lamports, jito_tip_lamports, priority_fee_lamports, base_fee_lamports, min_net_lamports) -> Tuple[bool, int]:
+def fast_jito_ev_lamports(gross_edge_lamports, jito_tip_lamports, priority_fee_lamports, base_fee_lamports, min_net_lamports,
+                          *, require_rust=False) -> Tuple[bool, int]:
     """A Jito bundle's (passed, net): net = gross - tip - priority - base in exact integer lamports, passed when it is strictly above
-    min_net_lamports. The gross edge may be negative; the costs and the floor may not. Fails closed (never raises): a negative cost
-    or floor, a value that is not an int or does not fit a signed 128-bit integer, or a net that does, returns (False, JITO_EV_INVALID)."""
+    min_net_lamports. Invalid or overflowing inputs return (False, JITO_EV_INVALID). Strict mode raises on native failure or
+    unavailability."""
     gross, tip, prio, base, floor = (_as_int(x, -(1 << 127), _I128_MAX) for x in
                                      (gross_edge_lamports, jito_tip_lamports, priority_fee_lamports, base_fee_lamports, min_net_lamports))
     if None in (gross, tip, prio, base, floor) or min(tip, prio, base, floor) < 0:
         return False, JITO_EV_INVALID
-    fn, _ = _speed_route("jito_ev")
+    fn, strict = _speed_native("jito_ev", require_rust)
     if fn is not None:
         try:
             passed, net = fn(gross, tip, prio, base, floor)
             return bool(passed), int(net)
         except Exception:
-            pass
+            if strict:
+                raise
+            _log_speed_fallback("jito_ev")
     net = gross - tip - prio - base
     if net <= JITO_EV_INVALID:
         return False, JITO_EV_INVALID
@@ -439,7 +459,7 @@ def _units_text(units: int) -> str:
     return str(whole) if not frac else f"{whole}.{frac:0{MAX_PRICE_DECIMALS}d}".rstrip("0")
 
 
-def fast_hl_alo_maker_price(best_bid, best_ask, is_buy, tick, sig_figs, max_decimals) -> str:
+def fast_hl_alo_maker_price(best_bid, best_ask, is_buy, tick, sig_figs, max_decimals, *, require_rust=False) -> str:
     """The post-only (ALO) price for a maker order, as exact decimal text. A buy joins the best bid and a sell the best ask, moved
     only as far as the venue's rules need: a multiple of `tick`, at most `max_decimals` decimals (6 - szDecimals for a perp, 8 - for
     spot), at most `sig_figs` figures (5; a whole number is always allowed). A buy moves down and a sell up, away from the spread, so
@@ -451,12 +471,15 @@ def fast_hl_alo_maker_price(best_bid, best_ask, is_buy, tick, sig_figs, max_deci
     if sig is None or dec is None:
         raise ValueError("sig_figs and max_decimals must be ints")
     texts = [str(v) if isinstance(v, (Decimal, int)) and not _is_flag(v) else v for v in (best_bid, best_ask, tick)]
-    fn, _ = _speed_route("hl_alo")
-    if fn is not None and all(isinstance(t, str) for t in texts):
-        try:
-            return fn(texts[0], texts[1], bool(is_buy), texts[2], sig, dec)
-        except Exception:
-            pass                                      # the Python decides, and raises its own ValueError for a real refusal
+    if all(isinstance(t, str) for t in texts):
+        fn, strict = _speed_native("hl_alo", require_rust)
+        if fn is not None:
+            try:
+                return fn(texts[0], texts[1], bool(is_buy), texts[2], sig, dec)
+            except Exception:
+                if strict:
+                    raise
+                _log_speed_fallback("hl_alo")
     bid, ask, step = _price_units(texts[0], "best bid"), _price_units(texts[1], "best ask"), _price_units(texts[2], "tick")
     return _units_text(_alo_units_py(bid, ask, bool(is_buy), step, sig, dec))
 
@@ -477,6 +500,7 @@ DLMM_FEE_PRECISION = 1_000_000_000                    # Meteora DLMM fee rates a
 DLMM_MAX_FEE_RATE = 100_000_000                       # ... capped at 10 %
 DLMM_BASIS_POINT_MAX = 10_000
 DLMM_VARIABLE_FEE_SCALE = 100_000_000_000             # variable fee = ceil(control * (va * bin_step)^2 / this)
+DLMM_MAX_BASE_FEE_POWER = 9
 TRANSFER_FEE_BPS_DENOM = 10_000                       # Token-2022: ceil(amount * bps / 10^4), at most the mint's maximum
 FLASH_REFERRAL_BPS_DENOM = 10_000                     # a flash lender's referral share: ceil(protocol_fee * bps / 10^4) on top (Kamino)
 MAX_TICKS = 1_024                                     # most initialised ticks, or bins, one quote takes
@@ -603,11 +627,12 @@ def _clmm_pool(sqrt_price_x64, liquidity, ticks, a_to_b, fee_ppm, sqrt_price_lim
 def _dlmm_pool(active_id, bin_step, bins, swap_for_y, clock_unix_ts, *, base_factor, filter_period, decay_period, reduction_factor,
                variable_fee_control, max_volatility_accumulator, volatility_accumulator, volatility_reference, index_reference,
                last_update_timestamp, transfer_fee_in_bps=0, transfer_fee_in_max=_U64_MAX, transfer_fee_out_bps=0,
-               transfer_fee_out_max=_U64_MAX) -> tuple:
+               transfer_fee_out_max=_U64_MAX, base_fee_power_factor=0) -> tuple:
+    power = _amm_int(base_fee_power_factor, "base_fee_power_factor", 0, DLMM_MAX_BASE_FEE_POWER)
     bins = tuple((_amm_int(b[0], "bin_id", _I32_MIN, _I32_MAX), _amm_int(b[1], "bin price_x64", 0, _U128_MAX),
                   _amm_int(b[2], "bin reserve_x", 0, _U64_MAX), _amm_int(b[3], "bin reserve_y", 0, _U64_MAX))
                  for b in (_amm_items(b, "a bin", 4) for b in _amm_items(bins, "bins", max_len=MAX_BINS)))
-    return (_amm_int(active_id, "active_id", _I32_MIN, _I32_MAX), _amm_int(bin_step, "bin_step", 0, _U16_MAX), bins,
+    pool = (_amm_int(active_id, "active_id", _I32_MIN, _I32_MAX), _amm_int(bin_step, "bin_step", 0, _U16_MAX), bins,
             _amm_flag(swap_for_y, "swap_for_y"), _amm_int(clock_unix_ts, "clock_unix_ts", _I64_MIN, _I64_MAX),
             _amm_int(base_factor, "base_factor", 0, _U16_MAX), _amm_int(filter_period, "filter_period", 0, _U16_MAX),
             _amm_int(decay_period, "decay_period", 0, _U16_MAX), _amm_int(reduction_factor, "reduction_factor", 0, _U16_MAX),
@@ -617,6 +642,7 @@ def _dlmm_pool(active_id, bin_step, bins, swap_for_y, clock_unix_ts, *, base_fac
             _amm_int(volatility_reference, "volatility_reference", 0, _U32_MAX), _amm_int(index_reference, "index_reference", _I32_MIN, _I32_MAX),
             _amm_int(last_update_timestamp, "last_update_timestamp", _I64_MIN, _I64_MAX),
             *_amm_transfer(transfer_fee_in_bps, transfer_fee_in_max, transfer_fee_out_bps, transfer_fee_out_max))
+    return pool + (power,) if power else pool  # Older wheels accept the 19-field pool and reject extended pools.
 
 
 # the twins: exact int arithmetic, line for line with solana_amm.rs
@@ -768,7 +794,7 @@ def _clmm_quote_py(amount: int, pool) -> tuple:
 def _dlmm_ready(pool) -> Tuple[int, int]:
     """Check a DLMM pool and return its (index_reference, volatility_reference) after the swap's reference update."""
     (active_id, bin_step, bins, swap_for_y, clock, _, filter_period, decay_period, reduction_factor, _, _, va, vr, ir, last_update,
-     in_bps, _, out_bps, _) = pool
+     in_bps, _, out_bps, _, *_fee_power) = pool
     if bin_step == 0:
         raise ValueError("bin_step must be positive")
     if reduction_factor > DLMM_BASIS_POINT_MAX:
@@ -803,9 +829,9 @@ def _dlmm_ready(pool) -> Tuple[int, int]:
     return ir, vr
 
 
-def _dlmm_fee_rate(va: int, bin_step: int, base_factor: int, control: int) -> int:
+def _dlmm_fee_rate(va: int, bin_step: int, base_factor: int, control: int, base_fee_power_factor: int = 0) -> int:
     variable = _ceil_div(control * (va * bin_step) ** 2, DLMM_VARIABLE_FEE_SCALE) if control > 0 else 0
-    return min(base_factor * bin_step * 10 + variable, DLMM_MAX_FEE_RATE)
+    return min(base_factor * bin_step * 10 * 10 ** base_fee_power_factor + variable, DLMM_MAX_FEE_RATE)
 
 
 def _dlmm_bin_swap(remaining: int, price: int, reserve_out: int, rate: int, swap_for_y: bool) -> Tuple[int, int, int]:
@@ -827,7 +853,8 @@ def _dlmm_bin_swap(remaining: int, price: int, reserve_out: int, rate: int, swap
 
 
 def _dlmm_run(amount: int, pool, refs: Tuple[int, int]) -> tuple:
-    (active_id, bin_step, bins, swap_for_y, _, base_factor, _, _, _, control, max_va, va, _, _, _, in_bps, in_max, out_bps, out_max) = pool
+    (active_id, bin_step, bins, swap_for_y, _, base_factor, _, _, _, control, max_va, va, _, _, _, in_bps, in_max, out_bps, out_max,
+     *fee_power) = pool
     ir, vr = refs
     pool_in = amount - _transfer_fee(amount, in_bps, in_max)
     remaining, used, fee, out, bins_used, active_end, va_end = pool_in, 0, 0, 0, 0, active_id, va
@@ -837,7 +864,8 @@ def _dlmm_run(amount: int, pool, refs: Tuple[int, int]) -> tuple:
             active_end = bin_id
             reserve_out = reserve_y if swap_for_y else reserve_x
             if reserve_out > 0:
-                u, f, o = _dlmm_bin_swap(remaining, price, reserve_out, _dlmm_fee_rate(va_end, bin_step, base_factor, control), swap_for_y)
+                rate = _dlmm_fee_rate(va_end, bin_step, base_factor, control, *fee_power)
+                u, f, o = _dlmm_bin_swap(remaining, price, reserve_out, rate, swap_for_y)
                 remaining -= u
                 used += u
                 fee += f
@@ -1034,12 +1062,12 @@ def fast_clmm_multi_tick_quote(amount_in, sqrt_price_x64, liquidity, ticks, a_to
 def fast_dlmm_bin_quote(amount_in, active_id, bin_step, bins, swap_for_y, clock_unix_ts, *, base_factor, filter_period, decay_period,
                         reduction_factor, variable_fee_control, max_volatility_accumulator, volatility_accumulator, volatility_reference,
                         index_reference, last_update_timestamp, transfer_fee_in_bps=0, transfer_fee_in_max=_U64_MAX,
-                        transfer_fee_out_bps=0, transfer_fee_out_max=_U64_MAX) -> Dict[str, object]:
+                        transfer_fee_out_bps=0, transfer_fee_out_max=_U64_MAX, base_fee_power_factor=0) -> Dict[str, object]:
     """An exact-input swap through a Meteora DLMM pool. `bins` are (bin_id, price_x64 (Y per X, Q64.64), reserve_x, reserve_y),
     walked from the active bin downward when swap_for_y (ids and prices strictly falling), upward otherwise; a bin not listed is
-    empty. Each bin is charged base_factor * bin_step * 10 plus the variable fee of its volatility accumulator (parts per 10^9, at
-    most 10 %), with the pool's references updated against clock_unix_ts, which the caller must give (the slot's clock: nothing here
-    reads a wall clock). Every fee parameter is required. Spending every bin with input left returns the partial fill with
+    empty. Each bin is charged base_factor * bin_step * 10 * 10**base_fee_power_factor plus the variable fee of its volatility
+    accumulator (parts per 10^9, at most 10 %). The optional base fee power is an integer from 0 through 9, defaulting to 0.
+    The pool's references are updated against the supplied slot clock. Spending every bin with input left returns the partial fill with
     exhausted=True. Raises ValueError for bins out of order, a clock before the pool's last update, a bin whose capacity overflows a
     u64, or a value that is not an int of its type."""
     amount = _amm_int(amount_in, "amount_in", 0, _U64_MAX)
@@ -1049,7 +1077,7 @@ def fast_dlmm_bin_quote(amount_in, active_id, bin_step, bins, swap_for_y, clock_
                       volatility_reference=volatility_reference, index_reference=index_reference,
                       last_update_timestamp=last_update_timestamp, transfer_fee_in_bps=transfer_fee_in_bps,
                       transfer_fee_in_max=transfer_fee_in_max, transfer_fee_out_bps=transfer_fee_out_bps,
-                      transfer_fee_out_max=transfer_fee_out_max)
+                      transfer_fee_out_max=transfer_fee_out_max, base_fee_power_factor=base_fee_power_factor)
     return _amm_call("dlmm_quote", _DLMM_FIELDS, _dlmm_quote_py, amount, pool)
 
 

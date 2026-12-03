@@ -158,7 +158,7 @@ def dlmm_kw(p):
         index_reference=int(p["index_reference"]),
         last_update_timestamp=int(p["last_update_timestamp"]),
     )
-    for k in ("transfer_fee_in_bps", "transfer_fee_in_max", "transfer_fee_out_bps", "transfer_fee_out_max"):
+    for k in ("transfer_fee_in_bps", "transfer_fee_in_max", "transfer_fee_out_bps", "transfer_fee_out_max", "base_fee_power_factor"):
         if k in p:
             kw[k] = int(p[k])
     return kw
@@ -423,6 +423,17 @@ function buildParityVectors() {
     transfer_fee_out_bps: 20n,
     transfer_fee_out_max: 500_000n,
   };
+  const dlmmFeePowerPool = {
+    ...dlmmSellX,
+    active_id: 0n,
+    bin_step: 20n,
+    bins: [[0n, Q64, 0n, 2_000_000n]],
+    base_factor: 1_000n,
+    variable_fee_control: 0n,
+    transfer_fee_in_bps: 0n,
+    transfer_fee_out_bps: 0n,
+  };
+
   const dlmmBuyX = {
     ...dlmmSellX,
     swap_for_y: false,
@@ -642,6 +653,24 @@ function buildParityVectors() {
       args: [1_000n, { ...clmmUpExhaust, sqrt_price_limit_x64: Q64 }],
     },
     // 6. solana_dlmm_quote
+    ...[[0n, 200n], [1n, 2_000n], [2n, 20_000n], [9n, 100_000n]].map(([power, expectedFee]) => ({
+      label: `solana_dlmm/base_fee_power_${power}`,
+      kernel: "solana_dlmm_quote",
+      args: [1_000_000n, { ...dlmmFeePowerPool, base_fee_power_factor: power }],
+      expectedFee,
+    })),
+    ...[-1n, 10n, 39n, 256n, U128_MAX + 1n].map((power) => ({
+      label: `solana_dlmm/invalid_base_fee_power_${power}`,
+      kernel: "solana_dlmm_quote",
+      args: [0n, { ...dlmmFeePowerPool, bins: [], base_fee_power_factor: power }],
+      expectRefusal: true,
+    })),
+    {
+      label: "solana_dlmm/scaled_fee_capacity_overflow",
+      kernel: "solana_dlmm_quote",
+      args: [1n, { ...dlmmFeePowerPool, bins: [[0n, Q64, 0n, U64_MAX]], base_fee_power_factor: 1n }],
+      expectRefusal: true,
+    },
     {
       label: "solana_dlmm/swap_for_y_decay_fee",
       kernel: "solana_dlmm_quote",
@@ -685,6 +714,14 @@ function buildParityVectors() {
       args: [[[Q64, 10n, 10_000n]]],
     },
     // 8. solana_optimal_cycle_borrow
+    {
+      label: "solana_borrow/2hop_dlmm_fee_power",
+      kernel: "solana_optimal_cycle_borrow",
+      args: [
+        Array(2).fill({ kind: "dlmm", ...dlmmFeePowerPool, base_fee_power_factor: 1n }),
+        0n, 1n, 0n, 1_000_000n, 1_000_000n,
+      ],
+    },
     {
       label: "solana_borrow/2hop_cpmm_closed_form",
       kernel: "solana_optimal_cycle_borrow",
@@ -1291,6 +1328,8 @@ function main() {
       refTwin.ok,
       `${vec.label}: ok mismatch (node=${JSON.stringify(nodeRes)}, python=${JSON.stringify(refTwin)})`,
     );
+    if (vec.expectRefusal) assert.equal(nodeRes.ok, false, vec.label);
+    if (vec.expectedFee !== undefined) assert.equal(nodeRes.value.fee, vec.expectedFee.toString(), vec.label);
     if (fleetTwins.FLEET_KERNELS.includes(vec.kernel)) {
       // Third leg: the exact JS BigInt twin must agree with the native build bit for bit (values AND refusal text).
       let jsRes;

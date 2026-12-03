@@ -47,6 +47,7 @@ pub const DLMM_MAX_FEE_RATE: u128 = 100_000_000;
 pub const DLMM_BASIS_POINT_MAX: u128 = 10_000;
 /// Meteora's variable fee is ceil(control * (volatility_accumulator * bin_step)^2 / this).
 pub const DLMM_VARIABLE_FEE_SCALE: u128 = 100_000_000_000;
+pub const DLMM_MAX_BASE_FEE_POWER: u8 = 9;
 /// Token-2022's transfer fee is ceil(amount * bps / this), capped at the mint's maximum.
 pub const TRANSFER_FEE_BPS_DENOM: u32 = 10_000;
 /// A flash lender's referral share is ceil(protocol_fee * bps / this) on top of its fee (Kamino's rule).
@@ -637,6 +638,7 @@ pub struct Bin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DlmmFeeParams {
     pub base_factor: u16,
+    pub base_fee_power_factor: u8,
     pub filter_period: u16,
     pub decay_period: u16,
     pub reduction_factor: u16,
@@ -683,12 +685,20 @@ pub struct DlmmQuote {
 struct DlmmRefs {
     index_reference: i32,
     volatility_reference: u32,
+    base_fee_rate: u128,
 }
 
 fn dlmm_ready(p: &DlmmPool) -> Result<DlmmRefs, AmmError> {
     if p.bin_step == 0 {
         return Err(AmmError::Invalid("bin_step must be positive"));
     }
+    let power = p.params.base_fee_power_factor;
+    if power > DLMM_MAX_BASE_FEE_POWER {
+        return Err(AmmError::Invalid("base_fee_power_factor must be at most 9"));
+    }
+    let scale = 10u128.checked_pow(u32::from(power)).ok_or(AmmError::Overflow)?;
+    let base_fee_rate = (u128::from(p.params.base_factor) * u128::from(p.bin_step) * 10)
+        .checked_mul(scale).ok_or(AmmError::Overflow)?;
     if p.params.reduction_factor as u128 > DLMM_BASIS_POINT_MAX {
         return Err(AmmError::Invalid("reduction_factor above 10,000"));
     }
@@ -720,7 +730,7 @@ fn dlmm_ready(p: &DlmmPool) -> Result<DlmmRefs, AmmError> {
         .checked_sub(p.params.last_update_timestamp)
         .filter(|e| *e >= 0)
         .ok_or(AmmError::Invalid("the clock is before the pool's last update"))?;
-    let mut refs = DlmmRefs { index_reference: p.params.index_reference, volatility_reference: p.params.volatility_reference };
+    let mut refs = DlmmRefs { index_reference: p.params.index_reference, volatility_reference: p.params.volatility_reference, base_fee_rate };
     if elapsed >= p.params.filter_period as i64 {
         refs.index_reference = p.active_id;
         refs.volatility_reference = if elapsed < p.params.decay_period as i64 {
@@ -736,10 +746,8 @@ fn dlmm_ready(p: &DlmmPool) -> Result<DlmmRefs, AmmError> {
     Ok(refs)
 }
 
-/// base_factor * bin_step * 10 plus ceil(control * (va * bin_step)^2 / 10^11), at most 10 % (parts per 10^9). Cannot overflow:
-/// (u32 * u16)^2 * u32 stays below 2^128 - 2^113.
-fn dlmm_fee_rate(va: u32, bin_step: u16, base_factor: u16, control: u32) -> Result<u128, AmmError> {
-    let base = base_factor as u128 * bin_step as u128 * 10;
+/// Base fee plus ceil(control * (va * bin_step)^2 / 10^11), capped at 10 % (parts per 10^9).
+fn dlmm_fee_rate(va: u32, bin_step: u16, base: u128, control: u32) -> Result<u128, AmmError> {
     let variable = if control > 0 {
         let x = va as u128 * bin_step as u128;
         let v = (control as u128).checked_mul(x * x).ok_or(AmmError::Overflow)?;
@@ -747,7 +755,7 @@ fn dlmm_fee_rate(va: u32, bin_step: u16, base_factor: u16, control: u32) -> Resu
     } else {
         0
     };
-    Ok((base + variable).min(DLMM_MAX_FEE_RATE))
+    Ok(base.checked_add(variable).ok_or(AmmError::Overflow)?.min(DLMM_MAX_FEE_RATE))
 }
 
 /// One bin's exact-input swap (Meteora's rule): if the input covers the whole bin plus its fee, the bin is emptied and the fee is
@@ -785,7 +793,7 @@ fn dlmm_run(p: &DlmmPool, refs: DlmmRefs, amount_in: u64) -> Result<DlmmQuote, A
             active_id_end = bin.bin_id;
             let reserve_out = if p.swap_for_y { bin.reserve_y } else { bin.reserve_x };
             if reserve_out > 0 {
-                let rate = dlmm_fee_rate(va_end, p.bin_step, p.params.base_factor, p.params.variable_fee_control)?;
+                let rate = dlmm_fee_rate(va_end, p.bin_step, refs.base_fee_rate, p.params.variable_fee_control)?;
                 let (u, f, o) = dlmm_bin_swap(remaining, bin.price_x64, reserve_out, rate, p.swap_for_y)?;
                 remaining -= u;
                 used += u;
@@ -1223,7 +1231,15 @@ pub mod pybind {
     }
 
     fn dlmm_pool(value: &Bound<'_, PyAny>) -> PyResult<DlmmPool> {
-        let f = fields(value, "a DLMM pool", 19)?;
+        let f = items(value, "a DLMM pool", 20)?;
+        if f.len() < 19 {
+            return Err(PyValueError::new_err("a DLMM pool has 19 or 20 fields"));
+        }
+        let base_fee_power_factor = match f.get(19) {
+            Some(power) => u8::try_from(int_u16(power, "base_fee_power_factor")?)
+                .map_err(|_| PyValueError::new_err("base_fee_power_factor is out of range"))?,
+            None => 0,
+        };
         let bins = items(&f[2], "bins", MAX_BINS)?
             .iter()
             .map(|b| {
@@ -1245,6 +1261,7 @@ pub mod pybind {
             clock_unix_ts: int_i64(&f[4], "clock_unix_ts")?,
             params: DlmmFeeParams {
                 base_factor: int_u16(&f[5], "base_factor")?,
+                base_fee_power_factor,
                 filter_period: int_u16(&f[6], "filter_period")?,
                 decay_period: int_u16(&f[7], "decay_period")?,
                 reduction_factor: int_u16(&f[8], "reduction_factor")?,
@@ -1704,6 +1721,7 @@ mod tests {
     fn params(base_factor: u16, control: u32) -> DlmmFeeParams {
         DlmmFeeParams {
             base_factor,
+            base_fee_power_factor: 0,
             filter_period: 30,
             decay_period: 600,
             reduction_factor: 5_000,
@@ -1727,6 +1745,39 @@ mod tests {
             transfer_in: TransferFee::NONE,
             transfer_out: TransferFee::NONE,
         }
+    }
+
+    #[test]
+    fn dlmm_base_fee_power_scales_and_caps_the_fee() {
+        let mut pool = dl(0, &[(0, Q, 0, 2_000_000)], true, params(1_000, 0), 1_000);
+        pool.bin_step = 20;
+        for (power, fee) in [(0, 200), (1, 2_000), (2, 20_000), (9, 100_000)] {
+            pool.params.base_fee_power_factor = power;
+            let quote = dlmm_quote(&pool, 1_000_000).unwrap();
+            assert_eq!((quote.fee, quote.amount_out_net), (fee, 1_000_000 - fee));
+        }
+        // One bin away, va = 10,000. Only the base fee scales with the power.
+        pool.active_id = 1;
+        pool.params.index_reference = 1;
+        pool.params.variable_fee_control = 100_000;
+        pool.params.base_fee_power_factor = 1;
+        assert_eq!(dlmm_quote(&pool, 1_000_000).unwrap().fee, 2_040);
+    }
+
+    #[test]
+    fn dlmm_refuses_invalid_power_and_overflow() {
+        let mut pool = dl(0, &[], true, params(1_000, 0), 1_000);
+        for power in [10, 39, u8::MAX] {
+            pool.params.base_fee_power_factor = power;
+            assert!(matches!(dlmm_quote(&pool, 0), Err(AmmError::Invalid(_))));
+        }
+        assert!(u8::try_from(-1_i32).is_err());
+        assert!(u8::try_from(256_u16).is_err());
+        assert_eq!(dlmm_fee_rate(1, 1, u128::MAX, 1), Err(AmmError::Overflow));
+
+        pool.params.base_fee_power_factor = 1;
+        pool.bins.push(Bin { bin_id: 0, price_x64: Q, reserve_x: 0, reserve_y: u64::MAX });
+        assert_eq!(dlmm_quote(&pool, 1), Err(AmmError::Overflow));
     }
 
     #[test]
@@ -1757,8 +1808,8 @@ mod tests {
         let bins = [(0, Q, 0, 1_000_000)];
         let early = dlmm_quote(&dl(0, &bins, true, p, 1_029), 1_000_000).unwrap();
         assert_eq!(early.volatility_accumulator_end, 30_000);
-        assert_eq!(dlmm_fee_rate(30_000, 1, 10_000, 40_000), Ok(100_360));
-        assert_eq!(dlmm_fee_rate(30_000, 10, 10_000, 40_000), Ok(1_000_000 + 36_000));
+        assert_eq!(dlmm_fee_rate(30_000, 1, 100_000, 40_000), Ok(100_360));
+        assert_eq!(dlmm_fee_rate(30_000, 10, 1_000_000, 40_000), Ok(1_000_000 + 36_000));
         assert_eq!(early.fee, 101);
         // past the filter period the reference resets to the active bin: no variable fee for the active bin itself
         let late = dlmm_quote(&dl(0, &bins, true, p, 1_030), 1_000_000).unwrap();
@@ -1780,7 +1831,7 @@ mod tests {
         // the accumulator is capped, and the total fee at 10 %
         d.max_volatility_accumulator = 5_000;
         assert_eq!(dlmm_quote(&dl(0, &bins, true, d, 1_000), 10).unwrap().volatility_accumulator_end, 5_000);
-        assert_eq!(dlmm_fee_rate(u32::MAX, u16::MAX, u16::MAX, u32::MAX), Ok(DLMM_MAX_FEE_RATE));
+        assert_eq!(dlmm_fee_rate(u32::MAX, u16::MAX, DLMM_MAX_FEE_RATE, u32::MAX), Ok(DLMM_MAX_FEE_RATE));
     }
 
     #[test]
@@ -1843,7 +1894,7 @@ mod tests {
             prop_assert_eq!(q.exhausted, q.amount_in_used < q.amount_in_pool);
             if q.exhausted { prop_assert_eq!(q.amount_out as u128, held) }
             if pool.params.variable_fee_control == 0 {
-                let rate = dlmm_fee_rate(0, pool.bin_step, pool.params.base_factor, 0).unwrap();
+                let rate = dlmm_fee_rate(0, pool.bin_step, dlmm_ready(&pool).unwrap().base_fee_rate, 0).unwrap();
                 prop_assert!(q.fee as u128 * DLMM_FEE_PRECISION >= q.amount_in_used as u128 * rate);
             }
         }

@@ -11,6 +11,7 @@ import math
 import random
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -22,6 +23,67 @@ from apex import maker_exec as ME
 from apex import rust_build as RB
 
 rust = pytest.mark.skipif(not CB.available(), reason="apex_core is not built here")
+
+
+@pytest.mark.parametrize("power, fee", [(0, 200), (1, 2_000), (2, 20_000), (9, 100_000)])
+def test_dlmm_base_fee_power(monkeypatch, power, fee):
+    monkeypatch.setenv(CB.SWITCH, "0")
+    result = CB.fast_dlmm_bin_quote(
+        1_000_000, 0, 20, [(0, 1 << 64, 0, 2_000_000)], True, 0,
+        base_factor=1_000, base_fee_power_factor=power, filter_period=0, decay_period=0,
+        reduction_factor=0, variable_fee_control=0, max_volatility_accumulator=0,
+        volatility_accumulator=0, volatility_reference=0, index_reference=0, last_update_timestamp=0,
+    )
+    assert result["fee"] == fee
+    assert result["amount_out_net"] == 1_000_000 - fee
+
+
+@pytest.mark.parametrize("power", [-1, 10, 256, 1 << 128, True, 1.0])
+def test_dlmm_refuses_bad_power_even_without_bins(monkeypatch, power):
+    monkeypatch.setenv(CB.SWITCH, "0")
+    with pytest.raises(ValueError, match="base_fee_power_factor"):
+        CB.fast_dlmm_bin_quote(
+            0, 0, 20, [], True, 0, base_factor=1_000, base_fee_power_factor=power,
+            filter_period=0, decay_period=0, reduction_factor=0, variable_fee_control=0,
+            max_volatility_accumulator=0, volatility_accumulator=0, volatility_reference=0,
+            index_reference=0, last_update_timestamp=0,
+        )
+
+
+@pytest.fixture
+def failing_jito_kernel(monkeypatch):
+    def fail(*_):
+        raise RuntimeError("native EV failure")
+
+    monkeypatch.setattr(CB, "_core", SimpleNamespace(
+        speed_stack_contract=CB.speed_stack_contract, eval_jito_ev_lamports=fail,
+    ))
+
+
+@pytest.mark.parametrize("mode", [None, "auto"])
+def test_jito_ev_logs_native_failure_and_falls_back(monkeypatch, caplog, failing_jito_kernel, mode):
+    if mode is None:
+        monkeypatch.delenv(CB.SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(CB.SWITCH, mode)
+    assert CB.fast_jito_ev_lamports(10, 1, 2, 3, 0) == (True, 4)
+    assert "eval_jito_ev_lamports" in caplog.text
+    assert "native EV failure" in caplog.text
+
+
+@pytest.mark.parametrize("mode, require_rust", [("strict", False), ("auto", True)])
+def test_jito_ev_propagates_native_failure_in_strict_mode(monkeypatch, failing_jito_kernel, mode, require_rust):
+    monkeypatch.setenv(CB.SWITCH, mode)
+    with pytest.raises(RuntimeError, match="native EV failure"):
+        CB.fast_jito_ev_lamports(10, 1, 2, 3, 0, require_rust=require_rust)
+
+
+@pytest.mark.parametrize("mode, require_rust", [("strict", False), ("0", True)])
+def test_jito_ev_requires_native_route_in_strict_mode(monkeypatch, mode, require_rust):
+    monkeypatch.setattr(CB, "_core", None)
+    monkeypatch.setenv(CB.SWITCH, mode)
+    with pytest.raises(CB.RustCoreMissing, match="eval_jito_ev_lamports"):
+        CB.fast_jito_ev_lamports(10, 1, 2, 3, 0, require_rust=require_rust)
 
 
 def same(a, b) -> bool:
