@@ -327,8 +327,10 @@ export function createGasTelemetry({ rpc, address = null, floorWei = DEFAULT_GAS
     },
     fields() {
       const fresh = s.balance != null && now() - s.at <= maxAgeMs;
-      return { gasAsset: "HYPE", operatorAddress: s.address, operatorBalanceWei: s.balance?.toString() ?? null, gasObservedAtMs: s.at, gasFloorWei: floorWei.toString(),
-        gasFresh: fresh, gasFloorBreached: fresh ? s.balance < floorWei : null, gas_balance_base_units: fresh ? s.balance.toString() : null, gasError: s.error };
+      // the supervisor's balance keys exist ONLY while fresh: absent = MISSING (fail closed armed, not a false breach)
+      const bal = fresh ? s.balance.toString() : undefined;
+      return { gasAsset: "HYPE", operatorAddress: s.address, operatorBalanceWei: bal, gas_balance_base_units: bal, lastOperatorBalanceWei: s.balance?.toString() ?? null,
+        gasObservedAtMs: s.at, gasFloorWei: floorWei.toString(), gasFresh: fresh, gasFloorBreached: fresh ? s.balance < floorWei : null, gasError: s.error };
     },
   };
 }

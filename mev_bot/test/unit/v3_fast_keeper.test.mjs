@@ -934,8 +934,9 @@ describe("W58 [P0] operator gas telemetry for the fleet supervisor's gas-floor w
     let t = 5_000;
     let reply = hex(6n * 10n ** 17n);
     const g = createGasTelemetry({ rpc: { call: async (m, p) => (m === "eth_getBalance" && p[1] === "latest" ? reply : null) }, address: A, now: () => t });
-    const sup = (f) => evaluateGasFloor({ gasAsset: "HYPE" }, f, { liveArmed: true });
-    assert.equal(g.fields().gas_balance_base_units, null);
+    // the supervisor sees exactly what keeper_status.json carries (JSON round trip: undefined keys are absent), on our clock
+    const sup = (f) => evaluateGasFloor({ gasAsset: "HYPE" }, JSON.parse(JSON.stringify(f)), { liveArmed: true, now: t });
+    assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(g.fields())), "operatorBalanceWei"), false, "no reading yet: no balance key at all");
     assert.equal(sup(g.fields()).status, "MISSING_TELEMETRY_FAIL_CLOSED");
     assert.equal(await g.refresh(), true);
     let f = g.fields();
@@ -953,8 +954,9 @@ describe("W58 [P0] operator gas telemetry for the fleet supervisor's gas-floor w
     assert.equal(sup(f).status, "GAS_FLOOR_BREACHED");
     t += 31_000;
     f = g.fields();
-    assert.equal(f.operatorBalanceWei, "400000000000000001", "the last reading stays visible");
-    assert.equal(f.gas_balance_base_units, null, "but a stale reading is not served to the supervisor");
+    assert.equal(f.lastOperatorBalanceWei, "400000000000000001", "the last reading stays visible");
+    assert.equal(f.operatorBalanceWei, undefined, "but a stale reading is not served to the supervisor (stricter than its own 180 s)");
+    assert.equal(f.gas_balance_base_units, undefined);
     assert.equal(sup(f).status, "MISSING_TELEMETRY_FAIL_CLOSED");
     reply = "0xnot-hex";
     assert.equal(await g.refresh(), false);
@@ -1005,6 +1007,9 @@ describe("W58 [P0] operator gas telemetry for the fleet supervisor's gas-floor w
       assert.equal(st.gas_balance_base_units, BigInt(chain.balance).toString());
       assert.equal(typeof st.gasObservedAtMs, "number");
       assert.equal(st.gasFloorWei, "500000000000000000");
+      const verdict = evaluateGasFloor({ gasAsset: "HYPE" }, st, { liveArmed: true });   // the live supervisor, real clock
+      assert.equal(verdict.observed_base_units, BigInt(chain.balance).toString());
+      assert.ok(["OK", "GAS_FLOOR_BREACHED"].includes(verdict.status), verdict.status);
     }
   });
 });
