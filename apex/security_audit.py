@@ -163,14 +163,22 @@ ALLOWED_V2_HOSTS = frozenset({"tailscale.com", "hc-ping.com"})
 
 # --------------------------------------------------------------------------- detection rules
 _KEY_VAR_NAMES = (
-    r"(?:[A-Za-z0-9_]+_)?PRIVATE_KEY|"
+    r"(?:[A-Za-z0-9_]+_)?(?:PRIVATE_KEY|SECRET_KEY|RELAY_AUTH_KEY)|"
     r"APEX_SOL_PRIVATE_KEY|APEX_SUI_PRIVATE_KEY|APEX_EVM_OPERATOR_PRIVATE_KEY|"
     r"APEX_ATOM_SOLVER_KEY|APEX_TELEGRAM_BOT_TOKEN|"
+    r"(?:SOL_JITO|MEME_JITO)_(?:JUPITER_API_KEY|SWAP_API_KEY|AUTH_UUID)|"
     r"APEX_[A-Za-z0-9_]+_(?:KEY|TOKEN)|"
     r"(?:[A-Za-z0-9_]+_)?BOT_TOKEN|"
     r"HL_MAINNET_AGENT_KEY|HL_TESTNET_KEY|APEX_TOKEN"
 )
 _KEY_VAR_RE = re.compile(rf"\b(?:{_KEY_VAR_NAMES})\b")
+
+# File-level Solana keypair byte-array detector (catches multi-line 32..64-byte arrays assigned to a
+# key variable AND standalone bare 64-byte solana-keygen JSON/JS arrays with exact 0..255 byte bounds).
+_U8 = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_SOL_KEYPAIR_TEXT_RE = re.compile(
+    rf"""(?:\b(?:{_KEY_VAR_NAMES})\b['"\)\]]*\s*(?:[:=]|\|\||\?\?|\bor\b)\s*['"]?\[\s*(?:{_U8}\s*,\s*){{31,63}}{_U8}\s*,?\s*\]["']?|\[\s*(?:{_U8}\s*,\s*){{63}}{_U8}\s*,?\s*\])"""
+)
 
 # Reviewed public on-chain bytes32 digests in mev_bot/ (Aave V3 Borrow topic0 + 12 Morpho Blue market IDs).
 KNOWN_PUBLIC_EVM_BYTES32 = frozenset({
@@ -206,7 +214,7 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "telegram_bot_token",
-        re.compile(r"(?:\bbot|\b)\d{6,14}:AA[A-Za-z0-9_-]{25,}\b"),
+        re.compile(r"(?:\bbot|(?<![A-Za-z0-9_]))\d{6,14}:(?:AA[A-Za-z0-9_-]{24,}|[A-Za-z0-9_-]{33,})(?![A-Za-z0-9_-])"),
         "Hardcoded Telegram bot token",
     ),
     (
@@ -240,6 +248,11 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
         "Hardcoded secret credential assigned to key variable",
     ),
     (
+        "env_secret_unquoted",
+        re.compile(rf"""(?:^\s*|\bexport\s+|\$env:)(?:{_KEY_VAR_NAMES})\s*=\s*([A-Za-z0-9_+/=:-]{{20,}})(?=\s*(?:#|$))"""),
+        "Hardcoded unquoted secret credential assigned to key variable",
+    ),
+    (
         "bare_hex64_key",
         re.compile(rf"""\b(?:{_KEY_VAR_NAMES})\b['"\)\]]*\s*(?:[:=]|\|\||\?\?|\bor\b|,)\s*['"]?([0-9a-fA-F]{{64}})(?![0-9a-fA-F])"""),
         "Hardcoded bare 64-hex private key assigned to key variable",
@@ -250,14 +263,14 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
         "Hardcoded bare Base58 private key assigned to key variable",
     ),
     (
-        "sol_keypair_array",
-        re.compile(rf"""\b(?:{_KEY_VAR_NAMES})\b['"\)\]]*\s*(?:[:=]|\|\||\?\?|\bor\b)\s*['"]?\[\s*(?:\d{{1,3}}\s*,\s*){{31,63}}\d{{1,3}}\s*\]["']?"""),
-        "Hardcoded Solana byte-array private key assigned to key variable",
+        "sol_base58_private_key",
+        re.compile(r"(?<![A-Za-z0-9_/+=.-])[1-9A-HJ-NP-Za-km-z]{85,92}(?![A-Za-z0-9_/+=.-])"),
+        "Hardcoded standalone 64-byte Base58 Solana private key",
     ),
     (
         "private_rpc_url",
         re.compile(
-            r"""(?:https?|wss?|grpcs?)://(?:[A-Za-z0-9._-]+\.)?(?:quiknode\.pro/([A-Za-z0-9_-]{12,})|(?:alchemy\.com|alchemyapi\.io)/v2/([A-Za-z0-9_-]{12,})|infura\.io/(?:ws/)?v3/([A-Za-z0-9_-]{12,})|p2pify\.com/([A-Za-z0-9_-]{12,})|helius-rpc\.com/\?(?:[^'"\s]*&)?api-key=([A-Za-z0-9_-]{12,})|rpcpool\.com/([A-Za-z0-9_-]{12,})|blastapi\.io/([A-Za-z0-9_-]{12,})|nodereal\.io/v1/([A-Za-z0-9_-]{12,})|ankr\.com/[A-Za-z0-9_-]+/([0-9a-fA-F]{32,}))""",
+            r"""(?:https?|wss?|grpcs?)://(?:[A-Za-z0-9._-]+\.)?(?:quiknode\.pro(?::\d{1,5})?/([A-Za-z0-9_-]{12,})|(?:alchemy\.com|alchemyapi\.io)(?::\d{1,5})?/v2/([A-Za-z0-9_-]{12,})|infura\.io(?::\d{1,5})?/(?:ws/)?v3/([A-Za-z0-9_-]{12,})|p2pify\.com(?::\d{1,5})?/([A-Za-z0-9_-]{12,})|helius-rpc\.com(?::\d{1,5})?/\?(?:[^'"\s]*&)?api-key=([A-Za-z0-9_-]{12,})|rpcpool\.com(?::\d{1,5})?/([A-Za-z0-9_-]{12,})|blastapi\.io(?::\d{1,5})?/([A-Za-z0-9_-]{12,})|nodereal\.io(?::\d{1,5})?/v1/([A-Za-z0-9_-]{12,})|ankr\.com(?::\d{1,5})?/[A-Za-z0-9_-]+/([0-9a-fA-F]{32,}))""",
             re.IGNORECASE,
         ),
         "Hardcoded private RPC URL containing literal API/path token",
@@ -404,6 +417,16 @@ def _host_allowed(host: str, allowlist: frozenset[str]) -> bool:
     return any(h == domain or h.endswith("." + domain) for domain in allowlist)
 
 
+_PLACEHOLDER_FILTERED_RULES = frozenset({
+    "env_secret_literal",
+    "env_secret_unquoted",
+    "bare_base58_key",
+    "sol_base58_private_key",
+    "private_rpc_url",
+    "telegram_bot_token",
+})
+
+
 # --------------------------------------------------------------------------- check 1: hardcoded secrets
 def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
     findings: List[Finding] = []
@@ -417,7 +440,7 @@ def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
                     if rule_id == "hex64_key":
                         if m.group(0).rstrip("n").lower() in _KNOWN_PUBLIC_HEX64 and not _KEY_VAR_RE.search(line):
                             continue
-                    elif rule_id in {"env_secret_literal", "bare_base58_key", "private_rpc_url"}:
+                    elif rule_id in _PLACEHOLDER_FILTERED_RULES:
                         token_val = next((g for g in m.groups() if g), m.group(0)).upper()
                         if any(marker in token_val for marker in _PLACEHOLDER_MARKERS):
                             continue
@@ -432,6 +455,17 @@ def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
                         )
                     )
                     break
+        for m in _SOL_KEYPAIR_TEXT_RE.finditer(text):
+            findings.append(
+                Finding(
+                    check_id="hardcoded_secrets.sol_keypair_array",
+                    severity="CRITICAL",
+                    file=rel,
+                    line=_line_number_for_offset(text, m.start()),
+                    message="Hardcoded Solana byte-array private key",
+                    snippet=" ".join(m.group(0).split())[:120],
+                )
+            )
     return findings, len(files)
 
 

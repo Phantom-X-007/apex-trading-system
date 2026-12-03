@@ -158,6 +158,15 @@ def test_real_repo_passes_7_of_7_and_scans_all_15_source_dirs() -> None:
         ), f"Excluded subdir leaked into scan for {bot_dir}"
 
 
+def test_war_room_stage1_audit_coverage_reports_full_live_signing_coverage() -> None:
+    from apex.app import war_room_data as wrd
+
+    cov = wrd._stage1_audit_coverage()
+    assert cov["static_audit_covers_all_live_signing_dirs"] is True
+    assert cov["live_signing_dirs_in_fingerprint"] is True
+    assert set(cov["live_signing_dirs"]).issubset(set(cov["static_audit_source_dirs"] or ()))
+
+
 # --------------------------------------------------------------------------- 2. Injected secrets in Stage 1 bots
 def test_catches_sui_bech32_private_key_in_sui_mev_bot(tmp_path: Path) -> None:
     _make_clean_repo(tmp_path)
@@ -366,3 +375,152 @@ def test_bot_test_and_build_dirs_excluded_while_core_dirs_stay_scanned(tmp_path:
     report = sa.run_audit(tmp_path)
     assert report["ok"] is False
     assert any(f["file"] == "scripts/test/leak.py" for f in report["findings"])
+
+
+# --------------------------------------------------------------------------- 5. Carbon review hardening regressions
+@pytest.mark.parametrize(
+    ("filename", "payload"),
+    [
+        (
+            "meme_jito_bot/tg_non_aa.mjs",
+            'const TG = "' + "1234567890" + ":" + "BB" + "HdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1" + '";\n',
+        ),
+        (
+            "meme_jito_bot/tg_trailing_dash.mjs",
+            'const TG = "' + "1234567890" + ":AA" + "HdqTcvCH1vGWJxfSeofSAs0K5PALDsa-" + '";\n',
+        ),
+        (
+            "meme_jito_bot/tg_url_non_aa_dash.mjs",
+            'const U = "https://api.telegram.org/bot' + "987654321" + ":" + "XY" + "AbCdEfGhIjKlMnOpQrStUvWxYz012345-" + '/sendMessage";\n',
+        ),
+    ],
+)
+def test_fix1_telegram_non_aa_and_trailing_dash_caught_while_placeholder_allowed(
+    tmp_path: Path, filename: str, payload: str
+) -> None:
+    _make_clean_repo(tmp_path)
+    (tmp_path / filename).write_text(payload, encoding="utf-8")
+    report = sa.run_audit(tmp_path)
+    assert report["ok"] is False
+    assert any(
+        f["check_id"] == "hardcoded_secrets.telegram_bot_token" and f["file"] == filename
+        for f in report["findings"]
+    ), f"Expected telegram_bot_token in {filename}, got {report['findings']}"
+
+    # Placeholder Telegram token remains allowed.
+    (tmp_path / filename).write_text(
+        'const TG = "' + "1234567890" + ":AA" + "YOUR_TELEGRAM_TOKEN_PLACEHOLDER_XX" + '";\n',
+        encoding="utf-8",
+    )
+    assert sa.run_audit(tmp_path)["ok"] is True
+
+
+def test_fix2_multiline_and_standalone_solana_keypair_arrays_caught_without_double_report(tmp_path: Path) -> None:
+    _make_clean_repo(tmp_path)
+    bytes64 = [str((i * 17 + 47) % 256) for i in range(64)]
+
+    # 1) Standalone bare 64-byte solana-keygen JSON file (no var name).
+    bare_json = tmp_path / "sol_jito_bot/operator_keypair.json"
+    bare_json.write_text("[" + ",".join(bytes64) + "]\n", encoding="utf-8")
+    rep1 = sa.run_audit(tmp_path)
+    assert rep1["ok"] is False
+    hits1 = [f for f in rep1["findings"] if f["check_id"] == "hardcoded_secrets.sol_keypair_array"]
+    assert len(hits1) == 1 and hits1[0]["file"] == "sol_jito_bot/operator_keypair.json" and hits1[0]["line"] == 1
+    bare_json.unlink()
+
+    # 2) Multi-line 64-byte array with trailing comma in JSON/JS.
+    ml_json = tmp_path / "sol_jito_bot/multiline_keypair.json"
+    rows = [", ".join(bytes64[i : i + 8]) for i in range(0, 64, 8)]
+    ml_json.write_text("\n\n[\n  " + ",\n  ".join(rows) + ",\n]\n", encoding="utf-8")
+    rep2 = sa.run_audit(tmp_path)
+    assert rep2["ok"] is False
+    hits2 = [f for f in rep2["findings"] if f["check_id"] == "hardcoded_secrets.sol_keypair_array"]
+    assert len(hits2) == 1 and hits2[0]["file"] == "sol_jito_bot/multiline_keypair.json" and hits2[0]["line"] == 3
+    ml_json.unlink()
+
+    # 3) Multi-line 32-byte seed assigned to key variable, and single-line keypair array reports once.
+    seed32 = [str((i * 11 + 5) % 256) for i in range(32)]
+    ml_js = tmp_path / "meme_jito_bot/multiline_seed.mjs"
+    ml_js.write_text(
+        "const APEX_SOL_PRIVATE_KEY = [\n  " + ",\n  ".join(seed32) + "\n];\n",
+        encoding="utf-8",
+    )
+    rep3 = sa.run_audit(tmp_path)
+    assert rep3["ok"] is False
+    hits3 = [f for f in rep3["findings"] if f["check_id"] == "hardcoded_secrets.sol_keypair_array"]
+    assert len(hits3) == 1 and hits3[0]["file"] == "meme_jito_bot/multiline_seed.mjs"
+    ml_js.unlink()
+
+    # 4) Benign 64-element array with values > 255 (not u8 bytes) must NOT falsely trigger.
+    benign = tmp_path / "sol_jito_bot/slot_offsets.json"
+    benign.write_text("[" + ",".join(str(1000 + i) for i in range(64)) + "]\n", encoding="utf-8")
+    assert sa.run_audit(tmp_path)["ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("filename", "payload", "expected_id"),
+    [
+        (
+            "keepers_evm/relay_leak.mjs",
+            'const KEEPER_RELAY_AUTH_KEY = "' + "relay_auth_secret_token_987654" + '";\n',
+            "hardcoded_secrets.env_secret_literal",
+        ),
+        (
+            "sol_jito_bot/env.example",
+            "SOL_JITO_JUPITER_API_KEY=" + "jup_live_secret_token_0123456789" + "\n",
+            "hardcoded_secrets.env_secret_unquoted",
+        ),
+        (
+            "meme_jito_bot/env.example",
+            "MEME_JITO_SWAP_API_KEY=" + "swap_live_secret_token_0123456789" + "\n",
+            "hardcoded_secrets.env_secret_unquoted",
+        ),
+        (
+            "sol_jito_bot/jito_uuid_leak.mjs",
+            'const SOL_JITO_AUTH_UUID = "' + "11111111-2222-3333-4444-555555555555" + '";\n',
+            "hardcoded_secrets.env_secret_literal",
+        ),
+        (
+            "sui_mev_bot/env.example",
+            "APEX_SUI_PRIVATE_KEY=" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890abcdef==" + "\n",
+            "hardcoded_secrets.env_secret_unquoted",
+        ),
+        (
+            "sui_mev_bot/run.sh",
+            "export APEX_SUI_PRIVATE_KEY=" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890abcdef==" + " # inline comment\n",
+            "hardcoded_secrets.env_secret_unquoted",
+        ),
+        (
+            "sol_jito_bot/standalone_b58.mjs",
+            'export const S = "' + "4wBqpZM9xaSheZzJSMawUHDgZ7miWfSsxmfVF5jpcWp28F5G1f9Q1s7E8Z1p2Y3x4W5v6U7t8S9rAbCdEfGhJkMn" + '";\n',
+            "hardcoded_secrets.sol_base58_private_key",
+        ),
+        (
+            "sol_jito_bot/grpcs_port_leak.mjs",
+            'const GRPC = "grpcs://my-node.rpcpool.com:443/' + "a1b2c3d4e5f6g7h8i9j0" + '";\n',
+            "hardcoded_secrets.private_rpc_url",
+        ),
+    ],
+)
+def test_fix3_bot_env_vars_unquoted_env_standalone_base58_and_grpcs_port_caught(
+    tmp_path: Path, filename: str, payload: str, expected_id: str
+) -> None:
+    _make_clean_repo(tmp_path)
+    (tmp_path / filename).write_text(payload, encoding="utf-8")
+    report = sa.run_audit(tmp_path)
+    assert report["ok"] is False
+    assert any(
+        f["check_id"] == expected_id and f["file"] == filename
+        for f in report["findings"]
+    ), f"Expected {expected_id} in {filename}, got {report['findings']}"
+
+
+def test_fix3_unquoted_placeholders_remain_allowed(tmp_path: Path) -> None:
+    _make_clean_repo(tmp_path)
+    (tmp_path / "sol_jito_bot/env.example").write_text(
+        "SOL_JITO_JUPITER_API_KEY=YOUR_JUPITER_API_KEY\n"
+        "SOL_JITO_AUTH_UUID=YOUR_JITO_UUID\n"
+        "SOL_RPC_FALLBACK_URL=grpcs://my-node.rpcpool.com:443/YOUR_TRITON_TOKEN\n",
+        encoding="utf-8",
+    )
+    assert sa.run_audit(tmp_path)["ok"] is True
