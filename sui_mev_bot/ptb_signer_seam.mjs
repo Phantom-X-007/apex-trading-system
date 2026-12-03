@@ -14,6 +14,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { epochMs, suiGasMist } from './ptb_builder.mjs';
 import { redactUrl } from './sui_rpc.mjs';
 import {
@@ -26,6 +27,8 @@ export const SUI_SIGNER_SEAM_SCHEMA = 'apex.sui_mev_bot.ptb_signer_seam.v1';
 export const LIVE_BROADCAST_CAPABLE = false;
 export const LANE_B_PROMOTION_REQUIRED = true;
 export const DISARMED_EXIT_CODE = 2;
+/** Grace after a frozen request's `expiresAtMs` before an unresolved pending submission is quarantined & cleared. */
+export const DEFAULT_PENDING_RECONCILE_GRACE_MS = 120_000;
 
 const stringify = (value) => JSON.stringify(value, (_, entry) => (typeof entry === 'bigint' ? entry.toString() : entry));
 
@@ -186,11 +189,94 @@ export function createPtbSubmissionSeam({
   unlink,
   valueInMist,
   onSettled = null,
+  readPending = (path) => readFileSync(path, 'utf8'),
+  pendingReconcileGraceMs = DEFAULT_PENDING_RECONCILE_GRACE_MS,
 }) {
   const seam = resolveSignerSeam({ signer, verifyTreasury });
+  // `gasPool` may be a pool instance or a getter (the keeper loads real coin refs from chain lazily).
+  const currentPool = () => (typeof gasPool === 'function' ? gasPool() : gasPool);
+  // Structured signers may expose a lookup even when not (yet) sign-ready (e.g. the disarmed Lane A stub).
+  const lookup = seam.reconcilePending
+    ?? (signer && typeof signer === 'object' && typeof signer.reconcilePending === 'function'
+      ? (fingerprint) => signer.reconcilePending(fingerprint)
+      : null);
+
+  /**
+   * Reconcile an on-disk `submission_pending` lock so an ambiguous submission can never deadlock the keeper:
+   *   - signer lookup reports `success` / `failure` -> settle the lease from the tx effects, clear the lock;
+   *   - still unknown after `expiresAtMs + pendingReconcileGraceMs` -> quarantine the gas coin & owned objects
+   *     (`needsResync`, so a late-landing tx can never be equivocated) and clear the lock;
+   *   - otherwise keep the lock (fail closed). Never re-sends anything ("lookup first, never blindly resend").
+   */
+  async function reconcilePending() {
+    let raw;
+    try {
+      raw = readPending(pendingPath);
+    } catch (err) {
+      if (err?.code === 'ENOENT') return Object.freeze({ action: 'NONE', reason: 'NO_PENDING_SUBMISSION' });
+      return Object.freeze({ action: 'KEEP', reason: 'PENDING_READ_FAILED' });
+    }
+    let pending;
+    try {
+      pending = JSON.parse(String(raw).trim());
+    } catch {
+      pending = null;
+    }
+    if (!pending || typeof pending !== 'object' || typeof pending.fingerprint !== 'string') {
+      return Object.freeze({ action: 'KEEP', reason: 'PENDING_CORRUPT_MANUAL_REVIEW' });
+    }
+    const pool = currentPool();
+    const nowMs = epochMs(now());
+    const expiresAtMs = Number.isSafeInteger(Number(pending.expiresAtMs))
+      ? Number(pending.expiresAtMs)
+      : (Number.isSafeInteger(Number(pending.timestampMs)) ? Number(pending.timestampMs) + Number(config.maxAgeMs ?? 0) : 0);
+
+    let res = null;
+    if (lookup) {
+      try {
+        res = await lookup(pending.fingerprint);
+      } catch {
+        res = null;
+      }
+    }
+    const status = res && typeof res === 'object' ? res.status : null;
+    if (status === 'success' || status === 'failure') {
+      const spent = res.gasUsed ? suiGasMist(res.gasUsed) : 0n;
+      if (status === 'failure' && spent > 0n) breaker.recordRevert(spent, now());
+      if (pool && pending.ptbId) {
+        try {
+          pool.releasePtb({
+            ptbId: pending.ptbId,
+            gasSpentMist: spent > 0n ? spent : 0n,
+            settled: true,
+            effects: res.effects ?? null,
+            env: { SUI_MEV_LIVE_ARMED: '0' },
+          });
+        } catch {
+          // No active lease (e.g. after a restart): the coin refs are re-read from chain on load.
+        }
+      }
+      unlink(pendingPath);
+      onSettled?.({ outcome: res, spent, gasCoinId: pending.gasCoinId ?? null });
+      return Object.freeze({ action: 'CLEARED', reason: status === 'success' ? 'RECONCILED_CONFIRMED' : 'RECONCILED_REVERTED' });
+    }
+    if (nowMs > expiresAtMs + pendingReconcileGraceMs) {
+      if (pool && pending.ptbId) {
+        try {
+          pool.quarantinePtb({ ptbId: pending.ptbId, env: { SUI_MEV_LIVE_ARMED: '0' } });
+        } catch {
+          // Lease already gone; nothing to quarantine in memory.
+        }
+      }
+      unlink(pendingPath);
+      return Object.freeze({ action: 'CLEARED', reason: 'RECONCILED_EXPIRED_QUARANTINED' });
+    }
+    return Object.freeze({ action: 'KEEP', reason: lookup ? 'RECONCILIATION_WAITING' : 'RECONCILIATION_WAITING_FOR_EXPIRY' });
+  }
 
   async function submit({ row, bytes, gasPrice, head, headFetchedAtMs, report, ptbId }) {
     if (!seam.ready) return seam.reason;
+    const gasPool = currentPool();
 
     const netFloor = valueInMist(row.ptb.minProfitUnits, row.ptb.assetType, row.valuation);
     if (netFloor < config.minNetProfitMist + config.maxGasBudgetMist) return 'LIVE_PROFIT_FLOOR_REQUIRED';
@@ -276,6 +362,7 @@ export function createPtbSubmissionSeam({
           ptbId,
           gasCoinId: lease?.leasedGasCoinId ?? null,
           timestampMs: epochMs(now()),
+          expiresAtMs: request.expiresAtMs,
         })) + '\n',
       );
     } catch {
@@ -319,6 +406,7 @@ export function createPtbSubmissionSeam({
           gasSpentMist: clampedDebit,
           settled: true,
           bumpedOwnedVersions: outcome.bumpedOwnedVersions ?? null,
+          effects: outcome.effects ?? null,
           env: { SUI_MEV_LIVE_ARMED: '0' },
         });
         report.gasPoolStatus = gasPool.poolStatus();
@@ -343,6 +431,7 @@ export function createPtbSubmissionSeam({
     ready: seam.ready,
     reason: seam.reason,
     submit,
+    reconcilePending,
   });
 }
 

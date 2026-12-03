@@ -49,7 +49,7 @@ export const VALID_NEIGHBOR_VENUES = Object.freeze(new Set(["univ4", "univ3", "c
 
 // Fluid DexResolver / VaultResolver read-only selectors for Multicall3 probing
 export const FLUID_GET_POOL_RESERVES_SELECTOR = "0x0902f1ac"; // getReserves() compatible probe
-export const FLUID_VAULT_ENTIRE_DATA_SELECTOR = "0x3c91f9a2"; // getVaultEntireData(address)
+export const FLUID_VAULT_ENTIRE_DATA_SELECTOR = "0x09c062e2"; // keccak("getVaultEntireData(address)")[:4] (Wave 58 fix; was 0x3c91f9a2)
 
 export const DEFAULT_FLUID_LIQ_CONFIG = Object.freeze({
   minNetProfitUsdMicros: 5_000_000n, // $5.00

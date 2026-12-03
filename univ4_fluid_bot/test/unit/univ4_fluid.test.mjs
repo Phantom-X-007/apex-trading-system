@@ -790,7 +790,8 @@ describe("Read-Only RPC Allowlist, Pure-BigInt Multicall3 & Failover", () => {
 
     // End-to-end Multicall3 probe for UniV4 StateView & Fluid Reserves
     const poolId = `0x${"ab".repeat(32)}`;
-    const mockSlot0 = `0x${padUint256(79228162514264337593543950336n)}${padUint256(0n)}${padUint256(0n)}${padUint256(LP_FEE_DYNAMIC_FLAG)}`;
+    // Wave 58: slot0.lpFee is the hook-written CURRENT fee (3000 pips), never the flag; the flag lives in PoolKey.fee
+    const mockSlot0 = `0x${padUint256(79228162514264337593543950336n)}${padUint256(0n)}${padUint256(0n)}${padUint256(3_000n)}`;
     const mockLiq = `0x${padUint256(5_000_000n)}`;
     const mockRes = `0x${padUint256(10_000n)}${padUint256(20_000n)}`;
 
@@ -810,10 +811,13 @@ describe("Read-Only RPC Allowlist, Pure-BigInt Multicall3 & Failover", () => {
       },
     });
 
-    const v4States = await fetchUniV4PoolStatesViaMulticall(rpc, targetA, [poolId]);
+    const v4States = await fetchUniV4PoolStatesViaMulticall(rpc, targetA, [poolId], { poolKeyFees: new Map([[poolId, LP_FEE_DYNAMIC_FLAG]]) });
     assert.equal(v4States.length, 1);
     assert.equal(v4States[0].ok, true);
     assert.equal(v4States[0].slot0.isDynamicFeeHook, true);
+    assert.equal(v4States[0].slot0.lpFee, 3_000n);
+    const unknownKey = await fetchUniV4PoolStatesViaMulticall(rpc, targetA, [poolId]);
+    assert.equal(unknownKey[0].slot0.isDynamicFeeHook, null, "unknown PoolKey.fee -> dynamic flag unverified");
     assert.equal(v4States[0].liquidity, 5_000_000n);
 
     const fluidRes = await fetchFluidPoolReservesViaMulticall(rpc, [targetB]);
@@ -1120,7 +1124,7 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
     const poolB = `0x${"bb".repeat(32)}`;
     const Q96 = 1n << 96n;
     // Pool A: sqrtPriceX96 = 1 * 2^96 -> price = 1.0 WAD, dynamic fee flag set
-    const mockSlotA = `0x${padUint256(Q96)}${padUint256(0n)}${padUint256(0n)}${padUint256(LP_FEE_DYNAMIC_FLAG)}`;
+    const mockSlotA = `0x${padUint256(Q96)}${padUint256(0n)}${padUint256(0n)}${padUint256(3_000n)}`;
     const mockLiqA = `0x${padUint256(5_000_000n * WAD)}`;
     // Pool B: reverted StateView call -> must fail closed (spotPriceWad=0n, poolLiquidityInWad=0n)
     const rpc = makeReadOnlyRpc("https://base.example.invalid/v2/SECRET_KEY_123", {
@@ -1165,6 +1169,7 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
           tokenIn: "USDC",
           tokenOut: "USDT",
           hookAddress: "0x1111111111111111111111111111111111110080",
+          poolKey: { fee: LP_FEE_DYNAMIC_FLAG }, // dynamic-fee flag lives in PoolKey.fee
           beforeSwapFeePpm: 300n,
           spotPriceWad: 1n,
           poolLiquidityInWad: 1n,
@@ -1172,6 +1177,7 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
         {
           hopId: "h2",
           poolId: poolB,
+          poolKey: { fee: 500n },
           venue: "univ4",
           tokenIn: "USDT",
           tokenOut: "USDC",

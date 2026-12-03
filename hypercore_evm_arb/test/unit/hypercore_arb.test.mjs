@@ -124,9 +124,10 @@ describe("HyperCore precompile encoding, decoding & exact BigInt WAD normalizati
     assert.equal(FN_GLOBAL_STATE.selector, "0xe76c01e4");
     assert.equal(FN_GET_RESERVES.selector, "0x0902f1ac");
     assert.equal(FN_LIQUIDITY.selector, "0x1a686502");
-    assert.equal(PRECOMPILE_ADDRESSES.markPx, "0x0000000000000000000000000000000000000807");
-    assert.equal(PRECOMPILE_ADDRESSES.oraclePx, "0x0000000000000000000000000000000000000808");
-    assert.equal(PRECOMPILE_ADDRESSES.spotPx, "0x0000000000000000000000000000000000000809");
+    assert.equal(PRECOMPILE_ADDRESSES.markPx, "0x0000000000000000000000000000000000000806");
+    assert.equal(PRECOMPILE_ADDRESSES.oraclePx, "0x0000000000000000000000000000000000000807");
+    assert.equal(PRECOMPILE_ADDRESSES.spotPx, "0x0000000000000000000000000000000000000808");
+    assert.equal(PRECOMPILE_ADDRESSES.l1BlockNumber, "0x0000000000000000000000000000000000000809");
     assert.equal(PRECOMPILE_ADDRESSES.bbo, "0x000000000000000000000000000000000000080e");
     assert.equal(spotBboAssetIndex(107), 10_107);
     assert.equal(spotBboAssetIndex(0), 10_000);
@@ -494,10 +495,10 @@ describe("Track 1 cross-pool lead-lag arb & Track 2 basis / funding-stress alert
       gasPriceWei: 100_000_000n,
     });
     assert.equal(res.status, "OK");
-    assert.equal(res.summary.pairsEvaluated, 6);
+    assert.equal(res.summary.pairsEvaluated, 8, "6 core pairs + WHYPE/UETH + WHYPE/UBTC Core-cross pairs");
     assert.ok(res.track1.immediateCount >= 3);
     assert.equal(res.track1.actionable[0].priority, "IMMEDIATE_LEAD_LAG");
-    assert.ok(res.track2.basisAlerts.some((b) => b.pair === "PURR/USDC" && b.severity === "EXTREME"));
+    assert.ok(res.track2.basisAlerts.some((b) => b.pair === "WHYPE/UBTC" && b.severity === "EXTREME"));
     assert.ok(res.track2.fundingAlerts.some((f) => f.pair === "WHYPE/USDC" && f.regime === "OI_SQUEEZE"));
 
     // Fail-closed on stale telemetry (> maxTelemetryAgeMs)

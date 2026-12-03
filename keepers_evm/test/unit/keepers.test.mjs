@@ -71,6 +71,10 @@ import {
   createWsNewHeadsTrigger,
   loadNativeKeeperKernels,
   loadRunnerConfig,
+  CHAINLINK_ETH_USD_MAINNET,
+  CHAINLINK_ETH_USD_BASE,
+  readChainlinkEthUsd,
+  keeperSimulationEvidence,
   main as runKeeperMain,
   mcErc4626PendleQuoteTwin,
   mcPgaNashTipWeiTwin,
@@ -101,6 +105,17 @@ function encodeAggregate3Output(results) {
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+// Wave 58: live Chainlink ETH/USD AggregatorV3 replies (latestRoundData / decimals) for runner tests
+function chainlinkReply(tx, { updatedAtS, answer = 3_000_00000000n, decimals = 8n } = {}) {
+  const to = String(tx?.to || "").toLowerCase();
+  if (to !== CHAINLINK_ETH_USD_MAINNET && to !== CHAINLINK_ETH_USD_BASE) return null;
+  if (tx.data === "0x313ce567") return { result: `0x${padUint256(decimals)}` };
+  if (tx.data === "0xfeaf968c") {
+    return { result: `0x${padUint256(77n)}${padUint256(answer)}${padUint256(BigInt(updatedAtS))}${padUint256(BigInt(updatedAtS))}${padUint256(77n)}` };
+  }
+  return null;
 }
 
 function makeJsonFetchMock(handler) {
@@ -551,17 +566,87 @@ test("Sky evaluateSkyBark checks unsafe vault, Hole capacity, exact bounty, and 
     gasUnits: 400_000n,
     baseFeeWei: 10n * GWEI,
     ethPriceUsdWad: ethPx,
+    allowPartialHole: false,
   });
   assert.equal(holeFull.executable, false);
   assert.equal(holeFull.skipReason, "DOG_HOLE_CAPACITY_EXCEEDED");
+
+  // Wave 58: Dog.bark liquidates partially into the remaining room by default (allowPartialHole: true)
+  const partial = evaluateSkyBark({
+    ilkLabel: "ETH-A",
+    urn,
+    inkWad: 10n * WAD,
+    artWad: 20_000n * WAD,
+    rateRay: RAY,
+    spotRay: 1_800n * RAY,
+    chopWad: 113n * 10n ** 16n,
+    dogHoleRad: 100_000n * RAD,
+    dogDirtRad: 80_000n * RAD, // 20,000 DAI room < 22,600 tab
+    ilkHoleRad: 5_000_000n * RAD,
+    ilkDirtRad: 0n,
+    tipRad: 5n * RAD,
+    chipWad: 10n ** 15n, // 5 + 20 = 25 DAI
+    gasUnits: 400_000n,
+    baseFeeWei: 10n * GWEI,
+    ethPriceUsdWad: ethPx,
+  });
+  assert.equal(partial.partialHole, true);
+  assert.equal(partial.executable, true);
+  assert.equal(partial.grossRewardUsd, "25");
+  // ...but a partial tab below the ilk dust is refused (Dog/dusty-auction-from-partial-liquidation)
+  const dusty = evaluateSkyBark({
+    ilkLabel: "ETH-A",
+    urn,
+    inkWad: 10n * WAD,
+    artWad: 20_000n * WAD,
+    rateRay: RAY,
+    spotRay: 1_800n * RAY,
+    chopWad: 113n * 10n ** 16n,
+    dogHoleRad: 100_000n * RAD,
+    dogDirtRad: 99_000n * RAD, // 1,000 DAI room
+    ilkHoleRad: 5_000_000n * RAD,
+    ilkDirtRad: 0n,
+    tipRad: 5n * RAD,
+    chipWad: 10n ** 15n,
+    gasUnits: 400_000n,
+    baseFeeWei: 10n * GWEI,
+    ethPriceUsdWad: ethPx,
+    dustRad: 7_500n * RAD,
+  });
+  assert.equal(dusty.skipReason, "DUSTY_PARTIAL_LIQUIDATION");
 });
 
 test("Sky evaluateClipperRedo detects tail expiry, cusp price drop, and rejects active fresh auctions", () => {
   const clipper = "0x5555555555555555555555555555555555555555";
   const ethPx = parseDecimalToBigInt("3000", 18);
 
-  // Tail expired: elapsed = 7200s >= tail 7200s
+  // Wave 58: Clipper.status uses a STRICT `block.timestamp - tic > tail`; elapsed == tail is not yet redoable
+  const chost = { chostRad: 10_000n * RAD, feedPriceRay: 2_000n * RAY }; // tab 50k >= 10k, lot 20 x 2000 = 40k >= 10k
+  const atTail = evaluateClipperRedo({
+    ilkLabel: "ETH-A",
+    clipperAddress: clipper,
+    auctionId: 41n,
+    tabRad: 50_000n * RAD,
+    lotWad: 20n * WAD,
+    ticS: 1_700_000_000n,
+    topRay: 3_000n * RAY,
+    blockTimestampS: 1_700_007_200n,
+    tailS: 7_200n,
+    cuspRay: 4n * 10n ** 26n,
+    currentPriceRay: 2_000n * RAY,
+    tipRad: 10n * RAD,
+    chipWad: 10n ** 15n,
+    gasUnits: 200_000n,
+    baseFeeWei: 10n * GWEI,
+    ethPriceUsdWad: ethPx,
+    ...chost,
+  });
+  assert.equal(atTail.needsRedo, false);
+  assert.equal(atTail.skipReason, "AUCTION_NOT_ELIGIBLE_FOR_REDO");
+
+  // Tail expired: elapsed = 7201s > tail 7200s
   const tailHit = evaluateClipperRedo({
+    ...chost,
     ilkLabel: "ETH-A",
     clipperAddress: clipper,
     auctionId: 42n,
@@ -569,7 +654,7 @@ test("Sky evaluateClipperRedo detects tail expiry, cusp price drop, and rejects 
     lotWad: 20n * WAD,
     ticS: 1_700_000_000n,
     topRay: 3_000n * RAY,
-    blockTimestampS: 1_700_007_200n,
+    blockTimestampS: 1_700_007_201n,
     tailS: 7_200n,
     cuspRay: 4n * 10n ** 26n, // 0.40 RAY
     currentPriceRay: 2_000n * RAY,
@@ -585,8 +670,49 @@ test("Sky evaluateClipperRedo detects tail expiry, cusp price drop, and rejects 
   assert.equal(tailHit.grossRewardUsd, "60");
   assert.equal(tailHit.netProfitUsd, "54");
 
+  // chost gate: a dusty auction (lot x feedPrice < chost) pays $0 and is never sent; unknown chost fails closed
+  const dustyRedo = evaluateClipperRedo({
+    ilkLabel: "ETH-A",
+    clipperAddress: clipper,
+    auctionId: 46n,
+    tabRad: 50_000n * RAD,
+    lotWad: 2n * WAD,
+    ticS: 1_700_000_000n,
+    topRay: 3_000n * RAY,
+    blockTimestampS: 1_700_009_000n,
+    tailS: 7_200n,
+    cuspRay: 4n * 10n ** 26n,
+    tipRad: 10n * RAD,
+    chipWad: 10n ** 15n,
+    gasUnits: 200_000n,
+    baseFeeWei: 10n * GWEI,
+    ethPriceUsdWad: ethPx,
+    ...chost, // 2 x 2000 = 4,000 < 10,000 chost
+  });
+  assert.equal(dustyRedo.skipReason, "DUSTY_AUCTION_NO_INCENTIVE");
+  assert.equal(dustyRedo.grossRewardUsd, "0");
+  const unknownChost = evaluateClipperRedo({
+    ilkLabel: "ETH-A",
+    clipperAddress: clipper,
+    auctionId: 47n,
+    tabRad: 50_000n * RAD,
+    lotWad: 20n * WAD,
+    ticS: 1_700_000_000n,
+    topRay: 3_000n * RAY,
+    blockTimestampS: 1_700_009_000n,
+    tailS: 7_200n,
+    cuspRay: 4n * 10n ** 26n,
+    tipRad: 10n * RAD,
+    chipWad: 10n ** 15n,
+    gasUnits: 200_000n,
+    baseFeeWei: 10n * GWEI,
+    ethPriceUsdWad: ethPx,
+  });
+  assert.equal(unknownChost.skipReason, "CHOST_UNVERIFIED_FAIL_CLOSED");
+
   // Cusp breached (elapsed 600s < tail 7200s, but price 1100 / top 3000 = 0.366 < 0.40 cusp)
   const cuspHit = evaluateClipperRedo({
+    ...chost,
     ilkLabel: "ETH-A",
     clipperAddress: clipper,
     auctionId: 43n,
@@ -609,6 +735,7 @@ test("Sky evaluateClipperRedo detects tail expiry, cusp price drop, and rejects 
 
   // Fresh auction not eligible for redo
   const fresh = evaluateClipperRedo({
+    ...chost,
     ilkLabel: "ETH-A",
     clipperAddress: clipper,
     auctionId: 44n,
@@ -703,13 +830,24 @@ test("scanSkyBarkRedo executes Multicall3 reads and dry-run simulates both Dog.b
             ]),
           };
         }
-        // mcStep === 3: Clipper redo batch (tip, chip, tail, cusp, sales(7), status(7))
+        if (mcStep === 4) {
+          // Wave 58 chost feed: Vat.ilks(ilk) spot=1700 RAY, Spotter.ilks(ilk) mat=1.5 RAY -> feed = 2550 RAY
+          return {
+            result: encodeAggregate3Output([
+              { success: true, returnData: `0x${padUint256(0n)}${padUint256(RAY)}${padUint256(1_700n * RAY)}${padUint256(0n)}${padUint256(0n)}` },
+              { success: true, returnData: `0x${padAddress(urn)}${padUint256(15n * 10n ** 26n)}` },
+            ]),
+          };
+        }
+        // mcStep === 3: Clipper redo batch (tip, chip, tail, cusp, chost, ilk, sales(7), getStatus(7))
         return {
           result: encodeAggregate3Output([
             { success: true, returnData: `0x${padUint256(10n * RAD)}` },
             { success: true, returnData: `0x${padUint256(10n ** 15n)}` },
             { success: true, returnData: `0x${padUint256(3600n)}` },
             { success: true, returnData: `0x${padUint256(4n * 10n ** 26n)}` },
+            { success: true, returnData: `0x${padUint256(5_000n * RAD)}` },
+            { success: true, returnData: `0x${"45".repeat(32)}` },
             {
               success: true,
               returnData: `0x${padUint256(1n)}${padUint256(40_000n * RAD)}${padUint256(15n * WAD)}${padAddress(urn)}${padUint256(blockTs - 5000n)}${padUint256(3000n * RAY)}`,
@@ -741,6 +879,7 @@ test("scanSkyBarkRedo executes Multicall3 reads and dry-run simulates both Dog.b
     rpc,
     dogAddress: dog,
     vatAddress: vat,
+    spotterAddress: "0x6666666666666666666666666666666666666666",
     keeperAddress: kpr,
     vaults: [{ ilk: "ETH-A", urn }],
     auctions: [{ ilk: "ETH-A", clipper: clip, auctionId: 7n }],
@@ -756,6 +895,8 @@ test("scanSkyBarkRedo executes Multicall3 reads and dry-run simulates both Dog.b
   assert.equal(res.opportunities[1].keeper, "sky_clipper_redo");
   assert.equal(res.opportunities[1].action, "SIMULATED_READY");
   assert.equal(res.opportunities[1].tx.data, encodeClipperRedo(7n, kpr));
+  assert.equal(res.opportunities[1].chostStatus, "OK");
+  assert.equal(SKY_SELECTORS.clipperStatus, "0x5c622a0e", "Clipper.getStatus(uint256)");
 });
 
 // =============================================================================
@@ -1111,6 +1252,8 @@ test("KEEPER_LIVE_ARMED=0 never broadcasts; runner writes atomic status, rotates
         }
         if (body.method === "eth_call") {
           const tx = body.params[0];
+          const oracle = chainlinkReply(tx, { updatedAtS: blockTs - 60n });
+          if (oracle) return oracle;
           if (tx.to === MULTICALL3_ADDRESS.toLowerCase()) {
             return {
               result: encodeAggregate3Output([
@@ -1218,6 +1361,8 @@ test("PR #8: runKeeperCycle scans PegKeeperV2, Sky, and Avantis concurrently via
           }
           if (body.method === "eth_call") {
             const tx = body.params[0];
+            const oracle = chainlinkReply(tx, { updatedAtS: blockTs - 60n });
+            if (oracle) return oracle;
             if (tx.to === MULTICALL3_ADDRESS.toLowerCase()) {
               // Sky Dog/Vat batch references dog address 0x6666...6661 -> throw to verify Promise.allSettled fault isolation
               if (tx.data.toLowerCase().includes("6666666666666666666666666666666666666661")) throw new Error("sky rpc timeout");
@@ -1260,6 +1405,8 @@ test("PR #8: runKeeperCycle scans PegKeeperV2, Sky, and Avantis concurrently via
           }
           if (body.method === "eth_call") {
             const tx = body.params[0];
+            const oracle = chainlinkReply(tx, { updatedAtS: blockTs - 30n });
+            if (oracle) return oracle;
             if (tx.to === BASE_GAS_PRICE_ORACLE) return { result: `0x${padUint256(10_000_000_000_000n)}` };
             return { result: "0x" };
           }

@@ -50,7 +50,13 @@ test('redacts URLs and tolerates only configured HTTPS or HTTP RPC endpoints', (
   }
   assert.equal(redactUrl('wss:\\/\\/u:p@host.tld/path/hidden'), '[redacted URL]');
   assert.ok(!redactUrl('https%3A%2F%2Fexample.test%2Fsecret').includes('secret'));
-  assert.deepEqual(rpcUrlsFromEnv({}), ['https://fullnode.mainnet.sui.io:443']);
+  // Wave 58: default is Sui GraphQL mainnet; the retired public JSON-RPC host needs an explicit override.
+  assert.deepEqual(rpcUrlsFromEnv({}), ['https://graphql.mainnet.sui.io/graphql']);
+  assert.throws(() => rpcUrlsFromEnv({ APEX_SUI_RPC_URL: 'https://fullnode.mainnet.sui.io:443' }), /retired public JSON-RPC/);
+  assert.deepEqual(
+    rpcUrlsFromEnv({ APEX_SUI_RPC_URL: 'https://fullnode.mainnet.sui.io:443', APEX_SUI_ALLOW_LEGACY_JSONRPC: '1' }),
+    ['https://fullnode.mainnet.sui.io:443'],
+  );
   assert.deepEqual(rpcUrlsFromEnv({ APEX_SUI_RPC_URLS: ' https://a.test,\nhttps://b.test https://a.test ' }),
     ['https://a.test', 'https://b.test']);
   assert.throws(() => rpcUrlsFromEnv({ APEX_SUI_RPC_URL: 'ftp://rpc.test/secret' }), /RPC URL/);
@@ -232,6 +238,15 @@ function keeperFixture(t, env = {}, overrides = {}) {
     sui_getReferenceGasPrice: async () => '750',
     suix_getBalance: async () => ({ totalBalance: '1000000000', coinType: SUI }),
     sui_devInspectTransactionBlock: async (...args) => { calls.push(args); return result; },
+    // Wave 58: real on-chain gas coin refs (never invented ids) for a configured operator
+    suix_getCoins: async () => ({
+      data: [
+        { coinObjectId: '0x' + 'c1'.repeat(32), version: '101', digest: 'CoinDigest101', balance: '2000000000' },
+        { coinObjectId: '0x' + 'c2'.repeat(32), version: '202', digest: 'CoinDigest202', balance: '2000000000' },
+      ],
+      nextCursor: null,
+      hasNextPage: false,
+    }),
     ...overrides,
   };
   const candidates = async () => [{ kind: 'lst', plan: plan(), checkpoint: '42', oracleMs: NOW - 50,

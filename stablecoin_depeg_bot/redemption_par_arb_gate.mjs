@@ -264,17 +264,19 @@ export function evaluateRedemptionParArbGate({
   asset,
   redemptionRail,
   backingModel = null,
-  isBacked = true,
-  isAlgorithmic = false,
-  railActive = true,
-  redemptionPaused = false,
-  railFrozen = false,
-  redemptionContractVerified = true,
+  // Wave 58: every safety flag must be supplied explicitly from a verified source (null = unverified -> refused).
+  // There are no default-safe values.
+  isBacked = null,
+  isAlgorithmic = null,
+  railActive = null,
+  redemptionPaused = null,
+  railFrozen = null,
+  redemptionContractVerified = null,
   redemptionContractAddress = null,
-  backingRatioBps = BPS, // >= 10_000n (100.00%) required
+  backingRatioBps = null, // >= 10_000n (100.00%) required
   settlementDays = 1,
   maxSettlementDays = 14,
-  redemptionCapacityUsdMicro = 1_000_000n * USD_MICRO,
+  redemptionCapacityUsdMicro = null,
   notionalUsdMicro = 50_000n * USD_MICRO,
   marketPriceWad = null,
   parValueWad = WAD,
@@ -304,17 +306,29 @@ export function evaluateRedemptionParArbGate({
         ? railMeta.backingModel
         : "UNKNOWN";
 
-  const backedFlag = reqBool("isBacked", isBacked);
-  const algoFlag = reqBool("isAlgorithmic", isAlgorithmic);
-  const activeFlag = reqBool("railActive", railActive);
-  const pausedFlag = reqBool("redemptionPaused", redemptionPaused);
-  const frozenFlag = reqBool("railFrozen", railFrozen);
-  const contractVerifiedFlag = reqBool("redemptionContractVerified", redemptionContractVerified);
+  const unverifiedFlags = [];
+  const flagOr = (name, v, unsafeFallback) => {
+    if (v === null || v === undefined) {
+      unverifiedFlags.push(name);
+      return unsafeFallback;
+    }
+    return reqBool(name, v);
+  };
+  // An unverified flag never passes: it is recorded and the gate refuses with SAFETY_FLAGS_UNVERIFIED (the neutral
+  // placeholder below only keeps the remaining diagnostics computable; it can never make the gate accept).
+  const backedFlag = flagOr("isBacked", isBacked, true);
+  const algoFlag = flagOr("isAlgorithmic", isAlgorithmic, false);
+  const activeFlag = flagOr("railActive", railActive, true);
+  const pausedFlag = flagOr("redemptionPaused", redemptionPaused, false);
+  const frozenFlag = flagOr("railFrozen", railFrozen, false);
+  const contractVerifiedFlag = flagOr("redemptionContractVerified", redemptionContractVerified, true);
 
-  const backRatio = reqBig("backingRatioBps", backingRatioBps, { min: 0n, max: 100_000n });
+  if (backingRatioBps === null || backingRatioBps === undefined) unverifiedFlags.push("backingRatioBps");
+  if (redemptionCapacityUsdMicro === null || redemptionCapacityUsdMicro === undefined) unverifiedFlags.push("redemptionCapacityUsdMicro");
+  const backRatio = reqBig("backingRatioBps", backingRatioBps ?? BPS, { min: 0n, max: 100_000n });
   const settleDays = reqInt("settlementDays", settlementDays, { min: 0, max: 365 });
   const maxDays = reqInt("maxSettlementDays", maxSettlementDays, { min: 1, max: 365 });
-  const capUsd = reqBig("redemptionCapacityUsdMicro", redemptionCapacityUsdMicro, { min: 0n });
+  const capUsd = reqBig("redemptionCapacityUsdMicro", redemptionCapacityUsdMicro ?? notionalUsdMicro, { min: 0n });
   const notionalUsd = reqBig("notionalUsdMicro", notionalUsdMicro, { min: 1n });
   const parWad = reqBig("parValueWad", parValueWad, { min: 1n });
 
@@ -350,6 +364,9 @@ export function evaluateRedemptionParArbGate({
 
   const reasons = [];
   let hardKnifeCatchBlocked = false;
+  if (unverifiedFlags.length > 0) {
+    reasons.push("SAFETY_FLAGS_UNVERIFIED");
+  }
 
   // 1. Hard anti-knife-catching solvency & backing model checks
   if (FORBIDDEN_ALGO_ASSETS.has(sym) || FORBIDDEN_BACKING_MODELS.has(modelKey) || algoFlag || !backedFlag) {
@@ -467,6 +484,7 @@ export function evaluateRedemptionParArbGate({
     estimatedNetProfitUsdMicro: accepted ? estimatedNetProfitUsdMicro : 0n,
     liveContextApplied,
     liveStateVerified: liveState?.verified === true,
+    unverifiedSafetyFlags: unverifiedFlags,
     reasons: uniqueReasons,
     status: accepted ? `PAR_ARB_ACCEPTED_${railMeta.id}` : `REFUSED_${uniqueReasons[0]}`,
   };
@@ -480,11 +498,23 @@ export function runSelfCheck(env = { STABLE_DEPEG_LIVE_ARMED: "0" }) {
   const checks = [];
   const add = (id, ok, detail) => checks.push({ id, ok: ok === true, detail });
   const nowMs = 1_795_996_800_000;
+  // Explicit, verified safety flags (Wave 58: the gate has no default-safe values)
+  const VERIFIED = {
+    isBacked: true,
+    isAlgorithmic: false,
+    railActive: true,
+    redemptionPaused: false,
+    railFrozen: false,
+    redemptionContractVerified: true,
+    backingRatioBps: BPS,
+    redemptionCapacityUsdMicro: 1_000_000n * USD_MICRO,
+  };
 
   // 1. All 3 active redemption rails (SKY_PSM, CIRCLE_USDC, ETHENA_MINT_REDEEM) pass exact I2/H15/P15 math
   const skyOk = evaluateRedemptionParArbGate({
     asset: "DAI",
     redemptionRail: "SKY_PSM",
+    ...VERIFIED,
     parDiscountBps: 80n,
     gasBps: 3n,
     swapFeeBps: 5n,
@@ -499,6 +529,7 @@ export function runSelfCheck(env = { STABLE_DEPEG_LIVE_ARMED: "0" }) {
   const circleOk = evaluateRedemptionParArbGate({
     asset: "USDC",
     redemptionRail: "CIRCLE_USDC",
+    ...VERIFIED,
     marketPriceWad: 985_000_000_000_000_000n, // $0.985 -> 150bp discount
     gasBps: 4n,
     swapFeeBps: 5n,
@@ -513,6 +544,7 @@ export function runSelfCheck(env = { STABLE_DEPEG_LIVE_ARMED: "0" }) {
   const ethenaOk = evaluateRedemptionParArbGate({
     asset: "USDe",
     redemptionRail: "ETHENA_MINT_REDEEM",
+    ...VERIFIED,
     parDiscountBps: 120n,
     gasBps: 5n,
     swapFeeBps: 10n,
@@ -559,6 +591,7 @@ export function runSelfCheck(env = { STABLE_DEPEG_LIVE_ARMED: "0" }) {
   const pausedRail = evaluateRedemptionParArbGate({
     asset: "USDC",
     redemptionRail: "CIRCLE_USDC",
+    ...VERIFIED,
     redemptionPaused: true,
     parDiscountBps: 300n,
     env,
@@ -566,6 +599,7 @@ export function runSelfCheck(env = { STABLE_DEPEG_LIVE_ARMED: "0" }) {
   const underBacked = evaluateRedemptionParArbGate({
     asset: "DAI",
     redemptionRail: "SKY_PSM",
+    ...VERIFIED,
     backingRatioBps: 9_400n, // 94% < 100% -> HARD REFUSED!
     parDiscountBps: 400n,
     env,
@@ -585,6 +619,7 @@ export function runSelfCheck(env = { STABLE_DEPEG_LIVE_ARMED: "0" }) {
   const thinEdge = evaluateRedemptionParArbGate({
     asset: "DAI",
     redemptionRail: "SKY_PSM",
+    ...VERIFIED,
     parDiscountBps: 30n,
     gasBps: 5n,
     swapFeeBps: 5n,
@@ -597,6 +632,7 @@ export function runSelfCheck(env = { STABLE_DEPEG_LIVE_ARMED: "0" }) {
   const tamperedLive = evaluateRedemptionParArbGate({
     asset: "USDC",
     redemptionRail: "CIRCLE_USDC",
+    ...VERIFIED,
     parDiscountBps: 100n,
     depegLiveState: { ok: false, available: true, verified: false, reason: "DEPEG_STATE_SHA256_MISMATCH" },
     env,
@@ -610,12 +646,31 @@ export function runSelfCheck(env = { STABLE_DEPEG_LIVE_ARMED: "0" }) {
     `thin=${thinEdge.reasons[0]} tampered=${tamperedLive.reasons[0]}`,
   );
 
+  // 4b. Wave 58: a gate call without explicit verified safety flags is refused (no default-safe values)
+  const unverified = evaluateRedemptionParArbGate({
+    asset: "DAI",
+    redemptionRail: "SKY_PSM",
+    parDiscountBps: 200n,
+    gasBps: 1n,
+    swapFeeBps: 1n,
+    redemptionFeeBps: 0n,
+    timeValueBps: 0n,
+    counterpartyHaircutBps: 0n,
+    env,
+  });
+  add(
+    "unverified_safety_flags_refused",
+    !unverified.accepted && unverified.reasons.includes("SAFETY_FLAGS_UNVERIFIED") && unverified.unverifiedSafetyFlags.length === 8,
+    `unverified=${unverified.unverifiedSafetyFlags.join(",")}`,
+  );
+
   // 5. Disarmed guard strictly rejects STABLE_DEPEG_LIVE_ARMED=1
   let armedRefused = false;
   try {
     evaluateRedemptionParArbGate({
       asset: "DAI",
       redemptionRail: "SKY_PSM",
+    ...VERIFIED,
       parDiscountBps: 100n,
       env: { STABLE_DEPEG_LIVE_ARMED: "1" },
     });

@@ -27,11 +27,14 @@ import {
   USD_MICRO,
   WAD,
   abiEncode,
+  abiFn,
+  abiWord,
   appendEvent,
   assertDisarmed,
   assertReadOnlyMethod,
   atomicWriteFileSync,
   checkHalt,
+  ethCall,
   createCircuitBreaker,
   createCoalescedRunner,
   errText,
@@ -309,10 +312,17 @@ export function buildConfig(env = process.env, args = {}) {
     spotPx: env.HYPERCORE_ARB_PRECOMPILE_SPOT_PX
       ? reqAddress("HYPERCORE_ARB_PRECOMPILE_SPOT_PX", env.HYPERCORE_ARB_PRECOMPILE_SPOT_PX)
       : PRECOMPILE_ADDRESSES.spotPx,
+    l1BlockNumber: env.HYPERCORE_ARB_PRECOMPILE_L1_BLOCK_NUMBER
+      ? reqAddress("HYPERCORE_ARB_PRECOMPILE_L1_BLOCK_NUMBER", env.HYPERCORE_ARB_PRECOMPILE_L1_BLOCK_NUMBER)
+      : PRECOMPILE_ADDRESSES.l1BlockNumber,
     bbo: env.HYPERCORE_ARB_PRECOMPILE_BBO
       ? reqAddress("HYPERCORE_ARB_PRECOMPILE_BBO", env.HYPERCORE_ARB_PRECOMPILE_BBO)
       : PRECOMPILE_ADDRESSES.bbo,
   };
+  // Public operator address only (never a key): enables the read-only Multicall3 getEthBalance probe.
+  const operatorAddress = env.HYPERCORE_ARB_OPERATOR_ADDRESS
+    ? reqAddress("HYPERCORE_ARB_OPERATOR_ADDRESS", env.HYPERCORE_ARB_OPERATOR_ADDRESS).toLowerCase()
+    : null;
 
   const scanCfg = {
     ...DEFAULT_SCAN_CONFIG,
@@ -379,6 +389,7 @@ export function buildConfig(env = process.env, args = {}) {
       ? reqAddress("HYPERCORE_ARB_MULTICALL3_ADDRESS", env.HYPERCORE_ARB_MULTICALL3_ADDRESS)
       : MULTICALL3_ADDRESS,
     precompileAddresses,
+    operatorAddress,
     assets: DEFAULT_CORE_ASSETS,
     pools: customPools ?? DEFAULT_HYPEREVM_POOLS,
     scanCfg,
@@ -414,20 +425,78 @@ const SAMPLE_CORE_FIXTURES = Object.freeze({
 
 const SAMPLE_POOL_PRICES_WAD = Object.freeze({
   prjx_WHYPE_USDC_5bp: 25_5020n * 10n ** 14n,       // repriced to Core mid ($25.502) -> LEADER
-  hyperswap_WHYPE_USDC_5bp: 25_3700n * 10n ** 14n,  // lags Core ($25.370) -> LAGGARD (~52 bp vs PRJX / WOOFi!)
-  kittenswap_WHYPE_USDC_alg: 25_4950n * 10n ** 14n, // near Core ($25.495), dynamic 12 bp
+  hyperswap_WHYPE_USDC_30bp: 25_3000n * 10n ** 14n, // lags Core ($25.300) -> LAGGARD (~79 bp vs PRJX, 30 bp tier)
+  kittenswap_WHYPE_USDC_alg: 25_4950n * 10n ** 14n, // near Core ($25.495), dynamic 15 bp
   woofi_WHYPE_USDC_pmm: 25_5050n * 10n ** 14n,      // repriced to Core ($25.505) -> LEADER
-  prjx_UBTC_USDC_5bp: 94_9500n * 10n ** 17n,        // lags Core ($94,950) -> LAGGARD
-  woofi_UBTC_USDC_pmm: 95_2050n * 10n ** 17n,       // repriced to Core ($95,205) -> LEADER (~26 bp vs PRJX!)
-  hyperswap_UETH_USDC_5bp: 3_20050n * 10n ** 16n,   // near Core ($3,200.50)
-  laminar_UETH_USDC_v2: 3_20400n * 10n ** 16n,      // narrow spread (~10 bp < 30 bp fees -> MONITOR)
+  nest_UBTC_USDC_alg: 94_9500n * 10n ** 17n,        // lags Core ($94,950) -> LAGGARD (Nest dynamic 16 bp)
+  woofi_UBTC_USDC_pmm: 95_2050n * 10n ** 17n,       // repriced to Core ($95,205) -> LEADER (~26 bp vs Nest!)
+  hyperswap_WHYPE_UETH_v3: 7_968_750_000_000_000n,  // 0.00796875 UETH/WHYPE = Core cross mid ($25.50 / $3,200)
+  prjx_WHYPE_UETH_v3: 7_869_140_625_000_000n,       // 0.0078691 lags Core cross (-125 bp) -> LAGGARD
   prjx_HYPE_USDT0_5bp: 25_5000n * 10n ** 14n,       // at Core
   hyperswap_HYPE_USDT0_5bp: 25_5050n * 10n ** 14n,  // ~1 bp spread -> MONITOR
   prjx_kHYPE_WHYPE_1bp: 1_0289n * 10n ** 14n,       // at NAV (1.0289) -> LEADER
-  kittenswap_kHYPE_WHYPE_alg: 1_0265n * 10n ** 14n, // lags NAV (1.0265) -> LAGGARD (~23 bp vs PRJX!)
-  hyperswap_PURR_USDC_30bp: 1830n * 10n ** 14n,     // $0.1830 (-109 bp to Core bid -> Track 2 EXTREME basis!)
-  laminar_PURR_USDC_v2: 1835n * 10n ** 14n,         // $0.1835 (-81 bp to Core bid -> Track 2 EXTREME basis!)
+  nest_kHYPE_WHYPE_alg: 1_0265n * 10n ** 14n,       // lags NAV (1.0265) -> LAGGARD (~23 bp vs PRJX!)
+  prjx_WHYPE_UBTC_v3: 267_857_142_857_142n,         // 0.00026786 UBTC/WHYPE = Core cross mid ($25.50 / $95,200)
+  hyperswap_WHYPE_UBTC_v3: 263_000_000_000_000n,    // 0.000263 (-181 bp to Core cross bid -> Track 2 EXTREME basis!)
 });
+
+/** Multicall3 `getEthBalance(address)` (read-only eth_call; keeps the 5-method RPC allowlist intact). */
+export const FN_MULTICALL3_GET_ETH_BALANCE = abiFn("getEthBalance(address)", ["address"], ["uint256"]);
+
+/** Mask a public operator address for status files (`0x1234...abcd`). */
+export function maskAddress(addr) {
+  if (typeof addr !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(addr)) return null;
+  return `${addr.slice(0, 6)}...${addr.slice(-4)}`.toLowerCase();
+}
+
+/**
+ * Read-only native HYPE balance probe for the (public) operator address via Multicall3 `getEthBalance`.
+ * Returns `{ ok, operatorBalanceWei, nativeBalanceBase }` or `{ ok: false, reason }`; never throws.
+ */
+export async function probeOperatorBalance(rpc, { operatorAddress, multicallAddress = MULTICALL3_ADDRESS, blockTag = "latest" } = {}) {
+  if (!operatorAddress) return { ok: false, reason: "OPERATOR_ADDRESS_NOT_CONFIGURED", operatorBalanceWei: null, nativeBalanceBase: null };
+  try {
+    const out = await ethCall(rpc, multicallAddress, FN_MULTICALL3_GET_ETH_BALANCE.data([operatorAddress]), blockTag);
+    if (out.length !== 2 + 64) return { ok: false, reason: "BALANCE_DECODE_FAILED", operatorBalanceWei: null, nativeBalanceBase: null };
+    const wei = abiWord(out, 0);
+    if (typeof wei !== "bigint" || wei < 0n) return { ok: false, reason: "BALANCE_DECODE_FAILED", operatorBalanceWei: null, nativeBalanceBase: null };
+    return { ok: true, reason: null, operatorBalanceWei: wei, nativeBalanceBase: wei };
+  } catch (err) {
+    return { ok: false, reason: `BALANCE_PROBE_FAILED:${errText(err).slice(0, 80)}`, operatorBalanceWei: null, nativeBalanceBase: null };
+  }
+}
+
+/**
+ * Resolve the live HYPE USD price (1e6 micro) from the decoded HyperCore snapshot (keyed by assetId), preferring the
+ * WHYPE/USDC BBO mid, then spot / oracle / mark, then the scanner-resolved price. Returns `hypeUsdMicro: null`
+ * (fail closed) when nothing live is available; never a static fallback.
+ */
+export function resolveLiveHypeUsdMicro(snapshot, scan = null) {
+  const core = snapshot?.coreAssets ?? {};
+  for (const assetId of ["WHYPE/USDC", "HYPE/USDT0"]) {
+    const a = core[assetId];
+    if (!a) continue;
+    for (const [field, source] of [
+      ["bboMidWad", "CORE_BBO_MID"],
+      ["spotPxWad", "CORE_SPOT_PX"],
+      ["oraclePxWad", "CORE_ORACLE_PX"],
+      ["markPxWad", "CORE_MARK_PX"],
+    ]) {
+      const v = a[field];
+      if (typeof v === "bigint" && v > 0n) {
+        const micro = (v * USD_MICRO) / WAD;
+        if (micro > 0n) return { hypeUsdMicro: micro, source: `${assetId}:${source}` };
+      }
+    }
+  }
+  if (typeof scan?.hypeUsdMicro === "bigint" && scan.hypeUsdMicro > 0n) {
+    return { hypeUsdMicro: scan.hypeUsdMicro, source: "SCANNER_RESOLVED" };
+  }
+  return { hypeUsdMicro: null, source: "UNAVAILABLE" };
+}
+
+/** Sample HyperCore L1 block answered by the `0x...0809` l1BlockNumber precompile. */
+const SAMPLE_L1_BLOCK_NUMBER = 812_345_678n;
 
 function encodeSamplePoolReturn(pool, priceWad) {
   if (pool.poolKind === "v3") {
@@ -464,6 +533,7 @@ export function createSampleRpc({
   gasPriceWei = 100_000_000n, // 0.1 gwei
   pools = DEFAULT_HYPEREVM_POOLS,
   precompileAddresses = PRECOMPILE_ADDRESSES,
+  sampleOperatorBalanceWei = 5n * 10n ** 18n, // 5 HYPE
 } = {}) {
   const poolByKey = new Map();
   for (const p of pools) {
@@ -477,9 +547,17 @@ export function createSampleRpc({
   const oracleAddr = precompileAddresses.oraclePx.toLowerCase();
   const spotAddr = precompileAddresses.spotPx.toLowerCase();
   const bboAddr = precompileAddresses.bbo.toLowerCase();
+  const l1BlockAddr = (precompileAddresses.l1BlockNumber ?? PRECOMPILE_ADDRESSES.l1BlockNumber).toLowerCase();
+  const multicallAddr = MULTICALL3_ADDRESS.toLowerCase();
 
   function dispatchSubcall(target, callData) {
     const t = target.toLowerCase();
+    if (t === l1BlockAddr) {
+      return [true, abiEncode(["uint64"], [SAMPLE_L1_BLOCK_NUMBER])];
+    }
+    if (t === multicallAddr && callData.startsWith(FN_MULTICALL3_GET_ETH_BALANCE.selector)) {
+      return [true, abiEncode(["uint256"], [sampleOperatorBalanceWei])];
+    }
     if (t === markAddr) {
       const idx = Number(BigInt(callData));
       const f = SAMPLE_CORE_FIXTURES.perps[idx];
@@ -707,6 +785,7 @@ export async function runCycle({
   wsHead = null,
   pgaAdvisoryPath = null,
   fsImpl = fs,
+  l1State = null,
 }) {
   const nowMs = now();
   const statusFile = path.join(cfg.stateDir, sample ? "keeper_status.sample.json" : "keeper_status.json");
@@ -790,7 +869,20 @@ export async function runCycle({
     precompileAddresses: cfg.precompileAddresses,
     multicallAddress: cfg.multicallAddress,
     blockTag: hasValidWsHead ? toQuantity(head.number) : "latest",
+    readL1BlockNumber: true,
+    prevL1BlockNumber: typeof l1State?.lastL1BlockNumber === "bigint" ? l1State.lastL1BlockNumber : null,
   });
+  if (l1State && snapshot.l1BlockOk && typeof snapshot.l1BlockNumber === "bigint") {
+    l1State.lastL1BlockNumber = snapshot.l1BlockNumber;
+  }
+
+  const balanceProbe = cfg.operatorAddress
+    ? await probeOperatorBalance(rpc, {
+        operatorAddress: cfg.operatorAddress,
+        multicallAddress: cfg.multicallAddress,
+        blockTag: hasValidWsHead ? toQuantity(head.number) : "latest",
+      })
+    : null;
 
   const scan = scanDislocations({
     snapshot,
@@ -833,23 +925,35 @@ export async function runCycle({
   }
 
   // Wave 42-C: Evaluate every cross-domain Track 2 basis dislocation through the non-atomic CoreWriter async buffer
-  const hypeCoreSnap = snapshot.coreAssets?.HYPE ?? snapshot.assets?.HYPE ?? snapshot.assets?.WHYPE ?? null;
-  const hypeRefWad = hypeCoreSnap?.spotPxWad ?? hypeCoreSnap?.markPxWad ?? hypeCoreSnap?.oraclePxWad ?? null;
-  const hypeUsdMicro =
-    typeof hypeRefWad === "bigint" && hypeRefWad > 0n
-      ? (hypeRefWad * USD_MICRO) / WAD
-      : 25n * USD_MICRO;
+  // Wave 58 fix: coreAssets are keyed by assetId ("WHYPE/USDC"), so the old `coreAssets.HYPE` lookup never matched
+  // and every evaluation silently priced HYPE gas at a static $25. Resolve the live HYPE price instead.
+  const hypePrice = resolveLiveHypeUsdMicro(snapshot, scan);
+  const hypeUsdMicro = hypePrice.hypeUsdMicro;
   const safeGasPriceWei = gasPriceWei > 0n ? gasPriceWei : 100_000_000n;
   const snapTsMs = Math.min(nowMs, Math.max(1, Number(head.timestampMs)));
   const coreWriterEvaluations = [];
 
   // Emit Track 2 basis dislocation alerts (STRICTLY BLOCKED_ASYNC_SETTLEMENT — NEVER zero-directional-risk atomic!)
   for (const basis of scan.track2.basisAlerts) {
+    if (hypeUsdMicro === null) {
+      // Fail closed: no live HYPE price -> no CoreWriter buffer evaluation (never a static fallback price).
+      coreWriterEvaluations.push({
+        alertId: basis.alertId,
+        pair: basis.pair,
+        poolId: basis.poolId,
+        accepted: false,
+        status: "HYPE_PRICE_UNAVAILABLE",
+        atomicExecutionStatus: TRACK2_COREWRITER_ATOMIC_STATUS,
+        zeroDirectionalRiskAtomic: false,
+        reasons: ["HYPE_PRICE_UNAVAILABLE"],
+      });
+      continue;
+    }
     const cwEval = evaluateDislocationWithCoreWriterBuffer({
       basisAlert: basis,
       flashPrincipalUsdMicro: cfg.scanCfg.defaultFlashNotionalUsdMicro,
       gasPriceWei: safeGasPriceWei,
-      hypeUsdMicro: hypeUsdMicro > 0n ? hypeUsdMicro : 25n * USD_MICRO,
+      hypeUsdMicro,
       quoteTsMs: snapTsMs,
       coreMarkTsMs: snapTsMs,
       nowMs,
@@ -954,6 +1058,15 @@ export async function runCycle({
         }
       : null,
     multicallSubcalls: snapshot.totalSubcalls,
+    l1BlockNumber: snapshot.l1BlockNumber ?? null,
+    l1BlockOk: snapshot.l1BlockOk ?? null,
+    l1BlockError: snapshot.l1BlockError ?? null,
+    hypeUsdMicro,
+    hypePriceSource: hypePrice.source,
+    operatorAddressMasked: cfg.operatorAddress ? maskAddress(cfg.operatorAddress) : null,
+    operatorBalanceWei: balanceProbe?.ok ? balanceProbe.operatorBalanceWei : null,
+    nativeBalanceBase: balanceProbe?.ok ? balanceProbe.nativeBalanceBase : null,
+    nativeBalanceProbe: balanceProbe ? { ok: balanceProbe.ok, reason: balanceProbe.reason } : null,
     scanner: {
       name: scan.scanner,
       status: scan.status,
@@ -1414,6 +1527,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     );
 
     const lastAlerts = new Map();
+    const l1State = { lastL1BlockNumber: null };
     let cycle = 0;
     let last = null;
     let cycleErr = null;
@@ -1436,6 +1550,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           wsHead,
           pgaAdvisoryPath: deps.pgaAdvisoryPath ?? cfg.pgaAdvisoryPath,
           fsImpl: deps.fsImpl ?? fs,
+          l1State,
         });
       },
       {

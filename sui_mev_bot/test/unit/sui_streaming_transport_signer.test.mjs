@@ -134,17 +134,21 @@ function makeGraphqlFetchFixture({
         }
         if (q.includes('simulateTransaction')) {
           const outputs = Array.from({ length: 8 }, () => ({ returnValues: [] }));
+          // Live schema (Wave 58): transaction: JSON!, effects.executionError, CommandOutput { argument value { type bcs } }
+          assert.ok(q.includes('transaction: $transaction') && q.includes('doGasSelection: true') && q.includes('executionError'));
+          assert.ok(!/error(?!\w)/.test(q.replace(/executionError/g, '')), 'no top-level error field');
+          assert.equal(typeof body.variables?.transaction?.bcs?.value, 'string');
           outputs[7] = {
-            returnValues: [{ type: { repr: 'u64' }, value: { bcs: encodeU64ProfitB64(profitMist) } }],
+            returnValues: [{ argument: { __typename: 'Result' }, value: { type: { repr: 'u64' }, bcs: encodeU64ProfitB64(profitMist) } }],
           };
           return {
             ok: true,
             json: async () => ({
               data: {
                 simulateTransaction: {
-                  error: null,
                   effects: {
                     status: 'SUCCESS',
+                    executionError: null,
                     gasEffects: { gasSummary: GAS },
                   },
                   outputs,
@@ -162,7 +166,9 @@ function makeGraphqlFetchFixture({
               epoch: { epochId: epoch, referenceGasPrice },
             },
           };
+          if (q.includes('ApexCheckpointBySeq')) assert.ok(q.includes('checkpoint(sequenceNumber: $seq)'), 'live checkpoint arg');
           if (q.includes('address(')) {
+            assert.ok(q.includes('balance(coinType: $coinType)') && !q.includes('balance(type:'), 'live balance arg');
             data.address = {
               balance: { totalBalance: balance, coinType: { repr: SUI } },
             };
@@ -282,7 +288,9 @@ test('makeSuiGraphqlClient bundles tick snapshot into 1 RTT, parses ISO timestam
   const rawBytes = sim.results[7].returnValues[0][0];
   assert.equal(Buffer.from(rawBytes).readBigUInt64LE(), 500n);
 
-  const errSim = normalizeGraphqlSimulation({ error: 'MoveAbort at https://node.test/api-secret' });
+  const errSim = normalizeGraphqlSimulation({
+    effects: { status: 'FAILURE', executionError: { message: 'MoveAbort at https://node.test/api-secret' } },
+  });
   assert.equal(errSim.effects.status.status, 'failure');
   assert.ok(!errSim.error.includes('api-secret'));
   assert.equal(parseSuiTimestampMs('2026-12-01T12:00:00.250Z'), Date.parse('2026-12-01T12:00:00.250Z'));
@@ -712,7 +720,7 @@ test('dry-run tick leases distinct N=16 gas coins concurrently, blocks owned-obj
     now: () => NOW,
   });
   const config = loadSuiConfig({ SUI_MEV_OPERATOR: OPERATOR, SUI_MEV_TREASURY: TREASURY, SUI_MEV_STATE_DIR: stateDir });
-  const gasPool = new SuiGasCoinPoolN16({ env: { SUI_MEV_LIVE_ARMED: '0' } });
+  const gasPool = new SuiGasCoinPoolN16({ offlineFixture: true, env: { SUI_MEV_LIVE_ARMED: '0' } });
 
   const keeper = createSuiKeeper({
     config,
@@ -763,7 +771,7 @@ test('Lane A disarmed signer seam refuses broadcasts, and structured Lane B seam
   const stateDir1 = tempDir(t);
   const fx1 = makeGraphqlFetchFixture({ seq: 820 });
   const transport1 = createSuiStreamingTransport({ urls: ['https://sui-gql.test/graphql'], fetch: fx1.fetch, now: () => NOW });
-  const pool1 = new SuiGasCoinPoolN16({ env: { SUI_MEV_LIVE_ARMED: '0' } });
+  const pool1 = new SuiGasCoinPoolN16({ offlineFixture: true, env: { SUI_MEV_LIVE_ARMED: '0' } });
   let capturedReq = null;
   let callsBeforeSign = 0;
 
@@ -817,7 +825,7 @@ test('Lane A disarmed signer seam refuses broadcasts, and structured Lane B seam
   // 3. Ambiguous outcome quarantines the leased gas coin AND persists submission_pending (zero equivocation!)
   const stateDir2 = tempDir(t);
   const fx2 = makeGraphqlFetchFixture({ seq: 830 });
-  const pool2 = new SuiGasCoinPoolN16({ env: { SUI_MEV_LIVE_ARMED: '0' } });
+  const pool2 = new SuiGasCoinPoolN16({ offlineFixture: true, env: { SUI_MEV_LIVE_ARMED: '0' } });
   const kAmb = createSuiKeeper({
     config: loadSuiConfig({
       SUI_MEV_LIVE_ARMED: '1',

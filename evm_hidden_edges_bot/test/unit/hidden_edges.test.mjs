@@ -625,6 +625,12 @@ describe("Morpho PreLiquidation + AdaptiveCurveIRM exact-block predictor", () =>
     assert.equal(hard.zone, M.ZONE_HARD);
     assert.equal(hard.skipReason, "HARD_LLTV_BREACHED_STANDARD_LIQ_ZONE");
     assert.equal(hard.standardLiquidatable, true);
+    // Wave 58: tagged for the standard Morpho Blue liquidation path instead of being silently dropped
+    assert.equal(hard.action, M.ACTION_STANDARD_LIQUIDATION);
+    assert.equal(hard.level, "STANDARD_LIQ");
+    assert.equal(hard.routeTo, "MORPHO_BLUE_STANDARD_LIQUIDATE");
+    assert.equal(M.planPreLiquidation(hard).wouldExecute, false);
+    assert.equal(M.planPreLiquidation(hard).routeTo, "MORPHO_BLUE_STANDARD_LIQUIDATE");
     assert.equal(hard.executable, false);
     assert.equal(M.evaluatePreLiquidation(pos(3), M.MORPHO_DEFAULTS, NOW).skipReason, "BORROWER_NOT_OPTED_IN_PRELIQ");
     assert.equal(M.evaluatePreLiquidation(pos(3), M.MORPHO_DEFAULTS, NOW).executable, false);
@@ -759,14 +765,18 @@ describe("Euler V2 EVC batch multi-sub-account liquidation scanner", () => {
     assert.throws(() => E.deriveEvcSubAccount("0x12", 1), /INVALID_INPUT/);
   });
   it("computes the reverse-Dutch discount and seize payout exactly (hand-computed worked example)", () => {
-    const r = ev(byTag("sub0-single")); // liability $100k, collateral $108k at 85 % -> HF .918, discount .15 x .082 = 1.23 %
+    // liability $100k, collateral $108k at 85 % -> HF .918; Euler V2: discount = min(1 - HF, 15 %) = 8.2 %
+    // (Wave 58 fix: the old maxDiscount x (1 - HF) gave 1.23 %, 6.7x too low)
+    const r = ev(byTag("sub0-single"));
     assert.equal(r.healthFactorWad, 918n * 10n ** 15n);
-    assert.equal(r.reverseDutchDiscountWad, 123n * 10n ** 14n);
-    assert.equal(r.reverseDutchDiscountBps, 123n);
+    assert.equal(r.reverseDutchDiscountWad, 82n * 10n ** 15n);
+    assert.equal(r.reverseDutchDiscountBps, 820n);
     const d = WAD - r.reverseDutchDiscountWad;
-    const seized = S.mulDivCeil(usd(100_000), WAD, d);
+    // $100k / 0.918 = $108,932 > $108k collateral -> seize capped at the whole $108k, repay = $108k x 0.918
+    const seized = usd(108_000);
     assert.equal(r.seizedCollateralUsdMicro, seized);
-    assert.ok(r.repayUsdMicro - usd(100_000) <= 1n && r.repayUsdMicro >= usd(100_000));
+    assert.equal(r.repayUsdMicro, S.mulDivCeil(seized, d, WAD));
+    assert.equal(r.repayUsdMicro, usd(99_144));
     assert.equal(r.grossProfitUsdMicro, r.seizedCollateralUsdMicro - r.repayUsdMicro);
     assert.equal(r.dexSwapCostUsdMicro, S.mulDivCeil(seized, 15n, 10_000n));
     assert.equal(r.gasCostUsdMicro, usd(9)); // $6 batch + $3 unwind leg
@@ -776,9 +786,10 @@ describe("Euler V2 EVC batch multi-sub-account liquidation scanner", () => {
     assert.equal(r.evcBatchZeroBpDeferredLiquidity, true);
   });
   it("multi-collateral: fills the cheapest unwind first and sees non-zero sub-accounts", () => {
-    const r = ev(byTag("sub7-multi")); // $50k liability, A $30k @80% (10 bps), B $28k @75% (30 bps): HF .9, discount 1.5 %
+    const r = ev(byTag("sub7-multi")); // $50k liability, A $30k @80% (10 bps), B $28k @75% (30 bps): HF .9, discount min(10 %, 15 %)
     assert.equal(r.healthFactorWad, 900n * 10n ** 15n);
-    assert.equal(r.reverseDutchDiscountBps, 150n);
+    assert.equal(r.reverseDutchDiscountBps, 1_000n);
+    assert.equal(r.reverseDutchDiscountWad, E.eulerReverseDutchDiscountWad(r.healthFactorWad, r.maxDiscountWad));
     assert.equal(r.isNonZeroSubAccount, true);
     assert.equal(r.subAccountId, 7);
     assert.equal(r.violator, E.deriveEvcSubAccount(owner, 7));
@@ -818,14 +829,14 @@ describe("Euler V2 EVC batch multi-sub-account liquidation scanner", () => {
     assert.equal(ev({ ...byTag("dust"), collaterals: [] }).skipReason, "ZERO_COLLATERAL_BAD_DEBT");
     assert.equal(ev(byTag("sub0-single"), E.EULER_DEFAULTS, NOW + 16_000).skipReason, "STALE_TELEMETRY");
     assert.equal(ev(byTag("sub0-single"), E.EULER_DEFAULTS, NOW - 1).skipReason, "FUTURE_TELEMETRY");
-    assert.equal(ev(byTag("sub0-single"), { minNetProfitUsdMicro: usd(2_000) }).skipReason, "BELOW_MIN_NET_PROFIT_HURDLE");
+    assert.equal(ev(byTag("sub0-single"), { minNetProfitUsdMicro: usd(10_000) }).skipReason, "BELOW_MIN_NET_PROFIT_HURDLE");
   });
   it("post-check: the liquidator sub-account must end with strictly positive liquidity or the batch is refused", () => {
     const ok = ev(byTag("sub0-single"));
     assert.equal(ok.postCheck.pass, true);
     assert.ok(ok.postCheck.accountLiquidityUsdMicro > 0n);
     assert.equal(ok.postCheck.accountLiquidityUsdMicro, ok.seizedCollateralUsdMicro - ok.dexSwapCostUsdMicro - ok.repayUsdMicro - ok.evcBatchFlashFeeUsdMicro);
-    const underwater = ev({ ...byTag("sub0-single"), evcBatchFlashFeeBps: 150n });
+    const underwater = ev({ ...byTag("sub0-single"), evcBatchFlashFeeBps: 1_000n });
     assert.equal(underwater.postCheck.pass, false);
     assert.equal(underwater.skipReason, "POST_CHECK_FAILED_LIQUIDATOR_UNDERWATER");
     assert.ok(underwater.postCheck.residualLiabilityUsdMicro > 0n);
@@ -959,9 +970,11 @@ describe("runner: disarmed by default, dry-run only, fail-closed, no leaks", () 
     assert.equal(status.halted, false);
     assert.deepEqual(Object.keys(status.scanners).sort(), ["euler", "firepit", "morpho"]);
     assert.ok(Object.values(status.scanners).every((s) => s.status === "OK"));
-    assert.equal(status.alerts, 5);
+    // 5 dry-run alerts + 1 Wave 58 STANDARD_LIQ routing alert for the hard-LLTV Morpho borrower (no longer dropped)
+    assert.equal(status.alerts, 6);
     const events = fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    assert.equal(events.filter((e) => e.type === "ALERT").length, 5);
+    assert.equal(events.filter((e) => e.type === "ALERT").length, 6);
+    assert.equal(events.filter((e) => e.type === "ALERT" && e.plan.routeTo === "MORPHO_BLUE_STANDARD_LIQUIDATE").length, 1);
     assert.ok(events.filter((e) => e.type === "ALERT").every((e) => e.plan.dryRun === true && e.plan.broadcast === false));
     assert.match(cap.text(), /DRY RUN ONLY, armed=0, broadcast_capable=false/);
     assert.match(cap.text(), /nothing broadcast/);
@@ -974,9 +987,9 @@ describe("runner: disarmed by default, dry-run only, fail-closed, no leaks", () 
     const lastAlerts = new Map();
     const say = () => {};
     const go = (cycle) => R.runCycle({ cfg, now: () => NOW, cycle, sample: true, breaker, rpcFor: () => null, lastAlerts, say });
-    assert.equal((await go(1)).alerts, 5);
+    assert.equal((await go(1)).alerts, 6);
     assert.equal((await go(2)).alerts, 0);
-    assert.equal((await go(31)).alerts, 5);
+    assert.equal((await go(31)).alerts, 6);
   });
   it("HALT file stops the loop: no scanner runs and --once exits 3", async () => {
     const dir = path.join(tmp(), "state");

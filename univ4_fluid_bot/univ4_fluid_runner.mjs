@@ -205,12 +205,15 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
 
   const uniqueIds = [];
   const seen = new Set();
+  const poolKeyFees = new Map(); // poolId -> PoolKey.fee (the only place the dynamic-fee flag lives)
   for (const opp of opportunities) {
     for (const hop of opp?.hops ?? []) {
       if (String(hop?.venue || "univ4").toLowerCase() !== "univ4") continue;
       const pid = hop.onChainPoolId ?? hop.poolId;
       if (typeof pid === "string" && isValidBytes32(pid)) {
         const lower = pid.toLowerCase();
+        const keyFee = hop.poolKey?.fee ?? hop.poolKeyFee ?? null;
+        if (keyFee !== null && keyFee !== undefined && !poolKeyFees.has(lower)) poolKeyFees.set(lower, BigInt(keyFee));
         if (!seen.has(lower)) {
           seen.add(lower);
           uniqueIds.push(lower);
@@ -221,7 +224,7 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
 
   const states =
     uniqueIds.length > 0
-      ? await fetchUniV4PoolStatesViaMulticall(rpc, stateViewAddress, uniqueIds, { blockTag })
+      ? await fetchUniV4PoolStatesViaMulticall(rpc, stateViewAddress, uniqueIds, { blockTag, poolKeyFees })
       : [];
   const stateById = new Map(states.map((s) => [s.poolId, s]));
 
@@ -231,6 +234,7 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
 
   const hydrated = opportunities.map((opp) => {
     let oppTouched = false;
+    let freshHops = 0;
     const hops = (opp?.hops ?? []).map((hop) => {
       const hookFlags = decodeUniV4HookAddressFlags(hop.hookAddress ?? hop.hooks ?? null);
       const pid = hop.onChainPoolId ?? hop.poolId;
@@ -257,31 +261,45 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
         token1Decimals: hop.token1Decimals ?? 18,
         zeroForOne: hop.zeroForOne !== false,
       });
+      // Wave 58: the dynamic-fee flag comes from PoolKey.fee (slot0.lpFee is the current fee, never flagged).
+      const keyFeeUnknown = st.slot0.isDynamicFeeHook === null;
       const missingDynFee =
-        st.slot0.isDynamicFeeHook &&
+        st.slot0.isDynamicFeeHook === true &&
         hop.beforeSwapFeePpm === undefined &&
         hop.beforeSwapFeeBps === undefined;
+      const hydrationError = keyFeeUnknown
+        ? "POOL_KEY_FEE_UNKNOWN_DYNAMIC_FLAG_UNVERIFIED"
+        : missingDynFee
+          ? "DYNAMIC_FEE_HOOK_MISSING_BEFORE_SWAP_FEE"
+          : null;
+      const okHop = hydrationError === null && spotPriceWad > 0n;
+      if (okHop) freshHops++;
       return {
         ...hop,
         spotPriceWad,
         poolLiquidityInWad: st.liquidity > 0n ? st.liquidity : (hop.poolLiquidityInWad ?? 0n),
-        poolKeyFee: st.slot0.lpFee,
-        baseLpFeePpm: st.slot0.isDynamicFeeHook ? (hop.baseLpFeePpm ?? 500n) : st.slot0.lpFee,
-        isDynamicFeeHook: st.slot0.isDynamicFeeHook,
+        poolKeyFee: st.slot0.poolKeyFee,
+        // static pool: PoolKey.fee == slot0.lpFee; dynamic pool: the hook-written current fee lives in slot0.lpFee
+        baseLpFeePpm: st.slot0.lpFee,
+        isDynamicFeeHook: st.slot0.isDynamicFeeHook === true,
         sqrtPriceX96: st.slot0.sqrtPriceX96,
         liquidity: st.liquidity,
         onChainTick: st.slot0.tick,
         onChainProtocolFee: st.slot0.protocolFee,
         hookFlags,
-        hydratedOnChain: !missingDynFee && spotPriceWad > 0n,
-        ...(missingDynFee ? { onChainHydrationError: "DYNAMIC_FEE_HOOK_MISSING_BEFORE_SWAP_FEE" } : {}),
+        hydratedOnChain: okHop,
+        ...(okHop ? { timestampMs: ts } : {}),
+        ...(hydrationError ? { onChainHydrationError: hydrationError } : {}),
       };
     });
     const failedHop = hops.find((h) => Boolean(h?.onChainHydrationError));
+    // Wave 58: refresh the opportunity timestamp only when EVERY hop was re-read on chain now; a stale non-V4 leg
+    // keeps the opportunity's original (stale) timestamp so the freshness gate still rejects it.
+    const allHopsFresh = hops.length > 0 && freshHops === hops.length;
     return oppTouched
       ? {
           ...opp,
-          timestampMs: ts,
+          ...(allHopsFresh ? { timestampMs: ts } : {}),
           hops,
           ...(failedHop ? { onChainHydrationError: failedHop.onChainHydrationError } : {}),
         }
@@ -1408,6 +1426,100 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
 // Wave 44-A: Runner-Wired UniV4 Hook Safety (<= 50 bp), RedStone Atom OEV EV & revm Gate
 // -----------------------------------------------------------------------------
 
+/**
+ * Build hook-safety / OEV / revm gate inputs strictly from a candidate's own data. `revm` is only set when the
+ * candidate carries a real simulation record (`cand.simulation` with `simReverted`, `gasUsed`, `blockNumber` and
+ * out amounts); `oev` only when the candidate carries every OEV number. Never fabricates defaults.
+ */
+export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null } = {}) {
+  const hops = Array.isArray(cand?.hops) ? cand.hops : [];
+  let hasHook = false;
+  let hookAddress = ZERO_ADDRESS;
+  let dynamicHookFeeBp = 0n;
+  for (const hop of hops) {
+    let flags = hop?.hookFlags;
+    if (!flags) {
+      try {
+        flags = decodeUniV4HookAddressFlags(hop?.hookAddress ?? hop?.hooks ?? null);
+      } catch {
+        flags = { hasHook: true, hookAddress: "invalid" };
+      }
+    }
+    if (flags.hasHook) {
+      hasHook = true;
+      hookAddress = flags.hookAddress ?? hookAddress;
+    }
+    const dynBp =
+      hop?.beforeSwapFeeBps !== undefined
+        ? BigInt(hop.beforeSwapFeeBps)
+        : hop?.beforeSwapFeePpm !== undefined
+          ? (BigInt(hop.beforeSwapFeePpm) + 99n) / 100n
+          : 0n;
+    if (dynBp > dynamicHookFeeBp) dynamicHookFeeBp = dynBp;
+  }
+  const hook = {
+    hasHook,
+    hookAddress,
+    hookVerified: cand?.hookVerified === true,
+    dynamicHookFeeBp,
+    feeOnTransferBp: typeof cand?.feeOnTransferBp === "bigint" ? cand.feeOnTransferBp : 0n,
+  };
+
+  const isOev = Boolean(cand?.auctionId);
+  const oevFields = ["grossEdgeUsdMicros", "gasCostUsdMicros", "bidUsdMicros", "oracleTimestampMs"];
+  const oev =
+    isOev && oevFields.every((k) => typeof cand?.[k] === "bigint")
+      ? {
+          auctionId: cand.auctionId,
+          grossEdgeUsdMicros: cand.grossEdgeUsdMicros,
+          swapSlippageUsdMicros: typeof cand.swapSlippageUsdMicros === "bigint" ? cand.swapSlippageUsdMicros : 0n,
+          gasCostUsdMicros: cand.gasCostUsdMicros,
+          proposedBidUsdMicros: cand.bidUsdMicros,
+          competitorCount: typeof cand.competitorCount === "bigint" && cand.competitorCount >= 1n ? cand.competitorCount : 5n,
+          oracleTimestampMs: cand.oracleTimestampMs,
+          nowMs: BigInt(evalNowMs),
+        }
+      : null;
+
+  const sim = cand?.simulation;
+  const simOk =
+    sim &&
+    typeof sim === "object" &&
+    typeof sim.simReverted === "boolean" &&
+    typeof sim.gasUsed === "bigint" &&
+    sim.gasUsed > 0n &&
+    Number.isSafeInteger(Number(sim.blockNumber)) &&
+    Number(sim.blockNumber) > 0 &&
+    typeof sim.gasPriceWei === "bigint" &&
+    typeof sim.grossProfitWei === "bigint" &&
+    typeof sim.expectedOutAmount === "bigint" &&
+    typeof sim.simulatedOutAmount === "bigint" &&
+    typeof sim.minOutAmount === "bigint";
+  const revm = simOk
+    ? {
+        chain: String(cand.chain || "base").toLowerCase(),
+        simEngine: sim.simEngine || "local_revm",
+        simReverted: sim.simReverted,
+        simulatedGasUsed: sim.gasUsed,
+        gasSafetyCeiling: sim.gasSafetyCeiling ?? sim.gasUsed * 2n,
+        gasPriceWei: sim.gasPriceWei,
+        builderTipWei: sim.builderTipWei ?? 0n,
+        grossProfitWei: sim.grossProfitWei,
+        flashFeeWei: sim.flashFeeWei ?? 0n,
+        safetyMarginWei: sim.safetyMarginWei ?? 0n,
+        expectedOutAmount: sim.expectedOutAmount,
+        simulatedOutAmount: sim.simulatedOutAmount,
+        minOutAmount: sim.minOutAmount,
+        simStateBlock: Number(sim.blockNumber),
+        headBlock: headBlockNum ?? Number(sim.blockNumber),
+        simTsMs: Number(sim.simTsMs ?? evalNowMs),
+        nowMs: evalNowMs,
+        feeOnTransferOrHookBp: hook.feeOnTransferBp + dynamicHookFeeBp,
+      }
+    : null;
+  return { hook, oev, requireOev: isOev, revm };
+}
+
 export function evaluateUniv4FluidWithHookOevGate(params = {}) {
   const res = evaluateHookSafetyAndOevGate(params);
   return {
@@ -1572,54 +1684,19 @@ export async function runScanOnce({
         : 25_000_100;
 
     for (const cand of candidates) {
-      const isOev = Boolean(cand.auctionId);
-      const gasUsed = 250_000n;
-      const gasPriceWei = GWEI / 10n;
-      const gasCostWei = gasUsed * gasPriceWei;
-      const gateRes = evaluateUniv4FluidWithHookOevGate({
-        hook: { hasHook: false, dynamicHookFeeBp: 0n, feeOnTransferBp: 0n },
-        oev: isOev
-          ? {
-              auctionId: cand.auctionId,
-              grossEdgeUsdMicros: typeof cand.grossEdgeUsdMicros === "bigint" ? cand.grossEdgeUsdMicros : 500_000_000n,
-              swapSlippageUsdMicros: typeof cand.swapSlippageUsdMicros === "bigint" ? cand.swapSlippageUsdMicros : 0n,
-              gasCostUsdMicros: typeof cand.gasCostUsdMicros === "bigint" ? cand.gasCostUsdMicros : 1_500_000n,
-              proposedBidUsdMicros: typeof cand.bidUsdMicros === "bigint" ? cand.bidUsdMicros : 200_000_000n,
-              competitorCount: typeof cand.competitorCount === "bigint" && cand.competitorCount >= 1n ? cand.competitorCount : 5n,
-              oracleTimestampMs: BigInt(evalNowMs - 250),
-              nowMs: BigInt(evalNowMs),
-            }
-          : null,
-        requireOev: isOev,
-        revm: {
-          chain: String(cand.chain || "base").toLowerCase(),
-          simEngine: "local_revm",
-          simReverted: false,
-          simulatedGasUsed: gasUsed,
-          gasSafetyCeiling: 600_000n,
-          gasPriceWei,
-          builderTipWei: 0n,
-          grossProfitWei: gasCostWei + 5_000_000_000_000_000n,
-          flashFeeWei: 0n,
-          safetyMarginWei: 500_000_000_000_000n,
-          expectedOutAmount: 1_000_000_000n,
-          simulatedOutAmount: 999_500_000n,
-          minOutAmount: 995_000_000n,
-          simStateBlock: headBlockNum,
-          headBlock: headBlockNum,
-          simTsMs: evalNowMs,
-          nowMs: evalNowMs,
-          feeOnTransferOrHookBp: 0n,
-        },
-        env: { UNIV4_FLUID_LIVE_ARMED: "0" },
-      });
+      // Wave 58: the hook / OEV / revm gate only receives facts about THIS candidate (its decoded hook flags, its
+      // dynamic hook fee, its own OEV numbers and a real simulation if one was run). No hardcoded `hasHook: false`,
+      // no fabricated sim outputs or default OEV edges; missing evidence fails the gate closed.
+      const gateInputs = buildHookOevGateInputs(cand, { evalNowMs, headBlockNum });
+      const gateRes = evaluateUniv4FluidWithHookOevGate({ ...gateInputs, env: { UNIV4_FLUID_LIVE_ARMED: "0" } });
       nextgenHookOevEvaluations.push({
         opportunityId: cand?.opportunityId || cand?.auctionId || null,
         accepted: gateRes.accepted,
         hookSafetyPassed: gateRes.hookSafetyPassed,
         oevEvPassed: gateRes.oevEvPassed,
         revmGateVerified: gateRes.revmGateVerified,
-        reasons: gateRes.reasons,
+        simulationEvidence: gateInputs.revm ? "CANDIDATE_SIMULATION" : "NONE",
+        reasons: gateInputs.revm ? gateRes.reasons : [...new Set(["NO_SIMULATION_EVIDENCE", ...gateRes.reasons])],
       });
 
       guardDecisions.push(

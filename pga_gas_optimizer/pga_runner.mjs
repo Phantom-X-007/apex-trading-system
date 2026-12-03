@@ -53,9 +53,32 @@ export const CHAINS = Object.freeze({
   196: { name: "X Layer", blockTimeMs: 1_000, maxGasGwei: "1000" },
   14: { name: "Flare", blockTimeMs: 1_800, maxGasGwei: "1000" },
   9745: { name: "Plasma", blockTimeMs: 1_000, maxGasGwei: "1000" },
+  // Wave 58: the fleet's Ethereum L1 / Base / Arbitrum consumers now get a live (or explicit HOLD) advisory too.
+  1: { name: "Ethereum", blockTimeMs: 12_000, maxGasGwei: "300" },
+  8453: { name: "Base", blockTimeMs: 2_000, maxGasGwei: "10" },
+  42161: { name: "Arbitrum One", blockTimeMs: 250, maxGasGwei: "10" },
 });
 
-export const DEFAULT_CHAINS = Object.freeze([999, 43114, 196, 14, 9745]);
+export const DEFAULT_CHAINS = Object.freeze([999, 43114, 196, 14, 9745, 1, 8453, 42161]);
+
+/**
+ * Wave 58: chain-indexed minimum net-profit floors (USD micros) replacing the L1-era flat $1.50-$5.00 floors:
+ *   - Ethereum L1: a flat $3.00;
+ *   - sub-cent-gas chains (HyperEVM, X Layer, Flare, Base, Arbitrum, Plasma, Sui): max($0.08, 5 x gas_usd);
+ *   - other chains: max($0.25, 5 x gas_usd).
+ */
+export const ETH_L1_MIN_NET_PROFIT_USD_MICROS = 3_000_000n;
+export const SUB_CENT_MIN_NET_PROFIT_USD_MICROS = 80_000n;
+export const DEFAULT_MIN_NET_PROFIT_USD_MICROS = 250_000n;
+export const SUB_CENT_GAS_CHAINS = Object.freeze(new Set(["999", "196", "14", "8453", "42161", "9745", "sui"]));
+export function chainMinNetProfitFloorUsdMicros(chainId, gasUsdMicros = 0n) {
+  const id = String(chainId).toLowerCase();
+  const gas = typeof gasUsdMicros === "bigint" && gasUsdMicros > 0n ? gasUsdMicros : 0n;
+  if (id === "1") return ETH_L1_MIN_NET_PROFIT_USD_MICROS;
+  const floor = SUB_CENT_GAS_CHAINS.has(id) ? SUB_CENT_MIN_NET_PROFIT_USD_MICROS : DEFAULT_MIN_NET_PROFIT_USD_MICROS;
+  const fiveX = 5n * gas;
+  return fiveX > floor ? fiveX : floor;
+}
 
 export class UsageError extends Error {
   constructor(message) {
@@ -171,6 +194,7 @@ export function loadConfig(env, { chains: chainsOverride = null } = {}) {
         maxGasGwei: env[k("PGA_MAX_GAS_GWEI")] ?? CHAINS[id].maxGasGwei,
         maxBidShareBp: BigInt(envInt(env, "PGA_MAX_BID_SHARE_BP", 5_000, 1, 10_000)),
         nativePriceUsdMicros: price === undefined || price === "" ? null : toBig(price, k("PGA_NATIVE_USD_MICROS"), { min: 1n, max: 10n ** 18n }),
+        minNetProfitUsdMicros: env[k("PGA_MIN_NET_PROFIT_USD")] ? usdToMicros(env[k("PGA_MIN_NET_PROFIT_USD")], k("PGA_MIN_NET_PROFIT_USD")) : null,
       };
     });
     for (const c of chains) gweiToWei(c.maxGasGwei, `PGA_MAX_GAS_GWEI_${c.chainId}`);
@@ -335,6 +359,10 @@ export function buildChainAdvisory({ chain, cfg, monitor, round, nowMs, observed
   if (!pick) return noAdvice("NO_VALID_FEE_HISTORY", { skippedEndpoints: skipped });
   const recentReverts = (outcomes.chains[String(chain.chainId)] || {}).recentReverts ?? [];
   const decisionLatencyMs = Math.ceil(pick.row.ewmaRttUs / 1000);
+  // Chain-indexed profit floor from the live base-fee gas cost (ceil to USD micros)
+  const baseGasCostWei = chain.estGas * pick.summary.nextBaseFeeWei;
+  const gasUsdMicros = -floorDiv(-(baseGasCostWei * chain.nativePriceUsdMicros), E18);
+  const minNetProfitUsdMicros = chain.minNetProfitUsdMicros ?? chainMinNetProfitFloorUsdMicros(chain.chainId, gasUsdMicros);
   const tiers = [];
   try {
     for (const usdMicros of cfg.tiersUsdMicros) {
@@ -344,6 +372,7 @@ export function buildChainAdvisory({ chain, cfg, monitor, round, nowMs, observed
         feeHistory: round.feeHistories.get(pick.row.id), feeHistoryPercentiles: cfg.percentiles, competitorCount: chain.competitorCount,
         revertGasFractionBp: chain.revertGasFractionBp, nativePriceUsdMicros: chain.nativePriceUsdMicros, maxGasGwei: chain.maxGasGwei,
         maxBidShareBp: chain.maxBidShareBp, decisionLatencyMs, blockTimeMs: chain.blockTimeMs, observedMs, nowMs, maxAgeMs: cfg.maxAgeMs, recentReverts,
+        minNetProfitUsdMicros,
       });
       tiers.push({
         grossProfitUsdMicros: usdMicros,
@@ -377,6 +406,7 @@ export function buildChainAdvisory({ chain, cfg, monitor, round, nowMs, observed
       estGas: chain.estGas, competitorCount: chain.competitorCount, revertGasFractionBp: chain.revertGasFractionBp, maxGasGwei: chain.maxGasGwei,
       maxBidShareBp: chain.maxBidShareBp, blockTimeMs: chain.blockTimeMs, decisionLatencyMs, nativePriceUsdMicros: chain.nativePriceUsdMicros,
       model: "conservative", recentRevertSamples: recentReverts.length,
+      gasUsdMicros, minNetProfitUsdMicros,
     },
     gasWarAnyTier: tiers.some((t) => t.gasWar),
     tiers,
@@ -481,12 +511,14 @@ export function buildFleetFastRead({ chains = [], nextgenMultiChainGas = null, w
     const cid = String(c.chainId);
     const wsStats = wsRaceByChain && typeof wsRaceByChain === "object" ? wsRaceByChain[cid] ?? null : null;
     if (c.status !== "OK") {
+      // Wave 58: an unconfigured chain is published as an explicit HOLD, never a fixture BID.
+      const unconfigured = c.error === "NO_RPC_ENDPOINTS" || c.error === "NATIVE_PRICE_MISSING";
       fastChains[cid] = {
         chainId: c.chainId,
-        status: "NO_ADVICE",
+        status: c.error === "NO_RPC_ENDPOINTS" ? "NO_RPC_CONFIGURED" : c.error === "NATIVE_PRICE_MISSING" ? "NO_NATIVE_PRICE_CONFIGURED" : "NO_ADVICE",
         error: c.error ?? "NO_ADVICE",
         gasWar: false,
-        decision: "NO_ADVICE",
+        decision: unconfigured ? "HOLD" : "NO_ADVICE",
         blockNumber: null,
         nextBaseFeeWei: null,
         recommendedPriorityFeeWei: null,
@@ -515,6 +547,7 @@ export function buildFleetFastRead({ chains = [], nextgenMultiChainGas = null, w
   }
   if (
     nextgenMultiChainGas?.baseFlashblocks?.accepted === true &&
+    typeof nextgenMultiChainGas.baseFlashblocks.blockNumber === "bigint" &&
     !Object.prototype.hasOwnProperty.call(fastChains, String(nextgenMultiChainGas.baseChainId ?? 8453))
   ) {
     const baseId = Number(nextgenMultiChainGas.baseChainId ?? 8453);
@@ -526,8 +559,8 @@ export function buildFleetFastRead({ chains = [], nextgenMultiChainGas = null, w
       source: "nextgen_base_flashblocks",
       inclusionPath: nextgenMultiChainGas.baseFlashblocks.inclusionPath,
       subBlockIntervalMs: nextgenMultiChainGas.baseFlashblocks.subBlockIntervalMs,
-      blockNumber: null,
-      nextBaseFeeWei: null,
+      blockNumber: nextgenMultiChainGas.baseFlashblocks.blockNumber,
+      nextBaseFeeWei: nextgenMultiChainGas.baseFlashblocks.nextBaseFeeWei ?? null,
       recommendedPriorityFeeWei: nextgenMultiChainGas.baseFlashblocks.recommendedPriorityFeeWei,
       recommendedMaxFeePerGasWei: nextgenMultiChainGas.baseFlashblocks.maxFeePerGasWei,
       wsRaceActive: false,
@@ -635,6 +668,88 @@ export function readFeeAdvisory({
   };
 }
 
+// --------------------------------------------------------------------------- next-gen Base / Arbitrum inputs
+
+/** Deterministic `--sample` inputs for the Base Flashblocks / Arbitrum Timeboost bands (never used in live mode). */
+const SAMPLE_NEXTGEN_INPUTS = Object.freeze({
+  base: {
+    baseFeeWei: 20_000_000n,
+    observedPriorityTipsWei: [2_000_000n, 5_000_000n, 15_000_000n, 35_000_000n],
+    estGas: 300_000n,
+    grossProfitWei: 10_000_000_000_000_000n,
+    minNetProfitWei: 1_000_000_000_000_000n,
+    maxBidShareBp: 3_500n,
+    subBlockIndex: 0,
+    flashblocksElapsedMs: 45,
+    rpcRttMs: 18,
+  },
+  arbitrum: {
+    expectedNetProfitWei: 12_000_000_000_000_000n,
+    expressLaneBidWei: 3_000_000_000_000_000n,
+    minAuctionBidWei: 1n,
+    minNetProfitWei: 1_000_000_000_000_000n,
+    maxBidShareBp: 3_500n,
+  },
+  baseBlockNumber: null,
+});
+
+/**
+ * Live next-gen inputs from this cycle's Base (8453) and Arbitrum (42161) chain advisories. Returns `base` /
+ * `arbitrum` as `null` (with a reason) when that chain has no live advisory; the Arbitrum express-lane reserve
+ * price is never invented (it must come from `PGA_ARB_EXPRESS_LANE_RESERVE_WEI`).
+ */
+export function liveNextgenInputs(chainAdvs, cfg, env = process.env) {
+  const byId = new Map((chainAdvs || []).map((c) => [Number(c.chainId), c]));
+  const pickTier = (adv) => {
+    const tiers = Array.isArray(adv?.tiers) ? adv.tiers : [];
+    return tiers.length ? tiers[Math.floor((tiers.length - 1) / 2)] : null;
+  };
+  const toWei = (usdMicros, adv) => floorDiv(usdMicros * E18, adv.params.nativePriceUsdMicros);
+  const out = { base: null, arbitrum: null, baseBlockNumber: null, baseReason: null, arbitrumReason: null };
+  const b = byId.get(8453);
+  if (!b) out.baseReason = "CHAIN_NOT_CONFIGURED";
+  else if (b.status !== "OK") out.baseReason = b.error === "NO_RPC_ENDPOINTS" ? "NO_RPC_CONFIGURED" : b.error ?? "NO_ADVICE";
+  else {
+    const tier = pickTier(b);
+    out.base = {
+      baseFeeWei: b.head.nextBaseFeeWei,
+      observedPriorityTipsWei: [...(b.market?.latestTipsWei ?? [])].filter((t) => typeof t === "bigint"),
+      estGas: b.params.estGas,
+      grossProfitWei: tier ? tier.grossProfitWei : 0n,
+      minNetProfitWei: toWei(b.params.minNetProfitUsdMicros, b),
+      maxBidShareBp: b.params.maxBidShareBp,
+      subBlockIndex: 0,
+      flashblocksElapsedMs: Math.min(199, Math.max(0, Number(b.params.decisionLatencyMs ?? 0))),
+      rpcRttMs: Math.ceil(Number(b.bestRpc?.ewmaRttUs ?? 0) / 1000),
+    };
+    out.baseBlockNumber = typeof b.head.blockNumber === "bigint" ? b.head.blockNumber : BigInt(b.head.blockNumber);
+    if (out.base.observedPriorityTipsWei.length === 0) {
+      out.base = null;
+      out.baseReason = "NO_LIVE_PRIORITY_TIPS";
+    }
+  }
+  const a = byId.get(42161);
+  const reserveRaw = env.PGA_ARB_EXPRESS_LANE_RESERVE_WEI;
+  if (!a) out.arbitrumReason = "CHAIN_NOT_CONFIGURED";
+  else if (a.status !== "OK") out.arbitrumReason = a.error === "NO_RPC_ENDPOINTS" ? "NO_RPC_CONFIGURED" : a.error ?? "NO_ADVICE";
+  else if (!reserveRaw || !/^[0-9]{1,30}$/.test(String(reserveRaw))) out.arbitrumReason = "EXPRESS_LANE_RESERVE_UNVERIFIED";
+  else {
+    const tier = pickTier(a);
+    out.arbitrum = {
+      expectedNetProfitWei: tier ? tier.grossProfitWei : 0n,
+      expressLaneBidWei: BigInt(reserveRaw),
+      minAuctionBidWei: BigInt(reserveRaw) > 0n ? BigInt(reserveRaw) : 1n,
+      minNetProfitWei: toWei(a.params.minNetProfitUsdMicros, a),
+      maxBidShareBp: a.params.maxBidShareBp,
+    };
+  }
+  if (!out.base || !out.arbitrum) {
+    // Calibrate only when both live legs exist; otherwise publish explicit HOLD bands.
+    return { ...out, base: out.base && out.arbitrum ? out.base : null, arbitrum: out.base && out.arbitrum ? out.arbitrum : null };
+  }
+  return out;
+}
+
 // --------------------------------------------------------------------------- offline fixtures (--sample): deterministic, no network
 
 const hx = (n) => `0x${BigInt(n).toString(16)}`;
@@ -645,6 +760,9 @@ const SAMPLE_CHAINS = {
   196: { head: 9_000_000n, base: GW / 100n, ratio: 0.2, price: 50_000_000n, over: { competitorCount: 1 }, tips: () => [1_000_000n, 2_000_000n, 5_000_000n, 10_000_000n, 20_000_000n], eps: [{ lat: 25_000, lag: 0 }, { lat: 18_000, lag: 0 }] },
   14: { head: 40_000_000n, base: 25n * GW, ratio: 0.3, price: 10_000n, over: { competitorCount: 3, maxGasGwei: "20" }, tips: () => [GW, 2n * GW, 4n * GW, 8n * GW, 16n * GW], eps: [{ lat: 70_000, lag: 0 }, { lat: 55_000, lag: 0 }] },
   9745: { head: 3_000_000n, base: GW / 20n, ratio: 0.1, price: 300_000n, over: { competitorCount: 5, revertGasFractionBp: 1_000n }, tips: () => [500_000n, 1_000_000n, 3_000_000n, 6_000_000n, 12_000_000n], eps: [{ lat: 20_000, lag: 0 }] },
+  1: { head: 22_000_000n, base: 8n * GW, ratio: 0.5, price: 3_000_000_000n, over: { competitorCount: 4 }, tips: () => [GW / 10n, GW / 2n, GW, 2n * GW, 4n * GW], eps: [{ lat: 40_000, lag: 0 }, { lat: 55_000, lag: 0 }] },
+  8453: { head: 30_000_000n, base: GW / 100n, ratio: 0.45, price: 3_000_000_000n, over: { competitorCount: 3 }, tips: () => [1_000_000n, 2_000_000n, 5_000_000n, 15_000_000n, 35_000_000n], eps: [{ lat: 15_000, lag: 0 }, { lat: 22_000, lag: 0 }] },
+  42161: { head: 400_000_000n, base: GW / 100n, ratio: 0.3, price: 3_000_000_000n, over: { competitorCount: 3 }, tips: () => [0n, 0n, 1_000_000n, 2_000_000n, 5_000_000n], eps: [{ lat: 18_000, lag: 0 }] },
 };
 
 function sampleFeeHistory(spec, head, blocks) {
@@ -759,26 +877,14 @@ export async function runCycle({ ctx, cfg, mode, nowMsFn, ttlMs, outcomesFile, f
   if (chainAdvs instanceof HaltError) return haltedResult({ mode, nowMs: nowMsFn(), ttlMs, haltFile: chainAdvs.file });
   const nowMs = nowMsFn();
   let nextgenMultiChainGas = null;
-  if (FLASHBLOCKS_CALIBRATOR) {
+  // Wave 58: in live mode the Base Flashblocks / Arbitrum Timeboost bands are derived ONLY from the live Base /
+  // Arbitrum chain advisories of this cycle (head, base fee, observed tips, native price). With no live data the
+  // band is an explicit HOLD; the deterministic fixture inputs are used solely in `--sample` mode.
+  const nextgenInputs = mode === "sample" ? SAMPLE_NEXTGEN_INPUTS : liveNextgenInputs(chainAdvs, cfg);
+  if (FLASHBLOCKS_CALIBRATOR && nextgenInputs.base && nextgenInputs.arbitrum) {
     const nextgenCal = calibrateMultiChainNextgenGas({
-      base: {
-        baseFeeWei: 20_000_000n,
-        observedPriorityTipsWei: [2_000_000n, 5_000_000n, 15_000_000n, 35_000_000n],
-        estGas: 300_000n,
-        grossProfitWei: 10_000_000_000_000_000n,
-        minNetProfitWei: 1_000_000_000_000_000n,
-        maxBidShareBp: 3_500n,
-        subBlockIndex: 0,
-        flashblocksElapsedMs: 45,
-        rpcRttMs: 18,
-      },
-      arbitrum: {
-        expectedNetProfitWei: 12_000_000_000_000_000n,
-        expressLaneBidWei: 3_000_000_000_000_000n,
-        minAuctionBidWei: 1n,
-        minNetProfitWei: 1_000_000_000_000_000n,
-        maxBidShareBp: 3_500n,
-      },
+      base: nextgenInputs.base,
+      arbitrum: nextgenInputs.arbitrum,
       env: { PGA_LIVE_ARMED: "0" },
     });
     nextgenMultiChainGas = {
@@ -797,6 +903,9 @@ export async function runCycle({ ctx, cfg, mode, nowMsFn, ttlMs, outcomesFile, f
         latencyReductionMs: nextgenCal.baseFlashblocks.latencyReductionMs,
         recommendedPriorityFeeWei: nextgenCal.baseFlashblocks.bandsWei.recommendedPriorityFeeWei,
         maxFeePerGasWei: nextgenCal.baseFlashblocks.bandsWei.maxFeePerGasWei,
+        blockNumber: nextgenInputs.baseBlockNumber ?? null,
+        nextBaseFeeWei: nextgenInputs.base.baseFeeWei,
+        source: mode === "sample" ? "SAMPLE_FIXTURE" : "LIVE_CHAIN_ADVISORY",
       },
       arbitrumTimeboost: {
         accepted: nextgenCal.arbitrumTimeboost.accepted,
@@ -807,6 +916,20 @@ export async function runCycle({ ctx, cfg, mode, nowMsFn, ttlMs, outcomesFile, f
         expressLaneEvWei: nextgenCal.arbitrumTimeboost.expressLaneEvWei,
         optimalExpressBidWei: nextgenCal.arbitrumTimeboost.optimalExpressBidWei,
       },
+    };
+  }
+  else if (FLASHBLOCKS_CALIBRATOR) {
+    nextgenMultiChainGas = {
+      schema: FLASHBLOCKS_CALIBRATOR.SCHEMA,
+      runnerWired: true,
+      ok: false,
+      liveArmed: false,
+      liveBroadcastCapable: PGA_LIVE_CAPABLE,
+      broadcastsAttempted: 0,
+      baseChainId: FLASHBLOCKS_CALIBRATOR.BASE_CHAIN_ID,
+      arbitrumChainId: FLASHBLOCKS_CALIBRATOR.ARBITRUM_CHAIN_ID,
+      baseFlashblocks: { accepted: false, decision: "HOLD", reason: nextgenInputs.baseReason ?? "NO_RPC_CONFIGURED" },
+      arbitrumTimeboost: { accepted: false, decision: "HOLD", reason: nextgenInputs.arbitrumReason ?? "NO_RPC_CONFIGURED" },
     };
   }
   const advisory = buildAdvisory({ mode, nowMs, ttlMs, chains: chainAdvs, nextgenMultiChainGas, wsRaceByChain });

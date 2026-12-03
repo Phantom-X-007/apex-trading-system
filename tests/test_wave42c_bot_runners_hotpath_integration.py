@@ -484,6 +484,15 @@ def test_sui_keeper_gas_coin_pool_n16_equivocation_and_floor_integration(tmp_pat
           sui_getCheckpoint: async () => ({{ sequenceNumber: "42", timestampMs: String(now - 10) }}),
           sui_getReferenceGasPrice: async () => "750",
           suix_getBalance: async () => ({{ totalBalance: "2000000000", coinType: "0x2::sui::SUI" }}),
+          // Wave 58: a configured operator leases REAL on-chain coin refs (never invented sui_gas_coin_NN ids)
+          suix_getCoins: async () => ({{
+            data: [
+              {{ coinObjectId: "0x" + "c1".repeat(32), version: "101", digest: "CoinDigest101", balance: "2000000000" }},
+              {{ coinObjectId: "0x" + "c2".repeat(32), version: "202", digest: "CoinDigest202", balance: "2000000000" }},
+            ],
+            nextCursor: null,
+            hasNextPage: false,
+          }}),
           sui_devInspectTransactionBlock: async () => ({{
             effects: {{ status: {{ status: "success" }}, gasUsed: {{ computationCost: "100", storageCost: "20", storageRebate: "40" }} }},
             results: [null, null, null, null, null, null, null, {{ returnValues: [[Array.from(profitBytes), "u64"]] }}],
@@ -521,7 +530,7 @@ def test_sui_keeper_gas_coin_pool_n16_equivocation_and_floor_integration(tmp_pat
         }});
         const tickOk = await kOk.tick();
 
-        const underfundedPool = new keeper.SuiGasCoinPoolN16({{ coinCount: 2, balancePerCoinMist: 400_000_000n, minCoinBalanceMist: 50_000_000n, env: env0 }});
+        const underfundedPool = new keeper.SuiGasCoinPoolN16({{ offlineFixture: true, coinCount: 2, balancePerCoinMist: 400_000_000n, minCoinBalanceMist: 50_000_000n, env: env0 }});
         const cfgBad = keeper.loadSuiConfig({{ SUI_MEV_OPERATOR: operator, SUI_MEV_TREASURY: treasury, SUI_MEV_STATE_DIR: {json.dumps(str(tmp_path / "sui_bad"))} }});
         const kBad = keeper.createSuiKeeper({{
           config: cfgBad,
