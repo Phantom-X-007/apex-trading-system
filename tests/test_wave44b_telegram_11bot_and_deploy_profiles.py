@@ -511,13 +511,11 @@ def test_no_new_service_can_write_state_mainnet():
     for name in ("frontier-refresh", "telegram-killswitch"):
         assert MAINNET_RO in volumes_of(s[name]), name                                  # Audit Y07 / H-03: the read-only shield is repeated
         assert s[name]["volumes"].count("../state/mainnet:/app/state/mainnet:ro") == 1
-    # Wave 57 (deploy-kit-05): fleet-supervisor mounts ONLY ../state/paper (rw) and explicit read-only bot/fleet dirs — never .., ../state, state/mainnet, state/app, or deploy/.env
+    # Wave 57 (deploy-kit-05) + Wave 58 (S1-D): fleet-supervisor mounts ONLY ../state/paper (rw); its code (supervisor, bots, contracts) is
+    # baked into the `fleet` image — never .., ../state, state/mainnet, state/app, deploy/.env, or ../mev_bot (whose .env holds the hot key)
     fleet_vols = volumes_of(s["fleet-supervisor"])
-    assert ("..", "/app", True) not in fleet_vols
-    assert not any(src in ("..", "../state", "../deploy") or "/mainnet" in src or "/app" in src for src, _tgt, _ro in fleet_vols)
-    assert ("../state/paper", "/app/state/paper", False) in fleet_vols
-    assert ("./fleet_supervisor.mjs", "/app/deploy/fleet_supervisor.mjs", True) in fleet_vols
-    assert all(ro for _src, tgt, ro in fleet_vols if tgt != "/app/state/paper")
+    assert fleet_vols == [("../state/paper", "/app/state/paper", False)]
+    assert s["fleet-supervisor"]["build"]["target"] == "fleet"
     # Caddy is internet-facing, so it mounts no APEX state at all (not even read-only): nothing to read, nothing to forge.
     caddy = volumes_of(s["caddy-terminal"])
     assert not [v for v in caddy if v[0].startswith("..") or v[1].startswith("/app")]
@@ -553,13 +551,15 @@ def test_new_services_are_disarmed_keyless_and_secret_free():
         assert "ports" not in c and "expose" not in c, name
         if name == "telegram-killswitch":
             assert c["env_file"] == [{"path": "${APEX_TELEGRAM_ENV_FILE:-/etc/apex/telegram.env}", "required": True}]
+        elif name == "fleet-supervisor":                                                 # Wave 58 (S1-D): this host's bot secrets, external and optional
+            assert c["env_file"] == [{"path": "${APEX_FLEET_ENV_FILE:-/etc/apex/mev-fleet.env}", "required": False}]
         else:
             assert "env_file" not in c, name
         env = c.get("environment") or {}
         for key, value in env.items():
             assert not key.startswith(("HL_", "HL_MAINNET", "HL_TESTNET")), (name, key)
-            if "ARMED" in key:
-                assert value == "0", (name, key, value)                                  # the only arming line there is, and it is off
+            if "ARMED" in key:                                                           # off: pinned, or (fleet per-bot Stage 1 flags) "0" unless deploy/.env sets it
+                assert value == "0" or (name == "fleet-supervisor" and key != "APEX_FLEET_LIVE_ARMED" and value == "${%s:-0}" % key), (name, key, value)
             if re.search(r"TOKEN|KEY|SECRET|PASSWORD|CHAT_ID", key):
                 assert re.fullmatch(r"\$\{APEX_[A-Z_]+:-\}", str(value)), (name, key, value)   # a reference, never a value
         blob = json.dumps(c)
@@ -594,7 +594,8 @@ def test_telegram_killswitch_reads_its_two_settings_from_the_environment_and_has
 
 def test_fleet_supervisor_runs_the_disarmed_supervisor_on_a_pinned_node_image():
     c = services()["fleet-supervisor"]
-    assert re.fullmatch(r"node:22(\.\d+)*-(slim|alpine)", c["image"]), c["image"]
+    # Wave 58 (S1-D): the self-contained `fleet` target of deploy/Dockerfile (Node 22 pinned by the sealed mev_bot/setup_tokyo_vps.sh)
+    assert c["build"] == {"context": "..", "dockerfile": "deploy/Dockerfile", "target": "fleet"} and c["image"] == "apex-fleet"
     assert c["command"] == ["node", "deploy/fleet_supervisor.mjs", "--run"] and c["working_dir"] == "/app"
     assert (ROOT / "deploy" / "fleet_supervisor.mjs").is_file()
     assert "fleet_supervisor_status.json" in c["healthcheck"]["test"][-1] and "heartbeat_ms" in c["healthcheck"]["test"][-1]

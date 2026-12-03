@@ -323,6 +323,8 @@ Send `/halt all` from the authorized owner Telegram chat and verify within **≤
 3. Every running dry-run fleet bot transitions to `halted: true` in its `keeper_status.json` (and exits `3` under `--once`) without making further scan/quote RPC calls.
 4. `pga_gas_optimizer/fee_advisory.json` flips to `halted: true`, causing all downstream PGA advisory consumers to fail closed (`ADVISORY_HALTED`).
 
+**Multi-host rule (Phase 4 adds a second VPS):** a `/halt` only reaches the host whose kill switch received it, because `GLOBAL_HALT` is a file in that host's `state/paper`. Give every host (Tokyo, and the Frankfurt / Amsterdam / New York Solana VPS) its own kill switch with its **own** bot token in its own `/etc/apex/telegram.env`: Telegram serves one `getUpdates` poller per token, so two hosts sharing a token steal each other's commands. Run this step on every host, and in an incident send `/halt all` to every host's bot (or create `state/paper/GLOBAL_HALT` on each). `APEX_FLEET_HOST_ID` (systemd `%H`, compose falls back to `APEX_HOST_ID`) names each supervisor's host.
+
 ### Step 5 — Verify Mainnet `stack_core` Emergency Markers (Phase 2 Host)
 
 On the Hyperliquid mainnet host, know and test the two file-marker kill switches (typed directly on host; never arm remotely):

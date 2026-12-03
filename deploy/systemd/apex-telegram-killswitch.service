@@ -9,6 +9,10 @@
 #           APEX_TELEGRAM_OWNER_CHAT_ID=<your numeric chat id, never 0 and never a wildcard>
 # Adjust paths / the interpreter with `sudo systemctl edit apex-telegram-killswitch` (a drop-in), never by editing this file.
 # The same bot in a container: `docker compose -f deploy/compose.yml --profile telegram-killswitch up -d telegram-killswitch`.
+# Multi-host /halt (Wave 58 S1-D): this bot halts only THIS host. It writes GLOBAL_HALT and the HALT files into this host's state/paper, so
+# every regional VPS (Tokyo; Frankfurt, Amsterdam or New York for Solana) needs its own kill switch with its OWN bot token in its own
+# /etc/apex/telegram.env: Telegram serves one getUpdates poller per token, so hosts sharing one steal each other's commands and a /halt
+# can land on the wrong host. Send /halt all to every host's bot, or halt each host yourself. APEX_FLEET_HOST_ID=%H names this host.
 [Unit]
 Description=APEX Telegram kill switch (owner phone: halt and status only, never arms, never orders)
 Documentation=file:///home/apex/apex-trading-system/deploy/README_VPS_FLEET.md
@@ -24,17 +28,19 @@ Group=apex
 WorkingDirectory=/home/apex/apex-trading-system
 ExecStartPre=/usr/bin/test -x /home/apex/apex-trading-system/.venv/bin/python
 ExecStart=/home/apex/apex-trading-system/.venv/bin/python -m apex.telegram_killswitch_bot --run --root /home/apex/apex-trading-system
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=APEX_FLEET_HOST_ID=%H
 # Root-owned, mode 600: the bot token and the owner chat id. The leading '-' keeps a missing file from failing the unit at load;
 # the bot then exits 2 with MISSING_BOT_TOKEN, a deliberate stop that is not restarted.
 EnvironmentFile=-/etc/apex/telegram.env
 
 # Restart only after a crash. Exit 2 is a refused configuration (no token, bad chat id, bad interval).
 Restart=on-failure
-RestartSec=10
+RestartSec=5
 RestartPreventExitStatus=2
-TimeoutStopSec=15
+TimeoutStopSec=30
 KillSignal=SIGTERM
 
 # Hardening. state/ is the only writable path (HALT files, replay guard, heartbeat live in state/paper) and state/mainnet inside it is

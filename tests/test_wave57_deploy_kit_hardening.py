@@ -7,9 +7,9 @@ Strictly offline, read-only against repo state, zero live orders, zero secrets:
      and pins every `FROM` image without `:latest`.
   3. `deploy/compose.yml` commercial-terminal (`app` + `caddy-terminal`, upstream from `APEX_APP_PORT`,
      fail-closed empty/loopback `APEX_TERMINAL_ORIGIN_HOST`), strict `fleet-supervisor` mount isolation
-     (11 bots + shared deploy files + contracts + rust/apex-napi `:ro` and ONLY `state/paper` rw),
-     external `env_file:` for telegram & testnet secrets, approved HyperEVM/PGA/HyperCore RPC env vars
-     with all 12 `*_ARMED` flags pinned to `"0"`, and behavioral tests for the `app` and
+     (Wave 58 S1-D: the 11 bots, shared deploy files, contracts and rust/apex-napi baked into the `fleet` image; ONLY
+     `state/paper` mounted, rw), external `env_file:` for telegram & testnet secrets, approved HyperEVM/PGA/HyperCore RPC
+     env vars with every `*_ARMED` flag `"0"` by default (master pinned), and behavioral tests for the `app` and
      `telegram-killswitch` healthchecks.
   4. `deploy/systemd/` hardening (`apex-mev-fleet.service` ReadOnlyPaths `state/mainnet`, Python units
      `ExecStartPre` `.venv/bin/python` check) and doc alignment (`deploy/README.md`,
@@ -231,12 +231,16 @@ def test_dockerfile_copies_fleet_twins_and_refuses_latest_tags() -> None:
     for imp in local_imports:
         assert f"./rust/apex-napi/{imp}" in text, f"missing runtime COPY for rust/apex-napi/{imp}"
 
-    # Every FROM image must specify an explicit non-:latest tag
+    # Every FROM base image must specify an explicit non-:latest tag (Wave 58 S1-D: five stages; `FROM node-runtime AS fleet-build`
+    # builds on an earlier stage, not on a registry image)
     from_lines = [ln.strip() for ln in text.splitlines() if ln.strip().upper().startswith("FROM ")]
-    assert len(from_lines) == 3
+    stage_names = [ln.split()[-1] for ln in from_lines]
+    assert stage_names == ["rust-builder", "node-runtime", "fleet-build", "fleet", "runtime"]
     for ln in from_lines:
         tokens = [t for t in ln.split()[1:] if not t.startswith("--")]
         image = tokens[0]
+        if image in stage_names:
+            continue
         assert ":" in image and not image.endswith(":latest"), f"unpinned or :latest base image: {ln}"
 
     assert VIP.verify(ROOT)["ok"] is True
@@ -299,28 +303,27 @@ def test_compose_fleet_supervisor_mount_isolation_and_rpc_env_mapping() -> None:
     for forbidden_src in ("..", "../state", "../state/mainnet", "../state/app", "../deploy", "./.env"):
         assert not any(str(v).split(":")[0] == forbidden_src for v in vols), f"forbidden mount {forbidden_src}"
 
-    # ONLY ../state/paper:/app/state/paper may be read-write
-    rw_mounts = [v for v in vols if not str(v).endswith(":ro")]
-    assert rw_mounts == ["../state/paper:/app/state/paper"]
+    # Wave 58 (S1-D): ../state/paper:/app/state/paper is the ONLY mount; the code comes from the `fleet` image, never a bind mount
+    # (a ../mev_bot mount put mev_bot/.env, the hot key, in front of every spawned bot)
+    assert vols == ["../state/paper:/app/state/paper"]
+    assert fleet["build"]["target"] == "fleet"
 
-    # Every one of the 11 bots in fleet_supervisor.mjs must have its directory mounted :ro
+    # Every one of the 11 bots in fleet_supervisor.mjs, the shared supervisor modules, contracts and rust/apex-napi are baked into that image
     sup_src = (ROOT / "deploy" / "fleet_supervisor.mjs").read_text(encoding="utf-8")
     bot_ids = re.findall(r'botSpec\(\{ id: "([a-z0-9_]+)"', sup_src)
     assert len(bot_ids) == 11
+    dockerfile = (ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+    fleet_stage = dockerfile.split(" AS fleet\n", 1)[1].split("\nFROM ", 1)[0]
     for bot_id in bot_ids:
-        assert f"../{bot_id}:/app/{bot_id}:ro" in vols, f"missing ro mount for bot {bot_id}"
-
-    # Shared supervisor, route-cache, orchestrator, contracts, and rust/apex-napi mounted :ro
-    for required_ro in (
-        "./fleet_supervisor.mjs:/app/deploy/fleet_supervisor.mjs:ro",
-        "./multichain_route_cache_engine.mjs:/app/deploy/multichain_route_cache_engine.mjs:ro",
-        "./multiregion_vps_orchestrator.mjs:/app/deploy/multiregion_vps_orchestrator.mjs:ro",
-        "../rust/apex-napi:/app/rust/apex-napi:ro",
-        "../contracts:/app/contracts:ro",
+        assert f"COPY {bot_id} ./{bot_id}" in fleet_stage or f"COPY --from=fleet-build /build/{bot_id} ./{bot_id}" in fleet_stage, bot_id
+    for required in (
+        "COPY deploy/fleet_supervisor.mjs deploy/multichain_route_cache_engine.mjs deploy/multiregion_vps_orchestrator.mjs ./deploy/",
+        "COPY --from=rust-builder /build/rust/apex-napi/index.mjs ./rust/apex-napi/index.mjs",
+        "COPY --from=fleet-build /build/contracts ./contracts",
     ):
-        assert required_ro in vols, required_ro
+        assert required in fleet_stage, required
 
-    # Approved HyperEVM / PGA / HyperCore RPC env vars mapped, all 12 *_ARMED pinned to "0", zero keys
+    # Approved HyperEVM / PGA / HyperCore RPC env vars mapped, every *_ARMED "0" by default (master pinned), zero keys
     env = fleet["environment"]
     for rpc_var in (
         "APEX_HYPEREVM_RPC_URL",
@@ -336,7 +339,8 @@ def test_compose_fleet_supervisor_mount_isolation_and_rpc_env_mapping() -> None:
     ):
         assert rpc_var in env, f"missing approved RPC env var {rpc_var}"
     armed = {k: v for k, v in env.items() if "ARMED" in k}
-    assert len(armed) == 12 and all(v == "0" for v in armed.values())
+    assert len(armed) == 14 and armed["APEX_FLEET_LIVE_ARMED"] == "0"
+    assert all(v == "${%s:-0}" % k for k, v in armed.items() if k != "APEX_FLEET_LIVE_ARMED")
     for secret_key in ("APEX_OPERATOR_KEY", "APEX_DEPLOYER_KEY", "HL_MAINNET_AGENT_KEY", "HL_TESTNET_KEY", "APEX_TELEGRAM_BOT_TOKEN"):
         assert secret_key not in env
 
