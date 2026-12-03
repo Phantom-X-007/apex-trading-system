@@ -1,11 +1,19 @@
 /**
- * APEX Wave 19-A — Unified Solana Jito Atomic Zero-Revert-Burn Dry-Run Scanner Runner.
+ * APEX Wave 19-A — Unified Solana Jito Atomic Zero-Revert-Burn Scanner Runner
+ * (Wave 58 PR-B9, Lane B: full-live armed execution, disarmed by default).
  *
- * Pure Lane A standalone runner:
+ * Standalone runner:
  *   - ZERO external runtime dependencies (Node 22 ESM built-ins + global fetch ONLY).
- *   - STRICTLY DISARMED: `SOL_JITO_LIVE_ARMED=0` enforced BEFORE any network I/O or disk write.
- *   - READ-ONLY RPC ONLY: uses `createSolanaReadOnlyRpcClient` (7 allowlisted read-only methods);
- *     never signs, never calls `sendTransaction` / `sendBundle` (`broadcastsAttempted === 0`).
+ *   - DISARMED BY DEFAULT: `SOL_JITO_LIVE_ARMED` unset or "0" keeps the scanner / shadow runner exactly as before:
+ *     no key is read, no lock is taken, nothing is signed or broadcast (`broadcastsAttempted === 0`). Any value other
+ *     than "0" / "1" exits 2 before any I/O, and so do the offline modes (`--sample`, `--emit-shadow-telemetry`) when armed.
+ *   - ARMED (`SOL_JITO_LIVE_ARMED=1`): `sol_live_executor.mjs` runs the fail-closed preflight (https RPC + Block
+ *     Engine, Ed25519 key, signer lock, mainnet genesis, fresh SOL balance, fresh blockhash, no GLOBAL_HALT / HALT,
+ *     verified tip accounts) and exits 2 on any refusal; afterwards each scan's executable candidates go through the
+ *     shared live pipeline (atomic v0 flash-loan transaction with the Jito tip inside, simulateTransaction with
+ *     sigVerify, durable pre-send journal, Jito `sendBundle`, lookup-first reconciliation). This runner never signs or
+ *     broadcasts itself; the scanners below always receive a keyless, disarmed environment (`deriveScannerEnv`).
+ *   - READ-ONLY SCAN RPC: uses `createSolanaReadOnlyRpcClient` (8 allowlisted read-only methods).
  *   - DRIFT STRICTLY BLOCKED: Kamino Lend (`klend`), MarginFi (`marginfi`), Save (`save`),
  *     Sanctum Infinity (`JitoSOL`/`mSOL`/`bSOL`/`INF`/`dSOL`) + Orca/Raydium/Meteora/Phoenix ONLY.
  *   - OPT-IN `--live-catalog` (Wave 27 PR 1): read-only pool discovery + account hydration + 2-4 hop
@@ -102,6 +110,8 @@ import {
   solanaCpmmQuote,
   solanaDlmmQuote,
 } from "./native_speed_kernels.mjs";
+import { deriveScannerEnv, readLiveArmFlag } from "./jito_bundle_broadcaster.mjs";
+import { SOL_ARMED_KEY, createSolLiveRuntime, readOpportunitySnapshot } from "./sol_live_executor.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -1100,8 +1110,10 @@ export async function runScanOnce({
   fetchImpl = globalThis.fetch,
   nowFn = () => Date.now(),
   speedStack = null,
+  live = null,
 } = {}) {
-  // 1. Hard fail-closed disarmed guard BEFORE any I/O
+  // 1. Hard fail-closed disarmed guard BEFORE any I/O. The scan itself is always read-only: an armed process passes
+  //    the keyless, disarmed scanner env here and the separate `live` runtime (sol_live_executor.mjs) for execution.
   enforceDisarmedMode(env);
 
   const cfg = config || loadRunnerConfig(env);
@@ -1275,10 +1287,32 @@ export async function runScanOnce({
     }
   }
 
-  const totalExecutableNetLamports = [
+  const executableCandidates = [
     ...lendingSummary.results.filter((r) => r.executable),
     ...lstSummary.results.filter((r) => r.executable),
-  ].reduce((acc, r) => acc + r.netProfitLamports, 0n);
+  ];
+  const totalExecutableNetLamports = executableCandidates.reduce((acc, r) => acc + r.netProfitLamports, 0n);
+
+  // 3b. Armed only: live execution of the executable candidates (fail closed per candidate; never while halted).
+  let liveCycle = null;
+  let liveError = null;
+  if (live && breakerStatus.ok && !rpcError) {
+    try {
+      // Upstream inputs may carry a resolved `execution` block (verified encoders); the scanners rebuild their results,
+      // so it is re-attached here by id.
+      const inputById = new Map(
+        [...lendingInputs, ...lstInputs].map((o) => [String(o?.obligationId ?? o?.opportunityId ?? ""), o]),
+      );
+      const liveCandidates = executableCandidates.map((c) => {
+        const src = inputById.get(String(c.obligationId ?? c.opportunityId ?? ""));
+        return src?.execution ? { ...c, execution: src.execution } : c;
+      });
+      liveCycle = await live.runCycle({ candidates: liveCandidates, jitoConfig: effectiveJitoConfig });
+    } catch (err) {
+      liveError = errText(err, 200);
+      breakerStatus = safetyBreaker.recordFailure({ kind: "SOL_LIVE_CYCLE_ERROR", detail: liveError, revertBurnLamports: 0n });
+    }
+  }
 
   const nextgenAcceptedCount = nextgenBundleEvaluations.filter((b) => b.accepted).length;
   const nextgenDriftBlockedCount = nextgenBundleEvaluations.filter((b) => b.driftBlocked).length;
@@ -1368,6 +1402,9 @@ export async function runScanOnce({
           },
         }
       : {}),
+    // Armed only: mode / liveArmed / broadcastsAttempted from the live executor, plus the fleet supervisor's gas keys
+    // (`gas_balance_base_units`, `gasObservedAtMs`) at the top level, present only while the balance read is fresh.
+    ...(live ? { ...live.statusFields(), liveError } : {}),
   };
 
   atomicWriteJson(cfg.statusPath, statusPayload, 2);
@@ -1392,7 +1429,15 @@ export async function runScanOnce({
       nextgenShadowAccepted: nextgenAcceptedCount,
       aggregateNetProfitLamports: totalExecutableNetLamports.toString(),
       revertTipBurnLamports: "0",
-      broadcastsAttempted: 0,
+      broadcastsAttempted: live ? statusPayload.broadcastsAttempted : 0,
+      ...(live
+        ? {
+            liveArmed: true,
+            liveSubmitted: liveCycle?.submitted ?? 0,
+            liveResults: (liveCycle?.results ?? []).map((r) => ({ id: r.id, status: r.status, reason: r.reason })),
+            liveError,
+          }
+        : {}),
       ...(liveCatalog
         ? {
             liveCatalogOk: Boolean(liveCatalog.ok),
@@ -1410,20 +1455,151 @@ export async function runScanOnce({
     guardDecisions,
     nextgenBundleEvaluations,
     ...(speedStack ? { speedStackEvaluations } : {}),
+    ...(live ? { liveCycle } : {}),
   };
+}
+
+// -----------------------------------------------------------------------------
+// Armed entrypoint (SOL_JITO_LIVE_ARMED=1)
+// -----------------------------------------------------------------------------
+
+/**
+ * Armed CLI path: builds the live runtime (fail-closed preflight -> exit 2 with every problem listed, no key material),
+ * then scans with the disarmed scanner env and executes through the runtime. The signer lock is released on stop,
+ * process exit, SIGINT / SIGTERM and any startup error.
+ */
+async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
+  const log = deps.stderr ?? ((s) => process.stderr.write(s));
+  const breaker = createSolanaSafetyBreaker({
+    statePath: cfg.breakerStatePath,
+    haltPath: cfg.haltPath,
+    windowS: cfg.breakerWindowS,
+    maxRollingFailures: cfg.maxRollingFailures,
+    maxConsecutiveFailures: cfg.maxConsecutiveFailures,
+  });
+  let runtime;
+  try {
+    runtime = await (deps.createRuntime ?? createSolLiveRuntime)({
+      env,
+      cfg,
+      fetchImpl: deps.fetchImpl ?? globalThis.fetch,
+      nowFn: deps.nowFn,
+      signerLockDir: deps.signerLockDir,
+      haltPaths: deps.haltPaths ?? null,
+      breaker,
+      requireMainnetGenesis: deps.requireMainnetGenesis ?? true,
+      onEvent: (type, payload) => {
+        try {
+          appendRotatedEvent(cfg.eventsPath, { ts: new Date().toISOString(), event: type, ...payload }, { maxBytes: cfg.maxLogBytes, maxFiles: cfg.maxLogFiles });
+        } catch {
+          // event log failures never break the live pipeline
+        }
+      },
+    });
+  } catch (err) {
+    const problems = Array.isArray(err?.problems) ? err.problems : [errText(err, 200)];
+    log(`[sol_jito_runner] ARMED PREFLIGHT REFUSED (${SOL_ARMED_KEY}=1): ${redactUrl(problems.join("; ")).slice(0, 900)}\n`);
+    process.exitCode = 2;
+    return { ok: false, exitCode: 2, armed: true, problems };
+  }
+
+  const releaseOnExit = () => runtime.release();
+  process.once("exit", releaseOnExit);
+  const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+  let scanRpc;
+  try {
+    scanRpc = createSolanaReadOnlyRpcClient({ rpcUrls: cfg.rpcUrls, timeoutMs: cfg.rpcTimeoutMs, env: scannerEnv, fetchImpl });
+  } catch (err) {
+    runtime.release();
+    process.removeListener("exit", releaseOnExit);
+    log(`[sol_jito_runner] ARMED PREFLIGHT REFUSED (${SOL_ARMED_KEY}=1): ${errText(err, 200)}\n`);
+    process.exitCode = 2;
+    return { ok: false, exitCode: 2, armed: true, problems: [errText(err, 200)] };
+  }
+  const scanArgs = {
+    env: scannerEnv,
+    config: cfg,
+    breaker,
+    fetchImpl,
+    rpcClient: scanRpc,
+    live: runtime,
+    obligations: deps.obligations ?? null,
+    lstOpportunities: deps.lstOpportunities ?? null,
+  };
+  // Candidate source when armed: SOL_JITO_OPPORTUNITY_FILE (fresh snapshot per cycle; stale / missing = no candidates).
+  const opportunityFile = env.SOL_JITO_OPPORTUNITY_FILE ? path.resolve(String(env.SOL_JITO_OPPORTUNITY_FILE)) : null;
+  const opportunityMaxAgeMs = parseOptionalPositiveIntEnv(env, "SOL_JITO_OPPORTUNITY_MAX_AGE_MS", 2_000, 100);
+  const argsForCycle = () => {
+    if (!opportunityFile || deps.obligations || deps.lstOpportunities) return scanArgs;
+    const snap = readOpportunitySnapshot(opportunityFile, { nowMs: Date.now(), maxAgeMs: opportunityMaxAgeMs });
+    return { ...scanArgs, obligations: snap.obligations, lstOpportunities: snap.lstOpportunities };
+  };
+  if (cli.once) {
+    try {
+      const res = await runScanOnce(argsForCycle());
+      (deps.stdout ?? ((s) => process.stdout.write(s)))(`${redactUrl(serializeJsonSafe(res.status, 0))}\n`);
+      return { ok: true, exitCode: 0, armed: true, status: res.status, liveCycle: res.liveCycle };
+    } finally {
+      runtime.release();
+      process.removeListener("exit", releaseOnExit);
+    }
+  }
+
+  runtime.start();
+  const loop = createCoalescedLoop(
+    async () => {
+      await runScanOnce(argsForCycle());
+    },
+    {
+      onError: (err) => {
+        log(`[sol_jito_runner] armed scan error: ${errText(err, 200)}\n`);
+      },
+    },
+  );
+  await loop.trigger();
+  const timer = setInterval(() => {
+    void loop.trigger();
+  }, cfg.pollMs);
+  const shutdown = () => {
+    clearInterval(timer);
+    runtime.release();
+    process.removeListener("exit", releaseOnExit);
+    process.exitCode = 0;
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+  return { ok: true, exitCode: 0, armed: true, loop, stop: shutdown, runtime };
 }
 
 // -----------------------------------------------------------------------------
 // CLI Entrypoint
 // -----------------------------------------------------------------------------
 
-export async function main(argv = process.argv.slice(2), env = process.env) {
+export async function main(argv = process.argv.slice(2), env = process.env, deps = {}) {
   let cli;
   let cfg;
+  let armed = false;
   try {
-    // Hard fail-closed check BEFORE any CLI/RPC/file side effects
-    enforceDisarmedMode(env);
+    // Hard fail-closed arm check BEFORE any CLI/RPC/file side effects: "0"/unset = disarmed, "1" = armed live,
+    // anything else exits 2. Armed runs are live-only: the offline modes would silently skip the live preflight.
+    armed = readLiveArmFlag(env, SOL_ARMED_KEY);
+    if (!armed) enforceDisarmedMode(env);
     cli = parseCliArgs(argv);
+    if (armed && (cli.useSample || cli.emitShadowTelemetryDir)) {
+      throw new LiveArmViolationError(
+        `${SOL_ARMED_KEY}=1 refuses the offline --sample / --emit-shadow-telemetry modes (disarm with ${SOL_ARMED_KEY}=0)`,
+      );
+    }
+    if (armed) {
+      const scannerEnv = deriveScannerEnv(env);
+      cfg = loadRunnerConfig(scannerEnv, {
+        pollMs: cli.pollMs,
+        stateDir: cli.stateDir,
+        useSample: false,
+        liveCatalog: Boolean(cli.liveCatalog),
+      });
+      return await runArmedMain({ cli, cfg, env, scannerEnv, deps });
+    }
     if (cli.emitShadowTelemetryDir) {
       const emitted = emitShadowReplayTelemetry({
         targetDir: cli.emitShadowTelemetryDir,

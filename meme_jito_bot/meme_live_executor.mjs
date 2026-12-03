@@ -1,0 +1,688 @@
+/**
+ * APEX Wave 58 PR-B9 (Lane B) — Armed live execution for `meme_jito_bot` (MEME_JITO_LIVE_ARMED=1, disarmed by default).
+ *
+ * The shadow book decides exactly as before: M1 / M2 / M3 / M4 / M7 / M8 / M9 signals, the M2 factory-speed gate,
+ * H1/H2 shields, H14 backruns, breakers and HALT semantics are untouched. Armed, every journaled `entry_intent`
+ * (any strategy, M2 included) becomes ONE live buy and every exit trigger becomes a live sell, each as a single-signer
+ * atomic v0 transaction `[CU limit, CU price, ...swap setup, swap, ...cleanup, Jito tip]` sent as a one-transaction Jito
+ * bundle through the shared pipeline in `../sol_jito_bot/jito_bundle_broadcaster.mjs` (simulateTransaction with
+ * sigVerify, net-balance guard, durable pre-send journal, lookup-first reconciliation). A bundle that does not land
+ * costs 0 lamports (the tip is inside the transaction) and the swap's own minimum-out makes the fill all-or-nothing.
+ *
+ * Tips stay competitive: `calibrateTip(liveTipFloor)` (landed P50 x 1.15, the shadow formula) capped by
+ * MEME_JITO_MAX_TIP_LAMPORTS, or the cap itself when no live floor is known.
+ *
+ * Positions (`<stateDir>/live_positions.json`, written temp -> fsync -> rename):
+ *   PENDING_ENTRY --entry LANDED--> OPEN (held units read from the token account) --exit LANDED, balance 0--> CLOSED
+ *   PENDING_ENTRY --entry EXPIRED / FAILED / REJECTED--> ENTRY_ABANDONED      (meme entries are never retried)
+ *   OPEN --exit trigger--> PENDING_EXIT --exit EXPIRED--> OPEN (exit re-submitted with the next sequence number)
+ * Exit triggers: the shadow book's `exit_fill` actions (half on take-profit, all otherwise), its `pendingExit`, and a
+ * per-strategy maximum holding time so a live position never outlives its strategy when the feed goes quiet.
+ *
+ * Halts: GLOBAL_HALT / HALT block every entry; exits are reduce-only and keep running (risk reductions are never
+ * blocked). Only Solana markets are executed live; Base / BSC signals stay shadow-only (`LIVE_CHAIN_UNSUPPORTED`).
+ */
+
+import path from "node:path";
+import fs from "node:fs";
+
+import {
+  SPL_TOKEN_2022_PROGRAM_ID,
+  SPL_TOKEN_PROGRAM_ID,
+  WSOL_MINT,
+  composeSwapInstructions,
+  getAssociatedTokenAddress,
+  isValidPubkey,
+  loadSolanaKeypair,
+} from "../sol_jito_bot/sol_live_tx_signer.mjs";
+import {
+  BROADCASTER_SCHEMA,
+  DEFAULT_SOL_GAS_FLOOR_LAMPORTS,
+  LIVE_EXECUTOR_BROADCAST_CAPABLE,
+  LiveExecutionRefusal,
+  acquireSolSignerLock,
+  createJitoBlockEngineClient,
+  createLiveBundleExecutor,
+  createLiveSolanaRpcClient,
+  createPreSendJournal,
+  createSolGasTelemetry,
+  defaultHaltPaths,
+  deriveScannerEnv,
+  makeIntentKey,
+  parseHttpsEndpoints,
+  readAccountSnapshots,
+  resolveBlockEngineUrls,
+  runArmedNetworkPreflight,
+  tokenAmountOf,
+  writeDurableJson,
+} from "../sol_jito_bot/jito_bundle_broadcaster.mjs";
+import { createJupiterSwapClient, fetchLookupTables } from "../sol_jito_bot/sol_live_executor.mjs";
+import { createBlockhashLeaderCache } from "../sol_jito_bot/blockhash_leader_cache.mjs";
+import { isBlockedProtocol } from "../sol_jito_bot/sol_rpc_safety.mjs";
+import { calibrateTip, fetchTipFloor, scrubSecrets } from "./meme_rpc_jito.mjs";
+
+export const MEME_LIVE_SCHEMA = "apex.meme_jito_bot.live_runtime.v1";
+export const MEME_ARMED_KEY = "MEME_JITO_LIVE_ARMED";
+export const BASE_SIGNATURE_FEE_LAMPORTS = 5_000n;
+/** Upper bound on new token-account rent a buy may create (SPL 165 bytes ~0.00204 SOL; Token-2022 extensions more). */
+export const ENTRY_RENT_ALLOWANCE_LAMPORTS = 3_000_000n;
+/** Hard ceiling on one live entry (two stakes of 0.5 SOL on M1 + M3 confluence). */
+export const MAX_LIVE_ENTRY_LAMPORTS = 1_000_000_000n;
+export const DEFAULT_ENTRY_SLIPPAGE_BPS = 1_000n;
+export const DEFAULT_EXIT_SLIPPAGE_BPS = 2_000n;
+export const DEFAULT_COMPUTE_UNIT_LIMIT = 400_000n;
+export const DEFAULT_MICRO_LAMPORTS_PER_CU = 50_000n;
+/** Longest a live position may be held per strategy (mirrors the exit ladder: M2 leaves within slots, M4 30 min). */
+export const LIVE_MAX_HOLD_MS = Object.freeze({ M1: 600_000, M2: 2_000, M3: 600_000, M4: 1_800_000, M7: 600_000, M8: 600_000, M9: 600_000 });
+
+const LEDGER_SCHEMA = "apex.meme_jito_bot.live_positions.v1";
+const OPEN_STATES = new Set(["PENDING_ENTRY", "OPEN", "PENDING_EXIT"]);
+
+function big(value, label, { min = 0n, max = null } = {}) {
+  let out;
+  if (typeof value === "bigint") out = value;
+  else if (typeof value === "number" && Number.isSafeInteger(value)) out = BigInt(value);
+  else if (typeof value === "string" && /^\d{1,30}$/.test(value.trim())) out = BigInt(value.trim());
+  else throw new RangeError(`${label} must be an exact integer`);
+  if (out < min || (max !== null && out > max)) throw new RangeError(`${label} out of range`);
+  return out;
+}
+
+const minBig = (a, b) => (a < b ? a : b);
+
+// -----------------------------------------------------------------------------
+// Live position ledger
+// -----------------------------------------------------------------------------
+
+export function createLivePositionLedger({ file, nowFn = () => Date.now() }) {
+  let doc = { schema: LEDGER_SCHEMA, positions: {} };
+  if (fs.existsSync(file)) {
+    try {
+      doc = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      throw new LiveExecutionRefusal("LIVE_LEDGER_CORRUPT", path.basename(file));
+    }
+    if (!doc || doc.schema !== LEDGER_SCHEMA || typeof doc.positions !== "object" || Array.isArray(doc.positions)) {
+      throw new LiveExecutionRefusal("LIVE_LEDGER_CORRUPT", path.basename(file));
+    }
+  }
+  const save = () => writeDurableJson(file, doc);
+  return {
+    file,
+    get: (id) => doc.positions[id] ?? null,
+    list: () => Object.values(doc.positions),
+    open: () => Object.values(doc.positions).filter((p) => OPEN_STATES.has(p.status)),
+    put(position) {
+      doc.positions[position.positionId] = { ...position, updatedAtMs: nowFn() };
+      save();
+      return doc.positions[position.positionId];
+    },
+    patch(id, fields) {
+      const prev = doc.positions[id];
+      if (!prev) return null;
+      doc.positions[id] = { ...prev, ...fields, updatedAtMs: nowFn() };
+      save();
+      return doc.positions[id];
+    },
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Guards over the simulated post-state
+// -----------------------------------------------------------------------------
+
+/** Buy: lamports spent <= budget + tip + fee + rent allowance, and token units received >= the quote's minimum out. */
+export function memeEntryGuard({ payer, tokenAta, mint, budgetLamports, tipLamports }) {
+  return ({ addresses, pre, post, signed, plan }) => {
+    const iPayer = addresses.indexOf(payer);
+    const iAta = addresses.indexOf(tokenAta);
+    if (iPayer < 0 || iAta < 0 || !pre[iPayer] || !post[iPayer]) return { ok: false, reason: "GUARD_ACCOUNTS_MISSING" };
+    const fee = BASE_SIGNATURE_FEE_LAMPORTS + signed.analysis.priorityFeeLamports;
+    const spent = pre[iPayer].lamports - post[iPayer].lamports;
+    const received = tokenAmountOf(post[iAta], { mint, owner: payer }) - tokenAmountOf(pre[iAta], { mint, owner: payer });
+    const maxSpend = budgetLamports + tipLamports + fee + ENTRY_RENT_ALLOWANCE_LAMPORTS;
+    const minOut = plan.meta.minOutAmount;
+    const summary = { spentLamports: spent.toString(), receivedUnits: received.toString(), minOutUnits: minOut.toString(), maxSpendLamports: maxSpend.toString() };
+    if (spent > maxSpend) return { ok: false, reason: "ENTRY_SPEND_ABOVE_BUDGET", summary };
+    if (received < minOut) return { ok: false, reason: "ENTRY_RECEIVED_BELOW_MIN_OUT", summary };
+    return { ok: true, reason: "OK", summary };
+  };
+}
+
+/** Sell: token units sold <= the planned amount, and net lamports received >= minimum out - tip - fee. */
+export function memeExitGuard({ payer, tokenAta, mint, tipLamports }) {
+  return ({ addresses, pre, post, signed, plan }) => {
+    const iPayer = addresses.indexOf(payer);
+    const iAta = addresses.indexOf(tokenAta);
+    if (iPayer < 0 || iAta < 0 || !pre[iPayer] || !post[iPayer]) return { ok: false, reason: "GUARD_ACCOUNTS_MISSING" };
+    const fee = BASE_SIGNATURE_FEE_LAMPORTS + signed.analysis.priorityFeeLamports;
+    const sold = tokenAmountOf(pre[iAta], { mint, owner: payer }) - tokenAmountOf(post[iAta], { mint, owner: payer });
+    const net = post[iPayer].lamports - pre[iPayer].lamports;
+    const floor = plan.meta.minOutAmount - tipLamports - fee;
+    const summary = { soldUnits: sold.toString(), netLamports: net.toString(), floorLamports: floor.toString() };
+    if (sold > plan.meta.amountUnits) return { ok: false, reason: "EXIT_SOLD_ABOVE_PLAN", summary };
+    if (net < floor) return { ok: false, reason: "EXIT_PROCEEDS_BELOW_MIN_OUT", summary };
+    return { ok: true, reason: "OK", summary };
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Armed runtime
+// -----------------------------------------------------------------------------
+
+function memeRpcUrls(env) {
+  return parseHttpsEndpoints(env.MEME_JITO_RPC_URLS ?? "", "Solana RPC");
+}
+
+function memeBlockEngineUrls(env) {
+  return resolveBlockEngineUrls({ urls: env.MEME_JITO_BLOCK_ENGINE_URLS ?? "", regions: env.MEME_JITO_BLOCK_ENGINE_REGIONS ?? "" });
+}
+
+/** Token program owning `mint` (SPL Token or Token-2022), read from chain; anything else fails closed. */
+async function mintTokenProgram(rpc, mint) {
+  const res = await rpc.getMultipleAccounts([mint], { encoding: "base64", commitment: "confirmed" });
+  const owner = res?.value?.[0]?.owner;
+  if (owner !== SPL_TOKEN_PROGRAM_ID && owner !== SPL_TOKEN_2022_PROGRAM_ID) throw new LiveExecutionRefusal("MINT_TOKEN_PROGRAM_UNKNOWN");
+  return owner;
+}
+
+/**
+ * Builds the armed meme runtime or throws `LiveExecutionRefusal("ARMED_PREFLIGHT_REFUSED")` with `.problems`.
+ * `swapProvider` (Jupiter v6 by default, from MEME_JITO_SWAP_API_URL) must implement `quote` + `swapInstructions`.
+ */
+export async function createMemeLiveRuntime({
+  env,
+  stateDir,
+  limits,
+  fetchImpl = globalThis.fetch,
+  nowFn = () => Date.now(),
+  signerLockDir,
+  haltPaths = null,
+  keyLoader = loadSolanaKeypair,
+  swapProvider = null,
+  onEvent = null,
+  requireMainnetGenesis = true,
+} = {}) {
+  const problems = [];
+  let rpcUrls = [];
+  let beUrls = [];
+  try {
+    rpcUrls = memeRpcUrls(env);
+    if (!rpcUrls.length) problems.push("MEME_JITO_RPC_URLS_REQUIRED: https Solana RPC URLs are required when armed");
+  } catch (err) {
+    problems.push(`MEME_JITO_RPC_URLS_INVALID (${scrubSecrets(err?.message ?? "invalid")})`);
+  }
+  try {
+    beUrls = memeBlockEngineUrls(env);
+    if (!beUrls.length) problems.push("MEME_JITO_BLOCK_ENGINE_REQUIRED: set MEME_JITO_BLOCK_ENGINE_REGIONS or MEME_JITO_BLOCK_ENGINE_URLS (https)");
+  } catch (err) {
+    problems.push(`MEME_JITO_BLOCK_ENGINE_INVALID (${scrubSecrets(err?.message ?? "invalid")})`);
+  }
+  if (!swapProvider && !env.MEME_JITO_SWAP_API_URL) problems.push("MEME_JITO_SWAP_API_URL_REQUIRED: a https Jupiter v6 swap API is required when armed");
+  const refusal = (list) => Object.assign(new LiveExecutionRefusal("ARMED_PREFLIGHT_REFUSED", list.join("; ")), { problems: list });
+  if (problems.length) throw refusal(problems);
+
+  let provider = swapProvider;
+  try {
+    provider ??= createJupiterSwapClient({ baseUrl: env.MEME_JITO_SWAP_API_URL, apiKey: env.MEME_JITO_SWAP_API_KEY ?? null, fetchImpl });
+  } catch (err) {
+    throw refusal([`MEME_JITO_SWAP_API_URL_INVALID (${scrubSecrets(err?.message ?? "invalid")})`]);
+  }
+  let signer;
+  try {
+    signer = keyLoader({ env });
+  } catch (err) {
+    throw refusal([`KEYPAIR_REFUSED (${err?.code ?? "KEYPAIR_INVALID"})`]);
+  }
+  const lock = acquireSolSignerLock({ pubkey: signer.publicKey, ...(signerLockDir ? { dir: signerLockDir } : {}), nowFn });
+  if (!lock.ok) throw refusal([lock.reason]);
+  try {
+    const scannerEnv = deriveScannerEnv(env);
+    const rpc = createLiveSolanaRpcClient({ rpcUrls, fetchImpl, nowFn });
+    const blockEngine = createJitoBlockEngineClient({ urls: beUrls, fetchImpl, authUuid: env.MEME_JITO_AUTH_UUID ?? null, nowFn });
+    const floor = env.MEME_JITO_MIN_SOL_BALANCE_LAMPORTS ? big(env.MEME_JITO_MIN_SOL_BALANCE_LAMPORTS, "MEME_JITO_MIN_SOL_BALANCE_LAMPORTS", { min: 1n }) : DEFAULT_SOL_GAS_FLOOR_LAMPORTS;
+    const gas = createSolGasTelemetry({ rpc, pubkey: signer.publicKey, floorLamports: floor, nowFn });
+    const cache = createBlockhashLeaderCache({ rpc, env: scannerEnv, commitment: "confirmed", nowFn });
+    const halts = haltPaths ?? defaultHaltPaths({ stateDir });
+    const journal = createPreSendJournal({ dir: path.join(stateDir, "live_journal"), nowFn });
+    const ledger = createLivePositionLedger({ file: path.join(stateDir, "live_positions.json"), nowFn });
+    const pre = await runArmedNetworkPreflight({ rpc, blockEngine, gas, blockhashSource: cache, haltPaths: halts, requireMainnetGenesis });
+    if (!pre.ok) throw refusal(pre.problems);
+    const executor = createLiveBundleExecutor({
+      armed: true,
+      signer,
+      signerLock: lock,
+      rpc,
+      blockEngine,
+      journal,
+      haltPaths: halts,
+      gas,
+      blockhashSource: cache,
+      tipAccounts: pre.tipAccounts,
+      nowFn,
+      maxPendingBundles: Math.max(1, Number(limits?.maxConcurrent ?? 3)),
+      onEvent,
+    });
+
+    const cfg = {
+      entrySlippageBps: big(env.MEME_JITO_ENTRY_SLIPPAGE_BPS ?? DEFAULT_ENTRY_SLIPPAGE_BPS, "MEME_JITO_ENTRY_SLIPPAGE_BPS", { max: 5_000n }),
+      exitSlippageBps: big(env.MEME_JITO_EXIT_SLIPPAGE_BPS ?? DEFAULT_EXIT_SLIPPAGE_BPS, "MEME_JITO_EXIT_SLIPPAGE_BPS", { max: 5_000n }),
+      computeUnitLimit: big(env.MEME_JITO_COMPUTE_UNIT_LIMIT ?? DEFAULT_COMPUTE_UNIT_LIMIT, "MEME_JITO_COMPUTE_UNIT_LIMIT", { min: 1n, max: 1_400_000n }),
+      microLamportsPerCu: big(env.MEME_JITO_MICRO_LAMPORTS_PER_CU ?? DEFAULT_MICRO_LAMPORTS_PER_CU, "MEME_JITO_MICRO_LAMPORTS_PER_CU"),
+      maxTipLamports: big(limits?.maxTipLamports ?? env.MEME_JITO_MAX_TIP_LAMPORTS ?? 20_000_000n, "MEME_JITO_MAX_TIP_LAMPORTS", { min: 1_000n }),
+      maxConcurrent: Math.max(1, Number(limits?.maxConcurrent ?? 3)),
+      reconcileMs: Math.max(250, Number.parseInt(env.MEME_JITO_LIVE_RECONCILE_MS ?? "1000", 10) || 1000),
+      maxHoldCapMs: Math.max(1_000, Number.parseInt(env.MEME_JITO_LIVE_MAX_HOLD_MS ?? "1800000", 10) || 1_800_000),
+    };
+    const state = {
+      tipFloorLamports: null,
+      tipFloorAtMs: null,
+      lastReconcileMs: 0,
+      lastTick: null,
+      queue: [],
+      working: null,
+      drainScheduled: false,
+      tickInFlight: null,
+      released: false,
+    };
+    const stats = { entriesSubmitted: 0, exitsSubmitted: 0, entriesSkipped: 0, skipped: {} };
+    const skip = (reason) => {
+      stats.entriesSkipped += 1;
+      stats.skipped[reason] = (stats.skipped[reason] ?? 0) + 1;
+      return { ok: false, reason };
+    };
+
+    async function refreshTipFloor() {
+      if (state.tipFloorAtMs !== null && nowFn() - state.tipFloorAtMs < 10_000) return;
+      try {
+        state.tipFloorLamports = await fetchTipFloor({ env: scannerEnv, fetcher: fetchImpl });
+        state.tipFloorAtMs = nowFn();
+      } catch {
+        state.tipFloorAtMs = nowFn(); // keep the cap; retry after the window
+      }
+    }
+    const currentTip = () => {
+      const tip = state.tipFloorLamports !== null ? minBig(cfg.maxTipLamports, calibrateTip(state.tipFloorLamports, { maxTipLamports: cfg.maxTipLamports }).tipLamports) : cfg.maxTipLamports;
+      return tip < 1_000n ? 1_000n : tip;
+    };
+
+    async function submitEntry(record, action) {
+      const market = record.market ?? {};
+      if (market.chain !== "solana") return skip("LIVE_CHAIN_UNSUPPORTED");
+      const mint = market.asset;
+      if (!isValidPubkey(mint)) return skip("MINT_NOT_A_PUBKEY");
+      for (const v of [mint, market.venue, action.strategy]) if (isBlockedProtocol(v)) return skip("BLOCKED_PROTOCOL_DRIFT");
+      const positionId = makeIntentKey("meme_jito_bot", "entry", action.strategy, action.triggerRef, market.chain, market.venue, mint);
+      if (ledger.get(positionId)) return skip("ENTRY_ALREADY_RECORDED");
+      if (ledger.open().length >= cfg.maxConcurrent) return skip("LIVE_MAX_CONCURRENT");
+      const budget = big(action.budgetLamports, "budgetLamports", { min: 1n, max: MAX_LIVE_ENTRY_LAMPORTS });
+      await refreshTipFloor();
+      const tip = currentTip();
+      let tokenProgram;
+      try {
+        tokenProgram = await mintTokenProgram(rpc, mint);
+      } catch (err) {
+        return skip(err?.code ?? "MINT_UNREADABLE");
+      }
+      const tokenAta = getAssociatedTokenAddress({ owner: signer.publicKey, mint, tokenProgram });
+      const res = await executor.submit({
+        intentKey: positionId,
+        layout: "swap",
+        allowRetry: false,
+        reduceOnly: false,
+        requiredLamports: budget + tip + BASE_SIGNATURE_FEE_LAMPORTS + ENTRY_RENT_ALLOWANCE_LAMPORTS,
+        simAddresses: [tokenAta],
+        labels: [market.venue, action.strategy],
+        meta: {
+          bot: "meme_jito_bot",
+          side: "buy",
+          positionId,
+          strategy: action.strategy,
+          triggerRef: action.triggerRef,
+          chain: market.chain,
+          venue: market.venue,
+          mint,
+          tokenProgram,
+          tokenAta,
+          budgetLamports: budget.toString(),
+          tipLamports: tip.toString(),
+        },
+        guard: memeEntryGuard({ payer: signer.publicKey, tokenAta, mint, budgetLamports: budget, tipLamports: tip }),
+        buildInstructions: async ({ payer, tipAccount }) => {
+          const quote = await provider.quote({ inputMint: WSOL_MINT, outputMint: mint, amount: budget, slippageBps: cfg.entrySlippageBps });
+          const ix = await provider.swapInstructions({ quote, userPublicKey: payer, wrapAndUnwrapSol: true });
+          return {
+            instructions: composeSwapInstructions({
+              payer,
+              computeUnitLimit: cfg.computeUnitLimit,
+              computeUnitPriceMicroLamports: cfg.microLamportsPerCu,
+              setupInstructions: ix.setupInstructions,
+              swapInstructions: [ix.swapInstruction],
+              cleanupInstructions: ix.cleanupInstructions,
+              tip: { account: tipAccount, lamports: tip },
+            }),
+            addressLookupTables: await fetchLookupTables(rpc, ix.addressLookupTableAddresses ?? []),
+            expectedTip: { account: tipAccount, lamports: tip },
+            labels: [market.venue],
+            meta: { minOutAmount: quote.minOutAmount, quotedOutAmount: quote.outAmount },
+          };
+        },
+      });
+      if (res.txSignature && (res.status === "SENT" || res.status === "SEND_UNKNOWN" || res.status === "SEND_REJECTED")) {
+        stats.entriesSubmitted += 1;
+        ledger.put({
+          positionId,
+          status: "PENDING_ENTRY",
+          strategy: action.strategy,
+          triggerRef: action.triggerRef,
+          market: { chain: market.chain, venue: market.venue, asset: mint },
+          mint,
+          tokenProgram,
+          tokenAta,
+          budgetLamports: budget.toString(),
+          tipLamports: tip.toString(),
+          entryTxSignature: res.txSignature,
+          entryBundleId: res.bundleId ?? null,
+          heldUnits: "0",
+          exitSeq: 0,
+          exitTxSignature: null,
+          exitRequested: null,
+          createdAtMs: nowFn(),
+          openedAtMs: null,
+        });
+      }
+      return res;
+    }
+
+    async function submitExit(position) {
+      const request = position.exitRequested;
+      const tip = currentTip();
+      const exitSeq = Number(position.exitSeq ?? 0) + 1;
+      const intentKey = makeIntentKey("meme_jito_bot", "exit", position.positionId, exitSeq);
+      const res = await executor.submit({
+        intentKey,
+        layout: "swap",
+        reduceOnly: true,
+        allowRetry: false,
+        requiredLamports: tip + BASE_SIGNATURE_FEE_LAMPORTS,
+        simAddresses: [position.tokenAta],
+        labels: [position.market?.venue, position.strategy],
+        meta: {
+          bot: "meme_jito_bot",
+          side: "sell",
+          positionId: position.positionId,
+          exitSeq,
+          strategy: position.strategy,
+          mint: position.mint,
+          reason: request?.reason ?? null,
+        },
+        guard: memeExitGuard({ payer: signer.publicKey, tokenAta: position.tokenAta, mint: position.mint, tipLamports: tip }),
+        buildInstructions: async ({ payer, tipAccount }) => {
+          const [snap] = await readAccountSnapshots(rpc, [position.tokenAta], { commitment: "confirmed" });
+          const held = tokenAmountOf(snap, { mint: position.mint, owner: payer });
+          const amount = request?.fraction === "half" ? held / 2n : held;
+          if (amount < 1n) throw new LiveExecutionRefusal("EXIT_NOTHING_TO_SELL");
+          const quote = await provider.quote({ inputMint: position.mint, outputMint: WSOL_MINT, amount, slippageBps: cfg.exitSlippageBps });
+          const ix = await provider.swapInstructions({ quote, userPublicKey: payer, wrapAndUnwrapSol: true });
+          return {
+            instructions: composeSwapInstructions({
+              payer,
+              computeUnitLimit: cfg.computeUnitLimit,
+              computeUnitPriceMicroLamports: cfg.microLamportsPerCu,
+              setupInstructions: ix.setupInstructions,
+              swapInstructions: [ix.swapInstruction],
+              cleanupInstructions: ix.cleanupInstructions,
+              tip: { account: tipAccount, lamports: tip },
+            }),
+            addressLookupTables: await fetchLookupTables(rpc, ix.addressLookupTableAddresses ?? []),
+            expectedTip: { account: tipAccount, lamports: tip },
+            labels: [position.market?.venue],
+            meta: { minOutAmount: quote.minOutAmount, amountUnits: amount },
+          };
+        },
+      });
+      if (res.txSignature && (res.status === "SENT" || res.status === "SEND_UNKNOWN" || res.status === "SEND_REJECTED")) {
+        stats.exitsSubmitted += 1;
+        ledger.patch(position.positionId, { status: "PENDING_EXIT", exitSeq, exitTxSignature: res.txSignature });
+      }
+      return res;
+    }
+
+    /** Maps one decided record onto live actions: entries for every `entry_intent`, exit requests from the book. */
+    async function processRecord(record) {
+      const out = [];
+      const market = record?.market ?? {};
+      for (const action of Array.isArray(record?.actions) ? record.actions : []) {
+        if (action?.kind === "entry_intent") out.push(await submitEntry(record, action));
+        if (action?.kind === "exit_fill") requestExit(market, action.strategy, action.closed ? "all" : "half", action.reason);
+      }
+      if (record?.pendingExit) requestExit(market, null, "all", record.pendingExit);
+      return out;
+    }
+
+    function requestExit(market, strategy, fraction, reason) {
+      for (const p of ledger.open()) {
+        if (p.market?.chain !== market.chain || p.market?.venue !== market.venue || p.market?.asset !== market.asset) continue;
+        if (strategy && p.strategy !== strategy) continue;
+        const current = p.exitRequested;
+        if (current?.fraction === "all") continue;
+        ledger.patch(p.positionId, { exitRequested: { fraction, reason: String(reason ?? "exit").slice(0, 48), atMs: nowFn() } });
+      }
+    }
+
+    /** Single-flight serializer shared by drain(), onRecords() and tick() so record processing and exits never interleave. */
+    function runSerialized(fn) {
+      const prev = state.working ?? Promise.resolve();
+      const next = prev.then(fn, fn);
+      const settled = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      state.working = settled;
+      settled.finally(() => {
+        if (state.working === settled) state.working = null;
+      });
+      return next;
+    }
+
+    /** Reconcile the journal (rate limited), advance positions from landed / expired bundles, run due exits. */
+    async function runTick({ force = false } = {}) {
+      const now = nowFn();
+      if (!force && now - state.lastReconcileMs < cfg.reconcileMs) return state.lastTick;
+      state.lastReconcileMs = now;
+      const reconciled = await executor.reconcile();
+      // Read post-landing holdings at confirmed commitment so orphaned "processed" slots never falsely close a position;
+      // a balance that cannot be read leaves the position where it is (never "closed" by a failed read).
+      const heldUnits = async (p) => {
+        try {
+          const [snap] = await readAccountSnapshots(rpc, [p.tokenAta], { commitment: "confirmed" });
+          return tokenAmountOf(snap, { mint: p.mint, owner: signer.publicKey });
+        } catch {
+          return null;
+        }
+      };
+      for (const p of ledger.list()) {
+        if (p.status === "PENDING_ENTRY") {
+          const e = journal.get(p.entryTxSignature);
+          if (e?.state === "LANDED") {
+            const held = await heldUnits(p);
+            if (held === null) continue;
+            ledger.patch(p.positionId, { status: held > 0n ? "OPEN" : "CLOSED", heldUnits: held.toString(), openedAtMs: now });
+          } else if (e && ["EXPIRED", "FAILED_ONCHAIN"].includes(e.state)) {
+            ledger.patch(p.positionId, { status: "ENTRY_ABANDONED" });
+          }
+        } else if (p.status === "PENDING_EXIT") {
+          const e = journal.get(p.exitTxSignature);
+          if (!e) {
+            // Self-heal any un-journaled PENDING_EXIT so an exit can never wedge a live position.
+            ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
+          } else if (e.state === "LANDED") {
+            const held = await heldUnits(p);
+            if (held === null) continue;
+            ledger.patch(p.positionId, {
+              status: held > 0n ? "OPEN" : "CLOSED",
+              heldUnits: held.toString(),
+              exitTxSignature: null,
+              exitRequested: held > 0n && p.exitRequested?.fraction === "all" ? p.exitRequested : null,
+            });
+          } else if (["EXPIRED", "FAILED_ONCHAIN"].includes(e.state)) {
+            ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
+          }
+        }
+      }
+      for (const p of ledger.list()) {
+        if (p.status !== "OPEN") continue;
+        const maxHold = Math.min(LIVE_MAX_HOLD_MS[p.strategy] ?? cfg.maxHoldCapMs, cfg.maxHoldCapMs);
+        if (!p.exitRequested && p.openedAtMs !== null && now - p.openedAtMs >= maxHold) {
+          ledger.patch(p.positionId, { exitRequested: { fraction: "all", reason: "live_max_hold", atMs: now } });
+        }
+        const fresh = ledger.get(p.positionId);
+        if (fresh.exitRequested) await submitExit(fresh);
+      }
+      await gas.refresh();
+      state.lastTick = { atMs: now, reconciled };
+      return state.lastTick;
+    }
+
+    function tick({ force = false } = {}) {
+      if (!force && state.tickInFlight) return state.tickInFlight;
+      const p = runSerialized(() => runTick({ force }));
+      state.tickInFlight = p;
+      p.finally(() => {
+        if (state.tickInFlight === p) state.tickInFlight = null;
+      });
+      return p;
+    }
+
+    /**
+     * Crash recovery: a bundle journaled before its ledger write (crash between the two) is folded back into the
+     * ledger, so a landed buy is always managed and a pending sell is never submitted twice.
+     */
+    function recoverFromJournal() {
+      let recovered = 0;
+      for (const e of journal.list()) {
+        const m = e.meta ?? {};
+        if (m.bot !== "meme_jito_bot" || typeof m.positionId !== "string") continue;
+        if (m.side === "buy" && !ledger.get(m.positionId) && isValidPubkey(m.mint) && isValidPubkey(m.tokenAta)) {
+          ledger.put({
+            positionId: m.positionId,
+            status: "PENDING_ENTRY",
+            strategy: m.strategy,
+            triggerRef: m.triggerRef,
+            market: { chain: m.chain, venue: m.venue, asset: m.mint },
+            mint: m.mint,
+            tokenProgram: m.tokenProgram,
+            tokenAta: m.tokenAta,
+            budgetLamports: m.budgetLamports,
+            tipLamports: m.tipLamports,
+            entryTxSignature: e.txSignature,
+            entryBundleId: e.bundleId ?? null,
+            heldUnits: "0",
+            exitSeq: 0,
+            exitTxSignature: null,
+            exitRequested: null,
+            createdAtMs: e.createdAtMs,
+            openedAtMs: null,
+            recovered: true,
+          });
+          recovered += 1;
+        }
+        if (m.side === "sell") {
+          const p = ledger.get(m.positionId);
+          if (p && p.status === "OPEN" && Number(m.exitSeq) > Number(p.exitSeq ?? 0)) {
+            ledger.patch(p.positionId, { status: "PENDING_EXIT", exitSeq: Number(m.exitSeq), exitTxSignature: e.txSignature });
+            recovered += 1;
+          }
+        }
+      }
+      return recovered;
+    }
+    const recoveredAtStart = recoverFromJournal();
+
+    async function drain() {
+      while (state.queue.length) {
+        const record = state.queue.shift();
+        try {
+          await processRecord(record);
+        } catch (err) {
+          stats.skipped.PROCESS_ERROR = (stats.skipped.PROCESS_ERROR ?? 0) + 1;
+          if (typeof onEvent === "function") onEvent("LIVE_RECORD_ERROR", { detail: scrubSecrets(err?.message ?? "error").slice(0, 160) });
+        }
+      }
+    }
+
+    return {
+      schema: MEME_LIVE_SCHEMA,
+      signer,
+      lock,
+      rpc,
+      blockEngine,
+      gas,
+      cache,
+      journal,
+      ledger,
+      executor,
+      start() {
+        cache.start();
+        return this;
+      },
+      release() {
+        if (state.released) return;
+        state.released = true;
+        cache.stop();
+        lock.release();
+      },
+      /** Durable decided records (file feed) -> live actions, in order. */
+      async onRecords(records) {
+        state.queue.push(...(Array.isArray(records) ? records : []));
+        await runSerialized(async () => {
+          await drain();
+          await runTick({ force: true });
+        });
+      },
+      /** Non-blocking variant for the bus session's synchronous observer. */
+      enqueue(records) {
+        state.queue.push(...(Array.isArray(records) ? records : []));
+        if (!state.drainScheduled) {
+          state.drainScheduled = true;
+          return runSerialized(async () => {
+            state.drainScheduled = false;
+            await drain();
+          });
+        }
+        return state.working;
+      },
+      tick,
+      idle: () => state.working ?? Promise.resolve(),
+      statusFields({ nowMs = nowFn() } = {}) {
+        const ex = executor.status();
+        const positions = ledger.list();
+        const by = (s) => positions.filter((p) => p.status === s).length;
+        return {
+          liveArmed: true,
+          liveOrderCapable: true,
+          liveBroadcastCapable: LIVE_EXECUTOR_BROADCAST_CAPABLE,
+          broadcastsAttempted: ex.stats.broadcastsAttempted,
+          ...gas.fields({ nowMs }),
+          live: {
+            schema: MEME_LIVE_SCHEMA,
+            broadcasterSchema: BROADCASTER_SCHEMA,
+            payer: signer.publicKey,
+            signerLock: ex.signerLock,
+            rpcEndpoints: rpc.redactedUrls,
+            blockEngineEndpoints: blockEngine.redactedUrls,
+            tipFloorLamports: state.tipFloorLamports === null ? null : state.tipFloorLamports.toString(),
+            currentTipLamports: currentTip().toString(),
+            stats: { ...ex.stats, ...stats, skipped: { ...stats.skipped }, recoveredAtStart },
+            journal: ex.journal,
+            positions: { open: by("OPEN"), pendingEntry: by("PENDING_ENTRY"), pendingExit: by("PENDING_EXIT"), closed: by("CLOSED"), abandoned: by("ENTRY_ABANDONED") },
+            lastRefusals: ex.lastRefusals,
+          },
+        };
+      },
+    };
+  } catch (err) {
+    lock.release();
+    throw err;
+  }
+}

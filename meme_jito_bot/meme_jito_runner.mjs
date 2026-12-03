@@ -21,6 +21,11 @@ import {
   SCHEMA as H1H2_SCHEMA,
   evaluateH1H2MemeSnipeGate,
 } from './h1_h2_wash_bundler_shield.mjs';
+// Wave 58 PR-B9 (Lane B): armed live execution lives in meme_live_executor.mjs (which signs through
+// ../sol_jito_bot/sol_live_tx_signer.mjs and sends through ../sol_jito_bot/jito_bundle_broadcaster.mjs). This runner
+// never signs or broadcasts itself; the decision code below always runs with a keyless, disarmed environment.
+import { defaultHaltPaths, deriveScannerEnv, readLiveArmFlag } from '../sol_jito_bot/jito_bundle_broadcaster.mjs';
+import { MEME_ARMED_KEY, createMemeLiveRuntime } from './meme_live_executor.mjs';
 
 const DEFAULT_DIR = fileURLToPath(new URL('../state/paper/meme_jito_bot/', import.meta.url));
 const READ_BYTES = 1_048_576;
@@ -662,9 +667,11 @@ function releaseRunnerLock(fd, lockPath) {
 }
 
 export async function runOnce({
-  stateDir = DEFAULT_DIR, feedPath, sample = false, env = process.env, fetcher = fetch, probe = false,
+  stateDir = DEFAULT_DIR, feedPath, sample = false, env = process.env, fetcher = fetch, probe = false, live = null,
 } = {}) {
+  // `env` is always disarmed here: an armed process passes the keyless scanner env and its `live` runtime separately.
   assertDisarmed(env);
+  if (live && sample) throw new Error('Live execution never runs the offline sample');
   const limits = config(env);
   if (limits.stakeLamports > 500_000_000n) throw new Error('Stake exceeds 0.5 SOL before confluence');
   mkdirSync(stateDir, { recursive: true });
@@ -711,9 +718,15 @@ export async function runOnce({
     }
     if (feed?.ticks.length || !pathPresent(path)) save(path, book);
     flush(stateDir, path, book);
+    // Armed only: the decided records are durable on the tape now; every entry_intent (M2 included) and exit trigger
+    // goes to the live executor, which journals each signed bundle before sending it (lookup first, no resend).
+    if (live) {
+      if (records.length) await live.onRecords(records);
+      else await live.tick();
+    }
     const halted = haltPresent(stateDir);
     const telemetry = probe && !halted ? await probeNetwork(env, fetcher) : {};
-    const result = status(book, limits, halted, 'shadow', telemetry);
+    const result = status(book, limits, halted, live ? 'live_armed' : 'shadow', live ? { ...telemetry, ...live.statusFields() } : telemetry);
     publishStatus(join(stateDir, 'keeper_status.json'), result);
     return result;
   } finally {
@@ -743,9 +756,12 @@ export function createMemeBusSession({
   haltCheckMs = 100,
   onRecord = null,
   nowFn = () => Date.now(),
+  live = null,
 } = {}) {
   assertDisarmed(env);
   const limits = config(env);
+  const busMode = live ? 'bus_live_armed' : 'bus_shadow';
+  const liveFields = () => (live ? live.statusFields() : {});
   if (limits.stakeLamports > 500_000_000n) throw new Error('Stake exceeds 0.5 SOL before confluence');
   if (!Number.isSafeInteger(flushIntervalMs) || flushIntervalMs < 1 || flushIntervalMs > 60_000) {
     throw new RangeError('flushIntervalMs must be 1-60000');
@@ -817,7 +833,7 @@ export function createMemeBusSession({
       previous = book.sequence;
       stats.flushes += 1;
       stats.journaledRecords += records.length;
-      publishStatus(join(stateDir, 'keeper_status.json'), status(book, limits, halted(), 'bus_shadow', {}));
+      publishStatus(join(stateDir, 'keeper_status.json'), status(book, limits, halted(), busMode, liveFields()));
       return { flushed: records.length };
     } catch (error) {
       failure = error instanceof Error ? error : new Error('Bus journal flush failed');
@@ -877,6 +893,15 @@ export function createMemeBusSession({
         out = { sequence: ++book.sequence, ...record };
         pending.push(out);
         stats.decided += 1;
+        // Armed only: decided in memory, executed at once (an M2 snipe cannot wait for the batch flush). A crash before
+        // the flush re-decides the frame on restart; the live journal's intent lookup keeps that from sending twice.
+        if (live) {
+          try {
+            live.enqueue([out]);
+          } catch {
+            /* the live executor records its own failures */
+          }
+        }
         if (typeof onRecord === 'function') {
           try {
             onRecord(out);
@@ -895,7 +920,7 @@ export function createMemeBusSession({
     },
     status() {
       return {
-        ...status(book, limits, halted(), 'bus_shadow', {}),
+        ...status(book, limits, halted(), busMode, liveFields()),
         busSeq: book.busSeq,
         pendingRecords: pending.length,
         bus: { ...stats },
@@ -1021,14 +1046,21 @@ function argumentsFor(args) {
   return options;
 }
 
-export async function main(args, { env = process.env, log = console.log, signals = process } = {}) {
+export async function main(args, { env = process.env, log = console.log, signals = process, deps = {} } = {}) {
   const print = (message) => log(scrubSecrets(message));
+  // Arm check first, before any I/O: "0"/unset = disarmed shadow runner (unchanged), "1" = armed live, anything else
+  // exits 2. Armed, the decision code still runs with a keyless, disarmed environment (`runEnv`).
+  let armed = false;
   try {
-    assertDisarmed(env);
+    armed = readLiveArmFlag(env, MEME_ARMED_KEY);
+    if (!armed) assertDisarmed(env);
   } catch (error) {
     print(error.message);
     return 2;
   }
+  const runEnv = armed ? deriveScannerEnv(env) : env;
+  let live = null;
+  let liveTimer = null;
   let stopping = false;
   let wakeSleep = null;
   let busAbort = null;
@@ -1053,13 +1085,47 @@ export async function main(args, { env = process.env, log = console.log, signals
     signals.once('SIGINT', onStop);
   }
   try {
-    const { pollMs, once, sample, stateDir = env.APEX_FLEET_STATE_DIR, busPort, busSocket, flushMs, batch } = argumentsFor(args);
-    if (busPort !== undefined || busSocket !== undefined) {
+    const { pollMs, once, sample, stateDir = runEnv.APEX_FLEET_STATE_DIR, busPort, busSocket, flushMs, batch } = argumentsFor(args);
+    const busMode = busPort !== undefined || busSocket !== undefined;
+    if (armed) {
+      if (sample) {
+        print(`${MEME_ARMED_KEY}=1 refuses the offline --sample mode (disarm with ${MEME_ARMED_KEY}=0)`);
+        return 2;
+      }
+      const liveDir = stateDir ?? (busMode ? DEFAULT_BUS_DIR : DEFAULT_DIR);
+      try {
+        live = await (deps.createRuntime ?? createMemeLiveRuntime)({
+          env,
+          stateDir: liveDir,
+          limits: config(runEnv),
+          fetchImpl: deps.fetchImpl ?? globalThis.fetch,
+          nowFn: deps.nowFn,
+          signerLockDir: deps.signerLockDir,
+          haltPaths: deps.haltPaths ?? [...new Set([...defaultHaltPaths({ stateDir: liveDir }), join(DEFAULT_DIR, 'HALT')])],
+          swapProvider: deps.swapProvider ?? null,
+          requireMainnetGenesis: deps.requireMainnetGenesis ?? true,
+          onEvent: (type, payload) => log(cleanJson({ event: type, ...payload })),
+        });
+      } catch (error) {
+        const problems = Array.isArray(error?.problems) ? error.problems : [error?.message ?? 'refused'];
+        print(`ARMED PREFLIGHT REFUSED (${MEME_ARMED_KEY}=1): ${problems.join('; ')}`);
+        return 2;
+      }
+      live.start();
+      await loadNativeShieldKernel({ env: runEnv }).catch(() => null);
+    }
+    if (busMode) {
       // Low-latency bus mode: decisions in memory per frame, journal in batches (see createMemeBusSession).
-      await loadNativeShieldKernel({ env });
+      await loadNativeShieldKernel({ env: runEnv });
       const session = createMemeBusSession({
-        stateDir: stateDir ?? DEFAULT_BUS_DIR, env, flushIntervalMs: flushMs ?? 250, maxBatchFrames: batch ?? 64,
+        stateDir: stateDir ?? DEFAULT_BUS_DIR, env: runEnv, flushIntervalMs: flushMs ?? 250, maxBatchFrames: batch ?? 64, live,
       });
+      if (live) {
+        liveTimer = setInterval(() => {
+          live.tick().catch((error) => print('Meme Jito live tick error. ' + error.message));
+        }, 500);
+        liveTimer.unref?.();
+      }
       busAbort = new AbortController();
       if (stopping) busAbort.abort();
       const stop = () => {
@@ -1085,7 +1151,7 @@ export async function main(args, { env = process.env, log = console.log, signals
     let lastSequence = null;
     do {
       if (stopping) break;
-      const result = await runOnce({ stateDir, sample, env, probe });
+      const result = await runOnce({ stateDir, sample, env: runEnv, probe, live });
       if (result.sequence !== lastSequence || once || sample) print(cleanJson(result));
       probe = false;
       lastSequence = result.sequence;
@@ -1108,6 +1174,11 @@ export async function main(args, { env = process.env, log = console.log, signals
     print('Meme Jito runner stopped. ' + error.message);
     return 1;
   } finally {
+    if (liveTimer) clearInterval(liveTimer);
+    if (live) {
+      await live.idle().catch(() => null);
+      live.release();
+    }
     detachSignals();
   }
 }

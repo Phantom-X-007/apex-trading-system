@@ -267,9 +267,16 @@ test('disarmed guard and JSON-RPC allowlist block outbound mutation before fetch
     assert.throws(() => assertDisarmed({ MEME_JITO_LIVE_ARMED: value }), /must be 0/i);
   }
   assert.doesNotThrow(() => assertDisarmed({}));
+  // Wave 58 PR-B9: "1" now arms the live path, which refuses the offline sample (exit 2, before any I/O); every
+  // ambiguous value still exits 2 at the arm check itself.
   let logs = [];
   assert.equal(await main(['--sample'], { env: { MEME_JITO_LIVE_ARMED: '1' }, log: (s) => logs.push(s) }), 2);
-  assert.match(logs[0], /must be 0/i);
+  assert.match(logs[0], /MEME_JITO_LIVE_ARMED=1 refuses the offline --sample/);
+  for (const value of ['true', '', ' 0', 'yes']) {
+    logs = [];
+    assert.equal(await main(['--once'], { env: { MEME_JITO_LIVE_ARMED: value }, log: (s) => logs.push(s) }), 2);
+    assert.match(logs[0], /MEME_JITO_LIVE_ARMED must be "0" .* or "1"/);
+  }
 });
 
 test('Jito calibrates exact decimal tip data and charges zero tip on revert', async () => {

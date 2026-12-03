@@ -100,20 +100,24 @@ test("SOL_JITO_LIVE_ARMED=0 enforcement fails closed on any non-zero value", () 
   assert.throws(() => enforceDisarmedMode(null), LiveArmViolationError);
 });
 
-test("CLI exits non-zero before network I/O or file writes when SOL_JITO_LIVE_ARMED=1", () => {
+test("CLI armed (SOL_JITO_LIVE_ARMED=1) fails closed with exit 2 before network I/O or file writes: offline --sample, or no live config", () => {
+  // Wave 58 PR-B9: "1" arms the live path instead of the old unconditional exit-2 stub. The offline sample is refused
+  // outright, and an armed run without key / https RPC / Block Engine stops at the preflight, still before any I/O.
   const dir = makeTempDir();
   try {
-    const proc = spawnSync(
-      process.execPath,
-      [RUNNER_PATH, "--sample", "--state-dir", dir],
-      {
-        env: { ...process.env, SOL_JITO_LIVE_ARMED: "1" },
-        encoding: "utf8",
-      },
-    );
-    assert.notEqual(proc.status, 0);
-    assert.equal(proc.status, 2);
-    assert.match(proc.stderr, /SOL_JITO_LIVE_ARMED/);
+    const env = { ...process.env, SOL_JITO_LIVE_ARMED: "1" };
+    for (const name of ["APEX_SOL_PRIVATE_KEY", "APEX_SOL_KEYPAIR_FILE", "SOL_RPC_PRIMARY_URL", "SOL_RPC_FALLBACK_URL", "SOL_RPC_URLS", "JITO_BLOCK_ENGINE_URL", "SOL_JITO_BLOCK_ENGINE_URLS", "SOL_JITO_BLOCK_ENGINE_REGIONS"]) {
+      delete env[name];
+    }
+    const sample = spawnSync(process.execPath, [RUNNER_PATH, "--sample", "--state-dir", dir], { env, encoding: "utf8" });
+    assert.equal(sample.status, 2);
+    assert.match(sample.stderr, /SOL_JITO_LIVE_ARMED=1 refuses the offline --sample/);
+    const once = spawnSync(process.execPath, [RUNNER_PATH, "--once", "--state-dir", dir], { env, encoding: "utf8" });
+    assert.equal(once.status, 2);
+    assert.match(once.stderr, /ARMED PREFLIGHT REFUSED \(SOL_JITO_LIVE_ARMED=1\): SOL_RPC_URL_REQUIRED/);
+    const ambiguous = spawnSync(process.execPath, [RUNNER_PATH, "--sample", "--state-dir", dir], { env: { ...env, SOL_JITO_LIVE_ARMED: "true" }, encoding: "utf8" });
+    assert.equal(ambiguous.status, 2);
+    assert.match(ambiguous.stderr, /SOL_JITO_LIVE_ARMED must be "0"/);
     assert.equal(fs.existsSync(path.join(dir, "keeper_status.json")), false);
     assert.equal(fs.existsSync(path.join(dir, "events.jsonl")), false);
   } finally {
