@@ -8,12 +8,13 @@ import { test } from "node:test";
 import { ethers } from "ethers";
 
 const profiles = [
-  ["avalanche", 43114, "AVAX", "0.50", ["C", "D"]],
-  ["xlayer", 196, "OKB", "0.10", ["C", "D", "E"]],
-  ["flare", 14, "FLR", "250", ["D", "E"]],
+  ["avalanche", 43114, "AVAX", "0.50", ["A", "C", "D"]],
+  ["xlayer", 196, "OKB", "0.10", ["A", "C", "D", "E"]],
+  ["flare", 14, "FLR", "250", ["A", "D", "E"]],
+  ["hyperevm", 999, "HYPE", "0.50", ["A", "C", "D", "E"]],
   ["plasma", 9745, "XPL", "1.0", ["C"]],
-  ["robinhood", 4663, "ETH", "0.02", ["E"]],
-  ["arc", 5042, "USDC", "25", ["E"]],
+  ["robinhood", 4663, "ETH", "0.02", ["A", "E"]],
+  ["arc", 5042, "USDC", "25", ["A", "E"]],
 ];
 const chains = () => import("../../chains.mjs");
 const keeper = () => import("../../multichain_evm_keeper.mjs");
@@ -124,6 +125,7 @@ async function fixture(t, options = {}) {
   const breakerFile = path.join(dir, "breaker_state.json");
   const localHalt = path.join(dir, "HALT");
   const globalHalt = path.join(stateRoot, "HALT");
+  const fleetHalt = path.join(stateRoot, "GLOBAL_HALT");              // state/paper/GLOBAL_HALT in production
   const calls = [];
   let signed = 0;
   const raw = "0x010203";
@@ -140,9 +142,10 @@ async function fixture(t, options = {}) {
     if (method === "eth_getCode") return options.code ?? CODE;
     if (method === "eth_getBlockByNumber") return block;
     if (method === "eth_getBalance") return ethers.toQuantity(options.balance ?? 2n * UNIT);
-    if (method === "eth_getTransactionCount") return params[1] === "pending" ? options.pendingNonce ?? "0x1" : "0x1";
+    if (method === "eth_getTransactionCount") return params[1] === "pending" ? options.pendingNonce ?? options.latestNonce ?? "0x1" : options.latestNonce ?? "0x1";
     if (method === "eth_estimateGas") return "0x5208";
     if (method === "eth_getTransactionReceipt") return receipt;
+    if (method === "eth_getTransactionByHash") return options.pendingTx ?? null;
     if (method === "eth_sendRawTransaction") {
       assert.equal(JSON.parse(fs.readFileSync(pendingFile, "utf8")).hash, hash);
       assert.equal(params[0], raw);
@@ -173,14 +176,191 @@ async function fixture(t, options = {}) {
     signed++;
     assert.equal(tx.chainId, config.profile.chainId);
     assert.equal(tx.to, EXECUTOR);
-    if (options.haltAfterSign) fs.writeFileSync(options.haltAfterSign === "global" ? globalHalt : localHalt, "Bearer fixture-private");
+    if (options.haltAfterSign) fs.writeFileSync({ global: globalHalt, fleet: fleetHalt }[options.haltAfterSign] ?? localHalt, "Bearer fixture-private");
     if (options.corruptAfterSign) fs.writeFileSync(breakerFile, "{bad");
     return raw;
   } };
-  const worker = mod.createKeeper({ config, rpc, executor, artifact, routes: [route], signer, stateRoot, now: () => NOW });
-  return { ...mod, worker, config, route, block, executor, rpc, calls, pendingFile, breakerFile, stateRoot, dir, localHalt, globalHalt,
+  const worker = mod.createKeeper({ config, rpc, executor, artifact, routes: [route], signer, stateRoot, globalHaltFile: fleetHalt, now: () => NOW });
+  return { ...mod, worker, config, route, block, executor, rpc, calls, pendingFile, breakerFile, stateRoot, dir, localHalt, globalHalt, fleetHalt,
     hash, minedReceipt, setReceipt: (value) => { receipt = value; }, signed: () => signed };
 }
+
+test("Path C selects Morpho at the block being priced only when it covers the loan", async (t) => {
+  const f = await fixture(t, { dry: true });
+  const lender = A(20);
+  const route = f.buildRoute(f.config.profile, cRoute, lender);
+  for (const [balance, useMorpho] of [[1_000_000n, true], [999_999n, false]]) {
+    const calls = [];
+    const rpc = { async call(method, params) {
+      if (method === "eth_call" && params[0].data.startsWith(sig("balanceOf(address)"))) {
+        assert.equal(params[1], f.block.number);
+        assert.equal(ABI.decode(["address"], "0x" + params[0].data.slice(10))[0], lender);
+        return ABI.encode(["uint256"], [balance]);
+      }
+      if (method === "eth_call" && params[0].to === EXECUTOR) {
+        calls.push(params[0].data);
+        if (calls.length === 1) throw { data: ERRORS.encodeErrorResult("InsufficientProfit", [2_000_000n, ethers.MaxUint256]) };
+      }
+      return f.rpc.call(method, params);
+    } };
+    const result = await f.priceRoute({ rpc, config: f.config, route, executor: f.executor, block: f.block, fees: { maxFeePerGas: 2n } });
+    assert.equal(result.status, "PROFITABLE_SIMULATION");
+    const [, kind, flashLender] = ABI.decode(["uint256", "uint8", "address"], "0x" + calls[0].slice(10));
+    assert.equal(kind, useMorpho ? 1n : 2n);
+    assert.equal(flashLender, useMorpho ? lender : f.config.profile.aavePool);
+  }
+});
+
+test("Path C re-prices once on the Aave flash when the Morpho flash reverts for another reason", async (t) => {
+  const f = await fixture(t, { dry: true });
+  const lender = A(20);
+  const route = f.buildRoute(f.config.profile, cRoute, lender);
+  const profit = { data: ERRORS.encodeErrorResult("InsufficientProfit", [2_000_000n, ethers.MaxUint256]) };
+  const broken = { data: ERRORS.encodeErrorResult("Error", ["morpho flash unavailable"]) };
+  const kindOf = (data) => ABI.decode(["uint256", "uint8", "address"], "0x" + data.slice(10));
+  for (const [name, morpho, aave, expected] of [
+    ["Morpho broken: Aave prices it", broken, profit, "PROFITABLE_SIMULATION"],
+    ["Morpho prices no profit: no fallback", { data: ERRORS.encodeErrorResult("InsufficientProfit", [0n, ethers.MaxUint256]) }, profit, "NO_SIMULATED_PROFIT"],
+    ["both broken: the Aave error surfaces", broken, broken, "REVERT_ERROR_STRING"],
+  ]) {
+    const kinds = [];
+    const rpc = { async call(method, params) {
+      if (method === "eth_call" && params[0].data.startsWith(sig("balanceOf(address)"))) return ABI.encode(["uint256"], [1_000_000n]);
+      if (method === "eth_call" && params[0].to === EXECUTOR) {
+        const [, kind] = kindOf(params[0].data);
+        kinds.push(kind);
+        if (kind === 1n) throw morpho;
+        if (kinds.filter((k) => k === 2n).length === 1) throw aave;   // the MaxUint256 probe; the final simulation passes
+      }
+      return f.rpc.call(method, params);
+    } };
+    let result;
+    try {
+      result = await f.priceRoute({ rpc, config: f.config, route, executor: f.executor, block: f.block, fees: { maxFeePerGas: 2n } });
+    } catch (err) {
+      result = { status: f.errorCode(err) };
+    }
+    assert.equal(result.status, expected, name);
+    assert.equal(kinds.filter((k) => k === 1n).length, 1, `${name}: Morpho is simulated once`);
+    if (expected === "PROFITABLE_SIMULATION") {
+      const [, kind, flashLender] = kindOf(result.transaction.data);
+      assert.deepEqual([kind, flashLender], [2n, f.config.profile.aavePool], `${name}: the send uses the Aave flash`);
+    }
+    if (name.includes("no fallback")) assert.ok(!kinds.includes(2n), name);
+  }
+});
+
+test("MORPHO=none disables a chain's Morpho lender without invalidating the chain", async () => {
+  const { loadMultiChainConfig, getChainProfile } = await chains();
+  const { buildRoute } = await keeper();
+  const { chains: cfg } = loadMultiChainConfig({
+    APEX_CHAIN_HYPEREVM_MORPHO: "none", APEX_CHAIN_XLAYER_MORPHO: " NONE ", APEX_CHAIN_FLARE_MORPHO: "not-an-address",
+  });
+  assert.equal(cfg.hyperevm.error, undefined);
+  assert.equal(cfg.hyperevm.morpho, null);
+  assert.equal(cfg.xlayer.morpho, null);
+  assert.equal(cfg.flare.error, "CHAIN_CONFIG_INVALID");
+  assert.equal(loadMultiChainConfig({}).chains.hyperevm.morpho, getChainProfile("hyperevm").morpho, "unset keeps the profile's lender");
+  assert.equal(loadMultiChainConfig({ APEX_CHAIN_HYPEREVM_MORPHO: A(20).toLowerCase() }).chains.hyperevm.morpho, A(20));
+  const route = buildRoute(cfg.hyperevm.profile, cRoute, cfg.hyperevm.morpho);
+  assert.equal(route.morpho, null);
+  assert.deepEqual(route.targets, [cfg.hyperevm.profile.aavePool], "Path C targets only the Aave pool");
+  assert.throws(() => buildRoute(cfg.hyperevm.profile, { path: "A", loanToken: TOKEN, amountIn: "1", profitUsdFeed: FEED, steps: [] }, null));
+});
+
+test("a dead process's claim is removed so its PID can never lock the keeper out; a live claim blocks", async (t) => {
+  const f = await fixture(t, { dry: true });
+  const dead = path.join(f.dir, "keeper.lock.2147483647.0f0e0d0c-0b0a-4908-8706-050403020100");
+  fs.writeFileSync(dead, "");
+  assert.equal((await f.worker.tick()).status, "PROFITABLE_SIMULATION");
+  assert.ok(!fs.existsSync(dead), "the dead claim is gone");
+  const live = path.join(f.dir, `keeper.lock.${process.pid}.0f0e0d0c-0b0a-4908-8706-050403020101`);
+  fs.writeFileSync(live, "");
+  assert.equal((await f.worker.tick()).status, "KEEPER_LOCK_PRESENT");
+  assert.ok(fs.existsSync(live), "a live claim is never removed");
+  assert.deepEqual(fs.readdirSync(f.dir).filter((n) => n.startsWith("keeper.lock")), [path.basename(live)], "this tick's own claim was released");
+});
+
+test("a stale keeper PID is reclaimed while a live PID blocks the tick", async (t) => {
+  const f = await fixture(t, { dry: true });
+  const lock = path.join(f.dir, "keeper.lock");
+  fs.writeFileSync(lock, String(process.pid));
+  assert.equal((await f.worker.tick()).status, "KEEPER_LOCK_PRESENT");
+  fs.writeFileSync(lock, "2147483647");
+  assert.equal((await f.worker.tick()).status, "PROFITABLE_SIMULATION");
+  assert.ok(!fs.existsSync(lock));
+});
+
+test("a dropped transaction is cleared after the grace period only when its nonce is free", async (t) => {
+  const options = {};
+  const f = await fixture(t, options);
+  assert.equal((await f.worker.tick()).status, "PENDING_TX_UNRECONCILED");
+  const record = JSON.parse(fs.readFileSync(f.pendingFile, "utf8"));
+  record.signedAtMs = NOW - 61_000;
+  fs.writeFileSync(f.pendingFile, JSON.stringify(record));
+  options.pendingNonce = "0x2";
+  assert.equal((await f.worker.tick()).status, "PENDING_TX_UNRECONCILED");
+  options.pendingNonce = "0x1";
+  assert.equal((await f.worker.tick()).status, "PENDING_TX_DROPPED");
+  assert.ok(!fs.existsSync(f.pendingFile));
+  assert.equal(f.signed(), 1);
+  assert.equal(f.calls.filter(([method]) => method === "eth_sendRawTransaction").length, 1);
+});
+
+test("an advanced nonce without a receipt charges the worst case once before clearing", async (t) => {
+  const options = {};
+  const f = await fixture(t, options);
+  await f.worker.tick();
+  const record = JSON.parse(fs.readFileSync(f.pendingFile, "utf8"));
+  record.signedAtMs = NOW - 61_000;
+  fs.writeFileSync(f.pendingFile, JSON.stringify(record));
+  options.latestNonce = "0x2";
+  assert.equal((await f.worker.tick()).status, "RECONCILED_NONCE_ADVANCED");
+  const charges = JSON.parse(fs.readFileSync(f.breakerFile, "utf8"));
+  assert.equal(BigInt(charges.dailyGasWei), BigInt(record.gasLimit) * BigInt(record.maxFeePerGas));
+  assert.deepEqual(charges.chargedTx, [f.hash]);
+  assert.ok(!fs.existsSync(f.pendingFile));
+});
+
+test("a nonce past a transaction the node still knows waits for its receipt, so a lagging revert is charged as a revert", async (t) => {
+  const options = {};
+  const f = await fixture(t, options);
+  assert.equal((await f.worker.tick()).status, "PENDING_TX_UNRECONCILED");
+  const record = JSON.parse(fs.readFileSync(f.pendingFile, "utf8"));
+  record.signedAtMs = NOW - 61_000;
+  fs.writeFileSync(f.pendingFile, JSON.stringify(record));
+  options.latestNonce = "0x2";
+  options.pendingTx = { hash: f.hash, blockNumber: "0x4" };          // mined; its receipt is not indexed yet
+  assert.equal((await f.worker.tick()).status, "PENDING_TX_UNRECONCILED");
+  assert.ok(fs.existsSync(f.pendingFile), "never RECONCILED_NONCE_ADVANCED while the node knows the transaction");
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.breakerFile, "utf8")).chargedTx, []);
+  f.setReceipt({ ...f.minedReceipt, status: "0x0" });
+  assert.equal((await f.worker.tick()).status, "TX_REVERTED_ONCHAIN");
+  const breaker = JSON.parse(fs.readFileSync(f.breakerFile, "utf8"));
+  assert.equal(breaker.consecutiveReverts, 1, "the revert reaches the breaker");
+  assert.equal(breaker.revertWindow.length, 1);
+  assert.deepEqual(breaker.chargedTx, [f.hash]);
+  assert.ok(!fs.existsSync(f.pendingFile));
+});
+
+test("multichain reloads a route file each tick and accepts a discovery hook", async (t) => {
+  const f = await fixture(t, { dry: true });
+  const routesFile = path.join(f.dir, "routes.json");
+  const args = { rpc: f.rpc, executor: f.executor, artifact, stateRoot: f.stateRoot, now: () => NOW };
+  const worker = f.createKeeper({ ...args, config: { ...f.config, routesFile } });
+  fs.writeFileSync(routesFile, "[]");
+  assert.equal((await worker.tick()).status, "NO_ROUTES_CONFIGURED");
+  fs.writeFileSync(routesFile, JSON.stringify([cRoute]));
+  assert.equal((await worker.tick()).status, "PROFITABLE_SIMULATION");
+  let reads = 0;
+  const hook = f.createKeeper({ ...args, config: f.config, routeProviderFn: async ({ block }) => {
+    assert.equal(block.number, f.block.number);
+    return ++reads === 1 ? [] : [cRoute];
+  } });
+  assert.equal((await hook.tick()).status, "NO_ROUTES_CONFIGURED");
+  assert.equal((await hook.tick()).status, "PROFITABLE_SIMULATION");
+  assert.equal(f.signed(), 0);
+});
 
 test("startup verifies the pinned runtime hash, operator and treasury", async (t) => {
   const f = await fixture(t);
@@ -290,10 +470,10 @@ test("virtual pricing supplies state overrides for the executor probe and gas es
   assert.ok(calls.every(([, params]) => params[2] === overrides));
 });
 
-for (const scope of ["global", "local"]) {
+for (const scope of ["fleet", "global", "local"]) {
   test(`${scope} HALT blocks before scan and does not leak its contents`, async (t) => {
     const f = await fixture(t);
-    fs.writeFileSync(scope === "global" ? f.globalHalt : f.localHalt, "Bearer fixture-private");
+    fs.writeFileSync({ fleet: f.fleetHalt, global: f.globalHalt }[scope] ?? f.localHalt, "Bearer fixture-private");
     assert.equal((await f.worker.tick()).status, "HALT_FILE_PRESENT");
     assert.deepEqual(f.calls, []);
     assert.doesNotMatch(fs.readFileSync(path.join(f.dir, "events.jsonl"), "utf8"), /fixture-private/);
@@ -323,6 +503,7 @@ test("pending journal is on disk before broadcast and recovery accounts once by 
   assert.equal((await f.worker.tick()).status, "PENDING_TX_UNRECONCILED");
   assert.equal(f.signed(), 1);
   fs.writeFileSync(f.globalHalt, "");
+  fs.writeFileSync(f.fleetHalt, "");                                  // receipt recovery still runs while halted
   f.setReceipt(f.minedReceipt);
   assert.equal((await f.worker.tick()).status, "TX_MINED_SUCCESS");
   assert.ok(!fs.existsSync(f.pendingFile));
@@ -403,7 +584,7 @@ test("error codes never carry message text, arbitrary selectors or Panic argumen
   }
 });
 
-test("preflight reports all six chains with the CLI default disarmed", () => {
+test("preflight reports all seven chains with the CLI default disarmed", () => {
   const cli = fileURLToPath(new URL("../../multichain_evm_keeper.mjs", import.meta.url));
   const env = { ...process.env, APEX_MULTICHAIN_LIVE_ARMED: "0" };
   for (const [name] of profiles) env[`APEX_CHAIN_${name.toUpperCase()}_RPC_URLS`] = " ";

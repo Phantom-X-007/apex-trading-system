@@ -237,6 +237,11 @@ def test_classify_lane_exact_and_prefix_rules():
         "apex/core_bridge.py",
         "rust/apex-core/src/hl.rs",
         "mev_bot/hyperevm_ws_keeper.mjs",
+        # W58 PR-B6: Stage 1 live-signing bot folders and the armed fleet supervisor are Lane B
+        "sol_jito_bot/sol_jito_runner.mjs",
+        "meme_jito_bot/meme_jito_runner.mjs",
+        "meme_jito_bot/meme_shadow_telemetry.mjs",
+        "deploy/fleet_supervisor.mjs",
     ):
         assert asa.classify_lane(p) == asa.LANE_B, p
 
@@ -248,10 +253,9 @@ def test_classify_lane_exact_and_prefix_rules():
         "apex/liq_desk/cascade_and_radar.py",
         "apex/ground_truth/thermal_and_onchain.py",
         "apex/meme_desk/sniper_engine.py",
-        "sol_jito_bot/sol_jito_runner.mjs",
-        "meme_jito_bot/meme_jito_runner.mjs",
-        "meme_jito_bot/meme_shadow_telemetry.mjs",
-        "deploy/fleet_supervisor.mjs",
+        "hypercore_evm_arb/hypercore_arb_runner.mjs",
+        "pga_gas_optimizer/pga_runner.mjs",
+        "deploy/soak_all_bots.mjs",
     ):
         assert asa.classify_lane(p) == asa.LANE_A, p
 
@@ -657,13 +661,14 @@ def test_live_repo_key_module_lanes_and_postures(live_report: Dict[str, object])
     assert mods["mev_bot/hyperevm_ws_keeper.mjs"]["lane"] == asa.LANE_B
     assert mods["mev_bot/hyperevm_ws_keeper.mjs"]["posture"] == asa.POSTURE_DISARMED_BOT_READY
 
-    assert mods["sol_jito_bot/sol_jito_runner.mjs"]["lane"] == asa.LANE_A
+    # W58 PR-B6 promoted the Stage 1 live-signing bot folders to Lane B; they still ship disarmed.
+    assert mods["sol_jito_bot/sol_jito_runner.mjs"]["lane"] == asa.LANE_B
     assert mods["sol_jito_bot/sol_jito_runner.mjs"]["posture"] == asa.POSTURE_DISARMED_BOT_READY
 
-    assert mods["meme_jito_bot/meme_jito_runner.mjs"]["lane"] == asa.LANE_A
+    assert mods["meme_jito_bot/meme_jito_runner.mjs"]["lane"] == asa.LANE_B
     assert mods["meme_jito_bot/meme_jito_runner.mjs"]["posture"] == asa.POSTURE_DISARMED_BOT_READY
     assert mods["meme_jito_bot/meme_jito_runner.mjs"]["armed_default_safe"] is True
-    assert mods["meme_jito_bot/meme_shadow_telemetry.mjs"]["lane"] == asa.LANE_A
+    assert mods["meme_jito_bot/meme_shadow_telemetry.mjs"]["lane"] == asa.LANE_B
     assert mods["meme_jito_bot/meme_shadow_telemetry.mjs"]["posture"] == asa.POSTURE_DISARMED_BOT_READY
     assert mods["meme_jito_bot/meme_shadow_telemetry.mjs"]["armed_default_safe"] is True
 

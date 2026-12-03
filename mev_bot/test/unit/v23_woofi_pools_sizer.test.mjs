@@ -967,9 +967,9 @@ describe("simulation revert reasons", () => {
 // 7. Budget calibration warning, shipped defaults
 // =================================================================================================================
 describe("budget calibration and shipped defaults", () => {
-  test("warns when APEX_MAX_DAILY_GAS_HYPE x HYPE < APEX_MAX_DAILY_PRIORITY_SPEND_USD (0.5 HYPE ~ $33 vs $250)", async () => {
+  test("calibrates a positive gas budget at startup and describes an explicitly low fixed budget", async () => {
     const c = loadConfig({});
-    const w = budgetCalibrationWarning(c, 66);
+    const w = budgetCalibrationWarning({ ...c, maxDailyGasHype: 0.5 }, 66);
     assert.match(w, /^BUDGET_CALIBRATION/);
     assert.match(w, /\$33\.00/);
     assert.match(w, />= 3\.79/, "names the gas budget that would let the $250 priority budget bind");
@@ -985,8 +985,8 @@ describe("budget calibration and shipped defaults", () => {
       borrowerCachePath: path.join(dir, "b.json"), poolsList: [], log: (m) => logged.push(m),
     });
     const info = await k.init();
-    assert.equal(info.warnings.length, 1);
-    assert.ok(logged.some((m) => /WARNING BUDGET_CALIBRATION/.test(m)), "printed at startup");
+    assert.equal(info.warnings.length, 0);
+    assert.ok(!logged.some((m) => /WARNING BUDGET_CALIBRATION/.test(m)));
     assert.equal(info.armed, false);
     assert.equal(info.woofi.ok, false, "no router code on this chain: WOOFi off, startup continues");
     const calibrated = createKeeper({
@@ -1003,7 +1003,7 @@ describe("budget calibration and shipped defaults", () => {
     for (const key of ["APEX_ARB_MIN_USD", "APEX_ARB_MAX_USD", "APEX_WOOFI_SCAN", "APEX_HYPERLEND_START_BLOCK", "APEX_HYPERLEND_LOG_CHUNK_BLOCKS", "APEX_INDEX_BACKFILL_BLOCKS"]) {
       assert.match(env, new RegExp(`^${key}=`, "m"), `${key} is documented`);
     }
-    assert.match(env, /BUDGET_CALIBRATION/);
+    assert.match(env, /USD priority-budget parity/);
     const parsed = Object.fromEntries(env.split(/\r?\n/).filter((l) => /^[A-Z0-9_]+=/.test(l)).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
     const c = loadConfig(parsed);
     assert.equal(c.liveArmed, false);

@@ -26,7 +26,7 @@ makes money in a transaction or reverts it.
   one transaction in flight, a 30 s mining timeout, and an operator HYPE floor (`APEX_MIN_OPERATOR_HYPE`).
 - **Circuit breaker** (persisted across restarts; a trip writes `state/paper/mev_bot/HALT`, deleting it resumes):
   hard halts on a stuck or ambiguous transaction, a pending nonce, the operator's HYPE below the floor, a corrupt
-  breaker state file, and the gas burned by reverted transactions reaching `APEX_MAX_ROLLING_REVERT_GAS_USD` ($5) in
+  breaker state file, and the gas burned by reverted transactions reaching `APEX_MAX_ROLLING_REVERT_GAS_USD` ($75) in
   `APEX_REVERT_WINDOW_S` (1 h). Competitive reverts are normal and cheap (~$0.002): `APEX_MAX_CONSECUTIVE_REVERTS` (3)
   in a row only pause sending for `APEX_REVERT_COOLDOWN_S` (60 s). The daily gas budget blocks every send until UTC
   midnight.
@@ -82,7 +82,10 @@ Each route takes `path`, `profitUsdFeed`, and `steps`. For each step supply `kin
 Set `NATIVE_USD_FEED` and each route's `profitUsdFeed` to verified USD feeds exposing `decimals()` and
 `latestRoundData()`. A quote must have a completed positive round no more than one hour old. The minimum
 on-chain payout includes the buffered EIP-1559 gas cost, `ROLLUP_FEE_WEI` where applicable, and `MIN_NET_USD`
-(default $1). On X Layer and Robinhood Chain, supply a conservative native-wei allowance for rollup costs.
+(default: the chain profile's floor, $0.25 on Avalanche and $0.08 on X Layer, Flare and HyperEVM, else $1). Path C
+uses the fee-free Morpho flash when `MORPHO` holds the debt at the priced block; if that simulation reverts for any
+reason other than `InsufficientProfit`, the route is re-priced once on the Aave flash. `MORPHO=none` disables it.
+On X Layer and Robinhood Chain, supply a conservative native-wei allowance for rollup costs.
 On Arc the native RPC balance and fee accounting use 18 decimals. The profit token decimals are read separately.
 
 In dry run, a blank `EXECUTOR` uses the sealed runtime in state overrides. The RPC must support overrides for both
@@ -92,11 +95,13 @@ configured treasury. Live mode requires the sealed artifact, a deployed executor
 in the operator's balance. Armed reads and sends use the same verified primary endpoint, with one send attempt per
 signed transaction.
 
-State is under `state/paper/mev_bot/chains/<chain>/`. `HALT` there stops that chain. The parent `HALT` stops
-all six. Status and rotated events report fixed error codes and route indexes. A pending transaction blocks all
-sends on that chain until its exact mined receipt is validated and charged to the breaker. If a killed process
-leaves `keeper.lock`, verify its PID is no longer running before removing that lock. Keep `pending_tx.json` for
-receipt recovery.
+State is under `state/paper/mev_bot/chains/<chain>/`. `HALT` there stops that chain. The parent `HALT` and the
+fleet's `state/paper/GLOBAL_HALT` stop every chain. Status and rotated events report fixed error codes and route
+indexes. A pending transaction blocks all sends on that chain until its exact mined receipt is validated and charged
+to the breaker; a nonce consumed without a receipt reconciles only once the node no longer knows the transaction.
+A dead process's `keeper.lock.<pid>.<id>` claim is removed on the next tick. If a killed process leaves
+`keeper.lock`, verify its PID is no longer running before removing that lock. Keep `pending_tx.json` for receipt
+recovery.
 
 ## Launch checklist
 1. **Wallets.** Choose a cold **owner** address and a cold **treasury** address; their keys never touch the server.
@@ -148,8 +153,10 @@ small-block cap.
    `state/paper/mev_bot/felix_keeper_status.json` and `felix_events.jsonl`. Nothing is signed.
 3. **Arm.** Fund a separate fresh hot wallet (`APEX_FELIX_KEEPER_KEY`, at least 0.15 HYPE: no setting lowers that
    floor), keep it on small blocks (`eth_usingBigBlocks` must answer `false` at startup and before every send), then
-   set `APEX_FELIX_LIVE_ARMED=1`. It shares the kill switch: `state/paper/mev_bot/HALT` stops both keepers, and a trip
-   of its breaker (`felix_breaker_state.json`) writes that same HALT.
+   set `APEX_FELIX_LIVE_ARMED=1`. `state/paper/mev_bot/HALT` and `state/paper/GLOBAL_HALT` stop it too (it only reads
+   them). A trip of its own breaker (`felix_breaker_state.json`) writes `state/paper/mev_bot/felix_HALT`, never the
+   shared `HALT`, so a contested Felix revert cannot stop the arbitrage keeper; delete `felix_HALT` to resume Felix.
+   Its all-in fee (base fee + bid) is capped by `APEX_FELIX_MAX_GAS_GWEI` (500, the crash-day cap).
 4. **An unclear send.** Each signed transaction is recorded in `state/paper/mev_bot/felix_pending_tx.json` before it is
    broadcast. If the broadcast fails and the endpoint cannot show the transaction, or no receipt arrives in time, the
    keeper halts and sends nothing more until that record reconciles on chain (its receipt, or a later nonce mined). A

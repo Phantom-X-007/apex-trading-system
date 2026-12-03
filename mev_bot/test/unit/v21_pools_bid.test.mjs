@@ -229,9 +229,9 @@ describe("priority-fee bid rule (owner decision 2026-11-26)", () => {
     assert.equal(a.netAfterWei, E18 - a.spendWei);
   });
 
-  test("the share has a hard maximum of 0.50 (also in config), and the floor applies to tiny profits", () => {
-    assert.equal(priorityBid({ ...BID, bidShare: 0.9, netProfitWei: E18, gasLimit: 1_000_000n }).perGasWei, gwei(500));
-    assert.throws(() => loadConfig({ APEX_PRIORITY_BID_SHARE: "0.51" }), /APEX_PRIORITY_BID_SHARE/);
+  test("the share has a hard maximum of 0.85 (also in config), and the floor applies to tiny profits", () => {
+    assert.equal(priorityBid({ ...BID, bidShare: 0.9, netProfitWei: E18, gasLimit: 1_000_000n }).perGasWei, gwei(850));
+    assert.throws(() => loadConfig({ APEX_PRIORITY_BID_SHARE: "0.86" }), /APEX_PRIORITY_BID_SHARE/);
     const c = loadConfig({});
     assert.equal(c.priorityBidShare, 0.3);
     assert.equal(c.maxPrioritySpendUsd, 250);
@@ -293,7 +293,7 @@ describe("priority-fee bid rule (owner decision 2026-11-26)", () => {
       assert.ok(r.spendWei <= p.maxSpendWei);
       if (p.budgetWei != null) assert.ok(r.spendWei <= p.budgetWei);
       assert.ok(r.netAfterWei > p.minProfitWei);
-      const share = Math.min(p.bidShare, 0.5);
+      const share = Math.min(p.bidShare, 0.85);
       if (r.limitedBy !== "floor") assert.ok(Number(r.spendWei) <= share * Number(p.netProfitWei) * 1.000001 + Number(p.gasLimit), "never above the share");
     }
   });
@@ -352,37 +352,52 @@ describe("the bid inside the keeper", () => {
 
   test("chooseBest bids 30 % of the net and charges it in the gas cost; twice the profit, twice the bid", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-cb-"));
-    const config = loadConfig({ APEX_MAX_DAILY_GAS_HYPE: "100", APEX_MAX_DAILY_PRIORITY_SPEND_USD: "10000", APEX_MAX_PRIORITY_SPEND_USD: "10000" });
+    const config = loadConfig({ APEX_MAX_GAS_GWEI: "1000", APEX_MAX_DAILY_GAS_HYPE: "100", APEX_MAX_DAILY_PRIORITY_SPEND_USD: "10000", APEX_MAX_PRIORITY_SPEND_USD: "10000" });
     const rpc = simRpc(art, { profitByAmount: (amt) => amt });      // profit == amount, in WHYPE wei
     const k = createKeeper({ rpc, config, artifact: art, mids: async () => ({}), stateDir: dir, borrowerCachePath: path.join(dir, "b.json") });
     k.state.exec = { address: ethers.Wallet.createRandom().address, from: ethers.Wallet.createRandom().address, overrides: null, virtual: true };
-    const one = (await k.chooseBest([arbCall(2n * E18, W)], gctx(), px)).best;          // $100 profit
-    const two = (await k.chooseBest([arbCall(4n * E18, W)], gctx(), px)).best;          // $200 profit
+    const one = (await k.chooseBest([arbCall(E18 / 2n, W)], gctx(), px)).best;          // $25 profit
+    const two = (await k.chooseBest([arbCall(E18, W)], gctx(), px)).best;          // $50 profit
     assert.equal(one.bid.ok, true);
     assert.equal(one.gasLimit, 480_000n, "1.2 x the estimate");
-    const net1 = 2n * E18 - one.gasLimit * gwei(0.2);
+    const net1 = E18 / 2n - one.gasLimit * gwei(0.2);
     assert.equal(one.bid.perGasWei, (net1 * 3000n) / 10_000n / one.gasLimit);
     assert.ok(two.bid.perGasWei > one.bid.perGasWei * 2n - 10n && two.bid.perGasWei < one.bid.perGasWei * 2n + gwei(1));
     assert.equal(one.gasCostWei, one.gasLimit * (gwei(0.2) + one.bid.perGasWei), "the gas cost includes the bid");
-    assert.ok(Math.abs(one.netUsd - (100 - (Number(one.gasCostWei) / 1e18) * 50)) < 1e-6);
+    assert.ok(Math.abs(one.netUsd - (25 - (Number(one.gasCostWei) / 1e18) * 50)) < 1e-6);
     assert.ok(one.minProfit <= one.profitRaw && one.floorOk, "the on-chain floor covers 1.2 x gas with the bid and stays under the simulation");
   });
 
-  test("with the default 0.5 HYPE daily gas budget, the bid is held to what the budget leaves", async () => {
+  test("with most of the daily priority budget spent, the bid is held to what remains", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-cb2-"));
     const k = createKeeper({ rpc: simRpc(art, { profitByAmount: (a) => a }), config: loadConfig({}), artifact: art, mids: async () => ({}), stateDir: dir, borrowerCachePath: path.join(dir, "b.json") });
     k.state.exec = { address: ethers.Wallet.createRandom().address, from: ethers.Wallet.createRandom().address, overrides: null, virtual: true };
+    k.state.breaker.record({ status: "EXECUTED_PROFIT_CAPTURED", gasWei: ethers.parseEther("4.99"), priorityWei: ethers.parseEther("4.99") });
     const { best } = await k.chooseBest([arbCall(100n * E18, W)], gctx(), px);       // $5,000 profit
     assert.equal(best.bid.ok, true);
     assert.equal(best.bid.limitedBy, "dailyBudget");
-    assert.ok(best.gasCostWei <= E18 / 2n, "the worst case of the transaction fits the day's gas budget");
+    assert.ok(best.bid.spendWei <= ethers.parseEther("0.01"), "the bid fits the remaining priority budget");
+  });
+
+  test("a crash-day bid fits under the 500 gwei all-in cap", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-crash-bid-"));
+    const config = loadConfig({});
+    const k = createKeeper({ rpc: simRpc(art, { profitByAmount: (a) => a }), config, artifact: art,
+      mids: async () => ({}), stateDir: dir, borrowerCachePath: path.join(dir, "b.json") });
+    k.state.exec = { address: ethers.Wallet.createRandom().address, from: ethers.Wallet.createRandom().address, virtual: true };
+    const baseFeeWei = gwei(400);
+    const gas = { baseFeeWei, blockGasLimit: 3_000_000n,
+      fees: feePlan({ baseFeeWei, maxGasWei: gwei(config.maxGasGwei), priorityWei: 0n }) };
+    const { best } = await k.chooseBest([arbCall(20n * E18, W)], gas, px);
+    assert.equal(best.bid.perGasWei, gwei(100));
+    assert.equal(best.gasCostWei, best.gasLimit * gwei(500));
   });
 
   test("maybeExecute sends the planned bid and charges a reverted transaction to both daily budgets", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-me-"));
     const config = loadConfig({ APEX_MAX_DAILY_GAS_HYPE: "5", APEX_MAX_DAILY_PRIORITY_SPEND_USD: "1000", APEX_MAX_CONSECUTIVE_REVERTS: "3" });
     let sent = null;
-    const effPrice = gwei(0.1) + gwei(1000);
+    const effPrice = gwei(0.1) + gwei(450);
     const provider = {
       getTransactionCount: async () => 7,
       getBalance: async () => 10n * E18,                                         // v2.2: the operator HYPE floor is checked
@@ -404,17 +419,17 @@ describe("the bid inside the keeper", () => {
     k.state.armed = true;
     const best = {
       ...arbCall(E18, W), gasEstimated: true, fits: true, floorOk: true, netUsd: 40, profitUsd: 70, hypeUsd: 50, minProfit: 10n ** 16n,
-      profitRaw: E18, gasLimit: 500_000n, bid: { ok: true, perGasWei: gwei(1000) },
+      profitRaw: E18, gasLimit: 500_000n, bid: { ok: true, perGasWei: gwei(450) },
     };
     const r = await k.maybeExecute(best, gctx());
     assert.equal(r.status, "TX_REVERTED_ONCHAIN");
-    assert.equal(sent.maxPriorityFeePerGas, gwei(1000), "the planned bid is the priority fee");
-    assert.equal(sent.maxFeePerGas, gwei(0.2) + gwei(1000), "min(2 x base, cap) + bid");
+    assert.equal(sent.maxPriorityFeePerGas, gwei(450), "the planned bid is the priority fee");
+    assert.equal(sent.maxFeePerGas, gwei(0.2) + gwei(450), "min(2 x base, cap) + bid");
     assert.equal(sent.gasLimit, 500_000n);
     assert.equal(k.state.breaker.dailyGasWei, 400_000n * effPrice, "the revert's whole gas is charged");
-    assert.equal(k.state.breaker.dailyPriorityWei, 400_000n * gwei(1000), "and its bid is charged to the priority budget");
+    assert.equal(k.state.breaker.dailyPriorityWei, 400_000n * gwei(450), "and its bid is charged to the priority budget");
     assert.equal(k.state.breaker.consecutiveReverts, 1);
-    assert.equal(r.priorityWei, (400_000n * gwei(1000)).toString());
+    assert.equal(r.priorityWei, (400_000n * gwei(450)).toString());
   });
 
   test("maybeExecute refuses a send whose worst case does not fit today's budgets, or that carries no bid plan", async () => {
@@ -427,11 +442,10 @@ describe("the bid inside the keeper", () => {
       k.state.armed = true;
       return k;
     };
-    const best = { ...arbCall(E18, W), gasEstimated: true, fits: true, floorOk: true, netUsd: 40, profitUsd: 70, hypeUsd: 50, minProfit: 1n, profitRaw: E18, gasLimit: 500_000n, bid: { ok: true, perGasWei: gwei(1000) } };
-    // worst case 500k x 1000.2 gwei = 0.5001 HYPE > 0.5 HYPE daily gas budget
-    assert.equal((await mk({}).maybeExecute(best, gctx())).status, "SKIP_DAILY_BUDGET");
-    // the bid alone ($25) is above a $10 daily priority cap
-    assert.equal((await mk({ APEX_MAX_DAILY_GAS_HYPE: "5", APEX_MAX_DAILY_PRIORITY_SPEND_USD: "10" }).maybeExecute(best, gctx())).status, "SKIP_DAILY_BUDGET");
+    const best = { ...arbCall(E18, W), gasEstimated: true, fits: true, floorOk: true, netUsd: 40, profitUsd: 70, hypeUsd: 50, minProfit: 1n, profitRaw: E18, gasLimit: 500_000n, bid: { ok: true, perGasWei: gwei(450) } };
+    // The signed bid needs 0.225 HYPE but the daily priority budget allows 0.2 HYPE at $50.
+    assert.equal((await mk({ APEX_MAX_DAILY_PRIORITY_SPEND_USD: "10" }).maybeExecute(best, gctx())).status, "SKIP_DAILY_BUDGET");
+    assert.equal((await mk({ APEX_MAX_DAILY_GAS_HYPE: "0" }).maybeExecute(best, gctx())).status, "BREAKER_BLOCKED");
     assert.equal((await mk({ APEX_MAX_DAILY_GAS_HYPE: "5" }).maybeExecute({ ...best, bid: { ok: false, reason: "NET_AFTER_BID_AT_OR_BELOW_MIN_PROFIT" } }, gctx())).status, "SKIP_NO_BID");
   });
 });
