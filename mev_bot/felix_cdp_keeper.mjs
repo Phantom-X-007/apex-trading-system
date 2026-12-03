@@ -43,9 +43,13 @@
  *     nonces, the balance, a fresh healthy fetchPrice(), every batch trove's state (still liquidatable at that price),
  *     the eth_call + estimate, and the proceeds probe; the profit gate runs on those numbers
  *   - liquidator HYPE floor: max(APEX_FELIX_MIN_OPERATOR_HYPE, 0.15 HYPE) in exact wei: no setting lowers it below 0.15
- *   - kill switch state/paper/mev_bot/HALT (shared with the arbitrage keeper) and the kit's Breaker
- *     (felix_breaker_state.json: rolling revert gas, consecutive reverts, daily gas). The HALT file AND the persisted
- *     breaker state (re-read and validated from disk) are checked again AFTER signing, right before the broadcast
+ *   - kill switches: the kit's Breaker (felix_breaker_state.json: rolling revert gas, consecutive reverts, daily gas)
+ *     writes its OWN trips to state/paper/mev_bot/felix_HALT (delete it to resume), so a Felix revert never stops the
+ *     arbitrage keeper; state/paper/mev_bot/HALT (the arbitrage keeper's, the owner's mev_bot kill switch) and the
+ *     fleet's state/paper/GLOBAL_HALT stop it too and are only ever read. The halt files AND the persisted breaker
+ *     state (re-read and validated from disk) are checked again AFTER signing, right before the broadcast
+ *   - the all-in fee (base fee + bid) never exceeds APEX_FELIX_MAX_GAS_GWEI (default 500, the arbitrage keeper's
+ *     crash-day cap): the bid gets only the headroom under it
  *   - every mined (or reconciled) transaction is charged to the breaker exactly once by its hash, and its pending
  *     record is removed only once that charge is on disk (otherwise: HALT, record kept, charged on recovery)
  *   - durable pending lock: the signed transaction's hash, nonce, branch and troves are written atomically to
@@ -62,7 +66,7 @@
  *
  * Branches: APEX_FELIX_TROVE_MANAGERS, a JSON array of { branch, addressesRegistry, collDecimals, mcrBp, troveManager?,
  * priceFeed?, collToken? } or a comma-separated list of branch:addressesRegistry:decimals:mcrBp[:troveManager:priceFeed:
- * collToken] (the last three optional, each may be empty). Default: the HYPE, UBTC and kHYPE descriptors with NO
+ * collToken] (the last three optional, each may be empty). Default: WHYPE, UBTC, kHYPE and UETH descriptors with no
  * addresses (each is skipped, fail closed, until the owner sets the branch's verified AddressesRegistry). Every branch
  * is verified FROM its AddressesRegistry: troveManager(), borrowerOperations(), activePool(), priceFeed() and
  * collToken() must each be non-zero with code; a configured troveManager / priceFeed / collToken must equal them
@@ -71,10 +75,9 @@
  * configured decimals. Anything else keeps the branch off (*_UNVERIFIED / *_MISMATCH / COLL_DECIMALS_MISMATCH).
  *
  * Feed kinds: priceSource() answers -> "lst" (must read 0 = primary); else priceFeedDisabled() answers ->
- * "legacy_checked" (must read false); else (Felix's deployed WHYPE / UBTC MainnetPriceFeedBase feeds, whose
- * priceFeedDisabled is internal) -> "legacy_unverified_enabled": scanned and simulated in dry run (shutdownTime() == 0,
- * isTemporaryShutdown() == false and a healthy fetchPrice() still required), but NEVER sent: every live send on such a
- * branch is refused with LEGACY_FEED_ENABLED_UNVERIFIABLE, because nothing on chain proves its feed is still enabled.
+ * "legacy_checked" (must read false); else -> "legacy_unverified_enabled". WHYPE, UBTC and UETH can send only when
+ * fetchPrice() matches HyperCore's oraclePx within the configured band and the exact batch succeeds in eth_call.
+ * Other unverifiable legacy feeds remain dry-run only.
  *
  * Untrusted text is never persisted: RPC failures and reverts are recorded as allowlisted codes only (RPC_*,
  * REVERT_ERROR_STRING, REVERT_PANIC_0x.., REVERT_SELECTOR_0x........, REVERT_<an error of this ABI>), and a HALT file's
@@ -91,9 +94,9 @@ import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 import {
   CHAIN_ID, ROOT, TOKENS, MULTICALL3, makeRpc, makeFailoverRpc, rpcUrlsFromEnv, redactUrl, sanitizeLogText, createCoalescedRunner,
-  sleep, fetchHlMids, readManyMulticall, hasMulticall3, ethCall, decodeResult,
+  sleep, fetchHlMids, readManyMulticall, hasMulticall3, ethCall, decodeResult, readOperatorGas,
 } from "./hyperevm_common.mjs";
-import { Breaker, feePlan, smallBlockLimit } from "./keeper_engine.mjs";
+import { Breaker, feePlan, priorityBid, smallBlockLimit } from "./keeper_engine.mjs";
 import { assertLaunchLockIntact } from "./verify_launch_lock.mjs";
 
 export const FELIX_KIT_VERSION = 2.4;
@@ -155,7 +158,7 @@ export const FELIX_IFACE = Object.freeze({
 // reverts priceSource() and answers priceFeedDisabled() (only false is usable). A disabled feed's fetchPrice() answers
 // (lastGoodPrice, false), so the failure flag alone never proves a healthy price.
 export const FEED_KIND = Object.freeze({ LST: "lst", LEGACY_CHECKED: "legacy_checked", LEGACY_UNVERIFIED_ENABLED: "legacy_unverified_enabled" });
-// Only these feed kinds may ever be sent on; a legacy feed whose enabled state cannot be read is dry-run only
+// These feeds prove their enabled state directly. The named HyperCore branches also have an independent price gate.
 export const SEND_ELIGIBLE_FEED_KINDS = Object.freeze([FEED_KIND.LST, FEED_KIND.LEGACY_CHECKED]);
 export const LEGACY_FEED_BLOCK_REASON = "LEGACY_FEED_ENABLED_UNVERIFIABLE";
 export const PRICE_SOURCE_PRIMARY = 0n;
@@ -167,12 +170,32 @@ const ERROR_STRING = new ethers.Interface(["error Error(string)", "error Panic(u
 // Felix HyperEVM branches (research: apex/felix_cdp_liquidation_watcher.py). Addresses are left UNSET on purpose: a
 // branch is scanned only once the owner sets addresses verified on chain (APEX_FELIX_TROVE_MANAGERS). Every branch's
 // payout token is resolved on chain (collToken null here): Liquity V2 collateral is 18-decimal, so the UBTC branch pays
-// the 18-decimal feUBTC wrapper, and all three descriptors say 18.
+// the 18-decimal feUBTC wrapper. The registry and ActivePool must agree on the actual payout token.
 export const DEFAULT_FELIX_BRANCHES = Object.freeze([
-  Object.freeze({ branch: "HYPE", addressesRegistry: "", troveManager: "", priceFeed: "", collDecimals: 18, mcrBp: 12_000, collToken: null }),
-  Object.freeze({ branch: "UBTC", addressesRegistry: "", troveManager: "", priceFeed: "", collDecimals: 18, mcrBp: 11_000, collToken: null }),
-  Object.freeze({ branch: "kHYPE", addressesRegistry: "", troveManager: "", priceFeed: "", collDecimals: 18, mcrBp: 12_000, collToken: null }),
+  Object.freeze({ branch: "WHYPE", addressesRegistry: "", troveManager: "", priceFeed: "", collDecimals: 18, mcrBp: 12_000, collToken: null, collCompCap: 200 }),
+  Object.freeze({ branch: "UBTC", addressesRegistry: "", troveManager: "", priceFeed: "", collDecimals: 18, mcrBp: 11_000, collToken: null, collCompCap: 2 }),
+  Object.freeze({ branch: "kHYPE", addressesRegistry: "", troveManager: "", priceFeed: "", collDecimals: 18, mcrBp: 12_000, collToken: null, collCompCap: 200 }),
+  Object.freeze({ branch: "UETH", addressesRegistry: "", troveManager: "", priceFeed: "", collDecimals: 18, mcrBp: 11_000, collToken: null, collCompCap: 2 }),
 ]);
+
+const CORE_ORACLE = "0x0000000000000000000000000000000000000807";
+// HyperCore perp asset index and szDecimals. oraclePx uses 6 - szDecimals decimal places.
+const CORE_ASSETS = new Map([["WHYPE", [159, 2]], ["HYPE", [159, 2]], ["UBTC", [0, 5]], ["UETH", [1, 4]]]);
+
+export async function checkCoreOracle(rpc, branch, priceE18, bandBp) {
+  const asset = CORE_ASSETS.get(branch.toUpperCase());
+  if (!asset || !(priceE18 > 0n)) return false;
+  const [id, szDecimals] = asset;
+  try {
+    const data = await rpc.call("eth_call", [{ to: CORE_ORACLE, data: ethers.toBeHex(id, 32) }, "latest"]);
+    if (typeof data !== "string" || !/^0x0{48}[0-9a-f]{16}$/i.test(data)) return false;
+    const oracle = BigInt(data) * 10n ** BigInt(12 + szDecimals);
+    const deviation = maxBig(oracle, priceE18) - minBig(oracle, priceE18);
+    return oracle > 0n && deviation * BP <= oracle * BigInt(bandBp);
+  } catch {
+    return false;
+  }
+}
 
 // -------------------------------------------------------------------------------------------------------------
 // Untrusted text: allowlisted codes only
@@ -295,7 +318,12 @@ function validateBranch(row, i) {
   const priceFeed = branchAddress(row?.priceFeed, "priceFeed", branch);
   // an EXPECTED payout token only when configured: the payout token itself is always resolved on chain (verifyBranch)
   const collToken = branchAddress(row?.collToken, "collToken", branch) || null;
-  return { branch, addressesRegistry, troveManager, priceFeed, collDecimals, mcrBp, collToken };
+  const rawCap = row?.collCompCap;
+  const collCompCap = rawCap === undefined ? undefined : Number(rawCap);
+  if (rawCap !== undefined && !(Number.isFinite(collCompCap) && collCompCap > 0 && collCompCap <= 1e12)) {
+    throw ownError(`config APEX_FELIX_TROVE_MANAGERS: invalid collCompCap for branch ${branch}`);
+  }
+  return { branch, addressesRegistry, troveManager, priceFeed, collDecimals, mcrBp, collToken, ...(collCompCap === undefined ? {} : { collCompCap }) };
 }
 
 /**
@@ -319,7 +347,7 @@ export function parseFelixBranches(raw) {
     if (!Array.isArray(j)) throw ownError("config APEX_FELIX_TROVE_MANAGERS JSON must be an array");
     rows = j.map((o) => ({
       branch: o?.branch, addressesRegistry: o?.addressesRegistry, troveManager: o?.troveManager, priceFeed: o?.priceFeed,
-      collDecimals: o?.collDecimals ?? o?.decimals, mcrBp: o?.mcrBp, collToken: o?.collToken,
+      collDecimals: o?.collDecimals ?? o?.decimals, mcrBp: o?.mcrBp, collToken: o?.collToken, collCompCap: o?.collCompCap,
     }));
   } else {
     rows = s.split(",").map((x) => x.trim()).filter(Boolean).map((d, i) => {
@@ -375,16 +403,19 @@ export function loadFelixConfig(env = process.env) {
     // Felix ETH_GAS_COMPENSATION = 0 (felix-contracts Constants.sol): no gas compensation is counted unless set
     gasCompWei: wei("APEX_FELIX_GAS_COMP_WEI", "0"),
     collCompBp: num("APEX_FELIX_COLL_COMP_BP", 50, { min: 0, max: 1000, integer: true }),   // 0.5 % of the collateral
-    collCompCapUnits: num("APEX_FELIX_COLL_COMP_CAP", 2, { min: 0.000001, max: 1e12 }),    // whole collateral units
+    collCompCapUnits: env.APEX_FELIX_COLL_COMP_CAP ? num("APEX_FELIX_COLL_COMP_CAP", 2, { min: 0.000001, max: 1e12 }) : null,
+    coreOracleBandBp: num("APEX_FELIX_CORE_ORACLE_BAND_BP", 500, { min: 0, max: 2500, integer: true }),
     maxTxGas: num("APEX_FELIX_MAX_TX_GAS", FELIX_SMALL_BLOCK_GAS_CAP, { min: 200_000, max: FELIX_SMALL_BLOCK_GAS_CAP, integer: true }),
     batchBaseGas: num("APEX_FELIX_BATCH_BASE_GAS", 150_000, { min: 21_000, max: 2_000_000, integer: true }),
     perTroveGas: num("APEX_FELIX_PER_TROVE_GAS", 320_000, { min: 10_000, max: 2_000_000, integer: true }),
     maxBatch: num("APEX_FELIX_MAX_BATCH", 7, { min: 1, max: 50, integer: true }),
     gasBufferBp: num("APEX_FELIX_GAS_BUFFER_BP", 12_000, { min: 10_000, max: 20_000, integer: true }),
     priorityGwei: num("APEX_FELIX_PRIORITY_GWEI", 0.01, { min: 0, max: 100_000 }),
-    maxGasGwei: num("APEX_FELIX_MAX_GAS_GWEI", 2, { min: 0.000001, max: 1000 }),
+    maxPriorityGwei: num("APEX_FELIX_MAX_PRIORITY_GWEI", 500, { min: 0, max: 100_000 }),
+    // the all-in cap (base fee + bid), aligned with keeper_engine's crash-day APEX_MAX_GAS_GWEI
+    maxGasGwei: num("APEX_FELIX_MAX_GAS_GWEI", 500, { min: 0.000001, max: 1000 }),
     maxConsecutiveReverts: num("APEX_FELIX_MAX_CONSECUTIVE_REVERTS", 3, { min: 1, max: 100, integer: true }),
-    maxRollingRevertGasUsd: num("APEX_FELIX_MAX_ROLLING_REVERT_GAS_USD", 5, { min: 0, max: 100_000 }),
+    maxRollingRevertGasUsd: num("APEX_FELIX_MAX_ROLLING_REVERT_GAS_USD", 25, { min: 0, max: 100_000 }),
     revertWindowS: num("APEX_FELIX_REVERT_WINDOW_S", 3600, { min: 60, max: 7 * 86_400 }),
     revertCooldownS: num("APEX_FELIX_REVERT_COOLDOWN_S", 60, { min: 0, max: 86_400 }),
     maxDailyGasHype: num("APEX_FELIX_MAX_DAILY_GAS_HYPE", 0.5, { min: 0, max: 1_000_000 }),
@@ -704,6 +735,8 @@ function planView(p) {
 // -------------------------------------------------------------------------------------------------------------
 export function createFelixKeeper({
   rpc, config, signer = null, provider = null, mids = async () => ({}), stateDir = path.join(ROOT, "state", "paper", "mev_bot"),
+  // this keeper's own trip file; the shared stateDir/HALT and the fleet GLOBAL_HALT are read-only inputs
+  haltFile = path.join(stateDir, "felix_HALT"), globalHaltFile = path.join(ROOT, "state", "paper", "GLOBAL_HALT"),
   now = () => Date.now(), log = console.log, sleepFn = sleep, receiptPollMs = 500,
 }) {
   const say = (m) => {
@@ -718,7 +751,7 @@ export function createFelixKeeper({
       ...b, ok: false, reason: b.addressesRegistry ? "not verified yet" : "UNSET: set APEX_FELIX_TROVE_MANAGERS (the branch AddressesRegistry, verified on chain)",
       unset: !b.addressesRegistry, checkedAt: 0, troveIds: [], idsAt: 0, count: null, troves: new Map(), lastFullAt: 0,
       // what the owner configured (EXPECTED values); the live addresses come from the AddressesRegistry
-      cfg: { troveManager: b.troveManager || null, priceFeed: b.priceFeed || null, collToken: b.collToken || null },
+      cfg: { troveManager: b.troveManager || null, priceFeed: b.priceFeed || null, collToken: b.collToken || null, collCompCap: b.unset ? undefined : b.collCompCap },
       troveManager: "", priceFeed: "", borrowerOperations: null, activePool: null, feedKind: null, sendEligible: false,
       priceE18: null, priceSource: null, lastScan: null,
     })),
@@ -728,7 +761,9 @@ export function createFelixKeeper({
     breaker: new Breaker({
       maxConsecutiveReverts: config.maxConsecutiveReverts,
       maxDailyGasWei: hypeToWei(config.maxDailyGasHype),
-      haltFile: path.join(stateDir, "HALT"),
+      haltFile,
+      globalHaltFile,
+      readOnlyHaltFiles: [path.join(stateDir, "HALT")],
       stateFile: path.join(stateDir, "felix_breaker_state.json"),
       now,
       maxRollingRevertGasUsd: config.maxRollingRevertGasUsd,
@@ -897,7 +932,7 @@ export function createFelixKeeper({
    *   - TroveManager.getTroveIdsCount(); ActivePool.collToken() equal to the registry's collToken() (the payout token);
    *     its decimals() an integer in [1, 18] equal to the configured decimals
    *   - the feed kind: priceSource() answers -> "lst", else priceFeedDisabled() answers -> "legacy_checked", else
-   *     "legacy_unverified_enabled" (dry run only: never sent)
+   *     "legacy_unverified_enabled" (a supported branch needs the independent HyperCore check before sending)
    *   - a usable branch head (pickBranchHead: not shut down, not temporarily shut down, feed enabled where provable,
    *     healthy price)
    */
@@ -955,7 +990,7 @@ export function createFelixKeeper({
       if (!head.ok) throw fail(head.reason);
       Object.assign(b, {
         ok: true, reason: null, ...resolved, activePool: got.activePool, payoutToken: got.collToken, payoutDecimals,
-        sendEligible: SEND_ELIGIBLE_FEED_KINDS.includes(feedKind),
+        sendEligible: SEND_ELIGIBLE_FEED_KINDS.includes(feedKind) || CORE_ASSETS.has(b.branch.toUpperCase()),
       });
     } catch (err) {
       Object.assign(b, {
@@ -1007,7 +1042,7 @@ export function createFelixKeeper({
     const data = FELIX_IFACE.troveManager.encodeFunctionData("batchLiquidateTroves", [plan.troveIds]);
     const tx = { from: state.from, to: plan.troveManager, data };
     try {
-      await via.call("eth_call", [tx, "latest"]);
+      if (await via.call("eth_call", [tx, "latest"]) !== "0x") return { ok: false, reason: "SIM_RESULT_INVALID" };
     } catch (err) {
       return { ok: false, reason: `SIM_REVERT: ${felixRevertReason(err)}` };
     }
@@ -1032,12 +1067,44 @@ export function createFelixKeeper({
     return decodeProceedsProbe(probe, res, { collToken: branch.payoutToken, priceE18, hypeUsdE18 });
   }
 
+  // the keeper-side collateral cap: the branch's own JSON collCompCap, else APEX_FELIX_COLL_COMP_CAP, else the default
+  const branchCap = (b) => collCompCapRaw(b.cfg?.collCompCap ?? config.collCompCapUnits ??
+    DEFAULT_FELIX_BRANCHES.find(({ branch }) => branch.toUpperCase() === b.branch.toUpperCase())?.collCompCap ??
+    (b.branch.toUpperCase() === "HYPE" ? 200 : 2), b.payoutDecimals);
+
+  /** The bid on a verified gross and its fee plan, or null (no viable bid). Base fee + bid never exceed
+   * APEX_FELIX_MAX_GAS_GWEI: the bid gets only the headroom under the cap, and none below the APEX_FELIX_PRIORITY_GWEI floor. */
+  function rewardFees(gctx, grossUsdE18, hypeUsdE18, gasLimit) {
+    if (!hypeUsdE18 || !gctx.fees.ok) return null;
+    const capWei = gweiToWei(config.maxGasGwei);
+    const floorWei = gweiToWei(config.priorityGwei);
+    if (gctx.baseFeeWei > capWei || capWei - gctx.baseFeeWei < floorWei) return null;
+    const headroomWei = capWei - gctx.baseFeeWei;
+    const priorityCapWei = gweiToWei(config.maxPriorityGwei ?? 500);
+    const base = gctx.fees.baseAllowanceWei;
+    const bid = priorityBid({
+      netProfitWei: grossUsdE18 * E18 / hypeUsdE18 - gasLimit * base, gasLimit,
+      bidShare: grossUsdE18 >= 50n * E18 ? 0.7 : 0.3,
+      floorWei, maxPerGasWei: headroomWei < priorityCapWei ? headroomWei : priorityCapWei,
+      maxSpendWei: state.breaker.left().gasWei - gasLimit * base, minProfitWei: ceilDiv(minProfitUsdE18 * E18, hypeUsdE18),
+    });
+    if (!bid.ok) return null;
+    const fees = feePlan({ baseFeeWei: gctx.baseFeeWei, maxGasWei: capWei, priorityWei: bid.perGasWei });
+    if (!fees.ok) return null;
+    if (fees.maxFeePerGas > capWei) fees.maxFeePerGas = capWei;
+    return fees;
+  }
+
   /**
    * Simulate a plan; an estimate above the gas cap shrinks the batch (proportionally, at least one trove fewer) and
    * re-simulates, up to SHRINK_ATTEMPTS times. Then the proceeds probe and the final profit gate at gas limit =
    * estimate x buffer (capped) and the worst-case maxFeePerGas, on gross = min(planned, probed).
    */
   async function simulateAndCost(plan, candidates, gctx, hypeUsdE18, branch) {
+    if (state.armed && CORE_ASSETS.has(branch.branch.toUpperCase()) &&
+        !await checkCoreOracle(rpc, branch.branch, branch.priceE18, config.coreOracleBandBp)) {
+      return { ok: false, plan, reason: "CORE_ORACLE_UNVERIFIED" };
+    }
     let p = plan;
     for (let attempt = 0; attempt <= SHRINK_ATTEMPTS; attempt++) {
       const sim = await simulatePlan(p);
@@ -1056,9 +1123,11 @@ export function createFelixKeeper({
       const verifiedGross = minBig(p.grossUsdE18, proceeds.proceedsUsdE18);
       const buffered = (sim.estGas * BigInt(config.gasBufferBp) + BP - 1n) / BP;
       const gasLimit = buffered < BigInt(gctx.gasCap) ? buffered : BigInt(gctx.gasCap);
+      const fees = rewardFees(gctx, verifiedGross, hypeUsdE18, gasLimit);
       const final = felixProfitCheck({
-        grossUsdE18: verifiedGross, gasUnits: gasLimit, gasPriceWei: gctx.fees.maxFeePerGas, hypeUsdE18, minProfitUsdE18, smallBlockCap: gctx.gasCap,
+        grossUsdE18: verifiedGross, gasUnits: gasLimit, gasPriceWei: (fees ?? gctx.fees).maxFeePerGas, hypeUsdE18, minProfitUsdE18, smallBlockCap: gctx.gasCap,
       });
+      if (!fees && final.ok) return { ok: false, plan: p, sim, proceeds, reason: "NO_VIABLE_PRIORITY_BID" };
       return { ok: final.ok, plan: p, sim, proceeds, final, gasLimit, branch, reason: final.ok ? null : `${final.reason}_AFTER_PROBE` };
     }
     return { ok: false, plan: p, reason: "SHRINK_EXHAUSTED" };
@@ -1091,7 +1160,7 @@ export function createFelixKeeper({
   // ---- send (armed only) --------------------------------------------------------------------------------------
   async function maybeSend(best, hypeUsd, hypeUsdE18) {
     if (!state.armed) return { status: "DRY_RUN_NOT_ARMED" };
-    if (!best?.branch?.sendEligible || !SEND_ELIGIBLE_FEED_KINDS.includes(best.branch.feedKind)) {
+    if (!best?.branch?.sendEligible) {
       return { status: `SKIP_${LEGACY_FEED_BLOCK_REASON}`, reason: LEGACY_FEED_BLOCK_REASON, branch: best?.plan?.branch ?? null };
     }
     if (!bcast) return { status: "SKIP_NO_BROADCAST_ENDPOINT" };
@@ -1142,12 +1211,14 @@ export function createFelixKeeper({
       if (!fresh.fees.ok) return { status: "SKIP_GAS_CAP" };
       const px = pickBranchHead(branch.feedKind, head);
       if (!px.ok) return { status: `SKIP_${px.reason}`, reason: `${px.reason} on the broadcast endpoint` };
-      if (!px.sendEligible) return { status: `SKIP_${LEGACY_FEED_BLOCK_REASON}`, reason: LEGACY_FEED_BLOCK_REASON };
+      if (CORE_ASSETS.has(branch.branch.toUpperCase())) {
+        if (!await checkCoreOracle(bcast, branch.branch, px.priceE18, config.coreOracleBandBp)) return { status: "SKIP_CORE_ORACLE_UNVERIFIED" };
+      } else if (!px.sendEligible) return { status: `SKIP_${LEGACY_FEED_BLOCK_REASON}`, reason: LEGACY_FEED_BLOCK_REASON };
       // every batch trove must still be liquidatable at the fresh price, read on the broadcast endpoint
       const reads = await readManyMulticall(bcast, encodeTroveReadCalls(plan.troveManager, plan.troveIds, px.priceE18), { chunkSize: config.multicallChunk });
       const ctx = {
         priceE18: px.priceE18, hypeUsdE18, minDebtWei, gasCompWei: config.gasCompWei, collCompBp: config.collCompBp,
-        collCompCapRaw: collCompCapRaw(config.collCompCapUnits, branch.payoutDecimals), atRiskMarginBp: config.atRiskMarginBp,
+        collCompCapRaw: branchCap(branch), atRiskMarginBp: config.atRiskMarginBp,
       };
       const now0 = decodeTroveReads(plan.troveIds, reads).map((r) => evaluateTroveCandidate(r, branch, ctx));
       const gone = now0.filter((e) => !e.liquidatable);
@@ -1161,13 +1232,15 @@ export function createFelixKeeper({
       const verifiedGross = minBig(plannedFresh, proceeds.proceedsUsdE18);
       const buffered = (resim.estGas * BigInt(config.gasBufferBp) + BP - 1n) / BP;
       const gasLimit = buffered < BigInt(fresh.gasCap) ? buffered : BigInt(fresh.gasCap);
-      const fees = fresh.fees;
+      const fees = rewardFees(fresh, verifiedGross, hypeUsdE18, gasLimit);
+      const final = felixProfitCheck({ grossUsdE18: verifiedGross, gasUnits: gasLimit,
+        gasPriceWei: (fees ?? fresh.fees).maxFeePerGas, hypeUsdE18, minProfitUsdE18, smallBlockCap: fresh.gasCap });
+      if (!final.ok) return { status: `SKIP_${final.reason}`, netUsd: e18ToUsd(final.netUsdE18), probedUsd: e18ToUsd(proceeds.proceedsUsdE18) };
+      if (!fees) return { status: "SKIP_NO_VIABLE_PRIORITY_BID" };
       const worstGasWei = gasLimit * fees.maxFeePerGas;
       if (balanceWei - worstGasWei < floorWei) {
         return { status: "SKIP_OPERATOR_HYPE_LOW", balanceHype: ethers.formatEther(balanceWei), worstGasHype: ethers.formatEther(worstGasWei) };
       }
-      const final = felixProfitCheck({ grossUsdE18: verifiedGross, gasUnits: gasLimit, gasPriceWei: fees.maxFeePerGas, hypeUsdE18, minProfitUsdE18, smallBlockCap: fresh.gasCap });
-      if (!final.ok) return { status: `SKIP_${final.reason}`, netUsd: e18ToUsd(final.netUsdE18), probedUsd: e18ToUsd(proceeds.proceedsUsdE18) };
       const room = state.breaker.room({ gasWei: worstGasWei, priorityWei: gasLimit * fees.maxPriorityFeePerGas });
       if (!room.ok) return { status: "SKIP_DAILY_BUDGET", reason: room.reason };
       const gateNow = state.breaker.canBroadcast();
@@ -1295,7 +1368,10 @@ export function createFelixKeeper({
     }
     // unverified (set) branches are re-checked at most once a minute; unset ones never
     await Promise.all(state.branches.filter((b) => !b.ok && !b.unset && now() - b.checkedAt >= BRANCH_RECHECK_MS).map((b) => verifyBranch(b)));
-    const gctx = await gasContext();
+    const [gctx, balance] = await Promise.all([
+      gasContext(), readOperatorGas(bcast || rpc, state.from === VIRTUAL_LIQUIDATOR ? null : state.from, now),
+    ]);
+    state.operatorGas = balance;
     const live = state.branches.filter((b) => b.ok);
 
     // round A: price + trove count of every verified branch, one Multicall3 pass
@@ -1352,7 +1428,7 @@ export function createFelixKeeper({
       offset += ids.length * TROVE_READS_PER_TROVE;
       const ctx = {
         priceE18: b.priceE18, hypeUsdE18, minDebtWei, gasCompWei: config.gasCompWei, collCompBp: config.collCompBp,
-        collCompCapRaw: collCompCapRaw(config.collCompCapUnits, b.payoutDecimals), atRiskMarginBp: config.atRiskMarginBp,
+        collCompCapRaw: branchCap(b), atRiskMarginBp: config.atRiskMarginBp,
       };
       const evals = rows.map((r) => evaluateTroveCandidate(r, b, ctx));
       for (const e of evals) b.troves.set(String(e.troveId), { atRisk: Boolean(e.atRisk), liquidatable: e.liquidatable, reason: e.reason, icrBp: e.icrBp ?? null, zombie: e.zombie });
@@ -1390,7 +1466,7 @@ export function createFelixKeeper({
         probedUsd: e18ToUsd(r.proceeds?.proceedsUsdE18), netUsd: e18ToUsd(r.final?.netUsdE18),
       });
       if (r.ok && state.armed && !x.b.sendEligible) {
-        // armed: a legacy feed whose enabled state cannot be read is never sent on; the next plan may still be
+        // Try the next plan when this feed has neither an enabled-state proof nor a supported independent anchor.
         if (!blocked) blocked = r;
         tried[tried.length - 1].sendBlocked = LEGACY_FEED_BLOCK_REASON;
         continue;
@@ -1462,6 +1538,7 @@ export function createFelixKeeper({
   function writeStatus(ev) {
     const st = {
       asOfUtc: ev.asOfUtc, mode: ev.mode, kitVersion: FELIX_KIT_VERSION, armed: state.armed, liquidator: state.from, liveBroadcast: ev.liveBroadcast,
+      ...state.operatorGas, gasAsset: "HYPE", gasFloorWei: floorWei.toString(),
       lastBlock: ev.blockNumber, latencyMs: ev.latencyMs, scans: state.scans, breaker: ev.breaker, breakerDetail: state.breaker.snapshot(),
       branches: state.branches.map((b) => ({
         branch: b.branch, addressesRegistry: b.addressesRegistry || null, troveManager: b.troveManager || null, priceFeed: b.priceFeed || null,

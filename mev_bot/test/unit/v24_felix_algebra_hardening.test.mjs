@@ -685,6 +685,10 @@ function felixChain({
       }
       case "eth_call": {
         const tx = params[0];
+        if (tx.to === "0x0000000000000000000000000000000000000807") {
+          const shift = { 0: 17n, 1: 16n, 159: 14n }[BigInt(tx.data)];
+          return word(live("corePrice", price) / 10n ** shift);
+        }
         if (multicall && lc(tx.to) === lc(MULTICALL3)) {
           stats.aggregate3 = (stats.aggregate3 || 0) + 1;
           const [calls] = mcI.decodeFunctionData("aggregate3", tx.data);
@@ -772,34 +776,35 @@ function stubSigner(stats = {}, { onSign = null } = {}) {
   };
 }
 
-function mkFelix({ rpc, env = {}, signer = null, provider = null, mids = { HYPE: 40 }, now = () => Date.now(), sleepFn = undefined, dir = tmp("felix"), logs = [] } = {}) {
+function mkFelix({ rpc, env = {}, signer = null, provider = null, mids = { HYPE: 40 }, now = () => Date.now(), sleepFn = undefined, dir = tmp("felix"), logs = [], globalHaltFile } = {}) {
   const config = loadFelixConfig(felixEnv(env));
-  const k = createFelixKeeper({ rpc, config, signer, provider, mids: async () => mids, stateDir: dir, now, log: (m) => logs.push(m), sleepFn, receiptPollMs: 500 });
+  const k = createFelixKeeper({ rpc, config, signer, provider, mids: async () => mids, stateDir: dir, globalHaltFile, now, log: (m) => logs.push(m), sleepFn, receiptPollMs: 500 });
   return { k, config, dir, logs };
 }
 
 /** An armed keeper on `rpc` with a stub provider over `bcastRpc` (default: the same chain). */
-async function armed({ rpc = felixChain(), bcastRpc = null, env = {}, prov = {}, sign = {}, signHook = null, dir = tmp("armed"), now, sleepFn } = {}) {
+async function armed({ rpc = felixChain(), bcastRpc = null, env = {}, prov = {}, sign = {}, signHook = null, dir = tmp("armed"), now, sleepFn, globalHaltFile } = {}) {
   const pstats = sign;
   const provider = stubProvider(bcastRpc || rpc, { stats: pstats, ...prov });
   const signer = stubSigner(pstats, { onSign: signHook });
-  const { k, logs } = mkFelix({ rpc, env: { APEX_FELIX_LIVE_ARMED: "1", ...env }, signer, provider, dir, now, sleepFn });
+  const { k, logs } = mkFelix({ rpc, env: { APEX_FELIX_LIVE_ARMED: "1", ...env }, signer, provider, dir, now, sleepFn, globalHaltFile });
   const info = await k.init();
   return { k, info, provider, signer, pstats, dir, logs };
 }
 
 describe("Felix CDP keeper: config and address book", () => {
-  test("defaults: disarmed, HYPE / UBTC / kHYPE descriptors with NO addresses (each skipped), small-block cap 2.5M, ETH_GAS_COMPENSATION 0", () => {
+  test("defaults: disarmed, WHYPE / UBTC / kHYPE / UETH descriptors with NO addresses (each skipped), small-block cap 2.5M, ETH_GAS_COMPENSATION 0", () => {
     const c = loadFelixConfig({});
     assert.equal(c.liveArmed, false);
-    assert.deepEqual(c.branches.map((b) => b.branch), ["HYPE", "UBTC", "kHYPE"]);
+    assert.deepEqual(c.branches.map((b) => b.branch), ["WHYPE", "UBTC", "kHYPE", "UETH"]);
     assert.ok(c.branches.every((b) => b.troveManager === "" && b.priceFeed === ""), "no unverified address ships");
-    assert.deepEqual(DEFAULT_FELIX_BRANCHES.map((b) => b.mcrBp), [12_000, 11_000, 12_000]);
-    assert.deepEqual(DEFAULT_FELIX_BRANCHES.map((b) => [b.collDecimals, b.collToken]), [[18, null], [18, null], [18, null]], "UBTC pays 18-decimal feUBTC");
+    assert.deepEqual(DEFAULT_FELIX_BRANCHES.map((b) => b.mcrBp), [12_000, 11_000, 12_000, 11_000]);
+    assert.deepEqual(DEFAULT_FELIX_BRANCHES.map((b) => [b.collDecimals, b.collToken]), [[18, null], [18, null], [18, null], [18, null]], "UBTC pays 18-decimal feUBTC");
     assert.equal(c.maxTxGas, 2_500_000);
     assert.equal(FELIX_SMALL_BLOCK_GAS_CAP, 2_500_000);
     assert.equal(c.collCompBp, 50, "0.5 % of the collateral");
-    assert.equal(c.maxRollingRevertGasUsd, 5);
+    assert.equal(c.maxRollingRevertGasUsd, 25);
+    assert.equal(c.maxGasGwei, 500, "the arbitrage keeper's crash-day all-in cap");
     assert.throws(() => loadFelixConfig({ APEX_FELIX_MAX_TX_GAS: "2500001" }), /APEX_FELIX_MAX_TX_GAS/, "the cap cannot be raised");
     assert.equal(loadFelixConfig({ APEX_FELIX_LIVE_ARMED: "true" }).liveArmed, false, "only the exact 1 arms");
   });
@@ -954,7 +959,7 @@ describe("Felix CDP keeper: dry run, simulation and the proceeds probe", () => {
     assert.deepEqual(ev.opportunity.troveIds, ["11", "13"]);
     assert.equal(ev.opportunity.zombies, 1);
     assert.equal(ev.opportunity.probedUsd, 26, "0.65 WHYPE paid to the liquidator x $40");
-    assert.ok(ev.opportunity.netUsdAfterProbe > 25.9 && ev.opportunity.netUsdAfterProbe < 26, js(ev.opportunity));
+    assert.ok(ev.opportunity.netUsdAfterProbe > 18.19 && ev.opportunity.netUsdAfterProbe < 18.20, js(ev.opportunity));
     assert.ok(Number(ev.opportunity.gasLimit) <= FELIX_SMALL_BLOCK_GAS_CAP);
     assert.equal(ev.branches[0].zombies, 2);
     assert.equal(ev.branches[0].zombiesLiquidatable, 1);
@@ -979,7 +984,7 @@ describe("Felix CDP keeper: dry run, simulation and the proceeds probe", () => {
     assert.ok(info.branches.every((b) => !b.ok && /UNSET/.test(b.reason)));
     const ev = await k.scanOnce();
     assert.equal(ev.opportunity, null);
-    assert.equal(ev.skippedBranches.length, 3);
+    assert.equal(ev.skippedBranches.length, 4);
     assert.equal(stats.liquidationSims, undefined);
     const noCode = mkFelix({ rpc: felixChain({ extra: { eth_getCode: () => "0x" } }) }).k;
     await noCode.init();
@@ -1028,7 +1033,7 @@ describe("review fix 2: big blocks and the HYPE floor cannot be bypassed", () =>
     a.provider.st.bigBlocks = true;
     const e3 = await a.k.scanOnce();
     assert.equal(e3.executionResult.status, "HALT_BIG_BLOCKS");
-    assert.ok(fs.existsSync(path.join(a.dir, "HALT")));
+    assert.ok(fs.existsSync(path.join(a.dir, "felix_HALT")));
     assert.equal(a.pstats.signs, undefined, "nothing was ever signed");
   });
 
@@ -1040,7 +1045,7 @@ describe("review fix 2: big blocks and the HYPE floor cannot be bypassed", () =>
     assert.equal(a.k.floorWei, FELIX_MIN_OPERATOR_FLOOR_WEI);
     const ev = await a.k.scanOnce();
     assert.equal(ev.executionResult.status, "HALT_OPERATOR_HYPE_FLOOR", "APEX_FELIX_MIN_OPERATOR_HYPE=0 did not lower the floor");
-    assert.ok(fs.existsSync(path.join(a.dir, "HALT")));
+    assert.ok(fs.existsSync(path.join(a.dir, "felix_HALT")));
     assert.equal(a.pstats.signs, undefined);
   });
 });
@@ -1063,7 +1068,7 @@ describe("review fix 3: HALT and the persisted breaker state are re-checked afte
     const ev = await a.k.scanOnce();
     assert.equal(ev.executionResult.status, "BREAKER_BLOCKED_AFTER_SIGN");
     assert.match(ev.executionResult.reason, /BREAKER_STATE_CORRUPT/);
-    assert.ok(fs.existsSync(path.join(dir, "HALT")));
+    assert.ok(fs.existsSync(path.join(dir, "felix_HALT")));
     assert.equal(a.pstats.broadcasts, undefined);
   });
 
@@ -1098,13 +1103,13 @@ describe("review fix 4: durable pending lock, AMBIGUOUS_SEND never downgraded", 
     const a = await armed({ dir, prov: { sendErr: new Error("connection reset"), seen: null, receipt: () => null } });
     const ev = await a.k.scanOnce();
     assert.equal(ev.executionResult.status, "AMBIGUOUS_SEND");
-    assert.ok(fs.existsSync(path.join(dir, "HALT")));
+    assert.ok(fs.existsSync(path.join(dir, "felix_HALT")));
     const rec = JSON.parse(fs.readFileSync(path.join(dir, "felix_pending_tx.json"), "utf-8"));
     assert.equal(rec.schema, PENDING_TX_SCHEMA);
     assert.equal(rec.hash, ethers.Transaction.from(a.pstats.signed).hash, "the record was written before the broadcast");
     assert.equal(rec.nonce, 7);
     assert.deepEqual(rec.troveIds, ["11", "13"]);
-    fs.rmSync(path.join(dir, "HALT"));                                // the owner deletes HALT: still locked
+    fs.rmSync(path.join(dir, "felix_HALT"));                                // the owner deletes felix_HALT: still locked
     const e2 = await a.k.scanOnce();
     assert.equal(e2.executionResult.status, "SKIP_PENDING_TX_UNRECONCILED");
     assert.match(e2.pendingTx.reason, /PENDING_TX_UNRECONCILED/);
@@ -1135,7 +1140,7 @@ describe("review fix 4: durable pending lock, AMBIGUOUS_SEND never downgraded", 
     const ev = await a.k.scanOnce();
     assert.equal(ev.executionResult.status, "TX_TIMEOUT");
     assert.ok(fs.existsSync(path.join(a.dir, "felix_pending_tx.json")));
-    assert.ok(fs.existsSync(path.join(a.dir, "HALT")));
+    assert.ok(fs.existsSync(path.join(a.dir, "felix_HALT")));
     const gasBefore = a.k.state.breaker.dailyGasWei;
     a.provider.st.receipt = okReceipt;
     const e2 = await a.k.scanOnce();
@@ -1187,7 +1192,7 @@ describe("review fix 4: durable pending lock, AMBIGUOUS_SEND never downgraded", 
     assert.equal((await r.k.scanOnce()).executionResult.status, "TX_REVERTED_ONCHAIN");
     assert.equal(r.k.state.breaker.tripped, null, "$0.004 is inside the $0.006 budget");
     assert.equal((await r.k.scanOnce()).executionResult.status, "TX_REVERTED_ONCHAIN");
-    assert.match(fs.readFileSync(path.join(r.dir, "HALT"), "utf-8"), /revert gas/);
+    assert.match(fs.readFileSync(path.join(r.dir, "felix_HALT"), "utf-8"), /revert gas/);
     assert.equal((await r.k.scanOnce()).executionResult.status, "BREAKER_BLOCKED");
     assert.equal(r.pstats.signs, 2);
     const c = await armed({ env: { APEX_FELIX_MAX_ROLLING_REVERT_GAS_USD: "100", APEX_FELIX_MAX_CONSECUTIVE_REVERTS: "2" }, prov: { receipt: reverted } });
@@ -1195,7 +1200,7 @@ describe("review fix 4: durable pending lock, AMBIGUOUS_SEND never downgraded", 
     await c.k.scanOnce();
     const cooled = await c.k.scanOnce();
     assert.match(cooled.executionResult.reason, /REVERT_COOLDOWN/);
-    assert.ok(!fs.existsSync(path.join(c.dir, "HALT")));
+    assert.ok(!fs.existsSync(path.join(c.dir, "felix_HALT")));
     const n = await armed({ prov: { pending: 8, latest: 7 } });
     assert.equal((await n.k.scanOnce()).executionResult.status, "SKIP_PENDING_NONCE");
     assert.match(n.k.state.breaker.tripped, /pending transaction/);
@@ -1420,7 +1425,7 @@ describe("verify fix 1: POSITIVE proofs that the branch and its oracle are live 
     };
     assert.deepEqual(await kindOf("lst"), [true, FEED_KIND.LST, true]);
     assert.deepEqual(await kindOf("legacy_checked"), [true, FEED_KIND.LEGACY_CHECKED, true]);
-    assert.deepEqual(await kindOf("legacy_unverified"), [true, FEED_KIND.LEGACY_UNVERIFIED_ENABLED, false], "verifies cleanly, dry run only");
+    assert.deepEqual(await kindOf("legacy_unverified"), [true, FEED_KIND.LEGACY_UNVERIFIED_ENABLED, true], "HYPE can use the independent anchor");
     const reason = async (opts) => {
       const { k } = mkFelix({ rpc: felixChain(opts) });
       await k.init();
@@ -1487,7 +1492,7 @@ describe("verify fix 2: only a valid mined receipt for the exact hash resolves a
       const ev = await a.k.scanOnce();
       assert.equal(ev.executionResult.status, "TX_TIMEOUT", js(ev.executionResult));
       assert.ok(fs.existsSync(path.join(a.dir, "felix_pending_tx.json")), "the record is kept");
-      assert.ok(fs.existsSync(path.join(a.dir, "HALT")));
+      assert.ok(fs.existsSync(path.join(a.dir, "felix_HALT")));
       assert.equal(a.k.state.breaker.dailyGasWei, 0n, "no gas recorded from a non-receipt");
     }
   });
@@ -1681,7 +1686,7 @@ describe("verify fix 2b: a mined transaction is charged exactly once, durably, b
     const ev = await a.k.scanOnce();
     assert.equal(ev.executionResult.status, "CHARGE_NOT_PERSISTED", js(ev.executionResult));
     assert.ok(fs.existsSync(path.join(dir, "felix_pending_tx.json")), "the pending record is kept");
-    assert.ok(fs.existsSync(path.join(dir, "HALT")), "HALT written");
+    assert.ok(fs.existsSync(path.join(dir, "felix_HALT")), "felix_HALT written");
     const G = 700_000n * gwei(0.2);
     const rec = JSON.parse(fs.readFileSync(path.join(dir, "felix_pending_tx.json"), "utf-8"));
     const onDisk = () => JSON.parse(fs.readFileSync(path.join(dir, "felix_breaker_state.json"), "utf-8"));
@@ -1803,7 +1808,8 @@ describe("verify fix 6: every branch is verified from its AddressesRegistry; an 
 
   test("a legacy branch whose feed answers neither priceSource() nor priceFeedDisabled(): scanned in dry run, NEVER sent when armed", async () => {
     const stats = {};
-    const dry = mkFelix({ rpc: felixChain({ feedKind: "legacy_unverified", stats }) }).k;
+    const env = { APEX_FELIX_TROVE_MANAGERS: `CUSTOM:${REG}:18:${MCR_BP}` };
+    const dry = mkFelix({ rpc: felixChain({ feedKind: "legacy_unverified", stats }), env }).k;
     await dry.init();
     assert.equal(dry.state.branches[0].feedKind, FEED_KIND.LEGACY_UNVERIFIED_ENABLED);
     const ev = await dry.scanOnce();
@@ -1812,7 +1818,7 @@ describe("verify fix 6: every branch is verified from its AddressesRegistry; an 
     assert.equal(ev.executionResult.status, "DRY_RUN_NOT_ARMED");
     assert.ok(stats.probes >= 1);
 
-    const a = await armed({ rpc: felixChain({ feedKind: "legacy_unverified" }) });
+    const a = await armed({ rpc: felixChain({ feedKind: "legacy_unverified" }), env });
     assert.equal(a.info.mode, FELIX_MODE_ARMED);
     const e2 = await a.k.scanOnce();
     assert.equal(e2.executionResult.status, `SKIP_${LEGACY_FEED_BLOCK_REASON}`);
@@ -1827,6 +1833,79 @@ describe("verify fix 6: every branch is verified from its AddressesRegistry; an 
     assert.equal(direct.reason, "LEGACY_FEED_ENABLED_UNVERIFIABLE");
   });
 });
+
+test("Felix JSON collateral cap applies to verified gross proceeds during scan and send", async () => {
+  const branch = (extra = {}) => JSON.stringify([{ branch: "WHYPE", addressesRegistry: REG, collDecimals: 18, mcrBp: MCR_BP, ...extra }]);
+  const uncapped = await armed({ env: { APEX_FELIX_TROVE_MANAGERS: branch() } });
+  assert.equal((await uncapped.k.scanOnce()).opportunity.grossUsd, 26, "control: no per-branch cap");
+  // the per-branch JSON cap reaches the branch state and wins over APEX_FELIX_COLL_COMP_CAP
+  const { k, pstats } = await armed({ env: { APEX_FELIX_TROVE_MANAGERS: branch({ collCompCap: 0.1 }), APEX_FELIX_COLL_COMP_CAP: "100" } });
+  assert.equal(k.state.branches[0].cfg.collCompCap, 0.1);
+  const ev = await k.scanOnce();
+  assert.equal(ev.opportunity.grossUsd, 8, "troves 11 and 13 each capped at 0.1 WHYPE x $40");
+  assert.equal(ev.executionResult.status, "EXECUTED_PROFIT_CAPTURED");
+  assert.ok(ethers.Transaction.from(pstats.signed).maxPriorityFeePerGas < gwei(65), "the tip is sized from the capped gross");
+});
+
+test("Felix honors both shared halt files and writes its own trip to felix_HALT only", async () => {
+  const dir = tmp("felix-halt-files");
+  const globalHaltFile = path.join(dir, "GLOBAL_HALT");
+  const a = await armed({ dir, globalHaltFile, prov: { balance: 0n } });
+  for (const file of [globalHaltFile, path.join(dir, "HALT")]) {
+    fs.writeFileSync(file, "owner halt");
+    const ev = await a.k.scanOnce();
+    assert.equal(ev.executionResult.status, "BREAKER_BLOCKED");
+    assert.equal(fs.readFileSync(file, "utf8"), "owner halt", "only ever read");
+    fs.unlinkSync(file);
+  }
+  assert.equal((await a.k.scanOnce()).executionResult.status, "HALT_OPERATOR_HYPE_FLOOR");
+  assert.ok(fs.existsSync(path.join(dir, "felix_HALT")));
+  assert.ok(!fs.existsSync(path.join(dir, "HALT")));
+  assert.equal(a.pstats.signs, undefined);
+  // the arbitrage keeper's breaker (its own HALT + GLOBAL_HALT on the same directory) is untouched by the Felix trip
+  const arb = new Breaker({ maxConsecutiveReverts: 3, maxDailyGasWei: E18, haltFile: path.join(dir, "HALT"), globalHaltFile, stateFile: path.join(dir, "breaker_state.json") });
+  assert.deepEqual(arb.canBroadcast(), { ok: true });
+  // Felix resumes only when the owner deletes felix_HALT
+  a.provider.st.balance = 10n * E18;
+  assert.equal((await a.k.scanOnce()).executionResult.status, "BREAKER_BLOCKED");
+  fs.unlinkSync(path.join(dir, "felix_HALT"));
+  assert.equal((await a.k.scanOnce()).executionResult.status, "EXECUTED_PROFIT_CAPTURED");
+});
+
+test("Felix supports crash-day gas above 2 gwei and stays within the 500 gwei all-in cap", async () => {
+  const rpc = felixChain({ block: () => ({ number: "0x64", timestamp: q(Math.floor(Date.now() / 1000)), baseFeePerGas: q(gwei(400)), gasLimit: q(3_000_000) }) });
+  const a = await armed({ rpc });
+  assert.equal(loadFelixConfig({}).maxRollingRevertGasUsd, 25);
+  assert.equal((await a.k.scanOnce()).executionResult.status, "EXECUTED_PROFIT_CAPTURED");
+  const tx = ethers.Transaction.from(a.pstats.signed);
+  assert.equal(tx.maxFeePerGas, gwei(500), "the all-in fee is capped at APEX_FELIX_MAX_GAS_GWEI");
+  assert.equal(tx.maxPriorityFeePerGas, gwei(100), "the 30% tip (~116 gwei) is clamped to the 100 gwei headroom over the 400 gwei base fee");
+  const noRoom = await armed({ rpc: felixChain({ block: () => ({ number: "0x64", timestamp: q(Math.floor(Date.now() / 1000)), baseFeePerGas: q(gwei(500) - gwei(0.01) + 1n), gasLimit: q(3_000_000) }) }) });
+  const refused = await noRoom.k.scanOnce();
+  assert.equal(refused.opportunity, null, "no headroom for the 0.01 gwei floor under the cap: no viable bid");
+  assert.equal(refused.tried[0].reason, "NO_VIABLE_PRIORITY_BID");
+  assert.equal(noRoom.pstats.signs, undefined);
+});
+
+for (const branch of ["WHYPE", "UBTC", "UETH"]) {
+  test(`${branch} legacy liquidation requires the core anchor and batch simulation on the broadcast endpoint`, async () => {
+    const env = { APEX_FELIX_TROVE_MANAGERS: `${branch}:${REG}:18:${MCR_BP}` };
+    const scan = felixChain({ feedKind: "legacy_unverified" });
+    const good = await armed({ rpc: scan, env });
+    assert.equal((await good.k.scanOnce()).executionResult.status, "EXECUTED_PROFIT_CAPTURED");
+    assert.ok(ethers.Transaction.from(good.pstats.signed).maxPriorityFeePerGas > gwei(0.01));
+    const status = JSON.parse(fs.readFileSync(path.join(good.dir, "felix_keeper_status.json"), "utf8"));
+    assert.equal(status.operatorBalanceWei, String(10n * E18));
+    const badOracle = felixChain({ feedKind: "legacy_unverified", ctl: { corePrice: PRICE * 2n } });
+    const stale = await armed({ rpc: scan, bcastRpc: badOracle, env });
+    assert.equal((await stale.k.scanOnce()).executionResult.status, "SKIP_CORE_ORACLE_UNVERIFIED");
+    assert.equal(stale.pstats.signs, undefined);
+    const badBatch = felixChain({ feedKind: "legacy_unverified", batchRevert: new Error("fixture revert") });
+    const reverted = await armed({ rpc: scan, bcastRpc: badBatch, env });
+    assert.equal((await reverted.k.scanOnce()).executionResult.status, "SKIP_RESIM_FAILED");
+    assert.equal(reverted.pstats.signs, undefined);
+  });
+}
 
 // =================================================================================================================
 // 4. Launch seal

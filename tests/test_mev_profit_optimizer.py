@@ -139,7 +139,8 @@ def test_hyperevm_constants_match_the_sealed_kit():
     assert mpo.FLASH_PREMIUM == {mpo.MORPHO_ZERO_FEE: D(0), mpo.HYPERLEND_4BP: D("0.0004")}
     assert (mpo.DEFAULT_BID_SHARE, mpo.MAX_BID_SHARE) == (D("0.30"), D("0.50"))
     kit = (ROOT / "mev_bot" / "keeper_engine.mjs").read_text(encoding="utf-8")
-    assert '"APEX_PRIORITY_BID_SHARE", 0.3, { min: 0, max: 0.5 }' in kit
+    assert '"APEX_PRIORITY_BID_SHARE", 0.3, { min: 0, max: 0.85 }' in kit
+    assert '"APEX_LIQ_PRIORITY_BID_SHARE", 0.7, { min: 0, max: 0.85 }' in kit
     assert "95n * 10n ** 16n ? 1 : 0.5" in kit
 
 

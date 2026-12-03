@@ -113,6 +113,7 @@ async function main() {
     const key = operatorKey();
     if (!key) throw new Error("LIVE_ARMED=1 requires APEX_OPERATOR_KEY (the executor's operator hot key)");
     provider = new ethers.JsonRpcProvider(urls[0], CHAIN_ID, { staticNetwork: true, cacheTimeout: -1 });
+    provider.pollingInterval = 250;
     signer = new ethers.Wallet(key, provider);
     say(`[keeper v2.2] transactions go through ${urls[0]} only`);
   }
