@@ -40,6 +40,33 @@ export const TOKENS = {
   // pools below. No HyperCore mid, no peg, no oracle: it is never a profit or borrow token, only a 3-hop intermediate
   KNTQ: { address: "0x000000000000780555bD0BCA3791f89f9542c2d6", decimals: 18, hlCoin: null },
 };
+
+/** Optional tokens enter the address book only when explicitly configured. Reserve oracles provide price discovery. */
+export function loadHyperEvmTokens(env = process.env) {
+  const tokens = { ...TOKENS };
+  const used = new Set(Object.values(tokens).map(({ address }) => address.toLowerCase()));
+  for (const symbol of ["beHYPE", "wstHYPE", "lstHYPE", "USDe", "sUSDe", "feUSD"]) {
+    const value = env[`APEX_TOKEN_${symbol.toUpperCase()}_ADDRESS`]?.trim();
+    if (!value || !ethers.isAddress(value) || used.has(value.toLowerCase())) continue;
+    const address = ethers.getAddress(value);
+    if (address === ethers.ZeroAddress) continue;
+    tokens[symbol] = { address, decimals: 18, hlCoin: null };
+    used.add(address.toLowerCase());
+  }
+  return tokens;
+}
+
+export async function readOperatorGas(rpc, operator, now) {
+  try {
+    const raw = operator && await rpc.call("eth_getBalance", [operator, "latest"]);
+    if (typeof raw === "string" && /^0x(?:0|[1-9a-f][0-9a-f]{0,63})$/i.test(raw)) {
+      return { operatorBalanceWei: BigInt(raw).toString(), gasObservedAtMs: now() };
+    }
+  } catch {
+    // An unavailable reading must never inherit the timestamp of a successful one.
+  }
+  return { operatorBalanceWei: null, gasObservedAtMs: null };
+}
 // kHYPE / HYPE must sit in this band (NAV was 1.0288 on 2026-11-26) for the oracle price to be used
 export const ORACLE_ANCHOR_BAND = { min: 0.9, max: 1.2 };
 export const HYPERLEND = {

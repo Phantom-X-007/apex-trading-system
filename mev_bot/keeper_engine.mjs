@@ -57,9 +57,9 @@
  *   - fresh head: the latest block is at most APEX_MAX_BLOCK_AGE_S old and at most APEX_MAX_BLOCK_LAG blocks past the
  *     block the candidate was priced at; the candidate is re-simulated at "latest" immediately before signing and is
  *     dropped if its profit no longer clears the on-chain floor and APEX_MIN_PROFIT_USD after worst-case gas
- *   - base fee <= APEX_MAX_GAS_GWEI; maxFeePerGas = min(2 x base fee, APEX_MAX_GAS_GWEI) + the priority fee
+ *   - base fee plus bid must fit APEX_MAX_GAS_GWEI; base fee headroom uses the remaining space under that cap
  *   - priority fee (burned; HyperEVM orders blocks by it) = the bid rule in priorityBid(): up to APEX_PRIORITY_BID_SHARE
- *     (default 0.30, hard max 0.50) of the simulated net profit, at least APEX_PRIORITY_GWEI, at most
+ *     (default 0.30, or 0.70 for liquidations grossing $50+, hard max 0.85) of net profit, at least APEX_PRIORITY_GWEI, at most
  *     APEX_MAX_PRIORITY_GWEI per gas and APEX_MAX_PRIORITY_SPEND_USD per transaction, and never so much that the net
  *     after the bid falls to APEX_MIN_PROFIT_USD
  *   - the transaction's worst case (gas limit x maxFeePerGas) fits what is left of the daily gas budget, and its
@@ -79,7 +79,7 @@ import { ethers } from "ethers";
 import {
   TOKENS, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK, MORPHO_BLUE, ORACLE_ANCHOR_BAND, WOOFI, WOOFI_PAIRS,
   inspectPool, priceRequests, liquidityRequests, decodePoolHead, decodeLiquidity, abiWord, ethCall, decodeResult, sleep,
-  revertDataOf, IFACE, priceToken0InToken1, redactUrl, errText, readManyMulticall, mapConcurrent, verifyWoofi, makeRpc,
+  revertDataOf, IFACE, priceToken0InToken1, redactUrl, errText, readManyMulticall, mapConcurrent, verifyWoofi, makeRpc, loadHyperEvmTokens, readOperatorGas,
 } from "./hyperevm_common.mjs";
 import { createMorphoScanner, findRoutesMulti, MORPHO_MARKETS, MORPHO_START_BLOCK } from "./morpho_scanner.mjs";
 
@@ -168,28 +168,30 @@ export function loadConfig(env = process.env) {
     treasury: addr("APEX_TREASURY_ADDRESS"),                              // when set, the executor's treasury() must equal it
     morpho: addr("APEX_MORPHO_ADDRESS", ethers.getAddress(MORPHO_BLUE)),   // verified default; "none" disables
     minEdgeBp: num("APEX_MIN_EDGE_BP", 3, { min: 0, max: 1000 }),
-    maxGasGwei: num("APEX_MAX_GAS_GWEI", 2, { min: 0.000001, max: 1000 }),
+    maxGasGwei: num("APEX_MAX_GAS_GWEI", 500, { min: 0.000001, max: 1000 }),
     priorityGwei,                                                         // the bid floor, per gas
     // Priority-fee bid (owner decision 2026-11-26): see priorityBid()
-    priorityBidShare: num("APEX_PRIORITY_BID_SHARE", 0.3, { min: 0, max: 0.5 }),
+    priorityBidShare: num("APEX_PRIORITY_BID_SHARE", 0.3, { min: 0, max: 0.85 }),
+    liquidationBidShare: num("APEX_LIQ_PRIORITY_BID_SHARE", 0.7, { min: 0, max: 0.85 }),
     maxPriorityGwei,
     maxPrioritySpendUsd: num("APEX_MAX_PRIORITY_SPEND_USD", 250, { min: 0 }),
     maxDailyPrioritySpendUsd: num("APEX_MAX_DAILY_PRIORITY_SPEND_USD", 250, { min: 0 }),
-    minProfitUsd: num("APEX_MIN_PROFIT_USD", 0.5, { min: 0.01 }),
+    minProfitUsd: num("APEX_MIN_PROFIT_USD", 0.08, { min: 0.01 }),
     maxTxGas: num("APEX_MAX_TX_GAS", 2_500_000, { min: 100_000, max: SMALL_BLOCK_MAX_TX_GAS }),
     maxConsecutiveReverts: num("APEX_MAX_CONSECUTIVE_REVERTS", 3, { min: 1, max: 100 }),
     // v2.2 breaker: a rolling budget for the gas burned by reverted transactions (a HALT when reached), and a pause
     // (not a halt) after APEX_MAX_CONSECUTIVE_REVERTS reverts in a row; APEX_REVERT_COOLDOWN_S=0 makes that a HALT
-    maxRollingRevertGasUsd: num("APEX_MAX_ROLLING_REVERT_GAS_USD", 5, { min: 0, max: 100_000 }),
+    maxRollingRevertGasUsd: num("APEX_MAX_ROLLING_REVERT_GAS_USD", 75, { min: 0, max: 100_000 }),
     revertWindowS: num("APEX_REVERT_WINDOW_S", 3600, { min: 60, max: 7 * 86_400 }),
     revertCooldownS: num("APEX_REVERT_COOLDOWN_S", 60, { min: 0, max: 86_400 }),
-    maxDailyGasHype: num("APEX_MAX_DAILY_GAS_HYPE", 0.5, { min: 0 }),   // 0 = no gas may be spent (blocks sending)
-    minOperatorHype: num("APEX_MIN_OPERATOR_HYPE", 0.15, { min: 0, max: 1_000_000 }),
+    maxDailyGasHype: num("APEX_MAX_DAILY_GAS_HYPE", 12.5, { min: 0 }),  // 0 disables sends
+    minOperatorHype: Math.max(0.5, num("APEX_MIN_OPERATOR_HYPE", 0.5, { min: 0, max: 1_000_000 })),
+    tokens: loadHyperEvmTokens(env),
     maxBlockAgeS: num("APEX_MAX_BLOCK_AGE_S", 8, { min: 1, max: 600 }),
     maxBlockLag: num("APEX_MAX_BLOCK_LAG", 2, { min: 0, max: 100 }),
     txTimeoutMs: num("APEX_TX_TIMEOUT_MS", 30_000, { min: 2_000, max: 600_000 }),
     profitSlack: num("APEX_PROFIT_SLACK", 0.3, { min: 0, max: 0.95 }),
-    minLiqDebtUsd: num("APEX_MIN_LIQ_DEBT_USD", 50, { min: 0 }),
+    minLiqDebtUsd: num("APEX_MIN_LIQ_DEBT_USD", 10, { min: 0 }),
     liqEveryN: num("APEX_LIQ_EVERY_N", 1, { min: 1, max: 1000 }),
     liqAtRiskHf: num("APEX_LIQ_AT_RISK_HF", 1.15, { min: 1, max: 3 }),
     liqFullEveryMs: num("APEX_LIQ_FULL_EVERY_MS", 60_000, { min: 1_000, max: 3_600_000 }),
@@ -377,7 +379,7 @@ export function priorityBid({ netProfitWei, gasLimit, bidShare, floorWei, maxPer
   const g = BigInt(gasLimit);
   if (g <= 0n) return { ok: false, reason: "NO_GAS_LIMIT" };
   if (netProfitWei <= minProfitWei) return { ok: false, reason: "NET_AT_OR_BELOW_MIN_PROFIT_BEFORE_BID", netAfterWei: netProfitWei };
-  const share = Math.min(Math.max(Number(bidShare) || 0, 0), 0.5);                // the 0.50 hard maximum holds here too
+  const share = Math.min(Math.max(Number(bidShare) || 0, 0), 0.85);
   const shareBp = BigInt(Math.floor(share * 10_000 + 1e-9));                         // rounded down: never above the share
   let cap = maxPerGasWei;
   let capBy = "perGasCap";
@@ -414,13 +416,13 @@ export function smallBlockLimit(blockGasLimit) {
   return b > 0n && b < SMALL_BLOCK_GAS_FALLBACK ? b : SMALL_BLOCK_GAS_FALLBACK;
 }
 
-export function tokenMeta(address) {
+export function tokenMeta(address, tokens = TOKENS) {
   const a = String(address || "").toLowerCase();
-  return Object.entries(TOKENS).map(([sym, t]) => ({ sym, ...t })).find((t) => t.address.toLowerCase() === a) || null;
+  return Object.entries(tokens).map(([sym, t]) => ({ sym, ...t })).find((t) => t.address.toLowerCase() === a) || null;
 }
 
-export function tokenUsd(address, mids, decimalsHint = null) {
-  const t = tokenMeta(address);
+export function tokenUsd(address, mids, decimalsHint = null, tokens = TOKENS) {
+  const t = tokenMeta(address, tokens);
   if (!t) return null;
   if (t.usdPeg) return { usd: t.usdPeg, decimals: decimalsHint ?? t.decimals, sym: t.sym };
   const px = mids?.[t.hlCoin];
@@ -678,6 +680,19 @@ export function woofiArbCall({ from, to, exitPool, amountIn, executor, morpho, m
  * APEX_MAX_DAILY_PRIORITY_SPEND_USD the gas budget binds first and large bids can never go out. A warning string, or
  * null (calibrated, or no HYPE price to judge by).
  */
+export function dailyGasCapWei(config, hypeUsd, baseWei = 0n) {
+  const fallback = hypeToWei(config.maxDailyGasHype);
+  const parity = config.maxDailyPrioritySpendUsd / hypeUsd;
+  if (!fallback || !(hypeUsd > 0) || !Number.isFinite(hypeUsd) || !Number.isFinite(parity) || parity <= 0) return fallback;
+  const combined = usdToRawCeil(config.maxDailyPrioritySpendUsd, 18, hypeUsd) + (baseWei < fallback ? baseWei : fallback);
+  return combined > fallback ? combined : fallback;
+}
+
+export function candidateBidShare(config, fn, grossUsd) {
+  const liquidation = fn === "executeAaveLiquidation" || fn === "executeMorphoLiquidation";
+  return liquidation && grossUsd >= 50 ? config.liquidationBidShare ?? 0.7 : config.priorityBidShare;
+}
+
 export function budgetCalibrationWarning(config, hypeUsd) {
   const px = Number(hypeUsd);
   if (!Number.isFinite(px) || px <= 0) return null;
@@ -837,12 +852,13 @@ export function parseBreakerState(s) {
 
 export class Breaker {
   constructor({
-    maxConsecutiveReverts, maxDailyGasWei, haltFile, stateFile = null, now = () => Date.now(),
+    maxConsecutiveReverts, maxDailyGasWei, haltFile, stateFile = null, now = () => Date.now(), globalHaltFile = null,
     maxRollingRevertGasUsd = Infinity, revertWindowS = 3600, revertCooldownS = 0,
   }) {
     this.max = maxConsecutiveReverts;
     this.maxDailyGasWei = maxDailyGasWei;
     this.haltFile = haltFile;
+    this.globalHaltFile = globalHaltFile;
     this.stateFile = stateFile;
     this.now = now;
     this.maxRollingRevertGasUsd = maxRollingRevertGasUsd;        // Infinity = no rolling budget (class default)
@@ -1017,17 +1033,17 @@ export class Breaker {
   }
 
   /** What today's budgets leave: gas (base fee + bid) and, given today's priority cap in wei, the bid alone. */
-  left(maxDailyPriorityWei = null) {
+  left(maxDailyPriorityWei = null, maxDailyGasWei = this.maxDailyGasWei) {
     this._rollDay();
     return {
-      gasWei: this.maxDailyGasWei - this.dailyGasWei,
+      gasWei: maxDailyGasWei - this.dailyGasWei,
       priorityWei: maxDailyPriorityWei == null ? null : maxDailyPriorityWei - this.dailyPriorityWei,
     };
   }
 
   /** Whether one more transaction whose worst case is gasWei (priorityWei of it the bid) stays within today's budgets. */
-  room({ gasWei, priorityWei = 0n, maxDailyPriorityWei = null }) {
-    const l = this.left(maxDailyPriorityWei);
+  room({ gasWei, priorityWei = 0n, maxDailyPriorityWei = null, maxDailyGasWei }) {
+    const l = this.left(maxDailyPriorityWei, maxDailyGasWei);
     if (gasWei > l.gasWei) return { ok: false, reason: `DAILY_GAS_BUDGET: worst case ${gasWei} wei > ${l.gasWei} left today` };
     if (l.priorityWei != null && priorityWei > l.priorityWei) return { ok: false, reason: `DAILY_PRIORITY_BUDGET: worst-case bid ${priorityWei} wei > ${l.priorityWei} left today` };
     return { ok: true };
@@ -1055,6 +1071,14 @@ export class Breaker {
   }
 
   canBroadcast() {
+    if (this.globalHaltFile) {
+      try {
+        fs.lstatSync(this.globalHaltFile);
+        return { ok: false, reason: "GLOBAL_HALT file present" };
+      } catch (err) {
+        if (err.code !== "ENOENT") return { ok: false, reason: "GLOBAL_HALT file unreadable" };
+      }
+    }
     // FIRST, before the UTC-day rollover or any recovery write can save over it: the state file as it is on disk now
     const persisted = this.verifyPersisted();
     if (!persisted.ok) return { ok: false, reason: persisted.reason };
@@ -1162,8 +1186,10 @@ export function createKeeper({
   now = () => Date.now(), log = console.log, poolsList = POOLS, extraOverrides = null,
   indexRpc = null, morphoMarkets = MORPHO_MARKETS,
   morphoCachePath = path.join(ROOT, "state", "paper", "morpho_keeper", "positions_cache.json"),
+  globalHaltFile = path.join(ROOT, "state", "paper", "GLOBAL_HALT"),
 }) {
   const iface = new ethers.Interface(artifact.abi);
+  const operatorFloorWei = hypeToWei(Math.max(0.5, config.minOperatorHype ?? 0.5));
   const state = {
     pools: [],
     rejectedPools: [],
@@ -1173,9 +1199,10 @@ export function createKeeper({
       maxConsecutiveReverts: config.maxConsecutiveReverts,
       maxDailyGasWei: hypeToWei(config.maxDailyGasHype),
       haltFile: path.join(stateDir, "HALT"),
+      globalHaltFile,
       stateFile: path.join(stateDir, "breaker_state.json"),
       now,
-      maxRollingRevertGasUsd: config.maxRollingRevertGasUsd ?? 5,
+      maxRollingRevertGasUsd: config.maxRollingRevertGasUsd ?? 75,
       revertWindowS: config.revertWindowS ?? 3600,
       revertCooldownS: config.revertCooldownS ?? 60,
     }),
@@ -1245,15 +1272,12 @@ export function createKeeper({
     return state.hyperlend;
   }
 
-  /** eth_usingBigBlocks(operator) must be false: a big-block operator's transactions wait for a ~1-minute big block.
-   * An RPC without the method (JSON-RPC -32601) is reported and tolerated; any other failure or answer fails closed. */
+  /** An armed keeper must verify that its broadcasting RPC places the operator on small blocks. */
   async function checkBigBlocks(address) {
     let r;
     try {
-      r = await rpc.call("eth_usingBigBlocks", [address]);
+      r = await (provider?.send ? provider.send("eth_usingBigBlocks", [address]) : rpc.call("eth_usingBigBlocks", [address]));
     } catch (err) {
-      const unsupported = err?.code === -32601 || /method not found|not supported|unsupported method|does not exist|not available/i.test(String(err?.message || ""));
-      if (unsupported && !err?.transport) return { checked: false, reason: "eth_usingBigBlocks is not supported by this RPC" };
       throw new Error(`eth_usingBigBlocks(${address}) failed (${errText(err, 120)}): refusing to arm without knowing the operator's block size`);
     }
     if (r === false) return { checked: true, usingBigBlocks: false };
@@ -1360,7 +1384,8 @@ export function createKeeper({
     } catch {
       m = {};
     }
-    const budget = budgetCalibrationWarning(config, m.HYPE);
+    state.breaker.maxDailyGasWei = dailyGasCapWei(config, Number(m.HYPE));
+    const budget = config.maxDailyGasHype === 0 ? budgetCalibrationWarning(config, m.HYPE) : null;
     state.warnings = budget ? [budget] : [];
     for (const w of state.warnings) log(`[keeper] WARNING ${w}`);
     loadBorrowerCache();
@@ -1443,18 +1468,28 @@ export function createKeeper({
     return a;
   }
 
+  function gasCapWithBase(hypeUsd, nextBaseWei = 0n) {
+    const breaker = state.breaker;
+    breaker.left();  // roll the UTC day before reading the counters
+    const spentBaseWei = breaker.dailyGasWei - breaker.dailyPriorityWei;
+    return dailyGasCapWei(config, hypeUsd, (spentBaseWei > 0n ? spentBaseWei : 0n) + nextBaseWei);
+  }
+
   /** The bid for one candidate (priorityBid), given today's budgets: the daily priority cap and what the daily gas budget
    * leaves once this transaction's worst-case base-fee cost is paid. */
-  function planBid(profitUsd, gasLimit, baseAllowanceWei, hype) {
+  function planBid(candidate, gasLimit, baseAllowanceWei, baseFeeWei, hype) {
     if (!hype) return { ok: false, reason: "NO_HYPE_PRICE" };
-    const left = state.breaker.left(usdToRaw(config.maxDailyPrioritySpendUsd, 18, hype.usd));
-    const gasLeftForBid = left.gasWei - gasLimit * baseAllowanceWei;
+    const baseWei = gasLimit * baseAllowanceWei;
+    const left = state.breaker.left(usdToRaw(config.maxDailyPrioritySpendUsd, 18, hype.usd), gasCapWithBase(hype.usd, baseWei));
+    const gasLeftForBid = left.gasWei - baseWei;
+    const capWei = gweiToWei(config.maxGasGwei) - baseFeeWei;
+    const priorityCapWei = gweiToWei(config.maxPriorityGwei);
     return priorityBid({
-      netProfitWei: usdToRaw(profitUsd, 18, hype.usd) - gasLimit * baseAllowanceWei,
+      netProfitWei: usdToRaw(candidate.profitUsd, 18, hype.usd) - baseWei,
       gasLimit,
-      bidShare: config.priorityBidShare,
+      bidShare: candidateBidShare(config, candidate.fn, candidate.profitUsd),
       floorWei: gweiToWei(config.priorityGwei),
-      maxPerGasWei: gweiToWei(config.maxPriorityGwei),
+      maxPerGasWei: capWei < priorityCapWei ? capWei : priorityCapWei,
       maxSpendWei: usdToRaw(config.maxPrioritySpendUsd, 18, hype.usd),
       budgetWei: left.priorityWei < gasLeftForBid ? left.priorityWei : gasLeftForBid,
       minProfitWei: usdToRawCeil(config.minProfitUsd, 18, hype.usd),
@@ -1495,7 +1530,7 @@ export function createKeeper({
     });
     priced.sort((a, b) => b.profitUsd - a.profitUsd);
     const hype = px(TOKENS.WHYPE.address);
-    // base-fee part of maxFeePerGas (min(2 x base, APEX_MAX_GAS_GWEI)); each candidate's bid goes on top of it
+    // Budget against full base-fee headroom before sizing each bid.
     const baseAllowanceWei = gctx.fees.ok ? gctx.fees.baseAllowanceWei : gctx.baseFeeWei;
     const floorWei = gweiToWei(config.priorityGwei);
     const cap = (smallBlockLimit(gctx.blockGasLimit) * 9n) / 10n;
@@ -1503,9 +1538,11 @@ export function createKeeper({
       const est = await estimateGas(c.fn, withMinProfit(c, c.profitRaw / 2n > 0n ? c.profitRaw / 2n : 1n));
       const gasUnits = est.ok ? est.gas : 900_000n;
       const gasLimit = (gasUnits * 12n) / 10n;
-      const bid = planBid(c.profitUsd, gasLimit, baseAllowanceWei, hype);
+      const bid = planBid(c, gasLimit, baseAllowanceWei, gctx.baseFeeWei, hype);
       const priorityWei = bid.ok ? bid.perGasWei : floorWei;
-      const feeWei = baseAllowanceWei + priorityWei;                        // worst-case price per gas, bid included
+      const uncappedFee = baseAllowanceWei + priorityWei;
+      const capWei = gweiToWei(config.maxGasGwei);
+      const feeWei = uncappedFee < capWei ? uncappedFee : capWei;
       const gasCostWei = gasLimit * feeWei;
       const gasCostUsd = hype ? (Number(gasCostWei) / 1e18) * hype.usd : null;
       const gasCostRaw = gasCostUsd != null ? usdToRawCeil(gasCostUsd, c.usd.decimals, c.usd.usd) : c.profitRaw;
@@ -1537,7 +1574,7 @@ export function createKeeper({
       ok: b.ok, reason: b.ok ? null : b.reason, limitedBy: b.limitedBy ?? null,
       priorityGwei: b.perGasWei != null ? +(Number(b.perGasWei) / 1e9).toFixed(4) : null,
       spendUsd: best.prioritySpendUsd == null ? null : +best.prioritySpendUsd.toFixed(4),
-      share: config.priorityBidShare,
+      share: b.shareBp != null ? b.shareBp / 10_000 : null,
     };
   }
 
@@ -1545,12 +1582,15 @@ export function createKeeper({
   function sendCost(best, baseFeeWei) {
     // The bid planned at pricing time, on top of the CURRENT base-fee allowance; the worst case must fit today's budgets.
     const fees = feePlan({ baseFeeWei, priorityWei: best.bid.perGasWei, maxGasWei: gweiToWei(config.maxGasGwei) });
-    if (!fees.ok) return { ok: false, status: "SKIP_GAS_CAP", reason: fees.reason };
+    const capWei = gweiToWei(config.maxGasGwei);
+    if (!fees.ok || baseFeeWei + best.bid.perGasWei > capWei) return { ok: false, status: "SKIP_GAS_CAP", reason: fees.reason };
+    if (fees.maxFeePerGas > capWei) fees.maxFeePerGas = capWei;
     const worstGasWei = best.gasLimit * fees.maxFeePerGas;
     const room = state.breaker.room({
       gasWei: worstGasWei,
       priorityWei: best.gasLimit * fees.maxPriorityFeePerGas,
       maxDailyPriorityWei: usdToRaw(config.maxDailyPrioritySpendUsd, 18, best.hypeUsd),
+      maxDailyGasWei: gasCapWithBase(best.hypeUsd, best.gasLimit * (fees.maxFeePerGas - fees.maxPriorityFeePerGas)),
     });
     if (!room.ok) return { ok: false, status: "SKIP_DAILY_BUDGET", reason: room.reason };
     const worstGasUsd = (Number(worstGasWei) / 1e18) * best.hypeUsd;
@@ -1607,10 +1647,10 @@ export function createKeeper({
         state.breaker.trip(`BREAKER: operator has a pending transaction (nonce ${latest}..${pending - 1}); check the wallet before resuming`);
         return { status: "SKIP_PENDING_NONCE", pending, latest };
       }
-      const floorWei = hypeToWei(config.minOperatorHype ?? 0.15);
+      const floorWei = operatorFloorWei;
       const balanceWei = BigInt(balance ?? 0n);
       if (balanceWei < floorWei) {
-        state.breaker.trip(`BREAKER: operator HYPE ${ethers.formatEther(balanceWei)} is below APEX_MIN_OPERATOR_HYPE=${config.minOperatorHype ?? 0.15}; top up the hot wallet before resuming`);
+        state.breaker.trip(`BREAKER: operator HYPE ${ethers.formatEther(balanceWei)} is below APEX_MIN_OPERATOR_HYPE=${ethers.formatEther(floorWei)}; top up the hot wallet before resuming`);
         return { status: "HALT_OPERATOR_HYPE_FLOOR", balanceHype: ethers.formatEther(balanceWei) };
       }
       const ageS = fresh.headTimestamp == null ? null : Math.floor(now() / 1000) - fresh.headTimestamp;
@@ -1642,6 +1682,8 @@ export function createKeeper({
         // Sign locally so the hash is known before the network sees it.
         const req = await contract[best.fn].populateTransaction(...args, { ...overrides, nonce: latest, chainId: 999 });
         const signed = await signer.signTransaction(req);
+        const finalGate = state.breaker.canBroadcast();
+        if (!finalGate.ok) return { status: "BREAKER_BLOCKED", reason: finalGate.reason };
         hash = ethers.Transaction.from(signed).hash;
         try {
           await prov.broadcastTransaction(signed);
@@ -1709,12 +1751,12 @@ export function createKeeper({
   function pricer(m) {
     return (address) => {
       const a = String(address).toLowerCase();
-      const t = tokenUsd(a, m);
+      const t = tokenUsd(a, m, null, config.tokens);
       if (t) {
         const d = state.decimals.get(a);
         return d == null ? t : { ...t, decimals: d };
       }
-      if (tokenMeta(a)?.oracle) return state.tokenOraclePx.get(a) || null;   // banded oracle price, or none (fail closed)
+      if (tokenMeta(a, config.tokens)?.oracle) return state.tokenOraclePx.get(a) || null;   // banded oracle price, or none (fail closed)
       return state.oraclePx.get(a) || null;                      // HyperLend oracle price for any other reserve
     };
   }
@@ -2387,7 +2429,10 @@ export function createKeeper({
     } catch {
       m = {};
     }
-    const [, gctx] = await Promise.all([refreshTokenOracles(m), gasContext()]);
+    state.breaker.maxDailyGasWei = gasCapWithBase(Number(m?.HYPE));
+    const operator = state.exec?.virtual ? null : state.exec?.from;
+    const [, gctx, balance] = await Promise.all([refreshTokenOracles(m), gasContext(), readOperatorGas(rpc, operator, now)]);
+    state.operatorGas = balance;
     const px = pricer(m);
     kickBorrowerIndex(gctx.blockNumber);                // background: the Borrow-log index never delays a scan
     // The three stages read independent state and run concurrently. Only one transaction can be in flight
@@ -2469,14 +2514,15 @@ export function createKeeper({
     const st = {
       asOfUtc: ev.asOfUtc, mode: ev.mode, kitVersion: 2.2, executor: state.exec?.address, virtualExecutor: Boolean(state.exec?.virtual),
       armed: state.armed, breaker: ev.breaker, lastBlock: ev.blockNumber, latencyMs: ev.latencyMs, scans: state.scans,
+      ...state.operatorGas, gasAsset: "HYPE", gasFloorWei: operatorFloorWei.toString(),
       pools: state.pools.map((p) => ({ label: p.label, callback: p.callback, feePpm: p.feePpm })), rejectedPools: state.rejectedPools,
       morpho: config.morpho || null, borrowersTracked: state.borrowers.length, totals: state.totals, lastTx: state.lastTx,
       dailyGasHype: Number(state.breaker.dailyGasWei) / 1e18,
       morphoScanner: morpho ? { init: state.morphoInit, ...morpho.status() } : null,
       dailyPriorityHype: Number(state.breaker.dailyPriorityWei) / 1e18,
       bidPolicy: {
-        share: config.priorityBidShare, floorGwei: config.priorityGwei, maxPriorityGwei: config.maxPriorityGwei,
-        maxPerTxUsd: config.maxPrioritySpendUsd, maxPerDayUsd: config.maxDailyPrioritySpendUsd, maxDailyGasHype: config.maxDailyGasHype,
+        share: config.priorityBidShare, liquidationShare: config.liquidationBidShare, floorGwei: config.priorityGwei, maxPriorityGwei: config.maxPriorityGwei,
+        maxPerTxUsd: config.maxPrioritySpendUsd, maxPerDayUsd: config.maxDailyPrioritySpendUsd, maxDailyGasHype: ethers.formatEther(state.breaker.maxDailyGasWei),
       },
       oraclePrices: Object.fromEntries([...state.tokenOraclePx.entries()].map(([k, v]) => [v.sym, { usd: v.usd, anchorRatio: v.anchorRatio }])),
       breakerDetail: state.breaker.snapshot(),

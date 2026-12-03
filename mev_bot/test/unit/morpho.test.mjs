@@ -146,7 +146,7 @@ describe("Morpho scanner end to end (in-process EVM, sealed executor bytecode)",
   const lcs = (a) => String(a).toLowerCase();
 
   async function keeperFor({ markets, env = {}, indexRpc = null, cache = path.join(dir, "morpho_cache.json") } = {}) {
-    const config = loadConfig({ APEX_MORPHO_ADDRESS: morpho.target, APEX_MORPHO_START_BLOCK: "0", APEX_MAX_DAILY_GAS_HYPE: "10", ...env });
+    const config = loadConfig({ APEX_MORPHO_ADDRESS: morpho.target, APEX_MORPHO_START_BLOCK: "0", APEX_MAX_DAILY_GAS_HYPE: "10", APEX_MIN_LIQ_DEBT_USD: "50", ...env });
     const k = createKeeper({
       rpc: rpcFromEip1193(H.network.provider), indexRpc, config, artifact: art, mids: async () => ({ HYPE: 50 }),
       stateDir: fs.mkdtempSync(path.join(dir, "k")), borrowerCachePath: path.join(dir, "b.json"), morphoCachePath: cache, poolsList: [],

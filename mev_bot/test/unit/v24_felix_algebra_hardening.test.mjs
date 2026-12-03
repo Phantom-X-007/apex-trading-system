@@ -685,6 +685,10 @@ function felixChain({
       }
       case "eth_call": {
         const tx = params[0];
+        if (tx.to === "0x0000000000000000000000000000000000000807") {
+          const shift = { 0: 17n, 1: 16n, 159: 14n }[BigInt(tx.data)];
+          return word(live("corePrice", price) / 10n ** shift);
+        }
         if (multicall && lc(tx.to) === lc(MULTICALL3)) {
           stats.aggregate3 = (stats.aggregate3 || 0) + 1;
           const [calls] = mcI.decodeFunctionData("aggregate3", tx.data);
@@ -789,13 +793,13 @@ async function armed({ rpc = felixChain(), bcastRpc = null, env = {}, prov = {},
 }
 
 describe("Felix CDP keeper: config and address book", () => {
-  test("defaults: disarmed, HYPE / UBTC / kHYPE descriptors with NO addresses (each skipped), small-block cap 2.5M, ETH_GAS_COMPENSATION 0", () => {
+  test("defaults: disarmed, WHYPE / UBTC / kHYPE / UETH descriptors with NO addresses (each skipped), small-block cap 2.5M, ETH_GAS_COMPENSATION 0", () => {
     const c = loadFelixConfig({});
     assert.equal(c.liveArmed, false);
-    assert.deepEqual(c.branches.map((b) => b.branch), ["HYPE", "UBTC", "kHYPE"]);
+    assert.deepEqual(c.branches.map((b) => b.branch), ["WHYPE", "UBTC", "kHYPE", "UETH"]);
     assert.ok(c.branches.every((b) => b.troveManager === "" && b.priceFeed === ""), "no unverified address ships");
-    assert.deepEqual(DEFAULT_FELIX_BRANCHES.map((b) => b.mcrBp), [12_000, 11_000, 12_000]);
-    assert.deepEqual(DEFAULT_FELIX_BRANCHES.map((b) => [b.collDecimals, b.collToken]), [[18, null], [18, null], [18, null]], "UBTC pays 18-decimal feUBTC");
+    assert.deepEqual(DEFAULT_FELIX_BRANCHES.map((b) => b.mcrBp), [12_000, 11_000, 12_000, 11_000]);
+    assert.deepEqual(DEFAULT_FELIX_BRANCHES.map((b) => [b.collDecimals, b.collToken]), [[18, null], [18, null], [18, null], [18, null]], "UBTC pays 18-decimal feUBTC");
     assert.equal(c.maxTxGas, 2_500_000);
     assert.equal(FELIX_SMALL_BLOCK_GAS_CAP, 2_500_000);
     assert.equal(c.collCompBp, 50, "0.5 % of the collateral");
@@ -954,7 +958,7 @@ describe("Felix CDP keeper: dry run, simulation and the proceeds probe", () => {
     assert.deepEqual(ev.opportunity.troveIds, ["11", "13"]);
     assert.equal(ev.opportunity.zombies, 1);
     assert.equal(ev.opportunity.probedUsd, 26, "0.65 WHYPE paid to the liquidator x $40");
-    assert.ok(ev.opportunity.netUsdAfterProbe > 25.9 && ev.opportunity.netUsdAfterProbe < 26, js(ev.opportunity));
+    assert.ok(ev.opportunity.netUsdAfterProbe > 18.19 && ev.opportunity.netUsdAfterProbe < 18.20, js(ev.opportunity));
     assert.ok(Number(ev.opportunity.gasLimit) <= FELIX_SMALL_BLOCK_GAS_CAP);
     assert.equal(ev.branches[0].zombies, 2);
     assert.equal(ev.branches[0].zombiesLiquidatable, 1);
@@ -979,7 +983,7 @@ describe("Felix CDP keeper: dry run, simulation and the proceeds probe", () => {
     assert.ok(info.branches.every((b) => !b.ok && /UNSET/.test(b.reason)));
     const ev = await k.scanOnce();
     assert.equal(ev.opportunity, null);
-    assert.equal(ev.skippedBranches.length, 3);
+    assert.equal(ev.skippedBranches.length, 4);
     assert.equal(stats.liquidationSims, undefined);
     const noCode = mkFelix({ rpc: felixChain({ extra: { eth_getCode: () => "0x" } }) }).k;
     await noCode.init();
@@ -1420,7 +1424,7 @@ describe("verify fix 1: POSITIVE proofs that the branch and its oracle are live 
     };
     assert.deepEqual(await kindOf("lst"), [true, FEED_KIND.LST, true]);
     assert.deepEqual(await kindOf("legacy_checked"), [true, FEED_KIND.LEGACY_CHECKED, true]);
-    assert.deepEqual(await kindOf("legacy_unverified"), [true, FEED_KIND.LEGACY_UNVERIFIED_ENABLED, false], "verifies cleanly, dry run only");
+    assert.deepEqual(await kindOf("legacy_unverified"), [true, FEED_KIND.LEGACY_UNVERIFIED_ENABLED, true], "HYPE can use the independent anchor");
     const reason = async (opts) => {
       const { k } = mkFelix({ rpc: felixChain(opts) });
       await k.init();
@@ -1803,7 +1807,8 @@ describe("verify fix 6: every branch is verified from its AddressesRegistry; an 
 
   test("a legacy branch whose feed answers neither priceSource() nor priceFeedDisabled(): scanned in dry run, NEVER sent when armed", async () => {
     const stats = {};
-    const dry = mkFelix({ rpc: felixChain({ feedKind: "legacy_unverified", stats }) }).k;
+    const env = { APEX_FELIX_TROVE_MANAGERS: `CUSTOM:${REG}:18:${MCR_BP}` };
+    const dry = mkFelix({ rpc: felixChain({ feedKind: "legacy_unverified", stats }), env }).k;
     await dry.init();
     assert.equal(dry.state.branches[0].feedKind, FEED_KIND.LEGACY_UNVERIFIED_ENABLED);
     const ev = await dry.scanOnce();
@@ -1812,7 +1817,7 @@ describe("verify fix 6: every branch is verified from its AddressesRegistry; an 
     assert.equal(ev.executionResult.status, "DRY_RUN_NOT_ARMED");
     assert.ok(stats.probes >= 1);
 
-    const a = await armed({ rpc: felixChain({ feedKind: "legacy_unverified" }) });
+    const a = await armed({ rpc: felixChain({ feedKind: "legacy_unverified" }), env });
     assert.equal(a.info.mode, FELIX_MODE_ARMED);
     const e2 = await a.k.scanOnce();
     assert.equal(e2.executionResult.status, `SKIP_${LEGACY_FEED_BLOCK_REASON}`);
@@ -1827,6 +1832,26 @@ describe("verify fix 6: every branch is verified from its AddressesRegistry; an 
     assert.equal(direct.reason, "LEGACY_FEED_ENABLED_UNVERIFIABLE");
   });
 });
+
+for (const branch of ["WHYPE", "UBTC", "UETH"]) {
+  test(`${branch} legacy liquidation requires the core anchor and batch simulation on the broadcast endpoint`, async () => {
+    const env = { APEX_FELIX_TROVE_MANAGERS: `${branch}:${REG}:18:${MCR_BP}` };
+    const scan = felixChain({ feedKind: "legacy_unverified" });
+    const good = await armed({ rpc: scan, env });
+    assert.equal((await good.k.scanOnce()).executionResult.status, "EXECUTED_PROFIT_CAPTURED");
+    assert.ok(ethers.Transaction.from(good.pstats.signed).maxPriorityFeePerGas > gwei(0.01));
+    const status = JSON.parse(fs.readFileSync(path.join(good.dir, "felix_keeper_status.json"), "utf8"));
+    assert.equal(status.operatorBalanceWei, String(10n * E18));
+    const badOracle = felixChain({ feedKind: "legacy_unverified", ctl: { corePrice: PRICE * 2n } });
+    const stale = await armed({ rpc: scan, bcastRpc: badOracle, env });
+    assert.equal((await stale.k.scanOnce()).executionResult.status, "SKIP_CORE_ORACLE_UNVERIFIED");
+    assert.equal(stale.pstats.signs, undefined);
+    const badBatch = felixChain({ feedKind: "legacy_unverified", batchRevert: new Error("fixture revert") });
+    const reverted = await armed({ rpc: scan, bcastRpc: badBatch, env });
+    assert.equal((await reverted.k.scanOnce()).executionResult.status, "SKIP_RESIM_FAILED");
+    assert.equal(reverted.pstats.signs, undefined);
+  });
+}
 
 // =================================================================================================================
 // 4. Launch seal

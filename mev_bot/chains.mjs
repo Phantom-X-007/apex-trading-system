@@ -1,4 +1,5 @@
 import { ethers } from "ethers";
+import { HYPERLEND, MORPHO_BLUE } from "./hyperevm_common.mjs";
 
 export const ACTIVE_SCAN = "ACTIVE_SCAN";
 export const PASSIVE_CRASH_WATCHDOG = "PASSIVE_CRASH_WATCHDOG";
@@ -14,21 +15,24 @@ function profile(chainId, nativeToken, floor, paths, dexes, options = {}) {
 
 // Aave V3 Pool proxies are from the Aave Address Book. Greenfield paths require an explicit market.
 export const CHAIN_PROFILES = Object.freeze({
-  avalanche: profile(43114, "AVAX", "0.50", ["C", "D"], ["Uniswap V3", "Pharaoh", "Trader Joe V3"], {
-    aavePool: "0x794a61358D6845594F94dc1DB02A252b5b4814aD", pgaBlockMs: 1050,
+  avalanche: profile(43114, "AVAX", "0.50", ["A", "C", "D"], ["Uniswap V3", "Pharaoh", "Trader Joe V3"], {
+    aavePool: "0x794a61358D6845594F94dc1DB02A252b5b4814aD", pgaBlockMs: 1050, minNetUsd: "0.25",
   }),
-  xlayer: profile(196, "OKB", "0.10", ["C", "D", "E"], ["Uniswap V3"], {
-    aavePool: "0xE3F3Caefdd7180F884c01E57f65Df979Af84f116", morphoFlashFeeBps: 0, rollup: true,
+  xlayer: profile(196, "OKB", "0.10", ["A", "C", "D", "E"], ["Uniswap V3"], {
+    aavePool: "0xE3F3Caefdd7180F884c01E57f65Df979Af84f116", morphoFlashFeeBps: 0, rollup: true, minNetUsd: "0.08",
   }),
-  flare: profile(14, "FLR", "250", ["D", "E"], ["SparkDEX Algebra"], {
-    oev: "FTSOV2_ZERO_LEAKAGE", morphoMarket: "FXRP/WFLR", algebraStep: "STEP_ALGEBRA_POOL",
+  flare: profile(14, "FLR", "250", ["A", "D", "E"], ["SparkDEX Algebra"], {
+    oev: "FTSOV2_ZERO_LEAKAGE", morphoMarket: "FXRP/WFLR", algebraStep: "STEP_ALGEBRA_POOL", minNetUsd: "0.08",
+  }),
+  hyperevm: profile(999, "HYPE", "0.50", ["A", "C", "D", "E"], ["Project X", "HyperSwap", "Nest"], {
+    aavePool: HYPERLEND.pool, morpho: MORPHO_BLUE, minNetUsd: "0.08",
   }),
   plasma: profile(9745, "XPL", "1.0", ["C"], [], {
     aavePool: "0x925a2A7214Ed92428B5b1B090F80b25700095e12", referenceBorrowBookUsd: 425_000_000,
     mode: PASSIVE_CRASH_WATCHDOG, minimumPollMs: 15_000,
   }),
-  robinhood: profile(4663, "ETH", "0.02", ["E"], [], { greenfield: true, rollup: true }),
-  arc: profile(5042, "USDC", "25", ["E"], [], { greenfield: true }),
+  robinhood: profile(4663, "ETH", "0.02", ["A", "E"], [], { greenfield: true, rollup: true }),
+  arc: profile(5042, "USDC", "25", ["A", "E"], [], { greenfield: true }),
 });
 
 export function getChainProfile(key) {
@@ -76,9 +80,11 @@ export function loadMultiChainConfig(env = process.env) {
         maxBaseFeeWei: uint(setting("MAX_BASE_FEE_WEI") ?? "100000000000"),
         priorityWei: uint(setting("PRIORITY_FEE_WEI") ?? "0"),
         rollupFeeWei: uint(setting("ROLLUP_FEE_WEI") ?? "0"),
-        minNetUsdE18: ethers.parseEther(setting("MIN_NET_USD") ?? "1"),
+        minNetUsdE18: ethers.parseEther(setting("MIN_NET_USD") ?? chainProfile.minNetUsd ?? "1"),
+        morpho: setting("MORPHO") ? address(setting("MORPHO")) : chainProfile.morpho ?? null,
         nativeUsdFeed: setting("NATIVE_USD_FEED") ? address(setting("NATIVE_USD_FEED")) : null,
         routes: JSON.parse(setting("ROUTES_JSON") ?? "[]"),
+        routesFile: setting("ROUTES_FILE"),
       }];
     } catch {
       return [name, { ...base, error: "CHAIN_CONFIG_INVALID" }];

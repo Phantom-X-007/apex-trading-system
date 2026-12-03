@@ -528,20 +528,20 @@ describe("rolling revert-gas breaker", () => {
     assert.equal(b.canBroadcast().ok, true, "a new UTC day");
   });
 
-  test("the keeper's defaults: $5 per 3600 s, a 60 s pause after 3 reverts in a row, a 0.15 HYPE floor, still disarmed", () => {
+  test("the keeper's defaults: $75 per 3600 s, a 60 s pause after 3 reverts in a row, a 0.50 HYPE floor, still disarmed", () => {
     const c = loadConfig({});
     assert.equal(c.liveArmed, false);
-    assert.equal(c.maxRollingRevertGasUsd, 5);
+    assert.equal(c.maxRollingRevertGasUsd, 75);
     assert.equal(c.revertWindowS, 3600);
     assert.equal(c.revertCooldownS, 60);
     assert.equal(c.maxConsecutiveReverts, 3);
-    assert.equal(c.minOperatorHype, 0.15);
+    assert.equal(c.minOperatorHype, 0.50);
     assert.equal(c.maxBlockAgeS, 8);
     assert.equal(c.liqAtRiskHf, 1.15);
     assert.throws(() => loadConfig({ APEX_MAX_ROLLING_REVERT_GAS_USD: "-1" }), /APEX_MAX_ROLLING_REVERT_GAS_USD/);
     assert.throws(() => loadConfig({ APEX_TREASURY_ADDRESS: "0x12" }), /not an address/);
     const k = createKeeper({ rpc: { call: async () => { throw new Error("offline"); }, batch: async () => [] }, config: c, artifact: executorArtifact(), mids: async () => ({}), stateDir: tmp("def"), borrowerCachePath: path.join(tmp("def2"), "b.json") });
-    assert.equal(k.state.breaker.maxRollingRevertGasUsd, 5);
+    assert.equal(k.state.breaker.maxRollingRevertGasUsd, 75);
     assert.equal(k.state.breaker.cooldownMs, 60_000);
   });
 });
@@ -794,13 +794,13 @@ describe("pre-sign guards", () => {
   });
 
   test("the operator HYPE floor is a hard halt; a send that would cross it is skipped", async () => {
-    const low = armed({ balance: (10n * E18) / 100n });                      // 0.1 HYPE < 0.15
+    const low = armed({ balance: (10n * E18) / 100n });                      // 0.1 HYPE < 0.50
     const r = await low.k.maybeExecute(plan(), gctx(16));
     assert.equal(r.status, "HALT_OPERATOR_HYPE_FLOOR");
     assert.ok(fs.existsSync(path.join(low.dir, "HALT")));
     assert.equal(low.k.state.breaker.canBroadcast().ok, false);
     assert.equal(low.sent.length, 0);
-    const edge = armed({ balance: (15n * E18) / 100n + 10n ** 12n });         // floor + 0.000001 HYPE < floor + worst case
+    const edge = armed({ balance: E18 / 2n + 10n ** 12n });         // floor + 0.000001 HYPE < floor + worst case
     assert.equal((await edge.k.maybeExecute(plan(), gctx(16))).status, "SKIP_OPERATOR_HYPE_LOW");
     assert.equal(edge.k.state.breaker.canBroadcast().ok, true, "skipped, not halted");
   });
@@ -884,7 +884,10 @@ describe("pre-sign guards", () => {
     assert.equal(fs.existsSync(path.join(s.dir, "HALT")), false, "no self-halt");
     t.v += 61_000;
     assert.equal(s.k.state.breaker.canBroadcast().ok, true);
-    receipt = { status: 0, gasUsed: 480_000n, gasPrice: gwei(250), logs: [] };   // 0.12 HYPE = $6 burned by one revert
+    s.k.state.breaker.record({ status: "TX_REVERTED_ONCHAIN", gasWei: ethers.parseEther("1.4"), hypeUsd: 50 }); // $70 burned
+    assert.ok(!fs.existsSync(path.join(s.dir, "HALT")), "one loss below the $75 rolling cap stays recoverable");
+    t.v += 61_000;
+    receipt = { status: 0, gasUsed: 480_000n, gasPrice: gwei(250), logs: [] };   // $6 crosses the $75 rolling cap
     assert.equal((await s.k.maybeExecute(plan({ bid: { ok: true, perGasWei: gwei(1) } }), gctx(16))).status, "TX_REVERTED_ONCHAIN");
     assert.ok(fs.existsSync(path.join(s.dir, "HALT")), "the rolling revert-gas budget halts");
     assert.equal((await s.k.maybeExecute(plan(), gctx(16))).status, "BREAKER_BLOCKED");
@@ -922,16 +925,14 @@ describe("startup checks", () => {
     return createKeeper({ rpc, config, artifact: art, signer: operator, mids: async () => ({}), stateDir: dir, borrowerCachePath: path.join(dir, "b.json"), poolsList: [] });
   }
 
-  test("armed: the operator must not be on big blocks (eth_usingBigBlocks); unsupported is tolerated, anything else fails closed", async () => {
+  test("armed: the operator must not be on big blocks (eth_usingBigBlocks); unsupported or unknown answers fail closed", async () => {
     const ok = await initKeeper().init();
     assert.equal(ok.armed, true);
     assert.deepEqual(ok.bigBlocks, { checked: true, usingBigBlocks: false });
     assert.equal(ok.hyperlend.ok, true);
     assert.equal(ok.treasuryChecked, true);
     await assert.rejects(initKeeper({ bigBlocks: true }).init(), (e) => /BIG blocks/.test(e.message) && /APEX_DEPLOY_ARMED=1 node mev_bot\/hl_big_blocks\.mjs --off --broadcast/.test(e.message));
-    const unsupported = await initKeeper({ bigBlocks: Object.assign(new Error("Method not found"), { code: -32601 }) }).init();
-    assert.equal(unsupported.armed, true);
-    assert.equal(unsupported.bigBlocks.checked, false);
+    await assert.rejects(initKeeper({ bigBlocks: Object.assign(new Error("Method not found"), { code: -32601 }) }).init(), /refusing to arm/);
     await assert.rejects(initKeeper({ bigBlocks: Object.assign(new Error("ECONNRESET https://n.example/KEY123"), { transport: true }) }).init(), (e) => /refusing to arm/.test(e.message) && !e.message.includes("KEY123"));
     await assert.rejects(initKeeper({ bigBlocks: "0x1" }).init(), /refusing to arm/);
   });
@@ -1053,7 +1054,7 @@ describe("telemetry and shipped files", () => {
     const parsed = Object.fromEntries(env.split(/\r?\n/).filter((l) => /^[A-Z0-9_]+=/.test(l)).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
     const c = loadConfig(parsed);
     assert.equal(c.liveArmed, false, "the template itself loads, disarmed");
-    assert.equal(c.maxRollingRevertGasUsd, 5);
+    assert.equal(c.maxRollingRevertGasUsd, 75);
   });
 
   test("setup_tokyo_vps.sh is hardened: strict mode, umask, no root run, no curl|bash, pinned Node hash, 600 .env, firewall, sshd", () => {

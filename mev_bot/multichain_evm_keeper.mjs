@@ -22,6 +22,9 @@ const SEALED_RUNTIME_KECCAK = "0c6a4be33d243efd3272974b39e2ec89901527153537d27e2
 const UNIT = 10n ** 18n;
 const MAX_HEAD_AGE_S = 30n;
 const PENDING_SCHEMA = "APEX_MULTICHAIN_PENDING_V1";
+const PENDING_DROP_GRACE_MS = 60_000;
+const FLASH_MORPHO = 1;
+const FLASH_AAVE = 2;
 const HASH = /^0x[0-9a-f]{64}$/i;
 const RPC_OPTIONS = { timeoutMs: 4000, retries: 0, userAgent: "APEX-MEV/2.5" };
 const STEP = "(uint8 kind,address target,address tokenIn,address tokenOut,bool zeroForOne,uint160 sqrtPriceLimitX96,bytes callData)";
@@ -30,6 +33,7 @@ const EXECUTOR = new ethers.Interface([
   "function operator() view returns (address)",
   "function paused() view returns (bool)",
   "function treasury() view returns (address)",
+  `function executeMorphoFlashArb(address morpho,address asset,uint256 amount,${PLAN})`,
   `function executeAaveLiquidation((uint8 flashKind,address flashLender,address aavePool,address collateralAsset,address debtAsset,address borrower,uint256 debtToCover,uint256 minProfit,${STEP}[] swapBackSteps))`,
   `function executeV3FlashArb(address pool,bool zeroForOne,uint256 amountOut,address borrowToken,address repayToken,${PLAN})`,
   `function executeMorphoLiquidation(address morpho,(address loanToken,address collateralToken,address oracle,address irm,uint256 lltv),address borrower,uint256 seizedAssets,uint256 repaidShares,${PLAN})`,
@@ -45,6 +49,7 @@ const EXECUTOR = new ethers.Interface([
 const READ = new ethers.Interface([
   "function getUserAccountData(address) view returns (uint256,uint256,uint256,uint256,uint256,uint256)",
   "function decimals() view returns (uint8)",
+  "function balanceOf(address) view returns (uint256)",
   "function latestRoundData() view returns (uint80,int256,uint256,uint256,uint80)",
 ]);
 
@@ -138,6 +143,10 @@ function positiveUint(value) {
 }
 
 function poolStep(raw) {
+  if (raw?.kind === 3) {
+    requireThat(typeof raw.callData === "string" && /^0x[0-9a-f]{8}(?:[0-9a-f]{2}){0,16384}$/i.test(raw.callData), "ROUTE_CONFIG_INVALID");
+    return [3, address(raw.target), address(raw.tokenIn), address(raw.tokenOut), false, 0n, raw.callData];
+  }
   requireThat(raw && [1, 2].includes(raw.kind) && typeof raw.zeroForOne === "boolean", "ROUTE_CONFIG_INVALID");
   return [raw.kind, address(raw.target), address(raw.tokenIn), address(raw.tokenOut), raw.zeroForOne, 0n, "0x"];
 }
@@ -146,21 +155,28 @@ export function routeAllowed(profile, routePath) {
   return profile.paths.includes(routePath) && (profile.mode !== PASSIVE_CRASH_WATCHDOG || routePath === "C");
 }
 
-export function buildRoute(profile, raw) {
+export function buildRoute(profile, raw, morpho = profile.morpho ?? null) {
   requireThat(raw && routeAllowed(profile, raw.path), "PATH_NOT_ALLOWED");
   requireThat(Array.isArray(raw.steps) && raw.steps.length <= 4, "ROUTE_CONFIG_INVALID");
   const steps = raw.steps.map(poolStep);
   const targets = steps.map((step) => step[1]);
   const profitUsdFeed = address(raw.profitUsdFeed);
+  if (raw.path === "A") {
+    const lender = address(raw.morpho ?? morpho);
+    const profitToken = address(raw.loanToken);
+    const amount = positiveUint(raw.amountIn);
+    return { path: "A", targets: [lender, ...targets], profitToken, profitUsdFeed,
+      call: (minProfit) => EXECUTOR.encodeFunctionData("executeMorphoFlashArb", [lender, profitToken, amount, [minProfit, steps]]) };
+  }
   if (raw.path === "C") {
     const pool = profile.aavePool;
     const collateral = address(raw.collateralAsset);
     const profitToken = address(raw.debtAsset);
     const borrower = address(raw.borrower);
     const debt = positiveUint(raw.debtToCover);
-    return { path: "C", targets: [pool, ...targets], profitToken, profitUsdFeed, borrower,
-      call: (minProfit) => EXECUTOR.encodeFunctionData("executeAaveLiquidation",
-        [[2, pool, pool, collateral, profitToken, borrower, debt, minProfit, steps]]) };
+    return { path: "C", targets: [pool, ...(morpho ? [morpho] : []), ...targets], profitToken, profitUsdFeed, borrower, debt, morpho,
+      call: (minProfit, useMorpho = false) => EXECUTOR.encodeFunctionData("executeAaveLiquidation",
+        [[useMorpho ? FLASH_MORPHO : FLASH_AAVE, useMorpho ? morpho : pool, pool, collateral, profitToken, borrower, debt, minProfit, steps]]) };
   }
   if (raw.path === "D") {
     const pool = address(raw.pool);
@@ -172,14 +188,14 @@ export function buildRoute(profile, raw) {
       call: (minProfit) => EXECUTOR.encodeFunctionData("executeV3FlashArb",
         [pool, raw.zeroForOne, amountOut, borrowToken, profitToken, [minProfit, steps]]) };
   }
-  const morpho = address(raw.morpho);
+  const lender = address(raw.morpho);
   const profitToken = address(raw.loanToken);
   const market = [profitToken, address(raw.collateralToken), address(raw.oracle), address(raw.irm), positiveUint(raw.lltv)];
   const borrower = address(raw.borrower);
   const shares = positiveUint(raw.repaidShares);
-  return { path: "E", targets: [morpho, ...targets], profitToken, profitUsdFeed,
+  return { path: "E", targets: [lender, ...targets], profitToken, profitUsdFeed,
     call: (minProfit) => EXECUTOR.encodeFunctionData("executeMorphoLiquidation",
-      [morpho, market, borrower, 0n, shares, [minProfit, steps]]) };
+      [lender, market, borrower, 0n, shares, [minProfit, steps]]) };
 }
 
 async function usdPrice(rpc, feed, tag, timestamp) {
@@ -198,11 +214,16 @@ export async function priceRoute({ rpc, config, route, executor, block, fees }) 
   const tag = block.number;
   const timestamp = quantity(block.timestamp);
   requireThat(routeAllowed(config.profile, route.path), "PATH_NOT_ALLOWED");
+  let useMorpho = false;
   if (route.path === "C") {
     const [, debt, , , , hf] = await read(rpc, config.profile.aavePool, READ, "getUserAccountData", [route.borrower], tag);
     if (debt === 0n || hf >= UNIT) return { status: "BORROWER_NOT_LIQUIDATABLE" };
+    if (route.morpho) {
+      const [balance] = await read(rpc, route.profitToken, READ, "balanceOf", [route.morpho], tag);
+      useMorpho = balance >= route.debt;
+    }
   }
-  const tx = (minimum) => ({ from: executor.from, to: executor.address, data: route.call(minimum) });
+  const tx = (minimum) => ({ from: executor.from, to: executor.address, data: route.call(minimum, useMorpho) });
   const args = (transaction, blockTag) => [transaction, blockTag, ...(executor.overrides ? [executor.overrides] : [])];
   let gross;
   try {
@@ -275,7 +296,27 @@ function flushFile(file) {
   syncDirectory(path.dirname(file));
 }
 
-export function createKeeper({ config, rpc, executor, artifact, routes, signer = null, stateRoot = STATE_ROOT, now = Date.now }) {
+function pidActive(pid) {
+  if (!/^\d{1,10}$/.test(pid) || Number(pid) <= 0 || Number(pid) > 0x7fffffff) return true;
+  try { process.kill(Number(pid), 0); } catch (err) { return err.code !== "ESRCH"; }
+  return true;
+}
+
+function configuredRoutes(config) {
+  return config.routesFile ? JSON.parse(fs.readFileSync(config.routesFile, "utf8")) : config.routes;
+}
+
+function buildRoutes(config, raw) {
+  requireThat(Array.isArray(raw) && raw.length <= 64, "ROUTE_CONFIG_INVALID");
+  if (raw.length) {
+    requireThat(config.nativeUsdFeed && config.minNetUsdE18 > 0n, "PRICE_CONFIG_REQUIRED");
+    requireThat(!config.profile.rollup || config.rollupFeeWei > 0n, "ROLLUP_FEE_BUDGET_REQUIRED");
+  }
+  return raw.map((value) => buildRoute(config.profile, value, config.morpho));
+}
+
+export function createKeeper({ config, rpc, executor, artifact, routes = [], routeProviderFn = null,
+  signer = null, stateRoot = STATE_ROOT, now = Date.now }) {
   const dir = path.join(stateRoot, "chains", config.name);
   const haltFile = path.join(dir, "HALT");
   const pendingFile = path.join(dir, "pending_tx.json");
@@ -307,16 +348,37 @@ export function createKeeper({ config, rpc, executor, artifact, routes, signer =
     const rollupFee = uint(record.rollupFeeWei);
     const nativeUsd = positiveUint(record.nativeUsdE18);
     const receipt = await rpc.call("eth_getTransactionReceipt", [record.hash]);
-    if (!receipt) return "PENDING_TX_UNRECONCILED";
-    requireThat(isValidMinedReceipt(receipt, record.hash), "RECEIPT_INVALID");
-    const gasUsed = quantity(receipt.gasUsed);
-    const gasPrice = receipt.effectiveGasPrice == null ? maxFee : quantity(receipt.effectiveGasPrice);
-    requireThat(gasUsed <= gasLimit && gasPrice <= maxFee, "RECEIPT_INVALID");
+    let outcome;
+    let gasWei = gasLimit * maxFee + rollupFee;
+    if (receipt === null) {
+      const recordedAt = record.signedAtMs ?? fs.statSync(pendingFile).mtimeMs;
+      if (!Number.isFinite(recordedAt) || now() - recordedAt < PENDING_DROP_GRACE_MS) return "PENDING_TX_UNRECONCILED";
+      const nonce = uint(record.nonce);
+      const [tx, latest, pending] = await Promise.all([
+        rpc.call("eth_getTransactionByHash", [record.hash]),
+        rpc.call("eth_getTransactionCount", [executor.from, "latest"]).then(quantity),
+        rpc.call("eth_getTransactionCount", [executor.from, "pending"]).then(quantity),
+      ]);
+      if (await rpc.call("eth_getTransactionReceipt", [record.hash]) !== null) return "PENDING_TX_UNRECONCILED";
+      if (tx === null && latest === nonce && pending === nonce) {
+        fs.unlinkSync(pendingFile);
+        syncDirectory(dir);
+        return "PENDING_TX_DROPPED";
+      }
+      if (latest <= nonce || pending < latest) return "PENDING_TX_UNRECONCILED";
+      outcome = "RECONCILED_NONCE_ADVANCED";
+    } else {
+      requireThat(isValidMinedReceipt(receipt, record.hash), "RECEIPT_INVALID");
+      const gasUsed = quantity(receipt.gasUsed);
+      const gasPrice = receipt.effectiveGasPrice == null ? maxFee : quantity(receipt.effectiveGasPrice);
+      requireThat(gasUsed <= gasLimit && gasPrice <= maxFee, "RECEIPT_INVALID");
+      gasWei = gasUsed * (gasPrice || maxFee) + rollupFee;
+      outcome = receipt.status === "0x1" ? "TX_MINED_SUCCESS" : "TX_REVERTED_ONCHAIN";
+    }
     requireThat(breaker.verifyPersisted().ok, "BREAKER_STATE_UNVERIFIED");
-    const outcome = receipt.status === "0x1" ? "TX_MINED_SUCCESS" : "TX_REVERTED_ONCHAIN";
     // Breaker calls its rolling USD price input hypeUsd for historical reasons.
-    const charged = breaker.record({ status: receipt.status === "0x1" ? "EXECUTED_PROFIT_CAPTURED" : outcome,
-      gasWei: gasUsed * (gasPrice || maxFee) + rollupFee, txHash: record.hash, hypeUsd: Number(ethers.formatEther(nativeUsd)) });
+    const charged = breaker.record({ status: outcome === "TX_MINED_SUCCESS" ? "EXECUTED_PROFIT_CAPTURED" : outcome,
+      gasWei, txHash: record.hash, hypeUsd: Number(ethers.formatEther(nativeUsd)) });
     requireThat(charged.ok, "CHARGE_NOT_PERSISTED");
     flushFile(breakerFile);
     fs.unlinkSync(pendingFile);
@@ -326,9 +388,21 @@ export function createKeeper({ config, rpc, executor, artifact, routes, signer =
 
   async function tick() {
     let lock;
+    const claimName = `keeper.lock.${process.pid}.${randomUUID()}`;
+    const claimPath = path.join(dir, claimName);
+    let claimed = false;
     const lockFile = path.join(dir, "keeper.lock");
     try {
       fs.mkdirSync(dir, { recursive: true });
+      fs.closeSync(fs.openSync(claimPath, "wx", 0o600));
+      claimed = true;
+      // Publish a PID-specific claim before inspecting the legacy lock. Concurrent reclaimers cannot both proceed.
+      for (const name of fs.readdirSync(dir)) {
+        const contender = /^keeper\.lock\.(\d+)\.[0-9a-f-]+$/.exec(name);
+        if (!contender || name === claimName) continue;
+        if (pidActive(contender[1])) return { status: "KEEPER_LOCK_PRESENT" };
+      }
+      if (present(lockFile) && !pidActive(fs.readFileSync(lockFile, "utf8").trim())) fs.unlinkSync(lockFile);
       try {
         lock = fs.openSync(lockFile, "wx", 0o600);
       } catch (err) {
@@ -346,6 +420,7 @@ export function createKeeper({ config, rpc, executor, artifact, routes, signer =
         fs.closeSync(lock);
         fs.unlinkSync(lockFile);
       }
+      if (claimed) fs.unlinkSync(claimPath);
     }
   }
 
@@ -355,7 +430,8 @@ export function createKeeper({ config, rpc, executor, artifact, routes, signer =
     // Receipt lookups are allowed while halted. Dry run never mutates a live journal or breaker.
     if (present(pendingFile)) return breaker ? reconcile(breaker) : "PENDING_TX_UNRECONCILED";
     if (halted()) return "HALT_FILE_PRESENT";
-    if (!routes.length) return "NO_ROUTES_CONFIGURED";
+    const dynamic = routeProviderFn || config.routesFile;
+    if (!dynamic && !routes.length) return "NO_ROUTES_CONFIGURED";
     const block = await rpc.call("eth_getBlockByNumber", ["latest", false]);
     requireThat(block && quantity(block.number) > 0n, "HEAD_INVALID");
     const timestamp = quantity(block.timestamp);
@@ -363,11 +439,17 @@ export function createKeeper({ config, rpc, executor, artifact, routes, signer =
     requireThat(timestamp <= wall + 2n && wall - timestamp <= MAX_HEAD_AGE_S, "HEAD_STALE");
     const fees = feePlan({ baseFeeWei: quantity(block.baseFeePerGas), maxGasWei: config.maxBaseFeeWei, priorityWei: config.priorityWei });
     if (!fees.ok || fees.maxFeePerGas === 0n) return "GAS_PRICE_OUT_OF_BOUNDS";
+    const activeRoutes = dynamic
+      ? buildRoutes(config, routeProviderFn ? await routeProviderFn({ config, rpc, block }) : configuredRoutes(config))
+      : routes;
+    if (!activeRoutes.length) return "NO_ROUTES_CONFIGURED";
+    const scanExecutor = dynamic && executor.overrides
+      ? virtualExecutorOverrides(artifact, [...new Set(activeRoutes.flatMap((route) => route.targets))]) : executor;
     let last = "NO_PROFITABLE_ROUTE";
-    for (const [routeIndex, route] of routes.entries()) {
+    for (const [routeIndex, route] of activeRoutes.entries()) {
       if (halted()) return "HALT_FILE_PRESENT";
       let priced;
-      try { priced = await priceRoute({ rpc, config, route, executor, block, fees }); } catch (err) {
+      try { priced = await priceRoute({ rpc, config, route, executor: scanExecutor, block, fees }); } catch (err) {
         last = errorCode(err);
         continue;
       }
@@ -405,7 +487,7 @@ export function createKeeper({ config, rpc, executor, artifact, routes, signer =
     const hash = ethers.keccak256(raw);
     try {
       atomicJson(pendingFile, { schema: PENDING_SCHEMA, chainId: config.profile.chainId,
-        operator: executor.from, executor: executor.address, hash, nonce: latest.toString(),
+        operator: executor.from, executor: executor.address, hash, nonce: latest.toString(), signedAtMs: now(),
         gasLimit: priced.gasLimit.toString(), maxFeePerGas: fees.maxFeePerGas.toString(),
         rollupFeeWei: config.rollupFeeWei.toString(), nativeUsdE18: priced.nativeUsd.toString() }, true);
     } catch {
@@ -445,14 +527,11 @@ async function prepare(config, env, preflight) {
       requireThat(config.maxDailyGasWei > 0n, "DAILY_GAS_BUDGET_REQUIRED");
     }
     const artifact = checkedArtifact();
-    requireThat(Array.isArray(config.routes) && config.routes.length <= 64, "ROUTE_CONFIG_INVALID");
-    const routes = config.routes.map((value) => buildRoute(profile, value));
+    const routes = buildRoutes(config, configuredRoutes(config));
     const executor = config.executor
       ? await verifyExecutor(rpc, config, artifact)
       : virtualExecutorOverrides(artifact, [...new Set(routes.flatMap((route) => route.targets))]);
     report.executor = config.executor ? "VERIFIED" : "VIRTUAL";
-    if (routes.length) requireThat(config.nativeUsdFeed && config.minNetUsdE18 > 0n, "PRICE_CONFIG_REQUIRED");
-    if (profile.rollup && routes.length) requireThat(config.rollupFeeWei > 0n, "ROLLUP_FEE_BUDGET_REQUIRED");
     report.routes = routes.length;
     if (preflight) {
       report.deploymentConfigured = Boolean(config.executor && config.operator && config.maxDailyGasWei > 0n && routes.length);
@@ -464,6 +543,7 @@ async function prepare(config, env, preflight) {
       requireThat(typeof key === "string" && /^(?:0x)?[0-9a-f]{64}$/i.test(key), "OPERATOR_KEY_REQUIRED");
       signer = new ethers.Wallet(key);
       requireThat(signer.address === executor.from, "OPERATOR_MISMATCH");
+      if (profile.chainId === 999) requireThat(await rpc.call("eth_usingBigBlocks", [executor.from]) === false, "SMALL_BLOCKS_UNVERIFIED");
     }
     return { ...report, status: "READY_FOR_SIMULATION", keeper: createKeeper({ config, rpc, executor, artifact, routes, signer }) };
   } catch (err) {
