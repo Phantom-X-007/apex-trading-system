@@ -10,6 +10,8 @@ Covers, offline and read-only:
   3. apex/app/war_room_data.py: `stage1_live_fleet` (3 contracts verified from source, launch lock 18/18, 14 sleeves,
      summary) and the audit fingerprint covering all 8 promoted live-signing bot folders.
   4. apex/app/cockpit_data.py: the pure `stage1_fleet_summary` attached to the 5-second brief.
+  5. Wave 59 PR-A4: apex/app/apex2_data.py `cockpit()` wires the live `stage1_live_fleet` into that brief (failing closed), and
+     apex/ops/telegram_kill_bridge.py writes the Wave 58 v3 / Felix / Atom HALT files on fleet-wide and mev_bot halts.
 """
 from __future__ import annotations
 
@@ -28,9 +30,11 @@ import pandas as pd
 import pytest
 
 from apex import telegram_killswitch_bot as tg
+from apex.app import apex2_data as A2
 from apex.app import cockpit_data as CD
 from apex.app import kill_status as KS
 from apex.app import war_room_data as WR
+from apex.ops import telegram_kill_bridge as TKB
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -813,8 +817,159 @@ def test_the_5_second_brief_embeds_the_stage1_summary():
 
 
 # =====================================================================================================================
+# 4b. Wave 59 PR-A4: live cockpit() wiring of stage1_live_fleet
+# =====================================================================================================================
+@pytest.fixture
+def quiet_cockpit(monkeypatch):
+    """Stub only the two heavy offline suites cockpit() pulls in; everything Stage 1 runs for real."""
+    monkeypatch.setattr(A2, "_build_flashloan_mev_suite", lambda *a, **k: {"available": False, "live_order_capable": False})
+    monkeypatch.setattr(A2, "_load_total_system_12pillar_suite", lambda *a, **k: {"available": False, "live_order_capable": False})
+    A2._cache.clear()
+    yield
+    A2._cache.clear()
+
+
+@pytest.mark.parametrize("role", ["owner", "viewer"])
+def test_live_cockpit_brief_carries_the_stage1_fleet_summary(tmp_path, quiet_cockpit, role):
+    _write(_paper(tmp_path) / "GLOBAL_HALT", json.dumps({"source": "telegram_killswitch_bot"}))
+    res = A2.cockpit(tmp_path, role=role, ttl_s=0.0, total_system_wait_s=0.0)
+    s1 = res["brief"]["stage1_fleet_summary"]
+    assert s1["available"] is True and s1["source"] == "war_room.stage1_live_fleet" and s1["viewer_safe"] is True
+    assert s1["total_sleeves"] == 14 and s1["live_signer_ready_count"] == 12
+    assert s1["runtime_available"] is True and s1["global_halt_active"] is True
+    assert s1["halted_count"] == 14 and s1["armed_count"] == 0 and s1["unknown_count"] == 0
+    assert s1["status_tone"] == "warn" and "GLOBAL HALT" in s1["headline"]
+    # The cockpit reuses exactly the War-Room payload's summary (same root, no drift between panels)
+    expected = CD.build_stage1_fleet_summary(WR.build_stage1_live_fleet(root=tmp_path))
+    assert s1 == expected
+    assert "stage1_live_fleet" not in res and "stage1_live_fleet" not in res["brief"]  # only the compact summary is emitted
+    blob = json.dumps(res["brief"], allow_nan=False)
+    assert '"execution_rails"' not in blob and '"signer_locks"' not in blob and '"bots"' not in blob
+
+
+def test_live_cockpit_stage1_counts_on_this_checkout(quiet_cockpit):
+    fleet = A2._cockpit_stage1_live_fleet(ROOT)
+    assert isinstance(fleet, dict) and fleet["summary"]["total_sleeves"] == 14
+    s1 = CD.build_stage1_fleet_summary(fleet)
+    assert s1["available"] is True and s1["live_signer_ready_count"] == 12
+    assert s1["launch_lock_verified_files"] == s1["launch_lock_locked_file_count"] and s1["launch_lock_verified_files"] > 0
+    assert s1["drift_blocked"] is True and isinstance(s1["gas_breached_count"], int)
+
+
+def test_live_cockpit_fails_closed_when_the_stage1_fleet_raises(tmp_path, quiet_cockpit, monkeypatch):
+    def boom(*_a, **_k):
+        raise RuntimeError("stage1 fleet exploded")
+
+    monkeypatch.setattr(WR, "build_stage1_live_fleet", boom)
+    res = A2.cockpit(tmp_path, role="owner", ttl_s=0.0, total_system_wait_s=0.0)
+    s1 = res["brief"]["stage1_fleet_summary"]
+    assert s1["available"] is True and s1["runtime_available"] is False           # WR's STAGE1_FLEET_ERROR payload
+    assert s1["status_tone"] == "bad" and "failed closed" in s1["headline"]
+    assert s1["armed_count"] is None and s1["halted_count"] is None
+    assert "exploded" not in json.dumps(res, default=str)
+
+    monkeypatch.setattr(WR, "_stage1_unavailable", boom)
+    A2._cache.clear()
+    res2 = A2.cockpit(tmp_path, role="viewer", ttl_s=0.0, total_system_wait_s=0.0)
+    s1b = res2["brief"]["stage1_fleet_summary"]
+    assert s1b["available"] is False and s1b["source"] == "NOT_LOADED"
+    assert res2["brief"]["health_grade"] == res["brief"]["health_grade"]          # Stage 1 never moves the book grade
+
+
+# =====================================================================================================================
+# 4c. Wave 59 PR-A4: apex/ops/telegram_kill_bridge.py writes the Wave 58 v3 / Felix / Atom HALT files
+# =====================================================================================================================
+WAVE58_HALT_RELS = ("mev_bot_v3/HALT", "mev_bot/felix_HALT", "mev_bot_atom/HALT")
+
+
+def _kill_bridge(root: Path) -> TKB.TelegramKillBridge:
+    return TKB.TelegramKillBridge(
+        TKB.BridgeConfig(root=root, owner_chat_id=OWNER, bot_token="unit-test-bridge-token"),
+        transport=lambda _m, _p, _t: {"ok": True, "result": {"message_id": 1}},
+    )
+
+
+def test_bridge_mev_family_targets_are_the_ones_the_wave58_keepers_read():
+    assert set(TKB.MEV_FAMILY_HALT_TARGETS.values()) == {"mev_bot/v3/HALT", *WAVE58_HALT_RELS}
+    # Same three files as the phone bot's surgical targets (one source of truth for what the keepers obey)
+    assert set(WAVE58_HALT_RELS) == set(tg.SURGICAL_MEV_TARGETS.values())
+    assert len(TKB.MANAGED_HALT_TARGETS) == 22                                      # carry_exec + 10 desks + 11 bots
+
+
+@pytest.mark.parametrize("command,code", [("/halt all", "GLOBAL_HALT_WRITTEN"), ("/kill_bots all", "BOTS_KILLED")])
+def test_bridge_fleet_wide_halt_writes_v3_felix_and_atom_halts(tmp_path, command, code):
+    paper = _paper(tmp_path)
+    res = _kill_bridge(tmp_path).handle_update(_upd(1, command), now_s=NOW_S)
+    assert res.ok is True and res.code == code
+    for rel in ("GLOBAL_HALT", "mev_bot/HALT", "mev_bot/v3/HALT", *WAVE58_HALT_RELS):
+        assert (paper / rel).is_file(), rel
+        assert f"state/paper/{rel}" in res.written_paths, rel
+        doc = json.loads((paper / rel).read_text(encoding="utf-8"))
+        assert doc["marker"] == TKB.HALT_MARKER
+    assert len(res.written_paths) == len(set(res.written_paths))
+    assert res.details["wrote"] == len(res.written_paths) and res.details["preserved"] == 0
+    assert "Felix/Atom" in (res.reply_text or "")
+    assert not (tmp_path / "state" / "mainnet" / "ARMED").exists()
+
+    # Each Wave 58 sleeve is halted by its OWN file, not only by GLOBAL_HALT / mev_bot/HALT
+    (paper / "GLOBAL_HALT").unlink()
+    (paper / "mev_bot" / "HALT").unlink()
+    rows = _rows(KS.stage1_runtime(tmp_path, now=NOW))
+    for sid in ("mev_bot_v3", "mev_bot_felix_v3", "mev_bot_atom"):
+        assert rows[sid]["halt_state"] == "halted", sid
+
+
+def test_bridge_halt_all_preserves_a_trip_the_felix_keeper_wrote_itself(tmp_path):
+    paper = _paper(tmp_path)
+    _write(paper / "mev_bot" / "felix_HALT", "BREAKER: felix revert gas\n")
+    res = _kill_bridge(tmp_path).handle_update(_upd(1, "/halt all"), now_s=NOW_S)
+    assert res.ok is True and res.code == "GLOBAL_HALT_WRITTEN"
+    assert (paper / "mev_bot" / "felix_HALT").read_text(encoding="utf-8") == "BREAKER: felix revert gas\n"
+    assert res.details["preserved"] == 1
+    assert (paper / "mev_bot_v3" / "HALT").is_file() and (paper / "mev_bot_atom" / "HALT").is_file()
+
+
+@pytest.mark.parametrize("command", ["/halt mev_bot", "/kill_bots mev_bot"])
+def test_bridge_mev_bot_target_halts_the_whole_mev_family(tmp_path, command):
+    paper = _paper(tmp_path)
+    res = _kill_bridge(tmp_path).handle_update(_upd(1, command), now_s=NOW_S)
+    assert res.ok is True
+    for rel in ("mev_bot/HALT", "mev_bot/v3/HALT", *WAVE58_HALT_RELS):
+        assert (paper / rel).is_file(), rel
+        assert f"state/paper/{rel}" in res.written_paths, rel
+    assert not (paper / "GLOBAL_HALT").exists()                                     # a target halt is not a global halt
+    assert not (paper / "sui_mev_bot" / "HALT").exists()
+
+
+def test_bridge_non_mev_target_halt_writes_no_mev_family_file(tmp_path):
+    paper = _paper(tmp_path)
+    res = _kill_bridge(tmp_path).handle_update(_upd(1, "/halt sui_mev_bot"), now_s=NOW_S)
+    assert res.ok is True and res.written_paths == ("state/paper/sui_mev_bot/HALT",)
+    for rel in ("mev_bot/v3/HALT", *WAVE58_HALT_RELS):
+        assert not (paper / rel).exists(), rel
+
+
+def test_strangers_cannot_reach_the_bridge_mev_family_halts(tmp_path):
+    res = _kill_bridge(tmp_path).handle_update(_upd(1, "/halt all", chat=STRANGER), now_s=NOW_S)
+    assert res.ok is False and res.code == "AUTH_DENIED"
+    assert not _paper(tmp_path).exists() or not any((_paper(tmp_path) / rel).exists() for rel in WAVE58_HALT_RELS)
+
+
+# =====================================================================================================================
 # 5. lane
 # =====================================================================================================================
+def test_wave59_a4_is_pure_lane_a():
+    files = [
+        "apex/app/apex2_data.py",
+        "apex/ops/telegram_kill_bridge.py",
+        "tests/test_wave59_full_app_readiness_doctor.py",
+        "tests/test_wave57_truth_preflight_perf.py",
+        "tests/test_wave59_stage1_telemetry_and_killswitch.py",
+    ]
+    res = LG.evaluate_paths(files, pr_labels=[], require_lane_b_label=True)
+    assert res["ok"] is True and res["verdict"] == "PASS_LANE_A" and res["lane_b_files"] == []
+
+
 def test_wave59_a1_is_pure_lane_a():
     files = [
         "apex/app/kill_status.py",

@@ -209,9 +209,28 @@ def _make_live_preflight_fixture(root: Path, *, now_ms: int = BASE_NOW_MS) -> Pa
         "clock": {"skew_s": "0.1", "prev_skew_s": "0.1", "at": RECENT_ISO},
     })
     # Live non-sample DR drill snapshot (<24h)
-    dr_snap = DRV.build_dr_drill_snapshot(DRV.sample_fixtures(now_ms), now_ms=now_ms)
-    _write_json(root / "state" / "dr_drill.json", dr_snap)
+    _write_json(root / "state" / "dr_drill.json", _live_dr_snapshot(now_ms))
     return root
+
+
+def _live_dr_fixtures(now_ms: int) -> dict:
+    """DR1-DR9 fixtures observed on the live host: still all-PASS, but NOT the built-in offline sample.
+
+    PR #487 rejects any snapshot whose drills hash to ``DRV.sample_fixtures`` output (whatever ``now_ms`` is), so the
+    positive fixture must carry genuinely different observations: the real server host id, its peer and gas wallet.
+    """
+    fx = copy.deepcopy(DRV.sample_fixtures(now_ms))
+    fx[DRV.DR1]["gas_wallet_hype_usd"] = "80"
+    fx[DRV.DR5]["apex_host_id"] = "tokyo-vps-01"
+    fx[DRV.DR5]["peer_host_id"] = "pc-home-3"
+    return fx
+
+
+def _live_dr_snapshot(now_ms: int) -> dict:
+    snap = DRV.build_dr_drill_snapshot(_live_dr_fixtures(now_ms), now_ms=now_ms)
+    assert snap["all_drills_passed"] is True and DRV.verify_dr_drill_snapshot(snap)
+    assert hashlib.sha256(TGP._canonical_json(snap["drills"])).hexdigest() != TGP._DR_BUILTIN_SAMPLE_DRILLS_SHA256
+    return snap
 
 
 def test_tuesday_golive_preflight_zero_testnet_strict_armed_bytecode_server_key_oms_drift_and_dr_drill(
@@ -274,8 +293,17 @@ def test_tuesday_golive_preflight_zero_testnet_strict_armed_bytecode_server_key_
     assert "STAGGER_FULL_PASS" in g_oms["detail"] and "FOREIGN_HALT_REDUCE" in g_oms["detail"]
 
     # 6. DR drill gate passes live non-sample, rejects offline SAMPLE_NOW_MS and missing file
-    assert {g["gate_id"]: g for g in t2_ok["gates"]}["dr_drill"]["category"] == TGP.CATEGORY_SYSTEM_OK
-    sample_dr = DRV.build_dr_drill_snapshot(DRV.sample_fixtures(DRV.SAMPLE_NOW_MS), now_ms=DRV.SAMPLE_NOW_MS)
+    g_dr_ok = {g["gate_id"]: g for g in t2_ok["gates"]}["dr_drill"]
+    assert g_dr_ok["category"] == TGP.CATEGORY_SYSTEM_OK and g_dr_ok["ok"] is True
+    # PR #487: the built-in sample drills re-stamped with a live, fresh now_ms are still sample provenance
+    restamped_sample_dr = DRV.build_dr_drill_snapshot(DRV.sample_fixtures(BASE_NOW_MS), now_ms=BASE_NOW_MS)
+    assert DRV.verify_dr_drill_snapshot(restamped_sample_dr)
+    _write_json(root / "state" / "dr_drill.json", restamped_sample_dr)
+    t2_restamped = TGP.evaluate_live_account_track(root, now_ms=BASE_NOW_MS)
+    g_restamped = {g["gate_id"]: g for g in t2_restamped["gates"]}["dr_drill"]
+    assert g_restamped["category"] == TGP.CATEGORY_OWNER_ACTION and g_restamped["ok"] is False
+    assert "sample" in g_restamped["detail"]
+    sample_dr =DRV.build_dr_drill_snapshot(DRV.sample_fixtures(DRV.SAMPLE_NOW_MS), now_ms=DRV.SAMPLE_NOW_MS)
     _write_json(root / "state" / "dr_drill.json", sample_dr)
     t2_sample_dr = TGP.evaluate_live_account_track(root, now_ms=DRV.SAMPLE_NOW_MS + 60_000)
     assert {g["gate_id"]: g for g in t2_sample_dr["gates"]}["dr_drill"]["category"] == TGP.CATEGORY_OWNER_ACTION
