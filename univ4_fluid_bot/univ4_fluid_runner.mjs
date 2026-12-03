@@ -55,7 +55,7 @@ import {
 } from "./univ4_scanner.mjs";
 import { FLUID_VAULT_SMART_BOTH, scanFluidOpportunities } from "./fluid_dex_scanner.mjs";
 import {
-  LiveSignerError, maskAddress, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+  LiveSignerError, defaultHaltFiles, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import { buildUniv4FluidLivePlans, loadUniv4FluidRoutes, univ4FluidLiveSpec } from "./univ4_fluid_live_plans.mjs";
 import { scanOevAuctions } from "./oev_bid_engine.mjs";
@@ -2320,18 +2320,29 @@ export function scanMultiHopUniV4FluidCycles({
 export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps = {} }) {
   const routes = loadUniv4FluidRoutes(env);
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "UNIV4_FLUID", null);
-  const breakerUsdMicro = nativeUsdMicro ?? 5_000_000_000n;
+  const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "UNIV4_FLUID", cid, null)]));
+  const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
   const bridge = {
     check: () => breaker.check(),
-    recordRevert: ({ gasCostWei }) => breaker.recordRevert({ gasUsdMicros: weiToUsdUnits(gasCostWei, breakerUsdMicro, 6), reason: "LIVE_TX_REVERTED" }),
+    recordRevert: ({ chainId, gasCostWei }) => {
+      const usdMicro = nativeUsdFor(chainId) ?? 5_000_000_000n;
+      breaker.recordRevert({ gasUsdMicros: weiToUsdUnits(gasCostWei, usdMicro, 6), reason: "LIVE_TX_REVERTED" });
+    },
     recordSuccess: () => breaker.recordSuccess(),
   };
+  const haltFiles = deps.live?.haltFiles ?? [
+    ...new Set([
+      ...defaultHaltFiles({ stateDir: cfg.stateDir, ...(deps.live?.repoRoot ? { repoRoot: deps.live.repoRoot } : {}) }),
+      ...(cfg.haltPath ? [path.resolve(cfg.haltPath)] : []),
+    ]),
+  ];
   const session = await openEvmLiveSession({
     config: armedConfig,
     env,
     stateDir: cfg.stateDir,
     deps: {
       ...(deps.live ?? {}),
+      haltFiles,
       now: deps.now,
       breaker: bridge,
       onEvent: (ev) => {
@@ -2349,7 +2360,7 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
     chains: session.chains,
     session,
     async execute({ candidates, feedById, gateById }) {
-      const built = buildUniv4FluidLivePlans({ candidates, feedById, routes, executorByChain, gateById, nativeUsdMicro });
+      const built = buildUniv4FluidLivePlans({ candidates, feedById, routes, executorByChain, gateById, nativeUsdMicro: nativeUsdFor });
       const res = await session.executePlans(built.plans);
       return { ...res, planSkips: built.skipped };
     },

@@ -31,6 +31,8 @@ export function loadUniv4FluidRoutes(env) {
   return parseRouteTable(env.UNIV4_FLUID_EXECUTION_ROUTES_JSON, "UNIV4_FLUID_EXECUTION_ROUTES_JSON");
 }
 
+const resolveNativeUsd = (nativeUsdMicro, chainId) => (typeof nativeUsdMicro === "function" ? nativeUsdMicro(chainId) : nativeUsdMicro);
+
 /**
  * V3 plans for this cycle's executable UniV4 / Fluid candidates. `feedById` maps opportunityId -> the input
  * opportunity (for its `execution` block); `gateById` maps opportunityId -> the hook / OEV gate evaluation.
@@ -54,13 +56,17 @@ export function buildUniv4FluidLivePlans({ candidates = [], feedById = new Map()
     }
     try {
       if (!UNIV4_FLUID_LIVE_PATHS.has(String(route.path))) throw new Error(`path ${String(route.path).slice(0, 24)} is not UNIV4_UNLOCK, FLASH_STEPS or BATCH_STEPS`);
-      const executor = executorByChain.get(Number(route.chainId));
+      const routeChainId = Number(route.chainId);
+      const executor = executorByChain.get(routeChainId);
       if (!executor) throw new Error(`no V3 executor on chain ${route.chainId}`);
-      const { chainId, binding, expectedProfitWei } = bindV3Route(route, { executor });
-      const net = typeof cand.rawNetProfitUsdMicros === "bigint" ? cand.rawNetProfitUsdMicros : null;
+      const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, routeChainId);
+      const { chainId, binding, expectedProfitWei } = bindV3Route(route, { executor, nativeUsdMicro: chainNativeUsd });
+      const scannerUsd = typeof cand.grossProfitUsdMicros === "bigint"
+        ? cand.grossProfitUsdMicros
+        : typeof cand.rawNetProfitUsdMicros === "bigint" ? cand.rawNetProfitUsdMicros : null;
       plans.push({
         id, source: cand.venue ?? (route.path === "UNIV4_UNLOCK" ? "univ4" : "fluid"), chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
-        expectedProfitWei: expectedProfitWei ?? (net !== null ? usdMicroToWei(net, nativeUsdMicro) : null),
+        expectedProfitWei: expectedProfitWei ?? (scannerUsd !== null ? usdMicroToWei(scannerUsd, chainNativeUsd) : null),
       });
     } catch (err) {
       skipped.push({ id, reason: `${err?.code || "ROUTE_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });

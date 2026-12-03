@@ -19,7 +19,7 @@ const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const NOW = 1_800_000_000_000;
 const EXECUTOR = A(0xe7e7);
 const WSTETH = A(0x31);
-const WETH = A(0x32);
+const WETH = E.WRAPPED_NATIVE_BY_CHAIN[1]; // canonical WETH: 1:1 with ETH wei even without ORACLE_REBASE_NATIVE_USD
 const capture = () => {
   let text = "";
   return { stdout: { write: (s) => { text += s; } }, text: () => text };
@@ -84,7 +84,7 @@ describe("oracle_rebase live plans", () => {
 describe("runCycle armed end to end", () => {
   it("accepted sample plan with a route -> probe -> signed bundle; status armed with gas telemetry; unrouted plans never signed", async () => {
     const dir = tempDir();
-    const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(4_000_000_000_000_000n) });
+    const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(20_000_000_000_000_000n) }); // 0.02 WETH -> 0.018 ETH minProfit > ~0.0053 ETH gas
     try {
       const stateDir = path.join(dir, "state", "oracle_rebase_bot");
       const keyFile = writeKeyFile(dir);
@@ -103,9 +103,42 @@ describe("runCycle armed end to end", () => {
       const sent = S.parseSignedEip1559(mock.bundleTxs()[0]);
       assert.equal(sent.from, mock.signer.address);
       assert.equal(sent.tx.data.slice(0, 10), E.V3_SELECTORS.executeFlashSteps);
-      assert.equal(E.abiDecode(["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${sent.tx.data.slice(10)}`)[6], 3_600_000_000_000_000n);
+      assert.equal(E.abiDecode(["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${sent.tx.data.slice(10)}`)[6], 18_000_000_000_000_000n);
       assert.ok(mock.state.relayLog.every((e) => e.signedBy === mock.signer.address));
       assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, "keeper_status.json"), "utf8")).liveSigner.armed, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("negative net-after-gas WETH probe (0.004 -> 0.0036 ETH < gas) and unpriced non-native profitToken refuse before signing", async () => {
+    const dir = tempDir();
+    try {
+      const keyFile = writeKeyFile(dir);
+      // (a) 0.004 WETH actual -> 0.0036 ETH minProfit < ~0.0038 ETH base gas -> UNPROFITABLE
+      const mockNeg = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(4_000_000_000_000_000n) });
+      const envNeg = { ...armedEnv("ORACLE_REBASE", { keyFile, executor: EXECUTOR }), ORACLE_REBASE_EXECUTION_ROUTES_JSON: JSON.stringify({ "rebase-eth-wsteth-daily-01": rebaseRoute() }) };
+      const cfgNeg = buildConfig({ ...envNeg, ORACLE_REBASE_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sNeg") });
+      const brkNeg = createCircuitBreaker({ stateDir: cfgNeg.stateDir, ...cfgNeg.breaker, now: () => NOW });
+      const liveNeg = await openOracleRebaseLive({ env: envNeg, cfg: cfgNeg, armedConfig: S.resolveLiveArming(envNeg, oracleRebaseLiveSpec(envNeg)).config, breaker: brkNeg, deps: { live: { fetchImpl: mockNeg.fetchImpl, lockDir: path.join(dir, "lNeg"), haltFiles: [] } }, now: () => NOW });
+      const docNeg = await runCycle({ cfg: cfgNeg, now: () => NOW, cycle: 1, sample: true, breaker: brkNeg, rpcFor: () => null, lastAlerts: new Map(), rateHistory: new Map(), say: () => {}, live: liveNeg });
+      liveNeg.close();
+      assert.equal(docNeg.liveExecution.broadcast, 0);
+      assert.equal(docNeg.liveExecution.results[0].outcome, "UNPROFITABLE");
+      assert.match(docNeg.liveExecution.results[0].reason, /^NET_BELOW_MIN/);
+      assert.equal(mockNeg.state.relayLog.length, 0);
+
+      // (b) non-native profitToken without ORACLE_REBASE_NATIVE_USD -> PROFIT_WEI_UNKNOWN
+      const mockUnp = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(50_000_000n) });
+      const nonNative = { ...rebaseRoute(), profitToken: A(0x39), profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000000" };
+      const envUnp = { ...armedEnv("ORACLE_REBASE", { keyFile, executor: EXECUTOR }), ORACLE_REBASE_EXECUTION_ROUTES_JSON: JSON.stringify({ "rebase-eth-wsteth-daily-01": nonNative }) };
+      const cfgUnp = buildConfig({ ...envUnp, ORACLE_REBASE_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sUnp") });
+      const brkUnp = createCircuitBreaker({ stateDir: cfgUnp.stateDir, ...cfgUnp.breaker, now: () => NOW });
+      const liveUnp = await openOracleRebaseLive({ env: envUnp, cfg: cfgUnp, armedConfig: S.resolveLiveArming(envUnp, oracleRebaseLiveSpec(envUnp)).config, breaker: brkUnp, deps: { live: { fetchImpl: mockUnp.fetchImpl, lockDir: path.join(dir, "lUnp"), haltFiles: [] } }, now: () => NOW });
+      const docUnp = await runCycle({ cfg: cfgUnp, now: () => NOW, cycle: 1, sample: true, breaker: brkUnp, rpcFor: () => null, lastAlerts: new Map(), rateHistory: new Map(), say: () => {}, live: liveUnp });
+      liveUnp.close();
+      assert.equal(docUnp.liveExecution.broadcast, 0);
+      assert.match(docUnp.liveExecution.results[0].reason, /^PROFIT_WEI_UNKNOWN/);
+      assert.equal(mockUnp.state.relayLog.length, 0);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

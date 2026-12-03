@@ -302,6 +302,10 @@ test("EOA encoders: exact selectors (bark 0xed998908, redo 0xd843416d, PegKeeper
   const bark = E.encodeDogBark({ ilk: "ETH-A", urn: A(0x10), kpr: A(0x20) });
   assert.deepEqual(E.abiDecode(["bytes32", "address", "address"], `0x${bark.slice(10)}`), [`0x4554482d41${"00".repeat(27)}`, A(0x10), A(0x20)]);
   assert.throws(() => E.encodeEvcBatch([{ targetContract: A(1), data: `${S.functionSelector("setAccountOperator(address,address,bool)")}${"00".repeat(96)}` }]), /EOA_FORBIDDEN_SELECTOR/);
+  // EthereumVaultConnector.sol allows onBehalfOfAccount == ZERO_ADDRESS ONLY on EVC self-calls
+  const evcAddr = A(0xec0);
+  assert.ok(E.encodeEvcBatch([{ targetContract: evcAddr, onBehalfOfAccount: S.ZERO_ADDRESS, data: E.encodeEvcEnableController({ account: A(1), vault: A(2) }) }], { evcAddress: evcAddr }).startsWith(E.EOA_SELECTORS.evcBatch));
+  assert.throws(() => E.encodeEvcBatch([{ targetContract: A(0x5f), onBehalfOfAccount: S.ZERO_ADDRESS, data: "0x12345678" }], { evcAddress: evcAddr }), /EVC_NotAuthorized/);
   assert.throws(() => E.encodeClipperRedo({ id: 0n, kpr: A(1) }), /out of range/);
 });
 
@@ -615,7 +619,7 @@ test("a HALT that appears after signing but before broadcast: nothing leaves the
 test("V3 plan: profit probe (minProfit = max -> InsufficientProfit(actual)) then signs with minProfit just under the probed profit", async () => {
   const dir = tempDir();
   const executor = A(0xe3e3);
-  const ACTUAL = 5_000_000n;
+  const ACTUAL = 50_000_000n; // $50 USDC -> minProfit $45 = 0.015 ETH @ $3000/ETH (> ~0.0044 ETH gas)
   const minProfitOf = (data) => E.abiDecode([`${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${data.slice(10)}`)[2];
   const mock = createMockEvm({
     executor,
@@ -627,21 +631,80 @@ test("V3 plan: profit probe (minProfit = max -> InsufficientProfit(actual)) then
   });
   const { session } = await openSession({ dir, mock, executor });
   try {
-    const { binding } = E.bindV3Route({ chainId: 1, path: "BATCH_STEPS", profitToken: A(0x52), minProfit: "1000000", steps: [
+    const { binding } = E.bindV3Route({ chainId: 1, path: "BATCH_STEPS", profitToken: A(0x52), profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000000", steps: [
       { kind: "psmSellGem", psm: A(0x51), gem: A(0x52), outToken: A(0x53), usr: "$EXECUTOR", amountIn: "2000000" },
       { kind: "curveExchange", pool: A(0x61), i: 0, j: 1, tokenIn: A(0x53), tokenOut: A(0x52) },
-    ] }, { executor });
+    ] }, { executor, nativeUsdMicro: 3_000_000_000n });
     const res = await session.executePlans([{ id: "v3", chainId: 1, kind: "V3", to: executor, data: binding.data, v3: binding, expectedProfitWei: null }]);
     const r = res.results[0];
     assert.equal(r.outcome, "BROADCAST", JSON.stringify(r));
-    assert.equal(r.probe.actualProfit, "5000000");
-    assert.equal(r.probe.minProfit, "4500000", "10% tolerance under the probed profit");
+    assert.equal(r.probe.actualProfit, "50000000");
+    assert.equal(r.probe.minProfit, "45000000", "10% tolerance under the probed profit");
+    assert.equal(r.probe.minProfitWei, "15000000000000000");
     const sent = S.parseSignedEip1559(mock.bundleTxs()[0]);
     assert.equal(sent.tx.data.slice(0, 10), E.V3_SELECTORS.executeBatchSteps);
-    assert.equal(minProfitOf(sent.tx.data), 4_500_000n);
+    assert.equal(minProfitOf(sent.tx.data), 45_000_000n);
     // floor above the probed profit -> never signed
-    const { binding: high } = E.bindV3Route({ chainId: 1, path: "BATCH_STEPS", profitToken: A(0x52), minProfit: "6000000", steps: [{ kind: "psmSellGem", psm: A(0x51), gem: A(0x52), outToken: A(0x53), usr: "$EXECUTOR", amountIn: "2000000" }] }, { executor });
+    const { binding: high } = E.bindV3Route({ chainId: 1, path: "BATCH_STEPS", profitToken: A(0x52), profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "60000000", steps: [{ kind: "psmSellGem", psm: A(0x51), gem: A(0x52), outToken: A(0x53), usr: "$EXECUTOR", amountIn: "2000000" }] }, { executor, nativeUsdMicro: 3_000_000_000n });
     assert.equal((await session.executeOne({ id: "hi", chainId: 1, kind: "V3", to: executor, data: high.data, v3: high })).outcome, "BLOCKED_PENDING");
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("V3 live net-of-gas regressions: unset NATIVE_USD refuses PROFIT_WEI_UNKNOWN, negative net-after-gas refuses, dropped probe scales down priority bid", async () => {
+  const dir = tempDir();
+  const executor = A(0xe3e9);
+  const minProfitOf = (data) => E.abiDecode([`${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${data.slice(10)}`)[2];
+  let probedActual = 50_000_000n;
+  const mock = createMockEvm({
+    executor,
+    onCall: ({ to, data }) => {
+      if (to !== executor) return null;
+      const mp = minProfitOf(data);
+      return mp > probedActual ? { revert: E.encodeV3Error("InsufficientProfit(uint256,uint256)", [probedActual, mp]) } : { result: "0x" };
+    },
+  });
+  const { session } = await openSession({ dir, mock, executor });
+  const baseSteps = [
+    { kind: "psmSellGem", psm: A(0x51), gem: A(0x52), outToken: A(0x53), usr: "$EXECUTOR", amountIn: "2000000" },
+    { kind: "curveExchange", pool: A(0x61), i: 0, j: 1, tokenIn: A(0x53), tokenOut: A(0x52) },
+  ];
+  try {
+    // (a) Unset NATIVE_USD on non-native USDC profitToken -> refuses PROFIT_WEI_UNKNOWN (never bypasses gas check)
+    const { binding: unpriced } = E.bindV3Route({ chainId: 1, path: "BATCH_STEPS", profitToken: A(0x52), profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000000", steps: baseSteps }, { executor, nativeUsdMicro: null });
+    const rUnpriced = await session.executeOne({ id: "v3-unpriced", chainId: 1, kind: "V3", to: executor, data: unpriced.data, v3: unpriced, expectedProfitWei: null });
+    assert.equal(rUnpriced.outcome, "PLAN_INVALID");
+    assert.match(rUnpriced.reason, /^PROFIT_WEI_UNKNOWN/);
+    assert.equal(mock.state.relayLog.length, 0);
+
+    // (b) Negative net-after-gas V3 trade ($6 USDC -> $5.40 minProfit = 0.0018 ETH vs ~0.0038 ETH base gas) refuses even if scanner thought $150!
+    probedActual = 6_000_000n;
+    const { binding: priced } = E.bindV3Route({ chainId: 1, path: "BATCH_STEPS", profitToken: A(0x52), profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000000", steps: baseSteps }, { executor, nativeUsdMicro: 3_000_000_000n });
+    const rNeg = await session.executeOne({ id: "v3-neg", chainId: 1, kind: "V3", to: executor, data: priced.data, v3: priced, expectedProfitWei: 50_000_000_000_000_000n });
+    assert.equal(rNeg.outcome, "UNPROFITABLE");
+    assert.match(rNeg.reason, /^NET_BELOW_MIN/);
+    assert.equal(mock.state.relayLog.length, 0);
+
+    // (c) Dropped live V3 probe ($15 actual -> $13.50 minProfit = 0.0045 ETH, headroom ~0.000703 ETH above 0.003797 ETH base gas):
+    //     even though stale scanner expectedProfitWei was $150 (0.05 ETH -> would hit 2 gwei cap), bid scales DOWN to ~1.17 gwei!
+    probedActual = 15_000_000n;
+    const rScaled = await session.executeOne({ id: "v3-scaled", chainId: 1, kind: "V3", to: executor, data: priced.data, v3: priced, expectedProfitWei: 50_000_000_000_000_000n });
+    assert.equal(rScaled.outcome, "BROADCAST", JSON.stringify(rScaled));
+    assert.equal(rScaled.probe.effectiveProfitWei, "4500000000000000");
+    const sentScaled = S.parseSignedEip1559(mock.bundleTxs()[0]);
+    assert.ok(sentScaled.tx.maxPriorityFeePerGas > 0n && sentScaled.tx.maxPriorityFeePerGas < 1_500_000_000n, `expected scaled priority bid < 1.5 gwei, got ${sentScaled.tx.maxPriorityFeePerGas}`);
+    assert.ok(sentScaled.tx.maxPriorityFeePerGas < 2n * GWEI, "must NOT hit the 2 gwei cap from stale $150 scanner estimate");
+
+    // (d) Canonical wrapped native (WETH) converts 1:1 even when nativeUsdMicro is null
+    mock.mine(rScaled.txHash, 1);
+    await session.reconcileAll();
+    probedActual = 15_000_000_000_000_000n; // 0.015 WETH
+    const { binding: wethBind } = E.bindV3Route({ chainId: 1, path: "BATCH_STEPS", profitToken: E.WRAPPED_NATIVE_BY_CHAIN[1], minProfit: "1000000000000000", steps: baseSteps }, { executor, nativeUsdMicro: null });
+    const rWeth = await session.executeOne({ id: "v3-weth", chainId: 1, kind: "V3", to: executor, data: wethBind.data, v3: wethBind, expectedProfitWei: null });
+    assert.equal(rWeth.outcome, "BROADCAST", JSON.stringify(rWeth));
+    assert.equal(rWeth.probe.minProfitWei, "13500000000000000");
   } finally {
     session.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -926,6 +989,117 @@ test("startup refuses when any answering RPC endpoint reports another chain id",
     const silent = (url, init) => (new URL(url).host === "rpc2.live.invalid" ? Promise.reject(new Error("down")) : good.fetchImpl(url, init));
     const s = await S.openEvmLiveSession({ config: cfg, env, stateDir: path.join(dir, "state"), deps: { fetchImpl: silent, lockDir: path.join(dir, "locks"), haltFiles: [] } });
     s.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PegKeeperV2.update live return regression: 1 wei or sub-gas eth_call return refuses before signing; dropped positive return scales down bid", async () => {
+  const dir = tempDir();
+  const pool = A(0x9099);
+  let liveReturnRaw = 1n;
+  const mock = createMockEvm({ onCall: ({ to }) => (to === pool ? { result: `0x${word(liveReturnRaw)}` } : null) });
+  try {
+    const keyFile = writeKeyFile(dir);
+    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: path.join(dir, "state") } });
+    const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
+    const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
+    const live = await openKeeperLive({ env, config, armedConfig: S.resolveLiveArming(env, keeperLiveSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });
+    const keepers = {
+      curve_pegkeeper_v2: {
+        opportunities: [{
+          keeper: "curve_pegkeeper_v2", poolId: "crvusd-usdc", poolAddress: pool, action: "SIMULATED_READY", executable: true,
+          rewardDecimals: 18, rewardTokenPriceUsdWad: WAD, estimatedCallerProfitRaw: (50n * WAD).toString(), grossRewardUsdWad: 50n * WAD,
+        }],
+      },
+    };
+    try {
+      // 1 wei live return -> converts to 0 ETH wei -> refused BEFORE signing despite stale $50 scan estimate!
+      liveReturnRaw = 1n;
+      const r1 = await live.execute({ keepers, ethPriceUsdWad: 3_000n * WAD });
+      assert.equal(r1.broadcast, 0);
+      assert.equal(r1.results[0].outcome, "UNPROFITABLE");
+      assert.equal(r1.results[0].reason, "LIVE_RETURN_PROFIT_ZERO");
+      assert.equal(mock.state.relayLog.length, 0);
+
+      // Sub-gas $2 live return (0.000667 ETH < ~0.0038 ETH base gas) -> refused BEFORE signing!
+      liveReturnRaw = 2n * WAD;
+      const r2 = await live.execute({ keepers, ethPriceUsdWad: 3_000n * WAD });
+      assert.equal(r2.broadcast, 0);
+      assert.equal(r2.results[0].outcome, "UNPROFITABLE");
+      assert.match(r2.results[0].reason, /^NET_BELOW_MIN/);
+      assert.equal(mock.state.relayLog.length, 0);
+
+      // Dropped-but-profitable $13.50 live return (0.0045 ETH) -> signs with scaled-down priority bid (< 2 gwei cap)
+      liveReturnRaw = (135n * WAD) / 10n;
+      const r3 = await live.execute({ keepers, ethPriceUsdWad: 3_000n * WAD });
+      assert.equal(r3.broadcast, 1, JSON.stringify(r3.results));
+      const sent = S.parseSignedEip1559(mock.bundleTxs()[0]);
+      assert.ok(sent.tx.maxPriorityFeePerGas > 0n && sent.tx.maxPriorityFeePerGas < 1_500_000_000n, `expected scaled bid < 1.5 gwei, got ${sent.tx.maxPriorityFeePerGas}`);
+    } finally {
+      live.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("custom KEEPER_HALT_FILE outside stateDir is enforced fail-closed at h1/h2 via statSync (present + EACCES)", async () => {
+  const dir = tempDir();
+  const pool = A(0x909a);
+  const customHalt = path.join(dir, "external_ops", "CUSTOM_KEEPER_HALT");
+  const mock = createMockEvm({ onCall: ({ to }) => (to === pool ? { result: `0x${word(50n * WAD)}` } : null) });
+  try {
+    const keyFile = writeKeyFile(dir);
+    const stateDir = path.join(dir, "state");
+    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_HALT_FILE: customHalt } });
+    const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
+    const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
+    // Note: do NOT pass deps.live.haltFiles — exercise openKeeperLive's real haltFiles assembly (with repoRoot isolated to dir)
+    let statCalls = 0;
+    let mode = "present_at_h2";
+    const fsImpl = {
+      ...fs,
+      statSync: (f, ...rest) => {
+        if (path.resolve(f) === path.resolve(customHalt)) {
+          if (mode === "eacces") {
+            const e = new Error("denied");
+            e.code = "EACCES";
+            throw e;
+          }
+          if (mode === "present_at_h2") {
+            statCalls += 1;
+            // h0 (1) and h1 (2) return ENOENT; h2 (3, after sign before broadcast) reports present!
+            if (statCalls >= 3) return { isFile: () => true };
+            const e = new Error("ENOENT");
+            e.code = "ENOENT";
+            throw e;
+          }
+        }
+        return fs.statSync(f, ...rest);
+      },
+    };
+    const live = await openKeeperLive({
+      env, config, armedConfig: S.resolveLiveArming(env, keeperLiveSpec(env)).config, breaker,
+      deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), repoRoot: dir, fsImpl } },
+    });
+    const plan = { id: "pk-custom-halt", chainId: 1, kind: "EOA", to: pool, data: E.encodePegKeeperUpdate({ beneficiary: mock.signer.address }), expectedProfitWei: 10n ** 16n };
+    try {
+      const rH2 = await live.session.executeOne(plan);
+      assert.equal(rH2.outcome, "HALTED");
+      assert.match(rH2.reason, /HALT_FILE_PRESENT:external_ops\/CUSTOM_KEEPER_HALT/);
+      assert.ok(rH2.txHash, "caught at h2 after signing and settled before broadcast");
+      assert.equal(mock.state.relayLog.length, 0);
+      assert.equal(live.session.journal(1).record(), null);
+
+      mode = "eacces";
+      const rEacces = await live.session.executeOne(plan);
+      assert.equal(rEacces.outcome, "HALTED");
+      assert.match(rEacces.reason, /HALT_PROBE_ERROR:EACCES/);
+      assert.equal(mock.state.relayLog.length, 0);
+    } finally {
+      live.close();
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -48,6 +48,34 @@ function uint256Positive(ret) {
   return BigInt(ret.slice(0, 66)) > 0n ? null : "ZERO_CALLER_PROFIT";
 }
 
+/**
+ * Convert the live uint256 return of PegKeeperV2.update(beneficiary) directly into native ETH wei (floor-rounded).
+ * Uses the pool's exact rewardDecimals + rewardTokenPriceUsdWad + live Chainlink ethPriceUsdWad when present, falling
+ * back to proportional scaling from the scan's simReturnedProfitRaw/estimatedCallerProfitRaw + grossRewardUsdWad.
+ * A 1-wei or sub-gas live return converts to 0 wei / sub-gas wei so executeOne refuses before signing.
+ */
+function pegKeeperProfitWeiFromReturn(o, ethPriceUsdWad, toWei) {
+  const decNum = o?.rewardDecimals !== undefined && o?.rewardDecimals !== null ? Number(o.rewardDecimals) : null;
+  const hasExplicit = decNum !== null && Number.isSafeInteger(decNum) && decNum >= 0 && decNum <= 36
+    && o?.rewardTokenPriceUsdWad !== undefined && o?.rewardTokenPriceUsdWad !== null && toBig(o.rewardTokenPriceUsdWad) > 0n;
+  const scannedRawVal = o?.simReturnedProfitRaw ?? o?.estimatedCallerProfitRaw;
+  const scannedRaw = scannedRawVal !== undefined && scannedRawVal !== null ? toBig(scannedRawVal) : 0n;
+  const scannedWei = o?.grossRewardUsdWad !== undefined && o?.grossRewardUsdWad !== null ? toWei(o.grossRewardUsdWad) : 0n;
+  return (ret) => {
+    if (typeof ret !== "string" || !/^0x[0-9a-fA-F]{64}/.test(ret)) return null;
+    const raw = BigInt(ret.slice(0, 66));
+    if (raw <= 0n) return 0n;
+    if (hasExplicit) {
+      const usdWad = (raw * toBig(o.rewardTokenPriceUsdWad)) / (10n ** BigInt(decNum));
+      return (usdWad * WAD) / ethPriceUsdWad;
+    }
+    if (scannedRaw > 0n && scannedWei > 0n) {
+      return (raw * scannedWei) / scannedRaw;
+    }
+    return null;
+  };
+}
+
 /** Owner-configured Clipper.take entries: [{ clipper, auctionId, amt, max, who, data, minProfitDaiWad }]. */
 export function parseSkyTakes(raw) {
   const s = String(raw ?? "").trim();
@@ -91,7 +119,8 @@ export function buildKeeperLivePlans({ keepers, ethPriceUsdWad, beneficiary, cha
     }
     plans.push({
       id: `curve_pegkeeper_v2:${o.poolId}`, source: "curve_pegkeeper_v2", chainId, kind: "EOA", to: lc(o.poolAddress),
-      data: encodePegKeeperUpdate({ beneficiary }), value: 0n, expectedProfitWei: toWei(o.grossRewardUsdWad), checkReturn: uint256Positive,
+      data: encodePegKeeperUpdate({ beneficiary }), value: 0n, expectedProfitWei: toWei(o.grossRewardUsdWad),
+      checkReturn: uint256Positive, profitWeiFromReturn: pegKeeperProfitWeiFromReturn(o, ethPriceUsdWad, toWei),
     });
   }
   for (const o of keepers?.sky_bark_redo?.opportunities ?? []) {

@@ -23,7 +23,7 @@ const USDC = A(0x10);
 const WETH = A(0x20);
 
 const univ4Route = () => ({
-  chainId: 1, path: "UNIV4_UNLOCK", poolManager: PM, profitToken: USDC, minProfit: "1000000",
+  chainId: 1, path: "UNIV4_UNLOCK", poolManager: PM, profitToken: USDC, profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000000",
   steps: [
     { kind: "v4Swap", poolManager: PM, currency0: USDC, currency1: WETH, fee: 8_388_608, tickSpacing: 60, hooks: A(0x80), zeroForOne: true, amountSpecified: "-1000000000" },
     { kind: "v4Swap", poolManager: PM, currency0: USDC, currency1: WETH, fee: 500, tickSpacing: 10, zeroForOne: false, amountSpecified: "-333333333333333333" },
@@ -31,7 +31,7 @@ const univ4Route = () => ({
   ],
 });
 const fluidRoute = () => ({
-  chainId: 1, path: "FLASH_STEPS", profitToken: USDC, minProfit: "500000",
+  chainId: 1, path: "FLASH_STEPS", profitToken: USDC, profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "500000",
   flash: { kind: "MORPHO", provider: A(0xb0), loanToken: USDC, amount: "100000000000" },
   steps: [
     { kind: "fluidSwapIn", dex: A(0xf1), swap0to1: false, tokenIn: USDC, tokenOut: WETH, to: "$EXECUTOR" },
@@ -119,7 +119,7 @@ describe("univ4 / fluid live plans", () => {
 describe("runScanOnce / main armed end to end", () => {
   it("executable UniV4 candidate -> profit probe -> signed private bundle via the V3 executor; status carries gas telemetry", async () => {
     const dir = tempDir();
-    const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor({ actual: 9_000_000n }) });
+    const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor({ actual: 60_000_000n }) });
     try {
       const keyFile = writeKeyFile(dir);
       const env = { ...armedEnv("UNIV4_FLUID", { keyFile, executor: EXECUTOR }), UNIV4_FLUID_NATIVE_USD: "3000", UNIV4_FLUID_STATE_DIR: dir };
@@ -135,7 +135,7 @@ describe("runScanOnce / main armed end to end", () => {
       const sent = S.parseSignedEip1559(mock.bundleTxs()[0]);
       assert.equal(sent.from, mock.signer.address);
       assert.equal(sent.tx.data.slice(0, 10), E.V3_SELECTORS.executeUniV4Unlock);
-      assert.equal(E.abiDecode(["address", "bytes", "address", "uint256"], `0x${sent.tx.data.slice(10)}`)[3], 8_100_000n);
+      assert.equal(E.abiDecode(["address", "bytes", "address", "uint256"], `0x${sent.tx.data.slice(10)}`)[3], 54_000_000n);
       assert.ok(mock.state.relayLog.length > 0 && mock.state.relayLog.every((e) => e.signedBy === mock.signer.address));
       const text = fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8");
       assert.ok(!text.includes("SECRET_TOKEN_SHOULD_NEVER_LEAK"));
@@ -149,7 +149,7 @@ describe("runScanOnce / main armed end to end", () => {
     const mock = createMockEvm({ executor: EXECUTOR, onCall: ({ to }) => (to === EXECUTOR ? { revert: E.encodeV3Error("TargetNotAllowed(address)", [PM]) } : null) });
     try {
       const keyFile = writeKeyFile(dir);
-      const env = armedEnv("UNIV4_FLUID", { keyFile, executor: EXECUTOR });
+      const env = { ...armedEnv("UNIV4_FLUID", { keyFile, executor: EXECUTOR }), UNIV4_FLUID_NATIVE_USD: "3000" };
       const cfg = loadRunnerConfig({ ...env, UNIV4_FLUID_LIVE_ARMED: "0", UNIV4_FLUID_STATE_DIR: dir });
       const breaker = createSafetyBreaker({ statePath: cfg.breakerStatePath, haltPath: cfg.haltPath });
       const live = await openUniv4FluidLive({ env, cfg, armedConfig: S.resolveLiveArming(env, univ4FluidLiveSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });
@@ -157,6 +157,91 @@ describe("runScanOnce / main armed end to end", () => {
       live.close();
       assert.deepEqual(out.status.liveExecution.results.map((r) => [r.outcome, r.reason]).slice(0, 2), [["SIMULATION_FAILED", `TargetNotAllowed(${PM})`], ["SIMULATION_FAILED", `TargetNotAllowed(${PM})`]]);
       assert.equal(mock.state.relayLog.length, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("unset UNIV4_FLUID_NATIVE_USD refuses PROFIT_WEI_UNKNOWN, and negative net-after-gas live probe refuses before signing", async () => {
+    const dir = tempDir();
+    try {
+      const keyFile = writeKeyFile(dir);
+      // (a) unset UNIV4_FLUID_NATIVE_USD on non-native USDC profitToken -> PROFIT_WEI_UNKNOWN
+      const mockA = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor({ actual: 60_000_000n }) });
+      const envA = { ...armedEnv("UNIV4_FLUID", { keyFile, executor: EXECUTOR }), UNIV4_FLUID_STATE_DIR: path.join(dir, "sA") };
+      const cfgA = loadRunnerConfig({ ...envA, UNIV4_FLUID_LIVE_ARMED: "0" });
+      const brkA = createSafetyBreaker({ statePath: cfgA.breakerStatePath, haltPath: cfgA.haltPath });
+      const liveA = await openUniv4FluidLive({ env: envA, cfg: cfgA, armedConfig: S.resolveLiveArming(envA, univ4FluidLiveSpec(envA)).config, breaker: brkA, deps: { live: { fetchImpl: mockA.fetchImpl, lockDir: path.join(dir, "lA"), haltFiles: [] } } });
+      const outA = await runScanOnce({ env: { UNIV4_FLUID_LIVE_ARMED: "0" }, config: cfgA, breaker: brkA, inputs: feedWithRoutes(), now: () => NOW, live: liveA });
+      liveA.close();
+      assert.equal(outA.status.liveExecution.broadcast, 0);
+      assert.match(outA.status.liveExecution.results[0].reason, /^PROFIT_WEI_UNKNOWN/);
+      assert.equal(mockA.state.relayLog.length, 0);
+
+      // (b) live probe drops to $9 USDC ($8.10 minProfit = 0.0027 ETH < ~0.0038 ETH base gas) -> UNPROFITABLE
+      const mockB = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor({ actual: 9_000_000n }) });
+      const envB = { ...armedEnv("UNIV4_FLUID", { keyFile, executor: EXECUTOR }), UNIV4_FLUID_NATIVE_USD: "3000", UNIV4_FLUID_STATE_DIR: path.join(dir, "sB") };
+      const cfgB = loadRunnerConfig({ ...envB, UNIV4_FLUID_LIVE_ARMED: "0" });
+      const brkB = createSafetyBreaker({ statePath: cfgB.breakerStatePath, haltPath: cfgB.haltPath });
+      const liveB = await openUniv4FluidLive({ env: envB, cfg: cfgB, armedConfig: S.resolveLiveArming(envB, univ4FluidLiveSpec(envB)).config, breaker: brkB, deps: { live: { fetchImpl: mockB.fetchImpl, lockDir: path.join(dir, "lB"), haltFiles: [] } } });
+      const outB = await runScanOnce({ env: { UNIV4_FLUID_LIVE_ARMED: "0" }, config: cfgB, breaker: brkB, inputs: feedWithRoutes(), now: () => NOW, live: liveB });
+      liveB.close();
+      assert.equal(outB.status.liveExecution.broadcast, 0);
+      assert.equal(outB.status.liveExecution.results[0].outcome, "UNPROFITABLE");
+      assert.match(outB.status.liveExecution.results[0].reason, /^NET_BELOW_MIN/);
+      assert.equal(mockB.state.relayLog.length, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("custom UNIV4_FLUID_HALT_FILE outside stateDir blocks signing/broadcast at h1/h2 via fail-closed statSync", async () => {
+    const dir = tempDir();
+    const customHalt = path.join(dir, "external_ops", "CUSTOM_U4_HALT");
+    const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor({ actual: 60_000_000n }) });
+    try {
+      const keyFile = writeKeyFile(dir);
+      const env = { ...armedEnv("UNIV4_FLUID", { keyFile, executor: EXECUTOR }), UNIV4_FLUID_NATIVE_USD: "3000", UNIV4_FLUID_STATE_DIR: path.join(dir, "state"), UNIV4_FLUID_HALT_FILE: customHalt };
+      const cfg = loadRunnerConfig({ ...env, UNIV4_FLUID_LIVE_ARMED: "0" });
+      const breaker = createSafetyBreaker({ statePath: cfg.breakerStatePath, haltPath: cfg.haltPath });
+      let statCalls = 0;
+      let mode = "present_at_h2";
+      const fsImpl = {
+        ...fs,
+        statSync: (f, ...rest) => {
+          if (path.resolve(f) === path.resolve(customHalt)) {
+            if (mode === "eacces") {
+              const e = new Error("denied");
+              e.code = "EACCES";
+              throw e;
+            }
+            statCalls += 1;
+            if (statCalls >= 3) return { isFile: () => true };
+            const e = new Error("ENOENT");
+            e.code = "ENOENT";
+            throw e;
+          }
+          return fs.statSync(f, ...rest);
+        },
+      };
+      // Exercise openUniv4FluidLive's real haltFiles assembly (do NOT override deps.live.haltFiles)
+      const live = await openUniv4FluidLive({ env, cfg, armedConfig: S.resolveLiveArming(env, univ4FluidLiveSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), repoRoot: dir, fsImpl } } });
+      try {
+        const { binding } = E.bindV3Route(univ4Route(), { executor: EXECUTOR, nativeUsdMicro: 3_000_000_000n });
+        const plan = { id: "u4-halt", chainId: 1, kind: "V3", to: EXECUTOR, data: binding.data, value: 0n, v3: binding, expectedProfitWei: null };
+        const rH2 = await live.session.executeOne(plan);
+        assert.equal(rH2.outcome, "HALTED");
+        assert.match(rH2.reason, /HALT_FILE_PRESENT:external_ops\/CUSTOM_U4_HALT/);
+        assert.ok(rH2.txHash, "halted at h2 after sign, before broadcast");
+        assert.equal(mock.state.relayLog.length, 0);
+        assert.equal(live.session.journal(1).record(), null);
+
+        mode = "eacces";
+        const rEacces = await live.session.executeOne(plan);
+        assert.equal(rEacces.outcome, "HALTED");
+        assert.match(rEacces.reason, /HALT_PROBE_ERROR:EACCES/);
+        assert.equal(mock.state.relayLog.length, 0);
+      } finally {
+        live.close();
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

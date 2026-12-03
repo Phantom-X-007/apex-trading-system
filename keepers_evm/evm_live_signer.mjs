@@ -1574,7 +1574,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       // an event sink failure never stops the session
     }
   };
-  const haltFiles = deps.haltFiles ?? defaultHaltFiles({ stateDir });
+  const haltFiles = deps.haltFiles ?? defaultHaltFiles({ stateDir, ...(deps.repoRoot ? { repoRoot: deps.repoRoot } : {}) });
   const lockDir = deps.lockDir ?? DEFAULT_SIGNER_LOCK_DIR;
   const breaker = deps.breaker ?? { check: () => ({ ok: true, reason: null }), recordRevert: () => {}, recordSuccess: () => {} };
   const signer = deps.signer ?? loadSignerFromSource(env, config.keySource, { fsImpl });
@@ -1760,10 +1760,14 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     if (plan.kind === "V3" && (typeof plan.v3?.encode !== "function" || typeof plan.v3?.floor !== "bigint" || plan.v3.floor <= 0n)) {
       return skip("PLAN_INVALID", "V3 plans need encode(minProfit) and a positive minProfit floor");
     }
+    if (plan.kind === "V3" && typeof plan.v3?.profitToWei !== "function") {
+      return skip("PLAN_INVALID", "PROFIT_WEI_UNKNOWN: V3 plans need profitToWei(rawProfit)");
+    }
     const from = lc(signer.address);
     const value = typeof plan.value === "bigint" ? plan.value : 0n;
     let data = plan.data;
     let probe = null;
+    let effectiveProfitWei = typeof plan.expectedProfitWei === "bigint" ? plan.expectedProfitWei : null;
     try {
       const head = await ch.rpc.call("eth_getBlockByNumber", ["latest", false]);
       const baseFee = parseQuantity(head?.baseFeePerGas ?? "0x0", "baseFeePerGas");
@@ -1789,8 +1793,25 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         let minProfit = actual - (actual * tol) / 10_000n;
         if (minProfit < plan.v3.floor) minProfit = plan.v3.floor;
         if (minProfit <= 0n) return skip("UNPROFITABLE", "ZERO_MIN_PROFIT");
+        const liveMinProfitWei = plan.v3.profitToWei(minProfit);
+        if (typeof liveMinProfitWei !== "bigint") {
+          return skip("PLAN_INVALID", "PROFIT_WEI_UNKNOWN: cannot convert probed V3 minProfit to native wei");
+        }
+        if (liveMinProfitWei <= 0n) {
+          return skip("UNPROFITABLE", "NET_BELOW_MIN: probed V3 minProfit rounds to 0 wei");
+        }
+        // Live probed on-chain guaranteed profit floor; capped by any tighter scanner/route upper bound if present.
+        effectiveProfitWei = effectiveProfitWei !== null && effectiveProfitWei < liveMinProfitWei
+          ? effectiveProfitWei
+          : liveMinProfitWei;
         data = plan.v3.encode(minProfit);
-        probe = { actualProfit: actual.toString(), minProfit: minProfit.toString(), profitToken: plan.v3.profitToken ?? null };
+        probe = {
+          actualProfit: actual.toString(),
+          minProfit: minProfit.toString(),
+          minProfitWei: liveMinProfitWei.toString(),
+          effectiveProfitWei: effectiveProfitWei.toString(),
+          profitToken: plan.v3.profitToken ?? null,
+        };
       }
       let ret;
       try {
@@ -1804,6 +1825,18 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         const why = plan.checkReturn(ret);
         if (why) return skip("SIMULATION_FAILED", `RETURN_CHECK: ${why}`);
       }
+      if (typeof plan.profitWeiFromReturn === "function") {
+        const liveRetWei = plan.profitWeiFromReturn(ret);
+        if (typeof liveRetWei !== "bigint") {
+          return skip("PLAN_INVALID", "PROFIT_WEI_UNKNOWN: cannot convert live eth_call return to native wei");
+        }
+        if (liveRetWei <= 0n) {
+          return skip("UNPROFITABLE", "LIVE_RETURN_PROFIT_ZERO");
+        }
+        effectiveProfitWei = effectiveProfitWei !== null && effectiveProfitWei < liveRetWei
+          ? effectiveProfitWei
+          : liveRetWei;
+      }
       const est = parseQuantity(await ch.rpc.call("eth_estimateGas", [{ from, to: plan.to, data, value: toQuantity(value) }, "latest"]), "gas estimate");
       const gasLimit = (est * BigInt(config.gasBufferBps ?? 12_000) + 9_999n) / 10_000n;
       const planCap = typeof plan.gasLimitCap === "bigint" && plan.gasLimitCap > 0n ? plan.gasLimitCap : c.maxGasLimit;
@@ -1816,8 +1849,14 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       let windowBaseFee = baseFee;
       for (let i = 0n; i < windowBlocks; i++) windowBaseFee = (windowBaseFee * 1_125n + 999n) / 1_000n;
       if (windowBaseFee + c.minPriorityFeeWei > c.maxFeeWei) return skip("GAS_CAP", `WINDOW_BASE_FEE_ABOVE_CAP: ${windowBaseFee} > ${c.maxFeeWei}`);
+      if (typeof effectiveProfitWei !== "bigint") {
+        return skip("PLAN_INVALID", plan.kind === "V3" ? "PROFIT_WEI_UNKNOWN: V3 profit in native wei is required" : "EOA plans need expectedProfitWei (simulation-verified profit)");
+      }
+      if (effectiveProfitWei <= 0n) {
+        return skip("UNPROFITABLE", `NET_BELOW_MIN: ${effectiveProfitWei}`);
+      }
       let priority = computePriorityBid({
-        expectedProfitWei: plan.expectedProfitWei ?? null, gasLimit, baseFeeWei: windowBaseFee, minPriorityWei: c.minPriorityFeeWei,
+        expectedProfitWei: effectiveProfitWei, gasLimit, baseFeeWei: windowBaseFee, minPriorityWei: c.minPriorityFeeWei,
         maxPriorityWei: c.maxPriorityFeeWei, bidBps: config.priorityBidBps ?? 0, hintWei: plan.priorityFeeHintWei ?? null,
       });
       if (windowBaseFee + priority > c.maxFeeWei) priority = c.maxFeeWei - windowBaseFee; // a cap-pinned bid shrinks to the headroom
@@ -1826,11 +1865,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       const worstCost = gasLimit * maxFee;
       if (worstCost > c.maxTxCostWei) return skip("GAS_CAP", `TX_COST_ABOVE_CAP: ${worstCost}`);
       const expectedCost = gasLimit * (windowBaseFee + priority);
-      if (typeof plan.expectedProfitWei === "bigint") {
-        if (plan.expectedProfitWei - expectedCost < c.minNetProfitWei) return skip("UNPROFITABLE", `NET_BELOW_MIN: ${plan.expectedProfitWei - expectedCost}`);
-      } else if (plan.kind !== "V3") {
-        return skip("PLAN_INVALID", "EOA plans need expectedProfitWei (simulation-verified profit)");
-      }
+      if (effectiveProfitWei - expectedCost < c.minNetProfitWei) return skip("UNPROFITABLE", `NET_BELOW_MIN: ${effectiveProfitWei - expectedCost}`);
       // ---- nonce ---------------------------------------------------------------------------------------------
       const [latestHex, pendingHex] = await Promise.all([
         ch.rpc.call("eth_getTransactionCount", [from, "latest"]),
@@ -1996,6 +2031,16 @@ export function nativeUsdMicroFromEnv(env, prefix, fallback = null) {
   const raw = String(env?.[`${prefix}_NATIVE_USD`] ?? "").trim();
   if (!raw) return fallback;
   return parseDecimalUnits(raw, 6, `${prefix}_NATIVE_USD`);
+}
+
+/** Per-chain native USD micro-units: `<P>_NATIVE_USD_<chainId>` if set, else `<P>_NATIVE_USD`, else `fallback`. */
+export function nativeUsdMicroForChain(env, prefix, chainId, fallback = null) {
+  const cid = Number(chainId);
+  if (Number.isSafeInteger(cid) && cid > 0) {
+    const per = String(env?.[`${prefix}_NATIVE_USD_${cid}`] ?? "").trim();
+    if (per) return parseDecimalUnits(per, 6, `${prefix}_NATIVE_USD_${cid}`);
+  }
+  return nativeUsdMicroFromEnv(env, prefix, fallback);
 }
 
 /** Native wei -> USD in 10^decimals units at nativeUsdMicro (rounded UP: breaker accounting never under-counts). */

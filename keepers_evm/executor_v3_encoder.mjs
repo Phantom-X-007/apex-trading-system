@@ -490,6 +490,7 @@ export function bindV3Call(path, args) {
     data,
     floor,
     profitToken,
+    profitToWei: typeof args.profitToWei === "function" ? args.profitToWei : null,
     encode: (minProfit) => enc({ ...args, minProfit: reqMinProfit(minProfit) }),
     decodeRevert: decodeV3Revert,
   };
@@ -657,14 +658,23 @@ export function encodePegKeeperUpdate({ beneficiary }) {
 /**
  * EVC.batch(BatchItem[]) with BatchItem = (address targetContract, address onBehalfOfAccount, uint256 value, bytes data).
  * Refuses approval / operator grants (setAccountOperator, approve, permit...) inside any item.
+ * When `evcAddress` is supplied, also enforces EthereumVaultConnector.sol's rule that onBehalfOfAccount == address(0)
+ * is ONLY permitted for EVC self-calls (targetContract == evcAddress); external targets with ZERO_ADDRESS always revert
+ * EVC_NotAuthorized().
  */
-export function encodeEvcBatch(items) {
+export function encodeEvcBatch(items, { evcAddress = null } = {}) {
   if (!Array.isArray(items) || items.length === 0 || items.length > 32) throw new LiveSignerError("EOA_INVALID", "EVC batch needs 1..32 items");
+  const evc = evcAddress !== null && evcAddress !== undefined ? reqAddr(evcAddress, "evcAddress") : null;
   const rows = items.map((it, i) => {
     const data = it?.data ?? "0x";
     if (typeof data !== "string" || !HEX_RE.test(data)) throw new LiveSignerError("EOA_INVALID", `batch item ${i} data must be 0x hex`);
     if (isForbiddenSelector(data)) throw new LiveSignerError("EOA_FORBIDDEN_SELECTOR", `batch item ${i} grants an approval/operator (${selectorOf(data)})`);
-    return [reqAddr(it.targetContract, `batch item ${i} targetContract`), reqAddr(it.onBehalfOfAccount ?? ZERO_ADDRESS, `batch item ${i} onBehalfOfAccount`, { allowZero: true }), reqUint(it.value ?? 0n, `batch item ${i} value`), lc(data)];
+    const target = reqAddr(it.targetContract, `batch item ${i} targetContract`);
+    const onBehalf = reqAddr(it.onBehalfOfAccount ?? ZERO_ADDRESS, `batch item ${i} onBehalfOfAccount`, { allowZero: true });
+    if (evc && target !== evc && onBehalf === ZERO_ADDRESS) {
+      throw new LiveSignerError("EOA_INVALID", `batch item ${i}: onBehalfOfAccount must not be ZERO_ADDRESS for external target (EVC_NotAuthorized)`);
+    }
+    return [target, onBehalf, reqUint(it.value ?? 0n, `batch item ${i} value`), lc(data)];
   });
   return encodeFunctionCall(EOA_SIGNATURES.evcBatch, [rows]);
 }
@@ -721,15 +731,97 @@ const flashKindOf = (k) => {
   return v;
 };
 
+/** Canonical wrapped-native ERC-20 addresses (18 decimals, 1:1 with the chain's native gas wei). */
+export const WRAPPED_NATIVE_BY_CHAIN = Object.freeze({
+  1: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  10: "0x4200000000000000000000000000000000000006",
+  130: "0x4200000000000000000000000000000000000006",
+  196: "0xe538905cf8410324e03a5a23c1c177a474d59b2b",
+  480: "0x4200000000000000000000000000000000000006",
+  999: "0x5555555555555555555555555555555555555555",
+  8453: "0x4200000000000000000000000000000000000006",
+  42161: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+  43114: "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7",
+  59144: "0xe5d7c2a44ffddf6b295a15c148167daaaf5cf34f",
+  81457: "0x4200000000000000000000000000000000000006",
+  534352: "0x5300000000000000000000000000000000000004",
+});
+
+export function isWrappedNativeToken(chainId, token) {
+  const t = lc(token);
+  if (t === NATIVE) return true;
+  const w = WRAPPED_NATIVE_BY_CHAIN[Number(chainId)];
+  return Boolean(w && t === w);
+}
+
+function parsePositiveUsdMicro(raw, what) {
+  if (typeof raw === "bigint") {
+    if (raw <= 0n) throw new LiveSignerError("V3_INVALID", `${what} must be positive`);
+    return raw;
+  }
+  const s = String(raw ?? "").trim();
+  const m = /^(\d{1,30})(?:\.(\d{1,36}))?$/.exec(s);
+  if (!m) throw new LiveSignerError("V3_INVALID", `${what} must be a positive decimal USD price`);
+  if ((m[2] ?? "").length > 6 && /[1-9]/.test(m[2].slice(6))) {
+    throw new LiveSignerError("V3_INVALID", `${what} has more than 6 decimal places`);
+  }
+  const frac = (m[2] ?? "").slice(0, 6).padEnd(6, "0");
+  const v = BigInt(m[1]) * 1_000_000n + BigInt(frac);
+  if (v <= 0n) throw new LiveSignerError("V3_INVALID", `${what} must be positive`);
+  return v;
+}
+
+/**
+ * Raw `profitToken` units -> native gas wei (floor-rounded; never overstates profit).
+ *   - Native (`NATIVE`) / canonical wrapped native / `profitTokenIsNative: true`: exact 1:1 wei (no USD price needed).
+ *   - Non-native `profitToken`: converts via `profitTokenDecimals` + `profitTokenPriceUsd` (or `profitTokenPriceUsdMicro`)
+ *     + `nativeUsdMicro`; returns `null` (fail closed: PROFIT_WEI_UNKNOWN) whenever any of those three is missing.
+ */
+export function createProfitToWei({
+  chainId,
+  profitToken,
+  profitTokenIsNative = false,
+  profitTokenDecimals = null,
+  profitTokenPriceUsd = null,
+  profitTokenPriceUsdMicro = null,
+  nativeUsdMicro = null,
+} = {}) {
+  const native = profitTokenIsNative === true || isWrappedNativeToken(chainId, profitToken);
+  if (native) {
+    return (rawProfit) => (typeof rawProfit === "bigint" && rawProfit >= 0n ? rawProfit : null);
+  }
+  let decimals = null;
+  if (profitTokenDecimals !== undefined && profitTokenDecimals !== null && profitTokenDecimals !== "") {
+    const d = Number(profitTokenDecimals);
+    if (!Number.isSafeInteger(d) || d < 0 || d > 36) throw new LiveSignerError("V3_INVALID", "profitTokenDecimals must be an integer in [0, 36]");
+    decimals = d;
+  }
+  let tokenUsdMicro = null;
+  if (profitTokenPriceUsdMicro !== undefined && profitTokenPriceUsdMicro !== null && profitTokenPriceUsdMicro !== "") {
+    tokenUsdMicro = reqUint(profitTokenPriceUsdMicro, "profitTokenPriceUsdMicro", { min: 1n });
+  } else if (profitTokenPriceUsd !== undefined && profitTokenPriceUsd !== null && profitTokenPriceUsd !== "") {
+    tokenUsdMicro = parsePositiveUsdMicro(profitTokenPriceUsd, "profitTokenPriceUsd");
+  }
+  const scale = decimals !== null ? 10n ** BigInt(decimals) : null;
+  return (rawProfit) => {
+    if (typeof rawProfit !== "bigint" || rawProfit < 0n) return null;
+    if (scale === null || tokenUsdMicro === null || typeof nativeUsdMicro !== "bigint" || nativeUsdMicro <= 0n) return null;
+    return (rawProfit * tokenUsdMicro * 10n ** 18n) / (scale * nativeUsdMicro);
+  };
+}
+
 /**
  * Bind one route template to a live V3 call. `route`:
  *   { chainId, path: BATCH_STEPS | FLASH_STEPS | UNIV4_UNLOCK | MORPHO_PRELIQ, profitToken, minProfit (raw units, > 0),
  *     steps | unwind: [step templates], poolManager?, flash?: { kind, provider, loanToken, amount },
- *     loanToken? (MORPHO_PRELIQ), expectedProfitWei? (native wei, bid sizing only) }
+ *     loanToken? (MORPHO_PRELIQ), profitTokenIsNative?, profitTokenDecimals?, profitTokenPriceUsd?,
+ *     profitTokenPriceUsdMicro?, expectedProfitWei? (native wei upper bound / ranking hint) }
  * `overrides` supplies scanner facts (MORPHO_PRELIQ: preLiquidation, borrower, seizedAssets; FLASH_STEPS: amount when
- * the template says "FROM_PLAN"). Returns { chainId, binding, expectedProfitWei }.
+ * the template says "FROM_PLAN"). `nativeUsdMicro` is the chain's native gas coin USD price (1e6 micro-USD), required
+ * for non-native `profitToken` conversion; if missing, `binding.profitToWei(...)` returns `null` so the session fails
+ * closed with `PROFIT_WEI_UNKNOWN`. Returns { chainId, binding, expectedProfitWei }.
  */
-export function bindV3Route(route, { executor, overrides = {} } = {}) {
+export function bindV3Route(route, { executor, overrides = {}, nativeUsdMicro = null } = {}) {
   if (!route || typeof route !== "object") throw new LiveSignerError("V3_INVALID", "route must be an object");
   const chainId = Number(route.chainId);
   if (!Number.isSafeInteger(chainId) || chainId <= 0) throw new LiveSignerError("V3_INVALID", "route.chainId must be a positive integer");
@@ -750,7 +842,17 @@ export function bindV3Route(route, { executor, overrides = {} } = {}) {
       repaidShares: overrides.repaidShares ?? 0n, unwindSteps: steps, loanToken: route.loanToken, minProfit: route.minProfit,
     };
   } else throw new LiveSignerError("V3_INVALID", `route.path ${path.slice(0, 24)} is not a V3 path`);
-  const binding = bindV3Call(path, args);
+  const profitToken = path === "MORPHO_PRELIQ" ? reqAddr(args.loanToken, "loanToken") : reqAddr(args.profitToken, "profitToken");
+  const profitToWei = createProfitToWei({
+    chainId,
+    profitToken,
+    profitTokenIsNative: route.profitTokenIsNative === true,
+    profitTokenDecimals: route.profitTokenDecimals,
+    profitTokenPriceUsd: route.profitTokenPriceUsd,
+    profitTokenPriceUsdMicro: route.profitTokenPriceUsdMicro,
+    nativeUsdMicro,
+  });
+  const binding = bindV3Call(path, { ...args, profitToWei });
   let expectedProfitWei = null;
   if (route.expectedProfitWei !== undefined && route.expectedProfitWei !== null && route.expectedProfitWei !== "") {
     expectedProfitWei = reqUint(route.expectedProfitWei, "expectedProfitWei");

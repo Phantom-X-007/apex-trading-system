@@ -28,10 +28,10 @@ const capture = () => {
 };
 const preLiqCalldata = (borrower, seized) => E.encodeFunctionCall("preLiquidate(address,uint256,uint256,bytes)", [borrower, seized, 0n, "0x"]);
 const morphoRoute = () => ({
-  chainId: 1, loanToken: A(0x10), minProfit: "1000",
+  chainId: 1, loanToken: A(0x10), profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000",
   unwind: [{ kind: "uniV3ExactInputSingle", router: A(0x20), tokenIn: A(0x30), tokenOut: A(0x10), fee: 500, recipient: "$EXECUTOR" }],
 });
-const v3Executor = ({ actual = 50_000n } = {}) => ({ to, data }) => {
+const v3Executor = ({ actual = 50_000_000n } = {}) => ({ to, data }) => {
   if (to !== EXECUTOR) return null;
   const sel = data.slice(0, 10);
   if (sel !== E.V3_SELECTORS.executeMorphoPreLiq) return { revert: E.encodeV3Error("Unauthorized()") };
@@ -128,10 +128,11 @@ describe("Euler V2 -> direct-EOA EVC.batch (EVC never allowlisted on V3)", () =>
     assert.deepEqual(E.abiDecode(["address", "address", "uint256", "uint256"], `0x${items[3][3].slice(10)}`), [A(0x77), A(0xa1), 1_000n, 9_950n]);
     assert.deepEqual(E.abiDecode(["address", "address", "uint256", "uint256"], `0x${items[4][3].slice(10)}`)[2], 2_000n);
     assert.equal(items[5][1], liquidator);
+    assert.equal(items[6][1], liquidator, "verifyDebtMax MUST use liquidator onBehalfOfAccount (never ZERO_ADDRESS -> EVC_NotAuthorized)");
     assert.equal(items[6][3].slice(0, 10), E.EOA_SELECTORS.swapVerifierVerifyDebtMax);
     assert.deepEqual(E.abiDecode(["address", "address", "uint256", "uint256"], `0x${items[6][3].slice(10)}`).slice(0, 3), [A(0xee), liquidator, 0n]);
   });
-  it("fails closed: no route, no verifyDebtMax, foreign liquidator owner, no native price, nothing to liquidate", async () => {
+  it("fails closed: no route, no verifyDebtMax, foreign liquidator owner, no native price, nothing to liquidate, ZERO_ADDRESS on external target", async () => {
     const base = { routes: new Map([[A(0xee), route]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255, ethCall, nowMs: NOW, nativeUsdMicro: 3_000_000_000n };
     const reasons = async (over, plan = eulerPlan()) => (await buildEulerEvcPlans({ ...base, ...over, eulerPlans: [plan] })).skipped.map((s) => s.reason.split(":")[0]);
     assert.deepEqual(await reasons({ routes: new Map() }), ["NO_UNWIND_ROUTE"]);
@@ -139,15 +140,27 @@ describe("Euler V2 -> direct-EOA EVC.batch (EVC never allowlisted on V3)", () =>
     assert.deepEqual(await reasons({}, eulerPlan({ liquidatorSubAccount: A(0x1234) })), ["LIQUIDATOR_OWNER_NOT_SIGNER"]);
     assert.deepEqual(await reasons({ nativeUsdMicro: null }), ["NO_NATIVE_PRICE"]);
     assert.deepEqual(await reasons({ ethCall: async () => `0x${word(0n)}${word(0n)}` }), ["NOT_LIQUIDATABLE"]);
-    assert.throws(() => buildEulerUnwindItems([{ kind: "raw", targetContract: EVC, data: "0x" }], { evc: EVC, liquidator, liabilityVault: A(0xee), collaterals: [], nowMs: NOW }), /may not call the EVC itself/);
-    assert.throws(() => buildEulerUnwindItems([{ kind: "verifyDebtMax", verifier: A(1), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "5" }], { evc: EVC, liquidator, liabilityVault: A(0xee), collaterals: [], nowMs: NOW }), /amountMax must be 0/);
+    const ctx = { evc: EVC, liquidator, owner: signer.address.toLowerCase(), liabilityVault: A(0xee), collaterals: [], nowMs: NOW };
+    // raw item omitting onBehalfOfAccount safely defaults to ctx.liquidator (never ZERO_ADDRESS)
+    const defaulted = buildEulerUnwindItems([
+      { kind: "raw", targetContract: A(0x5a5), value: "0", data: "0x12345678" },
+      { kind: "verifyDebtMax", verifier: A(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0" },
+    ], ctx);
+    assert.equal(defaulted[0].onBehalfOfAccount, liquidator);
+    assert.equal(defaulted[1].onBehalfOfAccount, liquidator);
+    assert.throws(() => buildEulerUnwindItems([{ kind: "raw", targetContract: EVC, data: "0x" }], ctx), /may not call the EVC itself/);
+    assert.throws(() => buildEulerUnwindItems([{ kind: "raw", targetContract: A(0x5a5), onBehalfOfAccount: "$ZERO", data: "0x12345678" }], ctx), /never ZERO_ADDRESS/);
+    assert.throws(() => buildEulerUnwindItems([{ kind: "raw", targetContract: A(0x5a5), onBehalfOfAccount: S.ZERO_ADDRESS, data: "0x12345678" }], ctx), /never ZERO_ADDRESS/);
+    assert.throws(() => buildEulerUnwindItems([{ kind: "verifyDebtMax", verifier: EVC, vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR" }], ctx), /verifier may not be the EVC itself/);
+    assert.throws(() => buildEulerUnwindItems([{ kind: "verifyDebtMax", verifier: A(0x5f), onBehalfOfAccount: S.ZERO_ADDRESS, vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR" }], ctx), /never ZERO_ADDRESS/);
+    assert.throws(() => buildEulerUnwindItems([{ kind: "verifyDebtMax", verifier: A(1), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "5" }], ctx), /amountMax must be 0/);
   });
 });
 
 describe("runCycle armed end to end (sample scanners -> live session -> private relays)", () => {
   it("READY Morpho PreLiq is probed, signed with minProfit under the probed profit and bundled; status carries gas telemetry", async () => {
     const dir = tempDir();
-    const mock = createMockEvm({ executor: EXECUTOR, onCall: v3Executor({ actual: 50_000n }) });
+    const mock = createMockEvm({ executor: EXECUTOR, onCall: v3Executor({ actual: 50_000_000n }) });
     try {
       const stateDir = path.join(dir, "state", "evm_hidden_edges_bot");
       const keyFile = writeKeyFile(dir);
@@ -170,13 +183,43 @@ describe("runCycle armed end to end (sample scanners -> live session -> private 
       assert.equal(sent.tx.to, EXECUTOR);
       const args = E.abiDecode(["address", "bytes", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${sent.tx.data.slice(10)}`);
       assert.equal(args[0], "0xcccccccccccccccccccccccccccccccccccccccc");
-      assert.equal(args[4], 45_000n, "minProfit = probed 50000 - 10% tolerance");
+      assert.equal(args[4], 45_000_000n, "minProfit = probed 50000000 - 10% tolerance");
       assert.ok(mock.state.relayLog.every((e) => e.signedBy === mock.signer.address));
       const euler = doc.liveExecution.planSkips.filter((s) => s.id.startsWith("euler_evc:"));
       assert.ok(euler.length >= 1 && euler.every((s) => /LIQUIDATOR_OWNER_NOT_SIGNER/.test(s.reason)), "sample Euler plans belong to another owner: never signed");
       const written = JSON.parse(fs.readFileSync(path.join(stateDir, "keeper_status.json"), "utf8"));
       assert.equal(written.gas_balance_base_units, "3000000000000000000");
       assert.ok(said.some((l) => /live_broadcast=1/.test(l)));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("Morpho V3 refuses PROFIT_WEI_UNKNOWN when HIDDEN_EDGES_NATIVE_USD is unset, and refuses negative net-after-gas live probes", async () => {
+    const dir = tempDir();
+    try {
+      const keyFile = writeKeyFile(dir);
+      // (a) unset HIDDEN_EDGES_NATIVE_USD on non-native USDC loanToken
+      const mockA = createMockEvm({ executor: EXECUTOR, onCall: v3Executor({ actual: 50_000_000n }) });
+      const envA = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR }), HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }), EULER_EVC: EVC };
+      const cfgA = buildConfig({ ...envA, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sA") });
+      const liveA = await openHiddenEdgesLive({ env: envA, cfg: cfgA, armedConfig: S.resolveLiveArming(envA, hiddenEdgesLiveSpec(envA)).config, breaker: createCircuitBreaker({ stateDir: cfgA.stateDir, ...cfgA.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockA.fetchImpl, lockDir: path.join(dir, "lA"), haltFiles: [] } }, now: () => NOW });
+      const docA = await runCycle({ cfg: cfgA, now: () => NOW, cycle: 1, sample: true, breaker: createCircuitBreaker({ stateDir: cfgA.stateDir, ...cfgA.breaker, now: () => NOW }), rpcFor: () => null, lastAlerts: new Map(), say: () => {}, live: liveA });
+      liveA.close();
+      assert.equal(docA.liveExecution.broadcast, 0);
+      assert.match(docA.liveExecution.results[0].reason, /^PROFIT_WEI_UNKNOWN/);
+      assert.equal(mockA.state.relayLog.length, 0);
+
+      // (b) live probe $0.05 (50000 raw USDC) is negative net-after-gas even with HIDDEN_EDGES_NATIVE_USD=3000
+      const mockB = createMockEvm({ executor: EXECUTOR, onCall: v3Executor({ actual: 50_000n }) });
+      const envB = { ...envA, HIDDEN_EDGES_NATIVE_USD: "3000" };
+      const cfgB = buildConfig({ ...envB, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sB") });
+      const liveB = await openHiddenEdgesLive({ env: envB, cfg: cfgB, armedConfig: S.resolveLiveArming(envB, hiddenEdgesLiveSpec(envB)).config, breaker: createCircuitBreaker({ stateDir: cfgB.stateDir, ...cfgB.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockB.fetchImpl, lockDir: path.join(dir, "lB"), haltFiles: [] } }, now: () => NOW });
+      const docB = await runCycle({ cfg: cfgB, now: () => NOW, cycle: 1, sample: true, breaker: createCircuitBreaker({ stateDir: cfgB.stateDir, ...cfgB.breaker, now: () => NOW }), rpcFor: () => null, lastAlerts: new Map(), say: () => {}, live: liveB });
+      liveB.close();
+      assert.equal(docB.liveExecution.broadcast, 0);
+      assert.equal(docB.liveExecution.results[0].outcome, "UNPROFITABLE");
+      assert.match(docB.liveExecution.results[0].reason, /^NET_BELOW_MIN/);
+      assert.equal(mockB.state.relayLog.length, 0);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

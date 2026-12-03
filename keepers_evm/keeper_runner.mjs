@@ -65,6 +65,7 @@ import {
 } from "../deploy/multichain_route_cache_engine.mjs";
 import {
   LiveSignerError,
+  defaultHaltFiles,
   maskAddress,
   nativeUsdMicroFromEnv,
   openEvmLiveSession,
@@ -1645,12 +1646,19 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
     },
     recordSuccess: () => breaker.recordSuccess(),
   };
+  const haltFiles = deps.live?.haltFiles ?? [
+    ...new Set([
+      ...defaultHaltFiles({ stateDir: config.stateDir, ...(deps.live?.repoRoot ? { repoRoot: deps.live.repoRoot } : {}) }),
+      ...(config.haltPath ? [path.resolve(config.haltPath)] : []),
+    ]),
+  ];
   const session = await openEvmLiveSession({
     config: armedConfig,
     env,
     stateDir: config.stateDir,
     deps: {
       ...(deps.live ?? {}),
+      haltFiles,
       now: deps.now,
       breaker: bridge,
       onEvent: (ev) => {

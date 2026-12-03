@@ -46,7 +46,7 @@ import {
 } from "./oracle_lag_watcher.mjs";
 import { rebaseArbConfigFromEnv, scanRebaseArb } from "./rebase_arb_scanner.mjs";
 import {
-  LiveSignerError, maskAddress, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+  LiveSignerError, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import { buildOracleRebaseLivePlans, loadOracleRebaseRoutes, oracleRebaseLiveSpec } from "./oracle_rebase_live_plans.mjs";
 import { pendleArbConfigFromEnv, scanPendleArb } from "./pendle_arb_scanner.mjs";
@@ -919,13 +919,17 @@ export function createOracleRebaseAccelerator({
 export async function openOracleRebaseLive({ env, cfg, armedConfig, breaker, deps = {}, now = () => Date.now() }) {
   const routes = loadOracleRebaseRoutes(env);
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "ORACLE_REBASE", null);
-  const breakerUsdMicro = nativeUsdMicro ?? 5_000_000_000n;
+  const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "ORACLE_REBASE", cid, null)]));
+  const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
   const bridge = {
     check: () => {
       const b = breaker.status();
       return { ok: !b.tripped, reason: b.tripped ? `BREAKER: ${(b.reasons ?? []).join(",")}` : null };
     },
-    recordRevert: ({ gasCostWei }) => breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, breakerUsdMicro, 6) }),
+    recordRevert: ({ chainId, gasCostWei }) => {
+      const usdMicro = nativeUsdFor(chainId) ?? 5_000_000_000n;
+      breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, usdMicro, 6) });
+    },
     recordSuccess: () => breaker.recordSuccess(),
   };
   const eventsFile = path.join(cfg.stateDir, "events.jsonl");
@@ -952,7 +956,7 @@ export async function openOracleRebaseLive({ env, cfg, armedConfig, breaker, dep
     chains: session.chains,
     session,
     async execute({ scans, acceptedIds }) {
-      const built = buildOracleRebaseLivePlans({ scans, acceptedIds, routes, executorByChain, nativeUsdMicro });
+      const built = buildOracleRebaseLivePlans({ scans, acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
       const res = await session.executePlans(built.plans);
       return { ...res, planSkips: built.skipped };
     },

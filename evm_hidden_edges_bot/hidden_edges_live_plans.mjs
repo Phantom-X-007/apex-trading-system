@@ -75,6 +75,8 @@ export function decodePreLiquidateCalldata(calldata) {
   return { borrower, seizedAssets, repaidShares };
 }
 
+const resolveNativeUsd = (nativeUsdMicro, chainId) => (typeof nativeUsdMicro === "function" ? nativeUsdMicro(chainId) : nativeUsdMicro);
+
 /** V3 executeMorphoPreLiq plans for READY Morpho plans that have an owner-verified unwind route for their market. */
 export function buildMorphoPreLiqPlans({ morphoPlans = [], routes, executorByChain, nativeUsdMicro = null }) {
   const plans = [];
@@ -88,15 +90,18 @@ export function buildMorphoPreLiqPlans({ morphoPlans = [], routes, executorByCha
       continue;
     }
     try {
-      const executor = executorByChain.get(Number(route.chainId));
+      const routeChainId = Number(route.chainId);
+      const executor = executorByChain.get(routeChainId);
       if (!executor) throw new LiveSignerError("PLAN_INVALID", `no V3 executor on chain ${route.chainId}`);
       const { borrower, seizedAssets } = decodePreLiquidateCalldata(p.calldata);
       if (lc(borrower) !== lc(p.borrower)) throw new LiveSignerError("PLAN_INVALID", "calldata borrower differs from the plan");
+      const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, routeChainId);
       const { chainId, binding, expectedProfitWei } = bindV3Route({ ...route, path: "MORPHO_PRELIQ" }, {
         executor,
         overrides: { preLiquidation: p.target, borrower, seizedAssets, repaidShares: 0n },
+        nativeUsdMicro: chainNativeUsd,
       });
-      const usdWei = typeof p.expectedNetUsdMicro === "bigint" ? usdMicroToWei(p.expectedNetUsdMicro, nativeUsdMicro) : null;
+      const usdWei = typeof p.expectedNetUsdMicro === "bigint" ? usdMicroToWei(p.expectedNetUsdMicro, chainNativeUsd) : null;
       plans.push({
         id, source: "morpho_preliq", chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
         expectedProfitWei: expectedProfitWei ?? usdWei,
@@ -128,17 +133,33 @@ export function buildEulerUnwindItems(items, ctx) {
     const it = Object.fromEntries(Object.entries(raw ?? {}).map(([k, v]) => [k, resolvePlaceholder(v, ctx)]));
     const kind = String(it.kind ?? "raw");
     if (kind === "raw") {
+      if (!isValidAddress(it.targetContract)) throw new LiveSignerError("ROUTES_INVALID", `item ${i}: targetContract must be a valid non-zero address`);
       if (lc(it.targetContract) === lc(ctx.evc)) throw new LiveSignerError("ROUTES_INVALID", `item ${i}: raw items may not call the EVC itself`);
-      return { targetContract: it.targetContract, onBehalfOfAccount: it.onBehalfOfAccount ?? ZERO_ADDRESS, value: BigInt(it.value ?? 0), data: it.data };
+      // EthereumVaultConnector.sol only allows onBehalfOfAccount == address(0) on EVC self-calls; external targets revert EVC_NotAuthorized().
+      const onBehalf = it.onBehalfOfAccount !== undefined && it.onBehalfOfAccount !== null && it.onBehalfOfAccount !== ""
+        ? it.onBehalfOfAccount
+        : ctx.liquidator;
+      if (!isValidAddress(onBehalf)) {
+        throw new LiveSignerError("ROUTES_INVALID", `item ${i}: external raw target requires a non-zero onBehalfOfAccount (never ZERO_ADDRESS)`);
+      }
+      return { targetContract: lc(it.targetContract), onBehalfOfAccount: lc(onBehalf), value: BigInt(it.value ?? 0), data: it.data };
     }
     if (kind === "verifyDebtMax") {
+      if (!isValidAddress(it.verifier)) throw new LiveSignerError("ROUTES_INVALID", `item ${i}: verifyDebtMax verifier must be a valid non-zero address`);
+      if (lc(it.verifier) === lc(ctx.evc)) throw new LiveSignerError("ROUTES_INVALID", `item ${i}: verifyDebtMax verifier may not be the EVC itself`);
       if (lc(it.vault) !== lc(ctx.liabilityVault) || lc(it.account) !== lc(ctx.liquidator)) {
         throw new LiveSignerError("ROUTES_INVALID", `item ${i}: verifyDebtMax must check the liability vault and the liquidator`);
       }
       if (BigInt(it.amountMax ?? 0) !== 0n) throw new LiveSignerError("ROUTES_INVALID", `item ${i}: verifyDebtMax amountMax must be 0 (no residual debt)`);
+      const onBehalf = it.onBehalfOfAccount !== undefined && it.onBehalfOfAccount !== null && it.onBehalfOfAccount !== ""
+        ? it.onBehalfOfAccount
+        : ctx.liquidator;
+      if (!isValidAddress(onBehalf)) {
+        throw new LiveSignerError("ROUTES_INVALID", `item ${i}: verifyDebtMax requires a non-zero onBehalfOfAccount (never ZERO_ADDRESS)`);
+      }
       verified = true;
       const deadline = BigInt(Math.floor(ctx.nowMs / 1000) + Number(it.deadlineSecs ?? 120));
-      return { targetContract: it.verifier, onBehalfOfAccount: ZERO_ADDRESS, value: 0n, data: encodeVerifyDebtMax({ vault: it.vault, account: it.account, amountMax: 0n, deadline }) };
+      return { targetContract: lc(it.verifier), onBehalfOfAccount: lc(onBehalf), value: 0n, data: encodeVerifyDebtMax({ vault: it.vault, account: it.account, amountMax: 0n, deadline }) };
     }
     if (kind === "disableController") {
       return { targetContract: it.vault ?? ctx.liabilityVault, onBehalfOfAccount: ctx.liquidator, value: 0n, data: encodeEvkDisableController() };
@@ -171,7 +192,8 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
       const route = routes?.get(lc(p.vault));
       if (!route) throw new LiveSignerError("NO_UNWIND_ROUTE", "no HIDDEN_EDGES_EULER_ROUTES_JSON entry for this liability vault");
       if (Number(route.chainId ?? chainId) !== chainId) throw new LiveSignerError("PLAN_INVALID", "route chain differs from the Euler chain");
-      const expectedProfitWei = typeof p.expectedNetUsdMicro === "bigint" ? usdMicroToWei(p.expectedNetUsdMicro, nativeUsdMicro) : null;
+      const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, chainId);
+      const expectedProfitWei = typeof p.expectedNetUsdMicro === "bigint" ? usdMicroToWei(p.expectedNetUsdMicro, chainNativeUsd) : null;
       if (expectedProfitWei === null) throw new LiveSignerError("NO_NATIVE_PRICE", "EOA Euler plans need HIDDEN_EDGES_NATIVE_USD to price the expected profit");
       const collaterals = collateralVaultsOf(p);
       if (!collaterals.length) throw new LiveSignerError("PLAN_INVALID", "no collateral legs");
@@ -191,7 +213,7 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
         ...legs.map((l) => ({ targetContract: p.vault, onBehalfOfAccount: liquidator, value: 0n, data: encodeEvkLiquidate({ violator: p.violator, collateral: l.collateral, repayAssets: l.maxRepay, minYieldBalance: l.minYield }) })),
         ...buildEulerUnwindItems(route.items, ctx),
       ];
-      plans.push({ id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items), value: 0n, expectedProfitWei });
+      plans.push({ id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items, { evcAddress: evc }), value: 0n, expectedProfitWei });
     } catch (err) {
       skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
     }

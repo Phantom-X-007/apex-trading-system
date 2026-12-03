@@ -28,7 +28,7 @@ import {
 } from "./rpc_and_safety.mjs";
 import { firepitConfigFromEnv, scanFirepit } from "./firepit_basket_scanner.mjs";
 import {
-  LiveSignerError, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+  LiveSignerError, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import { buildEulerEvcPlans, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes } from "./hidden_edges_live_plans.mjs";
 import { morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
@@ -1710,13 +1710,17 @@ export function createHiddenEdgesAccelerator({
 export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps = {}, now = () => Date.now() }) {
   const routes = loadHiddenEdgesRoutes(env);
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "HIDDEN_EDGES", null);
-  const breakerUsdMicro = nativeUsdMicro ?? 5_000_000_000n;
+  const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "HIDDEN_EDGES", cid, null)]));
+  const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
   const bridge = {
     check: () => {
       const b = breaker.status();
       return { ok: !b.tripped, reason: b.tripped ? `BREAKER: ${(b.reasons ?? []).join(",")}` : null };
     },
-    recordRevert: ({ gasCostWei }) => breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, breakerUsdMicro, 6) }),
+    recordRevert: ({ chainId, gasCostWei }) => {
+      const usdMicro = nativeUsdFor(chainId) ?? 5_000_000_000n;
+      breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, usdMicro, 6) });
+    },
     recordSuccess: () => breaker.recordSuccess(),
   };
   const eventsFile = path.join(cfg.stateDir, "events.jsonl");
@@ -1743,11 +1747,11 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
     chains: session.chains,
     session,
     async execute({ morpho, euler, nowMs }) {
-      const m = buildMorphoPreLiqPlans({ morphoPlans: morpho?.plans ?? [], routes: routes.morpho, executorByChain, nativeUsdMicro });
+      const m = buildMorphoPreLiqPlans({ morphoPlans: morpho?.plans ?? [], routes: routes.morpho, executorByChain, nativeUsdMicro: nativeUsdFor });
       const e = cfg.euler?.enabled
         ? await buildEulerEvcPlans({
           eulerPlans: euler?.plans ?? [], routes: routes.euler, evc: cfg.euler.evc, chainId: cfg.euler.chainId, signerAddress: session.signerAddress,
-          liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, ethCall: session.ethCall, nowMs, nativeUsdMicro,
+          liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, ethCall: session.ethCall, nowMs, nativeUsdMicro: nativeUsdFor,
         })
         : { plans: [], skipped: [] };
       const res = await session.executePlans([...m.plans, ...e.plans]);

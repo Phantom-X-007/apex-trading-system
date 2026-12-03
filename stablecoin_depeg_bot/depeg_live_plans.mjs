@@ -35,9 +35,11 @@ export function loadDepegRoutes(env) {
   return parseRouteTable(env.STABLE_DEPEG_EXECUTION_ROUTES_JSON, "STABLE_DEPEG_EXECUTION_ROUTES_JSON");
 }
 
+const resolveNativeUsd = (nativeUsdMicro, chainId) => (typeof nativeUsdMicro === "function" ? nativeUsdMicro(chainId) : nativeUsdMicro);
+
 /**
  * V3 plans for this cycle's actionable plans. `acceptedIds`: opportunityIds the redemption / par-arb gate accepted;
- * `nativeUsdMicroByChain`: optional USD micro per native unit (bid sizing only).
+ * `nativeUsdMicro`: USD micro per native unit (BigInt or `(chainId) => BigInt | null`) for live profit-to-wei valuation.
  */
 export function buildDepegLivePlans({ plans: scanPlans = [], acceptedIds = new Set(), routes = new Map(), executorByChain, nativeUsdMicro = null }) {
   const plans = [];
@@ -56,7 +58,8 @@ export function buildDepegLivePlans({ plans: scanPlans = [], acceptedIds = new S
     }
     try {
       if (!DEPEG_LIVE_PATHS.has(String(route.path))) throw new LiveSignerError("ROUTE_INVALID", "depeg routes use BATCH_STEPS or FLASH_STEPS");
-      const executor = executorByChain.get(Number(route.chainId));
+      const routeChainId = Number(route.chainId);
+      const executor = executorByChain.get(routeChainId);
       if (!executor) throw new LiveSignerError("ROUTE_INVALID", `no V3 executor on chain ${route.chainId}`);
       let amount;
       if (route.path === "FLASH_STEPS" && route.flash?.amount === "FROM_PLAN") {
@@ -65,11 +68,14 @@ export function buildDepegLivePlans({ plans: scanPlans = [], acceptedIds = new S
         if (usd === null || scale === null || scale <= 0n) throw new LiveSignerError("ROUTE_INVALID", "FROM_PLAN needs optimalFlashUsdMicro and route.flashUsdMicroToRaw");
         amount = usd * scale;
       }
-      const { chainId, binding, expectedProfitWei } = bindV3Route(route, { executor, overrides: { amount } });
-      const net = typeof p.netProfitUsdMicro === "bigint" ? p.netProfitUsdMicro : null;
+      const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, routeChainId);
+      const { chainId, binding, expectedProfitWei } = bindV3Route(route, { executor, overrides: { amount }, nativeUsdMicro: chainNativeUsd });
+      const scannerUsd = typeof p.grossProfitUsdMicro === "bigint"
+        ? p.grossProfitUsdMicro
+        : typeof p.netProfitUsdMicro === "bigint" ? p.netProfitUsdMicro : null;
       plans.push({
         id, source: p.routeKind ?? "stable_depeg", chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
-        expectedProfitWei: expectedProfitWei ?? (net !== null ? usdMicroToWei(net, nativeUsdMicro) : null),
+        expectedProfitWei: expectedProfitWei ?? (scannerUsd !== null ? usdMicroToWei(scannerUsd, chainNativeUsd) : null),
       });
     } catch (err) {
       skipped.push({ id, reason: `${err?.code || "ROUTE_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
