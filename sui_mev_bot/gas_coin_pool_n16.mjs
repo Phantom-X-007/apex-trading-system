@@ -208,6 +208,11 @@ export class SuiGasCoinPoolN16 {
     env = process.env,
   } = {}) {
     assertSuiDisarmed(env);
+
+    this.minCoinBalanceMist = strictMist(minCoinBalanceMist, "minCoinBalanceMist", 1n, SUI_MAX_GAS_BUDGET_MIST);
+    this.minPoolReserveMist = strictMist(minPoolReserveMist, "minPoolReserveMist", SUI_MIN_POOL_GAS_RESERVE_MIST);
+    this.finalityLatencyMs = strictSafeInt(finalityLatencyMs, "finalityLatencyMs", 50, 10_000);
+
     // Wave 58: synthetic `sui_gas_coin_NN` ids exist ONLY in explicit offline fixture mode. A configured sender
     // must load real coin refs from chain (`SuiGasCoinPoolN16.fromChain`).
     if ((coins === null || coins === undefined) && (offlineFixture !== true || sender)) {
@@ -220,10 +225,6 @@ export class SuiGasCoinPoolN16 {
     }
     this.source = coins === null || coins === undefined ? "OFFLINE_FIXTURE" : "CONFIGURED_COINS";
     this.sender = sender ?? null;
-
-    this.minCoinBalanceMist = strictMist(minCoinBalanceMist, "minCoinBalanceMist", 1n, SUI_MAX_GAS_BUDGET_MIST);
-    this.minPoolReserveMist = strictMist(minPoolReserveMist, "minPoolReserveMist", SUI_MIN_POOL_GAS_RESERVE_MIST);
-    this.finalityLatencyMs = strictSafeInt(finalityLatencyMs, "finalityLatencyMs", 50, 10_000);
 
     this._coins = new Map();
     if (coins !== null && coins !== undefined) {

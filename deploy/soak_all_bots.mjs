@@ -1031,7 +1031,9 @@ function buildRunnerWiringProbeScript(target, root) {
     lines.push(
       `const env0 = { STABLE_DEPEG_LIVE_ARMED: "0" };`,
       `const nowMs = 1_795_996_800_000;`,
-      `const skyOk = runner.evaluateDepegWithRedemptionGate({ asset: "DAI", redemptionRail: "SKY_PSM", parDiscountBps: 80n, gasBps: 3n, swapFeeBps: 5n, redemptionFeeBps: 0n, timeValueBps: 2n, counterpartyHaircutBps: 5n, minNetEdgeBps: 15n, observedMs: nowMs - 1_000, nowMs, env: env0 });`,
+      // Wave 58: the gate has no default-safe flags; a verified caller passes every safety flag explicitly
+      `const VERIFIED = { isBacked: true, isAlgorithmic: false, railActive: true, redemptionPaused: false, railFrozen: false, redemptionContractVerified: true, backingRatioBps: 10_000n, redemptionCapacityUsdMicro: 1_000_000_000_000n };`,
+      `const skyOk = runner.evaluateDepegWithRedemptionGate({ ...VERIFIED, asset: "DAI", redemptionRail: "SKY_PSM", parDiscountBps: 80n, gasBps: 3n, swapFeeBps: 5n, redemptionFeeBps: 0n, timeValueBps: 2n, counterpartyHaircutBps: 5n, minNetEdgeBps: 15n, observedMs: nowMs - 1_000, nowMs, env: env0 });`,
       `add(skyOk.accepted === true && skyOk.runnerWired === true && skyOk.netEdgeBps === 65n && skyOk.broadcastsAttempted === 0);`,
       `const ustFail = runner.evaluateDepegWithRedemptionGate({ asset: "UST", redemptionRail: "ALGO_BURN", backingModel: "ALGORITHMIC", isBacked: false, isAlgorithmic: true, parDiscountBps: 3_000n, env: env0 });`,
       `add(!ustFail.accepted && ustFail.hardKnifeCatchBlocked === true && ustFail.reasons.includes("ALGORITHMIC_OR_UNBACKED_STABLECOIN_HARD_REFUSED"));`,

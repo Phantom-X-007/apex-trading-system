@@ -496,7 +496,9 @@ def test_univ4_fluid_hook_50bp_redstone_oev_revm_and_runner_cycle(tmp_path: Path
     assert res["armedErr"] == "LiveArmViolationError"
     assert res["scanGate"]["runnerWired"] is True
     assert res["scanGate"]["evaluatedCount"] >= 4
-    assert res["scanGate"]["acceptedCount"] == res["scanGate"]["evaluatedCount"]
+    # Wave 58: the runner no longer fabricates sim evidence / hasHook:false; without a candidate simulation every
+    # runner-side evaluation fails closed (NO_SIMULATION_EVIDENCE) instead of being accepted.
+    assert res["scanGate"]["acceptedCount"] == 0
     assert res["scanGate"]["broadcastsAttempted"] == 0
 
 
@@ -794,7 +796,8 @@ def test_pga_runner_flashblocks_timeboost_and_deterministic_sample_advisory(tmp_
     assert res["sampleCodes"] == [0, 0]
     assert res["byteIdentical"] is True
     assert res["sealOk"] is True
-    assert res["chainKeys"] == ["14", "196", "43114", "9745", "999"]
+    # Wave 58: Ethereum L1 / Base / Arbitrum are advised too
+    assert res["chainKeys"] == ["1", "14", "196", "42161", "43114", "8453", "9745", "999"]
     assert res["nextgenAdvisory"]["runnerWired"] is True
     assert res["nextgenAdvisory"]["ok"] is True
     assert res["nextgenAdvisory"]["baseFlashblocks"]["inclusionPath"] == "BASE_200MS_FLASHBLOCKS"
@@ -837,9 +840,15 @@ def test_stablecoin_depeg_i2_h15_p15_redemption_gate_live_state_and_runner_cycle
 
         const env0 = {{ STABLE_DEPEG_LIVE_ARMED: "0" }};
         const nowMs = {now_ms};
+        // Wave 58: the gate has no default-safe flags; verified callers pass every safety flag explicitly
+        const VERIFIED = {{
+          isBacked: true, isAlgorithmic: false, railActive: true, redemptionPaused: false, railFrozen: false,
+          redemptionContractVerified: true, backingRatioBps: 10_000n, redemptionCapacityUsdMicro: 1_000_000_000_000n,
+        }};
 
         // 1. Live verified state context supplies USDC price ($0.988 -> 120bp discount)
         const usdcFromState = runner.evaluateDepegWithRedemptionGate({{
+          ...VERIFIED,
           asset: "USDC",
           redemptionRail: "CIRCLE_USDC",
           gasBps: 4n,
@@ -856,11 +865,13 @@ def test_stablecoin_depeg_i2_h15_p15_redemption_gate_live_state_and_runner_cycle
 
         // 2. SKY_PSM and ETHENA_MINT_REDEEM active rails pass exact formula
         const skyOk = runner.evaluateDepegWithRedemptionGate({{
+          ...VERIFIED,
           asset: "USDS", redemptionRail: "SKY_PSM", parDiscountBps: 75n,
           gasBps: 3n, swapFeeBps: 5n, redemptionFeeBps: 0n, timeValueBps: 2n, counterpartyHaircutBps: 5n, // 60bp
           minNetEdgeBps: 15n, observedMs: nowMs - 1_000, nowMs, env: env0,
         }});
         const ethenaOk = runner.evaluateDepegWithRedemptionGate({{
+          ...VERIFIED,
           asset: "USDe", redemptionRail: "ETHENA_MINT_REDEEM", parDiscountBps: 110n,
           gasBps: 5n, swapFeeBps: 10n, redemptionFeeBps: 10n, timeValueBps: 10n, counterpartyHaircutBps: 25n, // 50bp
           minNetEdgeBps: 15n, settlementDays: 4, observedMs: nowMs - 1_000, nowMs, env: env0,
@@ -872,10 +883,10 @@ def test_stablecoin_depeg_i2_h15_p15_redemption_gate_live_state_and_runner_cycle
           isBacked: false, isAlgorithmic: true, parDiscountBps: 4_000n, env: env0,
         }});
         const pausedRail = runner.evaluateDepegWithRedemptionGate({{
-          asset: "USDC", redemptionRail: "CIRCLE_USDC", redemptionPaused: true, parDiscountBps: 300n, env: env0,
+          ...VERIFIED, asset: "USDC", redemptionRail: "CIRCLE_USDC", redemptionPaused: true, parDiscountBps: 300n, env: env0,
         }});
         const underBacked = runner.evaluateDepegWithRedemptionGate({{
-          asset: "DAI", redemptionRail: "SKY_PSM", backingRatioBps: 9_200n, parDiscountBps: 500n, env: env0,
+          ...VERIFIED, asset: "DAI", redemptionRail: "SKY_PSM", backingRatioBps: 9_200n, parDiscountBps: 500n, env: env0,
         }});
         const mismatchRail = runner.evaluateDepegWithRedemptionGate({{
           asset: "DAI", redemptionRail: "CIRCLE_USDC", parDiscountBps: 150n, env: env0,
@@ -958,6 +969,7 @@ def test_stablecoin_depeg_i2_h15_p15_redemption_gate_live_state_and_runner_cycle
     assert res["exitCode"] == 0
     assert res["cycleGate"]["runnerWired"] is True
     assert res["cycleGate"]["evaluatedCount"] >= 3
-    assert res["cycleGate"]["acceptedCount"] >= 2
+    # Wave 58: runner plans carry no verified redemption-contract identity -> refused (no default-safe flags)
+    assert res["cycleGate"]["acceptedCount"] == 0
     assert res["cycleGate"]["hardKnifeCatchBlockedCount"] >= 1
     assert res["cycleGate"]["broadcastsAttempted"] == 0
