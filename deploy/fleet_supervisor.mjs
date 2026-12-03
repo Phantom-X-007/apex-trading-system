@@ -455,6 +455,14 @@ function resolveGasFloorSpec(asset, overrides = null) {
 const GAS_BALANCE_KEYS = ["nativeBalanceBase", "operatorBalanceWei", "gasBalanceBase", "gas_balance_base_units"];
 const GAS_OBSERVATION_MAX_AGE_MS = 180_000;
 
+/**
+ * A gas reading exists only when the value is neither undefined nor null. A bot with no reading writes null (the sealed
+ * mev_bot keeper spreads readOperatorGas() = { operatorBalanceWei: null, gasObservedAtMs: null } when it has no operator or the
+ * balance call failed; hypercore_evm_arb writes operatorBalanceWei / nativeBalanceBase null the same way): that is "no telemetry"
+ * (disarmed: UNREPORTED_PAPER; armed: MISSING_TELEMETRY_FAIL_CLOSED), never a malformed value that breaches a disarmed fleet.
+ */
+const hasGasReading = (value) => value !== undefined && value !== null;
+
 export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = null, now = Date.now() } = {}) {
   const asset = String((spec && spec.gasAsset) || "ETH").toUpperCase();
   const floorSpec = resolveGasFloorSpec(asset, floors);
@@ -467,7 +475,7 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
   let rawVal;
   let isBaseUnits = false;
   if (telemetry && typeof telemetry === "object") {
-    const baseKey = GAS_BALANCE_KEYS.find((key) => Object.hasOwn(telemetry, key));
+    const baseKey = GAS_BALANCE_KEYS.find((key) => Object.hasOwn(telemetry, key) && hasGasReading(telemetry[key]));
     if (baseKey !== undefined) {
       rawVal = telemetry[baseKey];
       isBaseUnits = true;
@@ -479,9 +487,10 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
       rawVal = telemetry.wallet_gas_balance;
     } else if (telemetry.gas && typeof telemetry.gas === "object" && telemetry.gas.balance !== undefined && telemetry.gas.balance !== null) {
       rawVal = telemetry.gas.balance;
-    } else if (telemetry.gas_balances && typeof telemetry.gas_balances === "object" && Object.hasOwn(telemetry.gas_balances, asset)) {
+    } else if (telemetry.gas_balances && typeof telemetry.gas_balances === "object" && Object.hasOwn(telemetry.gas_balances, asset)
+      && hasGasReading(telemetry.gas_balances[asset])) {
       rawVal = telemetry.gas_balances[asset];
-    } else if (Object.hasOwn(telemetry, asset)) {
+    } else if (Object.hasOwn(telemetry, asset) && hasGasReading(telemetry[asset])) {
       rawVal = telemetry[asset];
     }
   }
@@ -1533,15 +1542,16 @@ export class FleetSupervisor {
         const st = fs.statSync(bot.spec.statusPath);
         if (st.isFile() && st.size <= MAX_STATUS_BYTES) {
           const parsed = JSON.parse(fs.readFileSync(bot.spec.statusPath, "utf8"));
+          // a status whose gas fields are all null holds no reading: fall through to the shared gas_balances.json
           if (
             parsed &&
             typeof parsed === "object" &&
-            (parsed.gas_balance !== undefined ||
-              parsed.native_balance !== undefined ||
-              parsed.wallet_gas_balance !== undefined ||
-              GAS_BALANCE_KEYS.some((key) => Object.hasOwn(parsed, key)) ||
-              parsed.gas !== undefined ||
-              parsed.gas_balances !== undefined)
+            (hasGasReading(parsed.gas_balance) ||
+              hasGasReading(parsed.native_balance) ||
+              hasGasReading(parsed.wallet_gas_balance) ||
+              GAS_BALANCE_KEYS.some((key) => Object.hasOwn(parsed, key) && hasGasReading(parsed[key])) ||
+              hasGasReading(parsed.gas) ||
+              hasGasReading(parsed.gas_balances))
           ) {
             return parsed;
           }

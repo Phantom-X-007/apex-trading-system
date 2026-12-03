@@ -95,16 +95,22 @@ COPY --from=rust-builder /build/rust/apex-napi/index.mjs ./rust/apex-napi/index.
 COPY --from=rust-builder /build/rust/apex-napi/fleet_twins.mjs ./rust/apex-napi/fleet_twins.mjs
 COPY --from=rust-builder /build/rust/apex-napi/apex_napi.linux-x64.node ./rust/apex-napi/apex_napi.linux-x64.node
 
-# Build gates in this very image: the 18 sealed launch files and the compiled bytecode verify (an armed keeper re-checks them at start),
-# the native addon loads (no silent fallback to the JS twins), and the supervisor finds all eleven entry points, none armed.
+# The code stays root-owned and read-only to the runtime user. COPY keeps the checkout's modes, so a checkout made under umask 077
+# (0600 files, 0700 directories) would pass root-run gates and then fail with EACCES as `apex`: `a+rX` makes it readable, and
+# traversable / executable where it already was.
 RUN useradd --uid 1000 --create-home --shell /usr/sbin/nologin apex \
     && mkdir -p state/paper \
     && chown apex:apex state state/paper \
-    && node mev_bot/verify_launch_lock.mjs --require-artifact \
+    && chmod -R a+rX /app /usr/local/bin/node
+
+USER apex
+# Build gates run as `apex`, the runtime user, in this very image: the 18 sealed launch files and the compiled bytecode verify (an armed
+# keeper re-checks them at start), the native addon loads (no silent fallback to the JS twins), and the supervisor finds all eleven entry
+# points, none armed.
+RUN node mev_bot/verify_launch_lock.mjs --require-artifact \
     && node --input-type=module -e 'const m = await import("./rust/apex-napi/index.mjs"); if (m.nativeLoaded !== true) throw new Error(`apex_napi did not load: ${m.loadReason}`);' \
     && node deploy/fleet_supervisor.mjs --dry-run-plan --profile all | node -e 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")); process.exit(p.summary.bots === 11 && p.summary.supervised === 11 && p.summary.live_armed_effective === 0 ? 0 : 1);'
 
-USER apex
 CMD ["node", "deploy/fleet_supervisor.mjs", "--run"]
 
 # Stage 5: Minimal non-root Python 3.13 + Node 22 production runtime (the default target)

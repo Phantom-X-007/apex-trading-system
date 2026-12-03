@@ -47,10 +47,9 @@ models
 mev_bot/artifacts
 mev_bot/cache
 mev_bot/edr-cache
-**/.env
-**/.env.*
+# every dotenv-shaped file at any depth: .env, .env.local, .envrc, editor leftovers such as .env~ (the bots' env.example templates have no leading dot)
+**/.env*
 **/*.env
-mev_bot/.env*
 **/.npmrc
 **/*.key
 **/*.pem

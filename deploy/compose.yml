@@ -365,23 +365,35 @@ services:
       APEX_HYPEREVM_WS_URL: ${APEX_HYPEREVM_WS_URL:-}
       APEX_HYPEREVM_INDEX_RPC_URL: ${APEX_HYPEREVM_INDEX_RPC_URL:-}
       PGA_CHAINS: ${PGA_CHAINS:-999,43114,196,14,9745,1,8453,42161}   # pga_runner.mjs DEFAULT_CHAINS: an empty PGA_CHAINS is a config error that crash-loops the bot
-      PGA_RPC_URLS_999: ${PGA_RPC_URLS_999:-}
       PGA_WS_ENABLED: ${PGA_WS_ENABLED:-}
-      PGA_WS_URLS_999: ${PGA_WS_URLS_999:-}
-      PGA_RPC_URLS_1: ${PGA_RPC_URLS_1:-}
-      PGA_WS_URLS_1: ${PGA_WS_URLS_1:-}
-      PGA_RPC_URLS_8453: ${PGA_RPC_URLS_8453:-}
-      PGA_WS_URLS_8453: ${PGA_WS_URLS_8453:-}
       PGA_STATE_DIR: ${PGA_STATE_DIR:-state/paper/pga_gas_optimizer}
-      # USD micros per whole native token, one per PGA chain id (pga_gas_optimizer/pga_runner.mjs CHAINS); unset or empty publishes NO_ADVICE for that chain
+      # Per PGA chain id (pga_gas_optimizer/pga_runner.mjs CHAINS), all eight: read-only RPC and WS lists, and the native token's USD micros
+      # (unset or empty: that chain publishes NO_RPC_CONFIGURED / NO_ADVICE, never an invented bid)
+      PGA_RPC_URLS_999: ${PGA_RPC_URLS_999:-}           # HyperEVM
+      PGA_WS_URLS_999: ${PGA_WS_URLS_999:-}
       PGA_NATIVE_USD_MICROS_999: ${PGA_NATIVE_USD_MICROS_999:-}
+      PGA_RPC_URLS_43114: ${PGA_RPC_URLS_43114:-}       # Avalanche C-Chain
+      PGA_WS_URLS_43114: ${PGA_WS_URLS_43114:-}
       PGA_NATIVE_USD_MICROS_43114: ${PGA_NATIVE_USD_MICROS_43114:-}
+      PGA_RPC_URLS_196: ${PGA_RPC_URLS_196:-}           # X Layer
+      PGA_WS_URLS_196: ${PGA_WS_URLS_196:-}
       PGA_NATIVE_USD_MICROS_196: ${PGA_NATIVE_USD_MICROS_196:-}
+      PGA_RPC_URLS_14: ${PGA_RPC_URLS_14:-}             # Flare
+      PGA_WS_URLS_14: ${PGA_WS_URLS_14:-}
       PGA_NATIVE_USD_MICROS_14: ${PGA_NATIVE_USD_MICROS_14:-}
+      PGA_RPC_URLS_9745: ${PGA_RPC_URLS_9745:-}         # Plasma
+      PGA_WS_URLS_9745: ${PGA_WS_URLS_9745:-}
       PGA_NATIVE_USD_MICROS_9745: ${PGA_NATIVE_USD_MICROS_9745:-}
+      PGA_RPC_URLS_1: ${PGA_RPC_URLS_1:-}               # Ethereum
+      PGA_WS_URLS_1: ${PGA_WS_URLS_1:-}
       PGA_NATIVE_USD_MICROS_1: ${PGA_NATIVE_USD_MICROS_1:-}
+      PGA_RPC_URLS_8453: ${PGA_RPC_URLS_8453:-}         # Base
+      PGA_WS_URLS_8453: ${PGA_WS_URLS_8453:-}
       PGA_NATIVE_USD_MICROS_8453: ${PGA_NATIVE_USD_MICROS_8453:-}
+      PGA_RPC_URLS_42161: ${PGA_RPC_URLS_42161:-}       # Arbitrum One
+      PGA_WS_URLS_42161: ${PGA_WS_URLS_42161:-}
       PGA_NATIVE_USD_MICROS_42161: ${PGA_NATIVE_USD_MICROS_42161:-}
+      PGA_ARB_EXPRESS_LANE_RESERVE_WEI: ${PGA_ARB_EXPRESS_LANE_RESERVE_WEI:-}   # Arbitrum Timeboost reserve, verified wei, never invented (empty: EXPRESS_LANE_RESERVE_UNVERIFIED)
       HYPERCORE_ARB_RPC_URLS: ${HYPERCORE_ARB_RPC_URLS:-}
       HYPERCORE_ARB_WS_URLS: ${HYPERCORE_ARB_WS_URLS:-}
       HYPERCORE_ARB_PGA_ADVISORY_FILE: ${HYPERCORE_ARB_PGA_ADVISORY_FILE:-state/paper/pga_gas_optimizer/fee_advisory.json}
