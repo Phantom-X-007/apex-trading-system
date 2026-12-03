@@ -562,8 +562,9 @@ export async function createSolLiveRuntime({
         cache.start();
         return this;
       },
-      /** One live cycle over the scan's executable candidates (best net profit first), then reconciliation. */
+      /** One live cycle: lookup-first reconcile of pending entries, then submit best executable candidates, then reconcile. */
       async runCycle({ candidates = [], jitoConfig = {} } = {}) {
+        if (journal.pending().length) await executor.reconcile();
         const results = [];
         const ranked = [...candidates]
           .filter((c) => c?.executable === true)

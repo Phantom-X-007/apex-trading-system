@@ -199,8 +199,13 @@ export function createFakeSolanaNetwork({
     setTokenAccount(pubkey, { mint, owner, amount, lamports = 2_039_280n, program = SPL_TOKEN_PROGRAM_ID }) {
       accounts.set(pubkey, { lamports, owner: program, data: tokenAccountData({ mint, owner, amount }) });
     },
-    land(txSignature, { err = null } = {}) {
-      signatureStatuses.set(txSignature, { slot: Number(state.slot) + 1, confirmations: 1, err, confirmationStatus: "confirmed" });
+    land(txSignature, { err = null, confirmationStatus = "confirmed" } = {}) {
+      signatureStatuses.set(txSignature, {
+        slot: Number(state.slot) + 1,
+        confirmations: confirmationStatus === "processed" ? 0 : 1,
+        err,
+        confirmationStatus,
+      });
     },
     rpcMethods: () => calls.rpc.map((c) => c.method),
   };

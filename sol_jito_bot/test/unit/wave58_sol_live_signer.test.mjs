@@ -560,10 +560,17 @@ test("pre-send journal: durable file per signature, never re-recorded, corrupt j
   assert.throws(() => j.recordSigned({ txSignature: sig, intentKey: "intent-a", txBase64: "AQ==", recentBlockhash: BLOCKHASH, lastValidBlockHeight: 100n }), (e) => e.code === "ALREADY_JOURNALED");
   assert.deepEqual(j.intentStatus("intent-a", 90n), { landed: false, possiblyLandable: true, attempts: 1 });
   assert.equal(j.intentStatus("intent-a", 100n + B.EXPIRY_SAFETY_BLOCKS).possiblyLandable, true);
-  assert.equal(j.intentStatus("intent-a", 101n + B.EXPIRY_SAFETY_BLOCKS).possiblyLandable, false);
+  // Lookup-first invariant (I3): passing lastValidBlockHeight + 32 does NOT make an unreconciled entry retryable;
+  // it stays possiblyLandable until reconcile() finalizes it (LANDED / FAILED_ONCHAIN / EXPIRED).
+  assert.equal(j.intentStatus("intent-a", 101n + B.EXPIRY_SAFETY_BLOCKS).possiblyLandable, true);
   j.markSent(sig, { bundleId: "ab".repeat(32), endpoint: "https://x/***" });
   j.markLanded(sig, { slot: "5" });
-  assert.equal(j.intentStatus("intent-a", 0n).landed, true);
+  assert.deepEqual(j.intentStatus("intent-a", 0n), { landed: true, possiblyLandable: false, attempts: 1 });
+  const sigExp = S.base58Encode(crypto.randomBytes(64));
+  j.recordSigned({ txSignature: sigExp, intentKey: "intent-exp", txBase64: "AQ==", recentBlockhash: BLOCKHASH, lastValidBlockHeight: 100n, layout: "flash_arb" });
+  assert.equal(j.intentStatus("intent-exp").possiblyLandable, true);
+  j.markExpired(sigExp, { finalizedBlockHeight: "101" });
+  assert.deepEqual(j.intentStatus("intent-exp"), { landed: false, possiblyLandable: false, attempts: 1 });
   const reopened = B.createPreSendJournal({ dir });
   assert.equal(reopened.get(sig).state, "LANDED");
   fs.writeFileSync(path.join(dir, "stray.tmp"), "partial");
@@ -746,6 +753,180 @@ test("fail closed before signing: GLOBAL_HALT, stale / expiring blockhash, gas b
   r = await ex.executor.submit(arbSubmission({ minProfit: 10_000_000n }));
   assert.match(r.reason, /NET_BELOW_MIN_PROFIT/);
   assert.equal(net.calls.sentBundles.length, 0);
+});
+
+test("lookup-first: unreconciled entry past lastValidBlockHeight + 32 is never resent before reconcile(); runCycle reconciles first", async (t) => {
+  const net = fakeMainnet();
+  const first = await makeExecutor(t, net);
+  const sent = await first.executor.submit(arbSubmission({ intentKey: "intent-lookup-first" }));
+  assert.equal(sent.status, "SENT");
+  assert.equal(net.calls.sentBundles.length, 1);
+
+  // Advance chain far past lastValidBlockHeight + EXPIRY_SAFETY_BLOCKS (without calling reconcile yet) and refresh blockhash.
+  const oldLastValid = net.state.lastValidBlockHeight;
+  net.state.blockHeight = oldLastValid + B.EXPIRY_SAFETY_BLOCKS + 50n;
+  net.state.finalizedBlockHeight = oldLastValid + B.EXPIRY_SAFETY_BLOCKS + 50n;
+  net.state.lastValidBlockHeight = net.state.blockHeight + 200n;
+  net.state.blockhash = S.base58Encode(crypto.createHash("sha256").update("w58-lookup-first-bh2").digest());
+
+  // Restart over the same journal: even though block height is way past expiry, an unreconciled entry MUST NOT be resent
+  // until reconcile() calls getSignatureStatuses(..., { searchTransactionHistory: true }).
+  const second = await makeExecutor(t, net, { journalDir: first.dir });
+  const beforeReconcile = await second.executor.submit(arbSubmission({ intentKey: "intent-lookup-first" }));
+  assert.equal(beforeReconcile.ok, false);
+  assert.equal(beforeReconcile.reason, "INTENT_IN_FLIGHT");
+  assert.equal(net.calls.sentBundles.length, 1, "unreconciled entry is never resent past lastValidBlockHeight + 32");
+
+  // Suppose the earlier tx HAD actually landed before crash: reconcile() discovers LANDED via getSignatureStatuses.
+  net.land(sent.txSignature, { confirmationStatus: "finalized" });
+  const rec = await second.executor.reconcile();
+  assert.equal(rec.landed, 1);
+  assert.equal(second.journal.get(sent.txSignature).state, "LANDED");
+  const statusCall = net.calls.rpc.find((c) => c.method === "getSignatureStatuses");
+  assert.equal(statusCall.params[1].searchTransactionHistory, true);
+  const afterLanded = await second.executor.submit(arbSubmission({ intentKey: "intent-lookup-first" }));
+  assert.equal(afterLanded.reason, "INTENT_ALREADY_LANDED");
+  assert.equal(net.calls.sentBundles.length, 1);
+
+  // Also verify sol_live_executor.runCycle() reconciles pending journal entries BEFORE submitting candidates.
+  const dir = tmp(t);
+  const net2 = fakeMainnet();
+  const cfg = loadRunnerConfig({ SOL_JITO_LIVE_ARMED: "0" }, { stateDir: dir });
+  const rt1 = await X.createSolLiveRuntime({ env: armedEnv(), cfg, fetchImpl: net2.fetch, signerLockDir: tmp(t), haltPaths: [] });
+  const cand = { ...lstWithExecution(), executable: true, netProfitLamports: 1_000_000n, jito: { optimalTipLamports: 25_000n } };
+  const c1 = await rt1.runCycle({ candidates: [cand], jitoConfig: { minProfitLamports: 50_000n } });
+  assert.equal(c1.results[0].status, "SENT");
+  const priorSig = c1.results[0].txSignature;
+  rt1.release();
+
+  // Chain moves past old lastValidBlockHeight and prior tx actually landed; new runtime's runCycle must reconcile FIRST
+  // and refuse to double-submit.
+  net2.state.blockHeight = net2.state.lastValidBlockHeight + 60n;
+  net2.state.finalizedBlockHeight = net2.state.blockHeight;
+  net2.state.lastValidBlockHeight = net2.state.blockHeight + 200n;
+  net2.state.blockhash = S.base58Encode(crypto.createHash("sha256").update("w58-runcycle-bh2").digest());
+  net2.land(priorSig, { confirmationStatus: "confirmed" });
+
+  const rt2 = await X.createSolLiveRuntime({ env: armedEnv(), cfg, fetchImpl: net2.fetch, signerLockDir: tmp(t), haltPaths: [] });
+  t.after(() => rt2.release());
+  const rpcBefore = net2.calls.rpc.length;
+  const c2 = await rt2.runCycle({ candidates: [cand], jitoConfig: { minProfitLamports: 50_000n } });
+  const cycleRpc = net2.calls.rpc.slice(rpcBefore).map((c) => c.method);
+  assert.ok(cycleRpc.includes("getSignatureStatuses"), "runCycle queried getSignatureStatuses before submission");
+  assert.equal(rt2.journal.get(priorSig).state, "LANDED");
+  assert.equal(c2.results[0].reason, "INTENT_ALREADY_LANDED");
+  assert.equal(net2.calls.sentBundles.length, 1, "runCycle never double-broadcasts a landed prior entry");
+});
+
+test("concurrency: overlapping submit() calls for the same intentKey serialize and broadcast strictly one bundle", async (t) => {
+  const net = fakeMainnet();
+  const dir = tmp(t);
+  const lockDir = tmp(t);
+  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL], fetchImpl: net.fetch });
+  const blockEngine = B.createJitoBlockEngineClient({ urls: [FAKE_BLOCK_ENGINE_URL], fetchImpl: net.fetch });
+  const gas = B.createSolGasTelemetry({ rpc, pubkey: SIGNER.publicKey });
+  const cache = (await import("../../blockhash_leader_cache.mjs")).createBlockhashLeaderCache({ rpc, env: { SOL_JITO_LIVE_ARMED: "0" }, commitment: "confirmed" });
+  const lock = B.acquireSolSignerLock({ pubkey: SIGNER.publicKey, dir: lockDir });
+  t.after(() => lock.release());
+  const journal = B.createPreSendJournal({ dir });
+  let tipIdx = 0;
+  // Different tip account per call ensures distinct wire bytes / txSignatures if two calls ever raced.
+  const executor = B.createLiveBundleExecutor({
+    armed: true,
+    signer: SIGNER,
+    signerLock: lock,
+    rpc,
+    blockEngine,
+    journal,
+    haltPaths: [],
+    gas,
+    blockhashSource: cache,
+    pickTipAccount: (tips) => tips[tipIdx++ % tips.length],
+  });
+  const slowSub = () => ({
+    ...arbSubmission({ intentKey: "intent-race-1" }),
+    buildInstructions: async ({ payer, tipAccount }) => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return {
+        instructions: flashArbInstructions({ payer, tipAccount }),
+        addressLookupTables: [ALT_TABLE],
+        expectedTip: { account: tipAccount, lamports: 25_000n },
+      };
+    },
+  });
+  const [r1, r2] = await Promise.all([executor.submit(slowSub()), executor.submit(slowSub())]);
+  const outcomes = [r1, r2];
+  assert.equal(outcomes.filter((r) => r.ok && r.status === "SENT").length, 1, JSON.stringify(outcomes));
+  assert.equal(outcomes.filter((r) => !r.ok && r.reason === "INTENT_IN_FLIGHT").length, 1, JSON.stringify(outcomes));
+  assert.equal(journal.list().length, 1, "strictly one journal entry");
+  assert.equal(net.calls.sentBundles.length, 1, "strictly one bundle sent");
+});
+
+test("reconcile: processed status stays pending (never finalizes), confirmed/finalized finalize, malformed getSignatureStatuses stays pending", async (t) => {
+  const net = fakeMainnet();
+  let overrideStatuses = undefined;
+  const wrappedFetch = async (url, init) => {
+    if (overrideStatuses !== undefined && typeof init?.body === "string") {
+      const body = JSON.parse(init.body);
+      if (body.method === "getSignatureStatuses") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { context: { slot: 310000102 }, value: overrideStatuses } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+    }
+    return net.fetch(url, init);
+  };
+  const ex = await makeExecutor(t, { ...net, fetch: wrappedFetch });
+  const sent = await ex.executor.submit(arbSubmission({ intentKey: "intent-proc-1" }));
+  assert.equal(sent.status, "SENT");
+
+  // Advance finalized height past lastValidBlockHeight to prove neither "processed" nor malformed responses falsely mark EXPIRED.
+  net.state.finalizedBlockHeight = net.state.lastValidBlockHeight + 5n;
+
+  // 1. "processed" (ok) must stay pending — ~3-5% Solana fork/orphan risk.
+  net.land(sent.txSignature, { confirmationStatus: "processed" });
+  let rec = await ex.executor.reconcile();
+  assert.equal(rec.landed, 0);
+  assert.equal(rec.expired, 0);
+  assert.equal(rec.stillPending, 1);
+  assert.equal(ex.journal.get(sent.txSignature).state, "SENT");
+
+  // 2. "processed" (err) must also stay pending — never trip FAILED_ONCHAIN from an unconfirmed slot.
+  net.land(sent.txSignature, { err: { InstructionError: [0, "Custom"] }, confirmationStatus: "processed" });
+  rec = await ex.executor.reconcile();
+  assert.equal(rec.failedOnchain, 0);
+  assert.equal(rec.stillPending, 1);
+  assert.equal(ex.journal.get(sent.txSignature).state, "SENT");
+
+  // 3. Truncated or non-array getSignatureStatuses res.value must stay pending (NEVER falsely EXPIRED!).
+  for (const bad of [[], null, "not-an-array"]) {
+    overrideStatuses = bad;
+    rec = await ex.executor.reconcile();
+    assert.equal(rec.expired, 0);
+    assert.equal(rec.stillPending, 1);
+    assert.ok(rec.error, "malformed response surfaces an error");
+    assert.equal(ex.journal.get(sent.txSignature).state, "SENT");
+  }
+  overrideStatuses = undefined;
+
+  // 4. "confirmed" finalizes cleanly to LANDED.
+  net.land(sent.txSignature, { confirmationStatus: "confirmed" });
+  rec = await ex.executor.reconcile();
+  assert.equal(rec.landed, 1);
+  assert.equal(ex.journal.get(sent.txSignature).state, "LANDED");
+
+  // 5. "finalized" finalizes cleanly to LANDED as well.
+  net.state.blockHeight = net.state.lastValidBlockHeight + 10n;
+  net.state.lastValidBlockHeight = net.state.blockHeight + 200n;
+  net.state.blockhash = S.base58Encode(crypto.createHash("sha256").update("w58-finalized-bh").digest());
+  await ex.cache.refreshBlockhash();
+  const sent2 = await ex.executor.submit(arbSubmission({ intentKey: "intent-final-2" }));
+  assert.equal(sent2.status, "SENT");
+  net.land(sent2.txSignature, { confirmationStatus: "finalized" });
+  rec = await ex.executor.reconcile();
+  assert.equal(rec.landed, 1);
+  assert.equal(ex.journal.get(sent2.txSignature).state, "LANDED");
 });
 
 // =============================================================================

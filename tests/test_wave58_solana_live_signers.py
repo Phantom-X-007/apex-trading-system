@@ -84,6 +84,9 @@ def test_sol_jito_node_suite_passes_including_wave58_signer(sol_suite):
         "Hard Line 5: Drift in a program id, account, ALT key, unreferenced ALT entry",
         "durable journal BEFORE sendBundle",
         "restart: lookup first, never blindly resend",
+        "lookup-first: unreconciled entry past lastValidBlockHeight + 32 is never resent before reconcile()",
+        "concurrency: overlapping submit() calls for the same intentKey serialize",
+        "reconcile: processed status stays pending",
         "armed preflight refuses cleanly",
         "exclusive signer lock state/paper/.signer_lock_sol_<pubkey>.lock",
         "gas telemetry: exact lamports string + gasObservedAtMs only while fresh",
@@ -97,6 +100,9 @@ def test_meme_jito_node_suite_passes_and_m2_is_preserved_end_to_end(meme_suite):
     assert re.search(r"^# fail 0$", meme_suite.stdout, re.MULTILINE)
     assert _tap_ok(meme_suite, "M2 preserved: decoded frame -> M2 entry_intent -> simulate(sigVerify)")
     assert _tap_ok(meme_suite, "max-hold exit is reduce-only and still runs under HALT")
+    assert _tap_ok(meme_suite, "exit safety: simulate/guard refusal leaves position OPEN")
+    assert _tap_ok(meme_suite, "concurrency: overlapping tick() calls on a half take-profit exit serialize")
+    assert _tap_ok(meme_suite, "reconcile: processed exit keeps position PENDING_EXIT")
     assert _tap_ok(meme_suite, "M2 disables at equal medians")  # the pre-existing M2 strategy test still passes
 
 

@@ -25,8 +25,9 @@
  *       passed on the simulated post-state, and a durable SIGNED_PRE_SEND entry exists for the exact signature.
  *   I2  There is no resend path: a journaled signature is never handed to `sendBundle` again. Region failover only
  *       happens when the previous region provably did not take the request (HTTP 429, connection refused / DNS / TLS).
- *   I3  Per intent, at most one attempt can be landable: a new attempt needs every earlier one LANDED-free and provably
- *       dead (EXPIRED, or rejected / failed with an expired blockhash). LANDED is final for the intent.
+ *   I3  Per intent, at most one attempt can be landable: every non-final journal entry stays possibly landable until
+ *       `reconcile()` verifies it via `getSignatureStatuses(..., { searchTransactionHistory: true })` and finalizes it
+ *       to LANDED, FAILED_ONCHAIN or EXPIRED (at finalized block height > lastValidBlockHeight). LANDED is final.
  *   I4  The tip lives inside the transaction (validated by the signer), so a bundle that does not land costs 0 lamports.
  *   I5  Key material never leaves the signer closure; URLs, auth headers and RPC error text are redacted.
  *
@@ -784,16 +785,16 @@ export function createPreSendJournal({ dir, nowFn = () => Date.now() } = {}) {
     markFailedOnchain: (sig, info = {}) => update(sig, JOURNAL_STATES.FAILED_ONCHAIN, { failure: info }),
     markExpired: (sig, info = {}) => update(sig, JOURNAL_STATES.EXPIRED, { expired: info }),
     /**
-     * I3: `{ landed, possiblyLandable, attempts }` for an intent. An attempt stays possibly landable until it is LANDED,
-     * FAILED_ONCHAIN or EXPIRED, or its blockhash is provably past expiry (`currentBlockHeight` > lastValidBlockHeight).
+     * I3 (lookup-first): `{ landed, possiblyLandable, attempts }` for an intent. Every non-final entry stays
+     * `possiblyLandable: true` regardless of block height until `reconcile()` verifies it via
+     * `getSignatureStatuses(..., { searchTransactionHistory: true })` and finalizes it to LANDED, FAILED_ONCHAIN or
+     * EXPIRED. Passing `lastValidBlockHeight` only proves an unlanded tx cannot land in the future, never that it did
+     * not already land.
      */
-    intentStatus(intentKey, currentBlockHeight = null) {
+    intentStatus(intentKey) {
       const list = forIntent(intentKey);
       const landed = list.some((e) => e.state === JOURNAL_STATES.LANDED);
-      const possiblyLandable = list.some((e) => {
-        if (FINAL_STATES.has(e.state)) return false;
-        return currentBlockHeight === null || BigInt(currentBlockHeight) <= BigInt(e.lastValidBlockHeight) + EXPIRY_SAFETY_BLOCKS;
-      });
+      const possiblyLandable = list.some((e) => !FINAL_STATES.has(e.state));
       return { landed, possiblyLandable, attempts: list.length };
     },
     recentFailedOnchain(windowMs = DAY_MS) {
@@ -830,10 +831,10 @@ export function tokenAmountOf(snapshot, { mint = null, owner = null } = {}) {
   return snapshot.data.readBigUInt64LE(64);
 }
 
-/** Pre-state read for the net-balance guard (same `processed` commitment the simulation runs at). */
-export async function readAccountSnapshots(rpc, addresses) {
+/** Account snapshots (defaults to `processed` to match simulation; pass `{ commitment: "confirmed" }` for post-landing reads). */
+export async function readAccountSnapshots(rpc, addresses, { commitment = "processed" } = {}) {
   if (!addresses.length) return [];
-  const res = await rpc.getMultipleAccounts(addresses, { encoding: "base64", commitment: "processed" });
+  const res = await rpc.getMultipleAccounts(addresses, { encoding: "base64", commitment });
   const values = res?.value;
   if (!Array.isArray(values) || values.length !== addresses.length) throw new Error("getMultipleAccounts returned a malformed value array");
   return values.map((v, i) => decodeAccountSnapshot(v, `pre[${i}]`));
@@ -957,7 +958,19 @@ export function createLiveBundleExecutor({
     return bh;
   }
 
-  async function submit({
+  // Single-flight promise queue serializing every submit() and reconcile() so concurrent callers never interleave
+  // intentStatus() checks, signing, pre-send journaling, sendBundle(), or reconciliation transitions.
+  let queueTail = Promise.resolve();
+  function serialize(fn) {
+    const run = queueTail.then(fn, fn);
+    queueTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async function submitImpl({
     intentKey,
     layout,
     buildInstructions,
@@ -982,7 +995,7 @@ export function createLiveBundleExecutor({
     const current = BigInt(bh.currentBlockHeight);
     if (lastValid - current < margin) return refuse("blockhash", "BLOCKHASH_EXPIRY_MARGIN", { remainingBlocks: (lastValid - current).toString() });
 
-    const intent = journal.intentStatus(intentKey, current);
+    const intent = journal.intentStatus(intentKey);
     if (intent.landed) return refuse("journal", "INTENT_ALREADY_LANDED");
     if (intent.possiblyLandable) return refuse("journal", "INTENT_IN_FLIGHT");
     if (intent.attempts > 0 && !allowRetry) return refuse("journal", "INTENT_NOT_RETRYABLE");
@@ -1040,6 +1053,15 @@ export function createLiveBundleExecutor({
     const bhAgain = blockhashSource.getBlockhash();
     if (!bhAgain.ok || lastValid - BigInt(bhAgain.currentBlockHeight) < margin / 2n) return refuse("blockhash", "BLOCKHASH_EXPIRED_BEFORE_SEND");
 
+    // Synchronous pre-write re-check (zero awaits between here and journal.recordSigned).
+    const intentAgain = journal.intentStatus(intentKey);
+    if (intentAgain.landed) return refuse("journal", "INTENT_ALREADY_LANDED");
+    if (intentAgain.possiblyLandable) return refuse("journal", "INTENT_IN_FLIGHT");
+    if (intentAgain.attempts > 0 && !allowRetry) return refuse("journal", "INTENT_NOT_RETRYABLE");
+    if (!reduceOnly && journal.pending().length >= maxPendingBundles) return refuse("journal", "MAX_PENDING_BUNDLES");
+    if (!reduceOnly && journal.recentFailedOnchain().length > 0) return refuse("journal", "ONCHAIN_FAILURE_LATCHED");
+    if (journal.get(signed.txSignature)) return refuse("journal", "ALREADY_JOURNALED");
+
     try {
       journal.recordSigned({
         txSignature: signed.txSignature,
@@ -1086,7 +1108,7 @@ export function createLiveBundleExecutor({
   }
 
   /** Lookup-first reconciliation of every non-final entry. Never resends. */
-  async function reconcile() {
+  async function reconcileImpl() {
     const pending = journal.pending().slice(0, 256); // getSignatureStatuses takes at most 256 signatures per call
     const out = { checked: pending.length, landed: 0, failedOnchain: 0, expired: 0, stillPending: 0, error: null };
     if (!pending.length) return out;
@@ -1099,7 +1121,10 @@ export function createLiveBundleExecutor({
     let statuses = [];
     try {
       const res = await rpc.getSignatureStatuses(pending.map((e) => e.txSignature), { searchTransactionHistory: true });
-      statuses = Array.isArray(res?.value) ? res.value : [];
+      if (!Array.isArray(res?.value) || res.value.length !== pending.length) {
+        throw new Error("getSignatureStatuses returned a malformed value array");
+      }
+      statuses = res.value;
     } catch (err) {
       out.error = errText(err, 120);
       out.stillPending = pending.length;
@@ -1119,13 +1144,19 @@ export function createLiveBundleExecutor({
       const st = statuses[i];
       const bundle = entry.bundleId ? bundleView.get(entry.bundleId) : null;
       if (st && typeof st === "object") {
+        // Only supermajority-confirmed ("confirmed" / "finalized") statuses may finalize journal state; "processed"
+        // slots carry fork/orphan risk and stay pending until confirmed or dropped past finalized expiry.
+        if (!["confirmed", "finalized"].includes(st.confirmationStatus)) {
+          out.stillPending += 1;
+          return;
+        }
         if (st.err === null || st.err === undefined) {
-          journal.markLanded(entry.txSignature, { slot: String(st.slot ?? ""), confirmationStatus: st.confirmationStatus ?? null, source: "signature_status" });
+          journal.markLanded(entry.txSignature, { slot: String(st.slot ?? ""), confirmationStatus: st.confirmationStatus, source: "signature_status" });
           stats.landed += 1;
           out.landed += 1;
           emit("LIVE_LANDED", { txSignature: entry.txSignature, intentKey: entry.intentKey });
         } else {
-          journal.markFailedOnchain(entry.txSignature, { slot: String(st.slot ?? ""), err: redactUrl(JSON.stringify(st.err)).slice(0, 160) });
+          journal.markFailedOnchain(entry.txSignature, { slot: String(st.slot ?? ""), confirmationStatus: st.confirmationStatus, err: redactUrl(JSON.stringify(st.err)).slice(0, 160) });
           stats.failedOnchain += 1;
           out.failedOnchain += 1;
           emit("LIVE_FAILED_ONCHAIN", { txSignature: entry.txSignature, intentKey: entry.intentKey });
@@ -1157,6 +1188,9 @@ export function createLiveBundleExecutor({
     });
     return out;
   }
+
+  const submit = (args) => serialize(() => submitImpl(args));
+  const reconcile = () => serialize(() => reconcileImpl());
 
   return {
     payer: signer.publicKey,

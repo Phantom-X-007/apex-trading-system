@@ -472,6 +472,170 @@ test('armed: simulation failure or a budget-breaking fill never reaches sendBund
   assert.match(JSON.stringify(greedyLive.statusFields().live.lastRefusals), /ENTRY_SPEND_ABOVE_BUDGET/);
 });
 
+test('exit safety: simulate/guard refusal leaves position OPEN and retryable under HALT; un-journaled PENDING_EXIT self-heals', async (t) => {
+  const dir = temp(t);
+  const haltDir = temp(t);
+  const clock = { now: Date.now() };
+  let exitMode = 'ok';
+  const net = memeNetwork({
+    simulate: ({ tx, pre }) => {
+      const m = tx.message;
+      const keys = m.staticAccountKeys;
+      const tip = m.compiledInstructions.at(-1).data.readBigUInt64LE(4);
+      const swap = m.compiledInstructions.find((ix) => keys[ix.programIdIndex] === S.PUMP_FUN_PROGRAM_ID);
+      const buy = swap.data.subarray(0, 8).equals(S.anchorDiscriminator('buy'));
+      const amountA = swap.data.readBigUInt64LE(8);
+      const amountB = swap.data.readBigUInt64LE(16);
+      const post = new Map(pre);
+      const payer = pre.get(PAYER);
+      const fee = 25_000n;
+      if (buy) {
+        post.set(PAYER, { ...payer, lamports: payer.lamports - amountB - tip - fee - 2_039_280n });
+        post.set(TOKEN_ATA, { lamports: 2_039_280n, owner: S.SPL_TOKEN_PROGRAM_ID, data: tokenData(net.scenario.tokenHeld + amountA) });
+        return { post, unitsConsumed: 180_000 };
+      }
+      if (exitMode === 'sim_err') return { err: { InstructionError: [3, { Custom: 6005 }] }, unitsConsumed: 50_000 };
+      const proceeds = exitMode === 'guard_fail' ? 1n : amountB + 1_000n;
+      post.set(PAYER, { ...payer, lamports: payer.lamports + proceeds - tip - fee });
+      post.set(TOKEN_ATA, { lamports: 2_039_280n, owner: S.SPL_TOKEN_PROGRAM_ID, data: tokenData(net.scenario.tokenHeld - amountA) });
+      return { post, unitsConsumed: 180_000 };
+    },
+  });
+  const live = await runtimeFor(t, net, { stateDir: dir, haltPaths: [join(haltDir, 'GLOBAL_HALT'), join(haltDir, 'HALT')], clock });
+  await live.onRecords([{ market: { chain: 'solana', venue: 'pump.fun', asset: MINT }, actions: [{ kind: 'entry_intent', strategy: 'M2', budgetLamports: STAKE, triggerRef: 'launch-wedge' }] }]);
+  assert.equal(net.calls.sentBundles.length, 1);
+  net.land(net.calls.sentBundles[0].sigs[0]);
+  net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 200_000_000_000n });
+  net.scenario.tokenHeld = 200_000_000_000n;
+  await live.tick({ force: true });
+  assert.equal(live.ledger.list()[0].status, 'OPEN');
+
+  // Enable GLOBAL_HALT and expire max hold so the reduce-only exit fires.
+  writeFileSync(join(haltDir, 'GLOBAL_HALT'), '');
+  clock.now += LIVE_MAX_HOLD_MS.M2 + 1;
+
+  // 1. Pre-journal simulation refusal MUST keep position OPEN (never wedged in PENDING_EXIT).
+  exitMode = 'sim_err';
+  await live.tick({ force: true });
+  let pos = live.ledger.list()[0];
+  assert.equal(pos.status, 'OPEN', 'SIM_ERR refusal never transitions to PENDING_EXIT');
+  assert.equal(pos.exitTxSignature, null);
+  assert.equal(live.statusFields().live.stats.exitsSubmitted, 0);
+  assert.equal(net.calls.sentBundles.length, 1);
+
+  // 2. Pre-journal guard refusal MUST also keep position OPEN and retryable.
+  exitMode = 'guard_fail';
+  await live.tick({ force: true });
+  pos = live.ledger.list()[0];
+  assert.equal(pos.status, 'OPEN', 'guard refusal never transitions to PENDING_EXIT');
+  assert.equal(pos.exitTxSignature, null);
+  assert.equal(live.statusFields().live.stats.exitsSubmitted, 0);
+  assert.equal(net.calls.sentBundles.length, 1);
+
+  // 3. Once healthy, the next tick retries the exit cleanly even under GLOBAL_HALT, then lands -> CLOSED.
+  exitMode = 'ok';
+  await live.tick({ force: true });
+  pos = live.ledger.list()[0];
+  assert.equal(pos.status, 'PENDING_EXIT');
+  assert.equal(live.statusFields().live.stats.exitsSubmitted, 1);
+  assert.equal(net.calls.sentBundles.length, 2);
+  net.land(pos.exitTxSignature, { confirmationStatus: 'confirmed' });
+  net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 0n });
+  await live.tick({ force: true });
+  assert.equal(live.ledger.get(pos.positionId).status, 'CLOSED');
+
+  // 4. Legacy/corrupted un-journaled PENDING_EXIT self-heals to OPEN (clearing exitTxSignature) and immediately submits a real exit.
+  const dir2 = temp(t);
+  const net2 = memeNetwork();
+  const live2 = await runtimeFor(t, net2, { stateDir: dir2, clock });
+  await live2.onRecords([{ market: { chain: 'solana', venue: 'pump.fun', asset: MINT }, actions: [{ kind: 'entry_intent', strategy: 'M2', budgetLamports: STAKE, triggerRef: 'launch-legacy-heal' }] }]);
+  net2.land(net2.calls.sentBundles[0].sigs[0], { confirmationStatus: 'confirmed' });
+  net2.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 200_000_000_000n });
+  net2.scenario.tokenHeld = 200_000_000_000n;
+  await live2.tick({ force: true });
+  let pos2 = live2.ledger.list()[0];
+  assert.equal(pos2.status, 'OPEN');
+  const ghostSig = S.base58Encode(crypto.randomBytes(64));
+  live2.ledger.patch(pos2.positionId, { status: 'PENDING_EXIT', exitSeq: 9, exitTxSignature: ghostSig, exitRequested: { fraction: 'all', reason: 'legacy_wedge', atMs: clock.now } });
+  assert.equal(live2.journal.get(ghostSig), null);
+  await live2.tick({ force: true });
+  pos2 = live2.ledger.get(pos2.positionId);
+  assert.equal(pos2.status, 'PENDING_EXIT', 'self-healed to OPEN and immediately submitted a real exit');
+  assert.notEqual(pos2.exitTxSignature, ghostSig);
+  assert.ok(live2.journal.get(pos2.exitTxSignature), 'new exitTxSignature is durably journaled');
+  assert.equal(net2.calls.sentBundles.length, 2);
+});
+
+test('concurrency: overlapping tick() calls on a half take-profit exit serialize and broadcast strictly one sell bundle', async (t) => {
+  const dir = temp(t);
+  const net = memeNetwork();
+  const baseEnc = localPumpEncoder();
+  const slowEnc = {
+    async quote(args) {
+      if (args.inputMint === MINT) await new Promise((resolve) => setTimeout(resolve, 35));
+      return baseEnc.quote(args);
+    },
+    swapInstructions: (args) => baseEnc.swapInstructions(args),
+  };
+  const live = await runtimeFor(t, net, { stateDir: dir, swapProvider: slowEnc });
+  await live.onRecords([{ market: { chain: 'solana', venue: 'pump.fun', asset: MINT }, actions: [{ kind: 'entry_intent', strategy: 'M1', budgetLamports: STAKE, triggerRef: 'tp-race' }] }]);
+  assert.equal(net.calls.sentBundles.length, 1);
+  net.land(net.calls.sentBundles[0].sigs[0]);
+  net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 200_000_000_000n });
+  net.scenario.tokenHeld = 200_000_000_000n;
+  await live.tick({ force: true });
+  const pos = live.ledger.list()[0];
+  assert.equal(pos.status, 'OPEN');
+
+  // Request a half take-profit exit, then fire overlapping forced and timer tick() calls simultaneously.
+  live.ledger.patch(pos.positionId, { exitRequested: { fraction: 'half', reason: 'tp_2x', atMs: Date.now() } });
+  await Promise.all([live.tick({ force: true }), live.tick({ force: true }), live.tick()]);
+  assert.equal(net.calls.sentBundles.length, 2, 'strictly one sell bundle (1 entry + 1 half exit, never double-sold)');
+  assert.equal(live.statusFields().live.stats.exitsSubmitted, 1);
+  const updated = live.ledger.get(pos.positionId);
+  assert.equal(updated.status, 'PENDING_EXIT');
+  const exitTx = S.verifySignedV0Transaction(net.calls.sentBundles[1].txs[0]);
+  const ex = exitTx.message.compiledInstructions.find((ix) => exitTx.message.staticAccountKeys[ix.programIdIndex] === S.PUMP_FUN_PROGRAM_ID);
+  assert.equal(ex.data.readBigUInt64LE(8), 100_000_000_000n, 'sold exactly half');
+});
+
+test('reconcile: processed exit keeps position PENDING_EXIT; confirmed exit reads heldUnits at confirmed commitment before CLOSED', async (t) => {
+  const dir = temp(t);
+  const clock = { now: Date.now() };
+  const net = memeNetwork();
+  const live = await runtimeFor(t, net, { stateDir: dir, clock });
+  await live.onRecords([{ market: { chain: 'solana', venue: 'pump.fun', asset: MINT }, actions: [{ kind: 'entry_intent', strategy: 'M2', budgetLamports: STAKE, triggerRef: 'proc-exit' }] }]);
+  net.land(net.calls.sentBundles[0].sigs[0], { confirmationStatus: 'confirmed' });
+  net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 200_000_000_000n });
+  net.scenario.tokenHeld = 200_000_000_000n;
+  await live.tick({ force: true });
+  assert.equal(live.ledger.list()[0].status, 'OPEN');
+
+  // Trigger exit.
+  clock.now += LIVE_MAX_HOLD_MS.M2 + 1;
+  await live.tick({ force: true });
+  assert.equal(net.calls.sentBundles.length, 2);
+  const exitSig = net.calls.sentBundles[1].sigs[0];
+  assert.equal(live.ledger.list()[0].status, 'PENDING_EXIT');
+
+  // Exit reported only at "processed" with 0 balance: MUST NOT finalize LANDED or mark position CLOSED!
+  net.land(exitSig, { confirmationStatus: 'processed' });
+  net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 0n });
+  await live.tick({ force: true });
+  assert.equal(live.journal.get(exitSig).state, 'SENT', 'processed exit never finalizes journal');
+  assert.equal(live.ledger.list()[0].status, 'PENDING_EXIT', 'processed exit never falsely closes position');
+
+  // Once "confirmed", tick() finalizes LANDED, reads heldUnits at commitment: "confirmed", and closes position.
+  net.land(exitSig, { confirmationStatus: 'confirmed' });
+  const rpcBefore = net.calls.rpc.length;
+  await live.tick({ force: true });
+  assert.equal(live.journal.get(exitSig).state, 'LANDED');
+  assert.equal(live.ledger.list()[0].status, 'CLOSED');
+  const postReads = net.calls.rpc.slice(rpcBefore).filter((c) => c.method === 'getMultipleAccounts' && c.params[0]?.includes(TOKEN_ATA));
+  assert.ok(postReads.length >= 1, 'post-landing heldUnits read ran');
+  assert.equal(postReads[0].params[1].commitment, 'confirmed', 'post-landing heldUnits must use confirmed commitment');
+});
+
 test('meme env.example ships disarmed and documents the armed knobs', () => {
   const text = readFileSync(new URL('../../env.example', import.meta.url), 'utf8');
   assert.match(text, /^MEME_JITO_LIVE_ARMED=0$/m);

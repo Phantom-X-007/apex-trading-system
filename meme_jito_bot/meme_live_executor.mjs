@@ -274,7 +274,17 @@ export async function createMemeLiveRuntime({
       reconcileMs: Math.max(250, Number.parseInt(env.MEME_JITO_LIVE_RECONCILE_MS ?? "1000", 10) || 1000),
       maxHoldCapMs: Math.max(1_000, Number.parseInt(env.MEME_JITO_LIVE_MAX_HOLD_MS ?? "1800000", 10) || 1_800_000),
     };
-    const state = { tipFloorLamports: null, tipFloorAtMs: null, lastReconcileMs: 0, lastTick: null, queue: [], working: null, released: false };
+    const state = {
+      tipFloorLamports: null,
+      tipFloorAtMs: null,
+      lastReconcileMs: 0,
+      lastTick: null,
+      queue: [],
+      working: null,
+      drainScheduled: false,
+      tickInFlight: null,
+      released: false,
+    };
     const stats = { entriesSubmitted: 0, exitsSubmitted: 0, entriesSkipped: 0, skipped: {} };
     const skip = (reason) => {
       stats.entriesSkipped += 1;
@@ -408,7 +418,7 @@ export async function createMemeLiveRuntime({
         },
         guard: memeExitGuard({ payer: signer.publicKey, tokenAta: position.tokenAta, mint: position.mint, tipLamports: tip }),
         buildInstructions: async ({ payer, tipAccount }) => {
-          const [snap] = await readAccountSnapshots(rpc, [position.tokenAta]);
+          const [snap] = await readAccountSnapshots(rpc, [position.tokenAta], { commitment: "confirmed" });
           const held = tokenAmountOf(snap, { mint: position.mint, owner: payer });
           const amount = request?.fraction === "half" ? held / 2n : held;
           if (amount < 1n) throw new LiveExecutionRefusal("EXIT_NOTHING_TO_SELL");
@@ -431,7 +441,7 @@ export async function createMemeLiveRuntime({
           };
         },
       });
-      if (res.txSignature) {
+      if (res.txSignature && (res.status === "SENT" || res.status === "SEND_UNKNOWN" || res.status === "SEND_REJECTED")) {
         stats.exitsSubmitted += 1;
         ledger.patch(position.positionId, { status: "PENDING_EXIT", exitSeq, exitTxSignature: res.txSignature });
       }
@@ -460,16 +470,32 @@ export async function createMemeLiveRuntime({
       }
     }
 
+    /** Single-flight serializer shared by drain(), onRecords() and tick() so record processing and exits never interleave. */
+    function runSerialized(fn) {
+      const prev = state.working ?? Promise.resolve();
+      const next = prev.then(fn, fn);
+      const settled = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      state.working = settled;
+      settled.finally(() => {
+        if (state.working === settled) state.working = null;
+      });
+      return next;
+    }
+
     /** Reconcile the journal (rate limited), advance positions from landed / expired bundles, run due exits. */
-    async function tick({ force = false } = {}) {
+    async function runTick({ force = false } = {}) {
       const now = nowFn();
       if (!force && now - state.lastReconcileMs < cfg.reconcileMs) return state.lastTick;
       state.lastReconcileMs = now;
       const reconciled = await executor.reconcile();
-      // A balance that cannot be read leaves the position where it is (never "closed" by a failed read).
+      // Read post-landing holdings at confirmed commitment so orphaned "processed" slots never falsely close a position;
+      // a balance that cannot be read leaves the position where it is (never "closed" by a failed read).
       const heldUnits = async (p) => {
         try {
-          const [snap] = await readAccountSnapshots(rpc, [p.tokenAta]);
+          const [snap] = await readAccountSnapshots(rpc, [p.tokenAta], { commitment: "confirmed" });
           return tokenAmountOf(snap, { mint: p.mint, owner: signer.publicKey });
         } catch {
           return null;
@@ -487,12 +513,20 @@ export async function createMemeLiveRuntime({
           }
         } else if (p.status === "PENDING_EXIT") {
           const e = journal.get(p.exitTxSignature);
-          if (e?.state === "LANDED") {
+          if (!e) {
+            // Self-heal any un-journaled PENDING_EXIT so an exit can never wedge a live position.
+            ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
+          } else if (e.state === "LANDED") {
             const held = await heldUnits(p);
             if (held === null) continue;
-            ledger.patch(p.positionId, { status: held > 0n ? "OPEN" : "CLOSED", heldUnits: held.toString(), exitRequested: held > 0n && p.exitRequested?.fraction === "all" ? p.exitRequested : null });
-          } else if (e && ["EXPIRED", "FAILED_ONCHAIN"].includes(e.state)) {
-            ledger.patch(p.positionId, { status: "OPEN" });
+            ledger.patch(p.positionId, {
+              status: held > 0n ? "OPEN" : "CLOSED",
+              heldUnits: held.toString(),
+              exitTxSignature: null,
+              exitRequested: held > 0n && p.exitRequested?.fraction === "all" ? p.exitRequested : null,
+            });
+          } else if (["EXPIRED", "FAILED_ONCHAIN"].includes(e.state)) {
+            ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
           }
         }
       }
@@ -508,6 +542,16 @@ export async function createMemeLiveRuntime({
       await gas.refresh();
       state.lastTick = { atMs: now, reconciled };
       return state.lastTick;
+    }
+
+    function tick({ force = false } = {}) {
+      if (!force && state.tickInFlight) return state.tickInFlight;
+      const p = runSerialized(() => runTick({ force }));
+      state.tickInFlight = p;
+      p.finally(() => {
+        if (state.tickInFlight === p) state.tickInFlight = null;
+      });
+      return p;
     }
 
     /**
@@ -591,14 +635,21 @@ export async function createMemeLiveRuntime({
       /** Durable decided records (file feed) -> live actions, in order. */
       async onRecords(records) {
         state.queue.push(...(Array.isArray(records) ? records : []));
-        if (!state.working) state.working = drain().finally(() => (state.working = null));
-        await state.working;
-        await tick({ force: true });
+        await runSerialized(async () => {
+          await drain();
+          await runTick({ force: true });
+        });
       },
       /** Non-blocking variant for the bus session's synchronous observer. */
       enqueue(records) {
         state.queue.push(...(Array.isArray(records) ? records : []));
-        if (!state.working) state.working = drain().finally(() => (state.working = null));
+        if (!state.drainScheduled) {
+          state.drainScheduled = true;
+          return runSerialized(async () => {
+            state.drainScheduled = false;
+            await drain();
+          });
+        }
         return state.working;
       },
       tick,
