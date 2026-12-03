@@ -15,8 +15,8 @@
  *
  * Ships DISARMED: it signs only when APEX_FELIX_LIVE_ARMED=1 AND APEX_MEV_V3_LIVE_ARMED=1 (either alone: dry run), with
  * the launch lock intact, https:// (or loopback http://) RPC URLs and a wss:// (or loopback ws://) WS URL. State:
- * state/paper/mev_bot_v3/ (felix_breaker_state.json, felix_pending_tx.json, felix_events.jsonl, HALT); the v2.5 kill
- * switch state/paper/mev_bot/HALT stops it too.
+ * state/paper/mev_bot_v3/ (felix_breaker_state.json, felix_pending_tx.json, felix_events.jsonl, HALT, felix_v3_keeper_status.json);
+ * mev_bot/HALT and the fleet's GLOBAL_HALT stop it too; armed, an active armed v2.5 Felix keeper refuses every send.
  *
  * Usage:
  *   node mev_bot/v3/v3_felix_ws_keeper.mjs --once
@@ -38,7 +38,8 @@ import {
   createSnapshotRefresher, createFastBroadcastProvider, createNonceCache, subscribeNewHeads,
 } from "./v3_fast_rpc.mjs";
 import {
-  FastBreaker, BreakerMirror, V3_STATE_DIR, GLOBAL_HALT_FILE, V25_FELIX_STATUS_FILE, v25ArmedConflict, loadV3Config, hypeToWei, assertSameBreakerPolicy,
+  FastBreaker, BreakerMirror, V3_STATE_DIR, DEFAULT_EXTRA_HALT_FILES, V25_FELIX_STATUS_FILE, SIGNER_LOCK_DIR, v25ArmedConflict, loadV3Config, hypeToWei,
+  assertSameBreakerPolicy, acquireSignerLock, createGasTelemetry,
 } from "./v3_fast_keeper.mjs";
 
 export const FELIX_V3_MODE_ARMED = "LIVE_ARMED_FELIX_DIRECT_EOA_V3";
@@ -95,8 +96,9 @@ export function felixBreakerOptions(config, stateDir, now = () => Date.now()) {
  */
 export function createFelixWsKeeper({
   rpc, headTracker = createHeadTracker(), config, v3 = loadV3Config({}), signer = null, provider = null, mids = null, stateDir = V3_STATE_DIR,
-  now = () => Date.now(), log = console.log, extraHaltFiles = [GLOBAL_HALT_FILE], watchImpl = fs.watch,
+  now = () => Date.now(), log = console.log, extraHaltFiles = DEFAULT_EXTRA_HALT_FILES, watchImpl = fs.watch,
   timers = { setInterval, clearInterval, setTimeout, clearTimeout }, sleepFn = sleep, mirrorEnabled = true,
+  v25StatusFile = V25_FELIX_STATUS_FILE, signerLockDir = null, operatorAddress = null,
 }) {
   const counted = makeCountingRpc(rpc);                 // network requests only (a header-served block is not one)
   const scanRpc = makeHeaderRpc(counted, headTracker);
@@ -113,16 +115,30 @@ export function createFelixWsKeeper({
   const breaker = new FastBreaker(felixBreakerOptions(config, stateDir, now));
   assertSameBreakerPolicy(keeper.state.breaker, breaker);
   breaker.extraHaltFiles = [...extraHaltFiles];
+  if (config.liveArmed && v25StatusFile) breaker.v25Conflict = () => v25ArmedConflict({ statusFile: v25StatusFile, armedMode: "LIVE_ARMED_FELIX_DIRECT_EOA", now });
+  const gas = createGasTelemetry({ rpc, address: operatorAddress, floorWei: v3.gasFloorWei, maxAgeMs: v3.gasMaxAgeMs, now });
+  const statusPath = path.join(stateDir, "felix_v3_keeper_status.json");
   const mirror = mirrorEnabled
     ? new BreakerMirror({ stateFile: breaker.stateFile, haltFiles: [breaker.haltFile, ...extraHaltFiles], debounceMs: v3.mirrorDebounceMs, maxAgeMs: v3.mirrorMaxAgeMs, now, watchImpl, timers })
     : null;
   breaker.attachMirror(mirror);
   keeper.state.breaker = breaker;
-  const v3state = { scans: 0, last: null, started: false };
+  const v3state = { scans: 0, last: null, started: false, lock: null, bg: null };
 
   async function init() {
     mirror?.start();
-    const info = await keeper.init();
+    const me = signer ? await signer.getAddress() : null;
+    if (config.liveArmed && me) {
+      const lock = acquireSignerLock({ address: me, dir: signerLockDir ?? (stateDir === V3_STATE_DIR ? SIGNER_LOCK_DIR : stateDir), now });
+      if (!lock.ok) throw Object.assign(new Error(`ARMED Felix v3 refused: ${lock.reason}`), { v3Own: true });
+      v3state.lock = lock;
+    }
+    const info = await keeper.init().catch((err) => {
+      releaseLock();
+      throw err;
+    });
+    gas.setAddress(operatorAddress || me || config.liquidator || null);
+    await gas.refresh();
     return { ...info, kitVersion: V3_KIT_VERSION, mode: info.armed ? FELIX_V3_MODE_ARMED : FELIX_V3_MODE_DRY, mirror: mirror ? "fs.watch" : "off", stateDir };
   }
 
@@ -137,25 +153,43 @@ export function createFelixWsKeeper({
       rpcRequests: counted.count() - before, midsAgeMs: typeof mids?.get === "function" ? mids.get().ageMs : null,
     };
     v3state.last = latency;
-    return {
+    const out = {
       ...ev, mode: keeper.state.armed ? FELIX_V3_MODE_ARMED : FELIX_V3_MODE_DRY, kitVersion: V3_KIT_VERSION, latency,
-      transport: typeof provider?.stats === "function" ? provider.stats() : null,
+      transport: typeof provider?.stats === "function" ? provider.stats() : null, ...gas.fields(),
     };
+    try {                                               // the fleet supervisor's gas-floor telemetry
+      const status = { asOfUtc: ev.asOfUtc ?? new Date(now()).toISOString(), mode: out.mode, armed: keeper.state.armed, lastBlock: ev.blockNumber ?? null, breaker: ev.breaker ?? null, ...gas.fields() };
+      fs.writeFileSync(`${statusPath}.tmp`, `${sanitizeLogText(JSON.stringify(status, null, 2), { hex64: false })}\n`, "utf-8");
+      fs.renameSync(`${statusPath}.tmp`, statusPath);
+    } catch {
+      // status is advisory
+    }
+    return out;
+  }
+
+  function releaseLock() {
+    v3state.lock?.release();
+    v3state.lock = null;
   }
 
   function startBackground() {
     if (v3state.started) return;
     v3state.started = true;
     if (typeof mids?.start === "function") mids.start();
+    v3state.bg = timers.setInterval(() => gas.refresh(), v3.gasRefreshMs);   // refresh() never rejects
+    v3state.bg?.unref?.();
   }
 
   function stopBackground() {
     v3state.started = false;
     if (typeof mids?.stop === "function") mids.stop();
+    if (v3state.bg) timers.clearInterval(v3state.bg);
+    v3state.bg = null;
     mirror?.stop();
+    releaseLock();
   }
 
-  return { init, scanOnce, startBackground, stopBackground, keeper, state: keeper.state, breaker, mirror, headTracker, scanRpc, counted, v3state };
+  return { init, scanOnce, startBackground, stopBackground, keeper, state: keeper.state, breaker, mirror, headTracker, scanRpc, counted, v3state, gas };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -228,6 +262,8 @@ async function main() {
   const mids = createSnapshotRefresher({ name: "allMids", load: () => fetchHlMids(), intervalMs: v3.midsRefreshMs, maxAgeMs: v3.midsMaxAgeMs });
   await mids.refresh();
   const fk = createFelixWsKeeper({ rpc, headTracker, config, v3, signer, provider, mids, log: say });
+  process.once("exit", () => fk.stopBackground());       // releases the signer lock
+  for (const sig of ["SIGINT", "SIGTERM"]) process.once(sig, () => process.exit(0));
   const info = await fk.init();
   say(`[felix v3] ${info.mode} liquidator=${info.liquidator} breaker=${info.mirror}`);
   for (const b of info.branches) say(`[felix v3] branch ${b.branch}: ${b.ok ? "verified" : b.reason}`);
@@ -248,6 +284,7 @@ async function main() {
   if (WS_URL) {
     const sub = subscribeNewHeads({
       url: WS_URL,
+      silentTimeoutMs: v3.wsSilentTimeoutMs,
       onHead: (h) => {
         if (headTracker.update(h)) runner.trigger();
       },

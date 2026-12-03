@@ -387,3 +387,31 @@ export async function loadNapiSizer(options = {}) {
   }
   return same ? { ok: true, reason: null, impl } : { ok: false, reason: "NAPI_PARITY_MISMATCH", impl: JS_IMPL };
 }
+
+/** fn over items with at most `limit` in flight, results in input order (one failure rejects, like Promise.all). */
+export async function mapBounded(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    for (let i = next++; i < items.length; i = next++) out[i] = await fn(items[i], i);
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit | 0 || 1, items.length)) }, worker));
+  return out;
+}
+
+// Aave v3.3+: the close factor is 100% when HF < 0.95 or the position is under $2,000, and a liquidation leaving under
+// $1,000 behind reverts, so such a position is closed in full: debtToCover = ceil(debt * 1.001) + 1 (Aave caps it at the
+// debt owed; the margin covers interest accrued until inclusion). null: not eligible.
+export const AAVE_FULL_CLOSE_HF_WAD = 95n * 10n ** 16n;
+export const AAVE_FULL_CLOSE_DEBT_USD = 2_000;
+export function aaveFullCloseCover({ debtRaw, hfWad, debtUsd }) {
+  if (typeof debtRaw !== "bigint" || debtRaw <= 0n || typeof hfWad !== "bigint") return null;
+  if (!(hfWad < AAVE_FULL_CLOSE_HF_WAD || (Number.isFinite(debtUsd) && debtUsd < AAVE_FULL_CLOSE_DEBT_USD))) return null;
+  return (debtRaw * 1001n + 999n) / 1000n + 1n;
+}
+
+/** An upper bound of the debt behind a sealed planLiquidation cover: cover = floor(debt * ppm * 999 / 1e9). */
+export function debtUpperFromCover(cover, ppm) {
+  const k = BigInt(ppm) * 999n;
+  return ((BigInt(cover) + 1n) * 1_000_000_000n + k - 1n) / k;
+}
