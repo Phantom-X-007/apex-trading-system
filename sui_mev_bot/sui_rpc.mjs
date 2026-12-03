@@ -1,6 +1,10 @@
 export const MAINNET_CHAIN_IDENTIFIER = '35834a8a';
-export const DEFAULT_RPC_URL = 'https://fullnode.mainnet.sui.io:443';
 export const DEFAULT_GRAPHQL_URL = 'https://graphql.mainnet.sui.io/graphql';
+// Wave 58: the public JSON-RPC fullnode answers `-32601` (method not found) for the JSON-RPC API. The default is the
+// Sui GraphQL mainnet endpoint; the public legacy JSON-RPC host is refused unless APEX_SUI_ALLOW_LEGACY_JSONRPC=1.
+export const DEFAULT_RPC_URL = DEFAULT_GRAPHQL_URL;
+export const LEGACY_PUBLIC_JSONRPC_URL = 'https://fullnode.mainnet.sui.io:443';
+const LEGACY_PUBLIC_JSONRPC_HOSTS = new Set(['fullnode.mainnet.sui.io']);
 export const SUI_TRANSPORT_SCHEMA = 'apex.sui_mev_bot.streaming_transport.v1';
 
 const SUI_COIN_TYPE = '0x2::sui::SUI';
@@ -15,7 +19,7 @@ const U64_MAX = (1n << 64n) - 1n;
 const METHODS = [
   'sui_getChainIdentifier', 'sui_getLatestCheckpointSequenceNumber', 'sui_getCheckpoint',
   'sui_multiGetObjects', 'suix_getDynamicFields', 'sui_getReferenceGasPrice', 'suix_getBalance',
-  'sui_devInspectTransactionBlock',
+  'sui_devInspectTransactionBlock', 'suix_getCoins',
 ];
 
 const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -103,11 +107,27 @@ function parseEndpoint(value, { allowLoopbackHttp = true, allowGrpc = false } = 
   return { url: new URL(value.trim()), verdict };
 }
 
+/** True for the public (dead for JSON-RPC) `fullnode.mainnet.sui.io` legacy JSON-RPC host. */
+export function isLegacyPublicJsonRpcUrl(value) {
+  try {
+    const url = new URL(String(value).trim());
+    return LEGACY_PUBLIC_JSONRPC_HOSTS.has(url.hostname.toLowerCase()) && !/\/graphql\/?$/i.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
 export function rpcUrlsFromEnv(env = process.env, { allowLoopbackHttp = true } = {}) {
   const raw = env.APEX_SUI_RPC_URLS?.trim() || env.APEX_SUI_RPC_URL?.trim() || DEFAULT_RPC_URL;
   const urls = [...new Set(raw.split(/[\s,]+/).filter(Boolean))];
   if (!urls.length) throw error('Missing Sui RPC URLs');
-  for (const url of urls) parseEndpoint(url, { allowLoopbackHttp });
+  const allowLegacy = env.APEX_SUI_ALLOW_LEGACY_JSONRPC === '1';
+  for (const url of urls) {
+    parseEndpoint(url, { allowLoopbackHttp });
+    if (isLegacyPublicJsonRpcUrl(url) && !allowLegacy) {
+      throw error('Sui RPC URL is the retired public JSON-RPC fullnode (set APEX_SUI_ALLOW_LEGACY_JSONRPC=1 to override)');
+    }
+  }
   return urls;
 }
 
@@ -341,7 +361,7 @@ const GQL_TICK_SNAPSHOT_WITH_BALANCE_QUERY = `query ApexTickSnapshot($owner: Sui
     }
   }
   address(address: $owner) {
-    balance(type: $coinType) {
+    balance(coinType: $coinType) {
       totalBalance
       coinType {
         repr
@@ -351,7 +371,7 @@ const GQL_TICK_SNAPSHOT_WITH_BALANCE_QUERY = `query ApexTickSnapshot($owner: Sui
 }`;
 
 const GQL_CHECKPOINT_BY_SEQ_QUERY = `query ApexCheckpointBySeq($seq: UInt53!) {
-  checkpoint(id: { sequenceNumber: $seq }) {
+  checkpoint(sequenceNumber: $seq) {
     sequenceNumber
     timestamp
     digest
@@ -371,7 +391,7 @@ const GQL_REF_GAS_PRICE_QUERY = `query ApexRefGasPrice {
 
 const GQL_BALANCE_QUERY = `query ApexBalance($owner: SuiAddress!, $coinType: String!) {
   address(address: $owner) {
-    balance(type: $coinType) {
+    balance(coinType: $coinType) {
       totalBalance
       coinType {
         repr
@@ -380,11 +400,16 @@ const GQL_BALANCE_QUERY = `query ApexBalance($owner: SuiAddress!, $coinType: Str
   }
 }`;
 
-const GQL_SIMULATE_TX_QUERY = `query ApexSimulateTransaction($txBytes: String!) {
-  simulateTransaction(txBytes: $txBytes, checksEnabled: true, doGasSelection: false) {
-    error
+// Wave 58: live schema is `simulateTransaction(transaction: JSON!, checksEnabled, doGasSelection)`; failures are reported
+// in `effects.executionError` (there is no top-level `error`), and each return value is a
+// `CommandOutput { argument value { type { repr } bcs } }`.
+const GQL_SIMULATE_TX_QUERY = `query ApexSimulateTransaction($transaction: JSON!) {
+  simulateTransaction(transaction: $transaction, checksEnabled: true, doGasSelection: true) {
     effects {
       status
+      executionError {
+        message
+      }
       gasEffects {
         gasSummary {
           computationCost
@@ -395,16 +420,66 @@ const GQL_SIMULATE_TX_QUERY = `query ApexSimulateTransaction($txBytes: String!) 
     }
     outputs {
       returnValues {
-        type {
-          repr
+        argument {
+          __typename
         }
         value {
+          type {
+            repr
+          }
           bcs
         }
       }
     }
   }
 }`;
+
+const GQL_COINS_QUERY = `query ApexCoins($owner: SuiAddress!, $coinType: String!, $first: Int!, $after: String) {
+  address(address: $owner) {
+    coins(type: $coinType, first: $first, after: $after) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        address
+        version
+        digest
+        coinBalance
+      }
+    }
+  }
+}`;
+
+/** Build the `transaction: JSON!` argument for GraphQL `simulateTransaction` from base64 BCS TransactionData. */
+export function graphqlSimulationTransactionArg(txBytesB64) {
+  if (typeof txBytesB64 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(txBytesB64)) {
+    throw error('Invalid Sui transaction bytes');
+  }
+  return { bcs: { value: txBytesB64 } };
+}
+
+/**
+ * Normalize a GraphQL `coins` connection (or a JSON-RPC `suix_getCoins` page) into the JSON-RPC page shape
+ * `{ data: [{ coinObjectId, version, digest, balance }], nextCursor, hasNextPage }`. Fails closed on any malformed ref.
+ */
+export function normalizeCoinsPage(page) {
+  if (!page || typeof page !== 'object') throw error('Invalid Sui coins payload');
+  const rows = Array.isArray(page.nodes) ? page.nodes : Array.isArray(page.data) ? page.data : null;
+  if (!rows) throw error('Invalid Sui coins payload');
+  const data = rows.map((row) => {
+    const coinObjectId = row?.coinObjectId ?? row?.address;
+    if (typeof coinObjectId !== 'string' || !/^0x[0-9a-fA-F]{1,64}$/.test(coinObjectId)) throw error('Invalid Sui coin id');
+    const version = parseExactUint(row.version, 'coin version', 1n).toString();
+    const digest = typeof row.digest === 'string' && row.digest.length > 0 ? row.digest : null;
+    if (!digest) throw error('Invalid Sui coin digest');
+    const balance = parseExactUint(row.balance ?? row.coinBalance, 'coin balance', 0n).toString();
+    return { coinObjectId: coinObjectId.toLowerCase(), version, digest, balance };
+  });
+  const hasNextPage = page.pageInfo ? page.pageInfo.hasNextPage === true : page.hasNextPage === true;
+  const nextCursor = page.pageInfo ? (page.pageInfo.endCursor ?? null) : (page.nextCursor ?? null);
+  return { data, nextCursor: hasNextPage ? nextCursor : null, hasNextPage };
+}
 
 function normalizeCheckpointNode(node) {
   if (!node || typeof node !== 'object') throw error('Invalid Sui GraphQL checkpoint payload');
@@ -446,14 +521,16 @@ function normalizeBalanceNode(balanceNode, fallbackCoinType = SUI_COIN_TYPE) {
  */
 export function normalizeGraphqlSimulation(sim) {
   if (!sim || typeof sim !== 'object') throw error('Invalid Sui GraphQL simulation payload');
-  if (sim.error) {
+  const rawEffects = sim.effects ?? {};
+  const execErr = rawEffects.executionError;
+  if (execErr) {
+    const msg = typeof execErr === 'string' ? execErr : (execErr.message ?? 'EXECUTION_ERROR');
     return {
-      error: redactUrl(String(sim.error)),
+      error: redactUrl(String(msg)),
       effects: { status: { status: 'failure' }, gasUsed: null },
       results: [],
     };
   }
-  const rawEffects = sim.effects ?? {};
   const rawStatus = typeof rawEffects.status === 'string'
     ? rawEffects.status.toLowerCase()
     : typeof rawEffects.status?.status === 'string'
@@ -476,7 +553,10 @@ export function normalizeGraphqlSimulation(sim) {
     return {
       returnValues: rvs.map((rv) => {
         if (Array.isArray(rv)) return rv;
-        const typeRepr = typeof rv?.type === 'string' ? rv.type : String(rv?.type?.repr ?? '');
+        // CommandOutput { argument value { type { repr } bcs } } (legacy fixtures: { type, value: { bcs } })
+        const typeRepr = typeof rv?.value?.type?.repr === 'string'
+          ? rv.value.type.repr
+          : typeof rv?.type === 'string' ? rv.type : String(rv?.type?.repr ?? '');
         const bcs = rv?.value?.bcs ?? rv?.bcs;
         let bytes = [];
         if (Array.isArray(bcs)) {
@@ -580,7 +660,7 @@ export function makeSuiGraphqlClient(url, {
 
   async function simulateTransaction(_sender, txBytesB64, _gasPrice) {
     await verify();
-    const data = await gql(GQL_SIMULATE_TX_QUERY, { txBytes: txBytesB64 }, 'simulateTransaction');
+    const data = await gql(GQL_SIMULATE_TX_QUERY, { transaction: graphqlSimulationTransactionArg(txBytesB64) }, 'simulateTransaction');
     return normalizeGraphqlSimulation(data.simulateTransaction);
   }
 
@@ -609,6 +689,13 @@ export function makeSuiGraphqlClient(url, {
       }
       case 'sui_devInspectTransactionBlock':
         return simulateTransaction(params[0], params[1], params[2]);
+      case 'suix_getCoins': {
+        const [owner, coinType = SUI_COIN_TYPE, cursor = null, limit = 50] = params;
+        const first = Number(parseExactUint(limit ?? 50, 'coins page size', 1n, 50n));
+        const data = await gql(GQL_COINS_QUERY, { owner, coinType, first, after: cursor ?? null }, 'coins');
+        if (!data.address) return { data: [], nextCursor: null, hasNextPage: false };
+        return normalizeCoinsPage(data.address.coins);
+      }
       default:
         throw error(`Sui GraphQL method ${method} unsupported at ${origin}`);
     }

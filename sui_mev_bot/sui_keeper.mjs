@@ -259,7 +259,26 @@ export function createSuiKeeper({
   now = Date.now,
 } = {}) {
   const pending = join(config.stateDir, 'submission_pending');
-  const activeGasPool = gasPool ?? new SuiGasCoinPoolN16({ env: { SUI_MEV_LIVE_ARMED: '0' } });
+  // Wave 58: a configured operator NEVER gets invented `sui_gas_coin_NN` ids. Real coin refs are loaded lazily
+  // from chain (`coins` query) right before leasing; deterministic synthetic coins exist only with no operator
+  // (explicit offline/dry-run fixture mode).
+  let activeGasPool = gasPool ?? (config.operator ? null : new SuiGasCoinPoolN16({ offlineFixture: true, env: { SUI_MEV_LIVE_ARMED: '0' } }));
+  let gasPoolLoadError = null;
+  let gasPoolLoadAttemptMs = null;
+  const GAS_POOL_RELOAD_BACKOFF_MS = 30_000; // a failed coin load is retried at most every 30 s (no per-tick RTT)
+  async function ensureGasPool() {
+    if (activeGasPool) return activeGasPool;
+    const nowMs = epochMs(now());
+    if (gasPoolLoadAttemptMs !== null && nowMs - gasPoolLoadAttemptMs < GAS_POOL_RELOAD_BACKOFF_MS) return null;
+    gasPoolLoadAttemptMs = nowMs;
+    try {
+      activeGasPool = await SuiGasCoinPoolN16.fromChain(rpc, { owner: config.operator, env: { SUI_MEV_LIVE_ARMED: '0' } });
+      gasPoolLoadError = null;
+    } catch (err) {
+      gasPoolLoadError = String(err?.code ?? 'GAS_COINS_LOAD_FAILED');
+    }
+    return activeGasPool;
+  }
   const gasPriceCache = rpc?.gasPriceCache instanceof ReferenceGasPriceCache
     ? rpc.gasPriceCache
     : new ReferenceGasPriceCache({
@@ -379,7 +398,7 @@ export function createSuiKeeper({
 
   const submissionSeam = createPtbSubmissionSeam({
     config,
-    gasPool: activeGasPool,
+    gasPool: () => activeGasPool,
     breaker,
     pendingPath: pending,
     signer,
@@ -397,6 +416,8 @@ export function createSuiKeeper({
   });
 
   async function warmup() {
+    // Startup reconciliation of a crash-left `submission_pending` lock.
+    const startupReconciliation = await reconcile();
     const tasks = [];
     if (cachedChainId === null) {
       tasks.push(
@@ -413,6 +434,7 @@ export function createSuiKeeper({
     return Object.freeze({
       chainIdentifier: cachedChainId,
       referenceGasPrice: gasPriceCache.peek(),
+      pendingReconciliation: startupReconciliation,
     });
   }
 
@@ -573,6 +595,10 @@ export function createSuiKeeper({
     if (needBalance && !useSnapshotApi && balSettled.status !== 'fulfilled') throw balSettled.reason;
     const balance = resolvedBalance;
     const total = amount(balance?.totalBalance, 'operator balance', 0n);
+    // Native SUI balance (MIST base units) for fleet telemetry; read-only.
+    report.nativeBalanceBase = total.toString();
+    report.nativeBalanceAsset = 'SUI';
+    report.nativeBalanceDecimals = 9;
     if (typeof balance?.coinType !== 'string' || !/^0x0*2::sui::SUI$/.test(balance.coinType) ||
         total < config.minOperatorSui || (config.liveArmed && total < config.maxGasBudgetMist)) {
       return finalizeMetrics('LOW_OPERATOR_GAS');
@@ -689,6 +715,13 @@ export function createSuiKeeper({
 
     if (!profitableCandidates.length) return finalizeMetrics(report.reason);
 
+    await ensureGasPool();
+    if (!activeGasPool) {
+      report.gasPoolStatus = { source: 'CHAIN_LOAD_FAILED', error: gasPoolLoadError };
+      // Live path never submits without a real leased gas coin; dry-run continues without leasing.
+      if (config.liveArmed) return finalizeMetrics('GAS_COINS_UNAVAILABLE');
+    }
+
     // -------------------------------------------------------------------------
     // Dry-Run Path: Parallel N=16 Gas Coin Leasing Across All Profitable PTBs
     //   - Enforces zero double-spend, owned-object equivocation mutex, and 1.00 SUI floor
@@ -800,8 +833,19 @@ export function createSuiKeeper({
     return finalizeMetrics(outcomeReason);
   }
 
+  async function reconcile() {
+    try {
+      return await submissionSeam.reconcilePending();
+    } catch {
+      return Object.freeze({ action: 'KEEP', reason: 'RECONCILE_FAILED_CLOSED' });
+    }
+  }
+
   async function tickOnce() {
     const report = status();
+    // Reconcile any ambiguous `submission_pending` lock on every tick (never blindly resend).
+    const rec = await reconcile();
+    if (rec.action !== 'NONE') report.pendingReconciliation = rec;
     try { report.reason = await scan(report); } catch { report.reason = 'SCAN_FAILED_CLOSED'; }
     try {
       mkdirSync(config.stateDir, { recursive: true });
@@ -847,9 +891,10 @@ export function createSuiKeeper({
   return Object.freeze({
     tick,
     warmup,
+    reconcilePending: reconcile,
     startStream,
     stopStream,
-    gasPool: activeGasPool,
+    get gasPool() { return activeGasPool; },
     gasPriceCache,
     liveBroadcastCapable: config.liveArmed ? submissionSeam.ready : LIVE_BROADCAST_CAPABLE,
   });
@@ -890,7 +935,8 @@ export function scheduleDryRunPtbWithGasPool({
   env = process.env,
 } = {}) {
   assertSuiDisarmed(env);
-  const pool = gasPool ?? new SuiGasCoinPoolN16({ ...(poolOptions ?? {}), env });
+  // Dry-run scheduler: the default pool is the explicit deterministic offline fixture.
+  const pool = gasPool ?? new SuiGasCoinPoolN16({ offlineFixture: true, ...(poolOptions ?? {}), env });
 
   if (Array.isArray(ptbs)) {
     const batch = pool.scheduleConcurrentBatch(ptbs, {
@@ -1369,7 +1415,7 @@ export function scanMultiHopSuiBeamRoutes({
 // Strictly Disarmed CLI Entry Point (Exits 2 BEFORE Any Network or Disk I/O)
 // -----------------------------------------------------------------------------
 
-const CLI_USAGE = 'Usage: node sui_keeper.mjs [--once] [--poll-ms <ms>] [--stream] [--concurrency <1..32>] [--help]';
+const CLI_USAGE = 'Usage: node sui_keeper.mjs [--once] [--poll-ms <ms>] [--stream] [--concurrency <1..32>] [--state-dir <dir>] [--help]';
 
 export async function runCli(args = process.argv.slice(2), deps = {}) {
   const env = deps.env ?? process.env;
@@ -1389,6 +1435,7 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
   let streamMode = false;
   let pollMs = DEFAULT_POLL_MS;
   let concurrencyOverride = null;
+  let stateDirOverride = null;
 
   try {
     for (let i = 0; i < args.length; i += 1) {
@@ -1403,6 +1450,10 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
         pollMs = epochMs(args[++i]);
       } else if (args[i] === '--concurrency') {
         concurrencyOverride = Number(exactUint(args[++i], 'devInspect concurrency', 1n, 32n));
+      } else if (args[i] === '--state-dir' || args[i].startsWith('--state-dir=')) {
+        const value = args[i] === '--state-dir' ? args[++i] : args[i].slice('--state-dir='.length);
+        if (typeof value !== 'string' || !value.trim() || value.startsWith('--')) throw error('--state-dir requires a directory');
+        stateDirOverride = resolve(value.trim());
       } else {
         stderr(`${CLI_USAGE}\n`);
         return DISARMED_EXIT_CODE;
@@ -1417,9 +1468,9 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
     return DISARMED_EXIT_CODE;
   }
 
-  const effectiveEnv = concurrencyOverride !== null
-    ? { ...env, SUI_MEV_DEVINSPECT_CONCURRENCY: String(concurrencyOverride) }
-    : env;
+  const effectiveEnv = { ...env };
+  if (concurrencyOverride !== null) effectiveEnv.SUI_MEV_DEVINSPECT_CONCURRENCY = String(concurrencyOverride);
+  if (stateDirOverride !== null) effectiveEnv.SUI_MEV_STATE_DIR = stateDirOverride;
 
   const config = deps.config ?? loadSuiConfig(effectiveEnv);
   const keeper = deps.keeper ?? createSuiKeeper({
