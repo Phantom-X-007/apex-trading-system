@@ -13,9 +13,10 @@ Standalone, zero-dependency Node 22 ESM dry-run radar (Pure Lane A) that reads H
 
 2. **`precompile_reader.mjs`** — Single-Multicall3 HyperCore precompile & HyperEVM DEX pool decoder:
    - HyperCore L1 read precompiles (configurable via env/options):
-     - `markPx(uint32 perpIdx)` at `0x0000000000000000000000000000000000000807` → `uint64`
-     - `oraclePx(uint32 perpIdx)` at `0x0000000000000000000000000000000000000808` → `uint64`
-     - `spotPx(uint32 spotIdx)` at `0x0000000000000000000000000000000000000809` → `uint64`
+     - `markPx(uint32 perpIdx)` at `0x0000000000000000000000000000000000000806` → `uint64`
+     - `oraclePx(uint32 perpIdx)` at `0x0000000000000000000000000000000000000807` → `uint64`
+     - `spotPx(uint32 spotIdx)` at `0x0000000000000000000000000000000000000808` → `uint64`
+     - `l1BlockNumber()` at `0x0000000000000000000000000000000000000809` → `uint64` (HyperCore L1 block sanity check: an unreadable, zero or regressed L1 block fails every core price closed)
      - `bbo(uint32 assetIdx)` at `0x000000000000000000000000000000000000080e` → `(uint64 bid, uint64 ask)` (spot uses `10000 + spotIdx`)
    - Exact pure-`BigInt` WAD (`1e18`) normalization (zero floats):
      - Perp: `raw / 10^(6 - szDecimals) * 1e18 = raw * 10^(12 + szDecimals)` (`0 <= szDecimals <= 6`)
@@ -23,7 +24,7 @@ Standalone, zero-dependency Node 22 ESM dry-run radar (Pure Lane A) that reads H
    - Batched in ONE `Multicall3.aggregate3` call with HyperEVM DEX `slot0()` (V3 / Slipstream), `globalState()` (Algebra / KittenSwap), `getReserves()` (V2 / Laminar), and `querySwap()` (WOOFi PMM).
    - Fails closed on reverted precompile calls, zero/negative prices, `uint64` overflow, or crossed/locked BBO (`bid >= ask` or `bid == 0`).
 
-3. **`dislocation_scanner.mjs`** — Dual-track dislocation & lead-lag detector across `WHYPE/USDC`, `UBTC/USDC`, `UETH/USDC`, `HYPE/USDT0`, `kHYPE/WHYPE`, and `PURR/USDC`:
+3. **`dislocation_scanner.mjs`** — Dual-track dislocation & lead-lag detector across `WHYPE/USDC`, `UBTC/USDC`, `UETH/USDC`, `HYPE/USDT0`, `kHYPE/WHYPE`, `PURR/USDC`, plus the Core-cross pairs `WHYPE/UETH` and `WHYPE/UBTC` (synthetic touch `baseBid/quoteAsk` .. `baseAsk/quoteBid`). The pool registry (address, DEX, kind, fee tier, token0 orientation) is aligned with the chain-verified `mev_bot/hyperevm_common.mjs` POOLS list (Wave 58 corrected 7 mislabelled pools):
    - **Track 1 (Zero-Capital Cross-Pool Lag Arb):** Detects when Pool A has repriced toward HyperCore BBO mid while Pool B lags. Computes exact `BigInt` flash-swap edge (`spreadBp - feeA - feeB - flashFeeBp - gasBp`) and ceiling-rounded USD micro gas cost, prioritizing confirmed lead-lag arbs as `IMMEDIATE_LEAD_LAG`.
    - **Track 2 (Read-Only Basis & Funding-Stress Signal):** Measures DEX-vs-Core BBO touch basis (`DEX_DISCOUNT_TO_CORE_BID` / `DEX_PREMIUM_TO_CORE_ASK` / `INSIDE_CORE_BBO` — never mid-fill mirages) and perp `markPx` vs `oraclePx` premium to emit read-only basis and `OI_SQUEEZE` alerts. Cross-domain HyperCore hedges are asynchronous and non-atomic (`nonAtomicReadOnly: true`).
 

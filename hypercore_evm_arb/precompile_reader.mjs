@@ -6,10 +6,14 @@
  * Multicall3 `aggregate3` call so every HyperCore price and every DEX pool price reflect the exact same block.
  *
  * Precompile addresses (configurable via options):
- *   - markPx(uint32 perpIdx)    -> 0x0000000000000000000000000000000000000807 -> uint64
- *   - oraclePx(uint32 perpIdx)  -> 0x0000000000000000000000000000000000000808 -> uint64
- *   - spotPx(uint32 spotIdx)    -> 0x0000000000000000000000000000000000000809 -> uint64
+ *   - markPx(uint32 perpIdx)    -> 0x0000000000000000000000000000000000000806 -> uint64
+ *   - oraclePx(uint32 perpIdx)  -> 0x0000000000000000000000000000000000000807 -> uint64
+ *   - spotPx(uint32 spotIdx)    -> 0x0000000000000000000000000000000000000808 -> uint64
+ *   - l1BlockNumber()           -> 0x0000000000000000000000000000000000000809 -> uint64 (HyperCore L1 block sanity)
  *   - bbo(uint32 assetIdx)      -> 0x000000000000000000000000000000000000080e -> (uint64 bid, uint64 ask)
+ *
+ * Wave 58 fix: the previous table was shifted by one (markPx read oraclePx, oraclePx read spotPx and spotPx read the
+ * L1 block number). `0x...0806` is markPx; `0x...0809` is the HyperCore L1 block number used as a sanity check.
  *
  * Exact scale normalization into 1e18 WAD (pure BigInt, zero floats):
  *   - Perp price: raw / 10^(6 - szDecimals)     => wad = raw * 10^(12 + szDecimals)     (0 <= szDecimals <= 6)
@@ -44,9 +48,10 @@ import {
 } from "./rpc_safety.mjs";
 
 export const PRECOMPILE_ADDRESSES = Object.freeze({
-  markPx: "0x0000000000000000000000000000000000000807",
-  oraclePx: "0x0000000000000000000000000000000000000808",
-  spotPx: "0x0000000000000000000000000000000000000809",
+  markPx: "0x0000000000000000000000000000000000000806",
+  oraclePx: "0x0000000000000000000000000000000000000807",
+  spotPx: "0x0000000000000000000000000000000000000808",
+  l1BlockNumber: "0x0000000000000000000000000000000000000809",
   bbo: "0x000000000000000000000000000000000000080e",
 });
 
@@ -111,6 +116,16 @@ export function encodeBboCall(assetIdx, addresses = PRECOMPILE_ADDRESSES) {
     target: reqAddress("precompile.bbo", addresses.bbo),
     allowFailure: true,
     callData: encodeUint32Arg(assetIdx, "assetIdx"),
+  };
+}
+
+/** `l1BlockNumber()` takes no arguments; the precompile answers the current HyperCore L1 block as `uint64`. */
+export function encodeL1BlockNumberCall(addresses = PRECOMPILE_ADDRESSES) {
+  return {
+    kind: "l1BlockNumber",
+    target: reqAddress("precompile.l1BlockNumber", addresses.l1BlockNumber ?? PRECOMPILE_ADDRESSES.l1BlockNumber),
+    allowFailure: true,
+    callData: "0x",
   };
 }
 
@@ -196,6 +211,39 @@ export function decodeMarkPx(returnData, szDecimals) {
   const dec = decodeSingleUint64Return(returnData);
   if (!dec.ok) return { ok: false, error: dec.error, raw: null, wad: null };
   return normalizePerpPxToWad(dec.raw, szDecimals);
+}
+
+/** Decode `l1BlockNumber()` (`uint64`). Zero, overflowed or malformed words fail closed. */
+export function decodeL1BlockNumber(returnData) {
+  const dec = decodeSingleUint64Return(returnData);
+  if (!dec.ok) {
+    return { ok: false, error: dec.error === "ZERO_PRICE" ? "ZERO_L1_BLOCK" : dec.error, l1BlockNumber: null };
+  }
+  return { ok: true, error: null, l1BlockNumber: dec.raw };
+}
+
+/**
+ * Fail-closed HyperCore L1 block sanity check.
+ *   - missing / unreadable / zero block -> `L1_BLOCK_UNAVAILABLE`
+ *   - block lower than the last accepted block -> `L1_BLOCK_REGRESSED` (stale or mixed node)
+ *   - block that did not advance for longer than `maxStallMs` -> `L1_BLOCK_STALLED`
+ */
+export function checkL1BlockNumberSanity({ l1BlockNumber, prevL1BlockNumber = null, prevSeenAtMs = null, nowMs = null, maxStallMs = null } = {}) {
+  if (typeof l1BlockNumber !== "bigint" || l1BlockNumber <= 0n) return { ok: false, reason: "L1_BLOCK_UNAVAILABLE" };
+  if (typeof prevL1BlockNumber === "bigint") {
+    if (l1BlockNumber < prevL1BlockNumber) return { ok: false, reason: "L1_BLOCK_REGRESSED" };
+    if (
+      l1BlockNumber === prevL1BlockNumber &&
+      Number.isFinite(prevSeenAtMs) &&
+      Number.isFinite(nowMs) &&
+      Number.isFinite(maxStallMs) &&
+      maxStallMs > 0 &&
+      nowMs - prevSeenAtMs > maxStallMs
+    ) {
+      return { ok: false, reason: "L1_BLOCK_STALLED" };
+    }
+  }
+  return { ok: true, reason: null };
 }
 
 export function decodeOraclePx(returnData, szDecimals) {
@@ -421,11 +469,25 @@ export function encodePoolReadCall(pool) {
  */
 export async function readCoreAndPoolsSnapshot(
   rpc,
-  { assets = [], pools = [], precompileAddresses = PRECOMPILE_ADDRESSES, multicallAddress = MULTICALL3_ADDRESS, blockTag = "latest", chunkSize = 200 } = {},
+  {
+    assets = [],
+    pools = [],
+    precompileAddresses = PRECOMPILE_ADDRESSES,
+    multicallAddress = MULTICALL3_ADDRESS,
+    blockTag = "latest",
+    chunkSize = 200,
+    readL1BlockNumber = false,
+    prevL1BlockNumber = null,
+  } = {},
 ) {
   const calls = [];
   const assetSlots = [];
   const poolSlots = [];
+  let l1BlockIdx = null;
+  if (readL1BlockNumber) {
+    l1BlockIdx = calls.length;
+    calls.push(encodeL1BlockNumberCall(precompileAddresses));
+  }
 
   for (const asset of assets) {
     const slot = { asset, markIdx: null, oracleIdx: null, spotIdx: null, bboIdx: null };
@@ -457,6 +519,15 @@ export async function readCoreAndPoolsSnapshot(
   }
 
   const rawResults = await multicall3(rpc, calls, { blockTag, address: multicallAddress, chunkSize });
+
+  // 0x...0809 HyperCore L1 block sanity: an unreadable, zero or regressed L1 block fails every core price closed.
+  let l1Block = null;
+  if (l1BlockIdx !== null) {
+    const r = rawResults[l1BlockIdx];
+    const dec = r?.success ? decodeL1BlockNumber(r.returnData) : { ok: false, error: "PRECOMPILE_CALL_FAILED", l1BlockNumber: null };
+    const sanity = dec.ok ? checkL1BlockNumberSanity({ l1BlockNumber: dec.l1BlockNumber, prevL1BlockNumber }) : { ok: false, reason: "L1_BLOCK_UNAVAILABLE" };
+    l1Block = { ok: dec.ok && sanity.ok, l1BlockNumber: dec.l1BlockNumber, error: dec.ok ? sanity.reason : dec.error };
+  }
 
   const coreAssets = {};
   for (const slot of assetSlots) {
@@ -495,6 +566,8 @@ export async function readCoreAndPoolsSnapshot(
         : { ok: false, error: "PRECOMPILE_CALL_FAILED", bidRaw: null, askRaw: null, bidWad: null, askWad: null, midWad: null };
       if (!bbo.ok) errors.push(`bbo:${bbo.error}`);
     }
+
+    if (l1Block && !l1Block.ok) errors.push(`l1BlockNumber:${l1Block.error}`);
 
     const bboOk = slot.bboIdx === null ? true : Boolean(bbo?.ok);
     const hasUsablePrice = Boolean(bbo?.ok || mark?.ok || oracle?.ok || spot?.ok);
@@ -570,6 +643,9 @@ export async function readCoreAndPoolsSnapshot(
 
   return {
     totalSubcalls: calls.length,
+    l1BlockNumber: l1Block?.l1BlockNumber ?? null,
+    l1BlockOk: l1Block ? l1Block.ok : null,
+    l1BlockError: l1Block?.error ?? null,
     coreAssets,
     poolStates,
   };
