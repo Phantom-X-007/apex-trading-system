@@ -41,8 +41,24 @@ EXCLUDED_DIR_NAMES = frozenset({
     "tests",
 })
 
-# Build/test directories excluded strictly under mev_bot/ and contracts/ (never apex/scripts/deploy).
+# Standalone Stage 1 bot folders (8 Lane B live-signing + 2 read-only/advisory).
+STAGE1_BOT_DIRS: Tuple[str, ...] = (
+    "sui_mev_bot",
+    "keepers_evm",
+    "evm_hidden_edges_bot",
+    "univ4_fluid_bot",
+    "oracle_rebase_bot",
+    "stablecoin_depeg_bot",
+    "sol_jito_bot",
+    "meme_jito_bot",
+    "hypercore_evm_arb",
+    "pga_gas_optimizer",
+)
+
+# Build/test directories excluded strictly under mev_bot/, contracts/, and standalone Stage 1
+# bot folders (never under apex/, scripts/, or deploy/).
 MEV_EXCLUDED_DIR_NAMES = frozenset({"test", "artifacts", "cache", "out"})
+MEV_AND_BOT_ROOT_DIRS = frozenset({"mev_bot", "contracts", *STAGE1_BOT_DIRS})
 
 EXCLUDED_FILE_NAMES = frozenset({
     "viewers.json",
@@ -94,7 +110,14 @@ EXCLUDED_SUFFIXES = frozenset({
     ".exe",
 })
 
-SOURCE_DIRS = ("apex", "scripts", "deploy", "mev_bot", "contracts")
+SOURCE_DIRS: Tuple[str, ...] = (
+    "apex",
+    "scripts",
+    "deploy",
+    "mev_bot",
+    "contracts",
+    *STAGE1_BOT_DIRS,
+)
 TEXT_SOURCE_SUFFIXES = frozenset({
     ".py",
     ".sol",
@@ -140,10 +163,22 @@ ALLOWED_V2_HOSTS = frozenset({"tailscale.com", "hc-ping.com"})
 
 # --------------------------------------------------------------------------- detection rules
 _KEY_VAR_NAMES = (
-    r"(?:[A-Za-z0-9_]+_)?PRIVATE_KEY|APEX_[A-Za-z0-9_]+_KEY|"
+    r"(?:[A-Za-z0-9_]+_)?(?:PRIVATE_KEY|SECRET_KEY|RELAY_AUTH_KEY)|"
+    r"APEX_SOL_PRIVATE_KEY|APEX_SUI_PRIVATE_KEY|APEX_EVM_OPERATOR_PRIVATE_KEY|"
+    r"APEX_ATOM_SOLVER_KEY|APEX_TELEGRAM_BOT_TOKEN|"
+    r"(?:SOL_JITO|MEME_JITO)_(?:JUPITER_API_KEY|SWAP_API_KEY|AUTH_UUID)|"
+    r"APEX_[A-Za-z0-9_]+_(?:KEY|TOKEN)|"
+    r"(?:[A-Za-z0-9_]+_)?BOT_TOKEN|"
     r"HL_MAINNET_AGENT_KEY|HL_TESTNET_KEY|APEX_TOKEN"
 )
 _KEY_VAR_RE = re.compile(rf"\b(?:{_KEY_VAR_NAMES})\b")
+
+# File-level Solana keypair byte-array detector (catches multi-line 32..64-byte arrays assigned to a
+# key variable AND standalone bare 64-byte solana-keygen JSON/JS arrays with exact 0..255 byte bounds).
+_U8 = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_SOL_KEYPAIR_TEXT_RE = re.compile(
+    rf"""(?:\b(?:{_KEY_VAR_NAMES})\b['"\)\]]*\s*(?:[:=]|\|\||\?\?|\bor\b)\s*['"]?\[\s*(?:{_U8}\s*,\s*){{31,63}}{_U8}\s*,?\s*\]["']?|\[\s*(?:{_U8}\s*,\s*){{63}}{_U8}\s*,?\s*\])"""
+)
 
 # Reviewed public on-chain bytes32 digests in mev_bot/ (Aave V3 Borrow topic0 + 12 Morpho Blue market IDs).
 KNOWN_PUBLIC_EVM_BYTES32 = frozenset({
@@ -156,11 +191,31 @@ KNOWN_PUBLIC_EVM_BYTES32 = frozenset({
     "0x707dddc200e95dc984feb185abf1321cabec8486dca5a9a96fb5202184106e54",
 })
 
+# Reviewed public cryptographic curve parameters (SEC 2 secp256k1 order n and generator Gx/Gy
+# in keepers_evm/evm_live_signer.mjs). Still flagged if assigned to any _KEY_VAR_NAMES variable.
+KNOWN_PUBLIC_CRYPTO_CONSTANTS = frozenset({
+    "0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",  # secp256k1 order n
+    "0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",  # secp256k1 generator Gx
+    "0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8",  # secp256k1 generator Gy
+})
+
+_KNOWN_PUBLIC_HEX64 = KNOWN_PUBLIC_EVM_BYTES32 | KNOWN_PUBLIC_CRYPTO_CONSTANTS
+
 SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
     (
         "hex64_key",
-        re.compile(r"\b0x[0-9a-fA-F]{64}\b"),
+        re.compile(r"\b0[xX][0-9a-fA-F]{64}(?:n\b|\b)"),
         "Hardcoded 0x 64-hex private key or secret literal",
+    ),
+    (
+        "sui_private_key",
+        re.compile(r"(?<![A-Za-z0-9])suiprivkey1[0-9a-z]{50,}(?![A-Za-z0-9])", re.IGNORECASE),
+        "Hardcoded Sui Bech32 private key",
+    ),
+    (
+        "telegram_bot_token",
+        re.compile(r"(?:\bbot|(?<![A-Za-z0-9_]))\d{6,14}:(?:AA[A-Za-z0-9_-]{24,}|[A-Za-z0-9_-]{33,})(?![A-Za-z0-9_-])"),
+        "Hardcoded Telegram bot token",
     ),
     (
         "bearer_token",
@@ -189,8 +244,13 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "env_secret_literal",
-        re.compile(rf"""\b(?:{_KEY_VAR_NAMES})\b['"\)\]]*\s*(?:[:=]|\|\||\?\?)\s*['"]([A-Za-z0-9_+/=-]{{16,}})['"]"""),
+        re.compile(rf"""\b(?:{_KEY_VAR_NAMES})\b['"\)\]]*\s*(?:[:=]|\|\||\?\?|\bor\b)\s*['"]([A-Za-z0-9_+/=:-]{{16,}})['"]"""),
         "Hardcoded secret credential assigned to key variable",
+    ),
+    (
+        "env_secret_unquoted",
+        re.compile(rf"""(?:^\s*|\bexport\s+|\$env:)(?:{_KEY_VAR_NAMES})\s*=\s*([A-Za-z0-9_+/=:-]{{20,}})(?=\s*(?:#|$))"""),
+        "Hardcoded unquoted secret credential assigned to key variable",
     ),
     (
         "bare_hex64_key",
@@ -198,9 +258,19 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
         "Hardcoded bare 64-hex private key assigned to key variable",
     ),
     (
+        "bare_base58_key",
+        re.compile(rf"""\b(?:{_KEY_VAR_NAMES})\b['"\)\]]*\s*(?:[:=]|\|\||\?\?|\bor\b|,)\s*['"]?([1-9A-HJ-NP-Za-km-z]{{43,96}})(?![A-Za-z0-9_])"""),
+        "Hardcoded bare Base58 private key assigned to key variable",
+    ),
+    (
+        "sol_base58_private_key",
+        re.compile(r"(?<![A-Za-z0-9_/+=.-])[1-9A-HJ-NP-Za-km-z]{85,92}(?![A-Za-z0-9_/+=.-])"),
+        "Hardcoded standalone 64-byte Base58 Solana private key",
+    ),
+    (
         "private_rpc_url",
         re.compile(
-            r"""(?:https?|wss?)://(?:[A-Za-z0-9._-]+\.)?(?:quiknode\.pro/([A-Za-z0-9_-]{12,})|(?:alchemy\.com|alchemyapi\.io)/v2/([A-Za-z0-9_-]{12,})|infura\.io/(?:ws/)?v3/([A-Za-z0-9_-]{12,})|p2pify\.com/([A-Za-z0-9_-]{12,})|helius-rpc\.com/\?(?:[^'"\s]*&)?api-key=([A-Za-z0-9_-]{12,})|blastapi\.io/([A-Za-z0-9_-]{12,})|nodereal\.io/v1/([A-Za-z0-9_-]{12,})|ankr\.com/[A-Za-z0-9_-]+/([0-9a-fA-F]{32,}))""",
+            r"""(?:https?|wss?|grpcs?)://(?:[A-Za-z0-9._-]+\.)?(?:quiknode\.pro(?::\d{1,5})?/([A-Za-z0-9_-]{12,})|(?:alchemy\.com|alchemyapi\.io)(?::\d{1,5})?/v2/([A-Za-z0-9_-]{12,})|infura\.io(?::\d{1,5})?/(?:ws/)?v3/([A-Za-z0-9_-]{12,})|p2pify\.com(?::\d{1,5})?/([A-Za-z0-9_-]{12,})|helius-rpc\.com(?::\d{1,5})?/\?(?:[^'"\s]*&)?api-key=([A-Za-z0-9_-]{12,})|rpcpool\.com(?::\d{1,5})?/([A-Za-z0-9_-]{12,})|blastapi\.io(?::\d{1,5})?/([A-Za-z0-9_-]{12,})|nodereal\.io(?::\d{1,5})?/v1/([A-Za-z0-9_-]{12,})|ankr\.com(?::\d{1,5})?/[A-Za-z0-9_-]+/([0-9a-fA-F]{32,}))""",
             re.IGNORECASE,
         ),
         "Hardcoded private RPC URL containing literal API/path token",
@@ -292,7 +362,7 @@ def is_excluded_path(rel_path: Path) -> bool:
     parts = [p.lower() for p in rel_path.parts]
     if any(part in EXCLUDED_DIR_NAMES for part in parts[:-1]):
         return True
-    if parts and parts[0] in {"mev_bot", "contracts"} and any(part in MEV_EXCLUDED_DIR_NAMES for part in parts[1:-1]):
+    if parts and parts[0] in MEV_AND_BOT_ROOT_DIRS and any(part in MEV_EXCLUDED_DIR_NAMES for part in parts[1:-1]):
         return True
     name = rel_path.name.lower()
     if name in EXCLUDED_FILE_NAMES:
@@ -347,6 +417,16 @@ def _host_allowed(host: str, allowlist: frozenset[str]) -> bool:
     return any(h == domain or h.endswith("." + domain) for domain in allowlist)
 
 
+_PLACEHOLDER_FILTERED_RULES = frozenset({
+    "env_secret_literal",
+    "env_secret_unquoted",
+    "bare_base58_key",
+    "sol_base58_private_key",
+    "private_rpc_url",
+    "telegram_bot_token",
+})
+
+
 # --------------------------------------------------------------------------- check 1: hardcoded secrets
 def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
     findings: List[Finding] = []
@@ -356,12 +436,11 @@ def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
         text = _read_text_safe(path)
         for lineno, line in enumerate(text.splitlines(), 1):
             for rule_id, pat, msg in SECRET_PATTERNS:
-                m = pat.search(line)
-                if m:
+                for m in pat.finditer(line):
                     if rule_id == "hex64_key":
-                        if m.group(0).lower() in KNOWN_PUBLIC_EVM_BYTES32 and not _KEY_VAR_RE.search(line):
+                        if m.group(0).rstrip("n").lower() in _KNOWN_PUBLIC_HEX64 and not _KEY_VAR_RE.search(line):
                             continue
-                    elif rule_id in {"env_secret_literal", "private_rpc_url"}:
+                    elif rule_id in _PLACEHOLDER_FILTERED_RULES:
                         token_val = next((g for g in m.groups() if g), m.group(0)).upper()
                         if any(marker in token_val for marker in _PLACEHOLDER_MARKERS):
                             continue
@@ -375,6 +454,18 @@ def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
                             snippet=line.strip()[:120],
                         )
                     )
+                    break
+        for m in _SOL_KEYPAIR_TEXT_RE.finditer(text):
+            findings.append(
+                Finding(
+                    check_id="hardcoded_secrets.sol_keypair_array",
+                    severity="CRITICAL",
+                    file=rel,
+                    line=_line_number_for_offset(text, m.start()),
+                    message="Hardcoded Solana byte-array private key",
+                    snippet=" ".join(m.group(0).split())[:120],
+                )
+            )
     return findings, len(files)
 
 
