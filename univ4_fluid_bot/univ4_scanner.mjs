@@ -764,11 +764,24 @@ export function scanUniV4Opportunities(opportunities, configOverrides = {}, nowM
 }
 
 /**
+ * Dynamic-fee detection per LPFeeLibrary: `isDynamicFee(PoolKey.fee) = fee == DYNAMIC_FEE_FLAG`, i.e. the flag lives
+ * in the PoolKey's `fee` field. `slot0.lpFee` is the *current* LP fee the hook wrote (never flagged), so it cannot
+ * tell dynamic from static. Returns `null` when the PoolKey fee is unknown (callers fail closed).
+ */
+export function isDynamicFeePoolKeyFee(poolKeyFee) {
+  if (poolKeyFee === null || poolKeyFee === undefined) return null;
+  const fee = BigInt(poolKeyFee);
+  if (fee < 0n || fee > MAX_UINT24) throw new RangeError("PoolKey.fee must be a uint24");
+  return (fee & LP_FEE_DYNAMIC_FLAG) !== 0n;
+}
+
+/**
  * Decode Uniswap V4 `StateView.getSlot0(bytes32)` return data:
  * `(uint160 sqrtPriceX96, int24 tick, uint24 protocolFee, uint24 lpFee)`.
- * Fails closed (returns null) on malformed/truncated/overflow words.
+ * Fails closed (returns null) on malformed/truncated/overflow words. The dynamic-fee flag is taken from the
+ * caller-supplied `PoolKey.fee` (Wave 58 fix: never from `slot0.lpFee`).
  */
-export function decodeUniV4Slot0(returnData) {
+export function decodeUniV4Slot0(returnData, { poolKeyFee = null } = {}) {
   try {
     const sqrtPriceX96 = decodeUint256At(returnData, 0);
     if (sqrtPriceX96 === 0n || sqrtPriceX96 > MAX_UINT160) return null;
@@ -776,13 +789,14 @@ export function decodeUniV4Slot0(returnData) {
     if (tick < -(1n << 23n) || tick >= 1n << 23n) return null;
     const protocolFee = decodeUint256At(returnData, 2);
     const lpFee = decodeUint256At(returnData, 3);
-    if (protocolFee > MAX_UINT24 || lpFee > MAX_UINT24) return null;
+    if (protocolFee > MAX_UINT24 || lpFee > MAX_LP_FEE_PPM) return null;
     return {
       sqrtPriceX96,
       tick: Number(tick),
       protocolFee,
       lpFee,
-      isDynamicFeeHook: (lpFee & LP_FEE_DYNAMIC_FLAG) !== 0n,
+      poolKeyFee: poolKeyFee === null || poolKeyFee === undefined ? null : BigInt(poolKeyFee),
+      isDynamicFeeHook: isDynamicFeePoolKeyFee(poolKeyFee),
     };
   } catch {
     return null;
@@ -792,7 +806,7 @@ export function decodeUniV4Slot0(returnData) {
 /**
  * Read-only Multicall3 probe for Uniswap V4 `StateView.getSlot0` and `getLiquidity` across poolIds.
  */
-export async function fetchUniV4PoolStatesViaMulticall(rpc, stateViewAddress, poolIds, { blockTag = "latest" } = {}) {
+export async function fetchUniV4PoolStatesViaMulticall(rpc, stateViewAddress, poolIds, { blockTag = "latest", poolKeyFees = null } = {}) {
   if (!Array.isArray(poolIds) || poolIds.length === 0) return [];
   const calls = [];
   for (const id of poolIds) {
@@ -806,7 +820,8 @@ export async function fetchUniV4PoolStatesViaMulticall(rpc, stateViewAddress, po
   for (let i = 0; i < poolIds.length; i++) {
     const s0Row = rows[i * 2];
     const liqRow = rows[i * 2 + 1];
-    const slot0 = s0Row?.success ? decodeUniV4Slot0(s0Row.returnData) : null;
+    const keyFee = poolKeyFees ? (poolKeyFees.get?.(poolIds[i].toLowerCase()) ?? poolKeyFees[poolIds[i].toLowerCase()] ?? null) : null;
+    const slot0 = s0Row?.success ? decodeUniV4Slot0(s0Row.returnData, { poolKeyFee: keyFee }) : null;
     let liquidity = null;
     if (liqRow?.success) {
       try {
