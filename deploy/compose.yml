@@ -16,6 +16,9 @@
 # Wave 58 (S1-D) runs fleet-supervisor from the self-contained `fleet` image (deploy/Dockerfile) with no repository bind mount (the old
 # ../mev_bot mount put mev_bot/.env, the hot key, in front of every bot), reads that host's bot secrets only from an external env file,
 # keeps the master APEX_FLEET_LIVE_ARMED pinned to "0" while the Stage 1 per-bot flags default to "0", and checks /health JSON.
+# Wave 59 (PR-B1): the supervisor hands each bot only its own secrets (Telegram variables to none), and two opt-in fleet presets,
+# APEX_FLEET_PROFILE=tokyo-v3 (the Tokyo bots with the sealed v2.5 mev_bot swapped for mev_bot_v3 + mev_bot_felix_v3 + mev_bot_atom)
+# and tokyo-atom (mev_bot_atom alone), run on the same fleet-supervisor service; they are fleet_profile values, not x-vps-profiles keys.
 x-vps-profiles:
   tokyo-mev:
     region: ap-northeast-1
@@ -310,7 +313,7 @@ services:
       start_period: 1m
       test: ["CMD", "python", "-c", "import json,pathlib,sys,time\np=pathlib.Path('state/paper/telegram_killswitch/heartbeat.json')\ntry:\n if not p.is_file() or time.time()-p.stat().st_mtime>=180: sys.exit(1)\n d=json.loads(p.read_text(encoding='utf-8'))\n ok=isinstance(d,dict) and isinstance(d.get('last_poll_ok'),bool) and isinstance(d.get('consecutive_failures'),int) and not isinstance(d.get('consecutive_failures'),bool)\n sys.exit(0 if ok and not (d['last_poll_ok'] is False and d['consecutive_failures']>=5) else 1)\nexcept Exception:\n sys.exit(1)"]
 
-  fleet-supervisor:         # the eleven zero-capital bots under deploy/fleet_supervisor.mjs, DISARMED. README_VPS_FLEET.md has the systemd route; this is the same supervisor in a container
+  fleet-supervisor:         # the eleven zero-capital bots (or an opt-in v3 preset) under deploy/fleet_supervisor.mjs, DISARMED. README_VPS_FLEET.md has the systemd route; this is the same supervisor in a container
     profiles: ["fleet"]
     build:                  # Wave 58 (S1-D): the self-contained `fleet` target: Node 22 pinned like the VPS, the eleven bots, mev_bot's npm ci --omit=dev
       context: ..           # dependencies, its seal-verified contract artifacts and the Linux apex_napi addon, all inside the image
@@ -332,8 +335,11 @@ services:
     command: ["node", "deploy/fleet_supervisor.mjs", "--run"]
     # This host's bot secrets (e.g. the mev_bot operator hot key) come only from this root-owned chmod 600 file outside the repository, read
     # by compose at start and never baked into the image. Optional: a disarmed fleet needs none. `environment:` below wins over it, so arming
-    # flags and RPC URLs there would be ignored: they belong in deploy/.env. The supervisor hands its environment (every *_ARMED forced to
-    # "0") to every bot it starts, so keep only this host's own bots' secrets in it.
+    # flags and RPC URLs there would be ignored: they belong in deploy/.env. The supervisor forces every *_ARMED to "0" and (Wave 59) hands
+    # each bot only the secret names its own policy admits (fleet_supervisor.mjs CHILD_SECRET_POLICIES: the Solana keypair to the two
+    # Solana bots only, the Sui key to sui_mev_bot only, no secret at all to pga_gas_optimizer / hypercore_evm_arb, no Telegram variable
+    # to any bot), and a credentialed RPC URL only to the bot whose namespace it sits in; still keep only this host's own bots' secrets here.
+    # APEX_FELIX_LIVE_ARMED (mev_bot_felix_v3's second flag next to APEX_MEV_V3_LIVE_ARMED) is not mapped below: it comes from this file.
     env_file:
       - path: ${APEX_FLEET_ENV_FILE:-/etc/apex/mev-fleet.env}
         required: false
@@ -357,8 +363,12 @@ services:
       NODE_ENV: production
       APEX_FLEET_HOST_ID: ${APEX_FLEET_HOST_ID:-${APEX_HOST_ID}}   # names this host for a multi-host /halt; never a shared default, so it falls back to the server's own name
       APEX_FLEET_METRICS_PORT: ${APEX_FLEET_METRICS_PORT:-9464}   # the supervisor's loopback-only /health and /metrics inside the container (no port is published)
-      APEX_FLEET_PROFILE: ${APEX_FLEET_PROFILE:-}   # optional preset: tokyo-mev, tokyo-sui, eu-solana-meme, tokyo, solana
-      APEX_FLEET_ONLY: ${APEX_FLEET_ONLY:-}   # which of the eleven this host runs (Tokyo 9, Solana 2); empty means all
+      # optional preset: tokyo-mev, tokyo-sui, eu-solana-meme, tokyo, solana, all (the eleven), or the opt-in tokyo-v3 (mev_bot_v3,
+      # mev_bot_felix_v3 and mev_bot_atom in place of the sealed mev_bot, next to the other eight Tokyo bots) / tokyo-atom (mev_bot_atom
+      # alone). The supervisor refuses mev_bot and mev_bot_v3 in one instance; on top of the master switch and allowLive, a v3 bot is
+      # armed only when both of its flags are "1".
+      APEX_FLEET_PROFILE: ${APEX_FLEET_PROFILE:-}
+      APEX_FLEET_ONLY: ${APEX_FLEET_ONLY:-}   # which bots this host runs (Tokyo 9, Solana 2; a v3 id opts into the v3 table); empty means the profile's, or all eleven
       # Approved read-only / RPC env vars from deploy/.env.example (zero keys/secrets)
       APEX_HYPEREVM_RPC_URL: ${APEX_HYPEREVM_RPC_URL:-}
       APEX_HYPEREVM_RPC_URLS: ${APEX_HYPEREVM_RPC_URLS:-}
@@ -420,17 +430,21 @@ services:
       SOL_RPC_FALLBACK_URL: ${SOL_RPC_FALLBACK_URL:-}
       JITO_BLOCK_ENGINE_URL: ${JITO_BLOCK_ENGINE_URL:-}
       MEME_JITO_RPC_URLS: ${MEME_JITO_RPC_URLS:-}
+      # RedStone Atom OEV endpoints (tokyo-v3 / tokyo-atom): read only when mev_bot_atom is armed, which refuses anything but https / wss
+      APEX_ATOM_AUCTION_WS_URL: ${APEX_ATOM_AUCTION_WS_URL:-}
+      APEX_ATOM_BID_URL: ${APEX_ATOM_BID_URL:-}
     volumes:                # the only mount (Wave 58, S1-D): state/paper read-write (status, events, HALT files, each bot's own state). The code is the image's.
       - ../state/paper:/app/state/paper
     # Healthy only when fleet_supervisor_status.json's supervisor.heartbeat_ms is under 60 s old AND the supervisor's own /health JSON
     # (apex.fleet_supervisor.health.v1) is HTTP 200 + ok: RUNNING, no GLOBAL_HALT, no crash loop (QUARANTINED), no gas-floor breach, at least one
     # bot running and every bot this host runs RUNNING or briefly PENDING / BACKOFF / STOPPING with gas_ok. A halted bot (its HALT, a breaker or a
     # gas-floor halt) keeps it unhealthy until the owner clears that HALT; a bot this host should not run belongs out of APEX_FLEET_ONLY.
+    # IDLE_DISARMED (Wave 59) is healthy too: the disarmed Atom solver writes its status and exits 0, so a tokyo-atom host has no bot running.
     healthcheck:
       <<: *health
       interval: 1m
       start_period: 2m
-      test: ["CMD", "node", "-e", "const fs=require('fs'),http=require('http');const bad=(m)=>{console.log('unhealthy: '+m);process.exit(1)};let s;try{s=JSON.parse(fs.readFileSync('state/paper/fleet_supervisor_status.json','utf8'))}catch(e){bad('fleet_supervisor_status.json unreadable')}const hb=s&&s.supervisor?s.supervisor.heartbeat_ms:null;if(!Number.isSafeInteger(hb)||Math.abs(Date.now()-hb)>=60000)bad('status heartbeat_ms stale');const req=http.get({host:'127.0.0.1',port:Number(process.env.APEX_FLEET_METRICS_PORT||9464),path:'/health',timeout:10000},(r)=>{let b='';r.setEncoding('utf8');r.on('data',(c)=>{b+=c;if(b.length>1048576)bad('/health too large')});r.on('end',()=>{let h;try{h=JSON.parse(b)}catch(e){bad('/health is not JSON')}if(r.statusCode!==200||!h||h.schema!=='apex.fleet_supervisor.health.v1')bad('/health HTTP '+r.statusCode+' '+(h&&h.status));if(h.ok!==true||h.status!=='HEALTHY'||h.supervisor_state!=='RUNNING'||h.global_halt!==false)bad('status '+h.status);if(h.quarantined!==0)bad('crash loop: quarantined '+h.quarantined);if(!Array.isArray(h.gas_floor_breached)||h.gas_floor_breached.length>0)bad('gas floor breached: '+h.gas_floor_breached);const bots=Object.entries(h.bots||{}).filter(([,v])=>v.state!=='DISABLED'&&v.state!=='NOT_DEPLOYED');const down=bots.filter(([,v])=>!['RUNNING','PENDING','BACKOFF','STOPPING'].includes(v.state)||v.gas_ok!==true).map(([k,v])=>k+'='+v.state);if(bots.length===0||!(h.running>=1)||down.length>0)bad('bots: '+(down.join(',')||'none running'));process.exit(0)})});req.on('timeout',()=>req.destroy(new Error('timeout')));req.on('error',(e)=>bad('/health unreachable: '+e.message))"]
+      test: ["CMD", "node", "-e", "const fs=require('fs'),http=require('http');const bad=(m)=>{console.log('unhealthy: '+m);process.exit(1)};let s;try{s=JSON.parse(fs.readFileSync('state/paper/fleet_supervisor_status.json','utf8'))}catch(e){bad('fleet_supervisor_status.json unreadable')}const hb=s&&s.supervisor?s.supervisor.heartbeat_ms:null;if(!Number.isSafeInteger(hb)||Math.abs(Date.now()-hb)>=60000)bad('status heartbeat_ms stale');const req=http.get({host:'127.0.0.1',port:Number(process.env.APEX_FLEET_METRICS_PORT||9464),path:'/health',timeout:10000},(r)=>{let b='';r.setEncoding('utf8');r.on('data',(c)=>{b+=c;if(b.length>1048576)bad('/health too large')});r.on('end',()=>{let h;try{h=JSON.parse(b)}catch(e){bad('/health is not JSON')}if(r.statusCode!==200||!h||h.schema!=='apex.fleet_supervisor.health.v1')bad('/health HTTP '+r.statusCode+' '+(h&&h.status));if(h.ok!==true||h.status!=='HEALTHY'||h.supervisor_state!=='RUNNING'||h.global_halt!==false)bad('status '+h.status);if(h.quarantined!==0)bad('crash loop: quarantined '+h.quarantined);if(!Array.isArray(h.gas_floor_breached)||h.gas_floor_breached.length>0)bad('gas floor breached: '+h.gas_floor_breached);const bots=Object.entries(h.bots||{}).filter(([,v])=>v.state!=='DISABLED'&&v.state!=='NOT_DEPLOYED');const down=bots.filter(([,v])=>!['RUNNING','PENDING','BACKOFF','STOPPING','IDLE_DISARMED'].includes(v.state)||v.gas_ok!==true).map(([k,v])=>k+'='+v.state);const idle=bots.filter(([,v])=>v.state==='IDLE_DISARMED').length;if(bots.length===0||!(h.running>=1||idle===bots.length)||down.length>0)bad('bots: '+(down.join(',')||'none running'));process.exit(0)})});req.on('timeout',()=>req.destroy(new Error('timeout')));req.on('error',(e)=>bad('/health unreachable: '+e.message))"]
     logging:
       driver: json-file
       options:
