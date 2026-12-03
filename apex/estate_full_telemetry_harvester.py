@@ -148,6 +148,7 @@ STANDALONE_BOT_DIRS: Tuple[str, ...] = (
 
 # Read-only mirror of Lane B boundaries from scripts/check_lane_guard.py
 LANE_B_EXACT: frozenset[str] = frozenset({
+    # 16 live money, execution, risk, durable I/O & ledger files
     "apex/live/mainnet.py",
     "apex/live/stack_testnet.py",
     "apex/live/stack_exec.py",
@@ -159,32 +160,68 @@ LANE_B_EXACT: frozenset[str] = frozenset({
     "apex/live/dynamic.py",
     "apex/live/restart_on_boot.py",
     "apex/desk/execution.py",
+    "apex/desk/risk.py",               # imported directly by hl_core_exec.py, mainnet.py & desk/execution.py
     "apex/ratelimit.py",
     "apex/risk_guardrails.py",
     "apex/fsutil.py",
     "apex/fund/ledger.py",
     "apex/fund/ledger_verify.py",
+    # Live runner registry, switches, security, auth & protected research gates
     "apex/live/oms_switches.py",
-    "apex/execution/brokers.py",
-    "apex/singleton.py",
-    "apex/core_bridge.py",
-    "apex/version_guard.py",
-    "apex/compact.py",
+    "apex/execution/brokers.py",       # CCXT/MT5 order & protective stop execution
+    "apex/singleton.py",               # OS process locks for mainnet/testnet/keepalive loops
+    "apex/core_bridge.py",             # FFI bridge to rust/apex-core rounding & order kernels
+    "apex/version_guard.py",           # refuses to sign with an untested ccxt (mainnet signer)
+    "apex/compact.py",                 # rewrites recorded tape/outcome data in place
+    "requirements.lock",               # pinned dependency supply chain (moves with TESTED_CCXT)
     "apex/runner_names.py",
     "apex/app/server.py",
-    "apex/app/controls.py",
+    "apex/app/controls.py",            # arms mainnet, sets cap_usd, writes HALT/FLATTEN
     "apex/security_audit.py",
     "apex/trials.py",
+    "docs/HL_EDGE.md",
+    # Protected active runners & launchers (AGENTS.md)
+    "scripts/fund_tick.py",
+    "scripts/keepalive.ps1",
+    "scripts/install_all_tasks.ps1",
     "apex/research_jobs.py",
+    # Production/mainnet deployment artifacts & desktop launcher
+    "deploy/mainnet_start.py",
+    "deploy/compose.yml",
+    "deploy/Dockerfile",
+    ".dockerignore",
+    "deploy/caddy_apex_terminal.Caddyfile",
+    "APEX Mainnet.bat",
+    "deploy/fleet_supervisor.mjs",     # armed gas-floor watchdog & GLOBAL_HALT supervisor for live MEV fleet
+    "deploy/multichain_route_cache_engine.mjs",  # top-level import of 5 Stage 1 live-signing runners
+    "deploy/multiregion_vps_orchestrator.mjs",   # dynamic import() of deploy/fleet_supervisor.mjs
+    # The lane guard, global pytest hooks, and the tests that ARE the gates cannot be weakened in a Lane A PR
+    "scripts/check_lane_guard.py",
+    "tests/conftest.py",
+    "tests/test_lane_guard.py",
+    "tests/test_live_reachability.py",
+    "tests/test_runner_names.py",
+    "tests/test_evidence_laneD.py",
 })
 
 LANE_B_PREFIXES: Tuple[str, ...] = (
-    "apex/live/",
-    "apex/carry_exec/",
-    "rust/",
+    "apex/live/",      # whole folder: fast_watch, twin_exec, testnet_check, ... drive testnet/paper order flow
+    "apex/carry_exec/",  # cross-venue Binance/HL carry executor & margin defense
+    "rust/",           # compiled Rust HL rounding oracle & order-size kernels
+    ".github/",        # workflows, actions, CODEOWNERS, dependabot, ...
     "mev_bot/",
     "contracts/",
-    ".github/",
+    "deploy/systemd/", # production systemd service/timer units
+    # Wave 58 Stage 1 live-signing bot folders (real keypair/EOA/V3/Jito signers land in PR-B7..B9).
+    # hypercore_evm_arb/ and pga_gas_optimizer/ stay Lane A: read-only scanner / fee advisory, non-signing.
+    "sui_mev_bot/",
+    "keepers_evm/",
+    "evm_hidden_edges_bot/",
+    "univ4_fluid_bot/",
+    "oracle_rebase_bot/",
+    "stablecoin_depeg_bot/",
+    "sol_jito_bot/",
+    "meme_jito_bot/",
 )
 
 CORE_LIVE_16_FILES: frozenset[str] = frozenset({

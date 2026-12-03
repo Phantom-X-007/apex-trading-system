@@ -56,8 +56,8 @@ sudo systemctl edit apex-mev-fleet      # add: [Service]  Environment=APEX_FLEET
 ## Install (systemd)
 
 1. Bootstrap the host as in `mev_bot/README_DEPLOY.md` (tailnet SSH only, non-root `apex` user, pinned Node). Check out the repository to `/home/apex/apex-trading-system`; if yours lives elsewhere, set `WorkingDirectory` and `ReadWritePaths` in a drop-in.
-2. Tokyo only: `npm --prefix mev_bot ci --omit=dev` (or `npm --prefix mev_bot ci` if you also run `mev_bot`'s local test suite). Run this before starting either `apex-mev-fleet.service` or `docker compose -f deploy/compose.yml --profile fleet up -d fleet-supervisor` so the Tokyo keeper finds `ethers`. Only `mev_bot` has npm dependencies; the other ten bots are dependency-free, so the Solana host needs no `npm ci`.
-3. The bootstrap links Node at `/usr/local/bin/node`; the unit runs `/usr/bin/node`: `sudo ln -sf /usr/local/bin/node /usr/bin/node`.
+2. Tokyo only: `npm --prefix mev_bot ci --omit=dev` (or `npm --prefix mev_bot ci` if you also run `mev_bot`'s local test suite). Run this before starting `apex-mev-fleet.service` so the Tokyo keeper finds `ethers`. Docker hosts skip it: the `fleet` image target runs `npm ci --omit=dev` from `mev_bot`'s lockfile at build time, and `docker compose -f deploy/compose.yml --profile fleet up -d fleet-supervisor` mounts only `state/paper`. Only `mev_bot` has npm dependencies; the other ten bots are dependency-free, so the Solana host needs no `npm ci`.
+3. The bootstrap links Node at `/usr/local/bin/node`; the unit runs `/usr/bin/env node` with `PATH=/usr/local/bin:/usr/bin:/bin`, so that link is found first and no `/usr/bin/node` symlink is needed.
 4. As `apex`: `mkdir -p state/paper`. The unit keeps `state/mainnet` read-only (`ReadOnlyPaths=-/home/apex/apex-trading-system/state/mainnet`), so `state/paper` is the writable area and must exist before the service starts.
 5. Python systemd units (`apex-telegram-killswitch.service` and `apex-frontier-refresh.service`) require the repository `.venv` (verified via `ExecStartPre=/usr/bin/test -x /home/apex/apex-trading-system/.venv/bin/python`) and a root-owned mode-600 `/etc/apex/telegram.env`:
    ```bash
@@ -99,7 +99,7 @@ Do not. `deploy/systemd/apex-mev-fleet.service` and `deploy/compose.yml` ship pe
 
 1. Master supervisor switch: `APEX_FLEET_LIVE_ARMED=1` in the service environment (drop-in or root-owned `/etc/apex/fleet.env`).
 2. Per-bot armed flag: that bot's own key set to exactly `1` (for example `APEX_MEV_LIVE_ARMED=1` for `mev_bot`).
-3. Explicit allowlist config file: pass `--config /etc/apex/fleet.json` (`ExecStart=/usr/bin/node deploy/fleet_supervisor.mjs --run --config /etc/apex/fleet.json`) containing `{"bots": {"mev_bot": {"allowLive": true}}}`.
+3. Explicit allowlist config file: pass `--config /etc/apex/fleet.json` (`ExecStart=/usr/bin/env node deploy/fleet_supervisor.mjs --run --config /etc/apex/fleet.json`) containing `{"bots": {"mev_bot": {"allowLive": true}}}`.
 
 Only the explicitly allowlisted bot then sees `1`; every sibling stays `0`, and the supervisor logs `LIVE_ARMED_PASSTHROUGH`. Follow the owner sign-off steps in `docs/ZERO_CAPITAL_FLEET_RUNBOOK.md` first. The Lane-A sibling bots refuse any non-`0` value on their own, so for them the supervisor flag alone changes nothing.
 

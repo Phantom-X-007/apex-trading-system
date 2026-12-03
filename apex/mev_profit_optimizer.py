@@ -42,7 +42,7 @@ marginal swap impact, and can be far below the maximum repayable on a thin pool.
 
 Gas and bid (owner rule 2026-11-26, mirrored from ``priorityBid()`` in wei):
 ``perGas = clamp(share * net / gas, floor, min(maxPerGas, maxSpend / gas, dayBudget / gas))``
-with ``share`` clamped to the 0.50 hard maximum (default 0.30), lowered so the net
+with ``share`` clamped to the 0.85 hard maximum (default 0.30), lowered so the net
 after the bid stays above ``min_profit_usd`` or rejected. Bundles fit inside the
 HyperEVM 3,000,000-gas small block at the keeper's 9/10 safe budget (2,700,000),
 with disjoint pools and daily budgets consumed in bundle order.
@@ -106,7 +106,7 @@ HYPERLEND_4BP = "HYPERLEND_4BP"
 FLASH_PREMIUM = {MORPHO_ZERO_FEE: D("0"), HYPERLEND_4BP: D("0.0004")}
 LENDER_ORDER = (MORPHO_ZERO_FEE, HYPERLEND_4BP)   # ties go to the fee-free lender
 DEFAULT_BID_SHARE = D("0.30")
-MAX_BID_SHARE = D("0.50")
+MAX_BID_SHARE = D("0.85")              # = keeper_engine.mjs APEX_(LIQ_)PRIORITY_BID_SHARE max (PR #488)
 DEFAULT_FIXED_GRID_USD = (D(1000), D(10000), D(50000))
 DEFAULT_MAX_AGE_MS = 5_000
 DEFAULT_LIQUIDATION_GAS = 900_000
@@ -554,7 +554,7 @@ def _parse_policy(obj: object, now_ms: int, max_age_ms: int) -> _Policy:
     return _Policy(
         base_fee_gwei=_number(p.base_fee_gwei, "policy.base_fee_gwei", maximum=D(1000)),
         hype_usd=_number(p.hype_usd, "policy.hype_usd", positive=True),
-        bid_share=min(share, MAX_BID_SHARE),            # the 0.50 hard maximum
+        bid_share=min(share, MAX_BID_SHARE),            # the 0.85 hard maximum
         bid_floor_gwei=floor, max_priority_gwei=cap,
         max_priority_spend_usd=_number(p.max_priority_spend_usd, "policy.max_priority_spend_usd"),
         daily_priority_budget_left_usd=_number(p.daily_priority_budget_left_usd, "policy.daily_priority_budget_left_usd"),
