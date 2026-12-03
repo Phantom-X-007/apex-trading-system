@@ -17,7 +17,7 @@ const E18 = 10n ** 18n;
 const MAX = ethers.MaxUint256;
 const Z = ethers.ZeroAddress;
 const NATIVE = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE";
-const FLASH_MORPHO = 0, FLASH_BALANCER = 1, FLASH_AAVE = 2, MODE_PAY = 1;
+const FLASH_MORPHO = 0, FLASH_BALANCER = 1, FLASH_AAVE = 2, FLASH_EULER = 3, MODE_PAY = 1;
 const RAB = 1020000000000000000n; // router: 1 A -> 1.02 B
 const RBA = 990000000000000000n; //  router: 1 B -> 0.99 A  (cycle A -> B -> A nets ~ +0.98 %)
 const X = 1000n * E18 + 12345n; // odd flash size: a static callData amount could never match it
@@ -28,7 +28,7 @@ const q = (amt, rate) => (amt * rate) / E18;
 const cycleProfit = (x) => q(q(x, RAB), RBA) - x;
 
 let build, M, H, provider, owner, operator, treasury, attacker, lp;
-let A, B, U, W, R, morpho, balancer, aave, pm, preliq, vault, fwd, ex, I, snap;
+let A, B, U, W, R, morpho, balancer, aave, euler, pm, preliq, vault, fwd, ex, I, snap;
 let rI, pmI, vI, wI, aI;
 
 function compileV3() {
@@ -54,6 +54,14 @@ const step = (target, tokenIn, tokenOut, callData, { mode = 0, amountIn = 0n, pa
 // Router hop with a deliberately wrong static amount (1); patchOffset 68 makes it consume the live amount.
 const swap = (tin, tout) => step(R.target, tin.target, tout.target, rI.encodeFunctionData("swap", [tin.target, tout.target, 1n, 0n]), { patchOffset: 68n });
 const cycle = (tok = A) => [swap(tok, B), swap(B, tok)];
+const LENDERS = () => [[FLASH_MORPHO, morpho], [FLASH_BALANCER, balancer], [FLASH_AAVE, aave], [FLASH_EULER, euler]];
+// Every approval-granting selector the executor must refuse, keyed by the exact signature it comes from.
+const FORBIDDEN_SIGS = [
+  "approve(address,uint256)", "increaseAllowance(address,uint256)", "increaseApproval(address,uint256)",
+  "setApprovalForAll(address,bool)", "approve(address,uint256,uint256)", "setOperator(address,bool)",
+  "approve(address,address,uint160,uint48)", "setAccountOperator(address,address,bool)",
+  "permit(address,address,uint256,uint256,uint8,bytes32,bytes32)", "permit(address,address,uint256,uint256,bool,uint8,bytes32,bytes32)",
+];
 const encSteps = (steps) => ethers.AbiCoder.defaultAbiCoder().encode([STEP_T], [steps]);
 
 function v4Steps(amount = X) {
@@ -80,7 +88,7 @@ const bal = async (tok, who) => tok.balanceOf(await addr(who));
 
 async function assertNoAllowances() {
   for (const tok of [A, B, U, W]) {
-    for (const sp of [R, morpho, balancer, aave, pm, preliq, vault, fwd]) {
+    for (const sp of [R, morpho, balancer, aave, euler, pm, preliq, vault, fwd]) {
       assert.equal(await tok.allowance(ex.target, sp.target), 0n, "leftover approval");
     }
   }
@@ -103,6 +111,7 @@ before(async () => {
   [A, B, U, W, R, fwd] = [await dm("V3Token"), await dm("V3Token"), await dm("V3Usdt"), await dm("V3Weth"), await dm("V3Router"), await dm("V3Forwarder")];
   [morpho, balancer, aave, pm] = [await dm("V3Morpho"), await dm("V3Balancer"), await dm("V3Aave"), await dm("V3PoolManager")];
   preliq = await dm("V3PreLiquidation", [B.target, A.target]);
+  euler = await dm("V3EulerVault", [A.target]);
   vault = await dm("V3DeferredVault", [A.target]);
   [rI, pmI, vI, wI, aI] = [R.interface, pm.interface, vault.interface, W.interface, A.interface];
 
@@ -111,15 +120,15 @@ before(async () => {
     await (await R.setRate(tin.target, tout.target, RAB)).wait();
     await (await R.setRate(tout.target, tin.target, RBA)).wait();
   }
-  for (const c of [morpho, balancer, aave, pm, vault]) await (await A.mint(c.target, 10n ** 24n)).wait();
-  await (await U.mint(morpho.target, 10n ** 24n)).wait();
+  for (const c of [morpho, balancer, aave, euler, pm, vault]) await (await A.mint(c.target, 10n ** 24n)).wait();
+  for (const c of [morpho, balancer]) await (await U.mint(c.target, 10n ** 24n)).wait();
   await (await B.mint(preliq.target, 10n ** 24n)).wait();
   await (await W.connect(lp).deposit({ value: 5n * E18 })).wait(); // real native backing for withdraw()
   await (await W.connect(lp).transfer(morpho.target, 5n * E18)).wait();
 
   ex = await deploy(owner, build.art, [await owner.getAddress(), await operator.getAddress(), await treasury.getAddress()]);
   I = ex.interface;
-  await (await ex.setAllowlist([morpho.target, balancer.target, aave.target, pm.target, preliq.target], true, true)).wait();
+  await (await ex.setAllowlist([morpho.target, balancer.target, aave.target, euler.target, pm.target, preliq.target], true, true)).wait();
   await (await ex.setAllowlist([R.target, pm.target, vault.target, W.target], false, true)).wait();
   snap = await H.network.provider.request({ method: "evm_snapshot", params: [] });
 });
@@ -275,6 +284,21 @@ describe("path 2: flash loan + steps", () => {
     assert.equal((await U.approveCalls()) - c0, 6n);
   });
 
+  test("Euler V2 EVK vault (0 bp, onFlashLoan, push-repaid): exact profit, vault balance restored", async () => {
+    const [t0, v0] = [await bal(A, treasury), await bal(A, euler)];
+    await (await ex.connect(operator).executeFlashSteps(FLASH_EULER, euler.target, A.target, X, cycle(), A.target, 1n)).wait();
+    await assertSwept(A, t0, cycleProfit(X));
+    assert.equal(await bal(A, euler), v0);
+  });
+
+  test("push-repaid lenders (Balancer) get no approval at all: USDT approve calls are the router hop's 3 only", async () => {
+    const t0 = await bal(U, treasury);
+    const c0 = await U.approveCalls();
+    await (await ex.connect(operator).executeFlashSteps(FLASH_BALANCER, balancer.target, U.target, X, cycle(U), U.target, 1n)).wait();
+    await assertSwept(U, t0, cycleProfit(X));
+    assert.equal((await U.approveCalls()) - c0, 3n);
+  });
+
   test("profit < minProfit reverts atomically (zero loss); simulation reports the exact profit", async () => {
     const p = cycleProfit(X);
     const op = ex.connect(operator);
@@ -291,7 +315,7 @@ describe("path 2: flash loan + steps", () => {
 
   test("a losing cycle reverts whole (the lender's pull fails first) and every lender keeps every unit", async () => {
     await (await R.setRate(B.target, A.target, 970000000000000000n)).wait();
-    for (const [kind, lender] of [[FLASH_MORPHO, morpho], [FLASH_BALANCER, balancer], [FLASH_AAVE, aave]]) {
+    for (const [kind, lender] of LENDERS()) {
       const [l0, t0] = [await bal(A, lender), await bal(A, treasury)];
       await expectRevert(ex.connect(operator).executeFlashSteps(kind, lender.target, A.target, X, cycle(), A.target, 1n));
       assert.deepEqual([await bal(A, lender), await bal(A, treasury), await bal(A, ex)], [l0, t0, 0n]);
@@ -305,6 +329,7 @@ describe("path 2: flash loan + steps", () => {
     await expectCustomError(at.executeOperation(A.target, 1n, 0n, ex.target, "0x"), I, "InvalidCallback");
     await expectCustomError(at.unlockCallback("0x"), I, "InvalidCallback");
     await expectCustomError(at.onPreLiquidate(1n, "0x"), I, "InvalidCallback");
+    await expectCustomError(at.onFlashLoan("0x"), I, "InvalidCallback");
     await (await morpho.setAttack(4, "0x", fwd.target)).wait();
     const err = await expectCustomError(ex.connect(operator).executeFlashSteps(FLASH_MORPHO, morpho.target, A.target, X, cycle(), A.target, 1n), I, "InvalidCallback");
     assert.equal(err[0], fwd.target);
@@ -312,7 +337,7 @@ describe("path 2: flash loan + steps", () => {
 
   test("double callback and swapped callback data are refused for every lender", async () => {
     const op = ex.connect(operator);
-    for (const [kind, lender] of [[FLASH_MORPHO, morpho], [FLASH_BALANCER, balancer], [FLASH_AAVE, aave]]) {
+    for (const [kind, lender] of LENDERS()) {
       await (await lender.setAttack(1, "0x", Z)).wait();
       await expectCustomError(op.executeFlashSteps(kind, lender.target, A.target, X, cycle(), A.target, 1n), I, "InvalidCallback");
       const forged = ethers.AbiCoder.defaultAbiCoder().encode(["address", "uint256", STEP_T], [A.target, X, cycle().slice(0, 1)]);
@@ -390,5 +415,114 @@ describe("path 4: atomic batch (EVC-style deferred liquidity)", () => {
     await expectCustomError(op.executeBatchSteps(noRepay, A.target, 1n), I, "StepFailed");
     await expectCustomError(op.executeBatchSteps(batchSteps(), A.target, cycleProfit(X) + 1n), I, "InsufficientProfit");
     assert.equal(await vault.debt(ex.target), 0n);
+  });
+});
+
+describe("review hardening (Carbon CHANGES_REQUESTED on PR #486)", () => {
+  const S = 1000n * E18, REPAY = 950n * E18, STASH_B = 5n * E18, STASH_N = E18;
+  const preArgs = async (who = lp) => ethers.AbiCoder.defaultAbiCoder().encode(["address", "uint256", "uint256"], [await addr(who), S, REPAY]);
+  // Each path, with `extra` steps appended at the very end (after the plan has already made its profit).
+  const PATHS = {
+    v4: async (extra, min = 1n) => ex.connect(operator).executeUniV4Unlock(pm.target, encSteps([...v4Steps(), ...extra]), A.target, min),
+    flash: async (extra, min = 1n) => ex.connect(operator).executeFlashSteps(FLASH_MORPHO, morpho.target, A.target, X, [...cycle(), ...extra], A.target, min),
+    preliq: async (extra, min = 1n) => ex.connect(operator).executeMorphoPreLiq(preliq.target, await preArgs(), [swap(B, A), ...extra], A.target, min),
+    batch: async (extra, min = 1n) => ex.connect(operator).executeBatchSteps([...batchSteps(), ...extra], A.target, min),
+  };
+
+  test("#1 a pinned amountIn cannot drain a pre-existing ERC-20 balance on any path (BalanceDecreased)", async () => {
+    await (await B.mint(ex.target, STASH_B)).wait();
+    const drain = { ...swap(B, A), amountIn: STASH_B }; // sells the stash for more "profit" in A
+    for (const [name, run] of Object.entries(PATHS)) {
+      const err = await expectCustomError(run([drain]), I, "BalanceDecreased");
+      assert.deepEqual([err[0], err[1], err[2]], [B.target, STASH_B, 0n], name);
+    }
+    assert.equal(await bal(B, ex), STASH_B);
+  });
+
+  test("#1 a pinned NATIVE amountIn cannot drain pre-existing native coin on any path (BalanceDecreased)", async () => {
+    await (await lp.sendTransaction({ to: ex.target, value: STASH_N })).wait();
+    const drain = step(W.target, NATIVE, W.target, wI.encodeFunctionData("deposit", []), { amountIn: STASH_N });
+    for (const [name, run] of Object.entries(PATHS)) {
+      const err = await expectCustomError(run([drain]), I, "BalanceDecreased");
+      assert.deepEqual([err[0], err[1], err[2]], [ethers.getAddress(NATIVE), STASH_N, 0n], name);
+    }
+    assert.equal(await provider.getBalance(ex.target), STASH_N);
+    for (const run of Object.values(PATHS)) await (await run([])).wait(); // untouched stash: every path still runs
+  });
+
+  test("#2 all 10 approval-granting selectors are refused, including Uniswap V4 ERC-6909 on the PoolManager", async () => {
+    assert.deepEqual(FORBIDDEN_SIGS.map((s) => ethers.id(s).slice(0, 10)), [
+      "0x095ea7b3", "0x39509351", "0xd73dd623", "0xa22cb465", "0x426a8493",
+      "0x558a7297", "0x87517c45", "0x9f5c462a", "0xd505accf", "0x8fcbaf0c",
+    ]);
+    await (await ex.setAllowlist([A.target], false, true)).wait();
+    for (const sig of FORBIDDEN_SIGS) {
+      const frag = ethers.FunctionFragment.from(`function ${sig}`);
+      const cd = new ethers.Interface([frag]).encodeFunctionData(frag, frag.inputs.map((p) => (p.type === "address" ? lp.address ?? Z : p.type === "bool" ? true : p.type === "bytes32" ? ethers.ZeroHash : 1n)));
+      for (const target of [A.target, pm.target]) {
+        const err = await expectCustomError(PATHS.batch([step(target, Z, Z, cd)]), I, "ForbiddenSelector");
+        assert.equal(err[0], 5n, sig); // the appended step sits after the 5 batch steps
+      }
+    }
+  });
+
+  test("#2 / #7 BadPatch for patchOffset 1, 3, beyond the calldata, and MaxUint256 (no Panic 0x11)", async () => {
+    for (const off of [1n, 3n, 101n, 2n ** 255n, MAX]) { // 132-byte swap calldata: 100 is the last valid offset
+      const bad = [{ ...swap(A, B), patchOffset: off }, swap(B, A)];
+      const err = await expectCustomError(ex.connect(operator).executeFlashSteps(FLASH_MORPHO, morpho.target, A.target, X, bad, A.target, 1n), I, "BadPatch");
+      assert.equal(err[0], 0n);
+    }
+    const short = step(R.target, Z, Z, "0x12345678", { patchOffset: 4n }); // calldata shorter than 36 bytes
+    await expectCustomError(PATHS.batch([short]), I, "BadPatch");
+  });
+
+  test("#3 Euler EVK flash: double / relayed / data-swapped onFlashLoan refused; a skipped callback reverts whole", async () => {
+    const op = ex.connect(operator);
+    const run = () => op.executeFlashSteps(FLASH_EULER, euler.target, A.target, X, cycle(), A.target, 1n);
+    await (await euler.setAttack(1, "0x", Z)).wait();
+    await expectCustomError(run(), I, "InvalidCallback");
+    await (await euler.setAttack(4, "0x", fwd.target)).wait();
+    assert.equal((await expectCustomError(run(), I, "InvalidCallback"))[0], fwd.target);
+    await (await euler.setAttack(2, "0x1234", Z)).wait();
+    await expectCustomError(run(), I, "InvalidCallback");
+    await (await euler.setAttack(3, "0x", Z)).wait(); // the vault's own repayment check fires before CallbackMissing
+    assert.match(await expectRevert(run()), /E_FlashLoanNotRepaid/);
+  });
+
+  test("#4 emergencyWithdraw locks the phase: a re-entrant treasury cannot start a trade or a callback", async () => {
+    await (await ex.setOperator(fwd.target)).wait();
+    await (await ex.setTreasury(fwd.target)).wait();
+    await (await lp.sendTransaction({ to: ex.target, value: STASH_N })).wait();
+    await (await fwd.setReenter(ex.target, I.encodeFunctionData("executeBatchSteps", [batchSteps(), A.target, 1n]))).wait();
+    await (await ex.emergencyWithdraw(NATIVE, 0)).wait();
+    assert.equal(I.parseError(await fwd.lastRevert()).name, "Reentrancy");
+    await (await lp.sendTransaction({ to: ex.target, value: STASH_N })).wait();
+    await (await fwd.setReenter(ex.target, I.encodeFunctionData("unlockCallback", [encSteps([])]))).wait();
+    await (await ex.emergencyWithdraw(NATIVE, 0)).wait();
+    assert.equal(I.parseError(await fwd.lastRevert()).name, "InvalidCallback");
+    assert.equal(await provider.getBalance(fwd.target), 2n * STASH_N);
+  });
+
+  test("#5 provider = address(0) is refused (ProviderNotAllowed) on paths 1-3", async () => {
+    const op = ex.connect(operator);
+    await expectCustomError(op.executeUniV4Unlock(Z, encSteps(v4Steps()), A.target, 1n), I, "ProviderNotAllowed");
+    await expectCustomError(op.executeFlashSteps(FLASH_MORPHO, Z, A.target, X, cycle(), A.target, 1n), I, "ProviderNotAllowed");
+    await expectCustomError(op.executeMorphoPreLiq(Z, await preArgs(), [swap(B, A)], A.target, 1n), I, "ProviderNotAllowed");
+  });
+
+  test("#6 code-less accounts cannot be allowlisted, and a target whose code vanished is refused", async () => {
+    const eoa = await attacker.getAddress();
+    assert.equal((await expectCustomError(ex.setAllowlist([eoa], false, true), I, "NoCode"))[0], eoa);
+    await expectCustomError(ex.setAllowlist([eoa], true, true), I, "NoCode");
+    await (await ex.setAllowlist([eoa], false, false)).wait(); // revoking needs no code
+    await H.network.provider.request({ method: "hardhat_setCode", params: [R.target, "0x"] });
+    assert.equal((await expectCustomError(PATHS.batch([]), I, "TargetNotAllowed"))[0], R.target);
+  });
+
+  test("#7 push-repaid kinds (Balancer, Euler) never approve the lender; pull-repaid kinds reset to 0", async () => {
+    for (const [kind, lender] of LENDERS()) {
+      await (await ex.connect(operator).executeFlashSteps(kind, lender.target, A.target, X, cycle(), A.target, 1n)).wait();
+    }
+    await assertNoAllowances();
   });
 });

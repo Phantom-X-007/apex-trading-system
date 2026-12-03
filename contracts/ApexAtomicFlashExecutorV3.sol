@@ -5,18 +5,21 @@ pragma solidity ^0.8.24;
  * @title ApexAtomicFlashExecutorV3
  * @notice Additive zero-principal atomic executor. It does not replace or modify the sealed v2 ApexAtomicFlashExecutor.
  *   Path 1 executeUniV4Unlock   Uniswap V4 PoolManager.unlock -> unlockCallback -> steps (take / swap / sync / settle)
- *   Path 2 executeFlashSteps    Morpho (0 bp) / Balancer vault (0 bp) / Aave V3 flash loan -> steps -> repay lender
+ *   Path 2 executeFlashSteps    Morpho (0 bp) / Balancer vault (0 bp) / Aave V3 / Euler V2 EVK vault (0 bp) flash loan
  *   Path 3 executeMorphoPreLiq  Morpho PreLiquidation.preLiquidate -> onPreLiquidate -> unwind steps -> repay
- *   Path 4 executeBatchSteps    plain atomic batch (Euler V2 EVC.batch, Fluid vault, Sky / Curve / PSM chains)
+ *   Path 4 executeBatchSteps    plain atomic batch of direct, callback-free calls (Sky PSM / Curve / Fluid direct)
+ * NEVER allowlist an arbitrary-call forwarder (Euler EVC, Multicall, a generic router "execute"): it would let a step
+ *   reach any contract with any selector and bypass allowedTargets and the forbidden-selector list.
  * Roles: owner (cold) governs allowlists, operator, treasury, unpause, emergencyWithdraw; operator (hot) may only
  *   execute and pause; treasury (cold) receives every profit in the transaction that made it (nothing rests here).
  * Invariants (any failure reverts the whole transaction, so no principal can be lost):
  *   I1 profitToken balance after >= before + minProfit, minProfit > 0; the whole gain is swept to treasury
- *   I2 step targets and callback providers are owner-allowlisted; no delegatecall
- *   I3 a callback is accepted only from the provider this call invoked, in the phase it expects, with byte-identical
+ *   I2 NATIVE and every other token the plan names (loan token, step tokenIn / tokenOut) ends >= its start balance
+ *   I3 step targets and callback providers are owner-allowlisted contracts with code; no delegatecall
+ *   I4 a callback is accepted only from the provider this call invoked, in the phase it expects, with byte-identical
  *      data (keccak256), at most once; every entry point refuses while a phase is active
- *   I4 every ERC-20 approval granted is reset to zero before the transaction ends (USDT-safe 0 -> amount -> 0);
- *      raw approve / increaseAllowance calldata inside a step is refused
+ *   I5 every ERC-20 approval granted is reset to zero before the transaction ends (USDT-safe 0 -> amount -> 0);
+ *      approval-granting calldata (ERC-20 / ERC-721 / ERC-6909 / Permit2 / permit / EVC operator) is refused
  * Live amounts: a step's output (tokenOut balance delta) is the next step's amount; patchOffset != 0 writes it into
  *   callData at that byte offset so routers consume the exact live output of the previous hop. tokenIn NATIVE sends
  *   it as msg.value (WETH / WHYPE deposit); tokenOut NATIVE measures the native balance (withdraw).
@@ -36,6 +39,9 @@ interface IBalancerVaultV3 {
 interface IAaveFlashV3 {
     function flashLoanSimple(address receiver, address asset, uint256 amount, bytes calldata params, uint16 ref) external;
 }
+interface IEulerVaultV3 {
+    function flashLoan(uint256 amount, bytes calldata data) external;
+}
 interface IPoolManagerV4 {
     function unlock(bytes calldata data) external returns (bytes memory);
 }
@@ -48,10 +54,11 @@ contract ApexAtomicFlashExecutorV3 {
     uint8 public constant FLASH_MORPHO = 0;
     uint8 public constant FLASH_BALANCER = 1;
     uint8 public constant FLASH_AAVE = 2;
+    uint8 public constant FLASH_EULER = 3; // Euler V2 EVK vault: flashLoan(amount, data) -> onFlashLoan(data), push repay
     uint8 public constant MODE_CALL = 0; // approve the step amount of tokenIn to target, call, reset approval to 0
     uint8 public constant MODE_PAY = 1; // transfer the step amount of tokenIn to target, then call (V4 settle)
     // callback phase: NONE idle; MORPHO..PRELIQ armed for one callback; BATCH accepts none; BUSY inside it; DONE ran
-    enum Phase { NONE, MORPHO, BALANCER, AAVE, V4, PRELIQ, BATCH, BUSY, DONE }
+    enum Phase { NONE, MORPHO, BALANCER, AAVE, EULER, V4, PRELIQ, BATCH, BUSY, DONE }
 
     struct Step {
         address target; // owner-allowlisted contract
@@ -70,6 +77,7 @@ contract ApexAtomicFlashExecutorV3 {
     error ZeroMinProfit();
     error ProviderNotAllowed(address provider);
     error TargetNotAllowed(address target);
+    error NoCode(address account);
     error InvalidCallback(address caller);
     error CallbackMissing();
     error UnknownFlashKind(uint8 kind);
@@ -149,6 +157,7 @@ contract ApexAtomicFlashExecutorV3 {
         for (uint256 i = 0; i < accounts.length; i++) {
             address a = accounts[i];
             if (a == address(0) || a == address(this)) revert ZeroAddress();
+            if (allowed && a.code.length == 0) revert NoCode(a); // an EOA / undeployed target would "succeed" silently
             if (provider) allowedFlashProviders[a] = allowed;
             else allowedTargets[a] = allowed;
             emit AllowlistUpdated(a, provider, allowed);
@@ -170,16 +179,20 @@ contract ApexAtomicFlashExecutorV3 {
     function emergencyWithdraw(address token, uint256 amount) external onlyOwner {
         if (_activePhase != Phase.NONE) revert Reentrancy();
         uint256 amt = amount == 0 ? _bal(token) : amount;
+        _activePhase = Phase.BUSY; // a re-entrant treasury / token cannot start a trade or a callback meanwhile
         _send(token, treasury, amt);
+        _activePhase = Phase.NONE;
         emit EmergencyWithdrawn(token, amt, treasury);
     }
 
     // ----- Path 1: Uniswap V4 PoolManager.unlock; unlockData = abi.encode(Step[]) -----------------------------------------
     function executeUniV4Unlock(address poolManager, bytes calldata unlockData, address profitToken, uint256 minProfit) external onlyExecutor {
-        _begin(minProfit, poolManager);
+        _beginProvider(minProfit, poolManager);
+        (address[] memory toks, uint256[] memory bals) = _snapshot(abi.decode(unlockData, (Step[])), address(0));
         uint256 before = _bal(profitToken);
         _arm(Phase.V4, poolManager, keccak256(unlockData));
         IPoolManagerV4(poolManager).unlock(unlockData);
+        _checkNoLoss(toks, bals, profitToken);
         _settle("UNIV4_UNLOCK", profitToken, before, minProfit);
     }
 
@@ -190,13 +203,14 @@ contract ApexAtomicFlashExecutorV3 {
         return "";
     }
 
-    // ----- Path 2: Morpho / Balancer / Aave V3 flash loan ----------------------------------------------------------------
+    // ----- Path 2: Morpho / Balancer / Aave V3 / Euler V2 EVK flash loan -------------------------------------------------
     function executeFlashSteps(
         uint8 flashKind, address provider, address loanToken, uint256 amount, Step[] calldata steps, address profitToken, uint256 minProfit
     ) external onlyExecutor {
-        _begin(minProfit, provider);
+        _beginProvider(minProfit, provider);
         if (amount == 0 || loanToken == address(0) || loanToken == NATIVE) revert BadAmount();
-        (uint256 before, uint256 loanBefore) = (_bal(profitToken), _bal(loanToken));
+        (address[] memory toks, uint256[] memory bals) = _snapshot(steps, loanToken);
+        uint256 before = _bal(profitToken);
         bytes memory data = abi.encode(loanToken, amount, steps);
         if (flashKind == FLASH_MORPHO) {
             _arm(Phase.MORPHO, provider, keccak256(data));
@@ -209,12 +223,24 @@ contract ApexAtomicFlashExecutorV3 {
         } else if (flashKind == FLASH_AAVE) {
             _arm(Phase.AAVE, provider, keccak256(data));
             IAaveFlashV3(provider).flashLoanSimple(address(this), loanToken, amount, data, 0);
+        } else if (flashKind == FLASH_EULER) {
+            _arm(Phase.EULER, provider, keccak256(data));
+            IEulerVaultV3(provider).flashLoan(amount, data);
         } else {
             revert UnknownFlashKind(flashKind);
         }
-        _approve(loanToken, provider, 0);
-        _noLoss(loanToken, loanBefore);
+        if (flashKind == FLASH_MORPHO || flashKind == FLASH_AAVE) _approve(loanToken, provider, 0); // pull-repaid kinds
+        _checkNoLoss(toks, bals, profitToken);
         _settle("FLASH_STEPS", profitToken, before, minProfit);
+    }
+
+    /// Euler V2 EVK: the vault lends its own asset; the loan token and amount are bound by the data hash, and the
+    /// vault itself refuses to return unless its balance is restored, so it is repaid by transfer.
+    function onFlashLoan(bytes calldata data) external {
+        (address token, uint256 amount, Step[] memory steps) = _enterFlash(Phase.EULER, data);
+        _runSteps(steps, amount);
+        _send(token, msg.sender, amount);
+        _activePhase = Phase.DONE;
     }
 
     function onMorphoFlashLoan(uint256 assets, bytes calldata data) external {
@@ -248,16 +274,16 @@ contract ApexAtomicFlashExecutorV3 {
     function executeMorphoPreLiq(
         address preLiqContract, bytes calldata preLiqCalldata, Step[] calldata unwindSteps, address loanToken, uint256 minProfit
     ) external onlyExecutor {
-        _begin(minProfit, preLiqContract);
+        _beginProvider(minProfit, preLiqContract);
         if (unwindSteps.length == 0) revert BadAmount();
         (address borrower, uint256 seized, uint256 shares) = abi.decode(preLiqCalldata, (address, uint256, uint256));
-        address collateral = unwindSteps[0].tokenIn; // the seized collateral is the first unwind step's input
-        (uint256 before, uint256 colBefore) = (_bal(loanToken), _bal(collateral));
-        bytes memory data = abi.encode(loanToken, colBefore, unwindSteps);
+        (address[] memory toks, uint256[] memory bals) = _snapshot(unwindSteps, loanToken); // collateral = steps[0].tokenIn
+        uint256 before = _bal(loanToken);
+        bytes memory data = abi.encode(loanToken, _bal(unwindSteps[0].tokenIn), unwindSteps);
         _arm(Phase.PRELIQ, preLiqContract, keccak256(data));
         IMorphoPreLiquidation(preLiqContract).preLiquidate(borrower, seized, shares, data);
         _approve(loanToken, preLiqContract, 0);
-        _noLoss(collateral, colBefore);
+        _checkNoLoss(toks, bals, loanToken);
         _settle("MORPHO_PRELIQ", loanToken, before, minProfit);
     }
 
@@ -271,12 +297,14 @@ contract ApexAtomicFlashExecutorV3 {
         _activePhase = Phase.DONE;
     }
 
-    // ----- Path 4: plain atomic batch (no callbacks accepted) ------------------------------------------------------------
+    // ----- Path 4: plain atomic batch of direct calls (no callbacks accepted; never via an arbitrary forwarder) ---------
     function executeBatchSteps(Step[] calldata steps, address profitToken, uint256 minProfit) external onlyExecutor {
-        _begin(minProfit, address(0));
+        _begin(minProfit);
         _activePhase = Phase.BATCH;
+        (address[] memory toks, uint256[] memory bals) = _snapshot(steps, address(0));
         uint256 before = _bal(profitToken);
         _runSteps(steps, 0);
+        _checkNoLoss(toks, bals, profitToken);
         _settle("BATCH_STEPS", profitToken, before, minProfit);
     }
 
@@ -284,14 +312,14 @@ contract ApexAtomicFlashExecutorV3 {
     function _runSteps(Step[] memory steps, uint256 amt) internal {
         for (uint256 i = 0; i < steps.length; i++) {
             Step memory s = steps[i];
-            if (!allowedTargets[s.target]) revert TargetNotAllowed(s.target);
+            if (!allowedTargets[s.target] || s.target.code.length == 0) revert TargetNotAllowed(s.target);
             if (s.mode > MODE_PAY) revert StepFailed(i);
             bytes memory cd = s.callData;
-            if (cd.length >= 4 && (bytes4(cd) == IERC20V3.approve.selector || bytes4(cd) == 0x39509351)) revert ForbiddenSelector(i);
+            if (cd.length >= 4 && _isForbiddenSelector(bytes4(cd))) revert ForbiddenSelector(i);
             uint256 use = s.amountIn != 0 ? s.amountIn : amt;
             uint256 off = s.patchOffset;
             if (off != 0) {
-                if (off < 4 || off + 32 > cd.length || use == 0) revert BadPatch(i);
+                if (off < 4 || cd.length < 36 || off > cd.length - 32 || use == 0) revert BadPatch(i);
                 assembly ("memory-safe") {
                     mstore(add(add(cd, 32), off), use)
                 }
@@ -326,11 +354,54 @@ contract ApexAtomicFlashExecutorV3 {
         emit ProfitSwept(path, token, profit, to);
     }
 
-    function _begin(uint256 minProfit, address provider) internal view {
+    /// Calldata that would leave a standing approval / operator grant behind the trade.
+    function _isForbiddenSelector(bytes4 sel) internal pure returns (bool) {
+        return sel == 0x095ea7b3 // approve(address,uint256)
+            || sel == 0x39509351 // increaseAllowance(address,uint256)
+            || sel == 0xd73dd623 // increaseApproval(address,uint256)
+            || sel == 0xa22cb465 // setApprovalForAll(address,bool)
+            || sel == 0x426a8493 // ERC-6909 approve(address,uint256,uint256) (Uniswap V4 PoolManager)
+            || sel == 0x558a7297 // ERC-6909 setOperator(address,bool) (Uniswap V4 PoolManager)
+            || sel == 0x87517c45 // Permit2 approve(address,address,uint160,uint48)
+            || sel == 0x9f5c462a // EVC setAccountOperator(address,address,bool)
+            || sel == 0xd505accf // EIP-2612 permit(address,address,uint256,uint256,uint8,bytes32,bytes32)
+            || sel == 0x8fcbaf0c; // DAI permit(address,address,uint256,uint256,bool,uint8,bytes32,bytes32)
+    }
+
+    /// NATIVE plus every distinct non-zero `extra`, tokenIn and tokenOut, with their balances before execution.
+    function _snapshot(Step[] memory steps, address extra) internal view returns (address[] memory toks, uint256[] memory bals) {
+        toks = new address[](2 + 2 * steps.length);
+        uint256 n = _push(toks, _push(toks, 0, NATIVE), extra);
+        for (uint256 i = 0; i < steps.length; i++) n = _push(toks, _push(toks, n, steps[i].tokenIn), steps[i].tokenOut);
+        bals = new uint256[](toks.length);
+        for (uint256 i = 0; i < n; i++) bals[i] = _bal(toks[i]);
+    }
+
+    function _push(address[] memory toks, uint256 n, address t) internal pure returns (uint256) {
+        if (t == address(0)) return n;
+        for (uint256 i = 0; i < n; i++) if (toks[i] == t) return n;
+        toks[n] = t;
+        return n + 1;
+    }
+
+    /// Every snapshotted token except the profit token (checked by _settle) must end >= its start balance.
+    function _checkNoLoss(address[] memory toks, uint256[] memory bals, address profitToken) internal view {
+        for (uint256 i = 0; i < toks.length; i++) {
+            if (toks[i] == address(0) || toks[i] == profitToken) continue;
+            uint256 balAfter = _bal(toks[i]);
+            if (balAfter < bals[i]) revert BalanceDecreased(toks[i], bals[i], balAfter);
+        }
+    }
+
+    function _begin(uint256 minProfit) internal view {
         if (paused) revert IsPaused();
         if (_activePhase != Phase.NONE) revert Reentrancy();
         if (minProfit == 0) revert ZeroMinProfit();
-        if (provider != address(0) && !allowedFlashProviders[provider]) revert ProviderNotAllowed(provider);
+    }
+
+    function _beginProvider(uint256 minProfit, address provider) internal view {
+        _begin(minProfit);
+        if (!allowedFlashProviders[provider]) revert ProviderNotAllowed(provider);
     }
 
     function _arm(Phase phase, address target, bytes32 dataHash) internal {
@@ -347,11 +418,6 @@ contract ApexAtomicFlashExecutorV3 {
     function _enterFlash(Phase phase, bytes calldata data) internal returns (address, uint256, Step[] memory) {
         _enter(phase, data);
         return abi.decode(data, (address, uint256, Step[]));
-    }
-
-    function _noLoss(address token, uint256 balBefore) internal view {
-        uint256 balAfter = _bal(token);
-        if (balAfter < balBefore) revert BalanceDecreased(token, balBefore, balAfter);
     }
 
     function _bal(address token) internal view returns (uint256) {

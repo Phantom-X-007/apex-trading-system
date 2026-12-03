@@ -132,6 +132,21 @@ contract V3Forwarder {
         (bool ok, bytes memory r) = to.call(cd);
         if (!ok) assembly { revert(add(r, 32), mload(r)) }
     }
+
+    // Re-entrant treasury model: on receiving native coin, try a call (e.g. back into the executor) and record why
+    // it was refused.
+    address public reenterTarget;
+    bytes public reenterData;
+
+    function setReenter(address to, bytes calldata cd) external {
+        (reenterTarget, reenterData) = (to, cd);
+    }
+
+    receive() external payable {
+        if (reenterTarget == address(0)) return;
+        (bool ok, bytes memory r) = reenterTarget.call(reenterData);
+        lastRevert = ok ? bytes("") : r;
+    }
 }
 
 /// Attack switches shared by every callback-issuing mock:
@@ -152,7 +167,7 @@ abstract contract V3Attackable {
     function _cb(address to, bytes memory cd) internal {
         if (attack == 3) return;
         if (attack == 4) {
-            V3Forwarder(forwarder).forward(to, cd);
+            V3Forwarder(payable(forwarder)).forward(to, cd);
             return;
         }
         _call(to, cd);
@@ -260,7 +275,25 @@ contract V3PreLiquidation is V3Attackable {
     }
 }
 
-/// Euler V2 EVC-style deferred-liquidity vault: borrow now, repay in the same batch, checkpoint fails on open debt.
+/// Euler V2 EVK vault flash loan model (EVault.flashLoan): lends its own asset, calls onFlashLoan(data) on the
+/// caller, then requires its asset balance to be restored (push repayment, no approval).
+contract V3EulerVault is V3Attackable {
+    address public asset;
+
+    constructor(address a) {
+        asset = a;
+    }
+
+    function flashLoan(uint256 amount, bytes calldata data) external {
+        uint256 orig = SafeM.bal(asset);
+        SafeM.transfer(asset, msg.sender, amount);
+        _cb(msg.sender, abi.encodeWithSignature("onFlashLoan(bytes)", _data(data)));
+        require(SafeM.bal(asset) >= orig, "E_FlashLoanNotRepaid");
+    }
+}
+
+/// Generic same-batch credit line (test model for a direct, callback-free chain): borrow now, repay in the same
+/// batch, and the closing check fails on open debt. Not a model of Euler's EVC, which must never be allowlisted.
 contract V3DeferredVault {
     address public asset;
     mapping(address => uint256) public debt;
