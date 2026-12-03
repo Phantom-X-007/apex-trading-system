@@ -642,11 +642,13 @@ describe("runner: args, env, atomic IO", () => {
   test("loadConfig defaults and validation", () => {
     const c = RUN.loadConfig({});
     assert.deepEqual(c.chains.map((x) => x.chainId), [...RUN.DEFAULT_CHAINS]);
-    assert.deepEqual([...RUN.DEFAULT_CHAINS], [999, 43114, 196, 14, 9745]);
+    // Wave 58: Ethereum L1, Base and Arbitrum are supported live RPC chains alongside the pure-PGA five
+    assert.deepEqual([...RUN.DEFAULT_CHAINS], [999, 43114, 196, 14, 9745, 1, 8453, 42161]);
     assert.deepEqual(c.tiersUsdMicros, [1_000_000n, 5_000_000n, 25_000_000n, 100_000_000n, 500_000_000n]);
     assert.deepEqual(c.percentiles, PCT);
     assert.equal(RUN.loadConfig({ PGA_NATIVE_USD_MICROS_999: "25000000" }).chains[0].nativePriceUsdMicros, 25_000_000n);
-    for (const env of [{ PGA_CHAINS: "1" }, { PGA_CHAINS: "999,999" }, { PGA_TIERS_USD: "1.0000001" }, { PGA_TIERS_USD: "x" }, { PGA_COMPETITORS_999: "65" }, { PGA_MAX_GAS_GWEI_999: "abc" }, { PGA_NATIVE_USD_MICROS_999: "abc" }, { PGA_POLL_MS: "5" }]) {
+    assert.equal(RUN.loadConfig({ PGA_CHAINS: "1,8453,42161" }).chains.length, 3);
+    for (const env of [{ PGA_CHAINS: "2" }, { PGA_CHAINS: "999,999" }, { PGA_TIERS_USD: "1.0000001" }, { PGA_TIERS_USD: "x" }, { PGA_COMPETITORS_999: "65" }, { PGA_MAX_GAS_GWEI_999: "abc" }, { PGA_NATIVE_USD_MICROS_999: "abc" }, { PGA_POLL_MS: "5" }]) {
       assert.throws(() => RUN.loadConfig(env), RUN.ConfigError, JSON.stringify(env));
     }
   });
@@ -696,17 +698,17 @@ describe("runner: --sample end to end", () => {
     const code = await RUN.main(["--sample", "--out-dir", dir], { PGA_HALT_FILES: path.join(dir, "NO_HALT"), ...env }, { stdout: (s) => out.push(s), stderr: (s) => err.push(s) });
     return { code, out, err };
   };
-  test("exits 0, seals a verifiable deterministic advisory covering all five chains and all four decision kinds", async () => {
+  test("exits 0, seals a verifiable deterministic advisory covering all eight chains and all four decision kinds", async () => {
     const d1 = tmp("s1");
     const d2 = tmp("s2");
     const a = await run(d1);
     assert.equal(a.code, 0, a.err.join("\n"));
-    assert.match(a.out[0], /5\/5 chains advised/);
+    assert.match(a.out[0], /8\/8 chains advised/);
     const adv = JSON.parse(fs.readFileSync(path.join(d1, "fee_advisory.sample.json"), "utf8"));
     assert.equal(RUN.verifyAdvisory(adv), true);
     assert.equal(adv.mode, "sample");
     assert.equal(adv.halted, false);
-    assert.deepEqual(Object.keys(adv.chains).sort(), ["14", "196", "43114", "9745", "999"]);
+    assert.deepEqual(Object.keys(adv.chains).sort(), ["1", "14", "196", "42161", "43114", "8453", "9745", "999"]);
     const kinds = new Set(Object.values(adv.chains).flatMap((c) => c.tiers.map((t) => t.decision)));
     assert.deepEqual([...kinds].sort(), ["BACKOFF_GAS_WAR", "BID", "REJECT_GAS_CAP", "REJECT_NEGATIVE_EV"]);
     const hl = adv.chains["999"];
@@ -733,7 +735,7 @@ describe("runner: --sample end to end", () => {
     delete base.PGA_LIVE_ARMED;
     const r = spawnSync(node, [script, "--sample", "--out-dir", d], { env: base, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /5\/5 chains advised/);
+    assert.match(r.stdout, /8\/8 chains advised/);
     assert.equal(spawnSync(node, [script, "--help"], { env: base, encoding: "utf8" }).status, 0);
     assert.equal(spawnSync(node, [script, "--nope"], { env: base, encoding: "utf8" }).status, 2);
     const armed = spawnSync(node, [script, "--sample", "--out-dir", path.join(d, "armed")], { env: { ...base, PGA_LIVE_ARMED: "1" }, encoding: "utf8" });
