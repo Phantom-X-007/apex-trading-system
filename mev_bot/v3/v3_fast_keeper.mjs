@@ -108,7 +108,7 @@ export function loadV3Config(env = process.env) {
     gasRefreshMs: num("APEX_V3_GAS_REFRESH_MS", 5_000, { min: 1_000, max: 300_000 }),
     gasMaxAgeMs: num("APEX_V3_GAS_MAX_AGE_MS", 30_000, { min: 2_000, max: 600_000 }),
     gasFloorWei: floorRaw ? BigInt(floorRaw) : DEFAULT_GAS_FLOOR_WEI,
-    // unset keeps the sealed APEX_MIN_PROFIT_USD (0.5); an explicit value is an owner risk-limit decision
+    // unset keeps the sealed APEX_MIN_PROFIT_USD (default 0.08); an explicit value is an owner risk-limit decision
     minProfitUsd: env.APEX_V3_MIN_PROFIT_USD ? num("APEX_V3_MIN_PROFIT_USD", 0.5, { min: 0.01, max: 1_000_000 }) : null,
     extraTokens: parseExtraList(env.APEX_V3_EXTRA_TOKENS, "APEX_V3_EXTRA_TOKENS", (t, i, all) => !extraTokenProblem(t, TOKENS, all.slice(0, i))),
     extraPools: parseExtraList(env.APEX_V3_EXTRA_POOLS, "APEX_V3_EXTRA_POOLS", (p) =>

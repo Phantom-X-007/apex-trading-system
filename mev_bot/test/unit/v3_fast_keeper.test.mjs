@@ -1106,7 +1106,9 @@ describe("W58 [P1] cross-stage priority, parallel liquidation planning, Aave v3.
     assert.equal(ev.liquidationOpportunity.fullClose, true);
     assert.equal(rig.peak, 4, "bounded parallel planning (APEX_V3_PLAN_CONCURRENCY=4)");
     assert.equal(rig.planned.filter((l) => l.startsWith("FULL@")).length, 5);
-    assert.deepEqual([...new Set(rig.planFloors)], [0.5], "planning (bids, executability) runs at the base floor, never the arb floor");
+    const baseFloor = loadConfig(benchEnv()).minProfitUsd;     // the sealed APEX_MIN_PROFIT_USD default
+    assert.ok(baseFloor < arbNet);
+    assert.deepEqual([...new Set(rig.planFloors)], [baseFloor], "planning (bids, executability) runs at the base floor, never the arb floor");
   });
 
   test("a liquidation below the arb's net does not send; the arb is sent afterwards at the base floor", async () => {
@@ -1116,7 +1118,9 @@ describe("W58 [P1] cross-stage priority, parallel liquidation planning, Aave v3.
     assert.ok(arbNet > 4,`precondition: the arb nets more than every liquidation ($${arbNet})`);
     assert.deepEqual(rig.sends.map((x) => x.kind), ["liq", "arb"]);
     assert.equal(rig.sends[0].floor, arbNet);
-    assert.equal(rig.sends[1].floor, 0.5, "the raised floor never leaks into the arb's own send");
+    const baseFloor = loadConfig(benchEnv()).minProfitUsd;     // the sealed APEX_MIN_PROFIT_USD default
+    assert.ok(baseFloor < arbNet);
+    assert.equal(rig.sends[1].floor, baseFloor, "the raised floor never leaks into the arb's own send");
     assert.equal(ev.executionResult.status, "EXECUTED_PROFIT_CAPTURED");
   });
 });
