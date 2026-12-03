@@ -1,6 +1,24 @@
 # APEX Wave 19-A — Standalone Solana Jito Atomic Scanner (`sol_jito_bot/`)
 
-Pure Lane A, zero-external-dependency Node 22 ESM dry-run scanner & atomic v0 bundle planner for Solana zero-capital flash-loan liquidations and Sanctum LST / CLMM arbitrage.
+Zero-external-dependency Node 22 ESM scanner & atomic v0 bundle planner for Solana zero-capital flash-loan liquidations and Sanctum LST / CLMM arbitrage. Since Wave 58 PR-B9 the folder is **Lane B** and can execute live when the owner arms it (`SOL_JITO_LIVE_ARMED=1`); it ships disarmed and behaves exactly as the scanner below until then.
+
+## Wave 58 PR-B9 — armed live execution (Lane B, disarmed by default)
+
+| Module | Role |
+| --- | --- |
+| `sol_live_tx_signer.mjs` | Pure Ed25519 signer + v0 `VersionedTransaction` builder: base58 / compact-u16 codecs, keypair loading (`APEX_SOL_PRIVATE_KEY` or `APEX_SOL_KEYPAIR_FILE`: 64-byte JSON array, base58 64-byte secret, or 32-byte seed; public key derived through `node:crypto` PKCS#8 and checked), PDA / ATA derivation, ComputeBudget / System / Jito tip / Kamino KLend flash borrow-repay / MarginFi flashloan builders, Jupiter-shape swap instructions, canonical key order, lookup-table compression (tip accounts stay static), atomic-envelope validation and the Hard Line 5 Drift guard, all **before** `crypto.sign`. `txSignature = base58(signature)` is known before sending. |
+| `jito_bundle_broadcaster.mjs` | Live https Solana RPC (no `sendTransaction`), multi-region Jito Block Engine client (`getTipAccounts`, `sendBundle` with `{ encoding: "base64" }`, `getBundleStatuses`), the exclusive signer lock `state/paper/.signer_lock_sol_<pubkey>.lock` (hard link + `.reap`), fail-closed `GLOBAL_HALT` / `HALT` probes, SOL gas telemetry, the durable pre-send journal and the shared live pipeline (`createLiveBundleExecutor`). |
+| `sol_live_executor.mjs` | Armed runtime for this bot: preflight, candidate resolution (upstream `execution` blocks or the Jupiter v6 LST round trip inside a KLend WSOL flash loan), Jupiter `/swap-instructions` client, lookup-table fetch, flash-arb net-balance guard, and the status block. |
+
+**Arming.** `SOL_JITO_LIVE_ARMED` unset or `"0"`: scanner only, no key read, no lock, nothing signed or sent (`broadcastsAttempted: 0`). `"1"`: armed. Any other value exits 2 before any I/O; so do `--sample` and `--emit-shadow-telemetry` when armed (offline modes never skip the live preflight).
+
+**Armed preflight (exit 2 on any refusal, every problem listed, no key material printed).** Explicit https RPC (`SOL_RPC_PRIMARY_URL` / `SOL_RPC_FALLBACK_URL` / `SOL_RPC_URLS`) and Jito Block Engine (`SOL_JITO_BLOCK_ENGINE_REGIONS`, `SOL_JITO_BLOCK_ENGINE_URLS` or `JITO_BLOCK_ENGINE_URL`); a valid Ed25519 key; the signer lock; no `GLOBAL_HALT` / `HALT` (any `stat` error other than `ENOENT` counts as present); mainnet genesis hash; a fresh SOL balance at or above `SOL_JITO_MIN_SOL_BALANCE_LAMPORTS` (default 0.5 SOL, the fleet supervisor's floor); a fresh blockhash with block-height margin; at least one Block Engine tip account that is also a public mainnet tip account.
+
+**Per candidate.** Fresh blockhash (`lastValidBlockHeight` margin) -> journal lookup first (an intent never has two landable attempts; LANDED is final) -> gas >= floor + spend -> build + Drift guard + atomic envelope `[CU limit, CU price, setup, flash borrow, swaps / liquidation, flash repay, Jito tip]` + sign -> `simulateTransaction` (`sigVerify: true`, `replaceRecentBlockhash: false`, `err === null`, `unitsConsumed` within the limit) -> net-balance guard on the simulated post-state (delta SOL + delta WSOL - fee >= `SOL_JITO_MIN_PROFIT_LAMPORTS`) -> durable `SIGNED_PRE_SEND` journal entry (fsync + rename) -> `sendBundle` -> reconciliation by `getSignatureStatuses` / `getBundleStatuses`, `EXPIRED` only once the finalized block height passes `lastValidBlockHeight`. There is no resend path. A bundle that does not land costs 0 lamports (tip inside the transaction).
+
+**Candidates.** The scan's executable candidates come from injected inputs or, armed, from `SOL_JITO_OPPORTUNITY_FILE` (`apex.sol_jito_bot.opportunities.v1`: `{ schema, asOfMs, obligations, lstOpportunities }`, stale after `SOL_JITO_OPPORTUNITY_MAX_AGE_MS`, default 2 s). A candidate is executed only when its accounts are resolved: an upstream `execution` block from a verified encoder, or (LST / CLMM arbs) `SOL_JITO_JUPITER_API_URL` plus all four `SOL_JITO_KLEND_*` WSOL reserve accounts. Otherwise it is skipped with `EXECUTION_UNRESOLVED`; accounts are never guessed.
+
+**Status.** Armed `keeper_status.json` carries `mode: "LIVE_ARMED_ATOMIC"`, `liveArmed`, `broadcastsAttempted`, a `live` block (journal counts, refusals, last cycle) and, at the top level for `deploy/fleet_supervisor.mjs`, `gas_balance_base_units` (exact lamports string) and `gasObservedAtMs`, present only while the balance read is at most 30 s old.
 
 ## Core Architecture
 
@@ -59,7 +77,7 @@ node sol_jito_bot/sol_jito_runner.mjs --once --live-catalog
 
 ## Safety Invariants (Fail-Closed)
 
-- **Strictly Disarmed (`SOL_JITO_LIVE_ARMED=0`):** Any value other than `"0"` throws `LiveArmViolationError` and exits non-zero (`exitCode = 2`) **before any network I/O or disk write**. `LIVE_BROADCAST_CAPABLE = false`, `broadcastsAttempted = 0`.
+- **Disarmed by default (`SOL_JITO_LIVE_ARMED=0`):** the scanner modules below keep `enforceDisarmedMode` (they throw `LiveArmViolationError` on any value other than `"0"`) and an armed process always hands them a keyless, disarmed environment, so `LIVE_BROADCAST_CAPABLE = false` still describes every scanner module. Only the Wave 58 live modules above sign or send, and only when armed.
 - **8-Method Read-Only Solana RPC Allowlist (`sol_rpc_safety.mjs`):** ONLY `getSlot`, `getBlockHeight`, `getLatestBlockhash`, `getAccountInfo`, `getMultipleAccounts`, `getRecentPrioritizationFees`, `getGenesisHash`, `simulateTransaction` are permitted. `getGenesisHash` (added in Wave 27) is a parameterless pure read that lets a runner prove it is talking to Solana mainnet (`5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`) before it trusts any other answer. `sendTransaction`, `sendBundle`, and all other RPC methods throw `ReadOnlyRpcError` before calling `fetch()`.
 - **URL & Credential Scrubbing:** Every endpoint URL, Bearer token, API key query/path token, and error message passes through `redactUrl()` before logging or persistence.
 - **HALT Kill-Switch & Atomic Persisted Breaker:** Creating `state/paper/sol_jito_bot/HALT` halts all candidate planning immediately. Consecutive/rolling RPC failures or any non-zero revert burn persist atomically to `state/paper/sol_jito_bot/breaker_state.json` and fail closed (including on corrupt JSON).

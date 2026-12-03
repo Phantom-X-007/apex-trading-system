@@ -7,6 +7,6 @@
     "watch:meme": "node meme_jito_runner.mjs",
     "watch:meme:once": "node meme_jito_runner.mjs --once",
     "sample": "node meme_jito_runner.mjs --sample",
-    "test": "node --test test/unit/meme_jito.test.mjs"
+    "test": "node --test \"test/unit/*.test.mjs\""
   }
 }

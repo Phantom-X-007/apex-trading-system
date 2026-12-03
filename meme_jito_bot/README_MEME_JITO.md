@@ -1,6 +1,16 @@
-# Meme Jito shadow runner
+# Meme Jito runner (shadow by default, live when armed)
 
 Run with Node 22. The package uses Node built-ins. Work from the repo root for the commands below.
+
+## Wave 58 PR-B9 — armed live execution (Lane B, `MEME_JITO_LIVE_ARMED=0` by default)
+
+`MEME_JITO_LIVE_ARMED` unset or `0` keeps everything below unchanged: shadow decisions only, no key read, nothing signed or sent. `1` arms live execution through `meme_live_executor.mjs`; any other value exits 2 before I/O, and `--sample` exits 2 when armed. The decision code (M1, M2, M3, M4, M7, M8, M9, H1/H2 shields, H14, breakers) is untouched: armed, it still runs with a keyless, disarmed environment, and every journaled `entry_intent`, M2 factory snipes included, becomes one live buy while exit triggers become live sells.
+
+- **Preflight (exit 2 on any refusal):** https `MEME_JITO_RPC_URLS`, a Jito Block Engine (`MEME_JITO_BLOCK_ENGINE_REGIONS` or `MEME_JITO_BLOCK_ENGINE_URLS`), a https Jupiter v6 swap API (`MEME_JITO_SWAP_API_URL`), the Ed25519 key (`APEX_SOL_KEYPAIR_FILE` or `APEX_SOL_PRIVATE_KEY`; use a wallet separate from `sol_jito_bot`'s), the signer lock `state/paper/.signer_lock_sol_<pubkey>.lock`, no `GLOBAL_HALT` / `HALT`, mainnet genesis, a fresh SOL balance at or above `MEME_JITO_MIN_SOL_BALANCE_LAMPORTS` (0.5 SOL), a fresh blockhash and verified tip accounts.
+- **Each order** is one single-signer atomic v0 transaction `[CU limit, CU price, swap setup, swap, cleanup, Jito tip]` in a one-transaction Jito bundle: the signer refuses Drift anywhere (Hard Line 5), allows only the payer's own ATA creation, SOL wrap and WSOL close around the swap, and pays the tip last. `simulateTransaction` (`sigVerify: true`) must pass with the guard: a buy spends at most stake + tip + fee + rent allowance and receives at least the quote's minimum out; a sell sells at most the planned units and nets at least minimum out - tip - fee. The signed transaction is journaled (fsync + rename) before `sendBundle`; nothing is ever resent, and a re-decided frame after a crash is recognised by its intent key.
+- **Tips stay competitive:** the landed P50 tip floor x 1.15 (`calibrateTip`, the shadow formula), capped by `MEME_JITO_MAX_TIP_LAMPORTS`.
+- **Positions** live in `live_positions.json` (`PENDING_ENTRY -> OPEN -> PENDING_EXIT -> CLOSED`, or `ENTRY_ABANDONED`). Exits follow the shadow book's `exit_fill` / `pendingExit` triggers plus a per-strategy maximum hold (M2 2 s, M1/M3/M7/M8/M9 10 min, M4 30 min). `HALT` / `GLOBAL_HALT` block entries; exits are reduce-only and keep running. Only Solana markets go live; Base / BSC signals stay shadow (`LIVE_CHAIN_UNSUPPORTED`).
+- **Status:** armed `keeper_status.json` has `mode: "live_armed"` (`bus_live_armed` on the bus), `liveArmed`, `liveOrderCapable`, a `live` block and, at the top level, `gas_balance_base_units` + `gasObservedAtMs` while the balance read is at most 30 s old. `deploy/fleet_supervisor.mjs` lists this bot with `statusFile: null`, so its gas watchdog does not read this file yet (see the PR follow-ups).
 
 ~~~powershell
 $env:MEME_JITO_LIVE_ARMED = '0'
@@ -10,7 +20,7 @@ node meme_jito_bot/meme_jito_runner.mjs --once
 node meme_jito_bot/meme_jito_runner.mjs --poll-ms 25
 ~~~
 
-Use `--state-dir PATH` to choose a dedicated state directory. The default is `state/paper/meme_jito_bot` under the repo root. The sample replays fixed frames offline and writes `keeper_status.sample.json`. A normal poll tails decoded frames in `feed.jsonl` or `MEME_JITO_FEED_PATH`. `--once` drains one bounded batch. Normal mode drains batches serially. Optional RPC and Jito tip-floor probes run at startup and report health in the first status. A value other than the string `0` for `MEME_JITO_LIVE_ARMED` exits with code 2. An unset value defaults to `0`.
+Use `--state-dir PATH` to choose a dedicated state directory. The default is `state/paper/meme_jito_bot` under the repo root. The sample replays fixed frames offline and writes `keeper_status.sample.json`. A normal poll tails decoded frames in `feed.jsonl` or `MEME_JITO_FEED_PATH`. `--once` drains one bounded batch. Normal mode drains batches serially. Optional RPC and Jito tip-floor probes run at startup and report health in the first status. An unset `MEME_JITO_LIVE_ARMED` defaults to `0`; `1` arms live execution (above) and any other value exits with code 2.
 
 ## Decoded feed contract
 
@@ -29,7 +39,7 @@ Use a local, read-only decoding relay for Helius LaserStream or Triton Yellowsto
 1. Place the decoding relay and Node 22 runner on the same VPS in Frankfurt, Amsterdam, or New York. Synchronize clocks, pin the provider region, and run the offline sample before pointing the runner at a feed. Keep subscription credentials in the relay's secret store. Solana RPC is allowlisted and the Jito tip-floor request is a public GET. Provider references are the [Yellowstone protobuf contract](https://github.com/rpcpool/yellowstone-grpc/blob/master/yellowstone-grpc-proto/proto/geyser.proto), [Solana simulation reference](https://solana.com/docs/rpc/http/simulatetransaction), and [Jito tip-floor and atomic bundle documentation](https://docs.jito.wtf/lowlatencytxnsend/).
 2. For the 3–5 day shadow window after trial registration, inspect `keeper_status.json`, append-only `tape.jsonl`, and rotating `events.jsonl`. Compare `decisionMs` (local normalization and strategy planning) with `createToDecisionFeedMs` (relay source-to-decision time). Check the 50 ms target on the VPS, landed-depth assumptions, fees and tips, M2 exit/dump medians, and net results per module. The sample only exercises fixture timing.
 3. Create `HALT` in the state directory to block new entries while the book continues to process reductions. UTC daily and trailing 24-hour realized loss gates also cover outstanding risk reserves. Five consecutive closed losses latch the book across restarts. Keep the checkpoint, feed and tape together. After an unclean process exit, verify the writer is gone before removing its stale `runner.lock`. A corrupt or missing checkpoint alongside prior output stops the runner.
-4. Hand the shadow tape and per-module evidence to the owner for the micro-live decision. The planned pilot is seven days at minimum size with a hard loss cap and a separate capped wallet. Micro-live requires owner approval and a separate, reviewed Lane B execution adapter. This build only exposes shadow actions and read-only probes.
+4. Hand the shadow tape and per-module evidence to the owner for the micro-live decision. The planned pilot is seven days at minimum size with a hard loss cap and a separate capped wallet. Micro-live requires owner approval; the Lane B execution adapter is `meme_live_executor.mjs` (Wave 58 PR-B9) and stays disarmed until the owner sets `MEME_JITO_LIVE_ARMED=1`.
 
 ## Low-latency bus mode (shadow only)
 
@@ -43,4 +53,4 @@ re-delivered frames.
 The fast shield now treats an authority read that failed (`rpcError`, `checkFailed`, or an error / timeout status) as a
 risk that blocks entries, and the H1/H2 gate verifies authority when the caller passes one. With an upstream screener
 snapshot (`shieldSnapshot`) the instant Meme Shield bitmask runs too, natively when `rust/apex-napi` is built, otherwise as
-the exact JS twin. `MEME_JITO_LIVE_ARMED` must stay `0`; any other value exits 2 before any I/O.
+the exact JS twin. Armed bus mode executes each decided record at once (before its batch flush; the live journal keeps a re-decided frame from being sent twice) and ticks the live positions every 500 ms.

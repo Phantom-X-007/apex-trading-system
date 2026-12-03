@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Wave 19-A standalone Solana Jito atomic zero-revert-burn flash-loan liquidation (Kamino/MarginFi/Save, Drift blocklisted) and Sanctum LST/CLMM arb scanner (Pure Lane A, zero external dependencies, strictly disarmed).",
+  "description": "Wave 19-A standalone Solana Jito atomic zero-revert-burn flash-loan liquidation (Kamino/MarginFi/Save, Drift blocklisted) and Sanctum LST/CLMM arb scanner; Wave 58 PR-B9 Lane B armed live signer + Jito sendBundle (zero external dependencies, disarmed by default).",
   "engines": {
     "node": ">=20"
   },
