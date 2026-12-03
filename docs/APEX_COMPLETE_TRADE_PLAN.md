@@ -15,7 +15,7 @@ APEX scales capital in a strict **zero-collateral-first waterfall**: prove atomi
 2. **Hard Line 2 — Exact Fixed-Point Accounting:** All money, reserves, fees, gas floors, and sizing use exact `decimal.Decimal` (Python) or exact `BigInt` integer base units (Node/Rust `apex-core`/`apex-napi`). Zero floating-point drift; fail closed on `NaN`, `Inf`, negative, or stale telemetry.
 3. **Hard Line 3 — Explicit Disarmed Defaults & Single-Writer Ownership:** Mainnet ships disarmed (`state/mainnet/ARMED` absent), every bot ships `*_LIVE_ARMED=0`, and `APEX_HOST_ID` host-pinning prevents copied `ARMED` files from firing on another machine.
 4. **Hard Line 4 — Three-Plane Isolation (APEX vs. Intafaced):** APEX's unified-mode trading account is strictly isolated from Intafaced's standard-mode builder-fee address. APEX never reads individual customer orders and never holds customer funds.
-5. **Hard Line 5 — Permanent Venue Exclusions & Zero-Trust Security:** **Drift Protocol is `PERMANENTLY_BLOCKED`** across all routers and bots. **MT5 / IC Markets is `DEMO_ONLY`** (`MT5_LIVE_BLOCKED`). `python -X specialize=0 -m apex.security_audit --root .` must stay `7/7 PASS, 0 violations`.
+5. **Hard Line 5 — Permanent Venue Exclusions & Zero-Trust Security:** **Drift Protocol is `PERMANENTLY_BLOCKED`** across all routers and bots. **MT5 / IC Markets is `LIVE_AUTHORIZED_DISARMED`**. Live operation requires explicit owner arming. `python -X specialize=0 -m apex.security_audit --root .` must stay `7/7 PASS, 0 violations`.
 
 ---
 
@@ -27,7 +27,7 @@ APEX scales capital in a strict **zero-collateral-first waterfall**: prove atomi
 | **Rung 1** | **$0 trading collateral** (gas only) | **Tokyo** (`ap-northeast-1`, profiles `tokyo-sui`, `tokyo-mev`) | `sui_mev_bot` (PTB atomic flash), `keepers_evm`, `univ4_fluid_bot`, `oracle_rebase_bot`, `stablecoin_depeg_bot`, `evm_hidden_edges_bot` | 11-bot soak report green, `SUI >= 2.0` & `ETH >= 0.05` gas floors, per-bot `allowLive: true` opt-in | Atomic revert / zero principal at risk; per-bot isolated crash-loop quarantine |
 | **Rung 2** | **$5,000–$10,000 -> $30,000** funded pilot | **Tokyo** (`ap-northeast-1`, profile `tokyo-hl-core`) | HL Mainnet `stack_core` (`trend_vt`, `frama_regime`, `fast_hull`, `asia_breakout`), `carry_sameday`, Weekend Fade Step-1 (`25%` cap) | 19/21 OMS switches ON (`oms_switches.py`), DR1–DR9 drills passed, `HL_MAINNET_*` in external mode-600 env file, owner Control Center arming | Hard pilot cap `$5k–$30k` (repo hard ceiling `$250k`), `max_day = 3%`, `max_dd = 10%`, gross leverage `<= 2.0x`, single coin `<= 5%`, exchange-native stops |
 | **Rung 3** | **Shadow -> Gated Small Pilot** (surplus funded) | **Frankfurt / Amsterdam / New York** (`eu-central-1`, profile `eu-solana-meme`) | `sol_jito_bot` (Jito flash-liq & LST), `meme_jito_bot` (`M1–M4, M7–M9` shadow-gated) | Shadow proof + Rust `apex-napi` 13-kernel parity green + `eval_meme_shield_bitmask` & `eval_jito_ev_lamports` verified + `SOL >= 0.5` | Strict per-bundle EV > 0 lamports; Meme Shield 10-bit hard refusal; `meme_jito_bot` stays shadow-only until explicit owner unlock |
-| **Rung 4** | **$30,000+ Institutional Multi-Venue** | **Multi-Region** (Tokyo + EU/US + Edge TLS) | Multi-venue `carry_exec`, `M5`/`M10` (post-shadow promotion), Options `O2`/`O4`, Deribit `vol_premium`, `R1–R3` box financing, Weather/Physical `I2` (P12), MT5 IC Markets **Demo Only** | Full 10-pillar DSR/PBO/purged walk-forward certification (`benchmark_certifier.py`), real-data (non-synthetic) evidence seal, explicit owner promotion | Portfolio-level `max_dd = 10%`, cross-venue reconciliation, zero Drift (`PERMANENTLY_BLOCKED`), MT5 demo-only |
+| **Rung 4** | **$30,000+ Institutional Multi-Venue** | **Multi-Region** (Tokyo + EU/US + Edge TLS) | Multi-venue `carry_exec`, `M5`/`M10` (post-shadow promotion), Options `O2`/`O4`, Deribit `vol_premium`, `R1–R3` box financing, Weather/Physical `I2` (P12), MT5 IC Markets `LIVE_AUTHORIZED_DISARMED` | Full 10-pillar DSR/PBO/purged walk-forward certification (`benchmark_certifier.py`), real-data (non-synthetic) evidence seal, explicit owner promotion | Portfolio-level `max_dd = 10%`, cross-venue reconciliation, zero Drift (`PERMANENTLY_BLOCKED`), MT5 disarmed pending owner arming |
 
 ---
 
@@ -61,8 +61,9 @@ APEX scales capital in a strict **zero-collateral-first waterfall**: prove atomi
   - **Step 2A (`$5,000–$10,000` Pilot):** Enable `stack_core` (`trend_vt`, `frama_regime`, `fast_hull`, `asia_breakout`) + `carry_sameday` + Weekend Fade Step-1 capped strictly at **`25%` allocation**. Run minimum 14 calendar days with daily `ledger_verify`, zero unreconciled fills, and zero unacknowledged deadman alerts.
   - **Step 2B (`$10,000 -> $30,000` Scale-Up):** Requires owner review of realized slippage vs. model, tamper-evident ledger hash continuity, and zero DR/reconcile regressions.
 - **Locked OMS Switch Posture (`apex/live/oms_switches.py` — 19/21 ON, Owner Sign-Off 2026-12-01, PR #424):**
-  - **19 Switches ON:** All 18 critical execution/reconciliation/guardrail switches + `FOREIGN_HALT_REDUCE` ON.
+  - **19 Switches ON:** All 18 critical execution, reconciliation and safety switches plus `PRUNE_ACCOUNTED_FILLS`.
   - **2 Switches OFF:** `STAGGER_FULL_PASS` and `TESTNET_HALT_PER_ORDER` remain OFF.
+  - **Testnet is retired.** Funded mainnet readiness uses paper evidence, recovery drills, and a fresh mainnet dry run.
   - **Never edit `apex/live/oms_switches.py` without explicit owner sign-off.**
 - **Mandatory DR1–DR9 Drills Before Arming `state/mainnet/ARMED` (canonical source: `apex.dr_drill_verifier.DRILL_IDS`):**
   - **DR1 (`DR1_MEV_STOLEN_OPERATOR_KEY`):** Cold `owner`/`treasury` differ from hot operator, `pause()` halts, contract holds zero idle profit, blast radius bounded by hot wallet HYPE gas (<= `$100`).
@@ -92,7 +93,7 @@ APEX scales capital in a strict **zero-collateral-first waterfall**: prove atomi
   - Options `O2` / `O4` + Deribit `vol_premium` (strictly hedged vega/gamma bounds).
   - `R1–R3` box-spread / basis financing sleeves.
   - Physical / Weather ground-truth `I2` (P12 STAC/ERCOT real-data feeds; synthetic fallback never credited as live alpha).
-  - MT5 IC Markets **DEMO-ONLY** (`MT5_LIVE_BLOCKED` — evaluation & execution research only).
+  - MT5 IC Markets **`LIVE_AUTHORIZED_DISARMED`** (explicit owner arming required).
 - **Hard Exclusions:** Drift Protocol (`PERMANENTLY_BLOCKED`), custody of third-party customer assets, and any mingling with Intafaced customer orders.
 
 ---
@@ -193,7 +194,7 @@ APEX_FLEET_PROFILE=tokyo-mev docker compose -f deploy/compose.yml --profile flee
 # Tokyo Sui Zero-Cap Host (disarmed)
 APEX_FLEET_PROFILE=tokyo-sui docker compose -f deploy/compose.yml --profile fleet --profile telegram-killswitch up -d
 
-# Tokyo HL Core Paper/Testnet + Control Center + Public Refresh
+# Tokyo HL Core Paper + Control Center + Public Refresh
 docker compose -f deploy/compose.yml --profile app --profile frontier-refresh --profile telegram-killswitch up -d
 
 # EU/US Solana Jito + Shadow Meme Host (disarmed)

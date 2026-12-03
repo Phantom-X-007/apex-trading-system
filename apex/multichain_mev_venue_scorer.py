@@ -1572,7 +1572,7 @@ def default_multichain_venue_registry() -> tuple[VenueSpec, ...]:
             eng_days_to_live=_D("10.0"),
             tvl_usd=_D("4200000000"),
             flash_fee_bps=_D("0"),
-            notes="Solana Jito Drift/Jupiter perp keeper liquidations; needs Rust program + ShredStream",
+            notes="Solana Jito Jupiter, Kamino and MarginFi keeper liquidations; needs Rust program + ShredStream",
         ),
         VenueSpec(
             venue_id="bnb_intent_flash_fill",

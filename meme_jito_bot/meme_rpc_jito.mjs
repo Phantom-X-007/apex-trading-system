@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { BlockedProtocolError, isBlockedProtocol } from '../sol_jito_bot/sol_rpc_safety.mjs';
 
 export const LAMPORTS_PER_SOL = 1_000_000_000n;
 export const BPS = 10_000n;
@@ -204,6 +205,19 @@ export function normalizeEventFrame(frame) {
   const { provider, event, update, receivedAtMs, receivedIndex } = frame ?? {};
   if (!['yellowstone', 'helius-laserstream', 'relay'].includes(provider) || !event?.at) {
     throw new Error('Invalid decoded feed frame');
+  }
+  const pending = [{ value: frame, field: 'frame' }];
+  const visited = new WeakSet();
+  const identifier = /^(address|pubkey|asset|mint|deployer|owner|programs?|programIds?|protocols?|venue|flashProvider|swapVenue|dexVenue|sanctumVenue|accountKeys|loadedAddresses|writable|readonly)$/i;
+  while (pending.length) {
+    const { value, field } = pending.pop();
+    if (typeof value === 'string' && identifier.test(field) && isBlockedProtocol(value)) {
+      throw new BlockedProtocolError(value, 'meme_frame');
+    }
+    if (value && typeof value === 'object' && !ArrayBuffer.isView(value) && !visited.has(value)) {
+      visited.add(value);
+      for (const [key, child] of Object.entries(value)) pending.push({ value: child, field: Array.isArray(value) ? field : key });
+    }
   }
   const tx = update?.transaction;
   const slot = counter(tx?.slot ?? event.at.slot, 'source slot');

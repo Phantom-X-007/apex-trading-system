@@ -151,7 +151,8 @@ describe("Wave 49 gas-floor watchdog (HYPE / SUI / ETH / SOL)", () => {
       ["SOL", "0.5", "0.499999999"],
     ]) {
       const spec = { id: `bot_${asset.toLowerCase()}`, gasAsset: asset };
-      const pass = fleet.evaluateGasFloor(spec, { gas_balance: okVal }, { liveArmed: true });
+      const units = fleet.parseDecimalToBaseUnits(okVal, fleet.GAS_FLOOR_SPECS[asset].decimals);
+      const pass = fleet.evaluateGasFloor(spec, { nativeBalanceBase: units, observedMs: Date.now() }, { liveArmed: true });
       assert.equal(pass.ok, true);
       assert.equal(pass.breached, false);
       assert.equal(pass.status, "OK");
@@ -341,7 +342,7 @@ describe("Wave 49 multi-region VPS --profile & unified SIGUSR2 kill switch", () 
 });
 
 describe("Wave 57 gas-floor watchdog honesty & distinct marker isolation (bot-fleet-05)", () => {
-  it("excludes MISSING_TELEMETRY_FAIL_CLOSED from breached_bots and marks gas_watchdog advisory when no telemetry exists", async (t) => {
+  it("fails closed and reports an unhealthy fleet when armed telemetry is missing", async (t) => {
     const root = mkTmp();
     const noGasScript = `
 const fs = require("fs"), path = require("path");
@@ -368,25 +369,22 @@ setInterval(() => { beat(); if (fs.existsSync(path.join(dir, "HALT"))) process.e
     t.after(() => sup.shutdown("test"));
 
     sup.start();
-    await waitFor(() => sup.bots.get("alpha").state === "RUNNING", { what: "alpha running without gas telemetry" });
-    sup.checkGasFloor(sup.bots.get("alpha"), sup.clock());
+    assert.equal(sup.bots.get("alpha").state, "BOT_HALTED");
+    assert.equal(sup.bots.get("alpha").totalStarts, 0);
 
     const snap = sup.snapshot();
     assert.equal(snap.bots.alpha.live_armed_effective, "1");
     assert.equal(snap.bots.alpha.gas_watchdog.status, "MISSING_TELEMETRY_FAIL_CLOSED");
-    assert.equal(snap.gas_watchdog.ok, true);
-    assert.equal(snap.gas_watchdog.advisory, true);
-    assert.equal(snap.gas_watchdog.mode, "advisory");
-    assert.deepEqual(snap.gas_watchdog.breached_bots, []);
+    assert.equal(snap.gas_watchdog.ok, false);
+    assert.equal(snap.gas_watchdog.advisory, false);
+    assert.equal(snap.gas_watchdog.mode, "enforcing");
+    assert.deepEqual(snap.gas_watchdog.breached_bots, ["alpha"]);
     assert.deepEqual(snap.gas_watchdog.missing_telemetry_bots, ["alpha"]);
-    assert.equal(fs.existsSync(path.join(cfg.stateRoot, "alpha", "HALT")), false);
+    assert.equal(fs.existsSync(path.join(cfg.stateRoot, "alpha", "HALT")), true);
 
     const health = fleet.buildHealthSnapshot(snap);
-    assert.equal(health.ok, true);
-    assert.equal(health.gas_watchdog_advisory, true);
-    assert.deepEqual(health.gas_floor_breached, []);
-    assert.deepEqual(health.gas_telemetry_missing, ["alpha"]);
-    await sup.shutdown("done");
+    assert.equal(health.ok, false);
+    assert.deepEqual(health.gas_floor_breached, ["alpha"]);
   });
 
   it("writes distinct APEX_FLEET_GAS_FLOOR_HALT marker that survives GLOBAL_HALT clear and supervisor restart", async (t) => {
@@ -433,4 +431,74 @@ setInterval(() => { beat(); if (fs.existsSync(path.join(dir, "HALT"))) process.e
     assert.ok(fs.readFileSync(haltPath, "utf8").startsWith(fleet.GAS_FLOOR_HALT_MARKER));
     await sup2.shutdown("done");
   });
+});
+it("aged armed gas telemetry stops a running child and returns HTTP 503", async (t) => {
+  const root = mkTmp();
+  const cfg = fleet.resolveConfig({
+    root, fleet: [fakeBot("alpha", "HYPE")], bots: { alpha: { allowLive: true } }, tunables: FAST,
+  });
+  let now = Date.now();
+  const sup = new fleet.FleetSupervisor({
+    cfg, clock: () => now, lock: false,
+    env: cleanEnv({ APEX_FLEET_LIVE_ARMED: "1", ALPHA_LIVE_ARMED: "1" }),
+    gasBalances: { alpha: { operatorBalanceWei: "500000000000000000", observedAtMs: now } },
+  });
+  const srv = await fleet.startMetricsServer({ supervisor: sup, port: 0 });
+  t.after(async () => { await srv.close(); await sup.shutdown(); });
+  sup.start();
+  assert.equal((await httpGet("127.0.0.1", srv.port, "/health")).statusCode, 200);
+  now += 180_001;
+  sup.tick();
+  const health = await httpGet("127.0.0.1", srv.port, "/health");
+  assert.equal(health.statusCode, 503);
+  assert.equal(JSON.parse(health.body).bots.alpha.gas_status, "STALE_TELEMETRY_FAIL_CLOSED");
+  await waitFor(() => !sup.anyChildAlive() && sup.bots.get("alpha").state === "BOT_HALTED");
+});
+
+it("latches a failed global halt write until persistence succeeds and the marker is cleared", async (t) => {
+  const root = mkTmp();
+  const blocker = path.join(root, "blocked");
+  const halt = path.join(blocker, "GLOBAL_HALT");
+  const cfg = fleet.resolveConfig({
+    root, fleet: [fakeBot("alpha", "HYPE")], paths: { globalHalt: halt }, tunables: FAST,
+  });
+  const sup = new fleet.FleetSupervisor({ cfg, lock: false, env: cleanEnv() });
+  t.after(() => sup.shutdown());
+  sup.start();
+  fs.writeFileSync(blocker, "not a directory");
+  sup.triggerGlobalHalt("SIGNAL_SIGUSR2");
+  assert.equal(sup.globalHaltWriteFailed, true);
+  assert.equal(sup.state, "GLOBAL_HALTED");
+  assert.ok(fs.existsSync(cfg.bots[0].haltFile));
+
+  fs.unlinkSync(blocker);
+  fs.mkdirSync(blocker);
+  // A missing marker before the retry must never release the latch.
+  sup.leaveGlobalHalt(Date.now());
+  assert.equal(sup.state, "GLOBAL_HALTED");
+  sup.tick();
+  assert.equal(sup.globalHaltWriteFailed, false);
+  assert.ok(fs.existsSync(halt));
+  assert.equal(sup.state, "GLOBAL_HALTED");
+  assert.ok(fs.existsSync(cfg.bots[0].haltFile));
+
+  fs.unlinkSync(halt);
+  await waitFor(() => sup.state === "RUNNING" && sup.bots.get("alpha").state === "RUNNING");
+  assert.equal(fs.existsSync(cfg.bots[0].haltFile), false);
+});
+
+it("refuses an empty profile intersection and a conflicting child state override", async () => {
+  const errors = [];
+  const exit = await fleet.main(["--dry-run-plan", "--profile", "tokyo", "--only", "sol_jito_bot"], {
+    env: cleanEnv(), stdout() {}, stderr: (msg) => errors.push(msg),
+  });
+  assert.equal(exit, 2);
+  assert.match(errors.join(""), /select no enabled, deployed bots/);
+  assert.throws(() => fleet.resolveConfig({
+    only: ["sol_jito_bot"], bots: { sol_jito_bot: { runArgs: ["--state-dir=/other"] } },
+  }), /state-directory/);
+  const cfg = fleet.resolveConfig({ only: ["sol_jito_bot"] });
+  const bot = cfg.bots.find(({ id }) => id === "sol_jito_bot");
+  assert.throws(() => fleet.buildChildEnv({ sol_jito_state_dir: "/other" }, bot), /conflicts/);
+  assert.equal(fleet.buildChildEnv({}, bot).SOL_JITO_STATE_DIR, bot.stateDir);
 });

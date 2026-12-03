@@ -178,12 +178,20 @@ export function computeKaminoFlashFee({
   }
   const referralFee = protocolFee === 0n || referral === 0n ? 0n : maxOne(mulDivUp(protocolFee, referral, BPS));
   const totalFee = protocolFee + referralFee;
+  // Compare the modeled rate before token-unit rounding. Accept the canonical SF encoding of 1 bp.
+  const feeScale = KAMINO_FRACTION_ONE * BPS;
+  const rate = (sf ?? kaminoFlashFeeSfFromBp(assumedBp)) * (BPS + referral);
+  const maxRate = kaminoFlashFeeSfFromBp(1n) * BPS;
+  const uncappedFeeRatePpm = mulDivUp(rate, 1_000_000n, feeScale);
+  const withinFeeCeiling = rate <= maxRate;
   return {
     ok: true,
     protocolFee,
     referralFee,
     totalFee,
     effectiveFeeBpCeil: mulDivUp(totalFee, BPS, amt),
+    uncappedFeeRatePpm,
+    withinFeeCeiling,
     source,
     flashLoanFeeSf: sf,
     referralFeeBps: referral,
@@ -438,6 +446,7 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
     if (!kaminoFlash.ok) {
       return reject(kaminoFlash.reason, kaminoFlash.detail, { slotLag: slotCheck.slotLag });
     }
+    if (!kaminoFlash.withinFeeCeiling) return reject("KAMINO_FLASH_FEE_EXCEEDS_1BP_CEILING", "Reserve fee exceeds one basis point");
     flashFeeUsdMicros = kaminoFlash.totalFee;
   } else {
     flashFeeUsdMicros = mulDivUp(repayUsdMicros, flashFeeBp, BPS);
@@ -503,7 +512,7 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
     usesAddressLookupTable: true,
     altCount: Array.isArray(obligation?.altAddresses) ? obligation.altAddresses.length : 1,
     computeUnits,
-    zeroRevertBurnVerified: true,
+    zeroRevertBurnVerified: false,
     revertTipBurnLamports: 0n,
     instructions: [
       { step: 1, program: "ComputeBudget111111111111111111111111111111", op: "setComputeUnitLimit", computeUnits },
@@ -538,6 +547,7 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
     seizedCollateralUsdMicros,
     protocolCutUsdMicros,
     flashFeeUsdMicros,
+    flashFeeLamports: usdMicrosToLamportsDown(flashFeeUsdMicros, solPriceUsdMicros),
     flashFeeSource: kaminoFlash ? kaminoFlash.source : "PROVIDER_BP_PARAM",
     kaminoFlash,
     swapOutputUsdMicros,

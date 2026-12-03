@@ -624,6 +624,8 @@ export class LeaderScheduleTipController {
   #slotSchedule = new Map();
   // slot (BigInt) -> local monotonic start timestamp (BigInt ns)
   #slotStartNs = new Map();
+  #latestSlotStart = null;
+  #observedSlotDurationMs = null;
   // leaderPubkey -> adaptive validator stats
   #validatorProfiles = new Map();
   // accountPubkey -> [{ slot, cuPriceMicroLamports, observedAtNs }]
@@ -820,7 +822,16 @@ export class LeaderScheduleTipController {
       }
       this.#lastMonotonicNs = ts;
     }
-    this.#slotStartNs.delete(s);
+    const existing = this.#slotStartNs.get(s);
+    if (existing !== undefined) return { slot: s, startNs: existing };
+    const previous = this.#latestSlotStart;
+    if (previous === null || s > previous.slot) {
+      if (previous !== null && s === previous.slot + 1n) {
+        const duration = (ts - previous.startNs) / NS_PER_MS;
+        if (duration >= 200n && duration <= 400n) this.#observedSlotDurationMs = duration;
+      }
+      this.#latestSlotStart = { slot: s, startNs: ts };
+    }
     this.#slotStartNs.set(s, ts);
     this.#pruneMapOldest(this.#slotStartNs, this.#maxTrackedSlots);
     return { slot: s, startNs: ts };
@@ -1176,15 +1187,16 @@ export class LeaderScheduleTipController {
       elapsedMs = measured.slotElapsedMs;
     }
 
+    const slotDurationMs = this.#observedSlotDurationMs ?? this.#slotDurationMs;
     const phaseInfo = computeSlotPhaseLandingBps(elapsedMs, {
-      slotDurationMs: this.#slotDurationMs,
-      bamAuctionWindowMs: this.#bamAuctionWindowMs,
+      slotDurationMs,
+      bamAuctionWindowMs: minBigInt(this.#bamAuctionWindowMs, slotDurationMs),
       applyBamTickHaircut: mode === ROUTE_MODES.JITO_BAM,
     });
     if (!phaseInfo.ok || phaseInfo.phaseBps === 0n) {
       return makeReject(
         "SLOT_PHASE_EXPIRED",
-        `slotElapsedMs (${elapsedMs}ms) exceeds slot duration (${this.#slotDurationMs}ms)`,
+        `slotElapsedMs (${elapsedMs}ms) exceeds slot duration (${slotDurationMs}ms)`,
         { slot: targetSlot, slotElapsedMs: elapsedMs },
       );
     }
@@ -1476,7 +1488,7 @@ export class LeaderScheduleTipController {
       liveBroadcastCapable: false,
       driftBlocked: true,
       clockSource: "process.hrtime.bigint",
-      slotDurationMs: this.#slotDurationMs.toString(),
+      slotDurationMs: (this.#observedSlotDurationMs ?? this.#slotDurationMs).toString(),
       bamAuctionWindowMs: this.#bamAuctionWindowMs.toString(),
       maxCuLimit: MAX_CU_LIMIT.toString(),
       monotonicUptimeMs: uptimeMs.toString(),

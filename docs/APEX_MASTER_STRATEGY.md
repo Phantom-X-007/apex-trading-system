@@ -393,7 +393,7 @@ Each is a separate registered trial, run only after its parts have solo verdicts
 | **Carry** (running) | carry, carry_sameday, carry_glide_late, cross_venue | HL, Binance, Bybit, OKX | Existing | `carry_sameday` forward record + server (14C #1) |
 | **Fade and shocks** (fade running) | Weekend fade + 133-135, buy the breakers, cascade-follow | HL xyz builder markets, HL perps | Existing | Size ramp from 2026-11-29 (14C) |
 | **Meme** | Meme Shield, M1-M10 | pump.fun, letsbonk, Base, BSC, HL meme perps | **Speed stack** (gRPC, Jito, priority fees, simulation) | Launch recorder |
-| **Liquidation & Oracle** | O1-O4 | Kamino, MarginFi, Drift, Aave, Morpho, Euler, HL | Speed stack + flash loans | Liquidator shadow |
+| **Liquidation & Oracle** | O1-O4 | Kamino, MarginFi, Aave, Morpho, Euler, HL | Speed stack + flash loans | Liquidator shadow |
 | **Rate** | R1-R3 | IBKR (SPX box), Deribit, Aave/Morpho/Kamino, perps | Rate recorder | USD rate map |
 | **Ground-Truth** | G1-G3 | HL xyz, MT5, crypto perps | Earth Engine + on-chain indexers | Unlock and team-wallet tracker |
 | **Session** | S1-S3 | HL xyz, crypto perps, MT5 | Existing 1-min data | Session decomposition |
@@ -469,7 +469,7 @@ The desk below takes the **other side** of oracle risk, which pays and stays cle
 
 ### O1: Liquidation hunter (strongest)
 - Run liquidator bots on lending protocols:
-  - Solana: Kamino, MarginFi, Save, Drift;
+  - Solana: Kamino, MarginFi, Save;
   - EVM: Aave, Morpho, Euler, Spark.
 - Liquidators get paid a **protocol-set bonus (typically 2-10%)** for closing underwater loans. The protocols *want* this done; it's paid work.
 - Capital-light: use **flash loans** to repay the debt, receive the collateral plus the bonus, and sell in the same transaction.

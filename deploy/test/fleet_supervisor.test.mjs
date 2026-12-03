@@ -160,9 +160,9 @@ function fake(id, script, extra = {}) {
 }
 
 /** Build a supervisor over fake bots; cleanup is registered on the test context. */
-function makeSup(ctx, { fleet: table, root = mkTmp(), tunables = {}, env = {}, bots, only, probe, lock = false, paths } = {}) {
+function makeSup(ctx, { fleet: table, root = mkTmp(), tunables = {}, env = {}, bots, only, probe, lock = false, paths, gasBalances } = {}) {
   const cfg = fleet.resolveConfig({ root, fleet: table, tunables: { ...FAST, ...tunables }, bots, only, paths });
-  const s = new fleet.FleetSupervisor({ cfg, env: cleanEnv(env), probe, lock });
+  const s = new fleet.FleetSupervisor({ cfg, env: cleanEnv(env), probe, lock, gasBalances });
   supervisors.push(s);
   ctx.after(async () => {
     await s.shutdown("test_cleanup");
@@ -362,6 +362,7 @@ describe("environment hardening: every *_LIVE_ARMED is forced to 0", () => {
     const t = makeSup(ctx, {
       fleet: [fake("alpha", SCRIPTS.envDump), fake("bravo", SCRIPTS.envDump)],
       bots: { alpha: { allowLive: true } },
+      gasBalances: { alpha: { nativeBalanceBase: "1000000000000000000", observedMs: Date.now() } },
       env: { APEX_FLEET_LIVE_ARMED: "1", ALPHA_LIVE_ARMED: "1", BRAVO_LIVE_ARMED: "1" },
     });
     t.s.start();
@@ -454,7 +455,7 @@ describe("fleet table, configuration and plan", () => {
     assert.equal(bot.statusPath, null);
     assert.ok(bot.haltFile.endsWith(path.join("state", "paper", "meme_jito_bot", "HALT")));
     assert.equal(bot.stateDir, path.join(REPO_ROOT, "state", "paper", "meme_jito_bot"));
-    // The runner ignores APEX_FLEET_STATE_DIR and writes under its own default dir, so the two must coincide.
+    assert.equal(fleet.buildChildEnv({}, bot).APEX_FLEET_STATE_DIR, bot.stateDir);
     assert.match(fs.readFileSync(path.join(REPO_ROOT, spec.entry), "utf8"), /new URL\('\.\.\/state\/paper\/meme_jito_bot\/', import\.meta\.url\)/);
   });
 
@@ -1578,4 +1579,21 @@ describe("deployment artifacts and source hygiene", () => {
     assert.ok(!/\bexec(Sync)?\s*\(/.test(source));
     assert.ok(/shell:\s*false/.test(source));
   });
+});
+test("crash-loop quarantine is restored across supervisor instances until released", async (ctx) => {
+  const table = [fake("alpha", SCRIPTS.crash)];
+  const first = makeSup(ctx, { fleet: table, tunables: { maxCrashesInWindow: 2 } });
+  first.s.start();
+  await waitFor(() => botState(first, "alpha").state === "QUARANTINED");
+  const since = botState(first, "alpha").quarantinedSinceMs;
+  await first.s.shutdown();
+
+  const second = makeSup(ctx, { fleet: table, root: first.root });
+  second.s.start();
+  assert.equal(botState(second, "alpha").state, "QUARANTINED");
+  assert.equal(botState(second, "alpha").quarantinedSinceMs, since);
+  assert.equal(botState(second, "alpha").totalStarts, 0);
+  fs.mkdirSync(second.cfg.paths.releaseDir, { recursive: true });
+  fs.writeFileSync(path.join(second.cfg.paths.releaseDir, "alpha"), "");
+  await waitFor(() => botState(second, "alpha").totalStarts > 0);
 });
