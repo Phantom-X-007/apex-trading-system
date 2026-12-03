@@ -454,7 +454,7 @@ def test_js_static_security_invariants(path: Path):
     # No inline DOM handler attributes inside any HTML string the module renders.
     assert re.search(r"""\son(?:click|change|input|load|error|mouseover|focus|blur|submit|keydown|keyup)\s*=(?!=)\s*\\?["']""", src, re.IGNORECASE) is None
     assert "esc(" in src
-    assert 'VERSION = "26.1.0"' in src
+    assert 'VERSION = "26.1.1"' in src
 
 
 def test_studio_never_renders_data_act_and_triage_only_health_refresh():
@@ -600,7 +600,7 @@ def test_css_wcag_contrast_for_text_tokens_on_every_surface():
 # ------------------------------------------------------------------ 3. Edition registry, nav & routing
 def test_edition_registry_and_normalization(vm_out):
     so = vm_out["studio"]
-    assert so["version"] == "26.1.0"
+    assert so["version"] == "26.1.1"
     assert so["editionIds"] == ["prime", "intafaced", "terminal"]
     eds = so["editions"]
     assert eds["prime"]["name"] == "APEX PRIME" and eds["prime"]["accent"] == "#ff6a2b" and eds["prime"]["ipFirewall"] is False
@@ -916,7 +916,7 @@ def test_bind_interactive_controls_delegation(vm_out):
 # ------------------------------------------------------------------ 6. Alert triage: 3 buckets, HUD & drawer
 def test_triage_three_bucket_separation(vm_out):
     to = vm_out["triage"]
-    assert to["version"] == "26.1.0"
+    assert to["version"] == "26.1.1"
     t = to["tri"]
     assert t["source"] == "overview.alert_triage"
     assert [a["id"] for a in t["actionable_live"]] == ["mainnet:halt01", "flag:testnet01"]
