@@ -174,7 +174,7 @@ export function calibrateJitoBundleBid({
     executable: false,
     reason,
     detail,
-    zeroRevertBurnVerified: true,
+    zeroRevertBurnVerified: false,
     revertTipBurnLamports: 0n,
     maxTxComputeUnits: SOL_MAX_TX_COMPUTE_UNITS,
     baseSignatureFeeLamports: 0n,
@@ -386,8 +386,8 @@ export function calibrateJitoBundleBid({
   return {
     executable: true,
     reason: "OK",
-    detail: "Jito atomic bundle EV verified (zero revert burn invariant holds)",
-    zeroRevertBurnVerified: true,
+    detail: "Jito atomic bundle EV with modeled zero revert burn",
+    zeroRevertBurnVerified: false,
     revertTipBurnLamports: 0n,
     atomicTipPlacement: "IN_BUNDLE_ATOMIC_V0_TX",
     urgencyTier: tier,
@@ -447,8 +447,8 @@ export function verifyBundleEv(plan, { maxTipShareBp = DEFAULT_MAX_TIP_SHARE_BP 
     const capBp = toStrictBigInt(maxTipShareBp, "maxTipShareBp", { min: 1n, max: 9_500n });
 
     if (cu > SOL_MAX_TX_COMPUTE_UNITS) return { ok: false, reason: "CU_LIMIT_EXCEEDED" };
-    if (burn !== 0n || jito.zeroRevertBurnVerified !== true) {
-      return { ok: false, reason: "ZERO_REVERT_BURN_UNVERIFIED" };
+    if (burn !== 0n || jito.atomicTipPlacement !== "IN_BUNDLE_ATOMIC_V0_TX") {
+      return { ok: false, reason: "ZERO_REVERT_BURN_MODEL_INVALID" };
     }
     if (net <= 0n || net < minP) return { ok: false, reason: "NET_PROFIT_BELOW_MINIMUM" };
     if (shareBp > capBp) return { ok: false, reason: "TIP_SHARE_EXCEEDS_CAP" };

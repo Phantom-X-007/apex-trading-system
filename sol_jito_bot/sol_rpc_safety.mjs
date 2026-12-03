@@ -601,6 +601,7 @@ export function createSolanaReadOnlyRpcClient({
   rpcUrls,
   timeoutMs = 8000,
   fetchImpl = globalThis.fetch,
+  nowFn = Date.now,
   env = process.env,
 } = {}) {
   enforceDisarmedMode(env);
@@ -613,6 +614,7 @@ export function createSolanaReadOnlyRpcClient({
   }
   let reqId = 0;
   let activeIndex = 0;
+  const cooldownUntil = endpoints.map(() => 0);
   const redactedUrls = endpoints.map((u) => redactUrl(u));
 
   async function call(method, params = []) {
@@ -624,6 +626,10 @@ export function createSolanaReadOnlyRpcClient({
       const idx = (activeIndex + offset) % endpoints.length;
       const endpoint = endpoints[idx];
       const safeUrl = redactedUrls[idx];
+      if (nowFn() < cooldownUntil[idx]) {
+        errors.push(safeUrl + ": HTTP 429 cooldown active");
+        continue;
+      }
       const id = ++reqId;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -642,6 +648,13 @@ export function createSolanaReadOnlyRpcClient({
           }),
           signal: controller.signal,
         });
+        if (res.status === 429) {
+          const now = nowFn();
+          const retry = res.headers?.get?.("retry-after")?.trim();
+          const delay = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry ?? "") - now;
+          const until = now + (Number.isFinite(delay) && delay >= 0 ? delay : 1_000);
+          cooldownUntil[idx] = Math.max(cooldownUntil[idx], until);
+        }
         if (!res.ok) {
           throw new Error(`HTTP ${res.status} from ${safeUrl}`);
         }

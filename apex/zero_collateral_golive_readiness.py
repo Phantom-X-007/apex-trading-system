@@ -186,7 +186,7 @@ _NEUTRAL = (
 _DIRECTIONAL = (
     _System("HA01_HL_MAINNET_CORE_16_FILES", _CORE_FILES, ("fleet_live_audit",),
             "The funded HL core uses the Weekend Fade and other registered sleeves under the existing OMS and risk caps.",
-            "Verify testnet soak, recovery and fresh dry run. Obtain owner sign-off for the specific pilot, risk limits and OMS switches."),
+            "Verify paper evidence, recovery and a fresh mainnet dry run. Obtain owner sign-off for the specific pilot, risk limits and OMS switches."),
     _System("HA02_OOS_CHERRY_PICKED_MULTI_VERTICAL_META", (
         "apex/max_profit_cherry_pick_allocator.py", "apex/strategy_performance_ledger.py",
     ), ("max_profit_cherry_pick", "strategy_performance_ledger"),

@@ -598,6 +598,7 @@ export function scoreShredstreamSwqosRouting({
   swqosRttMs = 14,
   standardRpcRttMs = 85,
   bamElapsedMs = 8,
+  slotDurationMs = SOLANA_SLOT_MS,
   leaderIsJito = true,
   leaderVerified = true,
   leaderSlot = 310_000_102n,
@@ -605,8 +606,8 @@ export function scoreShredstreamSwqosRouting({
   endpoints = DEFAULT_STAKED_ENDPOINTS,
   opportunityKind = "atomic_arb",
   txBytes = null,
-  telemetryTsMs = 1_795_996_799_900,
-  nowMs = 1_795_996_800_000,
+  telemetryTsMs = null,
+  nowMs = Date.now(),
   maxTelemetryAgeMs = 2_000,
   env = process.env,
 } = {}) {
@@ -632,8 +633,9 @@ export function scoreShredstreamSwqosRouting({
   const stdLagMs = strictInt(standardRpcLagMs, "standardRpcLagMs", 0, 10_000);
   const swqosRtt = strictInt(swqosRttMs, "swqosRttMs", 0, 5_000);
   const stdRtt = strictInt(standardRpcRttMs, "standardRpcRttMs", 0, 5_000);
+  const slotMs = strictInt(slotDurationMs, "slotDurationMs", 200, 400);
   const bamMs = strictInt(bamElapsedMs, "bamElapsedMs", 0, 10_000);
-  const telTs = strictInt(telemetryTsMs, "telemetryTsMs", 1);
+  const telTs = telemetryTsMs == null ? null : strictInt(telemetryTsMs, "telemetryTsMs", 1);
   const clockMs = strictInt(nowMs, "nowMs", 1);
   const maxAgeMs = strictInt(maxTelemetryAgeMs, "maxTelemetryAgeMs", 0, 300_000);
 
@@ -668,7 +670,8 @@ export function scoreShredstreamSwqosRouting({
   }
 
   // Telemetry freshness
-  if (telTs > clockMs) reasons.push("FUTURE_TELEMETRY_TIMESTAMP");
+  if (telTs === null) reasons.push("MISSING_TELEMETRY");
+  else if (telTs > clockMs) reasons.push("FUTURE_TELEMETRY_TIMESTAMP");
   else if (clockMs - telTs > maxAgeMs) reasons.push("STALE_TELEMETRY");
 
   // MTU cross-check
@@ -713,7 +716,7 @@ export function scoreShredstreamSwqosRouting({
           rttMs: epRtt,
         });
       }
-    } else if (epRtt < SOLANA_SLOT_MS && (!reqAtomic || (isJito && isVerified))) {
+    } else if (epRtt < slotMs && (!reqAtomic || (isJito && isVerified))) {
       eligibleEndpoints.push({
         endpointId: epId,
         role: reqAtomic ? "COMPANION_STAKED_INGRESS" : "STAKED_DIRECT_INGRESS",
@@ -754,8 +757,8 @@ export function scoreShredstreamSwqosRouting({
   const swqosRttAdvantageMs = stdRtt - swqosRtt;
   const effectivePreSlotLeadMs = Math.min(leadMs, stdLagMs);
   const totalLatencyAdvantageMs = effectivePreSlotLeadMs + Math.max(0, swqosRttAdvantageMs);
-  const slotHeadroomRemainingMs = Math.max(0, SOLANA_SLOT_MS - swqosRtt);
-  const slotAdvantageBp = (BigInt(totalLatencyAdvantageMs) * BPS) / BigInt(SOLANA_SLOT_MS);
+  const slotHeadroomRemainingMs = Math.max(0, slotMs - swqosRtt);
+  const slotAdvantageBp = (BigInt(totalLatencyAdvantageMs) * BPS) / BigInt(slotMs);
 
   const uniqueReasons = [...new Set(reasons)];
   const accepted = uniqueReasons.length === 0;
@@ -1101,7 +1104,7 @@ export function createAltLookupResolver({ rpc, maxTables = 1_024, refreshAfterSl
           continue;
         }
         const hit = cache.get(key);
-        const stale = hit && head !== null && hit.fetchedSlot !== null && head - hit.fetchedSlot > refreshSlots;
+        const stale = hit && (hit.fetchedSlot === null || (head !== null && head - hit.fetchedSlot > refreshSlots));
         if (hit && !stale && !force) stats.cacheHits += 1;
         else need.push(key);
       }
@@ -1115,10 +1118,14 @@ export function createAltLookupResolver({ rpc, maxTables = 1_024, refreshAfterSl
         }
         const slot = res?.context?.slot != null ? strictBigInt(res.context.slot, "context.slot", { min: 0n }) : null;
         batch.forEach((key, j) => {
+          const previous = cache.get(key);
+          if (slot === null || (previous?.fetchedSlot != null && slot < previous.fetchedSlot)) {
+            rejected.push({ pubkey: key, reason: slot === null ? "ALT_FETCH_SLOT_MISSING" : "ALT_FETCH_SLOT_REGRESSION" });
+            return;
+          }
           const acct = values[j];
           if (!acct) {
-            cache.delete(key);
-            rejected.push({ pubkey: key, reason: "ALT_ACCOUNT_MISSING" });
+            remember(key, { table: { ok: false, reason: "ALT_ACCOUNT_MISSING" }, fetchedSlot: slot });
             return;
           }
           const raw = Array.isArray(acct.data) ? acct.data[0] : acct.data;
@@ -1130,8 +1137,9 @@ export function createAltLookupResolver({ rpc, maxTables = 1_024, refreshAfterSl
       const tables = {};
       for (const key of keys) {
         const entry = cache.get(key);
-        if (!entry) continue;
-        if (!entry.table.ok) rejected.push({ pubkey: key, reason: entry.table.reason });
+        if (!entry || rejected.some((row) => row.pubkey === key)) continue;
+        if (head !== null && head - entry.fetchedSlot > refreshSlots) rejected.push({ pubkey: key, reason: "ALT_STALE" });
+        else if (!entry.table.ok) rejected.push({ pubkey: key, reason: entry.table.reason });
         else if (!entry.table.active) rejected.push({ pubkey: key, reason: "ALT_DEACTIVATED" });
         else tables[key] = [...entry.table.addresses];
       }
@@ -1140,16 +1148,26 @@ export function createAltLookupResolver({ rpc, maxTables = 1_024, refreshAfterSl
       return { ok: unique.size === 0, tables, rejected: [...unique.values()], rpcCallsTotal: stats.rpcCalls };
     },
     /** Synchronous zero-RTT read of cached, active, clean tables. Unknown keys are simply absent. */
-    toAltTables(pubkeys) {
+    toAltTables(pubkeys, { headSlot = null, targetSlot = headSlot } = {}) {
+      const head = headSlot === null ? null : strictBigInt(headSlot, "headSlot", { min: 0n });
+      const target = targetSlot === null ? head : strictBigInt(targetSlot, "targetSlot", { min: 0n });
+      const freshnessHead = head ?? target;
       const out = {};
       for (const key of pubkeys) {
         const entry = cache.get(key);
-        if (entry?.table.ok && entry.table.active) out[key] = [...entry.table.addresses];
+        if (!entry?.table.ok || !entry.table.active || entry.fetchedSlot === null) continue;
+        if (freshnessHead !== null && freshnessHead - entry.fetchedSlot > refreshSlots) continue;
+        if (target !== null && (entry.fetchedSlot > target || entry.table.lastExtendedSlot > target)) continue;
+        const addresses = target === entry.table.lastExtendedSlot
+          ? entry.table.addresses.slice(0, entry.table.lastExtendedSlotStartIndex)
+          : [...entry.table.addresses];
+        out[key] = addresses;
       }
       return out;
     },
     getCached(pubkey) {
-      return cache.get(pubkey)?.table ?? null;
+      const entry = cache.get(pubkey);
+      return entry ? { ...entry.table, fetchedSlot: entry.fetchedSlot } : null;
     },
     stats() {
       return { ...stats, cachedTables: cache.size, maxTables: limit };
@@ -1289,6 +1307,8 @@ export function runSelfCheck(env = { SOL_JITO_LIVE_ARMED: "0" }) {
     standardRpcRttMs: 85,
     bamElapsedMs: 8,
     txBytes: packed.v0TxBytes,
+    telemetryTsMs: 1_795_996_799_900,
+    nowMs: 1_795_996_800_000,
     env,
   });
   add(

@@ -1105,14 +1105,11 @@ test("Lending liquidations: Kamino is never 0 bp, flash fee follows the FLASH pr
   assert.equal(zero.executable, false);
   assert.equal(zero.reason, "KAMINO_ZERO_FLASH_FEE_UNVERIFIED");
 
-  // Decoded reserve (2 bp protocol + 10% referral) costs strictly more than the 1 bp assumption.
+  // Reject an uncapped decoded rate above the one-basis-point ceiling.
   const sf2 = kaminoFlashFeeSfFromBp(2n);
   const decoded = evaluateLendingLiquidation({ ...klend, kaminoReserve: { flashLoanFeeSf: sf2, referralFeeBps: 1_000n, lendingMarket: KAMINO_MAIN_MARKET } }, jito);
-  assert.equal(decoded.executable, true);
-  assert.equal(decoded.flashFeeSource, "DECODED_RESERVE");
-  assert.ok(decoded.flashFeeUsdMicros > base.flashFeeUsdMicros);
-  assert.equal(decoded.kaminoFlash.totalFee, decoded.flashFeeUsdMicros);
-  assert.ok(decoded.netProfitLamports <= base.netProfitLamports);
+  assert.equal(decoded.executable, false);
+  assert.equal(decoded.reason, "KAMINO_FLASH_FEE_EXCEEDS_1BP_CEILING");
 
   // A decoded zero is accepted as verified on-chain fact.
   const freeReserve = evaluateLendingLiquidation({ ...klend, kaminoReserve: { flashLoanFeeSf: 0n } }, jito);

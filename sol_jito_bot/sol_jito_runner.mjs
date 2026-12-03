@@ -38,6 +38,7 @@ import {
   evaluateDryRunGuard,
   formatLamportsAsSol,
   formatUsdMicros,
+  isBlockedProtocol,
   lamportsToUsdMicrosDown,
   redactUrl,
   serializeJsonSafe,
@@ -84,7 +85,8 @@ import { LeaderScheduleTipController, ROUTE_MODES } from "./leader_tip_controlle
 import {
   DeterministicFailureCache,
   ExactHopQuoteCache,
-  canonicalDependencyContentDigest,
+  canonicalDependencyVersion,
+  exactHopQuoteKey,
 } from "./route_optimizer_cache.mjs";
 import { verifyPreSimInvariants } from "./unsigned_tx_verifier.mjs";
 import { createBlockhashLeaderCache, createLeaderScheduleReader } from "./blockhash_leader_cache.mjs";
@@ -93,6 +95,9 @@ import {
   evalJitoEvLamports,
   loadNativeSpeedKernels,
   nativeSpeedStatus,
+  normalizeCpmmPool,
+  normalizeClmmPool,
+  normalizeDlmmPool,
   solanaClmmQuote,
   solanaCpmmQuote,
   solanaDlmmQuote,
@@ -451,29 +456,22 @@ function deriveOpportunityParams(opportunity, jitoConfig = {}) {
 
   const flashRaw = String(opportunity?.flashProvider || "klend").trim().toLowerCase();
   const flashLender = flashRaw === "klend" ? "kamino" : flashRaw;
-  let flashFeePpm = flashLender === "marginfi" ? 0n : 10n;
-  if (flashLender === "kamino") {
-    const bpCeil = opportunity?.kaminoFlash?.effectiveFeeBpCeil;
-    if (typeof bpCeil === "bigint") {
-      flashFeePpm = bpCeil > 0n ? (bpCeil * 100n <= 100n ? bpCeil * 100n : 100n) : 0n;
-    } else {
-      flashFeePpm = 10n;
-    }
-  }
-  const grossEvLamports =
-    typeof opportunity?.grossProfitLamports === "bigint"
-      ? opportunity.grossProfitLamports
-      : typeof opportunity?.netProfitLamports === "bigint"
-        ? opportunity.netProfitLamports + 100_000n
-        : 450_000n;
+  const flashFeeLamports = opportunity?.flashFeeLamports ?? 0n;
+  const flashFee = opportunity?.kaminoFlash;
+  const uncappedFeePpm = flashFee?.uncappedFeeRatePpm
+    ?? (typeof flashFee?.effectiveFeeBpCeil === "bigint" ? flashFee.effectiveFeeBpCeil * 100n : null);
+  const flashFeePpm = flashLender === "kamino"
+    ? (flashFee?.withinFeeCeiling === true && uncappedFeePpm > 100n ? 100n : uncappedFeePpm ?? 100n)
+    : 0n;
+  const grossEvLamports = opportunity?.surplusBeforeFlashLamports
+    ?? (typeof opportunity?.grossProfitLamports === "bigint" ? opportunity.grossProfitLamports + flashFeeLamports : 0n);
 
   return {
     routeId,
     venues: resolvedVenues,
     flashLender,
     flashFeePpm,
-    flashFeeVerified: true,
-    flashFeeLamports: typeof opportunity?.flashFeeLamports === "bigint" ? opportunity.flashFeeLamports : 0n,
+    flashFeeLamports,
     grossEvLamports,
     baseFeeLamports: opportunity?.jito?.baseFeeLamports ?? SOL_BASE_SIGNATURE_FEE_LAMPORTS,
     priorityFeeLamports: opportunity?.jito?.priorityFeeLamports ?? 15_000n,
@@ -527,6 +525,7 @@ export function evaluateNextgenShadowBundle({
   swqosRttMs = 14,
   standardRpcRttMs = 85,
   bamElapsedMs = 8,
+  slotDurationMs = undefined,
   leaderIsJito = true,
   leaderVerified = true,
   leaderSlot = 310_000_102n,
@@ -534,8 +533,8 @@ export function evaluateNextgenShadowBundle({
   endpoints = DEFAULT_STAKED_ENDPOINTS,
   opportunityKind = null,
   txBytes = null,
-  telemetryTsMs = 1_795_996_799_900,
-  nowMs = 1_795_996_800_000,
+  telemetryTsMs = null,
+  nowMs = Date.now(),
   maxTelemetryAgeMs = 2_000,
   jitoConfig = {},
   env = process.env,
@@ -621,6 +620,7 @@ export function evaluateNextgenShadowBundle({
     swqosRttMs,
     standardRpcRttMs,
     bamElapsedMs,
+    slotDurationMs,
     leaderIsJito,
     leaderVerified,
     leaderSlot,
@@ -628,7 +628,7 @@ export function evaluateNextgenShadowBundle({
     endpoints,
     opportunityKind: resolvedOppKind,
     txBytes: effectiveTxBytes,
-    telemetryTsMs,
+    telemetryTsMs: telemetryTsMs ?? (useBenchmarkFixture ? nowMs : null),
     nowMs,
     maxTelemetryAgeMs,
     env,
@@ -667,7 +667,8 @@ export function evaluateNextgenShadowBundle({
     liveArmed: false,
     liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
     broadcastsAttempted: 0,
-    status: accepted ? "SHADOW_BUNDLE_VERIFIED" : `REJECTED_${reasons[0] || "UNKNOWN"}`,
+    status: accepted ? "SHADOW_ROUTE_SCORED" : `REJECTED_${reasons[0] || "UNKNOWN"}`,
+    zeroRevertBurnVerified: false,
     reasons,
     routeId: resolvedRouteId,
     legacyTxBytes: altPack ? altPack.legacyTxBytes : effectiveTxBytes,
@@ -738,8 +739,8 @@ export function createSolJitoSpeedStack({
       return cache.stop();
     },
     /** Anchors a slot's local monotonic start (from a slot / shred notification) for the controller's phase clock. */
-    markSlot(slot) {
-      return leaderController.markSlotStart(slot);
+    markSlot(slot, startedAtNs = null) {
+      return leaderController.markSlotStart(slot, startedAtNs);
     },
     snapshot({ nowMs = nowFn() } = {}) {
       return {
@@ -757,9 +758,9 @@ export function createSolJitoSpeedStack({
 }
 
 const HOP_KERNELS = Object.freeze({
-  cpmm: { quote: solanaCpmmQuote, direction: () => "in_to_out" },
-  clmm: { quote: solanaClmmQuote, direction: (pool) => (pool?.aToB ? "a_to_b" : "b_to_a") },
-  dlmm: { quote: solanaDlmmQuote, direction: (pool) => (pool?.swapForY ? "x_to_y" : "y_to_x") },
+  cpmm: { quote: solanaCpmmQuote, normalize: normalizeCpmmPool, direction: () => "in_to_out" },
+  clmm: { quote: solanaClmmQuote, normalize: normalizeClmmPool, direction: (pool) => pool[3] ? "a_to_b" : "b_to_a" },
+  dlmm: { quote: solanaDlmmQuote, normalize: normalizeDlmmPool, direction: (pool) => pool[3] ? "x_to_y" : "y_to_x" },
 });
 
 /**
@@ -770,21 +771,43 @@ const HOP_KERNELS = Object.freeze({
 export function quoteHopWithSpeedStack(speedStack, { hopId, kind, pool, amountIn, dependencies = [], freshnessState = "fresh" } = {}) {
   const kernel = HOP_KERNELS[kind];
   if (!kernel) return { ok: false, reason: "UNSUPPORTED_HOP_KIND", cacheHit: false };
-  const contentVersion = canonicalDependencyContentDigest(dependencies);
-  if (speedStack.failures.shouldSkip(hopId, contentVersion)) {
-    return { ok: false, reason: "DETERMINISTIC_FAILURE_CACHED", cacheHit: true, skipped: true };
+  const identifiers = [hopId, pool?.protocol, pool?.venue, pool?.programId];
+  if (Array.isArray(dependencies)) {
+    for (const dep of dependencies) identifiers.push(dep?.address, dep?.owner);
   }
-  const descriptor = { hopId, direction: `${kind}:${kernel.direction(pool)}`, amountIn, dependencies, freshnessState };
-  const res = speedStack.hopQuotes.getOrCompute(descriptor, () => {
-    try {
-      return { ok: true, quote: kernel.quote(amountIn, pool) };
-    } catch (err) {
-      if (err instanceof SpeedKernelRefusal) return { ok: false, reason: `KERNEL_REFUSED: ${err.message}` };
-      throw err;
+  if (identifiers.some(isBlockedProtocol)) return { ok: false, reason: "BLOCKED_PROTOCOL_DRIFT", cacheHit: false };
+  let cached = null;
+  try {
+    const deps = canonicalDependencyVersion(dependencies);
+    if (deps.length && deps.every((dep) => !dep[3])) {
+      const normalized = kernel.normalize(pool);
+      const poolState = JSON.stringify(normalized, (_key, value) => typeof value === "bigint" ? value.toString() : value);
+      const descriptor = { hopId, direction: kind + ":" + kernel.direction(normalized), amountIn, dependencies, freshnessState, poolState };
+      const key = exactHopQuoteKey(descriptor);
+      if (speedStack.failures.shouldSkip(key, key)) {
+        return { ok: false, reason: "DETERMINISTIC_FAILURE_CACHED", cacheHit: true, skipped: true };
+      }
+      cached = { descriptor, key };
+      const hit = speedStack.hopQuotes.get(descriptor);
+      if (hit.hit) return { ok: true, quote: hit.value, cacheHit: true };
     }
-  });
-  if (!res.value.ok) speedStack.failures.record(hopId, contentVersion, { reason: res.value.reason });
-  return { ...res.value, cacheHit: res.hit };
+  } catch (err) {
+    if (!(err instanceof TypeError || err instanceof RangeError || err instanceof SpeedKernelRefusal)) throw err;
+    // Malformed or incomplete dependency evidence must never serve or populate caches.
+  }
+  try {
+    const quote = kernel.quote(amountIn, pool);
+    if (cached) speedStack.hopQuotes.set(cached.descriptor, quote);
+    return { ok: true, quote, cacheHit: false };
+  } catch (err) {
+    if (!(err instanceof SpeedKernelRefusal)) throw err;
+    const reason = "KERNEL_REFUSED: " + err.message;
+    // Cache only explicitly understood, state-deterministic kernel refusals.
+    if (cached && /^(?:reserve(In|Out) must be|zero liquidity where input remains|CPMM reserve(s)? (are|is) zero|CLMM tick|DLMM bin)/i.test(err.message)) {
+      speedStack.failures.record(cached.key, cached.key, { reason });
+    }
+    return { ok: false, reason, cacheHit: false };
+  }
 }
 
 /**
@@ -862,7 +885,7 @@ export function evaluateSpeedStackShadowBundle({
 
   let tables = Array.isArray(lookupTables) ? lookupTables : [];
   if (!Array.isArray(lookupTables) && altPubkeys.length) {
-    const cached = speedStack.altResolver ? speedStack.altResolver.toAltTables(altPubkeys) : {};
+    const cached = speedStack.altResolver ? speedStack.altResolver.toAltTables(altPubkeys, { headSlot: blockhash.contextSlot ?? null, targetSlot }) : {};
     const missing = altPubkeys.filter((k) => !cached[k]);
     if (missing.length) reasons.push("ALT_TABLE_NOT_CACHED");
     tables = Object.entries(cached).map(([key, addresses]) => ({ key, addresses }));
@@ -873,6 +896,9 @@ export function evaluateSpeedStackShadowBundle({
     preSim = verifyPreSimInvariants({ plan, unsignedTx, lookupTables: tables });
     if (!preSim.ok) reasons.push(`PRE_SIM_${preSim.reason}`);
   }
+
+  const zeroRevertBurnVerified = preSim?.ok === true && preSim.serializedBytes > 0 && requireAtomicBundle;
+  if (preSim === null) reasons.push("PRE_SIM_UNVERIFIED");
 
   const landing = planMultiLandSubmission({
     endpoints: landingEndpoints,
@@ -909,6 +935,7 @@ export function evaluateSpeedStackShadowBundle({
         }
       : null,
     jitoEv,
+    zeroRevertBurnVerified,
     preSim: preSim ? { ok: preSim.ok, reason: preSim.reason, serializedBytes: preSim.serializedBytes ?? null, rpcCallsMade: preSim.rpcCallsMade } : null,
     landing,
     liveArmed: false,
@@ -1226,7 +1253,7 @@ export async function runScanOnce({
           opportunity: cand,
           jitoConfig: effectiveJitoConfig,
           leaderSlot: rpcHead?.slot ?? 310_000_102n,
-          telemetryTsMs: scanAtMs - 100,
+          telemetryTsMs: cfg.useSample ? scanAtMs - 100 : cand.routingTelemetry?.observedMs ?? null,
           nowMs: scanAtMs,
           env,
         }),
@@ -1236,11 +1263,7 @@ export async function runScanOnce({
           evaluateSpeedStackShadowBundle({
             speedStack,
             grossProfitLamports:
-              typeof cand.grossProfitLamports === "bigint"
-                ? cand.grossProfitLamports
-                : typeof cand.netProfitLamports === "bigint"
-                  ? cand.netProfitLamports + 100_000n
-                  : 0n,
+              cand.surplusAfterFlashLamports ?? cand.grossProfitLamports ?? 0n,
             protocol: cand.protocol ?? null,
             venue: cand.dexVenue ?? cand.swapVenue ?? null,
             minNetProfitLamports: effectiveJitoConfig.minProfitLamports,
