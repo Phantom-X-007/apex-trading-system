@@ -168,6 +168,8 @@ export function evaluatePegKeeperOpportunity({
     zeroCollateralRequired: true,
     zeroFlashLoanRequired: true,
     estimatedCallerProfitRaw: profitRaw.toString(),
+    rewardDecimals: Number(rewardDecimals),
+    rewardTokenPriceUsdWad: rewardPx,
     grossRewardUsdWad,
     grossRewardUsd: formatBigIntDecimal(grossRewardUsdWad, 18, 6),
     gasUnits: gasU.toString(),

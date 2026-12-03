@@ -1,0 +1,183 @@
+/**
+ * Wave 58 PR-B8 test harness (not a test file): an in-memory EVM JSON-RPC endpoint, a private builder relay that
+ * verifies every X-Flashbots-Signature header, and a sequencer endpoint — all behind one injectable fetch. Nothing
+ * here touches the network.
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  createSigner,
+  functionSelector,
+  parseSignedEip1559,
+  toQuantity,
+  verifyFlashbotsSignatureHeader,
+} from "../../evm_live_signer.mjs";
+
+export const RPC_URL = "https://rpc.live.invalid/v2/SECRET_TOKEN_SHOULD_NEVER_LEAK";
+export const RELAY_URL = "https://relay.live.invalid";
+export const RELAY2_URL = "https://relay2.live.invalid";
+export const SEQUENCER_URL = "https://seq.live.invalid";
+export const GWEI = 1_000_000_000n;
+
+/** Deterministic test keys derived at runtime (no key literal in the source tree). */
+export function testKey(label = "operator") {
+  return `0x${crypto.createHash("sha256").update(`apex-w58-b8-test-key:${label}`).digest("hex")}`;
+}
+
+export function tempDir(prefix = "apex-w58-live-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+export const word = (n) => BigInt(n).toString(16).padStart(64, "0");
+export const wordAddr = (a) => String(a).toLowerCase().replace(/^0x/, "").padStart(64, "0");
+
+const SEL = {
+  operator: functionSelector("operator()"),
+  paused: functionSelector("paused()"),
+  treasury: functionSelector("treasury()"),
+  owner: functionSelector("owner()"),
+};
+
+/**
+ * createMockEvm({ chainId, operatorKey, executor, treasury, owner, balanceWei, baseFeeWei, headNumber, onCall, estimateGas })
+ * onCall({ from, to, data, value }) -> { result: "0x..." } | { revert: "0x<revert data>" } | null (default "0x").
+ */
+export function createMockEvm({
+  chainId = 1,
+  operatorKey = testKey(),
+  executor = null,
+  treasury = "0x7777777777777777777777777777777777777777",
+  owner = "0x8888888888888888888888888888888888888888",
+  paused = false,
+  balanceWei = 3n * 10n ** 18n,
+  baseFeeWei = 10n * GWEI,
+  headNumber = 20_000_000n,
+  onCall = () => null,
+  estimateGas = 250_000n,
+} = {}) {
+  const signer = createSigner(operatorKey);
+  const state = {
+    chainId,
+    signer,
+    executor: executor ? executor.toLowerCase() : null,
+    treasury,
+    owner,
+    paused,
+    balanceWei,
+    baseFeeWei,
+    headNumber,
+    nonce: 0n,
+    pendingNonce: null,
+    receipts: new Map(),
+    known: new Map(),
+    readLog: [],
+    relayLog: [],
+    sequencerLog: [],
+    estimateGas,
+    failBalance: false,
+  };
+  const reply = (id, payload) => ({ status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id, ...payload }) });
+  function handleRead(body) {
+    const { method, params } = body;
+    state.readLog.push(method);
+    switch (method) {
+      case "eth_chainId":
+        return { result: toQuantity(BigInt(state.chainId)) };
+      case "eth_getBlockByNumber":
+        return { result: { number: toQuantity(state.headNumber), baseFeePerGas: toQuantity(state.baseFeeWei), timestamp: toQuantity(1_800_000_000n) } };
+      case "eth_getCode":
+        return { result: state.executor && params[0].toLowerCase() === state.executor ? "0x6080604052" : "0x" };
+      case "eth_getTransactionCount":
+        return { result: toQuantity(params[1] === "pending" && state.pendingNonce !== null ? state.pendingNonce : state.nonce) };
+      case "eth_getBalance":
+        if (state.failBalance) return { error: { code: -32000, message: "balance unavailable" } };
+        return { result: toQuantity(state.balanceWei) };
+      case "eth_getTransactionReceipt":
+        return { result: state.receipts.get(String(params[0]).toLowerCase()) ?? null };
+      case "eth_getTransactionByHash":
+        return { result: state.known.get(String(params[0]).toLowerCase()) ?? null };
+      case "eth_estimateGas":
+        return { result: toQuantity(state.estimateGas) };
+      case "eth_call": {
+        const call = params[0];
+        const to = String(call.to).toLowerCase();
+        if (state.executor && to === state.executor) {
+          if (call.data === SEL.operator) return { result: `0x${wordAddr(state.signer.address)}` };
+          if (call.data === SEL.paused) return { result: `0x${word(state.paused ? 1 : 0)}` };
+          if (call.data === SEL.treasury) return { result: `0x${wordAddr(state.treasury)}` };
+          if (call.data === SEL.owner) return { result: `0x${wordAddr(state.owner)}` };
+        }
+        const out = onCall({ from: call.from, to, data: call.data, value: call.value });
+        if (out?.revert) return { error: { code: 3, message: "execution reverted", data: out.revert } };
+        return { result: out?.result ?? "0x" };
+      }
+      default:
+        return { error: { code: -32601, message: `method ${method} not supported by mock` } };
+    }
+  }
+  function handleRelay(url, body, headers, rawBody) {
+    const header = headers?.["X-Flashbots-Signature"] ?? null;
+    const signedBy = header ? verifyFlashbotsSignatureHeader(header, rawBody) : null;
+    const entry = { url, method: body.method, params: body.params, header, signedBy };
+    state.relayLog.push(entry);
+    if (body.method === "eth_sendBundle") return { result: { bundleHash: `0x${crypto.createHash("sha256").update(rawBody).digest("hex")}` } };
+    if (body.method === "eth_sendPrivateTransaction") return { result: parseSignedEip1559(body.params[0].tx).hash };
+    return { result: parseSignedEip1559(body.params[0]).hash };
+  }
+  function handleSequencer(body) {
+    const parsed = parseSignedEip1559(body.params[0]);
+    state.sequencerLog.push({ method: body.method, hash: parsed.hash, tx: parsed.tx, from: parsed.from });
+    state.known.set(parsed.hash, { hash: parsed.hash, nonce: toQuantity(parsed.tx.nonce) });
+    return { result: parsed.hash };
+  }
+  async function fetchImpl(url, init) {
+    const rawBody = init.body;
+    const body = JSON.parse(rawBody);
+    const host = new URL(url).host;
+    if (host === "rpc.live.invalid") return reply(body.id, handleRead(body));
+    if (host === "relay.live.invalid" || host === "relay2.live.invalid") return reply(body.id, handleRelay(url, body, init.headers, rawBody));
+    if (host === "seq.live.invalid") return reply(body.id, handleSequencer(body));
+    throw new Error(`unexpected host ${host}`);
+  }
+  return {
+    fetchImpl,
+    state,
+    signer,
+    /** Mine `hash` with status 1/0 and advance the account nonce. */
+    mine(hash, status = 1, gasUsed = 210_000n, effectiveGasPrice = 12n * GWEI) {
+      state.receipts.set(hash.toLowerCase(), {
+        transactionHash: hash.toLowerCase(), blockNumber: toQuantity(state.headNumber + 1n), status: status ? "0x1" : "0x0",
+        gasUsed: toQuantity(gasUsed), effectiveGasPrice: toQuantity(effectiveGasPrice),
+      });
+      state.nonce += 1n;
+    },
+    bundleTxs() {
+      return state.relayLog.filter((e) => e.method === "eth_sendBundle").map((e) => e.params[0].txs[0]);
+    },
+  };
+}
+
+/** A complete armed env for one bot prefix (key file, https RPC, private relays, caps). */
+export function armedEnv(prefix, { keyFile, chainId = 1, executor = null, extra = {} } = {}) {
+  const env = {
+    [`${prefix}_LIVE_ARMED`]: "1",
+    [`${prefix}_PRIVATE_KEY_FILE`]: keyFile,
+    [`${prefix}_LIVE_CHAIN_IDS`]: String(chainId),
+    [`${prefix}_LIVE_RPC_URLS_${chainId}`]: RPC_URL,
+    [`${prefix}_SUBMIT_MODE_${chainId}`]: "relays",
+    [`${prefix}_RELAYS_${chainId}`]: `flashbots=${RELAY_URL},titan=${RELAY2_URL}`,
+    [`${prefix}_BUNDLE_BLOCKS`]: "2",
+    ...extra,
+  };
+  if (executor) env[`APEX_EXECUTOR_V3_ADDRESS_${chainId}`] = executor;
+  return env;
+}
+
+export function writeKeyFile(dir, key = testKey()) {
+  const f = path.join(dir, "operator.key");
+  fs.writeFileSync(f, `${key}\n`, { mode: 0o600 });
+  return f;
+}

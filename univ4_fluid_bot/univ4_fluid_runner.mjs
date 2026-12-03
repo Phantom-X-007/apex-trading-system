@@ -3,11 +3,15 @@
  * APEX Wave 18-A — Unified Coalesced Dry-Run Runner for Uniswap V4 Singleton Flash-Accounting,
  * Fluid DEX / Vault Liquidation, and RedStone Atom OEV Bid Calibration (Pure Lane A).
  *
- * Security & Lane A Guarantees:
- *   - Strictly DISARMED by default (`UNIV4_FLUID_LIVE_ARMED=0`). Any set value !== "0" exits
- *     non-zero immediately (fail-closed) before any RPC call or disk write.
- *   - ZERO private key reads, ZERO signing, ZERO transaction broadcasting
- *     (`LIVE_BROADCAST_CAPABLE === false`, read-only JSON-RPC allowlist).
+ * Security guarantees (Lane B since Wave 58 PR-B8):
+ *   - Strictly DISARMED by default (`UNIV4_FLUID_LIVE_ARMED=0`). Any value other than "0" / "1" exits non-zero
+ *     immediately (fail-closed) before any RPC call or disk write; "1" arms ONLY after the shared live preflight
+ *     (keepers_evm/evm_live_signer.mjs: key, https RPC, private relay / sequencer, caps, V3 executor) passes and never
+ *     with --sample, else exit 2 before any I/O.
+ *   - The scan plane never reads a key, signs or broadcasts (`LIVE_BROADCAST_CAPABLE === false`, read-only JSON-RPC
+ *     allowlist). Armed, executable UniV4 / Fluid candidates with an owner-verified route go through
+ *     ApexAtomicFlashExecutorV3 (executeUniV4Unlock / executeFlashSteps / executeBatchSteps): profit probe, minProfit,
+ *     caps, signing, durable journal and X-Flashbots-Signature private submission in the live session.
  *   - Enforces HALT file (`state/paper/univ4_fluid_bot/HALT`) and atomic persisted rolling
  *     revert-gas circuit breaker (`state/paper/univ4_fluid_bot/breaker_state.json`).
  *   - Writes atomic `state/paper/univ4_fluid_bot/keeper_status.json` and size-rotated
@@ -50,6 +54,10 @@ import {
   verifyUnlockDeltaInvariant,
 } from "./univ4_scanner.mjs";
 import { FLUID_VAULT_SMART_BOTH, scanFluidOpportunities } from "./fluid_dex_scanner.mjs";
+import {
+  LiveSignerError, defaultHaltFiles, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+} from "../keepers_evm/evm_live_signer.mjs";
+import { buildUniv4FluidLivePlans, loadUniv4FluidRoutes, univ4FluidLiveSpec } from "./univ4_fluid_live_plans.mjs";
 import { scanOevAuctions } from "./oev_bid_engine.mjs";
 import {
   HARD_MAX_HOOK_SLIPPAGE_BP,
@@ -1545,9 +1553,11 @@ export async function runScanOnce({
   breaker = null,
   wsHead = null,
   now = () => Date.now(),
+  live = null,
 } = {}) {
   const cfg = config || loadRunnerConfig(env);
   enforceDisarmedMode(env);
+  let liveExecution = null;
 
   const safetyBreaker =
     breaker ||
@@ -1708,15 +1718,30 @@ export async function runScanOnce({
         }),
       );
     }
+
+    // Armed only: route-carrying UniV4 / Fluid candidates go to the live session (V3 executor, atomic minProfit).
+    if (live) {
+      const feedById = new Map(
+        [...(feed.univ4Opportunities || []), ...(feed.fluidDexSpreads || []), ...(feed.fluidVaultLiquidations || [])]
+          .filter((o) => o && o.opportunityId)
+          .map((o) => [o.opportunityId, o]),
+      );
+      const gateById = new Map(nextgenHookOevEvaluations.filter((e) => e.opportunityId).map((e) => [e.opportunityId, e]));
+      try {
+        liveExecution = await live.execute({ candidates, feedById, gateById });
+      } catch (err) {
+        liveExecution = { error: errText(err, 200), planned: 0, broadcast: 0, results: [] };
+      }
+    }
   }
 
   const statusPayload = {
     schema: SCHEMA,
     updatedUtc: new Date(scanAtMs).toISOString(),
     timestampMs: scanAtMs,
-    mode: "DISARMED_DRY_RUN_ONLY",
-    liveArmed: false,
-    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    mode: live ? "LIVE_ARMED_V3_EXECUTOR" : "DISARMED_DRY_RUN_ONLY",
+    liveArmed: Boolean(live),
+    liveBroadcastCapable: live ? true : LIVE_BROADCAST_CAPABLE,
     rpcEndpoints: activeRpc ? activeRpc.redactedUrls || [activeRpc.redacted] : cfg.rpcUrls.map(redactUrl),
     triggerSource: wsHead ? "ws_newHeads" : "http_poll",
     rpcHead,
@@ -1762,7 +1787,8 @@ export async function runScanOnce({
       evaluations: nextgenHookOevEvaluations,
     },
     dryRunGuardDecisionsCount: guardDecisions.length,
-    broadcastsAttempted: 0,
+    broadcastsAttempted: liveExecution?.broadcast ?? 0,
+    ...(live ? { liveExecution, ...live.statusFields() } : {}),
   };
 
   atomicWriteJson(cfg.statusPath, statusPayload);
@@ -1777,7 +1803,7 @@ export async function runScanOnce({
       univ4Executable: univ4Summary.executableCount,
       fluidExecutable: fluidSummary.executableCount,
       oevBiddable: oevSummary.biddableCount,
-      broadcastsAttempted: 0,
+      broadcastsAttempted: liveExecution?.broadcast ?? 0,
     },
     { maxBytes: cfg.maxLogBytes, maxFiles: cfg.maxLogFiles },
   );
@@ -2287,24 +2313,84 @@ export function scanMultiHopUniV4FluidCycles({
 // CLI Entrypoint
 // -----------------------------------------------------------------------------
 
+/**
+ * Open the armed live session of univ4_fluid_bot (after resolveLiveArming passed). Routes are parsed before any key
+ * is read; reverted live transactions charge this bot's safety breaker.
+ */
+export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps = {} }) {
+  const routes = loadUniv4FluidRoutes(env);
+  const nativeUsdMicro = nativeUsdMicroFromEnv(env, "UNIV4_FLUID", null);
+  const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "UNIV4_FLUID", cid, null)]));
+  const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
+  const bridge = {
+    check: () => breaker.check(),
+    recordRevert: ({ chainId, gasCostWei }) => {
+      const usdMicro = nativeUsdFor(chainId) ?? 5_000_000_000n;
+      breaker.recordRevert({ gasUsdMicros: weiToUsdUnits(gasCostWei, usdMicro, 6), reason: "LIVE_TX_REVERTED" });
+    },
+    recordSuccess: () => breaker.recordSuccess(),
+  };
+  const haltFiles = deps.live?.haltFiles ?? [
+    ...new Set([
+      ...defaultHaltFiles({ stateDir: cfg.stateDir, ...(deps.live?.repoRoot ? { repoRoot: deps.live.repoRoot } : {}) }),
+      ...(cfg.haltPath ? [path.resolve(cfg.haltPath)] : []),
+    ]),
+  ];
+  const session = await openEvmLiveSession({
+    config: armedConfig,
+    env,
+    stateDir: cfg.stateDir,
+    deps: {
+      ...(deps.live ?? {}),
+      haltFiles,
+      now: deps.now,
+      breaker: bridge,
+      onEvent: (ev) => {
+        try {
+          appendRotatedEvent(cfg.eventsPath, ev, { maxBytes: cfg.maxLogBytes, maxFiles: cfg.maxLogFiles });
+        } catch {
+          // the event log never blocks the signer
+        }
+      },
+    },
+  });
+  const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
+  return {
+    signerAddress: session.signerAddress,
+    chains: session.chains,
+    session,
+    async execute({ candidates, feedById, gateById }) {
+      const built = buildUniv4FluidLivePlans({ candidates, feedById, routes, executorByChain, gateById, nativeUsdMicro: nativeUsdFor });
+      const res = await session.executePlans(built.plans);
+      return { ...res, planSkips: built.skipped };
+    },
+    statusFields: () => session.statusFields(),
+    close: () => session.close(),
+  };
+}
+
 export async function main(argv = process.argv.slice(2), env = process.env, deps = {}) {
   let cli;
   let cfg;
+  let arming = { armed: false, config: null };
   try {
-    // Hard fail-closed check BEFORE anything else
-    enforceDisarmedMode(env);
+    // Hard fail-closed check BEFORE anything else: UNIV4_FLUID_LIVE_ARMED=1 needs the complete live preflight and is
+    // never honoured with --sample (LIVE_ARMED_REFUSED, exit 2); every other non-"0" value is refused as before.
     cli = parseCliArgs(argv);
-    cfg = loadRunnerConfig(env, {
+    arming = resolveLiveArming(env, univ4FluidLiveSpec(env), { sampleMode: cli.useSample || env.UNIV4_FLUID_USE_SAMPLE === "1" });
+    if (!arming.armed) enforceDisarmedMode(env);
+    cfg = loadRunnerConfig(arming.armed ? scanPlaneEnv(env, "UNIV4_FLUID_LIVE_ARMED") : env, {
       pollMs: cli.pollMs,
       stateDir: cli.stateDir,
       useSample: cli.useSample,
     });
   } catch (err) {
-    const code = err instanceof LiveArmViolationError ? 2 : 1;
+    const code = err instanceof LiveArmViolationError || (err instanceof LiveSignerError && err.code === "LIVE_ARMED_REFUSED") ? 2 : 1;
     process.stderr.write(`[univ4_fluid_runner] FATAL: ${errText(err, 240)}\n`);
     process.exitCode = code;
     return { ok: false, exitCode: code, error: errText(err, 240) };
   }
+  const scanEnv = arming.armed ? scanPlaneEnv(env, "UNIV4_FLUID_LIVE_ARMED") : env;
 
   const breaker = createSafetyBreaker({
     statePath: cfg.breakerStatePath,
@@ -2315,10 +2401,27 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     now: deps.now,
   });
 
+  let live = null;
+  if (arming.armed) {
+    try {
+      live = await openUniv4FluidLive({ env, cfg, armedConfig: arming.config, breaker, deps });
+    } catch (err) {
+      const msg = `LIVE_ARMED_REFUSED: live preflight failed (${err?.code || "ERROR"}: ${errText(err, 200)})`;
+      process.stderr.write(`[univ4_fluid_runner] FATAL: ${msg}\n`);
+      process.exitCode = 2;
+      return { ok: false, exitCode: 2, error: msg };
+    }
+    process.stderr.write(`[univ4_fluid_runner] LIVE ARMED: signer ${maskAddress(live.signerAddress)} on chain(s) ${live.chains.join(",")}\n`);
+  }
+
   if (cli.once) {
-    const res = await runScanOnce({ env, config: cfg, breaker, rpc: deps.rpc ?? null, inputs: deps.inputs ?? null, now: deps.now });
-    process.stdout.write(`${redactUrl(serializeJsonSafe(res.status, 0))}\n`);
-    return { ok: true, exitCode: 0, status: res.status };
+    try {
+      const res = await runScanOnce({ env: scanEnv, config: cfg, breaker, rpc: deps.rpc ?? null, inputs: deps.inputs ?? null, now: deps.now, live });
+      process.stdout.write(`${redactUrl(serializeJsonSafe(res.status, 0))}\n`);
+      return { ok: true, exitCode: 0, status: res.status };
+    } finally {
+      live?.close();
+    }
   }
 
   let pendingWsHead = null;
@@ -2327,13 +2430,14 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       const wsHead = pendingWsHead;
       pendingWsHead = null;
       await runScanOnce({
-        env,
+        env: scanEnv,
         config: cfg,
         breaker,
         rpc: deps.rpc ?? null,
         inputs: deps.inputs ?? null,
         wsHead,
         now: deps.now,
+        live,
       });
     },
     {
@@ -2348,7 +2452,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     wsTrigger = createWsNewHeadsTrigger({
       urls: cfg.wsUrls,
       WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
-      env,
+      env: scanEnv,
       onHead: (h) => {
         pendingWsHead = h;
         void loop.trigger();
@@ -2367,6 +2471,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   const shutdown = () => {
     clearInterval(timer);
     if (wsTrigger) wsTrigger.close();
+    live?.close();
     process.removeListener("SIGINT", shutdown);
     process.removeListener("SIGTERM", shutdown);
     process.exitCode = 0;

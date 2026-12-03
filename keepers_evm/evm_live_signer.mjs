@@ -1,0 +1,2052 @@
+/**
+ * APEX Wave 58 PR-B8 (Lane B) — zero-dependency EVM live signer, private-builder broadcaster and OMS safety layer
+ * shared by the five Stage 1 EVM bots (keepers_evm, evm_hidden_edges_bot, univ4_fluid_bot, oracle_rebase_bot,
+ * stablecoin_depeg_bot). Pure Node 22 ESM; the only imports are node: built-ins (node:crypto supplies HMAC-SHA256
+ * for RFC 6979). No node_modules, no ethers.
+ *
+ *   - Keccak-256 exactly as Ethereum uses it (original Keccak pad10*1 with the 0x01 domain byte — NOT NIST SHA3-256,
+ *     which pads with 0x06): keccak256("") = c5d24601...5d85a470.
+ *   - secp256k1 ECDSA over BigInt Jacobian coordinates: RFC 6979 deterministic nonces (HMAC-SHA256), mandatory low-s
+ *     (s <= n/2, flipping yParity), yParity in {0, 1}, public-key recovery, and EIP-55 addresses from
+ *     keccak256(uncompressed 64-byte key)[12:]. Every signature is recovered and compared with the signer before it
+ *     can leave the process.
+ *   - RLP and EIP-1559 type-2 transactions: the signing hash is keccak256(0x02 || rlp([chainId, nonce,
+ *     maxPriorityFeePerGas, maxFeePerGas, gasLimit, to, value, data, accessList])) and the transaction hash
+ *     keccak256(raw) is known BEFORE anything is sent.
+ *   - EIP-191 personal_sign and the Flashbots `X-Flashbots-Signature: <address>:<sig of keccak256(body)>` header.
+ *   - Submission: eth_sendBundle / eth_sendPrivateTransaction / eth_sendPrivateRawTransaction to configured private
+ *     builders; eth_sendRawTransaction only to endpoints explicitly configured as a chain's sequencer, or to the
+ *     public mempool only with an explicit per-chain opt-in. Endpoints must be https:// (plain http:// only to a
+ *     loopback host) and may never carry user:pass@; every URL that reaches a log or a status file is redacted.
+ *   - OMS safety (mirrors mev_bot/v3): the key is read from a file or the environment and lives only inside a closure
+ *     (never logged, serialized, or shown by util.inspect); eth_call simulation, gas caps and profit checks run before
+ *     signing; a durable pre-send journal (fsync + atomic rename + read-back) keyed by the deterministic transaction
+ *     hash is written BEFORE the first byte is broadcast and is reconciled on start and every tick by lookup
+ *     (receipt / transaction / nonce) — never by a blind resend; an exclusive OS signer lock per (chainId, address)
+ *     (atomic hard link + `.reap` dead-holder cleanup, shared with mev_bot/v3); fail-closed GLOBAL_HALT, mev_bot HALT
+ *     and bot HALT probes (any stat error other than ENOENT counts as halted); and live operator gas telemetry
+ *     (`gas_balance_base_units` + `gasObservedAtMs`, present only while fresh) for deploy/fleet_supervisor.mjs.
+ *
+ * Nothing in this module arms anything: a session exists only after a bot's own `*_LIVE_ARMED=1` preflight passed.
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { inspect } from "node:util";
+
+export const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+export const REPO_ROOT = path.resolve(MODULE_DIR, "..");
+export const EVM_LIVE_SIGNER_SCHEMA = "APEX_EVM_LIVE_SIGNER_V1";
+export const PENDING_TX_SCHEMA = "APEX_EVM_LIVE_PENDING_TX_V1";
+export const DEFAULT_SIGNER_LOCK_DIR = path.join(REPO_ROOT, "state", "paper");
+export const DEFAULT_TELEMETRY_MAX_AGE_MS = 30_000;
+export const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+export const MAX_UINT256 = (1n << 256n) - 1n;
+export const GWEI = 1_000_000_000n;
+export const WEI_PER_ETH = 10n ** 18n;
+
+const lc = (s) => String(s ?? "").toLowerCase();
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+const HEX_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+const HEX_QTY_RE = /^0x[0-9a-fA-F]{1,64}$/;
+
+/** A typed failure: `code` is a stable machine code; the message never carries key material or a raw URL. */
+export class LiveSignerError extends Error {
+  constructor(code, message = code) {
+    super(`${code}: ${message}`.slice(0, 400));
+    this.name = "LiveSignerError";
+    this.code = code;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Bytes / hex helpers
+// ---------------------------------------------------------------------------------------------------------------
+export function hexToBytes(hex) {
+  if (typeof hex !== "string" || !HEX_RE.test(hex)) throw new LiveSignerError("BAD_HEX", "expected 0x-prefixed even-length hex");
+  return Uint8Array.from(Buffer.from(hex.slice(2), "hex"));
+}
+
+export function bytesToHex(bytes) {
+  return `0x${Buffer.from(bytes).toString("hex")}`;
+}
+
+export function concatBytes(...parts) {
+  return Uint8Array.from(Buffer.concat(parts.map((p) => Buffer.from(p))));
+}
+
+export function utf8Bytes(s) {
+  return Uint8Array.from(Buffer.from(String(s), "utf8"));
+}
+
+/** Big-endian bytes of a non-negative BigInt: minimal (0 -> empty) or left-padded to `len`. */
+export function bigintToBytes(n, len = null) {
+  if (typeof n !== "bigint" || n < 0n) throw new LiveSignerError("BAD_INTEGER", "expected a non-negative BigInt");
+  let hex = n === 0n ? "" : n.toString(16);
+  if (hex.length % 2) hex = `0${hex}`;
+  if (len !== null) {
+    if (hex.length > len * 2) throw new LiveSignerError("INTEGER_OVERFLOW", `value does not fit in ${len} bytes`);
+    hex = hex.padStart(len * 2, "0");
+  }
+  return Uint8Array.from(Buffer.from(hex, "hex"));
+}
+
+export function bytesToBigInt(bytes) {
+  return bytes.length === 0 ? 0n : BigInt(`0x${Buffer.from(bytes).toString("hex")}`);
+}
+
+export function toQuantity(n) {
+  const v = typeof n === "bigint" ? n : BigInt(n);
+  if (v < 0n) throw new LiveSignerError("BAD_INTEGER", "negative quantity");
+  return `0x${v.toString(16)}`;
+}
+
+export function parseQuantity(v, what = "quantity") {
+  if (typeof v === "string" && HEX_QTY_RE.test(v)) return BigInt(v);
+  if (typeof v === "string" && v === "0x0") return 0n;
+  throw new LiveSignerError("MALFORMED_QUANTITY", `${what} is not a hex quantity`);
+}
+
+/** A masked address for status files and logs (house style: never a full address in a viewer-visible document). */
+export function maskAddress(a) {
+  const s = lc(a);
+  return ADDRESS_RE.test(s) ? `${s.slice(0, 6)}…${s.slice(-4)}` : "0x?";
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Keccak-256 (Ethereum): keccak-f[1600] on 25 64-bit lanes held as (lo, hi) uint32 pairs, rate 136, pad 0x01..0x80
+// ---------------------------------------------------------------------------------------------------------------
+const KECCAK_RC = [
+  "0000000000000001", "0000000000008082", "800000000000808a", "8000000080008000", "000000000000808b", "0000000080000001",
+  "8000000080008081", "8000000000008009", "000000000000008a", "0000000000000088", "0000000080008009", "000000008000000a",
+  "000000008000808b", "800000000000008b", "8000000000008089", "8000000000008003", "8000000000008002", "8000000000000080",
+  "000000000000800a", "800000008000000a", "8000000080008081", "8000000000008080", "0000000080000001", "8000000080008008",
+];
+const RC_HI = Uint32Array.from(KECCAK_RC, (h) => parseInt(h.slice(0, 8), 16));
+const RC_LO = Uint32Array.from(KECCAK_RC, (h) => parseInt(h.slice(8), 16));
+// rho rotation offsets, lane index x + 5y
+const KECCAK_ROT = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14];
+const KECCAK_RATE = 136;
+
+function keccakF1600(sLo, sHi) {
+  const cLo = new Uint32Array(5);
+  const cHi = new Uint32Array(5);
+  const bLo = new Uint32Array(25);
+  const bHi = new Uint32Array(25);
+  for (let round = 0; round < 24; round++) {
+    // theta
+    for (let x = 0; x < 5; x++) {
+      cLo[x] = sLo[x] ^ sLo[x + 5] ^ sLo[x + 10] ^ sLo[x + 15] ^ sLo[x + 20];
+      cHi[x] = sHi[x] ^ sHi[x + 5] ^ sHi[x + 10] ^ sHi[x + 15] ^ sHi[x + 20];
+    }
+    for (let x = 0; x < 5; x++) {
+      const nLo = cLo[(x + 1) % 5];
+      const nHi = cHi[(x + 1) % 5];
+      const dLo = cLo[(x + 4) % 5] ^ ((nLo << 1) | (nHi >>> 31));
+      const dHi = cHi[(x + 4) % 5] ^ ((nHi << 1) | (nLo >>> 31));
+      for (let y = 0; y < 25; y += 5) {
+        sLo[x + y] ^= dLo;
+        sHi[x + y] ^= dHi;
+      }
+    }
+    // rho + pi: B[y, 2x + 3y] = rot(A[x, y], r[x, y])
+    for (let x = 0; x < 5; x++) {
+      for (let y = 0; y < 5; y++) {
+        const i = x + 5 * y;
+        const n = KECCAK_ROT[i];
+        const lo = sLo[i];
+        const hi = sHi[i];
+        let rLo;
+        let rHi;
+        if (n === 0) {
+          rLo = lo;
+          rHi = hi;
+        } else if (n < 32) {
+          rLo = (lo << n) | (hi >>> (32 - n));
+          rHi = (hi << n) | (lo >>> (32 - n));
+        } else if (n === 32) {
+          rLo = hi;
+          rHi = lo;
+        } else {
+          const m = n - 32;
+          rLo = (hi << m) | (lo >>> (32 - m));
+          rHi = (lo << m) | (hi >>> (32 - m));
+        }
+        const j = y + 5 * ((2 * x + 3 * y) % 5);
+        bLo[j] = rLo;
+        bHi[j] = rHi;
+      }
+    }
+    // chi
+    for (let y = 0; y < 25; y += 5) {
+      for (let x = 0; x < 5; x++) {
+        sLo[x + y] = bLo[x + y] ^ (~bLo[((x + 1) % 5) + y] & bLo[((x + 2) % 5) + y]);
+        sHi[x + y] = bHi[x + y] ^ (~bHi[((x + 1) % 5) + y] & bHi[((x + 2) % 5) + y]);
+      }
+    }
+    // iota
+    sLo[0] ^= RC_LO[round];
+    sHi[0] ^= RC_HI[round];
+  }
+}
+
+function keccakAbsorbBlock(sLo, sHi, block, off) {
+  for (let k = 0; k < KECCAK_RATE; k++) {
+    const lane = k >> 3;
+    const b = k & 7;
+    if (b < 4) sLo[lane] ^= block[off + k] << (8 * b);
+    else sHi[lane] ^= block[off + k] << (8 * (b - 4));
+  }
+}
+
+/** keccak256(bytes) -> 32-byte Uint8Array (Ethereum Keccak, domain byte 0x01). */
+export function keccak256(input) {
+  const data = typeof input === "string" ? hexToBytes(input) : input;
+  if (!(data instanceof Uint8Array)) throw new LiveSignerError("BAD_INPUT", "keccak256 takes a Uint8Array or 0x hex");
+  const sLo = new Uint32Array(25);
+  const sHi = new Uint32Array(25);
+  const full = data.length - (data.length % KECCAK_RATE);
+  for (let off = 0; off < full; off += KECCAK_RATE) {
+    keccakAbsorbBlock(sLo, sHi, data, off);
+    keccakF1600(sLo, sHi);
+  }
+  const last = new Uint8Array(KECCAK_RATE);
+  last.set(data.subarray(full));
+  last[data.length - full] ^= 0x01;
+  last[KECCAK_RATE - 1] ^= 0x80;
+  keccakAbsorbBlock(sLo, sHi, last, 0);
+  keccakF1600(sLo, sHi);
+  const out = new Uint8Array(32);
+  for (let lane = 0; lane < 4; lane++) {
+    for (let b = 0; b < 4; b++) {
+      out[lane * 8 + b] = (sLo[lane] >>> (8 * b)) & 0xff;
+      out[lane * 8 + 4 + b] = (sHi[lane] >>> (8 * b)) & 0xff;
+    }
+  }
+  return out;
+}
+
+export function keccak256Hex(input) {
+  return bytesToHex(keccak256(input));
+}
+
+/** The 4-byte selector of a canonical Solidity signature, e.g. "transfer(address,uint256)" -> 0xa9059cbb. */
+export function functionSelector(signature) {
+  return bytesToHex(keccak256(utf8Bytes(signature)).subarray(0, 4));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Addresses (EIP-55)
+// ---------------------------------------------------------------------------------------------------------------
+export function toChecksumAddress(address) {
+  if (typeof address !== "string" || !ADDRESS_RE.test(address)) throw new LiveSignerError("BAD_ADDRESS", "not a 20-byte 0x address");
+  const lower = address.slice(2).toLowerCase();
+  const h = keccak256(utf8Bytes(lower));
+  let out = "0x";
+  for (let i = 0; i < 40; i++) {
+    const nibble = (h[i >> 1] >> (i % 2 === 0 ? 4 : 0)) & 0xf;
+    out += nibble >= 8 ? lower[i].toUpperCase() : lower[i];
+  }
+  return out;
+}
+
+/** A 20-byte hex address that is all-lowercase, all-uppercase, or valid EIP-55 mixed case (a bad checksum is refused). */
+export function isValidAddress(address, { allowZero = false } = {}) {
+  if (typeof address !== "string" || !ADDRESS_RE.test(address)) return false;
+  if (!allowZero && lc(address) === ZERO_ADDRESS) return false;
+  const body = address.slice(2);
+  if (body === body.toLowerCase() || body === body.toUpperCase()) return true;
+  return toChecksumAddress(address) === address;
+}
+
+export function normalizeAddress(address, what = "address", { allowZero = false } = {}) {
+  if (!isValidAddress(address, { allowZero })) throw new LiveSignerError("BAD_ADDRESS", `${what} must be a ${allowZero ? "" : "non-zero "}hex address with a valid checksum`);
+  return lc(address);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// secp256k1
+// ---------------------------------------------------------------------------------------------------------------
+const SECP_P = 2n ** 256n - 2n ** 32n - 977n;
+const SECP_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const SECP_GX = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
+const SECP_GY = 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n;
+const SECP_HALF_N = SECP_N >> 1n;
+export const SECP256K1 = Object.freeze({ P: SECP_P, N: SECP_N, HALF_N: SECP_HALF_N, GX: SECP_GX, GY: SECP_GY });
+
+const modP = (a) => {
+  const r = a % SECP_P;
+  return r < 0n ? r + SECP_P : r;
+};
+const modN = (a) => {
+  const r = a % SECP_N;
+  return r < 0n ? r + SECP_N : r;
+};
+
+function invMod(a, m) {
+  let r0 = ((a % m) + m) % m;
+  if (r0 === 0n) throw new LiveSignerError("NOT_INVERTIBLE", "zero has no modular inverse");
+  let r1 = m;
+  let s0 = 1n;
+  let s1 = 0n;
+  while (r1 !== 0n) {
+    const q = r0 / r1;
+    [r0, r1] = [r1, r0 - q * r1];
+    [s0, s1] = [s1, s0 - q * s1];
+  }
+  if (r0 !== 1n) throw new LiveSignerError("NOT_INVERTIBLE", "value is not invertible");
+  return ((s0 % m) + m) % m;
+}
+
+function powMod(base, exp, m) {
+  let result = 1n;
+  let b = ((base % m) + m) % m;
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % m;
+    b = (b * b) % m;
+    e >>= 1n;
+  }
+  return result;
+}
+
+const J_INF = Object.freeze({ x: 0n, y: 1n, z: 0n });
+
+function jDouble(p) {
+  if (p.z === 0n || p.y === 0n) return J_INF;
+  const a = modP(p.x * p.x);
+  const b = modP(p.y * p.y);
+  const c = modP(b * b);
+  const t = p.x + b;
+  const d = modP(2n * (t * t - a - c));
+  const e = modP(3n * a);
+  const f = modP(e * e);
+  const x3 = modP(f - 2n * d);
+  const y3 = modP(e * (d - x3) - 8n * c);
+  const z3 = modP(2n * p.y * p.z);
+  return { x: x3, y: y3, z: z3 };
+}
+
+function jAdd(p, q) {
+  if (p.z === 0n) return q;
+  if (q.z === 0n) return p;
+  const z1z1 = modP(p.z * p.z);
+  const z2z2 = modP(q.z * q.z);
+  const u1 = modP(p.x * z2z2);
+  const u2 = modP(q.x * z1z1);
+  const s1 = modP(p.y * q.z * z2z2);
+  const s2 = modP(q.y * p.z * z1z1);
+  const h = modP(u2 - u1);
+  const rr = modP(2n * (s2 - s1));
+  if (h === 0n) return rr === 0n ? jDouble(p) : J_INF;
+  const i = modP(4n * h * h);
+  const j = modP(h * i);
+  const v = modP(u1 * i);
+  const x3 = modP(rr * rr - j - 2n * v);
+  const y3 = modP(rr * (v - x3) - 2n * s1 * j);
+  const zs = p.z + q.z;
+  const z3 = modP((zs * zs - z1z1 - z2z2) * h);
+  return { x: x3, y: y3, z: z3 };
+}
+
+function jToAffine(p) {
+  if (p.z === 0n) return null;
+  const zi = invMod(p.z, SECP_P);
+  const zi2 = modP(zi * zi);
+  return { x: modP(p.x * zi2), y: modP(p.y * zi2 * zi) };
+}
+
+function windowTable(affine) {
+  const base = { x: affine.x, y: affine.y, z: 1n };
+  const table = [J_INF, base];
+  for (let i = 2; i < 16; i++) table.push(jAdd(table[i - 1], base));
+  return table;
+}
+
+let G_TABLE = null;
+
+/** k * P for an affine point P and 1 <= k < n (4-bit fixed window over Jacobian coordinates). */
+function scalarMul(affine, k, table = null) {
+  if (typeof k !== "bigint" || k <= 0n || k >= SECP_N) throw new LiveSignerError("BAD_SCALAR", "scalar out of range");
+  const t = table ?? windowTable(affine);
+  let acc = J_INF;
+  for (let shift = 252n; shift >= 0n; shift -= 4n) {
+    if (acc.z !== 0n) acc = jDouble(jDouble(jDouble(jDouble(acc))));
+    const nib = Number((k >> shift) & 0xfn);
+    if (nib) acc = jAdd(acc, t[nib]);
+  }
+  return acc;
+}
+
+function mulG(k) {
+  if (!G_TABLE) G_TABLE = windowTable({ x: SECP_GX, y: SECP_GY });
+  return scalarMul({ x: SECP_GX, y: SECP_GY }, k, G_TABLE);
+}
+
+function onCurve(pt) {
+  return pt && modP(pt.y * pt.y - (pt.x * pt.x * pt.x + 7n)) === 0n;
+}
+
+/** The uncompressed 64-byte public key (x || y) of a private scalar. */
+export function publicKeyFromPrivate(d) {
+  const pt = jToAffine(mulG(d));
+  if (!onCurve(pt)) throw new LiveSignerError("CURVE_ERROR", "derived point is not on secp256k1");
+  return concatBytes(bigintToBytes(pt.x, 32), bigintToBytes(pt.y, 32));
+}
+
+/** 0x + last 20 bytes of keccak256(uncompressed 64-byte public key), EIP-55 checksummed. */
+export function addressFromPublicKey(pub64) {
+  if (!(pub64 instanceof Uint8Array) || pub64.length !== 64) throw new LiveSignerError("BAD_PUBKEY", "expected 64 bytes x || y");
+  return toChecksumAddress(bytesToHex(keccak256(pub64).subarray(12)));
+}
+
+function hmacSha256(key, ...msgs) {
+  const h = crypto.createHmac("sha256", Buffer.from(key));
+  for (const m of msgs) h.update(Buffer.from(m));
+  return new Uint8Array(h.digest());
+}
+
+/** RFC 6979 section 3.2 candidate nonces for secp256k1 + SHA-256 (qlen = hlen = 256, so bits2int is the identity). */
+function* rfc6979Nonces(d, digest32) {
+  const x = bigintToBytes(d, 32);
+  const h1 = bigintToBytes(modN(bytesToBigInt(digest32)), 32);
+  let v = new Uint8Array(32).fill(1);
+  let k = new Uint8Array(32);
+  k = hmacSha256(k, v, Uint8Array.of(0x00), x, h1);
+  v = hmacSha256(k, v);
+  k = hmacSha256(k, v, Uint8Array.of(0x01), x, h1);
+  v = hmacSha256(k, v);
+  for (;;) {
+    v = hmacSha256(k, v);
+    const cand = bytesToBigInt(v);
+    if (cand >= 1n && cand < SECP_N) yield cand;
+    k = hmacSha256(k, v, Uint8Array.of(0x00));
+    v = hmacSha256(k, v);
+  }
+}
+
+/** Deterministic low-s ECDSA over a 32-byte digest: { r, s, yParity } with s <= n/2 and yParity in {0, 1}. */
+function ecdsaSignDigest(digest32, d) {
+  if (!(digest32 instanceof Uint8Array) || digest32.length !== 32) throw new LiveSignerError("BAD_DIGEST", "digest must be 32 bytes");
+  const z = modN(bytesToBigInt(digest32));
+  for (const k of rfc6979Nonces(d, digest32)) {
+    const R = jToAffine(mulG(k));
+    if (!R) continue;
+    const r = modN(R.x);
+    if (r === 0n) continue;
+    let s = modN(invMod(k, SECP_N) * modN(z + r * d));
+    if (s === 0n) continue;
+    if (R.x >= SECP_N) continue; // an overflowed R.x has no Ethereum yParity encoding (probability ~2^-128)
+    let yParity = Number(R.y & 1n);
+    if (s > SECP_HALF_N) {
+      s = SECP_N - s;
+      yParity ^= 1;
+    }
+    return { r, s, yParity };
+  }
+  throw new LiveSignerError("SIGN_FAILED", "no valid nonce"); // unreachable
+}
+
+/** ecrecover: the affine public key that produced `sig` over `digest32` (throws on any malformed input). */
+export function recoverPublicKey(digest32, { r, s, yParity }) {
+  if (!(digest32 instanceof Uint8Array) || digest32.length !== 32) throw new LiveSignerError("BAD_DIGEST", "digest must be 32 bytes");
+  if (typeof r !== "bigint" || typeof s !== "bigint" || r <= 0n || r >= SECP_N || s <= 0n || s >= SECP_N) {
+    throw new LiveSignerError("BAD_SIGNATURE", "r or s out of range");
+  }
+  if (yParity !== 0 && yParity !== 1) throw new LiveSignerError("BAD_SIGNATURE", "yParity must be 0 or 1");
+  const alpha = modP(r * r * r + 7n);
+  let y = powMod(alpha, (SECP_P + 1n) / 4n, SECP_P);
+  if (modP(y * y) !== alpha) throw new LiveSignerError("BAD_SIGNATURE", "r is not an x coordinate on the curve");
+  if (Number(y & 1n) !== yParity) y = SECP_P - y;
+  const z = modN(bytesToBigInt(digest32));
+  const rInv = invMod(r, SECP_N);
+  const u1 = modN(-z * rInv);
+  const u2 = modN(s * rInv);
+  const a = u1 === 0n ? J_INF : mulG(u1);
+  const b = scalarMul({ x: r, y }, u2);
+  const q = jToAffine(jAdd(a, b));
+  if (!q || !onCurve(q)) throw new LiveSignerError("BAD_SIGNATURE", "recovered point is invalid");
+  return q;
+}
+
+export function recoverAddress(digest32, sig) {
+  const q = recoverPublicKey(digest32, sig);
+  return addressFromPublicKey(concatBytes(bigintToBytes(q.x, 32), bigintToBytes(q.y, 32)));
+}
+
+function parsePrivateKey(raw) {
+  const s = String(raw ?? "").trim();
+  const m = /^(?:0x)?([0-9a-fA-F]{64})$/.exec(s);
+  if (!m) throw new LiveSignerError("KEY_MALFORMED", "the private key must be 32 bytes of hex");
+  const d = BigInt(`0x${m[1]}`);
+  if (d <= 0n || d >= SECP_N) throw new LiveSignerError("KEY_OUT_OF_RANGE", "the private key is not a valid secp256k1 scalar");
+  return d;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// RLP
+// ---------------------------------------------------------------------------------------------------------------
+function rlpLength(len, offset) {
+  if (len <= 55) return Uint8Array.of(offset + len);
+  const lb = bigintToBytes(BigInt(len));
+  return concatBytes(Uint8Array.of(offset + 55 + lb.length), lb);
+}
+
+/** RLP of a Uint8Array (string) or a nested array of them. */
+export function rlpEncode(item) {
+  if (item instanceof Uint8Array) {
+    if (item.length === 1 && item[0] < 0x80) return item;
+    return concatBytes(rlpLength(item.length, 0x80), item);
+  }
+  if (Array.isArray(item)) {
+    const payload = concatBytes(...item.map(rlpEncode));
+    return concatBytes(rlpLength(payload.length, 0xc0), payload);
+  }
+  throw new LiveSignerError("RLP_BAD_ITEM", "RLP items are Uint8Array or arrays of them");
+}
+
+/** Strict RLP decoder (canonical lengths only); returns nested arrays of Uint8Array. */
+export function rlpDecode(bytes) {
+  const input = typeof bytes === "string" ? hexToBytes(bytes) : bytes;
+  const readLen = (pos, n) => {
+    if (n < 1 || n > 4 || pos + n > input.length) throw new LiveSignerError("RLP_MALFORMED", "bad length-of-length");
+    if (input[pos] === 0) throw new LiveSignerError("RLP_MALFORMED", "leading zero in length");
+    let len = 0;
+    for (let i = 0; i < n; i++) len = len * 256 + input[pos + i];
+    if (len <= 55) throw new LiveSignerError("RLP_MALFORMED", "non-canonical long length");
+    return len;
+  };
+  const item = (pos) => {
+    if (pos >= input.length) throw new LiveSignerError("RLP_MALFORMED", "truncated");
+    const b = input[pos];
+    if (b < 0x80) return [input.subarray(pos, pos + 1), pos + 1];
+    if (b <= 0xb7) {
+      const len = b - 0x80;
+      const end = pos + 1 + len;
+      if (end > input.length) throw new LiveSignerError("RLP_MALFORMED", "truncated string");
+      if (len === 1 && input[pos + 1] < 0x80) throw new LiveSignerError("RLP_MALFORMED", "non-canonical single byte");
+      return [input.subarray(pos + 1, end), end];
+    }
+    if (b <= 0xbf) {
+      const n = b - 0xb7;
+      const len = readLen(pos + 1, n);
+      const start = pos + 1 + n;
+      if (start + len > input.length) throw new LiveSignerError("RLP_MALFORMED", "truncated long string");
+      return [input.subarray(start, start + len), start + len];
+    }
+    let start;
+    let len;
+    if (b <= 0xf7) {
+      len = b - 0xc0;
+      start = pos + 1;
+    } else {
+      const n = b - 0xf7;
+      len = readLen(pos + 1, n);
+      start = pos + 1 + n;
+    }
+    const end = start + len;
+    if (end > input.length) throw new LiveSignerError("RLP_MALFORMED", "truncated list");
+    const out = [];
+    let p = start;
+    while (p < end) {
+      const [child, next] = item(p);
+      out.push(child);
+      p = next;
+    }
+    if (p !== end) throw new LiveSignerError("RLP_MALFORMED", "list overrun");
+    return [out, end];
+  };
+  const [value, end] = item(0);
+  if (end !== input.length) throw new LiveSignerError("RLP_MALFORMED", "trailing bytes");
+  return value;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// EIP-1559 (type 2) transactions
+// ---------------------------------------------------------------------------------------------------------------
+const toBig = (v, what) => {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isSafeInteger(v)) return BigInt(v);
+  if (typeof v === "string" && /^(?:0x[0-9a-fA-F]+|\d+)$/.test(v)) return BigInt(v);
+  throw new LiveSignerError("BAD_TX_FIELD", `${what} must be an integer`);
+};
+
+/** Validated, normalized EIP-1559 fields (BigInt integers, lowercase `to`, 0x data, normalized access list). */
+export function normalizeEip1559Tx(tx) {
+  if (!tx || typeof tx !== "object") throw new LiveSignerError("BAD_TX", "transaction object required");
+  const chainId = toBig(tx.chainId, "chainId");
+  const nonce = toBig(tx.nonce, "nonce");
+  const maxPriorityFeePerGas = toBig(tx.maxPriorityFeePerGas, "maxPriorityFeePerGas");
+  const maxFeePerGas = toBig(tx.maxFeePerGas, "maxFeePerGas");
+  const gasLimit = toBig(tx.gasLimit, "gasLimit");
+  const value = toBig(tx.value ?? 0n, "value");
+  if (chainId <= 0n) throw new LiveSignerError("BAD_TX_FIELD", "chainId must be positive");
+  if (nonce < 0n || nonce >= 2n ** 64n - 1n) throw new LiveSignerError("BAD_TX_FIELD", "nonce out of range");
+  if (maxPriorityFeePerGas < 0n || maxFeePerGas < 0n || maxFeePerGas > MAX_UINT256) throw new LiveSignerError("BAD_TX_FIELD", "fees out of range");
+  if (maxPriorityFeePerGas > maxFeePerGas) throw new LiveSignerError("BAD_TX_FIELD", "maxPriorityFeePerGas exceeds maxFeePerGas");
+  if (gasLimit < 21_000n || gasLimit > 100_000_000n) throw new LiveSignerError("BAD_TX_FIELD", "gasLimit out of range");
+  if (value < 0n || value > MAX_UINT256) throw new LiveSignerError("BAD_TX_FIELD", "value out of range");
+  const to = normalizeAddress(tx.to, "to");
+  const data = tx.data ?? "0x";
+  if (typeof data !== "string" || !HEX_RE.test(data)) throw new LiveSignerError("BAD_TX_FIELD", "data must be 0x hex");
+  const accessList = (tx.accessList ?? []).map((e, i) => {
+    const addr = normalizeAddress(e?.address, `accessList[${i}].address`, { allowZero: true });
+    const keys = (e?.storageKeys ?? []).map((k) => {
+      if (typeof k !== "string" || !HASH_RE.test(k)) throw new LiveSignerError("BAD_TX_FIELD", "storage keys must be 32-byte hex");
+      return lc(k);
+    });
+    return { address: addr, storageKeys: keys };
+  });
+  return { type: 2, chainId, nonce, maxPriorityFeePerGas, maxFeePerGas, gasLimit, to, value, data: lc(data), accessList };
+}
+
+function eip1559FieldList(t) {
+  return [
+    bigintToBytes(t.chainId),
+    bigintToBytes(t.nonce),
+    bigintToBytes(t.maxPriorityFeePerGas),
+    bigintToBytes(t.maxFeePerGas),
+    bigintToBytes(t.gasLimit),
+    hexToBytes(t.to),
+    bigintToBytes(t.value),
+    hexToBytes(t.data),
+    t.accessList.map((e) => [hexToBytes(e.address), e.storageKeys.map((k) => hexToBytes(k))]),
+  ];
+}
+
+/** keccak256(0x02 || rlp([chainId, nonce, maxPriorityFeePerGas, maxFeePerGas, gasLimit, to, value, data, accessList])). */
+export function eip1559SigningHash(tx) {
+  const t = normalizeEip1559Tx(tx);
+  return keccak256(concatBytes(Uint8Array.of(0x02), rlpEncode(eip1559FieldList(t))));
+}
+
+export function serializeSignedEip1559(tx, sig) {
+  const t = normalizeEip1559Tx(tx);
+  const fields = [...eip1559FieldList(t), bigintToBytes(BigInt(sig.yParity)), bigintToBytes(sig.r), bigintToBytes(sig.s)];
+  return concatBytes(Uint8Array.of(0x02), rlpEncode(fields));
+}
+
+/** Parse a signed type-2 raw transaction back into its fields + signature + recovered sender (strict RLP). */
+export function parseSignedEip1559(raw) {
+  const bytes = typeof raw === "string" ? hexToBytes(raw) : raw;
+  if (bytes.length < 2 || bytes[0] !== 0x02) throw new LiveSignerError("NOT_TYPE2", "not an EIP-1559 type-2 transaction");
+  const f = rlpDecode(bytes.subarray(1));
+  if (!Array.isArray(f) || f.length !== 12) throw new LiveSignerError("NOT_TYPE2", "type-2 payload must have 12 fields");
+  const int = (b, what) => {
+    if (!(b instanceof Uint8Array)) throw new LiveSignerError("NOT_TYPE2", `${what} is not a string item`);
+    if (b.length > 1 && b[0] === 0) throw new LiveSignerError("NOT_TYPE2", `${what} has a leading zero`);
+    return bytesToBigInt(b);
+  };
+  if (!(f[5] instanceof Uint8Array) || f[5].length !== 20) throw new LiveSignerError("NOT_TYPE2", "to must be 20 bytes");
+  if (!Array.isArray(f[8])) throw new LiveSignerError("NOT_TYPE2", "accessList must be a list");
+  const tx = {
+    chainId: int(f[0], "chainId"),
+    nonce: int(f[1], "nonce"),
+    maxPriorityFeePerGas: int(f[2], "maxPriorityFeePerGas"),
+    maxFeePerGas: int(f[3], "maxFeePerGas"),
+    gasLimit: int(f[4], "gasLimit"),
+    to: bytesToHex(f[5]),
+    value: int(f[6], "value"),
+    data: bytesToHex(f[7]),
+    accessList: f[8].map((e) => ({ address: bytesToHex(e[0]), storageKeys: e[1].map((k) => bytesToHex(k)) })),
+  };
+  const yp = int(f[9], "yParity");
+  if (yp !== 0n && yp !== 1n) throw new LiveSignerError("NOT_TYPE2", "yParity must be 0 or 1");
+  const sig = { yParity: Number(yp), r: int(f[10], "r"), s: int(f[11], "s") };
+  if (sig.s > SECP_HALF_N) throw new LiveSignerError("HIGH_S", "signature s is above n/2");
+  const from = recoverAddress(eip1559SigningHash(tx), sig);
+  return { tx: normalizeEip1559Tx(tx), signature: sig, from, hash: keccak256Hex(bytes) };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Signer (the private scalar lives only in this closure)
+// ---------------------------------------------------------------------------------------------------------------
+export function hashPersonalMessage(message) {
+  const msg = typeof message === "string" ? utf8Bytes(message) : message;
+  return keccak256(concatBytes(utf8Bytes(`\x19Ethereum Signed Message:\n${msg.length}`), msg));
+}
+
+export function signatureToHex({ r, s, yParity }) {
+  return bytesToHex(concatBytes(bigintToBytes(r, 32), bigintToBytes(s, 32), Uint8Array.of(27 + yParity)));
+}
+
+/**
+ * A signer over one private key. Only `address` is visible: JSON.stringify and util.inspect show the masked address,
+ * Object.keys lists no key material, and no method returns or logs the scalar.
+ */
+export function createSigner(privateKey) {
+  const d = parsePrivateKey(privateKey);
+  const address = addressFromPublicKey(publicKeyFromPrivate(d));
+  const masked = maskAddress(address);
+  const signDigest = (digest) => {
+    const sig = ecdsaSignDigest(digest, d);
+    if (recoverAddress(digest, sig) !== address) throw new LiveSignerError("SELF_VERIFY_FAILED", "signature does not recover to the signer");
+    return sig;
+  };
+  const signer = {
+    address,
+    signDigest,
+    /** EIP-191 personal_sign: 65-byte r || s || v (v = 27 + yParity) hex. */
+    signPersonalMessage(message) {
+      return signatureToHex(signDigest(hashPersonalMessage(message)));
+    },
+    /** Sign a type-2 transaction: { rawTx, txHash, from, signature, tx } (hash known before any send). */
+    signEip1559(tx) {
+      const t = normalizeEip1559Tx(tx);
+      const sig = signDigest(eip1559SigningHash(t));
+      const raw = serializeSignedEip1559(t, sig);
+      const rawTx = bytesToHex(raw);
+      const parsed = parseSignedEip1559(raw);
+      if (parsed.from !== address || parsed.tx.nonce !== t.nonce || parsed.tx.to !== t.to || parsed.tx.data !== t.data
+        || parsed.tx.chainId !== t.chainId || parsed.tx.value !== t.value || parsed.tx.gasLimit !== t.gasLimit
+        || parsed.tx.maxFeePerGas !== t.maxFeePerGas || parsed.tx.maxPriorityFeePerGas !== t.maxPriorityFeePerGas) {
+        throw new LiveSignerError("SELF_VERIFY_FAILED", "the serialized transaction does not round-trip");
+      }
+      return { rawTx, txHash: keccak256Hex(raw), from: address, signature: sig, tx: t };
+    },
+    toJSON() {
+      return { signer: masked };
+    },
+    [inspect.custom]() {
+      return `EvmSigner(${masked})`;
+    },
+  };
+  return Object.freeze(signer);
+}
+
+/** `X-Flashbots-Signature` value: `<address>:<EIP-191 signature of the 0x hex keccak256(body) string>`. */
+export function flashbotsSignatureHeader(signer, body) {
+  const digestHex = keccak256Hex(utf8Bytes(body));
+  return `${signer.address}:${signer.signPersonalMessage(digestHex)}`;
+}
+
+/** The EIP-55 address that produced a 65-byte personal_sign signature (v 27/28 or 0/1) over `message`. */
+export function recoverPersonalMessageSigner(message, sigHex) {
+  const b = hexToBytes(sigHex);
+  if (b.length !== 65) throw new LiveSignerError("BAD_SIGNATURE", "personal signatures are 65 bytes");
+  const v = b[64] >= 27 ? b[64] - 27 : b[64];
+  return recoverAddress(hashPersonalMessage(message), { r: bytesToBigInt(b.subarray(0, 32)), s: bytesToBigInt(b.subarray(32, 64)), yParity: v });
+}
+
+/** Verify an X-Flashbots-Signature header against the exact request body; returns the signer address or null. */
+export function verifyFlashbotsSignatureHeader(header, body) {
+  const m = /^(0x[0-9a-fA-F]{40}):(0x[0-9a-fA-F]{130})$/.exec(String(header ?? ""));
+  if (!m) return null;
+  try {
+    const who = recoverPersonalMessageSigner(keccak256Hex(utf8Bytes(body)), m[2]);
+    return lc(who) === lc(m[1]) ? who : null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Key loading (bot-specific first, then the shared APEX operator key); values never reach an error or a log
+// ---------------------------------------------------------------------------------------------------------------
+export function keySourceCandidates(prefix) {
+  return [`${prefix}_PRIVATE_KEY_FILE`, `${prefix}_PRIVATE_KEY`, "APEX_EVM_OPERATOR_PRIVATE_KEY_FILE", "APEX_EVM_OPERATOR_PRIVATE_KEY"];
+}
+
+export function relayAuthKeyCandidates(prefix) {
+  return [`${prefix}_RELAY_AUTH_KEY_FILE`, `${prefix}_RELAY_AUTH_KEY`, "APEX_EVM_RELAY_AUTH_KEY_FILE", "APEX_EVM_RELAY_AUTH_KEY"];
+}
+
+/** The first configured variable name of `candidates` (no I/O, no value), or null. */
+export function describeKeySource(env, candidates) {
+  for (const name of candidates) {
+    const v = env?.[name];
+    if (typeof v === "string" && v.trim() !== "") return { name, kind: name.endsWith("_FILE") ? "file" : "env" };
+  }
+  return null;
+}
+
+/** Read the key named by `source` (file <= 4 KiB or env value) and return a signer. Errors name the variable only. */
+export function loadSignerFromSource(env, source, { fsImpl = fs } = {}) {
+  if (!source) throw new LiveSignerError("NO_KEY_CONFIGURED", "no operator key variable is set");
+  let raw;
+  if (source.kind === "file") {
+    const file = String(env[source.name]).trim();
+    try {
+      const st = fsImpl.statSync(file);
+      if (!st.isFile() || st.size > 4096) throw new Error("not a small regular file");
+      raw = fsImpl.readFileSync(file, "utf8");
+    } catch {
+      throw new LiveSignerError("KEY_FILE_UNREADABLE", `${source.name} does not name a readable key file`);
+    }
+  } else {
+    raw = env[source.name];
+  }
+  try {
+    return createSigner(raw);
+  } catch (err) {
+    throw new LiveSignerError(err?.code || "KEY_MALFORMED", `${source.name} does not hold a valid secp256k1 private key`);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Endpoint policy, redaction and JSON-RPC transport
+// ---------------------------------------------------------------------------------------------------------------
+export function isLoopbackHost(hostname) {
+  const h = lc(hostname);
+  return h === "localhost" || h === "[::1]" || h === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
+/** Why `url` may not carry armed traffic (null when it may): https:// anywhere, http:// only to loopback, no userinfo. */
+export function armedUrlProblem(url) {
+  let u;
+  try {
+    u = new URL(String(url ?? "").trim());
+  } catch {
+    return "NOT_A_URL";
+  }
+  if (u.username || u.password) return "USERINFO_NOT_ALLOWED";
+  if (u.protocol === "https:") return u.hostname ? null : "NO_HOST";
+  if (u.protocol === "http:") return isLoopbackHost(u.hostname) ? null : "PLAINTEXT_NON_LOOPBACK";
+  return "SCHEME_NOT_ALLOWED";
+}
+
+/** `scheme://host[:port]` plus `/…` when a path/query existed; never userinfo, path tokens, or query strings. */
+export function redactUrl(url) {
+  try {
+    const u = new URL(String(url ?? "").trim());
+    const rest = (u.pathname && u.pathname !== "/") || u.search || u.hash ? "/…" : "";
+    return `${u.protocol}//${u.host}${rest}`;
+  } catch {
+    return "[invalid-url]";
+  }
+}
+
+/** Strip anything URL-, token- or key-shaped from untrusted text (RPC error messages) before it is stored. */
+export function sanitizeText(text, max = 160) {
+  return String(text ?? "")
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, (m) => redactUrl(m))
+    .replace(/0x[0-9a-fA-F]{64,}/g, "0x[…]")
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, "[…]")
+    .slice(0, max);
+}
+
+export const LIVE_READ_METHODS = Object.freeze(new Set([
+  "eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call", "eth_estimateGas", "eth_getTransactionCount",
+  "eth_getBalance", "eth_getTransactionReceipt", "eth_getTransactionByHash", "eth_getCode", "eth_maxPriorityFeePerGas",
+]));
+export const SUBMIT_METHODS = Object.freeze(new Set([
+  "eth_sendBundle", "eth_sendPrivateTransaction", "eth_sendPrivateRawTransaction", "eth_sendRawTransaction",
+]));
+
+function transportError(message) {
+  return Object.assign(new LiveSignerError("RPC_TRANSPORT", sanitizeText(message)), { transport: true });
+}
+
+/** The revert payload of a JSON-RPC error, wherever the node put it. */
+export function revertDataOf(err) {
+  const cands = [err?.data, err?.data?.data, err?.data?.originalError?.data, err?.error?.data];
+  for (const c of cands) if (typeof c === "string" && HEX_RE.test(c)) return lc(c);
+  return null;
+}
+
+/** POST one JSON body; returns the parsed JSON (throws a transport error on network / HTTP / parse failure). */
+export async function postJson(url, body, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, headers = {} } = {}) {
+  if (typeof fetchImpl !== "function") throw transportError("no fetch implementation");
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  let res;
+  try {
+    res = await fetchImpl(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: text,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    throw transportError(`request failed (${err?.name || "error"})`);
+  }
+  let out;
+  try {
+    out = await res.text();
+  } catch {
+    throw transportError("body read failed");
+  }
+  if (res.status === 429) throw Object.assign(transportError("HTTP 429 rate limited"), { rateLimited: true });
+  let json;
+  try {
+    json = JSON.parse(out);
+  } catch {
+    throw transportError(`HTTP ${res.status}: answer is not JSON`);
+  }
+  if (!res.ok && !(json && typeof json === "object" && json.error)) throw transportError(`HTTP ${res.status}`);
+  return json;
+}
+
+/**
+ * A JSON-RPC client over one or more endpoints for the live READ plane (simulation, fees, nonces, receipts,
+ * balances). Only LIVE_READ_METHODS pass; a send method throws before any I/O. A transport failure moves to the next
+ * endpoint; a JSON-RPC error (e.g. a revert) is returned to the caller as a thrown error with `code` / `data` kept.
+ */
+export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, allow = LIVE_READ_METHODS } = {}) {
+  const list = (Array.isArray(urls) ? urls : [urls]).map((u) => String(u ?? "").trim()).filter(Boolean);
+  if (!list.length) throw new LiveSignerError("NO_RPC", "no read RPC endpoint");
+  for (const u of list) {
+    const p = armedUrlProblem(u);
+    if (p) throw new LiveSignerError("RPC_URL_REFUSED", `${redactUrl(u)}: ${p}`);
+  }
+  let id = 1;
+  let active = 0;
+  async function call(method, params = []) {
+    if (!allow.has(method)) throw new LiveSignerError("METHOD_NOT_ALLOWED", `${String(method).slice(0, 40)} is not a live read method`);
+    let lastErr = null;
+    for (let attempt = 0; attempt < list.length; attempt++) {
+      const idx = (active + attempt) % list.length;
+      let out;
+      try {
+        out = await postJson(list[idx], { jsonrpc: "2.0", id: id++, method, params }, { fetchImpl, timeoutMs });
+      } catch (err) {
+        lastErr = err;
+        continue;
+      }
+      active = idx;
+      if (!out || typeof out !== "object" || Array.isArray(out)) {
+        lastErr = transportError("malformed JSON-RPC answer");
+        continue;
+      }
+      if (out.error) {
+        const e = new LiveSignerError("RPC_ERROR", sanitizeText(out.error.message ?? "rpc error"));
+        e.rpcCode = out.error.code;
+        e.data = out.error.data;
+        throw e;
+      }
+      if (!("result" in out)) {
+        lastErr = transportError("JSON-RPC answer has no result");
+        continue;
+      }
+      return out.result;
+    }
+    throw lastErr ?? transportError("no endpoint answered");
+  }
+  return { call, endpoints: list.map(redactUrl), size: list.length };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Private builder / sequencer submission
+// ---------------------------------------------------------------------------------------------------------------
+const ALREADY_KNOWN_RE = /already known|known transaction|already imported|already exists|already in (?:the )?(?:mempool|pool)/i;
+
+/** An allowlisted code for a rejection (untrusted relay text is classified, never copied). */
+export function submitErrorCode(err) {
+  const msg = String(err?.message ?? "");
+  if (err?.code === "HASH_MISMATCH") return "HASH_MISMATCH";
+  if (err?.rateLimited) return "RATE_LIMITED";
+  if (err?.transport) return "TRANSPORT_ERROR";
+  if (/nonce too low|old nonce/i.test(msg)) return "NONCE_TOO_LOW";
+  if (/nonce too high|nonce gap/i.test(msg)) return "NONCE_TOO_HIGH";
+  if (/insufficient funds/i.test(msg)) return "INSUFFICIENT_FUNDS";
+  if (/underpriced|fee too low|replacement/i.test(msg)) return "UNDERPRICED";
+  if (/signature|unauthori[sz]ed|forbidden/i.test(msg)) return "AUTH_REJECTED";
+  return "REJECTED";
+}
+
+function defaultRelayMethod(name) {
+  const n = lc(name);
+  if (n.includes("protect")) return "eth_sendPrivateTransaction";
+  if (n.includes("beaver") && n.includes("raw")) return "eth_sendPrivateRawTransaction";
+  return "eth_sendBundle";
+}
+
+/**
+ * Relays from `name=url[|method],...` or a JSON array of { name, url, method }. Every URL must pass armedUrlProblem;
+ * the method must be a submit method. Throws (URL redacted) on any bad entry.
+ */
+export function parseRelayList(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return [];
+  let rows;
+  if (s.startsWith("[")) {
+    try {
+      rows = JSON.parse(s);
+    } catch {
+      throw new LiveSignerError("RELAYS_INVALID", "relay JSON is not valid JSON");
+    }
+    if (!Array.isArray(rows)) throw new LiveSignerError("RELAYS_INVALID", "relay JSON must be an array");
+  } else {
+    rows = s.split(",").map((part) => part.trim()).filter(Boolean).map((part) => {
+      const eq = part.indexOf("=");
+      if (eq <= 0) throw new LiveSignerError("RELAYS_INVALID", "relay entries are name=url[|method]");
+      const name = part.slice(0, eq).trim();
+      const [url, method] = part.slice(eq + 1).split("|").map((x) => x.trim());
+      return { name, url, method };
+    });
+  }
+  if (rows.length > 16) throw new LiveSignerError("RELAYS_INVALID", "at most 16 relays per chain");
+  return rows.map((r, i) => {
+    const name = String(r?.name ?? "").trim();
+    if (!/^[A-Za-z0-9_.-]{1,32}$/.test(name)) throw new LiveSignerError("RELAYS_INVALID", `relay #${i} needs a short name`);
+    const p = armedUrlProblem(r?.url);
+    if (p) throw new LiveSignerError("RELAY_URL_REFUSED", `${name} ${redactUrl(r?.url)}: ${p}`);
+    const method = r?.method ? String(r.method).trim() : defaultRelayMethod(name);
+    if (!SUBMIT_METHODS.has(method)) throw new LiveSignerError("RELAYS_INVALID", `${name}: ${method.slice(0, 40)} is not a submit method`);
+    return Object.freeze({ name, url: String(r.url).trim(), method, endpoint: redactUrl(r.url) });
+  });
+}
+
+export function parseUrlList(raw) {
+  return String(raw ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+}
+
+/**
+ * The submission plane of one chain. mode "relays": the signed transaction goes ONLY to private builders
+ * (eth_sendBundle per target block head+1..head+bundleBlocks, eth_sendPrivateTransaction with maxBlockNumber,
+ * eth_sendPrivateRawTransaction, or a builder's private eth_sendRawTransaction), each request carrying
+ * X-Flashbots-Signature. mode "sequencer": eth_sendRawTransaction to the explicitly configured sequencer endpoints.
+ * mode "public": eth_sendRawTransaction to public RPCs, only with the chain's explicit opt-in (checked by the config).
+ */
+export function createSubmitter({
+  chainId, mode, relays = [], sequencerUrls = [], publicUrls = [], authSigner = null, fetchImpl = globalThis.fetch,
+  timeoutMs = 2_500, bundleBlocks = 3,
+}) {
+  if (!["relays", "sequencer", "public"].includes(mode)) throw new LiveSignerError("SUBMIT_MODE_INVALID", String(mode).slice(0, 20));
+  const seq = (mode === "sequencer" ? sequencerUrls : mode === "public" ? publicUrls : []).map((u) => String(u).trim()).filter(Boolean);
+  for (const u of seq) {
+    const p = armedUrlProblem(u);
+    if (p) throw new LiveSignerError("SUBMIT_URL_REFUSED", `${redactUrl(u)}: ${p}`);
+  }
+  if (mode === "relays" && !relays.length) throw new LiveSignerError("NO_PRIVATE_RELAY", `chain ${chainId} has no private relay`);
+  if (mode !== "relays" && !seq.length) throw new LiveSignerError("NO_SUBMIT_ENDPOINT", `chain ${chainId} ${mode} mode has no endpoint`);
+  if (mode === "relays" && !authSigner) throw new LiveSignerError("NO_RELAY_AUTH", "relays need an X-Flashbots-Signature signer");
+  const blocks = Math.max(1, Math.min(25, Math.floor(Number(bundleBlocks) || 1)));
+  let id = 1;
+
+  async function rpcPost(url, method, params, { sign }) {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: id++, method, params });
+    const headers = sign && authSigner ? { "X-Flashbots-Signature": flashbotsSignatureHeader(authSigner, body) } : {};
+    const out = await postJson(url, body, { fetchImpl, timeoutMs, headers });
+    if (!out || typeof out !== "object" || Array.isArray(out)) throw transportError("malformed JSON-RPC answer");
+    if (out.error) throw new LiveSignerError("RELAY_ERROR", sanitizeText(out.error.message ?? "rpc error"));
+    if (!("result" in out)) throw transportError("JSON-RPC answer has no result");
+    return out.result;
+  }
+
+  async function sendRaw(url, method, rawTx, txHash, sign) {
+    try {
+      const r = await rpcPost(url, method, [rawTx], { sign });
+      if (method === "eth_sendRawTransaction" && (typeof r !== "string" || lc(r) !== lc(txHash))) {
+        throw Object.assign(new LiveSignerError("HASH_MISMATCH", "endpoint answered another hash"), { code: "HASH_MISMATCH" });
+      }
+      return { ok: true };
+    } catch (err) {
+      if (!err?.transport && err?.code !== "HASH_MISMATCH" && ALREADY_KNOWN_RE.test(String(err?.message ?? ""))) return { ok: true, alreadyKnown: true };
+      return { ok: false, code: submitErrorCode(err) };
+    }
+  }
+
+  /** Submit once to every configured target in parallel; resolves when all answered (never throws). */
+  async function submit({ rawTx, txHash, headBlock }) {
+    const head = typeof headBlock === "bigint" ? headBlock : BigInt(headBlock ?? 0);
+    const targetBlocks = Array.from({ length: blocks }, (_, i) => head + 1n + BigInt(i));
+    const maxBlockNumber = head + BigInt(blocks);
+    const attempts = [];
+    if (mode === "relays") {
+      for (const r of relays) {
+        if (r.method === "eth_sendBundle") {
+          for (const b of targetBlocks) {
+            attempts.push((async () => {
+              try {
+                await rpcPost(r.url, "eth_sendBundle", [{ txs: [rawTx], blockNumber: toQuantity(b), revertingTxHashes: [] }], { sign: true });
+                return { name: r.name, endpoint: r.endpoint, method: r.method, block: b.toString(), ok: true };
+              } catch (err) {
+                return { name: r.name, endpoint: r.endpoint, method: r.method, block: b.toString(), ok: false, code: submitErrorCode(err) };
+              }
+            })());
+          }
+        } else if (r.method === "eth_sendPrivateTransaction") {
+          attempts.push((async () => {
+            try {
+              await rpcPost(r.url, r.method, [{ tx: rawTx, maxBlockNumber: toQuantity(maxBlockNumber), preferences: { fast: true } }], { sign: true });
+              return { name: r.name, endpoint: r.endpoint, method: r.method, ok: true };
+            } catch (err) {
+              if (!err?.transport && ALREADY_KNOWN_RE.test(String(err?.message ?? ""))) return { name: r.name, endpoint: r.endpoint, method: r.method, ok: true, alreadyKnown: true };
+              return { name: r.name, endpoint: r.endpoint, method: r.method, ok: false, code: submitErrorCode(err) };
+            }
+          })());
+        } else {
+          attempts.push(sendRaw(r.url, r.method, rawTx, txHash, true).then((x) => ({ name: r.name, endpoint: r.endpoint, method: r.method, ...x })));
+        }
+      }
+    } else {
+      for (const u of seq) {
+        attempts.push(sendRaw(u, "eth_sendRawTransaction", rawTx, txHash, false).then((x) => ({ name: mode, endpoint: redactUrl(u), method: "eth_sendRawTransaction", ...x })));
+      }
+    }
+    const results = await Promise.all(attempts);
+    const accepted = results.filter((r) => r.ok);
+    return {
+      ok: accepted.length > 0,
+      mode,
+      txHash: lc(txHash),
+      targetBlocks: mode === "relays" ? targetBlocks.map(String) : [],
+      maxBlockNumber: mode === "relays" ? maxBlockNumber : null,
+      accepted: accepted.length,
+      results,
+    };
+  }
+
+  return {
+    mode,
+    chainId,
+    bundleBlocks: blocks,
+    // true only when every target drops the transaction after its block window (bundles / private tx with
+    // maxBlockNumber); a builder's private eth_sendRawTransaction pool has no such expiry
+    expiring: mode === "relays" && relays.every((r) => r.method === "eth_sendBundle" || r.method === "eth_sendPrivateTransaction"),
+    endpoints: mode === "relays" ? relays.map((r) => `${r.name}:${r.endpoint}`) : seq.map(redactUrl),
+    submit,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Durable pre-send journal (one unresolved record per (chain, signer); a record blocks every other send)
+// ---------------------------------------------------------------------------------------------------------------
+export function pendingJournalPath(stateDir, chainId, address) {
+  return path.join(stateDir, `live_pending_tx_${chainId}_${lc(address)}.json`);
+}
+
+function fsyncWrite(fsImpl, file, text) {
+  fsImpl.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  const fd = fsImpl.openSync(tmp, "w");
+  try {
+    fsImpl.writeSync(fd, text);
+    fsImpl.fsyncSync(fd);
+  } finally {
+    fsImpl.closeSync(fd);
+  }
+  fsImpl.renameSync(tmp, file);
+  try {
+    const dfd = fsImpl.openSync(path.dirname(file), "r");
+    try {
+      fsImpl.fsyncSync(dfd);
+    } finally {
+      fsImpl.closeSync(dfd);
+    }
+  } catch {
+    // directory fsync is unsupported on Windows; the file itself was fsync'd before the rename
+  }
+}
+
+/**
+ * The durable pending-transaction journal of one (chain, signer). write() persists (fsync + atomic rename + read-back)
+ * BEFORE a signed transaction is handed to any endpoint; settle() removes it only once its outcome is known on chain
+ * (or it provably never left the process). While a record or a corrupt file exists, blockReason() refuses every send.
+ */
+export function createPendingJournal(file, { fsImpl = fs } = {}) {
+  let record = null;
+  let corrupt = null;
+  const readFile = () => {
+    let raw;
+    try {
+      raw = fsImpl.readFileSync(file, "utf8");
+    } catch (err) {
+      return err?.code === "ENOENT" ? { none: true } : { corrupt: `unreadable (${err?.code || "error"})` };
+    }
+    try {
+      const r = JSON.parse(raw);
+      const ok = r && r.schema === PENDING_TX_SCHEMA && HASH_RE.test(String(r.hash)) && Number.isSafeInteger(r.nonce) && r.nonce >= 0
+        && ADDRESS_RE.test(String(r.from)) && Number.isSafeInteger(r.chainId) && r.chainId > 0;
+      return ok ? { record: r } : { corrupt: "an invalid record" };
+    } catch {
+      return { corrupt: "not valid JSON" };
+    }
+  };
+  return {
+    file,
+    load() {
+      const r = readFile();
+      record = r.record ?? null;
+      corrupt = r.corrupt ?? null;
+      return r;
+    },
+    record: () => record,
+    corrupt: () => corrupt,
+    blockReason() {
+      if (corrupt) return `PENDING_TX_RECORD_CORRUPT: ${path.basename(file)} is ${corrupt}; check the wallet, then remove it`;
+      if (record) return `PENDING_TX_UNRECONCILED: ${lc(record.hash)} nonce ${record.nonce}`;
+      return null;
+    },
+    /** Durable write; true only when the record reads back with the same hash. */
+    write(rec) {
+      const full = { schema: PENDING_TX_SCHEMA, ...rec, hash: lc(rec.hash), from: lc(rec.from) };
+      try {
+        fsyncWrite(fsImpl, file, `${JSON.stringify(full)}\n`);
+      } catch {
+        return false;
+      }
+      const back = readFile();
+      if (back.record?.hash !== full.hash) return false;
+      record = back.record;
+      corrupt = null;
+      return true;
+    },
+    update(patch) {
+      if (!record) return false;
+      return this.write({ ...record, ...patch, hash: record.hash, nonce: record.nonce, from: record.from, chainId: record.chainId });
+    },
+    /** Remove the record of `hash`; false if the file could not be removed. */
+    settle(hash) {
+      if (!record || lc(record.hash) !== lc(hash)) return true;
+      try {
+        fsImpl.rmSync(file, { force: true });
+      } catch {
+        return false;
+      }
+      if (fsImpl.existsSync(file)) return false;
+      record = null;
+      return true;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Exclusive signer lock per (chainId, address) — the same file and holder format as mev_bot/v3, so the kits exclude
+// each other too
+// ---------------------------------------------------------------------------------------------------------------
+export const signerLockPath = (chainId, address, dir = DEFAULT_SIGNER_LOCK_DIR) => path.join(dir, `.signer_lock_${chainId}_${lc(address)}.lock`);
+const pidAlive = (pid) => {
+  try {
+    return process.kill(pid, 0);
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+};
+const readLockPid = (fsImpl, file) => {
+  try {
+    const p = JSON.parse(fsImpl.readFileSync(file, "utf-8"))?.pid;
+    return Number.isSafeInteger(p) && p > 0 ? p : null;
+  } catch {
+    return null;
+  }
+};
+
+function reapStaleLock(fsImpl, file, holder, pid, isAlive) {
+  const reap = `${file}.reap`;
+  const take = () => {
+    try {
+      fsImpl.writeFileSync(reap, JSON.stringify({ pid }), { flag: "wx" });
+      return true;
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e;
+      return false;
+    }
+  };
+  if (!take()) {
+    const rp = readLockPid(fsImpl, reap);
+    if (rp == null || (rp !== pid && isAlive(rp))) return false;
+    fsImpl.rmSync(reap, { force: true });
+    if (!take()) return false;
+  }
+  try {
+    if (readLockPid(fsImpl, file) === holder) fsImpl.rmSync(file, { force: true });
+    return true;
+  } finally {
+    fsImpl.rmSync(reap, { force: true });
+  }
+}
+
+/**
+ * Take the exclusive lock of (chainId, address) by hard-linking a temp file into place (atomic). A live or unreadable
+ * holder refuses; a dead holder's lock is reaped under `<lock>.reap` only while it is still that holder's.
+ */
+export function acquireSignerLock({ chainId, address, dir = DEFAULT_SIGNER_LOCK_DIR, pid = process.pid, isAlive = pidAlive, now = () => Date.now(), fsImpl = fs }) {
+  const file = signerLockPath(chainId, address, dir);
+  let released = false;
+  const release = () => {
+    if (released) return true;
+    released = true;
+    if (readLockPid(fsImpl, file) === pid) fsImpl.rmSync(file, { force: true });
+    return true;
+  };
+  const refuse = (reason) => ({ ok: false, file, reason });
+  try {
+    fsImpl.mkdirSync(dir, { recursive: true });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const tmp = `${file}.${pid}.tmp`;
+      let code = null;
+      try {
+        fsImpl.writeFileSync(tmp, JSON.stringify({ pid, chainId, address: lc(address), acquiredAtUtc: new Date(now()).toISOString() }));
+        fsImpl.linkSync(tmp, file);
+      } catch (e) {
+        code = e?.code || "ERROR";
+      } finally {
+        fsImpl.rmSync(tmp, { force: true });
+      }
+      const holder = code === "EEXIST" ? readLockPid(fsImpl, file) : null;
+      if (!code || holder === pid) return { ok: true, file, release };
+      if (code !== "EEXIST") return refuse(`SIGNER_LOCK_UNAVAILABLE (${code})`);
+      if (holder == null) return refuse("SIGNER_LOCK_CORRUPT: delete it once no keeper signs with this key");
+      if (isAlive(holder)) return refuse(`SIGNER_LOCK_HELD: pid ${holder} already signs for this key on chain ${chainId}`);
+      if (!reapStaleLock(fsImpl, file, holder, pid, isAlive)) return refuse("SIGNER_LOCK_RACE: another keeper is reclaiming this lock");
+    }
+  } catch (err) {
+    return refuse(`SIGNER_LOCK_UNAVAILABLE (${err?.code || "ERROR"})`);
+  }
+  return refuse("SIGNER_LOCK_RACE: another keeper is taking this lock");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fail-closed HALT probes
+// ---------------------------------------------------------------------------------------------------------------
+/** The HALT files a live bot obeys: fleet GLOBAL_HALT (repo default + supervisor state root), mev_bot HALT, bot HALT. */
+export function defaultHaltFiles({ stateDir, repoRoot = REPO_ROOT } = {}) {
+  const files = [
+    path.join(repoRoot, "state", "paper", "GLOBAL_HALT"),
+    path.join(repoRoot, "state", "paper", "mev_bot", "HALT"),
+  ];
+  if (stateDir) {
+    files.push(path.join(path.dirname(path.resolve(stateDir)), "GLOBAL_HALT"));
+    files.push(path.join(path.resolve(stateDir), "HALT"));
+  }
+  return [...new Set(files.map((f) => path.resolve(f)))];
+}
+
+/** statSync every file: present -> halted; ENOENT -> not this one; ANY other error -> halted (fail closed). */
+export function probeHalt(files, { fsImpl = fs } = {}) {
+  for (const f of files) {
+    try {
+      fsImpl.statSync(f);
+      return { halted: true, reason: `HALT_FILE_PRESENT:${path.basename(path.dirname(f))}/${path.basename(f)}`, file: f };
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      return { halted: true, reason: `HALT_PROBE_ERROR:${err?.code || "ERROR"}`, file: f };
+    }
+  }
+  return { halted: false, reason: null, file: null };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Operator gas telemetry for deploy/fleet_supervisor.mjs
+// ---------------------------------------------------------------------------------------------------------------
+/**
+ * The operator's native balance, read off the hot path (single flight: a slow read never lands after a fresher one).
+ * fields() carries `gas_balance_base_units` (exact wei string) and `gasObservedAtMs` ONLY while the reading is fresh
+ * (<= maxAgeMs); unread or stale omits both so the supervisor reports MISSING_TELEMETRY_FAIL_CLOSED, never a false
+ * breach.
+ */
+export function createGasTelemetry({ rpc, address, gasAsset = "ETH", floorWei = 0n, maxAgeMs = DEFAULT_TELEMETRY_MAX_AGE_MS, now = () => Date.now() }) {
+  const s = { balance: null, at: null, error: null };
+  let inflight = null;
+  const read = async () => {
+    const v = await Promise.resolve().then(() => rpc.call("eth_getBalance", [lc(address), "latest"])).catch((err) => ({ err }));
+    if (typeof v === "string" && HEX_QTY_RE.test(v)) {
+      s.balance = BigInt(v);
+      s.at = now();
+      s.error = null;
+      return true;
+    }
+    s.error = v?.err ? String(v.err?.code || "READ_FAILED").slice(0, 40) : "BALANCE_MALFORMED";
+    return false;
+  };
+  return {
+    refresh() {
+      if (!inflight) inflight = read().finally(() => {
+        inflight = null;
+      });
+      return inflight;
+    },
+    fresh() {
+      return s.balance !== null && s.at !== null && now() - s.at <= maxAgeMs && now() >= s.at;
+    },
+    balance: () => s.balance,
+    fields() {
+      const fresh = this.fresh();
+      const out = {
+        gasAsset,
+        gasFloorWei: floorWei.toString(),
+        gasFresh: fresh,
+        gasFloorBreached: fresh ? s.balance < floorWei : null,
+        gasError: s.error,
+      };
+      if (fresh) {
+        out.gas_balance_base_units = s.balance.toString();
+        out.gasObservedAtMs = s.at;
+      }
+      return out;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Live configuration (pure: no I/O) — one schema for all five bots, prefixed per bot
+// ---------------------------------------------------------------------------------------------------------------
+const SEQUENCER_DEFAULT_CHAINS = new Set([10, 130, 480, 999, 8453, 42161, 43114, 59144, 81457, 534352]);
+
+function parseDecimalUnits(raw, decimals, what) {
+  const s = String(raw ?? "").trim();
+  const m = /^(\d{1,30})(?:\.(\d{1,36}))?$/.exec(s);
+  if (!m) throw new LiveSignerError("CONFIG_INVALID", `${what} must be a non-negative decimal`);
+  const frac = (m[2] ?? "").slice(0, decimals).padEnd(decimals, "0");
+  if ((m[2] ?? "").length > decimals && /[1-9]/.test(m[2].slice(decimals))) throw new LiveSignerError("CONFIG_INVALID", `${what} has more than ${decimals} decimals`);
+  return BigInt(m[1]) * 10n ** BigInt(decimals) + BigInt(frac || "0");
+}
+
+function intEnv(env, name, def, { min, max }) {
+  const raw = env?.[name];
+  if (raw === undefined || raw === "") return def;
+  if (!/^\d{1,12}$/.test(String(raw).trim())) throw new LiveSignerError("CONFIG_INVALID", `${name} must be an integer`);
+  const v = Number(String(raw).trim());
+  if (v < min || v > max) throw new LiveSignerError("CONFIG_INVALID", `${name} must be in [${min}, ${max}]`);
+  return v;
+}
+
+function weiFromGwei(env, name, defGwei) {
+  const raw = env?.[name];
+  return raw === undefined || raw === "" ? parseDecimalUnits(defGwei, 9, name) : parseDecimalUnits(raw, 9, name);
+}
+
+/** Default per-chain caps (overridable per bot and per chain; the bot spec may supply its own defaults). */
+export function defaultChainCaps(chainId) {
+  if (chainId === 1) return { maxFeeGwei: "60", maxPriorityGwei: "5", minPriorityGwei: "0.01", maxGasLimit: 2_500_000, maxTxCostEth: "0.05" };
+  return { maxFeeGwei: "2", maxPriorityGwei: "0.5", minPriorityGwei: "0", maxGasLimit: 8_000_000, maxTxCostEth: "0.01" };
+}
+
+/**
+ * Parse the live configuration of one bot without any I/O. `spec`:
+ *   { botId, prefix, armedKey, defaultChainIds: number[], fallbackRpcUrls(chainId) -> string[],
+ *     requiresV3(chainId) -> bool, capDefaults(chainId, env) -> partial caps, gasAsset(chainId) -> string }
+ * Returns { armed, ok, problems, config }; `armed` is true only for exactly "1".
+ */
+export function loadEvmLiveConfig(env, spec) {
+  const P = spec.prefix;
+  const armed = env?.[spec.armedKey] === "1";
+  const problems = [];
+  const config = {
+    botId: spec.botId,
+    prefix: P,
+    armedKey: spec.armedKey,
+    keySource: describeKeySource(env, keySourceCandidates(P)),
+    relayAuthKeySource: describeKeySource(env, relayAuthKeyCandidates(P)),
+    chains: new Map(),
+    primaryChainId: null,
+    treasury: null,
+  };
+  if (!armed) return { armed, ok: false, problems: ["NOT_ARMED"], config };
+  const guard = (fn) => {
+    try {
+      return fn();
+    } catch (err) {
+      problems.push(err?.message ? String(err.message).slice(0, 200) : "CONFIG_INVALID");
+      return undefined;
+    }
+  };
+  if (!config.keySource) problems.push(`no operator key: set ${P}_PRIVATE_KEY_FILE (or APEX_EVM_OPERATOR_PRIVATE_KEY_FILE)`);
+  config.priorityBidBps = guard(() => intEnv(env, `${P}_PRIORITY_BID_BPS`, 5_000, { min: 0, max: 9_500 })) ?? 0;
+  config.gasBufferBps = guard(() => intEnv(env, `${P}_GAS_BUFFER_BPS`, 12_000, { min: 10_000, max: 20_000 })) ?? 12_000;
+  config.profitToleranceBps = guard(() => intEnv(env, `${P}_PROFIT_TOLERANCE_BPS`, 1_000, { min: 0, max: 5_000 })) ?? 1_000;
+  config.bundleBlocks = guard(() => intEnv(env, `${P}_BUNDLE_BLOCKS`, 3, { min: 1, max: 25 })) ?? 3;
+  config.maxPlansPerCycle = guard(() => intEnv(env, `${P}_MAX_PLANS_PER_CYCLE`, 4, { min: 1, max: 32 })) ?? 4;
+  config.telemetryRefreshMs = guard(() => intEnv(env, `${P}_GAS_REFRESH_MS`, 10_000, { min: 1_000, max: 25_000 })) ?? 10_000;
+  config.dropAfterMs = guard(() => intEnv(env, `${P}_DROP_AFTER_MS`, 120_000, { min: 10_000, max: 3_600_000 })) ?? 120_000;
+  config.gasFloorWei = guard(() => (env?.[`${P}_GAS_FLOOR_ETH`] ? parseDecimalUnits(env[`${P}_GAS_FLOOR_ETH`], 18, `${P}_GAS_FLOOR_ETH`) : 0n)) ?? 0n;
+  const treasury = String(env?.APEX_TREASURY_ADDRESS ?? "").trim();
+  if (treasury) {
+    if (isValidAddress(treasury)) config.treasury = lc(treasury);
+    else problems.push("APEX_TREASURY_ADDRESS is not a valid non-zero address");
+  }
+  const rawIds = String(env?.[`${P}_LIVE_CHAIN_IDS`] ?? "").trim();
+  const ids = rawIds ? rawIds.split(",").map((x) => x.trim()).filter(Boolean) : (spec.defaultChainIds ?? []).map(String);
+  if (!ids.length) problems.push(`${P}_LIVE_CHAIN_IDS lists no chain`);
+  for (const sid of ids) {
+    if (!/^\d{1,10}$/.test(sid) || Number(sid) <= 0) {
+      problems.push(`${P}_LIVE_CHAIN_IDS has an invalid chain id`);
+      continue;
+    }
+    const cid = Number(sid);
+    if (config.chains.has(cid)) continue;
+    const caps = { ...defaultChainCaps(cid), ...(spec.capDefaults ? spec.capDefaults(cid, env) ?? {} : {}) };
+    const c = { chainId: cid, gasAsset: spec.gasAsset ? spec.gasAsset(cid) : "ETH" };
+    const ownRpc = parseUrlList(env?.[`${P}_LIVE_RPC_URLS_${cid}`]);
+    c.readRpcUrls = ownRpc.length ? ownRpc : (spec.fallbackRpcUrls ? spec.fallbackRpcUrls(cid) ?? [] : []);
+    if (!c.readRpcUrls.length) problems.push(`chain ${cid}: no RPC (${P}_LIVE_RPC_URLS_${cid})`);
+    for (const u of c.readRpcUrls) {
+      const p = armedUrlProblem(u);
+      if (p) problems.push(`chain ${cid}: RPC ${redactUrl(u)} refused (${p})`);
+    }
+    const mode = String(env?.[`${P}_SUBMIT_MODE_${cid}`] ?? "").trim() || (SEQUENCER_DEFAULT_CHAINS.has(cid) ? "sequencer" : "relays");
+    c.submitMode = mode;
+    if (!["relays", "sequencer", "public"].includes(mode)) problems.push(`chain ${cid}: ${P}_SUBMIT_MODE_${cid} must be relays, sequencer or public`);
+    c.relays = guard(() => parseRelayList(env?.[`${P}_RELAYS_${cid}`] || env?.[`APEX_EVM_RELAYS_${cid}`] || "")) ?? [];
+    c.sequencerUrls = parseUrlList(env?.[`${P}_SEQUENCER_URLS_${cid}`] || env?.[`APEX_EVM_SEQUENCER_URLS_${cid}`] || "");
+    if (mode === "relays" && !c.relays.length) problems.push(`chain ${cid}: no private relay (${P}_RELAYS_${cid}); the public mempool is never used for relays mode`);
+    if (mode === "sequencer") {
+      if (!c.sequencerUrls.length) problems.push(`chain ${cid}: sequencer mode needs ${P}_SEQUENCER_URLS_${cid}`);
+      for (const u of c.sequencerUrls) {
+        const p = armedUrlProblem(u);
+        if (p) problems.push(`chain ${cid}: sequencer ${redactUrl(u)} refused (${p})`);
+      }
+    }
+    if (mode === "public" && env?.[`${P}_ALLOW_PUBLIC_MEMPOOL_${cid}`] !== "1") {
+      problems.push(`chain ${cid}: public mempool submission needs the explicit opt-in ${P}_ALLOW_PUBLIC_MEMPOOL_${cid}=1`);
+    }
+    c.maxFeeWei = guard(() => weiFromGwei(env, `${P}_MAX_FEE_GWEI_${cid}`, caps.maxFeeGwei));
+    c.maxPriorityFeeWei = guard(() => weiFromGwei(env, `${P}_MAX_PRIORITY_GWEI_${cid}`, caps.maxPriorityGwei));
+    c.minPriorityFeeWei = guard(() => weiFromGwei(env, `${P}_MIN_PRIORITY_GWEI_${cid}`, caps.minPriorityGwei));
+    c.maxGasLimit = BigInt(guard(() => intEnv(env, `${P}_MAX_GAS_LIMIT_${cid}`, caps.maxGasLimit, { min: 21_000, max: 60_000_000 })) ?? caps.maxGasLimit);
+    c.maxTxCostWei = guard(() => parseDecimalUnits(env?.[`${P}_MAX_TX_COST_ETH_${cid}`] || caps.maxTxCostEth, 18, `${P}_MAX_TX_COST_ETH_${cid}`));
+    c.minNetProfitWei = guard(() => {
+      const raw = String(env?.[`${P}_MIN_NET_PROFIT_WEI_${cid}`] ?? "").trim();
+      if (!raw) return 1n;
+      if (!/^\d{1,30}$/.test(raw) || BigInt(raw) <= 0n) throw new LiveSignerError("CONFIG_INVALID", `${P}_MIN_NET_PROFIT_WEI_${cid} must be a positive integer`);
+      return BigInt(raw);
+    });
+    if (c.maxFeeWei !== undefined && c.maxPriorityFeeWei !== undefined && c.maxPriorityFeeWei > c.maxFeeWei) {
+      problems.push(`chain ${cid}: max priority fee exceeds max fee`);
+    }
+    if (c.minPriorityFeeWei !== undefined && c.maxPriorityFeeWei !== undefined && c.minPriorityFeeWei > c.maxPriorityFeeWei) {
+      problems.push(`chain ${cid}: min priority fee exceeds max priority fee`);
+    }
+    c.requiresV3 = spec.requiresV3 ? Boolean(spec.requiresV3(cid)) : false;
+    const execRaw = String(env?.[`${P}_EXECUTOR_V3_ADDRESS_${cid}`] || env?.[`APEX_EXECUTOR_V3_ADDRESS_${cid}`] || "").trim();
+    c.executorV3 = null;
+    if (execRaw) {
+      if (isValidAddress(execRaw)) c.executorV3 = lc(execRaw);
+      else problems.push(`chain ${cid}: APEX_EXECUTOR_V3_ADDRESS_${cid} is not a valid non-zero address`);
+    } else if (c.requiresV3) {
+      problems.push(`chain ${cid}: V3 paths need APEX_EXECUTOR_V3_ADDRESS_${cid}`);
+    }
+    config.chains.set(cid, c);
+    if (config.primaryChainId === null) config.primaryChainId = cid;
+  }
+  return { armed, ok: problems.length === 0, problems, config };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Live session: preflight, simulate -> cap -> sign -> journal -> private submit, reconcile, telemetry
+// ---------------------------------------------------------------------------------------------------------------
+const SEL_OPERATOR = functionSelector("operator()");
+const SEL_PAUSED = functionSelector("paused()");
+const SEL_TREASURY = functionSelector("treasury()");
+const SEL_OWNER = functionSelector("owner()");
+
+function word(hex, i = 0) {
+  const h = String(hex ?? "");
+  if (!HEX_RE.test(h) || h.length < 2 + 64 * (i + 1)) throw new LiveSignerError("MALFORMED_RETURN", "short return data");
+  return BigInt(`0x${h.slice(2 + 64 * i, 2 + 64 * (i + 1))}`);
+}
+const wordAddress = (hex) => {
+  const v = word(hex);
+  if (v >> 160n) throw new LiveSignerError("MALFORMED_RETURN", "not an address word");
+  return `0x${v.toString(16).padStart(40, "0")}`;
+};
+
+/** A mined receipt that is really for `hash` (blockNumber present, status 0x0 / 0x1). */
+export function isValidMinedReceipt(rc, hash) {
+  return Boolean(rc && typeof rc === "object" && lc(rc.transactionHash) === lc(hash) && typeof rc.blockNumber === "string"
+    && HEX_QTY_RE.test(rc.blockNumber) && (rc.status === "0x1" || rc.status === "0x0"));
+}
+
+/** maxPriorityFeePerGas: a `bidBps` share of the worst-case net (expected profit - base cost) per gas, within [min, cap]. */
+export function computePriorityBid({ expectedProfitWei = null, gasLimit, baseFeeWei, minPriorityWei, maxPriorityWei, bidBps, hintWei = null }) {
+  let bid = minPriorityWei;
+  if (typeof hintWei === "bigint" && hintWei > bid) bid = hintWei;
+  if (typeof expectedProfitWei === "bigint" && expectedProfitWei > 0n && gasLimit > 0n && bidBps > 0) {
+    const headroom = expectedProfitWei - gasLimit * baseFeeWei;
+    if (headroom > 0n) {
+      const share = (headroom * BigInt(bidBps)) / 10_000n / gasLimit;
+      if (share > bid) bid = share;
+    }
+  }
+  return bid > maxPriorityWei ? maxPriorityWei : bid;
+}
+
+/**
+ * Open a live session for one bot (call only after loadEvmLiveConfig(...).ok). Order: key -> signer locks (every chain)
+ * -> eth_chainId check -> V3 executor checks (code, operator == signer, not paused, treasury != signer) -> journals +
+ * startup reconciliation -> first gas reading -> periodic telemetry. Any failure releases what was taken and throws.
+ *
+ * deps: { signer, relayAuthSigner, fetchImpl, now, say, onEvent, lockDir, haltFiles, fsImpl, breaker, readRpcFactory }
+ *   breaker: { check() -> { ok, reason }, recordRevert({ chainId, gasCostWei }), recordSuccess({ chainId }) }
+ */
+export async function openEvmLiveSession({ config, env = process.env, stateDir, deps = {} }) {
+  const now = deps.now ?? (() => Date.now());
+  const fsImpl = deps.fsImpl ?? fs;
+  const onEvent = typeof deps.onEvent === "function" ? deps.onEvent : () => {};
+  const emit = (type, fields = {}) => {
+    try {
+      onEvent({ ts: now(), type, botId: config.botId, ...fields });
+    } catch {
+      // an event sink failure never stops the session
+    }
+  };
+  const haltFiles = deps.haltFiles ?? defaultHaltFiles({ stateDir, ...(deps.repoRoot ? { repoRoot: deps.repoRoot } : {}) });
+  const lockDir = deps.lockDir ?? DEFAULT_SIGNER_LOCK_DIR;
+  const breaker = deps.breaker ?? { check: () => ({ ok: true, reason: null }), recordRevert: () => {}, recordSuccess: () => {} };
+  const signer = deps.signer ?? loadSignerFromSource(env, config.keySource, { fsImpl });
+  const relayAuthSigner = deps.relayAuthSigner ?? (config.relayAuthKeySource ? loadSignerFromSource(env, config.relayAuthKeySource, { fsImpl }) : signer);
+  const locks = [];
+  const chains = new Map();
+  const releaseAll = () => {
+    for (const l of locks.splice(0)) {
+      try {
+        l.release();
+      } catch {
+        // best effort on shutdown
+      }
+    }
+  };
+  const onExit = () => releaseAll();
+  process.once("exit", onExit);
+  let telemetryTimer = null;
+  try {
+    for (const c of config.chains.values()) {
+      const lock = acquireSignerLock({ chainId: c.chainId, address: signer.address, dir: lockDir, now, fsImpl, isAlive: deps.isAlive });
+      if (!lock.ok) throw new LiveSignerError("SIGNER_LOCK_REFUSED", lock.reason);
+      locks.push(lock);
+    }
+    for (const c of config.chains.values()) {
+      const rpc = deps.readRpcFactory ? deps.readRpcFactory(c) : createLiveReadRpc(c.readRpcUrls, { fetchImpl: deps.fetchImpl });
+      // every endpoint that answers must be on this chain (a silent one is tolerated: failover skips it); none -> refuse
+      const probes = deps.readRpcFactory ? [rpc] : c.readRpcUrls.map((u) => createLiveReadRpc([u], { fetchImpl: deps.fetchImpl }));
+      const ids = await Promise.allSettled(probes.map((p) => p.call("eth_chainId", [])));
+      const answered = ids.filter((r) => r.status === "fulfilled");
+      if (!answered.length) throw new LiveSignerError("RPC_UNAVAILABLE", `no RPC for chain ${c.chainId} answered eth_chainId`);
+      for (const r of answered) {
+        if (parseQuantity(r.value, "eth_chainId") !== BigInt(c.chainId)) throw new LiveSignerError("WRONG_CHAIN", `an RPC for chain ${c.chainId} answered another chain id`);
+      }
+      if (c.executorV3) {
+        const code = await rpc.call("eth_getCode", [c.executorV3, "latest"]);
+        if (typeof code !== "string" || code.length <= 2) throw new LiveSignerError("EXECUTOR_NO_CODE", `chain ${c.chainId}: the V3 executor has no code`);
+        const callView = (data) => rpc.call("eth_call", [{ to: c.executorV3, data }, "latest"]);
+        const [op, paused, treasury, owner] = await Promise.all([callView(SEL_OPERATOR), callView(SEL_PAUSED), callView(SEL_TREASURY), callView(SEL_OWNER)]);
+        if (lc(wordAddress(op)) !== lc(signer.address)) throw new LiveSignerError("EXECUTOR_OPERATOR_MISMATCH", `chain ${c.chainId}: executor operator() is not this key`);
+        if (word(paused) !== 0n) throw new LiveSignerError("EXECUTOR_PAUSED", `chain ${c.chainId}: the V3 executor is paused`);
+        const tre = lc(wordAddress(treasury));
+        if (tre === lc(signer.address) || tre === ZERO_ADDRESS) throw new LiveSignerError("EXECUTOR_TREASURY_HOT", `chain ${c.chainId}: treasury must be a cold address`);
+        if (config.treasury && tre !== config.treasury) throw new LiveSignerError("EXECUTOR_TREASURY_MISMATCH", `chain ${c.chainId}: treasury() != APEX_TREASURY_ADDRESS`);
+        if (lc(wordAddress(owner)) === lc(signer.address)) throw new LiveSignerError("EXECUTOR_OWNER_IS_HOT", `chain ${c.chainId}: the hot key must not own the executor`);
+      }
+      const submitter = deps.submitterFactory
+        ? deps.submitterFactory(c, relayAuthSigner)
+        : createSubmitter({
+          chainId: c.chainId, mode: c.submitMode, relays: c.relays, sequencerUrls: c.sequencerUrls, publicUrls: c.readRpcUrls,
+          authSigner: relayAuthSigner, fetchImpl: deps.fetchImpl, bundleBlocks: config.bundleBlocks,
+        });
+      const journal = createPendingJournal(pendingJournalPath(stateDir, c.chainId, signer.address), { fsImpl });
+      journal.load();
+      const telemetry = createGasTelemetry({ rpc, address: signer.address, gasAsset: c.gasAsset, floorWei: config.gasFloorWei ?? 0n, now });
+      chains.set(c.chainId, { cfg: c, rpc, submitter, journal, telemetry, last: null, lastReconcile: null });
+    }
+  } catch (err) {
+    releaseAll();
+    process.removeListener("exit", onExit);
+    throw err instanceof LiveSignerError ? err : new LiveSignerError("LIVE_PREFLIGHT_FAILED", String(err?.code || err?.message || "error").slice(0, 120));
+  }
+
+  const stats = { cycles: 0, attempted: 0, broadcast: 0, skipped: 0, reconciled: 0, reverted: 0, succeeded: 0, dropped: 0 };
+  const recent = [];
+  const record = (r) => {
+    recent.push(r);
+    if (recent.length > 25) recent.shift();
+  };
+
+  async function reconcile(chainId) {
+    const ch = chains.get(chainId);
+    if (!ch) return { state: "UNKNOWN_CHAIN" };
+    const rec = ch.journal.record();
+    if (ch.journal.corrupt()) return (ch.lastReconcile = { state: "CORRUPT", reason: ch.journal.blockReason() });
+    if (!rec) return (ch.lastReconcile = { state: "CLEAR" });
+    try {
+      const rc = await ch.rpc.call("eth_getTransactionReceipt", [rec.hash]);
+      if (isValidMinedReceipt(rc, rec.hash)) {
+        const gasUsed = parseQuantity(rc.gasUsed ?? "0x0", "gasUsed");
+        const price = rc.effectiveGasPrice ? parseQuantity(rc.effectiveGasPrice, "effectiveGasPrice") : BigInt(rec.maxFeePerGas ?? 0);
+        const gasCostWei = gasUsed * price;
+        const ok = rc.status === "0x1";
+        if (ok) {
+          stats.succeeded += 1;
+          breaker.recordSuccess({ chainId });
+        } else {
+          stats.reverted += 1;
+          breaker.recordRevert({ chainId, gasCostWei });
+        }
+        if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+        stats.reconciled += 1;
+        emit(ok ? "LIVE_TX_MINED" : "LIVE_TX_REVERTED", { chainId, hash: rec.hash, nonce: rec.nonce, gasCostWei: gasCostWei.toString() });
+        return (ch.lastReconcile = { state: ok ? "MINED_SUCCESS" : "MINED_REVERTED", hash: rec.hash, gasCostWei: gasCostWei.toString() });
+      }
+      const [latestHex, head] = await Promise.all([
+        ch.rpc.call("eth_getTransactionCount", [rec.from, "latest"]),
+        ch.rpc.call("eth_getBlockByNumber", ["latest", false]),
+      ]);
+      const latest = parseQuantity(latestHex, "nonce");
+      const headNum = parseQuantity(head?.number, "block number");
+      if (latest > BigInt(rec.nonce)) {
+        // the nonce is consumed but no receipt for our hash: another transaction used it (or the node lags) -> settle
+        // (the nonce can never carry our transaction now) and alert loudly
+        const again = await ch.rpc.call("eth_getTransactionReceipt", [rec.hash]);
+        if (isValidMinedReceipt(again, rec.hash)) return reconcile(chainId);
+        if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+        stats.reconciled += 1;
+        emit("LIVE_NONCE_CONSUMED_BY_OTHER", { chainId, hash: rec.hash, nonce: rec.nonce });
+        return (ch.lastReconcile = { state: "NONCE_CONSUMED_BY_OTHER", hash: rec.hash });
+      }
+      if (rec.state === "SIGNED_NOT_SENT") {
+        // written, then refused before any endpoint got the bytes: the transaction cannot exist anywhere else
+        if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+        stats.reconciled += 1;
+        return (ch.lastReconcile = { state: "NEVER_SENT", hash: rec.hash });
+      }
+      if (rec.mode === "relays" && rec.expiring === true) {
+        const maxBlock = BigInt(rec.maxBlockNumber ?? "0");
+        if (headNum > maxBlock + 1n) {
+          if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+          stats.reconciled += 1;
+          stats.dropped += 1;
+          emit("LIVE_TX_EXPIRED_UNMINED", { chainId, hash: rec.hash, nonce: rec.nonce, maxBlockNumber: maxBlock.toString() });
+          return (ch.lastReconcile = { state: "EXPIRED_UNMINED", hash: rec.hash });
+        }
+        return (ch.lastReconcile = { state: "PENDING", hash: rec.hash, untilBlock: maxBlock.toString() });
+      }
+      const known = await ch.rpc.call("eth_getTransactionByHash", [rec.hash]);
+      if (known && typeof known === "object" && lc(known.hash) === lc(rec.hash)) return (ch.lastReconcile = { state: "PENDING_KNOWN", hash: rec.hash });
+      if (known === null && now() - Number(rec.signedAtMs ?? now()) > config.dropAfterMs) {
+        if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+        stats.reconciled += 1;
+        stats.dropped += 1;
+        emit("LIVE_TX_DROPPED_UNKNOWN", { chainId, hash: rec.hash, nonce: rec.nonce });
+        return (ch.lastReconcile = { state: "DROPPED_UNKNOWN", hash: rec.hash });
+      }
+      return (ch.lastReconcile = { state: "PENDING_UNSEEN", hash: rec.hash });
+    } catch (err) {
+      // ambiguous: keep the record (it blocks every send on this chain) and retry next tick
+      return (ch.lastReconcile = { state: "AMBIGUOUS", hash: rec.hash, code: String(err?.code || "ERROR").slice(0, 40) });
+    }
+  }
+
+  async function reconcileAll() {
+    const out = {};
+    for (const cid of chains.keys()) out[cid] = await reconcile(cid);
+    return out;
+  }
+
+  const startup = await reconcileAll();
+  emit("LIVE_SESSION_OPEN", { signer: maskAddress(signer.address), chains: [...chains.keys()], startup });
+  await Promise.all([...chains.values()].map((ch) => ch.telemetry.refresh()));
+  const tick = () => {
+    for (const ch of chains.values()) void ch.telemetry.refresh();
+  };
+  telemetryTimer = setInterval(tick, config.telemetryRefreshMs ?? 10_000);
+  telemetryTimer.unref?.();
+
+  const halt = () => probeHalt(haltFiles, { fsImpl });
+
+  /** One plan through every gate. Never throws; returns { id, chainId, outcome, reason, ... }. */
+  async function executeOne(plan) {
+    const base = { id: String(plan?.id ?? "?").slice(0, 120), chainId: plan?.chainId ?? null, kind: plan?.kind ?? null, source: plan?.source ?? null };
+    const skip = (outcome, reason, extra = {}) => {
+      stats.skipped += 1;
+      return { ...base, outcome, reason: String(reason).slice(0, 200), ...extra };
+    };
+    const ch = chains.get(plan?.chainId);
+    if (!ch) return skip("SKIPPED", "CHAIN_NOT_ARMED");
+    const c = ch.cfg;
+    const h0 = halt();
+    if (h0.halted) return skip("HALTED", h0.reason);
+    const b0 = breaker.check();
+    if (!b0?.ok) return skip("BREAKER", b0?.reason ?? "BREAKER_TRIPPED");
+    if (ch.journal.blockReason()) {
+      await reconcile(plan.chainId);
+      const blocked = ch.journal.blockReason();
+      if (blocked) return skip("BLOCKED_PENDING", blocked);
+    }
+    if (!plan || !isValidAddress(plan.to)) return skip("PLAN_INVALID", "plan.to is not a valid address");
+    if (plan.kind === "V3" && (!c.executorV3 || lc(plan.to) !== c.executorV3)) return skip("PLAN_INVALID", "V3 plans must target the configured executor");
+    if (plan.kind === "V3" && (typeof plan.v3?.encode !== "function" || typeof plan.v3?.floor !== "bigint" || plan.v3.floor <= 0n)) {
+      return skip("PLAN_INVALID", "V3 plans need encode(minProfit) and a positive minProfit floor");
+    }
+    if (plan.kind === "V3" && typeof plan.v3?.profitToWei !== "function") {
+      return skip("PLAN_INVALID", "PROFIT_WEI_UNKNOWN: V3 plans need profitToWei(rawProfit)");
+    }
+    const from = lc(signer.address);
+    const value = typeof plan.value === "bigint" ? plan.value : 0n;
+    let data = plan.data;
+    let probe = null;
+    let effectiveProfitWei = typeof plan.expectedProfitWei === "bigint" ? plan.expectedProfitWei : null;
+    try {
+      const head = await ch.rpc.call("eth_getBlockByNumber", ["latest", false]);
+      const baseFee = parseQuantity(head?.baseFeePerGas ?? "0x0", "baseFeePerGas");
+      const headNum = parseQuantity(head?.number, "block number");
+      if (baseFee > c.maxFeeWei) return skip("GAS_CAP", `BASE_FEE_ABOVE_CAP: ${baseFee} > ${c.maxFeeWei}`);
+      // ---- simulation (eth_call) -----------------------------------------------------------------------------
+      if (plan.kind === "V3") {
+        const probeData = plan.v3.encode(MAX_UINT256);
+        let actual = null;
+        try {
+          await ch.rpc.call("eth_call", [{ from, to: plan.to, data: probeData, value: toQuantity(value) }, "latest"]);
+          return skip("SIMULATION_FAILED", "PROBE_DID_NOT_REVERT");
+        } catch (err) {
+          const rd = revertDataOf(err);
+          const dec = rd && typeof plan.v3.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
+          if (!dec || dec.name !== "InsufficientProfit") {
+            return skip("SIMULATION_FAILED", dec ? `${dec.name}${dec.args?.length ? `(${dec.args.map(String).join(",")})` : ""}` : `PROBE_REVERT_UNDECODED${err?.transport ? "_TRANSPORT" : ""}`);
+          }
+          actual = BigInt(dec.args[0]);
+        }
+        if (actual < plan.v3.floor) return skip("UNPROFITABLE", `PROBED_PROFIT_BELOW_FLOOR: ${actual} < ${plan.v3.floor}`);
+        const tol = BigInt(config.profitToleranceBps ?? 1_000);
+        let minProfit = actual - (actual * tol) / 10_000n;
+        if (minProfit < plan.v3.floor) minProfit = plan.v3.floor;
+        if (minProfit <= 0n) return skip("UNPROFITABLE", "ZERO_MIN_PROFIT");
+        const liveMinProfitWei = plan.v3.profitToWei(minProfit);
+        if (typeof liveMinProfitWei !== "bigint") {
+          return skip("PLAN_INVALID", "PROFIT_WEI_UNKNOWN: cannot convert probed V3 minProfit to native wei");
+        }
+        if (liveMinProfitWei <= 0n) {
+          return skip("UNPROFITABLE", "NET_BELOW_MIN: probed V3 minProfit rounds to 0 wei");
+        }
+        // Live probed on-chain guaranteed profit floor; capped by any tighter scanner/route upper bound if present.
+        effectiveProfitWei = effectiveProfitWei !== null && effectiveProfitWei < liveMinProfitWei
+          ? effectiveProfitWei
+          : liveMinProfitWei;
+        data = plan.v3.encode(minProfit);
+        probe = {
+          actualProfit: actual.toString(),
+          minProfit: minProfit.toString(),
+          minProfitWei: liveMinProfitWei.toString(),
+          effectiveProfitWei: effectiveProfitWei.toString(),
+          profitToken: plan.v3.profitToken ?? null,
+        };
+      }
+      let ret;
+      try {
+        ret = await ch.rpc.call("eth_call", [{ from, to: plan.to, data, value: toQuantity(value) }, "latest"]);
+      } catch (err) {
+        const rd = revertDataOf(err);
+        const dec = rd && typeof plan.v3?.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
+        return skip("SIMULATION_FAILED", dec ? dec.name : `REVERTED${err?.transport ? "_TRANSPORT" : ""}`);
+      }
+      if (typeof plan.checkReturn === "function") {
+        const why = plan.checkReturn(ret);
+        if (why) return skip("SIMULATION_FAILED", `RETURN_CHECK: ${why}`);
+      }
+      if (typeof plan.profitWeiFromReturn === "function") {
+        const liveRetWei = plan.profitWeiFromReturn(ret);
+        if (typeof liveRetWei !== "bigint") {
+          return skip("PLAN_INVALID", "PROFIT_WEI_UNKNOWN: cannot convert live eth_call return to native wei");
+        }
+        if (liveRetWei <= 0n) {
+          return skip("UNPROFITABLE", "LIVE_RETURN_PROFIT_ZERO");
+        }
+        effectiveProfitWei = effectiveProfitWei !== null && effectiveProfitWei < liveRetWei
+          ? effectiveProfitWei
+          : liveRetWei;
+      }
+      const est = parseQuantity(await ch.rpc.call("eth_estimateGas", [{ from, to: plan.to, data, value: toQuantity(value) }, "latest"]), "gas estimate");
+      const gasLimit = (est * BigInt(config.gasBufferBps ?? 12_000) + 9_999n) / 10_000n;
+      const planCap = typeof plan.gasLimitCap === "bigint" && plan.gasLimitCap > 0n ? plan.gasLimitCap : c.maxGasLimit;
+      if (gasLimit > c.maxGasLimit || gasLimit > planCap) return skip("GAS_CAP", `GAS_LIMIT_ABOVE_CAP: ${gasLimit}`);
+      // ---- fees & profit -------------------------------------------------------------------------------------
+      // The base fee can rise at most 12.5% per block (EIP-1559): over the submission window (bundle target blocks, or
+      // the next block for a sequencer) it is bounded by windowBaseFee. Profit is judged against that bound plus the
+      // bid; maxFeePerGas keeps 2x base-fee inclusion headroom; the per-transaction cost cap uses the worst case.
+      const windowBlocks = c.submitMode === "relays" ? BigInt(ch.submitter.bundleBlocks ?? config.bundleBlocks ?? 3) : 1n;
+      let windowBaseFee = baseFee;
+      for (let i = 0n; i < windowBlocks; i++) windowBaseFee = (windowBaseFee * 1_125n + 999n) / 1_000n;
+      if (windowBaseFee + c.minPriorityFeeWei > c.maxFeeWei) return skip("GAS_CAP", `WINDOW_BASE_FEE_ABOVE_CAP: ${windowBaseFee} > ${c.maxFeeWei}`);
+      if (typeof effectiveProfitWei !== "bigint") {
+        return skip("PLAN_INVALID", plan.kind === "V3" ? "PROFIT_WEI_UNKNOWN: V3 profit in native wei is required" : "EOA plans need expectedProfitWei (simulation-verified profit)");
+      }
+      if (effectiveProfitWei <= 0n) {
+        return skip("UNPROFITABLE", `NET_BELOW_MIN: ${effectiveProfitWei}`);
+      }
+      let priority = computePriorityBid({
+        expectedProfitWei: effectiveProfitWei, gasLimit, baseFeeWei: windowBaseFee, minPriorityWei: c.minPriorityFeeWei,
+        maxPriorityWei: c.maxPriorityFeeWei, bidBps: config.priorityBidBps ?? 0, hintWei: plan.priorityFeeHintWei ?? null,
+      });
+      if (windowBaseFee + priority > c.maxFeeWei) priority = c.maxFeeWei - windowBaseFee; // a cap-pinned bid shrinks to the headroom
+      let maxFee = (baseFee * 2n > windowBaseFee ? baseFee * 2n : windowBaseFee) + priority;
+      if (maxFee > c.maxFeeWei) maxFee = c.maxFeeWei;
+      const worstCost = gasLimit * maxFee;
+      if (worstCost > c.maxTxCostWei) return skip("GAS_CAP", `TX_COST_ABOVE_CAP: ${worstCost}`);
+      const expectedCost = gasLimit * (windowBaseFee + priority);
+      if (effectiveProfitWei - expectedCost < c.minNetProfitWei) return skip("UNPROFITABLE", `NET_BELOW_MIN: ${effectiveProfitWei - expectedCost}`);
+      // ---- nonce ---------------------------------------------------------------------------------------------
+      const [latestHex, pendingHex] = await Promise.all([
+        ch.rpc.call("eth_getTransactionCount", [from, "latest"]),
+        ch.rpc.call("eth_getTransactionCount", [from, "pending"]),
+      ]);
+      const nonce = parseQuantity(latestHex, "nonce");
+      const pending = parseQuantity(pendingHex, "pending nonce");
+      if (pending > nonce) return skip("BLOCKED_PENDING", `UNKNOWN_PENDING_TX: pending ${pending} > latest ${nonce}`);
+      // ---- sign (HALT re-checked immediately before) -----------------------------------------------------------
+      const h1 = halt();
+      if (h1.halted) return skip("HALTED", h1.reason);
+      const signed = signer.signEip1559({
+        chainId: c.chainId, nonce, maxPriorityFeePerGas: priority, maxFeePerGas: maxFee, gasLimit, to: plan.to, value, data,
+      });
+      const journalRec = {
+        chainId: c.chainId, hash: signed.txHash, nonce: Number(nonce), from, to: lc(plan.to), kind: plan.kind, source: plan.source ?? null,
+        opportunityId: base.id, mode: c.submitMode, gasLimit: gasLimit.toString(), maxFeePerGas: maxFee.toString(),
+        maxPriorityFeePerGas: priority.toString(), headBlock: headNum.toString(),
+        maxBlockNumber: c.submitMode === "relays" ? (headNum + BigInt(ch.submitter.bundleBlocks ?? config.bundleBlocks ?? 3)).toString() : null,
+        expiring: ch.submitter.expiring === true, signedAtMs: now(), state: "SIGNED",
+      };
+      if (!ch.journal.write(journalRec)) return skip("JOURNAL_FAILED", "PENDING_RECORD_UNWRITABLE (nothing was sent)");
+      // ---- broadcast (HALT re-checked once more; a refusal here provably never left the process) ----------------
+      const h2 = halt();
+      if (h2.halted) {
+        ch.journal.update({ state: "SIGNED_NOT_SENT" });
+        ch.journal.settle(signed.txHash);
+        return skip("HALTED", h2.reason, { txHash: signed.txHash, nonce: Number(nonce) });
+      }
+      stats.attempted += 1;
+      const sub = await ch.submitter.submit({ rawTx: signed.rawTx, txHash: signed.txHash, headBlock: headNum });
+      ch.journal.update({ state: sub.ok ? "BROADCAST" : "BROADCAST_UNCONFIRMED", accepted: sub.accepted, maxBlockNumber: sub.maxBlockNumber?.toString() ?? journalRec.maxBlockNumber });
+      if (sub.ok) stats.broadcast += 1;
+      const result = {
+        ...base, outcome: sub.ok ? "BROADCAST" : "SUBMIT_REJECTED", reason: sub.ok ? null : "NO_ENDPOINT_ACCEPTED", txHash: signed.txHash,
+        nonce: Number(nonce), gasLimit: gasLimit.toString(), maxFeePerGas: maxFee.toString(), maxPriorityFeePerGas: priority.toString(),
+        mode: sub.mode, accepted: sub.accepted, targets: sub.results.length, targetBlocks: sub.targetBlocks,
+        rejections: sub.results.filter((r) => !r.ok).map((r) => `${r.name}:${r.code}`).slice(0, 16),
+        ...(probe ? { probe } : {}),
+      };
+      emit(sub.ok ? "LIVE_TX_BROADCAST" : "LIVE_TX_SUBMIT_REJECTED", {
+        chainId: c.chainId, hash: signed.txHash, nonce: Number(nonce), opportunityId: base.id, mode: sub.mode, accepted: sub.accepted,
+      });
+      return result;
+    } catch (err) {
+      return skip("ERROR", `${err?.code || "ERROR"}: ${sanitizeText(err?.message ?? "", 120)}`);
+    }
+  }
+
+  /** Run plans best-first; at most one broadcast per chain per call (one unresolved journal record per chain). */
+  async function executePlans(plans) {
+    stats.cycles += 1;
+    const list = (Array.isArray(plans) ? plans : []).filter(Boolean);
+    const score = (p) => (typeof p.expectedProfitWei === "bigint" ? p.expectedProfitWei : 0n);
+    list.sort((a, b) => (score(b) > score(a) ? 1 : score(b) < score(a) ? -1 : 0));
+    const results = [];
+    const sentOn = new Set();
+    for (const cid of chains.keys()) await reconcile(cid);
+    for (const plan of list.slice(0, config.maxPlansPerCycle ?? 4)) {
+      if (sentOn.has(plan.chainId)) {
+        results.push({ id: String(plan.id ?? "?"), chainId: plan.chainId, kind: plan.kind, source: plan.source ?? null, outcome: "DEFERRED", reason: "ONE_IN_FLIGHT_PER_CHAIN" });
+        continue;
+      }
+      const r = await executeOne(plan);
+      results.push(r);
+      record(r);
+      if (r.outcome === "BROADCAST" || r.outcome === "SUBMIT_REJECTED") sentOn.add(plan.chainId);
+    }
+    for (const r of list.slice(config.maxPlansPerCycle ?? 4)) {
+      results.push({ id: String(r.id ?? "?"), chainId: r.chainId, kind: r.kind, source: r.source ?? null, outcome: "DEFERRED", reason: "MAX_PLANS_PER_CYCLE" });
+    }
+    return {
+      planned: list.length,
+      broadcast: results.filter((r) => r.outcome === "BROADCAST").length,
+      skipped: results.filter((r) => r.outcome !== "BROADCAST").length,
+      results,
+    };
+  }
+
+  function statusFields() {
+    const primary = chains.get(config.primaryChainId) ?? [...chains.values()][0];
+    const gas = primary ? primary.telemetry.fields() : {};
+    const h = halt();
+    return {
+      liveSigner: {
+        schema: EVM_LIVE_SIGNER_SCHEMA,
+        armed: true,
+        signer: maskAddress(signer.address),
+        primaryChainId: config.primaryChainId,
+        halted: h.halted,
+        haltReason: h.reason,
+        chains: Object.fromEntries([...chains.entries()].map(([cid, ch]) => [String(cid), {
+          submitMode: ch.cfg.submitMode,
+          endpoints: ch.submitter.endpoints,
+          executorV3: ch.cfg.executorV3 ? maskAddress(ch.cfg.executorV3) : null,
+          pending: ch.journal.record() ? { hash: ch.journal.record().hash, nonce: ch.journal.record().nonce, state: ch.journal.record().state ?? null } : null,
+          blocked: ch.journal.blockReason(),
+          lastReconcile: ch.lastReconcile,
+          gas: ch.telemetry.fields(),
+        }])),
+        stats: { ...stats },
+        recent: recent.slice(-10),
+      },
+      ...gas,
+    };
+  }
+
+  let closed = false;
+  function close() {
+    if (closed) return;
+    closed = true;
+    if (telemetryTimer) clearInterval(telemetryTimer);
+    telemetryTimer = null;
+    releaseAll();
+    process.removeListener("exit", onExit);
+    emit("LIVE_SESSION_CLOSED", {});
+  }
+
+  return {
+    signerAddress: signer.address,
+    chains: [...chains.keys()],
+    executePlans,
+    executeOne,
+    reconcile,
+    reconcileAll,
+    statusFields,
+    halt,
+    refreshTelemetry: () => Promise.all([...chains.values()].map((ch) => ch.telemetry.refresh())),
+    journal: (cid) => chains.get(cid)?.journal ?? null,
+    /** A read-only eth_call on one armed chain (from = the signer), for plan builders that need fresh on-chain facts. */
+    ethCall: async (chainId, call) => {
+      const ch = chains.get(chainId);
+      if (!ch) throw new LiveSignerError("CHAIN_NOT_ARMED", `chain ${chainId} is not armed`);
+      return ch.rpc.call("eth_call", [{ from: lc(signer.address), to: normalizeAddress(call?.to, "call.to"), data: call?.data ?? "0x" }, "latest"]);
+    },
+    close,
+    get closed() {
+      return closed;
+    },
+  };
+}
+
+/** The environment the read-only scan plane sees: the bot's armed key forced to "0" (only the signer plane is armed). */
+export function scanPlaneEnv(env, armedKey) {
+  return { ...env, [armedKey]: "0" };
+}
+
+/**
+ * Runner glue for an armed start. { armed: false } unless the bot's armed key is exactly "1" (the bot's own disarmed
+ * guard then handles "0", unset and malformed values exactly as before). Armed, it refuses (LIVE_ARMED_REFUSED, mapped
+ * to exit 2 by every runner) on offline/sample runs and on any shape-preflight problem, all before any I/O.
+ */
+export function resolveLiveArming(env, spec, { sampleMode = false } = {}) {
+  if (env?.[spec.armedKey] !== "1") return { armed: false, config: null };
+  if (sampleMode) throw new LiveSignerError("LIVE_ARMED_REFUSED", `${spec.armedKey}=1 never runs on offline sample fixtures`);
+  const parsed = loadEvmLiveConfig(env, spec);
+  if (!parsed.ok) throw new LiveSignerError("LIVE_ARMED_REFUSED", `armed preflight failed: ${parsed.problems.slice(0, 6).join("; ")}`);
+  return { armed: true, config: parsed.config };
+}
+
+/** USD micro-units per 1 native unit from `<P>_NATIVE_USD` (decimal) for breaker accounting and bid sizing; null if unset. */
+export function nativeUsdMicroFromEnv(env, prefix, fallback = null) {
+  const raw = String(env?.[`${prefix}_NATIVE_USD`] ?? "").trim();
+  if (!raw) return fallback;
+  return parseDecimalUnits(raw, 6, `${prefix}_NATIVE_USD`);
+}
+
+/** Per-chain native USD micro-units: `<P>_NATIVE_USD_<chainId>` if set, else `<P>_NATIVE_USD`, else `fallback`. */
+export function nativeUsdMicroForChain(env, prefix, chainId, fallback = null) {
+  const cid = Number(chainId);
+  if (Number.isSafeInteger(cid) && cid > 0) {
+    const per = String(env?.[`${prefix}_NATIVE_USD_${cid}`] ?? "").trim();
+    if (per) return parseDecimalUnits(per, 6, `${prefix}_NATIVE_USD_${cid}`);
+  }
+  return nativeUsdMicroFromEnv(env, prefix, fallback);
+}
+
+/** Native wei -> USD in 10^decimals units at nativeUsdMicro (rounded UP: breaker accounting never under-counts). */
+export function weiToUsdUnits(wei, nativeUsdMicro, decimals) {
+  if (typeof wei !== "bigint" || wei <= 0n || typeof nativeUsdMicro !== "bigint" || nativeUsdMicro <= 0n) return 0n;
+  const num = wei * nativeUsdMicro * 10n ** BigInt(decimals);
+  const den = WEI_PER_ETH * 1_000_000n;
+  return (num + den - 1n) / den;
+}
