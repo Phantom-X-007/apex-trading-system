@@ -1,8 +1,20 @@
-# APEX zero-capital MEV fleet supervisor (Wave 21-E). Disarmed by default.
+# APEX zero-capital MEV fleet supervisor (Wave 21-E; Wave 58 S1-D node path, host id, secret file). Disarmed by default.
 # Install:  sudo install -m 644 deploy/systemd/apex-mev-fleet.service /etc/systemd/system/
+#           sudo install -d -m 700 -o root -g root /etc/apex
+#           sudo install -m 600 -o root -g root /dev/null /etc/apex/mev-fleet.env && sudoedit /etc/apex/mev-fleet.env   # only if this host's bots need a secret
 #           sudo systemctl daemon-reload && sudo systemctl enable --now apex-mev-fleet
 # Adjust paths / host selection with `sudo systemctl edit apex-mev-fleet` (a drop-in), never by editing this file.
 # Guide: deploy/README_VPS_FLEET.md
+#
+# Node: mev_bot/setup_tokyo_vps.sh installs its pinned Node.js under /opt/node and links it as /usr/local/bin/node, so the old hardcoded
+# /usr/bin/node failed with 203/EXEC there. ExecStart runs /usr/bin/env node with the PATH below: that link is found first (a distribution
+# node in /usr/bin otherwise), and the supervisor starts every bot with its own process.execPath, so all eleven bots run the same node.
+#
+# Multi-host /halt: every regional host (Tokyo: HyperEVM, EVM and Sui; Frankfurt, Amsterdam or New York: Solana) runs its own supervisor
+# and its own apex-telegram-killswitch. GLOBAL_HALT is a file in THIS host's state/paper, so a /halt handled here never stops another VPS.
+# Give each host its own Telegram bot token (Telegram serves one getUpdates poller per token: hosts sharing one steal each other's
+# commands, so a /halt can land on the wrong host), or halt every host yourself (state/paper/GLOBAL_HALT on each, or SIGUSR2 here).
+# APEX_FLEET_HOST_ID=%H names this host (its hostname when the unit was loaded) in the supervisor's environment.
 [Unit]
 Description=APEX zero-capital MEV fleet supervisor (disarmed by default)
 Documentation=file:///home/apex/apex-trading-system/deploy/README_VPS_FLEET.md
@@ -16,14 +28,20 @@ Type=simple
 User=apex
 Group=apex
 WorkingDirectory=/home/apex/apex-trading-system
-ExecStart=/usr/bin/node deploy/fleet_supervisor.mjs --run
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node deploy/fleet_supervisor.mjs --run
 
 # Disarmed. This is the only arming line in the unit and it must stay 0: an owner-approved arming needs the fleet flag,
 # the bot's allowLive in the supervisor config and the bot's own key together (see the README), never this file.
 Environment=APEX_FLEET_LIVE_ARMED=0
 Environment=NODE_ENV=production
-# Optional, root-owned, mode 600: RPC endpoints and other bot settings. The leading '-' makes a missing file harmless.
+Environment=APEX_FLEET_HOST_ID=%H
+# Optional, root-owned, mode 600, outside the checkout (a leading '-' makes a missing file harmless). fleet.env: RPC endpoints and other
+# bot settings. mev-fleet.env: this host's bot secrets (e.g. the mev_bot operator hot key instead of a mev_bot/.env in the checkout),
+# the same file the compose `fleet` profile reads. The supervisor passes its environment (every *_ARMED forced to "0") to all the bots it
+# starts, so keep only this host's own bots' secrets there. Never point EnvironmentFile= into the repository.
 EnvironmentFile=-/etc/apex/fleet.env
+EnvironmentFile=-/etc/apex/mev-fleet.env
 
 # Restart only after a crash. Exit 2 (refused / bad config / second instance) and 3 (halt) are deliberate stops.
 Restart=on-failure

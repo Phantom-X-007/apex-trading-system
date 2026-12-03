@@ -1,3 +1,6 @@
+# deploy/Dockerfile build context (Lane B). An allowlist: everything is excluded unless named below, so a new file never reaches an
+# image by accident. The deny rules at the end win over the allowlist (the last matching rule wins), so env files, keys, wallets,
+# runtime state, installed packages, compiled artifacts, git metadata and tests never enter the context of any target.
 *
 !apex
 !configs
@@ -12,8 +15,56 @@ rust/*
 !rust/apex-napi
 rust/**/target
 rust/apex-napi/*.node
+# Wave 58 (S1-D): the self-contained fleet target. The supervisor and its two shared modules, the contracts and the eleven bots;
+# mev_bot's node_modules and artifacts are built inside the image from its lockfile, never copied from a checkout.
+!deploy/fleet_supervisor.mjs
+!deploy/multichain_route_cache_engine.mjs
+!deploy/multiregion_vps_orchestrator.mjs
+!contracts
+!mev_bot
+!sui_mev_bot
+!keepers_evm
+!evm_hidden_edges_bot
+!univ4_fluid_bot
+!oracle_rebase_bot
+!pga_gas_optimizer
+!sol_jito_bot
+!stablecoin_depeg_bot
+!hypercore_evm_arb
+!meme_jito_bot
+# Never in any build context, whatever the allowlist admits
+.git
+**/.git
+state
+data
+logs
+reports
+models
 **/__pycache__
+**/node_modules
+*/test
+*/tests
+mev_bot/artifacts
+mev_bot/cache
+mev_bot/edr-cache
 **/.env
 **/.env.*
+**/*.env
+mev_bot/.env*
+**/.npmrc
 **/*.key
 **/*.pem
+**/*.p12
+**/*.pfx
+**/*.wallet
+**/*.keystore
+**/keystore
+**/UTC--*
+**/id.json
+**/*keypair*.json
+**/*wallet*.json
+**/*secret*.json
+**/*credential*.json
+**/id_rsa*
+**/id_ed25519*
+**/.ssh

@@ -80,7 +80,11 @@ def test_dockerfile_multistage_rust_napi_node22_python313_healthcheck_and_pins()
     # Multi-stage Linux x86_64: Rust Release N-API + Node 22 + Python 3.13
     assert any("rust:1.88" in ln and "AS rust-builder" in ln for ln in lines)
     assert "cargo build --release --locked --manifest-path rust/apex-napi/Cargo.toml" in text
-    assert any("node:22-slim" in ln and "AS node-runtime" in ln for ln in lines)
+    # Wave 58 (S1-D): Node 22 is the nodejs.org tarball pinned (version + SHA-256) by the sealed mev_bot/setup_tokyo_vps.sh, and the
+    # self-contained `fleet` target sits before the default Python `runtime`
+    assert any(ln.startswith("FROM ") and ln.endswith("AS node-runtime") for ln in lines)
+    assert "COPY mev_bot/setup_tokyo_vps.sh /tmp/node-pin.sh" in text and "sha256sum -c" in text
+    assert any(ln.endswith("AS fleet") for ln in lines)
     assert any("python:3.13-slim" in ln and "AS runtime" in ln for ln in lines)
     assert "apex_napi.linux-x64.node" in text
     assert "HEALTHCHECK" in text
@@ -114,11 +118,12 @@ def test_compose_has_5_vps_profiles_hardening_and_zero_armed_defaults() -> None:
         assert svc.get("logging", {}).get("driver") == "json-file", svc_name
         assert svc["logging"]["options"]["max-size"] and svc["logging"]["options"]["max-file"], svc_name
 
-    # All 11 bots + master fleet flag explicitly disarmed ("0") on fleet-supervisor
+    # All 11 bots + the v3 / Atom OEV flags "0" by default, the master fleet flag pinned to "0" on fleet-supervisor (Wave 58 S1-D)
     fleet_env = services["fleet-supervisor"]["environment"]
     armed_keys = [k for k in fleet_env if "ARMED" in k]
-    assert len(armed_keys) == 12
-    assert all(fleet_env[k] == "0" for k in armed_keys)
+    assert len(armed_keys) == 14
+    assert fleet_env["APEX_FLEET_LIVE_ARMED"] == "0"
+    assert all(fleet_env[k] == "${%s:-0}" % k for k in armed_keys if k != "APEX_FLEET_LIVE_ARMED")
     assert "APEX_FLEET_PROFILE" in fleet_env
 
 

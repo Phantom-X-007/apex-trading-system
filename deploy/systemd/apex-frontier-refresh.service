@@ -18,11 +18,16 @@ Group=apex
 WorkingDirectory=/home/apex/apex-trading-system
 ExecStartPre=/usr/bin/test -x /home/apex/apex-trading-system/.venv/bin/python
 ExecStart=/home/apex/apex-trading-system/.venv/bin/python -m scripts.refresh_live_master_app --fast-public-only --state-dir state --timeout-s 8
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=APEX_FLEET_HOST_ID=%H
 Nice=10
-# A pass takes a few seconds; the generous limit only catches a hung socket.
+# A pass takes a few seconds; the generous limit only catches a hung socket. No Restart=: a failed pass is retried by the timer 30 minutes
+# later, never in a tight loop against public feeds.
 TimeoutStartSec=900
+TimeoutStopSec=30
+KillSignal=SIGTERM
 
 # Hardening. state/ data/ logs/ reports/ are the only writable paths and state/mainnet inside state/ is read-only again on top:
 # the refresh can read the mainnet folder and never forge ARMED (Audit Y07 / H-03). A leading '-' ignores a folder that does not exist yet.

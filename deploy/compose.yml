@@ -13,6 +13,9 @@
 # Wave 49 (S7-A) adds `x-vps-profiles` mapping the 5 multi-region VPS deployment profiles (tokyo-mev, tokyo-hl-core, tokyo-sui,
 # eu-solana-meme, commercial-terminal), hardens opt-in containers with read_only rootfs + tmpfs + cap_drop ALL + no-new-privileges,
 # and explicitly pins all 11 zero-capital bot *_LIVE_ARMED flags to "0" on fleet-supervisor.
+# Wave 58 (S1-D) runs fleet-supervisor from the self-contained `fleet` image (deploy/Dockerfile) with no repository bind mount (the old
+# ../mev_bot mount put mev_bot/.env, the hot key, in front of every bot), reads that host's bot secrets only from an external env file,
+# keeps the master APEX_FLEET_LIVE_ARMED pinned to "0" while the Stage 1 per-bot flags default to "0", and checks /health JSON.
 x-vps-profiles:
   tokyo-mev:
     region: ap-northeast-1
@@ -53,6 +56,7 @@ x-apex: &apex
   build:
     context: ..
     dockerfile: deploy/Dockerfile
+    target: runtime         # the Python image; deploy/Dockerfile also holds the `fleet` target, which only fleet-supervisor builds
   image: apex-hl
   restart: always
   init: true                # signals reach Python, so a stop is clean and a crash is a real exit
@@ -246,8 +250,11 @@ services:
   # ------------------------------------------------------------------------------------------------ Wave 44-B / Wave 57: opt-in operations profiles
   # Four more, each behind its own profile and each disarmed: docker compose -f deploy/compose.yml --profile <name> up -d <service>.
   # None of them takes a trading key and none places an order. None of them can write state/mainnet: frontier-refresh and telegram-killswitch
-  # repeat the read-only mainnet shield (Audit Y07 / H-03), fleet-supervisor mounts ONLY ../state/paper (rw) and explicit read-only bot/fleet
-  # paths (never exposing deploy/.env, state/mainnet, or state/app), and Caddy mounts no APEX state at all.
+  # repeat the read-only mainnet shield (Audit Y07 / H-03), fleet-supervisor runs its code from its own image and mounts ONLY ../state/paper
+  # (rw; never the repository, deploy/.env, mev_bot/.env, state/mainnet or state/app), and Caddy mounts no APEX state at all.
+  # Multi-host /halt: each regional host runs its own fleet-supervisor and telegram-killswitch, and GLOBAL_HALT is a file in that host's
+  # state/paper, so a /halt never stops another VPS. Give each host its own bot token (Telegram serves one getUpdates poller per token, so
+  # hosts sharing one steal each other's commands) or halt every host yourself; APEX_FLEET_HOST_ID names the host in the supervisor's env.
   # None of them uses `${VAR:?}`. Compose interpolates every service in the file whether its profile is on or not (measured on compose
   # v2.39, 2026-12-01), so one required variable here would stop `up` of the six default services too. Each one fails closed at its own
   # start instead: telegram-killswitch requires external /etc/apex/telegram.env (and exits 2 without token/chat id), Caddy refuses an empty
@@ -305,11 +312,15 @@ services:
 
   fleet-supervisor:         # the eleven zero-capital bots under deploy/fleet_supervisor.mjs, DISARMED. README_VPS_FLEET.md has the systemd route; this is the same supervisor in a container
     profiles: ["fleet"]
-    image: node:22-slim     # dependency-free Node 22, as the supervisor's README says; the Python image has no Node
+    build:                  # Wave 58 (S1-D): the self-contained `fleet` target: Node 22 pinned like the VPS, the eleven bots, mev_bot's npm ci --omit=dev
+      context: ..           # dependencies, its seal-verified contract artifacts and the Linux apex_napi addon, all inside the image
+      dockerfile: deploy/Dockerfile
+      target: fleet
+    image: apex-fleet
     restart: always
     init: true              # signals reach the supervisor, which stops its children itself
     stop_grace_period: 30s
-    user: "1000:1000"       # the node image's own user, the same uid the owner step hands state/ to
+    user: "1000:1000"       # the fleet image's own `apex` user, the same uid the owner step hands state/ to
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
     read_only: true
@@ -319,28 +330,41 @@ services:
       owner:
         condition: service_completed_successfully
     command: ["node", "deploy/fleet_supervisor.mjs", "--run"]
+    # This host's bot secrets (e.g. the mev_bot operator hot key) come only from this root-owned chmod 600 file outside the repository, read
+    # by compose at start and never baked into the image. Optional: a disarmed fleet needs none. `environment:` below wins over it, so arming
+    # flags and RPC URLs there would be ignored: they belong in deploy/.env. The supervisor hands its environment (every *_ARMED forced to
+    # "0") to every bot it starts, so keep only this host's own bots' secrets in it.
+    env_file:
+      - path: ${APEX_FLEET_ENV_FILE:-/etc/apex/mev-fleet.env}
+        required: false
     environment:
-      APEX_FLEET_LIVE_ARMED: "0"   # every arming flag is pinned to 0 here (arming needs this flag, allowLive in a config file, and the bot's own key; never this file)
-      APEX_MEV_LIVE_ARMED: "0"
-      SUI_MEV_LIVE_ARMED: "0"
-      KEEPER_LIVE_ARMED: "0"
-      HIDDEN_EDGES_LIVE_ARMED: "0"
-      UNIV4_FLUID_LIVE_ARMED: "0"
-      ORACLE_REBASE_LIVE_ARMED: "0"
-      PGA_LIVE_ARMED: "0"
-      SOL_JITO_LIVE_ARMED: "0"
-      STABLE_DEPEG_LIVE_ARMED: "0"
-      HYPERCORE_ARB_LIVE_ARMED: "0"
-      MEME_JITO_LIVE_ARMED: "0"
+      APEX_FLEET_LIVE_ARMED: "0"   # the master switch stays pinned here: arming needs an owner-approved override that sets it AND passes --config with allowLive
+      # Stage 1 per-bot flags, the names the bots and deploy/fleet_supervisor.mjs read. Each defaults to "0"; a "1" from deploy/.env still reaches a
+      # bot only while APEX_FLEET_LIVE_ARMED=1 and that bot is allowLive in --config (buildChildEnv forces every other *_ARMED to "0").
+      APEX_MEV_LIVE_ARMED: ${APEX_MEV_LIVE_ARMED:-0}
+      APEX_MEV_V3_LIVE_ARMED: ${APEX_MEV_V3_LIVE_ARMED:-0}
+      APEX_ATOM_OEV_LIVE_ARMED: ${APEX_ATOM_OEV_LIVE_ARMED:-0}
+      SUI_MEV_LIVE_ARMED: ${SUI_MEV_LIVE_ARMED:-0}
+      KEEPER_LIVE_ARMED: ${KEEPER_LIVE_ARMED:-0}
+      HIDDEN_EDGES_LIVE_ARMED: ${HIDDEN_EDGES_LIVE_ARMED:-0}
+      UNIV4_FLUID_LIVE_ARMED: ${UNIV4_FLUID_LIVE_ARMED:-0}
+      ORACLE_REBASE_LIVE_ARMED: ${ORACLE_REBASE_LIVE_ARMED:-0}
+      PGA_LIVE_ARMED: ${PGA_LIVE_ARMED:-0}
+      SOL_JITO_LIVE_ARMED: ${SOL_JITO_LIVE_ARMED:-0}
+      STABLE_DEPEG_LIVE_ARMED: ${STABLE_DEPEG_LIVE_ARMED:-0}
+      HYPERCORE_ARB_LIVE_ARMED: ${HYPERCORE_ARB_LIVE_ARMED:-0}
+      MEME_JITO_LIVE_ARMED: ${MEME_JITO_LIVE_ARMED:-0}
       NODE_ENV: production
+      APEX_FLEET_HOST_ID: ${APEX_FLEET_HOST_ID:-${APEX_HOST_ID}}   # names this host for a multi-host /halt; never a shared default, so it falls back to the server's own name
+      APEX_FLEET_METRICS_PORT: ${APEX_FLEET_METRICS_PORT:-9464}   # the supervisor's loopback-only /health and /metrics inside the container (no port is published)
       APEX_FLEET_PROFILE: ${APEX_FLEET_PROFILE:-}   # optional preset: tokyo-mev, tokyo-sui, eu-solana-meme, tokyo, solana
       APEX_FLEET_ONLY: ${APEX_FLEET_ONLY:-}   # which of the eleven this host runs (Tokyo 9, Solana 2); empty means all
-      # Approved read-only / RPC env vars from deploy/.env.example (zero keys/secrets, all *_ARMED flags stay pinned to 0)
+      # Approved read-only / RPC env vars from deploy/.env.example (zero keys/secrets)
       APEX_HYPEREVM_RPC_URL: ${APEX_HYPEREVM_RPC_URL:-}
       APEX_HYPEREVM_RPC_URLS: ${APEX_HYPEREVM_RPC_URLS:-}
       APEX_HYPEREVM_WS_URL: ${APEX_HYPEREVM_WS_URL:-}
       APEX_HYPEREVM_INDEX_RPC_URL: ${APEX_HYPEREVM_INDEX_RPC_URL:-}
-      PGA_CHAINS: ${PGA_CHAINS:-}
+      PGA_CHAINS: ${PGA_CHAINS:-999,43114,196,14,9745,1,8453,42161}   # pga_runner.mjs DEFAULT_CHAINS: an empty PGA_CHAINS is a config error that crash-loops the bot
       PGA_RPC_URLS_999: ${PGA_RPC_URLS_999:-}
       PGA_WS_ENABLED: ${PGA_WS_ENABLED:-}
       PGA_WS_URLS_999: ${PGA_WS_URLS_999:-}
@@ -349,6 +373,15 @@ services:
       PGA_RPC_URLS_8453: ${PGA_RPC_URLS_8453:-}
       PGA_WS_URLS_8453: ${PGA_WS_URLS_8453:-}
       PGA_STATE_DIR: ${PGA_STATE_DIR:-state/paper/pga_gas_optimizer}
+      # USD micros per whole native token, one per PGA chain id (pga_gas_optimizer/pga_runner.mjs CHAINS); unset or empty publishes NO_ADVICE for that chain
+      PGA_NATIVE_USD_MICROS_999: ${PGA_NATIVE_USD_MICROS_999:-}
+      PGA_NATIVE_USD_MICROS_43114: ${PGA_NATIVE_USD_MICROS_43114:-}
+      PGA_NATIVE_USD_MICROS_196: ${PGA_NATIVE_USD_MICROS_196:-}
+      PGA_NATIVE_USD_MICROS_14: ${PGA_NATIVE_USD_MICROS_14:-}
+      PGA_NATIVE_USD_MICROS_9745: ${PGA_NATIVE_USD_MICROS_9745:-}
+      PGA_NATIVE_USD_MICROS_1: ${PGA_NATIVE_USD_MICROS_1:-}
+      PGA_NATIVE_USD_MICROS_8453: ${PGA_NATIVE_USD_MICROS_8453:-}
+      PGA_NATIVE_USD_MICROS_42161: ${PGA_NATIVE_USD_MICROS_42161:-}
       HYPERCORE_ARB_RPC_URLS: ${HYPERCORE_ARB_RPC_URLS:-}
       HYPERCORE_ARB_WS_URLS: ${HYPERCORE_ARB_WS_URLS:-}
       HYPERCORE_ARB_PGA_ADVISORY_FILE: ${HYPERCORE_ARB_PGA_ADVISORY_FILE:-state/paper/pga_gas_optimizer/fee_advisory.json}
@@ -375,29 +408,17 @@ services:
       SOL_RPC_FALLBACK_URL: ${SOL_RPC_FALLBACK_URL:-}
       JITO_BLOCK_ENGINE_URL: ${JITO_BLOCK_ENGINE_URL:-}
       MEME_JITO_RPC_URLS: ${MEME_JITO_RPC_URLS:-}
-    volumes:                # Strict mount isolation (deploy-kit-05): mount ONLY the 11 bots, supervisor/shared deploy files, contracts, rust/apex-napi (all :ro), and state/paper (rw). Never expose deploy/.env, state/mainnet, or state/app.
-      - ./fleet_supervisor.mjs:/app/deploy/fleet_supervisor.mjs:ro
-      - ./multichain_route_cache_engine.mjs:/app/deploy/multichain_route_cache_engine.mjs:ro
-      - ./multiregion_vps_orchestrator.mjs:/app/deploy/multiregion_vps_orchestrator.mjs:ro
-      - ../rust/apex-napi:/app/rust/apex-napi:ro
-      - ../contracts:/app/contracts:ro
-      - ../mev_bot:/app/mev_bot:ro
-      - ../sui_mev_bot:/app/sui_mev_bot:ro
-      - ../keepers_evm:/app/keepers_evm:ro
-      - ../evm_hidden_edges_bot:/app/evm_hidden_edges_bot:ro
-      - ../univ4_fluid_bot:/app/univ4_fluid_bot:ro
-      - ../oracle_rebase_bot:/app/oracle_rebase_bot:ro
-      - ../pga_gas_optimizer:/app/pga_gas_optimizer:ro
-      - ../sol_jito_bot:/app/sol_jito_bot:ro
-      - ../stablecoin_depeg_bot:/app/stablecoin_depeg_bot:ro
-      - ../hypercore_evm_arb:/app/hypercore_evm_arb:ro
-      - ../meme_jito_bot:/app/meme_jito_bot:ro
+    volumes:                # the only mount (Wave 58, S1-D): state/paper read-write (status, events, HALT files, each bot's own state). The code is the image's.
       - ../state/paper:/app/state/paper
-    healthcheck:              # fleet_supervisor_status.json carries supervisor.heartbeat_ms, rewritten every few seconds
+    # Healthy only when fleet_supervisor_status.json's supervisor.heartbeat_ms is under 60 s old AND the supervisor's own /health JSON
+    # (apex.fleet_supervisor.health.v1) is HTTP 200 + ok: RUNNING, no GLOBAL_HALT, no crash loop (QUARANTINED), no gas-floor breach, at least one
+    # bot running and every bot this host runs RUNNING or briefly PENDING / BACKOFF / STOPPING with gas_ok. A halted bot (its HALT, a breaker or a
+    # gas-floor halt) keeps it unhealthy until the owner clears that HALT; a bot this host should not run belongs out of APEX_FLEET_ONLY.
+    healthcheck:
       <<: *health
       interval: 1m
       start_period: 2m
-      test: ["CMD", "node", "-e", "const f=JSON.parse(require('fs').readFileSync('state/paper/fleet_supervisor_status.json','utf8')); process.exit(Date.now()-f.supervisor.heartbeat_ms<60000?0:1)"]
+      test: ["CMD", "node", "-e", "const fs=require('fs'),http=require('http');const bad=(m)=>{console.log('unhealthy: '+m);process.exit(1)};let s;try{s=JSON.parse(fs.readFileSync('state/paper/fleet_supervisor_status.json','utf8'))}catch(e){bad('fleet_supervisor_status.json unreadable')}const hb=s&&s.supervisor?s.supervisor.heartbeat_ms:null;if(!Number.isSafeInteger(hb)||Math.abs(Date.now()-hb)>=60000)bad('status heartbeat_ms stale');const req=http.get({host:'127.0.0.1',port:Number(process.env.APEX_FLEET_METRICS_PORT||9464),path:'/health',timeout:10000},(r)=>{let b='';r.setEncoding('utf8');r.on('data',(c)=>{b+=c;if(b.length>1048576)bad('/health too large')});r.on('end',()=>{let h;try{h=JSON.parse(b)}catch(e){bad('/health is not JSON')}if(r.statusCode!==200||!h||h.schema!=='apex.fleet_supervisor.health.v1')bad('/health HTTP '+r.statusCode+' '+(h&&h.status));if(h.ok!==true||h.status!=='HEALTHY'||h.supervisor_state!=='RUNNING'||h.global_halt!==false)bad('status '+h.status);if(h.quarantined!==0)bad('crash loop: quarantined '+h.quarantined);if(!Array.isArray(h.gas_floor_breached)||h.gas_floor_breached.length>0)bad('gas floor breached: '+h.gas_floor_breached);const bots=Object.entries(h.bots||{}).filter(([,v])=>v.state!=='DISABLED'&&v.state!=='NOT_DEPLOYED');const down=bots.filter(([,v])=>!['RUNNING','PENDING','BACKOFF','STOPPING'].includes(v.state)||v.gas_ok!==true).map(([k,v])=>k+'='+v.state);if(bots.length===0||!(h.running>=1)||down.length>0)bad('bots: '+(down.join(',')||'none running'));process.exit(0)})});req.on('timeout',()=>req.destroy(new Error('timeout')));req.on('error',(e)=>bad('/health unreachable: '+e.message))"]
     logging:
       driver: json-file
       options:
