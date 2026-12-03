@@ -1516,7 +1516,7 @@ describe("deployment artifacts and source hygiene", () => {
       "PrivateTmp=true",
       "ProtectSystem=strict",
       "Environment=APEX_FLEET_LIVE_ARMED=0",
-      "ExecStart=/usr/bin/node deploy/fleet_supervisor.mjs --run",
+      "ExecStart=/usr/bin/env node deploy/fleet_supervisor.mjs --run",
     ]) {
       assert.ok(service.split("\n").includes(line), `missing line: ${line}`);
     }

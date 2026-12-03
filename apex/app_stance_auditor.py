@@ -101,7 +101,7 @@ ALL_LEVERS: Tuple[str, ...] = (
 # --------------------------------------------------------------------------- Lane B source of truth (check_lane_guard.py)
 # Bundled fallback used ONLY when scripts/check_lane_guard.py is absent (e.g. installed wheel).
 _FALLBACK_LANE_B_EXACT: frozenset[str] = frozenset({
-    # 16 core live money, execution, risk, durable I/O & ledger files
+    # 16 live money, execution, risk, durable I/O & ledger files
     "apex/live/mainnet.py",
     "apex/live/stack_testnet.py",
     "apex/live/stack_exec.py",
@@ -113,6 +113,7 @@ _FALLBACK_LANE_B_EXACT: frozenset[str] = frozenset({
     "apex/live/dynamic.py",
     "apex/live/restart_on_boot.py",
     "apex/desk/execution.py",
+    "apex/desk/risk.py",               # imported directly by hl_core_exec.py, mainnet.py & desk/execution.py
     "apex/ratelimit.py",
     "apex/risk_guardrails.py",
     "apex/fsutil.py",
@@ -120,23 +121,36 @@ _FALLBACK_LANE_B_EXACT: frozenset[str] = frozenset({
     "apex/fund/ledger_verify.py",
     # Live runner registry, switches, security, auth & protected research gates
     "apex/live/oms_switches.py",
-    "apex/execution/brokers.py",
-    "apex/singleton.py",
-    "apex/core_bridge.py",
-    "apex/version_guard.py",
-    "apex/compact.py",
-    "requirements.lock",
+    "apex/execution/brokers.py",       # CCXT/MT5 order & protective stop execution
+    "apex/singleton.py",               # OS process locks for mainnet/testnet/keepalive loops
+    "apex/core_bridge.py",             # FFI bridge to rust/apex-core rounding & order kernels
+    "apex/version_guard.py",           # refuses to sign with an untested ccxt (mainnet signer)
+    "apex/compact.py",                 # rewrites recorded tape/outcome data in place
+    "requirements.lock",               # pinned dependency supply chain (moves with TESTED_CCXT)
     "apex/runner_names.py",
     "apex/app/server.py",
-    "apex/app/controls.py",
+    "apex/app/controls.py",            # arms mainnet, sets cap_usd, writes HALT/FLATTEN
     "apex/security_audit.py",
     "apex/trials.py",
     "docs/HL_EDGE.md",
+    # Protected active runners & launchers (AGENTS.md)
     "scripts/fund_tick.py",
     "scripts/keepalive.ps1",
     "scripts/install_all_tasks.ps1",
     "apex/research_jobs.py",
+    # Production/mainnet deployment artifacts & desktop launcher
+    "deploy/mainnet_start.py",
+    "deploy/compose.yml",
+    "deploy/Dockerfile",
+    ".dockerignore",
+    "deploy/caddy_apex_terminal.Caddyfile",
+    "APEX Mainnet.bat",
+    "deploy/fleet_supervisor.mjs",     # armed gas-floor watchdog & GLOBAL_HALT supervisor for live MEV fleet
+    "deploy/multichain_route_cache_engine.mjs",  # top-level import of 5 Stage 1 live-signing runners
+    "deploy/multiregion_vps_orchestrator.mjs",   # dynamic import() of deploy/fleet_supervisor.mjs
+    # The lane guard, global pytest hooks, and the tests that ARE the gates cannot be weakened in a Lane A PR
     "scripts/check_lane_guard.py",
+    "tests/conftest.py",
     "tests/test_lane_guard.py",
     "tests/test_live_reachability.py",
     "tests/test_runner_names.py",
@@ -144,12 +158,23 @@ _FALLBACK_LANE_B_EXACT: frozenset[str] = frozenset({
 })
 
 _FALLBACK_LANE_B_PREFIXES: Tuple[str, ...] = (
-    "apex/live/",
-    "apex/carry_exec/",
-    "rust/",
-    ".github/",
+    "apex/live/",      # whole folder: fast_watch, twin_exec, testnet_check, ... drive testnet/paper order flow
+    "apex/carry_exec/",  # cross-venue Binance/HL carry executor & margin defense
+    "rust/",           # compiled Rust HL rounding oracle & order-size kernels
+    ".github/",        # workflows, actions, CODEOWNERS, dependabot, ...
     "mev_bot/",
     "contracts/",
+    "deploy/systemd/", # production systemd service/timer units
+    # Wave 58 Stage 1 live-signing bot folders (real keypair/EOA/V3/Jito signers land in PR-B7..B9).
+    # hypercore_evm_arb/ and pga_gas_optimizer/ stay Lane A: read-only scanner / fee advisory, non-signing.
+    "sui_mev_bot/",
+    "keepers_evm/",
+    "evm_hidden_edges_bot/",
+    "univ4_fluid_bot/",
+    "oracle_rebase_bot/",
+    "stablecoin_depeg_bot/",
+    "sol_jito_bot/",
+    "meme_jito_bot/",
 )
 
 
@@ -893,7 +918,7 @@ STANDALONE_BOT_SPECS: Dict[str, BotSpec] = {
     ),
     "sol_jito_bot": BotSpec(
         bot_id="sol_jito_bot",
-        lane=LANE_A,
+        lane=LANE_B,
         rollout_stage="WEEK_1_2_SOLANA_SPEED_STACK",
         collateral_model="$0_COLLATERAL_IMMEDIATE_CASHFLOW",
         host_region="Frankfurt / Amsterdam / New York (NOT Tokyo)",
@@ -904,7 +929,7 @@ STANDALONE_BOT_SPECS: Dict[str, BotSpec] = {
     ),
     "meme_jito_bot": BotSpec(
         bot_id="meme_jito_bot",
-        lane=LANE_A,
+        lane=LANE_B,
         rollout_stage="WEEK_1_2_SOLANA_SPEED_STACK",
         collateral_model="CAPPED_SOL_HOT_WALLET_SHADOW_FIRST",
         host_region="Frankfurt / Amsterdam / New York (NOT Tokyo)",
@@ -915,7 +940,7 @@ STANDALONE_BOT_SPECS: Dict[str, BotSpec] = {
     ),
     "sui_mev_bot": BotSpec(
         bot_id="sui_mev_bot",
-        lane=LANE_A,
+        lane=LANE_B,
         rollout_stage="WEEK_2_TOKYO_EXPANSION",
         collateral_model="$0_COLLATERAL_IMMEDIATE_CASHFLOW",
         host_region="Tokyo (ap-northeast-1)",
@@ -926,7 +951,7 @@ STANDALONE_BOT_SPECS: Dict[str, BotSpec] = {
     ),
     "keepers_evm": BotSpec(
         bot_id="keepers_evm",
-        lane=LANE_A,
+        lane=LANE_B,
         rollout_stage="WEEK_2_TOKYO_EXPANSION",
         collateral_model="$0_COLLATERAL_IMMEDIATE_CASHFLOW",
         host_region="Tokyo (ap-northeast-1)",
@@ -937,7 +962,7 @@ STANDALONE_BOT_SPECS: Dict[str, BotSpec] = {
     ),
     "evm_hidden_edges_bot": BotSpec(
         bot_id="evm_hidden_edges_bot",
-        lane=LANE_A,
+        lane=LANE_B,
         rollout_stage="WEEK_2_TOKYO_EXPANSION",
         collateral_model="$0_COLLATERAL_IMMEDIATE_CASHFLOW",
         host_region="Tokyo (ap-northeast-1)",
@@ -948,7 +973,7 @@ STANDALONE_BOT_SPECS: Dict[str, BotSpec] = {
     ),
     "univ4_fluid_bot": BotSpec(
         bot_id="univ4_fluid_bot",
-        lane=LANE_A,
+        lane=LANE_B,
         rollout_stage="WEEK_2_3_TOKYO_EXPANSION",
         collateral_model="$0_COLLATERAL_IMMEDIATE_CASHFLOW",
         host_region="Tokyo (ap-northeast-1)",
@@ -959,7 +984,7 @@ STANDALONE_BOT_SPECS: Dict[str, BotSpec] = {
     ),
     "oracle_rebase_bot": BotSpec(
         bot_id="oracle_rebase_bot",
-        lane=LANE_A,
+        lane=LANE_B,
         rollout_stage="WEEK_2_3_SHADOW_TO_O3",
         collateral_model="$0_COLLATERAL_IMMEDIATE_CASHFLOW",
         host_region="Tokyo (ap-northeast-1)",
@@ -970,7 +995,7 @@ STANDALONE_BOT_SPECS: Dict[str, BotSpec] = {
     ),
     "stablecoin_depeg_bot": BotSpec(
         bot_id="stablecoin_depeg_bot",
-        lane=LANE_A,
+        lane=LANE_B,
         rollout_stage="WEEK_2_3_PASSIVE_EVENT_WATCHDOG",
         collateral_model="PASSIVE_CRASH_DEPEG_WATCHDOG",
         host_region="Tokyo (ap-northeast-1)",

@@ -46,7 +46,7 @@ FORK_EVIDENCE_PATH = Path("reports/zero_cap_4chain_fork_evidence.json")
 FORK_EVIDENCE_SCHEMA = "apex.zero_cap_4chain_fork_evidence.v1"
 FORK_MAX_AGE_S = 86_400
 
-_LOCK_SHA256 = "f3d77fbb3f18412849195dd92d0160fb6ab23043c40a7975398a2bd7611eb2a3"
+_LOCK_SHA256 = "9f8d7731912f4011a2c54e88f00f283f6963cecb1e949150005f758bd8506b10"
 _LOCK_FILE_COUNT = 18
 _EXECUTOR_SOURCE = "contracts/ApexAtomicFlashExecutor.sol"
 _EXECUTOR_ARTIFACT = Path("mev_bot/artifacts/ApexAtomicFlashExecutor.json")

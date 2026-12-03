@@ -137,7 +137,7 @@ def test_hyperevm_constants_match_the_sealed_kit():
     assert mpo.SMALL_BLOCK_SAFE_GAS == 2_700_000
     assert mpo.DEFAULT_MAX_TX_GAS == 2_500_000
     assert mpo.FLASH_PREMIUM == {mpo.MORPHO_ZERO_FEE: D(0), mpo.HYPERLEND_4BP: D("0.0004")}
-    assert (mpo.DEFAULT_BID_SHARE, mpo.MAX_BID_SHARE) == (D("0.30"), D("0.50"))
+    assert (mpo.DEFAULT_BID_SHARE, mpo.MAX_BID_SHARE) == (D("0.30"), D("0.85"))
     kit = (ROOT / "mev_bot" / "keeper_engine.mjs").read_text(encoding="utf-8")
     assert '"APEX_PRIORITY_BID_SHARE", 0.3, { min: 0, max: 0.85 }' in kit
     assert '"APEX_LIQ_PRIORITY_BID_SHARE", 0.7, { min: 0, max: 0.85 }' in kit
@@ -525,10 +525,10 @@ def test_default_bid_is_thirty_percent_of_net():
     assert result["net_after_bid_usd"] >= 70
 
 
-def test_bid_share_hard_capped_at_fifty_percent():
+def test_bid_share_hard_capped_at_eighty_five_percent():
     result = bid(100, bid_share="0.9")
-    assert result["share_bp"] == 5000
-    assert result["priority_bid_usd"] <= 50
+    assert result["share_bp"] == 8500
+    assert result["priority_bid_usd"] <= 85
 
 
 def test_per_tx_usd_cap_binds():

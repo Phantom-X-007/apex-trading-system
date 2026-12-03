@@ -305,16 +305,16 @@ Both are public data only and hold no key. `twin` is paper: it has no testnet or
 
 ## Wave 44-B / Wave 57 opt-in operations profiles
 
-Four more services sit in `deploy/compose.yml` behind their own profiles. None starts unless its profile is named, none takes a trading key and none places an order. `frontier-refresh` and `telegram-killswitch` mount `state/mainnet` read-only on top (Audit Y07 / H-03), `fleet-supervisor` mounts ONLY the 11 bot folders, required `deploy/` scripts, `contracts/`, and `rust/apex-napi` read-only plus `../state/paper` read-write (never `deploy/.env`, `state/mainnet`, or `state/app`), and `caddy-terminal` mounts no APEX state at all. None uses a required `${VAR:?}`, because one would block `up` for the six default services; each fails closed at its own start instead.
+Four more services sit in `deploy/compose.yml` behind their own profiles. None starts unless its profile is named, none takes a trading key and none places an order. `frontier-refresh` and `telegram-killswitch` mount `state/mainnet` read-only on top (Audit Y07 / H-03), `fleet-supervisor` is built from the self-contained `fleet` image target (supervisor, 11 bots, compiled `contracts/`, Linux `apex_napi` addon and `mev_bot`'s `npm ci --omit=dev` baked in) and mounts ONLY `../state/paper` read-write (never `deploy/.env`, `mev_bot/.env`, `state/mainnet`, or `state/app`), and `caddy-terminal` mounts no APEX state at all. None uses a required `${VAR:?}`, because one would block `up` for the six default services; each fails closed at its own start instead.
 
 | Profile | Service | What it is | Needs |
 |---|---|---|---|
 | `frontier-refresh` | `frontier-refresh` | `python -m scripts.refresh_live_master_app --fast-public-only` every 30 minutes: public feeds, couplings and the intel roll-up only. The full 51-stage refresh is not run here. | Nothing |
 | `telegram-killswitch` | `telegram-killswitch` | The owner's phone halts the fleet (`/halt all`, `/halt <desk or bot>`) and reads `/status`. It never arms, never orders and never clears a HALT. | Root-owned chmod 600 `/etc/apex/telegram.env` (`APEX_TELEGRAM_BOT_TOKEN`, `APEX_TELEGRAM_OWNER_CHAT_ID`; compose refuses to start without it) |
-| `fleet` | `fleet-supervisor` | The eleven zero-capital bots under `deploy/fleet_supervisor.mjs`, with all 12 `*_ARMED` flags pinned to `0`. `APEX_FLEET_ONLY` picks this host's bots (Tokyo 9, Solana 2). | Run `npm --prefix mev_bot ci --omit=dev` first so the Tokyo keeper finds `ethers`; set approved read-only RPC vars in `deploy/.env` |
+| `fleet` | `fleet-supervisor` | The eleven zero-capital bots under `deploy/fleet_supervisor.mjs`, with all 12 `*_ARMED` flags pinned to `0`. `APEX_FLEET_ONLY` picks this host's bots (Tokyo 9, Solana 2). | Nothing to install on the host (the image already ran `npm ci --omit=dev`); set approved read-only RPC vars in `deploy/.env`, and any per-host secret in the optional root-owned `/etc/apex/mev-fleet.env` |
 | `commercial-terminal` | `app` + `caddy-terminal` | Caddy in front of the `app` loopback listener (`127.0.0.1:${APEX_APP_PORT:-8766}`), serving only the licensed read-only routes (`deploy/COMMERCIAL_TERMINAL_DEPLOYMENT.md`). It mounts no APEX state. | `APEX_TERMINAL_DOMAIN`, non-loopback `APEX_TERMINAL_ORIGIN_HOST` (private Tailscale DNS name; refuses empty or `127.0.0.1`/`localhost`), and `sudo ufw allow 80,443/tcp` (all other profiles need zero inbound ports) |
 
-Before starting `--profile fleet` on Tokyo, install `mev_bot`'s production runtime dependencies (so the HyperEVM keeper finds `ethers`):
+`--profile fleet` needs no host `npm ci`. Only the systemd path (`apex-mev-fleet.service`, which runs the checkout directly) needs `mev_bot`'s production runtime dependencies installed on Tokyo first (so the HyperEVM keeper finds `ethers`):
 
 ```
 npm --prefix mev_bot ci --omit=dev
