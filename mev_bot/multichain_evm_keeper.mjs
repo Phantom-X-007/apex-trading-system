@@ -18,6 +18,7 @@ import {
 
 export const DRY_RUN_MULTICHAIN = "DRY_RUN_MULTICHAIN";
 const STATE_ROOT = path.join(ROOT, "state", "paper", "mev_bot");
+const GLOBAL_HALT_FILE = path.join(ROOT, "state", "paper", "GLOBAL_HALT");   // the fleet kill switch
 const SEALED_RUNTIME_KECCAK = "0c6a4be33d243efd3272974b39e2ec89901527153537d27e2029365728ea27f0";
 const UNIT = 10n ** 18n;
 const MAX_HEAD_AGE_S = 30n;
@@ -225,16 +226,27 @@ export async function priceRoute({ rpc, config, route, executor, block, fees }) 
   }
   const tx = (minimum) => ({ from: executor.from, to: executor.address, data: route.call(minimum, useMorpho) });
   const args = (transaction, blockTag) => [transaction, blockTag, ...(executor.overrides ? [executor.overrides] : [])];
-  let gross;
-  try {
-    await rpc.call("eth_call", args(tx(ethers.MaxUint256), tag));
-  } catch (err) {
-    const data = structuredRevert(err);
-    const parsed = data?.startsWith(EXECUTOR.getError("InsufficientProfit").selector) && data.length === 138
-      ? EXECUTOR.parseError(data) : null;
-    if (parsed?.name !== "InsufficientProfit" || parsed.args.minProfit !== ethers.MaxUint256) throw err;
-    gross = parsed.args.actualProfit;
+  // The gross profit: the executor's InsufficientProfit(actual, MaxUint256) revert at the priced block.
+  const probeGross = async () => {
+    try {
+      await rpc.call("eth_call", args(tx(ethers.MaxUint256), tag));
+      return { gross: undefined };
+    } catch (err) {
+      const data = structuredRevert(err);
+      const parsed = data?.startsWith(EXECUTOR.getError("InsufficientProfit").selector) && data.length === 138
+        ? EXECUTOR.parseError(data) : null;
+      if (parsed?.name !== "InsufficientProfit" || parsed.args.minProfit !== ethers.MaxUint256) return { err };
+      return { gross: parsed.args.actualProfit };
+    }
+  };
+  let probe = await probeGross();
+  if (probe.err && useMorpho) {
+    // The fee-free Morpho flash failed for another reason: price (and send) the Aave flash instead, once.
+    useMorpho = false;
+    probe = await probeGross();
   }
+  if (probe.err) throw probe.err;
+  const gross = probe.gross;
   if (!gross) return { status: "NO_SIMULATED_PROFIT" };
   const [estimated, [decimals], nativeUsd, profitUsd] = await Promise.all([
     rpc.call("eth_estimateGas", args(tx(1n), tag)).then(quantity),
@@ -316,12 +328,13 @@ function buildRoutes(config, raw) {
 }
 
 export function createKeeper({ config, rpc, executor, artifact, routes = [], routeProviderFn = null,
-  signer = null, stateRoot = STATE_ROOT, now = Date.now }) {
+  signer = null, stateRoot = STATE_ROOT, globalHaltFile = GLOBAL_HALT_FILE, now = Date.now }) {
   const dir = path.join(stateRoot, "chains", config.name);
   const haltFile = path.join(dir, "HALT");
   const pendingFile = path.join(dir, "pending_tx.json");
   const breakerFile = path.join(dir, "breaker_state.json");
-  const halted = () => present(path.join(stateRoot, "HALT")) || present(haltFile);
+  // the fleet GLOBAL_HALT, the mev_bot HALT and this chain's HALT each stop sending (present or unreadable = halted)
+  const halted = () => present(globalHaltFile) || present(path.join(stateRoot, "HALT")) || present(haltFile);
   const mode = config.liveArmed ? "LIVE_ARMED_MULTICHAIN" : DRY_RUN_MULTICHAIN;
 
   function status(code, opportunity = {}) {
@@ -365,7 +378,9 @@ export function createKeeper({ config, rpc, executor, artifact, routes = [], rou
         syncDirectory(dir);
         return "PENDING_TX_DROPPED";
       }
-      if (latest <= nonce || pending < latest) return "PENDING_TX_UNRECONCILED";
+      // A node that still knows the transaction may have mined it without indexing the receipt yet (a revert must be
+      // charged as one): only a nonce consumed by ANOTHER transaction reconciles without a receipt.
+      if (tx !== null || latest <= nonce || pending < latest) return "PENDING_TX_UNRECONCILED";
       outcome = "RECONCILED_NONCE_ADVANCED";
     } else {
       requireThat(isValidMinedReceipt(receipt, record.hash), "RECEIPT_INVALID");
@@ -401,6 +416,12 @@ export function createKeeper({ config, rpc, executor, artifact, routes = [], rou
         const contender = /^keeper\.lock\.(\d+)\.[0-9a-f-]+$/.exec(name);
         if (!contender || name === claimName) continue;
         if (pidActive(contender[1])) return { status: "KEEPER_LOCK_PRESENT" };
+        // A dead process's claim is removed, so a later reuse of its PID can never lock this keeper out for good.
+        try {
+          fs.unlinkSync(path.join(dir, name));
+        } catch (err) {
+          if (err.code !== "ENOENT") throw new KeeperError("STALE_LOCK_UNREMOVABLE");
+        }
       }
       if (present(lockFile) && !pidActive(fs.readFileSync(lockFile, "utf8").trim())) fs.unlinkSync(lockFile);
       try {

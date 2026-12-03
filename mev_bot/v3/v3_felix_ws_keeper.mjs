@@ -109,6 +109,7 @@ export function createFelixWsKeeper({
   };
   const keeper = createFelixKeeper({
     rpc: scanRpc, config, signer, provider, mids: async () => midsNow(), stateDir, now, log, sleepFn, receiptPollMs: v3.receiptPollMs,
+    haltFile: felixBreakerOptions(config, stateDir, now).haltFile,   // v3 keeps its own breaker files (the FastBreaker below)
   });
   const breaker = new FastBreaker(felixBreakerOptions(config, stateDir, now));
   assertSameBreakerPolicy(keeper.state.breaker, breaker);

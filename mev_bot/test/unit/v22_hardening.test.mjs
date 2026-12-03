@@ -566,7 +566,7 @@ function chainRpc({ exec, sims, views = () => null, block = () => ({ number: 100
       if (method === "eth_estimateGas") return ethers.toQuantity(400_000n);
       if (method === "eth_getBlockByNumber") {
         const b = block();
-        return { number: ethers.toQuantity(b.number), timestamp: ethers.toQuantity(b.timestamp ?? Math.floor(Date.now() / 1000)), baseFeePerGas: ethers.toQuantity(gwei(0.1)), gasLimit: "0x2dc6c0" };
+        return { number: ethers.toQuantity(b.number), timestamp: ethers.toQuantity(b.timestamp ?? Math.floor(Date.now() / 1000)), baseFeePerGas: ethers.toQuantity(b.baseFeeWei ?? gwei(0.1)), gasLimit: "0x2dc6c0" };
       }
       if (method === "eth_call" && exec && lc(params[0].to) === lc(exec)) {
         const tx = XI.parseTransaction({ data: params[0].data });
@@ -779,6 +779,38 @@ describe("pre-sign guards", () => {
     assert.equal(gone.sent.length, 0, "nothing signed or sent");
     assert.equal(gone.k.state.breaker.consecutiveReverts, 0, "an abort is not a revert");
     assert.equal(gone.k.state.txInFlight, false);
+  });
+
+  test("a cap-pinned liquidation clamps the bid on a 1 wei rise and refuses headroom below the floor", async () => {
+    const cap = gwei(500);
+    const pricedBase = gwei(400);
+    const liquidation = plan({
+      fn: "executeAaveLiquidation",
+      args: [{ flashKind: 2, flashLender: EXEC, aavePool: EXEC, collateralAsset: TOKENS.WHYPE.address,
+        debtAsset: TOKENS.WHYPE.address, borrower: EXEC, debtToCover: 1n, minProfit: 1n, swapBackSteps: [] }],
+      bid: { ok: true, perGasWei: cap - pricedBase },
+    });
+    const ticked = armed({ head: () => ({ number: 16, baseFeeWei: pricedBase + 1n }) });
+    const priced = { ...gctx(16), baseFeeWei: pricedBase };
+    assert.equal((await ticked.k.maybeExecute(liquidation, priced)).status, "EXECUTED_PROFIT_CAPTURED");
+    assert.equal(ticked.sent[0].maxFeePerGas, cap);
+    assert.equal(ticked.sent[0].maxPriorityFeePerGas, cap - pricedBase - 1n);
+    const noRoom = armed({ head: () => ({ number: 16, baseFeeWei: cap - gwei(0.01) + 1n }) });
+    const refused = await noRoom.k.maybeExecute(liquidation, priced);
+    assert.equal(refused.status, "SKIP_GAS_CAP");
+    assert.match(refused.reason, /less than the priority floor/);
+    assert.equal(noRoom.sent.length, 0);
+  });
+
+  test("a glitched allMids HYPE price never throws outside a stage and never expands the daily gas cap", async () => {
+    for (const HYPE of [1e-300, 0.001, 0, Number.NaN]) {
+      const dir = tmp("glitch");
+      const config = loadConfig({ APEX_MORPHO_SCAN: "0" });
+      const k = createKeeper({ rpc: chainRpc({ views: () => null }), config, artifact: art, mids: async () => ({ HYPE, BTC: 60_000 }), stateDir: dir, borrowerCachePath: path.join(dir, "b.json"), poolsList: [] });
+      k.state.exec = { address: EXEC, from: rand(), overrides: null, virtual: true };
+      await k.scanOnce();                                          // 1e-300 used to throw RangeError here, outside stage()
+      assert.equal(k.state.breaker.maxDailyGasWei, ethers.parseEther("12.5"), `HYPE=${HYPE}: the plain APEX_MAX_DAILY_GAS_HYPE cap`);
+    }
   });
 
   test("a stale head (timestamp older than APEX_MAX_BLOCK_AGE_S) or a head past APEX_MAX_BLOCK_LAG drops the send", async () => {

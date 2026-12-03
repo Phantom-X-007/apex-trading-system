@@ -43,9 +43,13 @@
  *     nonces, the balance, a fresh healthy fetchPrice(), every batch trove's state (still liquidatable at that price),
  *     the eth_call + estimate, and the proceeds probe; the profit gate runs on those numbers
  *   - liquidator HYPE floor: max(APEX_FELIX_MIN_OPERATOR_HYPE, 0.15 HYPE) in exact wei: no setting lowers it below 0.15
- *   - kill switch state/paper/mev_bot/HALT (shared with the arbitrage keeper) and the kit's Breaker
- *     (felix_breaker_state.json: rolling revert gas, consecutive reverts, daily gas). The HALT file AND the persisted
- *     breaker state (re-read and validated from disk) are checked again AFTER signing, right before the broadcast
+ *   - kill switches: the kit's Breaker (felix_breaker_state.json: rolling revert gas, consecutive reverts, daily gas)
+ *     writes its OWN trips to state/paper/mev_bot/felix_HALT (delete it to resume), so a Felix revert never stops the
+ *     arbitrage keeper; state/paper/mev_bot/HALT (the arbitrage keeper's, the owner's mev_bot kill switch) and the
+ *     fleet's state/paper/GLOBAL_HALT stop it too and are only ever read. The halt files AND the persisted breaker
+ *     state (re-read and validated from disk) are checked again AFTER signing, right before the broadcast
+ *   - the all-in fee (base fee + bid) never exceeds APEX_FELIX_MAX_GAS_GWEI (default 500, the arbitrage keeper's
+ *     crash-day cap): the bid gets only the headroom under it
  *   - every mined (or reconciled) transaction is charged to the breaker exactly once by its hash, and its pending
  *     record is removed only once that charge is on disk (otherwise: HALT, record kept, charged on recovery)
  *   - durable pending lock: the signed transaction's hash, nonce, branch and troves are written atomically to
@@ -408,9 +412,10 @@ export function loadFelixConfig(env = process.env) {
     gasBufferBp: num("APEX_FELIX_GAS_BUFFER_BP", 12_000, { min: 10_000, max: 20_000, integer: true }),
     priorityGwei: num("APEX_FELIX_PRIORITY_GWEI", 0.01, { min: 0, max: 100_000 }),
     maxPriorityGwei: num("APEX_FELIX_MAX_PRIORITY_GWEI", 500, { min: 0, max: 100_000 }),
-    maxGasGwei: num("APEX_FELIX_MAX_GAS_GWEI", 2, { min: 0.000001, max: 1000 }),
+    // the all-in cap (base fee + bid), aligned with keeper_engine's crash-day APEX_MAX_GAS_GWEI
+    maxGasGwei: num("APEX_FELIX_MAX_GAS_GWEI", 500, { min: 0.000001, max: 1000 }),
     maxConsecutiveReverts: num("APEX_FELIX_MAX_CONSECUTIVE_REVERTS", 3, { min: 1, max: 100, integer: true }),
-    maxRollingRevertGasUsd: num("APEX_FELIX_MAX_ROLLING_REVERT_GAS_USD", 5, { min: 0, max: 100_000 }),
+    maxRollingRevertGasUsd: num("APEX_FELIX_MAX_ROLLING_REVERT_GAS_USD", 25, { min: 0, max: 100_000 }),
     revertWindowS: num("APEX_FELIX_REVERT_WINDOW_S", 3600, { min: 60, max: 7 * 86_400 }),
     revertCooldownS: num("APEX_FELIX_REVERT_COOLDOWN_S", 60, { min: 0, max: 86_400 }),
     maxDailyGasHype: num("APEX_FELIX_MAX_DAILY_GAS_HYPE", 0.5, { min: 0, max: 1_000_000 }),
@@ -730,6 +735,8 @@ function planView(p) {
 // -------------------------------------------------------------------------------------------------------------
 export function createFelixKeeper({
   rpc, config, signer = null, provider = null, mids = async () => ({}), stateDir = path.join(ROOT, "state", "paper", "mev_bot"),
+  // this keeper's own trip file; the shared stateDir/HALT and the fleet GLOBAL_HALT are read-only inputs
+  haltFile = path.join(stateDir, "felix_HALT"), globalHaltFile = path.join(ROOT, "state", "paper", "GLOBAL_HALT"),
   now = () => Date.now(), log = console.log, sleepFn = sleep, receiptPollMs = 500,
 }) {
   const say = (m) => {
@@ -744,7 +751,7 @@ export function createFelixKeeper({
       ...b, ok: false, reason: b.addressesRegistry ? "not verified yet" : "UNSET: set APEX_FELIX_TROVE_MANAGERS (the branch AddressesRegistry, verified on chain)",
       unset: !b.addressesRegistry, checkedAt: 0, troveIds: [], idsAt: 0, count: null, troves: new Map(), lastFullAt: 0,
       // what the owner configured (EXPECTED values); the live addresses come from the AddressesRegistry
-      cfg: { troveManager: b.troveManager || null, priceFeed: b.priceFeed || null, collToken: b.collToken || null },
+      cfg: { troveManager: b.troveManager || null, priceFeed: b.priceFeed || null, collToken: b.collToken || null, collCompCap: b.unset ? undefined : b.collCompCap },
       troveManager: "", priceFeed: "", borrowerOperations: null, activePool: null, feedKind: null, sendEligible: false,
       priceE18: null, priceSource: null, lastScan: null,
     })),
@@ -754,7 +761,9 @@ export function createFelixKeeper({
     breaker: new Breaker({
       maxConsecutiveReverts: config.maxConsecutiveReverts,
       maxDailyGasWei: hypeToWei(config.maxDailyGasHype),
-      haltFile: path.join(stateDir, "HALT"),
+      haltFile,
+      globalHaltFile,
+      readOnlyHaltFiles: [path.join(stateDir, "HALT")],
       stateFile: path.join(stateDir, "felix_breaker_state.json"),
       now,
       maxRollingRevertGasUsd: config.maxRollingRevertGasUsd,
@@ -1058,27 +1067,39 @@ export function createFelixKeeper({
     return decodeProceedsProbe(probe, res, { collToken: branch.payoutToken, priceE18, hypeUsdE18 });
   }
 
+  // the keeper-side collateral cap: the branch's own JSON collCompCap, else APEX_FELIX_COLL_COMP_CAP, else the default
+  const branchCap = (b) => collCompCapRaw(b.cfg?.collCompCap ?? config.collCompCapUnits ??
+    DEFAULT_FELIX_BRANCHES.find(({ branch }) => branch.toUpperCase() === b.branch.toUpperCase())?.collCompCap ??
+    (b.branch.toUpperCase() === "HYPE" ? 200 : 2), b.payoutDecimals);
+
+  /** The bid on a verified gross and its fee plan, or null (no viable bid). Base fee + bid never exceed
+   * APEX_FELIX_MAX_GAS_GWEI: the bid gets only the headroom under the cap, and none below the APEX_FELIX_PRIORITY_GWEI floor. */
+  function rewardFees(gctx, grossUsdE18, hypeUsdE18, gasLimit) {
+    if (!hypeUsdE18 || !gctx.fees.ok) return null;
+    const capWei = gweiToWei(config.maxGasGwei);
+    const floorWei = gweiToWei(config.priorityGwei);
+    if (gctx.baseFeeWei > capWei || capWei - gctx.baseFeeWei < floorWei) return null;
+    const headroomWei = capWei - gctx.baseFeeWei;
+    const priorityCapWei = gweiToWei(config.maxPriorityGwei ?? 500);
+    const base = gctx.fees.baseAllowanceWei;
+    const bid = priorityBid({
+      netProfitWei: grossUsdE18 * E18 / hypeUsdE18 - gasLimit * base, gasLimit,
+      bidShare: grossUsdE18 >= 50n * E18 ? 0.7 : 0.3,
+      floorWei, maxPerGasWei: headroomWei < priorityCapWei ? headroomWei : priorityCapWei,
+      maxSpendWei: state.breaker.left().gasWei - gasLimit * base, minProfitWei: ceilDiv(minProfitUsdE18 * E18, hypeUsdE18),
+    });
+    if (!bid.ok) return null;
+    const fees = feePlan({ baseFeeWei: gctx.baseFeeWei, maxGasWei: capWei, priorityWei: bid.perGasWei });
+    if (!fees.ok) return null;
+    if (fees.maxFeePerGas > capWei) fees.maxFeePerGas = capWei;
+    return fees;
+  }
+
   /**
    * Simulate a plan; an estimate above the gas cap shrinks the batch (proportionally, at least one trove fewer) and
    * re-simulates, up to SHRINK_ATTEMPTS times. Then the proceeds probe and the final profit gate at gas limit =
    * estimate x buffer (capped) and the worst-case maxFeePerGas, on gross = min(planned, probed).
    */
-  const branchCap = (b) => collCompCapRaw(b.cfg?.collCompCap ?? config.collCompCapUnits ??
-    DEFAULT_FELIX_BRANCHES.find(({ branch }) => branch.toUpperCase() === b.branch.toUpperCase())?.collCompCap ??
-    (b.branch.toUpperCase() === "HYPE" ? 200 : 2), b.payoutDecimals);
-
-  function rewardFees(gctx, grossUsdE18, hypeUsdE18, gasLimit) {
-    if (!hypeUsdE18 || !gctx.fees.ok) return null;
-    const base = gctx.fees.baseAllowanceWei;
-    const bid = priorityBid({
-      netProfitWei: grossUsdE18 * E18 / hypeUsdE18 - gasLimit * base, gasLimit,
-      bidShare: grossUsdE18 >= 50n * E18 ? 0.7 : 0.3,
-      floorWei: gweiToWei(config.priorityGwei), maxPerGasWei: gweiToWei(config.maxPriorityGwei ?? 500),
-      maxSpendWei: state.breaker.left().gasWei - gasLimit * base, minProfitWei: ceilDiv(minProfitUsdE18 * E18, hypeUsdE18),
-    });
-    return bid.ok ? feePlan({ baseFeeWei: gctx.baseFeeWei, maxGasWei: gweiToWei(config.maxGasGwei), priorityWei: bid.perGasWei }) : null;
-  }
-
   async function simulateAndCost(plan, candidates, gctx, hypeUsdE18, branch) {
     if (state.armed && CORE_ASSETS.has(branch.branch.toUpperCase()) &&
         !await checkCoreOracle(rpc, branch.branch, branch.priceE18, config.coreOracleBandBp)) {

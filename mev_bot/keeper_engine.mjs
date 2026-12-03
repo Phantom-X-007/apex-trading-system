@@ -57,7 +57,8 @@
  *   - fresh head: the latest block is at most APEX_MAX_BLOCK_AGE_S old and at most APEX_MAX_BLOCK_LAG blocks past the
  *     block the candidate was priced at; the candidate is re-simulated at "latest" immediately before signing and is
  *     dropped if its profit no longer clears the on-chain floor and APEX_MIN_PROFIT_USD after worst-case gas
- *   - base fee plus bid must fit APEX_MAX_GAS_GWEI; base fee headroom uses the remaining space under that cap
+ *   - base fee plus bid must fit APEX_MAX_GAS_GWEI; base fee headroom uses the remaining space under that cap. A bid
+ *     priced at an earlier base fee is lowered to the fresh headroom (never below APEX_PRIORITY_GWEI: then no send)
  *   - priority fee (burned; HyperEVM orders blocks by it) = the bid rule in priorityBid(): up to APEX_PRIORITY_BID_SHARE
  *     (default 0.30, or 0.70 for liquidations grossing $50+, hard max 0.85) of net profit, at least APEX_PRIORITY_GWEI, at most
  *     APEX_MAX_PRIORITY_GWEI per gas and APEX_MAX_PRIORITY_SPEND_USD per transaction, and never so much that the net
@@ -675,15 +676,22 @@ export function woofiArbCall({ from, to, exitPool, amountIn, executor, morpho, m
   return { fn: "executeMorphoFlashArb", args: [morpho, from, amountIn, { minProfit, steps }], profitToken: from, borrowToken: from };
 }
 
+/** A HYPE price below this is an allMids glitch, not a market: the daily gas cap never expands on it. */
+export const MIN_SANE_HYPE_USD = 0.1;
+/** The USD-parity daily gas cap is a glitch above this multiple of APEX_MAX_DAILY_GAS_HYPE. */
+export const MAX_DAILY_GAS_EXPANSION = 4;
+
 /**
- * The startup budget check: APEX_MAX_DAILY_GAS_HYPE pays base fee AND bid, so when it is worth less than
- * APEX_MAX_DAILY_PRIORITY_SPEND_USD the gas budget binds first and large bids can never go out. A warning string, or
- * null (calibrated, or no HYPE price to judge by).
+ * The day's gas cap (base fee + bid) in HYPE wei: APEX_MAX_DAILY_GAS_HYPE, raised to keep the USD priority budget at the
+ * live HYPE price, plus the base fees spent or reserved (up to the HYPE cap again). A price that is not finite, is below
+ * MIN_SANE_HYPE_USD, or needs more than MAX_DAILY_GAS_EXPANSION x the HYPE cap is treated as no price: the plain HYPE
+ * cap applies. Never throws and never grows without bound; a zero cap stays zero (sending disabled).
  */
 export function dailyGasCapWei(config, hypeUsd, baseWei = 0n) {
   const fallback = hypeToWei(config.maxDailyGasHype);
+  if (!fallback || !Number.isFinite(hypeUsd) || !(hypeUsd >= MIN_SANE_HYPE_USD)) return fallback;
   const parity = config.maxDailyPrioritySpendUsd / hypeUsd;
-  if (!fallback || !(hypeUsd > 0) || !Number.isFinite(hypeUsd) || !Number.isFinite(parity) || parity <= 0) return fallback;
+  if (!(parity > 0) || parity > config.maxDailyGasHype * MAX_DAILY_GAS_EXPANSION || !Number.isSafeInteger(Math.ceil(parity * 1e12))) return fallback;
   const combined = usdToRawCeil(config.maxDailyPrioritySpendUsd, 18, hypeUsd) + (baseWei < fallback ? baseWei : fallback);
   return combined > fallback ? combined : fallback;
 }
@@ -693,6 +701,11 @@ export function candidateBidShare(config, fn, grossUsd) {
   return liquidation && grossUsd >= 50 ? config.liquidationBidShare ?? 0.7 : config.priorityBidShare;
 }
 
+/**
+ * The startup budget check: APEX_MAX_DAILY_GAS_HYPE pays base fee AND bid, so when it is worth less than
+ * APEX_MAX_DAILY_PRIORITY_SPEND_USD the gas budget binds first and large bids can never go out. A warning string, or
+ * null (calibrated, or no HYPE price to judge by).
+ */
 export function budgetCalibrationWarning(config, hypeUsd) {
   const px = Number(hypeUsd);
   if (!Number.isFinite(px) || px <= 0) return null;
@@ -853,12 +866,16 @@ export function parseBreakerState(s) {
 export class Breaker {
   constructor({
     maxConsecutiveReverts, maxDailyGasWei, haltFile, stateFile = null, now = () => Date.now(), globalHaltFile = null,
-    maxRollingRevertGasUsd = Infinity, revertWindowS = 3600, revertCooldownS = 0,
+    readOnlyHaltFiles = [], maxRollingRevertGasUsd = Infinity, revertWindowS = 3600, revertCooldownS = 0,
   }) {
     this.max = maxConsecutiveReverts;
     this.maxDailyGasWei = maxDailyGasWei;
     this.haltFile = haltFile;
     this.globalHaltFile = globalHaltFile;
+    // other kill switches this breaker obeys but never writes, clears or resumes from (Felix obeys the arbitrage
+    // keeper's HALT; its own trips go to its own file, so they never stop that keeper)
+    const own = [haltFile, globalHaltFile].filter(Boolean).map((f) => path.resolve(f));
+    this.readOnlyHaltFiles = (readOnlyHaltFiles || []).filter((f) => f && !own.includes(path.resolve(f)));
     this.stateFile = stateFile;
     this.now = now;
     this.maxRollingRevertGasUsd = maxRollingRevertGasUsd;        // Infinity = no rolling budget (class default)
@@ -926,7 +943,7 @@ export class Breaker {
   }
 
   _markCorrupt(why) {
-    const reason = `BREAKER_STATE_CORRUPT: ${path.basename(this.stateFile)} ${why}; fix or remove it, then delete HALT, to resume`;
+    const reason = `BREAKER_STATE_CORRUPT: ${path.basename(this.stateFile)} ${why}; fix or remove it, then delete ${this.haltFile ? path.basename(this.haltFile) : "HALT"}, to resume`;
     const first = !this.corrupt;
     this.corrupt = reason;
     if (first) {
@@ -1077,6 +1094,15 @@ export class Breaker {
         return { ok: false, reason: "GLOBAL_HALT file present" };
       } catch (err) {
         if (err.code !== "ENOENT") return { ok: false, reason: "GLOBAL_HALT file unreadable" };
+      }
+    }
+    for (const f of this.readOnlyHaltFiles) {
+      // present (or unreadable) = halted; its text is never copied into the reason
+      try {
+        fs.lstatSync(f);
+        return { ok: false, reason: `HALT file present: ${path.basename(f)} (a shared kill switch; delete it to resume)` };
+      } catch (err) {
+        if (err.code !== "ENOENT") return { ok: false, reason: `HALT file unreadable: ${path.basename(f)}` };
       }
     }
     // FIRST, before the UTC-day rollover or any recovery write can save over it: the state file as it is on disk now
@@ -1578,12 +1604,22 @@ export function createKeeper({
     };
   }
 
-  /** The fee plan and worst case of a send at a given base fee: { ok, fees, worstGasWei, reason?, status? }. */
+  /**
+   * The fee plan and worst case of a send at a given base fee: { ok, fees, worstGasWei, reason?, status? }. Base fee +
+   * bid never exceed APEX_MAX_GAS_GWEI: a bid planned at an earlier base fee is lowered to the headroom left under the
+   * cap (so a cap-pinned crash-day liquidation survives a base-fee tick), and nothing is sent once that headroom is
+   * below the APEX_PRIORITY_GWEI floor. The worst case must fit today's budgets.
+   */
   function sendCost(best, baseFeeWei) {
-    // The bid planned at pricing time, on top of the CURRENT base-fee allowance; the worst case must fit today's budgets.
-    const fees = feePlan({ baseFeeWei, priorityWei: best.bid.perGasWei, maxGasWei: gweiToWei(config.maxGasGwei) });
     const capWei = gweiToWei(config.maxGasGwei);
-    if (!fees.ok || baseFeeWei + best.bid.perGasWei > capWei) return { ok: false, status: "SKIP_GAS_CAP", reason: fees.reason };
+    const floorWei = gweiToWei(config.priorityGwei);
+    if (baseFeeWei > capWei || capWei - baseFeeWei < floorWei) {
+      return { ok: false, status: "SKIP_GAS_CAP", reason: `base fee ${baseFeeWei} wei leaves less than the priority floor under the ${capWei} wei cap` };
+    }
+    const headroomWei = capWei - baseFeeWei;
+    const priorityWei = best.bid.perGasWei <= headroomWei ? best.bid.perGasWei : headroomWei;
+    const fees = feePlan({ baseFeeWei, priorityWei, maxGasWei: capWei });
+    if (!fees.ok) return { ok: false, status: "SKIP_GAS_CAP", reason: fees.reason };
     if (fees.maxFeePerGas > capWei) fees.maxFeePerGas = capWei;
     const worstGasWei = best.gasLimit * fees.maxFeePerGas;
     const room = state.breaker.room({

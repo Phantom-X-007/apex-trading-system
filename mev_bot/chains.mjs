@@ -52,6 +52,12 @@ export function address(value) {
   return normalized;
 }
 
+/** APEX_CHAIN_<NAME>_MORPHO: unset = the profile's lender, "none" = no Morpho (Path C uses the Aave flash), else an address. */
+function morphoLender(value, fallback) {
+  if (value === undefined) return fallback ?? null;
+  return value.trim().toLowerCase() === "none" ? null : address(value);
+}
+
 function rpcUrls(value = "") {
   const urls = [...new Set(value.split(",").map((url) => url.trim()).filter(Boolean))];
   for (const url of urls) {
@@ -81,7 +87,7 @@ export function loadMultiChainConfig(env = process.env) {
         priorityWei: uint(setting("PRIORITY_FEE_WEI") ?? "0"),
         rollupFeeWei: uint(setting("ROLLUP_FEE_WEI") ?? "0"),
         minNetUsdE18: ethers.parseEther(setting("MIN_NET_USD") ?? chainProfile.minNetUsd ?? "1"),
-        morpho: setting("MORPHO") ? address(setting("MORPHO")) : chainProfile.morpho ?? null,
+        morpho: morphoLender(setting("MORPHO"), chainProfile.morpho),
         nativeUsdFeed: setting("NATIVE_USD_FEED") ? address(setting("NATIVE_USD_FEED")) : null,
         routes: JSON.parse(setting("ROUTES_JSON") ?? "[]"),
         routesFile: setting("ROUTES_FILE"),

@@ -15,7 +15,9 @@ test("crash defaults retain the USD priority budget after a 20% HYPE drop and ho
   assert.equal(keeper.dailyGasCapWei(config, 20), ethers.parseEther("12.5"));
   assert.equal(keeper.dailyGasCapWei(config, 16), ethers.parseEther("15.625"));
   assert.equal(keeper.dailyGasCapWei(config, 16, ethers.parseEther("0.05")), ethers.parseEther("15.675"));
-  assert.equal(keeper.dailyGasCapWei(config, NaN), ethers.parseEther("12.5"));
+  for (const badPrice of [1e-300, 0.001, 0.1, 1, NaN, Infinity, 0]) {
+    assert.equal(keeper.dailyGasCapWei(config, badPrice), ethers.parseEther("12.5"), String(badPrice));
+  }
   assert.equal(keeper.dailyGasCapWei({ ...config, maxDailyGasHype: 0 }, 16), 0n);
 });
 
