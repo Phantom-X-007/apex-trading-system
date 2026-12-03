@@ -17,6 +17,8 @@ Hard Zero-Trust & Lane-A Invariants:
       * ``/halt [all|<target>]``       — asserts ``state/paper/GLOBAL_HALT`` + per-desk/carry/bot HALT flags
       * ``/flatten [all|<target>]``    — asserts ``state/paper/GLOBAL_HALT`` + ``GLOBAL_FLATTEN`` + desk/carry FLATTEN flags
       * ``/kill_bots [all|<bot_id>]``  — halts all 11/11 zero-cap bots (``mev_bot`` v2.5/v3 + 10 standalone bots)
+      * ``/halt all``, ``/kill_bots all`` and the ``mev_bot`` target also write the Wave 58 MEV-family HALT files
+        (``mev_bot_v3/HALT``, ``mev_bot/felix_HALT``, ``mev_bot_atom/HALT`` + legacy ``mev_bot/v3/HALT``), preserving existing ones
       * ``/status``                    — unified fail-closed snapshot from ``apex.app.kill_status.snapshot``
   - Explicitly refuses ``/arm``, ``/arm_mainnet``, ``/unhalt``, ``/resume``, ``/order`` and NEVER touches
     any ``ARMED`` path or places exchange orders.
@@ -90,6 +92,20 @@ MANAGED_HALT_TARGETS: Mapping[str, str] = {
     "carry_exec": "carry_exec/HALT",
     **{desk: f"desks/{desk}/HALT" for desk in APEX_DESKS},
     **{bot: f"{bot}/HALT" for bot in ZERO_CAP_BOTS},
+}
+
+# HyperEVM MEV-family HALT files written alongside ``mev_bot/HALT`` whenever the whole fleet (or the mev_bot family) is halted.
+# ``mev_bot/v3/HALT`` is the legacy pre-Wave-58 path, kept for backward compatibility; the three Wave 58 paths are the files the
+# keepers actually read (mirrors ``apex.telegram_killswitch_bot.SURGICAL_MEV_TARGETS`` and ``apex.app.kill_status``):
+#   * ``mev_bot_v3/HALT``    - mev_bot/v3/v3_fast_keeper.mjs + v3_felix_ws_keeper.mjs state dir
+#   * ``mev_bot/felix_HALT`` - mev_bot/felix_cdp_keeper.mjs (the v2.5 Felix keeper's own trip file)
+#   * ``mev_bot_atom/HALT``  - mev_bot/v3/atom_oev_solver.mjs (RedStone Atom OEV solver)
+# Existing files are always preserved (a breaker's reason is never overwritten).
+MEV_FAMILY_HALT_TARGETS: Mapping[str, str] = {
+    "mev_bot_v3_legacy": "mev_bot/v3/HALT",
+    "mev_bot_v3": "mev_bot_v3/HALT",
+    "mev_bot_felix": "mev_bot/felix_HALT",
+    "mev_bot_atom": "mev_bot_atom/HALT",
 }
 
 MANAGED_FLATTEN_TARGETS: Mapping[str, str] = {
@@ -735,6 +751,22 @@ class TelegramKillBridge:
             "update_id": update_id,
         }
 
+    def _write_mev_family_halts(self, *, scope_prefix: str, update_id: int, now_s: int) -> Tuple[List[str], int, int]:
+        """Write every ``MEV_FAMILY_HALT_TARGETS`` flag (existing files preserved); returns (paths, wrote, preserved)."""
+        written: List[str] = []
+        wrote = 0
+        preserved = 0
+        for tid, rel in MEV_FAMILY_HALT_TARGETS.items():
+            p = _safe_paper_path(self.config.root, rel)
+            outcome = _write_flag_preserve_existing(
+                p,
+                self._flag_payload(marker=HALT_MARKER, scope=f"{scope_prefix}:{tid}", update_id=update_id, now_s=now_s),
+            )
+            written.append(f"state/paper/{rel}")
+            wrote += 1 if outcome == "WROTE" else 0
+            preserved += 1 if outcome == "PRESERVED" else 0
+        return written, wrote, preserved
+
     def _exec_halt(self, args: Sequence[str], *, update_id: int, now_s: int) -> BridgeResult:
         if not args or (len(args) == 1 and args[0].strip().lower() == "all"):
             _atomic_write_json(
@@ -753,21 +785,19 @@ class TelegramKillBridge:
                 written.append(f"state/paper/{rel}")
                 wrote += 1 if outcome == "WROTE" else 0
                 preserved += 1 if outcome == "PRESERVED" else 0
-            # Also halt mev_bot/v3 directory alongside mev_bot v2.5
-            v3_p = _safe_paper_path(self.config.root, "mev_bot/v3/HALT")
-            outcome_v3 = _write_flag_preserve_existing(
-                v3_p,
-                self._flag_payload(marker=HALT_MARKER, scope="PROPAGATED:mev_bot_v3", update_id=update_id, now_s=now_s),
+            # Also halt the Wave 58 MEV-family sleeves (v3 fast/Felix keepers, v2.5 Felix keeper, Atom OEV solver) + legacy v3 path
+            mev_written, mev_wrote, mev_preserved = self._write_mev_family_halts(
+                scope_prefix="PROPAGATED", update_id=update_id, now_s=now_s,
             )
-            written.append("state/paper/mev_bot/v3/HALT")
-            wrote += 1 if outcome_v3 == "WROTE" else 0
-            preserved += 1 if outcome_v3 == "PRESERVED" else 0
+            written.extend(mev_written)
+            wrote += mev_wrote
+            preserved += mev_preserved
 
             reply = self._scrub(
                 f"APEX GLOBAL HALT ACTIVE ({_utc_iso(now_s)})\n"
                 f"- GLOBAL_HALT: WRITTEN\n"
                 f"- Desks halted: {len(APEX_DESKS)}/{len(APEX_DESKS)} + carry_exec\n"
-                f"- Zero-cap bots halted: {len(ZERO_CAP_BOTS)}/{len(ZERO_CAP_BOTS)} (incl. mev_bot v2.5/v3)\n"
+                f"- Zero-cap bots halted: {len(ZERO_CAP_BOTS)}/{len(ZERO_CAP_BOTS)} (incl. mev_bot v2.5/v3/Felix/Atom)\n"
                 f"- Newly written: {wrote}, existing preserved: {preserved}\n"
                 f"- {HALT_SCOPE_DISCLAIMER}"
             )
@@ -798,9 +828,7 @@ class TelegramKillBridge:
         _atomic_write_json(p, self._flag_payload(marker=HALT_MARKER, scope=f"TARGET:{cand}", update_id=update_id, now_s=now_s))
         written = [f"state/paper/{rel}"]
         if cand == "mev_bot":
-            v3_p = _safe_paper_path(self.config.root, "mev_bot/v3/HALT")
-            _atomic_write_json(v3_p, self._flag_payload(marker=HALT_MARKER, scope="TARGET:mev_bot_v3", update_id=update_id, now_s=now_s))
-            written.append("state/paper/mev_bot/v3/HALT")
+            written.extend(self._write_mev_family_halts(scope_prefix="TARGET", update_id=update_id, now_s=now_s)[0])
         return BridgeResult(
             ok=True,
             code="TARGET_HALT_WRITTEN",
@@ -896,18 +924,16 @@ class TelegramKillBridge:
                 written.append(f"state/paper/{rel}")
                 wrote += 1 if outcome == "WROTE" else 0
                 preserved += 1 if outcome == "PRESERVED" else 0
-            v3_p = _safe_paper_path(self.config.root, "mev_bot/v3/HALT")
-            outcome_v3 = _write_flag_preserve_existing(
-                v3_p,
-                self._flag_payload(marker=HALT_MARKER, scope="KILL_BOT:mev_bot_v3", update_id=update_id, now_s=now_s),
+            mev_written, mev_wrote, mev_preserved = self._write_mev_family_halts(
+                scope_prefix="KILL_BOT", update_id=update_id, now_s=now_s,
             )
-            written.append("state/paper/mev_bot/v3/HALT")
-            wrote += 1 if outcome_v3 == "WROTE" else 0
-            preserved += 1 if outcome_v3 == "PRESERVED" else 0
+            written.extend(mev_written)
+            wrote += mev_wrote
+            preserved += mev_preserved
 
             reply = self._scrub(
                 f"APEX ZERO-CAP FLEET KILLED ({_utc_iso(now_s)})\n"
-                f"- Bots halted: {len(ZERO_CAP_BOTS)}/{len(ZERO_CAP_BOTS)} (mev_bot v2.5/v3 + 10 standalone)\n"
+                f"- Bots halted: {len(ZERO_CAP_BOTS)}/{len(ZERO_CAP_BOTS)} (mev_bot v2.5/v3/Felix/Atom + 10 standalone)\n"
                 f"- GLOBAL_HALT: WRITTEN\n"
                 f"- Newly written: {wrote}, existing preserved: {preserved}"
             )
@@ -938,9 +964,7 @@ class TelegramKillBridge:
         _atomic_write_json(p, self._flag_payload(marker=HALT_MARKER, scope=f"KILL_BOT:{cand}", update_id=update_id, now_s=now_s))
         written = [f"state/paper/{rel}"]
         if cand == "mev_bot":
-            v3_p = _safe_paper_path(self.config.root, "mev_bot/v3/HALT")
-            _atomic_write_json(v3_p, self._flag_payload(marker=HALT_MARKER, scope="KILL_BOT:mev_bot_v3", update_id=update_id, now_s=now_s))
-            written.append("state/paper/mev_bot/v3/HALT")
+            written.extend(self._write_mev_family_halts(scope_prefix="KILL_BOT", update_id=update_id, now_s=now_s)[0])
         return BridgeResult(
             ok=True,
             code="BOT_KILLED",

@@ -3944,6 +3944,7 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
         halt_state=halt_state,
         primary_book=prim if isinstance(prim, str) else None,
     )
+    snap["stage1_live_fleet"] = _cockpit_stage1_live_fleet(base)
     brief = CD.explain_portfolio_plain_english(snap)
 
     res = {
@@ -3972,6 +3973,29 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
     if ttl_s > 0 and not (ts_warming or fl_warming):
         _cache[key] = (now_t, res)
     return res
+
+
+def _cockpit_stage1_live_fleet(base: Path) -> Optional[Dict[str, Any]]:
+    """Wave 59 Stage 1 live-fleet payload for the Cockpit Brief (read-only, offline, viewer-safe; never raises).
+
+    Built by ``apex.app.war_room_data.build_stage1_live_fleet``. Any failure degrades to that module's fail-closed
+    ``STAGE1_FLEET_ERROR`` payload (``runtime_available = False``), or to ``None`` when even that cannot load, so the
+    brief reports the fleet as failed-closed / not loaded instead of breaking ``cockpit()``.
+    """
+    try:
+        from . import war_room_data as WRD
+    except Exception:
+        return None
+    try:
+        fleet = WRD.build_stage1_live_fleet(base)
+        if isinstance(fleet, dict):
+            return fleet
+    except Exception:
+        pass
+    try:
+        return WRD._stage1_unavailable(datetime.now(timezone.utc))
+    except Exception:
+        return None
 
 
 def _cockpit_brief_snapshot(

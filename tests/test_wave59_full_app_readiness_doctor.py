@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from apex import full_app_readiness_doctor as DOC
+from apex.app import version as APP_VERSION
 from scripts import check_lane_guard as LG
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -428,7 +429,14 @@ def test_s3_shell_mismatch_codeowners_drift_and_three_plane_contamination(tmp_pa
     repo = _clone_doctor_repo(tmp_path / "repo")
     # 1. sw.js SHELL mismatch
     sw = repo / "apex" / "app" / "static" / "sw.js"
-    sw.write_text(sw.read_text(encoding="utf-8").replace("apex-shell-v26-1-1", "apex-shell-v99-0"), encoding="utf-8")
+    # Version-agnostic: tamper whatever SHELL the app currently ships (apex.app.version.SHELL), never a pinned literal.
+    live_shell = APP_VERSION.SHELL
+    assert live_shell != "apex-shell-v99-0"
+    sw_src = sw.read_text(encoding="utf-8")
+    assert sw_src.count(f'"{live_shell}"') == 1, f"sw.js must declare SHELL = \"{live_shell}\" exactly once"
+    tampered = sw_src.replace(f'"{live_shell}"', '"apex-shell-v99-0"')
+    assert tampered != sw_src and f'"{live_shell}"' not in tampered
+    sw.write_text(tampered, encoding="utf-8")
     # 2. Drop a CODEOWNERS rule so parity fails
     co = repo / ".github" / "CODEOWNERS"
     co.write_text(
