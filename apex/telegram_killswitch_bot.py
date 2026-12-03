@@ -29,6 +29,12 @@ Hard Zero-Trust & Lane-A Invariants:
     frontier public recorders. Only allowlisted codes and small integers are copied out of those files
     (never a free-text field, symbol, address or path); a missing file reads ABSENT and a corrupt,
     wrong-schema, live-order-claiming or future-dated one reads INVALID.
+  - Wave 59 surgical MEV sub-targets (``SURGICAL_MEV_TARGETS``): ``/halt mev_bot_felix`` (the v2.5 Felix keeper's
+    ``mev_bot/felix_HALT``), ``/halt mev_bot_v3`` (v3 fast + v3 Felix keepers, ``mev_bot_v3/HALT``) and ``/halt mev_bot_atom``
+    (RedStone Atom OEV solver, ``mev_bot_atom/HALT``) each stop one sleeve; ``/halt all`` writes them too, before
+    GLOBAL_HALT. ``MANAGED_HALT_TARGETS`` stays the 10 desks + 11 fleet bots. ``/status`` adds one Stage 1 line: the three
+    surgical HALT flags (read here, fail closed to UNKNOWN) and gas-floor / pre-send journal / signer-lock counts from
+    ``apex.app.kill_status.stage1_runtime`` (small integers only; UNAVAILABLE when that module cannot load).
 
 CLI:
   python -m apex.telegram_killswitch_bot --check-config --owner-chat-id <INT> [--root DIR]
@@ -42,6 +48,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import importlib
 import json
 import math
 import os
@@ -56,6 +63,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 from urllib.error import URLError
 from urllib.parse import urlsplit
@@ -138,6 +146,19 @@ MANAGED_HALT_TARGETS: Mapping[str, str] = {
     **{desk: f"desks/{desk}/HALT" for desk in APEX_DESKS},
     **{bot: f"{bot}/HALT" for bot in ZERO_CAP_BOTS},
 }
+
+# Wave 59 surgical MEV sub-targets: each stops ONE sleeve of the HyperEVM MEV family (paths verified against the Wave 58
+# sources). Kept apart from MANAGED_HALT_TARGETS (pinned at 10 desks + 11 fleet bots, the supervisor's FLEET table) but merged
+# into HALT_TARGET_LOOKUP, so `/halt <id>` accepts them and `/halt all` writes them too, before GLOBAL_HALT.
+SURGICAL_MEV_TARGETS: Mapping[str, str] = MappingProxyType({
+    "mev_bot_felix": "mev_bot/felix_HALT",  # mev_bot/felix_cdp_keeper.mjs: the v2.5 Felix keeper's own trip file
+    "mev_bot_v3": "mev_bot_v3/HALT",        # mev_bot/v3/v3_fast_keeper.mjs + v3_felix_ws_keeper.mjs state dir
+    "mev_bot_atom": "mev_bot_atom/HALT",    # mev_bot/v3/atom_oev_solver.mjs (RedStone Atom OEV)
+})
+HALT_TARGET_LOOKUP: Mapping[str, str] = MappingProxyType({**MANAGED_HALT_TARGETS, **SURGICAL_MEV_TARGETS})
+# /status Stage 1 line: short tag -> surgical target
+_STAGE1_STATUS_TAGS: tuple[tuple[str, str], ...] = (("v3", "mev_bot_v3"), ("felix", "mev_bot_felix"), ("atom", "mev_bot_atom"))
+_KILL_STATUS_MODULE: str = "apex.app.kill_status"
 
 _BOT_STATUS_FILES: Mapping[str, str] = {
     bot: ("fee_advisory.json" if bot == "pga_gas_optimizer" else "keeper_status.json")
@@ -323,6 +344,7 @@ class KillSwitchConfig:
             "high_size_tap_threshold_usd": str(self.high_size_tap_threshold_usd),
             "managed_desk_count": len(APEX_DESKS),
             "managed_bot_count": len(ZERO_CAP_BOTS),
+            "surgical_mev_target_count": len(SURGICAL_MEV_TARGETS),
         }
 
 
@@ -794,14 +816,16 @@ class TelegramKillSwitchBot:
         preserved_count = 0
         desks_halted_ok = 0
         bots_halted_ok = 0
+        surgical_halted_ok = 0
         desk_set = frozenset(APEX_DESKS)
         bot_set = frozenset(ZERO_CAP_BOTS)
+        surgical_set = frozenset(SURGICAL_MEV_TARGETS)
         failed_targets: list[str] = []
         errors: list[str] = []
 
-        # Write per-target HALTs BEFORE GLOBAL_HALT so fleet_supervisor cannot race to write
-        # mirror markers ahead of Telegram's durable per-bot HALT payloads.
-        for target_id, rel in MANAGED_HALT_TARGETS.items():
+        # Write per-target HALTs (desks, fleet bots, then the surgical MEV sleeves) BEFORE GLOBAL_HALT so fleet_supervisor
+        # cannot race to write mirror markers ahead of Telegram's durable per-bot HALT payloads.
+        for target_id, rel in HALT_TARGET_LOOKUP.items():
             try:
                 p = _safe_paper_path(self.config.root, rel)
                 outcome = _write_halt_preserve_existing(
@@ -814,6 +838,8 @@ class TelegramKillSwitchBot:
                         desks_halted_ok += 1
                     elif target_id in bot_set:
                         bots_halted_ok += 1
+                    elif target_id in surgical_set:
+                        surgical_halted_ok += 1
                     if outcome == "WROTE":
                         wrote_count += 1
                     else:
@@ -841,6 +867,7 @@ class TelegramKillSwitchBot:
             "- GLOBAL_HALT: WRITTEN",
             f"- Desks halted: {desks_halted_ok}/{len(APEX_DESKS)}",
             f"- Zero-cap bots halted: {bots_halted_ok}/{len(ZERO_CAP_BOTS)}",
+            f"- Surgical MEV sleeves halted: {surgical_halted_ok}/{len(SURGICAL_MEV_TARGETS)}",
             f"- Files newly written: {wrote_count}, existing preserved: {preserved_count}",
         ]
         if age_s is not None:
@@ -863,6 +890,8 @@ class TelegramKillSwitchBot:
                 "desks_total": len(APEX_DESKS),
                 "bots_halted": bots_halted_ok,
                 "bots_total": len(ZERO_CAP_BOTS),
+                "surgical_halted": surgical_halted_ok,
+                "surgical_total": len(SURGICAL_MEV_TARGETS),
                 "wrote_count": wrote_count,
                 "preserved_count": preserved_count,
                 "failed_targets": list(failed_targets),
@@ -872,7 +901,7 @@ class TelegramKillSwitchBot:
         )
 
     def _exec_halt_target(self, target_raw: str, *, update_id: int, now_s: int, age_s: int | None = None) -> CommandResult:
-        """Atomically halt ONE strictly allowlisted desk or zero-cap bot without overwriting breaker HALTs."""
+        """Atomically halt ONE strictly allowlisted desk, zero-cap bot or surgical MEV sleeve without overwriting breaker HALTs."""
         candidate = target_raw.strip().lower()
         if (
             not candidate
@@ -881,7 +910,7 @@ class TelegramKillSwitchBot:
             or ".." in candidate
             or "\x00" in candidate
             or not _DESK_ID_RE.fullmatch(candidate)
-            or candidate not in MANAGED_HALT_TARGETS
+            or candidate not in HALT_TARGET_LOOKUP
         ):
             return CommandResult(
                 ok=False,
@@ -894,7 +923,7 @@ class TelegramKillSwitchBot:
                 ),
             )
 
-        rel = MANAGED_HALT_TARGETS[candidate]
+        rel = HALT_TARGET_LOOKUP[candidate]
         p = _safe_paper_path(self.config.root, rel)
         outcome = _write_halt_preserve_existing(
             p,
@@ -1112,6 +1141,56 @@ class TelegramKillSwitchBot:
             [bridge_line, funding_line, frontier_line],
         )
 
+    # --- read-only Stage 1 line for /status (Wave 59) ---
+    def _probe_surgical_halt(self, rel: str) -> str:
+        """HALTED | CLEAR | UNKNOWN for one surgical HALT file: a symlink, a non-regular entry or any error fails closed."""
+        try:
+            path = _safe_paper_path(self.config.root, rel)
+            if not os.path.lexists(path):
+                return "CLEAR"
+            if path.is_symlink():
+                return "UNKNOWN"
+            return "HALTED" if stat.S_ISREG(path.stat().st_mode) else "UNKNOWN"
+        except Exception:
+            return "UNKNOWN"
+
+    def _stage1_runtime_counts(self, now_s: int) -> dict[str, Any] | None:
+        """Small-integer gas-floor / journal / signer-lock counts from apex.app.kill_status (None: unavailable, failed closed)."""
+        try:
+            ks = importlib.import_module(_KILL_STATUS_MODULE)
+            s1 = ks.stage1_runtime(self.config.root, now=now_s)
+        except Exception:
+            return None
+        if not isinstance(s1, Mapping) or s1.get("available") is not True:
+            return None
+        summary = s1.get("summary") if isinstance(s1.get("summary"), Mapping) else {}
+        gas_raw = summary.get("gas") if isinstance(summary.get("gas"), Mapping) else {}
+        gas = {k: _small_int(gas_raw.get(k)) for k in ("ok", "breached", "stale", "unreported")}
+        out = {
+            "gas": gas,
+            "pending_tx": _small_int(summary.get("pending_journal_total")),
+            "signer_locks": _small_int(summary.get("signer_locks_total")),
+            "signer_locks_stale": _small_int(summary.get("signer_locks_stale")),
+        }
+        if any(v is None for v in gas.values()) or any(out[k] is None for k in ("pending_tx", "signer_locks", "signer_locks_stale")):
+            return None
+        return out
+
+    def _stage1_status(self, now_s: int) -> tuple[dict[str, Any], str]:
+        """One allowlisted line: v3 / felix / atom HALT flags plus fleet gas-floor, pending-tx and signer-lock counts."""
+        flags = {tag: self._probe_surgical_halt(SURGICAL_MEV_TARGETS[target]) for tag, target in _STAGE1_STATUS_TAGS}
+        counts = self._stage1_runtime_counts(now_s)
+        head = " | ".join(f"{tag} {flags[tag]}" for tag, _target in _STAGE1_STATUS_TAGS)
+        if counts is None:
+            details: dict[str, Any] = {**flags, "gas": None, "pending_tx": None, "signer_locks": None, "signer_locks_stale": None}
+            return details, f"Stage 1: {head} | gas UNAVAILABLE (failed closed)"
+        g = counts["gas"]
+        line = (
+            f"Stage 1: {head} | gas ok {g['ok']} / breached {g['breached']} / stale {g['stale']} / unreported {g['unreported']}"
+            f" | pending tx {counts['pending_tx']} | signer locks {counts['signer_locks']} (stale {counts['signer_locks_stale']})"
+        )
+        return {**flags, **counts}, line
+
     def _build_status_snapshot(self, *, now_s: int) -> tuple[dict[str, Any], str]:
         global_halted = self._global_halt_path.exists()
         desks_info: dict[str, dict[str, Any]] = {}
@@ -1207,6 +1286,11 @@ class TelegramKillSwitchBot:
         lines.append(f"Reported Desk PnL Sum: {pnl_sum_str}")
         lines.append(f"Zero-Cap Bots: {bots_halted}/{len(ZERO_CAP_BOTS)} halted | Rolling 1h Gas Burn: {gas_sum_str}")
         try:
+            stage1_details, stage1_line = self._stage1_status(now_s)
+        except Exception:  # read-only extras must never take /status (or the loop) down
+            stage1_details, stage1_line = {}, "Stage 1: UNAVAILABLE (failed closed)"
+        lines.append(stage1_line)
+        try:
             context_details, context_lines = self._context_status(now_s)
         except Exception:  # read-only extras must never take /status (or the loop) down
             context_details, context_lines = {}, ["Context: UNAVAILABLE (failed closed)"]
@@ -1223,6 +1307,7 @@ class TelegramKillSwitchBot:
             "rolling_gas_burn_usd_1h": str(total_gas_1h.quantize(_Q2, rounding=ROUND_HALF_EVEN)),
             "pending_taps": pending_taps,
             "per_trade_approval_enabled": self.config.per_trade_approval_enabled,
+            "stage1": stage1_details,
             **context_details,
         }
         return snap, self._scrub("\n".join(lines))
@@ -1696,6 +1781,7 @@ def run_dry_run_simulation() -> dict[str, Any]:
         global_halt_exists = (root / "state" / "paper" / "GLOBAL_HALT").is_file()
         armed_exists = (root / "state" / "mainnet" / "ARMED").exists()
         all_targets_halted = all((root / "state" / "paper" / rel).is_file() for rel in MANAGED_HALT_TARGETS.values())
+        all_surgical_halted = all((root / "state" / "paper" / rel).is_file() for rel in SURGICAL_MEV_TARGETS.values())
 
     summary = {
         "schema": SCHEMA,
@@ -1704,6 +1790,7 @@ def run_dry_run_simulation() -> dict[str, Any]:
         "live_order_capable": LIVE_ORDER_CAPABLE,
         "global_halt_written": global_halt_exists,
         "all_managed_targets_halted": all_targets_halted,
+        "all_surgical_targets_halted": all_surgical_halted,
         "mainnet_armed_touched": armed_exists,
         "sent_reply_count": len(sent_messages),
         "codes": [r.code for r in results],

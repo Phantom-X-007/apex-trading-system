@@ -18,12 +18,22 @@ What
     `state/paper/GLOBAL_HALT`, with exact UTC timestamps and fail-closed `unknown` state whenever kill state or telemetry is corrupt,
     symlinked, unreadable, or future-dated.
   - Off-machine emergency runbook steps (revoke API wallet on app.hyperliquid.xyz -> API, then close positions manually).
+  - Wave 59 Stage 1 runtime (`stage1_runtime`, also `snapshot()["stage1_runtime"]`): the 11 fleet bots plus the mev_bot v3
+    fast keeper, v3 Felix WS keeper and RedStone Atom OEV solver (14 sleeves). Each carries the HALT files its own code
+    obeys (incl. state/paper/mev_bot/felix_HALT, mev_bot_v3/HALT and mev_bot_atom/HALT, fail-closed `unknown` on a
+    symlinked or non-regular flag), its arm state (fleet_supervisor_status.json `live_armed_effective` and the sleeve's own
+    status `mode`), its gas float against deploy/fleet_supervisor.mjs GAS_FLOOR_SPECS in exact Decimal, its unreconciled
+    pre-send journal count, and the state/paper/.signer_lock_*.lock holders with host-local PID liveness. Viewer-safe:
+    counts, codes, ages and masked addresses (first 6 + last 4) only; never a PID, path, hash, key or journal payload.
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
+import re
 import stat
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -49,7 +59,7 @@ ZERO_CAP_BOT_SPECS: Tuple[Dict[str, str], ...] = (
     {"id": "sol_jito_bot", "label": "Solana Jito Atomic Bot", "family": "standalone", "status_file": "keeper_status.json", "host_profile": "solana"},
     {"id": "stablecoin_depeg_bot", "label": "Stablecoin Depeg & PSM", "family": "standalone", "status_file": "keeper_status.json", "host_profile": "tokyo"},
     {"id": "hypercore_evm_arb", "label": "HyperCore <-> HyperEVM Arb", "family": "standalone", "status_file": "keeper_status.json", "host_profile": "tokyo"},
-    {"id": "meme_jito_bot", "label": "Solana Meme-Launch Jito Shadow", "family": "standalone", "status_file": "keeper_status.json", "host_profile": "solana"},
+    {"id": "meme_jito_bot", "label": "Solana Meme-Launch Jito Live-Ready", "family": "standalone", "status_file": "keeper_status.json", "host_profile": "solana"},
 )
 
 ZERO_CAP_BOT_IDS: Tuple[str, ...] = tuple(spec["id"] for spec in ZERO_CAP_BOT_SPECS)
@@ -58,6 +68,91 @@ EMERGENCY_RUNBOOK: Tuple[str, ...] = (
     "1. If the app, PC, or server is unreachable while armed: open https://app.hyperliquid.xyz -> API and remove/revoke the APEX API wallet immediately (this stops any loop from signing new orders).",
     "2. Close all open perp positions manually on app.hyperliquid.xyz.",
     "3. Do not re-arm on any machine until the outage is diagnosed and recorded in docs/CONTROL_ACCEPTANCE.md.",
+)
+
+# ------------------------------------------------------------------------------------------------ Wave 59: Stage 1 runtime
+STAGE1_RUNTIME_SCHEMA = "apex.kill_status.stage1_runtime.v1"
+FLEET_SUPERVISOR_STATUS_SCHEMA = "apex.fleet_supervisor.status.v1"   # deploy/fleet_supervisor.mjs STATUS_SCHEMA
+GAS_OBSERVATION_MAX_AGE_S = 180.0    # deploy/fleet_supervisor.mjs GAS_OBSERVATION_MAX_AGE_MS: an armed bot's older reading halts it
+SIGNER_LOCK_SCAN_MAX = 64            # at most this many state/paper/.signer_lock_*.lock files are inspected per snapshot
+JOURNAL_DIR_SCAN_MAX = 256           # at most this many live_journal/*.json entries are inspected per sleeve
+_COUNT_CAP = 10_000
+
+# deploy/fleet_supervisor.mjs GAS_FLOOR_SPECS, mirrored exactly (a test pins this table to the .mjs): asset -> (decimals, minimum).
+STAGE1_GAS_FLOOR_SPECS: Dict[str, Tuple[int, str]] = {
+    "HYPE": (18, "0.5"),
+    "SUI": (9, "2.0"),
+    "ETH": (18, "0.05"),
+    "SOL": (9, "0.5"),
+}
+# The supervisor's reading order (evaluateGasFloor): exact base units first, then human-unit fallbacks.
+_GAS_BASE_UNIT_KEYS: Tuple[str, ...] = ("nativeBalanceBase", "operatorBalanceWei", "gasBalanceBase", "gas_balance_base_units")
+_GAS_HUMAN_KEYS: Tuple[str, ...] = ("gas_balance", "native_balance", "wallet_gas_balance")
+_GAS_OBSERVED_KEYS: Tuple[str, ...] = (
+    "gasObservedAtMs", "gasObservedMs", "gasBalanceObservedAtMs", "gasBalanceObservedMs",
+    "observedAtMs", "observedMs", "observed_ms", "observed_at_ms",
+)
+_ARMED_MODE_PREFIXES: Tuple[str, ...] = ("LIVE_ARMED", "BROADCAST", "DEPLOY_LIVE")
+_DISARMED_MODE_PREFIXES: Tuple[str, ...] = ("DISARMED", "DRY_RUN", "PAPER", "SHADOW", "OFFLINE", "DEPLOY_PREFLIGHT")
+_SOL_JOURNAL_FINAL_STATES = frozenset({"LANDED", "FAILED_ONCHAIN", "EXPIRED"})          # sol_jito_bot/jito_bundle_broadcaster.mjs
+_MEME_OPEN_POSITION_STATES = frozenset({"PENDING_ENTRY", "OPEN", "PENDING_EXIT"})       # meme_jito_bot/meme_live_executor.mjs
+_SIGNER_LOCK_RE = re.compile(r"\.signer_lock_([A-Za-z0-9]{1,16})_([A-Za-z0-9]{8,128})\.lock")
+_EVM_PENDING_RE = re.compile(r"live_pending_tx_[0-9]{1,10}_0x[0-9a-fA-F]{40}\.json")   # keepers_evm/evm_live_signer.mjs
+_DIGITS_RE = re.compile(r"[0-9]{1,80}")
+_DECIMAL_TEXT_RE = re.compile(r"[0-9]{1,40}(?:\.[0-9]{1,40})?")
+
+# The halt file every EVM-family signer also obeys: state/paper/mev_bot/HALT (v3, v3 Felix, Atom, the PGA calibrator and the
+# shared keepers_evm/evm_live_signer.mjs all read it).
+_MEV_FAMILY_HALT = ("mev_bot/HALT", "MEV_FAMILY")
+
+
+def _stage1_spec(sid: str, *, state_dir: str, fleet_bot: bool, gas_asset: str, halt_files: Tuple[Tuple[str, str], ...],
+                 status_files: Tuple[str, ...], journals: Tuple[Tuple[str, str], ...] = (), lock_families: Tuple[str, ...] = (),
+                 positions_file: Optional[str] = None, bid_ledger: Optional[str] = None) -> Dict[str, Any]:
+    return {
+        "id": sid, "state_dir": state_dir, "fleet_bot": fleet_bot, "gas_asset": gas_asset, "halt_files": halt_files,
+        "status_files": status_files, "journals": journals, "lock_families": lock_families,
+        "positions_file": positions_file, "bid_ledger": bid_ledger,
+    }
+
+
+def _evm_signer_spec(sid: str) -> Dict[str, Any]:
+    """One of the five EVM bots armed through the shared keepers_evm/evm_live_signer.mjs (one pending journal per chain and key)."""
+    return _stage1_spec(sid, state_dir=sid, fleet_bot=True, gas_asset="ETH", halt_files=((f"{sid}/HALT", "OWN"), _MEV_FAMILY_HALT),
+                        status_files=("keeper_status.json",), journals=(("live_pending_tx_*.json", "evm_glob"),),
+                        lock_families=("evm",))
+
+
+# Every path below is relative to state/paper and is exactly what the sleeve's own code reads or writes (Wave 58 sources).
+STAGE1_RUNTIME_SPECS: Tuple[Dict[str, Any], ...] = (
+    _stage1_spec("mev_bot", state_dir="mev_bot", fleet_bot=True, gas_asset="HYPE", halt_files=(("mev_bot/HALT", "OWN"),),
+                 status_files=("keeper_status.json",), journals=(("felix_pending_tx.json", "file"),)),
+    _stage1_spec("sui_mev_bot", state_dir="sui_mev_bot", fleet_bot=True, gas_asset="SUI", halt_files=(("sui_mev_bot/HALT", "OWN"),),
+                 status_files=("keeper_status.json",), journals=(("submission_pending", "file"),), lock_families=("sui",)),
+    _evm_signer_spec("keepers_evm"),
+    _evm_signer_spec("evm_hidden_edges_bot"),
+    _evm_signer_spec("univ4_fluid_bot"),
+    _evm_signer_spec("oracle_rebase_bot"),
+    _stage1_spec("pga_gas_optimizer", state_dir="pga_gas_optimizer", fleet_bot=True, gas_asset="HYPE",
+                 halt_files=(("pga_gas_optimizer/HALT", "OWN"), _MEV_FAMILY_HALT), status_files=("fee_advisory.json",)),
+    _stage1_spec("sol_jito_bot", state_dir="sol_jito_bot", fleet_bot=True, gas_asset="SOL", halt_files=(("sol_jito_bot/HALT", "OWN"),),
+                 status_files=("keeper_status.json",), journals=(("live_journal", "sol_dir"),), lock_families=("sol",)),
+    _evm_signer_spec("stablecoin_depeg_bot"),
+    _stage1_spec("hypercore_evm_arb", state_dir="hypercore_evm_arb", fleet_bot=True, gas_asset="HYPE",
+                 halt_files=(("hypercore_evm_arb/HALT", "OWN"),), status_files=("keeper_status.json",)),
+    _stage1_spec("meme_jito_bot", state_dir="meme_jito_bot", fleet_bot=True, gas_asset="SOL", halt_files=(("meme_jito_bot/HALT", "OWN"),),
+                 status_files=("keeper_status.json",), journals=(("live_journal", "sol_dir"),), lock_families=("sol",),
+                 positions_file="live_positions.json"),
+    # Not in the supervisor's FLEET table: started on their own, stopped by their own HALT, mev_bot/HALT and GLOBAL_HALT.
+    _stage1_spec("mev_bot_v3", state_dir="mev_bot_v3", fleet_bot=False, gas_asset="HYPE",
+                 halt_files=(("mev_bot_v3/HALT", "OWN"), _MEV_FAMILY_HALT), status_files=("v3_keeper_status.json", "keeper_status.json"),
+                 journals=(("v3_pending_tx.json", "file"),), lock_families=("evm:999",)),
+    _stage1_spec("mev_bot_felix_v3", state_dir="mev_bot_v3", fleet_bot=False, gas_asset="HYPE",
+                 halt_files=(("mev_bot_v3/HALT", "OWN"), _MEV_FAMILY_HALT), status_files=("felix_v3_keeper_status.json",),
+                 journals=(("felix_pending_tx.json", "file"),), lock_families=("evm:999",)),
+    _stage1_spec("mev_bot_atom", state_dir="mev_bot_atom", fleet_bot=False, gas_asset="HYPE",
+                 halt_files=(("mev_bot_atom/HALT", "OWN"), _MEV_FAMILY_HALT), status_files=("atom_status.json",),
+                 bid_ledger="atom_bid_journal.json"),
 )
 
 
@@ -503,12 +598,24 @@ def _zero_cap_bots_block(root: Path, now: pd.Timestamp) -> dict:
         bdir = paper_root / bot_id
         halt_state, halt_ts, halt_meta, halt_err = _probe_flag_strict(bdir / "HALT")
 
-        # mev_bot spans v2.5 (`state/paper/mev_bot`) and v3 (`state/paper/mev_bot/v3`)
+        # mev_bot spans v2.5 (`state/paper/mev_bot`) and v3 (legacy `state/paper/mev_bot/v3`). Wave 58 sleeves keep their own
+        # HALT files: the v2.5 Felix keeper's trip file (`mev_bot/felix_HALT`), the v3 fast + v3 Felix keepers' state dir
+        # (`mev_bot_v3/HALT`) and the RedStone Atom solver (`mev_bot_atom/HALT`). Each stops only its own sleeve, so it is
+        # reported here (and fails the row closed when unreadable) but never marks the whole v2.5 row halted.
+        is_mev = bot_id == "mev_bot"
         v3_halt_state = "absent"
         v3_halt_ts: Optional[pd.Timestamp] = None
         v3_halt_err: Optional[str] = None
-        if bot_id == "mev_bot":
+        sub_halts: Dict[str, Tuple[str, Optional[str]]] = {}
+        if is_mev:
             v3_halt_state, v3_halt_ts, _v3_meta, v3_halt_err = _probe_flag_strict(bdir / "v3" / "HALT")
+            for code, sub_path in (
+                ("V3_STATE_DIR_HALT", paper_root / "mev_bot_v3" / "HALT"),
+                ("FELIX_HALT", bdir / "felix_HALT"),
+                ("ATOM_HALT", paper_root / "mev_bot_atom" / "HALT"),
+            ):
+                sub_state, _sub_ts, _sub_meta, sub_err = _probe_flag_strict(sub_path)
+                sub_halts[code] = (sub_state, sub_err)
 
         st_kind, st_doc, st_err = _read_json_strict(bdir / spec["status_file"])
         br_kind, br_doc, br_err = _read_json_strict(bdir / "breaker_state.json")
@@ -520,6 +627,9 @@ def _zero_cap_bots_block(root: Path, now: pd.Timestamp) -> dict:
             errors.append(f"HALT:{halt_err or 'UNKNOWN'}")
         if v3_halt_state == "unknown":
             errors.append(f"V3_HALT:{v3_halt_err or 'UNKNOWN'}")
+        for code, (sub_state, sub_err) in sub_halts.items():
+            if sub_state == "unknown":
+                errors.append(f"{code}:{sub_err or 'UNKNOWN'}")
         if st_kind == "corrupt":
             errors.append(f"STATUS:{st_err or 'CORRUPT'}")
         if br_kind == "corrupt":
@@ -570,7 +680,11 @@ def _zero_cap_bots_block(root: Path, now: pd.Timestamp) -> dict:
             "host_profile": spec["host_profile"],
             "halt_active": halt_active,
             "own_halt_active": own_halt_active,
-            "v3_halt_active": v3_halt_state == "active" if bot_id == "mev_bot" else None,
+            "v3_halt_active": (v3_halt_state == "active" or sub_halts["V3_STATE_DIR_HALT"][0] == "active") if is_mev else None,
+            "v3_legacy_halt_active": v3_halt_state == "active" if is_mev else None,
+            "v3_state_dir_halt_active": sub_halts["V3_STATE_DIR_HALT"][0] == "active" if is_mev else None,
+            "felix_halt_active": sub_halts["FELIX_HALT"][0] == "active" if is_mev else None,
+            "atom_halt_active": sub_halts["ATOM_HALT"][0] == "active" if is_mev else None,
             "global_halt_propagated": global_halt_active,
             "halt_at": halt_at_utc,
             "heartbeat_at": _iso_utc(hb_ts),
@@ -622,7 +736,568 @@ def _zero_cap_bots_block(root: Path, now: pd.Timestamp) -> dict:
     }
 
 
-def _unified_summary(now: pd.Timestamp, mn: dict, tn: dict, ce: dict, zc: dict) -> dict:
+@functools.lru_cache(maxsize=1)
+def _win_kernel32() -> Any:
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes, k32.OpenProcess.restype = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD), wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes, k32.CloseHandle.restype = (wintypes.HANDLE,), wintypes.BOOL
+    return k32
+
+
+def _pid_alive(pid: Any) -> Optional[bool]:
+    """Host-local liveness of a signer-lock holder, without signalling it: True alive, False gone, None cannot be told.
+
+    POSIX: kill(pid, 0) delivers no signal. Windows: os.kill(pid, 0) would send CTRL_C_EVENT, so the process is only opened for a
+    limited query (OpenProcess + GetExitCodeProcess == STILL_ACTIVE), as apex/live/stack_exec.pid_alive does. A lock written in
+    another container or on another host names a PID from another process table, so the answer holds on the same host only.
+    """
+    if type(pid) is not int or not 0 < pid < 2**31:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = _win_kernel32()
+            handle = k32.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                err = ctypes.get_last_error()
+                return True if err == 5 else (False if err == 87 else None)   # ACCESS_DENIED: exists; INVALID_PARAMETER: gone
+            try:
+                code = wintypes.DWORD()
+                if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return None
+                return code.value == 259                            # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
+def _mask_key(raw: str) -> str:
+    """A signer address or public key as its first 6 (0x form) or 4 (base58) characters, an ellipsis and its last 4: never whole."""
+    s = str(raw)
+    if s[:2].lower() == "0x" and len(s) > 10:
+        return f"{s[:6]}…{s[-4:]}"
+    return f"{s[:4]}…{s[-4:]}" if len(s) > 8 else "…"
+
+
+def _age_s(now: pd.Timestamp, ts: Optional[pd.Timestamp]) -> Optional[float]:
+    if ts is None or (ts - now) / pd.Timedelta(seconds=1) > FUTURE_SKEW_S:
+        return None
+    return round(max(0.0, (now - ts) / pd.Timedelta(seconds=1)), 1)
+
+
+def _regular_stat(path: Path) -> Tuple[str, Optional[os.stat_result]]:
+    """('absent'|'regular'|'irregular', stat): a symlink, a directory or an unreadable entry is 'irregular' (fail closed)."""
+    try:
+        if not os.path.lexists(path):
+            return "absent", None
+        if path.is_symlink():
+            return "irregular", None
+        st = path.stat()
+        return ("regular", st) if stat.S_ISREG(st.st_mode) else ("irregular", None)
+    except OSError:
+        return "irregular", None
+
+
+def _dir_names(path: Path) -> Tuple[str, List[str]]:
+    """('absent'|'ok'|'irregular', sorted entry names) of a real (non-symlinked) directory; never follows a link."""
+    try:
+        if not os.path.lexists(path):
+            return "absent", []
+        if path.is_symlink() or not path.is_dir():
+            return "irregular", []
+        with os.scandir(path) as it:
+            return "ok", sorted(entry.name for entry in it)
+    except OSError:
+        return "irregular", []
+
+
+def _supervisor_view(paper_root: Path) -> Tuple[str, Dict[str, dict]]:
+    """('absent'|'ok'|'corrupt', bots) from deploy/fleet_supervisor.mjs's state/paper/fleet_supervisor_status.json."""
+    kind, doc, _err = _read_json_strict(paper_root / "fleet_supervisor_status.json")
+    if kind != "ok" or doc is None:
+        return kind, {}
+    bots = doc.get("bots")
+    if doc.get("schema") != FLEET_SUPERVISOR_STATUS_SCHEMA or not isinstance(bots, dict):
+        return "corrupt", {}
+    return "ok", {str(k): v for k, v in bots.items() if isinstance(v, dict)}
+
+
+def _mode_arm_reading(doc: Optional[dict]) -> Optional[str]:
+    mode = doc.get("mode") if isinstance(doc, dict) else None
+    if not isinstance(mode, str):
+        return None
+    upper = mode.strip().upper()
+    if upper.startswith(_ARMED_MODE_PREFIXES):
+        return "armed"
+    if upper.startswith(_DISARMED_MODE_PREFIXES):
+        return "disarmed"
+    return None
+
+
+def _arm_eval(spec: Dict[str, Any], sup_kind: str, sup_bots: Dict[str, dict], docs: List[dict],
+              status_corrupt: bool) -> Tuple[str, List[str]]:
+    """('armed'|'disarmed'|'unreported'|'unknown', sources). An armed reading from any source is never hidden by another one."""
+    armed_src: List[str] = []
+    disarmed_src: List[str] = []
+    supervisor_unknown = False
+    if spec["fleet_bot"]:
+        if sup_kind == "corrupt":
+            supervisor_unknown = True
+        elif sup_kind == "ok":
+            effective = sup_bots.get(spec["id"], {}).get("live_armed_effective")
+            if effective == "1":
+                armed_src.append("SUPERVISOR")
+            elif effective == "0":
+                disarmed_src.append("SUPERVISOR")
+    readings = {_mode_arm_reading(doc) for doc in docs}
+    if "armed" in readings:
+        armed_src.append("STATUS_MODE")
+    elif "disarmed" in readings:
+        disarmed_src.append("STATUS_MODE")
+    if armed_src:
+        return "armed", armed_src
+    if supervisor_unknown or (status_corrupt and "SUPERVISOR" not in disarmed_src):
+        return "unknown", []
+    if disarmed_src:
+        return "disarmed", disarmed_src
+    return "unreported", []
+
+
+def _gas_reading(doc: dict, asset: str) -> Tuple[Any, bool]:
+    """(raw value, is_base_units) in deploy/fleet_supervisor.mjs evaluateGasFloor's order; a null reading is no reading."""
+    for key in _GAS_BASE_UNIT_KEYS:
+        if doc.get(key) is not None:
+            return doc[key], True
+    for key in _GAS_HUMAN_KEYS:
+        if doc.get(key) is not None:
+            return doc[key], False
+    gas = doc.get("gas")
+    if isinstance(gas, dict) and gas.get("balance") is not None:
+        return gas["balance"], False
+    balances = doc.get("gas_balances")
+    if isinstance(balances, dict) and balances.get(asset) is not None:
+        return balances[asset], False
+    if doc.get(asset) is not None:
+        return doc[asset], False
+    return None, False
+
+
+def _parse_base_units(raw: Any) -> Optional[int]:
+    if type(raw) is int and raw >= 0:
+        return raw
+    if isinstance(raw, str) and _DIGITS_RE.fullmatch(raw.strip()):
+        return int(raw.strip())
+    return None                                                      # floats, negatives, decimals: INVALID_TELEMETRY
+
+
+def _parse_human_units(raw: Any, decimals: int) -> Optional[int]:
+    try:
+        with localcontext(Context(prec=120)):
+            if type(raw) is int:
+                return raw * 10**decimals if raw >= 0 else None
+            if isinstance(raw, float):
+                if raw != raw or raw in (float("inf"), float("-inf")) or raw < 0:
+                    return None
+                value = Decimal(repr(raw)).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+            elif isinstance(raw, str) and _DECIMAL_TEXT_RE.fullmatch(raw.strip()):
+                txt = raw.strip()
+                if len(txt.partition(".")[2]) > decimals:
+                    return None
+                value = Decimal(txt)
+            else:
+                return None
+            return int(value.scaleb(decimals))
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+
+
+def _fmt_units(units: int, decimals: int) -> str:
+    """Exact human amount of `units` base units (no float ever touches it)."""
+    with localcontext(Context(prec=200)):
+        txt = format(Decimal(units).scaleb(-decimals), "f")
+    if "." in txt:
+        txt = txt.rstrip("0").rstrip(".")
+    return txt or "0"
+
+
+def _observed_ms(doc: dict) -> Tuple[bool, Optional[int]]:
+    """(present, epoch ms) of the first gas observation stamp the supervisor reads; (True, None) when it is malformed."""
+    for key in _GAS_OBSERVED_KEYS:
+        val = doc.get(key)
+        if val is None:
+            continue
+        if type(val) is int and val >= 0:
+            return True, val
+        if isinstance(val, str) and _DIGITS_RE.fullmatch(val.strip()):
+            return True, int(val.strip())
+        return True, None
+    return False, None
+
+
+def _gas_eval(spec: Dict[str, Any], docs: List[dict], status_corrupt: bool, armed: bool, now: pd.Timestamp) -> Dict[str, Any]:
+    """Gas float vs the supervisor's floor: ok | breached | stale | unreported (+ an allowlisted gas_error code).
+
+    Mirrors deploy/fleet_supervisor.mjs evaluateGasFloor, which is what halts a bot: an armed sleeve needs fresh (<= 180 s)
+    exact base units or it reads breached. A disarmed reading that is old or carries no stamp reads stale (its floor is still
+    checked). Corrupt telemetry, malformed values and future stamps fail closed as breached.
+    """
+    asset = spec["gas_asset"]
+    decimals, floor_txt = STAGE1_GAS_FLOOR_SPECS.get(asset, STAGE1_GAS_FLOOR_SPECS["ETH"])
+    with localcontext(Context(prec=120)):
+        floor_units = int(Decimal(floor_txt).scaleb(decimals))
+    out: Dict[str, Any] = {
+        "gas_asset": asset, "gas_floor": floor_txt, "gas_balance": None,
+        "gas_status": "unreported", "gas_error": None, "gas_observed_age_s": None,
+    }
+    raw: Any = None
+    is_base = False
+    used: Optional[dict] = None
+    for doc in docs:
+        raw, is_base = _gas_reading(doc, asset)
+        if raw is not None:
+            used = doc
+            break
+    if raw is None or used is None:
+        if status_corrupt:
+            out.update(gas_status="breached", gas_error="STATUS_CORRUPT")
+        elif armed:
+            out.update(gas_status="breached", gas_error="MISSING_TELEMETRY")
+        return out
+    units = _parse_base_units(raw) if is_base else _parse_human_units(raw, decimals)
+    if units is None:
+        out.update(gas_status="breached", gas_error="INVALID_TELEMETRY")
+        return out
+    out["gas_balance"] = _fmt_units(units, decimals)
+    if armed and not is_base:
+        out.update(gas_status="breached", gas_error="ARMED_NEEDS_BASE_UNITS")
+        return out
+    present, observed = _observed_ms(used)
+    now_ms = int(now.value // 1_000_000)
+    if present and (observed is None or observed - now_ms > FUTURE_SKEW_S * 1000):
+        out.update(gas_status="breached", gas_error="INVALID_OBSERVED_AT")
+        return out
+    age_s = round(max(0.0, (now_ms - observed) / 1000.0), 1) if present and observed is not None else None
+    out["gas_observed_age_s"] = age_s
+    if units < floor_units:
+        out.update(gas_status="breached", gas_error="BELOW_FLOOR")
+    elif age_s is None:
+        out.update(gas_status="breached" if armed else "stale", gas_error="MISSING_OBSERVED_AT" if armed else "NO_OBSERVED_AT")
+    elif age_s > GAS_OBSERVATION_MAX_AGE_S:
+        out.update(gas_status="breached" if armed else "stale", gas_error="STALE_TELEMETRY" if armed else "STALE_OBSERVATION")
+    else:
+        out["gas_status"] = "ok"
+    return out
+
+
+def _journal_eval(spec: Dict[str, Any], sdir: Path, now: pd.Timestamp) -> Dict[str, Any]:
+    """Unreconciled pre-send records the sleeve's code would block on: counts and ages only, never a hash, key or payload.
+
+    file      one durable record (v3_pending_tx.json, felix_pending_tx.json, Sui submission_pending): present = 1 pending.
+    evm_glob  keepers_evm/evm_live_signer.mjs live_pending_tx_<chainId>_<address>.json, one per (chain, key).
+    sol_dir   sol_jito / meme_jito live_journal/<txSignature>.json: pending until LANDED, FAILED_ONCHAIN or EXPIRED.
+    A symlinked, non-regular or unparseable record counts as pending AND corrupt (the bots refuse every send on it too).
+    """
+    pending = corrupt = 0
+    ages: List[float] = []
+    truncated = False
+
+    def _count_record(path: Path) -> None:
+        nonlocal pending, corrupt
+        kind, st = _regular_stat(path)
+        if kind == "absent":
+            return
+        pending += 1
+        if kind != "regular" or st is None or _read_json_strict(path)[0] != "ok":
+            corrupt += 1
+            return
+        age = _age_s(now, pd.Timestamp(st.st_mtime, unit="s"))
+        if age is not None:
+            ages.append(age)
+
+    for name, kind in spec["journals"]:
+        if kind == "file":
+            _count_record(sdir / name)
+        elif kind == "evm_glob":
+            dir_kind, names = _dir_names(sdir)
+            if dir_kind == "irregular":
+                pending += 1
+                corrupt += 1
+            for entry in names:
+                if _EVM_PENDING_RE.fullmatch(entry):
+                    _count_record(sdir / entry)
+        elif kind == "sol_dir":
+            jdir = sdir / name
+            dir_kind, names = _dir_names(jdir)
+            if dir_kind == "irregular":
+                pending += 1
+                corrupt += 1
+                continue
+            entries = [n for n in names if n.endswith(".json") and not n.startswith(".")]
+            truncated = truncated or len(entries) > JOURNAL_DIR_SCAN_MAX
+            for entry in entries[:JOURNAL_DIR_SCAN_MAX]:
+                jkind, doc, _err = _read_json_strict(jdir / entry)
+                state = doc.get("state") if (jkind == "ok" and doc is not None) else None
+                if not isinstance(state, str):
+                    pending += 1
+                    corrupt += 1
+                    continue
+                if state in _SOL_JOURNAL_FINAL_STATES:
+                    continue
+                pending += 1
+                created = doc.get("createdAtMs") if doc is not None else None
+                age = _age_s(now, _utc_ts(created)) if type(created) is int else None
+                if age is not None:
+                    ages.append(age)
+    return {
+        "pending_journal_count": min(pending, _COUNT_CAP),
+        "pending_journal_corrupt": min(corrupt, _COUNT_CAP),
+        "oldest_pending_age_s": max(ages) if ages else None,
+        "journal_scan_truncated": truncated,
+    }
+
+
+def _open_positions(sdir: Path, name: Optional[str]) -> Optional[int]:
+    """meme_jito_bot live_positions.json: PENDING_ENTRY / OPEN / PENDING_EXIT positions (a count; None when absent or corrupt)."""
+    if not name:
+        return None
+    kind, doc, _err = _read_json_strict(sdir / name)
+    positions = doc.get("positions") if (kind == "ok" and doc is not None) else None
+    if not isinstance(positions, dict):
+        return None
+    return min(sum(1 for p in positions.values() if isinstance(p, dict) and p.get("status") in _MEME_OPEN_POSITION_STATES), _COUNT_CAP)
+
+
+def _bid_ledger_entries(sdir: Path, name: Optional[str]) -> Optional[int]:
+    """mev_bot/v3/atom_oev_solver.mjs atom_bid_journal.json: single-use bid ids spent today (a ledger, never "pending")."""
+    if not name:
+        return None
+    kind, doc, _err = _read_json_strict(sdir / name)
+    ids = doc.get("bidIds") if (kind == "ok" and doc is not None) else None
+    return min(len(ids), _COUNT_CAP) if isinstance(ids, list) else None
+
+
+def _lock_candidates(chain: str, family: str) -> List[str]:
+    """Stage 1 sleeves whose signer can hold a lock on `chain` (sui / sol / an EVM chain id)."""
+    out: List[str] = []
+    for spec in STAGE1_RUNTIME_SPECS:
+        fams = spec["lock_families"]
+        if family in ("sui", "sol"):
+            if family in fams:
+                out.append(spec["id"])
+        elif family == "evm" and ("evm" in fams or f"evm:{chain}" in fams):
+            out.append(spec["id"])
+    return out
+
+
+def _signer_locks_eval(paper_root: Path, now: pd.Timestamp, sup_bots: Dict[str, dict]) -> Dict[str, Any]:
+    """state/paper/.signer_lock_<chain>_<key>.lock holders: chain, masked key, liveness and age (never the PID or the full key).
+
+    A lock is attributed to a sleeve through the supervisor's PID table, else when only one sleeve signs on that chain.
+    """
+    out: Dict[str, Any] = {
+        "count": 0, "held": 0, "stale": 0, "unverified": 0, "corrupt": 0, "unattributed": 0,
+        "truncated": False, "scan_ok": True, "locks": [],
+    }
+    dir_kind, names = _dir_names(paper_root)
+    if dir_kind == "irregular":
+        out["scan_ok"] = False
+        return out
+    lock_names = [n for n in names if _SIGNER_LOCK_RE.fullmatch(n)]
+    out["truncated"] = len(lock_names) > SIGNER_LOCK_SCAN_MAX
+    pid_owner = {row["pid"]: bot for bot, row in sup_bots.items() if type(row.get("pid")) is int and row["pid"] > 0}
+    for name in lock_names[:SIGNER_LOCK_SCAN_MAX]:
+        match = _SIGNER_LOCK_RE.fullmatch(name)
+        if match is None:
+            continue
+        chain = match.group(1).lower()
+        family = chain if chain in ("sui", "sol") else ("evm" if chain.isdigit() else "other")
+        kind, doc, _err = _read_json_strict(paper_root / name)
+        pid = doc.get("pid") if (kind == "ok" and doc is not None) else None
+        if type(pid) is not int or pid <= 0:
+            state, alive, pid = "corrupt", None, None
+        else:
+            alive = _pid_alive(pid)
+            state = "held" if alive is True else ("stale" if alive is False else "unverified")
+        acquired = _utc_ts(doc.get("acquiredAtUtc")) if (kind == "ok" and doc is not None) else None
+        candidates = _lock_candidates(chain, family)
+        owner = pid_owner.get(pid) if pid is not None else None
+        bot_id = owner if owner in candidates else (candidates[0] if len(candidates) == 1 else None)
+        out[state] += 1
+        if bot_id is None:
+            out["unattributed"] += 1
+        out["locks"].append({
+            "chain": chain,
+            "family": family,
+            "address_masked": _mask_key(match.group(2)),
+            "state": state,
+            "pid_alive": alive,
+            "age_s": _age_s(now, acquired),
+            "bot_id": bot_id,
+        })
+    out["count"] = len(out["locks"])
+    return out
+
+
+def _stage1_sleeve_rows(paper_root: Path, now: pd.Timestamp) -> Tuple[List[dict], Dict[str, Any], Tuple[str, Optional[str]]]:
+    """(rows, signer_locks, (global_halt_state, error)) for STAGE1_RUNTIME_SPECS. Read-only: nothing is created or changed."""
+    cache: Dict[str, Tuple[str, Optional[str]]] = {}
+
+    def probe(rel: str) -> Tuple[str, Optional[str]]:
+        if rel not in cache:
+            state, _ts, _meta, err = _probe_flag_strict(paper_root.joinpath(*rel.split("/")))
+            cache[rel] = (state, err)
+        return cache[rel]
+
+    gh_state, gh_err = probe("GLOBAL_HALT")
+    sup_kind, sup_bots = _supervisor_view(paper_root)
+    locks = _signer_locks_eval(paper_root, now, sup_bots)
+    active_lock_ids = {row["bot_id"] for row in locks["locks"] if row["bot_id"] and row["state"] in ("held", "unverified")}
+
+    rows: List[dict] = []
+    for spec in STAGE1_RUNTIME_SPECS:
+        sdir = paper_root / spec["state_dir"]
+        sources: List[str] = []
+        errors: List[str] = []
+        for rel, code in spec["halt_files"]:
+            state, err = probe(rel)
+            if state == "unknown":
+                errors.append(f"{code}:{err or 'UNKNOWN'}")
+            elif state == "active":
+                sources.append(code)
+        if gh_state == "unknown":
+            errors.append(f"GLOBAL_HALT:{gh_err or 'UNKNOWN'}")
+        elif gh_state == "active":
+            sources.append("GLOBAL")
+        if errors:
+            halt_state = "unknown"
+        elif "GLOBAL" in sources:
+            halt_state = "global_halt"
+        else:
+            halt_state = "halted" if sources else "clear"
+
+        docs: List[dict] = []
+        status_corrupt = False
+        for status_name in spec["status_files"]:
+            kind, doc, _err = _read_json_strict(sdir / status_name)
+            if kind == "ok" and doc is not None:
+                docs.append(doc)
+            elif kind == "corrupt":
+                status_corrupt = True
+        arm_state, arm_sources = _arm_eval(spec, sup_kind, sup_bots, docs, status_corrupt)
+        felix_state = None
+        if spec["id"] == "mev_bot":                       # the v2.5 Felix keeper's own trip file (it never stops the arb keeper)
+            felix = probe("mev_bot/felix_HALT")[0]
+            felix_state = {"active": "halted", "absent": "clear"}.get(felix, "unknown")
+        rows.append({
+            "id": spec["id"],
+            "fleet_bot": spec["fleet_bot"],
+            "halt_state": halt_state,
+            "halt_sources": sources,
+            "halt_errors": errors,
+            "arm_state": arm_state,
+            "armed": arm_state == "armed",
+            "arm_sources": arm_sources,
+            **_gas_eval(spec, docs, status_corrupt, arm_state == "armed", now),
+            "signer_lock_active": spec["id"] in active_lock_ids,
+            **_journal_eval(spec, sdir, now),
+            "open_positions": _open_positions(sdir, spec["positions_file"]),
+            "bid_ledger_entries": _bid_ledger_entries(sdir, spec["bid_ledger"]),
+            "felix_halt_state": felix_state,
+        })
+    return rows, locks, (gh_state, gh_err)
+
+
+def _stage1_gas_floors() -> Dict[str, Dict[str, Any]]:
+    return {asset: {"decimals": dec, "floor": floor} for asset, (dec, floor) in STAGE1_GAS_FLOOR_SPECS.items()}
+
+
+def stage1_runtime(root: Path, now: Optional[Any] = None) -> Dict[str, Any]:
+    """Wave 59 Stage 1 runtime for the 14 live-fleet sleeves: read-only, viewer-safe, never raises (fails closed instead).
+
+    Per sleeve: halt_state (clear | halted | global_halt | unknown) from the HALT files its own code obeys, arm_state (armed |
+    disarmed | unreported | unknown), the gas float against the fleet supervisor's floor in exact Decimal (ok | breached | stale
+    | unreported), whether it holds a signer lock, and its unreconciled pre-send journal count. Plus every signer lock under
+    state/paper (chain, masked key, liveness, age) and fleet-level counts in `summary`.
+    """
+    now_ts = _utc_ts(now) if now is not None else None
+    if now_ts is None:
+        now_ts = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    paper_root = Path(root) / "state" / "paper"
+    try:
+        rows, locks, (gh_state, _gh_err) = _stage1_sleeve_rows(paper_root, now_ts)
+    except Exception:          # an additive telemetry block must never take the kill-status snapshot down
+        return {
+            "schema": STAGE1_RUNTIME_SCHEMA,
+            "as_of_utc": _iso_utc(now_ts),
+            "available": False,
+            "viewer_safe": True,
+            "error": "STAGE1_RUNTIME_ERROR",
+            "fail_closed_unknown": True,
+            "global_halt_active": None,
+            "global_halt_unknown": None,
+            "gas_floors": _stage1_gas_floors(),
+            "gas_max_observation_age_s": GAS_OBSERVATION_MAX_AGE_S,
+            "sleeves": [],
+            "signer_locks": {"count": 0, "held": 0, "stale": 0, "unverified": 0, "corrupt": 0, "unattributed": 0,
+                             "truncated": False, "scan_ok": False, "locks": []},
+            "summary": {
+                "total_sleeves": len(STAGE1_RUNTIME_SPECS), "halted_count": None, "unknown_count": None, "armed_count": None,
+                "arm_unknown_count": None, "gas": None, "pending_journal_total": None, "pending_journal_corrupt": None,
+                "signer_locks_total": None, "signer_locks_active": None, "signer_locks_stale": None,
+                "signer_locks_corrupt": None, "fail_closed_unknown": True,
+            },
+        }
+    unknown = sum(1 for r in rows if r["halt_state"] == "unknown")
+    arm_unknown = sum(1 for r in rows if r["arm_state"] == "unknown")
+    fail_closed = bool(unknown or arm_unknown)
+    return {
+        "schema": STAGE1_RUNTIME_SCHEMA,
+        "as_of_utc": _iso_utc(now_ts),
+        "available": True,
+        "viewer_safe": True,
+        "fail_closed_unknown": fail_closed,
+        "global_halt_active": gh_state == "active",
+        "global_halt_unknown": gh_state == "unknown",
+        "gas_floors": _stage1_gas_floors(),
+        "gas_max_observation_age_s": GAS_OBSERVATION_MAX_AGE_S,
+        "sleeves": rows,
+        "signer_locks": locks,
+        "summary": {
+            "total_sleeves": len(rows),
+            "halted_count": sum(1 for r in rows if r["halt_state"] in ("halted", "global_halt")),
+            "unknown_count": unknown,
+            "armed_count": sum(1 for r in rows if r["armed"]),
+            "arm_unknown_count": arm_unknown,
+            "gas": {k: sum(1 for r in rows if r["gas_status"] == k) for k in ("ok", "breached", "stale", "unreported")},
+            "pending_journal_total": sum(r["pending_journal_count"] for r in rows),
+            "pending_journal_corrupt": sum(r["pending_journal_corrupt"] for r in rows),
+            "signer_locks_total": locks["count"],
+            "signer_locks_active": locks["held"] + locks["unverified"],
+            "signer_locks_stale": locks["stale"],
+            "signer_locks_corrupt": locks["corrupt"],
+            "fail_closed_unknown": fail_closed,
+        },
+    }
+
+
+def _unified_summary(now: pd.Timestamp, mn: dict, tn: dict, ce: dict, zc: dict, s1: Optional[dict] = None) -> dict:
     unknown_targets: List[str] = []
     if ce.get("fail_closed_unknown"):
         if ce["production"]["fail_closed_unknown"]:
@@ -645,6 +1320,27 @@ def _unified_summary(now: pd.Timestamp, mn: dict, tn: dict, ce: dict, zc: dict) 
     if ce["production"].get("armed"):
         armed_targets.append("carry_exec:production")
 
+    subsystems: Dict[str, Any] = {
+        "mainnet": {"severity": mn["severity"], "armed": mn["armed"], "halt_active": mn["halt"]["active"], "flatten_active": mn["flatten"]["active"]},
+        "testnet": {"loop_alive": tn["loop_alive"], "halt_active": tn["halt"]["active"], "flatten_active": tn["flatten"]["active"]},
+        "carry_exec": {"severity": ce["severity"], "state": ce["state"], "armed": ce["armed"], "halt_active": ce["halt_active"], "flatten_active": ce["flatten_active"]},
+        "zero_cap_bots": {"severity": zc["severity"], "total": zc["total"], "halted": zc["halted_count"], "unknown": zc["unknown_count"], "global_halt_active": zc["global_halt_active"]},
+    }
+    if s1 is not None:      # Wave 59: compact Stage 1 counts (display only; the unified severity is unchanged)
+        s1_sum = s1.get("summary") if isinstance(s1.get("summary"), dict) else {}
+        s1_gas = s1_sum.get("gas") if isinstance(s1_sum.get("gas"), dict) else {}
+        subsystems["stage1_runtime"] = {
+            "available": bool(s1.get("available")),
+            "total": s1_sum.get("total_sleeves"),
+            "halted": s1_sum.get("halted_count"),
+            "unknown": s1_sum.get("unknown_count"),
+            "armed": s1_sum.get("armed_count"),
+            "gas_breached": s1_gas.get("breached"),
+            "pending_journals": s1_sum.get("pending_journal_total"),
+            "signer_locks_stale": s1_sum.get("signer_locks_stale"),
+            "fail_closed_unknown": bool(s1.get("fail_closed_unknown")),
+        }
+
     return {
         "schema": "apex.kill_status.unified.v2",
         "as_of_utc": _iso_utc(now),
@@ -657,12 +1353,7 @@ def _unified_summary(now: pd.Timestamp, mn: dict, tn: dict, ce: dict, zc: dict) 
         "zero_cap_bots_total": zc["total"],
         "zero_cap_bots_halted": zc["halted_count"],
         "zero_cap_bots_unknown": zc["unknown_count"],
-        "subsystems": {
-            "mainnet": {"severity": mn["severity"], "armed": mn["armed"], "halt_active": mn["halt"]["active"], "flatten_active": mn["flatten"]["active"]},
-            "testnet": {"loop_alive": tn["loop_alive"], "halt_active": tn["halt"]["active"], "flatten_active": tn["flatten"]["active"]},
-            "carry_exec": {"severity": ce["severity"], "state": ce["state"], "armed": ce["armed"], "halt_active": ce["halt_active"], "flatten_active": ce["flatten_active"]},
-            "zero_cap_bots": {"severity": zc["severity"], "total": zc["total"], "halted": zc["halted_count"], "unknown": zc["unknown_count"], "global_halt_active": zc["global_halt_active"]},
-        },
+        "subsystems": subsystems,
     }
 
 
@@ -674,6 +1365,7 @@ def snapshot(root: Path, now: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
     tn = _testnet_block(root_p, now_ts)
     ce = _carry_exec_block(root_p, now_ts)
     zc = _zero_cap_bots_block(root_p, now_ts)
+    s1 = stage1_runtime(root_p, now=now_ts)
     return {
         "at": now_ts.isoformat(timespec="seconds"),
         "as_of_utc": _iso_utc(now_ts),
@@ -681,7 +1373,8 @@ def snapshot(root: Path, now: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
         "testnet": tn,
         "carry_exec": ce,
         "zero_cap_bots": zc,
-        "unified": _unified_summary(now_ts, mn, tn, ce, zc),
+        "stage1_runtime": s1,
+        "unified": _unified_summary(now_ts, mn, tn, ce, zc, s1),
         "emergency_runbook": list(EMERGENCY_RUNBOOK),
     }
 
