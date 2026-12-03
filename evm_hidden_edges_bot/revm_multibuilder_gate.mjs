@@ -21,6 +21,7 @@
  *   - Hard Line 1 clean-edge only (strictly refuses sandwich / frontrun / spoof / wash).
  */
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -38,6 +39,30 @@ import {
 } from "./rpc_and_safety.mjs";
 
 export const SCHEMA = "apex.evm_hidden_edges_bot.revm_multibuilder_gate.v1";
+
+// Wave 58: only gate results issued by `verifyRevmSimulationGate` in this process (and unmodified since) count as
+// simulation evidence. A caller-injected `{ passed: true }` (or a mutated issued result) is refused.
+const ISSUED_REVM_GATE_RESULTS = new WeakSet();
+
+function revmEvidenceDigest(r) {
+  const fields = [
+    r.schema, r.chain, r.protocol, r.simEngine, r.simReverted, r.simulatedGasUsed, r.simStateBlock, r.headBlock,
+    r.simTsMs, r.gasPriceWei, r.grossProfitWei, r.netProfitWei, r.safetyMarginWei, r.builderTipWei, r.flashFeeWei, r.passed,
+  ].map((v) => (typeof v === "bigint" ? `${v}n` : String(v)));
+  return createHash("sha256").update(fields.join("|")).digest("hex");
+}
+
+/**
+ * True only for an unmodified, passing gate result issued by `verifyRevmSimulationGate` that carries verifiable
+ * simulation evidence (`simReverted === false`, `simulatedGasUsed > 0`, `simStateBlock` block number).
+ */
+export function isVerifiedRevmGateResult(r) {
+  if (!r || typeof r !== "object" || !ISSUED_REVM_GATE_RESULTS.has(r)) return false;
+  if (r.passed !== true || r.simReverted !== false) return false;
+  if (typeof r.simulatedGasUsed !== "bigint" || r.simulatedGasUsed <= 0n) return false;
+  if (!Number.isSafeInteger(r.simStateBlock) || r.simStateBlock <= 0) return false;
+  return r.evidenceDigest === revmEvidenceDigest(r);
+}
 export const LIVE_BROADCAST_CAPABLE = BROADCAST_CAPABLE; // strictly false
 export const ENV_LIVE_ARMED_KEY = "HIDDEN_EDGES_LIVE_ARMED";
 
@@ -228,7 +253,7 @@ export function verifyRevmSimulationGate({
   const uniqueReasons = [...new Set(reasons)];
   const passed = uniqueReasons.length === 0;
 
-  return {
+  const result = {
     schema: SCHEMA,
     passed,
     failClosed: !passed,
@@ -243,6 +268,9 @@ export function verifyRevmSimulationGate({
     blockLag: hBlock >= sBlock ? hBlock - sBlock : -1,
     simAgeMs: clockMs >= sTs ? clockMs - sTs : -1,
     simulatedGasUsed: gasUsed,
+    simStateBlock: sBlock,
+    headBlock: hBlock,
+    simTsMs: sTs,
     gasSafetyCeiling: gasCeil,
     gasPriceWei: gasPx,
     gasCostWei,
@@ -257,6 +285,9 @@ export function verifyRevmSimulationGate({
     reasons: uniqueReasons,
     status: passed ? "REVM_SIMULATION_GATE_PASSED" : `BLOCKED_${uniqueReasons[0]}`,
   };
+  result.evidenceDigest = revmEvidenceDigest(result);
+  ISSUED_REVM_GATE_RESULTS.add(result);
+  return result;
 }
 
 // -----------------------------------------------------------------------------
@@ -305,6 +336,9 @@ export function planMultiBuilderPrivateFanout({
   }
   if (!revmGateResult || revmGateResult.passed !== true) {
     reasons.push("REVM_PREGATE_REQUIRED_OR_FAILED");
+  } else if (!isVerifiedRevmGateResult(revmGateResult)) {
+    // Fabricated / caller-injected `{ passed: true }` without verifiable simulation evidence.
+    reasons.push("REVM_SIMULATION_EVIDENCE_UNVERIFIED");
   }
 
   const preTipSurplusWei =
@@ -450,7 +484,7 @@ export function evaluateHiddenEdgeBundle({
       ...routePlan.reasons,
     ]),
   ];
-  const revmOk = activeRevm?.passed === true;
+  const revmOk = isVerifiedRevmGateResult(activeRevm);
   const accepted = revmOk && routePlan.accepted === true && reasons.length === 0;
 
   return {

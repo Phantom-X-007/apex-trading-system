@@ -40,9 +40,12 @@ validation:
      ``owner ^ sub_account_id`` for ``sub_account_id in 0..255``, highlighting
      non-zero sub-accounts invisible to naive ``sub_id = 0`` scanners.
    - Enforces ``liquidation_cool_off_s`` fail-closed before execution.
-   - Computes exact reverse-Dutch discount
-     ``discount = min(max_discount, max_discount * (1 - HF))`` with ``0 bp``
-     native ``EVC.batch`` deferred-liquidity checks and exact breakeven ``HF``.
+   - Computes Euler V2's exact reverse-Dutch discount
+     ``discount = min(1 - HF, max_discount)`` (EVK ``discountFactor = HF``,
+     floored at ``1 - maxLiquidationDiscount``) with ``0 bp`` native
+     ``EVC.batch`` deferred-liquidity checks and exact breakeven ``HF``.
+     Wave 58 fix: the former ``max_discount * (1 - HF)`` understated the
+     discount by a factor of ``1 / max_discount`` (6.7x at a 15% cap).
 
 4. **Curve ``PegKeeperV2.update()`` + Sky ``Dog.bark()`` / ``Clipper.redo()``
    + Algebra Integral Dynamic-Fee Decay** (``evaluate_keeper_and_algebra_decay``):
@@ -1643,9 +1646,9 @@ def evaluate_euler_evc_liquidation(
             remaining_s = max(_ZERO, opp.liquidation_cool_off_s - elapsed_s)
             cool_off_cleared = elapsed_s >= opp.liquidation_cool_off_s
 
-        # Exact reverse-Dutch discount: min(max_discount, max_discount * (1 - HF))
+        # Euler V2 (EVK) exact reverse-Dutch discount: min(1 - HF, max_discount)
         if hf < _ONE:
-            raw_discount = opp.max_discount * (_ONE - hf)
+            raw_discount = _ONE - hf
             discount = min(opp.max_discount, raw_discount)
         else:
             discount = _ZERO
@@ -1658,7 +1661,8 @@ def evaluate_euler_evc_liquidation(
         if ref_seized > _ZERO:
             req_discount = dex_rate + flash_rate + (opp.gas_cost_usd + cfg.min_net_profit_usd) / ref_seized
             if req_discount <= opp.max_discount:
-                breakeven_hf: Decimal | None = max(_ZERO, _ONE - (req_discount / opp.max_discount))
+                # discount(HF) = 1 - HF  =>  breakeven HF = 1 - required discount
+                breakeven_hf: Decimal | None = max(_ZERO, _ONE - req_discount)
             else:
                 breakeven_hf = None
         else:
