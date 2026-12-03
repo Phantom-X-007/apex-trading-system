@@ -72,6 +72,7 @@ LANE_B_EXACT: frozenset[str] = frozenset({
     ".dockerignore",
     "deploy/caddy_apex_terminal.Caddyfile",
     "APEX Mainnet.bat",
+    "deploy/fleet_supervisor.mjs",     # armed gas-floor watchdog & GLOBAL_HALT supervisor for live MEV fleet
     # The lane guard, global pytest hooks, and the tests that ARE the gates cannot be weakened in a Lane A PR
     "scripts/check_lane_guard.py",
     "tests/conftest.py",
@@ -89,6 +90,16 @@ LANE_B_PREFIXES: tuple[str, ...] = (
     "mev_bot/",
     "contracts/",
     "deploy/systemd/", # production systemd service/timer units
+    # Wave 58 Stage 1 live-signing bot folders (real keypair/EOA/V3/Jito signers land in PR-B7..B9).
+    # hypercore_evm_arb/ and pga_gas_optimizer/ stay Lane A: read-only scanner / fee advisory, non-signing.
+    "sui_mev_bot/",
+    "keepers_evm/",
+    "evm_hidden_edges_bot/",
+    "univ4_fluid_bot/",
+    "oracle_rebase_bot/",
+    "stablecoin_depeg_bot/",
+    "sol_jito_bot/",
+    "meme_jito_bot/",
 )
 
 NEUTRAL_PREFIXES: tuple[str, ...] = (

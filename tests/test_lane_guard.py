@@ -305,14 +305,69 @@ def test_w57_promoted_deploy_risk_and_conftest_paths_are_lane_b():
         mixed = LG.evaluate_paths([path, "apex/app/static/v2/app.js"], pr_labels=["lane-b"], require_lane_b_label=True)
         assert mixed["ok"] is False and mixed["verdict"] == "FAIL_MIXED_A+B", (path, mixed)
 
-    # Offline fleet supervisor stays Lane A; ordinary test modules stay neutral.
-    assert LG.is_lane_b("deploy/fleet_supervisor.mjs") is False
-    assert LG.is_neutral("deploy/fleet_supervisor.mjs") is False
-    assert LG.is_lane_a_code("deploy/fleet_supervisor.mjs") is True
+    # The non-signing dry-run soak harness stays Lane A (deploy/fleet_supervisor.mjs moved to Lane B in W58 PR-B6,
+    # see the W58 test below); ordinary test modules stay neutral.
+    assert LG.is_lane_b("deploy/soak_all_bots.mjs") is False
+    assert LG.is_neutral("deploy/soak_all_bots.mjs") is False
+    assert LG.is_lane_a_code("deploy/soak_all_bots.mjs") is True
 
     assert LG.is_lane_b("tests/test_mainnet.py") is False
     assert LG.is_neutral("tests/test_mainnet.py") is True
     assert LG.is_lane_a_code("tests/test_mainnet.py") is False
+
+
+W58_FLEET_SUPERVISOR = "deploy/fleet_supervisor.mjs"
+# Wave 58 Stage 1 live-signing bot folder -> the runner the fleet supervisor launches from it.
+W58_STAGE1_BOT_RUNNERS = {
+    "sui_mev_bot/": "sui_mev_bot/sui_keeper.mjs",
+    "keepers_evm/": "keepers_evm/keeper_runner.mjs",
+    "evm_hidden_edges_bot/": "evm_hidden_edges_bot/hidden_edges_runner.mjs",
+    "univ4_fluid_bot/": "univ4_fluid_bot/univ4_fluid_runner.mjs",
+    "oracle_rebase_bot/": "oracle_rebase_bot/oracle_rebase_runner.mjs",
+    "stablecoin_depeg_bot/": "stablecoin_depeg_bot/depeg_runner.mjs",
+    "sol_jito_bot/": "sol_jito_bot/sol_jito_runner.mjs",
+    "meme_jito_bot/": "meme_jito_bot/meme_jito_runner.mjs",
+}
+
+
+def test_w58_promoted_stage1_live_bot_folders_and_supervisor_are_lane_b():
+    # Promoted before PR-B7..B9 put real keypair/EOA/V3/Jito signers into these folders.
+    assert W58_FLEET_SUPERVISOR in LG.LANE_B_EXACT
+    for folder in W58_STAGE1_BOT_RUNNERS:
+        assert folder in LG.LANE_B_PREFIXES, folder
+
+    rules = _codeowners_rules()
+    probes = {W58_FLEET_SUPERVISOR: "/" + W58_FLEET_SUPERVISOR}
+    probes.update({runner: "/" + folder for folder, runner in W58_STAGE1_BOT_RUNNERS.items()})
+    for path, own_rule in probes.items():
+        assert (ROOT / path).is_file(), f"probe {path} is not a real file"
+        assert LG.is_lane_b(path) is True, path
+        assert LG.is_neutral(path) is False, path
+        assert LG.is_lane_a_code(path) is False, path
+
+        no_label = LG.evaluate_paths([path], pr_labels=[], require_lane_b_label=True)
+        assert no_label["ok"] is False and no_label["verdict"] == "FAIL_MISSING_LANE_B_LABEL", (path, no_label)
+
+        with_label = LG.evaluate_paths([path], pr_labels=["lane-b"], require_lane_b_label=True)
+        assert with_label["ok"] is True and with_label["verdict"] == "PASS_LANE_B", (path, with_label)
+
+        mixed = LG.evaluate_paths([path, "apex/app/static/v2/app.js"], pr_labels=["lane-b"], require_lane_b_label=True)
+        assert mixed["ok"] is False and mixed["verdict"] == "FAIL_MIXED_A+B", (path, mixed)
+
+        hit = _codeowners_last_match(rules, path)
+        assert hit is not None, f"{path} not covered by .github/CODEOWNERS"
+        assert hit[0] == own_rule, (path, hit)   # mirrored by its own anchored literal rule
+
+    # Each bot's own tests and env template sit inside the folder, so they are Lane B with it.
+    for nested in ("sui_mev_bot/test/unit/wave58_sui_fixes.test.mjs", "meme_jito_bot/env.example"):
+        assert LG.is_lane_b(nested) and _codeowners_last_match(rules, nested) is not None, nested
+
+    # The read-only scanner and the fee-advisory bot do not sign, so they stay Lane A.
+    for lane_a in ("hypercore_evm_arb/hypercore_arb_runner.mjs", "pga_gas_optimizer/pga_runner.mjs"):
+        assert LG.is_lane_b(lane_a) is False, lane_a
+        assert LG.is_lane_a_code(lane_a) is True, lane_a
+        res = LG.evaluate_paths([lane_a], pr_labels=[], require_lane_b_label=True)
+        assert res["ok"] is True and res["verdict"] == "PASS_LANE_A", (lane_a, res)
 
 
 def _resolve_apex_module_path(mod_name: str) -> str | None:
