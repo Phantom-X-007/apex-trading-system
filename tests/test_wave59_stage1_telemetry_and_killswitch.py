@@ -13,9 +13,11 @@ Covers, offline and read-only:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from decimal import Decimal
@@ -33,6 +35,9 @@ from apex.app import war_room_data as WR
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_lane_guard as LG  # noqa: E402
+
+NODE = shutil.which("node")
+WAR_ROOM_JS = ROOT / "apex" / "app" / "static" / "v2" / "war_room_viz.js"
 
 NOW = pd.Timestamp("2026-12-03 12:00:00")
 NOW_MS = int(NOW.tz_localize("UTC").timestamp() * 1000)
@@ -560,25 +565,31 @@ def test_audit_fingerprint_scope_covers_every_live_signing_folder(tmp_path, monk
 def test_stage1_contracts_are_verified_from_the_real_sources():
     fleet = WR.build_stage1_live_fleet(root=ROOT, now_utc=NOW.to_pydatetime())
     contracts = {c["id"]: c for c in fleet["contracts"]}
-    assert len(fleet["contracts"]) == 3
+    assert list(contracts) == ["v25_sealed", "v3_executor", "redstone_atom"]   # the War-Room panel's canonical ids
 
-    v25 = contracts["apex_atomic_flash_executor"]
-    assert v25["file"] == "ApexAtomicFlashExecutor.sol" and v25["present"] is True
+    v25 = contracts["v25_sealed"]
+    assert v25["file"] == "ApexAtomicFlashExecutor.sol" and v25["name"] == "ApexAtomicFlashExecutor" and v25["present"] is True
     lock = v25["launch_lock"]
     assert lock["schema"] == "APEX_MEV_LAUNCH_LOCK_V2" and lock["locked_file_count"] == 18
     assert lock["files_listed"] == 18 and lock["verified_files"] == 18 and lock["sealed"] is True
+    assert lock["checked_files"] == 18 and lock["verified"] is True and lock["status"] == "VERIFIED"
+    assert fleet["launch_lock"] == lock and v25["status"] == "18/18 SEALED" and v25["tone"] is None
     expected = json.loads((ROOT / "mev_bot" / "launch_lock.json").read_text(encoding="utf-8"))["expectedBytecodeSha256"]
     assert lock["expected_bytecode_sha256_prefix"] == expected[:12] and expected not in json.dumps(fleet)
 
-    v3 = contracts["apex_atomic_flash_executor_v3"]
+    v3 = contracts["v3_executor"]
     assert v3["present"] is True and v3["evm_version"] == "paris" and v3["forbidden_approval_selectors"] == 10
     assert v3["entry_paths"] == ["executeUniV4Unlock", "executeFlashSteps", "executeMorphoPreLiq", "executeBatchSteps"]
     assert v3["flash_providers"] == ["MORPHO", "BALANCER", "AAVE", "EULER"]
+    assert v3["status"] == "4 PATHS · 10 FORBIDDEN SELECTORS · PARIS" and v3["tone"] is None
 
-    atom = contracts["apex_redstone_atom_adapter"]
+    atom = contracts["redstone_atom"]
     assert atom["present"] is True and atom["eip191_operator_signed_callback"] is True
-    assert atom["min_profit_per_hype_floor"] is True
+    assert atom["min_profit_per_hype_floor"] is True and atom["bayes_nash_bid_share"] is True
     assert atom["bid_share_band_bps"] == {"floor": 7800, "ceil": 8600} and atom["bid_share_band_label"] == "78-86%"
+    assert atom["status"] == "EIP-191 SIGNED · OEV 78-86%" and atom["tone"] is None
+    assert fleet["drift_blocked"] is True and fleet["m2_active"] is True
+    assert fleet["armed"] is False and fleet["global_halt_active"] is False
 
 
 def test_stage1_fleet_catalog_rails_tags_and_summary():
@@ -637,6 +648,9 @@ def test_stage1_runtime_flows_into_the_fleet_rows(tmp_path):
     # a bare root has no sources: nothing is claimed verified there
     assert summary["launch_lock_verified_files"] == 0 and summary["drift_blocked"] is False
     assert fleet["contracts"][0]["present"] is False and fleet["contracts"][0]["launch_lock"]["sealed"] is False
+    assert fleet["launch_lock"]["verified"] is False and fleet["launch_lock"]["status"] == "UNVERIFIED"
+    assert [c["tone"] for c in fleet["contracts"]] == ["bad", "bad", "bad"]
+    assert fleet["drift_blocked"] is False and fleet["m2_active"] is False and fleet["global_halt_active"] is False
 
 
 def test_stage1_fleet_fails_closed_when_the_runtime_cannot_load(tmp_path, monkeypatch):
@@ -673,6 +687,72 @@ def test_war_room_snapshot_attaches_stage1_read_only_and_viewer_safe(tmp_path):
     assert EVM_ADDR[:6] + "…" + EVM_ADDR[-4:] in fleet_blob
     for leak in ("state/paper", "state\\\\paper", str(tmp_path), tmp_path.as_posix(), '"pid"'):
         assert leak not in fleet_blob, leak
+
+
+def test_a_tampered_launch_lock_reads_tampered_and_never_sealed(tmp_path):
+    good = _write(tmp_path / "mev_bot" / "chains.mjs", "export const A = 1;\n")
+    _write(tmp_path / "mev_bot" / "keeper_engine.mjs", "export const B = 2;\n")
+    _write_json(tmp_path / "mev_bot" / "launch_lock.json", {
+        "schema": "APEX_MEV_LAUNCH_LOCK_V2", "lockedFileCount": 3, "expectedBytecodeSha256": "ab" * 32,
+        "files": {
+            "mev_bot/chains.mjs": hashlib.sha256(good.read_bytes()).hexdigest(),
+            "mev_bot/keeper_engine.mjs": "00" * 32,            # edited after the seal
+            "mev_bot/../../escape.mjs": "11" * 32,             # traversal is never followed
+        },
+    })
+    fleet = WR.build_stage1_live_fleet(root=tmp_path, now_utc=NOW.to_pydatetime())
+    lock = fleet["launch_lock"]
+    assert lock["files_listed"] == 3 and lock["verified_files"] == 1 and lock["mismatched_files"] == 2
+    assert lock["sealed"] is False and lock["verified"] is False and lock["status"] == "TAMPERED"
+    assert lock["expected_bytecode_sha256_prefix"] == "ab" * 6
+    v25 = fleet["contracts"][0]
+    assert v25["status"] == "LOCK TAMPERED (1/3)" and v25["tone"] == "bad"
+    assert fleet["summary"]["launch_lock_sealed"] is False and fleet["summary"]["launch_lock_verified_files"] == 1
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_merged_war_room_panel_reads_this_backend_payload(tmp_path):
+    """End to end with Wave 59 PR-A2's panel (war_room_viz.js normalizeStage1Fleet / renderStage1FleetCommand)."""
+    real = WR.build_stage1_live_fleet(root=ROOT, now_utc=NOW.to_pydatetime())
+    _write(_paper(tmp_path) / "GLOBAL_HALT", "{}")
+    halted = WR.build_stage1_live_fleet(root=tmp_path, now_utc=NOW.to_pydatetime())
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const data = JSON.parse(fs.readFileSync(0, "utf8"));
+const ctx = { window: {}, globalThis: {}, console, Math, Number, String, Array, Object, Date, JSON, RegExp, WeakMap, isFinite, isNaN };
+ctx.window = ctx; ctx.globalThis = ctx;
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+const WR = ctx.window.ApexWarRoom;
+const pick = (m) => ({
+  sleeves: m.sleeves.length, lockOk: m.lockOk, lockChecked: m.lockChecked, lockTotal: m.lockTotal,
+  driftBlocked: m.driftBlocked, m2Active: m.m2Active, globalHalt: m.globalHalt, fleetArmed: m.fleetArmed,
+  signerReadyCount: m.signerReadyCount, haltedCount: m.haltedCount,
+  contracts: m.contracts.map((c) => [c.id, c.statusLabel, c.tone]),
+});
+process.stdout.write(JSON.stringify({
+  real: pick(WR.normalizeStage1Fleet(data.real)),
+  halted: pick(WR.normalizeStage1Fleet(data.halted)),
+  haltedHtml: WR.renderStage1FleetCommand(data.halted, {}),
+}));
+"""
+    res = subprocess.run([NODE, "-e", script, str(WAR_ROOM_JS)], input=json.dumps({"real": real, "halted": halted}),
+                         capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    real_view = out["real"]
+    assert real_view["sleeves"] == 14 and real_view["signerReadyCount"] == 12 and real_view["fleetArmed"] is False
+    assert real_view["lockOk"] is True and real_view["lockChecked"] == 18 and real_view["lockTotal"] == 18
+    assert real_view["driftBlocked"] is True and real_view["m2Active"] is True
+    assert real_view["globalHalt"] is False and real_view["haltedCount"] == 0
+    assert real_view["contracts"] == [
+        ["v25_sealed", "18/18 SEALED", "ok"],
+        ["v3_executor", "4 PATHS · 10 FORBIDDEN SELECTORS · PARIS", "info"],
+        ["redstone_atom", "EIP-191 SIGNED · OEV 78-86%", "warn"],
+    ]
+    halted_view = out["halted"]
+    assert halted_view["globalHalt"] is True and halted_view["haltedCount"] == 14 and halted_view["lockOk"] is False
+    assert 'data-stage1-global-halt-banner="1"' in out["haltedHtml"]
 
 
 def test_stage1_ids_match_across_kill_status_war_room_and_cockpit():

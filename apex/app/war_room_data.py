@@ -1527,7 +1527,7 @@ def _stage1_launch_lock(base: Path) -> Dict[str, Any]:
     }
     doc = _safe_read_json_file(base / "mev_bot" / "launch_lock.json", base)
     if not isinstance(doc, Mapping):
-        return out
+        return _stage1_lock_view(out)
     schema, count, digest = doc.get("schema"), doc.get("lockedFileCount"), doc.get("expectedBytecodeSha256")
     sealed_at = doc.get("sealedAtUtc")
     out["schema"] = schema if isinstance(schema, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", schema) else None
@@ -1542,7 +1542,7 @@ def _stage1_launch_lock(base: Path) -> Dict[str, Any]:
     try:
         root_res = base.resolve()
     except OSError:
-        return out
+        return _stage1_lock_view(out)
     for rel, expected in entries[:_LAUNCH_LOCK_MAX_FILES]:
         parts = rel.replace("\\", "/").split("/") if isinstance(rel, str) else []
         if (
@@ -1567,7 +1567,18 @@ def _stage1_launch_lock(base: Path) -> Dict[str, Any]:
         out["verified_files" if actual == expected else "mismatched_files"] += 1
     out["mismatched_files"] += max(0, len(entries) - _LAUNCH_LOCK_MAX_FILES)
     out["sealed"] = bool(out["locked_file_count"] and out["locked_file_count"] == len(entries) == out["verified_files"])
-    return out
+    return _stage1_lock_view(out)
+
+
+def _stage1_lock_view(out: Dict[str, Any]) -> Dict[str, Any]:
+    """Add the keys the War-Room Stage 1 panel reads (war_room_viz.js normalizeStage1Fleet): checked_files, verified, status."""
+    if out["sealed"]:
+        status = "VERIFIED"
+    elif out["mismatched_files"]:
+        status = "TAMPERED"
+    else:
+        status = "UNVERIFIED"
+    return {**out, "checked_files": out["verified_files"], "verified": bool(out["sealed"]), "status": status}
 
 
 def _stage1_contracts(base: Path) -> List[Dict[str, Any]]:
@@ -1584,35 +1595,61 @@ def _stage1_contracts(base: Path) -> List[Dict[str, Any]]:
     floor = re.search(r'"APEX_ATOM_BID_SHARE_FLOOR_BPS",\s*(\d{1,5})\b', solver_src)
     ceil = re.search(r'"APEX_ATOM_BID_SHARE_CEIL_BPS",\s*(\d{1,5})\b', solver_src)
     band = {"floor": int(floor.group(1)), "ceil": int(ceil.group(1))} if floor and ceil else None
+    band_label = f"{band['floor'] / 100:g}-{band['ceil'] / 100:g}%" if band else None
+    lock = _stage1_launch_lock(base)
+    paths = [n for n in _V3_ENTRY_PATHS if re.search(rf"\bfunction\s+{n}\s*\(", v3_src)]
+    providers = [p for p in _V3_FLASH_PROVIDERS if re.search(rf"\bFLASH_{p}\s*=\s*\d+\s*;", v3_src)]
+    eip191 = "\\x19Ethereum Signed Message:\\n32" in atom_src and "ecrecover(" in atom_src
+    v3_ok = bool(v3_src) and len(paths) == len(_V3_ENTRY_PATHS) and bool(selectors) and evm is not None
+    atom_ok = bool(atom_src) and eip191 and band is not None
+    # Ids are the War-Room panel's canonical contract ids (war_room_viz.js STAGE1_CONTRACTS), so `status` and a failing `tone`
+    # override its static card text; a null tone keeps the panel's own.
     return [
         {
-            "id": "apex_atomic_flash_executor",
+            "id": "v25_sealed",
+            "name": "ApexAtomicFlashExecutor",
             "file": "ApexAtomicFlashExecutor.sol",
             "present": v25_src is not None,
             "role": "Sealed v2.5 zero-principal atomic flash-liquidation executor (Morpho / Aave liquidations)",
-            "launch_lock": _stage1_launch_lock(base),
+            "status": (
+                f"{lock['verified_files']}/{lock['locked_file_count']} SEALED" if lock["sealed"]
+                else f"LOCK {lock['status']} ({lock['verified_files']}/{lock['locked_file_count'] or 0})"
+            ),
+            "tone": None if (lock["sealed"] and v25_src is not None) else "bad",
+            "launch_lock": lock,
         },
         {
-            "id": "apex_atomic_flash_executor_v3",
+            "id": "v3_executor",
+            "name": "ApexAtomicFlashExecutorV3",
             "file": "ApexAtomicFlashExecutorV3.sol",
             "present": bool(v3_src),
             "role": "Additive zero-principal V3 executor: UniV4 unlock, flash steps, Morpho PreLiquidation, plain batch",
-            "entry_paths": [n for n in _V3_ENTRY_PATHS if re.search(rf"\bfunction\s+{n}\s*\(", v3_src)],
-            "flash_providers": [p for p in _V3_FLASH_PROVIDERS if re.search(rf"\bFLASH_{p}\s*=\s*\d+\s*;", v3_src)],
+            "status": (
+                f"{len(paths)} PATHS · {len(selectors)} FORBIDDEN SELECTORS · {(evm.group(1) if evm else '?').upper()}"
+                if v3_src else "SOURCE NOT FOUND"
+            ),
+            "tone": None if v3_ok else "bad",
+            "entry_paths": paths,
+            "flash_providers": providers,
             "evm_version": evm.group(1) if evm else None,
             "forbidden_approval_selectors": len(selectors),
         },
         {
-            "id": "apex_redstone_atom_adapter",
+            "id": "redstone_atom",
+            "name": "ApexRedStoneAtomAdapter",
             "file": "ApexRedStoneAtomAdapter.sol",
             "present": bool(atom_src),
             "role": "RedStone Atom OEV adapter fronting a second sealed executor (operator = treasury = adapter)",
-            "eip191_operator_signed_callback": "\\x19Ethereum Signed Message:\\n32" in atom_src and "ecrecover(" in atom_src,
+            "status": (
+                f"EIP-191 {'SIGNED' if eip191 else 'MISSING'} · OEV {band_label or '?'}" if atom_src else "SOURCE NOT FOUND"
+            ),
+            "tone": None if atom_ok else "bad",
+            "eip191_operator_signed_callback": eip191,
             "min_profit_per_hype_floor": bool(
                 re.search(r"mapping\s*\(\s*address\s*=>\s*uint256\s*\)\s*public\s+minProfitPerHype\b", atom_src)
             ),
             "bid_share_band_bps": band,
-            "bid_share_band_label": f"{band['floor'] / 100:g}-{band['ceil'] / 100:g}%" if band else None,
+            "bid_share_band_label": band_label,
             "bayes_nash_bid_share": bool(re.search(r"\bconst\s+nash\b", solver_src)),
         },
     ]
@@ -1808,6 +1845,12 @@ def build_stage1_live_fleet(
             "read_only": True,
             "viewer_safe": True,
             "network_calls": 0,
+            # Fleet-level fields as the War-Room Stage 1 panel reads them (war_room_viz.js normalizeStage1Fleet).
+            "armed": armed > 0,
+            "global_halt_active": global_halt,
+            "launch_lock": lock,
+            "drift_blocked": policy["drift_blocked"],
+            "m2_active": policy["m2_preserved"],
             "execution_rails": list(STAGE1_EXECUTION_RAILS),
             "contracts": contracts,
             "bots": bots,
