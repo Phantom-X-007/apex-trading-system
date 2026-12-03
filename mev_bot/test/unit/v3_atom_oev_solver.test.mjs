@@ -12,7 +12,7 @@ import { compileSources } from "../../compile_contract.mjs";
 import { hre, executorArtifact, deploy, deployMock, expectCustomError, poolStep, FLASH_MORPHO, MAX } from "../helpers.mjs";
 import {
   loadAtomConfig, validateArmedRpcUrl, evalAtomBid, bidGate, parseOpportunity, bidDigest, createAtomSolver, httpsBidSubmitter,
-  subscribeAuctionFeed, ATOM_LIQ_TUPLE,
+  subscribeAuctionFeed, ATOM_LIQ_TUPLE, adapterDigest, haltPresent, executorProfitToken, GLOBAL_HALT_FILE, MEV_HALT_FILE, SEL_MORPHO_LIQ, SEL_AAVE_LIQ,
 } from "../../v3/atom_oev_solver.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -29,7 +29,10 @@ const PER_TX_CAP = 5n * E18;
 const DAILY_CAP = 10n * E18;
 const ABI = ethers.AbiCoder.defaultAbiCoder();
 
-let H, provider, owner, operator, treasury, attacker, lp;
+const FLOOR_A = 5n * E18;           // owner floor: >= 5 A of minNetProfit per 1 HYPE of bid
+const FIX_TOKEN = "0x00000000000000000000000000000000000000aa";
+const SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141n;
+let H, provider, owner, operator, treasury, attacker, lp, chainId;
 let A, B, morpho, aave, pool1, ex2, adapter, relay, relay2, adapterArt, AI, EI, snap;
 let bidSeq = 0;
 
@@ -55,6 +58,11 @@ function params(o = {}) {
 const addr = (s) => s.getAddress();
 const nat = (who) => provider.getBalance(typeof who === "string" ? who : who.target);
 const run = async (p, signer = operator) => (await adapter.connect(signer).executeAtomLiquidation(p)).wait();
+const encodeOp = (p, sig) => ABI.encode([ATOM_LIQ_TUPLE, "bytes"], [p, sig]);
+const signOp = async (p, { signer = operator, chain = chainId, at = adapter.target } = {}) =>
+  signer.signMessage(ethers.getBytes(adapterDigest(p, { chainId: chain, adapter: at })));
+const signedOp = async (p, o) => encodeOp(p, await signOp(p, o));
+const payBidParams = (o = {}) => params({ atomUpdateCalldata: relay.interface.encodeFunctionData("payBid", [o.bidWei ?? BID]), ...o });
 
 /** Opcodes of a bytecode, skipping PUSH data and the trailing CBOR metadata. */
 function opcodes(hex) {
@@ -72,6 +80,7 @@ before(async () => {
   H = hre();
   provider = new ethers.BrowserProvider(H.network.provider, undefined, { cacheTimeout: -1 });
   [owner, operator, treasury, attacker, lp] = await Promise.all([0, 1, 2, 3, 4].map((i) => provider.getSigner(i)));
+  chainId = (await provider.getNetwork()).chainId;
   adapterArt = compileSources({ "ApexRedStoneAtomAdapter.sol": ADAPTER_SRC }).contracts["ApexRedStoneAtomAdapter.sol"].ApexRedStoneAtomAdapter;
   const relayArt = compileSources({ "ApexRedStoneAtomMock.sol": MOCK_SRC }).contracts["ApexRedStoneAtomMock.sol"].MockAtomRelay;
 
@@ -96,6 +105,7 @@ before(async () => {
   relay2 = await deploy(lp, relayArt);
   await (await adapter.configure(await addr(operator), await addr(treasury), ex2.target, PER_TX_CAP, DAILY_CAP)).wait();
   await (await adapter.setAllowedRelay(relay.target, true)).wait();
+  await (await adapter.setProfitTokenFloor(A.target, FLOOR_A)).wait();
   await (await adapter.fundBidFloat({ value: DAILY_CAP })).wait();
   snap = await H.network.provider.request({ method: "evm_snapshot", params: [] });
 });
@@ -156,7 +166,7 @@ describe("(a) profitable Atom price push + liquidation + bid + treasury sweep", 
 
   test("callback path: the Atom executor pushes the price, calls onAtomOperation, receives payBid", async () => {
     const p = params({ atomUpdateCalldata: relay.interface.encodeFunctionData("payBid", [BID]) });
-    const data = ABI.encode([ATOM_LIQ_TUPLE], [Object.values(p)]);
+    const data = await signedOp(p);
     const t0 = await A.balanceOf(await addr(treasury));
     await (await relay.connect(lp).execute(adapter.target, data, pool1.target, pricePush(), BID)).wait();
     assert.equal((await A.balanceOf(await addr(treasury))) - t0, 46_850_000_000_000_000_000n);
@@ -198,7 +208,7 @@ describe("(b) atomic revert: bid never paid without the profit", () => {
 
   test("callback path: profit short of minNetProfit reverts the Atom transaction, payBid never sent", async () => {
     const p = params({ atomUpdateCalldata: relay.interface.encodeFunctionData("payBid", [BID]), minNetProfit: 47n * E18 });
-    const data = ABI.encode([ATOM_LIQ_TUPLE], [Object.values(p)]);
+    const data = await signedOp(p);
     await expectCustomError(relay.connect(lp).execute(adapter.target, data, pool1.target, pricePush(), BID), AI, "InsufficientNetProfit");
     await assertNothingMoved(p);
   });
@@ -212,7 +222,7 @@ describe("(b) atomic revert: bid never paid without the profit", () => {
 describe("(c) authorization, allowlist, caps, pause", () => {
   test("only the operator may execute; only allowlisted relays may call back", async () => {
     for (const s of [attacker, owner, treasury]) await expectCustomError(adapter.connect(s).executeAtomLiquidation(params()), AI, "Unauthorized");
-    const data = ABI.encode([ATOM_LIQ_TUPLE], [Object.values(params())]);
+    const data = await signedOp(params());
     await expectCustomError(adapter.connect(attacker).onAtomOperation(data), AI, "Unauthorized");
     await expectCustomError(relay2.connect(lp).execute(adapter.target, data, ethers.ZeroAddress, "0x", BID), AI, "Unauthorized");
     await expectCustomError(ex2.connect(attacker).executeMorphoLiquidation(morpho.target, mp(), ethers.ZeroAddress, SEIZED, 0n, { minProfit: 1n, steps: swapBack() }), EI, "Unauthorized");
@@ -255,7 +265,7 @@ describe("(c) authorization, allowlist, caps, pause", () => {
   test("pause blocks both paths; operator may pause but not unpause; emergencyWithdraw still works and goes to treasury", async () => {
     await (await adapter.connect(operator).setPaused(true)).wait();
     await expectCustomError(adapter.connect(operator).executeAtomLiquidation(params()), AI, "IsPaused");
-    const data = ABI.encode([ATOM_LIQ_TUPLE], [Object.values(params({ atomUpdateCalldata: relay.interface.encodeFunctionData("payBid", [BID]) }))]);
+    const data = await signedOp(payBidParams());
     await expectCustomError(relay.connect(lp).execute(adapter.target, data, ethers.ZeroAddress, "0x", BID), AI, "IsPaused");
     await expectCustomError(adapter.connect(operator).setPaused(false), AI, "Unauthorized");
     await expectCustomError(adapter.connect(attacker).setPaused(true), AI, "Unauthorized");
@@ -303,19 +313,24 @@ const ARMED_ENV = {
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "apex-atom-"));
 const opp = (o = {}) => ({ auctionId: "a-1", bidId: ethers.id(`opp-${++bidSeq}`), grossBonusWei: String(3n * E18), deadlineBlock: "999999999", atomRelay: "0x00000000000000000000000000000000000bee11", publishedAtMs: 1_000_000, ...o });
 
+const fixCall = (loanToken = FIX_TOKEN) =>
+  EI.encodeFunctionData("executeMorphoLiquidation", [morpho.target, { ...mp(), loanToken }, ethers.ZeroAddress, SEIZED, 0n, { minProfit: 1n, steps: [] }]);
+const fixPlan = (o = {}) => ({ executorCalldata: fixCall(), profitToken: FIX_TOKEN, tokenRawPerHype: 40n * E18, costWei: 0n, ...o });
+
 function solverFixture(envOver = {}, opts = {}) {
   const cfg = loadAtomConfig({ ...ARMED_ENV, ...envOver });
   const dir = opts.dir ?? tmpDir();
   const submitted = [];
-  const wallet = ethers.Wallet.createRandom();
+  const wallet = opts.wallet ?? ethers.Wallet.createRandom();
   let t = 1_000_100;
-  const s = createAtomSolver({
-    cfg, wallet, stateDir: dir, now: () => t, haltFiles: [path.join(dir, "GLOBAL_HALT"), path.join(dir, "HALT")],
-    planner: opts.planner ?? (async () => ({ executorCalldata: "0x12345678", profitToken: "0x00000000000000000000000000000000000000aa", tokenRawPerHype: 40n * E18, costWei: 0n })),
+  const fx = { cfg, dir, submitted, wallet, setNow: (v) => { t = v; } };
+  fx.s = createAtomSolver({
+    cfg, wallet, stateDir: dir, now: () => t, haltFiles: opts.haltFiles ?? [path.join(dir, "GLOBAL_HALT"), path.join(dir, "HALT")], chainId: opts.chainId,
+    planner: opts.planner ?? (async () => fixPlan()),
     submitBid: async (pl) => { submitted.push(pl); },
     readBalances: opts.readBalances ?? (async () => ({ operatorWei: E18, bondWei: E18 })),
   });
-  return { cfg, dir, s, submitted, wallet, setNow: (v) => { t = v; } };
+  return fx;
 }
 
 describe("(d) solver: bid curve, arming, halts, floors, idempotency, status", () => {
@@ -326,28 +341,28 @@ describe("(d) solver: bid curve, arming, halts, floors, idempotency, status", ()
       for (let i = 0; i < 40; i++) {
         x = (x * 6364136223846793005n + 1442695040888963407n) % (1n << 64n);
         const value = E18 + (x % (10n ** 22n));
-        const r = evalAtomBid({ grossBonusWei: value }, { ...cfg, solvers: n });
+        const r = evalAtomBid({ tokenRawPerHype: E18, grossBonusWei: value }, { ...cfg, solvers: n });
         assert.equal(r.bid, true);
         assert.ok(r.bidWei >= (value * 7800n) / 10000n && r.bidWei <= (value * 8600n) / 10000n, `n=${n} share ${r.shareBps}`);
         assert.equal(r.netWei + r.bidWei, value);
         assert.ok(r.netWei >= cfg.minNetWei && r.lostRevertBurnWei === 0n);
       }
     }
-    const r6 = evalAtomBid({ grossBonusWei: 12n * E18 }, { ...cfg, solvers: 6n });
+    const r6 = evalAtomBid({ tokenRawPerHype: E18, grossBonusWei: 12n * E18 }, { ...cfg, solvers: 6n });
     assert.equal(r6.bidWei, (12n * E18 * 8333n) / 10000n, "Bayes-Nash (N-1)/N = 83.33% for N=6");
-    assert.equal(evalAtomBid({ grossBonusWei: 12n * E18 }, { ...cfg, solvers: 20n }).shareBps, 8600n, "ceiling");
-    assert.equal(evalAtomBid({ grossBonusWei: 12n * E18 }, { ...cfg, solvers: 3n }).shareBps, 7800n, "floor");
+    assert.equal(evalAtomBid({ tokenRawPerHype: E18, grossBonusWei: 12n * E18 }, { ...cfg, solvers: 20n }).shareBps, 8600n, "ceiling");
+    assert.equal(evalAtomBid({ tokenRawPerHype: E18, grossBonusWei: 12n * E18 }, { ...cfg, solvers: 3n }).shareBps, 7800n, "floor");
   });
 
   test("caps, minNet and costs: below-floor bids are dropped, never shaded under the band", () => {
     const cfg = loadAtomConfig({ APEX_ATOM_PER_TX_BID_CAP_WEI: String(E18), APEX_ATOM_DAILY_BID_CAP_WEI: String(3n * E18) });
-    assert.equal(evalAtomBid({ grossBonusWei: E18 }, cfg).bid, true);
-    assert.equal(evalAtomBid({ grossBonusWei: 10n * E18 }, cfg).reason, "CAP_BELOW_FLOOR");
-    assert.equal(evalAtomBid({ grossBonusWei: E18, spentTodayWei: 3n * E18 }, cfg).reason, "CAP_BELOW_FLOOR");
-    assert.equal(evalAtomBid({ grossBonusWei: E18, costWei: E18 }, cfg).reason, "NO_VALUE");
-    assert.equal(evalAtomBid({ grossBonusWei: 2n * 10n ** 16n }, cfg).reason, "NET_BELOW_FLOOR", "value too thin to leave minNet at 78%");
-    assert.equal(evalAtomBid({ grossBonusWei: E18 }, loadAtomConfig({})).reason, "CAP_BELOW_FLOOR", "default caps are 0: owner decision");
-    const r = evalAtomBid({ grossBonusWei: E18, tokenRawPerHype: 40n * E18 }, cfg);
+    assert.equal(evalAtomBid({ tokenRawPerHype: E18, grossBonusWei: E18 }, cfg).bid, true);
+    assert.equal(evalAtomBid({ tokenRawPerHype: E18, grossBonusWei: 10n * E18 }, cfg).reason, "CAP_BELOW_FLOOR");
+    assert.equal(evalAtomBid({ tokenRawPerHype: E18, grossBonusWei: E18, spentTodayWei: 3n * E18 }, cfg).reason, "CAP_BELOW_FLOOR");
+    assert.equal(evalAtomBid({ tokenRawPerHype: E18, grossBonusWei: E18, costWei: E18 }, cfg).reason, "NO_VALUE");
+    assert.equal(evalAtomBid({ tokenRawPerHype: E18, grossBonusWei: 2n * 10n ** 16n }, cfg).reason, "NET_BELOW_FLOOR", "value too thin to leave minNet at 78%");
+    assert.equal(evalAtomBid({ tokenRawPerHype: E18, grossBonusWei: E18 }, loadAtomConfig({})).reason, "CAP_BELOW_FLOOR", "default caps are 0: owner decision");
+    const r = evalAtomBid({ tokenRawPerHype: E18, grossBonusWei: E18, tokenRawPerHype: 40n * E18 }, cfg);
     assert.equal(r.minNetProfit, ((r.bidWei + cfg.minNetWei) * 40n * E18 + E18 - 1n) / E18);
     assert.throws(() => loadAtomConfig({ APEX_ATOM_MIN_NET_WEI: "0" }), /must be > 0/);
     assert.throws(() => loadAtomConfig({ APEX_ATOM_BID_SHARE_FLOOR_BPS: "9000" }), /band/);
@@ -395,6 +410,7 @@ describe("(d) solver: bid curve, arming, halts, floors, idempotency, status", ()
     await f.s.refreshBalances();
     const doc = JSON.parse(fs.readFileSync(f.s.statusFile, "utf-8"));
     assert.equal(doc.operatorBalanceWei, "123456789012345678901");
+    assert.equal(doc.gas_balance_base_units, "123456789012345678901", "fleet_supervisor GAS_BALANCE_KEYS contract");
     assert.equal(doc.bondBalanceWei, "100000000000000000");
     assert.equal(doc.gasAsset, "HYPE");
     assert.equal(doc.gasObservedAtMs, 1_000_100);
@@ -412,7 +428,8 @@ describe("(d) solver: bid curve, arming, halts, floors, idempotency, status", ()
     assert.equal(sent.operationCallback, f.cfg.adapter);
     const digest = bidDigest({ auctionId: o.auctionId, bidId: o.bidId, bidWei: BigInt(sent.bidAmount), adapter: f.cfg.adapter, operationData: sent.operationData });
     assert.equal(ethers.verifyMessage(ethers.getBytes(digest), sent.signature), f.wallet.address);
-    const [decoded] = ABI.decode([ATOM_LIQ_TUPLE], sent.operationData);
+    const [decoded, opSig] = ABI.decode([ATOM_LIQ_TUPLE, "bytes"], sent.operationData);
+    assert.equal(ethers.verifyMessage(ethers.getBytes(adapterDigest(decoded, { adapter: f.cfg.adapter })), opSig), f.wallet.address, "operator sig over atomDigest");
     assert.equal(decoded.bidWei, BigInt(sent.bidAmount));
     assert.ok(decoded.minNetProfit > 0n);
     assert.equal((await f.s.onOpportunity(o, 1_000_100)).reason, "DUPLICATE_BID_ID");
@@ -440,7 +457,7 @@ describe("(d) solver: bid curve, arming, halts, floors, idempotency, status", ()
     assert.equal((await bad.s.onOpportunity(opp(), 1_000_100)).reason, "NO_PLAN");
     const failing = createAtomSolver({
       cfg: f.cfg, wallet: f.wallet, stateDir: tmpDir(), now: () => 1_000_100, haltFiles: [],
-      planner: async () => ({ executorCalldata: "0x12345678", profitToken: ethers.ZeroAddress, tokenRawPerHype: E18 }),
+      planner: async () => fixPlan(),
       submitBid: async () => { throw new Error("503"); }, readBalances: async () => ({ operatorWei: E18, bondWei: E18 }),
     });
     await failing.refreshBalances();
@@ -451,7 +468,10 @@ describe("(d) solver: bid curve, arming, halts, floors, idempotency, status", ()
 
   test("end to end: solver-built operationData settles through the adapter callback path on the EVM", async () => {
     let planned;
+    const wallet = ethers.Wallet.createRandom();
+    await (await adapter.configure(wallet.address, await addr(treasury), ex2.target, PER_TX_CAP, DAILY_CAP)).wait();   // solver key = operator
     const f = solverFixture({ APEX_ATOM_ADAPTER_ADDRESS: adapter.target }, {
+      wallet, chainId,
       planner: async () => (planned = { executorCalldata: morphoCall(), profitToken: A.target, tokenRawPerHype: 40n * E18, costWei: 10n ** 16n }),
     });
     await f.s.refreshBalances();
@@ -485,5 +505,185 @@ describe("(d) solver: bid curve, arming, halts, floors, idempotency, status", ()
     sub.stop();
     await new Promise((r) => setTimeout(r, 1_100));
     assert.equal(sockets.length, 1, "no reconnect after stop()");
+  });
+});
+
+// ------------------------------------------------------------------------------------- review fixes (PR #490, Carbon)
+describe("(R1 CRITICAL) onAtomOperation needs the operator's signature: a rival solver cannot spend the bid float", () => {
+  const callback = (data) => relay.connect(lp).execute(adapter.target, data, pool1.target, pricePush(), BID);
+
+  test("the JS digest equals the contract's atomDigest; a valid operator signature settles", async () => {
+    const p = payBidParams();
+    assert.equal(adapterDigest(p, { chainId, adapter: adapter.target }), await adapter.atomDigest(p));
+    await (await callback(await signedOp(p))).wait();
+    assert.equal(await relay.bidsCollected(), BID);
+  });
+
+  test("unsigned, wrong-signer, short and zero-operator signatures revert; the float is untouched", async () => {
+    const p = payBidParams();
+    await expectCustomError(callback(encodeOp(p, "0x")), AI, "BadSignature");
+    await expectCustomError(callback(await signedOp(p, { signer: attacker })), AI, "BadSignature");
+    await expectCustomError(callback(encodeOp(p, ethers.dataSlice(await signOp(p), 0, 64))), AI, "BadSignature");
+    await (await adapter.configure(ethers.ZeroAddress, await addr(treasury), ex2.target, PER_TX_CAP, DAILY_CAP)).wait();
+    await expectCustomError(callback(await signedOp(p)), AI, "BadSignature");
+    assert.equal(await nat(adapter), DAILY_CAP);
+    assert.equal(await relay.bidsCollected(), 0n);
+  });
+
+  test("tampered bidWei / minNetProfit / profitToken / bidId after signing revert", async () => {
+    const p = payBidParams();
+    const sig = await signOp(p);
+    for (const t of [{ bidWei: BID + 1n }, { minNetProfit: 1n }, { profitToken: B.target }, { bidId: nextBidId() }, { deadlineBlock: 10n ** 12n + 1n }]) {
+      await expectCustomError(callback(encodeOp({ ...p, ...t }, sig)), AI, "BadSignature");
+    }
+  });
+
+  test("a signature for another chain id or another adapter address reverts", async () => {
+    const p = payBidParams();
+    await expectCustomError(callback(await signedOp(p, { chain: 999n })), AI, "BadSignature");
+    await expectCustomError(callback(await signedOp(p, { at: relay.target })), AI, "BadSignature");
+  });
+
+  test("a high-s (malleable) twin of a valid signature reverts; bad v reverts", async () => {
+    const p = payBidParams();
+    const sig = ethers.Signature.from(await signOp(p));
+    const highS = ethers.concat([sig.r, ethers.toBeHex(SECP_N - BigInt(sig.s), 32), ethers.toBeHex(sig.v === 27 ? 28 : 27, 1)]);
+    const hash = ethers.hashMessage(ethers.getBytes(adapterDigest(p, { chainId, adapter: adapter.target })));
+    const raw = await provider.call({ to: "0x0000000000000000000000000000000000000001",           // the ecrecover precompile
+      data: ethers.concat([hash, ethers.toBeHex(sig.v === 27 ? 28 : 27, 32), sig.r, ethers.toBeHex(SECP_N - BigInt(sig.s), 32)]) });
+    assert.equal(ethers.getAddress(ethers.dataSlice(raw, 12)), await addr(operator), "the twin is a real recovering signature");
+    await expectCustomError(callback(encodeOp(p, highS)), AI, "BadSignature");
+    await expectCustomError(callback(encodeOp(p, ethers.concat([sig.r, sig.s, "0x01"]))), AI, "BadSignature");
+  });
+});
+
+describe("(R2 HIGH) executor code, profit-token floor, profit-token binding, EOA token", () => {
+  test("an adapter with no executor configured refuses (NotContract), never silently succeeds", async () => {
+    const bare = await deploy(owner, adapterArt, [await addr(owner), await addr(operator), await addr(treasury), PER_TX_CAP, DAILY_CAP]);
+    await (await bare.setAllowedRelay(relay.target, true)).wait();
+    await (await bare.setProfitTokenFloor(A.target, FLOOR_A)).wait();
+    await (await bare.fundBidFloat({ value: BID })).wait();
+    const args = await expectCustomError(bare.connect(operator).executeAtomLiquidation(params()), AI, "NotContract");
+    assert.equal(args[0], ethers.ZeroAddress);
+  });
+
+  test("a profit token without an owner floor is refused; floors need a contract and only the owner sets them", async () => {
+    await expectCustomError(adapter.connect(operator).executeAtomLiquidation(params({ profitToken: B.target })), AI, "ProfitTokenNotAllowed");
+    await expectCustomError(adapter.setProfitTokenFloor(await addr(attacker), 1n), AI, "NotContract");
+    await expectCustomError(adapter.connect(operator).setProfitTokenFloor(B.target, 1n), AI, "Unauthorized");
+    await (await adapter.setProfitTokenFloor(A.target, 0n)).wait();
+    await expectCustomError(adapter.connect(operator).executeAtomLiquidation(params()), AI, "ProfitTokenNotAllowed");
+  });
+
+  test("6-decimal USDC: a 5 HYPE bid covered by 0.000001 USDC is refused by the floor (planner decimals bug / stolen hot key)", async () => {
+    const USDC = await deployMock(lp, "MockERC20", ["USD Coin (test)", "USDC", 6]);
+    await (await adapter.setProfitTokenFloor(USDC.target, 20_000_000n)).wait();          // >= 20 USDC per HYPE of bid
+    const args = await expectCustomError(adapter.connect(operator).executeAtomLiquidation(params({ profitToken: USDC.target, bidWei: 5n * E18, minNetProfit: 1n })), AI, "BidNotCovered");
+    assert.deepEqual([args[0], args[1]], [1n, 100_000_000n]);
+    const cover = await expectCustomError(adapter.connect(operator).executeAtomLiquidation(params({ bidWei: 5n * E18, minNetProfit: 25n * E18 - 1n })), AI, "BidNotCovered");
+    assert.equal(cover[1], 25n * E18, "ceil(bid * floor / 1e18) in A");
+  });
+
+  test("profitToken must be the asset the executor sweeps (Morpho loanToken, Aave debtAsset); truncated calldata refused", async () => {
+    const fake = await deployMock(lp, "MockERC20", ["Fake (test)", "FAKE", 18]);
+    await (await adapter.setProfitTokenFloor(fake.target, 1n)).wait();
+    await (await fake.mint(adapter.target, 10n ** 24n)).wait();                         // a token whose balance "looks" like profit
+    for (const executorCalldata of [morphoCall(), hyperLendCall()]) {
+      const args = await expectCustomError(adapter.connect(operator).executeAtomLiquidation(params({ profitToken: fake.target, executorCalldata })), AI, "ProfitTokenMismatch");
+      assert.deepEqual([args[0], args[1]], [A.target, fake.target]);
+    }
+    await expectCustomError(adapter.connect(operator).executeAtomLiquidation(params({ executorCalldata: ethers.dataSlice(morphoCall(), 0, 40) })), AI, "BadCalldata");
+    const aaveHuge = ethers.concat([SEL_AAVE_LIQ, ethers.toBeHex(2n ** 255n, 32)]);
+    await expectCustomError(adapter.connect(operator).executeAtomLiquidation(params({ executorCalldata: aaveHuge })), AI, "BadCalldata");
+    assert.equal(executorProfitToken(morphoCall()), A.target);
+    assert.equal(executorProfitToken(hyperLendCall()), A.target);
+    assert.equal(executorProfitToken("0xdeadbeef"), null);
+    assert.equal(SEL_MORPHO_LIQ, EI.getFunction("executeMorphoLiquidation").selector);
+    assert.equal(SEL_AAVE_LIQ, EI.getFunction("executeAaveLiquidation").selector);
+  });
+
+  test("emergencyWithdraw of an EOA 'token' reverts instead of reporting success", async () => {
+    const args = await expectCustomError(adapter.emergencyWithdraw(await addr(attacker), 1n), AI, "NotContract");
+    assert.equal(args[0], await addr(attacker));
+  });
+});
+
+describe("(R3-R5) solver telemetry, halt files, strict bid and frame validation", () => {
+  test("R3: gas_balance_base_units is null until read, exact after, null again after a failed read", async () => {
+    let fail = false;
+    const f = solverFixture({}, { readBalances: async () => { if (fail) throw new Error("rpc"); return { operatorWei: 7n * E18 + 3n, bondWei: E18 }; } });
+    const doc = () => JSON.parse(fs.readFileSync(f.s.statusFile, "utf-8"));
+    assert.equal(doc().gas_balance_base_units, null);
+    await f.s.refreshBalances();
+    assert.equal(doc().gas_balance_base_units, String(7n * E18 + 3n));
+    assert.equal(doc().gasAsset, "HYPE");
+    fail = true;
+    await f.s.refreshBalances();
+    assert.equal(doc().gas_balance_base_units, null);
+    assert.equal(doc().gasObservedAtMs, null);
+  });
+
+  test("R4: default halt files are state/paper/GLOBAL_HALT, the MEV HALT and the local HALT", () => {
+    assert.match(GLOBAL_HALT_FILE.replace(/\\/g, "/"), /\/state\/paper\/GLOBAL_HALT$/);
+    assert.match(MEV_HALT_FILE.replace(/\\/g, "/"), /\/state\/paper\/mev_bot\/HALT$/);
+    const dir = tmpDir();
+    const s = createAtomSolver({ cfg: loadAtomConfig({}), wallet: null, stateDir: dir, readBalances: async () => ({ operatorWei: 0n, bondWei: 0n }), submitBid: async () => {} });
+    assert.deepEqual(s.haltFiles, [GLOBAL_HALT_FILE, MEV_HALT_FILE, path.join(dir, "HALT")]);
+  });
+
+  test("R4: a halt-file stat error other than ENOENT fails closed", () => {
+    const err = (code) => () => { throw Object.assign(new Error(code), { code }); };
+    assert.equal(haltPresent("x", err("ENOENT")), false);
+    for (const code of ["EACCES", "EPERM", "EBUSY", "EIO", undefined]) assert.equal(haltPresent("x", err(code)), true, String(code));
+    const cfg = loadAtomConfig(ARMED_ENV);
+    const st = { gasObservedAtMs: 1_000, operatorBalanceWei: E18, bondBalanceWei: E18 };
+    assert.match(bidGate(cfg, st, { now: 1_000, haltFiles: ["bad\0path"] }).reason, /^HALT_FILE_PRESENT/);
+  });
+
+  test("R5: no token price / zero minNetProfit means no bid; the floor share is a ceiling-rounded hard minimum", () => {
+    const cfg = loadAtomConfig({ APEX_ATOM_PER_TX_BID_CAP_WEI: String(10n ** 30n), APEX_ATOM_DAILY_BID_CAP_WEI: String(10n ** 30n) });
+    for (const tokenRawPerHype of [null, 0n, "0", "-1", "abc"]) assert.equal(evalAtomBid({ grossBonusWei: E18, tokenRawPerHype }, cfg).reason, "NO_TOKEN_PRICE");
+    const v = E18 + 1n;
+    const r = evalAtomBid({ grossBonusWei: v, tokenRawPerHype: E18 }, { ...cfg, solvers: 2n });
+    assert.equal(r.bidWei, (v * 7800n + 9999n) / 10000n, "ceil(78% of 1e18+1)");
+    assert.ok(r.bidWei * 10000n >= v * 7800n && r.bidWei * 10000n <= v * 8600n);
+    const capped = loadAtomConfig({ APEX_ATOM_PER_TX_BID_CAP_WEI: String((v * 7800n) / 10000n), APEX_ATOM_DAILY_BID_CAP_WEI: String(10n ** 30n) });
+    assert.equal(evalAtomBid({ grossBonusWei: v, tokenRawPerHype: E18 }, capped).reason, "CAP_BELOW_FLOOR", "a 7799.99 bps bid is refused");
+    assert.equal(evalAtomBid({ grossBonusWei: 1n, tokenRawPerHype: E18 }, cfg).bid, false, "never a 0 wei bid");
+    assert.equal(evalAtomBid({ grossBonusWei: 3n, tokenRawPerHype: E18 }, { ...cfg, minNetWei: 1n }).bid, false, "empty band at tiny values");
+  });
+
+  test("R5: frames need deadlineBlock in [1, 2^64-1], a non-empty auctionId and an integer publishedAtMs", () => {
+    for (const bad of [{ deadlineBlock: "0" }, { deadlineBlock: undefined }, { deadlineBlock: String(1n << 64n) }, { deadlineBlock: "-1" },
+      { auctionId: "" }, { auctionId: undefined }, { auctionId: "a b" }, { publishedAtMs: "1000" }, { publishedAtMs: 1.5 }]) {
+      assert.throws(() => parseOpportunity(opp(bad)), /malformed/, JSON.stringify(bad));
+    }
+    assert.equal(parseOpportunity(opp({ deadlineBlock: String((1n << 64n) - 1n) })).deadlineBlock, (1n << 64n) - 1n);
+  });
+
+  test("R5: bad plans (wrong selector, zero or mismatched profit token) are refused before journaling or signing", async () => {
+    for (const plan of [fixPlan({ executorCalldata: "0x12345678" }), fixPlan({ profitToken: ethers.ZeroAddress }), fixPlan({ profitToken: A.target }),
+      fixPlan({ executorCalldata: EI.encodeFunctionData("rescueToken", [FIX_TOKEN, 1n]) }), fixPlan({ tokenRawPerHype: 0n })]) {
+      const f = solverFixture({}, { planner: async () => plan });
+      await f.s.refreshBalances();
+      const r = await f.s.onOpportunity(opp(), 1_000_100);
+      assert.ok(["BAD_PLAN", "NO_TOKEN_PRICE"].includes(r.reason), r.reason);
+      assert.equal(f.submitted.length, 0);
+      assert.equal(f.s.journal().bidIds.length, 0, "nothing journaled");
+    }
+  });
+
+  test("R5: a slow planner (quote now stale) or a HALT created during planning stops the bid before signing", async () => {
+    let fx;
+    fx = solverFixture({}, { planner: async () => { fx.setNow(1_000_000 + 401); return fixPlan(); } });
+    await fx.s.refreshBalances();
+    assert.equal((await fx.s.onOpportunity(opp(), 1_000_100)).reason, "STALE_AFTER_PLAN");
+    assert.equal(fx.submitted.length, 0);
+    let hx;
+    hx = solverFixture({}, { planner: async () => { fs.writeFileSync(path.join(hx.dir, "HALT"), "stop"); return fixPlan(); } });
+    await hx.s.refreshBalances();
+    assert.match((await hx.s.onOpportunity(opp(), 1_000_100)).reason, /^HALT_FILE_PRESENT/);
+    assert.equal(hx.submitted.length, 0);
+    assert.equal(hx.s.journal().bidIds.length, 0);
   });
 });

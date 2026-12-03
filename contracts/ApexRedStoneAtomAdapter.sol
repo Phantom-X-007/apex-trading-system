@@ -7,11 +7,14 @@ pragma solidity ^0.8.24;
  *   operator path  executeAtomLiquidation: pay the bid through the allowlisted relay's price-update call, liquidate via
  *                  the executor, check the profit-token delta, sweep it to the cold treasury;
  *   callback path  onAtomOperation: an allowlisted Atom executor pushes the price and calls back; liquidate, check,
- *                  sweep, then pay the bid back to it (atomUpdateCalldata = its payBid call).
+ *                  sweep, then pay the bid back to it (atomUpdateCalldata = its payBid call). The RedStone Atom
+ *                  executors are shared by every solver, so operationData must carry the operator's EIP-191
+ *                  signature over atomDigest(p): a rival solver cannot spend this adapter's bid float.
  * Any failure reverts the whole transaction: no price pushed, no liquidation, no bid paid.
  * Invariants: bid <= perTxBidCapWei and <= dailyBidCapWei - spentToday; float <= dailyBidCapWei; bidId single use;
- * minNetProfit > 0 here and minProfit > 0 in the executor; the adapter approves nothing; funds leave only to the
- * treasury or as the bid to an allowlisted relay; pause never blocks emergencyWithdraw.
+ * minNetProfit > 0 here and minProfit > 0 in the executor; minNetProfit >= bid x the owner's per-token floor
+ * (minProfitPerHype); profitToken = the asset the executor actually sweeps; the adapter approves nothing; funds leave
+ * only to the treasury or as the bid to an allowlisted relay; pause never blocks emergencyWithdraw.
  */
 interface IERC20Like {
     function balanceOf(address account) external view returns (uint256);
@@ -46,17 +49,21 @@ contract ApexRedStoneAtomAdapter {
     uint256 public spentToday;
     mapping(address => bool) public allowedRelay;
     mapping(bytes32 => bool) public usedBidId;
+    mapping(address => uint256) public minProfitPerHype;   // raw profit-token units per 1 HYPE of bid; 0 = not allowed
     uint256 private _lock = 1;
 
     error Unauthorized(); error IsPaused(); error Reentrancy(); error ZeroAddress(); error ZeroMinProfit(); error TransferFailed();
     error NotContract(address target); error RelayNotAllowed(address relay); error Expired(uint256 deadlineBlock);
     error BidIdUsed(bytes32 bidId); error BidOverCap(uint256 bidWei, uint256 capWei); error FloatTooSmall(uint256 balanceWei, uint256 bidWei);
     error FloatOverCap(uint256 balanceWei, uint256 capWei); error SelectorNotAllowed(bytes4 selector);
-    error InsufficientNetProfit(uint256 profit, uint256 minNetProfit);
+    error InsufficientNetProfit(uint256 profit, uint256 minNetProfit); error BadSignature(); error BadCalldata();
+    error ProfitTokenNotAllowed(address token); error ProfitTokenMismatch(address swept, address profitToken);
+    error BidNotCovered(uint256 minNetProfit, uint256 cover);
 
     event AtomLiquidation(bytes32 indexed bidId, address indexed relay, uint256 bidWei, address profitToken, uint256 profit, bool callback);
     event ConfigUpdated(address operator, address treasury, address executor, uint256 perTxBidCapWei, uint256 dailyBidCapWei);
     event RelayUpdated(address indexed relay, bool allowed);
+    event ProfitTokenFloorUpdated(address indexed token, uint256 minRawPerHype);
     event Paused(address indexed by, bool paused);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event EmergencyWithdraw(address indexed token, uint256 amount);
@@ -81,6 +88,14 @@ contract ApexRedStoneAtomAdapter {
         if (allowed && relay.code.length == 0) revert NotContract(relay);   // an EOA "relay" would just pocket the bid
         allowedRelay[relay] = allowed;
         emit RelayUpdated(relay, allowed);
+    }
+
+    /// Allow a profit token and set the floor that a bid must be covered by (protects against a planner decimals bug
+    /// or a stolen hot key spending HYPE for dust): minNetProfit >= ceil(bidWei * minRawPerHype / 1e18).
+    function setProfitTokenFloor(address token, uint256 minRawPerHype) external onlyOwner {
+        if (minRawPerHype != 0 && token.code.length == 0) revert NotContract(token);
+        minProfitPerHype[token] = minRawPerHype;
+        emit ProfitTokenFloorUpdated(token, minRawPerHype);
     }
 
     /// The hot operator may pause (risk reduction); only the owner unpauses.
@@ -120,10 +135,18 @@ contract ApexRedStoneAtomAdapter {
         _run(p, false);
     }
 
+    /// operationData = abi.encode(AtomLiqParams, bytes operatorSig).
     function onAtomOperation(bytes calldata operationData) external whenNotPaused nonReentrant {
-        AtomLiqParams memory p = abi.decode(operationData, (AtomLiqParams));
+        (AtomLiqParams memory p, bytes memory sig) = abi.decode(operationData, (AtomLiqParams, bytes));
         if (!allowedRelay[msg.sender] || p.atomRelay != msg.sender) revert Unauthorized();
+        _requireOperatorSig(atomDigest(p), sig);
         _run(p, true);
+    }
+
+    /// What the operator signs (EIP-191 personal_sign of this hash), bound to this chain and this adapter.
+    function atomDigest(AtomLiqParams memory p) public view returns (bytes32) {
+        return keccak256(abi.encode(block.chainid, address(this), p.atomRelay, keccak256(p.atomUpdateCalldata), p.bidWei,
+            keccak256(p.executorCalldata), p.profitToken, p.minNetProfit, p.deadlineBlock, p.bidId));
     }
 
     function _run(AtomLiqParams memory p, bool callback) internal {
@@ -133,6 +156,8 @@ contract ApexRedStoneAtomAdapter {
         if (usedBidId[p.bidId]) revert BidIdUsed(p.bidId);
         bytes4 sel = bytes4(p.executorCalldata);
         if (p.executorCalldata.length < 4 || (sel != SEL_MORPHO_LIQ && sel != SEL_AAVE_LIQ)) revert SelectorNotAllowed(sel);
+        if (executor.code.length == 0) revert NotContract(executor);
+        _checkProfitToken(p, sel);
         uint256 day = block.timestamp / 1 days;
         if (day != spentDay) (spentDay, spentToday) = (day, 0);
         if (p.bidWei > perTxBidCapWei) revert BidOverCap(p.bidWei, perTxBidCapWei);
@@ -155,6 +180,44 @@ contract ApexRedStoneAtomAdapter {
     }
 
     // ---------------------------------------------------------------- internals
+    function _checkProfitToken(AtomLiqParams memory p, bytes4 sel) internal view {
+        uint256 floorRaw = minProfitPerHype[p.profitToken];
+        if (floorRaw == 0) revert ProfitTokenNotAllowed(p.profitToken);
+        uint256 cover = (p.bidWei * floorRaw + 1e18 - 1) / 1e18;
+        if (p.minNetProfit < cover) revert BidNotCovered(p.minNetProfit, cover);
+        // the asset the sealed executor sweeps: Morpho marketParams.loanToken (arg word 1) or Aave plan.debtAsset (plan word 4)
+        bytes memory d = p.executorCalldata;
+        uint256 pos = 36;
+        if (sel == SEL_AAVE_LIQ) {
+            if (d.length < 36) revert BadCalldata();
+            uint256 off;
+            assembly { off := mload(add(d, 36)) }
+            if (off > d.length) revert BadCalldata();
+            pos = 4 + off + 128;
+        }
+        if (d.length < pos + 32) revert BadCalldata();
+        uint256 w;
+        assembly { w := mload(add(add(d, 32), pos)) }
+        if (w > type(uint160).max) revert BadCalldata();
+        if (address(uint160(w)) != p.profitToken) revert ProfitTokenMismatch(address(uint160(w)), p.profitToken);
+    }
+
+    function _requireOperatorSig(bytes32 digest, bytes memory sig) internal view {
+        if (operator == address(0) || sig.length != 65) revert BadSignature();
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        assembly {
+            r := mload(add(sig, 32))
+            s := mload(add(sig, 64))
+            v := byte(0, mload(add(sig, 96)))
+        }
+        // low-s only (EIP-2): s <= secp256k1n / 2, written in decimal so it is not mistaken for a key
+        if ((v != 27 && v != 28) || uint256(s) > 57896044618658097711785492504343953926418782139537452191302581570759080747168) revert BadSignature();
+        address signer = ecrecover(keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", digest)), v, r, s);
+        if (signer == address(0) || signer != operator) revert BadSignature();
+    }
+
     function _configure(address operator_, address treasury_, address executor_, uint256 perTxCap, uint256 dailyCap) internal {
         if (treasury_ == address(0)) revert ZeroAddress();
         (operator, treasury, executor, perTxBidCapWei, dailyBidCapWei) = (operator_, treasury_, executor_, perTxCap, dailyCap);
@@ -173,5 +236,6 @@ contract ApexRedStoneAtomAdapter {
             ? treasury.call{value: amount}("")
             : token.call(abi.encodeWithSelector(0xa9059cbb, treasury, amount));
         if (!ok || (token != address(0) && ret.length != 0 && !abi.decode(ret, (bool)))) revert TransferFailed();
+        if (token != address(0) && ret.length == 0 && token.code.length == 0) revert NotContract(token);   // EOA "token"
     }
 }

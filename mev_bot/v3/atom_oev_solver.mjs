@@ -4,6 +4,7 @@
  * no GLOBAL_HALT or local HALT file, fresh balances, bond and operator gas above their floors, and owner-set bid caps (default 0).
  * The auctioneer wire format (field names, signed digest) is UNVERIFIED until RedStone solver onboarding (spec section 10); it
  * lives only in parseOpportunity / bidDigest / the submit payload. The sealed-executor calldata comes from an injected planner.
+ * The wallet must be the adapter's operator key: operationData carries its signature over the adapter's atomDigest.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -13,10 +14,13 @@ import { ROOT, CHAIN_ID } from "../hyperevm_common.mjs";
 import { armedUrlProblem } from "./v3_fast_rpc.mjs";
 
 export const ATOM_STATE_DIR = path.join(ROOT, "state", "paper", "mev_bot_atom");
-export const GLOBAL_HALT_FILE = path.join(ROOT, "state", "paper", "mev_bot", "HALT");   // the v2.5 kill switch stops this too
+export const GLOBAL_HALT_FILE = path.join(ROOT, "state", "paper", "GLOBAL_HALT");   // fleet-wide kill switch (kill_status.py)
+export const MEV_HALT_FILE = path.join(ROOT, "state", "paper", "mev_bot", "HALT");  // the v2.5 MEV kill switch stops this too
+export const SEL_MORPHO_LIQ = ethers.id("executeMorphoLiquidation(address,(address,address,address,address,uint256),address,uint256,uint256,(uint256,(uint8,address,address,address,bool,uint160,bytes)[]))").slice(0, 10);
+export const SEL_AAVE_LIQ = ethers.id("executeAaveLiquidation((uint8,address,address,address,address,address,uint256,uint256,(uint8,address,address,address,bool,uint160,bytes)[]))").slice(0, 10);
 export const ATOM_LIQ_TUPLE = "tuple(address atomRelay, bytes atomUpdateCalldata, uint256 bidWei, bytes executorCalldata, address profitToken, uint256 minNetProfit, uint64 deadlineBlock, bytes32 bidId)";
 const PAY_BID = new ethers.Interface(["function payBid(uint256 amount) payable"]);   // Atom executor bid hook (research G section 1.1)
-const [BPS, E18] = [10_000n, 10n ** 18n];
+const [BPS, E18, U64_MAX, ABI] = [10_000n, 10n ** 18n, (1n << 64n) - 1n, ethers.AbiCoder.defaultAbiCoder()];
 const minB = (...xs) => xs.reduce((a, b) => (b < a ? b : a));
 
 /** Armed endpoints must be https (wss for the feed) or loopback; the URL is never echoed (it may embed a key). */
@@ -57,25 +61,34 @@ export function loadAtomConfig(env = process.env) {
  */
 export function evalAtomBid({ grossBonusWei, costWei = 0n, spentTodayWei = 0n, tokenRawPerHype = null }, cfg) {
   const no = (reason) => ({ bid: false, reason, bidWei: 0n, netWei: 0n, shareBps: 0n, minNetProfit: 0n, lostRevertBurnWei: 0n });
+  if (!/^\d{1,78}$/.test(String(tokenRawPerHype ?? "")) || BigInt(tokenRawPerHype) <= 0n) return no("NO_TOKEN_PRICE");
   const value = BigInt(grossBonusWei) - BigInt(costWei);
   if (value <= 0n) return no("NO_VALUE");
   const nash = cfg.solvers > 1n ? (BPS * (cfg.solvers - 1n)) / cfg.solvers : cfg.shareFloorBps;
   const share = minB(cfg.shareCeilBps, nash > cfg.shareFloorBps ? nash : cfg.shareFloorBps);
+  const floorWei = (value * cfg.shareFloorBps + BPS - 1n) / BPS, ceilWei = (value * cfg.shareCeilBps) / BPS;   // never under the floor share
+  if (floorWei > ceilWei) return no("BAND_EMPTY");
+  const target = minB(ceilWei, (value * share) / BPS > floorWei ? (value * share) / BPS : floorWei);
   const capLeft = minB(cfg.perTxCapWei, cfg.dailyCapWei > spentTodayWei ? cfg.dailyCapWei - spentTodayWei : 0n);
-  const bidWei = minB((value * share) / BPS, capLeft, value > cfg.minNetWei ? value - cfg.minNetWei : 0n);
-  if (bidWei < (value * cfg.shareFloorBps) / BPS) return no(bidWei === capLeft ? "CAP_BELOW_FLOOR" : "NET_BELOW_FLOOR");
+  const bidWei = minB(target, capLeft, value > cfg.minNetWei ? value - cfg.minNetWei : 0n);
+  if (bidWei <= 0n || bidWei < floorWei) return no(bidWei === capLeft ? "CAP_BELOW_FLOOR" : "NET_BELOW_FLOOR");
   const netWei = value - bidWei;
   if (netWei < cfg.minNetWei || netWei <= 0n) return no("NET_BELOW_MIN");
-  const minNetProfit = tokenRawPerHype == null ? 0n : ((bidWei + cfg.minNetWei) * BigInt(tokenRawPerHype) + E18 - 1n) / E18;
-  if (tokenRawPerHype != null && minNetProfit <= 0n) return no("ZERO_MIN_NET_PROFIT");
+  const minNetProfit = ((bidWei + cfg.minNetWei) * BigInt(tokenRawPerHype) + E18 - 1n) / E18;
+  if (minNetProfit <= 0n) return no("ZERO_MIN_NET_PROFIT");
   return { bid: true, reason: "OK", bidWei, netWei, shareBps: (bidWei * BPS) / value, minNetProfit, lostRevertBurnWei: 0n };
 }
 
+/** A halt file counts as present unless stat says ENOENT: EACCES, EPERM, EBUSY or a bad path all fail closed. */
+export function haltPresent(file, statSync = fs.statSync) {
+  try { statSync(file); return true; } catch (e) { return e?.code !== "ENOENT"; }
+}
+
 /** Pre-sign gate; every missing or stale input fails closed. */
-export function bidGate(cfg, status, { now = Date.now(), haltFiles = [GLOBAL_HALT_FILE] } = {}) {
+export function bidGate(cfg, status, { now = Date.now(), haltFiles = [GLOBAL_HALT_FILE, MEV_HALT_FILE] } = {}) {
   const no = (reason) => ({ ok: false, reason });
   if (!cfg.armed) return no("DISARMED");
-  const halt = haltFiles.find((f) => fs.existsSync(f));
+  const halt = haltFiles.find((f) => haltPresent(f));
   if (halt) return no(`HALT_FILE_PRESENT: ${path.basename(path.dirname(halt))}/${path.basename(halt)}`);
   if (status.gasObservedAtMs == null || now - status.gasObservedAtMs > cfg.maxBalanceAgeMs) return no("BALANCES_STALE");
   if (status.bondBalanceWei == null || BigInt(status.bondBalanceWei) < cfg.minBondWei) return no("BOND_BELOW_FLOOR");
@@ -86,8 +99,26 @@ export function bidGate(cfg, status, { now = Date.now(), haltFiles = [GLOBAL_HAL
 /** UNVERIFIED wire shape: { auctionId, bidId (bytes32), grossBonusWei, deadlineBlock, atomRelay, publishedAtMs }. */
 export function parseOpportunity(raw) {
   const o = typeof raw === "string" ? JSON.parse(raw) : raw;
-  if (!/^0x[0-9a-fA-F]{64}$/.test(String(o?.bidId)) || !ethers.isAddress(String(o?.atomRelay)) || !/^\d+$/.test(String(o?.grossBonusWei))) throw new Error("malformed opportunity");
-  return { ...o, grossBonusWei: BigInt(o.grossBonusWei), deadlineBlock: BigInt(o.deadlineBlock ?? 0), publishedAtMs: Number(o.publishedAtMs) };
+  const ok = /^0x[0-9a-fA-F]{64}$/.test(String(o?.bidId)) && ethers.isAddress(String(o?.atomRelay)) && /^\d{1,78}$/.test(String(o?.grossBonusWei))
+    && /^[1-9]\d{0,19}$/.test(String(o?.deadlineBlock)) && BigInt(o.deadlineBlock) <= U64_MAX && Number.isSafeInteger(o?.publishedAtMs)
+    && /^[\w.:-]{1,128}$/.test(String(o?.auctionId ?? ""));
+  if (!ok) throw new Error("malformed opportunity");
+  return { ...o, auctionId: String(o.auctionId), grossBonusWei: BigInt(o.grossBonusWei), deadlineBlock: BigInt(o.deadlineBlock) };
+}
+
+/** The asset the sealed executor sweeps (Morpho loanToken / Aave debtAsset), mirroring the adapter's on-chain check. */
+export function executorProfitToken(calldata) {
+  try {
+    const sel = calldata.slice(0, 10).toLowerCase();
+    const pos = sel === SEL_MORPHO_LIQ ? 36 : sel === SEL_AAVE_LIQ ? 4 + Number(BigInt(ethers.dataSlice(calldata, 4, 36))) + 128 : -1;
+    return pos < 0 ? null : ethers.getAddress(ethers.dataSlice(calldata, pos + 12, pos + 32));
+  } catch { return null; }
+}
+
+/** The adapter's atomDigest(p) (the operator signs it EIP-191); must match contracts/ApexRedStoneAtomAdapter.sol byte for byte. */
+export function adapterDigest(p, { chainId = CHAIN_ID, adapter }) {
+  return ethers.keccak256(ABI.encode(["uint256", "address", "address", "bytes32", "uint256", "bytes32", "address", "uint256", "uint64", "bytes32"],
+    [chainId, adapter, p.atomRelay, ethers.keccak256(p.atomUpdateCalldata), p.bidWei, ethers.keccak256(p.executorCalldata), p.profitToken, p.minNetProfit, p.deadlineBlock, p.bidId]));
 }
 
 /** The signed commitment: bid, nonce (bidId) and callback (adapter + keccak(operationData)) on chain 999. */
@@ -103,19 +134,20 @@ function writeJsonAtomic(file, doc) {   // fsync + rename: a crash leaves the ol
 }
 
 /** planner(opp) -> { executorCalldata, profitToken, tokenRawPerHype, costWei }; readBalances() -> { operatorWei, bondWei }. */
-export function createAtomSolver({ cfg, wallet, planner, submitBid, readBalances, stateDir = ATOM_STATE_DIR, now = () => Date.now(), haltFiles }) {
+export function createAtomSolver({ cfg, wallet, planner, submitBid, readBalances, stateDir = ATOM_STATE_DIR, now = () => Date.now(), haltFiles, chainId = CHAIN_ID }) {
   const [journalFile, statusFile] = [path.join(stateDir, "atom_bid_journal.json"), path.join(stateDir, "atom_status.json")];
-  const halts = haltFiles ?? [GLOBAL_HALT_FILE, path.join(stateDir, "HALT")];
+  const halts = haltFiles ?? [GLOBAL_HALT_FILE, MEV_HALT_FILE, path.join(stateDir, "HALT")];
   const day = () => Math.floor(now() / 86_400_000);
   let journal = fs.existsSync(journalFile) ? JSON.parse(fs.readFileSync(journalFile, "utf-8")) : { day: day(), spentWei: "0", bidIds: [] };
-  const status = { mode: cfg.armed ? "LIVE_ARMED_ATOM_OEV" : "DISARMED", operatorBalanceWei: null, bondBalanceWei: null, gasAsset: "HYPE", gasObservedAtMs: null, lastDecision: null };
+  const status = { mode: cfg.armed ? "LIVE_ARMED_ATOM_OEV" : "DISARMED", operatorBalanceWei: null, gas_balance_base_units: null, bondBalanceWei: null, gasAsset: "HYPE", gasObservedAtMs: null, lastDecision: null };
   const writeStatus = () => writeJsonAtomic(statusFile, { ...status, updatedAtMs: now() });
   const done = (reason, extra = {}) => ((status.lastDecision = { reason, atMs: now(), ...extra }), writeStatus(), { submitted: false, reason, ...extra });
 
   async function refreshBalances() {
     const b = await Promise.resolve().then(readBalances).catch(() => null);   // a failed read clears the balances: fail closed
-    Object.assign(status, b ? { operatorBalanceWei: BigInt(b.operatorWei), bondBalanceWei: BigInt(b.bondWei), gasObservedAtMs: now() }
-      : { operatorBalanceWei: null, bondBalanceWei: null, gasObservedAtMs: null });
+    const gas = b ? BigInt(b.operatorWei).toString() : null;                   // exact base units for fleet_supervisor
+    Object.assign(status, b ? { operatorBalanceWei: gas, gas_balance_base_units: gas, bondBalanceWei: BigInt(b.bondWei).toString(), gasObservedAtMs: now() }
+      : { operatorBalanceWei: null, gas_balance_base_units: null, bondBalanceWei: null, gasObservedAtMs: null });
     writeStatus();
     return status;
   }
@@ -131,13 +163,20 @@ export function createAtomSolver({ cfg, wallet, planner, submitBid, readBalances
     if (typeof planner !== "function") return done("NO_PLANNER");
     const plan = await Promise.resolve().then(() => planner(opp)).catch(() => null);
     if (!plan) return done("NO_PLAN");                                                           // planner threw or found no route
+    if (!ethers.isHexString(plan.executorCalldata) || !ethers.isAddress(String(plan.profitToken)) || plan.profitToken === ethers.ZeroAddress
+      || executorProfitToken(plan.executorCalldata) !== ethers.getAddress(plan.profitToken)) return done("BAD_PLAN");
+    if (now() - opp.publishedAtMs > cfg.maxQuoteAgeMs) return done("STALE_AFTER_PLAN");          // the planner took too long
+    const gate2 = bidGate(cfg, status, { now: now(), haltFiles: halts });                          // HALT may have appeared meanwhile
+    if (!gate2.ok) return done(gate2.reason);
     const ev = evalAtomBid({ grossBonusWei: opp.grossBonusWei, costWei: plan.costWei ?? 0n, spentTodayWei: BigInt(journal.spentWei), tokenRawPerHype: plan.tokenRawPerHype }, cfg);
     if (!ev.bid) return done(ev.reason);
-    const params = [opp.atomRelay, PAY_BID.encodeFunctionData("payBid", [ev.bidWei]), ev.bidWei, plan.executorCalldata, plan.profitToken, ev.minNetProfit, opp.deadlineBlock, opp.bidId];
-    const operationData = ethers.AbiCoder.defaultAbiCoder().encode([ATOM_LIQ_TUPLE], [params]);
+    const p = { atomRelay: opp.atomRelay, atomUpdateCalldata: PAY_BID.encodeFunctionData("payBid", [ev.bidWei]), bidWei: ev.bidWei, executorCalldata: plan.executorCalldata,
+      profitToken: plan.profitToken, minNetProfit: ev.minNetProfit, deadlineBlock: opp.deadlineBlock, bidId: opp.bidId };
     journal = { ...journal, spentWei: (BigInt(journal.spentWei) + ev.bidWei).toString(), bidIds: [...journal.bidIds, opp.bidId] };
     writeJsonAtomic(journalFile, journal);                                                      // durable before submit
     try {
+      const operatorSig = await wallet.signMessage(ethers.getBytes(adapterDigest(p, { chainId, adapter: cfg.adapter })));
+      const operationData = ABI.encode([ATOM_LIQ_TUPLE, "bytes"], [p, operatorSig]);
       const signature = await wallet.signMessage(ethers.getBytes(bidDigest({ auctionId: opp.auctionId, bidId: opp.bidId, bidWei: ev.bidWei, adapter: cfg.adapter, operationData })));
       await submitBid({ auctionId: String(opp.auctionId), bidId: opp.bidId, bidAmount: ev.bidWei.toString(), operationCallback: cfg.adapter, operationData, signature });
     } catch {
@@ -155,7 +194,7 @@ export function createAtomSolver({ cfg, wallet, planner, submitBid, readBalances
     return next;
   };
   writeStatus();
-  return { onOpportunity, refreshBalances, status, journal: () => journal, statusFile, journalFile };
+  return { onOpportunity, refreshBalances, status, journal: () => journal, statusFile, journalFile, haltFiles: halts };
 }
 
 /** HTTPS bid submission (bearer API key, never logged). */
