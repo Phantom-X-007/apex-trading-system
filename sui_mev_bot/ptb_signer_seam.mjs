@@ -1,34 +1,74 @@
 /**
- * APEX Sui PTB Signer Interface, Gas Coin Pool N=16 Integration & Lane B Promotion Seam (Pure Lane A).
+ * APEX Sui PTB signer seam, live Ed25519 signer, Shio auction route, signer lock & durable pre-send journal (Lane B).
  *
- * Security & Lane Separation Posture:
- *   - Pure Lane A module: `LIVE_BROADCAST_CAPABLE = false`, `LANE_B_PROMOTION_REQUIRED = true`.
- *   - Holds ZERO private keys, ZERO seed phrases, ZERO signing material, ZERO live broadcast code.
- *   - `enforceDisarmedCli(env)` enforces `SUI_MEV_LIVE_ARMED=0` BEFORE any network or disk I/O
- *     (CLI exits with code `2` on any non-"0" value).
- *   - Packages the production PTB signing/submission seam (atomic N=16 gas-coin leasing, frozen
- *     execution requests with SHA-256 PTB fingerprint, treasury verification, post-verify HALT
- *     re-check, durable `submission_pending` interlock, and equivocation-safe quarantine on
- *     ambiguous outcomes) so a dedicated `<50` LOC Lane B PR can wire a private Sui gRPC signer
- *     once the owner signs off.
+ * Posture:
+ *   - Disarmed by default: `SUI_MEV_LIVE_ARMED` unset / "0" keeps every path dry-run. `LIVE_BROADCAST_CAPABLE` (the
+ *     module's static posture) stays `false`; a live signer instance reports `broadcastCapable === true` ONLY while
+ *     armed + valid keypair + signer lock held + zero HALT / GLOBAL_HALT files + fresh SUI gas above the floor, and
+ *     each transaction must additionally pass an exact dry run of the very bytes it signs.
+ *   - `enforceLiveArmingPreflight(env)` runs BEFORE any disk or network I/O: anything but "0" / "1" (and "1" without
+ *     a key source, operator + distinct treasury, strict HTTPS endpoints, a candidate source and a package allowlist)
+ *     fails closed (CLI exit `2`). `enforceDisarmedCli(env)` remains the strict dry-run-only guard.
+ *
+ * Submission lifecycle (`createPtbSubmissionSeam`):
+ *   lease a disjoint owned gas coin -> frozen request (SHA-256 PTB fingerprint + bound gas coin ref) -> treasury /
+ *   PTB safety verification -> live `prepare`: TransactionData BCS, pre-send digest, exact dry run (digest parity, gas
+ *   within budget, profit floor) -> freshness + HALT re-check -> durable `submission_pending` (fsync'd temp file
+ *   published by an exclusive hard link + directory fsync) holding the pre-send `txDigest` -> breaker re-check ->
+ *   sign + broadcast (GraphQL `executeTransaction`, optional Shio `shio_executeAuction` first) -> settle from effects.
+ *   Ambiguous outcomes keep the pending record AND the leased gas coin quarantined; `reconcilePending()` looks the
+ *   pre-send digest up on chain first and never re-sends.
  */
 
-import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { epochMs, suiGasMist } from './ptb_builder.mjs';
-import { redactUrl } from './sui_rpc.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { epochMs, exactUint, suiGasMist } from './ptb_builder.mjs';
+import { DEFAULT_RPC_URL, isGraphqlUrl, redactUrl, validateArmedSuiRpcUrl } from './sui_rpc.mjs';
+import {
+  commandArguments, decodeTransactionData, decodeTransactionKind, encodeTransactionData, fromBase64Strict, normalizeSuiAddress,
+} from './sui_bcs_ptb.mjs';
+import { suiTransactionDigest, verifySuiTransactionSignature } from './sui_ed25519_signer.mjs';
 import {
   LIVE_BROADCAST_CAPABLE as GAS_POOL_LIVE_BROADCAST_CAPABLE,
+  SUI_MIN_POOL_GAS_RESERVE_MIST,
   SuiLiveArmViolationError,
   assertSuiDisarmed,
 } from './gas_coin_pool_n16.mjs';
 
 export const SUI_SIGNER_SEAM_SCHEMA = 'apex.sui_mev_bot.ptb_signer_seam.v1';
+export const SUI_PRESEND_JOURNAL_SCHEMA = 'apex.sui_mev_bot.presend_journal.v1';
 export const LIVE_BROADCAST_CAPABLE = false;
 export const LANE_B_PROMOTION_REQUIRED = true;
 export const DISARMED_EXIT_CODE = 2;
 /** Grace after a frozen request's `expiresAtMs` before an unresolved pending submission is quarantined & cleared. */
 export const DEFAULT_PENDING_RECONCILE_GRACE_MS = 120_000;
+/** Gas telemetry older than this is "unread": the fleet supervisor sees MISSING_TELEMETRY_FAIL_CLOSED, never a breach. */
+export const GAS_TELEMETRY_MAX_AGE_MS = 30_000;
+export const SHIO_EXECUTE_AUCTION_METHOD = 'shio_executeAuction';
+export const DEFAULT_SHIO_ENDPOINT = 'https://rpc.getshio.com';
+export const DEFAULT_SHIO_MAX_DELAY_MS = 500;
+
+const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
+export const DEFAULT_SIGNER_LOCK_DIR = join(REPO_ROOT, 'state', 'paper');
+export const DEFAULT_GLOBAL_HALT_FILE = join(REPO_ROOT, 'state', 'paper', 'GLOBAL_HALT');
+export const DEFAULT_SUI_HALT_FILE = join(REPO_ROOT, 'state', 'paper', 'sui_mev_bot', 'HALT');
+
+/** Framework calls a signed PTB may make; every other 0x1 / 0x2 / 0x3 function (transfer::*, pay::*, ...) is refused. */
+export const FRAMEWORK_CALL_ALLOWLIST = Object.freeze(new Set([
+  '0x2::coin::value', '0x2::coin::split', '0x2::coin::join', '0x2::coin::into_balance', '0x2::coin::from_balance',
+  '0x2::coin::zero', '0x2::coin::destroy_zero', '0x2::balance::value', '0x2::balance::split', '0x2::balance::join',
+  '0x2::balance::zero', '0x2::balance::destroy_zero',
+].map((target) => {
+  const [pkg, mod, fn] = target.split('::');
+  return `${normalizeSuiAddress(pkg)}::${mod}::${fn}`;
+})));
+const FRAMEWORK_PACKAGES = new Set(['0x1', '0x2', '0x3'].map(normalizeSuiAddress));
+const TX_DIGEST_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 const stringify = (value) => JSON.stringify(value, (_, entry) => (typeof entry === 'bigint' ? entry.toString() : entry));
 
@@ -41,8 +81,429 @@ export function enforceDisarmedCli(env = process.env) {
   return assertSuiDisarmed(env);
 }
 
+// -----------------------------------------------------------------------------------------------------------------
+// Static arming preflight (no disk or network I/O)
+// -----------------------------------------------------------------------------------------------------------------
+
+function envUrls(value) {
+  return [...new Set(String(value ?? '').trim().split(/[\s,]+/).filter(Boolean))];
+}
+
+/** Validate an optional Shio auction endpoint: HTTPS only, no userinfo, query or fragment (nothing secret to echo). */
+export function validateShioEndpoint(raw) {
+  const verdict = validateArmedSuiRpcUrl(raw, { allowLoopbackHttp: false });
+  if (!verdict.ok) return Object.freeze({ ok: false, reason: verdict.reason, redacted: verdict.redacted });
+  if (verdict.scheme !== 'https') return Object.freeze({ ok: false, reason: 'SCHEME_NOT_ALLOWED', redacted: verdict.redacted });
+  if (new URL(raw.trim()).search) return Object.freeze({ ok: false, reason: 'QUERY_NOT_ALLOWED', redacted: verdict.redacted });
+  return Object.freeze({ ok: true, reason: null, redacted: verdict.redacted });
+}
+
+/** Comma / whitespace separated package ids (strict 0x addresses); framework packages can never be allowlisted whole. */
+export function parseAllowedPackages(value) {
+  const out = new Set();
+  for (const item of envUrls(value)) {
+    const pkg = normalizeSuiAddress(item);
+    if (FRAMEWORK_PACKAGES.has(pkg)) throw new SuiLiveArmViolationError('SUI_MEV_ALLOWED_PACKAGES may not allowlist framework packages');
+    out.add(pkg);
+  }
+  return out;
+}
+
 /**
- * Default Lane A signer stub: strictly disarmed, holds zero keys, attempts zero broadcasts,
+ * Static live-arming preflight, run before ANY disk or network I/O.
+ *   unset / "0" -> `{ armed: false }` (dry run); "1" -> every static live gate must hold; anything else -> refused.
+ * Throws `SuiLiveArmViolationError` with reason codes only (never URLs, paths or key material).
+ */
+export function enforceLiveArmingPreflight(env = process.env) {
+  if (env == null || typeof env !== 'object') throw new SuiLiveArmViolationError('Environment missing; cannot verify SUI_MEV_LIVE_ARMED');
+  const raw = env.SUI_MEV_LIVE_ARMED;
+  if (raw === undefined || raw === '0') return Object.freeze({ armed: false });
+  if (raw !== '1') throw new SuiLiveArmViolationError('SUI_MEV_LIVE_ARMED must be exactly "0" (dry run) or "1" (armed)');
+  const problems = [];
+  const inline = String(env.APEX_SUI_PRIVATE_KEY ?? '').trim();
+  const keyFile = String(env.APEX_SUI_PRIVATE_KEY_FILE ?? '').trim();
+  if (!inline && !keyFile) problems.push('SUI_KEY_MISSING');
+  if (inline && keyFile) problems.push('SUI_KEY_SOURCE_AMBIGUOUS');
+  let operator = null;
+  let treasury = null;
+  try {
+    operator = env.SUI_MEV_OPERATOR ? normalizeSuiAddress(String(env.SUI_MEV_OPERATOR)) : null;
+    treasury = env.SUI_MEV_TREASURY ? normalizeSuiAddress(String(env.SUI_MEV_TREASURY)) : null;
+  } catch {
+    problems.push('INVALID_OPERATOR_OR_TREASURY');
+  }
+  if (!operator || !treasury) problems.push('OPERATOR_AND_TREASURY_REQUIRED');
+  else if (operator === treasury || BigInt(operator) === 0n || BigInt(treasury) === 0n) problems.push('TREASURY_MUST_BE_DISTINCT_COLD_WALLET');
+  const rpcUrls = envUrls(env.APEX_SUI_RPC_URLS?.trim() ? env.APEX_SUI_RPC_URLS : env.APEX_SUI_RPC_URL);
+  const graphqlUrls = envUrls(env.APEX_SUI_GRAPHQL_URLS?.trim() ? env.APEX_SUI_GRAPHQL_URLS : env.APEX_SUI_GRAPHQL_URL);
+  // With no URL configured the keeper uses the public Sui GraphQL mainnet endpoint (HTTPS).
+  const allUrls = rpcUrls.length || graphqlUrls.length ? [...rpcUrls, ...graphqlUrls] : [DEFAULT_RPC_URL];
+  for (const url of allUrls) {
+    const verdict = validateArmedSuiRpcUrl(url, { allowLoopbackHttp: false });
+    if (!verdict.ok) problems.push(`RPC_URL_${verdict.reason}`);
+  }
+  const grpc = String(env.APEX_SUI_GRPC_URL ?? '').trim();
+  if (grpc) {
+    const verdict = validateArmedSuiRpcUrl(grpc, { allowLoopbackHttp: false, allowGrpc: true });
+    if (!verdict.ok) problems.push(`GRPC_URL_${verdict.reason}`);
+  }
+  if (!allUrls.some(isGraphqlUrl) && env.APEX_SUI_ALLOW_LEGACY_JSONRPC !== '1') problems.push('GRAPHQL_EXECUTION_ENDPOINT_REQUIRED');
+  const shio = String(env.APEX_SUI_SHIO_ENDPOINT ?? '').trim();
+  if (shio) {
+    const verdict = validateShioEndpoint(shio);
+    if (!verdict.ok) problems.push(`SHIO_ENDPOINT_${verdict.reason}`);
+  }
+  const registry = String(env.SUI_MEV_REGISTRY_FILE ?? '').trim();
+  if (!registry && !String(env.SUI_MEV_CANDIDATES_FILE ?? '').trim()) problems.push('CANDIDATE_SOURCE_REQUIRED');
+  let allowed = new Set();
+  try {
+    allowed = parseAllowedPackages(env.SUI_MEV_ALLOWED_PACKAGES);
+  } catch {
+    problems.push('INVALID_PACKAGE_ALLOWLIST');
+  }
+  if (!registry && allowed.size === 0) problems.push('PACKAGE_ALLOWLIST_REQUIRED');
+  if (problems.length) throw new SuiLiveArmViolationError(`Sui live arming refused: ${[...new Set(problems)].join(', ')}`);
+  return Object.freeze({ armed: true, operator, treasury });
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+// Fail-closed HALT / GLOBAL_HALT probes
+// -----------------------------------------------------------------------------------------------------------------
+
+/** A HALT file counts as present on ANY probe error other than ENOENT (and a dangling symlink still counts). */
+export function haltFilePresent(file, { stat = statSync, lstat = lstatSync } = {}) {
+  try {
+    stat(file);
+    return true;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return true;
+    try {
+      lstat(file);
+      return true;
+    } catch (inner) {
+      return inner?.code !== 'ENOENT';
+    }
+  }
+}
+
+export function checkHaltFiles(files, probes = {}) {
+  for (const file of files) {
+    if (haltFilePresent(file, probes)) {
+      return Object.freeze({
+        halted: true,
+        reason: basename(file) === 'GLOBAL_HALT' ? 'GLOBAL_HALT' : 'HALT',
+        file: `${basename(dirname(file))}/${basename(file)}`,
+      });
+    }
+  }
+  return Object.freeze({ halted: false, reason: null, file: null });
+}
+
+/** state/paper/GLOBAL_HALT + state/paper/sui_mev_bot/HALT always, plus `<stateDir>/HALT` and `<stateDir>/../GLOBAL_HALT`. */
+export function defaultSuiHaltFiles(stateDir = null, extra = []) {
+  const files = [DEFAULT_GLOBAL_HALT_FILE, DEFAULT_SUI_HALT_FILE];
+  if (stateDir) files.push(join(resolve(stateDir), 'HALT'), join(dirname(resolve(stateDir)), 'GLOBAL_HALT'));
+  for (const file of extra) if (typeof file === 'string' && file.trim()) files.push(file.trim());
+  return Object.freeze([...new Set(files.map((file) => resolve(file)))]);
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+// Exclusive OS signer lock: state/paper/.signer_lock_sui_<addr>.lock
+// -----------------------------------------------------------------------------------------------------------------
+
+const LOCKS_HELD_IN_PROCESS = new Set();
+const pidAlive = (pid) => {
+  try {
+    return process.kill(pid, 0);
+  } catch (err) {
+    return err?.code === 'EPERM'; // EPERM: the process exists
+  }
+};
+const readLockPid = (file) => {
+  try {
+    const pid = JSON.parse(readFileSync(file, 'utf8'))?.pid;
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+};
+
+export function suiSignerLockPath(address, dir = DEFAULT_SIGNER_LOCK_DIR) {
+  return join(dir, `.signer_lock_sui_${normalizeSuiAddress(address)}.lock`);
+}
+
+/** Remove a dead holder's lock under the exclusive reaper lock `<lock>.reap` (wx), only while it is still that holder's. */
+function reapStaleLock(file, holder, pid, isAlive) {
+  const reap = `${file}.reap`;
+  const take = () => {
+    try {
+      writeFileSync(reap, JSON.stringify({ pid }), { flag: 'wx', mode: 0o600 });
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      return false;
+    }
+  };
+  if (!take()) {
+    const reaper = readLockPid(reap);
+    if (reaper == null || (reaper !== pid && isAlive(reaper))) return false; // a live (or still-writing) reaper: back off
+    rmSync(reap, { force: true }); // a dead reaper's leftover
+    if (!take()) return false;
+  }
+  try {
+    if (readLockPid(file) === holder) rmSync(file, { force: true }); // never a lock a live contender took meanwhile
+    return true;
+  } finally {
+    rmSync(reap, { force: true });
+  }
+}
+
+/**
+ * Take the exclusive signer lock for `address`: a temp file hard-linked into place (atomic, fails if held). A live or
+ * unreadable holder refuses; a dead holder (or a stale lock carrying this PID from a previous process) is reaped under
+ * `<lock>.reap`. A second signer in the same process is refused too.
+ */
+export function acquireSuiSignerLock({ address, dir = DEFAULT_SIGNER_LOCK_DIR, pid = process.pid, isAlive = pidAlive, now = Date.now } = {}) {
+  const file = suiSignerLockPath(address, dir);
+  const refuse = (reason) => Object.freeze({ ok: false, file, reason, release: () => false, held: () => false });
+  if (LOCKS_HELD_IN_PROCESS.has(file)) return refuse('SIGNER_LOCK_HELD: this process already signs for this key');
+  let released = false;
+  const release = () => {
+    if (released) return false;
+    released = true;
+    LOCKS_HELD_IN_PROCESS.delete(file);
+    if (readLockPid(file) === pid) {
+      rmSync(file, { force: true });
+      return true;
+    }
+    return false;
+  };
+  const held = () => !released && readLockPid(file) === pid;
+  try {
+    mkdirSync(dir, { recursive: true });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const tmp = `${file}.${pid}.${randomUUID()}.tmp`;
+      let code = null;
+      try {
+        writeFileSync(tmp, JSON.stringify({ pid, chain: 'sui', address: normalizeSuiAddress(address), acquiredAtUtc: new Date(now()).toISOString() }), { flag: 'wx', mode: 0o600 });
+        linkSync(tmp, file);
+      } catch (err) {
+        code = err?.code || 'ERROR';
+      } finally {
+        rmSync(tmp, { force: true });
+      }
+      if (!code) {
+        LOCKS_HELD_IN_PROCESS.add(file);
+        return Object.freeze({ ok: true, file, reason: null, release, held });
+      }
+      if (code !== 'EEXIST') return refuse(`SIGNER_LOCK_UNAVAILABLE (${code})`);
+      const holder = readLockPid(file);
+      if (holder == null) return refuse('SIGNER_LOCK_CORRUPT: delete it once no keeper signs with this key');
+      if (holder !== pid && isAlive(holder)) return refuse(`SIGNER_LOCK_HELD: pid ${holder} already signs for this key`);
+      if (!reapStaleLock(file, holder, pid, isAlive)) return refuse('SIGNER_LOCK_RACE: another keeper is reclaiming this lock');
+    }
+  } catch (err) {
+    return refuse(`SIGNER_LOCK_UNAVAILABLE (${err?.code || 'ERROR'})`);
+  }
+  return refuse('SIGNER_LOCK_RACE: another keeper is taking this lock');
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+// Durable writes (pre-send journal)
+// -----------------------------------------------------------------------------------------------------------------
+
+function fsyncDirectory(dir) {
+  let fd;
+  try {
+    fd = openSync(dir, 'r');
+    fsyncSync(fd);
+  } catch (err) {
+    // Windows cannot open / fsync a directory (EISDIR / EPERM); NTFS journals the rename itself.
+    if (!['EISDIR', 'EPERM', 'EINVAL', 'EBADF', 'EACCES', 'ENOTSUP'].includes(err?.code)) throw err;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * Write `body` durably: an fsync'd 0600 temp file atomically published by rename (or, with `exclusive`, by a hard link
+ * that fails with EEXIST when the target already exists), then the directory is fsync'd.
+ */
+export function durableAtomicWrite(path, body, { exclusive = false } = {}) {
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true });
+  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  const fd = openSync(temp, 'wx', 0o600);
+  try {
+    writeFileSync(fd, body, 'utf8');
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    if (exclusive) linkSync(temp, path);
+    else renameSync(temp, path);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+  fsyncDirectory(dir);
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+// Operator gas telemetry (fleet_supervisor GAS_BALANCE_KEYS contract)
+// -----------------------------------------------------------------------------------------------------------------
+
+/**
+ * The operator's SUI balance as observed by the keeper. `fields()` carries the exact MIST string
+ * `gas_balance_base_units` + `gasObservedAtMs` ONLY while the reading is at most `maxAgeMs` old: a stale or unread
+ * balance is omitted so an armed supervisor reports MISSING_TELEMETRY_FAIL_CLOSED, never a false floor breach.
+ */
+export function createSuiGasTelemetry({ now = Date.now, maxAgeMs = GAS_TELEMETRY_MAX_AGE_MS, floorMist = SUI_MIN_POOL_GAS_RESERVE_MIST } = {}) {
+  const floor = exactUint(typeof floorMist === 'bigint' ? floorMist : String(floorMist), 'gas floor', 0n);
+  const maxAge = Number(exactUint(String(maxAgeMs), 'gas telemetry max age', 1n, 600_000n));
+  let balance = null;
+  let observedAtMs = null;
+  let lastError = null;
+  const fresh = () => {
+    if (balance === null || observedAtMs === null) return null;
+    const age = epochMs(now()) - observedAtMs;
+    return age >= 0 && age <= maxAge ? Object.freeze({ balanceMist: balance, observedAtMs }) : null;
+  };
+  return Object.freeze({
+    maxAgeMs: maxAge,
+    floorMist: floor,
+    record(balanceMist, atMs = now()) {
+      balance = exactUint(typeof balanceMist === 'bigint' ? balanceMist : String(balanceMist), 'operator balance', 0n);
+      observedAtMs = epochMs(atMs);
+      lastError = null;
+    },
+    fail(code) {
+      lastError = redactUrl(String(code ?? 'GAS_READ_FAILED')).slice(0, 64);
+    },
+    fresh,
+    fields() {
+      const reading = fresh();
+      if (!reading) return { gasAsset: 'SUI', gasFresh: false, gasFloorMist: floor.toString(), ...(lastError ? { gasError: lastError } : {}) };
+      return {
+        gasAsset: 'SUI',
+        gas_balance_base_units: reading.balanceMist.toString(),
+        gasObservedAtMs: reading.observedAtMs,
+        gasFresh: true,
+        gasFloorMist: floor.toString(),
+        gasFloorBreached: reading.balanceMist < floor,
+      };
+    },
+  });
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+// Shio auction route (only the published `shio_executeAuction` JSON-RPC call is used)
+// -----------------------------------------------------------------------------------------------------------------
+
+/**
+ * Shio JSON-RPC client. `executeAuction(txBytesB64, signatureB64)` posts `shio_executeAuction` with
+ * `[base64 TransactionData, base64 signature]` (the method in Shio's published SDK); Shio runs its backrun auction and
+ * submits a SIP-19 soft bundle. The reply body is never echoed; any non-2xx / JSON-RPC error is just "not accepted".
+ */
+export function createShioClient({ endpoint, fetch: fetchImpl = globalThis.fetch, timeoutMs = 2_000 } = {}) {
+  const verdict = validateShioEndpoint(endpoint);
+  if (!verdict.ok) throw new SuiLiveArmViolationError(`Invalid APEX_SUI_SHIO_ENDPOINT (${verdict.reason})`);
+  if (typeof fetchImpl !== 'function' || !Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 30_000) {
+    throw new SuiLiveArmViolationError('Invalid Shio client options');
+  }
+  const href = new URL(endpoint.trim()).href;
+  let requestId = 0;
+  let submissions = 0;
+  let failures = 0;
+  async function executeAuction(txBytesB64, signatureB64) {
+    fromBase64Strict(txBytesB64, 'transaction bytes');
+    fromBase64Strict(signatureB64, 'signature');
+    submissions += 1;
+    const id = ++requestId;
+    try {
+      const response = await fetchImpl(href, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({ jsonrpc: '2.0', id, method: SHIO_EXECUTE_AUCTION_METHOD, params: [txBytesB64, signatureB64] }),
+      });
+      if (!response?.ok) {
+        failures += 1;
+        return Object.freeze({ accepted: false, reason: 'SHIO_HTTP_ERROR' });
+      }
+      let reply = null;
+      try {
+        reply = await response.json();
+      } catch {
+        reply = null;
+      }
+      if (reply && typeof reply === 'object' && Object.hasOwn(reply, 'error')) {
+        failures += 1;
+        return Object.freeze({ accepted: false, reason: 'SHIO_RPC_ERROR' });
+      }
+      return Object.freeze({ accepted: true, reason: null });
+    } catch {
+      failures += 1;
+      return Object.freeze({ accepted: false, reason: 'SHIO_TRANSPORT_ERROR' });
+    }
+  }
+  return Object.freeze({
+    origin: verdict.redacted,
+    executeAuction,
+    stats: () => Object.freeze({ origin: verdict.redacted, submissions, failures }),
+  });
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+// Pre-sign PTB safety policy
+// -----------------------------------------------------------------------------------------------------------------
+
+function normalizedTarget(target) {
+  const [pkg, mod, fn] = String(target).split('::');
+  return `${normalizeSuiAddress(pkg)}::${mod}::${fn}`;
+}
+
+/**
+ * Structural safety check of the TransactionKind about to be signed: strict decode (no Publish / Upgrade), the gas coin
+ * is never an argument (no gas draining / transfer), every TransferObjects destination is a pure input equal to the
+ * treasury, and every MoveCall targets an allowlisted package (framework calls only from FRAMEWORK_CALL_ALLOWLIST).
+ */
+export function verifySignablePtb(kindBytes, { treasury, allowedPackages }) {
+  const problems = [];
+  let kind;
+  try {
+    kind = decodeTransactionKind(typeof kindBytes === 'string' ? fromBase64Strict(kindBytes, 'kind bytes') : kindBytes);
+  } catch {
+    return Object.freeze({ ok: false, problems: ['PTB_DECODE_FAILED'] });
+  }
+  const treasuryHex = normalizeSuiAddress(treasury).slice(2);
+  const allowed = allowedPackages instanceof Set ? allowedPackages : new Set();
+  if (allowed.size === 0) problems.push('PACKAGE_ALLOWLIST_REQUIRED');
+  kind.commands.forEach((command, index) => {
+    for (const arg of commandArguments(command)) if (arg.gasCoin === true) problems.push(`GAS_COIN_ARGUMENT@${index}`);
+    if (command.kind === 'TransferObjects') {
+      const dest = command.address;
+      const input = Object.hasOwn(dest, 'input') ? kind.inputs[dest.input] : null;
+      if (!input || input.kind !== 'pure' || input.bytes !== treasuryHex) problems.push(`TRANSFER_NOT_TO_TREASURY@${index}`);
+    }
+    if (command.kind === 'MoveCall') {
+      const target = normalizedTarget(command.target);
+      const pkg = target.split('::')[0];
+      if (FRAMEWORK_PACKAGES.has(pkg) ? !FRAMEWORK_CALL_ALLOWLIST.has(target) : !allowed.has(pkg)) {
+        problems.push(`MOVE_CALL_NOT_ALLOWED@${index}`);
+      }
+    }
+  });
+  return Object.freeze({ ok: problems.length === 0, problems: Object.freeze([...new Set(problems)]), commands: kind.commands.length });
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+// Default disarmed signer & seam plumbing
+// -----------------------------------------------------------------------------------------------------------------
+
+/**
+ * Default disarmed signer stub: holds zero keys, attempts zero broadcasts,
  * and fails closed with `SuiLiveArmViolationError` if invoked to sign/execute.
  */
 export function createDisarmedLaneASigner() {
@@ -59,7 +520,7 @@ export function createDisarmedLaneASigner() {
     },
     async signAndExecute() {
       throw new SuiLiveArmViolationError(
-        'LANE_B_PROMOTION_REQUIRED: Pure Lane A signer cannot sign or broadcast live Sui transactions',
+        'LANE_B_PROMOTION_REQUIRED: the disarmed signer stub cannot sign or broadcast live Sui transactions',
       );
     },
     async reconcilePending() {
@@ -82,34 +543,41 @@ export function createDisarmedLaneASigner() {
 }
 
 /**
- * Normalizes either a legacy `(signerFn, verifyTreasuryFn)` callback pair or a structured
- * production `SuiPtbSignerAdapter` object (`{ signAndExecute, verifyTreasury?, reconcilePending? }`)
- * behind the Lane B promotion seam.
+ * Normalizes either a legacy `(signerFn, verifyTreasuryFn)` callback pair or a structured signer adapter
+ * (`{ signAndExecute, verifyTreasury?, reconcilePending?, prepare? }`) behind the seam.
  */
 export function resolveSignerSeam({ signer, verifyTreasury } = {}) {
   let signAndExecute = null;
   let verify = typeof verifyTreasury === 'function' ? verifyTreasury : null;
   let reconcilePending = null;
+  let prepare = null;
 
   if (typeof signer === 'function') {
     signAndExecute = signer;
   } else if (signer && typeof signer === 'object') {
     if (signer.liveBroadcastCapable === false || signer.laneBPromotionRequired === true) {
-      return Object.freeze({ ready: false, reason: 'LANE_B_PROMOTION_REQUIRED', signAndExecute: null, verifyTreasury: null, reconcilePending: null });
+      return Object.freeze({
+        ready: false, reason: 'LANE_B_PROMOTION_REQUIRED', signAndExecute: null, verifyTreasury: null, reconcilePending: null, prepare: null,
+      });
     }
     if (typeof signer.signAndExecute === 'function') {
-      signAndExecute = (request) => signer.signAndExecute(request);
+      signAndExecute = (request, prepared) => signer.signAndExecute(request, prepared);
     }
     if (!verify && typeof signer.verifyTreasury === 'function') {
       verify = (request) => signer.verifyTreasury(request);
     }
     if (typeof signer.reconcilePending === 'function') {
-      reconcilePending = (fingerprint) => signer.reconcilePending(fingerprint);
+      reconcilePending = (fingerprint, pending) => signer.reconcilePending(fingerprint, pending);
+    }
+    if (typeof signer.prepare === 'function') {
+      prepare = (request) => signer.prepare(request);
     }
   }
 
   if (typeof signAndExecute !== 'function' || typeof verify !== 'function') {
-    return Object.freeze({ ready: false, reason: 'LIVE_GATES_REQUIRED', signAndExecute: null, verifyTreasury: null, reconcilePending: null });
+    return Object.freeze({
+      ready: false, reason: 'LIVE_GATES_REQUIRED', signAndExecute: null, verifyTreasury: null, reconcilePending: null, prepare: null,
+    });
   }
 
   return Object.freeze({
@@ -118,6 +586,7 @@ export function resolveSignerSeam({ signer, verifyTreasury } = {}) {
     signAndExecute,
     verifyTreasury: verify,
     reconcilePending,
+    prepare,
   });
 }
 
@@ -135,6 +604,9 @@ export function buildFrozenPtbExecutionRequest({
   expiresAtMs,
   checkpointSeq = null,
   gasCoinLease = null,
+  epoch = null,
+  profitResult = null,
+  minProfitUnits = null,
 } = {}) {
   const fingerprint = createHash('sha256').update(Buffer.from(bytes, 'base64')).digest('hex');
   const gasPayment = gasCoinLease
@@ -142,6 +614,7 @@ export function buildFrozenPtbExecutionRequest({
       ptbId: gasCoinLease.ptbId,
       coinId: gasCoinLease.leasedGasCoinId,
       version: String(gasCoinLease.leasedGasCoinVersion),
+      digest: typeof gasCoinLease.leasedGasCoinDigest === 'string' ? gasCoinLease.leasedGasCoinDigest : null,
       balanceMist: gasCoinLease.leasedGasCoinBalanceMist.toString(),
     })
     : null;
@@ -155,10 +628,309 @@ export function buildFrozenPtbExecutionRequest({
     gasBudgetMist: typeof gasBudgetMist === 'bigint' ? gasBudgetMist.toString() : String(gasBudgetMist),
     expiresAtMs,
     checkpointSeq: checkpointSeq !== null && checkpointSeq !== undefined ? String(checkpointSeq) : null,
+    epoch: epoch !== null && epoch !== undefined ? String(epoch) : null,
+    profitResult: Number.isInteger(profitResult) && profitResult >= 0 ? profitResult : null,
+    minProfitUnits: minProfitUnits !== null && minProfitUnits !== undefined ? String(minProfitUnits) : null,
     fingerprint,
     gasPayment,
   });
 }
+
+// -----------------------------------------------------------------------------------------------------------------
+// Live Sui signer (Lane B)
+// -----------------------------------------------------------------------------------------------------------------
+
+function outcomeFromEffects(executed, base) {
+  return Object.freeze({
+    ...base,
+    status: executed.status,
+    digest: executed.digest,
+    gasUsed: executed.gasUsed,
+    effects: executed.effects,
+    checkpoint: executed.checkpoint ?? null,
+    error: executed.error ?? null,
+  });
+}
+
+function profitFromSimulation(sim, profitResult) {
+  const values = sim?.results?.[profitResult]?.returnValues;
+  const bytes = values?.[0]?.[0];
+  if (values?.length !== 1 || values[0][1] !== 'u64' || !Array.isArray(bytes) || bytes.length !== 8 ||
+      !bytes.every((b) => Number.isInteger(b) && b >= 0 && b <= 255)) {
+    return null;
+  }
+  return Buffer.from(bytes).readBigUInt64LE();
+}
+
+/**
+ * Live Ed25519 signer adapter for `createPtbSubmissionSeam`. Fails closed at construction unless armed with a keypair
+ * whose address is the configured operator, a distinct treasury, an RPC transport that can simulate / execute / look
+ * up effects, gas telemetry, a non-empty package allowlist and the exclusive signer lock (taken here unless supplied).
+ */
+export function createLiveSuiSigner({
+  config,
+  rpc,
+  keypair,
+  gasTelemetry,
+  env = process.env,
+  haltFiles = null,
+  lock = null,
+  signerLockDir = null,
+  shio = undefined,
+  fetch: fetchImpl = globalThis.fetch,
+  allowLegacyJsonRpc = undefined,
+  allowedPackages = null,
+  shioMaxDelayMs = DEFAULT_SHIO_MAX_DELAY_MS,
+  shioPollMs = 100,
+  sleep = (ms) => new Promise((done) => { const timer = setTimeout(done, ms); timer.unref?.(); }),
+  probes = {},
+  now = Date.now,
+} = {}) {
+  const refuse = (message) => new SuiLiveArmViolationError(`Sui live signer refused: ${message}`);
+  if (!config || config.liveArmed !== true) throw refuse('SUI_MEV_LIVE_ARMED=1 is required');
+  if (!keypair || typeof keypair.signTransactionData !== 'function') throw refuse('a valid Ed25519 keypair is required');
+  const address = normalizeSuiAddress(keypair.address);
+  if (!config.operator || normalizeSuiAddress(config.operator) !== address) throw refuse('SUI_MEV_OPERATOR must equal the signing key address');
+  const treasury = config.treasury ? normalizeSuiAddress(config.treasury) : null;
+  if (!treasury || treasury === address) throw refuse('a treasury distinct from the operator is required');
+  for (const fn of ['simulateTransactionData', 'executeTransaction', 'getTransactionEffects']) {
+    if (typeof rpc?.[fn] !== 'function') throw refuse(`RPC transport lacks ${fn}`);
+  }
+  if (!gasTelemetry || typeof gasTelemetry.fresh !== 'function') throw refuse('gas telemetry is required');
+  const allowed = new Set([...(allowedPackages ?? [])].map((pkg) => normalizeSuiAddress(String(pkg))));
+  if (allowed.size === 0) throw refuse('a non-empty package allowlist is required');
+  for (const pkg of allowed) if (FRAMEWORK_PACKAGES.has(pkg)) throw refuse('framework packages may not be allowlisted whole');
+  const maxDelay = Number(exactUint(String(shioMaxDelayMs), 'Shio max delay', 50n, 10_000n));
+  const pollMs = Number(exactUint(String(shioPollMs), 'Shio poll interval', 10n, 2_000n));
+  const legacy = allowLegacyJsonRpc ?? env?.APEX_SUI_ALLOW_LEGACY_JSONRPC === '1';
+  const halts = haltFiles ?? defaultSuiHaltFiles(config.stateDir);
+  const gasFloor = [config.minOperatorSui, config.maxGasBudgetMist, gasTelemetry.floorMist]
+    .filter((v) => typeof v === 'bigint').reduce((a, b) => (b > a ? b : a), 0n);
+
+  let shioClient = null;
+  if (shio === undefined) {
+    const raw = String(env?.APEX_SUI_SHIO_ENDPOINT ?? '').trim();
+    if (raw) shioClient = createShioClient({ endpoint: raw, fetch: fetchImpl });
+  } else if (shio !== null) {
+    if (typeof shio.executeAuction !== 'function') throw refuse('invalid Shio client');
+    shioClient = shio;
+  }
+
+  const signerLock = lock ?? acquireSuiSignerLock({ address, dir: signerLockDir ?? DEFAULT_SIGNER_LOCK_DIR, now });
+  if (!signerLock?.ok) throw refuse(signerLock?.reason ?? 'SIGNER_LOCK_UNAVAILABLE');
+
+  let closed = false;
+  let broadcastsAttempted = 0;
+  let lastGateFailure = null;
+  const route = shioClient ? 'shio_auction+graphql_fallback' : 'graphql_execute';
+
+  function gates() {
+    const reasons = [];
+    if (closed || typeof signerLock.held !== 'function' || !signerLock.held()) reasons.push('SIGNER_LOCK_NOT_HELD');
+    const halt = checkHaltFiles(halts, probes);
+    if (halt.halted) reasons.push(halt.reason);
+    const gas = gasTelemetry.fresh();
+    if (!gas) reasons.push('GAS_TELEMETRY_STALE');
+    else if (gas.balanceMist < gasFloor) reasons.push('LOW_OPERATOR_GAS');
+    lastGateFailure = reasons[0] ?? null;
+    return reasons;
+  }
+
+  async function verifyTreasury(request) {
+    if (!request || normalizeSuiAddress(String(request.treasury ?? '0x0')) !== treasury) return false;
+    if (normalizeSuiAddress(String(request.sender ?? '0x0')) !== address) return false;
+    return verifySignablePtb(request.bytes, { treasury, allowedPackages: allowed }).ok;
+  }
+
+  async function prepare(request) {
+    const no = (reason) => Object.freeze({ ok: false, reason });
+    const blocked = gates();
+    if (blocked.length) return no(blocked[0]);
+    if (!(await verifyTreasury(request))) return no('PTB_SAFETY_REJECTED');
+    const pay = request.gasPayment;
+    if (!pay?.coinId || !pay.version || typeof pay.digest !== 'string' || !TX_DIGEST_RE.test(pay.digest)) return no('GAS_COIN_REF_INCOMPLETE');
+    let txBytes;
+    try {
+      txBytes = encodeTransactionData({
+        kindBytes: request.bytes,
+        sender: address,
+        gasData: {
+          payment: [{ objectId: pay.coinId, version: pay.version, digest: pay.digest }],
+          owner: address,
+          price: request.gasPrice,
+          budget: request.gasBudgetMist,
+        },
+        expiration: request.epoch !== null && request.epoch !== undefined ? { epoch: request.epoch } : null,
+      });
+      const decoded = decodeTransactionData(txBytes);
+      if (decoded.sender !== address || decoded.gasData.owner !== address || decoded.gasData.payment.length !== 1 ||
+          decoded.gasData.payment[0].objectId !== normalizeSuiAddress(pay.coinId) || decoded.gasData.budget !== String(request.gasBudgetMist)) {
+        return no('TX_BUILD_MISMATCH');
+      }
+    } catch {
+      return no('TX_BUILD_FAILED');
+    }
+    const txDigest = suiTransactionDigest(txBytes);
+    const txBytesB64 = txBytes.toString('base64');
+    let sim;
+    try {
+      sim = await rpc.simulateTransactionData(txBytesB64);
+    } catch {
+      return no('LIVE_SIMULATION_UNAVAILABLE');
+    }
+    const executed = sim?.executed;
+    if (!executed || executed.status !== 'success') return no('LIVE_SIMULATION_FAILED');
+    if (executed.digest !== txDigest) return no('SIMULATION_DIGEST_MISMATCH');
+    let gasMist;
+    try {
+      gasMist = suiGasMist(executed.gasUsed);
+      const charged = exactUint(executed.gasUsed.computationCost, 'computation cost') + exactUint(executed.gasUsed.storageCost, 'storage cost');
+      if (charged > exactUint(String(request.gasBudgetMist), 'gas budget', 1n)) return no('LIVE_SIMULATION_GAS_ABOVE_BUDGET');
+    } catch {
+      return no('LIVE_SIMULATION_GAS_INVALID');
+    }
+    let profitUnits = null;
+    if (request.profitResult !== null && request.profitResult !== undefined && Array.isArray(sim.results) && sim.results.length > 0) {
+      profitUnits = profitFromSimulation(sim, request.profitResult);
+      if (profitUnits === null) return no('LIVE_SIMULATION_PROFIT_UNREADABLE');
+      if (request.minProfitUnits !== null && profitUnits < exactUint(String(request.minProfitUnits), 'minimum profit', 0n)) {
+        return no('LIVE_SIMULATION_PROFIT_BELOW_FLOOR');
+      }
+    }
+    const after = gates();
+    if (after.length) return no(after[0]);
+    return Object.freeze({
+      ok: true,
+      fingerprint: request.fingerprint,
+      txDigest,
+      txBytesB64,
+      simulatedGasMist: gasMist.toString(),
+      simulatedProfitUnits: profitUnits === null ? null : profitUnits.toString(),
+      simulatedAtMs: epochMs(now()),
+      route,
+    });
+  }
+
+  async function pollEffects(digest, windowMs) {
+    const started = epochMs(now());
+    const maxPolls = Math.max(1, Math.ceil(windowMs / pollMs));
+    for (let poll = 0; poll < maxPolls && epochMs(now()) - started < windowMs; poll += 1) {
+      await sleep(pollMs);
+      try {
+        const found = await rpc.getTransactionEffects(digest);
+        if (found) return found;
+      } catch {
+        // Lookup failures inside the auction window just fall through to the direct submission.
+      }
+    }
+    return null;
+  }
+
+  async function signAndExecute(request, prepared) {
+    const rejected = (reason) => Object.freeze({ status: 'rejected', reason, digest: prepared?.txDigest ?? null, route });
+    if (!prepared || prepared.ok !== true || prepared.fingerprint !== request?.fingerprint) return rejected('PREPARE_REQUIRED');
+    const blocked = gates();
+    if (blocked.length) return rejected(blocked[0]);
+    let txBytes;
+    let signed;
+    try {
+      txBytes = fromBase64Strict(prepared.txBytesB64, 'transaction bytes');
+      if (suiTransactionDigest(txBytes) !== prepared.txDigest) return rejected('DIGEST_MISMATCH');
+      signed = keypair.signTransactionData(txBytes);
+    } catch {
+      return rejected('SIGNING_FAILED');
+    }
+    if (signed.txDigest !== prepared.txDigest || !verifySuiTransactionSignature(txBytes, signed.signature, { expectedAddress: address })) {
+      return rejected('SIGNATURE_SELF_CHECK_FAILED');
+    }
+    // From here on a broadcast may have happened: anything not proven by matching effects is ambiguous.
+    broadcastsAttempted += 1;
+    const base = { digest: prepared.txDigest, route };
+    try {
+      let executed = null;
+      let via = 'graphql_execute';
+      if (shioClient) {
+        const auction = await shioClient.executeAuction(prepared.txBytesB64, signed.signature);
+        via = auction.accepted ? 'shio_auction' : 'graphql_execute_after_shio_error';
+        if (auction.accepted) executed = await pollEffects(prepared.txDigest, maxDelay);
+        if (!executed) {
+          if (auction.accepted) via = 'graphql_execute_after_shio_window';
+          // Identical signed bytes (same digest): re-submitting them can never double-execute or equivocate.
+          executed = await rpc.executeTransaction(prepared.txBytesB64, [signed.signature], { allowLegacyJsonRpc: legacy });
+        }
+      } else {
+        executed = await rpc.executeTransaction(prepared.txBytesB64, [signed.signature], { allowLegacyJsonRpc: legacy });
+      }
+      if (!executed || executed.digest !== prepared.txDigest) return Object.freeze({ status: 'unknown', reason: 'EFFECTS_DIGEST_MISMATCH', ...base, via });
+      return outcomeFromEffects(executed, { ...base, via });
+    } catch {
+      return Object.freeze({ status: 'unknown', reason: 'EXECUTION_AMBIGUOUS', ...base });
+    }
+  }
+
+  /** Look the journaled pre-send digest up on chain (never re-sends). */
+  async function reconcilePending(_fingerprint, pending = null) {
+    const digest = pending?.txDigest;
+    if (typeof digest !== 'string' || !TX_DIGEST_RE.test(digest)) return Object.freeze({ status: 'unknown', reason: 'NO_PRESEND_DIGEST' });
+    const executed = await rpc.getTransactionEffects(digest);
+    if (!executed) return Object.freeze({ status: 'not_found', digest });
+    if (executed.digest !== digest) return Object.freeze({ status: 'unknown', reason: 'EFFECTS_DIGEST_MISMATCH', digest });
+    return outcomeFromEffects(executed, { digest, route: 'reconcile_lookup' });
+  }
+
+  function haltStatus() {
+    return checkHaltFiles(halts, probes);
+  }
+
+  function describe() {
+    const reasons = gates();
+    return Object.freeze({
+      schema: SUI_SIGNER_SEAM_SCHEMA,
+      liveSigner: true,
+      address,
+      broadcastCapable: reasons.length === 0,
+      gateFailures: Object.freeze([...reasons]),
+      route,
+      shio: shioClient ? shioClient.origin ?? 'configured' : null,
+      lockFile: basename(signerLock.file ?? ''),
+      allowedPackages: allowed.size,
+      broadcastsAttempted,
+    });
+  }
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    signerLock.release?.();
+  }
+
+  return Object.freeze({
+    schema: SUI_SIGNER_SEAM_SCHEMA,
+    liveSigner: true,
+    address,
+    get broadcastCapable() {
+      return gates().length === 0;
+    },
+    get broadcastsAttempted() {
+      return broadcastsAttempted;
+    },
+    get lastGateFailure() {
+      return lastGateFailure;
+    },
+    verifyTreasury,
+    prepare,
+    signAndExecute,
+    reconcilePending,
+    haltStatus,
+    describe,
+    toJSON: describe,
+    close,
+  });
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+// Submission seam
+// -----------------------------------------------------------------------------------------------------------------
 
 /**
  * Production-grade PTB submission seam wired directly to `SuiGasCoinPoolN16` and the durable
@@ -166,10 +938,9 @@ export function buildFrozenPtbExecutionRequest({
  *
  * Equivocation invariant:
  *   - Every submission leases a disjoint owned gas coin + locks owned/shared objects BEFORE signing.
- *   - Pre-send rejections (TREASURY_UNVERIFIED, HALT, STALE_CANDIDATE, LOCK_FAILED) release the
- *     lease unsettled (zero balance deduction, zero version bump).
- *   - Confirmed `success` / `failure` releases the lease settled with exact gas debit and bumped
- *     object versions (preventing stale version reuse).
+ *   - Pre-send rejections (TREASURY_UNVERIFIED, live prepare refusals, HALT, STALE_CANDIDATE, LOCK_FAILED) and a
+ *     live signer's definitive `rejected` outcome release the lease unsettled (zero debit, zero version bump).
+ *   - Confirmed `success` / `failure` releases the lease settled with exact gas debit and effects versions.
  *   - Ambiguous / thrown / unconfirmed outcomes KEEP `submission_pending` on disk AND keep the
  *     gas coin quarantined in the pool so it can NEVER be double-spent / equivocated before
  *     reconciliation!
@@ -195,15 +966,15 @@ export function createPtbSubmissionSeam({
   const seam = resolveSignerSeam({ signer, verifyTreasury });
   // `gasPool` may be a pool instance or a getter (the keeper loads real coin refs from chain lazily).
   const currentPool = () => (typeof gasPool === 'function' ? gasPool() : gasPool);
-  // Structured signers may expose a lookup even when not (yet) sign-ready (e.g. the disarmed Lane A stub).
+  // Structured signers may expose a lookup even when not (yet) sign-ready (e.g. the disarmed stub).
   const lookup = seam.reconcilePending
     ?? (signer && typeof signer === 'object' && typeof signer.reconcilePending === 'function'
-      ? (fingerprint) => signer.reconcilePending(fingerprint)
+      ? (fingerprint, pending) => signer.reconcilePending(fingerprint, pending)
       : null);
 
   /**
    * Reconcile an on-disk `submission_pending` lock so an ambiguous submission can never deadlock the keeper:
-   *   - signer lookup reports `success` / `failure` -> settle the lease from the tx effects, clear the lock;
+   *   - signer lookup (by the journaled pre-send digest) reports `success` / `failure` -> settle from the tx effects;
    *   - still unknown after `expiresAtMs + pendingReconcileGraceMs` -> quarantine the gas coin & owned objects
    *     (`needsResync`, so a late-landing tx can never be equivocated) and clear the lock;
    *   - otherwise keep the lock (fail closed). Never re-sends anything ("lookup first, never blindly resend").
@@ -234,12 +1005,13 @@ export function createPtbSubmissionSeam({
     let res = null;
     if (lookup) {
       try {
-        res = await lookup(pending.fingerprint);
+        res = await lookup(pending.fingerprint, Object.freeze({ ...pending }));
       } catch {
         res = null;
       }
     }
     const status = res && typeof res === 'object' ? res.status : null;
+    const digest = typeof pending.txDigest === 'string' ? pending.txDigest : null;
     if (status === 'success' || status === 'failure') {
       const spent = res.gasUsed ? suiGasMist(res.gasUsed) : 0n;
       if (status === 'failure' && spent > 0n) breaker.recordRevert(spent, now());
@@ -258,7 +1030,7 @@ export function createPtbSubmissionSeam({
       }
       unlink(pendingPath);
       onSettled?.({ outcome: res, spent, gasCoinId: pending.gasCoinId ?? null });
-      return Object.freeze({ action: 'CLEARED', reason: status === 'success' ? 'RECONCILED_CONFIRMED' : 'RECONCILED_REVERTED' });
+      return Object.freeze({ action: 'CLEARED', reason: status === 'success' ? 'RECONCILED_CONFIRMED' : 'RECONCILED_REVERTED', txDigest: digest });
     }
     if (nowMs > expiresAtMs + pendingReconcileGraceMs) {
       if (pool && pending.ptbId) {
@@ -269,9 +1041,9 @@ export function createPtbSubmissionSeam({
         }
       }
       unlink(pendingPath);
-      return Object.freeze({ action: 'CLEARED', reason: 'RECONCILED_EXPIRED_QUARANTINED' });
+      return Object.freeze({ action: 'CLEARED', reason: 'RECONCILED_EXPIRED_QUARANTINED', txDigest: digest });
     }
-    return Object.freeze({ action: 'KEEP', reason: lookup ? 'RECONCILIATION_WAITING' : 'RECONCILIATION_WAITING_FOR_EXPIRY' });
+    return Object.freeze({ action: 'KEEP', reason: lookup ? 'RECONCILIATION_WAITING' : 'RECONCILIATION_WAITING_FOR_EXPIRY', txDigest: digest });
   }
 
   async function submit({ row, bytes, gasPrice, head, headFetchedAtMs, report, ptbId }) {
@@ -328,6 +1100,9 @@ export function createPtbSubmissionSeam({
       expiresAtMs: Math.min(row.oracleMs, head.timestamp) + config.maxAgeMs,
       checkpointSeq: head.seq,
       gasCoinLease: lease,
+      epoch: head.epoch ?? null,
+      profitResult: row.ptb.profitResult ?? null,
+      minProfitUnits: row.ptb.minProfitUnits ?? null,
     });
 
     let treasuryVerified = false;
@@ -342,6 +1117,21 @@ export function createPtbSubmissionSeam({
       return 'TREASURY_UNVERIFIED';
     }
 
+    // Live signers build the exact TransactionData, its pre-send digest and dry-run it before anything is journaled.
+    let prepared = null;
+    if (seam.prepare) {
+      try {
+        prepared = await seam.prepare(request);
+      } catch {
+        prepared = null;
+      }
+      if (!prepared || prepared.ok !== true) {
+        releaseUnsettled();
+        report.lastSubmission = { status: 'not_sent', reason: prepared?.reason ?? 'LIVE_PREPARE_FAILED' };
+        return prepared?.reason ?? 'LIVE_PREPARE_FAILED';
+      }
+    }
+
     const latestHead = await getFreshHead(head, headFetchedAtMs);
     if (!snapshotFresh(row, latestHead) || epochMs(now()) > request.expiresAtMs) {
       releaseUnsettled();
@@ -354,15 +1144,22 @@ export function createPtbSubmissionSeam({
       return blocked;
     }
 
+    // Durable pre-send journal (fsync'd + atomically published BEFORE any broadcast), keyed by the pre-send digest.
     try {
       writeExclusive(
         pendingPath,
         redactUrl(stringify({
+          schema: SUI_PRESEND_JOURNAL_SCHEMA,
+          phase: prepared ? 'PRESEND_SIGNING' : 'EXTERNAL_HANDOFF',
           fingerprint: request.fingerprint,
+          txDigest: prepared?.txDigest ?? null,
           ptbId,
           gasCoinId: lease?.leasedGasCoinId ?? null,
+          gasCoinVersion: lease ? String(lease.leasedGasCoinVersion) : null,
+          gasCoinDigest: lease?.leasedGasCoinDigest ?? null,
           timestampMs: epochMs(now()),
           expiresAtMs: request.expiresAtMs,
+          epoch: request.epoch,
         })) + '\n',
       );
     } catch {
@@ -380,10 +1177,18 @@ export function createPtbSubmissionSeam({
 
     let outcome;
     try {
-      outcome = await seam.signAndExecute(request);
+      outcome = await seam.signAndExecute(request, prepared);
+      if (outcome?.status === 'rejected') {
+        // A live signer proved nothing was signed or broadcast: clear the journal, release the lease unsettled.
+        unlink(pendingPath);
+        releaseUnsettled();
+        report.lastSubmission = { status: 'not_sent', reason: outcome.reason ?? 'LIVE_SEND_REJECTED', txDigest: outcome.digest ?? null };
+        return outcome.reason ?? 'LIVE_SEND_REJECTED';
+      }
       if (!['success', 'failure'].includes(outcome?.status)) {
         // Ambiguous outcome: keep submission_pending lock AND quarantine leased gas coin!
         if (gasPool) report.gasPoolStatus = gasPool.poolStatus();
+        report.lastSubmission = { status: 'ambiguous', txDigest: prepared?.txDigest ?? null };
         return 'SUBMISSION_RECONCILIATION_REQUIRED';
       }
 
@@ -415,6 +1220,12 @@ export function createPtbSubmissionSeam({
       if (breakerFaultReason) return breakerFaultReason;
 
       report.submitted += 1;
+      report.lastSubmission = {
+        status: outcome.status,
+        txDigest: outcome.digest ?? prepared?.txDigest ?? null,
+        via: outcome.via ?? null,
+        gasMist: spent.toString(),
+      };
       unlink(pendingPath);
       onSettled?.({ outcome, spent, gasCoinId: lease?.leasedGasCoinId ?? null });
     } catch {
@@ -430,6 +1241,7 @@ export function createPtbSubmissionSeam({
     schema: SUI_SIGNER_SEAM_SCHEMA,
     ready: seam.ready,
     reason: seam.reason,
+    live: typeof seam.prepare === 'function',
     submit,
     reconcilePending,
   });

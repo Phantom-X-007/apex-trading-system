@@ -5,9 +5,10 @@ const U64_MAX = (1n << 64n) - 1n;
 const COMMAND_LIMIT = 1024;
 const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const SUI_TYPE = '0x2::sui::SUI';
-const LSTS = ['spring_sui', 'haedal', 'alphafi', 'volo'];
+// LST issuers: haSUI (haedal), afSUI (aftermath), vSUI (volo), sSUI (spring_sui), stSUI (alphafi).
+const LSTS = ['spring_sui', 'haedal', 'alphafi', 'volo', 'aftermath'];
 const DEXES = ['cetus', 'deepbook_v3', 'turbos', 'aftermath', 'bluefin', 'momentum'];
-const LENDERS = ['current', 'suilend', 'navi', 'fluid_sui', 'bucket_v2'];
+const LENDERS = ['current', 'suilend', 'navi', 'scallop', 'fluid_sui', 'bucket_v2'];
 const FLASH_CALL = /^(borrow|return)_flashloan_(base|quote)$/;
 
 function requireValue(condition, message) {

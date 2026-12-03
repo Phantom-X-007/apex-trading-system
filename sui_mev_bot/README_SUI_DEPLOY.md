@@ -1,47 +1,54 @@
-# Sui PTB MEV Keeper — Max-Speed GraphQL / gRPC-Ready Streaming & Fail-Closed PTB Signer Seam
+# Sui PTB MEV Keeper — GraphQL / gRPC-Ready Transport, Live Ed25519 Signer (Lane B, Disarmed by Default)
 
 Run from the repository root with Node 22 (zero external npm dependencies — Node 22 built-ins only). The keeper uses existing Move packages through a programmable transaction block (PTB) with no contract deployment or npm installation.
 
 ~~~shell
-node --test "sui_mev_bot/test/**/*.test.mjs"
+node --test "sui_mev_bot/test/unit/*.test.mjs"
 node sui_mev_bot/sui_keeper.mjs --once
 node sui_mev_bot/sui_keeper.mjs --poll-ms 250
 node sui_mev_bot/sui_keeper.mjs --stream --poll-ms 250
 ~~~
 
-## Disarmed Posture (Pure Lane A)
+## Posture (Lane B since Wave 58 PR-B6; live signer since PR-B7)
 
-- `SUI_MEV_LIVE_ARMED=0` is the default and is strictly enforced by the CLI **before any disk or network I/O**: any non-`"0"` value exits immediately with status code **`2`**.
-- `LIVE_BROADCAST_CAPABLE = false` and `LANE_B_PROMOTION_REQUIRED = true` in `sui_mev_bot/ptb_signer_seam.mjs`. No private keys, seed phrases, or live broadcast logic exist in `sui_mev_bot/`.
+- `SUI_MEV_LIVE_ARMED=0` (or unset) is the default: full scan + simulation + paper telemetry, zero key loads, zero signing, zero broadcast. `LIVE_BROADCAST_CAPABLE` (the static module posture in `ptb_signer_seam.mjs`) stays `false`.
+- The CLI runs `enforceLiveArmingPreflight` **before any disk or network I/O**. Any value other than `0` / `1` exits `2`. `1` exits `2` unless every static gate holds: exactly one key source (`APEX_SUI_PRIVATE_KEY` or `APEX_SUI_PRIVATE_KEY_FILE`), `SUI_MEV_OPERATOR` + a distinct `SUI_MEV_TREASURY`, HTTPS-only RPC / GraphQL URLs (no plaintext, not even loopback), a GraphQL execution endpoint (or `APEX_SUI_ALLOW_LEGACY_JSONRPC=1`), a valid Shio endpoint if set, a candidate source and a package allowlist.
+- Armed start-up then loads the key, requires its address to equal `SUI_MEV_OPERATOR`, and takes the exclusive signer lock `state/paper/.signer_lock_sui_<operator>.lock` (atomic hard link; a dead holder is reaped under `<lock>.reap`; released on stop, `SIGINT` / `SIGTERM`, process exit and any start-up failure).
+- A live signer is `broadcastCapable` only while armed + lock held + zero `state/paper/GLOBAL_HALT`, `state/paper/sui_mev_bot/HALT` and `<stateDir>/HALT` (fail-closed probes: any error other than `ENOENT` halts) + fresh SUI gas above the floor; every transaction must also pass an exact dry run of the bytes it signs.
 
-## Transport Architecture (`sui_rpc.mjs`)
+## Exact Sui crypto & BCS (`sui_ed25519_signer.mjs`, `sui_bcs_ptb.mjs`)
 
-Public Sui JSON-RPC is retired by Mysten/Sui Foundation. `createSuiStreamingTransport` replaces the legacy 8+ sequential HTTP JSON-RPC RTT waterfall with a zero-dependency hybrid transport:
+- Pure-JS RFC 7693 BLAKE2b (BigInt). Sui uses BLAKE2b-256, which is not truncated BLAKE2b-512.
+- Keys: Sui Bech32 `suiprivkey1...` (33-byte payload, Ed25519 flag `0x00`), 32-byte hex, or 32 / 33-byte base64. The seed lives only inside a `node:crypto` `KeyObject` closure; errors, JSON and `inspect` never show it.
+- Address `0x || blake2b256(0x00 || pubkey)`; signature `base64(0x00 || sig64 || pubkey32)` over `blake2b256([0,0,0] || TransactionData)`; pre-send digest `base58(blake2b256("TransactionData::" || TransactionData))`.
+- `TransactionData::V1` BCS (Pure / ImmOrOwned / Shared / Receiving inputs; MoveCall with generic TypeTags, TransferObjects, SplitCoins, MergeCoins, MakeMoveVec; GasData; `None` / `Epoch` expiration) with a strict decoder (no Publish / Upgrade, canonical ULEB128, no trailing bytes). Verified on 2026-12-03 against Sui mainnet GraphQL: `simulateTransaction` accepted the serializer's bytes and returned an `effects.digest` equal to the local pre-send digest, and `verifySignature(intentScope: TRANSACTION_DATA)` accepted the signer's signature.
 
-1. **Sui GraphQL Primary (`makeSuiGraphqlClient`):** Auto-detected on `/graphql` endpoints. Bundles checkpoint header, epoch, `referenceGasPrice`, and operator balance into **1 single HTTP RTT** (`fetchTickSnapshot`), and runs candidate simulations via GraphQL `simulateTransaction`.
-2. **gRPC-Ready Checkpoint Streaming (`streamFactory` / `--stream`):** Accepts an injectable `streamFactory` (for private Sui gRPC v2 `SubscribeCheckpoints` or subscription bridges) and consumes pushed checkpoint headers directly with **0 checkpoint RTTs** and strict monotonic sequence validation.
-3. **Private Fullnode JSON-RPC Fallback:** Automatically fails over to verified private JSON-RPC fullnodes while validating every endpoint via `validateArmedSuiRpcUrl` (HTTPS/GRPCS only, plaintext HTTP/GRPC allowed strictly on loopback, zero embedded URL credentials, full URL/token redaction).
-4. **RTT Waterfall Elimination (`<= 2` RTTs steady state, ~30–60 ms target):**
-   - Chain identifier verified and cached **once at startup** (0 hot-path RTTs).
-   - `ReferenceGasPriceCache` caches `referenceGasPrice` with epoch-aware TTL (`SUI_MEV_GAS_PRICE_TTL_MS=300000`) and non-blocking background refresh (0 hot-path stall).
-   - Candidate simulations (`sui_devInspectTransactionBlock` / GraphQL `simulateTransaction`) execute **concurrently** with bounded parallelism (`SUI_MEV_DEVINSPECT_CONCURRENCY=8`).
+## Live submission (`ptb_signer_seam.mjs`, `sui_rpc.mjs`)
 
-## DeepBook V3 Pre-Screening & Optional Rust N-API Hook (`deepbook_v3_prescreen.mjs`)
+lease a disjoint gas coin (`SuiGasCoinPoolN16`, real chain refs) → frozen request → PTB safety policy (every transfer goes to the treasury, the gas coin is never an argument, MoveCalls only into allowlisted packages, framework calls only from `FRAMEWORK_CALL_ALLOWLIST`) → `prepare`: TransactionData, pre-send digest, exact GraphQL `simulateTransaction(checksEnabled: true, doGasSelection: false)` (success, digest parity, gas within budget, profit ≥ floor) → freshness + HALT re-check → **durable pre-send journal** `submission_pending` (fsync'd temp file published by an exclusive hard link + directory fsync, keyed by the pre-send `txDigest`) → sign → broadcast → settle from effects.
 
-Before spending any simulation RTT, candidates carrying DeepBook V3 orderbook snapshots are pre-screened locally using exact `BigInt` Q64.64 book-walk math matching `rust/apex-core/src/multichain_amm.rs::mc_sui_deepbook_clob_quote`:
-- Enforces exact `lot_size` floor rounding and `min_size` abort rules (`DEEPBOOK_BELOW_MIN_SIZE`, `DEEPBOOK_LOT_SIZE_DUST_ABORT`, `DEEPBOOK_BOOK_EXHAUSTED`, `DEEPBOOK_INSUFFICIENT_OUTPUT`).
-- Exposes `registerDeepBookNativeKernel(addon)` (contract-verified against `MULTICHAIN_AMM_CONTRACT`) so PR #4A's compiled Rust N-API `mc_sui_deepbook_clob_quote` kernel plugs in cleanly with zero changes when loaded.
+- Broadcast: GraphQL `executeTransaction(transactionDataBcs, signatures)` (the live schema; the retired beta `executeTransactionBlock` does not exist) in a single attempt with no failover. JSON-RPC `sui_executeTransactionBlock` is used only with `APEX_SUI_ALLOW_LEGACY_JSONRPC=1`.
+- Shio (optional, `APEX_SUI_SHIO_ENDPOINT`, HTTPS only): the signed bytes go to `shio_executeAuction([txBytes, signature])`, the only call published in Shio's SDK. Shio auctions backruns and submits a SIP-19 soft bundle. The chain is polled for `APEX_SUI_SHIO_MAX_DELAY_MS`; if the transaction has not landed, the identical signed bytes (same digest, so neither double execution nor equivocation is possible) go to GraphQL directly. Searcher-side bidding (Shio feed + bid API) is not publicly documented and is not implemented. `SUI_MEV_SHIO_BID_BPS` remains a local bid calculator.
+- Ambiguous outcomes keep the journal and the leased coin quarantined. `reconcilePending()` looks up the journaled digest (`transactionEffects(digest)`) on every tick and after a restart, and never re-sends. Still unknown after `expiresAtMs + 120 s`, the coin and the owned objects are quarantined until re-read from chain.
+- Gas telemetry: `keeper_status.json` carries the exact MIST string `gas_balance_base_units` + `gasObservedAtMs` (alongside `nativeBalanceBase`) only while the reading is ≤ 30 s old, so an armed fleet supervisor sees `MISSING_TELEMETRY_FAIL_CLOSED`, never a false breach.
+- Scan simulations wrap the dev-inspect TransactionKind into gas-selected TransactionData, because mainnet GraphQL rejects bare kind bytes. Owned SUI gas coins come from `Address.objects(filter: { type: Coin<SUI> })`, because the live schema has no `Address.coins`.
 
-## N=16 Owned Gas-Coin Pool & Lane B Signer Seam (`gas_coin_pool_n16.mjs` & `ptb_signer_seam.mjs`)
+## Live candidate producer (`sui_live_candidate_producer.mjs`)
 
-- Every profitable PTB leases a disjoint owned SUI gas coin from `SuiGasCoinPoolN16`, enforcing owned-object FastPath equivocation protection and the mandatory `>= 1.00 SUI` (`1_000_000_000n` MIST) reserve floor.
-- `createPtbSubmissionSeam` packages the complete execution lifecycle (gas coin lease -> frozen execution request with SHA-256 PTB fingerprint & bound `gasPayment` -> `verifyTreasury` -> fast freshness + `HALT` re-check -> exclusive `submission_pending` lock -> signer execution -> atomic coin release & version bump, or equivocation-safe coin quarantine on ambiguous outcomes) behind a clean Lane B promotion seam so a `<50` LOC Lane B PR can wire a private Sui gRPC signer once owner deploys.
+`SUI_MEV_REGISTRY_FILE` (JSON `{ "schema": "apex.sui_mev_bot.route_registry.v1", "routes": [...] }`) declares atomic routes:
+
+- **LST arbitrage** (`kind: "lst"`): a DeepBook V3 flash borrow, a swap on Cetus / Turbos / Aftermath / Bluefin / Momentum / DeepBook, and an LST mint / redeem (haSUI `haedal`, afSUI `aftermath`, vSUI `volo`, sSUI `spring_sui`, stSUI `alphafi`).
+- **Liquidations** (`kind: "lending"`): Suilend / NAVI / Scallop / ... followed by 1–3 unwind swaps.
+
+Each route then repays the loan, enforces the minimum-profit floor on chain, and sweeps the profit to the treasury.
+
+Per tick, the referenced objects are read through `multiGetObjects`. Shared objects take their `initialSharedVersion` from chain and are cached; owned objects must belong to the operator. The producer checks declared types and that the flash pool is `pool::Pool<Base, Quote>`. Optional exact-BigInt gates compare on-chain fields (for example LST redemption rate vs a CLMM `sqrt_price²`, or obligation borrow value vs the unhealthy threshold). The producer emits one candidate per borrow size; the keeper simulates each, keeps net profit > gas + floor and, when armed, hands the winner to the live signer.
 
 ## Feed Format, HALT & Recovery
 
-- Feed format: JSON array of at most 100 `lst` or `lending` entries with `checkpoint`, `oracleMs`, `plan`, optional `valuation`, optional `deepbookPool`, and optional `ownedObjects` / `sharedObjects`.
+- Feed format (`SUI_MEV_CANDIDATES_FILE`, still supported next to the registry): JSON array of at most 100 `lst` or `lending` entries with `checkpoint`, `oracleMs`, `plan`, optional `valuation`, optional `deepbookPool`, and optional `ownedObjects` / `sharedObjects`.
 - Default state directory: `state/paper/sui_mev_bot/` (`keeper_status.json`, rotated `sui_events.jsonl`, `breaker_state.json`, `HALT`, `submission_pending`).
-- Create `HALT` inside the configured state directory to immediately block all simulations and handoffs:
+- Create `HALT` inside the configured state directory (or `state/paper/GLOBAL_HALT` for the whole fleet) to immediately block all simulations, signing and handoffs:
 
 ~~~powershell
 New-Item -ItemType Directory -Force state/paper/sui_mev_bot | Out-Null

@@ -1,3 +1,12 @@
+import { Buffer } from 'node:buffer';
+
+import {
+  encodeTransactionData,
+  fromBase64Strict,
+  normalizeSuiAddress,
+  sameTypeTag,
+} from './sui_bcs_ptb.mjs';
+
 export const MAINNET_CHAIN_IDENTIFIER = '35834a8a';
 export const DEFAULT_GRAPHQL_URL = 'https://graphql.mainnet.sui.io/graphql';
 // Wave 58: the public JSON-RPC fullnode answers `-32601` (method not found) for the JSON-RPC API. The default is the
@@ -15,6 +24,11 @@ const DEFAULT_GAS_PRICE_TTL_MS = 300_000;
 const DEFAULT_GAS_PRICE_REFRESH_LEAD_MS = 30_000;
 const DEFAULT_FAST_POLL_MS = 250;
 const U64_MAX = (1n << 64n) - 1n;
+/** Gas budget placed in the TransactionData that wraps a dev-inspect TransactionKind for GraphQL simulation. */
+export const DEFAULT_SIMULATION_GAS_BUDGET_MIST = 50_000_000n;
+/** GraphQL `multiGetObjects` keys per request (service limit is 200; contents JSON keeps pages small). */
+export const MAX_OBJECTS_PER_QUERY = 50;
+const TX_DIGEST_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 const METHODS = [
   'sui_getChainIdentifier', 'sui_getLatestCheckpointSequenceNumber', 'sui_getCheckpoint',
@@ -434,9 +448,11 @@ const GQL_SIMULATE_TX_QUERY = `query ApexSimulateTransaction($transaction: JSON!
   }
 }`;
 
-const GQL_COINS_QUERY = `query ApexCoins($owner: SuiAddress!, $coinType: String!, $first: Int!, $after: String) {
+// Wave 58 PR-B7: the live schema has no `Address.coins`; owned SUI coins are `Address.objects` filtered by the
+// `0x2::coin::Coin<T>` type, and a coin's balance is the u64 after its 32-byte UID in the object's BCS contents.
+const GQL_COINS_QUERY = `query ApexCoins($owner: SuiAddress!, $coinStructType: String!, $first: Int!, $after: String) {
   address(address: $owner) {
-    coins(type: $coinType, first: $first, after: $after) {
+    objects(first: $first, after: $after, filter: { type: $coinStructType }) {
       pageInfo {
         hasNextPage
         endCursor
@@ -445,7 +461,113 @@ const GQL_COINS_QUERY = `query ApexCoins($owner: SuiAddress!, $coinType: String!
         address
         version
         digest
-        coinBalance
+        contents {
+          type {
+            repr
+          }
+          bcs
+        }
+      }
+    }
+  }
+}`;
+
+// Transaction effects selection shared by execution, exact simulation and digest lookups (live schema, Wave 58 B7).
+const GQL_EFFECTS_FIELDS = `
+    digest
+    status
+    executionError {
+      message
+    }
+    checkpoint {
+      sequenceNumber
+    }
+    gasEffects {
+      gasObject {
+        address
+        version
+        digest
+      }
+      gasSummary {
+        computationCost
+        storageCost
+        storageRebate
+        nonRefundableStorageFee
+      }
+    }
+    objectChanges(first: 50) {
+      pageInfo {
+        hasNextPage
+      }
+      nodes {
+        address
+        idCreated
+        idDeleted
+        outputState {
+          version
+          digest
+        }
+      }
+    }`;
+
+// Live mutation: executeTransaction(transactionDataBcs: Base64!, signatures: [Base64!]!): ExecutionResult! (the retired
+// beta schema's executeTransactionBlock(txBytes, signatures) no longer exists on graphql.mainnet.sui.io).
+const GQL_EXECUTE_TX_MUTATION = `mutation ApexExecuteTransaction($transactionDataBcs: Base64!, $signatures: [Base64!]!) {
+  executeTransaction(transactionDataBcs: $transactionDataBcs, signatures: $signatures) {
+    effects {${GQL_EFFECTS_FIELDS}
+    }
+  }
+}`;
+
+// Exact pre-sign dry run of the very bytes that will be signed: checks on, no server-side gas selection (any
+// rewrite of the gas data would change the digest).
+const GQL_SIMULATE_EXACT_QUERY = `query ApexSimulateExactTransaction($transaction: JSON!) {
+  simulateTransaction(transaction: $transaction, checksEnabled: true, doGasSelection: false) {
+    effects {${GQL_EFFECTS_FIELDS}
+    }
+    outputs {
+      returnValues {
+        argument {
+          __typename
+        }
+        value {
+          type {
+            repr
+          }
+          bcs
+        }
+      }
+    }
+  }
+}`;
+
+const GQL_TX_EFFECTS_QUERY = `query ApexTransactionEffects($digest: String!) {
+  transactionEffects(digest: $digest) {${GQL_EFFECTS_FIELDS}
+  }
+}`;
+
+const GQL_MULTI_GET_OBJECTS_QUERY = `query ApexMultiGetObjects($keys: [ObjectKey!]!) {
+  multiGetObjects(keys: $keys) {
+    address
+    version
+    digest
+    owner {
+      __typename
+      ... on Shared {
+        initialSharedVersion
+      }
+      ... on AddressOwner {
+        address {
+          address
+        }
+      }
+    }
+    asMoveObject {
+      contents {
+        type {
+          repr
+        }
+        json
       }
     }
   }
@@ -460,10 +582,40 @@ export function graphqlSimulationTransactionArg(txBytesB64) {
 }
 
 /**
- * Normalize a GraphQL `coins` connection (or a JSON-RPC `suix_getCoins` page) into the JSON-RPC page shape
- * `{ data: [{ coinObjectId, version, digest, balance }], nextCursor, hasNextPage }`. Fails closed on any malformed ref.
+ * Wrap dev-inspect `TransactionKind` bytes into `TransactionData` (empty gas payment, sender-owned gas, `budget`) so
+ * GraphQL `simulateTransaction(..., doGasSelection: true)` can select gas itself. Mainnet rejects bare kind bytes
+ * ("field: bcs ... remaining input").
  */
-export function normalizeCoinsPage(page) {
+export function wrapKindForGraphqlSimulation(kindBytesB64, sender, gasPrice, budget = DEFAULT_SIMULATION_GAS_BUDGET_MIST) {
+  const bytes = encodeTransactionData({
+    kindBytes: fromBase64Strict(kindBytesB64, 'transaction kind bytes'),
+    sender: normalizeSuiAddress(sender),
+    gasData: { payment: [], owner: normalizeSuiAddress(sender), price: parseExactUint(gasPrice, 'gas price', 1n), budget },
+    expiration: null,
+  });
+  return bytes.toString('base64');
+}
+
+function coinBalanceFromContents(contents, coinObjectId, coinType) {
+  const repr = contents?.type?.repr;
+  if (typeof repr !== 'string' || !sameTypeTag(repr, `0x2::coin::Coin<${coinType}>`)) throw error('Unexpected Sui coin type');
+  if (typeof contents.bcs === 'string') {
+    const raw = Buffer.from(contents.bcs, 'base64');
+    // Coin<T> = { id: UID (32 bytes), balance: Balance<T> { value: u64 } }
+    if (raw.length !== 40 || `0x${raw.subarray(0, 32).toString('hex')}` !== normalizeSuiAddress(coinObjectId)) {
+      throw error('Invalid Sui coin contents');
+    }
+    return raw.readBigUInt64LE(32).toString();
+  }
+  return parseExactUint(contents?.json?.balance, 'coin balance', 0n).toString();
+}
+
+/**
+ * Normalize a GraphQL `objects` / legacy `coins` connection (or a JSON-RPC `suix_getCoins` page) into the JSON-RPC page
+ * shape `{ data: [{ coinObjectId, version, digest, balance }], nextCursor, hasNextPage }`. Fails closed on any malformed
+ * ref, a non-`Coin<coinType>` object, or a coin whose BCS contents do not match its id.
+ */
+export function normalizeCoinsPage(page, { coinType = SUI_COIN_TYPE } = {}) {
   if (!page || typeof page !== 'object') throw error('Invalid Sui coins payload');
   const rows = Array.isArray(page.nodes) ? page.nodes : Array.isArray(page.data) ? page.data : null;
   if (!rows) throw error('Invalid Sui coins payload');
@@ -473,12 +625,145 @@ export function normalizeCoinsPage(page) {
     const version = parseExactUint(row.version, 'coin version', 1n).toString();
     const digest = typeof row.digest === 'string' && row.digest.length > 0 ? row.digest : null;
     if (!digest) throw error('Invalid Sui coin digest');
-    const balance = parseExactUint(row.balance ?? row.coinBalance, 'coin balance', 0n).toString();
+    const rawBalance = row.balance ?? row.coinBalance;
+    const balance = rawBalance !== undefined && rawBalance !== null
+      ? parseExactUint(rawBalance, 'coin balance', 0n).toString()
+      : coinBalanceFromContents(row.contents, coinObjectId, coinType);
     return { coinObjectId: coinObjectId.toLowerCase(), version, digest, balance };
   });
   const hasNextPage = page.pageInfo ? page.pageInfo.hasNextPage === true : page.hasNextPage === true;
   const nextCursor = page.pageInfo ? (page.pageInfo.endCursor ?? null) : (page.nextCursor ?? null);
   return { data, nextCursor: hasNextPage ? nextCursor : null, hasNextPage };
+}
+
+function gasSummaryStrings(summary) {
+  if (!summary || typeof summary !== 'object') return null;
+  return {
+    computationCost: parseExactUint(summary.computationCost ?? 0, 'computation cost', 0n).toString(),
+    storageCost: parseExactUint(summary.storageCost ?? 0, 'storage cost', 0n).toString(),
+    storageRebate: parseExactUint(summary.storageRebate ?? 0, 'storage rebate', 0n).toString(),
+    nonRefundableStorageFee: parseExactUint(summary.nonRefundableStorageFee ?? 0, 'non-refundable storage fee', 0n).toString(),
+  };
+}
+
+function objectRefOrNull(objectId, version, digest) {
+  if (typeof objectId !== 'string' || !/^0x[0-9a-fA-F]{1,64}$/.test(objectId)) return null;
+  if (typeof digest !== 'string' || !TX_DIGEST_RE.test(digest)) return null;
+  return { objectId: normalizeSuiAddress(objectId), version: parseExactUint(version, 'object version', 1n).toString(), digest };
+}
+
+/**
+ * Normalize GraphQL `TransactionEffects` (execution, exact simulation or digest lookup) into the shape the signer seam
+ * and `SuiGasCoinPoolN16.releasePtb` consume: `{ digest, status, error, gasUsed, checkpoint, effects: { gasObject,
+ * mutated } }`. Object versions come only from the effects (never `old + 1`).
+ */
+export function normalizeGraphqlEffects(raw) {
+  if (!raw || typeof raw !== 'object') throw error('Invalid Sui transaction effects');
+  const digest = typeof raw.digest === 'string' && TX_DIGEST_RE.test(raw.digest) ? raw.digest : null;
+  if (!digest) throw error('Invalid Sui transaction digest in effects');
+  const rawStatus = typeof raw.status === 'string' ? raw.status.toUpperCase() : null;
+  if (rawStatus !== 'SUCCESS' && rawStatus !== 'FAILURE') throw error('Invalid Sui execution status');
+  const gas = raw.gasEffects?.gasObject;
+  const gasObject = gas ? objectRefOrNull(gas.address, gas.version, gas.digest) : null;
+  const mutated = [];
+  for (const node of Array.isArray(raw.objectChanges?.nodes) ? raw.objectChanges.nodes : []) {
+    if (!node?.outputState || node.idDeleted === true) continue;
+    const ref = objectRefOrNull(node.address, node.outputState.version, node.outputState.digest);
+    if (ref) mutated.push({ reference: ref });
+  }
+  return Object.freeze({
+    digest,
+    status: rawStatus === 'SUCCESS' ? 'success' : 'failure',
+    error: raw.executionError ? redactUrl(String(raw.executionError.message ?? 'EXECUTION_ERROR')).slice(0, 240) : null,
+    gasUsed: gasSummaryStrings(raw.gasEffects?.gasSummary),
+    checkpoint: raw.checkpoint?.sequenceNumber !== undefined && raw.checkpoint?.sequenceNumber !== null
+      ? parseExactUint(raw.checkpoint.sequenceNumber, 'checkpoint sequence', 0n).toString()
+      : null,
+    objectChangesTruncated: raw.objectChanges?.pageInfo?.hasNextPage === true,
+    effects: Object.freeze({ gasObject: gasObject ? { reference: gasObject } : null, mutated }),
+  });
+}
+
+/** Normalize JSON-RPC (`sui_executeTransactionBlock` / `sui_getTransactionBlock` / dry run) effects into the same shape. */
+export function normalizeJsonRpcEffects(raw, digestHint = null) {
+  const effects = raw?.effects ?? raw;
+  if (!effects || typeof effects !== 'object') throw error('Invalid Sui transaction effects');
+  const digest = [raw?.digest, effects.transactionDigest, digestHint].find((d) => typeof d === 'string' && TX_DIGEST_RE.test(d)) ?? null;
+  if (!digest) throw error('Invalid Sui transaction digest in effects');
+  const statusRaw = typeof effects.status?.status === 'string' ? effects.status.status.toLowerCase() : null;
+  if (statusRaw !== 'success' && statusRaw !== 'failure') throw error('Invalid Sui execution status');
+  const ref = (row) => objectRefOrNull(row?.reference?.objectId, row?.reference?.version, row?.reference?.digest);
+  const gasObject = ref(effects.gasObject);
+  const mutated = [...(effects.mutated ?? []), ...(effects.created ?? []), ...(effects.unwrapped ?? [])]
+    .map(ref).filter(Boolean).map((reference) => ({ reference }));
+  return Object.freeze({
+    digest,
+    status: statusRaw,
+    error: statusRaw === 'failure' ? redactUrl(String(effects.status?.error ?? 'EXECUTION_ERROR')).slice(0, 240) : null,
+    gasUsed: gasSummaryStrings(effects.gasUsed),
+    checkpoint: raw?.checkpoint !== undefined && raw?.checkpoint !== null ? parseExactUint(raw.checkpoint, 'checkpoint sequence', 0n).toString() : null,
+    objectChangesTruncated: false,
+    effects: Object.freeze({ gasObject: gasObject ? { reference: gasObject } : null, mutated }),
+  });
+}
+
+/**
+ * Normalize a GraphQL `multiGetObjects` row: `{ objectId, version, digest, owner: { kind, initialSharedVersion?,
+ * address? }, type, json }` (null when the object does not exist / was pruned).
+ */
+export function normalizeGraphqlObject(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'object') throw error('Invalid Sui object payload');
+  const objectId = normalizeSuiAddress(String(raw.address ?? ''));
+  const version = parseExactUint(raw.version, 'object version', 1n).toString();
+  const digest = typeof raw.digest === 'string' && TX_DIGEST_RE.test(raw.digest) ? raw.digest : null;
+  if (!digest) throw error('Invalid Sui object digest');
+  const ownerKind = typeof raw.owner?.__typename === 'string' ? raw.owner.__typename : 'Unknown';
+  const owner = { kind: ownerKind };
+  if (ownerKind === 'Shared') owner.initialSharedVersion = parseExactUint(raw.owner.initialSharedVersion, 'initial shared version', 1n).toString();
+  if (ownerKind === 'AddressOwner') owner.address = normalizeSuiAddress(String(raw.owner.address?.address ?? ''));
+  const contents = raw.asMoveObject?.contents ?? null;
+  return Object.freeze({
+    objectId,
+    version,
+    digest,
+    owner: Object.freeze(owner),
+    type: typeof contents?.type?.repr === 'string' ? contents.type.repr : null,
+    json: contents?.json ?? null,
+  });
+}
+
+function normalizeJsonRpcObject(row) {
+  const data = row?.data;
+  if (!data) return null;
+  const owner = data.owner;
+  let normalizedOwner = { kind: 'Unknown' };
+  if (owner && typeof owner === 'object' && owner.Shared) {
+    normalizedOwner = { kind: 'Shared', initialSharedVersion: parseExactUint(owner.Shared.initial_shared_version, 'initial shared version', 1n).toString() };
+  } else if (owner && typeof owner === 'object' && typeof owner.AddressOwner === 'string') {
+    normalizedOwner = { kind: 'AddressOwner', address: normalizeSuiAddress(owner.AddressOwner) };
+  } else if (owner === 'Immutable') {
+    normalizedOwner = { kind: 'Immutable' };
+  }
+  if (typeof data.digest !== 'string' || !TX_DIGEST_RE.test(data.digest)) throw error('Invalid Sui object digest');
+  return Object.freeze({
+    objectId: normalizeSuiAddress(String(data.objectId ?? '')),
+    version: parseExactUint(data.version, 'object version', 1n).toString(),
+    digest: data.digest,
+    owner: Object.freeze(normalizedOwner),
+    type: typeof data.type === 'string' ? data.type : null,
+    json: data.content?.fields ?? null,
+  });
+}
+
+function validateObjectIds(ids) {
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > MAX_OBJECTS_PER_QUERY) throw error('Invalid Sui object id list');
+  return ids.map((id) => normalizeSuiAddress(String(id)));
+}
+
+function validateTxDigest(digest) {
+  if (typeof digest !== 'string' || !TX_DIGEST_RE.test(digest)) throw error('Invalid Sui transaction digest');
+  return digest;
 }
 
 function normalizeCheckpointNode(node) {
@@ -583,19 +868,23 @@ export function makeSuiGraphqlClient(url, {
   chainIdentifier = MAINNET_CHAIN_IDENTIFIER,
   timeoutMs = 4000,
   allowLoopbackHttp = true,
+  simulationGasBudgetMist = DEFAULT_SIMULATION_GAS_BUDGET_MIST,
+  executeTimeoutMs = 15_000,
 } = {}) {
   const { url: endpoint } = parseEndpoint(url, { allowLoopbackHttp });
   if (!/^[a-f0-9]{8}$/.test(chainIdentifier) || !Number.isInteger(timeoutMs) ||
-      timeoutMs < 1 || timeoutMs > 60_000 || typeof fetchImpl !== 'function') {
+      timeoutMs < 1 || timeoutMs > 60_000 || typeof fetchImpl !== 'function' ||
+      !Number.isInteger(executeTimeoutMs) || executeTimeoutMs < 1 || executeTimeoutMs > 120_000) {
     throw error('Invalid Sui GraphQL options');
   }
+  const simulationBudget = parseExactUint(simulationGasBudgetMist, 'simulation gas budget', 1n, 50_000_000_000n);
   const origin = endpoint.origin;
   const headers = { 'content-type': 'application/json', accept: 'application/json' };
   let requests = 0;
   let errors = 0;
   let verified;
 
-  async function gql(query, variables = undefined, label = 'query') {
+  async function gql(query, variables = undefined, label = 'query', requestTimeoutMs = timeoutMs) {
     requests += 1;
     try {
       const payload = variables ? { query, variables } : { query };
@@ -603,7 +892,7 @@ export function makeSuiGraphqlClient(url, {
         method: 'POST',
         headers,
         redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(requestTimeoutMs),
         body: JSON.stringify(payload),
       });
       if (!response?.ok) throw error('HTTP failure');
@@ -664,6 +953,49 @@ export function makeSuiGraphqlClient(url, {
     return normalizeGraphqlSimulation(data.simulateTransaction);
   }
 
+  /** Dev-inspect semantics (TransactionKind bytes): wrapped into gas-selected TransactionData for GraphQL. */
+  async function simulateKind(sender, kindBytesB64, gasPrice) {
+    return simulateTransaction(sender, wrapKindForGraphqlSimulation(kindBytesB64, sender, gasPrice, simulationBudget), gasPrice);
+  }
+
+  /** Exact dry run of signed-to-be TransactionData bytes (no gas selection); returns `{ ...simulation, executed }`. */
+  async function simulateTransactionData(txBytesB64) {
+    await verify();
+    const data = await gql(GQL_SIMULATE_EXACT_QUERY, { transaction: graphqlSimulationTransactionArg(txBytesB64) }, 'simulateExact');
+    const sim = data.simulateTransaction;
+    return Object.freeze({ ...normalizeGraphqlSimulation(sim), executed: normalizeGraphqlEffects(sim?.effects) });
+  }
+
+  /** Submit signed TransactionData (single attempt). Throws on any transport/GraphQL error (caller reconciles). */
+  async function executeTransaction(txBytesB64, signatures) {
+    await verify();
+    fromBase64Strict(txBytesB64, 'transaction bytes');
+    if (!Array.isArray(signatures) || signatures.length === 0 || signatures.length > 2) throw error('Invalid signature list');
+    signatures.forEach((sig) => fromBase64Strict(sig, 'signature'));
+    const data = await gql(
+      GQL_EXECUTE_TX_MUTATION,
+      { transactionDataBcs: txBytesB64, signatures },
+      'executeTransaction',
+      executeTimeoutMs,
+    );
+    return normalizeGraphqlEffects(data.executeTransaction?.effects);
+  }
+
+  /** On-chain effects for a digest, or null when the chain has no record of it (never executed or pruned). */
+  async function getTransactionEffects(digest) {
+    await verify();
+    const data = await gql(GQL_TX_EFFECTS_QUERY, { digest: validateTxDigest(digest) }, 'transactionEffects');
+    return data.transactionEffects ? normalizeGraphqlEffects(data.transactionEffects) : null;
+  }
+
+  async function multiGetObjects(ids) {
+    await verify();
+    const keys = validateObjectIds(ids).map((address) => ({ address }));
+    const data = await gql(GQL_MULTI_GET_OBJECTS_QUERY, { keys }, 'multiGetObjects');
+    if (!Array.isArray(data.multiGetObjects) || data.multiGetObjects.length !== keys.length) throw error('Invalid multiGetObjects reply');
+    return data.multiGetObjects.map(normalizeGraphqlObject);
+  }
+
   async function dispatch(method, params) {
     const chain = await verify();
     switch (method) {
@@ -688,13 +1020,17 @@ export function makeSuiGraphqlClient(url, {
         return normalizeBalanceNode(data.address?.balance, coinType);
       }
       case 'sui_devInspectTransactionBlock':
-        return simulateTransaction(params[0], params[1], params[2]);
+        return simulateKind(params[0], params[1], params[2]);
       case 'suix_getCoins': {
         const [owner, coinType = SUI_COIN_TYPE, cursor = null, limit = 50] = params;
         const first = Number(parseExactUint(limit ?? 50, 'coins page size', 1n, 50n));
-        const data = await gql(GQL_COINS_QUERY, { owner, coinType, first, after: cursor ?? null }, 'coins');
+        const data = await gql(
+          GQL_COINS_QUERY,
+          { owner, coinStructType: `0x2::coin::Coin<${coinType}>`, first, after: cursor ?? null },
+          'coins',
+        );
         if (!data.address) return { data: [], nextCursor: null, hasNextPage: false };
-        return normalizeCoinsPage(data.address.coins);
+        return normalizeCoinsPage(data.address.objects ?? data.address.coins, { coinType });
       }
       default:
         throw error(`Sui GraphQL method ${method} unsupported at ${origin}`);
@@ -707,6 +1043,11 @@ export function makeSuiGraphqlClient(url, {
     getLatestCheckpointHeader,
     fetchTickSnapshot,
     simulateTransaction,
+    simulateKind,
+    simulateTransactionData,
+    executeTransaction,
+    getTransactionEffects,
+    multiGetObjects,
     stats: () => Object.freeze({ requests, errors, transportKind: 'graphql', origin }),
   });
 }
@@ -720,13 +1061,18 @@ export function makeSuiRpc(url, {
   chainIdentifier = MAINNET_CHAIN_IDENTIFIER,
   timeoutMs = 4000,
   allowLoopbackHttp = true,
+  simulationGasBudgetMist = DEFAULT_SIMULATION_GAS_BUDGET_MIST,
+  executeTimeoutMs = 15_000,
 } = {}) {
   const { url: endpoint, verdict } = parseEndpoint(url, { allowLoopbackHttp });
   if (verdict.protocolKind === 'graphql') {
-    return makeSuiGraphqlClient(url, { fetch: fetchImpl, chainIdentifier, timeoutMs, allowLoopbackHttp });
+    return makeSuiGraphqlClient(url, {
+      fetch: fetchImpl, chainIdentifier, timeoutMs, allowLoopbackHttp, simulationGasBudgetMist, executeTimeoutMs,
+    });
   }
   if (!/^[a-f0-9]{8}$/.test(chainIdentifier) || !Number.isInteger(timeoutMs) ||
-      timeoutMs < 1 || timeoutMs > 60_000 || typeof fetchImpl !== 'function') {
+      timeoutMs < 1 || timeoutMs > 60_000 || typeof fetchImpl !== 'function' ||
+      !Number.isInteger(executeTimeoutMs) || executeTimeoutMs < 1 || executeTimeoutMs > 120_000) {
     throw error('Invalid Sui RPC options');
   }
   const origin = endpoint.origin;
@@ -736,23 +1082,75 @@ export function makeSuiRpc(url, {
   let errors = 0;
   let verified;
 
-  async function send(method, params) {
+  async function sendRaw(method, params, requestTimeoutMs = timeoutMs) {
     const id = ++requestId;
     requests += 1;
     try {
       const response = await fetchImpl(endpoint.href, {
-        method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+        method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(requestTimeoutMs),
         body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
       });
       if (!response.ok) throw error('HTTP failure');
       const reply = await response.json();
-      if (reply?.jsonrpc !== '2.0' || reply.id !== id || Object.hasOwn(reply, 'error') ||
-          !Object.hasOwn(reply, 'result') || reply.result == null) throw error('Invalid RPC reply');
-      return reply.result;
+      if (reply?.jsonrpc !== '2.0' || reply.id !== id) throw error('Invalid RPC reply');
+      return reply;
     } catch {
       errors += 1;
       throw error('Sui RPC ' + method + ' failed at ' + origin);
     }
+  }
+
+  async function send(method, params, requestTimeoutMs = timeoutMs) {
+    const reply = await sendRaw(method, params, requestTimeoutMs);
+    if (Object.hasOwn(reply, 'error') || !Object.hasOwn(reply, 'result') || reply.result == null) {
+      errors += 1;
+      throw error('Sui RPC ' + method + ' failed at ' + origin);
+    }
+    return reply.result;
+  }
+
+  async function simulateTransactionData(txBytesB64) {
+    await verify();
+    fromBase64Strict(txBytesB64, 'transaction bytes');
+    const result = await send('sui_dryRunTransactionBlock', [txBytesB64]);
+    const executed = normalizeJsonRpcEffects(result);
+    return Object.freeze({
+      effects: { status: { status: executed.status }, gasUsed: executed.gasUsed },
+      results: [],
+      ...(executed.error ? { error: executed.error } : {}),
+      executed,
+    });
+  }
+
+  async function executeTransaction(txBytesB64, signatures) {
+    await verify();
+    fromBase64Strict(txBytesB64, 'transaction bytes');
+    if (!Array.isArray(signatures) || signatures.length === 0 || signatures.length > 2) throw error('Invalid signature list');
+    signatures.forEach((sig) => fromBase64Strict(sig, 'signature'));
+    const result = await send(
+      'sui_executeTransactionBlock',
+      [txBytesB64, signatures, { showEffects: true }, 'WaitForEffectsCert'],
+      executeTimeoutMs,
+    );
+    return normalizeJsonRpcEffects(result);
+  }
+
+  async function getTransactionEffects(digest) {
+    await verify();
+    const reply = await sendRaw('sui_getTransactionBlock', [validateTxDigest(digest), { showEffects: true }]);
+    if (Object.hasOwn(reply, 'error')) {
+      if (/could not find|not found|does not exist/i.test(String(reply.error?.message ?? ''))) return null;
+      errors += 1;
+      throw error('Sui RPC sui_getTransactionBlock failed at ' + origin);
+    }
+    return reply.result ? normalizeJsonRpcEffects(reply.result, digest) : null;
+  }
+
+  async function multiGetObjects(ids) {
+    await verify();
+    const rows = await send('sui_multiGetObjects', [validateObjectIds(ids), { showOwner: true, showType: true, showContent: true }]);
+    if (!Array.isArray(rows) || rows.length !== ids.length) throw error('Invalid sui_multiGetObjects reply');
+    return rows.map(normalizeJsonRpcObject);
   }
 
   function verify() {
@@ -775,6 +1173,10 @@ export function makeSuiRpc(url, {
   }, {
     transportKind: 'json-rpc',
     origin,
+    simulateTransactionData,
+    executeTransaction,
+    getTransactionEffects,
+    multiGetObjects,
     stats: () => Object.freeze({ requests, errors, transportKind: 'json-rpc', origin }),
   });
 }
@@ -854,6 +1256,8 @@ export function createSuiStreamingTransport({
   fastPollMs = DEFAULT_FAST_POLL_MS,
   gasPriceTtlMs = DEFAULT_GAS_PRICE_TTL_MS,
   gasPriceRefreshLeadMs = DEFAULT_GAS_PRICE_REFRESH_LEAD_MS,
+  simulationGasBudgetMist = DEFAULT_SIMULATION_GAS_BUDGET_MIST,
+  executeTimeoutMs = 15_000,
   now = Date.now,
 } = {}) {
   if (!/^[a-f0-9]{8}$/.test(chainIdentifier)) throw error('Invalid Sui chain identifier');
@@ -871,7 +1275,9 @@ export function createSuiStreamingTransport({
   const gqlEntries = [];
   const rpcEntries = [];
   for (const u of combinedUrls) {
-    const client = makeSuiRpc(u, { fetch: fetchImpl, chainIdentifier, timeoutMs, allowLoopbackHttp });
+    const client = makeSuiRpc(u, {
+      fetch: fetchImpl, chainIdentifier, timeoutMs, allowLoopbackHttp, simulationGasBudgetMist, executeTimeoutMs,
+    });
     if (client.transportKind === 'graphql') gqlEntries.push(client);
     else rpcEntries.push(client);
   }
@@ -1076,13 +1482,42 @@ export function createSuiStreamingTransport({
     });
   }
 
+  /** Dev-inspect a TransactionKind (GraphQL endpoints wrap it into gas-selected TransactionData). */
   async function simulateTransaction(sender, txBytesB64, gasPrice) {
     return callWithFailover('simulateTransaction', (ep) => {
-      if (typeof ep.simulateTransaction === 'function') {
-        return ep.simulateTransaction(sender, txBytesB64, gasPrice);
+      if (typeof ep.simulateKind === 'function') {
+        return ep.simulateKind(sender, txBytesB64, gasPrice);
       }
       return ep.sui_devInspectTransactionBlock(sender, txBytesB64, gasPrice);
     });
+  }
+
+  /** Exact dry run of full TransactionData bytes (read-only: fails over across verified endpoints). */
+  async function simulateTransactionData(txBytesB64) {
+    return callWithFailover('simulateTransactionData', (ep) => ep.simulateTransactionData(txBytesB64));
+  }
+
+  /** On-chain effects by digest, or null if the chain has no record (read-only: fails over). */
+  async function getTransactionEffects(digest) {
+    return callWithFailover('getTransactionEffects', (ep) => ep.getTransactionEffects(digest));
+  }
+
+  async function multiGetObjects(ids) {
+    return callWithFailover('multiGetObjects', (ep) => ep.multiGetObjects(ids));
+  }
+
+  /**
+   * Submit signed TransactionData exactly once, never failing over (an ambiguous error is reconciled by digest lookup,
+   * never re-sent). GraphQL `executeTransaction` is the primary path; a JSON-RPC fullnode is used only with
+   * `allowLegacyJsonRpc` (APEX_SUI_ALLOW_LEGACY_JSONRPC=1) and no verified GraphQL endpoint.
+   */
+  async function executeTransaction(txBytesB64, signatures, { allowLegacyJsonRpc = false } = {}) {
+    const active = await ready();
+    const gqlActive = active.filter((ep) => ep.transportKind === 'graphql');
+    const target = (preferred && preferred.transportKind === 'graphql' && gqlActive.includes(preferred) ? preferred : gqlActive[0])
+      ?? (allowLegacyJsonRpc === true ? active.find((ep) => ep.transportKind === 'json-rpc') : undefined);
+    if (!target) throw error('No Sui execution endpoint (GraphQL required unless APEX_SUI_ALLOW_LEGACY_JSONRPC=1)');
+    return target.executeTransaction(txBytesB64, signatures);
   }
 
   async function simulateBatch(requests, { concurrency = 8 } = {}) {
@@ -1223,6 +1658,10 @@ export function createSuiStreamingTransport({
       fetchTickSnapshot,
       getLatestCheckpointHeader,
       simulateTransaction,
+      simulateTransactionData,
+      executeTransaction,
+      getTransactionEffects,
+      multiGetObjects,
       simulateBatch,
       pushCheckpoint,
       getLatestPushedCheckpoint,
