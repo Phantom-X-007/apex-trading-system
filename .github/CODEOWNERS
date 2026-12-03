@@ -56,9 +56,11 @@
 /tests/test_lane_guard.py                       @Phantom-X-007
 /tests/test_live_reachability.py                @Phantom-X-007
 /tests/test_runner_names.py                     @Phantom-X-007
-# Wave 58 Stage 1 live-signing bot folders (keypair/EOA/V3/Jito signers) & the armed fleet supervisor;
-# hypercore_evm_arb/ and pga_gas_optimizer/ stay Lane A (read-only scanner / fee advisory, non-signing)
+# Wave 58 Stage 1 live-signing bot folders (keypair/EOA/V3/Jito signers), the armed fleet supervisor and the
+# deploy/ modules those processes import; hypercore_evm_arb/ and pga_gas_optimizer/ stay Lane A (non-signing)
 /deploy/fleet_supervisor.mjs                    @Phantom-X-007
+/deploy/multichain_route_cache_engine.mjs       @Phantom-X-007
+/deploy/multiregion_vps_orchestrator.mjs        @Phantom-X-007
 /sui_mev_bot/                                   @Phantom-X-007
 /keepers_evm/                                   @Phantom-X-007
 /evm_hidden_edges_bot/                          @Phantom-X-007

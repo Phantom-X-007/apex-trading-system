@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import ast
 import json
+import posixpath
+import re
 import shutil
 import subprocess
 import sys
@@ -317,6 +319,11 @@ def test_w57_promoted_deploy_risk_and_conftest_paths_are_lane_b():
 
 
 W58_FLEET_SUPERVISOR = "deploy/fleet_supervisor.mjs"
+# deploy/ modules loaded inside the live-signing processes (the JS import-graph test below proves the list is complete).
+W58_LIVE_DEPLOY_MODULES = (
+    "deploy/multichain_route_cache_engine.mjs",   # top-level import of 5 Stage 1 runners
+    "deploy/multiregion_vps_orchestrator.mjs",    # dynamic import() of the fleet supervisor
+)
 # Wave 58 Stage 1 live-signing bot folder -> the runner the fleet supervisor launches from it.
 W58_STAGE1_BOT_RUNNERS = {
     "sui_mev_bot/": "sui_mev_bot/sui_keeper.mjs",
@@ -332,12 +339,13 @@ W58_STAGE1_BOT_RUNNERS = {
 
 def test_w58_promoted_stage1_live_bot_folders_and_supervisor_are_lane_b():
     # Promoted before PR-B7..B9 put real keypair/EOA/V3/Jito signers into these folders.
-    assert W58_FLEET_SUPERVISOR in LG.LANE_B_EXACT
+    for path in (W58_FLEET_SUPERVISOR, *W58_LIVE_DEPLOY_MODULES):
+        assert path in LG.LANE_B_EXACT, path
     for folder in W58_STAGE1_BOT_RUNNERS:
         assert folder in LG.LANE_B_PREFIXES, folder
 
     rules = _codeowners_rules()
-    probes = {W58_FLEET_SUPERVISOR: "/" + W58_FLEET_SUPERVISOR}
+    probes = {path: "/" + path for path in (W58_FLEET_SUPERVISOR, *W58_LIVE_DEPLOY_MODULES)}
     probes.update({runner: "/" + folder for folder, runner in W58_STAGE1_BOT_RUNNERS.items()})
     for path, own_rule in probes.items():
         assert (ROOT / path).is_file(), f"probe {path} is not a real file"
@@ -368,6 +376,78 @@ def test_w58_promoted_stage1_live_bot_folders_and_supervisor_are_lane_b():
         assert LG.is_lane_a_code(lane_a) is True, lane_a
         res = LG.evaluate_paths([lane_a], pr_labels=[], require_lane_b_label=True)
         assert res["ok"] is True and res["verdict"] == "PASS_LANE_A", (lane_a, res)
+
+
+_JS_EXTS = (".mjs", ".js", ".cjs")
+# Relative module specifiers in `import ... from`, `export ... from`, `import "x"`, `import("x")` and `require("x")`
+# (with or without an extension), plus every quoted relative .mjs/.js/.cjs path, which also covers computed loaders
+# such as NATIVE_ADDON_SPECIFIERS -> import(new URL(spec, import.meta.url).href). Comments are scanned too (fail-closed).
+_JS_IMPORT_SPEC = re.compile(r"""(?:\bfrom|\bimport|\brequire)\s*\(?\s*(['"`])(\.\.?/[^'"`]+)\1""")
+_JS_REL_JS_PATH = re.compile(r"""(['"`])(\.\.?/[^'"`\s]+?\.(?:mjs|cjs|js))\1""")
+
+
+def _is_js_test_or_vendor(rel: str) -> bool:
+    *dirs, name = rel.split("/")
+    return any(d in ("test", "tests", "__tests__", "node_modules") for d in dirs) or ".test." in name or ".spec." in name
+
+
+def _js_relative_refs(src: str, rel: str) -> set[str]:
+    specs = {m.group(2) for rx in (_JS_IMPORT_SPEC, _JS_REL_JS_PATH) for m in rx.finditer(src)}
+    return {posixpath.normpath(posixpath.join(posixpath.dirname(rel), spec)) for spec in specs}
+
+
+def _w58_live_js_import_graph() -> tuple[set[str], set[tuple[str, str]]]:
+    """Transitive relative-import closure of the supervisor and every non-test file in the 8 Stage 1 folders."""
+    roots = {W58_FLEET_SUPERVISOR}
+    for folder in W58_STAGE1_BOT_RUNNERS:
+        for p in (ROOT / folder).rglob("*"):
+            rel = p.relative_to(ROOT).as_posix()
+            if p.is_file() and p.suffix in _JS_EXTS and not _is_js_test_or_vendor(rel):
+                roots.add(rel)
+    seen, edges, queue = set(roots), set(), sorted(roots)
+    while queue:
+        src = queue.pop()
+        for tgt in _js_relative_refs((ROOT / src).read_text(encoding="utf-8", errors="replace"), src):
+            edges.add((src, tgt))
+            if tgt not in seen and tgt.endswith(_JS_EXTS) and (ROOT / tgt).is_file():
+                seen.add(tgt)
+                queue.append(tgt)
+    return seen, edges
+
+
+def test_js_relative_ref_scanner_sees_every_import_form():
+    src = (
+        'import { a } from "../deploy/x.mjs";\n'
+        "export * from './y.js';\n"
+        'import "./side_effect.mjs";\n'
+        'const m = await import("../deploy/dyn.mjs");\n'
+        "const t = await import(`./tpl.mjs`);\n"
+        'const c = require("../lib/cjs_dep");\n'
+        'export const NATIVE_ADDON_SPECIFIERS = Object.freeze(["../rust/apex-napi/index.mjs"]);\n'
+        'const stateDir = new URL("../state/paper/bot/", import.meta.url);\n'   # a data path, not a module
+    )
+    assert _js_relative_refs(src, "bot/runner.mjs") == {
+        "deploy/x.mjs", "bot/y.js", "bot/side_effect.mjs", "deploy/dyn.mjs", "bot/tpl.mjs", "lib/cjs_dep",
+        "rust/apex-napi/index.mjs",
+    }
+    assert _is_js_test_or_vendor("sui_mev_bot/test/unit/a.test.mjs") and _is_js_test_or_vendor("x/node_modules/p/i.js")
+    assert not _is_js_test_or_vendor("sui_mev_bot/sui_keeper.mjs")
+
+
+def test_w58_live_signing_js_import_graph_stays_inside_lane_b():
+    # The supervisor and the Stage 1 runners run in live-signing Node processes: every module they load, directly or
+    # transitively, must be Lane B, or a Lane A PR could change code that runs next to the signers.
+    reachable, edges = _w58_live_js_import_graph()
+    leaks = sorted((src, tgt) for src, tgt in edges if not LG.is_lane_b(tgt))
+    assert leaks == [], f"live-signing JS loads non-Lane-B modules: {leaks}"
+    assert all(LG.is_lane_b(p) for p in reachable)
+    # The scan must see the imports that motivated it, or it proves nothing.
+    for runner in ("sui_mev_bot/sui_keeper.mjs", "keepers_evm/keeper_runner.mjs", "univ4_fluid_bot/univ4_fluid_runner.mjs",
+                   "oracle_rebase_bot/oracle_rebase_runner.mjs", "stablecoin_depeg_bot/depeg_runner.mjs"):
+        assert (runner, "deploy/multichain_route_cache_engine.mjs") in edges, runner         # static import
+    assert (W58_FLEET_SUPERVISOR, "deploy/multiregion_vps_orchestrator.mjs") in edges          # dynamic import()
+    assert set(W58_LIVE_DEPLOY_MODULES) <= reachable
+    assert "rust/apex-napi/index.mjs" in reachable                                            # computed native loader
 
 
 def _resolve_apex_module_path(mod_name: str) -> str | None:
