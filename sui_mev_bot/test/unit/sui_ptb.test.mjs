@@ -291,11 +291,11 @@ test('HALT, stale checkpoint, low balance and absent external owner gates preven
 });
 
 test('live handoff rechecks HALT after treasury verification', async (t) => {
-  const fixture = keeperFixture(t, { SUI_MEV_LIVE_ARMED: '1', SUI_MEV_MAX_GAS_BUDGET_MIST: '100' });
+  const fixture = keeperFixture(t, { SUI_MEV_LIVE_ARMED: '1', SUI_MEV_MAX_GAS_BUDGET_MIST: '150' });
   let signed = 0;
   const keeper = createSuiKeeper({ ...fixture, signer: () => { signed += 1; }, verifyTreasury: (request) => {
     assert.equal(request.treasury, TREASURY);
-    assert.equal(request.gasBudgetMist, '100');
+    assert.equal(request.gasBudgetMist, '150');
     assert.equal(request.bytes, encodePtb(build()));
     assert.ok(Object.isFrozen(request));
     writeFileSync(join(fixture.stateDir, 'HALT'), 'manual');
@@ -306,7 +306,7 @@ test('live handoff rechecks HALT after treasury verification', async (t) => {
 });
 
 test('confirmed revert is charged even if HALT is set during external handoff', async (t) => {
-  const fixture = keeperFixture(t, { SUI_MEV_LIVE_ARMED: '1', SUI_MEV_MAX_GAS_BUDGET_MIST: '100' });
+  const fixture = keeperFixture(t, { SUI_MEV_LIVE_ARMED: '1', SUI_MEV_MAX_GAS_BUDGET_MIST: '150' });
   const halt = join(fixture.stateDir, 'HALT');
   const keeper = createSuiKeeper({ ...fixture, verifyTreasury: () => true, signer: () => {
     writeFileSync(halt, 'manual');
@@ -321,7 +321,7 @@ test('confirmed revert is charged even if HALT is set during external handoff', 
 });
 
 test('inconclusive external handoff persists an interlock and cannot be retried on restart', async (t) => {
-  const fixture = keeperFixture(t, { SUI_MEV_LIVE_ARMED: '1', SUI_MEV_MAX_GAS_BUDGET_MIST: '100' });
+  const fixture = keeperFixture(t, { SUI_MEV_LIVE_ARMED: '1', SUI_MEV_MAX_GAS_BUDGET_MIST: '150' });
   let dispatched = 0;
   const options = { ...fixture, verifyTreasury: () => true, signer: () => {
     dispatched += 1;

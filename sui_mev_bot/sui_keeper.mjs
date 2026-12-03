@@ -25,15 +25,30 @@ import {
   quoteDeepBookV3Clob,
 } from './deepbook_v3_prescreen.mjs';
 import {
+  DEFAULT_SHIO_MAX_DELAY_MS,
+  DEFAULT_SIGNER_LOCK_DIR,
   DISARMED_EXIT_CODE,
   LANE_B_PROMOTION_REQUIRED,
   LIVE_BROADCAST_CAPABLE,
+  MAX_BALANCE_CACHE_TTL_MS,
   SuiLiveArmViolationError,
+  acquireSuiSignerLock,
+  checkHaltFiles,
   createDisarmedLaneASigner,
+  createLiveSuiSigner,
   createPtbSubmissionSeam,
+  createSuiGasTelemetry,
+  defaultSuiHaltFiles,
+  durableAtomicWrite,
   enforceDisarmedCli,
+  enforceLiveArmingPreflight,
+  parseAllowedPackages,
   resolveSignerSeam,
+  validateShioEndpoint,
 } from './ptb_signer_seam.mjs';
+import { digestBytes } from './sui_bcs_ptb.mjs';
+import { loadSuiKeypairFromEnv } from './sui_ed25519_signer.mjs';
+import { createSuiLiveCandidateProducer, loadSuiRouteRegistry } from './sui_live_candidate_producer.mjs';
 import {
   BPS as MC_BPS,
   DeterministicFailureCache,
@@ -82,12 +97,21 @@ export function loadSuiConfig(env = process.env) {
   const gasPriceTtlMs = Number(exactUint(env.SUI_MEV_GAS_PRICE_TTL_MS ?? '300000', 'gas price TTL', 1_000n, 86_400_000n));
   const rawLead = Number(exactUint(env.SUI_MEV_GAS_PRICE_REFRESH_LEAD_MS ?? '30000', 'gas price refresh lead', 0n, 3_600_000n));
   const gasPriceRefreshLeadMs = Math.min(rawLead, gasPriceTtlMs);
+  const shioEndpoint = env.APEX_SUI_SHIO_ENDPOINT?.trim() || null;
+  if (shioEndpoint && !validateShioEndpoint(shioEndpoint).ok) throw error('Invalid APEX_SUI_SHIO_ENDPOINT (HTTPS only, no credentials or query)');
+  let allowedPackages;
+  try {
+    allowedPackages = parseAllowedPackages(env.SUI_MEV_ALLOWED_PACKAGES);
+  } catch {
+    throw error('Invalid SUI_MEV_ALLOWED_PACKAGES');
+  }
+  const allowLoopbackHttp = armed !== '1';
   return Object.freeze({
     liveArmed: armed === '1',
     chainIdentifier,
-    rpcUrls: Object.freeze(rpcUrlsFromEnv(env)),
-    graphqlUrls: Object.freeze(graphqlUrlsFromEnv(env)),
-    grpcEndpoint: grpcUrlFromEnv(env),
+    rpcUrls: Object.freeze(rpcUrlsFromEnv(env, { allowLoopbackHttp })),
+    graphqlUrls: Object.freeze(graphqlUrlsFromEnv(env, { allowLoopbackHttp })),
+    grpcEndpoint: grpcUrlFromEnv(env, { allowLoopbackHttp }),
     operator,
     treasury,
     stateDir: resolve(env.SUI_MEV_STATE_DIR || STATE_DIR),
@@ -103,9 +127,16 @@ export function loadSuiConfig(env = process.env) {
     devInspectConcurrency: Number(exactUint(env.SUI_MEV_DEVINSPECT_CONCURRENCY ?? '8', 'devInspect concurrency', 1n, 32n)),
     gasPriceTtlMs,
     gasPriceRefreshLeadMs,
-    balanceCacheTtlMs: Number(exactUint(env.SUI_MEV_BALANCE_CACHE_TTL_MS ?? '0', 'balance cache TTL', 0n, 60_000n)),
+    balanceCacheTtlMs: Number(exactUint(env.SUI_MEV_BALANCE_CACHE_TTL_MS ?? '0', 'balance cache TTL', 0n, BigInt(MAX_BALANCE_CACHE_TTL_MS))),
     handoffCheckpointRecheckMs: Number(exactUint(env.SUI_MEV_HANDOFF_RECHECK_MS ?? '500', 'handoff checkpoint recheck ms', 0n, 5_000n)),
     streamPollMs: Number(exactUint(env.SUI_MEV_STREAM_POLL_MS ?? '250', 'stream poll ms', 50n, 10_000n)),
+    // Wave 58 PR-B7 live signer / producer settings (none of them arms anything; SUI_MEV_LIVE_ARMED=1 + the CLI preflight do).
+    registryFile: env.SUI_MEV_REGISTRY_FILE ? resolve(env.SUI_MEV_REGISTRY_FILE) : null,
+    allowedPackages: Object.freeze([...allowedPackages]),
+    shioEndpoint,
+    shioMaxDelayMs: Number(exactUint(env.APEX_SUI_SHIO_MAX_DELAY_MS ?? String(DEFAULT_SHIO_MAX_DELAY_MS), 'Shio max delay', 50n, 10_000n)),
+    allowLegacyJsonRpc: env.APEX_SUI_ALLOW_LEGACY_JSONRPC === '1',
+    signerLockDir: env.SUI_MEV_SIGNER_LOCK_DIR ? resolve(env.SUI_MEV_SIGNER_LOCK_DIR) : DEFAULT_SIGNER_LOCK_DIR,
   });
 }
 
@@ -243,11 +274,22 @@ export function createSuiKeeper({
     graphqlUrls: config.graphqlUrls,
     grpcEndpoint: config.grpcEndpoint,
     chainIdentifier: config.chainIdentifier,
+    allowLoopbackHttp: !config.liveArmed,
     fastPollMs: config.streamPollMs,
     gasPriceTtlMs: config.gasPriceTtlMs,
     gasPriceRefreshLeadMs: config.gasPriceRefreshLeadMs,
+    simulationGasBudgetMist: config.maxGasBudgetMist,
   }),
-  candidates = () => config.candidatesFile ? readJson(config.candidatesFile, stat(config.candidatesFile)) : [],
+  // Registry-driven live candidate producer (SUI_MEV_REGISTRY_FILE); the JSON feed file stays supported alongside it.
+  producer = config.registryFile
+    ? createSuiLiveCandidateProducer({ registry: loadSuiRouteRegistry({ file: config.registryFile }), operator: config.operator })
+    : null,
+  candidates = async (context) => {
+    const produced = producer ? await producer.produce(context) : [];
+    const fed = config.candidatesFile ? readJson(config.candidatesFile, stat(config.candidatesFile)) : [];
+    if (!Array.isArray(fed)) return fed;
+    return [...produced, ...fed].slice(0, MAX_CANDIDATES);
+  },
   breaker = createSuiBreaker({
     stateDir: config.stateDir,
     limitMist: config.revertGasLimitMist,
@@ -256,18 +298,39 @@ export function createSuiKeeper({
   gasPool = null,
   signer,
   verifyTreasury,
+  haltFiles = null,
   now = Date.now,
+  gasTelemetry = createSuiGasTelemetry({ now, floorMist: config.minOperatorSui ?? 1_000_000_000n }),
 } = {}) {
   const pending = join(config.stateDir, 'submission_pending');
+  const liveSignerWired = Boolean(signer && typeof signer === 'object' && signer.liveSigner === true);
+  const armedHaltFiles = haltFiles ?? defaultSuiHaltFiles(config.stateDir);
   // Wave 58: a configured operator NEVER gets invented `sui_gas_coin_NN` ids. Real coin refs are loaded lazily
   // from chain (`coins` query) right before leasing; deterministic synthetic coins exist only with no operator
   // (explicit offline/dry-run fixture mode).
   let activeGasPool = gasPool ?? (config.operator ? null : new SuiGasCoinPoolN16({ offlineFixture: true, env: { SUI_MEV_LIVE_ARMED: '0' } }));
   let gasPoolLoadError = null;
   let gasPoolLoadAttemptMs = null;
+  let gasPoolResyncAttemptMs = null;
   const GAS_POOL_RELOAD_BACKOFF_MS = 30_000; // a failed coin load is retried at most every 30 s (no per-tick RTT)
+  /** Re-read quarantined (`needsResync`) chain coins so a settled / expired submission never shrinks the pool forever. */
+  async function resyncQuarantinedCoins() {
+    if (!config.operator || activeGasPool?.source !== 'CHAIN' || activeGasPool.needsResyncCount() === 0) return;
+    const nowMs = epochMs(now());
+    if (gasPoolResyncAttemptMs !== null && nowMs - gasPoolResyncAttemptMs < GAS_POOL_RELOAD_BACKOFF_MS) return;
+    gasPoolResyncAttemptMs = nowMs;
+    try {
+      const coins = await SuiGasCoinPoolN16.loadCoinsFromChain(rpc, { owner: config.operator });
+      activeGasPool.resyncCoins(coins);
+    } catch {
+      // Still quarantined; retried after the backoff. A quarantined coin is never leased.
+    }
+  }
   async function ensureGasPool() {
-    if (activeGasPool) return activeGasPool;
+    if (activeGasPool) {
+      await resyncQuarantinedCoins();
+      return activeGasPool;
+    }
     const nowMs = epochMs(now());
     if (gasPoolLoadAttemptMs !== null && nowMs - gasPoolLoadAttemptMs < GAS_POOL_RELOAD_BACKOFF_MS) return null;
     gasPoolLoadAttemptMs = nowMs;
@@ -301,11 +364,17 @@ export function createSuiKeeper({
     return age >= 0 && age <= config.maxAgeMs;
   };
 
+  function liveBroadcastCapableNow() {
+    if (!config.liveArmed) return LIVE_BROADCAST_CAPABLE;
+    if (!resolveSignerSeam({ signer, verifyTreasury }).ready) return false;
+    return liveSignerWired ? signer.broadcastCapable === true : true;
+  }
+
   function status() {
     return {
-      mode: config.liveArmed ? 'EXTERNAL_SIGNER_SUI_PTB_KEEPER' : DRY_RUN,
-      liveBroadcastCapable: config.liveArmed ? resolveSignerSeam({ signer, verifyTreasury }).ready : LIVE_BROADCAST_CAPABLE,
-      laneBPromotionRequired: LANE_B_PROMOTION_REQUIRED,
+      mode: config.liveArmed ? (liveSignerWired ? 'LIVE_SIGNER_SUI_PTB_KEEPER' : 'EXTERNAL_SIGNER_SUI_PTB_KEEPER') : DRY_RUN,
+      liveBroadcastCapable: liveBroadcastCapableNow(),
+      laneBPromotionRequired: config.liveArmed && liveSignerWired ? false : LANE_B_PROMOTION_REQUIRED,
       transport: rpc?.transportKind ?? 'json-rpc',
       timestampMs: epochMs(now()),
       reason: 'SCAN_COMPLETE',
@@ -374,6 +443,13 @@ export function createSuiKeeper({
     const state = breaker.status(now());
     if (state.blocked) return state.reason;
     if (stat(pending)) return 'SUBMISSION_RECONCILIATION_REQUIRED';
+    // Armed (live signer OR external callback signer): enforce fail-closed GLOBAL_HALT + HALT probes.
+    if (config.liveArmed) {
+      const halt = liveSignerWired && typeof signer.haltStatus === 'function'
+        ? signer.haltStatus()
+        : checkHaltFiles(armedHaltFiles);
+      if (halt.halted) return halt.reason;
+    }
     return null;
   }
 
@@ -396,6 +472,59 @@ export function createSuiKeeper({
     }
   }
 
+  function recordOperatorBalance(balance, observedAtMs, report = null) {
+    if (!config.operator) return;
+    try {
+      if (balance && typeof balance.coinType === 'string' && /^0x0*2::sui::SUI$/.test(balance.coinType)) {
+        const total = amount(balance.totalBalance, 'operator balance', 0n);
+        gasTelemetry.record(total, observedAtMs);
+        if (report && gasTelemetry.fresh()) {
+          report.nativeBalanceBase = total.toString();
+          report.nativeBalanceAsset = 'SUI';
+          report.nativeBalanceDecimals = 9;
+        }
+      } else {
+        gasTelemetry.fail(balance ? 'GAS_BALANCE_NOT_SUI' : 'GAS_BALANCE_UNREAD');
+      }
+    } catch {
+      gasTelemetry.fail('GAS_BALANCE_INVALID');
+    }
+  }
+
+  /**
+   * Keep operator gas telemetry fresh while `submission_pending` waits out its 120s reconciliation grace window so
+   * an armed `fleet_supervisor` never false-halts the keeper mid-reconciliation with MISSING_TELEMETRY_FAIL_CLOSED.
+   */
+  async function refreshOperatorGasDuringReconciliation(report, rttMetrics) {
+    if (!config.operator) return;
+    const nowMs = epochMs(now());
+    const cachedBal = readCachedBalance();
+    if (cachedBal) {
+      rttMetrics.cacheHits.balance = true;
+      recordOperatorBalance(cachedBal, cachedBalance?.fetchedAtMs ?? nowMs, report);
+      return;
+    }
+    const existing = gasTelemetry.fresh();
+    const refreshIntervalMs = Math.min(10_000, Math.max(1, Math.floor(gasTelemetry.maxAgeMs / 2)));
+    if (existing && nowMs - existing.observedAtMs < refreshIntervalMs) {
+      report.nativeBalanceBase = existing.balanceMist.toString();
+      report.nativeBalanceAsset = 'SUI';
+      report.nativeBalanceDecimals = 9;
+      return;
+    }
+    if (typeof rpc?.suix_getBalance !== 'function') return;
+    try {
+      rttMetrics.balanceRtts += 1;
+      rttMetrics.sequentialRounds += 1;
+      const balance = await rpc.suix_getBalance(config.operator, SUI_TYPE);
+      const observedAtMs = epochMs(now());
+      storeCachedBalance(balance);
+      recordOperatorBalance(balance, observedAtMs, report);
+    } catch {
+      gasTelemetry.fail('GAS_BALANCE_UNREAD');
+    }
+  }
+
   const submissionSeam = createPtbSubmissionSeam({
     config,
     gasPool: () => activeGasPool,
@@ -407,7 +536,8 @@ export function createSuiKeeper({
     gate,
     snapshotFresh,
     getFreshHead,
-    writeExclusive,
+    // Durable pre-send journal: fsync'd temp file published by an exclusive hard link + directory fsync.
+    writeExclusive: (path, body) => durableAtomicWrite(path, body, { exclusive: true }),
     unlink: unlinkSync,
     valueInMist,
     onSettled: () => {
@@ -472,7 +602,12 @@ export function createSuiKeeper({
     };
 
     const blocked = gate();
-    if (blocked) return finalizeMetrics(blocked);
+    if (blocked) {
+      if (blocked === 'SUBMISSION_RECONCILIATION_REQUIRED') {
+        await refreshOperatorGasDuringReconciliation(report, rttMetrics);
+      }
+      return finalizeMetrics(blocked);
+    }
 
     if (config.liveArmed && (!submissionSeam.ready || !config.operator || !config.treasury)) {
       return finalizeMetrics(submissionSeam.ready ? 'LIVE_GATES_REQUIRED' : submissionSeam.reason);
@@ -489,6 +624,7 @@ export function createSuiKeeper({
     if (!needChainId) rttMetrics.cacheHits.chainId = true;
 
     const cachedBal = config.operator ? readCachedBalance() : null;
+    const cachedBalAtMs = cachedBal ? cachedBalance?.fetchedAtMs ?? null : null;
     if (cachedBal) rttMetrics.cacheHits.balance = true;
     const needBalance = Boolean(config.operator) && !cachedBal;
 
@@ -582,6 +718,12 @@ export function createSuiKeeper({
     const headFetchedAtMs = epochMs(now());
     rttMetrics.sequentialRounds += wave1Rounds;
 
+    // Fleet supervisor gas telemetry: exact MIST + observation time of the operator's SUI balance (every tick that
+    // read one, before any candidate early-return). Stale / unread readings are omitted from keeper_status.json.
+    if (config.operator) {
+      recordOperatorBalance(resolvedBalance, cachedBal && cachedBalAtMs ? cachedBalAtMs : headFetchedAtMs, report);
+    }
+
     if (!fresh(head.timestamp)) return finalizeMetrics('STALE_CHECKPOINT');
 
     const entries = await candidates({ rpc, checkpoint: head.seq, checkpointMs: head.timestamp });
@@ -660,6 +802,24 @@ export function createSuiKeeper({
     const preSimBlocked = gate();
     if (preSimBlocked) return finalizeMetrics(preSimBlocked);
 
+    // Load real chain gas coins BEFORE Wave 2 so GraphQL simulation passes 1 real coin ref in `gasData.payment`
+    // (avoiding server-side multi-coin smashing and phantom `storageRebate` on live Sui mainnet).
+    if (config.operator) {
+      await ensureGasPool();
+    }
+    let simGasCoin = null;
+    if (activeGasPool && typeof activeGasPool.peekSimulationGasCoin === 'function') {
+      const candidateCoin = activeGasPool.peekSimulationGasCoin(config.maxGasBudgetMist);
+      if (candidateCoin) {
+        try {
+          digestBytes(candidateCoin.digest);
+          simGasCoin = candidateCoin;
+        } catch {
+          simGasCoin = null;
+        }
+      }
+    }
+
     // -------------------------------------------------------------------------
     // Wave 2: Bounded-Concurrency Parallel devInspect / GraphQL simulateTransaction
     //   - Eliminates serial O(K) candidate RTT loop -> 1 parallel RTT wave!
@@ -670,9 +830,15 @@ export function createSuiKeeper({
     rttMetrics.devInspectParallelWaves = Math.ceil(prepared.length / concurrency);
     rttMetrics.sequentialRounds += rttMetrics.devInspectParallelWaves;
 
+    const simOptions = {
+      gasPayment: simGasCoin ? [simGasCoin] : null,
+      allowUnfundedFallback: !config.liveArmed,
+    };
     const simOutcomes = await mapWithConcurrency(prepared, concurrency, async (item) => {
       try {
-        const inspection = await rpc.sui_devInspectTransactionBlock(config.operator, item.bytes, gasPrice);
+        const inspection = typeof rpc.simulateTransaction === 'function'
+          ? await rpc.simulateTransaction(config.operator, item.bytes, gasPrice, simOptions)
+          : await rpc.sui_devInspectTransactionBlock(config.operator, item.bytes, gasPrice);
         return { ok: true, item, inspection };
       } catch {
         return { ok: false, item, inspection: null };
@@ -693,6 +859,9 @@ export function createSuiKeeper({
       try {
         const profit = observedProfit(inspection, item.ptb);
         const grossEdgeMist = valueInMist(profit, item.ptb.assetType, item.entry.valuation);
+        const grossGasMist =
+          exactUint(inspection.effects.gasUsed?.computationCost, 'computation cost', 1n) +
+          exactUint(inspection.effects.gasUsed?.storageCost, 'storage cost', 0n);
         const quote = evaluatePtbProfitability({
           grossEdgeMist,
           gasUsed: inspection.effects.gasUsed,
@@ -707,7 +876,7 @@ export function createSuiKeeper({
           report.rejected += 1;
           continue;
         }
-        profitableCandidates.push({ item, profit, grossEdgeMist, quote });
+        profitableCandidates.push({ item, profit, grossEdgeMist, quote, grossGasMist });
       } catch {
         report.rejected += 1;
       }
@@ -715,7 +884,6 @@ export function createSuiKeeper({
 
     if (!profitableCandidates.length) return finalizeMetrics(report.reason);
 
-    await ensureGasPool();
     if (!activeGasPool) {
       report.gasPoolStatus = { source: 'CHAIN_LOAD_FAILED', error: gasPoolLoadError };
       // Live path never submits without a real leased gas coin; dry-run continues without leasing.
@@ -809,7 +977,8 @@ export function createSuiKeeper({
       shioNetMist: winner.quote.shioNetMist,
     };
 
-    if (winner.quote.gasMist >= config.maxGasBudgetMist) {
+    // Sui VM checks gross charged gas (computationCost + storageCost) against gasBudget BEFORE storageRebate is refunded.
+    if (winner.grossGasMist > config.maxGasBudgetMist) {
       return finalizeMetrics('SIMULATED_GAS_ABOVE_BUDGET');
     }
 
@@ -847,6 +1016,13 @@ export function createSuiKeeper({
     const rec = await reconcile();
     if (rec.action !== 'NONE') report.pendingReconciliation = rec;
     try { report.reason = await scan(report); } catch { report.reason = 'SCAN_FAILED_CLOSED'; }
+    Object.assign(report, gasTelemetry.fields());
+    if (liveSignerWired) {
+      try { report.liveSigner = signer.describe(); } catch { report.liveSigner = { error: 'LIVE_SIGNER_DESCRIBE_FAILED' }; }
+    }
+    if (producer) {
+      try { report.producer = producer.describe(); } catch { report.producer = { error: 'PRODUCER_DESCRIBE_FAILED' }; }
+    }
     try {
       mkdirSync(config.stateDir, { recursive: true });
       writeStatus(config.stateDir, report);
@@ -888,15 +1064,22 @@ export function createSuiKeeper({
     }
   }
 
+  function close() {
+    if (liveSignerWired) signer.close?.();
+  }
+
   return Object.freeze({
     tick,
     warmup,
     reconcilePending: reconcile,
     startStream,
     stopStream,
+    close,
     get gasPool() { return activeGasPool; },
     gasPriceCache,
-    liveBroadcastCapable: config.liveArmed ? submissionSeam.ready : LIVE_BROADCAST_CAPABLE,
+    gasTelemetry,
+    producer,
+    get liveBroadcastCapable() { return liveBroadcastCapableNow(); },
   });
 }
 
@@ -1417,15 +1600,140 @@ export function scanMultiHopSuiBeamRoutes({
 
 const CLI_USAGE = 'Usage: node sui_keeper.mjs [--once] [--poll-ms <ms>] [--stream] [--concurrency <1..32>] [--state-dir <dir>] [--help]';
 
+const ONCE_SUCCESS_REASONS = new Set(['SCAN_COMPLETE', 'NO_CANDIDATES', 'HALT', 'SUBMISSION_CONFIRMED']);
+
+async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout }) {
+  if (once) {
+    const report = await keeper.tick();
+    stdout(`${redactUrl(stringify(report))}\n`);
+    return ONCE_SUCCESS_REASONS.has(report.reason) ? 0 : 1;
+  }
+
+  let stopping = false;
+  const onStop = () => { stopping = true; };
+  process.once('SIGINT', onStop);
+  process.once('SIGTERM', onStop);
+  try {
+    if (streamMode) {
+      await keeper.startStream({
+        onReport: (report) => stdout(`${redactUrl(stringify(report))}\n`),
+      });
+      while (!stopping) {
+        await new Promise((done) => {
+          const timer = setTimeout(done, pollMs);
+          timer.unref?.();
+        });
+      }
+      await keeper.stopStream();
+      return 0;
+    }
+
+    do {
+      const report = await keeper.tick();
+      stdout(`${redactUrl(stringify(report))}\n`);
+      if (stopping) break;
+      await new Promise((done) => setTimeout(done, pollMs));
+    } while (!stopping);
+    return 0;
+  } finally {
+    process.removeListener('SIGINT', onStop);
+    process.removeListener('SIGTERM', onStop);
+  }
+}
+
+/**
+ * Armed path (SUI_MEV_LIVE_ARMED=1 after the static preflight passed). Disk / network I/O starts here: load the key,
+ * require it to be SUI_MEV_OPERATOR, take the exclusive signer lock, then build the live signer + keeper. Any failure
+ * releases the lock and exits 2; the lock is released on stop, SIGINT / SIGTERM and process exit.
+ */
+async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdout, stderr }) {
+  let lock = null;
+  let signer = null;
+  let keeper = null;
+  try {
+    const config = deps.config ?? loadSuiConfig(effectiveEnv);
+    if (!config.liveArmed) throw new SuiLiveArmViolationError('Sui live arming refused: configuration is not armed');
+    const keypair = deps.keypair ?? loadSuiKeypairFromEnv(effectiveEnv);
+    if (keypair.address !== config.operator) {
+      throw new SuiLiveArmViolationError('Sui live arming refused: SUI_MEV_OPERATOR is not the signing key address');
+    }
+    lock = acquireSuiSignerLock({ address: keypair.address, dir: config.signerLockDir, ...(deps.now ? { now: deps.now } : {}) });
+    if (!lock.ok) throw new SuiLiveArmViolationError(`Sui live arming refused: ${lock.reason}`);
+    const rpc = deps.rpc ?? createSuiStreamingTransport({
+      urls: config.rpcUrls,
+      graphqlUrls: config.graphqlUrls,
+      grpcEndpoint: config.grpcEndpoint,
+      chainIdentifier: config.chainIdentifier,
+      allowLoopbackHttp: false,
+      fastPollMs: config.streamPollMs,
+      gasPriceTtlMs: config.gasPriceTtlMs,
+      gasPriceRefreshLeadMs: config.gasPriceRefreshLeadMs,
+      simulationGasBudgetMist: config.maxGasBudgetMist,
+    });
+    const now = deps.now ?? Date.now;
+    const gasTelemetry = createSuiGasTelemetry({ now, floorMist: config.minOperatorSui });
+    const registry = config.registryFile ? loadSuiRouteRegistry({ file: config.registryFile }) : null;
+    const producer = deps.producer ?? (registry ? createSuiLiveCandidateProducer({ registry, operator: config.operator }) : null);
+    const allowedPackages = new Set([...config.allowedPackages, ...(registry?.packages ?? [])]);
+    signer = createLiveSuiSigner({
+      config,
+      rpc,
+      keypair,
+      gasTelemetry,
+      lock,
+      env: effectiveEnv,
+      allowedPackages,
+      allowLegacyJsonRpc: config.allowLegacyJsonRpc,
+      shioMaxDelayMs: config.shioMaxDelayMs,
+      now,
+      ...(deps.fetch ? { fetch: deps.fetch } : {}),
+      ...(deps.shio !== undefined ? { shio: deps.shio } : {}),
+      ...(deps.haltFiles ? { haltFiles: deps.haltFiles } : {}),
+      ...(deps.sleep ? { sleep: deps.sleep } : {}),
+    });
+    keeper = createSuiKeeper({
+      config,
+      rpc,
+      signer,
+      gasTelemetry,
+      producer,
+      now,
+      ...(deps.candidates ? { candidates: deps.candidates } : {}),
+      ...(deps.breaker ? { breaker: deps.breaker } : {}),
+      ...(deps.gasPool ? { gasPool: deps.gasPool } : {}),
+      ...(deps.haltFiles ? { haltFiles: deps.haltFiles } : {}),
+    });
+  } catch (err) {
+    signer?.close?.();
+    lock?.release?.();
+    stderr(`${redactUrl(err instanceof SuiLiveArmViolationError ? err.message : `Sui live arming refused: ${err?.code ?? 'STARTUP_FAILED'}`)}\n`);
+    return DISARMED_EXIT_CODE;
+  }
+  const releaseAll = () => {
+    try { keeper?.close?.(); } catch { /* the lock release below still runs */ }
+    signer?.close?.();
+    lock?.release?.();
+  };
+  process.once('exit', releaseAll);
+  try {
+    return await runKeeperLoop({ keeper, once, streamMode, pollMs, stdout });
+  } finally {
+    releaseAll();
+    process.removeListener('exit', releaseAll);
+  }
+}
+
 export async function runCli(args = process.argv.slice(2), deps = {}) {
   const env = deps.env ?? process.env;
   const stdout = deps.stdout ?? ((line) => process.stdout.write(line));
   const stderr = deps.stderr ?? ((line) => process.stderr.write(line));
 
-  // CRITICAL FAIL-CLOSED INVARIANT:
-  // Refuse ANY non-"0" SUI_MEV_LIVE_ARMED BEFORE parsing args, reading disk, or opening network!
+  // CRITICAL FAIL-CLOSED INVARIANT (before parsing args, reading disk, or opening network):
+  // unset / "0" -> dry run; "1" -> only with every static live gate (key source, operator + distinct treasury, strict
+  // HTTPS endpoints, candidate source, package allowlist); anything else -> exit 2.
+  let arming;
   try {
-    enforceDisarmedCli(env);
+    arming = enforceLiveArmingPreflight(env);
   } catch (err) {
     stderr(`${redactUrl(err?.message ?? 'SUI_MEV_LIVE_ARMED must be "0"')}\n`);
     return DISARMED_EXIT_CODE;
@@ -1472,48 +1780,20 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
   if (concurrencyOverride !== null) effectiveEnv.SUI_MEV_DEVINSPECT_CONCURRENCY = String(concurrencyOverride);
   if (stateDirOverride !== null) effectiveEnv.SUI_MEV_STATE_DIR = stateDirOverride;
 
+  if (arming.armed) return runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdout, stderr });
+
   const config = deps.config ?? loadSuiConfig(effectiveEnv);
   const keeper = deps.keeper ?? createSuiKeeper({
     config,
     ...(deps.rpc ? { rpc: deps.rpc } : {}),
     ...(deps.candidates ? { candidates: deps.candidates } : {}),
+    ...(deps.producer ? { producer: deps.producer } : {}),
     ...(deps.breaker ? { breaker: deps.breaker } : {}),
     ...(deps.gasPool ? { gasPool: deps.gasPool } : {}),
     ...(deps.now ? { now: deps.now } : {}),
   });
 
-  if (once) {
-    const report = await keeper.tick();
-    stdout(`${redactUrl(stringify(report))}\n`);
-    return ['SCAN_COMPLETE', 'NO_CANDIDATES', 'HALT'].includes(report.reason) ? 0 : 1;
-  }
-
-  let stopping = false;
-  const onStop = () => { stopping = true; };
-  process.once('SIGINT', onStop);
-  process.once('SIGTERM', onStop);
-
-  if (streamMode) {
-    await keeper.startStream({
-      onReport: (report) => stdout(`${redactUrl(stringify(report))}\n`),
-    });
-    while (!stopping) {
-      await new Promise((done) => {
-        const timer = setTimeout(done, pollMs);
-        timer.unref?.();
-      });
-    }
-    await keeper.stopStream();
-    return 0;
-  }
-
-  do {
-    const report = await keeper.tick();
-    stdout(`${redactUrl(stringify(report))}\n`);
-    if (stopping) break;
-    await new Promise((done) => setTimeout(done, pollMs));
-  } while (!stopping);
-  return 0;
+  return runKeeperLoop({ keeper, once, streamMode, pollMs, stdout });
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

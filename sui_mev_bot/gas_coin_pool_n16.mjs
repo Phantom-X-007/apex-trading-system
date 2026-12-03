@@ -429,6 +429,26 @@ export class SuiGasCoinPoolN16 {
   }
 
   /**
+   * Read-only peek of one real chain gas coin ref (`{ objectId, version, digest }`) for Wave-2 GraphQL simulation.
+   * Passing 1 real coin in `gasData.payment` makes `doGasSelection: true` a no-op on Sui mainnet (avoiding multi-coin
+   * smashing and phantom `storageRebate`). Returns `null` for synthetic offline fixtures or coins without a digest.
+   */
+  peekSimulationGasCoin(requiredBudgetMist = this.minCoinBalanceMist) {
+    if (this.source === "OFFLINE_FIXTURE") return null;
+    const needed = strictMist(requiredBudgetMist, "requiredBudgetMist", 0n, SUI_MAX_GAS_BUDGET_MIST);
+    let fallback = null;
+    for (const cid of this._coinOrder) {
+      const coin = this._coins.get(cid);
+      if (!coin || coin.needsResync || typeof coin.digest !== "string" || !coin.digest) continue;
+      if (!/^0x[0-9a-fA-F]{1,64}$/.test(coin.coinId)) continue;
+      const ref = Object.freeze({ objectId: coin.coinId, version: coin.version.toString(), digest: coin.digest });
+      if (coin.leasedByPtb === null && coin.balanceMist >= needed) return ref;
+      if (!fallback && coin.balanceMist >= needed) fallback = ref;
+    }
+    return fallback;
+  }
+
+  /**
    * Atomically leases one disjoint owned gas coin and locks owned/shared object versions.
    * Fails closed with ZERO state mutation on equivocation, stale version, shared contention,
    * stale checkpoint, pool exhaustion, or `< 1.00 SUI` (`1_000_000_000n` MIST) gas reserve floor breach.
