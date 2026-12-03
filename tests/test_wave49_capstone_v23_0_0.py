@@ -15,7 +15,7 @@ Verifies offline (no network, no private key, zero live orders):
   5. Backend hub wiring (`data.py`, `apex2_data.py`, `arsenal_data.py`): zero live-reachability violations in `data.py`,
      fail-closed mtime-cached Wave 49 summaries, and strict `for_viewer` / `for_licensed` stripping.
   6. Real HTTP RBAC (`apex.app.server`): HTTP 403 on `OWNER_ONLY` routes for viewer & licensed tokens, `live_launch_hub`
-     stripped for viewers & 403 for licensees, and live SSE `/api/stream` event delivery (`app_version == "26.1.1"`).
+     stripped for viewers & 403 for licensees, and live SSE `/api/stream` event delivery (`app_version == "26.2.0"`).
   7. Gate 8 Headless Chromium Playwright Matrix: ALL 8 Workspaces, ALL 3 Editions (`PRIME`, `INTAFACED`, `TERMINAL`),
      Owner + Viewer + Licensed Seat roles, at `1440x900`, `1280x800`, and `390x844` behind production CSP `'self'`:
      0px horizontal overflow, 0 console/page/network errors, 0 stale `v21.x`/`676-module` visible strings,
@@ -141,22 +141,22 @@ def w49_frontier_state(tmp_path_factory: pytest.TempPathFactory) -> dict[str, An
     return {"state": state, "frontiers_path": f_path, "frontiers_doc": f_doc, "evga": evga_raw, "evga_wire": evga_wire}
 
 
-# ------------------------------------------------------------------------------------------ 1. Lockstep v26.1.1 & JS syntax
+# ------------------------------------------------------------------------------------------ 1. Lockstep v26.2.0 & JS syntax
 def test_lockstep_v23_0_0_and_shell_across_every_hub_file():
-    assert V.VERSION == "26.1.1"
-    assert V.SHELL == "apex-shell-v26-1-1"
+    assert V.VERSION == "26.2.0"
+    assert V.SHELL == "apex-shell-v26-2"
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v26-1-1";' in sw
+    assert 'const SHELL = "apex-shell-v26-2";' in sw
     assert "apex-shell-v22-3-2" not in sw
     for name in ("intel_workbench.js", "edition_studio.js", "alert_triage.js"):
         txt = (V2 / name).read_text(encoding="utf-8")
-        assert 'const VERSION = "26.1.1";' in txt, name
+        assert 'const VERSION = "26.2.0";' in txt, name
         assert '"22.3.2"' not in txt, name
-    assert 'version: "26.1.1",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v26.1.1" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.1.1"
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.1.1"
-    assert RLM.CONTROL_CENTER_VERSION == "26.1.1"
+    assert 'version: "26.2.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v26.2.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.2.0"
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.2.0"
+    assert RLM.CONTROL_CENTER_VERSION == "26.2.0"
     assert RLM.STAGES_TOTAL == 51
 
 
@@ -188,10 +188,14 @@ def test_app_js_zero_stale_strings_preserved_hooks_csp_and_wave49_ctrl_k_mnemoni
         assert f'mnemonic: "{code}"' in app_js, f"Missing Ctrl+K mnemonic {code}"
     # LADDER stays strictly owner-only in Ctrl+K
     assert re.search(r'if \(!VIEWER && !isLicensed\(\)\)[^;]*mnemonic:\s*"LADDER"', app_js), "LADDER mnemonic must be owner-only"
-    # Placeholder mentions Wave 49 mnemonics
+    # Wave 57 firewall: static index.html #cmdk-input stays clean/neutral (zero internal mnemonic leakage to TERMINAL seats),
+    # while app.js dynamically swaps CMDK_PLACEHOLDER_INTERNAL vs CMDK_PLACEHOLDER_TERMINAL.
     idx_html = (V2 / "index.html").read_text(encoding="utf-8")
-    for token in ("FRONTIERS", "RATEMAP", "LADDER", "WATERFALL"):
-        assert token in idx_html, f"Missing {token} in index.html placeholder"
+    cmdk_m = re.search(r'<input[^>]*id="cmdk-input"[^>]*>', idx_html)
+    assert cmdk_m, "Missing #cmdk-input in index.html"
+    for leaked in ("LADDER", "FRONTIERS"):
+        assert leaked not in cmdk_m.group(0), f"Static index.html must not leak {leaked} to TERMINAL seats"
+    assert "CMDK_PLACEHOLDER_INTERNAL" in app_js and "CMDK_PLACEHOLDER_TERMINAL" in app_js
     # Strict CSP / esc() discipline in turnOnLadderHtml and killStatusHtml
     ladder_body = app_js[app_js.index("function turnOnLadderHtml()"):app_js.index("function stacksHtml()")]
     assert "innerHTML" not in ladder_body and "eval(" not in ladder_body
@@ -387,7 +391,7 @@ def test_real_server_http_rbac_403_live_launch_hub_isolation_and_sse_stream(serv
     code_l, body_l, _ = _req(server, "/api/cockpit", headers={"X-APEX-Token": lic_tok})
     assert code_l == 403 and b"live_launch_hub" not in body_l
 
-    # 3. Live SSE /api/stream delivery via real HTTP socket + app_version == "26.1.1" + licensed firewall
+    # 3. Live SSE /api/stream delivery via real HTTP socket + app_version == "26.2.0" + licensed firewall
     sample_snap = {
         "v": 1,
         "ok": True,
@@ -408,12 +412,12 @@ def test_real_server_http_rbac_403_live_launch_hub_isolation_and_sse_stream(serv
     code_so, body_so, _ = _req(server, "/api/stream?once=1", headers={"X-APEX-Token": TOKEN})
     assert code_so == 200
     so_json = json.loads(body_so)
-    assert so_json["app_version"] == "26.1.1" and "accounts" in so_json
+    assert so_json["app_version"] == "26.2.0" and "accounts" in so_json
 
     code_sl, body_sl, _ = _req(server, "/api/stream?once=1", headers={"X-APEX-Token": lic_tok})
     assert code_sl == 200
     sl_json = json.loads(body_sl)
-    assert sl_json["app_version"] == "26.1.1" and "accounts" not in sl_json and "fills" not in sl_json
+    assert sl_json["app_version"] == "26.2.0" and "accounts" not in sl_json and "fills" not in sl_json
 
     # Real text/event-stream SSE framing check
     def _fake_serve(h, poller=None, view=None, still_ok=None, role="owner", **kwargs):
@@ -439,7 +443,7 @@ def test_real_server_http_rbac_403_live_launch_hub_isolation_and_sse_stream(serv
         assert "id: 1\n" in raw_sse and "event: tick\n" in raw_sse
         data_line = next(line[6:] for line in raw_sse.splitlines() if line.startswith("data: "))
         frame = json.loads(data_line)
-        assert frame["app_version"] == "26.1.1" and "accounts" not in frame and "fills" not in frame
+        assert frame["app_version"] == "26.2.0" and "accounts" not in frame and "fills" not in frame
     finally:
         conn.close()
 
@@ -674,10 +678,10 @@ def test_gate8_playwright_all_8_workspaces_3_editions_3_roles_3_viewports_behind
                     ctx, page, errors = _ctx(browser, vp, "localStorage.setItem('apex2.edition', JSON.stringify('prime'));")
                     _go(page, stub.url, "#/home")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
-                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.1.1')", timeout=15000)
+                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.2.0')", timeout=15000)
                     # Verify live SSE delivery into Chromium
                     page.wait_for_function(
-                        "() => window.ApexLive && window.ApexLive.state && window.ApexLive.state.snap && window.ApexLive.state.snap.app_version === '26.1.1'",
+                        "() => window.ApexLive && window.ApexLive.state && window.ApexLive.state.snap && window.ApexLive.state.snap.app_version === '26.2.0'",
                         timeout=15000,
                     )
                     _assert_clean_page(page, errors, f"{vp_name} owner prime #/home")
@@ -714,7 +718,7 @@ def test_gate8_playwright_all_8_workspaces_3_editions_3_roles_3_viewports_behind
                     _go(page, stub.url, "#/intafaced")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
                     page.wait_for_timeout(350)
-                    assert page.locator("#brand-edition").text_content().startswith("APEX INTAFACED · v26.1.1")
+                    assert page.locator("#brand-edition").text_content().startswith("APEX INTAFACED · v26.2.0")
                     _assert_clean_page(page, errors, f"{vp_name} owner intafaced #/intafaced")
                     ctx.close()
 
@@ -743,7 +747,7 @@ def test_gate8_playwright_all_8_workspaces_3_editions_3_roles_3_viewports_behind
                     _go(page, stub.url, "#/licensed")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
                     page.wait_for_timeout(350)
-                    assert page.locator("#brand-edition").text_content().startswith("APEX TERMINAL · v26.1.1")
+                    assert page.locator("#brand-edition").text_content().startswith("APEX TERMINAL · v26.2.0")
                     for lic_route in ("#/licensed", "#/licensed/markets", "#/licensed/algos", "#/licensed/costs"):
                         page.evaluate("(h) => { location.hash = h; }", lic_route)
                         page.wait_for_timeout(250)

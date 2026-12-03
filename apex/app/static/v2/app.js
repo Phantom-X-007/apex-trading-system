@@ -576,6 +576,7 @@ const UI = { money: (_savedMoney === "live" || _savedMoney === "paper") ? _saved
   wrTab: "radar",
   wrOrient: "vertical",
   wrGateFilter: "ALL",
+  wrStage1Filter: "ALL",
   intelFilter: "ALL",
   stratOrg: { search: "", status: "ALL", desk: "ALL", venue: "ALL" },
   deskLayout: ["ALL", "TRADING", "RISK_WAR", "ARB_OEV", "QUANT_ADMIN", "OPTIONS_MM", "TREASURY_CREDIT"].includes(String(store.get("deskLayout", "ALL") || "ALL").toUpperCase()) ? String(store.get("deskLayout", "ALL") || "ALL").toUpperCase() : "ALL",
@@ -1706,7 +1707,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.1.1</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.2.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -3850,6 +3851,13 @@ function warRoomHtml() {
   const profitGasHtml = hasWR && typeof window.ApexWarRoom.renderProfitWaterfallGasWatchdogHtml === "function"
     ? window.ApexWarRoom.renderProfitWaterfallGasWatchdogHtml(wr, { theme: UI.themeId, edition: UI.edition })
     : "";
+  const stage1FleetHtml = hasWR && typeof window.ApexWarRoom.renderStage1FleetCommand === "function"
+    ? window.ApexWarRoom.renderStage1FleetCommand(wr.stage1_live_fleet || null, {
+        theme: UI.themeId,
+        edition: UI.edition,
+        filter: UI.wrStage1Filter || "ALL",
+      })
+    : "";
 
   const tab = UI.wrTab || "radar";
   const orient = UI.wrOrient === "horizontal" ? "horizontal" : "vertical";
@@ -3968,6 +3976,8 @@ function warRoomHtml() {
       </div>
       <div class="row">${goLiveHtml}</div>
     </div>
+
+    ${stage1FleetHtml}
   </div>`;
 }
 
@@ -6002,7 +6012,8 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–58 v26.1.1 Liquid-Glass Atelier, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–59 v26.2.0 Liquid-Glass Atelier, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  out.push({ mnemonic: "STAGE1", label: "Stage 1 Zero-Collateral MEV & Liquidation Live Fleet Command (14 Sleeves · 3 Contracts)", hint: "STAGE1 · MEV FLEET", go: "#/risk/warroom", focusSel: '[data-war-room="stage1-live-fleet"]' });
   out.push({ mnemonic: "FRONTIERS", label: "F01–F08 Causal Frontiers & Real-Lake Certification Truth Table", hint: "FRONTIERS · F01–F08", go: "#/risk/limits", focusSel: '[data-v23-frontiers-truth="1"]' });
   out.push({ mnemonic: "LIVERAILS", label: "7-Venue Live-Rail Readiness Matrix (74/74 Active -> 7 Disarmed Rails · 31 Retired Locked)", hint: "LIVERAILS · 7 RAILS", go: "#/strategies/stacks", focusSel: '[data-v23-1-live-rail-matrix="1"]' });
   out.push({ mnemonic: "LAKE20", label: "20/20 Data Lake 100% Utilization Suite (Wave 50-5 · 9 Causal Pillar Books)", hint: "LAKE20 · 20/20", go: "#/home/neural", focusSel: '[data-v23-1-lake-20="1"]' });
@@ -6878,6 +6889,15 @@ document.addEventListener("click", (e) => {
     const next = wrg.dataset.wrGfilter || "ALL";
     if (["ALL", "PASS", "WARN", "BLOCK"].includes(next) && UI.wrGateFilter !== next) {
       UI.wrGateFilter = next;
+      render();
+    }
+    return;
+  }
+  const s1f = e.target.closest("[data-stage1-filter]");
+  if (s1f) {
+    const next = String(s1f.dataset.stage1Filter || "ALL").toUpperCase();
+    if (["ALL", "TOKYO", "SOLANA", "ATTENTION"].includes(next) && UI.wrStage1Filter !== next) {
+      UI.wrStage1Filter = next;
       render();
     }
     return;

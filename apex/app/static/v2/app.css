@@ -1004,3 +1004,67 @@ pre.block { font-size: 12px; }
 .ladder-stage > summary { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .ladder-todo { margin: 0 0 4px; padding-left: 16px; }
 .ladder-todo li { margin: 2px 0; overflow-wrap: anywhere; }
+
+/* Wave 59 v26.2.0 Stage 1 Zero-Collateral Live Fleet & Liquidation Command Panel */
+.wr-stage1-fleet { display: flex; flex-direction: column; gap: 14px; padding: 16px; border-radius: 14px; min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
+.wr-stage1-fleet *, .wr-stage1-fleet *::before, .wr-stage1-fleet *::after { box-sizing: border-box; }
+.wr-stage1-fleet:focus { outline: none; }
+.wr-stage1-fleet.iw-focus-pulse { box-shadow: inset 0 0 0 1px var(--acid), 0 0 0 2px var(--acid); }
+.s1f-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px 16px; flex-wrap: wrap; min-width: 0; }
+.s1f-header-title { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 320px; }
+.s1f-subtitle { margin: 0; line-height: 1.45; overflow-wrap: anywhere; }
+.s1f-posture-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.s1f-halt-banner { display: flex; align-items: center; gap: 8px; padding: 10px 13px; border-radius: 10px; background: var(--bad-bg); border: 1px solid var(--danger); color: var(--down); font-size: 12.5px; line-height: 1.45; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.s1f-contracts-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; min-width: 0; max-width: 100%; }
+.s1f-contract-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 11px; background: rgba(8, 13, 11, 0.84); border: 1px solid rgba(214, 248, 210, 0.11); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.s1f-contract-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.s1f-contract-title-wrap { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 160px; }
+.s1f-contract-name { margin: 0; font-size: 13px; font-weight: 700; color: var(--text); line-height: 1.3; word-break: break-word; overflow-wrap: anywhere; }
+.s1f-contract-scope { line-height: 1.35; overflow-wrap: anywhere; }
+.s1f-contract-desc { margin: 0; line-height: 1.45; overflow-wrap: anywhere; }
+.s1f-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; min-width: 0; max-width: 100%; }
+.s1f-kpi { display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border-radius: 10px; background: rgba(8, 13, 11, 0.78); border: 1px solid var(--line); min-width: 0; overflow-wrap: anywhere; }
+.s1f-kpi-k { font-size: 10.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.s1f-kpi-v { font-size: 15px; font-weight: 700; line-height: 1.25; color: var(--text); }
+.s1f-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.s1f-filters { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.s1f-filter-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line); background: rgba(10, 15, 13, 0.82); color: var(--soft); font: 600 12px var(--sans); cursor: pointer; white-space: nowrap; transition: border-color .15s var(--ease), background .15s var(--ease), color .15s var(--ease); }
+.s1f-filter-btn:hover { color: var(--text); border-color: var(--edge); background: var(--hover); }
+.s1f-filter-btn.is-on, .s1f-filter-btn[aria-pressed="true"] { background: var(--acid); color: var(--bg); border-color: var(--acid); font-weight: 700; }
+.s1f-filter-cnt { font-family: var(--mono); font-size: 11px; opacity: .85; }
+.s1f-fleet-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-width: 0; max-width: 100%; }
+.s1f-sleeve-card { display: flex; flex-direction: column; gap: 9px; padding: 12px 14px; border-radius: 11px; background: rgba(8, 13, 11, 0.86); border: 1px solid var(--line); border-left: 3px solid var(--edge); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.s1f-sleeve-card.is-warn { border-left-color: var(--warn); }
+.s1f-sleeve-card.is-alert { border-left-color: var(--danger); background: rgba(34, 14, 18, 0.82); }
+.s1f-sleeve-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.s1f-sleeve-id-wrap { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 180px; }
+.s1f-sleeve-label { margin: 0; font-size: 13.5px; font-weight: 700; color: var(--text); line-height: 1.3; overflow-wrap: anywhere; }
+.s1f-sleeve-id { overflow-wrap: anywhere; }
+.s1f-sleeve-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.s1f-sleeve-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.s1f-rail { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 6px; background: rgba(255, 255, 255, .04); border: 1px solid var(--line); color: var(--text2); max-width: 100%; overflow-wrap: anywhere; }
+.s1f-gas-box { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 8px; background: rgba(4, 7, 6, 0.68); border: 1px solid var(--line); min-width: 0; max-width: 100%; }
+.s1f-gas-top { display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap; min-width: 0; }
+.s1f-gas-val { color: var(--text); font-weight: 600; }
+.s1f-gas-track { position: relative; width: 100%; height: 7px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.s1f-gas-fill { display: block; height: 100%; border-radius: 999px; transition: width .2s var(--ease); }
+.s1f-gas-floor-mark { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: rgba(255, 255, 255, 0.45); pointer-events: none; }
+.s1f-tags-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.s1f-tag { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 5px; background: rgba(255, 255, 255, .035); border: 1px solid var(--line); color: var(--soft); font: 600 10.5px var(--mono); letter-spacing: .02em; max-width: 100%; overflow-wrap: anywhere; }
+.s1f-empty { display: flex; flex-direction: column; gap: 5px; padding: 14px 16px; border-radius: 10px; background: rgba(8, 13, 11, 0.78); border: 1px dashed var(--edge); color: var(--text); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.s1f-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding-top: 8px; border-top: 1px solid var(--line); min-width: 0; }
+[data-theme="bloomberg-amber"] .s1f-contract-card,
+[data-theme="bloomberg-amber"] .s1f-kpi,
+[data-theme="bloomberg-amber"] .s1f-sleeve-card { background: var(--bg); border-color: var(--line); }
+@media (max-width: 1100px) {
+  .s1f-contracts-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .s1f-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .s1f-fleet-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 768px) {
+  .wr-stage1-fleet { padding: 12px; gap: 11px; }
+  .s1f-contracts-grid, .s1f-kpis, .s1f-fleet-grid { grid-template-columns: 1fr; }
+  .s1f-filters { width: 100%; }
+  .s1f-filter-btn { min-height: 44px; flex: 1 1 calc(50% - 6px); padding: 0 10px; font-size: 12px; }
+  .s1f-sleeve-card, .s1f-contract-card { padding: 11px 12px; }
+}

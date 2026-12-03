@@ -4,6 +4,8 @@
      2. renderLiquidationMagnetBar(canvas, clusters, opts)  — HiDPI Canvas Liquidation-Cluster Magnet Ladder
      3. renderAiCouncilRoom(council, opts)                  — Escaped HTML Multi-Model AI Council War-Room
      4. renderGoLiveMissionControl(report, opts)            — Escaped HTML Go-Live 10-Gate Mission Control
+     5. renderProfitWaterfallGasWatchdogHtml(payload, opts) — Escaped HTML Unified Profit Waterfall & Gas Watchdog
+     6. renderStage1FleetCommand(fleet, opts)               — Escaped HTML Stage 1 Zero-Collateral Live Fleet & Liquidation Command
 
    Strict invariants:
      - Zero external dependencies, zero remote URLs, zero network calls.
@@ -2244,11 +2246,538 @@
     );
   }
 
+  /* ------------------------------------------------------------------ 7c. Wave 59 v26.2.0 Stage 1 Live Fleet & Liquidation Command */
+  const STAGE1_CONTRACTS = Object.freeze([
+    Object.freeze({
+      id: "v25_sealed",
+      name: "ApexAtomicFlashExecutor",
+      badge: "v2.5 Sealed 18/18",
+      tone: "ok",
+      scope: "HyperEVM & Multi-Chain Zero-Principal Liquidations",
+      summary: "Immutable sealed bytecode (18/18 launch lock), Aave V3 / Morpho Blue atomic flash-loan liquidations, profit swept to cold treasury.",
+      tags: Object.freeze(["18/18 SEALED", "ZERO PRINCIPAL", "COLD TREASURY SWEEP"]),
+    }),
+    Object.freeze({
+      id: "v3_executor",
+      name: "ApexAtomicFlashExecutorV3",
+      badge: "4-Path Additive V3",
+      tone: "info",
+      scope: "UniV4 / Morpho / Balancer / Aave / Euler / PreLiq / Batch",
+      summary: "Additive 4-path zero-principal router: UniV4 PoolManager.unlock, 0-bp Morpho/Balancer/Euler & Aave flash loans, Morpho PreLiq, and atomic Batch.",
+      tags: Object.freeze(["4-PATH ATOMIC", "ZERO APPROVAL RESET", "ALLOWLIST ONLY"]),
+    }),
+    Object.freeze({
+      id: "redstone_atom",
+      name: "ApexRedStoneAtomAdapter",
+      badge: "EIP-191 OEV 78–86%",
+      tone: "warn",
+      scope: "RedStone Atom OEV Liquidation Auction Adapter",
+      summary: "Fronts a second unchanged sealed executor with operator EIP-191 signed callbacks, first-price OEV 78–86% bid band, per-tx/daily caps & single-use bidId.",
+      tags: Object.freeze(["EIP-191 SIGNED", "OEV 78–86%", "SINGLE-USE BIDID"]),
+    }),
+  ]);
+
+  function _s1FmtGas(val, floor) {
+    const n = toFinite(val, NaN);
+    if (!Number.isFinite(n) || n < 0) return "–";
+    const ref = Number.isFinite(floor) && floor > 0 ? floor : n;
+    const dec = ref >= 50 ? 1 : (ref >= 1 ? 2 : 4);
+    return n.toFixed(dec);
+  }
+
+  function _s1NormalizeSleeve(item, idx, globalHalt) {
+    const raw = item && typeof item === "object" ? item : {};
+    const id = String(raw.id || raw.bot_id || raw.sleeve_id || ("stage1_" + (idx + 1))).trim();
+    const label = String(raw.label || raw.name || id).trim();
+    const hostRaw = String(raw.host_profile || raw.hostProfile || raw.profile || "TOKYO").trim().toUpperCase();
+    const hostProfile = hostRaw.indexOf("SOL") >= 0 ? "SOLANA" : (hostRaw.indexOf("TOKYO") >= 0 ? "TOKYO" : (hostRaw || "TOKYO"));
+    const executionRail = String(raw.execution_rail || raw.executionRail || raw.rail || raw.venue || "Zero-Cap Atomic Rail").trim();
+    const liveSignerReady = Boolean(
+      raw.live_signer_ready === true ||
+      raw.liveSignerReady === true ||
+      raw.signer_ready === true
+    );
+    const armed = Boolean(raw.armed === true || raw.live_armed === true || raw.liveArmed === true);
+
+    const haltRaw = String(raw.halt_state || raw.haltState || raw.state || raw.status || "").trim().toUpperCase();
+    const isGlobalHalt = Boolean(globalHalt) || haltRaw.indexOf("GLOBAL_HALT") >= 0;
+    const isHalted = !isGlobalHalt && (
+      raw.halted === true ||
+      haltRaw.indexOf("HALT") >= 0 ||
+      haltRaw.indexOf("QUARANTIN") >= 0 ||
+      haltRaw.indexOf("BREACH") >= 0 ||
+      haltRaw === "STOPPED"
+    );
+
+    const gasAsset = String(raw.gas_asset || raw.gasAsset || raw.asset || "ETH").trim().toUpperCase();
+    const gasBalRaw = raw.gas_balance !== undefined ? raw.gas_balance : (raw.gasBalance !== undefined ? raw.gasBalance : raw.observed);
+    const gasFloorRaw = raw.gas_floor !== undefined ? raw.gas_floor : (raw.gasFloor !== undefined ? raw.gasFloor : raw.floor);
+    const gasBalance = toFinite(gasBalRaw, NaN);
+    const gasFloor = toFinite(gasFloorRaw, NaN);
+    const hasGasBalance = Number.isFinite(gasBalance) && gasBalance >= 0;
+    const hasGasFloor = Number.isFinite(gasFloor) && gasFloor > 0;
+
+    const explicitGasStatus = String(raw.gas_status || raw.gasStatus || "").trim().toUpperCase();
+    let gasStatus = explicitGasStatus;
+    if (!gasStatus) {
+      if (hasGasBalance && hasGasFloor) {
+        if (gasBalance < gasFloor) gasStatus = "GAS_FLOOR_BREACHED";
+        else if (gasBalance < gasFloor * 1.5) gasStatus = "LOW_GAS";
+        else gasStatus = "OK";
+      } else if (armed) {
+        gasStatus = "MISSING_TELEMETRY_FAIL_CLOSED";
+      } else {
+        gasStatus = "UNREPORTED_PAPER";
+      }
+    }
+
+    const gasBreached =
+      raw.gas_breached === true ||
+      gasStatus.indexOf("BREACH") >= 0 ||
+      gasStatus.indexOf("BELOW_FLOOR") >= 0 ||
+      gasStatus.indexOf("FAIL_CLOSED") >= 0;
+    const gasLow = !gasBreached && (gasStatus === "LOW_GAS" || (hasGasBalance && hasGasFloor && gasBalance < gasFloor * 1.5));
+
+    let gasPct = 0;
+    if (hasGasBalance && hasGasFloor) {
+      gasPct = clamp((gasBalance / (gasFloor * 2)) * 100, 0, 100);
+    } else if (hasGasBalance && gasBalance > 0) {
+      gasPct = 100;
+    }
+
+    const signerLockActive = Boolean(
+      raw.signer_lock_active === true ||
+      raw.signerLockActive === true ||
+      raw.signer_lock === true
+    );
+    const pendingJournalRaw = raw.pending_journal_count !== undefined
+      ? raw.pending_journal_count
+      : (raw.pendingJournalCount !== undefined ? raw.pendingJournalCount : raw.pending_journals);
+    const pendingJournalCount = Math.max(0, Math.round(toFinite(pendingJournalRaw, 0)));
+
+    const rawTags = Array.isArray(raw.safety_tags)
+      ? raw.safety_tags
+      : (Array.isArray(raw.safetyTags) ? raw.safetyTags : (Array.isArray(raw.tags) ? raw.tags : []));
+    const safetyTags = [];
+    for (let i = 0; i < rawTags.length && safetyTags.length < 8; i++) {
+      const tg = String(rawTags[i] == null ? "" : rawTags[i]).trim();
+      if (tg) safetyTags.push(tg);
+    }
+
+    const needsAttention = isGlobalHalt || isHalted || gasBreached || gasLow || armed || pendingJournalCount > 0;
+
+    return {
+      id: id,
+      label: label,
+      hostProfile: hostProfile,
+      executionRail: executionRail,
+      liveSignerReady: liveSignerReady,
+      armed: armed,
+      haltState: haltRaw || (isGlobalHalt ? "GLOBAL_HALT" : (isHalted ? "HALTED" : (armed ? "ARMED" : "DISARMED"))),
+      isGlobalHalt: isGlobalHalt,
+      isHalted: isHalted,
+      gasAsset: gasAsset,
+      gasBalance: hasGasBalance ? gasBalance : null,
+      gasFloor: hasGasFloor ? gasFloor : null,
+      gasStatus: gasStatus,
+      gasBreached: gasBreached,
+      gasLow: gasLow,
+      gasPct: gasPct,
+      signerLockActive: signerLockActive,
+      pendingJournalCount: pendingJournalCount,
+      safetyTags: safetyTags,
+      needsAttention: needsAttention,
+    };
+  }
+
+  function normalizeStage1Fleet(raw) {
+    const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+    const rawList = src
+      ? (Array.isArray(src.sleeves)
+          ? src.sleeves
+          : (Array.isArray(src.bots)
+              ? src.bots
+              : (Array.isArray(src.runners) ? src.runners : (Array.isArray(src.items) ? src.items : []))))
+      : [];
+
+    const ghObj = src && src.global_halt && typeof src.global_halt === "object" ? src.global_halt : null;
+    const globalHalt = Boolean(
+      src && (
+        src.global_halt === true ||
+        src.global_halt_active === true ||
+        src.globalHalt === true ||
+        (ghObj && ghObj.active === true)
+      )
+    );
+    const globalHaltReason = ghObj && ghObj.reason
+      ? String(ghObj.reason)
+      : (src && src.global_halt_reason ? String(src.global_halt_reason) : "");
+
+    const sleeves = rawList.map(function (item, i) {
+      return _s1NormalizeSleeve(item, i, globalHalt);
+    });
+
+    const lockObj = src && (src.sealed_lock || src.launch_lock || src.mev_launch_lock);
+    const lockChecked = lockObj && typeof lockObj === "object"
+      ? Math.max(0, Math.round(toFinite(lockObj.checked_files !== undefined ? lockObj.checked_files : lockObj.verified_files, 18)))
+      : (src && src.sealed_lock_count !== undefined ? Math.max(0, Math.round(toFinite(src.sealed_lock_count, 18))) : 18);
+    const lockTotal = lockObj && typeof lockObj === "object"
+      ? Math.max(1, Math.round(toFinite(lockObj.locked_file_count !== undefined ? lockObj.locked_file_count : lockObj.expected_files, 18)))
+      : (src && src.sealed_lock_total !== undefined ? Math.max(1, Math.round(toFinite(src.sealed_lock_total, 18))) : 18);
+    const lockOk = lockObj && typeof lockObj === "object"
+      ? !(lockObj.verified === false || lockObj.ok === false || lockObj.all_files_verified === false || String(lockObj.status || "").toUpperCase() === "TAMPERED" || String(lockObj.status || "").toUpperCase() === "BREACH")
+      : !(src && (src.sealed_lock_ok === false || src.sealed_lock_verified === false));
+
+    const driftBlocked = !(src && (src.drift_blocked === false || src.drift_hard_blocked === false || src.drift_guard_blocked === false));
+    const m2Active = !(src && (src.m2_active === false || src.m2_gate_active === false || src.m2_protection_active === false));
+
+    let armedCount = 0;
+    let haltedCount = 0;
+    let signerReadyCount = 0;
+    let gasBreachedCount = 0;
+    let gasLowCount = 0;
+    let locksActiveCount = 0;
+    let pendingJournalsTotal = 0;
+    let tokyoCount = 0;
+    let solanaCount = 0;
+    let attentionCount = 0;
+
+    for (let i = 0; i < sleeves.length; i++) {
+      const s = sleeves[i];
+      if (s.armed) armedCount += 1;
+      if (s.isGlobalHalt || s.isHalted) haltedCount += 1;
+      if (s.liveSignerReady) signerReadyCount += 1;
+      if (s.gasBreached) gasBreachedCount += 1;
+      else if (s.gasLow) gasLowCount += 1;
+      if (s.signerLockActive) locksActiveCount += 1;
+      pendingJournalsTotal += s.pendingJournalCount;
+      if (s.hostProfile === "SOLANA") solanaCount += 1;
+      else tokyoCount += 1;
+      if (s.needsAttention) attentionCount += 1;
+    }
+
+    const fleetArmed = Boolean(
+      (src && (src.armed === true || src.fleet_live_armed === true || src.any_armed === true)) ||
+      armedCount > 0
+    );
+
+    /* Merge optional dynamic contract metadata onto the 3 canonical Stage 1 smart contracts. */
+    const rawContracts = src && src.contracts ? src.contracts : null;
+    const contractById = Object.create(null);
+    if (Array.isArray(rawContracts)) {
+      for (let i = 0; i < rawContracts.length; i++) {
+        const c = rawContracts[i];
+        if (c && typeof c === "object") {
+          const cid = String(c.id || c.name || "").trim().toLowerCase();
+          if (cid) contractById[cid] = c;
+        }
+      }
+    } else if (rawContracts && typeof rawContracts === "object") {
+      const cKeys = Object.keys(rawContracts);
+      for (let i = 0; i < cKeys.length; i++) {
+        const ck = cKeys[i];
+        if (rawContracts[ck] && typeof rawContracts[ck] === "object") {
+          contractById[ck.toLowerCase()] = rawContracts[ck];
+        }
+      }
+    }
+
+    const contracts = STAGE1_CONTRACTS.map(function (base) {
+      const dyn = contractById[base.id] || contractById[base.name.toLowerCase()] || null;
+      const dynTags = dyn && Array.isArray(dyn.tags) ? dyn.tags.map(function (x) { return String(x == null ? "" : x).trim(); }).filter(Boolean) : base.tags.slice();
+      const statusLabel = dyn && dyn.status ? String(dyn.status).trim() : (base.id === "v25_sealed" ? (lockOk ? (lockChecked + "/" + lockTotal + " SEALED") : "LOCK BREACH") : base.badge);
+      const tone = base.id === "v25_sealed" && !lockOk ? "bad" : (dyn && dyn.tone ? String(dyn.tone).trim().toLowerCase() : base.tone);
+      return {
+        id: base.id,
+        name: dyn && dyn.name ? String(dyn.name) : base.name,
+        badge: dyn && dyn.badge ? String(dyn.badge) : base.badge,
+        statusLabel: statusLabel,
+        tone: tone === "ok" || tone === "info" || tone === "warn" || tone === "bad" ? tone : base.tone,
+        scope: dyn && dyn.scope ? String(dyn.scope) : base.scope,
+        summary: dyn && dyn.summary ? String(dyn.summary) : base.summary,
+        tags: dynTags.slice(0, 5),
+      };
+    });
+
+    const hasSnapshot = Boolean(src && (sleeves.length > 0 || src.available === true || src.schema));
+    const generatedAt = src ? String(src.generated_at_utc || src.updated_at_utc || src.as_of_utc || "").trim() : "";
+
+    return {
+      hasSnapshot: hasSnapshot,
+      sleeves: sleeves,
+      contracts: contracts,
+      fleetArmed: fleetArmed,
+      globalHalt: globalHalt,
+      globalHaltReason: globalHaltReason,
+      lockOk: lockOk,
+      lockChecked: lockChecked,
+      lockTotal: lockTotal,
+      driftBlocked: driftBlocked,
+      m2Active: m2Active,
+      armedCount: armedCount,
+      haltedCount: haltedCount,
+      signerReadyCount: signerReadyCount,
+      gasBreachedCount: gasBreachedCount,
+      gasLowCount: gasLowCount,
+      locksActiveCount: locksActiveCount,
+      pendingJournalsTotal: pendingJournalsTotal,
+      tokyoCount: tokyoCount,
+      solanaCount: solanaCount,
+      attentionCount: attentionCount,
+      generatedAt: generatedAt,
+      raw: src || {},
+    };
+  }
+
+  function renderStage1FleetCommand(fleet, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const esc = escapeHtml;
+    if (String(o.edition || "").toLowerCase() === "terminal") {
+      return '<div class="small muted v23-firewalled" data-war-room="stage1-live-fleet" data-stage1-firewalled="true">Stage 1 Zero-Collateral MEV &amp; Liquidation Fleet is an internal desk view and is not included in APEX TERMINAL.</div>';
+    }
+    const T = resolveTheme(null, o);
+    const m = normalizeStage1Fleet(fleet);
+    const activeFilter = String(o.filter || o.hostFilter || "ALL").trim().toUpperCase();
+    const validFilter = activeFilter === "TOKYO" || activeFilter === "SOLANA" || activeFilter === "ATTENTION" ? activeFilter : "ALL";
+
+    const armTone = m.fleetArmed ? "warn" : "ok";
+    const armText = m.fleetArmed
+      ? (m.sleeves.length > 0 ? ("ARMED · " + m.armedCount + "/" + m.sleeves.length) : "ARMED")
+      : "DISARMED";
+    const ghTone = m.globalHalt ? "bad" : "ok";
+    const ghText = m.globalHalt ? "GLOBAL_HALT ACTIVE" : "GLOBAL_HALT CLEAR";
+    const lockTone = m.lockOk ? "ok" : "bad";
+    const lockText = m.lockOk
+      ? (m.lockChecked + "/" + m.lockTotal + " SEALED LOCK")
+      : (m.lockChecked + "/" + m.lockTotal + " LOCK BREACH");
+    const driftTone = m.driftBlocked ? "info" : "bad";
+    const driftText = m.driftBlocked ? "DRIFT BLOCKED" : "DRIFT GUARD CHECK";
+    const m2Tone = m.m2Active ? "ok" : "warn";
+    const m2Text = m.m2Active ? "M2 ACTIVE" : "M2 INACTIVE";
+
+    const contractsHtml = m.contracts.map(function (c) {
+      const tagChips = c.tags.map(function (tg) {
+        return '<span class="s1f-tag">' + esc(tg) + '</span>';
+      }).join("");
+      return (
+        '<article class="s1f-contract-card" data-stage1-contract="' + esc(c.id) + '">' +
+          '<div class="s1f-contract-head">' +
+            '<div class="s1f-contract-title-wrap">' +
+              '<h3 class="s1f-contract-name mono">' + esc(c.name) + '</h3>' +
+              '<div class="s1f-contract-scope small soft">' + esc(c.scope) + '</div>' +
+            '</div>' +
+            '<span class="pill ' + esc(c.tone) + '" data-stage1-contract-badge="' + esc(c.id) + '">' + esc(c.badge) + '</span>' +
+          '</div>' +
+          '<p class="s1f-contract-desc small muted">' + esc(c.summary) + '</p>' +
+          '<div class="s1f-tags-row">' + tagChips + '</div>' +
+        '</article>'
+      );
+    }).join("");
+
+    const filteredSleeves = m.sleeves.filter(function (s) {
+      if (validFilter === "TOKYO") return s.hostProfile !== "SOLANA";
+      if (validFilter === "SOLANA") return s.hostProfile === "SOLANA";
+      if (validFilter === "ATTENTION") return s.needsAttention;
+      return true;
+    });
+
+    const filterDefs = [
+      ["ALL", "All Sleeves", m.sleeves.length],
+      ["TOKYO", "Tokyo", m.tokyoCount],
+      ["SOLANA", "Solana", m.solanaCount],
+      ["ATTENTION", "Attention", m.attentionCount],
+    ];
+    const filterBarHtml = filterDefs.map(function (fd) {
+      const isSelected = validFilter === fd[0];
+      return (
+        '<button type="button" class="s1f-filter-btn' + (isSelected ? " is-on" : "") + '" ' +
+        'data-stage1-filter="' + esc(fd[0]) + '" aria-pressed="' + (isSelected ? "true" : "false") + '">' +
+          esc(fd[1]) + ' <span class="s1f-filter-cnt">' + fd[2] + '</span>' +
+        '</button>'
+      );
+    }).join("");
+
+    const sleeveCardsHtml = filteredSleeves.map(function (s) {
+      let statePillCls = "pill ok";
+      let statePillTxt = "DISARMED";
+      if (s.isGlobalHalt) {
+        statePillCls = "pill bad";
+        statePillTxt = "GLOBAL_HALT";
+      } else if (s.isHalted) {
+        statePillCls = "pill bad";
+        statePillTxt = s.haltState.indexOf("HALT") >= 0 && s.haltState !== "HALTED"
+          ? ("HALTED · " + s.haltState)
+          : "HALTED";
+      } else if (s.armed) {
+        statePillCls = "pill warn";
+        statePillTxt = "ARMED";
+      }
+
+      const hostTone = s.hostProfile === "SOLANA" ? "info" : "";
+      const signerCls = s.liveSignerReady ? "pill ok" : "pill";
+      const signerTxt = s.liveSignerReady ? "SIGNER READY" : "SHADOW / READ-ONLY";
+      const lockPillCls = s.signerLockActive ? "pill info" : "pill";
+      const lockPillTxt = s.signerLockActive ? "LOCK ACTIVE" : "LOCK IDLE";
+      const journalCls = s.pendingJournalCount > 0 ? "pill warn" : "pill";
+      const journalTxt = s.pendingJournalCount + " pending journal" + (s.pendingJournalCount === 1 ? "" : "s");
+
+      const gasTone = s.gasBreached ? "bad" : (s.gasLow ? "warn" : (s.gasBalance !== null ? "ok" : ""));
+      const gasStatusLabel = s.gasBreached
+        ? (s.gasStatus.indexOf("FAIL_CLOSED") >= 0 ? "FAIL-CLOSED" : "GAS BREACH")
+        : (s.gasLow ? "LOW GAS" : (s.gasBalance !== null ? "GAS OK" : "PAPER / UNREPORTED"));
+      const gasValText = _s1FmtGas(s.gasBalance, s.gasFloor) + " / " + _s1FmtGas(s.gasFloor, s.gasFloor) + " " + s.gasAsset;
+      const barFillCol = s.gasBreached
+        ? ("var(--danger," + T.danger + ")")
+        : (s.gasLow ? ("var(--warn," + T.warn + ")") : (s.gasBalance !== null ? ("var(--up," + T.up + ")") : ("var(--muted," + T.muted + ")")));
+
+      const safetyHtml = s.safetyTags.length
+        ? s.safetyTags.map(function (tg) {
+            return '<span class="s1f-tag">' + esc(tg) + '</span>';
+          }).join("")
+        : '<span class="s1f-tag">fail-closed</span>';
+
+      const cardToneCls = (s.isGlobalHalt || s.isHalted || s.gasBreached)
+        ? " is-alert"
+        : (s.armed || s.gasLow || s.pendingJournalCount > 0 ? " is-warn" : "");
+
+      return (
+        '<article class="s1f-sleeve-card' + cardToneCls + '" ' +
+        'data-stage1-sleeve="' + esc(s.id) + '" ' +
+        'data-stage1-host="' + esc(s.hostProfile) + '" ' +
+        'data-stage1-halt="' + esc(s.haltState) + '" ' +
+        'data-stage1-gas-status="' + esc(s.gasStatus) + '">' +
+          '<div class="s1f-sleeve-head">' +
+            '<div class="s1f-sleeve-id-wrap">' +
+              '<h4 class="s1f-sleeve-label">' + esc(s.label) + '</h4>' +
+              '<span class="s1f-sleeve-id mono small muted">' + esc(s.id) + '</span>' +
+            '</div>' +
+            '<div class="s1f-sleeve-pills">' +
+              '<span class="pill ' + esc(hostTone) + '" data-stage1-host-pill="1">' + esc(s.hostProfile) + '</span>' +
+              '<span class="' + statePillCls + '" data-stage1-state-pill="1">' + esc(statePillTxt) + '</span>' +
+            '</div>' +
+          '</div>' +
+
+          '<div class="s1f-sleeve-meta">' +
+            '<span class="s1f-rail mono small">' + esc(s.executionRail) + '</span>' +
+            '<span class="' + signerCls + '" data-stage1-signer="1">' + esc(signerTxt) + '</span>' +
+            '<span class="' + lockPillCls + '" data-stage1-lock="1">' + ICONS.lock + ' ' + esc(lockPillTxt) + '</span>' +
+            '<span class="' + journalCls + '" data-stage1-journal="1">' + esc(journalTxt) + '</span>' +
+          '</div>' +
+
+          '<div class="s1f-gas-box" data-stage1-gas-box="1">' +
+            '<div class="s1f-gas-top">' +
+              '<span class="small muted">Gas Reserve (' + esc(s.gasAsset) + ')</span>' +
+              '<span class="s1f-gas-val mono small">' + esc(gasValText) + '</span>' +
+              '<span class="pill ' + esc(gasTone) + '" data-stage1-gas-pill="1">' + esc(gasStatusLabel) + '</span>' +
+            '</div>' +
+            '<div class="s1f-gas-track" role="progressbar" aria-label="Gas balance versus floor for ' + esc(s.id) + '" ' +
+            'aria-valuenow="' + s.gasPct.toFixed(0) + '" aria-valuemin="0" aria-valuemax="100">' +
+              '<i class="s1f-gas-fill" style="width:' + s.gasPct.toFixed(1) + '%;background:' + barFillCol + ';"></i>' +
+              '<span class="s1f-gas-floor-mark" aria-hidden="true"></span>' +
+            '</div>' +
+          '</div>' +
+
+          '<div class="s1f-tags-row" data-stage1-safety-tags="1">' + safetyHtml + '</div>' +
+        '</article>'
+      );
+    }).join("");
+
+    const kpiStripHtml = m.sleeves.length > 0
+      ? '<div class="s1f-kpis" data-stage1-kpis="1">' +
+          '<div class="s1f-kpi">' +
+            '<span class="s1f-kpi-k">Stage 1 Sleeves</span>' +
+            '<strong class="s1f-kpi-v wow-num">' + m.sleeves.length + ' total</strong>' +
+            '<span class="small muted">' + m.tokyoCount + ' Tokyo · ' + m.solanaCount + ' Solana</span>' +
+          '</div>' +
+          '<div class="s1f-kpi">' +
+            '<span class="s1f-kpi-k">Live Signers Ready</span>' +
+            '<strong class="s1f-kpi-v wow-num ' + (m.signerReadyCount > 0 ? "up" : "") + '">' + m.signerReadyCount + '/' + m.sleeves.length + '</strong>' +
+            '<span class="small muted">' + m.armedCount + ' armed · ' + m.haltedCount + ' halted</span>' +
+          '</div>' +
+          '<div class="s1f-kpi">' +
+            '<span class="s1f-kpi-k">Gas-Floor Watchdog</span>' +
+            '<strong class="s1f-kpi-v wow-num ' + (m.gasBreachedCount > 0 ? "down" : (m.gasLowCount > 0 ? "warn-t" : "up")) + '">' +
+              esc(m.gasBreachedCount > 0 ? (m.gasBreachedCount + " BREACHED") : (m.gasLowCount > 0 ? (m.gasLowCount + " LOW GAS") : "ALL CLEAR")) +
+            '</strong>' +
+            '<span class="small muted">Fail-closed auto-halt below reserve</span>' +
+          '</div>' +
+          '<div class="s1f-kpi">' +
+            '<span class="s1f-kpi-k">Signer Locks &amp; Journals</span>' +
+            '<strong class="s1f-kpi-v wow-num ' + (m.pendingJournalsTotal > 0 ? "warn-t" : "") + '">' + m.locksActiveCount + ' locks · ' + m.pendingJournalsTotal + ' pending</strong>' +
+            '<span class="small muted">Exclusive OS lock · durable pre-send journal</span>' +
+          '</div>' +
+        '</div>'
+      : "";
+
+    const fleetBodyHtml = m.sleeves.length > 0
+      ? '<div class="s1f-controls">' +
+          '<div class="s1f-filters" data-stage1-filters="1" role="group" aria-label="Filter Stage 1 sleeves">' + filterBarHtml + '</div>' +
+          '<span class="small muted" data-stage1-count="1">Showing ' + filteredSleeves.length + ' of ' + m.sleeves.length + ' Stage 1 sleeves</span>' +
+        '</div>' +
+        (filteredSleeves.length > 0
+          ? '<div class="s1f-fleet-grid" data-stage1-fleet-grid="1">' + sleeveCardsHtml + '</div>'
+          : '<div class="s1f-empty" data-stage1-empty-filter="1"><b>No sleeves match this filter</b><span class="small muted">Select All Sleeves to inspect every Stage 1 runner.</span></div>')
+      : '<div class="s1f-empty" data-stage1-empty="1">' +
+          '<b>Awaiting Stage 1 fleet telemetry snapshot</b>' +
+          '<span class="small muted">No Stage 1 live or paper fleet telemetry has arrived in this War Room snapshot yet. All execution signers stay fail-closed DISARMED until verified telemetry is published.</span>' +
+        '</div>';
+
+    const ghAlertHtml = m.globalHalt
+      ? '<div class="s1f-halt-banner" data-stage1-global-halt-banner="1" role="alert">' +
+          ICONS.block + ' <span><b>GLOBAL_HALT ACTIVE</b> — all Stage 1 live execution rails are halted fail-closed.' +
+          (m.globalHaltReason ? (" Reason: " + esc(m.globalHaltReason)) : "") + '</span>' +
+        '</div>'
+      : "";
+
+    return (
+      '<section class="wow-hero wr-stage1-fleet" data-war-room="stage1-live-fleet" ' +
+      'data-stage1-state="' + (m.hasSnapshot ? "ready" : "awaiting") + '" ' +
+      'data-stage1-armed="' + (m.fleetArmed ? "true" : "false") + '" ' +
+      'data-stage1-global-halt="' + (m.globalHalt ? "true" : "false") + '" ' +
+      'aria-label="Stage 1 Zero-Collateral MEV and Liquidation Fleet" ' +
+      'style="border-color:var(--edge,' + T.edge + ');background-color:var(--card,' + T.card + ');color:var(--text,' + T.text + ');">' +
+        '<header class="s1f-header">' +
+          '<div class="s1f-header-title">' +
+            '<div class="wow-card-title">' +
+              ICONS.shield +
+              '<span>Stage 1 · Zero-Collateral MEV &amp; Liquidation Fleet</span>' +
+            '</div>' +
+            '<p class="small soft s1f-subtitle">Zero-principal atomic flash liquidations, OEV auctions, and multi-chain keepers — strictly disarmed by default with OS signer locks and fail-closed gas floors.</p>' +
+          '</div>' +
+          '<div class="s1f-posture-bar" data-stage1-posture-bar="1">' +
+            renderProvenanceBadgeHtml(m.raw, m.hasSnapshot ? (m.fleetArmed ? "LIVE" : "PAPER") : "OFFLINE") +
+            '<span class="pill ' + esc(armTone) + '" data-stage1-pill="arming">' + esc(armText) + '</span>' +
+            '<span class="pill ' + esc(ghTone) + '" data-stage1-pill="global-halt">' + esc(ghText) + '</span>' +
+            '<span class="pill ' + esc(lockTone) + '" data-stage1-pill="sealed-lock">' + ICONS.lock + ' ' + esc(lockText) + '</span>' +
+            '<span class="pill ' + esc(driftTone) + '" data-stage1-pill="drift">' + esc(driftText) + '</span>' +
+            '<span class="pill ' + esc(m2Tone) + '" data-stage1-pill="m2">' + esc(m2Text) + '</span>' +
+            (m.gasBreachedCount > 0 ? '<span class="pill bad" data-stage1-pill="gas-breach">' + m.gasBreachedCount + ' GAS BREACH</span>' : "") +
+          '</div>' +
+        '</header>' +
+
+        ghAlertHtml +
+
+        '<div class="s1f-contracts-grid" data-stage1-contracts="1">' +
+          contractsHtml +
+        '</div>' +
+
+        kpiStripHtml +
+        fleetBodyHtml +
+
+        '<footer class="s1f-footer small muted">' +
+          '<span>Read-Only Stage 1 Command · Zero Order Authority · Never Auto-Arms</span>' +
+          '<span class="mono">' + esc(m.generatedAt || "Awaiting snapshot timestamp") + '</span>' +
+        '</footer>' +
+      '</section>'
+    );
+  }
+
   /* ------------------------------------------------------------------ 8. Public Export (Browser + globalThis + CJS) */
   const ApexWarRoom = {
     THEME_PRESETS: THEME_PRESETS,
     PROVENANCE_TIERS: PROVENANCE_TIERS,
     GAS_FLOOR_CHAINS: GAS_FLOOR_CHAINS,
+    STAGE1_CONTRACTS: STAGE1_CONTRACTS,
     ADVISORY_LOCK_TEXT: ADVISORY_LOCK_TEXT,
     OWNER_SIGNOFF_SEAL_TEXT: OWNER_SIGNOFF_SEAL_TEXT,
     escapeHtml: escapeHtml,
@@ -2257,6 +2786,7 @@
     renderProvenanceBadgeHtml: renderProvenanceBadgeHtml,
     normalizeWaterfall: normalizeWaterfall,
     normalizeClusters: normalizeClusters,
+    normalizeStage1Fleet: normalizeStage1Fleet,
     renderPnlWaterfall: renderPnlWaterfall,
     renderLiquidationMagnetBar: renderLiquidationMagnetBar,
     renderAiCouncilRoom: renderAiCouncilRoom,
@@ -2264,6 +2794,7 @@
     renderRiskExecutiveGlanceStrip: renderRiskExecutiveGlanceStrip,
     classifyRiskSignal: classifyRiskSignal,
     renderProfitWaterfallGasWatchdogHtml: renderProfitWaterfallGasWatchdogHtml,
+    renderStage1FleetCommand: renderStage1FleetCommand,
     exportProfitWaterfallJson: exportProfitWaterfallJson,
     exportProfitWaterfallCsv: exportProfitWaterfallCsv,
   };

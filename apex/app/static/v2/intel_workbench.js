@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v26.1.1).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v26.2.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "26.1.1";
+  const VERSION = "26.2.0";
   const TOP_PROFIT_WAVE35C_WINNERS = Object.freeze([
     "SPOT_PERP_BASIS_CARRY_DN",
     "XYZ_WEEKEND_GAP_FADE_FILTERED",
@@ -3946,7 +3946,7 @@
       if (tier === "TIER_1") return st === "ACTIVE" && Number(v.tier) === 1;
       if (tier === "TIER_2") return st === "ACTIVE" && Number(v.tier) === 2;
       if (tier === "TIER_3") return st === "ACTIVE" && Number(v.tier) === 3;
-      if (tier === "GUARDS") return st === "HARD_BLOCKED" || st === "DEMO_ONLY";
+      if (tier === "GUARDS") return st === "HARD_BLOCKED" || st === "DEMO_ONLY" || st === "LIVE_AUTHORIZED_DISARMED";
       return true;
     });
   }
@@ -3955,6 +3955,7 @@
     const st = String(v && v.status || "ACTIVE").toUpperCase();
     if (st === "HARD_BLOCKED") return pill("HARD BLOCKED", "bad");
     if (st === "DEMO_ONLY") return pill("DEMO ONLY", "warn");
+    if (st === "LIVE_AUTHORIZED_DISARMED") return pill("LIVE AUTH · DISARMED", "info");
     const t = Number(v && v.tier);
     if (t === 1) return pill("TIER 1 · ZERO-CAP", "ok");
     if (t === 2) return pill("TIER 2 · CEX & PM", "info");
@@ -3967,6 +3968,7 @@
     if (p === "PASS" || p === "GATEWAY_LISTENING") return "ok";
     if (p === "REFUSED_HARD_BLOCKED" || p === "INVALID_RESPONSE") return "bad";
     if (p === "NOT_APPLICABLE_DEMO_ONLY" || p === "UNAVAILABLE" || p === "TIMEOUT" || p === "PARTIAL" || p === "HTTP_403") return "warn";
+    if (p === "LOCAL_MT5_BRIDGE_DISARMED") return "info";
     return "info";
   }
 
@@ -4002,7 +4004,8 @@
       const st = String(v.status || "ACTIVE").toUpperCase();
       const isBlocked = st === "HARD_BLOCKED";
       const isDemo = st === "DEMO_ONLY";
-      const isGuard = isBlocked || isDemo;
+      const isLiveAuth = st === "LIVE_AUTHORIZED_DISARMED";
+      const isGuard = isBlocked || isDemo || isLiveAuth;
       const engPct = parseFiniteNum(v.engineering_readiness_pct);
       const engPass = isNum(v.engineering_checks_passed) ? v.engineering_checks_passed : 0;
       const engTot = isNum(v.engineering_checks_total) ? v.engineering_checks_total : 6;
@@ -4010,8 +4013,10 @@
         ? pill("HARD BLOCKED", "bad") + '<div class="small muted">' + esc(v.guard_verified ? "Guard Verified" : "Blocked") + "</div>"
         : isDemo
           ? pill("DEMO ONLY", "warn") + '<div class="small muted">' + esc(v.guard_verified ? "Live Refused" : "Demo Guard") + "</div>"
-          : pill("Eng " + (engPct !== null ? engPct.toFixed(0) : "0") + "%", engPct !== null && engPct >= 100 ? "ok" : "warn") +
-            '<div class="small mono muted">' + esc(String(engPass) + "/" + String(engTot) + " checks") + "</div>";
+          : isLiveAuth
+            ? pill("LIVE AUTHORIZED", "info") + '<div class="small muted">' + esc(v.guard_verified ? "Bridge Disarmed" : "Disarmed Guard") + "</div>"
+            : pill("Eng " + (engPct !== null ? engPct.toFixed(0) : "0") + "%", engPct !== null && engPct >= 100 ? "ok" : "warn") +
+              '<div class="small mono muted">' + esc(String(engPass) + "/" + String(engTot) + " checks") + "</div>";
 
       const probeStr = String(v.public_api_probe || "NOT_REQUESTED").toUpperCase();
       const probeCell = pill(probeStr.replace(/_/g, " "), mvProbeTone(probeStr));
@@ -4020,7 +4025,9 @@
         ? pill("PERMANENTLY BLOCKED", "bad")
         : isDemo
           ? pill("DEMO / TESTER ONLY", "warn")
-          : (v.account_connected === true ? pill("CONNECTED", "ok") : pill("AWAITING CONNECTION", "warn"));
+          : isLiveAuth
+            ? pill("DISARMED (MT5 BRIDGE)", "info")
+            : (v.account_connected === true ? pill("CONNECTED", "ok") : pill("AWAITING CONNECTION", "warn"));
 
       const capNum = parseFiniteNum(v.margin_cap);
       const capCell = isBlocked
@@ -4033,14 +4040,14 @@
         ? '<div class="iw-mini-chips">' + envList.slice(0, 6).map(function (name) {
             return '<span class="v16-env-chip mono">' + esc(name) + "</span>";
           }).join("") + "</div>"
-        : '<span class="small muted">' + esc(isBlocked ? "None (Blocked)" : isDemo ? "Demo account only" : "None") + "</span>";
+        : '<span class="small muted">' + esc(isBlocked ? "None (Blocked)" : isDemo ? "Demo account only" : isLiveAuth ? "MT5 bridge env vars" : "None") + "</span>";
 
       const strats = Array.isArray(v.enabled_strategies) ? v.enabled_strategies : [];
       const stratCell = strats.length
         ? '<div class="iw-mini-chips">' + strats.slice(0, 4).map(function (s) {
             return '<span class="ops-hud-chip info">' + esc(String(s).replace(/_/g, " ")) + "</span>";
           }).join("") + "</div>"
-        : '<span class="small muted">' + esc(isBlocked ? "Zero routes permitted" : isDemo ? "MT5 strategy tester only" : "—") + "</span>";
+        : '<span class="small muted">' + esc(isBlocked ? "Zero routes permitted" : isDemo ? "MT5 strategy tester only" : isLiveAuth ? "MT5 bridge rail (disarmed)" : "—") + "</span>";
 
       const instrList = Array.isArray(v.connection_instructions) && v.connection_instructions.length
         ? v.connection_instructions
@@ -4104,6 +4111,10 @@
     }).join("");
 
     const results = renderMultiVenueConnectorResultsHtml(srcObj, { mvTier: tierFilter });
+    const mt5LiveAuth = avail && (
+      (isNum(mvSum.live_authorized_disarmed_venues_count) && mvSum.live_authorized_disarmed_venues_count > 0) ||
+      (Array.isArray(mv.venues) && mv.venues.some(function (r) { return r && String(r.status || "").toUpperCase() === "LIVE_AUTHORIZED_DISARMED"; }))
+    );
     const countTxt = results.totalCount > 0
       ? "Showing " + String(results.shownCount) + " of " + String(results.totalCount) + " venues (" + String(results.activeCount) + " active + 2 hard guards)"
       : "Offline standby · 0 venues loaded";
@@ -4120,7 +4131,7 @@
       pill(probesReq ? String(epPass) + "/" + String(epTot) + " PROBES PASS" : "PROBES OFFLINE", probesReq ? (epPass === epTot ? "ok" : "warn") : "info") +
       pill(String(connected) + "/" + String(activeTotal) + " CONNECTED", connected > 0 ? "info" : "warn") +
       pill("DRIFT HARD BLOCKED", "bad") +
-      pill("MT5 DEMO ONLY", "warn") +
+      (mt5LiveAuth ? pill("MT5 LIVE AUTH · DISARMED", "info") : pill("MT5 DEMO ONLY", "warn")) +
       pill("≤80% MARGIN CAP", "info") +
       "</div>" +
       "</div>" +
@@ -4135,7 +4146,7 @@
       '<div class="so-count-bar"><span class="small muted" data-mv-count="1">' + esc(countTxt) + '</span><span class="small muted">Env var names only · zero secret values · zero raw URLs</span></div>' +
       "</div>" +
       '<div class="so-results" data-mv-results="1">' + results.html + "</div>" +
-      '<span class="src">Read-only Wave 38-D multi-venue connector · state/multi_venue_golive_connector.json · Drift permanently hard-blocked · MT5 demo-only · zero auto-arm · PAPER_SHADOW_ONLY</span>' +
+      '<span class="src">Read-only Wave 38-D multi-venue connector · state/multi_venue_golive_connector.json · Drift permanently hard-blocked · ' + (mt5LiveAuth ? "IC Markets MT5 live-authorized (disarmed)" : "MT5 demo-only") + ' · zero auto-arm · PAPER_SHADOW_ONLY</span>' +
       "</section>"
     );
   }

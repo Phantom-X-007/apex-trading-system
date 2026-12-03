@@ -522,7 +522,7 @@ process.stdout.write(JSON.stringify(out));
         check=True,
     )
     out = json.loads(proc.stdout)
-    assert out["version"] == "26.1.1"
+    assert out["version"] == "26.2.0"
 
     # System Map checks
     sm = out["sysMapOwner"]
@@ -569,10 +569,10 @@ process.stdout.write(JSON.stringify(out));
     assert "LIVE-CAPABLE · ARMED" in out["explainers"]["trading"]
     assert "VIEW-ONLY" in out["explainers"]["strategies"]
 
-    # 149-Module Strategy Organizer
+    # 149-Module Strategy Organizer (Wave 57 #482: 73 active strategies; carry_exec/ws_book_cache is SUPPORT_HELPER)
     org = out["orgFull"]
     assert 'data-v21-14-strategy-organizer="1"' in org
-    assert "Showing 149 of 149 modules (74 active strategies)" in org
+    assert "Showing 149 of 149 modules (73 active strategies)" in org
     assert "W33 Native" in org
     assert "so-upg native" in org and "so-upg wrapper" in org
     assert "data-act=" not in org and "NaN" not in org and "undefined" not in org
@@ -905,11 +905,11 @@ def test_playwright_v21_14_desktop_mobile_all_routes_interactive_and_viewer(
 
 # ------------------------------------------------------------------ 6. Version, SW Shell, CSP 'self', JS Syntax & Security Audit
 def test_v21_14_version_sw_csp_js_syntax_and_security_audit():
-    assert V.VERSION == "26.1.1"
-    assert V.SHELL == "apex-shell-v26-1-1"
+    assert V.VERSION == "26.2.0"
+    assert V.SHELL == "apex-shell-v26-2"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "26.1.1";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "26.1.1"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.2.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "26.2.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):
         text = path.read_text(encoding="utf-8")

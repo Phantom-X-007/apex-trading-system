@@ -298,7 +298,7 @@ def test_wave38c_data_loaders_wired_fail_closed_and_redacted(
     assert len(mv["venues"]) == 16
     by_id = {r["venue_id"]: r for r in mv["venues"]}
     assert by_id["drift"]["status"] == "HARD_BLOCKED"
-    assert by_id["icmarkets_mt5"]["status"] == "DEMO_ONLY"
+    assert by_id["icmarkets_mt5"]["status"] == "LIVE_AUTHORIZED_DISARMED"
     # Strict allowlist: zero raw URLs, hosts, or signing file paths
     mv_blob = json.dumps(mv)
     assert "https://" not in mv_blob and "http://" not in mv_blob
@@ -445,7 +445,7 @@ process.stdout.write(JSON.stringify(out));
         check=True,
     )
     out = json.loads(res.stdout)
-    assert out["version"] == "26.1.1"
+    assert out["version"] == "26.2.0"
     assert out["tabs"] == EXPECTED_14_LIVE_TRACK_TABS
 
     # 1. Dual-Meter Banner
@@ -492,9 +492,9 @@ process.stdout.write(JSON.stringify(out));
     assert "14/14 ENG 100%" in mv_html
     assert "16/16 PROBES PASS" in mv_html
     assert "DRIFT HARD BLOCKED" in mv_html
-    assert "MT5 DEMO ONLY" in mv_html
+    assert "MT5 LIVE AUTH · DISARMED" in mv_html
     assert "PERMANENTLY BLOCKED" in mv_html
-    assert "DEMO / TESTER ONLY" in mv_html
+    assert "DISARMED (MT5 BRIDGE)" in mv_html
     assert "BYBIT_API_KEY" in mv_html
     assert "HL_MAINNET_ADDRESS" in mv_html
     assert "data-act=" not in mv_html
@@ -756,17 +756,20 @@ def test_playwright_v21_16_desktop_mobile_dual_meter_14venues_and_viewer_isolati
 
 # ------------------------------------------------------------------ 5. Version, SW, Mnemonics, CSP 'self' & Security Audit
 def test_v21_16_version_sw_mnemonics_csp_and_security_audit():
-    assert V.VERSION == "26.1.1"
-    assert V.SHELL == "apex-shell-v26-1-1"
+    assert V.VERSION == "26.2.0"
+    assert V.SHELL == "apex-shell-v26-2"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "26.1.1";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "26.1.1"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.2.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "26.2.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     app_js = (V2 / "app.js").read_text(encoding="utf-8")
     assert 'mnemonic: "VENUES14"' in app_js
     assert 'mnemonic: "PREACCT"' in app_js
     assert 'closest("[data-mv-filter-tier]")' in app_js
-    assert "VENUES14" in (V2 / "index.html").read_text(encoding="utf-8")
+    # Wave 57 security firewall: static index.html #cmdk-input stays neutral (never leaks internal mnemonics to TERMINAL seats)
+    idx_html = (V2 / "index.html").read_text(encoding="utf-8")
+    assert 'id="cmdk-input"' in idx_html
+    assert "CMDK_PLACEHOLDER_INTERNAL" in app_js and "CMDK_PLACEHOLDER_TERMINAL" in app_js
 
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):
         text = path.read_text(encoding="utf-8")
