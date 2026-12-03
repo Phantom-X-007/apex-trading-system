@@ -10,8 +10,12 @@
  *   node hidden_edges_runner.mjs --once --offline-sample  deterministic fixtures, no network at all
  *   kill switch: create state/paper/evm_hidden_edges_bot/HALT
  *
- * HIDDEN_EDGES_LIVE_ARMED=0 is the only value this build runs with. It contains no signer and its RPC client has a
- * read-only method allowlist, so it cannot broadcast; HIDDEN_EDGES_LIVE_ARMED=1 is refused (exit 2), never honored.
+ * HIDDEN_EDGES_LIVE_ARMED=0 (default) runs the read-only scan plane: its RPC client has a read-only method allowlist and
+ * cannot broadcast. Wave 58 PR-B8 (Lane B): HIDDEN_EDGES_LIVE_ARMED=1 arms ONLY after the shared live preflight
+ * (keepers_evm/evm_live_signer.mjs: key, https RPC, private relay / sequencer, caps, V3 executor) passes — otherwise
+ * exit 2 before any I/O, and never with --offline-sample. Armed, READY Morpho PreLiquidations go through
+ * ApexAtomicFlashExecutorV3.executeMorphoPreLiq and executable Euler batches through a direct-EOA EVC.batch (owner
+ * unwind routes ending in verifyDebtMax), each re-simulated, capped, signed, journaled and privately submitted.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -23,6 +27,10 @@ import {
   maskAddress, splitList, toQuantity,
 } from "./rpc_and_safety.mjs";
 import { firepitConfigFromEnv, scanFirepit } from "./firepit_basket_scanner.mjs";
+import {
+  LiveSignerError, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+} from "../keepers_evm/evm_live_signer.mjs";
+import { buildEulerEvcPlans, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes } from "./hidden_edges_live_plans.mjs";
 import { morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import {
   EVC_MIN_SUB_ACCOUNT_ID, EVC_MAX_SUB_ACCOUNT_ID, deriveEvcSubAccount, eulerConfigFromEnv, scanEuler,
@@ -497,7 +505,8 @@ export const HELP = `usage: node hidden_edges_runner.mjs [--once] [--poll-ms N] 
   --poll-ms N        loop interval in ms (500..600000, default 3000)
   --offline-sample   run the scanners on built-in fixtures; no network access
   --state-dir DIR    state directory (default state/paper/evm_hidden_edges_bot, HIDDEN_EDGES_STATE_DIR overrides)
-DRY RUN ONLY: HIDDEN_EDGES_LIVE_ARMED must be 0 (default); this build has no signer and cannot broadcast.`;
+DRY RUN ONLY by default (HIDDEN_EDGES_LIVE_ARMED=0 never signs). HIDDEN_EDGES_LIVE_ARMED=1 arms only with a complete
+live preflight (key, https RPC, private relay, caps, V3 executor for Morpho routes), never with --offline-sample; else exit 2.`;
 
 export function parseArgs(argv) {
   const out = { once: false, pollMs: 3000, offlineSample: false, stateDir: null, help: false };
@@ -623,6 +632,7 @@ export async function runCycle(ctx) {
     wsHead = null,
     pgaAdvisoryPath = null,
     fsImpl = fs,
+    live = null,
   } = ctx;
   const nowMs = now();
   const cycleMonoStartNs = accelerator ? process.hrtime.bigint() : null;
@@ -634,16 +644,16 @@ export async function runCycle(ctx) {
     schema: SCHEMA_VERSION,
     ts: nowMs,
     cycle,
-    armed: false,
-    dryRun: true,
-    broadcastCapable: BROADCAST_CAPABLE,
+    armed: Boolean(live),
+    dryRun: !live,
+    broadcastCapable: live ? true : BROADCAST_CAPABLE,
     offlineSample: sample,
     triggerSource: wsHead ? "ws_newHeads" : "http_poll",
   };
 
   if (halt.halted || brk.tripped) {
     const reason = halt.halted ? `HALT: ${halt.reason}` : `BREAKER: ${brk.reasons.join(",")}`;
-    const doc = { ...base, halted: true, haltReason: reason, breaker: brk, scanners: {}, alerts: 0 };
+    const doc = { ...base, halted: true, haltReason: reason, breaker: brk, scanners: {}, alerts: 0, ...(live ? live.statusFields() : {}) };
     atomicWriteFileSync(statusFile, safeJson(doc));
     appendEvent(eventsFile, { ts: nowMs, type: "HALTED", cycle, reason });
     say(`cycle ${cycle} HALTED (${reason}); no scanner ran`);
@@ -804,6 +814,15 @@ export async function runCycle(ctx) {
           ]),
         )
       : null;
+  let liveExecution = null;
+  if (live) {
+    try {
+      liveExecution = await live.execute({ morpho, euler, nowMs });
+    } catch (e) {
+      liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
+      appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, error: errText(e) });
+    }
+  }
   const doc = {
     ...base,
     halted: false,
@@ -816,9 +835,10 @@ export async function runCycle(ctx) {
     ...(pgaAdvisorySummary ? { pgaAdvisory: pgaAdvisorySummary } : {}),
     ...(contextCache ? { contextCache: contextCache.stats() } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
+    ...(live ? { liveExecution, ...live.statusFields() } : {}),
   };
   atomicWriteFileSync(statusFile, safeJson(doc));
-  say(`cycle ${cycle} ${Object.entries(scanners).map(([k, v]) => `${k}=${v.status}`).join(" ")} alerts=${alerts}`);
+  say(`cycle ${cycle} ${Object.entries(scanners).map(([k, v]) => `${k}=${v.status}`).join(" ")} alerts=${alerts}${live ? ` live_broadcast=${liveExecution?.broadcast ?? 0}` : ""}`);
   return doc;
 }
 
@@ -1683,6 +1703,61 @@ export function createHiddenEdgesAccelerator({
  * CLI entry. Returns the process exit code: 0 ok, 2 refused / bad config / bad usage, 3 halted or breaker tripped.
  * Dependencies are injectable so the tests run it offline.
  */
+/**
+ * Open the armed live session of evm_hidden_edges_bot (after resolveLiveArming passed). Route tables are parsed first
+ * (a malformed table refuses the start before any key is read); reverted live transactions charge this bot's breaker.
+ */
+export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps = {}, now = () => Date.now() }) {
+  const routes = loadHiddenEdgesRoutes(env);
+  const nativeUsdMicro = nativeUsdMicroFromEnv(env, "HIDDEN_EDGES", null);
+  const breakerUsdMicro = nativeUsdMicro ?? 5_000_000_000n;
+  const bridge = {
+    check: () => {
+      const b = breaker.status();
+      return { ok: !b.tripped, reason: b.tripped ? `BREAKER: ${(b.reasons ?? []).join(",")}` : null };
+    },
+    recordRevert: ({ gasCostWei }) => breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, breakerUsdMicro, 6) }),
+    recordSuccess: () => breaker.recordSuccess(),
+  };
+  const eventsFile = path.join(cfg.stateDir, "events.jsonl");
+  const session = await openEvmLiveSession({
+    config: armedConfig,
+    env,
+    stateDir: cfg.stateDir,
+    deps: {
+      ...(deps.live ?? {}),
+      now,
+      breaker: bridge,
+      onEvent: (ev) => {
+        try {
+          appendEvent(eventsFile, ev);
+        } catch {
+          // the event log never blocks the signer
+        }
+      },
+    },
+  });
+  const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
+  return {
+    signerAddress: session.signerAddress,
+    chains: session.chains,
+    session,
+    async execute({ morpho, euler, nowMs }) {
+      const m = buildMorphoPreLiqPlans({ morphoPlans: morpho?.plans ?? [], routes: routes.morpho, executorByChain, nativeUsdMicro });
+      const e = cfg.euler?.enabled
+        ? await buildEulerEvcPlans({
+          eulerPlans: euler?.plans ?? [], routes: routes.euler, evc: cfg.euler.evc, chainId: cfg.euler.chainId, signerAddress: session.signerAddress,
+          liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, ethCall: session.ethCall, nowMs, nativeUsdMicro,
+        })
+        : { plans: [], skipped: [] };
+      const res = await session.executePlans([...m.plans, ...e.plans]);
+      return { ...res, planSkips: [...m.skipped, ...e.skipped] };
+    },
+    statusFields: () => session.statusFields(),
+    close: () => session.close(),
+  };
+}
+
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const env = deps.env ?? process.env;
   const now = deps.now ?? (() => Date.now());
@@ -1690,14 +1765,27 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   const say = (line) => stdout.write(`${redactUrl(`[hidden-edges] ${line}`)}\n`);
   try {
     if (deps.loadDotenv !== false && env === process.env) loadEnvFile(path.join(MODULE_DIR, ".env"), env);
-    assertDryRunOnly(env); // HIDDEN_EDGES_LIVE_ARMED=1 (or anything not 0/1) stops here, before any I/O
     const args = parseArgs(argv);
+    // HIDDEN_EDGES_LIVE_ARMED=1 arms only with a complete live preflight and never on --offline-sample (exit 2, no I/O);
+    // "0" / unset run the dry-run scan plane; anything else is refused by assertDryRunOnly exactly as before.
+    const arming = resolveLiveArming(env, hiddenEdgesLiveSpec(env), { sampleMode: args.offlineSample });
+    if (!arming.armed) assertDryRunOnly(env);
+    const scanEnv = arming.armed ? scanPlaneEnv(env, "HIDDEN_EDGES_LIVE_ARMED") : env;
     if (args.help) {
       stdout.write(`${HELP}\n`);
       return 0;
     }
-    const cfg = buildConfig(env, args);
+    const cfg = buildConfig(scanEnv, args);
     const breaker = createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now });
+    let live = null;
+    if (arming.armed) {
+      try {
+        live = await openHiddenEdgesLive({ env, cfg, armedConfig: arming.config, breaker, deps, now });
+      } catch (e) {
+        say(`refused: LIVE_ARMED_REFUSED: live preflight failed (${e?.code || "ERROR"}: ${errText(e)})`);
+        return 2;
+      }
+    }
     const rpcCache = new Map();
     const rpcFor = (name, scfg) => {
       if (deps.rpcFactory) return deps.rpcFactory(name, scfg);
@@ -1706,7 +1794,9 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       if (!rpcCache.has(k)) rpcCache.set(k, makeFailoverRpc(scfg.rpcUrls, { expectChainId: scfg.chainId, fetchImpl: deps.fetchImpl ?? globalThis.fetch, onSwitch: (a, b) => say(`rpc failover ${a} -> ${b}`) }));
       return rpcCache.get(k);
     };
-    say(`DRY RUN ONLY, armed=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`);
+    say(live
+      ? `LIVE ARMED, signer=${maskAddress(live.signerAddress)}, chains=${live.chains.join(",")}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}`
+      : `DRY RUN ONLY, armed=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`);
 
     const lastAlerts = new Map();
     const contextCache = deps.contextCache ?? createHiddenEdgesContextCache({ staticMetaTtlMs: cfg.staticMetaTtlMs });
@@ -1732,6 +1822,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         wsHead,
         pgaAdvisoryPath: deps.pgaAdvisoryPath ?? cfg.pgaAdvisoryPath,
         fsImpl: deps.fsImpl ?? fs,
+        live,
       });
     }, { onError: (e) => {
       failed = true;
@@ -1739,7 +1830,11 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     } });
 
     if (args.once) {
-      await runner.trigger();
+      try {
+        await runner.trigger();
+      } finally {
+        live?.close();
+      }
       if (failed || last === null) return 1;
       return last.halted ? 3 : 0;
     }
@@ -1782,7 +1877,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       wsTrigger = createWsNewHeadsTrigger({
         urls: cfg.wsUrls,
         WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
-        env,
+        env: scanEnv,
         onHead: (h) => {
           pendingWsHead = h;
           contextCache.invalidateBlockState();
@@ -1806,13 +1901,14 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       }
     } finally {
       if (wsTrigger) wsTrigger.close();
+      live?.close();
       process.removeListener("SIGINT", onStop);
       process.removeListener("SIGTERM", onStop);
     }
     return 0;
   } catch (e) {
     say(`refused: ${errText(e)}`);
-    return e instanceof SafetyError ? 2 : 1;
+    return e instanceof SafetyError || (e instanceof LiveSignerError && e.code === "LIVE_ARMED_REFUSED") ? 2 : 1;
   }
 }
 

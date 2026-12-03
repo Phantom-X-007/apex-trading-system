@@ -1,0 +1,200 @@
+/**
+ * APEX Wave 58 PR-B8 (Lane B) — evm_hidden_edges_bot live plans.
+ *
+ *   Morpho PreLiquidation (READY plans) -> ApexAtomicFlashExecutorV3.executeMorphoPreLiq(preLiq, abi.encode(borrower,
+ *     seized, 0), unwindSteps, loanToken, minProfit). The unwind route (collateral -> loan token) is an owner-verified
+ *     template per market (HIDDEN_EDGES_MORPHO_ROUTES_JSON); the executor enforces loanToken profit >= minProfit
+ *     atomically, and the session signs with minProfit just under the probed on-chain profit.
+ *   Euler V2 (executable EVC batch plans) -> a direct EOA call to EVC.batch(BatchItem[]): enableController +
+ *     enableCollateral + liquidate(violator, collateral, maxRepay, minYield) per leg, with maxRepay / maxYield read
+ *     fresh from the vault's checkLiquidation(liquidator, violator, collateral), followed by the owner's unwind items
+ *     (HIDDEN_EDGES_EULER_ROUTES_JSON per liability vault) that MUST end with a SwapVerifier verifyDebtMax(vault,
+ *     liquidator, 0, deadline): a liquidation that cannot repay its whole debt reverts. The EVC is called directly by
+ *     the EOA and never allowlisted on the V3 executor.
+ *   Firepit TokenJar alerts stay dry-run (no live path).
+ */
+
+import {
+  abiDecode,
+  bindV3Route,
+  encodeEvcBatch,
+  encodeEvcEnableCollateral,
+  encodeEvcEnableController,
+  encodeEvkDisableController,
+  encodeEvkLiquidate,
+  encodeEvkRepayWithShares,
+  encodeFunctionCall,
+  encodeVerifyDebtMax,
+  parseRouteTable,
+  usdMicroToWei,
+} from "../keepers_evm/executor_v3_encoder.mjs";
+import { LiveSignerError, ZERO_ADDRESS, isValidAddress, parseUrlList } from "../keepers_evm/evm_live_signer.mjs";
+
+const lc = (s) => String(s ?? "").toLowerCase();
+const CHECK_LIQUIDATION_SIG = "checkLiquidation(address,address,address)";
+export const PRELIQUIDATE_TYPES = ["address", "uint256", "uint256", "bytes"];
+
+/** The live-config spec of evm_hidden_edges_bot: Morpho / Euler chains; V3 is required where Morpho routes exist. */
+export function hiddenEdgesLiveSpec(env = {}) {
+  const morphoChain = Number(env.MORPHO_CHAIN_ID || 1);
+  const eulerChain = Number(env.EULER_CHAIN_ID || 1);
+  const morphoRoutes = String(env.HIDDEN_EDGES_MORPHO_ROUTES_JSON ?? "").trim() !== "";
+  return {
+    botId: "evm_hidden_edges_bot",
+    prefix: "HIDDEN_EDGES",
+    armedKey: "HIDDEN_EDGES_LIVE_ARMED",
+    defaultChainIds: [...new Set([morphoChain, eulerChain])],
+    fallbackRpcUrls: (cid) => {
+      if (cid === morphoChain && parseUrlList(env.MORPHO_RPC_URLS).length) return parseUrlList(env.MORPHO_RPC_URLS);
+      if (cid === eulerChain && parseUrlList(env.EULER_RPC_URLS).length) return parseUrlList(env.EULER_RPC_URLS);
+      return parseUrlList(env.HIDDEN_EDGES_RPC_URLS);
+    },
+    requiresV3: (cid) => morphoRoutes && cid === morphoChain,
+    gasAsset: () => "ETH",
+  };
+}
+
+/** Parse both route tables once at startup (throws CONFIG_INVALID-style errors; never echoes values). */
+export function loadHiddenEdgesRoutes(env) {
+  return {
+    morpho: parseRouteTable(env.HIDDEN_EDGES_MORPHO_ROUTES_JSON, "HIDDEN_EDGES_MORPHO_ROUTES_JSON"),
+    euler: parseRouteTable(env.HIDDEN_EDGES_EULER_ROUTES_JSON, "HIDDEN_EDGES_EULER_ROUTES_JSON"),
+  };
+}
+
+/** The 0x40-hex Euler sub-account of an owner (owner XOR id), identical to euler_evc_scanner.deriveEvcSubAccount. */
+export function evcSubAccount(owner, id) {
+  if (!isValidAddress(owner) || !Number.isSafeInteger(id) || id < 0 || id > 255) throw new LiveSignerError("EOA_INVALID", "bad EVC sub-account");
+  return `0x${(BigInt(owner) ^ BigInt(id)).toString(16).padStart(40, "0")}`;
+}
+
+/** seizedAssets / repaidShares of a READY Morpho plan, decoded from its preLiquidate(...) calldata. */
+export function decodePreLiquidateCalldata(calldata) {
+  if (typeof calldata !== "string" || calldata.length < 10) throw new LiveSignerError("PLAN_INVALID", "plan has no preLiquidate calldata");
+  const [borrower, seizedAssets, repaidShares] = abiDecode(PRELIQUIDATE_TYPES, `0x${calldata.slice(10)}`);
+  return { borrower, seizedAssets, repaidShares };
+}
+
+/** V3 executeMorphoPreLiq plans for READY Morpho plans that have an owner-verified unwind route for their market. */
+export function buildMorphoPreLiqPlans({ morphoPlans = [], routes, executorByChain, nativeUsdMicro = null }) {
+  const plans = [];
+  const skipped = [];
+  for (const p of morphoPlans) {
+    if (!p || p.kind !== "MORPHO_PRELIQ_ALERT" || p.level !== "READY" || p.wouldExecute !== true) continue;
+    const id = `morpho_preliq:${p.opportunityId}`;
+    const route = routes?.get(lc(p.marketId));
+    if (!route) {
+      skipped.push({ id, reason: "NO_UNWIND_ROUTE" });
+      continue;
+    }
+    try {
+      const executor = executorByChain.get(Number(route.chainId));
+      if (!executor) throw new LiveSignerError("PLAN_INVALID", `no V3 executor on chain ${route.chainId}`);
+      const { borrower, seizedAssets } = decodePreLiquidateCalldata(p.calldata);
+      if (lc(borrower) !== lc(p.borrower)) throw new LiveSignerError("PLAN_INVALID", "calldata borrower differs from the plan");
+      const { chainId, binding, expectedProfitWei } = bindV3Route({ ...route, path: "MORPHO_PRELIQ" }, {
+        executor,
+        overrides: { preLiquidation: p.target, borrower, seizedAssets, repaidShares: 0n },
+      });
+      const usdWei = typeof p.expectedNetUsdMicro === "bigint" ? usdMicroToWei(p.expectedNetUsdMicro, nativeUsdMicro) : null;
+      plans.push({
+        id, source: "morpho_preliq", chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
+        expectedProfitWei: expectedProfitWei ?? usdWei,
+      });
+    } catch (err) {
+      skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
+    }
+  }
+  return { plans, skipped };
+}
+
+function resolvePlaceholder(v, ctx) {
+  if (typeof v !== "string" || !v.startsWith("$")) return v;
+  if (v === "$LIQUIDATOR") return ctx.liquidator;
+  if (v === "$OWNER") return ctx.owner;
+  if (v === "$LIABILITY_VAULT") return ctx.liabilityVault;
+  if (v === "$EVC") return ctx.evc;
+  if (v === "$ZERO") return ZERO_ADDRESS;
+  const m = /^\$COLLATERAL_(\d{1,2})$/.exec(v);
+  if (m && ctx.collaterals[Number(m[1])]) return ctx.collaterals[Number(m[1])];
+  throw new LiveSignerError("ROUTES_INVALID", `unknown placeholder ${v.slice(0, 24)}`);
+}
+
+/** Owner unwind items -> EVC BatchItems. Kinds: raw, verifyDebtMax, disableController, repayWithShares. */
+export function buildEulerUnwindItems(items, ctx) {
+  if (!Array.isArray(items) || items.length === 0) throw new LiveSignerError("ROUTES_INVALID", "the Euler route needs unwind items");
+  let verified = false;
+  const out = items.map((raw, i) => {
+    const it = Object.fromEntries(Object.entries(raw ?? {}).map(([k, v]) => [k, resolvePlaceholder(v, ctx)]));
+    const kind = String(it.kind ?? "raw");
+    if (kind === "raw") {
+      if (lc(it.targetContract) === lc(ctx.evc)) throw new LiveSignerError("ROUTES_INVALID", `item ${i}: raw items may not call the EVC itself`);
+      return { targetContract: it.targetContract, onBehalfOfAccount: it.onBehalfOfAccount ?? ZERO_ADDRESS, value: BigInt(it.value ?? 0), data: it.data };
+    }
+    if (kind === "verifyDebtMax") {
+      if (lc(it.vault) !== lc(ctx.liabilityVault) || lc(it.account) !== lc(ctx.liquidator)) {
+        throw new LiveSignerError("ROUTES_INVALID", `item ${i}: verifyDebtMax must check the liability vault and the liquidator`);
+      }
+      if (BigInt(it.amountMax ?? 0) !== 0n) throw new LiveSignerError("ROUTES_INVALID", `item ${i}: verifyDebtMax amountMax must be 0 (no residual debt)`);
+      verified = true;
+      const deadline = BigInt(Math.floor(ctx.nowMs / 1000) + Number(it.deadlineSecs ?? 120));
+      return { targetContract: it.verifier, onBehalfOfAccount: ZERO_ADDRESS, value: 0n, data: encodeVerifyDebtMax({ vault: it.vault, account: it.account, amountMax: 0n, deadline }) };
+    }
+    if (kind === "disableController") {
+      return { targetContract: it.vault ?? ctx.liabilityVault, onBehalfOfAccount: ctx.liquidator, value: 0n, data: encodeEvkDisableController() };
+    }
+    if (kind === "repayWithShares") {
+      return { targetContract: it.vault ?? ctx.liabilityVault, onBehalfOfAccount: ctx.liquidator, value: 0n, data: encodeEvkRepayWithShares({ amount: BigInt(it.amount), receiver: it.receiver ?? ctx.liquidator }) };
+    }
+    throw new LiveSignerError("ROUTES_INVALID", `item ${i}: unknown unwind kind ${kind.slice(0, 24)}`);
+  });
+  if (!verified) throw new LiveSignerError("ROUTES_INVALID", "the Euler unwind must include verifyDebtMax(liabilityVault, liquidator, 0, deadline)");
+  return out;
+}
+
+const collateralVaultsOf = (plan) => [...new Set((plan.steps ?? []).filter((s) => s?.op === "Vault.liquidate").map((s) => lc(s.collateral)))];
+
+/**
+ * Direct-EOA EVC.batch plans for executable Euler batch plans. `ethCall(chainId, { to, data })` reads the vault's
+ * checkLiquidation (fresh maxRepay / maxYield); minYield = maxYield x minYieldBps / 10000.
+ */
+export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro }) {
+  const plans = [];
+  const skipped = [];
+  for (const p of eulerPlans) {
+    if (!p || p.kind !== "EULER_EVC_BATCH_PLAN" || p.wouldExecute !== true) continue;
+    const id = `euler_evc:${p.opportunityId}`;
+    try {
+      if (!isValidAddress(evc)) throw new LiveSignerError("PLAN_INVALID", "EULER_EVC is not configured");
+      const liquidator = evcSubAccount(signerAddress, liquidatorSubAccountId);
+      if (lc(p.liquidatorSubAccount) !== lc(liquidator)) throw new LiveSignerError("LIQUIDATOR_OWNER_NOT_SIGNER", "EULER_LIQUIDATOR_OWNER must be the live signer");
+      const route = routes?.get(lc(p.vault));
+      if (!route) throw new LiveSignerError("NO_UNWIND_ROUTE", "no HIDDEN_EDGES_EULER_ROUTES_JSON entry for this liability vault");
+      if (Number(route.chainId ?? chainId) !== chainId) throw new LiveSignerError("PLAN_INVALID", "route chain differs from the Euler chain");
+      const expectedProfitWei = typeof p.expectedNetUsdMicro === "bigint" ? usdMicroToWei(p.expectedNetUsdMicro, nativeUsdMicro) : null;
+      if (expectedProfitWei === null) throw new LiveSignerError("NO_NATIVE_PRICE", "EOA Euler plans need HIDDEN_EDGES_NATIVE_USD to price the expected profit");
+      const collaterals = collateralVaultsOf(p);
+      if (!collaterals.length) throw new LiveSignerError("PLAN_INVALID", "no collateral legs");
+      const minYieldBps = BigInt(route.minYieldBps ?? 9_950);
+      if (minYieldBps <= 0n || minYieldBps > 10_000n) throw new LiveSignerError("ROUTES_INVALID", "minYieldBps must be in (0, 10000]");
+      const legs = [];
+      for (const c of collaterals) {
+        const ret = await ethCall(chainId, { to: p.vault, data: encodeFunctionCall(CHECK_LIQUIDATION_SIG, [liquidator, p.violator, c]) });
+        const [maxRepay, maxYield] = abiDecode(["uint256", "uint256"], ret);
+        if (maxRepay === 0n || maxYield === 0n) throw new LiveSignerError("NOT_LIQUIDATABLE", "checkLiquidation reports nothing to repay");
+        legs.push({ collateral: c, maxRepay, minYield: (maxYield * minYieldBps) / 10_000n });
+      }
+      const ctx = { liquidator, owner: lc(signerAddress), liabilityVault: lc(p.vault), evc: lc(evc), collaterals, nowMs };
+      const items = [
+        { targetContract: evc, onBehalfOfAccount: ZERO_ADDRESS, value: 0n, data: encodeEvcEnableController({ account: liquidator, vault: p.vault }) },
+        ...collaterals.map((c) => ({ targetContract: evc, onBehalfOfAccount: ZERO_ADDRESS, value: 0n, data: encodeEvcEnableCollateral({ account: liquidator, vault: c }) })),
+        ...legs.map((l) => ({ targetContract: p.vault, onBehalfOfAccount: liquidator, value: 0n, data: encodeEvkLiquidate({ violator: p.violator, collateral: l.collateral, repayAssets: l.maxRepay, minYieldBalance: l.minYield }) })),
+        ...buildEulerUnwindItems(route.items, ctx),
+      ];
+      plans.push({ id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items), value: 0n, expectedProfitWei });
+    } catch (err) {
+      skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
+    }
+  }
+  return { plans, skipped };
+}

@@ -9,7 +9,11 @@
  * Each cycle enforces HALT + persisted rolling revert-gas circuit breaker -> runs scanners -> deduplicates
  * alerts -> writes atomic `state/paper/oracle_rebase_bot/keeper_status.json` + rotated `events.jsonl`.
  *
- * STRICTLY DISARMED: `ORACLE_REBASE_LIVE_ARMED=0` enforced; any value !== "0" exits non-zero (exit 2).
+ * DISARMED BY DEFAULT: `ORACLE_REBASE_LIVE_ARMED=0` (or unset) runs the read-only scan plane; any value other than "0" /
+ * "1" exits 2. Wave 58 PR-B8 (Lane B): "1" arms ONLY after the shared live preflight (keepers_evm/evm_live_signer.mjs:
+ * key, https RPC, private relay / sequencer, caps, V3 executor) passes and never with --offline-sample (else exit 2
+ * before any I/O). Armed, gate-accepted plans with an owner-verified route go through ApexAtomicFlashExecutorV3
+ * executeFlashSteps / executeBatchSteps (profit probe, minProfit, caps, journal, private submission).
  */
 import crypto from "node:crypto";
 import path from "node:path";
@@ -41,6 +45,10 @@ import {
   validateWsUrl,
 } from "./oracle_lag_watcher.mjs";
 import { rebaseArbConfigFromEnv, scanRebaseArb } from "./rebase_arb_scanner.mjs";
+import {
+  LiveSignerError, maskAddress, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+} from "../keepers_evm/evm_live_signer.mjs";
+import { buildOracleRebaseLivePlans, loadOracleRebaseRoutes, oracleRebaseLiveSpec } from "./oracle_rebase_live_plans.mjs";
 import { pendleArbConfigFromEnv, scanPendleArb } from "./pendle_arb_scanner.mjs";
 import {
   DEFAULT_PENDLE_LIVE_STATE_REL_PATH,
@@ -83,7 +91,8 @@ export const HELP = `usage: node oracle_rebase_runner.mjs [--once] [--poll-ms N]
   --poll-ms N        coalesced loop interval in ms (500..600000, default 3000)
   --offline-sample   run all 3 scanners on built-in fixtures with zero network access
   --state-dir DIR    state directory (default state/paper/oracle_rebase_bot; ORACLE_REBASE_STATE_DIR overrides)
-STRICTLY DISARMED: ORACLE_REBASE_LIVE_ARMED=0 is enforced; this Lane A build is read-only and cannot broadcast.`;
+STRICTLY DISARMED by default: ORACLE_REBASE_LIVE_ARMED=0 runs read-only and cannot broadcast. ORACLE_REBASE_LIVE_ARMED=1
+arms only with a complete live preflight (key, https RPC, private relay, caps, V3 executor), never with --offline-sample.`;
 
 export function parseArgs(argv) {
   const out = { once: false, pollMs: 3000, offlineSample: false, stateDir: null, help: false };
@@ -333,6 +342,7 @@ export async function runCycle(ctx) {
     refStream = null,
     decimalsCache = null,
     triggerSource = "http_poll",
+    live = null,
   } = ctx;
   const nowMs = now();
   const cycleMonoStartNs = accelerator ? readMonotonicNs() : null;
@@ -344,16 +354,16 @@ export async function runCycle(ctx) {
     schema: SCHEMA_VERSION,
     ts: nowMs,
     cycle,
-    armed: false,
-    dryRun: true,
-    broadcastCapable: BROADCAST_CAPABLE,
+    armed: Boolean(live),
+    dryRun: !live,
+    broadcastCapable: live ? true : BROADCAST_CAPABLE,
     offlineSample: sample,
     triggerSource,
   };
 
   if (halt.halted || brk.tripped) {
     const reason = halt.halted ? `HALT: ${halt.reason}` : `BREAKER: ${brk.reasons.join(",")}`;
-    const doc = { ...base, halted: true, haltReason: reason, breaker: brk, scanners: {}, alerts: 0 };
+    const doc = { ...base, halted: true, haltReason: reason, breaker: brk, scanners: {}, alerts: 0, ...(live ? live.statusFields() : {}) };
     atomicWriteFileSync(statusFile, safeJson(doc));
     appendEvent(eventsFile, { ts: nowMs, type: "HALTED", cycle, reason });
     say(`cycle ${cycle} HALTED (${reason}); no scanner ran`);
@@ -442,6 +452,17 @@ export async function runCycle(ctx) {
     }
   }
 
+  let liveExecution = null;
+  if (live) {
+    try {
+      const acceptedIds = new Set(latencyEvaluations.filter((e) => e.accepted && e.opportunityId).map((e) => e.opportunityId));
+      liveExecution = await live.execute({ scans: [oracleLag, rebaseArb, pendleArb], acceptedIds });
+    } catch (e) {
+      liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
+      appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, error: errText(e) });
+    }
+  }
+
   const nextgenPendlePythGate = {
     schema: NEXTGEN_PENDLE_PYTH_SCHEMA,
     runnerWired: true,
@@ -483,9 +504,10 @@ export async function runCycle(ctx) {
     alerts,
     ...(refStream && typeof refStream.stats === "function" ? { refStream: refStream.stats() } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
+    ...(live ? { liveExecution, ...live.statusFields() } : {}),
   };
   atomicWriteFileSync(statusFile, safeJson(doc));
-  say(`cycle ${cycle} ${Object.entries(scanners).map(([k, v]) => `${k}=${v.status}`).join(" ")} alerts=${alerts}`);
+  say(`cycle ${cycle} ${Object.entries(scanners).map(([k, v]) => `${k}=${v.status}`).join(" ")} alerts=${alerts}${live ? ` live_broadcast=${liveExecution?.broadcast ?? 0}` : ""}`);
   return doc;
 }
 
@@ -890,6 +912,55 @@ export function createOracleRebaseAccelerator({
  *   2 = refused (ORACLE_REBASE_LIVE_ARMED !== "0", invalid config, bad CLI args)
  *   3 = HALT file present or circuit breaker tripped (under --once)
  */
+/**
+ * Open the armed live session of oracle_rebase_bot (after resolveLiveArming passed). Routes are parsed before any key
+ * is read; reverted live transactions charge this bot's circuit breaker.
+ */
+export async function openOracleRebaseLive({ env, cfg, armedConfig, breaker, deps = {}, now = () => Date.now() }) {
+  const routes = loadOracleRebaseRoutes(env);
+  const nativeUsdMicro = nativeUsdMicroFromEnv(env, "ORACLE_REBASE", null);
+  const breakerUsdMicro = nativeUsdMicro ?? 5_000_000_000n;
+  const bridge = {
+    check: () => {
+      const b = breaker.status();
+      return { ok: !b.tripped, reason: b.tripped ? `BREAKER: ${(b.reasons ?? []).join(",")}` : null };
+    },
+    recordRevert: ({ gasCostWei }) => breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, breakerUsdMicro, 6) }),
+    recordSuccess: () => breaker.recordSuccess(),
+  };
+  const eventsFile = path.join(cfg.stateDir, "events.jsonl");
+  const session = await openEvmLiveSession({
+    config: armedConfig,
+    env,
+    stateDir: cfg.stateDir,
+    deps: {
+      ...(deps.live ?? {}),
+      now,
+      breaker: bridge,
+      onEvent: (ev) => {
+        try {
+          appendEvent(eventsFile, ev);
+        } catch {
+          // the event log never blocks the signer
+        }
+      },
+    },
+  });
+  const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
+  return {
+    signerAddress: session.signerAddress,
+    chains: session.chains,
+    session,
+    async execute({ scans, acceptedIds }) {
+      const built = buildOracleRebaseLivePlans({ scans, acceptedIds, routes, executorByChain, nativeUsdMicro });
+      const res = await session.executePlans(built.plans);
+      return { ...res, planSkips: built.skipped };
+    },
+    statusFields: () => session.statusFields(),
+    close: () => session.close(),
+  };
+}
+
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const env = deps.env ?? process.env;
   const now = deps.now ?? (() => Date.now());
@@ -898,14 +969,27 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
 
   try {
     if (deps.loadDotenv !== false && env === process.env) loadEnvFile(path.join(MODULE_DIR, ".env"), env);
-    assertDisarmed(env); // Strictly refuses ORACLE_REBASE_LIVE_ARMED !== "0" before any I/O
     const args = parseArgs(argv);
+    // ORACLE_REBASE_LIVE_ARMED=1 needs the complete live preflight and is never honoured with --offline-sample
+    // (LIVE_ARMED_REFUSED, exit 2, before any I/O); every other non-"0" value is refused by assertDisarmed as before.
+    const arming = resolveLiveArming(env, oracleRebaseLiveSpec(env), { sampleMode: args.offlineSample });
+    if (!arming.armed) assertDisarmed(env);
+    const scanEnv = arming.armed ? scanPlaneEnv(env, "ORACLE_REBASE_LIVE_ARMED") : env;
     if (args.help) {
       stdout.write(`${HELP}\n`);
       return 0;
     }
-    const cfg = buildConfig(env, args);
+    const cfg = buildConfig(scanEnv, args);
     const breaker = createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now });
+    let live = null;
+    if (arming.armed) {
+      try {
+        live = await openOracleRebaseLive({ env, cfg, armedConfig: arming.config, breaker, deps, now });
+      } catch (e) {
+        say(`refused: LIVE_ARMED_REFUSED: live preflight failed (${e?.code || "ERROR"}: ${errText(e)})`);
+        return 2;
+      }
+    }
     const rpcCache = new Map();
     const rpcFor = (name, scfg) => {
       if (deps.rpcFactory) return deps.rpcFactory(name, scfg);
@@ -925,7 +1009,9 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     };
 
     say(
-      `DRY RUN ONLY, ORACLE_REBASE_LIVE_ARMED=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`,
+      live
+        ? `LIVE ARMED, signer=${maskAddress(live.signerAddress)}, chains=${live.chains.join(",")}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}`
+        : `DRY RUN ONLY, ORACLE_REBASE_LIVE_ARMED=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`,
     );
 
     const lastAlerts = new Map();
@@ -956,6 +1042,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           refStream,
           decimalsCache,
           triggerSource: triggeredByWs ? "ws_ref_stream" : "http_poll",
+          live,
         });
       },
       {
@@ -967,7 +1054,11 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     );
 
     if (args.once) {
-      await runner.trigger();
+      try {
+        await runner.trigger();
+      } finally {
+        live?.close();
+      }
       if (failed || last === null) return 1;
       return last.halted ? 3 : 0;
     }
@@ -1012,7 +1103,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         priceIdToSymbol: cfg.oracleLag.wsPriceIds,
         WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
         nowMs: now,
-        env,
+        env: scanEnv,
         onPriceUpdate: () => {
           pendingWsUpdate = true;
           if (!stop) triggerWake();
@@ -1035,13 +1126,14 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       }
     } finally {
       if (ownedStream && refStream) refStream.close();
+      live?.close();
       process.removeListener("SIGINT", onStop);
       process.removeListener("SIGTERM", onStop);
     }
     return 0;
   } catch (e) {
     say(`refused: ${errText(e)}`);
-    return e instanceof SafetyError ? 2 : 1;
+    return e instanceof SafetyError || (e instanceof LiveSignerError && e.code === "LIVE_ARMED_REFUSED") ? 2 : 1;
   }
 }
 

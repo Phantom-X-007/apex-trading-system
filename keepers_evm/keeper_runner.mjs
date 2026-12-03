@@ -2,10 +2,13 @@
 /**
  * APEX Wave 17-C — Unified Coalesced Dry-Run Loop for Zero-Collateral EVM Protocol Keepers.
  *
- * Pure Lane A runner:
- *   - Strictly DISARMED by default (`KEEPER_LIVE_ARMED=0`).
- *   - ZERO private key reads, ZERO transaction signing, ZERO `eth_sendRawTransaction` calls
- *     (`LIVE_BROADCAST_CAPABLE = false` in Lane A).
+ * Lane B runner (Wave 58 PR-B8):
+ *   - Strictly DISARMED by default (`KEEPER_LIVE_ARMED=0`): the dry-run scan plane never reads a key, signs or sends
+ *     (`LIVE_BROADCAST_CAPABLE = false` describes that plane's attemptBroadcastGuard choke point).
+ *   - `KEEPER_LIVE_ARMED=1` arms ONLY after the shared preflight (evm_live_signer.mjs) passes: operator key, https://
+ *     RPCs, a private relay (chain 1 never uses the public mempool), gas caps; otherwise exit 2 before any I/O. Armed,
+ *     SIMULATED_READY Curve PegKeeperV2.update / Sky Dog.bark / Clipper.redo (+ owner-configured Clipper.take) go
+ *     through the live session: re-simulation, caps, signing, durable journal, X-Flashbots-Signature private submit.
  *   - Runs all enabled keepers (Curve PegKeeperV2, Sky Dog.bark/Clipper.redo, Avantis Base)
  *     in a coalesced non-overlapping poll loop.
  *   - Enforces HALT kill-switch (`state/paper/keepers_evm/HALT`) and atomic persisted rolling
@@ -61,6 +64,16 @@ import {
   stripSensitiveWorkerEnv,
 } from "../deploy/multichain_route_cache_engine.mjs";
 import {
+  LiveSignerError,
+  maskAddress,
+  nativeUsdMicroFromEnv,
+  openEvmLiveSession,
+  resolveLiveArming,
+  scanPlaneEnv,
+  weiToUsdUnits,
+} from "./evm_live_signer.mjs";
+import { buildKeeperLivePlans, keeperLiveSpec, parseSkyTakes, resolveKeeperBeneficiary } from "./keeper_live_plans.mjs";
+import {
   FLEET_KERNELS_CONTRACT,
   fleetKernelsContract,
   loadNativeKeeperKernels,
@@ -77,7 +90,8 @@ const __dirname = path.dirname(__filename);
 export const REPO_ROOT = path.resolve(__dirname, "..");
 export const DEFAULT_STATE_DIR = path.join(REPO_ROOT, "state", "paper", "keepers_evm");
 
-// Hard Lane A boundary: this standalone dry-run package never broadcasts live transactions.
+// The dry-run scan plane (attemptBroadcastGuard) never broadcasts. Live sends exist only inside an armed
+// evm_live_signer session (KEEPER_LIVE_ARMED=1 + full preflight), never through this guard.
 export const LIVE_BROADCAST_CAPABLE = false;
 export const SCHEMA = "APEX_KEEPERS_EVM_STATUS_V1";
 export const PGA_ADVISORY_SCHEMA = "apex.pga_gas_optimizer.fee_advisory.v1";
@@ -656,8 +670,11 @@ export async function runKeeperCycle({
   pgaAdvisoryPath = null,
   now = () => Date.now(),
   fsImpl = fs,
+  live = null,
 } = {}) {
   const startedMs = now();
+  let liveEthPriceUsdWad = null;
+  let liveExecution = null;
   const cycleMonoStartNs = accelerator ? readMonotonicNs() : null;
   const activeBreaker =
     breaker ||
@@ -756,6 +773,7 @@ export async function runKeeperCycle({
       baseOracle = b.ok ? { ...b, source: "CHAINLINK_BASE" } : ethOracle;
     }
     const ethPriceUsdWad = ethOracle.ok ? ethOracle.priceUsdWad : null;
+    liveEthPriceUsdWad = ethPriceUsdWad;
     const basePriceUsdWad = baseOracle.ok ? baseOracle.priceUsdWad : null;
     ethUsdOracleSummary = {
       ethereum: { ok: ethOracle.ok, reason: ethOracle.reason ?? null, source: ethOracle.source ?? null, priceUsdWad: ethPriceUsdWad, ageS: ethOracle.ageS ?? null },
@@ -945,6 +963,16 @@ export async function runKeeperCycle({
         }
       }
     }
+
+    // Armed only: the live session re-simulates, caps, signs, journals and privately submits the best plan.
+    if (live) {
+      try {
+        liveExecution = await live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad });
+      } catch (err) {
+        liveExecution = { error: errText(err, 200), planned: 0, broadcast: 0, results: [] };
+        events.push({ ts: new Date(now()).toISOString(), level: "error", event: "live_execution_error", error: errText(err, 180) });
+      }
+    }
   }
 
   const totalReady = Object.values(keepers).reduce((sum, k) => sum + (k.ready || 0), 0);
@@ -965,9 +993,9 @@ export async function runKeeperCycle({
   }
   const statusDoc = jsonSafe({
     schema: SCHEMA,
-    mode: "DRY_RUN_SIMULATION_ONLY",
-    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
-    liveArmedFlag: config.liveArmed,
+    mode: live ? "LIVE_ARMED_EOA_SIGNER" : "DRY_RUN_SIMULATION_ONLY",
+    liveBroadcastCapable: live ? true : LIVE_BROADCAST_CAPABLE,
+    liveArmedFlag: live ? true : config.liveArmed,
     zeroCollateralInvariant: true,
     updatedUtc: new Date(now()).toISOString(),
     durationMs: Math.max(0, now() - startedMs),
@@ -988,6 +1016,7 @@ export async function runKeeperCycle({
     ...(pgaAdvisorySummary ? { pgaAdvisory: pgaAdvisorySummary } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
     nativeFleetKernels: nativeKeeperKernelsStatus(),
+    ...(live ? { liveExecution, ...live.statusFields() } : {}),
   });
 
   // Persist atomic status & rotated redacted events log
@@ -1001,6 +1030,7 @@ export async function runKeeperCycle({
       halted: statusDoc.breaker.halted,
       totalReady,
       broadcastedCount: statusDoc.broadcastedCount,
+      liveBroadcast: liveExecution?.broadcast ?? 0,
       durationMs: statusDoc.durationMs,
       subEvents: events,
     },
@@ -1600,13 +1630,72 @@ export function createEvmKeeperAccelerator({
 // CLI Entrypoint
 // -----------------------------------------------------------------------------
 
+/**
+ * Open the armed live session of keepers_evm (only after resolveLiveArming passed). The scanners then encode and
+ * simulate with the live beneficiary; reverted live transactions are charged to this runner's own breaker.
+ */
+export async function openKeeperLive({ env, config, armedConfig, breaker, deps = {} }) {
+  const fallbackNativeUsdMicro = nativeUsdMicroFromEnv(env, "KEEPER", 5_000_000_000n);
+  const state = { ethUsdWad: null };
+  const bridge = {
+    check: () => breaker.check(),
+    recordRevert: ({ gasCostWei }) => {
+      const usdMicro = state.ethUsdWad ? state.ethUsdWad / 1_000_000_000_000n : fallbackNativeUsdMicro;
+      breaker.recordRevert({ gasUsdWad: weiToUsdUnits(gasCostWei, usdMicro, 18), reason: "LIVE_TX_REVERTED" });
+    },
+    recordSuccess: () => breaker.recordSuccess(),
+  };
+  const session = await openEvmLiveSession({
+    config: armedConfig,
+    env,
+    stateDir: config.stateDir,
+    deps: {
+      ...(deps.live ?? {}),
+      now: deps.now,
+      breaker: bridge,
+      onEvent: (ev) => {
+        try {
+          appendRotatedEvent(config.eventsPath, ev, { maxBytes: config.maxLogBytes, maxFiles: config.maxLogFiles });
+        } catch {
+          // the event log never blocks the signer
+        }
+      },
+    },
+  });
+  try {
+    const beneficiary = resolveKeeperBeneficiary(env, session.signerAddress);
+    const takes = parseSkyTakes(env.KEEPER_SKY_TAKES_JSON);
+    config.keeperAddress = beneficiary;
+    return {
+      signerAddress: session.signerAddress,
+      chains: session.chains,
+      session,
+      async execute({ keepers, ethPriceUsdWad }) {
+        if (typeof ethPriceUsdWad === "bigint" && ethPriceUsdWad > 0n) state.ethUsdWad = ethPriceUsdWad;
+        const built = buildKeeperLivePlans({ keepers, ethPriceUsdWad, beneficiary, takes });
+        const res = await session.executePlans(built.plans);
+        return { ...res, planSkips: built.skipped };
+      },
+      statusFields: () => session.statusFields(),
+      close: () => session.close(),
+    };
+  } catch (err) {
+    session.close();
+    throw err;
+  }
+}
+
 export async function main(argv = process.argv.slice(2), env = process.env, deps = {}) {
   const stdout = deps.stdout ?? process.stdout;
   const stderr = deps.stderr ?? process.stderr;
   let cli;
   let config;
+  let arming = { armed: false, config: null };
   try {
-    assertKeeperDisarmed(env);
+    // KEEPER_LIVE_ARMED=1 arms only with a complete live preflight (else LIVE_ARMED_REFUSED, exit 2, before any I/O);
+    // "0" / unset run the dry-run scan plane; any other value is refused by assertKeeperDisarmed exactly as before.
+    arming = resolveLiveArming(env, keeperLiveSpec(env));
+    if (!arming.armed) assertKeeperDisarmed(env);
     cli = parseCliArgs(argv);
     if (cli.help) {
       stdout.write(
@@ -1616,13 +1705,14 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
           "  node keeper_runner.mjs --once [--state-dir <path>]",
           "  node keeper_runner.mjs --poll-ms 3000 [--state-dir <path>]",
           "",
-          "Safety: KEEPER_LIVE_ARMED=0 by default; any non-0 value exits 2 before any I/O.",
+          "Safety: KEEPER_LIVE_ARMED=0 by default; KEEPER_LIVE_ARMED=1 without a complete live preflight (key, https RPC,",
+          "        private relay, caps) exits 2 before any I/O; any other non-0 value exits 2.",
           "Kill-switch: create state/paper/keepers_evm/HALT to immediately halt execution.",
         ].join("\n") + "\n",
       );
       return 0;
     }
-    config = loadRunnerConfig(env, {
+    config = loadRunnerConfig(arming.armed ? scanPlaneEnv(env, "KEEPER_LIVE_ARMED") : env, {
       ...(cli.pollMs != null ? { pollMs: cli.pollMs } : {}),
       ...(cli.stateDir != null ? { stateDir: cli.stateDir } : {}),
     });
@@ -1639,17 +1729,35 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     maxConsecutiveReverts: config.maxConsecutiveReverts,
     now: deps.now,
   });
+  const scanEnv = arming.armed ? scanPlaneEnv(env, "KEEPER_LIVE_ARMED") : env;
+
+  let live = null;
+  if (arming.armed) {
+    try {
+      live = await openKeeperLive({ env, config, armedConfig: arming.config, breaker, deps });
+    } catch (err) {
+      const code = err instanceof LiveSignerError ? err.code : "LIVE_PREFLIGHT_FAILED";
+      stderr.write(`${redactUrl(`[keeper_runner] refused: LIVE_ARMED_REFUSED: live preflight failed (${code}: ${errText(err, 200)})`)}\n`);
+      return 2;
+    }
+    stderr.write(`[keeper_runner] LIVE ARMED: signer ${maskAddress(live.signerAddress)} on chain(s) ${live.chains.join(",")}\n`);
+  }
 
   if (cli.once) {
-    const out = await runKeeperCycle({
-      config,
-      breaker,
-      ethRpc: deps.ethRpc ?? null,
-      baseRpc: deps.baseRpc ?? null,
-      now: deps.now ?? (() => Date.now()),
-    });
-    stdout.write(`${redactUrl(JSON.stringify(out))}\n`);
-    return out.breaker?.ok === false ? 3 : 0;
+    try {
+      const out = await runKeeperCycle({
+        config,
+        breaker,
+        ethRpc: deps.ethRpc ?? null,
+        baseRpc: deps.baseRpc ?? null,
+        now: deps.now ?? (() => Date.now()),
+        live,
+      });
+      stdout.write(`${redactUrl(JSON.stringify(out))}\n`);
+      return out.breaker?.ok === false ? 3 : 0;
+    } finally {
+      live?.close();
+    }
   }
 
   let cycles = 0;
@@ -1663,6 +1771,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         ethRpc: deps.ethRpc ?? null,
         baseRpc: deps.baseRpc ?? null,
         now: deps.now ?? (() => Date.now()),
+        live,
       });
       stdout.write(
         `${redactUrl(JSON.stringify({ ts: out.updatedUtc, mode: out.mode, halted: out.breaker.halted, totalReady: out.totalReady, durationMs: out.durationMs }))}\n`,
@@ -1683,7 +1792,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       urls,
       label,
       WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
-      env,
+      env: scanEnv,
       onHead: () => {
         void loop.trigger();
       },
@@ -1699,6 +1808,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   await loop.trigger();
   if (deps.maxCycles !== undefined && cycles >= deps.maxCycles) {
     for (const t of wsTriggers) t.close();
+    live?.close();
     return 0;
   }
 
@@ -1710,6 +1820,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       clearInterval(timer);
       onCycleDone = null;
       for (const t of wsTriggers) t.close();
+      live?.close();
       process.removeListener("SIGINT", shutdown);
       process.removeListener("SIGTERM", shutdown);
       resolve(code);

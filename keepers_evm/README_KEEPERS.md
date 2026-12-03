@@ -1,6 +1,6 @@
 # APEX Wave 17-C — Standalone Zero-Collateral EVM Protocol Keepers (`keepers_evm/`)
 
-> **Lane Classification:** Pure **Lane A** dry-run scanner, profitability engine, and simulation harness (`KEEPER_LIVE_ARMED=0`, `LIVE_BROADCAST_CAPABLE = false`, zero private keys, zero `eth_sendRawTransaction`, zero external runtime dependencies).
+> **Lane Classification:** **Lane B** since Wave 58 (B6 promotion, PR-B8 live signer). Ships disarmed (`KEEPER_LIVE_ARMED=0`): the dry-run scan plane (`LIVE_BROADCAST_CAPABLE = false`) never reads a key or sends. The armed EOA signer is described at the end of this file. Zero external runtime dependencies.
 
 ## 1. Architecture (Zero Smart Contracts, Zero Flash Loans, $0 Collateral)
 
@@ -66,4 +66,25 @@ npm run watch:keepers
 - **Emergency HALT Kill-Switch:** Touch `state/paper/keepers_evm/HALT` to immediately halt all scan/execution paths. Remove the file only after investigating the cause.
 - **Rolling Revert-Gas Circuit Breaker:** Persisted atomically to `state/paper/keepers_evm/breaker_state.json`. Trips HALT automatically when cumulative revert gas within `windowS` reaches `maxRollingGasUsd` or consecutive reverts reach `maxConsecutiveReverts`. Corrupt breaker state fails closed and writes HALT without overwriting forensic evidence.
 - **URL & Credential Scrubbing:** Every RPC endpoint, error message, status output, and rotated `events.jsonl` line passes through `redactUrl()` before writing or logging.
-- **Promotion Gate (Lane B):** Adding any live EOA signer/broadcaster requires a dedicated `< 300` LOC `lane-b` PR, 24–48 h dry-run soak with zero unexpected simulation drift, 100% green `Fast Gate (Security, JS, Live & UI)`, and **explicit owner approval**.
+- **Arming (Lane B):** the live EOA signer exists since PR-B8 but stays off until the owner sets `KEEPER_LIVE_ARMED=1` with a complete live block, after a 24–48 h dry-run soak with zero unexpected simulation drift and a green `Fast Gate (Security, JS, Live & UI)`.
+
+## Wave 58 PR-B8 — live signer (Lane B)
+
+This folder is Lane B (`scripts/check_lane_guard.py`). It still ships disarmed: `KEEPER_LIVE_ARMED=0` runs only the
+read-only scan plane, which never reads a key, signs or sends. `KEEPER_LIVE_ARMED=1` arms the shared signer in
+`keepers_evm/evm_live_signer.mjs` only when the whole live block of `env.example` is valid (operator key file, https://
+RPCs without user:pass@, private relays on chain 1 / an explicit sequencer on L2s, gas caps). Anything
+missing exits 2 before any I/O, and the offline sample mode is never armed.
+
+- **What it sends:** direct-EOA keeper calls, with no contract and no flash loan: Curve `PegKeeperV2.update(beneficiary)`, Sky `Dog.bark(ilk, urn, kpr)`,
+  `Clipper.redo(id, kpr)` and owner-configured `Clipper.take(...)` through an exchange callee (`KEEPER_SKY_TAKES_JSON`). Only
+  SIMULATED_READY opportunities qualify, and each is re-encoded with the live beneficiary. Avantis on Base stays dry-run.
+- **Before signing:** the halt files (`state/paper/GLOBAL_HALT`, `state/paper/mev_bot/HALT`, this bot's `HALT`; any stat error
+  other than ENOENT counts as halted), the bot's circuit breaker, `eth_call` + `eth_estimateGas` of the exact calldata,
+  the fee / gas-limit / per-transaction cost caps, and the net profit after gas.
+- **Signing and sending:** a pure-JS secp256k1 EIP-1559 signature (RFC 6979, low-s), a durable journal record keyed by the
+  transaction hash and written with fsync BEFORE the broadcast, and private submission with `X-Flashbots-Signature`.
+  On start and every tick the journal is reconciled by receipt, nonce and lookup. A transaction is never blindly resent.
+- **One signer per key:** `state/paper/.signer_lock_<chainId>_<address>.lock`, the same lock mev_bot/v3 uses.
+- **Supervisor telemetry:** `keeper_status.json` carries `gas_balance_base_units` (exact wei) and `gasObservedAtMs` only while
+  the operator balance reading is under 30 s old. A missing or stale reading omits both, so the fleet supervisor fails closed.

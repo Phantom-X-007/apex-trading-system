@@ -1093,9 +1093,10 @@ describe("runner: disarmed by default, dry-run only, fail-closed, no leaks", () 
 });
 
 describe("supply chain and lane hygiene", () => {
-  const sources = ["rpc_and_safety.mjs", "firepit_basket_scanner.mjs", "morpho_preliq_watcher.mjs", "euler_evc_scanner.mjs", "hidden_edges_runner.mjs"];
-  it("uses only Node built-ins and relative imports: zero npm packages, no signer, no child processes", () => {
-    const allowed = new Set(["node:fs", "node:path", "node:crypto", "node:buffer", "node:url"]);
+  const sources = ["rpc_and_safety.mjs", "firepit_basket_scanner.mjs", "morpho_preliq_watcher.mjs", "euler_evc_scanner.mjs", "hidden_edges_runner.mjs", "hidden_edges_live_plans.mjs"];
+  it("uses only Node built-ins and relative imports: zero npm packages, signing only via the shared Lane B keepers_evm signer, no child processes", () => {
+    // Wave 58 PR-B8: the only parent-directory imports are the two shared Lane B modules (signer + V3/EOA encoder).
+    const allowed = new Set(["node:fs", "node:path", "node:crypto", "node:buffer", "node:url", "../keepers_evm/evm_live_signer.mjs", "../keepers_evm/executor_v3_encoder.mjs"]);
     for (const f of sources) {
       const text = fs.readFileSync(path.join(BOT_DIR, f), "utf8");
       const specs = [...text.matchAll(/(?:^|\n)\s*(?:import|export)\b[^;'"]*?from\s+["']([^"']+)["']/g)].map((m) => m[1]);

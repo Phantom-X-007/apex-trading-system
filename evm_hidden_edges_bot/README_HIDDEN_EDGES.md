@@ -80,3 +80,26 @@ The contract function signatures are pinned in each scanner's `ABI` table (Multi
 PreLiquidation, `AdaptiveCurveIrm`, EVC, EVault). They were written from the documented interfaces and exercised only against an
 in-repo mock chain. **Verify them against the deployed contracts with `--once` on a read-only RPC before relying on any output**; a
 wrong signature fails closed (the call reverts or fails to decode and the position is skipped, never priced).
+
+## Wave 58 PR-B8 — live signer (Lane B)
+
+This folder is Lane B (`scripts/check_lane_guard.py`). It still ships disarmed: `HIDDEN_EDGES_LIVE_ARMED=0` runs only the
+read-only scan plane, which never reads a key, signs or sends. `HIDDEN_EDGES_LIVE_ARMED=1` arms the shared signer in
+`keepers_evm/evm_live_signer.mjs` only when the whole live block of `env.example` is valid (operator key file, https://
+RPCs without user:pass@, private relays on chain 1 / an explicit sequencer on L2s, gas caps, the V3 executor). Anything
+missing exits 2 before any I/O, and the offline sample mode is never armed.
+
+- **What it sends:** READY Morpho PreLiquidations through `ApexAtomicFlashExecutorV3.executeMorphoPreLiq` (owner unwind
+  route per market), and Euler V2 liquidations through a direct-EOA `EVC.batch` (enableController, enableCollateral,
+  liquidate with fresh `checkLiquidation` amounts, then the owner unwind, which must end in `verifyDebtMax(vault, liquidator, 0)`).
+  The EVC is never allowlisted on V3. Firepit stays dry-run.
+- **Before signing:** the halt files (`state/paper/GLOBAL_HALT`, `state/paper/mev_bot/HALT`, this bot's `HALT`; any stat error
+  other than ENOENT counts as halted), the bot's circuit breaker, `eth_call` + `eth_estimateGas` of the exact calldata,
+  the V3 profit probe (`minProfit = type(uint256).max` -> `InsufficientProfit(actual)`, then `minProfit` just under it),
+  the fee / gas-limit / per-transaction cost caps, and the net profit after gas.
+- **Signing and sending:** a pure-JS secp256k1 EIP-1559 signature (RFC 6979, low-s), a durable journal record keyed by the
+  transaction hash and written with fsync BEFORE the broadcast, and private submission with `X-Flashbots-Signature`.
+  On start and every tick the journal is reconciled by receipt, nonce and lookup. A transaction is never blindly resent.
+- **One signer per key:** `state/paper/.signer_lock_<chainId>_<address>.lock`, the same lock mev_bot/v3 uses.
+- **Supervisor telemetry:** `keeper_status.json` carries `gas_balance_base_units` (exact wei) and `gasObservedAtMs` only while
+  the operator balance reading is under 30 s old. A missing or stale reading omits both, so the fleet supervisor fails closed.

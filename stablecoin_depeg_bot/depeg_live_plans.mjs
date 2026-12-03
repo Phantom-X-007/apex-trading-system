@@ -1,0 +1,79 @@
+/**
+ * APEX Wave 58 PR-B8 (Lane B) — stablecoin_depeg_bot live plans through ApexAtomicFlashExecutorV3:
+ *   Sky LitePSM / Curve StableSwap-NG / CLMM par arbitrage -> executeBatchSteps (direct, callback-free PSM / Curve /
+ *   Fluid calls) or executeFlashSteps (0 bp Morpho / Balancer / Euler flash, or Aave).
+ * The scanner finds and sizes the dislocation; the on-chain route is an owner-verified template keyed by opportunityId
+ * in STABLE_DEPEG_EXECUTION_ROUTES_JSON ("amount": "FROM_PLAN" takes the scanner's optimal flash size through a
+ * per-route `flashUsdMicroToRaw` scale). Only plans the redemption / par-arb gate ACCEPTED (never a hard knife-catch
+ * on a broken peg) reach the signer; the executor enforces minProfit > 0 atomically.
+ */
+
+import { bindV3Route, parseRouteTable, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
+import { LiveSignerError, parseUrlList } from "../keepers_evm/evm_live_signer.mjs";
+
+const lc = (s) => String(s ?? "").toLowerCase();
+export const DEPEG_LIVE_PATHS = Object.freeze(new Set(["FLASH_STEPS", "BATCH_STEPS"]));
+const CHAIN_RPC_ENV = Object.freeze({ 1: "STABLE_DEPEG_ETH_RPC_URLS", 999: "STABLE_DEPEG_HYPEREVM_RPC_URLS", 43114: "STABLE_DEPEG_AVAX_RPC_URLS", 196: "STABLE_DEPEG_XLAYER_RPC_URLS", 8453: "STABLE_DEPEG_BASE_RPC_URLS", 9745: "STABLE_DEPEG_PLASMA_RPC_URLS" });
+
+export function depegLiveSpec(env = {}) {
+  return {
+    botId: "stablecoin_depeg_bot",
+    prefix: "STABLE_DEPEG",
+    armedKey: "STABLE_DEPEG_LIVE_ARMED",
+    defaultChainIds: [1],
+    fallbackRpcUrls: (cid) => {
+      const own = parseUrlList(env[CHAIN_RPC_ENV[cid]]);
+      if (own.length) return own;
+      return cid === 1 ? parseUrlList(env.STABLE_DEPEG_RPC_URLS) : [];
+    },
+    requiresV3: () => true,
+    gasAsset: (cid) => (cid === 999 ? "HYPE" : cid === 43114 ? "AVAX" : cid === 196 ? "OKB" : cid === 9745 ? "XPL" : "ETH"),
+  };
+}
+
+export function loadDepegRoutes(env) {
+  return parseRouteTable(env.STABLE_DEPEG_EXECUTION_ROUTES_JSON, "STABLE_DEPEG_EXECUTION_ROUTES_JSON");
+}
+
+/**
+ * V3 plans for this cycle's actionable plans. `acceptedIds`: opportunityIds the redemption / par-arb gate accepted;
+ * `nativeUsdMicroByChain`: optional USD micro per native unit (bid sizing only).
+ */
+export function buildDepegLivePlans({ plans: scanPlans = [], acceptedIds = new Set(), routes = new Map(), executorByChain, nativeUsdMicro = null }) {
+  const plans = [];
+  const skipped = [];
+  for (const p of scanPlans) {
+    if (!p?.opportunityId) continue;
+    const id = `stable_depeg:${p.opportunityId}`;
+    const route = routes.get(lc(p.opportunityId));
+    if (!route) {
+      skipped.push({ id, reason: "NO_EXECUTION_ROUTE" });
+      continue;
+    }
+    if (!acceptedIds.has(p.opportunityId)) {
+      skipped.push({ id, reason: "REDEMPTION_GATE_NOT_ACCEPTED" });
+      continue;
+    }
+    try {
+      if (!DEPEG_LIVE_PATHS.has(String(route.path))) throw new LiveSignerError("ROUTE_INVALID", "depeg routes use BATCH_STEPS or FLASH_STEPS");
+      const executor = executorByChain.get(Number(route.chainId));
+      if (!executor) throw new LiveSignerError("ROUTE_INVALID", `no V3 executor on chain ${route.chainId}`);
+      let amount;
+      if (route.path === "FLASH_STEPS" && route.flash?.amount === "FROM_PLAN") {
+        const usd = typeof p.optimalFlashUsdMicro === "bigint" && p.optimalFlashUsdMicro > 0n ? p.optimalFlashUsdMicro : null;
+        const scale = route.flashUsdMicroToRaw ? BigInt(route.flashUsdMicroToRaw) : null;
+        if (usd === null || scale === null || scale <= 0n) throw new LiveSignerError("ROUTE_INVALID", "FROM_PLAN needs optimalFlashUsdMicro and route.flashUsdMicroToRaw");
+        amount = usd * scale;
+      }
+      const { chainId, binding, expectedProfitWei } = bindV3Route(route, { executor, overrides: { amount } });
+      const net = typeof p.netProfitUsdMicro === "bigint" ? p.netProfitUsdMicro : null;
+      plans.push({
+        id, source: p.routeKind ?? "stable_depeg", chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
+        expectedProfitWei: expectedProfitWei ?? (net !== null ? usdMicroToWei(net, nativeUsdMicro) : null),
+      });
+    } catch (err) {
+      skipped.push({ id, reason: `${err?.code || "ROUTE_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
+    }
+  }
+  return { plans, skipped };
+}

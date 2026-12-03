@@ -1,8 +1,12 @@
 /**
  * APEX Unified Multi-Chain Stablecoin Depeg, Curve StableSwap-NG & Protocol PSM Runner (Wave 19-B, Pure Lane A).
  *
- * Strictly disarmed dry-run daemon / CLI:
- *   - Enforces STABLE_DEPEG_LIVE_ARMED=0 before any network I/O (any other value exits 2)
+ * Disarmed-by-default daemon / CLI (Lane B since Wave 58 PR-B8):
+ *   - STABLE_DEPEG_LIVE_ARMED=0 (or unset) runs the read-only scan plane; any value other than "0" / "1" exits 2 before
+ *     network I/O; "1" arms ONLY after the shared live preflight (keepers_evm/evm_live_signer.mjs: key, https RPC,
+ *     private relay / sequencer, caps, V3 executor) passes and never with --sample, else exit 2 before any I/O. Armed,
+ *     gate-accepted plans with an owner-verified route go through ApexAtomicFlashExecutorV3 executeBatchSteps /
+ *     executeFlashSteps (profit probe, minProfit, caps, durable journal, private submission).
  *   - Coalesced non-overlapping scan loop (--once, --poll-ms <ms>, --sample, --state-dir <dir>)
  *   - Read-only EVM RPC allowlist + endpoint failover per chain
  *   - HALT kill switch at state/paper/stablecoin_depeg_bot/HALT (fail-closed -> exit 3 under --once)
@@ -49,6 +53,10 @@ import {
   scanStableDepegs,
 } from "./psm_depeg_scanner.mjs";
 import { computeD, getDyDetailed, getSpotPriceWad } from "./stableswap_math.mjs";
+import {
+  LiveSignerError, maskAddress, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+} from "../keepers_evm/evm_live_signer.mjs";
+import { buildDepegLivePlans, depegLiveSpec, loadDepegRoutes } from "./depeg_live_plans.mjs";
 import {
   ACTIVE_REDEMPTION_RAILS,
   DEFAULT_DEPEG_LIVE_STATE_REL_PATH,
@@ -259,8 +267,9 @@ Options:
   -h, --help         Show this help text
 
 Safety invariants:
-  - STABLE_DEPEG_LIVE_ARMED=0 strictly enforced (any other value exits 2 before network I/O)
-  - BROADCAST_CAPABLE=${BROADCAST_CAPABLE} (read-only RPC allowlist only; zero signing or broadcast)
+  - STABLE_DEPEG_LIVE_ARMED=0 by default (values other than 0 / 1 exit 2 before network I/O); 1 arms only with a
+    complete live preflight (key, https RPC, private relay, caps, V3 executor) and never with --sample
+  - BROADCAST_CAPABLE=${BROADCAST_CAPABLE} for the scan plane (read-only RPC allowlist; the signer is a separate session)
   - Kill switch: create HALT inside the state directory to halt fail-closed`;
 
 export function parseArgs(argv = []) {
@@ -539,6 +548,7 @@ export async function runCycle({
   say = () => {},
   depegStatePath = null,
   curveQuoteHook = null,
+  live = null,
 } = {}) {
   const nowMs = now();
   const statusFile = path.join(cfg.stateDir, sample ? "keeper_status.sample.json" : "keeper_status.json");
@@ -548,16 +558,16 @@ export async function runCycle({
     schema: SCHEMA_VERSION,
     ts: nowMs,
     cycle,
-    dryRunOnly: true,
-    liveArmed: false,
-    broadcastCapable: BROADCAST_CAPABLE,
+    dryRunOnly: !live,
+    liveArmed: Boolean(live),
+    broadcastCapable: live ? true : BROADCAST_CAPABLE,
     sample,
   };
 
   // 1. Fail-closed HALT kill switch check
   const halt = checkHalt(cfg.stateDir);
   if (halt.halted) {
-    const doc = { ...base, halted: true, haltReason: halt.reason, breaker: breaker.status(), scanner: null, alerts: 0 };
+    const doc = { ...base, halted: true, haltReason: halt.reason, breaker: breaker.status(), scanner: null, alerts: 0, ...(live ? live.statusFields() : {}) };
     atomicWriteFileSync(statusFile, safeJson(doc));
     appendEvent(eventsFile, { ts: nowMs, type: "HALTED", cycle, reason: halt.reason });
     say(`HALTED (${halt.reason}) — skipping cycle ${cycle}`);
@@ -568,7 +578,7 @@ export async function runCycle({
   const brk = breaker.status();
   if (brk.tripped) {
     const reason = `breaker tripped: ${brk.reasons.join(",")}`;
-    const doc = { ...base, halted: true, haltReason: reason, breaker: brk, scanner: null, alerts: 0 };
+    const doc = { ...base, halted: true, haltReason: reason, breaker: brk, scanner: null, alerts: 0, ...(live ? live.statusFields() : {}) };
     atomicWriteFileSync(statusFile, safeJson(doc));
     appendEvent(eventsFile, { ts: nowMs, type: "BREAKER_TRIPPED", cycle, reasons: brk.reasons });
     say(`BREAKER TRIPPED (${brk.reasons.join(",")}) — skipping cycle ${cycle}`);
@@ -671,6 +681,17 @@ export async function runCycle({
     });
   }
 
+  let liveExecution = null;
+  if (live) {
+    try {
+      const acceptedIds = new Set(redemptionEvaluations.filter((e) => e.accepted && !e.hardKnifeCatchBlocked && e.opportunityId).map((e) => e.opportunityId));
+      liveExecution = await live.execute({ plans: scan.plans, acceptedIds });
+    } catch (e) {
+      liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
+      appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, error: errText(e) });
+    }
+  }
+
   const nextgenRedemptionParArb = {
     schema: NEXTGEN_REDEMPTION_GATE_SCHEMA,
     runnerWired: true,
@@ -703,6 +724,7 @@ export async function runCycle({
     },
     nextgenRedemptionParArb,
     alerts,
+    ...(live ? { liveExecution, ...live.statusFields() } : {}),
   };
   atomicWriteFileSync(statusFile, safeJson(doc));
   say(
@@ -1093,6 +1115,55 @@ export function searchMultiHopStableDepegRoutes({
  *   2 = refused (STABLE_DEPEG_LIVE_ARMED !== "0", invalid config, bad CLI args)
  *   3 = HALT file present or circuit breaker tripped (under --once)
  */
+/**
+ * Open the armed live session of stablecoin_depeg_bot (after resolveLiveArming passed). Routes are parsed before any
+ * key is read; reverted live transactions charge this bot's circuit breaker.
+ */
+export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {}, now = () => Date.now() }) {
+  const routes = loadDepegRoutes(env);
+  const nativeUsdMicro = nativeUsdMicroFromEnv(env, "STABLE_DEPEG", null);
+  const breakerUsdMicro = nativeUsdMicro ?? 5_000_000_000n;
+  const bridge = {
+    check: () => {
+      const b = breaker.status();
+      return { ok: !b.tripped, reason: b.tripped ? `BREAKER: ${(b.reasons ?? []).join(",")}` : null };
+    },
+    recordRevert: ({ gasCostWei }) => breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, breakerUsdMicro, 6) }),
+    recordSuccess: () => breaker.recordSuccess(),
+  };
+  const eventsFile = path.join(cfg.stateDir, "events.jsonl");
+  const session = await openEvmLiveSession({
+    config: armedConfig,
+    env,
+    stateDir: cfg.stateDir,
+    deps: {
+      ...(deps.live ?? {}),
+      now,
+      breaker: bridge,
+      onEvent: (ev) => {
+        try {
+          appendEvent(eventsFile, ev);
+        } catch {
+          // the event log never blocks the signer
+        }
+      },
+    },
+  });
+  const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
+  return {
+    signerAddress: session.signerAddress,
+    chains: session.chains,
+    session,
+    async execute({ plans, acceptedIds }) {
+      const built = buildDepegLivePlans({ plans, acceptedIds, routes, executorByChain, nativeUsdMicro });
+      const res = await session.executePlans(built.plans);
+      return { ...res, planSkips: built.skipped };
+    },
+    statusFields: () => session.statusFields(),
+    close: () => session.close(),
+  };
+}
+
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const env = deps.env ?? process.env;
   const now = deps.now ?? (() => Date.now());
@@ -1101,14 +1172,27 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
 
   try {
     if (deps.loadDotenv !== false && env === process.env) loadEnvFile(path.join(MODULE_DIR, ".env"), env);
-    assertDisarmed(env); // Strictly refuses STABLE_DEPEG_LIVE_ARMED !== "0" BEFORE any network or disk I/O
     const args = parseArgs(argv);
+    // STABLE_DEPEG_LIVE_ARMED=1 needs the complete live preflight and is never honoured with --sample (LIVE_ARMED_REFUSED,
+    // exit 2) BEFORE any network or disk I/O; every other non-"0" value is refused by assertDisarmed exactly as before.
+    const arming = resolveLiveArming(env, depegLiveSpec(env), { sampleMode: args.offlineSample });
+    if (!arming.armed) assertDisarmed(env);
+    const scanEnv = arming.armed ? scanPlaneEnv(env, "STABLE_DEPEG_LIVE_ARMED") : env;
     if (args.help) {
       stdout.write(`${HELP}\n`);
       return 0;
     }
-    const cfg = buildConfig(env, args);
+    const cfg = buildConfig(scanEnv, args);
     const breaker = createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now });
+    let live = null;
+    if (arming.armed) {
+      try {
+        live = await openDepegLive({ env, cfg, armedConfig: arming.config, breaker, deps, now });
+      } catch (e) {
+        say(`refused: LIVE_ARMED_REFUSED: live preflight failed (${e?.code || "ERROR"}: ${errText(e)})`);
+        return 2;
+      }
+    }
 
     const rpcByChain = new Map();
     if (!args.offlineSample) {
@@ -1131,13 +1215,15 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     }
 
     say(
-      `DRY RUN ONLY, STABLE_DEPEG_LIVE_ARMED=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`,
+      live
+        ? `LIVE ARMED, signer=${maskAddress(live.signerAddress)}, chains=${live.chains.join(",")}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}`
+        : `DRY RUN ONLY, STABLE_DEPEG_LIVE_ARMED=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`,
     );
 
     const curveQuoteHook =
       deps.curveQuoteHook ??
       (deps.nativeAddon || cfg.rustNapiPath
-        ? createCurveStableswapQuoteHook({ nativeAddon: deps.nativeAddon ?? null, addonPath: cfg.rustNapiPath, env })
+        ? createCurveStableswapQuoteHook({ nativeAddon: deps.nativeAddon ?? null, addonPath: cfg.rustNapiPath, env: scanEnv })
         : null);
 
     const lastAlerts = new Map();
@@ -1158,6 +1244,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           lastAlerts,
           say,
           curveQuoteHook,
+          live,
         });
       },
       {
@@ -1169,7 +1256,11 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     );
 
     if (args.once) {
-      await runner.trigger();
+      try {
+        await runner.trigger();
+      } finally {
+        live?.close();
+      }
       if (failed || last === null) return 1;
       return last.halted ? 3 : 0;
     }
@@ -1200,7 +1291,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
             urls: wsUrls,
             label: chainName,
             WebSocketImpl: WsCtor,
-            env,
+            env: scanEnv,
             onHead: () => {
               runner.trigger();
               triggerWake();
@@ -1236,12 +1327,13 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       return 0;
     } finally {
       for (const t of wsTriggers) t.close();
+      live?.close();
       process.removeListener("SIGINT", onStop);
       process.removeListener("SIGTERM", onStop);
     }
   } catch (e) {
     say(`refused: ${errText(e)}`);
-    return e instanceof SafetyError ? 2 : 1;
+    return e instanceof SafetyError || (e instanceof LiveSignerError && e.code === "LIVE_ARMED_REFUSED") ? 2 : 1;
   }
 }
 
