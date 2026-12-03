@@ -24,6 +24,13 @@ Wave 40-K (additive, schemas unchanged):
   * The multi-second ``apex.security_audit`` gate is memoized on a stat-only fingerprint of the audited source tree
     (``source_tree_fingerprint``), so TTL-expiry rebuilds stop re-running it; ``prewarm_go_live`` and the opt-in
     ``cold_budget_s`` / ``APEX_APP_COLD_BUDGET_S`` let a request thread avoid the one unavoidable cold computation.
+
+Wave 59 (additive):
+  * ``stage1_live_fleet`` (``build_stage1_live_fleet``): the 3 Stage 1 contracts verified from source (launch lock
+    re-hashed 18/18, V3 entry paths / flash providers / forbidden approval selectors / EVM version, Atom EIP-191 callback,
+    ``minProfitPerHype`` floor and bid-share band), the 14 sleeves (catalog + ``apex.app.kill_status.stage1_runtime``
+    halt / arm / gas / signer-lock / pre-send journal state, fail-closed when the runtime cannot load) and a summary.
+  * The audit fingerprint also covers the 8 bot folders promoted to live signing in Wave 58 (``STAGE1_LIVE_SIGNING_DIRS``).
 """
 from __future__ import annotations
 
@@ -791,7 +798,12 @@ def _finalize_go_live_report(raw: Mapping[str, Any], *, source: str) -> Dict[str
 # EVERY TTL expiry (and twice per DDQ build). The result below is memoized per (kind, root) and invalidated by a cheap
 # stat-only fingerprint of exactly the source tree the audit scans, so an unchanged tree never re-pays the AST scan,
 # while any edit/add/delete/replace of a scanned file forces a fresh audit. Nothing is persisted to disk.
-_AUDIT_SOURCE_DIRS_DEFAULT: Tuple[str, ...] = ("apex", "scripts", "deploy", "mev_bot", "contracts")
+# Wave 59: the 8 bot folders promoted to live signing in Wave 58 (Lane B since then). Edits there must invalidate the memo.
+STAGE1_LIVE_SIGNING_DIRS: Tuple[str, ...] = (
+    "sui_mev_bot", "keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot",
+    "oracle_rebase_bot", "stablecoin_depeg_bot", "sol_jito_bot", "meme_jito_bot",
+)
+_AUDIT_SOURCE_DIRS_DEFAULT: Tuple[str, ...] = ("apex", "scripts", "deploy", "mev_bot", "contracts") + STAGE1_LIVE_SIGNING_DIRS
 _AUDIT_EXCLUDED_DIRS_DEFAULT = frozenset({
     ".git", ".hg", ".svn", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     "node_modules", "state", "data", "logs", "reports", "dist", "build", "tests",
@@ -835,11 +847,16 @@ def clear_audit_memo() -> None:
 
 
 def _audit_scan_config() -> Tuple[Tuple[str, ...], frozenset]:
-    """Source dirs / excluded dir names exactly as ``apex.security_audit`` scans them (over-inclusive defaults if absent)."""
+    """Source dirs / excluded dir names as ``apex.security_audit`` scans them, plus every default dir it does not (yet) list.
+
+    The fingerprint is a memo key, so over-inclusion is always safe (a spare re-audit) while under-inclusion would serve a stale
+    audit. The union keeps all 8 Wave 58 live-signing bot folders in scope whether or not the static audit lists them.
+    """
     sec = sys.modules.get("apex.security_audit")
     dirs = getattr(sec, "SOURCE_DIRS", None)
     excl = getattr(sec, "EXCLUDED_DIR_NAMES", None)
-    src = tuple(str(d) for d in dirs) if isinstance(dirs, (tuple, list)) and dirs else _AUDIT_SOURCE_DIRS_DEFAULT
+    src = tuple(str(d) for d in dirs) if isinstance(dirs, (tuple, list)) and dirs else ()
+    src = src + tuple(d for d in _AUDIT_SOURCE_DIRS_DEFAULT if d not in src)
     ex = frozenset(str(d).lower() for d in excl) if isinstance(excl, (frozenset, set, tuple, list)) and excl else _AUDIT_EXCLUDED_DIRS_DEFAULT
     return src, ex
 
@@ -1413,6 +1430,413 @@ def build_alert_triage_summary(
     )
 
 
+# --------------------------------------------------------------------------- 6. Stage 1 live fleet command data (Wave 59)
+STAGE1_FLEET_SCHEMA = "apex.war_room.stage1_live_fleet.v1"
+STAGE1_EXECUTION_RAILS: Tuple[str, ...] = (
+    "SEALED_V25", "FAST_V3", "REDSTONE_ATOM_OEV", "SUI_ED25519_BCS_SHIO", "SOLANA_ED25519_JITO",
+    "EVM_EOA_PRIVATE_BUILDER", "EVM_EXECUTOR_V3_PRIVATE", "READ_ONLY_SCANNER",
+)
+_STAGE1_HALT_STATES = frozenset({"clear", "halted", "global_halt", "unknown"})
+_STAGE1_ARM_STATES = frozenset({"armed", "disarmed", "unreported", "unknown"})
+_STAGE1_GAS_STATUSES = frozenset({"ok", "breached", "stale", "unreported"})
+_STAGE1_LOCK_STATES = frozenset({"held", "stale", "unverified", "corrupt"})
+_STAGE1_AMOUNT_RE = re.compile(r"[0-9]{1,60}(?:\.[0-9]{1,40})?")
+_STAGE1_CODE_RE = re.compile(r"[A-Z0-9_]{1,40}")
+_STAGE1_CHAIN_RE = re.compile(r"[a-z0-9]{1,16}")
+_STAGE1_MASKED_RE = re.compile(r"(?:0x[0-9a-fA-F]{4}|[A-Za-z0-9]{4})…[A-Za-z0-9]{4}")
+_STAGE1_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_STAGE1_MAX_COUNT = 10_000
+_LAUNCH_LOCK_MAX_FILES = 64
+_LAUNCH_LOCK_MAX_FILE_BYTES = 16 * 1024 * 1024
+_V3_ENTRY_PATHS: Tuple[str, ...] = ("executeUniV4Unlock", "executeFlashSteps", "executeMorphoPreLiq", "executeBatchSteps")
+_V3_FLASH_PROVIDERS: Tuple[str, ...] = ("MORPHO", "BALANCER", "AAVE", "EULER")
+_ZCA = "ZERO_COLLATERAL_ATOMIC"
+_DRIFT_BLOCK = "DRIFT_PERMANENTLY_BLOCKED"
+
+
+def _stage1_bot(sid: str, label: str, *, rail: str, chains: Tuple[str, ...], arm_keys: Tuple[str, ...], gas_asset: str,
+                tags: Tuple[str, ...], host: str = "tokyo", live: bool = True) -> Dict[str, Any]:
+    return {
+        "id": sid, "label": label, "host_profile": host, "chains": tuple(chains), "execution_rail": rail,
+        "live_signer_ready": live, "arm_env_key": arm_keys[0], "arm_env_keys_required": tuple(arm_keys),
+        "gas_asset": gas_asset, "safety_tags": tuple(tags),
+    }
+
+
+# The 14 Stage 1 sleeves: the 11 fleet bots (deploy/fleet_supervisor.mjs FLEET; arm keys and gas assets are pinned to it by
+# tests) plus the three HyperEVM MEV sleeves started outside the supervisor. Every v3-family sleeve also needs
+# APEX_MEV_V3_LIVE_ARMED=1; the ids match apex.app.kill_status.STAGE1_RUNTIME_SPECS one for one.
+STAGE1_FLEET_CATALOG: Tuple[Dict[str, Any], ...] = (
+    _stage1_bot("mev_bot", "HyperEVM MEV Keeper v2.5 (sealed kit)", rail="SEALED_V25", chains=("hyperevm",),
+                arm_keys=("APEX_MEV_LIVE_ARMED",), gas_asset="HYPE", tags=(_ZCA, "LAUNCH_LOCK_SEALED")),
+    _stage1_bot("sui_mev_bot", "Sui PTB Keeper", rail="SUI_ED25519_BCS_SHIO", chains=("sui",),
+                arm_keys=("SUI_MEV_LIVE_ARMED",), gas_asset="SUI", tags=(_ZCA,)),
+    _stage1_bot("keepers_evm", "EVM Protocol Keepers (PegKeeper, Sky, Avantis)", rail="EVM_EOA_PRIVATE_BUILDER",
+                chains=("ethereum", "base", "arbitrum"), arm_keys=("KEEPER_LIVE_ARMED",), gas_asset="ETH", tags=(_ZCA,)),
+    _stage1_bot("evm_hidden_edges_bot", "EVM Hidden Edges (Firepit, Morpho PreLiq, Euler EVC)", rail="EVM_EXECUTOR_V3_PRIVATE",
+                chains=("ethereum", "base", "arbitrum"), arm_keys=("HIDDEN_EDGES_LIVE_ARMED",), gas_asset="ETH", tags=(_ZCA,)),
+    _stage1_bot("univ4_fluid_bot", "Uniswap v4 / Fluid / OEV", rail="EVM_EXECUTOR_V3_PRIVATE", chains=("ethereum",),
+                arm_keys=("UNIV4_FLUID_LIVE_ARMED",), gas_asset="ETH", tags=(_ZCA,)),
+    _stage1_bot("oracle_rebase_bot", "Oracle-Lag, Rebase & Pendle", rail="EVM_EXECUTOR_V3_PRIVATE", chains=("ethereum",),
+                arm_keys=("ORACLE_REBASE_LIVE_ARMED",), gas_asset="ETH", tags=(_ZCA,)),
+    _stage1_bot("pga_gas_optimizer", "PGA Gas-Auction Calibrator", rail="READ_ONLY_SCANNER", chains=("hyperevm",),
+                arm_keys=("PGA_LIVE_ARMED",), gas_asset="HYPE", tags=("ADVISORY_ONLY",), live=False),
+    _stage1_bot("sol_jito_bot", "Solana Jito Flash-Liq & LST", rail="SOLANA_ED25519_JITO", chains=("solana",),
+                arm_keys=("SOL_JITO_LIVE_ARMED",), gas_asset="SOL", tags=(_ZCA, _DRIFT_BLOCK), host="solana"),
+    _stage1_bot("stablecoin_depeg_bot", "Stablecoin Depeg & PSM", rail="EVM_EXECUTOR_V3_PRIVATE",
+                chains=("ethereum", "hyperevm", "avalanche", "xlayer", "base", "plasma"),
+                arm_keys=("STABLE_DEPEG_LIVE_ARMED",), gas_asset="ETH", tags=(_ZCA,)),
+    _stage1_bot("hypercore_evm_arb", "HyperCore <-> HyperEVM Arb Radar", rail="READ_ONLY_SCANNER", chains=("hypercore", "hyperevm"),
+                arm_keys=("HYPERCORE_ARB_LIVE_ARMED",), gas_asset="HYPE", tags=("READ_ONLY_RADAR",), live=False),
+    _stage1_bot("meme_jito_bot", "Solana Meme-Launch Jito Live-Ready", rail="SOLANA_ED25519_JITO", chains=("solana",),
+                arm_keys=("MEME_JITO_LIVE_ARMED",), gas_asset="SOL",
+                tags=("M2_ACTIVE", _DRIFT_BLOCK, "REDUCE_ONLY_EXITS_UNDER_HALT"), host="solana"),
+    _stage1_bot("mev_bot_v3", "HyperEVM MEV v3 Fast Keeper", rail="FAST_V3", chains=("hyperevm",),
+                arm_keys=("APEX_MEV_V3_LIVE_ARMED", "APEX_MEV_LIVE_ARMED"), gas_asset="HYPE", tags=(_ZCA,)),
+    _stage1_bot("mev_bot_felix_v3", "HyperEVM Felix CDP v3 WS Keeper", rail="FAST_V3", chains=("hyperevm",),
+                arm_keys=("APEX_FELIX_LIVE_ARMED", "APEX_MEV_V3_LIVE_ARMED"), gas_asset="HYPE", tags=(_ZCA,)),
+    _stage1_bot("mev_bot_atom", "RedStone Atom OEV Solver", rail="REDSTONE_ATOM_OEV", chains=("hyperevm",),
+                arm_keys=("APEX_ATOM_OEV_LIVE_ARMED", "APEX_MEV_V3_LIVE_ARMED"), gas_asset="HYPE", tags=(_ZCA,)),
+)
+
+
+def _stage1_read_text(base: Path, rel: str, *, max_bytes: int = 2_000_000) -> Optional[str]:
+    """A non-secret source file strictly inside root (no symlink, regular, size-capped); None on any problem."""
+    path = base.joinpath(*rel.split("/"))
+    if is_secret_path(path, base):
+        return None
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        path.resolve().relative_to(base.resolve())
+        if path.stat().st_size > max_bytes:
+            return None
+        return path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+
+
+def _stage1_launch_lock(base: Path) -> Dict[str, Any]:
+    """Re-hash every file mev_bot/launch_lock.json seals (sha256 of the bytes, like mev_bot/verify_launch_lock.mjs).
+
+    Only counts and a 12-hex prefix of the expected executor bytecode digest leave this function, never a full digest.
+    """
+    out: Dict[str, Any] = {
+        "schema": None, "locked_file_count": None, "files_listed": 0, "verified_files": 0, "missing_files": 0,
+        "mismatched_files": 0, "expected_bytecode_sha256_prefix": None, "sealed_at_utc": None, "sealed": False,
+    }
+    doc = _safe_read_json_file(base / "mev_bot" / "launch_lock.json", base)
+    if not isinstance(doc, Mapping):
+        return out
+    schema, count, digest = doc.get("schema"), doc.get("lockedFileCount"), doc.get("expectedBytecodeSha256")
+    sealed_at = doc.get("sealedAtUtc")
+    out["schema"] = schema if isinstance(schema, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", schema) else None
+    out["locked_file_count"] = count if type(count) is int and 0 <= count <= _STAGE1_MAX_COUNT else None
+    out["expected_bytecode_sha256_prefix"] = digest[:12] if isinstance(digest, str) and _STAGE1_HEX64_RE.fullmatch(digest) else None
+    out["sealed_at_utc"] = (
+        sealed_at if isinstance(sealed_at, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T[0-9:.]{8,15}Z", sealed_at) else None
+    )
+    files = doc.get("files") if isinstance(doc.get("files"), Mapping) else {}
+    entries = list(files.items())
+    out["files_listed"] = len(entries)
+    try:
+        root_res = base.resolve()
+    except OSError:
+        return out
+    for rel, expected in entries[:_LAUNCH_LOCK_MAX_FILES]:
+        parts = rel.replace("\\", "/").split("/") if isinstance(rel, str) else []
+        if (
+            not parts or not isinstance(expected, str) or not _STAGE1_HEX64_RE.fullmatch(expected)
+            or rel.startswith(("/", "\\")) or ":" in rel or any(p in ("", ".", "..") for p in parts)
+        ):
+            out["mismatched_files"] += 1
+            continue
+        path = base.joinpath(*parts)
+        try:
+            if path.is_symlink() or not path.is_file() or is_secret_path(path, base):
+                out["missing_files"] += 1
+                continue
+            path.resolve().relative_to(root_res)
+            if path.stat().st_size > _LAUNCH_LOCK_MAX_FILE_BYTES:
+                out["mismatched_files"] += 1
+                continue
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        except (OSError, ValueError):
+            out["missing_files"] += 1
+            continue
+        out["verified_files" if actual == expected else "mismatched_files"] += 1
+    out["mismatched_files"] += max(0, len(entries) - _LAUNCH_LOCK_MAX_FILES)
+    out["sealed"] = bool(out["locked_file_count"] and out["locked_file_count"] == len(entries) == out["verified_files"])
+    return out
+
+
+def _stage1_contracts(base: Path) -> List[Dict[str, Any]]:
+    """The three Stage 1 contracts, every property read from the checkout's own sources (never asserted)."""
+    v25_src = _stage1_read_text(base, "contracts/ApexAtomicFlashExecutor.sol")
+    v3_src = _stage1_read_text(base, "contracts/ApexAtomicFlashExecutorV3.sol") or ""
+    compile_src = _stage1_read_text(base, "mev_bot/compile_contract.mjs") or ""
+    atom_src = _stage1_read_text(base, "contracts/ApexRedStoneAtomAdapter.sol") or ""
+    solver_src = _stage1_read_text(base, "mev_bot/v3/atom_oev_solver.mjs") or ""
+
+    body = re.search(r"function\s+_isForbiddenSelector\s*\([^)]*\)[^{]*\{(.*?)\n\s*\}", v3_src, re.S)
+    selectors = {s.lower() for s in re.findall(r"\bsel\s*==\s*0x([0-9a-fA-F]{8})\b", body.group(1))} if body else set()
+    evm = re.search(r'\bevmVersion:\s*"([a-z]{2,20})"', compile_src)
+    floor = re.search(r'"APEX_ATOM_BID_SHARE_FLOOR_BPS",\s*(\d{1,5})\b', solver_src)
+    ceil = re.search(r'"APEX_ATOM_BID_SHARE_CEIL_BPS",\s*(\d{1,5})\b', solver_src)
+    band = {"floor": int(floor.group(1)), "ceil": int(ceil.group(1))} if floor and ceil else None
+    return [
+        {
+            "id": "apex_atomic_flash_executor",
+            "file": "ApexAtomicFlashExecutor.sol",
+            "present": v25_src is not None,
+            "role": "Sealed v2.5 zero-principal atomic flash-liquidation executor (Morpho / Aave liquidations)",
+            "launch_lock": _stage1_launch_lock(base),
+        },
+        {
+            "id": "apex_atomic_flash_executor_v3",
+            "file": "ApexAtomicFlashExecutorV3.sol",
+            "present": bool(v3_src),
+            "role": "Additive zero-principal V3 executor: UniV4 unlock, flash steps, Morpho PreLiquidation, plain batch",
+            "entry_paths": [n for n in _V3_ENTRY_PATHS if re.search(rf"\bfunction\s+{n}\s*\(", v3_src)],
+            "flash_providers": [p for p in _V3_FLASH_PROVIDERS if re.search(rf"\bFLASH_{p}\s*=\s*\d+\s*;", v3_src)],
+            "evm_version": evm.group(1) if evm else None,
+            "forbidden_approval_selectors": len(selectors),
+        },
+        {
+            "id": "apex_redstone_atom_adapter",
+            "file": "ApexRedStoneAtomAdapter.sol",
+            "present": bool(atom_src),
+            "role": "RedStone Atom OEV adapter fronting a second sealed executor (operator = treasury = adapter)",
+            "eip191_operator_signed_callback": "\\x19Ethereum Signed Message:\\n32" in atom_src and "ecrecover(" in atom_src,
+            "min_profit_per_hype_floor": bool(
+                re.search(r"mapping\s*\(\s*address\s*=>\s*uint256\s*\)\s*public\s+minProfitPerHype\b", atom_src)
+            ),
+            "bid_share_band_bps": band,
+            "bid_share_band_label": f"{band['floor'] / 100:g}-{band['ceil'] / 100:g}%" if band else None,
+            "bayes_nash_bid_share": bool(re.search(r"\bconst\s+nash\b", solver_src)),
+        },
+    ]
+
+
+def _stage1_policy_checks(base: Path) -> Dict[str, bool]:
+    """Hard Line 3 (Drift permanently blocked on both Solana bots) and the M2 meme strategy, verified in this checkout's source."""
+    sol_safety = _stage1_read_text(base, "sol_jito_bot/sol_rpc_safety.mjs") or ""
+    meme_exec = _stage1_read_text(base, "meme_jito_bot/meme_live_executor.mjs") or ""
+    meme_runner = _stage1_read_text(base, "meme_jito_bot/meme_jito_runner.mjs") or ""
+    return {
+        "drift_blocked": (
+            "DRIFT_PROGRAM_ID" in sol_safety and "export function isBlockedProtocol" in sol_safety
+            and "isBlockedProtocol" in meme_exec and "BLOCKED_PROTOCOL_DRIFT" in meme_exec
+        ),
+        "m2_preserved": bool(re.search(r"strategy\s*===\s*['\"]M2['\"]", meme_runner)),
+    }
+
+
+def _stage1_runtime(base: Path, now: datetime) -> Optional[Mapping[str, Any]]:
+    """apex.app.kill_status.stage1_runtime (loaded lazily like apex.ops_go_live); None when unavailable (rows fail closed)."""
+    try:
+        ks = importlib.import_module("apex.app.kill_status")
+        runtime = ks.stage1_runtime(base, now=now)
+    except Exception:
+        return None
+    return runtime if isinstance(runtime, Mapping) and runtime.get("available") is True else None
+
+
+def _stage1_count(val: Any) -> Optional[int]:
+    return val if type(val) is int and 0 <= val <= _STAGE1_MAX_COUNT else None
+
+
+def _stage1_row(spec: Mapping[str, Any], rt_row: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """One sleeve: static catalog facts plus allowlisted runtime fields (unknown / unreported when the runtime is missing)."""
+    row: Dict[str, Any] = {
+        "id": spec["id"],
+        "label": spec["label"],
+        "host_profile": spec["host_profile"],
+        "chains": list(spec["chains"]),
+        "execution_rail": spec["execution_rail"],
+        "live_signer_ready": bool(spec["live_signer_ready"]),
+        "arm_env_key": spec["arm_env_key"],
+        "arm_env_keys_required": list(spec["arm_env_keys_required"]),
+        "armed": False,
+        "arm_state": "unknown",
+        "halt_state": "unknown",
+        "halt_sources": [],
+        "gas_asset": spec["gas_asset"],
+        "gas_floor": None,
+        "gas_balance": None,
+        "gas_status": "unreported",
+        "gas_error": None,
+        "signer_lock_active": False,
+        "pending_journal_count": 0,
+        "pending_journal_corrupt": 0,
+        "safety_tags": list(spec["safety_tags"]),
+    }
+    if not isinstance(rt_row, Mapping):
+        return row
+    halt, arm, gas_status = rt_row.get("halt_state"), rt_row.get("arm_state"), rt_row.get("gas_status")
+    row["halt_state"] = halt if halt in _STAGE1_HALT_STATES else "unknown"
+    row["arm_state"] = arm if arm in _STAGE1_ARM_STATES else "unknown"
+    row["armed"] = row["arm_state"] == "armed"
+    sources = rt_row.get("halt_sources")
+    row["halt_sources"] = [s for s in sources if isinstance(s, str) and _STAGE1_CODE_RE.fullmatch(s)][:8] if isinstance(sources, list) else []
+    row["gas_status"] = gas_status if gas_status in _STAGE1_GAS_STATUSES else "unreported"
+    for key in ("gas_floor", "gas_balance"):
+        val = rt_row.get(key)
+        row[key] = val if isinstance(val, str) and _STAGE1_AMOUNT_RE.fullmatch(val) else None
+    err = rt_row.get("gas_error")
+    row["gas_error"] = err if isinstance(err, str) and _STAGE1_CODE_RE.fullmatch(err) else None
+    row["signer_lock_active"] = rt_row.get("signer_lock_active") is True
+    row["pending_journal_count"] = _stage1_count(rt_row.get("pending_journal_count")) or 0
+    row["pending_journal_corrupt"] = _stage1_count(rt_row.get("pending_journal_corrupt")) or 0
+    return row
+
+
+def _stage1_locks(runtime: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Signer-lock rows re-allowlisted field by field: chain code, masked key, state, liveness, age, attributed sleeve."""
+    locks = runtime.get("signer_locks") if isinstance(runtime, Mapping) else None
+    raw = locks.get("locks") if isinstance(locks, Mapping) else None
+    ids = {spec["id"] for spec in STAGE1_FLEET_CATALOG}
+    out: List[Dict[str, Any]] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, Mapping) or len(out) >= 64:
+            continue
+        chain, masked, state, age = item.get("chain"), item.get("address_masked"), item.get("state"), item.get("age_s")
+        if not (isinstance(chain, str) and _STAGE1_CHAIN_RE.fullmatch(chain)):
+            continue
+        out.append({
+            "chain": chain,
+            "family": item.get("family") if item.get("family") in ("evm", "sui", "sol", "other") else "other",
+            "address_masked": masked if isinstance(masked, str) and _STAGE1_MASKED_RE.fullmatch(masked) else "…",
+            "state": state if state in _STAGE1_LOCK_STATES else "corrupt",
+            "pid_alive": item.get("pid_alive") if isinstance(item.get("pid_alive"), bool) else None,
+            "age_s": _round_clean(age, 1) if isinstance(age, (int, float)) and not isinstance(age, bool)
+            and math.isfinite(age) and age >= 0 else None,
+            "bot_id": item.get("bot_id") if item.get("bot_id") in ids else None,
+        })
+    return out
+
+
+def _stage1_audit_coverage() -> Dict[str, Any]:
+    """What the memoized War-Room audit fingerprint covers versus what the static AST audit itself scans (honest gap report)."""
+    src_dirs, _excluded = _audit_scan_config()
+    sec = sys.modules.get("apex.security_audit")
+    static = getattr(sec, "SOURCE_DIRS", None) if sec is not None else None
+    static_dirs = [str(d) for d in static] if isinstance(static, (tuple, list)) else None
+    return {
+        "fingerprint_dirs": list(src_dirs),
+        "live_signing_dirs": list(STAGE1_LIVE_SIGNING_DIRS),
+        "live_signing_dirs_in_fingerprint": all(d in src_dirs for d in STAGE1_LIVE_SIGNING_DIRS),
+        "static_audit_source_dirs": static_dirs,
+        "static_audit_covers_all_live_signing_dirs": (
+            None if static_dirs is None else all(d in static_dirs for d in STAGE1_LIVE_SIGNING_DIRS)
+        ),
+    }
+
+
+def build_stage1_live_fleet(
+    root: Optional[Union[Path, str]] = None,
+    *,
+    now_utc: Optional[datetime] = None,
+    runtime: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Wave 59 Stage 1 Live Fleet command data: 3 contracts, 14 sleeves and a summary. Read-only, offline, viewer-safe.
+
+    ``contracts`` and the policy flags are verified from this checkout's sources (``mev_bot/launch_lock.json`` re-hashed file by
+    file); ``bots`` merge the static catalog with ``apex.app.kill_status.stage1_runtime`` (or ``runtime`` when a caller already
+    holds it). When the runtime cannot load, every sleeve reads halt/arm ``unknown`` and gas ``unreported`` (fail closed):
+    ``armed`` is True only on a positive armed reading. No secret, PID, path, hash or full address is ever emitted.
+    """
+    base = Path(root) if root is not None else Path(".")
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+
+    if runtime is not None:
+        rt = runtime if isinstance(runtime, Mapping) and runtime.get("available") is True else None
+    else:
+        rt = _stage1_runtime(base, now)
+    rt_rows: Dict[str, Mapping[str, Any]] = {}
+    if rt is not None and isinstance(rt.get("sleeves"), list):
+        rt_rows = {r["id"]: r for r in rt["sleeves"] if isinstance(r, Mapping) and isinstance(r.get("id"), str)}
+    bots = [_stage1_row(spec, rt_rows.get(spec["id"])) for spec in STAGE1_FLEET_CATALOG]
+    contracts = _stage1_contracts(base)
+    lock = contracts[0]["launch_lock"]
+    policy = _stage1_policy_checks(base)
+    locks = _stage1_locks(rt)
+
+    halted = sum(1 for b in bots if b["halt_state"] in ("halted", "global_halt"))
+    armed = sum(1 for b in bots if b["armed"])
+    ready = sum(1 for b in bots if b["live_signer_ready"])
+    global_halt = (rt.get("global_halt_active") is True) if rt is not None else None
+    summary = {
+        "total_sleeves": len(bots),
+        "live_signer_ready_count": ready,
+        "armed_count": armed,
+        "halted_count": halted,
+        "unknown_count": sum(1 for b in bots if b["halt_state"] == "unknown"),
+        "global_halt_active": global_halt,
+        "gas_breached_count": sum(1 for b in bots if b["gas_status"] == "breached"),
+        "gas_stale_count": sum(1 for b in bots if b["gas_status"] == "stale"),
+        "pending_journal_total": sum(b["pending_journal_count"] for b in bots),
+        "signer_locks_active": sum(1 for row in locks if row["state"] in ("held", "unverified")),
+        "signer_locks_stale": sum(1 for row in locks if row["state"] == "stale"),
+        "launch_lock_verified_files": lock["verified_files"],
+        "launch_lock_locked_file_count": lock["locked_file_count"],
+        "launch_lock_sealed": lock["sealed"],
+        "contracts_present": sum(1 for c in contracts if c["present"]),
+        "drift_blocked": policy["drift_blocked"],
+        "m2_preserved": policy["m2_preserved"],
+        "runtime_available": rt is not None,
+        "viewer_safe": True,
+    }
+    if rt is None:
+        plain = (f"{ready}/{len(bots)} Stage 1 sleeves carry a live signer; runtime telemetry is unavailable, so every "
+                 f"halt and arm state reads unknown (failed closed).")
+    else:
+        plain = (
+            f"{ready}/{len(bots)} Stage 1 sleeves carry a live signer: {armed} armed, {halted} halted"
+            f"{' under GLOBAL_HALT' if global_halt else ''}, {summary['gas_breached_count']} below or failing their gas floor; "
+            f"launch lock {lock['verified_files']}/{lock['locked_file_count'] or 0} files verified; Drift "
+            f"{'blocked' if policy['drift_blocked'] else 'NOT verified blocked'}."
+        )
+    return _json_safe(
+        {
+            "schema": STAGE1_FLEET_SCHEMA,
+            "generated_at_utc": now.isoformat(timespec="seconds"),
+            "available": True,
+            "read_only": True,
+            "viewer_safe": True,
+            "network_calls": 0,
+            "execution_rails": list(STAGE1_EXECUTION_RAILS),
+            "contracts": contracts,
+            "bots": bots,
+            "signer_locks": locks,
+            "audit_coverage": _stage1_audit_coverage(),
+            "summary": summary,
+            "plain_english": plain,
+        }
+    )
+
+
+def _stage1_unavailable(now: datetime) -> Dict[str, Any]:
+    return {
+        "schema": STAGE1_FLEET_SCHEMA,
+        "generated_at_utc": now.isoformat(timespec="seconds"),
+        "available": False,
+        "error": "STAGE1_FLEET_ERROR",
+        "read_only": True,
+        "viewer_safe": True,
+        "network_calls": 0,
+        "execution_rails": list(STAGE1_EXECUTION_RAILS),
+        "contracts": [],
+        "bots": [],
+        "signer_locks": [],
+        "summary": {"total_sleeves": len(STAGE1_FLEET_CATALOG), "runtime_available": False, "viewer_safe": True},
+        "plain_english": "Stage 1 fleet data could not be assembled (failed closed).",
+    }
+
+
 # --------------------------------------------------------------------------- unified snapshot builder
 def build_war_room_snapshot(
     root: Optional[Union[Path, str]] = None,
@@ -1441,6 +1865,10 @@ def build_war_room_snapshot(
                      "data_origin": prov["pnl_waterfall"]["data_origin"]}
     liquidation_clusters = {**liquidation_clusters, "is_simulated": prov["liquidation_clusters"]["is_simulated"],
                             "data_origin": prov["liquidation_clusters"]["data_origin"]}
+    try:
+        stage1_live_fleet = build_stage1_live_fleet(base, now_utc=now)
+    except Exception:  # an additive block must never take the War-Room down
+        stage1_live_fleet = _stage1_unavailable(now)
 
     return _json_safe(
         {
@@ -1455,5 +1883,6 @@ def build_war_room_snapshot(
             "go_live": go_live,
             "liquidation_clusters": liquidation_clusters,
             "alert_triage_summary": triage,
+            "stage1_live_fleet": stage1_live_fleet,
         }
     )
