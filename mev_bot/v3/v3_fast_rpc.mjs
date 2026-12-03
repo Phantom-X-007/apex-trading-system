@@ -461,7 +461,7 @@ export function makeCountingRpc(rpc) {
  * id is known, or for another id, are ignored) to onHead, and reconnects with exponential backoff after a close. The
  * URL only ever appears redacted in onStatus events. { ok: false } when no WebSocket implementation exists.
  */
-export function subscribeNewHeads({ url, WebSocketImpl = globalThis.WebSocket, onHead, onStatus = () => {}, minBackoffMs = 500, maxBackoffMs = 15_000, timers = { setTimeout, clearTimeout } }) {
+export function subscribeNewHeads({ url, WebSocketImpl = globalThis.WebSocket, onHead, onStatus = () => {}, minBackoffMs = 500, maxBackoffMs = 15_000, silentTimeoutMs = 15_000, timers = { setTimeout, clearTimeout } }) {
   if (typeof WebSocketImpl !== "function") return { ok: false, reason: "NO_WEBSOCKET", close() {}, subscriptionId: () => null };
   const status = (ev) => {
     try {
@@ -476,6 +476,7 @@ export function subscribeNewHeads({ url, WebSocketImpl = globalThis.WebSocket, o
   let subId = null;
   let reqId = 1;
   let timer = null;
+  let silent = null;
   function schedule() {
     if (closed) return;
     const d = backoff;
@@ -483,6 +484,20 @@ export function subscribeNewHeads({ url, WebSocketImpl = globalThis.WebSocket, o
     timer = timers.setTimeout(connect, d);
     timer?.unref?.();
     status({ event: "reconnect_scheduled", inMs: d });
+  }
+  // an open socket that delivers no head for silentTimeoutMs is dropped and replaced (never a silent fall-back to polling)
+  function watchSilence(sock) {
+    if (!(silentTimeoutMs > 0)) return;
+    if (silent) timers.clearTimeout(silent);
+    silent = timers.setTimeout(() => {
+      silent = null;
+      if (closed || ws !== sock) return;
+      ws = null;                                        // its late close event no longer schedules a second reconnect
+      status({ event: "silent_timeout", silentMs: silentTimeoutMs });
+      try { sock.close(); } catch { /* replaced anyway */ }
+      schedule();
+    }, silentTimeoutMs);
+    silent?.unref?.();
   }
   function connect() {
     if (closed) return;
@@ -496,7 +511,9 @@ export function subscribeNewHeads({ url, WebSocketImpl = globalThis.WebSocket, o
       return;
     }
     ws = sock;
+    watchSilence(sock);
     sock.addEventListener("open", () => {
+      if (closed || ws !== sock) return;                // a replaced socket never resets backoff or subscribes
       backoff = minBackoffMs;
       try {
         sock.send(JSON.stringify({ jsonrpc: "2.0", id: myReq, method: "eth_subscribe", params: ["newHeads"] }));
@@ -506,6 +523,7 @@ export function subscribeNewHeads({ url, WebSocketImpl = globalThis.WebSocket, o
       status({ event: "open" });
     });
     sock.addEventListener("message", (ev) => {
+      if (closed || ws !== sock) return;                // nor sets the subscription id or delivers a head
       let j;
       try {
         const raw = typeof ev?.data === "string" ? ev.data : Buffer.from(ev?.data ?? "").toString("utf-8");
@@ -530,6 +548,7 @@ export function subscribeNewHeads({ url, WebSocketImpl = globalThis.WebSocket, o
       if (subId == null) return;
       const head = parseNewHead(j, { subscriptionId: subId });
       if (head) {
+        if (ws === sock) watchSilence(sock);
         try {
           onHead(head);
         } catch {
@@ -538,7 +557,10 @@ export function subscribeNewHeads({ url, WebSocketImpl = globalThis.WebSocket, o
       }
     });
     sock.addEventListener("close", () => {
-      if (ws === sock) ws = null;
+      if (ws !== sock) return;                          // a socket already replaced by the silence watchdog
+      ws = null;
+      if (silent) timers.clearTimeout(silent);
+      silent = null;
       status({ event: "close" });
       schedule();
     });
@@ -550,6 +572,7 @@ export function subscribeNewHeads({ url, WebSocketImpl = globalThis.WebSocket, o
     close() {
       closed = true;
       if (timer) timers.clearTimeout(timer);
+      if (silent) timers.clearTimeout(silent);
       try {
         ws?.close();
       } catch {

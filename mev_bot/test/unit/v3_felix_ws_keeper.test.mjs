@@ -14,7 +14,7 @@ import { createFelixKeeper, loadFelixConfig } from "../../felix_cdp_keeper.mjs";
 import {
   effectiveFelixArmedEnv, felixV3ArmPreflight, felixBreakerOptions, createFelixWsKeeper, FELIX_V3_MODE_DRY,
 } from "../../v3/v3_felix_ws_keeper.mjs";
-import { FastBreaker, assertSameBreakerPolicy, loadV3Config } from "../../v3/v3_fast_keeper.mjs";
+import { FastBreaker, assertSameBreakerPolicy, loadV3Config, SIGNER_LOCK_DIR, GLOBAL_HALT_FILE, signerLockPath } from "../../v3/v3_fast_keeper.mjs";
 import {
   createHeadTracker, headFromBlock, makeCountingRpc, makeFastRpc, createFastBroadcastProvider, createNonceCache, createSnapshotRefresher,
   subscribeNewHeads,
@@ -237,5 +237,54 @@ describe("Felix v3 config passthrough", () => {
     const v3 = loadV3Config({ APEX_V3_RECEIPT_POLL_MS: "150", APEX_V3_MIRROR_MAX_AGE_MS: "500" });
     const fk = createFelixWsKeeper({ rpc: countingBase().rpc, config: loadFelixConfig({}), v3, stateDir: tmp("cfg"), extraHaltFiles: [], watchImpl: fakeWatch, timers: manualTimers, log: quiet });
     assert.equal(fk.mirror.maxAgeMs, 500);
+  });
+});
+
+describe("Felix v3 W58 hardening", () => {
+  test("fleet GLOBAL_HALT by default; armed, an armed v2.5 Felix keeper that (re)starts refuses the very next send", () => {
+    const dry = createFelixWsKeeper({ rpc: countingBase().rpc, config: loadFelixConfig({}), stateDir: tmp("halts"), watchImpl: fakeWatch, timers: manualTimers, log: quiet, mirrorEnabled: false });
+    assert.ok(dry.breaker.extraHaltFiles.includes(path.join(SIGNER_LOCK_DIR, "GLOBAL_HALT")));
+    assert.ok(dry.breaker.extraHaltFiles.includes(GLOBAL_HALT_FILE));
+    assert.equal(dry.breaker.v25Conflict, null, "a dry run does not gate on v2.5");
+    const statusFile = path.join(tmp("v25f"), "felix_keeper_status.json");
+    const armedCfg = loadFelixConfig(effectiveFelixArmedEnv({ APEX_FELIX_LIVE_ARMED: "1", APEX_MEV_V3_LIVE_ARMED: "1" }));
+    const fk = createFelixWsKeeper({ rpc: countingBase().rpc, config: armedCfg, stateDir: tmp("armedf"), extraHaltFiles: [], v25StatusFile: statusFile, watchImpl: fakeWatch, timers: manualTimers, log: quiet, mirrorEnabled: false });
+    assert.equal(fk.breaker.canBroadcast().ok, true);
+    fs.writeFileSync(statusFile, JSON.stringify({ mode: "LIVE_ARMED_FELIX_DIRECT_EOA", asOfUtc: new Date().toISOString() }));
+    assert.match(fk.breaker.canBroadcast().reason, /^V25_ARMED_CONFLICT: v2\.5 armed keeper appears active/);
+  });
+
+  test("armed init refuses while another live signer holds the key's lock", async () => {
+    const me = new ethers.Wallet(ethers.Wallet.createRandom().privateKey);
+    const d = tmp("flock");
+    const armedCfg = loadFelixConfig(effectiveFelixArmedEnv({ APEX_FELIX_LIVE_ARMED: "1", APEX_MEV_V3_LIVE_ARMED: "1" }));
+    fs.writeFileSync(signerLockPath(999, me.address, d), JSON.stringify({ pid: process.ppid }));
+    const closed = [];
+    const watchImpl = (dir) => ({ close() { closed.push(dir); }, on() {} });
+    const fk = createFelixWsKeeper({ rpc: countingBase().rpc, config: armedCfg, signer: me, stateDir: d, extraHaltFiles: [], v25StatusFile: null, watchImpl, timers: manualTimers, log: quiet });
+    await assert.rejects(fk.init(), /SIGNER_LOCK_HELD/);
+    assert.ok(closed.length >= 1, "the failed init stopped the BreakerMirror (no leaked FSWatcher)");
+    assert.equal(fk.mirror.started, false);
+  });
+
+  test("the keeper's live HYPE balance rides in every scan event and felix_v3_keeper_status.json (no extra request on the scan path)", async () => {
+    const base = countingBase();
+    const rpc = { ...base.rpc, call: async (m, p) => (m === "eth_getBalance" ? hex(7n * 10n ** 17n) : base.rpc.call(m, p)) };
+    const tracker = createHeadTracker();
+    const d = tmp("fgas");
+    const op = ethers.Wallet.createRandom().address;
+    const fk = createFelixWsKeeper({ rpc, headTracker: tracker, config: loadFelixConfig({}), stateDir: d, mids: { value: () => ({ HYPE: 40 }) }, extraHaltFiles: [], watchImpl: fakeWatch, timers: manualTimers, log: quiet, operatorAddress: op });
+    await fk.init();
+    tracker.update(headFromBlock(block()));
+    base.methods.length = 0;
+    const ev = await fk.scanOnce();
+    assert.deepEqual(base.methods, [], "the balance is refreshed off the scan path");
+    assert.equal(ev.operatorBalanceWei, "700000000000000000");
+    assert.equal(ev.gasAsset, "HYPE");
+    const st = JSON.parse(fs.readFileSync(path.join(d, "felix_v3_keeper_status.json"), "utf-8"));
+    assert.equal(st.gas_balance_base_units, "700000000000000000");
+    assert.equal(st.gasFloorWei, "500000000000000000");
+    assert.equal(st.operatorAddress, op.toLowerCase());
+    assert.equal(typeof st.gasObservedAtMs, "number");
   });
 });

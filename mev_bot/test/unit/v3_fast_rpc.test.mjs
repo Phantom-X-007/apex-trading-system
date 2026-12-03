@@ -593,7 +593,7 @@ describe("WS newHeads subscription", () => {
     const status = [];
     const scheduled = [];
     const timers = { setTimeout: (fn, ms) => { scheduled.push({ fn, ms }); return { unref() {} }; }, clearTimeout: () => {} };
-    const sub = subscribeNewHeads({ url: "wss://ws.example.com/WSKEY123", WebSocketImpl: FakeWS, onHead: (h) => heads.push(h.number), onStatus: (s) => status.push(s), timers, minBackoffMs: 100 });
+    const sub = subscribeNewHeads({ url: "wss://ws.example.com/WSKEY123", WebSocketImpl: FakeWS, onHead: (h) => heads.push(h.number), onStatus: (s) => status.push(s), timers, minBackoffMs: 100, silentTimeoutMs: 0 });
     assert.equal(sub.ok, true);
     const ws = FakeWS.all[0];
     ws.emit("open");
@@ -617,5 +617,60 @@ describe("WS newHeads subscription", () => {
     assert.doesNotMatch(JSON.stringify(status), /WSKEY123/);
     sub.close();
     assert.equal(subscribeNewHeads({ url: "wss://x", WebSocketImpl: null, onHead() {} }).ok, false);
+  });
+  test("an open but SILENT socket is dropped and replaced after silentTimeoutMs; heads keep it alive; its late close never double-reconnects", () => {
+    FakeWS.all = [];
+    const heads = [];
+    const status = [];
+    const timers = { pending: [], setTimeout(fn, ms) { const t = { fn, ms, cleared: false, unref() {} }; this.pending.push(t); return t; }, clearTimeout(t) { if (t) t.cleared = true; } };
+    const live = () => timers.pending.filter((t) => !t.cleared && t.ms === 15_000);
+    const sub = subscribeNewHeads({ url: "wss://ws.example.com/K", WebSocketImpl: FakeWS, onHead: (h) => heads.push(h.number), onStatus: (s) => status.push(s.event), timers, minBackoffMs: 100 });
+    const ws = FakeWS.all[0];
+    assert.equal(live().length, 1, "the watchdog is armed from the moment the socket is created (default 15 s)");
+    ws.emit("open");
+    ws.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: ws.sent[0].id, result: "0xs1" }) });
+    const first = live()[0];
+    ws.emit("message", { data: frame("0xs1", 9) });
+    assert.deepEqual(heads, [9]);
+    assert.equal(first.cleared, true, "a head re-arms the watchdog");
+    assert.equal(live().length, 1);
+    const fire = (t) => { t.cleared = true; t.fn(); };              // a fired timer is spent
+    fire(live()[0]);                                                  // 15 s without a head on an OPEN socket
+    assert.ok(status.includes("silent_timeout"));
+    const reconnects = timers.pending.filter((t) => t.ms === 100);
+    assert.equal(reconnects.length, 1, "exactly one reconnect scheduled (the stale socket's close event is ignored)");
+    fire(reconnects[0]);
+    assert.equal(FakeWS.all.length, 2, "a fresh socket replaced the silent one");
+    assert.equal(timers.pending.filter((t) => t.ms === 100 || t.ms === 200).length, 1, "no second reconnect from the stale socket");
+    sub.close();
+    assert.equal(live().length, 0, "close() clears the watchdog");
+  });
+
+  test("a replaced (stale) socket's late open / messages never subscribe, reset backoff, set the id or deliver a head", () => {
+    FakeWS.all = [];
+    const heads = [];
+    const status = [];
+    const timers = { pending: [], setTimeout(fn, ms) { const t = { fn, ms, cleared: false, unref() {} }; this.pending.push(t); return t; }, clearTimeout(t) { if (t) t.cleared = true; } };
+    const fire = (t) => { t.cleared = true; t.fn(); };
+    const sub = subscribeNewHeads({ url: "wss://ws.example.com/K", WebSocketImpl: FakeWS, onHead: (h) => heads.push(h.number), onStatus: (s) => status.push(s.event), timers, minBackoffMs: 100 });
+    const ws0 = FakeWS.all[0];
+    fire(timers.pending.find((t) => t.ms === 15_000 && !t.cleared));   // silent before it even opened: replaced
+    fire(timers.pending.find((t) => t.ms === 100 && !t.cleared));
+    const ws1 = FakeWS.all[1];
+    const opensBefore = status.filter((e) => e === "open").length;
+    ws0.emit("open");                                                   // the stale socket finally opens
+    assert.equal(ws0.sent.length, 0, "no eth_subscribe on the stale socket");
+    assert.equal(status.filter((e) => e === "open").length, opensBefore);
+    ws0.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0xstale" }) });
+    ws0.emit("message", { data: frame("0xstale", 50) });
+    assert.equal(sub.subscriptionId(), null, "the stale socket never sets the live subscription id");
+    assert.deepEqual(heads, []);
+    ws1.emit("open");
+    ws1.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: ws1.sent[0].id, result: "0xlive" }) });
+    ws1.emit("message", { data: frame("0xlive", 51) });
+    assert.deepEqual(heads, [51]);
+    ws1.close();                                                        // the live socket closes: its watchdog is cleared
+    assert.equal(timers.pending.filter((t) => t.ms === 15_000 && !t.cleared).length, 0);
+    sub.close();
   });
 });

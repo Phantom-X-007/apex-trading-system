@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import {
   Q96, nextSqrtFromAmount0RoundingUp, nextSqrtFromAmount1RoundingDown, amount0Delta, amount1Delta, swapExactIn, swapExactOut, twoHopProfit,
   pathProfit, woofiProfit, goldenMaxLog, verificationSizes, createLocalSizer, loadNapiSizer, napiParity, JS_IMPL, PARITY_VECTORS,
+  mapBounded, aaveFullCloseCover, debtUpperFromCover, AAVE_FULL_CLOSE_HF_WAD,
 } from "../../v3/v3_local_sizer.mjs";
 
 const E18 = 10n ** 18n;
@@ -320,5 +321,55 @@ describe("optional Rust N-API behind an exact-parity gate", () => {
     const r = await loadNapiSizer({ exists: () => true, importer: async () => thrower });
     assert.equal(r.reason, "NAPI_PARITY_MISMATCH");
     assert.equal(r.impl, JS_IMPL);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+describe("Wave 58: bounded parallel planning and Aave v3.3+ full-close sizing", () => {
+  test("mapBounded keeps input order and never exceeds its concurrency (12 plans: 3 waves of 4, not 12 sequential)", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const order = [];
+    const out = await mapBounded(Array.from({ length: 12 }, (_, i) => i), 4, async (x) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, (12 - x) % 3));
+      order.push(x);
+      inFlight -= 1;
+      return x * 10;
+    });
+    assert.deepEqual(out, Array.from({ length: 12 }, (_, i) => i * 10));
+    assert.equal(peak, 4);
+    assert.equal(order.length, 12);
+    assert.deepEqual(await mapBounded([], 4, async () => 1), []);
+    await assert.rejects(mapBounded([1, 2], 2, async (x) => { if (x === 2) throw new Error("boom"); return x; }), /boom/);
+  });
+
+  test("full close: HF < 0.95 OR debt < $2,000 -> ceil(debt * 1.001) + 1; otherwise null (the sealed 50% close factor stands)", () => {
+    const debt = 1_000_000_000n;                                       // 1,000 USDC (6 dp)
+    const deep = AAVE_FULL_CLOSE_HF_WAD - 1n;
+    const shallow = 97n * 10n ** 16n;
+    assert.equal(aaveFullCloseCover({ debtRaw: debt, hfWad: deep, debtUsd: 50_000 }), 1_001_000_001n);
+    assert.equal(aaveFullCloseCover({ debtRaw: debt, hfWad: shallow, debtUsd: 1_000 }), 1_001_000_001n, "small position: 100% close factor");
+    assert.equal(aaveFullCloseCover({ debtRaw: debt, hfWad: shallow, debtUsd: 2_000 }), null, "$2,000 is not under the threshold");
+    assert.equal(aaveFullCloseCover({ debtRaw: debt, hfWad: AAVE_FULL_CLOSE_HF_WAD, debtUsd: 50_000 }), null, "HF exactly 0.95 is not deep");
+    assert.equal(aaveFullCloseCover({ debtRaw: 3n, hfWad: deep, debtUsd: 1 }), 5n, "ceil rounding on dust: ceil(3.003) + 1");
+    assert.equal(aaveFullCloseCover({ debtRaw: 0n, hfWad: deep, debtUsd: 1 }), null);
+    assert.equal(aaveFullCloseCover({ debtRaw: debt, hfWad: undefined, debtUsd: 1 }), null, "unknown health: fail closed");
+    assert.equal(aaveFullCloseCover({ debtRaw: debt, hfWad: shallow, debtUsd: NaN }), null, "unknown size, healthy-ish: fail closed");
+  });
+
+  test("property: the debt bounded from a sealed cover is never below the true debt and at most 3 raw units above it", () => {
+    const r = rng(58);
+    for (let i = 0; i < 2_000; i++) {
+      const debt = BigInt(Math.floor(r() * 1e15)) * BigInt(1 + Math.floor(r() * 1e6)) + 1n;
+      for (const ppm of [1_000_000n, 500_000n]) {
+        const cover = (debt * ppm * 999n) / 1_000_000_000n;             // keeper_engine planLiquidation's cover
+        const up = debtUpperFromCover(cover, ppm);
+        assert.ok(up >= debt, `bound ${up} < debt ${debt}`);
+        assert.ok(up - debt <= 3n, `bound ${up} too loose for ${debt}`);
+        assert.ok(aaveFullCloseCover({ debtRaw: up, hfWad: 0n, debtUsd: 1 }) > debt, "the full close always covers the whole debt");
+      }
+    }
   });
 });
