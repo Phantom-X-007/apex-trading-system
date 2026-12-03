@@ -13,6 +13,10 @@ Functions
 - ``build_venue_constellation(cross_venue_matrix=None, ccxt_summary=None, treasury_summary=None)``
 - ``build_regime_dna_payload(port_analytics=None, strategy_inventory=None)``
 - ``explain_portfolio_plain_english(snapshot)``
+- ``build_stage1_fleet_summary(stage1_live_fleet=None)`` (Wave 59): compact, allowlisted Stage 1 live-fleet readiness taken
+  from an already-built ``apex.app.war_room_data.build_stage1_live_fleet`` payload (or its ``summary``); attached to the brief
+  as ``stage1_fleet_summary`` from ``snapshot["stage1_live_fleet"]``. Pure: it never reads disk itself, and without that
+  payload it reports the static catalog counts with every runtime count ``None`` (never a guessed zero).
 """
 from __future__ import annotations
 
@@ -1115,6 +1119,119 @@ def build_mainnet_execution_policy(snapshot: Optional[Mapping[str, Any]] = None)
     }
 
 
+STAGE1_FLEET_SUMMARY_SCHEMA = "apex.cockpit.stage1_fleet_summary.v1"
+# Static Stage 1 catalog facts (apex.app.war_room_data.STAGE1_FLEET_CATALOG; a test pins these two numbers to it).
+STAGE1_CATALOG_TOTAL_SLEEVES = 14
+STAGE1_CATALOG_LIVE_SIGNER_READY = 12
+_STAGE1_COUNT_MAX = 10_000
+
+
+def _s1_count(val: Any) -> Optional[int]:
+    return val if type(val) is int and 0 <= val <= _STAGE1_COUNT_MAX else None
+
+
+def _s1_flag(val: Any) -> Optional[bool]:
+    return val if type(val) is bool else None
+
+
+def build_stage1_fleet_summary(stage1_live_fleet: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Compact Executive-Cockpit view of the Wave 59 Stage 1 live fleet (pure, no I/O, viewer-safe).
+
+    Accepts the payload of ``apex.app.war_room_data.build_stage1_live_fleet`` or its bare ``summary``. Only allowlisted
+    integers and booleans are copied out; anything else (strings, floats, bools posing as counts, out-of-range values) reads
+    ``None``, and the two catalog counts fall back to the static catalog. Without a payload the runtime counts are ``None``.
+    """
+    src = stage1_live_fleet if isinstance(stage1_live_fleet, Mapping) else None
+    summary: Optional[Mapping[str, Any]] = None
+    if src is not None:
+        inner = src.get("summary")
+        summary = inner if isinstance(inner, Mapping) else (src if "total_sleeves" in src else None)
+
+    if summary is None:
+        return {
+            "schema": STAGE1_FLEET_SUMMARY_SCHEMA,
+            "available": False,
+            "source": "NOT_LOADED",
+            "viewer_safe": True,
+            "total_sleeves": STAGE1_CATALOG_TOTAL_SLEEVES,
+            "live_signer_ready_count": STAGE1_CATALOG_LIVE_SIGNER_READY,
+            "armed_count": None,
+            "halted_count": None,
+            "unknown_count": None,
+            "global_halt_active": None,
+            "gas_breached_count": None,
+            "pending_journal_total": None,
+            "signer_locks_active": None,
+            "launch_lock_verified_files": None,
+            "launch_lock_locked_file_count": None,
+            "drift_blocked": None,
+            "m2_preserved": None,
+            "runtime_available": None,
+            "status_tone": "info",
+            "headline": (
+                f"Stage 1 fleet telemetry is not loaded in this view; {STAGE1_CATALOG_LIVE_SIGNER_READY}/"
+                f"{STAGE1_CATALOG_TOTAL_SLEEVES} sleeves carry a live signer in code and ship disarmed."
+            ),
+        }
+
+    total = _s1_count(summary.get("total_sleeves")) or STAGE1_CATALOG_TOTAL_SLEEVES
+    ready = _s1_count(summary.get("live_signer_ready_count"))
+    if ready is None or ready > total:
+        ready = STAGE1_CATALOG_LIVE_SIGNER_READY
+    armed = _s1_count(summary.get("armed_count"))
+    halted = _s1_count(summary.get("halted_count"))
+    unknown = _s1_count(summary.get("unknown_count"))
+    gas_breached = _s1_count(summary.get("gas_breached_count"))
+    pending = _s1_count(summary.get("pending_journal_total"))
+    global_halt = _s1_flag(summary.get("global_halt_active"))
+    runtime_available = _s1_flag(summary.get("runtime_available"))
+
+    measured = any(v is not None for v in (armed, halted, unknown, gas_breached))
+    if runtime_available is False or unknown or gas_breached:
+        tone = "bad"
+    elif global_halt or halted or pending:
+        tone = "warn"
+    elif runtime_available is True and measured:
+        tone = "ok"
+    else:
+        tone = "info"
+
+    def _n(val: Optional[int]) -> str:
+        return "?" if val is None else str(val)
+
+    if runtime_available is False:
+        headline = (f"Stage 1 runtime telemetry is unavailable (failed closed); {ready}/{total} sleeves carry a live "
+                    f"signer in code.")
+    elif global_halt:
+        headline = (f"Stage 1: GLOBAL HALT active · {_n(halted)}/{total} sleeves halted · {_n(armed)} armed · "
+                    f"{ready}/{total} live-signer ready.")
+    else:
+        headline = (f"Stage 1: {ready}/{total} sleeves live-signer ready · {_n(armed)} armed · {_n(halted)} halted · "
+                    f"{_n(gas_breached)} gas-floor alerts.")
+    return {
+        "schema": STAGE1_FLEET_SUMMARY_SCHEMA,
+        "available": True,
+        "source": "war_room.stage1_live_fleet",
+        "viewer_safe": True,
+        "total_sleeves": total,
+        "live_signer_ready_count": ready,
+        "armed_count": armed,
+        "halted_count": halted,
+        "unknown_count": unknown,
+        "global_halt_active": global_halt,
+        "gas_breached_count": gas_breached,
+        "pending_journal_total": pending,
+        "signer_locks_active": _s1_count(summary.get("signer_locks_active")),
+        "launch_lock_verified_files": _s1_count(summary.get("launch_lock_verified_files")),
+        "launch_lock_locked_file_count": _s1_count(summary.get("launch_lock_locked_file_count")),
+        "drift_blocked": _s1_flag(summary.get("drift_blocked")),
+        "m2_preserved": _s1_flag(summary.get("m2_preserved")),
+        "runtime_available": runtime_available,
+        "status_tone": tone,
+        "headline": headline,
+    }
+
+
 def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     """Transform technical portfolio/risk telemetry into a 5-second plain-English brief.
 
@@ -1588,6 +1705,9 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
         "book_status": book_status or "LEGACY_SNAPSHOT",
         "data_quality_flags": flags,
         "mainnet_execution_policy": build_mainnet_execution_policy(snapshot),
+        "stage1_fleet_summary": build_stage1_fleet_summary(
+            snap.get("stage1_live_fleet") if isinstance(snap.get("stage1_live_fleet"), Mapping) else snap.get("stage1_fleet_summary")
+        ),
         "telemetry_health": {
             "data_origin": data_origin_norm or ("offline_sample" if is_simulated_snap else "unknown"),
             "is_stale": bool(is_stale_snap or stale_feed_count > 0),
