@@ -43,6 +43,8 @@ import {
   FN_PSM_TIN,
   FN_PSM_TOUT,
   FN_SLOT0,
+  FN_DECIMALS,
+  defineFn,
   Q192,
   Q96,
   SafetyError,
@@ -1265,6 +1267,25 @@ export function evaluatePsmDexArb(opp, cfg = {}, nowMs = null) {
   const isDiscount = dexStablePriceInGemWad < WAD;
   const direction = isDiscount ? "REDEEM_VIA_PSM" : "MINT_VIA_PSM";
 
+  // LitePSM HALTED sentinel (tin/tout == 2^256-1): that direction is switched off on chain.
+  if ((isDiscount && psm.redeemHalted === true) || (!isDiscount && psm.mintHalted === true)) {
+    return {
+      opportunityId,
+      routeKind: "PSM_DEX_ARB",
+      chainName,
+      chainId,
+      pair: pairLabel,
+      psmProtocol,
+      status: "SKIPPED",
+      actionable: false,
+      regime: stress.regime,
+      depegBp: worstDepegBp,
+      skipReason: isDiscount ? "PSM_REDEEM_HALTED" : "PSM_MINT_HALTED",
+      diagnostics: { direction, dexStablePriceInGemWad },
+      plan: null,
+    };
+  }
+
   // Hard PSM cap enforcement!
   const effectivePsmCapUsdMicro = isDiscount
     ? minBig(reserveAvailableUsdMicro, redeemCapRemainingUsdMicro)
@@ -1478,6 +1499,29 @@ export async function fetchCurvePoolOnChain(rpc, poolCfg) {
   return { xp, amp, fee1e10, offpegFeeMultiplier };
 }
 
+/** Sky LitePSM `HALTED = type(uint256).max` sentinel for `tin` / `tout` (that direction is switched off). */
+export const LITE_PSM_HALTED = 2n ** 256n - 1n;
+const FN_POOL_TOKEN0 = defineFn("token0()", [], ["address"]);
+const FN_POOL_TOKEN1 = defineFn("token1()", [], ["address"]);
+
+/**
+ * Convert an on-chain PSM fee WAD (`tin` / `tout`) to bps, fail closed:
+ *   - unreadable read -> throws `RPC_PSM_FEE_READ_FAILED` (never defaults to a 0 bp fee);
+ *   - `HALTED` sentinel (`2^256 - 1`) -> `{ halted: true }` (direction disabled);
+ *   - any other value above 100 % -> throws `PSM_FEE_OUT_OF_RANGE`.
+ * Non-halted fees are rounded UP to whole bps (conservative).
+ */
+export function psmFeeWadToBps(row, label) {
+  if (!row?.ok || typeof row.value?.[0] !== "bigint") {
+    throw new SafetyError("RPC_PSM_FEE_READ_FAILED", `PSM ${label} read failed (fail closed; never assumed 0)`);
+  }
+  const wad = row.value[0];
+  if (wad === LITE_PSM_HALTED) return { halted: true, bps: BPS - 1n, wad };
+  if (wad > WAD) throw new SafetyError("PSM_FEE_OUT_OF_RANGE", `PSM ${label}=${wad} exceeds 100%`);
+  const bps = ceilDiv(wad * BPS, WAD);
+  return { halted: false, bps: bps >= BPS ? BPS - 1n : bps, wad };
+}
+
 export async function fetchClmmPoolOnChain(rpc, poolCfg) {
   const addr = reqAddress("clmm.poolAddress", poolCfg.poolAddress);
   const res = await callMany(rpc, [
@@ -1491,12 +1535,34 @@ export async function fetchClmmPoolOnChain(rpc, poolCfg) {
   const sqrtPriceX96 = res[0].value[0];
   const rawLiquidity = res[1].value[0];
   const feePips = res[2].ok ? res[2].value[0] : BigInt(poolCfg.feePips ?? 100);
-  const dec0 = poolCfg.decimals0 ?? 6;
-  const dec1 = poolCfg.decimals1 ?? 6;
+  // Wave 58: never assume 6/6 decimals (USDS / DAI / GHO / USDe are 18-decimal stables). Use explicit config or
+  // read token0()/token1().decimals() on chain; unreadable decimals fail closed.
+  let dec0 = poolCfg.decimals0 ?? null;
+  let dec1 = poolCfg.decimals1 ?? null;
+  if (dec0 === null || dec1 === null) {
+    const toks = await callMany(rpc, [{ target: addr, fn: FN_POOL_TOKEN0 }, { target: addr, fn: FN_POOL_TOKEN1 }]);
+    if (!toks[0]?.ok || !toks[1]?.ok) throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM token read failed for ${addr}`);
+    const decs = await callMany(rpc, [{ target: toks[0].value[0], fn: FN_DECIMALS }, { target: toks[1].value[0], fn: FN_DECIMALS }]);
+    if (!decs[0]?.ok || !decs[1]?.ok) throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM token decimals read failed for ${addr}`);
+    dec0 = dec0 ?? Number(decs[0].value[0]);
+    dec1 = dec1 ?? Number(decs[1].value[0]);
+  }
+  dec0 = reqInt("clmm.decimals0", Number(dec0), { min: 0, max: 36 });
+  dec1 = reqInt("clmm.decimals1", Number(dec1), { min: 0, max: 36 });
   // Normalize active liquidity L into 1e18 WAD: L_wad = L * 10^(18 - (dec0 + dec1)/2)
   const avgDec = Math.floor((dec0 + dec1) / 2);
   const activeLiquidityWad = scaleTokenAmount(rawLiquidity, avgDec, 18);
-  return { sqrtPriceX96, activeLiquidityWad, feePips, decimalsA: dec0, decimalsB: dec1 };
+  // PSM legs: token0 = protocolStable unless configured otherwise (stableIsToken0 === false)
+  const stableIsToken0 = poolCfg.stableIsToken0 !== false;
+  return {
+    sqrtPriceX96,
+    activeLiquidityWad,
+    feePips,
+    decimalsA: dec0,
+    decimalsB: dec1,
+    decimalsStable: stableIsToken0 ? dec0 : dec1,
+    decimalsGem: stableIsToken0 ? dec1 : dec0,
+  };
 }
 
 export async function fetchPsmOnChain(rpc, psmCfg) {
@@ -1513,15 +1579,22 @@ export async function fetchPsmOnChain(rpc, psmCfg) {
     const cap = scaleTokenAmount(res[0].value[0], dec, 6);
     const availMint = scaleTokenAmount(res[1].value[0], dec, 6);
     const usedExposure = cap > availMint ? cap - availMint : 0n;
+    // GSM buy/sell fees live in its FeeStrategy; they must be configured explicitly (never a silent default).
+    if (psmCfg.tinBps === undefined || psmCfg.tinBps === null || psmCfg.toutBps === undefined || psmCfg.toutBps === null) {
+      throw new SafetyError("PSM_FEE_UNCONFIGURED", `GHO GSM ${addr} requires explicit tinBps/toutBps (fail closed)`);
+    }
+    if (!res[2]?.ok || !res[3]?.ok) throw new SafetyError("RPC_PSM_READ_FAILED", `GHO GSM frozen/seized read failed for ${addr}`);
     return {
       protocol: psmCfg.protocol ?? "AAVE_GHO_GSM",
-      tinBps: BigInt(psmCfg.tinBps ?? 10),
-      toutBps: BigInt(psmCfg.toutBps ?? 10),
+      tinBps: BigInt(psmCfg.tinBps),
+      toutBps: BigInt(psmCfg.toutBps),
       reserveAvailableUsdMicro: usedExposure,
       redeemCapRemainingUsdMicro: usedExposure,
       mintCapRemainingUsdMicro: availMint,
-      frozen: res[2].ok ? Boolean(res[2].value[0]) : false,
-      seized: res[3].ok ? Boolean(res[3].value[0]) : false,
+      frozen: Boolean(res[2].value[0]),
+      seized: Boolean(res[3].value[0]),
+      mintHalted: false,
+      redeemHalted: false,
     };
   }
   // Sky LitePSM / Maker / Bucket / Felix PSM layout
@@ -1533,16 +1606,19 @@ export async function fetchPsmOnChain(rpc, psmCfg) {
     items.push({ target: reqAddress("psm.gemAddress", psmCfg.gemAddress), fn: FN_BALANCE_OF, args: [reqAddress("psm.pocketAddress", psmCfg.pocketAddress)] });
   }
   const res = await callMany(rpc, items);
-  const tinWad = res[0]?.ok ? res[0].value[0] : 0n;
-  const toutWad = res[1]?.ok ? res[1].value[0] : 0n;
+  // Wave 58: fail CLOSED on unreadable tin/tout (never 0 bp) and honour the LitePSM HALTED sentinel.
+  const tin = psmFeeWadToBps(res[0], "tin");
+  const tout = psmFeeWadToBps(res[1], "tout");
   const dec = psmCfg.gemDecimals ?? 6;
   const reserveUsdMicro = res[2]?.ok
     ? scaleTokenAmount(res[2].value[0], dec, 6)
     : toBigField("psm.reserveAvailableUsdMicro", psmCfg.reserveAvailableUsdMicro, 0n);
   return {
     protocol: psmCfg.protocol ?? "SKY_LITE_PSM",
-    tinBps: (tinWad * BPS) / WAD,
-    toutBps: (toutWad * BPS) / WAD,
+    tinBps: tin.bps,
+    toutBps: tout.bps,
+    mintHalted: tin.halted,
+    redeemHalted: tout.halted,
     reserveAvailableUsdMicro: reserveUsdMicro,
     redeemCapRemainingUsdMicro: reserveUsdMicro,
     mintCapRemainingUsdMicro: toBigField("psm.mintCapRemainingUsdMicro", psmCfg.mintCapRemainingUsdMicro, 0n),
