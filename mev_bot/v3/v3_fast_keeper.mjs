@@ -40,7 +40,7 @@ import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 import { assertLaunchLockIntact } from "../verify_launch_lock.mjs";
 import {
-  CHAIN_ID, ROOT, KIT_DIR, TOKENS, POOLS, makeRpc, makeFailoverRpc, rpcUrlsFromEnv, loadArtifact, fetchHlMids, redactUrl, errText, sanitizeLogText,
+  CHAIN_ID, ROOT, KIT_DIR, TOKENS, POOLS, IFACE, ethCall, decodeResult, makeRpc, makeFailoverRpc, rpcUrlsFromEnv, loadArtifact, fetchHlMids, redactUrl, errText, sanitizeLogText,
   createCoalescedRunner, sleep,
 } from "../hyperevm_common.mjs";
 import {
@@ -110,11 +110,9 @@ export function loadV3Config(env = process.env) {
     gasFloorWei: floorRaw ? BigInt(floorRaw) : DEFAULT_GAS_FLOOR_WEI,
     // unset keeps the sealed APEX_MIN_PROFIT_USD (0.5); an explicit value is an owner risk-limit decision
     minProfitUsd: env.APEX_V3_MIN_PROFIT_USD ? num("APEX_V3_MIN_PROFIT_USD", 0.5, { min: 0.01, max: 1_000_000 }) : null,
-    extraTokens: parseExtraList(env.APEX_V3_EXTRA_TOKENS, "APEX_V3_EXTRA_TOKENS", (t) =>
-      /^[A-Za-z][A-Za-z0-9]{0,15}$/.test(t.sym) && ethers.isAddress(t.address) && Number.isInteger(t.decimals) && t.decimals >= 0 && t.decimals <= 36 &&
-      (t.usdPeg == null || t.usdPeg === 1) && (t.hlCoin == null || /^[A-Z0-9]{1,12}$/.test(t.hlCoin))),
+    extraTokens: parseExtraList(env.APEX_V3_EXTRA_TOKENS, "APEX_V3_EXTRA_TOKENS", (t, i, all) => !extraTokenProblem(t, TOKENS, all.slice(0, i))),
     extraPools: parseExtraList(env.APEX_V3_EXTRA_POOLS, "APEX_V3_EXTRA_POOLS", (p) =>
-      /^[A-Za-z0-9_]{1,48}$/.test(p.label) && /^[a-z0-9_]{1,24}$/.test(p.dex) && ethers.isAddress(p.address)),
+      /^[A-Za-z0-9_]{1,48}$/.test(p.label) && /^[a-z0-9_]{1,24}$/.test(p.dex) && isChecksumHexAddr(p.address)),
   };
 }
 
@@ -123,7 +121,7 @@ function parseExtraList(raw, key, valid) {
   if (!String(raw ?? "").trim()) return [];
   let list = null;
   try { list = JSON.parse(raw); } catch { /* refused below */ }
-  if (!Array.isArray(list) || list.length > 32 || !list.every((x) => x && typeof x === "object" && valid(x))) throw new Error(`config ${key} must be a JSON array of valid entries`);
+  if (!Array.isArray(list) || list.length > 32 || !list.every((x, i) => x && typeof x === "object" && !Array.isArray(x) && valid(x, i, list))) throw new Error(`config ${key} must be a JSON array of valid entries`);
   return list;
 }
 
@@ -132,11 +130,51 @@ function parseExtraList(raw, key, valid) {
 export function registerExtraTokens(list, tokens = TOKENS) {
   const added = [];
   for (const t of list || []) {
-    if (tokens[t.sym] || Object.values(tokens).some((x) => lc(x.address) === lc(t.address))) continue;
-    tokens[t.sym] = { address: ethers.getAddress(t.address), decimals: t.decimals, hlCoin: t.hlCoin ?? null, ...(t.usdPeg === 1 ? { usdPeg: 1 } : {}) };
+    const had = tokens[t?.sym];
+    if (had?.v3Extra && had.address === t.address && had.decimals === t.decimals) continue;   // the same entry, registered before
+    const why = extraTokenProblem(t, tokens);
+    if (why) throw new Error(`extra token ${String(t?.sym).slice(0, 16)} refused: ${why}`);
+    tokens[t.sym] = { address: t.address, decimals: t.decimals, hlCoin: t.hlCoin ?? null, ...(t.usdPeg === 1 ? { usdPeg: 1 } : {}), v3Extra: true };
     added.push(t.sym);
   }
   return added;
+}
+
+/** A strict EIP-55 checksummed, non-zero 0x address (no all-lowercase, no ICAP). */
+export function isChecksumHexAddr(a) {
+  try {
+    return typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a) && a !== ethers.ZeroAddress && ethers.getAddress(a) === a;
+  } catch {
+    return false;
+  }
+}
+
+/** Why an extra token entry is refused (null: accepted): shape, decimals 1-18, and no symbol (any case) or address clash. */
+export function extraTokenProblem(t, tokens = TOKENS, earlier = []) {
+  if (!/^[A-Za-z][A-Za-z0-9]{0,15}$/.test(String(t?.sym ?? ""))) return "BAD_SYMBOL";
+  if (!isChecksumHexAddr(t.address)) return "ADDRESS_NOT_EIP55_NONZERO";
+  if (!Number.isSafeInteger(t.decimals) || t.decimals < 1 || t.decimals > 18) return "DECIMALS_NOT_1_TO_18";
+  if (!(t.usdPeg == null || t.usdPeg === 1) || !(t.hlCoin == null || /^[A-Z0-9]{1,12}$/.test(t.hlCoin))) return "BAD_PRICE_SOURCE";
+  const taken = [...Object.entries(tokens).map(([sym, x]) => ({ sym, address: x.address })), ...earlier];
+  if (taken.some((x) => lc(x.sym) === lc(t.sym))) return "SYMBOL_COLLISION";
+  if (taken.some((x) => lc(x.address) === lc(t.address))) return "ADDRESS_COLLISION";
+  return null;
+}
+
+/** ERC20.decimals() of every extra token, read on chain in one batch: throws unless each equals its configured decimals. */
+export async function verifyExtraTokenDecimals(rpc, list) {
+  if (!list?.length) return [];
+  let res;
+  try {
+    res = await rpc.batch(list.map((t) => ethCall(t.address, IFACE.erc20, "decimals")));
+  } catch (err) {
+    throw new Error(`extra token decimals() unreadable (${errText(err, 80)}): refusing to start`);
+  }
+  list.forEach((t, i) => {
+    const d = decodeResult(IFACE.erc20, "decimals", res?.[i])?.[0];
+    if (d == null || Number(d) !== t.decimals) throw new Error(`extra token ${t.sym}: on-chain decimals() ${d == null ? "unreadable" : Number(d)} != configured ${t.decimals}: refusing to start`);
+  });
+  return list.map((t) => t.sym);
 }
 
 /**
@@ -153,16 +191,20 @@ export function effectiveArmedEnv(env = process.env) {
  * Running both armed doubles daily-gas / revert budgets and races nonces. Returns null when safe, or a refusal string.
  */
 export function v25ArmedConflict({ statusFile = V25_STATUS_FILE, armedMode = "LIVE_ARMED_ATOMIC", maxAgeMs = V25_ACTIVE_WINDOW_MS, now = () => Date.now() } = {}) {
-  if (!statusFile || !fs.existsSync(statusFile)) return null;
+  if (!statusFile) return null;
   let doc;
   let st;
   try {
     st = fs.statSync(statusFile);
     doc = JSON.parse(fs.readFileSync(statusFile, "utf8"));
-  } catch {
-    return `v2.5 status file unreadable/corrupt (${path.basename(statusFile)}): stop v2.5 and inspect state/paper/mev_bot before arming v3`;
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;          // no v2.5 status at all; any other error fails closed
+    return `v2.5 status file unreadable/corrupt (${path.basename(statusFile)}, ${err?.code || "invalid JSON"}): stop v2.5 and inspect state/paper/mev_bot before arming v3`;
   }
-  const mode = String(doc?.mode || "");
+  if (!doc || typeof doc !== "object" || Array.isArray(doc) || typeof doc.mode !== "string" || !doc.mode) {
+    return `v2.5 status file unreadable/corrupt (${path.basename(statusFile)}, no mode): stop v2.5 and inspect state/paper/mev_bot before arming v3`;
+  }
+  const mode = doc.mode;
   if (mode !== armedMode && !mode.startsWith("LIVE_ARMED")) return null;
   const ts = Date.parse(String(doc?.asOfUtc || ""));
   const refMs = Number.isFinite(ts) ? ts : st.mtimeMs;
@@ -212,45 +254,76 @@ const readLock = (file) => { try { const p = JSON.parse(fs.readFileSync(file, "u
 export function acquireSignerLock({ chainId = CHAIN_ID, address, dir = SIGNER_LOCK_DIR, pid = process.pid, isAlive = pidAlive, now = () => Date.now() }) {
   const file = signerLockPath(chainId, address, dir);
   const release = () => readLock(file) === pid && fs.rmSync(file, { force: true });
-  fs.mkdirSync(dir, { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const tmp = `${file}.${pid}.tmp`;
-    let code = null;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify({ pid, chainId, address: lc(address), acquiredAtUtc: new Date(now()).toISOString() }));
-      fs.linkSync(tmp, file);
-    } catch (e) {
-      code = e?.code || "ERROR";
-    } finally {
-      fs.rmSync(tmp, { force: true });
+  const refuse = (reason) => ({ ok: false, file, reason });
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const tmp = `${file}.${pid}.tmp`;
+      let code = null;
+      try {
+        fs.writeFileSync(tmp, JSON.stringify({ pid, chainId, address: lc(address), acquiredAtUtc: new Date(now()).toISOString() }));
+        fs.linkSync(tmp, file);
+      } catch (e) {
+        code = e?.code || "ERROR";
+      } finally {
+        fs.rmSync(tmp, { force: true });
+      }
+      const holder = code === "EEXIST" ? readLock(file) : null;
+      if (!code || holder === pid) return { ok: true, file, release };
+      if (code !== "EEXIST") return refuse(`SIGNER_LOCK_UNAVAILABLE (${code})`);
+      if (holder == null) return refuse("SIGNER_LOCK_CORRUPT: delete it once no keeper signs with this key");
+      if (isAlive(holder)) return refuse(`SIGNER_LOCK_HELD: pid ${holder} already signs for this key on chain ${chainId}`);
+      if (!reapStaleLock(file, holder, pid, isAlive)) return refuse("SIGNER_LOCK_RACE: another keeper is reclaiming this lock");
     }
-    const holder = code === "EEXIST" ? readLock(file) : null;
-    if (!code || holder === pid) return { ok: true, file, release };
-    if (code !== "EEXIST") return { ok: false, file, reason: `SIGNER_LOCK_UNAVAILABLE (${code})` };
-    if (holder == null) return { ok: false, file, reason: "SIGNER_LOCK_CORRUPT: delete it once no keeper signs with this key" };
-    if (isAlive(holder)) return { ok: false, file, reason: `SIGNER_LOCK_HELD: pid ${holder} already signs for this key on chain ${chainId}` };
-    const grave = `${file}.stale.${pid}`;
-    try { fs.renameSync(file, grave); } catch { continue; }
-    const moved = readLock(grave);
-    if (moved !== holder && !fs.existsSync(file)) fs.linkSync(grave, file);   // a fresh lock was moved: put it back
-    fs.rmSync(grave, { force: true });
-    if (moved !== holder) break;
+  } catch (err) {
+    return refuse(`SIGNER_LOCK_UNAVAILABLE (${err?.code || "ERROR"})`);
   }
-  return { ok: false, file, reason: "SIGNER_LOCK_RACE: another keeper is taking this lock" };
+  return refuse("SIGNER_LOCK_RACE: another keeper is taking this lock");
+}
+
+/** Remove a dead holder's lock under the exclusive reaper lock `<lock>.reap` (wx), only while it is still that holder's. */
+function reapStaleLock(file, holder, pid, isAlive) {
+  const reap = `${file}.reap`;
+  const take = () => {
+    try {
+      fs.writeFileSync(reap, JSON.stringify({ pid }), { flag: "wx" });
+      return true;
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e;
+      return false;
+    }
+  };
+  if (!take()) {
+    const rp = readLock(reap);
+    if (rp == null || (rp !== pid && isAlive(rp))) return false;   // a live (or still-writing) reaper: back off
+    fs.rmSync(reap, { force: true });                               // a dead reaper's leftover
+    if (!take()) return false;
+  }
+  try {
+    if (readLock(file) === holder) fs.rmSync(file, { force: true });  // never a lock a live contender took meanwhile
+    return true;
+  } finally {
+    fs.rmSync(reap, { force: true });
+  }
 }
 
 /** The operator's HYPE balance (read off the scan path) for the fleet supervisor's gas-floor watchdog; its key
  * gas_balance_base_units is set only while fresh (stale = no reading: the supervisor fails closed when armed). */
 export function createGasTelemetry({ rpc, address = null, floorWei = DEFAULT_GAS_FLOOR_WEI, maxAgeMs = 30_000, now = () => Date.now() }) {
   const s = { address: address ? lc(address) : null, balance: null, at: null, error: null };
+  let inflight = null;                                    // single flight: a slow read never lands after a fresher one
+  const read = async () => {
+    if (!s.address || !rpc) return false;
+    const v = await Promise.resolve().then(() => rpc.call("eth_getBalance", [s.address, "latest"])).catch((err) => ({ err }));   // never rejects
+    if (typeof v === "string" && HEX_QTY.test(v)) return Boolean(Object.assign(s, { balance: BigInt(v), at: now(), error: null }));
+    s.error = v?.err ? errText(v.err?.message || v.err, 80) : "BALANCE_MALFORMED";
+    return false;
+  };
   return {
     setAddress: (a) => (s.address = a ? lc(a) : null),
-    async refresh() {
-      if (!s.address || !rpc) return false;
-      const v = await Promise.resolve().then(() => rpc.call("eth_getBalance", [s.address, "latest"])).catch((err) => ({ err }));   // never rejects
-      if (typeof v === "string" && HEX_QTY.test(v)) return Boolean(Object.assign(s, { balance: BigInt(v), at: now(), error: null }));
-      s.error = v?.err ? errText(v.err?.message || v.err, 80) : "BALANCE_MALFORMED";
-      return false;
+    refresh() {
+      if (!inflight) inflight = read().finally(() => (inflight = null));
+      return inflight;
     },
     fields() {
       const fresh = s.balance != null && now() - s.at <= maxAgeMs;
@@ -263,12 +336,20 @@ export function createGasTelemetry({ rpc, address = null, floorWei = DEFAULT_GAS
 /** An UNSIGNED 0-value self-transfer replacing a stuck nonce (fees bumped >= bumpBps). Nothing signs or sends it here;
  * sendAllowed is false unless both arm flags are "1". */
 export function buildCancelNonceTx({ from, nonce, baseFeeWei, stuckMaxFeeWei = 0n, stuckPriorityWei = 0n, minPriorityWei = 1n, bumpBps = 1_250, chainId = CHAIN_ID, env = process.env }) {
-  if (!ethers.isAddress(from) || !Number.isSafeInteger(nonce) || nonce < 0) throw new Error("buildCancelNonceTx: needs an address and a non-negative integer nonce");
-  const bump = (x) => (BigInt(x) * (10_000n + BigInt(bumpBps)) + 9_999n) / 10_000n;
+  const fail = (what) => {
+    throw new Error(`buildCancelNonceTx: ${what}`);
+  };
+  if (!isChecksumHexAddr(from)) fail("from must be a checksummed non-zero 0x address");
+  if (!Number.isSafeInteger(nonce) || nonce < 0) fail("nonce must be a non-negative integer");
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) fail("chainId must be a positive integer");
+  if (!Number.isSafeInteger(bumpBps) || bumpBps < 1_250 || bumpBps > 100_000) fail("bumpBps must be an integer in [1250, 100000]");
+  const wei = (x, min, name) => ((typeof x === "bigint" || Number.isSafeInteger(x)) && BigInt(x) >= min ? BigInt(x) : fail(`${name} must be an integer >= ${min}`));
+  const [base, stuckMax, stuckPrio, minPrio] = [wei(baseFeeWei, 0n, "baseFeeWei"), wei(stuckMaxFeeWei, 0n, "stuckMaxFeeWei"), wei(stuckPriorityWei, 0n, "stuckPriorityWei"), wei(minPriorityWei, 1n, "minPriorityWei")];
+  const bump = (x) => (x * (10_000n + BigInt(bumpBps)) + 9_999n) / 10_000n;
   const max = (x, y) => (x > y ? x : y);
-  const priority = max(bump(stuckPriorityWei), BigInt(minPriorityWei));
+  const priority = max(bump(stuckPrio), minPrio);
   return {
-    tx: { type: 2, chainId: BigInt(chainId), to: ethers.getAddress(from), value: 0n, data: "0x", nonce, gasLimit: 21_000n, maxPriorityFeePerGas: priority, maxFeePerGas: max(BigInt(baseFeeWei) * 2n + priority, bump(stuckMaxFeeWei)) },
+    tx: { type: 2, chainId: BigInt(chainId), to: from, value: 0n, data: "0x", nonce, gasLimit: 21_000n, maxPriorityFeePerGas: priority, maxFeePerGas: max(base * 2n + priority, bump(stuckMax)) },
     sendAllowed: env.APEX_MEV_V3_LIVE_ARMED === "1" && env.APEX_MEV_LIVE_ARMED === "1",
   };
 }
@@ -645,13 +726,17 @@ function receiptGasPrice(rc, fallback) {
 const jsonSafe = (v, space) => JSON.stringify(v, (k, x) => (typeof x === "bigint" ? x.toString() : x), space);
 
 /** The config the sealed engine reads, with per-stage AsyncLocalStorage scopes (never leaking into a concurrent stage):
- * scan.floorUsd only RAISES minProfitUsd (a liquidation must beat the best verified arb net); planOff stops the sealed
- * HyperLend stage after its health read. minProfitUsd (APEX_V3_MIN_PROFIT_USD) replaces the base floor. */
+ * scan.floorUsd only RAISES minProfitUsd (a liquidation must beat the best verified arb net) at every GATE read, never at
+ * the sealed planBid's read (it reads maxPrioritySpendUsd, then minProfitUsd, synchronously: that pair gets the base, so
+ * the floor can never cut a bid); planOff stops the sealed HyperLend stage after its health read.
+ * minProfitUsd (APEX_V3_MIN_PROFIT_USD) replaces the base floor. */
 export function scopedConfig(base, scope, minProfitUsd = null) {
   return new Proxy(base, {
     get(t, k, r) {
       const s = scope.getStore();
-      if (k === "minProfitUsd") return Math.max(minProfitUsd ?? t.minProfitUsd, s?.scan?.floorUsd ?? -Infinity);
+      const bidRead = s?.lastKey === "maxPrioritySpendUsd";
+      if (s) s.lastKey = k;
+      if (k === "minProfitUsd") return Math.max(minProfitUsd ?? t.minProfitUsd, bidRead ? -Infinity : s?.scan?.floorUsd ?? -Infinity);
       if (k === "liqMaxBorrowers" && s?.planOff) return 0;
       return Reflect.get(t, k, r);
     },
@@ -688,7 +773,7 @@ export function createFastKeeper({
   stateDir = V3_STATE_DIR, now = () => Date.now(), log = console.log, sizer = createLocalSizer(), extraHaltFiles = DEFAULT_EXTRA_HALT_FILES,
   journal = null, indexRpc = null, poolsList, extraOverrides = null, morphoMarkets, borrowerCachePath, morphoCachePath,
   watchImpl = fs.watch, timers = { setInterval, clearInterval, setTimeout, clearTimeout }, mirrorEnabled = true,
-  v25StatusFile = V25_STATUS_FILE, signerLockDir = null, operatorAddress = null,
+  v25StatusFile = V25_STATUS_FILE, signerLockDir = null, operatorAddress = null, tokenTable = TOKENS,
 }) {
   const scope = new AsyncLocalStorage();
   const config = scopedConfig(baseConfig, scope, v3.minProfitUsd);
@@ -952,7 +1037,7 @@ export function createFastKeeper({
   /** The v3 HyperLend stage: sealed health read (planOff), then every liquidatable borrower planned in parallel (bounded) with its full-close
    * variants; the best NET executable row of all of them is sent once this scan's arbitrage floor is known. */
   async function scanLiqV3(gctx, px, scan) {
-    const out = await scope.run({ scan, planOff: true }, () => keeper.scanLiquidations(gctx, px));
+    const out = await scope.run({ planOff: true }, () => keeper.scanLiquidations(gctx, px));   // planning runs at the base floor
     const targets = (out.liquidatable || []).slice(0, config.liqMaxBorrowers).map((l) => st.borrowerHealth.get(l.borrower)).filter(Boolean);
     if (!targets.length) return out;
     const plans = await mapBounded(targets, v3.planConcurrency, (t) => keeper.planLiquidation(t).then(async (plan) => {
@@ -967,7 +1052,8 @@ export function createFastKeeper({
     if (win) {
       countOpportunity(win.bestExecutable);
       await scan?.arbSettled;                            // the cross-stage floor is set before the in-flight slot is claimed
-      return { ...out, opportunity: view(win, win.bestExecutable), execution: await keeper.maybeExecute(win.bestExecutable, null) };
+      const execution = await scope.run({ scan }, () => keeper.maybeExecute(win.bestExecutable, null));   // the floor gates the send only
+      return { ...out, opportunity: view(win, win.bestExecutable), execution };
     }
     const priced = top("bestPriced");
     if (!priced) return { ...out, opportunity: { kind: "AAVE_LIQUIDATION", status: "NONE_PROFITABLE", considered } };
@@ -1006,7 +1092,7 @@ export function createFastKeeper({
     const scoped = (fn) => scope.run({ scan }, fn);
     const [arb, liq, mo] = await Promise.all([
       scan.arbSettled,
-      st.scans % config.liqEveryN === 0 ? scoped(() => stage("liq", () => scanLiqV3(gctx, px, scan), emptyLiq)) : emptyLiq,
+      st.scans % config.liqEveryN === 0 ? stage("liq", () => scanLiqV3(gctx, px, scan), emptyLiq) : emptyLiq,
       keeper.morpho && st.scans % config.morphoEveryN === 0
         ? scoped(() => stage("morpho", () => keeper.scanMorpho(gctx, px), { enabled: true, opportunity: null, execution: null }))
         : { enabled: false, opportunity: null, execution: null },
@@ -1210,6 +1296,16 @@ export function createFastKeeper({
 
   async function init() {
     mirror?.start();
+    try {
+      return await initGated();
+    } catch (err) {
+      mirror?.stop();                                    // a failed init never leaks FSWatcher handles or the signer lock
+      releaseLock();
+      throw err;
+    }
+  }
+
+  async function initGated() {
     if (journal) journal.loadSync();
     if (config.liveArmed) {
       if (!config.treasury) throw new Error("ARMED v3 requires APEX_TREASURY_ADDRESS (cold treasury verification)");
@@ -1226,10 +1322,11 @@ export function createFastKeeper({
       v3state.lock = lock;
       gas.setAddress(me);
     }
-    const info = await keeper.init().catch((err) => {  // the sealed startup gates
-      releaseLock();
-      throw err;
-    });
+    if (v3.extraTokens?.length) {                        // decimals verified on chain BEFORE any extra token is priced
+      await verifyExtraTokenDecimals(rpc, v3.extraTokens);
+      registerExtraTokens(v3.extraTokens, tokenTable);
+    }
+    const info = await keeper.init();                    // the sealed startup gates
     await gas.refresh();
     if (journal) v3state.pending = await reconcileJournal();
     return {
@@ -1299,8 +1396,7 @@ async function main() {
   const pollMs = pollIdx >= 0 ? Math.max(250, parseInt(args[pollIdx + 1] || "1000", 10) || 1000) : 1000;
 
   const v3 = loadV3Config(env);
-  const added = registerExtraTokens(v3.extraTokens);
-  if (added.length || v3.extraPools.length) say(`[keeper v3] extra tokens ${added.join(",") || "-"}; ${v3.extraPools.length} extra pool(s) (each verified on chain before use)`);
+  if (v3.extraTokens.length || v3.extraPools.length) say(`[keeper v3] ${v3.extraTokens.length} extra token(s) (decimals verified on chain at init), ${v3.extraPools.length} extra pool(s)`);
   const RPC_URLS = rpcUrlsFromEnv(env);
   const WS_URL = String(env.APEX_HYPEREVM_WS_URL || "").trim();
   const pre = v3ArmPreflight({ env, urls: RPC_URLS, wsUrl: WS_URL });

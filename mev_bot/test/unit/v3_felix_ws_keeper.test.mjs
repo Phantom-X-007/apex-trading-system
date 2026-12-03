@@ -259,8 +259,12 @@ describe("Felix v3 W58 hardening", () => {
     const d = tmp("flock");
     const armedCfg = loadFelixConfig(effectiveFelixArmedEnv({ APEX_FELIX_LIVE_ARMED: "1", APEX_MEV_V3_LIVE_ARMED: "1" }));
     fs.writeFileSync(signerLockPath(999, me.address, d), JSON.stringify({ pid: process.ppid }));
-    const fk = createFelixWsKeeper({ rpc: countingBase().rpc, config: armedCfg, signer: me, stateDir: d, extraHaltFiles: [], v25StatusFile: null, watchImpl: fakeWatch, timers: manualTimers, log: quiet, mirrorEnabled: false });
+    const closed = [];
+    const watchImpl = (dir) => ({ close() { closed.push(dir); }, on() {} });
+    const fk = createFelixWsKeeper({ rpc: countingBase().rpc, config: armedCfg, signer: me, stateDir: d, extraHaltFiles: [], v25StatusFile: null, watchImpl, timers: manualTimers, log: quiet });
     await assert.rejects(fk.init(), /SIGNER_LOCK_HELD/);
+    assert.ok(closed.length >= 1, "the failed init stopped the BreakerMirror (no leaked FSWatcher)");
+    assert.equal(fk.mirror.started, false);
   });
 
   test("the keeper's live HYPE balance rides in every scan event and felix_v3_keeper_status.json (no extra request on the scan path)", async () => {

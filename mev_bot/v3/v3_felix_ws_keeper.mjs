@@ -127,16 +127,23 @@ export function createFelixWsKeeper({
 
   async function init() {
     mirror?.start();
+    try {
+      return await initGated();
+    } catch (err) {
+      mirror?.stop();                                    // a failed init never leaks FSWatcher handles or the signer lock
+      releaseLock();
+      throw err;
+    }
+  }
+
+  async function initGated() {
     const me = signer ? await signer.getAddress() : null;
     if (config.liveArmed && me) {
       const lock = acquireSignerLock({ address: me, dir: signerLockDir ?? (stateDir === V3_STATE_DIR ? SIGNER_LOCK_DIR : stateDir), now });
       if (!lock.ok) throw Object.assign(new Error(`ARMED Felix v3 refused: ${lock.reason}`), { v3Own: true });
       v3state.lock = lock;
     }
-    const info = await keeper.init().catch((err) => {
-      releaseLock();
-      throw err;
-    });
+    const info = await keeper.init();
     gas.setAddress(operatorAddress || me || config.liquidator || null);
     await gas.refresh();
     return { ...info, kitVersion: V3_KIT_VERSION, mode: info.armed ? FELIX_V3_MODE_ARMED : FELIX_V3_MODE_DRY, mirror: mirror ? "fs.watch" : "off", stateDir };

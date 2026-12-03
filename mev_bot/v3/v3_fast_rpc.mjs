@@ -513,6 +513,7 @@ export function subscribeNewHeads({ url, WebSocketImpl = globalThis.WebSocket, o
     ws = sock;
     watchSilence(sock);
     sock.addEventListener("open", () => {
+      if (closed || ws !== sock) return;                // a replaced socket never resets backoff or subscribes
       backoff = minBackoffMs;
       try {
         sock.send(JSON.stringify({ jsonrpc: "2.0", id: myReq, method: "eth_subscribe", params: ["newHeads"] }));
@@ -522,6 +523,7 @@ export function subscribeNewHeads({ url, WebSocketImpl = globalThis.WebSocket, o
       status({ event: "open" });
     });
     sock.addEventListener("message", (ev) => {
+      if (closed || ws !== sock) return;                // nor sets the subscription id or delivers a head
       let j;
       try {
         const raw = typeof ev?.data === "string" ? ev.data : Buffer.from(ev?.data ?? "").toString("utf-8");
@@ -557,6 +559,8 @@ export function subscribeNewHeads({ url, WebSocketImpl = globalThis.WebSocket, o
     sock.addEventListener("close", () => {
       if (ws !== sock) return;                          // a socket already replaced by the silence watchdog
       ws = null;
+      if (silent) timers.clearTimeout(silent);
+      silent = null;
       status({ event: "close" });
       schedule();
     });

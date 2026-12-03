@@ -645,4 +645,32 @@ describe("WS newHeads subscription", () => {
     sub.close();
     assert.equal(live().length, 0, "close() clears the watchdog");
   });
+
+  test("a replaced (stale) socket's late open / messages never subscribe, reset backoff, set the id or deliver a head", () => {
+    FakeWS.all = [];
+    const heads = [];
+    const status = [];
+    const timers = { pending: [], setTimeout(fn, ms) { const t = { fn, ms, cleared: false, unref() {} }; this.pending.push(t); return t; }, clearTimeout(t) { if (t) t.cleared = true; } };
+    const fire = (t) => { t.cleared = true; t.fn(); };
+    const sub = subscribeNewHeads({ url: "wss://ws.example.com/K", WebSocketImpl: FakeWS, onHead: (h) => heads.push(h.number), onStatus: (s) => status.push(s.event), timers, minBackoffMs: 100 });
+    const ws0 = FakeWS.all[0];
+    fire(timers.pending.find((t) => t.ms === 15_000 && !t.cleared));   // silent before it even opened: replaced
+    fire(timers.pending.find((t) => t.ms === 100 && !t.cleared));
+    const ws1 = FakeWS.all[1];
+    const opensBefore = status.filter((e) => e === "open").length;
+    ws0.emit("open");                                                   // the stale socket finally opens
+    assert.equal(ws0.sent.length, 0, "no eth_subscribe on the stale socket");
+    assert.equal(status.filter((e) => e === "open").length, opensBefore);
+    ws0.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0xstale" }) });
+    ws0.emit("message", { data: frame("0xstale", 50) });
+    assert.equal(sub.subscriptionId(), null, "the stale socket never sets the live subscription id");
+    assert.deepEqual(heads, []);
+    ws1.emit("open");
+    ws1.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: ws1.sent[0].id, result: "0xlive" }) });
+    ws1.emit("message", { data: frame("0xlive", 51) });
+    assert.deepEqual(heads, [51]);
+    ws1.close();                                                        // the live socket closes: its watchdog is cleared
+    assert.equal(timers.pending.filter((t) => t.ms === 15_000 && !t.cleared).length, 0);
+    sub.close();
+  });
 });
