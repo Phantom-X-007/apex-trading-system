@@ -1,10 +1,10 @@
-"""Wave 56 W56-LIQUID-GLASS-ATELIER (Pure Lane A, shipped v26.0.0; kept current for v26.1.0 / apex-shell-v26-1) — environments, physical liquid glass and art decks.
+"""Wave 56 W56-LIQUID-GLASS-ATELIER (Pure Lane A, shipped v26.0.0; kept current for v26.1.1 / apex-shell-v26-1-1) — environments, physical liquid glass and art decks.
 
 The owner's v25 critique: a flat black void gives frosted glass nothing to refract, so every pane read as matte SaaS plastic, hero
 scrims smothered the art, quick actions were empty tiles and Trading / Capital / Risk opened onto flat gaps.
 
 Verifies offline (zero network beyond 127.0.0.1, zero live orders, zero Lane B files, no server.py change):
-  1. Lockstep v26.1.0 / apex-shell-v26-1; all 30 `/static/art/*.png` artworks (18 earlier + 6 full-viewport environments at 16:9 +
+  1. Lockstep v26.1.1 / apex-shell-v26-1-1; all 30 `/static/art/*.png` artworks (18 earlier + 6 full-viewport environments at 16:9 +
      6 high-depth glass plates at 4:3) have valid PNG headers, are precached by sw.js and are served HTTP 200 `image/png` by the real
      `apex.app.server.App`.
   2. Static CSS/JS invariants: one environment rule per workspace room, the TERMINAL ground and card sheen guards, Wave 40-E's
@@ -89,22 +89,22 @@ def _strip_comments(css: str) -> str:
 
 # ------------------------------------------------------------------------------------------ 1. Lockstep, 30 artworks, served
 def test_lockstep_v26_0_0_and_all_30_artworks_precached():
-    assert V.VERSION == "26.1.0"
-    assert V.SHELL == "apex-shell-v26-1" and V.SHELL != "apex-shell-v26-1-0"
+    assert V.VERSION == "26.1.1"
+    assert V.SHELL == "apex-shell-v26-1-1" and V.SHELL != "apex-shell-v26-1-0"
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v26-1";' in sw and "apex-shell-v25-0" not in sw
+    assert 'const SHELL = "apex-shell-v26-1-1";' in sw and "apex-shell-v25-0" not in sw
     block = re.search(r"const V2_PRECACHE = \[(.*?)\];", sw, re.S).group(1)
     listed = re.findall(r'"/static/art/([a-z0-9-]+\.png)"', block)
     on_disk = sorted(p.name for p in ART_DIR.glob("*.png"))
     assert sorted(listed) == sorted(ALL_ART) == on_disk and len(listed) == len(set(listed)) == 30
     for name in ("atelier_gallery.js", "intel_workbench.js"):
-        assert 'const VERSION = "26.1.0";' in (V2 / name).read_text(encoding="utf-8"), name
+        assert 'const VERSION = "26.1.1";' in (V2 / name).read_text(encoding="utf-8"), name
     for name in ("edition_studio.js", "alert_triage.js"):
-        assert 'const VERSION = "26.1.0";' in (V2 / name).read_text(encoding="utf-8"), name
-    assert 'version: "26.1.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v26.1.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert "v26.1.0" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert D.FRONTIER_ENGINES_V22_1_VERSION == EVGA.TARGET_CONTROL_CENTER_VERSION == RLM.CONTROL_CENTER_VERSION == "26.1.0"
+        assert 'const VERSION = "26.1.1";' in (V2 / name).read_text(encoding="utf-8"), name
+    assert 'version: "26.1.1",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v26.1.1" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert "v26.1.1" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert D.FRONTIER_ENGINES_V22_1_VERSION == EVGA.TARGET_CONTROL_CENTER_VERSION == RLM.CONTROL_CENTER_VERSION == "26.1.1"
 
 
 def test_the_12_new_artworks_are_valid_pngs_and_all_30_are_served_http_200_image_png():
@@ -132,7 +132,7 @@ def test_the_12_new_artworks_are_valid_pngs_and_all_30_are_served_http_200_image
         for asset, ct in (("/v2/atelier_os.css", "text/css"), ("/v2/atelier_gallery.js", "javascript")):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}{asset}", timeout=5) as resp:
                 assert resp.status == 200 and ct in (resp.headers.get("Content-Type") or "").lower()
-                assert "26.1.0" in resp.read().decode("utf-8")
+                assert "26.1.1" in resp.read().decode("utf-8")
     finally:
         srv.shutdown()
         srv.server_close()
@@ -159,15 +159,24 @@ def test_css_environments_liquid_glass_and_wave40e_contract():
     for decl in ("position: fixed", "inset: 0", "z-index: -1", "pointer-events: none", 'content: ""', "var(--fos-void)"):
         assert decl in fos_ground, decl
     assert "background-attachment" not in body, "a fixed attachment repaints the viewport on every scroll"
-    # the Wave 56 layer: physical liquid glass on the chrome and instruments, cards below the fold never blurred
+    # the Wave 56-58 layer: calm dark-obsidian liquid glass on chrome/instruments, cards below the fold never blurred
     w56 = body[body.index("--at-lg-blur:"):]
-    assert "--at-lg-blur: blur(26px) saturate(185%) brightness(1.07);" in w56
-    assert "rgba(10, 17, 15, 0.4) 68%, rgba(6, 10, 9, 0.56) 100%" in w56          # truly translucent smoked crystal (<= 56%)
+    assert "--at-lg-blur: blur(24px) saturate(135%) brightness(0.86);" in w56
+    m_blur = re.search(r"--at-lg-blur:\s*([^;]+);", w56)
+    assert m_blur, "--at-lg-blur declaration missing"
+    m_bright = re.search(r"brightness\(\s*([0-9.]+)\s*\)", m_blur.group(1))
+    assert m_bright and float(m_bright.group(1)) < 1.0, f"--at-lg-blur must tame brightness (< 1.0): {m_blur.group(1)}"
+    m_veil = re.search(r"--at-veil:\s*([^;]+);", w56)
+    assert m_veil, "--at-veil declaration missing"
+    veil_alphas = [float(a) for a in re.findall(r"rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*([0-9.]+)\s*\)", m_veil.group(1))]
+    assert veil_alphas and all(a >= 0.75 for a in veil_alphas), f"--at-veil must darken >= 75%: {veil_alphas}"
+    assert "rgba(16, 26, 22, 0.68) 28%, rgba(8, 13, 11, 0.80) 68%, rgba(5, 8, 7, 0.88) 100%" in w56
+    assert "rgba(3, 5, 4, 0.28) 34%, rgba(2, 4, 3, 0.82) 100%" in w56
     for edge in ("inset 0 1px 0 rgba(255, 255, 255, 0.34)", "inset 1px 0 0 rgba(214, 248, 210, 0.16)", "inset 0 -1px 0 rgba(0, 0, 0, 0.58)"):
         assert edge in w56, edge
     card = re.search(r"html body #view \.card,\nhtml body #view \.wow-card,\nhtml body #view \.v15-panel \{([^}]*)\}", w56).group(1)
     assert "backdrop-filter: none !important" in card and "-webkit-backdrop-filter: none !important" in card
-    assert "rgba(18, 29, 25, 0.54)" in card and "rgba(7, 12, 11, 0.68)" in card                 # translucent, never 90-94% matte
+    assert "rgba(14, 21, 18, 0.84)" in card and "rgba(9, 14, 12, 0.88)" in card and "rgba(6, 10, 9, 0.92)" in card
     dock = re.search(r"html body \.at-art-dock \{([^}]*)\}", w56).group(1)
     assert "backdrop-filter: blur(20px) saturate(180%)" in dock and "border-radius: 16px" in dock and "inset: auto 12px 12px 12px" in dock
     for sel in (".at-w56-deck-grid", ".at-quick-art", ".at-quick-veil", ".at-equity-lens", ".at-spark-well", ".at-gauge-wrap::before", ".at-tele::before"):
@@ -243,7 +252,7 @@ def test_node_vm_env_map_terminal_firewall_docks_decks_and_viewer_safety():
     r = subprocess.run([NODE, "-e", _HARNESS, str(V2 / "atelier_gallery.js")], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert r.returncode == 0, r.stderr
     o = json.loads(r.stdout)
-    assert o["version"] == "26.1.0"
+    assert o["version"] == "26.1.1"
     assert sorted(a.rsplit("/", 1)[1] for a in o["art"]) == sorted(ALL_ART) and len(o["art"]) == len(set(o["art"])) == 30
     assert {k: v.rsplit("/", 1)[1] for k, v in o["envs"].items()} == ENVS
 
@@ -365,7 +374,7 @@ def test_playwright_wave56_environments_glass_decks_matrix(tmp_path: Path):
                     stub.role = "owner"
                     ctx, page, errors = _ctx(browser, vp, "localStorage.setItem('apex2.edition', JSON.stringify('prime'));" + CSP_RECORDER)
                     _go(page, stub.url, "#/home")
-                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.1.0')", timeout=20000)
+                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.1.1')", timeout=20000)
                     seen: set[str] = set()
                     for name, route_hash, key, env in ROUTES:
                         if route_hash != "#/home":
@@ -381,16 +390,16 @@ def test_playwright_wave56_environments_glass_decks_matrix(tmp_path: Path):
                         assert s["card"] in ("none", "no-card"), f"{where}: Wave 40-E keeps #view .card unblurred, got {s['card']}"
                         assert s["dock"] and "blur(" in s["dock"], f"{where}: art dock {s['dock']}"
                         if key == "home":
-                            assert s["equity"] and "blur(26px)" in s["equity"], f"{where}: equity {s['equity']}"
-                            assert s["quick"] and "blur(26px)" in s["quick"], f"{where}: quick {s['quick']}"
+                            assert s["equity"] and "blur(24px)" in s["equity"], f"{where}: equity {s['equity']}"
+                            assert s["quick"] and "blur(24px)" in s["quick"], f"{where}: quick {s['quick']}"
                             assert page.locator('[data-w56-quick] img.at-quick-art').count() == 4, where
                         if key in ("risk", "golive"):
-                            assert s["gauge"] and "blur(26px)" in s["gauge"], f"{where}: gauge {s['gauge']}"
+                            assert s["gauge"] and "blur(24px)" in s["gauge"], f"{where}: gauge {s['gauge']}"
                         if phone:
-                            assert s["tabbar"] and "blur(26px)" in s["tabbar"], f"{where}: dock {s['tabbar']}"
+                            assert s["tabbar"] and "blur(24px)" in s["tabbar"], f"{where}: dock {s['tabbar']}"
                         else:
-                            assert s["rail"] and "blur(26px)" in s["rail"], f"{where}: rail {s['rail']}"
-                            assert s["header"] and "blur(26px)" in s["header"], f"{where}: header {s['header']}"
+                            assert s["rail"] and "blur(24px)" in s["rail"], f"{where}: rail {s['rail']}"
+                            assert s["header"] and "blur(24px)" in s["header"], f"{where}: header {s['header']}"
                         if key in ("trading", "capital", "risk"):
                             page.wait_for_selector(f'[data-w56-deck="{key}"]', state="visible", timeout=10000)
                             order = page.evaluate(DECK_ORDER_JS, key)
@@ -443,6 +452,132 @@ def test_playwright_wave56_environments_glass_decks_matrix(tmp_path: Path):
                     assert page.locator('#view img[src*="/static/art/"]').count() == 0
                     _no_overflow(page, f"{vp_name} terminal")
                     assert page.evaluate("() => window.__csp") == [] and errors == [] and _real_failures(errors) == [], f"{vp_name} terminal {errors}"
+                    ctx.close()
+            finally:
+                browser.close()
+    finally:
+        stub.close()
+
+
+MOBILE_AUDIT_JS = r"""() => {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const vis = (el) => {
+    if (!el) return false;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0.5 && r.height > 0.5;
+  };
+  const R = (el) => {
+    const b = el.getBoundingClientRect();
+    return { x: +b.x.toFixed(1), y: +b.y.toFixed(1), w: +b.width.toFixed(1), h: +b.height.toFixed(1), r: +b.right.toFixed(1), b: +b.bottom.toFixed(1) };
+  };
+  const overlaps = (a, b) => (Math.min(a.r, b.r) - Math.max(a.x, b.x)) > 1.5 && (Math.min(a.b, b.b) - Math.max(a.y, b.y)) > 1.5;
+  const check = (name, els) => {
+    const items = els.filter(vis).map((el) => ({
+      t: (el.innerText || el.id || String(el.className || '')).trim().replace(/\s+/g, ' ').slice(0, 28),
+      r: R(el), sw: el.scrollWidth, cw: el.clientWidth, sh: el.scrollHeight, ch: el.clientHeight,
+    }));
+    const ov = [];
+    for (let i = 0; i < items.length; i++) for (let j = i + 1; j < items.length; j++) if (overlaps(items[i].r, items[j].r)) ov.push([items[i].t, items[j].t]);
+    const clips = items.filter((it) => it.sw > it.cw + 2 || it.sh > it.ch + 2).map((it) => `${it.t}(sw=${it.sw}/cw=${it.cw},sh=${it.sh}/ch=${it.ch})`);
+    const off = items.filter((it) => it.r.x < -1 || it.r.r > vw + 1).map((it) => `${it.t}(x=${it.r.x},r=${it.r.r})`);
+    return { name, n: items.length, ov, clips, off };
+  };
+  const hdr = document.querySelector('header.top');
+  const hdrEls = hdr ? Array.from(hdr.querySelectorAll(':scope > a, :scope > .titles, :scope > .top-actions > .money, :scope > .top-actions > .book-pick, :scope > .top-actions > button, :scope > .top-actions > span > *')) : [];
+  const edOpts = Array.from(document.querySelectorAll('.fos-hud-ed-mobile .at-rail-ed-opt'));
+  const pills = Array.from(document.querySelectorAll('.fos-hud-mount .fos-hud-pill'));
+  const tabs = Array.from(document.querySelectorAll('#tabbar > a'));
+  const subParts = [document.querySelector('.fos-hud-ed-mobile'), document.querySelector('.fos-hud-mount')].filter(Boolean);
+  const hud = document.querySelector('.fos-hud');
+  const hudR = hud && vis(hud) ? R(hud) : null;
+  const iconBtns = ['#btn-cmdk', '#btn-hide', '#btn-help'].map((s) => document.querySelector(s)).filter(vis).map(R);
+  return {
+    vw, vh, ed: document.body.dataset.edition, hash: location.hash,
+    overflow: Math.max(document.documentElement.scrollWidth, document.body.scrollWidth) - vw,
+    minEdH: edOpts.filter(vis).length ? Math.min(...edOpts.filter(vis).map((e) => e.getBoundingClientRect().height)) : 0,
+    minPillH: pills.filter(vis).length ? Math.min(...pills.filter(vis).map((e) => e.getBoundingClientRect().height)) : 0,
+    minTabH: tabs.filter(vis).length ? Math.min(...tabs.filter(vis).map((e) => e.getBoundingClientRect().height)) : 0,
+    hudBleed: Boolean(hudR && pills.filter(vis).length && Math.max(...pills.filter(vis).map((e) => e.getBoundingClientRect().height)) > hudR.h + 2),
+    iconBtns,
+    groups: [check('hdr', hdrEls), check('sub', subParts), check('ed', edOpts), check('pills', pills), check('tabbar', tabs)],
+  };
+}"""
+
+
+def test_playwright_wave58_mobile_nav_editions_zero_overlap_and_sizing(tmp_path: Path):
+    """Wave 58 mobile readiness: PRIME/MM/TERM switcher, header controls, alert pills, bottom dock & cmdk across 360/375/390/430px."""
+    pw = pytest.importorskip("playwright.sync_api")
+    stub = _Wave53UiStub(tmp_path)
+    stub.overview["alert_triage"] = {
+        "actionable_live": [
+            {"id": "w58_live_1", "severity": "warn", "scope": "live", "text": "Funding skew elevated on BTC", "age_s": 15},
+            {"id": "w58_live_2", "severity": "crit", "scope": "live", "text": "HL oracle latency 420ms", "age_s": 5},
+        ],
+        "stale_feeds": [
+            {"id": "w58_stale_1", "severity": "warn", "scope": "system", "text": "MT5 feed stale 18m", "stale": True, "age_s": 1080},
+        ],
+        "simulated_fixtures": [
+            {"id": "w58_sim_1", "severity": "info", "scope": "paper", "text": "Offline fixture replay loaded", "simulated": True, "age_s": 60},
+        ],
+    }
+    stub.overview["intel_workbench"]["alert_triage"] = stub.overview["alert_triage"]
+    viewports = (
+        ("mobile_360", {"width": 360, "height": 780}),
+        ("mobile_375", {"width": 375, "height": 812}),
+        ("mobile_390", {"width": 390, "height": 844}),
+        ("mobile_430", {"width": 430, "height": 932}),
+    )
+    try:
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                for vp_name, vp in viewports:
+                    stub.role = "owner"
+                    ctx, page, errors = _ctx(browser, vp, "localStorage.setItem('apex2.edition', JSON.stringify('prime'));" + CSP_RECORDER)
+                    _go(page, stub.url, "#/home")
+                    page.wait_for_selector('[data-w55-stage="home"]', state="visible", timeout=15000)
+                    page.wait_for_timeout(200)
+
+                    for step, target_ed, want_hash in (
+                        ("prime_home", None, "#/home"),
+                        ("to_mm", "intafaced", "#/intafaced"),
+                        ("to_term", "terminal", "#/licensed"),
+                        ("back_prime", "prime", "#/home"),
+                    ):
+                        if target_ed is not None:
+                            btn = page.locator(f'.fos-hud-ed-mobile [data-set-edition="{target_ed}"]').first
+                            assert btn.is_visible(), f"{vp_name} {step}: edition button not visible"
+                            btn.click()
+                            page.wait_for_function("(e) => document.body.dataset.edition === e", arg=target_ed, timeout=10000)
+                            page.wait_for_timeout(180)
+                        where = f"{vp_name} {step}"
+                        res = page.evaluate(MOBILE_AUDIT_JS)
+                        assert res["hash"] == want_hash, f"{where}: expected {want_hash}, got {res['hash']}"
+                        assert res["overflow"] <= 0, f"{where}: horizontal overflow {res['overflow']}px"
+                        assert res["hudBleed"] is False, f"{where}: HUD pill bled outside .fos-hud"
+                        assert res["minEdH"] >= 44, f"{where}: edition tap height {res['minEdH']}"
+                        assert res["minPillH"] >= 44, f"{where}: alert pill tap height {res['minPillH']}"
+                        assert res["minTabH"] >= 44, f"{where}: bottom dock tap height {res['minTabH']}"
+                        assert len(res["iconBtns"]) >= 2, f"{where}: missing header icon buttons"
+                        widths = {round(b["w"]) for b in res["iconBtns"]}
+                        heights = {round(b["h"]) for b in res["iconBtns"]}
+                        assert len(widths) == 1 and len(heights) == 1, f"{where}: mismatched header icon sizes {res['iconBtns']}"
+                        for g in res["groups"]:
+                            assert g["ov"] == [], f"{where} overlap in {g['name']}: {g['ov']}"
+                            assert g["clips"] == [], f"{where} clipping in {g['name']}: {g['clips']}"
+                            assert g["off"] == [], f"{where} offscreen in {g['name']}: {g['off']}"
+                        assert page.evaluate("() => window.__csp") == [], f"{where}: CSP violations"
+                        assert errors == [] and _real_failures(errors) == [], f"{where}: {errors}"
+
+                    # Command bar navigation drawer opens cleanly inside mobile viewport and closes with Escape
+                    page.locator("#btn-cmdk").click()
+                    page.wait_for_function("() => document.querySelector('#cmdk')?.open === true", timeout=5000)
+                    cmdk = page.evaluate("() => { const r = document.querySelector('#cmdk').getBoundingClientRect(); return {x: r.x, r: r.right, vw: window.innerWidth}; }")
+                    assert cmdk["x"] >= 0 and cmdk["r"] <= cmdk["vw"] + 1, f"{vp_name} cmdk bounds: {cmdk}"
+                    page.keyboard.press("Escape")
+                    page.wait_for_function("() => document.querySelector('#cmdk')?.open === false", timeout=5000)
                     ctx.close()
             finally:
                 browser.close()

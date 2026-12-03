@@ -44,6 +44,7 @@ macro_rules! napi_fn {
 napi_fn!(cb_version, kernels::version);
 napi_fn!(cb_speed_stack_contract, kernels::speed_stack_contract);
 napi_fn!(cb_solana_amm_contract, kernels::solana_amm_contract);
+napi_fn!(cb_solana_dlmm_fee_power_max, kernels::solana_dlmm_fee_power_max);
 napi_fn!(cb_multichain_amm_contract, kernels::multichain_amm_contract);
 napi_fn!(cb_fleet_kernels_contract, kernels::fleet_kernels_contract);
 
@@ -83,6 +84,7 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
         e.export_fn(exp, c"version", cb_version)?;
         e.export_fn(exp, c"speed_stack_contract", cb_speed_stack_contract)?;
         e.export_fn(exp, c"solana_amm_contract", cb_solana_amm_contract)?;
+        e.export_fn(exp, c"solana_dlmm_fee_power_max", cb_solana_dlmm_fee_power_max)?;
         e.export_fn(exp, c"multichain_amm_contract", cb_multichain_amm_contract)?;
         e.export_fn(exp, c"fleet_kernels_contract", cb_fleet_kernels_contract)?;
 

@@ -141,6 +141,7 @@ const REQUIRED_EXPORTS = Object.freeze([
   "version",
   "speed_stack_contract",
   "solana_amm_contract",
+  "solana_dlmm_fee_power_max",
   "multichain_amm_contract",
   "fleet_kernels_contract",
   ...KERNELS,
@@ -229,6 +230,10 @@ function tryLoadNative(options = {}) {
         if (actualContracts[group] !== expected) {
           throw new Error(`contract mismatch for ${group} (stale native binary)`);
         }
+      }
+      // Keep the legacy Solana contract for callers that omit the optional fee power.
+      if (raw.solana_dlmm_fee_power_max() !== 9n) {
+        throw new Error("unsupported native DLMM fee power range");
       }
 
       return {

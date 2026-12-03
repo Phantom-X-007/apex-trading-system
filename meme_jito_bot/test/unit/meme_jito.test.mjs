@@ -369,7 +369,10 @@ test('runner reserves the daily cap across markets and expires quiet intents on 
   const feed = join(dir, 'feed.jsonl');
   const [decision] = sampleFrames();
   const next = (asset, slot, ms) => ({ ...decision, launch: { ...decision.launch, asset, at: stamp(slot, ms) },
-    events: [{ ...auth, at: stamp(slot, ms) }], decision: stamp(slot, ms + 1) });
+    events: [{ ...auth, at: stamp(slot, ms) }], decision: stamp(slot, ms + 1), h1H2: {
+      h1: { ...decision.h1H2.h1, observedMs: stamp(slot, ms + 1).ms },
+      h2: { ...decision.h1H2.h2, observedMs: stamp(slot, ms + 1).ms },
+    } });
   writeFileSync(feed, [next('first', 100, 0), next('second', 100, 1)].map(json).join('\n') + '\n');
   const env = { MEME_JITO_DAILY_LOSS_LAMPORTS: '300000000', MEME_JITO_ROLLING_LOSS_LAMPORTS: '300000000' };
   const args = { stateDir: dir, feedPath: feed, env };
@@ -491,4 +494,23 @@ test('main() handles SIGTERM cleanly in bus mode, closing session and unlinking 
   assert.equal(existsSync(lockPath), false, 'runner.lock unlinked on bus SIGTERM');
   assert.equal(signals.listenerCount('SIGTERM'), 0);
   assert.equal(signals.listenerCount('SIGINT'), 0);
+});
+test('missing measured H1/H2 stays unverified and never opens a shadow entry', async (t) => {
+  const dir = temp(t);
+  const [frame] = sampleFrames();
+  const { h1H2, ...unverified } = frame;
+  assert.ok(h1H2);
+  const feedPath = join(dir, 'feed.jsonl');
+  writeFileSync(feedPath, json(unverified) + '\n');
+  assert.equal((await runOnce({ stateDir: dir, feedPath, env: {} })).pendingCount, 0);
+  const record = JSON.parse(readFileSync(join(dir, 'tape.jsonl'), 'utf8'));
+  assert.equal(record.h1h2.decision, 'UNVERIFIED');
+  assert.ok(record.candidates.length > 0);
+});
+
+test('direct meme ingestion blocks Drift program metadata before strategy evaluation', () => {
+  const [frame] = sampleFrames();
+  assert.throws(() => normalizeEventFrame({
+    provider: 'yellowstone', event: frame.launch, update: { transaction: { programs: ['DriftV2'] } },
+  }), /drift/i);
 });

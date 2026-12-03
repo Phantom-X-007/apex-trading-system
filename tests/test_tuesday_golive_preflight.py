@@ -179,9 +179,11 @@ def _build_full_go_repo(root: Path) -> Path:
             'if ($env:HL_MAINNET_AGENT_KEY -like "*YOUR_*") { Write-Host "Fill first."; exit 1 }',
         ]) + "\n",
     )
+    drill_inputs = ddv.sample_fixtures(now_ms=BASE_NOW_MS)
+    drill_inputs[ddv.DR1]["gas_wallet_hype_usd"] = "76"
     _write_json(
         root / "state" / "dr_drill.json",
-        ddv.build_dr_drill_snapshot(ddv.sample_fixtures(now_ms=BASE_NOW_MS), now_ms=BASE_NOW_MS),
+        ddv.build_dr_drill_snapshot(drill_inputs, now_ms=BASE_NOW_MS),
     )
     _write_json(
         mainnet / "ARMED",

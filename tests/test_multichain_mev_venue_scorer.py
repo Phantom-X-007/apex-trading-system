@@ -972,3 +972,8 @@ def test_cli_rejects_invalid_budget_and_negative_now_ms():
         text=True,
     )
     assert bad_now.returncode != 0
+
+def test_solana_keeper_registry_excludes_drift():
+    venue = next(v for v in m.default_multichain_venue_registry() if v.venue_id == "solana_jito_perp_keeper_liq")
+    assert "drift" not in venue.notes.casefold()
+    assert all(name in venue.notes for name in ("Jupiter", "Kamino", "MarginFi"))

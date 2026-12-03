@@ -708,6 +708,7 @@ export class SharedAccountStateCache {
     this._customDecoders = customDecoders;
 
     this._entries = new Map();
+    this._invalidated = new Map();
     this._totalDataBytes = 0;
     this._nextVersionId = 0n;
     this._nextContentVersionId = 0n;
@@ -775,6 +776,7 @@ export class SharedAccountStateCache {
       if (!oldest) break;
       const [addr, entry] = oldest;
       this._entries.delete(addr);
+      this._invalidated.delete(addr);
       this._totalDataBytes -= entry.dataLength;
       this._stats.evictions++;
     }
@@ -904,6 +906,11 @@ export class SharedAccountStateCache {
     const providerTimestampMs = Number.isFinite(update.providerTimestampMs) ? update.providerTimestampMs : null;
     const executable = Boolean(update.executable);
     const previous = this._entries.get(address);
+    const gap = this._invalidated.get(address);
+    if (gap && (slot < gap.slot || (slot === gap.slot && gap.writeVersion != null &&
+        (writeVersion === null || writeVersion < gap.writeVersion)))) {
+      return { accepted: false, blocked: false, reason: "ACCOUNT_BEFORE_CONTINUITY_GAP", address };
+    }
 
     // 1. Strict monotonic slot ordering: NEVER regress an account to an older slot!
     if (previous && slot < previous.slot) {
@@ -924,9 +931,8 @@ export class SharedAccountStateCache {
     if (
       previous &&
       slot === previous.slot &&
-      writeVersion !== null &&
       previous.writeVersion !== null &&
-      writeVersion < previous.writeVersion
+      (writeVersion === null || writeVersion < previous.writeVersion)
     ) {
       this._stats.writeVersionRegressionsRejected++;
       return {
@@ -948,7 +954,7 @@ export class SharedAccountStateCache {
     if (
       previous &&
       slot === previous.slot &&
-      bytesEqual &&
+      !gap && bytesEqual &&
       (writeVersion === null || previous.writeVersion === null || writeVersion === previous.writeVersion)
     ) {
       this._recordSlotObservation(slot, receivedAtMs);
@@ -1026,6 +1032,7 @@ export class SharedAccountStateCache {
     };
 
     this._touchLru(address, entry);
+    this._invalidated.delete(address);
     this._evictIfNeeded();
     this._recordSlotObservation(slot, receivedAtMs);
     this._stats.writesAccepted++;
@@ -1038,10 +1045,40 @@ export class SharedAccountStateCache {
     };
   }
 
+  /** Hide invalidated dependencies while retaining their monotonic watermarks for recovery. */
+  invalidate(address = null, watermark = null) {
+    if (address === null) {
+      this._lastReceiptAtMs = null;
+      this._lastSlotAdvanceAtMs = null;
+      this._lastHeartbeatSlot = null;
+      for (const key of this._entries.keys()) this.invalidate(key);
+      return;
+    }
+    const entry = this._entries.get(address);
+    const prior = this._invalidated.get(address) ?? entry;
+    let next = prior;
+    if (watermark && (!prior || watermark.slot > prior.slot ||
+        (watermark.slot === prior.slot && (watermark.writeVersion ?? -1n) > (prior.writeVersion ?? -1n)))) {
+      next = watermark;
+    }
+    if (next) {
+      this._invalidated.set(address, { slot: next.slot, writeVersion: next.writeVersion });
+      while (this._invalidated.size > this.maxAccounts) {
+        const oldest = this._invalidated.keys().next().value;
+        const evicted = this._entries.get(oldest);
+        if (evicted) {
+          this._entries.delete(oldest);
+          this._totalDataBytes -= evicted.dataLength;
+        }
+        this._invalidated.delete(oldest);
+      }
+    }
+  }
+
   /** Zero-copy, zero-rehash read of a cached account snapshot. */
   get(address) {
     const entry = this._entries.get(address);
-    if (!entry) return null;
+    if (!entry || this._invalidated.has(address)) return null;
     this._stats.hashCacheHits++;
     return this._publicView(entry);
   }
@@ -1054,23 +1091,24 @@ export class SharedAccountStateCache {
   /** Zero-rehash cached SHA-256 lookup. */
   getDataSha256(address) {
     const entry = this._entries.get(address);
-    if (!entry) return null;
+    if (!entry || this._invalidated.has(address)) return null;
     this._stats.hashCacheHits++;
     return entry.dataSha256;
   }
 
   getSlot(address) {
-    return this._entries.get(address)?.slot ?? null;
+    return this._invalidated.has(address) ? null : this._entries.get(address)?.slot ?? null;
   }
 
   has(address) {
-    return this._entries.has(address);
+    return !this._invalidated.has(address) && this._entries.has(address);
   }
 
   getMultiple(addresses = null) {
     const out = [];
     if (addresses === null) {
       for (const entry of this._entries.values()) {
+        if (this._invalidated.has(entry.address)) continue;
         this._stats.hashCacheHits++;
         out.push(this._publicView(entry));
       }
@@ -1078,7 +1116,7 @@ export class SharedAccountStateCache {
     }
     for (const addr of addresses) {
       const entry = this._entries.get(addr);
-      if (entry) {
+      if (entry && !this._invalidated.has(addr)) {
         this._stats.hashCacheHits++;
         out.push(this._publicView(entry));
       }
@@ -1097,7 +1135,7 @@ export class SharedAccountStateCache {
   } = {}) {
     let account = null;
     if (address !== null && address !== undefined) {
-      account = this._entries.get(address) ?? null;
+      account = this.has(address) ? this._entries.get(address) : null;
       if (!account) {
         return {
           ok: false,
@@ -1141,6 +1179,7 @@ export class SharedAccountStateCache {
     const totalHashLookups = this._stats.hashComputations + this._stats.hashCacheHits;
     return {
       accounts: this._entries.size,
+      invalidatedAccounts: this._invalidated.size,
       maxAccounts: this.maxAccounts,
       totalDataBytes: this._totalDataBytes,
       maxBytes: this.maxBytes,
@@ -2003,6 +2042,27 @@ function createStreamGuards(nowFn) {
   };
 }
 
+// Mere connection or subscription acknowledgements do not demonstrate a stable feed.
+function trackReconnectHealth(handlers, nowFn) {
+  let first = null;
+  let last = null;
+  let count = 0;
+  const observe = (handler) => (message) => {
+    const now = nowFn();
+    if (last === null || now - last > 5_000 || now < last) {
+      first = now;
+      count = 0;
+    }
+    last = now;
+    count++;
+    handler?.(message);
+  };
+  return {
+    handlers: { ...handlers, onAccount: observe(handlers.onAccount), onHeartbeat: observe(handlers.onHeartbeat) },
+    sustained: () => count >= 3 && last - first >= 5_000 && nowFn() - last <= 5_000,
+  };
+}
+
 // Reconnect backoff deliberately keeps the event loop alive (an unref'd timer would let the process exit mid-backoff);
 // disconnect() aborts it immediately.
 const sleepMs = (ms, signal) =>
@@ -2158,6 +2218,8 @@ export function createSolanaWsTransport({
   }
 
   function openOnce(handlers) {
+    const health = trackReconnectHealth(handlers, nowFn);
+    handlers = health.handlers;
     return new Promise((resolve) => {
       let socket;
       try {
@@ -2196,7 +2258,7 @@ export function createSolanaWsTransport({
       });
       socket.addEventListener("close", () => {
         if (ws === socket) ws = null;
-        resolve({ opened });
+        resolve({ opened, sustained: health.sustained() });
       });
     });
   }
@@ -2208,9 +2270,10 @@ export function createSolanaWsTransport({
       stopped = false;
       let attempt = 0;
       while (!stopped) {
-        const { opened } = await openOnce(handlers);
+        const { sustained } = await openOnce(handlers);
+        handlers.onDisconnect?.();
         if (stopped) break;
-        attempt = opened ? 1 : attempt + 1;
+        attempt = sustained ? 1 : attempt + 1;
         if (attempt > maxReconnects) {
           handlers.onError?.(new Error(`WS stream to ${safeEndpoint} closed; reconnect attempts exhausted`));
           break;
@@ -2443,10 +2506,15 @@ export function createYellowstoneGrpcTransport({
   const abort = new AbortController();
 
   function openOnce(handlers) {
+    const health = trackReconnectHealth(handlers, nowFn);
+    handlers = health.handlers;
     return new Promise((resolve) => {
       let opened = false;
       let pinger = null;
+      let finished = false;
       const finish = () => {
+        if (finished) return;
+        finished = true;
         if (pinger) clearInterval(pinger);
         pinger = null;
         try {
@@ -2461,7 +2529,7 @@ export function createYellowstoneGrpcTransport({
         }
         stream = null;
         session = null;
-        resolve({ opened });
+        resolve({ opened, sustained: health.sustained() });
       };
       try {
         session = http2Impl.connect(url.origin);
@@ -2576,9 +2644,10 @@ export function createYellowstoneGrpcTransport({
       stopped = false;
       let attempt = 0;
       while (!stopped) {
-        const { opened } = await openOnce(handlers);
+        const { sustained } = await openOnce(handlers);
+        handlers.onDisconnect?.();
         if (stopped) break;
-        attempt = opened ? 1 : attempt + 1;
+        attempt = sustained ? 1 : attempt + 1;
         if (attempt > maxReconnects) {
           handlers.onError?.(new Error(`gRPC stream to ${safeEndpoint} closed; reconnect attempts exhausted`));
           break;
@@ -2979,11 +3048,18 @@ export class SolanaLaserstreamRelay {
     if (!address) return { enqueued: false, reason: "MISSING_ADDRESS" };
 
     let nextSlot;
+    let nextWriteVersion = null;
     try {
       nextSlot = toStrictBigInt(update.slot, "account.slot", { min: 1n });
     } catch {
       return { enqueued: false, reason: "INVALID_SLOT" };
     }
+    try {
+      if (update.writeVersion != null) nextWriteVersion = toStrictBigInt(update.writeVersion, "account.writeVersion", { min: 0n });
+    } catch {
+      return { enqueued: false, reason: "INVALID_WRITE_VERSION" };
+    }
+    const pending = { ...update, address, _parsedSlot: nextSlot, _parsedWriteVersion: nextWriteVersion };
 
     const queued = this._pendingAccounts.get(address);
     if (queued) {
@@ -2991,7 +3067,12 @@ export class SolanaLaserstreamRelay {
         this.cache._stats.slotRegressionsRejected++;
         return { enqueued: false, reason: "SLOT_REGRESSION" };
       }
-      this._pendingAccounts.set(address, { ...update, address, _parsedSlot: nextSlot });
+      if (nextSlot === queued._parsedSlot && queued._parsedWriteVersion !== null &&
+          (nextWriteVersion === null || nextWriteVersion <= queued._parsedWriteVersion)) {
+        if (nextWriteVersion !== queued._parsedWriteVersion) this.cache._stats.writeVersionRegressionsRejected++;
+        return { enqueued: false, reason: nextWriteVersion === queued._parsedWriteVersion ? "DUPLICATE_WRITE_VERSION" : "WRITE_VERSION_REGRESSION" };
+      }
+      this._pendingAccounts.set(address, pending);
       this._backpressure.coalescedTotal++;
       this._backpressure.enqueuedTotal++;
       this._recordQueueSample();
@@ -3001,7 +3082,7 @@ export class SolanaLaserstreamRelay {
     if (this.currentQueueDepth >= this.maxQueueDepth) {
       const oldestKey = this._pendingAccounts.keys().next().value;
       if (oldestKey !== undefined) {
-        this._pendingAccounts.delete(oldestKey);
+        this.dropPendingAccount(oldestKey);
         this._backpressure.droppedBackpressureTotal++;
       } else if (this._pendingMemeFrames.length > 0) {
         this._pendingMemeFrames.shift();
@@ -3009,10 +3090,34 @@ export class SolanaLaserstreamRelay {
       }
     }
 
-    this._pendingAccounts.set(address, { ...update, address, _parsedSlot: nextSlot });
+    this._pendingAccounts.set(address, pending);
     this._backpressure.enqueuedTotal++;
     this._recordQueueSample();
     return { enqueued: true, coalesced: false, queueDepth: this.currentQueueDepth };
+  }
+
+  dropPendingAccount(address, reason = "QUEUE_OVERFLOW") {
+    const update = this._pendingAccounts.get(address);
+    this._pendingAccounts.delete(address);
+    this.invalidateAccount(address, reason, { slot: update._parsedSlot, writeVersion: update._parsedWriteVersion });
+  }
+
+  invalidateAccount(address, reason, watermark = null) {
+    const entry = this.cache.get(address);
+    this.cache.invalidate(address, watermark);
+    if (!entry) return;
+    this.publishSolDelta(Object.freeze({
+      schema: SOL_DELTA_SCHEMA, seq: ++this._deltaSeq, provider: this.provider,
+      address, venue: entry.venue, category: entry.category, slot: watermark?.slot ?? entry.slot,
+      writeVersion: watermark?.writeVersion ?? entry.writeVersion, missing: true, reason,
+    }));
+  }
+
+  invalidateStream() {
+    for (const address of this._pendingAccounts.keys()) this.dropPendingAccount(address, "STREAM_DISCONNECTED");
+    for (const entry of this.cache.getMultiple()) this.invalidateAccount(entry.address, "STREAM_DISCONNECTED");
+    this._pendingMemeFrames.length = 0;
+    this.cache.invalidate();
   }
 
   enqueueMemeFrame(frame) {
@@ -3032,7 +3137,7 @@ export class SolanaLaserstreamRelay {
         this._pendingMemeFrames.shift();
       } else {
         const oldestKey = this._pendingAccounts.keys().next().value;
-        if (oldestKey !== undefined) this._pendingAccounts.delete(oldestKey);
+        if (oldestKey !== undefined) this.dropPendingAccount(oldestKey);
       }
       this._backpressure.droppedBackpressureTotal++;
     }
@@ -3108,6 +3213,7 @@ export class SolanaLaserstreamRelay {
       venue: entry.venue,
       category: entry.category,
       slot: entry.slot,
+      writeVersion: entry.writeVersion,
       versionId: entry.versionId,
       contentVersionId: entry.contentVersionId,
       dataSha256: entry.dataSha256,
@@ -3120,11 +3226,16 @@ export class SolanaLaserstreamRelay {
       decoded: entry.decoded,
     });
 
+    this.publishSolDelta(delta);
+    return { ...res, delta };
+  }
+
+  publishSolDelta(delta) {
     this._publish(BUS_TOPICS.SOL_DELTA, delta);
     for (const sub of this._solSubscribers) {
-      if (sub.categories && !sub.categories.has(entry.category)) continue;
-      if (sub.venues && !sub.venues.has(entry.venue)) continue;
-      if (sub.addresses && !sub.addresses.has(entry.address)) continue;
+      if (sub.categories && !sub.categories.has(delta.category)) continue;
+      if (sub.venues && !sub.venues.has(delta.venue)) continue;
+      if (sub.addresses && !sub.addresses.has(delta.address)) continue;
       try {
         sub.handler(delta);
         this._fanOut.solDeltasDelivered++;
@@ -3133,8 +3244,6 @@ export class SolanaLaserstreamRelay {
         this._emitEvent("SOL_SUBSCRIBER_ERROR", { error: safeRelayError(err, 180) });
       }
     }
-
-    return { ...res, delta };
   }
 
   /**
@@ -3245,6 +3354,10 @@ export class SolanaLaserstreamRelay {
         onError: (err) => {
           this._fanOut.transportErrors++;
           this._emitEvent("TRANSPORT_ERROR", { error: safeRelayError(err, 220) });
+        },
+        onDisconnect: () => {
+          this.invalidateStream();
+          this._emitEvent("TRANSPORT_DISCONNECTED", {});
         },
         onEnd: () => {
           this._emitEvent("TRANSPORT_ENDED", {});

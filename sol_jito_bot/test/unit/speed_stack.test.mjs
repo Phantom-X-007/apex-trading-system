@@ -300,11 +300,11 @@ function fakeRpc({ slot = 300_000_100n, blockhash = K("blockhash") } = {}) {
   const calls = { getLatestBlockhash: 0, getRecentPrioritizationFees: 0, getMultipleAccounts: 0, fetchChainHead: 0 };
   return {
     calls,
-    state: { slot, blockhash },
+    state: { slot, blockhash, blockHeight: 289_500_044n },
     async getLatestBlockhash(commitment) {
       calls.getLatestBlockhash++;
       assert.equal(commitment, "processed");
-      return { blockhash: this.state.blockhash, lastValidBlockHeight: 289_500_194n, contextSlot: this.state.slot };
+      return { blockhash: this.state.blockhash, lastValidBlockHeight: 289_500_194n, contextSlot: this.state.slot, blockHeight: this.state.blockHeight };
     },
     async getRecentPrioritizationFees() {
       calls.getRecentPrioritizationFees++;
@@ -660,6 +660,7 @@ test("speed-stack shadow bundle: zero hot-path RPC, leader-optimal tip, EV re-ch
   assert.equal(res.jitoEv.passed, true);
   assert.equal(res.jitoEv.netLamports, 2_000_000n - res.leader.optimalTipLamports - BigInt(res.leader.optimalCuPriceMicroLamports * 400_000n + 999_999n) / 1_000_000n - 5_000n);
   assert.equal(res.preSim.ok, true);
+  assert.equal(res.zeroRevertBurnVerified, true);
   assert.equal(res.preSim.rpcCallsMade, 0);
   assert.deepEqual(res.landing.lands.map((l) => l.endpointId), ["JITO_BAM"]);
   assert.equal(res.broadcastsAttempted, 0);
@@ -735,4 +736,35 @@ test("runScanOnce reads its chain head from the warm background cache (zero RTT)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+test("blockhash is refused immediately after its last valid block height", async () => {
+  const nowRef = { now: 1_800_000_000_000 };
+  const { stack, rpc } = await warmStack(nowRef);
+  rpc.state.blockHeight = 289_500_194n;
+  await stack.cache.refreshBlockhash();
+  assert.equal(stack.cache.getBlockhash().ok, true);
+  rpc.state.blockHeight += 1n;
+  await stack.cache.refreshBlockhash();
+  assert.equal(stack.cache.getBlockhash().reason, "BLOCKHASH_EXPIRED");
+});
+
+test("hop quote keys bind amount, freshness and normalized state, and require complete evidence", () => {
+  const stack = createSolJitoSpeedStack({ env: ENV0, rpcClient: fakeRpc() });
+  const dependencies = [{ address: K("pool"), owner: ORCA, dataSha256: sha("pool") }];
+  const pool = { reserveIn: 10_000n, reserveOut: 10_000n, feeNum: 30n, feeDen: 10_000n };
+  const quote = (overrides) => quoteHopWithSpeedStack(stack, { hopId: "pool", kind: "cpmm", pool, amountIn: 1000n, dependencies, ...overrides });
+  for (const dep of [[], [{ address: K("pool"), missing: true }]]) {
+    assert.equal(quote({ dependencies: dep }).cacheHit, false);
+    assert.equal(quote({ dependencies: dep }).cacheHit, false);
+  }
+  assert.equal(quote({}).cacheHit, false);
+  assert.equal(quote({}).cacheHit, true);
+  const changed = quote({ pool: { ...pool, reserveOut: 5_000n } });
+  assert.equal(changed.cacheHit, false);
+  assert.equal(changed.quote.amountOut, 453n);
+  assert.equal(quote({ amountIn: 2000n }).cacheHit, false);
+  assert.equal(quote({ freshnessState: "refreshed" }).cacheHit, false);
+
+  assert.equal(quote({ pool: { ...pool, reserveIn: 0n } }).ok, false);
+  assert.equal(quote({}).ok, true);
 });

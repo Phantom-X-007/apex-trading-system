@@ -2,7 +2,7 @@
  * APEX — Background Blockhash / Priority-Fee / Leader-Schedule Cache (Pure Lane A, `sol_jito_bot/`).
  *
  * Moves every chain-head RTT off the decision path: a background loop refreshes `getLatestBlockhash(processed)` (default
- * every 400 ms = one slot), recent prioritization fees (2 s) and the upcoming leader schedule (30 s), and the hot path reads
+ * every 400 ms by default), recent prioritization fees (2 s) and the upcoming leader schedule (30 s), and the hot path reads
  * them synchronously with zero RTTs. Reads fail closed: a blockhash older than `maxBlockhashAgeMs`, never fetched, or a
  * slot without a known leader is refused with a reason, never guessed.
  *
@@ -167,6 +167,7 @@ export function createBlockhashLeaderCache({
 
   const state = {
     blockhash: null, // { blockhash, lastValidBlockHeight, contextSlot, fetchedAtMs }
+    currentBlockHeight: null,
     fees: null, // { samples, p50, p75, fetchedAtMs }
     leaders: new Map(), // slot (BigInt) -> leader identity
     leaderEpoch: null,
@@ -221,6 +222,11 @@ export function createBlockhashLeaderCache({
     return coalesce("blockhash", async () => {
       enforceDisarmedMode(env);
       const latest = await rpc.getLatestBlockhash(commitment);
+      const rawHeight = latest?.blockHeight ?? (typeof rpc.getBlockHeight === "function" ? await rpc.getBlockHeight(commitment) : null);
+      if (rawHeight !== null) {
+        const height = toStrictBigInt(rawHeight, "currentBlockHeight", { min: 0n });
+        if (state.currentBlockHeight === null || height > state.currentBlockHeight) state.currentBlockHeight = height;
+      }
       if (!latest || typeof latest.blockhash !== "string" || !latest.blockhash) throw new Error("Malformed latest blockhash");
       const lastValidBlockHeight = toStrictBigInt(latest.lastValidBlockHeight, "lastValidBlockHeight", { min: 0n });
       const contextSlot = latest.contextSlot == null ? null : toStrictBigInt(latest.contextSlot, "contextSlot", { min: 0n });
@@ -349,7 +355,11 @@ export function createBlockhashLeaderCache({
         stats.hotPathRefusals += 1;
         return { ok: false, reason: ageMs < 0 ? "BLOCKHASH_CLOCK_SKEW" : "BLOCKHASH_STALE", ageMs };
       }
-      return { ok: true, reason: "OK", ageMs, ...bh };
+      if (state.currentBlockHeight === null || state.currentBlockHeight > bh.lastValidBlockHeight) {
+        stats.hotPathRefusals += 1;
+        return { ok: false, reason: state.currentBlockHeight === null ? "BLOCK_HEIGHT_UNAVAILABLE" : "BLOCKHASH_EXPIRED", ageMs };
+      }
+      return { ok: true, reason: "OK", ageMs, ...bh, currentBlockHeight: state.currentBlockHeight };
     },
     /** Zero-RTT synchronous leader lookup for `slot` (fails closed when unknown). */
     getLeader(slot) {
@@ -386,6 +396,7 @@ export function createBlockhashLeaderCache({
       return {
         slot: bh.contextSlot ?? state.lastKnownSlot ?? 0n,
         blockhash: bh.blockhash,
+        blockHeight: bh.currentBlockHeight,
         lastValidBlockHeight: bh.lastValidBlockHeight,
         recentFeeSamples: fees ? fees.samples : 0,
         p50MicroLamportsPerCu: fees ? fees.p50 : 0n,
@@ -404,7 +415,7 @@ export function createBlockhashLeaderCache({
         refreshMs: { blockhash: blockhashRefreshMs, fees: feeRefreshMs, leaders: leaderRefreshMs },
         maxBlockhashAgeMs,
         blockhash: bh
-          ? { contextSlot: bh.contextSlot?.toString() ?? null, ageMs: nowMs - bh.fetchedAtMs, fresh: nowMs - bh.fetchedAtMs <= maxBlockhashAgeMs }
+          ? { contextSlot: bh.contextSlot?.toString() ?? null, ageMs: nowMs - bh.fetchedAtMs, fresh: nowMs >= bh.fetchedAtMs && nowMs - bh.fetchedAtMs <= maxBlockhashAgeMs && state.currentBlockHeight !== null && state.currentBlockHeight <= bh.lastValidBlockHeight }
           : null,
         fees: state.fees ? { samples: state.fees.samples, p50: state.fees.p50.toString(), p75: state.fees.p75.toString() } : null,
         leaders: {

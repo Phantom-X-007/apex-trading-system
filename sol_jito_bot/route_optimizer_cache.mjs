@@ -267,18 +267,20 @@ export function canonicalDependencyContentDigest(dependencies) {
   return sha256Hex(JSON.stringify(["apex.dep_content.v1", canonicalDependencyVersion(dependencies)]));
 }
 
-function deriveHopQuoteIdentity({ hopId, direction, amountIn, dependencies, freshnessState }) {
+function deriveHopQuoteIdentity({ hopId, direction, amountIn, dependencies, freshnessState, poolState = null }) {
   assertNonEmptyString(hopId, "hopId", 256);
   assertNonEmptyString(direction, "direction", 32);
   assertNonEmptyString(freshnessState, "freshnessState", 64);
+  direction = direction.trim().toLowerCase();
+  assertNonEmptyString(direction, "normalized direction", 32);
   const amount = toStrictBigInt(amountIn, "amountIn", { min: 1n });
   const deps = canonicalDependencyVersion(dependencies);
   const amountText = amount.toString();
   const key = sha256Base64Url(
-    JSON.stringify(["apex.exact_hop_quote.v1", hopId, direction, amountText, deps, freshnessState]),
+    JSON.stringify(["apex.exact_hop_quote.v2", hopId, direction, amountText, deps, freshnessState, poolState]),
   );
   const lane = JSON.stringify([hopId, direction, amountText]);
-  return { key, lane };
+  return { key, lane, cacheable: deps.length > 0 && deps.every((row) => !row[3]) };
 }
 
 /** Compact 43-char base64url SHA-256 cache key for one exact hop quote. */
@@ -324,8 +326,8 @@ export class ExactHopQuoteCache {
 
   /** @returns {{ hit: boolean, value: unknown, key: string }} */
   get(descriptor) {
-    const { key } = deriveHopQuoteIdentity(descriptor);
-    const entry = this.#lru.get(key);
+    const { key, cacheable } = deriveHopQuoteIdentity(descriptor);
+    const entry = cacheable ? this.#lru.get(key) : undefined;
     if (!entry) {
       this.#misses += 1;
       return { hit: false, value: undefined, key };
@@ -340,7 +342,8 @@ export class ExactHopQuoteCache {
     if (value === undefined) {
       throw new TypeError("ExactHopQuoteCache cannot store `undefined` (use null for 'no quote')");
     }
-    const { key, lane } = deriveHopQuoteIdentity(descriptor);
+    const { key, lane, cacheable } = deriveHopQuoteIdentity(descriptor);
+    if (!cacheable) return key;
     const previousKey = this.#latestKeyByLane.get(lane);
     if (previousKey !== undefined && previousKey !== key && this.#lru.delete(previousKey)) {
       this.#supersededPurged += 1;

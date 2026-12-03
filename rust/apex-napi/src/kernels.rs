@@ -115,6 +115,10 @@ pub fn solana_amm_contract(env: &Env, _info: CbInfo) -> NapiResult<JsVal> {
     env.create_string(&solana_amm::contract())
 }
 
+pub fn solana_dlmm_fee_power_max(env: &Env, _info: CbInfo) -> NapiResult<JsVal> {
+    env.create_bigint_u32(u32::from(solana_amm::DLMM_MAX_BASE_FEE_POWER))
+}
+
 pub fn multichain_amm_contract(env: &Env, _info: CbInfo) -> NapiResult<JsVal> {
     env.create_string(&multichain_amm::contract())
 }
@@ -330,6 +334,9 @@ fn parse_dlmm_pool(env: &Env, val: JsVal) -> NapiResult<DlmmPool> {
         clock_unix_ts: req_i64(env, obj, c"clock_unix_ts", "clock_unix_ts")?,
         params: DlmmFeeParams {
             base_factor: req_u16(env, obj, c"base_factor", "base_factor")?,
+            base_fee_power_factor: u8::try_from(opt_u16(
+                env, obj, c"base_fee_power_factor", "base_fee_power_factor", 0,
+            )?).map_err(|_| NapiErr::range_err("base_fee_power_factor is out of range"))?,
             filter_period: req_u16(env, obj, c"filter_period", "filter_period")?,
             decay_period: req_u16(env, obj, c"decay_period", "decay_period")?,
             reduction_factor: req_u16(env, obj, c"reduction_factor", "reduction_factor")?,

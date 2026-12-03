@@ -245,7 +245,7 @@ class OrchestratorConfig:
     max_rolling_revert_gas_usd: object = Decimal("5.00")
     max_rolling_loss_usd: object = Decimal("10.00")
     warn_utilization_ratio: object = Decimal("0.75")
-    min_gas_floor_hype: object = Decimal("0.20")
+    min_gas_floor_hype: object = Decimal("0.50")
     max_daily_gas_hype: object = Decimal("0.50")
     daily_priority_budget_usd: object = Decimal("250.00")
     max_priority_spend_per_tx_usd: object = Decimal("250.00")

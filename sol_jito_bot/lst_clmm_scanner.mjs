@@ -398,12 +398,15 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     if (!kaminoFlash.ok) {
       return reject(kaminoFlash.reason, kaminoFlash.detail, { slotLag: worstSlotLag });
     }
+    if (!kaminoFlash.withinFeeCeiling) return reject("KAMINO_FLASH_FEE_EXCEEDS_1BP_CEILING", "Reserve fee exceeds one basis point");
     flashFeeLamports = kaminoFlash.totalFee;
   } else {
     flashFeeLamports = mulDivUp(borrowSolLamports, flashFeeBp, BPS);
   }
   const flashRepayTotalLamports = borrowSolLamports + flashFeeLamports;
-  const grossProfitLamports = returnedSolLamports - flashRepayTotalLamports;
+  const surplusBeforeFlashLamports = returnedSolLamports - borrowSolLamports;
+  const surplusAfterFlashLamports = surplusBeforeFlashLamports - flashFeeLamports;
+  const grossProfitLamports = surplusAfterFlashLamports;
 
   if (grossProfitLamports <= 0n) {
     return reject(
@@ -457,7 +460,7 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     txVersion: "v0",
     usesAddressLookupTable: true,
     computeUnits,
-    zeroRevertBurnVerified: true,
+    zeroRevertBurnVerified: false,
     revertTipBurnLamports: 0n,
     instructions: [
       { step: 1, program: "ComputeBudget111111111111111111111111111111", op: "setComputeUnitLimit", computeUnits },
@@ -496,6 +499,8 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     lstIntermediateRaw,
     returnedSolLamports,
     flashFeeLamports,
+    surplusBeforeFlashLamports,
+    surplusAfterFlashLamports,
     flashFeeSource: kaminoFlash ? kaminoFlash.source : "PROVIDER_BP_PARAM",
     kaminoFlash,
     grossProfitLamports,
