@@ -185,6 +185,105 @@ export function evaluateOracleRebaseWithLatencyGate(params = {}) {
 }
 
 /**
+ * Wave 58: build the Pyth/Chainlink freshness, Pendle spread and revm gate inputs for one plan.
+ *   - `sample === true`: deterministic offline fixtures, explicitly labelled `SAMPLE_FIXTURE`.
+ *   - live: only evidence carried by the plan (`plan.oracleEvidence = { pyth, chainlink }`,
+ *     `plan.pendleEvidence`, `plan.simulation`); anything missing stays `null` and the gate fails closed.
+ */
+export function latencyGateInputsForPlan(plan, { sample = false, evalNowMs, cycle = 1, isPendle = false, livePendleState = null } = {}) {
+  if (sample) {
+    const gasUsed = 300_000n;
+    const gasPriceWei = 10n * NEXTGEN_GWEI;
+    const gasCostWei = gasUsed * gasPriceWei;
+    return {
+      evidenceSource: "SAMPLE_FIXTURE",
+      oracle: {
+        pyth: { price: 320_000_000_000n, conf: 200_000_000n, expo: -8, publishTimeMs: evalNowMs - 250 },
+        chainlink: { answer: 320_050_000_000n, decimals: 8, roundId: 100n, answeredInRound: 100n, updatedAtMs: evalNowMs - 5_000 },
+        nowMs: evalNowMs,
+      },
+      pendle: isPendle
+        ? {
+            marketId: plan.opportunityId ?? "pendle-sample",
+            asset: String(plan.marketSymbol || "SY").slice(0, 24),
+            ptImpliedFixedApyBp: 1_150n,
+            underlyingFloatingApyBp: 900n,
+            daysToMaturity: 90n,
+            liquidityUsdMicro: 5_000_000_000_000n,
+            pendleLiveState: livePendleState,
+          }
+        : null,
+      revm: {
+        chain: String(plan.chain || "ethereum").toLowerCase(),
+        simEngine: "local_revm",
+        simReverted: false,
+        simulatedGasUsed: gasUsed,
+        gasSafetyCeiling: 600_000n,
+        gasPriceWei,
+        builderTipWei: 1_000_000_000_000_000n,
+        flashFeeWei: 0n,
+        grossProfitWei: gasCostWei + 5_000_000_000_000_000n,
+        safetyMarginWei: 500_000_000_000_000n,
+        simStateBlock: 22_000_800 + cycle,
+        headBlock: 22_000_800 + cycle,
+        simTsMs: evalNowMs,
+        nowMs: evalNowMs,
+      },
+    };
+  }
+  const ev = plan?.oracleEvidence;
+  const oracle = ev && typeof ev === "object" && ev.pyth && ev.chainlink ? { pyth: ev.pyth, chainlink: ev.chainlink, nowMs: evalNowMs } : null;
+  const pe = plan?.pendleEvidence;
+  const pendle =
+    isPendle && pe && typeof pe === "object" &&
+    ["ptImpliedFixedApyBp", "underlyingFloatingApyBp", "daysToMaturity", "liquidityUsdMicro"].every((k) => typeof pe[k] === "bigint")
+      ? {
+          marketId: plan.opportunityId ?? "pendle",
+          asset: String(plan.marketSymbol || "SY").slice(0, 24),
+          ptImpliedFixedApyBp: pe.ptImpliedFixedApyBp,
+          underlyingFloatingApyBp: pe.underlyingFloatingApyBp,
+          daysToMaturity: pe.daysToMaturity,
+          liquidityUsdMicro: pe.liquidityUsdMicro,
+          pendleLiveState: livePendleState,
+        }
+      : null;
+  const sim = plan?.simulation;
+  const revm =
+    sim && typeof sim === "object" && typeof sim.simReverted === "boolean" && typeof sim.gasUsed === "bigint" && sim.gasUsed > 0n &&
+    Number.isSafeInteger(Number(sim.blockNumber)) && Number(sim.blockNumber) > 0 &&
+    typeof sim.gasPriceWei === "bigint" && typeof sim.grossProfitWei === "bigint"
+      ? {
+          chain: String(plan.chain || "ethereum").toLowerCase(),
+          simEngine: sim.simEngine || "local_revm",
+          simReverted: sim.simReverted,
+          simulatedGasUsed: sim.gasUsed,
+          gasSafetyCeiling: sim.gasSafetyCeiling ?? sim.gasUsed * 2n,
+          gasPriceWei: sim.gasPriceWei,
+          builderTipWei: sim.builderTipWei ?? 0n,
+          flashFeeWei: sim.flashFeeWei ?? 0n,
+          grossProfitWei: sim.grossProfitWei,
+          safetyMarginWei: sim.safetyMarginWei ?? 0n,
+          simStateBlock: Number(sim.blockNumber),
+          headBlock: Number(sim.headBlock ?? sim.blockNumber),
+          simTsMs: Number(sim.simTsMs ?? evalNowMs),
+          nowMs: evalNowMs,
+        }
+      : null;
+  // A Pendle plan without its own spread evidence must not slip through the (optional) Pendle sub-gate.
+  const missingEvidence = [];
+  if (!oracle) missingEvidence.push("ORACLE_EVIDENCE_MISSING");
+  if (isPendle && pendle === null) missingEvidence.push("PENDLE_EVIDENCE_MISSING");
+  if (!revm) missingEvidence.push("NO_SIMULATION_EVIDENCE");
+  return {
+    evidenceSource: oracle || pendle || revm ? "PLAN_EVIDENCE" : "NONE",
+    oracle,
+    pendle,
+    revm,
+    missingEvidence,
+  };
+}
+
+/**
  * Wave 49 S2-A: Runner-wired `fleet_kernels/1` (`mc_erc4626_pendle_quote`) evaluator
  * with fail-closed Rust N-API auto-load and bit-exact BigInt twin fallback.
  */
@@ -294,54 +393,22 @@ export async function runCycle(ctx) {
 
   for (const scan of [oracleLag, rebaseArb, pendleArb]) {
     for (const plan of scan.plans) {
-      const gasUsed = 300_000n;
-      const gasPriceWei = 10n * NEXTGEN_GWEI;
-      const gasCostWei = gasUsed * gasPriceWei;
-      const safetyMarginWei = 500_000_000_000_000n;
       const isPendle = scan.scanner === "pendle_arb";
-      const gated = evaluateOracleRebaseWithLatencyGate({
-        oracle: {
-          pyth: { price: 320_000_000_000n, conf: 200_000_000n, expo: -8, publishTimeMs: evalNowMs - 250 },
-          chainlink: { answer: 320_050_000_000n, decimals: 8, roundId: 100n, answeredInRound: 100n, updatedAtMs: evalNowMs - 5_000 },
-          nowMs: evalNowMs,
-        },
-        pendle: isPendle
-          ? {
-              marketId: plan.opportunityId ?? "pendle-sample",
-              asset: String(plan.marketSymbol || "SY").slice(0, 24),
-              ptImpliedFixedApyBp: 1_150n,
-              underlyingFloatingApyBp: 900n,
-              daysToMaturity: 90n,
-              liquidityUsdMicro: 5_000_000_000_000n,
-              pendleLiveState: livePendleState,
-            }
-          : null,
-        revm: {
-          chain: String(plan.chain || "ethereum").toLowerCase(),
-          simEngine: "local_revm",
-          simReverted: false,
-          simulatedGasUsed: gasUsed,
-          gasSafetyCeiling: 600_000n,
-          gasPriceWei,
-          builderTipWei: 1_000_000_000_000_000n,
-          flashFeeWei: 0n,
-          grossProfitWei: gasCostWei + 5_000_000_000_000_000n,
-          safetyMarginWei,
-          simStateBlock: 22_000_800 + cycle,
-          headBlock: 22_000_800 + cycle,
-          simTsMs: evalNowMs,
-          nowMs: evalNowMs,
-        },
-        env: { ORACLE_REBASE_LIVE_ARMED: "0" },
-      });
+      // Wave 58: live scans never receive the $3,200 Pyth / $3,200.5 Chainlink / fixed Pendle APY / fabricated sim
+      // fixtures; only `--sample` mode uses them (labelled SAMPLE_FIXTURE). Live gate inputs come from the plan's
+      // own evidence, and missing evidence fails the gate closed.
+      const gateInputs = latencyGateInputsForPlan(plan, { sample, evalNowMs, cycle, isPendle, livePendleState });
+      const { missingEvidence = [], evidenceSource, ...gateArgs } = gateInputs;
+      const gated = evaluateOracleRebaseWithLatencyGate({ ...gateArgs, env: { ORACLE_REBASE_LIVE_ARMED: "0" } });
       latencyEvaluations.push({
         scanner: scan.scanner,
         opportunityId: plan.opportunityId ?? null,
-        accepted: gated.accepted,
+        accepted: gated.accepted && missingEvidence.length === 0,
         oraclePassed: gated.oraclePassed,
         pendleSpreadPassed: gated.pendleSpreadPassed,
         revmGateVerified: gated.revmGateVerified,
-        reasons: gated.reasons,
+        evidenceSource,
+        reasons: [...new Set([...missingEvidence, ...gated.reasons])],
       });
 
       const key = alertKey(plan);
