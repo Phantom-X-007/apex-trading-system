@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /**
- * APEX Wave 21-E (extended Wave 26-C) — production VPS zero-capital multi-bot fleet supervisor (Pure Lane A, `deploy/`).
+ * APEX Wave 21-E (extended Wave 26-C, Wave 59 PR-B1) — production VPS zero-capital multi-bot fleet supervisor (Lane B, `deploy/`).
  *
  * One dependency-free Node ESM process that keeps the 11-bot zero-capital fleet alive on a VPS and gives the owner a
- * single global kill switch. It never signs, never holds a key and never talks to a venue: it only spawns the bots'
- * own entry points, watches them, and writes telemetry.
+ * single global kill switch. It never signs and never talks to a venue: it only spawns the bots' own entry points,
+ * watches them, and writes telemetry. The operator's environment holds the host's bot secrets; each child receives
+ * only its own (SAFETY CONTRACT 4). The opt-in profiles `tokyo-v3` / `tokyo-atom` add the Wave 58 HyperEVM v3 keepers
+ * and the RedStone Atom OEV solver (V3_EXTENDED_FLEET); without them the table is exactly the eleven.
  *
  * Usage (run from the repository root; every mode accepts --root DIR --only id,id --config FILE):
  *   node deploy/fleet_supervisor.mjs --dry-run-plan   print the plan as JSON; spawns and writes nothing (exit 0)
@@ -16,14 +18,21 @@
  * SAFETY CONTRACT
  *   1. Disarmed by default. Every `*_ARMED` key in a child's environment (so every `*_LIVE_ARMED`) is stripped and
  *      re-added as "0". A bot sees "1" only when ALL of: APEX_FLEET_LIVE_ARMED is exactly "1", the bot opted in with
- *      `allowLive: true` in the --config file, and the operator's own environment holds that bot's key as exactly "1".
- *      Siblings stay "0". (The Lane-A bots additionally refuse a non-"0" value themselves.)
+ *      `allowLive: true` in the --config file, and the operator's own environment holds EVERY one of that bot's arming
+ *      keys (`requiredArmedKeys`: its own key for the eleven; two for each v3 bot, e.g. APEX_MEV_V3_LIVE_ARMED and
+ *      APEX_MEV_LIVE_ARMED) as exactly "1"; then all of them are "1", otherwise all "0". Siblings stay "0". (The bots
+ *      additionally refuse a non-"0" value themselves.) The sealed v2.5 mev_bot and mev_bot_v3 never share an instance.
  *   2. Global kill switch: the file <root>/state/paper/GLOBAL_HALT. Probed every tick AND immediately before every
  *      spawn. Presence (or any probe error other than ENOENT: fail closed) means: write each managed bot's HALT file
  *      (never overwriting an existing one), SIGTERM every child, SIGKILL after gracefulStopMs, refuse every restart.
  *      Removing GLOBAL_HALT removes only the HALT files this supervisor wrote (they carry HALT_MARKER) and restarts
  *      the fleet from fresh counters. A HALT written by a bot's breaker or by the owner is never touched.
  *   3. A bot is only ever isolated, never contagious: backoff, quarantine and the deadman act per bot.
+ *   4. Per-bot secret isolation (Wave 59). A secret-named variable (CHILD_SECRET_KEY_RE: keys, keypairs, mnemonics, tokens,
+ *      passwords, API keys, ...) reaches a child only when that bot's `allowedSecretPatterns` admits the name; a value that
+ *      carries a credential (an RPC URL with its key in the userinfo, path or query; a PEM, 32-byte hex, Solana keypair,
+ *      suiprivkey or mnemonic) only under the bot's own namespaces (`ownEnvPatterns`). The read-only scanners
+ *      (pga_gas_optimizer, hypercore_evm_arb) receive no secret at all, and no bot ever receives a Telegram variable.
  *
  * STATE MACHINE (per bot)
  *   PENDING -> RUNNING -> exit -> BACKOFF -> RUNNING ...      backoff = min(max, base * 2^(consecutiveFailures-1))
@@ -33,6 +42,9 @@
  *                                       or future-dated, after heartbeatGraceMs; counted as a crash
  *   RUNNING -> BOT_HALTED               exit code 3 with the bot's HALT file present, or a HALT file at spawn time;
  *                                       resumes only when the HALT file is deleted
+ *   RUNNING -> IDLE_DISARMED            exit code 0 of a bot marked `idleExitWhenDisarmed` (mev_bot_atom: disarmed, it
+ *                                       writes its status and exits) while it is not armed: idle, never a crash; an armed
+ *                                       exit 0 is a crash like any other
  *   any live state -> GLOBAL_HALTED     GLOBAL_HALT; QUARANTINED / BOT_HALTED / DISABLED / NOT_DEPLOYED are kept
  *   NOT_DEPLOYED / DISABLED             entry file missing / owner disabled: never spawned, never a crash
  *   Run lasting >= stableRunMs resets the backoff exponent (not the rolling crash window).
@@ -353,7 +365,12 @@ class JsonlLog {
 // meme_jito_bot has NO deadman (`statusFile: null`) on purpose: its runner only rewrites keeper_status.json when the
 // status content changes (it carries no wall-clock stamp), so on an idle feed the file's mtime legitimately stays old and
 // the mtime-based deadman would kill and eventually quarantine a healthy bot. It is still stopped by GLOBAL_HALT and by
-// its own HALT file, and it refuses any non-"0" MEME_JITO_LIVE_ARMED itself (exit 2).
+// its own HALT file, and it refuses any non-"0" MEME_JITO_LIVE_ARMED itself (exit 2). Its gas watchdog reads the same
+// file through `gasStatusFile` (Wave 59): armed, the live executor writes `gas_balance_base_units` (exact lamports) and
+// `gasObservedAtMs` there, so the SOL 0.5 floor is enforced without an mtime deadman; disarmed, it carries no reading.
+//
+// V3_EXTENDED_FLEET (Wave 59) holds the opt-in Wave 58 HyperEVM v3 bots. They join the table only when the profile
+// (`tokyo-v3`, `tokyo-atom`) or --only names one of them, so `all` and every older profile stay exactly the eleven.
 // ------------------------------------------------------------------------------------------------------------------
 export const GAS_FLOOR_SPECS = Object.freeze({
   HYPE: Object.freeze({ asset: "HYPE", decimals: 18, minBalance: "0.5", minBaseUnits: 500_000_000_000_000_000n }),
@@ -400,6 +417,22 @@ export const VPS_PROFILES = Object.freeze({
     "hypercore_evm_arb",
     "meme_jito_bot",
   ]),
+  // Opt-in (Wave 59): the Tokyo set with the sealed v2.5 mev_bot swapped for the three V3_EXTENDED_FLEET bots ...
+  "tokyo-v3": Object.freeze([
+    "mev_bot_v3",
+    "mev_bot_felix_v3",
+    "mev_bot_atom",
+    "sui_mev_bot",
+    "keepers_evm",
+    "evm_hidden_edges_bot",
+    "univ4_fluid_bot",
+    "oracle_rebase_bot",
+    "pga_gas_optimizer",
+    "stablecoin_depeg_bot",
+    "hypercore_evm_arb",
+  ]),
+  // ... and the RedStone Atom OEV solver alone (its own solver key; it shares no key or arming flag with the v2.5 mev_bot).
+  "tokyo-atom": Object.freeze(["mev_bot_atom"]),
 });
 
 /** Parse a non-negative decimal balance string/bigint/integer into exact BigInt base units. Fail-closed -> null. */
@@ -557,7 +590,144 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
   };
 }
 
+// ------------------------------------------------------------------------------------------------------------------
+// Per-bot child-environment secret isolation (Wave 59, SAFETY CONTRACT 4). A host's operator environment (the external
+// mev-fleet.env, deploy/.env, a systemd EnvironmentFile) holds the secrets of every bot that host runs; until Wave 59 each
+// child received all of them. Now, per variable, in this order:
+//   1. a Telegram variable (the kill-switch bot's token and chat id) reaches no bot, whatever its policy says;
+//   2. a secret-NAMED variable (CHILD_SECRET_KEY_RE) reaches a bot only when its `allowedSecretPatterns` admits the name;
+//   3. a variable whose VALUE carries a credential (isSecretEnvValue: an RPC / WS URL with its key in the userinfo, the
+//      path or the query; a PEM, 32-byte hex, Solana keypair array, suiprivkey or mnemonic) reaches a bot only under an
+//      admitted secret name or its own namespaces (`ownEnvPatterns`), so one bot's private RPC key never reaches a sibling;
+//   4. everything else (PATH, NODE_ENV, tunables, public endpoints, addresses) passes unchanged.
+// The patterns are the names each bot's own code reads: keepers_evm/evm_live_signer.mjs keySourceCandidates() and
+// relayAuthKeyCandidates() (<PREFIX>_PRIVATE_KEY[_FILE], <PREFIX>_RELAY_AUTH_KEY[_FILE], APEX_EVM_OPERATOR_PRIVATE_KEY[_FILE],
+// APEX_EVM_RELAY_AUTH_KEY[_FILE]) for the five EVM relay bots; APEX_SOL_PRIVATE_KEY / APEX_SOL_KEYPAIR_FILE and the Jito
+// auth UUID / swap API key for the two Solana bots; APEX_SUI_PRIVATE_KEY[_FILE] for Sui; APEX_OPERATOR_KEY /
+// APEX_SEARCHER_KEY / APEX_DEPLOYER_KEY for the v2.5 and v3 HyperEVM keepers; APEX_FELIX_KEEPER_KEY (Felix v3's own
+// gas-only hot wallet) and APEX_ATOM_SOLVER_KEY / APEX_ATOM_API_KEY (Atom). Every production spec carries a policy
+// (asserted at load); a programmatic table without one (tests, the soak harness, whose env is already stripped) keeps the
+// old passthrough minus Telegram. File-based secrets (a *_KEY_FILE target, mev_bot/.env) are guarded by their file mode.
+// ------------------------------------------------------------------------------------------------------------------
+export const CHILD_SECRET_KEY_RE = new RegExp(
+  [
+    "PRIVATE_?KEY", "PRIV_?KEY", "KEY_?PAIR", "KEY_?STORE", "SECRET", "MNEMONIC", "SEED_?PHRASE", "(?:^|_)SEEDS?(?:_|$)",
+    "PASS_?PHRASE", "PASSWORD", "PASSWD", "API_?KEY", "ACCESS_?KEY", "AUTH_?KEY", "AUTH_?UUID", "(?:^|_)AUTH$", "AUTHORIZATION",
+    "(?:AUTH|ACCESS|API|BOT|REFRESH|SESSION)_?TOKEN", "BEARER", "FLASHBOTS_SIGNER", "TELEGRAM", "CREDENTIAL", "SIGN(?:ER|ING)_?KEY",
+    "(?:^|_)JWT(?:_|$)", "COOKIE", "(?:^|_)(?:OPERATOR|DEPLOYER|SEARCHER|KEEPER|SOLVER|HOT|WALLET|OWNER|RELAY|BUILDER|ADMIN|MASTER)_KEYS?(?:_|$)",
+    "(?:^|_)KEYS?(?:_FILE|_PATH)?$", "(?:^|_)TOKEN$",
+  ].join("|"),
+  "i",
+);
+export const CHILD_TELEGRAM_KEY_RE = /TELEGRAM/i;
+
+const PEM_PRIVATE_KEY_VALUE_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const HEX32_SECRET_VALUE_RE = /^(?:0x)?[0-9a-fA-F]{64}$/;
+const KEYPAIR_ARRAY_VALUE_RE = /^\[\s*(?:\d{1,3}\s*,\s*){31,63}\d{1,3}\s*\]$/;
+const SUI_PRIVKEY_VALUE_RE = /suiprivkey1[0-9a-z]{20,}/i;
+const MNEMONIC_VALUE_RE = /^(?:[a-z]{3,10}\s+){11,23}[a-z]{3,10}$/;
+const URL_SCAN_RE = new RegExp(URL_TOKEN.source, "gi");
+const CREDENTIAL_QUERY_KEY_RE = /key|token|secret|auth|sig|pass|pwd|cred|session|jwt/i;
+const OPAQUE_PATH_TOKEN_RE = /^[A-Za-z0-9_-]{24,}$/;
+const OPAQUE_PATH_TOKEN_WITH_DIGIT_RE = /^(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}$/;
+
+/** True when an env variable NAME is secret-shaped (a key, keypair, mnemonic, token, password, API key, Telegram, ...). */
+export function isSecretEnvName(name) {
+  return CHILD_SECRET_KEY_RE.test(String(name ?? ""));
+}
+
+function urlCarriesCredential(piece) {
+  let u;
+  try {
+    u = new URL(piece);
+  } catch {
+    return true; // an endpoint that does not even parse is scoped like a credentialed one (fail closed)
+  }
+  if (u.username || u.password) return true;
+  for (const key of u.searchParams.keys()) if (CREDENTIAL_QUERY_KEY_RE.test(key)) return true;
+  return u.pathname.split("/").some((seg) => OPAQUE_PATH_TOKEN_RE.test(seg) || OPAQUE_PATH_TOKEN_WITH_DIGIT_RE.test(seg));
+}
+
+/**
+ * True when an env VALUE carries a credential: a URL with userinfo, a key-like query parameter (api-key, token, ...) or an
+ * opaque path token (Alchemy /v2/<key>, Infura /v3/<id>, QuickNode /<token>/, Triton /<uuid>), or a PEM private key,
+ * a bare 32-byte hex secret, a 64-byte Solana keypair array, a suiprivkey, or a 12-24 word mnemonic. Never throws.
+ */
+export function isSecretEnvValue(value) {
+  const s = String(value ?? "").trim();
+  if (!s) return false;
+  if (PEM_PRIVATE_KEY_VALUE_RE.test(s) || HEX32_SECRET_VALUE_RE.test(s) || KEYPAIR_ARRAY_VALUE_RE.test(s)) return true;
+  if (SUI_PRIVKEY_VALUE_RE.test(s) || MNEMONIC_VALUE_RE.test(s)) return true;
+  if (!s.includes("://")) return false;
+  for (const m of s.matchAll(URL_SCAN_RE)) {
+    for (const piece of m[0].split(",")) if (piece.includes("://") && urlCarriesCredential(piece)) return true;
+  }
+  return false;
+}
+
+function secretPolicy(allowedSecretPatterns, ownEnvPatterns = allowedSecretPatterns) {
+  return Object.freeze({ allowedSecretPatterns: Object.freeze([...allowedSecretPatterns]), ownEnvPatterns: Object.freeze([...ownEnvPatterns]) });
+}
+
+const HYPEREVM_OPERATOR_KEYS = Object.freeze([/^APEX_(?:OPERATOR|SEARCHER|DEPLOYER)_KEY$/, /^APEX_(?:OPERATOR_)?PRIVATE_KEY/]);
+const EVM_RELAY_SHARED = Object.freeze([/^APEX_EVM_/, /^FLASHBOTS_/]);
+const SOLANA_SHARED = Object.freeze([/^APEX_SOL_/, /^JITO_/, /^HELIUS_/, /^TRITON_/]);
+
+/** Bot id -> { allowedSecretPatterns, ownEnvPatterns }, matched against the upper-cased variable name. */
+export const CHILD_SECRET_POLICIES = Object.freeze({
+  mev_bot: secretPolicy([...HYPEREVM_OPERATOR_KEYS, /^APEX_HYPEREVM_/, /^APEX_MEV_/], [/^APEX_HYPEREVM_/, /^APEX_MEV_/]),
+  mev_bot_v3: secretPolicy([...HYPEREVM_OPERATOR_KEYS, /^APEX_HYPEREVM_/, /^APEX_MEV_/, /^APEX_V3_/], [/^APEX_HYPEREVM_/, /^APEX_MEV_/, /^APEX_V3_/]),
+  mev_bot_felix_v3: secretPolicy([/^APEX_FELIX_/, /^APEX_HYPEREVM_/, /^APEX_V3_/]),
+  mev_bot_atom: secretPolicy([/^APEX_ATOM_/, /^APEX_(?:OPERATOR_)?PRIVATE_KEY/], [/^APEX_ATOM_/, /^APEX_HYPEREVM_/]),
+  sui_mev_bot: secretPolicy([/^APEX_SUI_/, /^SUI_/]),
+  keepers_evm: secretPolicy([/^KEEPER_/, ...EVM_RELAY_SHARED]),
+  evm_hidden_edges_bot: secretPolicy([/^HIDDEN_EDGES_/, /^EULER_/, /^FIREPIT_/, /^MORPHO_/, ...EVM_RELAY_SHARED]),
+  univ4_fluid_bot: secretPolicy([/^UNIV4_/, /^FLUID_/, /^OEV_/, ...EVM_RELAY_SHARED]),
+  oracle_rebase_bot: secretPolicy([/^ORACLE_REBASE_/, /^ORACLE_LAG_/, /^PENDLE_ARB_/, /^REBASE_ARB_/, ...EVM_RELAY_SHARED]),
+  stablecoin_depeg_bot: secretPolicy([/^STABLE_DEPEG_/, ...EVM_RELAY_SHARED]),
+  pga_gas_optimizer: secretPolicy([], [/^PGA_/]),          // read-only fee advisory: no secret, only its own RPC / WS endpoints
+  hypercore_evm_arb: secretPolicy([], [/^HYPERCORE_ARB_/]), // read-only radar: no secret, only its own RPC / WS endpoints
+  sol_jito_bot: secretPolicy([/^SOL_JITO_/, /^SOL_RPC_/, ...SOLANA_SHARED]),
+  meme_jito_bot: secretPolicy([/^MEME_JITO_/, ...SOLANA_SHARED]),
+});
+
+/** The policy for a spec: its own pattern lists, else the production policy of its id, else null (legacy passthrough). */
+export function childSecretPolicy(spec) {
+  if (!spec || typeof spec !== "object") return null;
+  if (Array.isArray(spec.allowedSecretPatterns)) {
+    return { allowedSecretPatterns: spec.allowedSecretPatterns, ownEnvPatterns: Array.isArray(spec.ownEnvPatterns) ? spec.ownEnvPatterns : [] };
+  }
+  return typeof spec.id === "string" && Object.hasOwn(CHILD_SECRET_POLICIES, spec.id) ? CHILD_SECRET_POLICIES[spec.id] : null;
+}
+
+/** Whether a child under `policy` may receive the (non-arming) variable `name` = `value`. */
+export function childEnvAdmits(name, value, policy) {
+  const up = String(name).toUpperCase();
+  if (CHILD_TELEGRAM_KEY_RE.test(up)) return false;
+  if (!policy) return true;
+  const matches = (list) => list.some((re) => re.test(up));
+  if (isSecretEnvName(up)) return matches(policy.allowedSecretPatterns);
+  if (isSecretEnvValue(value)) return matches(policy.allowedSecretPatterns) || matches(policy.ownEnvPatterns);
+  return true;
+}
+
+/** Names only, never values: which sensitive variables of `parentEnv` a child under `spec` receives, and how many it does not. */
+export function childEnvIsolationReport(parentEnv, spec) {
+  const policy = childSecretPolicy(spec);
+  const passed = [];
+  let withheld = 0;
+  for (const [k, v] of Object.entries(parentEnv ?? {})) {
+    if (v === undefined || v === null || ARMED_KEY_RE.test(k)) continue;
+    const sensitive = CHILD_TELEGRAM_KEY_RE.test(k) || isSecretEnvName(k) || isSecretEnvValue(String(v));
+    if (!sensitive) continue;
+    if (childEnvAdmits(k, String(v), policy)) passed.push(k);
+    else withheld++;
+  }
+  return { mode: policy ? "PER_BOT_ALLOWLIST" : "LEGACY_PASSTHROUGH", sensitive_names_passed: passed.sort(), sensitive_names_withheld: withheld };
+}
+
 function botSpec(o) {
+  const policy = Object.hasOwn(CHILD_SECRET_POLICIES, o.id) ? CHILD_SECRET_POLICIES[o.id] : null;
   return Object.freeze({
     onceArgs: Object.freeze(["--once"]),
     statusFile: "keeper_status.json",
@@ -566,6 +736,9 @@ function botSpec(o) {
     ...o,
     stateDir: o.stateDir ?? o.id,
     runArgs: Object.freeze([...(o.runArgs ?? [])]),
+    requiredArmedKeys: Object.freeze([...new Set([o.liveArmedKey, ...(o.requiredArmedKeys ?? [])])]),
+    allowedSecretPatterns: policy ? policy.allowedSecretPatterns : null,
+    ownEnvPatterns: policy ? policy.ownEnvPatterns : null,
   });
 }
 
@@ -580,12 +753,39 @@ export const FLEET = Object.freeze([
   botSpec({ id: "sol_jito_bot", label: "Solana Jito flash-liq and LST scanner", entry: "sol_jito_bot/sol_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "SOL_JITO_LIVE_ARMED", hostProfile: "solana", gasAsset: "SOL" }),
   botSpec({ id: "stablecoin_depeg_bot", label: "Stablecoin depeg, StableSwap-NG and PSM scanner", entry: "stablecoin_depeg_bot/depeg_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "STABLE_DEPEG_LIVE_ARMED", gasAsset: "ETH" }),
   botSpec({ id: "hypercore_evm_arb", label: "HyperEVM <-> HyperCore precompile and cross-pool lag arb radar", entry: "hypercore_evm_arb/hypercore_arb_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "HYPERCORE_ARB_LIVE_ARMED", gasAsset: "HYPE" }),
-  botSpec({ id: "meme_jito_bot", label: "Solana meme-launch Jito shadow bot (shadow only)", entry: "meme_jito_bot/meme_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "MEME_JITO_LIVE_ARMED", hostProfile: "solana", statusFile: null, gasAsset: "SOL" }),
+  botSpec({ id: "meme_jito_bot", label: "Solana meme-launch Jito shadow bot (shadow only)", entry: "meme_jito_bot/meme_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "MEME_JITO_LIVE_ARMED", hostProfile: "solana", statusFile: null, gasStatusFile: "keeper_status.json", gasAsset: "SOL" }),
+]);
+
+/**
+ * The opt-in Wave 58 HyperEVM v3 bots. Each signs only when BOTH of its arming keys are "1" (the bots check the same pair),
+ * keeps its state where its own code puts it (mev_bot/v3: state/paper/mev_bot_v3, shared by the two keepers with one HALT;
+ * state/paper/mev_bot_atom), and reports HYPE gas in its status file. mev_bot_v3 reuses the v2.5 operator key and
+ * APEX_MEV_LIVE_ARMED, so it never shares an instance with the sealed mev_bot (`exclusiveWith`). Disarmed, the Atom
+ * solver writes atom_status.json and exits 0 (`idleExitWhenDisarmed`: IDLE_DISARMED, not a crash loop).
+ */
+function extendedFleetSpec(o) {
+  return botSpec({ hostProfile: "tokyo", gasAsset: "HYPE", ...o, optIn: true });
+}
+
+export const V3_EXTENDED_FLEET = Object.freeze([
+  extendedFleetSpec({ id: "mev_bot_v3", label: "HyperEVM v3 fast keeper (atomic V3 executor; replaces the sealed v2.5 mev_bot)", entry: "mev_bot/v3/v3_fast_keeper.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "APEX_MEV_V3_LIVE_ARMED", requiredArmedKeys: ["APEX_MEV_V3_LIVE_ARMED", "APEX_MEV_LIVE_ARMED"], stateDir: "mev_bot_v3", statusFile: "keeper_status.json", exclusiveWith: ["mev_bot"] }),
+  extendedFleetSpec({ id: "mev_bot_felix_v3", label: "Felix CDP v3 WebSocket liquidation keeper (own gas-only hot wallet)", entry: "mev_bot/v3/v3_felix_ws_keeper.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "APEX_FELIX_LIVE_ARMED", requiredArmedKeys: ["APEX_FELIX_LIVE_ARMED", "APEX_MEV_V3_LIVE_ARMED"], stateDir: "mev_bot_v3", statusFile: "felix_v3_keeper_status.json" }),
+  extendedFleetSpec({ id: "mev_bot_atom", label: "RedStone Atom OEV solver (sealed-bid liquidation auctions)", entry: "mev_bot/v3/atom_oev_solver.mjs", runArgs: [], liveArmedKey: "APEX_ATOM_OEV_LIVE_ARMED", requiredArmedKeys: ["APEX_ATOM_OEV_LIVE_ARMED", "APEX_MEV_V3_LIVE_ARMED"], stateDir: "mev_bot_atom", statusFile: "atom_status.json", idleExitWhenDisarmed: true }),
 ]);
 
 const ARMED_KEY_RE = /(?:^|_)ARMED$/i;
 const EXTRA_ARMED_KEYS = [FLEET_ARM_ENV, "APEX_JITO_LIVE_ARMED", "APEX_FELIX_LIVE_ARMED", "APEX_DEPLOY_ARMED"];
-const ALL_ARMED_KEYS = Object.freeze([...new Set([...FLEET.map((b) => b.liveArmedKey), ...EXTRA_ARMED_KEYS])]);
+const ALL_ARMED_KEYS = Object.freeze([...new Set([...[...FLEET, ...V3_EXTENDED_FLEET].flatMap((b) => b.requiredArmedKeys), ...EXTRA_ARMED_KEYS])]);
+// The bots whose own code fixes their state directory under <root>/state/paper (the supervisor must watch that one).
+const FIXED_STATE_DIR_BOTS = new Set(["mev_bot", ...V3_EXTENDED_FLEET.map((b) => b.id)]);
+
+for (const spec of [...FLEET, ...V3_EXTENDED_FLEET]) {
+  // fail closed at load: a production bot without a secret policy would receive every sibling's keys
+  if (!spec.allowedSecretPatterns || !spec.ownEnvPatterns) throw new Error(`fleet_supervisor: ${spec.id} has no child secret policy`);
+}
+if (new Set([...FLEET, ...V3_EXTENDED_FLEET].map((b) => b.id)).size !== FLEET.length + V3_EXTENDED_FLEET.length) {
+  throw new Error("fleet_supervisor: duplicate bot id across FLEET and V3_EXTENDED_FLEET");
+}
 
 // ------------------------------------------------------------------------------------------------------------------
 // Environment hardening
@@ -599,29 +799,41 @@ export function fleetArmedFromEnv(env = process.env) {
   return { armed, note };
 }
 
+/** Every arming key a bot needs, upper-cased: its own `liveArmedKey` plus any `requiredArmedKeys` (the v3 bots' pairs). */
+function requiredArmedKeysOf(spec) {
+  if (!spec) return [];
+  const keys = [spec.liveArmedKey, ...(Array.isArray(spec.requiredArmedKeys) ? spec.requiredArmedKeys : [])];
+  return [...new Set(keys.filter(Boolean).map((k) => String(k).toUpperCase()))];
+}
+
 /**
  * The environment one child receives. Every `*_ARMED` key from the parent is stripped; every known fleet key (plus any
- * the parent had) is set to "0". The bot's own key becomes "1" only when the fleet flag is armed, the bot opted in
- * (`allowLive === true`) and the parent's value for that key is exactly "1" in every spelling it appears.
+ * the parent had) is set to "0". The bot's arming keys become "1" (all of them, or none) only when the fleet flag is
+ * armed, the bot opted in (`allowLive === true`) and the parent's value for EVERY required key is exactly "1" in every
+ * spelling it appears. Every other variable passes the per-bot secret filter (childEnvAdmits, SAFETY CONTRACT 4).
  */
 export function buildChildEnv(parentEnv, spec, { fleetLiveArmed = false } = {}) {
   const env = {};
   const seen = new Map();
+  const policy = childSecretPolicy(spec);
   for (const [k, v] of Object.entries(parentEnv ?? {})) {
     if (v === undefined || v === null) continue;
     if (ARMED_KEY_RE.test(k)) {
       const up = k.toUpperCase();
       if (!seen.has(up)) seen.set(up, new Set());
       seen.get(up).add(String(v));
-    } else env[k] = String(v);
+    } else if (childEnvAdmits(k, String(v), policy)) env[k] = String(v);
   }
-  const own = spec && spec.liveArmedKey ? String(spec.liveArmedKey).toUpperCase() : null;
+  const required = requiredArmedKeysOf(spec);
   for (const k of ALL_ARMED_KEYS) env[k] = "0";
   for (const k of seen.keys()) env[k] = "0";
-  if (own) env[own] = "0";
-  if (fleetLiveArmed === true && spec && spec.allowLive === true && own) {
-    const values = seen.get(own);
-    if (values && values.size === 1 && values.has("1")) env[own] = "1";
+  for (const k of required) env[k] = "0";
+  const exactlyOne = (k) => {
+    const values = seen.get(k);
+    return Boolean(values) && values.size === 1 && values.has("1");
+  };
+  if (fleetLiveArmed === true && spec && spec.allowLive === true && required.length > 0 && required.every(exactlyOne)) {
+    for (const k of required) env[k] = "1";
   }
   if (spec) {
     env.APEX_FLEET_SUPERVISED = "1";
@@ -740,7 +952,16 @@ function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
 
   const stateDir = path.join(stateRoot, spec.stateDir ?? spec.id);
   if (!within(stateRoot, stateDir)) throw new ConfigError(`bot ${spec.id}: stateDir escapes the state root`);
-  if (spec.statusFile && /[\\/]/.test(spec.statusFile)) throw new ConfigError(`bot ${spec.id}: statusFile must be a plain file name`);
+  for (const k of ["statusFile", "gasStatusFile"]) {
+    if (spec[k] && /[\\/]/.test(spec[k])) throw new ConfigError(`bot ${spec.id}: ${k} must be a plain file name`);
+  }
+  for (const k of ["allowedSecretPatterns", "ownEnvPatterns"]) {
+    if (spec[k] != null && !(Array.isArray(spec[k]) && spec[k].every((re) => re instanceof RegExp))) {
+      throw new ConfigError(`bot ${spec.id}: ${k} must be an array of RegExp`);
+    }
+  }
+  const policy = childSecretPolicy(spec);
+  const gasStatusFile = spec.gasStatusFile ?? spec.statusFile ?? null;
 
   let command;
   let runArgv;
@@ -764,8 +985,9 @@ function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
     if (!deployed) reason = "ENTRY_NOT_FOUND";
   }
   if (enabled && deployed) {
-    if (spec.id === "mev_bot" && !spec.command && path.relative(path.join(root, "state", "paper", "mev_bot"), stateDir) !== "") {
-      throw new ConfigError("mev_bot requires its fixed keeper state directory");
+    const fixedStateDir = path.join(root, "state", "paper", spec.stateDir ?? spec.id);
+    if (FIXED_STATE_DIR_BOTS.has(spec.id) && !spec.command && path.relative(fixedStateDir, stateDir) !== "") {
+      throw new ConfigError(`${spec.id} requires its fixed keeper state directory`);
     }
     for (const argv of [runArgv, onceArgv]) {
       for (let i = spec.command ? 0 : 1; i < argv.length; i++) {
@@ -795,10 +1017,36 @@ function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
     stateDirEnv: STATE_DIR_ENV[spec.id],
     haltFile: path.join(stateDir, "HALT"),
     statusPath: spec.statusFile ? path.join(stateDir, spec.statusFile) : null,
+    gasStatusPath: gasStatusFile ? path.join(stateDir, gasStatusFile) : null,
     liveArmedKey: spec.liveArmedKey ? String(spec.liveArmedKey).toUpperCase() : null,
+    requiredArmedKeys: Object.freeze(requiredArmedKeysOf(spec)),
     allowLive: ov.allowLive === true,
+    allowedSecretPatterns: policy ? policy.allowedSecretPatterns : null,
+    ownEnvPatterns: policy ? policy.ownEnvPatterns : null,
+    exclusiveWith: Object.freeze([...(Array.isArray(spec.exclusiveWith) ? spec.exclusiveWith : [])].map(String)),
+    idleExitWhenDisarmed: spec.idleExitWhenDisarmed === true,
+    optIn: spec.optIn === true,
     heartbeatStaleMs,
   });
+}
+
+/**
+ * Fail closed when two bots that must never share a supervisor instance are both selected: mev_bot_v3 reuses the sealed
+ * v2.5 mev_bot's operator key and APEX_MEV_LIVE_ARMED, so one host runs one HyperEVM operator keeper, armed or not.
+ */
+export function assertExclusiveBots(bots) {
+  const enabled = new Set((bots ?? []).filter((b) => b && b.enabled).map((b) => b.id));
+  for (const b of bots ?? []) {
+    if (!b || !b.enabled) continue;
+    for (const other of b.exclusiveWith ?? []) {
+      if (enabled.has(other)) {
+        throw new ConfigError(
+          `${b.id} and ${other} cannot run in the same supervisor instance (one HyperEVM operator keeper per host); ` +
+            `use --profile tokyo-v3 (v3) or a v2.5 profile, never both`,
+        );
+      }
+    }
+  }
 }
 
 /**
@@ -806,27 +1054,35 @@ function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
  * `fleet` (a replacement bot table with explicit `command` / `args`) is for programmatic use and tests; the --config
  * file can only set `tunables` and per-bot `enabled` / `allowLive` / `runArgs` / `onceArgs` / `heartbeatStaleMs`,
  * never a command, so a config file cannot make the supervisor run anything but the repository's own entry points.
+ * The table is FLEET (the eleven) unless the profile or `only` names a V3_EXTENDED_FLEET bot: then FLEET plus those three,
+ * every one not selected DISABLED. Selecting both mev_bot and mev_bot_v3 is refused (assertExclusiveBots).
  */
 export function resolveConfig(input = {}) {
   const root = path.resolve(input.root ?? DEFAULT_ROOT);
   const stateRoot = path.resolve(input.stateRoot ?? path.join(root, "state", "paper"));
   const tunables = resolveTunables(input.tunables);
-  const table = input.fleet ?? FLEET;
-  const ids = new Set(table.map((b) => b.id));
-  if (ids.size !== table.length) throw new ConfigError("duplicate bot id in fleet table");
-  const overrides = input.bots ?? {};
-  for (const id of Object.keys(overrides)) if (!ids.has(id)) throw new ConfigError(`config names an unknown bot: ${scrubSecrets(id)}`);
   let profile = null;
-  let profileOnly = null;
   if (input.profile) {
     const key = String(input.profile).trim().toLowerCase();
     if (!Object.hasOwn(VPS_PROFILES, key)) {
       throw new ConfigError(`unknown profile: ${scrubSecrets(key)} (expected one of: ${Object.keys(VPS_PROFILES).join(", ")})`);
     }
     profile = key;
-    profileOnly = new Set(VPS_PROFILES[key].filter((id) => ids.has(id)));
   }
-  const explicitOnly = input.only ? new Set(input.only) : null;
+  const onlyList = input.only ? [...input.only] : null;
+  const optInIds = new Set(V3_EXTENDED_FLEET.map((b) => b.id));
+  const optIn = !input.fleet && [...(profile ? VPS_PROFILES[profile] : []), ...(onlyList ?? [])].some((id) => optInIds.has(id));
+  const table = input.fleet ?? (optIn ? [...FLEET, ...V3_EXTENDED_FLEET] : FLEET);
+  const ids = new Set(table.map((b) => b.id));
+  if (ids.size !== table.length) throw new ConfigError("duplicate bot id in fleet table");
+  const overrides = input.bots ?? {};
+  for (const id of Object.keys(overrides)) {
+    if (ids.has(id)) continue;
+    if (optInIds.has(id)) throw new ConfigError(`config names ${id}, an opt-in v3 bot: select it with --profile tokyo-v3 / tokyo-atom or --only`);
+    throw new ConfigError(`config names an unknown bot: ${scrubSecrets(id)}`);
+  }
+  const profileOnly = profile ? new Set(VPS_PROFILES[profile].filter((id) => ids.has(id))) : null;
+  const explicitOnly = onlyList ? new Set(onlyList) : null;
   if (explicitOnly) for (const id of explicitOnly) if (!ids.has(id)) throw new ConfigError(`--only names an unknown bot: ${scrubSecrets(String(id))}`);
   let only = explicitOnly;
   if (profileOnly && explicitOnly) only = new Set([...explicitOnly].filter((id) => profileOnly.has(id)));
@@ -835,6 +1091,7 @@ export function resolveConfig(input = {}) {
   if (profileOnly && explicitOnly && !bots.some((bot) => bot.enabled && bot.deployed)) {
     throw new ConfigError("--profile and --only select no enabled, deployed bots");
   }
+  assertExclusiveBots(bots);
   const paths = {
     status: path.join(stateRoot, "fleet_supervisor_status.json"),
     events: path.join(stateRoot, "fleet_supervisor_events.jsonl"),
@@ -1008,6 +1265,7 @@ export class FleetSupervisor {
     gasFloorHaltOnBreach = false,
     metricsFile = null,
   } = {}) {
+    assertExclusiveBots(cfg.bots); // resolveConfig refuses the pair already; a hand-built cfg must not slip past it
     this.cfg = cfg;
     this.t = cfg.tunables;
     this.paths = cfg.paths;
@@ -1130,9 +1388,11 @@ export class FleetSupervisor {
         last_exit: b.lastExit,
         heartbeat: b.heartbeat,
         live_armed_key: b.spec.liveArmedKey,
+        live_armed_keys_required: b.spec.requiredArmedKeys ?? [b.spec.liveArmedKey],
         live_armed_effective: b.liveEffective,
         halt_file: this.rel(b.spec.haltFile),
         status_file: b.spec.statusPath ? this.rel(b.spec.statusPath) : null,
+        gas_status_file: b.spec.gasStatusPath ? this.rel(b.spec.gasStatusPath) : null,
         output_tail: b.tail.slice(-3),
       };
     }
@@ -1281,7 +1541,7 @@ export class FleetSupervisor {
         const saved = Number(readHead(this.quarantineMarker(b), 64).trim());
         b.quarantinedSinceMs = Number.isSafeInteger(saved) && saved > 0 ? saved : this.startedMs;
       }
-      if (b.liveEffective === "1") this.emit("LIVE_ARMED_PASSTHROUGH", { bot: b.spec.id, key: b.spec.liveArmedKey });
+      if (b.liveEffective === "1") this.emit("LIVE_ARMED_PASSTHROUGH", { bot: b.spec.id, key: b.spec.liveArmedKey, keys: b.spec.requiredArmedKeys ?? [b.spec.liveArmedKey] });
     }
     if (!this.checkGlobalHalt().present) this.releaseOwnHaltMarkers();
     this.tick();
@@ -1526,7 +1786,11 @@ export class FleetSupervisor {
     }
   }
 
-  /** Read optional per-bot gas balance telemetry (bot status file, shared gas_balances.json, or injected map). */
+  /**
+   * Read optional per-bot gas balance telemetry (injected map, the bot's gas status file, or shared gas_balances.json).
+   * The gas status file is `gasStatusFile` when the spec names one (meme_jito_bot: its keeper_status.json, read for gas
+   * although it has no mtime deadman), else the deadman `statusFile`.
+   */
   readGasTelemetry(bot) {
     if (this.gasBalances && typeof this.gasBalances === "object") {
       if (Object.hasOwn(this.gasBalances, bot.spec.id)) {
@@ -1537,11 +1801,12 @@ export class FleetSupervisor {
         return { gas_balance: this.gasBalances[bot.spec.gasAsset] };
       }
     }
-    if (bot.spec.statusPath) {
+    const gasPath = bot.spec.gasStatusPath ?? bot.spec.statusPath;
+    if (gasPath) {
       try {
-        const st = fs.statSync(bot.spec.statusPath);
+        const st = fs.statSync(gasPath);
         if (st.isFile() && st.size <= MAX_STATUS_BYTES) {
-          const parsed = JSON.parse(fs.readFileSync(bot.spec.statusPath, "utf8"));
+          const parsed = JSON.parse(fs.readFileSync(gasPath, "utf8"));
           // a status whose gas fields are all null holds no reading: fall through to the shared gas_balances.json
           if (
             parsed &&
@@ -1630,6 +1895,7 @@ export class FleetSupervisor {
       case "COMPLETED":
       case "FAILED":
       case "STOPPED":
+      case "IDLE_DISARMED":
         return;
       case "GLOBAL_HALTED":
         bot.state = "PENDING";
@@ -1876,6 +2142,11 @@ export class FleetSupervisor {
       bot.state = code === 0 && !stopReason && !error ? "COMPLETED" : code === 3 && this.safeProbe(bot.spec.haltFile).present ? "BOT_HALTED" : "FAILED";
       return;
     }
+    if (code === 0 && !stopReason && !error && bot.spec.idleExitWhenDisarmed === true && bot.liveEffective !== "1") {
+      bot.state = "IDLE_DISARMED"; // a disarmed one-shot (the Atom solver writes its status and exits 0): idle, not a crash
+      this.emit("BOT_IDLE_DISARMED", { bot: bot.spec.id, runtime_ms: runtimeMs });
+      return;
+    }
     if (code === 3 && !stopReason && !error && this.safeProbe(bot.spec.haltFile).present) {
       bot.state = "BOT_HALTED"; // the bot's own HALT / breaker stop: not a crash, resumes when the owner deletes HALT
       this.emit("BOT_SELF_HALTED", { bot: bot.spec.id });
@@ -1923,7 +2194,8 @@ export function buildPlan(cfg, env = process.env) {
   const halt = probeFile(cfg.paths.globalHalt);
   const rel = (f) => path.relative(cfg.root, f).split(path.sep).join("/");
   const bots = cfg.bots.map((b) => {
-    const childEnv = buildChildEnv(b.enabled && b.deployed ? env : {}, b, { fleetLiveArmed: arm.armed });
+    const parentEnv = b.enabled && b.deployed ? env : {};
+    const childEnv = buildChildEnv(parentEnv, b, { fleetLiveArmed: arm.armed });
     const armedKeys = Object.keys(childEnv).filter((k) => ARMED_KEY_RE.test(k)).sort();
     const display = (argv) => [path.basename(b.command).replace(/\.exe$/i, ""), ...argv.map((a) => (path.isAbsolute(a) ? rel(a) : a))];
     const gasFloor = resolveGasFloorSpec(b.gasAsset, cfg.gasFloors);
@@ -1943,10 +2215,14 @@ export function buildPlan(cfg, env = process.env) {
       halt_file: rel(b.haltFile),
       status_file: b.statusPath ? rel(b.statusPath) : null,
       deadman_stale_ms: b.statusPath ? b.heartbeatStaleMs : null,
+      gas_status_file: b.gasStatusPath ? rel(b.gasStatusPath) : null,
+      opt_in: b.optIn === true,
       live_armed_key: b.liveArmedKey,
+      live_armed_keys_required: [...(b.requiredArmedKeys ?? [b.liveArmedKey])],
       allow_live: b.allowLive,
       live_armed_effective: b.liveArmedKey ? childEnv[b.liveArmedKey] ?? "0" : "0",
       armed_keys_forced_to_zero: armedKeys.filter((k) => childEnv[k] === "0"),
+      env_isolation: childEnvIsolationReport(parentEnv, b),
     };
   });
   return scrubDeep({
@@ -2297,12 +2573,14 @@ export const USAGE = `usage: node deploy/fleet_supervisor.mjs (--dry-run-plan | 
   --once             run every bot once in its own one-shot mode, write status, exit (1 if a bot failed, 3 if GLOBAL_HALT)
   --run              supervise until SIGINT / SIGTERM (stays up and refuses restarts while GLOBAL_HALT exists; SIGUSR2 engages GLOBAL_HALT)
   --root DIR         repository root (default: the parent of deploy/; state lives in DIR/state/paper)
-  --only a,b         supervise only these bot ids (env APEX_FLEET_ONLY)
-  --profile NAME     supervise a VPS profile preset: tokyo-mev, tokyo-sui, eu-solana-meme, tokyo, solana, all (env APEX_FLEET_PROFILE)
+  --only a,b         supervise only these bot ids (env APEX_FLEET_ONLY); naming mev_bot_v3, mev_bot_felix_v3 or mev_bot_atom opts into them
+  --profile NAME     supervise a VPS profile preset: tokyo-mev, tokyo-sui, eu-solana-meme, tokyo, solana, all (the eleven), or the
+                     opt-in tokyo-v3 (mev_bot swapped for the three v3 bots) / tokyo-atom (env APEX_FLEET_PROFILE)
   --config FILE      JSON with {"tunables": {...}, "bots": {"<id>": {"enabled", "allowLive", "runArgs", ...}}}
   --metrics-port P   optional loopback-only (127.0.0.1) Prometheus /metrics + JSON /health HTTP server port (env APEX_FLEET_METRICS_PORT)
   --metrics-file F   optional atomic Prometheus .prom snapshot path (env APEX_FLEET_METRICS_FILE)
-Disarmed by default: every *_LIVE_ARMED is forced to "0" unless APEX_FLEET_LIVE_ARMED=1 AND the bot has allowLive: true.
+Disarmed by default: every *_LIVE_ARMED is forced to "0" unless APEX_FLEET_LIVE_ARMED=1 AND the bot has allowLive: true
+AND each of its arming keys is exactly 1. Each bot receives only its own secrets; Telegram variables reach no bot.
 Emergency stop: create state/paper/GLOBAL_HALT or send SIGUSR2.`;
 
 class UsageError extends Error {
