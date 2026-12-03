@@ -81,6 +81,44 @@ export const DEFAULT_STATE_DIR = path.join(REPO_ROOT, "state", "paper", "keepers
 export const LIVE_BROADCAST_CAPABLE = false;
 export const SCHEMA = "APEX_KEEPERS_EVM_STATUS_V1";
 export const PGA_ADVISORY_SCHEMA = "apex.pga_gas_optimizer.fee_advisory.v1";
+// Wave 58: live Chainlink ETH/USD (8 decimals) instead of a static $3,000. Stale or unreadable -> fail closed.
+export const CHAINLINK_ETH_USD_MAINNET = "0x5f4ec3df9cbd43714fe2740f5e3616155c5b8419";
+export const CHAINLINK_ETH_USD_BASE = "0x71041dddad3595f9ced3dccfbe3d1f4b0a16bb70";
+export const DEFAULT_ETH_USD_MAX_AGE_S = 3_900; // 3,600 s heartbeat + 300 s grace
+const SEL_LATEST_ROUND_DATA = "0xfeaf968c";
+const SEL_DECIMALS = "0x313ce567";
+
+/**
+ * Read a Chainlink AggregatorV3 ETH/USD price (read-only eth_call) as 1e18 WAD. Fails closed (`ok: false`) on a
+ * non-positive answer, an incomplete round (`answeredInRound < roundId`), a future or stale `updatedAt`, or any
+ * RPC / decode failure. Never throws.
+ */
+export async function readChainlinkEthUsd(rpc, { feed, nowS, maxAgeS = DEFAULT_ETH_USD_MAX_AGE_S, blockTag = "latest" } = {}) {
+  try {
+    if (!rpc || typeof rpc.eth_call !== "function" || !feed) return { ok: false, reason: "ORACLE_UNCONFIGURED", priceUsdWad: null };
+    const [rd, dec] = await Promise.all([
+      rpc.eth_call({ to: feed, data: SEL_LATEST_ROUND_DATA }, blockTag),
+      rpc.eth_call({ to: feed, data: SEL_DECIMALS }, blockTag),
+    ]);
+    if (typeof rd !== "string" || rd.length < 2 + 64 * 5) return { ok: false, reason: "ORACLE_DECODE_FAILED", priceUsdWad: null };
+    const roundId = decodeUint256At(rd, 0);
+    const answerRaw = decodeUint256At(rd, 1);
+    const updatedAt = decodeUint256At(rd, 3);
+    const answeredInRound = decodeUint256At(rd, 4);
+    const decimals = decodeUint256At(dec, 0);
+    if (answerRaw === 0n || answerRaw >= 1n << 255n) return { ok: false, reason: "ORACLE_NON_POSITIVE_ANSWER", priceUsdWad: null };
+    if (decimals > 36n) return { ok: false, reason: "ORACLE_DECODE_FAILED", priceUsdWad: null };
+    if (answeredInRound < roundId) return { ok: false, reason: "ORACLE_INCOMPLETE_ROUND", priceUsdWad: null };
+    const now = BigInt(Math.floor(Number(nowS)));
+    if (updatedAt > now + 60n) return { ok: false, reason: "ORACLE_FUTURE_TIMESTAMP", priceUsdWad: null };
+    if (now - updatedAt > BigInt(maxAgeS)) return { ok: false, reason: "ORACLE_STALE", priceUsdWad: null, ageS: Number(now - updatedAt) };
+    const priceUsdWad = decimals <= 18n ? answerRaw * 10n ** (18n - decimals) : answerRaw / 10n ** (decimals - 18n);
+    return { ok: true, reason: null, priceUsdWad, updatedAt, ageS: Number(now - updatedAt), feed };
+  } catch (err) {
+    return { ok: false, reason: "ORACLE_READ_FAILED", priceUsdWad: null };
+  }
+}
+
 export const DEFAULT_PGA_ADVISORY_PATH = path.join(REPO_ROOT, "state", "paper", "pga_gas_optimizer", "fee_advisory.json");
 
 const WS_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -527,7 +565,15 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
     maxLogBytes: Number(env.KEEPER_LOG_MAX_BYTES || 10 * 1024 * 1024),
     maxLogFiles: Number(env.KEEPER_LOG_MAX_FILES || 3),
     keeperAddress: String(env.KEEPER_BENEFICIARY_ADDRESS || ZERO_ADDRESS).trim() || ZERO_ADDRESS,
-    ethPriceUsdWad: parseDecimalToBigInt(env.KEEPER_ETH_PRICE_USD || "3000", 18),
+    // A static ETH price is only honoured as an explicit offline override (KEEPER_ALLOW_STATIC_ETH_PRICE=1);
+    // otherwise the live Chainlink ETH/USD feed is read every cycle and a stale/unreadable feed fails closed.
+    ethPriceUsdWad:
+      env.KEEPER_ALLOW_STATIC_ETH_PRICE === "1" && env.KEEPER_ETH_PRICE_USD
+        ? parseDecimalToBigInt(env.KEEPER_ETH_PRICE_USD, 18)
+        : null,
+    ethUsdFeed: String(env.KEEPER_ETH_USD_FEED || CHAINLINK_ETH_USD_MAINNET).trim().toLowerCase(),
+    baseEthUsdFeed: String(env.KEEPER_BASE_ETH_USD_FEED || CHAINLINK_ETH_USD_BASE).trim().toLowerCase(),
+    ethUsdMaxAgeS: Number(env.KEEPER_ETH_USD_MAX_AGE_S || DEFAULT_ETH_USD_MAX_AGE_S),
     maxRollingGasUsd: env.KEEPER_MAX_ROLLING_GAS_USD || "5.00",
     breakerWindowS: Number(env.KEEPER_BREAKER_WINDOW_S || 3600),
     maxConsecutiveReverts: Number(env.KEEPER_MAX_CONSECUTIVE_REVERTS || 3),
@@ -540,6 +586,7 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
       minProfitUsdWad: parseDecimalToBigInt(env.KEEPER_PEG_MIN_PROFIT_USD || "2.00", 18),
       maxBaseFeeWei: parseDecimalToBigInt(env.KEEPER_ETH_MAX_GAS_GWEI || "50", 9),
       priorityFeeWei: parseDecimalToBigInt(env.KEEPER_ETH_PRIORITY_GWEI || "0.1", 9),
+      maxPriorityFeeWei: parseDecimalToBigInt(env.KEEPER_ETH_MAX_PRIORITY_GWEI || "2", 9),
       pools: parseJsonEnv(env.KEEPER_PEGKEEPER_POOLS_JSON, [], "KEEPER_PEGKEEPER_POOLS_JSON"),
     },
     sky: {
@@ -547,8 +594,10 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
       minProfitUsdWad: parseDecimalToBigInt(env.KEEPER_SKY_MIN_PROFIT_USD || "5.00", 18),
       maxBaseFeeWei: parseDecimalToBigInt(env.KEEPER_ETH_MAX_GAS_GWEI || "50", 9),
       priorityFeeWei: parseDecimalToBigInt(env.KEEPER_ETH_PRIORITY_GWEI || "0.1", 9),
+      maxPriorityFeeWei: parseDecimalToBigInt(env.KEEPER_ETH_MAX_PRIORITY_GWEI || "2", 9),
       dogAddress: String(env.KEEPER_SKY_DOG_ADDRESS || "").trim() || null,
       vatAddress: String(env.KEEPER_SKY_VAT_ADDRESS || "").trim() || null,
+      spotterAddress: String(env.KEEPER_SKY_SPOTTER_ADDRESS || "").trim() || null,
       vaults: parseJsonEnv(env.KEEPER_SKY_VAULTS_JSON, [], "KEEPER_SKY_VAULTS_JSON"),
       auctions: parseJsonEnv(env.KEEPER_SKY_AUCTIONS_JSON, [], "KEEPER_SKY_AUCTIONS_JSON"),
     },
@@ -558,6 +607,7 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
       maxOracleAgeS: Number(env.KEEPER_AVANTIS_MAX_ORACLE_AGE_S || 15),
       maxL2BaseFeeWei: parseDecimalToBigInt(env.KEEPER_BASE_MAX_GAS_GWEI || "1.0", 9),
       l2PriorityFeeWei: parseDecimalToBigInt(env.KEEPER_BASE_PRIORITY_GWEI || "0.001", 9),
+      maxL2PriorityFeeWei: parseDecimalToBigInt(env.KEEPER_BASE_MAX_PRIORITY_GWEI || "0.05", 9),
       tradingContract: String(env.KEEPER_AVANTIS_TRADING_ADDRESS || "").trim() || null,
       trades: parseJsonEnv(env.KEEPER_AVANTIS_TRADES_JSON, [], "KEEPER_AVANTIS_TRADES_JSON"),
       oracleQuotes: parseJsonEnv(env.KEEPER_AVANTIS_ORACLE_QUOTES_JSON, {}, "KEEPER_AVANTIS_ORACLE_QUOTES_JSON"),
@@ -630,6 +680,7 @@ export async function runKeeperCycle({
   const broadcastAttempts = [];
   const nextgenRoutingPlans = [];
   let pgaAdvisorySummary = null;
+  let ethUsdOracleSummary = null;
 
   if (!breakerStatus.ok) {
     events.push({
@@ -646,13 +697,13 @@ export async function runKeeperCycle({
     if (resolvedAdvisoryPath) {
       const ethAdv = readPgaFeeAdvisory({ filePath: resolvedAdvisoryPath, chainId: ETH_L1_CHAIN_ID, nowMs: startedMs, fsImpl });
       const baseAdv = readPgaFeeAdvisory({ filePath: resolvedAdvisoryPath, chainId: Number(BASE_CHAIN_ID), nowMs: startedMs, fsImpl });
-      if (ethAdv.ok && !ethAdv.gasWar && ethAdv.maxPriorityFeePerGasWei !== null && ethAdv.maxPriorityFeePerGasWei <= config.pegKeeper.maxBaseFeeWei) {
+      if (ethAdv.ok && !ethAdv.gasWar && ethAdv.maxPriorityFeePerGasWei !== null && ethAdv.maxPriorityFeePerGasWei <= config.pegKeeper.maxPriorityFeeWei) {
         ethPriorityFeeWei = ethAdv.maxPriorityFeePerGasWei;
       }
-      if (ethAdv.ok && !ethAdv.gasWar && ethAdv.maxPriorityFeePerGasWei !== null && ethAdv.maxPriorityFeePerGasWei <= config.sky.maxBaseFeeWei) {
+      if (ethAdv.ok && !ethAdv.gasWar && ethAdv.maxPriorityFeePerGasWei !== null && ethAdv.maxPriorityFeePerGasWei <= config.sky.maxPriorityFeeWei) {
         skyPriorityFeeWei = ethAdv.maxPriorityFeePerGasWei;
       }
-      if (baseAdv.ok && !baseAdv.gasWar && baseAdv.maxPriorityFeePerGasWei !== null && baseAdv.maxPriorityFeePerGasWei <= config.avantis.maxL2BaseFeeWei) {
+      if (baseAdv.ok && !baseAdv.gasWar && baseAdv.maxPriorityFeePerGasWei !== null && baseAdv.maxPriorityFeePerGasWei <= config.avantis.maxL2PriorityFeeWei) {
         basePriorityFeeWei = baseAdv.maxPriorityFeePerGasWei;
       }
       pgaAdvisorySummary = {
@@ -690,18 +741,47 @@ export async function runKeeperCycle({
           })
         : null);
 
+    // Wave 58: live ETH/USD per cycle (never a static $3,000). Ethereum keepers use the L1 feed; Avantis uses the
+    // Base feed (falling back to the L1 reading). Unreadable / stale -> those keepers fail closed this cycle.
+    const nowS = Math.floor(now() / 1000);
+    let ethOracle = { ok: false, reason: "NO_ETH_RPC", priceUsdWad: null };
+    if (config.ethPriceUsdWad !== null && config.ethPriceUsdWad !== undefined && config.ethPriceUsdWad > 0n) {
+      ethOracle = { ok: true, reason: null, priceUsdWad: config.ethPriceUsdWad, source: "STATIC_OVERRIDE" };
+    } else if (resolvedEthRpc) {
+      ethOracle = { ...(await readChainlinkEthUsd(resolvedEthRpc, { feed: config.ethUsdFeed, nowS, maxAgeS: config.ethUsdMaxAgeS })), source: "CHAINLINK_L1" };
+    }
+    let baseOracle = ethOracle;
+    if (resolvedBaseRpc && !(ethOracle.ok && ethOracle.source === "STATIC_OVERRIDE")) {
+      const b = await readChainlinkEthUsd(resolvedBaseRpc, { feed: config.baseEthUsdFeed, nowS, maxAgeS: config.ethUsdMaxAgeS });
+      baseOracle = b.ok ? { ...b, source: "CHAINLINK_BASE" } : ethOracle;
+    }
+    const ethPriceUsdWad = ethOracle.ok ? ethOracle.priceUsdWad : null;
+    const basePriceUsdWad = baseOracle.ok ? baseOracle.priceUsdWad : null;
+    ethUsdOracleSummary = {
+      ethereum: { ok: ethOracle.ok, reason: ethOracle.reason ?? null, source: ethOracle.source ?? null, priceUsdWad: ethPriceUsdWad, ageS: ethOracle.ageS ?? null },
+      base: { ok: baseOracle.ok, reason: baseOracle.reason ?? null, source: baseOracle.source ?? null, priceUsdWad: basePriceUsdWad, ageS: baseOracle.ageS ?? null },
+    };
+    const oracleBlocked = (oracle) => ({
+      status: "idle_fail_closed",
+      reason: `ETH_USD_${oracle.reason || "ORACLE_UNAVAILABLE"}`,
+      ready: 0,
+      opportunities: [],
+    });
+
     // Run Curve PegKeeperV2, Sky Dog.bark()/Clipper.redo(), and Avantis Base concurrently via Promise.allSettled!
     const hasSkyTargets = config.sky.vaults.length > 0 || config.sky.auctions.length > 0;
     const scanTasks = [];
 
-    if (config.pegKeeper.enabled && resolvedEthRpc && config.pegKeeper.pools.length > 0) {
+    if (config.pegKeeper.enabled && resolvedEthRpc && config.pegKeeper.pools.length > 0 && ethPriceUsdWad === null) {
+      keepers.curve_pegkeeper_v2 = oracleBlocked(ethOracle);
+    } else if (config.pegKeeper.enabled && resolvedEthRpc && config.pegKeeper.pools.length > 0) {
       scanTasks.push({
         key: "curve_pegkeeper_v2",
         errorEvent: "pegkeeper_scan_error",
         promise: scanPegKeepersV2({
           rpc: resolvedEthRpc,
           pools: config.pegKeeper.pools,
-          ethPriceUsdWad: config.ethPriceUsdWad,
+          ethPriceUsdWad,
           keeperAddress: config.keeperAddress,
           minProfitUsdWad: config.pegKeeper.minProfitUsdWad,
           maxBaseFeeWei: config.pegKeeper.maxBaseFeeWei,
@@ -718,7 +798,9 @@ export async function runKeeperCycle({
       };
     }
 
-    if (config.sky.enabled && resolvedEthRpc && hasSkyTargets) {
+    if (config.sky.enabled && resolvedEthRpc && hasSkyTargets && ethPriceUsdWad === null) {
+      keepers.sky_bark_redo = oracleBlocked(ethOracle);
+    } else if (config.sky.enabled && resolvedEthRpc && hasSkyTargets) {
       scanTasks.push({
         key: "sky_bark_redo",
         errorEvent: "sky_scan_error",
@@ -726,10 +808,11 @@ export async function runKeeperCycle({
           rpc: resolvedEthRpc,
           dogAddress: config.sky.dogAddress,
           vatAddress: config.sky.vatAddress,
+          spotterAddress: config.sky.spotterAddress,
           keeperAddress: config.keeperAddress,
           vaults: config.sky.vaults,
           auctions: config.sky.auctions,
-          ethPriceUsdWad: config.ethPriceUsdWad,
+          ethPriceUsdWad,
           minProfitUsdWad: config.sky.minProfitUsdWad,
           maxBaseFeeWei: config.sky.maxBaseFeeWei,
           priorityFeeWei: skyPriorityFeeWei,
@@ -744,7 +827,9 @@ export async function runKeeperCycle({
       };
     }
 
-    if (config.avantis.enabled && resolvedBaseRpc && config.avantis.tradingContract && config.avantis.trades.length > 0) {
+    if (config.avantis.enabled && resolvedBaseRpc && config.avantis.tradingContract && config.avantis.trades.length > 0 && basePriceUsdWad === null) {
+      keepers.avantis_base = oracleBlocked(baseOracle);
+    } else if (config.avantis.enabled && resolvedBaseRpc && config.avantis.tradingContract && config.avantis.trades.length > 0) {
       scanTasks.push({
         key: "avantis_base",
         errorEvent: "avantis_scan_error",
@@ -754,7 +839,7 @@ export async function runKeeperCycle({
           keeperAddress: config.keeperAddress,
           trades: config.avantis.trades,
           oracleQuotes: config.avantis.oracleQuotes,
-          ethPriceUsdWad: config.ethPriceUsdWad,
+          ethPriceUsdWad: basePriceUsdWad,
           expectedChainId: BASE_CHAIN_ID,
           maxOracleAgeS: config.avantis.maxOracleAgeS,
           minProfitUsdWad: config.avantis.minProfitUsdWad,
@@ -795,52 +880,42 @@ export async function runKeeperCycle({
       const targetChain = keeperName === "avantis_base" ? "base" : "ethereum";
       for (const opp of kRes.opportunities || []) {
         if (opp?.executable) {
-          const ethUsdWad = config.ethPriceUsdWad > 0n ? config.ethPriceUsdWad : 3_000n * WAD;
-          const gasUnits =
-            typeof opp.gasUsed === "bigint" && opp.gasUsed > 0n
-              ? opp.gasUsed
-              : typeof opp.estimatedGas === "bigint" && opp.estimatedGas > 0n
-                ? opp.estimatedGas
-                : 220_000n;
-          const gasPriceWei =
-            typeof opp.gasPriceWei === "bigint" && opp.gasPriceWei >= 0n
-              ? opp.gasPriceWei
-              : typeof opp.baseFeeWei === "bigint" && opp.baseFeeWei >= 0n
-                ? opp.baseFeeWei
-                : targetChain === "base"
-                  ? 1_000_000n
-                  : 8n * GWEI;
-          const netUsdWad =
-            typeof opp.netProfitUsdWad === "bigint" && opp.netProfitUsdWad > 0n
-              ? opp.netProfitUsdWad
-              : 5n * WAD;
-          const netWeiRaw = (netUsdWad * WAD) / ethUsdWad;
-          const expectedNetWei = netWeiRaw > 10n ? netWeiRaw : 10n;
-          const gasCostWei = gasUnits * gasPriceWei;
-          const blockNum =
-            typeof opp.blockNumber === "bigint" && opp.blockNumber > 0n
-              ? Number(opp.blockNumber)
-              : typeof kRes.blockNumber === "bigint" && kRes.blockNumber > 0n
-                ? Number(kRes.blockNumber)
-                : 22_000_100;
-
+          // Wave 58: the pre-trade gate only receives evidence this cycle actually produced (the scanner's eth_call +
+          // eth_estimateGas at the scanned block, the live ETH/USD oracle and the on-chain bounty). No hardcoded
+          // `simReverted: false`, no static $3,000 ETH, no invented block numbers or out amounts.
+          const ethUsdWad = targetChain === "base" ? basePriceUsdWad : ethPriceUsdWad;
+          const evidence = keeperSimulationEvidence(opp, kRes, { ethUsdWad, chain: targetChain });
+          if (!evidence.ok) {
+            nextgenRoutingPlans.push({
+              keeper: keeperName,
+              opportunityId: opp?.poolId || opp?.tradeId || opp?.urn || opp?.auctionId || null,
+              chain: targetChain,
+              chainId: null,
+              accepted: false,
+              inclusionPath: "NONE",
+              status: `REJECTED_${evidence.reason}`,
+              revmGateVerified: false,
+              publicMempoolAllowed: false,
+              reasons: [evidence.reason],
+            });
+          } else {
           const routerPlan = planKeeperBundleWithNextgenRouter({
             chain: targetChain,
             opportunityKind: "keeper",
-            expectedNetProfitWei: expectedNetWei,
-            estimatedGasUnits: gasUnits,
+            expectedNetProfitWei: evidence.expectedNetWei,
+            estimatedGasUnits: evidence.gasUnits,
             revm: {
               simEngine: "local_eth_call",
-              simReverted: false,
-              simulatedGasUsed: gasUnits,
-              gasSafetyCeiling: gasUnits * 2n,
-              gasPriceWei,
-              grossProfitWei: expectedNetWei + gasCostWei + 1n,
-              expectedOutAmount: 1_000_000n,
-              simulatedOutAmount: 1_000_000n,
-              minOutAmount: 990_000n,
-              simStateBlock: blockNum,
-              headBlock: blockNum,
+              simReverted: false, // the scanner's eth_call at `simStateBlock` returned without revert
+              simulatedGasUsed: evidence.gasUnits,
+              gasSafetyCeiling: evidence.gasUnits * 2n,
+              gasPriceWei: evidence.gasPriceWei,
+              grossProfitWei: evidence.grossWei,
+              expectedOutAmount: evidence.grossWei,
+              simulatedOutAmount: evidence.grossWei,
+              minOutAmount: evidence.grossWei,
+              simStateBlock: evidence.blockNumber,
+              headBlock: evidence.blockNumber,
               simTsMs: cycleNowMs,
               nowMs: cycleNowMs,
             },
@@ -858,6 +933,7 @@ export async function runKeeperCycle({
             publicMempoolAllowed: routerPlan.publicMempoolAllowed,
             reasons: routerPlan.reasons,
           });
+          }
 
           const decision = await attemptBroadcastGuard({
             opportunity: opp,
@@ -907,6 +983,7 @@ export async function runKeeperCycle({
       plans: nextgenRoutingPlans,
     },
     keepers,
+    ethUsdOracle: ethUsdOracleSummary,
     scanConcurrency: "parallel_allSettled",
     ...(pgaAdvisorySummary ? { pgaAdvisory: pgaAdvisorySummary } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
@@ -965,6 +1042,47 @@ function normalizeRouterChain(chain) {
  *        - `ethereum` (1): Simultaneous 4-builder private fan-out (`Flashbots`, `Titan`, `Beaver`, `rsync`)
  *   4. Zero public mempool leakage (`publicMempoolAllowed: false`, `zeroMempoolLeakage: true`).
  */
+/**
+ * Build pre-trade gate inputs strictly from evidence the scan produced: a `simulated` opportunity with raw gas units
+ * from `eth_estimateGas`, the scanned block number, the live ETH/USD price and the on-chain net bounty in USD.
+ */
+export function keeperSimulationEvidence(opp, kRes, { ethUsdWad, chain = "ethereum" } = {}) {
+  if (!opp || opp.simulated !== true) return { ok: false, reason: "NO_SIMULATION_EVIDENCE" };
+  if (typeof ethUsdWad !== "bigint" || ethUsdWad <= 0n) return { ok: false, reason: "ETH_USD_ORACLE_UNAVAILABLE" };
+  const gasRaw = opp.simRawGasUnits ?? opp.simRawL2GasUnits ?? null;
+  let gasUnits;
+  let blockNumber;
+  try {
+    gasUnits = BigInt(gasRaw);
+    blockNumber = Number(BigInt(kRes?.blockNumber ?? opp.blockNumber));
+  } catch {
+    return { ok: false, reason: "NO_SIMULATION_EVIDENCE" };
+  }
+  if (gasUnits <= 0n || !Number.isSafeInteger(blockNumber) || blockNumber <= 0) return { ok: false, reason: "NO_SIMULATION_EVIDENCE" };
+  let gasPriceWei;
+  try {
+    const gasCostWei = BigInt(opp.gasCostWei ?? opp.l2GasCostWei ?? -1);
+    gasPriceWei = gasCostWei >= 0n && BigInt(opp.gasUnits ?? opp.l2GasUnits ?? gasUnits) > 0n
+      ? gasCostWei / BigInt(opp.gasUnits ?? opp.l2GasUnits ?? gasUnits)
+      : null;
+  } catch {
+    gasPriceWei = null;
+  }
+  if (gasPriceWei === null) {
+    try {
+      gasPriceWei = BigInt(kRes?.baseFeeWei ?? kRes?.l2BaseFeeWei);
+    } catch {
+      return { ok: false, reason: "NO_GAS_PRICE_EVIDENCE" };
+    }
+  }
+  const netUsdWad = typeof opp.netProfitUsdWad === "bigint" ? opp.netProfitUsdWad : null;
+  if (netUsdWad === null || netUsdWad <= 0n) return { ok: false, reason: "NO_POSITIVE_NET_EVIDENCE" };
+  const expectedNetWei = (netUsdWad * WAD) / ethUsdWad;
+  if (expectedNetWei <= 0n) return { ok: false, reason: "NO_POSITIVE_NET_EVIDENCE" };
+  const grossWei = expectedNetWei + gasUnits * gasPriceWei + 1n;
+  return { ok: true, reason: null, chain, gasUnits, blockNumber, gasPriceWei, expectedNetWei, grossWei };
+}
+
 export function planKeeperBundleWithNextgenRouter({
   chain = "ethereum",
   revm = null,

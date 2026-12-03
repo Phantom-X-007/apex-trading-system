@@ -7,8 +7,9 @@
  *       1. `Dog.bark(bytes32 ilk, address urn, address kpr)` on unsafe vaults (`ink * spot < art * rate`)
  *          within available `Dog.Hole - Dog.Dirt` and per-ilk `hole - dirt` debt-auction capacity.
  *       2. `Clipper.redo(uint256 id, address kpr)` on active Dutch auctions needing reset because
- *          elapsed time `block.timestamp - sale.tic >= tail` OR price dropped below `top * cusp / RAY`
- *          (or `Clipper.status(id).needsRedo == true`).
+ *          elapsed time `block.timestamp - sale.tic > tail` (strict, as in Clipper.status) OR price dropped below
+ *          `top * cusp / RAY` (or `Clipper.getStatus(id).needsRedo == true`). The redo incentive is only paid when
+ *          `tab >= chost && lot * feedPrice >= chost` (dusty auctions pay $0, so they are never sent).
  *   - Batches state reads via Multicall3 and dry-run simulates profitable triggers with `eth_call`
  *     and `eth_estimateGas`. Strictly read-only in Lane A.
  */
@@ -47,7 +48,14 @@ export const SKY_SELECTORS = Object.freeze({
   vatIlks: "0xd9638d36",       // Vat.ilks(bytes32) -> (uint256 Art, uint256 rate, uint256 spot, uint256 line, uint256 dust)
   vatUrns: "0x2424be5c",       // Vat.urns(bytes32,address) -> (uint256 ink, uint256 art)
   clipperSales: "0xb5f522f7",  // Clipper.sales(uint256) -> (uint256 pos, uint256 tab, uint256 lot, address usr, uint96 tic, uint256 top)
-  clipperStatus: "0x42d21ef7", // Clipper.status(uint256) -> (bool needsRedo, uint256 price, uint256 lot, uint256 tab)
+  // Wave 58 fix: the external view is getStatus(uint256) (0x5c622a0e); status(uint256) (0x42d21ef7) is internal
+  clipperStatus: "0x5c622a0e", // Clipper.getStatus(uint256) -> (bool needsRedo, uint256 price, uint256 lot, uint256 tab)
+  clipperGetStatus: "0x5c622a0e",
+  clipperChost: "0xba2cdc75",  // Clipper.chost() -> uint256 (RAD; ilk dust * chop, refreshed by upchost())
+  clipperIlk: "0xc5ce281e",    // Clipper.ilk() -> bytes32
+  clipperList: "0x0f560cd7",   // Clipper.list() -> uint256[] (active auction ids)
+  clipperCount: "0x06661abd",  // Clipper.count() -> uint256
+  spotterIlks: "0xd9638d36",   // Spotter.ilks(bytes32) -> (address pip, uint256 mat)
   clipperRedo: "0xd843416d",   // Clipper.redo(uint256,address)
   clipperTip: "0x2755cd2d",    // Clipper.tip() -> uint256 (RAD)
   clipperChip: "0xb61500e4",   // Clipper.chip() -> uint256 (WAD)
@@ -151,7 +159,8 @@ export function evaluateSkyBark({
   ethPriceUsdWad,
   stablePriceUsdWad = WAD,
   minProfitUsdWad = parseDecimalToBigInt("5.00", 18),
-  allowPartialHole = false,
+  allowPartialHole = true,
+  dustRad = null,
 }) {
   const urnAddr = normalizeAddress(urn, "urn");
   const ilkHex = resolveIlkBytes32(ilkBytes32 || ilkLabel);
@@ -223,6 +232,9 @@ export function evaluateSkyBark({
   const fullTabRad = mulDivDown(debtRad, chop, WAD);
   const holeExceeded = fullTabRad > availableHoleRad;
   const effectiveTabRad = allowPartialHole && holeExceeded ? availableHoleRad : fullTabRad;
+  // Dog.bark partial liquidation: dart = room / rate / chop must clear the ilk dust (else "Dog/dusty-auction...").
+  const partialDebtRad = allowPartialHole && holeExceeded ? mulDivDown(availableHoleRad, WAD, chop) : debtRad;
+  const dustyPartial = allowPartialHole && holeExceeded && dustRad != null && partialDebtRad < BigInt(dustRad);
 
   const bounty = computeKickBountyRad({ tipRad, chipWad, tabRad: effectiveTabRad });
   const tipUsdWad = radToUsdWadFloor(bounty.tipRad, stablePriceUsdWad);
@@ -235,6 +247,8 @@ export function evaluateSkyBark({
     skipReason = "VAULT_HEALTHY_CANNOT_BARK";
   } else if (availableHoleRad === 0n || (!allowPartialHole && holeExceeded)) {
     skipReason = "DOG_HOLE_CAPACITY_EXCEEDED";
+  } else if (dustyPartial) {
+    skipReason = "DUSTY_PARTIAL_LIQUIDATION";
   } else if (maxBaseFeeWei != null && baseFee > BigInt(maxBaseFeeWei)) {
     skipReason = "BASE_FEE_ABOVE_CAP";
   } else if (gasU > BigInt(maxTxGas)) {
@@ -259,6 +273,7 @@ export function evaluateSkyBark({
     healthFactorWad,
     healthFactor: formatBigIntDecimal(healthFactorWad, 18, 6),
     tabRad: effectiveTabRad.toString(),
+    partialHole: allowPartialHole && holeExceeded,
     tabUsd: formatBigIntDecimal(radToUsdWadFloor(effectiveTabRad, stablePriceUsdWad), 18, 2),
     availableHoleUsd: formatBigIntDecimal(radToUsdWadFloor(availableHoleRad, stablePriceUsdWad), 18, 2),
     tipUsdWad,
@@ -278,8 +293,10 @@ export function evaluateSkyBark({
 
 /**
  * Pure BigInt evaluator for a Sky/Maker `Clipper.redo(id, kpr)` stale/expired Dutch auction reset.
- * Triggers when elapsed time `blockTimestampS - tic >= tailS` OR `currentPriceRay * RAY < topRay * cuspRay`
- * OR on-chain `statusNeedsRedo === true`.
+ * Triggers when elapsed time `blockTimestampS - tic > tailS` (strict, exactly Clipper.status) OR
+ * `currentPriceRay * RAY < topRay * cuspRay` OR on-chain `statusNeedsRedo === true`.
+ * The keeper incentive (`tip + chip * tab`) is only paid when `tab >= chost && lot * feedPrice >= chost`
+ * (Clipper.redo); an unknown `chostRad` (or unknown `feedPriceRay` while `chost > 0`) fails closed.
  */
 export function evaluateClipperRedo({
   ilkLabel,
@@ -304,6 +321,8 @@ export function evaluateClipperRedo({
   ethPriceUsdWad,
   stablePriceUsdWad = WAD,
   minProfitUsdWad = parseDecimalToBigInt("5.00", 18),
+  chostRad = null,
+  feedPriceRay = null,
 }) {
   const clipAddr = normalizeAddress(clipperAddress, "clipper");
   const idBig = BigInt(auctionId);
@@ -365,7 +384,7 @@ export function evaluateClipperRedo({
   }
 
   const elapsedS = blockTs - tic;
-  const tailExpired = tail > 0n && elapsedS >= tail;
+  const tailExpired = tail > 0n && elapsedS > tail; // Clipper.status: block.timestamp - tic > tail
   const curPx = currentPriceRay != null ? BigInt(currentPriceRay) : null;
   if (curPx != null && curPx < 0n) throw new RangeError("currentPriceRay must be non-negative");
   // Exact Maker Clipper cusp check: rdiv(price, top) < cusp <=> price * RAY < top * cusp
@@ -378,7 +397,19 @@ export function evaluateClipperRedo({
   else if (cuspBreached) redoTrigger = "CUSP_BREACHED";
   else if (statusNeedsRedo === true) redoTrigger = "ONCHAIN_STATUS_NEEDS_REDO";
 
-  const bounty = computeKickBountyRad({ tipRad, chipWad, tabRad: tab });
+  // Clipper.redo chost gate: incentive only when tab >= chost && lot * feedPrice >= chost (all RAD)
+  const chost = chostRad != null ? BigInt(chostRad) : null;
+  const feedPx = feedPriceRay != null ? BigInt(feedPriceRay) : null;
+  if ((chost != null && chost < 0n) || (feedPx != null && feedPx < 0n)) throw new RangeError("chostRad / feedPriceRay must be non-negative");
+  let chostStatus;
+  if (chost === null) chostStatus = "CHOST_UNVERIFIED";
+  else if (chost === 0n) chostStatus = "OK";
+  else if (feedPx === null) chostStatus = "FEED_PRICE_UNVERIFIED";
+  else if (tab < chost || lot * feedPx < chost) chostStatus = "DUSTY_AUCTION_NO_INCENTIVE";
+  else chostStatus = "OK";
+  const incentivePaid = chostStatus === "OK";
+
+  const bounty = incentivePaid ? computeKickBountyRad({ tipRad, chipWad, tabRad: tab }) : { tipRad: 0n, chipRad: 0n, totalRad: 0n };
   const tipUsdWad = radToUsdWadFloor(bounty.tipRad, stablePriceUsdWad);
   const chipUsdWad = radToUsdWadFloor(bounty.chipRad, stablePriceUsdWad);
   const grossRewardUsdWad = radToUsdWadFloor(bounty.totalRad, stablePriceUsdWad);
@@ -387,6 +418,10 @@ export function evaluateClipperRedo({
   let skipReason = null;
   if (!needsRedo) {
     skipReason = "AUCTION_NOT_ELIGIBLE_FOR_REDO";
+  } else if (chostStatus === "DUSTY_AUCTION_NO_INCENTIVE") {
+    skipReason = "DUSTY_AUCTION_NO_INCENTIVE";
+  } else if (chostStatus !== "OK") {
+    skipReason = `${chostStatus}_FAIL_CLOSED`;
   } else if (maxBaseFeeWei != null && baseFee > BigInt(maxBaseFeeWei)) {
     skipReason = "BASE_FEE_ABOVE_CAP";
   } else if (gasU > BigInt(maxTxGas)) {
@@ -409,6 +444,8 @@ export function evaluateClipperRedo({
     redoTrigger,
     elapsedS: elapsedS.toString(),
     tailS: tail.toString(),
+    chostStatus,
+    chostRad: chost === null ? null : chost.toString(),
     skipReason,
     zeroCollateralRequired: true,
     zeroFlashLoanRequired: true,
@@ -429,6 +466,30 @@ export function evaluateClipperRedo({
   };
 }
 
+/** Decode an ABI `uint256[]` return (`list()`), failing closed on malformed / oversized payloads. */
+export function decodeUint256Array(hex, { maxLen = 10_000 } = {}) {
+  if (typeof hex !== "string" || !/^0x([0-9a-fA-F]{64})+$/.test(hex)) throw new TypeError("uint256[] return must be 32-byte words");
+  const offset = decodeUint256At(hex, 0);
+  if (offset % 32n !== 0n) throw new TypeError("uint256[] offset misaligned");
+  const lenIdx = Number(offset / 32n);
+  const len = decodeUint256At(hex, lenIdx);
+  if (len > BigInt(maxLen)) throw new RangeError("uint256[] too long");
+  const out = [];
+  for (let i = 0; i < Number(len); i++) out.push(decodeUint256At(hex, lenIdx + 1 + i));
+  return out;
+}
+
+/**
+ * Clipper.list() active-auction discovery for one clipper (read-only eth_call). Returns
+ * `[{ ilk, clipper, auctionId }]` ready for `scanSkyBarkRedo({ auctions })`.
+ */
+export async function discoverClipperAuctions(rpc, { clipper, ilkLabel = null, blockTag = "latest", maxAuctions = 500 } = {}) {
+  const clip = normalizeAddress(clipper, "clipper");
+  const out = await rpc.eth_call({ to: clip, data: SKY_SELECTORS.clipperList }, blockTag);
+  const ids = decodeUint256Array(out, { maxLen: maxAuctions });
+  return ids.filter((id) => id > 0n).map((auctionId) => ({ ilk: ilkLabel ?? clip, ilkLabel: ilkLabel ?? clip, clipper: clip, auctionId }));
+}
+
 /**
  * Unified RPC scanner for Sky/Maker `Dog.bark()` vaults and `Clipper.redo()` auctions.
  * Reads all state in batched Multicall3 calls and dry-run simulates every profitable trigger.
@@ -437,6 +498,7 @@ export async function scanSkyBarkRedo({
   rpc,
   dogAddress,
   vatAddress,
+  spotterAddress = null,
   keeperAddress = ZERO_ADDRESS,
   vaults = [],    // [{ ilk: "ETH-A" | bytes32, urn: address }]
   auctions = [],  // [{ ilk: "ETH-A", clipper: address, auctionId: bigint | number }]
@@ -531,11 +593,12 @@ export async function scanSkyBarkRedo({
           const ilkDirtRad = decodeUint256At(rDogIlk.returnData, 3);
           const rateRay = decodeUint256At(rVatIlk.returnData, 1);
           const spotRay = decodeUint256At(rVatIlk.returnData, 2);
+          const dustRad = decodeUint256At(rVatIlk.returnData, 4);
           if (clip === ZERO_ADDRESS || chopWad < WAD) {
             ilkMeta.set(ilkHex, { error: "ILK_NOT_CONFIGURED_IN_DOG" });
             continue;
           }
-          ilkMeta.set(ilkHex, { clip, chopWad, ilkHoleRad, ilkDirtRad, rateRay, spotRay });
+          ilkMeta.set(ilkHex, { clip, chopWad, ilkHoleRad, ilkDirtRad, rateRay, spotRay, dustRad });
           clippersToQuery.add(clip);
         } catch (err) {
           ilkMeta.set(ilkHex, { error: `MALFORMED_ILK_DATA: ${errText(err, 80)}` });
@@ -639,6 +702,7 @@ export async function scanSkyBarkRedo({
           ilkDirtRad: meta.ilkDirtRad,
           tipRad: cMeta.tipRad,
           chipWad: cMeta.chipWad,
+          dustRad: meta.dustRad,
           baseFeeWei,
           priorityFeeWei,
           maxBaseFeeWei,
@@ -683,6 +747,7 @@ export async function scanSkyBarkRedo({
           ilkDirtRad: meta.ilkDirtRad,
           tipRad: cMeta.tipRad,
           chipWad: cMeta.chipWad,
+          dustRad: meta.dustRad,
           gasUnits: bufferedGas,
           baseFeeWei,
           priorityFeeWei,
@@ -722,6 +787,8 @@ export async function scanSkyBarkRedo({
         { target: c, allowFailure: true, callData: SKY_SELECTORS.clipperChip },
         { target: c, allowFailure: true, callData: SKY_SELECTORS.clipperTail },
         { target: c, allowFailure: true, callData: SKY_SELECTORS.clipperCusp },
+        { target: c, allowFailure: true, callData: SKY_SELECTORS.clipperChost },
+        { target: c, allowFailure: true, callData: SKY_SELECTORS.clipperIlk },
       );
     }
     for (const a of normAuctions) {
@@ -733,8 +800,9 @@ export async function scanSkyBarkRedo({
 
     const rRedo = await rpc.multicall3(redoCalls, mcOpts);
     const clipParams = new Map();
+    const PER_CLIPPER = 6;
     for (let i = 0; i < uniqueClippers.length; i++) {
-      const base = i * 4;
+      const base = i * PER_CLIPPER;
       if (!rRedo[base]?.success || !rRedo[base + 1]?.success || !rRedo[base + 2]?.success || !rRedo[base + 3]?.success) {
         clipParams.set(uniqueClippers[i], { error: "CLIPPER_PARAMS_UNREADABLE" });
         continue;
@@ -745,13 +813,43 @@ export async function scanSkyBarkRedo({
           chipWad: decodeUint256At(rRedo[base + 1].returnData, 0),
           tailS: decodeUint256At(rRedo[base + 2].returnData, 0),
           cuspRay: decodeUint256At(rRedo[base + 3].returnData, 0),
+          chostRad: rRedo[base + 4]?.success ? decodeUint256At(rRedo[base + 4].returnData, 0) : null,
+          ilkHex: rRedo[base + 5]?.success && rRedo[base + 5].returnData?.length >= 66 ? `0x${rRedo[base + 5].returnData.slice(2, 66)}` : null,
+          feedPriceRay: null,
         });
       } catch (err) {
         clipParams.set(uniqueClippers[i], { error: `MALFORMED_CLIPPER_PARAMS: ${errText(err, 80)}` });
       }
     }
 
-    const auctionBase = uniqueClippers.length * 4;
+    // Feed price for the chost gate: Clipper.getFeedPrice() = pip / par; Vat.ilks(ilk).spot = feed / par / mat,
+    // so feedPrice = spot * mat / RAY (needs Vat + Spotter addresses; otherwise chost > 0 fails closed).
+    if (vatAddress && spotterAddress) {
+      const vatAddr2 = normalizeAddress(vatAddress, "vatAddress");
+      const spotterAddr = normalizeAddress(spotterAddress, "spotterAddress");
+      const withIlk = uniqueClippers.filter((c) => clipParams.get(c)?.ilkHex && !clipParams.get(c)?.error);
+      if (withIlk.length > 0) {
+        const feedCalls = withIlk.flatMap((c) => [
+          { target: vatAddr2, allowFailure: true, callData: encodeCall(SKY_SELECTORS.vatIlks, padBytes32(clipParams.get(c).ilkHex)) },
+          { target: spotterAddr, allowFailure: true, callData: encodeCall(SKY_SELECTORS.spotterIlks, padBytes32(clipParams.get(c).ilkHex)) },
+        ]);
+        const rFeed = await rpc.multicall3(feedCalls, mcOpts);
+        withIlk.forEach((c, k) => {
+          const rv = rFeed[k * 2];
+          const rs = rFeed[k * 2 + 1];
+          if (!rv?.success || !rs?.success) return;
+          try {
+            const spot = decodeUint256At(rv.returnData, 2);
+            const mat = decodeUint256At(rs.returnData, 1);
+            if (spot > 0n && mat > 0n) clipParams.get(c).feedPriceRay = mulDivDown(spot, mat, RAY);
+          } catch {
+            // leave feedPriceRay null -> chost gate fails closed
+          }
+        });
+      }
+    }
+
+    const auctionBase = uniqueClippers.length * PER_CLIPPER;
     for (let i = 0; i < normAuctions.length; i++) {
       const a = normAuctions[i];
       const cp = clipParams.get(a.clipper);
@@ -812,6 +910,8 @@ export async function scanSkyBarkRedo({
         statusNeedsRedo,
         tipRad: cp.tipRad,
         chipWad: cp.chipWad,
+        chostRad: cp.chostRad,
+        feedPriceRay: cp.feedPriceRay,
         baseFeeWei,
         priorityFeeWei,
         maxBaseFeeWei,
@@ -854,6 +954,8 @@ export async function scanSkyBarkRedo({
         statusNeedsRedo,
         tipRad: cp.tipRad,
         chipWad: cp.chipWad,
+        chostRad: cp.chostRad,
+        feedPriceRay: cp.feedPriceRay,
         gasUnits: bufferedGas,
         baseFeeWei,
         priorityFeeWei,
