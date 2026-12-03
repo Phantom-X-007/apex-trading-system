@@ -130,6 +130,7 @@ def test_pr_b7_files_are_pure_lane_b() -> None:
     pr_b7_files = [
         "sui_mev_bot/README_SUI_DEPLOY.md",
         "sui_mev_bot/env.example",
+        "sui_mev_bot/gas_coin_pool_n16.mjs",
         "sui_mev_bot/ptb_builder.mjs",
         "sui_mev_bot/ptb_signer_seam.mjs",
         "sui_mev_bot/sui_bcs_ptb.mjs",
@@ -137,6 +138,8 @@ def test_pr_b7_files_are_pure_lane_b() -> None:
         "sui_mev_bot/sui_keeper.mjs",
         "sui_mev_bot/sui_live_candidate_producer.mjs",
         "sui_mev_bot/sui_rpc.mjs",
+        "sui_mev_bot/test/unit/sui_ptb.test.mjs",
+        "sui_mev_bot/test/unit/sui_streaming_transport_signer.test.mjs",
         "sui_mev_bot/test/unit/wave58_sui_live_signer.test.mjs",
         "tests/test_wave58_sui_live_signer.py",
     ]
@@ -162,7 +165,10 @@ def test_live_graphql_shio_lock_journal_halt_and_producer_pins() -> None:
     mutation = mut_match.group(1)
     assert "executeTransaction(transactionDataBcs: $transactionDataBcs, signatures: $signatures)" in mutation
     assert "executeTransactionBlock" not in mutation
+    assert "simulateTransaction(transaction: $transaction, checksEnabled: true, doGasSelection: true)" in rpc
     assert "simulateTransaction(transaction: $transaction, checksEnabled: true, doGasSelection: false)" in rpc
+    assert "MAINNET_GENESIS_DIGEST_BASE58 = '4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S'" in rpc
+    assert "normalizeGraphqlChainIdentifier" in rpc
     assert "transactionEffects(digest: $digest)" in rpc
     assert "multiGetObjects(keys: $keys)" in rpc
     assert "objects(first: $first, after: $after, filter: { type: $coinStructType })" in rpc
@@ -170,7 +176,9 @@ def test_live_graphql_shio_lock_journal_halt_and_producer_pins() -> None:
     seam = _src("sui_mev_bot/ptb_signer_seam.mjs")
     assert "export const FRAMEWORK_CALL_ALLOWLIST" in seam
     assert "export const SHIO_EXECUTE_AUCTION_METHOD = 'shio_executeAuction';" in seam
+    assert "export const MAX_BALANCE_CACHE_TTL_MS = 25_000;" in seam
     assert "const reap = `${file}.reap`;" in seam
+    assert "lstatSync(file, { bigint: true })" in seam
     assert "export function haltFilePresent(file, { stat = statSync, lstat = lstatSync } = {})" in seam
     assert "fsyncSync(fd)" in seam
     assert "gas_balance_base_units" in seam
@@ -187,6 +195,8 @@ def test_live_graphql_shio_lock_journal_halt_and_producer_pins() -> None:
     assert "enforceLiveArmingPreflight" in keeper
     assert "createLiveSuiSigner" in keeper
     assert "createSuiLiveCandidateProducer" in keeper
+    assert "refreshOperatorGasDuringReconciliation" in keeper
+    assert "winner.grossGasMist > config.maxGasBudgetMist" in keeper
     assert "durableAtomicWrite(path, body, { exclusive: true })" in keeper
 
 

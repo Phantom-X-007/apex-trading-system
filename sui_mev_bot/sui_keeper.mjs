@@ -30,12 +30,15 @@ import {
   DISARMED_EXIT_CODE,
   LANE_B_PROMOTION_REQUIRED,
   LIVE_BROADCAST_CAPABLE,
+  MAX_BALANCE_CACHE_TTL_MS,
   SuiLiveArmViolationError,
   acquireSuiSignerLock,
+  checkHaltFiles,
   createDisarmedLaneASigner,
   createLiveSuiSigner,
   createPtbSubmissionSeam,
   createSuiGasTelemetry,
+  defaultSuiHaltFiles,
   durableAtomicWrite,
   enforceDisarmedCli,
   enforceLiveArmingPreflight,
@@ -43,6 +46,7 @@ import {
   resolveSignerSeam,
   validateShioEndpoint,
 } from './ptb_signer_seam.mjs';
+import { digestBytes } from './sui_bcs_ptb.mjs';
 import { loadSuiKeypairFromEnv } from './sui_ed25519_signer.mjs';
 import { createSuiLiveCandidateProducer, loadSuiRouteRegistry } from './sui_live_candidate_producer.mjs';
 import {
@@ -123,7 +127,7 @@ export function loadSuiConfig(env = process.env) {
     devInspectConcurrency: Number(exactUint(env.SUI_MEV_DEVINSPECT_CONCURRENCY ?? '8', 'devInspect concurrency', 1n, 32n)),
     gasPriceTtlMs,
     gasPriceRefreshLeadMs,
-    balanceCacheTtlMs: Number(exactUint(env.SUI_MEV_BALANCE_CACHE_TTL_MS ?? '0', 'balance cache TTL', 0n, 60_000n)),
+    balanceCacheTtlMs: Number(exactUint(env.SUI_MEV_BALANCE_CACHE_TTL_MS ?? '0', 'balance cache TTL', 0n, BigInt(MAX_BALANCE_CACHE_TTL_MS))),
     handoffCheckpointRecheckMs: Number(exactUint(env.SUI_MEV_HANDOFF_RECHECK_MS ?? '500', 'handoff checkpoint recheck ms', 0n, 5_000n)),
     streamPollMs: Number(exactUint(env.SUI_MEV_STREAM_POLL_MS ?? '250', 'stream poll ms', 50n, 10_000n)),
     // Wave 58 PR-B7 live signer / producer settings (none of them arms anything; SUI_MEV_LIVE_ARMED=1 + the CLI preflight do).
@@ -294,11 +298,13 @@ export function createSuiKeeper({
   gasPool = null,
   signer,
   verifyTreasury,
+  haltFiles = null,
   now = Date.now,
   gasTelemetry = createSuiGasTelemetry({ now, floorMist: config.minOperatorSui ?? 1_000_000_000n }),
 } = {}) {
   const pending = join(config.stateDir, 'submission_pending');
   const liveSignerWired = Boolean(signer && typeof signer === 'object' && signer.liveSigner === true);
+  const armedHaltFiles = haltFiles ?? defaultSuiHaltFiles(config.stateDir);
   // Wave 58: a configured operator NEVER gets invented `sui_gas_coin_NN` ids. Real coin refs are loaded lazily
   // from chain (`coins` query) right before leasing; deterministic synthetic coins exist only with no operator
   // (explicit offline/dry-run fixture mode).
@@ -437,9 +443,11 @@ export function createSuiKeeper({
     const state = breaker.status(now());
     if (state.blocked) return state.reason;
     if (stat(pending)) return 'SUBMISSION_RECONCILIATION_REQUIRED';
-    // Armed with the live signer: state/paper/GLOBAL_HALT and state/paper/sui_mev_bot/HALT (fail-closed probes) too.
-    if (config.liveArmed && liveSignerWired && typeof signer.haltStatus === 'function') {
-      const halt = signer.haltStatus();
+    // Armed (live signer OR external callback signer): enforce fail-closed GLOBAL_HALT + HALT probes.
+    if (config.liveArmed) {
+      const halt = liveSignerWired && typeof signer.haltStatus === 'function'
+        ? signer.haltStatus()
+        : checkHaltFiles(armedHaltFiles);
       if (halt.halted) return halt.reason;
     }
     return null;
@@ -461,6 +469,59 @@ export function createSuiKeeper({
   function storeCachedBalance(balance) {
     if ((config.balanceCacheTtlMs ?? 0) > 0 && balance) {
       cachedBalance = { balance, fetchedAtMs: epochMs(now()) };
+    }
+  }
+
+  function recordOperatorBalance(balance, observedAtMs, report = null) {
+    if (!config.operator) return;
+    try {
+      if (balance && typeof balance.coinType === 'string' && /^0x0*2::sui::SUI$/.test(balance.coinType)) {
+        const total = amount(balance.totalBalance, 'operator balance', 0n);
+        gasTelemetry.record(total, observedAtMs);
+        if (report && gasTelemetry.fresh()) {
+          report.nativeBalanceBase = total.toString();
+          report.nativeBalanceAsset = 'SUI';
+          report.nativeBalanceDecimals = 9;
+        }
+      } else {
+        gasTelemetry.fail(balance ? 'GAS_BALANCE_NOT_SUI' : 'GAS_BALANCE_UNREAD');
+      }
+    } catch {
+      gasTelemetry.fail('GAS_BALANCE_INVALID');
+    }
+  }
+
+  /**
+   * Keep operator gas telemetry fresh while `submission_pending` waits out its 120s reconciliation grace window so
+   * an armed `fleet_supervisor` never false-halts the keeper mid-reconciliation with MISSING_TELEMETRY_FAIL_CLOSED.
+   */
+  async function refreshOperatorGasDuringReconciliation(report, rttMetrics) {
+    if (!config.operator) return;
+    const nowMs = epochMs(now());
+    const cachedBal = readCachedBalance();
+    if (cachedBal) {
+      rttMetrics.cacheHits.balance = true;
+      recordOperatorBalance(cachedBal, cachedBalance?.fetchedAtMs ?? nowMs, report);
+      return;
+    }
+    const existing = gasTelemetry.fresh();
+    const refreshIntervalMs = Math.min(10_000, Math.max(1, Math.floor(gasTelemetry.maxAgeMs / 2)));
+    if (existing && nowMs - existing.observedAtMs < refreshIntervalMs) {
+      report.nativeBalanceBase = existing.balanceMist.toString();
+      report.nativeBalanceAsset = 'SUI';
+      report.nativeBalanceDecimals = 9;
+      return;
+    }
+    if (typeof rpc?.suix_getBalance !== 'function') return;
+    try {
+      rttMetrics.balanceRtts += 1;
+      rttMetrics.sequentialRounds += 1;
+      const balance = await rpc.suix_getBalance(config.operator, SUI_TYPE);
+      const observedAtMs = epochMs(now());
+      storeCachedBalance(balance);
+      recordOperatorBalance(balance, observedAtMs, report);
+    } catch {
+      gasTelemetry.fail('GAS_BALANCE_UNREAD');
     }
   }
 
@@ -541,7 +602,12 @@ export function createSuiKeeper({
     };
 
     const blocked = gate();
-    if (blocked) return finalizeMetrics(blocked);
+    if (blocked) {
+      if (blocked === 'SUBMISSION_RECONCILIATION_REQUIRED') {
+        await refreshOperatorGasDuringReconciliation(report, rttMetrics);
+      }
+      return finalizeMetrics(blocked);
+    }
 
     if (config.liveArmed && (!submissionSeam.ready || !config.operator || !config.treasury)) {
       return finalizeMetrics(submissionSeam.ready ? 'LIVE_GATES_REQUIRED' : submissionSeam.reason);
@@ -655,15 +721,7 @@ export function createSuiKeeper({
     // Fleet supervisor gas telemetry: exact MIST + observation time of the operator's SUI balance (every tick that
     // read one, before any candidate early-return). Stale / unread readings are omitted from keeper_status.json.
     if (config.operator) {
-      try {
-        if (resolvedBalance && typeof resolvedBalance.coinType === 'string' && /^0x0*2::sui::SUI$/.test(resolvedBalance.coinType)) {
-          gasTelemetry.record(amount(resolvedBalance.totalBalance, 'operator balance', 0n), cachedBal && cachedBalAtMs ? cachedBalAtMs : headFetchedAtMs);
-        } else {
-          gasTelemetry.fail(resolvedBalance ? 'GAS_BALANCE_NOT_SUI' : 'GAS_BALANCE_UNREAD');
-        }
-      } catch {
-        gasTelemetry.fail('GAS_BALANCE_INVALID');
-      }
+      recordOperatorBalance(resolvedBalance, cachedBal && cachedBalAtMs ? cachedBalAtMs : headFetchedAtMs, report);
     }
 
     if (!fresh(head.timestamp)) return finalizeMetrics('STALE_CHECKPOINT');
@@ -744,6 +802,24 @@ export function createSuiKeeper({
     const preSimBlocked = gate();
     if (preSimBlocked) return finalizeMetrics(preSimBlocked);
 
+    // Load real chain gas coins BEFORE Wave 2 so GraphQL simulation passes 1 real coin ref in `gasData.payment`
+    // (avoiding server-side multi-coin smashing and phantom `storageRebate` on live Sui mainnet).
+    if (config.operator) {
+      await ensureGasPool();
+    }
+    let simGasCoin = null;
+    if (activeGasPool && typeof activeGasPool.peekSimulationGasCoin === 'function') {
+      const candidateCoin = activeGasPool.peekSimulationGasCoin(config.maxGasBudgetMist);
+      if (candidateCoin) {
+        try {
+          digestBytes(candidateCoin.digest);
+          simGasCoin = candidateCoin;
+        } catch {
+          simGasCoin = null;
+        }
+      }
+    }
+
     // -------------------------------------------------------------------------
     // Wave 2: Bounded-Concurrency Parallel devInspect / GraphQL simulateTransaction
     //   - Eliminates serial O(K) candidate RTT loop -> 1 parallel RTT wave!
@@ -754,9 +830,15 @@ export function createSuiKeeper({
     rttMetrics.devInspectParallelWaves = Math.ceil(prepared.length / concurrency);
     rttMetrics.sequentialRounds += rttMetrics.devInspectParallelWaves;
 
+    const simOptions = {
+      gasPayment: simGasCoin ? [simGasCoin] : null,
+      allowUnfundedFallback: !config.liveArmed,
+    };
     const simOutcomes = await mapWithConcurrency(prepared, concurrency, async (item) => {
       try {
-        const inspection = await rpc.sui_devInspectTransactionBlock(config.operator, item.bytes, gasPrice);
+        const inspection = typeof rpc.simulateTransaction === 'function'
+          ? await rpc.simulateTransaction(config.operator, item.bytes, gasPrice, simOptions)
+          : await rpc.sui_devInspectTransactionBlock(config.operator, item.bytes, gasPrice);
         return { ok: true, item, inspection };
       } catch {
         return { ok: false, item, inspection: null };
@@ -777,6 +859,9 @@ export function createSuiKeeper({
       try {
         const profit = observedProfit(inspection, item.ptb);
         const grossEdgeMist = valueInMist(profit, item.ptb.assetType, item.entry.valuation);
+        const grossGasMist =
+          exactUint(inspection.effects.gasUsed?.computationCost, 'computation cost', 1n) +
+          exactUint(inspection.effects.gasUsed?.storageCost, 'storage cost', 0n);
         const quote = evaluatePtbProfitability({
           grossEdgeMist,
           gasUsed: inspection.effects.gasUsed,
@@ -791,7 +876,7 @@ export function createSuiKeeper({
           report.rejected += 1;
           continue;
         }
-        profitableCandidates.push({ item, profit, grossEdgeMist, quote });
+        profitableCandidates.push({ item, profit, grossEdgeMist, quote, grossGasMist });
       } catch {
         report.rejected += 1;
       }
@@ -799,7 +884,6 @@ export function createSuiKeeper({
 
     if (!profitableCandidates.length) return finalizeMetrics(report.reason);
 
-    await ensureGasPool();
     if (!activeGasPool) {
       report.gasPoolStatus = { source: 'CHAIN_LOAD_FAILED', error: gasPoolLoadError };
       // Live path never submits without a real leased gas coin; dry-run continues without leasing.
@@ -893,7 +977,8 @@ export function createSuiKeeper({
       shioNetMist: winner.quote.shioNetMist,
     };
 
-    if (winner.quote.gasMist >= config.maxGasBudgetMist) {
+    // Sui VM checks gross charged gas (computationCost + storageCost) against gasBudget BEFORE storageRebate is refunded.
+    if (winner.grossGasMist > config.maxGasBudgetMist) {
       return finalizeMetrics('SIMULATED_GAS_ABOVE_BUDGET');
     }
 
@@ -1616,6 +1701,7 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
       ...(deps.candidates ? { candidates: deps.candidates } : {}),
       ...(deps.breaker ? { breaker: deps.breaker } : {}),
       ...(deps.gasPool ? { gasPool: deps.gasPool } : {}),
+      ...(deps.haltFiles ? { haltFiles: deps.haltFiles } : {}),
     });
   } catch (err) {
     signer?.close?.();

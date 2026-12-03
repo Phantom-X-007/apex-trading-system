@@ -49,6 +49,8 @@ export const DISARMED_EXIT_CODE = 2;
 export const DEFAULT_PENDING_RECONCILE_GRACE_MS = 120_000;
 /** Gas telemetry older than this is "unread": the fleet supervisor sees MISSING_TELEMETRY_FAIL_CLOSED, never a breach. */
 export const GAS_TELEMETRY_MAX_AGE_MS = 30_000;
+/** Balance cache TTL ceiling, strictly below GAS_TELEMETRY_MAX_AGE_MS so cached balances never age past freshness. */
+export const MAX_BALANCE_CACHE_TTL_MS = 25_000;
 export const SHIO_EXECUTE_AUCTION_METHOD = 'shio_executeAuction';
 export const DEFAULT_SHIO_ENDPOINT = 'https://rpc.getshio.com';
 export const DEFAULT_SHIO_MAX_DELAY_MS = 500;
@@ -232,60 +234,89 @@ export function suiSignerLockPath(address, dir = DEFAULT_SIGNER_LOCK_DIR) {
   return join(dir, `.signer_lock_sui_${normalizeSuiAddress(address)}.lock`);
 }
 
-/** Remove a dead holder's lock under the exclusive reaper lock `<lock>.reap` (wx), only while it is still that holder's. */
-function reapStaleLock(file, holder, pid, isAlive) {
+const safeLstat = (file) => {
+  try {
+    return lstatSync(file, { bigint: true });
+  } catch {
+    return null;
+  }
+};
+const sameFile = (a, b) => Boolean(a && b && a.ino === b.ino && a.dev === b.dev);
+
+/**
+ * Remove a dead holder's lock under the exclusive reaper lock `<lock>.reap`. `.reap` is published atomically via a
+ * temp file + `linkSync`, and both `.reap` and `<lock>` are verified by inode (`lstatSync(..., { bigint: true })`)
+ * before every `rmSync` so concurrent reapers can never unlink a newly-linked lock or another reaper's `.reap`.
+ */
+function reapStaleLock(file, holder, holderStat, pid, isAlive) {
   const reap = `${file}.reap`;
   const take = () => {
+    const tmp = `${reap}.${pid}.${randomUUID()}.tmp`;
     try {
-      writeFileSync(reap, JSON.stringify({ pid }), { flag: 'wx', mode: 0o600 });
-      return true;
+      writeFileSync(tmp, JSON.stringify({ pid }), { flag: 'wx', mode: 0o600 });
+      const st = lstatSync(tmp, { bigint: true });
+      linkSync(tmp, reap);
+      return st;
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
-      return false;
+      return null;
+    } finally {
+      rmSync(tmp, { force: true });
     }
   };
-  if (!take()) {
+  let myReapStat = take();
+  if (!myReapStat) {
+    const staleReapStat = safeLstat(reap);
     const reaper = readLockPid(reap);
-    if (reaper == null || (reaper !== pid && isAlive(reaper))) return false; // a live (or still-writing) reaper: back off
+    if (!staleReapStat || reaper == null || (reaper !== pid && isAlive(reaper))) return false; // a live (or still-writing) reaper: back off
+    if (!sameFile(safeLstat(reap), staleReapStat)) return false;
     rmSync(reap, { force: true }); // a dead reaper's leftover
-    if (!take()) return false;
+    myReapStat = take();
+    if (!myReapStat) return false;
   }
   try {
-    if (readLockPid(file) === holder) rmSync(file, { force: true }); // never a lock a live contender took meanwhile
+    if (!sameFile(safeLstat(reap), myReapStat)) return false;
+    const currentLockStat = safeLstat(file);
+    if (!currentLockStat) return true;
+    if (!sameFile(currentLockStat, holderStat) || readLockPid(file) !== holder) return false; // replaced by a new contender
+    rmSync(file, { force: true });
     return true;
   } finally {
-    rmSync(reap, { force: true });
+    if (sameFile(safeLstat(reap), myReapStat)) rmSync(reap, { force: true });
   }
 }
 
 /**
  * Take the exclusive signer lock for `address`: a temp file hard-linked into place (atomic, fails if held). A live or
  * unreadable holder refuses; a dead holder (or a stale lock carrying this PID from a previous process) is reaped under
- * `<lock>.reap`. A second signer in the same process is refused too.
+ * `<lock>.reap` with inode verification. A second signer in the same process is refused too.
  */
 export function acquireSuiSignerLock({ address, dir = DEFAULT_SIGNER_LOCK_DIR, pid = process.pid, isAlive = pidAlive, now = Date.now } = {}) {
   const file = suiSignerLockPath(address, dir);
   const refuse = (reason) => Object.freeze({ ok: false, file, reason, release: () => false, held: () => false });
   if (LOCKS_HELD_IN_PROCESS.has(file)) return refuse('SIGNER_LOCK_HELD: this process already signs for this key');
   let released = false;
+  let myLockStat = null;
   const release = () => {
     if (released) return false;
     released = true;
     LOCKS_HELD_IN_PROCESS.delete(file);
-    if (readLockPid(file) === pid) {
+    if (sameFile(safeLstat(file), myLockStat) && readLockPid(file) === pid) {
       rmSync(file, { force: true });
       return true;
     }
     return false;
   };
-  const held = () => !released && readLockPid(file) === pid;
+  const held = () => !released && sameFile(safeLstat(file), myLockStat) && readLockPid(file) === pid;
   try {
     mkdirSync(dir, { recursive: true });
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const tmp = `${file}.${pid}.${randomUUID()}.tmp`;
       let code = null;
+      let tmpStat = null;
       try {
         writeFileSync(tmp, JSON.stringify({ pid, chain: 'sui', address: normalizeSuiAddress(address), acquiredAtUtc: new Date(now()).toISOString() }), { flag: 'wx', mode: 0o600 });
+        tmpStat = lstatSync(tmp, { bigint: true });
         linkSync(tmp, file);
       } catch (err) {
         code = err?.code || 'ERROR';
@@ -293,14 +324,18 @@ export function acquireSuiSignerLock({ address, dir = DEFAULT_SIGNER_LOCK_DIR, p
         rmSync(tmp, { force: true });
       }
       if (!code) {
+        myLockStat = tmpStat;
         LOCKS_HELD_IN_PROCESS.add(file);
         return Object.freeze({ ok: true, file, reason: null, release, held });
       }
       if (code !== 'EEXIST') return refuse(`SIGNER_LOCK_UNAVAILABLE (${code})`);
+      const holderStat = safeLstat(file);
       const holder = readLockPid(file);
+      if (!holderStat) continue;
       if (holder == null) return refuse('SIGNER_LOCK_CORRUPT: delete it once no keeper signs with this key');
       if (holder !== pid && isAlive(holder)) return refuse(`SIGNER_LOCK_HELD: pid ${holder} already signs for this key`);
-      if (!reapStaleLock(file, holder, pid, isAlive)) return refuse('SIGNER_LOCK_RACE: another keeper is reclaiming this lock');
+      if (!sameFile(safeLstat(file), holderStat)) return refuse('SIGNER_LOCK_RACE: another keeper is reclaiming this lock');
+      if (!reapStaleLock(file, holder, holderStat, pid, isAlive)) return refuse('SIGNER_LOCK_RACE: another keeper is reclaiming this lock');
     }
   } catch (err) {
     return refuse(`SIGNER_LOCK_UNAVAILABLE (${err?.code || 'ERROR'})`);
@@ -477,7 +512,9 @@ export function verifySignablePtb(kindBytes, { treasury, allowedPackages }) {
   } catch {
     return Object.freeze({ ok: false, problems: ['PTB_DECODE_FAILED'] });
   }
-  const treasuryHex = normalizeSuiAddress(treasury).slice(2);
+  const treasuryNorm = normalizeSuiAddress(treasury);
+  if (BigInt(treasuryNorm) === 0n) return Object.freeze({ ok: false, problems: Object.freeze(['ZERO_TREASURY_ADDRESS']) });
+  const treasuryHex = treasuryNorm.slice(2);
   const allowed = allowedPackages instanceof Set ? allowedPackages : new Set();
   if (allowed.size === 0) problems.push('PACKAGE_ALLOWLIST_REQUIRED');
   kind.commands.forEach((command, index) => {
@@ -692,7 +729,9 @@ export function createLiveSuiSigner({
   const address = normalizeSuiAddress(keypair.address);
   if (!config.operator || normalizeSuiAddress(config.operator) !== address) throw refuse('SUI_MEV_OPERATOR must equal the signing key address');
   const treasury = config.treasury ? normalizeSuiAddress(config.treasury) : null;
-  if (!treasury || treasury === address) throw refuse('a treasury distinct from the operator is required');
+  if (!treasury || BigInt(treasury) === 0n || treasury === address) {
+    throw refuse('a non-zero treasury distinct from the operator is required');
+  }
   for (const fn of ['simulateTransactionData', 'executeTransaction', 'getTransactionEffects']) {
     if (typeof rpc?.[fn] !== 'function') throw refuse(`RPC transport lacks ${fn}`);
   }

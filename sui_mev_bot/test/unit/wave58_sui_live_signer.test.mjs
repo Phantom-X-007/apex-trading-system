@@ -18,17 +18,20 @@ import {
   fromBase58, objectDigest, option, string, suiAddress, toBase58, u128, u16, u256, u32, u64, u8, uleb128, vector,
 } from '../../sui_bcs_ptb.mjs';
 import {
-  LIVE_BROADCAST_CAPABLE, SHIO_EXECUTE_AUCTION_METHOD, acquireSuiSignerLock, buildFrozenPtbExecutionRequest, checkHaltFiles,
-  createLiveSuiSigner, createPtbSubmissionSeam, createShioClient, createSuiGasTelemetry, durableAtomicWrite,
+  LIVE_BROADCAST_CAPABLE, MAX_BALANCE_CACHE_TTL_MS, SHIO_EXECUTE_AUCTION_METHOD, acquireSuiSignerLock, buildFrozenPtbExecutionRequest,
+  checkHaltFiles, createLiveSuiSigner, createPtbSubmissionSeam, createShioClient, createSuiGasTelemetry, durableAtomicWrite,
   enforceLiveArmingPreflight, suiSignerLockPath, validateShioEndpoint, verifySignablePtb,
 } from '../../ptb_signer_seam.mjs';
-import { createSuiStreamingTransport, makeSuiGraphqlClient, makeSuiRpc, normalizeCoinsPage } from '../../sui_rpc.mjs';
+import {
+  MAINNET_GENESIS_DIGEST_BASE58, MAINNET_GENESIS_DIGEST_HEX, createSuiStreamingTransport, makeSuiGraphqlClient, makeSuiRpc,
+  normalizeCoinsPage, normalizeGraphqlChainIdentifier,
+} from '../../sui_rpc.mjs';
 import {
   createSuiLiveCandidateProducer, evaluateGates, loadSuiRouteRegistry, validateSuiRouteRegistry,
 } from '../../sui_live_candidate_producer.mjs';
-import { buildDeepBookLstArbPtb, buildLendingLiquidationPtb, encodePtb, validateHotPotatoBalance } from '../../ptb_builder.mjs';
+import { buildDeepBookLstArbPtb, buildLendingLiquidationPtb, encodePtb, suiGasMist, validateHotPotatoBalance } from '../../ptb_builder.mjs';
 import { SuiGasCoinPoolN16 } from '../../gas_coin_pool_n16.mjs';
-import { createSuiBreaker, loadSuiConfig, runCli } from '../../sui_keeper.mjs';
+import { createSuiBreaker, createSuiKeeper, loadSuiConfig, runCli } from '../../sui_keeper.mjs';
 import { FLEET, evaluateGasFloor } from '../../../deploy/fleet_supervisor.mjs';
 
 const NOW = 1_796_266_000_000;
@@ -1086,6 +1089,7 @@ function makeChainMock({ objects = chainObjects(), stateDir = null, executeFails
     switch (op) {
       case 'ApexChainId': return gqlReply({ chainIdentifier: '35834a8a' });
       case 'ApexTickSnapshot': return gqlReply({ checkpoint: checkpoint(), address: { balance: { totalBalance: balance, coinType: { repr: SUI_FULL } } } });
+      case 'ApexBalance': return gqlReply({ address: { balance: { totalBalance: balance, coinType: { repr: SUI_FULL } } } });
       case 'ApexCheckpointHeader': return gqlReply({ checkpoint: checkpoint() });
       case 'ApexRefGasPrice': return gqlReply({ epoch: { epochId: 700, referenceGasPrice: '750' } });
       case 'ApexMultiGetObjects': return gqlReply({ multiGetObjects: body.variables.keys.map((k) => objects[k.address] ?? null) });
@@ -1389,4 +1393,264 @@ test('seam: a live signer rejection after journaling clears the journal and rele
   assert.equal(pool.activeLeaseCount(), 0);
   assert.equal(pool.availableCoinCount(), 1, 'nothing was signed: the coin is immediately reusable');
   assert.deepEqual(report.lastSubmission, { status: 'not_sent', reason: 'GLOBAL_HALT', txDigest: digestOf(21) });
+});
+
+// =================================================================================================================
+// 9. Wave 58 PR-B7 Review Regressions (Mainnet Base58 chainIdentifier, reconciliation gas refresh, 1-coin sim,
+//    gross gas budget, .reap inode verification, zero-treasury & external-signer GLOBAL_HALT)
+// =================================================================================================================
+
+test('GraphQL chainIdentifier accepts live Sui Mainnet Base58 genesis digest and rejects spoofed prefix-matching digests', async () => {
+  assert.equal(MAINNET_GENESIS_DIGEST_BASE58, '4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S');
+  assert.equal(fromBase58(MAINNET_GENESIS_DIGEST_BASE58).toString('hex'), MAINNET_GENESIS_DIGEST_HEX);
+  assert.equal(normalizeGraphqlChainIdentifier(MAINNET_GENESIS_DIGEST_BASE58, '35834a8a'), '35834a8a');
+  assert.equal(normalizeGraphqlChainIdentifier('35834a8a', '35834a8a'), '35834a8a');
+
+  // Spoofed 32-byte Base58 digest sharing the exact 4-byte mainnet prefix `35834a8a` MUST fail closed!
+  const spoofedMainnet = toBase58(Buffer.concat([Buffer.from('35834a8a', 'hex'), Buffer.alloc(28, 0xaa)]));
+  assert.throws(() => normalizeGraphqlChainIdentifier(spoofedMainnet, '35834a8a'), /Unexpected Sui chain/);
+  assert.throws(() => normalizeGraphqlChainIdentifier(toBase58(Buffer.alloc(31, 0x35)), '35834a8a'), /Unexpected Sui chain/);
+  assert.throws(() => normalizeGraphqlChainIdentifier('deadbeef', '35834a8a'), /Unexpected Sui chain/);
+
+  // Non-mainnet custom chainId (e.g. testnet) accepts a 32-byte Base58 digest whose first 4 bytes match.
+  const customB58 = toBase58(Buffer.concat([Buffer.from('4c78adac', 'hex'), Buffer.alloc(28, 0x55)]));
+  assert.equal(normalizeGraphqlChainIdentifier(customB58, '4c78adac'), '4c78adac');
+
+  // Live GraphQL client returning Base58 genesis digest verifies cleanly and exposes `'35834a8a'` to sui_keeper.
+  const mainnetClient = makeSuiGraphqlClient('https://sui-gql.test/graphql', {
+    fetch: async () => gqlReply({ chainIdentifier: MAINNET_GENESIS_DIGEST_BASE58 }),
+  });
+  assert.equal(await mainnetClient.verify(), '35834a8a');
+  assert.equal(await mainnetClient.sui_getChainIdentifier(), '35834a8a');
+
+  const spoofedClient = makeSuiGraphqlClient('https://sui-gql.test/graphql', {
+    fetch: async () => gqlReply({ chainIdentifier: spoofedMainnet }),
+  });
+  await assert.rejects(spoofedClient.verify(), /Unexpected Sui chain/);
+});
+
+test('reconciliation ticks refresh operator SUI balance to prevent armed fleet_supervisor false-halt; balance cache TTL <= 25s', async (t) => {
+  assert.equal(MAX_BALANCE_CACHE_TTL_MS, 25_000);
+  assert.equal(loadSuiConfig({ SUI_MEV_BALANCE_CACHE_TTL_MS: '25000' }).balanceCacheTtlMs, 25_000);
+  assert.throws(() => loadSuiConfig({ SUI_MEV_BALANCE_CACHE_TTL_MS: '25001' }), /balance cache TTL/);
+  assert.throws(() => loadSuiConfig({ SUI_MEV_BALANCE_CACHE_TTL_MS: '60000' }), /balance cache TTL/);
+
+  const dir = temp(t, 'sui-b7-reconcile-gas-');
+  const stateDir = join(dir, 'state', 'paper', 'sui_mev_bot');
+  const lockDir = join(dir, 'locks');
+  let clock = NOW;
+  let balanceMist = 6_000_000_000n;
+  let balanceReads = 0;
+
+  const mock = makeChainMock({ stateDir, executeFails: true, lookupLanded: false });
+  const baseFetch = mock.fetch;
+  const fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.query?.includes('ApexBalance')) {
+      balanceReads += 1;
+      return gqlReply({ address: { balance: { totalBalance: balanceMist.toString(), coinType: { repr: SUI_FULL } } } });
+    }
+    return baseFetch(url, init);
+  };
+
+  const config = loadSuiConfig({
+    SUI_MEV_LIVE_ARMED: '1',
+    SUI_MEV_OPERATOR: OPERATOR,
+    SUI_MEV_TREASURY: TREASURY,
+    SUI_MEV_STATE_DIR: stateDir,
+    SUI_MEV_SIGNER_LOCK_DIR: lockDir,
+    SUI_MEV_MAX_GAS_BUDGET_MIST: '5000000',
+  });
+  const rpc = createSuiStreamingTransport({ urls: ['https://sui-gql.test/graphql'], fetch, now: () => clock, simulationGasBudgetMist: 5_000_000n });
+  const gasTelemetry = createSuiGasTelemetry({ now: () => clock, floorMist: config.minOperatorSui });
+  const haltFiles = [join(dir, 'state', 'paper', 'GLOBAL_HALT'), join(stateDir, 'HALT')];
+  const signer = createLiveSuiSigner({
+    config, rpc, keypair: operatorKeypair(), gasTelemetry, haltFiles, signerLockDir: lockDir,
+    allowedPackages: [DEEPBOOK_PKG, CETUS_PKG, HAEDAL_PKG], env: {}, now: () => clock, sleep: async () => {},
+  });
+  t.after(() => signer.close());
+
+  const keeper = createSuiKeeper({
+    config, rpc, signer, gasTelemetry, haltFiles, now: () => clock,
+    candidates: async () => [{ kind: 'lst', plan: lstPlan(), checkpoint: '900', oracleMs: clock - 10 }],
+  });
+
+  // Tick 1: broadcast fails ambiguously -> submission_pending stays on disk.
+  const first = await keeper.tick();
+  assert.equal(first.reason, 'SUBMISSION_RECONCILIATION_REQUIRED');
+  assert.equal(existsSync(join(stateDir, 'submission_pending')), true);
+
+  // Advance well past GAS_TELEMETRY_MAX_AGE_MS (30s) while still inside the 120s reconciliation grace window.
+  const spec = FLEET.find((b) => b.id === 'sui_mev_bot');
+  for (const [advanceMs, nextBal] of [[45_000, 5_900_000_000n], [90_000, 5_850_000_000n]]) {
+    clock = NOW + advanceMs;
+    balanceMist = nextBal;
+    const rep = await keeper.tick();
+    assert.equal(rep.reason, 'SUBMISSION_RECONCILIATION_REQUIRED');
+    const diskStatus = JSON.parse(readFileSync(join(stateDir, 'keeper_status.json'), 'utf8'));
+    assert.equal(diskStatus.gas_balance_base_units, nextBal.toString());
+    assert.equal(diskStatus.gasObservedAtMs, clock);
+    assert.equal(evaluateGasFloor(spec, diskStatus, { liveArmed: true, now: clock }).status, 'OK');
+  }
+  assert.equal(balanceReads, 2, 'reconciliation ticks refreshed operator balance via ApexBalance');
+  assert.equal(mock.ops('ApexExecuteTransaction').length, 1, 'zero re-sends during reconciliation');
+});
+
+test('Wave-2 sim passes 1 real gas coin, empty-payment clamps phantom coin-smash storageRebate, and gross gas > budget is rejected', async (t) => {
+  // (a) Wave-2 simulation passes 1 real gas coin ref in gasData.payment when pool is loaded.
+  const fx = cliFixture(t, { shio: false });
+  const mock = makeChainMock({ stateDir: fx.stateDir });
+  const res = await runArmedOnce(fx, mock);
+  assert.equal(res.code, 0);
+  const scanSims = mock.ops('ApexSimulateTransaction');
+  assert.equal(scanSims.length, 3);
+  for (const simCall of scanSims) {
+    const decoded = decodeTransactionData(simCall.variables.transaction.bcs.value);
+    assert.equal(decoded.gasData.payment.length, 1, 'Wave-2 sim passes 1 real gas coin so doGasSelection smashes 0 coins');
+    assert.equal(decoded.gasData.payment[0].objectId, COIN_A);
+    assert.equal(decoded.gasData.payment[0].version, '700');
+    assert.equal(decoded.gasData.payment[0].digest, digestOf(3));
+  }
+
+  // (b) Empty-payment simulateKind clamps phantom coin-smash storageRebate (never negative gasMist) and supports
+  //     disarmed unfunded fallback (checksEnabled: false, doGasSelection: false) ONLY when allowUnfundedFallback=true.
+  const kindB64 = encodePtb(buildDeepBookLstArbPtb(lstPlan()));
+  const smashGas = { computationCost: '1000000', storageCost: '2000000', storageRebate: '32000000' };
+  const smashClient = makeSuiGraphqlClient('https://sui-gql.test/graphql', {
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.query.includes('chainIdentifier')) return gqlReply({ chainIdentifier: '35834a8a' });
+      return gqlReply({ simulateTransaction: { effects: { status: 'SUCCESS', executionError: null, gasEffects: { gasSummary: smashGas } }, outputs: [] } });
+    },
+  });
+  const emptySim = await smashClient.simulateKind(OPERATOR, kindB64, '750');
+  assert.equal(emptySim.effects.gasUsed.storageRebate, '2000000', 'phantom coin-smash rebate clamped to storageCost');
+  assert.equal(suiGasMist(emptySim.effects.gasUsed), 1_000_000n, 'empty-payment gasMist is never negative');
+  const paidSim = await smashClient.simulateKind(OPERATOR, kindB64, '750', {
+    gasPayment: [{ objectId: COIN_A, version: '700', digest: digestOf(3) }],
+  });
+  assert.equal(paidSim.effects.gasUsed.storageRebate, '32000000', '1-coin simulation preserves real storage rebates');
+
+  const unfundedOps = [];
+  const unfundedClient = makeSuiGraphqlClient('https://sui-gql.test/graphql', {
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const op = /query\s+(\w+)/.exec(body.query)?.[1];
+      unfundedOps.push(op);
+      if (op === 'ApexChainId') return gqlReply({ chainIdentifier: '35834a8a' });
+      if (op === 'ApexSimulateTransaction') return { ok: true, json: async () => ({ errors: [{ message: 'BAD_USER_INPUT: no gas coins' }] }) };
+      if (op === 'ApexSimulateUnfundedScan') {
+        assert.ok(body.query.includes('checksEnabled: false, doGasSelection: false'));
+        return gqlReply({ simulateTransaction: { effects: { status: 'SUCCESS', executionError: null, gasEffects: { gasSummary: smashGas } }, outputs: [] } });
+      }
+      return { ok: false, json: async () => ({}) };
+    },
+  });
+  await assert.rejects(unfundedClient.simulateKind(OPERATOR, kindB64, '750', { allowUnfundedFallback: false }), /simulateTransaction failed/);
+  const paperFallback = await unfundedClient.simulateKind(OPERATOR, kindB64, '750', { allowUnfundedFallback: true });
+  assert.equal(paperFallback.effects.status.status, 'success');
+  assert.equal(suiGasMist(paperFallback.effects.gasUsed), 1_000_000n);
+  assert.ok(unfundedOps.includes('ApexSimulateUnfundedScan'));
+
+  // (c) Armed keeper rejects gross charged gas (computationCost + storageCost > maxGasBudgetMist) even when a large
+  //     storageRebate makes net gasMist small!
+  const grossDir = temp(t, 'sui-b7-gross-gas-');
+  const grossState = join(grossDir, 'state', 'paper', 'sui_mev_bot');
+  let signedCount = 0;
+  const grossProfit = Buffer.alloc(8);
+  grossProfit.writeBigUInt64LE(20_000_000n);
+  const grossResults = [];
+  grossResults[buildDeepBookLstArbPtb(lstPlan()).profitResult] = { returnValues: [[Array.from(grossProfit), 'u64']] };
+  const grossKeeper = createSuiKeeper({
+    config: loadSuiConfig({
+      SUI_MEV_LIVE_ARMED: '1',
+      SUI_MEV_OPERATOR: OPERATOR,
+      SUI_MEV_TREASURY: TREASURY,
+      SUI_MEV_STATE_DIR: grossState,
+      SUI_MEV_MAX_GAS_BUDGET_MIST: '5000000',
+    }),
+    rpc: {
+      sui_getChainIdentifier: async () => '35834a8a',
+      sui_getLatestCheckpointSequenceNumber: async () => '900',
+      sui_getCheckpoint: async () => ({ sequenceNumber: '900', timestampMs: String(NOW - 10) }),
+      sui_getReferenceGasPrice: async () => '750',
+      suix_getBalance: async () => ({ totalBalance: '6000000000', coinType: SUI }),
+      suix_getCoins: async () => ({ data: [{ coinObjectId: COIN_A, version: '700', digest: digestOf(3), balance: '3000000000' }], nextCursor: null, hasNextPage: false }),
+      // Gross = 4,000,000 + 2,000,000 = 6,000,000 > 5,000,000 budget, while net = 100,000 << 5,000,000!
+      sui_devInspectTransactionBlock: async () => ({
+        effects: { status: { status: 'success' }, gasUsed: { computationCost: '4000000', storageCost: '2000000', storageRebate: '5900000' } },
+        results: grossResults,
+      }),
+    },
+    candidates: async () => [{ kind: 'lst', plan: lstPlan(), checkpoint: '900', oracleMs: NOW - 10 }],
+    verifyTreasury: async () => true,
+    signer: async () => { signedCount += 1; return { status: 'success' }; },
+    now: () => NOW,
+  });
+  const grossReport = await grossKeeper.tick();
+  assert.equal(grossReport.reason, 'SIMULATED_GAS_ABOVE_BUDGET');
+  assert.equal(signedCount, 0);
+});
+
+test('signer lock inode verification prevents unlinking a newly-linked lock even with the same PID', (t) => {
+  const dir = temp(t, 'sui-b7-ino-');
+  const file = suiSignerLockPath(OPERATOR, dir);
+  const first = acquireSuiSignerLock({ address: OPERATOR, dir, pid: 8001, isAlive: () => false, now: () => NOW });
+  assert.equal(first.ok, true);
+  assert.equal(first.held(), true);
+  // Replace lock file with a brand-new inode carrying the exact same PID (simulating a concurrent contender).
+  rmSync(file, { force: true });
+  writeFileSync(file, JSON.stringify({ pid: 8001, replaced: true }));
+  assert.equal(first.held(), false, 'held() detects inode replacement even when PID matches');
+  assert.equal(first.release(), false, 'release() refuses to unlink a replaced inode');
+  assert.equal(existsSync(file), true, 'replacement lock stays intact');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).replaced, true);
+  assert.deepEqual(readdirSync(dir).filter((name) => name.includes('.tmp') || name.endsWith('.reap')), []);
+});
+
+test('zero-address treasury is rejected in live signer + verifySignablePtb; external armed signer enforces GLOBAL_HALT', async (t) => {
+  const dir = temp(t, 'sui-b7-zero-halt-');
+  const keypair = operatorKeypair();
+  const base = {
+    config: {
+      ...loadSuiConfig({ SUI_MEV_LIVE_ARMED: '1', SUI_MEV_OPERATOR: OPERATOR, SUI_MEV_TREASURY: TREASURY, SUI_MEV_STATE_DIR: join(dir, 'state') }),
+      treasury: '0x0',
+    },
+    rpc: { simulateTransactionData: async () => null, executeTransaction: async () => null, getTransactionEffects: async () => null },
+    keypair,
+    gasTelemetry: createSuiGasTelemetry({ now: () => NOW }),
+    signerLockDir: join(dir, 'locks'),
+    allowedPackages: [CETUS_PKG],
+    haltFiles: [],
+  };
+  assert.throws(() => createLiveSuiSigner(base), /non-zero treasury/);
+  assert.throws(() => createLiveSuiSigner({ ...base, config: { ...base.config, treasury: `0x${'00'.repeat(32)}` } }), /non-zero treasury/);
+  assert.deepEqual(
+    verifySignablePtb(encodePtb(buildDeepBookLstArbPtb(lstPlan())), { treasury: '0x0', allowedPackages: new Set([DEEPBOOK_PKG, CETUS_PKG, HAEDAL_PKG]) }).problems,
+    ['ZERO_TREASURY_ADDRESS'],
+  );
+
+  // External callback signer (!liveSignerWired) armed in createSuiKeeper must still enforce GLOBAL_HALT.
+  const paperDir = join(dir, 'state', 'paper');
+  const stateDir = join(paperDir, 'sui_mev_bot');
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(join(paperDir, 'GLOBAL_HALT'), 'fleet global halt');
+  let extSigned = 0;
+  const extKeeper = createSuiKeeper({
+    config: loadSuiConfig({ SUI_MEV_LIVE_ARMED: '1', SUI_MEV_OPERATOR: OPERATOR, SUI_MEV_TREASURY: TREASURY, SUI_MEV_STATE_DIR: stateDir }),
+    rpc: {
+      sui_getChainIdentifier: async () => '35834a8a',
+      sui_getLatestCheckpointSequenceNumber: async () => '900',
+      sui_getCheckpoint: async () => ({ sequenceNumber: '900', timestampMs: String(NOW - 10) }),
+      sui_getReferenceGasPrice: async () => '750',
+      suix_getBalance: async () => ({ totalBalance: '6000000000', coinType: SUI }),
+    },
+    candidates: async () => [{ kind: 'lst', plan: lstPlan(), checkpoint: '900', oracleMs: NOW - 10 }],
+    verifyTreasury: async () => true,
+    signer: async () => { extSigned += 1; return { status: 'success' }; },
+    now: () => NOW,
+  });
+  const halted = await extKeeper.tick();
+  assert.equal(halted.reason, 'GLOBAL_HALT');
+  assert.equal(extSigned, 0);
 });

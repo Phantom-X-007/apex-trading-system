@@ -2,12 +2,17 @@ import { Buffer } from 'node:buffer';
 
 import {
   encodeTransactionData,
+  fromBase58,
   fromBase64Strict,
   normalizeSuiAddress,
   sameTypeTag,
 } from './sui_bcs_ptb.mjs';
 
 export const MAINNET_CHAIN_IDENTIFIER = '35834a8a';
+// Live Sui Mainnet GraphQL `query { chainIdentifier }` returns the 32-byte Base58 genesis checkpoint digest
+// whose first 4 bytes are `35834a8a`.
+export const MAINNET_GENESIS_DIGEST_HEX = '35834a8ac17ca48fb14ac8f99c17c98747e95dd07294ae41a46b382246a4499b';
+export const MAINNET_GENESIS_DIGEST_BASE58 = '4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S';
 export const DEFAULT_GRAPHQL_URL = 'https://graphql.mainnet.sui.io/graphql';
 // Wave 58: the public JSON-RPC fullnode answers `-32601` (method not found) for the JSON-RPC API. The default is the
 // Sui GraphQL mainnet endpoint; the public legacy JSON-RPC host is refused unless APEX_SUI_ALLOW_LEGACY_JSONRPC=1.
@@ -448,6 +453,38 @@ const GQL_SIMULATE_TX_QUERY = `query ApexSimulateTransaction($transaction: JSON!
   }
 }`;
 
+// Paper-only fallback when an unfunded sender has no gas coins and `doGasSelection: true` rejects (BAD_USER_INPUT).
+const GQL_SIMULATE_UNFUNDED_SCAN_QUERY = `query ApexSimulateUnfundedScan($transaction: JSON!) {
+  simulateTransaction(transaction: $transaction, checksEnabled: false, doGasSelection: false) {
+    effects {
+      status
+      executionError {
+        message
+      }
+      gasEffects {
+        gasSummary {
+          computationCost
+          storageCost
+          storageRebate
+        }
+      }
+    }
+    outputs {
+      returnValues {
+        argument {
+          __typename
+        }
+        value {
+          type {
+            repr
+          }
+          bcs
+        }
+      }
+    }
+  }
+}`;
+
 // Wave 58 PR-B7: the live schema has no `Address.coins`; owned SUI coins are `Address.objects` filtered by the
 // `0x2::coin::Coin<T>` type, and a coin's balance is the u64 after its 32-byte UID in the object's BCS contents.
 const GQL_COINS_QUERY = `query ApexCoins($owner: SuiAddress!, $coinStructType: String!, $first: Int!, $after: String) {
@@ -582,18 +619,87 @@ export function graphqlSimulationTransactionArg(txBytesB64) {
 }
 
 /**
- * Wrap dev-inspect `TransactionKind` bytes into `TransactionData` (empty gas payment, sender-owned gas, `budget`) so
- * GraphQL `simulateTransaction(..., doGasSelection: true)` can select gas itself. Mainnet rejects bare kind bytes
- * ("field: bcs ... remaining input").
+ * Normalize GraphQL `chainIdentifier` to its 8-hex-char chain id (e.g. `35834a8a`).
+ * Live Sui Mainnet GraphQL returns the 32-byte Base58 genesis checkpoint digest; mock/JSON-RPC responses return the
+ * 8-hex prefix directly. When expecting mainnet (`35834a8a`), a Base58 digest MUST match the full 32-byte mainnet
+ * genesis digest (a spoofed digest that merely shares the 4-byte prefix is rejected).
  */
-export function wrapKindForGraphqlSimulation(kindBytesB64, sender, gasPrice, budget = DEFAULT_SIMULATION_GAS_BUDGET_MIST) {
+export function normalizeGraphqlChainIdentifier(raw, expectedChainId = MAINNET_CHAIN_IDENTIFIER, origin = 'Sui GraphQL') {
+  if (typeof raw !== 'string') throw error(`Unexpected Sui chain at ${origin}`);
+  const value = raw.trim();
+  if (/^[a-f0-9]{8}$/.test(value)) {
+    if (value !== expectedChainId) throw error(`Unexpected Sui chain at ${origin}`);
+    return value;
+  }
+  if (TX_DIGEST_RE.test(value)) {
+    let bytes;
+    try {
+      bytes = fromBase58(value);
+    } catch {
+      throw error(`Unexpected Sui chain at ${origin}`);
+    }
+    if (bytes.length !== 32) throw error(`Unexpected Sui chain at ${origin}`);
+    const hex = bytes.toString('hex');
+    const prefix = bytes.subarray(0, 4).toString('hex');
+    if (expectedChainId === MAINNET_CHAIN_IDENTIFIER) {
+      if (hex !== MAINNET_GENESIS_DIGEST_HEX) throw error(`Unexpected Sui chain at ${origin}`);
+      return prefix;
+    }
+    if (prefix !== expectedChainId) throw error(`Unexpected Sui chain at ${origin}`);
+    return prefix;
+  }
+  throw error(`Unexpected Sui chain at ${origin}`);
+}
+
+/**
+ * Wrap dev-inspect `TransactionKind` bytes into `TransactionData` (1 real gas coin ref when supplied, or empty gas
+ * payment for gas-selected scan simulation). Passing 1 real gas coin makes `doGasSelection: true` a no-op on mainnet
+ * so the node does not smash multiple operator coins and fabricate phantom `storageRebate`.
+ */
+export function wrapKindForGraphqlSimulation(
+  kindBytesB64,
+  sender,
+  gasPrice,
+  budget = DEFAULT_SIMULATION_GAS_BUDGET_MIST,
+  { gasPayment = null } = {},
+) {
+  const payment = Array.isArray(gasPayment)
+    ? gasPayment.slice(0, 1)
+    : (gasPayment && typeof gasPayment === 'object' ? [gasPayment] : []);
   const bytes = encodeTransactionData({
     kindBytes: fromBase64Strict(kindBytesB64, 'transaction kind bytes'),
     sender: normalizeSuiAddress(sender),
-    gasData: { payment: [], owner: normalizeSuiAddress(sender), price: parseExactUint(gasPrice, 'gas price', 1n), budget },
+    gasData: { payment, owner: normalizeSuiAddress(sender), price: parseExactUint(gasPrice, 'gas price', 1n), budget },
     expiration: null,
   });
   return bytes.toString('base64');
+}
+
+/**
+ * When GraphQL simulates with `payment: []`, server-side gas selection can smash 20+ gas coins and credit phantom
+ * `storageRebate` (turning net gas negative). Clamp `storageRebate <= storageCost` so empty-payment scans can never
+ * report negative net gas or erase real computation cost.
+ */
+function clampEmptyPaymentGasUsed(sim) {
+  const gas = sim?.effects?.gasUsed;
+  if (!gas || typeof gas !== 'object') return sim;
+  try {
+    const storageCost = parseExactUint(gas.storageCost ?? '0', 'storage cost', 0n);
+    const storageRebate = parseExactUint(gas.storageRebate ?? '0', 'storage rebate', 0n);
+    if (storageRebate <= storageCost) return sim;
+    return {
+      ...sim,
+      effects: {
+        ...sim.effects,
+        gasUsed: {
+          ...gas,
+          storageRebate: storageCost.toString(),
+        },
+      },
+    };
+  } catch {
+    return sim;
+  }
 }
 
 function coinBalanceFromContents(contents, coinObjectId, coinType) {
@@ -909,11 +1015,7 @@ export function makeSuiGraphqlClient(url, {
 
   function verify() {
     verified ??= gql(GQL_CHAIN_ID_QUERY, undefined, 'chainIdentifier').then((data) => {
-      if (data.chainIdentifier !== chainIdentifier) {
-        verified = undefined;
-        throw error(`Unexpected Sui chain at ${origin}`);
-      }
-      return data.chainIdentifier;
+      return normalizeGraphqlChainIdentifier(data.chainIdentifier, chainIdentifier, origin);
     }).catch((err) => {
       verified = undefined;
       throw err;
@@ -953,9 +1055,28 @@ export function makeSuiGraphqlClient(url, {
     return normalizeGraphqlSimulation(data.simulateTransaction);
   }
 
-  /** Dev-inspect semantics (TransactionKind bytes): wrapped into gas-selected TransactionData for GraphQL. */
-  async function simulateKind(sender, kindBytesB64, gasPrice) {
-    return simulateTransaction(sender, wrapKindForGraphqlSimulation(kindBytesB64, sender, gasPrice, simulationBudget), gasPrice);
+  /**
+   * Dev-inspect semantics (TransactionKind bytes): wrapped into TransactionData for GraphQL.
+   * When `gasPayment` supplies 1 real gas coin ref, `doGasSelection: true` is a no-op on mainnet (0 coins smashed).
+   * When `gasPayment` is empty, phantom coin-smash `storageRebate` is clamped (`<= storageCost`), and in disarmed
+   * paper mode (`allowUnfundedFallback: true`) an unfunded sender falls back to `checksEnabled: false, doGasSelection: false`.
+   */
+  async function simulateKind(sender, kindBytesB64, gasPrice, { gasPayment = null, allowUnfundedFallback = false } = {}) {
+    const hasPayment = Array.isArray(gasPayment) ? gasPayment.length > 0 : Boolean(gasPayment && typeof gasPayment === 'object');
+    const wrapped = wrapKindForGraphqlSimulation(kindBytesB64, sender, gasPrice, simulationBudget, { gasPayment });
+    try {
+      const sim = await simulateTransaction(sender, wrapped, gasPrice);
+      return hasPayment ? sim : clampEmptyPaymentGasUsed(sim);
+    } catch (err) {
+      if (hasPayment || allowUnfundedFallback !== true) throw err;
+      await verify();
+      const data = await gql(
+        GQL_SIMULATE_UNFUNDED_SCAN_QUERY,
+        { transaction: graphqlSimulationTransactionArg(wrapped) },
+        'simulateUnfundedScan',
+      );
+      return clampEmptyPaymentGasUsed(normalizeGraphqlSimulation(data.simulateTransaction));
+    }
   }
 
   /** Exact dry run of signed-to-be TransactionData bytes (no gas selection); returns `{ ...simulation, executed }`. */
@@ -1482,11 +1603,11 @@ export function createSuiStreamingTransport({
     });
   }
 
-  /** Dev-inspect a TransactionKind (GraphQL endpoints wrap it into gas-selected TransactionData). */
-  async function simulateTransaction(sender, txBytesB64, gasPrice) {
+  /** Dev-inspect a TransactionKind (GraphQL endpoints wrap it into TransactionData, passing 1 gas coin when supplied). */
+  async function simulateTransaction(sender, txBytesB64, gasPrice, opts = {}) {
     return callWithFailover('simulateTransaction', (ep) => {
       if (typeof ep.simulateKind === 'function') {
-        return ep.simulateKind(sender, txBytesB64, gasPrice);
+        return ep.simulateKind(sender, txBytesB64, gasPrice, opts);
       }
       return ep.sui_devInspectTransactionBlock(sender, txBytesB64, gasPrice);
     });
