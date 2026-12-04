@@ -6,50 +6,78 @@ their composition root: a runner the owner later arms calls these builders inste
 
   build_deribit_vol_executor    hedge_position_reader = HLPerpPositionReader(HL transport), option_position_reader = the Deribit
                                 transport's private/get_position, status_path = ROOT/state/live/stage5_7_status.json
-  build_prediction_arb_executor position_reader = PredictionPositionReader over the SAME Polymarket / Kalshi transports, status_path
-  build_defi_clmm_executor      signer_address = resolve_signer_address(...) (refused to build on None), status_path
-  rebalance_with_expected_out   RebalancePlan.expected_amounts_out from the exact Uniswap V3 burn math (None: the plan goes unbound
-                                and the executor refuses it, EXPECTED_AMOUNTS_OUT_INVALID)
-  rail_adapter / build_fleet_reconciler / reconcile_boot / reconcile_periodic
+  build_prediction_arb_executor position_reader = PredictionPositionReader over the SAME Polymarket / Kalshi transports; refused
+                                unless each transport enforces COUNSEL_ELIGIBILITY_REQUIRED and the owner's hash-pinned counsel record
+                                it names (APEX_<VENUE>_COUNSEL_RECORD + _SHA256 in the transport's env) validates today (W62 B2)
+  stage7_reduction_targets / build_stage7_relay / build_evm_fanout
+                                relay I9 (W62 C1): reduction_targets = the pools / position managers pinned in the rail's
+                                contract_allowlist + the owner's tokens; foreign_signer_allowlist (I11) passed through, default empty
+  stage7_signer_kwargs / Stage7TxSigner
+                                STAGE7_SIGNER_REQUIRED_KWARGS for EvmEip1559Signer (W62 B3): the deleverage calls, approval_spenders
+                                = pools + position managers, the owner's book-sized approval cap; the adapter is the executor's tx_signer
+  EvmChainProbe                 the Stage 7 chain_probe (W62 A-2): read-only JSON-RPC (eth_chainId / eth_getBlockByNumber /
+                                eth_getTransactionCount / eth_getTransactionReceipt), nonce read AT the head block it reports, the
+                                chain id the node answers and the address echoed back
+  build_defi_clmm_executor      all of the above verified, signer_address agreed (resolve_signer_address), status_path; the executor's
+                                own boot check (the relay proves the deleverage shapes) runs here, never during an emergency
+  stage7_deleverage             the HF deleverage with a STABLE intent key per (chain, signer, position, plan's lowest nonce)
+  rebalance_with_expected_out   RebalancePlan.expected_amounts_out from the exact Uniswap V3 burn math
+  rail_adapter / build_fleet_reconciler / reconcile_boot / reconcile_periodic / opening_size
                                 RailAdapter.owns = CloidOwnership; hl_core_prefixes only on the one core-loop adapter (rail
                                 HL_UNIVERSAL_PERP_HIP3, APEX_HOST_ID set and not shared); intents = this machine's exch_stops; receipts
-                                under ROOT/state/mainnet_fleet (what /api/live/fleet_reconcile reads)
+                                and RAIL_HALT_<rail> / RAIL_HOLD_<rail> under ROOT/state/mainnet_fleet (what /api/live/fleet_reconcile
+                                and MainnetRailHandler read); openings sized by opening_clip (a half-open breaker opens at 25 %)
   ws_state_cache / okx_runner / binance_user_stream_runner
                                 status_path = ROOT/state/live/ws_health.json; OKX parser ct_val from OkxCtValProvider; Binance USD-M
                                 user stream URL = BinanceListenKeyUrl (resolved at every connect, key never stored)
   attach_relay_status           MultiBuilderRelayFanout.publish_status_to(ROOT/state/live/relay_fanout.json)
-  with_spot_held_frac / plan_carry_cycle
-                                BridgeInputs.spot_held_frac = HypeSpotHeldFracReader(HYPE mid, carry capital), read every cycle
+  with_spot_held_frac / build_carry_planner
+                                BridgeInputs.spot_held_frac read every cycle; positions + positions_ms from the caller's venue-reconciled
+                                position read every cycle (W62 A-10: without positions_ms the bridge never escalates a stuck reduction)
 
-ARMING (nothing here sets, flips or defaults any flag). An object that can SEND (an executor; a reconciler cancel / unwind callable) is
-built only when the process-level arming act is present: APEX_MAINNET_MODE exactly LIVE_MAINNET_CANARY or LIVE_MAINNET_FULL
-(mainnet_fleet_wiring). Without it the executor builders return None and the adapters carry no cancel / unwind: nothing that can
-send exists. With it an executor still opens nothing until its own flag (APEX_STAGE5_DERIBIT_VOL_ARMED, APEX_STAGE6_PREDICTION_ARB_ARMED,
+ARMING (nothing here sets, flips or defaults any flag). An object that can SEND (an executor, a relay / fanout, a reconciler cancel /
+unwind callable) is built only when the process-level arming act is present: APEX_MAINNET_MODE exactly LIVE_MAINNET_CANARY or
+LIVE_MAINNET_FULL (mainnet_fleet_wiring). Without it those builders return None and the adapters carry no cancel / unwind: nothing that
+can send exists. With it an executor still opens nothing until its own flag (APEX_STAGE5_DERIBIT_VOL_ARMED, APEX_STAGE6_PREDICTION_ARB_ARMED,
 APEX_DEFI_YIELD_LIVE_ARMED), its rail's and its transport's flags are each exactly "1"; the per-executor flag is deliberately NOT a build
 gate, so taking it away stops openings while flatten / exits / the health-factor deleverage watchdog stay alive (risk reductions are
-never blocked). WS runners and the carry helpers are read-only and are built in any mode (the runners open nothing unless
-allow_network is True; it defaults to False here).
+never blocked). The chain probe, WS runners and the carry helpers are read-only and are built in any mode (network off by default).
+Every address a send-capable builder binds (HL account, Polymarket address / funder, Stage 7 signer and relay sender) is checked
+against state/mainnet/config.json forbidden_addresses (W62 I-4); unified-account-only is mainnet readiness's `mode` item, not re-read here.
 
-STATE TRANSITIONS  mode env absent/other -> NOT_BUILT (None / no cancel) | mode env live -> BUILT(providers + status_path) -> the
-  consumer's own gates decide every send. A provider answering unknown (None) reaches the consumer unchanged: it never becomes 0.
+STATE TRANSITIONS  mode env absent/other -> NOT_BUILT (None / no cancel) | mode env live -> every required provider / record present
+  and valid -> BUILT(providers + status_path) -> the consumer's own gates decide every send; any missing -> WiringRefused(code), nothing
+  built. A provider answering unknown (None) reaches the consumer unchanged: it never becomes 0.
 INVARIANTS  W1 nothing able to send is built without the mode env; W2 every built Stage 5-7 executor has its readers and a status_path,
-  a Stage 7 executor only with an agreed signer address; W3 at most one adapter claims the HL core-loop prefixes, and only with an
-  explicit, unshared APEX_HOST_ID; W4 status files are exactly the paths apex/live/live_status_feeds reads (one writing process each).
-FAILURE MODES  provider raises / unreadable -> None -> the consumer halts + RECONCILE_REQUIRED, FOREIGN_ORDER, HYPE holds;
-  signer sources disagree / unknown -> WiringRefused (no executor); host id missing or shared -> WiringRefused (no core adapter);
-  status write fails -> counted by the publisher, never raised into a send; crash -> nothing here holds state (consumers' journals do).
+  a Stage 6 executor only over counsel-gated transports with a valid record, a Stage 7 executor only with an agreed signer address, a
+  probe, a policy-bound signer and a relay whose reduction_targets are the rail's pinned contracts; W3 at most one adapter claims the HL
+  core-loop prefixes, and only with an explicit, unshared APEX_HOST_ID; W4 status files are exactly the paths apex/live/live_status_feeds
+  reads (one writing process each); W5 every attempt of one HF deleverage carries one intent key (no per-block / per-tick key);
+  W6 no builder fabricates a counsel record, a key, an address or a cap: each is the owner's input, passed through and checked.
+FAILURE MODES  provider raises / unreadable -> None -> the consumer halts + RECONCILE_REQUIRED, FOREIGN_ORDER, HYPE holds, the
+  deleverage stays lookup-first; signer sources disagree / unknown, a missing probe / policy / record / pin / host id, a relay that cannot
+  prove the deleverage -> WiringRefused at build (never in an emergency); status write fails -> counted by the publisher, never raised
+  into a send; crash -> nothing here holds state (consumers' journals do; the intent key is re-derived from the same inputs).
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 from dataclasses import replace
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
+from . import deribit_mt5_pred_transports as PT
 from . import fleet_reconciler as fr
 from . import hl_carry_and_fade_bridge as br
+from . import live_signers as LS
 from . import live_status_feeds as LSF
 from . import live_ws_streams as W
+from . import mainnet as MN
+from . import onchain_relay_transports as R
 from . import stage5_7_live_executors as S
 from . import w60_wiring_providers as P
 from .mainnet_fleet_wiring import DEFAULT_STATE_DIR as FLEET_STATE_DIR
@@ -62,13 +90,19 @@ STRICT_MAINNET_ONLY = True
 DEFAULT_ROOT = Path(__file__).resolve().parents[2]      # == apex.app.data.ROOT, the root /api/live/* reads under
 HOST_ID_ENV = "APEX_HOST_ID"
 CORE_LOOP_RAIL = "HL_UNIVERSAL_PERP_HIP3"               # the core loop (apex/live/mainnet.py) trades on the Hyperliquid account
+SEL_REPAY, SEL_WITHDRAW = "0x573ade81", "0x69328dec"    # Aave v3 / HyperLend repay / withdraw: the executor's boot-check shapes
+PROBE_METHODS = frozenset({"eth_chainId", "eth_getBlockByNumber", "eth_getTransactionCount", "eth_getTransactionReceipt"})
+MAX_PROBE_HASHES = 64
+_ADDR = re.compile(r"0x[0-9a-fA-F]{40}")
+_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
+_QTY = re.compile(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})")
 
 
 class WiringRefused(ValueError):
-    """A wiring the owner's rules forbid; the message is a stable code. Nothing was built."""
+    """A wiring the owner's rules forbid; .code is a stable code. Nothing was built."""
 
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
         self.code = code
 
 
@@ -93,7 +127,19 @@ def status_paths(root: Any = None, env: Optional[Mapping[str, str]] = None) -> d
             "fleet_reconcile": Path(fleet_dir) if fleet_dir else r / FLEET_STATE_DIR}
 
 
-# ============================================================================================== Stage 5-7 executors
+def check_separation(addresses: Iterable[Any], mainnet_cfg: Optional[Mapping[str, Any]] = None) -> None:
+    """W62 I-4 three-plane isolation: no address a send-capable object binds may be on config.json forbidden_addresses (Intafaced's
+    builder-fee address first). The list is read with mainnet.separation itself; a malformed list refuses (fail closed)."""
+    cfg = MN.config() if mainnet_cfg is None else mainnet_cfg
+    forbidden = cfg.get("forbidden_addresses", []) if isinstance(cfg, Mapping) else None
+    if not MN.separation({"forbidden_addresses": forbidden})[0]:
+        raise WiringRefused("FORBIDDEN_ADDRESSES_INVALID")
+    for a in addresses:
+        if isinstance(a, str) and a and not MN.separation({"forbidden_addresses": forbidden, "address": a})[0]:
+            raise WiringRefused("FORBIDDEN_ADDRESS_IN_USE")
+
+
+# ============================================================================================== Stage 5-6 executors
 def _provider(build: Callable[[], Any], code: str) -> Any:
     try:
         return build()
@@ -102,37 +148,284 @@ def _provider(build: Callable[[], Any], code: str) -> Any:
 
 
 def build_deribit_vol_executor(rail: Any, transport: Any, hedge_router: Any, *, hl_transport: Any,
-                               env: Optional[Mapping[str, str]] = None, root: Any = None, **kw: Any) -> Optional[S.DeribitVolLiveExecutor]:
+                               env: Optional[Mapping[str, str]] = None, root: Any = None,
+                               mainnet_cfg: Optional[Mapping[str, Any]] = None, **kw: Any) -> Optional[S.DeribitVolLiveExecutor]:
     """Stage 5 with both position readers and its status board; None (nothing built) outside a live mode."""
     if not live_mode(env):
         return None
     hedge_reader = _provider(lambda: P.HLPerpPositionReader.from_transport(hl_transport), "HEDGE_POSITION_READER_UNAVAILABLE")
+    check_separation([hedge_reader.user], mainnet_cfg)
     return S.DeribitVolLiveExecutor(rail, transport, hedge_router, env=env, hedge_position_reader=hedge_reader,
                                     option_position_reader=P.deribit_option_position_reader(transport),
                                     status_path=status_paths(root)["stage5_7"], **kw)
 
 
+def check_counsel_eligibility(transport: Any, venue: str, today: Optional[date] = None) -> None:
+    """W62 B2: an opening-capable prediction transport must enforce COUNSEL_ELIGIBILITY_REQUIRED itself, and the owner's counsel
+    record its env names must validate now (same loader, same env the transport reads on every opening). Nothing is minted here."""
+    tag = venue.upper()
+    if getattr(transport, "NEEDS_ELIGIBILITY", None) is not True or getattr(transport, "VENUE", None) != venue:
+        raise WiringRefused(f"{tag}_ELIGIBILITY_GATE_MISSING")
+    try:
+        PT.load_counsel_record(venue, transport._env_now(), today or datetime.now(timezone.utc).date())
+    except PT.TransportBlocked as e:
+        raise WiringRefused(f"{tag}_{e.reason}") from None
+    except Exception:
+        raise WiringRefused(f"{tag}_COUNSEL_RECORD_UNREADABLE") from None
+    why = transport.block_reason("send")
+    if why:
+        raise WiringRefused(f"{tag}_TRANSPORT_BLOCKED", str(why)[:40])        # e.g. no HTTP client: no geoblock answer, no exit
+
+
 def build_prediction_arb_executor(rail: Any, polymarket: Any, kalshi: Any, *, env: Optional[Mapping[str, str]] = None,
-                                  root: Any = None, **kw: Any) -> Optional[S.PredictionArbLiveExecutor]:
-    """Stage 6 whose share reader goes through the very transports it trades on; None outside a live mode."""
+                                  root: Any = None, today: Optional[date] = None,
+                                  mainnet_cfg: Optional[Mapping[str, Any]] = None, **kw: Any) -> Optional[S.PredictionArbLiveExecutor]:
+    """Stage 6 whose share reader goes through the very transports it trades on; None outside a live mode; WiringRefused unless both
+    transports are counsel-gated with a valid owner record (the Polymarket geoblock is then checked live on every opening)."""
     if not live_mode(env):
         return None
+    check_counsel_eligibility(polymarket, PT.POLYMARKET_VENUE, today)
+    check_counsel_eligibility(kalshi, PT.KALSHI_VENUE, today)
+    check_separation([getattr(polymarket, "address", None), getattr(polymarket, "funder", None)], mainnet_cfg)
     return S.PredictionArbLiveExecutor(rail, polymarket, kalshi, env=env,
                                        position_reader=P.PredictionPositionReader(polymarket=polymarket, kalshi=kalshi),
                                        status_path=status_paths(root)["stage5_7"], **kw)
 
 
-def build_defi_clmm_executor(rail: Any, relay: Any, *, tx_signer: Any, eth_call_simulator: Any, configured_signer: Optional[str] = None,
-                             env: Optional[Mapping[str, str]] = None, root: Any = None, **kw: Any) -> Optional[S.DefiClmmYieldLiveExecutor]:
-    """Stage 7 bound to the one signer address every source agrees on; WiringRefused when they disagree or none states one (the
-    executor would otherwise fall back to a guess). None outside a live mode."""
+# ============================================================================================== Stage 7
+def _addrs(xs: Any, code: str) -> Tuple[str, ...]:
+    if isinstance(xs, (str, bytes)) or not isinstance(xs, (list, tuple, set, frozenset)) \
+            or any(not isinstance(a, str) or not _ADDR.fullmatch(a) or int(a, 16) == 0 for a in xs):
+        raise WiringRefused(code)
+    return tuple(sorted({a.lower() for a in xs}))
+
+
+def stage7_reduction_targets(rail: Any, tokens: Sequence[str]) -> Dict[str, Tuple[str, ...]]:
+    """relay I9 reduction_targets from the ONE source the executor checks: the pools / position managers pinned in the rail's
+    contract_allowlist (the owner's), plus the owner's debt / collateral tokens. No pins or no tokens: refused."""
+    pinned = getattr(rail, "_allow", None) or {}
+    pools = tuple(sorted({a for p in S.EVM_PROTOCOLS - S.EVM_CLMM_PROTOCOLS for a in pinned.get(p, ())}))
+    npms = tuple(sorted({a for p in S.EVM_CLMM_PROTOCOLS for a in pinned.get(p, ())}))
+    if not pools and not npms:
+        raise WiringRefused("STAGE7_CONTRACT_ALLOWLIST_REQUIRED")
+    toks = _addrs(tokens, "STAGE7_TOKENS_REQUIRED")
+    if not toks:
+        raise WiringRefused("STAGE7_TOKENS_REQUIRED")
+    return {"pools": pools, "position_managers": npms, "tokens": toks}
+
+
+def _relay_kw(rail: Any, tokens: Sequence[str], foreign_signer_allowlist: Sequence[str], kw: Mapping[str, Any]) -> dict:
+    if "reduction_targets" in kw:
+        raise WiringRefused("REDUCTION_TARGETS_FROM_RAIL_ONLY")
+    return {**kw, "reduction_targets": stage7_reduction_targets(rail, tokens),
+            "foreign_signer_allowlist": list(foreign_signer_allowlist)}
+
+
+def build_stage7_relay(rail: Any, *, tokens: Sequence[str], env: Optional[Mapping[str, str]] = None,
+                       foreign_signer_allowlist: Sequence[str] = (), **relay_kw: Any) -> Optional[R.EvmPrivateRelayTransport]:
+    """The Stage 7 private relay with reduction_targets = the rail's pinned contracts (so its deleverage is a PROVEN reduction) and the
+    owner's foreign_signer_allowlist (default empty). None outside a live mode."""
     if not live_mode(env):
         return None
+    return R.EvmPrivateRelayTransport(env=env, **_relay_kw(rail, tokens, foreign_signer_allowlist, relay_kw))
+
+
+def build_evm_fanout(rail: Any, *, tokens: Sequence[str], env: Optional[Mapping[str, str]] = None, root: Any = None,
+                     foreign_signer_allowlist: Sequence[str] = (), **fanout_kw: Any) -> Optional[R.MultiBuilderRelayFanout]:
+    """Ethereum multi-builder fanout, every leg with the same rail-derived reduction_targets and allowlist, publishing its status to
+    /api/live/relay_fanout. None outside a live mode."""
+    if not live_mode(env):
+        return None
+    fan = R.MultiBuilderRelayFanout.for_ethereum_builders(env=env, **_relay_kw(rail, tokens, foreign_signer_allowlist, fanout_kw))
+    return attach_relay_status(fan, root=root)
+
+
+def stage7_signer_kwargs(rail: Any, *, tokens: Sequence[str], max_approval_amount: int,
+                         extra_calls: Optional[Mapping[str, Iterable[str]]] = None) -> dict:
+    """The live_signers.STAGE7_SIGNER_REQUIRED_KWARGS for EvmEip1559Signer: allowed_calls = (token, approve), (pool, repay / withdraw),
+    (NPM, decreaseLiquidity / collect) + the owner's extra calls (openings, mint); approval_spenders = pools + NPMs; max_approval_amount
+    = the owner's figure sized to the book (no default: an 18-dec debt above 1e6 units exceeds live_signers' 1e24 default)."""
+    if type(max_approval_amount) is not int or not 0 < max_approval_amount < 2 ** 128:
+        raise WiringRefused("STAGE7_APPROVAL_CAP_REQUIRED")
+    t = stage7_reduction_targets(rail, tokens)
+    calls: Dict[str, set] = {}
+    for to, sels in [*((a, (S.SEL_APPROVE,)) for a in t["tokens"]), *((a, (SEL_REPAY, SEL_WITHDRAW)) for a in t["pools"]),
+                     *((a, (S.SEL_DECREASE_LIQUIDITY, S.SEL_COLLECT)) for a in t["position_managers"]),
+                     *((extra_calls or {}).items())]:
+        if isinstance(sels, (str, bytes)):
+            raise WiringRefused("STAGE7_EXTRA_CALLS_INVALID")
+        key = str(to).lower()
+        calls[key] = calls.get(key, set()) | {str(s).lower() for s in sels}
+    values = ({k: sorted(v) for k, v in sorted(calls.items())}, list(t["pools"] + t["position_managers"]), max_approval_amount)
+    return dict(zip(LS.STAGE7_SIGNER_REQUIRED_KWARGS, values))
+
+
+def _policy_problem(policy: Any, targets: Mapping[str, Sequence[str]], cap: Any) -> Optional[str]:
+    if not isinstance(policy, LS.EvmCallPolicy):
+        return "STAGE7_SIGNER_POLICY_REQUIRED"
+    if policy.allow_any_call is not False:
+        return "STAGE7_SIGNER_ALLOW_ANY_CALL"
+    have = {(to.lower(), sel) for to, sel in policy.allowed_calls}
+    need = {(a, S.SEL_APPROVE[2:]) for a in targets["tokens"]} | {(a, s[2:]) for a in targets["pools"] for s in (SEL_REPAY, SEL_WITHDRAW)} \
+        | {(a, s[2:]) for a in targets["position_managers"] for s in (S.SEL_DECREASE_LIQUIDITY, S.SEL_COLLECT)}
+    if not need <= have:
+        return "STAGE7_SIGNER_DELEVERAGE_CALLS_MISSING"
+    if not set(targets["pools"]) | set(targets["position_managers"]) <= {a.lower() for a in policy.approval_spenders}:
+        return "STAGE7_SIGNER_APPROVAL_SPENDERS_MISSING"
+    if type(cap) is not int or policy.max_approval_amount != cap:
+        return "STAGE7_SIGNER_APPROVAL_CAP_MISMATCH"
+    return None
+
+
+class Stage7TxSigner:
+    """The executor's tx_signer over a policy-bound EvmEip1559Signer: EvmTx -> {"raw_tx", "tx_hash"}. The key stays in the signer."""
+
+    def __init__(self, signer: Any) -> None:
+        if not isinstance(signer, LS.EvmEip1559Signer):
+            raise WiringRefused("STAGE7_EVM_SIGNER_REQUIRED")
+        self._signer = signer
+
+    @property
+    def address(self) -> str:
+        return self._signer.address
+
+    @property
+    def call_policy(self) -> LS.EvmCallPolicy:
+        return self._signer.call_policy
+
+    def __call__(self, tx: S.EvmTx) -> Dict[str, str]:
+        s = self._signer.sign_transaction({"type": 2, "chainId": tx.chain_id, "nonce": tx.nonce, "to": tx.to, "value": tx.value_wei,
+                                           "data": tx.data, "gas": tx.gas_limit, "maxFeePerGas": tx.max_fee_per_gas_wei,
+                                           "maxPriorityFeePerGas": tx.max_priority_fee_per_gas_wei})
+        return {"raw_tx": s.raw_tx, "tx_hash": s.tx_hash}
+
+
+def _qty(v: Any) -> int:
+    if not isinstance(v, str) or not _QTY.fullmatch(v):
+        raise ValueError("RPC_QUANTITY_INVALID")
+    return int(v, 16)
+
+
+class EvmChainProbe:
+    """Stage 7 chain_probe (W62 A-2), read-only: only PROBE_METHODS ever leave the process, over the same pinned-DNS HTTPS path and
+    SSRF guard as the relay. One answer is bound to one block: the nonce is read AT the head block it reports (read_block ==
+    head_block); the chain id is the node's own eth_chainId (the executor rejects another chain); the address is echoed. A receipt
+    seen after that block still counts as "maybe landed" (safe side). Anything odd raises, which the executor reads as unknown."""
+
+    def __init__(self, rpc_url: str, allowed_hosts: Sequence[str], *, allow_network: bool = False, poster: Optional[R.Poster] = None,
+                 timeout_s: int = 10, test_allow_private_hosts: bool = False) -> None:
+        if allow_network is not True and allow_network is not False:
+            raise WiringRefused("ALLOW_NETWORK_NOT_BOOL")
+        if test_allow_private_hosts is True and poster is None:
+            raise WiringRefused("TEST_PRIVATE_HOSTS_REQUIRE_MOCK_POSTER")
+        if isinstance(allowed_hosts, (str, bytes)) or type(timeout_s) is not int or not 1 <= timeout_s <= 60:
+            raise WiringRefused("CHAIN_PROBE_CONFIG_INVALID")
+        self.endpoint = R.validate_relay_url(rpc_url, frozenset(str(h).lower() for h in allowed_hosts),
+                                             allow_private_for_tests=test_allow_private_hosts is True)
+        self.allow_network, self._poster, self._timeout_s = allow_network, poster, timeout_s
+
+    @classmethod
+    def from_relay(cls, relay: Any, **kw: Any) -> "EvmChainProbe":
+        """The relay's own balance RPC (already host-allowlisted) as the read path."""
+        ep = relay.balance_rpc
+        return cls(ep.url, [ep.host], **kw)
+
+    def _rpc(self, method: str, params: list) -> Any:
+        if method not in PROBE_METHODS:
+            raise R.TransportBlocked("METHOD_FORBIDDEN", method)
+        if self.allow_network is not True:
+            raise R.TransportBlocked("NETWORK_NOT_ALLOWED")
+        body = R.canonical_json(R.rpc_payload(method, params))
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        status, raw = (self._poster(self.endpoint.url, body, headers) if self._poster is not None
+                       else R.https_post_pinned(self.endpoint.url, body, headers, self._timeout_s))
+        if type(status) is not int or status != 200:
+            raise R.TransportBlocked("HTTP_STATUS")
+        reply = R.parse_reply(raw)
+        if not isinstance(reply, dict) or reply.get("error") is not None or "result" not in reply:
+            raise R.TransportBlocked("MALFORMED_REPLY")
+        return reply["result"]
+
+    def __call__(self, req: Mapping[str, Any]) -> Dict[str, Any]:
+        address, hashes = req.get("address"), req.get("tx_hashes", [])
+        if not (isinstance(address, str) and _ADDR.fullmatch(address)) or not isinstance(hashes, list) \
+                or len(hashes) > MAX_PROBE_HASHES or any(not (isinstance(h, str) and _HASH.fullmatch(h)) for h in hashes):
+            raise ValueError("PROBE_REQUEST_INVALID")
+        chain_id = _qty(self._rpc("eth_chainId", []))
+        blk = self._rpc("eth_getBlockByNumber", ["latest", False])
+        if not isinstance(blk, Mapping):
+            raise ValueError("BLOCK_MALFORMED")
+        head, ts = _qty(blk.get("number")), _qty(blk.get("timestamp"))
+        nonce = _qty(self._rpc("eth_getTransactionCount", [address.lower(), hex(head)]))
+        receipts: Dict[str, bool] = {}
+        for h in hashes:
+            r = self._rpc("eth_getTransactionReceipt", [h])
+            if r is not None and not (isinstance(r, Mapping) and str(r.get("transactionHash", "")).lower() == h.lower()):
+                raise ValueError("RECEIPT_MALFORMED")
+            receipts[h] = r is not None
+        return {"chain_id": chain_id, "address": address.lower(), "head_block": head, "read_block": head, "head_timestamp": ts,
+                "nonce": nonce, "receipts": receipts}
+
+
+def build_defi_clmm_executor(rail: Any, relay: Any, *, tx_signer: Any, eth_call_simulator: Any, chain_probe: Any,
+                             tokens: Sequence[str], max_approval_amount: int, configured_signer: Optional[str] = None,
+                             env: Optional[Mapping[str, str]] = None, root: Any = None,
+                             mainnet_cfg: Optional[Mapping[str, Any]] = None, **kw: Any) -> Optional[S.DefiClmmYieldLiveExecutor]:
+    """Stage 7, every W62 requirement checked at build: the relay's reduction_targets are the rail's pinned contracts and it may use
+    the network; a network-enabled EvmChainProbe; a signer whose call policy covers the deleverage with approval_spenders = pools +
+    NPMs and exactly the owner's approval cap; the one signer address every source agrees on, none forbidden; the executor's own boot
+    proof of the deleverage shapes. Any gap: WiringRefused, nothing built. None outside a live mode."""
+    if not live_mode(env):
+        return None
+    targets = stage7_reduction_targets(rail, tokens)
+    have = getattr(relay, "reduction_targets", None)
+    if not isinstance(have, Mapping) or {k: frozenset(v) for k, v in targets.items()} != {k: frozenset(v) for k, v in have.items()}:
+        raise WiringRefused("RELAY_REDUCTION_TARGETS_MISMATCH")
+    try:
+        net = relay.posture().get("allow_network") is True
+    except Exception:
+        net = False
+    if not net:
+        raise WiringRefused("RELAY_NETWORK_DISABLED")                          # its deleverage could never leave the process
+    if not isinstance(chain_probe, EvmChainProbe):
+        raise WiringRefused("CHAIN_PROBE_REQUIRED")
+    if chain_probe.allow_network is not True:
+        raise WiringRefused("CHAIN_PROBE_NETWORK_DISABLED")
+    why = _policy_problem(getattr(tx_signer, "call_policy", None), targets, max_approval_amount)
+    if why:
+        raise WiringRefused(why)
     addr, why = P.resolve_signer_address(tx_signer, relay, configured_signer)
     if addr is None:
         raise WiringRefused(why)
-    return S.DefiClmmYieldLiveExecutor(rail, relay, tx_signer=tx_signer, eth_call_simulator=eth_call_simulator, env=env,
-                                       signer_address=addr, status_path=status_paths(root)["stage5_7"], **kw)
+    check_separation([addr, getattr(relay, "sender_address", None)], mainnet_cfg)
+    try:
+        return S.DefiClmmYieldLiveExecutor(rail, relay, tx_signer=tx_signer, eth_call_simulator=eth_call_simulator, env=env,
+                                           signer_address=addr, chain_probe=chain_probe, status_path=status_paths(root)["stage5_7"],
+                                           **kw)
+    except S.ExecutorConfigError as e:
+        raise WiringRefused("STAGE7_EXECUTOR_BOOT_REFUSED", str(e)[:120]) from None
+
+
+def deleverage_intent_key(chain_id: int, signer: str, protocol: str, contract: str, nonce: int) -> str:
+    """One key per (chain, signer, position, the plan's lowest nonce). Every retry of an unlanded deleverage re-reads the same confirmed
+    nonce, so it keeps the key (and the executor pins the expired attempt's nonces); once one lands the nonce moves and the next
+    emergency is a new key. A stale (lower) nonce read maps to an earlier key, whose attempts answer lookup-first: never a resend."""
+    body = f"apex.w62.deleverage|{chain_id}|{str(signer).lower()}|{protocol}|{str(contract).lower()}|{nonce}"
+    return "hfd." + hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()[:40]
+
+
+def stage7_deleverage(executor: S.DefiClmmYieldLiveExecutor, telemetry: S.HealthTelemetry, plan: S.DeleveragePlan) -> Any:
+    """check_and_deleverage with the derived key in place of whatever key the caller set (a per-block / per-tick key is never used).
+    A plan whose nonces cannot be read goes as it came: the executor refuses it itself (TX_* before DELEVERAGE_INTENT_KEY_REQUIRED)."""
+    if isinstance(plan, S.DeleveragePlan) and isinstance(telemetry, S.HealthTelemetry):
+        try:
+            nonces = [tx.nonce for tx in plan.txs]
+            if nonces and all(type(n) is int and n >= 0 for n in nonces) and executor.signer_address:
+                plan = replace(plan, intent_key=deleverage_intent_key(executor.chain_id, executor.signer_address, telemetry.protocol,
+                                                                      telemetry.contract, min(nonces)))
+        except Exception:
+            pass
+    return executor.check_and_deleverage(telemetry, plan)
 
 
 def rebalance_with_expected_out(executor: S.DefiClmmYieldLiveExecutor, pos: S.ClmmPosition, plan: S.RebalancePlan, *,
@@ -177,13 +470,25 @@ def rail_adapter(rail: str, *, read_positions: Callable[[], Iterable[Any]], read
 
 def build_fleet_reconciler(adapters: Sequence[fr.RailAdapter], *, root: Any = None, env: Optional[Mapping[str, str]] = None,
                            **kw: Any) -> fr.FleetReconciler:
-    """The reconciler over the wired adapters, its receipt under ROOT/state/mainnet_fleet (the launcher's dir and the reader's)."""
+    """The reconciler over the wired adapters; its receipt and RAIL_HALT_<rail> / RAIL_HOLD_<rail> files under ROOT/state/mainnet_fleet
+    (the launcher's dir, MainnetRailHandler's and the /api/live reader's)."""
     core = [a for a in adapters if isinstance(getattr(a, "owns", None), P.CloidOwnership) and a.owns.hl_core_prefixes]
     if len(core) > 1:
         raise WiringRefused("CORE_LOOP_PREFIXES_ON_MORE_THAN_ONE_ADAPTER")
     if any(not isinstance(getattr(a, "owns", None), P.CloidOwnership) for a in adapters):
         raise WiringRefused("ADAPTER_OWNS_NOT_CLOID_OWNERSHIP")
     return fr.FleetReconciler(status_paths(root, env)["fleet_reconcile"], adapters=adapters, **kw)
+
+
+def opening_size(reconciler: fr.FleetReconciler, rail: str, size: Any, *, now_ms: int) -> Tuple[Decimal, str]:
+    """(the size an opening may use, reason): size x opening_clip (1 when clear, 0.25 while the rail's slippage breaker is HALF_OPEN,
+    0 otherwise). The one gate a reduced-size caller uses (W62 #565): never opening_allowed or the RAIL_HALT / RAIL_HOLD files alone.
+    Reductions never ask (reduction_allowed is always True). A float / bool / non-finite size opens nothing."""
+    if isinstance(size, bool) or not isinstance(size, (int, Decimal)) or (isinstance(size, Decimal) and not size.is_finite()) \
+            or size < 0:
+        return Decimal(0), "SIZE_INVALID"
+    clip, why = reconciler.opening_clip(rail, now_ms=now_ms)
+    return Decimal(size) * clip, why
 
 
 def stop_intents(stops_state_dir: Optional[Path], env: Optional[Mapping[str, str]] = None) -> tuple:
@@ -243,15 +548,45 @@ def with_spot_held_frac(inp: br.BridgeInputs, reader: P.HypeSpotHeldFracReader) 
     return replace(inp, spot_held_frac=frac)
 
 
-def plan_carry_cycle(bridge: br.HlCarryAndFadeBridge, inp: br.BridgeInputs, flags: br.BridgeFlags, now_ms: int,
-                     reader: P.HypeSpotHeldFracReader) -> br.BridgePlan:
-    return bridge.plan(with_spot_held_frac(inp, reader), flags, now_ms)
+class CarryPlanner:
+    """One bridge cycle: positions + positions_ms from the caller's venue-reconciled position read (W62 A-10 B8: the strategy's own
+    signed qty per symbol, every fill of it, a lost answer included, and this machine's wall ms of the venue read), spot_held_frac read
+    now. An unreadable or malformed position read leaves the caller's positions with positions_ms None: the bridge then holds a stuck
+    reduction and alerts instead of escalating it (never a read time it did not see)."""
+
+    def __init__(self, bridge: Any, spot_reader: P.HypeSpotHeldFracReader,
+                 positions_reader: Callable[[], Tuple[Mapping[str, Mapping[str, Decimal]], int]]) -> None:
+        self.bridge, self.spot_reader, self.positions_reader = bridge, spot_reader, positions_reader
+
+    def plan(self, inp: br.BridgeInputs, flags: br.BridgeFlags, now_ms: int) -> Any:
+        positions, read_ms = inp.positions, None
+        try:
+            got = self.positions_reader()
+            if isinstance(got, tuple) and len(got) == 2 and isinstance(got[0], Mapping) and type(got[1]) is int:
+                positions, read_ms = got
+        except Exception:
+            pass
+        return self.bridge.plan(with_spot_held_frac(replace(inp, positions=positions, positions_ms=read_ms), self.spot_reader),
+                                flags, now_ms)
+
+
+def build_carry_planner(bridge: Any, *, spot_reader: Any, positions_reader: Any) -> CarryPlanner:
+    """Refused at build without a bridge, a HypeSpotHeldFracReader or a venue-reconciled positions reader."""
+    if not callable(getattr(bridge, "plan", None)):
+        raise WiringRefused("BRIDGE_REQUIRED")
+    if not isinstance(spot_reader, P.HypeSpotHeldFracReader):
+        raise WiringRefused("HYPE_SPOT_READER_REQUIRED")
+    if not callable(positions_reader):
+        raise WiringRefused("BRIDGE_POSITIONS_READER_REQUIRED")
+    return CarryPlanner(bridge, spot_reader, positions_reader)
 
 
 __all__ = [
-    "CORE_LOOP_RAIL", "DEFAULT_ROOT", "EXECUTION_MODE", "HOST_ID_ENV", "LIVE_ORDER_CAPABLE", "STRICT_MAINNET_ONLY", "WiringRefused",
-    "attach_relay_status", "binance_user_stream_runner", "build_defi_clmm_executor", "build_deribit_vol_executor",
-    "build_fleet_reconciler", "build_prediction_arb_executor", "core_host_id", "live_mode", "okx_runner", "plan_carry_cycle",
-    "rail_adapter", "rebalance_with_expected_out", "reconcile_boot", "reconcile_periodic", "status_paths", "stop_intents",
-    "with_spot_held_frac", "ws_state_cache",
+    "CORE_LOOP_RAIL", "DEFAULT_ROOT", "EXECUTION_MODE", "HOST_ID_ENV", "LIVE_ORDER_CAPABLE", "PROBE_METHODS", "STRICT_MAINNET_ONLY",
+    "CarryPlanner", "EvmChainProbe", "Stage7TxSigner", "WiringRefused", "attach_relay_status", "binance_user_stream_runner",
+    "build_carry_planner", "build_defi_clmm_executor", "build_deribit_vol_executor", "build_evm_fanout", "build_fleet_reconciler",
+    "build_prediction_arb_executor", "build_stage7_relay", "check_counsel_eligibility", "check_separation", "core_host_id",
+    "deleverage_intent_key", "live_mode", "okx_runner", "opening_size", "rail_adapter", "rebalance_with_expected_out",
+    "reconcile_boot", "reconcile_periodic", "stage7_deleverage", "stage7_reduction_targets", "stage7_signer_kwargs", "status_paths",
+    "stop_intents", "with_spot_held_frac", "ws_state_cache",
 ]
