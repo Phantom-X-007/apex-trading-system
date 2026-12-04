@@ -1860,7 +1860,7 @@ class DefiClmmYieldLiveExecutor:
                 return DefiReceipt("DELEVERAGE_ATTEMPTS_EXHAUSTED", (f"ATTEMPTS:{MAX_DELEVERAGE_ATTEMPTS}", "RECONCILE_REQUIRED"),
                                    triggered_by=tuple(why))
             if dead_block is not None and plan.window.target_block <= dead_block:
-                # the same txs at the same block and timestamps are the same bundle id, which the relay already holds as failed
+                # the same txs at the same block and timestamps are the same bundle id, which the relay may hold as failed
                 return DefiReceipt("DELEVERAGE_RETRY_NEEDS_NEW_TARGET_BLOCK",
                                    (f"PRIOR_ATTEMPT_NOT_BROADCAST:target_block={dead_block}",), triggered_by=tuple(why))
             if pinned is not None and _tx_slots(plan.txs) != pinned:
