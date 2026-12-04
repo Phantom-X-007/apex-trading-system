@@ -75,3 +75,11 @@ A gross edge (`t > 2` before cost) that turns non-positive net is reported as `R
 
 **A FAIL closes S3 session selection on Binance hourly at the HL base maker tier** (the remaining routes are a cheaper fee tier, which is not
 verified in the repo, or a different clock: S1 on HL xyz). No threshold, session list, refit date or fill parameter is changed after a result.
+
+## Result, 2026-12-04 (appended after the run; nothing above was changed)
+
+`s3_session_selection` **FAILS on all three books**; the full table and reading are in `docs/pending/W61_RESEARCH_GAP_AUDIT.md` section 4
+(report: the PC's `reports/s3_session_selection.json`, sha256 `e9c2dafd6772ae443b0296f78f39ed0aba74040266dc48d5f3584e9e4f38db3f`).
+Walk-forward maker-queue Sharpe: basket +0.08, BTC +0.58, ETH -0.08 (bar 0.75); max drawdown 47-79 % (bar 25 %); PBO 0.05-0.13; causality
+proof passes and its negative control is caught. From 2023 every book picks `weekday_utc_long`, which is long market beta, not a session.
+Per the registration, S3 session selection on Binance hourly at the HL base maker tier is closed.
