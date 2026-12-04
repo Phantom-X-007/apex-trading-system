@@ -161,15 +161,23 @@ def o4_alert(root: Path, *, env: Optional[Mapping[str, str]] = None, now: Option
         l_reason, l_doc, l_age = "GATE_PATH_ENV_NOT_SET_IN_APP", None, None
         doc, reason, age, src = s_doc, s_reason, s_age, O4_ALERT.name
     pdoc = _status_doc(root / O4_STATUS)
+    p_action = (pdoc or {}).get("action") if isinstance(pdoc, dict) else None
+    p_live = p_action.get("live") if isinstance(p_action, dict) else None
+    # The writer's own (unsealed) status says it is armed, but the gate path is not visible in this app process: the runners'
+    # gate file may be stale and blocking every opening order, so the shadow file must not show green. This can only move the
+    # answer AWAY from green, so an unsealed source is acceptable here.
+    armed_elsewhere = not gate_env and p_live is not None and p_live != "not_armed"
+    if armed_elsewhere:
+        doc, reason, age, src = None, "ARMED_WRITER_GATE_PATH_NOT_VISIBLE_IN_APP", None, O4_STATUS.name
     env_info = {"arm_env_present": arm_env, "gate_path_env_present": bool(gate_env),
                 "env_scope": "this app process only; the writer and the runners may run with another environment"}
     common = {"armed": True if l_doc is not None else None,
-              "mode": "ARMED_LIVE" if l_doc is not None else ("SHADOW" if not gate_env and s_doc is not None else None),
+              "mode": "ARMED_LIVE" if l_doc is not None else ("SHADOW" if not gate_env and not armed_elsewhere and s_doc is not None else None),
               "shadow": {"status": OK if s_doc is not None else UNKNOWN, "reason": s_reason, "age_s": s_age},
               "live": {"status": OK if l_doc is not None else UNKNOWN, "reason": l_reason, "age_s": l_age},
               "last_poll": _last_poll(pdoc, "evaluated_at_ms"), "blocks": "OPENING_ORDERS_ONLY_REDUCTIONS_NEVER_BLOCKED"}
     tokens = doc.get("o4_vetoed_tokens") if doc is not None else None
-    if doc is None or not isinstance(tokens, list) or not all(isinstance(t, str) and t for t in tokens)             or not isinstance(doc.get("coins"), dict):
+    if doc is None or not isinstance(tokens, list) or not all(isinstance(t, str) and t and t == t.strip() for t in tokens)             or not isinstance(doc.get("coins"), dict):
         return _unknown("o4_alert", reason if doc is None else "SHAPE_INVALID", now, age, O4_STALE_S, src, **common,
                         owner_detail={"env": env_info})
     coins = doc["coins"]

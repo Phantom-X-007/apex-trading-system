@@ -343,3 +343,29 @@ def test_the_reader_module_loads_no_trading_code_at_import():
             "bad = sorted(m for m in set(sys.modules) - base if m.startswith('apex') and m not in ok); print(bad); assert not bad")
     r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60, env={**os.environ})
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+# ------------------------------------------------------------------------------------------------ review fixes (PR #543)
+@pytest.mark.parametrize("live_action", ["withheld_incomplete_poll_gate_fails_closed", "written"])
+def test_o4_armed_writer_with_gate_path_not_visible_in_app_is_never_shadow_ok(tmp_path, live_action):
+    """The writer is armed in its own process (status action.live != not_armed) but the app has no gate-path env: the runners'
+    gate file may be stale and blocking every opening, so the fresh shadow file must not read SHADOW / OK."""
+    alert, t = write_o4(tmp_path)
+    status_p = tmp_path / F.O4_STATUS
+    pdoc = json.loads(status_p.read_text(encoding="utf-8")) if status_p.exists() else {"evaluated_at_ms": alert["now_ms"]}
+    pdoc["action"] = {**(pdoc.get("action") or {}), "shadow": "written", "live": live_action}
+    lrs.write_json_atomic(status_p, pdoc)
+    out = F.o4_alert(tmp_path, env={}, now=t + 1)
+    assert out["status"] == "UNKNOWN" and out["reason"] == "ARMED_WRITER_GATE_PATH_NOT_VISIBLE_IN_APP"
+    assert out["mode"] is None and out["armed"] is None and "vetoed_tokens" not in out
+    pdoc["action"]["live"] = "not_armed"                                     # a genuinely shadow-only writer still reads SHADOW / OK
+    lrs.write_json_atomic(status_p, pdoc)
+    out = F.o4_alert(tmp_path, env={}, now=t + 1)
+    assert out["status"] == "OK" and out["mode"] == "SHADOW"
+
+
+def test_o4_token_with_surrounding_space_is_rejected_like_the_gate(tmp_path):
+    alert, t = write_o4(tmp_path)
+    lrs.write_json_atomic(tmp_path / F.O4_ALERT, _reseal({**alert, "o4_vetoed_tokens": [" JELLY"]}, "alert_sha256"))
+    out = F.o4_alert(tmp_path, env={}, now=t + 1)
+    assert out["status"] == "UNKNOWN" and out["reason"] == "SHAPE_INVALID" and "vetoed_tokens" not in out
