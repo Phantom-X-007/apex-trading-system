@@ -59,7 +59,11 @@ STATE TRANSITIONS
     (the relay still simulates, and a reverting bundle is dropped whole: revertingTxHashes is always empty).
     Watchdog retry: an attempt whose journalled RESULT says broadcast False is dead; the next tick uses intent_key + ".r<n>" and must
     target a later block (a new bundle id), else DELEVERAGE_RETRY_NEEDS_NEW_TARGET_BLOCK. An attempt that may have been broadcast
-    (no RESULT, or broadcast True / UNKNOWN) keeps its key: DUPLICATE_LOOKUP_REQUIRED, never resent.
+    (no RESULT, or broadcast True / UNKNOWN) keeps its key: DUPLICATE_LOOKUP_REQUIRED, never resent, UNTIL the injected chain_probe
+    shows the chain past its target block / max_timestamp, no receipt for any of its tx hashes, and (the signer's on-chain nonce not
+    past the attempt's lowest nonce OR every tx hash answered "no receipt"): then a RESULT EXPIRED_NOT_INCLUDED (broadcast False) is
+    journalled and the next attempt must reuse EXACTLY the expired attempt's nonces (DELEVERAGE_RETRY_NONCE_MISMATCH otherwise), so
+    at most one attempt can ever land. No probe, a probe error or a malformed answer: lookup first, as before.
     CLMM rebalance: decreaseLiquidity / collect / mint calldata is ABI-decoded and bound to the plan (token id, ticks, deadlines,
     slippage-bounded mins, recipient == signer) before anything is signed.
 
@@ -142,6 +146,7 @@ DEFAULT_MAX_FEE_PER_GAS_WEI = 500 * 10 ** 9          # 500 gwei: a local ceiling
 MIN_GAS_LIMIT, MAX_GAS_LIMIT = 21_000, 30_000_000
 CLOCK_SLACK_MS = 1_000
 MAX_DELEVERAGE_ATTEMPTS = 32          # per intent key: attempt 0 is the key itself, attempt n the key + ".r<n>"
+EXPIRED_NOT_INCLUDED = "EXPIRED_NOT_INCLUDED"
 MAX_UINT128 = 2 ** 128 - 1
 
 _X = Context(prec=80, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact, Rounded])
@@ -1514,14 +1519,17 @@ class DefiClmmYieldLiveExecutor:
     tx_signer: callable(EvmTx) -> {"raw_tx": "0x02...", "tx_hash": "0x" + 64 hex} (the key lives in the signer, never here).
     eth_call_simulator: callable(request) -> {"ok": True, "bundle_id": <the bundle's id>, "tx_hashes": [...], "error": None}.
     signer_address: the account the signer signs for (default tx_signer.address, else the relay's sender_address); CLMM collect /
-    mint recipients must be exactly this address."""
+    mint recipients must be exactly this address.
+    chain_probe: optional callable({"chain_id", "address", "tx_hashes"}) -> {"head_block": int, "head_timestamp": int,
+    "nonce": the signer's confirmed on-chain nonce (int) or None, "receipts": {tx_hash: bool} or None}; read-only chain state the
+    deleverage watchdog uses to retire a broadcast bundle that expired without inclusion (module docstring)."""
 
     def __init__(self, rail: defi.DefiYieldClmmRail, relay: Any, *, tx_signer: Callable[[EvmTx], Any],
                  eth_call_simulator: Callable[[Mapping[str, Any]], Any], env: Optional[Mapping[str, str]] = None,
                  clock_ms: Optional[Callable[[], int]] = None, emergency_hf_floor: Any = DEFAULT_EMERGENCY_HF_FLOOR,
                  max_hf_telemetry_age_ms: int = 30_000, max_fee_per_gas_wei: int = DEFAULT_MAX_FEE_PER_GAS_WEI,
                  max_slippage_bp: Any = defi.MAX_SLIPPAGE_BP, signer_address: Optional[str] = None,
-                 status_path: Any = None) -> None:
+                 status_path: Any = None, chain_probe: Optional[Callable[[Mapping[str, Any]], Any]] = None) -> None:
         if not isinstance(rail, defi.DefiYieldClmmRail):
             raise ExecutorConfigError("rail must be a DefiYieldClmmRail")
         chain_id = getattr(relay, "chain_id", None)
@@ -1532,6 +1540,9 @@ class DefiClmmYieldLiveExecutor:
                 raise ExecutorConfigError(f"relay lacks {name}()")
         if not callable(tx_signer) or not callable(eth_call_simulator):
             raise ExecutorConfigError("tx_signer and eth_call_simulator must be callable")
+        if chain_probe is not None and not callable(chain_probe):
+            raise ExecutorConfigError("chain_probe must be callable or None")
+        self._chain_probe = chain_probe
         self._bridge = _RelayBridge(self)
         if isinstance(rail.transport, defi.DisarmedNoopTransport):
             rail.transport = self._bridge
@@ -1694,7 +1705,10 @@ class DefiClmmYieldLiveExecutor:
             return {"status": "NO_TX_PLAN", "broadcast": False}
         txs, window, mode = job
         reducing = mode == "REDUCE"
-        blk = window.target_block                                 # journalled with every result: a retry must target a later block
+        # journalled with every result: a retry must target a later block, and an expired broadcast is judged (and its retry pinned)
+        # by these nonces, hashes and window
+        meta: Dict[str, Any] = {"target_block": window.target_block, "max_timestamp": window.max_timestamp,
+                                "nonces": [tx.nonce for tx in txs]}
         warnings: List[str] = []
         signed: List[str] = []
         hashes: List[str] = []
@@ -1704,18 +1718,19 @@ class DefiClmmYieldLiveExecutor:
                 raw, h = out.get("raw_tx"), out.get("tx_hash")
                 raw = validate_evm_raw_tx(raw)
             except Exception as e:
-                return {"status": "SIGNER_FAILED", "broadcast": False, "error": type(e).__name__, "target_block": blk}
+                return {"status": "SIGNER_FAILED", "broadcast": False, "error": type(e).__name__, **meta}
             if not raw.startswith("0x02") or not (isinstance(h, str) and _TX_HASH_RE.fullmatch(h)):
-                return {"status": "SIGNED_TX_INVALID", "broadcast": False, "target_block": blk}
+                return {"status": "SIGNED_TX_INVALID", "broadcast": False, **meta}
             signed.append(raw)
             hashes.append(h.lower())
         if len(set(hashes)) != len(hashes):
-            return {"status": "SIGNED_TX_INVALID", "broadcast": False, "target_block": blk}
+            return {"status": "SIGNED_TX_INVALID", "broadcast": False, **meta}
+        meta["tx_hashes"] = hashes
         try:
             bundle = self.relay.build_bundle(signed, target_block=window.target_block, min_timestamp=window.min_timestamp,
                                              max_timestamp=window.max_timestamp)
         except RelayBlocked as e:
-            return {"status": "BUNDLE_INVALID", "broadcast": False, "code": e.code, "target_block": blk}
+            return {"status": "BUNDLE_INVALID", "broadcast": False, "code": e.code, **meta}
         bid = bundle.bundle_id
         sim_ok, sim_why = self._eth_call(bid, signed, hashes, window)
         if not sim_ok:
@@ -1724,14 +1739,14 @@ class DefiClmmYieldLiveExecutor:
                     self.relay.cancel(bid, "SIMULATION_REFUSED")
                 except Exception:
                     pass
-                return {"status": "SIMULATION_REFUSED", "broadcast": False, "bundle_id": bid, "code": sim_why, "target_block": blk}
+                return {"status": "SIMULATION_REFUSED", "broadcast": False, "bundle_id": bid, "code": sim_why, **meta}
             warnings.append(f"ETH_CALL_{sim_why}:REDUCTION_NOT_BLOCKED")
         rs = self.relay.simulate(bid, risk_reducing=reducing)
         if rs.status != STATE_SIMULATED_OK:
             # a bundle the relay already holds as sending / sent is not "not broadcast", whatever this call did
             on_wire = rs.code in (f"STATE_{STATE_SENDING}", f"STATE_{STATE_SENT}", f"STATE_{STATE_SEND_UNCONFIRMED}")
             return {"status": "RELAY_SIMULATION_FAILED", "broadcast": "UNKNOWN" if on_wire else False, "bundle_id": bid,
-                    "code": rs.code, "warnings": warnings, "target_block": blk}
+                    "code": rs.code, "warnings": warnings, **meta}
         sent = self.relay.send(bid, risk_reducing=reducing)
         if sent.status == STATE_SENT:
             broadcast: Any = True
@@ -1740,8 +1755,7 @@ class DefiClmmYieldLiveExecutor:
             broadcast = False                                     # refused before the wire, or explicitly rejected by the relay
         else:
             broadcast = "UNKNOWN"                                 # unconfirmed, a duplicate of a sent bundle, or anything unread
-        return {"status": sent.status, "broadcast": broadcast, "bundle_id": bid, "code": sent.code, "tx_hashes": hashes,
-                "warnings": warnings, "target_block": blk}
+        return {"status": sent.status, "broadcast": broadcast, "bundle_id": bid, "code": sent.code, "warnings": warnings, **meta}
 
     def _eth_call(self, bundle_id: str, raw: List[str], hashes: List[str], window: BundleWindow) -> Tuple[bool, str]:
         req = {"chain_id": self.chain_id, "bundle_id": bundle_id, "raw_txs": list(raw), "tx_hashes": list(hashes),
@@ -1811,7 +1825,7 @@ class DefiClmmYieldLiveExecutor:
                 req["max_slippage_bp"] = plan.max_slippage_bp
             if plan.deadline_s is not None:
                 req["deadline_s"] = plan.deadline_s
-            key, dead_block = self._deleverage_attempt(req, base)
+            key, dead_block, pinned = self._deleverage_attempt(req, base)
             if key is None:
                 return DefiReceipt("DELEVERAGE_ATTEMPTS_EXHAUSTED", (f"ATTEMPTS:{MAX_DELEVERAGE_ATTEMPTS}", "RECONCILE_REQUIRED"),
                                    triggered_by=tuple(why))
@@ -1819,35 +1833,95 @@ class DefiClmmYieldLiveExecutor:
                 # the same txs at the same block and timestamps are the same bundle id, which the relay already holds as failed
                 return DefiReceipt("DELEVERAGE_RETRY_NEEDS_NEW_TARGET_BLOCK",
                                    (f"PRIOR_ATTEMPT_NOT_BROADCAST:target_block={dead_block}",), triggered_by=tuple(why))
+            if pinned is not None and tuple(sorted(t.nonce for t in plan.txs)) != pinned:
+                # a broadcast attempt expired: only its exact nonces may be retried, so at most one attempt can ever land
+                return DefiReceipt("DELEVERAGE_RETRY_NONCE_MISMATCH",
+                                   (f"EXPIRED_ATTEMPT_NONCES:{','.join(map(str, pinned))}",), triggered_by=tuple(why))
             req["intent_key"] = key
             return self._run(req, tuple(plan.txs), plan.window, opening=False, triggered_by=tuple(why))
 
-    def _deleverage_attempt(self, req: Mapping[str, Any], base: str) -> Tuple[Optional[str], Optional[int]]:
+    def _deleverage_attempt(self, req: Mapping[str, Any],
+                            base: str) -> Tuple[Optional[str], Optional[int], Optional[Tuple[int, ...]]]:
         """(the intent key this deleverage uses, the highest target block an earlier attempt of the same key built WITHOUT
-        broadcasting). Read from the rail's durable journal, so it survives a crash: attempt n is skipped only when every RESULT it
-        journalled says broadcast is False (failed before the wire: relay simulation network error, signer error, gas-floor
-        block). An attempt with an INTENT and no RESULT (crash mid-send) or any RESULT that is not False may have been broadcast:
-        its key is reused, and the rail answers DUPLICATE_LOOKUP_REQUIRED (lookup first, never a blind resend). (None, block) when
-        every attempt is used up."""
+        broadcasting or saw expire, the nonces a retry must reuse). Read from the rail's durable journal, so it survives a crash:
+        attempt n is skipped only when every RESULT it journalled says broadcast is False (failed before the wire: relay
+        simulation network error, signer error, gas-floor block) or it holds an EXPIRED_NOT_INCLUDED RESULT. An attempt with an
+        INTENT and no RESULT (crash mid-send) may have been broadcast: its key is reused, and the rail answers
+        DUPLICATE_LOOKUP_REQUIRED (lookup first, never a blind resend); so does one whose RESULT is not False, unless
+        _expire_if_not_included proves it can no longer land. (None, block, nonces) when every attempt is used up."""
         dead_block: Optional[int] = None
+        pinned: Optional[Tuple[int, ...]] = None
         for n in range(MAX_DELEVERAGE_ATTEMPTS):
             key = _attempt_key(base, n)
             try:
                 cloid = self.rail.evaluate(dict(req, intent_key=key)).cloid
                 rows = self.rail.journal.lookup(cloid) if cloid else []
             except Exception:
-                return key, dead_block                            # unreadable: the rail's own lookup-first decides
+                return key, dead_block, pinned                    # unreadable: the rail's own lookup-first decides
             intents = [r for r in rows if r.get("kind") == "INTENT"]
             if not intents:
-                return key, dead_block                            # never journalled: a genuinely new attempt
+                return key, dead_block, pinned                    # never journalled: a genuinely new attempt
             results = [r.get("payload") for r in rows if r.get("kind") == "RESULT"]
-            if len(results) < len(intents) or not all(isinstance(p, Mapping) and p.get("broadcast") is False for p in results):
-                return key, None                                  # may be on chain: lookup first
+            if len(results) < len(intents):
+                return key, None, None                            # crashed mid-send: may be on chain, lookup first
+            expired = [p for p in results if isinstance(p, Mapping) and p.get("status") == EXPIRED_NOT_INCLUDED
+                       and p.get("broadcast") is False]
+            if not expired and not all(isinstance(p, Mapping) and p.get("broadcast") is False for p in results):
+                gone = self._expire_if_not_included(cloid, results[-1])
+                if gone is None:
+                    return key, None, None                        # may be on chain: lookup first
+                expired, results = [gone], results + [gone]
+            for p in expired:
+                nonces = tuple(sorted(p.get("nonces") or ()))
+                if pinned is not None and nonces != pinned:
+                    return key, None, None                        # inconsistent history: lookup first, never guess
+                pinned = nonces
             for p in results:
-                b = p.get("target_block")
+                b = p.get("target_block") if isinstance(p, Mapping) else None
                 if type(b) is int:
                     dead_block = b if dead_block is None else max(dead_block, b)
-        return None, dead_block
+        return None, dead_block, pinned
+
+    def _expire_if_not_included(self, cloid: str, last: Any) -> Optional[Dict[str, Any]]:
+        """Journals and returns a RESULT EXPIRED_NOT_INCLUDED (broadcast False) for a possibly broadcast attempt when the chain is past
+        its target block or max_timestamp, none of its tx hashes has a receipt, and either the signer's on-chain nonce has not passed
+        the attempt's lowest nonce or every hash answered "no receipt". None (lookup first) on any doubt: no probe, no signer address,
+        an attempt journalled without nonces / hashes / window, a probe error, a malformed answer, or a journal write failure."""
+        if self._chain_probe is None or self.signer_address is None or not isinstance(last, Mapping):
+            return None
+        nonces, hashes, blk, max_ts = last.get("nonces"), last.get("tx_hashes"), last.get("target_block"), last.get("max_timestamp")
+        if not (isinstance(nonces, list) and isinstance(hashes, list) and nonces and len(nonces) == len(hashes)
+                and all(type(x) is int and x >= 0 for x in nonces) and type(blk) is int and type(max_ts) is int
+                and all(isinstance(h, str) and _TX_HASH_RE.fullmatch(h) for h in hashes)):
+            return None
+        try:
+            ans = self._chain_probe({"chain_id": self.chain_id, "address": self.signer_address, "tx_hashes": list(hashes)})
+        except Exception:
+            return None
+        if not isinstance(ans, Mapping) or type(ans.get("head_block")) is not int:
+            return None
+        head, head_ts, onchain_nonce, receipts = ans["head_block"], ans.get("head_timestamp"), ans.get("nonce"), ans.get("receipts")
+        if not (head > blk or (type(head_ts) is int and head_ts > max_ts)):
+            return None                                           # the target block / window is still open
+        if receipts is not None and not isinstance(receipts, Mapping):
+            return None
+        seen = [receipts.get(h) for h in hashes] if receipts is not None else []
+        if any(r is not False and r is not None for r in seen):
+            return None                                           # a receipt (or an unreadable answer) for any tx: maybe landed
+        nonce_unspent = type(onchain_nonce) is int and onchain_nonce <= min(nonces)
+        no_receipts = len(seen) == len(hashes) and all(r is False for r in seen)
+        if not (nonce_unspent or no_receipts):
+            return None
+        payload = {"status": EXPIRED_NOT_INCLUDED, "broadcast": False, "target_block": blk, "max_timestamp": max_ts,
+                   "nonces": list(nonces), "tx_hashes": list(hashes), "bundle_id": last.get("bundle_id"),
+                   "evidence": {"head_block": head, "head_timestamp": head_ts if type(head_ts) is int else None,
+                                "signer_nonce": onchain_nonce if type(onchain_nonce) is int else None,
+                                "receipts_checked": len(seen)}}
+        try:
+            self.rail.journal.append("RESULT", cloid, payload)
+        except Exception:
+            return None                                           # unrecorded expiry: never retried
+        return payload
 
     # -- CLMM out-of-range rebalance and fee harvest
     def rebalance_reasons(self, pos: ClmmPosition, plan: RebalancePlan) -> Tuple[List[str], Optional[str]]:
