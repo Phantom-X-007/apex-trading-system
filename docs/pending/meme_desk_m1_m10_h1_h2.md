@@ -96,8 +96,17 @@ quantity if depth is insufficient. Long P&L is exit proceeds less entry cost,
 short P&L reverses that difference, and both subtract per-fill tip, priority,
 venue and curve costs and add signed posted funding. Count completed positions
 for consecutive losses. Apply caps on concurrent open/pending positions and
-daily realized losses plus reserved exposure, in UTC. The five-loss latch
-blocks new entries and leaves exits active.
+daily realized losses plus reserved exposure, in UTC. Module kill rule
+(amended W62, 2026-12-04; was a five-losses-in-a-row latch for the whole run,
+which at a 35% win rate kills a module performing as expected with probability
+0.995 over 100 trades): a one-sided CUSUM per module on net P&L per trade over
+stake, S = max(0, S - (x - mu)/sd - 0.22), alarm at S >= 9.3, calibrated for at
+most 5% false kills over 100 trades at the design target (35% win at +1.0x,
+65% loss at -0.4x: mu +0.09, sd 0.668) and a median of 35 trades at -0.20 a
+trade. An alarm blocks that module's new entries for one day and leaves exits
+active; the daily loss cap is unchanged. Each module replaces the provisional
+design target with its own registered mu and sd before its forward shadow
+(`apex/meme_desk/kill_rule.py`).
 
 Use a 3?5 day forward shadow after registration. Report gross/net, matched
 control net, fill/miss rates, observed M2 median latency, realized drawdown,
