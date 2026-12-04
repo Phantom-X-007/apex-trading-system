@@ -479,37 +479,78 @@ export function solanaSignerFromSecretBytes(bytes) {
   }
 }
 
+/** Key-file rule text shared by errors and help: POSIX owner + mode, and the Windows exception said out loud. */
+export const KEY_FILE_RULE =
+  "a non-symlink regular file <= 4096 bytes; POSIX: owned by this user, mode 0600 (mode & 0o077 == 0); " +
+  "on Windows the owner/mode rule is skipped (restrict the file's ACL instead)";
+
 /**
- * Loads the operator signer. Exactly one of `APEX_SOL_PRIVATE_KEY` / `APEX_SOL_KEYPAIR_FILE` must be set. A key file
- * must be a regular file of <= 4 KiB and, on POSIX, must not be readable by group or others (chmod 600).
- * Errors are fixed strings: the key, its length class and the file contents are never echoed.
+ * W62 B5: reads a small key file without following a symlink: lstat (a symlink is refused), regular file <= 4 KiB, POSIX
+ * owner == this process and mode & 0o077 == 0, then open with O_NOFOLLOW and fstat the descriptor (same file index, so a
+ * swap between the checks is refused). `name` is the variable named in errors; the contents are never echoed.
  */
-export function loadSolanaKeypair({ env = process.env, fsImpl = fs, platform = process.platform } = {}) {
-  const inline = typeof env?.[KEY_ENV] === "string" && env[KEY_ENV].trim() !== "" ? env[KEY_ENV] : null;
-  const filePath = typeof env?.[KEY_FILE_ENV] === "string" && env[KEY_FILE_ENV].trim() !== "" ? env[KEY_FILE_ENV].trim() : null;
-  if (inline && filePath) throw new SolanaKeypairError("KEY_SOURCE_AMBIGUOUS", `set only one of ${KEY_ENV} or ${KEY_FILE_ENV}`);
-  if (!inline && !filePath) throw new SolanaKeypairError("KEY_MISSING", `${KEY_ENV} or ${KEY_FILE_ENV} is required when armed`);
-  let text = inline;
-  if (filePath) {
-    const resolved = path.resolve(filePath);
-    let st;
-    try {
-      st = fsImpl.statSync(resolved);
-    } catch {
-      throw new SolanaKeypairError("KEY_FILE_UNREADABLE", `${KEY_FILE_ENV} does not point to a readable file`);
-    }
-    if (!st.isFile() || st.size > MAX_KEY_TEXT_CHARS) {
-      throw new SolanaKeypairError("KEY_FILE_INVALID", `${KEY_FILE_ENV} must be a regular file of at most ${MAX_KEY_TEXT_CHARS} bytes`);
-    }
-    if (platform !== "win32" && (st.mode & 0o077) !== 0) {
-      throw new SolanaKeypairError("KEY_FILE_PERMISSIONS_TOO_OPEN", `${KEY_FILE_ENV} must not be group/other readable (chmod 600)`);
-    }
-    try {
-      text = fsImpl.readFileSync(resolved, "utf8");
-    } catch {
-      throw new SolanaKeypairError("KEY_FILE_UNREADABLE", `${KEY_FILE_ENV} could not be read`);
+export function readKeyFileText(file, name, { fsImpl = fs, platform = process.platform, uid = typeof process.getuid === "function" ? process.getuid() : null } = {}) {
+  const resolved = path.resolve(file);
+  let st;
+  try {
+    st = fsImpl.lstatSync(resolved);
+  } catch {
+    throw new SolanaKeypairError("KEY_FILE_UNREADABLE", `${name} does not point to a readable file`);
+  }
+  if (st.isSymbolicLink()) throw new SolanaKeypairError("KEY_FILE_SYMLINK", `${name} must not be a symlink: it must be ${KEY_FILE_RULE}`);
+  if (!st.isFile() || st.size > MAX_KEY_TEXT_CHARS) {
+    throw new SolanaKeypairError("KEY_FILE_INVALID", `${name} must be ${KEY_FILE_RULE}`);
+  }
+  if (platform !== "win32") {
+    if (uid === null || st.uid !== uid) throw new SolanaKeypairError("KEY_FILE_OWNER_MISMATCH", `${name} must be ${KEY_FILE_RULE}`);
+    if ((st.mode & 0o077) !== 0) {
+      throw new SolanaKeypairError("KEY_FILE_PERMISSIONS_TOO_OPEN", `${name} is too open: it must be ${KEY_FILE_RULE}`);
     }
   }
+  let fd;
+  try {
+    fd = fsImpl.openSync(resolved, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch {
+    throw new SolanaKeypairError("KEY_FILE_UNREADABLE", `${name} could not be read`);
+  }
+  try {
+    let ft;
+    try {
+      ft = fsImpl.fstatSync(fd);
+    } catch {
+      throw new SolanaKeypairError("KEY_FILE_UNREADABLE", `${name} could not be read`);
+    }
+    // Windows lstat reports dev 0 while fstat reports the volume serial: compare the file index there, dev + ino on POSIX
+    if (!ft.isFile() || ft.ino !== st.ino || (platform !== "win32" && ft.dev !== st.dev) || ft.size > MAX_KEY_TEXT_CHARS) {
+      throw new SolanaKeypairError("KEY_FILE_CHANGED", `${name} changed while it was being read`);
+    }
+    try {
+      return fsImpl.readFileSync(fd, "utf8");
+    } catch {
+      throw new SolanaKeypairError("KEY_FILE_UNREADABLE", `${name} could not be read`);
+    }
+  } finally {
+    try {
+      fsImpl.closeSync(fd);
+    } catch {
+      // best effort
+    }
+  }
+}
+
+/**
+ * Loads the operator signer. Exactly one of `keyEnv` / `keyFileEnv` (default `APEX_SOL_PRIVATE_KEY` /
+ * `APEX_SOL_KEYPAIR_FILE`, sol_jito_bot's own key; meme_jito_bot passes its own MEME_JITO_* names) must be set. A key
+ * file must satisfy KEY_FILE_RULE (readKeyFileText). Errors are fixed strings: the key, its length class and the file
+ * contents are never echoed.
+ */
+export function loadSolanaKeypair({ env = process.env, fsImpl = fs, platform = process.platform, uid, keyEnv = KEY_ENV, keyFileEnv = KEY_FILE_ENV } = {}) {
+  const inline = typeof env?.[keyEnv] === "string" && env[keyEnv].trim() !== "" ? env[keyEnv] : null;
+  const filePath = typeof env?.[keyFileEnv] === "string" && env[keyFileEnv].trim() !== "" ? env[keyFileEnv].trim() : null;
+  if (inline && filePath) throw new SolanaKeypairError("KEY_SOURCE_AMBIGUOUS", `set only one of ${keyEnv} or ${keyFileEnv}`);
+  if (!inline && !filePath) throw new SolanaKeypairError("KEY_MISSING", `${keyEnv} or ${keyFileEnv} is required when armed`);
+  let text = inline;
+  if (filePath) text = readKeyFileText(filePath, keyFileEnv, { fsImpl, platform, ...(uid !== undefined ? { uid } : {}) });
   const raw = parseKeyText(text);
   if (!raw) {
     throw new SolanaKeypairError(

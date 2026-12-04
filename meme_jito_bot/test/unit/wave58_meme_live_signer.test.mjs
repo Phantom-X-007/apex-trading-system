@@ -159,7 +159,7 @@ function tokenData(amount) {
 function armedEnv(extra = {}) {
   return {
     MEME_JITO_LIVE_ARMED: '1',
-    APEX_SOL_PRIVATE_KEY: JSON.stringify([...seedFor('meme-operator'), ...SIGNER.publicKeyBytes]),
+    MEME_JITO_PRIVATE_KEY: JSON.stringify([...seedFor('meme-operator'), ...SIGNER.publicKeyBytes]),
     MEME_JITO_RPC_URLS: FAKE_RPC_URL,
     MEME_JITO_BLOCK_ENGINE_URLS: FAKE_BLOCK_ENGINE_URL,
     ...extra,
@@ -233,7 +233,7 @@ test('M2 preserved: decoded frame -> M2 entry_intent -> simulate(sigVerify) -> a
   const status = JSON.parse(readFileSync(join(dir, 'keeper_status.json'), 'utf8'));
   assert.equal(status.gas_balance_base_units, '5000000000');
   assert.ok(Number.isSafeInteger(status.gasObservedAtMs));
-  assert.ok(!JSON.stringify(status).includes(armedEnv().APEX_SOL_PRIVATE_KEY.slice(1, 40)));
+  assert.ok(!JSON.stringify(status).includes(armedEnv().MEME_JITO_PRIVATE_KEY.slice(1, 40)));
 });
 
 test('M2 live position lifecycle: lands -> OPEN -> max-hold exit is reduce-only and still runs under HALT -> CLOSED', async (t) => {
@@ -355,7 +355,7 @@ test('Jupiter v6 /swap-instructions path: wrap-SOL setup, byte-exact route guard
   assert.deepEqual(net.calls.jupiter.map((c) => c.path), ['/swap/v1/quote', '/swap/v1/swap-instructions']);
   assert.equal(net.calls.jupiter[1].body.userPublicKey, PAYER);
   assert.equal(net.calls.jupiter[1].body.wrapAndUnwrapSol, true);
-  assert.ok(!JSON.stringify(net.calls.jupiter).includes(armedEnv().APEX_SOL_PRIVATE_KEY.slice(1, 30)), 'only the public key leaves the process');
+  assert.ok(!JSON.stringify(net.calls.jupiter).includes(armedEnv().MEME_JITO_PRIVATE_KEY.slice(1, 30)), 'only the public key leaves the process');
   const tx = S.verifySignedV0Transaction(net.calls.sentBundles[0].txs[0]).message;
   const programs = tx.compiledInstructions.map((i) => tx.staticAccountKeys[i.programIdIndex]);
   assert.deepEqual(programs, [
@@ -380,7 +380,7 @@ test('disarmed default: no key is loaded, no live runtime is built, nothing is s
   const logs = [];
   let built = 0;
   const code = await main(['--once', '--state-dir', dir], {
-    env: { MEME_JITO_LIVE_ARMED: '0', APEX_SOL_PRIVATE_KEY: 'not-a-key' },
+    env: { MEME_JITO_LIVE_ARMED: '0', MEME_JITO_PRIVATE_KEY: 'not-a-key' },
     log: (s) => logs.push(s),
     deps: { createRuntime: async () => { built += 1; throw new Error('must not build'); } },
   });
@@ -411,7 +411,7 @@ test('armed preflight fails closed (exit 2, nothing sent, lock released): no key
     assert.equal(readdirSync(lockDir).filter((f) => f.endsWith('.lock')).length, 0);
     return { code, out: logs.join('\n') };
   };
-  const { APEX_SOL_PRIVATE_KEY: key, ...noKey } = armedEnv();
+  const { MEME_JITO_PRIVATE_KEY: key, ...noKey } = armedEnv();
   let r = await run(noKey);
   assert.equal(r.code, 2);
   assert.match(r.out, /KEYPAIR_REFUSED \(KEY_MISSING\)/);
@@ -640,5 +640,5 @@ test('meme env.example ships disarmed and documents the armed knobs', () => {
   const text = readFileSync(new URL('../../env.example', import.meta.url), 'utf8');
   assert.match(text, /^MEME_JITO_LIVE_ARMED=0$/m);
   assert.ok(!/^\s*(?:export\s+)?[A-Z0-9_]*_ARMED\s*=\s*['"]?(?:1|true)/im.test(text));
-  for (const k of ['APEX_SOL_KEYPAIR_FILE', 'MEME_JITO_BLOCK_ENGINE_REGIONS', 'MEME_JITO_SWAP_API_URL', 'MEME_JITO_ENTRY_SLIPPAGE_BPS']) assert.ok(text.includes(k), k);
+  for (const k of ['MEME_JITO_PRIVATE_KEY_FILE', 'MEME_JITO_BLOCK_ENGINE_REGIONS', 'MEME_JITO_SWAP_API_URL', 'MEME_JITO_ENTRY_SLIPPAGE_BPS']) assert.ok(text.includes(k), k);
 });

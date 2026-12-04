@@ -199,7 +199,8 @@ EXPECTED_SECRETS = {
     "pga_gas_optimizer": {"PGA_RPC_URLS_1", "PGA_WS_URLS_999", "PGA_EXTRA_HEADERS_JSON"},  # its own credentialed values only: no secret name
     "hypercore_evm_arb": {"HYPERCORE_ARB_WS_URLS"},
     "sol_jito_bot": SOL_SHARED | {"SOL_JITO_AUTH_UUID", "SOL_JITO_JUPITER_API_KEY", "SOL_RPC_PRIMARY_URL", "SOL_RPC_FALLBACK_URL"},
-    "meme_jito_bot": SOL_SHARED | {"MEME_JITO_AUTH_UUID", "MEME_JITO_SWAP_API_KEY", "MEME_JITO_RPC_URLS"},
+    "meme_jito_bot": (SOL_SHARED - {"APEX_SOL_PRIVATE_KEY", "APEX_SOL_KEYPAIR_FILE"})  # W62 B2: never sol_jito_bot's key
+    | {"MEME_JITO_AUTH_UUID", "MEME_JITO_SWAP_API_KEY", "MEME_JITO_RPC_URLS"},
 }
 TELEGRAM_BY_NAME = {"APEX_TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "APEX_TELEGRAM_OWNER_CHAT_ID"}
 TELEGRAM_BY_VALUE = {"APEX_ALERT_URL", "TG_BOT", "KEEPER_BOT_TOKEN"}
@@ -394,8 +395,10 @@ console.log(JSON.stringify(out));
 def test_every_secret_and_endpoint_variable_a_bot_reads_still_reaches_that_bot(tmp_path: Path) -> None:
     out = _harness(tmp_path, "reads.mjs", READS_HARNESS)
     assert set(out) == set(EXPECTED_SECRETS)
+    # W62 B2: meme_jito_bot imports sol_jito_bot's loader (whose APEX_SOL_* defaults it overrides) but must never receive that key
+    refused_by_design = {"meme_jito_bot": ["APEX_SOL_KEYPAIR_FILE", "APEX_SOL_PRIVATE_KEY"]}
     for bot_id, row in out.items():
-        assert row["refused"] == [], (bot_id, row["refused"])
+        assert row["refused"] == refused_by_design.get(bot_id, []), (bot_id, row["refused"])
     # the scan really saw each bot's signer names (so an empty `refused` is not an empty scan)
     must = {
         "mev_bot": {"APEX_OPERATOR_KEY", "APEX_SEARCHER_KEY", "APEX_DEPLOYER_KEY"},
@@ -404,7 +407,7 @@ def test_every_secret_and_endpoint_variable_a_bot_reads_still_reaches_that_bot(t
         "mev_bot_atom": {"APEX_ATOM_SOLVER_KEY", "APEX_ATOM_API_KEY", "APEX_HYPEREVM_RPC_URL"},
         "sui_mev_bot": {"APEX_SUI_PRIVATE_KEY", "APEX_SUI_PRIVATE_KEY_FILE"},
         "sol_jito_bot": {"APEX_SOL_PRIVATE_KEY", "APEX_SOL_KEYPAIR_FILE", "SOL_JITO_AUTH_UUID", "SOL_JITO_JUPITER_API_KEY", "SOL_RPC_PRIMARY_URL"},
-        "meme_jito_bot": {"APEX_SOL_PRIVATE_KEY", "APEX_SOL_KEYPAIR_FILE", "MEME_JITO_AUTH_UUID", "MEME_JITO_SWAP_API_KEY", "MEME_JITO_RPC_URLS"},
+        "meme_jito_bot": {"MEME_JITO_PRIVATE_KEY", "MEME_JITO_PRIVATE_KEY_FILE", "MEME_JITO_AUTH_UUID", "MEME_JITO_SWAP_API_KEY", "MEME_JITO_RPC_URLS"},
         "pga_gas_optimizer": {"PGA_RPC_URLS_999"},
         "hypercore_evm_arb": {"HYPERCORE_ARB_RPC_URLS", "HYPERCORE_ARB_WS_URLS"},
     }
