@@ -1574,7 +1574,7 @@ def compute_benchmark_frontier(
             "bottleneck": "Binance USD-M Live Perp/Funding Feed Offline (WinError 10054)",
             "current_contribution_pct": 0.0,
             "target_contribution_pct": 18.0,
-            "fix": "Add multi-mirror public fallback (fapi1/fapi2/fapi3) so cross-venue HL-vs-Binance carry & basis runs fresh 24/7.",
+            "fix": "Read Binance USD-M only where the owner may legally use it (no mirror or alternate-host fallback past a block); until then carry & basis use reachable feeds.",
         },
         {
             "bottleneck": "House Market-Making & Maker Rebate Queue",

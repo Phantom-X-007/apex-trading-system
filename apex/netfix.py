@@ -13,6 +13,14 @@ charge and steps in only when it fails, for the venues and services APEX needs:
 Safe because TLS still checks the venue's certificate against the host name: an address that is not the venue's fails the handshake, so
 the worst a wrong answer can do is fail as the lookup already did. Nothing changes for any other name, or when the resolver works.
 Installed by apex/__init__.py in every APEX process except under pytest; APEX_NETFIX=0 turns it off.
+
+Never a way past a block (audit V01, applied 2026-12-04): Indonesia's filter blocks some exchanges by name (Bybit and OKX here, and
+Binance's live hosts), and a fallback that resolves them abroad would be how APEX gets past that block. Exchange trading/API domains
+(FILTERED) are therefore left out of every fallback here, DNS over HTTPS and the remembered address alike: when the PC's own lookup
+fails for them, the lookup fails. Hyperliquid and the data/ops hosts keep the fallback. A FILTERED domain comes back only when the owner
+writes state/app/NETFIX_FILTERED_OK naming counsel's written answer ("counsel: <reference>") and listing that domain on its own line;
+there is deliberately no environment variable for it. Whether a filter or a flaky resolver is behind a failed lookup:
+python -m apex.netfix_check (read-only, never resolves a FILTERED name another way).
 """
 from __future__ import annotations
 
@@ -27,8 +35,13 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-HOSTS = ("hyperliquid.xyz", "hyperliquid-testnet.xyz", "binance.com", "binance.vision", "bybit.com", "okx.com", "healthchecks.io",
+# Hyperliquid and data/ops hosts: the fallback stays (binance.vision is Binance's public data archive and spot testnet, not its live API).
+HOSTS = ("hyperliquid.xyz", "hyperliquid-testnet.xyz", "binance.vision", "healthchecks.io",
          "hc-ping.com", "ntfy.sh", "llama.fi", "defillama.com", "github.com", "githubusercontent.com")
+# Exchange trading/API domains a national filter may block: never resolved around the PC's own resolver unless FILTER_OK allows that
+# domain (audit V01). Checked on every call, so removing the file takes effect at once.
+FILTERED = ("binance.com", "bybit.com", "okx.com", "bytick.com", "binance.us")
+FILTER_OK = Path("state/app/NETFIX_FILTERED_OK")
 DOH = (("1.1.1.1", "/dns-query?name={name}&type=A"), ("8.8.8.8", "/resolve?name={name}&type=A"))
 CACHE = Path("state/app/dns_cache.json")
 DOH_TIMEOUT_S = 5.0
@@ -40,11 +53,38 @@ _mem: Dict[str, dict] = {}
 _stats = {"system_failed": 0, "doh": 0, "cache": 0}
 
 
+def _under(h: str, domains) -> Optional[str]:
+    return next((d for d in domains if h == d or h.endswith("." + d)), None)
+
+
+def filter_ok_domains(path: Optional[Path] = None) -> frozenset:
+    """FILTERED domains the owner has cleared in writing. The file must name counsel's written answer on a `counsel:` line and list each
+    cleared domain on its own line; anything else (missing, unreadable, no counsel reference, unknown domain) clears nothing."""
+    try:
+        text = Path(path or FILTER_OK).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return frozenset()
+    lines = [ln.split("#", 1)[0].strip() for ln in text.splitlines()]
+    if not any(ln.lower().startswith("counsel:") and ln.split(":", 1)[1].strip() for ln in lines):
+        return frozenset()
+    return frozenset(ln.lower().rstrip(".") for ln in lines if ln.lower().rstrip(".") in FILTERED)
+
+
+def filtered(host) -> bool:
+    """True for an exchange trading/API name the fallback must not resolve another way (not cleared in FILTER_OK)."""
+    if not isinstance(host, str) or not host:
+        return False
+    d = _under(host.lower().rstrip("."), FILTERED)
+    return d is not None and d not in filter_ok_domains()
+
+
 def wanted(host) -> bool:
     if not isinstance(host, str) or not host:
         return False
     h = host.lower().rstrip(".")
-    return any(h == d or h.endswith("." + d) for d in HOSTS)
+    if _under(h, HOSTS):
+        return True
+    return _under(h, FILTERED) is not None and not filtered(h)
 
 
 def _note(text: str) -> None:

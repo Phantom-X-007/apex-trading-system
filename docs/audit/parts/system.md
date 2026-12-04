@@ -210,9 +210,10 @@ Severity is for the planned use (real money at $100k-$205k). "Blocks mainnet" me
   or chown only state/logs/reports and the top of data. Effort S. Blocks mainnet: no. Status: open.
 
 ### Y19 (low for Hyperliquid only): the PC's DNS cannot resolve Bybit/OKX
-- Handover section 3; GROUND_TRUTH 1.2 ("never read from this PC yet (DNS failures 2026-11-19)"). Indonesian ISPs filter by DNS;
-  changing resolvers may not help if port 53 is intercepted; DNS over HTTPS does. Irrelevant once the server runs (Tokyo). Blocks
-  mainnet: no; blocks any multi-venue recorder on the PC. Status: open.
+- Handover section 3; GROUND_TRUTH 1.2 ("never read from this PC yet (DNS failures 2026-11-19)"). Indonesian ISPs filter by DNS.
+  A filtered venue is not reached another way (resolver change, DNS over HTTPS, VPN, proxy, mirror, or a server abroad): that is
+  counsel's question (V01). A server abroad is for latency on venues the owner may legally use, never for reaching a venue the owner is not eligible for. Blocks mainnet: no; blocks any multi-venue recorder on the PC. Status: open (V01 applied
+  2026-12-04: netfix no longer resolves exchange trading/API names around the PC's resolver).
 
 ### Y20 (low): `health.json` writes are not durable
 - `scripts/fund_tick.py:151-160, 217-219`: tmp + `replace`, no fsync, no `replace_retry`, while the app reads the file (data.py:1666).

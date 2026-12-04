@@ -4,7 +4,8 @@ python scripts/fetch_bybit_okx_archives.py --venue both --symbols BTCUSDT,ETHUSD
 python scripts/fetch_bybit_okx_archives.py --verify --out data/venues/archives
 
 Track F #8 (docs/APEX_MASTER_STRATEGY.md 14C): unblocks `cross_venue` (270), `funding_exits` (287) and `venue_twins` (272), which wait on Bybit/OKX data.
-RUN IT FROM THE TOKYO VPS. From the home PC the ISP resolves api.bybit.com and www.okx.com to a sinkhole (202.3.218.137, docs/audit/PC_DIAGNOSTICS_2026-11-21.md section 3); this
+RUN IT ONLY WHERE THE OWNER MAY LEGALLY USE BYBIT/OKX (counsel's written answer first; a server abroad is for latency, never for reaching a
+venue the owner is not eligible for). From the home PC the ISP resolves api.bybit.com and www.okx.com to a sinkhole (202.3.218.137, docs/audit/PC_DIAGNOSTICS_2026-11-21.md section 3); this
 script refuses that answer and stops. It never tries another resolver, proxy or mirror: a block is reported, not routed around.
 
 What it does and does not do
@@ -102,7 +103,7 @@ def urllib_transport(resolve: Callable[[str], str] = socket.gethostbyname) -> Tr
         host = urllib.parse.urlsplit(url).hostname or ""
         ip = resolve(host)
         if ip in SINKHOLE_IPS:
-            raise BlockedError(f"{host} resolves to {ip}, the ISP's block page: run this from the VPS (it does not use another resolver or a proxy)")
+            raise BlockedError(f"{host} resolves to {ip}, the ISP's block page: blocked here, stopping (it never uses another resolver, proxy or server to get past a block)")
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}, method="GET")
         try:
             with opener.open(req, timeout=timeout) as r:
@@ -127,7 +128,7 @@ def get_json(url: str, transport: Transport, sleep: Callable[[float], None] = ti
             try:
                 data = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
-                raise BlockedError(f"{urllib.parse.urlsplit(url).hostname} answered 200 with a body that is not JSON (a block page?): run this from the VPS") from None
+                raise BlockedError(f"{urllib.parse.urlsplit(url).hostname} answered 200 with a body that is not JSON (a block page?): blocked here, stopping") from None
             if not isinstance(data, dict):
                 raise FetchError("response is not a JSON object")
             return data

@@ -4,7 +4,7 @@ Fetches reachable zero-key public historical datasets into local `data/` with st
 controls and clean deterministic offline fallback (`AWAITING_EXTERNAL_VENUE_DATA`):
   - **Bybit**: public funding history & kline archives (`api.bybit.com`) -> `cross_venue`, `funding_exits`, H5–H7, R1.
   - **OKX**: public funding history & candle archives (`www.okx.com`) -> `cross_venue`, H5–H7, R1
-    (gracefully records `AWAITING_EXTERNAL_VENUE_DATA` when OKX DNS is blocked on local PC; deploy on Tokyo VPS).
+    (gracefully records `AWAITING_EXTERNAL_VENUE_DATA` when OKX is blocked on this PC; a block is reported, never routed around).
   - **Deribit**: public instruments, options book summary & historical volatility (`www.deribit.com`)
     -> `vol_premium_deribit` (14C #4) and R1/R2 linear USDC box spread.
   - **NOAA**: public station weather observations (`api.weather.gov`) -> I2 Weather Markets desk.
@@ -498,7 +498,7 @@ def default_archive_specs(
             params={"category": "linear", "symbol": bybit_symbol.upper(), "limit": 200},
             rel_dir="venues/bybit",
             filename=f"{bybit_symbol.upper()}_funding.json",
-            unblock_note="Reachable public Bybit v5 API or Tokyo VPS mirror.",
+            unblock_note="Reachable public Bybit v5 API; if blocked here, counsel's eligibility answer first (never a server or mirror to get past it).",
         ),
         ArchiveFetchSpec(
             dataset_id="bybit_klines",
@@ -508,7 +508,7 @@ def default_archive_specs(
             params={"category": "linear", "symbol": bybit_symbol.upper(), "interval": "60", "limit": 200},
             rel_dir="venues/bybit",
             filename=f"{bybit_symbol.upper()}_kline_1h.json",
-            unblock_note="Reachable public Bybit v5 API or Tokyo VPS mirror.",
+            unblock_note="Reachable public Bybit v5 API; if blocked here, counsel's eligibility answer first (never a server or mirror to get past it).",
         ),
         ArchiveFetchSpec(
             dataset_id="okx_funding",
@@ -518,7 +518,7 @@ def default_archive_specs(
             params={"instId": okx_inst_id.upper(), "limit": 100},
             rel_dir="venues/okx",
             filename=f"{okx_inst_id.upper()}_funding.json",
-            unblock_note="OKX DNS may be geo-blocked on local PC; fetch from Tokyo VPS.",
+            unblock_note="OKX may be blocked on this PC; counsel's eligibility answer first (never a server or mirror to get past it).",
         ),
         ArchiveFetchSpec(
             dataset_id="okx_klines",
@@ -528,7 +528,7 @@ def default_archive_specs(
             params={"instId": okx_inst_id.upper(), "bar": "1H", "limit": 100},
             rel_dir="venues/okx",
             filename=f"{okx_inst_id.upper()}_kline_1h.json",
-            unblock_note="OKX DNS may be geo-blocked on local PC; fetch from Tokyo VPS.",
+            unblock_note="OKX may be blocked on this PC; counsel's eligibility answer first (never a server or mirror to get past it).",
         ),
         ArchiveFetchSpec(
             dataset_id="deribit_instruments",

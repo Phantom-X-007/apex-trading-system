@@ -13,7 +13,8 @@ tests/test_venue_calendar.py`: **60 passed** (59 s). No code in the repo was cha
 
 Today APEX can only trade Hyperliquid, and nothing else is close: every other venue is a data download at most, and two of them (Bybit,
 OKX) and Binance's live API do not even resolve from the PC because of Indonesia's filter. The most valuable "second venue" is not a
-trading adapter but a **read-only Binance feed from a server that can reach it**: the live carry trades a day late only because the PC
+trading adapter but a **read-only Binance feed, once counsel confirms the owner may use Binance's live API** (a server abroad is for latency,
+never for reaching a venue the owner is not eligible for): the live carry trades a day late only because the PC
 cannot see Binance's live funding, and that day of lag is what turned the carry's registered Sharpe into about zero in `cap_study`. Before
 any other venue trades, APEX's core idempotency rule has to be rebuilt per venue: Binance and OKX only refuse a repeated client id while
 the first order is still open, so APEX's "resend the same id and the venue drops it" would double-fill an IOC there, and OKX would refuse
@@ -42,7 +43,9 @@ Counts: **high 4, medium 6, low 3.** "Blocks mainnet" means the $100k-$205k depl
   Not established: whether `api.hyperliquid.xyz`'s 68 lookup failures (netfix docstring) were the same filter.
 - Fix: counsel's written answer per venue and per entity before any adapter or VPN; until then the conservative diff in
   `docs/audit/pending_fixes/V01.md` (filtered venues out of the fallback, owner flag to add them back). Effort S.
-- Blocks mainnet: **yes** for any filtered venue; for the Hyperliquid pilot only if the PC check shows HL is filtered too. Status: drafted.
+- Blocks mainnet: **yes** for any filtered venue; for the Hyperliquid pilot only if the PC check shows HL is filtered too. Status: diff
+  applied 2026-12-04 (netfix leaves binance.com/bybit.com/okx.com out unless the owner's counsel-backed flag file clears one; PC check:
+  `python -m apex.netfix_check`); the legal question itself still needs counsel.
 
 ### V02 (high): the idempotency contract (same client id, venue drops the repeat) holds on no venue's documentation
 - Area: OMS, adapters. `apex/desk/execution.py:653-654` (`_cloid` = `"0x"` + 32 hex = 34 characters), mainnet ids the same length

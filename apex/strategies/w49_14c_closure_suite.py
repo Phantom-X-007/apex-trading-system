@@ -1958,9 +1958,9 @@ VENUE_FAMILY_ROUTING: Mapping[str, dict[str, str]] = {
     },
     "okx_binance_gap": {
         "target_desk": "H15_CROSS_VENUE_FUNDING_AND_BASIS",
-        "unblock_owner": "owner_tokyo_vps_for_okx_dns_and_accounts",
+        "unblock_owner": "owner_counsel_okx_eligibility_and_accounts",
         "status": VERDICT_AWAITING_EXTERNAL_VENUE_DATA,
-        "notes": "OKX DNS blocked on local PC; fetch via Tokyo VPS archive & route to H5-H7/H15.",
+        "notes": "OKX blocked on this PC and never routed around; after counsel confirms eligibility, route its archive to H5-H7/H15.",
     },
     "delist_basis_binance": {
         "target_desk": "H10_SPOT_DELISTING_FLOW",

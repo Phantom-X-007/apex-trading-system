@@ -563,7 +563,7 @@ def test_retriage_reads_the_real_idea_triage_csv_and_routes_every_venue_family()
     assert (out["unblocked_families"], out["unblocked_entries"], out["measurement_only_families"], out["still_blocked_families"], out["closed_directional_families"]) == (4, 17, 3, 1, 1)
     assert sum(v["families"] for v in out["by_class"].values()) == 9 and sum(v["entries"] for v in out["by_class"].values()) == 47
     assert fam["cfd_triple_swap"]["unblock"] == "UNBLOCKED_BY_OWNER_APPROVAL" and "2026-11-28" in fam["cfd_triple_swap"]["approval"]
-    assert fam["okx_binance_gap"]["unblock"] == "BLOCKED_EXTERNAL" and any("VPS" in b for b in fam["okx_binance_gap"]["external_blockers"])
+    assert fam["okx_binance_gap"]["unblock"] == "BLOCKED_EXTERNAL" and any("counsel" in b and "never routed around" in b for b in fam["okx_binance_gap"]["external_blockers"])
     assert any("Upbit" in b for b in out["external_blockers_open"]) and out["desks"] == ["H10", "H13", "H15", "I2", "MT5 demo", "R2"]
 
 

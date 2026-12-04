@@ -467,7 +467,8 @@ def test_an_outage_is_judged_by_whether_the_five_minute_watch_reads_the_exchange
         steps[k]["dns"] = True
     health.write_text(json.dumps({"failed_steps": steps}))
     lines, left = hs.fold_internet(bad, health, tape_min=None, watch_log=log)
-    assert "could not look up the exchange's name (DNS)" in left[-1] and "1.1.1.1" in left[-1]
+    assert "could not look up the exchange's name (DNS)" in left[-1] and "check your network/ISP or use the server" in left[-1]
+    assert not any(w in left[-1] for w in ("1.1.1.1", "8.8.8.8", "VPN", "proxy", "DNS over HTTPS"))   # audit V01: no circumvention advice
     for k in steps:
         steps[k].pop("dns")
     health.write_text(json.dumps({"failed_steps": steps}))

@@ -462,9 +462,11 @@ def fold_internet(bad: List[str], health: Path, tape_min: Optional[float], watch
         if back:
             dns = any(f.get("dns") for f in nets.values())
             if dns:                                        # 2026-11-17 to 20: the PC's DNS failed on api.hyperliquid.xyz while the exchange answered
+                # neutral on purpose (audit V01): never advise a resolver change, VPN or proxy that could take the PC past a block
                 return [], rest + [f"exchange reads failing: {what} for {runs} hourly passes in a row because this PC could not look up the "
-                                   f"exchange's name (DNS), while the exchange was answering. APEX now falls back to DNS over HTTPS "
-                                   f"(logs/netfix.log); if this stays, set the PC's DNS to 1.1.1.1 or turn on the VPN"]
+                                   f"exchange's name (DNS), while the exchange was answering. The PC cannot resolve the exchange's "
+                                   f"host; check your network/ISP or use the server. `python -m apex.netfix_check` tells a flaky "
+                                   f"resolver from a filtered name (logs/netfix.log has the failures)"]
             return [], rest + [f"exchange reads failing: {what} for {runs} hourly passes in a row while the exchange was answering, so "
                                f"something besides the internet is wrong. Logs has the step"]
         if (pd.Timestamp.now(tz="UTC").tz_localize(None) - last_fail) < pd.Timedelta(minutes=NET_GRACE_MIN):

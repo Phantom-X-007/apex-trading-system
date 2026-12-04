@@ -12,10 +12,11 @@ Read with docs/HL_EDGE.md sections 97 to 102. Figures checked on the web on 2026
   paid each time (section 75).
 
 ## 2. Speed
-- Hyperliquid's and Binance's engines are near Tokyo. From the Bali PC an order's round trip is 126 ms at best, the connection dropped
-  four or five times on 2026-11-19, and the Indonesian ISP blocks Binance's live feeds (certificate hostname mismatch on
-  fstream.binance.com). A Tokyo server fixes all three. Cluster 273 (leadlag_mm) reads at 130 ms and at 10 ms so the value of the
-  server is measured, not assumed.
+- Hyperliquid's and Binance's engines are near Tokyo. From the Bali PC an order's round trip is 126 ms at best and the connection
+  dropped four or five times on 2026-11-19; a Tokyo server fixes both. The Indonesian ISP also blocks Binance's live feeds (certificate
+  hostname mismatch on fstream.binance.com): that is a legal question for counsel, not a speed problem, and the server is not the answer
+  to it. A server abroad is for latency on venues the owner may legally use, never for reaching a venue the owner is not eligible for. Cluster 273 (leadlag_mm) reads at 130 ms and at 10 ms so the value of the server is measured, not
+  assumed.
 
 ## 3. Routes that do not depend on out-trading anyone
 - **Intafaced's own exchange (CEX/DEX):** the house market maker sets its own fees, earns the spread and is first in the queue. The

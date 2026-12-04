@@ -589,12 +589,8 @@ def _merge_funding_frames(
 # ---------------------------------------------------------------------------
 # Read-Only Public HTTP Client (Zero Auth / Zero Secrets)
 # ---------------------------------------------------------------------------
-_BINANCE_FAPI_HOSTS: Tuple[str, ...] = (
-    "fapi.binance.com",
-    "fapi1.binance.com",
-    "fapi2.binance.com",
-    "fapi3.binance.com",
-)
+# No alternate-host fallback (audit V01, 2026-12-04): fapi1/2/3.binance.com were tried when fapi.binance.com failed, which on this PC
+# is how a filtered name gets reached anyway. A host that does not answer is reported, never routed around.
 
 
 def fetch_json_with_retry(
@@ -604,14 +600,11 @@ def fetch_json_with_retry(
     retries: int = DEFAULT_RETRIES,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Any:
-    """Fetch public REST JSON with bounded retries, Binance FAPI mirror fallback, and clean geo-block detection."""
+    """Fetch public REST JSON with bounded retries and clean geo-block detection. Only the URL given is tried: no mirror or alternate host."""
     parsed = urlparse.urlparse(url)
     if parsed.scheme not in ("https", "http"):
         raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
     candidate_urls: List[str] = [url]
-    if parsed.netloc == "fapi.binance.com":
-        for alt_host in _BINANCE_FAPI_HOSTS[1:]:
-            candidate_urls.append(parsed._replace(netloc=alt_host).geturl())
     attempts = max(1, int(retries) + 1)
     last_exc: Optional[Exception] = None
     for cand_url in candidate_urls:
@@ -639,9 +632,6 @@ def fetch_json_with_retry(
                     break  # Symbol unsupported / bad request -> no retry needed
             except (urlerror.URLError, TimeoutError, OSError, ValueError) as exc:
                 last_exc = exc
-        # If it was a 400/404 symbol error, don't try mirror hosts
-        if isinstance(last_exc, urlerror.HTTPError) and int(getattr(last_exc, "code", 0) or 0) in (400, 404):
-            break
     assert last_exc is not None
     raise last_exc
 

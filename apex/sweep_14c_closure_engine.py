@@ -1035,8 +1035,8 @@ VENUE_ROUTES: Dict[str, Dict[str, Any]] = {
                            "next": "no new registration: a data column for cross_venue and H5-H7"},
     "okx_binance_gap": {"desk": "H15", "venue": "OKX vs Binance (cross_venue 270, venue_twins 272)", "unblock": "BLOCKED_EXTERNAL",
                         "approval": "Tokyo VPS approved in principle 2026-11-28",
-                        "blockers": ["Tokyo VPS to fetch OKX and Bybit archives (their DNS is sinkholed on this PC; never routed around)", "an OKX account to trade it"],
-                        "next": "run scripts/fetch_bybit_okx_archives.py from the VPS; check same-instrument identity first"},
+                        "blockers": ["counsel's written answer that the owner may use OKX and Bybit (their DNS is sinkholed on this PC and never routed around, by a server or otherwise)", "an OKX account to trade it"],
+                        "next": "after counsel clears eligibility, run scripts/fetch_bybit_okx_archives.py where the owner may legally use Bybit/OKX; check same-instrument identity first"},
     "cfd_triple_swap": {"desk": "MT5 demo", "venue": "IC Markets MT5 demo account", "unblock": "UNBLOCKED_BY_OWNER_APPROVAL",
                         "approval": "owner decision 2026-11-28: MT5 demo trading allowed (live MT5 stays read-only)",
                         "blockers": ["a free IC Markets demo account, opened by the owner"],
@@ -1476,7 +1476,7 @@ def build_snapshot(*, now_ms: int, roots: Optional[Sequence[Path]] = None, run_r
     items.append(_item("8", "Bybit/OKX archive data for cross_venue and funding_exits", "Cross-venue", "BLOCKED_OWNER_VPS", "FETCHER_BUILT_DATA_NOT_FETCHED",
                        evidence={"fetcher": locate("scripts/fetch_bybit_okx_archives.py", rts) is not None, "bybit_data_present": locate("data/bybit", rts) is not None,
                                  "okx_data_present": locate("data/okx", rts) is not None},
-                       owner_blockers=["the Tokyo VPS: Bybit and OKX DNS is sinkholed on the PC and is never routed around"]))
+                       owner_blockers=["counsel's eligibility answer for Bybit and OKX: their DNS is sinkholed on the PC and is never routed around, by a server or otherwise"]))
     # 9 retriage
     tri = locate("docs/idea_triage.csv", rts)
     if tri is None:

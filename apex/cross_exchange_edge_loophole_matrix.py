@@ -899,12 +899,12 @@ _VENUE_SPECS_ORDERED: tuple[VenueReferenceSpec, ...] = (
         portfolio_margin_supported=True,
         unique_structural_edge=(
             "Cross-asset Portfolio Margin risk offset across perps/spot/options; 8h funding & cap "
-            "dislocations vs HL (requires server-side VPS to bypass local PC DNS block)"
+            "dislocations vs HL (OKX is blocked from this PC; only after counsel confirms eligibility, and a server is never a way past the block)"
         ),
         colocation_region="Hong Kong/Tokyo",
         setup_prerequisites=(
             "Owner-opened OKX Portfolio Margin sub-account",
-            "Server-side Tokyo/HK VPS deployment (unblocks local DNS issue)",
+            "Counsel's written answer that the owner/entity may use OKX (a Tokyo/HK server is for latency only, never to reach a blocked venue)",
             "Trade-only API key, withdrawals OFF, static IP allowlist (prevents 14d expiry)",
         ),
         status="ACCOUNT_SETUP_NEEDED",
@@ -2952,7 +2952,7 @@ _SETUP_ACTION_TEMPLATES: tuple[dict[str, Any], ...] = (
         "setup_effort_hours": 6,
         "account_and_api_steps": (
             "Open trade-only API keys (withdrawals OFF, static Tokyo VPS IP allowlist) on Binance PM, Bybit UTA, OKX PM",
-            "Run OKX/Bybit public fundingInfo & settlement recorders from Tokyo VPS (bypasses PC DNS block)",
+            "Run OKX/Bybit public fundingInfo & settlement recorders only once counsel confirms eligibility (never via a server as a way past the PC's block)",
             "Enforce ALO-maker-only execution on H7 snapback (W28-C taker bleed guard)",
         ),
         "risk_flag_once": "Offshore CEX custody & regional KYC rules apply; cap per-venue equity and disable all API withdrawals.",
