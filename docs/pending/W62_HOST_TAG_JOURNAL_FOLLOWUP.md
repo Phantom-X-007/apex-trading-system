@@ -10,9 +10,20 @@ A row stamped with another host, or an unstamped row in a journal where any row 
 reconciler's boot pass halts the rail with `FOREIGN_ORDER` instead of cancelling a sibling machine's resting order after `state/`
 was copied between machines.
 
-Until a writer stamps its rows, its journal stays unstamped, and an unstamped journal keeps today's (machine-agnostic) behaviour:
-a whole `state/` folder copied before any stamping started is still indistinguishable from this machine's own history. Ids that
-carry a host tag (mainnet `order_cloid`, `exch_stops` v2 stops) are already refused across machines since #519 and need no change.
+Strict default (W62 A-9 review follow-up): an UNSTAMPED row is NOT owned unless the caller opts in with
+`legacy_unstamped_owned=True` (on `host_owned_ids`, `jsonl_ids`, `record_ids` and `router_journal_ids`). Nothing calls the readers
+in production yet and no writer stamps a host yet, so a whole `state/` folder copied before any stamping started (the original A-9
+scenario) now fails toward `FOREIGN_ORDER`: the rail halts and nothing is cancelled. Until a writer below stamps its rows, its
+journal's ids are therefore not claimable for cancel unless the wiring opts in, and an opt-in is only safe for ids that carry their
+own host tag (mainnet `order_cloid`, `exch_stops` v2 stops: refused across machines since #519 by `CloidOwnership` itself). Even
+with the opt-in, an unstamped row is not owned once any row of the journal names another host.
+
+Reader hardening in the same follow-up: `jsonl_ids` raises on an undecodable line that is not the LAST non-empty line (a corrupt
+middle line could be the only row naming another host; `owns` then raises and nothing is cancelled); a torn last line is still
+skipped. `jsonl_ids` and `router_journal_ids` cache their result per file signature `(st_size, st_mtime_ns, st_ino)`, reader
+parameters and resolved host, so a boot reconcile asking `owns` per order does not re-read / re-verify a large journal each time;
+an append, rewrite or replace re-reads, and a failed read or verification is never cached. `record_ids` takes records, not a file,
+and is not cached (the caller's `records()` call owns that cost).
 
 ## Reader contract (what each writer adds)
 
@@ -45,6 +56,9 @@ evidence of which machines wrote the journal. A boot id recorded under two hosts
    the chain and raises on a cut or tampered journal, so `owns` raises and nothing is cancelled.
 
 Not needed: mainnet `SENT` (`apex/live/inflight.py` open lines) - its ids carry the host tag already.
+
+Wiring a writer's reader BEFORE that writer stamps would claim nothing (strict default); after it stamps, a journal that still
+holds pre-stamp rows needs those ids either recorded again under the stamp or an explicit, reviewed `legacy_unstamped_owned=True`.
 
 ## Tests each writer PR should add
 

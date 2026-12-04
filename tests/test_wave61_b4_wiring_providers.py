@@ -396,11 +396,11 @@ def test_cloid_ownership_known_ids_are_exact_membership(tmp_path):
     journal = tmp_path / "journal.jsonl"
     journal.write_text("\n".join(json.dumps(r) for r in (
         {"k": "intent", "cloid": "apx-AbC123"}, {"k": "outcome", "cloid": "apx-outcome-only"}, {"k": "baseline"})) + "\n")
-    assert P.jsonl_ids(sent, "c") == frozenset({hx})
-    assert P.jsonl_ids(journal, "cloid", kind="intent") == frozenset({"apx-AbC123"})
+    assert P.jsonl_ids(sent, "c", legacy_unstamped_owned=True) == frozenset({hx})
+    assert P.jsonl_ids(journal, "cloid", kind="intent", legacy_unstamped_owned=True) == frozenset({"apx-AbC123"})
     assert P.jsonl_ids(tmp_path / "absent.jsonl", "c") == frozenset()
-    hl_own = P.CloidOwnership(HL, known_ids=lambda: P.jsonl_ids(sent, "c"))
-    cex_own = P.CloidOwnership(CEX, known_ids=lambda: P.jsonl_ids(journal, "cloid", kind="intent"))
+    hl_own = P.CloidOwnership(HL, known_ids=lambda: P.jsonl_ids(sent, "c", legacy_unstamped_owned=True))
+    cex_own = P.CloidOwnership(CEX, known_ids=lambda: P.jsonl_ids(journal, "cloid", kind="intent", legacy_unstamped_owned=True))
     assert hl_own(order(HL, "1", hx)) is True and hl_own(order(HL, "1", hx[:-1] + "f")) is False
     assert cex_own(order(CEX, "2", "apx-AbC123")) is True
     assert cex_own(order(CEX, "3", "apx-abc123")) is False                               # CEX ids are case-sensitive
@@ -630,10 +630,10 @@ def test_known_ids_never_claim_another_machines_tagged_ids(tmp_path):
     sent = tmp_path / "sent_cloids.jsonl"
     sent.write_text("\n".join(json.dumps({"c": c}) for c in (a_order, a_stop, b_order)) + "\n")
     assert mainnet.foreign_cloid(a_order, "machine-B") is True
-    own_b = P.CloidOwnership(HL, host="machine-B", known_ids=lambda: P.jsonl_ids(sent, "c"))
+    own_b = P.CloidOwnership(HL, host="machine-B", known_ids=lambda: P.jsonl_ids(sent, "c", legacy_unstamped_owned=True))
     assert own_b(order(HL, "1", a_order)) is False and own_b(order(HL, "2", a_stop)) is False
     assert own_b(order(HL, "3", b_order)) is True                                      # this machine's own recorded id still counts
-    core_b = P.CloidOwnership(HL, host="machine-B", hl_core_prefixes=True, known_ids=lambda: P.jsonl_ids(sent, "c"))
+    core_b = P.CloidOwnership(HL, host="machine-B", hl_core_prefixes=True, known_ids=lambda: P.jsonl_ids(sent, "c", legacy_unstamped_owned=True))
     assert core_b(order(HL, "1", a_order)) is False
     assert P.CloidOwnership(CEX, host="machine-B", known_ids=lambda: ["apx-AbC123"])(order(CEX, "4", "apx-AbC123")) is True
 
