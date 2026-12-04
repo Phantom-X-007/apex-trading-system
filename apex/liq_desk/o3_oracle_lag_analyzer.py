@@ -11,7 +11,17 @@ Track F / 14C §D `oracle_lead` (#275):
     adverse-selection markout, and Pyth confidence half-width.
   - Hard Line 1 compliance: APEX ONLY consumes public oracle/protocol quotes; APEX NEVER
     pushes oracle source markets or manipulates spot references (`PROHIBITS_PRICE_PUSHING = True`).
-  - Flags per-protocol Terms-of-Service review once per protocol (`tos_review_flag`) per §11 O3.
+  - Flags per-protocol Terms-of-Service review once per protocol (`tos_review_flag`) per §11 O3, and (W62 A7) makes a
+    per-protocol terms record a HARD GATE for any non-shadow use: `use` in PAPER / MICRO_LIVE / LIVE needs a
+    `ProtocolTermsRecord` for that protocol (terms URL + sha256 of the terms text read, reviewer, review and expiry dates,
+    and an explicit `oracle_latency_execution_permitted=True`); otherwise the decision is `BLOCKED_TOS_RECORD` and nothing
+    is actionable. SHADOW scoring is unaffected (it only measures).
+  - RECOMMENDED PATH (W62 A7): route this edge through the protocols' official Oracle Extractable Value auctions instead of
+    racing the oracle update yourself: RedStone Atom (RedStone-priced protocols), Chainlink SVR (Smart Value Recapture,
+    Chainlink-priced lending such as Aave), and API3's OEV Network (API3 dAPI protocols). The auction sells the right to act
+    on the next update to the bidder, with the protocol's consent, so the same lag is captured inside the protocol's terms.
+    Every scored row carries `oev_route` (the official auction for that protocol, when one is known) and
+    `recommended_path`.
   - Integrates O4 manipulation-radar veto: any asset/protocol under active O4 attack is
     immediately vetoed (`VETO_O4_ATTACK`).
   - Zero `apex.live` imports, zero network I/O, zero key/signing imports, zero wall-clock reads,
@@ -62,6 +72,20 @@ PROTOCOL_TOS_DISCLOSURES: Mapping[str, str] = {
     "kamino": "Kamino uses Pyth + Switchboard confidence-bounded feeds on Solana; verify confidence rejection width.",
     "hyperliquid_spot_oracle": "Hyperliquid medianized CEX oracle; zero-manipulation consumer only (O4 self-defence active).",
 }
+
+VALID_USES: frozenset[str] = frozenset({"SHADOW", "PAPER", "MICRO_LIVE", "LIVE"})
+OEV_AUCTIONS: Mapping[str, str] = {
+    "REDSTONE_ATOM": "RedStone Atom OEV auction (RedStone-priced protocols)",
+    "CHAINLINK_SVR": "Chainlink SVR - Smart Value Recapture (Chainlink-priced lending, e.g. Aave)",
+    "API3_OEV": "API3 OEV Network (API3 dAPI protocols)",
+}
+# Official OEV route per protocol, only where APEX has confirmed one (Aave adopted Chainlink SVR). Every other protocol maps to
+# None: check whether its oracle provider runs one of OEV_AUCTIONS for that market before building a racing path. Not guessed.
+PROTOCOL_OEV_ROUTES: Mapping[str, str | None] = {
+    "aave_v3": "CHAINLINK_SVR",
+}
+_NO_KNOWN_OEV_ROUTE = ("No confirmed official OEV auction for this protocol: check its oracle provider (RedStone Atom, Chainlink SVR, "
+                       "API3 OEV Network) first; any non-SHADOW use needs a terms record")
 
 _D = Decimal
 _ZERO = _D("0")
@@ -218,6 +242,70 @@ class O3AnalyzerConfig:
     max_pyth_conf_bps: Decimal = _D("30.0")
 
 
+@dataclass(frozen=True)
+class ProtocolTermsRecord:
+    """Owner's per-protocol terms review (W62 A7): required for any non-SHADOW use of O3 on that protocol."""
+
+    protocol: str
+    terms_url: str
+    terms_sha256: str
+    reviewed_by: str
+    reviewed_date: str
+    expiry_date: str
+    oracle_latency_execution_permitted: bool
+
+
+def _iso_day_ms(text: Any, field: str) -> int:
+    import datetime as _dt
+
+    if not isinstance(text, str) or len(text) != 10:
+        raise O3OracleLagValidationError(f"{field} must be YYYY-MM-DD")
+    try:
+        day = _dt.date.fromisoformat(text)
+    except ValueError as exc:
+        raise O3OracleLagValidationError(f"{field} must be YYYY-MM-DD") from exc
+    return int(_dt.datetime(day.year, day.month, day.day, tzinfo=_dt.timezone.utc).timestamp() * 1000)
+
+
+def protocol_terms_gate(
+    protocol: str,
+    use: str,
+    now_ms: int,
+    terms_records: Mapping[str, ProtocolTermsRecord | Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """{"allowed": bool, "reason": code, "use": use}. SHADOW is always allowed; any other use needs a valid, in-date record whose
+    review explicitly permits oracle-latency execution. Fails closed on a malformed record."""
+    if use not in VALID_USES:
+        raise O3OracleLagValidationError(f"invalid use: {use!r}")
+    if use == "SHADOW":
+        return {"allowed": True, "reason": "SHADOW_MEASUREMENT_ONLY", "use": use}
+    raw = (terms_records or {}).get(protocol)
+    if raw is None:
+        return {"allowed": False, "reason": "TOS_RECORD_MISSING", "use": use}
+    try:
+        rec = raw if isinstance(raw, ProtocolTermsRecord) else ProtocolTermsRecord(**dict(raw))
+        ok_shape = (
+            rec.protocol == protocol
+            and isinstance(rec.terms_url, str) and rec.terms_url.startswith("https://")
+            and isinstance(rec.terms_sha256, str) and len(rec.terms_sha256) == 64
+            and all(ch in "0123456789abcdef" for ch in rec.terms_sha256)
+            and isinstance(rec.reviewed_by, str) and rec.reviewed_by.strip() != ""
+            and type(rec.oracle_latency_execution_permitted) is bool
+        )
+        start, end = _iso_day_ms(rec.reviewed_date, "reviewed_date"), _iso_day_ms(rec.expiry_date, "expiry_date")
+    except (TypeError, O3OracleLagValidationError):
+        return {"allowed": False, "reason": "TOS_RECORD_INVALID", "use": use}
+    if not ok_shape:
+        return {"allowed": False, "reason": "TOS_RECORD_INVALID", "use": use}
+    if now_ms < start:
+        return {"allowed": False, "reason": "TOS_RECORD_NOT_YET_VALID", "use": use}
+    if now_ms >= end:
+        return {"allowed": False, "reason": "TOS_RECORD_EXPIRED", "use": use}
+    if rec.oracle_latency_execution_permitted is not True:
+        return {"allowed": False, "reason": "TOS_PROHIBITS_LATENCY_EXECUTION", "use": use}
+    return {"allowed": True, "reason": "TOS_RECORD_VALID", "use": use, "terms_sha256": rec.terms_sha256}
+
+
 def _coerce_obs(raw: OracleLagObservation | Mapping[str, Any]) -> OracleLagObservation:
     if isinstance(raw, OracleLagObservation):
         return raw
@@ -278,11 +366,16 @@ def measure_oracle_lag_observation(
     obs: OracleLagObservation | Mapping[str, Any],
     now_ms: int,
     cfg: O3AnalyzerConfig | None = None,
+    *,
+    use: str = "SHADOW",
+    terms_records: Mapping[str, ProtocolTermsRecord | Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Score a single Pyth/Chainlink oracle-lag observation with NO-MID-FILL executable edge."""
+    """Score a single Pyth/Chainlink oracle-lag observation with NO-MID-FILL executable edge. Any non-SHADOW `use` must pass
+    protocol_terms_gate (W62 A7), else the row is BLOCKED_TOS_RECORD and not actionable."""
     o = _coerce_obs(obs)
     now = _strict_int(now_ms, "now_ms", min_val=1)
     conf = cfg or O3AnalyzerConfig()
+    tos_gate = protocol_terms_gate(o.protocol, use, now, terms_records)
 
     if o.feed_kind not in VALID_FEED_KINDS:
         raise O3OracleLagValidationError(f"unsupported feed_kind: {o.feed_kind!r}")
@@ -337,7 +430,11 @@ def measure_oracle_lag_observation(
         net_ev_usd = (o.notional_usd * net_edge_bps) / _BPS if side != "FLAT" else _ZERO
         latency_wins = o.our_reaction_ms < o.expected_oracle_update_ms
 
-        if o.o4_attack_veto:
+        if not tos_gate["allowed"]:
+            decision = "BLOCKED_TOS_RECORD"
+            reason_code = tos_gate["reason"]
+            actionable = False
+        elif o.o4_attack_veto:
             decision = "VETO_O4_ATTACK"
             reason_code = "O4_MANIPULATION_VETO"
             actionable = False
@@ -400,6 +497,14 @@ def measure_oracle_lag_observation(
             "reason_code": reason_code,
             "tos_review_flag": True,
             "tos_disclosure": tos_note,
+            "use": use,
+            "tos_gate": tos_gate,
+            "oev_route": PROTOCOL_OEV_ROUTES.get(o.protocol),
+            "recommended_path": (
+                OEV_AUCTIONS[PROTOCOL_OEV_ROUTES[o.protocol]]
+                if PROTOCOL_OEV_ROUTES.get(o.protocol)
+                else _NO_KNOWN_OEV_ROUTE
+            ),
         }
 
 
@@ -450,6 +555,8 @@ def evaluate_o3_oracle_lag_snapshot(
     *,
     cfg: O3AnalyzerConfig | None = None,
     data_verdict: str = "SYNTHETIC_SHADOW_FIXTURE",
+    use: str = "SHADOW",
+    terms_records: Mapping[str, ProtocolTermsRecord | Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a batch of Pyth/Chainlink observations into a canonically sealed O3 snapshot."""
     now = _strict_int(now_ms, "now_ms", min_val=1)
@@ -457,7 +564,7 @@ def evaluate_o3_oracle_lag_snapshot(
         raise O3OracleLagValidationError(f"invalid data_verdict: {data_verdict!r}")
     conf = cfg or O3AnalyzerConfig()
 
-    scored = [measure_oracle_lag_observation(item, now, conf) for item in observations]
+    scored = [measure_oracle_lag_observation(item, now, conf, use=use, terms_records=terms_records) for item in observations]
     scored.sort(key=lambda r: (0 if r["actionable"] else 1, -_D(r["net_edge_bps"]), r["observation_id"]))
     dist = summarize_lag_distribution(scored)
 
