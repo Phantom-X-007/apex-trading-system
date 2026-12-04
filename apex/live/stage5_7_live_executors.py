@@ -124,8 +124,9 @@ from .deribit_mt5_pred_transports import (DERIBIT_PRODUCTION_HOST, KALSHI_FEE_RA
                                           POLYMARKET_PRODUCTION_HOST, kalshi_fee_cents)
 from .hl_universal_router import EXIT_SLIPPAGE, FLATTEN, OPEN, REDUCE, VENUE_HL, HLUniversalOrderIntent
 from .hl_universal_router import _answer as hl_answer
-from .onchain_relay_transports import (EVM_CHAINS, STATE_SEND_FAILED, STATE_SEND_UNCONFIRMED, STATE_SENDING, STATE_SENT,
-                                       STATE_SIMULATED_OK, validate_evm_raw_tx)
+from .onchain_relay_transports import (EVM_CHAINS, SEL_AAVE_REPAY, SEL_AAVE_WITHDRAW, SEL_MORPHO_REPAY, SEL_MORPHO_WITHDRAW_COLLATERAL,
+                                       STATE_SEND_FAILED, STATE_SEND_UNCONFIRMED, STATE_SENDING, STATE_SENT, STATE_SIMULATED_OK,
+                                       validate_evm_raw_tx)
 from .onchain_relay_transports import TransportBlocked as RelayBlocked
 
 LIVE_ORDER_CAPABLE = False            # no live entry point imports this module; flipping it is the owner's Lane B promotion
@@ -146,6 +147,9 @@ SEL_COLLECT = "0xfc6f7865"            # collect((uint256,address,uint128,uint128
 SEL_MINT = "0x88316456"               # mint((address,address,uint24,int24,int24,uint256,uint256,uint256,uint256,address,uint256))
 SEL_INCREASE_LIQUIDITY = "0x219f5d17"  # increaseLiquidity((uint256,uint256,uint256,uint256,uint256,uint256))
 EVM_CLMM_PROTOCOLS: frozenset = frozenset({"hyperswap_v3"})
+# The deleverage family each lending protocol is reduced by (the Stage 7 boot check samples exactly these); a protocol missing here
+# (pendle, hlp_vault, any future one) has no built-in reduction shape: only the owner's relay reduction_allowlist can prove it.
+EVM_REDUCTION_FAMILY: Mapping[str, str] = {"aave_v3": "aave", "hyperlend": "aave", "morpho_blue": "morpho"}
 EVM_PROTOCOLS: frozenset = defi.ALLOWED_PROTOCOLS - defi.SOLANA_PROTOCOLS
 DELEVERAGE_ACTIONS: frozenset = frozenset({"REPAY", "WITHDRAW", "DELEVERAGE"})
 DEFAULT_EMERGENCY_HF_FLOOR = Decimal("1.35")
@@ -1608,8 +1612,12 @@ class DefiClmmYieldLiveExecutor:
 
     def _reduction_self_check(self, rail: defi.DefiYieldClmmRail, relay: Any) -> None:
         """Boot check (I7): the HF watchdog halts the relay before it deleverages, so the relay must PROVE the deleverage from its
-        bytes (relay I9). Sample repay / withdraw / LP-unwind calls for every configured pool and position manager must pass
-        relay.reduction_problem; a gap fails here, never during an emergency."""
+        bytes (relay I9). Every pinned contract is sampled with the deleverage calls OF ITS PROTOCOL (EVM_REDUCTION_FAMILY: Aave v3 /
+        HyperLend repay + withdraw, Morpho Blue repay + withdrawCollateral, the CLMM NPM decreaseLiquidity + collect); a pinned
+        protocol without a built-in shape (pendle, hlp_vault) is provable only through the owner's (contract, selector)
+        reduction_allowlist on the relay, else NO_PROVEN_REDUCTION_SHAPE. With no lending pin the relay's pools are sampled with
+        EVERY lending shape (their protocol is unknown). Every sample must pass relay.reduction_problem; a gap fails here, never
+        during an emergency."""
         problem = getattr(relay, "reduction_problem", None)
         if not callable(problem):
             raise ExecutorConfigError("relay cannot prove a reduction from the bytes (I9): an HF deleverage would be refused")
@@ -1618,21 +1626,46 @@ class DefiClmmYieldLiveExecutor:
             raise ExecutorConfigError("signer_address must equal the relay sender_address: other legs are never a proven reduction")
         pinned = getattr(rail, "_allow", {}) or {}
         targets = getattr(relay, "reduction_targets", None) or {}
-        pools = {a for p in EVM_PROTOCOLS - EVM_CLMM_PROTOCOLS for a in pinned.get(p, ())} or set(targets.get("pools", ()))
-        npms = {a for p in EVM_CLMM_PROTOCOLS for a in pinned.get(p, ())} or set(targets.get("position_managers", ()))
-        if not pools and not npms:
-            raise ExecutorConfigError("no pool / position manager configured: the relay could never prove a deleverage")
+        owner = {(str(to).lower(), str(sel).lower()) for to, sel in (getattr(relay, "reduction_allowlist", None) or ())}
         word = lambda v: format(v, "064x")                                            # noqa: E731
         addr = lambda a: word(int(a, 16))                                             # noqa: E731
         token = min(targets.get("tokens", ()) or ("0x" + "00" * 19 + "01",))
-        samples = []
-        for pool in sorted(pools):
-            samples.append((pool, [(token, 0, SEL_APPROVE + addr(pool) + word(1)),
-                                   (pool, 0, "0x573ade81" + addr(token) + word(1) + word(2) + addr(me))]))   # repay(.., onBehalfOf=me)
-            samples.append((pool, [(pool, 0, "0x69328dec" + addr(token) + word(1) + addr(me))]))           # withdraw(.., to=me)
-        for npm in sorted(npms):
-            samples.append((npm, [(npm, 0, SEL_DECREASE_LIQUIDITY + word(1) + word(1) + word(0) + word(0) + word(2 ** 32)),
-                                  (npm, 0, SEL_COLLECT + word(1) + addr(me) + word(MAX_UINT128) + word(MAX_UINT128))]))
+        market = addr(token) + addr(token) + addr("0x" + "0d" * 20) + addr("0x" + "0e" * 20) + word(86 * 10 ** 16)
+
+        def shapes(family: str, c: str) -> List[List[Tuple[str, int, str]]]:
+            if family == "aave":
+                return [[(token, 0, SEL_APPROVE + addr(c) + word(1)),
+                         (c, 0, SEL_AAVE_REPAY + addr(token) + word(1) + word(2) + addr(me))],                # repay(.., onBehalfOf=me)
+                        [(c, 0, SEL_AAVE_WITHDRAW + addr(token) + word(1) + addr(me))]]                     # withdraw(.., to=me)
+            if family == "morpho":
+                return [[(token, 0, SEL_APPROVE + addr(c) + word(1)),                           # repay(market, assets, 0, me, "")
+                         (c, 0, SEL_MORPHO_REPAY + market + word(1) + word(0) + addr(me) + word(9 * 32) + word(0))],
+                        [(c, 0, SEL_MORPHO_WITHDRAW_COLLATERAL + market + word(1) + addr(me) + addr(me))]]  # (.., onBehalf=me, to=me)
+            return [[(c, 0, SEL_DECREASE_LIQUIDITY + word(1) + word(1) + word(0) + word(0) + word(2 ** 32)),
+                     (c, 0, SEL_COLLECT + word(1) + addr(me) + word(MAX_UINT128) + word(MAX_UINT128))]]
+
+        samples: List[Tuple[str, List[Tuple[str, int, str]]]] = []
+        lending = False
+        for proto in sorted(EVM_PROTOCOLS):
+            for c in sorted({str(a).lower() for a in pinned.get(proto, ())}):
+                family = "npm" if proto in EVM_CLMM_PROTOCOLS else EVM_REDUCTION_FAMILY.get(proto)
+                if family is None:
+                    sels = sorted(sel for to, sel in owner if to == c)
+                    if not sels:
+                        raise ExecutorConfigError(f"NO_PROVEN_REDUCTION_SHAPE: {proto} has no built-in reduction shape and the relay's "
+                                                  f"reduction_allowlist proves none for {c}: a position there could never be reduced")
+                    samples += [(c, [(c, 0, sel + word(0))]) for sel in sels]
+                    continue
+                lending = lending or family != "npm"
+                samples += [(c, calls) for calls in shapes(family, c)]
+        if not lending:
+            for pool in sorted({str(a).lower() for a in targets.get("pools", ())}):      # protocol unknown: every lending shape
+                samples += [(pool, calls) for fam in ("aave", "morpho") for calls in shapes(fam, pool)]
+        if not any(p in EVM_CLMM_PROTOCOLS and pinned.get(p) for p in EVM_PROTOCOLS):
+            for npm in sorted({str(a).lower() for a in targets.get("position_managers", ())}):
+                samples += [(npm, calls) for calls in shapes("npm", npm)]
+        if not samples:
+            raise ExecutorConfigError("no pool / position manager configured: the relay could never prove a deleverage")
         for contract, calls in samples:
             try:
                 why = problem(calls)
