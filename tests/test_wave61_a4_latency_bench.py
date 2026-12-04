@@ -472,7 +472,7 @@ def test_evm_fast_sign_prototype_is_byte_identical():
     usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
     for key in _keys():
         for chain in (1, 42161):
-            signer = L.EvmEip1559Signer(key, chain)
+            signer = L.EvmEip1559Signer(key, chain, allow_any_call=True)
             fast = LB.proto_evm_fast_sign(key, chain)
             txs = [
                 {"to": usdc, "nonce": 0, "gas": 21_000, "maxFeePerGas": 1, "maxPriorityFeePerGas": 1, "value": 0, "data": "0x"},
