@@ -12357,7 +12357,13 @@ def _empty_forward_books_universal_ledger(status: str = "not_built") -> dict:
         "anomaly_flagged_count": 0,
         "median_cum_return_pct": "0.0000",
         "median_guarded_return_pct": "0.0000",
-        "all_causal_prefixes_present": False,
+        "all_ledger_digests_present": False,
+        "causal_proofs": "NOT_RUN",
+        "independent_books": None,
+        "duplicate_books": {},
+        "multiple_testing_method": None,
+        "multiple_testing_family_size": 0,
+        "judged_books": [],
         "origin_counts": {},
         "verdict_counts": {},
         "anomaly_books": [],
@@ -12397,6 +12403,32 @@ def _build_forward_books_universal_ledger_summary(base: Path) -> dict:
         })
         if len(anomaly_books) >= 12:
             break
+    # W62 F4/F8: the books judged for PROVEN_POSITIVE with their t-statistic, days and Holm-corrected threshold, raw vs beta-hedged Sharpe
+    judged_books: List[dict] = []
+    for row in (raw.get("books") or []):
+        if not isinstance(row, dict) or row.get("significance_judged") is not True:
+            continue
+        bname = _fe_tok(row.get("book"))
+        if not bname:
+            continue
+        judged_books.append({
+            "book": bname,
+            "forward_verdict": _fe_tok(row.get("forward_verdict")) or "UNKNOWN",
+            "significance": _fe_tok(row.get("significance")) or "UNKNOWN",
+            "t_stat": _clean_dec_pct_str(row.get("t_stat"), "0.0000"),
+            "t_stat_days": _fe_int(row.get("t_stat_days")) or 0,
+            "corrected_t_threshold": _clean_dec_pct_str(row.get("corrected_t_threshold"), "0.0000"),
+            "net_sharpe_est": _clean_dec_pct_str(row.get("net_sharpe_est"), "0.0000"),
+            "beta_hedged_sharpe_est": _clean_dec_pct_str(row.get("beta_hedged_sharpe_est"), "0.0000"),
+            "btc_beta": _clean_dec_pct_str(row.get("btc_beta"), "0.0000"),
+            "duplicate_of": _fe_tok(row.get("duplicate_of")) or "",
+        })
+        if len(judged_books) >= 24:
+            break
+    mt = summ.get("multiple_testing") if isinstance(summ.get("multiple_testing"), dict) else {}
+    # W62 F5: pre-W62 files call the ledger digest "causal prefix"; it was never a proof, so it reads as a digest and proofs as NOT_RUN
+    digests_present = summ.get("all_ledger_digests_present", summ.get("all_causal_prefixes_present")) is True
+    dup_raw = summ.get("duplicate_books") if isinstance(summ.get("duplicate_books"), dict) else {}
     return {
         "schema": FORWARD_BOOKS_UNIVERSAL_LEDGER_SCHEMA,
         "version": FRONTIER_ENGINES_V22_1_VERSION,
@@ -12420,7 +12452,13 @@ def _build_forward_books_universal_ledger_summary(base: Path) -> dict:
         "anomaly_flagged_count": _fe_int(summ.get("anomaly_flagged_count")) or 0,
         "median_cum_return_pct": _clean_dec_pct_str(summ.get("median_cum_return_pct"), "0.0000"),
         "median_guarded_return_pct": _clean_dec_pct_str(summ.get("median_guarded_return_pct"), "0.0000"),
-        "all_causal_prefixes_present": summ.get("all_causal_prefixes_present") is True,
+        "all_ledger_digests_present": digests_present,
+        "causal_proofs": _fe_tok(summ.get("causal_proofs")) or "NOT_RUN",
+        "independent_books": _fe_int(summ.get("independent_books")),
+        "duplicate_books": {str(k): str(v) for k, v in list(dup_raw.items())[:24] if _fe_tok(str(k)) and _fe_tok(v)},
+        "multiple_testing_method": _fe_tok(mt.get("method")) or None,
+        "multiple_testing_family_size": _fe_int(mt.get("family_size")) or 0,
+        "judged_books": judged_books,
         "origin_counts": _fe_map(summ.get("origin_counts")),
         "verdict_counts": _fe_map(summ.get("verdict_counts")),
         "anomaly_books": anomaly_books,

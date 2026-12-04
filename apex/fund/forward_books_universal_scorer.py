@@ -22,10 +22,19 @@ Design guarantees:
      ``25.00%`` (such as ``rotation_calm``'s ``+61.31%`` week-3 scale-switch glitch
      or wrapped-spot depeg spikes) and reports ``anomaly_guarded_return_pct``
      alongside raw ``cum_return_pct`` without falsifying historical records.
-  4. **Lookahead-shuffling causality proof:** Computes a canonical
-     ``causal_prefix_sha256`` over strictly causal prefix decisions & returns up to
-     ``cutoff``, plus ``verify_causal_lookahead_invariance(...)`` proving bit-for-bit
-     invariance when future bars after ``cutoff`` are mutated, shuffled, or truncated.
+  4. **Ledger digest vs causal proof (W62 F5):** ``ledger_digest_sha256`` is a SHA-256 of
+     each record's prefix (formerly mislabelled ``causal_prefix_sha256``; old files still
+     read): a fingerprint, not a proof. ``verify_causal_lookahead_invariance(...)`` is the
+     proof (bit-for-bit invariance when future bars are mutated, shuffled, or truncated);
+     the build runs it for proxy records, whose returns this module's template generates
+     (``TEMPLATE_PROXY_PASSED``). A recorded forward book's own runner exposes no such hook,
+     so its ``causal_proof`` and the summary's ``causal_proofs`` are ``NOT_RUN``.
+  4c. **W62 F4/F8/F12/F13:** PROVEN_POSITIVE needs t >= 2 and Holm (1979) family-wise
+     significance across the independent judged books, else POSITIVE_SO_FAR; identical
+     return series are marked ``duplicate_of`` and counted once (``independent_books``);
+     beta to BTC, R^2 and the beta-hedged Sharpe sit next to the raw Sharpe; books with a
+     scheduled trading day (``SCHEDULED_TRADING_BOOKS``) meet the stale-zero guard on
+     their scheduled days only.
   4b. **W53 truth guards:** ``STALE_ZERO_FEED_GUARD`` (``trailing_zero_days >= 5`` or
      ``zero_day_share > 50%`` -> ``truth_flag = "FLAT_OR_NO_SIGNALS"``, never ``PROVEN_POSITIVE``)
      and ``BASE_EQUITY_DRIFT_GUARD`` (a single day ``<= -50%`` is a cap-change base drift, e.g.
@@ -94,12 +103,15 @@ VALID_DATA_ORIGINS: frozenset[str] = frozenset({
 VERDICT_COLLECTING: str = "COLLECTING"
 VERDICT_COLLECTING_FORWARD_PROOF: str = "COLLECTING_FORWARD_PROOF"
 VERDICT_PROVEN_POSITIVE: str = "PROVEN_POSITIVE"
+# W62 F4: a record that clears the old point-estimate bar (28 d, Sharpe >= 0.5, DD <= 20 %) but not the significance bar below.
+VERDICT_POSITIVE_SO_FAR: str = "POSITIVE_SO_FAR"
 VERDICT_UNDERPERFORMING: str = "UNDERPERFORMING"
 VERDICT_ANOMALY_FLAGGED: str = "ANOMALY_FLAGGED"
 VALID_VERDICTS: frozenset[str] = frozenset({
     VERDICT_COLLECTING,
     VERDICT_COLLECTING_FORWARD_PROOF,
     VERDICT_PROVEN_POSITIVE,
+    VERDICT_POSITIVE_SO_FAR,
     VERDICT_UNDERPERFORMING,
     VERDICT_ANOMALY_FLAGGED,
 })
@@ -154,6 +166,52 @@ MIN_VERDICT_SCORED_DAYS: int = 28
 PROVEN_POSITIVE_MIN_SHARPE: Decimal = Decimal("0.50")
 PROVEN_POSITIVE_MAX_DD_PCT: Decimal = Decimal("20.00")
 UNDERPERFORMING_RETURN_PCT: Decimal = Decimal("-2.00")
+# W62 F4 - significance bar for PROVEN_POSITIVE. The point-estimate bar alone (28 days, annualised Sharpe >= 0.5, DD <= 20 %) passes
+# about 45 % of zero-edge books: over 28 days a Sharpe of 0.5 is a t-statistic of 0.5 * sqrt(28 / 365) = 0.14. A book is
+# PROVEN_POSITIVE only when, in addition, (a) its t-statistic of the mean daily return, t = mean / sd * sqrt(n) (sd with n - 1),
+# is >= PROVEN_POSITIVE_MIN_T_STAT and (b) its one-sided p-value (Student t, n - 1 degrees of freedom) is rejected by Holm's
+# step-down procedure at family-wise level MULTIPLE_TESTING_ALPHA across the INDEPENDENT books being judged (real forward record,
+# >= MIN_VERDICT_SCORED_DAYS days, no scale anomaly; identical return series count once, F13). Otherwise POSITIVE_SO_FAR.
+# Holm (S. Holm, "A simple sequentially rejective multiple test procedure", Scand. J. Statist. 6 (1979) 65-70) is chosen over
+# Benjamini-Hochberg because it controls the family-wise error rate under ANY dependence between the books (many books here share
+# legs: carry, stack blends), while BH's FDR guarantee needs positive regression dependence and bounds a rate, not the chance of
+# any false PROVEN_POSITIVE label.
+PROVEN_POSITIVE_MIN_T_STAT: Decimal = Decimal("2")
+MULTIPLE_TESTING_METHOD: str = "HOLM_1979_ONE_SIDED_T"
+MULTIPLE_TESTING_ALPHA: Decimal = Decimal("0.05")
+SIGNIFICANCE_SIGNIFICANT: str = "SIGNIFICANT"
+SIGNIFICANCE_NOT_SIGNIFICANT: str = "NOT_SIGNIFICANT"
+SIGNIFICANCE_NOT_JUDGED: str = "NOT_JUDGED"
+VALID_SIGNIFICANCE: frozenset[str] = frozenset({SIGNIFICANCE_SIGNIFICANT, SIGNIFICANCE_NOT_SIGNIFICANT, SIGNIFICANCE_NOT_JUDGED})
+# W62 F12 - books whose trading days are scheduled by design: a zero on an unscheduled day is the schedule, not a dead feed, so the
+# STALE_ZERO_FEED_GUARD reads only the scheduled weekdays (0 = Monday). Source: apex/hl_xyz.py weekend_fade - one closure per week,
+# entry Sunday 20:00, exit Monday 04:00 UTC, booked on the Monday (rows[s + 1 day] with s = each W-SUN); weekend_nh is the same rule
+# with skip_holidays=True (apex/fund/xyz_shadow.py). A scheduled day at zero still counts against the book.
+SCHEDULED_TRADING_BOOKS: Dict[str, Dict[str, Any]] = {
+    "weekend_fade": {"schedule": "WEEKLY_MONDAY_CLOSE", "weekdays": (0,), "source": "apex/hl_xyz.py weekend_fade"},
+    "weekend_nh": {"schedule": "WEEKLY_MONDAY_CLOSE", "weekdays": (0,), "source": "apex/hl_xyz.py weekend_fade(skip_holidays=True)"},
+}
+# W62 F5 - what the scorer can honestly say about causality. The per-book digest is a SHA-256 of the recorded ledger prefix
+# (``ledger_digest_sha256``): it proves the record did not change, NOT that the book is causal. A causal proof is a lookahead
+# invariance run of the code that produced the returns. For a real forward record that code is the book's own runner, which exposes
+# no invariance hook to this scorer, so the proof is NOT_RUN. For a proxy record (no state ledger) the returns ARE produced by this
+# module's walk-forward template, so the invariance proof of that template on the same panel is run and reported, scoped to the proxy.
+CAUSAL_PROOF_NOT_RUN: str = "NOT_RUN"
+CAUSAL_PROOF_TEMPLATE_PASSED: str = "TEMPLATE_PROXY_PASSED"
+CAUSAL_PROOF_TEMPLATE_FAILED: str = "TEMPLATE_PROXY_FAILED"
+VALID_CAUSAL_PROOF: frozenset[str] = frozenset({CAUSAL_PROOF_NOT_RUN, CAUSAL_PROOF_TEMPLATE_PASSED, CAUSAL_PROOF_TEMPLATE_FAILED})
+CAUSAL_PROOF_NOT_RUN_REASON: str = (
+    "recorded forward ledger: the book's own runner exposes no lookahead-invariance hook to this scorer; "
+    "ledger_digest_sha256 only fingerprints the record"
+)
+# W62 F8 - BTC daily benchmark for the beta-hedged Sharpe (UTC-day close-to-close, the same day labels as the book record).
+# Read-only, first file found wins. The regression is in-sample and descriptive (not a tradable hedge).
+BTC_BENCHMARK_SOURCES: Tuple[str, ...] = ("live_hl/BTC_1h.parquet", "hl/d1/BTC.parquet")
+BETA_MIN_OVERLAP_DAYS: int = 10
+BETA_STATUS_OK: str = "OK"
+BETA_STATUS_NO_BTC: str = "BTC_DATA_UNAVAILABLE"
+BETA_STATUS_SHORT: str = "INSUFFICIENT_OVERLAP"
+BETA_STATUS_FLAT_BTC: str = "ZERO_BTC_VARIANCE"
 
 # Exact Decimal constants & 50-digit context
 _D = Decimal
@@ -1808,6 +1866,27 @@ def stale_zero_feed_guard(
     }
 
 
+def scheduled_stale_zero_feed_guard(book_name: str, daily_points: Sequence[DailyReturnPoint]) -> Dict[str, Any]:
+    """W62 F12. STALE_ZERO_FEED_GUARD on the days a book is scheduled to trade (``SCHEDULED_TRADING_BOOKS``); every day for any
+    other book. weekend_fade books one closure a week on the Monday, so 20 of 24 days at zero is the schedule, not a dead feed; five
+    scheduled Mondays in a row at zero (or most of them) still flag it."""
+    sched = SCHEDULED_TRADING_BOOKS.get(book_name)
+    if sched is None:
+        out = stale_zero_feed_guard([p.raw_return for p in daily_points])
+        out.update({"trading_schedule": "DAILY", "stale_zero_basis": "ALL_DAYS"})
+        return out
+    weekdays = set(sched["weekdays"])
+    on_schedule = [p.raw_return for p in daily_points if date.fromisoformat(p.day).weekday() in weekdays]
+    out = stale_zero_feed_guard(on_schedule)
+    out.update({
+        "trading_schedule": str(sched["schedule"]),
+        "stale_zero_basis": "SCHEDULED_DAYS_ONLY",
+        "scheduled_days": len(on_schedule),
+        "trading_schedule_source": str(sched["source"]),
+    })
+    return out
+
+
 def base_equity_drift_guard(
     daily_points: Sequence[DailyReturnPoint],
     *,
@@ -2436,16 +2515,17 @@ def run_causal_walkforward_book(
 # ---------------------------------------------------------------------------
 # Metrics, causal prefix SHA-256, and lookahead-shuffling invariance proof
 # ---------------------------------------------------------------------------
-def compute_causal_prefix_sha256(
+def compute_ledger_digest_sha256(
     book_name: str,
     daily_points: Sequence[DailyReturnPoint],
     guarded_returns: Sequence[Decimal],
     *,
     cutoff_index: Optional[int] = None,
 ) -> Tuple[str, str]:
-    """Compute canonical SHA-256 over the strictly causal prefix ``[:cutoff + 1]``.
+    """Canonical SHA-256 over the record's prefix ``[:cutoff + 1]`` (day, raw / guarded return, fee, funding, weights).
 
-    Returns ``(cutoff_day, prefix_sha256)``.
+    Returns ``(cutoff_day, digest)``. W62 F5: on its own this fingerprints a record - it proves nothing about causality. It becomes
+    part of a causal proof only inside ``verify_causal_lookahead_invariance``, which compares it across future-mutated re-runs.
     """
     n = len(daily_points)
     if n == 0:
@@ -2464,6 +2544,10 @@ def compute_causal_prefix_sha256(
     ]
     blob = canonical_json({"book": book_name, "cutoff_day": daily_points[cut].day, "prefix": prefix_rows})
     return daily_points[cut].day, hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+# Backward-compatible name (pre-W62 callers); the value is a ledger digest, not a proof.
+compute_causal_prefix_sha256 = compute_ledger_digest_sha256
 
 
 def _compute_series_stats(returns: Sequence[Decimal]) -> Tuple[Decimal, Decimal, Decimal, Decimal]:
@@ -2498,6 +2582,210 @@ def _compute_series_stats(returns: Sequence[Decimal]) -> Tuple[Decimal, Decimal,
             else:
                 sharpe = (mean_r / _dec_sqrt(var_r)) * _dec_sqrt(_DAYS_PER_YEAR)
     return (cum_pct, last_24h_pct, max_dd_pct, sharpe)
+
+
+# ---------------------------------------------------------------------------
+# W62 F4 / F8 / F13: significance, multiple testing, beta to BTC, duplicate series
+# (research statistics: float inside, Decimal strings out; GROUND_TRUTH section 0.2)
+# ---------------------------------------------------------------------------
+def compute_t_stat(returns: Sequence[Decimal]) -> Decimal:
+    """t-statistic of the mean daily return: mean / sd * sqrt(n), sd with n - 1. Zero for n < 2 or a flat record."""
+    n = len(returns)
+    if n < 2:
+        return _ZERO
+    with localcontext(_DEC_CTX):
+        mean_r = sum(returns, _ZERO) / _D(n)
+        var_r = sum(((r - mean_r) * (r - mean_r) for r in returns), _ZERO) / _D(n - 1)
+        if var_r <= _VAR_EPS:
+            return _ZERO
+        return mean_r / _dec_sqrt(var_r) * _dec_sqrt(_D(n))
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction for the regularised incomplete beta (modified Lentz; Numerical Recipes 6.4)."""
+    tiny, eps = 1e-300, 1e-15
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, 400):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _reg_inc_beta(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    ln_bt = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return math.exp(ln_bt) * _betacf(a, b, x) / a
+    return 1.0 - math.exp(ln_bt) * _betacf(b, a, 1.0 - x) / b
+
+
+def student_t_sf(t: float, df: int) -> float:
+    """One-sided upper-tail p-value P(T_df >= t) of Student's t (regularised incomplete beta)."""
+    if df < 1 or not math.isfinite(t):
+        raise ValueError("student_t_sf needs df >= 1 and a finite t")
+    tail = 0.5 * _reg_inc_beta(df / 2.0, 0.5, df / (df + t * t))
+    return tail if t >= 0.0 else 1.0 - tail
+
+
+def student_t_isf(p: float, df: int) -> float:
+    """The t with P(T_df >= t) = p, for 0 < p < 0.5 (bisection on ``student_t_sf``)."""
+    if not (0.0 < p < 0.5):
+        raise ValueError("student_t_isf needs 0 < p < 0.5")
+    lo, hi = 0.0, 1.0
+    while student_t_sf(hi, df) > p:
+        hi *= 2.0
+        if hi > 1e6:
+            return hi
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if student_t_sf(mid, df) > p:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo < 1e-10:
+            break
+    return hi
+
+
+def _float_to_dec_str(x: float, quant: Decimal) -> str:
+    return _dec_str(_D(format(x, ".15g")), quant)
+
+
+def holm_significance(
+    candidates: Sequence[Tuple[str, Decimal, int]],
+    *,
+    alpha: Decimal = MULTIPLE_TESTING_ALPHA,
+    min_t: Decimal = PROVEN_POSITIVE_MIN_T_STAT,
+) -> Dict[str, Dict[str, Any]]:
+    """Holm's step-down test (Holm 1979) of H0: mean daily return <= 0, one-sided Student t with n - 1 df, at family-wise level
+    ``alpha`` over the ``candidates`` ``(name, t_stat, n_days)`` - one per INDEPENDENT book. Sorted by p ascending (ties by name),
+    rank k (1-based) is tested at alpha / (m - k + 1) and the first acceptance stops all later rejections. A book is SIGNIFICANT
+    only if Holm rejects it AND t >= ``min_t``. ``corrected_t_threshold`` = max(min_t, the t whose p equals the rank's alpha)."""
+    m = len(candidates)
+    rows = []
+    for name, t_stat, n_days in candidates:
+        if n_days < 2:
+            raise ValueError(f"holm_significance needs >= 2 days for {name!r}")
+        rows.append((student_t_sf(float(t_stat), n_days - 1), name, t_stat, n_days))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    out: Dict[str, Dict[str, Any]] = {}
+    still_rejecting = True
+    a = float(alpha)
+    for k, (p, name, t_stat, n_days) in enumerate(rows, start=1):
+        level = a / (m - k + 1)
+        rejected = still_rejecting and p <= level
+        if not rejected:
+            still_rejecting = False
+        t_crit = max(_D(format(student_t_isf(level, n_days - 1), ".15g")), min_t)
+        out[name] = {
+            "significance": SIGNIFICANCE_SIGNIFICANT if (rejected and t_stat >= min_t) else SIGNIFICANCE_NOT_SIGNIFICANT,
+            "p_value_one_sided": _float_to_dec_str(p, _Q8),
+            "holm_rank": k,
+            "holm_family_size": m,
+            "holm_alpha_at_rank": _float_to_dec_str(level, _Q8),
+            "corrected_t_threshold": _dec_str(t_crit, _Q4),
+        }
+    return out
+
+
+def find_duplicate_return_series(series_by_book: Mapping[str, Sequence[DailyReturnPoint]]) -> Dict[str, str]:
+    """W62 F13. Books whose (day, return) series are identical, exactly: ``{duplicate: representative}``, the representative being
+    the alphabetically first book of its group (pm_core_n -> pm_core_m, weekend_nh -> weekend_fade). Empty series never match."""
+    groups: Dict[Tuple[Tuple[str, Decimal], ...], List[str]] = {}
+    for name in sorted(series_by_book):
+        key = tuple((p.day, p.raw_return.normalize()) for p in series_by_book[name])
+        if key:
+            groups.setdefault(key, []).append(name)
+    dup_of: Dict[str, str] = {}
+    for names in groups.values():
+        for other in names[1:]:
+            dup_of[other] = names[0]
+    return dup_of
+
+
+def load_btc_daily_returns(
+    data_dir: Path,
+    wanted_days: Set[str],
+    *,
+    cutoff_day: Optional[str] = None,
+) -> Tuple[Dict[str, Decimal], str]:
+    """W62 F8. BTC UTC-day close-to-close returns for ``wanted_days`` only (the days a scored book recorded), read-only from the
+    first of ``BTC_BENCHMARK_SOURCES`` on disk. No return is computed for any other day, so no older window of the file is ever
+    evaluated. Returns ``({}, "")`` when no source is on disk."""
+    if not wanted_days or not data_dir.is_dir() or data_dir.is_symlink():
+        return {}, ""
+    for rel in BTC_BENCHMARK_SOURCES:
+        p = data_dir / rel
+        if not p.is_file() or p.is_symlink():
+            continue
+        closes = _load_daily_close_vol_from_parquet(p, data_dir)
+        out: Dict[str, Decimal] = {}
+        with localcontext(_DEC_CTX):
+            for cur in sorted(wanted_days):
+                if cutoff_day is not None and cur > cutoff_day:
+                    continue
+                prev = (date.fromisoformat(cur) - timedelta(days=1)).isoformat()
+                if cur not in closes or prev not in closes:
+                    continue                                   # a gap is not a one-day return
+                c0, c1 = closes[prev][0], closes[cur][0]
+                if c0 > _ZERO:
+                    out[cur] = (c1 - c0) / c0
+        if out:
+            return out, "data/" + rel
+    return {}, ""
+
+
+def beta_hedged_stats(daily_points: Sequence[DailyReturnPoint], btc_by_day: Mapping[str, Decimal]) -> Dict[str, Any]:
+    """W62 F8. OLS of the book's daily return on BTC's over the shared days: r = a + beta * b + e. Reports beta, R^2 and the
+    Sharpe of the beta-hedged series r - beta * b (annualised sqrt(365), sd with n - 1) next to the raw Sharpe. In-sample and
+    descriptive: beta is fitted on the same days it hedges."""
+    if not btc_by_day:
+        return {"beta_hedge_status": BETA_STATUS_NO_BTC, "btc_overlap_days": 0}
+    pairs = [(p.raw_return, btc_by_day[p.day]) for p in daily_points if p.day in btc_by_day]
+    n = len(pairs)
+    if n < BETA_MIN_OVERLAP_DAYS:
+        return {"beta_hedge_status": BETA_STATUS_SHORT, "btc_overlap_days": n}
+    with localcontext(_DEC_CTX):
+        mr = sum((r for r, _ in pairs), _ZERO) / _D(n)
+        mb = sum((b for _, b in pairs), _ZERO) / _D(n)
+        sbb = sum(((b - mb) * (b - mb) for _, b in pairs), _ZERO)
+        srb = sum(((r - mr) * (b - mb) for r, b in pairs), _ZERO)
+        srr = sum(((r - mr) * (r - mr) for r, _ in pairs), _ZERO)
+        if sbb <= _VAR_EPS:
+            return {"beta_hedge_status": BETA_STATUS_FLAT_BTC, "btc_overlap_days": n}
+        beta = srb / sbb
+        r2 = (srb * srb) / (sbb * srr) if srr > _VAR_EPS else _ZERO
+        hedged = [r - beta * b for r, b in pairs]
+        _c, _l, _dd, raw_sharpe_overlap = _compute_series_stats([r for r, _ in pairs])
+        _c2, _l2, _dd2, hedged_sharpe = _compute_series_stats(hedged)
+    return {
+        "beta_hedge_status": BETA_STATUS_OK,
+        "btc_overlap_days": n,
+        "btc_beta": _dec_str(beta, _Q4),
+        "btc_r_squared": _dec_str(r2, _Q4),
+        "raw_sharpe_on_btc_overlap": _dec_str(raw_sharpe_overlap, _Q4),
+        "beta_hedged_sharpe_est": _dec_str(hedged_sharpe, _Q4),
+    }
 
 
 def _classify_forward_verdict(
@@ -2536,6 +2824,16 @@ def _classify_forward_verdict(
     return VERDICT_COLLECTING
 
 
+def _final_positive_verdict(verdict: str, *, point_bar_passed: bool, stale_zero: bool, significance: str) -> str:
+    """W62 F4. A record past the point-estimate bar is PROVEN_POSITIVE only when significant after the multiple-testing correction,
+    else POSITIVE_SO_FAR; a flat / no-signal record never shows as positive at all (COLLECTING)."""
+    if not point_bar_passed:
+        return verdict
+    if stale_zero:
+        return VERDICT_COLLECTING
+    return VERDICT_PROVEN_POSITIVE if significance == SIGNIFICANCE_SIGNIFICANT else VERDICT_POSITIVE_SO_FAR
+
+
 def score_single_book(
     spec: BookSpec,
     daily_points: Sequence[DailyReturnPoint],
@@ -2565,7 +2863,7 @@ def score_single_book(
         total_fee_pct = sum((p.fee_drag for p in daily_points), _ZERO) * _HUNDRED
         total_fund_pct = sum((p.funding_pnl for p in daily_points), _ZERO) * _HUNDRED
 
-    cutoff_day, prefix_sha = compute_causal_prefix_sha256(
+    cutoff_day, ledger_digest = compute_ledger_digest_sha256(
         spec.name, daily_points, guarded_rets, cutoff_index=cutoff_index,
     )
     scored_days_int = len(daily_points)
@@ -2579,7 +2877,8 @@ def score_single_book(
         anomaly_detected=anomaly_detected,
         min_verdict_days=min_verdict_days,
     )
-    stale = stale_zero_feed_guard(raw_rets)
+    point_bar_passed = verdict == VERDICT_PROVEN_POSITIVE    # W62 F4: the old point-estimate bar only; significance decides below
+    stale = scheduled_stale_zero_feed_guard(spec.name, daily_points)
     drift = base_equity_drift_guard(daily_points)
     truth_flag, truth_flags = classify_truth_flags(
         base_drift=drift["base_equity_drift_flagged"],
@@ -2587,8 +2886,14 @@ def score_single_book(
         stale_zero=stale["stale_zero_feed_flagged"],
         backtest_proxy=(data_origin == ORIGIN_REAL_LOCAL_DATA),
     )
-    if stale["stale_zero_feed_flagged"] and verdict == VERDICT_PROVEN_POSITIVE:
-        verdict = VERDICT_COLLECTING                         # a flat / no-signal record never proves an edge (never upgrades)
+    t_stat = compute_t_stat(raw_rets)
+    judged = bool(data_origin == ORIGIN_REAL_STATE and scored_days_int >= min_verdict_days and not anomaly_detected)
+    # Standing alone the book is a family of one; build_forward_books_universal_ledger re-tests it across every independent judged book.
+    sig = holm_significance([(spec.name, t_stat, scored_days_int)])[spec.name] if judged else None
+    verdict = _final_positive_verdict(
+        verdict, point_bar_passed=point_bar_passed, stale_zero=bool(stale["stale_zero_feed_flagged"]),
+        significance=(sig["significance"] if sig else SIGNIFICANCE_NOT_JUDGED),
+    )
 
     return {
         "book": spec.name,
@@ -2620,9 +2925,18 @@ def score_single_book(
         "anomaly_count": len(anomalies),
         "anomalies": anomalies,
         "spot_identity_ok": bool(spot_identity_ok),
-        "causal_cutoff_day": cutoff_day,
-        "causal_prefix_sha256": prefix_sha,
+        "ledger_digest_cutoff_day": cutoff_day,
+        "ledger_digest_sha256": ledger_digest,
+        "causal_proof": CAUSAL_PROOF_NOT_RUN,
+        "causal_proof_note": CAUSAL_PROOF_NOT_RUN_REASON if data_origin == ORIGIN_REAL_STATE else "proxy template proof not run",
         "forward_verdict": verdict,
+        "point_estimate_bar_passed": point_bar_passed,
+        "t_stat": _dec_str(t_stat, _Q4),
+        "t_stat_days": scored_days_int,
+        "min_t_stat": _dec_str(PROVEN_POSITIVE_MIN_T_STAT, _Q4),
+        "significance_judged": judged,
+        "significance": sig["significance"] if sig else SIGNIFICANCE_NOT_JUDGED,
+        **({k: v for k, v in sig.items() if k != "significance"} if sig else {}),
         "has_forward_record": bool(data_origin == ORIGIN_REAL_STATE and scored_days_int > 0),
         "truth_flag": truth_flag,
         "truth_flags": truth_flags,
@@ -2666,7 +2980,7 @@ def verify_causal_lookahead_invariance(
         raise ValueError(f"Cutoff day {cut_day} not present in scored points")
 
     _, g_orig, _, _ = apply_scale_anomaly_guard(pts_orig)
-    _, sha_orig = compute_causal_prefix_sha256(spec.name, pts_orig, g_orig, cutoff_index=point_cut)
+    _, sha_orig = compute_ledger_digest_sha256(spec.name, pts_orig, g_orig, cutoff_index=point_cut)
 
     # Construct future-mutated & shuffled panel (strictly after bar_cut)
     fut_len = n_days - (bar_cut + 1)
@@ -2705,7 +3019,7 @@ def verify_causal_lookahead_invariance(
     )
     pts_shuf = run_causal_walkforward_book(spec, panel_shuffled, weight_fn=weight_fn)
     _, g_shuf, _, _ = apply_scale_anomaly_guard(pts_shuf)
-    _, sha_shuf = compute_causal_prefix_sha256(spec.name, pts_shuf, g_shuf, cutoff_index=point_cut)
+    _, sha_shuf = compute_ledger_digest_sha256(spec.name, pts_shuf, g_shuf, cutoff_index=point_cut)
 
     # Construct future-truncated panel (ends exactly at bar_cut)
     panel_trunc = MarketPanel(
@@ -2717,7 +3031,7 @@ def verify_causal_lookahead_invariance(
     )
     pts_trunc = run_causal_walkforward_book(spec, panel_trunc, weight_fn=weight_fn)
     _, g_trunc, _, _ = apply_scale_anomaly_guard(pts_trunc)
-    _, sha_trunc = compute_causal_prefix_sha256(spec.name, pts_trunc, g_trunc, cutoff_index=point_cut)
+    _, sha_trunc = compute_ledger_digest_sha256(spec.name, pts_trunc, g_trunc, cutoff_index=point_cut)
 
     invariant = (
         hmac.compare_digest(sha_orig, sha_shuf)
@@ -2759,6 +3073,7 @@ def build_forward_books_universal_ledger(
     spot_identity_overrides: Optional[Mapping[str, bool]] = None,
     min_verdict_days: int = MIN_VERDICT_SCORED_DAYS,
     prefer_real_local_data: bool = True,
+    run_proxy_causal_proofs: bool = True,
 ) -> Dict[str, Any]:
     """Score ALL active non-retired forward books and return a dual-sealed ledger.
 
@@ -2802,13 +3117,7 @@ def build_forward_books_universal_ledger(
         ORIGIN_REAL_LOCAL_DATA: 0,
         ORIGIN_OFFLINE_SYNTHETIC: 0,
     }
-    verdict_counts: Dict[str, int] = {
-        VERDICT_COLLECTING: 0,
-        VERDICT_COLLECTING_FORWARD_PROOF: 0,
-        VERDICT_PROVEN_POSITIVE: 0,
-        VERDICT_UNDERPERFORMING: 0,
-        VERDICT_ANOMALY_FLAGGED: 0,
-    }
+    series_by_book: Dict[str, List[DailyReturnPoint]] = {}
 
     for spec in discovery.active_books:
         # Defense-in-depth: never score any retired book
@@ -2825,15 +3134,16 @@ def build_forward_books_universal_ledger(
             else:
                 filtered_existing = list(raw_pts)
 
+        proxy_panel: Optional[MarketPanel] = None
         if filtered_existing:
             daily_pts = filtered_existing
             data_origin = ORIGIN_REAL_STATE
             data_domains: Tuple[str, ...] = (state_domain,)
         else:
-            panel = _get_panel(spec.domain_hint)
-            daily_pts = run_causal_walkforward_book(spec, panel)
-            data_origin = panel.data_origin
-            data_domains = panel.data_domains
+            proxy_panel = _get_panel(spec.domain_hint)
+            daily_pts = run_causal_walkforward_book(spec, proxy_panel)
+            data_origin = proxy_panel.data_origin
+            data_domains = proxy_panel.data_domains
 
         spot_ok = True
         if spot_identity_overrides is not None and spec.name in spot_identity_overrides:
@@ -2848,11 +3158,78 @@ def build_forward_books_universal_ledger(
             spot_identity_ok=spot_ok,
             min_verdict_days=min_verdict_days,
         )
+        if proxy_panel is not None and run_proxy_causal_proofs:
+            # W62 F5: a proxy record's returns ARE this module's template, so its invariance proof on the same panel is real -
+            # scoped to the proxy, never to the book's own runner.
+            try:
+                proof = verify_causal_lookahead_invariance(spec, proxy_panel)
+            except ValueError as exc:
+                rec["causal_proof_note"] = f"proxy template proof not run: {exc}"[:200]
+            else:
+                ok = proof["causal_invariant"] is True
+                rec["causal_proof"] = CAUSAL_PROOF_TEMPLATE_PASSED if ok else CAUSAL_PROOF_TEMPLATE_FAILED
+                rec["causal_proof_note"] = (
+                    "lookahead invariance (future bars mutated, shuffled, truncated) of the scorer walk-forward template that "
+                    "generated this proxy record - not the book's own code"
+                )
+                rec["causal_proof_cutoff_day"] = proof["cutoff_day"]
         scored_books.append(rec)
+        series_by_book[spec.name] = list(daily_pts)
         origin_counts[data_origin] = origin_counts.get(data_origin, 0) + 1
-        verdict_counts[rec["forward_verdict"]] = verdict_counts.get(rec["forward_verdict"], 0) + 1
 
     scored_books.sort(key=lambda r: r["book"])
+
+    # W62 F13: identical recorded return series are one book, not several - mark them and count the independent ones. Only real
+    # forward records are compared: proxy records are this module's template output, so their sameness says nothing about the books.
+    dup_of = find_duplicate_return_series({r["book"]: series_by_book[r["book"]] for r in scored_books if r["has_forward_record"]})
+    for r in scored_books:
+        r["duplicate_of"] = dup_of.get(r["book"], "")
+    duplicate_groups: Dict[str, List[str]] = {}
+    for dup, rep_name in sorted(dup_of.items()):
+        duplicate_groups.setdefault(rep_name, []).append(dup)
+    independent_forward = sorted(r["book"] for r in scored_books if r["has_forward_record"] and not r["duplicate_of"])
+
+    # W62 F4: Holm across the INDEPENDENT judged books; a duplicate inherits its representative's test
+    def _t(name: str) -> Decimal:
+        return compute_t_stat([p.raw_return for p in series_by_book[name]])
+
+    holm_candidates = [
+        (r["book"], _t(r["book"]), r["scored_days_int"])
+        for r in scored_books if r["significance_judged"] and not r["duplicate_of"]
+    ]
+    holm = holm_significance(holm_candidates)
+    for r in scored_books:
+        if not r["significance_judged"]:
+            continue
+        src = r["duplicate_of"] or r["book"]
+        res = holm.get(src)
+        if res is None:                                      # representative not judged (cannot happen for an identical series)
+            res = holm_significance([(r["book"], _t(r["book"]), r["scored_days_int"])])[r["book"]]
+        r.update(res)
+        if r["duplicate_of"]:
+            r["significance_inherited_from"] = src
+        r["forward_verdict"] = _final_positive_verdict(
+            VERDICT_COLLECTING if r["point_estimate_bar_passed"] else r["forward_verdict"],
+            point_bar_passed=r["point_estimate_bar_passed"],
+            stale_zero=r.get("stale_zero_feed_flagged") is True,
+            significance=r["significance"],
+        )
+
+    # W62 F8: beta to BTC over the same days and the beta-hedged Sharpe next to the raw one
+    wanted_days: Set[str] = {p.day for pts in series_by_book.values() for p in pts}
+    btc_by_day, btc_source = load_btc_daily_returns(resolved_data, wanted_days, cutoff_day=as_of_cutoff_day)
+    for r in scored_books:
+        r.update(beta_hedged_stats(series_by_book[r["book"]], btc_by_day))
+
+    verdict_counts: Dict[str, int] = {v: 0 for v in (
+        VERDICT_COLLECTING, VERDICT_COLLECTING_FORWARD_PROOF, VERDICT_PROVEN_POSITIVE, VERDICT_POSITIVE_SO_FAR,
+        VERDICT_UNDERPERFORMING, VERDICT_ANOMALY_FLAGGED,
+    )}
+    for r in scored_books:
+        verdict_counts[r["forward_verdict"]] = verdict_counts.get(r["forward_verdict"], 0) + 1
+    proof_counts: Dict[str, int] = {k: 0 for k in sorted(VALID_CAUSAL_PROOF)}
+    for r in scored_books:
+        proof_counts[r["causal_proof"]] += 1
 
     # W62 A18: say why a book has no forward record, and how far each real record lags the as-of day (reported, never gated)
     state_ledgers_found = state_has_forward_ledgers(resolved_state)
@@ -2938,7 +3315,35 @@ def build_forward_books_universal_ledger(
             "median_cum_return_pct": _dec_str(_median_decimal(live_raw_returns_dec), _Q4),
             "median_guarded_return_pct": _dec_str(_median_decimal(live_guarded_returns_dec), _Q4),
             "live_forward_median_book_count": len(books_with_live_forward),
-            "all_causal_prefixes_present": all(bool(_HEX64_RE.match(r["causal_prefix_sha256"])) for r in scored_books),
+            # W62 F5: a digest is a fingerprint of the record, so this says only that every record is fingerprinted
+            "all_ledger_digests_present": all(bool(_HEX64_RE.match(r["ledger_digest_sha256"])) for r in scored_books),
+            # ... and causality is reported from proofs that actually ran: no forward record's own code exposes one (NOT_RUN)
+            "causal_proofs": CAUSAL_PROOF_NOT_RUN,
+            "causal_proofs_note": CAUSAL_PROOF_NOT_RUN_REASON,
+            "causal_proof_counts": proof_counts,
+            "template_proxy_causal_proofs": {
+                "run": proof_counts[CAUSAL_PROOF_TEMPLATE_PASSED] + proof_counts[CAUSAL_PROOF_TEMPLATE_FAILED],
+                "passed": proof_counts[CAUSAL_PROOF_TEMPLATE_PASSED],
+                "failed": proof_counts[CAUSAL_PROOF_TEMPLATE_FAILED],
+            },
+            "multiple_testing": {
+                "method": MULTIPLE_TESTING_METHOD,
+                "reference": "Holm (1979) Scand. J. Statist. 6:65-70; one-sided Student t on the mean daily return, n - 1 df",
+                "family_wise_alpha": _dec_str(MULTIPLE_TESTING_ALPHA, _Q4),
+                "min_t_stat": _dec_str(PROVEN_POSITIVE_MIN_T_STAT, _Q4),
+                "min_days": int(min_verdict_days),
+                "family_size": len(holm_candidates),
+                "judged_books": sorted(r["book"] for r in scored_books if r["significance_judged"]),
+                "significant_books": sorted(r["book"] for r in scored_books if r.get("significance") == SIGNIFICANCE_SIGNIFICANT),
+            },
+            "independent_books": len(independent_forward),
+            "independent_book_names": independent_forward,
+            "duplicate_books": dict(sorted(dup_of.items())),
+            "duplicate_groups": duplicate_groups,
+            "btc_benchmark_source": btc_source,
+            "btc_benchmark_days": len(btc_by_day),
+            "beta_hedge_note": "in-sample OLS of daily book return on BTC daily return over the same UTC days; descriptive, not a hedge",
+            "scheduled_trading_books": sorted(SCHEDULED_TRADING_BOOKS),
             "state_ledgers_found": state_ledgers_found,
             "missing_forward_record_books": missing_names,
             "forward_gap_reasons": {r["book"]: r["forward_gap_reason"] for r in scored_books if not r["has_forward_record"]},
@@ -3065,9 +3470,28 @@ def verify_forward_books_ledger(payload: Any) -> bool:
             last_day = _parse_as_of_cutoff_day(row.get("last_day"))
             if first_day is None or last_day is None or first_day > last_day or last_day > as_of_cutoff_day:
                 return False
-            c_sha = row.get("causal_prefix_sha256")
+            # W62 F5: ledger_digest_sha256 (pre-W62 files: causal_prefix_sha256 - the same digest under its old name)
+            c_sha = row.get("ledger_digest_sha256", row.get("causal_prefix_sha256"))
             if not isinstance(c_sha, str) or not _HEX64_RE.fullmatch(c_sha):
                 return False
+            if "causal_proof" in row and row.get("causal_proof") not in VALID_CAUSAL_PROOF:
+                return False
+            if row.get("causal_proof") in (CAUSAL_PROOF_TEMPLATE_PASSED, CAUSAL_PROOF_TEMPLATE_FAILED) and row_origin == ORIGIN_REAL_STATE:
+                return False                             # a template proof never stands for a recorded book
+            if "significance" in row:                    # W62 F4 (absent only on pre-W62 ledgers)
+                sig_v = row.get("significance")
+                if sig_v not in VALID_SIGNIFICANCE:
+                    return False
+                if (sig_v != SIGNIFICANCE_NOT_JUDGED) is not (row.get("significance_judged") is True):
+                    return False
+                if row.get("forward_verdict") == VERDICT_PROVEN_POSITIVE:
+                    t_v = _dec_parse(row.get("t_stat"))
+                    if sig_v != SIGNIFICANCE_SIGNIFICANT or t_v is None or t_v < PROVEN_POSITIVE_MIN_T_STAT:
+                        return False
+                if row.get("forward_verdict") == VERDICT_POSITIVE_SO_FAR and (
+                    sig_v == SIGNIFICANCE_SIGNIFICANT or row.get("point_estimate_bar_passed") is not True
+                ):
+                    return False
             for fkey in required_dec_fields:
                 fval = row.get(fkey)
                 if not isinstance(fval, str):
@@ -3139,6 +3563,49 @@ def verify_forward_books_ledger(payload: Any) -> bool:
                 return False
         if summary.get("retired_excluded_count") != len(retired_list):
             return False
+        if "all_causal_proofs_passed" in summary:           # W62 F5: a digest check is never reported as a causal proof
+            return False
+        if "verdict_counts" in summary and "multiple_testing" in summary:
+            want_vc: Dict[str, int] = {}
+            for r in books:
+                want_vc[str(r.get("forward_verdict"))] = want_vc.get(str(r.get("forward_verdict")), 0) + 1
+            if {k: v for k, v in dict(summary.get("verdict_counts") or {}).items() if v} != want_vc:
+                return False
+        if "causal_proofs" in summary:                   # W62 F5 fields
+            if summary.get("causal_proofs") != CAUSAL_PROOF_NOT_RUN:
+                return False                             # no forward record's own code exposes a proof yet
+            want_pc = {k: 0 for k in sorted(VALID_CAUSAL_PROOF)}
+            for r in books:
+                cp_v = r.get("causal_proof")
+                if cp_v not in want_pc:
+                    return False
+                want_pc[cp_v] += 1
+            if summary.get("causal_proof_counts") != want_pc:
+                return False
+            if summary.get("all_ledger_digests_present") is not True:
+                return False
+        if "multiple_testing" in summary:                # W62 F4 / F13 fields
+            mt = summary.get("multiple_testing")
+            if not isinstance(mt, Mapping):
+                return False
+            judged_rows = [r for r in books if r.get("significance_judged") is True]
+            if mt.get("family_size") != sum(1 for r in judged_rows if not r.get("duplicate_of")):
+                return False
+            if mt.get("judged_books") != sorted(str(r.get("book")) for r in judged_rows):
+                return False
+            if mt.get("significant_books") != sorted(
+                str(r.get("book")) for r in books if r.get("significance") == SIGNIFICANCE_SIGNIFICANT
+            ):
+                return False
+            names = {str(r.get("book")) for r in books}
+            dups = summary.get("duplicate_books")
+            if not isinstance(dups, Mapping) or any(k not in names or v not in names or k <= v for k, v in dups.items()):
+                return False
+            if any((r.get("duplicate_of") or "") != dups.get(str(r.get("book")), "") for r in books):
+                return False
+            want_ind = sorted(str(r.get("book")) for r in books if r.get("has_forward_record") is True and not r.get("duplicate_of"))
+            if summary.get("independent_book_names") != want_ind or summary.get("independent_books") != len(want_ind):
+                return False
         if summary.get("anomaly_flagged_count") != anomaly_count:
             return False
         if summary.get("median_cum_return_pct") != _dec_str(_median_decimal(live_raw_rets), _Q4):

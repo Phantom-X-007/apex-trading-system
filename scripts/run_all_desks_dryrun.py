@@ -470,12 +470,13 @@ def _stage_3_forward_books_scorer(
         and res.get("live_order_capable") is False
         and int(s.get("books_missing_forward_record", 1)) == 0
         and int(s.get("forward_only_51_missing", 1)) == 0
-        and s.get("all_causal_prefixes_present") is True
+        # W62 F5: every record fingerprinted (pre-W62 key: all_causal_prefixes_present); causality is reported separately
+        and s.get("all_ledger_digests_present", s.get("all_causal_prefixes_present")) is True
         and int(s.get("active_books_total", 0)) >= 86
     )
     return {
         "stage_id": "3_forward_books_universal_scorer_86",
-        "title": "86/86 Active Forward Books Causal Scorer",
+        "title": "86/86 Active Forward Books Scorer (ledger digests; causal proofs NOT_RUN)",
         "module": "apex.fund.forward_books_universal_scorer",
         "passed": passed,
         "status": "PASS" if passed else "FAIL",
@@ -499,6 +500,10 @@ def _stage_3_forward_books_scorer(
             "missing_forward_record_books": list(s.get("missing_forward_record_books") or []),
             "stale_forward_record_count": int(s.get("stale_forward_record_count", 0)),
             "stale_forward_record_books": list(s.get("stale_forward_record_books") or []),
+            "causal_proofs": str(s.get("causal_proofs", "NOT_RUN")),
+            "independent_books": int(s.get("independent_books", 0) or 0),
+            "proven_positive_books": int((s.get("verdict_counts") or {}).get("PROVEN_POSITIVE", 0)),
+            "positive_so_far_books": int((s.get("verdict_counts") or {}).get("POSITIVE_SO_FAR", 0)),
         },
         "forward_gap_reasons": dict(s.get("forward_gap_reasons") or {}),
         "summary_line": (

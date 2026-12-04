@@ -91,7 +91,9 @@ def test_all_active_forward_books_scored_with_zero_missing_records():
     # Wave 57: has_forward_record is True ONLY for ORIGIN_REAL_STATE books (proxy/synthetic books are honestly excluded)
     real_state_count = sum(1 for r in ledger["books"] if r["data_origin"] == fbu.ORIGIN_REAL_STATE and r["scored_days_int"] > 0)
     assert summary["books_missing_forward_record"] == 86 - real_state_count
-    assert summary["all_causal_prefixes_present"] is True
+    # W62 F5: every record carries a ledger digest (a fingerprint); causality is reported only from proofs that ran
+    assert summary["all_ledger_digests_present"] is True and "all_causal_prefixes_present" not in summary
+    assert summary["causal_proofs"] == fbu.CAUSAL_PROOF_NOT_RUN
 
     # Must include ts_trend, fresh_fade, rotation_calm, desk_blend, and all 51 forward_only books
     books_by_name = ledger["books_by_name"]
@@ -128,7 +130,7 @@ def test_all_active_forward_books_scored_with_zero_missing_records():
             val = Decimal(row[dec_field])
             assert val.is_finite()
         assert Decimal(row["max_drawdown_pct"]) >= Decimal("0")
-        assert len(row["causal_prefix_sha256"]) == 64
+        assert len(row["ledger_digest_sha256"]) == 64
         assert row["forward_verdict"] in fbu.VALID_VERDICTS
         assert row["data_origin"] in fbu.VALID_DATA_ORIGINS
 
