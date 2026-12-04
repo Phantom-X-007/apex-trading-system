@@ -44,6 +44,7 @@ from . import war_room_data as WRD
 from . import ddq_packager as DDQ
 from .version import SHELL, VERSION
 from apex.live import live_status_feeds as LSF      # Wave 61 B8: read-only live stack status readers (stdlib only at import)
+from apex.live import desk_status_feeds as DSF     # Wave 61 B13: read-only liq / oracle / rate desk readers (stdlib only at import)
 
 STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
@@ -417,6 +418,8 @@ def for_viewer(path: str, obj):
         return {"owner_only": False, "error": "SUPER_ADMIN_ONLY"}
     elif path.startswith("/api/live/"):                        # Wave 61 B8: balances, seals, caps and finding detail are the owner's
         out.pop(LSF.OWNER_DETAIL, None)
+    elif path in DSF.ROUTES:                                   # Wave 61 B13: paper P&L, per-coin metrics, ladders and errors are the owner's
+        out.pop(LSF.OWNER_DETAIL, None)
     out = mask_addresses(out)                                  # every viewer answer: no full address, whatever the route
     if isinstance(out.get("machine"), dict):                   # the PC's folder path (overview, services)
         out["machine"] = {k: v for k, v in out["machine"].items() if k != "root"}
@@ -766,6 +769,12 @@ def routes():
         "/api/live/stage5_7": lambda q: LSF.stage5_7(D.ROOT),
         "/api/live/ws_health": lambda q: LSF.ws_health(D.ROOT),
         "/api/live/relay_fanout": lambda q: LSF.relay_fanout(D.ROOT),
+        # Wave 61 B13: the liq / oracle / rate desks' sealed paper files; fail closed to UNKNOWN; owner_detail dropped for viewers
+        "/api/desk/o4_alert": lambda q: DSF.o4_alert(D.ROOT),
+        "/api/desk/o2_liq_map_engine": lambda q: DSF.o2_liq_map_engine(D.ROOT),
+        "/api/desk/o1_liquidation_shadow": lambda q: DSF.o1_liquidation_shadow(D.ROOT),
+        "/api/desk/o3_oracle_lag": lambda q: DSF.o3_oracle_lag(D.ROOT),
+        "/api/desk/r1_rate_map": lambda q: DSF.r1_rate_map(D.ROOT),
     }
 
 
