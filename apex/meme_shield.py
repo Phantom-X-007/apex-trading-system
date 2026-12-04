@@ -1093,12 +1093,25 @@ def run_shield_calibration_suite() -> dict:
     }
 
 
-def calibrate_survival_monotonicity(recorded_outcomes: tuple[tuple[int, bool], ...] | list[tuple[int, bool]]) -> dict:
+CALIBRATION_MIN_MINTS = 1000  # master strategy §2: "on 1,000 recorded mints"
+
+
+def calibrate_survival_monotonicity(
+    recorded_outcomes: tuple[tuple[int, bool], ...] | list[tuple[int, bool]],
+    *,
+    min_mints: int = CALIBRATION_MIN_MINTS,
+) -> dict:
     """Verify Master Strategy §2 calibration: 24h death share falls as Meme Shield score rises.
 
     Input items are ``(shield_score_0_12, dead_at_24h_bool)``. Groups into three bands
     (low: 0..7, mid: 8..10, high: 11..12) and checks strict non-increasing death rates.
+    ``monotonic_death_fall`` is descriptive only; ``verdict`` is the calibration verdict and
+    stays ``INSUFFICIENT_SAMPLE`` below ``min_mints`` (never lower than 1,000). Labels come
+    from ``apex.meme_desk.shield_outcomes`` (rule ``dead_at_24h.v1``), which also adds the
+    permutation control used for the full gate.
     """
+    if type(min_mints) is not int or min_mints < CALIBRATION_MIN_MINTS:
+        raise ValueError(f"min_mints cannot be below the registered floor of {CALIBRATION_MIN_MINTS}")
     if not recorded_outcomes:
         raise ValueError("recorded_outcomes must be non-empty")
     bands: dict[str, list[bool]] = {"low_0_7": [], "mid_8_10": [], "high_11_12": []}
@@ -1124,9 +1137,13 @@ def calibrate_survival_monotonicity(recorded_outcomes: tuple[tuple[int, bool], .
     monotonic = all(ordered_rates[i] >= ordered_rates[i + 1] for i in range(len(ordered_rates) - 1)) and (
         len(ordered_rates) >= 2 and ordered_rates[0] > ordered_rates[-1]
     )
+    eligible = len(recorded_outcomes) >= min_mints
     return {
         "sample_count": len(recorded_outcomes),
         "band_counts": {k: len(v) for k, v in bands.items()},
         "death_rate_by_band": death_rates,
         "monotonic_death_fall": monotonic,
+        "min_mints": min_mints,
+        "verdict_eligible": eligible,
+        "verdict": ("PASS" if monotonic else "FAIL") if eligible else "INSUFFICIENT_SAMPLE",
     }
