@@ -44,6 +44,16 @@ PAPER_SHADOW_ONLY = True
 LIVE_ORDER_CAPABLE = False
 EXECUTION_MODE = "PAPER_SHADOW_ONLY"
 PROHIBITS_PRICE_PUSHING = True
+# O2 participation cap (W62 A4): PROHIBITS_PRICE_PUSHING is enforced on size, not just stated. Every active O2 decision carries
+# max_order_notional_usd = min(O2_MAX_DEPTH_PARTICIPATION x resting depth between price and the target cluster,
+#                              O2_MAX_VOLUME_1M_PARTICIPATION x 1-minute traded volume).
+# Depth between price and cluster is the side we consume (SHORT sells into bids, LONG buys asks) within 1 %, pro-rated when the
+# cluster is closer than 1 % and NOT extrapolated beyond 1 % (the book past 1 % is unseen, so it is never counted). 1-minute volume
+# is MarketMomentumSnapshot.volume_1m_usd when the feed has it, else volume_1h_usd / 60 (labelled "1H_AVG"). At <= 5 % of the book
+# in the way and <= 5 % of a minute's flow, our order follows the cascade; it cannot be what moves price to the cluster.
+# Config may tighten either share, never loosen it.
+O2_MAX_DEPTH_PARTICIPATION = Decimal("0.05")
+O2_MAX_VOLUME_1M_PARTICIPATION = Decimal("0.05")
 SCHEMA = "apex.liq_desk.cascade_and_radar.v1"
 WAVE33_DESK_FUSED = True  # Wave 33-G opt-in cross-fusion (apply_wave33_desk_fusion); legacy paths unchanged
 
@@ -231,6 +241,7 @@ class MarketMomentumSnapshot:
     recently_fired_cluster_side: str | None = None
     recently_fired_notional_usd: Decimal = _ZERO
     recently_fired_ts_ms: int | None = None
+    volume_1m_usd: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -252,6 +263,8 @@ class O2CascadeConfig:
     hl_taker_fee_bps: Decimal = _D("4.5")
     hl_slippage_bps: Decimal = _D("4.0")
     max_age_ms: int = 30_000
+    max_depth_participation: Decimal = O2_MAX_DEPTH_PARTICIPATION
+    max_volume_1m_participation: Decimal = O2_MAX_VOLUME_1M_PARTICIPATION
 
 
 @dataclass(frozen=True)
@@ -378,7 +391,55 @@ def _validate_o2_cfg(cfg: O2CascadeConfig | None) -> O2CascadeConfig:
         hl_taker_fee_bps=_strict_nonneg(c.hl_taker_fee_bps, "hl_taker_fee_bps"),
         hl_slippage_bps=_strict_nonneg(c.hl_slippage_bps, "hl_slippage_bps"),
         max_age_ms=_strict_int(c.max_age_ms, "max_age_ms", 1),
+        max_depth_participation=_strict_share(c.max_depth_participation, "max_depth_participation", O2_MAX_DEPTH_PARTICIPATION),
+        max_volume_1m_participation=_strict_share(
+            c.max_volume_1m_participation, "max_volume_1m_participation", O2_MAX_VOLUME_1M_PARTICIPATION
+        ),
     )
+
+
+def _strict_share(value: Any, field: str, ceiling: Decimal) -> Decimal:
+    """A participation share in (0, ceiling]: config may tighten the O2 cap, never loosen it."""
+    v = _strict_positive(value, field)
+    if v > ceiling:
+        raise LiqDeskValidationError(f"{field} must be <= {ceiling} (no price pushing)")
+    return v
+
+
+def o2_participation_cap(
+    mkt: MarketMomentumSnapshot,
+    trade_dir: str,
+    distance_pct: Decimal,
+    c: O2CascadeConfig,
+    requested_notional_usd: Any = None,
+) -> dict[str, Any]:
+    """Size cap for one O2 decision (see O2_MAX_DEPTH_PARTICIPATION): the cap, the sized order and both participation ratios."""
+    with localcontext(_CTX):
+        depth_1pct = mkt.bid_depth_1pct_usd if trade_dir == "SHORT" else mkt.ask_depth_1pct_usd
+        depth_between = depth_1pct * min(_strict_positive(distance_pct, "distance_pct") / _D("0.01"), _ONE)
+        if mkt.volume_1m_usd is not None:
+            vol_1m, vol_src = mkt.volume_1m_usd, "1M_FEED"
+        else:
+            vol_1m, vol_src = mkt.volume_1h_usd / _D("60"), "1H_AVG"
+        depth_cap = c.max_depth_participation * depth_between
+        volume_cap = c.max_volume_1m_participation * vol_1m
+        cap = min(depth_cap, volume_cap)
+        requested = None if requested_notional_usd is None else _strict_positive(requested_notional_usd, "requested_notional_usd")
+        sized = cap if requested is None else min(requested, cap)
+        return {
+            "max_order_notional_usd": cap,
+            "order_notional_usd": sized,
+            "requested_notional_usd": requested,
+            "capped": requested is not None and requested > cap,
+            "binding_limit": "DEPTH" if depth_cap <= volume_cap else "VOLUME_1M",
+            "depth_between_usd": depth_between,
+            "volume_1m_usd": vol_1m,
+            "volume_1m_source": vol_src,
+            "depth_participation": sized / depth_between,
+            "volume_1m_participation": sized / vol_1m,
+            "max_depth_participation": c.max_depth_participation,
+            "max_volume_1m_participation": c.max_volume_1m_participation,
+        }
 
 
 def _validate_o4_cfg(cfg: O4RadarConfig | None) -> O4RadarConfig:
@@ -477,6 +538,7 @@ def _coerce_market(raw: MarketMomentumSnapshot | Mapping[str, Any], now_ms: int,
         recently_fired_cluster_side=fired_side,
         recently_fired_notional_usd=fired_ntl,
         recently_fired_ts_ms=fired_ts,
+        volume_1m_usd=None if mkt.volume_1m_usd is None else _strict_positive(mkt.volume_1m_usd, "market.volume_1m_usd"),
     )
 
 
@@ -677,8 +739,10 @@ def evaluate_front_run_magnet(
     cfg: O2CascadeConfig | None = None,
     *,
     o4_self_defence_veto: bool = False,
+    requested_notional_usd: Any = None,
 ) -> dict[str, Any]:
-    """Trade INTO a nearby dense liquidation cluster with confirming momentum; cover AT cluster."""
+    """Trade INTO a nearby dense liquidation cluster with confirming momentum; cover AT cluster. Size is capped by
+    o2_participation_cap: a requested_notional_usd above the cap is cut to it; the ratios are logged under "participation"."""
     now = _strict_int(now_ms, "now_ms")
     c = _validate_o2_cfg(cfg)
     mkt = _coerce_market(market, now, c.max_age_ms)
@@ -768,6 +832,7 @@ def evaluate_front_run_magnet(
 
         stop_offset = c.stop_distance_mult * gross_move_pct
         stop_px = mkt.mark_px * (_ONE + stop_offset) if trade_dir == "SHORT" else mkt.mark_px * (_ONE - stop_offset)
+        participation = o2_participation_cap(mkt, trade_dir, gross_move_pct, c, requested_notional_usd)
 
         return {
             "strategy": "front_run_magnet",
@@ -784,6 +849,8 @@ def evaluate_front_run_magnet(
             "round_trip_cost_pct": rt_cost,
             "expected_net_pct": expected_net_pct,
             "target_cluster": target,
+            "max_order_notional_usd": participation["max_order_notional_usd"],
+            "participation": participation,
             "reason": "MAGNET_PULL_CONFIRMED",
         }
 
@@ -800,8 +867,9 @@ def evaluate_ride_chain(
     cfg: O2CascadeConfig | None = None,
     *,
     o4_self_defence_veto: bool = False,
+    requested_notional_usd: Any = None,
 ) -> dict[str, Any]:
-    """When Cluster 1 fires, ride continuation momentum toward Cluster 2."""
+    """When Cluster 1 fires, ride continuation momentum toward Cluster 2 (size capped by o2_participation_cap)."""
     now = _strict_int(now_ms, "now_ms")
     c = _validate_o2_cfg(cfg)
     mkt = _coerce_market(market, now, c.max_age_ms)
@@ -945,6 +1013,7 @@ def evaluate_ride_chain(
 
         stop_offset = c.stop_distance_mult * gross_move_pct
         stop_px = mkt.mark_px * (_ONE + stop_offset) if trade_dir == "SHORT" else mkt.mark_px * (_ONE - stop_offset)
+        participation = o2_participation_cap(mkt, trade_dir, gross_move_pct, c, requested_notional_usd)
 
         return {
             "strategy": "ride_chain",
@@ -964,6 +1033,8 @@ def evaluate_ride_chain(
             "round_trip_cost_pct": rt_cost,
             "expected_net_pct": expected_net_pct,
             "cluster_2": cluster_2,
+            "max_order_notional_usd": participation["max_order_notional_usd"],
+            "participation": participation,
             "reason": "CASCADE_CHAIN_CONTINUATION_ACTIVE",
         }
 
