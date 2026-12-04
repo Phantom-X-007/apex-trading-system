@@ -1358,6 +1358,7 @@ pub struct FelixBatch {
 ///   * the caller's whole gross reward is gas compensation per liquidated trove: the fixed gas-token deposit
 ///     ETH_GAS_COMPENSATION (Liquity V2: 0.0375 WETH) plus min(coll_qty / COLL_GAS_COMPENSATION_DIVISOR,
 ///     COLL_GAS_COMPENSATION_CAP) of the collateral token (Liquity V2: divisor 200 = 0.5 %, cap 2 tokens).
+///
 /// So the caller's real net is gas_comp_deposit_value + min(coll_qty / 200, cap) * price - gas: positive even for an
 /// underwater trove (collateral < debt, scored here as a loss), saturating at the cap, and independent of `liq_bonus_bp`
 /// and of debt. apex/felix_cdp_liquidation_watcher.py prices that reward (0.5 % collateral rate, observed Felix feUSD gas
