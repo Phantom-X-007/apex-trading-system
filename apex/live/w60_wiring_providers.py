@@ -274,23 +274,112 @@ def _norm_id(c: str) -> str:
     return c.lower() if _HEX_ID.fullmatch(c) else c        # HL / EVM hex ids are case-free; CEX ids (OKX clOrdId) are case-sensitive
 
 
-def jsonl_ids(path: Path, key: str, *, kind: Optional[str] = None) -> FrozenSet[str]:
-    """Every id under `key` in a JSONL record file (rows with k == kind only, when given): mainnet SENT ("c"), the carry_exec journal
-    (kind "intent", "cloid"). A missing file is no ids; any other read error raises (owns then raises: FOREIGN_ORDER, no cancel).
-    A torn line is skipped: its intent was fsync'd before any send, so a line that never landed was never sent."""
+# The reader contract for every journal a known_ids provider reads (W62 A-9): a row MAY carry the machine that wrote it under
+# HOST_FIELD (exch_stops.host_id(), the name in ARMED and in the order / stop tags) and that machine's boot under BOOT_FIELD, at
+# the row's top level or in its "body" (hl_universal_router envelope) or "data" (mt5 / prediction / deribit records). Writers that do
+# not stamp them yet: docs/pending/W62_HOST_TAG_JOURNAL_FOLLOWUP.md.
+HOST_FIELD, BOOT_FIELD = "host", "boot_id"
+_UNREADABLE_HOST = ("unreadable host stamp",)          # a stamp that is not a name: some other machine's, never this one's
+
+
+def _stamp(row: Mapping[str, Any], field: str) -> Any:
+    for r in (row, row.get("body"), row.get("data")):
+        if isinstance(r, Mapping) and r.get(field) not in (None, ""):
+            return r[field]
+    return None
+
+
+def host_owned_ids(rows: Iterable[Tuple[Optional[str], Any, Any]], host: Optional[str] = None) -> FrozenSet[str]:
+    """The ids, out of (id, recorded host, recorded boot) rows of ONE journal, that THIS machine (host, default exch_stops.host_id())
+    may treat as its own for cancel purposes. Fails toward not-owned, so a state/ folder copied to a second machine never lets that
+    machine's boot reconcile cancel the first machine's resting orders (the reconciler then halts the rail with FOREIGN_ORDER):
+      a row stamped with another host (or with a stamp that is not a name) is not owned;
+      a row stamped with this host is owned, unless this host's name is one machines share (SHARED_HOST_IDS): then it proves nothing
+        and the row counts as unstamped;
+      an unstamped row is owned only while no row of the journal (of any kind, with an id or not) names another host: once one does,
+        the journal has been on another machine and its unstamped rows may be that machine's;
+      a boot id recorded under two hosts makes every row of that boot unreadable (one boot runs on one machine);
+      an id with any not-owned row is not owned, whatever its other rows say.
+    Rows with no id still count as evidence of which hosts wrote the journal."""
+    me = str(host if host is not None else xs.host_id()).strip()
+    shared = not me or me.lower() in SHARED_HOST_IDS
+    norm: List[Tuple[Optional[str], Any, Any]] = []
+    for i, h, b in rows:
+        if h is not None and not isinstance(h, str):
+            h = _UNREADABLE_HOST
+        elif isinstance(h, str):
+            h = h.strip() or None
+            if h is not None and shared and h == me:
+                h = None
+        norm.append((i, h, b if isinstance(b, str) and b.strip() else None))
+    boots: Dict[str, set] = {}
+    for _, h, b in norm:
+        if b is not None and h is not None:
+            boots.setdefault(b, set()).add(h)
+    split = {b for b, hs in boots.items() if len(hs) > 1}
+    norm = [(i, _UNREADABLE_HOST if b in split else h, b) for i, h, b in norm]
+    elsewhere = any(h is not None and h != me for _, h, _ in norm)
+    mine, not_mine = set(), set()
+    for i, h, _ in norm:
+        if isinstance(i, str) and i:
+            (mine if (h == me and not shared) or (h is None and not elsewhere) else not_mine).add(_norm_id(i))
+    return frozenset(mine - not_mine)
+
+
+def jsonl_ids(path: Path, key: str, *, kind: Optional[str] = None, host: Optional[str] = None) -> FrozenSet[str]:
+    """The ids under `key` in a JSONL record file (rows with k == kind only, when given) that THIS machine owns (host_owned_ids:
+    every row's HOST_FIELD / BOOT_FIELD stamps are read): mainnet SENT ("c"), the carry_exec journal (kind "intent", "cloid"). A
+    missing file is no ids; any other read error raises (owns then raises: FOREIGN_ORDER, no cancel). A torn line is skipped: its
+    intent was fsync'd before any send, so a line that never landed was never sent."""
     try:
         raw = Path(path).read_bytes()
     except FileNotFoundError:
         return frozenset()
-    out = set()
+    rows: List[Tuple[Optional[str], Any, Any]] = []
     for ln in raw.split(b"\n"):
         try:
             j = json.loads(ln.decode("utf-8")) if ln.strip() else None
         except (UnicodeDecodeError, ValueError):
             continue
-        if isinstance(j, dict) and (kind is None or j.get("k") == kind) and isinstance(j.get(key), str) and j[key]:
-            out.add(_norm_id(j[key]))
-    return frozenset(out)
+        if isinstance(j, dict):
+            v = j.get(key) if kind is None or j.get("k") == kind else None
+            rows.append((v if isinstance(v, str) and v else None, _stamp(j, HOST_FIELD), _stamp(j, BOOT_FIELD)))
+    return host_owned_ids(rows, host)
+
+
+def record_ids(records: Iterable[Any], *, events: Optional[Iterable[str]] = None, host: Optional[str] = None) -> FrozenSet[str]:
+    """The same over a rail journal's verified records (mt5 / prediction / deribit HashChainJournal.records(): "event", "cloid",
+    "data"; hl_universal_router envelopes: "kind", "body" with its "cloid"): the cloids of rows whose event / kind is in `events`
+    (all rows when None) that THIS machine owns. Pass only verified records: an unreadable journal must raise in the caller."""
+    want = None if events is None else frozenset(events)
+    rows: List[Tuple[Optional[str], Any, Any]] = []
+    for r in records:
+        if not isinstance(r, Mapping):
+            continue
+        body = r.get("body") if isinstance(r.get("body"), Mapping) else {}
+        c = r.get("cloid") if "cloid" in r else body.get("cloid")
+        ev = r.get("event", r.get("kind"))
+        rows.append((c if isinstance(c, str) and c and (want is None or ev in want) else None,
+                     _stamp(r, HOST_FIELD), _stamp(r, BOOT_FIELD)))
+    return host_owned_ids(rows, host)
+
+
+def router_journal_ids(path: Path, *, host: Optional[str] = None) -> FrozenSet[str]:
+    """HLUniversalRouter's (and every DualGateRail's) journal: the cloids its verified "submit" / "stop_submit" lines record that THIS
+    machine owns. A missing file is no ids; a journal that does not verify (cut, torn, rewritten, a symlink) raises, so owns raises
+    and nothing is cancelled."""
+    from . import hl_universal_router as R
+    p = Path(path)
+    if p.is_symlink() or p.parent.is_symlink():
+        raise ValueError("router journal path is a symlink")
+    try:
+        raw = p.read_bytes()
+    except FileNotFoundError:
+        return frozenset()
+    problems, lines, _ = R._scan(raw)
+    if problems:
+        raise ValueError(f"router journal does not verify: {problems[0]}")
+    return record_ids((json.loads(ln) for ln in lines), events=R._SENT_KINDS, host=host)
 
 
 class CloidOwnership:
@@ -299,7 +388,9 @@ class CloidOwnership:
       prefixes (opt in, Hyperliquid core loop only): mainnet.order_cloid ids (ORDER_PREFIX + this machine's host_tag) and
         exch_stops v2 stops of this machine (is_own_stop, not legacy); a legacy stop only when it is in legacy_stop_ids;
       known_ids: exact membership in the ids the runner recorded before sending (mainnet SENT, carry_exec journal intents, a rail's
-        journal, HLUniversalRouter's ledger), re-read on every call so a fresh send is seen.
+        journal, HLUniversalRouter's ledger), re-read on every call so a fresh send is seen. Feed it through the host-aware readers
+        (jsonl_ids, record_ids, router_journal_ids with this adapter's host): an untagged id another machine recorded in a copied
+        journal is then not ours either (host_owned_ids).
     Another machine's prefix is never ours. Opt into prefixes only for the adapter whose runner IS the core loop: the reconciler
     cancels owned untracked orders at boot, so claiming another runner's orders would cancel them."""
 
@@ -570,6 +661,7 @@ class HypeSpotHeldFracReader:
 __all__ = [
     "BinanceListenKeyUrl", "CloidOwnership", "DeribitContractSizeProvider", "EXECUTION_MODE", "HLPerpPositionReader",
     "HypeSpotHeldFracReader", "LIVE_ORDER_CAPABLE", "MAINNET_ORDER_PREFIX", "OkxCtValProvider", "PredictionPositionReader",
-    "STRICT_MAINNET_ONLY", "clmm_expected_amounts_out", "deribit_option_position_reader", "exch_stops_intents", "exact", "jsonl_ids",
-    "resolve_signer_address", "with_expected_amounts_out",
+    "BOOT_FIELD", "HOST_FIELD", "STRICT_MAINNET_ONLY", "clmm_expected_amounts_out", "deribit_option_position_reader",
+    "exch_stops_intents", "exact", "host_owned_ids", "jsonl_ids", "record_ids", "resolve_signer_address", "router_journal_ids",
+    "with_expected_amounts_out",
 ]
