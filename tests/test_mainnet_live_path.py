@@ -40,6 +40,7 @@ def live(tmp_path, monkeypatch):
     monkeypatch.setattr(M, "_alert", lambda msg: said.append(msg) or True)
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
     M.set_config({"address": MN_ADDR, "agent_address": _agent()})
+    M._save(M.CONFIG, {**M.config(), "allow_non_unified_mode": True})     # the fake account is standard mode (W62 I-4 override)
     M.LAUNCHER.parent.mkdir(parents=True, exist_ok=True)
     M.LAUNCHER.write_text("# the owner's launcher", encoding="utf-8")
     t = Path("state/hl_core_exec/stack_combo/testnet")

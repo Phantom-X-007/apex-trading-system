@@ -118,7 +118,9 @@ def test_b1_1_identity_hard_failure_disarms_immediately_preserving_stops_when_cl
     monkeypatch.setattr(se, "run", lambda **k: ran.append(1) or {"status": "flattened"})
     monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {
         "items": [{"key": bad_key, "ok": False, "label": f"bad {bad_key}"}],
-        "account": {"equity": 5_000.0, "positions": {"ETH": 1.0}, "mode": "default"},
+        # W62 I-4 review: a "mode" failure on a plain (default) account is the owner's policy and goes close-only (see
+        # test_w62_i4_a15_account_separation); a mode that cannot be valued, such as portfolio margin, is still an identity failure.
+        "account": {"equity": 5_000.0, "positions": {"ETH": 1.0}, "mode": "portfolioMargin" if bad_key == "mode" else "default"},
     })
 
     r = M.one_pass(env=ENV_OK, exchange=FakeEx(), post=fake_post(positions={"ETH": 1.0}))

@@ -102,8 +102,14 @@ DEFAULTS = {"cap_usd": DEFAULT_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner
             # Latency and pilot-shape switches (2026-12-01), OFF until the owner sets the JSON value true: mainnet_batch_orders sends a pass's
             # orders as one signed action per group (MainnetVenue.submit_many); carry_sameday trades the same-day carry signal (carry_targets);
             # pilot_renorm scales the carry down so no leg passes MAX_COIN instead of clipping legs one by one (renorm_carry, S01).
-            "mainnet_batch_orders": False, "carry_sameday": False, "pilot_renorm": False}
-SWITCHES = ("info_retry", "flatten_keeps_stops", "exch_stop_trail", "arm_signed", "mainnet_batch_orders", "carry_sameday", "pilot_renorm")
+            "mainnet_batch_orders": False, "carry_sameday": False, "pilot_renorm": False,
+            # Three-plane isolation (AGENTS.md, W62 I-4), both set by hand in config.json, never by set_config:
+            # forbidden_addresses lists addresses APEX must never trade as (Intafaced's standard-mode builder-fee address first); readiness
+            # fails (arming is refused, and an armed loop goes close-only with its stops kept: policy_keys) when the account or the API
+            # wallet is one of them, or when the list is not a list of 0x addresses. allow_non_unified_mode: APEX trades a unified account
+            # only; a standard ("default") or "disabled" mode fails readiness the same way unless the owner sets this to the JSON value true.
+            "forbidden_addresses": [], "allow_non_unified_mode": False}
+SWITCHES =("info_retry", "flatten_keeps_stops", "exch_stop_trail", "arm_signed", "mainnet_batch_orders", "carry_sameday", "pilot_renorm")
 # The HYPE spot leg (docs/design/mainnet_spot_leg.md). config.json hedge_share is the owner's share of the book for it, set by hand (never by
 # set_config); spot HYPE is not collateral on a unified account, so each buy leaves the account at most HEDGE_BUILD_MARGIN margin use after its
 # short, 30 points under MARGIN_MAX for the rest of the book and a rally against the short. One buy a pass is at most one sweep (SLICE_USD).
@@ -111,6 +117,11 @@ HEDGE_SHARE_MAX = 0.5
 HEDGE_BUILD_MARGIN = 0.50
 HEDGE_BUY_MAX_USD = hx.SLICE_USD
 HEDGE_FILE = "hedge.json"                        # in the book's folder: "outside", the spot HYPE the account held before the sleeve first ran
+# W62 A-15: with HYPE held and no fresh HYPE mid, the spot leg is valued at the last good mid (kept with its time on the pass's exchange
+# object, MainnetVenue._hype_price) while that mid is at most this many seconds old, and at 0 after that (or with none kept, as after a
+# restart). Either way the pass is close-only (nothing new opens, the spot buy is refused); a missing price inside this window cannot
+# by itself trip a limit or a FLATTEN, while a loss measured on a fresh or still-valid price trips as before.
+HYPE_PX_MAX_AGE_S = 15 * 60.0
 
 
 def hedge_share(cfg: Mapping) -> float:
@@ -957,7 +968,7 @@ READY_WHO: Dict[str, Dict[str, str]] = {
     "launcher": {"who": "owner", "todo": "Copy scripts/mainnet_run.ps1.template to state/mainnet/run.ps1 on this PC and paste the named API wallet's private key where it says; the key never goes into the app."},
     "account": {"who": "system", "todo": "Nothing to do: Hyperliquid did not answer this check, and it reads the account again at the next hourly check. If it stays red, check the address you entered."},
     "account_partial": {"who": "system", "todo": "Nothing to do: Hyperliquid did not answer part of the account read. The limits and a FLATTEN still act; nothing new opens until it reads in full at a later check."},
-    "mode": {"who": "owner", "todo": "On app.hyperliquid.xyz, set the account to the standard mode or to a unified account; portfolio margin is not supported."},
+    "mode": {"who": "owner", "todo": "On app.hyperliquid.xyz, set the account to a unified account: APEX trades unified only (W62 I-4). A standard account needs allow_non_unified_mode set to true in state/mainnet/config.json by the owner; portfolio margin is never supported."},
     "agent_approved": {"who": "owner", "todo": "On app.hyperliquid.xyz, open API and approve the API wallet entered here for this account; it can trade but can never withdraw."},
     "funds": {"who": "owner", "todo": "Send between ${min} and ${cap} in USDC to the mainnet account."},
     "within_cap": {"who": "owner", "todo": "Move everything above ${cap} out of the mainnet account; the stops only watch up to the cap."},
@@ -969,6 +980,8 @@ READY_WHO: Dict[str, Dict[str, str]] = {
     "armed": {"who": "owner", "todo": "Arming is yours alone and comes last: when every other check is green, type {phrase} in the Arm box on Go live. The app never arms itself."},
     "halt": {"who": "owner", "todo": "Lift HALT or FLATTEN on Go live, under Emergency, once you are sure trading should go on."},
     "exch_stops": {"who": "system", "todo": "Nothing to do: this line is for information and never blocks arming."},
+    "separation": {"who": "owner", "todo": "List Intafaced's builder-fee address (and any other address APEX must never trade as) under forbidden_addresses "
+                   "in state/mainnet/config.json. If it names a match, enter a different APEX account or API wallet: the two must stay apart."},
     "host": {"who": "owner", "todo": "Set APEX_HOST_ID in deploy/.env to a name no other machine uses (not apex-server), then recreate the services."},
     "agent_expiry": {"who": "owner", "todo": "Before the date shown, renew the API wallet on app.hyperliquid.xyz (or make a new one and enter its address). Once it has expired this blocks arming and the armed loop holds."},
     "foreign_stops": {"who": "owner", "todo": "Flatten on that machine, or cancel them on app.hyperliquid.xyz (open orders): disarming there leaves its protective stops resting. Then check again."},
@@ -1304,6 +1317,51 @@ def pilot_cap_clipping_audit(targets: Mapping, per_coin_cap: Decimal = Decimal("
     return _clip_audit_result("WARN" if warn else "OK", msg, cap_d, clipped, [], total)
 
 
+def _mask(a: str) -> str:
+    return f"{a[:6]}...{a[-4:]}" if len(a) > 12 else "0x..."
+
+
+def separation(cfg: Mapping) -> Tuple[bool, str, bool]:
+    """(ok, detail, warn) for the three-plane isolation check (W62 I-4): the account and API wallet addresses against config
+    forbidden_addresses. Fails closed on a list that is not a list of 0x addresses. An empty list passes with a warning."""
+    raw = cfg.get("forbidden_addresses", [])
+    if not isinstance(raw, list):
+        return False, "forbidden_addresses in config.json is not a list: fix it before arming", False
+    forbidden = set()
+    for a in raw:
+        try:
+            s = _addr(a) if isinstance(a, str) else ""
+        except ValueError:
+            s = ""
+        if not s:
+            return False, "forbidden_addresses in config.json holds an entry that is not a 0x address: fix it before arming", False
+        forbidden.add(s.lower())
+    ours = {str(cfg.get(k) or "").strip().lower(): k for k in ("address", "agent_address")}
+    hits = sorted(f"{ours[a]} {_mask(a)}" for a in ours if a and a in forbidden)
+    if hits:
+        return False, ("forbidden address in use: " + ", ".join(hits) + ". APEX's trading account must stay apart from Intafaced's "
+                       "builder-fee address (AGENTS.md three-plane isolation)"), False
+    if not forbidden:
+        return True, "no forbidden addresses configured: add Intafaced's builder-fee address to forbidden_addresses in config.json", True
+    return True, f"account and API wallet are none of the {len(forbidden)} forbidden address(es)", False
+
+
+def mode_ok(mode: str, cfg: Mapping) -> bool:
+    """A unified account, or a plain one only with the owner's allow_non_unified_mode set to true (W62 I-4). Anything else: never."""
+    return mode == UNIFIED or (mode in PLAIN_MODES and cfg.get("allow_non_unified_mode") is True)
+
+
+POLICY_KEYS = ("separation", "mode")
+
+
+def policy_keys(mode: Optional[str]) -> Tuple[str, ...]:
+    """The readiness keys that are the owner's policy (W62 I-4), not a broken identity, for an account read in this mode: separation
+    always, and mode only for a plain standard/disabled account, which account_read can value (a portfolio-margin or unknown mode
+    cannot be valued, so it stays an identity failure). An armed loop whose every hard failure is one of these goes close-only and keeps
+    its stops (one_pass) rather than disarming; arm() refuses any red item either way."""
+    return ("separation", "mode") if mode in PLAIN_MODES else ("separation",)
+
+
 def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cfg: Optional[dict] = None, save: bool = True) -> dict:
     """Every check the armed loop also makes before each pass. Public reads only."""
     from . import dynamic
@@ -1316,6 +1374,9 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cf
     items.append(_item("address", bool(cfg["address"]), "Account address entered", cfg["address"] or "enter the mainnet account's address in the app"))
     items.append(_item("agent", bool(cfg["agent_address"]) and cfg["agent_address"].lower() != cfg["address"].lower(),
                        "API wallet (agent) address entered", cfg["agent_address"] or "create an API wallet on app.hyperliquid.xyz and enter its address"))
+    sep_ok, sep_why, sep_warn = separation(cfg)
+    items.append({**_item("separation", sep_ok, "Account kept apart from Intafaced's builder-fee address", sep_why),
+                  **({"warn": True} if sep_warn else {})})
     key_ok, key_where = key_in_place(cfg)
     items.append(_item("launcher", key_ok, "Key launcher in place", key_where))
     try:                                             # the PC clock against Hyperliquid's (hl_status.clock_lines, from the hourly tick's measure)
@@ -1337,7 +1398,10 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cf
             items.append(_item("account_partial", False, "Mainnet account read in full", "not read: " + ", ".join(acct["unread"])
                                + ("; positions on the builder dex are not seen" if "builder_dex" in acct["unread"] else ""), soft=True))
         nb = len(builder_markets(acct["mode"], cfg))
-        items.append(_item("mode", acct["mode"] in MODES_OK, "Account mode supported", f"mode {acct['mode']!r}" + (" (unified: equity is the spot USDC)" if acct["mode"] == UNIFIED else "")
+        plain_refused = acct["mode"] in PLAIN_MODES and not mode_ok(acct["mode"], cfg)
+        items.append(_item("mode", mode_ok(acct["mode"], cfg), "Account mode supported", f"mode {acct['mode']!r}" + (" (unified: equity is the spot USDC)" if acct["mode"] == UNIFIED else "")
+                           + ("; APEX trades a unified account only (kept apart from Intafaced's standard-mode builder-fee address): switch the "
+                              "account to unified, or set allow_non_unified_mode to true in config.json" if plain_refused else "")
                            + (f"; {nb} builder markets (commodities, indices) on" if nb else "; builder markets off after a failed order: see state/mainnet/BUILDER_OFF" if BUILDER_OFF.exists()
                               else "; builder markets (commodities, indices, FX) are skipped: they need a unified account" if cfg.get("builder") else "")))
         approved = bool(cfg["agent_address"]) and cfg["agent_address"].lower() in acct["agents"]
@@ -1990,6 +2054,7 @@ class MainnetVenue(Venue):
                  modes: Optional[Dict[str, dict]] = None):
         self.ex, self.address, self.cap, self._post = ex, address, float(cap_usd), post
         self.close_only: bool = False
+        self.hype_unpriced: str = ""                 # W62 A-15: why this pass went close-only for want of a fresh HYPE mid ("" when it did not)
         require_mainnet(ex)
         self.ex.load_markets()
         self._m: Optional[Dict[str, float]] = None
@@ -2165,17 +2230,54 @@ class MainnetVenue(Venue):
     def limit_equity(self) -> float:
         """The account's own value, not capped: hl_core_exec._account_halt checks the drawdown and day limits on it as well as on the
         capped book, so a loss in money above the cap is seen (review, 2026-11-18). A withdrawal reads as a loss too: after moving
-        money out, reset state/mainnet/book/risk.json. The spot leg's HYPE is in it: a buy turns USDC into HYPE, not into a loss."""
-        return self.real_account()[0] + self._hedge_value(strict=True)
+        money out, reset state/mainnet/book/risk.json. The spot leg's HYPE is in it: a buy turns USDC into HYPE, not into a loss.
+        With HYPE held and no fresh HYPE price the leg is valued as _hedge_value says (W62 A-15): the check always runs, never skipped."""
+        return self.real_account()[0] + self._hedge_value()
 
-    def _hedge_value(self, strict: bool = False) -> float:
-        """The spot leg's HYPE at the HYPE mid (0 with no leg). With HYPE held and no price: 0, or raises when strict, so the account's own
-        limit check is skipped rather than tripped by a value read low (design note section 6)."""
+    def _hedge_value(self) -> float:
+        """The spot leg's HYPE (0 with no leg), one valuation for the capped book (account) and the account's own limit check
+        (limit_equity) alike, so the peak and the value now are never measured two ways. At the fresh HYPE mid; with none, at the last
+        good mid while it is younger than HYPE_PX_MAX_AGE_S, then at 0 (W62 A-15). Without a fresh mid the pass turns close-only
+        (hype_unpriced says why): nothing opens and the spot buy is refused, while reductions, a FLATTEN and the limits still act."""
         q = self.hedge.holding() if self.hedge is not None else 0.0
-        px = self.mids().get(hx.HEDGE_COIN) if q > 0 else None
-        if q > 0 and not px and strict:
-            raise ValueError("no HYPE price to value the spot leg")
-        return q * float(px) if q > 0 and px else 0.0
+        if not q > 0:
+            return 0.0
+        px, fresh = self._hype_price()
+        if not fresh:
+            self.close_only = True
+            self.hype_unpriced = ("no fresh HYPE mid: the spot leg is valued at the last good mid, "
+                                  f"under {HYPE_PX_MAX_AGE_S / 60:.0f} min old" if px else
+                                  f"no HYPE mid for over {HYPE_PX_MAX_AGE_S / 60:.0f} min (or none kept): the spot leg counts 0")
+        v = q * px if px else 0.0
+        return v if math.isfinite(v) and v > 0 else 0.0
+
+    def _hype_price(self) -> Tuple[Optional[float], bool]:
+        """(HYPE mid, fresh). A finite positive mid from this pass's read is fresh and is kept with its time on the exchange object, which the
+        armed loop's passes share (shared_exchange); without one, the kept mid while it is at most HYPE_PX_MAX_AGE_S old (not fresh), else
+        (None, False). A kept mid is never taken for fresh."""
+        now = float(self.clock())
+        try:
+            px = float(self.mids().get(hx.HEDGE_COIN))
+        except Exception:                            # no price (None), a malformed one, or the read itself failed: requests raise many types
+            px = float("nan")
+        mark = self._hype_mark()
+        if math.isfinite(px) and px > 0:
+            mark["px"], mark["at"] = px, now
+            return px, True
+        kept, at = mark.get("px"), mark.get("at")
+        if isinstance(kept, float) and isinstance(at, float) and 0.0 <= now - at <= HYPE_PX_MAX_AGE_S:
+            return kept, False
+        return None, False
+
+    def _hype_mark(self) -> dict:
+        mark = getattr(self.ex, "_apex_hype_mark", None)
+        if not isinstance(mark, dict):
+            mark = {}
+            try:
+                setattr(self.ex, "_apex_hype_mark", mark)
+            except (AttributeError, TypeError):      # an exchange object that takes no attribute: kept for this pass only
+                mark = self.__dict__.setdefault("_hype_mark_local", {})
+        return mark
 
     def _naked(self, o: Order) -> str:
         """Why this HYPE perp sell would take the short past the spot leg's HYPE plus the carry book's own MAX_COIN, "" when it would not
@@ -2987,13 +3089,24 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     hard = [i for i in blocking if not is_soft(i)]
     hard_close_reason: Optional[str] = None
     hard_close_short: Optional[str] = None
+    policy_close = False                             # W62 I-4 review: every hard failure is an owner policy line, not a broken identity
     if hard:
         why_short = "readiness failed: " + "; ".join(i["key"] for i in hard)
         why_label = "readiness failed: " + "; ".join(i["label"] for i in hard)
-        identity_bad = any(i["key"] in ("address", "agent", "launcher", "agent_approved", "mode", "armed") for i in hard)
-        if not closing_pre or identity_bad:
-            return _disarm_with_stops(why_short, why_label, preserve_stops=any(i["key"] == "funds" for i in hard))
+        policy = policy_keys((r.get("account") or {}).get("mode"))
+        identity_bad = any(i["key"] in ("address", "agent", "launcher", "agent_approved", "mode", "armed") and i["key"] not in policy
+                           for i in hard)
+        policy_close = all(i["key"] in policy for i in hard)
+        # A policy failure (separation, or a plain standard/disabled mode without the owner's override) never disarms on its own: the
+        # loop stays armed close-only, nothing new opens, the protective stops stay, and a FLATTEN or a limit trip still runs. Disarming
+        # here dropped a pending FLATTEN and, with flatten_keeps_stops off, cancelled the stops of an open position. arm() still refuses.
+        if not policy_close and (not closing_pre or identity_bad):
+            return _disarm_with_stops(why_short, why_label, preserve_stops=any(i["key"] in ("funds",) + POLICY_KEYS for i in hard))
         hard_close_reason, hard_close_short = why_label, why_short
+    _tell_once("policy_close_only", hard_close_short if policy_close else "",
+               f"APEX MAINNET CLOSE-ONLY: {hard_close_reason}. The loop stays armed: nothing new opens, the protective stops stay, and a "
+               "FLATTEN or a limit trip still closes. Fix it (forbidden_addresses or allow_non_unified_mode in state/mainnet/config.json, "
+               "or the account's mode on app.hyperliquid.xyz); arming again is refused while it is red.")
     close_only_reason = cap_mismatch_reason or hard_close_reason
     close_only_short = cap_mismatch_reason or hard_close_short
     soft = [i for i in blocking if is_soft(i)]
@@ -3056,7 +3169,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     foreign, foreign_ok = _foreign_fills_checked(venue, now)     # another machine's orders on this account: HALT before this pass sends anything
     tripped = risk_tripped()
     if tripped == RISK_UNREADABLE:
-        held = _risk_unreadable(venue, cfg, now)     # the first pass holds and looks again; the second HALTs and restores the limits
+        held = _risk_unreadable(venue, cfg, now, (r.get("account") or {}).get("mode"))     # the first pass holds and looks again; the second HALTs and restores the limits
         if held is not None:
             return held
         tripped = risk_tripped()
@@ -3070,7 +3183,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
             _tell_once("risk_unreadable", "", "")
     halted, flat = HALT.exists(), FLATTEN.exists()
     closing = flat or (bool(tripped) and tripped != RISK_UNREADABLE)
-    if close_only_reason and not (flat if cap_mismatch_reason and not hard_close_reason else (closing or would_trip_pre)):
+    if close_only_reason and not policy_close and not (flat if cap_mismatch_reason and not hard_close_reason else (closing or would_trip_pre)):
         return _disarm_with_stops(close_only_short, close_only_reason)
     t_open = time.monotonic()
     if closing and not (switch_on("flatten_keeps_stops", cfg) or bool(hard_close_reason)) and "builder_dex" not in unread:     # the stops come off first, under HALT too
@@ -3104,6 +3217,12 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
                    "minutes; it may have stopped after some orders went: check the account on app.hyperliquid.xyz.")
         raise
     t_run = time.monotonic()
+    hu = str(getattr(venue, "hype_unpriced", "") or "")          # W62 A-15: told once per state (kept mid / leg at 0), cleared once priced
+    _tell_once("hype_unpriced", ("zero" if "counts 0" in hu else "kept") if hu else "",
+               f"APEX MAINNET CLOSE-ONLY THIS PASS: {hu}. Nothing new opens and the spot buy is refused; reductions, a FLATTEN and the "
+               "limits still act. It trades again at the first pass with a fresh HYPE price.")
+    if hu and isinstance(out, dict):
+        out["hype_unpriced"] = hu
     # last, on what the account holds after the pass. {"on": False} by default: nothing read or sent. Under HALT what rests stays as it
     # is, unless the book is being closed (FLATTEN or a trip): then the sync cancels the stops of the positions closed.
     stops = _exch_stops(venue, cfg, now) if not halted or closing else {"on": xs.switched_on(cfg), "held": "HALT in place: the stops on the exchange are left as they rest"}
@@ -3145,6 +3264,9 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
             )
             if isinstance(out, dict):
                 out["close_only_retry"] = close_only_reason
+        elif policy_close and not cap_mismatch_reason:
+            if isinstance(out, dict):                # stays armed close-only with its stops until the owner fixes the policy line
+                out["close_only_policy"] = close_only_reason
         else:
             cur_end = armed()
             if cur_end and _arm_token(cur_end) == _arm_token(a):
@@ -3193,7 +3315,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
 RISK_CHECK = STATE / "risk_check.json"           # passes in a row that found book/risk.json unreadable: HALT from the second (review of lane E1)
 
 
-def _risk_unreadable(venue, cfg: dict, now: pd.Timestamp) -> Optional[dict]:
+def _risk_unreadable(venue, cfg: dict, now: pd.Timestamp, mode: Optional[str] = None) -> Optional[dict]:
     """book/risk.json does not read. The first pass that finds it holds (nothing is run or sent) and the next one looks again: a file
     held for a moment by a scanner is not a damaged one. From the second pass: HALT (nothing new opens), the damaged file kept aside
     (risk.json.damaged-*), and the limits restored, from its .bak (the last state written, with any trip in it) or, with none, from a
@@ -3211,12 +3333,27 @@ def _risk_unreadable(venue, cfg: dict, now: pd.Timestamp) -> Optional[dict]:
         bak = bak if isinstance(bak, dict) else None
     except (OSError, ValueError):
         bak = None
+    if bak is None:
+        if getattr(venue, "hedge", None) is None:
+            spot_leg(venue, mode, RISK.parent)       # the spot leg's HYPE belongs in the rebuilt peak: attach it before valuing the account
+        eq_cap, _ = venue.account()
+        eq_real = venue.limit_equity()
+        hedge = getattr(venue, "hedge", None)
+        leg_zero = (hedge is not None and hedge.holding() > 0 and callable(getattr(venue, "_hype_price", None))
+                    and venue._hype_price()[0] is None)
+        if leg_zero and not FLATTEN.exists():
+            # W62 A-15: a peak started now would leave the HYPE leg out (no HYPE price), so the limits would run from a figure too low.
+            # Nothing is rebuilt until a price exists; HALT (above) keeps it close-only meanwhile and the stops rest as they are. A FLATTEN
+            # is never held up for it: with one pending the state is rebuilt below and everything closes.
+            _tell_once("risk_rebuild_hype", "waiting", "APEX MAINNET HALTED: state/mainnet/book/risk.json was damaged with no backup, and "
+                       "it is not rebuilt while HYPE is held with no HYPE price (the peak would leave the spot leg out). HALT is in place, "
+                       "so nothing new opens and the stops rest; it is rebuilt at the first pass with a HYPE price. FLATTEN still closes.")
+            return {"status": "held", "reason": "risk.json is not rebuilt from nothing while the HYPE spot leg has no price; HALT keeps it close-only"}
+    _tell_once("risk_rebuild_hype", "", "")
     kept = hx.set_aside_if_damaged(RISK)
     if bak is not None:
         state, how = bak, "its last saved state (risk.json.bak)" + (f", which holds a trip: {bak['tripped']}" if bak.get("tripped") else "")
     else:
-        eq_cap, _ = venue.account()
-        eq_real = venue.limit_equity()
         day = str(now.date())
         state = {"peak": eq_cap, "day": day, "day_start": eq_cap, "real": {"peak": eq_real, "day": day, "day_start": eq_real},
                  "restored": f"{now.isoformat(timespec='seconds')} from nothing: risk.json was damaged with no backup"}
