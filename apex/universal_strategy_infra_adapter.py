@@ -1176,6 +1176,9 @@ _CATALOG_ROWS: tuple[CatalogSpec, ...] = (
        "Appends and replays normalised public launch and market observations; it trades nothing itself.", helper_role="DATA_RECORDER"),
     _c("meme_desk/shadow_runner", "Meme Shadow Replay Runner", DESK_MEME, (_SOL, _HL), AC_MEME, STATUS_HELPER,
        "Single-writer shadow replay of the meme desk books on point-in-time public quotes; it trades nothing itself.", helper_role="SHADOW_RUNNER"),
+    _c("meme_desk/kill_rule", "Meme Module CUSUM Kill Rule", DESK_MEME, (_SOL,), AC_MEME, STATUS_HELPER,
+       "One-sided CUSUM per meme module on net P&L per trade with a one-day cooldown, used by the shadow runner; it trades nothing itself.",
+       helper_role="RISK_GUARD"),
     _c("meme_desk/sniper_engine", "Meme Sniper Entry and Exit Plans (M1/M2/M7)", DESK_MEME, (_SOL,), AC_MEME, STATUS_PAPER_SLEEVE,
        "Plans paper entries on fresh token launches and executable exits, buying from the launch curve before late retail buyers arrive."),
     # ---------------- desk modules that were classified by the AST heuristic until Wave 62 ----------------

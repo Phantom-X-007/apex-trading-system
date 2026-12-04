@@ -495,12 +495,14 @@ def loss_tape(prices, day=0):
         offset += 5_000
 
 
-def test_shadow_kills_five_losses_and_latches_across_utc_day():
+def test_shadow_five_losses_no_longer_kill_a_module_for_the_run():
+    """W62: the five-loss latch (0.995 likely by chance over 100 trades at a 35 % win rate) is replaced by a CUSUM with a one-day
+    cooldown (apex/meme_desk/kill_rule.py; tests/test_w62_c1_meme_cusum_kill_rule.py covers the rule itself)."""
     runner = replay((*loss_tape([".5"] * 6), *loss_tape([".5"], 86_400_000)))
-    assert len(runner.closed) == 5
-    assert runner.killed
-    assert runner.summary()["consecutive_losses"] == 5
-    assert runner.summary()["net_sol"] == D("-.5")
+    assert len(runner.closed) == 7
+    assert not runner.killed
+    assert runner.summary()["consecutive_losses"] == 7
+    assert runner.summary()["net_sol"] == D("-.7")
 
 
 def test_shadow_counts_consecutive_losses_and_resets_after_win():

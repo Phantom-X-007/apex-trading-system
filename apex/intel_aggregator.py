@@ -2312,7 +2312,8 @@ def _build_master_desks_board(upstreams: dict, metrics: dict, extra: dict) -> di
     )
     meme_ks = "TRIPPED" if (meme and meme["killed"]) else "READY"
     meme_metric = (
-        f"Net {meme['net_sol']} SOL · {meme['rug_launches_blocked']} rugs blocked · {meme['consecutive_losses']}/5 losses"
+        # W62: the five-loss latch is gone; `killed` is a module in its one-day CUSUM cooldown (apex/meme_desk/kill_rule.py)
+        f"Net {meme['net_sol']} SOL · {meme['rug_launches_blocked']} rugs blocked · {meme['consecutive_losses']} losses in a row (CUSUM kill rule)"
         if meme else "12-check Meme Shield · M1-M10 disarmed"
     )
 

@@ -1,10 +1,17 @@
-"""Single-writer shadow replay using point-in-time public quotes and depth."""
+"""Single-writer shadow replay using point-in-time public quotes and depth.
+
+Module kill rule (W62): a one-sided CUSUM per module on net P&L per trade against the module's registered expectation and sd, with a
+one-day cooldown (apex/meme_desk/kill_rule.py has the math and the calibration). It replaced a five-losses-in-a-row latch that held
+for the whole run, which at a 35 % win rate kills a module performing as expected with probability 0.995 over 100 trades. The daily
+loss cap is unchanged. `consecutive_losses` is still counted and reported, for display only.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 
 from apex.meme_desk import LIVE_ORDER_CAPABLE, MEME_DESK_LIVE_ARMED, PAPER_SHADOW_ONLY
+from apex.meme_desk.kill_rule import DEFAULT_RULE, CusumRule, ModuleExpectation, ModuleMonitor
 from apex.meme_desk.sniper_engine import (
     FactoryLatency, TipFloor, TradeSignal, exit_ladder, plan_factory_ride, plan_sniper,
 )
@@ -162,8 +169,8 @@ class _Book:
     open: dict[Instrument, _Position] = field(default_factory=dict)
     realized: dict[int, Decimal] = field(default_factory=dict)
     stopped_days: set[int] = field(default_factory=set)
-    losses: int = 0
-    killed: bool = False
+    losses: int = 0                                   # display only (summary); the kill rule is `monitor`
+    monitor: ModuleMonitor | None = None
 
     @property
     def reserved(self) -> Decimal:
@@ -221,7 +228,8 @@ class DeskSelfTradeGuard:
 
 class ShadowRunner:
     def __init__(self, limits: DeskLimits = DeskLimits(), *, control_seed: str = "wave21-b", book_id: str = "meme",
-                 stp_guard: DeskSelfTradeGuard | None = None):
+                 stp_guard: DeskSelfTradeGuard | None = None,
+                 expectations: dict[str, ModuleExpectation] | None = None, kill_rule: CusumRule = DEFAULT_RULE):
         if not isinstance(book_id, str) or not book_id:
             raise ValueError("book_id must be a non-empty string")
         if stp_guard is not None and not isinstance(stp_guard, DeskSelfTradeGuard):
@@ -230,7 +238,12 @@ class ShadowRunner:
         self.control_seed = control_seed
         self.book_id = book_id
         self.stp_guard = stp_guard if stp_guard is not None else DeskSelfTradeGuard()
-        self._strategy, self._control = _Book(), _Book()
+        if not isinstance(kill_rule, CusumRule) or any(not isinstance(v, ModuleExpectation) for v in (expectations or {}).values()):
+            raise ValueError("kill_rule must be a CusumRule and expectations ModuleExpectation values")
+        self.expectations = dict(sorted((expectations or {}).items()))
+        self.kill_rule = kill_rule
+        self._strategy = _Book(monitor=ModuleMonitor(self.expectations, kill_rule))
+        self._control = _Book(monitor=ModuleMonitor(self.expectations, kill_rule))
         self._last_ms = -1
         self._watermarks: dict[Instrument, Stamp] = {}
         self._launch_attempts: set[Instrument] = set()
@@ -240,7 +253,7 @@ class ShadowRunner:
         self.fills: list[PaperFill] = []
         self.closed: list[ClosedTrade] = []
         self.misses: list[tuple[str, str]] = []
-        self._prefix_sha256 = digest(("meme-desk.v1", limits, control_seed))
+        self._prefix_sha256 = digest(("meme-desk.v2-cusum", limits, control_seed, kill_rule, tuple(self.expectations.items())))
 
     @property
     def prefix_sha256(self) -> str:
@@ -248,7 +261,11 @@ class ShadowRunner:
 
     @property
     def killed(self) -> bool:
-        return self._strategy.killed
+        """True while any strategy module is in its cooldown at the newest replayed time (the rule no longer kills for the run)."""
+        return self._strategy.monitor.any_blocked(self._last_ms)
+
+    def module_blocked(self, module: str, at_ms: int) -> bool:
+        return self._strategy.monitor.blocked(module, at_ms)
 
     @property
     def factory_blacklist(self) -> frozenset[str]:
@@ -258,7 +275,7 @@ class ShadowRunner:
         day = signal.decision.ms // _DAY
         loss = max(ZERO, -book.realized.get(day, ZERO))
         return (
-            not book.killed and day not in book.stopped_days
+            not book.monitor.blocked(signal.strategy, signal.decision.ms) and day not in book.stopped_days
             and len(book.pending) + len(book.open) < self.limits.max_concurrent
             and signal.market not in book.pending and signal.market not in book.open
             and loss + book.reserved + budget <= self.limits.daily_loss_cap_sol
@@ -285,7 +302,7 @@ class ShadowRunner:
         expired = now.ms > signal.decision.ms + signal.entry_timeout_ms or (
             signal.close_at_ms is not None and now.ms >= signal.close_at_ms
         )
-        blocked = book.killed or day in book.stopped_days or (
+        blocked = book.monitor.blocked(signal.strategy, now.ms) or day in book.stopped_days or (
             max(ZERO, -book.realized.get(day, ZERO)) + book.reserved > self.limits.daily_loss_cap_sol
         )
         if signal.side == "long":
@@ -398,7 +415,7 @@ class ShadowRunner:
             self.closed.append(ClosedTrade(position.intent.id, signal.strategy, tick.market, position.pnl))
             del book.open[tick.market]
             book.losses = book.losses + 1 if position.pnl < ZERO else 0
-            book.killed |= book.losses >= 5
+            book.monitor.record(signal.strategy, position.pnl, position.intent.budget_sol, now.ms)
 
     def _choose_control(self, tick: MarketTick, signal: TradeSignal, ticks: tuple[MarketTick, ...]) -> MarketTick | None:
         candidates = []
@@ -541,14 +558,17 @@ class ShadowRunner:
             "missed_entries": len(self.misses),
             "consecutive_losses": self._strategy.losses,
             "killed": self.killed,
+            "kill_rule": self._strategy.monitor.snapshot(self._last_ms),
             "prefix_sha256": self.prefix_sha256,
         }
 
 
 def replay(batches, *, through_ms: int | None = None, limits: DeskLimits = DeskLimits(),
            control_seed: str = "wave21-b", book_id: str = "meme",
-           stp_guard: DeskSelfTradeGuard | None = None) -> ShadowRunner:
-    runner = ShadowRunner(limits, control_seed=control_seed, book_id=book_id, stp_guard=stp_guard)
+           stp_guard: DeskSelfTradeGuard | None = None,
+           expectations: dict[str, ModuleExpectation] | None = None, kill_rule: CusumRule = DEFAULT_RULE) -> ShadowRunner:
+    runner = ShadowRunner(limits, control_seed=control_seed, book_id=book_id, stp_guard=stp_guard,
+                          expectations=expectations, kill_rule=kill_rule)
     for batch in batches:
         if through_ms is None or batch.ms <= through_ms:
             runner.step(batch)
