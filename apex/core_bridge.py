@@ -73,6 +73,74 @@ def _need() -> None:
         raise RustCoreMissing(BUILD_HINT)
 
 
+# ------------------------------------------------------------------------------------------------ kernel routes, resolved once
+# Every kernel family below (speed stack, Solana AMM, multi-chain AMM, fleet, stage) decides per kernel whether the Rust or the Python
+# twin answers. That answer depends only on the module object (_core), whether APEX_RUST_CORE is "0", and the family's contract
+# rules, so it is resolved once and kept in _ROUTES. A hit costs one env read and one dict lookup instead of the getattr, the
+# rules tuple and the contract compare on every call (W61 P11). The entry is re-resolved when _core is a different object or the
+# switch flips, and the whole cache is dropped whenever any attribute of this module is written or deleted (a test swapping _core,
+# a rule constant changed: see _BridgeModule), so the route is always the one the uncached check would give. Each write also bumps
+# _ROUTES_GEN; a resolve that a write overtook (read the generation, resolve, store, re-check) leaves nothing cached.
+_ROUTES: Dict[Tuple[str, str], tuple] = {}            # (family, kernel) -> (_core resolved for, switched off, route, default route)
+_ROUTES_GEN = [0]                                     # bumped on every module attribute write/delete (_BridgeModule)
+# Kernels whose non-strict wrapper default is the Python twin even when the Rust may decide. EMPTY: measured (W61 P11,
+# apex/latency_bench.py) the twin is faster for jito_ev (1.56 against 1.89 us), meme_shield (1.93 / 2.13) and cpmm_quote
+# (2.98 / 3.34), but a twin default makes hot_path_status() report "python" for them, which fails the readiness gates that require
+# the 13 native kernels (apex/pre_account_readiness_verifier.py, apex/zero_cap_4chain_deployment_harness.py). The twin default is
+# deferred to a PR that also updates those consumers. When non-empty: strict mode (APEX_RUST_CORE=strict, require_rust=True) still
+# runs the Rust, _speed_route/_amm_route still hand out the compiled function, and hot_path_status() reports TWIN_FASTER_REASON.
+TWIN_FASTER: frozenset = frozenset()
+TWIN_FASTER_REASON = "python: the exact twin is measured faster than the Rust call (W61 P11); strict mode still runs the Rust"
+
+
+class _BridgeModule(type(sys)):
+    """This module's own type: writing or deleting any of its attributes drops the resolved kernel routes."""
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        _ROUTES_GEN[0] += 1
+        _ROUTES.clear()
+
+    def __delattr__(self, name):
+        super().__delattr__(name)
+        _ROUTES_GEN[0] += 1
+        _ROUTES.clear()
+
+
+sys.modules[__name__].__class__ = _BridgeModule
+
+
+def _resolve_route(core, off: bool, kernels: Dict[str, str], kernel: str, matches):
+    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides): the uncached check, in its
+    original order (built, switched on, the kernel registered, the family's contract the same text)."""
+    if core is None:
+        return None, "python: the Rust core is not built"
+    if off:
+        return None, f"python: switched off ({SWITCH}=0)"
+    fn = getattr(core, kernels[kernel], None)
+    if fn is None:
+        return None, "python: this build does not register the kernel"
+    if not matches(core):
+        return None, "python: this build's rules differ from the Python's (stale wheel, or a rule changed here)"
+    return fn, "rust"
+
+
+def _route(family: str, kernel: str, switch: Optional[str], kernels: Dict[str, str], matches, default: bool = False):
+    """_resolve_route for one kernel, from _ROUTES when it was resolved for this same _core and switch state. default=True gives
+    the route a non-strict wrapper takes: the same, except the twin for a TWIN_FASTER kernel."""
+    key = (family, kernel)
+    gen = _ROUTES_GEN[0]                              # read before _core: a write after this point invalidates what we resolve
+    core, off = _core, switch == "0"
+    hit = _ROUTES.get(key)
+    if hit is None or hit[0] is not core or hit[1] is not off:
+        route = _resolve_route(core, off, kernels, kernel, matches)
+        preferred = (None, TWIN_FASTER_REASON) if route[0] is not None and key in TWIN_FASTER else route
+        hit = _ROUTES[key] = (core, off, route, preferred)
+        if _ROUTES_GEN[0] != gen:                     # a module write raced this resolve: answer this call, cache nothing
+            _ROUTES.pop(key, None)
+    return hit[3] if default else hit[2]
+
+
 def _f8(x) -> bytes:
     return np.ascontiguousarray(np.asarray(x, dtype=float), dtype="<f8").tobytes()
 
@@ -261,22 +329,14 @@ def _contract_matches(core) -> bool:
 
 
 def _speed_route(kernel: str):
-    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides)."""
-    if _core is None:
-        return None, "python: the Rust core is not built"
-    if os.environ.get(SWITCH, "1") == "0":
-        return None, f"python: switched off ({SWITCH}=0)"
-    fn = getattr(_core, SPEED_STACK_KERNELS[kernel], None)
-    if fn is None:
-        return None, "python: this build does not register the kernel"
-    if not _contract_matches(_core):
-        return None, "python: this build's rules differ from the Python's (stale wheel, or a rule changed here)"
-    return fn, "rust"
+    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides), resolved once (_route)."""
+    return _route("speed", kernel, os.environ.get(SWITCH), SPEED_STACK_KERNELS, _contract_matches)
 
 
 def _speed_native(kernel: str, require_rust: bool):
-    strict = _amm_flag(require_rust, "require_rust") or os.environ.get(SWITCH) == "strict"
-    fn, reason = _speed_route(kernel)
+    switch = os.environ.get(SWITCH)                   # read once: it decides both strict mode and the route
+    strict = _amm_flag(require_rust, "require_rust") or switch == "strict"
+    fn, reason = _route("speed", kernel, switch, SPEED_STACK_KERNELS, _contract_matches, not strict)
     if strict and fn is None:
         raise RustCoreMissing(f"{SPEED_STACK_KERNELS[kernel]}: {reason.removeprefix('python: ')}")
     return fn, strict
@@ -303,7 +363,8 @@ def hot_path_status() -> Dict[str, object]:
     """Which engine decides each speed-stack kernel right now, and why not the Rust where it is not; the Solana AMM, multi-chain
     AMM, fleet and stage kernels likewise, under "solana_amm", "multichain_amm", "fleet_kernels" and "stage_kernels". Reports
     facts, decides nothing."""
-    routes = {k: _speed_route(k) for k in SPEED_STACK_KERNELS}
+    switch = os.environ.get(SWITCH)
+    routes = {k: _route("speed", k, switch, SPEED_STACK_KERNELS, _contract_matches, switch != "strict") for k in SPEED_STACK_KERNELS}
     return {
         "rust_built": _core is not None,
         "rust_enabled": os.environ.get(SWITCH, "1") != "0",
@@ -320,7 +381,9 @@ def hot_path_status() -> Dict[str, object]:
 
 def _solana_amm_status() -> Dict[str, object]:
     """The same report for the Solana AMM kernels (Wave 27), checked against their own contract."""
-    routes = {k: _amm_route(k) for k in SOLANA_AMM_KERNELS}
+    switch = os.environ.get(SWITCH)
+    routes = {k: _route("solana_amm", k, switch, SOLANA_AMM_KERNELS, _amm_contract_matches, switch != "strict")
+              for k in SOLANA_AMM_KERNELS}
     return {
         "kernels": {k: ("rust" if r[0] is not None else "python") for k, r in routes.items()},
         "reasons": {k: r[1] for k, r in routes.items()},
@@ -568,17 +631,8 @@ def _amm_contract_matches(core) -> bool:
 
 
 def _amm_route(kernel: str):
-    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides)."""
-    if _core is None:
-        return None, "python: the Rust core is not built"
-    if os.environ.get(SWITCH, "1") == "0":
-        return None, f"python: switched off ({SWITCH}=0)"
-    fn = getattr(_core, SOLANA_AMM_KERNELS[kernel], None)
-    if fn is None:
-        return None, "python: this build does not register the kernel"
-    if not _amm_contract_matches(_core):
-        return None, "python: this build's rules differ from the Python's (stale wheel, or a rule changed here)"
-    return fn, "rust"
+    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides), resolved once (_route)."""
+    return _route("solana_amm", kernel, os.environ.get(SWITCH), SOLANA_AMM_KERNELS, _amm_contract_matches)
 
 
 def _dlmm_fee_power_supported(core) -> bool:
@@ -591,8 +645,9 @@ def _dlmm_fee_power_supported(core) -> bool:
 
 
 def _amm_call(kernel: str, fields: Tuple[str, ...], twin, *args, require_rust=False, dlmm_pools=()) -> Dict[str, object]:
-    strict = _amm_flag(require_rust, "require_rust") or os.environ.get(SWITCH) == "strict"
-    fn, reason = _amm_route(kernel)
+    switch = os.environ.get(SWITCH)
+    strict = _amm_flag(require_rust, "require_rust") or switch == "strict"
+    fn, reason = _route("solana_amm", kernel, switch, SOLANA_AMM_KERNELS, _amm_contract_matches, not strict)
     if fn is not None and any(strict or len(pool) == 20 for pool in dlmm_pools) and not _dlmm_fee_power_supported(_core):
         fn, reason = None, "python: this build does not support DLMM fee power"
     name = SOLANA_AMM_KERNELS[kernel]
@@ -1244,21 +1299,12 @@ def _mc_contract_matches(core) -> bool:
 
 
 def _mc_route(kernel: str):
-    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides)."""
-    if _core is None:
-        return None, "python: the Rust core is not built"
-    if os.environ.get(SWITCH, "1") == "0":
-        return None, f"python: switched off ({SWITCH}=0)"
-    fn = getattr(_core, MULTICHAIN_AMM_KERNELS[kernel], None)
-    if fn is None:
-        return None, "python: this build does not register the kernel"
-    if not _mc_contract_matches(_core):
-        return None, "python: this build's rules differ from the Python's (stale wheel, or a rule changed here)"
-    return fn, "rust"
+    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides), resolved once (_route)."""
+    return _route("multichain_amm", kernel, os.environ.get(SWITCH), MULTICHAIN_AMM_KERNELS, _mc_contract_matches)
 
 
 def _mc_call(kernel: str, fields: Tuple[str, ...], twin, *args) -> Dict[str, object]:
-    fn, _ = _mc_route(kernel)
+    fn, _ = _route("multichain_amm", kernel, os.environ.get(SWITCH), MULTICHAIN_AMM_KERNELS, _mc_contract_matches)
     if fn is not None:
         try:
             return dict(zip(fields, fn(*args)))
@@ -2095,17 +2141,8 @@ def _fk_contract_matches(core) -> bool:
 
 
 def _fk_route(kernel: str):
-    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides)."""
-    if _core is None:
-        return None, "python: the Rust core is not built"
-    if os.environ.get(SWITCH, "1") == "0":
-        return None, f"python: switched off ({SWITCH}=0)"
-    fn = getattr(_core, FLEET_KERNELS[kernel], None)
-    if fn is None:
-        return None, "python: this build does not register the kernel"
-    if not _fk_contract_matches(_core):
-        return None, "python: this build's rules differ from the Python's (stale wheel, or a rule changed here)"
-    return fn, "rust"
+    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides), resolved once (_route)."""
+    return _route("fleet_kernels", kernel, os.environ.get(SWITCH), FLEET_KERNELS, _fk_contract_matches)
 
 
 def _fleet_kernels_status() -> Dict[str, object]:
@@ -2119,7 +2156,7 @@ def _fleet_kernels_status() -> Dict[str, object]:
 
 
 def _fk_call(kernel: str, twin, *args) -> tuple:
-    fn, _ = _fk_route(kernel)
+    fn, _ = _route("fleet_kernels", kernel, os.environ.get(SWITCH), FLEET_KERNELS, _fk_contract_matches)
     if fn is not None:
         try:
             return tuple(fn(*args))
@@ -2503,17 +2540,8 @@ def _sk_contract_matches(core) -> bool:
 
 
 def _sk_route(kernel: str):
-    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides)."""
-    if _core is None:
-        return None, "python: the Rust core is not built"
-    if os.environ.get(SWITCH, "1") == "0":
-        return None, f"python: switched off ({SWITCH}=0)"
-    fn = getattr(_core, STAGE_KERNELS[kernel], None)
-    if fn is None:
-        return None, "python: this build does not register the kernel"
-    if not _sk_contract_matches(_core):
-        return None, "python: this build's rules differ from the Python's (stale wheel, or a rule changed here)"
-    return fn, "rust"
+    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides), resolved once (_route)."""
+    return _route("stage_kernels", kernel, os.environ.get(SWITCH), STAGE_KERNELS, _sk_contract_matches)
 
 
 def _stage_kernels_status() -> Dict[str, object]:
@@ -2527,7 +2555,7 @@ def _stage_kernels_status() -> Dict[str, object]:
 
 
 def _sk_call(kernel: str, twin, *args):
-    fn, _ = _sk_route(kernel)
+    fn, _ = _route("stage_kernels", kernel, os.environ.get(SWITCH), STAGE_KERNELS, _sk_contract_matches)
     if fn is not None:
         try:
             return fn(*args)
