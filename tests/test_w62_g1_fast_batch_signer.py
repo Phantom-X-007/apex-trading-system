@@ -162,7 +162,7 @@ def test_testnet_keeps_ccxt_and_its_source_b(capsys):
     key, addr = throwaway(random.Random(9))
     ex = exchange(key, addr, sandbox=True)
     req = E.batch_request(ex, random_legs(random.Random(10), 2))
-    assert ex.__dict__[E._FAST_SIGNER_ATTR] is False and "sandbox" in E.FAST_SIGNER_FALLBACKS[0]
+    assert ex.__dict__[E._FAST_SIGNER_ATTR][0] is False and "sandbox" in E.FAST_SIGNER_FALLBACKS[0]
     with pytest.raises(L.SignerRefusal):                                   # the fast signer would never sign testnet
         L.hl_phantom_agent(b"\0" * 32, L.HL_SOURCE_TESTNET)
     # ccxt's testnet signature does NOT recover under the mainnet source: proof the fast (mainnet-only) signer was not used
@@ -235,7 +235,7 @@ def test_sandbox_switched_on_after_ready_falls_back_and_back_off_rebuilds():
     ex.set_sandbox_mode(True)                                               # the same object now points at testnet
     legs = random_legs(random.Random(22), 2)
     req = E.batch_request(ex, legs)
-    assert ex.__dict__[E._FAST_SIGNER_ATTR] is False and "sandbox" in E.FAST_SIGNER_FALLBACKS[-1]
+    assert ex.__dict__[E._FAST_SIGNER_ATTR][0] is False and "sandbox" in E.FAST_SIGNER_FALLBACKS[-1]
     # signed by ccxt under the testnet source: it does not recover under mainnet, so the mainnet fast signer was not used
     assert L.recover_hl_l1_signer(req["action"], req["nonce"], req["signature"], None, req["expiresAfter"]) != addr
     ex.set_sandbox_mode(False)
@@ -283,10 +283,95 @@ def test_cached_identity_never_holds_the_key_and_a_hand_pinned_fallback_stays():
     key, addr = throwaway(random.Random(29))
     ex = exchange(key, addr)
     assert E._fast_hl_signer(ex) is not None
-    ident = repr(ex.__dict__[E._FAST_SIGNER_ID_ATTR])
+    ident = repr(ex.__dict__[E._FAST_SIGNER_ATTR][1])
     raw = key[2:] if key.startswith("0x") else key
     assert raw.lower() not in ident.lower() and raw[:16].lower() not in ident.lower()
     pinned = exchange(key, addr)
     pinned.__dict__[E._FAST_SIGNER_ATTR] = False                            # pinned to ccxt by hand (no identity): never rebuilt
     pinned.privateKey = throwaway(random.Random(30))[0]
     assert E._fast_hl_signer(pinned) is None and E.FAST_SIGNER_FALLBACKS == []
+
+
+# ------------------------------------------------------------- #612 review: one atomic (signer, identity) cache entry; unreadable retries
+def test_cache_is_one_tuple_in_one_attribute():
+    key, addr = throwaway(random.Random(31))
+    ex = exchange(key, addr)
+    s = E._fast_hl_signer(ex)
+    state = ex.__dict__[E._FAST_SIGNER_ATTR]
+    assert isinstance(state, tuple) and len(state) == 2 and state[0] is s and state[1] == E._signer_identity(ex)
+    assert not [k for k in ex.__dict__ if k.startswith("_apex_hl_fast_signer") and k != E._FAST_SIGNER_ATTR]
+
+
+def test_identity_moving_during_the_build_is_neither_used_nor_cached(monkeypatch):
+    key, addr = throwaway(random.Random(32))
+    key2, addr2 = throwaway(random.Random(33))
+    ex = exchange(key, addr)
+    real_init = L.HyperliquidL1Signer.__init__
+    moved = []
+
+    def init_then_move(self, k, *a, **kw):
+        real_init(self, k, *a, **kw)
+        if not moved:                                                     # another thread swaps the key mid-build
+            moved.append(1)
+            ex.privateKey, ex.walletAddress = key2, addr2
+
+    monkeypatch.setattr(L.HyperliquidL1Signer, "__init__", init_then_move)
+    assert E._fast_hl_signer(ex) is None                                  # built for the old key: not used for this batch
+    assert E._FAST_SIGNER_ATTR not in ex.__dict__ and E.FAST_SIGNER_FALLBACKS == []   # neither cached nor reported
+    s2 = E._fast_hl_signer(ex)
+    assert s2 is not None and s2.address == addr2
+    assert ex.__dict__[E._FAST_SIGNER_ATTR] == (s2, E._signer_identity(ex))
+
+
+def test_unreadable_identity_falls_back_for_that_batch_and_retries(monkeypatch, capsys):
+    key, addr = throwaway(random.Random(34))
+    ex = exchange(key, addr)
+    real = E._signer_identity
+
+    def boom(_ex):
+        raise RuntimeError("options unreadable")
+
+    monkeypatch.setattr(E, "_signer_identity", boom)
+    assert E._fast_hl_signer(ex) is None and E._fast_hl_signer(ex) is None
+    assert ex.__dict__[E._FAST_SIGNER_ATTR] == (False, None)              # not a bare False: never looks pinned by hand
+    assert len(E.FAST_SIGNER_FALLBACKS) == 1 and "could not be read" in E.FAST_SIGNER_FALLBACKS[0]
+    assert capsys.readouterr().err.count("APEX WARNING") == 1             # said once while it stays unreadable
+    monkeypatch.setattr(E, "_signer_identity", real)
+    s = E._fast_hl_signer(ex)                                             # readable again: the next batch rebuilds
+    assert s is not None and s.address == addr
+    req = E.batch_request(ex, random_legs(random.Random(35), 2))
+    assert L.recover_hl_l1_signer(req["action"], req["nonce"], req["signature"], None, req["expiresAfter"]) == addr
+
+
+def test_concurrent_key_swaps_never_cache_a_signer_under_another_identity():
+    import threading
+    keys = [throwaway(random.Random(40 + i)) for i in range(2)]
+    ex = exchange(*keys[0])
+    stop = threading.Event()
+    bad = []
+
+    def swapper():
+        i = 0
+        while not stop.is_set():
+            i += 1
+            ex.privateKey, ex.walletAddress = keys[i % 2]
+
+    def caller():
+        for _ in range(40):
+            E._fast_hl_signer(ex)
+            state = ex.__dict__.get(E._FAST_SIGNER_ATTR)
+            if isinstance(state, tuple) and state[0]:
+                k = next(k for k, a in keys if a == state[0].address)
+                fp = E.hashlib.sha256(b"apex.desk.execution.hl_fast_signer.key:" + k.encode("utf-8")).hexdigest()[:32]
+                if state[1][1] != fp:
+                    bad.append(state[1])
+    t = threading.Thread(target=swapper)
+    callers = [threading.Thread(target=caller) for _ in range(3)]
+    t.start()
+    for c in callers:
+        c.start()
+    for c in callers:
+        c.join()
+    stop.set()
+    t.join()
+    assert bad == []
