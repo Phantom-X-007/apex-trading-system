@@ -312,6 +312,9 @@ VIEWER_SAFE_API_ROUTES: frozenset[str] = frozenset({
     # Wave 61 B8 live stack status feeds: owner_detail dropped by for_viewer, addresses and paths masked
     "/api/live/mt5_bridge", "/api/live/fleet_reconcile", "/api/live/carry_runner", "/api/live/kernels",
     "/api/live/stage5_7", "/api/live/ws_health", "/api/live/relay_fanout",
+    # Wave 61 B13 desk status feeds: owner_detail dropped by for_viewer, addresses and paths masked
+    "/api/desk/o4_alert", "/api/desk/o2_liq_map_engine", "/api/desk/o1_liquidation_shadow", "/api/desk/o3_oracle_lag",
+    "/api/desk/r1_rate_map",
 })
 
 _COOKIE_HTTPONLY_RE = re.compile(r"(?:^|;\s*)httponly(?:\s*;|$)", re.IGNORECASE)
