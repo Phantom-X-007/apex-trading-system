@@ -1,4 +1,4 @@
-"""Production cryptographic signers for the Stage 2/3/5/6/7 mainnet transports (Wave 60 PR-B1, Lane B, standalone, never wired).
+"""Production cryptographic signers for the Stage 2/3/5/6/7 mainnet transports (Wave 60 PR-B1, Lane B).
 
 What it is. Five signers whose call shapes are exactly what the existing transports take, so the owner can inject them without glue:
   HyperliquidL1Signer       sign_action(action, nonce, vault) -> {"r", "s", "v"} hl_universal_transport.HLUniversalTransport(sign_action=)
@@ -9,7 +9,9 @@ What it is. Five signers whose call shapes are exactly what the existing transpo
   CoinbaseCdpJwtSigner      rest_jwt(method, path) / ws_jwt() -> compact JWS    Coinbase Advanced Trade REST and WebSocket auth
 plus canonical_msgpack (Hyperliquid's action wire subset, no third-party msgpack) and encode_defi_calldata (Stage 7 DeFi calls).
 
-No live entry point imports this module (tests/test_live_reachability.py), so LIVE_ORDER_CAPABLE is False and that is literally true.
+Wired (W62 G-1): apex.desk.execution.batch_request signs Hyperliquid MAINNET order batches with HyperliquidL1Signer (after a
+per-exchange self-check against ccxt), so this module is live-reachable (tests/test_live_reachability.py) and LIVE_ORDER_CAPABLE is
+True. The other four signers stay unwired: nothing live constructs them.
 A signer only produces bytes; it sends nothing, opens no socket and reads no file or environment variable until its from_env() /
 from_pem_file() is called by the owner's wiring code.
 
@@ -73,9 +75,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
-LIVE_ORDER_CAPABLE = False            # no live entry point imports this module; wiring it is the owner's Lane B promotion
+LIVE_ORDER_CAPABLE = True             # W62 G-1: execution.batch_request signs mainnet HL batches with HyperliquidL1Signer
 STRICT_MAINNET_ONLY = True            # owner directive 2026-12-02; nothing in this module can turn it off
-EXECUTION_MODE = "SIGNER_ONLY_UNWIRED"
+EXECUTION_MODE = "SIGNER_HL_L1_WIRED"
 MODULE_ID = "apex.live.live_signers"
 
 # ------------------------------------------------------------------------------------------------ constants

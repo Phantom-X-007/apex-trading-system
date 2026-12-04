@@ -960,5 +960,6 @@ def test_relay_poster_maps_pre_and_post_wire() -> None:
 
 
 def test_modules_are_not_live_order_capable() -> None:
-    assert L.LIVE_ORDER_CAPABLE is False and L.STRICT_MAINNET_ONLY is True
+    # W62 G-1: live_signers is wired (execution.batch_request signs mainnet HL batches with it); pooled_http is still not.
+    assert L.LIVE_ORDER_CAPABLE is True and L.EXECUTION_MODE == "SIGNER_HL_L1_WIRED" and L.STRICT_MAINNET_ONLY is True
     assert P.LIVE_ORDER_CAPABLE is False and P.STRICT_MAINNET_ONLY is True
