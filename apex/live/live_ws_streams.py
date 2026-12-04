@@ -65,6 +65,7 @@ from decimal import Decimal, localcontext
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
 
+from . import live_status_feeds as _status_feeds
 from .hl_universal_transport import EXACT, DisarmedHttpBlocked, MalformedVenueResponse, VenueMarginSnapshot, parse_venue_json, to_dec, wire
 
 LIVE_ORDER_CAPABLE = False            # market data and order/fill/margin READS only; no live entry point imports this module
@@ -97,6 +98,7 @@ VENUE_HOSTS: Dict[str, frozenset] = {
 }
 DEFAULT_QUOTE_MAX_AGE_MS = 3_000
 DEFAULT_MARGIN_MAX_AGE_MS = 10_000
+WS_HEALTH_PERIOD_S = 2                # Wave 61 B8: how often an opted-in cache's health is persisted for /api/live/ws_health
 MAX_FUTURE_SKEW_MS = 250              # ts_ms and now_ms are the same clock: anything further ahead means the clock stepped back
 STALE_CONNECTION_MS = 30_000
 MAX_ORDERS_TRACKED = 10_000
@@ -477,7 +479,7 @@ class LiveVenueStateCache:
     marks, connect epochs) is keyed by (venue, conn): conn is the runner's own id ("" for a caller feeding frames directly)."""
 
     def __init__(self, *, max_future_skew_ms: int = MAX_FUTURE_SKEW_MS, stale_connection_ms: int = STALE_CONNECTION_MS,
-                 max_orders: int = MAX_ORDERS_TRACKED):
+                 max_orders: int = MAX_ORDERS_TRACKED, status_path: Any = None):
         for name, v, lo, hi in (("max_future_skew_ms", max_future_skew_ms, 0, 5_000),
                                 ("stale_connection_ms", stale_connection_ms, 1_000, 600_000), ("max_orders", max_orders, 10, 1_000_000)):
             if type(v) is not int or not lo <= v <= hi:
@@ -497,6 +499,14 @@ class LiveVenueStateCache:
         self._epoch: Dict[Tuple[str, str], int] = {}                            # (venue, conn) -> connects so far
         self._conn_ids = 0
         self._health: Dict[str, _VenueHealth] = {v: _VenueHealth() for v in LIVE_WS_VENUES}
+        # Wave 61 B8 (opt-in): the status publisher's thread persists health_snapshot() to status_path every WS_HEALTH_PERIOD_S; no
+        # runner thread ever writes or waits for it (the board holds this cache weakly, so it never keeps it alive).
+        board = _status_feeds.board_for(status_path, _status_feeds.WS_HEALTH_SCHEMA, WS_HEALTH_PERIOD_S)
+        if board is not None:
+            board.set("health", self._status_health)
+
+    def _status_health(self) -> Dict[str, Any]:
+        return self.health_snapshot(time.time_ns() // 1_000_000)
 
     # ------------------------------------------------------------------ connection bookkeeping (the runner calls these)
     def _h(self, venue: str) -> _VenueHealth:

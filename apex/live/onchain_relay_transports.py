@@ -109,6 +109,8 @@ from decimal import (ROUND_HALF_EVEN, Context, Decimal, DivisionByZero, Inexact,
                      Rounded)
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from . import live_status_feeds as _status_feeds
+
 LIVE_ORDER_CAPABLE = False
 MODULE_ID = "apex.live.onchain_relay_transports"
 
@@ -1496,11 +1498,27 @@ class FanoutResult:
                 "network_called": self.network_called, "builders": [b.to_dict() for b in self.builders]}
 
 
+def _publishes_fanout(fn: Callable[..., "FanoutResult"]) -> Callable[..., "FanoutResult"]:
+    """Wave 61 B8: after a fanout call has returned, hand its result to the status board (no I/O here; faults counted, never raised)."""
+    def wrapper(self: "MultiBuilderRelayFanout", *args: Any, **kwargs: Any) -> "FanoutResult":
+        out = fn(self, *args, **kwargs)
+        board = getattr(self, "_status_board", None)
+        if board is not None:
+            try:
+                board.set(self.status_family, _status_feeds.fanout_record(self.status_family, fn.__name__, out))
+            except Exception:
+                _status_feeds.PUBLISHER.count("errors")
+        return out
+    wrapper.__name__, wrapper.__qualname__, wrapper.__doc__ = fn.__name__, fn.__qualname__, fn.__doc__
+    wrapper.__wrapped__ = fn                                  # type: ignore[attr-defined]
+    return wrapper
+
+
 class MultiBuilderRelayFanout:
     """Races one simulated, signed bundle across several allowlisted private relays of one venue family (F1-F6 above)."""
 
     def __init__(self, builders: Any, *, simulation_mode: str = "primary", max_workers: Optional[int] = None,
-                 global_halt_path: Optional[str] = None, fanout_timeout_s: Optional[Any] = None) -> None:
+                 global_halt_path: Optional[str] = None, fanout_timeout_s: Optional[Any] = None, status_path: Any = None) -> None:
         pairs = list(builders.items()) if isinstance(builders, Mapping) else list(builders) if isinstance(builders, (list, tuple)) else None
         if not pairs or not 1 <= len(pairs) <= MAX_FANOUT_BUILDERS:
             raise TransportBlocked("FANOUT_BUILDERS_INVALID", f"1..{MAX_FANOUT_BUILDERS} (name, transport) pairs")
@@ -1562,6 +1580,14 @@ class MultiBuilderRelayFanout:
         self._halt_reason: Optional[str] = None
         self._lock = threading.Lock()
         self._states: "OrderedDict[str, str]" = OrderedDict()
+        # Wave 61 B8 (opt-in): the last result per bundle family on the status board; written by the publisher's thread, never here.
+        chain = getattr(transports[0], "chain", None)
+        self.status_family = f"{self.family}:{chain}" if isinstance(chain, str) and chain else self.family
+        self.publish_status_to(status_path)
+
+    def publish_status_to(self, status_path: Any) -> None:
+        """Opt in (or out, with None) to /api/live/relay_fanout: e.g. ROOT / live_status_feeds.RELAY_FANOUT_STATUS."""
+        self._status_board = _status_feeds.board_for(status_path, _status_feeds.RELAY_FANOUT_SCHEMA)
 
     # ---- factories
     @classmethod
@@ -1743,6 +1769,7 @@ class MultiBuilderRelayFanout:
                 del self._states[victim]
         return built[0]
 
+    @_publishes_fanout
     def simulate(self, bundle_id: str, *, risk_reducing: bool = False) -> FanoutResult:
         if risk_reducing is not True and risk_reducing is not False:
             raise TransportBlocked("RISK_REDUCING_NOT_BOOL")
@@ -1787,6 +1814,7 @@ class MultiBuilderRelayFanout:
             status = "BLOCKED"
         return FanoutResult(status, first.code, bundle_id, ordered, failed_builders=tuple(names))
 
+    @_publishes_fanout
     def send(self, bundle_id: str, *, risk_reducing: bool = False) -> FanoutResult:
         if risk_reducing is not True and risk_reducing is not False:
             raise TransportBlocked("RISK_REDUCING_NOT_BOOL")
@@ -1855,6 +1883,7 @@ class MultiBuilderRelayFanout:
         return FanoutResult(status, code, bundle_id, tuple(outcomes[n] for n in self._names), first_name,
                             outcomes[first_name].latency_ms if first_name else None, accepted, failed, unconfirmed)
 
+    @_publishes_fanout
     def cancel(self, bundle_id: str, reason: str = "operator") -> FanoutResult:
         """Cancels on EVERY builder (F5): synchronously latches local STATE_CANCELLED first, then fans out remote cancels."""
         try:
@@ -1880,6 +1909,7 @@ class MultiBuilderRelayFanout:
         except Exception as exc:                            # pragma: no cover - each leg is already guarded; never raise
             return FanoutResult("CANCELLED", f"CANCEL_FANOUT_ERROR:{type(exc).__name__}", None, ())
 
+    @_publishes_fanout
     def halt(self, reason: str = "operator") -> FanoutResult:
         """Latches the fanout and every builder transport (F5). No precondition, never waits for an in-flight request."""
         try:
