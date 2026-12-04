@@ -91,6 +91,11 @@ from urllib.parse import urlencode, urlsplit
 
 from apex import fsutil
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 EXECUTION_MODE = "DISARMED_TRANSPORT"
 LIVE_ORDER_CAPABLE = False                 # no live entry point imports this module (tests/test_live_reachability.py)
 COUNSEL_ELIGIBILITY_REQUIRED = True        # Polymarket / Kalshi: venue eligibility is counsel's call (V11)
@@ -426,6 +431,107 @@ def _path_lock(p: Path) -> Any:
     key = Path(os.path.abspath(p)).resolve()
     with _LOCKS_GUARD:
         return _LOCKS.setdefault(key, threading.RLock())
+
+
+class _PolyIndex:
+    """The Polymarket cloid index of one path in this process, shared like its lock: the entries (snapshot + journal replayed) and
+    the stat signature of the snapshot, .bak and journal when this process last read or wrote them. entries is None until loaded,
+    and again after any write that failed or any change on disk this process did not make: the next use then re-reads from disk,
+    so outside damage still fails closed."""
+
+    __slots__ = ("entries", "sig", "lock_fd")
+
+    def __init__(self) -> None:
+        self.entries: Optional[Dict[str, Dict[str, Any]]] = None
+        self.sig: Any = None
+        self.lock_fd: Optional[int] = None      # the OS lock on <index_path>.lock, held for the life of this process
+
+
+_POLY_INDEXES: Dict[Path, _PolyIndex] = {}
+
+
+def _poly_index_state(p: Path) -> _PolyIndex:
+    key = Path(os.path.abspath(p)).resolve()
+    with _LOCKS_GUARD:
+        return _POLY_INDEXES.setdefault(key, _PolyIndex())
+
+
+def _file_sig(p: Path) -> Optional[Tuple[int, int, int]]:
+    try:
+        st = os.stat(p)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise TransportError("FILE_UNREADABLE") from None
+    return st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _append_line(p: Path, line: bytes, sync: bool) -> None:
+    """One record appended with O_APPEND (never O_CREAT: a journal that vanished is an error, not a fresh start), fsync'd when sync.
+    A failed write or fsync is cut back off, so the journal never holds half a record with a whole one after it. Local on purpose:
+    apex/fsutil.py has no append primitive and is left untouched."""
+    fd = os.open(p, os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0))
+    try:
+        start = os.fstat(fd).st_size
+        try:
+            view = memoryview(line)
+            while view:
+                n = os.write(fd, view)
+                if n <= 0:
+                    raise OSError("SHORT_WRITE")
+                view = view[n:]
+            if sync:
+                os.fsync(fd)
+        except BaseException:
+            try:
+                os.ftruncate(fd, start)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(fd)
+
+
+# Windows byte-range locks are mandatory: the lock is one byte far past the (empty) file's end, so reading the file never trips on it.
+POLY_LOCK_OFFSET = 1 << 30
+
+
+def _os_lock(p: Path) -> int:
+    """An exclusive, non-blocking OS lock on p (msvcrt.locking on Windows, fcntl.flock elsewhere), held through the returned fd. Both
+    conflict between two handles even inside one process, and the OS drops the lock when the process dies. Another holder is
+    POLY_INDEX_LOCKED: one process per index path, so no other process can compact or append under this one."""
+    _refuse_link(p.parent, p)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(p, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    except OSError:
+        raise TransportError("POLY_INDEX_LOCK_FAILED") from None
+    try:
+        if os.name == "nt":
+            os.lseek(fd, POLY_LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise TransportError("POLY_INDEX_LOCKED") from None
+    return fd
+
+
+def _poly_index_release(st: _PolyIndex) -> None:
+    """Drops a path's OS lock and forgets its index. Never called on a live path (the lock is held for the life of the process); it
+    stands in for a process exit in tests."""
+    fd, st.lock_fd, st.entries, st.sig = st.lock_fd, None, None, None
+    if fd is None:
+        return
+    try:
+        if os.name == "nt":
+            os.lseek(fd, POLY_LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 # ===================================================================================================== HTTP plumbing and the I/O gate
@@ -1332,7 +1438,11 @@ POLY_SALT_BITS = 52
 POLY_ZERO_ADDRESS = "0x" + "0" * 40
 POLY_SIGNATURE_TYPES = (0, 1, 2)            # EOA, POLY_PROXY, POLY_GNOSIS_SAFE
 POLY_ORDER_TYPES = ("GTC", "FOK", "FAK")
-POLY_INDEX_SCHEMA = "apex.polymarket.cloid_index.v1"
+POLY_INDEX_SCHEMA = "apex.polymarket.cloid_index.v2"      # {"schema", "journal": true, "entries"}: a journal must sit beside it
+POLY_INDEX_SCHEMA_V1 = "apex.polymarket.cloid_index.v1"   # the pre-journal snapshot: read (no journal beside it), never written
+POLY_JOURNAL_SCHEMA = "apex.polymarket.cloid_journal.v1"
+POLY_JOURNAL_SUFFIX = ".journal"            # <index_path>.journal: one dumps_exact record per line, appended
+POLY_LOCK_SUFFIX = ".lock"                  # <index_path>.lock: the OS lock, one process per index path
 _ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 _TOKEN_ID_RE = re.compile(r"[0-9]{1,80}")
 _HEX_RE = re.compile(r"0x[0-9a-fA-F]{2,1024}")
@@ -1444,8 +1554,13 @@ class PolymarketClobTransport(_GatedTransport):
     """Polymarket CLOB through an injected HTTP client. Openings are BUYs, reductions are SELLs (a SELL needs the shares, so it cannot
     open a short). The order is EIP-712 signed by an injected order_signer(order: dict, neg_risk: bool) -> {"signature": "0x..",
     "order_hash": "0x.." (optional, the order id the CLOB will use)}. Polymarket keeps no client id, so a durable cloid index
-    (index_path, fsutil.write_durable) records token and order id BEFORE the send; without the order id a cloid cannot be looked up
-    and is never resent blind."""
+    records token and order id BEFORE the send; without the order id a cloid cannot be looked up and is never resent blind. The
+    index is a snapshot (index_path, fsutil.write_durable + .bak) plus an append-only journal beside it; it is read once and then
+    kept in memory per path, and the snapshot is compacted only at construction, never on the send path. The snapshot is v2 with
+    "journal": true, written (and the .bak with it) before the journal first exists, so a v2 snapshot without its journal fails
+    closed (the journal was lost) and code that knows only v1 refuses it rather than reading an index with the journal left out. A
+    v1 snapshot with no journal is read as it always was. ONE PROCESS PER index_path: the first transport on a path takes an OS lock
+    on <index_path>.lock for the life of the process; any other process gets POLY_INDEX_LOCKED on every use."""
 
     FLAG_ENV = "APEX_POLYMARKET_TRANSPORT_ARMED"
     VENUE = POLYMARKET_VENUE
@@ -1484,6 +1599,12 @@ class PolymarketClobTransport(_GatedTransport):
         self._clock_ms = clock_ms or _now_ms
         if self.index_path is not None:
             self._lock = _path_lock(self.index_path)          # every transport on this index shares one lock
+            self._index = _poly_index_state(self.index_path)  # ... and one in-memory index
+            with self._lock:
+                try:
+                    self._index_boot()
+                except (OSError, TransportError):
+                    self._index.entries = None                # the first send / lookup re-reads and reports why (fail closed)
 
     def _client_missing(self, op: str) -> Optional[str]:
         if not callable(self._http):
@@ -1552,11 +1673,17 @@ class PolymarketClobTransport(_GatedTransport):
         return order, market, cloid, order_type
 
     # ------------------------------------------------------------------ the durable cloid index
-    def _index_paths(self) -> Tuple[Path, Path]:
+    @staticmethod
+    def _index_files(index_path: Path) -> Tuple[Path, Path, Path]:
+        """(snapshot, .bak, journal); a symlink or junction on any of them, or on the folder, is refused."""
+        bak = index_path.with_name(index_path.name + fsutil.BAK)
+        journal = index_path.with_name(index_path.name + POLY_JOURNAL_SUFFIX)
+        _refuse_link(index_path.parent, index_path, bak, journal)
+        return index_path, bak, journal
+
+    def _index_paths(self) -> Tuple[Path, Path, Path]:
         assert self.index_path is not None
-        bak = self.index_path.with_name(self.index_path.name + fsutil.BAK)
-        _refuse_link(self.index_path.parent, self.index_path, bak)
-        return self.index_path, bak
+        return self._index_files(self.index_path)
 
     @staticmethod
     def _index_read(p: Path) -> Any:
@@ -1569,30 +1696,133 @@ class PolymarketClobTransport(_GatedTransport):
             return None
 
     @staticmethod
-    def _index_doc_ok(doc: Any) -> bool:
+    def _index_doc_version(doc: Any) -> Optional[int]:
+        """2 for a v2 snapshot (it has a journal beside it), 1 for a v1 one, None when it is not a snapshot."""
         entries = doc.get("entries") if isinstance(doc, Mapping) else None
-        return isinstance(entries, Mapping) and doc.get("schema") == POLY_INDEX_SCHEMA \
-            and all(isinstance(k, str) and isinstance(v, Mapping) for k, v in entries.items())
+        if not (isinstance(entries, Mapping) and all(isinstance(k, str) and isinstance(v, Mapping) for k, v in entries.items())):
+            return None
+        if doc.get("schema") == POLY_INDEX_SCHEMA and doc.get("journal") is True:
+            return 2
+        return 1 if doc.get("schema") == POLY_INDEX_SCHEMA_V1 else None
 
-    def _index_load(self) -> Dict[str, Dict[str, Any]]:
-        """Every entry. No index at all is an empty one; a damaged index (or any entry in it that is not a record) falls back to its
-        .bak (written first by write_durable, so never older), and with both damaged it fails closed: an entry is never dropped, so
-        the index never reads as "nothing sent"."""
-        main, bak = self._index_paths()
-        doc = self._index_read(main)
+    @staticmethod
+    def _index_snapshot(entries: Mapping[str, Any]) -> bytes:
+        return dumps_exact({"schema": POLY_INDEX_SCHEMA, "journal": True, "entries": dict(entries)}).encode("utf-8")
+
+    @classmethod
+    def _index_disk(cls, main: Path, bak: Path, journal: Path) -> Tuple[Dict[str, Dict[str, Any]], int]:
+        """(every entry, the journal's whole-record length) read from disk. No index at all is an empty one; a damaged snapshot (or
+        any entry in it that is not a record) falls back to its .bak, and with both damaged it fails closed: an entry is never
+        dropped, so the index never reads as "nothing sent". A journal exists only beside a v2 snapshot, so a v2 snapshot with no
+        journal, or a journal with no snapshot or a v1 one, fails closed too (part of the index is gone). The journal is replayed
+        over the snapshot, the last record per cloid winning. A final line with no newline is a torn append (its fsync never
+        returned, so no POST followed it) and is left out; any other line that is not a record fails closed. A v1 snapshot with no
+        journal is read as it always was."""
+        doc = cls._index_read(main)
+        try:
+            raw: Optional[bytes] = journal.read_bytes()
+        except FileNotFoundError:
+            raw = None
+        except OSError:
+            raise TransportError("FILE_UNREADABLE") from None
         if doc is _MISSING and not bak.exists():
-            return {}
-        if not self._index_doc_ok(doc):
-            doc = self._index_read(bak)
-        if not self._index_doc_ok(doc):
-            raise TransportError("POLY_INDEX_UNREADABLE")
-        return {k: dict(v) for k, v in doc["entries"].items()}
+            if raw is not None:
+                raise TransportError("POLY_INDEX_UNREADABLE")           # the snapshot and its .bak are gone, the journal is not
+            entries: Dict[str, Dict[str, Any]] = {}
+        else:
+            version = cls._index_doc_version(doc)
+            if version is None:
+                doc = cls._index_read(bak)
+                version = cls._index_doc_version(doc)
+            if version is None or (version == 2) != (raw is not None):
+                raise TransportError("POLY_INDEX_UNREADABLE")
+            entries = {k: dict(v) for k, v in doc["entries"].items()}
+        raw = raw or b""
+        good = raw.rfind(b"\n") + 1
+        for line in raw[:good].split(b"\n")[:-1]:
+            try:
+                rec = parse_json_exact(line)
+            except TransportError:
+                rec = None
+            if not (isinstance(rec, Mapping) and len(rec) == 3 and rec.get("schema") == POLY_JOURNAL_SCHEMA
+                    and isinstance(rec.get("cloid"), str) and isinstance(rec.get("entry"), Mapping)):
+                raise TransportError("POLY_INDEX_UNREADABLE")
+            entries[rec["cloid"]] = dict(rec["entry"])
+        return entries, good
 
-    def _index_put(self, cloid: str, entry: Mapping[str, Any]) -> None:
-        entries = self._index_load()
+    def _index_load(self, paths: Optional[Tuple[Path, Path, Path]] = None) -> Dict[str, Dict[str, Any]]:
+        """Every entry, from memory (this process is the only writer). It is re-read from disk only when not loaded yet, after a
+        failed write, or when the snapshot, .bak or journal changed under it (an operator repair, damage, another writer): damage
+        still fails closed on the next use. A torn journal tail is cut off then, so the next append starts on a fresh line. A
+        journal that shrank or vanished since this process last wrote it lost records: that fails closed for the life of the
+        process. The first use takes the path's OS lock (POLY_INDEX_LOCKED while another process holds it)."""
+        paths = paths or self._index_paths()
+        st = self._index
+        if st.lock_fd is None:
+            assert self.index_path is not None
+            st.entries = None
+            st.lock_fd = _os_lock(self.index_path.with_name(self.index_path.name + POLY_LOCK_SUFFIX))
+        sig = tuple(_file_sig(p) for p in paths)
+        if st.entries is None or sig != st.sig:
+            last = st.sig[2] if st.sig else None
+            st.entries = None
+            if last is not None and (sig[2] is None or sig[2][1] < last[1]):
+                raise TransportError("POLY_INDEX_UNREADABLE")
+            entries, good = self._index_disk(*paths)
+            if sig[2] is not None and sig[2][1] != good:
+                try:
+                    os.truncate(paths[2], good)
+                except OSError:
+                    raise TransportError("POLY_INDEX_REPAIR_FAILED") from None
+                sig = (sig[0], sig[1], _file_sig(paths[2]))
+            st.entries, st.sig = entries, sig
+        return st.entries
+
+    def _index_boot(self) -> None:
+        """At construction only: load once, then compact a journal that holds records into the snapshot (write_durable + .bak) and
+        empty it. The journal is emptied only once BOTH copies read back as the new snapshot, so either copy plus the journal is
+        always the whole index; a crash in between replays records already in the snapshot, which changes nothing."""
+        main, bak, journal = paths = self._index_paths()
+        entries = self._index_load(paths)
+        if not self._index.sig[2] or not self._index.sig[2][1]:
+            return                                            # no journal, or an empty one: nothing to compact
+        raw = self._index_snapshot(entries)
+        self._index.entries = None                            # files change below: re-read if anything fails part-way
+        fsutil.write_durable(main, raw, backup=True)
+        if main.read_bytes() == raw and bak.read_bytes() == raw:
+            with open(journal, "r+b") as f:
+                f.truncate(0)
+                f.flush()
+                os.fsync(f.fileno())
+        self._index.entries, self._index.sig = entries, tuple(_file_sig(p) for p in (main, bak, journal))
+
+    def _index_put(self, cloid: str, entry: Mapping[str, Any], *, sync: bool = True) -> None:
+        """One journal record. sync=True (the INTENT, before the POST) returns only once it is on disk: the never-resend guarantee.
+        The answer after the POST is appended with sync=False when the INTENT's order hash finds it: a crash can lose it, which
+        leaves the INTENT, and the next send or lookup of that cloid then asks the CLOB by order hash first (or fails closed without
+        one). An ACKED record whose order id is not that hash is fsync'd (send() passes sync=True).
+        The first record on a path writes the v2 snapshot and its .bak (both read back) before the journal is created, so neither
+        copy can be read as the whole index without it. A crash between the two leaves a v2 snapshot with no journal, which fails
+        closed (an operator who has checked it creates the empty journal); it never reads as an empty index."""
+        main, bak, journal = paths = self._index_paths()
+        entries = self._index_load(paths)
+        line = (dumps_exact({"schema": POLY_JOURNAL_SCHEMA, "cloid": cloid, "entry": dict(entry)}) + "\n").encode("utf-8")
+        try:
+            if self._index.sig[2] is None:                    # first record: v2 snapshot + .bak, then the journal, its name durable
+                snap = self._index_snapshot(entries)
+                fsutil.write_durable(main, snap, backup=True)
+                if main.read_bytes() != snap or bak.read_bytes() != snap:
+                    raise TransportError("POLY_INDEX_SNAPSHOT_FAILED")  # a v1 .bak left behind would hide the journal: no journal yet
+                os.close(os.open(journal, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600))
+                fsutil._fsync_dir(journal.parent)
+                self._index.sig = (_file_sig(main), _file_sig(bak), self._index.sig[2])
+            _append_line(journal, line, sync)
+            new_sig = _file_sig(journal)
+        except BaseException:
+            self._index.entries = None                        # what is on disk is unknown: the next use re-reads it
+            raise
         entries[cloid] = dict(entry)
-        main, _bak = self._index_paths()
-        fsutil.write_durable(main, dumps_exact({"schema": POLY_INDEX_SCHEMA, "entries": entries}).encode("utf-8"), backup=True)
+        self._index.sig = (self._index.sig[0], self._index.sig[1], new_sig)
 
     # ------------------------------------------------------------------ HTTP
     def _request(self, method: str, path: str, body_text: str = "") -> Tuple[int, Any]:
@@ -1663,7 +1893,7 @@ class PolymarketClobTransport(_GatedTransport):
             body_text = dumps_exact({"order": {**order, "signature": sig}, "owner": self._api_key.reveal(), "orderType": order_type})
             entry = {"token_id": order["tokenId"], "order_id": ohash, "state": "INTENT", "ts_ms": self._clock_ms()}
             try:
-                self._index_put(cloid, entry)
+                self._index_put(cloid, entry, sync=True)        # on disk before the POST
             except (OSError, TransportError):
                 return _refusal("INDEX_WRITE_FAILED")
             status, doc = self._request("POST", "/order", body_text)   # 5xx / 408 / 425 / 499 raise: the INTENT entry stays
@@ -1682,19 +1912,22 @@ class PolymarketClobTransport(_GatedTransport):
             if success:
                 if not isinstance(oid, str) or not _POLY_ORDER_ID_RE.fullmatch(oid):
                     raise TransportError("POLY_ORDER_ID_INVALID")
-                if ohash and oid.lower() != ohash.lower():
+                by_hash = bool(ohash) and oid.lower() == ohash.lower()
+                if ohash and not by_hash:
                     reasons.append("ORDER_HASH_MISMATCH")
-                self._index_update(cloid, {**entry, "order_id": oid, "state": "ACKED"}, reasons)
+                # A lost ACKED record is resolved by the INTENT's order hash; when that is not the CLOB's id (or there is none) only
+                # this record can find the order again, so it is fsync'd too. The common path stays at one fsync.
+                self._index_update(cloid, {**entry, "order_id": oid, "state": "ACKED"}, reasons, sync=not by_hash)
             else:
                 self._index_update(cloid, {**entry, "state": "REJECTED"}, reasons)
             return self._clean({"accepted": success, "status": str(doc.get("status") or ("live" if success else "rejected")).lower(),
                                 "order_id": oid if success else None, "cloid": cloid, "reasons": reasons, "error": error})
 
-    def _index_update(self, cloid: str, entry: Mapping[str, Any], reasons: List[str]) -> None:
+    def _index_update(self, cloid: str, entry: Mapping[str, Any], reasons: List[str], *, sync: bool = False) -> None:
         """After the venue answered: a failed write must not hide the answer. The INTENT entry stays (lookup then resolves it by
         the order hash, or fails closed without one) and the ack says so."""
         try:
-            self._index_put(cloid, entry)
+            self._index_put(cloid, entry, sync=sync)
         except (OSError, TransportError):
             reasons.append("INDEX_UPDATE_FAILED")
 
@@ -1733,6 +1966,12 @@ class PolymarketClobTransport(_GatedTransport):
             done = oid in canceled                                        # a list: never a substring test on text
             return self._clean({"accepted": done, "status": "canceled" if done else "not_canceled", "order_id": oid})
 
+
+
+def polymarket_index_entries(index_path: Union[str, Path]) -> Dict[str, Dict[str, Any]]:
+    """Every entry of a Polymarket cloid index on disk (snapshot + journal replayed), read only: nothing is written, compacted or
+    cut. For operators and tests; a transport reads its own index once and keeps it in memory."""
+    return PolymarketClobTransport._index_disk(*PolymarketClobTransport._index_files(Path(index_path)))[0]
 
 # ===================================================================================================== Kalshi trade-api v2
 
