@@ -212,9 +212,32 @@ def binance_sign(secret: str, query: str) -> str:
     return hmac.new(secret.encode("utf-8"), query.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+# urllib.parse's always-safe set (quote_plus leaves these unchanged) plus the '=' / '&' joiners urlencode itself inserts.
+_PLAIN_QUERY_CHARS = re.compile(r"[A-Za-z0-9_.~=&-]*").fullmatch
+
+
+def _plain_query(pairs: List[Any]) -> Optional[str]:
+    """urlencode(pairs) for the common case, without quote_plus: every pair an exact 2-tuple of exact str whose characters quote_plus
+    leaves unchanged. None for anything else (then the caller runs urlencode itself). Runs no user code (exact builtins only)."""
+    for pair in pairs:
+        if type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not str or type(pair[1]) is not str:
+            return None
+    q = "&".join(map("=".join, pairs))
+    n = len(pairs)
+    # only the n '=' and n-1 '&' joiners may be '=' / '&'; one inside a key or value must be percent-encoded, so fall back
+    if _PLAIN_QUERY_CHARS(q) is None or q.count("=") != n or q.count("&") != n - 1:
+        return None
+    return q
+
+
 def binance_signed_query(params: Sequence[Tuple[str, str]], secret: str, timestamp_ms: int, recv_window_ms: int = RECV_WINDOW_MS) -> str:
-    """params + recvWindow + timestamp, url-encoded in that order, then &signature= its HMAC."""
-    q = urlencode(list(params) + [("recvWindow", str(recv_window_ms)), ("timestamp", str(timestamp_ms))])
+    """params + recvWindow + timestamp, url-encoded in that order, then &signature= its HMAC.
+
+    W61 B12 / P13: pairs that need no quoting are joined directly (same bytes as urlencode); anything else goes through urlencode."""
+    pairs = list(params) + [("recvWindow", str(recv_window_ms)), ("timestamp", str(timestamp_ms))]
+    q = _plain_query(pairs)
+    if q is None:
+        q = urlencode(pairs)
     return f"{q}&signature={binance_sign(secret, q)}"
 
 
