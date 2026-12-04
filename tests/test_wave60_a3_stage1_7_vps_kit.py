@@ -338,7 +338,8 @@ def test_env_templates_region_split():
     # Stage 1 Solana Jito never on Tokyo; HyperLiquid / HyperEVM MEV never on EU
     assert not {k for k in tokyo if k.startswith(("SOL_JITO_", "MEME_JITO_", "JITO_", "APEX_SOLANA_JITO_"))}
     assert not {k for k in eu if k.startswith(("APEX_HYPEREVM_", "APEX_HL_", "APEX_MEV_", "HYPERCORE_ARB_", "PGA_"))}
-    assert "sol_jito_bot" not in tokyo_vals["APEX_FLEET_ONLY"] and "meme_jito_bot" not in tokyo_vals["APEX_FLEET_ONLY"]
+    # Wave 61 A9: the one Tokyo host runs the whole Tokyo set via its profile alone (an ONLY list is intersected with it)
+    assert tokyo_vals["APEX_FLEET_PROFILE"] == "tokyo" and tokyo_vals["APEX_FLEET_ONLY"] == ""
     assert eu_vals["APEX_FLEET_ONLY"] == "sol_jito_bot,meme_jito_bot"
     assert eu_vals["APEX_FLEET_PROFILE"] == "eu-solana-meme"
     # stage ownership
@@ -349,6 +350,91 @@ def test_env_templates_region_split():
             "APEX_PREDICTION_MARKETS_WEATHER_LIVE_ARMED", "APEX_POLYMARKET_TRANSPORT_ARMED",
             "APEX_KALSHI_TRANSPORT_ARMED", "APEX_CEX_MULTI_VENUE_PERP_SPOT_LIVE_ARMED"} <= eu
     assert "APEX_COINBASE_REST_HOST" in eu and "APEX_COINBASE_REST_HOST" not in tokyo
+
+
+TOKYO_V25_SLEEVES = {"mev_bot", "sui_mev_bot", "keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot",
+                     "oracle_rebase_bot", "pga_gas_optimizer", "stablecoin_depeg_bot", "hypercore_evm_arb"}
+TOKYO_V3_SLEEVES = (TOKYO_V25_SLEEVES - {"mev_bot"}) | {"mev_bot_v3", "mev_bot_felix_v3", "mev_bot_atom"}
+EU_SLEEVES = {"sol_jito_bot", "meme_jito_bot"}
+
+
+def _supervisor_plan(host: str, **overrides: str) -> dict:
+    """deploy/fleet_supervisor.mjs --dry-run-plan (spawns and writes nothing) under the host template's environment."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    env = _clean_env()
+    env = {k: v for k, v in env.items() if not k.startswith("APEX_FLEET_")}
+    env.update({k: v for _, k, v in _parse_env(TEMPLATES[host])})
+    env.update(overrides)
+    r = subprocess.run([node, "deploy/fleet_supervisor.mjs", "--dry-run-plan"], cwd=ROOT, capture_output=True, text=True,
+                       encoding="utf-8", timeout=120, env=env)
+    assert r.returncode == 0, r.stderr
+    plan = json.loads(r.stdout)
+    assert plan["mode"] == "DRY_RUN_PLAN" and plan["fleet_live_armed"] is False
+    assert plan["summary"]["live_armed_effective"] == 0
+    return plan
+
+
+def _supervised(plan: dict) -> set[str]:
+    return {b["id"] for b in plan["bots"] if b["plan"] == "SUPERVISE"}
+
+
+@pytest.mark.parametrize(("host", "overrides", "expected"), [
+    ("tokyo", {}, TOKYO_V25_SLEEVES),
+    ("tokyo", {"APEX_FLEET_PROFILE": "tokyo-v3"}, TOKYO_V3_SLEEVES),  # the documented v3 swap: change the profile only
+    ("eu", {}, EU_SLEEVES),
+])
+def test_template_supervisor_plan_runs_exactly_the_host_sleeves(host, overrides, expected):
+    """Wave 61 A9: tokyo-mev + an ONLY list naming sui_mev_bot left sui_mev_bot DISABLED on the Tokyo host."""
+    plan = _supervisor_plan(host, **overrides)
+    assert _supervised(plan) == expected
+    assert plan["summary"]["supervised"] == len(expected)
+    if host == "tokyo":
+        assert "sui_mev_bot" in _supervised(plan)
+
+
+def test_preflight_profile_mirror_matches_supervisor():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    script = ("const p=await import(process.argv[1]);const s=await import(process.argv[2]);"
+              "const out={};for(const k of Object.keys(p.FLEET_PROFILE_BOTS))"
+              "out[k]=[[...p.FLEET_PROFILE_BOTS[k]].sort(),[...(s.VPS_PROFILES[k]??[])].sort()];"
+              "console.log(JSON.stringify(out));")
+    r = subprocess.run([node, "--input-type=module", "-e", script, PREFLIGHT.as_uri(),
+                        (ROOT / "deploy" / "fleet_supervisor.mjs").as_uri()],
+                       cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=120, env=_clean_env())
+    assert r.returncode == 0, r.stderr
+    pairs = json.loads(r.stdout)
+    assert {"tokyo", "tokyo-v3", "tokyo-mev", "tokyo-sui", "tokyo-atom", "eu-solana-meme"} <= set(pairs)
+    for profile, (mirror, supervisor) in pairs.items():
+        assert mirror == supervisor, profile
+
+
+def test_preflight_fails_fleet_only_outside_profile(tmp_path):
+    """The pre-A9 Tokyo pairing (tokyo-mev + an ONLY list naming sui_mev_bot) is a template FAIL and a runtime WARN."""
+    (tmp_path / "deploy" / "env_templates").mkdir(parents=True)
+    shutil.copy2(BOOTSTRAP, tmp_path / "deploy" / BOOTSTRAP.name)
+    old_only = ",".join(sorted(TOKYO_V25_SLEEVES))
+    text = TEMPLATES["tokyo"].read_text(encoding="utf-8")
+    text = text.replace("APEX_FLEET_PROFILE=tokyo\n", "APEX_FLEET_PROFILE=tokyo-mev\n")
+    text = text.replace("APEX_FLEET_ONLY=\n", f"APEX_FLEET_ONLY={old_only}\n")
+    assert "APEX_FLEET_PROFILE=tokyo-mev\n" in text and f"APEX_FLEET_ONLY={old_only}\n" in text
+    (tmp_path / "deploy" / "env_templates" / TEMPLATES["tokyo"].name).write_text(text, encoding="utf-8")
+    report = json.loads(_run_preflight("--host", "tokyo", "--json", root=tmp_path).stdout)
+    [tpl] = _checks_by(report, "env_template")
+    assert tpl["status"] == "FAIL"
+    assert [f for f in tpl["findings"] if "APEX_FLEET_PROFILE=tokyo-mev excludes it" in f] == [
+        "APEX_FLEET_ONLY names sui_mev_bot but APEX_FLEET_PROFILE=tokyo-mev excludes it: the supervisor intersects them, "
+        "so sui_mev_bot never runs"]
+    env = _clean_env()
+    env.update({"APEX_FLEET_PROFILE": "tokyo-mev", "APEX_FLEET_ONLY": old_only})
+    [c] = _checks_by(json.loads(_run_preflight("--host", "tokyo", "--json", env=env).stdout), "runtime_region")
+    assert c["status"] == "WARN" and any("FLEET_ONLY_OUTSIDE_PROFILE: sui_mev_bot" in f for f in c["findings"])
+    env["APEX_FLEET_PROFILE"] = "tokyo"
+    [c] = _checks_by(json.loads(_run_preflight("--host", "tokyo", "--json", env=env).stdout), "runtime_region")
+    assert c["status"] == "PASS"
 
 
 def test_kit_has_zero_secret_findings_under_security_audit_patterns(tmp_path):

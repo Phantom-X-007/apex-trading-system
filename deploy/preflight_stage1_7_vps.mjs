@@ -14,11 +14,13 @@
  *                     SHA-256 matches (the same rule as mev_bot/verify_launch_lock.mjs; the lock is only read)
  *   env_template      deploy/env_templates/stage1_7_<host>.env.example: every *_ARMED / *_OPT_IN / *_ALLOW_LIVE is 0, every
  *                     *_MODE is PAPER_SHADOW, no secret-shaped value, the per-stage /etc/apex/*.env files match the host,
- *                     and the region rules hold (no Solana Jito on Tokyo, no HyperLiquid / HyperEVM MEV on EU)
+ *                     and the region rules hold (no Solana Jito on Tokyo, no HyperLiquid / HyperEVM MEV on EU); a
+ *                     non-empty APEX_FLEET_ONLY must sit inside APEX_FLEET_PROFILE's set, because the supervisor intersects
+ *                     the two and would silently never run the rest (Wave 61 A9: sui_mev_bot under tokyo-mev)
  *   bootstrap_script  deploy/stage1_7_vps_bootstrap.sh keeps set -euo pipefail, umask 077, the tailnet guard, zero ARMED=1
  *   runtime_disarmed  no *_ARMED variable in this shell is anything but 0 (names only are reported, never values)
  *   runtime_region    APEX_VPS_ROLE / APEX_FLEET_ONLY / APEX_FLEET_PROFILE in this shell against the host's region rules:
- *                     LOUD warning for Solana Jito from Tokyo or HyperLiquid MEV from EU
+ *                     LOUD warning for Solana Jito from Tokyo or HyperLiquid MEV from EU, or an ONLY bot the profile drops
  *   clock_sync        `chronyc -n tracking` when chronyc exists: leap Normal and |offset| < 5 ms (SKIP when unavailable)
  *
  * --probe-rtt (opt-in, network): DNS, TCP connect and TLS handshake round trips to the mainnet venue endpoints (HyperLiquid,
@@ -41,7 +43,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const SCHEMA = "apex.stage1_7_vps_preflight.v1";
-export const PREFLIGHT_VERSION = "w60a3.1";
+export const PREFLIGHT_VERSION = "w61a9.1";
 export const LIVE_ORDER_CAPABLE = false;
 export const PAPER_SHADOW_ONLY = true;
 export const REQUIRED_NODE_MAJOR = 22;
@@ -77,6 +79,26 @@ const PUBLIC_TEMPLATE_HOSTS = new Set([
 
 const HL_EVM_BOTS = Object.freeze(["mev_bot", "mev_bot_v3", "mev_bot_felix_v3", "mev_bot_atom", "hypercore_evm_arb", "pga_gas_optimizer"]);
 const SOLANA_JITO_BOTS = Object.freeze(["sol_jito_bot", "meme_jito_bot"]);
+const TOKYO_SHARED_BOTS = Object.freeze(["keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot", "oracle_rebase_bot",
+  "pga_gas_optimizer", "stablecoin_depeg_bot", "hypercore_evm_arb"]);
+
+// Mirror of the Stage 1-7 host profiles in deploy/fleet_supervisor.mjs VPS_PROFILES (Lane B; read, never edited here).
+// tests/test_wave60_a3_stage1_7_vps_kit.py pins this mirror to the supervisor's table. The supervisor INTERSECTS
+// APEX_FLEET_PROFILE with APEX_FLEET_ONLY, so an ONLY bot outside the profile's set never runs.
+export const FLEET_PROFILE_BOTS = Object.freeze({
+  tokyo: Object.freeze(["mev_bot", "sui_mev_bot", ...TOKYO_SHARED_BOTS]),
+  "tokyo-v3": Object.freeze(["mev_bot_v3", "mev_bot_felix_v3", "mev_bot_atom", "sui_mev_bot", ...TOKYO_SHARED_BOTS]),
+  "tokyo-mev": Object.freeze(["mev_bot", ...TOKYO_SHARED_BOTS]),
+  "tokyo-sui": Object.freeze(["sui_mev_bot"]),
+  "tokyo-atom": Object.freeze(["mev_bot_atom"]),
+  "eu-solana-meme": SOLANA_JITO_BOTS,
+});
+
+/** ONLY bots that APEX_FLEET_PROFILE would silently drop (empty when either is unset or the profile is not a fleet preset). */
+export function fleetOnlyOutsideProfile(profile, bots) {
+  const set = profile && Object.hasOwn(FLEET_PROFILE_BOTS, profile) ? FLEET_PROFILE_BOTS[profile] : null;
+  return set && bots.length ? bots.filter((b) => !set.includes(b)) : [];
+}
 
 export const HOSTS = Object.freeze({
   tokyo: Object.freeze({
@@ -88,7 +110,7 @@ export const HOSTS = Object.freeze({
       "/etc/apex/mainnet.env", "/etc/apex/mev-fleet.env", "/etc/apex/telegram.env"]),
     fleetBots: Object.freeze(["mev_bot", "mev_bot_v3", "mev_bot_felix_v3", "mev_bot_atom", "pga_gas_optimizer", "hypercore_evm_arb",
       "sui_mev_bot", "keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot", "oracle_rebase_bot", "stablecoin_depeg_bot"]),
-    fleetProfiles: Object.freeze(["tokyo-mev", "tokyo-v3", "tokyo-atom", "tokyo-sui", "tokyo-hl-core"]),
+    fleetProfiles: Object.freeze(["tokyo", "tokyo-v3", "tokyo-mev", "tokyo-sui", "tokyo-atom", "tokyo-hl-core"]),
     forbiddenBots: SOLANA_JITO_BOTS,
     forbiddenKeyRe: /^(?:SOL_JITO_|MEME_JITO_|SOL_RELAY_|JITO_|SOL_RPC_|APEX_SOLANA_JITO_|APEX_MT5_|APEX_POLYMARKET_|APEX_KALSHI_|APEX_PREDICTION_)/,
     forbiddenRule: "SOLANA_JITO_FROM_TOKYO",
@@ -252,6 +274,9 @@ export function checkEnvTemplateText(text, hostId) {
   }
   const profile = keys.get("APEX_FLEET_PROFILE");
   if (profile && !spec.fleetProfiles.includes(profile)) regionProblems.push(`APEX_FLEET_PROFILE ${profile} is not a ${hostId} profile`);
+  for (const b of fleetOnlyOutsideProfile(profile, bots)) {
+    problems.push(`APEX_FLEET_ONLY names ${b} but APEX_FLEET_PROFILE=${profile} excludes it: the supervisor intersects them, so ${b} never runs`);
+  }
   const envFiles = [...keys.entries()].filter(([k]) => /_ENV_FILE$/.test(k)).map(([, v]) => v).sort();
   for (const f of envFiles) if (!/^\/etc\/apex\/[a-z0-9-]+\.env$/.test(f)) problems.push(`env file ${f} is outside /etc/apex`);
   const expected = [...spec.envFiles].sort();
@@ -392,6 +417,7 @@ export function checkRuntimeRegion(hostSel, env = process.env) {
   for (const b of bots) if (spec.forbiddenBots.includes(b)) loud.push(`${spec.forbiddenRule}: APEX_FLEET_ONLY names ${b}`);
   const profile = (env.APEX_FLEET_PROFILE || "").trim();
   if (profile && !spec.fleetProfiles.includes(profile)) loud.push(`${spec.forbiddenRule}: APEX_FLEET_PROFILE=${profile}`);
+  for (const b of fleetOnlyOutsideProfile(profile, bots)) loud.push(`FLEET_ONLY_OUTSIDE_PROFILE: ${b} is not in APEX_FLEET_PROFILE=${profile}, never runs`);
   for (const k of Object.keys(env).sort()) {
     if (spec.forbiddenKeyRe.test(k) && env[k]) loud.push(`${spec.forbiddenRule}: ${k} is set on the ${hostId} host`);
   }
