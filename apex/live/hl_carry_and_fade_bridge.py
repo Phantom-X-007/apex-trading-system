@@ -37,14 +37,21 @@ Invariants
      ledger (fsync'd before the router call, its outcome appended after) refuses an OPENING dispatched before. A reduction is never
      refused for having been tried: it is refused only when that exact reduction (same id, so same size) already came back FILLED;
      otherwise it goes again under attempt_cloid(id, n), n = the ledger's count of earlier attempts. So the remainder of a PARTIAL
-     (new size), a retry after UNKNOWN (next attempt) and a later FLATTEN (new epoch) all go, each under a fresh deterministic id the
-     router then looks up first; reduce-only bounds any overlap with an earlier attempt the venue did fill.
+     (new size), a retry after UNKNOWN (next attempt) and a later FLATTEN (new epoch) all go, each under a fresh deterministic id.
+  B7 lookup first (W62 A-10): before a reduction of (strategy, symbol) goes, the last reduction dispatched there is settled. Its router
+     cloid (derived before the call and written in its ledger line) is looked up at the venue when its answer was UNKNOWN, RESTING,
+     ALREADY_AT_VENUE, DUPLICATE_SUPPRESSED or never recorded: filled or cancelled/rejected settles it; not found settles it only once
+     REDUCE_LOOKUP_GRACE_MS has passed since its dispatch (an HL IOC the venue has not seen by then was never placed); still open, not
+     found inside the grace, or a lookup that fails holds the reduction (HELD_LOOKUP_FIRST) and the cycle's openings (B1). An attempt
+     that filled (all or part) holds the next reduction until the position read moves off the position it was sized from (at most
+     REDUCE_LOOKUP_GRACE_MS after the fill was learned), so a re-send is always sized from a read taken after the fill, never a stale
+     one. A FLATTEN is never held: every strategy goes to 0 and reduce-only bounds any overlap at 0.
   B5 money is Decimal end to end; a binary float or NaN/Inf anywhere in a target fails that source closed.
   B6 a FLATTEN names its request (flatten_epoch_ms > 0, BridgeFlags refuses 0): its legs' ids are fixed by it, and a new request (a new
      epoch; from_files defaults it to the FLATTEN file's mtime) gets new ids.
 Failure modes: crash after the ledger line, before the router call: an opening's cloid is in the ledger, so a restart never
-re-dispatches it (the next snapshot carries new ids); a reduction goes again under its next attempt id. Router error: its UNKNOWN
-result holds the cycle's openings (B1) and the reduction retries next cycle. Ledger unwritable: openings are refused, reductions go
+re-dispatches it (the next snapshot carries new ids); a reduction goes again under its next attempt id once its router cloid is not
+found past the grace (B7). Router error: its UNKNOWN result holds the cycle's openings (B1); the reduction is looked up first (B7). Ledger unwritable: openings are refused, reductions go
 (the bridge also counts attempts in memory, so retries in one process still advance); only after a restart with the ledger still
 unwritable can a retry reuse an attempt id the router already claimed (DUPLICATE_SUPPRESSED, which holds openings).
 """
@@ -77,6 +84,9 @@ HEDGE_COIN = "HYPE"
 FRESH, STALE, EXPIRED, CORRUPT, MISSING = "FRESH", "STALE", "EXPIRED", "CORRUPT", "MISSING"
 REDUCE_ROLE, OPEN_ROLE = "reduce", "open"
 PLANNED_DRY_RUN, DUPLICATE_BRIDGE, HELD = "PLANNED_DRY_RUN", "DUPLICATE_SUPPRESSED_BRIDGE", "HELD_REDUCTION_INCOMPLETE"
+HELD_LOOKUP, NOT_FOUND = "HELD_LOOKUP_FIRST", "NOT_FOUND_PAST_GRACE"
+REDUCE_LOOKUP_GRACE_MS = 60_000                         # B7: above any whole-request deadline of the router's HL transport
+_UNSETTLED = frozenset({None, R.UNKNOWN, R.RESTING, R.ALREADY_AT_VENUE, R.DUPLICATE_SUPPRESSED})  # may sit filled at the venue
 _REDUCTION_DONE = frozenset({R.FILLED, R.DRY_RUN})        # any other answer to a reduction holds the cycle's openings (B1)
 NETTING_DISABLED = ("NETTING_DISABLED: cross-strategy netting is off in this bridge until crossed quantities are booked per strategy "
                     "(APEX_CENTER_BOOK_NETTING_ENABLED is ignored)")
@@ -624,6 +634,7 @@ class LedgerHistory:
     seen: set = field(default_factory=set)                # every cloid dispatched (an opening in here never goes again)
     attempts: Dict[str, int] = field(default_factory=dict)  # a reduction's plan id -> attempts dispatched so far
     filled: set = field(default_factory=set)              # plan ids of reductions some attempt of which came back FILLED
+    last: Dict[Tuple[str, str], Dict[str, Any]] = field(default_factory=dict)  # (strategy, symbol) -> its last reduction attempt (B7)
 
 
 class DispatchLedger:
@@ -639,6 +650,7 @@ class DispatchLedger:
             raw = self.path.read_bytes()
         except FileNotFoundError:
             return h
+        by_cloid: Dict[str, Dict[str, Any]] = {}
         for ln in raw.split(b"\n"):
             try:
                 j = json.loads(ln.decode("utf-8"))
@@ -651,23 +663,56 @@ class DispatchLedger:
             if j.get("k") == "outcome":
                 if j.get("status") == R.FILLED:
                     h.filled.add(base)
+                if c in by_cloid:
+                    by_cloid[c].update(status=j.get("status"), filled=_dec_or_none(j.get("filled_qty")), resolved_ms=_int(j.get("t_ms")))
                 continue
             h.seen.add(c)
             h.attempts[base] = h.attempts.get(base, 0) + 1
+            if j.get("role") == REDUCE_ROLE:
+                by_cloid[c] = h.last[(str(j.get("strategy_id")), str(j.get("symbol")))] = _attempt(
+                    c, base, str(j.get("router_cloid") or ""), _dec_or_none(j.get("from_pos")), _int(j.get("t_ms")), _dec_or_none(j.get("qty")))
         return h
 
     def seen(self) -> set:
         return self.history().seen
 
-    def record(self, leg: Leg, now_ms: int, base: Optional[str] = None, attempt: int = 0) -> None:
+    def record(self, leg: Leg, now_ms: int, base: Optional[str] = None, attempt: int = 0, router_cloid: str = "",
+               from_pos: Optional[Decimal] = None) -> None:
         inflight.append_lines(self.path, [{"k": "dispatch", "cloid": leg.cloid, "base": base or leg.cloid, "attempt": int(attempt),
                                            "strategy_id": leg.strategy_id, "symbol": leg.symbol, "side": leg.side, "qty": str(leg.qty),
-                                           "role": leg.role, "t_ms": int(now_ms)}], sync=True)
+                                           "role": leg.role, "t_ms": int(now_ms), "router_cloid": router_cloid,
+                                           "from_pos": None if from_pos is None else str(from_pos)}], sync=True)
 
-    def record_outcome(self, cloid: str, base: str, status: str, filled_qty: Optional[Decimal], now_ms: int) -> None:
+    def record_outcome(self, cloid: str, base: str, status: str, filled_qty: Optional[Decimal], now_ms: int, via: str = "router") -> None:
         inflight.append_lines(self.path, [{"k": "outcome", "cloid": cloid, "base": base, "status": str(status),
-                                           "filled_qty": None if filled_qty is None else str(filled_qty), "t_ms": int(now_ms)}],
-                              sync=True)
+                                           "filled_qty": None if filled_qty is None else str(filled_qty), "t_ms": int(now_ms),
+                                           "via": via}], sync=True)
+
+
+def _dec_or_none(x: Any) -> Optional[Decimal]:
+    try:
+        d = Decimal(str(x)) if x is not None and not isinstance(x, float) else None
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d is not None and d.is_finite() else None
+
+
+def _int(x: Any) -> int:
+    return x if type(x) is int else 0
+
+
+def _attempt(cloid: str, base: str, router_cloid: str, from_pos: Optional[Decimal], t_ms: int, qty: Optional[Decimal]) -> Dict[str, Any]:
+    return {"cloid": cloid, "base": base, "router_cloid": router_cloid, "from_pos": from_pos, "t_ms": t_ms, "qty": qty, "status": None,
+            "filled": None, "resolved_ms": t_ms}
+
+
+def router_cloid_of(it: R.RailOrderIntent) -> str:
+    """The id the router will derive for this intent (its _check), known before the call so the ledger can name it (B7)."""
+    try:
+        return R.derive_cloid(it.venue, it.strategy_id, it.symbol, it.side, it.qty, R.price_bucket(it.price), it.nonce_bucket,
+                              market_type=it.market_type, reduce_only=it.risk_reducing)
+    except (ArithmeticError, ValueError):
+        return ""
 
 
 # ------------------------------------------------------------------------------------------------ the bridge
@@ -684,6 +729,7 @@ class HlCarryAndFadeBridge:
         self.netting_requested = NS.netting_enabled(env) if netting is None else netting is True
         self.netting = False                                  # hard-disabled: NETTING_DISABLED
         self._mem_attempts: Dict[str, int] = {}              # attempts this process dispatched, should the ledger not record them
+        self._mem_last: Dict[Tuple[str, str], Dict[str, Any]] = {}   # the last reduction attempt per (strategy, symbol), likewise (B7)
 
     def snapshots(self, now_ms: int) -> Dict[str, TargetSnapshot]:
         return {CARRY_STRATEGY_ID: load_carry_snapshot(self.carry_source, now_ms, self.cfg.carry_max_age_ms),
@@ -729,6 +775,11 @@ class HlCarryAndFadeBridge:
                 if base in hist.filled:
                     out.append({**row, "status": DUPLICATE_BRIDGE, "reasons": ["this exact reduction already came back FILLED"]})
                     continue
+                held = [] if leg.action == R.FLATTEN else self._lookup_first(leg, inp, hist, now_ms)
+                if held:
+                    reduction_failed = True
+                    out.append({**row, "status": HELD_LOOKUP, "reasons": held})
+                    continue
                 attempt = max(hist.attempts.get(base, 0), self._mem_attempts.get(base, 0))
                 send = replace(leg, cloid=attempt_cloid(leg.cloid, attempt))
             else:
@@ -738,8 +789,13 @@ class HlCarryAndFadeBridge:
                 attempt, send = 0, leg
             row.update(cloid=send.cloid, attempt=attempt)
             it = self.order_for(send, inp.quotes[leg.symbol])
+            rc = router_cloid_of(it)
+            from_pos = (inp.positions.get(leg.strategy_id) or {}).get(leg.symbol, Decimal(0))
+            if leg.reduce_only:
+                cur_att = _attempt(send.cloid.lower(), base, rc, from_pos, int(now_ms), leg.qty)
+                self._mem_last[(leg.strategy_id, leg.symbol)] = hist.last[(leg.strategy_id, leg.symbol)] = cur_att
             try:
-                self.ledger.record(send, now_ms, base=leg.cloid, attempt=attempt)
+                self.ledger.record(send, now_ms, base=leg.cloid, attempt=attempt, router_cloid=rc, from_pos=from_pos)
             except OSError as e:
                 if not leg.reduce_only:                    # an opening never goes without its ledger line; a reduction always may
                     out.append({**row, "status": R.BLOCKED, "reasons": [f"LEDGER_UNAVAILABLE:{type(e).__name__}"]})
@@ -754,6 +810,7 @@ class HlCarryAndFadeBridge:
             except OSError as e:                           # the next cycle then retries a reduction (reduce-only bounds it)
                 row["reasons"].append(f"LEDGER_OUTCOME_UNAVAILABLE:{type(e).__name__}")
             if leg.reduce_only:
+                cur_att.update(status=res.status, filled=res.filled_qty)
                 if res.status == R.FILLED:
                     hist.filled.add(base)
                 elif res.status not in _REDUCTION_DONE:
@@ -761,6 +818,46 @@ class HlCarryAndFadeBridge:
             out.append({**row, "status": res.status, "router_cloid": res.cloid, "reasons": row["reasons"] + list(res.reasons),
                         "filled_qty": None if res.filled_qty is None else str(res.filled_qty)})
         return out
+
+    def _lookup_first(self, leg: Leg, inp: BridgeInputs, hist: LedgerHistory, now_ms: int) -> List[str]:
+        """B7: why this reduction must wait for its (strategy, symbol)'s last attempt, or [] when it may go now."""
+        key = (leg.strategy_id, leg.symbol)
+        mem, led = self._mem_last.get(key), hist.last.get(key)
+        prev = mem if mem is not None and (led is None or mem["t_ms"] >= led["t_ms"]) else led
+        if prev is None:
+            return []
+        if prev["status"] in _UNSETTLED:
+            rc = prev["router_cloid"]
+            try:
+                raw = self.router.transport.lookup_order_by_cloid(R.VENUE_HL, leg.symbol, rc) if rc else None
+            except Exception as e:                         # the venue cannot be asked: no blind re-send
+                return [f"LOOKUP_FIRST_UNAVAILABLE:{type(e).__name__}: attempt {prev['cloid']} unsettled"]
+            if raw is None:
+                if now_ms - prev["t_ms"] < REDUCE_LOOKUP_GRACE_MS:
+                    return [f"LOOKUP_FIRST: attempt {prev['cloid']} not found yet; looked up again next cycle"]
+                status, filled = NOT_FOUND, Decimal(0)
+            else:
+                status, filled = R._answer(raw)               # the router's own reading of a venue answer
+                if status in (R.FILLED, R.PARTIAL):
+                    filled = filled if filled is not None and filled > 0 else prev["qty"]
+                elif status in (R.REJECTED, R.DRY_RUN):
+                    status, filled = R.REJECTED, Decimal(0)
+                else:
+                    return [f"LOOKUP_FIRST: attempt {prev['cloid']} is {status} at the venue"]
+            prev.update(status=status, filled=filled, resolved_ms=int(now_ms))
+            self._mem_last[key] = prev
+            if status == R.FILLED:
+                hist.filled.add(prev["base"])
+            try:
+                self.ledger.record_outcome(prev["cloid"], prev["base"], status, filled, now_ms, via="lookup")
+            except OSError:                                # settled in memory; a restart looks it up again
+                pass
+        cur = (inp.positions.get(leg.strategy_id) or {}).get(leg.symbol)
+        if (prev["status"] in (R.FILLED, R.PARTIAL) and prev["filled"] and prev["from_pos"] is not None and cur == prev["from_pos"]
+                and now_ms - prev["resolved_ms"] < REDUCE_LOOKUP_GRACE_MS):
+            return [f"LOOKUP_FIRST: attempt {prev['cloid']} filled {prev['filled']}; the position read has not moved since, re-sized "
+                    "from the next read"]
+        return []
 
     def cycle(self, inp: BridgeInputs, flags: BridgeFlags, now_ms: int) -> Dict[str, Any]:
         plan = self.plan(inp, flags, now_ms)
