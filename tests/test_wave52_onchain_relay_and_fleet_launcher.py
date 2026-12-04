@@ -1241,7 +1241,10 @@ def test_p0_4_solana_simulation_requires_one_clean_row_per_transaction():
         t = jito(env=JITO_ARMED, poster=relay, allow_network=True)
         b = t.build_bundle([sol_b64(1), sol_b64(2)], tip_lamports=10_000)
         r = t.simulate(b.bundle_id)
-        assert (r.status, r.code) == ("SIMULATION_FAILED", code), value
+        # W62 A-7 (I12): a malformed reply is no verdict (retryable, record stays BUILT); a tx error is a definite verdict
+        want = "SIMULATION_FAILED" if code == "SIMULATION_TX_ERROR" else "SIMULATION_UNAVAILABLE"
+        assert (r.status, r.code) == (want, code), value
+        assert t.bundle_state(b.bundle_id) == ("SIMULATION_FAILED" if want == "SIMULATION_FAILED" else "BUILT")
         assert t.send(b.bundle_id).code == "SIMULATION_REQUIRED"
     ok = FakeRelay({**jito_ok_answers(), "simulateBundle": {"value": {"summary": "succeeded",
                                                                       "transactionResults": [{"err": None}, {"err": None}]}}})

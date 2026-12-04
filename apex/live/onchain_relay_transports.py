@@ -13,7 +13,8 @@ STATE MACHINE (one record per deterministic bundle_id)
   BUILT --simulate: venue says ok--> SIMULATED_OK --send: floor ok, claim--> SENDING --venue accepted--> SENT
     |                                                                          |--venue error---------> SEND_FAILED
     |                                                                          '--no/odd reply--------> SEND_UNCONFIRMED
-    |--simulate: venue says fail, error or malformed reply --> SIMULATION_FAILED (terminal: build a new bundle)
+    |--simulate: the venue's dry run gives a definite failing verdict --> SIMULATION_FAILED (terminal: build a new bundle)
+    |--simulate: no verdict (network error, HTTP / RPC error, malformed reply) --> BUILT (result SIMULATION_UNAVAILABLE, retryable)
     '--cancel (from any state) --> CANCELLED (terminal)
   transport.halt(reason) latches HALTED: every later simulate/send is refused; halt() and cancel() never are.
 
@@ -69,13 +70,20 @@ INVARIANTS
       with the backrun in a second bundle: each bundle alone is a legal shape; (c) a front-run signed by a key the owner put on the
       allowlist; (d) touched sets are the addresses a tx NAMES, not the storage it reaches (a pool reached only through a router
       with no access list is invisible), so the SANDWICH vs FOREIGN_AFTER_OURS name is advisory: both are refused.
+  I12 Only a definite dry-run verdict (SIMULATION_VERDICT_CODES of each transport: the venue executed the bytes and they fail, or
+      the venue's echo of the signed fields contradicts them) latches SIMULATION_FAILED. A simulate that reaches no verdict (network
+      fault, non-200, JSON-RPC error, unreadable or malformed reply) returns SIMULATION_UNAVAILABLE and leaves the record BUILT
+      (a SIMULATED_OK record drops back to BUILT: send needs the latest attempt to pass), counted in
+      detail.simulation_unavailable_count. The id is the signed bytes, so a latch on a transient fault would strand a signed
+      reduction (Sui, Jito) for good.
 
 FAILURE MODES
   crash mid-send       the in-memory registry is lost. bundle_id is deterministic, so a restarted caller rebuilds the same id and
                        must look up its own journal before sending. EVM bundles are pinned to one block; Solana bytes carry a recent
                        blockhash and dedupe on signature; the same signed Sui bytes have one digest and execute at most once.
   disconnect / timeout during send  -> SEND_UNCONFIRMED, never resent automatically.
-  venue error, non-200, oversized or malformed JSON -> SIMULATION_FAILED / SEND_FAILED with a code; nothing is retried here.
+  venue error, non-200, oversized or malformed JSON -> SIMULATION_UNAVAILABLE (record stays BUILT, the caller may simulate again)
+                       / SEND_FAILED or SEND_UNCONFIRMED with a code; nothing is retried here.
   stale simulation     the caller builds a new bundle for the next block / blockhash and simulates that one.
 
 VENUE NOTES (checked 2026-12-02; re-check before arming, never guess a venue rule)
@@ -167,6 +175,7 @@ STATE_SENT = "SENT"
 STATE_SEND_FAILED = "SEND_FAILED"
 STATE_SEND_UNCONFIRMED = "SEND_UNCONFIRMED"
 STATE_CANCELLED = "CANCELLED"
+SIMULATION_UNAVAILABLE = "SIMULATION_UNAVAILABLE"      # a result status, never a record state: no verdict, record stays BUILT (I12)
 _NEVER_RESEND = frozenset({STATE_SENDING, STATE_SENT, STATE_SEND_FAILED, STATE_SEND_UNCONFIRMED})
 _EVICT_PROTECTED = _NEVER_RESEND | {STATE_CANCELLED}
 # Refusals raised before any byte of the request can have left the process: the venue never saw it.
@@ -579,6 +588,7 @@ class _Record:
     detail: Dict[str, Any] = field(default_factory=dict)
     remote_submitted: bool = False                         # the send request may have reached the venue
     remote_cancel_acked: bool = False                      # the venue acknowledged a remote cancel
+    simulation_unavailable: int = 0                        # simulate attempts that reached no verdict (I12)
 
 
 class _RelayTransportBase:
@@ -588,6 +598,7 @@ class _RelayTransportBase:
     VENUE = ""
     ALLOWED_METHODS: frozenset = frozenset()
     SUPPORTS_REMOTE_CANCEL = False
+    SIMULATION_VERDICT_CODES: frozenset = frozenset()      # judge codes that are a definite failing dry run (I12)
 
     def __init__(self, *, env: Optional[Mapping[str, str]], allow_network: bool, poster: Optional[Poster], timeout_s: int,
                  test_allow_private_hosts: bool) -> None:
@@ -772,10 +783,20 @@ class _RelayTransportBase:
         try:
             result = self._post(endpoint, payload)
             ok, code, detail = self._judge_simulation(rec, result)
-        except TransportBlocked as exc:
+        except TransportBlocked as exc:                     # HTTP / RPC error, unreadable reply, malformed amount: no verdict
             ok, code, detail = False, exc.code, {"detail": _clean_text(exc.detail)}
-        except Exception as exc:                            # network fault: the simulation did not pass
+        except Exception as exc:                            # network fault: no verdict
             ok, code, detail = False, "NETWORK_ERROR", {"error": type(exc).__name__}
+        if not ok and code not in self.SIMULATION_VERDICT_CODES:
+            with self._lock:                                # I12: retryable, counted; a cancel / send that won the race is kept
+                rec.simulation_unavailable += 1
+                count = rec.simulation_unavailable
+                if rec.state == STATE_SIMULATED_OK:
+                    rec.state = STATE_BUILT
+                    rec.detail.pop("simulation", None)
+                state = rec.state
+            return TransportResult(SIMULATION_UNAVAILABLE, code, rec.bundle_id, method, payload, True,
+                                   {**detail, "simulation_unavailable_count": count, "state": state})
         if ok:
             moved = self._set_state(rec, STATE_SIMULATED_OK, expect=frozenset({STATE_BUILT, STATE_SIMULATED_OK}))
             if not moved:
@@ -1096,6 +1117,7 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
     VENUE = "evm_private_relay"
     ALLOWED_METHODS = frozenset({"eth_callBundle", "eth_sendBundle", "eth_cancelBundle", "eth_getBalance"})
     SUPPORTS_REMOTE_CANCEL = True
+    SIMULATION_VERDICT_CODES = frozenset({"SIMULATION_ERROR", "SIMULATION_REVERTED"})
 
     def __init__(self, *, chain: str, relay_url: str, balance_rpc_url: str, sender_address: str,
                  min_gas_balance_wei: Any, relay_allowed_hosts: Optional[Sequence[str]] = None,
@@ -1366,6 +1388,7 @@ class SolanaJitoBundleTransport(_RelayTransportBase):
     ARM_ENV = "APEX_SOLANA_JITO_LIVE_ARMED"
     VENUE = "solana_jito"
     ALLOWED_METHODS = frozenset({"simulateBundle", "sendBundle", "getBalance"})
+    SIMULATION_VERDICT_CODES = frozenset({"SIMULATION_FAILED", "SIMULATION_TX_ERROR"})
 
     def __init__(self, *, block_engine_url: str, simulation_rpc_url: str, fee_payer: str, max_tip_lamports: Any,
                  min_balance_lamports: Any, simulation_allowed_hosts: Optional[Sequence[str]] = None,
@@ -1507,6 +1530,8 @@ class SuiPtbTransport(_RelayTransportBase):
     ARM_ENV = "APEX_SUI_PTB_LIVE_ARMED"
     VENUE = "sui_ptb"
     ALLOWED_METHODS = frozenset({"sui_dryRunTransactionBlock", "sui_executeTransactionBlock", "suix_getBalance"})
+    SIMULATION_VERDICT_CODES = frozenset({"DRY_RUN_FAILED", "GAS_BUDGET_MISMATCH", "GAS_BUDGET_EXCEEDED", "GAS_OWNER_MISMATCH",
+                                          "SENDER_MISMATCH"})
 
     def __init__(self, *, rpc_url: str, allowed_hosts: Optional[Sequence[str]], sender: str, max_gas_budget_mist: Any,
                  gas_floor_mist: Any, request_type: str = "WaitForLocalExecution", env: Optional[Mapping[str, str]] = None,
@@ -1556,8 +1581,10 @@ class SuiPtbTransport(_RelayTransportBase):
         p: SuiPtb = rec.bundle
         effects = result.get("effects") if isinstance(result, dict) else None
         status = effects.get("status") if isinstance(effects, dict) else None
-        if not isinstance(status, dict) or status.get("status") != "success":
-            err = status.get("error") if isinstance(status, dict) else None
+        if not isinstance(status, dict) or not isinstance(status.get("status"), str):
+            return False, "MALFORMED_SIMULATION", {}           # no effects status: not a verdict (I12)
+        if status.get("status") != "success":
+            err = status.get("error")
             return False, "DRY_RUN_FAILED", {"error": _clean_text(str(err))} if err else {}
         gas_data = (result.get("input") or {}).get("gasData") if isinstance(result.get("input"), dict) else None
         if not isinstance(gas_data, dict) or "budget" not in gas_data:
@@ -2046,9 +2073,15 @@ class MultiBuilderRelayFanout:
                                 accepted_builders=tuple(n for n in self._names if outcomes[n].status == STATE_SIMULATED_OK),
                                 failed_builders=tuple(n for n in self._names if outcomes[n].status != STATE_SIMULATED_OK))
         first = outcomes[names[0]]
-        status = STATE_SIMULATION_FAILED if any(outcomes[n].status == STATE_SIMULATION_FAILED for n in names) else first.status
-        if status not in (STATE_SIMULATION_FAILED, "DRY_RUN"):
-            status = "BLOCKED"
+        statuses = [outcomes[n].status for n in names]
+        if STATE_SIMULATION_FAILED in statuses:             # a definite verdict on these bytes from any builder wins
+            status = STATE_SIMULATION_FAILED
+            first = next(outcomes[n] for n in names if outcomes[n].status == STATE_SIMULATION_FAILED)
+        elif SIMULATION_UNAVAILABLE in statuses:            # no verdict anywhere: every record stays BUILT, retryable (I12)
+            status = SIMULATION_UNAVAILABLE
+            first = next(outcomes[n] for n in names if outcomes[n].status == SIMULATION_UNAVAILABLE)
+        else:
+            status = first.status if first.status == "DRY_RUN" else "BLOCKED"
         return FanoutResult(status, first.code, bundle_id, ordered, failed_builders=tuple(names))
 
     @_publishes_fanout
@@ -2165,7 +2198,7 @@ class MultiBuilderRelayFanout:
 
 
 __all__ = [
-    "LIVE_ORDER_CAPABLE", "TransportBlocked", "TransportResult", "RelayEndpoint", "strict_decimal", "validate_relay_url",
+    "LIVE_ORDER_CAPABLE", "TransportBlocked", "TransportResult", "SIMULATION_UNAVAILABLE", "RelayEndpoint", "strict_decimal", "validate_relay_url",
     "canonical_json", "parse_reply", "rpc_payload", "https_post_pinned", "wei_to_eth", "lamports_to_sol", "mist_to_sui",
     "EvmBundle", "EvmPrivateRelayTransport", "validate_evm_raw_tx", "EVM_CHAINS",
     "JitoBundle", "SolanaJitoBundleTransport", "validate_solana_signed_tx", "b58decode", "JITO_BLOCK_ENGINE_HOSTS",

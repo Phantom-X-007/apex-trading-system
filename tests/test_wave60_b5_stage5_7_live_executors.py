@@ -989,7 +989,7 @@ def test_stage7_deleverage_retries_as_a_new_bundle_after_a_failure_before_broadc
     r1 = ex.check_and_deleverage(tele, deleverage_plan())
     assert r1.status == "RELAY_SIMULATION_FAILED" and r1.transport_result["broadcast"] is False
     assert r1.transport_result["target_block"] == WINDOW.target_block and "eth_sendBundle" not in poster.calls
-    # the same plan again: the same bundle id is already SIMULATION_FAILED at the relay, so a new target block is required
+    # the same plan again: the executor's journal says the attempt died before the wire, so a new target block is required
     r2 = ex.check_and_deleverage(tele, deleverage_plan())
     assert r2.status == "DELEVERAGE_RETRY_NEEDS_NEW_TARGET_BLOCK" and poster.calls == ["eth_callBundle"]
     nxt = X.BundleWindow(WINDOW.target_block + 1, WINDOW.min_timestamp, WINDOW.max_timestamp)
