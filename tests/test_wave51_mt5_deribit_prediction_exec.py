@@ -185,7 +185,9 @@ def test_modules_make_no_network_imports(module):
             seen.update(a.name.split(".")[0] for a in node.names)
         elif isinstance(node, ast.ImportFrom):
             if node.level:
-                assert node.module == "fsutil" and node.level == 2, ast.unparse(node)   # only apex/fsutil.py, for durable writes
+                # only apex/fsutil.py (durable writes) and apex/live/host_stamp.py (the journal's host stamp, W63; local, no network)
+                assert ((node.module == "fsutil" and node.level == 2)
+                        or (node.module is None and node.level == 1 and [a.name for a in node.names] == ["host_stamp"])), ast.unparse(node)
             else:
                 seen.add((node.module or "").split(".")[0])
     assert not seen & FORBIDDEN_IMPORTS

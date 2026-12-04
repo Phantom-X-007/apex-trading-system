@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ..fsutil import read_json_safe, write_durable
+from . import host_stamp
 
 LIVE_ORDER_CAPABLE = False            # not reachable from any live entry point; the owner's Lane B promotion changes both together
 EXECUTION_MODE = "DISARMED_RAIL"
@@ -394,8 +395,11 @@ class _RailBase:
         raise NotImplementedError
 
     def _try_append(self, event: str, cloid: str, data: Mapping[str, Any]) -> bool:
+        """Every record's data carries the machine that wrote it (host_stamp: host, boot_id; none on a shared or empty host id),
+        inside the hash, so a journal copied to another machine is not that machine's to cancel (w60_wiring_providers.record_ids).
+        Older unstamped records verify and replay as before: the chain hashes each record as it was written."""
         try:
-            self.journal.append(event, cloid, self._now_ms(), data)
+            self.journal.append(event, cloid, self._now_ms(), host_stamp.stamped(data))
             return True
         except (JournalError, OSError, ValueError, TypeError):
             return False
