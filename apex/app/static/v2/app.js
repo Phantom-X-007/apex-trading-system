@@ -5538,11 +5538,14 @@ UI.mn = {};
 const LIVE_STACK_FEEDS = [["mt5_bridge", "/api/live/mt5_bridge"], ["stage5_7", "/api/live/stage5_7"], ["fleet_reconcile", "/api/live/fleet_reconcile"],
   ["ws_health", "/api/live/ws_health"], ["carry_fade", "/api/live/carry_runner"], ["relay_fanout", "/api/live/relay_fanout"], ["rust_kernels", "/api/live/kernels"]];
 function liveStackNeeds() { return UI.edition === "terminal" || wireIsTerminal() ? [] : LIVE_STACK_FEEDS.map(([, ep]) => [ep]); }
+// The browser's own wording for a read that never reached the PC ("Failed to fetch" in Chrome, "Load failed" in Safari,
+// "NetworkError ..." in Firefox) is classified here, where the read happens, so the renderer only ever sees "network error: ...".
+function liveStackErr(msg) { return /failed to fetch|load failed|networkerror/i.test(msg) ? "network error: " + msg : msg; }
 function liveStackFeeds() {
   const out = {}, now = Date.now();
   for (const [id, ep] of LIVE_STACK_FEEDS) {
     const m = M(ep);
-    if (m.err && (!m.at || (m.errAt || 0) >= m.at)) out[id] = { err: String(m.err) };          // the newest read failed: no old answer is shown
+    if (m.err && (!m.at || (m.errAt || 0) >= m.at)) out[id] = { err: liveStackErr(String(m.err)) }; // the newest read failed: no old answer is shown
     else if (m.body !== undefined && !m.cached && m.at) out[id] = { body: m.body, read_age_s: Math.max(0, (now - m.at) / 1000) };
   }
   return out;

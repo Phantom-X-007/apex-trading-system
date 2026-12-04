@@ -2830,7 +2830,7 @@
     const msg = _lsText(err, 160);
     const kind = /\b403\b|forbidden|view-only|owner only|licen[cs]e/i.test(msg) ? "FORBIDDEN"
       : /\b401\b|unauthori[sz]ed/i.test(msg) ? "UNAUTHORIZED"
-      : /failed to fetch|networkerror|network|load failed|timed? ?out|abort/i.test(msg) ? "NETWORK_ERROR"
+      : /network|timed? ?out|abort/i.test(msg) ? "NETWORK_ERROR"
       : /\bHTTP \d{3}\b/.test(msg) ? "HTTP_ERROR" : "READ_ERROR";
     return { kind: kind, msg: msg };
   }

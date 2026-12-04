@@ -245,7 +245,7 @@ def test_live_stack_cards_ok_unknown_forbidden_network_and_viewer_node_vm():
         "unknown": {"sources": _base(live_feeds=_feeds(unk))},
         "unknown_no_fallback_feeds": {"sources": {"kill_status": None, "live_feeds": _feeds(unk)}},
         "forbidden": {"sources": _base(live_feeds={k: {"err": "HTTP 403"} for k in CARD_IDS})},
-        "network": {"sources": _base(live_feeds={k: {"err": "Failed to fetch"} for k in CARD_IDS})},
+        "network": {"sources": _base(live_feeds={k: {"err": "network error: Failed to fetch"} for k in CARD_IDS})},
         "viewer": {"sources": _base(live_feeds=_feeds({k: _viewer(v) for k, v in ok.items()})), "opts": {"viewer": True}},
         "viewer_leak": {"sources": _base(live_feeds=_feeds(ok)), "opts": {"viewer": True}},
         "reading": {"sources": _base(live_feeds={})},
@@ -323,7 +323,7 @@ def test_live_stack_cards_ok_unknown_forbidden_network_and_viewer_node_vm():
     _never_green_unless_ok(nf)
 
     # --- 403 and network errors: NO FEED with the reason, never a fallback, never green
-    for case, reason, detail in (("forbidden", "FORBIDDEN", "HTTP 403"), ("network", "NETWORK_ERROR", "Failed to fetch")):
+    for case, reason, detail in (("forbidden", "FORBIDDEN", "HTTP 403"), ("network", "NETWORK_ERROR", "network error: Failed to fetch")):
         m = out[case]["model"]
         _never_green_unless_ok(m)
         assert m["tally"] == {"LIVE": 0, "PARTIAL": 0, "NO_FEED": 7}, case
@@ -402,6 +402,7 @@ const grab = (re) => { const m = src.match(re); if (!m) throw new Error("missing
 const code = [
   grab(/function errCooldown\(path, d\) \{[\s\S]*?\n\}/),
   grab(/const LIVE_STACK_FEEDS = \[[\s\S]*?\]\];/),
+  grab(/function liveStackErr\(msg\) \{[^\n]*\}/),
   grab(/function liveStackFeeds\(\) \{[\s\S]*?\n\}/),
 ].join("\n");
 const DATA = JSON.parse(fs.readFileSync(0, "utf8") || "{}");
@@ -430,7 +431,7 @@ def test_app_live_feed_backoff_and_handover_node_vm():
     assert dict(out["paths"]) == ENDPOINTS
     f = out["feeds"]
     assert f["mt5_bridge"] == {"body": {"status": "OK"}, "read_age_s": 10}
-    assert f["stage5_7"] == {"err": "HTTP 403"} and f["ws_health"] == {"err": "Failed to fetch"}
+    assert f["stage5_7"] == {"err": "HTTP 403"} and f["ws_health"] == {"err": "network error: Failed to fetch"}
     assert "carry_fade" not in f and "fleet_reconcile" not in f and "rust_kernels" not in f
     assert f["relay_fanout"]["body"] == {"status": "OK"}
     app = APP_JS.read_text(encoding="utf-8")
