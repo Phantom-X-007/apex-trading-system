@@ -299,7 +299,7 @@ def test_evm_tx_validation(bad: Dict[str, Any]) -> None:
 
 
 def test_evm_forbidden_approvals() -> None:
-    signer = L.EvmEip1559Signer(KEY_A, 42161)
+    signer = L.EvmEip1559Signer(KEY_A, 42161, approval_spenders=[POOL])        # W62 B3: a non-zero approval needs a listed spender
     from eth_abi import encode
     approve = lambda amt: "0x" + L.SEL_APPROVE + encode(["address", "uint256"], [POOL, amt]).hex()
     with pytest.raises(L.SignerRefusal, match="UNLIMITED_APPROVAL_FORBIDDEN"):

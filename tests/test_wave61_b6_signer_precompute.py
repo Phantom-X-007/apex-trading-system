@@ -330,7 +330,8 @@ def test_canonical_msgpack_matches_frozen_copy_and_msgpack_python() -> None:
 def test_hl_sign_l1_action_differential_against_frozen_eth_account_path() -> None:
     rng = random.Random(610602)
     signers = [L.HyperliquidL1Signer(k, allowed_action_types=L.HL_L1_ACTION_TYPES) for k in _keys(rng, 3)]
-    signers.append(L.HyperliquidL1Signer(_keys(rng, 0)[2], vault_address=to_checksum_address("0x" + "ab" * 20)))
+    signers.append(L.HyperliquidL1Signer(_keys(rng, 0)[2], vault_address=to_checksum_address("0x" + "ab" * 20),
+                                         vault_wired=True))
     ok = refused = 0
     for i in range(5000):
         s = signers[i % len(signers)]

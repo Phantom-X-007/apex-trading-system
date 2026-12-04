@@ -25,8 +25,10 @@ Invariants
   S2 Every signature is made over exactly the bytes / typed data the transport posts; nothing is re-encoded after signing.
   S3 A refused input raises SignerRefusal BEFORE any signing operation: the transports read any signer exception as "nothing sent".
   S4 Integers only for EVM wei / gas / nonce; float, bool, Decimal-with-fraction and NaN are refused at the door.
-  S5 Unlimited ERC-20 approvals (approve / increaseAllowance / Permit2 approve at or above UNLIMITED_APPROVAL_THRESHOLD) and
-     setApprovalForAll(operator, true) are refused in every EVM transaction this module signs (revocations are allowed).
+  S5 Unlimited or above-cap ERC-20 approvals (approve / increaseAllowance / Permit2 approve), approvals to a spender outside the
+     signer's allowlist, setApprovalForAll(operator, true), authorizeOperator, approveDelegation and DeFi calls paying anyone but
+     the signer are refused in every EVM transaction this module signs, inside multicall / aggregate wrappers too; an optional
+     per-signer (to, selector) allowlist narrows it further (revocations are allowed). See check_calldata_not_forbidden.
 
 Failure modes
   Wrong key for the account: expected_address (all EVM-key signers) refuses to build. Clock: the HL nonce and Kalshi timestamp come
@@ -51,6 +53,7 @@ import json
 import os
 import re
 import secrets as _secrets
+import stat
 import struct
 import time
 from dataclasses import dataclass
@@ -114,6 +117,10 @@ SEL_APPROVE = "095ea7b3"              # approve(address,uint256)
 SEL_SET_APPROVAL_FOR_ALL = "a22cb465"  # setApprovalForAll(address,bool)
 SEL_INCREASE_ALLOWANCE = "39509351"   # increaseAllowance(address,uint256)
 SEL_PERMIT2_APPROVE = "87517c45"      # Permit2 approve(address,address,uint160,uint48)
+SEL_APPROVE_DELEGATION = "c04a8a10"   # Aave debt token approveDelegation(address,uint256): credit delegation, never signed (W62 B3)
+SEL_AUTHORIZE_OPERATOR = "959b8c3f"   # ERC-777 authorizeOperator(address): an unlimited operator, never signed
+DEFAULT_MAX_APPROVAL_AMOUNT = 10 ** 24  # absolute approve cap in token base units (1e6 of an 18-dec token); per signer, int or Decimal
+CALL_WRAPPER_MAX_DEPTH = 3
 
 COINBASE_REST_HOST = "api.coinbase.com"
 COINBASE_WS_HOSTS: FrozenSet[str] = frozenset({"advanced-trade-ws.coinbase.com", "advanced-trade-ws-user.coinbase.com"})
@@ -512,11 +519,14 @@ def hl_l1_typed_data(action_hash: bytes, source: str = HL_SOURCE_MAINNET) -> Dic
 
 class HyperliquidL1Signer(_NoCopy):
     """Hyperliquid mainnet L1 (phantom agent) signer. Callable as sign_action(action, nonce) -> {"r": "0x..", "s": "0x..", "v": 27|28},
-    the shape HLUniversalTransport takes (vault None, as the transport posts vaultAddress null). Only action types in
-    allowed_action_types (default "order" and "cancelByCloid", as mainnet.ALLOWED_ACTIONS) are signed."""
+    the shape HLUniversalTransport takes. Only action types in allowed_action_types (default "order" and "cancelByCloid", as
+    mainnet.ALLOWED_ACTIONS) are signed. A vault_address is hashed into every signature, so the transport must post the same
+    vaultAddress or the venue rejects every action, cancels included (W62 B6): it needs vault_wired=True, and HLUniversalTransport
+    refuses a signer whose vault differs from its own vault_address."""
 
     def __init__(self, private_key: Union[str, bytes], *, expected_address: Optional[str] = None,
-                 allowed_action_types: Iterable[str] = HL_DEFAULT_ACTIONS, vault_address: Optional[str] = None) -> None:
+                 allowed_action_types: Iterable[str] = HL_DEFAULT_ACTIONS, vault_address: Optional[str] = None,
+                 vault_wired: bool = False) -> None:
         from eth_hash.auto import keccak
         self._acct = _load_eth_account(private_key)
         _check_expected(self._acct, expected_address)
@@ -524,6 +534,8 @@ class HyperliquidL1Signer(_NoCopy):
         if not allowed or not allowed <= HL_L1_ACTION_TYPES:
             raise SignerConfigError("HL_ACTION_TYPES_INVALID", ",".join(sorted(str(a) for a in allowed - HL_L1_ACTION_TYPES))[:80])
         self.allowed_action_types = allowed
+        if vault_address is not None and vault_wired is not True:
+            raise SignerConfigError("HL_VAULT_NOT_WIRED", "pass vault_wired=True and the same vault_address to the transport")
         self.vault_address = None if vault_address is None else _address(vault_address, "vault_address", allow_zero=False)
         # Fixed per signer (P3): "\x19\x01" || domain separator, and the Agent struct prefix typeHash || keccak("a") (mainnet source).
         d = HL_EIP712_DOMAIN
@@ -735,14 +747,40 @@ def _load_pem_private_key(pem: Union[str, bytes]) -> Any:
         raise SignerConfigError("PEM_PRIVATE_KEY_INVALID", type(e).__name__) from None
 
 
-def _read_key_file(path: Union[str, Path]) -> bytes:
-    p = Path(path)
-    if p.is_symlink():
+def check_key_file_stat(st: os.stat_result, *, posix: bool, uid: Optional[int] = None) -> None:
+    """W62 B5, the same rule as the node signers: a regular file (never a symlink), on POSIX owned by this process's uid with no
+    group / other bits (mode & 0o077 == 0). Windows has no POSIX owner / mode bits (os.stat fakes them), so only the type is checked
+    there: protect the file with an ACL readable by the runner's account alone."""
+    if stat.S_ISLNK(st.st_mode):
         raise SignerConfigError("KEY_FILE_SYMLINK_REFUSED")
+    if not stat.S_ISREG(st.st_mode):
+        raise SignerConfigError("KEY_FILE_NOT_REGULAR")
+    if posix:
+        if st.st_uid != uid:
+            raise SignerConfigError("KEY_FILE_OWNER_MISMATCH")
+        if st.st_mode & 0o077:
+            raise SignerConfigError("KEY_FILE_MODE_TOO_OPEN", "chmod 600")
+
+
+def _read_key_file(path: Union[str, Path]) -> bytes:
+    posix = os.name == "posix"
+    uid = os.geteuid() if posix else None
     try:
-        data = p.read_bytes()
+        check_key_file_stat(os.lstat(path), posix=posix, uid=uid)
+        # O_NOFOLLOW + fstat on the open descriptor: a swap to a symlink after the lstat is refused, not followed.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     except OSError as e:
         raise SignerConfigError("KEY_FILE_UNREADABLE", type(e).__name__) from None
+    try:
+        check_key_file_stat(os.fstat(fd), posix=posix, uid=uid)
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(64 * 1024 + 1)
+    except OSError as e:
+        raise SignerConfigError("KEY_FILE_UNREADABLE", type(e).__name__) from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if not data or len(data) > 64 * 1024:
         raise SignerConfigError("KEY_FILE_SIZE_INVALID")
     return data
@@ -975,28 +1013,139 @@ def _hex_bytes(v: Any, name: str, max_len: int) -> bytes:
     return b
 
 
-def check_calldata_not_forbidden(data: bytes) -> None:
-    """S5: refuse unlimited approvals and operator approvals. approve / increaseAllowance with an amount at or above
-    UNLIMITED_APPROVAL_THRESHOLD, Permit2 approve likewise, setApprovalForAll(operator, true). A revoke (0 / false) is allowed."""
+# Batching wrappers whose inner calls are decoded and checked one by one (W62 B3): signature -> (abi types, index of the call
+# array, index of the calldata in each tuple, or None when the items are bare calldata run against the wrapper itself).
+_DECODED_WRAPPERS: Dict[str, Tuple[List[str], int, Optional[int]]] = {
+    "multicall(bytes[])": (["bytes[]"], 0, None),
+    "multicall(uint256,bytes[])": (["uint256", "bytes[]"], 1, None),
+    "multicall(bytes32,bytes[])": (["bytes32", "bytes[]"], 1, None),
+    "aggregate((address,bytes)[])": (["(address,bytes)[]"], 0, 1),
+    "blockAndAggregate((address,bytes)[])": (["(address,bytes)[]"], 0, 1),
+    "tryAggregate(bool,(address,bytes)[])": (["bool", "(address,bytes)[]"], 1, 1),
+    "tryBlockAndAggregate(bool,(address,bytes)[])": (["bool", "(address,bytes)[]"], 1, 1),
+    "aggregate3((address,bool,bytes)[])": (["(address,bool,bytes)[]"], 0, 2),
+    "aggregate3Value((address,bool,uint256,bytes)[])": (["(address,bool,uint256,bytes)[]"], 0, 3),
+}
+CALL_WRAPPERS: Dict[str, Tuple[List[str], int, Optional[int]]] = {_selector(k): v for k, v in _DECODED_WRAPPERS.items()}
+# Wrappers whose payload is not decoded here (packed or command-encoded): signed only when (to, selector) is in allowed_calls.
+OPAQUE_WRAPPER_SELECTORS: FrozenSet[str] = frozenset(_selector(sig) for sig in (
+    "multiSend(bytes)", "execute(bytes,bytes[],uint256)", "execute(bytes,bytes[])", "execute(address,uint256,bytes)",
+    "execTransaction(address,uint256,bytes,uint8,uint256,uint256,uint256,address,address,bytes)"))
+# DEFI_SIGNATURES argument paths that name who receives the funds or the position: the signer itself, or an allowlisted beneficiary.
+DEFI_BENEFICIARY_PATHS: Dict[str, Tuple[Tuple[int, ...], ...]] = {
+    "aave_v3_supply": ((2,),), "aave_v3_withdraw": ((2,),), "aave_v3_repay": ((3,),), "erc4626_deposit": ((1,),),
+    "erc4626_redeem": ((1,),), "univ3_mint": ((0, 9),), "univ3_collect": ((0, 1),),
+}
+_BENEFICIARY_BY_SELECTOR = {DEFI_SELECTORS[n]: (_abi_types(DEFI_SIGNATURES[n]), p) for n, p in DEFI_BENEFICIARY_PATHS.items()}
+
+
+def _word_address(data: bytes, start: int) -> str:
+    from eth_utils import to_checksum_address
+    word = data[start:start + 32]
+    if len(word) != 32 or any(word[:12]):
+        raise SignerRefusal("APPROVE_CALLDATA_MALFORMED")
+    return to_checksum_address(word[12:])
+
+
+@dataclass(frozen=True)
+class EvmCallPolicy:
+    """Per-signer S5 policy. allowed_calls None = any (to, selector); otherwise every call, wrapped inner calls included, must be a
+    listed (checksummed to, 8-hex selector) pair ("" = plain value transfer). A non-zero approval needs an allowlisted spender and an
+    amount at or below max_approval_amount; a DeFi beneficiary must be the signer or in beneficiaries."""
+    allowed_calls: Optional[FrozenSet[Tuple[str, str]]] = None
+    approval_spenders: FrozenSet[str] = frozenset()
+    max_approval_amount: int = DEFAULT_MAX_APPROVAL_AMOUNT
+    beneficiaries: FrozenSet[str] = frozenset()
+
+
+def make_evm_call_policy(*, allowed_calls: Optional[Mapping[str, Iterable[str]]] = None, approval_spenders: Iterable[str] = (),
+                         max_approval_amount: Any = DEFAULT_MAX_APPROVAL_AMOUNT, beneficiaries: Iterable[str] = ()) -> EvmCallPolicy:
+    def addrs(xs: Iterable[str], name: str) -> FrozenSet[str]:
+        if isinstance(xs, (str, bytes)):
+            raise SignerConfigError("EVM_POLICY_INVALID", name)
+        return frozenset(_address(x, name, allow_zero=False) for x in xs)
+    calls = None
+    if allowed_calls is not None:
+        if not isinstance(allowed_calls, Mapping):
+            raise SignerConfigError("EVM_POLICY_INVALID", "allowed_calls")
+        calls = set()
+        for to, sels in allowed_calls.items():
+            if isinstance(sels, (str, bytes)):
+                raise SignerConfigError("EVM_POLICY_INVALID", "allowed_calls selectors")
+            for sel in sels:
+                sel = sel.removeprefix("0x").lower() if isinstance(sel, str) else None
+                if sel is None or not re.fullmatch(r"(?:[0-9a-f]{8})?", sel):
+                    raise SignerConfigError("EVM_POLICY_INVALID", "allowed_calls selector")
+                calls.add((_address(to, "allowed_calls", allow_zero=False), sel))
+        calls = frozenset(calls)
+    cap = _int_strict(max_approval_amount, "max_approval_amount", 1, UNLIMITED_APPROVAL_THRESHOLD - 1)
+    return EvmCallPolicy(calls, addrs(approval_spenders, "approval_spenders"), cap, addrs(beneficiaries, "beneficiaries"))
+
+
+STRICT_EVM_CALL_POLICY = EvmCallPolicy()
+
+
+def check_calldata_not_forbidden(data: bytes, *, to: Optional[str] = None, sender: Optional[str] = None,
+                                 policy: EvmCallPolicy = STRICT_EVM_CALL_POLICY, _depth: int = 0) -> None:
+    """S5: refuse what can hand the signer's funds to someone else. Unlimited (>= UNLIMITED_APPROVAL_THRESHOLD) or above-cap
+    approve / increaseAllowance / Permit2 approve, a non-zero approval to a spender outside policy.approval_spenders,
+    setApprovalForAll(operator, true), ERC-777 authorizeOperator, Aave approveDelegation (credit delegation), a DeFi call whose
+    beneficiary is not the sender (or allowlisted), an undecoded wrapper, and every call inside multicall / aggregate wrappers by
+    the same rules (W62 B3). A revoke (0 / false) is allowed."""
+    sel = data[:4].hex()
+    if policy.allowed_calls is not None and (to, sel) not in policy.allowed_calls:
+        raise SignerRefusal("EVM_CALL_NOT_ALLOWLISTED", f"selector 0x{sel}")
     if len(data) < 4:
         return
-    sel = data[:4].hex()
-    if sel in (SEL_APPROVE, SEL_INCREASE_ALLOWANCE):
-        if len(data) < 4 + 64:
+    if sel in CALL_WRAPPERS:
+        if _depth >= CALL_WRAPPER_MAX_DEPTH:
+            raise SignerRefusal("CALL_WRAPPER_TOO_DEEP")
+        from eth_abi import decode
+        types, arr, field = CALL_WRAPPERS[sel]
+        try:
+            items = decode(types, data[4:])[arr]
+            inner = [(to, bytes(x)) if field is None else (_address(x[0], "inner.to"), bytes(x[field])) for x in items]
+        except Exception as e:
+            raise SignerRefusal("CALL_WRAPPER_MALFORMED", type(e).__name__) from None
+        for inner_to, inner_data in inner:
+            check_calldata_not_forbidden(inner_data, to=inner_to, sender=sender, policy=policy, _depth=_depth + 1)
+        return
+    if sel in OPAQUE_WRAPPER_SELECTORS and policy.allowed_calls is None:
+        raise SignerRefusal("CALL_WRAPPER_REFUSED", f"selector 0x{sel} needs allowed_calls")
+    if sel in (SEL_APPROVE, SEL_INCREASE_ALLOWANCE, SEL_PERMIT2_APPROVE):
+        off = 32 if sel == SEL_PERMIT2_APPROVE else 0
+        if len(data) < 4 + 64 + 2 * off:
             raise SignerRefusal("APPROVE_CALLDATA_MALFORMED")
-        amount = int.from_bytes(data[36:68], "big")
+        spender = _word_address(data, 4 + off)
+        amount = int.from_bytes(data[36 + off:68 + off], "big")
         if amount >= UNLIMITED_APPROVAL_THRESHOLD:
             raise SignerRefusal("UNLIMITED_APPROVAL_FORBIDDEN", f"selector 0x{sel}")
-    elif sel == SEL_PERMIT2_APPROVE:
-        if len(data) < 4 + 128:
-            raise SignerRefusal("APPROVE_CALLDATA_MALFORMED")
-        if int.from_bytes(data[68:100], "big") >= UNLIMITED_APPROVAL_THRESHOLD:
-            raise SignerRefusal("UNLIMITED_APPROVAL_FORBIDDEN", f"selector 0x{sel}")
-    elif sel == SEL_SET_APPROVAL_FOR_ALL:
+        if amount > policy.max_approval_amount:
+            raise SignerRefusal("APPROVAL_ABOVE_CAP", f"selector 0x{sel}")
+        if amount and spender not in policy.approval_spenders:
+            raise SignerRefusal("APPROVAL_SPENDER_NOT_ALLOWED", f"selector 0x{sel}")
+    elif sel in (SEL_SET_APPROVAL_FOR_ALL, SEL_APPROVE_DELEGATION):
         if len(data) < 4 + 64:
             raise SignerRefusal("APPROVE_CALLDATA_MALFORMED")
         if int.from_bytes(data[36:68], "big") != 0:
-            raise SignerRefusal("SET_APPROVAL_FOR_ALL_FORBIDDEN", f"selector 0x{sel}")
+            code = "SET_APPROVAL_FOR_ALL_FORBIDDEN" if sel == SEL_SET_APPROVAL_FOR_ALL else "CREDIT_DELEGATION_FORBIDDEN"
+            raise SignerRefusal(code, f"selector 0x{sel}")
+    elif sel == SEL_AUTHORIZE_OPERATOR:
+        raise SignerRefusal("OPERATOR_APPROVAL_FORBIDDEN", f"selector 0x{sel}")
+    elif sel in _BENEFICIARY_BY_SELECTOR:
+        from eth_abi import decode
+        types, paths = _BENEFICIARY_BY_SELECTOR[sel]
+        try:
+            args = decode(types, data[4:])
+        except Exception as e:
+            raise SignerRefusal("DEFI_CALLDATA_MALFORMED", type(e).__name__) from None
+        for path in paths:
+            who = args
+            for k in path:
+                who = who[k]
+            who = _address(who, "beneficiary")
+            if who != sender and who not in policy.beneficiaries:
+                raise SignerRefusal("BENEFICIARY_NOT_SELF", f"selector 0x{sel}")
 
 
 @dataclass(frozen=True)
@@ -1017,9 +1166,13 @@ class EvmEip1559Signer(_NoCopy):
     and refuses forbidden approvals (S5) before signing. It never broadcasts: the raw bytes go to a private relay bundle."""
 
     def __init__(self, private_key: Union[str, bytes], chain_id: int, *, expected_address: Optional[str] = None,
-                 max_fee_cap_wei: Optional[int] = None) -> None:
+                 max_fee_cap_wei: Optional[int] = None, allowed_calls: Optional[Mapping[str, Iterable[str]]] = None,
+                 approval_spenders: Iterable[str] = (), max_approval_amount: Any = DEFAULT_MAX_APPROVAL_AMOUNT,
+                 beneficiaries: Iterable[str] = ()) -> None:
         if type(chain_id) is not int or chain_id not in MAINNET_EVM_CHAIN_IDS:
             raise SignerConfigError("EVM_CHAIN_NOT_MAINNET", str(chain_id)[:20])
+        self.call_policy = make_evm_call_policy(allowed_calls=allowed_calls, approval_spenders=approval_spenders,
+                                                max_approval_amount=max_approval_amount, beneficiaries=beneficiaries)
         self._acct = _load_eth_account(private_key)
         _check_expected(self._acct, expected_address)
         self.chain_id = chain_id
@@ -1068,7 +1221,7 @@ class EvmEip1559Signer(_NoCopy):
             raise SignerRefusal("EVM_MAX_FEE_ABOVE_CAP")
         value = _int_strict(tx.get("value", 0), "value", 0)
         data = _hex_bytes(tx.get("data"), "data", EVM_MAX_CALLDATA_BYTES)
-        check_calldata_not_forbidden(data)
+        check_calldata_not_forbidden(data, to=to, sender=self.address, policy=self.call_policy)
         access = tx.get("accessList", ())
         if not isinstance(access, (list, tuple)):
             raise SignerRefusal("EVM_ACCESS_LIST_INVALID")

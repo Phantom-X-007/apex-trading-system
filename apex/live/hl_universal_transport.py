@@ -514,12 +514,21 @@ class HLUniversalTransport(WireGate):
                  allow_network: bool = False, armed: Optional[bool] = None, env: Optional[Mapping[str, str]] = None,
                  base_url: str = HL_MAINNET_URL, allowed_dexes: Iterable[str] = HIP3_DEXES,
                  clock_ms: Optional[Callable[[], int]] = None, margin_dexes: Sequence[str] = ("", "xyz"),
-                 min_order_usd: Decimal = MIN_ORDER_USD, trigger_slippage: Decimal = TRIGGER_SLIPPAGE):
+                 min_order_usd: Decimal = MIN_ORDER_USD, trigger_slippage: Decimal = TRIGGER_SLIPPAGE,
+                 vault_address: Optional[str] = None):
         self._init_gate(allow_network=allow_network, armed=armed, env=env, http=http_post)
         if not isinstance(user_address, str) or not _ADDR.fullmatch(user_address):
             raise ValueError("user_address must be 0x + 40 hex (the account the info reads are for)")
         if sign_action is not None and not callable(sign_action):
             raise ValueError("sign_action must be callable")
+        # W62 B6: the signer hashes its vault into every action, so the posted vaultAddress must be that same vault (or both None);
+        # trading a vault, the account the info reads and lookups are for is the vault itself.
+        if vault_address is not None and (not isinstance(vault_address, str) or not _ADDR.fullmatch(vault_address)
+                                          or vault_address.lower() != user_address.lower()):
+            raise ValueError("vault_address must be 0x + 40 hex and equal user_address (the vault is the traded account)")
+        signer_vault = getattr(getattr(sign_action, "__self__", sign_action), "vault_address", None)
+        if sign_action is not None and (signer_vault.lower() if isinstance(signer_vault, str) else "") != (vault_address or "").lower():
+            raise ValueError("sign_action signs for a different vault than this transport posts (vaultAddress)")
         if isinstance(allowed_dexes, (str, bytes)) or any(not isinstance(d, str) or not _DEX.fullmatch(d) for d in allowed_dexes):
             raise ValueError("allowed_dexes must be a collection of dex names")
         if isinstance(margin_dexes, (str, bytes)) or any(d != "" and (not isinstance(d, str) or not _DEX.fullmatch(d))
@@ -538,6 +547,7 @@ class HLUniversalTransport(WireGate):
         self.margin_dexes = tuple(dict.fromkeys(margin_dexes))
         self.min_order_usd, self.trigger_slippage = min_order_usd, trigger_slippage
         self._sign = sign_action
+        self.vault_address = None if vault_address is None else vault_address.lower()
         self.clock_ms: Callable[[], int] = clock_ms or (lambda: time.time_ns() // 1_000_000)
         self._nonce_lock = threading.Lock()
         self._last_nonce = 0
@@ -660,7 +670,7 @@ class HLUniversalTransport(WireGate):
         if not (isinstance(sig, Mapping) and isinstance(sig.get("r"), str) and isinstance(sig.get("s"), str)
                 and _SIG_HEX.fullmatch(sig["r"]) and _SIG_HEX.fullmatch(sig["s"]) and type(sig.get("v")) is int):
             raise PreSendRefusal("SIGNER_FAILED:malformed signature")
-        return self._post("/exchange", {"action": action, "nonce": nonce, "signature": dict(sig), "vaultAddress": None})
+        return self._post("/exchange", {"action": action, "nonce": nonce, "signature": dict(sig), "vaultAddress": self.vault_address})
 
     # ------------------------------------------------------------------ the router's protocol
     def lookup_order_by_cloid(self, venue: str, symbol: str, cloid: str) -> Optional[Mapping[str, Any]]:
