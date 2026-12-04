@@ -1,0 +1,637 @@
+"""Stage 2 live cross-venue carry runner: the multi-coin Hyperliquid perp <-> Binance spot pair executor as one daemon, disarmed by default.
+
+It wraps, never re-implements: executor.PairExecutor (journal, replay, reconcile, the pass loop), engine (the pure decision, the
+GREEN/AMBER/RED/BLACK margin defense, the caps), ws_book_cache.BookCache (zero-round-trip books) and gate.production_grant() (the owner's
+production gate). What it adds is the mode a run is in, the boot reconciliation, the fleet-wide kill switch and the status telemetry.
+
+Modes (MODES; CLI --mode paper|canary|live)
+  PAPER_SHADOW         the default. $0 live risk: every pass reads the venues, runs the whole engine (caps, margin defense, funding stop,
+                       book freshness, the cache's books) and journals what it WOULD send to shadow_decisions.jsonl; nothing is sent. Two
+                       locks: PairExecutor.run_pass(send=False), and venue legs wrapped in ShadowLeg, whose send() never reaches a venue.
+  LIVE_MAINNET_CANARY  STRICT_MAINNET_ONLY: the production hosts, only through gate.production_grant(). The book is capped at
+                       CANARY_CAP_USDC (5,000, the Day-1 pilot) and every opening clip at CANARY_CLIP_CEILING_USDC, whatever the config
+                       or the ARMED record say (the tighter wins), and a CapGuardLeg refuses any opening lead above it at the send.
+  LIVE_MAINNET_FULL    up to min(ARMED cap, gate.PRODUCTION_HARD_CAP_USDC), and only while gate.production_open() AND the owner's Ed25519
+                       signed ARMED record verifies AND the env opt-in (gate.OPT_IN_ENV) holds. Anything less is reduce-only.
+  In this build gate.LIVE_ORDER_CAPABLE is False, so production_grant() refuses and a live mode does not start: the runner is written,
+  tested against the deterministic simulator, and waits for the owner's Lane B promotion (flipping the gate constant, pinning the owner's
+  arming key and registering this module in tests/test_live_reachability.py).
+
+State transitions of one run
+  construct  resolve_posture(): PAPER_SHADOW, or a production grant -> (reduce_only | canary caps | full caps); refusal raises GateRefused.
+  start      the state lock, the journal replayed, the baseline taken on a first start (PairExecutor.start), then reconcile_on_boot().
+  boot       reconcile_on_boot() compares the journal's book (baseline + every pair) with what Binance and Hyperliquid hold now:
+               match                 -> boot_ok: openings may go (subject to every other check)
+               drift                 -> a durable HALT file (the owner clears it, after REBASELINE if the drift is foreign) and a
+                                        BOOT_RECONCILE_DRIFT journal event; reductions, unwinds and FLATTEN still go
+               venue unread, pending -> reduce-only until a later pass reconciles cleanly (pending intents are looked up first)
+  pass       flags = the executor's own (HALT, FLATTEN, ARMED re-verified every pass) OR GLOBAL_HALT OR not boot_ok OR reduce-only
+             posture; the engine decides; live modes send, paper journals; the status file is rewritten atomically.
+Invariants
+  R1 PAPER_SHADOW sends nothing, ever: zero calls reach a venue's send() (ShadowLeg) and run_pass never executes (send=False).
+  R2 GLOBAL_HALT, HALT and FLATTEN are honoured in every mode, and never block a reduction: they set engine flags, and the engine
+     places reductions, unwinds and FLATTEN before anything that blocks openings (engine.decide).
+  R3 RED/BLACK margin defense deleverages in every live posture, the disarmed (reduce-only) one included: a reduce-only grant blocks
+     openings only (engine.open_blockers), never engine.desired_qty's trims.
+  R4 no opening before a clean boot reconciliation; no opening clip above the posture's clip cap (CapGuardLeg, defense in depth).
+  R5 the status file holds no key, secret or account address: names only, and every value of a gate.ENV_KEYS variable is scrubbed.
+Failure modes
+  crash      the journal is fsync'd before every send (executor); a restart replays it, looks up every unanswered client id, and boots
+             through reconcile_on_boot again. Disconnect or stale book: the engine prices no order off a stale book (engine.fresh).
+  partial    the engine hedges or unwinds the excess leg of a partial fill (engine._resolve); the boot check skips coins still pending.
+  telemetry  a status write that fails is logged and the pass goes on (it is a view); a journal write that fails stops the run.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import os
+import sys
+import time
+from dataclasses import asdict, dataclass, replace
+from decimal import ROUND_FLOOR, Decimal
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from apex import fsutil
+from apex.fund import carry_forward_book as cfb
+
+from . import engine as E
+from . import executor as X
+from . import gate
+from . import ws_book_cache as W
+
+LIVE_ORDER_CAPABLE = False
+STRICT_MAINNET_ONLY = True                      # a live mode runs on the production hosts only, never a testnet, never a fallback
+EXECUTION_MODE = "PAPER_SHADOW_DEFAULT_DISARMED"
+
+PAPER_SHADOW, LIVE_MAINNET_CANARY, LIVE_MAINNET_FULL = "PAPER_SHADOW", "LIVE_MAINNET_CANARY", "LIVE_MAINNET_FULL"
+MODES = (PAPER_SHADOW, LIVE_MAINNET_CANARY, LIVE_MAINNET_FULL)
+CLI_MODES = {"paper": PAPER_SHADOW, "canary": LIVE_MAINNET_CANARY, "live": LIVE_MAINNET_FULL}
+CANARY_CAP_USDC = gate.PILOT_CAP_USDC           # 5,000: the whole canary book
+CANARY_CLIP_CEILING_USDC = gate.PILOT_CAP_USDC  # and no single opening clip above it either
+CLIP_SIZING_BAND = Decimal("0.02")              # config clips sized this far under the guard's strict ceiling: the engine
+                                                # values a clip at the Binance mid / fx, the guard at the lead's own price
+                                                # (HL mid with its basis, <= 100 bp in production; Binance touch, <= 30 bp)
+
+STATUS_NAME = "carry_live_status.json"
+DEFAULT_STATUS_PATH = Path("state/paper") / STATUS_NAME
+DEFAULT_GLOBAL_HALT = Path("state/paper/GLOBAL_HALT")
+GLOBAL_HALT = "GLOBAL_HALT"
+SHADOW_JOURNAL = "shadow_decisions.jsonl"
+DEFAULT_STATE_DIRS = {PAPER_SHADOW: Path("state/carry_live/paper"), LIVE_MAINNET_CANARY: Path("state/carry_live/production"),
+                      LIVE_MAINNET_FULL: Path("state/carry_live/production")}
+BOOT_DEFAULT_STEP = Decimal("1e-8")             # the boot check's tolerance when a venue's lot step cannot be read
+REDACTED = "[REDACTED]"
+_MIN_SECRET_LEN = 6
+
+
+# ------------------------------------------------------------------------------------------------ posture
+@dataclass(frozen=True)
+class Posture:
+    """What a run may do. sends: orders leave the process at all (False in PAPER_SHADOW). reduce_only: openings blocked."""
+    mode: str
+    sends: bool
+    reduce_only: bool
+    cap_usdc: Decimal = Decimal(0)
+    pair_cap_usdc: Decimal = Decimal(0)
+    clip_cap_usdc: Decimal = Decimal(0)
+    reasons: Tuple[str, ...] = ()
+    grant: Optional[gate.Grant] = None
+
+    def to_json(self) -> Dict[str, Any]:
+        return {"mode": self.mode, "sends": self.sends, "reduce_only": self.reduce_only, "cap_usdc": str(self.cap_usdc),
+                "pair_cap_usdc": str(self.pair_cap_usdc), "clip_cap_usdc": str(self.clip_cap_usdc), "reasons": list(self.reasons),
+                "stage": None if self.grant is None else self.grant.stage}
+
+
+GrantFn = Callable[[Mapping[str, str], Path, int, bool], gate.Grant]
+
+
+def resolve_posture(mode: str, env: Mapping[str, str], state_dir: Path, wall_ms: int,
+                    grant_fn: Optional[GrantFn] = None) -> Posture:
+    """The posture a run starts in. Live modes ask gate.production_grant (GateRefused propagates: the start is refused) and come back
+    reduce-only whenever the grant is, or (FULL) whenever production_open() or the env opt-in does not hold."""
+    if mode not in MODES:
+        raise gate.GateRefused(f"unknown mode {mode!r}; one of {', '.join(MODES)}")
+    if mode == PAPER_SHADOW:
+        return Posture(PAPER_SHADOW, sends=False, reduce_only=False, reasons=("paper shadow: decisions are journaled, nothing is sent",))
+    fn = grant_fn or gate.production_grant
+    grant = fn(env, Path(state_dir), int(wall_ms), True)
+    if not isinstance(grant, gate.Grant) or grant.env != gate.PRODUCTION:
+        raise gate.GateRefused("STRICT_MAINNET_ONLY: a live mode needs a production grant")
+    why: List[str] = []
+    if grant.reduce_only:
+        why.append(grant.why or "the grant is reduce-only")
+    if mode == LIVE_MAINNET_FULL:
+        if not gate.production_open():
+            why.append("gate.production_open() is False")
+        if not gate.opted_in(env):
+            why.append(f"{gate.OPT_IN_ENV} is not set to the opt-in phrase")
+    if grant.cap_usdc <= 0 or grant.pair_cap_usdc <= 0:
+        why.append("the ARMED caps are zero")
+    if why:
+        return Posture(mode, sends=True, reduce_only=True, reasons=tuple(why) + ("reductions, unwinds and FLATTEN only",), grant=grant)
+    if mode == LIVE_MAINNET_CANARY:
+        cap = min(grant.cap_usdc, CANARY_CAP_USDC, gate.PRODUCTION_HARD_CAP_USDC)
+        pair = min(grant.pair_cap_usdc, cap)
+        clip = min(pair, CANARY_CLIP_CEILING_USDC)
+        return Posture(mode, True, False, cap, pair, clip, (f"canary: book <= {cap} USDC, clip <= {clip} USDC",), grant)
+    cap = min(grant.cap_usdc, gate.PRODUCTION_HARD_CAP_USDC)
+    pair = min(grant.pair_cap_usdc, cap)
+    return Posture(mode, True, False, cap, pair, pair, (f"full: book <= {cap} USDC (ARMED stage {grant.stage})",), grant)
+
+
+def config_for(cfg: E.Config, posture: Posture) -> E.Config:
+    """The engine config this posture runs: paper on the testnet-env checks; live on production's, with the caps clamped to the posture."""
+    if not posture.sends:
+        return replace(cfg, env=gate.TESTNET)
+    out = replace(cfg, env=gate.PRODUCTION)
+    if posture.reduce_only:
+        return out
+    total = min(out.total_cap_usdc, posture.cap_usdc)
+    pair = min(out.pair_cap_usdc, posture.pair_cap_usdc, total)
+    clip = min(out.clip_usdc, (posture.clip_cap_usdc / (1 + CLIP_SIZING_BAND)).quantize(Decimal("0.01"), rounding=ROUND_FLOOR), pair)
+    return replace(out, total_cap_usdc=total, pair_cap_usdc=pair, clip_usdc=clip, min_clip_usdc=min(out.min_clip_usdc, clip))
+
+
+# ------------------------------------------------------------------------------------------------ venue leg wrappers
+class _Forward:
+    """Forwards every read to the wrapped venue leg; attributes the executor sets (need_resync) land on the leg itself."""
+    _OWN = ("_inner", "_runner", "refused", "passed")
+
+    def __init__(self, inner, runner: Optional["CarryLiveRunner"] = None):
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_runner", runner)
+        object.__setattr__(self, "refused", 0)
+        object.__setattr__(self, "passed", 0)
+
+    def __getattr__(self, name: str):
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __setattr__(self, name: str, value) -> None:
+        if name in self._OWN:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._inner, name, value)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self._inner!r})"
+
+
+class ShadowLeg(_Forward):
+    """PAPER_SHADOW's leg: reads go to the venue, orders never do. send() and lookup() answer UNSENT; the WS order path cannot open."""
+
+    def send(self, it: E.Intent) -> E.Outcome:
+        self.refused += 1
+        return E.Outcome(E.UNSENT, reason="paper shadow: never sent", via="shadow")
+
+    def lookup(self, it: E.Intent) -> E.Outcome:
+        return E.Outcome(E.UNSENT, reason="paper shadow: never sent", via="shadow")
+
+    def warm(self) -> bool:
+        return False
+
+    def enable_ws_orders(self, *a, **kw):
+        raise gate.GateRefused("paper shadow: the Binance WS order path is never opened")
+
+
+class CapGuardLeg(_Forward):
+    """A live leg behind the posture's clip cap: an opening lead above clip_cap_usdc, or any opening lead under a reduce-only posture,
+    is refused here (UNSENT, nothing leaves the process). Hedges, unwinds, repairs and closes always pass: they bound risk."""
+
+    def send(self, it: E.Intent) -> E.Outcome:
+        why = self._runner.clip_guard(it) if self._runner is not None else "no runner"
+        if why:
+            self.refused += 1
+            return E.Outcome(E.UNSENT, reason=f"cap guard: {why}", via="cap_guard")
+        self.passed += 1
+        return self._inner.send(it)
+
+
+# ------------------------------------------------------------------------------------------------ boot reconciliation (pure)
+@dataclass(frozen=True)
+class BootReconcile:
+    ok: bool
+    read_ok: bool
+    findings: Tuple[str, ...] = ()
+    pending: Tuple[str, ...] = ()
+    wall_ms: int = 0
+
+    def to_json(self) -> Dict[str, Any]:
+        return {"ok": self.ok, "read_ok": self.read_ok, "findings": list(self.findings), "pending": list(self.pending),
+                "wall_ms": self.wall_ms}
+
+
+def reconcile_drift(pairs: Mapping[str, E.Pair], baseline: Mapping[str, Mapping[str, Decimal]], bn_total: Mapping[str, Decimal],
+                    hl_pos: Mapping[str, Decimal], specs: Mapping[str, X.CoinSpec],
+                    steps: Optional[Mapping[Tuple[str, str], Decimal]] = None) -> Tuple[List[str], List[str]]:
+    """(findings, pending coins): every coin whose venue holding differs from the journal's baseline + pair by more than the venue's lot
+    step. Coins with an unanswered intent are not judged (their lookup comes first). Pure: no clock, no I/O."""
+    steps = steps or {}
+    found: List[str] = []
+    pending: List[str] = []
+    for c in sorted(set(specs) | set(pairs)):
+        p = pairs.get(c) or E.Pair(c)
+        if p.pending:
+            pending.append(c)
+            continue
+        s = specs.get(c) or X.CoinSpec(c, f"{c}USDT", c)
+        tol_bn = steps.get((E.BN, c), BOOT_DEFAULT_STEP)
+        tol_hl = steps.get((E.HL, c), BOOT_DEFAULT_STEP)
+        exp_bn = E.D((baseline.get("bn") or {}).get(s.bn_base, Decimal(0))) + p.spot
+        got_bn = E.D(bn_total.get(s.bn_base, Decimal(0)))
+        if abs(got_bn - exp_bn) > tol_bn:
+            found.append(f"{c}: Binance holds {cfb.S(got_bn)} {s.bn_base}, the journal expects {cfb.S(exp_bn)}")
+        exp_hl = E.D((baseline.get("hl") or {}).get(c, Decimal(0))) + p.perp
+        got_hl = E.D(hl_pos.get(c, Decimal(0)))
+        if abs(got_hl - exp_hl) >= tol_hl:
+            found.append(f"{c}: Hyperliquid holds {cfb.S(got_hl)}, the journal expects {cfb.S(exp_hl)}")
+    return found, pending
+
+
+# ------------------------------------------------------------------------------------------------ telemetry helpers (pure)
+def secret_values(env: Mapping[str, str]) -> List[str]:
+    """Every value of a gate.ENV_KEYS variable (keys, secrets, key files, account addresses) present in env: what must never be written."""
+    out = set()
+    for names in gate.ENV_KEYS.values():
+        for n in names.values():
+            v = str(env.get(n, "") or "").strip()
+            if len(v) >= _MIN_SECRET_LEN:
+                out.add(v)
+    return sorted(out, key=len, reverse=True)
+
+
+def scrub(text: str, secrets: Sequence[str]) -> Tuple[str, int]:
+    n = 0
+    for s in secrets:
+        if s in text:
+            n += text.count(s)
+            text = text.replace(s, REDACTED)
+    return text, n
+
+
+def utc_iso(wall_ms: int) -> str:
+    return _dt.datetime.fromtimestamp(int(wall_ms) / 1000, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def coin_telemetry(p: E.Pair, cv: Optional[E.CoinView], fx: Optional[Decimal], md: Optional[E.MarginDefense], cfg: E.Config,
+                   desired: Optional[Decimal]) -> Dict[str, Any]:
+    """One coin's line: basis, funding yield (a short receives a positive rate; annualised x 8760 h), margin colour, leg balance."""
+    basis = None
+    if cv is not None and cv.bn is not None and cv.hl is not None and fx:
+        try:
+            basis = E.basis_bp(cv, fx).quantize(Decimal("0.01"))
+        except (ArithmeticError, IndexError):
+            basis = None
+    rate = cv.hl_funding_h if cv is not None else None
+    ok_rate = rate is not None and rate.is_finite()
+    px = E.px_usdc(cv, fx) if cv is not None else None
+    hl_mid = cv.hl.mid if cv is not None and cv.hl is not None else None
+    spot_usdc = (p.spot * px).quantize(Decimal("0.01")) if px is not None else None
+    perp_usdc = (-p.perp * hl_mid).quantize(Decimal("0.01")) if hl_mid is not None else None
+    return {"basis_bp": basis,
+            "funding": {"rate_h": rate if ok_rate else None,
+                        "short_yield_ann_pct": (rate * 8760 * 100).quantize(Decimal("0.01")) if ok_rate else None,
+                        "stop": E.funding_stop(cv, cfg)},
+            "margin_health": {"color": md.state if md is not None else E.DEFENSE_GREEN,
+                              "d_sigma": md.d_sigma.quantize(Decimal("0.01")) if md is not None and md.d_sigma is not None else None,
+                              "reason": md.reason if md is not None else ""},
+            "legs": {"spot": p.spot, "perp": p.perp, "imbalance": E.imbalance(p), "spot_usdc": spot_usdc, "perp_usdc": perp_usdc,
+                     "balance_gap_bp": ((spot_usdc / perp_usdc - 1) * E.BP).quantize(Decimal("0.1")) if spot_usdc and perp_usdc else None,
+                     "hedged": E.is_hedged(p, cv, fx, cfg)},
+            "status": E.status_of(p, desired, cv, fx, cfg), "desired": desired, "broken": p.broken,
+            "pending": sorted(p.pending), "orders": p.orders}
+
+
+def write_status(path: Path, doc: Mapping[str, Any], env: Mapping[str, str]) -> Dict[str, Any]:
+    """Atomic (fsutil.write_durable: temp, fsync, rename), secret-free (R5). Returns the document as written."""
+    text = E.dumps(doc)
+    text, n = scrub(text, secret_values(env))
+    out = json.loads(text)
+    out["secrets_redacted"] = n
+    fsutil.write_durable(Path(path), out, indent=1, backup=False)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ the executor, with the runner's flags
+class _RunnerExecutor(X.PairExecutor):
+    runner: Optional["CarryLiveRunner"] = None
+
+    def flags(self, rep: Optional[Dict[str, Any]] = None) -> E.Flags:
+        fl = super().flags(rep)
+        r = self.runner
+        if r is None:
+            return fl
+        return E.Flags(halt=fl.halt or r.global_halt(), flatten=fl.flatten,
+                       reduce_only=fl.reduce_only or r.posture.reduce_only or not r.boot.ok)
+
+
+# ------------------------------------------------------------------------------------------------ the runner
+class CarryLiveRunner:
+    def __init__(self, mode: str, state_dir: Path, *, bn, hl, targets_fn: Callable[[int], Optional[Dict[str, Decimal]]],
+                 wall_ms: Callable[[], int], mono_ms: Callable[[], int], sleep: Callable[[float], None],
+                 cfg: Optional[E.Config] = None, rc: Optional[X.RunConfig] = None, env: Optional[Mapping[str, str]] = None,
+                 status_path: Optional[Path] = None, global_halt_paths: Optional[Sequence[Path]] = None,
+                 books: Optional[W.BookCache] = None, grant_fn: Optional[GrantFn] = None, log: Callable[[str], None] = print):
+        self.mode = mode
+        self.dir = Path(state_dir)
+        self.env: Mapping[str, str] = dict(os.environ if env is None else env)
+        self.wall_ms, self.mono_ms, self.sleep, self.log = wall_ms, mono_ms, sleep, log
+        self.status_path = Path(status_path) if status_path is not None else self.dir / STATUS_NAME
+        self.global_halt_paths = tuple(Path(p) for p in (global_halt_paths if global_halt_paths is not None
+                                                          else (DEFAULT_GLOBAL_HALT, self.dir / GLOBAL_HALT)))
+        self.posture = resolve_posture(mode, self.env, self.dir, wall_ms(), grant_fn)
+        rc = rc or X.RunConfig()
+        if not self.posture.sends:
+            rc = replace(rc, ws_orders=False)
+        self.cfg = config_for(cfg or E.Config(), self.posture)
+        wrap = ShadowLeg if not self.posture.sends else CapGuardLeg
+        self.bn, self.hl = wrap(bn, self), wrap(hl, self)
+        self._targets_fn = targets_fn
+        self._last_targets: Optional[Dict[str, Decimal]] = None
+        self.boot = BootReconcile(ok=False, read_ok=False, findings=("boot reconciliation not run yet",))
+        self.passes = 0
+        self.last_rep: Dict[str, Any] = {}
+        self.ex = _RunnerExecutor(self.dir, self.cfg, rc, self.bn, self.hl, self._targets, wall_ms, mono_ms, sleep,
+                                  grant=self.posture.grant, log=log, books=books)
+        self.ex.runner = self
+        self.started = False
+
+    # -- inputs
+    def _targets(self, wall_ms: int) -> Optional[Dict[str, Decimal]]:
+        t = self._targets_fn(wall_ms)
+        self._last_targets = None if t is None else {c: E.D(v) for c, v in t.items()}
+        return None if t is None else dict(self._last_targets)
+
+    def global_halt(self) -> bool:
+        return any(p.exists() for p in self.global_halt_paths)
+
+    def clip_guard(self, it: E.Intent) -> str:
+        """Why this order may not leave (R4), or "". Only an opening lead is judged; everything that bounds risk passes."""
+        if it.kind != E.OPEN or it.role != E.LEAD:
+            return ""
+        if self.posture.reduce_only or (self.ex.grant is not None and self.ex.grant.reduce_only):
+            return "opening lead under a reduce-only posture"
+        if not self.boot.ok:
+            return "opening lead before a clean boot reconciliation"
+        fx = self.ex.mk.fx if self.ex.mk is not None and self.ex.mk.fx else Decimal(1)
+        value = it.qty * it.ref_px / (fx if it.venue == E.BN else Decimal(1))
+        if value > self.posture.clip_cap_usdc:
+            return f"opening clip {value.quantize(Decimal('0.01'))} USDC above the {self.posture.clip_cap_usdc} USDC clip cap"
+        return ""
+
+    # -- lifecycle
+    def start(self) -> None:
+        if self.started:
+            return
+        self.ex.start()
+        self.started = True
+        self.reconcile_on_boot()
+
+    def stop(self) -> None:
+        if self.started:
+            self.ex.stop()
+            self.started = False
+
+    def _steps(self) -> Dict[Tuple[str, str], Decimal]:
+        out: Dict[Tuple[str, str], Decimal] = {}
+        for c, s in self.ex.specs.items():
+            for venue, leg, sym in ((E.BN, self.bn, s.bn_symbol), (E.HL, self.hl, c)):
+                try:
+                    out[(venue, c)] = leg.rules(c, sym).step
+                except Exception:                          # an unread step falls back to BOOT_DEFAULT_STEP (strict, fails toward drift)
+                    continue
+        return out
+
+    def reconcile_on_boot(self) -> BootReconcile:
+        """The journal's book against both venues (module docstring, boot). Drift writes a durable HALT; no read, or a pending intent,
+        keeps the run reduce-only until a later pass reconciles cleanly."""
+        wall = self.wall_ms()
+        try:
+            _, total = self.bn.balances()
+            pos = self.hl.positions()
+        except Exception as e:                             # unread venue: no openings, nothing guessed
+            self.boot = BootReconcile(False, False, (f"venue read failed: {type(e).__name__}",), (), wall)
+            self.log(f"[carry-live] boot reconcile: venue unread ({type(e).__name__}); reduce-only until it reads")
+            return self.boot
+        found, pending = reconcile_drift(self.ex.pairs, self.ex.baseline, total, pos, self.ex.specs, self._steps())
+        if found and tuple(found) != self.boot.findings:      # journaled once per distinct drift, not on every retry
+            self.ex._journal({"k": "event", "event": "BOOT_RECONCILE_DRIFT", "findings": found, "wall": wall})
+        if found:
+            halt = self.dir / X.HALT
+            if not halt.exists():
+                fsutil.write_durable(halt, {"by": "carry_live_runner", "why": "boot reconciliation drift", "findings": found,
+                                            "wall_ms": wall}, backup=False)
+            self.log("[carry-live] BOOT DRIFT -> HALT: " + "; ".join(found[:3]))
+        self.boot = BootReconcile(not found and not pending, True, tuple(found), tuple(pending), wall)
+        return self.boot
+
+    # -- one pass
+    def run_pass(self) -> Dict[str, Any]:
+        if not self.started:
+            self.start()
+        elif not self.boot.ok:
+            self.reconcile_on_boot()
+        rep = self.ex.run_pass(send=self.posture.sends)
+        self.passes += 1
+        would = None
+        if not self.posture.sends:
+            would = self._shadow_record(rep)
+        rep["would_send"] = would
+        self.last_rep = rep
+        try:
+            rep["status"] = self.write_status(rep)
+        except OSError as e:                               # the status file is a view: the pass stands
+            self.log(f"[carry-live] status write failed: {type(e).__name__}")
+        return rep
+
+    def _shadow_record(self, rep: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The order PAPER_SHADOW would have sent this pass (engine.decide on the pass's own market view), journaled, never sent."""
+        mk = self.ex.mk
+        if mk is None:
+            return None
+        fl = self.ex.flags()
+        d = E.decide(self.ex.pairs, mk, fl, self.cfg, self._last_targets, self.wall_ms())
+        if d.kind != E.SEND or d.intent is None:
+            return None
+        rec = {"k": "shadow", "wall": self.wall_ms(), "mode": self.mode, "coin": d.coin, "reason": d.reason[:200],
+               **d.intent.to_json()}
+        X.Journal(self.dir / SHADOW_JOURNAL).append(rec)
+        return json.loads(E.dumps(rec))
+
+    def run(self, passes: Optional[int] = None) -> None:
+        n = 0
+        try:
+            while passes is None or n < passes:
+                try:
+                    self.run_pass()
+                except (OSError, gate.GateRefused):
+                    raise
+                except Exception as e:                     # one pass's fault; the next starts from the journal's book
+                    self.log(f"[carry-live] pass failed: {type(e).__name__}: {str(e)[:200]}")
+                n += 1
+                if passes is None or n < passes:
+                    self.sleep(self.ex.rc.pass_interval_s)
+        finally:
+            self.stop()
+
+    # -- telemetry
+    def status_doc(self, rep: Mapping[str, Any]) -> Dict[str, Any]:
+        mk = self.ex.mk
+        fl = self.ex.flags()
+        targets = self._last_targets
+        coins = sorted(set(self.ex.pairs) | set(targets or {}))
+        per: Dict[str, Any] = {}
+        worst = None
+        if mk is not None:
+            want = E.desired_qty(coins, self.ex.pairs, mk, fl, self.cfg, targets)
+            worst, per_def = E.book_margin_defense(self.ex.pairs, mk, self.cfg)
+            for c in coins:
+                per[c] = coin_telemetry(self.ex.pairs.get(c) or E.Pair(c), mk.coins.get(c), mk.fx, per_def.get(c), self.cfg, want.get(c))
+        cache = None
+        if self.ex.books is not None and mk is not None:
+            cache = {"stats": self.ex.books.stats(), "coins": {}}
+            for c in coins:
+                s = self.ex.specs.get(c) or X.CoinSpec(c, f"{c}USDT", c)
+                cache["coins"][c] = {E.BN: self.ex.books.lookup(E.BN, s.bn_symbol, self.mono_ms(), self.cfg.max_book_age_ms) is not None,
+                                     E.HL: self.ex.books.lookup(E.HL, c, self.mono_ms(), self.cfg.max_book_age_ms) is not None}
+        wall = self.wall_ms()
+        return {"schema": "apex.carry_live_status.v1", "runner": "apex.carry_exec.live_runner", "mode": self.mode,
+                "live_order_capable": LIVE_ORDER_CAPABLE, "strict_mainnet_only": STRICT_MAINNET_ONLY, "execution_mode": EXECUTION_MODE,
+                "posture": self.posture.to_json(), "env": self.cfg.env,
+                "effective": {"reduce_only": fl.reduce_only, "halt": fl.halt, "flatten": fl.flatten, "global_halt": self.global_halt(),
+                              "sends": self.posture.sends},
+                "heartbeat": {"wall_ms": wall, "utc": utc_iso(wall), "passes": self.passes},
+                "boot_reconcile": self.boot.to_json(),
+                "production_gate": gate.production_readiness(),
+                "caps": {"total_cap_usdc": self.cfg.total_cap_usdc, "pair_cap_usdc": self.cfg.pair_cap_usdc,
+                         "clip_usdc": self.cfg.clip_usdc, "canary_cap_usdc": CANARY_CAP_USDC, "hard_cap_usdc": gate.PRODUCTION_HARD_CAP_USDC},
+                "margin_defense": None if worst is None else {"color": worst.state, "coin": worst.coin, "reason": worst.reason},
+                "fx": None if mk is None else mk.fx, "venue_ok": None if mk is None else dict(mk.venue_ok),
+                "blockers": [] if mk is None else list(mk.blockers),
+                "portfolio_leverage": None if mk is None else E.portfolio_leverage(self.ex.pairs, mk),
+                "venue_utilization": None if mk is None else E.venue_utilization(self.ex.pairs, mk),
+                "coins": per, "book_cache": cache,
+                "targets": None if targets is None else {c: v for c, v in sorted(targets.items())},
+                "invariants": list(rep.get("invariants", ())), "last_decisions": list(rep.get("decisions", ()))[-5:],
+                "orders_this_pass": len(rep.get("orders", ())), "would_send": rep.get("would_send"),
+                "legs": {"bn_refused": self.bn.refused, "hl_refused": self.hl.refused, "bn_passed": self.bn.passed,
+                         "hl_passed": self.hl.passed}}
+
+    def write_status(self, rep: Mapping[str, Any]) -> Dict[str, Any]:
+        return write_status(self.status_path, self.status_doc(rep), self.env)
+
+
+# ------------------------------------------------------------------------------------------------ offline status (zero network)
+def offline_status(mode: str, state_dir: Path, status_path: Path, env: Mapping[str, str], wall_ms: int,
+                   global_halt_paths: Sequence[Path] = (), grant_fn: Optional[GrantFn] = None) -> Dict[str, Any]:
+    """A run without --network: the posture (a live mode asks the gate, which refuses in this build), the kill switches and the journal's
+    book, written as the status file. No venue is read and no socket is opened."""
+    d = Path(state_dir)
+    refused = None
+    try:
+        posture = resolve_posture(mode, env, d, wall_ms, grant_fn).to_json()
+    except gate.GateRefused as e:
+        posture, refused = {"mode": mode, "sends": False, "reduce_only": True}, str(e)
+    pairs, baseline, cloids = X.replay(X.Journal(d / X.JOURNAL).read(), E.Config())
+    doc = {"schema": "apex.carry_live_status.v1", "runner": "apex.carry_exec.live_runner", "mode": mode, "offline": True,
+           "live_order_capable": LIVE_ORDER_CAPABLE, "strict_mainnet_only": STRICT_MAINNET_ONLY, "execution_mode": EXECUTION_MODE,
+           "posture": posture, "refused": refused, "heartbeat": {"wall_ms": wall_ms, "utc": utc_iso(wall_ms), "passes": 0},
+           "venues": "not read: network not opted in (--network)",
+           "effective": {"halt": (d / X.HALT).exists(), "flatten": (d / X.FLATTEN).exists(),
+                         "global_halt": any(Path(p).exists() for p in global_halt_paths)},
+           "boot_reconcile": {"ok": False, "read_ok": False, "findings": ["not run: no venue reads"]},
+           "production_gate": gate.production_readiness(),
+           "journal": {"pairs": {c: {"spot": p.spot, "perp": p.perp, "pending": sorted(p.pending), "broken": p.broken}
+                                 for c, p in sorted(pairs.items())}, "client_ids": len(cloids)}}
+    return write_status(status_path, doc, env)
+
+
+# ------------------------------------------------------------------------------------------------ CLI
+def _targets_arg(items: Optional[Sequence[str]]) -> Dict[str, Decimal]:
+    out: Dict[str, Decimal] = {}
+    for t in items or ():
+        coin, _, usdc = t.partition("=")
+        if not coin.strip() or not usdc.strip():
+            raise SystemExit(f"--target wants COIN=USDC, got {t!r}")
+        out[coin.strip().upper()] = E.D(usdc.strip())
+    return out
+
+
+def _network_runner(mode: str, a: argparse.Namespace, state: Path, status: Path, env: Mapping[str, str],
+                    halts: Sequence[Path]) -> CarryLiveRunner:
+    """--network: the venue clients. PAPER_SHADOW reads the testnets through the gate (testnet keys by name); a live mode asks the
+    production gate first, which refuses in this build before any client is built."""
+    wall = lambda: int(time.time() * 1000)
+    if mode != PAPER_SHADOW:
+        resolve_posture(mode, env, state, wall())
+        raise gate.GateRefused("unreachable in this build: production_grant refuses before the production clients are built")
+    gate.testnet_check(env)
+    from . import binance_spot as B
+    from . import hl_perp as H
+    names = gate.ENV_KEYS[gate.TESTNET]
+    if str(env.get(names["bn_ed25519"], "")).strip():
+        signer = B.Ed25519Signer.from_file(str(env[names["bn_ed25519"]]).strip())
+    else:
+        signer = B.HmacSigner(str(env[names["bn_secret"]]).strip())
+    bn = B.BinanceSpot(gate.BN_TESTNET_REST, str(env[names["bn_key"]]).strip(), signer)
+    hl = H.HlPerp.testnet(str(env[names["hl_address"]]).strip(), str(env[names["hl_key"]]).strip(), meter=H.shared_meter("testnet"))
+    cfg, rc = X.load_config(state / X.CONFIG, gate.TESTNET)
+    tg = _targets_arg(a.target)
+    if tg:
+        rc = replace(rc, coins=tuple(sorted(set(rc.coins) | set(tg))))
+    tfn = X.fixed_targets(tg) if tg else (lambda w: X.carry_targets(X.CARRY_STATE, w, rc))
+    return CarryLiveRunner(mode, state, bn=bn, hl=hl, targets_fn=tfn, wall_ms=wall, mono_ms=lambda: int(time.monotonic() * 1000),
+                           sleep=time.sleep, cfg=cfg, rc=rc, env=env, status_path=status, global_halt_paths=halts)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Stage 2 live cross-venue carry runner (disarmed by default; paper shadow unless armed)")
+    ap.add_argument("--mode", choices=sorted(CLI_MODES), default="paper")
+    ap.add_argument("--once", action="store_true", help="one pass, then exit")
+    ap.add_argument("--passes", type=int, help="this many passes, then exit (default: until stopped)")
+    ap.add_argument("--state-dir", help="state folder (journal, HALT, FLATTEN, ARMED); default state/carry_live/<paper|production>")
+    ap.add_argument("--status-path", help=f"status file; default {DEFAULT_STATUS_PATH}, or <state-dir>/{STATUS_NAME} with --state-dir")
+    ap.add_argument("--json", action="store_true", help="print the status document")
+    ap.add_argument("--network", action="store_true", help="explicit opt-in to venue reads; without it nothing opens a socket")
+    ap.add_argument("--target", action="append", help="COIN=USDC (paper only); default the carry book's CC_BX selection")
+    a = ap.parse_args(argv)
+    mode = CLI_MODES[a.mode]
+    state = Path(a.state_dir) if a.state_dir else DEFAULT_STATE_DIRS[mode]
+    status = Path(a.status_path) if a.status_path else (state / STATUS_NAME if a.state_dir else DEFAULT_STATUS_PATH)
+    halts = (DEFAULT_GLOBAL_HALT, state / GLOBAL_HALT)
+    env = dict(os.environ)
+    if not a.network:
+        doc = offline_status(mode, state, status, env, int(time.time() * 1000), halts)
+        if a.json:
+            print(json.dumps(doc, indent=1, sort_keys=True))
+        else:
+            print(f"[carry-live] {mode}: offline status written to {status}" + (f" (refused: {doc['refused']})" if doc.get("refused") else ""))
+        return 2 if doc.get("refused") else 0
+    try:
+        runner = _network_runner(mode, a, state, status, env, halts)
+    except gate.GateRefused as e:
+        print(f"[carry-live] REFUSED: {e}")
+        return 2
+    try:
+        if a.once:
+            runner.run_pass()
+        else:
+            runner.run(passes=a.passes)
+            return 0
+        if a.json:
+            print(json.dumps(runner.last_rep.get("status") or {}, indent=1, sort_keys=True))
+    except gate.GateRefused as e:
+        print(f"[carry-live] REFUSED: {e}")
+        return 2
+    except KeyboardInterrupt:
+        print("[carry-live] stopped by the operator")
+    finally:
+        runner.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

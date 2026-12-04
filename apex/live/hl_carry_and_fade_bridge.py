@@ -1,0 +1,669 @@
+"""Hyperliquid same-day carry + weekend fade execution bridge: target files in, exact-Decimal perp orders out, disarmed by default.
+
+Two sources, one order path:
+  carry_sameday  state/fund/hl_shadow/hl_core_sameday_targets.json (apex/fund/hl_sameday_writer.py, schema
+                 apex.hl_core_sameday_targets.v1): binance_sleeve_perps {coin: signed fraction of capital} plus hype_sleeve.perp_HYPE,
+                 whose short is never larger than the HYPE spot actually held (hl_core_exec.perp_targets' rule; spot_held_frac).
+  fade_forward   state/paper/fade_forward_signal.json or an injected dict (schema apex.fade_forward_signal.v1):
+                 {"schema", "as_of_utc", "expires_utc"?, "positions": {"xyz:TSLA": signed fraction of capital}, "content_sha256"?}.
+                 The weekend fade trades HIP-3 builder markets only (dex:COIN on an allowed dex).
+Each becomes per-symbol target quantities (weight x the strategy's capital / mid, floored toward zero to the symbol's step), then legs
+against the strategy's own current position, then intents through center_book_netting_seam.net_pod_intents (OFF unless
+APEX_CENTER_BOOK_NETTING_ENABLED=1), then orders to HLUniversalRouter.execute, or, with no router, a dry-run plan that sends nothing.
+
+Not wired anywhere: no live entry point imports this module, so LIVE_ORDER_CAPABLE is False and that is literally true. The router it
+calls is itself disarmed (APEX_HL_UNIVERSAL_LIVE_ARMED, the proof gate, an exchange stop on every opening) and its default transport
+answers DRY_RUN. STRICT_MAINNET_ONLY: the router is the Hyperliquid mainnet rail; there is no testnet fallback here.
+
+State of a target source (TargetSnapshot.state)
+  FRESH    sealed (when a content_sha256 is present), finite, inside its TTL      -> openings and reductions
+  STALE    parseable but older than its TTL                                        -> reductions only (toward the stale target)
+  EXPIRED  a fade signal past its expires_utc (the weekend exit)                   -> flatten that strategy (target 0, reduce-only)
+  CORRUPT  torn, unsealed-but-claimed, NaN/Inf, future-dated, out of range, wrong schema -> hold: no leg, except an explicit FLATTEN
+  MISSING  no file                                                                 -> hold, except an explicit FLATTEN
+Invariants
+  B1 reduction first: every risk-reducing leg dispatches before any risk-adding one, and an opening is held back this cycle when any
+     reduction came back INVALID, BLOCKED, REJECTED or UNKNOWN.
+  B2 fail closed on openings: a non-FRESH source, HALT/GLOBAL_HALT, unread or non-finite equity, a missing, crossed or stale quote, or a
+     cap breach refuses openings; none of them ever blocks a reduction or a FLATTEN (AGENTS.md).
+  B3 caps: |target notional| <= per_coin_lev_cap x equity per (strategy, symbol); the whole plan's gross <= gross_lev_cap x equity
+     (targets scaled pro rata, floored to step: scaling only ever shrinks an opening).
+  B4 idempotency: a leg's cloid is sha256 over (strategy_id, target_ts_ms, coin, side, role): the same snapshot always yields the same
+     ids, and a crossing's reduce and open halves (same side) never share one. A dispatch ledger (fsync'd before the router call) refuses
+     a bridge cloid dispatched before; the router's own registry and venue lookup sit behind it.
+  B5 money is Decimal end to end; a binary float or NaN/Inf anywhere in a target fails that source closed.
+Failure modes: crash after the ledger line, before the router call: the cloid is in the ledger, so a restart never re-dispatches it
+(the next snapshot carries new ids). Router error: its UNKNOWN result holds the cycle's openings (B1).
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import json
+import re
+from dataclasses import asdict, dataclass, field, replace
+from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal, InvalidOperation, localcontext
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+from . import center_book_netting_seam as NS
+from . import hl_universal_router as R
+from . import inflight
+
+LIVE_ORDER_CAPABLE = False
+STRICT_MAINNET_ONLY = True
+EXECUTION_MODE = "DRY_RUN_PLAN_DISARMED"
+
+CARRY_STRATEGY_ID, FADE_STRATEGY_ID = "carry_sameday", "fade_forward"
+CARRY_SCHEMA, FADE_SCHEMA = "apex.hl_core_sameday_targets.v1", "apex.fade_forward_signal.v1"
+DEFAULT_CARRY_TARGETS = Path("state/fund/hl_shadow/hl_core_sameday_targets.json")
+DEFAULT_FADE_SIGNAL = Path("state/paper/fade_forward_signal.json")
+DEFAULT_LEDGER = Path("state/paper/hl_carry_fade_bridge/dispatched.jsonl")
+HEDGE_COIN = "HYPE"
+
+FRESH, STALE, EXPIRED, CORRUPT, MISSING = "FRESH", "STALE", "EXPIRED", "CORRUPT", "MISSING"
+REDUCE_ROLE, OPEN_ROLE = "reduce", "open"
+PLANNED_DRY_RUN, DUPLICATE_BRIDGE, HELD = "PLANNED_DRY_RUN", "DUPLICATE_SUPPRESSED_BRIDGE", "HELD_REDUCTION_INCOMPLETE"
+_REDUCTION_FAILED = frozenset({R.INVALID, R.BLOCKED, R.REJECTED, R.UNKNOWN})
+
+CARRY_MAX_AGE_MS = 26 * 3_600_000           # a daily same-day writer plus two hours of slack
+FADE_MAX_AGE_MS = 12 * 3_600_000            # Sunday 20:00 in, Monday 04:00 out: an 8 h hold plus slack
+MAX_FUTURE_SKEW_MS = 120_000
+MAX_QUOTE_AGE_MS = R.MAX_QUOTE_AGE_MS
+MAX_WEIGHT_ABS = Decimal("1")               # no single symbol above 1x its strategy's capital
+PER_COIN_LEV_CAP, GROSS_LEV_CAP = Decimal("0.25"), Decimal("2")
+MAX_PER_COIN_LEV, MAX_GROSS_LEV = Decimal("1"), Decimal("5")
+HL_MIN_NOTIONAL = Decimal("10")             # GROUND_TRUTH 1.1: $10 minimum order on Hyperliquid
+DEFAULT_STEP = Decimal("0.00001")
+OPEN_SLIP = Decimal("0.003")                # inside the router's 1 % PRICE_BAND
+STOP_DIST = Decimal("0.10")                 # inside the router's 50 % STOP_MAX_DIST
+PX_SIG = 8
+ALLOWED_FADE_DEXES = frozenset({"xyz"})
+_SYMBOL = re.compile(r"(?:[a-z][a-z0-9]{0,7}:)?[A-Za-z0-9]{1,24}")
+_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?$")
+
+
+class BridgeError(ValueError):
+    """A target source or an input that cannot be trusted. The message names the check."""
+
+
+# ------------------------------------------------------------------------------------------------ exact numbers
+def _reject_constant(name: str):
+    raise BridgeError(f"{name} is not a number")
+
+
+def fin(x: Any, name: str = "value") -> Decimal:
+    """A finite Decimal from a Decimal, int or numeric str. A float, bool, NaN or Inf raises BridgeError (B5)."""
+    if isinstance(x, (bool, float)) or not isinstance(x, (Decimal, int, str)):
+        raise BridgeError(f"{name}: a {type(x).__name__} is not accepted")
+    try:
+        d = Decimal(x.strip() if isinstance(x, str) else x)
+    except (InvalidOperation, ValueError):
+        raise BridgeError(f"{name}: {x!r} is not a number") from None
+    if not d.is_finite():
+        raise BridgeError(f"{name}: {x!r} is not finite")
+    return d
+
+
+def _sign(x: Decimal) -> int:
+    return (x > 0) - (x < 0)
+
+
+def floor_toward_zero(x: Decimal, step: Decimal) -> Decimal:
+    if not (isinstance(step, Decimal) and step.is_finite() and step > 0):
+        raise BridgeError(f"step {step!r} is not a positive Decimal")
+    with localcontext() as c:
+        c.prec = 60
+        return (x / step).to_integral_value(rounding=ROUND_DOWN) * step
+
+
+def _round_sig(x: Decimal, rounding: str) -> Decimal:
+    with localcontext() as c:
+        c.prec = 60
+        return x.quantize(Decimal(1).scaleb(x.adjusted() - PX_SIG + 1), rounding=rounding)
+
+
+def _iso_ms(raw: Any, name: str) -> int:
+    if not isinstance(raw, str) or not _ISO.fullmatch(raw.strip()):
+        raise BridgeError(f"{name} is not an ISO-8601 UTC timestamp")
+    s = raw.strip()
+    s = s[:-1] + "+00:00" if s[-1] in "Zz" else s
+    t = _dt.datetime.fromisoformat(s)
+    t = t.replace(tzinfo=_dt.timezone.utc) if t.tzinfo is None else t
+    return int(t.timestamp() * 1000)
+
+
+# ------------------------------------------------------------------------------------------------ deterministic ids (B4)
+def bridge_cloid(strategy_id: str, target_ts_ms: int, coin: str, side: str, role: str) -> str:
+    raw = json.dumps(["apex.hl_carry_fade_bridge.v1", str(strategy_id), int(target_ts_ms), str(coin), str(side), str(role)],
+                     separators=(",", ":"))
+    return "0x" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+# ------------------------------------------------------------------------------------------------ target sources
+@dataclass(frozen=True)
+class TargetSnapshot:
+    strategy_id: str
+    state: str
+    ts_ms: int = 0
+    weights: Mapping[str, Decimal] = field(default_factory=dict)
+    reason: str = ""
+    sealed: bool = False
+
+    def to_json(self) -> Dict[str, Any]:
+        return {"strategy_id": self.strategy_id, "state": self.state, "ts_ms": self.ts_ms, "reason": self.reason, "sealed": self.sealed,
+                "weights": {k: str(v) for k, v in sorted(self.weights.items())}}
+
+
+Source = Union[None, str, Path, bytes, Mapping[str, Any]]
+
+
+def _decode(src: Source) -> Tuple[Optional[Mapping[str, Any]], Optional[Mapping[str, Any]], str]:
+    """(exact document: floats as Decimal, plain document: for the seal, why missing). NaN/Inf constants raise BridgeError."""
+    if src is None:
+        return None, None, "no source"
+    if isinstance(src, Mapping):
+        exact = json.loads(json.dumps(src, default=_dec_json, allow_nan=False), parse_float=Decimal, parse_constant=_reject_constant)
+        plain = json.loads(json.dumps(src, default=_dec_json, allow_nan=False), parse_constant=_reject_constant)
+        return exact, plain, ""
+    if isinstance(src, (str, Path)):
+        p = Path(src)
+        if not p.exists():
+            return None, None, f"{p.name} does not exist"
+        raw = p.read_bytes()
+    else:
+        raw = bytes(src)
+    try:
+        text = raw.decode("utf-8")
+        exact = json.loads(text, parse_float=Decimal, parse_constant=_reject_constant)
+        plain = json.loads(text, parse_constant=_reject_constant)
+    except BridgeError:
+        raise
+    except (UnicodeDecodeError, ValueError) as e:
+        raise BridgeError(f"not valid JSON ({type(e).__name__})") from None
+    if not isinstance(exact, dict):
+        raise BridgeError("not a JSON object")
+    return exact, plain, ""
+
+
+def _dec_json(x: Any) -> Any:
+    if isinstance(x, Decimal):
+        if not x.is_finite():
+            raise BridgeError("a Decimal in the source is not finite")
+        return float(x)                              # the seal is over the writer's own float spelling; weights stay exact
+    raise TypeError(f"{type(x).__name__} is not JSON")
+
+
+def check_seal(plain: Mapping[str, Any]) -> bool:
+    """True when a content_sha256 is present and matches (hl_core_exec.targets_seal's rule), False when absent; BridgeError otherwise."""
+    if "content_sha256" not in plain:
+        return False
+    digest = plain.get("content_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise BridgeError("content_sha256 is not a sha256 hex digest")
+    body = {k: v for k, v in plain.items() if k != "content_sha256"}
+    if hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest() != digest:
+        raise BridgeError("content_sha256 does not match the targets")
+    return True
+
+
+def _weights(raw: Any, name: str) -> Dict[str, Decimal]:
+    if not isinstance(raw, Mapping) or not raw:
+        raise BridgeError(f"{name} is missing or empty")
+    out: Dict[str, Decimal] = {}
+    for sym, w in raw.items():
+        if not isinstance(sym, str) or not _SYMBOL.fullmatch(sym):
+            raise BridgeError(f"{name}: {sym!r} is not a Hyperliquid symbol")
+        d = fin(w, f"{name}.{sym}")
+        if abs(d) > MAX_WEIGHT_ABS:
+            raise BridgeError(f"{name}.{sym}: |{d}| above {MAX_WEIGHT_ABS}x capital")
+        out[sym] = d
+    return out
+
+
+def _age_state(ts_ms: int, now_ms: int, max_age_ms: int) -> Tuple[str, str]:
+    age = now_ms - ts_ms
+    if age < -MAX_FUTURE_SKEW_MS:
+        raise BridgeError(f"as_of is {-age} ms in the future")
+    if age > max_age_ms:
+        return STALE, f"{age // 1000} s old, past its {max_age_ms // 1000} s TTL: reductions only"
+    return FRESH, ""
+
+
+def load_carry_snapshot(src: Source, now_ms: int, max_age_ms: int = CARRY_MAX_AGE_MS,
+                        spot_held_frac: Decimal = Decimal(0)) -> TargetSnapshot:
+    """carry_sameday targets (module docstring). Never raises: a bad source comes back CORRUPT or MISSING with the reason."""
+    sid = CARRY_STRATEGY_ID
+    try:
+        exact, plain, why = _decode(src)
+        if exact is None:
+            return TargetSnapshot(sid, MISSING, reason=why)
+        if exact.get("schema") != CARRY_SCHEMA:
+            raise BridgeError(f"schema is {exact.get('schema')!r}, not {CARRY_SCHEMA}")
+        sealed = check_seal(plain)
+        ts = _iso_ms(exact.get("as_of_utc"), "as_of_utc")
+        w = _weights(exact.get("binance_sleeve_perps"), "binance_sleeve_perps")
+        hype = exact.get("hype_sleeve")
+        if not isinstance(hype, Mapping) or "perp_HYPE" not in hype:
+            raise BridgeError("hype_sleeve.perp_HYPE is missing")
+        perp_hype = fin(hype["perp_HYPE"], "hype_sleeve.perp_HYPE")
+        if perp_hype > 0:
+            raise BridgeError("hype_sleeve.perp_HYPE is a long: the hedge is a short")
+        held = fin(spot_held_frac, "spot_held_frac")
+        hedge = min(abs(perp_hype), max(held, Decimal(0)))            # never a short larger than the spot held
+        if hedge:
+            w[HEDGE_COIN] = w.get(HEDGE_COIN, Decimal(0)) - hedge
+        state, reason = _age_state(ts, now_ms, max_age_ms)
+        return TargetSnapshot(sid, state, ts, w, reason, sealed)
+    except (ValueError, TypeError, OSError) as e:        # BridgeError is a ValueError; NaN/Inf, torn, unreadable
+        return TargetSnapshot(sid, CORRUPT, reason=f"{type(e).__name__}: {str(e)[:160]}")
+
+
+def load_fade_snapshot(src: Source, now_ms: int, max_age_ms: int = FADE_MAX_AGE_MS,
+                       allowed_dexes: Iterable[str] = ALLOWED_FADE_DEXES) -> TargetSnapshot:
+    """fade_forward signal (module docstring). Past expires_utc: EXPIRED, every weight 0 (the weekend exit flattens)."""
+    sid = FADE_STRATEGY_ID
+    dexes = frozenset(allowed_dexes)
+    try:
+        exact, plain, why = _decode(src)
+        if exact is None:
+            return TargetSnapshot(sid, MISSING, reason=why)
+        if exact.get("schema") != FADE_SCHEMA:
+            raise BridgeError(f"schema is {exact.get('schema')!r}, not {FADE_SCHEMA}")
+        sealed = check_seal(plain)
+        ts = _iso_ms(exact.get("as_of_utc"), "as_of_utc")
+        w = _weights(exact.get("positions"), "positions")
+        for sym in w:
+            dex = sym.partition(":")[0] if ":" in sym else ""
+            if dex not in dexes:
+                raise BridgeError(f"positions.{sym}: the weekend fade trades {sorted(dexes)} builder markets only")
+        state, reason = _age_state(ts, now_ms, max_age_ms)
+        if exact.get("expires_utc") is not None:
+            exp = _iso_ms(exact["expires_utc"], "expires_utc")
+            if exp <= ts:
+                raise BridgeError("expires_utc is not after as_of_utc")
+            if now_ms >= exp:
+                return TargetSnapshot(sid, EXPIRED, ts, {k: Decimal(0) for k in w}, "past expires_utc: the weekend exit flattens", sealed)
+        return TargetSnapshot(sid, state, ts, w, reason, sealed)
+    except (ValueError, TypeError, OSError) as e:        # BridgeError is a ValueError; NaN/Inf, torn, unreadable
+        return TargetSnapshot(sid, CORRUPT, reason=f"{type(e).__name__}: {str(e)[:160]}")
+
+
+# ------------------------------------------------------------------------------------------------ inputs
+@dataclass(frozen=True)
+class Quote:
+    """A top of book stamped recv_ms on THIS machine's clock when it arrived (never the exchange's stamp)."""
+    bid: Decimal
+    ask: Decimal
+    recv_ms: int
+
+    @property
+    def mid(self) -> Decimal:
+        return (self.bid + self.ask) / 2
+
+
+@dataclass(frozen=True)
+class BridgeInputs:
+    positions: Mapping[str, Mapping[str, Decimal]]            # strategy_id -> symbol -> signed base qty (the strategy's own)
+    quotes: Mapping[str, Quote]
+    equity_usd: Optional[Decimal]
+    capital_usd: Mapping[str, Decimal]                        # strategy_id -> capital its weights are fractions of
+    steps: Mapping[str, Decimal] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class BridgeFlags:
+    halt: bool = False
+    flatten: bool = False
+    flatten_epoch_ms: int = 0                                 # names the flatten request: its legs' ids are fixed by it
+
+    @classmethod
+    def from_files(cls, halt_files: Sequence[Path] = (), flatten_files: Sequence[Path] = (), flatten_epoch_ms: int = 0) -> "BridgeFlags":
+        return cls(any(Path(p).exists() for p in halt_files), any(Path(p).exists() for p in flatten_files), int(flatten_epoch_ms))
+
+
+@dataclass(frozen=True)
+class BridgeConfig:
+    per_coin_lev_cap: Decimal = PER_COIN_LEV_CAP
+    gross_lev_cap: Decimal = GROSS_LEV_CAP
+    carry_max_age_ms: int = CARRY_MAX_AGE_MS
+    fade_max_age_ms: int = FADE_MAX_AGE_MS
+    max_quote_age_ms: int = MAX_QUOTE_AGE_MS
+    open_slip: Decimal = OPEN_SLIP
+    stop_dist: Decimal = STOP_DIST
+    order_leverage: Decimal = Decimal("1")
+    min_notional: Decimal = HL_MIN_NOTIONAL
+
+    def __post_init__(self) -> None:
+        for name, v, hi in (("per_coin_lev_cap", self.per_coin_lev_cap, MAX_PER_COIN_LEV), ("gross_lev_cap", self.gross_lev_cap, MAX_GROSS_LEV),
+                            ("open_slip", self.open_slip, R.PRICE_BAND), ("stop_dist", self.stop_dist, R.STOP_MAX_DIST),
+                            ("order_leverage", self.order_leverage, R.LEVERAGE_CEILING)):
+            if not (isinstance(v, Decimal) and v.is_finite() and Decimal(0) < v <= hi):
+                raise BridgeError(f"{name} {v!r} must be a Decimal above 0 and at most {hi}")
+        if any(type(a) is not int or a <= 0 for a in (self.carry_max_age_ms, self.fade_max_age_ms, self.max_quote_age_ms)):
+            raise BridgeError("ages must be positive integers (ms)")
+
+
+# ------------------------------------------------------------------------------------------------ the plan (pure)
+@dataclass(frozen=True)
+class Leg:
+    cloid: str
+    strategy_id: str
+    symbol: str
+    side: str                       # R.BUY | R.SELL
+    qty: Decimal
+    ref_px: Decimal                 # the mid it was sized at
+    reduce_only: bool
+    action: str                     # R.OPEN | R.REDUCE | R.FLATTEN
+    role: str
+    target_ts_ms: int
+    netted_from: Tuple[str, ...] = ()
+
+    def to_json(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d.update(qty=str(self.qty), ref_px=str(self.ref_px), netted_from=list(self.netted_from))
+        return d
+
+
+@dataclass(frozen=True)
+class BridgePlan:
+    legs: Tuple[Leg, ...]
+    refused: Tuple[str, ...]
+    snapshots: Mapping[str, TargetSnapshot]
+    netting: Mapping[str, Any] = field(default_factory=dict)
+
+    def to_json(self) -> Dict[str, Any]:
+        return {"legs": [l.to_json() for l in self.legs], "refused": list(self.refused),
+                "snapshots": {k: v.to_json() for k, v in sorted(self.snapshots.items())}, "netting": _plain(self.netting)}
+
+
+def _plain(x: Any) -> Any:
+    if isinstance(x, Decimal):
+        return str(x)
+    if isinstance(x, Mapping):
+        return {str(k): _plain(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_plain(v) for v in x]
+    return x
+
+
+def _quote_ok(q: Optional[Quote], now_ms: int, max_age_ms: int) -> Optional[str]:
+    if not isinstance(q, Quote):
+        return "no quote"
+    try:
+        bid, ask = fin(q.bid, "bid"), fin(q.ask, "ask")
+    except BridgeError as e:
+        return str(e)
+    if bid <= 0 or ask <= 0 or bid >= ask:
+        return "crossed or non-positive quote"
+    if type(q.recv_ms) is not int or now_ms - q.recv_ms > max_age_ms or q.recv_ms - now_ms > R.MAX_CLOCK_SKEW_MS:
+        return "stale quote"
+    return None
+
+
+def _quote_prices(q: Optional[Quote]) -> bool:
+    """A quote that can price a reduction (any age): two positive finite numbers, not crossed."""
+    try:
+        return isinstance(q, Quote) and 0 < fin(q.bid) < fin(q.ask)
+    except BridgeError:
+        return False
+
+
+def split_legs(cur: Decimal, tgt: Decimal) -> List[Tuple[str, str, Decimal]]:
+    """[(role, side, qty)]: the reducing part of cur -> tgt first, then the part that adds risk (past zero, or beyond cur)."""
+    out: List[Tuple[str, str, Decimal]] = []
+    if cur != 0 and (_sign(tgt) != _sign(cur) or abs(tgt) < abs(cur)):
+        red = abs(cur) if _sign(tgt) != _sign(cur) else abs(cur) - abs(tgt)
+        out.append((REDUCE_ROLE, R.SELL if cur > 0 else R.BUY, red))
+    base = cur if cur != 0 and _sign(tgt) == _sign(cur) else Decimal(0)
+    if tgt != 0 and abs(tgt) > abs(base):
+        out.append((OPEN_ROLE, R.BUY if tgt > base else R.SELL, abs(tgt - base)))
+    return out
+
+
+def _targets(snap: TargetSnapshot, inp: BridgeInputs, cfg: BridgeConfig, refused: List[str]) -> Dict[str, Decimal]:
+    """Per-symbol target qty for one strategy, floored toward zero, clamped to the per-coin cap (B3). Symbols without a usable mid hold."""
+    raw_cap = inp.capital_usd.get(snap.strategy_id)
+    out: Dict[str, Decimal] = {}
+    try:
+        cap = fin(raw_cap, f"capital[{snap.strategy_id}]") if raw_cap is not None else None
+    except BridgeError:
+        cap = None
+    eq = _equity(inp)
+    for sym, w in sorted(snap.weights.items()):
+        if w == 0:                                             # a zero target needs no capital and no price: it is flat
+            out[sym] = Decimal(0)
+            continue
+        if cap is None or cap <= 0:
+            refused.append(f"{snap.strategy_id} {sym}: capital unknown or not positive: hold")
+            continue
+        q = inp.quotes.get(sym)
+        if not _quote_prices(q):
+            refused.append(f"{snap.strategy_id} {sym}: no quote to size from: hold")
+            continue
+        mid = q.mid
+        step = inp.steps.get(sym, DEFAULT_STEP)
+        notional = w * cap
+        if eq is not None:
+            lim = cfg.per_coin_lev_cap * eq
+            if abs(notional) > lim:
+                refused.append(f"{snap.strategy_id} {sym}: target {abs(notional)} USD clamped to the per-coin cap {lim} USD")
+                notional = lim * _sign(notional)
+        out[sym] = floor_toward_zero(notional / mid, step)
+    return out
+
+
+def _equity(inp: BridgeInputs) -> Optional[Decimal]:
+    try:
+        eq = fin(inp.equity_usd, "equity_usd") if inp.equity_usd is not None else None
+    except BridgeError:
+        return None
+    return eq if eq is not None and eq > 0 else None
+
+
+def plan_legs(snapshots: Mapping[str, TargetSnapshot], inp: BridgeInputs, flags: BridgeFlags, now_ms: int,
+              cfg: BridgeConfig = BridgeConfig()) -> BridgePlan:
+    """Every leg this cycle would send, reduction first (B1), with every opening refused that B2/B3 refuse. Pure: no clock, no I/O."""
+    refused: List[str] = []
+    eq = _equity(inp)
+    if eq is None:
+        refused.append("equity unread or not finite-positive: openings refused")
+    if flags.halt:
+        refused.append("HALT: openings refused")
+    wanted: Dict[str, Dict[str, Decimal]] = {}
+    ts_of: Dict[str, int] = {}
+    for sid, snap in sorted(snapshots.items()):
+        held = {s: q for s, q in (inp.positions.get(sid) or {}).items()}
+        if flags.flatten:
+            wanted[sid] = {s: Decimal(0) for s in held}
+            ts_of[sid] = int(flags.flatten_epoch_ms)
+            continue
+        if snap.state in (CORRUPT, MISSING):
+            refused.append(f"{sid}: {snap.state} ({snap.reason}): hold")
+            continue
+        t = _targets(snap, inp, cfg, refused)
+        for s in held:                                         # a position its strategy no longer lists goes to 0
+            if s not in snap.weights:
+                t[s] = Decimal(0)
+        wanted[sid] = t
+        ts_of[sid] = snap.ts_ms
+    if eq is not None:                                         # B3, the gross cap: pro rata, floored, only ever shrinking
+        gross = sum((abs(q) * inp.quotes[s].mid for t in wanted.values() for s, q in t.items() if _quote_prices(inp.quotes.get(s))),
+                    Decimal(0))
+        lim = cfg.gross_lev_cap * eq
+        if gross > lim:
+            k = lim / gross
+            refused.append(f"gross target {gross.quantize(Decimal('0.01'))} USD above the {lim} USD cap: targets scaled by {k:.6f}")
+            for sid, t in wanted.items():
+                for s, q in t.items():
+                    t[s] = floor_toward_zero(q * k, inp.steps.get(s, DEFAULT_STEP))
+    legs: List[Leg] = []
+    for sid in sorted(wanted):
+        snap = snapshots[sid]
+        held = inp.positions.get(sid) or {}
+        for sym in sorted(set(wanted[sid]) | set(held)):
+            if sym not in wanted[sid]:
+                continue
+            try:
+                cur = fin(held.get(sym, Decimal(0)), f"position {sid} {sym}")
+            except BridgeError as e:
+                refused.append(f"{sid} {sym}: {e}: hold")
+                continue
+            tgt = wanted[sid][sym]
+            q = inp.quotes.get(sym)
+            for role, side, qty in split_legs(cur, tgt):
+                if qty <= 0:
+                    continue
+                if not _quote_prices(q):
+                    refused.append(f"{sid} {sym} {role}: no quote to price it")
+                    continue
+                notional = qty * q.mid
+                whole_close = role == REDUCE_ROLE and tgt == 0
+                if notional < cfg.min_notional and not whole_close:
+                    refused.append(f"{sid} {sym} {role}: {notional.quantize(Decimal('0.01'))} USD under the ${cfg.min_notional} minimum")
+                    continue
+                if role == OPEN_ROLE:
+                    why = []
+                    if flags.flatten or flags.halt:
+                        why.append("HALT/FLATTEN")
+                    if snap.state != FRESH:
+                        why.append(f"source {snap.state}")
+                    if eq is None:
+                        why.append("equity unread")
+                    qw = _quote_ok(q, now_ms, cfg.max_quote_age_ms)
+                    if qw:
+                        why.append(qw)
+                    if why:
+                        refused.append(f"{sid} {sym} open {side} {qty}: refused ({'; '.join(why)})")
+                        continue
+                action = R.FLATTEN if flags.flatten else (R.REDUCE if role == REDUCE_ROLE else R.OPEN)
+                legs.append(Leg(bridge_cloid(sid, ts_of[sid], sym, side, role), sid, sym, side, qty, q.mid, role == REDUCE_ROLE,
+                                action, role, ts_of[sid]))
+    legs.sort(key=lambda l: 0 if l.reduce_only else 1)          # B1: stable, reductions first
+    return BridgePlan(tuple(legs), tuple(refused), dict(snapshots))
+
+
+def net_plan(plan: BridgePlan, now_ms: int, enabled: bool) -> BridgePlan:
+    """The plan through the Center Book netting seam: opposing same-symbol OPENINGS of different pods cross inside the book; reductions
+    pass untouched and first. Off, or failed closed, the plan comes back exactly as given."""
+    intents = [{"cloid": l.cloid, "pod": l.strategy_id, "symbol": l.symbol, "side": 1 if l.side == R.BUY else -1, "qty": l.qty,
+                "ref_px": l.ref_px, "ts_ms": int(now_ms), "reduce_only": l.reduce_only, "is_risk_reduction": l.reduce_only,
+                "action": l.action} for l in plan.legs]
+    res = NS.net_pod_intents(intents, enabled=enabled, now_ms=int(now_ms))
+    by_cloid = {l.cloid: l for l in plan.legs}
+    out: List[Leg] = []
+    for i in res.intents_out:
+        if i["cloid"] in by_cloid:
+            out.append(by_cloid[i["cloid"]])
+            continue
+        src = tuple(i.get("netted_from") or ())
+        ts = min(by_cloid[c].target_ts_ms for c in src)
+        out.append(Leg(i["cloid"], NS.NETTED_POD, i["symbol"], R.BUY if i["side"] == 1 else R.SELL, i["qty"], i["ref_px"], False,
+                       R.OPEN, OPEN_ROLE, ts, src))
+    out.sort(key=lambda l: 0 if l.reduce_only else 1)
+    return replace(plan, legs=tuple(out), netting=res.record())
+
+
+# ------------------------------------------------------------------------------------------------ dispatch ledger (B4)
+class DispatchLedger:
+    """Bridge cloids dispatched to the router, one fsync'd JSON line each, written BEFORE the router call."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    def seen(self) -> set:
+        out = set()
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            return out
+        for ln in raw.split(b"\n"):
+            try:
+                j = json.loads(ln.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue                                   # a torn last line: its router call never happened
+            if isinstance(j, dict) and isinstance(j.get("cloid"), str):
+                out.add(j["cloid"].lower())
+        return out
+
+    def record(self, leg: Leg, now_ms: int) -> None:
+        inflight.append_lines(self.path, [{"cloid": leg.cloid, "strategy_id": leg.strategy_id, "symbol": leg.symbol, "side": leg.side,
+                                           "qty": str(leg.qty), "role": leg.role, "t_ms": int(now_ms)}], sync=True)
+
+
+# ------------------------------------------------------------------------------------------------ the bridge
+class HlCarryAndFadeBridge:
+    """load -> plan -> net -> dispatch. router None: a dry-run plan, nothing sent, the ledger untouched."""
+
+    def __init__(self, *, router: Optional[R.HLUniversalRouter] = None, carry_source: Source = DEFAULT_CARRY_TARGETS,
+                 fade_source: Source = DEFAULT_FADE_SIGNAL, config: BridgeConfig = BridgeConfig(),
+                 ledger_path: Optional[Path] = None, netting: Optional[bool] = None, env: Optional[Mapping[str, str]] = None,
+                 spot_held_frac: Decimal = Decimal(0)):
+        if router is not None and not isinstance(router, R.HLUniversalRouter):
+            raise BridgeError("router must be an HLUniversalRouter (STRICT_MAINNET_ONLY: the Hyperliquid rail)")
+        self.router, self.carry_source, self.fade_source, self.cfg = router, carry_source, fade_source, config
+        self.ledger = DispatchLedger(ledger_path) if ledger_path is not None else (DispatchLedger(DEFAULT_LEDGER) if router else None)
+        self.netting = NS.netting_enabled(env) if netting is None else netting is True
+        self.spot_held_frac = spot_held_frac
+
+    def snapshots(self, now_ms: int) -> Dict[str, TargetSnapshot]:
+        return {CARRY_STRATEGY_ID: load_carry_snapshot(self.carry_source, now_ms, self.cfg.carry_max_age_ms, self.spot_held_frac),
+                FADE_STRATEGY_ID: load_fade_snapshot(self.fade_source, now_ms, self.cfg.fade_max_age_ms)}
+
+    def plan(self, inp: BridgeInputs, flags: BridgeFlags, now_ms: int) -> BridgePlan:
+        return net_plan(plan_legs(self.snapshots(now_ms), inp, flags, now_ms, self.cfg), now_ms, self.netting)
+
+    def order_for(self, leg: Leg, q: Quote) -> R.HLUniversalOrderIntent:
+        """The router intent of one leg: IOC through the touch (openings by open_slip, reductions by the router's EXIT_SLIPPAGE), an
+        exchange stop stop_dist away on every opening, the bridge cloid as the nonce bucket so the decision fixes the router's id."""
+        buy = leg.side == R.BUY
+        slip = R.EXIT_SLIPPAGE if leg.reduce_only else self.cfg.open_slip
+        touch = q.ask if buy else q.bid
+        px = _round_sig(touch * (1 + slip), ROUND_CEILING) if buy else _round_sig(touch * (1 - slip), ROUND_FLOOR)
+        stop = None
+        if not leg.reduce_only:
+            stop = (_round_sig(px * (1 - self.cfg.stop_dist), ROUND_FLOOR) if buy
+                    else _round_sig(px * (1 + self.cfg.stop_dist), ROUND_CEILING))
+        return R.HLUniversalOrderIntent(strategy_id=leg.strategy_id, symbol=leg.symbol, side=leg.side, qty=leg.qty, price=px,
+                                        nonce_bucket=leg.cloid, action=leg.action, reduce_only=leg.reduce_only,
+                                        leverage=self.cfg.order_leverage, stop_loss_trigger=stop, exec_style=R.TAKER_IOC,
+                                        market_type=R.PERP, bid=q.bid, ask=q.ask, quote_recv_ms=q.recv_ms)
+
+    def dispatch(self, plan: BridgePlan, inp: BridgeInputs, now_ms: int) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        seen = self.ledger.seen() if (self.router is not None and self.ledger is not None) else set()
+        reduction_failed = False
+        for leg in plan.legs:
+            row = {"cloid": leg.cloid, "strategy_id": leg.strategy_id, "symbol": leg.symbol, "side": leg.side, "qty": str(leg.qty),
+                   "reduce_only": leg.reduce_only, "action": leg.action, "router_cloid": "", "reasons": []}
+            if not leg.reduce_only and reduction_failed:
+                out.append({**row, "status": HELD, "reasons": ["a reduction this cycle did not complete"]})
+                continue
+            if self.router is None:
+                out.append({**row, "status": PLANNED_DRY_RUN})
+                continue
+            if leg.cloid.lower() in seen:
+                out.append({**row, "status": DUPLICATE_BRIDGE, "reasons": ["bridge cloid already dispatched"]})
+                continue
+            it = self.order_for(leg, inp.quotes[leg.symbol])
+            try:
+                self.ledger.record(leg, now_ms)
+            except OSError as e:
+                if not leg.reduce_only:                    # an opening never goes without its ledger line; a reduction always may
+                    out.append({**row, "status": R.BLOCKED, "reasons": [f"LEDGER_UNAVAILABLE:{type(e).__name__}"]})
+                    continue
+                row["reasons"].append(f"LEDGER_UNAVAILABLE:{type(e).__name__}")
+            seen.add(leg.cloid.lower())
+            res = self.router.execute(it)
+            if leg.reduce_only and res.status in _REDUCTION_FAILED:
+                reduction_failed = True
+            out.append({**row, "status": res.status, "router_cloid": res.cloid, "reasons": row["reasons"] + list(res.reasons),
+                        "filled_qty": None if res.filled_qty is None else str(res.filled_qty)})
+        return out
+
+    def cycle(self, inp: BridgeInputs, flags: BridgeFlags, now_ms: int) -> Dict[str, Any]:
+        plan = self.plan(inp, flags, now_ms)
+        results = self.dispatch(plan, inp, now_ms)
+        return {"live_order_capable": LIVE_ORDER_CAPABLE, "strict_mainnet_only": STRICT_MAINNET_ONLY,
+                "execution_mode": EXECUTION_MODE if self.router is None else "ROUTED_" + ("ARMED" if self.router.owner_armed else "DISARMED"),
+                "now_ms": int(now_ms), "plan": plan.to_json(), "results": results}
