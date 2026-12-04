@@ -257,7 +257,7 @@ const PHRASE = {
 };
 function describe(action, p) {
   const t = p.target ? runnerLabel(p.target) : "";
-  const dir = p.target ? `state/hl_core_exec/${p.target}/` : "";
+  const dir = p.target ? `state/hl_core_exec/${esc(p.target)}/` : "";   // lands in #cf-body.innerHTML via d.effect
   switch (action) {
     case "runner.halt":
       return p.value

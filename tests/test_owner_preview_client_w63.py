@@ -197,3 +197,12 @@ def test_no_browser_storage_added_for_the_preview():
     added = re.findall(r"(?:localStorage|sessionStorage|indexedDB)\.\w+\(", _fn(APP, "function previewBannerEl(") + _fn(APP, "function stripLinkToken(")
                        + _fn(APP, "async function postControl(") + _fn(APP, "function previewExitUrl("))
     assert added == []
+
+
+def test_classic_confirm_dialog_escapes_the_runner_name():
+    # d.effect is written to #cf-body.innerHTML; the runner name comes from server data (#617 review P1)
+    classic = (STATIC / "app.js").read_text(encoding="utf-8")
+    i = classic.index("function describe(action, p) {")
+    body = classic[i:classic.index("\n}\n", i)]
+    assert "state/hl_core_exec/${esc(p.target)}/" in body
+    assert "state/hl_core_exec/${p.target}" not in body
