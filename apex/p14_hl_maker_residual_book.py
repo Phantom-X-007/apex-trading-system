@@ -86,6 +86,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from apex import holdout_guard as HG
 from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
@@ -105,6 +106,9 @@ ORIGIN_SYNTHETIC: str = "SYNTHETIC_FALLBACK"
 STUDY_START: pd.Timestamp = pd.Timestamp("2023-06-13")
 DEV_END: pd.Timestamp = pd.Timestamp("2024-12-31 23:59:59")
 HOLDOUT_FROM: str = "2025-01-01"
+# Every read is also checked against the sealed DATE windows (apex/holdout_guard.py). The development cut above sits before each
+# window, so the check never fires on the registered design; a cut moved into a window raises instead of reading it.
+HOLDOUT_GUARD_PURPOSE: str = "p14_hl_maker_residual_book"
 
 FORBIDDEN_PATH_PARTS: frozenset[str] = frozenset({
     "m1_oos",
@@ -527,7 +531,7 @@ def _read_parquet_pre_holdout(
         keep = t.notna() & (t >= STUDY_START) & (t <= DEV_END)
         out = df.loc[keep].copy()
         out[time_col] = t.loc[keep]
-        return out
+        return HG.guard_read(out, HOLDOUT_GUARD_PURPOSE, path, root=base, index=out[time_col])
     if not isinstance(df.index, pd.DatetimeIndex):
         return None
     if df.index.tz is not None:
@@ -535,7 +539,7 @@ def _read_parquet_pre_holdout(
     df = df.sort_index()
     df = df.loc[(df.index >= STUDY_START) & (df.index <= DEV_END)]
     df = df.loc[~df.index.duplicated(keep="last")]
-    return df
+    return HG.guard_read(df, HOLDOUT_GUARD_PURPOSE, path, root=base)
 
 
 def load_real_hl_panel(base: Optional[Path]) -> Optional[HLDailyPanel]:

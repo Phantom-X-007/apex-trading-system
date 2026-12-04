@@ -7,7 +7,8 @@
 4. master_fund_ab_v2_upgrade no longer reads hl/d1 or funding inside a sealed window; max_profit_cherry_pick_allocator no longer reads
    data/lab/y2026 and clips hl/xyz and hl/d1.
 5. A scan of apex/: a module that names y2026, data/hl/d1 or data/hl/xyz without importing apex.holdout_guard fails unless it is in
-   the documented allowlist (docs/pending/W62_HOLDOUT_GUARD_REMAINING.md).
+   exactly one documented allowlist (not a reader, forward/live by design, or remaining), and each allowlist equals its section of
+   docs/pending/W62_HOLDOUT_GUARD_REMAINING.md (W63).
 """
 from __future__ import annotations
 
@@ -26,28 +27,47 @@ ROOT = Path(__file__).resolve().parents[1]
 APEX = ROOT / "apex"
 REMAINING_DOC = ROOT / "docs" / "pending" / "W62_HOLDOUT_GUARD_REMAINING.md"
 
-# The documented remainder: modules that name y2026 and are not yet behind the guard, with why (mirrors the pending doc).
-Y2026_ALLOWLIST = {
-    # text, a forbidden name, or coin names only - no y2026 rows read
+# The allowlists mirror docs/pending/W62_HOLDOUT_GUARD_REMAINING.md section by section: each section opens with
+# `<!-- allowlist: NAME -->` and its table rows start with the module path. A module that names y2026, data/hl/d1 or data/hl/xyz without
+# importing apex.holdout_guard must sit in exactly one of them, with its reason.
+
+# Names a sealed folder but reads no sealed row: prose, a forbidden name, coin or file NAMES of the folder, its universe.json metadata.
+NOT_A_READER = {
     "apex/app_stance_auditor.py": "prose",
     "apex/idea_generator_guard.py": "prose and signature tokens",
     "apex/research_jobs.py": "job comment (protected file)",
     "apex/sessions/s3_selection.py": "FORBIDDEN_PERIODS",
     "apex/cost_rejected_maker_reread.py": "refuses y2026 by name",
     "apex/sweep_14c_closure_engine.py": "refuses y2026 by name",
-    "apex/coupled_alpha_discovery_lab.py": "FORBIDDEN_PATH_PARTS + own date cut",
-    "apex/fund/lake_full_utilization_suite.py": "FORBIDDEN_PATH_PARTS",
-    "apex/p02_intraday_1h_grid_lab.py": "FORBIDDEN_PATH_PARTS + own date cut",
-    "apex/p05_unified_event_book.py": "FORBIDDEN_PATH_PARTS + own date cut",
-    "apex/p14_hl_maker_residual_book.py": "FORBIDDEN_PATH_PARTS + own date cut",
     "apex/bayes_fresh2.py": "coin names of the folder only",
+    "apex/fund/lake_full_utilization_suite.py": "FORBIDDEN_PATH_PARTS; hl/d1 file names only; every read cut at 2024-12-31",
+    "apex/data_contracts.py": "data contract row",
+    "apex/futures_delist.py": "hl/d1 file names only",
+    "apex/strategies/hl_mm/fees.py": "docstring",
+    "apex/strategies/hl_mm/data.py": "growth-mode flags from hl/xyz/universe.json",
+    "apex/holiday_calendars_global.py": "docstring and a list verified against universe.json",
+    "apex/xyz_mm.py": "growth-mode names from hl/xyz/universe.json",
+    "apex/detective_file_h1_h16_engine.py": "presence check of the folder",
+}
+
+# Forward or live by design: reads the recent rows of a sealed folder as the input of a forward book or a data pipeline, never to score
+# a registered holdout.
+FORWARD_BY_DESIGN = {
+    "apex/fund/live_edge_paper_trader.py": "forward paper book on today's closed daily bars",
+    "apex/fund/live_paper_marathon_runner.py": "forward paper marathon; default backfill 60 days before as_of",
+    "apex/data/events.py": "data pipeline: the xyz names and a same-company check of the perp closes before a stock file is kept",
+    "apex/xyz_orb.py": "scored forward only; xyz funding for the sessions it scores",
+}
+
+# Not yet behind the guard: modules that read y2026 rows (owner decision per registration).
+Y2026_REMAINING = {
     # registered holdout readers with their own refusing opening guard
     "apex/buy_the_breakers.py": "own open_once",
     "apex/cap_study.py": "own open_once",
     "apex/carry_sameday_and_glide_study.py": "own opened marker",
     "apex/shock_cross.py": "own opened marker",
     "apex/vol_band_matched.py": "own open_once",
-    # studies reading y2026 as their held period without a record (owner decision per cluster)
+    # studies reading y2026 as their held period without a record
     "apex/band_sizing.py": "unguarded study",
     "apex/bayes_band_audit.py": "unguarded study",
     "apex/bayes_v2.py": "unguarded study",
@@ -69,81 +89,146 @@ Y2026_ALLOWLIST = {
     "apex/trend_spread.py": "unguarded study",
     "apex/vol_band.py": "unguarded study",
 }
+
+# Not yet behind the guard: modules that read hl/d1 or hl/xyz rows inside a sealed window (owner decision per module).
+HL_REMAINING = {
+    "apex/bayes_nonc.py": "cluster 233 scores xyz 2026-01-01..2026-11-07",
+    "apex/cap_study.py": "own open_once",
+    "apex/carry_sameday_and_glide_study.py": "own opened marker",
+    "apex/crypto_book_binance_rerank.py": "pending registration, panel through 2026-09-30",
+    "apex/fade_cross_only.py": "registered fade study through hl_xyz.load",
+    "apex/fund/apex_grand_combined_main_stack.py": "multi-year stack",
+    "apex/fund/forward_books_universal_scorer.py": "proxy panels reach sealed rows",
+    "apex/fund/market_regime_specialist_matrix.py": "multi-year panel from 2024-01-01",
+    "apex/fund/omni_market_unified_stack.py": "multi-year stack",
+    "apex/fund/unified_real_tape_stack.py": "multi-year stack",
+    "apex/hl_angles.py": "HL cluster study",
+    "apex/hl_cross.py": "HL cluster study",
+    "apex/hl_search3.py": "HL cluster study, no record",
+    "apex/master_fund_compound_study.py": "OOS span overlaps three windows",
+    "apex/max_profit_verticals_engine.py": "Wave 35-B study to now",
+    "apex/sessions/session_desk.py": "xyz sessions",
+    "apex/shizu_plus_alpha_lab.py": "dev window to 2026-08-31",
+    "apex/strategies/builder_markets_super_engine.py": "offline engine, full history",
+    "apex/strategies/hlp_liquidation_oi_flow_alpha.py": "offline engine, full history",
+    "apex/strategies/l2_depth_maker_mm_super_engine.py": "offline engine, full history",
+    "apex/strategies/meme_listing_unlock_alpha.py": "offline engine, full history",
+    "apex/strategies/onchain_defi_vrp_events_engine.py": "offline engine, full history",
+}
+
+# Converted (W62 F6 and W63): behind apex.holdout_guard, never allowlisted again.
+CONVERTED = (
+    "apex/fund/master_fund_ab_v2_upgrade.py", "apex/max_profit_cherry_pick_allocator.py",
+    "apex/features/frontier_feature_store.py", "apex/hl_tradable_kalman_statarb.py", "apex/p14_hl_maker_residual_book.py",
+    "apex/p02_intraday_1h_grid_lab.py", "apex/coupled_alpha_discovery_lab.py", "apex/p05_unified_event_book.py", "apex/hl_xyz.py",
+)
+ALLOWLISTS = {"NOT_A_READER": NOT_A_READER, "FORWARD_BY_DESIGN": FORWARD_BY_DESIGN, "Y2026_REMAINING": Y2026_REMAINING,
+              "HL_REMAINING": HL_REMAINING}
+
 _IMPORTS_GUARD = re.compile(r"^\s*(from apex import holdout_guard|import apex\.holdout_guard|from apex\.holdout_guard import|"
                             r"from \.+ import holdout_guard|from \.+holdout_guard import)", re.M)
+_HL_SEALED_FOLDER = re.compile(r"""hl/(?:d1|xyz)\b|["']hl["']\s*(?:/|,)\s*["'](?:d1|xyz)["']""")
 
 
-def _y2026_modules() -> dict:
+def _names_y2026(text: str) -> bool:
+    return "y2026" in text
+
+
+def _names_hl_folder(text: str) -> bool:
+    return bool(_HL_SEALED_FOLDER.search(text))
+
+
+def _modules(pred) -> dict:
     out = {}
     for p in sorted(APEX.rglob("*.py")):
         if "__pycache__" in p.parts or p.name == "holdout_guard.py":
             continue
         text = p.read_text(encoding="utf-8", errors="ignore")
-        if "y2026" in text:
+        if pred(text):
             out[p.relative_to(ROOT).as_posix()] = text
     return out
+
+
+def _y2026_modules() -> dict:
+    return _modules(_names_y2026)
+
+
+def _hl_folder_modules() -> dict:
+    return _modules(_names_hl_folder)
+
+
+def _unguarded(mods: dict, *allow: dict) -> list:
+    return sorted(k for k, t in mods.items() if not _IMPORTS_GUARD.search(t) and not any(k in a for a in allow))
+
+
+def _doc_sections() -> dict:
+    doc = REMAINING_DOC.read_text(encoding="utf-8")
+    parts = re.split(r"<!-- allowlist: ([A-Z0-9_]+) -->", doc)
+    return {parts[i]: set(re.findall(r"^\| `(apex/[^`]+\.py)`", parts[i + 1], re.M)) for i in range(1, len(parts) - 1, 2)}
 
 
 # ------------------------------------------------------------------------------------------------ 5. the scan
 def test_every_y2026_reader_is_guarded_or_documented():
-    mods = _y2026_modules()
-    unguarded = sorted(k for k, t in mods.items() if not _IMPORTS_GUARD.search(t) and k not in Y2026_ALLOWLIST)
-    assert unguarded == [], (f"modules name y2026 without apex.holdout_guard and are not in the documented remainder: {unguarded}. "
-                             "Wrap the read with holdout_guard.guard_frame / clip_to_development, or document it in "
-                             "docs/pending/W62_HOLDOUT_GUARD_REMAINING.md and Y2026_ALLOWLIST")
-
-
-def test_the_allowlist_has_no_stale_entries_and_matches_the_doc():
-    mods = _y2026_modules()
-    stale = sorted(k for k in Y2026_ALLOWLIST if k not in mods)
-    assert stale == [], f"allowlisted modules no longer name y2026 - drop them: {stale}"
-    guarded_and_listed = sorted(k for k in Y2026_ALLOWLIST if _IMPORTS_GUARD.search(mods[k]))
-    assert guarded_and_listed == [], f"now behind the guard - drop from the allowlist and the doc: {guarded_and_listed}"
-    doc = REMAINING_DOC.read_text(encoding="utf-8")
-    missing = sorted(k for k in Y2026_ALLOWLIST if f"`{k}`" not in doc)
-    assert missing == [], f"allowlisted but not documented: {missing}"
-
-
-# hl/d1 (hl_native_holdout) and hl/xyz (xyz_holdout) readers found by grep and not yet classified (doc section D). A NEW module naming
-# either folder must import apex.holdout_guard or be added here and to the doc with its reason.
-HL_FOLDER_ALLOWLIST = frozenset({
-    "apex/bayes_nonc.py", "apex/cap_study.py", "apex/carry_sameday_and_glide_study.py", "apex/crypto_book_binance_rerank.py",
-    "apex/data/events.py", "apex/data_contracts.py", "apex/detective_file_h1_h16_engine.py", "apex/fade_cross_only.py",
-    "apex/features/frontier_feature_store.py", "apex/fund/apex_grand_combined_main_stack.py",
-    "apex/fund/forward_books_universal_scorer.py", "apex/fund/lake_full_utilization_suite.py", "apex/fund/live_edge_paper_trader.py",
-    "apex/fund/live_paper_marathon_runner.py", "apex/fund/market_regime_specialist_matrix.py", "apex/fund/omni_market_unified_stack.py",
-    "apex/fund/unified_real_tape_stack.py", "apex/futures_delist.py", "apex/hl_angles.py", "apex/hl_cross.py", "apex/hl_search3.py",
-    "apex/hl_tradable_kalman_statarb.py", "apex/hl_xyz.py", "apex/holiday_calendars_global.py", "apex/master_fund_compound_study.py",
-    "apex/max_profit_verticals_engine.py", "apex/p14_hl_maker_residual_book.py", "apex/sessions/session_desk.py",
-    "apex/shizu_plus_alpha_lab.py", "apex/strategies/builder_markets_super_engine.py", "apex/strategies/hl_mm/data.py",
-    "apex/strategies/hl_mm/fees.py", "apex/strategies/hlp_liquidation_oi_flow_alpha.py",
-    "apex/strategies/l2_depth_maker_mm_super_engine.py", "apex/strategies/meme_listing_unlock_alpha.py",
-    "apex/strategies/onchain_defi_vrp_events_engine.py", "apex/xyz_mm.py", "apex/xyz_orb.py",
-})
-_HL_SEALED_FOLDER = re.compile(r"""hl/(?:d1|xyz)\b|["']hl["']\s*(?:/|,)\s*["'](?:d1|xyz)["']""")
-
-
-def _hl_folder_modules() -> dict:
-    out = {}
-    for p in sorted(APEX.rglob("*.py")):
-        if "__pycache__" in p.parts or p.name == "holdout_guard.py":
-            continue
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        if _HL_SEALED_FOLDER.search(text):
-            out[p.relative_to(ROOT).as_posix()] = text
-    return out
+    unguarded = _unguarded(_y2026_modules(), Y2026_REMAINING, NOT_A_READER, FORWARD_BY_DESIGN)
+    assert unguarded == [], (f"modules name y2026 without apex.holdout_guard and are not documented: {unguarded}. Wrap the read with "
+                             "holdout_guard.guard_frame / guard_read / clip_to_development, or document it in "
+                             "docs/pending/W62_HOLDOUT_GUARD_REMAINING.md and the matching allowlist")
 
 
 def test_every_hl_d1_or_xyz_reader_is_guarded_or_documented():
-    mods = _hl_folder_modules()
-    unguarded = sorted(k for k, t in mods.items() if not _IMPORTS_GUARD.search(t) and k not in HL_FOLDER_ALLOWLIST)
+    unguarded = _unguarded(_hl_folder_modules(), HL_REMAINING, NOT_A_READER, FORWARD_BY_DESIGN)
     assert unguarded == [], (f"modules name data/hl/d1 or data/hl/xyz (sealed windows) without apex.holdout_guard: {unguarded}. "
-                             "Clip with holdout_guard.clip_to_development / guard_frame, or document them in section D of "
-                             "docs/pending/W62_HOLDOUT_GUARD_REMAINING.md and HL_FOLDER_ALLOWLIST")
-    stale = sorted(k for k in HL_FOLDER_ALLOWLIST if k not in mods or _IMPORTS_GUARD.search(mods[k]))
-    assert stale == [], f"no longer an unguarded hl/d1 or hl/xyz reader - drop from the allowlist and the doc: {stale}"
+                             "Clip with holdout_guard.clip_to_development / guard_read, or document them in "
+                             "docs/pending/W62_HOLDOUT_GUARD_REMAINING.md and the matching allowlist")
+
+
+def test_a_new_unguarded_reader_still_fails_the_scan():
+    new = {"apex/new_study.py": 'P = pd.read_parquet(Path("data/hl/d1") / "BTC.parquet")\n',
+           "apex/new_lab.py": 'P = strat_lab.load(Path("data/lab/y2026"))\n',
+           "apex/new_guarded.py": 'from apex import holdout_guard as HG\nP = HG.guard_read(pd.read_parquet("data/hl/xyz/d1/x.parquet"), "n", "x")\n'}
+    hl = {k: t for k, t in new.items() if _names_hl_folder(t)}
+    y26 = {k: t for k, t in new.items() if _names_y2026(t)}
+    assert _unguarded(hl, HL_REMAINING, NOT_A_READER, FORWARD_BY_DESIGN) == ["apex/new_study.py"]
+    assert _unguarded(y26, Y2026_REMAINING, NOT_A_READER, FORWARD_BY_DESIGN) == ["apex/new_lab.py"]
+
+
+def test_the_allowlists_have_no_stale_entries():
+    y26, hl = _y2026_modules(), _hl_folder_modules()
+    assert sorted(k for k in Y2026_REMAINING if k not in y26 or _IMPORTS_GUARD.search(y26[k])) == []
+    assert sorted(k for k in HL_REMAINING if k not in hl or _IMPORTS_GUARD.search(hl[k])) == []
+    for name in ("NOT_A_READER", "FORWARD_BY_DESIGN"):
+        stale = sorted(k for k in ALLOWLISTS[name] if (k not in y26 and k not in hl) or _IMPORTS_GUARD.search((ROOT / k).read_text(
+            encoding="utf-8")))
+        assert stale == [], f"{name}: no longer names a sealed folder, or now behind the guard - drop it: {stale}"
+    # a module is classified once: not-a-reader and forward-by-design exclude every other list
+    for a in ("NOT_A_READER", "FORWARD_BY_DESIGN"):
+        for b, other in ALLOWLISTS.items():
+            if a != b:
+                assert not set(ALLOWLISTS[a]) & set(other), (a, b)
+    assert not set(CONVERTED) & set().union(*ALLOWLISTS.values())
+    for k in CONVERTED:
+        assert _IMPORTS_GUARD.search((ROOT / k).read_text(encoding="utf-8")), k
+
+
+def test_the_allowlists_match_the_doc_exactly():
+    sections = _doc_sections()
+    assert set(ALLOWLISTS) <= set(sections), sorted(set(ALLOWLISTS) - set(sections))
+    for name, allow in ALLOWLISTS.items():
+        assert sections[name] == set(allow), (name, sorted(sections[name] ^ set(allow)))
+    converted = sections.get("CONVERTED", set())
+    assert converted == set(CONVERTED), sorted(converted ^ set(CONVERTED))
+
+
+def test_the_doc_counts_are_the_allowlists():
     doc = REMAINING_DOC.read_text(encoding="utf-8")
-    assert sorted(k for k in HL_FOLDER_ALLOWLIST if f"`{k}`" not in doc) == []
+    y26, hl = _y2026_modules(), _hl_folder_modules()
+    rem = set(Y2026_REMAINING) | set(HL_REMAINING)
+    assert f"**{len(Y2026_REMAINING)}** y2026 modules and **{len(HL_REMAINING)}** hl/d1-or-hl/xyz modules remain" in doc
+    assert f"(**{len(Y2026_REMAINING) + len(HL_REMAINING)}** rows, **{len(rem)}** distinct files)" in doc
+    assert f"**{len(NOT_A_READER)}** modules read no sealed row" in doc
+    assert f"**{len(FORWARD_BY_DESIGN)}** are forward or live by design" in doc
+    assert f"**{len(CONVERTED)}** modules are behind the guard" in doc
+    assert all(k in y26 or k in hl for k in CONVERTED)
 
 
 def test_the_hl_folder_pattern_matches_both_spellings():
@@ -157,7 +242,7 @@ def test_the_two_named_modules_are_behind_the_guard():
     mods = _y2026_modules()
     for k in ("apex/fund/master_fund_ab_v2_upgrade.py", "apex/max_profit_cherry_pick_allocator.py"):
         assert _IMPORTS_GUARD.search((ROOT / k).read_text(encoding="utf-8")), k
-        assert k not in Y2026_ALLOWLIST
+        assert k not in Y2026_REMAINING and k not in NOT_A_READER
     alloc = (ROOT / "apex/max_profit_cherry_pick_allocator.py").read_text(encoding="utf-8")
     assert '/ "y2026"' not in alloc and "lab_y2026" not in alloc               # the folder is not read any more
     assert "apex/max_profit_cherry_pick_allocator.py" in mods                     # only its comment names it
@@ -173,7 +258,9 @@ def test_the_registry_is_complete_and_cited():
         pd.Timestamp(w.start)
         assert w.end is None or pd.Timestamp(w.end) >= pd.Timestamp(w.start)
         assert len(w.source) > 30
-    assert {a["window"].split()[0] for a in HG.AMBIGUOUS_WINDOWS} == {"frontier", "HL_EDGE"}
+    assert {a["window"].split()[0] for a in HG.AMBIGUOUS_WINDOWS} == {"frontier", "hl_native_holdout"}
+    assert [h["holdout"].split()[:2] for h in HG.REGISTRATION_SCOPED_HOLDOUTS] == [["HL_EDGE", "141"]]   # settled by its registration
+    assert all(a["source"] and a["why"] for a in HG.AMBIGUOUS_WINDOWS)
     assert set(HG.LEGACY_RECORD_WINDOWS) <= {r for r in ("buy_the_breakers",)}
     doc = REMAINING_DOC.read_text(encoding="utf-8")
     for w in HG.SEALED_WINDOWS:

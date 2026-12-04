@@ -69,6 +69,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from apex import holdout_guard as HG
 from apex.coupled_alpha_discovery_lab import (
     DEV_END,
     FORBIDDEN_PATH_PARTS,
@@ -112,6 +113,9 @@ ORIGIN_SYNTHETIC: str = "SYNTHETIC_FALLBACK"
 # ---------------------------------------------------------------------------
 DEV_START: pd.Timestamp = pd.Timestamp("2022-01-01")
 HOLDOUT_TS: pd.Timestamp = pd.Timestamp(HOLDOUT_FROM)
+# Every read is also checked against the sealed DATE windows (apex/holdout_guard.py). The development cut above sits before each
+# window, so the check never fires on the registered design; a cut moved into a window raises instead of reading it.
+HOLDOUT_GUARD_PURPOSE: str = "p05_unified_event_book"
 PROOF_CUT: pd.Timestamp = pd.Timestamp("2023-06-30")
 
 # ---------------------------------------------------------------------------
@@ -227,7 +231,8 @@ def _read_table_pre_holdout(base: Path, rel: Sequence[str], time_col: str, count
     counter.rows_discarded_after_cutoff += int((~keep).sum())
     out = df.loc[keep].copy()
     out[time_col] = pd.to_datetime(out[time_col])
-    return out.sort_values(time_col, kind="mergesort").reset_index(drop=True)
+    out = out.sort_values(time_col, kind="mergesort").reset_index(drop=True)
+    return HG.guard_read(out, HOLDOUT_GUARD_PURPOSE, path, root=base, index=out[time_col])
 
 
 def _read_hourly(base: Path, kind: str, symbol: str, lo: pd.Timestamp, hi: pd.Timestamp, counter: _LoadCounter) -> Optional[pd.DataFrame]:
@@ -236,7 +241,7 @@ def _read_hourly(base: Path, kind: str, symbol: str, lo: pd.Timestamp, hi: pd.Ti
     cur = pd.Timestamp(lo).to_period("M")
     last = pd.Timestamp(min(hi, DEV_END)).to_period("M")
     while cur <= last:
-        df = _read_pre_holdout(base, ("listing_long", "h1", kind, symbol, f"{cur}.parquet"), counter, columns=("open", "close"))
+        df = _read_pre_holdout(base, ("listing_long", "h1", kind, symbol, f"{cur}.parquet"), counter, columns=("open", "close"), purpose=HOLDOUT_GUARD_PURPOSE)
         if df is not None and len(df):
             frames.append(df)
         cur += 1
@@ -842,7 +847,7 @@ def load_real_lake(base: Optional[Path]) -> Optional[Lake]:
     counter = _LoadCounter()
     lake = _empty_lake(ORIGIN_REAL)
     for fn in files:
-        df = _read_pre_holdout(base, ("universe_ohlcv", fn), counter, columns=("close", "qvol"))
+        df = _read_pre_holdout(base, ("universe_ohlcv", fn), counter, columns=("close", "qvol"), purpose=HOLDOUT_GUARD_PURPOSE)
         if df is not None and len(df) >= MIN_AGE + 1:
             lake.px[fn[: -len(".parquet")]] = df.astype(np.float64)
     if "BTCUSDT" not in lake.px:
@@ -853,7 +858,7 @@ def load_real_lake(base: Optional[Path]) -> Optional[Lake]:
     except OSError:
         ufiles = []
     for fn in ufiles:
-        df = _read_pre_holdout(base, ("unlocks", fn), counter, columns=("unlocked",))
+        df = _read_pre_holdout(base, ("unlocks", fn), counter, columns=("unlocked",), purpose=HOLDOUT_GUARD_PURPOSE)
         if df is not None and len(df):
             lake.unlocked[fn[: -len(".parquet")]] = df["unlocked"].astype(np.float64)
     notices = _read_table_pre_holdout(base, ("notices", "notices.parquet"), "released", counter)
@@ -865,7 +870,7 @@ def load_real_lake(base: Optional[Path]) -> Optional[Lake]:
     if listings is not None and len(listings):
         lake.listings = listings[["released", "arm", "coin"]].astype({"coin": str, "arm": str}).reset_index(drop=True)
     for coin in sorted(set(lake.listings["coin"])):
-        sp = _read_pre_holdout(base, ("binance_spot", f"{coin}USDT.parquet"), counter, columns=("close", "qvol"))
+        sp = _read_pre_holdout(base, ("binance_spot", f"{coin}USDT.parquet"), counter, columns=("close", "qvol"), purpose=HOLDOUT_GUARD_PURPOSE)
         if sp is not None and len(sp):
             lake.spot_px[coin] = sp.astype(np.float64)
     funding_coins = set(lake.unlocked) | {s[:-4] for s in lake.delists["coin"]} | set(lake.listings["coin"])
@@ -873,7 +878,7 @@ def load_real_lake(base: Optional[Path]) -> Optional[Lake]:
         f = _daily_funding(base, coin, counter)
         if f is not None and len(f):
             lake.funding[coin] = f.astype(np.float64)
-    btc = _read_pre_holdout(base, ("hourly", "hours", "BTCUSDT.parquet"), counter, columns=("close",))
+    btc = _read_pre_holdout(base, ("hourly", "hours", "BTCUSDT.parquet"), counter, columns=("close",), purpose=HOLDOUT_GUARD_PURPOSE)
     if btc is None or not len(btc):
         return None
     lake.btc_hourly = btc["close"].astype(np.float64)

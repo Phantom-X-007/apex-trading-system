@@ -88,6 +88,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from apex import holdout_guard as HG
 from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
@@ -107,6 +108,9 @@ ORIGIN_SYNTHETIC: str = "SYNTHETIC_FALLBACK"
 DEV_END: pd.Timestamp = pd.Timestamp("2024-12-31 23:59:59")
 HOLDOUT_FROM: str = "2025-01-01"
 HOLDOUT_CUTOFF_YM: str = "2025-01"
+# Every read is also checked against the sealed DATE windows (apex/holdout_guard.py). The development cut above sits before each
+# window, so the check never fires on the registered design; a cut moved into a window raises instead of reading it.
+HOLDOUT_GUARD_PURPOSE: str = "p02_intraday_1h_grid_lab"
 
 FORBIDDEN_PATH_PARTS: frozenset[str] = frozenset({
     "m1_oos",
@@ -490,7 +494,7 @@ def _read_parquet_pre_holdout(
     df = df.loc[~df.index.duplicated(keep="last")]
     if len(df) and df.index.max() > DEV_END:  # pragma: no cover - defensive
         raise P02LabInputError("holdout row survived parquet choke point")
-    return df
+    return HG.guard_read(df, HOLDOUT_GUARD_PURPOSE, path, root=base)
 
 
 def _read_archive_zip_pre_holdout(base: Path, rel: Sequence[str]) -> Optional[pd.DataFrame]:
@@ -540,7 +544,7 @@ def _read_archive_zip_pre_holdout(base: Path, rel: Sequence[str]) -> Optional[pd
     out = out.sort_index()
     out = out.loc[out.index <= DEV_END]
     out = out.loc[~out.index.duplicated(keep="last")]
-    return out
+    return HG.guard_read(out, HOLDOUT_GUARD_PURPOSE, path, root=base)
 
 
 def _load_coin_hourly_funding(base: Path, coin: str) -> Tuple[Optional[pd.Series], bool]:

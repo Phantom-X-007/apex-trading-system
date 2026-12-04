@@ -57,6 +57,8 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 import numpy as np
 import pandas as pd
 
+from apex import holdout_guard as HG
+
 # ---------------------------------------------------------------------------
 # Constitutional flags, schema & holdout discipline
 # ---------------------------------------------------------------------------
@@ -78,6 +80,9 @@ HL_HOURLY_FUNDING_CAP: float = 0.005
 BINANCE_8H_FUNDING_CAP: float = 0.0075
 
 SEALED_DATA_SUBDIRS: frozenset[str] = frozenset({"m1_oos"})
+# Every pre-holdout read is also checked against the sealed DATE windows (apex/holdout_guard.py): the cuts above sit before each window,
+# so this never fires on the registered design; a later dev_end that reached a window would raise instead of reading it.
+HOLDOUT_GUARD_PURPOSE: str = "frontier_feature_store"
 _FORBIDDEN_PATH_PARTS: frozenset[str] = frozenset({"mainnet", "testnet", ".git", "m1_oos"})
 
 UTC_SESSION_BUCKETS: Tuple[str, ...] = ("Asia", "Europe", "US", "Overnight")
@@ -1433,11 +1438,11 @@ def _read_parquet_pre_holdout(
         if df.index.tz is not None:
             df.index = df.index.tz_convert("UTC").tz_localize(None)
         df = df.sort_index()
-        return df.loc[df.index <= end_ts]
+        return HG.guard_read(df.loc[df.index <= end_ts], HOLDOUT_GUARD_PURPOSE, path)
     if "t" in df.columns:
         idx = pd.to_datetime(df["t"], unit="ms", utc=False, errors="coerce")
         df = df.assign(_t=idx).dropna(subset=["_t"]).set_index("_t").sort_index()
-        return df.loc[df.index <= end_ts]
+        return HG.guard_read(df.loc[df.index <= end_ts], HOLDOUT_GUARD_PURPOSE, path)
     return df
 
 
