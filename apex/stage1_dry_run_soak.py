@@ -66,8 +66,22 @@ SAMPLE_SCHEMA = "apex.stage1_dry_run_soak.sample.v1"
 REPORT_SCHEMA = "apex.stage1_dry_run_soak.report.v1"
 PREFLIGHT_SCHEMA = "apex.stage1_dry_run_soak.preflight.v1"
 MATRIX_SCHEMA = "apex.stage1_dry_run_soak.matrix.v1"
-SOAK_METRICS_SCHEMA = "apex.soak_metrics.v1"  # proposed per-bot block, see docs/pending/W61_STAGE1_SOAK_LANE_B_GAPS.md
-VERSION = "w61a5.1"
+SOAK_METRICS_SCHEMA = "apex.soak_metrics.v1"  # per-bot block (W61 B10 #534), see docs/pending/W61_STAGE1_SOAK_LANE_B_GAPS.md
+# Every soakMetrics schema this reader understands. v2 is accepted ahead of time: the cumulative fields read here are the
+# same in both, so a Lane B bump never silently drops a sleeve back to snapshot metrics.
+SOAK_METRICS_SCHEMAS: Tuple[str, ...] = ("apex.soak_metrics.v1", "apex.soak_metrics.v2")
+VERSION = "w61a5.2"
+
+# meme_jito_bot main-loop heartbeat (W61 B10): the loop refreshes `heartbeat_ms` (= its last iteration, PC ms) in
+# keeper_status.json every MEME_HEARTBEAT_CADENCE_S. Liveness is judged HERE, on this host's clock, as
+# now - heartbeat_ms <= 3 x cadence; a persisted `loop.alive` flag (always true when written) is never read.
+MEME_HEARTBEAT_CADENCE_S = 15
+LOOP_HEARTBEAT_MAX_AGE_S = 3 * MEME_HEARTBEAT_CADENCE_S
+LOOP_HEARTBEAT_SKEW_MS = 5_000  # a stamp up to 5 s in the future (same-host clock jitter) still counts
+SIM_PROFIT_UPPER_BOUND_NOTE = (
+    "Simulated net profit is an UPPER BOUND, never realised PnL: it is the bot's own per-cycle simulation summed or "
+    "peaked over the window (a setup visible for N cycles counts N times), with no competition, inclusion, fill or "
+    "latency loss modelled.")
 
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
 
@@ -96,6 +110,7 @@ class Sleeve:
     latency_p95_ceiling_ms: int
     heartbeat: bool = True  # False: status rewritten only on change (meme_jito_bot) -> no freshness gate
     idle_ok: bool = False  # True: IDLE_DISARMED counts as up (mev_bot_atom exits 0 when disarmed)
+    loop_heartbeat_max_age_s: Optional[int] = None  # set: gate liveness on now - status heartbeat_ms (meme_jito_bot)
     opp_paths: Tuple[str, ...] = ()
     profit_usd_paths: Tuple[str, ...] = ()
     error_paths: Tuple[str, ...] = ()
@@ -137,7 +152,8 @@ SLEEVES: Tuple[Sleeve, ...] = (
            profit_usd_paths=("engines.lendingLiquidations.bestNetProfitUsd", "engines.sanctumLstClmm.bestNetProfitUsd"),
            error_paths=_SHARED_ERR),
     Sleeve("meme_jito_bot", "meme_jito_bot", "meme_jito_bot", "keeper_status.json", ("MEME_JITO_LIVE_ARMED",), "SOL",
-           "eu", "B", 1000, heartbeat=False, error_paths=_SHARED_ERR),
+           "eu", "B", 1000, heartbeat=False, loop_heartbeat_max_age_s=LOOP_HEARTBEAT_MAX_AGE_S,
+           error_paths=_SHARED_ERR),
     Sleeve("pga_gas_optimizer", "pga_gas_optimizer", "pga_gas_optimizer", "fee_advisory.json", ("PGA_LIVE_ARMED",),
            "HYPE", "tokyo", "A", 2000, error_paths=_SHARED_ERR),
     Sleeve("hypercore_evm_arb", "hypercore_evm_arb", "hypercore_evm_arb", "keeper_status.json",
@@ -168,10 +184,10 @@ class Thresholds:
     """Explicit per-sleeve pass/fail thresholds. Ratios are fractions of samples."""
 
     min_duration_s: int = 86_400  # 24h window
-    min_uptime_ratio: Decimal = Decimal("0.98")  # supervisor state RUNNING (or IDLE_DISARMED where allowed)
+    min_uptime_ratio: Decimal = Decimal("0.98")  # supervisor cumulative_uptime_ms delta / window, else RUNNING samples
     min_fresh_ratio: Decimal = Decimal("0.98")  # sleeve status heartbeat within status_stale_s
     status_stale_s: int = 180
-    max_restarts_per_24h: int = 6  # supervisor-counted failures; scaled to the observed window, min 1
+    max_restarts_per_24h: int = 6  # supervisor restarts_total delta (else failures); scaled to the window, min 1
     rpc_error_pass_ratio: Decimal = Decimal("0.01")  # <= PASS
     rpc_error_warn_ratio: Decimal = Decimal("0.05")  # <= WARN, above FAIL
     latency_warn_factor: Decimal = Decimal("1.5")  # p95 <= ceiling PASS, <= ceiling*factor WARN, else FAIL
@@ -226,6 +242,10 @@ def _dget(obj: Any, dotted: str) -> Any:
             return None
         cur = cur[part]
     return cur
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _truthy_armed(value: Any) -> bool:
@@ -471,6 +491,9 @@ _GENERIC_OPP_KEYS = frozenset({"executableCount", "actionable", "track1Actionabl
                                "opportunitiesCount", "opportunityCount", "candidatesProfitable", "readyCount"})
 _GENERIC_PROFIT_KEYS = re.compile(r"^(?:best|total|top)?NetProfitUsd$|^(?:best|total)NetAfterBidUsd$|"
                                   r"^(?:best|total|sim(?:ulated)?)_?net_?profit_?usd$", re.IGNORECASE)
+_CUM_KEYS = ("cyclesTotal", "opportunitiesSeenTotal", "simulatedNetProfitUsdMicroTotal", "rpcCallsTotal",
+             "rpcErrorsTotal", "errorsTotal")
+_MONOTONE_CUM_KEYS = frozenset(_CUM_KEYS) - {"simulatedNetProfitUsdMicroTotal"}  # profit may legitimately go down
 _LATENCY_KEYS = ("latencyMs", "latency_ms", "scanLatencyMs", "scan_latency_ms", "lastScanMs", "cycleMs", "cycle_ms")
 _HEARTBEAT_KEYS_MS = ("heartbeat_ms", "heartbeatMs", "updated_ms", "ts_ms", "timestampMs")
 _HEARTBEAT_KEYS_ISO = ("asOfUtc", "updatedUtc")
@@ -516,8 +539,10 @@ def status_stamp_ms(obj: Any, mtime: Optional[float]) -> Tuple[Optional[int], st
 def extract_metrics(sleeve: Sleeve, obj: Any) -> Dict[str, Any]:
     """Opportunities seen, simulated net profit (USD), latency, RPC/error state and live flag from one status snapshot.
 
-    Order of preference: the proposed cumulative ``soakMetrics`` block (``apex.soak_metrics.v1``), then the sleeve's
-    verified explicit paths, then a documented generic key scan. ``source`` records which one answered.
+    Order of preference: the cumulative ``soakMetrics`` block (any of ``SOAK_METRICS_SCHEMAS``: v1 and v2), then the
+    sleeve's verified explicit paths, then a documented generic key scan. ``source`` records which one answered.
+    ``cumulative`` also carries the block's ``sinceMs`` (process start) so the evaluator can tell a bot restart (the
+    counters start again from 0) from a counter that went down.
     """
     m: Dict[str, Any] = {"source": "none", "opportunities": None, "sim_profit_usd": None, "latency_ms": None,
                          "error": None, "rpc_ok": None, "live_flag": None, "cumulative": None}
@@ -529,13 +554,12 @@ def extract_metrics(sleeve: Sleeve, obj: Any) -> Dict[str, Any]:
             if m["live_flag"]:
                 break
     sm = obj.get("soakMetrics")
-    if isinstance(sm, Mapping) and sm.get("schema") == SOAK_METRICS_SCHEMA:
+    if isinstance(sm, Mapping) and sm.get("schema") in SOAK_METRICS_SCHEMAS:
         m["source"] = "soakMetrics"
-        cum = {}
-        for k in ("cyclesTotal", "opportunitiesSeenTotal", "simulatedNetProfitUsdMicroTotal", "rpcCallsTotal",
-                  "rpcErrorsTotal", "errorsTotal"):
+        cum: Dict[str, Any] = {}
+        for k in _CUM_KEYS + ("sinceMs",):
             d = _dec(sm.get(k))
-            cum[k] = None if d is None else int(d)
+            cum[k] = None if d is None or d != d.to_integral_value() else int(d)
         m["cumulative"] = cum
         lat = _dec((sm.get("scanLatencyMs") or {}).get("p95") if isinstance(sm.get("scanLatencyMs"), Mapping) else None)
         m["latency_ms"] = lat
@@ -628,6 +652,11 @@ def take_sample(root: Path, plan: str, seq: int, now_ms: int, thresholds: Thresh
         if met["live_flag"]:
             violations.append(f"STATUS_LIVE_ARMED:{sid}")
         failures = b.get("total_failures")
+        loop_age = None
+        if sl.loop_heartbeat_max_age_s is not None and isinstance(obj, Mapping):
+            hb = _int_or_none(obj.get("heartbeat_ms"))  # the loop's last iteration; `loop.alive` is never read
+            if hb is not None and 1e12 < hb < 1e14:
+                loop_age = now_ms - hb
         sleeves[sid] = {
             "state": _red(b.get("state"), 32),
             "total_failures": failures if isinstance(failures, int) and not isinstance(failures, bool) else None,
@@ -643,7 +672,16 @@ def take_sample(root: Path, plan: str, seq: int, now_ms: int, thresholds: Thresh
             "error": met["error"],
             "cumulative": met["cumulative"],
             "last_exit": _red(b.get("last_exit"), 120),
+            # supervisor running totals (W61 B10 PR2, #536); None on a supervisor that does not publish them yet
+            "cumulative_uptime_ms": _int_or_none(b.get("cumulative_uptime_ms")),
+            "restarts_total": _int_or_none(b.get("restarts_total")),
+            "deadman_stops_total": _int_or_none(b.get("deadman_stops_total")),
+            "last_exit_code": _int_or_none(b.get("last_exit_code")),
         }
+        if sl.loop_heartbeat_max_age_s is not None:
+            sleeves[sid]["loop_heartbeat_age_ms"] = loop_age
+            sleeves[sid]["loop_alive"] = loop_age is not None and \
+                -LOOP_HEARTBEAT_SKEW_MS <= loop_age <= sl.loop_heartbeat_max_age_s * 1000
     return {"schema": SAMPLE_SCHEMA, "seq": seq, "t_ms": now_ms, "clock": "pc_ms", "plan": plan,
             "supervisor": sup, "armed_violations": sorted(set(violations)), "sleeves": sleeves}
 
@@ -686,10 +724,61 @@ def _positive_deltas(values: Sequence[Optional[int]]) -> int:
     return total
 
 
+def _counter_delta(values: Sequence[Optional[int]]) -> Optional[int]:
+    """Increase of a process-lifetime running total over the window (None when never published).
+
+    A drop means the counter's owner restarted and counts from 0 again, so the new value itself is the increase since
+    that restart (the old ``_positive_deltas`` dropped it).
+    """
+    total, prev = 0, None
+    for v in values:
+        if v is None:
+            continue
+        if prev is not None:
+            total += v - prev if v >= prev else v
+        prev = v
+    return None if prev is None else total
+
+
+def _cumulative_window(cums: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, Optional[int]], int]:
+    """soakMetrics running totals -> increase over the window, restart-aware. Returns (deltas, bot restarts seen).
+
+    A restart is a change of ``sinceMs`` (exact) or, for monotone counters, a drop. Net simulated profit can go down
+    legitimately, so it only resets on a ``sinceMs`` change. Rows recorded before ``sinceMs`` was sampled fall back to
+    the monotone rule.
+    """
+    out: Dict[str, Optional[int]] = {}
+    restarts = 0
+    prev_since = None
+    for c in cums:
+        since = _int_or_none(c.get("sinceMs"))
+        if since is not None:
+            if prev_since is not None and since != prev_since:
+                restarts += 1
+            prev_since = since
+    keys = [k for k in _CUM_KEYS if any(k in c for c in cums)] + sorted(
+        {k for c in cums for k in c} - set(_CUM_KEYS) - {"sinceMs"})
+    for k in keys:
+        total, prev, p_since, seen = 0, None, None, False
+        for c in cums:
+            v = _int_or_none(c.get(k))
+            since = _int_or_none(c.get("sinceMs"))
+            if v is None:
+                continue
+            if prev is not None:
+                restarted = (since is not None and p_since is not None and since != p_since) or \
+                    (k in _MONOTONE_CUM_KEYS and v < prev)
+                total += v if restarted else v - prev
+            prev, p_since, seen = v, since, True
+        out[k] = total if seen else None
+    return out, restarts
+
+
 def evaluate_sleeve(sid: str, samples: Sequence[Mapping[str, Any]], window_s: int, interval_s: int,
                     t: Thresholds) -> Dict[str, Any]:
     sl = SLEEVE_BY_ID[sid]
-    rows = [s["sleeves"][sid] for s in samples if sid in (s.get("sleeves") or {})]
+    timed = [(s["t_ms"], s["sleeves"][sid]) for s in samples if sid in (s.get("sleeves") or {})]
+    rows = [r for _, r in timed]
     n = len(rows)
     base = {"sleeve": sid, "doc_name": sl.doc_name, "lane": sl.lane, "host": sl.host, "gas_asset": sl.gas_asset,
             "arm_keys": list(sl.arm_keys), "samples": n}
@@ -702,17 +791,38 @@ def evaluate_sleeve(sid: str, samples: Sequence[Mapping[str, Any]], window_s: in
     gates.append(_gate("duration", PASS if window_s >= t.min_duration_s else "INCOMPLETE", window_s,
                        t.min_duration_s, "seconds observed"))
     up_states = {"RUNNING"} | ({"IDLE_DISARMED"} if sl.idle_ok else set())
-    up = sum(1 for r in rows if r.get("state") in up_states)
-    up_ratio = _ratio(up, n)
+    up_vals = [(ts, r["cumulative_uptime_ms"]) for ts, r in timed if _int_or_none(r.get("cumulative_uptime_ms")) is not None]
+    up_span_ms = up_vals[-1][0] - up_vals[0][0] if len(up_vals) >= 2 else 0
+    if not sl.idle_ok and up_span_ms > 0:
+        # supervisor running total: time actually up between the first and last sample, not how often a sample hit it
+        up_ms = _counter_delta([v for _, v in up_vals]) or 0
+        up_ratio = min(Decimal(1), (Decimal(up_ms) / Decimal(up_span_ms)).quantize(Decimal("0.0001")))
+        up_source = "supervisor_cumulative_uptime_ms"
+        up_note = f"cumulative_uptime_ms delta {up_ms} ms over {up_span_ms} ms"
+    else:
+        up_ratio = _ratio(sum(1 for r in rows if r.get("state") in up_states), n)
+        up_source = "sample_states"
+        up_note = (f"states counted up: {sorted(up_states)}" + (" (idle sleeve: exits when disarmed, so its uptime "
+                   "counter is not a health signal)" if sl.idle_ok else " (supervisor publishes no cumulative_uptime_ms)"))
     gates.append(_gate("uptime", PASS if up_ratio >= t.min_uptime_ratio else FAIL, str(up_ratio),
-                       str(t.min_uptime_ratio), f"states counted up: {sorted(up_states)}"))
+                       str(t.min_uptime_ratio), up_note))
     bad_states = sorted({r.get("state") for r in rows if r.get("state") in ("QUARANTINED", "BOT_HALTED",
                                                                             "GLOBAL_HALTED", "NOT_DEPLOYED")})
     gates.append(_gate("no_quarantine_or_halt", FAIL if bad_states else PASS, bad_states, [], ""))
-    restarts = _positive_deltas([r.get("total_failures") for r in rows])
     allowed = max(1, math.ceil(t.max_restarts_per_24h * window_s / 86_400))
+    restarts_total = _counter_delta([_int_or_none(r.get("restarts_total")) for r in rows])
+    if restarts_total is not None:
+        restarts, restart_source = restarts_total, "supervisor_restarts_total"
+    else:
+        restarts, restart_source = _positive_deltas([r.get("total_failures") for r in rows]), "supervisor_total_failures"
     gates.append(_gate("restarts", PASS if restarts <= allowed else FAIL, restarts, allowed,
-                       f"{t.max_restarts_per_24h}/24h scaled to the window"))
+                       f"{t.max_restarts_per_24h}/24h scaled to the window; source {restart_source}"))
+    deadman = _counter_delta([_int_or_none(r.get("deadman_stops_total")) for r in rows])
+    if deadman is None:
+        gates.append(_gate("deadman_stops", NA, None, 0, "supervisor publishes no deadman_stops_total"))
+    else:
+        gates.append(_gate("deadman_stops", PASS if deadman == 0 else WARN, deadman, 0,
+                           "" if deadman == 0 else "stale-status kills by the supervisor deadman (hung loop)"))
     present = [r for r in rows if r.get("status_file") == "OK"]
     if sl.heartbeat:
         fresh_ratio = _ratio(sum(1 for r in rows if r.get("status_fresh")), n)
@@ -726,6 +836,19 @@ def evaluate_sleeve(sid: str, samples: Sequence[Mapping[str, Any]], window_s: in
         present_ratio = _ratio(len(present), n)
         gates.append(_gate("status_present", PASS if present else FAIL, str(present_ratio), "> 0",
                            "status written on change only: presence, not age"))
+    loop_ages: List[int] = []
+    if sl.loop_heartbeat_max_age_s is not None:
+        loop_ages = [a for a in (_int_or_none(r.get("loop_heartbeat_age_ms")) for r in rows) if a is not None]
+        limit_s = sl.loop_heartbeat_max_age_s
+        if not loop_ages:
+            gates.append(_gate("loop_heartbeat", WARN, None, f"now - heartbeat_ms <= {limit_s} s",
+                               "status carries no heartbeat_ms (pre-W61 B10 build): main-loop liveness unproven"))
+        else:
+            alive_ratio = _ratio(sum(1 for r in rows if r.get("loop_alive") is True), n)
+            gates.append(_gate("loop_heartbeat", PASS if alive_ratio >= t.min_fresh_ratio else FAIL, str(alive_ratio),
+                               f">= {t.min_fresh_ratio} of samples with now - heartbeat_ms <= {limit_s} s",
+                               f"judged on this host's clock; max age seen {max(loop_ages)} ms; any persisted "
+                               "loop.alive flag is ignored"))
     if present:
         err_rows = [r for r in present if r.get("error")]
         err_ratio = _ratio(len(err_rows), len(present))
@@ -746,12 +869,11 @@ def evaluate_sleeve(sid: str, samples: Sequence[Mapping[str, Any]], window_s: in
         gates.append(_gate("latency_p95", NA, None, f"<= {ceiling} ms", "sleeve publishes no latency field"))
     opps = [r["opportunities"] for r in present if isinstance(r.get("opportunities"), int)]
     profits = [d for d in (_dec(r.get("sim_profit_usd")) for r in present) if d is not None]
-    cum_first = next((r.get("cumulative") for r in present if r.get("cumulative")), None)
-    cum_last = next((r.get("cumulative") for r in reversed(present) if r.get("cumulative")), None)
+    cums = [r["cumulative"] for r in present if isinstance(r.get("cumulative"), Mapping)]
     cumulative = None
-    if cum_first and cum_last:
-        cumulative = {k: (None if cum_last.get(k) is None or cum_first.get(k) is None
-                          else cum_last[k] - cum_first[k]) for k in cum_last}
+    bot_counter_restarts = None
+    if cums:
+        cumulative, bot_counter_restarts = _cumulative_window(cums)
     seen_any = bool(opps and max(opps) > 0) or bool(cumulative and (cumulative.get("opportunitiesSeenTotal") or 0) > 0)
     gates.append(_gate("opportunity_visibility", PASS if seen_any else WARN,
                        max(opps) if opps else (cumulative or {}).get("opportunitiesSeenTotal"), "> 0",
@@ -775,15 +897,24 @@ def evaluate_sleeve(sid: str, samples: Sequence[Mapping[str, Any]], window_s: in
         "opportunities_peak_snapshot": max(opps) if opps else None,
         "opportunities_mean_snapshot": str((Decimal(sum(opps)) / len(opps)).quantize(Decimal("0.01"))) if opps else None,
         "sim_profit_usd_peak_snapshot": str(max(profits)) if profits else None,
+        "sim_profit_is_upper_bound": True,
         "sim_profit_usd_mean_snapshot": str((sum(profits, Decimal(0)) / len(profits)).quantize(Decimal("0.000001")))
         if profits else None,
         "cumulative_delta": cumulative,
+        "bot_counter_restarts": bot_counter_restarts,
         "latency_p50_ms": None if p50 is None else str(p50),
         "latency_p95_ms": None if p95 is None else str(p95),
         "restarts": restarts,
+        "restart_source": restart_source,
+        "uptime_source": up_source,
+        "deadman_stops": deadman,
+        "last_exit_code": next((r["last_exit_code"] for r in reversed(rows)
+                                if _int_or_none(r.get("last_exit_code")) is not None), None),
+        "loop_heartbeat_max_age_ms": max(loop_ages) if loop_ages else None,
         "last_error": next((r["error"] for r in reversed(present) if r.get("error")), None),
         "note": ("snapshot metrics are per-sample views of the bot's own status file, not cumulative totals; "
-                 "cumulative totals need the proposed soakMetrics block") if cumulative is None else "",
+                 "cumulative totals need the soakMetrics block") if cumulative is None else "",
+        "sim_profit_note": SIM_PROFIT_UPPER_BOUND_NOTE,
     }
     return {**base, "verdict": verdict, "gates": gates, "metrics": metrics}
 
@@ -825,7 +956,7 @@ def evaluate(samples: Sequence[Mapping[str, Any]], plan: str, *, interval_s: int
         "started_utc": _iso(samples[0]["t_ms"]) if samples else None,
         "ended_utc": _iso(samples[-1]["t_ms"]) if samples else None,
         "window_s": window_s, "interval_s": interval_s, "samples": n, "thresholds": t.as_dict(),
-        "verdict": overall, "plan_gates": plan_gates,
+        "verdict": overall, "plan_gates": plan_gates, "sim_profit_note": SIM_PROFIT_UPPER_BOUND_NOTE,
         "sleeve_verdicts": {sid: v["verdict"] for sid, v in sleeves.items()},
         "sleeves": sleeves, "meta": dict(meta or {}),
     }
@@ -841,8 +972,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
              "| Plan gate | Status | Measured | Threshold |", "|---|---|---|---|"]
     for g in report["plan_gates"]:
         lines.append(f"| {g['gate']} | {g['status']} | {json.dumps(g['measured'])} | {json.dumps(g['threshold'])} |")
-    lines += ["", "| Sleeve | Lane | Verdict | Uptime | Restarts | RPC err | p95 ms | Opp peak | Sim profit peak USD | "
-              "Failing / warning gates |", "|---|---|---|---|---|---|---|---|---|---|"]
+    lines += ["", "| Sleeve | Lane | Verdict | Uptime | Restarts | RPC err | p95 ms | Opp peak | "
+              "Sim profit USD (upper bound) | Failing / warning gates |", "|---|---|---|---|---|---|---|---|---|---|"]
     for sid, s in report["sleeves"].items():
         g = {x["gate"]: x for x in s.get("gates", [])}
         flagged = ", ".join(f"{x['gate']}={x['status']}" for x in s.get("gates", []) if x["status"] not in (PASS, NA))
@@ -854,13 +985,20 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         prof = m.get("sim_profit_usd_peak_snapshot")
         if prof is None and cum.get("simulatedNetProfitUsdMicroTotal") is not None:
             prof = f"sum {Decimal(cum['simulatedNetProfitUsdMicroTotal']) / Decimal(1_000_000)}"
+        if prof is not None:
+            prof = f"≤ {prof}"
+        restarts_cell = m.get("restarts", "-")
+        if m.get("deadman_stops"):
+            restarts_cell = f"{restarts_cell} (deadman {m['deadman_stops']})"
         lines.append(
             f"| {sid} | {s['lane']} | **{s['verdict']}** | {(g.get('uptime') or {}).get('measured', '-')} | "
-            f"{m.get('restarts', '-')} | {(g.get('rpc_errors') or {}).get('measured', '-')} | "
+            f"{restarts_cell} | {(g.get('rpc_errors') or {}).get('measured', '-')} | "
             f"{m.get('latency_p95_ms') or '-'} | {'-' if opp is None else opp} | "
             f"{prof or '-'} | {flagged or '-'} |")
     lines += ["", "Opportunity / profit columns: peak per-sample snapshot of the bot's own status file, or `sum` = "
-              "cumulative delta over the window when the bot publishes the proposed soakMetrics block. "
+              "cumulative increase over the window (restart-aware) when the bot publishes the soakMetrics block. "
+              + SIM_PROFIT_UPPER_BOUND_NOTE + " Uptime / restarts come from the supervisor's running totals "
+              "(cumulative_uptime_ms, restarts_total) when it publishes them, else from sample states / failures. "
               "DISARMED throughout: every arming key forced to 0; the run refuses or aborts on any ARMED latch.", ""]
     return "\n".join(lines)
 
@@ -915,13 +1053,21 @@ class FakeFleetLauncher:
     It writes a supervisor status file and every sleeve's status file under ``<root>/state/paper`` on each poll,
     in shapes that mirror the real bots (verified explicit paths, generic keys and the proposed soakMetrics block).
     ``scenario`` knobs: ``crash`` {sid: every_n_polls}, ``rpc_error`` {sid: every_n_polls}, ``stale`` [sid],
-    ``armed_at_poll`` int (supervisor reports fleet_live_armed), ``latency_ms`` {sid: ms}, ``quiet`` [sid].
+    ``armed_at_poll`` int (supervisor reports fleet_live_armed), ``latency_ms`` {sid: ms}, ``quiet`` [sid],
+    ``deadman`` {sid: every_n_polls} (a deadman stop + restart), ``hung_loop`` {sid: from_poll} (the loop heartbeat
+    freezes while the writer keeps writing), ``legacy_supervisor`` bool (no #536 running totals), ``soak_schema`` str,
+    ``bot_restart_at_poll`` int (soakMetrics counters restart from 0 with a new sinceMs).
     """
 
     def __init__(self, root: Path, plan: str, scenario: Optional[Mapping[str, Any]] = None):
         self.root, self.plan_name, self.sc = root, plan, dict(scenario or {})
         self.polls = 0
         self.failures = {sid: 0 for sid in PLANS[plan]["sleeves"]}
+        self.restarts = {sid: 0 for sid in PLANS[plan]["sleeves"]}
+        self.deadman = {sid: 0 for sid in PLANS[plan]["sleeves"]}
+        self.uptime_ms = {sid: 0 for sid in PLANS[plan]["sleeves"]}
+        self.last_ms: Optional[int] = None
+        self.loop_ms: Dict[str, int] = {}
         self.started = False
 
     def plan(self, profile: str, env: Mapping[str, str]) -> Dict[str, Any]:
@@ -944,11 +1090,24 @@ class FakeFleetLauncher:
             sl = SLEEVE_BY_ID[sid]
             every = (self.sc.get("crash") or {}).get(sid)
             crashed = bool(every) and self.polls % int(every) == 0
+            dm_every = (self.sc.get("deadman") or {}).get(sid)
+            deadman = bool(dm_every) and self.polls % int(dm_every) == 0
             if crashed:
                 self.failures[sid] += 1
-            state = "BACKOFF" if crashed else ("IDLE_DISARMED" if sl.idle_ok else "RUNNING")
+            if crashed or deadman:
+                self.restarts[sid] += 1
+            if deadman:
+                self.deadman[sid] += 1
+            down = crashed or deadman
+            if not down and not sl.idle_ok and self.last_ms is not None:  # the idle sleeve exits when disarmed
+                self.uptime_ms[sid] += max(0, now_ms - self.last_ms)
+            state = "BACKOFF" if down else ("IDLE_DISARMED" if sl.idle_ok else "RUNNING")
             bots[sid] = {"state": state, "total_failures": self.failures[sid], "live_armed_effective": "0",
-                         "last_exit": {"code": 1} if crashed else None}
+                         "last_exit": {"code": 1} if down else None}
+            if not self.sc.get("legacy_supervisor"):
+                bots[sid].update({"cumulative_uptime_ms": self.uptime_ms[sid], "restarts_total": self.restarts[sid],
+                                  "deadman_stops_total": self.deadman[sid],
+                                  "last_exit_code": 1 if self.failures[sid] else None})
             if sid in (self.sc.get("stale") or []):
                 continue
             rpc_every = (self.sc.get("rpc_error") or {}).get(sid)
@@ -959,16 +1118,28 @@ class FakeFleetLauncher:
             lat = (self.sc.get("latency_ms") or {}).get(sid, 120 + (self.polls * 7 + i * 13) % 200)
             status: Dict[str, Any] = {"heartbeat_ms": now_ms, "cycle": self.polls, "liveArmed": False,
                                       "mode": "DISARMED_DRY_RUN_ONLY", "rpcError": rpc_err, "latencyMs": lat}
-            if i % 3 == 0:  # proposed cumulative block
-                status["soakMetrics"] = {"schema": SOAK_METRICS_SCHEMA, "cyclesTotal": self.polls,
-                                         "opportunitiesSeenTotal": 0 if quiet else self.polls * 2,
-                                         "simulatedNetProfitUsdMicroTotal": 0 if quiet else self.polls * 1_250_000,
-                                         "rpcCallsTotal": self.polls * 10, "rpcErrorsTotal": 0, "errorsTotal": 0,
+            if i % 3 == 0:  # cumulative soakMetrics block
+                restart_at = self.sc.get("bot_restart_at_poll")
+                k = self.polls if not restart_at or self.polls < int(restart_at) else self.polls - int(restart_at) + 1
+                since = 1 if not restart_at or self.polls < int(restart_at) else 2
+                status["soakMetrics"] = {"schema": self.sc.get("soak_schema", SOAK_METRICS_SCHEMA), "sinceMs": since,
+                                         "cyclesTotal": k,
+                                         "opportunitiesSeenTotal": 0 if quiet else k * 2,
+                                         "simulatedNetProfitUsdMicroTotal": 0 if quiet else str(k * 1_250_000),
+                                         "rpcCallsTotal": k * 10, "rpcErrorsTotal": 0, "errorsTotal": 0,
                                          "scanLatencyMs": {"p50": lat // 2, "p95": lat}}
             else:
                 status["engines"] = {"x": {"executableCount": opp, "bestNetProfitUsd": f"{opp * 3.75:.2f}"}}
             if not sl.heartbeat:
                 status.pop("heartbeat_ms")
+            if sl.loop_heartbeat_max_age_s is not None:  # meme: stamp = last loop iteration, v2 block (no alive flag)
+                hung_from = (self.sc.get("hung_loop") or {}).get(sid)
+                if not hung_from or self.polls < int(hung_from):
+                    self.loop_ms[sid] = now_ms
+                status["heartbeat_ms"] = self.loop_ms[sid]
+                # the writer still writes and a stale v1 writer would still claim alive: the reader must ignore it
+                status["loop"] = {"iterations": self.polls, "lastLoopMs": self.loop_ms[sid], "writtenMs": now_ms,
+                                  "alive": True}
             d = paper / sl.state_dir
             d.mkdir(parents=True, exist_ok=True)
             write_atomic(d / sl.status_file, json.dumps(status, sort_keys=True))
@@ -977,6 +1148,7 @@ class FakeFleetLauncher:
                               "profile": PLANS[self.plan_name]["profile"]},
                "global_halt": {"present": False}, "bots": bots}
         write_atomic(paper / "fleet_supervisor_status.json", json.dumps(sup, sort_keys=True))
+        self.last_ms = now_ms
         return None
 
     def stop(self) -> None:

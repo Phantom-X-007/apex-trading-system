@@ -25,7 +25,7 @@ Tool: `python3 -m apex.stage1_dry_run_soak` (Lane A, `apex/stage1_dry_run_soak.p
 | 5 | `cargo build --release --locked --manifest-path rust/apex-napi/Cargo.toml` (otherwise the exact JS twins serve) | Owner command | not done (WARN; FAIL with `--require-build`) |
 | 6 | Gas floats | — | **not needed for the soak** (disarmed: the supervisor's gas watchdog reports `UNREPORTED_PAPER`, never halts). Fund them after the soak, before arming |
 | 7 | The soak orchestrator, monitor, durable report and per-sleeve verdicts | Lane A | **built here** |
-| 8 | Uniform cumulative per-bot soak counters, a heartbeat for `meme_jito_bot`, an observe mode for `mev_bot_atom` | Lane B | proposed in `docs/pending/W61_STAGE1_SOAK_LANE_B_GAPS.md` (not blocking: the soak runs today on snapshot metrics) |
+| 8 | Uniform cumulative per-bot soak counters, a heartbeat for `meme_jito_bot`, supervisor running totals, an observe mode for `mev_bot_atom` | Lane B | counters + meme heartbeat shipped (W61 B10 #534); supervisor `cumulative_uptime_ms` / `restarts_total` / `deadman_stops_total` read when present (#536), else the soak falls back to sample states / failures; atom observe mode still proposed in `docs/pending/W61_STAGE1_SOAK_LANE_B_GAPS.md` |
 
 Fixed trap (Wave 61 A9): `deploy/env_templates/stage1_7_tokyo.env.example` used to set `APEX_FLEET_PROFILE=tokyo-mev`
 **and** an `APEX_FLEET_ONLY` list naming `sui_mev_bot`. The supervisor intersects the two, so `sui_mev_bot` silently never
@@ -125,12 +125,14 @@ Mid-soak, any sample that shows the supervisor `fleet_live_armed`, a bot `live_a
 |---|---|---|---|
 | `disarmed_invariant` | 0 breaches | — | any breach |
 | `duration` | window ≥ 86 400 s | — | shorter → `INCOMPLETE` |
-| `uptime` | supervisor state `RUNNING` (atom: `IDLE_DISARMED`) in ≥ 98 % of samples | — | < 98 % |
+| `uptime` | supervisor `cumulative_uptime_ms` increase ≥ 98 % of the sampled window (restart-aware); without that field (or for the idle atom): state `RUNNING` (atom: `IDLE_DISARMED`) in ≥ 98 % of samples | — | < 98 % |
 | `no_quarantine_or_halt` | never `QUARANTINED` / `BOT_HALTED` / `GLOBAL_HALTED` / `NOT_DEPLOYED` | — | any |
-| `restarts` | ≤ 6 supervisor-counted failures per 24 h | — | more |
+| `restarts` | ≤ 6 per 24 h: supervisor `restarts_total` increase (any restart: crash, clean exit, deadman); without that field, `total_failures` increase | — | more |
+| `deadman_stops` | supervisor `deadman_stops_total` increase = 0 | > 0 (a hung loop was killed; also counted in `restarts`) | — ; `N/A` without the field |
 | `status_fresh` (heartbeat sleeves) | status younger than 180 s in ≥ 98 % of samples | — | < 98 % |
 | `progress` (heartbeat sleeves) | ≥ 4 distinct status contents per hour | — | fewer |
 | `status_present` (`meme_jito_bot`, `mev_bot_atom`) | status readable at least once | — | never |
+| `loop_heartbeat` (`meme_jito_bot`) | `now − heartbeat_ms` ≤ 45 s (3 × the 15 s heartbeat cadence) in ≥ 98 % of samples, judged on the soak host's clock | no `heartbeat_ms` at all (pre-B10 build: liveness unproven) | < 98 % |
 | `rpc_errors` | ≤ 1 % of readable samples carry an RPC / scanner error | ≤ 5 % | > 5 % |
 | `latency_p95` | ≤ ceiling (mev_bot / v3 / felix 850 ms, sol / meme 1 000 ms, pga / hypercore 2 000 ms, sui / atom 1 500 ms, EVM scanners 3 000 ms) | ≤ 1.5 × ceiling | above; `N/A` when the sleeve publishes no latency |
 | `opportunity_visibility` | > 0 opportunities seen | 0 (quiet market or missing telemetry) | — |
@@ -140,9 +142,19 @@ Plan gates: supervisor status fresh (≤ 60 s) in ≥ 98 % of samples, `GLOBAL_H
 Verdicts: sleeve `PASS` / `PASS_WITH_WARNINGS` / `FAIL` / `INCOMPLETE` / `NOT_SOAKED`; the run is `FAIL` if any gate fails.
 
 Metrics reported per sleeve: opportunities (peak and mean per-sample snapshot, samples with ≥ 1), simulated net profit in
-USD (peak / mean snapshot), latency p50 / p95, restarts, last redacted error, and the metric source (`explicit` verified
-status paths, `generic` documented key scan, or the proposed cumulative `soakMetrics` block). Snapshot values are views of
-each bot's own status file, not cumulative totals; cumulative totals arrive with the Lane B proposal.
+USD (peak / mean snapshot), latency p50 / p95, restarts (+ source), deadman stops, last exit code, uptime source, last
+redacted error, and the metric source (`explicit` verified status paths, `generic` documented key scan, or the cumulative
+`soakMetrics` block). Snapshot values are views of each bot's own status file. When a bot publishes `soakMetrics`
+(`apex.soak_metrics.v1` or `v2`), `cumulative_delta` is the increase of its running totals over the window; a bot restart
+(new `sinceMs`, or a monotone counter dropping) is detected and the post-restart counts are kept (`bot_counter_restarts`).
+
+**Simulated profit is an upper bound, never realised PnL.** It is each bot's own per-cycle simulation, peaked or summed
+over the window (a setup visible for N cycles counts N times), with no competition, inclusion, fill or latency loss
+modelled. The report marks it `≤` and carries `sim_profit_note`.
+
+**`meme_jito_bot` liveness.** The bot's main loop stamps `heartbeat_ms` (its last iteration, PC ms) into
+`keeper_status.json` every 15 s. The soak computes `now − heartbeat_ms` itself and never reads a persisted `loop.alive`
+flag (W61 B10 v1 wrote it as always `true`; `apex.loop_heartbeat.v2` drops it).
 
 ## 7. After a PASS (owner only, unchanged)
 
