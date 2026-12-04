@@ -763,6 +763,9 @@ def routes():
         "/api/live/fleet_reconcile": lambda q: LSF.fleet_reconcile(D.ROOT),
         "/api/live/carry_runner": lambda q: LSF.carry_runner(D.ROOT),
         "/api/live/kernels": lambda q: LSF.kernels(D.ROOT),
+        "/api/live/stage5_7": lambda q: LSF.stage5_7(D.ROOT),
+        "/api/live/ws_health": lambda q: LSF.ws_health(D.ROOT),
+        "/api/live/relay_fanout": lambda q: LSF.relay_fanout(D.ROOT),
     }
 
 

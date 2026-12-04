@@ -92,6 +92,7 @@ Clock: now_ms is this PC's clock (the one the rails use); exchange and block tim
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import re
@@ -105,6 +106,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from . import defi_yield_clmm_exec as defi
+from . import live_status_feeds as status_feeds
 from . import deribit_options_exec as drb
 from . import prediction_markets_exec as pmx
 from .deribit_mt5_pred_transports import (DERIBIT_PRODUCTION_HOST, KALSHI_FEE_RATE, KALSHI_PRODUCTION_HOST,
@@ -157,6 +159,40 @@ class ExecutorInputError(ValueError):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def _published(fn):
+    """Wave 61 B8: after a public workflow returns (or raises), note its receipt on the executor's status board, if it has one. It
+    runs after the sends, does no I/O (the board's writer thread does) and never raises into the trading path: faults are counted."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        try:
+            out = fn(self, *args, **kwargs)
+        except Exception as e:
+            _note_status(self, fn.__name__, None, f"RAISED:{type(e).__name__}")
+            raise
+        _note_status(self, fn.__name__, out)
+        return out
+    return wrapper
+
+
+def _note_status(ex: Any, op: str, receipt: Any, error: Optional[str] = None) -> None:
+    try:
+        st = getattr(ex, "_status", None)
+        if st is not None:
+            st.note(op, receipt, error)
+    except Exception:
+        status_feeds.PUBLISHER.count("errors")
+
+
+def _attach_status(ex: Any, rail: str, status_path: Any) -> None:
+    """status_path (opt-in; the Control Center reads ROOT/state/live/stage5_7_status.json): publish this executor's rail there."""
+    ex._status = None
+    try:
+        board = status_feeds.board_for(status_path, status_feeds.STAGE5_7_SCHEMA)
+        ex._status = None if board is None else status_feeds.RailStatus(rail, ex, board)
+    except Exception:
+        status_feeds.PUBLISHER.count("errors")
 
 
 class ExecutorConfigError(ValueError):
@@ -533,7 +569,7 @@ class DeribitVolLiveExecutor:
                  max_unhedged_delta: Any = Decimal("0"), max_hedge_qty: Any = Decimal("50"), hedge_timeout_ms: int = 5_000,
                  hedge_lookup: Optional[Callable[[HedgeOrder, Mapping[str, Any]], Any]] = None,
                  hedge_position_reader: Optional[Callable[[str], Any]] = None,
-                 option_position_reader: Optional[Callable[[str], Any]] = None) -> None:
+                 option_position_reader: Optional[Callable[[str], Any]] = None, status_path: Any = None) -> None:
         if not isinstance(rail, drb.DeribitOptionsRail):
             raise ExecutorConfigError("rail must be a DeribitOptionsRail")
         require_mainnet_transport(transport, DERIBIT_PRODUCTION_HOST, "deribit transport")
@@ -572,11 +608,13 @@ class DeribitVolLiveExecutor:
         self._halted = False
         self._options: Dict[Tuple[str, str], drb.OptionPosition] = {}
         self._hedges: Dict[Tuple[str, str], HedgePosition] = {}
+        _attach_status(self, "DERIBIT_OPTIONS_VOL_SURFACE", status_path)
 
     # -- state
     def armed(self) -> bool:
         return arm_flag(self._env, STAGE5_ARM_ENV)
 
+    @_published
     def halt(self) -> None:
         """No new risk from this executor or its rail; reductions and flatten_all still go."""
         with self._lock:
@@ -653,6 +691,7 @@ class DeribitVolLiveExecutor:
         return reasons, delta
 
     # -- the workflow
+    @_published
     def execute_option_with_hedge(self, order: drb.OptionOrder, *, option_delta: Any, hedge: HedgeSpec,
                                   margin: Optional[PortfolioMargin]) -> VolExecReceipt:
         """Open one option leg and delta-hedge exactly what fills. option_delta: per-contract delta of the instrument (a call > 0, a put
@@ -837,6 +876,7 @@ class DeribitVolLiveExecutor:
         prev = self._hedges.get(key)
         self._hedges[key] = HedgePosition(pos.symbol, pos.side, add(prev.qty, pos.qty) if prev is not None else pos.qty, pos.spec)
 
+    @_published
     def flatten_all(self, cycle: str, *, option_positions: Optional[Sequence[drb.OptionPosition]] = None,
                     hedge_positions: Optional[Sequence[HedgePosition]] = None,
                     hedge_quotes: Optional[Mapping[str, HedgeSpec]] = None, strategy_id: str = "apex") -> FlattenReceipt:
@@ -1010,7 +1050,7 @@ class PredictionArbLiveExecutor:
                  now_ms: Optional[Callable[[], int]] = None, min_edge_buffer: Any = Decimal("0.01"),
                  polymarket_fee_bps: Any = Decimal("0"), kalshi_fee_rate: Any = KALSHI_FEE_RATE,
                  max_market_notional_usd: Any = Decimal("500"), max_total_notional_usd: Any = Decimal("2000"),
-                 position_reader: Optional[Callable[[str, str, str], Any]] = None) -> None:
+                 position_reader: Optional[Callable[[str, str, str], Any]] = None, status_path: Any = None) -> None:
         if position_reader is not None and not callable(position_reader):
             raise ExecutorConfigError("position_reader must be callable")
         self.position_reader = position_reader
@@ -1039,11 +1079,13 @@ class PredictionArbLiveExecutor:
         self._halted = False
         self._positions: List[ArbPosition] = []
         self.realized_pnl_usd = _ZERO
+        _attach_status(self, "PREDICTION_MARKETS_WEATHER", status_path)
 
     # -- state
     def armed(self) -> bool:
         return arm_flag(self._env, STAGE6_ARM_ENV)
 
+    @_published
     def halt(self) -> None:
         with self._lock:
             self._halted = True
@@ -1155,6 +1197,7 @@ class PredictionArbLiveExecutor:
         return out
 
     # -- the workflow
+    @_published
     def execute_dutch_book_pair(self, leg_a: ArbLeg, leg_b: ArbLeg, *, shares: Any, cycle: str, event_key: str,
                                 strategy_id: str = "arb") -> ArbReceipt:
         with self._lock:
@@ -1288,6 +1331,7 @@ class PredictionArbLiveExecutor:
                   "surplus2": surplus2, "exits_confirmed": all_ok})
         return ArbReceipt(status, why, plan, res1, f1, res2, f2, hedged, tuple(exits), not all_ok)
 
+    @_published
     def settle_market(self, venue: str, market_id: str, resolved_outcome: str) -> SettlementReceipt:
         """Market resolution: each position on (venue, market) pays $1 a share when its outcome won, $0 otherwise. Exact P&L = payout -
         cost - fees; the positions are removed and their notional released."""
@@ -1476,7 +1520,8 @@ class DefiClmmYieldLiveExecutor:
                  eth_call_simulator: Callable[[Mapping[str, Any]], Any], env: Optional[Mapping[str, str]] = None,
                  clock_ms: Optional[Callable[[], int]] = None, emergency_hf_floor: Any = DEFAULT_EMERGENCY_HF_FLOOR,
                  max_hf_telemetry_age_ms: int = 30_000, max_fee_per_gas_wei: int = DEFAULT_MAX_FEE_PER_GAS_WEI,
-                 max_slippage_bp: Any = defi.MAX_SLIPPAGE_BP, signer_address: Optional[str] = None) -> None:
+                 max_slippage_bp: Any = defi.MAX_SLIPPAGE_BP, signer_address: Optional[str] = None,
+                 status_path: Any = None) -> None:
         if not isinstance(rail, defi.DefiYieldClmmRail):
             raise ExecutorConfigError("rail must be a DefiYieldClmmRail")
         chain_id = getattr(relay, "chain_id", None)
@@ -1518,6 +1563,7 @@ class DefiClmmYieldLiveExecutor:
         self._lock = threading.RLock()
         self._jobs: Dict[str, Tuple[Tuple[EvmTx, ...], BundleWindow, str]] = {}
         self._halted = False
+        _attach_status(self, "DEFI_YIELD_ACTIVE_CLMM_LP", status_path)
 
     # -- state
     def armed(self) -> bool:
@@ -1526,6 +1572,7 @@ class DefiClmmYieldLiveExecutor:
     def halted(self) -> bool:
         return self._halted or self.rail.halted()[0]
 
+    @_published
     def halt(self, reason: str = "operator") -> DefiReceipt:
         """Latch HALT on the executor, the rail (journalled rail-wide HALT) and the relay. Never blocked."""
         with self._lock:
@@ -1581,6 +1628,7 @@ class DefiClmmYieldLiveExecutor:
                                                                                   window.max_timestamp))
 
     # -- execution
+    @_published
     def execute_open(self, req: Mapping[str, Any], txs: Sequence[EvmTx], window: BundleWindow) -> DefiReceipt:
         """An opening (SUPPLY, BORROW, DEPOSIT, LOOP, ROTATE_COLLATERAL, BUY_PT / BUY_YT, ADD_LIQUIDITY, REBALANCE_RANGE)."""
         with self._lock:
@@ -1604,6 +1652,7 @@ class DefiClmmYieldLiveExecutor:
                 return DefiReceipt("REFUSED", tuple(reasons))
             return self._run(dict(req), tuple(txs), window, opening=True)
 
+    @_published
     def execute_reduction(self, req: Mapping[str, Any], txs: Sequence[EvmTx], window: BundleWindow) -> DefiReceipt:
         """REPAY / WITHDRAW / DELEVERAGE: never held by arming, HALT or telemetry; only malformed or forbidden transactions stop it."""
         with self._lock:
@@ -1737,6 +1786,7 @@ class DefiClmmYieldLiveExecutor:
             out.append("HF_TELEMETRY_INVALID")
         return out
 
+    @_published
     def check_and_deleverage(self, telemetry: HealthTelemetry, plan: DeleveragePlan) -> DefiReceipt:
         """The emergency watchdog. When it fires: latch HALT on the rail (no new risk) and dispatch plan.action (REPAY / WITHDRAW /
         DELEVERAGE) through the rail as a risk reduction: NEVER blocked by APEX_DEFI_YIELD_LIVE_ARMED=0 or by HALT."""
@@ -1922,6 +1972,7 @@ class DefiClmmYieldLiveExecutor:
             out.append("MINT_AMOUNT_MIN_OUTSIDE_SLIPPAGE")
         return out
 
+    @_published
     def rebalance_clmm_position(self, pos: ClmmPosition, plan: RebalancePlan) -> DefiReceipt:
         """Pull an out-of-range position, harvest its fees and re-mint it around the price, as ONE all-or-nothing bundle
         (decreaseLiquidity -> collect -> mint). An opening: armed, unhalted, simulated before broadcast."""

@@ -65,6 +65,7 @@ from decimal import Decimal, localcontext
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
 
+from . import live_status_feeds as _status_feeds
 from .hl_universal_transport import EXACT, DisarmedHttpBlocked, MalformedVenueResponse, VenueMarginSnapshot, parse_venue_json, to_dec, wire
 
 LIVE_ORDER_CAPABLE = False            # market data and order/fill/margin READS only; no live entry point imports this module
@@ -97,6 +98,7 @@ VENUE_HOSTS: Dict[str, frozenset] = {
 }
 DEFAULT_QUOTE_MAX_AGE_MS = 3_000
 DEFAULT_MARGIN_MAX_AGE_MS = 10_000
+WS_HEALTH_PERIOD_S = 2                # Wave 61 B8: how often an opted-in cache's health is persisted for /api/live/ws_health
 MAX_FUTURE_SKEW_MS = 250              # ts_ms and now_ms are the same clock: anything further ahead means the clock stepped back
 STALE_CONNECTION_MS = 30_000
 MAX_ORDERS_TRACKED = 10_000
@@ -477,7 +479,7 @@ class LiveVenueStateCache:
     marks, connect epochs) is keyed by (venue, conn): conn is the runner's own id ("" for a caller feeding frames directly)."""
 
     def __init__(self, *, max_future_skew_ms: int = MAX_FUTURE_SKEW_MS, stale_connection_ms: int = STALE_CONNECTION_MS,
-                 max_orders: int = MAX_ORDERS_TRACKED):
+                 max_orders: int = MAX_ORDERS_TRACKED, status_path: Any = None):
         for name, v, lo, hi in (("max_future_skew_ms", max_future_skew_ms, 0, 5_000),
                                 ("stale_connection_ms", stale_connection_ms, 1_000, 600_000), ("max_orders", max_orders, 10, 1_000_000)):
             if type(v) is not int or not lo <= v <= hi:
@@ -497,6 +499,14 @@ class LiveVenueStateCache:
         self._epoch: Dict[Tuple[str, str], int] = {}                            # (venue, conn) -> connects so far
         self._conn_ids = 0
         self._health: Dict[str, _VenueHealth] = {v: _VenueHealth() for v in LIVE_WS_VENUES}
+        # Wave 61 B8 (opt-in): the status publisher's thread persists health_snapshot() to status_path every WS_HEALTH_PERIOD_S; no
+        # runner thread ever writes or waits for it (the board holds this cache weakly, so it never keeps it alive).
+        board = _status_feeds.board_for(status_path, _status_feeds.WS_HEALTH_SCHEMA, WS_HEALTH_PERIOD_S)
+        if board is not None:
+            board.set("health", self._status_health)
+
+    def _status_health(self) -> Dict[str, Any]:
+        return self.health_snapshot(time.time_ns() // 1_000_000)
 
     # ------------------------------------------------------------------ connection bookkeeping (the runner calls these)
     def _h(self, venue: str) -> _VenueHealth:
@@ -838,22 +848,49 @@ class LiveVenueStateCache:
     def health_snapshot(self, now_ms: int) -> Dict[str, Any]:
         """Per-venue counters: connected, stale, gaps, reconnects, messages... Counts and ages only: no URL, key, account id or
         order id is ever in it."""
-        out: Dict[str, Any] = {}
+        # The lock is held only to copy (C-level dict / list copies plus one counter copy per venue): every per-quote and per-order
+        # count runs after it is released, so frame ingest and order-path readers never wait on a 10k-order scan (Wave 61 B8 review).
+        # Quotes and margins are frozen snapshots, so reading them unlocked is safe.
         with self._lock:
-            for v, h in self._health.items():
-                quotes = [(k, q) for k, q in self._quotes.items() if k[0] == v]
-                fresh = sum(1 for k, q in quotes if not self._quote_gapped(k, q) and 0 <= now_ms - q.ts_ms <= DEFAULT_QUOTE_MAX_AGE_MS)
-                age = now_ms - h.last_msg_ms if h.last_msg_ms else None
-                m = self._margins.get(v)
-                out[v] = {"connected": h.connected, "stale": (not h.connected) or age is None or age > self.stale_connection_ms,
-                          "last_msg_age_ms": age, "messages": h.messages, "connects": h.connects, "reconnects": h.reconnects,
-                          "connections": sum(1 for (cv, _c) in self._conn_up if cv == v),
-                          "connections_up": sum(1 for (cv, _c), up in self._conn_up.items() if cv == v and up),
-                          "rejected_frames": h.rejected_frames, "invalid_quotes": h.invalid_quotes, "out_of_order": h.out_of_order,
-                          "gaps": h.gaps, "gapped_streams": sum(1 for (gv, _c, _s) in self._gapped if gv == v), "resyncs": h.resyncs,
-                          "errors": h.errors, "control_errors": h.control_errors, "quotes": len(quotes), "fresh_quotes": fresh,
-                          "orders_tracked": sum(1 for (ov, _c) in self._orders if ov == v),
-                          "margin_fresh": m is not None and m.complete and 0 <= now_ms - m.ts_ms <= DEFAULT_MARGIN_MAX_AGE_MS}
+            health = [(v, replace(h)) for v, h in self._health.items()]
+            quotes = list(self._quotes.items())
+            quote_conn = dict(self._quote_conn)
+            gapped = list(self._gapped)
+            conn_up = list(self._conn_up.items())
+            orders = list(self._orders)
+            margins = dict(self._margins)
+        gapset = set(gapped)
+        n_quotes: Dict[str, int] = {}
+        n_fresh: Dict[str, int] = {}
+        for k, q in quotes:
+            v = k[0]
+            n_quotes[v] = n_quotes.get(v, 0) + 1
+            if (v, quote_conn.get(k, ""), q.stream_key) not in gapset and 0 <= now_ms - q.ts_ms <= DEFAULT_QUOTE_MAX_AGE_MS:
+                n_fresh[v] = n_fresh.get(v, 0) + 1
+        n_conns: Dict[str, int] = {}
+        n_up: Dict[str, int] = {}
+        for (cv, _c), up in conn_up:
+            n_conns[cv] = n_conns.get(cv, 0) + 1
+            if up:
+                n_up[cv] = n_up.get(cv, 0) + 1
+        n_gapped: Dict[str, int] = {}
+        for (gv, _c, _s) in gapped:
+            n_gapped[gv] = n_gapped.get(gv, 0) + 1
+        n_orders: Dict[str, int] = {}
+        for (ov, _c) in orders:
+            n_orders[ov] = n_orders.get(ov, 0) + 1
+        out: Dict[str, Any] = {}
+        for v, h in health:
+            age = now_ms - h.last_msg_ms if h.last_msg_ms else None
+            m = margins.get(v)
+            out[v] = {"connected": h.connected, "stale": (not h.connected) or age is None or age > self.stale_connection_ms,
+                      "last_msg_age_ms": age, "messages": h.messages, "connects": h.connects, "reconnects": h.reconnects,
+                      "connections": n_conns.get(v, 0), "connections_up": n_up.get(v, 0),
+                      "rejected_frames": h.rejected_frames, "invalid_quotes": h.invalid_quotes, "out_of_order": h.out_of_order,
+                      "gaps": h.gaps, "gapped_streams": n_gapped.get(v, 0), "resyncs": h.resyncs, "errors": h.errors,
+                      "control_errors": h.control_errors, "quotes": n_quotes.get(v, 0), "fresh_quotes": n_fresh.get(v, 0),
+                      "orders_tracked": n_orders.get(v, 0),
+                      "margin_fresh": m is not None and m.complete and 0 <= now_ms - m.ts_ms <= DEFAULT_MARGIN_MAX_AGE_MS}
         return {"venues": out, "strict_mainnet_only": STRICT_MAINNET_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE, "now_ms": now_ms}
 
 
