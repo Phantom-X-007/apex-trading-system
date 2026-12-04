@@ -546,7 +546,9 @@ def check_w62_evm_signer(root: Path) -> dict[str, Any]:
         errors.append(err)
     elif tree is not None:
         c = _consts(tree.body)
-        _expect_consts(rel, c, {"LIVE_ORDER_CAPABLE": False, "STRICT_MAINNET_ONLY": True}, errors)
+        # live_signers is live-reachable since PR #578 (the HL L1 signer signs mainnet order batches from apex/desk/execution.py),
+        # so its flag is True by design; what keeps the EVM signer safe is the fail-closed call policy checked below.
+        _expect_consts(rel, c, {"LIVE_ORDER_CAPABLE": True, "STRICT_MAINNET_ONLY": True}, errors)
         req = c.get("STAGE7_SIGNER_REQUIRED_KWARGS")
         if not isinstance(req, tuple) or "allowed_calls" not in req:
             errors.append(f"{rel}:STAGE7_SIGNER_REQUIRED_KWARGS_lacks_allowed_calls")

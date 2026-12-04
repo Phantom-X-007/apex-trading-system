@@ -29,6 +29,7 @@ import json
 import os
 import pstats
 import re
+import secrets
 import shutil
 import ssl
 import sys
@@ -612,9 +613,11 @@ _GEOBLOCK_OK = '{"blocked":false,"ip":"203.0.113.7","country":"SG","region":"01"
 
 def _pred_counsel_env(tmp: Path, venue: str) -> Dict[str, str]:
     """Bench-only counsel record (jurisdiction SG, not a legal opinion) in the W62 B2 schema, pinned by its own hash, so an armed
-    opening passes COUNSEL_ELIGIBILITY_REQUIRED. Harmless extra env keys for a transport that predates the gate."""
-    rec: Dict[str, Any] = {"schema": "apex.pred_counsel_record.v1", "venue": venue, "entity": "APEX bench entity", "jurisdiction": "SG",
-                           "counsel": "Bench fixture (not a legal opinion)", "opinion_date": "2026-01-01", "expiry_date": "2099-12-31",
+    opening passes COUNSEL_ELIGIBILITY_REQUIRED. It covers NOW_MS within the 366-day cap, and a per-run token in the entity keeps
+    its pin off the transport's known-fixture list. Harmless extra env keys for a transport that predates the gate."""
+    rec: Dict[str, Any] = {"schema": "apex.pred_counsel_record.v1", "venue": venue,
+                           "entity": f"APEX bench entity {secrets.token_hex(8)}", "jurisdiction": "SG",
+                           "counsel": "Bench fixture (not a legal opinion)", "opinion_date": "2026-07-01", "expiry_date": "2027-07-01",
                            "eligible": True}
     rec["record_sha256"] = hashlib.sha256(json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
                                           .encode("ascii")).hexdigest()
@@ -823,7 +826,7 @@ def b58encode(data: bytes) -> str:
 
 def sol_tx_b64(tag: int) -> str:
     sig = bytes(((tag + i) % 255) + 1 for i in range(64))
-    return base64.b64encode(b"\x01" + sig + b"\x01\x00\x01" + tag.to_bytes(4, "big") * 10).decode()
+    return base64.b64encode(b"\x01" + sig + b"\x01\x00\x01\x02" + bytes(range(1, 33)) + tag.to_bytes(4, "big") * 18).decode()
 
 
 def path_jito() -> BenchPath:

@@ -779,11 +779,18 @@ def _executable_refs(src: str, needle: str) -> list:
     return refs
 
 
+# Offline tools that may import the verifier: the latency bench times it and is itself never live-reachable (LIVE_ORDER_CAPABLE
+# False, asserted below; tests/test_live_reachability.py keeps it out of every live entry point).
+OFFLINE_VERIFIER_IMPORTERS = frozenset({"apex/latency_bench.py", "apex/readiness_doctor_w62.py"})   # the doctor only names its path
+
+
 def test_verifier_is_offline_and_never_imported_by_live_code():
+    for rel in OFFLINE_VERIFIER_IMPORTERS:
+        assert re.search(r"^LIVE_ORDER_CAPABLE(?::\s*bool)?\s*=\s*False", (ROOT / rel).read_text(encoding="utf-8"), re.M), rel
     assert V.LIVE_ORDER_CAPABLE is False and T.LIVE_ORDER_CAPABLE is False
     for base in ("apex", "scripts"):
         for p in (ROOT / base).rglob("*.py"):
-            if p.name == "mt5_ea_verifier.py":
+            if p.name == "mt5_ea_verifier.py" or p.relative_to(ROOT).as_posix() in OFFLINE_VERIFIER_IMPORTERS:
                 continue
             src = p.read_text(encoding="utf-8", errors="replace")
             if "mt5_ea_verifier" not in src:
