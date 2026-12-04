@@ -750,7 +750,7 @@ def _rpc_answer(results: Dict[str, Any]) -> Callable[[str, bytes, Any], Tuple[in
 def path_evm() -> BenchPath:
     from apex.live import live_signers as L
     from apex.live import onchain_relay_transports as R
-    signer = L.EvmEip1559Signer(KEY_A, 1)
+    signer = L.EvmEip1559Signer(KEY_A, 1, allow_any_call=True)          # bench only: live wiring passes allowed_calls (W62 B3)
     usdc, pool = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"
     nonce_it = itertools.count(7)
     calldata = L.aave_v3_supply(usdc, 5_000_000, signer.address)
@@ -1130,7 +1130,7 @@ def proto_evm_fast_sign(private_key_hex: str = KEY_A, chain_id: int = 1) -> Call
     EvmEip1559Signer.build_transaction). Returns (raw_tx, tx_hash), byte-identical to eth_account's."""
     from eth_utils import keccak
     from apex.live import live_signers as L
-    base = L.EvmEip1559Signer(private_key_hex, chain_id)
+    base = L.EvmEip1559Signer(private_key_hex, chain_id, allow_any_call=True)   # bench only (W62 B3)
     sign32, _backend = _secp_signer(private_key_hex)
 
     def sign(tx: Mapping_) -> Tuple[str, str]:
@@ -1220,7 +1220,7 @@ def path_proposals(tmp: Path) -> BenchPath:
              "signatureType": 0}
     pair("poly_eip712_sign_order", lambda: poly.sign_order(order, False), lambda: poly_fast(order, False))
 
-    evm = L.EvmEip1559Signer(KEY_A, 1)
+    evm = L.EvmEip1559Signer(KEY_A, 1, allow_any_call=True)             # bench only (W62 B3)
     evm_fast = proto_evm_fast_sign()
     tx = {"to": "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2", "nonce": 7, "gas": 300_000, "maxFeePerGas": 40 * 10 ** 9,
           "maxPriorityFeePerGas": 2 * 10 ** 9, "value": 0,
