@@ -17,10 +17,15 @@
  *   simulatedNetProfitBaseUnitsTotal {unit: decimal integer STRING} native-unit totals (e.g. "mist", "lamports", "wei")
  *   rpcCallsTotal / rpcErrorsTotal   RPC health observations (one per cycle that used RPC, unless a bot reports calls)
  *   rpc                              {healthy, consecutiveErrors, lastOkMs, lastErrorMs}
- *   errorsTotal / errorsByClass      error classes only (code / name / bot label), never messages, URLs or keys
+ *   errorsTotal / errorsByClass      error classes only (code / name / bot label), never messages, URLs or keys; a
+ *                                    class that looks like it could carry a secret is counted as "Redacted"
  *   scanLatencyMs                    {p50, p95, max, samples, window}: nearest-rank over the last `window` cycles
  *   metricsFaultsTotal               faults inside this module (counted, never raised)
  * No floats are used for money: profit totals are BigInt, serialised as decimal strings.
+ *
+ * Schema compatibility: the `soakMetrics` block shape is unchanged since #534, so it stays `apex.soak_metrics.v1`
+ * (readers that already parse v1 keep working). The separate main-loop heartbeat block from `createLoopHeartbeat` is
+ * versioned on its own (`loop.schema`, see LOOP_HEARTBEAT_SCHEMA): v2 removed the writer-side `loop.alive` flag.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -29,6 +34,11 @@ import { randomUUID } from "node:crypto";
 export const SOAK_METRICS_SCHEMA = "apex.soak_metrics.v1";
 export const SOAK_LATENCY_WINDOW = 512;
 export const SOAK_MAX_ERROR_CLASSES = 32;
+/** v1 (#534, unlabelled) carried `loop.alive`; v2 drops it: liveness is judged by the reader, see createLoopHeartbeat. */
+export const LOOP_HEARTBEAT_SCHEMA = "apex.loop_heartbeat.v2";
+/** The fixed class counted for any error class that could carry a URL, credential or token. */
+export const REDACTED_ERROR_CLASS = "Redacted";
+export const MAX_ERROR_CLASS_LEN = 64;
 
 const CLASS_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const UNIT_RE = /^[A-Za-z0-9_]{1,24}$/;
@@ -63,11 +73,37 @@ const formatMicro = (micro) => {
   return `${neg ? "-" : ""}${abs / 1_000_000n}.${String(abs % 1_000_000n).padStart(6, "0")}`;
 };
 
-/** A short, secret-free error class: `code`, else `name`, else the given label. Never the message. */
+// Any run of >= 20 token characters is treated as a possible key / token / hex secret, unless it is a plain identifier:
+// `_`-separated words that are each single-case (lower or UPPER, digits allowed) and at most 16 chars, e.g.
+// `ERR_SOCKET_CONNECTION_TIMEOUT` or `erc4626_donation_SCAN_FAILED`. A `-` inside a long run (UUID-style keys) or a
+// mixed-case / long segment (base64url, hex keys) is never an identifier.
+const LONG_RUN_RE = /[A-Za-z0-9_-]{20,}/g;
+const IDENT_SEGMENT_RE = /^(?:[a-z0-9]{1,16}|[A-Z0-9]{1,16})$/;
+const isIdentifierRun = (run) => !run.includes("-") && run.split("_").every((seg) => seg === "" || IDENT_SEGMENT_RE.test(seg));
+
+/** True when a raw error class could carry a URL, a credential or a token (it is then counted as REDACTED_ERROR_CLASS). */
+export function looksSecret(raw) {
+  const s = String(raw);
+  if (s.length > MAX_ERROR_CLASS_LEN || s.includes("://") || s.includes("@")) return true;
+  // runs are checked after the same sanitising the class gets, so `/`-separated pieces cannot hide by being short
+  const runs = s.replace(/[^A-Za-z0-9_.:-]/g, "_").match(LONG_RUN_RE) ?? [];
+  return runs.some((run) => !isIdentifierRun(run));
+}
+
+/**
+ * A short, secret-free error class: `code`, else `name`, else the given label. Never the message. A value that could
+ * carry a secret (contains `://` or `@`, is longer than MAX_ERROR_CLASS_LEN, or holds a >= 20-char token-like run that
+ * is not a plain identifier) becomes REDACTED_ERROR_CLASS instead of a sanitised copy of the secret.
+ */
 export function errorClass(err, fallback = "Error") {
-  const raw = typeof err === "string" ? err : err?.code ?? err?.name ?? fallback;
-  const s = String(raw).replace(/[^A-Za-z0-9_.:-]/g, "_").slice(0, 64);
-  return CLASS_RE.test(s) ? s : "Error";
+  try {
+    const raw = typeof err === "string" ? err : err?.code ?? err?.name ?? fallback;
+    if (looksSecret(raw)) return REDACTED_ERROR_CLASS;
+    const s = String(raw).replace(/[^A-Za-z0-9_.:-]/g, "_");
+    return CLASS_RE.test(s) ? s : "Error";
+  } catch {
+    return "Error";
+  }
 }
 
 const nearestRank = (sorted, pct) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((pct / 100) * sorted.length) - 1))];
@@ -229,9 +265,14 @@ export class SoakMetrics {
 export const elapsedMs = (startNs, endNs = process.hrtime.bigint()) => Number(endNs - startNs) / 1e6;
 
 /**
- * Main-loop liveness for a bot that otherwise writes only on change (meme_jito_bot).
+ * Main-loop heartbeat for a bot that otherwise writes only on change (meme_jito_bot).
  * `beat()` is called by the loop itself; `block()` reports `heartbeat_ms` = the last loop iteration (NOT the write
  * time), so a writer that keeps running while the loop is stuck can never make the loop look alive.
+ *
+ * Liveness is deliberately NOT persisted (`apex.loop_heartbeat.v2` removed v1's `loop.alive`): the writer stamps a beat
+ * and writes in the same iteration, so any flag it computes is always true on disk. The READER judges liveness as
+ * `reader_now_ms - heartbeat_ms <= threshold` on its own clock; `maxLoopGapMs` is only the writer's suggested threshold.
+ * A null `heartbeat_ms` means the loop has never iterated (not alive).
  */
 export function createLoopHeartbeat({ nowFn = Date.now, maxLoopGapMs = 60_000 } = {}) {
   let iterations = 0;
@@ -243,8 +284,7 @@ export function createLoopHeartbeat({ nowFn = Date.now, maxLoopGapMs = 60_000 } 
     },
     block(nowMs = nowFn()) {
       const writtenMs = Math.floor(Number(nowMs)) || 0;
-      const alive = lastLoopMs !== null && writtenMs - lastLoopMs >= 0 && writtenMs - lastLoopMs <= maxLoopGapMs;
-      return { heartbeat_ms: lastLoopMs, loop: { iterations, lastLoopMs, writtenMs, maxLoopGapMs, alive } };
+      return { heartbeat_ms: lastLoopMs, loop: { schema: LOOP_HEARTBEAT_SCHEMA, iterations, lastLoopMs, writtenMs, maxLoopGapMs } };
     },
   };
 }

@@ -9,6 +9,9 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  LOOP_HEARTBEAT_SCHEMA,
+  MAX_ERROR_CLASS_LEN,
+  REDACTED_ERROR_CLASS,
   SOAK_LATENCY_WINDOW,
   SOAK_MAX_ERROR_CLASSES,
   SOAK_METRICS_SCHEMA,
@@ -17,6 +20,7 @@ import {
   createThrottledJsonWriter,
   decimalToMicro,
   errorClass,
+  looksSecret,
   writeJsonAtomic,
 } from "../../soak_metrics.mjs";
 
@@ -143,6 +147,48 @@ describe("counters, errors and latency", () => {
     assert.equal(errorClass({}), "Error");
   });
 
+  it("errorClass never turns a URL, credential or token into a class", () => {
+    const leaky = [
+      "x_https://eth.g.alchemy.com/v2/KEY",
+      "https://mainnet.helius-rpc.com/?api-key=abc",
+      "wss://host/ws",
+      "user:pass@rpc.example.com",
+      "someone@example.com",
+      "RPC_aB3dE5gH7jK9mN1pQ3sT5vX7z", // base64url-ish run (mixed case)
+      "KEY_0123456789abcdef0123456789abcdef", // 32-hex Infura-style segment
+      "6f9619ff-8b86-d011-b42d-00cf4fc964ff", // UUID-style key (Helius)
+      "tok/aBcDeFgHiJ/kLmNoPqRsTuV", // pieces joined by sanitising still form a mixed-case run
+      "E".repeat(MAX_ERROR_CLASS_LEN + 1),
+    ];
+    for (const raw of leaky) {
+      assert.equal(errorClass(raw), REDACTED_ERROR_CLASS, raw);
+      assert.equal(errorClass({ code: raw }), REDACTED_ERROR_CLASS, raw);
+      assert.equal(looksSecret(raw), true, raw);
+    }
+    const err = Object.assign(new Error("boom https://eth.g.alchemy.com/v2/KEY"), { code: "x_https://eth.g.alchemy.com/v2/KEY" });
+    const m = new SoakMetrics();
+    m.recordError(err);
+    m.recordCycle({ errors: ["https://rpc/abcdefghijklmnopqrstuvwxyz0123"] });
+    const b = m.snapshot({ force: true });
+    assert.deepEqual(b.errorsByClass, { [REDACTED_ERROR_CLASS]: 2 });
+    assert.doesNotMatch(JSON.stringify(b), /alchemy|https|KEY|abcdefghij/);
+  });
+
+  it("errorClass keeps plain codes, names and bot labels", () => {
+    for (const ok of [
+      "ECONNREFUSED", "ERR_SOCKET_CONNECTION_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "TELEMETRY_WRITE_FAILED",
+      "RPC_PROBE_UNAVAILABLE", "erc4626_donation_SCAN_FAILED", "liquidation_keeper_error", "TypeError", "-32000",
+      "E".repeat(MAX_ERROR_CLASS_LEN - 50),
+    ]) {
+      assert.equal(errorClass(ok), ok, ok);
+      assert.equal(looksSecret(ok), false, ok);
+    }
+    assert.equal(errorClass({ code: -32603 }), "-32603");
+    assert.equal(errorClass(new TypeError("x https://k")), "TypeError");
+    assert.equal(errorClass(null, "WRITE_FAILED"), "WRITE_FAILED");
+    assert.equal(errorClass(""), "Error");
+  });
+
   it("p50 / p95 are nearest-rank over a rolling window", () => {
     const m = new SoakMetrics({ window: 100 });
     for (let i = 1; i <= 100; i++) m.recordCycle({ latencyMs: i });
@@ -241,20 +287,33 @@ describe("main-loop heartbeat", () => {
     assert.equal(b.heartbeat_ms, 2_000);
     assert.equal(b.loop.lastLoopMs, 2_000);
     assert.equal(b.loop.writtenMs, 2_500);
-    assert.equal(b.loop.alive, true);
+    assert.equal(b.loop.schema, LOOP_HEARTBEAT_SCHEMA);
+    assert.equal(b.loop.schema, "apex.loop_heartbeat.v2");
+    assert.equal("alive" in b.loop, false, "liveness is the reader's call: now - heartbeat_ms");
+  });
+
+  it("no writer-side liveness flag: beat and write in one iteration share nowMs, so it could only ever say true", () => {
+    const hb = createLoopHeartbeat({ maxLoopGapMs: 60_000 });
+    hb.beat(10_000);
+    const b = hb.block(10_000);
+    assert.deepEqual(Object.keys(b.loop).sort(), ["iterations", "lastLoopMs", "maxLoopGapMs", "schema", "writtenMs"]);
+    assert.equal(b.heartbeat_ms, 10_000);
+    // what a reader does: its own clock minus the stamp, against its own threshold
+    const readerAlive = (nowMs, threshold) => b.heartbeat_ms !== null && nowMs - b.heartbeat_ms >= 0 && nowMs - b.heartbeat_ms <= threshold;
+    assert.equal(readerAlive(10_000 + 45_000, 45_000), true);
+    assert.equal(readerAlive(10_000 + 45_001, 45_000), false);
   });
 
   it("writer-only liveness is never reported as a live loop", () => {
     const hb = createLoopHeartbeat({ maxLoopGapMs: 60_000 });
     let b = hb.block(5_000); // a writer that runs before the loop ever iterated
     assert.equal(b.heartbeat_ms, null);
-    assert.equal(b.loop.alive, false);
+    assert.equal(b.loop.iterations, 0);
     hb.beat(10_000);
     b = hb.block(10_000 + 60_001); // the writer keeps going, the loop stopped
     assert.equal(b.heartbeat_ms, 10_000, "stamp stays at the last loop iteration, not the write time");
     assert.equal(b.loop.iterations, 1);
-    assert.equal(b.loop.alive, false);
-    b = hb.block(9_000); // a write stamped before the last loop (clock skew) is not proof of life either
-    assert.equal(b.loop.alive, false);
+    assert.equal(b.loop.writtenMs, 70_001);
+    assert.equal("alive" in b.loop, false);
   });
 });

@@ -725,14 +725,15 @@ export async function runOnce({
     }
     if (feed?.ticks.length || !pathPresent(path)) save(path, book);
     flush(stateDir, path, book);
-    if (onRecords && records.length) {
-      try { onRecords(records); } catch { /* observer failure never breaks the runner */ }
-    }
     // Armed only: the decided records are durable on the tape now; every entry_intent (M2 included) and exit trigger
     // goes to the live executor, which journals each signed bundle before sending it (lookup first, no resend).
     if (live) {
       if (records.length) await live.onRecords(records);
       else await live.tick();
+    }
+    // Soak observer (W61 B10) runs only after the live executor: metrics never sit ahead of the send path.
+    if (onRecords && records.length) {
+      try { onRecords(records); } catch { /* observer failure never breaks the runner */ }
     }
     const halted = haltPresent(stateDir);
     const telemetry = probe && !halted ? await probeNetwork(env, fetcher) : {};
@@ -1162,7 +1163,9 @@ export async function main(args, { env = process.env, log = console.log, signals
     let lastSequence = null;
     // W61 B10: soak totals + main-loop heartbeat. `heartbeat_ms` is the last loop iteration (not the write time); the
     // block is committed only after its own throttled atomic write succeeds, so a failed heartbeat write is counted,
-    // never raised, and never makes the on-change write below differ from disk.
+    // never raised, and never makes the on-change write below differ from disk. Liveness is NOT persisted: the reader
+    // judges it as (its own now - heartbeat_ms) against its threshold (beat and write share one nowMs here, so any
+    // writer-side flag would always read true).
     const soak = new SoakMetrics({ snapshotMinMs: 0 });
     const heartbeat = createLoopHeartbeat({ maxLoopGapMs: Math.max(60_000, pollMs * 4) });
     const heartbeatWriter = createThrottledJsonWriter({
