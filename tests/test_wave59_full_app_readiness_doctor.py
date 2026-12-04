@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from apex import full_app_readiness_doctor as DOC
+from apex import readiness_doctor_w62 as W62
 from apex.app import version as APP_VERSION
 from scripts import check_lane_guard as LG
 
@@ -23,6 +24,10 @@ _RAW_HEX64_RE = re.compile(r"(?<![0-9a-fA-F])0x[0-9a-fA-F]{64}(?![0-9a-fA-F])")
 _SECRET_LEAK_RE = re.compile(
     r"(?:\bsk-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{16,}|\bAKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY|\bBearer\s+[A-Za-z0-9._~+/=-]{16,})"
 )
+
+
+def _plenty_disk(_path: str):
+    return shutil._ntuple_diskusage(500 * 1024 ** 3, 100 * 1024 ** 3, 400 * 1024 ** 3)
 
 
 def _check_map(report: dict) -> dict[str, dict]:
@@ -70,6 +75,7 @@ def _clone_doctor_repo(dst: Path) -> Path:
         "scripts/check_lane_guard.py",
         ".github/CODEOWNERS",
         "apex/desk/intafaced_adapter.py",
+        *W62.W62_INSPECTED_FILES,
     }
     for rel in sorted(rels):
         src = ROOT / rel
@@ -89,7 +95,7 @@ def test_module_is_pure_lane_a_and_has_zero_apex_live_imports():
     assert DOC.EXECUTION_MODE == "PAPER_SHADOW_ONLY"
     assert DOC.VIEWER_SAFE is True
     assert DOC.THREE_PLANE_ISOLATED is True
-    assert DOC.SCHEMA == "apex.full_app_readiness_doctor.v1"
+    assert DOC.SCHEMA == "apex.full_app_readiness_doctor.v2"
 
     assert LG.is_lane_a_code("apex/full_app_readiness_doctor.py") is True
     assert LG.is_lane_b("apex/full_app_readiness_doctor.py") is False
@@ -119,7 +125,8 @@ def test_real_repo_cli_default_ascii_and_full_security_audit():
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     out = proc.stdout
     assert "VERDICT: READY_DISARMED" in out
-    assert "14/14 PASS, 0 WARN, 0 FAIL" in out
+    # Wave 62: 32 checks; every hard check passes (advisory WARNs -- stale native build, owner switches, disk -- vary per host)
+    assert re.search(r"Checks: \d+/32 PASS, \d+ WARN \(\d+ advisory\), 0 FAIL \| Hard: (\d+)/\1 PASS", out), out[:600]
     assert "7/7 PASS, 0 violations" in out
     assert "OWNER GO-LIVE ACTION ITEMS:" in out
     # Pure color-free ASCII output
@@ -150,20 +157,17 @@ def test_real_repo_cli_json_schema_viewer_safe_and_deterministic():
 
     data1 = json.loads(proc1.stdout)
     data2 = json.loads(proc2.stdout)
-    assert data1["schema"] == "apex.full_app_readiness_doctor.v1"
+    assert data1["schema"] == "apex.full_app_readiness_doctor.v2"
     assert data1["overall_verdict"] == "READY_DISARMED"
     assert data1["viewer_safe"] is True
     assert data1["paper_shadow_only"] is True
     assert data1["live_order_capable"] is False
     assert data1["three_plane_isolated"] is True
     assert data1["security_audit_skipped"] is True
-    assert data1["summary"] == {
-        "total_checks": 14,
-        "passed": 14,
-        "warned": 0,
-        "failed": 0,
-        "any_armed": False,
-    }
+    summary = data1["summary"]
+    assert summary["total_checks"] == 32 and summary["failed"] == 0 and summary["any_armed"] is False
+    assert summary["hard_passed"] == summary["hard_checks"] and summary["hard_warned"] == 0
+    assert summary["warned"] == summary["advisory_warned"]
     assert data1["content_sha256"] == data2["content_sha256"]
     assert len(data1["content_sha256"]) == 64
     assert isinstance(data1["owner_action_items"], list) and len(data1["owner_action_items"]) >= 3
@@ -172,7 +176,7 @@ def test_real_repo_cli_json_schema_viewer_safe_and_deterministic():
 def test_readiness_doctor_is_strictly_read_only(tmp_path: Path):
     repo = _clone_doctor_repo(tmp_path / "repo")
     assert not (repo / "state").exists()
-    rep = DOC.run_readiness_doctor(repo, skip_audit=True)
+    rep = DOC.run_readiness_doctor(repo, skip_audit=True, env={}, disk_usage=_plenty_disk)
     assert rep["overall_verdict"] == DOC.VERDICT_READY_DISARMED
     assert not (repo / "state").exists()
 
