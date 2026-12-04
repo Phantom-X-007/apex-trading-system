@@ -831,7 +831,7 @@ def sw_precache_list() -> list:
 
 def test_the_shell_name_is_untouched_and_the_precache_is_exactly_the_twenty_v2_assets():
     text = SW.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v26-5";' in text
+    assert 'const SHELL = "apex-shell-v26-6";' in text
     listed = sw_precache_list()
     expected_all = sorted([f"/v2/{n}" for n in REQUIRED_V2] + REQUIRED_ART)
     assert sorted(listed) == expected_all and len(listed) == len(set(listed)) == len(REQUIRED_V2) + len(REQUIRED_ART)
@@ -863,7 +863,7 @@ let net = async () => new R("net");
 const fetched = [];
 const listeners = {};
 const ctx = { URL, Response: R, location: { origin: ORIGIN },
-  caches: { async open() { return cache; }, async keys() { return ["apex-shell-v26-5"]; }, async delete() { return true; } },
+  caches: { async open() { return cache; }, async keys() { return ["apex-shell-v26-6"]; }, async delete() { return true; } },
   fetch: async (req) => { fetched.push(typeof req === "string" ? req : req.url); return net(req); },
   self: { addEventListener(n, f) { listeners[n] = f; }, skipWaiting() { ctx.skipped = true; }, clients: { async claim() {}, async matchAll() { return []; } } },
   setTimeout, clearTimeout, Date, Promise };

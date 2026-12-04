@@ -747,8 +747,13 @@
       } catch (e) { /* torn topic frame */ }
     }
   }
-  function isInvestorPreview() {
-    try { return typeof sessionStorage !== "undefined" && sessionStorage && sessionStorage.getItem("apexPreview") === "investor"; }
+  function isInvestorPreview() {      // W63 E2: the owner's page the server marked as the preview (meta apex-preview), or the in-app toggle
+    try {
+      const m = typeof document !== "undefined" && document.querySelector ? document.querySelector('meta[name="apex-preview"]') : null;
+      const r = typeof document !== "undefined" && document.querySelector ? document.querySelector('meta[name="apex-role"]') : null;
+      if (m && r && r.getAttribute("content") === "owner" && m.getAttribute("content") === "investor") return true;
+      return typeof sessionStorage !== "undefined" && sessionStorage && sessionStorage.getItem("apexPreview") === "investor";
+    }
     catch (e) { return false; }
   }
   // Wave 42-F: in the licensed APEX TERMINAL edition the stream is read through the server's own licensed projection (server.py
