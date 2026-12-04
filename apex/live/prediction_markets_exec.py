@@ -527,6 +527,65 @@ class BinaryPosition:
 
 
 JOURNAL_FORMAT = "apex.hash_chain_jsonl.v1"
+# Windows byte-range locks are mandatory: the lock is one byte far past the (empty) lock file's end, so reading it never trips on it.
+JOURNAL_LOCK_OFFSET = 1 << 30
+_JOURNAL_OS_LOCKS: Dict[str, int] = {}
+
+
+class JournalLocked(JournalError):
+    """Another process holds this journal's writer lock: nothing is written, so openings are refused (JOURNAL_WRITE_FAILED) and
+    reductions still go, as on any journal write failure."""
+    reason = "JOURNAL_LOCKED"
+
+
+def _journal_os_lock(path: Path) -> None:
+    """An exclusive, non-blocking OS lock on <journal>.lock (msvcrt.locking on Windows, fcntl.flock elsewhere), taken at this process's
+    first append to the journal and held for the life of the process; the OS drops it when the process dies. The append-only journal
+    cuts the file back to the offset it expects before writing, so a second writer process would cut the other's fsync'd record:
+    one writer process per journal. Reading is never locked. Another holder raises JournalLocked."""
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _PATH_LOCKS_GUARD:
+        if key in _JOURNAL_OS_LOCKS:
+            return
+        lock = path.with_name(path.name + ".lock")
+        if lock.is_symlink():
+            raise JournalTampered(f"{lock.name}: a symlink, refused")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        except OSError as e:
+            raise JournalError(f"{lock.name}: {type(e).__name__}") from None
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, JOURNAL_LOCK_OFFSET, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            raise JournalLocked(f"{path.name}: held by another process (one writer process per journal)") from None
+        _JOURNAL_OS_LOCKS[key] = fd
+
+
+def _journal_os_unlock(path: Union[str, Path]) -> None:
+    """Drops this process's OS lock on a journal. Never called on a live path (the lock is held for the life of the process); it
+    stands in for a process exit in tests."""
+    with _PATH_LOCKS_GUARD:
+        fd = _JOURNAL_OS_LOCKS.pop(os.path.normcase(os.path.abspath(str(path))), None)
+        if fd is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, JOURNAL_LOCK_OFFSET, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 class AppendOnlyChainJournal(HashChainJournal):
@@ -541,7 +600,12 @@ class AppendOnlyChainJournal(HashChainJournal):
     is unreadable as a whole (no header, a zero-filled file) reads from its .bak, the owner is told, and the next append rewrites
     both copies; with no good .bak it is JournalError. The one new case: a final line with no newline is an append whose fsync
     never returned (nothing was sent after it), so it is left out and cut off before the next append. The .bak is appended after
-    the journal's fsync, so it is never ahead of it; a .bak that lost its unsynced tail is behind, which is allowed.
+    the journal's fsync, so it is never ahead of it; a .bak that lost its unsynced tail is behind, which is allowed, and so is one
+    whose mirror append failed mid-run: either way the next append rewrites the .bak whole from the verified records (temp, fsync,
+    replace), never at its end, which would skip the records it lost and break its chain. A .bak that cannot be rewritten stays an
+    older prefix and never blocks the journal. One writer process per journal: an OS lock on <journal>.lock, held from the first
+    append for the life of the process (_journal_os_lock); another process's appends raise JournalLocked, so its openings are
+    refused and its reductions still go.
     A journal in the kernel's single-document format is read as it always was and rewritten as JSONL (both copies) at its next
     append; the kernel's reader refuses a JSONL journal (JOURNAL_UNREADABLE / JOURNAL_TAMPERED), so a downgrade fails closed."""
 
@@ -553,7 +617,7 @@ class AppendOnlyChainJournal(HashChainJournal):
         self._sig: Any = None
         self._sizes = (0, 0)                  # whole-record bytes of the journal and its .bak, where the next append starts
         self._rewrite = True                  # both copies must be (re)written as JSONL before the next append
-        self._bak_ok = True                   # a failed .bak append stops the mirror for this object: the .bak stays a prefix
+        self._bak_stale = False               # the .bak is behind or torn: the next append rewrites it whole (never at its end)
 
     @staticmethod
     def _stat(p: Path) -> Optional[Tuple[int, int, int]]:
@@ -597,7 +661,7 @@ class AppendOnlyChainJournal(HashChainJournal):
         if sig[0] is None:
             if sig[1] is not None:
                 raise JournalTampered(f"{self.path.name}: missing while its .bak exists")     # deleted history is not "no history"
-            recs, sizes, rewrite = [], (0, 0), True
+            recs, sizes, rewrite, bak_stale = [], (0, 0), True, False
         else:
             try:
                 recs, good, jsonl = self._parse(self._read(self.path), self.path.name)
@@ -609,23 +673,28 @@ class AppendOnlyChainJournal(HashChainJournal):
                 except (ValueError, UnicodeDecodeError):
                     raise JournalError(f"{self.path.name}: unreadable, and no good .bak") from None
                 self._notify(f"APEX: {self.path} could not be read; its .bak was read instead and the next record rewrites it.")
-                sizes, rewrite = (0, 0), True
+                sizes, rewrite, bak_stale = (0, 0), True, False
             else:
-                bak_good, bak_jsonl = 0, False
+                bak_good, bak_jsonl, bak_stale = 0, False, True               # no .bak beside the journal: written whole
                 if sig[1] is not None:
+                    bak_raw = self._read(self.bak)
                     try:
-                        bak_recs, bak_good, bak_jsonl = self._parse(self._read(self.bak), self.bak.name)
+                        bak_recs, bak_good, bak_jsonl = self._parse(bak_raw, self.bak.name)
                     except (ValueError, UnicodeDecodeError):
                         raise JournalTampered(f"{self.bak.name}: unreadable beside a readable journal") from None
                     if len(bak_recs) > len(recs):
                         raise JournalTampered(f"{self.path.name}: behind its .bak (cut or rolled back)")
                     if any(a.get("hash") != b.get("hash") for a, b in zip(recs, bak_recs)):
                         raise JournalTampered(f"{self.path.name}: diverges from its .bak")
-                sizes, rewrite = (good, bak_good), not (jsonl and bak_jsonl)
+                    # Behind (it lost its unsynced tail) or torn: appending at its end would skip the records it lost and break
+                    # its chain at the next restart, so the next append rewrites it whole from the verified journal.
+                    bak_stale = not bak_jsonl or len(bak_recs) < len(recs) or bak_good < len(bak_raw)
+                sizes, rewrite = (good, bak_good), not jsonl
         by_cloid: Dict[str, List[Dict[str, Any]]] = {}
         for r in recs:
             by_cloid.setdefault(r.get("cloid"), []).append(r)
         self._by_cloid, self._sizes, self._rewrite, self._sig, self._recs = by_cloid, sizes, rewrite, sig, recs
+        self._bak_stale = bak_stale and not rewrite
 
     def _current(self) -> List[Dict[str, Any]]:
         self._refuse_links()
@@ -679,13 +748,14 @@ class AppendOnlyChainJournal(HashChainJournal):
 
     def append(self, event: str, cloid: str, ts_ms: int, data: Mapping[str, Any]) -> Dict[str, Any]:
         with self.lock:
+            _journal_os_lock(self.path)       # one writer process per journal, held for the life of this process (JournalLocked)
             recs = self._current()
             try:
                 if self._rewrite:             # a new journal, the kernel's format, or one read from its .bak: both copies as JSONL
                     raw = self._header + b"".join(_canon(r) + b"\n" for r in recs)
                     write_durable(self.path, raw, backup=False)
                     write_durable(self.bak, raw, backup=False)
-                    self._sizes, self._rewrite, self._bak_ok = (len(raw), len(raw)), False, True
+                    self._sizes, self._rewrite, self._bak_stale = (len(raw), len(raw)), False, False
                 prev = recs[-1]["hash"] if recs else self.anchor
                 body = {"seq": len(recs), "ts_ms": int(ts_ms), "prev": prev, "event": str(event), "cloid": str(cloid),
                         "data": _plain(data)}
@@ -697,12 +767,16 @@ class AppendOnlyChainJournal(HashChainJournal):
                 self._recs = None             # what is on disk is unknown: the next use reads it again
                 raise
             bak_size = self._sizes[1]
-            if self._bak_ok:
-                try:
+            try:                              # after the journal's fsync, so the .bak is never ahead of it
+                if self._bak_stale:           # rewritten whole (temp, fsync, replace): an older prefix or every record, never a gap
+                    whole = self._header + b"".join(_canon(r) + b"\n" for r in recs) + line
+                    write_durable(self.bak, whole, backup=False)
+                    bak_size, self._bak_stale = len(whole), False
+                else:
                     self._append_at(self.bak, bak_size, line, False)
                     bak_size += len(line)
-                except OSError:
-                    self._bak_ok = False      # the .bak stays a prefix of the journal (behind is allowed)
+            except OSError:
+                self._bak_stale = True        # the .bak stays a prefix (behind is allowed); the next append rewrites it whole
             rec = json.loads(line.decode("ascii"))
             recs.append(rec)
             self._by_cloid.setdefault(rec["cloid"], []).append(rec)

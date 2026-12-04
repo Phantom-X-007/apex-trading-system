@@ -216,3 +216,111 @@ def test_two_journal_objects_on_one_path_keep_one_chain(tmp_path):
     assert a.submit(_opening(0)).status == pm.DUPLICATE                       # b's record seen by a
     assert a.journal.verify() == (True, "ok") and a.journal.records() == b.journal.records()
     assert len(a.journal.records()) == 13
+
+
+# ===================================================================================================== a .bak behind its journal (Opus P1)
+
+@pytest.mark.parametrize("torn", [False, True])
+def test_bak_behind_then_append_then_restart_still_verifies(tmp_path, torn):
+    r, venue = _seeded(tmp_path, 3)
+    bak = r.journal.bak
+    lines = _lines(bak)
+    bak.write_bytes(b"".join(lines[:-2]) + (lines[-2][:9] if torn else b""))   # power cut after the journal's fsync, before the .bak's
+    r2 = pm_rail(tmp_path, venue)                                             # restart: a .bak behind is allowed
+    assert r2.journal.verify() == (True, "ok") and r2.submit(_opening(7)).status == pm.ACCEPTED
+    assert bak.read_bytes() == r2.journal.path.read_bytes()                   # the first append rewrote the .bak whole, not at its end
+    r3 = pm_rail(tmp_path, venue)                                             # the NEXT restart reads both copies again
+    assert r3.journal.verify() == (True, "ok"), r3.journal.verify()
+    assert r3.submit(_opening(8)).status == pm.ACCEPTED and len(r3.journal.records()) == 10
+    assert pm_rail(tmp_path, venue).journal.verify() == (True, "ok")
+
+
+def test_mid_run_bak_failure_is_repaired_at_the_next_append(tmp_path, monkeypatch):
+    r, venue = _seeded(tmp_path, 2)
+    real = pm.AppendOnlyChainJournal._append_at
+    fails = {"n": 1}
+
+    def flaky(p, at, line, sync):
+        if p.name.endswith(".bak") and fails["n"]:
+            fails["n"] -= 1
+            raise OSError(13, "locked by a virus scanner")
+        return real(p, at, line, sync)
+    monkeypatch.setattr(pm.AppendOnlyChainJournal, "_append_at", staticmethod(flaky))
+    r.journal.append("NOTE", "n0", 1, {})                                     # the journal is durable; the .bak mirror failed once
+    assert len(_lines(r.journal.bak)) < len(_lines(r.journal.path))
+    r.journal.append("NOTE", "n1", 1, {})                                     # the next append rewrites the .bak from the journal
+    assert r.journal.bak.read_bytes() == r.journal.path.read_bytes()
+    assert r.submit(_opening(4)).status == pm.ACCEPTED and r.journal.bak.read_bytes() == r.journal.path.read_bytes()
+    fails["n"] = 1
+    r.journal.append("NOTE", "n2", 1, {})                                     # fails again, then the process dies
+    monkeypatch.undo()
+    assert len(_lines(r.journal.bak)) < len(_lines(r.journal.path))
+    r2 = pm_rail(tmp_path, venue)
+    assert r2.submit(_opening(6)).status == pm.ACCEPTED
+    r3 = pm_rail(tmp_path, venue)
+    assert r3.journal.verify() == (True, "ok") and r3.journal.bak.read_bytes() == r3.journal.path.read_bytes()
+    assert r3.submit(_opening(7)).status == pm.ACCEPTED
+
+
+def test_bak_that_cannot_be_repaired_never_blocks_the_journal(tmp_path, monkeypatch):
+    r, venue = _seeded(tmp_path, 1)
+    r.journal.bak.write_bytes(b"".join(_lines(r.journal.bak)[:-1]))
+    r2 = pm_rail(tmp_path, venue)
+    real_wd = pm.write_durable
+
+    def no_bak(p, *a, **k):
+        if Path(p).name.endswith(".bak"):
+            raise OSError(13, "denied")
+        return real_wd(p, *a, **k)
+    monkeypatch.setattr(pm, "write_durable", no_bak)
+    assert r2.submit(_opening(2)).status == pm.ACCEPTED and r2.submit(_reduction()).status == pm.ACCEPTED
+    assert r2.journal.verify() == (True, "ok")                                # the .bak stays an older prefix: behind, allowed
+    monkeypatch.undo()
+    assert r2.submit(_opening(3)).status == pm.ACCEPTED and r2.journal.bak.read_bytes() == r2.journal.path.read_bytes()
+    assert pm_rail(tmp_path, venue).journal.verify() == (True, "ok")
+
+
+# ===================================================================================================== one writer process (Opus P2)
+
+ROOT = Path(__file__).resolve().parents[1]
+_SECOND_PROCESS = (
+    "import sys, json\nfrom pathlib import Path\nfrom apex.live import prediction_markets_exec as pm\n"
+    "from tests.test_wave51_mt5_deribit_prediction_exec import FakeVenue, pm_order, pm_rail\n"
+    "venue = FakeVenue()\nr = pm_rail(Path(sys.argv[1]), venue)\n"
+    "o = r.submit(pm_order(cycle='2027-01-15T20'))\n"
+    "f = r.submit(pm_order(side='SELL', reduce_only=True, cycle='2027-01-16T20'))\n"
+    "try:\n    r.journal.append('NOTE', 'x', 1, {})\n    j = 'APPENDED'\nexcept pm.JournalError as e:\n    j = e.reason\n"
+    "print(json.dumps([o.status, list(o.reasons), f.status, len(venue.sent), j, r.journal.verify()[0]]))\n")
+
+
+def _second_process(tmp_path) -> List[Any]:
+    import subprocess
+    import sys
+    env = {**os.environ, "PYTHONPATH": str(ROOT)}
+    out = subprocess.run([sys.executable, "-c", _SECOND_PROCESS, str(tmp_path)], cwd=ROOT, env=env, capture_output=True, text=True,
+                         timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_second_process_on_the_journal_refuses_openings_never_reductions(tmp_path):
+    r, _venue = _seeded(tmp_path, 2)
+    before = r.journal.path.read_bytes()
+    opening, reasons, flatten, sent, append, readable = _second_process(tmp_path)
+    assert (opening, reasons) == (pm.REJECTED, ["JOURNAL_WRITE_FAILED"]) and append == "JOURNAL_LOCKED"
+    assert flatten == pm.ACCEPTED and sent == 1 and readable is True          # the reduction went; reading is never locked
+    assert r.journal.path.read_bytes() == before                              # nothing cut, nothing written under the holder
+    assert r.submit(_opening(9)).status == pm.ACCEPTED and r.journal.verify() == (True, "ok")
+    pm._journal_os_unlock(r.journal.path)                                     # the holder exits: the next process may write
+    opening, reasons, flatten, sent, append, readable = _second_process(tmp_path)
+    assert opening == pm.ACCEPTED and append == "APPENDED" and readable is True
+
+
+def test_journal_lock_file_symlink_is_refused(tmp_path, monkeypatch):
+    venue = FakeVenue()
+    r = pm_rail(tmp_path, venue)
+    lock = r.journal.path.with_name(r.journal.path.name + ".lock")
+    real = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == lock or real(self))
+    assert r.submit(_opening(0)).reasons == ("JOURNAL_WRITE_FAILED",) and venue.sent == []
+    assert r.submit(_reduction()).status == pm.ACCEPTED

@@ -173,7 +173,7 @@ def test_arming_flag_must_be_exactly_one(module, tmp_path):
 FORBIDDEN_IMPORTS = {"socket", "ssl", "requests", "urllib", "http", "httpx", "aiohttp", "websocket", "websockets", "ccxt",
                      "MetaTrader5", "web3", "eth_account", "py_clob_client", "subprocess", "asyncio", "pickle"}
 ALLOWED_IMPORTS = {"__future__", "hashlib", "json", "os", "re", "threading", "time", "dataclasses", "datetime", "decimal", "pathlib",
-                   "typing"}
+                   "typing", "msvcrt", "fcntl"}     # the last two: the prediction journal's OS writer lock (W62 H-3), local files only
 
 
 @pytest.mark.parametrize("module", RAILS, ids=lambda m: m.__name__.rsplit(".", 1)[-1])
