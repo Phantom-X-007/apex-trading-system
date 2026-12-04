@@ -820,6 +820,7 @@ def _risk_reduction(action: str, params) -> bool:
 
 class App(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 128                           # W62 E4: listen() backlog; the default 5 could refuse a HALT connection under a burst
     allow_reuse_address = sys.platform != "win32"      # on Windows it would let a second server bind the same port
 
     def __init__(self, addr, tok: str, max_concurrent: int = MAX_CONCURRENT_REQUESTS, owner_reserved: int = None,
@@ -1389,6 +1390,8 @@ class Handler(BaseHTTPRequestHandler):
             if self._kill_only:                              # an overflow slot is for risk reductions only
                 return self._json(503, {"ok": False, "error": "server busy: only HALT, FLATTEN and disarm get through right now"})
             return self._viewer_add(body)
+        if url.path in ("/api/pods/control", "/api/shutdown") and self._kill_only:   # W62 E6: an overflow slot carries HALT/FLATTEN/disarm only
+            return self._json(503, {"ok": False, "error": "server busy: only HALT, FLATTEN and disarm get through right now"})
         if url.path == "/api/pods/control":                  # Wave 23: owner-only independent pod pause/resume, allocation scaling & internal gate toggle (PAPER_SHADOW_ONLY)
             from apex.fund import pod_governance as PG
             try:
