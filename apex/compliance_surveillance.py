@@ -615,6 +615,9 @@ def build_compliance_snapshot(
             "schema": SCHEMA, "now_ms": now_ms, "mandate_id": _mask(policy.mandate_id),
             "paper_shadow_only": PAPER_SHADOW_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE,
             "pretrade_decisions": decisions, "surveillance_alerts": alerts, "rejections": rejections,
+            # W62 A10 (I-6): an affirmative attestation, true only when every row WAS checked for three-plane isolation
+            # (policy.require_three_plane_isolation) and none breached; consumers treat a missing value as not isolated.
+            "three_plane_isolated": policy.require_three_plane_isolation is True and breaches == 0,
             "summary": {
                 "compliance_verdict": verdict, "blocked_openings": blocked,
                 "wash_alerts": counts["WASH_TRADE_ALERT"], "spoofing_alerts": counts["SPOOFING_LAYER_ALERT"],

@@ -350,7 +350,7 @@ def build_audit_certificate_pack(
     ledger_entries: int = 0,
     causality_proofs: Sequence[Mapping] = (),
     data_catalog_sha12: str = "",
-    three_plane_isolated: bool = True,
+    three_plane_isolated: bool = False,  # W62 A10 (I-5): no default attestation; the caller passes evidence-backed True
 ) -> dict:
     _nonnegative_int(now_ms, "now_ms")
     _nonnegative_int(security_checks_passed, "security_checks_passed")

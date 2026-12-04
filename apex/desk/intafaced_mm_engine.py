@@ -2563,6 +2563,52 @@ _CUSTOMER_ORDER_KEY_TOKENS: Tuple[str, ...] = (
 )
 _CUSTOMER_ORDER_VALUE_TOKENS: Tuple[str, ...] = ("customerorder", "customerfill", "customerfund", "customerposition")
 
+# W62 A10 (I-3): the isolation guard is an ALLOWLIST. Every mapping key in an MM input payload, at any depth, must be one of
+# these: APEX's own quoting state and fills, public market data (book, tape, marks, VPIN) and the hedge-plan parameters. An
+# unknown key is refused, so a new customer-derived field cannot slip in under a name the denylist above does not know.
+PERMITTED_ISOLATION_INPUT_KEYS: frozenset = frozenset({
+    # compute_adaptive_mm_quotes / compute_as_quotes inputs (APEX's own state + public data)
+    "symbol", "mid", "sigma", "inventory_units", "max_inventory_units", "gamma", "kappa", "tau", "tick_size", "best_bid",
+    "best_ask", "o2_cascade_pressure", "o2_cascade_direction", "o4_manipulation_alert", "h1_wash_volume_score",
+    "markout_30s_bp", "bid_markout_30s_bp", "ask_markout_30s_bp", "maker_fee_bp", "min_half_spread_bp", "lot_size",
+    "quote_notional_usd", "external_mid", "fee_bp", "toxic_score", "inventory", "max_inventory",
+    # APEX's own orders and fills (its own idempotent ids; never a customer's)
+    "cloid", "client_order_id", "own_fills", "own_inventory", "order_id", "side", "qty", "price", "fill_px", "ref_mid",
+    "fee", "ts_ms", "recv_ms",
+    # public tape / book / marks / toxicity from public data
+    "public_trades", "aggressor_side", "book", "bids", "asks", "levels", "size", "mark_prices", "mid_series", "vpin",
+    "vpin_bucket_usd", "markout_bp",
+    # hedge plan parameters
+    "hedge_band", "external_venues", "max_hedge_notional", "pending_external_hedges", "venue", "priority",
+    "max_notional_usd", "health", "default_symbol",
+})
+
+
+# Values keyed by market symbol (not by field name): their keys are symbols, so only the denylist applies inside them.
+_SYMBOL_KEYED_INPUTS: frozenset = frozenset({"mark_prices", "pending_external_hedges", "own_inventory", "vpin", "mid_series"})
+
+
+def _find_unlisted_input_key(payload: Any, path: str = "$") -> Optional[str]:
+    """Path of the first mapping key not in PERMITTED_ISOLATION_INPUT_KEYS, else None."""
+    if isinstance(payload, Mapping):
+        for k, v in payload.items():
+            child = f"{path}.{k}"
+            if not isinstance(k, str) or k not in PERMITTED_ISOLATION_INPUT_KEYS:
+                return child
+            if k in _SYMBOL_KEYED_INPUTS and isinstance(v, Mapping):
+                if any(not isinstance(sym, str) for sym in v):
+                    return child
+                continue
+            hit = _find_unlisted_input_key(v, child)
+            if hit is not None:
+                return hit
+    elif isinstance(payload, (list, tuple, set, frozenset)):
+        for i, item in enumerate(payload):
+            hit = _find_unlisted_input_key(item, f"{path}[{i}]")
+            if hit is not None:
+                return hit
+    return None
+
 
 def _xd(value: Any, name: str) -> Decimal:
     """Strict exact decimal: Decimal / int / str only. Floats, bools, None, NaN and Inf are refused."""
@@ -2664,7 +2710,8 @@ def verify_three_plane_isolation(
 
     Passes only when ALL hold: the APEX MM address and the Intafaced builder-fee address are both well-formed and
     DIFFERENT (case-insensitive, `0x` prefix ignored); the APEX account mode is `unified`; the builder address mode is
-    `standard`; and `payload` (any extra inputs the caller is about to use) carries no customer-order field or value.
+    `standard`; and `payload` (any extra inputs the caller is about to use) carries no customer-order field or value
+    (denylist, checked first) AND uses only PERMITTED_ISOLATION_INPUT_KEYS at every depth (allowlist, W62 A10 I-3).
     The identifiers are never echoed back, only compared.
     """
     apex_id = _norm_plane_address(apex_mm_addr, "apex_mm_addr")
@@ -2679,6 +2726,9 @@ def verify_three_plane_isolation(
         hit = _find_customer_order_input(payload)
         if hit is not None:
             raise ThreePlaneIsolationError(f"customer-order input rejected at {hit}: APEX never reads customer orders")
+        unlisted = _find_unlisted_input_key(payload)
+        if unlisted is not None:
+            raise ThreePlaneIsolationError(f"input key not on the isolation allowlist at {unlisted}: refused")
     return {
         "isolated": True,
         "distinct_planes": True,
@@ -2687,6 +2737,7 @@ def verify_three_plane_isolation(
         "customer_order_inputs": 0,
         "apex_receives_builder_fee": False,
         "apex_holds_customer_funds": False,
+        "input_guard": "ALLOWLIST",
     }
 
 

@@ -8749,7 +8749,8 @@ def compliance_surveillance_snapshot(path: Optional[Path] = None) -> dict:
     blocked_n = _safe_int(summary.get("blocked_openings"), 0)
     breaches_n = _safe_int(summary.get("three_plane_breaches"), 0)
     iso_raw = raw.get("three_plane_isolated")
-    three_plane_isolated = (breaches_n == 0) and (iso_raw is not False)
+    # W62 A10 (I-6): isolation is shown only when the snapshot affirmatively attests it (missing / non-bool -> not isolated).
+    three_plane_isolated = (breaches_n == 0) and (iso_raw is True)
     ctf = _safe_num(summary.get("cancel_to_fill_ratio"))
     raw_rej = raw.get("rejections") if isinstance(raw.get("rejections"), list) else []
     rej_count = max(_safe_int(summary.get("rejections"), 0), len(raw_rej))
