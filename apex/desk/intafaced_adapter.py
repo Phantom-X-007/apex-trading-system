@@ -1733,6 +1733,10 @@ class IntafacedHouseMM:
         self._last_quote: Optional[QuoteDecision] = None
         self._last_hedge_plan: Optional[HedgePlan] = None
         self._net_client_inventory: Dict[str, float] = {}
+        # W62 A10b (I-2): the house position comes from APEX's OWN MM-account fills (record_fill), never from customer data.
+        self._own_inventory_units: Dict[str, float] = {}
+        self._own_inventory_usd: Dict[str, float] = {}
+        self._inventory_source: str = "NONE"
         self._hedge_marks: Optional[Dict[str, float]] = None
         self._external_hedges: Dict[str, Dict[str, float]] = {}  # venue -> {symbol: confirmed signed position}
         self._fills_count: int = 0
@@ -1783,9 +1787,13 @@ class IntafacedHouseMM:
         self._last_quote = decision
         return decision
 
+    def own_inventory(self, *, usd: bool = False) -> Dict[str, float]:
+        """APEX's own signed MM-account position per symbol, accumulated from record_fill (base units, or USD at fill)."""
+        return dict(self._own_inventory_usd if usd else self._own_inventory_units)
+
     def external_hedge_plan(
         self,
-        net_client_inventory: Union[float, Mapping[str, float]],
+        net_client_inventory: Union[None, float, Mapping[str, float]],
         hedge_band: float,
         external_venues: Sequence[Union[str, ExternalVenueCapacity, Mapping[str, Any]]],
         max_hedge_notional: float,
@@ -1803,6 +1811,11 @@ class IntafacedHouseMM:
         base units with `mark_prices` and USD otherwise. USD-only plans return notional allocations with no
         base quantity. The caller supplies signed remaining quantities for submitted, unconfirmed hedges.
         A new hedge must reduce both the confirmed exposure and the exposure projected after pending fills.
+
+        W62 A10b (I-2, three-plane isolation): pass `net_client_inventory=None` to derive the exposure from APEX's OWN
+        MM-account fills (`record_fill`): clients-long-positive = -(own position), in base units with `mark_prices` and USD
+        otherwise. A caller-supplied figure is still accepted (labelled CALLER_SUPPLIED in the snapshot) and must itself be
+        the mirror of APEX's own position; APEX never reads individual customer orders or positions.
         """
         band = float(hedge_band)
         max_cap = float(max_hedge_notional)
@@ -1821,6 +1834,12 @@ class IntafacedHouseMM:
         pending = {str(k): float(v) for k, v in (pending_external_hedges or {}).items()}
 
         sym_default = default_symbol or self.symbol
+        if net_client_inventory is None:
+            own = self._own_inventory_units if marks is not None else self._own_inventory_usd
+            net_client_inventory = {sym: -pos for sym, pos in own.items()}
+            source = "OWN_FILLS"
+        else:
+            source = "CALLER_SUPPLIED"
         if isinstance(net_client_inventory, Mapping):
             inv_map = {str(k): float(v) for k, v in net_client_inventory.items()}
         else:
@@ -1908,6 +1927,7 @@ class IntafacedHouseMM:
 
         # Update read-only telemetry cache
         self._net_client_inventory = dict(inv_map)
+        self._inventory_source = source
         self._hedge_marks = marks
         self._last_hedge_plan = plan
         return plan
@@ -1935,12 +1955,19 @@ class IntafacedHouseMM:
         ref_mid: float,
         *,
         fee_bp: float = 0.0,
+        symbol: Optional[str] = None,
     ) -> float:
-        """Update realized maker spread capture telemetry from a confirmed fill; returns fill capture in bp."""
+        """Update realized maker spread capture telemetry from a confirmed fill of APEX's OWN MM account (and APEX's own
+        position per symbol, the hedge-plan input since W62 A10b); returns fill capture in bp."""
         s = side.lower()
         if s not in ("buy", "sell"):
             raise ValueError(f"invalid fill side {side!r}")
         notional = abs(float(qty)) * float(fill_px)
+        if math.isfinite(notional) and notional > 0.0:
+            sym = str(symbol) if symbol is not None else self.symbol
+            sign = 1.0 if s == "buy" else -1.0
+            self._own_inventory_units[sym] = self._own_inventory_units.get(sym, 0.0) + sign * abs(float(qty))
+            self._own_inventory_usd[sym] = self._own_inventory_usd.get(sym, 0.0) + sign * notional
         if notional <= 0.0 or ref_mid <= 0.0:
             return 0.0
         gross_bp = ((ref_mid - fill_px) / ref_mid * 1e4) if s == "buy" else ((fill_px - ref_mid) / ref_mid * 1e4)
@@ -2015,6 +2042,8 @@ class IntafacedHouseMM:
             "net_exposure": net_exposure,
             "net_exposure_by_market": net_by_market,
             "net_client_inventory": dict(self._net_client_inventory),
+            "inventory_source": self._inventory_source,
+            "own_inventory_units": dict(self._own_inventory_units),
             "external_hedges": copy.deepcopy(self._external_hedges),
             "quotes": quotes_dict,
             "hedge_gap": hedge_gap,
