@@ -22,8 +22,22 @@ from apex.desk import execution as E
 from apex.desk.execution import LEG_UNSENT, BatchLeg, Order
 from apex.live import live_signers as L
 
-STEPS = {"BTC": (0, 5), "ETH": (1, 4), "SOL": (5, 2), "HYPE": (159, 2), "DOGE": (12, 0), "PUMP": (205, 0), "XRP": (25, 0), "AAVE": (28, 2)}
-MIDS = {"BTC": 97_000.0, "ETH": 3_100.0, "SOL": 150.0, "HYPE": 31.5, "DOGE": 0.31, "PUMP": 0.0035, "XRP": 2.2, "AAVE": 280.0}
+# Asset ids on every msgpack width the action encodes: perps below 256 (uint8), spot at 10000 + index (uint16) and HIP-3 builder-dex
+# perps at 100000 + 10000 * dex + index (uint32: 110000+ the first builder dex, 120000+ the second).
+STEPS = {"BTC": (0, 5), "ETH": (1, 4), "SOL": (5, 2), "HYPE": (159, 2), "DOGE": (12, 0), "PUMP": (205, 0), "XRP": (25, 0), "AAVE": (28, 2),
+         "PURR": (10000, 0), "UBTC": (10142, 5), "HFUN": (10001, 2), "USOL": (10254, 3),
+         "XYZ-NVDA": (110000, 3), "XYZ-TSLA": (110007, 3), "XYZ-GOLD": (110031, 4), "FLX-SPX": (120000, 2), "FLX-OIL": (120013, 1)}
+MIDS = {"BTC": 97_000.0, "ETH": 3_100.0, "SOL": 150.0, "HYPE": 31.5, "DOGE": 0.31, "PUMP": 0.0035, "XRP": 2.2, "AAVE": 280.0,
+        "PURR": 0.21, "UBTC": 97_000.0, "HFUN": 18.4, "USOL": 150.0,
+        "XYZ-NVDA": 182.5, "XYZ-TSLA": 341.0, "XYZ-GOLD": 2_650.0, "FLX-SPX": 6_050.0, "FLX-OIL": 71.3}
+
+
+def is_spot(name: str) -> bool:
+    return 10000 <= STEPS[name][0] < 100000
+
+
+def symbol(name: str) -> str:
+    return f"{name}/USDC" if is_spot(name) else f"{name}/USDC:USDC"
 
 
 @pytest.fixture(autouse=True)
@@ -37,10 +51,12 @@ def offline(monkeypatch):
 
 def market(name: str) -> dict:
     aid, sz = STEPS[name]
-    return {"id": str(aid), "baseId": aid, "symbol": f"{name}/USDC:USDC", "base": name, "quote": "USDC", "settle": "USDC",
-            "baseName": name, "type": "swap", "spot": False, "swap": True, "future": False, "option": False, "linear": True,
-            "inverse": False, "contract": True, "contractSize": 1.0, "active": True,
-            "precision": {"amount": 10.0 ** -sz, "price": 10.0 ** -(6 - sz)},
+    spot = is_spot(name)
+    return {"id": str(aid), "baseId": aid, "symbol": symbol(name), "base": name, "quote": "USDC", "settle": None if spot else "USDC",
+            "baseName": name, "type": "spot" if spot else "swap", "spot": spot, "swap": not spot, "future": False, "option": False,
+            "linear": None if spot else True, "inverse": None if spot else False, "contract": not spot,
+            "contractSize": None if spot else 1.0, "active": True,
+            "precision": {"amount": 10.0 ** -sz, "price": 10.0 ** -((8 if spot else 6) - sz)},
             "limits": {"cost": {"min": 10.0}, "amount": {}, "price": {}, "leverage": {"max": 20}},
             "info": {"szDecimals": sz, "name": name, "baseId": aid}}
 
@@ -75,7 +91,7 @@ def random_legs(rng: random.Random, n: int):
         mid = float(f"{MIDS[coin] * rng.uniform(0.8, 1.25):.5g}")
         side = rng.choice((1, -1))
         cloid = "0x" + f"{rng.getrandbits(128):032x}"
-        legs.append(BatchLeg(Order(coin, side, amount, rng.random() < 0.3, mid, cloid), f"{coin}/USDC:USDC", amount, mid,
+        legs.append(BatchLeg(Order(coin, side, amount, rng.random() < 0.3, mid, cloid), symbol(coin), amount, mid,
                              rng.choice(("0.005", "0.0070", "0.001", "0.003"))))
     if len({l.order.cloid for l in legs}) != len(legs):
         return random_legs(rng, n)
@@ -96,7 +112,7 @@ def test_fast_request_is_byte_identical_to_ccxt_for_2000_random_batches():
         slow_ex.__dict__[E._FAST_SIGNER_ATTR] = False                    # ccxt's path, exactly as before W62
         assert E._fast_hl_signer(fast_ex) is not None and E._fast_hl_signer(slow_ex) is None
         pairs.append((fast_ex, slow_ex, addr))
-    checked = 0
+    checked, seen = 0, set()
     for i in range(2000):
         fast_ex, slow_ex, addr = pairs[i % len(pairs)]
         legs = random_legs(rng, rng.choice((1, 2, 3, 5, 8, 13, 21, 40)))
@@ -114,8 +130,11 @@ def test_fast_request_is_byte_identical_to_ccxt_for_2000_random_batches():
         a, n, x = fast["action"], fast["nonce"], fast["expiresAfter"]
         assert slow_ex.action_hash(a, None, n, x) == L.hl_action_hash(a, n, None, x)
         assert L.recover_hl_l1_signer(a, n, fast["signature"], None, x) == addr
+        seen |= {o["a"] for o in a["orders"]}
         checked += 1
     assert checked >= 1900
+    assert {x for x in seen if x < 256} and {x for x in seen if 10000 <= x < 100000}                 # perps and spot
+    assert {x for x in seen if 110000 <= x < 120000} and {x for x in seen if x >= 120000}            # two HIP-3 builder dexes
 
 
 def test_fast_path_signs_once_and_ccxt_path_twice(monkeypatch):
@@ -206,3 +225,68 @@ def test_fast_batch_goes_out_with_one_expiring_signature():
     assert req["expiresAfter"] == req["nonce"] + int(E.BATCH_EXPIRES_S * 1000) and "vaultAddress" not in req
     assert len(req["signature"]["r"]) == len(req["signature"]["s"]) == 66
     assert L.recover_hl_l1_signer(req["action"], req["nonce"], req["signature"], None, req["expiresAfter"]) == addr
+
+
+# ----------------------------------------------------------------------------------- F6: the cached signer follows the exchange's identity
+def test_sandbox_switched_on_after_ready_falls_back_and_back_off_rebuilds():
+    key, addr = throwaway(random.Random(21))
+    ex = exchange(key, addr)
+    assert E._fast_hl_signer(ex) is not None
+    ex.set_sandbox_mode(True)                                               # the same object now points at testnet
+    legs = random_legs(random.Random(22), 2)
+    req = E.batch_request(ex, legs)
+    assert ex.__dict__[E._FAST_SIGNER_ATTR] is False and "sandbox" in E.FAST_SIGNER_FALLBACKS[-1]
+    # signed by ccxt under the testnet source: it does not recover under mainnet, so the mainnet fast signer was not used
+    assert L.recover_hl_l1_signer(req["action"], req["nonce"], req["signature"], None, req["expiresAfter"]) != addr
+    ex.set_sandbox_mode(False)
+    assert E._fast_hl_signer(ex) is not None
+    req = E.batch_request(ex, legs)
+    assert L.recover_hl_l1_signer(req["action"], req["nonce"], req["signature"], None, req["expiresAfter"]) == addr
+
+
+def test_changed_private_key_rebuilds_and_signs_with_the_new_key():
+    key, addr = throwaway(random.Random(23))
+    key2, addr2 = throwaway(random.Random(24))
+    ex = exchange(key, addr)
+    first = E._fast_hl_signer(ex)
+    assert first is not None and first.address == addr
+    ex.privateKey, ex.walletAddress = key2, addr2
+    req = E.batch_request(ex, random_legs(random.Random(25), 3))
+    assert E._fast_hl_signer(ex).address == addr2
+    assert L.recover_hl_l1_signer(req["action"], req["nonce"], req["signature"], None, req["expiresAfter"]) == addr2
+
+
+def test_key_set_after_a_fallback_rebuilds_and_wallet_change_is_seen():
+    key, addr = throwaway(random.Random(26))
+    ex = exchange(key, addr)
+    ex.privateKey = ""
+    assert E._fast_hl_signer(ex) is None and "no private key" in E.FAST_SIGNER_FALLBACKS[-1]
+    ex.privateKey = key
+    s1 = E._fast_hl_signer(ex)
+    assert s1 is not None and s1.address == addr
+    assert E._fast_hl_signer(ex) is s1                                      # unchanged identity: the cached signer, not a rebuild
+    ex.walletAddress = "0x" + "12" * 20
+    s2 = E._fast_hl_signer(ex)
+    assert s2 is not None and s2 is not s1
+
+
+def test_signer_replaced_after_ready_is_honoured():
+    key, addr = throwaway(random.Random(27))
+    ex = exchange(key, addr)
+    assert E._fast_hl_signer(ex) is not None
+    ex.sign_l1_action = lambda action, nonce, vault=None, expires=None: {"r": "0x" + "2" * 64, "s": "0x" + "2" * 64, "v": 28}
+    assert E.batch_request(ex, random_legs(random.Random(28), 2))["signature"]["r"] == "0x" + "2" * 64
+    assert "replaced" in E.FAST_SIGNER_FALLBACKS[-1]
+
+
+def test_cached_identity_never_holds_the_key_and_a_hand_pinned_fallback_stays():
+    key, addr = throwaway(random.Random(29))
+    ex = exchange(key, addr)
+    assert E._fast_hl_signer(ex) is not None
+    ident = repr(ex.__dict__[E._FAST_SIGNER_ID_ATTR])
+    raw = key[2:] if key.startswith("0x") else key
+    assert raw.lower() not in ident.lower() and raw[:16].lower() not in ident.lower()
+    pinned = exchange(key, addr)
+    pinned.__dict__[E._FAST_SIGNER_ATTR] = False                            # pinned to ccxt by hand (no identity): never rebuilt
+    pinned.privateKey = throwaway(random.Random(30))[0]
+    assert E._fast_hl_signer(pinned) is None and E.FAST_SIGNER_FALLBACKS == []

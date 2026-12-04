@@ -367,8 +367,9 @@ def _remember_clock_offset(address: str, offset_ms: int) -> None:
 # ------------------------------------------------------------------ one fast signature per batch (W62 G-1)
 # ccxt's sign_l1_action costs ~5 ms (pure-Python EIP-712 + ecdsa) and batch_request used to pay it twice: once inside
 # create_orders_request, once again with expiresAfter. apex.live.live_signers.HyperliquidL1Signer signs the same digest in ~50 us.
-# States, per exchange object (cached in ex.__dict__[_FAST_SIGNER_ATTR]):
+# States, per exchange object (cached in ex.__dict__[_FAST_SIGNER_ATTR], with the identity it was built under in _FAST_SIGNER_ID_ATTR):
 #   UNBUILT -> READY (a signer that passed the self-check) | FALLBACK (False: ccxt signs exactly as before, said once on stderr).
+#   READY | FALLBACK -> UNBUILT whenever the exchange's signing identity changes (F6), then built again from the current settings.
 # Invariants
 #   F1 The wire action, nonce and expiresAfter are built by ccxt's own create_orders_request code, unchanged; only its throwaway first
 #      signature is skipped (_NoSignProxy), and the action is then signed ONCE over the same (action, nonce, vault None, expiresAfter).
@@ -377,9 +378,14 @@ def _remember_clock_offset(address: str, offset_ms: int) -> None:
 #   F4 r and s go on the wire in ccxt's own format ("0x" + 64 hex digits), so the request bytes are what ccxt would have sent.
 #   F5 Any error building the signer is FALLBACK, never a crash and never a key in a message; an error while signing a batch is raised
 #      before anything is sent (send_batch reads it as "never signed").
+#   F6 The cached state is used only while the exchange's identity is the one it was built under: the sandbox flags, a one-way
+#      fingerprint of privateKey (never the key), walletAddress, and whether sign_l1_action is replaced on the instance. A later
+#      set_sandbox_mode, a new key or wallet, or a replaced signer rebuilds (or falls back), so a stale signer never signs. A FALLBACK
+#      stored with no identity (pinned by hand) stays FALLBACK: ccxt reads the live settings itself.
 # Failure modes: a ccxt upgrade that changes its hash/encoding fails F3 (FALLBACK, loud); an exchange whose sign_l1_action was replaced
 # on the instance (simulators, tests) keeps that replacement; no key or a non-ccxt exchange keeps ex.sign_l1_action.
 _FAST_SIGNER_ATTR = "_apex_hl_fast_signer"
+_FAST_SIGNER_ID_ATTR = "_apex_hl_fast_signer_id"
 _PROBE_NONCE = 1_700_000_000_000
 _PROBE_ACTION = {"type": "order", "grouping": "na",
                  "orders": [{"a": 0, "b": True, "p": "1", "s": "1", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": "0x" + "0" * 32}]}
@@ -404,10 +410,35 @@ def _wire_sig(sig: Mapping) -> dict:
     return {"r": "0x%064x" % int(str(sig["r"]), 16), "s": "0x%064x" % int(str(sig["s"]), 16), "v": int(sig["v"])}
 
 
+def _hl_sandbox(ex) -> bool:
+    try:
+        return bool((ex.options or {}).get("sandboxMode")) or bool(getattr(ex, "isSandboxModeEnabled", False))
+    except Exception:
+        return True                            # unreadable: treated as sandbox, so the mainnet-only fast signer is not used
+
+
+def _signer_identity(ex) -> tuple:
+    """What the fast signer was built from (F6). The key enters only as a one-way, domain-separated sha256 prefix: never the key."""
+    key = getattr(ex, "privateKey", None)
+    fp = (hashlib.sha256(b"apex.desk.execution.hl_fast_signer.key:" + key.encode("utf-8")).hexdigest()[:32]
+          if isinstance(key, str) else type(key).__name__)
+    wallet = getattr(ex, "walletAddress", None)
+    return (_hl_sandbox(ex), fp, wallet.lower() if isinstance(wallet, str) else type(wallet).__name__,
+            "sign_l1_action" in getattr(ex, "__dict__", {}))
+
+
 def _fast_hl_signer(ex):
-    """The fast signer for this exchange object (built and checked once), or None: ccxt then signs exactly as before."""
-    state = getattr(ex, "__dict__", {}).get(_FAST_SIGNER_ATTR)
-    if state is not None:
+    """The fast signer for this exchange object (built and checked once per signing identity, F6), or None: ccxt then signs exactly
+    as before."""
+    d = getattr(ex, "__dict__", {})
+    state = d.get(_FAST_SIGNER_ATTR)
+    if state is False and _FAST_SIGNER_ID_ATTR not in d:
+        return None                            # FALLBACK pinned by hand: ccxt signs from its live settings
+    try:
+        ident = _signer_identity(ex)
+    except Exception:                          # an identity that cannot be read is never "the same": rebuilt, and that falls back
+        ident = None
+    if state is not None and ident is not None and d.get(_FAST_SIGNER_ID_ATTR) == ident:
         return state or None
     signer, why = None, ""
     try:
@@ -415,9 +446,11 @@ def _fast_hl_signer(ex):
         key = getattr(ex, "privateKey", None)
         if not isinstance(ex, _CcxtHyperliquid):
             why = "not a ccxt hyperliquid exchange"
+        elif ident is None:
+            why = "the exchange's signing settings could not be read"
         elif "sign_l1_action" in ex.__dict__:
             why = "sign_l1_action is replaced on this exchange"
-        elif (ex.options or {}).get("sandboxMode"):
+        elif _hl_sandbox(ex):
             why = "sandbox (testnet) exchange: the fast signer signs mainnet only"
         elif not isinstance(key, str) or not key.strip():
             why = "no private key"
@@ -439,6 +472,10 @@ def _fast_hl_signer(ex):
         print(f"APEX WARNING: Hyperliquid batches signed by ccxt (~5 ms, slow path): {why}", file=sys.stderr, flush=True)
     try:
         ex.__dict__[_FAST_SIGNER_ATTR] = signer or False
+        if ident is not None:
+            ex.__dict__[_FAST_SIGNER_ID_ATTR] = ident
+        else:
+            ex.__dict__.pop(_FAST_SIGNER_ID_ATTR, None)
     except (AttributeError, TypeError):
         pass
     return signer
