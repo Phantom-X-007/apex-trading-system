@@ -125,7 +125,10 @@ def test_universal_strategy_proven_ready_cleaned_and_ws_book_cache_helper():
 
     snap = USIA.build_universal_strategy_registry_snapshot(REPO_ROOT, as_of_ms=BASE_NOW_MS, include_proof=False)
     assert USIA.verify_registry_snapshot(snap) is True
-    assert snap["summary"]["active_strategy_count"] == 73
+    # Wave 62: pinned to the catalog's own count; catalog_derived_counts fails naming any module without a row.
+    pins = USIA.catalog_derived_counts(REPO_ROOT)
+    assert snap["summary"]["active_strategy_count"] == pins["active_strategy_count"]
+    assert snap["summary"]["total_modules"] == pins["total_modules"]
 
 
 def test_live_rail_matrix_verifier_and_data_py_reject_semantic_tamper(tmp_path: Path):
@@ -142,7 +145,7 @@ def test_live_rail_matrix_verifier_and_data_py_reject_semantic_tamper(tmp_path: 
     assert RAILS.verify_live_rail_matrix_snapshot(snap) is True
     loaded = D.live_rail_promotion_matrix_snapshot(st)
     assert loaded["available"] is True and loaded["status"] == "verified"
-    assert loaded["active_strategies_count"] == 73
+    assert loaded["active_strategies_count"] == USIA.catalog_derived_counts(REPO_ROOT)["active_strategy_count"]
 
     # Semantically tamper sticky_bleeder_blocked AND re-seal with a valid dual SHA-256:
     # hardened verifier & apex/app/data.py MUST still fail closed!

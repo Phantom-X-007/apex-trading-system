@@ -623,11 +623,19 @@ def test_viewer_safe_zero_secret_snapshot_and_discoveries_report():
     with pytest.raises(ValueError, match="Viewer-safety invariant violated"):
         ag._assert_viewer_safe_payload({"wallet": "0x" + "ab" * 20})
 
-    # Verify generated discoveries markdown matches live engine snapshot deterministically
+    # Verify generated discoveries markdown matches live engine snapshot deterministically. Wave 62: the snapshot
+    # hash covers every scanned module and docs/pending/*.md, so it is checked on the generator's own render of the
+    # current disk; the committed copy (regenerate with `python -m apex.alpha_genesis_meta_engine --root . --top-k 40
+    # --markdown-out docs/pending/alpha_genesis_wave31_discoveries.md`) is checked for shape and viewer safety.
+    rendered = ag.render_discoveries_markdown(snap1)
+    assert rendered == ag.render_discoveries_markdown(snap2)
+    assert snap1["snapshot_sha256"] in rendered
+    assert "PROMOTE_TO_REGISTERED_TRIAL" in rendered and "Hard Line 1" in rendered
+    assert "C:\\Users\\" not in rendered
     report_path = ROOT / "docs" / "pending" / "alpha_genesis_wave31_discoveries.md"
     assert report_path.is_file(), "Generated discoveries report must exist in docs/pending/"
     report_text = report_path.read_text(encoding="utf-8")
-    assert snap1["snapshot_sha256"] in report_text
+    assert "snapshot_sha256" in report_text
     assert "PROMOTE_TO_REGISTERED_TRIAL" in report_text
     assert "Hard Line 1" in report_text
     assert "C:\\Users\\" not in report_text

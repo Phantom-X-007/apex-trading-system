@@ -2,7 +2,7 @@
 
 > **Deterministic Engine Output** — Generated directly by running `python -X specialize=0 -m apex.alpha_genesis_meta_engine --root .` against this live repository checkout (zero LLM hallucinations, zero live order paths, zero mutations to `docs/HL_EDGE.md` or `apex/trials.py`).
 > **Governance Posture:** `PAPER_SHADOW_ONLY = True` | `LIVE_ORDER_CAPABLE = False` | `REGISTRY_TRIALS = 320` | `Control Center Target = v21.12.0`
-> **Deterministic Fingerprints:** `inventory_sha256 = 67eedf863027d21f...` | `snapshot_sha256 = c5547dc48a8eb8a5...`
+> **Deterministic Fingerprints:** `inventory_sha256 = f6477657d1d9ee6f...` | `snapshot_sha256 = 048c91a9d8564aba...`
 
 ---
 
@@ -12,10 +12,10 @@
 |---|---:|---|
 | `apex/strategies/*.py` | 71 | Offline research/alpha strategy modules (AST read-only scan) |
 | `apex/fund/*.py` | 64 | Fund allocators, certifiers, shadow runners & tamper-evident ledger metadata |
-| `docs/pending/*.md` | 188 | Pre-registered trial drafts, math specs & audit documents |
+| `docs/pending/*.md` | 204 | Pre-registered trial drafts, math specs & audit documents |
 | Closed / Settled Registry (`apex/idea_generator_guard.py`) | 21 | Canonical closed verdicts guarded against redundant re-proposals |
 | Curated Master Strategy Synthesis Seeds | 20 | Documented failures, cost-rejects, TradFi twins & Hard Line 1 boundary seeds |
-| **Total Scanned Inventory Records** | **364** | `inventory_sha256`: `67eedf863027d21f1b4ce09d4269f61891ebfacb485c47fb76b80909b366bc44` |
+| **Total Scanned Inventory Records** | **380** | `inventory_sha256`: `f6477657d1d9ee6f68a70a6a096b25730a4bfd8791805d706497493d81580c24` |
 
 ### Operator & Pre-Mortem Verdict Distribution
 
@@ -306,4 +306,4 @@ Zero spoofing, wash-volume, creator-bundled dump, or oracle-pushing strategies a
 
 - Every `PROMOTE_TO_REGISTERED_TRIAL` verdict authorizes **offline pre-registration** (`docs/pending/<desk>_<slug>.md` -> owner merge to `docs/HL_EDGE.md` + `REGISTRY_TRIALS` increment) followed by `prefix_sha256` causal verification and shadow/paper soak.
 - **Zero live orders, zero mainnet arming, and zero capital allocation** occur from this engine (`PAPER_SHADOW_ONLY = True`, `LIVE_ORDER_CAPABLE = False`).
-- Full snapshot SHA-256: `c5547dc48a8eb8a5eae8df3568b9d79f5862aa6b12a6d8c1c17a03a01ea4e7db`
+- Full snapshot SHA-256: `048c91a9d8564ababc9941cebf0fc3306bc8f092d2377c53de6abb2fb01b2e1f`

@@ -185,8 +185,11 @@ def test_wave33_native_overlay_detector_ast_and_repo_snapshot():
     # Wave 43-A (#403) added apex/ground_truth/g1_g3_public_recorders.py, an active module under the scanned GROUND_TRUTH desk: 139 -> 140, 66 -> 67.
     # Wave 48-C (#431) added apex/fund/hl_sameday_writer.py, an active causal module under the scanned CARRY desk: 140 -> 141, 67 -> 68.
     # Wave 57: carry_exec/ws_book_cache honestly catalogued as SUPPORT_HELPER (149 total modules, 73 active strategies); Wave 61: carry_exec/live_runner is EXECUTION_PLUMBING (150).
-    assert snap["summary"]["total_modules"] == 150
-    assert snap["summary"]["active_strategy_count"] == 73
+    # Wave 62: pinned to the curated catalog's own counts (161 modules, 73 active); a scanned module without a catalog
+    # row fails here with "add a catalog row for apex/..." instead of silently moving the number.
+    pins = USIA.catalog_derived_counts(ROOT)
+    assert snap["summary"]["total_modules"] == pins["total_modules"]
+    assert snap["summary"]["active_strategy_count"] == pins["active_strategy_count"]
     assert snap["summary"]["all_active_fully_covered"] is True
     assert snap["summary"]["wave33_native_overlay_count"] >= 16
 
@@ -222,8 +225,9 @@ def test_16_stage_offline_refresh_emits_registry_and_paper_health(w33e_refresh_b
     assert reg_doc["schema"] == "apex.universal_strategy_registry.v1"
     assert reg_doc["paper_shadow_only"] is True
     assert reg_doc["live_order_capable"] is False
-    assert reg_doc["summary"]["total_modules"] == 150
-    assert reg_doc["summary"]["active_strategy_count"] == 73
+    pins = USIA.catalog_derived_counts(ROOT)  # Wave 62: the catalog's own counts
+    assert reg_doc["summary"]["total_modules"] == pins["total_modules"]
+    assert reg_doc["summary"]["active_strategy_count"] == pins["active_strategy_count"]
     assert reg_doc["summary"]["wave33_native_overlay_count"] >= 16
     _assert_no_raw_floats(reg_doc, "universal_strategy_registry.json")
     assert _verify_canonical_sha256(reg_doc)
@@ -264,9 +268,10 @@ def test_data_py_loaders_viewer_safe_sanitization_and_fail_closed(
 
     assert usr["available"] is True
     assert usr["status"] == "OK"
-    assert usr["summary"]["total_modules"] == 150
+    n_total = USIA.catalog_derived_counts(ROOT)["total_modules"]  # Wave 62: the catalog's own count
+    assert usr["summary"]["total_modules"] == n_total
     assert usr["summary"]["wave33_native_overlay_count"] >= 16
-    assert len(usr["strategies"]) == 150
+    assert len(usr["strategies"]) == n_total
     assert all(bool(s["plain_english_summary"]) for s in usr["strategies"])
     # No host paths leaked in viewer-safe allowlist
     usr_blob = json.dumps(usr)
@@ -389,6 +394,8 @@ def test_node_vm_all_five_v21_14_components_security_and_masking(
 ):
     node = shutil.which("node")
     assert node, "Node.js is required for UI VM verification"
+    pins = USIA.catalog_derived_counts(ROOT)  # Wave 62: the catalog's own counts
+    n_total, n_active = pins["total_modules"], pins["active_strategy_count"]
 
     monkeypatch.setattr(D, "STATE", w33e_refresh_bundle["state_dir"])
     intel = D.intel_summary_snapshot()
@@ -530,7 +537,7 @@ process.stdout.write(JSON.stringify(out));
     for idx in ("1", "2", "3", "4"):
         assert f'data-sysmap-layer="{idx}"' in sm
     assert "6/6 Public Recorders LIVE" in sm
-    assert "150-Module Strategy Estate" in sm
+    assert f"{n_total}-Module Strategy Estate" in sm
     assert "13/13 Native Rust Kernels" in sm
     assert "#/treasury/golive" in sm
     assert "<svg " not in sm and "data-act=" not in sm
@@ -569,10 +576,10 @@ process.stdout.write(JSON.stringify(out));
     assert "LIVE-CAPABLE · ARMED" in out["explainers"]["trading"]
     assert "VIEW-ONLY" in out["explainers"]["strategies"]
 
-    # 150-Module Strategy Organizer (Wave 57 #482: 73 active strategies; carry_exec/ws_book_cache is SUPPORT_HELPER)
+    # Whole-estate Strategy Organizer (Wave 57 #482: carry_exec/ws_book_cache is SUPPORT_HELPER; Wave 62: catalog counts)
     org = out["orgFull"]
     assert 'data-v21-14-strategy-organizer="1"' in org
-    assert "Showing 150 of 150 modules (73 active strategies)" in org
+    assert f"Showing {n_total} of {n_total} modules ({n_active} active strategies)" in org
     assert "W33 Native" in org
     assert "so-upg native" in org and "so-upg wrapper" in org
     assert "data-act=" not in org and "NaN" not in org and "undefined" not in org
@@ -608,6 +615,7 @@ def test_playwright_v21_14_desktop_mobile_all_routes_interactive_and_viewer(
     monkeypatch: pytest.MonkeyPatch,
 ):
     pw = pytest.importorskip("playwright.sync_api")
+    n_total = USIA.catalog_derived_counts(ROOT)["total_modules"]  # Wave 62: the catalog's own count
     monkeypatch.setattr(D, "STATE", w33e_refresh_bundle["state_dir"])
     intel = D.intel_summary_snapshot()
 
@@ -838,7 +846,7 @@ def test_playwright_v21_14_desktop_mobile_all_routes_interactive_and_viewer(
                     page.goto(f"{base_url}/#/strategies/stacks", wait_until="domcontentloaded", timeout=20000)
                     page.wait_for_selector('[data-v21-14-strategy-organizer="1"] [data-strat-id]', state="visible", timeout=15000)
                     initial_cards = page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count()
-                    assert initial_cards == 150, f"Expected 150 organizer cards, got {initial_cards}"
+                    assert initial_cards == n_total, f"Expected {n_total} organizer cards, got {initial_cards}"
 
                     # Type into live search box and verify input stays focused + count drops
                     search_input = page.locator('[data-strat-search]')
@@ -847,27 +855,27 @@ def test_playwright_v21_14_desktop_mobile_all_routes_interactive_and_viewer(
                     after_search = page.evaluate(
                         "() => ({ count: document.querySelectorAll('[data-v21-14-strategy-organizer=\"1\"] [data-strat-id]').length, focused: Boolean(document.activeElement && document.activeElement.hasAttribute('data-strat-search')) })"
                     )
-                    assert 0 < after_search["count"] < 150, f"Search did not filter cards: {after_search}"
+                    assert 0 < after_search["count"] < n_total, f"Search did not filter cards: {after_search}"
                     assert after_search["focused"] is True, "Search input lost focus during live filtering"
 
-                    # Reset back to 150, then click Closed status filter
+                    # Reset back to every module, then click Closed status filter
                     page.click('[data-strat-reset]')
-                    assert page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count() == 150
+                    assert page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count() == n_total
                     page.click('[data-strat-filter-status="CLOSED"]')
                     closed_cards = page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count()
-                    assert 0 < closed_cards < 150
+                    assert 0 < closed_cards < n_total
                     assert page.locator('[data-strat-closed-reason="1"]').count() > 0
 
                     # Reset, then filter by Desk and Venue
                     page.click('[data-strat-reset]')
                     page.select_option('[data-strat-filter-desk]', "CARRY")
                     desk_cards = page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count()
-                    assert 0 < desk_cards < 150
+                    assert 0 < desk_cards < n_total
                     page.select_option('[data-strat-filter-venue]', "hyperliquid")
                     desk_venue_cards = page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count()
                     assert 0 < desk_venue_cards <= desk_cards
                     page.click('[data-strat-reset]')
-                    assert page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count() == 150
+                    assert page.locator('[data-v21-14-strategy-organizer="1"] [data-strat-id]').count() == n_total
 
                     dims_org = page.evaluate(
                         "() => ({ innerWidth: window.innerWidth, docScroll: document.documentElement.scrollWidth, bodyScroll: document.body.scrollWidth })"

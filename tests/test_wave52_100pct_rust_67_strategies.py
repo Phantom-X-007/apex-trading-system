@@ -166,15 +166,18 @@ def test_universal_registry_reports_100pct_rust_backed_zero_non_rust_active() ->
     assert USIA.find_viewer_safety_violations(snap) == []
 
     summary = snap["summary"]
-    assert summary["total_modules"] == 150
-    assert summary["active_strategy_count"] == 73
-    assert summary["rust_kernel_backed_active_count"] == 73
+    # Wave 62: pinned to the curated catalog's own counts (fails naming any scanned module without a catalog row).
+    pins = USIA.catalog_derived_counts(ROOT)
+    n_active = pins["active_strategy_count"]
+    assert summary["total_modules"] == pins["total_modules"]
+    assert summary["active_strategy_count"] == n_active
+    assert summary["rust_kernel_backed_active_count"] == n_active
     assert summary["python_reference_active_count"] == 0
     assert summary["rust_kernel_backed_active_pct"] == "100.00"
     assert summary["all_active_rust_kernel_backed"] is True
     assert summary["all_active_fully_covered"] is True
     # Preserves Wave 51-4 live-rail fields verbatim
-    assert summary["active_with_live_rail_count"] == 73
+    assert summary["active_with_live_rail_count"] == n_active
     assert summary["active_missing_live_rail_count"] == 0
     assert summary["active_live_rail_coverage_pct"] == "100.00"
     assert summary["live_rails_covered_count"] == 7
@@ -188,7 +191,7 @@ def test_universal_registry_reports_100pct_rust_backed_zero_non_rust_active() ->
         assert set(kernels) <= fleet_set
 
     active = [row for row in snap["strategies"] if row["is_active_strategy"]]
-    assert len(active) == 73
+    assert len(active) == n_active
     non_rust = [row for row in active if not row["rust_kernel_ids"] or row["rust_path"] != "RUST_KERNEL"]
     assert non_rust == [], f"Found remaining non-Rust active strategies: {[r['strategy_id'] for r in non_rust]}"
 
