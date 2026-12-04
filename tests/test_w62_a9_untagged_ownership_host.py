@@ -13,6 +13,7 @@ import json
 import pytest
 
 from apex.live import fleet_reconciler as fr
+from apex.live import host_stamp
 from apex.live import hl_universal_router as R
 from apex.live import w60_wiring_providers as P
 
@@ -82,7 +83,7 @@ def test_boot_id_seen_under_two_hosts_is_not_owned_and_shared_names_prove_nothin
     assert P.host_owned_ids([(hx, "machine-B", None)], "machine-B") == frozenset({hx.lower()})
 
 
-def test_rail_records_and_router_journal_are_host_aware(tmp_path):
+def test_rail_records_and_router_journal_are_host_aware(tmp_path, monkeypatch):
     recs = [{"seq": 0, "event": "SUBMIT", "cloid": "apx-m1", "data": {"host": "machine-A"}},
             {"seq": 1, "event": "SUBMIT", "cloid": "apx-m2", "data": {"host": "machine-B"}},
             {"seq": 2, "event": "RESULT", "cloid": "apx-m3", "data": {"host": "machine-B"}}]
@@ -91,9 +92,10 @@ def test_rail_records_and_router_journal_are_host_aware(tmp_path):
     path = tmp_path / "router_journal.jsonl"
     j = R.HashChainJournal(path, lambda: 1)
     a, b = "0x" + "a" * 32, "0x" + "b" * 32
-    j.append("submit", {"kind": "order", "cloid": a, "host": "machine-A"})
-    j.append("submit", {"kind": "order", "cloid": b, "host": "machine-B"})
-    j.append("note", {"cloid": "0x" + "c" * 32, "host": "machine-B"})
+    for kind, cloid, machine in (("submit", a, "machine-A"), ("submit", b, "machine-B"), ("note", "0x" + "c" * 32, "machine-B")):
+        monkeypatch.setenv("APEX_HOST_ID", machine)                                     # the journal stamps the writing machine (W63)
+        monkeypatch.setattr(host_stamp, "boot_id", lambda m=machine: f"boot-{m}")      # and its boot: one boot under two names is unowned
+        j.append(kind, {"kind": "order", "cloid": cloid} if kind == "submit" else {"cloid": cloid})
     assert P.router_journal_ids(path, host="machine-B") == frozenset({b})
     assert P.router_journal_ids(path, host="machine-A") == frozenset({a})
     assert P.router_journal_ids(tmp_path / "absent.jsonl", host="machine-B") == frozenset()

@@ -66,6 +66,7 @@ from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Map
 
 from ..compact import _try_lock, _unlock
 from ..fsutil import write_durable
+from . import host_stamp
 
 LIVE_ORDER_CAPABLE = False            # no live entry point imports this module; flipping it is the owner's Lane B promotion
 EXECUTION_MODE = "DISARMED_UNWIRED"
@@ -558,7 +559,10 @@ class HashChainJournal:
                 self._raw, self._lines, self.head = raw, lines, json.loads(lines[-1])["hash"]
 
     def append(self, kind: str, body: Mapping[str, Any]) -> int:
-        clean = _clean(body)
+        """Every body carries the machine that wrote it (host_stamp: host, boot_id; none on a shared or empty host id), inside the
+        hashed entry, so a journal copied to another machine is not that machine's to cancel (w60_wiring_providers.router_journal_ids).
+        Older unstamped entries verify as before: the chain hashes each entry as it was written."""
+        clean = _clean(host_stamp.stamped(body) if isinstance(body, Mapping) else body)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._tlock, _os_lock(self.path.with_name(self.path.name + ".lock"), self.LOCK_WAIT_S):
             self._reload()
