@@ -62,6 +62,7 @@ import {
   stamp,
   stampOrder,
 } from "../meme_jito_bot/meme_rpc_jito.mjs";
+import { DeadAt24hProbeScheduler } from "./shield_calibration_probe.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_ROOT = path.resolve(MODULE_DIR, "..");
@@ -2794,6 +2795,8 @@ export class SolanaLaserstreamRelay {
     eventBusCapacity = 8_192,
     feedDurability = FEED_DURABILITY.ASYNC_BATCHED,
     tapeFlushIntervalMs = 25,
+    calibrationProbePool = null,
+    calibrationOffsetsMs = undefined,
   } = {}) {
     // Hard fail-closed disarmed guard BEFORE any I/O or subscription setup
     enforceRelayDisarmed(env);
@@ -2829,6 +2832,14 @@ export class SolanaLaserstreamRelay {
       durability: feedDurability,
       tapeFlushIntervalMs,
     });
+    // W62 LB11: read-only pool probes near T0 + 24 h so `dead_at_24h.v1` labels become determinate (off without a reader).
+    this.calibrationProbePool = typeof calibrationProbePool === "function" ? calibrationProbePool : null;
+    this.calibration = this.calibrationProbePool
+      ? new DeadAt24hProbeScheduler({
+        ...(calibrationOffsetsMs ? { offsetsMs: calibrationOffsetsMs } : {}),
+        decisionFloorMs: () => this.memeEmitter.getStats().lastDecisionMs ?? 0,
+      })
+      : null;
     // In-process ring-buffer fan-out (always on, zero I/O); loopback NDJSON only when a server is attached.
     this.eventBus = eventBus ?? createLowLatencyEventBus({ capacity: eventBusCapacity });
     this._ownsEventBus = !eventBus;
@@ -3270,6 +3281,7 @@ export class SolanaLaserstreamRelay {
     }
 
     this._fanOut.memeFramesEmitted++;
+    this.calibration?.track(res.frame.launch, res.frame);
     this._publish(BUS_TOPICS.MEME_FRAME, res.frame, { line: res.line });
     for (const handler of this._memeSubscribers) {
       try {
@@ -3281,6 +3293,14 @@ export class SolanaLaserstreamRelay {
       }
     }
     return res;
+  }
+
+  /** Run the shield-calibration probes due now (no-op without a pool reader or while halted). */
+  async runCalibrationProbes(nowMs = this.nowFn()) {
+    if (!this.calibration || this.state === "GLOBAL_HALTED" || this.state === "STOPPED") return null;
+    return this.calibration.runDue({
+      nowMs, probePool: this.calibrationProbePool, ingest: (frame) => this.ingestMemeFrame(frame), provider: this.provider,
+    });
   }
 
   async _triggerHalt(reason, error = null) {
@@ -3329,6 +3349,8 @@ export class SolanaLaserstreamRelay {
       const check = this.checkGlobalHalt();
       if (check.halted) {
         void this._triggerHalt(check.reason, check.error);
+      } else if (this.calibration?.pending()) {
+        void this.runCalibrationProbes().catch(() => {});
       }
     }, this.haltPollMs);
     if (typeof this._haltTimer.unref === "function") {
@@ -3447,6 +3469,7 @@ export class SolanaLaserstreamRelay {
         memeFeed: this.memeEmitter.getStats(),
         logsSeen: this._logsSeen,
       },
+      calibration: this.calibration ? this.calibration.getStats() : null,
       eventBus: this.eventBus.getStats(),
       ...(this.tapeError ? { tapeError: this.tapeError } : {}),
       ...(this.transport && typeof this.transport.getStats === "function" ? { transport: this.transport.getStats() } : {}),
