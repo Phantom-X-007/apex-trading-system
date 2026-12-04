@@ -138,6 +138,12 @@ def pm_order(**over):
 
 
 def _tamper(path: Path, mutate) -> None:
+    lines = path.read_bytes().splitlines()
+    if len(lines) > 1 and json.loads(lines[0]).get("format") == pm.JOURNAL_FORMAT:   # the prediction rail's JSONL journal (W62 H-3)
+        recs = [json.loads(x) for x in lines[1:]]
+        mutate(recs)
+        path.write_bytes(b"".join(x + b"\n" for x in [lines[0]] + [json.dumps(r).encode("utf-8") for r in recs]))
+        return
     doc = json.loads(path.read_text(encoding="utf-8"))
     mutate(doc["records"])
     path.write_text(json.dumps(doc), encoding="utf-8")

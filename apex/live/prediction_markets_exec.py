@@ -526,6 +526,191 @@ class BinaryPosition:
     exit_price: Any              # the limit to sell at (both venues take limit orders); moved down onto the tick toward a fill
 
 
+JOURNAL_FORMAT = "apex.hash_chain_jsonl.v1"
+
+
+class AppendOnlyChainJournal(HashChainJournal):
+    """The kernel's hash-chained journal (same records, same hashes, same anchor), stored append-only (W62 H-3): a header line
+    {"format", "schema"}, then one canonical record per line. The kernel's journal rewrote the whole file on every append and
+    re-verified the whole chain on every read, all under the rail's lock: 12 ms per append on an empty journal, 48 ms at ~2,000
+    records, so a flatten waited on it. Here the chain is verified in full when it is first read (and again whenever the file or
+    its .bak changes outside this object, or verify() is called); after that, records and the head hash are kept in memory, and
+    an append is one line written and fsync'd, then mirrored to the .bak without fsync.
+    Fail closed as the kernel does: a symlink; a journal missing beside its .bak; a record that is damaged, edited, removed,
+    reordered or inserted; another rail's schema; a journal behind its .bak or diverging from it: JournalTampered. A journal that
+    is unreadable as a whole (no header, a zero-filled file) reads from its .bak, the owner is told, and the next append rewrites
+    both copies; with no good .bak it is JournalError. The one new case: a final line with no newline is an append whose fsync
+    never returned (nothing was sent after it), so it is left out and cut off before the next append. The .bak is appended after
+    the journal's fsync, so it is never ahead of it; a .bak that lost its unsynced tail is behind, which is allowed.
+    A journal in the kernel's single-document format is read as it always was and rewritten as JSONL (both copies) at its next
+    append; the kernel's reader refuses a JSONL journal (JOURNAL_UNREADABLE / JOURNAL_TAMPERED), so a downgrade fails closed."""
+
+    def __init__(self, path: Union[str, Path], schema: str, notify: Optional[Callable[[str], object]] = None) -> None:
+        super().__init__(path, schema, notify=notify)
+        self._header = _canon({"format": JOURNAL_FORMAT, "schema": schema}) + b"\n"
+        self._recs: Optional[List[Dict[str, Any]]] = None
+        self._by_cloid: Dict[str, List[Dict[str, Any]]] = {}
+        self._sig: Any = None
+        self._sizes = (0, 0)                  # whole-record bytes of the journal and its .bak, where the next append starts
+        self._rewrite = True                  # both copies must be (re)written as JSONL before the next append
+        self._bak_ok = True                   # a failed .bak append stops the mirror for this object: the .bak stays a prefix
+
+    @staticmethod
+    def _stat(p: Path) -> Optional[Tuple[int, int, int]]:
+        try:
+            st = os.stat(p)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise JournalError(f"{p.name}: {type(e).__name__}") from None
+        return st.st_ino, st.st_size, st.st_mtime_ns
+
+    def _parse(self, raw: bytes, where: str) -> Tuple[List[Dict[str, Any]], int, bool]:
+        """(records, whole-record length, is JSONL) of one copy, its chain verified. ValueError when it is no journal at all."""
+        if raw.startswith(self._header):
+            good = raw.rfind(b"\n") + 1
+            recs = []
+            for line in raw[len(self._header):good].split(b"\n")[:-1]:
+                try:
+                    recs.append(json.loads(line.decode("ascii")))
+                except (ValueError, UnicodeDecodeError):
+                    raise JournalTampered(f"{where}: a damaged record") from None
+            self._chain({"schema": self.schema, "records": recs}, where)
+            return recs, good, True
+        try:
+            head = json.loads(raw.split(b"\n", 1)[0].decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            head = None
+        if isinstance(head, dict) and "format" in head:
+            raise JournalTampered(f"{where}: not a {self.schema} journal")
+        return list(self._chain(json.loads(raw.decode("utf-8")), where)), len(raw), False   # the kernel's format
+
+    def _read(self, p: Path) -> bytes:
+        try:
+            return p.read_bytes()
+        except OSError as e:
+            raise JournalError(f"{p.name}: {type(e).__name__}") from None
+
+    def _load(self) -> None:
+        self._recs = None
+        sig = (self._stat(self.path), self._stat(self.bak))
+        if sig[0] is None:
+            if sig[1] is not None:
+                raise JournalTampered(f"{self.path.name}: missing while its .bak exists")     # deleted history is not "no history"
+            recs, sizes, rewrite = [], (0, 0), True
+        else:
+            try:
+                recs, good, jsonl = self._parse(self._read(self.path), self.path.name)
+            except (ValueError, UnicodeDecodeError):
+                if sig[1] is None:
+                    raise JournalError(f"{self.path.name}: unreadable, and no good .bak") from None
+                try:
+                    recs, _good, _jsonl = self._parse(self._read(self.bak), self.bak.name)
+                except (ValueError, UnicodeDecodeError):
+                    raise JournalError(f"{self.path.name}: unreadable, and no good .bak") from None
+                self._notify(f"APEX: {self.path} could not be read; its .bak was read instead and the next record rewrites it.")
+                sizes, rewrite = (0, 0), True
+            else:
+                bak_good, bak_jsonl = 0, False
+                if sig[1] is not None:
+                    try:
+                        bak_recs, bak_good, bak_jsonl = self._parse(self._read(self.bak), self.bak.name)
+                    except (ValueError, UnicodeDecodeError):
+                        raise JournalTampered(f"{self.bak.name}: unreadable beside a readable journal") from None
+                    if len(bak_recs) > len(recs):
+                        raise JournalTampered(f"{self.path.name}: behind its .bak (cut or rolled back)")
+                    if any(a.get("hash") != b.get("hash") for a, b in zip(recs, bak_recs)):
+                        raise JournalTampered(f"{self.path.name}: diverges from its .bak")
+                sizes, rewrite = (good, bak_good), not (jsonl and bak_jsonl)
+        by_cloid: Dict[str, List[Dict[str, Any]]] = {}
+        for r in recs:
+            by_cloid.setdefault(r.get("cloid"), []).append(r)
+        self._by_cloid, self._sizes, self._rewrite, self._sig, self._recs = by_cloid, sizes, rewrite, sig, recs
+
+    def _current(self) -> List[Dict[str, Any]]:
+        self._refuse_links()
+        if self._recs is None or (self._stat(self.path), self._stat(self.bak)) != self._sig:
+            self._load()
+        assert self._recs is not None
+        return self._recs
+
+    def records(self) -> List[Dict[str, Any]]:
+        with self.lock:
+            return list(self._current())
+
+    def for_cloid(self, cloid: str) -> List[Dict[str, Any]]:
+        with self.lock:
+            self._current()
+            return list(self._by_cloid.get(cloid, ()))
+
+    def verify(self) -> Tuple[bool, str]:
+        with self.lock:
+            self._recs = None                 # an explicit check reads the whole chain from disk again
+            return super().verify()
+
+    @staticmethod
+    def _append_at(p: Path, at: int, line: bytes, sync: bool) -> None:
+        """line written at offset at (a torn tail past it cut first), fsync'd when sync; on any failure cut back to at."""
+        fd = os.open(p, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+        try:
+            size = os.fstat(fd).st_size
+            if size < at:
+                raise OSError(f"{p.name}: shorter than its last record")
+            try:
+                if size > at:
+                    os.ftruncate(fd, at)
+                os.lseek(fd, at, os.SEEK_SET)
+                view = memoryview(line)
+                while view:
+                    n = os.write(fd, view)
+                    if n <= 0:
+                        raise OSError("short write")
+                    view = view[n:]
+                if sync:
+                    os.fsync(fd)
+            except BaseException:
+                try:
+                    os.ftruncate(fd, at)
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(fd)
+
+    def append(self, event: str, cloid: str, ts_ms: int, data: Mapping[str, Any]) -> Dict[str, Any]:
+        with self.lock:
+            recs = self._current()
+            try:
+                if self._rewrite:             # a new journal, the kernel's format, or one read from its .bak: both copies as JSONL
+                    raw = self._header + b"".join(_canon(r) + b"\n" for r in recs)
+                    write_durable(self.path, raw, backup=False)
+                    write_durable(self.bak, raw, backup=False)
+                    self._sizes, self._rewrite, self._bak_ok = (len(raw), len(raw)), False, True
+                prev = recs[-1]["hash"] if recs else self.anchor
+                body = {"seq": len(recs), "ts_ms": int(ts_ms), "prev": prev, "event": str(event), "cloid": str(cloid),
+                        "data": _plain(data)}
+                rec = dict(body)
+                rec["hash"] = _link(prev, body)
+                line = _canon(rec) + b"\n"
+                self._append_at(self.path, self._sizes[0], line, True)      # durable before append() returns
+            except BaseException:
+                self._recs = None             # what is on disk is unknown: the next use reads it again
+                raise
+            bak_size = self._sizes[1]
+            if self._bak_ok:
+                try:
+                    self._append_at(self.bak, bak_size, line, False)
+                    bak_size += len(line)
+                except OSError:
+                    self._bak_ok = False      # the .bak stays a prefix of the journal (behind is allowed)
+            rec = json.loads(line.decode("ascii"))
+            recs.append(rec)
+            self._by_cloid.setdefault(rec["cloid"], []).append(rec)
+            self._sizes = (self._sizes[0] + len(line), bak_size)
+            self._sig = (self._stat(self.path), self._stat(self.bak))
+            return rec
+
+
 class PredictionMarketsRail(_RailBase):
     FLAG_ENV = FLAG_ENV
     SCHEMA = JOURNAL_SCHEMA
@@ -534,6 +719,8 @@ class PredictionMarketsRail(_RailBase):
                  min_edge_bp: Any = Decimal("250"), max_market_loss_usd: Any = Decimal("500"), min_expiry_buffer_s: Any = 3_600,
                  **kw: Any) -> None:
         super().__init__(journal_path, **kw)
+        self.journal = AppendOnlyChainJournal(journal_path, self.SCHEMA, notify=kw.get("notify"))   # W62 H-3; same path lock
+        self._lock = self.journal.lock
         rules = dict(venues if venues is not None else DEFAULT_VENUES)
         unknown = sorted(set(rules) - set(VENUES))
         if unknown:
