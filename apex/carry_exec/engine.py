@@ -441,8 +441,10 @@ def _order_ok(venue: str, side: str, qty: Decimal, cv: CoinView, whole_close: bo
     return None
 
 
-def _resolve(p: Pair, cv: Optional[CoinView], mk: Market, fl: Flags, cfg: Config, wall_ms: int) -> Decision:
-    """The one unhedged pair: complete the clip (OPEN, in time) or reduce the excess leg; never blocked, never more than the excess."""
+def _resolve(p: Pair, cv: Optional[CoinView], mk: Market, fl: Flags, cfg: Config, wall_ms: int,
+             reduce_only: bool = False) -> Decision:
+    """The one unhedged pair: complete the clip (OPEN, in time) or reduce the excess leg; never blocked, never more than the excess.
+    reduce_only (another pair's outcome is unknown): only the excess leg's reduction goes (a Binance sell or a reduce-only HL buy)."""
     coin = p.coin
     if cv is None or cv.bn_rules is None or cv.hl_rules is None:
         return Decision(WAIT, coin, reason="unhedged pair without market data or rules")
@@ -469,6 +471,8 @@ def _resolve(p: Pair, cv: Optional[CoinView], mk: Market, fl: Flags, cfg: Config
     if md.state in (DEFENSE_RED, DEFENSE_BLACK):
         # Under RED/BLACK margin defense, never increase HL short exposure via NEUTRALIZE_FALLBACK.
         order = [opt for opt in order if not (opt[0] == HL and opt[1] == SELL)]
+    if reduce_only:
+        order = [reduce_opt]
     why_not: List[str] = []
     for venue, side, qty in order:
         bad = _venue_ready(venue, cv, mk, cfg) or _order_ok(venue, side, qty, cv)
@@ -916,16 +920,17 @@ def _band(d: Decimal, cur: Decimal, px: Decimal, cfg: Config) -> Decimal:
 
 
 def decide(pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config, targets: Optional[Mapping[str, Decimal]], wall_ms: int) -> Decision:
-    """The next single order, in priority: (1) nothing while any outcome is unknown; (2) the unhedged pair (I1, I2); (3) reductions
-    toward the desired sizes (FLATTEN, exits, cap and leverage trims); (4) one opening clip, only when nothing blocks openings."""
+    """The next single order, in priority: (1) nothing on a pair whose outcome is unknown (lookup first); (2) the unhedged pair (I1,
+    I2); (3) reductions toward the desired sizes (FLATTEN, BLACK/RED defense, funding stop, exits, cap and leverage trims); (4) one opening
+    clip, only when nothing blocks openings. An unknown outcome freezes only its own pair: every other pair keeps its risk reductions
+    (W62 A-1: one lookup stuck UNKNOWN through a venue outage must not freeze the book's margin defense), while all openings, and any
+    order that adds exposure, wait for the lookup book-wide."""
     coins = sorted(set(pairs) | set(targets or {}))
-    for c in coins:
-        p = pairs.get(c)
-        if p is not None and p.pending:
-            return Decision(WAIT, c, reason="unknown outcome: lookup first, never resend")
-    unhedged = [c for c in coins if c in pairs and not is_hedged(pairs[c], mk.coins.get(c), mk.fx, cfg)]
+    frozen = [c for c in coins if c in pairs and pairs[c].pending]
+    hold = Decision(WAIT, frozen[0], reason="unknown outcome: lookup first, never resend") if frozen else None
+    unhedged = [c for c in coins if c in pairs and c not in frozen and not is_hedged(pairs[c], mk.coins.get(c), mk.fx, cfg)]
     if unhedged:
-        d = _resolve(pairs[unhedged[0]], mk.coins.get(unhedged[0]), mk, fl, cfg, wall_ms)
+        d = _resolve(pairs[unhedged[0]], mk.coins.get(unhedged[0]), mk, fl, cfg, wall_ms, reduce_only=hold is not None)
         if len(unhedged) > 1:
             d = replace(d, events=d.events + ({"event": "I2_BREACH", "coins": unhedged},))
         return d
@@ -933,7 +938,7 @@ def decide(pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config, target
     _, per_def = book_margin_defense(pairs, mk, cfg)
     for c in coins:                                           # (3) reductions are never blocked by what blocks openings
         p, d, cv = pairs.get(c), want.get(c), mk.coins.get(c)
-        if p is None or d is None or cv is None or max(p.spot, -p.perp) <= 0:
+        if p is None or d is None or cv is None or max(p.spot, -p.perp) <= 0 or c in frozen:
             continue
         md = per_def.get(c)
         if md is not None and md.state == DEFENSE_BLACK and -p.perp > 0:
@@ -953,6 +958,8 @@ def decide(pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config, target
                     dec = replace(dec, events=dec.events + ({"event": "FUNDING_STOP", "coin": c, "rate_h": cfb.S(cv.hl_funding_h),
                                                              "reason": fs},))
                 return dec
+    if hold is not None:
+        return hold
     blocked = open_blockers(pairs, mk, fl, cfg, targets)
     if blocked:
         return Decision(IDLE, reason="openings blocked: " + "; ".join(blocked))
@@ -1066,7 +1073,8 @@ def check_invariants(pairs: Mapping[str, Pair], mk: Market, cfg: Config) -> List
                 bad.append(f"I1 {c}: unhedged by {imbalance(p)} with no clip open")
             elif lim is not None and abs(imbalance(p)) > lim:
                 bad.append(f"I1 {c}: imbalance {imbalance(p)} beyond one clip ({lim})")
-    if len(open_risk) > 1:
+    adding = [c for c in open_risk if pairs[c].clip is None or pairs[c].clip.kind == OPEN]
+    if len(open_risk) > 1 and len(adding) > 1:               # beside one, only reduction clips (CLOSE / REPAIR) may run (W62 A-1)
         bad.append(f"I2: {len(open_risk)} pairs unhedged or unknown at once ({', '.join(open_risk)})")
     return bad
 

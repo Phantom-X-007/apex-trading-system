@@ -58,8 +58,11 @@ Each is checked by `engine.check_invariants` after every outcome, in the simulat
   `|imb| <= clip qty + one coarse lot + dust_usdc / px`, because a clip may start from a dust residual the last one left. The auto lead
   then picks the leg that shrinks that residual, and the hedge clears it with the clip. `dust_usdc` is at least 1.5x both venues' minimum order (HL $10, Binance `minNotional / x`), so
   any imbalance that is not dust can be traded on either venue. A coin whose coarse lot is worth more than `dust_usdc` is refused.
-- **I2, one unhedged clip.** At most one pair is unhedged, or has an order whose outcome is unknown, at any time. While one is, no other
-  pair sends anything. Clips run synchronously, one at a time.
+- **I2, one unhedged clip.** At most one pair is unhedged, or has an order whose outcome is unknown, at any time, except for reduction
+  clips. While one is, no other pair opens or adds exposure, and the pair with the unknown outcome sends nothing until its lookup lands;
+  every other pair keeps its reductions (FLATTEN, BLACK/RED margin defense, the funding stop, the excess leg of an unhedged pair: a
+  Binance sell or a reduce-only HL buy), so one lookup stuck UNKNOWN through a venue outage never freezes the book's risk defence
+  (W62 A-1). Clips run synchronously, one at a time.
 - **I3, no short spot.** A spot sell is at most `min(book spot, Binance free - baseline)`, floored to the step. The executor never sells
   inventory it did not buy, and never more than the venue shows free.
 - **I4, perp short only.** Perp sells open or add to the short and are never reduce-only. Perp buys are always reduce-only, so the perp
