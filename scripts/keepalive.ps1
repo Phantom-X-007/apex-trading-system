@@ -305,6 +305,26 @@ if ((Test-Path (Join-Path $root "state\twin_exec\RUN")) -and -not (Running "apex
     Launch "apex.live.twin_exec --paper --loop" "logs\twin_exec.log"
 }
 
+# Wave 62 B17 (docs\pending\W62_RECORDER_SCHEDULE.md): the O4 manipulation alert writer, in SHADOW mode only. It polls public HL info
+# reads (shared apex.ratelimit budget, research priority) every 15 s and writes state\paper\o4_manipulation_alert.json, a file no runner
+# reads. Never armed here: --arm-live and --live-path are never passed and the arming variable is removed from this process before the
+# start, so the loop cannot inherit it. Its per-poll status is in state\paper\o4_manipulation_alert_status.json, so its console output goes
+# to NUL and only errors reach the log, which is cut at 8 MB before a start. state\o4_shadow\STOP keeps it from being started again.
+function Limit-Log($relPath, [long]$maxBytes = 8MB) {
+    $p = Join-Path $root $relPath
+    if ((Test-Path -LiteralPath $p) -and (Get-Item -LiteralPath $p).Length -gt $maxBytes) {
+        try { Move-Item -LiteralPath $p -Destination ($p + ".1") -Force; Note "rotated $relPath to $relPath.1" }
+        catch { Note "could not rotate ${relPath}: $($_.Exception.GetType().Name)" }
+    }
+}
+if (-not (Test-Path (Join-Path $root "state\o4_shadow\STOP")) -and -not (Running "apex.liq_desk.o4_alert_writer --allow-network --loop")) {
+    Remove-Item -LiteralPath "Env:APEX_O4_ALERT_WRITER_ARM" -ErrorAction SilentlyContinue
+    Limit-Log "logs\o4_alert_writer.err.log"
+    $o4Line = "`"$python`" -X specialize=0 -m apex.liq_desk.o4_alert_writer --allow-network --loop --interval-s 15 >NUL 2>> logs\o4_alert_writer.err.log"
+    Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $o4Line
+    Note "started apex.liq_desk.o4_alert_writer --allow-network --loop (shadow)"
+}
+
 # Wave 23: Unified Master All-Stacks & 16-Family Live-Marked Paper Loop (zero keys, zero live orders; auto-heals after reboot).
 # Only once the script exists: it lands in a separate change, and without this every pass started a cmd.exe that failed at once.
 if ((Test-Path (Join-Path $root "scripts\run_master_all_stacks.py")) -and -not (Running "run_master_all_stacks.py --loop" "master_all_stacks")) {
