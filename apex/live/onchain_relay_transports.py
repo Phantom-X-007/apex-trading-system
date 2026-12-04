@@ -38,8 +38,14 @@ INVARIANTS
   I8  halt() and cancel() take no arming, simulation or proof precondition, and halt() never waits for an in-flight request. A remote
       cancel (EVM) needs only allow_network: never arming.
   I9  simulate(..., risk_reducing=True) / send(..., risk_reducing=True) is the caller's statement that the bundle only REDUCES exposure
-      (an unwind): it skips arming and the halt latch and needs only allow_network=True. It never skips the simulation gate, the gas
-      floor, the never-resend rule (I3), the preflight (auth signer) or the public-mempool block (I5).
+      (an unwind): it skips arming and the halt latch and needs only allow_network=True. It never skips the simulation gate, the
+      never-resend rule (I3), the preflight (auth signer) or the public-mempool block (I5).
+  I10 The reserve gas floor (min_gas_balance_wei / min_balance_lamports / gas_floor_mist) gates OPENINGS only: an opening below the
+      floor is GAS_FLOOR_BREACH, an opening whose balance cannot be read or judged is GAS_FLOOR_UNVERIFIED. A risk reduction is never
+      blocked by the reserve floor: below the floor it is sent with gas_floor.floor_waived_for_reduction = "BELOW_FLOOR"; with an
+      unreadable balance it is sent with "BALANCE_UNVERIFIED" (an unfundable tx is rejected by the relay / chain anyway). It is
+      refused (REDUCTION_UNFUNDABLE) only when the balance WAS read and is below the bundle's own cost, which cannot land: EVM
+      simulated gasFees, Jito tip, Sui gas budget (the configured sender / fee payer pays, as the floor already assumes).
 
 FAILURE MODES
   crash mid-send       the in-memory registry is lost. bundle_id is deterministic, so a restarted caller rebuilds the same id and
@@ -71,7 +77,7 @@ MULTI-BUILDER FANOUT (Wave 60 PR-B2, MultiBuilderRelayFanout)
   F2  send needs SIMULATED_OK on at least one builder. In "primary" simulation mode the primary's pass is adopted by peers whose
       record for the SAME bundle_id is still BUILT (same signed bytes, same target: I2 holds); a peer that failed is never revived.
   F3  an opening send is refused while the fanout halt, any builder's transport halt, or the GLOBAL_HALT file is present (a stat
-      error other than "not found" counts as present). risk_reducing=True follows I9 and skips the halt latches only.
+      error other than "not found" counts as present). risk_reducing=True follows I9 and skips the halt latches; each leg applies I10.
   F4  a fanout bundle_id is dispatched once; a dispatch in which no builder reached SENDING is released (nothing left the process).
   F5  cancel(bundle_id) and halt() fan out to EVERY builder, never raise and take no arming, halt or simulation precondition.
   F6  FanoutResult reports per-builder status, code and latency_ms (exact Decimal from perf_counter_ns), the first builder that
@@ -728,8 +734,16 @@ class _RelayTransportBase:
         except Exception as exc:
             floor_ok, floor_detail = False, {"code": "NETWORK_ERROR", "error": type(exc).__name__}
         if not floor_ok:
-            return TransportResult("BLOCKED", "GAS_FLOOR_BREACH" if "code" not in floor_detail else "GAS_FLOOR_UNVERIFIED",
-                                   rec.bundle_id, method, payload, True, {"gas_floor": floor_detail})
+            if not risk_reducing:                           # openings fail closed on the reserve floor (I10)
+                return TransportResult("BLOCKED", "GAS_FLOOR_BREACH" if "code" not in floor_detail else "GAS_FLOOR_UNVERIFIED",
+                                       rec.bundle_id, method, payload, True, {"gas_floor": floor_detail})
+            if "code" in floor_detail:                      # reduction, balance unreadable: send, flag it (I10)
+                floor_detail = {**floor_detail, "floor_waived_for_reduction": "BALANCE_UNVERIFIED"}
+            elif floor_detail.get("cost_covered") is not True:  # reduction the balance provably cannot pay for
+                return TransportResult("BLOCKED", "REDUCTION_UNFUNDABLE", rec.bundle_id, method, payload, True,
+                                       {"gas_floor": floor_detail})
+            else:                                           # reduction below the reserve floor only: send, flag it (I10)
+                floor_detail = {**floor_detail, "floor_waived_for_reduction": "BELOW_FLOOR"}
         if self._halted.is_set() and not risk_reducing:     # a halt during the balance read wins (over openings)
             return TransportResult("BLOCKED", "HALTED", rec.bundle_id, method, payload, True, {"reason": self._halt_reason})
         if not self._set_state(rec, STATE_SENDING, expect=frozenset({STATE_SIMULATED_OK})):
@@ -1005,7 +1019,8 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
         need = _EXACT.add(self.min_gas_balance_wei, fees)
         detail = {"balance_wei": str(wei), "balance_eth": str(wei_to_eth(wei)),
                   "floor_wei": str(self.min_gas_balance_wei), "floor_eth": str(wei_to_eth(self.min_gas_balance_wei)),
-                  "simulated_gas_fees_wei": str(fees), "required_wei": str(need), "required_eth": str(wei_to_eth(need))}
+                  "simulated_gas_fees_wei": str(fees), "required_wei": str(need), "required_eth": str(wei_to_eth(need)),
+                  "cost_covered": wei >= fees}
         return wei >= need, detail
 
     def _send(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
@@ -1236,7 +1251,7 @@ class SolanaJitoBundleTransport(_RelayTransportBase):
         need = _EXACT.add(self.min_balance_lamports, b.tip_lamports)
         detail = {"balance_lamports": str(lamports), "balance_sol": str(lamports_to_sol(lamports)),
                   "floor_lamports": str(self.min_balance_lamports), "tip_lamports": str(b.tip_lamports),
-                  "required_lamports": str(need)}
+                  "required_lamports": str(need), "cost_covered": lamports >= b.tip_lamports}
         return lamports >= need, detail
 
     def _send(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
@@ -1353,7 +1368,8 @@ class SuiPtbTransport(_RelayTransportBase):
         total = _amount_from_reply(result.get("totalBalance") if isinstance(result, dict) else None, "totalBalance")
         need = _EXACT.add(self.gas_floor_mist, p.gas_budget_mist)
         return total >= need, {"balance_mist": str(total), "balance_sui": str(mist_to_sui(total)),
-                               "floor_mist": str(self.gas_floor_mist), "required_mist": str(need)}
+                               "floor_mist": str(self.gas_floor_mist), "required_mist": str(need),
+                               "cost_covered": total >= p.gas_budget_mist}
 
     def _send(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
         p: SuiPtb = rec.bundle
