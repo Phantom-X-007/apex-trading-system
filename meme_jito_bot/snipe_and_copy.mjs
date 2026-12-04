@@ -165,7 +165,12 @@ export function planStrategies(view, {
     const deadline = Math.min(opening - 1, receipt(listing).ms + 5000);
     if (CEXES.has(String(listing.exchange).toLowerCase()) && listing.official === true && listing.asset === market.asset &&
         decision.ms <= deadline && continuous.allowed) {
-      signals.push(signal('M8', listing.ref, { expiresMs: deadline, closeAtMs: opening, announcementLagMs: decision.ms - receipt(listing).ms }));
+      // W62 LB9: receipt-clock age (same clock as the decision watermark); `publishedMs` stays a label only.
+      const receiptToActMs = decision.ms - receipt(listing).ms;
+      signals.push(signal('M8', listing.ref, {
+        expiresMs: deadline, closeAtMs: opening, announcementLagMs: receiptToActMs, receiptToActMs,
+        ...(listing.publishedMs !== undefined ? { crossClockPublishedMs: listing.publishedMs } : {}),
+      }));
     }
   }
   return { signals, factory, backrun: backrunOpportunity(view, market) };
