@@ -18,3 +18,15 @@
 
 Owner decisions this list needs: B1-B3 and B6 touch the sealed/live bot folders (owner yes + evidence); B4 changes
 live runner configuration (owner go per runner); B5 and B7 need accounts/keys only the owner can create.
+
+## Status after W62 B16 (2026-12-04, lane-b PRs, nothing armed, `mev_bot/` and `contracts/` untouched)
+
+| # | Status | Where / what is left |
+|---|---|---|
+| B1 | NOT DONE | Solana: `sol_jito_bot/lending_liq_scanner.mjs` has no live obligation discovery (the runner scans supplied or sample obligations), so an outcome log needs a new Kamino / MarginFi / Save liquidation-instruction reader (a separate build). EVM: the HyperEVM Morpho keeper is in sealed `mev_bot/` (owner yes + evidence). Aave V3 Ethereum outcomes are already logged by Lane A's `o1_liquidation_shadow_log.py`. |
+| B2 | PARTIAL: EVM detect latency (PR #545) | `keepers_evm` times each fulfilled scan (on-chain eligibility `eth_call` + `eth_estimateGas`, monotonic clock) into `state/paper/keepers_evm/o1_measured_latency_<chain>.json`. Its top-level `detect_ms` (ceil nearest-rank p90, at least 8 samples, none older than 6 h) is the O1 `--latency-overrides` input and is relabelled `MEASURED_EXTERNAL`. Usage: `python -m apex.liq_desk.o1_liquidation_shadow_log --allow-network --loop --latency-overrides state/paper/keepers_evm/o1_measured_latency_ethereum.json`. Not measured, so not claimed: submit-to-land (exists only on an armed send; bots stay DISARMED), competitor latency (O1 derives it from chain data), Solana (no O1 Solana reader, and without live discovery only CPU evaluation time could be timed), `mev_bot/` (sealed). |
+| B3 | NOT DONE | Flash-loan-repay execution needs an executor in sealed `contracts/` (owner yes). Shadow coverage of Spark and other Aave V3 forks is a `PoolSpec` in Lane A's O1 log (same `LiquidationCall` event). Euler needs its own event reader (Lane A). |
+| B4 | PARTIAL: gate side done (PR #550) | Fail mode confirmed and tested: an invalid, stale or missing alert blocks opening orders only, and reductions are never blocked. The gate now also verifies the #537 writer's `alert_sha256`, so editing a token out of a live file cannot clear a veto. The unsealed `{now_ms, o4_vetoed_tokens}` form stays valid. **Owner go per runner:** set `APEX_MANIPULATION_ALERT_PATH` in a runner's launch config (testnet first) and run the writer `--arm-live` against that path. |
+| B5 | BLOCKED | Owner's Pyth Hermes API key (official path, secret store). |
+| B6 | DONE: bot side (PR #554) | The watcher's on-chain reads go to `state/paper/oracle_rebase_bot/o3_onchain_oracle_age.jsonl` (`apex.oracle_rebase_bot.o3_onchain_oracle_age_row.v1`), using the O3 row's oracle-side field names. Push feeds use the chain clock; Pyth is publish vs block (`cross_clock`). Rows are sealed with Lane A's canonical JSON. No CEX leg is written, because the bot holds only a mid and a mid is never a fill. Lane A next step: join these rows with its own CEX quotes by asset and receipt time, and add an app reader. |
+| B7 | BLOCKED | Owner's IBKR account + OPRA data. |
