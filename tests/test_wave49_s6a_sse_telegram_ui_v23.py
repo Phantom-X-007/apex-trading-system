@@ -128,7 +128,7 @@ def test_sse_strict_per_role_redaction_owner_viewer_terminal():
         "at": 1_800_000_000_000,
         "seq": 9,
         "poll_s": 3.0,
-        "app_version": "26.4.0",
+        "app_version": "26.5.0",
         "top": ["BTC", "ETH"],
         "movers24": {"up": [{"coin": "BTC", "ch": 0.03, "px": 103000.0, "vol": 9e9}], "down": [], "of": 1},
         "mids": {"testnet": {"ETH": 101.0}, "mainnet": {"BTC": 103000.0, "ETH": 3100.0, "PRIVATE_COIN": 9.9}},
@@ -482,7 +482,7 @@ def test_zero_residual_stale_strings_and_preserved_v21_hooks_in_intel_workbench(
     for stale in ("v21.15.0", "v21.16.0", "22-stage", "all 167+"):
         assert stale not in iw, f"Residual stale string {stale!r} in intel_workbench.js"
     # VERSION lockstep stays untouched (Capstone bumps it)
-    assert 'const VERSION = "26.4.0";' in iw
+    assert 'const VERSION = "26.5.0";' in iw
     # All Wave 33-47 Playwright data-v21-* hooks stay intact
     for hook in (
         'data-v21-13-home-deck="1"',

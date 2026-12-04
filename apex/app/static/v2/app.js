@@ -121,7 +121,7 @@ function slim(k, body) {                                  // what the pages read
 // raw logs or the control log are never kept; a view-only link keeps nothing and clears every kept answer it finds; and a refused token
 // (401: a link that was replaced or removed) clears the copy too.
 const CACHE_NS = "apex2.c.owner:";
-const NEVER_KEPT = /^\/api\/(phone|audit|logs?|docs?|services|account\/raw|latency|admin(?:\/[^?]*)?|candles|depth|live\/[a-z0-9_]+)(\?|$)/;   // every OWNER_ONLY route in server.py, plus /api/phone; candles and depth (Wave 40-E: up to 900 KB a coin, they exhausted the storage quota) are read fresh; the Wave 61 /api/live/* status feeds too (a kept copy could show an old OK)
+const NEVER_KEPT = /^\/api\/(phone|audit|logs?|docs?|services|account\/raw|latency|admin(?:\/[^?]*)?|candles|depth|live\/[a-z0-9_]+|desk\/[a-z0-9_]+)(\?|$)/;   // every OWNER_ONLY route in server.py, plus /api/phone; candles and depth (Wave 40-E: up to 900 KB a coin, they exhausted the storage quota) are read fresh; the Wave 61 /api/live/* status feeds too (a kept copy could show an old OK); the Wave 62 /api/desk/<feed> status feeds likewise
 // The APEX TERMINAL edition, when this page has the Wave 42-F wire helpers (declared with the network code below; a test that runs only
 // the storage functions has none, and is then the full edition, exactly as before).
 function wireIsTerminal() {
@@ -271,11 +271,12 @@ function load(path, params) {
   INFLIGHT[k] = p;
   return p;
 }
-const MAX_AGE = { "/api/apex2": 60000, "/api/candles": 60000, "/api/depth": 15000, "/api/ideas": 120000, "/api/shocks": 60000, "/api/strategies": 60000, "/api/research": 120000, "/api/docs": 300000, "/api/controls": 15000, "/api/portfolio": 30000, "/api/guide": 3600000, "/api/cockpit": 30000, "/api/sim-studio": 60000, "/api/war-room": 60000, "/api/ddq": 120000, "/api/admin/control-plane": 30000, "/api/arsenal": 60000, "/api/options": 60000, "/api/venues/connectivity": 30000, "/api/predictions": 60000 };
-// After a failed read a path waits 15 s before it is asked again; a Wave 61 /api/live/* status feed doubles that per failure in a row
+const MAX_AGE = { "/api/apex2": 60000, "/api/candles": 60000, "/api/depth": 15000, "/api/ideas": 120000, "/api/shocks": 60000, "/api/strategies": 60000, "/api/research": 120000, "/api/docs": 300000, "/api/controls": 15000, "/api/portfolio": 30000, "/api/guide": 3600000, "/api/cockpit": 30000, "/api/sim-studio": 60000, "/api/war-room": 60000, "/api/ddq": 120000, "/api/admin/control-plane": 30000, "/api/arsenal": 60000, "/api/options": 60000, "/api/venues/connectivity": 30000, "/api/predictions": 60000,
+  "/api/desk/o4_alert": 15000, "/api/desk/o2_liq_map_engine": 60000, "/api/desk/o1_liquidation_shadow": 60000, "/api/desk/o3_oracle_lag": 60000, "/api/desk/r1_rate_map": 60000 };
+// After a failed read a path waits 15 s before it is asked again; a Wave 61 /api/live/* or Wave 62 /api/desk/* status feed doubles that per failure in a row
 // (15 s, 30 s, 60 s, then every 120 s) so a missing route or a down PC is not hammered every refresh. A good answer resets it.
 function errCooldown(path, d) {
-  if (!/^\/api\/live\/[a-z0-9_]+$/.test(String(path))) return 15000;
+  if (!/^\/api\/(live|desk)\/[a-z0-9_]+$/.test(String(path))) return 15000;
   return Math.min(120000, 15000 * Math.pow(2, Math.max(0, Math.min(4, (d.errN || 1) - 1))));
 }
 function ensure(path, params) {                           // ask the PC again when the answer is older than its age limit
@@ -727,7 +728,7 @@ const SECTIONS = [
   { id: "markets", label: "Markets", title: "Markets", q: "What is moving", group: "EXECUTION", tabs: [["moving", "What is moving"], ["arb", "Venue arbitrage"], ["memes", "Memes"], ["options", "Options"], ["outcomes", "Outcome markets"]] },
   { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", group: "ALPHA & RISK", tabs: [["stacks", "Alpha engines"], ["predictions", "Live signals"], ["arsenal", "Full library"], ["pipeline", "Pipeline"], ["studio", "Simulation studio"], ["runners", "Runners"], ["forward", "Forward tests"],
     ["papers", "Paper scoring"], ["statarb", "Stat arb"], ["fund", "Fund and crypto book"], ["research", "Research and registry"], ["copy", "Copy trading"]] },
-  { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us", group: "ALPHA & RISK", tabs: [["limits", "Limits and stops"], ["warroom", "War room"]] },
+  { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us", group: "ALPHA & RISK", tabs: [["limits", "Limits and stops"], ["warroom", "War room"], ["desks", "Liquidation and rate desks"]] },
   { id: "treasury", label: "Capital", title: "Capital & Venues", q: "Where capital runs", group: "PLATFORM", tabs: [["golive", "Go live"], ["venues", "Venues and custody"], ["licensing", "Investor room"], ["balances", "Balances"], ["portfolio", "Portfolio"], ["desk", "Intafaced desk"]] },
   { id: "system", label: "System", title: "System", q: "Is everything running", group: "PLATFORM", tabs: [["status", "Status"], ["jobs", "Jobs"], ["phones", "Phones and alerts"], ["logs", "Logs"], ["control", "Control log"], ["docs", "Docs"], ["guide", "Guide"]] },
   { id: "admin", label: "Admin", title: "Super-Admin Console", q: "Licensees and governance", group: "INTERNAL OPS", ownerOnly: true, tabs: [["control", "Control plane"], ["tenants", "Licensees"], ["telemetry", "User tracking"], ["audit", "Audit chain"]] },
@@ -1713,7 +1714,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.4.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.5.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -2143,10 +2144,12 @@ function ideaRunsHtml() {
 PAGES.risk = {
   needs: (rt) => [["/api/desk"], ["/api/overview"], ["/api/runners"], ["/api/mainnet"], ["/api/apex2"], ["/api/kill_status"]]
     .concat(UI.money === "testnet" ? [["/api/liquidity"]] : [])
-    .concat(rt && rt.tab === "warroom" ? [["/api/war-room"], ["/api/ddq"]] : []),
+    .concat(rt && rt.tab === "warroom" ? [["/api/war-room"], ["/api/ddq"]] : [])
+    .concat(rt && rt.tab === "desks" ? deskFeedNeeds() : []),
   render(rt) {
     const exp = pageExplainerHtml("risk");
     if (rt && rt.tab === "warroom") return exp + warRoomHtml();
+    if (rt && rt.tab === "desks") return exp + desksHtml();
     const A = acc(), a2 = D("/api/apex2"), a2m = M("/api/apex2");
     const R = A.ok || UI.money === "live" ? riskOf(A) : null;
     const s = A.ok ? src(A.src, A.at, A.cached) : "";
@@ -5560,6 +5563,20 @@ function liveStackHtml() {
   } catch (e) { return ""; }
 }
 
+// Wave 62 A17: Risk › Liquidation and rate desks (desk_feeds_viz.js renderDesksPanel). Read-only: it reads the five GET /api/desk/<feed> status
+// feeds (#543) for owner and view-only links alike (the server drops owner_detail for a viewer) and nothing else; none of them is in the
+// APEX TERMINAL licence, so that edition asks for none. A feed that is missing, refused, stale or UNKNOWN never renders green.
+const DESK_FEED_PATHS = ["/api/desk/o4_alert", "/api/desk/o2_liq_map_engine", "/api/desk/o1_liquidation_shadow", "/api/desk/o3_oracle_lag", "/api/desk/r1_rate_map"];
+function deskFeedNeeds() { return wireEdition() === WIRE_TERMINAL ? [] : DESK_FEED_PATHS.map((p) => [p]); }
+function desksHtml() {
+  const X = window.ApexDeskFeeds;
+  if (!(X && typeof X.renderDesksPanel === "function")) return `<section class="card full"><h2>Liquidation &amp; rate desks</h2><div class="small muted">The desk panel script did not load.</div></section>`;
+  const sources = {};
+  for (const p of DESK_FEED_PATHS) { const m = M(p); sources[p.split("/").pop()] = m.body !== undefined || m.err ? { body: m.body, at: m.at, err: m.err, errAt: m.errAt } : undefined; }
+  try { return X.renderDesksPanel(sources, { viewer: VIEWER, edition: UI.edition, now: Date.now() }); }
+  catch (e) { return `<section class="card full"><h2>Liquidation &amp; rate desks</h2><div class="err">The desk panel could not be drawn.</div></section>`; }
+}
+
 function goliveHtml() {
   const m = D("/api/mainnet"), mm = M("/api/mainnet");
   if (!m) return `<div class="card">${failNote("/api/mainnet", null, "the mainnet pilot")}</div>`;
@@ -6048,7 +6065,8 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–61 v26.4.0 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–61 v26.5.0 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  out.push({ mnemonic: "LIQDESKS", label: "Liquidation & Rate Desks (O4 Manipulation Radar, O2 Liq Map, O1 Shadow Log, O3 Oracle Lag, R1 Rate Map, R2 Paper Book)", hint: "LIQDESKS · RISK", go: "#/risk/desks", focusSel: '[data-desk-feeds="1"]' });
   out.push({ mnemonic: "LIVESTACK", label: "Wave 60 Live Stack Status (MT5 Bridge, Stage 5–7 Executors, Reconciler, WSS, Carry Runner, Relay Fanout, Rust Kernels)", hint: "LIVESTACK · GO LIVE", go: "#/treasury/golive", focusSel: '[data-live-stack="1"]' });
   out.push({ mnemonic: "STAGE1", label: "Stage 1 Zero-Collateral MEV & Liquidation Live Fleet Command (14 Sleeves · 3 Contracts)", hint: "STAGE1 · MEV FLEET", go: "#/risk/warroom", focusSel: '[data-war-room="stage1-live-fleet"]' });
   out.push({ mnemonic: "FRONTIERS", label: "F01–F08 Causal Frontiers & Real-Lake Certification Truth Table", hint: "FRONTIERS · F01–F08", go: "#/risk/limits", focusSel: '[data-v23-frontiers-truth="1"]' });
