@@ -495,13 +495,20 @@ def _stage_3_forward_books_scorer(
             "retired_excluded_count": int(s.get("retired_excluded_count", 0)),
             "anomaly_flagged_count": int(s.get("anomaly_flagged_count", 0)),
             "median_guarded_return_pct": _dec_str(s.get("median_guarded_return_pct", "0.0000"), Q4),
+            "state_ledgers_found": bool(s.get("state_ledgers_found", False)),
+            "missing_forward_record_books": list(s.get("missing_forward_record_books") or []),
+            "stale_forward_record_count": int(s.get("stale_forward_record_count", 0)),
+            "stale_forward_record_books": list(s.get("stale_forward_record_books") or []),
         },
+        "forward_gap_reasons": dict(s.get("forward_gap_reasons") or {}),
         "summary_line": (
             f"{s['books_scored_total']}/{s['active_books_total']} active books scored "
             f"({int(s.get('forward_only_51_scored', 0))}/{int(s.get('forward_only_51_total', 0))} fwd-only, "
             f"{int(s.get('books_missing_forward_record', 0))} missing real forward record, "
+            f"{int(s.get('stale_forward_record_count', 0))} stale > {int(s.get('forward_stale_after_days', 3))}d, "
             f"{s['retired_excluded_count']} retired excluded, "
             f"origin={res['data_origin']})"
+            + ("" if s.get("state_ledgers_found", False) else " [NO FORWARD LEDGERS in state/: none can be read here; pass --state-dir]")
         ),
     }
 
@@ -1056,6 +1063,8 @@ def run_all_desks_dryrun(
         "lake_domains_total": int(st1["metrics"]["lake_domains_total"]),
         "forward_books_scored": int(st3["metrics"]["books_scored_total"]),
         "forward_books_total": int(st3["metrics"]["active_books_total"]),
+        "forward_books_with_real_record": int(st3["metrics"]["active_books_total"]) - int(st3["metrics"]["books_missing_forward_record"]),
+        "forward_books_stale": int(st3["metrics"]["stale_forward_record_count"]),
         "flashloan_vectors_executable": int(st5["metrics"]["vectors_executable"]),
         "flashloan_vectors_total": int(st5["metrics"]["vectors_total"]),
         "flashloan_safety_gates_passed": int(st5["metrics"]["safety_gates_passed"]),
@@ -1215,7 +1224,9 @@ def format_executive_table(scorecard: Mapping[str, Any]) -> str:
         f"  Paper Families      : {inv['families_active_dryrun']}/{inv['families_total']} active ($0.00 residual) | "
         f"Bubloo {inv['bubloo_ladders_admitted']} ladders, {inv['bubloo_rugs_blocked']} rugs vetoed",
         f"  Data Lake Domains   : {inv['lake_domains_covered']}/{inv['lake_domains_total']} domains utilized",
-        f"  Forward Books       : {inv['forward_books_scored']}/{inv['forward_books_total']} active books causally scored",
+        f"  Forward Books       : {inv['forward_books_scored']}/{inv['forward_books_total']} active books causally scored | "
+        f"real forward record {inv.get('forward_books_with_real_record', 0)}/{inv['forward_books_total']} "
+        f"({inv.get('forward_books_stale', 0)} stale)",
         f"  Mode 4 Flashloan    : {inv['flashloan_vectors_executable']}/{inv['flashloan_vectors_total']} vectors executable | "
         f"{inv['flashloan_safety_gates_passed']}/{inv['flashloan_safety_gates_total']} safety gates PASS (adv control BLOCKED)",
         f"  Master Fund A/B v2  : origin={s['ab_v2_data_origin']} | quant bars={s['ab_v2_quant_bars_passed_count']}/{s['ab_v2_quant_bars_total_count']} "
