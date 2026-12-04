@@ -14,14 +14,17 @@
 # and its own apex-telegram-killswitch. GLOBAL_HALT is a file in THIS host's state/paper, so a /halt handled here never stops another VPS.
 # Give each host its own Telegram bot token (Telegram serves one getUpdates poller per token: hosts sharing one steal each other's
 # commands, so a /halt can land on the wrong host), or halt every host yourself (state/paper/GLOBAL_HALT on each, or SIGUSR2 here).
-# APEX_FLEET_HOST_ID=%H names this host (its hostname when the unit was loaded) in the supervisor's environment.
+# APEX_FLEET_HOST_ID=%H names this host (its hostname when the unit was loaded). The supervisor records it in state/paper/fleet_owner.json
+# (host id + boot id + heartbeat) and refuses (exit 2) to start on a state directory leased to another host, so a copied state/ never
+# runs a second fleet on the same keys. Taking over from a retired host: the owner deletes fleet_owner.json on the new host.
 [Unit]
 Description=APEX zero-capital MEV fleet supervisor (disarmed by default)
 Documentation=file:///home/apex/apex-trading-system/deploy/README_VPS_FLEET.md
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# No start-rate limit: a transient failure (lock I/O, disk full, a lock recovery still in progress) exits 1 and is retried every RestartSec
+# forever instead of leaving the fleet dead after five quick failures. Deliberate stops (exit 2/3) are never restarted (below).
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -43,7 +46,8 @@ Environment=APEX_FLEET_HOST_ID=%H
 EnvironmentFile=-/etc/apex/fleet.env
 EnvironmentFile=-/etc/apex/mev-fleet.env
 
-# Restart only after a crash. Exit 2 (refused / bad config / second instance) and 3 (halt) are deliberate stops.
+# Restart only after a crash. Exit 2 (refused: bad config, another supervisor live on this root, state leased to another host) and 3 (halt)
+# are deliberate stops. A stale lock or a stale .recovery left by a SIGKILL is cleared on the next start; lock I/O errors exit 1 (restarted).
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=2 3

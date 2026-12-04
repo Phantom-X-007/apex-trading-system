@@ -88,10 +88,16 @@ export class ConfigError extends Error {
     this.name = "ConfigError";
   }
 }
+/**
+ * A failed single-instance lock or host lease. `refused` = a deliberate stop that a restart cannot fix (another
+ * supervisor is live on this root, or the state belongs to another host): exit 2, which systemd does not restart.
+ * Everything else (I/O error, disk full, a lock recovery still in progress) is transient: exit 1, systemd retries.
+ */
 export class LockError extends Error {
-  constructor(message) {
+  constructor(message, { refused = false } = {}) {
     super(message);
     this.name = "LockError";
+    this.refused = Boolean(refused);
   }
 }
 
@@ -1146,6 +1152,7 @@ export function resolveConfig(input = {}) {
     releaseDir: path.join(stateRoot, "fleet_release"),
     quarantineDir: path.join(stateRoot, "fleet_quarantine"),
     lock: path.join(stateRoot, "fleet_supervisor.lock"),
+    ownerLease: path.join(stateRoot, "fleet_owner.json"),
     gasBalances: path.join(stateRoot, "gas_balances.json"),
     ...(input.paths ?? {}),
   };
@@ -1282,6 +1289,30 @@ function delay(ms) {
 
 function bootMs() {
   return Math.round((Date.now() - os.uptime() * 1000) / 1000) * 1000;
+}
+
+/** Kernel boot id (Linux); elsewhere the rounded boot time. Tells a reboot apart from a restart on the same host. */
+function bootId() {
+  try {
+    const id = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    if (/^[0-9a-f-]{8,64}$/i.test(id)) return id;
+  } catch {
+    /* not Linux */
+  }
+  return `boot_ms:${bootMs()}`;
+}
+
+/** A `.recovery` directory left by a supervisor killed between mkdir and rmdir is cleared after this long. */
+export const RECOVERY_STALE_MS = 30_000;
+/** The host lease heartbeat is rewritten at most this often (it is diagnostic: who owns this state, last seen when). */
+export const LEASE_HEARTBEAT_MS = 30_000;
+const HOST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** This host's fleet id: APEX_FLEET_HOST_ID (the unit sets it to %H), else the hostname. */
+export function fleetHostId(env = process.env) {
+  const raw = String(env.APEX_FLEET_HOST_ID ?? "").trim() || os.hostname();
+  if (!HOST_ID_RE.test(raw)) throw new LockError("APEX_FLEET_HOST_ID must match " + HOST_ID_RE.source, { refused: true });
+  return raw;
 }
 
 function pidAlive(pid) {
@@ -1471,6 +1502,7 @@ export class FleetSupervisor {
         heartbeat_ms: now,
         fleet_live_armed: this.fleetLiveArmed,
         fleet_arm_note: this.fleetArmNote,
+        host_id: this.lease ? this.lease.host_id : null,
         node: process.version,
       },
       global_halt: {
@@ -1516,10 +1548,56 @@ export class FleetSupervisor {
   }
 
   maintainStatus(now) {
+    this.beatLease(now);
     if (this.dirty || now - this.lastStatusMs >= this.t.statusIntervalMs) this.writeStatus(now);
   }
 
-  // ---- single-instance lock --------------------------------------------------------------------------------------
+  // ---- single-instance lock ----------------------------------------------------------------------------------------
+  /**
+   * Take `.recovery` (the mutex around replacing a stale lock). A `.recovery` older than RECOVERY_STALE_MS whose
+   * recorded owner is dead (or from another boot, or never recorded) was left by a supervisor killed mid-recovery:
+   * it is removed once and the mkdir retried. A younger one, or one whose owner still runs, is transient (exit 1).
+   */
+  enterRecovery(recovery) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.mkdirSync(recovery);
+        break;
+      } catch (e) {
+        if (e.code !== "EEXIST" || attempt > 0 || !this.recoveryIsStale(recovery)) {
+          if (e.code === "EEXIST") throw new LockError("supervisor lock recovery is in progress (" + path.basename(recovery) + "); retry later");
+          throw e;
+        }
+        fs.rmSync(recovery, { recursive: true, force: true });
+        this.clearedStaleRecovery = true;
+      }
+    }
+    try {
+      fs.writeFileSync(path.join(recovery, "owner.json"), JSON.stringify({ pid: process.pid, boot_id: bootId() }), { flag: "wx" });
+    } catch (e) {
+      fs.rmSync(recovery, { recursive: true, force: true });
+      throw e;
+    }
+  }
+
+  recoveryIsStale(recovery) {
+    let st;
+    try {
+      st = fs.lstatSync(recovery);
+    } catch (e) {
+      return e.code === "ENOENT";
+    }
+    if (!st.isDirectory()) throw new LockError("supervisor lock recovery path is not a directory");
+    if (Date.now() - st.mtimeMs <= RECOVERY_STALE_MS) return false;
+    let owner = null;
+    try {
+      owner = JSON.parse(readHead(path.join(recovery, "owner.json"), 512));
+    } catch {
+      /* killed before the owner was written, or garbage */
+    }
+    return !(owner && owner.boot_id === bootId() && pidAlive(owner.pid));
+  }
+
   acquireLock() {
     if (!this.useLock || this.lockHeld) return;
     const file = this.paths.lock;
@@ -1528,7 +1606,7 @@ export class FleetSupervisor {
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       const recovery = file + ".recovery";
-      fs.mkdirSync(recovery);
+      this.enterRecovery(recovery);
       try {
         if (!claim()) {
           let held;
@@ -1540,16 +1618,16 @@ export class FleetSupervisor {
             if (!(e instanceof SyntaxError) && e.code !== "ENOENT") throw e;
           }
           const sameBoot = held && (!Number.isFinite(held.boot_ms) || Math.abs(held.boot_ms - bootMs()) <= 120_000);
-          if (sameBoot && pidAlive(held.pid)) throw new LockError("another fleet supervisor is running (pid " + held.pid + ")");
+          if (sameBoot && pidAlive(held.pid)) throw new LockError("another fleet supervisor is running (pid " + held.pid + ")", { refused: true });
           try {
             fs.unlinkSync(file);
           } catch (e) {
             if (e.code !== "ENOENT") throw e;
           }
-          if (!claim()) throw new LockError("supervisor lock is contended");
+          if (!claim()) throw new LockError("supervisor lock is contended", { refused: true });
         }
       } finally {
-        fs.rmdirSync(recovery);
+        fs.rmSync(recovery, { recursive: true, force: true });
       }
     } catch (e) {
       if (e instanceof LockError) throw e;
@@ -1557,6 +1635,73 @@ export class FleetSupervisor {
     }
     this.lockHeld = true;
     this.lockBody = body;
+    try {
+      this.acquireLease();
+    } catch (e) {
+      this.releaseLock();
+      if (e instanceof LockError) throw e;
+      throw new LockError("cannot write the fleet host lease: " + (e.code || "EIO"));
+    }
+  }
+
+  // ---- host lease ------------------------------------------------------------------------------------------------
+  /**
+   * fleet_owner.json records which host owns this state root (host id + boot id + heartbeat). A state directory
+   * copied to a second host carries the first host's lease, so the copy refuses to start (exit 2) instead of running
+   * a second fleet on the same EVM keys. Only the owner clears it: delete fleet_owner.json on the host taking over.
+   */
+  readLease() {
+    const file = this.paths.ownerLease;
+    let st;
+    try {
+      st = fs.lstatSync(file);
+    } catch (e) {
+      if (e.code === "ENOENT") return null;
+      throw e;
+    }
+    if (!st.isFile() || st.size > 4096) throw new LockError("fleet host lease " + path.basename(file) + " has an invalid file type or size; the owner must inspect and delete it", { refused: true });
+    try {
+      const lease = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (lease && typeof lease.host_id === "string") return lease;
+    } catch {
+      /* fall through */
+    }
+    throw new LockError("fleet host lease " + path.basename(file) + " is unreadable; the owner must inspect and delete it", { refused: true });
+  }
+
+  acquireLease() {
+    if (!this.paths.ownerLease) return;
+    const hostId = fleetHostId(this.env);
+    const held = this.readLease();
+    if (held && held.host_id !== hostId) {
+      throw new LockError(
+        `this state root is leased to fleet host "${scrubSecrets(held.host_id.slice(0, 128))}", not "${hostId}": refusing to run a second fleet on the same keys. ` +
+          `If that host is retired, the owner deletes ${path.basename(this.paths.ownerLease)} here to take over.`,
+        { refused: true },
+      );
+    }
+    const now = this.clock();
+    this.lease = { schema: "apex.fleet_owner.v1", host_id: hostId, boot_id: bootId(), pid: process.pid, acquired_ms: now, heartbeat_ms: now, previous_boot_id: held ? held.boot_id ?? null : null };
+    atomicWriteFileSync(this.paths.ownerLease, `${JSON.stringify(this.lease, null, 2)}\n`);
+    this.leaseBeatMs = now;
+  }
+
+  /** Refresh the lease heartbeat; never overwrite a lease that is no longer ours (emit FLEET_LEASE_LOST once instead). */
+  beatLease(now) {
+    if (!this.lease || this.leaseLost || now - this.leaseBeatMs < LEASE_HEARTBEAT_MS) return;
+    this.leaseBeatMs = now;
+    try {
+      const held = this.readLease();
+      if (held && held.host_id !== this.lease.host_id) {
+        this.leaseLost = true;
+        this.emit("FLEET_LEASE_LOST", { host_id: this.lease.host_id, now_held_by: scrubSecrets(held.host_id.slice(0, 128)) });
+        return;
+      }
+      this.lease = { ...this.lease, heartbeat_ms: now };
+      atomicWriteFileSync(this.paths.ownerLease, `${JSON.stringify(this.lease, null, 2)}\n`);
+    } catch {
+      this.statusWriteErrors++;
+    }
   }
 
   releaseLock() {
@@ -1589,7 +1734,9 @@ export class FleetSupervisor {
       fleet_live_armed: this.fleetLiveArmed,
       fleet_arm_note: this.fleetArmNote,
       bots: [...this.bots.keys()],
+      host_id: this.lease ? this.lease.host_id : null,
     });
+    if (this.clearedStaleRecovery) this.emit("LOCK_RECOVERY_STALE_CLEARED", { stale_after_ms: RECOVERY_STALE_MS });
     for (const b of this.bots.values()) {
       if (mode === "once") b.liveEffective = "0";
       if (b.spec.enabled && b.spec.deployed && this.safeProbe(this.quarantineMarker(b)).present) {
@@ -2302,7 +2449,7 @@ export function buildPlan(cfg, env = process.env) {
     fleet_live_armed: arm.armed,
     fleet_arm_note: arm.note,
     global_halt: { path: rel(cfg.paths.globalHalt), present: halt.present, error: halt.error },
-    paths: { status: rel(cfg.paths.status), events: rel(cfg.paths.events), release_dir: rel(cfg.paths.releaseDir), lock: rel(cfg.paths.lock) },
+    paths: { status: rel(cfg.paths.status), events: rel(cfg.paths.events), release_dir: rel(cfg.paths.releaseDir), lock: rel(cfg.paths.lock), owner_lease: cfg.paths.ownerLease ? rel(cfg.paths.ownerLease) : null },
     tunables: cfg.tunables,
     summary: {
       bots: bots.length,
@@ -2793,9 +2940,11 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         /* best effort */
       }
     }
-    stderr(`${e instanceof LockError ? "refused" : "fatal"}: ${scrubSecrets(e && e.message)}\n`);
+    // exit 2 (not restarted by systemd) only for a deliberate refusal; a lock I/O error or a recovery in progress is 1
+    const refused = e instanceof LockError && e.refused;
+    stderr(`${refused ? "refused" : "fatal"}: ${scrubSecrets(e && e.message)}\n`);
     sup.killAllNow();
-    return e instanceof LockError ? EXIT.USAGE : EXIT.FAILED;
+    return refused ? EXIT.USAGE : EXIT.FAILED;
   } finally {
     process.off("exit", reaper);
   }
