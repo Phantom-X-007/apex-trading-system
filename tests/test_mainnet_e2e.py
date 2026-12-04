@@ -202,6 +202,7 @@ def test_c1_the_armed_loop_pass_runs_end_to_end_through_one_pass_and_the_real_si
 
 def ready(w, monkeypatch, agent=AGENT):
     M.set_config({"address": ADDR, "agent_address": agent})
+    M._save(M.CONFIG, {**M.config(), "allow_non_unified_mode": True})     # the fake account is standard mode (W62 I-4 override)
     M.LAUNCHER.write_text("owner's", encoding="utf-8")
     monkeypatch.setattr(M, "testnet_health", lambda now, runner: (True, "ok"))
     targets(pd.Timestamp.now(tz="UTC").tz_localize(None))

@@ -309,8 +309,7 @@ def test_the_legs_hype_is_valued_inside_the_cap_and_in_the_accounts_own_check(he
     blind = M.MainnetVenue(Ex(), ADDR, 5000.0, unified_post(usdc=4000.0, hype=25.0, mids={"BTC": "1"}))
     M.MainnetSpot(blind)
     assert blind.account()[0] == 4000.0                                   # no HYPE price: the book reads low, never fails
-    with pytest.raises(ValueError, match="no HYPE price"):
-        blind.limit_equity()                                              # the account's check is skipped, not tripped (F7)
+    assert blind.limit_equity() == 4000.0                                 # W62 A-15: the leg counts 0, the account's check still runs
 
 
 def test_the_venue_refuses_a_hype_short_past_the_spot_held_plus_the_coin_cap(here, monkeypatch):

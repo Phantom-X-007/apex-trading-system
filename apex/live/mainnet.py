@@ -102,8 +102,14 @@ DEFAULTS = {"cap_usd": DEFAULT_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner
             # Latency and pilot-shape switches (2026-12-01), OFF until the owner sets the JSON value true: mainnet_batch_orders sends a pass's
             # orders as one signed action per group (MainnetVenue.submit_many); carry_sameday trades the same-day carry signal (carry_targets);
             # pilot_renorm scales the carry down so no leg passes MAX_COIN instead of clipping legs one by one (renorm_carry, S01).
-            "mainnet_batch_orders": False, "carry_sameday": False, "pilot_renorm": False}
-SWITCHES = ("info_retry", "flatten_keeps_stops", "exch_stop_trail", "arm_signed", "mainnet_batch_orders", "carry_sameday", "pilot_renorm")
+            "mainnet_batch_orders": False, "carry_sameday": False, "pilot_renorm": False,
+            # Three-plane isolation (AGENTS.md, W62 I-4), both set by hand in config.json, never by set_config:
+            # forbidden_addresses lists addresses APEX must never trade as (Intafaced's standard-mode builder-fee address first); readiness
+            # fails, and an armed loop disarms, when the account or the API wallet is one of them, or when the list is not a list of
+            # 0x addresses. allow_non_unified_mode: APEX trades a unified account only; a standard ("default") or "disabled" mode fails
+            # readiness unless the owner sets this to the JSON value true.
+            "forbidden_addresses": [], "allow_non_unified_mode": False}
+SWITCHES =("info_retry", "flatten_keeps_stops", "exch_stop_trail", "arm_signed", "mainnet_batch_orders", "carry_sameday", "pilot_renorm")
 # The HYPE spot leg (docs/design/mainnet_spot_leg.md). config.json hedge_share is the owner's share of the book for it, set by hand (never by
 # set_config); spot HYPE is not collateral on a unified account, so each buy leaves the account at most HEDGE_BUILD_MARGIN margin use after its
 # short, 30 points under MARGIN_MAX for the rest of the book and a rally against the short. One buy a pass is at most one sweep (SLICE_USD).
@@ -957,7 +963,7 @@ READY_WHO: Dict[str, Dict[str, str]] = {
     "launcher": {"who": "owner", "todo": "Copy scripts/mainnet_run.ps1.template to state/mainnet/run.ps1 on this PC and paste the named API wallet's private key where it says; the key never goes into the app."},
     "account": {"who": "system", "todo": "Nothing to do: Hyperliquid did not answer this check, and it reads the account again at the next hourly check. If it stays red, check the address you entered."},
     "account_partial": {"who": "system", "todo": "Nothing to do: Hyperliquid did not answer part of the account read. The limits and a FLATTEN still act; nothing new opens until it reads in full at a later check."},
-    "mode": {"who": "owner", "todo": "On app.hyperliquid.xyz, set the account to the standard mode or to a unified account; portfolio margin is not supported."},
+    "mode": {"who": "owner", "todo": "On app.hyperliquid.xyz, set the account to a unified account: APEX trades unified only (W62 I-4). A standard account needs allow_non_unified_mode set to true in state/mainnet/config.json by the owner; portfolio margin is never supported."},
     "agent_approved": {"who": "owner", "todo": "On app.hyperliquid.xyz, open API and approve the API wallet entered here for this account; it can trade but can never withdraw."},
     "funds": {"who": "owner", "todo": "Send between ${min} and ${cap} in USDC to the mainnet account."},
     "within_cap": {"who": "owner", "todo": "Move everything above ${cap} out of the mainnet account; the stops only watch up to the cap."},
@@ -969,6 +975,8 @@ READY_WHO: Dict[str, Dict[str, str]] = {
     "armed": {"who": "owner", "todo": "Arming is yours alone and comes last: when every other check is green, type {phrase} in the Arm box on Go live. The app never arms itself."},
     "halt": {"who": "owner", "todo": "Lift HALT or FLATTEN on Go live, under Emergency, once you are sure trading should go on."},
     "exch_stops": {"who": "system", "todo": "Nothing to do: this line is for information and never blocks arming."},
+    "separation": {"who": "owner", "todo": "List Intafaced's builder-fee address (and any other address APEX must never trade as) under forbidden_addresses "
+                   "in state/mainnet/config.json. If it names a match, enter a different APEX account or API wallet: the two must stay apart."},
     "host": {"who": "owner", "todo": "Set APEX_HOST_ID in deploy/.env to a name no other machine uses (not apex-server), then recreate the services."},
     "agent_expiry": {"who": "owner", "todo": "Before the date shown, renew the API wallet on app.hyperliquid.xyz (or make a new one and enter its address). Once it has expired this blocks arming and the armed loop holds."},
     "foreign_stops": {"who": "owner", "todo": "Flatten on that machine, or cancel them on app.hyperliquid.xyz (open orders): disarming there leaves its protective stops resting. Then check again."},
@@ -1304,6 +1312,40 @@ def pilot_cap_clipping_audit(targets: Mapping, per_coin_cap: Decimal = Decimal("
     return _clip_audit_result("WARN" if warn else "OK", msg, cap_d, clipped, [], total)
 
 
+def _mask(a: str) -> str:
+    return f"{a[:6]}...{a[-4:]}" if len(a) > 12 else "0x..."
+
+
+def separation(cfg: Mapping) -> Tuple[bool, str, bool]:
+    """(ok, detail, warn) for the three-plane isolation check (W62 I-4): the account and API wallet addresses against config
+    forbidden_addresses. Fails closed on a list that is not a list of 0x addresses. An empty list passes with a warning."""
+    raw = cfg.get("forbidden_addresses", [])
+    if not isinstance(raw, list):
+        return False, "forbidden_addresses in config.json is not a list: fix it before arming", False
+    forbidden = set()
+    for a in raw:
+        try:
+            s = _addr(a) if isinstance(a, str) else ""
+        except ValueError:
+            s = ""
+        if not s:
+            return False, "forbidden_addresses in config.json holds an entry that is not a 0x address: fix it before arming", False
+        forbidden.add(s.lower())
+    ours = {str(cfg.get(k) or "").strip().lower(): k for k in ("address", "agent_address")}
+    hits = sorted(f"{ours[a]} {_mask(a)}" for a in ours if a and a in forbidden)
+    if hits:
+        return False, ("forbidden address in use: " + ", ".join(hits) + ". APEX's trading account must stay apart from Intafaced's "
+                       "builder-fee address (AGENTS.md three-plane isolation)"), False
+    if not forbidden:
+        return True, "no forbidden addresses configured: add Intafaced's builder-fee address to forbidden_addresses in config.json", True
+    return True, f"account and API wallet are none of the {len(forbidden)} forbidden address(es)", False
+
+
+def mode_ok(mode: str, cfg: Mapping) -> bool:
+    """A unified account, or a plain one only with the owner's allow_non_unified_mode set to true (W62 I-4). Anything else: never."""
+    return mode == UNIFIED or (mode in PLAIN_MODES and cfg.get("allow_non_unified_mode") is True)
+
+
 def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cfg: Optional[dict] = None, save: bool = True) -> dict:
     """Every check the armed loop also makes before each pass. Public reads only."""
     from . import dynamic
@@ -1316,6 +1358,9 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cf
     items.append(_item("address", bool(cfg["address"]), "Account address entered", cfg["address"] or "enter the mainnet account's address in the app"))
     items.append(_item("agent", bool(cfg["agent_address"]) and cfg["agent_address"].lower() != cfg["address"].lower(),
                        "API wallet (agent) address entered", cfg["agent_address"] or "create an API wallet on app.hyperliquid.xyz and enter its address"))
+    sep_ok, sep_why, sep_warn = separation(cfg)
+    items.append({**_item("separation", sep_ok, "Account kept apart from Intafaced's builder-fee address", sep_why),
+                  **({"warn": True} if sep_warn else {})})
     key_ok, key_where = key_in_place(cfg)
     items.append(_item("launcher", key_ok, "Key launcher in place", key_where))
     try:                                             # the PC clock against Hyperliquid's (hl_status.clock_lines, from the hourly tick's measure)
@@ -1337,7 +1382,10 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cf
             items.append(_item("account_partial", False, "Mainnet account read in full", "not read: " + ", ".join(acct["unread"])
                                + ("; positions on the builder dex are not seen" if "builder_dex" in acct["unread"] else ""), soft=True))
         nb = len(builder_markets(acct["mode"], cfg))
-        items.append(_item("mode", acct["mode"] in MODES_OK, "Account mode supported", f"mode {acct['mode']!r}" + (" (unified: equity is the spot USDC)" if acct["mode"] == UNIFIED else "")
+        plain_refused = acct["mode"] in PLAIN_MODES and not mode_ok(acct["mode"], cfg)
+        items.append(_item("mode", mode_ok(acct["mode"], cfg), "Account mode supported", f"mode {acct['mode']!r}" + (" (unified: equity is the spot USDC)" if acct["mode"] == UNIFIED else "")
+                           + ("; APEX trades a unified account only (kept apart from Intafaced's standard-mode builder-fee address): switch the "
+                              "account to unified, or set allow_non_unified_mode to true in config.json" if plain_refused else "")
                            + (f"; {nb} builder markets (commodities, indices) on" if nb else "; builder markets off after a failed order: see state/mainnet/BUILDER_OFF" if BUILDER_OFF.exists()
                               else "; builder markets (commodities, indices, FX) are skipped: they need a unified account" if cfg.get("builder") else "")))
         approved = bool(cfg["agent_address"]) and cfg["agent_address"].lower() in acct["agents"]
@@ -2165,17 +2213,21 @@ class MainnetVenue(Venue):
     def limit_equity(self) -> float:
         """The account's own value, not capped: hl_core_exec._account_halt checks the drawdown and day limits on it as well as on the
         capped book, so a loss in money above the cap is seen (review, 2026-11-18). A withdrawal reads as a loss too: after moving
-        money out, reset state/mainnet/book/risk.json. The spot leg's HYPE is in it: a buy turns USDC into HYPE, not into a loss."""
-        return self.real_account()[0] + self._hedge_value(strict=True)
+        money out, reset state/mainnet/book/risk.json. The spot leg's HYPE is in it: a buy turns USDC into HYPE, not into a loss.
+        With HYPE held and no HYPE price the leg counts 0 (W62 A-15, fail toward safety): the check runs on the lower figure and may trip
+        (confirmed on a second read, hl_core_exec._account_halt) rather than be skipped while the account is not valued."""
+        return self.real_account()[0] + self._hedge_value()
 
-    def _hedge_value(self, strict: bool = False) -> float:
-        """The spot leg's HYPE at the HYPE mid (0 with no leg). With HYPE held and no price: 0, or raises when strict, so the account's own
-        limit check is skipped rather than tripped by a value read low (design note section 6)."""
+    def _hedge_value(self) -> float:
+        """The spot leg's HYPE at the HYPE mid (0 with no leg). With HYPE held and no price: 0, for the book and the account's own limit
+        check alike, so a missing price can only make the limits stricter, never switch them off (W62 A-15; was design note section 6)."""
         q = self.hedge.holding() if self.hedge is not None else 0.0
         px = self.mids().get(hx.HEDGE_COIN) if q > 0 else None
-        if q > 0 and not px and strict:
-            raise ValueError("no HYPE price to value the spot leg")
-        return q * float(px) if q > 0 and px else 0.0
+        try:
+            v = q * float(px) if q > 0 and px else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+        return v if math.isfinite(v) and v > 0 else 0.0
 
     def _naked(self, o: Order) -> str:
         """Why this HYPE perp sell would take the short past the spot leg's HYPE plus the carry book's own MAX_COIN, "" when it would not

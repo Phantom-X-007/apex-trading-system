@@ -76,6 +76,7 @@ def test_config_takes_only_addresses_and_a_cap_within_the_hard_cap():
 
 def ready_cfg():
     M.set_config({"address": ADDR, "agent_address": AGENT})
+    M._save(M.CONFIG, {**M.config(), "allow_non_unified_mode": True})     # fake_post answers standard mode (W62 I-4 override)
     M.LAUNCHER.parent.mkdir(parents=True, exist_ok=True)
     M.LAUNCHER.write_text("owner's", encoding="utf-8")
 
