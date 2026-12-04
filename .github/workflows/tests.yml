@@ -85,13 +85,14 @@ jobs:
 
       # The sealed bytecode must be reproducible from source with the pinned solc, and the contract + keeper
       # unit/adversarial suite (in-process EVM, no network) must pass. Fork and live-node suites stay manual.
+      # W62 J-4: no dependency install scripts run (only keccak, which loads its prebuilds / JS twin, and macOS-only fsevents have one).
       - name: MEV kit - pinned compile, bytecode seal, unit + adversarial tests
         shell: bash
         run: |
           set -euo pipefail
           if [ -d mev_bot ]; then
             cd mev_bot
-            npm ci --no-audit --no-fund
+            npm ci --ignore-scripts --no-audit --no-fund
             npm run compile
             node verify_launch_lock.mjs --require-artifact
             npm test
