@@ -606,6 +606,25 @@ def _pred_cloid(tag: str) -> Callable[[], str]:
     return _counter_cloids("apx", 29, tag)
 
 
+_GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
+_GEOBLOCK_OK = '{"blocked":false,"ip":"203.0.113.7","country":"SG","region":"01"}'
+
+
+def _pred_counsel_env(tmp: Path, venue: str) -> Dict[str, str]:
+    """Bench-only counsel record (jurisdiction SG, not a legal opinion) in the W62 B2 schema, pinned by its own hash, so an armed
+    opening passes COUNSEL_ELIGIBILITY_REQUIRED. Harmless extra env keys for a transport that predates the gate."""
+    rec: Dict[str, Any] = {"schema": "apex.pred_counsel_record.v1", "venue": venue, "entity": "APEX bench entity", "jurisdiction": "SG",
+                           "counsel": "Bench fixture (not a legal opinion)", "opinion_date": "2026-01-01", "expiry_date": "2099-12-31",
+                           "eligible": True}
+    rec["record_sha256"] = hashlib.sha256(json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+                                          .encode("ascii")).hexdigest()
+    path = tmp / "counsel" / f"{venue}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rec), encoding="utf-8")
+    tag = venue.upper()
+    return {f"APEX_{tag}_COUNSEL_RECORD": str(path), f"APEX_{tag}_COUNSEL_RECORD_SHA256": rec["record_sha256"]}
+
+
 def path_polymarket(tmp: Path) -> BenchPath:
     from apex.live import deribit_mt5_pred_transports as T
     from apex.live import live_signers as L
@@ -620,6 +639,8 @@ def path_polymarket(tmp: Path) -> BenchPath:
     meter, wire = EdgeMeter(), []
 
     def edge(req: Any) -> Tuple[int, str]:
+        if getattr(req, "url", None) == _GEOBLOCK_URL:            # the W62 B2 live geoblock check (first opening only)
+            return 200, _GEOBLOCK_OK
         if not wire:
             wire.append(req.body or b"")
         return 200, '{"success":true,"errorMsg":"","orderID":"%s","status":"live"}' % hashes.get("last", "x")
@@ -627,7 +648,7 @@ def path_polymarket(tmp: Path) -> BenchPath:
     t = T.PolymarketClobTransport(address=signer.address, api_key="pk-bench-1234", api_secret=secret, api_passphrase="pp-bench-1234",
                                   markets={market.market_id: market}, http=meter.wrap(edge), order_signer=signing,
                                   index_path=tmp / "pm" / "index.json", allow_network=True,
-                                  env={"APEX_POLYMARKET_TRANSPORT_ARMED": "1"}, clock_s=lambda: NOW_S, clock_ms=lambda: NOW_MS)
+                                  env={"APEX_POLYMARKET_TRANSPORT_ARMED": "1", **_pred_counsel_env(tmp, "polymarket")}, clock_s=lambda: NOW_S, clock_ms=lambda: NOW_MS)
     nxt = _pred_cloid("pm")
 
     def payload(cl: str) -> Dict[str, Any]:
@@ -657,7 +678,7 @@ def _rsa_pem() -> bytes:
     return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
 
 
-def path_kalshi() -> BenchPath:
+def path_kalshi(tmp: Path) -> BenchPath:
     from apex.live import deribit_mt5_pred_transports as T
     from apex.live import live_signers as L
     signer = L.KalshiRsaPssSigner(_rsa_pem())
@@ -670,7 +691,7 @@ def path_kalshi() -> BenchPath:
         return 201, ('{"order":{"order_id":"o-%s","client_order_id":"%s","ticker":"KXHIGHNY-26DEC03-B45.5","status":"resting",'
                      '"side":"yes","action":"buy","fill_count":0}}' % (c[-8:], c))
     t = T.KalshiRestTransport(key_id="kalshi-key-id-bench", signer=signer, http=meter.wrap(edge), allow_network=True,
-                              env={"APEX_KALSHI_TRANSPORT_ARMED": "1"}, clock_ms=lambda: NOW_MS)
+                              env={"APEX_KALSHI_TRANSPORT_ARMED": "1", **_pred_counsel_env(tmp, "kalshi")}, clock_ms=lambda: NOW_MS)
     nxt = _pred_cloid("ks")
 
     def payload(cl: str) -> Dict[str, Any]:
@@ -1282,7 +1303,7 @@ PATH_BUILDERS: Dict[str, Callable[..., BenchPath]] = {
     "bybit": lambda tmp: path_bybit(),
     "coinbase": lambda tmp: path_coinbase(),
     "polymarket": path_polymarket,
-    "kalshi": lambda tmp: path_kalshi(),
+    "kalshi": path_kalshi,
     "deribit": lambda tmp: path_deribit(),
     "evm_eip1559_relay": lambda tmp: path_evm(),
     "solana_jito": lambda tmp: path_jito(),
