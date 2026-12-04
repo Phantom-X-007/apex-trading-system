@@ -32,6 +32,8 @@ only at submit, after the gate, is given back with release().
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -112,6 +114,22 @@ def _validate_alert_numbers(value) -> None:
         raise ValueError("non-finite manipulation alert data")
 
 
+def _verify_alert_seal(alert: Mapping) -> None:
+    """W62 B16: a sealed O4 snapshot (apex.liq_desk.o4_alert_writer, `alert_sha256` over the canonical body) must match its
+    seal, so a hand-edited or partly rewritten file cannot clear a veto. The bare {now_ms, o4_vetoed_tokens} form carries
+    no seal and stays valid. The writer's body holds only str/int/bool/null (Decimals as strings), so a Decimal here means
+    the body is not the writer's and json.dumps raises TypeError: the reader fails closed."""
+    if "alert_sha256" not in alert:
+        return
+    seal = alert["alert_sha256"]
+    if type(seal) is not str or len(seal) != 64:
+        raise ValueError("invalid manipulation alert seal")
+    body = {k: v for k, v in alert.items() if k != "alert_sha256"}
+    canon = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    if not hmac.compare_digest(hashlib.sha256(canon.encode("utf-8")).hexdigest(), seal):
+        raise ValueError("manipulation alert seal mismatch")
+
+
 def _alert_tokens(alert, now_s: float) -> frozenset[str]:
     if not isinstance(alert, Mapping):
         raise ValueError("manipulation alert must be an object")
@@ -120,6 +138,7 @@ def _alert_tokens(alert, now_s: float) -> frozenset[str]:
             not -O4_MAX_FUTURE_SKEW_MS <= Decimal(str(now_s)) * 1000 - stamp <= O4_MAX_ALERT_AGE_MS):
         raise ValueError("manipulation alert is stale or has an invalid timestamp")
     _validate_alert_numbers(alert)
+    _verify_alert_seal(alert)
     clear = False
     if "o4_vetoed_tokens" in alert:
         tokens = alert["o4_vetoed_tokens"]
@@ -143,7 +162,8 @@ class OrderGate:
     day_start: the equity the UTC day started at (risk.json), None when unknown. max_day: the runner's day-loss limit, as a share.
     spot_qty: the hedge coin's spot held when the orders go, None when it could not be read. The caller sets it just before execute.
     O4 is opt-in via an alert object or path (also APEX_MANIPULATION_ALERT_PATH). A configured file must contain
-    a fresh O4 snapshot, with an empty o4_vetoed_tokens list for a clear snapshot."""
+    a fresh O4 snapshot, with an empty o4_vetoed_tokens list for a clear snapshot. A sealed snapshot (alert_sha256) must
+    match its seal. Any invalid snapshot blocks opening orders only; reductions always pass."""
 
     def __init__(self, state: Path, now, max_coin: float, day_start: Optional[float], max_day: float, hedge_coin: str = "HYPE",
                  spot_qty: Optional[float] = 0.0, label: str = "", venue: str = "",
