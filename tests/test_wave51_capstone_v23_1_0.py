@@ -316,7 +316,11 @@ def test_data_py_wave50_51_dual_seal_loaders_verify_cache_and_fail_closed(w51_se
     lk = D.lake_full_utilization_suite_snapshot(st)
     assert lk["available"] is True and lk["status"] == "verified"
     assert lk["domains_covered_count"] == 0 and lk["total_lake_domains_with_evga_baseline"] == 20
+    # W62 F5 re-check: this flag is the LAKE suite's, and it is earned - lake_full_utilization_suite.prove_signal_causality runs each
+    # pillar signal on suffix-shuffled inputs, requires a non-vacuous prefix and a caught leaky negative control
+    # (causal_proofs_summary.all_passed). It is not the forward-books ledger digest, which never claims a proof (asserted below).
     assert lk["all_causal_proofs_passed"] is True
+    assert lk["causal_proofs_passed"] == lk["causal_proofs_total"] > 0
     assert "live_launch_hub" not in json.dumps(lk)
 
     lr = D.live_rail_promotion_matrix_snapshot(st)
@@ -332,6 +336,9 @@ def test_data_py_wave50_51_dual_seal_loaders_verify_cache_and_fail_closed(w51_se
     assert fb["available"] is True and fb["status"] == "verified"
     assert fb["active_books_total"] == 86 and fb["books_scored_total"] == 86
     assert fb["books_missing_forward_record"] == 86 and fb["retired_excluded_count"] == 31
+    # W62 F5: the forward-books ledger fingerprints every record but runs no proof of any book's own code
+    assert fb["all_ledger_digests_present"] is True and fb["causal_proofs"] == "NOT_RUN"
+    assert "all_causal_proofs_passed" not in fb and "all_causal_prefixes_present" not in fb
     assert "live_launch_hub" not in json.dumps(fb)
 
     # 2. Tampered file fails closed cleanly
