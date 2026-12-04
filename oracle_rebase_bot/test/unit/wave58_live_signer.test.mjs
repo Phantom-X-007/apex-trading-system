@@ -10,7 +10,7 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { armedEnv, createMockEvm, tempDir, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { buildOracleRebaseLivePlans, loadOracleRebaseRoutes, oracleRebaseLiveSpec } from "../../oracle_rebase_live_plans.mjs";
 import { buildConfig, main, openOracleRebaseLive, runCycle } from "../../oracle_rebase_runner.mjs";
 import { createCircuitBreaker } from "../../rpc_safety.mjs";
@@ -107,7 +107,7 @@ describe("runCycle armed end to end", () => {
       assert.equal(sent.from, mock.signer.address);
       assert.equal(sent.tx.data.slice(0, 10), E.V3_SELECTORS.executeFlashSteps);
       assert.equal(E.abiDecode(["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${sent.tx.data.slice(10)}`)[6], 18_000_000_000_000_000n);
-      assert.ok(mock.state.relayLog.every((e) => e.signedBy === mock.signer.address));
+      assert.ok(mock.state.relayLog.every((e) => e.signedBy === relayAuthAddress() && e.signedBy !== mock.signer.address));
       assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, "keeper_status.json"), "utf8")).liveSigner.armed, true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

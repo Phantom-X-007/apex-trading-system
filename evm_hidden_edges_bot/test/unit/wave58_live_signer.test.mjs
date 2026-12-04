@@ -10,7 +10,7 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { GWEI, armedEnv, createMockEvm, tempDir, word, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, armedEnv, createMockEvm, tempDir, word, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import {
   buildEulerEvcPlans, buildEulerUnwindItems, buildMorphoPreLiqPlans, decodePreLiquidateCalldata, evcSubAccount, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes,
 } from "../../hidden_edges_live_plans.mjs";
@@ -184,7 +184,7 @@ describe("runCycle armed end to end (sample scanners -> live session -> private 
       const args = E.abiDecode(["address", "bytes", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${sent.tx.data.slice(10)}`);
       assert.equal(args[0], "0xcccccccccccccccccccccccccccccccccccccccc");
       assert.equal(args[4], 45_000_000n, "minProfit = probed 50000000 - 10% tolerance");
-      assert.ok(mock.state.relayLog.every((e) => e.signedBy === mock.signer.address));
+      assert.ok(mock.state.relayLog.every((e) => e.signedBy === relayAuthAddress() && e.signedBy !== mock.signer.address));
       const euler = doc.liveExecution.planSkips.filter((s) => s.id.startsWith("euler_evc:"));
       assert.ok(euler.length >= 1 && euler.every((s) => /LIQUIDATOR_OWNER_NOT_SIGNER/.test(s.reason)), "sample Euler plans belong to another owner: never signed");
       const written = JSON.parse(fs.readFileSync(path.join(stateDir, "keeper_status.json"), "utf8"));

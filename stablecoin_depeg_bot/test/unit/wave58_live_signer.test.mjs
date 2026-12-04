@@ -10,7 +10,7 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { armedEnv, createMockEvm, tempDir, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { buildDepegLivePlans, depegLiveSpec } from "../../depeg_live_plans.mjs";
 import { buildConfig, main, openDepegLive, runCycle } from "../../depeg_runner.mjs";
 import { createCircuitBreaker } from "../../rpc_safety.mjs";
@@ -107,7 +107,7 @@ describe("runCycle armed end to end", () => {
         const sent = S.parseSignedEip1559(mock.bundleTxs()[0]);
         assert.equal(sent.from, mock.signer.address);
         assert.equal(E.abiDecode([`${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${sent.tx.data.slice(10)}`)[2], 27_000_000n);
-        assert.ok(mock.state.relayLog.every((e) => e.signedBy === mock.signer.address));
+        assert.ok(mock.state.relayLog.every((e) => e.signedBy === relayAuthAddress() && e.signedBy !== mock.signer.address));
       } finally {
         live.close();
       }
