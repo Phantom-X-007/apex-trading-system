@@ -1,0 +1,11 @@
+{
+  "schema": "apex.pred_counsel_record.v1",
+  "venue": "kalshi",
+  "entity": "APEX test entity (fixture, not a real opinion)",
+  "jurisdiction": "SG",
+  "counsel": "Fixture Counsel LLP (test only)",
+  "opinion_date": "2026-01-01",
+  "expiry_date": "2099-12-31",
+  "eligible": true,
+  "record_sha256": "675ffb9a09665f8b99fbd16e0270219d4e36375940431f7e265828dc63524149"
+}

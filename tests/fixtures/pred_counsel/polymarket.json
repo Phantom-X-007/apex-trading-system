@@ -1,0 +1,11 @@
+{
+  "schema": "apex.pred_counsel_record.v1",
+  "venue": "polymarket",
+  "entity": "APEX test entity (fixture, not a real opinion)",
+  "jurisdiction": "SG",
+  "counsel": "Fixture Counsel LLP (test only)",
+  "opinion_date": "2026-01-01",
+  "expiry_date": "2099-12-31",
+  "eligible": true,
+  "record_sha256": "e48ec175d44e63ffa42303f88ce710ec5b4c93235c98814fab50da08e6587ff2"
+}

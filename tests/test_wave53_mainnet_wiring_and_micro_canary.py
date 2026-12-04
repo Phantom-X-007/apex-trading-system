@@ -33,6 +33,7 @@ from apex.live import mainnet_http_and_probe as P
 from apex.live import onchain_relay_transports as R
 from apex.live import universal_fleet_launcher as F
 from tests.test_live_reachability import compute_live_reachable
+from tests.pred_counsel_fixture import counsel_env
 
 ROOT = Path(__file__).resolve().parents[1]
 NEW_MODULES = ("apex/live/mainnet_http_and_probe.py", "apex/live/mainnet_fleet_wiring.py")
@@ -68,7 +69,7 @@ SYMS = {HL: "xyz:TSLA", CEX: "BTCUSDT", DRB: "BTC-26MAR27-90000-P", MT5: "XAUUSD
         DEFI: "UNIV3-ETH-USDC", MEV: "FLASH-ARB"}
 TRANSPORT_FLAGS = {"APEX_HL_UNIVERSAL_LIVE_ARMED": "1", "APEX_CEX_MULTI_VENUE_LIVE_ARMED": "1", "APEX_DERIBIT_TRANSPORT_ARMED": "1",
                    "APEX_MT5_BRIDGE_ARMED": "1", "APEX_KALSHI_TRANSPORT_ARMED": "1", "APEX_EVM_PRIVATE_RELAY_LIVE_ARMED": "1",
-                   "APEX_SOLANA_JITO_LIVE_ARMED": "1"}
+                   "APEX_SOLANA_JITO_LIVE_ARMED": "1", **counsel_env("kalshi")}
 ALL_FLAGS = (W.MAINNET_MODE_ENV, F.MASTER_ARM_ENV, "APEX_POLYMARKET_TRANSPORT_ARMED", "APEX_SUI_PTB_LIVE_ARMED", *TRANSPORT_FLAGS,
              *(F.venue_arm_env(r) for r in F.VENUE_RAILS))
 

@@ -22,6 +22,7 @@ from eth_utils import keccak
 
 from apex.live import live_signers as L
 from apex.live import pooled_http as P
+from tests.pred_counsel_fixture import counsel_env, with_geoblock
 from apex.live.deribit_mt5_pred_transports import (HttpRequest, KalshiRestTransport, PolymarketClobTransport, PolymarketMarket,
                                                    kalshi_signing_message)
 from apex.live.hl_universal_transport import HLMarket, HLUniversalTransport
@@ -899,8 +900,9 @@ def test_polymarket_transport_with_real_signer_over_pool(tmp_path: Any) -> None:
     net = FakeNet(responder)
     tr = PolymarketClobTransport(address=ADDR_A, api_key="pk-1234", api_secret=base64.urlsafe_b64encode(b"s" * 32).decode(),
                                  api_passphrase="pp-1234", markets={"m1": PolymarketMarket("m1", "123", "456")},
-                                 http=net.client().as_deribit_request(), order_signer=signer, index_path=tmp_path / "poly.json",
-                                 allow_network=True, env={"APEX_POLYMARKET_TRANSPORT_ARMED": "1"})
+                                 http=with_geoblock(net.client().as_deribit_request()), order_signer=signer,
+                                 index_path=tmp_path / "poly.json", allow_network=True,
+                                 env={"APEX_POLYMARKET_TRANSPORT_ARMED": "1", **counsel_env("polymarket")})
     out = tr.send({"venue": "polymarket", "cloid": "c-1", "market_id": "m1", "outcome": "YES", "side": "BUY", "reduce_only": False,
                    "price": "0.50", "size": "10"})
     assert out["accepted"] is True and not out["reasons"], out
