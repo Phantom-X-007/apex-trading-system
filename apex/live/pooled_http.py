@@ -24,6 +24,15 @@ Gates (all checked on every request, before any DNS lookup or socket)
   P4 No proxy (http.client never reads proxy variables), no redirect (a 3xx comes back as its status; Location is never followed),
      TLS 1.3 minimum by default (min_tls="1.2" is the only other choice), certificate + host name verified, TCP_NODELAY=1, bounded
      connect and read timeouts, bounded reply size.
+  P5 Whole-request deadline (Wave 61 B2): every request() call, GET retries included, finishes or raises within request_deadline_s
+     (default 20 s, bound [0.5, 300]) of its start: DNS + connect + TLS + send + status line + headers + full body. A venue that
+     stalls or trickles its reply one byte at a time can no longer hold a caller (and any transport lock it holds, with a HALT
+     queued behind it) past the deadline. Every socket operation of PinnedKeepAliveHTTPSConnection runs with timeout
+     min(per-step timeout, time left), re-armed before every recv / send, so no single blocking call outlives the deadline.
+  P6 Bounded DNS: getaddrinfo cannot be given a timeout, so a cache miss resolves on a short-lived daemon worker thread and the caller
+     waits at most min(dns_timeout_s, time left); a stuck lookup is abandoned (DNS_FAILED, pre-wire), concurrent misses for one host
+     share one lookup, and at most DNS_MAX_INFLIGHT lookups may be outstanding at once (DNS_BUSY beyond that). Validated (all-public, P3) answers are cached per host for dns_cache_ttl_s (default 30 s,
+     0 disables), so the hot path spawns no thread; a host whose every address failed to connect is dropped from the cache.
 
 Request lifecycle and the no-blind-resend rule (GROUND_TRUTH 0: lookup first, never resend blind)
   ACQUIRE  newest idle connection for (host, 443) younger than idle_ttl_s whose socket is still quiet (a readable idle socket means
@@ -43,21 +52,28 @@ Invariants
   H3 No exception message, repr or stats() ever holds a header value, body, query string, URL path or credential (scrub()).
   H4 close() closes every idle connection; a connection checked out at close time is closed when it comes back; a closed client
      refuses every request.
+  H5 request() returns or raises within request_deadline_s (plus scheduling jitter) whatever DNS or the venue does (P5, P6).
 
 Failure modes
-  DNS failure / empty / private answer -> pre-wire refusal (pre_wire True), safe for any method. Stale keep-alive socket -> detected
+  DNS failure / empty / private answer / DNS timeout / DNS_BUSY -> pre-wire refusal (pre_wire True), safe for any method. Deadline
+  reached in TCP connect or the TLS handshake -> ConnectFailed (pre-wire). Deadline reached after request() started -> a socket
+  timeout inside the exchange: a GET / HEAD raises ReadFailed (never retried once the time is spent), a write raises
+  ConnectionDroppedUncertain (lookup first, never resend blind). Stale keep-alive socket -> detected
   idle and replaced before writing. Server drop after the write -> GET retried on a fresh connection, a write raises
   ConnectionDroppedUncertain. Oversized reply -> ResponseTooLarge (post-wire, outcome unknown for writes). Thread safety: the pool is
   guarded by one lock; a connection is used by one thread at a time.
 """
 from __future__ import annotations
 
+import functools
 import http.client
+import io
 import ipaddress
 import re
 import select
 import socket
 import ssl
+import sys
 import threading
 import time
 from collections import deque
@@ -81,6 +97,11 @@ DEFAULT_MAX_IDLE_PER_HOST = 4
 DEFAULT_MAX_IDLE_TOTAL = 32
 DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 DEFAULT_GET_RETRIES = 1
+DEFAULT_REQUEST_DEADLINE_S = 20.0     # P5: whole request (DNS + connect + TLS + send + full read, GET retries included)
+DEFAULT_DNS_TIMEOUT_S = 3.0           # P6: longest a caller waits on one getaddrinfo (cache miss only)
+DEFAULT_DNS_CACHE_TTL_S = 30.0        # P6: validated answers reused this long (0 = resolve every new connection)
+DNS_MAX_INFLIGHT = 8                  # P6: outstanding (possibly stuck) lookup threads per client before new misses are refused
+DNS_CACHE_MAX_HOSTS = 256
 LATENCY_WINDOW = 512
 IDEMPOTENT_METHODS = frozenset({"GET", "HEAD"})
 METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"})
@@ -161,26 +182,106 @@ def default_resolver(host: str, port: int) -> List[str]:
     return out
 
 
+class RequestDeadline:
+    """The absolute time.monotonic() deadline of the request a connection is serving (None: no deadline, per-step timeouts only).
+    clamp(t) is the timeout for the next blocking socket step: min(t, time left); socket.timeout once the deadline has passed (P5)."""
+
+    __slots__ = ("at",)
+
+    def __init__(self) -> None:
+        self.at: Optional[float] = None
+
+    def clamp(self, timeout_s: float) -> float:
+        if self.at is None:
+            return timeout_s
+        left = self.at - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("REQUEST_DEADLINE_EXCEEDED")
+        return min(timeout_s, left)
+
+
+class _DeadlineSocketReader(io.RawIOBase):
+    """Raw reader over the response's own socket file (which keeps the socket's io reference, so http.client's hand-over of a
+    Connection: close socket to the response still works) that re-arms the socket timeout to the time left before EVERY recv: a reply
+    trickled one byte per (read_timeout - epsilon) can no longer outlive the request deadline (P5)."""
+
+    def __init__(self, raw: Any, sock: Any, deadline: RequestDeadline, read_timeout_s: float) -> None:
+        super().__init__()
+        self._raw, self._sock, self._deadline, self._read_timeout = raw, sock, deadline, read_timeout_s
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> Optional[int]:
+        self._sock.settimeout(self._deadline.clamp(self._read_timeout))
+        return self._raw.readinto(b)
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                self._raw.close()
+            finally:
+                super().close()
+
+
+class _DeadlineHTTPResponse(http.client.HTTPResponse):
+    """http.client.HTTPResponse whose status line, headers and body are all read through _DeadlineSocketReader."""
+
+    def __init__(self, sock: Any, debuglevel: int = 0, method: Optional[str] = None, url: Optional[str] = None, *,
+                 apex_deadline: RequestDeadline, apex_read_timeout_s: float) -> None:
+        super().__init__(sock, debuglevel, method, url)
+        raw = self.fp.detach()                     # nothing buffered yet; keeps the socket file (and its io reference)
+        self.fp = io.BufferedReader(_DeadlineSocketReader(raw, sock, apex_deadline, apex_read_timeout_s))
+
+
 class PinnedKeepAliveHTTPSConnection(http.client.HTTPSConnection):
     """TLS to `host` (certificate + host name verified, SNI = host) over a TCP socket to a pre-checked public address, TCP_NODELAY=1,
-    connect timeout for the handshake and read timeout afterwards. HTTP/1.1 keep-alive is http.client's default."""
+    connect timeout for the handshake and read timeout afterwards. HTTP/1.1 keep-alive is http.client's default. Every blocking step
+    (TCP connect, TLS handshake, each send, each recv) is also clamped to the time left before the armed request deadline (P5)."""
 
     def __init__(self, host: str, pinned_ip: str, *, connect_timeout_s: float, read_timeout_s: float, context: ssl.SSLContext) -> None:
         super().__init__(host, HTTPS_PORT, timeout=connect_timeout_s, context=context)
         self.apex_pinned_ip = pinned_ip
         self._apex_ctx = context
         self._apex_read_timeout = read_timeout_s
+        self.apex_deadline = RequestDeadline()
+        self.response_class = functools.partial(_DeadlineHTTPResponse, apex_deadline=self.apex_deadline,
+                                                apex_read_timeout_s=read_timeout_s)
+
+    def apex_set_deadline(self, at: Optional[float]) -> None:
+        """Arm the absolute time.monotonic() deadline of the request about to use this connection (the pool calls this every time)."""
+        self.apex_deadline.at = at
 
     def connect(self) -> None:
-        sock = socket.create_connection((self.apex_pinned_ip, HTTPS_PORT), self.timeout)
+        sock = socket.create_connection((self.apex_pinned_ip, HTTPS_PORT), self.apex_deadline.clamp(self.timeout))
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if self.apex_deadline.at is not None:  # the TLS handshake as a whole is bounded by min(connect timeout, time left)
+                sock.settimeout(self.apex_deadline.clamp(self.timeout))
             tls = self._apex_ctx.wrap_socket(sock, server_hostname=self.host)
         except BaseException:                      # a failed handshake must not leak the TCP socket
             sock.close()
             raise
         tls.settimeout(self._apex_read_timeout)
         self.sock = tls
+
+    def send(self, data: Any) -> None:
+        """http.client's send, with the socket timeout re-armed to min(read timeout, time left) before every partial send (an
+        SSLSocket.sendall would apply the timeout per chunk, so a peer that drains one byte at a time could outlive the deadline)."""
+        if self.sock is None:
+            if not self.auto_open:
+                raise http.client.NotConnected()
+            self.connect()
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return super().send(data)              # file-like / iterable bodies (never produced by the pool) keep stdlib behaviour
+        sock = self.sock
+        sys.audit("http.client.send", self, data)
+        view = memoryview(data).cast("B")
+        while len(view):
+            sock.settimeout(self.apex_deadline.clamp(self._apex_read_timeout))
+            n = sock.send(view)
+            view = view[n:]
+        return None
 
 
 ConnectionFactory = Callable[[str, str, float, float, ssl.SSLContext], Any]
@@ -222,6 +323,23 @@ class _Idle:
     last_used: float
 
 
+class _DnsLookup:
+    """One outstanding getaddrinfo for a host, shared by every caller that misses the cache while it runs (P6)."""
+
+    __slots__ = ("done", "addrs", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.addrs: Optional[List[Any]] = None
+        self.error: Optional[BaseException] = None
+
+
+def _arm_deadline(conn: Any, at: Optional[float]) -> None:
+    arm = getattr(conn, "apex_set_deadline", None)
+    if callable(arm):
+        arm(at)
+
+
 class PooledMainnetHttpClient:
     """Thread-safe keep-alive HTTPS pool for mainnet venue hosts (module docstring P1-P4, H1-H4). request(method, url, headers, body)
     -> (status, bytes); adapters give each transport its exact callable shape. Use as a context manager or call close()."""
@@ -234,7 +352,8 @@ class PooledMainnetHttpClient:
                  max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES, get_retries: int = DEFAULT_GET_RETRIES, min_tls: str = "1.3",
                  resolver: Optional[Callable[[str, int], List[str]]] = None, connection_factory: Optional[ConnectionFactory] = None,
                  clock: Optional[Callable[[], float]] = None, liveness_probe: Optional[Callable[[Any], bool]] = None,
-                 secrets: Iterable[str] = ()) -> None:
+                 secrets: Iterable[str] = (), request_deadline_s: float = DEFAULT_REQUEST_DEADLINE_S,
+                 dns_timeout_s: float = DEFAULT_DNS_TIMEOUT_S, dns_cache_ttl_s: float = DEFAULT_DNS_CACHE_TTL_S) -> None:
         if allow_network is not True and allow_network is not False:
             raise ValueError("allow_network must be True or False")
         for name, v, lo, hi in (("max_idle_per_host", max_idle_per_host, 0, 64), ("max_idle_total", max_idle_total, 0, 1024),
@@ -242,14 +361,17 @@ class PooledMainnetHttpClient:
             if type(v) is not int or not lo <= v <= hi:
                 raise ValueError(f"{name} must be an int in [{lo}, {hi}]")
         for name, f, lo, hi in (("idle_ttl_s", idle_ttl_s, 0.0, 300.0), ("connect_timeout_s", connect_timeout_s, 0.1, 60.0),
-                                ("read_timeout_s", read_timeout_s, 0.1, 120.0)):
-            if isinstance(f, bool) or not isinstance(f, (int, float)) or not lo <= float(f) <= hi:
+                                ("read_timeout_s", read_timeout_s, 0.1, 120.0), ("request_deadline_s", request_deadline_s, 0.5, 300.0),
+                                ("dns_timeout_s", dns_timeout_s, 0.1, 30.0), ("dns_cache_ttl_s", dns_cache_ttl_s, 0.0, 300.0)):
+            if isinstance(f, bool) or not isinstance(f, (int, float)) or not lo <= float(f) <= hi:   # NaN fails the range check
                 raise ValueError(f"{name} must be a number in [{lo}, {hi}]")
         self.allow_network: bool = allow_network
         self.extra_hosts = owner_hosts(list(extra_hosts))
         self.max_idle_per_host, self.max_idle_total = max_idle_per_host, max_idle_total
         self.idle_ttl_s, self.connect_timeout_s, self.read_timeout_s = float(idle_ttl_s), float(connect_timeout_s), float(read_timeout_s)
         self.max_response_bytes, self.get_retries = max_response_bytes, get_retries
+        self.request_deadline_s, self.dns_timeout_s = float(request_deadline_s), float(dns_timeout_s)
+        self.dns_cache_ttl_s = float(dns_cache_ttl_s)
         self._ctx = make_tls_context(min_tls)
         self.min_tls = min_tls
         self._resolve = resolver or default_resolver
@@ -259,10 +381,14 @@ class PooledMainnetHttpClient:
         self._secrets = tuple(s for s in secrets if isinstance(s, str) and len(s) >= 4)
         self._lock = threading.Lock()
         self._idle: Dict[Tuple[str, int], Deque[_Idle]] = {}
+        self._dns_cache: Dict[str, Tuple[float, Tuple[str, ...]]] = {}     # host -> (expires at, validated public addresses)
+        self._dns_pending: Dict[str, _DnsLookup] = {}
+        self._dns_inflight = 0
         self._closed = False
         self._n: Dict[str, int] = {k: 0 for k in ("requests", "pool_hits", "pool_misses", "connects", "connect_failures",
                                                   "evicted_ttl", "evicted_dead", "evicted_overflow", "closed_by_server",
-                                                  "get_retries", "uncertain_drops", "errors")}
+                                                  "get_retries", "uncertain_drops", "errors", "dns_lookups", "dns_cache_hits",
+                                                  "dns_timeouts", "deadline_exceeded")}
         self._lat: Dict[str, Deque[float]] = {"hit": deque(maxlen=LATENCY_WINDOW), "miss": deque(maxlen=LATENCY_WINDOW)}
 
     # ------------------------------------------------------------------ lifecycle
@@ -405,11 +531,65 @@ class PooledMainnetHttpClient:
         for c in overflow:
             _close_quietly(c)
 
-    def _resolve_checked(self, host: str) -> List[str]:
+    def _lookup(self, host: str, deadline_at: float) -> List[Any]:
+        """Bounded getaddrinfo (P6): the resolver runs on a daemon worker; the caller waits at most min(dns_timeout_s, time left).
+        Concurrent misses for one host share one lookup, so a stuck resolver costs one thread per host, at most DNS_MAX_INFLIGHT."""
+        start = False
+        with self._lock:
+            job = self._dns_pending.get(host)
+            if job is None:
+                if self._dns_inflight >= DNS_MAX_INFLIGHT:
+                    raise PooledUrlRefused("DNS_FAILED", "DNS_BUSY")
+                job = self._dns_pending[host] = _DnsLookup()
+                self._dns_inflight += 1
+                self._n["dns_lookups"] += 1
+                start = True
+        if start:
+            try:
+                threading.Thread(target=self._dns_worker, args=(host, job), name="apex-pooled-dns", daemon=True).start()
+            except BaseException:                              # no thread: undo the slot, refuse pre-wire
+                self._dns_done(host, job)
+                raise PooledUrlRefused("DNS_FAILED", "DNS_THREAD_UNAVAILABLE") from None
+        left = deadline_at - time.monotonic()
+        wait = min(self.dns_timeout_s, left)
+        if wait <= 0 or not job.done.wait(wait):
+            with self._lock:
+                self._n["dns_timeouts"] += 1
+                if left <= self.dns_timeout_s:                 # the request deadline, not dns_timeout_s, cut the wait
+                    self._n["deadline_exceeded"] += 1
+            raise PooledUrlRefused("DNS_FAILED", "DNS_TIMEOUT")
+        if job.error is not None:
+            raise PooledUrlRefused("DNS_FAILED", type(job.error).__name__) from None
+        return list(job.addrs or ())
+
+    def _dns_worker(self, host: str, job: _DnsLookup) -> None:
         try:
-            addrs = list(self._resolve(host, HTTPS_PORT))
-        except OSError as e:
-            raise PooledUrlRefused("DNS_FAILED", type(e).__name__) from None
+            job.addrs = list(self._resolve(host, HTTPS_PORT))
+        except BaseException as e:                             # surfaced to the waiting callers as DNS_FAILED (pre-wire)
+            job.error = e
+        finally:
+            self._dns_done(host, job)
+
+    def _dns_done(self, host: str, job: _DnsLookup) -> None:
+        with self._lock:
+            if self._dns_pending.get(host) is job:
+                del self._dns_pending[host]
+            self._dns_inflight -= 1
+        job.done.set()
+
+    def _dns_forget(self, host: str) -> None:
+        with self._lock:
+            self._dns_cache.pop(host, None)
+
+    def _resolve_checked(self, host: str, deadline_at: float) -> List[str]:
+        if self.dns_cache_ttl_s > 0:
+            now = self._clock()
+            with self._lock:
+                cached = self._dns_cache.get(host)
+                if cached is not None and now < cached[0]:
+                    self._n["dns_cache_hits"] += 1
+                    return list(cached[1])
+        addrs = self._lookup(host, deadline_at)
         if not addrs:
             raise PooledUrlRefused("DNS_EMPTY", host)
         for a in addrs:                                        # every answer, before any connect (no rebinding through a fallback)
@@ -421,12 +601,28 @@ class PooledMainnetHttpClient:
                 raise PooledUrlRefused("SSRF_DNS_UNPARSEABLE", host) from None
             if not ip_is_public(ip):
                 raise PooledUrlRefused("SSRF_DNS_PRIVATE_ADDRESS", host)
-        return [a for a in addrs if ":" not in a] + [a for a in addrs if ":" in a]
+        ordered = [a for a in addrs if ":" not in a] + [a for a in addrs if ":" in a]
+        if self.dns_cache_ttl_s > 0:                           # only a fully validated (all-public) answer is cached
+            now = self._clock()
+            with self._lock:
+                if host not in self._dns_cache and len(self._dns_cache) >= DNS_CACHE_MAX_HOSTS:
+                    for h in [h for h, (exp, _a) in self._dns_cache.items() if exp <= now]:
+                        del self._dns_cache[h]
+                    if len(self._dns_cache) >= DNS_CACHE_MAX_HOSTS:
+                        del self._dns_cache[min(self._dns_cache, key=lambda h: self._dns_cache[h][0])]
+                self._dns_cache[host] = (now + self.dns_cache_ttl_s, tuple(ordered))
+        return ordered
 
-    def _new_connection(self, host: str) -> Tuple[Any, str]:
+    def _new_connection(self, host: str, deadline_at: float) -> Tuple[Any, str]:
         last = "none"
-        for ip in self._resolve_checked(host):
+        for ip in self._resolve_checked(host, deadline_at):
+            if time.monotonic() >= deadline_at:               # P5: no new connect once the request's time is spent
+                last = "DEADLINE_EXCEEDED"
+                with self._lock:
+                    self._n["deadline_exceeded"] += 1
+                break
             conn = self._factory(host, ip, self.connect_timeout_s, self.read_timeout_s, self._ctx)
+            _arm_deadline(conn, deadline_at)
             try:
                 conn.connect()                                 # TCP + TLS only: no request byte written
             except OSError as e:                               # ssl.SSLError and timeouts are OSError
@@ -438,6 +634,7 @@ class PooledMainnetHttpClient:
             with self._lock:
                 self._n["connects"] += 1
             return conn, ip
+        self._dns_forget(host)                                 # every address failed: resolve afresh next time
         raise ConnectFailed("CONNECT_FAILED", f"{host}: {last}")
 
     # ------------------------------------------------------------------ the request
@@ -453,6 +650,7 @@ class PooledMainnetHttpClient:
         secrets = self._secret_values(hdrs)
         key = (host, HTTPS_PORT)
         idempotent = method in IDEMPOTENT_METHODS
+        deadline_at = time.monotonic() + self.request_deadline_s     # P5: one budget for the whole call, GET retries included
         with self._lock:
             self._n["requests"] += 1
         attempts = 0
@@ -464,8 +662,9 @@ class PooledMainnetHttpClient:
             try:
                 if entry is not None:
                     conn, ip = entry.conn, entry.ip
+                    _arm_deadline(conn, deadline_at)
                 else:
-                    conn, ip = self._new_connection(host)
+                    conn, ip = self._new_connection(host, deadline_at)
             except PooledHttpError:
                 with self._lock:
                     self._n["errors"] += 1
@@ -482,7 +681,11 @@ class PooledMainnetHttpClient:
             except Exception as e:
                 _close_quietly(conn)
                 broken = isinstance(e, _CONNECTION_BROKEN)
-                if idempotent and broken and attempts <= self.get_retries:
+                time_left = deadline_at - time.monotonic()
+                if isinstance(e, TimeoutError) and time_left < 0.1:
+                    with self._lock:
+                        self._n["deadline_exceeded"] += 1
+                if idempotent and broken and attempts <= self.get_retries and time_left > 0:
                     with self._lock:
                         self._n["get_retries"] += 1
                     if hit:
