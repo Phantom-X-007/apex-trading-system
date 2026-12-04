@@ -6,7 +6,7 @@
      4. renderGoLiveMissionControl(report, opts)            — Escaped HTML Go-Live 10-Gate Mission Control
      5. renderProfitWaterfallGasWatchdogHtml(payload, opts) — Escaped HTML Unified Profit Waterfall & Gas Watchdog
      6. renderStage1FleetCommand(fleet, opts)               — Escaped HTML Stage 1 Zero-Collateral Live Fleet & Liquidation Command
-     7. renderLiveStackStatus(sources, opts)                — Escaped HTML Wave 60 live stack status (read-only, NOT WIRED shown honestly)
+     7. renderLiveStackStatus(sources, opts)                — Escaped HTML Wave 60 live stack status (read-only, /api/live/* feeds, fail closed)
 
    Strict invariants:
      - Zero external dependencies, zero remote URLs, zero network calls.
@@ -2773,38 +2773,47 @@
     );
   }
 
-  /* ------------------------------------------------------------------ 7d. Wave 61 v26.3.0 Wave 60 Live Stack Status (read-only)
-     One card per Wave 60 live component. Each card reads, in order: its own dedicated feed (sources[id], none served yet: the
-     Lane B endpoint is listed on the card), then any existing read-only feed that covers part of it (PARTIAL, labelled as such),
-     else it says NOT WIRED. Missing or unreadable data is never shown as green: it is UNKNOWN or NOT WIRED (fail closed). */
+  /* ------------------------------------------------------------------ 7d. Wave 61 v26.4.0 Wave 60 Live Stack Status (read-only)
+     One card per Wave 60 live component, each read from its own read-only endpoint (GET /api/live/*, Wave 61 B8 #530/#531). Every
+     answer carries status OK|UNKNOWN, a reason code and the source's age (age_s). A card reads, in order:
+       1. its dedicated feed when it answers status OK (LIVE FEED, labelled with the endpoint and the source's age);
+       2. an existing read-only feed covering part of it (/api/kill_status or the overview), only when the dedicated feed is UNKNOWN
+          because its source does not exist yet (MISSING, NO_FANOUT_YET, ...). Labelled PARTIAL with both feeds named; never green;
+       3. otherwise NO FEED / UNKNOWN with the reason and the age.
+     A failed read (403, network error, a non-JSON answer) is NO FEED with the reason, never green. Fail closed throughout. The
+     renderer never fetches: app.js hands it what it read. owner_detail is shown only to the owner and never read in viewer mode. */
   const LIVE_STACK_RAILS = Object.freeze([
     Object.freeze({ id: "mt5_bridge", stage: "Stage 4", title: "MT5 live bridge", pr: "#504 · #508",
-      source: "apex/live/mt5_live_bridge_server.py · bridge heartbeat.json", endpoint: "/api/live/mt5_bridge",
+      source: "apex/live/mt5_live_bridge_server.py · bridge heartbeat.json", endpoint: "/api/live/mt5_bridge", fallback: "",
       wants: "connected · deadman · last heartbeat · armed" }),
     Object.freeze({ id: "stage5_7", stage: "Stage 5–7", title: "Vol, prediction & DeFi executors", pr: "#513",
-      source: "apex/live/stage5_7_live_executors.py (per-rail state)", endpoint: "/api/live/stage5_7",
+      source: "apex/live/stage5_7_live_executors.py · state/live/stage5_7_status.json", endpoint: "/api/live/stage5_7", fallback: "",
       wants: "per-rail state · RECONCILE_REQUIRED" }),
     Object.freeze({ id: "fleet_reconcile", stage: "Stage 1–7", title: "Fleet boot reconciler", pr: "#509",
-      source: "apex/live/fleet_reconciler.py · fleet_reconcile_receipt.json", endpoint: "/api/live/fleet_reconcile",
+      source: "apex/live/fleet_reconciler.py · fleet_reconcile_receipt.json", endpoint: "/api/live/fleet_reconcile", fallback: "/api/kill_status",
       wants: "FOREIGN_ORDER · ORPHAN_* · UNWIND_SKIPPED · slippage breaker" }),
     Object.freeze({ id: "ws_health", stage: "Market data", title: "Live WSS health", pr: "#506",
-      source: "apex/live/live_ws_streams.py health_snapshot() (in memory)", endpoint: "/api/live/ws_health",
+      source: "apex/live/live_ws_streams.py health_snapshot() · state/live/ws_health.json", endpoint: "/api/live/ws_health", fallback: "",
       wants: "per venue: connected · gapped streams · control errors · resyncs" }),
     Object.freeze({ id: "carry_fade", stage: "Stage 2", title: "Carry / fade live runner", pr: "#511",
-      source: "apex/carry_exec/live_runner.py · state/paper/carry_live_status.json", endpoint: "/api/live/carry_runner",
+      source: "apex/carry_exec/live_runner.py · state/paper/carry_live_status.json", endpoint: "/api/live/carry_runner", fallback: "/api/kill_status",
       wants: "mode · NETTING_DISABLED · HYPE leg held" }),
     Object.freeze({ id: "relay_fanout", stage: "Stage 1", title: "Multi-builder relay fanout", pr: "#507",
-      source: "apex/live/onchain_relay_transports.py FanoutResult (in memory)", endpoint: "/api/live/relay_fanout",
+      source: "apex/live/onchain_relay_transports.py FanoutResult · state/live/relay_fanout.json", endpoint: "/api/live/relay_fanout", fallback: "/api/overview",
       wants: "per-builder status · latency_ms" }),
     Object.freeze({ id: "rust_kernels", stage: "Core", title: "Rust execution kernels", pr: "#514",
-      source: "apex/core_bridge.py stage kernel status", endpoint: "/api/live/kernels",
+      source: "apex/core_bridge.py stage kernel status", endpoint: "/api/live/kernels", fallback: "/api/overview",
       wants: "native vs twin per kernel · rebuild needed" }),
   ]);
+  /* Reasons that mean "this source does not exist yet" (nothing has written it): the only case a partial fallback is shown. */
+  const LIVE_STACK_NO_SOURCE = Object.freeze(["MISSING", "HEARTBEAT_MISSING", "NO_RAILS", "NO_HEALTH", "NO_CONNECTIONS", "NO_FANOUT_YET"]);
+  const LIVE_STACK_READ_STALE_S = 180;      // a read this old (tab hidden, refresh stopped) no longer speaks for the source
 
   function _lsObj(v) { return v && typeof v === "object" && !Array.isArray(v) ? v : null; }
   function _lsTri(v) { return v === true ? true : (v === false ? false : null); }
   function _lsInt(v) { const n = toFinite(v, NaN); return Number.isFinite(n) ? Math.max(0, Math.round(n)) : null; }
   function _lsNum(v, dec) { const n = toFinite(v, NaN); return Number.isFinite(n) ? n.toFixed(dec) : null; }
+  function _lsFin(v) { const n = toFinite(v, NaN); return Number.isFinite(n) ? n : null; }
   function _lsAgo(sec) {
     const n = toFinite(sec, NaN);
     if (!Number.isFinite(n) || n < 0) return null;
@@ -2813,94 +2822,151 @@
     return (n / 3600).toFixed(1) + " h ago";
   }
   function _lsTone(t) { return t === "ok" || t === "warn" || t === "bad" || t === "info" ? t : ""; }
+  function _lsText(v, n) { return String(v === null || v === undefined ? "" : v).slice(0, n || 120); }
+  function _lsList(v, n) { return Array.isArray(v) ? v.slice(0, n || 12).map(function (x) { return _lsText(x, 64); }) : []; }
 
-  /* A card model: { wiring: LIVE|PARTIAL|NOT_WIRED, state, tone, rows: [[label, value, tone]], flags: [[text, tone]], note } */
-  function _lsMt5(d) {
-    const b = _lsObj(d);
-    if (!b) return { wiring: "NOT_WIRED", state: "NO FEED", tone: "", rows: [], flags: [], note: "Bridge heartbeat, deadman and arming are not published to the Control Center yet." };
+  /* A failed read, classified from the message app.js keeps (api(): the server's error text or "HTTP <code>"). */
+  function _lsReadError(err) {
+    const msg = _lsText(err, 160);
+    const kind = /\b403\b|forbidden|view-only|owner only|licen[cs]e/i.test(msg) ? "FORBIDDEN"
+      : /\b401\b|unauthori[sz]ed/i.test(msg) ? "UNAUTHORIZED"
+      : /network|timed? ?out|abort/i.test(msg) ? "NETWORK_ERROR"
+      : /\bHTTP \d{3}\b/.test(msg) ? "HTTP_ERROR" : "READ_ERROR";
+    return { kind: kind, msg: msg };
+  }
+
+  /* The dedicated feed's state: { kind: OK|UNKNOWN|ERROR|READING, reason, detail, age, staleAfter, readAge, body, noSource }.
+     sources.live_feeds[id] is { body, read_age_s } or { err }, as app.js hands it; a bare payload at sources[id] is read as a body. */
+  function _lsFeed(src, rail) {
+    const lf = _lsObj(src.live_feeds);
+    let ent = lf ? lf[rail.id] : undefined;
+    if (ent === undefined && src[rail.id] !== undefined) ent = { body: src[rail.id] };
+    const e = _lsObj(ent);
+    const base = { kind: "READING", reason: "NOT_READ_YET", detail: "", age: null, staleAfter: null, readAge: null, body: null, noSource: false };
+    if (!e) return base;
+    const readAge = _lsFin(e.read_age_s);
+    if (e.err !== undefined && e.err !== null && e.err !== false && e.err !== "") {
+      const x = _lsReadError(e.err);
+      return Object.assign(base, { kind: "ERROR", reason: x.kind, detail: x.msg, readAge: readAge });
+    }
+    if (e.body === undefined) return base;
+    const b = _lsObj(e.body);
+    if (!b) return Object.assign(base, { kind: "ERROR", reason: "BAD_PAYLOAD", readAge: readAge });
+    const age = _lsFin(b.age_s), staleAfter = _lsFin(b.stale_after_s);   // relay_fanout: age_s is the newest record's age, not board_age_s
+    const st = _lsText(b.status, 16).toUpperCase();
+    let reason = st === "OK" ? "OK" : _lsText(b.reason || (st ? "STATUS_" + st : "NO_STATUS"), 80);
+    let kind = st === "OK" ? "OK" : "UNKNOWN";
+    if (kind === "OK" && age !== null && staleAfter !== null && age > staleAfter) { kind = "UNKNOWN"; reason = "STALE"; }
+    if (kind === "OK" && readAge !== null && readAge > LIVE_STACK_READ_STALE_S) { kind = "UNKNOWN"; reason = "READ_STALE"; }
+    return Object.assign(base, { kind: kind, reason: reason, age: age, staleAfter: staleAfter, readAge: readAge, body: b,
+      noSource: kind === "UNKNOWN" && LIVE_STACK_NO_SOURCE.indexOf(reason) >= 0 });
+  }
+
+  /* A card model: { wiring: LIVE|PARTIAL|NO_FEED, state, tone, rows: [[label, value, tone]], flags: [[text, tone]], note,
+     ownerRows (owner only), feed, sourceKind: dedicated|fallback|none, sourceLabel }. The *Live builders get an OK body only. */
+  function _lsMt5Live(b) {
     const connected = _lsTri(b.connected);
     const armed = _lsTri(b.armed);
     const deadTrip = b.deadman_tripped === true || b.deadman_ok === false;
     const age = b.last_heartbeat_age_s !== undefined ? b.last_heartbeat_age_s : b.heartbeat_age_s;
     const flags = [];
     if (deadTrip) flags.push(["DEADMAN TRIPPED", "bad"]);
+    if (b.halt === true) flags.push(["BRIDGE GLOBAL_HALT", "bad"]);
+    if (b.ea_global_halt === true) flags.push(["EA GLOBAL_HALT", "bad"]);
+    if (b.flatten === true) flags.push(["BRIDGE FLATTEN", "bad"]);
     if (connected === false) flags.push(["EA DISCONNECTED", armed ? "bad" : "warn"]);
-    const state = armed === true ? "ARMED" : (armed === false ? "DISARMED" : "UNKNOWN");
+    if (b.openings_blocked === true) flags.push(["OPENINGS BLOCKED", "warn"]);
+    const halted = b.halt === true || b.ea_global_halt === true || b.flatten === true;
+    const state = armed === true ? "ARMED" : (armed === false ? "DISARMED" : (connected === true ? "EA CONNECTED" : (connected === false ? "EA DISCONNECTED" : "UNKNOWN")));
+    // Arming lives in the bridge process's environment: when the feed cannot see it (armed null) the card is never green.
+    const tone = deadTrip || halted || (armed && connected === false) ? "bad" : (armed === true ? "warn" : (armed === false ? "ok" : (connected === true ? "info" : "warn")));
     return {
-      wiring: "LIVE", state: state, tone: deadTrip || (armed && connected === false) ? "bad" : (armed === true ? "warn" : (armed === false ? "ok" : "warn")),
+      state: state, tone: tone,
       rows: [["EA link", connected === true ? "connected" : (connected === false ? "disconnected" : "unknown"), connected === true ? "ok" : "warn"],
              ["Deadman", deadTrip ? "tripped" : (b.deadman_ok === true ? "holding" : "unknown"), deadTrip ? "bad" : (b.deadman_ok === true ? "ok" : "warn")],
-             ["Last heartbeat", _lsAgo(age) || String(b.last_heartbeat_utc || "–"), ""]],
+             ["Last heartbeat", _lsAgo(age) || _lsText(b.last_heartbeat_utc || "–", 40), ""],
+             ["Armed", armed === true ? "yes" : (armed === false ? "no" : "unknown (bridge process env)"), armed === true ? "warn" : (armed === false ? "" : "warn")]],
       flags: flags, note: "",
     };
   }
+  function _lsMt5Owner(od) {
+    const rows = [];
+    if (od.trade_mode) rows.push(["Trade mode", _lsText(od.trade_mode, 16), ""]);
+    if (od.open_positions !== undefined && od.open_positions !== null) rows.push(["Open positions", String(_lsInt(od.open_positions) === null ? "–" : _lsInt(od.open_positions)), ""]);
+    return rows;
+  }
 
-  function _lsStage57(d) {
-    const s = _lsObj(d);
-    const rails = s && Array.isArray(s.rails) ? s.rails : null;
-    if (!rails) return { wiring: "NOT_WIRED", state: "NO FEED", tone: "", rows: [], flags: [], note: "Deribit vol + delta hedge, prediction Dutch-book pairs and DeFi CLMM/yield rail states are not published yet." };
+  function _lsStage57Live(s) {
+    const rails = Array.isArray(s.rails) ? s.rails : [];
     let recon = 0, armedN = 0;
     const rows = rails.slice(0, 12).map(function (r, i) {
       const o = _lsObj(r) || {};
-      const st = String(o.state || o.status || "UNKNOWN").toUpperCase();
+      const st = _lsText(o.state || o.status || "UNKNOWN", 40).toUpperCase();
       const rr = o.reconcile_required === true || st.indexOf("RECONCILE_REQUIRED") >= 0;
       if (rr) recon += 1;
       if (o.armed === true) armedN += 1;
-      return [String(o.rail || o.id || ("rail " + (i + 1))), rr ? st + " · RECONCILE_REQUIRED" : st, rr || st.indexOf("HALT") >= 0 ? "bad" : (o.armed === true ? "warn" : "")];
+      return [_lsText(o.rail || o.id || ("rail " + (i + 1)), 64), rr ? st + " · RECONCILE_REQUIRED" : st, rr || st.indexOf("HALT") >= 0 || o.halted === true ? "bad" : (o.armed === true ? "warn" : "")];
     });
+    const quiet = _lsList(s.not_reporting);
     const flags = recon ? [[recon + " RECONCILE_REQUIRED", "bad"]] : [];
-    return { wiring: "LIVE", state: armedN ? armedN + " ARMED" : "DISARMED", tone: recon ? "bad" : (armedN ? "warn" : "ok"), rows: rows, flags: flags, note: "" };
+    if (quiet.length) flags.push([quiet.length + " RAIL" + (quiet.length === 1 ? "" : "S") + " NOT REPORTING", "warn"]);
+    if (quiet.length) rows.push(["Not reporting", quiet.join(", "), "warn"]);
+    return { state: armedN ? armedN + " ARMED" : "DISARMED", tone: recon ? "bad" : (armedN || quiet.length ? "warn" : "ok"), rows: rows, flags: flags, note: "" };
   }
 
-  function _lsReconcile(d, ks) {
-    const r = _lsObj(d);
-    if (r && Array.isArray(r.findings)) {
-      const counts = Object.create(null);
-      for (let i = 0; i < r.findings.length; i++) {
-        const f = _lsObj(r.findings[i]) || {};
-        const code = String(f.code || f.kind || "UNKNOWN").toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 40) || "UNKNOWN";
-        counts[code] = (counts[code] || 0) + 1;
-      }
-      const br = _lsObj(r.breaker) || {};
-      const tripped = br.tripped === true || r.breaker_tripped === true;
-      const keys = Object.keys(counts).sort();
-      const halting = keys.filter(function (k) { return k === "FOREIGN_ORDER" || (k.indexOf("ORPHAN_") === 0 && k !== "ORPHAN_CANCELLED"); });
-      const flags = keys.map(function (k) { return [k + " ×" + counts[k], k === "FOREIGN_ORDER" || halting.indexOf(k) >= 0 ? "bad" : (k === "UNWIND_SKIPPED" ? "warn" : "")]; });
-      if (tripped) flags.unshift(["SLIPPAGE BREAKER TRIPPED", "bad"]);
-      return {
-        wiring: "LIVE", state: tripped || halting.length ? "RAIL HALT" : (keys.length ? "FINDINGS" : "CLEAN"),
-        tone: tripped || halting.length ? "bad" : (keys.length ? "warn" : "ok"),
-        rows: [["Last pass", String(r.pass_kind || r.kind || "–") + (r.at_utc ? " · " + String(r.at_utc) : ""), ""],
-               ["Findings", String(r.findings.length), r.findings.length ? "warn" : "ok"],
-               ["Slippage breaker", tripped ? "tripped" : (br.tripped === false ? "clear" : "unknown"), tripped ? "bad" : (br.tripped === false ? "ok" : "warn")]],
-        flags: flags, note: "",
-      };
+  function _lsReconcileLive(r) {
+    const findings = Array.isArray(r.findings) ? r.findings : [];
+    const counts = Object.create(null);
+    for (let i = 0; i < findings.length; i++) {
+      const f = _lsObj(findings[i]) || {};
+      const code = String(f.code || f.kind || "UNKNOWN").toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 40) || "UNKNOWN";
+      counts[code] = (counts[code] || 0) + 1;
     }
+    const br = _lsObj(r.breaker) || {};
+    const tripped = br.tripped === true || r.breaker_tripped === true;
+    const keys = Object.keys(counts).sort();
+    const halting = keys.filter(function (k) { return k === "FOREIGN_ORDER" || (k.indexOf("ORPHAN_") === 0 && k !== "ORPHAN_CANCELLED"); });
+    const flags = keys.map(function (k) { return [k + " ×" + counts[k], halting.indexOf(k) >= 0 ? "bad" : (k === "UNWIND_SKIPPED" ? "warn" : "")]; });
+    if (tripped) flags.unshift(["SLIPPAGE BREAKER TRIPPED", "bad"]);
+    if (r.global_halt === true) flags.unshift(["GLOBAL_HALT", "bad"]);
+    const railsHalted = _lsList(r.rails_halted);
+    const total = _lsInt(r.findings_total);
+    const bad = tripped || halting.length || r.global_halt === true || railsHalted.length;
+    const rows = [["Last pass", _lsText(r.pass_kind || r.kind || "–", 32) + (r.at_utc ? " · " + _lsText(r.at_utc, 40) : ""), ""],
+                  ["Findings", String(total !== null ? total : findings.length), findings.length ? "warn" : "ok"],
+                  ["Slippage breaker", tripped ? "tripped" : (br.tripped === false ? "clear" : "unknown"), tripped ? "bad" : (br.tripped === false ? "ok" : "warn")]];
+    if (r.verdict) rows.splice(1, 0, ["Verdict", _lsText(r.verdict, 32), ""]);
+    if (railsHalted.length) rows.push(["Rails halted", railsHalted.join(", "), "bad"]);
+    return { state: bad ? "RAIL HALT" : (keys.length ? "FINDINGS" : "CLEAN"), tone: bad ? "bad" : (keys.length ? "warn" : "ok"), rows: rows, flags: flags, note: "" };
+  }
+  function _lsReconcileOwner(od) {
+    const sha = _lsText(od.receipt_sha256, 64);
+    return /^[0-9a-f]{12,64}$/.test(sha) ? [["Receipt seal", sha.slice(0, 12) + "…", ""]] : [];
+  }
+  function _lsReconcileFallback(ks) {
     const s1 = _lsObj(ks && ks.stage1_runtime);
     const sum = s1 && _lsObj(s1.summary);
-    if (!sum) return { wiring: "NOT_WIRED", state: "NO FEED", tone: "", rows: [], flags: [], note: "The boot reconciler receipt (FOREIGN_ORDER, ORPHAN_*, UNWIND_SKIPPED, breaker) is not published yet." };
+    if (!sum) return null;
     const pend = _lsInt(sum.pending_journal_total), corrupt = _lsInt(sum.pending_journal_corrupt), unk = _lsInt(sum.unknown_count);
     const flags = [];
     if (corrupt) flags.push([corrupt + " JOURNAL CORRUPT", "bad"]);
     if (pend) flags.push([pend + " PENDING (orphan input)", "warn"]);
     return {
-      wiring: "PARTIAL", state: corrupt ? "ATTENTION" : (pend || unk ? "CHECK" : "NO PENDING"), tone: corrupt ? "bad" : (pend || unk ? "warn" : "ok"),
+      state: corrupt ? "ATTENTION" : (pend || unk ? "CHECK" : "NO PENDING"), tone: corrupt ? "bad" : (pend || unk ? "warn" : "ok"),
       rows: [["Stage 1 pending journals", pend === null ? "–" : String(pend), pend ? "warn" : ""],
              ["Corrupt journals", corrupt === null ? "–" : String(corrupt), corrupt ? "bad" : ""],
              ["Sleeves unknown", unk === null ? "–" : String(unk), unk ? "warn" : ""]],
-      flags: flags, note: "Partial: Stage 1 pre-send journals the reconciler checks, from /api/kill_status. Reconciler findings and breaker state are not published yet.",
+      flags: flags, note: "Partial: the Stage 1 pre-send journals the reconciler checks, from /api/kill_status. No reconcile receipt has been written yet.",
     };
   }
 
-  function _lsWs(d) {
-    const h = _lsObj(d);
-    const venues = h && _lsObj(h.venues);
-    if (!venues) return { wiring: "NOT_WIRED", state: "NO FEED", tone: "", rows: [], flags: [], note: "The multiplexer keeps per-venue health in memory only; nothing is published to the Control Center yet." };
+  function _lsWsLive(h) {
+    const venues = _lsObj(h.venues) || {};
     const names = Object.keys(venues).sort();
     let down = 0, gapped = 0, ctrl = 0;
     const rows = names.slice(0, 12).map(function (v) {
       const x = _lsObj(venues[v]) || {};
-      const up = x.connected === true && x.stale !== true;
+      const up = x.connected === true && x.stale === false;
       if (!up) down += 1;
       const g = _lsInt(x.gapped_streams) || 0, c = _lsInt(x.control_errors) || 0, rs = _lsInt(x.resyncs) || 0;
       gapped += g; ctrl += c;
@@ -2908,95 +2974,108 @@
       const txt = (up ? "up" : (x.connected === true ? "stale" : "down")) +
         (conns !== null ? " · " + (connsUp === null ? "?" : connsUp) + "/" + conns + " conn" : "") +
         " · gaps " + g + " · ctrl err " + c + " · resyncs " + rs;
-      return [v, txt, !up ? "bad" : (g || c ? "warn" : "ok")];
+      return [_lsText(v, 40), txt, !up ? "bad" : (g || c ? "warn" : "ok")];
     });
+    const unused = _lsList(h.unused_venues, 20);
+    if (unused.length) rows.push(["Never connected", unused.length + " venue" + (unused.length === 1 ? "" : "s"), ""]);
     const flags = [];
     if (down) flags.push([down + " VENUE DOWN/STALE", "bad"]);
     if (gapped) flags.push([gapped + " GAPPED STREAMS", "warn"]);
     if (ctrl) flags.push([ctrl + " CONTROL ERRORS", "warn"]);
-    return { wiring: "LIVE", state: down ? "DEGRADED" : "CONNECTED", tone: down ? "bad" : (gapped || ctrl ? "warn" : "ok"), rows: rows, flags: flags, note: "" };
+    return { state: !names.length ? "NO VENUES" : (down ? "DEGRADED" : "CONNECTED"), tone: !names.length ? "warn" : (down ? "bad" : (gapped || ctrl ? "warn" : "ok")), rows: rows, flags: flags, note: "" };
   }
 
-  function _lsCarry(d, ks) {
-    const c = _lsObj(d);
-    if (c && (c.mode !== undefined || c.netting_disabled !== undefined)) {
-      const netOff = c.netting_disabled !== false;
-      const frac = _lsNum(c.spot_held_frac, 2);
-      const held = c.hype_leg_held === true || (frac !== null && Number(frac) > 0);
-      const flags = [];
-      if (netOff) flags.push(["NETTING_DISABLED", "info"]);
-      if (held) flags.push(["HYPE LEG HELD", "warn"]);
-      if (c.halt === true) flags.push(["HALT", "bad"]);
-      return {
-        wiring: "LIVE", state: String(c.mode || "UNKNOWN").toUpperCase(), tone: c.halt === true ? "bad" : (c.armed === true ? "warn" : "ok"),
-        rows: [["Mode", String(c.mode || "–"), ""], ["Cross-strategy netting", netOff ? "off (NETTING_DISABLED)" : "on", netOff ? "" : "warn"],
-               ["HYPE spot leg", held ? "held" + (frac !== null ? " · " + frac : "") : (c.hype_leg_held === false ? "not held" : "unknown"), held ? "warn" : ""]],
-        flags: flags, note: "",
-      };
-    }
+  function _lsCarryLive(c) {
+    const netOff = c.netting_disabled !== false;
+    const frac = _lsNum(c.spot_held_frac, 2);
+    const held = c.hype_leg_held === true || (frac !== null && Number(frac) > 0);
+    const flags = [];
+    if (netOff) flags.push(["NETTING_DISABLED", "info"]);
+    if (held) flags.push(["HYPE LEG HELD", "warn"]);
+    if (c.halt === true) flags.push(["HALT", "bad"]);
+    if (c.flatten === true) flags.push(["FLATTEN", "bad"]);
+    if (c.global_halt === true) flags.push(["GLOBAL_HALT", "bad"]);
+    if (c.reduce_only === true) flags.push(["REDUCE ONLY", "warn"]);
+    const rows = [["Mode", _lsText(c.mode || "–", 32), ""], ["Cross-strategy netting", netOff ? "off (NETTING_DISABLED)" : "on", netOff ? "" : "warn"],
+                  ["HYPE spot leg", held ? "held" + (frac !== null ? " · " + frac : "") : (c.hype_leg_held === false ? "not held" : "unknown"), held ? "warn" : ""],
+                  ["Sends orders", c.armed === true ? "yes" : (c.armed === false ? "no" : "unknown"), c.armed === true ? "warn" : (c.armed === false ? "" : "warn")]];
+    const passes = _lsInt(c.passes);
+    if (passes !== null) rows.push(["Passes", String(passes), ""]);
+    const stop = c.halt === true || c.flatten === true || c.global_halt === true;
+    return { state: _lsText(c.mode || "UNKNOWN", 32).toUpperCase(), tone: stop ? "bad" : (c.armed === true || c.armed !== false ? "warn" : "ok"), rows: rows, flags: flags, note: "" };
+  }
+  function _lsCarryOwner(od) {
+    const rows = [];
+    if (Array.isArray(od.blockers)) rows.push(["Blockers", String(od.blockers.length), od.blockers.length ? "warn" : ""]);
+    if (Array.isArray(od.refused)) rows.push(["Refused", String(od.refused.length), od.refused.length ? "warn" : ""]);
+    return rows;
+  }
+  function _lsCarryFallback(ks) {
     const ce = _lsObj(ks && ks.carry_exec);
-    if (!ce) return { wiring: "NOT_WIRED", state: "NO FEED", tone: "", rows: [], flags: [], note: "The live runner status (mode, NETTING_DISABLED, HYPE leg) is not published yet." };
+    if (!ce) return null;
     const unknown = ce.fail_closed_unknown === true;
-    const st = String(ce.state || "unknown").toUpperCase();
+    const st = _lsText(ce.state || "unknown", 32).toUpperCase();
     const flags = [["NETTING_DISABLED (hard-off in #511)", "info"]];
     if (ce.halt_active === true) flags.push(["HALT ACTIVE", "bad"]);
     if (ce.flatten_active === true) flags.push(["FLATTEN ACTIVE", "bad"]);
     if (unknown) flags.push(["FAIL-CLOSED UNKNOWN", "warn"]);
     return {
-      wiring: "PARTIAL", state: st, tone: unknown ? "warn" : (ce.halt_active || ce.flatten_active ? "bad" : (ce.armed === true ? "warn" : (st === "DISARMED" ? "ok" : "warn"))),
+      state: st, tone: unknown ? "warn" : (ce.halt_active || ce.flatten_active ? "bad" : (ce.armed === true ? "warn" : (st === "DISARMED" ? "ok" : "warn"))),
       rows: [["carry_exec kill path", st, ""], ["Armed (production)", ce.armed === true ? "yes" : (ce.armed === false ? "no" : "unknown"), ce.armed === true ? "warn" : ""],
-             ["Runner mode · HYPE leg", "not published", "warn"]],
-      flags: flags, note: "Partial: the carry_exec kill path (state/bn_hl_pair) from /api/kill_status. The #511 runner's mode and HYPE leg are not published yet.",
+             ["Runner mode · HYPE leg", "no runner status yet", "warn"]],
+      flags: flags, note: "Partial: the carry_exec kill path (state/bn_hl_pair) from /api/kill_status. The #511 runner has not written its status yet.",
     };
   }
 
-  function _lsRelay(d, intel) {
-    const f = _lsObj(d);
-    const builders = f && Array.isArray(f.builders) ? f.builders : (f && Array.isArray(f.outcomes) ? f.outcomes : null);
-    if (builders) {
-      let failed = 0;
-      const rows = builders.slice(0, 12).map(function (b, i) {
-        const o = _lsObj(b) || {};
-        const st = String(o.status || "unknown").toUpperCase();
-        const ok = st === "ACCEPTED" || st === "OK";
-        if (!ok) failed += 1;
-        const lat = _lsNum(o.latency_ms, 1);
-        return [String(o.builder || o.name || ("builder " + (i + 1))), st + (lat !== null ? " · " + lat + " ms" : ""), ok ? "ok" : "warn"];
-      });
-      return { wiring: "LIVE", state: failed ? failed + " NOT ACCEPTED" : "ALL ACCEPTED", tone: failed ? "warn" : "ok", rows: rows, flags: [], note: "" };
-    }
+  function _lsRelayLive(f) {
+    const builders = Array.isArray(f.builders) ? f.builders : [];
+    let failed = 0;
+    const rows = builders.slice(0, 12).map(function (b, i) {
+      const o = _lsObj(b) || {};
+      const st = _lsText(o.status || "unknown", 32).toUpperCase();
+      const ok = st === "ACCEPTED" || st === "OK";
+      if (!ok) failed += 1;
+      const lat = _lsNum(o.latency_ms, 1);
+      return [_lsText(o.builder || o.name || ("builder " + (i + 1)), 40), st + (lat !== null ? " · " + lat + " ms" : ""), ok ? "ok" : "warn"];
+    });
+    if (f.family) rows.unshift(["Bundle family", _lsText(f.family, 64), ""]);
+    return { state: !builders.length ? "NO BUILDERS" : (failed ? failed + " NOT ACCEPTED" : "ALL ACCEPTED"), tone: !builders.length || failed ? "warn" : "ok", rows: rows, flags: [], note: "" };
+  }
+  function _lsRelayFallback(intel) {
     const sol = _lsObj(intel && intel.solana_speed_stack);
     const p50 = sol && _lsNum(sol.relay_p50_ms, 1), p95 = sol && _lsNum(sol.relay_p95_ms, 1), p99 = sol && _lsNum(sol.relay_p99_ms, 1);
-    if (!sol || (p50 === null && p95 === null && p99 === null)) {
-      return { wiring: "NOT_WIRED", state: "NO FEED", tone: "", rows: [], flags: [], note: "Per-builder fanout results live in memory only; nothing is published yet." };
-    }
+    if (!sol || (p50 === null && p95 === null && p99 === null)) return null;
     return {
-      wiring: "PARTIAL", state: "AGGREGATE ONLY", tone: "info",
+      state: "AGGREGATE ONLY", tone: "info",
       rows: [["Solana relay p50", p50 === null ? "–" : p50 + " ms", ""], ["Solana relay p95", p95 === null ? "–" : p95 + " ms", ""], ["Solana relay p99", p99 === null ? "–" : p99 + " ms", ""]],
       flags: [["PER-BUILDER NOT PUBLISHED", ""]],
-      note: "Partial: Solana relay latency aggregate from the intel summary (/api/overview). Per-builder EVM fanout latency is not published yet.",
+      note: "Partial: Solana relay latency aggregate from the intel summary (/api/overview). No fanout has been recorded on the relay board yet.",
     };
   }
 
-  function _lsKernels(d, intel) {
-    const k = _lsObj(d);
-    const km = k && _lsObj(k.kernels);
-    if (km) {
-      const names = Object.keys(km).sort();
-      let twin = 0;
-      const rows = names.slice(0, 16).map(function (n) {
-        const st = String(km[n] || "unknown").toLowerCase();
-        const native = st === "native" || st === "rust";
-        if (!native) twin += 1;
-        return [n, native ? "native" : (st === "twin" || st === "python" ? "twin" : st), native ? "ok" : "warn"];
-      });
-      const rebuild = k.rebuild_needed === true || twin > 0;
-      return { wiring: "LIVE", state: rebuild ? "REBUILD NEEDED" : "NATIVE", tone: rebuild ? "warn" : "ok", rows: rows,
-               flags: rebuild ? [["python -m apex.rust_build", "warn"]] : [], note: "" };
-    }
+  function _lsKernelsLive(k) {
+    const km = _lsObj(k.kernels) || {};
+    const names = Object.keys(km).sort();
+    let twin = 0;
+    const rows = names.slice(0, 16).map(function (n) {
+      const st = _lsText(km[n] || "unknown", 24).toLowerCase();
+      const native = st === "native" || st === "rust";
+      if (!native) twin += 1;
+      return [_lsText(n, 64), native ? "native" : (st === "twin" || st === "python" ? "twin" : st), native ? "ok" : "warn"];
+    });
+    const groupTwins = Array.isArray(k.twin_kernels) ? k.twin_kernels.length : null;
+    if (k.rust_built !== undefined) rows.push(["Wheel built", k.rust_built === true ? "yes" : "no", k.rust_built === true ? "ok" : "warn"]);
+    if (groupTwins !== null) rows.push(["Twins, all groups", String(groupTwins), groupTwins ? "warn" : "ok"]);
+    const rebuild = k.rebuild_needed !== false || twin > 0 || !names.length;
+    const flags = [];
+    if (rebuild) flags.push(["REBUILD: python -m apex.rust_build", "warn"]);
+    if (k.wheel_older_than_source === true) flags.push(["WHEEL OLDER THAN SOURCE", "warn"]);
+    return { state: rebuild ? "REBUILD NEEDED" : "NATIVE", tone: rebuild ? "warn" : "ok", rows: rows, flags: flags, note: "" };
+  }
+  function _lsKernelsFallback(intel) {
     const fl = _lsObj(intel && intel.fleet_live_audit);
     const rh = fl && _lsObj(fl.rust_hot_path);
-    if (!rh) return { wiring: "NOT_WIRED", state: "NO FEED", tone: "", rows: [], flags: [], note: "Kernel status is not published yet." };
+    if (!rh) return null;
     const all = _lsObj(rh.all_kernels) || _lsObj(rh.kernels) || {};
     let native = 0, twin = 0, other = 0;
     Object.keys(all).forEach(function (n) {
@@ -3010,7 +3089,7 @@
     if (rebuild) flags.push(["REBUILD: python -m apex.rust_build", "warn"]);
     flags.push(["#514 STAGE 1–7 KERNELS NOT REPORTED", ""]);
     return {
-      wiring: "PARTIAL", state: rebuild ? "REBUILD NEEDED" : "NATIVE", tone: rebuild ? "warn" : "ok",
+      state: rebuild ? "REBUILD NEEDED" : "NATIVE", tone: rebuild ? "warn" : "ok",
       rows: [["Wheel built", built === true ? "yes" : (built === false ? "no" : "unknown"), built === true ? "ok" : "warn"],
              ["Native (Rust)", String(native) + (total !== null ? " of " + total : ""), native ? "ok" : ""],
              ["Python twin", String(twin), twin ? "warn" : ""],
@@ -3020,21 +3099,81 @@
     };
   }
 
-  function normalizeLiveStack(sources) {
+  /* What an UNKNOWN answer still says (viewer-safe keys only): shown on the NO FEED card next to the reason. */
+  function _lsUnknownDetail(id, b) {
+    const rows = [], flags = [];
+    if (!b) return { rows: rows, flags: flags };
+    if (id === "mt5_bridge" && b.deadman_tripped === true) flags.push(["DEADMAN TRIPPED · OPENINGS REFUSED", "warn"]);
+    if (id === "mt5_bridge" && b.halt === true) flags.push(["BRIDGE GLOBAL_HALT", "bad"]);
+    if (id === "fleet_reconcile" && b.last_at_utc) rows.push(["Last receipt", _lsText(b.last_at_utc, 40), ""]);
+    if (id === "ws_health") {
+      const stale = _lsList(b.stale_venues), unused = _lsList(b.unused_venues, 20);
+      if (stale.length) rows.push(["Stale venues", stale.join(", "), "warn"]);
+      if (unused.length) rows.push(["Never connected", unused.length + " venue" + (unused.length === 1 ? "" : "s"), ""]);
+    }
+    if ((id === "stage5_7" || id === "ws_health") && Array.isArray(b.errored) && b.errored.length) rows.push(["Faulted sections", _lsList(b.errored).join(", "), "warn"]);
+    if (id === "relay_fanout" && b.family) rows.push(["Bundle family", _lsText(b.family, 64), ""]);
+    return { rows: rows, flags: flags };
+  }
+
+  const LIVE_STACK_BUILDERS = Object.freeze({
+    mt5_bridge: { live: _lsMt5Live, owner: _lsMt5Owner, fallback: null },
+    stage5_7: { live: _lsStage57Live, owner: null, fallback: null },
+    fleet_reconcile: { live: _lsReconcileLive, owner: _lsReconcileOwner, fallback: function (ks) { return _lsReconcileFallback(ks); } },
+    ws_health: { live: _lsWsLive, owner: null, fallback: null },
+    carry_fade: { live: _lsCarryLive, owner: _lsCarryOwner, fallback: function (ks) { return _lsCarryFallback(ks); } },
+    relay_fanout: { live: _lsRelayLive, owner: null, fallback: function (ks, intel) { return _lsRelayFallback(intel); } },
+    rust_kernels: { live: _lsKernelsLive, owner: null, fallback: function (ks, intel) { return _lsKernelsFallback(intel); } },
+  });
+
+  function _lsAgeLabel(id) { return id === "relay_fanout" ? "Last fanout record" : "Source age"; }
+
+  function _lsCard(rail, feed, ks, intel, viewer) {
+    const B = LIVE_STACK_BUILDERS[rail.id];
+    const ageRow = [_lsAgeLabel(rail.id), _lsAgo(feed.age) || "–", feed.age !== null && feed.staleAfter !== null && feed.age > feed.staleAfter ? "warn" : ""];
+    if (feed.kind === "OK") {
+      let m;
+      try { m = B.live(feed.body); } catch (e) { m = null; }
+      if (m) {
+        m.rows = m.rows.concat([ageRow]);
+        const od = viewer ? null : _lsObj(feed.body.owner_detail);
+        let ownerRows = [];
+        if (od && B.owner) { try { ownerRows = B.owner(od); } catch (e) { ownerRows = []; } }
+        return Object.assign(m, { wiring: "LIVE", ownerRows: ownerRows, feed: feed, sourceKind: "dedicated", sourceLabel: rail.endpoint });
+      }
+      feed = Object.assign({}, feed, { kind: "UNKNOWN", reason: "BAD_PAYLOAD", noSource: false });
+    }
+    if (feed.kind === "UNKNOWN" && feed.noSource && B.fallback) {
+      const fb = B.fallback(ks, intel);
+      if (fb) {
+        // The dedicated feed is UNKNOWN, so the card is never green whatever the partial feed says.
+        fb.tone = fb.tone === "ok" ? "info" : fb.tone;
+        fb.flags = [["DEDICATED FEED UNKNOWN · " + feed.reason, "warn"]].concat(fb.flags);
+        return Object.assign(fb, { wiring: "PARTIAL", ownerRows: [], feed: feed, sourceKind: "fallback", sourceLabel: rail.fallback });
+      }
+    }
+    const extra = feed.kind === "UNKNOWN" ? _lsUnknownDetail(rail.id, feed.body) : { rows: [], flags: [] };
+    const reading = feed.kind === "READING";
+    const rows = reading ? [] : [["Reason", feed.reason + (feed.detail && feed.detail !== feed.reason ? " · " + feed.detail : ""), feed.noSource ? "" : "warn"], ageRow].concat(extra.rows);
+    const note = reading ? "Reading " + rail.endpoint + "…"
+      : feed.kind === "ERROR" ? "The read of " + rail.endpoint + " failed; nothing on this card is current."
+      : feed.noSource ? "Nothing has written this source yet (" + rail.wants + ")."
+      : "The source exists but is not current or not readable, so its last answer is not shown.";
+    return {
+      wiring: "NO_FEED", state: reading ? "READING…" : (feed.kind === "ERROR" ? "NO FEED" : "UNKNOWN"),
+      tone: reading || feed.noSource ? "" : "warn", rows: rows, flags: extra.flags, note: note, ownerRows: [],
+      feed: feed, sourceKind: "none", sourceLabel: "",
+    };
+  }
+
+  function normalizeLiveStack(sources, opts) {
     const src = _lsObj(sources) || {};
+    const o = _lsObj(opts) || {};
+    const viewer = o.viewer === true;
     const ks = _lsObj(src.kill_status);
     const intel = _lsObj(src.intel_summary);
-    const models = {
-      mt5_bridge: _lsMt5(src.mt5_bridge),
-      stage5_7: _lsStage57(src.stage5_7),
-      fleet_reconcile: _lsReconcile(src.fleet_reconcile, ks),
-      ws_health: _lsWs(src.ws_health),
-      carry_fade: _lsCarry(src.carry_fade, ks),
-      relay_fanout: _lsRelay(src.relay_fanout, intel),
-      rust_kernels: _lsKernels(src.rust_kernels, intel),
-    };
-    const cards = LIVE_STACK_RAILS.map(function (r) { return Object.assign({ rail: r }, models[r.id]); });
-    const tally = { LIVE: 0, PARTIAL: 0, NOT_WIRED: 0 };
+    const cards = LIVE_STACK_RAILS.map(function (r) { return Object.assign({ rail: r }, _lsCard(r, _lsFeed(src, r), ks, intel, viewer)); });
+    const tally = { LIVE: 0, PARTIAL: 0, NO_FEED: 0 };
     cards.forEach(function (c) { tally[c.wiring] = (tally[c.wiring] || 0) + 1; });
 
     const mn = _lsObj(src.mainnet);
@@ -3046,6 +3185,7 @@
     return {
       cards: cards,
       tally: tally,
+      viewer: viewer,
       killStatus: src.kill_status === undefined ? "reading" : (ks ? "ok" : "unavailable"),
       armed: armed,
       halt: halt,
@@ -3054,7 +3194,7 @@
       severity: uni ? String(uni.overall_severity || "unknown").toLowerCase() : null,
       unknownTargets: uni && Array.isArray(uni.unknown_targets) ? uni.unknown_targets.length : 0,
       asOf: ks ? String(ks.as_of_utc || ks.at || "") : "",
-      missingEndpoints: cards.filter(function (c) { return c.wiring !== "LIVE"; }).map(function (c) { return c.rail.endpoint; }),
+      notLive: cards.filter(function (c) { return c.wiring !== "LIVE"; }).map(function (c) { return c.rail.endpoint; }),
     };
   }
 
@@ -3064,7 +3204,7 @@
     if (String(o.edition || "").toLowerCase() === "terminal") {
       return '<div class="small muted v23-firewalled" data-live-stack="1" data-live-stack-firewalled="true">The live stack status is an internal desk view and is not included in APEX TERMINAL.</div>';
     }
-    const m = normalizeLiveStack(sources);
+    const m = normalizeLiveStack(sources, o);
     const pill = function (text, tone, attr) {
       return '<span class="pill ' + _lsTone(tone) + '"' + (attr ? " " + attr : "") + ">" + esc(text) + "</span>";
     };
@@ -3080,43 +3220,53 @@
     } else {
       posture.push(pill(m.killStatus === "reading" ? "KILL STATUS READING…" : "KILL STATUS UNAVAILABLE", "warn", 'data-live-stack-pill="kill-status"'));
     }
-    posture.push(pill(m.tally.LIVE + " live · " + m.tally.PARTIAL + " partial · " + m.tally.NOT_WIRED + " not wired", m.tally.NOT_WIRED ? "warn" : "ok", 'data-live-stack-pill="wiring"'));
+    posture.push(pill(m.tally.LIVE + " live · " + m.tally.PARTIAL + " partial · " + m.tally.NO_FEED + " no feed", m.tally.LIVE === 7 ? "ok" : "warn", 'data-live-stack-pill="wiring"'));
 
-    const wiringLabel = { LIVE: "LIVE FEED", PARTIAL: "PARTIAL", NOT_WIRED: "NOT WIRED" };
-    const wiringTone = { LIVE: "ok", PARTIAL: "info", NOT_WIRED: "" };
-    const cardsHtml = m.cards.map(function (c) {
-      const r = c.rail;
-      const rowsHtml = c.rows.length
-        ? '<dl class="lsk-rows">' + c.rows.map(function (row) {
+    const wiringLabel = { LIVE: "LIVE FEED", PARTIAL: "PARTIAL", NO_FEED: "NO FEED" };
+    const wiringTone = { LIVE: "ok", PARTIAL: "info", NO_FEED: "" };
+    const rowsBlock = function (rows, attr) {
+      return rows.length
+        ? '<dl class="lsk-rows"' + (attr ? " " + attr : "") + ">" + rows.map(function (row) {
             return '<div class="lsk-row"><dt>' + esc(row[0]) + '</dt><dd class="mono' + (row[2] ? " lsk-t-" + _lsTone(row[2]) : "") + '">' + esc(row[1]) + "</dd></div>";
           }).join("") + "</dl>"
         : "";
+    };
+    const cardsHtml = m.cards.map(function (c) {
+      const r = c.rail, f = c.feed;
       const flagsHtml = c.flags.length
-        ? '<div class="lsk-flags">' + c.flags.map(function (f) { return '<span class="lsk-flag' + (f[1] ? " lsk-t-" + _lsTone(f[1]) : "") + '">' + esc(f[0]) + "</span>"; }).join("") + "</div>"
+        ? '<div class="lsk-flags">' + c.flags.map(function (fl) { return '<span class="lsk-flag' + (fl[1] ? " lsk-t-" + _lsTone(fl[1]) : "") + '">' + esc(fl[0]) + "</span>"; }).join("") + "</div>"
         : "";
-      const wiredHtml = c.wiring === "LIVE" ? "" :
-        '<div class="lsk-wire small" data-live-stack-missing="' + esc(r.endpoint) + '"><span class="muted">Needs Lane B read-only endpoint</span> <code>' + esc(r.endpoint) + "</code>" +
-        '<span class="soft"> · ' + esc(r.wants) + "</span></div>";
+      const ownerHtml = m.viewer ? "" : rowsBlock(c.ownerRows || [], 'data-live-stack-owner="1"');
+      const dedicated = "<code>" + esc(r.endpoint) + "</code> " + esc(f.kind === "OK" ? "OK" : (f.kind + (f.reason && f.kind !== "READING" ? " · " + f.reason : ""))) +
+        (f.age !== null && f.kind !== "READING" ? " · " + esc((r.id === "relay_fanout" ? "record " : "source ") + (_lsAgo(f.age) || "age unknown")) : "") +
+        (f.readAge !== null && f.kind !== "READING" ? '<span class="soft"> · read ' + esc(_lsAgo(f.readAge) || "–") + "</span>" : "");
+      const feedHtml = '<div class="lsk-wire small" data-live-stack-feed-line="1">' +
+        (c.sourceKind === "dedicated" ? '<span class="muted">Feed</span> ' + dedicated
+          : c.sourceKind === "fallback" ? '<span class="muted">Showing</span> <code>' + esc(c.sourceLabel) + "</code> (partial) · " + '<span class="muted">dedicated</span> ' + dedicated
+          : '<span class="muted">Dedicated feed</span> ' + dedicated) +
+        "</div>";
       return (
-        '<article class="lsk-card' + (c.tone === "bad" ? " is-alert" : (c.tone === "warn" ? " is-warn" : "")) + (c.wiring === "NOT_WIRED" ? " is-unwired" : "") + '" ' +
-        'data-live-stack-card="' + esc(r.id) + '" data-live-stack-wiring="' + esc(c.wiring) + '" data-live-stack-state="' + esc(c.state) + '">' +
+        '<article class="lsk-card' + (c.tone === "bad" ? " is-alert" : (c.tone === "warn" ? " is-warn" : "")) + (c.wiring === "NO_FEED" ? " is-unwired" : "") + '" ' +
+        'data-live-stack-card="' + esc(r.id) + '" data-live-stack-wiring="' + esc(c.wiring) + '" data-live-stack-state="' + esc(c.state) + '" ' +
+        'data-live-stack-source="' + esc(c.sourceKind) + '" data-live-stack-feed="' + esc(f.kind) + '" data-live-stack-reason="' + esc(f.reason) + '" ' +
+        'data-live-stack-tone="' + esc(_lsTone(c.tone) || "none") + '">' +
           '<div class="lsk-head"><div class="lsk-title-wrap"><span class="lsk-stage">' + esc(r.stage) + " · " + esc(r.pr) + "</span>" +
             '<h3 class="lsk-title">' + esc(r.title) + "</h3></div>" +
             '<div class="lsk-pills">' + pill(c.state, c.tone, 'data-live-stack-state-pill="1"') + pill(wiringLabel[c.wiring], wiringTone[c.wiring], 'data-live-stack-wiring-pill="1"') + "</div></div>" +
-          rowsHtml + flagsHtml +
+          rowsBlock(c.rows) + ownerHtml + flagsHtml +
           (c.note ? '<p class="lsk-note small muted">' + esc(c.note) + "</p>" : "") +
-          wiredHtml +
+          feedHtml +
           '<div class="lsk-src small soft mono">' + esc(r.source) + "</div>" +
         "</article>"
       );
     }).join("");
 
     return (
-      '<section class="wow-hero lsk-panel" data-live-stack="1" tabindex="-1" data-live-stack-kill="' + esc(m.killStatus) + '" ' +
+      '<section class="wow-hero lsk-panel" data-live-stack="1" tabindex="-1" data-live-stack-kill="' + esc(m.killStatus) + '" data-live-stack-viewer="' + (m.viewer ? "true" : "false") + '" ' +
       'data-live-stack-armed="' + (m.armed === true ? "true" : (m.armed === false ? "false" : "unknown")) + '" aria-label="Wave 60 live stack status">' +
         '<header class="lsk-header"><div class="lsk-header-title">' +
           '<div class="wow-card-title">' + ICONS.layers + "<span>Live stack · Wave 60 go-live state</span></div>" +
-          '<p class="small soft lsk-subtitle">Every Wave 60 live component at a glance. Read-only: nothing on this panel arms, cancels or sends. A card says PARTIAL when an existing feed covers part of it, and NOT WIRED when the Control Center has no feed for it yet.</p>' +
+          '<p class="small soft lsk-subtitle">Every Wave 60 live component, each from its own read-only /api/live feed. Read-only: nothing on this panel arms, cancels or sends. LIVE FEED is the component\'s own status; PARTIAL means its source has not been written yet and an existing feed covers part of it; NO FEED means the source is missing, stale or unreadable, shown with the reason and age and never green.</p>' +
         '</div><div class="lsk-posture" data-live-stack-posture="1">' + posture.join("") + "</div></header>" +
         '<div class="lsk-grid" data-live-stack-grid="1">' + cardsHtml + "</div>" +
         '<footer class="lsk-footer small muted"><span>Read-only · zero order authority · never auto-arms</span>' +
@@ -3149,6 +3299,7 @@
     renderProfitWaterfallGasWatchdogHtml: renderProfitWaterfallGasWatchdogHtml,
     renderStage1FleetCommand: renderStage1FleetCommand,
     LIVE_STACK_RAILS: LIVE_STACK_RAILS,
+    LIVE_STACK_NO_SOURCE: LIVE_STACK_NO_SOURCE,
     normalizeLiveStack: normalizeLiveStack,
     renderLiveStackStatus: renderLiveStackStatus,
     exportProfitWaterfallJson: exportProfitWaterfallJson,
