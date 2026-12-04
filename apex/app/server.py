@@ -43,6 +43,7 @@ from . import stream as ST
 from . import war_room_data as WRD
 from . import ddq_packager as DDQ
 from .version import SHELL, VERSION
+from apex.live import live_status_feeds as LSF      # Wave 61 B8: read-only live stack status readers (stdlib only at import)
 
 STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
@@ -414,6 +415,8 @@ def for_viewer(path: str, obj):
             out["meta"] = {**out["meta"], "root_name": "APEX"}
     elif path == "/api/admin/control-plane":                   # Sprint 14 defense-in-depth: never expose Super-Admin data to viewers
         return {"owner_only": False, "error": "SUPER_ADMIN_ONLY"}
+    elif path.startswith("/api/live/"):                        # Wave 61 B8: balances, seals, caps and finding detail are the owner's
+        out.pop(LSF.OWNER_DETAIL, None)
     out = mask_addresses(out)                                  # every viewer answer: no full address, whatever the route
     if isinstance(out.get("machine"), dict):                   # the PC's folder path (overview, services)
         out["machine"] = {k: v for k, v in out["machine"].items() if k != "root"}
@@ -755,6 +758,11 @@ def routes():
         "/api/options": lambda q: A2.options_surface(D.ROOT),  # Sprint 15: Arbitrage-Free Gatheral SVI Options Vol Surface & Funding-Financed Tail-Crash Insurance
         "/api/venues/connectivity": lambda q: A2.venue_connectivity(D.ROOT),  # Sprint 16: 4-Layer Multi-Venue Connectivity & Adapter Verification Hub
         "/api/predictions": lambda q: A2.predictions(D.ROOT),  # Sprint 16: Live Predictions, On-Disk Forward Desk & Multi-Stack Equity/Correlation Telemetry
+        # Wave 61 B8: the Live stack panel's read-only status feeds; fail closed to UNKNOWN; owner_detail dropped for viewers (for_viewer)
+        "/api/live/mt5_bridge": lambda q: LSF.mt5_bridge(D.ROOT),
+        "/api/live/fleet_reconcile": lambda q: LSF.fleet_reconcile(D.ROOT),
+        "/api/live/carry_runner": lambda q: LSF.carry_runner(D.ROOT),
+        "/api/live/kernels": lambda q: LSF.kernels(D.ROOT),
     }
 
 
