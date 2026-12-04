@@ -21,7 +21,7 @@
  *   runtime_disarmed  no *_ARMED variable in this shell is anything but 0 (names only are reported, never values)
  *   runtime_region    APEX_VPS_ROLE / APEX_FLEET_ONLY / APEX_FLEET_PROFILE in this shell against the host's region rules:
  *                     LOUD warning for Solana Jito from Tokyo or HyperLiquid MEV from EU, or an ONLY bot the profile drops
- *   clock_sync        `chronyc -n tracking` when chronyc exists: leap Normal and |offset| < 5 ms (SKIP when unavailable)
+ *   clock_sync        `chronyc -n tracking` when chronyc exists: leap Normal and |offset| < 50 ms (WARN from 5 ms; SKIP when unavailable)
  *
  * --probe-rtt (opt-in, network): DNS, TCP connect and TLS handshake round trips to the mainnet venue endpoints (HyperLiquid,
  * Binance, Bybit, OKX, Coinbase, Deribit, Polymarket, Kalshi, Jito Frankfurt / Amsterdam / NY, Sui GraphQL). It opens a
@@ -47,7 +47,8 @@ export const PREFLIGHT_VERSION = "w61a9.1";
 export const LIVE_ORDER_CAPABLE = false;
 export const PAPER_SHADOW_ONLY = true;
 export const REQUIRED_NODE_MAJOR = 22;
-export const MAX_CLOCK_OFFSET_S = 0.005; // timing only, never money
+export const MAX_CLOCK_OFFSET_S = 0.05; // W62: FAIL at 50 ms, as the bootstrap's apex-clock-gate (timing only, never money)
+export const CLOCK_ALARM_OFFSET_S = 0.005; // WARN from 5 ms: the gate's alarm line
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_ROOT = path.resolve(__dirname, "..");
@@ -443,9 +444,12 @@ export function checkClock(runner = spawnSync) {
     return check("clock_sync", "local", "FAIL", `chrony not synchronised (leap ${leap ?? "unknown"})`);
   }
   const ms = (Math.abs(offsetS) * 1000).toFixed(3);
-  return Math.abs(offsetS) < MAX_CLOCK_OFFSET_S
-    ? check("clock_sync", "local", "PASS", `|offset| ${ms} ms < 5 ms`)
-    : check("clock_sync", "local", "FAIL", `|offset| ${ms} ms >= 5 ms: trading services must stay down`);
+  if (Math.abs(offsetS) >= MAX_CLOCK_OFFSET_S) {
+    return check("clock_sync", "local", "FAIL", `|offset| ${ms} ms >= 50 ms: trading services must stay down`);
+  }
+  return Math.abs(offsetS) >= CLOCK_ALARM_OFFSET_S
+    ? check("clock_sync", "local", "WARN", `|offset| ${ms} ms >= 5 ms alarm (gate 50 ms): check chrony sources`)
+    : check("clock_sync", "local", "PASS", `|offset| ${ms} ms < 5 ms`);
 }
 
 // ------------------------------------------------------------------------------------------------ RTT probe (opt-in)

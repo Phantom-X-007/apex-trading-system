@@ -119,6 +119,22 @@ docker compose -f deploy/compose.yml exec tick python -m apex.hl_status
 
 The first scoring pass takes about 15 minutes, as it paces its requests. The hour's limit check runs before it, and a score that hangs is killed after 45 minutes, so scoring cannot delay the limits.
 
+### The fleet host lease (`state/paper/fleet_owner.json`)
+
+The MEV fleet supervisor (`deploy/fleet_supervisor.mjs`) records which host owns a `state/paper` folder in
+`state/paper/fleet_owner.json`: the host id, boot id, pid namespace and a heartbeat. The host id is `APEX_FLEET_HOST_ID` (the
+systemd unit sets it to `%H`, the hostname), else the hostname. A generic name (`localhost`, `ubuntu`, `debian`, `apex-server`)
+is refused, so set `APEX_FLEET_HOST_ID` in a drop-in on a host that has one.
+
+- A `state/` copied to another host carries the first host's lease. The supervisor there refuses to start (exit 2) instead of
+  running a second fleet on the same keys. That is the point of the lease: do not work around it.
+- **Taking over from a retired host:** stop the old host's fleet first, then delete `state/paper/fleet_owner.json` **on the new
+  host**. Never delete it on a host whose fleet may still run.
+- A lease of the same host id from another boot is retried until its heartbeat is old (a reboot moments ago, or two machines
+  sharing one id). Give every host its own id.
+- The Stage 1 soak (`python3 -m apex.stage1_dry_run_soak preflight`) reads the lease in its state root and refuses a
+  mismatch before it starts anything, instead of failing mid-soak with `SUPERVISOR_EXITED:2`.
+
 ### Starting with empty `data/` (paper-only server)
 
 If you stand up a fresh paper-only server without copying `data/hl` from the PC first:

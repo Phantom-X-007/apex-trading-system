@@ -23,13 +23,26 @@ Subcommands::
 Exit codes: 0 PASS / PASS_WITH_WARNINGS, 1 FAIL / INCOMPLETE, 2 refused (armed, halted, coverage, usage).
 
 DISARMED contract (any breach refuses the run before anything starts, or aborts it mid-soak):
-  * no environment variable named ``*_ARMED`` / ``*_ALLOW_LIVE`` / ``*_OPT_IN`` may hold anything but ``""`` or ``"0"``;
+  * no environment variable named ``*_ARMED`` / ``*_ALLOW_LIVE`` / ``*_OPT_IN`` (this covers ``*_TRANSPORT_ARMED`` and
+    ``APEX_MT5_ALLOW_LIVE``), nor one of the explicitly listed arming gates that the pattern misses (``ARM_ENV_EXPLICIT``:
+    ``APEX_O4_ALERT_WRITER_ARM``, ``APEX_LIVE_CONFIRM``, ...), may hold anything but ``""`` or ``"0"``, and
+    ``APEX_MAINNET_MODE`` may not hold a ``LIVE*`` value (W62 D3). Code-level opt-ins (``allow_any_call=True`` style
+    arguments) are not environment and are out of this check's reach;
   * no ``ARMED`` / ``*_ARMED`` latch file anywhere under ``state/`` (``state/mainnet/ARMED``, ``state/carry/ARMED``, ...);
   * the supervisor plan and every status sample must report ``fleet_live_armed`` false and every bot's
     ``live_armed_effective`` ``"0"``; a sleeve status reporting ``liveArmed: true`` is a breach too.
-  The child environment handed to the supervisor additionally has every arming key forced to ``"0"``, every
+  The child environment handed to the supervisor additionally has every arming key forced to ``"0"``, the mode
+  variables (``APEX_MAINNET_MODE``) removed, every
   secret-named variable (keys, mnemonics, keypairs, tokens, passwords) removed, and ``APEX_FLEET_ONLY`` /
   ``APEX_FLEET_PROFILE`` removed so the explicit ``--profile`` decides the sleeve set.
+
+State root (W62 D3): the soak reads and the fleet writes ``--state-root`` (default ``state/soak/stage1/paper_state``),
+never the checkout's real ``state/paper``, so a breaker or HALT latched during a soak cannot carry into go-live. The real
+``state/paper`` is accepted only when it holds a ``SOAK_ROOT`` marker (a checkout used for soaking only). The real
+supervisor takes a state root only once it offers ``--state-root`` (Lane B proposal, docs/pending/W62_OPS_LANE_B_FOLLOWUPS.md);
+until then a non-attach real run refuses, and the mev_bot family (whose sealed code fixes ``<root>/state/paper/<id>``) can
+only soak from a ``SOAK_ROOT`` checkout. Preflight also reads the host lease (``fleet_owner.json``, #577) and refuses a lease
+held by another host id, which the supervisor would otherwise exit 2 on mid-soak.
 
 Durability: every sample is one fsync'd JSONL line in ``<run_dir>/samples.jsonl`` (crash of this process loses at most
 one tick; ``--resume`` continues the same run). Reports are written atomically (temp file + fsync + replace).
@@ -70,7 +83,7 @@ SOAK_METRICS_SCHEMA = "apex.soak_metrics.v1"  # per-bot block (W61 B10 #534), se
 # Every soakMetrics schema this reader understands. v2 is accepted ahead of time: the cumulative fields read here are the
 # same in both, so a Lane B bump never silently drops a sleeve back to snapshot metrics.
 SOAK_METRICS_SCHEMAS: Tuple[str, ...] = ("apex.soak_metrics.v1", "apex.soak_metrics.v2")
-VERSION = "w61a5.2"
+VERSION = "w62d3.1"
 
 # meme_jito_bot main-loop heartbeat (W61 B10): the loop refreshes `heartbeat_ms` (= its last iteration, PC ms) in
 # keeper_status.json every MEME_HEARTBEAT_CADENCE_S. Liveness is judged HERE, on this host's clock, as
@@ -298,6 +311,24 @@ def read_json_file(path: Path, max_bytes: int = MAX_STATUS_BYTES) -> Tuple[Optio
 
 # --------------------------------------------------------------------------------------------------- DISARMED checks
 ARM_ENV_RE = re.compile(r"(?:^|_)(?:ARMED|ALLOW_LIVE|OPT_IN)$")
+# Arming gates the pattern above misses (W62 D3 audit). Each is read by live-capable code as "anything set means go":
+#   APEX_O4_ALERT_WRITER_ARM (apex/liq_desk/o4_alert_writer.py), APEX_LIVE_CONFIRM (apex/cli.py `apex live`).
+# APEX_MT5_ALLOW_LIVE, APEX_CCXT_ALLOW_LIVE and every *_TRANSPORT_ARMED already match the pattern; they are listed so a
+# future pattern edit cannot drop them silently.
+ARM_ENV_EXPLICIT: Tuple[str, ...] = ("APEX_O4_ALERT_WRITER_ARM", "APEX_LIVE_CONFIRM", "APEX_MT5_ALLOW_LIVE",
+                                     "APEX_CCXT_ALLOW_LIVE", "APEX_POLYMARKET_TRANSPORT_ARMED",
+                                     "APEX_KALSHI_TRANSPORT_ARMED", "APEX_DERIBIT_TRANSPORT_ARMED")
+# Mode variables: refused when the value selects a live mode, always removed from the child environment.
+ARM_ENV_MODES: Tuple[str, ...] = ("APEX_MAINNET_MODE",)
+
+
+def is_arming_name(name: str) -> bool:
+    ku = name.upper()
+    return bool(ARM_ENV_RE.search(ku)) or ku in ARM_ENV_EXPLICIT
+
+
+def _live_mode_value(value: Any) -> bool:
+    return str(value).strip().upper().startswith("LIVE")
 SECRET_ENV_RE = re.compile(
     r"(PRIVATE_?KEY|SECRET|MNEMONIC|SEED_?PHRASE|KEYPAIR|PASSWORD|PASSPHRASE|API_?KEY|AUTH_?TOKEN|BOT_TOKEN|"
     r"_TOKEN$|SIGNER_KEY|DEPLOYER_KEY|OPERATOR_KEY|SOLVER_KEY|^TELEGRAM_)", re.IGNORECASE)
@@ -305,8 +336,10 @@ STRIP_SELECTION_ENV = ("APEX_FLEET_ONLY", "APEX_FLEET_PROFILE")
 
 
 def env_arming_violations(env: Mapping[str, str]) -> List[str]:
-    """Names (never values) of arming variables that are anything but empty or "0"."""
-    return sorted(k for k, v in env.items() if ARM_ENV_RE.search(k.upper()) and str(v).strip() not in ("", "0"))
+    """Names (never values) of arming variables that are anything but empty or "0", and of mode variables set to LIVE*."""
+    out = [k for k, v in env.items() if is_arming_name(k) and str(v).strip() not in ("", "0")]
+    out += [k for k, v in env.items() if k.upper() in ARM_ENV_MODES and _live_mode_value(v)]
+    return sorted(set(out))
 
 
 def armed_latch_files(root: Path, max_depth: int = 5) -> List[str]:
@@ -327,18 +360,142 @@ def armed_latch_files(root: Path, max_depth: int = 5) -> List[str]:
     return sorted(found)
 
 
+def armed_latch_files_at(root: Path, state_root: Path, max_depth: int = 5) -> List[str]:
+    """armed_latch_files(root) plus a scan of the soak state root itself (which, under state/soak, the walk above skips)."""
+    found = set(armed_latch_files(root, max_depth))
+    if state_root.is_dir():
+        base_depth = len(state_root.parts)
+        for dirpath, dirnames, filenames in os.walk(state_root, followlinks=False):
+            if len(Path(dirpath).parts) - base_depth >= max_depth:
+                dirnames[:] = []
+            dirnames[:] = [d for d in dirnames if d not in ("node_modules", ".git")]
+            for name in filenames:
+                upper = name.upper()
+                if upper == "ARMED" or upper.endswith("_ARMED") or upper in ("ARMED.JSON", "ARMED.FLAG"):
+                    p = Path(dirpath, name)
+                    try:
+                        found.add(p.relative_to(root).as_posix())
+                    except ValueError:
+                        found.add(p.as_posix())
+    return sorted(found)
+
+
+# --------------------------------------------------------------------------------------------------- state root + lease
+SOAK_ROOT_MARKER = "SOAK_ROOT"   # in <root>/state/paper: this checkout's paper state is for soaking only
+FLEET_OWNER_FILE = "fleet_owner.json"
+FLEET_LEASE_MAX_BYTES = 4096
+# Mirrors deploy/fleet_supervisor.mjs fleetHostId(): APEX_FLEET_HOST_ID, else the hostname; generic names are refused.
+FLEET_HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+GENERIC_HOST_IDS = ("localhost", "localhost.localdomain", "localhost6", "ubuntu", "debian", "apex-server")
+# Sleeves whose own (sealed) code writes <root>/state/paper/<dir>: the supervisor refuses any other state dir for them.
+FIXED_STATE_DIR_SLEEVES = ("mev_bot", "mev_bot_v3", "mev_bot_felix_v3", "mev_bot_atom")
+
+
+def default_state_root(root: Path) -> Path:
+    return root / "state" / "soak" / "stage1" / "paper_state"
+
+
+def live_paper_root(root: Path) -> Path:
+    return root / "state" / "paper"
+
+
+def _same_or_inside(path: Path, base: Path) -> bool:
+    try:
+        path.resolve().relative_to(base.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def supervisor_supports_state_root(root: Path) -> bool:
+    """Read-only: does this checkout's supervisor take --state-root? (Lane B proposal; absent as of W62.)"""
+    try:
+        return '"--state-root"' in (root / SUPERVISOR_ENTRY).read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+def fleet_host_id(env: Mapping[str, str]) -> Tuple[Optional[str], Optional[str]]:
+    """(host id, problem) exactly as the supervisor derives and refuses it. Never reads a secret."""
+    import socket
+    raw = str(env.get("APEX_FLEET_HOST_ID") or "").strip() or socket.gethostname().strip()
+    if not raw:
+        return None, "the fleet host id is empty: set APEX_FLEET_HOST_ID to this host's unique name"
+    if not FLEET_HOST_ID_RE.match(raw):
+        return None, "APEX_FLEET_HOST_ID / hostname does not match " + FLEET_HOST_ID_RE.pattern
+    if raw.lower() in GENERIC_HOST_IDS:
+        return None, f"the fleet host id {raw!r} is a generic default: set APEX_FLEET_HOST_ID to this host's unique name"
+    return raw, None
+
+
+def lease_check(paper: Path, env: Mapping[str, str]) -> Tuple[str, str, Optional[str]]:
+    """(status, detail, refusal) for <paper>/fleet_owner.json against this host's fleet id. The supervisor exits 2 on a
+    lease held by another host id or an unreadable lease; this finds it before anything starts."""
+    host, problem = fleet_host_id(env)
+    if problem:
+        return FAIL, problem, "FLEET_HOST_ID_INVALID"
+    f = paper / FLEET_OWNER_FILE
+    try:
+        st = f.lstat()
+    except FileNotFoundError:
+        return PASS, f"no host lease yet in {f.name}; this host ({host}) takes it", None
+    except OSError as exc:
+        return FAIL, f"host lease unreadable ({type(exc).__name__})", "FLEET_LEASE_UNREADABLE"
+    import stat as _stat
+    if not _stat.S_ISREG(st.st_mode) or st.st_size > FLEET_LEASE_MAX_BYTES:
+        return FAIL, "host lease has an invalid file type or size; the owner must inspect and delete it", "FLEET_LEASE_UNREADABLE"
+    try:
+        lease = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        lease = None
+    if not isinstance(lease, Mapping) or not isinstance(lease.get("host_id"), str):
+        return FAIL, "host lease is unreadable; the owner must inspect and delete it", "FLEET_LEASE_UNREADABLE"
+    held = lease["host_id"][:128]
+    if held != host:
+        return (FAIL, f"state root leased to fleet host {_red(held, 128)!r}, this host is {host!r}: the supervisor would "
+                      f"exit 2 (SUPERVISOR_EXITED:2). If that host is retired, the owner deletes {f.name} there",
+                "FLEET_HOST_LEASE_MISMATCH")
+    return PASS, f"host lease held by this host ({host})", None
+
+
+def state_root_problems(root: Path, state_root: Path, plan: str, supervisor: str,
+                        supports_flag: Optional[bool] = None) -> List[str]:
+    """Refusals for where the soak's fleet state would live. supervisor: real | attach | fake. A fake fleet starts no bot
+    and its root is an isolated folder under the run dir (CLI), so nothing it writes can reach go-live."""
+    if supervisor == "fake":
+        return []
+    live = live_paper_root(root)
+    if _same_or_inside(state_root, live):
+        if not (live / SOAK_ROOT_MARKER).is_file():
+            return ["STATE_ROOT_IS_LIVE_PAPER_STATE"]
+        return []                                   # a checkout declared soak-only: its state/paper is the soak's own
+    if supervisor != "real":
+        return []
+    out: List[str] = []
+    fixed = [sid for sid in PLANS[plan]["sleeves"] if sid in FIXED_STATE_DIR_SLEEVES]
+    if fixed:
+        out.append("STATE_ROOT_FIXED_DIR_SLEEVES:" + ",".join(fixed))
+    if not (supervisor_supports_state_root(root) if supports_flag is None else supports_flag):
+        out.append("STATE_ROOT_UNSUPPORTED_BY_SUPERVISOR")
+    return out
+
+
 def build_child_env(env: Mapping[str, str]) -> Tuple[Dict[str, str], Dict[str, List[str]]]:
     """Environment for the supervisor: arming forced to "0", secrets and sleeve-selection overrides removed."""
     child: Dict[str, str] = {}
     stripped_secrets: List[str] = []
     stripped_selection: List[str] = []
+    stripped_modes: List[str] = []
     forced: List[str] = []
     for k, v in env.items():
         ku = k.upper()
         if ku in STRIP_SELECTION_ENV:
             stripped_selection.append(k)
             continue
-        if ARM_ENV_RE.search(ku):
+        if ku in ARM_ENV_MODES:
+            stripped_modes.append(k)
+            continue
+        if is_arming_name(ku):
             child[k] = "0"
             forced.append(k)
             continue
@@ -349,6 +506,7 @@ def build_child_env(env: Mapping[str, str]) -> Tuple[Dict[str, str], Dict[str, L
     child["APEX_FLEET_LIVE_ARMED"] = "0"
     return child, {"secret_names_stripped": sorted(stripped_secrets),
                    "selection_vars_stripped": sorted(stripped_selection),
+                   "mode_vars_stripped": sorted(stripped_modes),
                    "arming_vars_forced_zero": sorted(set(forced) | {"APEX_FLEET_LIVE_ARMED"})}
 
 
@@ -407,10 +565,15 @@ def build_checks(root: Path, plan: str, *, require_build: bool, node_major: Opti
 
 def preflight(root: Path, plan: str, env: Mapping[str, str], *, require_build: bool = False,
               node_major: Optional[int] = None, free_bytes: Optional[int] = None,
-              thresholds: Thresholds = Thresholds(), build: bool = True) -> Dict[str, Any]:
-    """Read-only. Returns {refusals: [...], checks: [...], ok: bool}. Never prints a value of any env variable."""
+              thresholds: Thresholds = Thresholds(), build: bool = True, state_root: Optional[Path] = None,
+              supervisor: Optional[str] = None, supports_state_root: Optional[bool] = None) -> Dict[str, Any]:
+    """Read-only. Returns {refusals: [...], checks: [...], ok: bool}. Never prints a value of any env variable.
+    state_root: where the fleet's paper state lives for this soak (None: the legacy <root>/state/paper).
+    supervisor: real | attach | fake (None: fake when build is False, else real)."""
     if plan not in PLANS:
         raise ValueError(f"unknown plan {plan!r}; expected one of {sorted(PLANS)}")
+    supervisor = supervisor or ("real" if build else "fake")
+    paper = Path(state_root) if state_root is not None else live_paper_root(root)
     refusals: List[str] = []
     checks: List[Dict[str, Any]] = []
     armed_env = env_arming_violations(env)
@@ -418,19 +581,37 @@ def preflight(root: Path, plan: str, env: Mapping[str, str], *, require_build: b
         refusals.append(f"ENV_ARMED:{name}")
     checks.append(_check("env_disarmed", FAIL if armed_env else PASS,
                          f"{len(armed_env)} arming variable(s) not 0: {', '.join(armed_env)}" if armed_env
-                         else "every *_ARMED / *_ALLOW_LIVE / *_OPT_IN variable is unset or 0", True))
-    latches = armed_latch_files(root)
+                         else "every *_ARMED / *_ALLOW_LIVE / *_OPT_IN / listed arming variable is unset or 0 and "
+                              "no APEX_MAINNET_MODE is LIVE*", True))
+    latches = armed_latch_files_at(root, paper)
     for rel in latches:
         refusals.append(f"ARMED_FILE:{rel}")
     checks.append(_check("armed_latch_files", FAIL if latches else PASS,
                          ("present: " + ", ".join(latches)) if latches else "no ARMED latch file under state/", True))
-    if (root / GLOBAL_HALT).exists():
+    sr_problems = state_root_problems(root, paper, plan, supervisor, supports_state_root)
+    refusals.extend(sr_problems)
+    checks.append(_check("state_root", FAIL if sr_problems else PASS,
+                         (f"{paper}: " + ", ".join(sr_problems) + ". Use a dedicated --state-root (the default "
+                          "state/soak/stage1/paper_state), or soak from a checkout whose state/paper holds "
+                          f"{SOAK_ROOT_MARKER}; the real supervisor needs --state-root support (Lane B)")
+                         if sr_problems else f"{paper} (dedicated to this soak)", True))
+    if supervisor == "real":
+        st, detail, refusal = lease_check(paper, env)
+        if refusal:
+            refusals.append(refusal)
+        checks.append(_check("fleet_host_lease", st, detail, True))
+        live = live_paper_root(root)
+        if not _same_or_inside(paper, live) and (live / FLEET_OWNER_FILE).exists():
+            st2, detail2, refusal2 = lease_check(live, env)
+            checks.append(_check("fleet_host_lease_go_live", WARN if refusal2 else PASS,
+                                 ("state/paper (go-live): " + detail2) if refusal2 else "state/paper lease is this host's"))
+    if (paper / "GLOBAL_HALT").exists():
         refusals.append("GLOBAL_HALT_PRESENT")
-        checks.append(_check("global_halt", FAIL, f"{GLOBAL_HALT} present: lift it before a soak", True))
+        checks.append(_check("global_halt", FAIL, f"{paper / 'GLOBAL_HALT'} present: lift it before a soak", True))
     else:
         checks.append(_check("global_halt", PASS, "absent"))
     halted = [sid for sid in PLANS[plan]["sleeves"]
-              if (root / "state" / "paper" / SLEEVE_BY_ID[sid].state_dir / "HALT").exists()]
+              if (paper / SLEEVE_BY_ID[sid].state_dir / "HALT").exists()]
     for sid in halted:
         refusals.append(f"SLEEVE_HALT:{sid}")
     checks.append(_check("sleeve_halt_files", FAIL if halted else PASS,
@@ -457,7 +638,8 @@ def preflight(root: Path, plan: str, env: Mapping[str, str], *, require_build: b
         if c["blocking"]:
             refusals.append(f"BUILD:{c['check']}")
     return {"schema": PREFLIGHT_SCHEMA, "version": VERSION, "plan": plan, "profile": PLANS[plan]["profile"],
-            "sleeves": list(PLANS[plan]["sleeves"]), "require_build": require_build,
+            "sleeves": list(PLANS[plan]["sleeves"]), "require_build": require_build, "state_root": str(paper),
+            "supervisor": supervisor,
             "ok": not refusals, "refusals": sorted(set(refusals)), "checks": checks}
 
 
@@ -612,9 +794,10 @@ def extract_metrics(sleeve: Sleeve, obj: Any) -> Dict[str, Any]:
 
 # --------------------------------------------------------------------------------------------------- sampling
 def take_sample(root: Path, plan: str, seq: int, now_ms: int, thresholds: Thresholds,
-                supervisor_exit: Optional[int] = None) -> Dict[str, Any]:
+                supervisor_exit: Optional[int] = None, state_root: Optional[Path] = None) -> Dict[str, Any]:
     """One durable observation of the supervisor and every sleeve of the plan. Read-only."""
-    sup_obj, sup_state, sup_mtime = read_json_file(root / SUPERVISOR_STATUS)
+    paper = Path(state_root) if state_root is not None else live_paper_root(root)
+    sup_obj, sup_state, sup_mtime = read_json_file(paper / "fleet_supervisor_status.json")
     sup: Dict[str, Any] = {"file": sup_state, "fresh": False, "fleet_live_armed": None, "global_halt": None,
                            "state": None, "exit_code": supervisor_exit}
     bots: Mapping[str, Any] = {}
@@ -631,7 +814,7 @@ def take_sample(root: Path, plan: str, seq: int, now_ms: int, thresholds: Thresh
     violations: List[str] = []
     if sup["fleet_live_armed"]:
         violations.append("SUPERVISOR_FLEET_LIVE_ARMED")
-    latches = armed_latch_files(root)
+    latches = armed_latch_files_at(root, paper)
     violations.extend(f"ARMED_FILE:{p}" for p in latches)
     sleeves: Dict[str, Any] = {}
     for sid in PLANS[plan]["sleeves"]:
@@ -639,7 +822,7 @@ def take_sample(root: Path, plan: str, seq: int, now_ms: int, thresholds: Thresh
         b = bots.get(sid) if isinstance(bots, Mapping) else None
         b = b if isinstance(b, Mapping) else {}
         live_eff = _truthy_armed(b.get("live_armed_effective"))
-        path = root / "state" / "paper" / sl.state_dir / sl.status_file
+        path = paper / sl.state_dir / sl.status_file
         obj, fstate, mtime = read_json_file(path)
         stamp, stamp_src = status_stamp_ms(obj, mtime)
         fresh = stamp is not None and -5_000 <= now_ms - stamp <= thresholds.status_stale_s * 1000
@@ -1007,14 +1190,26 @@ def render_markdown(report: Mapping[str, Any]) -> str:
 class NodeSupervisorLauncher:
     """Runs the real Lane B supervisor. ``plan()`` uses ``--dry-run-plan`` (spawns and writes nothing)."""
 
-    def __init__(self, root: Path, run_dir: Path, node_bin: str = "node", attach: bool = False):
+    kind = "real"
+
+    def __init__(self, root: Path, run_dir: Path, node_bin: str = "node", attach: bool = False,
+                 state_root: Optional[Path] = None):
         self.root, self.run_dir, self.node, self.attach = root, run_dir, node_bin, attach
+        self.state_root = state_root
         self.proc: Optional[subprocess.Popen] = None
         self._log = None
+        if attach:
+            self.kind = "attach"
+
+    def supports_state_root(self) -> bool:
+        return supervisor_supports_state_root(self.root)
 
     def _argv(self, mode: str, profile: str) -> List[str]:
         exe = shutil.which(self.node) or self.node
-        return [exe, str(self.root / SUPERVISOR_ENTRY), mode, "--profile", profile, "--root", str(self.root)]
+        argv = [exe, str(self.root / SUPERVISOR_ENTRY), mode, "--profile", profile, "--root", str(self.root)]
+        if self.state_root is not None and not _same_or_inside(self.state_root, live_paper_root(self.root)):
+            argv += ["--state-root", str(self.state_root)]      # preflight refused already if the supervisor lacks it
+        return argv
 
     def plan(self, profile: str, env: Mapping[str, str]) -> Dict[str, Any]:
         cp = subprocess.run(self._argv("--dry-run-plan", profile), capture_output=True, text=True, timeout=120,
@@ -1059,8 +1254,12 @@ class FakeFleetLauncher:
     ``bot_restart_at_poll`` int (soakMetrics counters restart from 0 with a new sinceMs).
     """
 
-    def __init__(self, root: Path, plan: str, scenario: Optional[Mapping[str, Any]] = None):
+    kind = "fake"
+
+    def __init__(self, root: Path, plan: str, scenario: Optional[Mapping[str, Any]] = None,
+                 state_root: Optional[Path] = None):
         self.root, self.plan_name, self.sc = root, plan, dict(scenario or {})
+        self.paper = Path(state_root) if state_root is not None else live_paper_root(root)
         self.polls = 0
         self.failures = {sid: 0 for sid in PLANS[plan]["sleeves"]}
         self.restarts = {sid: 0 for sid in PLANS[plan]["sleeves"]}
@@ -1083,7 +1282,7 @@ class FakeFleetLauncher:
         if not self.started:
             return None
         self.polls += 1
-        paper = self.root / "state" / "paper"
+        paper = self.paper
         armed = self.sc.get("armed_at_poll") is not None and self.polls >= int(self.sc["armed_at_poll"])
         bots: Dict[str, Any] = {}
         for i, sid in enumerate(PLANS[self.plan_name]["sleeves"]):
@@ -1168,6 +1367,7 @@ class RunConfig:
     fake_fleet: bool = False
     resume: bool = False
     thresholds: Thresholds = field(default_factory=Thresholds)
+    state_root: Optional[Path] = None  # None: the legacy <root>/state/paper (programmatic callers); the CLI passes one
 
 
 def _write_reports(run_dir: Path, report: Mapping[str, Any]) -> None:
@@ -1185,8 +1385,12 @@ def run_soak(cfg: RunConfig, *, env: Mapping[str, str], launcher: Any,
     sleep = sleep or time.sleep
     run_dir = cfg.run_dir
     run_dir.mkdir(parents=True, exist_ok=True)
-    pf = preflight(cfg.root, cfg.plan, env, require_build=cfg.require_build,
-                   thresholds=cfg.thresholds, **dict(preflight_overrides or {}))
+    kind = "fake" if cfg.fake_fleet else ("attach" if cfg.attach else getattr(launcher, "kind", "real"))
+    pf_kw: Dict[str, Any] = {"state_root": cfg.state_root, "supervisor": kind}
+    if kind == "real" and hasattr(launcher, "supports_state_root"):
+        pf_kw["supports_state_root"] = launcher.supports_state_root()
+    pf_kw.update(dict(preflight_overrides or {}))
+    pf = preflight(cfg.root, cfg.plan, env, require_build=cfg.require_build, thresholds=cfg.thresholds, **pf_kw)
     write_atomic(run_dir / "preflight.json", json.dumps(pf, indent=2, sort_keys=True) + "\n")
     if not pf["ok"]:
         say(f"REFUSED: {', '.join(pf['refusals'])}")
@@ -1214,6 +1418,7 @@ def run_soak(cfg: RunConfig, *, env: Mapping[str, str], launcher: Any,
     meta: Dict[str, Any] = {"plan": cfg.plan, "profile": PLANS[cfg.plan]["profile"], "attach": cfg.attach,
                             "fake_fleet": cfg.fake_fleet, "duration_s": cfg.duration_s, "interval_s": cfg.interval_s,
                             "child_env": env_note, "resumed_from_samples": len(prior), "abort_reason": None,
+                            "state_root": str(cfg.state_root if cfg.state_root is not None else live_paper_root(cfg.root)),
                             "harness_version": VERSION}
     if cfg.attach:
         meta["attach_note"] = ("attach mode: the running supervisor's environment is not under this tool's control; "
@@ -1228,7 +1433,8 @@ def run_soak(cfg: RunConfig, *, env: Mapping[str, str], launcher: Any,
         while True:
             now = clock_ms()
             exit_code = launcher.poll(now)
-            sample = take_sample(cfg.root, cfg.plan, seq, now, cfg.thresholds, supervisor_exit=exit_code)
+            sample = take_sample(cfg.root, cfg.plan, seq, now, cfg.thresholds, supervisor_exit=exit_code,
+                                 state_root=cfg.state_root)
             append_durable(samples_path, sample)
             samples.append(sample)
             seq += 1
@@ -1292,6 +1498,9 @@ def _parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--root", default=str(Path(__file__).resolve().parents[1]))
     common.add_argument("--plan", choices=sorted(PLANS), required=True)
+    common.add_argument("--state-root", default=None,
+                        help="paper state root of this soak (default <root>/state/soak/stage1/paper_state; the checkout's "
+                             "own state/paper only with a SOAK_ROOT marker in it)")
     common.add_argument("--require-build", action="store_true",
                         help="treat missing mev_bot node_modules / artifact / apex-napi addon as blockers")
     pf = sub.add_parser("preflight", parents=[common])
@@ -1318,7 +1527,8 @@ def main(argv: Optional[Sequence[str]] = None, env: Optional[Mapping[str, str]] 
     env = dict(os.environ if env is None else env)
     if args.cmd == "preflight":
         root = Path(args.root).resolve()
-        rep = preflight(root, args.plan, env, require_build=args.require_build)
+        sr = Path(args.state_root).resolve() if args.state_root else default_state_root(root)
+        rep = preflight(root, args.plan, env, require_build=args.require_build, state_root=sr)
         if args.json:
             print(json.dumps(rep, indent=2, sort_keys=True))
         else:
@@ -1337,10 +1547,13 @@ def main(argv: Optional[Sequence[str]] = None, env: Optional[Mapping[str, str]] 
         if args.fake_fleet:
             root = run_dir / "fake_root"
             root.mkdir(parents=True, exist_ok=True)
-            launcher: Any = FakeFleetLauncher(root, args.plan)
+        state_root = Path(args.state_root).resolve() if args.state_root else default_state_root(root)
+        if args.fake_fleet:
+            launcher: Any = FakeFleetLauncher(root, args.plan, state_root=state_root)
             overrides = {"build": False}
         else:
-            launcher = NodeSupervisorLauncher(root, run_dir, node_bin=args.node, attach=args.attach)
+            launcher = NodeSupervisorLauncher(root, run_dir, node_bin=args.node, attach=args.attach,
+                                              state_root=state_root)
         stop = {"flag": False}
 
         def _on_signal(signum, _frame):  # pragma: no cover - signal delivery
@@ -1353,7 +1566,7 @@ def main(argv: Optional[Sequence[str]] = None, env: Optional[Mapping[str, str]] 
                 pass
         cfg = RunConfig(root=root, plan=args.plan, run_dir=run_dir, duration_s=args.duration_s,
                         interval_s=args.interval_s, attach=args.attach, require_build=args.require_build,
-                        fake_fleet=args.fake_fleet, resume=bool(args.resume))
+                        fake_fleet=args.fake_fleet, resume=bool(args.resume), state_root=state_root)
         code, _ = run_soak(cfg, env=env, launcher=launcher, stop_flag=lambda: stop["flag"],
                            preflight_overrides=overrides)
         return code

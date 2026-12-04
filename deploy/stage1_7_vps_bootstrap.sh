@@ -41,7 +41,14 @@ CLOCK_GATE_BIN="/usr/local/sbin/apex-clock-gate"
 FLEET_DROPIN_DIR="/etc/systemd/system/apex-mev-fleet.service.d"
 SSHD_DROPIN="/etc/ssh/sshd_config.d/00-apex-hardening.conf"
 APEX_ETC="/etc/apex"
-MAX_CLOCK_OFFSET_S="0.005"   # 5 ms: trading services stay down above this (timing only, never money)
+# W62: the gate was 5 ms. Over NTS on a cloud VPS a few ms of offset is routine while chrony slews, and with the fleet unit's
+# ExecStartPre gate that left the fleet down for nothing. Now: start is refused at >= 50 ms; 5 ms is an alarm (journal + status
+# file) that does not keep anything down; a 5-minute timer (apex-clock-drift.timer) runs the same check while the fleet runs.
+MAX_CLOCK_OFFSET_S="0.050"   # 50 ms: trading services stay down at or above this (timing only, never money)
+CLOCK_ALARM_OFFSET_S="0.005" # 5 ms: logged at err priority and written to the drift status file; nothing is stopped
+CLOCK_DRIFT_STATUS="/var/lib/apex/clock_drift.json"
+CLOCK_DRIFT_SERVICE="/etc/systemd/system/apex-clock-drift.service"
+CLOCK_DRIFT_TIMER="/etc/systemd/system/apex-clock-drift.timer"
 REQUIRED_PYTHON="python3.13"
 REQUIRED_NODE_MAJOR="22"
 
@@ -190,32 +197,60 @@ pinned_node_version() {
 
 # ------------------------------------------------------------------------------------------------ clock gate (chrony)
 # Prints the absolute offset in seconds from `chronyc tracking` and succeeds only when it is below MAX_CLOCK_OFFSET_S and the
-# leap status is Normal. Used by the bootstrap and installed verbatim as /usr/local/sbin/apex-clock-gate.
+# leap status is Normal; at or above CLOCK_ALARM_OFFSET_S it still succeeds but raises an alarm. Used by the bootstrap and
+# installed verbatim as /usr/local/sbin/apex-clock-gate. `--watch` (the 5-minute drift timer) never waits for sync, always
+# writes the status file and exits 0 unless the offset is at or above the gate; it never stops or starts a service.
 CLOCK_GATE_SCRIPT='#!/usr/bin/env bash
 # APEX clock gate (written by deploy/stage1_7_vps_bootstrap.sh). Exit 0 only when chrony is synchronised with
-# |System time offset| < 5 ms and leap status Normal. ExecStartPre of trading units; never used for HALT / FLATTEN paths.
+# |System time offset| < 50 ms and leap status Normal; 5 ms or more is an alarm (journal at err priority + status file)
+# that keeps nothing down. ExecStartPre of trading units; never used for HALT / FLATTEN paths.
+# --watch: the runtime drift check of apex-clock-drift.timer (no waitsync; alarms only; stops nothing).
 set -euo pipefail
-max="${APEX_CLOCK_MAX_OFFSET_S:-0.005}"
-command -v chronyc >/dev/null 2>&1 || { echo "apex-clock-gate: chronyc missing" >&2; exit 1; }
-chronyc -n waitsync 30 "$max" 0 1 >/dev/null 2>&1 || true
-out="$(chronyc -n tracking 2>/dev/null)" || { echo "apex-clock-gate: chronyc tracking failed" >&2; exit 1; }
+max="${APEX_CLOCK_MAX_OFFSET_S:-0.050}"
+alarm="${APEX_CLOCK_ALARM_OFFSET_S:-0.005}"
+status="${APEX_CLOCK_DRIFT_STATUS:-/var/lib/apex/clock_drift.json}"
+mode="gate"
+[ "${1:-}" = "--watch" ] && mode="watch"
+say_err() {
+  echo "apex-clock-gate: $1" >&2
+  command -v logger >/dev/null 2>&1 && logger -p user.err -t apex-clock-gate -- "$1" || true
+}
+record() {
+  # $1 state (ok | alarm | blocked | unsynced), $2 offset or empty. Whole-or-nothing; a failure here never changes the verdict.
+  local dir tmp
+  dir="$(dirname "$status")"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  tmp="$(mktemp "$dir/.clock_drift.XXXXXX" 2>/dev/null)" || return 0
+  printf "{\"schema\":\"apex.clock_drift.v1\",\"at_utc\":\"%s\",\"mode\":\"%s\",\"state\":\"%s\",\"offset_s\":\"%s\",\"alarm_s\":\"%s\",\"gate_s\":\"%s\"}\n" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" "$1" "$2" "$alarm" "$max" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$status" || rm -f "$tmp"
+}
+command -v chronyc >/dev/null 2>&1 || { say_err "chronyc missing"; record unsynced ""; exit 1; }
+[ "$mode" = gate ] && { chronyc -n waitsync 30 "$max" 0 1 >/dev/null 2>&1 || true; }
+out="$(chronyc -n tracking 2>/dev/null)" || { say_err "chronyc tracking failed"; record unsynced ""; exit 1; }
 leap="$(printf "%s\n" "$out" | awk -F": " "/^Leap status/ {print \$2}")"
 off="$(printf "%s\n" "$out" | awk -F": " "/^System time/ {split(\$2, a, \" \"); print a[1]}")"
-[ "$leap" = "Normal" ] || { echo "apex-clock-gate: leap status \"$leap\" (not synchronised)" >&2; exit 1; }
-[ -n "$off" ] || { echo "apex-clock-gate: no System time offset" >&2; exit 1; }
-if awk -v o="$off" -v m="$max" "BEGIN { if (o < 0) o = -o; exit !(o < m) }"; then
-  echo "apex-clock-gate: offset ${off}s < ${max}s OK"
-else
-  echo "apex-clock-gate: offset ${off}s >= ${max}s: trading services stay down" >&2
+[ "$leap" = "Normal" ] || { say_err "leap status \"$leap\" (not synchronised)"; record unsynced "$off"; exit 1; }
+[ -n "$off" ] || { say_err "no System time offset"; record unsynced ""; exit 1; }
+if ! awk -v o="$off" -v m="$max" "BEGIN { if (o < 0) o = -o; exit !(o < m) }"; then
+  say_err "offset ${off}s >= ${max}s: trading services stay down"
+  record blocked "$off"
   exit 1
+fi
+if awk -v o="$off" -v m="$alarm" "BEGIN { if (o < 0) o = -o; exit !(o >= m) }"; then
+  say_err "ALARM offset ${off}s >= ${alarm}s (gate ${max}s): check chrony sources; nothing is stopped"
+  record alarm "$off"
+else
+  echo "apex-clock-gate: offset ${off}s < ${alarm}s OK"
+  record ok "$off"
 fi'
 
 clock_gate() {
   if [ "$DRY_RUN" = 1 ]; then
-    echo "DRY-RUN: clock gate (chronyc tracking: leap Normal and |offset| < ${MAX_CLOCK_OFFSET_S}s before any trading service)"
+    echo "DRY-RUN: clock gate (chronyc tracking: leap Normal and |offset| < ${MAX_CLOCK_OFFSET_S}s before any trading service; alarm at ${CLOCK_ALARM_OFFSET_S}s)"
     return 0
   fi
-  APEX_CLOCK_MAX_OFFSET_S="$MAX_CLOCK_OFFSET_S" bash -c "$CLOCK_GATE_SCRIPT"
+  APEX_CLOCK_MAX_OFFSET_S="$MAX_CLOCK_OFFSET_S" APEX_CLOCK_ALARM_OFFSET_S="$CLOCK_ALARM_OFFSET_S" \
+    APEX_CLOCK_DRIFT_STATUS="$CLOCK_DRIFT_STATUS" bash -c "$CLOCK_GATE_SCRIPT"
 }
 
 # ------------------------------------------------------------------------------------------------ system phase (root)
@@ -257,6 +292,30 @@ FLEET_DROPIN_CONTENT='# APEX clock gate (deploy/stage1_7_vps_bootstrap.sh): the 
 # The Telegram kill switch and every HALT / FLATTEN path are deliberately NOT gated.
 [Service]
 ExecStartPre=/usr/local/sbin/apex-clock-gate'
+
+# Runtime drift check (W62): the start gate alone never looks again once the fleet runs. Alarm only: it logs and writes
+# /var/lib/apex/clock_drift.json; it never stops, restarts or halts anything (HALT / FLATTEN stay ungated and owner-driven).
+CLOCK_DRIFT_SERVICE_CONTENT='# APEX runtime clock drift check (deploy/stage1_7_vps_bootstrap.sh). Alarm only; stops nothing.
+[Unit]
+Description=APEX clock drift check (alarm at 5 ms, gate 50 ms)
+After=chrony.service
+
+[Service]
+Type=oneshot
+# Exit 1 (>= 50 ms or unsynchronised) marks this oneshot failed in `systemctl --failed`: visible, and it stops nothing.
+ExecStart=/usr/local/sbin/apex-clock-gate --watch'
+
+CLOCK_DRIFT_TIMER_CONTENT='# APEX runtime clock drift check timer (deploy/stage1_7_vps_bootstrap.sh)
+[Unit]
+Description=APEX clock drift check every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target'
 
 SSHD_CONTENT='# APEX Stage 1-7 VPS hardening (deploy/stage1_7_vps_bootstrap.sh). First match wins: sorts before cloud-init 50-*.conf.
 PasswordAuthentication no
@@ -350,7 +409,12 @@ setup_chrony() {
   run systemctl restart chrony.service
   write_file "$CLOCK_GATE_BIN" 755 "$CLOCK_GATE_SCRIPT"
   write_file "$FLEET_DROPIN_DIR/10-apex-clock-gate.conf" 644 "$FLEET_DROPIN_CONTENT"
+  run install -d -m 755 "$(dirname "$CLOCK_DRIFT_STATUS")"
+  write_file "$CLOCK_DRIFT_SERVICE" 644 "$CLOCK_DRIFT_SERVICE_CONTENT"
+  write_file "$CLOCK_DRIFT_TIMER" 644 "$CLOCK_DRIFT_TIMER_CONTENT"
   run systemctl daemon-reload
+  # The drift timer only reads chrony and writes a status file; enabling it starts no trading service.
+  run systemctl enable --now apex-clock-drift.timer
 }
 
 create_apex_user() {
@@ -423,7 +487,7 @@ system_phase() {
   step "[2/7] Low-latency kernel profile ($SYSCTL_FILE)"
   apply_sysctl
 
-  step "[3/7] Chrony NTS clock sync + clock gate ($CLOCK_GATE_BIN, < 5 ms)"
+  step "[3/7] Chrony NTS clock sync + clock gate ($CLOCK_GATE_BIN, < 50 ms, alarm at 5 ms) + 5-minute drift timer"
   setup_chrony
 
   step "[4/7] Non-root '$APEX_USER' user"
@@ -436,7 +500,7 @@ system_phase() {
   if [ "$DRY_RUN" = 1 ]; then
     clock_gate
   elif ! clock_gate; then
-    note "clock not yet within 5 ms (chrony may still be converging); the fleet unit's ExecStartPre gate keeps trading down"
+    note "clock not yet within 50 ms (chrony may still be converging); the fleet unit's ExecStartPre gate keeps trading down"
   fi
 
   step "[7/7] sshd + ufw (tailnet / console sessions only)"
@@ -534,7 +598,7 @@ app_phase() {
     clock_gate
     echo "DRY-RUN: node deploy/preflight_stage1_7_vps.mjs --host $ROLE"
   else
-    clock_gate || die "clock offset is not below 5 ms: do not start trading services"
+    clock_gate || die "clock offset is not below 50 ms: do not start trading services"
     node "$REPO_ROOT/deploy/preflight_stage1_7_vps.mjs" --host "$ROLE"
   fi
   cat <<NEXT
