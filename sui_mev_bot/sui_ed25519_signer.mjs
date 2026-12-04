@@ -18,7 +18,7 @@
 
 import { Buffer } from 'node:buffer';
 import { createPrivateKey, createPublicKey, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
-import { lstatSync, readFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import { inspect } from 'node:util';
 
 import { fromBase64Strict, normalizeSuiAddress, toBase58, toBytes } from './sui_bcs_ptb.mjs';
@@ -379,11 +379,21 @@ export function createSuiEd25519Keypair(seed) {
   });
 }
 
+/** Key-file rule text shared by errors and help: POSIX owner + mode, and the Windows exception said out loud. */
+export const SUI_KEY_FILE_RULE =
+  'a non-symlink regular file <= 4096 bytes; POSIX: owned by this user, mode 0600 (mode & 0o077 == 0); ' +
+  "on Windows the owner/mode rule is skipped (restrict the file's ACL instead)";
+
 /**
- * Load the operator keypair from `APEX_SUI_PRIVATE_KEY` or `APEX_SUI_PRIVATE_KEY_FILE` (exactly one; the file must be
- * a small regular file, never a symlink or directory). Never logs or echoes the secret.
+ * Load the operator keypair from `APEX_SUI_PRIVATE_KEY` or `APEX_SUI_PRIVATE_KEY_FILE` (exactly one). W62 B5: the file is
+ * lstat'd (a symlink is refused), must be a small regular file, on POSIX owned by this process with mode & 0o077 == 0
+ * (skipped on Windows, and the error says so), then opened with O_NOFOLLOW and fstat'd (same file index, so a swap between
+ * the checks is refused). Never logs or echoes the secret.
  */
-export function loadSuiKeypairFromEnv(env = process.env, { readFile = readFileSync, lstat = lstatSync } = {}) {
+export function loadSuiKeypairFromEnv(env = process.env, {
+  readFile = readFileSync, lstat = lstatSync, open = openSync, fstat = fstatSync, close = closeSync,
+  platform = process.platform, uid = typeof process.getuid === 'function' ? process.getuid() : null,
+} = {}) {
   const inline = typeof env?.APEX_SUI_PRIVATE_KEY === 'string' ? env.APEX_SUI_PRIVATE_KEY.trim() : '';
   const file = typeof env?.APEX_SUI_PRIVATE_KEY_FILE === 'string' ? env.APEX_SUI_PRIVATE_KEY_FILE.trim() : '';
   if (inline && file) throw new SuiSignerError('SUI_KEY_SOURCE_AMBIGUOUS', 'set only one of APEX_SUI_PRIVATE_KEY or APEX_SUI_PRIVATE_KEY_FILE');
@@ -396,17 +406,45 @@ export function loadSuiKeypairFromEnv(env = process.env, { readFile = readFileSy
     } catch {
       throw new SuiSignerError('SUI_KEY_FILE_UNREADABLE', 'APEX_SUI_PRIVATE_KEY_FILE cannot be read');
     }
+    if (info.isSymbolicLink()) throw new SuiSignerError('SUI_KEY_FILE_SYMLINK', `APEX_SUI_PRIVATE_KEY_FILE must be ${SUI_KEY_FILE_RULE}`);
     if (!info.isFile() || info.size === 0 || info.size > MAX_KEY_FILE_BYTES) {
-      throw new SuiSignerError('SUI_KEY_FILE_INVALID', 'APEX_SUI_PRIVATE_KEY_FILE must be a small regular file');
+      throw new SuiSignerError('SUI_KEY_FILE_INVALID', `APEX_SUI_PRIVATE_KEY_FILE must be ${SUI_KEY_FILE_RULE}`);
+    }
+    if (platform !== 'win32') {
+      if (uid === null || info.uid !== uid) throw new SuiSignerError('SUI_KEY_FILE_OWNER_MISMATCH', `APEX_SUI_PRIVATE_KEY_FILE must be ${SUI_KEY_FILE_RULE}`);
+      if ((info.mode & 0o077) !== 0) throw new SuiSignerError('SUI_KEY_FILE_PERMISSIONS_TOO_OPEN', `APEX_SUI_PRIVATE_KEY_FILE must be ${SUI_KEY_FILE_RULE}`);
+    }
+    let fd;
+    try {
+      fd = open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    } catch {
+      throw new SuiSignerError('SUI_KEY_FILE_UNREADABLE', 'APEX_SUI_PRIVATE_KEY_FILE cannot be read');
     }
     let raw;
     try {
-      raw = readFile(file);
-      material = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
-    } catch {
-      throw new SuiSignerError('SUI_KEY_FILE_UNREADABLE', 'APEX_SUI_PRIVATE_KEY_FILE cannot be read');
+      let ft;
+      try {
+        ft = fstat(fd);
+      } catch {
+        throw new SuiSignerError('SUI_KEY_FILE_UNREADABLE', 'APEX_SUI_PRIVATE_KEY_FILE cannot be read');
+      }
+      // Windows lstat reports dev 0 while fstat reports the volume serial: compare the file index there, dev + ino on POSIX
+      if (!ft.isFile() || ft.ino !== info.ino || (platform !== 'win32' && ft.dev !== info.dev) || ft.size > MAX_KEY_FILE_BYTES) {
+        throw new SuiSignerError('SUI_KEY_FILE_CHANGED', 'APEX_SUI_PRIVATE_KEY_FILE changed while it was being read');
+      }
+      try {
+        raw = readFile(fd);
+        material = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
+      } catch {
+        throw new SuiSignerError('SUI_KEY_FILE_UNREADABLE', 'APEX_SUI_PRIVATE_KEY_FILE cannot be read');
+      }
     } finally {
       if (Buffer.isBuffer(raw)) raw.fill(0);
+      try {
+        close(fd);
+      } catch {
+        // best effort
+      }
     }
   }
   const { seed } = parseSuiPrivateKey(material);
