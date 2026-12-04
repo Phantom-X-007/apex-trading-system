@@ -245,6 +245,37 @@ def save_daily(path: Path, new: pd.DataFrame) -> pd.DataFrame:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+def pairs_not_priced(data: Dict[str, pd.DataFrame], coins: Tuple[str, ...]) -> Optional[str]:
+    """Pure. Why a book built on these spot pairs cannot be scored this run, or None. Empty coins: the book reads every priced pair, so it
+    needs at least one."""
+    if not coins:
+        return None if data else "no spot pair priced this run (see spot_pairs_refused)"
+    gone = [c for c in coins if c not in data]
+    return f"spot pair not priced this run: {', '.join(gone)} (see spot_pairs_refused)" if gone else None
+
+
+# A book whose rule was changed after its record was seen restarts its forward record on this day: nothing earlier is written to its daily
+# file again. rotation_calm: its record was quarantined on 2026-11-30 (XMR1 spot splice), and the canonical-universe rule that replaces it
+# was merged on 2026-12-02 (W53, #469), so every earlier day is a restatement over seen dates (restate_rotation_calm), never forward evidence.
+FORWARD_RESTART: Dict[str, pd.Timestamp] = {"rotation_calm": pd.Timestamp("2026-12-02")}
+
+
+def forward_start(state: Path, name: str) -> pd.Timestamp:
+    """The first day `name` may write to its daily file. START, or later when the book restarted: a FORWARD_RESTART entry, or a quarantined
+    record (`<name>_daily.parquet.poisoned_<YYYY-MM-DD>` in state), after which only days past the quarantine date are forward. Without this
+    a run that finds the daily file gone re-simulates the book from START and stores the quarantined span as if it were forward record."""
+    start = START
+    if name in FORWARD_RESTART:
+        start = max(start, FORWARD_RESTART[name])
+    for p in Path(state).glob(f"{name}_daily.parquet.poisoned_*"):
+        try:
+            day = pd.Timestamp(p.name.rsplit("poisoned_", 1)[1][:10])
+        except ValueError:
+            continue
+        start = max(start, day + pd.Timedelta(days=1))
+    return start
+
+
 # ------------------------------------------------------------------------------------------------ hedged carry
 def _spot_markets_from(spot: dict, sctx: list) -> Tuple[Dict[str, str], Dict[str, float]]:
     """(most traded USDC market of each spot token, {spot_token: mid/mark px from sctx})."""
@@ -850,13 +881,20 @@ def multi_score(carry_net: pd.Series, trend_net: pd.Series, hype_net: pd.Series,
     return pd.Series(out, index=j.index, dtype=float)
 
 
-def score_multi(d: Dict[str, pd.DataFrame], carry_net: pd.Series, hype_net: pd.Series, state: Path) -> dict:
+MULTI_BOOKS = ("multi_10", "multi_20", "multi_30")
+
+
+def score_multi(d: Dict[str, pd.DataFrame], carry_net: pd.Series, hype_net: Optional[pd.Series], state: Path) -> dict:
+    """The trend sleeve (ts_trend's record, trend_daily.parquet) needs only the carry data. The multi books also need the HYPE sleeve: with
+    hype_net None (its spot pair not priced this run) the trend record and its targets are still written and the multi books are not."""
     tw = trend_weights(d["P"], d["V"])
     trend = carry_score(tw, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
     trend = save_daily(state / "trend_daily.parquet", trend.to_frame("net"))["net"]
     if len(tw):                                            # full_stack_max's runner adds trend at TREND_SCALE, as score_stack_max does
         save_targets(state / "trend_targets.json", sleeve_targets(tw.iloc[-1] * TREND_SCALE, str(tw.index[-1].date())))
     out = {}
+    if hype_net is None:
+        return out
     for label, vol, verdict in (("multi_10", 0.10, verdict_core), ("multi_20", 0.20, verdict_turbo), ("multi_30", 0.30, verdict_turbo)):
         r = multi_score(carry_net, trend, hype_net, vol)
         r = save_daily(state / f"{label}_daily.parquet", r.to_frame("net"))["net"]
@@ -1165,12 +1203,25 @@ def _run(state: Path, now: pd.Timestamp, fetch: Callable, get: Callable) -> dict
     refused: Dict[str, str] = {}
     data = refresh_pairs(int(now.timestamp() * 1000), fetch, require_canonical_spot=True, rejected=refused)   # W53: canonical spot, always
     out["spot_pairs_refused"] = dict(sorted(refused.items()))
-    books = {"floor_carry": (fixed_with_margin(data, sorted(CORE))[0], verdict_floor), "hype_carry": (fixed_with_margin(data, ["HYPE"])[0], verdict_yield),
-             "rotation_calm": (rotation_book(data, margin=True, max_rise=MAX_RISE, live=True)[0], verdict_yield)}
-    for name, (r, verdict) in books.items():
-        r = r[r.index >= START]
+    # W62 A18: a refused spot pair is not priced, so the books built on it are not scored this run, and they say why in not_scored. It no
+    # longer stops the run: from 2026-12-02 every pair was refused (the venue marks none of UBTC/UETH/USOL/HYPE/UZEC isCanonical), the
+    # KeyError on BTC killed every run, and the books that read no spot pair (binance_carry, trend, unlock, xs_ml_net) stopped with them.
+    not_scored: Dict[str, str] = {}
+    raw: Dict[str, pd.Series] = {}
+    plans = (("floor_carry", tuple(sorted(CORE)), lambda: fixed_with_margin(data, sorted(CORE))[0], verdict_floor),
+             ("hype_carry", ("HYPE",), lambda: fixed_with_margin(data, ["HYPE"])[0], verdict_yield),
+             ("rotation_calm", (), lambda: rotation_book(data, margin=True, max_rise=MAX_RISE, live=True)[0], verdict_yield))
+    for name, coins, build, verdict in plans:
+        why = pairs_not_priced(data, coins)
+        if why:
+            not_scored[name] = why
+            continue
+        raw[name] = build()
+        r = raw[name][raw[name].index >= forward_start(state, name)]
         r = save_daily(state / f"{name}_daily.parquet", r.to_frame("net"))["net"]
         out[name] = verdict(r)
+    hype_net = raw.get("hype_carry")
+    hype_why = not_scored.get("hype_carry")
     d = refresh_carry(now, fetch, get)
     out["carry_provenance"] = d.get("carry_provenance", {})
     w = carry_weights(d["signal"], d["P"], d["V"])
@@ -1179,43 +1230,57 @@ def _run(state: Path, now: pd.Timestamp, fetch: Callable, get: Callable) -> dict
     latest = w.iloc[-1]
     out["binance_carry"] = {**verdict_carry(sc["net"]), "as_of": str(w.index[-1].date()), "longs": int((latest > 0).sum()), "shorts": int((latest < 0).sum()),
                             "signal_coins": int(d["signal"].iloc[-1].notna().sum())}
-    core = core_score(sc["net"], books["hype_carry"][0])
-    core = save_daily(state / "hl_core_daily.parquet", core.to_frame("net"))["net"]
-    out["hl_core"] = verdict_core(core)
-    for label, vol in (("core_turbo_20", 0.20), ("core_turbo_30", 0.30)):
-        t = turbo_score(sc["net"], books["hype_carry"][0], vol)
-        t = save_daily(state / f"{label}_daily.parquet", t.to_frame("net"))["net"]
-        out[label] = verdict_turbo(t)
-    live_net = sc["net"]
-    next_day = live_net.index[-1] + pd.Timedelta(days=1) if len(live_net) else START
-    scale = float(sleeve_scale(pd.concat([live_net, pd.Series([0.0], index=[next_day])])).iloc[-1])    # the scale for the coming day
-    h = data["HYPE"]
-    targets = core_targets(latest, scale, bool(carry_positions(h.attrs["funding"], h.index).iloc[-1]), str(w.index[-1].date()))
-    save_targets(state / "hl_core_targets.json", targets)
-    out["hl_core"]["longs"] = sum(x > 0 for x in targets["binance_sleeve_perps"].values())
-    out["hl_core"]["shorts"] = sum(x < 0 for x in targets["binance_sleeve_perps"].values())
+    if hype_net is not None:
+        core = core_score(sc["net"], hype_net)
+        core = save_daily(state / "hl_core_daily.parquet", core.to_frame("net"))["net"]
+        out["hl_core"] = verdict_core(core)
+        for label, vol in (("core_turbo_20", 0.20), ("core_turbo_30", 0.30)):
+            t = turbo_score(sc["net"], hype_net, vol)
+            t = save_daily(state / f"{label}_daily.parquet", t.to_frame("net"))["net"]
+            out[label] = verdict_turbo(t)
+        live_net = sc["net"]
+        next_day = live_net.index[-1] + pd.Timedelta(days=1) if len(live_net) else START
+        scale = float(sleeve_scale(pd.concat([live_net, pd.Series([0.0], index=[next_day])])).iloc[-1])    # the scale for the coming day
+        h = data["HYPE"]
+        targets = core_targets(latest, scale, bool(carry_positions(h.attrs["funding"], h.index).iloc[-1]), str(w.index[-1].date()))
+        save_targets(state / "hl_core_targets.json", targets)
+        out["hl_core"]["longs"] = sum(x > 0 for x in targets["binance_sleeve_perps"].values())
+        out["hl_core"]["shorts"] = sum(x < 0 for x in targets["binance_sleeve_perps"].values())
+    else:                                                  # hl_core_targets.json keeps its old as_of: the order runners hold on stale targets
+        for name in ("hl_core", "core_turbo_20", "core_turbo_30", "hl_core_targets"):
+            not_scored[name] = hype_why or "the HYPE sleeve was not scored"
     try:
-        out.update(score_multi(d, sc["net"], books["hype_carry"][0], state))
+        out.update(score_multi(d, sc["net"], hype_net, state))
+        if hype_net is None:
+            not_scored.update({name: hype_why or "the HYPE sleeve was not scored" for name in MULTI_BOOKS})
     except Exception as e:                                 # a paper-only addition must not stop hl_core's record or targets. The status view reports it
         out["multi_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     borrow = None
     try:
         borrow = record_borrow(state, fetch, now)
-        out.update(score_pm(data["HYPE"], sc["net"], borrow, state))
+    except Exception as e:                                 # the same: it must not stop hl_core's record or targets
+        out["pm_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    hype_pair_why = pairs_not_priced(data, ("HYPE",))
+    if hype_pair_why:                                      # every HYPE-hedged book below reads the HYPE spot/perp frame
+        for step in ("score_pm", "score_stagger", "score_net_more", "score_net", "funding_watch"):
+            not_scored[step] = hype_pair_why
+    try:
+        if borrow is not None and not hype_pair_why:
+            out.update(score_pm(data["HYPE"], sc["net"], borrow, state))
     except Exception as e:                                 # the same: it must not stop hl_core's record or targets
         out["pm_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     try:
-        if borrow is not None:
+        if borrow is not None and not hype_pair_why:
             out.update(score_stagger(d, data["HYPE"], borrow, state))
     except Exception as e:                                 # the same: it must not stop hl_core's record or targets
         out["stagger_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     try:
-        if borrow is not None:
+        if borrow is not None and not hype_pair_why:
             out.update(score_net_more(d, data["HYPE"], borrow, state))
     except Exception as e:                                 # the same: it must not stop hl_core's record or targets
         out["net_more_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     try:
-        if borrow is not None:
+        if borrow is not None and not hype_pair_why:
             out.update(score_net(d, data["HYPE"], borrow, state))
     except Exception as e:                                 # the same: it must not stop hl_core's record or targets
         out["net_error"] = f"{type(e).__name__}: {str(e)[:200]}"
@@ -1228,9 +1293,11 @@ def _run(state: Path, now: pd.Timestamp, fetch: Callable, get: Callable) -> dict
     except Exception as e:                                 # the same: it must not stop hl_core's record or targets
         out["ml_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     try:
-        out["funding_watch"] = funding_watch(d["signal"], d["V"], data["HYPE"].attrs["funding"])
+        if not hype_pair_why:
+            out["funding_watch"] = funding_watch(d["signal"], d["V"], data["HYPE"].attrs["funding"])
     except Exception as e:                                 # a watch must not stop the record
         out["watch_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    out["not_scored"] = dict(sorted(not_scored.items()))   # always present: {} when every book was scored
     tmp = state / "summary.tmp"
     tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
     tmp.replace(state / "summary.json")

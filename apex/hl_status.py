@@ -942,6 +942,11 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         lines.append(f"Paper scoring: last ran {age:.1f} h ago, started {s.get('start')}")
         if age > BOOK_STALE_H:
             bad.append(f"paper scoring is stale: {age:.0f} h old. Is the APEX fund task running?")
+    skipped = s.get("not_scored") if isinstance(s.get("not_scored"), dict) else {}
+    if skipped:                                            # a run that wrote some books is fresh, but these have no new day: say so
+        reasons = sorted({str(v) for v in skipped.values()})
+        bad.append(f"paper scoring ran without {len(skipped)} book(s)/step(s) ({', '.join(sorted(skipped)[:8])}{'...' if len(skipped) > 8 else ''}): "
+                   + " | ".join(reasons)[:300])
     for b in BOOKS:
         x = s.get(b)
         if x:

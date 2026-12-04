@@ -112,6 +112,28 @@ ANOMALY_SINGLE_BAR_THRESHOLD: Decimal = Decimal("0.25")
 #                             PROVEN_POSITIVE (lab_super_volume, ma50_trend, superatr_stop_1h, twin_maker, twin_tape).
 #   BASE_EQUITY_DRIFT_GUARD - a single day <= BASE_EQUITY_DRIFT_MAX_DROP is a base-equity change (a cap_usd raised under a running
 #                             book: pilot_twin -82.66 %, netted_pilot_twin -82.20 %), not a market move: BASE_EQUITY_DRIFT_CAP_CHANGE.
+# W62 A18: the producer's file stem for a book the catalogue names differently. hl_shadow.score_multi writes ts_trend's forward record as
+# trend_daily.parquet and hl_shadow._run writes binance_carry's as carry_daily.parquet (apex/app/portfolio.py and apex/fund/alloc_shadow.py
+# read them under the same aliases).
+HL_SHADOW_FILE_ALIASES: Dict[str, Tuple[str, ...]] = {"binance_carry": ("carry",), "ts_trend": ("trend",)}
+# A real forward record whose newest stored day lags the as-of day by more than this is reported stale (its scorer stopped, or a rule that
+# stores no idle day has been idle). Reported only; the same 3 days as apex/live/dynamic.STALE_DAYS.
+FORWARD_STALE_AFTER_DAYS: int = 3
+# Why a book has no forward record when the reason is structural (by registered design), not a broken producer.
+FORWARD_GAP_REASONS: Dict[str, str] = {
+    "outcome_taker": (
+        "per-position book blinded by its registered design (docs/HL_EDGE.md section 70): no return is read before its day-28 look; "
+        "state/outcome_taker/settlements.jsonl holds settlement payoffs, not daily returns"
+    ),
+    "xs_carry": (
+        "pod of the combined paper fund: state/fund/decisions.jsonl records the pods' budgets and one combined book, "
+        "not a per-pod daily return"
+    ),
+    "xs_mom": (
+        "pod of the combined paper fund: state/fund/decisions.jsonl records the pods' budgets and one combined book, "
+        "not a per-pod daily return"
+    ),
+}
 STALE_ZERO_TRAILING_DAYS: int = 5
 STALE_ZERO_MAX_SHARE: Decimal = Decimal("0.50")
 BASE_EQUITY_DRIFT_MAX_DROP: Decimal = Decimal("-0.50")
@@ -1064,9 +1086,7 @@ def load_existing_state_ledger(
     # 2. HL shadow & XYZ shadow daily files (state/fund/hl_shadow/)
     hl_dir = state_dir / "fund" / "hl_shadow"
     if hl_dir.is_dir() and not hl_dir.is_symlink():
-        stems = [f"{book_name}_daily"]
-        if book_name == "binance_carry":
-            stems.append("carry_daily")
+        stems = [f"{book_name}_daily"] + [f"{s}_daily" for s in HL_SHADOW_FILE_ALIASES.get(book_name, ())]
         for stem in stems:
             for ext, loader in (
                 (".parquet", _extract_daily_returns_from_parquet),
@@ -1147,6 +1167,59 @@ def load_existing_state_ledger(
                     return pts, f"state/paper/{book_name}"
 
     return None
+
+
+# Where load_existing_state_ledger looks. None of them under the resolved state dir means there is nothing to read there at all (a git
+# worktree or CI checkout: state/ is gitignored, and an empty state/fund folder a test leaves behind is not a ledger).
+FORWARD_LEDGER_SOURCES: Tuple[str, ...] = (
+    "desk_books/journal.jsonl", "fund/hl_shadow", "fund/statarb_shadow", "fund/estate", "fund/macro_shadow",
+    "outcome_taker/settlements.jsonl", "paper",
+)
+
+
+def state_has_forward_ledgers(state_dir: Path) -> bool:
+    """Read-only. True when any forward-ledger source exists under ``state_dir`` (a real, non-symlink directory)."""
+    try:
+        if not state_dir.is_dir() or state_dir.is_symlink():
+            return False
+        for rel in FORWARD_LEDGER_SOURCES:
+            p = state_dir / rel
+            if p.is_symlink():
+                continue
+            if p.is_file() or (p.is_dir() and any(p.iterdir())):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def forward_gap_reason(book_name: str, state_dir: Path, *, book_group: str = "", state_ledgers_found: bool = True) -> str:
+    """Read-only. Why ``book_name`` has no real forward record under ``state_dir`` (viewer-safe, relative paths only)."""
+    if not state_ledgers_found:
+        return (
+            "no forward ledger under the resolved state/ directory (a git worktree or CI checkout has none): "
+            "pass the PC's real state directory with --state-dir"
+        )
+    hl_dir = state_dir / "fund" / "hl_shadow"
+    quarantined: List[str] = []
+    try:
+        if hl_dir.is_dir() and not hl_dir.is_symlink():
+            quarantined = sorted(p.name for p in hl_dir.glob(f"{book_name}_daily.parquet.poisoned_*") if p.is_file())
+    except OSError:
+        quarantined = []
+    if quarantined:
+        return (
+            f"daily record quarantined (state/fund/hl_shadow/{quarantined[-1]}); "
+            "the producer restarts it forward-only, after the quarantine date"
+        )
+    if book_name in FORWARD_GAP_REASONS:
+        return FORWARD_GAP_REASONS[book_name]
+    if book_group == "desk_forward_14":
+        return "no scored day for this book in state/desk_books/journal.jsonl"
+    return (
+        "no daily ledger for this book under state/ (desk_books, fund/hl_shadow, fund/statarb_shadow, fund/estate, "
+        "fund/macro_shadow, outcome_taker, paper)"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2780,6 +2853,21 @@ def build_forward_books_universal_ledger(
         verdict_counts[rec["forward_verdict"]] = verdict_counts.get(rec["forward_verdict"], 0) + 1
 
     scored_books.sort(key=lambda r: r["book"])
+
+    # W62 A18: say why a book has no forward record, and how far each real record lags the as-of day (reported, never gated)
+    state_ledgers_found = state_has_forward_ledgers(resolved_state)
+    lag_ref_day = as_of_cutoff_day or max((r["last_day"] for r in scored_books if r["has_forward_record"]), default=None)
+    for r in scored_books:
+        if r["has_forward_record"]:
+            lag = (date.fromisoformat(lag_ref_day) - date.fromisoformat(r["last_day"])).days if lag_ref_day else 0
+            r["forward_lag_days"] = int(lag)
+            r["forward_record_stale"] = bool(lag > FORWARD_STALE_AFTER_DAYS)
+        else:
+            r["forward_gap_reason"] = forward_gap_reason(
+                r["book"], resolved_state, book_group=str(r.get("book_group", "")), state_ledgers_found=state_ledgers_found,
+            )
+    missing_names = sorted(r["book"] for r in scored_books if not r["has_forward_record"])
+    stale_names = sorted(r["book"] for r in scored_books if r.get("forward_record_stale") is True)
     books_by_name = {r["book"]: r for r in scored_books}
 
     # Summary statistics (exact Decimal strings, zero floats)
@@ -2851,6 +2939,13 @@ def build_forward_books_universal_ledger(
             "median_guarded_return_pct": _dec_str(_median_decimal(live_guarded_returns_dec), _Q4),
             "live_forward_median_book_count": len(books_with_live_forward),
             "all_causal_prefixes_present": all(bool(_HEX64_RE.match(r["causal_prefix_sha256"])) for r in scored_books),
+            "state_ledgers_found": state_ledgers_found,
+            "missing_forward_record_books": missing_names,
+            "forward_gap_reasons": {r["book"]: r["forward_gap_reason"] for r in scored_books if not r["has_forward_record"]},
+            "forward_stale_after_days": FORWARD_STALE_AFTER_DAYS,
+            "forward_lag_reference_day": lag_ref_day or "",
+            "stale_forward_record_books": stale_names,
+            "stale_forward_record_count": len(stale_names),
         },
         "retired_excluded": list(discovery.retired_excluded),
         "forward_only_51_names": list(discovery.forward_only_51_names),
@@ -3024,6 +3119,24 @@ def verify_forward_books_ledger(payload: Any) -> bool:
             return False
         if summary.get("books_missing_forward_record") != missing_count:
             return False
+        # W62 A18 fields (absent only on pre-W62 ledgers): the named lists must be exactly the rows that earn them
+        if "missing_forward_record_books" in summary:
+            want_missing = sorted(str(r.get("book")) for r in books if r.get("has_forward_record") is not True)
+            if summary.get("missing_forward_record_books") != want_missing:
+                return False
+            reasons = summary.get("forward_gap_reasons")
+            if not isinstance(reasons, Mapping) or sorted(reasons) != want_missing:
+                return False
+            if any(not isinstance(v, str) or not v for v in reasons.values()):
+                return False
+        if "stale_forward_record_books" in summary:
+            want_stale = sorted(str(r.get("book")) for r in books if r.get("forward_record_stale") is True)
+            if summary.get("stale_forward_record_books") != want_stale:
+                return False
+            if summary.get("stale_forward_record_count") != len(want_stale):
+                return False
+            if any(r.get("forward_record_stale") is True and r.get("has_forward_record") is not True for r in books):
+                return False
         if summary.get("retired_excluded_count") != len(retired_list):
             return False
         if summary.get("anomaly_flagged_count") != anomaly_count:
