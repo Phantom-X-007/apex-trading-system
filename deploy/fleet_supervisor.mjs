@@ -611,8 +611,9 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
 //      admitted secret name or its own namespaces (`ownEnvPatterns`), so one bot's private RPC key never reaches a sibling;
 //   4. everything else (PATH, NODE_ENV, tunables, public endpoints, addresses) passes unchanged.
 // The patterns are the names each bot's own code reads: keepers_evm/evm_live_signer.mjs keySourceCandidates() and
-// relayAuthKeyCandidates() (<PREFIX>_PRIVATE_KEY[_FILE], <PREFIX>_RELAY_AUTH_KEY[_FILE], APEX_EVM_OPERATOR_PRIVATE_KEY[_FILE],
-// APEX_EVM_RELAY_AUTH_KEY[_FILE]) for the five EVM relay bots; APEX_SOL_PRIVATE_KEY / APEX_SOL_KEYPAIR_FILE and the Jito
+// relayAuthKeyCandidates() (only <PREFIX>_PRIVATE_KEY[_FILE] and <PREFIX>_RELAY_AUTH_KEY[_FILE] since W62 B2/B4: the shared
+// APEX_EVM_OPERATOR_PRIVATE_KEY / APEX_EVM_RELAY_AUTH_KEY and FLASHBOTS_* keys reach no bot; only the key-free shared endpoint lists
+// APEX_EVM_RELAYS_<chainId> / APEX_EVM_SEQUENCER_URLS_<chainId> do) for the five EVM relay bots; APEX_SOL_PRIVATE_KEY / APEX_SOL_KEYPAIR_FILE and the Jito
 // auth UUID / swap API key for the two Solana bots; APEX_SUI_PRIVATE_KEY[_FILE] for Sui; APEX_OPERATOR_KEY /
 // APEX_SEARCHER_KEY / APEX_DEPLOYER_KEY for the v2.5 and v3 HyperEVM keepers; APEX_FELIX_KEEPER_KEY (Felix v3's own
 // gas-only hot wallet) and APEX_ATOM_SOLVER_KEY / APEX_ATOM_API_KEY (Atom). Every production spec carries a policy
@@ -715,7 +716,10 @@ function secretPolicy(allowedSecretPatterns, ownEnvPatterns = allowedSecretPatte
 }
 
 const HYPEREVM_OPERATOR_KEYS = Object.freeze([/^APEX_(?:OPERATOR|SEARCHER|DEPLOYER)_KEY$/, /^APEX_(?:OPERATOR_)?PRIVATE_KEY/]);
-const EVM_RELAY_SHARED = Object.freeze([/^APEX_EVM_/, /^FLASHBOTS_/]);
+// W62 B2: shared submission endpoint lists only (a credentialed relay URL value still reaches the EVM bots; no shared key name does)
+const EVM_RELAY_ENDPOINTS = Object.freeze([/^APEX_EVM_(?:RELAYS|SEQUENCER_URLS)_\d+$/]);
+/** An EVM bot: secret NAMES only under its own prefixes; credentialed VALUES also under the shared endpoint lists. */
+const evmBotPolicy = (...own) => secretPolicy(own, [...own, ...EVM_RELAY_ENDPOINTS]);
 const SOLANA_SHARED = Object.freeze([/^APEX_SOL_/, /^JITO_/, /^HELIUS_/, /^TRITON_/]);
 
 /** Bot id -> { allowedSecretPatterns, ownEnvPatterns }, matched against the upper-cased variable name. */
@@ -725,11 +729,11 @@ export const CHILD_SECRET_POLICIES = Object.freeze({
   mev_bot_felix_v3: secretPolicy([/^APEX_FELIX_/, /^APEX_HYPEREVM_/, /^APEX_V3_/]),
   mev_bot_atom: secretPolicy([/^APEX_ATOM_/], [/^APEX_ATOM_/, /^APEX_HYPEREVM_/]),   // signs only with APEX_ATOM_SOLVER_KEY
   sui_mev_bot: secretPolicy([/^APEX_SUI_/, /^SUI_/]),
-  keepers_evm: secretPolicy([/^KEEPER_/, ...EVM_RELAY_SHARED]),
-  evm_hidden_edges_bot: secretPolicy([/^HIDDEN_EDGES_/, /^EULER_/, /^FIREPIT_/, /^MORPHO_/, ...EVM_RELAY_SHARED]),
-  univ4_fluid_bot: secretPolicy([/^UNIV4_/, /^FLUID_/, /^OEV_/, ...EVM_RELAY_SHARED]),
-  oracle_rebase_bot: secretPolicy([/^ORACLE_REBASE_/, /^ORACLE_LAG_/, /^PENDLE_ARB_/, /^REBASE_ARB_/, ...EVM_RELAY_SHARED]),
-  stablecoin_depeg_bot: secretPolicy([/^STABLE_DEPEG_/, ...EVM_RELAY_SHARED]),
+  keepers_evm: evmBotPolicy(/^KEEPER_/),
+  evm_hidden_edges_bot: evmBotPolicy(/^HIDDEN_EDGES_/, /^EULER_/, /^FIREPIT_/, /^MORPHO_/),
+  univ4_fluid_bot: evmBotPolicy(/^UNIV4_/, /^FLUID_/, /^OEV_/),
+  oracle_rebase_bot: evmBotPolicy(/^ORACLE_REBASE_/, /^ORACLE_LAG_/, /^PENDLE_ARB_/, /^REBASE_ARB_/),
+  stablecoin_depeg_bot: evmBotPolicy(/^STABLE_DEPEG_/),
   pga_gas_optimizer: secretPolicy([], [/^PGA_/]),          // read-only fee advisory: no secret, only its own RPC / WS endpoints
   hypercore_evm_arb: secretPolicy([], [/^HYPERCORE_ARB_/]), // read-only radar: no secret, only its own RPC / WS endpoints
   sol_jito_bot: secretPolicy([/^SOL_JITO_/, /^SOL_RPC_/, ...SOLANA_SHARED]),
