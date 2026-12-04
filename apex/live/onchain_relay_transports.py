@@ -62,6 +62,23 @@ VENUE NOTES (checked 2026-12-02; re-check before arming, never guess a venue rul
   * Sui documents its JSON-RPC (sui_* / suix_*) as deprecated in favour of gRPC and GraphQL, with mainnet full-node removal during
     2026, and WaitForLocalExecution as deprecated. SuiPtbTransport therefore has NO default host: the owner must confirm a provider
     still serves JSON-RPC before allowlisting one; request_type may be set to "WaitForEffectsCert".
+
+MULTI-BUILDER FANOUT (Wave 60 PR-B2, MultiBuilderRelayFanout)
+  One pre-simulated, signed bundle raced across several allowlisted private relays of ONE venue family (EVM builders on one chain,
+  Jito block-engine regions, or Sui endpoints) with a bounded ThreadPoolExecutor. Every leg is an unchanged transport above, so
+  I1-I9 hold per builder; the fanout adds:
+  F1  one deterministic bundle_id: every builder must derive the same id from the same signed bytes, or the build is refused.
+  F2  send needs SIMULATED_OK on at least one builder. In "primary" simulation mode the primary's pass is adopted by peers whose
+      record for the SAME bundle_id is still BUILT (same signed bytes, same target: I2 holds); a peer that failed is never revived.
+  F3  an opening send is refused while the fanout halt, any builder's transport halt, or the GLOBAL_HALT file is present (a stat
+      error other than "not found" counts as present). risk_reducing=True follows I9 and skips the halt latches only.
+  F4  a fanout bundle_id is dispatched once; a dispatch in which no builder reached SENDING is released (nothing left the process).
+  F5  cancel(bundle_id) and halt() fan out to EVERY builder, never raise and take no arming, halt or simulation precondition.
+  F6  FanoutResult reports per-builder status, code and latency_ms (exact Decimal from perf_counter_ns), the first builder that
+      accepted, and the partial-failure audit (accepted / failed / unconfirmed builders).
+  Builder endpoints below are taken from each builder's public docs and must be re-checked by the owner before arming. The Sui
+  "shio" leg posts the same signed PTB through sui_executeTransactionBlock to an owner-allowlisted Shio-facing JSON-RPC host: Shio's
+  own soft-bundle wire format is UNVERIFIED here and is not guessed (identical signed Sui bytes have one digest, execute once).
 """
 from __future__ import annotations
 
@@ -76,9 +93,11 @@ import re
 import socket
 import ssl
 import threading
+import time
 import urllib.parse
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from decimal import (ROUND_HALF_EVEN, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow,
                      Rounded)
@@ -94,6 +113,8 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024         # local bound on any venue reply
 MAX_TRACKED_BUNDLES = 65536                  # local bound on the in-memory registry; sent/sending/cancelled records are never evicted
 MAX_JSON_DEPTH = 32                          # local bound on outgoing payload nesting
 DEFAULT_TIMEOUT_S = 10
+FANOUT_TIMEOUT_MIN_S = Decimal("0.01")      # hard deadline bounds for one MultiBuilderRelayFanout race
+FANOUT_TIMEOUT_MAX_S = Decimal(300)
 _UINT256_MAX = 2 ** 256 - 1
 
 WEI_PER_ETH = 10 ** 18
@@ -764,6 +785,29 @@ class _RelayTransportBase:
     def _remote_cancel(self, rec: _Record) -> Optional[TransportResult]:
         return None
 
+    def _adopt_peer_simulation(self, bundle_id: str, simulation_detail: Mapping[str, Any], source: str) -> bool:
+        """Fanout only (F2): marks THIS transport's record for the same deterministic bundle_id SIMULATED_OK on the strength of a
+        passing simulation of the byte-identical bundle by a peer of the same venue family. Only a BUILT record moves (a failed,
+        cancelled or in-flight record is never revived); no network, no arming. Returns True when the record is SIMULATED_OK."""
+        rec = self._get(bundle_id)
+        with self._lock:
+            if rec.state == STATE_SIMULATED_OK:
+                return True
+            if rec.state != STATE_BUILT:
+                return False
+            rec.state = STATE_SIMULATED_OK
+            rec.detail["simulation"] = {**dict(simulation_detail), "adopted_from": _clean_text(source, 40)}
+        return True
+
+    def _latch_local_cancel(self, bundle_id: str) -> None:
+        """Synchronously latches STATE_CANCELLED on this transport before any remote cancel network I/O."""
+        try:
+            rec = self._get(bundle_id)
+        except TransportBlocked:
+            return
+        with self._lock:
+            rec.state = STATE_CANCELLED
+
     def cancel(self, bundle_id: str, reason: str = "operator") -> TransportResult:
         """Local cancel latch for the bundle; never blocked by halt, arming or simulation (I8). Where the venue has a remote cancel it
         is (re)tried on every call while the send may have reached the venue and no cancel has been acknowledged."""
@@ -1328,6 +1372,515 @@ class SuiPtbTransport(_RelayTransportBase):
         return STATE_SEND_FAILED, "EFFECTS_FAILURE", {"digest": _clean_text(digest, 64), "error": _clean_text(str(status.get("error")))}
 
 
+# --------------------------------------------------------------------------------------------------------- multi-builder fanout
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DEFAULT_GLOBAL_HALT_PATH = os.path.join(_REPO_ROOT, "state", "paper", "GLOBAL_HALT")
+MAX_FANOUT_BUILDERS = 8
+FANOUT_SIMULATION_MODES = ("primary", "all")
+_BUILDER_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+_NS_PER_MS = Decimal(10 ** 6)
+
+# Public builder endpoints (each builder's docs; re-check before arming). Host allowlisting stays explicit: only these hosts plus
+# the owner's `extra_allowed_hosts` are accepted by the factory.
+ETHEREUM_BUILDER_RELAYS: Dict[str, str] = {
+    "flashbots": "https://relay.flashbots.net",
+    "titan": "https://rpc.titanbuilder.xyz",
+    "beaverbuild": "https://rpc.beaverbuild.org",
+    "buildernet": "https://rpc.buildernet.org",
+}
+ETHEREUM_BUILDER_HOSTS = frozenset(urllib.parse.urlsplit(u).hostname for u in ETHEREUM_BUILDER_RELAYS.values())
+BUILDER_CANCEL_STYLES: Dict[str, str] = {"buildernet": "empty_replacement"}   # BuilderNet: empty replacement (VENUE NOTES)
+JITO_REGION_URLS: Dict[str, str] = {
+    "frankfurt": "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles",
+    "amsterdam": "https://amsterdam.mainnet.block-engine.jito.wtf/api/v1/bundles",
+    "ny": "https://ny.mainnet.block-engine.jito.wtf/api/v1/bundles",
+    "tokyo": "https://tokyo.mainnet.block-engine.jito.wtf/api/v1/bundles",   # refused unless allow_non_optimal_region=True
+}
+DEFAULT_JITO_REGIONS = ("frankfurt", "amsterdam", "ny")
+
+FANOUT_DISPATCHED = "DISPATCHED"
+_FANOUT_TERMINAL = frozenset({FANOUT_DISPATCHED, STATE_SENT, STATE_SEND_FAILED, STATE_SEND_UNCONFIRMED})
+
+
+def global_halt_present(path: str) -> bool:
+    """True when the GLOBAL_HALT file exists; any stat error other than "not found" also counts as present (fail closed)."""
+    try:
+        os.stat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _elapsed_ms(t0_ns: int) -> Decimal:
+    return _EXACT.divide(Decimal(time.perf_counter_ns() - t0_ns), _NS_PER_MS)
+
+
+def _send_host(t: "_RelayTransportBase") -> str:
+    if isinstance(t, EvmPrivateRelayTransport):
+        return t.relay.host
+    if isinstance(t, SolanaJitoBundleTransport):
+        return t.block_engine.host
+    if isinstance(t, SuiPtbTransport):
+        return t.rpc.host
+    raise TransportBlocked("FANOUT_TRANSPORT_UNSUPPORTED", type(t).__name__)
+
+
+@dataclass(frozen=True)
+class BuilderOutcome:
+    builder: str
+    host: str
+    status: str                        # the builder transport's TransportResult.status, or ERROR / SKIPPED
+    code: str
+    latency_ms: Optional[Decimal]      # from the fanout dispatch to this builder's answer; None when it was not called
+    network_called: bool
+    completion_rank: Optional[int]     # 1 = first builder to answer
+    detail: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"builder": self.builder, "host": self.host, "status": self.status, "code": self.code,
+                "latency_ms": None if self.latency_ms is None else str(self.latency_ms), "network_called": self.network_called,
+                "completion_rank": self.completion_rank, "detail": dict(self.detail)}
+
+
+@dataclass(frozen=True)
+class FanoutResult:
+    status: str                        # SENT | SEND_UNCONFIRMED | SEND_FAILED | SIMULATED_OK | SIMULATION_FAILED | DRY_RUN
+    code: str                          # | BLOCKED | CANCELLED | HALTED
+    bundle_id: Optional[str]
+    builders: Tuple[BuilderOutcome, ...]
+    first_accepted_builder: Optional[str] = None
+    first_accepted_latency_ms: Optional[Decimal] = None
+    accepted_builders: Tuple[str, ...] = ()
+    failed_builders: Tuple[str, ...] = ()
+    unconfirmed_builders: Tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return self.status in (STATE_SIMULATED_OK, STATE_SENT, "CANCELLED", "HALTED")
+
+    @property
+    def partial_failure(self) -> bool:
+        return bool(self.accepted_builders) and bool(self.failed_builders or self.unconfirmed_builders)
+
+    @property
+    def network_called(self) -> bool:
+        return any(b.network_called for b in self.builders)
+
+    def outcome(self, builder: str) -> Optional[BuilderOutcome]:
+        return next((b for b in self.builders if b.builder == builder), None)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"status": self.status, "code": self.code, "bundle_id": self.bundle_id,
+                "first_accepted_builder": self.first_accepted_builder,
+                "first_accepted_latency_ms": None if self.first_accepted_latency_ms is None else str(self.first_accepted_latency_ms),
+                "accepted_builders": list(self.accepted_builders), "failed_builders": list(self.failed_builders),
+                "unconfirmed_builders": list(self.unconfirmed_builders), "partial_failure": self.partial_failure,
+                "network_called": self.network_called, "builders": [b.to_dict() for b in self.builders]}
+
+
+class MultiBuilderRelayFanout:
+    """Races one simulated, signed bundle across several allowlisted private relays of one venue family (F1-F6 above)."""
+
+    def __init__(self, builders: Any, *, simulation_mode: str = "primary", max_workers: Optional[int] = None,
+                 global_halt_path: Optional[str] = None, fanout_timeout_s: Optional[Any] = None) -> None:
+        pairs = list(builders.items()) if isinstance(builders, Mapping) else list(builders) if isinstance(builders, (list, tuple)) else None
+        if not pairs or not 1 <= len(pairs) <= MAX_FANOUT_BUILDERS:
+            raise TransportBlocked("FANOUT_BUILDERS_INVALID", f"1..{MAX_FANOUT_BUILDERS} (name, transport) pairs")
+        names: List[str] = []
+        transports: List[_RelayTransportBase] = []
+        for pair in pairs:
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                raise TransportBlocked("FANOUT_BUILDERS_INVALID", "each builder is a (name, transport) pair")
+            name, t = pair
+            if not isinstance(name, str) or not _BUILDER_NAME_RE.fullmatch(name) or name in names:
+                raise TransportBlocked("FANOUT_BUILDER_NAME_INVALID", _clean_text(name, 40))
+            if not isinstance(t, _RelayTransportBase) or any(t is u for u in transports):
+                raise TransportBlocked("FANOUT_TRANSPORT_INVALID", f"{name}: a distinct relay transport instance is required")
+            names.append(name)
+            transports.append(t)
+        family = type(transports[0])
+        if family not in (EvmPrivateRelayTransport, SolanaJitoBundleTransport, SuiPtbTransport):
+            raise TransportBlocked("FANOUT_TRANSPORT_UNSUPPORTED", family.__name__)
+        if any(type(t) is not family for t in transports):
+            raise TransportBlocked("FANOUT_MIXED_VENUES", "every builder must be the same transport family")
+        if family is EvmPrivateRelayTransport:
+            if len({t.chain_id for t in transports}) != 1:
+                raise TransportBlocked("FANOUT_MIXED_CHAINS", "every EVM builder must target the same chain")
+            if len({t.sender_address.lower() for t in transports}) != 1:
+                raise TransportBlocked("FANOUT_MIXED_SENDERS", "every EVM builder must share one sender_address")
+        elif family is SolanaJitoBundleTransport:
+            if len({t.fee_payer for t in transports}) != 1:
+                raise TransportBlocked("FANOUT_MIXED_SENDERS", "every Jito builder must share one fee_payer")
+        elif family is SuiPtbTransport:
+            if len({t.sender.lower() for t in transports}) != 1:
+                raise TransportBlocked("FANOUT_MIXED_SENDERS", "every Sui builder must share one sender")
+        hosts = [_send_host(t) for t in transports]
+        if len(set(hosts)) != len(hosts):
+            raise TransportBlocked("FANOUT_DUPLICATE_HOST", "two builders post to the same relay host")
+        if simulation_mode not in FANOUT_SIMULATION_MODES:
+            raise TransportBlocked("FANOUT_SIMULATION_MODE_INVALID", _clean_text(simulation_mode, 20))
+        workers = len(transports) if max_workers is None else max_workers
+        if isinstance(workers, bool) or not isinstance(workers, int) or not 1 <= workers <= MAX_FANOUT_BUILDERS:
+            raise TransportBlocked("FANOUT_MAX_WORKERS_INVALID", f"integer 1..{MAX_FANOUT_BUILDERS}")
+        if global_halt_path is not None and (not isinstance(global_halt_path, str) or not global_halt_path):
+            raise TransportBlocked("GLOBAL_HALT_PATH_INVALID")
+        # A send leg can make two sequential HTTP calls (balance gate, then send), each bounded by the leg's own timeout.
+        max_leg_s = max(int(getattr(t, "_timeout_s", DEFAULT_TIMEOUT_S)) for t in transports)
+        ft = Decimal(max(2 * max_leg_s + 5, 15)) if fanout_timeout_s is None else fanout_timeout_s
+        if isinstance(ft, bool) or not isinstance(ft, (int, Decimal)):
+            raise TransportBlocked("FANOUT_TIMEOUT_INVALID", "fanout_timeout_s must be an int or Decimal of seconds")
+        ft = Decimal(ft)
+        if not ft.is_finite() or not FANOUT_TIMEOUT_MIN_S <= ft <= FANOUT_TIMEOUT_MAX_S:
+            raise TransportBlocked("FANOUT_TIMEOUT_INVALID", f"fanout_timeout_s must be in [{FANOUT_TIMEOUT_MIN_S}, {FANOUT_TIMEOUT_MAX_S}]")
+        self._names: Tuple[str, ...] = tuple(names)
+        self._transports: Dict[str, _RelayTransportBase] = dict(zip(names, transports))
+        self._hosts: Dict[str, str] = dict(zip(names, hosts))
+        self.family = family.__name__
+        self.simulation_mode = simulation_mode
+        self.max_workers = workers
+        self.fanout_timeout_s: Decimal = ft
+        self.global_halt_path = global_halt_path or DEFAULT_GLOBAL_HALT_PATH
+        self._halted = threading.Event()
+        self._halt_reason: Optional[str] = None
+        self._lock = threading.Lock()
+        self._states: "OrderedDict[str, str]" = OrderedDict()
+
+    # ---- factories
+    @classmethod
+    def for_ethereum_builders(cls, *, balance_rpc_url: str, balance_rpc_allowed_hosts: Sequence[str], sender_address: str,
+                              min_gas_balance_wei: Any, builders: Optional[Mapping[str, str]] = None,
+                              extra_allowed_hosts: Optional[Sequence[str]] = None,
+                              auth_signer: Optional[Callable[[bytes], str]] = None, env: Optional[Mapping[str, str]] = None,
+                              allow_network: bool = False, poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
+                              test_allow_private_hosts: bool = False, simulation_mode: str = "primary",
+                              max_workers: Optional[int] = None, global_halt_path: Optional[str] = None,
+                              fanout_timeout_s: Optional[Any] = None) -> "MultiBuilderRelayFanout":
+        """Flashbots + Titan + beaverbuild + BuilderNet (or a subset / owner-allowlisted custom HTTPS relays) on Ethereum mainnet."""
+        chosen = dict(ETHEREUM_BUILDER_RELAYS if builders is None else builders)
+        allowed = ETHEREUM_BUILDER_HOSTS | _hosts(extra_allowed_hosts, "extra_allowed_hosts")
+        legs = []
+        for name, url in chosen.items():
+            host = (urllib.parse.urlsplit(url).hostname or "") if isinstance(url, str) else ""
+            if host not in allowed:
+                raise TransportBlocked("RELAY_HOST_NOT_ALLOWLISTED", f"{_clean_text(name, 32)}: {_clean_text(host, 80)}")
+            legs.append((name, EvmPrivateRelayTransport(
+                chain="ethereum", relay_url=url, relay_allowed_hosts=[host], balance_rpc_url=balance_rpc_url,
+                balance_rpc_allowed_hosts=balance_rpc_allowed_hosts, sender_address=sender_address,
+                min_gas_balance_wei=min_gas_balance_wei, auth_signer=auth_signer,
+                cancel_style=BUILDER_CANCEL_STYLES.get(name, "eth_cancelBundle"), env=env, allow_network=allow_network,
+                poster=poster, timeout_s=timeout_s, test_allow_private_hosts=test_allow_private_hosts)))
+        return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path,
+                   fanout_timeout_s=fanout_timeout_s)
+
+    @classmethod
+    def for_jito_regions(cls, *, simulation_rpc_url: str, simulation_allowed_hosts: Sequence[str], fee_payer: str,
+                         max_tip_lamports: Any, min_balance_lamports: Any, regions: Sequence[str] = DEFAULT_JITO_REGIONS,
+                         allow_non_optimal_region: bool = False, env: Optional[Mapping[str, str]] = None,
+                         allow_network: bool = False, poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
+                         test_allow_private_hosts: bool = False, simulation_mode: str = "primary",
+                         max_workers: Optional[int] = None, global_halt_path: Optional[str] = None,
+                              fanout_timeout_s: Optional[Any] = None) -> "MultiBuilderRelayFanout":
+        """Jito block engines in several regions (Frankfurt + Amsterdam + NY by default). Tokyo keeps the transport's refusal unless
+        allow_non_optimal_region=True, and then carries its warning."""
+        if isinstance(regions, str) or not isinstance(regions, (list, tuple)):
+            raise TransportBlocked("JITO_REGIONS_INVALID", "a sequence of region names")
+        legs = []
+        for region in regions:
+            if region not in JITO_REGION_URLS:
+                raise TransportBlocked("JITO_REGION_UNKNOWN", _clean_text(region, 32))
+            legs.append((region, SolanaJitoBundleTransport(
+                block_engine_url=JITO_REGION_URLS[region], simulation_rpc_url=simulation_rpc_url,
+                simulation_allowed_hosts=simulation_allowed_hosts, fee_payer=fee_payer, max_tip_lamports=max_tip_lamports,
+                min_balance_lamports=min_balance_lamports, allow_non_optimal_region=allow_non_optimal_region, env=env,
+                allow_network=allow_network, poster=poster, timeout_s=timeout_s, test_allow_private_hosts=test_allow_private_hosts)))
+        return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path,
+                   fanout_timeout_s=fanout_timeout_s)
+
+    @classmethod
+    def for_sui(cls, *, endpoints: Mapping[str, str], allowed_hosts: Sequence[str], sender: str, max_gas_budget_mist: Any,
+                gas_floor_mist: Any, request_type: str = "WaitForLocalExecution", env: Optional[Mapping[str, str]] = None,
+                allow_network: bool = False, poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
+                test_allow_private_hosts: bool = False, simulation_mode: str = "primary", max_workers: Optional[int] = None,
+                global_halt_path: Optional[str] = None, fanout_timeout_s: Optional[Any] = None) -> "MultiBuilderRelayFanout":
+        """Sui endpoints, e.g. {"shio": <Shio-facing JSON-RPC>, "mainnet_rpc": <direct full node>}; every host owner-allowlisted."""
+        if not isinstance(endpoints, Mapping):
+            raise TransportBlocked("SUI_ENDPOINTS_INVALID", "a name -> url mapping")
+        legs = [(name, SuiPtbTransport(rpc_url=url, allowed_hosts=allowed_hosts, sender=sender,
+                                       max_gas_budget_mist=max_gas_budget_mist, gas_floor_mist=gas_floor_mist,
+                                       request_type=request_type, env=env, allow_network=allow_network, poster=poster,
+                                       timeout_s=timeout_s, test_allow_private_hosts=test_allow_private_hosts))
+                for name, url in endpoints.items()]
+        return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path,
+                   fanout_timeout_s=fanout_timeout_s)
+
+    # ---- introspection
+    @property
+    def builder_names(self) -> Tuple[str, ...]:
+        return self._names
+
+    @property
+    def primary(self) -> str:
+        return self._names[0]
+
+    def transport(self, name: str) -> _RelayTransportBase:
+        return self._transports[name]
+
+    @property
+    def halted(self) -> bool:
+        return self._halted.is_set()
+
+    def fanout_state(self, bundle_id: str) -> Optional[str]:
+        with self._lock:
+            return self._states.get(bundle_id)
+
+    def posture(self) -> Dict[str, Any]:
+        return {"family": self.family, "builders": list(self._names), "primary": self.primary,
+                "simulation_mode": self.simulation_mode, "max_workers": self.max_workers, "halted": self.halted,
+                "halt_reason": self._halt_reason, "global_halt_present": global_halt_present(self.global_halt_path),
+                "builder_postures": {n: self._transports[n].posture() for n in self._names},
+                "live_order_capable": LIVE_ORDER_CAPABLE}
+
+    # ---- gates
+    def _opening_block(self) -> Optional[Tuple[str, Dict[str, Any]]]:
+        if self._halted.is_set():
+            return "HALTED", {"reason": self._halt_reason}
+        if global_halt_present(self.global_halt_path):
+            return "GLOBAL_HALT", {"path": os.path.basename(self.global_halt_path)}
+        halted = [n for n in self._names if self._transports[n].halted]
+        if halted:
+            return "TRANSPORT_HALTED", {"halted_builders": halted}
+        return None
+
+    def _blocked(self, code: str, bundle_id: Optional[str], detail: Optional[Dict[str, Any]] = None,
+                 status: str = "BLOCKED") -> FanoutResult:
+        outs = tuple(BuilderOutcome(n, self._hosts[n], "SKIPPED", code, None, False, None, dict(detail or {})) for n in self._names)
+        return FanoutResult(status, code, bundle_id, outs)
+
+    def _race(self, call: Callable[[str], Any], names: Sequence[str], *,
+              timeout_status: str = "ERROR", timeout_code: str = "FANOUT_TIMEOUT") -> Tuple[Dict[str, BuilderOutcome], List[str]]:
+        """Runs call(name) for every name on a bounded pool with a hard deadline; never hangs on a stalled leg."""
+        outcomes: Dict[str, BuilderOutcome] = {}
+        order: List[str] = []
+        if not names:
+            return outcomes, order
+        t0 = time.perf_counter_ns()
+
+        def run(name: str) -> Tuple[str, Any, Decimal]:
+            try:
+                res: Any = call(name)
+            except TransportBlocked as exc:
+                res = exc
+            except Exception as exc:                        # a leg fault never takes down the other legs
+                res = exc
+            return name, res, _elapsed_ms(t0)
+
+        pool = ThreadPoolExecutor(max_workers=min(self.max_workers, len(names)), thread_name_prefix="apex-fanout")
+        fut_to_name = {pool.submit(run, n): n for n in names}
+        timed_out = False
+        try:
+            for fut in as_completed(fut_to_name, timeout=float(self.fanout_timeout_s)):
+                name, res, latency = fut.result()
+                order.append(name)
+                if isinstance(res, TransportResult):
+                    out = BuilderOutcome(name, self._hosts[name], res.status, res.code, latency, res.network_called, len(order),
+                                         dict(res.detail))
+                elif isinstance(res, TransportBlocked):
+                    out = BuilderOutcome(name, self._hosts[name], "ERROR", res.code, latency, False, len(order),
+                                         {"detail": _clean_text(res.detail)})
+                else:
+                    out = BuilderOutcome(name, self._hosts[name], "ERROR", "LEG_EXCEPTION", latency, False, len(order),
+                                         {"error": type(res).__name__})
+                outcomes[name] = out
+        except TimeoutError:
+            timed_out = True
+            elapsed = _elapsed_ms(t0)
+            for fut, name in fut_to_name.items():
+                if name not in outcomes:
+                    fut.cancel()
+                    outcomes[name] = BuilderOutcome(
+                        name, self._hosts[name], timeout_status, timeout_code, elapsed,
+                        timeout_status == STATE_SEND_UNCONFIRMED, None, {"timeout_s": str(self.fanout_timeout_s)},
+                    )
+        finally:
+            pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
+        return outcomes, order
+
+    # ---- lifecycle
+    def build_bundle(self, *args: Any, **kwargs: Any) -> Any:
+        """Builds the bundle on every builder (EVM / Jito build_bundle, Sui build_transaction) and requires one bundle_id (F1)."""
+        built = []
+        for n in self._names:
+            t = self._transports[n]
+            built.append(t.build_transaction(*args, **kwargs) if isinstance(t, SuiPtbTransport) else t.build_bundle(*args, **kwargs))
+        ids = {b.bundle_id for b in built}
+        if len(ids) != 1:
+            raise TransportBlocked("FANOUT_BUNDLE_ID_MISMATCH", "builders derived different ids for the same bundle")
+        bid = built[0].bundle_id
+        with self._lock:
+            self._states.setdefault(bid, "BUILT")
+            while len(self._states) > MAX_TRACKED_BUNDLES:
+                victim = next((k for k, s in self._states.items() if s not in _FANOUT_TERMINAL and s != STATE_CANCELLED), None)
+                if victim is None or victim == bid:
+                    break
+                del self._states[victim]
+        return built[0]
+
+    def simulate(self, bundle_id: str, *, risk_reducing: bool = False) -> FanoutResult:
+        if risk_reducing is not True and risk_reducing is not False:
+            raise TransportBlocked("RISK_REDUCING_NOT_BOOL")
+        state = self.fanout_state(bundle_id) if isinstance(bundle_id, str) else None
+        if state is None:
+            return self._blocked("UNKNOWN_BUNDLE", None)
+        if state == STATE_CANCELLED or state in _FANOUT_TERMINAL:
+            return self._blocked(f"STATE_{state}", bundle_id)
+        if not risk_reducing:
+            block = self._opening_block()
+            if block:
+                return self._blocked(block[0], bundle_id, block[1])
+        names = (self.primary,) if self.simulation_mode == "primary" else self._names
+        outcomes, _order = self._race(lambda n: self._transports[n].simulate(bundle_id, risk_reducing=risk_reducing), names)
+        passed = [n for n in names if outcomes[n].status == STATE_SIMULATED_OK]
+        if self.simulation_mode == "primary" and passed:
+            source = self.primary
+            sim_detail = outcomes[source].detail
+            for n in self._names[1:]:
+                try:
+                    adopted = self._transports[n]._adopt_peer_simulation(bundle_id, sim_detail, source)
+                except TransportBlocked as exc:
+                    adopted, code = False, exc.code
+                else:
+                    code = "SIMULATION_ADOPTED" if adopted else f"STATE_{self._transports[n].bundle_state(bundle_id)}"
+                outcomes[n] = BuilderOutcome(n, self._hosts[n], STATE_SIMULATED_OK if adopted else "BLOCKED", code, None, False, None,
+                                             {"adopted_from": source} if adopted else {})
+        elif self.simulation_mode == "primary":
+            for n in self._names[1:]:
+                outcomes[n] = BuilderOutcome(n, self._hosts[n], "SKIPPED", "PRIMARY_SIMULATION_NOT_OK", None, False, None, {})
+        ordered = tuple(outcomes[n] for n in self._names)
+        if passed:
+            with self._lock:
+                if self._states.get(bundle_id) == "BUILT":
+                    self._states[bundle_id] = STATE_SIMULATED_OK
+            return FanoutResult(STATE_SIMULATED_OK, "SIMULATION_OK", bundle_id, ordered,
+                                accepted_builders=tuple(n for n in self._names if outcomes[n].status == STATE_SIMULATED_OK),
+                                failed_builders=tuple(n for n in self._names if outcomes[n].status != STATE_SIMULATED_OK))
+        first = outcomes[names[0]]
+        status = STATE_SIMULATION_FAILED if any(outcomes[n].status == STATE_SIMULATION_FAILED for n in names) else first.status
+        if status not in (STATE_SIMULATION_FAILED, "DRY_RUN"):
+            status = "BLOCKED"
+        return FanoutResult(status, first.code, bundle_id, ordered, failed_builders=tuple(names))
+
+    def send(self, bundle_id: str, *, risk_reducing: bool = False) -> FanoutResult:
+        if risk_reducing is not True and risk_reducing is not False:
+            raise TransportBlocked("RISK_REDUCING_NOT_BOOL")
+        state = self.fanout_state(bundle_id) if isinstance(bundle_id, str) else None
+        if state is None:
+            return self._blocked("UNKNOWN_BUNDLE", None)
+        if state == STATE_CANCELLED:
+            return self._blocked("CANCELLED", bundle_id)
+        if state in _FANOUT_TERMINAL:
+            return self._blocked("DUPLICATE_FANOUT_REFUSED", bundle_id, {"state": state})
+        if not risk_reducing:
+            block = self._opening_block()
+            if block:
+                return self._blocked(block[0], bundle_id, block[1])
+        eligible = [n for n in self._names if self._transports[n].bundle_state(bundle_id) == STATE_SIMULATED_OK]
+        if not eligible:
+            return self._blocked("SIMULATION_REQUIRED", bundle_id)
+        with self._lock:                                    # claim: one dispatch per bundle_id (F4)
+            previous = self._states.get(bundle_id)
+            if previous is None:
+                return self._blocked("UNKNOWN_BUNDLE", None)
+            if previous == STATE_CANCELLED:
+                return self._blocked("CANCELLED", bundle_id)
+            if previous in _FANOUT_TERMINAL:
+                return self._blocked("DUPLICATE_FANOUT_REFUSED", bundle_id, {"state": previous})
+            self._states[bundle_id] = FANOUT_DISPATCHED
+        if not risk_reducing:
+            block = self._opening_block()                   # a halt between the gate and the claim wins
+            if block:
+                with self._lock:
+                    if self._states.get(bundle_id) == FANOUT_DISPATCHED:
+                        self._states[bundle_id] = previous
+                return self._blocked(block[0], bundle_id, block[1])
+        outcomes, order = self._race(
+            lambda n: self._transports[n].send(bundle_id, risk_reducing=risk_reducing),
+            eligible,
+            timeout_status=STATE_SEND_UNCONFIRMED,
+            timeout_code="FANOUT_SEND_TIMEOUT",
+        )
+        for n in self._names:
+            if n not in outcomes:
+                outcomes[n] = BuilderOutcome(n, self._hosts[n], "SKIPPED", "SIMULATION_REQUIRED", None, False, None,
+                                             {"state": self._transports[n].bundle_state(bundle_id)})
+        accepted = tuple(n for n in order if outcomes[n].status == STATE_SENT)
+        unconfirmed = tuple(n for n in self._names if outcomes[n].status == STATE_SEND_UNCONFIRMED)
+        failed = tuple(n for n in self._names if n not in accepted and n not in unconfirmed)
+        reached = [
+            n for n in eligible
+            if self._transports[n].bundle_state(bundle_id) in _NEVER_RESEND
+            or outcomes[n].status in _NEVER_RESEND
+            or bool(outcomes[n].detail.get("remote_submitted"))
+        ]
+        if accepted:
+            status, code = STATE_SENT, "FANOUT_ACCEPTED" if not (unconfirmed or failed) else "FANOUT_ACCEPTED_PARTIAL"
+        elif unconfirmed:
+            status, code = STATE_SEND_UNCONFIRMED, "FANOUT_UNCONFIRMED"
+        elif reached:
+            status, code = STATE_SEND_FAILED, "FANOUT_ALL_FAILED"
+        else:                                               # nobody entered SENDING: nothing left the process; release the claim
+            first = outcomes[eligible[0]]
+            status, code = "BLOCKED", first.code
+        with self._lock:
+            if self._states.get(bundle_id) == FANOUT_DISPATCHED:
+                self._states[bundle_id] = status if status != "BLOCKED" else (previous or STATE_SIMULATED_OK)
+        first_name = accepted[0] if accepted else None
+        return FanoutResult(status, code, bundle_id, tuple(outcomes[n] for n in self._names), first_name,
+                            outcomes[first_name].latency_ms if first_name else None, accepted, failed, unconfirmed)
+
+    def cancel(self, bundle_id: str, reason: str = "operator") -> FanoutResult:
+        """Cancels on EVERY builder (F5): synchronously latches local STATE_CANCELLED first, then fans out remote cancels."""
+        try:
+            why = _clean_text(reason)
+            if isinstance(bundle_id, str):
+                with self._lock:
+                    if bundle_id in self._states:           # unknown ids are still fanned out, but never tracked here
+                        self._states[bundle_id] = STATE_CANCELLED
+                for n in self._names:                       # latch EVERY builder locally before any remote cancel HTTP call
+                    self._transports[n]._latch_local_cancel(bundle_id)
+            outcomes, _order = self._race(
+                lambda n: self._transports[n].cancel(bundle_id, why),
+                self._names,
+                timeout_status="CANCELLED",
+                timeout_code="CANCELLED_LOCAL_REMOTE_PENDING",
+            )
+            ordered = tuple(outcomes[n] for n in self._names)
+            pending = tuple(o.builder for o in ordered if o.code == "CANCELLED_LOCAL_REMOTE_PENDING" or o.status != "CANCELLED")
+            code = "CANCELLED_ALL_BUILDERS" if not pending else "CANCELLED_REMOTE_PENDING"
+            return FanoutResult("CANCELLED", code, bundle_id if isinstance(bundle_id, str) else None, ordered,
+                                accepted_builders=tuple(o.builder for o in ordered if o.builder not in pending),
+                                unconfirmed_builders=pending)
+        except Exception as exc:                            # pragma: no cover - each leg is already guarded; never raise
+            return FanoutResult("CANCELLED", f"CANCEL_FANOUT_ERROR:{type(exc).__name__}", None, ())
+
+    def halt(self, reason: str = "operator") -> FanoutResult:
+        """Latches the fanout and every builder transport (F5). No precondition, never waits for an in-flight request."""
+        try:
+            self._halt_reason = _clean_text(reason)
+        except Exception:                                   # pragma: no cover
+            self._halt_reason = "halt"
+        self._halted.set()
+        outs = []
+        for n in self._names:
+            try:
+                r = self._transports[n].halt(self._halt_reason)
+                outs.append(BuilderOutcome(n, self._hosts[n], r.status, r.code, None, False, None, {}))
+            except Exception as exc:                        # pragma: no cover - transport halt never raises
+                outs.append(BuilderOutcome(n, self._hosts[n], "ERROR", type(exc).__name__, None, False, None, {}))
+        return FanoutResult("HALTED", "FANOUT_HALT_LATCHED", None, tuple(outs))
+
+
 __all__ = [
     "LIVE_ORDER_CAPABLE", "TransportBlocked", "TransportResult", "RelayEndpoint", "strict_decimal", "validate_relay_url",
     "canonical_json", "parse_reply", "rpc_payload", "https_post_pinned", "wei_to_eth", "lamports_to_sol", "mist_to_sui",
@@ -1335,4 +1888,6 @@ __all__ = [
     "JitoBundle", "SolanaJitoBundleTransport", "validate_solana_signed_tx", "b58decode", "JITO_BLOCK_ENGINE_HOSTS",
     "JITO_NON_OPTIMAL_HOSTS", "JITO_MAX_TXS_PER_BUNDLE", "JITO_MIN_TIP_LAMPORTS",
     "SuiPtb", "SuiPtbTransport", "SUI_REQUEST_TYPES",
+    "MultiBuilderRelayFanout", "FanoutResult", "BuilderOutcome", "global_halt_present", "DEFAULT_GLOBAL_HALT_PATH",
+    "ETHEREUM_BUILDER_RELAYS", "JITO_REGION_URLS", "MAX_FANOUT_BUILDERS",
 ]
