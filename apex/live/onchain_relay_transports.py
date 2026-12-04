@@ -48,11 +48,27 @@ INVARIANTS
       simulated gasFees, Jito tip, Sui gas budget (the configured sender / fee payer pays, as the floor already assumes).
   I11 BACKRUN ORDER (hard line 1, no front-run / sandwich shape). A bundle's legs are classed from the signed bytes, never from a
       caller flag: OURS (EVM: the sender recovered from the signature is `sender_address`; Solana: `fee_payer` is one of the tx's
-      required signers), FOREIGN (any other readable signer) or UNKNOWN (signer unreadable). Every FOREIGN/UNKNOWN tx must come
-      before all of ours: a non-ours tx after one of ours is BUNDLE_SANDWICH_SHAPE_REFUSED when it touches a pool / contract an
-      earlier tx of ours touches (EVM `to` + access list + 7702 delegates; Solana writable static accounts), otherwise
-      BUNDLE_FOREIGN_TX_AFTER_OURS. A bundle that carries ours AND an UNKNOWN tx is BUNDLE_SIGNER_UNRECOVERABLE (order unprovable).
-      Backruns [victim..., ours...], liquidations / OEV [oracle update..., ours...] and all-ours bundles pass unchanged.
+      required signers), FOREIGN (any other readable signer) or UNKNOWN (signer unreadable). Fail closed, in this order:
+        any UNKNOWN tx                                  -> BUNDLE_SIGNER_UNRECOVERABLE (order unprovable; also when the decoders
+                                                           rlp / eth_keys / eth_hash cannot be imported: every tx is UNKNOWN)
+        no OURS tx                                      -> BUNDLE_HAS_NO_OURS_LEG (nothing of ours to backrun with)
+        a FOREIGN tx after one of ours                  -> BUNDLE_SANDWICH_SHAPE_REFUSED when it touches a pool / contract an earlier
+                                                           tx of ours touches (EVM `to` + access list + 7702 delegates; Solana
+                                                           writable static accounts), otherwise BUNDLE_FOREIGN_TX_AFTER_OURS
+        more than MAX_UNLISTED_FOREIGN_LEGS (1) FOREIGN -> BUNDLE_TOO_MANY_FOREIGN_LEGS: the one victim of a backrun or the one oracle
+        tx whose signer is not on the allowlist            update of a liquidation / OEV bundle. A second foreign key in front is
+                                                           what a front-run from a fresh key looks like. A FOREIGN tx counts as
+                                                           listed only when EVERY signer it carries is on the owner-configured
+                                                           `foreign_signer_allowlist` (constructor; default empty; e.g. oracle
+                                                           updater keys). Listed txs must still lead.
+      Backruns [victim, ours...], liquidations / OEV [oracle update, ours...], all-ours bundles, a Jito tip paid by our fee payer and
+      a multi-signer Solana tx that we sign but do not pay for pass.
+      RESIDUAL GAPS (hard line 1; a transport check reads only the bytes of one bundle, so these stay the strategy's and the
+      reviewer's job): (a) a victim's signed intent / permit / order executed INSIDE one of our own txs (it is OURS by signer, and
+      its calldata is not decoded here); (b) a front-run sent as a separate all-ours bundle (or a public tx) for the same block,
+      with the backrun in a second bundle: each bundle alone is a legal shape; (c) a front-run signed by a key the owner put on the
+      allowlist; (d) touched sets are the addresses a tx NAMES, not the storage it reaches (a pool reached only through a router
+      with no access list is invisible), so the SANDWICH vs FOREIGN_AFTER_OURS name is advisory: both are refused.
 
 FAILURE MODES
   crash mid-send       the in-memory registry is lost. bundle_id is deterministic, so a restarted caller rebuilds the same id and
@@ -953,17 +969,22 @@ def validate_evm_raw_tx(raw: Any) -> str:
 LEG_OURS = "OURS"
 LEG_FOREIGN = "FOREIGN"
 LEG_UNKNOWN = "UNKNOWN"
+MAX_UNLISTED_FOREIGN_LEGS = 1            # I11: the single victim (backrun) or oracle update (liquidation / OEV)
+MAX_FOREIGN_SIGNER_ALLOWLIST = 32
 
 
-def check_bundle_order(legs: Sequence[Tuple[str, frozenset]]) -> Dict[str, int]:
-    """I11: legs are (role, touched pools/contracts) in bundle order. Raises TransportBlocked on a front-run or sandwich shape."""
-    roles = [role for role, _ in legs]
-    if LEG_OURS in roles and LEG_UNKNOWN in roles:
-        raise TransportBlocked("BUNDLE_SIGNER_UNRECOVERABLE",
-                               f"tx {roles.index(LEG_UNKNOWN)}: signer unreadable in a bundle that carries ours")
+def check_bundle_order(legs: Sequence[Tuple[Any, ...]], *, foreign_allowlist: frozenset = frozenset()) -> Dict[str, int]:
+    """I11: legs are (role, touched pools/contracts[, signers]) in bundle order. Raises TransportBlocked unless the bundle is a
+    backrun: no UNKNOWN leg, at least one OURS leg, every FOREIGN leg before all of ours, and at most one FOREIGN leg whose signers
+    are not all on `foreign_allowlist`."""
+    roles = [leg[0] for leg in legs]
+    if LEG_UNKNOWN in roles:
+        raise TransportBlocked("BUNDLE_SIGNER_UNRECOVERABLE", f"tx {roles.index(LEG_UNKNOWN)}: signer unreadable (fail closed)")
+    if LEG_OURS not in roles:
+        raise TransportBlocked("BUNDLE_HAS_NO_OURS_LEG", "no tx is signed by the configured sender / fee payer")
     seen_ours: set = set()
     any_ours = False
-    for j, (role, touched) in enumerate(legs):
+    for j, (role, touched, *_) in enumerate(legs):
         if role == LEG_OURS:
             any_ours = True
             seen_ours |= touched
@@ -973,7 +994,35 @@ def check_bundle_order(legs: Sequence[Tuple[str, frozenset]]) -> Dict[str, int]:
                                        f"tx {j} (not ours) follows ours on a shared pool/contract")
             raise TransportBlocked("BUNDLE_FOREIGN_TX_AFTER_OURS",
                                    f"tx {j} (not ours) follows ours; foreign txs must lead (backrun only)")
+    unlisted = [j for j, leg in enumerate(legs)
+                if leg[0] == LEG_FOREIGN and not (len(leg) > 2 and leg[2] and frozenset(leg[2]) <= foreign_allowlist)]
+    if len(unlisted) > MAX_UNLISTED_FOREIGN_LEGS:
+        raise TransportBlocked("BUNDLE_TOO_MANY_FOREIGN_LEGS",
+                               f"tx {unlisted[MAX_UNLISTED_FOREIGN_LEGS]}: {len(unlisted)} foreign txs from unlisted signers; "
+                               f"at most {MAX_UNLISTED_FOREIGN_LEGS} (the victim or the oracle update)")
     return {role: roles.count(role) for role in (LEG_OURS, LEG_FOREIGN, LEG_UNKNOWN)}
+
+
+def _signer_allowlist(values: Any, decode: Callable[[Any], Any]) -> frozenset:
+    if values is None:
+        return frozenset()
+    if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple, set, frozenset)) \
+            or len(values) > MAX_FOREIGN_SIGNER_ALLOWLIST:
+        raise TransportBlocked("FOREIGN_SIGNER_ALLOWLIST_INVALID", f"a sequence of at most {MAX_FOREIGN_SIGNER_ALLOWLIST} keys")
+    return frozenset(decode(v) for v in values)
+
+
+def _evm_signer(value: Any) -> str:
+    if not isinstance(value, str) or not _EVM_ADDR_RE.fullmatch(value):
+        raise TransportBlocked("FOREIGN_SIGNER_ALLOWLIST_INVALID", "EVM entries are 0x + 40 hex addresses")
+    return value.lower()
+
+
+def _solana_signer(value: Any) -> bytes:
+    key = b58decode(value, 64) if isinstance(value, str) else b""
+    if len(key) != 32:
+        raise TransportBlocked("FOREIGN_SIGNER_ALLOWLIST_INVALID", "Solana entries are base58 32-byte public keys")
+    return key
 
 
 # typed tx -> (field count, index of `to`, index of accessList); yParity, r, s are always the last three fields
@@ -1054,7 +1103,7 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
                  auth_signer: Optional[Callable[[bytes], str]] = None, broadcast_mode: str = "private_relay",
                  cancel_style: str = "eth_cancelBundle", env: Optional[Mapping[str, str]] = None, allow_network: bool = False,
                  poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
-                 test_allow_private_hosts: bool = False) -> None:
+                 test_allow_private_hosts: bool = False, foreign_signer_allowlist: Optional[Sequence[str]] = None) -> None:
         if broadcast_mode != "private_relay":
             raise TransportBlocked("PUBLIC_MEMPOOL_FORBIDDEN", f"broadcast_mode={_clean_text(broadcast_mode)}")
         super().__init__(env=env, allow_network=allow_network, poster=poster, timeout_s=timeout_s,
@@ -1075,6 +1124,7 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
         self.balance_rpc = validate_relay_url(balance_rpc_url, _hosts(balance_rpc_allowed_hosts, "balance_rpc_allowed_hosts"),
                                               allow_private_for_tests=self._test_private)
         self.sender_address = sender_address.lower()
+        self.foreign_signer_allowlist = _signer_allowlist(foreign_signer_allowlist, _evm_signer)     # I11, owner-configured
         self.min_gas_balance_wei = strict_decimal(min_gas_balance_wei, "min_gas_balance_wei", integral=True,
                                                   min_value=Decimal(0))
         self._auth_signer = auth_signer
@@ -1104,9 +1154,10 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
         legs = []
         for t in txs:
             sender, touched = evm_tx_sender_and_touched(t)
-            legs.append((LEG_UNKNOWN if sender is None else LEG_OURS if sender == self.sender_address else LEG_FOREIGN, touched))
-        check_bundle_order(legs)                         # I11
-        block =_strict_int(target_block, "target_block", 1, 2 ** 63 - 1)
+            role = LEG_UNKNOWN if sender is None else LEG_OURS if sender == self.sender_address else LEG_FOREIGN
+            legs.append((role, touched, frozenset() if sender is None else frozenset({sender})))
+        check_bundle_order(legs, foreign_allowlist=self.foreign_signer_allowlist)                # I11
+        block = _strict_int(target_block, "target_block", 1, 2 ** 63 - 1)
         lo = _strict_int(min_timestamp, "min_timestamp", 0, 2 ** 40)
         hi = _strict_int(max_timestamp, "max_timestamp", 1, 2 ** 40)
         if hi < lo or hi - lo > EVM_MAX_WINDOW_S:
@@ -1320,7 +1371,7 @@ class SolanaJitoBundleTransport(_RelayTransportBase):
                  min_balance_lamports: Any, simulation_allowed_hosts: Optional[Sequence[str]] = None,
                  allow_non_optimal_region: bool = False, env: Optional[Mapping[str, str]] = None, allow_network: bool = False,
                  poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
-                 test_allow_private_hosts: bool = False) -> None:
+                 test_allow_private_hosts: bool = False, foreign_signer_allowlist: Optional[Sequence[str]] = None) -> None:
         super().__init__(env=env, allow_network=allow_network, poster=poster, timeout_s=timeout_s,
                          test_allow_private_hosts=test_allow_private_hosts)
         if not isinstance(allow_non_optimal_region, bool):
@@ -1342,6 +1393,7 @@ class SolanaJitoBundleTransport(_RelayTransportBase):
             raise TransportBlocked("SOLANA_PUBKEY_INVALID", "fee_payer must be a base58 32-byte public key")
         self.fee_payer = fee_payer
         self._fee_payer_key = b58decode(fee_payer, 64)
+        self.foreign_signer_allowlist = _signer_allowlist(foreign_signer_allowlist, _solana_signer)  # I11, owner-configured
         self.max_tip_lamports = strict_decimal(max_tip_lamports, "max_tip_lamports", integral=True,
                                                min_value=Decimal(JITO_MIN_TIP_LAMPORTS))
         self.min_balance_lamports = strict_decimal(min_balance_lamports, "min_balance_lamports", integral=True,
@@ -1370,9 +1422,9 @@ class SolanaJitoBundleTransport(_RelayTransportBase):
         for data in raw:
             parsed = solana_tx_signers_and_writable(data)
             role = LEG_UNKNOWN if parsed is None else LEG_OURS if self._fee_payer_key in parsed[0] else LEG_FOREIGN
-            legs.append((role, frozenset() if parsed is None else parsed[1]))
-        check_bundle_order(legs)                         # I11
-        tip =strict_decimal(tip_lamports, "tip_lamports", integral=True, min_value=Decimal(JITO_MIN_TIP_LAMPORTS))
+            legs.append((role, frozenset(), frozenset()) if parsed is None else (role, parsed[1], parsed[0]))
+        check_bundle_order(legs, foreign_allowlist=self.foreign_signer_allowlist)                # I11
+        tip = strict_decimal(tip_lamports, "tip_lamports", integral=True, min_value=Decimal(JITO_MIN_TIP_LAMPORTS))
         if tip > self.max_tip_lamports:
             raise TransportBlocked("JITO_TIP_ABOVE_CAP", f"{tip} > max_tip_lamports {self.max_tip_lamports}")
         b64 = tuple(base64.b64encode(d).decode("ascii") for d in raw)
@@ -1716,6 +1768,8 @@ class MultiBuilderRelayFanout:
         elif family is SolanaJitoBundleTransport:
             if len({t.fee_payer for t in transports}) != 1:
                 raise TransportBlocked("FANOUT_MIXED_SENDERS", "every Jito builder must share one fee_payer")
+        if len({getattr(t, "foreign_signer_allowlist", frozenset()) for t in transports}) != 1:
+            raise TransportBlocked("FANOUT_MIXED_SENDERS", "every builder must share one foreign_signer_allowlist (I11)")
         elif family is SuiPtbTransport:
             if len({t.sender.lower() for t in transports}) != 1:
                 raise TransportBlocked("FANOUT_MIXED_SENDERS", "every Sui builder must share one sender")
@@ -1777,7 +1831,8 @@ class MultiBuilderRelayFanout:
                               allow_network: bool = False, poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
                               test_allow_private_hosts: bool = False, simulation_mode: str = "primary",
                               max_workers: Optional[int] = None, global_halt_path: Optional[str] = None,
-                              fanout_timeout_s: Optional[Any] = None) -> "MultiBuilderRelayFanout":
+                              fanout_timeout_s: Optional[Any] = None,
+                              foreign_signer_allowlist: Optional[Sequence[str]] = None) -> "MultiBuilderRelayFanout":
         """Flashbots + Titan + beaverbuild + BuilderNet (or a subset / owner-allowlisted custom HTTPS relays) on Ethereum mainnet."""
         chosen = dict(ETHEREUM_BUILDER_RELAYS if builders is None else builders)
         allowed = ETHEREUM_BUILDER_HOSTS | _hosts(extra_allowed_hosts, "extra_allowed_hosts")
@@ -1791,7 +1846,8 @@ class MultiBuilderRelayFanout:
                 balance_rpc_allowed_hosts=balance_rpc_allowed_hosts, sender_address=sender_address,
                 min_gas_balance_wei=min_gas_balance_wei, auth_signer=auth_signer,
                 cancel_style=BUILDER_CANCEL_STYLES.get(name, "eth_cancelBundle"), env=env, allow_network=allow_network,
-                poster=poster, timeout_s=timeout_s, test_allow_private_hosts=test_allow_private_hosts)))
+                poster=poster, timeout_s=timeout_s, test_allow_private_hosts=test_allow_private_hosts,
+                foreign_signer_allowlist=foreign_signer_allowlist)))
         return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path,
                    fanout_timeout_s=fanout_timeout_s)
 
@@ -1802,7 +1858,8 @@ class MultiBuilderRelayFanout:
                          allow_network: bool = False, poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
                          test_allow_private_hosts: bool = False, simulation_mode: str = "primary",
                          max_workers: Optional[int] = None, global_halt_path: Optional[str] = None,
-                              fanout_timeout_s: Optional[Any] = None) -> "MultiBuilderRelayFanout":
+                         fanout_timeout_s: Optional[Any] = None,
+                         foreign_signer_allowlist: Optional[Sequence[str]] = None) -> "MultiBuilderRelayFanout":
         """Jito block engines in several regions (Frankfurt + Amsterdam + NY by default). Tokyo keeps the transport's refusal unless
         allow_non_optimal_region=True, and then carries its warning."""
         if isinstance(regions, str) or not isinstance(regions, (list, tuple)):
@@ -1815,7 +1872,8 @@ class MultiBuilderRelayFanout:
                 block_engine_url=JITO_REGION_URLS[region], simulation_rpc_url=simulation_rpc_url,
                 simulation_allowed_hosts=simulation_allowed_hosts, fee_payer=fee_payer, max_tip_lamports=max_tip_lamports,
                 min_balance_lamports=min_balance_lamports, allow_non_optimal_region=allow_non_optimal_region, env=env,
-                allow_network=allow_network, poster=poster, timeout_s=timeout_s, test_allow_private_hosts=test_allow_private_hosts)))
+                allow_network=allow_network, poster=poster, timeout_s=timeout_s, test_allow_private_hosts=test_allow_private_hosts,
+                foreign_signer_allowlist=foreign_signer_allowlist)))
         return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path,
                    fanout_timeout_s=fanout_timeout_s)
 

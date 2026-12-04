@@ -16,6 +16,8 @@ from decimal import Decimal as D
 from pathlib import Path
 
 import pytest
+from eth_account import Account
+from eth_utils import to_checksum_address
 
 from apex.live import defi_yield_clmm_exec as defi
 from apex.live import deribit_options_exec as drb
@@ -715,7 +717,8 @@ def test_stage6_strict_mainnet_only_and_rail_wiring(tmp_path):
 # ===================================================================================================== Stage 7 fixtures
 FLASHBOTS = "https://relay.flashbots.net"
 RPC_HOST = "rpc.evm-provider.example"
-SENDER = "0x" + "12" * 20
+SENDER_KEY = "0x" + "12" * 32                                        # test-only key: I11 recovers the signer
+SENDER = Account.from_key(SENDER_KEY).address.lower()
 FB_SIG = "0x" + "34" * 20 + ":0x" + "56" * 65
 POOL = "0x" + "a1" * 20
 NPM = "0x" + "b2" * 20
@@ -763,8 +766,10 @@ class Signer:
 
     def __call__(self, tx):
         self.signed.append(tx)
-        body = f"{tx.chain_id}|{tx.to}|{tx.data}|{tx.nonce}".encode()
-        raw = "0x02" + (hashlib.sha256(body).hexdigest() * 3)
+        raw = "0x" + Account.sign_transaction({
+            "type": 2, "chainId": tx.chain_id, "to": to_checksum_address(tx.to), "data": tx.data, "value": tx.value_wei,
+            "nonce": tx.nonce, "gas": tx.gas_limit, "maxFeePerGas": tx.max_fee_per_gas_wei,
+            "maxPriorityFeePerGas": tx.max_priority_fee_per_gas_wei}, SENDER_KEY).raw_transaction.hex().removeprefix("0x")
         return {"raw_tx": raw, "tx_hash": "0x" + hashlib.sha256(raw.encode()).hexdigest()}
 
 

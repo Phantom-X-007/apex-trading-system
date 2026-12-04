@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
+from eth_account import Account
 
 from apex.live import cex_signed_transports as C
 from apex.live import deribit_mt5_pred_transports as T
@@ -45,6 +46,14 @@ def CLOCK():
 
 
 ADDR = "0x" + "12" * 20
+RELAY_KEY = "0x" + "12" * 32                                         # test-only key: I11 recovers the relay bundle signer
+RELAY_ADDR = Account.from_key(RELAY_KEY).address.lower()
+
+
+def signed_evm_tx(nonce: int) -> str:
+    tx = {"type": 2, "chainId": 1, "nonce": nonce, "gas": 200_000, "to": "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa", "value": 0,
+          "data": b"", "maxFeePerGas": 30 * 10 ** 9, "maxPriorityFeePerGas": 10 ** 9}
+    return "0x" + Account.sign_transaction(tx, RELAY_KEY).raw_transaction.hex().removeprefix("0x")
 CEX_KEY = "w53-dry-run-key-0001"
 CEX_SECRET = "w53-dry-run-secret-not-a-credential"
 DRB_ID = "drb-client-id-" + "w53-test"
@@ -313,7 +322,8 @@ FEE_PAYER = b58encode(bytes(range(1, 33)))
 
 def sol_b64(tag):
     sig = bytes((tag + i) % 255 + 1 for i in range(64))
-    return base64.b64encode(b"\x01" + sig + b"\x01\x00\x01" + bytes([tag]) * 40).decode()
+    # keys [fee payer, program]: I11 reads the fee payer as a required signer
+    return base64.b64encode(b"\x01" + sig + b"\x01\x00\x01\x02" + bytes(range(1, 33)) + bytes([tag]) * 72).decode()
 
 
 def _tag(o):
@@ -323,7 +333,7 @@ def _tag(o):
 def evm_builder(t):
     def build(o):
         n = _tag(o)
-        return t.build_bundle(["0x02" + f"{n:06x}" + "ab" * 97], target_block=100 + n % 1000, min_timestamp=0, max_timestamp=60).bundle_id
+        return t.build_bundle([signed_evm_tx(n)], target_block=100 + n % 1000, min_timestamp=0, max_timestamp=60).bundle_id
     return build
 
 
@@ -352,7 +362,7 @@ def wire(tmp_path, env, *, mode=W.MODE_LIVE_MAINNET_CANARY, unwind=True, policy=
     fx.ks = KalshiVenue(ks_fail)
     fx.ks_t = T.KalshiRestTransport(key_id=KALSHI_KEY, signer=ks_signer, http=fx.ks, allow_network=True, env=env, clock_ms=lambda: NOW_MS)
     fx.evm = FakeRelay(EVM_OK)
-    fx.evm_t = R.EvmPrivateRelayTransport(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=EVM_RPC, sender_address=ADDR,
+    fx.evm_t = R.EvmPrivateRelayTransport(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=EVM_RPC, sender_address=RELAY_ADDR,
                                           min_gas_balance_wei=10 ** 17, balance_rpc_allowed_hosts=[EVM_RPC_HOST],
                                           auth_signer=lambda body: FB_SIG, env=env, allow_network=True, poster=fx.evm)
     fx.jito = FakeRelay(JITO_OK)
@@ -733,14 +743,14 @@ def test_non_mainnet_transports_are_refused_for_every_venue(tmp_path):
                     (PRED, T.KalshiRestTransport(base_url=T.KALSHI_DEMO_URL, strict_mainnet_only=False))):
         with pytest.raises(P.TestnetRejectedError):                     # the wiring refuses what the owner let through
             runtime(rail, t)
-    evm = R.EvmPrivateRelayTransport(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=EVM_RPC, sender_address=ADDR,
+    evm = R.EvmPrivateRelayTransport(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=EVM_RPC, sender_address=RELAY_ADDR,
                                      min_gas_balance_wei=1, balance_rpc_allowed_hosts=[EVM_RPC_HOST], auth_signer=lambda b: FB_SIG)
     evm.chain_id = 11155111                                               # a Sepolia chain id smuggled in
     with pytest.raises(P.TestnetRejectedError) as e:
         runtime(DEFI, evm)
     assert e.value.code == "TESTNET_CHAIN_ID_REFUSED"
     sepolia_rpc = R.EvmPrivateRelayTransport(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url="https://rpc.sepolia.example/v1",
-                                             sender_address=ADDR, min_gas_balance_wei=1, balance_rpc_allowed_hosts=["rpc.sepolia.example"],
+                                             sender_address=RELAY_ADDR, min_gas_balance_wei=1, balance_rpc_allowed_hosts=["rpc.sepolia.example"],
                                              auth_signer=lambda b: FB_SIG)
     devnet_sim = R.SolanaJitoBundleTransport(block_engine_url=JITO_FRA, simulation_rpc_url="https://jito.devnet.provider.example/",
                                              simulation_allowed_hosts=["jito.devnet.provider.example"], fee_payer=FEE_PAYER,
@@ -749,7 +759,7 @@ def test_non_mainnet_transports_are_refused_for_every_venue(tmp_path):
         with pytest.raises(P.TestnetRejectedError):
             runtime(rail, t)
     unlisted = R.EvmPrivateRelayTransport(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url="https://rpc.other-provider.example/",
-                                          sender_address=ADDR, min_gas_balance_wei=1, balance_rpc_allowed_hosts=["rpc.other-provider.example"],
+                                          sender_address=RELAY_ADDR, min_gas_balance_wei=1, balance_rpc_allowed_hosts=["rpc.other-provider.example"],
                                           auth_signer=lambda b: FB_SIG)
     with pytest.raises(P.MainnetUrlRefused) as e:
         runtime(DEFI, unlisted)
@@ -1279,7 +1289,7 @@ class _Rail:
 
 
 def _evm(env=None, poster=None, allow_network=False, **kw):
-    params = dict(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=EVM_RPC, sender_address=ADDR, min_gas_balance_wei=10 ** 17,
+    params = dict(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=EVM_RPC, sender_address=RELAY_ADDR, min_gas_balance_wei=10 ** 17,
                   balance_rpc_allowed_hosts=[EVM_RPC_HOST], auth_signer=lambda body: FB_SIG, env={} if env is None else env,
                   allow_network=allow_network, poster=poster)
     params.update(kw)
@@ -1355,15 +1365,15 @@ def test_review_p0_2_relay_risk_reduction_needs_only_allow_network():
     relay = FakeRelay(EVM_OK)
     t = _evm(env={}, poster=relay, allow_network=True)                    # disarmed
     t.halt("drill")
-    opening = t.build_bundle(["0x02" + "ab" * 100], target_block=100, min_timestamp=0, max_timestamp=60)
+    opening = t.build_bundle([signed_evm_tx(1)], target_block=100, min_timestamp=0, max_timestamp=60)
     assert t.simulate(opening.bundle_id).code == "HALTED" and relay.calls == []
-    unwind = t.build_bundle(["0x02" + "cd" * 100], target_block=101, min_timestamp=0, max_timestamp=60)
+    unwind = t.build_bundle([signed_evm_tx(2)], target_block=101, min_timestamp=0, max_timestamp=60)
     assert t.simulate(unwind.bundle_id, risk_reducing=True).status == "SIMULATED_OK"
     assert t.send(unwind.bundle_id, risk_reducing=True).status == "SENT"
     assert t.cancel(unwind.bundle_id, "drill").code == "CANCELLED_LOCAL_AND_REMOTE"      # remote cancel without arming
     assert relay.methods() == ["eth_callBundle", "eth_getBalance", "eth_sendBundle", "eth_cancelBundle"]
     offline = _evm(env={}, poster=FakeRelay(EVM_OK), allow_network=False)
-    b = offline.build_bundle(["0x02" + "ef" * 100], target_block=102, min_timestamp=0, max_timestamp=60)
+    b = offline.build_bundle([signed_evm_tx(3)], target_block=102, min_timestamp=0, max_timestamp=60)
     assert offline.simulate(b.bundle_id, risk_reducing=True).code == "NETWORK_NOT_ALLOWED"
     with pytest.raises(R.TransportBlocked):
         t.simulate(unwind.bundle_id, risk_reducing="yes")

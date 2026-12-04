@@ -18,6 +18,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from eth_account import Account
 
 from apex.live import onchain_relay_transports as T
 
@@ -27,8 +28,17 @@ NODE = shutil.which("node")
 
 EVM_RPC_HOST = "rpc.evm-provider.example"
 EVM_RPC = f"https://{EVM_RPC_HOST}/v1"
-SENDER = "0x" + "12" * 20
-TX_1559 = "0x02" + "ab" * 100
+SENDER_KEY = "0x" + "12" * 32                                        # test-only key: I11 classes legs by the recovered signer
+SENDER = Account.from_key(SENDER_KEY).address.lower()
+
+
+def signed_evm_tx(nonce: int = 0, *, legacy: bool = False, key: str = SENDER_KEY) -> str:
+    tx = {"nonce": nonce, "gas": 200_000, "to": "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa", "value": 0, "data": b"", "chainId": 1}
+    tx.update(gasPrice=20 * 10 ** 9) if legacy else tx.update(type=2, maxFeePerGas=30 * 10 ** 9, maxPriorityFeePerGas=10 ** 9)
+    return "0x" + Account.sign_transaction(tx, key).raw_transaction.hex().removeprefix("0x")
+
+
+TX_1559 = signed_evm_tx(0)
 FB_SIG = "0x" + "34" * 20 + ":0x" + "56" * 65
 GAS_FEES_WEI = "1000000000000000"
 BUILDERS = ("flashbots", "titan", "beaverbuild", "buildernet")
@@ -57,7 +67,7 @@ FEE_PAYER = b58encode(bytes(range(1, 33)))
 
 def sol_b64(tag: int = 1) -> str:
     sig = bytes((tag + i) % 255 + 1 for i in range(64))
-    return base64.b64encode(b"\x01" + sig + b"\x01\x00\x01" + bytes([tag]) * 40).decode()
+    return base64.b64encode(b"\x01" + sig + b"\x01\x00\x01\x02" + bytes(range(1, 33)) + bytes([tag]) * 72).decode()
 
 
 class HostRelay:

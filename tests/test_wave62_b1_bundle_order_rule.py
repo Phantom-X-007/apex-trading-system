@@ -7,6 +7,7 @@ All network I/O is absent: build_bundle is pure.
 from __future__ import annotations
 
 import base64
+import sys
 
 import pytest
 from eth_account import Account
@@ -153,7 +154,80 @@ def test_fanout_applies_the_rule_on_every_leg():
 def test_check_bundle_order_counts():
     legs = [(T.LEG_FOREIGN, frozenset({"p"})), (T.LEG_OURS, frozenset({"p"})), (T.LEG_OURS, frozenset())]
     assert T.check_bundle_order(legs) == {"OURS": 2, "FOREIGN": 1, "UNKNOWN": 0}
-    assert T.check_bundle_order([(T.LEG_UNKNOWN, frozenset())] * 2)["UNKNOWN"] == 2
+    with pytest.raises(T.TransportBlocked) as e:                 # an all-UNKNOWN bundle is refused, never counted
+        T.check_bundle_order([(T.LEG_UNKNOWN, frozenset())] * 2)
+    assert code(e) == "BUNDLE_SIGNER_UNRECOVERABLE"
+
+
+# ------------------------------------------------------------------- review fixes: third key, no-ours, fail-closed UNKNOWN
+THIRD_KEY = "0x" + "33" * 32
+ORACLE_KEY = "0x" + "44" * 32
+ORACLE_ADDR = Account.from_key(ORACLE_KEY).address.lower()
+
+
+def test_front_run_from_a_fresh_key_before_the_victim_is_refused():
+    front = evm_tx(THIRD_KEY, 0, POOL)                            # our front-run, signed by a key that is not sender_address
+    victim = evm_tx(VICTIM_KEY, 0, POOL)
+    back = evm_tx(OUR_KEY, 0, POOL)
+    with pytest.raises(T.TransportBlocked) as e:
+        build(evm(), [front, victim, back])
+    assert code(e) == "BUNDLE_TOO_MANY_FOREIGN_LEGS"
+
+
+def test_bundle_with_no_ours_leg_is_refused():
+    for txs in ([evm_tx(VICTIM_KEY, 0, POOL)], [evm_tx(VICTIM_KEY, 0, POOL), evm_tx(THIRD_KEY, 0, POOL)]):
+        with pytest.raises(T.TransportBlocked) as e:
+            build(evm(), txs)
+        assert code(e) == "BUNDLE_HAS_NO_OURS_LEG"
+
+
+def test_all_unknown_bundle_is_refused():
+    with pytest.raises(T.TransportBlocked) as e:
+        build(evm(), ["0x02" + "ab" * 100, "0x02" + "cd" * 100])
+    assert code(e) == "BUNDLE_SIGNER_UNRECOVERABLE"
+
+
+def test_missing_decoder_fails_closed_on_a_sandwich(monkeypatch):
+    sandwich = [evm_tx(OUR_KEY, 0, POOL), evm_tx(VICTIM_KEY, 0, POOL), evm_tx(OUR_KEY, 1, POOL)]
+    monkeypatch.setitem(sys.modules, "rlp", None)                 # `import rlp` raises: every leg is UNKNOWN
+    assert T.evm_tx_sender_and_touched(sandwich[0]) == (None, frozenset())
+    with pytest.raises(T.TransportBlocked) as e:
+        build(evm(), sandwich)
+    assert code(e) == "BUNDLE_SIGNER_UNRECOVERABLE"
+
+
+def test_allowlisted_oracle_updater_may_lead_a_liquidation_with_the_victim():
+    oracle = evm_tx(ORACLE_KEY, 0, OTHER_POOL)
+    victim = evm_tx(VICTIM_KEY, 0, OTHER_POOL)
+    ours = evm_tx(OUR_KEY, 0, OTHER_POOL)
+    with pytest.raises(T.TransportBlocked) as e:
+        build(evm(), [oracle, victim, ours])
+    assert code(e) == "BUNDLE_TOO_MANY_FOREIGN_LEGS"
+    build(evm(foreign_signer_allowlist=[ORACLE_ADDR.upper().replace("0X", "0x")]), [oracle, victim, ours])
+    with pytest.raises(T.TransportBlocked) as e:                  # a listed signer must still lead
+        build(evm(foreign_signer_allowlist=[ORACLE_ADDR]), [victim, ours, oracle])
+    assert code(e) == "BUNDLE_SANDWICH_SHAPE_REFUSED"
+
+
+@pytest.mark.parametrize("bad", ["0x12", [123], ["0x" + "zz" * 20], ["0x" + "aa" * 20] * 33])
+def test_foreign_signer_allowlist_is_validated(bad):
+    with pytest.raises(T.TransportBlocked) as e:
+        evm(foreign_signer_allowlist=bad)
+    assert code(e) == "FOREIGN_SIGNER_ALLOWLIST_INVALID"
+
+
+def test_fanout_refuses_mixed_allowlists_and_passes_one_through():
+    kw = dict(balance_rpc_url=EVM_RPC, balance_rpc_allowed_hosts=[EVM_RPC_HOST], sender_address=OUR_ADDR, min_gas_balance_wei=0,
+              auth_signer=lambda body: FB_SIG, env={}, allow_network=False)
+    fan = T.MultiBuilderRelayFanout.for_ethereum_builders(foreign_signer_allowlist=[ORACLE_ADDR], **kw)
+    fan.build_bundle([evm_tx(ORACLE_KEY, 0, POOL), evm_tx(VICTIM_KEY, 0, POOL), evm_tx(OUR_KEY, 0, POOL)], target_block=5,
+                     min_timestamp=0, max_timestamp=60)
+    a = evm(relay_url=FLASHBOTS)
+    b = evm(relay_url="https://rpc.titanbuilder.xyz", relay_allowed_hosts=["rpc.titanbuilder.xyz"],
+            foreign_signer_allowlist=[ORACLE_ADDR])
+    with pytest.raises(T.TransportBlocked) as e:
+        T.MultiBuilderRelayFanout([("flashbots", a), ("titan", b)])
+    assert code(e) == "FANOUT_MIXED_SENDERS"
 
 
 # ------------------------------------------------------------------------------------------------------------------ Solana
@@ -197,4 +271,51 @@ def test_jito_unreadable_next_to_ours_refused():
     junk = base64.b64encode(b"\x01" + b"\x05" * 64 + b"\x01\x00\x01\x09" + b"\x00" * 40).decode()
     with pytest.raises(T.TransportBlocked) as e:
         t.build_bundle([junk, sol_tx(FEE_PAYER_KEY, [POOL_SOL], 2)], tip_lamports=10_000)
+    assert code(e) == "BUNDLE_SIGNER_UNRECOVERABLE"
+
+
+THIRD_SOL = bytes(range(201, 233))
+TIP_ACCOUNT = b"\x66" * 32
+
+
+def sol_multi(signers, writable, tag):
+    """Several required signers (signers[0] pays); then writable unsigned keys, then PROGRAM (readonly unsigned)."""
+    keys = list(signers) + list(writable) + [PROGRAM]
+    n = len(signers)
+    sigs = b"".join(bytes((tag + k + i) % 255 + 1 for i in range(64)) for k in range(n))
+    msg = bytes([n, 0, 1, len(keys)]) + b"".join(keys) + bytes([tag]) * 33
+    return base64.b64encode(bytes([n]) + sigs + msg).decode()
+
+
+def test_jito_backrun_with_tip_by_our_fee_payer_and_cosigned_tx_passes():
+    t = jito(fee_payer=b58encode(FEE_PAYER_KEY))
+    victim = sol_tx(VICTIM_SOL, [POOL_SOL], 1)
+    cosigned = sol_multi([THIRD_SOL, FEE_PAYER_KEY], [POOL_SOL], 2)   # we sign, someone else pays: still OURS
+    tip = sol_tx(FEE_PAYER_KEY, [TIP_ACCOUNT], 3)
+    t.build_bundle([victim, cosigned, tip], tip_lamports=10_000)
+    t.build_bundle([sol_tx(FEE_PAYER_KEY, [POOL_SOL], 4), tip], tip_lamports=10_000)
+
+
+def test_jito_front_run_from_a_fresh_key_and_no_ours_refused():
+    t = jito(fee_payer=b58encode(FEE_PAYER_KEY))
+    front, victim = sol_tx(THIRD_SOL, [POOL_SOL], 5), sol_tx(VICTIM_SOL, [POOL_SOL], 6)
+    with pytest.raises(T.TransportBlocked) as e:
+        t.build_bundle([front, victim, sol_tx(FEE_PAYER_KEY, [POOL_SOL], 7)], tip_lamports=10_000)
+    assert code(e) == "BUNDLE_TOO_MANY_FOREIGN_LEGS"
+    with pytest.raises(T.TransportBlocked) as e:
+        t.build_bundle([victim], tip_lamports=10_000)
+    assert code(e) == "BUNDLE_HAS_NO_OURS_LEG"
+    listed = jito(fee_payer=b58encode(FEE_PAYER_KEY), foreign_signer_allowlist=[b58encode(THIRD_SOL)])
+    listed.build_bundle([front, victim, sol_tx(FEE_PAYER_KEY, [POOL_SOL], 7)], tip_lamports=10_000)
+    with pytest.raises(T.TransportBlocked) as e:                  # a tx is listed only when EVERY signer is listed
+        listed.build_bundle([sol_multi([THIRD_SOL, VICTIM_SOL], [POOL_SOL], 8), sol_tx(b"\x55" * 32, [POOL_SOL], 9),
+                             sol_tx(FEE_PAYER_KEY, [POOL_SOL], 10)], tip_lamports=10_000)
+    assert code(e) == "BUNDLE_TOO_MANY_FOREIGN_LEGS"
+
+
+def test_jito_all_unknown_refused():
+    t = jito(fee_payer=b58encode(FEE_PAYER_KEY))
+    junk = base64.b64encode(b"\x01" + b"\x05" * 64 + b"\x01\x00\x01\x09" + b"\x00" * 40).decode()
+    with pytest.raises(T.TransportBlocked) as e:
+        t.build_bundle([junk], tip_lamports=10_000)
     assert code(e) == "BUNDLE_SIGNER_UNRECOVERABLE"
