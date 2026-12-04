@@ -453,8 +453,8 @@ def test_dashboard_has_no_missing_token_and_all_pillars_scored(cert_payload: Dic
                 else:
                     assert p["status"] == "PASS"
     grades = {st["strategy_id"]: (st["grade"], st["verdict"]) for st in cert_payload["stacks"]}
-    assert grades["apex_prime_v3"] == ("A+", "CERTIFIED_INSTITUTIONAL")
-    assert grades["hl_core"] == ("C+", "CONDITIONAL")
+    # W62 F7: the five preview stacks run on simulated returns: no grade and no certified verdict is ever printed.
+    assert grades and all(g == ("PREVIEW", "PREVIEW_SYNTHETIC") for g in grades.values()), grades
 
 
 def test_incomplete_crisis_coverage_still_caps_and_is_named_honestly(cert_payload: Dict[str, Any]) -> None:

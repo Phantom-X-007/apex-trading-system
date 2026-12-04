@@ -495,7 +495,15 @@ class TestFailClosedCertificationGating:
         assert any("no-mid-fills" in r for r in rep.conditional_cap_reasons)
 
     def test_healthy_institutional_strategy_certifies_cleanly(self) -> None:
-        inp = _make_healthy_input()
+        # W62 F7: a clean certificate needs a COMPUTED PBO (CSCV over the candidate set the strategy was selected
+        # from) and a positive forward paper-run Sharpe; a caller-attested PBO alone now only caps the verdict.
+        base = _make_healthy_input()
+        assert certify_strategy_or_stack(base).verdict == "CONDITIONAL"
+        cands = {"selected": base.returns}
+        for k in range(5):
+            weak = _healthy_returns(n=1460, ann_return=0.05, ann_vol=0.10, seed=f"healthy_cand_{k}")
+            cands[f"variant_{k}"] = tuple(r * 0.5 - 0.0003 for r in weak)
+        inp = _make_healthy_input(candidate_returns=cands, forward_sharpe=1.2)
         rep = certify_strategy_or_stack(inp)
         assert isinstance(rep, CertificationReport)
         assert len(rep.pillar_scores) == 10
@@ -506,6 +514,7 @@ class TestFailClosedCertificationGating:
         assert rep.composite_score >= 85.0
         assert not rep.hard_fail_reasons
         assert not rep.conditional_cap_reasons
+        assert rep.pbo_source == "COMPUTED_CSCV" and rep.purged_cv_source == "COMPUTED_PURGED_WALK_FORWARD"
 
 
 # --------------------------------------------------------------------------- 6. SHA-256 Determinism, Tamper Detection & Strict RFC-8259 JSON
