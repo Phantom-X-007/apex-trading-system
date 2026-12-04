@@ -3,6 +3,37 @@
 Checks structural zero-trust invariants across tracked source files without ever
 touching live state, key material, environment files, or external networks.
 
+What "7/7 PASS" covers, and nothing more (W63 E3: the scope is stated here so the
+figure is not read as wider than it is):
+
+1. hardcoded_secrets - every text source under SOURCE_DIRS (apex/, scripts/, deploy/,
+   mev_bot/, contracts/ and the Stage 1 bot folders), minus EXCLUDED_* paths (tests/,
+   state/, data/, keys, .env files): regex rules for key material.
+2. static_v2_external_urls - apex/app/static/v2/ web assets only: no host outside
+   ALLOWED_V2_HOSTS.
+3. static_v2_xss - every .html/.htm/.js/.mjs under apex/app/static/ (the unified v2
+   terminal and the classic page served at /?classic=1): inline <script> bodies,
+   inline event handlers, javascript: URIs, eval/new Function/document.write, and a
+   line-level heuristic for HTML sinks (innerHTML/outerHTML/insertAdjacentHTML) that
+   interpolate a raw property read (``${d.x}``, ``+ d.x +`` or ``= d.x``) without
+   esc(). Reviewed-safe sinks are listed in REVIEWED_HTML_SINKS, each with a reason.
+   It is a heuristic: a sink fed by a local variable or a helper's return value is
+   not traced; those helpers are expected to escape their own inputs.
+4. unsafe_python_calls - the .py files of UNSAFE_CALL_DIRS (apex/app, apex/desk,
+   apex/live, apex/ops, apex/carry_exec, scripts): eval/exec, yaml.load without a
+   safe loader, yaml.unsafe_load, subprocess shell=True, os.system/os.popen,
+   pickle/marshal loads. Research packages (apex/strategies, apex/alpha, apex/fund,
+   ...) are not scanned by this check.
+5. server_security_headers - apex/app/server.py only (AST): CSP, cookie flags and the
+   other response headers on every handler path.
+6. viewer_isolation - apex/app/server.py (and the route modules it names): OWNER_ONLY
+   403s, POST owner guards and the reviewed VIEWER_SAFE_API_ROUTES list.
+7. strategy_purity - apex/strategies/*.py: no I/O, network or key imports.
+
+It does not run code, does not test the running server, and does not replace the
+pytest suites (tests/test_server_viewer_hardening.py, tests/test_controls_hardening.py,
+tests/test_cybersecurity_audit.py), which check behaviour.
+
 Usage:
     python -m apex.security_audit
     python -m apex.security_audit --root /path/to/repo --json
@@ -298,6 +329,41 @@ JS_UNSAFE_EXEC_RE = re.compile(
     re.IGNORECASE,
 )
 
+# W63 E3: an HTML sink (innerHTML/outerHTML assignment or insertAdjacentHTML) and a raw property read on its right-hand side.
+HTML_SINK_RE = re.compile(r"\.(?:innerHTML|outerHTML)\s*\+?=(?!=)|\.insertAdjacentHTML\s*\(")
+RAW_PROPERTY_READ_RE = re.compile(
+    r"""^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\[\d+\])+(?:\s*\|\|\s*(?:"[^"]*"|'[^']*'|``))?$"""
+)
+# Reviewed HTML sinks whose raw property read is safe, keyed by (file, expression). Every entry needs a reason; an entry whose reason is
+# empty is not honoured. A new sink reading data without esc() fails the audit until it is escaped or reviewed here.
+REVIEWED_HTML_SINKS: Dict[Tuple[str, str], str] = {
+    ("apex/app/static/app.js", "d.effect"):
+        "confirmDialog(): d comes from describe(), the page's own action table; its HTML is authored copy and every request "
+        "parameter it shows is esc()-wrapped there (dir, gear value).",
+    ("apex/app/static/v2/app.js", "d.effect"):
+        "confirmDialog(): d comes from describe(), the page's own action table; its HTML is authored copy and every request "
+        "parameter it shows is esc()-wrapped there (dir, gear value).",
+    ("apex/app/static/app.js", 'opts.empty || "No data yet."'):
+        "chart(): opts.empty is authored HTML passed by the page's own callers, never server data.",
+    ("apex/app/static/app.js", "h.s.color"):
+        "chart() hover dots: series colours come from the page's own palette constants, never server data.",
+    ("apex/app/static/app.js", "s.color"):
+        "chart() legend swatch: series colours come from the page's own palette constants; the series name is esc()-wrapped.",
+    ("apex/app/static/v2/app.js", "b.innerHTML"):
+        "command HUD refresh: copies markup between two nodes the page itself rendered (the fresh HUD built by its own escaping "
+        "renderer), so it adds nothing that was not already escaped.",
+    ("apex/app/static/v2/app.js", "res.html"):
+        "ApexIntelWorkbench render*ResultsHtml(): intel_workbench.js builds this HTML and esc()-wraps every data field itself.",
+    ("apex/app/static/v2/live.js", "x.cls"):
+        "drawHeat(): class list built from fixed strings and the computed tier/side flags, never server text.",
+    ("apex/app/static/v2/live.js", "x.href"):
+        "drawHeat(): '#/coin/' + encodeURIComponent(coin), so the coin cannot leave the attribute.",
+    ("apex/app/static/v2/live.js", "x.style"):
+        "drawHeat(): numbers formatted with toFixed() and a colour from heatFill(), never server text.",
+    ("apex/app/static/v2/live.js", "x.inner"):
+        "drawHeat(): tileInner() esc()-wraps the coin and formats every figure through fsusd()/fpct().",
+}
+
 # Reviewed GET /api/* routes explicitly classified as viewer-safe (every non-ping
 # route still runs through for_viewer() or role-scoped handlers in server.py).
 VIEWER_SAFE_API_ROUTES: frozenset[str] = frozenset({
@@ -530,16 +596,61 @@ def check_static_v2_external_urls(root: Path) -> Tuple[List[Finding], int]:
     return findings, len(files)
 
 
-# --------------------------------------------------------------------------- check 3: static/v2 XSS & inline scripts
+# --------------------------------------------------------------------------- check 3: static XSS & inline scripts (v2 and classic)
+def _template_interpolations(text: str) -> List[str]:
+    """The ``${...}`` expressions of a line, brace-balanced, in order."""
+    out: List[str] = []
+    i = 0
+    while True:
+        j = text.find("${", i)
+        if j < 0:
+            return out
+        depth, k = 0, j + 2
+        while k < len(text):
+            c = text[k]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                if depth == 0:
+                    break
+                depth -= 1
+            k += 1
+        out.append(text[j + 2:k].strip())
+        i = k + 1
+
+
+def _raw_html_sink_reads(line: str) -> List[str]:
+    """Raw property reads written into an HTML sink on this line (see the module docstring, check 3)."""
+    m = HTML_SINK_RE.search(line)
+    if not m:
+        return []
+    rhs = line[m.end():]
+    found: List[str] = [e for e in _template_interpolations(rhs) if RAW_PROPERTY_READ_RE.match(e)]
+    whole = rhs.strip().rstrip(";").strip()
+    if RAW_PROPERTY_READ_RE.match(whole):
+        found.append(whole)
+    for part in re.split(r"\s\+\s", rhs):
+        part = part.strip().rstrip(";").strip()
+        if part != whole and RAW_PROPERTY_READ_RE.match(part):
+            found.append(part)
+    return list(dict.fromkeys(found))
+
+
+def _html_sink_reviewed(rel: str, expr: str) -> bool:
+    reason = REVIEWED_HTML_SINKS.get((rel, expr))
+    return isinstance(reason, str) and bool(reason.strip())
+
+
 def check_static_v2_xss(root: Path) -> Tuple[List[Finding], int]:
+    """Check 3 over all of apex/app/static/ (W63 E3: the classic page at /?classic=1 is served too, so it is held to the same rules)."""
     findings: List[Finding] = []
-    v2_dir = root / "apex" / "app" / "static" / "v2"
-    if not v2_dir.is_dir():
+    static_dir = root / "apex" / "app" / "static"
+    if not static_dir.is_dir():
         return findings, 0
 
     files = [
         p
-        for p in sorted(v2_dir.rglob("*"))
+        for p in sorted(static_dir.rglob("*"))
         if p.is_file()
         and not p.is_symlink()
         and not is_excluded_path(p.relative_to(root))
@@ -605,10 +716,28 @@ def check_static_v2_xss(root: Path) -> Tuple[List[Finding], int]:
                             snippet=line.strip()[:120],
                         )
                     )
+                for expr in _raw_html_sink_reads(line):
+                    if _html_sink_reviewed(rel, expr):
+                        continue
+                    findings.append(
+                        Finding(
+                            check_id="static_v2_xss.unescaped_html_sink",
+                            severity="CRITICAL",
+                            file=rel,
+                            line=lineno,
+                            message=f"HTML sink writes the raw property read {expr[:60]!r} without esc(): escape it, or review it "
+                                    "into REVIEWED_HTML_SINKS with a reason",
+                            snippet=line.strip()[:120],
+                        )
+                    )
     return findings, len(files)
 
 
-# --------------------------------------------------------------------------- check 4: unsafe python calls in app & desk
+# --------------------------------------------------------------------------- check 4: unsafe python calls in served and live code
+# W63 E3: the web app and desk, plus the live order path, the ops tools, the carry executor and the operator scripts.
+UNSAFE_CALL_DIRS: Tuple[str, ...] = ("apex/app", "apex/desk", "apex/live", "apex/ops", "apex/carry_exec", "scripts")
+
+
 def _call_is_shell_true(node: ast.Call) -> bool:
     for kw in node.keywords:
         if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
@@ -632,7 +761,7 @@ def _yaml_has_safe_loader(node: ast.Call) -> bool:
 def check_unsafe_python_calls(root: Path) -> Tuple[List[Finding], int]:
     findings: List[Finding] = []
     targets: List[Path] = []
-    for rel_dir in (Path("apex/app"), Path("apex/desk")):
+    for rel_dir in UNSAFE_CALL_DIRS:
         base = root / rel_dir
         if not base.is_dir():
             continue
