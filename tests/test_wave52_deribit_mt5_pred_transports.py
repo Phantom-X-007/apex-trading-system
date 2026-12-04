@@ -1039,13 +1039,13 @@ def test_p1_3_index_entries_and_duplicate_keys_fail_closed(tmp_path):
         assert _reason(e) == "RESPONSE_DUPLICATE_KEY"
     t, venue, _http = pm_transport(tmp_path)
     idx = tmp_path / "pm" / "index.json"
-    idx.parent.mkdir(parents=True)
-    idx.write_text(json.dumps({"schema": T.POLY_INDEX_SCHEMA, "entries": {PM_CLOID: "junk"}}), encoding="utf-8")
+    idx.parent.mkdir(parents=True, exist_ok=True)                     # the transport holds <index>.lock in it (Wave 61 B5)
+    idx.write_text(json.dumps({"schema": T.POLY_INDEX_SCHEMA_V1, "entries": {PM_CLOID: "junk"}}), encoding="utf-8")
     assert t.send(pm_open())["status"] == "POLY_INDEX_UNREADABLE" and venue.posts == 0     # an entry is never dropped
     with pytest.raises(T.TransportError) as e:
         t.lookup(PM_CLOID)
     assert _reason(e) == "POLY_INDEX_UNREADABLE"
-    (idx.parent / "index.json.bak").write_text(json.dumps({"schema": T.POLY_INDEX_SCHEMA, "entries": {PM_CLOID: {
+    (idx.parent / "index.json.bak").write_text(json.dumps({"schema": T.POLY_INDEX_SCHEMA_V1, "entries": {PM_CLOID: {
         "token_id": "1" * 20, "order_id": None, "state": "INTENT", "ts_ms": 1}}}), encoding="utf-8")
     with pytest.raises(T.LookupUnresolved):                            # read from the .bak: the INTENT is still there
         t.lookup(PM_CLOID)

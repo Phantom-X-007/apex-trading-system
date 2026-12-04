@@ -2,12 +2,17 @@
 docs/pending/W61_HOTPATH_LATENCY_PROPOSALS.md). The INTENT record is fsync'd before the POST (never resend blind); the answer
 after it is appended without fsync (a lost one leaves the INTENT, resolved by a lookup by order hash first); a torn final line
 is ignored, any other damage fails closed; compaction happens only at construction; a v1 index file is read as it always was.
+Review fixes: the snapshot is v2 ("journal": true, written with its .bak before the journal exists), so a lost journal fails closed
+and the pre-B5 reader refuses it; an ACKED record the order hash cannot find is fsync'd; one process per index path (OS lock).
 All offline: the CLOB is a fake at the HTTP edge."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any, Dict, List
@@ -35,7 +40,10 @@ def _journal(tmp_path: Path) -> Path:
 
 
 def _restart(monkeypatch) -> None:
-    """A new process: nothing kept in memory (the per-path lock may stay; a new process has a fresh one either way)."""
+    """A new process: the old one's OS locks are dropped (as its exit would) and nothing is kept in memory (the per-path thread
+    lock may stay; a new process has a fresh one either way)."""
+    for st in list(T._POLY_INDEXES.values()):
+        T._poly_index_release(st)
     monkeypatch.setattr(T, "_POLY_INDEXES", {}, raising=False)
 
 
@@ -245,7 +253,7 @@ def test_v1_index_file_migrates_transparently_and_replay_equals_the_old_index(tm
     assert t0.send(pm_open())["accepted"] is True                             # PM_CLOID really rests at the venue
     acked = T.polymarket_index_entries(tmp_path / "seed" / "pm" / "index.json")[PM_CLOID]
     order, _m, _c, _ot = t0.build_order(pm_open(cloid=OTHER))
-    v1 = {"schema": T.POLY_INDEX_SCHEMA, "entries": {PM_CLOID: acked, OTHER: {
+    v1 = {"schema": T.POLY_INDEX_SCHEMA_V1, "entries": {PM_CLOID: acked, OTHER: {
         "token_id": "1" * 20, "order_id": pm_order_hash(order), "state": "INTENT", "ts_ms": 7}}}
     idx = _idx(tmp_path)
     idx.parent.mkdir(parents=True)
@@ -258,6 +266,9 @@ def test_v1_index_file_migrates_transparently_and_replay_equals_the_old_index(tm
     assert t.send(pm_open())["status"] == "ALREADY_AT_VENUE" and venue.posts == 1
     assert t.lookup(OTHER) is None                                            # the INTENT: looked up by hash, never at the CLOB
     assert t.send(pm_open(cloid=OTHER))["accepted"] is True and venue.posts == 2
+    snap = json.loads(idx.read_text(encoding="utf-8"))                       # the first record wrote the v2 snapshot first
+    assert snap["schema"] == T.POLY_INDEX_SCHEMA and snap["journal"] is True and snap["entries"] == v1["entries"]
+    assert (idx.parent / "index.json.bak").read_bytes() == idx.read_bytes()
     third = "apx" + "9" * 29
     venue.post_status = 400
     assert t.send(pm_open(cloid=third))["status"] == "VENUE_REJECTED"
@@ -298,3 +309,165 @@ def test_transports_on_one_path_share_one_index_and_write_whole_records(tmp_path
     for c in cloids:                                                          # INTENT always before its ACKED
         states = [r["entry"]["state"] for r in recs if r["cloid"] == c]
         assert states == ["INTENT", "ACKED"]
+
+
+# ===================================================================================================== review fixes (PR #526)
+
+ROOT = Path(__file__).resolve().parents[1]
+PRE_B5 = "492ed39f"                     # the commit before Wave 61 B5: the cloid index as one v1 file, no journal
+
+
+def test_deleted_journal_fails_closed_in_process_and_after_restart(tmp_path, monkeypatch):
+    t, venue, _http = pm_transport(tmp_path)
+    assert t.send(pm_open())["accepted"] is True and venue.posts == 1
+    _journal(tmp_path).unlink()                                               # every record since the last boot is gone
+    assert t.send(pm_open())["status"] == "POLY_INDEX_UNREADABLE" and venue.posts == 1
+    with pytest.raises(T.TransportError) as e:
+        t.lookup(PM_CLOID)
+    assert e.value.reason == "POLY_INDEX_UNREADABLE"
+    _restart(monkeypatch)
+    t2, _v, http2 = pm_transport(tmp_path, venue=venue)
+    assert t2.send(pm_open())["status"] == "POLY_INDEX_UNREADABLE" and venue.posts == 1 and http2.requests == []
+    assert t2.send(pm_open(cloid=OTHER))["status"] == "POLY_INDEX_UNREADABLE" and venue.posts == 1
+    assert not _journal(tmp_path).exists()                                    # never re-created over the loss
+
+
+def test_compacted_index_with_journal_deleted_fails_closed(tmp_path, monkeypatch):
+    t, venue, _http = pm_transport(tmp_path)
+    assert t.send(pm_open())["accepted"] is True
+    _restart(monkeypatch)
+    pm_transport(tmp_path, venue=venue)                                       # compacted: v2 snapshot + empty journal
+    assert _journal(tmp_path).read_bytes() == b""
+    _journal(tmp_path).unlink()
+    _restart(monkeypatch)
+    t3, _v, _h = pm_transport(tmp_path, venue=venue)
+    assert t3.send(pm_open(cloid=OTHER))["status"] == "POLY_INDEX_UNREADABLE" and venue.posts == 1
+
+
+def test_journal_shrunk_under_the_process_or_snapshot_gone_fails_closed(tmp_path, monkeypatch):
+    t, venue, _http = pm_transport(tmp_path)
+    assert t.send(pm_open())["accepted"] is True
+    _journal(tmp_path).write_bytes(b"")                                       # cut to nothing behind this process's back
+    assert t.send(pm_open())["status"] == "POLY_INDEX_UNREADABLE" and venue.posts == 1
+    assert t.send(pm_open(cloid=OTHER))["status"] == "POLY_INDEX_UNREADABLE"  # sticky for the life of the process
+    _restart(monkeypatch)
+    t2, _v, _h = pm_transport(tmp_path / "b", venue=venue)
+    assert t2.send(pm_open())["accepted"] is True and venue.posts == 2
+    idx = tmp_path / "b" / "pm" / "index.json"
+    idx.unlink()                                                              # the snapshot alone: its .bak still reads
+    _restart(monkeypatch)
+    t3, _v, _h = pm_transport(tmp_path / "b", venue=venue)
+    assert t3.send(pm_open())["status"] == "ALREADY_AT_VENUE" and venue.posts == 2
+    _restart(monkeypatch)
+    for p in (idx, idx.parent / "index.json.bak"):
+        p.unlink(missing_ok=True)                                             # snapshot and .bak gone, the journal left
+    _journal(tmp_path / "b").write_bytes(b"")
+    t4, _v, _h = pm_transport(tmp_path / "b", venue=venue)
+    assert t4.send(pm_open(cloid=OTHER))["status"] == "POLY_INDEX_UNREADABLE" and venue.posts == 2
+
+
+def _pre_b5_module(tmp_path, monkeypatch):
+    out = subprocess.run(["git", "show", f"{PRE_B5}:apex/live/deribit_mt5_pred_transports.py"], cwd=ROOT, capture_output=True)
+    if out.returncode != 0 or not out.stdout:
+        pytest.skip("pre-B5 commit not in this checkout")
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    src = tmp_path / "pre_b5_transports.py"
+    src.write_bytes(out.stdout)
+    spec = importlib.util.spec_from_file_location("_pre_b5_transports", src)
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "_pre_b5_transports", mod)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_pre_b5_reader_refuses_a_journaled_index_rather_than_resend(tmp_path, monkeypatch):
+    old = _pre_b5_module(tmp_path / "src", monkeypatch)
+    assert old.POLY_INDEX_SCHEMA == "apex.polymarket.cloid_index.v1" and not hasattr(old, "POLY_JOURNAL_SCHEMA")
+    t, venue, http = pm_transport(tmp_path)
+    assert t.send(pm_open())["accepted"] is True and venue.posts == 1         # PM_CLOID rests at the CLOB, in the journal
+
+    def downgraded():
+        """The pre-B5 code on the same index (a rollback): its own HttpRequest type, the same fake CLOB."""
+        kw = {k: getattr(t, k) for k in ("address", "markets", "base_url", "signature_type")}
+        return old.PolymarketClobTransport(api_key=t._api_key.reveal(), api_secret=t._api_secret.reveal(),
+                                           api_passphrase=t._passphrase.reveal(), http=venue, order_signer=t._order_signer,
+                                           index_path=_idx(tmp_path), allow_network=True, env=dict(t._env), **kw)
+    for compacted in (False, True):
+        if compacted:
+            _restart(monkeypatch)
+            pm_transport(tmp_path, venue=venue)                               # v2 snapshot + empty journal
+            assert _journal(tmp_path).read_bytes() == b""
+        o = downgraded()
+        assert o.send(pm_open())["status"] == "POLY_INDEX_UNREADABLE" and venue.posts == 1   # refused, never resent
+        assert o.send(pm_open(cloid=OTHER))["status"] == "POLY_INDEX_UNREADABLE" and venue.posts == 1
+        with pytest.raises(old.TransportError):
+            o.lookup(PM_CLOID)
+
+
+def _power_cut(monkeypatch, tmp_path):
+    """Tracks how much of the journal an fsync made durable; cut() drops the rest, as a power cut would."""
+    durable = {"size": 0}
+    real = os.fsync
+
+    def fsync(fd):
+        real(fd)
+        j = _journal(tmp_path)
+        if j.exists() and os.path.samestat(os.fstat(fd), os.stat(j)):
+            durable["size"] = os.fstat(fd).st_size
+    monkeypatch.setattr(os, "fsync", fsync)
+
+    def cut():
+        with open(_journal(tmp_path), "r+b") as f:
+            f.truncate(durable["size"])
+    return cut
+
+
+@pytest.mark.parametrize("signer_hash", ["0x" + "ab" * 32, None])
+def test_ack_the_order_hash_cannot_find_is_fsyncd_and_never_resent(tmp_path, monkeypatch, signer_hash):
+    def signer(order, neg_risk):
+        out = {"signature": "0x" + "1b" * 65}
+        if signer_hash:
+            out["order_hash"] = signer_hash                                   # not the id the CLOB gives the order
+        return out
+    t, venue, _http = pm_transport(tmp_path, order_signer=signer)
+    assert t.send(pm_open(cloid=OTHER))["accepted"] is True                   # the journal exists already
+    cut = _power_cut(monkeypatch, tmp_path)
+    n = {"fsync": 0}
+    real = os.fsync
+
+    def counting(fd):
+        n["fsync"] += 1
+        return real(fd)
+    monkeypatch.setattr(os, "fsync", counting)
+    ack = t.send(pm_open())
+    assert ack["accepted"] is True and venue.posts == 2
+    assert ack["reasons"] == (["ORDER_HASH_MISMATCH"] if signer_hash else [])
+    assert n["fsync"] == 2                                                    # the INTENT and this ACKED record
+    cut()                                                                     # power cut: only what was fsync'd survives
+    _restart(monkeypatch)
+    t2, _v, http2 = pm_transport(tmp_path, venue=venue, order_signer=signer)
+    assert T.polymarket_index_entries(_idx(tmp_path))[PM_CLOID]["state"] == "ACKED"
+    assert t2.send(pm_open())["status"] == "ALREADY_AT_VENUE" and venue.posts == 2   # asked by the CLOB's own id: not re-posted
+    assert t2.lookup(PM_CLOID)["status"] == "live"
+
+
+def test_second_process_on_the_same_index_path_is_refused(tmp_path, monkeypatch):
+    t, venue, _http = pm_transport(tmp_path)
+    assert t.send(pm_open())["accepted"] is True
+    code = ("import sys\nfrom apex.live import deribit_mt5_pred_transports as T\n"
+            "t = T.PolymarketClobTransport(index_path=sys.argv[1])\n"
+            "try:\n    t._index_load()\n    print('OPENED')\nexcept T.TransportError as e:\n    print(e.reason)\n")
+    env = {**os.environ, "PYTHONPATH": str(ROOT)}
+    out = subprocess.run([sys.executable, "-c", code, str(_idx(tmp_path))], cwd=ROOT, env=env, capture_output=True, text=True,
+                         timeout=120)
+    assert out.stdout.strip() == "POLY_INDEX_LOCKED", out.stderr[-2000:]
+    _journal_before = _journal(tmp_path).read_bytes()
+    monkeypatch.setattr(T, "_POLY_INDEXES", {}, raising=False)                 # a second index on the path, the first still held
+    t2, _v, http2 = pm_transport(tmp_path, venue=venue)
+    assert t2.send(pm_open(cloid=OTHER))["status"] == "POLY_INDEX_LOCKED" and venue.posts == 1 and http2.requests == []
+    with pytest.raises(T.TransportError) as e:
+        t2.lookup(PM_CLOID)
+    assert e.value.reason == "POLY_INDEX_LOCKED"
+    assert _journal(tmp_path).read_bytes() == _journal_before                 # no compaction, no append under the holder
+    T._poly_index_release(t._index)                                           # the holder exits: the path opens
+    assert t2.send(pm_open())["status"] == "ALREADY_AT_VENUE" and venue.posts == 1
