@@ -50,14 +50,39 @@ class Refusal(ValueError):
 def _atomic_write(p: Path, body: str) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + f".{secrets.token_hex(4)}.tmp")       # never matches a reader's *.json glob
-    tmp.write_text(body, encoding="utf-8")
-    os.replace(tmp, p)
+    try:
+        tmp.write_text(body, encoding="utf-8")
+        os.replace(tmp, p)
+    except BaseException:
+        try:                                                           # a full disk leaves a 0-byte .tmp behind: never keep it
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+KILL_FLAGS = frozenset({"HALT", "FLATTEN"})                           # every loop checks only that these exist, never what they say
+
+
+def _create_empty(p: Path) -> None:
+    """W62 H-2: a full disk cannot take the note, but an empty file needs no data block: create it (create-only, never truncates)."""
+    try:
+        os.close(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:                                            # someone else set it meanwhile: it is set
+        pass
 
 
 def _flag(p: Path, on: bool, note: str) -> dict:
     before = p.exists()
     if on and not before:
-        _atomic_write(p, f"{D.iso_now()}Z {note}\n")
+        try:
+            _atomic_write(p, f"{D.iso_now()}Z {note}\n")
+        except OSError:
+            if p.name not in KILL_FLAGS:
+                raise
+            _create_empty(p)                                           # a risk reduction is never blocked by a full disk
+        if not p.exists():                                             # never report a HALT/FLATTEN that is not on disk
+            raise OSError(f"{p.name} was not created")
     elif not on and before:
         p.unlink()
     return {"file": str(p.relative_to(D.ROOT) if p.is_relative_to(D.ROOT) else p), "before": before, "after": p.exists()}
@@ -933,5 +958,8 @@ def execute(action: str, params: dict, client: str = "") -> dict:
     kept = dict(res)
     if isinstance(kept.get("result"), dict) and "topic" in kept["result"]:
         kept["result"] = {**kept["result"], "topic": "(kept out of the audit)"}        # the owner sees it; the audit file never holds it (review, 2026-11-18)
-    audit({"action": action, "params": safe_params, "client": client, **kept})
+    try:
+        audit({"action": action, "params": safe_params, "client": client, **kept})
+    except OSError as e:                                   # W62 H-2: a full disk must not turn a HALT that is on disk into an error answer
+        res["audit"] = f"not written ({type(e).__name__})"
     return res
