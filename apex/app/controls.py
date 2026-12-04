@@ -545,30 +545,54 @@ def _invalidate_a2_cache() -> None:
         pass
 
 
-def jobs_state() -> List[dict]:
+def _job_last(jid: str) -> Tuple[List[Path], dict, dict]:
+    """A job's metadata files (oldest first), its newest record as stored, and that record as it stands now (a 'running' record whose
+    process has ended reads as done). Reads only: nothing is written (W63 E7)."""
+    p = _RUNNING.get(jid)
+    files = sorted(JOBS_DIR.glob(f"*-{jid}.json"))
+    stored = D.jload(files[-1]) if files else {}
+    meta = dict(stored)
+    if meta.get("status") == "running":
+        if p is not None and p.poll() is not None:
+            meta.update(status="done", code=p.returncode, ended=D.iso_now() + "Z")
+        elif p is None and not _alive(meta.get("pid")):         # started by an earlier run of the app, now finished
+            meta.update(status="done", code=None, ended="unknown (the app restarted while it ran)")
+    return files, stored, meta
+
+
+def reap_job_files() -> None:
+    """Write down what jobs_state() only derives: superseded records and finished 'running' records become 'done' on disk. Called from
+    the owner's job.run POST (a_job_run), never from a GET (W63 E7: GET /api/controls used to rewrite these files for any link)."""
+    for jid, spec in JOBS.items():
+        p = _RUNNING.get(jid)
+        running_now = p is not None and p.poll() is None
+        files, stored, meta = _job_last(jid)
+        if len(files) > 1:
+            _reap_stale_job_files(files[:-1], p.pid if running_now else None)
+        if files and stored.get("status") == "running" and meta.get("status") == "done":
+            _atomic_write(files[-1], json.dumps(meta))
+            if spec.get("invalidate_a2_cache"):
+                _invalidate_a2_cache()
+
+
+# What a non-owner is shown of a job's last run: whether and when it ran and its exit code. Never its log path or process id (W63 E7).
+JOB_LAST_VIEWER_KEYS = ("status", "started", "ended", "code")
+
+
+def jobs_state(role: str = "viewer") -> List[dict]:
+    """The job catalogue, read only (W63 E7: no file is written, no cache cleared). The owner gets each job's full last record; any
+    other role (the default, so an unknown caller fails closed) gets JOB_LAST_VIEWER_KEYS only."""
+    owner = role == "owner"
     out = []
     for jid, spec in JOBS.items():
         p = _RUNNING.get(jid)
         running_now = p is not None and p.poll() is None
-        last = sorted(JOBS_DIR.glob(f"*-{jid}.json"))
-        if len(last) > 1:
-            _reap_stale_job_files(last[:-1], p.pid if running_now else None)
-        meta = D.jload(last[-1]) if last else {}
-        if meta.get("status") == "running":
-            if p is not None and p.poll() is not None:
-                meta.update(status="done", code=p.returncode, ended=D.iso_now() + "Z")
-                _atomic_write(last[-1], json.dumps(meta))
-                if spec.get("invalidate_a2_cache"):
-                    _invalidate_a2_cache()
-            elif p is None and not _alive(meta.get("pid")):     # started by an earlier run of the app, now finished
-                meta.update(status="done", code=None, ended="unknown (the app restarted while it ran)")
-                _atomic_write(last[-1], json.dumps(meta))
-                if spec.get("invalidate_a2_cache"):
-                    _invalidate_a2_cache()
+        _, _, meta = _job_last(jid)
+        last = (meta if owner else {k: meta[k] for k in JOB_LAST_VIEWER_KEYS if k in meta}) or None
         out.append({"id": jid, "title": spec["title"], "level": spec["level"], "desc": spec["desc"],
                     "available": not spec.get("windows") or sys.platform == "win32",
                     "heavy": jid in HEAVY_JOBS,
-                    "running": running_now, "last": meta or None})
+                    "running": running_now, "last": last})
     return out
 
 
@@ -585,6 +609,7 @@ def a_job_run(p: dict) -> dict:
     if cur is not None and cur.poll() is None:
         raise Refusal("already running")
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    reap_job_files()                                     # the write-down jobs_state() no longer does on a GET (W63 E7)
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     log = JOBS_DIR / f"{stamp}-{jid}.log"
     cmd = spec["cmd"]()
@@ -850,8 +875,9 @@ ACTIONS: Dict[str, dict] = {
 }
 
 
-def catalog() -> dict:
-    return {"actions": sorted(ACTIONS), "book_commands": sorted(BOOK_CMDS), "strategies": list(BOOK_STRATEGIES), "jobs": jobs_state()}
+def catalog(role: str = "viewer") -> dict:
+    """GET /api/controls. Side-effect free (W63 E7); job log paths and process ids are the owner's only (jobs_state)."""
+    return {"actions": sorted(ACTIONS), "book_commands": sorted(BOOK_CMDS), "strategies": list(BOOK_STRATEGIES), "jobs": jobs_state(role)}
 
 
 # ------------------------------------------------------------------------------------------------ Telegram emergency halt (Wave 50 S6-B)
