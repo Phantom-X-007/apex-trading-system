@@ -85,9 +85,9 @@ def test_a_dedicated_root_needs_supervisor_support_and_no_fixed_dir_sleeve(tmp_p
     assert not any(r.startswith("STATE_ROOT") for r in rep["refusals"])
 
 
-def test_this_checkouts_supervisor_does_not_take_a_state_root_yet():
+def test_this_checkouts_supervisor_takes_a_state_root():
     root = Path(__file__).resolve().parents[1]
-    assert soak.supervisor_supports_state_root(root) is False        # flips when the Lane B proposal lands
+    assert soak.supervisor_supports_state_root(root) is True         # deploy/fleet_supervisor.mjs --state-root (W62, Lane B)
 
 
 def test_halt_and_latches_are_read_from_the_soak_state_root(tmp_path):
