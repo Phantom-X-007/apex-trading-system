@@ -110,7 +110,10 @@ def test_no_service_publishes_a_port_and_the_app_stays_on_loopback():
 
 def test_nothing_in_deploy_looks_like_a_key():
     for name in ("Dockerfile", "compose.yml", "README.md", "requirements.txt", "mainnet_start.py"):      # the committed files only: the owner's deploy/.env is never read
-        assert not re.search(r"(?<![0-9a-fA-F])(0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])", (Path("deploy") / name).read_text(encoding="utf-8")), name
+        text = (Path("deploy") / name).read_text(encoding="utf-8")
+        # W62 J-4: the one allowed 64-hex shape is a base-image digest on a Dockerfile FROM line (`image:tag@sha256:<64 hex>`).
+        text = re.sub(r"(?m)^(FROM\s.*?@)sha256:[0-9a-f]{64}(?=\s)", r"\1sha256:<digest>", text) if name == "Dockerfile" else text
+        assert not re.search(r"(?<![0-9a-fA-F])(0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])", text), name
 
 
 def compose(*args: str, env: dict = None) -> subprocess.CompletedProcess:

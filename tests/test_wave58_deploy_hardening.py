@@ -194,7 +194,10 @@ def test_dockerfile_fleet_target_is_self_contained_pinned_and_non_root(tmp_path:
         if image in stages:
             continue                                                                                   # FROM <an earlier stage>
         assert "--platform=linux/amd64" in from_line and ":" in image and not image.endswith(":latest"), from_line
-    # Node: the sealed setup script is the one pin (no 64-hex literal may sit in deploy/, tests/test_deploy_server.py)
+        # W62 J-4: every external base image is pinned by its multi-arch index digest as well as its tag.
+        assert re.fullmatch(r"[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}", image), from_line
+    # Node: the sealed setup script is the one pin; apart from FROM digests no 64-hex literal may sit in deploy/ (test_deploy_server.py)
+    text = re.sub(r"(?m)^(FROM\s.*?@)sha256:[0-9a-f]{64}(?=\s)", r"\1sha256:<digest>", text)
     assert not re.search(r"(?<![0-9a-fA-F])(0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])", text)
     node = " ".join(stages["node-runtime"])
     assert "COPY mev_bot/setup_tokyo_vps.sh /tmp/node-pin.sh" in node and "sha256sum -c" in node and "--proto '=https'" in node
