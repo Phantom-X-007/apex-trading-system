@@ -873,6 +873,27 @@ class StackTestnetVenue(Venue):
         o["cloids"] = (o.get("cloids") or [])[-MAX_CLOIDS:] + [cloid.lower()]
         hx._save(p, o)
 
+    def _own_or_refuse(self, cloids: Sequence[str], closing: bool) -> None:
+        """W62 H-6, as mainnet's record_sent: owned.json cannot be written (disk full, a file held open). An opening order is refused
+        (the OSError goes on); a close still goes, journal-less, as a trip's or a FLATTEN's close matters more than the start check
+        refusing later over a fill it cannot explain. Never lifts a HALT, never sends what would not have gone."""
+        try:
+            self.own(cloids[0]) if len(cloids) == 1 else self.own_many(cloids)
+        except OSError as e:
+            if not closing:
+                raise
+            self._journal_error("owned.json", e)
+
+    def _journal_error(self, what: str, e: BaseException) -> None:
+        self.__dict__["journal_error"] = f"{what}: {type(e).__name__}: {str(e)[:120]}"
+
+    def _fills_line(self, rec: dict) -> None:
+        """A fills line after an order went: on a full disk the line is lost and noted; the cycle's other orders (closes) still go."""
+        try:
+            _append(self.fills_path, rec)
+        except OSError as e:
+            self._journal_error("fills", e)
+
     def intent(self, orders: Sequence[Tuple[str, str, int, float]]) -> None:
         """The in-flight records (inflight.py: cloid, coin, side, size in the account's units, this pass) of orders about to go, after
         own() and just before the send, in one fsync'd write. A record that cannot be written is noted in the pass and the order still
@@ -1177,7 +1198,7 @@ class StackTestnetVenue(Venue):
                     continue
                 qty = float(self.ex.amount_to_precision(sym, abs(q)))
                 cid = RESTING_PREFIX + secrets.token_hex(12)
-                self.own(cid)
+                self._own_or_refuse([cid], closing=True)               # always reduce-only
                 self.__dict__.setdefault("pass_owned_coins", set()).add(c)
                 self.guard()
                 self.intent([(cid, c, side, qty)])
@@ -1192,7 +1213,10 @@ class StackTestnetVenue(Venue):
                 out[c] = {"ok": True, "px": px, "qty": qty, "from_mark_bp": round((px / mark - 1) * 1e4, 1) if mark else None}
             except Exception as e:                                 # this coin waits for the next pass's hourly close
                 out[c] = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
-        hx._save(Path(self.state) / RESTING, {"resting": rec})
+        try:
+            hx._save(Path(self.state) / RESTING, {"resting": rec})
+        except OSError as e:                                       # they rest already; cancel_resting finds them by their id prefix
+            self._journal_error(RESTING, e)
         return out
 
     def sweep_split(self) -> Dict[str, dict]:
@@ -1256,7 +1280,7 @@ class StackTestnetVenue(Venue):
                                                                  f"under the ${MIN_ORDER_USD:.0f} minimum after rounding"))
             else:
                 price = float(self.ex.price_to_precision(sym, o.mid))
-                self.own(o.cloid)
+                self._own_or_refuse([o.cloid], closing=o.reduce_only)
                 self.__dict__.setdefault("pass_owned_coins", set()).add(o.coin)
                 self.guard()
                 self.intent([(o.cloid, o.coin, o.side, amount)])
@@ -1292,8 +1316,8 @@ class StackTestnetVenue(Venue):
                                                        "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why,
                                                        "skipped": True, "skip_reason": "TIER_SKIP"})
                 return Fill(o.coin, False, 0.0, None, why)                    # the venue's limit, not a fault: logged under skipped, never fills.jsonl failures
-        _append(self.fills_path, _fill_line(self.runner, "perp", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok, f.filled_qty, f.avg_px,
-                                            None if fee is None else float(fee), oid, f.error))
+        self._fills_line(_fill_line(self.runner, "perp", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok, f.filled_qty, f.avg_px,
+                                    None if fee is None else float(fee), oid, f.error))
         return f
 
     # ------------------------------------------------------------------ B5: a cycle's real orders in one action, behind state/testnet/BATCH
@@ -1413,8 +1437,8 @@ class StackTestnetVenue(Venue):
     def _record(self, o: Order, f: Fill, fee: Optional[float], oid) -> None:
         if not f.ok and isinstance(f.error, str) and f.error.startswith(TIER_SKIP):
             return
-        _append(self.fills_path, _fill_line(self.runner, "perp", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok, f.filled_qty, f.avg_px,
-                                            None if fee is None else float(fee), oid, f.error))
+        self._fills_line(_fill_line(self.runner, "perp", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok, f.filled_qty, f.avg_px,
+                                    None if fee is None else float(fee), oid, f.error))
 
     def _refused(self, o: Order, sym: str, shown: str, text: str) -> Fill:
         """What _submit does with an order the venue refused: an opening order nobody could take, or priced too far from the oracle, marks
@@ -1492,7 +1516,17 @@ class StackTestnetVenue(Venue):
         fee, the refusal handling and the fills line. A leg whose action provably never reached the book goes through submit's own path;
         one whose outcome is not established is a failed order under its owned client id, and is never sent again here."""
         started, t0 = time.monotonic(), int(time.time() * 1000) - 5_000
-        self.own_many([l.order.cloid for _, l in legs])            # before the action goes, as own is before each order
+        try:
+            self.own_many([l.order.cloid for _, l in legs])        # before the action goes, as own is before each order
+        except OSError as e:                                       # W62 H-6: the openings are refused, the closes go journal-less
+            self._journal_error("owned.json", e)
+            for i, l in legs:
+                if not l.order.reduce_only:
+                    out[i] = Fill(l.order.coin, False, error=f"opening refused: owned.json not written ({type(e).__name__})")
+                    self._record(l.order, out[i], None, None)
+            legs = [(i, l) for i, l in legs if l.order.reduce_only]
+            if not legs:
+                return
         self.__dict__.setdefault("pass_owned_coins", set()).update(l.order.coin for _, l in legs)
         self.intent([(l.order.cloid, l.order.coin, l.order.side, l.amount) for _, l in legs])
         results = send_batch(self.ex, [l for _, l in legs], self.guard, lambda body: _info(self._post, body), self.address)
@@ -1549,7 +1583,7 @@ class RecordedSpot(hx.TestnetSpot):
             elif band:
                 err = band
             else:
-                self.stack.own(cloid)
+                self.stack._own_or_refuse([cloid], closing=side < 0)  # a sale takes off spot held; a buy is new risk
                 self.stack.__dict__.setdefault("pass_owned_coins", set()).add(hx.HEDGE_COIN)
                 self.stack.guard()
                 self.stack.intent([(cloid, hx.SPOT_SYMBOL, side, amount)])
@@ -1563,8 +1597,8 @@ class RecordedSpot(hx.TestnetSpot):
                 self.stack.settle_error(cloid, e)
             err = f"{type(e).__name__}: {str(e)[:200]}"
         ok = not err
-        _append(self.stack.fills_path, _fill_line(self.stack.runner, "spot", hx.HEDGE_COIN, side, qty, px, cloid, False, ok,
-                                                  (r or {}).get("filled"), (r or {}).get("average"), None if fee is None else float(fee), oid, err))
+        self.stack._fills_line(_fill_line(self.stack.runner, "spot", hx.HEDGE_COIN, side, qty, px, cloid, False, ok,
+                                          (r or {}).get("filled"), (r or {}).get("average"), None if fee is None else float(fee), oid, err))
         return ok, err
 
 
@@ -2165,6 +2199,8 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
                        **({"notes": sorted({n for b in log for n in b.get("notes", [])})[:3]} if any(b.get("notes") for b in log) else {})}
     if venue.__dict__.get("inflight_error"):                      # an in-flight record could not be written (inflight.py); the orders went
         st["inflight_error"] = venue.__dict__["inflight_error"]
+    if venue.__dict__.get("journal_error"):                       # W62 H-6: a record a close went without (owned.json, fills, resting)
+        st["journal_error"] = venue.__dict__["journal_error"]
     if back:
         st["returned"] = back
     if kept_back:
