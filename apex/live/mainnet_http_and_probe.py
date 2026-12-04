@@ -86,6 +86,7 @@ MAINNET_HOSTS: Dict[str, str] = {
     "www.okx.com": "okx",
     "www.deribit.com": "deribit",
     "clob.polymarket.com": "polymarket",
+    "polymarket.com": "polymarket",               # ONLY GET /api/geoblock (MAINNET_HOST_PATHS): the W62 B2 eligibility check
     "api.elections.kalshi.com": "kalshi",
     "relay.flashbots.net": "flashbots",
     "frankfurt.mainnet.block-engine.jito.wtf": "jito",
@@ -93,6 +94,10 @@ MAINNET_HOSTS: Dict[str, str] = {
     "ny.mainnet.block-engine.jito.wtf": "jito",
 }
 MAINNET_HOST_ALLOWLIST = frozenset(MAINNET_HOSTS)
+# Hosts allowed for exact paths only (no query string): any other path on them is HOST_PATH_NOT_ALLOWLISTED.
+MAINNET_HOST_PATHS: Dict[str, frozenset] = {
+    "polymarket.com": frozenset({"/api/geoblock"}),   # docs.polymarket.com/developers/CLOB/geoblock, checked 2026-12-04
+}
 TESTNET_MARKERS: Tuple[str, ...] = ("testnet", "sandbox", "demo-api", "demo.", "staging", "goerli", "sepolia", "devnet", "fuji",
                                     "mumbai", "amoy", "holesky", "hoodi")
 KNOWN_TESTNET_HOSTS = frozenset({
@@ -264,6 +269,9 @@ def check_mainnet_url(url: Any, *, extra_hosts: Iterable[str] = ()) -> Tuple[Spl
         raise MainnetUrlRefused("SSRF_LOCAL_HOSTNAME_REFUSED", host)
     if host not in MAINNET_HOST_ALLOWLIST and host not in owner_hosts(extra_hosts):
         raise MainnetUrlRefused("HOST_NOT_ON_MAINNET_ALLOWLIST", host)
+    paths = MAINNET_HOST_PATHS.get(host)
+    if paths is not None and (parts.path not in paths or parts.query):
+        raise MainnetUrlRefused("HOST_PATH_NOT_ALLOWLISTED", host)
     return parts, host
 
 
@@ -1024,7 +1032,7 @@ class MainnetSpecProbe:
 
 
 __all__ = [
-    "LIVE_ORDER_CAPABLE", "STRICT_MAINNET_ONLY", "TESTNET_ALLOWED", "MAINNET_HOSTS", "MAINNET_HOST_ALLOWLIST", "TESTNET_MARKERS",
+    "LIVE_ORDER_CAPABLE", "STRICT_MAINNET_ONLY", "TESTNET_ALLOWED", "MAINNET_HOSTS", "MAINNET_HOST_ALLOWLIST", "MAINNET_HOST_PATHS", "TESTNET_MARKERS",
     "KNOWN_TESTNET_HOSTS", "TESTNET_CHAIN_IDS", "MAINNET_EVM_CHAIN_IDS", "MainnetHttpError", "MainnetNetworkBlocked", "TestnetRejectedError",
     "MainnetUrlRefused", "MainnetResponseError", "scrub_text", "testnet_marker", "is_testnet_url", "validate_owner_mainnet_host",
     "check_mainnet_url", "parse_json_strict", "canonical_json", "HttpResult", "StrictMainnetHttpClient", "VENUE_GROUPS",

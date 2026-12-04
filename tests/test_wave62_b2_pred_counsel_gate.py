@@ -6,16 +6,20 @@ Reductions are never blocked; Deribit / MT5 are untouched. Everything runs on fa
 from __future__ import annotations
 
 import json
+import threading
+import time
+
 import pytest
 
 from apex.live import deribit_mt5_pred_transports as T
+from apex.live import mainnet_http_and_probe as P
 from tests.pred_counsel_fixture import FIXTURES, GEOBLOCK_URL, PINS, counsel_env, geoblock_answer, is_geoblock
 from tests.test_wave52_deribit_mt5_pred_transports import (ENV, FakeHttp, KALSHI_KEY, NOW_MS, PM_MARKET, POLY_ADDR, POLY_KEY,
                                                            POLY_PASS, POLY_SECRET, PolyVenue, ks_open, pm_open, pm_signer)
 
 def record(venue="polymarket", **over):
     rec = {"schema": T.COUNSEL_RECORD_SCHEMA, "venue": venue, "entity": "APEX test entity", "jurisdiction": "SG",
-           "counsel": "Fixture Counsel LLP", "opinion_date": "2026-01-01", "expiry_date": "2099-12-31", "eligible": True}
+           "counsel": "Fixture Counsel LLP", "opinion_date": "2026-07-01", "expiry_date": "2027-07-01", "eligible": True}
     rec.update(over)
     rec.setdefault("record_sha256", T.counsel_record_sha256(rec))
     return rec
@@ -62,10 +66,37 @@ def ks(env, clock=None):
                                  clock_ms=clock or (lambda: NOW_MS)), http
 
 
-def test_fixture_records_match_their_pins():
+def test_fixture_records_match_their_pins_and_are_known_fixtures():
     for venue, pin in PINS.items():
         doc = json.loads((FIXTURES / f"{venue}.json").read_text(encoding="utf-8"))
         assert T.counsel_record_sha256(doc) == doc["record_sha256"] == pin and doc["venue"] == venue
+        assert pin in T.KNOWN_FIXTURE_COUNSEL_PINS
+    for venue in ("polymarket", "kalshi"):                     # the latency bench's original record (apex/latency_bench.py)
+        bench = {"schema": T.COUNSEL_RECORD_SCHEMA, "venue": venue, "entity": "APEX bench entity", "jurisdiction": "SG",
+                 "counsel": "Bench fixture (not a legal opinion)", "opinion_date": "2026-01-01", "expiry_date": "2099-12-31",
+                 "eligible": True}
+        assert T.counsel_record_sha256(bench) in T.KNOWN_FIXTURE_COUNSEL_PINS
+    assert len(T.KNOWN_FIXTURE_COUNSEL_PINS) == 4
+
+
+def test_checked_in_fixture_is_refused_by_path_and_by_pin(tmp_path):
+    t, venue, geo = pm(tmp_path, env_for(FIXTURES / "polymarket.json", "0" * 64))          # path under tests/, any pin
+    assert t.send(pm_open())["reasons"] == ["COUNSEL_RECORD_FIXTURE_REFUSED"] and geo.geo_calls == 0 and not venue.orders
+    copy = tmp_path / "copied.json"                                                          # copied out of tests/: its pin
+    copy.write_bytes((FIXTURES / "polymarket.json").read_bytes())
+    t, venue, geo = pm(tmp_path, env_for(copy, PINS["polymarket"]))
+    assert t.send(pm_open())["reasons"] == ["COUNSEL_RECORD_FIXTURE_REFUSED"] and geo.geo_calls == 0
+    k, http = ks(env_for(FIXTURES / "kalshi.json", PINS["kalshi"], "kalshi"))
+    assert k.send(ks_open())["reasons"] == ["COUNSEL_RECORD_FIXTURE_REFUSED"] and not http.requests
+
+
+def test_record_validity_is_capped_at_366_days(tmp_path):
+    ok = record(opinion_date="2026-07-01", expiry_date="2027-07-02")                       # 366 days
+    t, _v, _g = pm(tmp_path, env_for(write(tmp_path, ok, "ok.json"), ok["record_sha256"]))
+    assert t.send(pm_open())["accepted"] is True
+    long = record(opinion_date="2026-07-01", expiry_date="2027-07-03")                     # 367 days
+    t, venue, geo = pm(tmp_path, env_for(write(tmp_path, long, "long.json"), long["record_sha256"]))
+    assert t.send(pm_open())["reasons"] == ["COUNSEL_RECORD_VALIDITY_TOO_LONG"] and geo.geo_calls == 0 and not venue.orders
 
 
 def test_armed_flag_alone_no_longer_arms_polymarket_or_kalshi(tmp_path):
@@ -75,7 +106,8 @@ def test_armed_flag_alone_no_longer_arms_polymarket_or_kalshi(tmp_path):
     assert k.send(ks_open())["reasons"] == ["COUNSEL_RECORD_MISSING"] and not http.requests
 
 
-def test_record_and_geoblock_pass_then_geoblock_is_reused_for_ten_minutes(tmp_path):
+def test_record_and_geoblock_pass_then_geoblock_is_reused_for_two_minutes(tmp_path):
+    assert T.GEOBLOCK_RECHECK_MS <= 2 * 60 * 1000 and 30_000 <= T.GEOBLOCK_NEGATIVE_CACHE_MS <= 60_000
     now = [NOW_MS]
     t, venue, geo = pm(tmp_path, dict(ENV["polymarket"]), clock=lambda: now[0])
     assert t.send(pm_open())["accepted"] is True and geo.geo_calls == 1
@@ -96,11 +128,100 @@ def test_record_and_geoblock_pass_then_geoblock_is_reused_for_ten_minutes(tmp_pa
     ((200, json.dumps({"blocked": False})), "GEOBLOCK_MALFORMED"),
     ((200, "<html>"), "GEOBLOCK_UNREACHABLE"),
 ])
-def test_geoblock_failures_refuse_and_are_never_cached(tmp_path, answer, reason):
-    t, venue, geo = pm(tmp_path, dict(ENV["polymarket"]), answer)
+def test_geoblock_failures_refuse_and_are_negatively_cached(tmp_path, answer, reason):
+    now = [NOW_MS]
+    t, venue, geo = pm(tmp_path, dict(ENV["polymarket"]), answer, clock=lambda: now[0])
     assert t.send(pm_open())["reasons"] == [reason] and not venue.orders
-    t.send(pm_open())
-    assert geo.geo_calls == 2
+    now[0] += T.GEOBLOCK_NEGATIVE_CACHE_MS - 1
+    assert t.send(pm_open())["reasons"] == [reason] and geo.geo_calls == 1     # inside the window: no network call
+    now[0] += 1
+    assert t.send(pm_open())["reasons"] == [reason] and geo.geo_calls == 2
+
+
+def test_a_pass_after_the_negative_window_clears_it(tmp_path):
+    now = [NOW_MS]
+    t, venue, geo = pm(tmp_path, dict(ENV["polymarket"]), (503, ""), clock=lambda: now[0])
+    assert t.send(pm_open())["reasons"] == ["GEOBLOCK_UNREACHABLE"]
+    geo.answer = geoblock_answer()
+    now[0] += T.GEOBLOCK_NEGATIVE_CACHE_MS
+    assert t.send(pm_open())["accepted"] is True and geo.geo_calls == 2
+
+
+BLACKHOLE_S = 2.0
+BOUND_S = 0.5
+
+
+def test_blackholed_geoblock_never_delays_a_concurrent_reduction_or_cancel(tmp_path):
+    entered, release = threading.Event(), threading.Event()
+
+    class Blackhole(Exception):
+        pass
+
+    t, venue, geo = pm(tmp_path, dict(ENV["polymarket"]))
+    inner = geo.venue
+
+    def http(req):
+        if is_geoblock(req):
+            geo.geo_calls += 1
+            entered.set()
+            release.wait(BLACKHOLE_S)                  # what an ISP blackhole looks like: no answer until the client deadline
+            raise Blackhole("timed out")
+        return inner(req)
+    t._http = http
+    opening = {}
+    worker = threading.Thread(target=lambda: opening.update(t.send(pm_open())))
+    worker.start()
+    try:
+        assert entered.wait(5)
+        start = time.monotonic()
+        out = t.send(pm_open(side="SELL", reduce_only=True, risk_action="REDUCE", cloid="apx" + "7" * 29))
+        reduce_s = time.monotonic() - start
+        start = time.monotonic()
+        try:
+            t.cancel("apx" + "8" * 29)
+        except T.TransportError:
+            pass
+        cancel_s = time.monotonic() - start
+        assert reduce_s < BOUND_S and cancel_s < BOUND_S, (reduce_s, cancel_s)
+        assert not any(r.startswith(("GEOBLOCK", "COUNSEL", "ELIGIBILITY")) for r in out.get("reasons", []))
+    finally:
+        release.set()
+        worker.join(10)
+    assert opening["reasons"] == ["GEOBLOCK_UNREACHABLE"]
+    start = time.monotonic()                            # the next opening inside the negative window: refused at once, no call
+    assert t.send(pm_open(cloid="apx" + "9" * 29))["reasons"] == ["GEOBLOCK_UNREACHABLE"]
+    assert time.monotonic() - start < BOUND_S and geo.geo_calls == 1
+
+
+class FlipEnv(dict):
+    """Disarmed for the pre-lock gate, armed by the time the lock is held: the locked path must not send unchecked."""
+
+    def __init__(self, base):
+        super().__init__(base)
+        self.reads = 0
+
+    def get(self, key, default=None):
+        if key.endswith("_TRANSPORT_ARMED"):
+            self.reads += 1
+            return "0" if self.reads == 1 else "1"
+        return super().get(key, default)
+
+
+def test_arming_between_the_gate_and_the_lock_is_refused_unchecked(tmp_path):
+    t, venue, geo = pm(tmp_path, FlipEnv(ENV["polymarket"]))
+    assert t.send(pm_open())["reasons"] == ["ELIGIBILITY_NOT_CHECKED"] and geo.geo_calls == 0 and not venue.orders
+    k, http = ks(FlipEnv(ENV["kalshi"]))
+    assert k.send(ks_open())["reasons"] == ["ELIGIBILITY_NOT_CHECKED"] and not http.requests
+
+
+def test_geoblock_url_passes_the_real_mainnet_url_check():
+    parts, host = P.check_mainnet_url(T.POLYMARKET_GEOBLOCK_URL)
+    assert host == "polymarket.com" and parts.path == T.POLYMARKET_GEOBLOCK_PATH
+    for url in ("https://polymarket.com/", "https://polymarket.com/api/geoblock?x=1", "https://polymarket.com/api/other"):
+        with pytest.raises(P.MainnetUrlRefused) as e:
+            P.check_mainnet_url(url)
+        assert e.value.code == "HOST_PATH_NOT_ALLOWLISTED"
+    assert P.check_mainnet_url("https://clob.polymarket.com/order")[1] == "clob.polymarket.com"     # the CLOB host is unchanged
 
 
 def test_reduction_skips_the_gate(tmp_path):
