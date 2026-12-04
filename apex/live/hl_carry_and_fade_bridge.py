@@ -46,13 +46,28 @@ Invariants
      that filled (all or part) holds the next reduction until the position read moves off the position it was sized from (at most
      REDUCE_LOOKUP_GRACE_MS after the fill was learned), so a re-send is always sized from a read taken after the fill, never a stale
      one. A FLATTEN is never held: every strategy goes to 0 and reduce-only bounds any overlap at 0.
-  B8 lookup-first bound (W62 A-10 review): a lookup that keeps failing, or a venue status the transport cannot map (UNKNOWN: HL
-     scheduledCancel, triggered, ...), would hold the reduction forever. Once REDUCE_LOOKUP_BOUND_MS (REDUCE_LOOKUP_BOUND_GRACES x the
-     grace) has passed since that attempt's dispatch, and the position read (BridgeInputs.positions_ms, the cycle's now when unset) was
-     taken later than dispatch + REDUCE_LOOKUP_GRACE_MS, one ALERT LOOKUP_FIRST_BOUND is raised and a FRESH reduce-only order goes,
-     sized from that read: reduce-only at the venue bounds the old and the new together at zero, never a flip. The old attempt is
-     kept (in memory and as an "escalate" ledger line, so a restart keeps it) and looked up every cycle; the cycle's openings stay
-     held until it resolves. An order the venue reports still RESTING is never escalated (known open: a second one would double it).
+  B8 lookup-first bound (W62 A-10 review, tightened by its second review): a lookup that keeps failing, or a venue status the
+     transport cannot map (UNKNOWN, e.g. HL scheduledCancel; HL triggered/open/waitingForFill map to RESTING), would hold the reduction
+     forever. Reduce-only does NOT make a second order safe here: it bounds the orders only at the ACCOUNT's net position, and the
+     unified account can hold another runner's position in the same coin, so a double reduction over-closes this strategy's leg.
+     Hence, for one (strategy, symbol):
+       - escalation needs REDUCE_LOOKUP_BOUND_MS (REDUCE_LOOKUP_BOUND_GRACES x the grace) since the attempt's dispatch AND a usable
+         position read: BridgeInputs.positions_ms set (an int, this machine's clock) with dispatch + REDUCE_LOOKUP_GRACE_MS <
+         positions_ms <= now + POSITIONS_MAX_FUTURE_SKEW_MS. Unset, too old or future-dated: the reduction keeps holding and ALERTs.
+       - escalating raises one ALERT LOOKUP_FIRST_BOUND and treats the stuck attempt as FILLED: every later reduction of that key is
+         sized NET of its quantity (max(0, needed - stuck qty), same side), under its own id; nothing left: nothing goes (held, ALERT).
+         So a book that never saw a lost fill cannot reduce twice; BridgeInputs.positions must still be VENUE-RECONCILED (every fill
+         of the strategy, including one whose answer was lost), and a read that already shows the stuck fill under-reduces (safe).
+       - at most ONE escalation per key while an escalated attempt there is unresolved: a later attempt that also stays unsettled
+         past the bound holds and ALERTs; the owner decides (operator_settle).
+       - the stuck attempt is kept (in memory and as an "escalate" ledger line, so a restart keeps it), looked up every cycle, and
+         holds the cycle's openings until it resolves; a reduction of that key still needs a usable read (also right after a
+         restart, before the fresh order's own ledger line exists). Should it resolve FILLED or PARTIAL after a fresh reduction went,
+         ALERT LOOKUP_FIRST_BOUND_LATE_FILL names it (check the venue position for a double reduction).
+       - every hold past the bound re-ALERTs at most once per BOUND_ALERT_REPEAT_MS per key, so held openings are never silent.
+       - the owner releases a hold by hand with operator_settle (an {"k": "outcome", "via": "operator"} ledger line that history()
+         reads): no runner, route or bridge code path writes one.
+     An order the venue reports still RESTING is never escalated (known open: a second one would double it); a FLATTEN is never held.
   B5 money is Decimal end to end; a binary float or NaN/Inf anywhere in a target fails that source closed.
   B6 a FLATTEN names its request (flatten_epoch_ms > 0, BridgeFlags refuses 0): its legs' ids are fixed by it, and a new request (a new
      epoch; from_files defaults it to the FLATTEN file's mtime) gets new ids.
@@ -95,6 +110,9 @@ HELD_LOOKUP, NOT_FOUND = "HELD_LOOKUP_FIRST", "NOT_FOUND_PAST_GRACE"
 REDUCE_LOOKUP_GRACE_MS = 60_000                         # B7: above any whole-request deadline of the router's HL transport
 REDUCE_LOOKUP_BOUND_GRACES = 10                         # B8: an unsettleable attempt holds its reduction at most 10 graces (10 min)
 REDUCE_LOOKUP_BOUND_MS = REDUCE_LOOKUP_BOUND_GRACES * REDUCE_LOOKUP_GRACE_MS
+POSITIONS_MAX_FUTURE_SKEW_MS = R.MAX_CLOCK_SKEW_MS     # B8: positions_ms is this machine's clock, as now_ms: a read stamped later is unusable
+BOUND_ALERT_REPEAT_MS = 3_600_000                       # B8: a hold past the bound re-alerts at most hourly per (strategy, symbol)
+OPERATOR_STATUSES = frozenset({R.FILLED, R.PARTIAL, R.REJECTED})   # what the owner may settle an attempt as (operator_settle)
 _UNSETTLED = frozenset({None, R.UNKNOWN, R.RESTING, R.ALREADY_AT_VENUE, R.DUPLICATE_SUPPRESSED})  # may sit filled at the venue
 _REDUCTION_DONE = frozenset({R.FILLED, R.DRY_RUN})        # any other answer to a reduction holds the cycle's openings (B1)
 NETTING_DISABLED = ("NETTING_DISABLED: cross-strategy netting is off in this bridge until crossed quantities are booked per strategy "
@@ -369,13 +387,15 @@ class Quote:
 
 @dataclass(frozen=True)
 class BridgeInputs:
-    positions: Mapping[str, Mapping[str, Decimal]]            # strategy_id -> symbol -> signed base qty (the strategy's own)
+    positions: Mapping[str, Mapping[str, Decimal]]            # strategy_id -> symbol -> signed base qty (the strategy's own), VENUE-
+                                                              # RECONCILED: every fill of it, one whose answer was lost too (B7, B8)
     quotes: Mapping[str, Quote]
     equity_usd: Optional[Decimal]
     capital_usd: Mapping[str, Decimal]                        # strategy_id -> capital its weights are fractions of
     steps: Mapping[str, Decimal] = field(default_factory=dict)
     spot_held_frac: Optional[Decimal] = None                  # HYPE spot held NOW, as a fraction of carry capital; None: unread -> HYPE holds
-    positions_ms: Optional[int] = None                        # wall ms the positions were read (B8); None: read this cycle (now_ms)
+    positions_ms: Optional[int] = None                        # this machine's wall ms the positions were read at the venue (B8);
+                                                              # None (or not an int, or future-dated): B8 never escalates
 
 
 @dataclass(frozen=True)
@@ -646,6 +666,8 @@ class LedgerHistory:
     filled: set = field(default_factory=set)              # plan ids of reductions some attempt of which came back FILLED
     last: Dict[Tuple[str, str], Dict[str, Any]] = field(default_factory=dict)  # (strategy, symbol) -> its last reduction attempt (B7)
     stuck: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = field(default_factory=dict)  # escalated past, still unsettled (B8)
+    reductions: Dict[str, Dict[str, Any]] = field(default_factory=dict)  # every reduction attempt dispatched, by its cloid
+    operator: Dict[str, Dict[str, Any]] = field(default_factory=dict)    # attempts the owner settled by hand (operator_settle, B8)
 
 
 class DispatchLedger:
@@ -676,6 +698,10 @@ class DispatchLedger:
                     h.filled.add(base)
                 if c in by_cloid:
                     by_cloid[c].update(status=j.get("status"), filled=_dec_or_none(j.get("filled_qty")), resolved_ms=_int(j.get("t_ms")))
+                    if j.get("via") == "operator":
+                        h.operator[c] = {"status": j.get("status"), "filled": _dec_or_none(j.get("filled_qty")), "t_ms": _int(j.get("t_ms"))}
+                    else:
+                        h.operator.pop(c, None)            # a later venue answer supersedes the owner's
                 continue
             if j.get("k") == "escalate":
                 if c in by_cloid:
@@ -685,8 +711,10 @@ class DispatchLedger:
             h.attempts[base] = h.attempts.get(base, 0) + 1
             if j.get("role") == REDUCE_ROLE:
                 by_cloid[c] = h.last[(str(j.get("strategy_id")), str(j.get("symbol")))] = _attempt(
-                    c, base, str(j.get("router_cloid") or ""), _dec_or_none(j.get("from_pos")), _int(j.get("t_ms")), _dec_or_none(j.get("qty")))
+                    c, base, str(j.get("router_cloid") or ""), _dec_or_none(j.get("from_pos")), _int(j.get("t_ms")), _dec_or_none(j.get("qty")),
+                    j.get("side") if j.get("side") in (R.BUY, R.SELL) else None)
         h.stuck = {k: v for k, v in ((k, {c: a for c, a in v.items() if a["status"] in _UNSETTLED}) for k, v in h.stuck.items()) if v}
+        h.reductions = by_cloid
         return h
 
     def seen(self) -> set:
@@ -721,9 +749,41 @@ def _int(x: Any) -> int:
     return x if type(x) is int else 0
 
 
-def _attempt(cloid: str, base: str, router_cloid: str, from_pos: Optional[Decimal], t_ms: int, qty: Optional[Decimal]) -> Dict[str, Any]:
-    return {"cloid": cloid, "base": base, "router_cloid": router_cloid, "from_pos": from_pos, "t_ms": t_ms, "qty": qty, "status": None,
-            "filled": None, "resolved_ms": t_ms}
+def _attempt(cloid: str, base: str, router_cloid: str, from_pos: Optional[Decimal], t_ms: int, qty: Optional[Decimal],
+             side: Optional[str] = None) -> Dict[str, Any]:
+    return {"cloid": cloid, "base": base, "router_cloid": router_cloid, "from_pos": from_pos, "t_ms": t_ms, "qty": qty, "side": side,
+            "status": None, "filled": None, "resolved_ms": t_ms}
+
+
+def operator_settle(ledger_path: Path, cloid: str, status: str, filled_qty: Optional[Decimal], now_ms: int, *,
+                    owner: str) -> Dict[str, Any]:
+    """OWNER ONLY (B8): settle a reduction attempt by hand, after checking the venue, so the bridge stops holding on it (its openings
+    included). Appends {"k": "outcome", "via": "operator", "owner": ...}, which DispatchLedger.history() reads like a venue answer
+    (a later venue answer supersedes it). No runner, route or bridge code path calls this. status: FILLED / PARTIAL (filled_qty > 0,
+    at most the attempt's qty) or REJECTED (never filled; filled_qty None or 0). The cloid must be a reduction in the ledger."""
+    if not isinstance(owner, str) or not owner.strip():
+        raise BridgeError("operator_settle: owner must name who settled it")
+    if status not in OPERATOR_STATUSES:
+        raise BridgeError(f"operator_settle: status {status!r} is not one of {sorted(OPERATOR_STATUSES)}")
+    if type(now_ms) is not int or now_ms <= 0:
+        raise BridgeError("operator_settle: now_ms must be a positive int (ms)")
+    led = DispatchLedger(ledger_path)
+    c = str(cloid).lower()
+    att = led.history().reductions.get(c)
+    if att is None:
+        raise BridgeError(f"operator_settle: {cloid} is not a reduction attempt in {Path(ledger_path).name}")
+    if status == R.REJECTED:
+        if filled_qty is not None and fin(filled_qty, "filled_qty") != 0:
+            raise BridgeError("operator_settle: a REJECTED attempt filled nothing")
+        filled = Decimal(0)
+    else:
+        filled = fin(filled_qty, "filled_qty") if filled_qty is not None else Decimal(0)
+        if filled <= 0 or (att["qty"] is not None and filled > att["qty"]):
+            raise BridgeError(f"operator_settle: filled_qty {filled_qty!r} must be above 0 and at most the attempt's {att['qty']}")
+    line = {"k": "outcome", "cloid": c, "base": att["base"], "status": status, "filled_qty": str(filled), "t_ms": now_ms,
+            "via": "operator", "owner": owner.strip()[:64]}
+    inflight.append_lines(led.path, [line], sync=True)
+    return line
 
 
 def router_cloid_of(it: R.RailOrderIntent) -> str:
@@ -753,6 +813,7 @@ class HlCarryAndFadeBridge:
         self._holds: Dict[Tuple[str, str], int] = {}                 # consecutive lookup-first holds per (strategy, symbol) (B8)
         self._stuck: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = {}   # escalated attempts still unsettled (B8)
         self._settled: set = set()                                   # stuck attempts resolved in this process
+        self._alert_at: Dict[Tuple[str, str], int] = {}              # last B8 alert per (strategy, symbol), for the hourly repeat
         self.last_alerts: List[str] = []
 
     def snapshots(self, now_ms: int) -> Dict[str, TargetSnapshot]:
@@ -784,6 +845,8 @@ class HlCarryAndFadeBridge:
         out: List[Dict[str, Any]] = []
         hist = self.ledger.history() if (self.router is not None and self.ledger is not None) else LedgerHistory()
         self.last_alerts = []
+        if self.router is not None:
+            self._apply_operator(hist, now_ms)
         stuck_held = self._settle_stuck(hist, now_ms) if self.router is not None else []
         reduction_failed = bool(stuck_held)
         for leg in plan.legs:
@@ -806,10 +869,26 @@ class HlCarryAndFadeBridge:
                     reduction_failed = True
                     out.append({**row, "status": HELD_LOOKUP, "reasons": held})
                     continue
-                if self._stuck.get((leg.strategy_id, leg.symbol)):
-                    reduction_failed = True                # B8: openings wait for the old attempt; this reduce-only order goes
-                    row["reasons"].append("LOOKUP_FIRST_BOUND: an earlier attempt is still unsettled; reduce-only, sized from this "
-                                          "cycle's read; openings held until it resolves")
+                stuck = self._stuck.get((leg.strategy_id, leg.symbol)) if leg.action != R.FLATTEN else None
+                if stuck:                                  # B8: openings wait for the old attempt; this one is sized net of it
+                    reduction_failed = True
+                    qtys = [a["qty"] for a in stuck.values() if a.get("side") in (None, leg.side)]
+                    net = Decimal(0) if any(q is None for q in qtys) else leg.qty - sum(qtys, Decimal(0))
+                    names = ", ".join(sorted(stuck))
+                    if net <= 0:
+                        why = (f"LOOKUP_FIRST_BOUND: net of the unsettled attempt(s) {names} (treated as filled) nothing of this "
+                               f"{leg.side} {leg.qty} is left: held until they resolve or the owner settles them")
+                        self._repeat_alert((leg.strategy_id, leg.symbol), now_ms, f"ALERT {why}")
+                        out.append({**row, "status": HELD_LOOKUP, "reasons": [why]})
+                        continue
+                    nid = bridge_cloid(leg.strategy_id, leg.target_ts_ms, leg.symbol, leg.side, leg.role, net)
+                    leg, base = replace(leg, qty=net, cloid=nid), nid.lower()
+                    row.update(cloid=nid, base_cloid=nid, qty=str(net))
+                    row["reasons"].append(f"LOOKUP_FIRST_BOUND: sized net of the unsettled attempt(s) {names} (treated as filled); "
+                                          "reduce-only; openings held until they resolve")
+                    if base in hist.filled:
+                        out.append({**row, "status": DUPLICATE_BRIDGE, "reasons": ["this exact reduction already came back FILLED"]})
+                        continue
                 attempt = max(hist.attempts.get(base, 0), self._mem_attempts.get(base, 0))
                 send = replace(leg, cloid=attempt_cloid(leg.cloid, attempt))
             else:
@@ -822,7 +901,7 @@ class HlCarryAndFadeBridge:
             rc = router_cloid_of(it)
             from_pos = (inp.positions.get(leg.strategy_id) or {}).get(leg.symbol, Decimal(0))
             if leg.reduce_only:
-                cur_att = _attempt(send.cloid.lower(), base, rc, from_pos, int(now_ms), leg.qty)
+                cur_att = _attempt(send.cloid.lower(), base, rc, from_pos, int(now_ms), leg.qty, leg.side)
                 self._mem_last[(leg.strategy_id, leg.symbol)] = hist.last[(leg.strategy_id, leg.symbol)] = cur_att
             try:
                 self.ledger.record(send, now_ms, base=leg.cloid, attempt=attempt, router_cloid=rc, from_pos=from_pos)
@@ -877,6 +956,38 @@ class HlCarryAndFadeBridge:
         except OSError:                                    # settled in memory; a restart looks it up again
             pass
 
+    def _alert(self, key: Tuple[str, str], now_ms: int, msg: str) -> None:
+        """A one-off B8 event (escalation, late fill, owner settle): always raised; it restarts the key's repeat clock."""
+        self._alert_at[key] = int(now_ms)
+        self.last_alerts.append(msg)
+
+    def _repeat_alert(self, key: Tuple[str, str], now_ms: int, msg: str) -> None:
+        """A standing B8 hold: raised at most once per BOUND_ALERT_REPEAT_MS per (strategy, symbol)."""
+        last = self._alert_at.get(key)
+        if last is None or now_ms - last >= BOUND_ALERT_REPEAT_MS:
+            self._alert(key, now_ms, msg)
+
+    def _last(self, key: Tuple[str, str], hist: LedgerHistory) -> Optional[Dict[str, Any]]:
+        mem, led = self._mem_last.get(key), hist.last.get(key)
+        return mem if mem is not None and (led is None or mem["t_ms"] >= led["t_ms"]) else led
+
+    def _apply_operator(self, hist: LedgerHistory, now_ms: int) -> None:
+        """B8: attempts the owner settled by hand (operator_settle) stop holding, in memory as in the ledger."""
+        for att in self._mem_last.values():
+            o = hist.operator.get(att["cloid"])
+            if o is not None and att["status"] in _UNSETTLED:
+                att.update(status=o["status"], filled=o["filled"], resolved_ms=o["t_ms"] or int(now_ms))
+        for key in list(self._stuck):
+            for c in [c for c in self._stuck[key] if c in hist.operator]:
+                o = hist.operator[c]
+                self._stuck[key][c].update(status=o["status"], filled=o["filled"], resolved_ms=o["t_ms"] or int(now_ms))
+                del self._stuck[key][c]
+                self._settled.add(c)
+                self._alert(key, now_ms, f"ALERT LOOKUP_FIRST_BOUND_OPERATOR_SETTLED {key[0]}/{key[1]}: attempt {c} settled by the owner "
+                                         f"as {o['status']} {o['filled']}")
+            if not self._stuck[key]:
+                del self._stuck[key]
+
     def _settle_stuck(self, hist: LedgerHistory, now_ms: int) -> List[str]:
         """B8: looks up every escalated attempt still unsettled; why the cycle's openings stay held ([] when none is left)."""
         for key, atts in hist.stuck.items():
@@ -885,29 +996,60 @@ class HlCarryAndFadeBridge:
                     self._stuck.setdefault(key, {}).setdefault(c, a)
         held: List[str] = []
         for key in list(self._stuck):
+            held_here: List[str] = []
             for c, att in list(self._stuck[key].items()):
                 status, filled, why, _ = self._probe(att, key[1], now_ms)
                 if status is None:
-                    held.append(f"LOOKUP_FIRST_BOUND: {why}")
+                    held_here.append(f"LOOKUP_FIRST_BOUND: {why}")
                     continue
                 self._settle(att, status, filled, hist, now_ms)
                 self._settled.add(c)
                 del self._stuck[key][c]
+                last = self._last(key, hist)
+                if status in (R.FILLED, R.PARTIAL) and last is not None and last["cloid"] != c and last["t_ms"] > att["t_ms"]:
+                    self._alert(key, now_ms, f"ALERT LOOKUP_FIRST_BOUND_LATE_FILL {key[0]}/{key[1]}: attempt {c} resolved {status} "
+                                             f"{filled} after reduction attempt {last['cloid']} went while it was unsettled: check the "
+                                             "venue position for a double reduction")
             if not self._stuck[key]:
                 del self._stuck[key]
+            if held_here:
+                held += held_here
+                oldest = min(a["t_ms"] for a in self._stuck[key].values())
+                self._repeat_alert(key, now_ms, f"ALERT LOOKUP_FIRST_BOUND_HELD {key[0]}/{key[1]}: attempt(s) {', '.join(sorted(self._stuck[key]))} "
+                                                f"unsettled for {(now_ms - oldest) // 1000} s; openings held; the owner settles them with "
+                                                "operator_settle after checking the venue")
         return held
+
+    def _read_unusable(self, prev: Mapping[str, Any], inp: BridgeInputs, now_ms: int) -> Optional[str]:
+        """B8: why this cycle's position read cannot size a reduction past the bound, or None when it can (module docstring)."""
+        pm = inp.positions_ms
+        if type(pm) is not int:
+            return "no position read time (BridgeInputs.positions_ms unset)"
+        if pm > now_ms + POSITIONS_MAX_FUTURE_SKEW_MS:
+            return f"the position read is stamped {pm - now_ms} ms in the future"
+        if pm <= prev["t_ms"] + REDUCE_LOOKUP_GRACE_MS:
+            return f"the position read ({pm}) is not later than attempt {prev['cloid']}'s dispatch + the grace"
+        return None
+
+    def _read_gate(self, key: Tuple[str, str], prev: Mapping[str, Any], inp: BridgeInputs, now_ms: int) -> List[str]:
+        bad = self._read_unusable(prev, inp, now_ms)
+        if bad is None:
+            return []
+        why = f"LOOKUP_FIRST_BOUND: an escalated attempt of {key[0]}/{key[1]} is unsettled and {bad}: held"
+        self._repeat_alert(key, now_ms, f"ALERT {why}")
+        return [why]
 
     def _lookup_first(self, leg: Leg, inp: BridgeInputs, hist: LedgerHistory, now_ms: int) -> List[str]:
         """B7: why this reduction must wait for its (strategy, symbol)'s last attempt, or [] when it may go now (B8: also once the
-        last attempt has been unsettleable past REDUCE_LOOKUP_BOUND_MS; it is then kept in _stuck and holds the openings)."""
+        last attempt has been unsettleable past REDUCE_LOOKUP_BOUND_MS with a usable read; it is then kept in _stuck, holds the
+        openings, and the reduction is sized net of it in dispatch)."""
         key = (leg.strategy_id, leg.symbol)
-        mem, led = self._mem_last.get(key), hist.last.get(key)
-        prev = mem if mem is not None and (led is None or mem["t_ms"] >= led["t_ms"]) else led
+        prev = self._last(key, hist)
         if prev is None:
             return []
         if prev["status"] in _UNSETTLED:
             if prev["cloid"] in self._stuck.get(key, {}):
-                return []                                  # escalated already (B8): its fresh reduction may go
+                return self._read_gate(key, prev, inp, now_ms)   # escalated (also: restarted before the fresh order's line)
             status, filled, why, may_escalate = self._probe(prev, leg.symbol, now_ms)
             if status is None:
                 return self._hold_or_escalate(key, prev, why, may_escalate, inp, now_ms)
@@ -919,20 +1061,30 @@ class HlCarryAndFadeBridge:
                 and now_ms - prev["resolved_ms"] < REDUCE_LOOKUP_GRACE_MS):
             return [f"LOOKUP_FIRST: attempt {prev['cloid']} filled {prev['filled']}; the position read has not moved since, re-sized "
                     "from the next read"]
-        return []
+        return self._read_gate(key, prev, inp, now_ms) if self._stuck.get(key) else []
 
     def _hold_or_escalate(self, key: Tuple[str, str], prev: Dict[str, Any], why: str, may_escalate: bool, inp: BridgeInputs,
                           now_ms: int) -> List[str]:
         n = self._holds[key] = self._holds.get(key, 0) + 1
-        read_ms = int(now_ms) if inp.positions_ms is None else int(inp.positions_ms)
-        if (not may_escalate or now_ms - prev["t_ms"] < REDUCE_LOOKUP_BOUND_MS
-                or read_ms <= prev["t_ms"] + REDUCE_LOOKUP_GRACE_MS):
+        if not may_escalate or now_ms - prev["t_ms"] < REDUCE_LOOKUP_BOUND_MS:
             return [why]
+        stuck = self._stuck.get(key)
+        if stuck:                                          # one escalation per key while an escalated attempt is unresolved
+            msg = (f"LOOKUP_FIRST_BOUND: attempt {prev['cloid']} unsettled past the bound while escalated attempt(s) "
+                   f"{', '.join(sorted(stuck))} are unresolved: held for the owner (operator_settle)")
+            self._repeat_alert(key, now_ms, f"ALERT {msg}")
+            return [why, msg]
+        bad = self._read_unusable(prev, inp, now_ms)
+        if bad is not None:                                # past the bound without a usable read: hold, and say so
+            msg = f"LOOKUP_FIRST_BOUND: attempt {prev['cloid']} unsettled past the bound, but {bad}: held"
+            self._repeat_alert(key, now_ms, f"ALERT {msg}")
+            return [why, msg]
         self._stuck.setdefault(key, {})[prev["cloid"]] = prev
         self._holds.pop(key, None)
-        self.last_alerts.append(f"ALERT LOOKUP_FIRST_BOUND {key[0]}/{key[1]}: attempt {prev['cloid']} unsettled after {n} hold(s) over "
-                                f"{(now_ms - prev['t_ms']) // 1000} s ({why}); a fresh reduce-only order goes from the position read "
-                                f"at {read_ms}; openings held until the old attempt resolves")
+        self._alert(key, now_ms, f"ALERT LOOKUP_FIRST_BOUND {key[0]}/{key[1]}: attempt {prev['cloid']} unsettled after {n} hold(s) "
+                                 f"over {(now_ms - prev['t_ms']) // 1000} s ({why}); treated as filled: reductions are sized net of its "
+                                 f"{prev['qty']} from the position read at {inp.positions_ms}; openings held until it resolves or the "
+                                 "owner settles it (operator_settle)")
         try:
             self.ledger.record_escalate(prev, key[0], key[1], now_ms)
         except OSError:                                    # kept in memory for this process

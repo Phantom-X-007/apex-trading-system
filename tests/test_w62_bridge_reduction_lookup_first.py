@@ -159,11 +159,12 @@ def test_the_ledger_names_the_router_cloid_the_router_used(tmp_path):
 BOUND = getattr(B, "REDUCE_LOOKUP_BOUND_MS", 10 * GRACE)
 
 
-def _fresh(pos, t):
-    """The HYPE hedge read at wall time t, with books quoted at t (so the BTC opening is priced, not refused as stale)."""
+def _fresh(pos, t, positions_ms="now"):
+    """The HYPE hedge read at wall time t (positions_ms t unless given), with books quoted at t (so the BTC opening is priced)."""
     q = {s: B.Quote(x.bid, x.ask, t - 100) for s, x in inputs().quotes.items()}
     return B.BridgeInputs(positions={B.CARRY_STRATEGY_ID: {"HYPE": D(pos)}}, quotes=q, equity_usd=D("100000"),
-                          capital_usd=inputs().capital_usd, spot_held_frac=D("0.05"))
+                          capital_usd=inputs().capital_usd, spot_held_frac=D("0.05"),
+                          positions_ms=t if positions_ms == "now" else positions_ms)
 
 
 def _with_opening(tmp_path, v):
@@ -190,18 +191,19 @@ def _stuck_then(tmp_path, v, make_unsettleable):
 
 
 def _assert_bounded(v, cycles):
+    """Escalated once at the bound (one ALERT, then hourly), treated as filled: net of its 50 nothing of the 50 needed is left, so no
+    second order goes (a book that never saw a lost fill cannot reduce twice); the openings stay held and keep alerting."""
     hype = [(t, r) for t, res in cycles for r in res["results"] if r["symbol"] == "HYPE"]
-    went = [(t, r) for t, r in hype if r["status"] == R.FILLED]
-    assert len(went) == 1, "old code: held on all 120 cycles over 2 hours"
-    t_go, r_go = went[0]
-    assert t_go - NOW >= BOUND and all(r["status"] == B.HELD_LOOKUP for t, r in hype if t < t_go)
-    assert r_go["reduce_only"] and r_go["qty"] == "50" and "LOOKUP_FIRST_BOUND" in " ".join(r_go["reasons"])
-    alerts = [a for _, res in cycles for a in res.get("alerts", [])]
-    assert len(alerts) == 1 and "ALERT LOOKUP_FIRST_BOUND" in alerts[0]
-    assert all(o["reduce_only"] for o in v.reduces()) and len(v.reduces()) == 2
+    assert hype and all(r["status"] == B.HELD_LOOKUP for t, r in hype)
+    late = [(t, r) for t, r in hype if t - NOW >= BOUND]
+    assert late and all("net of the unsettled attempt" in " ".join(r["reasons"]) for _, r in late)
+    alerts = [(t, a) for t, res in cycles for a in res.get("alerts", [])]
+    assert alerts[0][1].startswith("ALERT LOOKUP_FIRST_BOUND ") and "treated as filled" in alerts[0][1] and alerts[0][0] - NOW >= BOUND
+    gaps = [b[0] - a[0] for a, b in zip(alerts, alerts[1:])]
+    assert len(alerts) == 2 and all(g >= B.BOUND_ALERT_REPEAT_MS for g in gaps)       # hourly, never silent, never every cycle
+    assert len(v.reduces()) == 1                                # old code (first B8): a fresh BUY 50 at the bound
     btc = [r for _, res in cycles for r in res["results"] if r["symbol"] == "BTC"]
     assert btc and all(r["status"] == B.HELD for r in btc)  # openings stay held while the old attempt is unsettled
-    return t_go
 
 
 def test_a_lookup_that_keeps_failing_holds_the_reduction_only_up_to_the_bound(tmp_path):
@@ -213,8 +215,10 @@ def test_a_lookup_that_keeps_failing_holds_the_reduction_only_up_to_the_bound(tm
     _assert_bounded(v, cycles)
     v.lookup_down = False                                    # the venue answers again: the old attempt was never placed
     t = cycles[-1][0] + GRACE
-    res = br.cycle(_fresh("-100", t), B.BridgeFlags(), t)["results"]
+    res = br.cycle(_fresh("-150", t), B.BridgeFlags(), t)["results"]
+    assert [(r["status"], r["qty"]) for r in res if r["symbol"] == "HYPE"] == [(R.FILLED, "50")]   # the whole 50 goes now
     assert all(r["status"] != B.HELD for r in res if r["symbol"] == "BTC") and len(v.reduces()) == 2
+    assert not br._stuck
 
 
 def test_an_unmapped_venue_status_is_bounded_like_a_failed_lookup(tmp_path):
@@ -237,8 +241,10 @@ def test_a_restart_keeps_the_escalated_attempt_and_its_openings_held(tmp_path):
     _stuck_then(tmp_path, v, down)
     br2 = _with_opening(tmp_path, v)                         # a new process: the ledger's escalate line names the old attempt
     t = NOW + 200 * GRACE
-    res = br2.cycle(_fresh("-100", t), B.BridgeFlags(), t)["results"]
-    assert [r["status"] for r in res if r["symbol"] == "BTC"] == [B.HELD] and len(v.reduces()) == 2
+    res = br2.cycle(_fresh("-150", t), B.BridgeFlags(), t)
+    assert [r["status"] for r in res["results"] if r["symbol"] == "BTC"] == [B.HELD] and len(v.reduces()) == 1
+    assert [r["status"] for r in res["results"] if r["symbol"] == "HYPE"] == [B.HELD_LOOKUP]      # still net of the stuck 50
+    assert any("LOOKUP_FIRST_BOUND_HELD" in a for a in res["alerts"])          # a restart re-alerts the held openings
 
 
 def test_a_known_resting_order_is_never_escalated(tmp_path):
