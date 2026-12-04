@@ -64,6 +64,7 @@ import {
   stripSensitiveWorkerEnv,
 } from "../deploy/multichain_route_cache_engine.mjs";
 import { SoakMetrics, elapsedMs } from "./soak_metrics.mjs";
+import { o1LatencyPath, startMonotonicTimer, updateO1LatencyFile } from "./o1_measured_latency.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const KEEPER_SOAK_METRICS = new SoakMetrics();
@@ -579,6 +580,7 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
     breakerStatePath,
     statusPath,
     eventsPath,
+    o1LatencyDir: stateDir, // W62 B16: measured detect_ms per chain for the O1 shadow log (--latency-overrides)
     pgaAdvisoryPath: pgaAdvisoryRaw ? path.resolve(pgaAdvisoryRaw) : null,
     pollMs: Math.floor(pollMsRaw),
     maxLogBytes: Number(env.KEEPER_LOG_MAX_BYTES || 10 * 1024 * 1024),
@@ -705,6 +707,7 @@ export async function runKeeperCycle({
   const nextgenRoutingPlans = [];
   let pgaAdvisorySummary = null;
   let ethUsdOracleSummary = null;
+  let o1Latency = null;
 
   if (!breakerStatus.ok) {
     events.push({
@@ -796,6 +799,14 @@ export async function runKeeperCycle({
     // Run Curve PegKeeperV2, Sky Dog.bark()/Clipper.redo(), and Avantis Base concurrently via Promise.allSettled!
     const hasSkyTargets = config.sky.vaults.length > 0 || config.sky.auctions.length > 0;
     const scanTasks = [];
+    const scanMs = {}; // W62 B16: monotonic wall time of each fulfilled scan (whole scan, idle or not)
+    const timedScan = (key, fn) => {
+      const elapsed = startMonotonicTimer();
+      return fn().then((value) => {
+        scanMs[key] = elapsed();
+        return value;
+      });
+    };
 
     if (config.pegKeeper.enabled && resolvedEthRpc && config.pegKeeper.pools.length > 0 && ethPriceUsdWad === null) {
       keepers.curve_pegkeeper_v2 = oracleBlocked(ethOracle);
@@ -803,7 +814,7 @@ export async function runKeeperCycle({
       scanTasks.push({
         key: "curve_pegkeeper_v2",
         errorEvent: "pegkeeper_scan_error",
-        promise: scanPegKeepersV2({
+        promise: timedScan("curve_pegkeeper_v2", () => scanPegKeepersV2({
           rpc: resolvedEthRpc,
           pools: config.pegKeeper.pools,
           ethPriceUsdWad,
@@ -812,7 +823,7 @@ export async function runKeeperCycle({
           maxBaseFeeWei: config.pegKeeper.maxBaseFeeWei,
           priorityFeeWei: ethPriorityFeeWei,
           nowS: () => Math.floor(now() / 1000),
-        }),
+        })),
       });
     } else if (config.pegKeeper.enabled) {
       keepers.curve_pegkeeper_v2 = {
@@ -829,7 +840,7 @@ export async function runKeeperCycle({
       scanTasks.push({
         key: "sky_bark_redo",
         errorEvent: "sky_scan_error",
-        promise: scanSkyBarkRedo({
+        promise: timedScan("sky_bark_redo", () => scanSkyBarkRedo({
           rpc: resolvedEthRpc,
           dogAddress: config.sky.dogAddress,
           vatAddress: config.sky.vatAddress,
@@ -841,7 +852,7 @@ export async function runKeeperCycle({
           minProfitUsdWad: config.sky.minProfitUsdWad,
           maxBaseFeeWei: config.sky.maxBaseFeeWei,
           priorityFeeWei: skyPriorityFeeWei,
-        }),
+        })),
       });
     } else if (config.sky.enabled) {
       keepers.sky_bark_redo = {
@@ -858,7 +869,7 @@ export async function runKeeperCycle({
       scanTasks.push({
         key: "avantis_base",
         errorEvent: "avantis_scan_error",
-        promise: scanAvantisBase({
+        promise: timedScan("avantis_base", () => scanAvantisBase({
           rpc: resolvedBaseRpc,
           tradingContract: config.avantis.tradingContract,
           keeperAddress: config.keeperAddress,
@@ -871,7 +882,7 @@ export async function runKeeperCycle({
           maxL2BaseFeeWei: config.avantis.maxL2BaseFeeWei,
           l2PriorityFeeWei: basePriorityFeeWei,
           nowS: () => Math.floor(now() / 1000),
-        }),
+        })),
       });
     } else if (config.avantis.enabled) {
       keepers.avantis_base = {
@@ -889,6 +900,11 @@ export async function runKeeperCycle({
         const outcome = settled[i];
         if (outcome.status === "fulfilled") {
           keepers[task.key] = { status: "ok", ...outcome.value };
+          if (typeof scanMs[task.key] === "number") {
+            // W62 B16: did this scan carry at least one candidate through eth_call + eth_estimateGas?
+            const opps = Array.isArray(outcome.value?.opportunities) ? outcome.value.opportunities : [];
+            scanMs[task.key] = { ms: scanMs[task.key], simulated: opps.some((o) => o?.simulated === true) };
+          }
         } else {
           const msg = errText(outcome.reason, 180);
           keepers[task.key] = { status: "error", error: msg, ready: 0, opportunities: [] };
@@ -980,6 +996,13 @@ export async function runKeeperCycle({
         events.push({ ts: new Date(now()).toISOString(), level: "error", event: "live_execution_error", error: errText(err, 180) });
       }
     }
+
+    // W62 B16: observation only, after the money path. Runs every cycle the scan block runs - even when every scan
+    // errored or none was configured - so an existing per-chain file is rewritten and its samples age out while the
+    // keeper is alive (a dead keeper stops refreshing asOfMs; the O1 reader rejects the file by age). Never throws.
+    if (typeof config.o1LatencyDir === "string") {
+      o1Latency = recordO1ScanLatency(config.o1LatencyDir, scanMs, Math.floor(now()), fsImpl);
+    }
   }
 
   const totalReady = Object.values(keepers).reduce((sum, k) => sum + (k.ready || 0), 0);
@@ -1031,6 +1054,7 @@ export async function runKeeperCycle({
     scanConcurrency: "parallel_allSettled",
     ...(pgaAdvisorySummary ? { pgaAdvisory: pgaAdvisorySummary } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
+    ...(o1Latency ? { o1MeasuredLatency: o1Latency } : {}),
     nativeFleetKernels: nativeKeeperKernelsStatus(),
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
     soakMetrics: soakMetrics.snapshot(),
@@ -1055,6 +1079,60 @@ export async function runKeeperCycle({
   );
 
   return statusDoc;
+}
+
+/**
+ * W62 B16 (W61_LIQ_LANE_B_GAPS B2): fold this cycle's fulfilled scan wall times into the per-chain O1 latency files.
+ *
+ * - `detect_ms_proxy_scan` (every fulfilled scan): the WHOLE scan's wall time on the monotonic clock. On an idle cycle
+ *   that is mostly one multicall eth_call, and pegkeeper + sky share the ethereum file, so it is NOT O1's
+ *   "health check + bundle build" for Aave; it is not an O1 override key and O1 never reads it.
+ * - `detect_ms` (only scans that carried >= 1 candidate through eth_call + eth_estimateGas, i.e. an opportunity with
+ *   `simulated: true`): eligibility reads + candidate calldata + simulation, the closest local analogue of O1's detect
+ *   step. It includes every candidate simulated that scan, so it errs slow (the conservative side for "would we have
+ *   landed first"). O1 reads it only once >= minSamples such samples are fresh.
+ *
+ * `scansByKeeper` = {keeper: {ms, simulated} | ms}. Called every cycle the scan block runs, even with no samples: a
+ * chain whose file already exists is rewritten so its samples expire on schedule; a chain without a file and without
+ * samples is left alone (no empty files). Errored scans add nothing. Returns a per-chain summary; never throws.
+ */
+export const O1_SCAN_CHAINS = Object.freeze({ curve_pegkeeper_v2: "ethereum", sky_bark_redo: "ethereum", avantis_base: "base" });
+
+export function recordO1ScanLatency(dir, scansByKeeper, nowMs, fsImpl = fs) {
+  const byChain = {};
+  for (const chain of new Set(Object.values(O1_SCAN_CHAINS))) byChain[chain] = { detect_ms_proxy_scan: [], detect_ms: [] };
+  for (const [keeper, scan] of Object.entries(scansByKeeper || {})) {
+    const chain = O1_SCAN_CHAINS[keeper];
+    if (!chain) continue;
+    const ms = typeof scan === "number" ? scan : scan?.ms;
+    byChain[chain].detect_ms_proxy_scan.push({ ms, what: "keeper whole-scan wall time, idle or not (proxy; O1 does not read it)" });
+    if (scan?.simulated === true) {
+      byChain[chain].detect_ms.push({ ms, what: "keeper scan that eth_call + eth_estimateGas simulated >= 1 candidate" });
+    }
+  }
+  const out = {};
+  for (const [chain, add] of Object.entries(byChain)) {
+    const filePath = o1LatencyPath(dir, chain);
+    const hasSamples = add.detect_ms_proxy_scan.length > 0;
+    let exists = false;
+    try {
+      exists = fsImpl.existsSync(filePath);
+    } catch {
+      exists = false;
+    }
+    if (!hasSamples && !exists) continue;
+    const res = updateO1LatencyFile(filePath, { chain, nowMs, add, fsImpl });
+    out[chain] = res.ok
+      ? {
+          ok: true,
+          detectMs: res.doc.detect_ms ?? null,
+          samples: res.doc.measurements.detect_ms?.count ?? 0,
+          proxyScanMs: res.doc.detect_ms_proxy_scan ?? null,
+          proxySamples: res.doc.measurements.detect_ms_proxy_scan?.count ?? 0,
+        }
+      : { ok: false, error: res.error };
+  }
+  return out;
 }
 
 // -----------------------------------------------------------------------------
