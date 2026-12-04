@@ -1,4 +1,4 @@
-// Wave 61 B10 (G1 + G2, Lane B): meme_jito_bot's poll loop refreshes a heartbeat + apex.soak_metrics.v1 block in
+// Wave 61 B10 (G1 + G2, Lane B): meme_jito_bot's poll loop refreshes a heartbeat (apex.loop_heartbeat.v2) + apex.soak_metrics.v1 block in
 // keeper_status.json at a fixed cadence, stamped from the main loop itself. Offline: temp dir, disarmed, no network.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
@@ -51,7 +51,8 @@ test('a quiet market still rewrites keeper_status.json from the loop: iterations
     assert.equal(s.liveArmed, false);
     assert.equal(s.mode, 'shadow');
     assert.equal(s.heartbeat_ms, s.loop.lastLoopMs, 'freshness readers see the loop, not the writer');
-    assert.equal(s.loop.alive, true);
+    assert.equal(s.loop.schema, 'apex.loop_heartbeat.v2');
+    assert.equal('alive' in s.loop, false, 'liveness is judged by the reader as now - heartbeat_ms, never persisted');
     assert.ok(later.lastLoopMs > first.lastLoopMs);
     assert.ok(later.writtenMs - first.writtenMs >= MEME_HEARTBEAT_MS);
     assert.equal(s.soakMetrics.schema, 'apex.soak_metrics.v1');

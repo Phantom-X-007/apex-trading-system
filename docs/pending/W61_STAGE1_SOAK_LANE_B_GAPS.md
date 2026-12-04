@@ -92,11 +92,18 @@ monotonic across two cycles.
 itself refreshes a heartbeat + `soakMetrics` block in `keeper_status.json` every 15 s (`MEME_HEARTBEAT_MS`) through the
 helper's throttled atomic writer; a failed heartbeat write is counted (`heartbeatWriter.failuresTotal`), never raised,
 and the block is committed only after its write succeeds, so the existing on-change write never diverges from disk.
-Fields: `heartbeat_ms` = **the last main-loop iteration** (not the write time), `loop: {iterations, lastLoopMs,
-writtenMs, maxLoopGapMs, alive}`, `heartbeatWriter: {writesTotal, failuresTotal}`. A hung loop therefore goes stale
-instead of looking like a quiet market. `--sample`, `--once` output and bus mode are unchanged. Arming, signing and send
+Fields: `heartbeat_ms` = **the last main-loop iteration** (not the write time), `loop: {schema, iterations, lastLoopMs,
+writtenMs, maxLoopGapMs}`, `heartbeatWriter: {writesTotal, failuresTotal}`. A hung loop therefore goes stale
+instead of looking like a quiet market.
+**W61 B10 follow-up (`loop.schema = "apex.loop_heartbeat.v2"`):** v1 (#534) also persisted `loop.alive`, but the loop
+stamps its beat and writes in the same iteration with the same `nowMs`, so that flag was always `true` on disk and proved
+nothing. v2 removes it. **Liveness is the reader's call:** `alive = heartbeat_ms != null and 0 <= reader_now_ms -
+heartbeat_ms <= threshold`, on the reader's own clock (the writer's `maxLoopGapMs` is only a hint; a soak at the 15 s
+cadence should use <= 3 x 15 s = 45 s). The `soakMetrics` block shape did not change and stays `apex.soak_metrics.v1`.
+Error classes in `errorsByClass` are now redacted to `"Redacted"` when the raw code/name/label contains `://` or `@`, is
+longer than 64 chars, or holds a >= 20-char token-like run that is not a plain single-case `_`-separated identifier. `--sample`, `--once` output and bus mode are unchanged. Arming, signing and send
 logic are untouched. **Soak follow-up (Lane A):** set `heartbeat=True` for `meme_jito_bot` in the soak catalog (the
-status file is unchanged) and gate on `heartbeat_ms` age plus `loop.alive`. The supervisor keeps `statusFile: null` for
+status file is unchanged) and gate on `heartbeat_ms` age (reader clock), never on a persisted flag. The supervisor keeps `statusFile: null` for
 meme in this change; pointing its deadman at `keeper_status.json` is now safe and can follow separately.
 
 Original proposal:
