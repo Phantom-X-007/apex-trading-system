@@ -1657,7 +1657,7 @@ def build_ddq_audit_pack_bundle(
     now_utc: Optional[datetime] = None,
     ledger_entries: int = 0,
     ledger_chain_ok: bool = True,
-    three_plane_isolated: bool = True,
+    three_plane_isolated: bool = False,  # W62 A10 (I-5): attested only when the caller passes evidence-backed True
     data_catalog_sha12: str = "",
     causality_proofs: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:

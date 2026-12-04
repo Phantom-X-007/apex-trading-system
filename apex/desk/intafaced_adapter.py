@@ -1718,7 +1718,26 @@ class IntafacedHouseMM:
         basis_widen_mult: float = 0.5,
         min_half_spread_bp: float = 0.0,
         insurance_fund_usd: float = 0.0,
+        apex_mm_account: Optional[str] = None,
+        intafaced_builder_address: Optional[str] = None,
+        apex_account_mode: str = "unified",
+        builder_address_mode: str = "standard",
     ):
+        # W62 A10 (I-3): three-plane isolation is verified at construction, fail closed. With real identifiers the
+        # evidence says real_addresses_verified=True; without them the symbolic plane ids are checked (paper / fixtures).
+        from .intafaced_mm_engine import verify_three_plane_isolation  # local: the engine imports this module
+
+        if (apex_mm_account is None) != (intafaced_builder_address is None):
+            raise ValueError("pass both apex_mm_account and intafaced_builder_address, or neither")
+        real = apex_mm_account is not None
+        evidence = verify_three_plane_isolation(
+            apex_mm_account if real else "apex-unified-mm-plane",
+            intafaced_builder_address if real else "intafaced-standard-builder-plane",
+            apex_account_mode,
+            builder_address_mode,
+        )
+        evidence["real_addresses_verified"] = real
+        self.isolation_evidence: Dict[str, Any] = evidence
         self.symbol = str(symbol)
         self.order_path = str(order_path)
         self.toxic_cutoff = float(toxic_cutoff)

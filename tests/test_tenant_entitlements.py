@@ -184,6 +184,7 @@ def test_external_audit_pack_redacts_evidence_and_masks_addresses():
     pack = ent.build_audit_certificate_pack(
         license, NOW, security_audit_passed=True, ledger_entries=12, data_catalog_sha12=FULL_DIGEST,
         causality_proofs=[{"passed": True, "prefix_sha256": FULL_DIGEST, "source_path": "C:/host/source"}],
+        three_plane_isolated=True,                                     # W62 A10: attested explicitly, never by default
     )
     assert pack["schema"] == "apex.audit_pack.v1"
     assert pack["owner_only_isolated"] is True
@@ -217,7 +218,7 @@ def test_rehashed_pack_with_forbidden_data_is_rejected():
     {"ledger_chain_ok": False},
 ])
 def test_rehashed_pack_with_invalid_schema_or_verdict_is_rejected(mutation):
-    pack = ent.build_audit_certificate_pack(license_for(), NOW, security_audit_passed=True)
+    pack = ent.build_audit_certificate_pack(license_for(), NOW, security_audit_passed=True, three_plane_isolated=True)
     pack.pop("pack_sha256")
     pack.update(mutation)
     pack["pack_sha256"] = sha256(json.dumps(pack, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
