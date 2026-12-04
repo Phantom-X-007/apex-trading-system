@@ -329,6 +329,9 @@ class FlowCalendarEntry:
     effective_at_ms: int
     coin: str
     payload: Mapping[str, Any]
+    # Receipt clock (PC) time APEX first held the announcement. ``announced_at_ms`` stays the
+    # venue's published time (exchange clock). ``None`` = replay of official timestamps only.
+    received_at_ms: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.entry_id, str) or not self.entry_id.strip():
@@ -339,14 +342,27 @@ class FlowCalendarEntry:
             raise DetectiveFileError("announced_at_ms must be a non-negative int")
         if type(self.effective_at_ms) is not int or self.effective_at_ms < self.announced_at_ms:
             raise DetectiveFileError("effective_at_ms must be >= announced_at_ms")
+        if self.received_at_ms is not None and (type(self.received_at_ms) is not int or self.received_at_ms < 0):
+            raise DetectiveFileError("received_at_ms must be None or a non-negative int")
         _reject_drift_tree(self.coin, "coin")
         _reject_drift_tree(self.payload, f"FlowCalendarEntry[{self.entry_id}].payload")
+
+    @property
+    def known_at_ms(self) -> int:
+        """When APEX could act: receipt time if recorded, else the published time (replay)."""
+        return self.announced_at_ms if self.received_at_ms is None else self.received_at_ms
+
+    @property
+    def receipt_latency_ms(self) -> int | None:
+        """Receipt minus publication (cross-clock: PC receipt clock minus venue clock; signed)."""
+        return None if self.received_at_ms is None else self.received_at_ms - self.announced_at_ms
 
 
 class UnifiedFlowCalendar:
     """Single point-in-time event recorder & evaluator across H9–H13 predictable flows.
 
-    Strictly hides any event whose ``announced_at_ms > now_ms`` (zero future info).
+    Strictly hides any event not yet known at ``now_ms`` (zero future info): known means
+    received (``received_at_ms``) when a receipt stamp exists, else published.
     """
 
     def __init__(self, entries: Sequence[FlowCalendarEntry] = ()) -> None:
@@ -368,9 +384,54 @@ class UnifiedFlowCalendar:
     def visible_events_at(self, now_ms: int) -> tuple[FlowCalendarEntry, ...]:
         if type(now_ms) is not int or now_ms < 0:
             raise DetectiveFileError("now_ms must be a non-negative int")
-        visible = [e for e in self._entries.values() if e.announced_at_ms <= now_ms]
-        visible.sort(key=lambda e: (e.announced_at_ms, e.hole, e.entry_id))
+        visible = [e for e in self._entries.values() if e.known_at_ms <= now_ms]
+        visible.sort(key=lambda e: (e.known_at_ms, e.hole, e.entry_id))
         return tuple(visible)
+
+    def latency_to_act(self, entry_id: str, acted_at_ms: int) -> dict[str, Any]:
+        """Split an action's delay into publication->receipt and receipt->action.
+
+        ``acted_at_ms`` is on the receipt/PC clock. ``receipt_to_act_ms`` is same-clock;
+        ``published_to_receipt_ms`` and ``published_to_act_ms`` are cross-clock and inherit PC skew.
+        """
+        entry = self._entries.get(entry_id)
+        if entry is None:
+            raise DetectiveFileError(f"unknown FlowCalendarEntry id: {entry_id}")
+        if type(acted_at_ms) is not int or acted_at_ms < entry.known_at_ms:
+            raise DetectiveFileError("acted_at_ms must be an int at or after the entry was known")
+        return {
+            "entry_id": entry_id,
+            "published_ms": entry.announced_at_ms,
+            "received_ms": entry.received_at_ms,
+            "acted_ms": acted_at_ms,
+            "published_to_receipt_ms": entry.receipt_latency_ms,
+            "receipt_to_act_ms": None if entry.received_at_ms is None else acted_at_ms - entry.received_at_ms,
+            "published_to_act_ms": acted_at_ms - entry.announced_at_ms,
+            "measurable": entry.received_at_ms is not None,
+        }
+
+    def latency_report(self) -> dict[str, Any]:
+        """Per-hole publication->receipt latency over entries that carry a receipt stamp."""
+        by_hole: dict[str, list[int]] = {}
+        unstamped = 0
+        for entry in self._entries.values():
+            lat = entry.receipt_latency_ms
+            if lat is None:
+                unstamped += 1
+                continue
+            by_hole.setdefault(entry.hole, []).append(lat)
+        holes = {}
+        for hole in sorted(by_hole):
+            vals = sorted(by_hole[hole])
+            n = len(vals)
+            holes[hole] = {
+                "count": n,
+                "median_ms": vals[(n - 1) // 2],
+                "p90_ms": vals[min(n - 1, (9 * n) // 10)],
+                "max_ms": vals[-1],
+                "negative_count": sum(1 for v in vals if v < 0),
+            }
+        return {"clock": "cross_clock_receipt_minus_published", "unstamped_entries": unstamped, "holes": holes}
 
     def evaluate_at(self, now_ms: int) -> dict[str, Any]:
         """Evaluate every causally visible H9–H13 event at ``now_ms``."""
@@ -387,6 +448,9 @@ class UnifiedFlowCalendar:
                 "effective_at_ms": entry.effective_at_ms,
                 "evaluation": scored,
             }
+            if entry.received_at_ms is not None:  # absent keys keep replay-only snapshots unchanged
+                row["received_at_ms"] = entry.received_at_ms
+                row["receipt_latency_ms"] = entry.receipt_latency_ms
             evaluations.append(row)
             if entry.hole == "H13" and scored["result"].get("listing_momentum_actionable"):
                 m8_upbit_feeds.append({
@@ -428,7 +492,7 @@ def prove_flow_calendar_h9_h13_causality(
         return _sha256_wire(out)
 
     base_sha = _run(entries)
-    prefix_entries = [e for e in entries if e.announced_at_ms <= cutoff_ms]
+    prefix_entries = [e for e in entries if e.known_at_ms <= cutoff_ms]
     trunc_sha = _run(prefix_entries)
 
     # Inject post-cutoff H10 & H11 events strictly after cutoff_ms and shuffle order

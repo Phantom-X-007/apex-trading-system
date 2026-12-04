@@ -76,3 +76,13 @@ Thresholds fixed in code before any real-data run (no tuning): circular ≥ 0.20
 2. **Owner:** move the pending Meme Desk / Detective File registrations into HL_EDGE (B-REG), including the W61 H1/H2 tape features as part of the H1/H2 trials.
 3. Lane A follow-ups: 24 h outcome labeller + 1,000-mint floor for calibration; receipt stamp on `UnifiedFlowCalendar`; H6/H8 replay harnesses once multi-venue funding history lands.
 4. Lane B: see `W61_MEME_LANE_B_GAPS.md`.
+
+## W61 A12 update (2026-12-04)
+
+Closed in Lane A, paper only (details: `W61_H6_H8_REPLAY_AND_MEME_OUTCOMES.md`):
+
+- **E4 H6** -> BUILT-PAPER: `apex/detective_funding_replay.replay_h6_schedule_mismatch` (causal schedule, realised settlements, random-direction control, late and 2x stresses, prefix proof). Verdict blocked on B-REG only: 82 overlap coins of recorded funding exist.
+- **E6 H8** -> BUILT-PAPER / BLOCKED: `replay_h8_listing_carry` with a mature-window control. Only 8 HL listings are inferable from local caches and no listing-hour depth is recorded (LB10).
+- **E7 flow calendar** -> FIXED: `FlowCalendarEntry.received_at_ms`; visibility gates on receipt when stamped; `latency_to_act` / `latency_report`.
+- **B1c calibration** -> FIXED (code) / BLOCKED B-FEED: rule `dead_at_24h.v1` labeller and the 1,000-mint floor (`shield_outcomes.calibrate_dead_at_24h`; `meme_shield.calibrate_survival_monotonicity` now returns `verdict`, `INSUFFICIENT_SAMPLE` below 1,000). Needs LB11 terminal probes.
+- **B9 M8 recorder** -> BUILT-PAPER: `apex/meme_desk/listing_recorder.py` (Binance, Upbit, Bybit, OKX, Coinbase products; receipt and publication clocks kept apart; torn-tail resume). Not scheduled yet (LB8); endpoint shapes unconfirmed until the first `--network` poll.
