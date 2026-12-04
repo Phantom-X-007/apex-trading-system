@@ -654,8 +654,8 @@ def test_polymarket_send_lookup_cancel_with_durable_index(tmp_path):
     assert (o["makerAmount"], o["takerAmount"], o["side"], o["salt"], o["taker"]) == \
         ("5600000", "10000000", "BUY", T.polymarket_salt(PM_CLOID), T.POLY_ZERO_ADDRESS)
     assert (o["maker"], o["signer"], o["tokenId"], o["feeRateBps"], o["signatureType"]) == (POLY_ADDR, POLY_ADDR, "1" * 20, "0", 0)
-    index = json.loads((tmp_path / "pm" / "index.json").read_text(encoding="utf-8"))
-    assert index["entries"][PM_CLOID]["state"] == "ACKED" and index["entries"][PM_CLOID]["order_id"] == ack["order_id"]
+    index = T.polymarket_index_entries(tmp_path / "pm" / "index.json")       # snapshot + journal (Wave 61 B5)
+    assert index[PM_CLOID]["state"] == "ACKED" and index[PM_CLOID]["order_id"] == ack["order_id"]
     rec = t.lookup(PM_CLOID)
     assert rec["status"] == "live" and rec["filled_amount"] == D("0") and type(rec["filled_amount"]) is D
     assert rec["original_size"] == D("10") and rec["price"] == D("0.56") and "owner" not in rec
@@ -953,8 +953,8 @@ def test_p0_4_ambiguous_4xx_raise_and_never_mark_rejected(tmp_path, status):
     with pytest.raises(T.TransportError) as e:
         t.send(pm_open())
     assert _reason(e) == f"HTTP_{status}"
-    index = json.loads((tmp_path / "pm" / "index.json").read_text(encoding="utf-8"))
-    assert index["entries"][PM_CLOID]["state"] == "INTENT"            # never REJECTED: it may be resting on the book
+    index = T.polymarket_index_entries(tmp_path / "pm" / "index.json")
+    assert index[PM_CLOID]["state"] == "INTENT"                       # never REJECTED: it may be resting on the book
     venue.post_answer = None
     venue.get_answer = (200, "null")
     assert t.lookup(PM_CLOID) is None and t.send(pm_open())["accepted"] is True     # resolved by the hash, then sent once
@@ -982,8 +982,8 @@ def test_p0_4_polymarket_success_must_be_a_bool_and_consistent(tmp_path):
         with pytest.raises(T.TransportError) as e:
             t.send(pm_open())
         assert _reason(e) in ("POLY_RESPONSE_MALFORMED", "RESPONSE_DUPLICATE_KEY"), answer
-        index = json.loads((tmp_path / str(i) / "pm" / "index.json").read_text(encoding="utf-8"))
-        assert index["entries"][PM_CLOID]["state"] == "INTENT"
+        index = T.polymarket_index_entries(tmp_path / str(i) / "pm" / "index.json")
+        assert index[PM_CLOID]["state"] == "INTENT"
 
 
 def test_p1_1_fullmatch_and_control_characters(tmp_path):
@@ -1274,7 +1274,7 @@ def test_zero_secret_leakage_across_all_four(tmp_path, caplog):
     returned = "\n".join([repr(x) for x in seen] + [str(x) for x in seen] + errors + [caplog.text])
     written = "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in tmp_path.rglob("*")
                         if f.is_file() and f.name != "heartbeat.json")              # heartbeat.json is the EA's file, written above
-    assert written and "index.json" in {f.name for f in tmp_path.rglob("*")}
+    assert written and "index.json.journal" in {f.name for f in tmp_path.rglob("*")}     # the cloid index (Wave 61 B5)
     for s in SECRETS:
         assert s not in returned and s not in written, s
     assert "hb-not-real" not in returned
